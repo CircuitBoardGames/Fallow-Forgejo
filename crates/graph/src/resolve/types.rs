@@ -7,9 +7,10 @@ use dashmap::DashMap;
 use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
 use serde_json::Value;
 
-use fallow_config::TsconfigOutputMap;
+use fallow_config::{MergedTsconfig, SourceLoader, TsconfigOutputMap};
 use fallow_types::discover::FileId;
 
+use super::style_context::{StyleResolvers, StylesheetIds};
 use crate::read_trace::Resolver;
 
 /// Result of resolving an import specifier.
@@ -42,6 +43,9 @@ pub enum ResolveResult {
     NpmPackage(String),
     /// Bare npm package referenced through CommonJS `require()`.
     CommonJsNpmPackage(String),
+    /// Bare npm package referenced only at build time (for example a CSS
+    /// `@plugin` inside an external stylesheet).
+    BuildTimeNpmPackage(String),
     /// Could not resolve.
     Unresolvable(String),
 }
@@ -59,6 +63,7 @@ impl ResolveResult {
             Self::ExternalFile(_)
             | Self::NpmPackage(_)
             | Self::CommonJsNpmPackage(_)
+            | Self::BuildTimeNpmPackage(_)
             | Self::Unresolvable(_) => None,
         }
     }
@@ -71,7 +76,7 @@ impl ResolveResult {
 
     /// Return whether this edge originated from CommonJS `require()`.
     #[must_use]
-    pub(crate) const fn is_commonjs_require(&self) -> bool {
+    pub const fn is_commonjs_require(&self) -> bool {
         matches!(
             self,
             Self::CommonJsInternalModule(_)
@@ -83,7 +88,16 @@ impl ResolveResult {
     /// Return whether this target is an unresolved bare package edge.
     #[must_use]
     pub const fn is_bare_package(&self) -> bool {
-        matches!(self, Self::NpmPackage(_) | Self::CommonJsNpmPackage(_))
+        matches!(
+            self,
+            Self::NpmPackage(_) | Self::CommonJsNpmPackage(_) | Self::BuildTimeNpmPackage(_)
+        )
+    }
+
+    /// Return whether this target is a build-time-only bare package edge.
+    #[must_use]
+    pub(crate) const fn is_build_time_package(&self) -> bool {
+        matches!(self, Self::BuildTimeNpmPackage(_))
     }
 
     /// Retain CommonJS provenance on targets that can participate in upgrades.
@@ -110,7 +124,8 @@ impl ResolveResult {
             Self::InternalPackageModule { package_name, .. }
             | Self::CommonJsInternalPackageModule { package_name, .. }
             | Self::NpmPackage(package_name)
-            | Self::CommonJsNpmPackage(package_name) => Some(package_name),
+            | Self::CommonJsNpmPackage(package_name)
+            | Self::BuildTimeNpmPackage(package_name) => Some(package_name),
             Self::InternalModule(_)
             | Self::CommonJsInternalModule(_)
             | Self::SyntheticAutoImport(_)
@@ -137,9 +152,40 @@ pub struct ResolvedProject {
     /// The package manifests below `node_modules` that the resolution read,
     /// sorted. A path above the root has `../` steps. The graph cache keys
     /// the versions of the Bun installs among them (see
-    /// [`crate::installed_versions`]). Empty for a project restored from the
-    /// graph cache.
+    /// [`crate::installed_versions`]). A project restored from the graph
+    /// cache holds the list of the run that resolved the imports.
     pub package_manifests: Vec<String>,
+    /// The errors of the tsconfig files that did not load, sorted. The graph
+    /// cache stores them, so a run that restores this project logs them too.
+    pub tsconfig_errors: Vec<String>,
+    /// The tsconfig files that the resolver read, and the package manifests
+    /// that select the config of an `extends`. A run writes no graph cache
+    /// when the cache key does not cover one of these paths. Empty for a
+    /// project restored from the graph cache.
+    pub tsconfig_reads: Vec<PathBuf>,
+}
+
+impl ResolvedProject {
+    /// Log one warning for each tsconfig file that did not load.
+    ///
+    /// The resolver finds the errors on pool threads, where the log settings
+    /// of the calling thread do not apply. So call this on the thread of the
+    /// analysis: a scan that must stay silent then stays silent.
+    pub fn log_tsconfig_errors(&self) {
+        for error in &self.tsconfig_errors {
+            tracing::warn!(
+                target: fallow_types::ANALYSIS_DIAGNOSTIC_LOG_TARGET,
+                "tsconfig chain not fully loaded: {error}. Falling back to resolver-less \
+                 resolution for the affected files. Relative imports, bare imports, and path \
+                 aliases declared in a discovered root or workspace tsconfig still resolve (fallow \
+                 applies those project-wide), so this is usually harmless and is common when \
+                 analyzing before dependencies are installed. Only aliases declared solely in the \
+                 unreadable inherited config are affected: if imports look misreported, install \
+                 dependencies so the referenced config resolves, or fix the extends/references \
+                 chain."
+            );
+        }
+    }
 }
 
 /// One project-internal module replacement resolved from its declaring source file.
@@ -255,6 +301,13 @@ pub struct ResolvedModule {
     pub resolved_imports: Vec<ResolvedImport>,
     /// All dynamic imports with resolved targets.
     pub resolved_dynamic_imports: Vec<ResolvedImport>,
+    /// The module augmentations (`declare module "x" { ... }`) with resolved
+    /// targets: one type-only named import for each top-level name that the
+    /// augmentation declares, or one type-only side-effect import when it
+    /// declares none. Proof producer rules read them. An augmentation of a
+    /// project file becomes a type-only graph edge that credits the merged
+    /// exports.
+    pub resolved_augmentations: Vec<ResolvedImport>,
     /// Dynamic import patterns and their matched target files.
     pub resolved_dynamic_patterns: Vec<(fallow_types::extract::DynamicImportPattern, Vec<FileId>)>,
     /// Static member accesses (e.g., `Status.Active`).
@@ -290,11 +343,41 @@ pub struct ResolvedModule {
     /// and type-literal aliases. See `fallow_types::extract::TypeMemberTypeEntry`
     /// and issue #1785.
     pub type_member_types: Arc<[fallow_types::extract::TypeMemberTypeEntry]>,
-    /// Unresolved bare specifiers whose package `exports` entry names only
-    /// paths that do not exist, in specifier order. The resolver records the
-    /// paths so that the unresolved-import check can test them against the
-    /// ignore rules of the repository. No edge points at these paths.
+    /// Unresolved specifiers with known missing target paths, in specifier
+    /// order: a bare specifier whose package `exports` entry names only paths
+    /// that do not exist, or a specifier that a path alias substitutes. The
+    /// resolver records the paths so that the unresolved-import check can test
+    /// them against the ignore rules of the repository. No edge points at
+    /// these paths.
     pub missing_export_targets: Vec<MissingExportTarget>,
+    /// Spans of the import and `export ... from` statements of this module
+    /// that span more than one line, sorted by start and without duplicates.
+    /// A finding on a binding inside such a statement anchors on the
+    /// statement start, so a suppression comment above the statement covers
+    /// it (issue #5831). A one-line statement keeps the binding position.
+    pub multiline_statement_spans: Box<[oxc_span::Span]>,
+}
+
+/// Collect the spans of the import and `export ... from` statements of
+/// `module` that span more than one line. The line offsets of the module
+/// decide the lines.
+#[must_use]
+pub fn multiline_statement_spans(
+    module: &fallow_types::extract::ModuleInfo,
+) -> Box<[oxc_span::Span]> {
+    let line_of = |offset: u32| {
+        fallow_types::extract::byte_offset_to_line_col(&module.line_offsets, offset).0
+    };
+    let mut spans: Vec<oxc_span::Span> = module
+        .imports
+        .iter()
+        .map(|import| import.statement_span)
+        .chain(module.re_exports.iter().map(|re| re.statement_span))
+        .filter(|span| !span.is_empty() && line_of(span.start) != line_of(span.end - 1))
+        .collect();
+    spans.sort_unstable_by_key(|span| (span.start, span.end));
+    spans.dedup();
+    spans.into_boxed_slice()
 }
 
 /// A plugin path alias that applies only to the files of one workspace package.
@@ -308,10 +391,33 @@ pub struct ScopedPathAlias {
     /// The workspace root, relative to the project root. A workspace outside
     /// the project tree keeps its absolute path.
     pub scope: String,
-    /// The import prefix, for example `$lib/`.
+    /// The import prefix, for example `$lib/`. A trailing `$`, as in `react$`,
+    /// marks an exact key.
     pub prefix: String,
-    /// The replacement directory, relative to the project root.
+    /// The replacement path, relative to the project root, or a package
+    /// specifier from [`super::package_alias_replacement`].
     pub replacement: String,
+    /// The wider scope that also holds a copy of this alias, for shared source
+    /// files that the package bundles. The empty scope is the project root, and
+    /// its copy is in the project-wide `path_aliases`. `None` when only the
+    /// files inside `scope` use the alias.
+    pub fallback_scope: Option<String>,
+}
+
+/// A wildcard alias mapping from a plugin config, such as Next.js
+/// `turbopack.resolveAlias` (`"foo/*": "./stubs/*"`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct WildcardAlias {
+    /// Workspace root relative to the project root, or empty for root scope.
+    pub scope: String,
+    /// Literal prefix before `*` in the alias key (e.g. `foo/`).
+    pub find_prefix: String,
+    /// Literal suffix after `*` in the alias key (e.g. `""` or `.js`).
+    pub find_suffix: String,
+    /// Root-relative target prefix before `*` (e.g. `stubs/`).
+    pub target_prefix: String,
+    /// Target suffix after `*` (e.g. `""` or `.ts`).
+    pub target_suffix: String,
 }
 
 /// The missing paths that the `exports` map of a project package names for
@@ -333,6 +439,7 @@ impl Default for ResolvedModule {
             re_exports: vec![],
             resolved_imports: vec![],
             resolved_dynamic_imports: vec![],
+            resolved_augmentations: vec![],
             resolved_dynamic_patterns: vec![],
             member_accesses: Arc::default(),
             semantic_facts: Arc::default(),
@@ -347,6 +454,7 @@ impl Default for ResolvedModule {
             exported_factory_return_object_shapes: Arc::default(),
             type_member_types: Arc::default(),
             missing_export_targets: vec![],
+            multiline_statement_spans: Box::default(),
         }
     }
 }
@@ -391,10 +499,11 @@ pub(super) struct ResolveContext<'a> {
     /// Script and JSON extension inference, with explicit asset targets intact.
     /// Shares the broad resolver's filesystem and PnP cache.
     pub script_resolver: &'a Resolver,
-    /// CSS-only resolver with package.json `sass` and `style` conditions enabled.
-    /// Used only for stylesheet package subpaths so JS/TS imports do not
-    /// accidentally prefer CSS export branches.
-    pub style_resolver: &'a Resolver,
+    /// The resolvers of stylesheet imports, with the `style` and `sass`
+    /// conditions of package.json.
+    pub(super) style_resolvers: &'a StyleResolvers,
+    /// The stylesheets of the project.
+    pub(super) stylesheet_ids: &'a StylesheetIds,
     /// Ordered extension list used by the resolver.
     pub extensions: &'a [String],
     /// Canonical path → FileId lookup (raw paths when root is canonical).
@@ -404,13 +513,16 @@ pub(super) struct ResolveContext<'a> {
     /// Workspace name → canonical root path.
     pub workspace_roots: &'a FxHashMap<&'a str, &'a Path>,
     /// Package manifests for the root package and workspace packages.
-    pub package_manifests: &'a [PackageManifestInfo],
+    pub package_manifests: &'a super::package_manifests::PackageManifests,
     /// Whether any package scope declared a Deno import map; false skips map
     /// lookup per import.
     pub has_deno_import_maps: bool,
     /// Ordered package condition names matching the resolver configuration.
     pub condition_names: &'a [String],
-    /// Plugin-provided path aliases (prefix, replacement).
+    /// Plugin-provided path aliases (prefix, replacement). A prefix that ends in
+    /// `$`, such as `react$`, matches only the exact specifier. A replacement
+    /// is a path, or a package specifier from
+    /// [`super::package_alias_replacement`].
     pub path_aliases: &'a [(String, String)],
     /// Plugin-provided path aliases that apply only inside one workspace.
     pub scoped_path_aliases: &'a [ScopedPathAlias],
@@ -418,6 +530,8 @@ pub(super) struct ResolveContext<'a> {
     /// `@import` / `@use` specifiers. Populated from Angular's
     /// `stylePreprocessorOptions.includePaths` and equivalent settings.
     pub scss_include_paths: &'a [PathBuf],
+    /// The Sass load paths of the bundler configs.
+    pub style_load_paths: &'a [super::StyleLoadPaths],
     /// Static directory URL mappings from framework config.
     /// Each tuple is `(absolute_source_dir, normalized_url_mount)`.
     pub static_dir_mappings: &'a [(PathBuf, String)],
@@ -431,11 +545,9 @@ pub(super) struct ResolveContext<'a> {
     /// Only initialized on first miss when root is canonical. `None` when
     /// path_to_id already uses canonical paths (root is not canonical).
     pub canonical_fallback: Option<&'a CanonicalFallback<'a>>,
-    /// Dedup set for broken-tsconfig warnings. Emits one `tracing::warn!`
-    /// per unique error message instead of spamming the log with one
-    /// warning per affected file. Shared across all parallel resolver
-    /// threads via `Mutex`. Empty and unused when no tsconfig errors occur.
-    pub tsconfig_warned: &'a Mutex<FxHashSet<String>>,
+    /// The distinct errors of the tsconfig files that did not load, from all
+    /// parallel resolver threads. See [`ResolvedProject::tsconfig_errors`].
+    pub tsconfig_errors: &'a Mutex<FxHashSet<String>>,
     /// Per-analysis cache for local tsconfig discovery and JSON parsing.
     /// Import resolution calls these fallbacks for every unresolved or
     /// tsconfig-poisoned specifier, so keeping it session-local avoids
@@ -454,6 +566,7 @@ pub(super) struct ResolveContext<'a> {
 #[derive(Default)]
 pub(super) struct CanonicalizeCache {
     map: DashMap<PathBuf, Option<PathBuf>, FxBuildHasher>,
+    dirs: fallow_io::canonical_cache::CanonicalDirCache,
 }
 
 impl CanonicalizeCache {
@@ -464,7 +577,7 @@ impl CanonicalizeCache {
         if let Some(value) = self.map.get(path) {
             return value.clone();
         }
-        let value = crate::read_trace::canonicalize(path).ok();
+        let value = crate::read_trace::canonicalize_probe_with_cache(path, Some(&self.dirs)).ok();
         self.map.insert(path.to_path_buf(), value.clone());
         value
     }
@@ -477,12 +590,27 @@ impl CanonicalizeCache {
     }
 }
 
+/// Result of looking up a directory in [`TsconfigCache::nearest`].
+pub(super) enum NearestTsconfig {
+    /// This directory has not been probed yet.
+    Unknown,
+    /// This directory was probed; `Some(path)` is the nearest
+    /// `tsconfig.json` or `jsconfig.json`.
+    Found(Option<PathBuf>),
+}
+
 /// Session-local cache for tsconfig helper lookups used during import resolution.
 #[derive(Default)]
 pub(super) struct TsconfigCache {
     json: DashMap<PathBuf, Option<Arc<Value>>, FxBuildHasher>,
     chains: DashMap<PathBuf, Arc<[PathBuf]>, FxBuildHasher>,
+    merged: DashMap<PathBuf, Option<Arc<MergedTsconfig>>, FxBuildHasher>,
     output_maps: DashMap<PathBuf, Arc<TsconfigOutputMap>, FxBuildHasher>,
+    scopes:
+        DashMap<PathBuf, Option<Arc<super::tsconfig_scope::CompiledTsconfigScope>>, FxBuildHasher>,
+    references: DashMap<PathBuf, Arc<[PathBuf]>, FxBuildHasher>,
+    nearest: DashMap<PathBuf, Option<PathBuf>, FxBuildHasher>,
+    lookups: DashMap<PathBuf, super::file_attempt::ConfigLookup, FxBuildHasher>,
 }
 
 impl TsconfigCache {
@@ -504,6 +632,86 @@ impl TsconfigCache {
         let value = load(path).map(Arc::new);
         self.json.insert(path.to_path_buf(), value.clone());
         value
+    }
+
+    /// Return the merged settings of a tsconfig and its `extends` chain,
+    /// reading them through `load` on first miss.
+    pub fn merged(&self, path: &Path, load: &SourceLoader<'_>) -> Option<Arc<MergedTsconfig>> {
+        if let Some(merged) = self.merged.get(path) {
+            return merged.clone();
+        }
+        let merged = MergedTsconfig::read_with_loader(path, load).map(Arc::new);
+        self.merged.insert(path.to_path_buf(), merged.clone());
+        merged
+    }
+
+    /// Return the cached scope matcher for a normalized tsconfig path.
+    pub fn scope(
+        &self,
+        normalized_path: &Path,
+        build: impl FnOnce() -> Option<Arc<super::tsconfig_scope::CompiledTsconfigScope>>,
+    ) -> Option<Arc<super::tsconfig_scope::CompiledTsconfigScope>> {
+        if let Some(scope) = self.scopes.get(normalized_path) {
+            return scope.clone();
+        }
+        let scope = build();
+        self.scopes
+            .insert(normalized_path.to_path_buf(), scope.clone());
+        scope
+    }
+
+    /// Return the cached reference paths that exist for a tsconfig.
+    pub fn references(
+        &self,
+        tsconfig_path: &Path,
+        build: impl FnOnce() -> Vec<PathBuf>,
+    ) -> Arc<[PathBuf]> {
+        if let Some(refs) = self.references.get(tsconfig_path) {
+            return Arc::clone(&refs);
+        }
+        let refs: Arc<[PathBuf]> = build().into();
+        self.references
+            .insert(tsconfig_path.to_path_buf(), Arc::clone(&refs));
+        refs
+    }
+
+    /// Return the cached nearest `tsconfig.json` for a directory.
+    #[cfg(test)]
+    pub fn nearest(&self, dir: &Path, find: impl FnOnce() -> Option<PathBuf>) -> Option<PathBuf> {
+        if let Some(entry) = self.nearest.get(dir) {
+            return entry.clone();
+        }
+        let found = find();
+        self.nearest.insert(dir.to_path_buf(), found.clone());
+        found
+    }
+
+    /// Look up a cached nearest config entry for `dir`.
+    pub fn get_nearest(&self, dir: &Path) -> NearestTsconfig {
+        match self.nearest.get(dir) {
+            Some(entry) => NearestTsconfig::Found(entry.clone()),
+            None => NearestTsconfig::Unknown,
+        }
+    }
+
+    /// Cache the nearest config for `dir`.
+    pub fn insert_nearest(&self, dir: &Path, found: Option<PathBuf>) {
+        self.nearest.insert(dir.to_path_buf(), found);
+    }
+
+    /// Return how to look up the config of a source file, deciding it on first
+    /// miss.
+    pub fn lookup(
+        &self,
+        from_file: &Path,
+        find: impl FnOnce() -> super::file_attempt::ConfigLookup,
+    ) -> super::file_attempt::ConfigLookup {
+        if let Some(lookup) = self.lookups.get(from_file) {
+            return lookup.clone();
+        }
+        let lookup = find();
+        self.lookups.insert(from_file.to_path_buf(), lookup.clone());
+        lookup
     }
 
     /// Return the cached tsconfig chain for a source file, if one exists.
@@ -552,38 +760,68 @@ pub(super) struct DenoImportMapEntry {
     pub declaring_dir: PathBuf,
 }
 
-/// Thread-safe lazy canonical path index, built on first access.
-pub(super) struct CanonicalFallback<'a> {
-    files: &'a [fallow_types::discover::DiscoveredFile],
-    map: std::sync::OnceLock<FxHashMap<std::path::PathBuf, FileId>>,
+/// Thread-safe canonical path index, either precomputed from exact discovered
+/// symlink targets or lazily built on first access.
+pub(super) enum CanonicalFallback<'a> {
+    Lazy {
+        files: &'a [fallow_types::discover::DiscoveredFile],
+        map: std::sync::OnceLock<FxHashMap<std::path::PathBuf, FileId>>,
+    },
+    Precomputed(FxHashMap<std::path::PathBuf, FileId>),
 }
 
 impl<'a> CanonicalFallback<'a> {
     pub const fn new(files: &'a [fallow_types::discover::DiscoveredFile]) -> Self {
-        Self {
+        Self::Lazy {
             files,
             map: std::sync::OnceLock::new(),
         }
     }
 
-    /// Look up a canonical path, lazily building the index on first call.
+    /// Build a compact lookup table directly from the `(link_path, canonical_target)`
+    /// pairs recorded during discovery, avoiding a full-repository canonicalize walk.
+    pub fn from_symlink_targets(
+        targets: &[(std::path::PathBuf, std::path::PathBuf)],
+        raw_path_to_id: &FxHashMap<&Path, FileId>,
+    ) -> Option<Self> {
+        let mut pairs: Vec<(FileId, &Path)> = targets
+            .iter()
+            .filter_map(|(link, target)| {
+                raw_path_to_id
+                    .get(link.as_path())
+                    .map(|&id| (id, target.as_path()))
+            })
+            .collect();
+        if pairs.is_empty() {
+            return None;
+        }
+        // Match `canonical_file_index` tie-breaking: later `FileId` wins when
+        // multiple discovered symlinks share one canonical target.
+        pairs.sort_unstable_by_key(|(id, _)| id.0);
+        let mut map = FxHashMap::with_capacity_and_hasher(pairs.len(), FxBuildHasher);
+        for (id, target) in pairs {
+            map.insert(target.to_path_buf(), id);
+        }
+        Some(Self::Precomputed(map))
+    }
+
+    /// Look up a canonical path, lazily building the full index on first call
+    /// when symlink targets were not precomputed.
     pub fn get(&self, canonical: &Path) -> Option<FileId> {
-        let map = self.map.get_or_init(|| {
-            super::work::note_canonicalize(self.files.len() as u64);
-            tracing::debug!(
-                "intra-project symlinks detected, building canonical path index ({} files)",
-                self.files.len()
-            );
-            self.files
-                .iter()
-                .filter_map(|f| {
-                    crate::read_trace::canonicalize(&f.path)
-                        .ok()
-                        .map(|canonical| (canonical, f.id))
-                })
-                .collect()
-        });
-        map.get(canonical).copied()
+        match self {
+            Self::Precomputed(map) => map.get(canonical).copied(),
+            Self::Lazy { files, map } => {
+                let index = map.get_or_init(|| {
+                    super::work::note_canonicalize(files.len() as u64);
+                    tracing::debug!(
+                        "intra-project symlinks detected, building canonical path index ({} files)",
+                        files.len()
+                    );
+                    super::canonical_index::canonical_file_index(files)
+                });
+                index.get(canonical).copied()
+            }
+        }
     }
 }
 
@@ -597,6 +835,38 @@ mod tests {
         let files: Vec<DiscoveredFile> = vec![];
         let fallback = CanonicalFallback::new(&files);
         assert!(fallback.get(Path::new("/nonexistent")).is_none());
+    }
+
+    #[test]
+    fn from_symlink_targets_breaks_ties_by_latest_file_id_and_skips_dropped_links() {
+        let link_a = PathBuf::from("/repo/src/a.ts");
+        let link_b = PathBuf::from("/repo/src/b.ts");
+        let dropped = PathBuf::from("/repo/src/big.ts");
+        let shared_target = PathBuf::from("/repo/real/shared.ts");
+        let dropped_target = PathBuf::from("/repo/real/big.ts");
+
+        let mut raw_path_to_id: FxHashMap<&Path, FileId> = FxHashMap::default();
+        raw_path_to_id.insert(link_a.as_path(), FileId(3));
+        raw_path_to_id.insert(link_b.as_path(), FileId(7));
+
+        // Reverse order in targets must still pick FileId(7), matching `canonical_file_index`.
+        let fallback = CanonicalFallback::from_symlink_targets(
+            &[
+                (link_b.clone(), shared_target.clone()),
+                (link_a.clone(), shared_target.clone()),
+                (dropped.clone(), dropped_target.clone()),
+            ],
+            &raw_path_to_id,
+        )
+        .expect("non-empty fallback");
+        assert_eq!(fallback.get(&shared_target), Some(FileId(7)));
+        assert_eq!(fallback.get(&dropped_target), None);
+
+        // When every recorded symlink was dropped by size/minification filters, return None.
+        assert!(
+            CanonicalFallback::from_symlink_targets(&[(dropped, dropped_target)], &raw_path_to_id)
+                .is_none()
+        );
     }
 
     #[test]
@@ -685,6 +955,78 @@ mod tests {
         cache.store_chain(from_file, Arc::clone(&chain));
 
         assert!(Arc::ptr_eq(&cache.chain(from_file).unwrap(), &chain));
+    }
+
+    #[test]
+    fn tsconfig_cache_caches_references_and_nearest_once() {
+        let cache = TsconfigCache::default();
+        let tsconfig = Path::new("/project/tsconfig.json");
+        let ref_builds = std::sync::atomic::AtomicUsize::new(0);
+        let first_refs = cache.references(tsconfig, || {
+            ref_builds.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            vec![PathBuf::from("/project/packages/a/tsconfig.json")]
+        });
+        let second_refs = cache.references(tsconfig, || {
+            ref_builds.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Vec::new()
+        });
+        assert_eq!(ref_builds.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(Arc::ptr_eq(&first_refs, &second_refs));
+
+        let dir = Path::new("/project/src");
+        let nearest_calls = std::sync::atomic::AtomicUsize::new(0);
+        assert_eq!(
+            cache.nearest(dir, || {
+                nearest_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Some(tsconfig.to_path_buf())
+            }),
+            Some(tsconfig.to_path_buf())
+        );
+        assert_eq!(
+            cache.nearest(dir, || {
+                nearest_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                None
+            }),
+            Some(tsconfig.to_path_buf())
+        );
+        assert_eq!(nearest_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        let missing_dir = Path::new("/project/none");
+        let miss_calls = std::sync::atomic::AtomicUsize::new(0);
+        assert_eq!(
+            cache.nearest(missing_dir, || {
+                miss_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                None
+            }),
+            None
+        );
+        assert_eq!(
+            cache.nearest(missing_dir, || {
+                miss_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Some(tsconfig.to_path_buf())
+            }),
+            None
+        );
+        assert_eq!(miss_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        let scope_misses = std::sync::atomic::AtomicUsize::new(0);
+        assert!(
+            cache
+                .scope(tsconfig, || {
+                    scope_misses.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    None
+                })
+                .is_none()
+        );
+        assert!(
+            cache
+                .scope(tsconfig, || {
+                    scope_misses.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    None
+                })
+                .is_none()
+        );
+        assert_eq!(scope_misses.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     /// Both caches are read concurrently by rayon workers during resolution.

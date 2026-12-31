@@ -8,7 +8,9 @@ use super::*;
 use std::path::PathBuf;
 
 fn tokenize_css(code: &str) -> Vec<SourceToken> {
-    tokenize_file(&PathBuf::from("test.css"), code, false).tokens
+    tokenize_file(&PathBuf::from("test.css"), code, false)
+        .tokens
+        .to_tokens()
 }
 
 /// The token values of every `NumericLiteral` / `Identifier` token, in order.
@@ -16,7 +18,7 @@ fn value_tokens(tokens: &[SourceToken]) -> Vec<String> {
     tokens
         .iter()
         .filter_map(|t| match &t.kind {
-            TokenKind::NumericLiteral(v) | TokenKind::Identifier(v) => Some(v.clone()),
+            TokenKind::NumericLiteral(v) | TokenKind::Identifier(v, _) => Some(v.clone()),
             _ => None,
         })
         .collect()

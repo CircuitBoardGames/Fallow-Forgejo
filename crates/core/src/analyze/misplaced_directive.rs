@@ -33,7 +33,7 @@ use fallow_types::extract::{MisplacedDirectiveSite, ModuleInfo};
 use crate::discover::FileId;
 use crate::graph::ModuleGraph;
 use crate::results::MisplacedDirective;
-use crate::suppress::{IssueKind, SuppressionContext};
+use crate::suppress::{Rule, SuppressionContext};
 
 use super::{LineOffsetsMap, byte_offset_to_line_col};
 
@@ -55,7 +55,7 @@ const USE_SERVER: &str = "use server";
 /// [`ModuleInfo::misplaced_directives`](fallow_types::extract::ModuleInfo) is
 /// resolved to a `(line, col)` via [`byte_offset_to_line_col`] and emitted as a
 /// [`MisplacedDirective`] anchored at the offending statement. Suppression is
-/// routed through [`SuppressionContext`] with [`IssueKind::MisplacedDirective`]
+/// routed through [`SuppressionContext`] with [`Rule::MisplacedDirective`]
 /// so a `// fallow-ignore-next-line misplaced-directive` comment works and is
 /// recorded as consumed.
 #[must_use]
@@ -74,7 +74,7 @@ pub fn find_misplaced_directives(
 
     let mut findings = Vec::new();
     for module in modules {
-        if module.misplaced_directives.is_empty() {
+        if module.misplaced_directives().is_empty() {
             continue;
         }
         let Some(path) = path_by_id.get(&module.file_id) else {
@@ -94,7 +94,7 @@ pub fn find_misplaced_directives(
 
 fn path_by_file_id(graph: &ModuleGraph) -> FxHashMap<FileId, &Path> {
     graph
-        .modules
+        .modules()
         .iter()
         .map(|module| (module.file_id, module.path.as_path()))
         .collect()
@@ -107,10 +107,10 @@ fn append_misplaced_directives_for_module(
     line_offsets_by_file: &LineOffsetsMap<'_>,
     findings: &mut Vec<MisplacedDirective>,
 ) {
-    for site in &module.misplaced_directives {
+    for site in module.misplaced_directives() {
         let (line, col) =
             byte_offset_to_line_col(line_offsets_by_file, module.file_id, site.span_start);
-        if suppressions.is_suppressed(module.file_id, line, IssueKind::MisplacedDirective) {
+        if suppressions.is_suppressed(module.file_id, line, Rule::MisplacedDirective) {
             continue;
         }
         findings.push(build_misplaced_directive(path, site, line, col));

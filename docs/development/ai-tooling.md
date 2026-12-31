@@ -4,13 +4,14 @@ Fallow supports multiple agent hosts through one canonical knowledge model.
 
 ## Canonical layers
 
-- `AGENTS.md` is the compact Codex router.
+- `AGENTS.md` is the compact host-neutral router (consumed by Codex, OpenCode, Gemini CLI, Antigravity, Grok Build, GitHub Copilot, and other Agent Skills hosts).
 - `CLAUDE.md` is the compact Claude router.
 - `docs/` contains durable, host-neutral knowledge.
-- `.agents/skills/<name>/SKILL.md` contains the authored maintainer workflow.
+- `.agents/skills/<name>/SKILL.md` contains the authored maintainer workflow, consumed directly by Codex and every other Agent Skills host.
 - `.claude/skills/<name>/SKILL.md` is a generated Claude adapter.
 - `.agents/agents/<name>.md` contains the authored reviewer agent definitions.
 - `.claude/agents/<name>.md` is a generated Claude adapter.
+- `.codex/agents/<name>.toml` is a generated Codex custom agent.
 - `.agents/rules/` contains shared review constraints and routes loaded by skills.
 - `.claude/rules/` contains curated, short Claude constraints and routes.
   Both rule trees are classified and checked by the knowledge manifest.
@@ -18,8 +19,15 @@ Fallow supports multiple agent hosts through one canonical knowledge model.
   runtime rules.
 - Nested `AGENTS.md` files add subsystem-specific instructions.
 
-Codex reads `.agents/skills` and `.agents/agents` directly. There is no
-`.codex/skills` source and no sibling-checkout dependency.
+Codex, OpenCode, Gemini CLI, Antigravity, Grok Build, and GitHub Copilot read
+`.agents/skills` directly. Generated adapters exist only for surfaces that a
+host does not discover from `.agents/`: `.claude/skills`, `.claude/agents`, and
+`.codex/agents/*.toml`. Codex loads custom agents only from
+`.codex/agents/*.toml`, so the generator writes one TOML file for each agent
+in `.agents/agents`. The TOML file has the `name`, `description`, and
+`developer_instructions` keys. The Claude `tools` and `model` keys have no
+Codex equivalent, so a Codex agent uses the settings of the parent session.
+There is no `.codex/skills` source and no sibling-checkout dependency.
 
 ## Adapter contract
 
@@ -30,13 +38,14 @@ npm run generate:agent-adapters
 npm run check:agent-adapters
 ```
 
-The generator owns the Claude adapter bytes and marks them as generated.
+The generator owns the Claude and Codex adapter bytes and marks them as
+generated.
 Hand-edit the canonical `.agents/skills` or `.agents/agents` source, regenerate,
 then commit both surfaces. CI runs check mode and rejects drift.
 
 The generator writes expected adapter destinations from canonical sources,
 whether or not Git tracks those destinations. For generated files under
-`.claude` that no longer have a canonical source, tracked status controls
+`.claude` or `.codex` that no longer have a canonical source, tracked status controls
 cleanup. Check mode reports untracked stale files, and generate mode leaves
 them alone. These files may belong to a local host installation.
 
@@ -64,7 +73,7 @@ such as `agents/openai.yaml` stay in the released tree.
   uncommitted edit that its released file does not have. It names the released
   file that should take the edit.
 - A new released skill also needs an entry in `SKILLS` in
-  `crates/cli/build.rs` and in `RELEASED_SKILLS` in
+  `crates/output/build/embed_skills.rs` and in `RELEASED_SKILLS` in
   `crates/cli/src/agent_install/skill.rs`. `scripts/repository-policy.test.mjs`
   fails when the three lists differ.
 - `npm run generate:contracts` writes the generated tables into the released
@@ -77,9 +86,15 @@ such as `agents/openai.yaml` stay in the released tree.
 `scripts/generate-agent-docs.mjs` regenerates the tables in the published
 fallow skill tree from the `fallow schema` capability manifest. Identity columns
 regenerate on every run. Curated columns (command `Purpose` and `Key Flags`,
-the `Description` on issue types, MCP tools, MCP resources, and CLI flags, and
-the dead-code filter `Issue Type`) are hand-owned: an existing cell is preserved
+the `Description` on rules, MCP tools and MCP resources, and the
+dead-code filter `Rule`) are hand-owned: an existing cell is preserved
 verbatim and only a new row is seeded from the manifest.
+
+The `Description` of a CLI flag is not curated. The generator writes it from
+the long help of the flag (`long_description` in `fallow schema`), or from the
+short help when the flag has no long help. To change a flag description, edit
+the doc comment of the flag in `crates/cli/src`. Put a detail that is too long
+for `-h` in a second paragraph: clap shows it only in `--help`.
 
 A preserved cell can become stale when the manifest text changes.
 `scripts/agent-doc-curated-seeds.json` records the seed each curated cell was
@@ -94,6 +109,23 @@ skill tree, so the gate never modifies the published skills.
 
 A drifted seed is a prompt to review, not an automatic rewrite. Read the
 published cell, correct the prose when it no longer holds, then re-record.
+
+## Released skill behavioral evals
+
+`scripts/skill-eval.mjs` evaluates the released `fallow` and `fallow-setup`
+skills in isolated temporary TypeScript and Git workspaces. A `PATH` shim
+records every `fallow` invocation as JSONL and blocks interactive or
+host-mutating calls (`watch`, `telemetry enable`, `feedback --yes`, and
+unplanned `mutation`; `mutation --plan` and `mutation inspect` stay allowed).
+Deterministic graders verify runner exit status, command traces, valid JSON
+payloads, read-only workspace snapshots, and output-derived facts.
+
+- `npm run check:skill-evals` verifies every case's reference sequence and
+  negative controls offline against the built `fallow` binary.
+- `node scripts/skill-eval.mjs --runner codex --compare --format markdown`
+  (or `--runner claude`, `--runner opencode`, `--runner gemini`, or `--runner command --runner-cmd <cmd>`) runs each
+  case without the skill (`baseline`) and with an isolated copy of the released
+  skill (`treatment`), then reports pass-rate and safety deltas.
 
 ## Fresh-clone contract
 

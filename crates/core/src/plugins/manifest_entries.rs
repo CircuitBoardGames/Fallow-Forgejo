@@ -20,6 +20,7 @@ use std::path::{Path, PathBuf};
 use fallow_config::{
     ExternalPluginDef, ManifestCondition, ManifestEntryRule, ManifestFieldPath,
     ManifestFieldSegment, ManifestFormat, ManifestPathPart, ManifestPathTemplate,
+    glob_validation::MAX_GLOB_BYTES,
 };
 use serde_json::Value;
 
@@ -32,12 +33,13 @@ use super::config_parser::normalize_config_path;
 const MAX_MANIFEST_FIELD_VALUES: usize = 1_024;
 
 /// Maximum number of concrete paths one entry template may produce per manifest.
+/// Each concrete path is a glob of at most [`MAX_GLOB_BYTES`] bytes.
 const MAX_MANIFEST_ENTRY_EXPANSIONS: usize = 4_096;
 
 /// A kind of `manifestEntries` diagnostic, kebab-serialized for agents that
 /// branch on it. Centralizes the vocabulary shared by the production warn path
 /// (`evaluate_manifest_entries`) and the agent-facing check path
-/// (`check_manifest_entries` / `fallow plugin-check`).
+/// (`check_manifest_entries` / `fallow config plugins`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WarningKind {
     /// The `manifests` glob matched zero files.
@@ -196,7 +198,7 @@ pub struct RuleReport {
 
 /// Evaluate every `manifestEntries` rule on an active external plugin, returning
 /// the root-relative entry patterns to seed. Delegates to the shared
-/// `build_rule_report` so the seeded set and the `fallow plugin-check` report
+/// `build_rule_report` so the seeded set and the `fallow config plugins` report
 /// are computed by identical logic, then re-emits each report warning as a
 /// `tracing::warn!` (the loud stderr behavior is preserved).
 ///
@@ -205,34 +207,46 @@ pub struct RuleReport {
 /// plugin detection's file-existence fallback) to find them. Manifests under
 /// gitignored / `node_modules` directories are intentionally invisible.
 #[must_use]
-pub(crate) fn evaluate_manifest_entries(ext: &ExternalPluginDef, root: &Path) -> Vec<PathRule> {
+pub(crate) fn evaluate_manifest_entries(
+    ext: &ExternalPluginDef,
+    root: &Path,
+    ignored_workspaces: Option<(&Path, &fallow_config::BoundIgnoreWorkspacesSnapshot)>,
+) -> Vec<PathRule> {
     let mut out = Vec::new();
     for rule in &ext.manifest_entries {
-        let report = build_rule_report(rule, root);
+        let report = build_rule_report(rule, root, ignored_workspaces);
         for manifest in &report.matched {
             for seed in &manifest.seeded {
                 out.push(PathRule::new(seed.clone()));
             }
         }
-        emit_report_warnings(&ext.name, &report);
+        emit_report_warnings(root, &ext.name, &report);
     }
     out
 }
 
 /// Evaluate every `manifestEntries` rule and return the STRUCTURED report per
 /// rule, without seeding or warning. This is the read-only dry-run the
-/// `fallow plugin-check` command surfaces to agents.
+/// `fallow config plugins` command surfaces to agents.
 #[must_use]
-pub fn check_manifest_entries(ext: &ExternalPluginDef, root: &Path) -> Vec<RuleReport> {
+pub fn check_manifest_entries(
+    ext: &ExternalPluginDef,
+    root: &Path,
+    ignored_workspaces: Option<(&Path, &fallow_config::BoundIgnoreWorkspacesSnapshot)>,
+) -> Vec<RuleReport> {
     ext.manifest_entries
         .iter()
-        .map(|rule| build_rule_report(rule, root))
+        .map(|rule| build_rule_report(rule, root, ignored_workspaces))
         .collect()
 }
 
 /// The shared core: walk manifests, gate on `when`, seed entries, and collect
 /// diagnostics into a [`RuleReport`]. Deterministically ordered.
-fn build_rule_report(rule: &ManifestEntryRule, root: &Path) -> RuleReport {
+fn build_rule_report(
+    rule: &ManifestEntryRule,
+    root: &Path,
+    ignored_workspaces: Option<(&Path, &fallow_config::BoundIgnoreWorkspacesSnapshot)>,
+) -> RuleReport {
     let mut report = RuleReport {
         manifests: rule.manifests.clone(),
         manifests_matched: Vec::new(),
@@ -248,7 +262,9 @@ fn build_rule_report(rule: &ManifestEntryRule, root: &Path) -> RuleReport {
         return report;
     }
 
-    let Ok(glob) = fallow_config::compile_path_glob(&rule.manifests) else {
+    let compiled = fallow_config::compile_path_glob(&rule.manifests).ok();
+    let Some(matcher) = compiled.and_then(|glob| fallow_config::try_compile_matcher(&glob).ok())
+    else {
         // Glob validity is enforced at config load; a compile failure here is
         // defensive and, like a non-matching glob, seeds nothing.
         report.warnings.push(CheckWarning::glob(
@@ -257,7 +273,6 @@ fn build_rule_report(rule: &ManifestEntryRule, root: &Path) -> RuleReport {
         ));
         return report;
     };
-    let matcher = glob.compile_matcher();
 
     let referenced = referenced_field_paths(rule);
     let mut resolved: BTreeMap<&str, bool> =
@@ -266,13 +281,12 @@ fn build_rule_report(rule: &ManifestEntryRule, root: &Path) -> RuleReport {
     let mut parsed = 0usize;
     let mut gate_errors = 0usize;
 
-    for file in discover_manifest_paths(root, &matcher) {
+    for file in discover_manifest_paths(root, &matcher, ignored_workspaces) {
         let rel_manifest = root_relative_forward_slash(&file, root)
             .unwrap_or_else(|| file.to_string_lossy().replace('\\', "/"));
         report.manifests_matched.push(rel_manifest.clone());
 
-        let manifest: Value = match std::fs::read_to_string(&file)
-            .ok()
+        let manifest: Value = match crate::discover::project_read::read_project_file(root, &file)
             .and_then(|source| parse_manifest(&source, rule.format))
         {
             Some(value) => value,
@@ -463,26 +477,26 @@ fn seed_rule_entries(
 }
 
 /// Re-emit a rule report's warnings as `tracing::warn!` on the production path.
-fn emit_report_warnings(plugin_name: &str, report: &RuleReport) {
+fn emit_report_warnings(root: &Path, plugin_name: &str, report: &RuleReport) {
     for warning in &report.warnings {
-        match warning.kind {
-            WarningKind::EntriesEmpty => tracing::warn!(
+        let message = match warning.kind {
+            WarningKind::EntriesEmpty => format!(
                 "Plugin '{plugin_name}': manifestEntries rule for '{}' has an empty 'entries' \
                  list; it seeds nothing.",
                 report.manifests
             ),
-            WarningKind::ManifestsMatchedNone => tracing::warn!(
+            WarningKind::ManifestsMatchedNone => format!(
                 "Plugin '{plugin_name}': manifestEntries 'manifests' glob '{}' matched no files. \
                  Check the glob and whether the manifests live under an ignored directory.",
                 report.manifests
             ),
-            WarningKind::ManifestParseFailed => tracing::warn!(
+            WarningKind::ManifestParseFailed => format!(
                 "Plugin '{plugin_name}': manifestEntries skipped manifest '{}' (glob '{}') because \
                  it could not be read or parsed using the rule's declared format.",
                 warning.manifest.as_deref().unwrap_or(""),
                 report.manifests
             ),
-            WarningKind::FieldValuesLimitExceeded => tracing::warn!(
+            WarningKind::FieldValuesLimitExceeded => format!(
                 "Plugin '{plugin_name}': manifestEntries field path '{}' in manifest '{}' exceeded \
                  the traversal value limit of {}. The affected gate or template was skipped without \
                  partial seeding.",
@@ -493,7 +507,7 @@ fn emit_report_warnings(plugin_name: &str, report: &RuleReport) {
                     .expansion_limit()
                     .unwrap_or(MAX_MANIFEST_FIELD_VALUES)
             ),
-            WarningKind::EntryExpansionLimitExceeded => tracing::warn!(
+            WarningKind::EntryExpansionLimitExceeded => format!(
                 "Plugin '{plugin_name}': manifestEntries template '{}' in manifest '{}' exceeded \
                  the concrete entry limit of {}. No entries were seeded from that template.",
                 warning.entry.as_deref().unwrap_or(""),
@@ -503,25 +517,27 @@ fn emit_report_warnings(plugin_name: &str, report: &RuleReport) {
                     .expansion_limit()
                     .unwrap_or(MAX_MANIFEST_ENTRY_EXPANSIONS)
             ),
-            WarningKind::WhenExcludedAll => tracing::warn!(
+            WarningKind::WhenExcludedAll => format!(
                 "Plugin '{plugin_name}': manifestEntries 'when' gate excluded all matched \
                  manifest(s) for glob '{}'. No entries were seeded.",
                 report.manifests
             ),
-            WarningKind::FieldPathUnresolved => tracing::warn!(
+            WarningKind::FieldPathUnresolved => format!(
                 "Plugin '{plugin_name}': manifestEntries field path '{}' resolved in none of the \
                  gated manifest(s). Likely a typo in a 'when' key or a ${{...}} interpolation.",
                 warning.field_path.as_deref().unwrap_or("")
             ),
-            WarningKind::EntryOutsideRoot => tracing::warn!(
+            WarningKind::EntryOutsideRoot => format!(
                 "Plugin '{plugin_name}': manifestEntries entry '{}' (from manifest '{}') resolved \
                  outside the project root and was skipped.",
                 warning.entry.as_deref().unwrap_or(""),
                 warning.manifest.as_deref().unwrap_or("")
             ),
             // Check-only; never produced by build_rule_report.
-            WarningKind::SeededPathsMissing => {}
-        }
+            WarningKind::SeededPathsMissing => continue,
+        };
+        crate::discover::project_read::record_traced_warning(Some(root), None, message.clone());
+        tracing::warn!("{message}");
     }
 }
 
@@ -551,6 +567,11 @@ fn referenced_field_paths(rule: &ManifestEntryRule) -> Vec<ManifestFieldPath> {
     paths
 }
 
+/// The byte length of the longest of `paths`.
+fn longest(paths: &[String]) -> usize {
+    paths.iter().map(String::len).max().unwrap_or(0)
+}
+
 /// Expand `${dotted.field}` interpolations in a path against a manifest, fanning
 /// out over string / array field values. Returns an empty vec when any
 /// interpolation resolves to nothing (a missing field seeds nothing).
@@ -558,45 +579,42 @@ fn expand_interpolations(
     path: &ManifestPathTemplate,
     manifest: &Value,
 ) -> Result<Vec<String>, ExpansionError> {
+    let too_large = || ExpansionError::EntryPaths {
+        template: path.as_str().to_string(),
+    };
     let mut expanded = vec![String::new()];
     for part in path.parts() {
-        match part {
-            ManifestPathPart::Literal(literal) => {
-                for value in &mut expanded {
-                    value.push_str(literal);
-                }
-            }
-            ManifestPathPart::Field(field) => {
-                let values = field_segment_values(manifest, field)?;
-                if values.is_empty() {
-                    return Ok(Vec::new());
-                }
-
-                let Some(next_len) = expanded.len().checked_mul(values.len()) else {
-                    return Err(ExpansionError::EntryPaths {
-                        template: path.as_str().to_string(),
-                    });
-                };
-                if next_len > MAX_MANIFEST_ENTRY_EXPANSIONS {
-                    return Err(ExpansionError::EntryPaths {
-                        template: path.as_str().to_string(),
-                    });
-                }
-
-                let mut next = Vec::with_capacity(next_len);
-                for prefix in &expanded {
-                    for value in &values {
-                        let mut concrete = String::with_capacity(prefix.len() + value.len());
-                        concrete.push_str(prefix);
-                        concrete.push_str(value);
-                        next.push(concrete);
-                    }
-                }
-                expanded = next;
-            }
+        let values = match part {
+            ManifestPathPart::Literal(literal) => vec![literal.clone()],
+            ManifestPathPart::Field(field) => field_segment_values(manifest, field)?,
+        };
+        if values.is_empty() {
+            return Ok(Vec::new());
         }
+        expanded = append_each(&expanded, &values).ok_or_else(too_large)?;
     }
     Ok(expanded)
+}
+
+/// Each of `prefixes` followed by each of `values`. Returns `None` when the
+/// result has more than [`MAX_MANIFEST_ENTRY_EXPANSIONS`] paths or a path
+/// longer than [`MAX_GLOB_BYTES`].
+fn append_each(prefixes: &[String], values: &[String]) -> Option<Vec<String>> {
+    let count = prefixes.len().checked_mul(values.len())?;
+    if count > MAX_MANIFEST_ENTRY_EXPANSIONS || longest(prefixes) + longest(values) > MAX_GLOB_BYTES
+    {
+        return None;
+    }
+    let mut next = Vec::with_capacity(count);
+    for prefix in prefixes {
+        for value in values {
+            let mut concrete = String::with_capacity(prefix.len() + value.len());
+            concrete.push_str(prefix);
+            concrete.push_str(value);
+            next.push(concrete);
+        }
+    }
+    Some(next)
 }
 
 /// The path-segment string values a field yields: a string or number yields
@@ -717,28 +735,66 @@ fn push_field_value<'a>(
 /// Walk `root` (respecting `.gitignore`, skipping `node_modules`) and return the
 /// absolute paths of files whose root-relative path matches `matcher`. Bounded
 /// to the manifest glob; runs only when an active plugin declares manifestEntries.
-fn discover_manifest_paths(root: &Path, matcher: &globset::GlobMatcher) -> Vec<PathBuf> {
+fn discover_manifest_paths(
+    root: &Path,
+    matcher: &fallow_config::PathMatcher,
+    ignored_workspaces: Option<(&Path, &fallow_config::BoundIgnoreWorkspacesSnapshot)>,
+) -> Vec<PathBuf> {
+    crate::discover::project_read::record_traced_walk_dir(root);
     let mut out = Vec::new();
     let canonical_root = root.canonicalize().ok();
-    let walker = fallow_config::source_walk_builder(root)
-        .filter_entry(|entry| entry.file_name() != "node_modules")
-        .build();
+    let filter_ignored = ignored_workspaces.map(|(project_root, snapshot)| {
+        (
+            project_root.to_path_buf(),
+            dunce::canonicalize(project_root).ok(),
+            snapshot.clone(),
+        )
+    });
+    let walk_ignored = filter_ignored.clone();
+    let walker = fallow_config::source_walk_builder(root, move |entry| {
+        if entry.file_name() == "node_modules" {
+            return false;
+        }
+        if entry.file_type().is_some_and(|ft| ft.is_dir())
+            && let Some((project_root, _, snapshot)) = walk_ignored.as_ref()
+            && entry
+                .path()
+                .strip_prefix(project_root)
+                .is_ok_and(|rel| snapshot.is_prunable_relative(rel))
+        {
+            return false;
+        }
+        true
+    })
+    .build();
     for entry in walker.flatten() {
         let Some(file_type) = entry.file_type() else {
             continue;
         };
         if file_type.is_dir() {
+            crate::discover::project_read::record_traced_walk_dir(entry.path());
             continue;
         }
         let path = entry.path();
-        if file_type.is_symlink()
-            && !is_contained_regular_file_symlink(path, canonical_root.as_deref())
+        if let Some((project_root, canonical_project_root, snapshot)) = filter_ignored.as_ref()
+            && snapshot.is_ignored_abs(project_root, canonical_project_root.as_deref(), path)
         {
-            tracing::debug!(
-                path = %path.display(),
-                "skipping manifest symlink with a broken, non-file, or outside-root target"
-            );
             continue;
+        }
+        if file_type.is_symlink() {
+            let Some(target) = contained_regular_file_symlink(path, canonical_root.as_deref())
+            else {
+                tracing::debug!(
+                    path = %path.display(),
+                    "skipping manifest symlink with a broken, non-file, or outside-root target"
+                );
+                continue;
+            };
+            if let Some((project_root, canonical_project_root, snapshot)) = filter_ignored.as_ref()
+                && snapshot.is_ignored_abs(project_root, canonical_project_root.as_deref(), &target)
+            {
+                continue;
+            }
         }
         if let Some(rel) = root_relative_forward_slash(path, root)
             && matcher.is_match(Path::new(&rel))
@@ -753,14 +809,11 @@ fn discover_manifest_paths(root: &Path, matcher: &globset::GlobMatcher) -> Vec<P
     out
 }
 
-fn is_contained_regular_file_symlink(path: &Path, canonical_root: Option<&Path>) -> bool {
-    let Some(root) = canonical_root else {
-        return false;
-    };
-    let Ok(target) = path.canonicalize() else {
-        return false;
-    };
-    target.starts_with(root) && target.metadata().is_ok_and(|metadata| metadata.is_file())
+fn contained_regular_file_symlink(path: &Path, canonical_root: Option<&Path>) -> Option<PathBuf> {
+    let root = canonical_root?;
+    let target = path.canonicalize().ok()?;
+    (target.starts_with(root) && target.metadata().is_ok_and(|metadata| metadata.is_file()))
+        .then_some(target)
 }
 
 /// Root-relative forward-slash string for a discovered (absolute) path, or
@@ -920,7 +973,7 @@ mod tests {
         let mut manifest_rule = rule("**/manifest.json", &[], vec![seed("index.ts", &[])]);
         manifest_rule.when = BTreeMap::from([exists("main", false)]);
 
-        let reports = check_manifest_entries(&plugin_with(vec![manifest_rule]), root);
+        let reports = check_manifest_entries(&plugin_with(vec![manifest_rule]), root, None);
         assert!(reports[0].warnings.is_empty());
         assert!(reports[0].matched[0].when_passed);
         assert_eq!(reports[0].matched[0].seeded, vec!["plugins/alpha/index.ts"]);
@@ -991,6 +1044,25 @@ mod tests {
     }
 
     #[test]
+    fn a_manifest_value_that_makes_a_path_too_long_is_an_explicit_error() {
+        let numbers: Vec<Value> = (0..64).map(Value::from).collect();
+        let manifest = serde_json::json!({
+            "part": "y".repeat(1_000),
+            "a": numbers,
+            "b": numbers,
+        });
+        let path = format!("${{a}}/${{b}}{}", "${part}".repeat(30));
+
+        let result = expand_interpolations(&template(&path), &manifest);
+
+        let bytes: usize = result
+            .as_ref()
+            .map_or(0, |paths| paths.iter().map(String::len).sum());
+        assert!(bytes < 1 << 20, "{bytes} bytes of entry paths");
+        assert_eq!(result, Err(ExpansionError::EntryPaths { template: path }));
+    }
+
+    #[test]
     fn evaluate_seeds_relative_to_manifest_dir_with_when_and_fanout() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
@@ -1008,7 +1080,6 @@ mod tests {
         .unwrap();
 
         let ext = ExternalPluginDef {
-            schema: None,
             name: "kibana".to_string(),
             detection: None,
             enablers: vec![],
@@ -1036,9 +1107,10 @@ mod tests {
             tooling_dependencies: vec![],
             used_exports: vec![],
             used_class_members: vec![],
+            ..Default::default()
         };
 
-        let rules = evaluate_manifest_entries(&ext, root);
+        let rules = evaluate_manifest_entries(&ext, root, None);
         let paths: Vec<&str> = rules.iter().map(|r| r.pattern.as_str()).collect();
 
         // browser:true seeds public; server:false does NOT seed server; extraPublicDirs fans out.
@@ -1071,7 +1143,7 @@ mod tests {
             vec![seed("${content_scripts[*].js}", &[])],
         )]);
 
-        let reports = check_manifest_entries(&ext, root);
+        let reports = check_manifest_entries(&ext, root, None);
         assert!(reports[0].warnings.is_empty());
         assert_eq!(
             reports[0].matched[0].seeded,
@@ -1085,7 +1157,6 @@ mod tests {
 
     fn plugin_with(rules: Vec<ManifestEntryRule>) -> ExternalPluginDef {
         ExternalPluginDef {
-            schema: None,
             name: "kibana".to_string(),
             detection: None,
             enablers: vec![],
@@ -1098,6 +1169,7 @@ mod tests {
             tooling_dependencies: vec![],
             used_exports: vec![],
             used_class_members: vec![],
+            ..Default::default()
         }
     }
 
@@ -1155,10 +1227,10 @@ mod tests {
             &plugins.join("broken-kibana.jsonc"),
         );
 
-        let matcher = globset::Glob::new("**/*-kibana.jsonc")
-            .unwrap()
-            .compile_matcher();
-        let paths = discover_manifest_paths(root, &matcher);
+        let matcher =
+            fallow_config::try_compile_matcher(&globset::Glob::new("**/*-kibana.jsonc").unwrap())
+                .expect("test glob compiles");
+        let paths = discover_manifest_paths(root, &matcher, None);
         let relative: Vec<String> = paths
             .iter()
             .filter_map(|path| root_relative_forward_slash(path, root))
@@ -1203,7 +1275,7 @@ mod tests {
             ],
         )]);
 
-        let reports = check_manifest_entries(&ext, root);
+        let reports = check_manifest_entries(&ext, root, None);
         assert_eq!(reports.len(), 1);
         let report = &reports[0];
         assert!(
@@ -1250,7 +1322,7 @@ mod tests {
             vec![seed("public/index.ts", &[])],
         )]);
 
-        let reports = check_manifest_entries(&ext, root);
+        let reports = check_manifest_entries(&ext, root, None);
         assert_eq!(
             reports[0].manifests_matched,
             vec!["plugins/alpha/kibana.jsonc".to_string()]
@@ -1265,7 +1337,7 @@ mod tests {
             &[],
             vec![seed("public/index.ts", &[])],
         )]);
-        let reports = check_manifest_entries(&ext, dir.path());
+        let reports = check_manifest_entries(&ext, dir.path(), None);
         assert!(kinds(&reports).contains(&WarningKind::ManifestsMatchedNone));
         assert_eq!(
             reports[0].warnings[0].glob.as_deref(),
@@ -1288,7 +1360,7 @@ mod tests {
             // typo: plugin.extarPublicDirs does not exist
             vec![seed("${plugin.extarPublicDirs}/index.ts", &[])],
         )]);
-        let reports = check_manifest_entries(&ext, root);
+        let reports = check_manifest_entries(&ext, root, None);
         let warn = reports[0]
             .warnings
             .iter()
@@ -1315,7 +1387,7 @@ mod tests {
             vec![seed("static.ts", &[]), seed("${entries}/index.ts", &[])],
         )]);
 
-        let reports = check_manifest_entries(&ext, root);
+        let reports = check_manifest_entries(&ext, root, None);
         let warning = reports[0]
             .warnings
             .iter()
@@ -1355,7 +1427,7 @@ mod tests {
             vec![seed("index.ts", &[])],
         )]);
 
-        let reports = check_manifest_entries(&ext, root);
+        let reports = check_manifest_entries(&ext, root, None);
         assert!(
             kinds(&reports).contains(&WarningKind::FieldValuesLimitExceeded),
             "wildcard fan-out must report its explicit bound"
@@ -1377,7 +1449,7 @@ mod tests {
             &[("type", Value::String("plugin".into()))],
             vec![seed("public/index.ts", &[])],
         )]);
-        let reports = check_manifest_entries(&ext, root);
+        let reports = check_manifest_entries(&ext, root, None);
         assert!(kinds(&reports).contains(&WarningKind::WhenExcludedAll));
     }
 
@@ -1392,7 +1464,7 @@ mod tests {
             &[("type", Value::String("plugin".into()))],
             vec![seed("public/index.ts", &[])],
         )]);
-        let reports = check_manifest_entries(&ext, root);
+        let reports = check_manifest_entries(&ext, root, None);
         let warn = reports[0]
             .warnings
             .iter()
@@ -1420,7 +1492,7 @@ mod tests {
             // escapes root -> one entry-outside-root warning per manifest.
             vec![seed("../../../../escape/index.ts", &[])],
         )]);
-        let reports = check_manifest_entries(&ext, root);
+        let reports = check_manifest_entries(&ext, root, None);
         let r = &reports[0];
         // manifests_matched and the per-file warnings are sorted, not walk order.
         let mut sorted = r.manifests_matched.clone();
@@ -1453,7 +1525,7 @@ mod tests {
             // escapes above root from plugins/alpha
             vec![seed("../../../../escape/index.ts", &[])],
         )]);
-        let reports = check_manifest_entries(&ext, root);
+        let reports = check_manifest_entries(&ext, root, None);
         let warn = reports[0]
             .warnings
             .iter()
@@ -1461,5 +1533,42 @@ mod tests {
             .expect("entry-outside-root warning");
         assert!(warn.entry.as_deref().is_some_and(|e| e.contains("escape")));
         assert_eq!(warn.manifest.as_deref(), Some("plugins/alpha/kibana.jsonc"));
+    }
+
+    #[test]
+    fn manifest_walk_skips_ignored_workspaces() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write_manifest(
+            root,
+            "packages/app/routes.json",
+            r#"{"entry":"src/app.ts"}"#,
+        );
+        write_manifest(root, "packages/old/routes.json", "{invalid json");
+
+        let matcher = fallow_config::IgnoreWorkspacesMatcher::compile(&["packages/old".to_owned()]);
+        matcher.bind(
+            root,
+            &[root.join("packages/app")],
+            &[root.join("packages/old")],
+            1,
+        );
+        let snapshot = matcher.snapshot_for(root);
+
+        let ext = plugin_with(vec![rule(
+            "packages/*/routes.json",
+            &[],
+            vec![seed("{{entry}}", &[])],
+        )]);
+        let reports = check_manifest_entries(&ext, root, Some((root, &snapshot)));
+        assert_eq!(
+            reports[0].manifests_matched,
+            vec!["packages/app/routes.json"]
+        );
+        assert!(
+            reports[0].warnings.is_empty(),
+            "malformed manifest in ignored workspace must not warn: {:?}",
+            reports[0].warnings
+        );
     }
 }

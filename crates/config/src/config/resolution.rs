@@ -1,17 +1,19 @@
+use fallow_types::sort_rows;
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
-use globset::{Glob, GlobMatcher};
-use schemars::JsonSchema;
+use globset::Glob;
+
+use crate::PathMatcher;
 use serde::{Deserialize, Serialize};
 
 use super::boundaries::ResolvedBoundaryConfig;
-use super::duplicates_config::DuplicatesConfig;
+use super::duplication_config::DuplicationConfig;
 use super::entry_effect::EntryEffectRecord;
 use super::flags::FlagsConfig;
 use super::format::OutputFormat;
-use super::glob_validation::compile_path_glob;
+use super::glob_validation::{compile_config_matcher, try_compile_matcher};
 use super::health::HealthConfig;
 use super::ignore_patterns::compile_ignore_patterns;
 use super::mutation::MutationConfig;
@@ -22,19 +24,20 @@ use super::used_class_members::UsedClassMemberRule;
 use crate::external_plugin::{ExternalPluginDef, resolve_external_plugins};
 
 use super::{
-    BoundaryConfig, FallowConfig, FindingIgnoreMatcher, IgnoreDependencyMatcher,
-    IgnoreExportsUsedInFileConfig, IgnorePatternSet, ProductionConfig, SecurityConfig,
-    TypeAwareConfig,
+    BoundaryConfig, CacheConfig, FallowConfig, FindingIgnoreMatcher, IgnoreDependencyMatcher,
+    IgnoreExportsUsedInFileConfig, IgnorePatternSet, IgnoreWorkspacesMatcher, ProductionConfig,
+    SecurityConfig, TypeAwareConfig, UnusedComponentPropsConfig,
 };
 
-/// Rule for ignoring specific exports.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+/// Rule for ignoring specific exports in matching files.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct IgnoreExportRule {
-    /// Glob pattern for files.
-    /// A single `*` stays within one path segment; use `**` to match across directories.
+    /// Glob pattern matching the files to apply this rule to.
+    /// A single `*` matches within one path segment; use `**` to match across directories.
     pub file: String,
-    /// Export names to ignore (`*` for all).
+    /// Export names to ignore (use `"*"` to ignore all exports in matching files).
     pub exports: Vec<String>,
 }
 
@@ -42,21 +45,37 @@ pub struct IgnoreExportRule {
 #[derive(Debug, Clone)]
 pub struct CompiledIgnoreExportRule {
     /// Pre-compiled matcher for the rule's `file` glob.
-    pub matcher: globset::GlobMatcher,
+    pub matcher: crate::PathMatcher,
     /// Export names to ignore (`*` for all), copied from the raw rule.
     pub exports: Vec<String>,
 }
 
 /// Rule for suppressing an `unresolved-catalog-reference` finding.
-#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct IgnoreCatalogReferenceRule {
-    /// Required exact package name whose `unresolved-catalog-reference` finding this rule suppresses; compared by string equality against the referenced package, so one rule targets one package's catalog reference (further narrowed by the optional `catalog` and `consumer` filters, all of which must match).
+    /// Exact package name whose `unresolved-catalog-reference` finding to
+    /// suppress. Matched by exact string equality, so each rule targets one
+    /// package.
+    ///
+    /// Combine with `catalog` and `consumer` to narrow the rule further; all
+    /// configured fields must match.
     pub package: String,
-    /// Optional catalog-name filter: when set, the rule suppresses only references to this exact catalog name (string equality), and when omitted it applies regardless of which catalog is referenced. Use it to scope suppression to one catalog (e.g. `"react18"`) while leaving other catalog references for the same package reportable.
+    /// Optional exact catalog name to match (for example `"react18"`).
+    ///
+    /// If set, only references to that catalog are suppressed while other
+    /// catalog references for the same package are still reported. If omitted,
+    /// references to any catalog match.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub catalog: Option<String>,
-    /// Optional glob matched against the consuming workspace `package.json` path (compiled into a glob matcher at config load): when set, the rule suppresses the finding only for consumers whose path matches, and when omitted it applies to every consumer. Use it to suppress a catalog reference in one specific workspace during a staged migration. A single `*` stays within one path segment; use `**` to match across directories.
+    /// Optional glob matched against the workspace `package.json` path that
+    /// references the catalog.
+    ///
+    /// If set, only matching workspaces are suppressed (useful during a staged
+    /// migration). If omitted, the rule applies to every workspace. A single
+    /// `*` matches within one path segment; use `**` to match across
+    /// directories.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub consumer: Option<String>,
 }
@@ -70,7 +89,7 @@ pub struct CompiledIgnoreCatalogReferenceRule {
     pub catalog: Option<String>,
     /// Optional pre-compiled glob over the consuming workspace `package.json`
     /// path; `None` matches any consumer.
-    pub consumer_matcher: Option<globset::GlobMatcher>,
+    pub consumer_matcher: Option<crate::PathMatcher>,
 }
 
 impl CompiledIgnoreCatalogReferenceRule {
@@ -95,12 +114,23 @@ impl CompiledIgnoreCatalogReferenceRule {
 }
 
 /// Rule for suppressing dependency-override findings.
-#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct IgnoreDependencyOverrideRule {
-    /// Required exact package name whose `unused-dependency-override` or `misconfigured-dependency-override` finding this rule suppresses; compared by string equality against the override's target package, so one rule targets one override entry (further narrowable with the optional `source` filter).
+    /// Exact package name whose `unused-dependency-override` or
+    /// `misconfigured-dependency-override` finding to suppress.
+    ///
+    /// Matched by exact string equality against the override's target package,
+    /// so each rule targets one override entry. Combine with `source` to narrow
+    /// by declaring file.
     pub package: String,
-    /// Optional source filter matched by exact string equality against the override's declaring-file label: set it to `"pnpm-workspace.yaml"` or `"package.json"` to scope the suppression to overrides declared in that file, or omit it to suppress the package's override regardless of where it is declared.
+    /// Optional declaring-file filter, matched by exact string equality
+    /// (`"pnpm-workspace.yaml"` or `"package.json"`).
+    ///
+    /// If set, only overrides declared in that file are suppressed. If omitted,
+    /// overrides for the package are suppressed regardless of where they are
+    /// declared.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
 }
@@ -131,14 +161,50 @@ impl CompiledIgnoreDependencyOverrideRule {
     }
 }
 
-/// Per-file override entry.
-#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+/// Per-file rule severity override.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ConfigOverride {
-    /// Glob-pattern string array selecting which source files this override entry applies to (patterns are validated and compiled to matchers at config load). Set to scope the entry's rule severities to a subset of paths (e.g. `["src/generated/**", "**/*.test.ts"]`); when several override entries match one file, its severities come from every matching entry, applied in list order (later entries win on conflict). A single `*` stays within one path segment; use `**` to match across directories.
+    /// File globs selecting which source files this override applies to (for
+    /// example `["src/generated/**", "**/*.test.ts"]`).
+    ///
+    /// If multiple overrides match the same file, they apply in list order and
+    /// later entries take precedence on conflict. A single `*` matches within
+    /// one path segment; use `**` to match across directories.
+    ///
+    /// Globs must match the file where the finding is reported (for
+    /// `unresolved-import`, the importing file, not the import target).
+    /// Package and binary names are not file globs; use `ignoreDependencies`
+    /// and `ignoreBinaries` instead. Fallow reports any glob that matches no
+    /// project file as an `override-files-unmatched` diagnostic.
     pub files: Vec<String>,
-    /// Partial per-rule severity map applied only to files matching this entry's `files` globs; each rule key takes `error`, `warn`, or `off`, and omitted rules keep their top-level severity. Set to change how specific rules (e.g. unused-exports, unused-files) behave for the scoped paths. Project-level rules ignore overrides: unused-dependencies, unused-dev-dependencies, unused-optional-dependencies, unlisted-dependencies, unlisted-binaries, type-only-dependencies, test-only-dependencies, dev-dependencies-in-production, duplicate-exports, re-export-cycle and unused-catalog-entries. Fallow reports each such entry as an `override-rule-ineffective` diagnostic that names the mechanism that works. For most other rules, an override cannot start a detector for a rule that is off at top level.
-    #[serde(default)]
+    /// Rule severities (`error`, `warn`, or `off`) applied to files matching
+    /// `files`. Any omitted rule keeps its top-level severity.
+    ///
+    /// Project-level rules ignore per-file overrides: `unused-dependency`,
+    /// `unused-dev-dependency`, `unused-optional-dependency`,
+    /// `unlisted-dependency`, `unlisted-binary`, `type-only-dependency`,
+    /// `test-only-dependency`, `dev-dependency-in-production`,
+    /// `duplicate-export`, `re-export-cycle`, and `unused-catalog-entry`.
+    /// Setting one here triggers an `override-rule-ineffective` diagnostic
+    /// pointing to the supported option.
+    ///
+    /// When a rule is `off` at the top level, an override can turn it on only if
+    /// it is a security rule or one of `absent-component-prop`,
+    /// `added-dependency`, `added-suppression`, `code-duplication`,
+    /// `constant-parameter`, `diverged-clone-sibling`,
+    /// `dropped-mapped-column`, `duplicate-prop-shape`,
+    /// `high-cognitive-complexity`, `high-crap-score`,
+    /// `high-cyclomatic-complexity`, `introduced-clone-group`,
+    /// `invalid-suppression-marker`, `invalid-threshold-override`, `long-file`,
+    /// `low-signal-test`, `missing-unique-constraint`, `prop-drilling`, `stale-suppression` (only for
+    /// `code-duplication` markers), `test-only-branch`, `test-only-export`,
+    /// `test-only-file`, `thin-wrapper`, `unused-return-key`, `weakened-test` and
+    /// `write-outside-transaction`. The detector of each other rule does not
+    /// run, and fallow reports the entry as an `override-rule-ineffective`
+    /// diagnostic.
+    #[serde(default, deserialize_with = "super::rules::deserialize_override_rules")]
     pub rules: PartialRulesConfig,
 }
 
@@ -149,7 +215,7 @@ pub struct ResolvedOverride {
     pub files: Vec<String>,
     /// Pre-compiled matchers for the entry's `files` globs; the override
     /// applies to a file when any matcher matches.
-    pub matchers: Vec<globset::GlobMatcher>,
+    pub matchers: Vec<crate::PathMatcher>,
     /// Partial severity map applied to matching files.
     pub rules: PartialRulesConfig,
 }
@@ -177,11 +243,75 @@ impl AnalysisSnapshot {
     }
 }
 
+fallow_types::flag_set! {
+    /// Flags for [`ResolvedConfig`].
+    pub struct ResolvedConfigFlags {
+        /// When true, skip reading and writing the persistent caches for this run.
+        NO_CACHE,
+        /// Skip executing code-config `customRules` during dead-code pipeline
+        /// passes for commands that do not report `policy-violation` findings
+        /// (such as `security`, `health`, `fix`, `trace`, and `flags`).
+        SKIP_CUSTOM_RULES,
+        /// The run reads the call facts for a section, not for a rule: the
+        /// shallow directories section of `fallow health` reads the module-scope
+        /// functions from them. Set before the session parses.
+        CALL_FACTS_REQUESTED,
+        /// The run reads the feature flag facts of the modules: the feature flag
+        /// report of `fallow flags` and of the HTML `viz` output. Set before the
+        /// session parses.
+        FEATURE_FLAGS_REQUESTED,
+        /// The run reads the security facts of the modules for a section, not
+        /// for a rule: the side-effect check of `fallow mutation` reads the sink
+        /// sites. Set before the session parses.
+        SECURITY_FACTS_REQUESTED,
+        /// The run plans mutants. When the analysis finds no test file, the
+        /// default test files of `mutation.runner` are test entry points.
+        DEFAULT_TEST_FILES,
+        /// Production mode for this analysis pass: test/spec/story/dev files are
+        /// excluded from discovery. Out of [`FallowConfig::resolve`] this is the
+        /// global `production` bool ([`super::ProductionConfig::global`]); the
+        /// per-analysis object form and CLI/env overrides are applied post-resolve.
+        PRODUCTION,
+        /// Quiet mode from the CLI: suppress non-essential progress and warning
+        /// output.
+        QUIET,
+        /// The run lowered the rules of [`super::SEMANTIC_REFINABLE_KINDS`] to
+        /// `warn` because the type-aware pass was requested and no sidecar was
+        /// found. The cap then also wins over the `--fail-on-findings` promotion
+        /// of these rules. Set only by [`ResolvedConfig::cap_semantic_refinable_rules`].
+        SEMANTIC_REFINABLE_CAPPED,
+        /// When true, entry-point exports are subject to `unused-export`
+        /// detection instead of being auto-credited as used.
+        INCLUDE_ENTRY_EXPORTS,
+        /// When true, the report keeps the export, member and namespace-escape
+        /// findings of an unused file. When false, the rule pass hides them.
+        SHOW_CASCADE,
+        /// When true, drop Nuxt convention entry-pattern fallbacks that
+        /// `nuxt.config` does not explicitly declare; auto-import graph edges are
+        /// synthesized regardless.
+        AUTO_IMPORTS,
+        /// When true, credit an exported type-only namespace when a same-name
+        /// value export in the same file is used.
+        CREDIT_MERGED_NAMESPACES,
+        /// When true, a source file that did not parse cleanly fails the run
+        /// through the `parse-error` gate. The CLI flag `--fail-on-parse-error`
+        /// arms the same gate.
+        FAIL_ON_PARSE_ERROR,
+        /// When true, this is a single-run CLI session backed by a fresh file
+        /// walk. The session skips in-memory parse fingerprint tracking when
+        /// no warm store is installed, and unused-file detection skips
+        /// re-statting freshly discovered paths.
+        FRESH_DISCOVERY,
+    }
+}
+
 /// Fully resolved configuration with all globs pre-compiled.
 #[derive(Debug, Clone)]
 pub struct ResolvedConfig {
     /// Project root every analysis path resolves against.
     pub root: PathBuf,
+    /// Base of paths written to the loaded config.
+    pub config_root: Option<PathBuf>,
     /// Manual entry-point globs from the `entry` config key, matched against
     /// discovered files on top of plugin- and manifest-derived entries.
     pub entry_patterns: Vec<String>,
@@ -194,6 +324,10 @@ pub struct ResolvedConfig {
     /// are excluded from discovery entirely, unless a `!` entry in
     /// `ignorePatterns` lifts them (issue #2940).
     pub ignore_patterns: IgnorePatternSet,
+    /// Compiled `ignoreWorkspaces` matcher and bound ignored-workspace root
+    /// index; matching workspaces are left out of workspace discovery, file
+    /// discovery, and the module graph.
+    pub ignore_workspaces: IgnoreWorkspacesMatcher,
     /// How many globs at the FRONT of [`Self::ignore_patterns`] came from the
     /// user's `ignorePatterns` (the `!` exceptions are not globs of this
     /// union and do not count). The rest, in order, are
@@ -208,6 +342,16 @@ pub struct ResolvedConfig {
     /// entry source declares, in the latest entry point discovery (issue
     /// #3824).
     pub entry_pattern_effect: EntryEffectRecord,
+    /// Which `circularDependencies.allow` entries matched a cycle in the
+    /// latest cycle detection (issue #4623).
+    pub circular_dependencies_allow_effect: EntryEffectRecord,
+    /// The workspace diagnostics that the stages of this run recorded.
+    /// Clones of the config share them, and a new resolution starts empty.
+    pub diagnostics: crate::RunDiagnostics,
+    /// Which `ignoreExports`, `duplication.ignore` and `health.ignore`
+    /// entries matched a file or an export in the latest dead-code pass
+    /// (issue #5167).
+    pub ignore_list_effect: super::IgnoreListEffect,
     /// Post-analysis finding-path matcher built from `ignoreFindings`; hides
     /// findings without removing files from the module graph.
     pub ignore_findings: FindingIgnoreMatcher,
@@ -218,8 +362,8 @@ pub struct ResolvedConfig {
     pub cache_dir: PathBuf,
     /// Worker-thread count, passed through from the CLI at resolve time.
     pub threads: usize,
-    /// When true, skip reading and writing the persistent caches for this run.
-    pub no_cache: bool,
+    /// Cache policy, analysis modes and requests for extracted facts.
+    pub runtime: ResolvedConfigFlags,
     /// Extraction-cache size ceiling in megabytes (`None` = no ceiling), from
     /// the CLI override, `FALLOW_CACHE_MAX_SIZE`, or `cache.maxSizeMb`.
     pub cache_max_size_mb: Option<u32>,
@@ -227,10 +371,16 @@ pub struct ResolvedConfig {
     /// names), mixed into cache keys so plugin changes invalidate cached
     /// extractions instead of serving stale results.
     pub cache_config_hash: u64,
+    /// Package-relative Markdown declarations from active plugins.
+    pub markdown_sources: crate::MarkdownSources,
+    /// Optional facts collected for this run. Immutable after session creation.
+    pub extraction_mode: fallow_types::shared_state::ExtractionMode,
+    /// Exact global root/slot pairs omitted from the inventory.
+    pub shared_state_allowlist: Vec<[String; 2]>,
     /// Package names and package-name globs excluded from both
     /// unused-dependency and unlisted-dependency detection.
     pub ignore_dependencies: IgnoreDependencyMatcher,
-    /// Binary names and name globs that the `unlisted-binaries` rule does
+    /// Binary names and name globs that the `unlisted-binary` rule does
     /// not report.
     pub ignore_binaries: IgnoreDependencyMatcher,
     /// Compiled `workspaces.settings`: per-workspace `ignoreDependencies`
@@ -241,7 +391,7 @@ pub struct ResolvedConfig {
     pub ignore_command_entries: Vec<String>,
     /// Compiled globs matched against raw import specifiers (not filesystem
     /// paths) whose `unresolved-import` findings are suppressed.
-    pub ignore_unresolved_imports: Vec<GlobMatcher>,
+    pub ignore_unresolved_imports: Vec<PathMatcher>,
     /// Raw `ignoreExports` rules as configured, kept alongside the compiled
     /// form for surfaces that need the original glob text (config editing,
     /// diagnostics).
@@ -252,8 +402,10 @@ pub struct ResolvedConfig {
     pub compiled_ignore_catalog_references: Vec<CompiledIgnoreCatalogReferenceRule>,
     /// `ignoreDependencyOverrides` rules ready for matching.
     pub compiled_ignore_dependency_overrides: Vec<CompiledIgnoreDependencyOverrideRule>,
-    /// Same-file-use suppression setting for `unused-export`.
+    /// Same-file uses to ignore for unused and test-only exports.
     pub ignore_exports_used_in_file: IgnoreExportsUsedInFileConfig,
+    /// JSDoc visibility tags that keep an export out of `unused-export`.
+    pub keep_export_tags: super::KeepExportTags,
     /// Class-member names, globs, or heritage-scoped rules treated as
     /// framework-used and exempt from `unused-class-member`.
     pub used_class_members: Vec<UsedClassMemberRule>,
@@ -262,15 +414,22 @@ pub struct ResolvedConfig {
     pub ignore_decorators: Vec<String>,
     /// Compiled regex matched against each declared component prop's local
     /// destructure binding name; a matching prop is exempted from
-    /// `unused-component-props`. `None` when `unusedComponentProps.ignorePattern`
+    /// `unused-component-prop`. `None` when `unusedComponentProps.ignorePattern`
     /// is unset. Compiled from the validated raw pattern in [`Self::resolve`].
     pub unused_component_props_ignore: Option<regex::Regex>,
-    /// Options for the `circular-dependencies` rule, passed through unchanged.
+    /// Compiled `health.tailwindIgnorePatterns` matched against normalized
+    /// Tailwind arbitrary-value tokens before findings and analytics are built.
+    pub tailwind_ignore_patterns: Vec<regex::Regex>,
+    /// Options for the `circular-dependency` rule, passed through unchanged.
     pub circular_dependencies: super::CircularDependenciesConfig,
     /// Effect library options, passed through unchanged.
     pub effect: super::EffectConfig,
+    /// Options for the `test-only-export` rule.
+    pub test_only_exports: super::TestOnlyExportsConfig,
+    /// Options for the `low-signal-test` rule, passed through unchanged.
+    pub low_signal_tests: super::LowSignalTestsConfig,
     /// Clone-detection settings, passed through unchanged.
-    pub duplicates: DuplicatesConfig,
+    pub duplication: DuplicationConfig,
     /// Explicit similar-code candidate settings, passed through unchanged.
     pub similar_code: SimilarCodeConfig,
     /// Explicit mutation-testing settings, passed through unchanged.
@@ -280,8 +439,8 @@ pub struct ResolvedConfig {
     /// TypeScript semantic-analysis opt-in, passed through unchanged.
     pub type_aware: TypeAwareConfig,
     /// Per-rule severities with production-mode adjustments applied: when
-    /// [`Self::production`] is set, `unused-dev-dependencies` and
-    /// `unused-optional-dependencies` are forced to `off`.
+    /// [`Self::production`] is set, `unused-dev-dependency` and
+    /// `unused-optional-dependency` are forced to `off`.
     pub rules: RulesConfig,
     /// Resolved architecture boundaries: preset expanded (honoring the
     /// tsconfig `rootDir`), auto-discovered zones added, and rules validated.
@@ -294,14 +453,14 @@ pub struct ResolvedConfig {
     /// Source paths from the `rulePacks` config key, index-aligned with
     /// [`Self::rule_packs`] when every configured pack loaded successfully.
     pub rule_pack_sources: Vec<PathBuf>,
-    /// Production mode for this analysis pass: test/spec/story/dev files are
-    /// excluded from discovery. Out of [`FallowConfig::resolve`] this is the
-    /// global `production` bool ([`super::ProductionConfig::global`]); the
-    /// per-analysis object form and CLI/env overrides are applied post-resolve.
-    pub production: bool,
-    /// Quiet mode from the CLI: suppress non-essential progress and warning
-    /// output.
-    pub quiet: bool,
+    /// Top-level `bannedDependencies` rules.
+    pub banned_dependencies: super::BannedDependenciesConfig,
+    /// The `production.ignore` globs: project-root-relative paths that
+    /// discovery drops only when [`Self::production`] is set.
+    pub production_ignore: Vec<String>,
+    /// Source files dropped only by production exclusions that matched a
+    /// policy `files` glob, recorded by source discovery.
+    pub production_excluded_files: super::ProductionExcludedFiles,
     /// External plugin definitions: inline `framework` entries plus those
     /// discovered from `plugins` paths, `.fallow/plugins/`, and root
     /// `fallow-plugin-*` files (first occurrence of a name wins).
@@ -309,6 +468,8 @@ pub struct ResolvedConfig {
     /// Globs for files loaded dynamically at runtime; matching files are
     /// seeded as entry points so they stay reachable.
     pub dynamically_loaded: Vec<String>,
+    /// OpenAPI contract-consumer credit rules with pre-compiled handler matchers.
+    pub contract_consumers: Vec<super::ResolvedContractConsumer>,
     /// Template extensions from `markupExtensions`, in addition to
     /// [`super::DEFAULT_MARKUP_EXTENSIONS`]: normalized, sorted, and
     /// deduplicated. Their files count as CSS class references only.
@@ -321,8 +482,6 @@ pub struct ResolvedConfig {
     /// Workspace package root globs from `workspaces.patterns`, added to the
     /// patterns that the manifests declare.
     pub workspace_patterns: Vec<String>,
-    /// Saved regression baseline for `--fail-on-regression`, when embedded.
-    pub regression: Option<super::RegressionConfig>,
     /// In-repo `fallow audit` defaults, passed through unchanged.
     pub audit: super::AuditConfig,
     /// Configured CODEOWNERS path override; `None` probes the standard
@@ -342,20 +501,6 @@ pub struct ResolvedConfig {
     /// Module-resolver settings (extra `exports` conditions), passed through
     /// unchanged.
     pub resolve: ResolveConfig,
-    /// When true, entry-point exports are subject to `unused-export`
-    /// detection instead of being auto-credited as used.
-    pub include_entry_exports: bool,
-    /// When true, the report keeps the export and member findings of an
-    /// unused file. When false, the rule pass hides them.
-    pub show_cascade: bool,
-    /// When true, drop Nuxt convention entry-pattern fallbacks that
-    /// `nuxt.config` does not explicitly declare; auto-import graph edges are
-    /// synthesized regardless.
-    pub auto_imports: bool,
-    /// When true, a source file that did not parse cleanly fails the run
-    /// through the `parse-error` gate. The CLI flag `--fail-on-parse-error`
-    /// arms the same gate.
-    pub fail_on_parse_error: bool,
     /// Source files strictly larger than this many bytes are skipped at
     /// discovery (never read, parsed, or analyzed), guarding against the
     /// out-of-memory blowup a single multi-MB generated/vendored/bundled file
@@ -370,6 +515,8 @@ pub struct ResolvedConfig {
     /// sets [`AnalysisSnapshot::Base`] post-resolve for the isolated
     /// `audit --base` pass so diagnostics can name the base revision.
     pub analysis_snapshot: AnalysisSnapshot,
+    /// Code-config evaluation state when loaded from `fallow.config.{ts,mts,js,mjs}`.
+    pub code: Option<super::CodeConfigState>,
     /// A stable hash of the config that decides which dead-code findings a
     /// run reports: the merged user config after `extends`, without the keys
     /// that only shape other commands or output, plus the loaded external
@@ -378,10 +525,6 @@ pub struct ResolvedConfig {
     /// surface changes after resolution (for example `--include-entry-exports`)
     /// are not in it; the analysis fingerprint adds them.
     pub detection_config_digest: String,
-    /// User config path glob lists with a single `*` or `?` that matched `/`
-    /// under the old glob rule. Source discovery compares the old and the new
-    /// rule on these lists and warns for each pattern that lost matches.
-    pub legacy_glob_groups: Vec<super::LegacyGlobGroup>,
 }
 
 /// Top-level config keys that do not change which dead-code findings a run
@@ -389,7 +532,7 @@ pub struct ResolvedConfig {
 /// cache setting does not change the analysis fingerprint.
 const NON_DETECTION_CONFIG_KEYS: &[&str] = &[
     "minimumVersion",
-    "duplicates",
+    "duplication",
     "similarCode",
     "mutation",
     "health",
@@ -399,36 +542,20 @@ const NON_DETECTION_CONFIG_KEYS: &[&str] = &[
     "codeowners",
     "regression",
     "audit",
+    "baselines",
     "failOnParseError",
     "cache",
 ];
 
-/// Serialize `value` with every object key sorted, so a map field gives the
-/// same bytes whatever its insertion order.
-fn canonical_json(value: serde_json::Value) -> serde_json::Value {
-    match value {
-        serde_json::Value::Object(map) => {
-            let mut entries: Vec<(String, serde_json::Value)> = map.into_iter().collect();
-            entries.sort_by(|a, b| a.0.cmp(&b.0));
-            serde_json::Value::Object(
-                entries
-                    .into_iter()
-                    .map(|(key, value)| (key, canonical_json(value)))
-                    .collect(),
-            )
-        }
-        serde_json::Value::Array(items) => {
-            serde_json::Value::Array(items.into_iter().map(canonical_json).collect())
-        }
-        other => other,
-    }
+/// The JSON text of `value` with every object key sorted, so a map field
+/// gives the same bytes whatever its insertion order.
+fn canonical_json(mut value: serde_json::Value) -> String {
+    value.sort_all_objects();
+    value.to_string()
 }
 
 fn canonical_json_string<T: Serialize>(value: &T) -> String {
-    serde_json::to_value(value)
-        .map(canonical_json)
-        .map(|value| value.to_string())
-        .unwrap_or_default()
+    serde_json::to_value(value).map_or_default(canonical_json)
 }
 
 /// The canonical JSON of the detection-affecting user config keys.
@@ -439,7 +566,7 @@ fn detection_config_json(config: &FallowConfig) -> String {
             map.shift_remove(*key);
         }
     }
-    canonical_json(value).to_string()
+    canonical_json(value)
 }
 
 /// Default per-file size ceiling (in megabytes) for source discovery. A value
@@ -506,16 +633,6 @@ fn hash_str(hasher: &mut xxhash_rust::xxh3::Xxh3, value: &str) {
 /// Environment variable that moves the persistent analysis cache.
 pub const CACHE_DIR_ENV: &str = "FALLOW_CACHE_DIR";
 
-/// Read the non-empty `FALLOW_CACHE_DIR` value from the process environment.
-///
-/// Every host that loads a project config (CLI, LSP, MCP, Node bindings)
-/// applies this value with [`ResolvedConfig::override_cache_dir`], so the
-/// variable has one meaning on every surface. It wins over `cache.dir`.
-#[must_use]
-pub fn cache_dir_env_override() -> Option<PathBuf> {
-    std::env::var_os(CACHE_DIR_ENV).and_then(cache_dir_from_env_value)
-}
-
 /// Parse a raw `FALLOW_CACHE_DIR` value. An empty value is no override.
 #[must_use]
 pub fn cache_dir_from_env_value(raw: OsString) -> Option<PathBuf> {
@@ -528,7 +645,8 @@ pub fn cache_dir_from_env_value(raw: OsString) -> Option<PathBuf> {
 pub const CACHE_MAX_SIZE_ENV: &str = "FALLOW_CACHE_MAX_SIZE";
 
 /// Read `FALLOW_CACHE_MAX_SIZE` from the process environment. It wins over
-/// `cache.maxSizeMb` on every host, like [`cache_dir_env_override`].
+/// `cache.maxSizeMb` on every host, like `FALLOW_CACHE_DIR` wins over
+/// `cache.dir`.
 #[must_use]
 pub fn cache_max_size_env_override() -> Option<u32> {
     std::env::var_os(CACHE_MAX_SIZE_ENV)
@@ -565,6 +683,65 @@ pub fn package_baselines_disabled_by_env_value(raw: &OsStr) -> bool {
     })
 }
 
+/// The cache directory for the `cache.dir` value of a config file.
+///
+/// A config file can come from the analyzed repository, so its `cache.dir`
+/// must stay below the project root. An absolute path or a `..` path that
+/// leaves the root, the root itself, and a path in `.git` are ignored with a
+/// warning, and the
+/// default `<root>/.fallow` is used. A kept path has its `..` parts resolved.
+/// `FALLOW_CACHE_DIR` can still move the cache to any directory.
+#[must_use]
+pub fn config_cache_dir(root: &Path, configured: Option<PathBuf>) -> PathBuf {
+    let default = root.join(".fallow");
+    let Some(configured) = configured else {
+        return default;
+    };
+    let absolute = |path: &Path| {
+        let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+        fallow_io::path_guard::lexically_normalized(&path)
+    };
+    let dir = resolve_cache_dir(root, Some(configured.clone()));
+    // The check uses absolute paths, so a relative root such as `.` cannot
+    // accept every path. The result keeps the form of the caller's root.
+    let relative = absolute(&dir)
+        .strip_prefix(absolute(root))
+        .map(Path::to_path_buf)
+        .ok();
+    if let Some(relative) = relative
+        && relative.components().next().is_some()
+        && !relative.components().any(|part| {
+            // Git metadata in any case. Windows drops trailing dots and
+            // spaces from a name, so `.git.` and `.git ` name `.git` there.
+            // A `:` names an NTFS stream (`.git::$INDEX_ALLOCATION`), and
+            // `GIT~1` is the 8.3 short name of `.git`. A name that is not
+            // UTF-8 is refused too. The rule is the same on every platform.
+            part.as_os_str().to_str().is_none_or(|name| {
+                let trimmed = name.trim_end_matches(['.', ' ']);
+                let short_name = trimmed
+                    .get(..4)
+                    .is_some_and(|head| head.eq_ignore_ascii_case("git~"))
+                    && trimmed.len() > 4
+                    && trimmed[4..].bytes().all(|byte| byte.is_ascii_digit());
+                trimmed.eq_ignore_ascii_case(".git") || name.contains(':') || short_name
+            })
+        })
+    {
+        return root.join(relative);
+    }
+    if let Some(files) = super::outside_value_files(root, "cache.dir", &configured) {
+        tracing::warn!(
+            "ignoring cache.dir from a config file outside the project ({files}): it must be a directory inside the project; set {CACHE_DIR_ENV} to put the cache outside the project. The text of a file outside the project is not shown"
+        );
+        return default;
+    }
+    tracing::warn!(
+        "ignoring cache.dir `{}` from the config file: it must be a directory inside the project; set {CACHE_DIR_ENV} to put the cache outside the project",
+        configured.display()
+    );
+    default
+}
+
 fn resolve_cache_dir(root: &Path, configured: Option<PathBuf>) -> PathBuf {
     let Some(dir) = configured else {
         return root.join(".fallow");
@@ -594,8 +771,7 @@ fn per_root_cache_subdir(root: &Path) -> String {
     let hash = xxhash_rust::xxh3::xxh3_64(path.as_bytes());
     let name: String = root
         .file_name()
-        .map(|name| name.to_string_lossy())
-        .unwrap_or_default()
+        .map_or_default(|name| name.to_string_lossy())
         .chars()
         .map(|c| {
             if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
@@ -612,10 +788,6 @@ fn per_root_cache_subdir(root: &Path) -> String {
     }
 }
 
-pub(super) fn normalize_user_glob_pattern(pattern: &str) -> &str {
-    pattern.strip_prefix("./").unwrap_or(pattern)
-}
-
 /// Built-in discovery ignore patterns, unioned into
 /// [`ResolvedConfig::ignore_patterns`] after the user's own `ignorePatterns`.
 ///
@@ -630,6 +802,10 @@ pub(super) fn normalize_user_glob_pattern(pattern: &str) -> &str {
 /// exception that the ignore set applies after the union, so it can lift a
 /// built-in for its own subtree (issue #2940). The `node_modules` and `.git`
 /// patterns can never be lifted.
+///
+/// The root `fallow-viz.html` is the default output file of `fallow viz`.
+/// Without this entry, discovery parses the map as an HTML source file on
+/// the next run, and the next map shows the map itself.
 pub const DEFAULT_IGNORE_PATTERNS: &[&str] = &[
     "**/node_modules/**",
     "**/dist/**",
@@ -640,20 +816,24 @@ pub const DEFAULT_IGNORE_PATTERNS: &[&str] = &[
     "**/*.min.mjs",
     "**/*.min.cjs",
     "**/*.bundle.js",
+    "fallow-viz.html",
 ];
 
-#[expect(
-    clippy::expect_used,
-    reason = "user glob patterns are validated before config resolution"
-)]
-fn compile_ignore_unresolved_imports(patterns: &[String]) -> Vec<GlobMatcher> {
+fn compile_ignore_unresolved_imports(patterns: &[String]) -> Vec<PathMatcher> {
     patterns
         .iter()
-        .map(|pattern| {
-            let normalized = normalize_user_glob_pattern(pattern);
-            Glob::new(normalized)
-                .expect("ignoreUnresolvedImports entry was validated at config load time")
-                .compile_matcher()
+        .filter_map(|pattern| {
+            let normalized = super::glob_validation::normalize_path_pattern(pattern);
+            let compiled = Glob::new(normalized)
+                .map_err(|error| error.to_string())
+                .and_then(|glob| try_compile_matcher(&glob).map_err(|error| error.to_string()));
+            compiled
+                .map_err(|error| {
+                    tracing::warn!(
+                        "ignoreUnresolvedImports: glob '{pattern}' cannot be compiled and matches no import: {error}"
+                    );
+                })
+                .ok()
         })
         .collect()
 }
@@ -670,46 +850,23 @@ fn resolve_boundaries(
     mut boundaries: super::boundaries::BoundaryConfig,
     root: &Path,
 ) -> ResolvedBoundaryConfig {
-    expand_boundary_preset(&mut boundaries, root);
+    let optional_zones = boundaries.optional_preset_zones();
+    super::boundaries::expand_boundary_preset(&mut boundaries, root);
     let logical_groups = boundaries.expand_auto_discover(root);
     let mut resolved = boundaries.resolve();
     resolved.logical_groups = logical_groups;
+    resolved.optional_zones = optional_zones;
     resolved
 }
 
-/// Expand the boundary preset in place, with the tsconfig `rootDir` as the
-/// source root. Does nothing without a preset.
-pub(super) fn expand_boundary_preset(
-    boundaries: &mut super::boundaries::BoundaryConfig,
-    root: &Path,
-) {
-    if boundaries.preset.is_some() {
-        let source_root = crate::workspace::parse_tsconfig_root_dir(root)
-            .filter(|r| r != "." && !r.starts_with("..") && !std::path::Path::new(r).is_absolute())
-            .unwrap_or_else(|| "src".to_owned());
-        if source_root != "src" {
-            tracing::info!("boundary preset: using rootDir '{source_root}' from tsconfig.json");
-        }
-        boundaries.expand(&source_root);
-    }
-}
-
-#[expect(
-    clippy::expect_used,
-    reason = "override glob patterns are validated before config resolution"
-)]
 fn compile_overrides(overrides: Vec<ConfigOverride>) -> Vec<ResolvedOverride> {
     overrides
         .into_iter()
         .filter_map(|override_entry| {
-            let matchers: Vec<globset::GlobMatcher> = override_entry
+            let matchers: Vec<crate::PathMatcher> = override_entry
                 .files
                 .iter()
-                .map(|pattern| {
-                    compile_path_glob(pattern)
-                        .expect("overrides[].files pattern was validated at config load time")
-                        .compile_matcher()
-                })
+                .filter_map(|pattern| compile_config_matcher(pattern, "overrides[].files"))
                 .collect();
             if matchers.is_empty() {
                 None
@@ -725,40 +882,39 @@ fn compile_overrides(overrides: Vec<ConfigOverride>) -> Vec<ResolvedOverride> {
 }
 
 /// Compile `ignoreExports` file globs into matchers paired with export names.
-#[expect(
-    clippy::expect_used,
-    reason = "user glob patterns are validated before config resolution"
-)]
 fn compile_ignore_export_rules(rules: &[IgnoreExportRule]) -> Vec<CompiledIgnoreExportRule> {
     rules
         .iter()
-        .map(|rule| CompiledIgnoreExportRule {
-            matcher: compile_path_glob(&rule.file)
-                .expect("ignoreExports[].file was validated at config load time")
-                .compile_matcher(),
-            exports: rule.exports.clone(),
+        .filter_map(|rule| {
+            Some(CompiledIgnoreExportRule {
+                matcher: compile_config_matcher(&rule.file, "ignoreExports[].file")?,
+                exports: rule.exports.clone(),
+            })
         })
         .collect()
 }
 
 /// Compile `ignoreCatalogReferences` rules, pre-compiling the consumer glob.
-#[expect(
-    clippy::expect_used,
-    reason = "user glob patterns are validated before config resolution"
-)]
+/// A rule whose consumer glob does not compile is left out, so it cannot
+/// widen to every consumer.
 fn compile_ignore_catalog_reference_rules(
     rules: &[IgnoreCatalogReferenceRule],
 ) -> Vec<CompiledIgnoreCatalogReferenceRule> {
     rules
         .iter()
-        .map(|rule| CompiledIgnoreCatalogReferenceRule {
-            package: rule.package.clone(),
-            catalog: rule.catalog.clone(),
-            consumer_matcher: rule.consumer.as_ref().map(|pattern| {
-                compile_path_glob(pattern)
-                    .expect("ignoreCatalogReferences[].consumer was validated at config load time")
-                    .compile_matcher()
-            }),
+        .filter_map(|rule| {
+            let consumer_matcher = match rule.consumer.as_deref() {
+                Some(pattern) => Some(compile_config_matcher(
+                    pattern,
+                    "ignoreCatalogReferences[].consumer",
+                )?),
+                None => None,
+            };
+            Some(CompiledIgnoreCatalogReferenceRule {
+                package: rule.package.clone(),
+                catalog: rule.catalog.clone(),
+                consumer_matcher,
+            })
         })
         .collect()
 }
@@ -779,8 +935,9 @@ fn compile_ignore_dependency_override_rules(
 struct CompiledIgnoreSettings {
     patterns: IgnorePatternSet,
     user_pattern_count: usize,
+    workspaces: IgnoreWorkspacesMatcher,
     findings: FindingIgnoreMatcher,
-    unresolved_imports: Vec<GlobMatcher>,
+    unresolved_imports: Vec<PathMatcher>,
     exports: Vec<CompiledIgnoreExportRule>,
     catalog_references: Vec<CompiledIgnoreCatalogReferenceRule>,
     dependency_overrides: Vec<CompiledIgnoreDependencyOverrideRule>,
@@ -791,6 +948,7 @@ fn compile_ignore_settings(config: &FallowConfig) -> CompiledIgnoreSettings {
     CompiledIgnoreSettings {
         patterns,
         user_pattern_count,
+        workspaces: IgnoreWorkspacesMatcher::compile(&config.ignore_workspaces),
         findings: FindingIgnoreMatcher::compile(&config.ignore_findings),
         unresolved_imports: compile_ignore_unresolved_imports(&config.ignore_unresolved_imports),
         exports: compile_ignore_export_rules(&config.ignore_exports),
@@ -809,24 +967,56 @@ struct ResolvedPluginSettings {
     rule_pack_sources: Vec<PathBuf>,
 }
 
+/// The digest of the detection config plus the external plugins (sorted by
+/// name), the rule packs, and (only when present) the code custom-rule digest.
+fn detection_config_digest(
+    root: &Path,
+    config_json: &str,
+    plugins: &ResolvedPluginSettings,
+    code: Option<&super::CodeConfigState>,
+) -> String {
+    let plugins_json = canonical_json_string(&sorted_by_name(&plugins.external_plugins));
+    let packs_json = canonical_json_string(&plugins.rule_packs);
+    match code.and_then(|state| state.code_digest(root)) {
+        Some(digest) => fallow_types::identity::fnv1a64_parts(&[
+            "config",
+            config_json,
+            &plugins_json,
+            &packs_json,
+            "code-rules",
+            &digest,
+        ]),
+        None => fallow_types::identity::fnv1a64_parts(&[
+            "config",
+            config_json,
+            &plugins_json,
+            &packs_json,
+        ]),
+    }
+}
+
 fn resolve_plugin_settings(
     root: &Path,
+    rule_pack_root: &Path,
     configured_plugins: &[String],
     framework: Vec<ExternalPluginDef>,
-    rule_packs: &[String],
+    rule_packs: &[crate::rule_pack::RulePackRef],
 ) -> ResolvedPluginSettings {
     let external_plugins = resolve_external_plugins(root, configured_plugins, framework);
 
     let configured_rule_packs = rule_packs;
-    let rule_packs =
-        crate::rule_pack::load_rule_packs(root, configured_rule_packs).unwrap_or_else(|errors| {
+    let rule_packs = crate::rule_pack::load_rule_packs(rule_pack_root, configured_rule_packs)
+        .unwrap_or_else(|errors| {
             for error in &errors {
                 tracing::error!("invalid rule pack: {error}");
             }
             Vec::new()
         });
     let rule_pack_sources = if rule_packs.len() == configured_rule_packs.len() {
-        configured_rule_packs.iter().map(PathBuf::from).collect()
+        configured_rule_packs
+            .iter()
+            .map(|entry| PathBuf::from(entry.source_label()))
+            .collect()
     } else {
         Vec::new()
     };
@@ -846,31 +1036,32 @@ struct ResolvedCacheSettings {
 
 struct ResolvedProductionRules {
     production: bool,
+    ignore: Vec<String>,
     rules: RulesConfig,
 }
 
 fn resolve_production_rules(
-    production_config: ProductionConfig,
+    production_config: &ProductionConfig,
     rules: RulesConfig,
 ) -> ResolvedProductionRules {
     let production = production_config.global();
     ResolvedProductionRules {
         production,
+        ignore: production_config.ignore().to_vec(),
         rules: resolve_rules_for_production(rules, production),
     }
 }
 
 fn resolve_cache_settings(
     root: &Path,
-    configured_dir: Option<PathBuf>,
-    configured_max_size_mb: Option<u32>,
+    cache: CacheConfig,
     override_max_size_mb: Option<u32>,
     no_cache: bool,
     config_hash: impl FnOnce() -> u64,
 ) -> ResolvedCacheSettings {
     ResolvedCacheSettings {
-        dir: resolve_cache_dir(root, configured_dir),
-        max_size_mb: override_max_size_mb.or(configured_max_size_mb),
+        dir: config_cache_dir(root, cache.dir),
+        max_size_mb: override_max_size_mb.or(cache.max_size_mb),
         config_hash: if no_cache { 0 } else { config_hash() },
     }
 }
@@ -898,18 +1089,40 @@ fn resolve_path_policy_settings(
     }
 }
 
-fn compile_unused_component_props_ignore(pattern: Option<&str>) -> Option<regex::Regex> {
-    pattern.and_then(|pattern| match regex::Regex::new(pattern) {
-        Ok(re) => Some(re),
-        Err(error) => {
-            tracing::warn!(
-                %error,
-                "ignoring invalid unusedComponentProps.ignorePattern; this config was \
-                 not validated through FallowConfig::load"
-            );
-            None
+fn compile_unused_component_props_ignore(
+    config: &UnusedComponentPropsConfig,
+) -> Option<regex::Regex> {
+    config.ignore_pattern.as_deref().and_then(|pattern| {
+        match crate::compile_config_regex(pattern) {
+            Ok(re) => Some(re),
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    "ignoring invalid unusedComponentProps.ignorePattern; this config was \
+                     not validated through FallowConfig::load"
+                );
+                None
+            }
         }
     })
+}
+
+fn compile_tailwind_ignores(health: &HealthConfig) -> Vec<regex::Regex> {
+    health
+        .tailwind_ignore_patterns
+        .iter()
+        .filter_map(|pattern| match crate::compile_config_regex(pattern) {
+            Ok(re) => Some(re),
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    "ignoring invalid health.tailwindIgnorePatterns entry; this config was \
+                     not validated through FallowConfig::load"
+                );
+                None
+            }
+        })
+        .collect()
 }
 
 /// Split `workspaces` into its patterns, its per-package baselines and its
@@ -921,15 +1134,13 @@ fn resolve_workspace_settings(
     BTreeMap<String, String>,
     super::ResolvedWorkspaceSettings,
 ) {
-    workspaces
-        .map(|workspaces| {
-            (
-                workspaces.patterns,
-                workspaces.changed_since,
-                super::ResolvedWorkspaceSettings::compile(&workspaces.settings),
-            )
-        })
-        .unwrap_or_default()
+    workspaces.map_or_default(|workspaces| {
+        (
+            workspaces.patterns,
+            workspaces.changed_since,
+            super::ResolvedWorkspaceSettings::compile(&workspaces.settings),
+        )
+    })
 }
 
 impl FallowConfig {
@@ -947,63 +1158,101 @@ impl FallowConfig {
         quiet: bool,
         cache_max_size_mb: Option<u32>,
     ) -> ResolvedConfig {
-        let mut legacy_glob_groups = super::legacy_glob::collect_config_legacy_glob_groups(&self);
+        self.resolve_inner(
+            root,
+            None,
+            output,
+            threads,
+            no_cache,
+            quiet,
+            cache_max_size_mb,
+        )
+    }
+
+    /// Resolve into a fully resolved config, reading `rulePacks` from
+    /// `rule_pack_root` instead of `root`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors FallowConfig::resolve with one extra root for rule packs"
+    )]
+    pub fn resolve_with_rule_pack_root(
+        self,
+        root: PathBuf,
+        rule_pack_root: &Path,
+        output: OutputFormat,
+        threads: usize,
+        no_cache: bool,
+        quiet: bool,
+        cache_max_size_mb: Option<u32>,
+    ) -> ResolvedConfig {
+        self.resolve_inner(
+            root,
+            Some(rule_pack_root),
+            output,
+            threads,
+            no_cache,
+            quiet,
+            cache_max_size_mb,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "shared implementation of FallowConfig::resolve and resolve_with_rule_pack_root"
+    )]
+    fn resolve_inner(
+        mut self,
+        root: PathBuf,
+        rule_pack_root: Option<&Path>,
+        output: OutputFormat,
+        threads: usize,
+        no_cache: bool,
+        quiet: bool,
+        cache_max_size_mb: Option<u32>,
+    ) -> ResolvedConfig {
         let compiled_ignores = compile_ignore_settings(&self);
         let config_json = detection_config_json(&self);
-
-        let production_rules = resolve_production_rules(self.production, self.rules);
-
-        let plugins =
-            resolve_plugin_settings(&root, &self.plugins, self.framework, &self.rule_packs);
-
-        let cache = resolve_cache_settings(
-            &root,
-            self.cache.dir,
-            self.cache.max_size_mb,
-            cache_max_size_mb,
-            no_cache,
-            || cache_config_hash(&plugins.external_plugins, &self.flags),
-        );
-
-        let detection_config_digest = fallow_types::identity::fnv1a64_parts(&[
-            "config",
-            &config_json,
-            &canonical_json_string(&{
-                let mut sorted: Vec<&ExternalPluginDef> = plugins.external_plugins.iter().collect();
-                sorted.sort_by(|a, b| a.name.cmp(&b.name));
-                sorted
-            }),
-            &canonical_json_string(&plugins.rule_packs),
-        ]);
-
-        super::legacy_glob::extend_legacy_glob_groups(
-            &mut legacy_glob_groups,
-            &plugins.external_plugins,
-            &plugins.rule_packs,
-        );
-
+        let plugins = self.resolve_plugins(&root, rule_pack_root);
+        let production_rules = resolve_production_rules(&self.production, self.rules);
+        let cache = resolve_cache_settings(&root, self.cache, cache_max_size_mb, no_cache, || {
+            cache_config_hash(&plugins.external_plugins, &self.flags)
+        });
+        let digest = detection_config_digest(&root, &config_json, &plugins, self.code.as_ref());
         let path_policy = resolve_path_policy_settings(self.boundaries, self.overrides, &root);
         let (workspace_patterns, workspace_changed_since, workspace_settings) =
             resolve_workspace_settings(self.workspaces);
 
-        let unused_component_props_ignore = compile_unused_component_props_ignore(
-            self.unused_component_props.ignore_pattern.as_deref(),
-        );
-
         ResolvedConfig {
             root,
+            config_root: self.paths.config_root,
             entry_patterns: self.entry,
             support_entry_patterns: self.support_entry,
             ignore_patterns: compiled_ignores.patterns,
+            ignore_workspaces: compiled_ignores.workspaces,
             user_ignore_pattern_count: compiled_ignores.user_pattern_count,
             entry_pattern_effect: EntryEffectRecord::default(),
+            circular_dependencies_allow_effect: EntryEffectRecord::default(),
+            diagnostics: crate::RunDiagnostics::default(),
+            ignore_list_effect: super::IgnoreListEffect::default(),
             ignore_findings: compiled_ignores.findings,
             output,
             cache_dir: cache.dir,
             threads,
-            no_cache,
+            runtime: fallow_types::flag_set!(ResolvedConfigFlags {
+                NO_CACHE: no_cache,
+                PRODUCTION: production_rules.production,
+                QUIET: quiet,
+                INCLUDE_ENTRY_EXPORTS: self.include_entry_exports,
+                SHOW_CASCADE: self.show_cascade,
+                AUTO_IMPORTS: self.auto_imports,
+                CREDIT_MERGED_NAMESPACES: self.credit_merged_namespaces,
+                FAIL_ON_PARSE_ERROR: self.fail_on_parse_error,
+            }),
             cache_max_size_mb: cache.max_size_mb,
             cache_config_hash: cache.config_hash,
+            markdown_sources: crate::MarkdownSources::default(),
+            extraction_mode: fallow_types::shared_state::ExtractionMode::Standard,
+            shared_state_allowlist: self.shared_state_allowlist,
             ignore_dependencies: IgnoreDependencyMatcher::compile(&self.ignore_dependencies),
             ignore_binaries: IgnoreDependencyMatcher::compile(&self.ignore_binaries),
             workspace_settings,
@@ -1014,12 +1263,18 @@ impl FallowConfig {
             compiled_ignore_catalog_references: compiled_ignores.catalog_references,
             compiled_ignore_dependency_overrides: compiled_ignores.dependency_overrides,
             ignore_exports_used_in_file: self.ignore_exports_used_in_file,
+            keep_export_tags: self.keep_export_tags,
             used_class_members: self.used_class_members,
             ignore_decorators: self.ignore_decorators,
-            unused_component_props_ignore,
+            unused_component_props_ignore: compile_unused_component_props_ignore(
+                &self.unused_component_props,
+            ),
+            tailwind_ignore_patterns: compile_tailwind_ignores(&self.health),
             circular_dependencies: self.circular_dependencies,
             effect: self.effect,
-            duplicates: self.duplicates,
+            test_only_exports: self.test_only_exports,
+            low_signal_tests: self.low_signal_tests,
+            duplication: self.duplication,
             similar_code: self.similar_code,
             mutation: self.mutation,
             health: self.health,
@@ -1028,15 +1283,18 @@ impl FallowConfig {
             boundaries: path_policy.boundaries,
             rule_packs: plugins.rule_packs,
             rule_pack_sources: plugins.rule_pack_sources,
-            production: production_rules.production,
-            quiet,
+            banned_dependencies: self.banned_dependencies,
+            production_ignore: production_rules.ignore,
+            production_excluded_files: super::ProductionExcludedFiles::default(),
             external_plugins: plugins.external_plugins,
             dynamically_loaded: self.dynamically_loaded,
+            contract_consumers: super::ResolvedContractConsumer::compile_all(
+                self.contract_consumers,
+            ),
             markup_extensions: super::resolve_markup_extensions(&self.markup_extensions),
             overrides: path_policy.overrides,
             workspace_changed_since,
             workspace_patterns,
-            regression: self.regression,
             audit: self.audit,
             codeowners: self.codeowners,
             public_packages: self.public_packages,
@@ -1044,24 +1302,139 @@ impl FallowConfig {
             security: normalize_security_config(self.security),
             fix: self.fix,
             resolve: self.resolve,
-            include_entry_exports: self.include_entry_exports,
-            show_cascade: self.show_cascade,
-            auto_imports: self.auto_imports,
-            fail_on_parse_error: self.fail_on_parse_error,
             max_file_size_bytes: Some(DEFAULT_MAX_FILE_SIZE_BYTES),
             analysis_snapshot: AnalysisSnapshot::Current,
-            detection_config_digest,
-            legacy_glob_groups,
+            code: self.code,
+            detection_config_digest: digest,
         }
+    }
+
+    fn resolve_plugins(
+        &mut self,
+        root: &Path,
+        rule_pack_root: Option<&Path>,
+    ) -> ResolvedPluginSettings {
+        let base = self.config_base(root).to_owned();
+        let pack_base = self
+            .rule_pack_base(root, rule_pack_root.unwrap_or(root))
+            .to_owned();
+        let framework = std::mem::take(&mut self.framework);
+        resolve_plugin_settings(
+            &base,
+            &pack_base,
+            &self.plugins,
+            framework,
+            &self.rule_packs,
+        )
     }
 }
 
+/// The external plugins in name order, for a digest that does not depend on
+/// the discovery order.
+fn sorted_by_name(plugins: &[ExternalPluginDef]) -> Vec<&ExternalPluginDef> {
+    let mut sorted: Vec<&ExternalPluginDef> = plugins.iter().collect();
+    sort_rows(&mut sorted, |a, b| a.name.cmp(&b.name));
+    sorted
+}
+
+/// The mutators that change a decided field after resolution are
+/// `#[doc(hidden)]`: the resolver of the engine applies them to each mode
+/// entry of a run, and a host reads the result from the run.
 impl ResolvedConfig {
+    /// Whether this analysis excludes development files.
+    #[must_use]
+    pub const fn production(&self) -> bool {
+        self.runtime.contains(ResolvedConfigFlags::PRODUCTION)
+    }
+
+    /// Whether the loaded code config defines at least one custom rule.
+    #[must_use]
+    pub fn has_custom_rules(&self) -> bool {
+        self.code
+            .as_ref()
+            .is_some_and(|code| !code.manifest.rules.is_empty())
+    }
+
+    /// Whether this run bypasses the persistent caches.
+    #[must_use]
+    pub const fn no_cache(&self) -> bool {
+        self.runtime.contains(ResolvedConfigFlags::NO_CACHE)
+    }
+
+    /// Whether to suppress progress and optional notices.
+    #[must_use]
+    pub const fn quiet(&self) -> bool {
+        self.runtime.contains(ResolvedConfigFlags::QUIET)
+    }
+
+    /// Whether to use framework auto-imports.
+    #[must_use]
+    pub const fn auto_imports(&self) -> bool {
+        self.runtime.contains(ResolvedConfigFlags::AUTO_IMPORTS)
+    }
+
+    /// Whether to check the exports of entry points.
+    #[must_use]
+    pub const fn include_entry_exports(&self) -> bool {
+        self.runtime
+            .contains(ResolvedConfigFlags::INCLUDE_ENTRY_EXPORTS)
+    }
+
+    /// Whether to report findings inside unused files.
+    #[must_use]
+    pub const fn show_cascade(&self) -> bool {
+        self.runtime.contains(ResolvedConfigFlags::SHOW_CASCADE)
+    }
+
+    /// Whether to credit exported type-only namespaces whose same-name value
+    /// export in the same file is used.
+    #[must_use]
+    pub const fn credit_merged_namespaces(&self) -> bool {
+        self.runtime
+            .contains(ResolvedConfigFlags::CREDIT_MERGED_NAMESPACES)
+    }
+
+    /// Whether a parse error fails the run.
+    #[must_use]
+    pub const fn fail_on_parse_error(&self) -> bool {
+        self.runtime
+            .contains(ResolvedConfigFlags::FAIL_ON_PARSE_ERROR)
+    }
+
+    /// Lower every `error` rule of [`super::SEMANTIC_REFINABLE_KINDS`] to
+    /// `warn`, in the base rules and in each override, for a run whose
+    /// type-aware pass found no sidecar. See
+    /// [`ResolvedConfigFlags::SEMANTIC_REFINABLE_CAPPED`].
+    pub fn cap_semantic_refinable_rules(&mut self) {
+        self.rules.cap_semantic_refinable_at_warn();
+        for entry in &mut self.overrides {
+            entry.rules.cap_semantic_refinable_at_warn();
+        }
+        self.runtime = self
+            .runtime
+            .with(ResolvedConfigFlags::SEMANTIC_REFINABLE_CAPPED);
+    }
+
+    /// Lower the refinable rules of `rules` to `warn` again when the cap of
+    /// [`ResolvedConfig::cap_semantic_refinable_rules`] is on. Call it after a
+    /// `--fail-on-findings` promotion of `rules`, so the cap wins.
+    pub fn apply_semantic_refinable_cap(&self, rules: &mut super::RulesConfig) {
+        if self
+            .runtime
+            .contains(ResolvedConfigFlags::SEMANTIC_REFINABLE_CAPPED)
+        {
+            rules.cap_semantic_refinable_at_warn();
+        }
+    }
+
     /// Turn `includeEntryExports` on in every workspace for this run, the
     /// way the `--include-entry-exports` flag does. It wins over a
     /// `workspaces.settings` value of `false`.
+    #[doc(hidden)]
     pub const fn force_include_entry_exports(&mut self) {
-        self.include_entry_exports = true;
+        self.runtime = self
+            .runtime
+            .with(ResolvedConfigFlags::INCLUDE_ENTRY_EXPORTS);
         self.workspace_settings.force_include_entry_exports();
     }
 
@@ -1069,7 +1442,7 @@ impl ResolvedConfig {
     #[must_use]
     pub fn include_entry_exports_for(&self, path: &Path) -> bool {
         self.workspace_settings
-            .include_entry_exports_for(path, self.include_entry_exports)
+            .include_entry_exports_for(path, self.include_entry_exports())
     }
 
     /// Whether `ignoreDependencies` hides the dependency finding for
@@ -1087,6 +1460,7 @@ impl ResolvedConfig {
 
     /// Apply a `FALLOW_PACKAGE_BASELINES` value: a false value empties
     /// `workspaces.changedSince`, so no run of the process reads the map.
+    #[doc(hidden)]
     pub fn apply_package_baselines_env(&mut self, raw: Option<&OsStr>) {
         if raw.is_some_and(package_baselines_disabled_by_env_value) {
             self.workspace_changed_since.clear();
@@ -1096,8 +1470,15 @@ impl ResolvedConfig {
     /// Replace the resolved cache directory with a host override, such as
     /// `FALLOW_CACHE_DIR`. A relative path resolves from the project root,
     /// the same base as `cache.dir`.
+    #[doc(hidden)]
     pub fn override_cache_dir(&mut self, dir: PathBuf) {
         self.cache_dir = resolve_cache_dir(&self.root, Some(dir));
+    }
+
+    /// The cache directory with the base that its writes must stay in.
+    #[must_use]
+    pub fn cache_target(&self) -> fallow_io::path_guard::CacheTarget<'_> {
+        fallow_io::path_guard::CacheTarget::new(&self.root, &self.cache_dir)
     }
 
     /// Give this project root its own subdirectory when the cache directory
@@ -1110,6 +1491,7 @@ impl ResolvedConfig {
     /// so a shared CI cache stays valid when the checkout path changes. A
     /// cache directory inside the root already belongs to that root and
     /// stays unchanged.
+    #[doc(hidden)]
     pub fn scope_shared_cache_dir_to_root(&mut self) {
         if cache_dir_is_inside_root(&self.root, &self.cache_dir) {
             return;
@@ -1125,23 +1507,251 @@ impl ResolvedConfig {
             return self.rules.clone();
         }
 
-        let relative = path.strip_prefix(&self.root).unwrap_or(path);
-        let relative_str = relative.to_string_lossy();
-
         let mut rules = self.rules.clone();
-        for override_entry in &self.overrides {
-            let matches = override_entry
-                .matchers
-                .iter()
-                .any(|m| m.is_match(relative_str.as_ref()));
-            if matches {
-                rules.apply_partial(&override_entry.rules);
-            }
+        for override_entry in self.overrides_for_path(path) {
+            rules.apply_partial(&override_entry.rules);
         }
         rules
+    }
+
+    /// The severity that the `overrides` entries set for one rule of `path`,
+    /// or `None` when no matching entry sets the rule. The last matching
+    /// entry that sets the rule wins.
+    ///
+    /// `resolve_rules_for_path` cannot tell an `off` override from a
+    /// top-level `off`. This function can.
+    #[must_use]
+    pub fn override_severity_for_path(
+        &self,
+        path: &Path,
+        rule: fn(&PartialRulesConfig) -> Option<Severity>,
+    ) -> Option<Severity> {
+        self.overrides_for_path(path)
+            .filter_map(|override_entry| rule(&override_entry.rules))
+            .last()
+    }
+
+    fn overrides_for_path<'a>(
+        &'a self,
+        path: &'a Path,
+    ) -> impl Iterator<Item = &'a ResolvedOverride> + 'a {
+        let relative = path.strip_prefix(&self.root).unwrap_or(path);
+        let relative_str = relative.to_string_lossy();
+        self.overrides.iter().filter(move |override_entry| {
+            override_entry
+                .matchers
+                .iter()
+                .any(|m| m.is_match(relative_str.as_ref()))
+        })
     }
 }
 
 #[cfg(test)]
 #[path = "resolution_tests.rs"]
 mod tests;
+
+impl ResolvedConfig {
+    /// Whether `relative` (a project-root-relative path) is excluded from
+    /// analysis by `ignorePatterns` or by `ignoreWorkspaces`.
+    #[must_use]
+    pub fn is_path_ignored(&self, relative: &Path) -> bool {
+        self.ignore_patterns.is_match(relative)
+            || self
+                .ignore_workspaces
+                .is_ignored_relative_for(&self.root, relative)
+    }
+
+    /// Whether the run reads the call facts of the modules: the
+    /// `constant-parameter` or `unused-return-key` rule is on, globally or in an override, the
+    /// `low-signal-test` rule is on with `no-production-reach` active (outside
+    /// production mode), a `proof-producer` rule names a `module` factory, or a
+    /// section set [`ResolvedConfigFlags::CALL_FACTS_REQUESTED`].
+    ///
+    /// A run for which this is `false` neither stores nor decodes call facts.
+    /// The parse cache records which entries hold them, so a later run that
+    /// reads them parses only the files whose entry lacks them.
+    #[must_use]
+    pub fn reads_call_facts(&self) -> bool {
+        self.runtime
+            .contains(ResolvedConfigFlags::CALL_FACTS_REQUESTED)
+            || self.constant_parameters_enabled()
+            || self.unused_return_keys_enabled()
+            || self.low_signal_no_production_reach_enabled()
+            || self.rule_packs.iter().any(|pack| {
+                pack.rules
+                    .iter()
+                    .any(crate::rule_pack::RulePackRule::reads_local_factory_calls)
+            })
+    }
+
+    /// Whether the run reads the low-signal test facts of the modules: the
+    /// `low-signal-test` rule is on, globally or in an override, and the run
+    /// analyzes test files.
+    ///
+    /// A run for which this is `false` does not collect the facts. The parse
+    /// cache records which entries hold them.
+    #[must_use]
+    pub fn reads_test_signals(&self) -> bool {
+        !self.production()
+            && (self.rules.low_signal_tests != Severity::Off
+                || self.low_signal_tests_on_in_override())
+    }
+
+    /// Whether the run reads the creates that depend on a read of the same
+    /// table: the `missing-unique-constraint` rule is on, globally or in an
+    /// override.
+    #[must_use]
+    pub fn reads_checked_creates(&self) -> bool {
+        self.rules.missing_unique_constraints != Severity::Off
+            || self.overrides.iter().any(|override_config| {
+                override_config
+                    .rules
+                    .missing_unique_constraints
+                    .is_some_and(|severity| severity != Severity::Off)
+            })
+    }
+
+    /// Whether the `no-production-reach` category of `low-signal-test` runs on
+    /// some file. It is not on by default, so a project must list it, or set
+    /// the rule, or select it.
+    #[must_use]
+    pub fn low_signal_no_production_reach_enabled(&self) -> bool {
+        if !self.reads_test_signals() {
+            return false;
+        }
+        let Some(listed) = &self.low_signal_tests.categories else {
+            return (self.rules.low_signal_tests_configured
+                && self.rules.low_signal_tests != Severity::Off)
+                || self.low_signal_tests_on_in_override();
+        };
+        listed
+            .iter()
+            .any(|category| category == "no-production-reach")
+    }
+
+    fn low_signal_tests_on_in_override(&self) -> bool {
+        self.overrides.iter().any(|override_config| {
+            override_config
+                .rules
+                .low_signal_tests
+                .is_some_and(|severity| severity != Severity::Off)
+        })
+    }
+
+    /// Whether a rule pack rule reports exported provers or forged proof
+    /// types. Such a rule reads the proof facts of each module, so analysis
+    /// keeps them.
+    #[must_use]
+    pub fn reads_proof_facts(&self) -> bool {
+        self.rule_packs.iter().any(|pack| {
+            pack.rules
+                .iter()
+                .any(|rule| rule.checks_exported_provers() || rule.checks_proof_forging())
+        })
+    }
+
+    /// Whether the run reads the feature flag facts of the modules. Only a
+    /// surface that reports feature flags sets
+    /// [`ResolvedConfigFlags::FEATURE_FLAGS_REQUESTED`]. No rule reads them.
+    ///
+    /// A run for which this is `false` does not walk the modules for flags.
+    /// The parse cache records which entries hold the flag facts.
+    #[must_use]
+    pub const fn reads_feature_flags(&self) -> bool {
+        self.runtime
+            .contains(ResolvedConfigFlags::FEATURE_FLAGS_REQUESTED)
+    }
+
+    /// Whether the run reads the security facts of the modules
+    /// (`ModuleInfo::security_sinks` and the related fields): a security rule
+    /// is on, globally or in an override, or a section set
+    /// [`ResolvedConfigFlags::SECURITY_FACTS_REQUESTED`].
+    ///
+    /// A run for which this is `false` does not capture the facts. The parse
+    /// cache records which entries hold them.
+    #[must_use]
+    pub fn reads_security_facts(&self) -> bool {
+        self.runtime
+            .contains(ResolvedConfigFlags::SECURITY_FACTS_REQUESTED)
+            || self.rules.security.enabled()
+            || self
+                .overrides
+                .iter()
+                .any(|entry| entry.rules.security.enabled())
+    }
+
+    /// Whether the run reads the component contracts of the modules: the
+    /// `absent-component-prop` rule is on, globally or in an override.
+    ///
+    /// A run for which this is `false` does not collect the contracts. The
+    /// parse cache records which entries hold them.
+    #[must_use]
+    pub fn reads_component_contracts(&self) -> bool {
+        self.rules.absent_component_props != crate::Severity::Off
+            || self.overrides.iter().any(|overrides| {
+                overrides
+                    .rules
+                    .absent_component_props
+                    .is_some_and(|severity| severity != crate::Severity::Off)
+            })
+    }
+
+    /// Whether the `constant-parameter` rule is on, globally or in an
+    /// override. A section that requests the call facts does not turn the
+    /// rule on.
+    #[must_use]
+    pub fn constant_parameters_enabled(&self) -> bool {
+        self.rules.constant_parameters != crate::Severity::Off
+            || self.overrides.iter().any(|overrides| {
+                overrides
+                    .rules
+                    .constant_parameters
+                    .is_some_and(|severity| severity != crate::Severity::Off)
+            })
+    }
+
+    /// Whether the `unused-return-key` rule is on, globally or in an
+    /// override. A section that requests the call facts does not turn the
+    /// rule on.
+    #[must_use]
+    pub fn unused_return_keys_enabled(&self) -> bool {
+        self.rules.unused_return_keys != crate::Severity::Off
+            || self.overrides.iter().any(|overrides| {
+                overrides
+                    .rules
+                    .unused_return_keys
+                    .is_some_and(|severity| severity != crate::Severity::Off)
+            })
+    }
+
+    /// Default the opt-in `private-type-leak` rule to `warn` when
+    /// `type_aware.enabled` is set, because semantic confirmation makes the
+    /// findings trustworthy. An explicit rule in the config always wins, so
+    /// `"private-type-leak": "off"` stays off (issue #2170).
+    ///
+    /// Every surface that runs a type-aware dead-code analysis calls this
+    /// after it decides `type_aware.enabled`. A surface that skips it reports
+    /// no leaks, so its count differs from the other surfaces (#5321).
+    /// `finding_filters_active` is true when the run reports only a selection of
+    /// rules that does not hold the leaks: the rule stays off and the
+    /// companion does no API-surface work.
+    pub fn apply_type_aware_rule_defaults(&mut self, finding_filters_active: bool) {
+        if self.type_aware.enabled
+            && !finding_filters_active
+            && self.rules.private_type_leaks == Severity::Off
+            && !self.rules.private_type_leaks_configured
+        {
+            self.rules.private_type_leaks = Severity::Warn;
+        }
+    }
+
+    /// Request optional shared-state facts with a distinct cache identity.
+    pub fn request_shared_state(&mut self) {
+        if self.extraction_mode == fallow_types::shared_state::ExtractionMode::Standard {
+            self.extraction_mode = fallow_types::shared_state::ExtractionMode::SharedState;
+            // Domain separation preserves the exact normal-mode cache identity.
+            const SHARED_STATE_CACHE_DOMAIN: u64 = 0x7368_6172_6564_0001;
+            self.cache_config_hash ^= SHARED_STATE_CACHE_DOMAIN;
+        }
+    }
+}

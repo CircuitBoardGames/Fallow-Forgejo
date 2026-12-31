@@ -25,7 +25,7 @@ use serde::{Deserialize, Serialize};
 /// ## `auto_fixable` is per-finding, not per action type
 ///
 /// Every action variant carries an `auto_fixable: bool` field. The value is
-/// evaluated PER FINDING, not per action type: the same action type may
+/// evaluated per finding, not per action type: the same action type may
 /// appear with `auto_fixable: true` on one finding and `auto_fixable: false`
 /// on another, depending on per-instance guards in the `fallow fix` applier.
 /// Agents that filter on `auto_fixable: true` must branch on the bool of
@@ -33,7 +33,7 @@ use serde::{Deserialize, Serialize};
 ///
 /// Current per-instance flips:
 ///
-/// - `remove-catalog-entry` (`unused-catalog-entries`): `true` only when the
+/// - `remove-catalog-entry` (`unused-catalog-entry`): `true` only when the
 ///   finding's `hardcoded_consumers` array is empty and the source is
 ///   `pnpm-workspace.yaml`. When a workspace package still pins a hardcoded
 ///   version of the same package, `fallow fix` skips the entry to avoid
@@ -46,7 +46,7 @@ use serde::{Deserialize, Serialize};
 ///   not remove a dependency that another workspace imports). On findings
 ///   without cross-workspace consumers the action stays `remove-dependency`
 ///   with `auto_fixable: true`.
-/// - `add-to-config` for `ignoreExports` (`duplicate-exports`): `true` when
+/// - `add-to-config` for `ignoreExports` (`duplicate-export`): `true` when
 ///   `fallow fix` can safely apply the action without further user setup.
 ///   That is: a fallow config file exists on disk, OR no config exists AND
 ///   the working directory is NOT inside a monorepo subpackage (in which
@@ -54,8 +54,23 @@ use serde::{Deserialize, Serialize};
 ///   framework-aware scaffolding and layers the new rules on top).
 ///   `false` inside a monorepo subpackage with no workspace-root config
 ///   (the applier refuses to fragment per-package configs across the
-///   monorepo and points at the workspace root instead).
-/// - `update-catalog-reference` (`unresolved-catalog-references`): always
+///   monorepo and points at the workspace root instead). Rules in an
+///   ancestor config use paths relative to the config directory.
+/// - `remove-export` (`unused-export`, `unused-type`) in a form that
+///   `fallow fix` has no edit for: `false`, with the reason in `note`. The
+///   forms are `export default <expression>`, `export * as name`, and an
+///   export declaration in a file type that fix does not parse.
+/// - `remove-export` (`unused-export`, `unused-type`) in a generated file:
+///   `false`, with
+///   the reason in `note`. A generator writes the file again, so `fallow fix`
+///   keeps the file. Such a finding has no `suppress-line` action, because
+///   the generator removes the comment too. It has an `add-to-config` action
+///   with the `ignoreExports` rule for the file.
+/// - `add-to-config` for `ignoreExports` (`unused-export`, `unused-type`):
+///   always `false`. The action is present on a finding in a generated file,
+///   and on an unused export in a shadcn/ui folder that `components.json`
+///   names.
+/// - `update-catalog-reference` (`unresolved-catalog-reference`): always
 ///   `false` today (the catalog-switching applier is not wired in yet); the
 ///   field is non-singleton so that future enablement does not require a
 ///   schema change.
@@ -67,7 +82,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(untagged)]
-pub enum IssueAction {
+pub enum FindingAction {
     /// A code-change fix the user can apply (auto-fixable by `fallow fix` for
     /// some variants, manual for others).
     Fix(FixAction),
@@ -85,7 +100,7 @@ pub enum IssueAction {
     AddToConfig(AddToConfigAction),
 }
 
-impl IssueAction {
+impl FindingAction {
     /// Whether the current finding-specific action can be applied by
     /// `fallow fix`.
     #[must_use]
@@ -107,24 +122,27 @@ pub struct FixAction {
     /// Kebab-case identifier for the fix action.
     #[serde(rename = "type")]
     pub kind: FixActionType,
-    /// Whether `fallow fix` can apply this fix automatically. Evaluated PER
-    /// FINDING, not per action type: the same `type` may carry
+    /// Whether `fallow fix` can apply this fix automatically. Evaluated per
+    /// finding, not per action type: the same `type` may carry
     /// `auto_fixable: true` on one finding and `auto_fixable: false` on
     /// another when per-instance guards in the applier discriminate (e.g.
     /// `remove-catalog-entry` flips on `hardcoded_consumers` and catalog
     /// source file, the primary dependency action flips between
     /// `remove-dependency` / `move-dependency` on `used_in_workspaces`).
     /// Filter on this bool of each individual action, not on `type`. See the
-    /// [`IssueAction`] enum-level docs for the full list of per-instance
+    /// [`FindingAction`] enum-level docs for the full list of per-instance
     /// flips.
     ///
     /// One flip is RUN-level rather than finding-level: a dead-code finding
     /// carrying `reachability_caveats` reports `false` here, because a file
     /// this run never fully read may hold the reference that credits it. Every
-    /// mutation surface honours the same gate, so a plan built from this flag
-    /// never expects a write `fallow fix`, the MCP fix tools, or the LSP quick
-    /// fix will refuse. The action stays in the array at the same position and
-    /// names the reason in [`Self::note`].
+    /// mutation surface honours the same gate. The action stays in the array
+    /// at the same position and names the reason in [`Self::note`].
+    ///
+    /// `true` does not promise a write. `fallow fix` checks each edit against
+    /// the text of the file, and an edit that it rejects gets an entry in
+    /// `fixes` with `skipped: true` and a `skip_reason` (`no_safe_edit` or
+    /// `post_edit_check`).
     pub auto_fixable: bool,
     /// Human-readable description of the fix.
     pub description: String,
@@ -138,11 +156,12 @@ pub struct FixAction {
     /// source.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub available_in_catalogs: Option<Vec<String>>,
-    /// Only present on `update-catalog-reference` actions when exactly one
-    /// alternative catalog declares the package: the unambiguous switch
-    /// target. Lets deterministic (non-LLM) agents land the edit without
-    /// picking from a list. Absent when `available_in_catalogs` has zero
-    /// or more than one entry.
+    /// Suggested replacement target for deterministic edits.
+    ///
+    /// Present on `update-catalog-reference` actions when one alternative
+    /// catalog declares the package, and on `resolve-policy-violation` actions
+    /// when a `bannedDependencies` rule configures `replacement`. Absent
+    /// otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub suggested_target: Option<String>,
 }
@@ -171,7 +190,7 @@ pub enum FixActionType {
     /// Install a missing dependency.
     InstallDependency,
     /// Remove a duplicate export (the canonical action for
-    /// `duplicate-exports`).
+    /// `duplicate-export`).
     RemoveDuplicate,
     /// Move a production dependency to `devDependencies`
     /// (used by type-only-dependency and test-only-dependency findings).
@@ -234,7 +253,10 @@ pub enum FixActionType {
     /// Add a provider for an injected key or remove the dead inject call
     /// (manual; used by unprovided-inject findings).
     ProvideInject,
-    /// Use a SvelteKit load-data key from the route UI or remove the unused
+    /// Call the write on the transaction client, not on the outer client
+    /// (manual; used by write-outside-transaction findings).
+    UseTransactionClient,
+    /// Use a route load-data key from the route UI or remove the unused
     /// returned key (manual; used by unused-load-data-key findings).
     UseLoadData,
     /// Render a reachable component from project code or remove the component
@@ -245,6 +267,11 @@ pub enum FixActionType {
     UseComponentProp,
     /// Review caller evidence, defaults and component API intent manually.
     ReviewComponentProp,
+    /// Review the calls, the default and the intent of a parameter that each
+    /// call passes in one way (manual; used by constant-parameter findings).
+    ReviewConstantParameter,
+    /// Check the value of an unread key for side effects.
+    ReviewUnusedReturnKey,
     /// Emit a declared component event or remove it from the component API
     /// (manual; used by unused-component-emit findings).
     EmitComponentEvent,
@@ -268,6 +295,16 @@ pub enum FixActionType {
     /// segments at the conflicting position to a single consistent slug name
     /// (manual).
     ResolveDynamicSegmentNameConflict,
+    /// Remove an export that only test-side files use, together with the
+    /// tests that use it (manual; used by test-only-export findings).
+    RemoveExportAndTests,
+    /// Test the behavior through the public interface of the module instead
+    /// of through the export, then make the export internal (manual; used by
+    /// test-only-export findings).
+    TestThroughInterface,
+    /// Add a unique constraint to the database schema and handle the conflict
+    /// in the code (manual; used by missing-unique-constraint findings).
+    AddUniqueConstraint,
     /// Add a human-authored reason to a suppression that requires one.
     AddSuppressionReason,
     /// Remove or update a suppression that no longer matches a finding.
@@ -288,10 +325,10 @@ pub struct SuppressLineAction {
     /// The inline comment to place above the line (e.g.,
     /// `// fallow-ignore-next-line unused-export`). When multiple
     /// suppressible findings share the same path and line, this may contain a
-    /// comma-separated issue-kind list such as
+    /// comma-separated finding-kind list such as
     /// `// fallow-ignore-next-line unused-export, complexity`.
     pub comment: String,
-    /// Present on multi-location issue types (e.g., `duplicate_exports`) to
+    /// Present on multi-location rules (e.g., `duplicate-export`) to
     /// indicate the comment must be applied at each location.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope: Option<SuppressLineScope>,
@@ -312,7 +349,7 @@ pub enum SuppressLineKind {
 #[serde(rename_all = "kebab-case")]
 pub enum SuppressLineScope {
     /// Apply the suppression comment at each location of the multi-location
-    /// finding (e.g., every `duplicate_exports` site).
+    /// finding (e.g., every `duplicate-export` site).
     PerLocation,
 }
 
@@ -350,9 +387,9 @@ pub struct AddToConfigAction {
     #[serde(rename = "type")]
     pub kind: AddToConfigKind,
     /// True when `fallow fix` can apply this config action automatically.
-    /// Evaluated PER FINDING, not per action type: `ignoreExports`
+    /// Evaluated per finding, not per action type: `ignoreExports`
     /// duplicate-export actions are auto-fixable when `fallow fix` can
-    /// safely write the rule, which today means EITHER a fallow config
+    /// safely write the rule, which today means either a fallow config
     /// file already exists OR no config exists and the working directory
     /// is NOT inside a monorepo subpackage (in which case the applier
     /// creates `.fallowrc.json` from `fallow init`'s framework-aware
@@ -361,7 +398,7 @@ pub struct AddToConfigAction {
     /// fragment per-package configs across the monorepo. Older scalar
     /// config-ignore actions (e.g. `ignoreDependencies` on dependency
     /// findings) are always manual today. Filter on this bool of each
-    /// individual action, not on the `type` alone. See the [`IssueAction`]
+    /// individual action, not on the `type` alone. See the [`FindingAction`]
     /// enum-level docs for the full list of per-instance flips.
     pub auto_fixable: bool,
     /// Human-readable description of the config change.
@@ -440,7 +477,7 @@ pub struct IgnoreExportsRule {
 ///
 /// ## Two hard contracts
 ///
-/// 1. **Read-only.** A `next_step` NEVER suggests `fallow fix` or any mutating
+/// 1. **Read-only.** A `next_step` never suggests `fallow fix` or any mutating
 ///    command. Fallow surfaces evidence and verification paths; deciding and
 ///    applying the remediation is the agent's job.
 /// 2. **Runnable, placeholder-free.** `command` is always runnable as-is. It
@@ -448,11 +485,13 @@ pub struct IgnoreExportsRule {
 ///    values are filled in from a real, deterministically-selected finding, and
 ///    any environment- or user-specific value that cannot be made concrete lives
 ///    in `reason` instead. An agent can copy `command` and run it without edits.
+///    A finding-derived value with a space or a shell character is in POSIX
+///    single quotes, and a finding whose value has a line break gives no step.
 ///
 /// Both contracts are enforced by unit tests in
 /// `crates/cli/src/report/suggestions.rs`.
 ///
-/// Note: a SEPARATE, unrelated `next_steps` field exists on the
+/// Note: a separate, unrelated `next_steps` field exists on the
 /// `coverage setup` envelope (`CoverageSetupOutput.next_steps`) as a plain
 /// `Vec<String>` of human onboarding steps. Consumers that read multiple
 /// envelope kinds must route on the envelope's `kind` before interpreting a
@@ -471,3 +510,12 @@ pub struct NextStep {
     /// cannot be made concrete in `command`.
     pub reason: String,
 }
+
+/// Description of the `add-to-config` action on an unused export in a
+/// generated file. The human report groups the findings by this text.
+pub const GENERATED_FILE_EXPORTS_HINT: &str = "This file is generated code. Its generator writes the file again, so an edit of the file does not last. Change the input of the generator, or add this `ignoreExports` rule to hide the findings of the file.";
+
+/// Description of the `add-to-config` action on an unused export in a
+/// shadcn/ui component folder. The human report groups the findings by this
+/// text.
+pub const UI_FOLDER_EXPORTS_HINT: &str = "This file is in the shadcn/ui folder that `components.json` names. Add this `ignoreExports` rule to keep each part of a copied component, also before it has a consumer.";

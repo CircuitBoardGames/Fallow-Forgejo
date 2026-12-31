@@ -9,9 +9,9 @@
 use std::path::{Component, Path, PathBuf};
 
 use fallow_config::JsxImportSourceRule;
-use fallow_types::extract::{ImportInfo, ImportedName, ModuleInfo};
+use fallow_types::extract::{ImportInfo, ImportedName, ModuleInfo, StyleImport};
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
-use oxc_span::Span;
+
 use rustc_hash::FxHashSet;
 
 use super::specifier::resolve_import_specifier;
@@ -110,7 +110,7 @@ pub(super) fn resolve_config_jsx_runtime_imports(
     module: &ModuleInfo,
     rules: &[CompiledJsxRule<'_>],
 ) -> Vec<ResolvedImport> {
-    if !module.jsx_runtime_from_config || rules.is_empty() {
+    if !module.jsx_runtime_from_config() || rules.is_empty() {
         return Vec::new();
     }
     let mut seen: FxHashSet<&str> = FxHashSet::default();
@@ -128,16 +128,11 @@ pub(super) fn resolve_config_jsx_runtime_imports(
             JSX_DEV_RUNTIME_BINDINGS
                 .iter()
                 .map(|binding| ResolvedImport {
-                    info: ImportInfo {
-                        source: specifier.clone(),
-                        imported_name: ImportedName::Named((*binding).to_string()),
-                        local_name: String::new(),
-                        is_type_only: false,
-                        is_type_only_star: false,
-                        from_style: false,
-                        span: Span::default(),
-                        source_span: Span::default(),
-                    },
+                    info: ImportInfo::new(
+                        specifier.clone(),
+                        ImportedName::Named((*binding).to_string()),
+                        String::new(),
+                    ),
                     target: target.clone(),
                 }),
         );
@@ -151,7 +146,7 @@ fn resolve_runtime(
     rule: &JsxImportSourceRule,
     specifier: &str,
 ) -> Option<ResolveResult> {
-    let from_file = resolve_import_specifier(ctx, file_path, specifier, false);
+    let from_file = resolve_import_specifier(ctx, file_path, specifier, StyleImport::None);
     if !matches!(from_file, ResolveResult::Unresolvable(_)) {
         return Some(from_file);
     }
@@ -161,7 +156,7 @@ fn resolve_runtime(
     // The resolver reads a leading `/` as root-relative, so the fallback
     // spells the config-relative target relative to the module directory.
     let from_config = config_relative_specifier(file_path.parent()?, &rule.config_dir, specifier)?;
-    match resolve_import_specifier(ctx, file_path, &from_config, false) {
+    match resolve_import_specifier(ctx, file_path, &from_config, StyleImport::None) {
         ResolveResult::Unresolvable(_) => None,
         target => Some(target),
     }

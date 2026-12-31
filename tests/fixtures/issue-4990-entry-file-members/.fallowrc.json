@@ -1,0 +1,9 @@
+{
+  "publicPackages": ["@p/pub"],
+  "rules": { "unused-namespace-member": "error" },
+  "workspaces": {
+    "settings": {
+      "packages/*": { "includeEntryExports": true }
+    }
+  }
+}

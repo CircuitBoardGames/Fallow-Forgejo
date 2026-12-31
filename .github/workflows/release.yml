@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Version tag to publish, for example v3.11.0
+        description: Version tag to publish, for example v3.11.0 or v4.0.0-rc.1
         required: true
         type: string
       auth_check:
@@ -31,6 +31,32 @@ env:
   RELEASE_TAG: ${{ inputs.tag }}
 
 jobs:
+  # One maintainer review approves the whole run. Every job in the `release`
+  # or `windows-signing` environment needs this job, and those environments
+  # have no required reviewers of their own. They keep their main-only
+  # branch policy, their secrets, and the OIDC subjects that the registries
+  # trust. The job holds no credential and runs no code from the repository,
+  # so the build and training jobs run while the review is pending. A
+  # rejected review fails this job, and no credential job starts.
+  release-approval:
+    name: Approve release run
+    environment: release-approval
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Record the approved commit
+        shell: bash
+        env:
+          RELEASE_INPUT_TAG: ${{ inputs.tag }}
+          AUTH_CHECK: ${{ inputs.auth_check }}
+        run: |
+          {
+            echo "Approved commit: ${GITHUB_SHA}"
+            echo "Tag input: ${RELEASE_INPUT_TAG}"
+            echo "Identity check only: ${AUTH_CHECK}"
+          } >> "$GITHUB_STEP_SUMMARY"
+
   release-context:
     name: Verify tag-last release context
     if: ${{ !inputs.auth_check }}
@@ -42,16 +68,21 @@ jobs:
       contents: read
       # Read the workflow runs of the release commit for the CI gate.
       actions: read
+    # Later jobs read the release channel from here and never parse the tag.
+    outputs:
+      channel: ${{ steps.channel.outputs.channel }}
+      npm_tag: ${{ steps.channel.outputs.npm_tag }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '26'
 
       - name: Verify dispatch inputs and release version
+        id: channel
         shell: bash
         env:
           TAG_NAME: ${{ inputs.tag }}
@@ -61,10 +92,9 @@ jobs:
             echo "::error::Release workflow must be dispatched from main"
             exit 1
           fi
-          if [[ ! "$TAG_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "::error::Release tag must match vMAJOR.MINOR.PATCH"
-            exit 1
-          fi
+          # Accepts vMAJOR.MINOR.PATCH and vMAJOR.MINOR.PATCH-rc.N, and writes
+          # the channel outputs.
+          node scripts/release-channel.mjs outputs --tag "$TAG_NAME"
           # The push workflows give a commit with this subject a concurrency
           # group of its own, so a later merge cannot cancel the runs that the
           # CI gate below waits for. Another subject would let them be
@@ -171,6 +201,11 @@ jobs:
             exit 1
           fi
 
+      # Trusted publishing cannot create a crate. Without this check, the
+      # publish loop stops at a new name after it published other crates.
+      - name: Verify that each release crate exists on crates.io
+        run: node scripts/check-release-crates.mjs
+
       # Pull requests run only part of CI. The other checks run on push to
       # main, so a green PR does not prove a green release commit. This gate
       # waits for every push run on the release SHA and fails when a required
@@ -183,8 +218,8 @@ jobs:
 
   publish-crates:
     name: Publish Rust crates
-    if: ${{ !inputs.auth_check }}
-    needs: [release-verified, release-assets]
+    if: ${{ !inputs.auth_check && needs.release-context.outputs.channel == 'stable' }}
+    needs: [release-context, release-verified, release-assets, release-approval]
     # Every credential-bearing job runs in the `release` environment. Its
     # deployment branch policy admits `main` only, so a copy of this workflow
     # dispatched from another ref gets neither the environment secrets nor an
@@ -224,7 +259,9 @@ jobs:
       # on a just-published sibling can race the crates.io index: the sibling
       # uploads seconds earlier but the index has not propagated its new version
       # yet, so `cargo publish` aborts with "failed to select a version for the
-      # requirement". The retry loop below waits that lag out.
+      # requirement". The retry loop below waits that lag out. Its budget is 20
+      # attempts 30 seconds apart (about 10 minutes): the index lag passed the
+      # old budget of 4 minutes in v3.49.0.
       #
       # The error classification is load-bearing (incident v2.98.0). The old
       # per-crate `|| echo "Already published, skipping"` swallowed EVERY
@@ -243,7 +280,7 @@ jobs:
             crate="$1"
             shift
             attempt=1
-            max_attempts=8
+            max_attempts=20
             while :; do
               if out=$(cargo publish "$@" --no-verify 2>&1); then
                 printf '%s\n' "$out"
@@ -252,13 +289,13 @@ jobs:
               fi
               printf '%s\n' "$out"
               # Already on the registry (idempotent re-run) -> not an error.
-              if printf '%s' "$out" | grep -qiE 'already (been )?uploaded|already exists'; then
+              if grep -qiE 'already (been )?uploaded|already exists' <<< "$out"; then
                 echo "::notice::${crate}: already published, skipping"
                 return 0
               fi
               # crates.io index lag for a just-published dependency, or a clear
               # network-transient error -> wait and retry.
-              if [ "$attempt" -lt "$max_attempts" ] && printf '%s' "$out" | grep -qiE 'failed to select a version for the requirement|candidate versions found which did|429 Too Many Requests|50[234] |Service Unavailable|Gateway Time-?out|timed out|error sending request'; then
+              if [ "$attempt" -lt "$max_attempts" ] && grep -qiE 'failed to select a version for the requirement|candidate versions found which did|429 Too Many Requests|50[234] |Service Unavailable|Gateway Time-?out|timed out|error sending request' <<< "$out"; then
                 echo "::warning::${crate}: transient publish error (attempt ${attempt}/${max_attempts}); retrying in 30s"
                 sleep 30
                 attempt=$((attempt + 1))
@@ -270,7 +307,7 @@ jobs:
             done
           }
           first=1
-          for crate in fallow-report-protocol fallow-types fallow-process fallow-config fallow-output fallow-extract fallow-graph fallow-security fallow-mutation fallow-core fallow-engine fallow-api fallow-license fallow-v8-coverage fallow-cli fallow-mcp; do
+          for crate in fallow-report-protocol fallow-types fallow-io fallow-process fallow-code-mode fallow-config fallow-output fallow-extract fallow-graph fallow-security fallow-mutation fallow-core fallow-engine fallow-mutation-runner fallow-type-aware fallow-similar fallow-license fallow-v8-coverage fallow-viz fallow-connect fallow-coverage-runner fallow-cli fallow-mcp; do
             # Settle delay between crates so a dependent crate usually finds its
             # dependency already indexed; the retry loop is the real guarantee.
             if [ "$first" = 0 ]; then sleep 30; fi
@@ -282,27 +319,129 @@ jobs:
           sleep 30
           publish fallow --manifest-path packaging/crates-io/fallow/Cargo.toml || exit 1
 
-  # Profile-guided optimization (PGO). This job builds an instrumented
-  # fallow-multicall on the release commit, runs scripts/pgo-train.sh on the
-  # pinned training fixtures, and uploads only the merged profile. The
-  # instrumented binary never leaves this job. A profile matches only a build
-  # for the same target on the same host toolchain, because Cargo hashes both
-  # into the crate symbol names. So each leg here uses the runner and the
-  # container of one build leg, and only these build legs get a profile. A
-  # failure here fails the release. With the `pgo` input set to false, this
-  # job does no work and the build job compiles without PGO. The job always
-  # runs, so a skipped job cannot skip the jobs after it.
+  # Decides where the PGO profiles of this release come from.
+  # pgo-release-profile.yml trains them on the head of the release pull
+  # request before this workflow starts. scripts/pgo-release-plan.mjs finds
+  # the newest first-attempt run of that workflow on `chore/release-<tag>`
+  # that trained a commit with the tree of the release commit. It waits for
+  # such a run while it runs. The run must have exactly one profile artifact
+  # per target. The script downloads each artifact by its ID, checks it, and
+  # stages the full set. This job then uploads the set as the
+  # `pgo-staged-profiles` artifact of this run. The output `mode` is `reuse`
+  # only after the upload succeeds, `off` when the `pgo` input is false, and
+  # `train` in all other cases, also after an API, download or upload error.
+  # The job token only reads workflow runs, artifacts and commits.
+  pgo-plan:
+    name: Plan PGO profile
+    if: ${{ !inputs.auth_check }}
+    needs: release-context
+    runs-on: ubuntu-26.04
+    # The plan waits up to 75 min for a running training run.
+    timeout-minutes: 85
+    permissions:
+      contents: read
+      # Read the runs and the artifacts of pgo-release-profile.yml.
+      actions: read
+    outputs:
+      mode: ${{ steps.result.outputs.mode }}
+      run-id: ${{ steps.plan.outputs.run-id }}
+      staged-artifact-id: ${{ steps.result.outputs.staged-artifact-id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            scripts/pgo-release-plan.mjs
+            scripts/release-channel.mjs
+          sparse-checkout-cone-mode: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '26'
+
+      # Keep --targets equal to the pgo-profile legs.
+      - name: Find the PGO profiles of the release pull request
+        id: plan
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PGO_INPUT: ${{ inputs.pgo }}
+          TAG_NAME: ${{ inputs.tag }}
+        run: >-
+          node scripts/pgo-release-plan.mjs
+          --tag "$TAG_NAME"
+          --sha "$GITHUB_SHA"
+          --pgo "$PGO_INPUT"
+          --targets x86_64-unknown-linux-gnu,aarch64-apple-darwin,x86_64-apple-darwin,x86_64-unknown-linux-musl,aarch64-unknown-linux-gnu,x86_64-pc-windows-msvc
+          --stage-dir "$RUNNER_TEMP/pgo-staged"
+          --wait-minutes 75
+
+      # The name must not start with `fallow-`, `npm-`, `unsigned-binaries-`
+      # or `pgo-profile-`, because later jobs download those names.
+      - name: Upload staged PGO profiles
+        id: stage
+        if: steps.plan.outputs.mode == 'reuse'
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: pgo-staged-profiles
+          path: ${{ runner.temp }}/pgo-staged
+          if-no-files-found: error
+          retention-days: 7
+          include-hidden-files: false
+
+      # A failed upload falls back to training, so the build still runs.
+      - name: Decide the PGO mode
+        id: result
+        shell: bash
+        env:
+          PLAN_MODE: ${{ steps.plan.outputs.mode }}
+          UPLOAD_OUTCOME: ${{ steps.stage.outcome }}
+          STAGED_ID: ${{ steps.stage.outputs.artifact-id }}
+        run: |
+          mode="$PLAN_MODE"
+          staged=""
+          if [ "$mode" = reuse ]; then
+            if [ "$UPLOAD_OUTCOME" = success ] && [[ "$STAGED_ID" =~ ^[0-9]+$ ]]; then
+              staged="$STAGED_ID"
+            else
+              echo "::warning::The staged PGO profiles failed to upload. The release trains its own profiles."
+              mode=train
+            fi
+          fi
+          echo "mode=${mode}" >> "$GITHUB_OUTPUT"
+          echo "staged-artifact-id=${staged}" >> "$GITHUB_OUTPUT"
+
+  # Profile-guided optimization (PGO). In `train` mode, this job builds an
+  # instrumented fallow-multicall on the release commit, trains it on the
+  # pinned public fixtures, and uploads the merged profile. The steps are in
+  # .github/actions/pgo-train. A profile matches only a build for the same
+  # target on the same host toolchain, because Cargo hashes both into the
+  # crate symbol names. So each leg here uses the runner and the container of
+  # one build leg, and only these build legs get a profile. A leg with
+  # `train_os` cross-compiles, so its runner cannot run the instrumented
+  # binary. That leg uploads the binary as a `pgo-instrumented-<target>`
+  # artifact, and only the pgo-profile-cross job downloads it and trains on a
+  # runner of the target architecture. A failure here fails the release.
+  # In `reuse` mode, each leg reads its profile from the
+  # `pgo-staged-profiles` artifact that pgo-plan uploaded to this run. The
+  # leg uploads it as `pgo-profile-<target>`, so the build job reads it as a
+  # trained profile. The build job still checks that the profile matches the
+  # build. In `off` mode, the job does no work and the build job compiles
+  # without PGO. Only `train` mode needs the runner and the container of the
+  # build leg. The job always runs, so a skipped job cannot skip the jobs
+  # after it.
   pgo-profile:
     name: Train PGO profile (${{ matrix.target }})
     if: ${{ !inputs.auth_check }}
-    needs: release-context
-    runs-on: ${{ matrix.os }}
+    needs: [release-context, pgo-plan]
+    runs-on: ${{ needs.pgo-plan.outputs.mode == 'train' && matrix.os || 'ubuntu-26.04' }}
     timeout-minutes: 90
-    container: ${{ matrix.container }}
+    container: ${{ needs.pgo-plan.outputs.mode == 'train' && matrix.container || '' }}
     permissions:
       contents: read
     outputs:
       enabled: ${{ steps.mode.outputs.enabled }}
+      mode: ${{ steps.mode.outputs.mode }}
     strategy:
       fail-fast: true
       # Keep each leg equal to the build leg with `pgo_profile: true`.
@@ -313,91 +452,88 @@ jobs:
             container: rust:1.97.1-bullseye@sha256:33e0cd779c556a248ac05acabb695c1da0cffaccc1796da507451482ac94d277
           - target: aarch64-apple-darwin
             os: macos-latest
+          - target: x86_64-apple-darwin
+            os: macos-latest
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-26.04
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-26.04
+            container: rust:1.97.1-bullseye@sha256:33e0cd779c556a248ac05acabb695c1da0cffaccc1796da507451482ac94d277
+            train_os: ubuntu-24.04-arm
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
     steps:
       - name: Resolve PGO mode
         id: mode
         shell: bash
         env:
-          PGO_INPUT: ${{ inputs.pgo }}
+          PGO_MODE: ${{ needs.pgo-plan.outputs.mode }}
+          PGO_RUN_ID: ${{ needs.pgo-plan.outputs.run-id }}
+          PGO_STAGED_ID: ${{ needs.pgo-plan.outputs.staged-artifact-id }}
+          FALLOW_TARGET: ${{ matrix.target }}
         run: |
-          if [ "$PGO_INPUT" = "false" ]; then
-            echo "enabled=false" >> "$GITHUB_OUTPUT"
-            echo "PGO is off for this release." >> "$GITHUB_STEP_SUMMARY"
-          else
-            echo "enabled=true" >> "$GITHUB_OUTPUT"
-          fi
+          case "$PGO_MODE" in
+            off)
+              echo "enabled=false" >> "$GITHUB_OUTPUT"
+              echo "PGO is off for this release." >> "$GITHUB_STEP_SUMMARY"
+              ;;
+            train)
+              echo "enabled=true" >> "$GITHUB_OUTPUT"
+              ;;
+            reuse)
+              if [[ ! "$PGO_STAGED_ID" =~ ^[0-9]+$ ]]; then
+                echo "::error::The PGO plan gave no staged artifact for reuse"
+                exit 1
+              fi
+              echo "enabled=true" >> "$GITHUB_OUTPUT"
+              echo "PGO profile (${FALLOW_TARGET}) comes from run ${PGO_RUN_ID} of pgo-release-profile.yml." >> "$GITHUB_STEP_SUMMARY"
+              ;;
+            *)
+              echo "::error::Unknown PGO mode '${PGO_MODE}'"
+              exit 1
+              ;;
+          esac
+          echo "mode=${PGO_MODE}" >> "$GITHUB_OUTPUT"
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        if: steps.mode.outputs.enabled == 'true'
+        if: steps.mode.outputs.mode == 'train'
         with:
           persist-credentials: false
 
-      - uses: ./.github/actions/setup-rust
-        if: steps.mode.outputs.enabled == 'true'
+      - name: Train PGO profile
+        if: steps.mode.outputs.mode == 'train'
+        uses: ./.github/actions/pgo-train
         with:
-          targets: ${{ matrix.target }}
-          components: llvm-tools
+          target: ${{ matrix.target }}
+          stage: ${{ matrix.train_os && 'build' || 'build-and-train' }}
           cache-key: pgo-profile-instrumented-${{ matrix.target }}
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        if: steps.mode.outputs.enabled == 'true'
+      # pgo-plan staged the profiles of the planned run in this run. The
+      # artifact ID binds the leg to the exact upload of pgo-plan.
+      - name: Download staged PGO profiles
+        if: steps.mode.outputs.mode == 'reuse'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          node-version: '26'
+          artifact-ids: ${{ needs.pgo-plan.outputs.staged-artifact-id }}
+          path: pgo-staged
 
-      - uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
-        if: steps.mode.outputs.enabled == 'true'
-        with:
-          # pnpm 10 and later switch to the packageManager version of each project.
-          version: 12.6.0
-
-      - name: Cache training fixtures
-        if: steps.mode.outputs.enabled == 'true'
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: benchmarks/fixtures/real-world
-          key: pgo-train-fixtures-v1-${{ runner.os }}-${{ hashFiles('benchmarks/download-fixtures.mjs') }}
-
-      - name: Fetch training fixtures
-        if: steps.mode.outputs.enabled == 'true'
-        shell: bash
-        run: node benchmarks/download-fixtures.mjs --only preact,fastify,zod,vue-core,svelte
-
-      # A per-target rustflags value in a `--config` file merges with
-      # .cargo/config.toml. Never set a global RUSTFLAGS in this workflow.
-      # Build only fallow-multicall: it gives the same crate hashes as the
-      # combined build in the build job.
-      # The instrumented build skips LTO through rustflags. Cargo hashes the
-      # profile LTO value into the crate symbol names, so a profile change
-      # makes the profile match almost no function. Rustflags do not change
-      # the hash. `-Clinker-plugin-lto=no` makes the crates emit object code,
-      # because a build without LTO cannot link bitcode-only crates.
-      - name: Build instrumented multicall binary
-        if: steps.mode.outputs.enabled == 'true'
+      - name: Select the staged PGO profile
+        if: steps.mode.outputs.mode == 'reuse'
         shell: bash
         env:
           FALLOW_TARGET: ${{ matrix.target }}
         run: |
           set -euo pipefail
-          mkdir -p target
-          printf "[target.%s]\nrustflags = ['-Cprofile-generate=/tmp/pgo-raw', '-Clto=off', '-Clinker-plugin-lto=no']\n" "$FALLOW_TARGET" > target/pgo-generate.toml
-          cargo build --release --locked --target "$FALLOW_TARGET" -p fallow-multicall --config target/pgo-generate.toml
+          profile="pgo-staged/${FALLOW_TARGET}/fallow.profdata"
+          if [ ! -s "$profile" ]; then
+            echo "::error::The staged PGO profiles have no profile for ${FALLOW_TARGET}"
+            exit 1
+          fi
+          mkdir -p pgo-profile
+          cp "$profile" pgo-profile/fallow.profdata
 
-      - name: Train PGO profile
-        if: steps.mode.outputs.enabled == 'true'
-        shell: bash
-        env:
-          FALLOW_TARGET: ${{ matrix.target }}
-        run: |
-          scripts/pgo-train.sh \
-            "target/${FALLOW_TARGET}/release/fallow-multicall" \
-            benchmarks/fixtures/real-world \
-            pgo-profile/fallow.profdata
-          echo "PGO profile (${FALLOW_TARGET}): $(wc -c < pgo-profile/fallow.profdata) bytes" >> "$GITHUB_STEP_SUMMARY"
-
-      # Upload only the profile. The artifact name must not start with
-      # `fallow-`: release-assets downloads that pattern as release assets.
-      - name: Upload PGO profile
-        if: steps.mode.outputs.enabled == 'true'
+      - name: Upload reused PGO profile
+        if: steps.mode.outputs.mode == 'reuse'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: pgo-profile-${{ matrix.target }}
@@ -406,12 +542,49 @@ jobs:
           retention-days: 7
           include-hidden-files: false
 
+  # Trains the PGO profile of each cross-compiled pgo-profile leg on a runner
+  # of the target architecture. It runs the instrumented binary of that leg
+  # and uploads only the merged profile. In `off` and `reuse` mode, the job
+  # does no work and succeeds, so the build job still runs. It waits for
+  # every pgo-profile leg, so it adds its own minutes to the release.
+  pgo-profile-cross:
+    name: Train PGO profile on the target (${{ matrix.target }})
+    if: ${{ !inputs.auth_check }}
+    needs: pgo-profile
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: true
+      # One leg per pgo-profile leg with `train_os`.
+      matrix:
+        include:
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: needs.pgo-profile.outputs.mode == 'train'
+        with:
+          persist-credentials: false
+
+      - name: Train PGO profile
+        if: needs.pgo-profile.outputs.mode == 'train'
+        uses: ./.github/actions/pgo-train
+        with:
+          target: ${{ matrix.target }}
+          stage: train
+          cache-key: pgo-profile-cross-${{ matrix.target }}
+
   build:
     name: Build (${{ matrix.target }})
     if: ${{ !inputs.auth_check }}
-    needs: [release-context, pgo-profile]
+    needs: [release-context, pgo-profile, pgo-profile-cross]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 150
+    # The Rust build of the macOS x64 leg takes about 40 minutes on a typical
+    # runner. The limit covers a runner that is 3 times slower. See "macOS
+    # build time" in the release procedure.
+    timeout-minutes: 180
     container: ${{ matrix.container }}
     permissions:
       contents: read
@@ -426,6 +599,7 @@ jobs:
             lsp_binary: fallow-lsp
             mcp_binary: fallow-mcp
             npm_dir: darwin-x64
+            pgo_profile: true
           - target: aarch64-apple-darwin
             os: macos-latest
             binary: fallow
@@ -451,6 +625,7 @@ jobs:
             lsp_binary: fallow-lsp
             mcp_binary: fallow-mcp
             npm_dir: linux-arm64-gnu
+            pgo_profile: true
           - target: x86_64-unknown-linux-musl
             os: ubuntu-26.04
             binary: fallow
@@ -458,6 +633,7 @@ jobs:
             lsp_binary: fallow-lsp
             mcp_binary: fallow-mcp
             npm_dir: linux-x64-musl
+            pgo_profile: true
           - target: aarch64-unknown-linux-musl
             os: ubuntu-26.04
             binary: fallow
@@ -472,6 +648,7 @@ jobs:
             lsp_binary: fallow-lsp.exe
             mcp_binary: fallow-mcp.exe
             npm_dir: win32-x64-msvc
+            pgo_profile: true
           - target: aarch64-pc-windows-msvc
             os: windows-11-arm
             binary: fallow.exe
@@ -492,7 +669,7 @@ jobs:
           components: ${{ matrix.pgo_profile && 'llvm-tools' || '' }}
           cache-key: ${{ matrix.target }}-${{ matrix.container || 'host' }}
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '26'
 
@@ -624,18 +801,36 @@ jobs:
         shell: bash
         run: echo "CARGO_BUILD_JOBS=1" >> "$GITHUB_ENV"
 
-      # One cargo invocation builds the four binaries. Cargo then resolves the
-      # features once, so every shared crate gets the same hash as in the
-      # fallow-multicall training build, and the profile matches. A separate
-      # build per package resolves other features and matches no function.
       # The multicall binary bundles the CLI plus the LSP and MCP server libs
       # into the single `fallow` binary the npm platform packages ship.
+      # The first build has the package set of the fallow-multicall training
+      # build, so every shared crate gets the same hash and the profile
+      # matches. It also compiles every lib crate of the other three binaries.
+      # The second build adds those three binaries to the same package set,
+      # so Cargo resolves the same features and only links them. A crate that
+      # the second build compiles again has another hash and no profile, so
+      # the step fails. A separate build per package resolves other features
+      # and matches no function. On the 3-core macOS runner, the second build
+      # links one binary at a time. In a probe of the v3.50.0 build, four
+      # parallel fat-LTO links took 61 and 85 minutes, and this order took 40
+      # and 42 minutes. See "macOS build time" in the release procedure.
       - name: Build Rust release binaries
         if: matrix.target != 'aarch64-unknown-linux-musl'
         shell: bash
-        run: cargo build --release --target ${{ matrix.target }} -p fallow-cli -p fallow-lsp -p fallow-mcp -p fallow-multicall --config target/pgo-profile/pgo.toml 2>&1 | tee target/pgo-profile/build.log
+        run: |
+          set -euo pipefail
+          cargo build --release --target ${{ matrix.target }} -p fallow-multicall --config target/pgo-profile/pgo.toml 2>&1 | node .github/scripts/pgo-build-log.mjs target/pgo-profile/build.log
+          cargo build --release --target ${{ matrix.target }} -p fallow-cli -p fallow-lsp -p fallow-mcp -p fallow-multicall --config target/pgo-profile/pgo.toml ${LINK_JOBS:+-j "$LINK_JOBS"} 2>&1 | node .github/scripts/pgo-build-log.mjs target/pgo-profile/link.log
+          unexpected="$(grep -E '^ +Compiling ' target/pgo-profile/link.log | grep -vE '^ +Compiling fallow-(cli|lsp|mcp) v' || true)"
+          if [ -n "$unexpected" ]; then
+            echo "::error::The second build compiled crates again, so their hashes differ from the training build:"
+            echo "$unexpected"
+            exit 1
+          fi
         env:
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+          CARGO_TERM_COLOR: never
+          LINK_JOBS: ${{ runner.os == 'macOS' && '1' || '' }}
 
       # A profile from another target or another package set matches no
       # function, but it still changes the code. This check fails the leg
@@ -659,22 +854,17 @@ jobs:
       # The aarch64-musl leg gets no PGO profile. Every binary on this leg
       # compiles C: the mimalloc allocator (all four binaries) and rquickjs
       # (QuickJS, in MCP and multicall). The glibc cross-gcc cannot link C into
-      # a musl binary, so all four builds use cargo-zigbuild.
-      - name: Build CLI release binary (aarch64-musl, mimalloc C via zig)
+      # a musl binary, so all four binaries use cargo-zigbuild. Build
+      # fallow-multicall first so shared workspace crates compile once, then
+      # link the remaining three binaries one at a time (-j 1) to stay within
+      # the runner memory limit during fat LTO.
+      - name: Build Rust release binaries (aarch64-musl via zig)
         if: matrix.target == 'aarch64-unknown-linux-musl'
-        run: cargo zigbuild --release --target ${{ matrix.target }} -p fallow-cli --config target/pgo-profile/pgo.toml
-
-      - name: Build LSP release binary (aarch64-musl, mimalloc C via zig)
-        if: matrix.target == 'aarch64-unknown-linux-musl'
-        run: cargo zigbuild --release --target ${{ matrix.target }} -p fallow-lsp --config target/pgo-profile/pgo.toml
-
-      - name: Build MCP release binary (aarch64-musl, QuickJS C via zig)
-        if: matrix.target == 'aarch64-unknown-linux-musl'
-        run: cargo zigbuild --release --target ${{ matrix.target }} -p fallow-mcp --config target/pgo-profile/pgo.toml
-
-      - name: Build multicall release binary (aarch64-musl, QuickJS C via zig)
-        if: matrix.target == 'aarch64-unknown-linux-musl'
-        run: cargo zigbuild --release --target ${{ matrix.target }} -p fallow-multicall --config target/pgo-profile/pgo.toml
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo zigbuild --release --target ${{ matrix.target }} -p fallow-multicall --config target/pgo-profile/pgo.toml
+          cargo zigbuild --release --target ${{ matrix.target }} -p fallow-cli -p fallow-lsp -p fallow-mcp -p fallow-multicall --config target/pgo-profile/pgo.toml -j 1
 
       # `${{ matrix.target }}` rather than a `$FALLOW_TARGET` env var: the
       # Windows matrix entries run under pwsh, where `$FALLOW_TARGET` expands
@@ -684,20 +874,10 @@ jobs:
         run: cargo build --locked --manifest-path tools/similar-code-sidecar/Cargo.toml --target-dir target --release --target ${{ matrix.target }}
         env:
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
-          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: aarch64-linux-gnu-gcc
 
       - name: Build local similar-code provider (aarch64-musl via zig)
         if: matrix.target == 'aarch64-unknown-linux-musl'
         run: cargo zigbuild --locked --manifest-path tools/similar-code-sidecar/Cargo.toml --target-dir target --release --target ${{ matrix.target }}
-
-      - name: Install NAPI package dependencies
-        run: cd crates/napi && npm ci --omit=optional --ignore-scripts
-
-      - name: Build NAPI addon
-        run: cd crates/napi && npx napi build --platform --profile napi-release --no-js --target ${{ matrix.target }}
-        env:
-          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
-          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: aarch64-linux-gnu-gcc
 
       # An instrumented binary links the LLVM profiler runtime, which holds
       # the LLVM_PROFILE_FILE string. No release binary may contain it.
@@ -768,7 +948,6 @@ jobs:
           check_glibc_floor "target/${FALLOW_TARGET}/release/${FALLOW_LSP_BINARY}"
           check_glibc_floor "target/${FALLOW_TARGET}/release/${FALLOW_MCP_BINARY}"
           check_glibc_floor "target/${FALLOW_TARGET}/release/fallow-similar-code"
-          check_glibc_floor "crates/napi/fallow-node.${FALLOW_NPM_DIR}.node"
 
       - name: Package binaries (unix)
         if: runner.os != 'Windows'
@@ -849,6 +1028,149 @@ jobs:
             fallow-mcp-${{ matrix.npm_dir }}${{ runner.os == 'Windows' && '.exe' || '' }}
             fallow-similar-code-${{ matrix.npm_dir }}${{ runner.os == 'Windows' && '.exe' || '' }}
 
+  # The NAPI addon does not use PGO profiles, so it builds in parallel with
+  # PGO training and the Rust binary matrix instead of serially after them.
+  build-napi:
+    name: Build NAPI (${{ matrix.target }})
+    if: ${{ !inputs.auth_check }}
+    needs: [release-context]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    container: ${{ matrix.container }}
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-apple-darwin
+            os: macos-latest
+            npm_dir: darwin-x64
+          - target: aarch64-apple-darwin
+            os: macos-latest
+            npm_dir: darwin-arm64
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-26.04
+            container: rust:1.97.1-bullseye@sha256:33e0cd779c556a248ac05acabb695c1da0cffaccc1796da507451482ac94d277
+            npm_dir: linux-x64-gnu
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-26.04
+            container: rust:1.97.1-bullseye@sha256:33e0cd779c556a248ac05acabb695c1da0cffaccc1796da507451482ac94d277
+            npm_dir: linux-arm64-gnu
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-26.04
+            npm_dir: linux-x64-musl
+          - target: aarch64-unknown-linux-musl
+            os: ubuntu-26.04
+            npm_dir: linux-arm64-musl
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            npm_dir: win32-x64-msvc
+          - target: aarch64-pc-windows-msvc
+            os: windows-11-arm
+            npm_dir: win32-arm64-msvc
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/setup-rust
+        with:
+          targets: ${{ matrix.target }}
+          cache-key: napi-${{ matrix.target }}-${{ matrix.container || 'host' }}
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '26'
+
+      - name: Install musl tools
+        if: contains(matrix.target, 'musl')
+        run: |
+          apt_get="apt-get"
+          if command -v sudo >/dev/null 2>&1; then
+            apt_get="sudo apt-get"
+          fi
+          $apt_get update || echo "apt-get update reported errors on at least one source"
+          $apt_get install -y musl-tools
+
+      - name: Install aarch64 cross-compilation tools
+        if: contains(matrix.target, 'aarch64-unknown-linux')
+        run: |
+          apt_get="apt-get"
+          sed_i="sed -i"
+          if command -v sudo >/dev/null 2>&1; then
+            apt_get="sudo apt-get"
+            sed_i="sudo sed -i"
+          fi
+          if [ -f /etc/apt/sources.list ] && grep -q 'deb.debian.org/debian-security' /etc/apt/sources.list; then
+            $sed_i 's|^deb http://deb.debian.org/debian-security|deb [check-valid-until=no] http://deb.debian.org/debian-security|' /etc/apt/sources.list
+            grep -q 'check-valid-until=no' /etc/apt/sources.list \
+              || { echo "could not scope the freshness exemption to bullseye-security"; exit 1; }
+          fi
+          $apt_get update || echo "apt-get update reported errors on at least one source"
+          $apt_get install -y gcc-aarch64-linux-gnu
+
+      - name: Install cargo-zigbuild for aarch64-musl C cross-compile
+        if: matrix.target == 'aarch64-unknown-linux-musl'
+        run: |
+          python3 -m pip install --user --break-system-packages --require-hashes --only-binary=:all: -r .github/requirements/cargo-zigbuild.txt
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          "$HOME/.local/bin/cargo-zigbuild" --version
+          python3 -m ziglang version
+
+      - name: Limit GNU ARM64 build concurrency
+        if: matrix.target == 'aarch64-unknown-linux-gnu'
+        shell: bash
+        run: echo "CARGO_BUILD_JOBS=1" >> "$GITHUB_ENV"
+
+      - name: Install NAPI package dependencies
+        run: cd crates/napi && npm ci --omit=optional --ignore-scripts
+
+      # fallow-node transitively compiles aws-lc-sys (C) through fallow-config.
+      # On aarch64-musl, glibc cross-gcc cannot compile C against musl headers,
+      # so this target uses napi --cross-compile (cargo-zigbuild + zig cc).
+      - name: Build NAPI addon
+        if: matrix.target != 'aarch64-unknown-linux-musl'
+        run: cd crates/napi && npx napi build --platform --profile napi-release --no-js --target ${{ matrix.target }}
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+
+      - name: Build NAPI addon (aarch64-musl via zig)
+        if: matrix.target == 'aarch64-unknown-linux-musl'
+        run: cd crates/napi && npx napi build --platform --profile napi-release --no-js --target ${{ matrix.target }} --cross-compile
+
+      - name: Verify GNU glibc compatibility
+        if: contains(matrix.target, 'unknown-linux-gnu')
+        env:
+          FALLOW_NPM_DIR: ${{ matrix.npm_dir }}
+        run: |
+          ldd --version | head -n1
+          max_allowed="2.31"
+          if ! command -v readelf >/dev/null 2>&1; then
+            apt-get update
+            apt-get install -y binutils
+          fi
+          artifact="crates/napi/fallow-node.${FALLOW_NPM_DIR}.node"
+          if [ ! -f "$artifact" ]; then
+            echo "::error::$artifact missing"
+            exit 1
+          fi
+          max_required=$(
+            readelf --version-info "$artifact" |
+              sed -n 's/.*Name: GLIBC_\([0-9.]*\).*/\1/p' |
+              sort -Vu |
+              tail -n1
+          )
+          if [ -n "$max_required" ]; then
+            echo "$artifact: requires GLIBC_$max_required"
+            highest=$(printf '%s\n%s\n' "$max_required" "$max_allowed" | sort -V | tail -n1)
+            if [ "$highest" != "$max_allowed" ]; then
+              echo "::error::$artifact requires GLIBC_$max_required; maximum allowed is GLIBC_$max_allowed"
+              exit 1
+            fi
+          fi
+
       - name: Upload NAPI addon
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
@@ -867,7 +1189,7 @@ jobs:
   authenticode:
     name: Authenticode (${{ matrix.npm_dir }})
     if: ${{ !inputs.auth_check }}
-    needs: build
+    needs: [build, build-napi, release-approval]
     environment: windows-signing
     runs-on: windows-latest
     timeout-minutes: 20
@@ -985,7 +1307,7 @@ jobs:
 
       - name: Authenticate Windows signing with Microsoft Entra
         if: steps.mode.outputs.enabled == 'true'
-        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3
+        uses: azure/login@dd104cccd42cbd608de2c6d3d0c5822097a29b4e # v3
         with:
           client-id: ${{ vars.WINDOWS_SIGNING_CLIENT_ID }}
           tenant-id: ${{ vars.WINDOWS_SIGNING_TENANT_ID }}
@@ -1143,7 +1465,7 @@ jobs:
   sign:
     name: Sign (${{ matrix.npm_dir }})
     if: ${{ !inputs.auth_check }}
-    needs: [build, authenticode]
+    needs: [build, authenticode, release-approval]
     environment: release
     runs-on: ubuntu-26.04
     timeout-minutes: 15
@@ -1174,7 +1496,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '26'
 
@@ -1206,13 +1528,18 @@ jobs:
         shell: bash
         env:
           ED25519_BINARY_SIGNING_PUBLIC_KEY: ${{ vars.ED25519_BINARY_SIGNING_PUBLIC_KEY }}
+          MLDSA65_BINARY_SIGNING_PUBLIC_KEY: ${{ vars.MLDSA65_BINARY_SIGNING_PUBLIC_KEY }}
         run: node scripts/signing-key-parity.mjs --release-env
 
+      # Each binary gets an Ed25519 signature (`.sig`) and an ML-DSA-65
+      # signature (`.mldsa65.sig`). A missing secret or variable fails the step.
       - name: Sign raw binaries
         shell: bash
         env:
           ED25519_BINARY_SIGNING_PRIVATE_KEY: ${{ secrets.ED25519_BINARY_SIGNING_PRIVATE_KEY }}
           ED25519_BINARY_SIGNING_PUBLIC_KEY: ${{ vars.ED25519_BINARY_SIGNING_PUBLIC_KEY }}
+          MLDSA65_BINARY_SIGNING_PRIVATE_KEY: ${{ secrets.MLDSA65_BINARY_SIGNING_PRIVATE_KEY }}
+          MLDSA65_BINARY_SIGNING_PUBLIC_KEY: ${{ vars.MLDSA65_BINARY_SIGNING_PUBLIC_KEY }}
           FALLOW_NPM_DIR: ${{ matrix.npm_dir }}
           FALLOW_BINARY_EXT: ${{ matrix.ext }}
         run: |
@@ -1227,10 +1554,14 @@ jobs:
           do
             node .github/scripts/sign-binary.mjs "unsigned-binaries/$bin" "unsigned-binaries/${bin}.sig"
             node .github/scripts/verify-binary.mjs "unsigned-binaries/$bin" "unsigned-binaries/${bin}.sig"
+            node .github/scripts/sign-binary-mldsa.mjs "unsigned-binaries/$bin" "unsigned-binaries/${bin}.mldsa65.sig"
+            node .github/scripts/verify-binary-mldsa.mjs "unsigned-binaries/$bin" "unsigned-binaries/${bin}.mldsa65.sig"
           done
 
-      # npm ships the multicall binary as fallow, plus the exact-version
-      # similar-code provider. Preserve their existing signature siblings.
+      # The npm payload carries the multicall binary as fallow and the
+      # exact-version similar-code provider. "Organize binaries into npm
+      # directories" puts the provider into its own platform package. Preserve
+      # their existing signature siblings.
       - name: Stage npm platform payload (multicall binary as fallow)
         shell: bash
         env:
@@ -1241,8 +1572,10 @@ jobs:
           mkdir -p npm-payload
           cp "unsigned-binaries/fallow-multicall-${FALLOW_NPM_DIR}${ext}"     "npm-payload/fallow${ext}"
           cp "unsigned-binaries/fallow-multicall-${FALLOW_NPM_DIR}${ext}.sig" "npm-payload/fallow${ext}.sig"
+          cp "unsigned-binaries/fallow-multicall-${FALLOW_NPM_DIR}${ext}.mldsa65.sig" "npm-payload/fallow${ext}.mldsa65.sig"
           cp "unsigned-binaries/fallow-similar-code-${FALLOW_NPM_DIR}${ext}"     "npm-payload/fallow-similar-code${ext}"
           cp "unsigned-binaries/fallow-similar-code-${FALLOW_NPM_DIR}${ext}.sig" "npm-payload/fallow-similar-code${ext}.sig"
+          cp "unsigned-binaries/fallow-similar-code-${FALLOW_NPM_DIR}${ext}.mldsa65.sig" "npm-payload/fallow-similar-code${ext}.mldsa65.sig"
 
       - name: Upload CLI artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -1251,6 +1584,7 @@ jobs:
           path: |
             unsigned-binaries/fallow-${{ matrix.npm_dir }}${{ matrix.ext }}
             unsigned-binaries/fallow-${{ matrix.npm_dir }}${{ matrix.ext }}.sig
+            unsigned-binaries/fallow-${{ matrix.npm_dir }}${{ matrix.ext }}.mldsa65.sig
 
       - name: Upload LSP artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -1259,6 +1593,7 @@ jobs:
           path: |
             unsigned-binaries/fallow-lsp-${{ matrix.npm_dir }}${{ matrix.ext }}
             unsigned-binaries/fallow-lsp-${{ matrix.npm_dir }}${{ matrix.ext }}.sig
+            unsigned-binaries/fallow-lsp-${{ matrix.npm_dir }}${{ matrix.ext }}.mldsa65.sig
 
       - name: Upload MCP artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -1267,6 +1602,7 @@ jobs:
           path: |
             unsigned-binaries/fallow-mcp-${{ matrix.npm_dir }}${{ matrix.ext }}
             unsigned-binaries/fallow-mcp-${{ matrix.npm_dir }}${{ matrix.ext }}.sig
+            unsigned-binaries/fallow-mcp-${{ matrix.npm_dir }}${{ matrix.ext }}.mldsa65.sig
 
       - name: Upload similar-code provider artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -1275,6 +1611,7 @@ jobs:
           path: |
             unsigned-binaries/fallow-similar-code-${{ matrix.npm_dir }}${{ matrix.ext }}
             unsigned-binaries/fallow-similar-code-${{ matrix.npm_dir }}${{ matrix.ext }}.sig
+            unsigned-binaries/fallow-similar-code-${{ matrix.npm_dir }}${{ matrix.ext }}.mldsa65.sig
 
       - name: Upload npm binary
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -1283,8 +1620,139 @@ jobs:
           path: |
             npm-payload/fallow${{ matrix.ext }}
             npm-payload/fallow${{ matrix.ext }}.sig
+            npm-payload/fallow${{ matrix.ext }}.mldsa65.sig
             npm-payload/fallow-similar-code${{ matrix.ext }}
             npm-payload/fallow-similar-code${{ matrix.ext }}.sig
+            npm-payload/fallow-similar-code${{ matrix.ext }}.mldsa65.sig
+
+  # One type-aware bundle per Node platform: the companion, the pinned
+  # `typescript` package and its platform package. `fallow setup type-aware setup`
+  # downloads it for a binary that did not come from npm. This job holds no
+  # credentials. The script downloads the npm tarballs that
+  # tools/type-aware-sidecar/package-lock.json pins, checks their integrity,
+  # and never runs package code. `type-aware-bundle-sign` signs the bundles.
+  type-aware-bundle:
+    name: Build type-aware bundles
+    if: ${{ !inputs.auth_check }}
+    needs: release-context
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '26'
+
+      - name: Build type-aware bundles
+        run: node scripts/type-aware-bundle.mjs --out unsigned-type-aware
+
+      # The runner is linux-x64, so the bundle of that platform can start.
+      - name: Smoke-test the linux-x64 bundle
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir smoke
+          tar -xzf unsigned-type-aware/fallow-type-aware-linux-x64.tar.gz -C smoke
+          protocol="$(node -p 'require("./crates/engine/type-aware-protocol.json").wire_protocol_version')"
+          printf '{"protocol_version":%s,"operation":"status"}' "$protocol" \
+            | smoke/fallow-type-aware > status.json
+          node --input-type=module - "$protocol" <<'NODE'
+          import assert from 'node:assert/strict';
+          import { readFileSync } from 'node:fs';
+          const status = JSON.parse(readFileSync('status.json', 'utf8'));
+          const pkg = JSON.parse(readFileSync('tools/type-aware-sidecar/package.json', 'utf8'));
+          assert.equal(status.protocol_version, Number(process.argv[2]));
+          assert.equal(status.package_version, pkg.version);
+          assert.equal(status.backend_version, pkg.dependencies.typescript);
+          console.log(`type-aware bundle answers status: ${JSON.stringify(status)}`);
+          NODE
+
+      - name: Upload unsigned type-aware bundles
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: unsigned-type-aware-bundles
+          path: unsigned-type-aware/
+          if-no-files-found: error
+          retention-days: 7
+
+  # Signs the type-aware bundles with the release key, like `sign` signs the
+  # binaries. The signing runner only reads and signs bytes: it installs and
+  # runs nothing from the bundles or the repository dependencies.
+  type-aware-bundle-sign:
+    name: Sign type-aware bundles
+    if: ${{ !inputs.auth_check }}
+    needs: [type-aware-bundle, release-approval]
+    environment: release
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '26'
+
+      - name: Download unsigned type-aware bundles
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: unsigned-type-aware-bundles
+          path: unsigned-type-aware
+
+      - name: Validate unsigned type-aware bundle inventory
+        run: |
+          node --input-type=module <<'NODE'
+          import assert from 'node:assert/strict';
+          import { lstatSync, readdirSync } from 'node:fs';
+          const platforms = ['darwin-arm64', 'darwin-x64', 'linux-arm64', 'linux-x64'];
+          const expected = platforms.map(platform => `fallow-type-aware-${platform}.tar.gz`).sort();
+          assert.deepEqual(readdirSync('unsigned-type-aware').sort(), expected, 'Unexpected type-aware bundle inventory');
+          for (const name of expected) {
+            const stat = lstatSync(`unsigned-type-aware/${name}`);
+            assert.ok(stat.isFile() && stat.size > 0, `Expected a nonempty regular bundle: ${name}`);
+          }
+          NODE
+
+      - name: Verify binary-signing public key parity
+        shell: bash
+        env:
+          ED25519_BINARY_SIGNING_PUBLIC_KEY: ${{ vars.ED25519_BINARY_SIGNING_PUBLIC_KEY }}
+          MLDSA65_BINARY_SIGNING_PUBLIC_KEY: ${{ vars.MLDSA65_BINARY_SIGNING_PUBLIC_KEY }}
+        run: node scripts/signing-key-parity.mjs --release-env
+
+      - name: Sign type-aware bundles
+        shell: bash
+        env:
+          ED25519_BINARY_SIGNING_PRIVATE_KEY: ${{ secrets.ED25519_BINARY_SIGNING_PRIVATE_KEY }}
+          ED25519_BINARY_SIGNING_PUBLIC_KEY: ${{ vars.ED25519_BINARY_SIGNING_PUBLIC_KEY }}
+          MLDSA65_BINARY_SIGNING_PRIVATE_KEY: ${{ secrets.MLDSA65_BINARY_SIGNING_PRIVATE_KEY }}
+          MLDSA65_BINARY_SIGNING_PUBLIC_KEY: ${{ vars.MLDSA65_BINARY_SIGNING_PUBLIC_KEY }}
+        run: |
+          set -euo pipefail
+          for bundle in unsigned-type-aware/fallow-type-aware-*.tar.gz; do
+            node .github/scripts/sign-binary.mjs "$bundle" "${bundle}.sig"
+            node .github/scripts/verify-binary.mjs "$bundle" "${bundle}.sig"
+            node .github/scripts/sign-binary-mldsa.mjs "$bundle" "${bundle}.mldsa65.sig"
+            node .github/scripts/verify-binary-mldsa.mjs "$bundle" "${bundle}.mldsa65.sig"
+          done
+
+      - name: Upload signed type-aware bundles
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: fallow-type-aware-bundles
+          path: |
+            unsigned-type-aware/fallow-type-aware-*.tar.gz
+            unsigned-type-aware/fallow-type-aware-*.tar.gz.sig
+            unsigned-type-aware/fallow-type-aware-*.tar.gz.mldsa65.sig
+          if-no-files-found: error
 
   validate:
     name: Release validation
@@ -1320,7 +1788,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '26'
 
@@ -1337,6 +1805,10 @@ jobs:
           echo "SIDECAR_BIN=$RUNNER_TEMP/fallow-similar-code/fallow-similar-code-${FALLOW_NPM_DIR}" >> "$GITHUB_ENV"
           echo "FALLOW_SIMILAR_CODE_CACHE_DIR=$RUNNER_TEMP/fallow-similar-code-cache" >> "$GITHUB_ENV"
 
+      # The ML-DSA-65 public key variable exists only in the `release`
+      # environment, which this job does not use. The step checks the
+      # signature with the committed key; the `sign` job asserts that the
+      # committed key equals the variable.
       - name: Verify signed provider and release size ceiling
         env:
           ED25519_BINARY_SIGNING_PUBLIC_KEY: ${{ vars.ED25519_BINARY_SIGNING_PUBLIC_KEY }}
@@ -1344,6 +1816,8 @@ jobs:
           set -euo pipefail
           chmod +x "$SIDECAR_BIN"
           node .github/scripts/verify-binary.mjs "$SIDECAR_BIN" "${SIDECAR_BIN}.sig"
+          MLDSA65_BINARY_SIGNING_PUBLIC_KEY="$(node scripts/signing-key-parity.mjs --print-mldsa65-spki)" \
+            node .github/scripts/verify-binary-mldsa.mjs "$SIDECAR_BIN" "${SIDECAR_BIN}.mldsa65.sig"
           actual_bytes=$(wc -c < "$SIDECAR_BIN" | tr -d '[:space:]')
           maximum_bytes=$(jq -r '.release_binary_max_bytes' tools/similar-code-sidecar/audit-allowlist.json)
           if [ "$actual_bytes" -gt "$maximum_bytes" ]; then
@@ -1385,34 +1859,55 @@ jobs:
           retention-days: 30
           include-hidden-files: false
 
-  # One CycloneDX SBOM per target. `cargo cyclonedx` reads Cargo.lock and
-  # resolves the dependency graph for that target, so each SBOM lists the
-  # crates that the matching release binary links. The `fallow-*` artifact
-  # name makes `release-assets` stage it with the binaries.
+  # One CycloneDX SBOM per target. It covers each binary of the
+  # `fallow-<target>` archive: fallow, fallow-lsp, fallow-mcp and the
+  # similar-code sidecar, which is a separate Cargo workspace (#5190).
+  # `cargo cyclonedx` writes one SBOM per package and resolves features over
+  # the whole workspace, so each SBOM also lists crates that only other members
+  # enable. `filter-sbom.mjs` merges the package SBOMs and keeps only the crates
+  # that `cargo tree` gives for the builds of that target. It removes the bin
+  # components that the archive does not ship. It fails when a crate of a tree
+  # has no component (#5131). The `fallow-*` artifact name makes
+  # `release-assets` stage it with the binaries.
   sbom:
     name: SBOM (${{ matrix.target }})
     if: ${{ !inputs.auth_check }}
     needs: [release-context]
-    runs-on: ubuntu-26.04
-    timeout-minutes: 20
+    # Cargo resolves build dependencies for the host. A crate such as
+    # aws-lc-sys declares a build dependency for cfg(unix) only, so the tree of
+    # a Windows target must come from a Windows host, as its build does.
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     permissions:
       contents: read
     strategy:
       fail-fast: false
       matrix:
-        target:
-          - x86_64-apple-darwin
-          - aarch64-apple-darwin
-          - x86_64-unknown-linux-gnu
-          - aarch64-unknown-linux-gnu
-          - x86_64-unknown-linux-musl
-          - aarch64-unknown-linux-musl
-          - x86_64-pc-windows-msvc
-          - aarch64-pc-windows-msvc
+        include:
+          - target: x86_64-apple-darwin
+            os: ubuntu-26.04
+          - target: aarch64-apple-darwin
+            os: ubuntu-26.04
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-26.04
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-26.04
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-26.04
+          - target: aarch64-unknown-linux-musl
+            os: ubuntu-26.04
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+          - target: aarch64-pc-windows-msvc
+            os: windows-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '26'
 
       - name: Install cargo-cyclonedx
         run: cargo install cargo-cyclonedx --version 0.5.9 --locked
@@ -1423,11 +1918,32 @@ jobs:
           FALLOW_TARGET: ${{ matrix.target }}
         run: |
           set -euo pipefail
-          cargo cyclonedx --manifest-path crates/cli/Cargo.toml \
-            --format json --spec-version 1.5 --target "$FALLOW_TARGET" \
-            --override-filename "fallow-${FALLOW_TARGET}.cdx"
+          sidecar=tools/similar-code-sidecar/Cargo.toml
+          for manifest in crates/cli/Cargo.toml "$sidecar"; do
+            cargo cyclonedx --manifest-path "$manifest" \
+              --format json --spec-version 1.5 --target "$FALLOW_TARGET" \
+              --override-filename "fallow-${FALLOW_TARGET}.cdx"
+          done
+          # The build job builds these packages with fallow-multicall in one
+          # cargo invocation on most targets. One tree of the shipped packages
+          # gives the same crates as that build. fallow-multicall is not in the
+          # archive, so the tree leaves it out.
+          cargo tree -p fallow-cli -p fallow-lsp -p fallow-mcp \
+            --target "$FALLOW_TARGET" -e normal,build \
+            --prefix none --format '{p}' --locked > "$RUNNER_TEMP/cargo-tree.txt"
+          cargo tree --manifest-path "$sidecar" \
+            --target "$FALLOW_TARGET" -e normal,build \
+            --prefix none --format '{p}' --locked > "$RUNNER_TEMP/cargo-tree-similar-code.txt"
           mkdir sbom
-          cp "crates/cli/fallow-${FALLOW_TARGET}.cdx.json" sbom/
+          node .github/scripts/filter-sbom.mjs \
+            --out "sbom/fallow-${FALLOW_TARGET}.cdx.json" \
+            --tree "$RUNNER_TEMP/cargo-tree.txt" \
+            --tree "$RUNNER_TEMP/cargo-tree-similar-code.txt" \
+            --bin fallow --bin fallow-lsp --bin fallow-mcp --bin fallow-similar-code \
+            "crates/cli/fallow-${FALLOW_TARGET}.cdx.json" \
+            "crates/lsp/fallow-${FALLOW_TARGET}.cdx.json" \
+            "crates/mcp/fallow-${FALLOW_TARGET}.cdx.json" \
+            "tools/similar-code-sidecar/fallow-${FALLOW_TARGET}.cdx.json"
 
       - name: Upload SBOM
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -1505,7 +2021,7 @@ jobs:
           retention-days: 7
           include-hidden-files: false
 
-      # The rolling v1/v3 action tags are pushed by the maintainer's release
+      # The rolling major action tags are pushed by the maintainer's release
       # workflow, not from here: GITHUB_TOKEN can never update a ref whose diff
       # touches .github/workflows/ (GitHub requires the workflows permission,
       # which GITHUB_TOKEN cannot be granted), so the in-workflow push failed
@@ -1513,7 +2029,7 @@ jobs:
 
   # The Dockerfile pins ARG FALLOW_VERSION plus two per-arch sha256 digests by
   # hand. These are refreshed by the maintainer's release workflow, not from
-  # here. Like the crates/napi lockfile catch-up and the rolling v1/v3 tags,
+  # here. Like the crates/napi lockfile catch-up and the rolling major tags,
   # the pin depends on the musl
   # binaries the `build` matrix compiles and `release-assets` stages, which only exist
   # after the publish this workflow performs. The maintainer workflow downloads
@@ -1539,7 +2055,7 @@ jobs:
   release-verified:
     name: Release verified
     if: ${{ !inputs.auth_check }}
-    needs: [build, sign, validate, similar-code-conformance, musl-smoke]
+    needs: [build, build-napi, sign, validate, similar-code-conformance, musl-smoke, type-aware-bundle-sign]
     runs-on: ubuntu-26.04
     timeout-minutes: 10
     permissions: {}
@@ -1554,7 +2070,7 @@ jobs:
   npm-prep:
     name: Pack npm tarballs
     if: ${{ !inputs.auth_check }}
-    needs: [build, sign]
+    needs: [build, build-napi, sign]
     runs-on: ubuntu-26.04
     timeout-minutes: 15
     permissions:
@@ -1564,7 +2080,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '26'
           # Intentionally no registry-url: this job must not write
@@ -1587,17 +2103,23 @@ jobs:
           for dir in npm-artifacts/npm-*; do
             platform="$(basename "$dir" | sed 's/^npm-//')"
             target="npm/$platform"
-            mkdir -p "$target"
-            cp "$dir"/* "$target"/
             sidecar_target="npm/fallow-similar-code-$platform"
-            mkdir -p "$sidecar_target"
-            cp "$dir"/fallow-similar-code* "$sidecar_target"/
+            mkdir -p "$target" "$sidecar_target"
+            # The main platform package ships only the multicall binary. The
+            # similar-code provider ships in its own platform package.
+            for file in "$dir"/*; do
+              case "$(basename "$file")" in
+                fallow-similar-code*) cp "$file" "$sidecar_target"/ ;;
+                *) cp "$file" "$target"/ ;;
+              esac
+            done
           done
 
       - name: Set binary permissions
         run: |
-          # Platform packages ship the multicall `fallow` binary and the local
-          # similar-code provider. Windows executables need no +x bit.
+          # The main platform packages ship the multicall `fallow` binary and
+          # the similar-code platform packages ship the local provider.
+          # Windows executables need no +x bit.
           for bin in npm/*/fallow npm/*/fallow-similar-code; do
             [ -f "$bin" ] && chmod +x "$bin"
           done
@@ -1682,21 +2204,7 @@ jobs:
       - name: Update NAPI package version
         run: |
           VERSION="${RELEASE_TAG#v}"
-          PKG_VERSION="$VERSION" node -e '
-            const fs = require("fs");
-            const path = "crates/napi/package.json";
-            const version = process.env.PKG_VERSION;
-            const pkg = JSON.parse(fs.readFileSync(path, "utf8"));
-            pkg.version = version;
-            if (pkg.optionalDependencies) {
-              for (const key of Object.keys(pkg.optionalDependencies)) {
-                if (key.startsWith("@fallow-cli/fallow-node") || key === "fallow-type-aware" || key === "fallow-similar-code") {
-                  pkg.optionalDependencies[key] = version;
-                }
-              }
-            }
-            fs.writeFileSync(path, JSON.stringify(pkg, null, 2) + "\n");
-          '
+          node .github/scripts/update-napi-release-version.mjs --version "$VERSION"
 
       - name: Prepare NAPI root package for publish
         run: cd crates/napi && npm run publish:prepare
@@ -1715,7 +2223,7 @@ jobs:
       # Bundle the JSON schema into the fallow npm package so consumers
       # can reference it from `node_modules/fallow/schema.json`. Without
       # this, users either pin to a remote URL that drifts from the
-      # installed CLI version, or have to run `fallow config-schema`
+      # installed CLI version, or have to run `fallow schema config`
       # themselves and refresh on every upgrade. See
       # https://github.com/fallow-rs/fallow/issues/275.
       - name: Bundle schema.json into fallow package
@@ -1846,16 +2354,18 @@ jobs:
     name: Publish to npm
     if: ${{ !inputs.auth_check }}
     # Privileged job. Keep the surface tiny:
-    # - downloads pre-packed tarballs (no fresh checkout, no installs)
+    # - downloads pre-packed tarballs (no installs). The checkout holds only
+    #   the two dist-tag scripts at the release commit
     # - the only network calls are `npm publish`, the single stage call for
-    #   the `fallow` root, and the `npm view` precheck
+    #   the `fallow` root, the `npm view` precheck, and the public dist-tag
+    #   reads for a release candidate
     # - --ignore-scripts on every publish blocks lifecycle scripts inside the
     #   tarballs from executing here.
     # - the `fallow` root is staged, not published. Its trusted publisher grants
     #   stage publish only, and it becomes installable when the maintainer
     #   approves the stage on npm with 2FA.
     # Anything that needs `npm ci` or runs dependency code belongs in npm-prep.
-    needs: [npm-prep, release-assets]
+    needs: [release-context, npm-prep, release-assets, release-approval]
     environment: release
     runs-on: ubuntu-26.04
     timeout-minutes: 30
@@ -1865,20 +2375,34 @@ jobs:
     outputs:
       fallow_sha256: ${{ steps.publish.outputs.fallow_sha256 }}
       fallow_stage_id: ${{ steps.publish.outputs.fallow_stage_id }}
+      latest_baseline: ${{ steps.tags.outputs.latest_baseline }}
     env:
       NODE_AUTH_TOKEN: ''
+      RELEASE_CHANNEL: ${{ needs.release-context.outputs.channel }}
+      NPM_TAG: ${{ needs.release-context.outputs.npm_tag }}
     steps:
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      # The checkout empties the workspace, so it runs before the download.
+      - name: Checkout reviewed dist-tag checks
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          node-version: '26.13.0'
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout: |
+            scripts/npm-release-tags.mjs
+            scripts/release-channel.mjs
+          sparse-checkout-cone-mode: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '26.15.1'
           registry-url: 'https://registry.npmjs.org'
 
-      # Node 26.13.0 bundles npm 11.20.0. That npm has OIDC trusted publishing
+      # Node 26.15.1 bundles npm 11.21.3. That npm has OIDC trusted publishing
       # and `npm stage`, so this job installs no npm. The check stops the job
       # when the runner image has a different npm, because a different npm
       # must not publish without a commit to this file.
       - name: Check the bundled npm version (required for trusted publishing)
-        run: test "$(npm --version)" = 11.20.0
+        run: test "$(npm --version)" = 11.21.3
 
       - name: Download npm tarballs
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
@@ -1886,15 +2410,38 @@ jobs:
           name: npm-tarballs
           path: tarballs
 
+      # Fails before the first publish when a release candidate would use
+      # `latest`, and records the `latest` version of each package.
+      - name: Check the npm dist-tag of this release
+        id: tags
+        run: >-
+          node scripts/npm-release-tags.mjs check
+          --tag "$RELEASE_TAG"
+          --npm-tag "$NPM_TAG"
+          --manifest tarballs/manifest.tsv
+
       - name: Publish all tarballs
         id: publish
         shell: bash
+        env:
+          LATEST_BASELINE: ${{ steps.tags.outputs.latest_baseline }}
         run: |
           if [ ! -s tarballs/manifest.tsv ]; then
             echo "::error::tarballs/manifest.tsv missing or empty; npm-prep did not produce any tarballs"
             exit 1
           fi
           VERSION="${RELEASE_TAG#v}"
+          # A stable release passes no `--tag`: npm then uses `latest`, and it
+          # refuses to move `latest` below a higher published version. A
+          # release candidate names `next` in each publish and stage command.
+          case "$RELEASE_CHANNEL:$NPM_TAG" in
+            stable:latest) TAG_ARGS=() ;;
+            rc:next) TAG_ARGS=(--tag next) ;;
+            *)
+              echo "::error::Unknown release channel '$RELEASE_CHANNEL' with npm dist-tag '$NPM_TAG'"
+              exit 1
+              ;;
+          esac
           # Fixed expected count: 8 cli platform + 8 similar-code platform +
           # 2 companion roots + 1 cli root + 8 napi platform + 1 napi root = 28 entries. If this number changes, update the
           # numbered-stage matrix in npm-prep AND this constant together.
@@ -1935,10 +2482,10 @@ jobs:
             "@fallow-cli/fallow-node-win32-arm64-msvc"
             "@fallow-cli/fallow-node"
           )
-          # `fallow` pins its platform packages and `fallow-type-aware` to the
-          # exact release version, so those reach users only through a new
-          # root. Adding a name here needs a stage-only trusted publisher for
-          # it and costs one more maintainer approval per release.
+          # `fallow` pins its platform packages to the exact release version,
+          # so those reach users only through a new root. Adding a name here
+          # needs a stage-only trusted publisher for it and costs one more
+          # maintainer approval per release.
           STAGED_NAMES=("fallow")
           is_staged_name() {
             local candidate
@@ -1957,7 +2504,7 @@ jobs:
             local file="$1" name="$2" version="$3" attempt=0 output status
             while :; do
               set +e
-              output=$(npm publish "$file" --access public --provenance --ignore-scripts 2>&1)
+              output=$(npm publish "$file" --access public --provenance --ignore-scripts "${TAG_ARGS[@]}" 2>&1)
               status=$?
               set -e
               printf '%s\n' "$output"
@@ -2056,7 +2603,18 @@ jobs:
             if [ -n "$DEFERRED_NAME" ]; then
               echo "::error::Not staging $DEFERRED_NAME@$DEFERRED_VERSION because another package failed. Rerun the failed job."
             fi
+            # The packages before the failure are public. Name each one that
+            # moved `latest`. This check fails too, because the failed package
+            # has no `next`.
+            if [ "$RELEASE_CHANNEL" = rc ]; then
+              node scripts/npm-release-tags.mjs verify --tag "$RELEASE_TAG" --except fallow --wait-minutes 0
+            fi
             exit 1
+          fi
+          # Every package except the staged root is public now. Stop before the
+          # stage when one of them moved `latest`.
+          if [ "$RELEASE_CHANNEL" = rc ]; then
+            node scripts/npm-release-tags.mjs verify --tag "$RELEASE_TAG" --except fallow
           fi
           if [ -n "$DEFERRED_NAME" ]; then
             name="$DEFERRED_NAME"
@@ -2067,7 +2625,7 @@ jobs:
             # token stays empty so authentication always uses the
             # environment-scoped, stage-only trusted publisher.
             set +e
-            stage_output=$(NODE_AUTH_TOKEN="" npm stage publish "$DEFERRED_FILE" --access public --provenance --ignore-scripts 2>&1)
+            stage_output=$(NODE_AUTH_TOKEN="" npm stage publish "$DEFERRED_FILE" --access public --provenance --ignore-scripts "${TAG_ARGS[@]}" 2>&1)
             stage_status=$?
             set -e
             printf '%s\n' "$stage_output"
@@ -2165,8 +2723,10 @@ jobs:
           # The registry redirects tarball downloads to its CDN; that is why -L
           # is needed after the host check above. Nothing here carries a
           # credential, and the digest comparison below fails closed on any
-          # substituted content.
-          curl -fsSL "$tarball_url" -o fallow-public.tgz
+          # substituted content. Right after the approval, the registry lists
+          # the version while its CDN can still answer 404 for the tarball for
+          # some minutes, so retry every error for about five minutes.
+          curl -fsSL --connect-timeout 20 --max-time 120 --retry 20 --retry-delay 15 --retry-all-errors "$tarball_url" -o fallow-public.tgz
           actual_sha256=$(sha256sum fallow-public.tgz | cut -d' ' -f1)
           if [ "$actual_sha256" != "$EXPECTED_SHA256" ]; then
             echo "::error::Public fallow@${VERSION} has sha256 ${actual_sha256}, but this run staged ${EXPECTED_SHA256}. Someone published other bytes under this version; do not tag this release."
@@ -2175,6 +2735,36 @@ jobs:
           publisher=$(jq -r '[._npmUser.name // "unknown", (._npmUser.approver.name // empty)] | join(", approved by ")' <<<"$body")
           echo "fallow@${VERSION} is public with the staged bytes (published by ${publisher})"
           echo "- \`fallow@${VERSION}\` is public with sha256 \`${actual_sha256}\`, published by ${publisher}." >> "$GITHUB_STEP_SUMMARY"
+
+  # Only for a release candidate. After the approval made the `fallow` root
+  # public, this job requires on every package that `next` is the release
+  # candidate and that `latest` is the version from before the publish. No
+  # credentials: this job only reads the public registry.
+  npm-candidate-tags:
+    name: Verify the npm dist-tags of the release candidate
+    if: ${{ !inputs.auth_check && needs.release-context.outputs.channel == 'rc' }}
+    needs: [release-context, npm-publish, npm-root-approved]
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            scripts/npm-release-tags.mjs
+            scripts/release-channel.mjs
+          sparse-checkout-cone-mode: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '26'
+
+      - name: Require that latest did not move
+        env:
+          LATEST_BASELINE: ${{ needs.npm-publish.outputs.latest_baseline }}
+        run: node scripts/npm-release-tags.mjs verify --tag "$RELEASE_TAG"
 
   # Build all marketplace variants in a job with no marketplace tokens.
   # Publisher jobs below receive only this closed artifact set. They never
@@ -2192,11 +2782,11 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
           version: 11.25.0
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '26'
           cache: pnpm
@@ -2301,7 +2891,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
           version: 11.25.0
 
@@ -2312,7 +2902,7 @@ jobs:
           $store = pnpm store path --silent
           New-Item -ItemType Directory -Force -Path $store | Out-Null
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '26'
           cache: pnpm
@@ -2421,8 +3011,8 @@ jobs:
 
   vscode-publish-marketplace:
     name: Publish VS Code Marketplace targets
-    if: ${{ !inputs.auth_check }}
-    needs: [vscode-prep, vscode-host-smoke, release-assets, npm-prep, npm-root-approved]
+    if: ${{ !inputs.auth_check && needs.release-context.outputs.channel == 'stable' }}
+    needs: [release-context, vscode-prep, vscode-host-smoke, release-assets, npm-prep, npm-root-approved, release-approval]
     environment: release
     runs-on: ubuntu-26.04
     timeout-minutes: 60
@@ -2495,8 +3085,10 @@ jobs:
           # The registry redirects tarball downloads to its CDN; that is why -L
           # is needed after the host check above. Nothing here carries a
           # credential, and the digest comparison below fails closed on any
-          # substituted content.
-          curl -fsSL "$tarball_url" -o fallow-public.tgz
+          # substituted content. Right after the approval, the registry lists
+          # the version while its CDN can still answer 404 for the tarball for
+          # some minutes, so retry every error for about five minutes.
+          curl -fsSL --connect-timeout 20 --max-time 120 --retry 20 --retry-delay 15 --retry-all-errors "$tarball_url" -o fallow-public.tgz
           actual_sha256=$(sha256sum fallow-public.tgz | cut -d' ' -f1)
           if [ "$actual_sha256" != "$EXPECTED_SHA256" ]; then
             echo "::error::Public fallow@${VERSION} has sha256 ${actual_sha256}, but this run staged ${EXPECTED_SHA256}. Someone published other bytes under this version; do not tag this release."
@@ -2513,7 +3105,7 @@ jobs:
           sparse-checkout: .github/publishers/marketplace
           sparse-checkout-cone-mode: false
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '26'
 
@@ -2546,7 +3138,7 @@ jobs:
       - name: Authenticate Marketplace with Microsoft Entra
         if: vars.VSCE_AUTH_MODE == 'azure'
         id: marketplace_azure_login
-        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3
+        uses: azure/login@dd104cccd42cbd608de2c6d3d0c5822097a29b4e # v3
         with:
           client-id: ${{ vars.VSCE_AZURE_CLIENT_ID }}
           tenant-id: ${{ vars.VSCE_AZURE_TENANT_ID }}
@@ -2659,8 +3251,8 @@ jobs:
 
   vscode-publish-open-vsx:
     name: Publish Open VSX targets
-    if: ${{ !inputs.auth_check }}
-    needs: [vscode-prep, vscode-host-smoke, release-assets, npm-prep, npm-root-approved]
+    if: ${{ !inputs.auth_check && needs.release-context.outputs.channel == 'stable' }}
+    needs: [release-context, vscode-prep, vscode-host-smoke, release-assets, npm-prep, npm-root-approved, release-approval]
     environment: release
     runs-on: ubuntu-26.04
     timeout-minutes: 60
@@ -2733,8 +3325,10 @@ jobs:
           # The registry redirects tarball downloads to its CDN; that is why -L
           # is needed after the host check above. Nothing here carries a
           # credential, and the digest comparison below fails closed on any
-          # substituted content.
-          curl -fsSL "$tarball_url" -o fallow-public.tgz
+          # substituted content. Right after the approval, the registry lists
+          # the version while its CDN can still answer 404 for the tarball for
+          # some minutes, so retry every error for about five minutes.
+          curl -fsSL --connect-timeout 20 --max-time 120 --retry 20 --retry-delay 15 --retry-all-errors "$tarball_url" -o fallow-public.tgz
           actual_sha256=$(sha256sum fallow-public.tgz | cut -d' ' -f1)
           if [ "$actual_sha256" != "$EXPECTED_SHA256" ]; then
             echo "::error::Public fallow@${VERSION} has sha256 ${actual_sha256}, but this run staged ${EXPECTED_SHA256}. Someone published other bytes under this version; do not tag this release."
@@ -2751,7 +3345,7 @@ jobs:
           sparse-checkout: .github/publishers/open-vsx
           sparse-checkout-cone-mode: false
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '26'
 
@@ -2853,8 +3447,8 @@ jobs:
 
   vscode-public-verify:
     name: Verify public VS Code registry targets
-    if: ${{ !inputs.auth_check }}
-    needs: [vscode-prep, vscode-publish-marketplace, vscode-publish-open-vsx]
+    if: ${{ !inputs.auth_check && needs.release-context.outputs.channel == 'stable' }}
+    needs: [release-context, vscode-prep, vscode-publish-marketplace, vscode-publish-open-vsx]
     runs-on: ubuntu-26.04
     timeout-minutes: 45
     permissions:
@@ -2864,7 +3458,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '26'
 
@@ -2877,15 +3471,158 @@ jobs:
       - name: Verify exact public registry payloads
         run: node scripts/vscode-public-verify.mjs --artifact-dir vscode-targets
 
+  # Publish `server.json` to the MCP Registry. The registry reads the public npm
+  # package of each version and requires its `mcpName` to match, so this job
+  # starts only after the approved `fallow` root is public. The job checks out
+  # only `server.json` and runs only the pinned, checksum-verified publisher.
+  # The registry refuses a version that exists, so the job reads the registry
+  # first and after a failed publish: a listed version is success on a rerun.
+  mcp-registry-publish:
+    name: Publish to the MCP Registry
+    if: ${{ !inputs.auth_check && needs.release-context.outputs.channel == 'stable' }}
+    needs: [release-context, npm-root-approved, release-approval]
+    environment: release
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      # Exchange the GitHub OIDC token for an MCP Registry token.
+      id-token: write
+    env:
+      MCP_REGISTRY_URL: https://registry.modelcontextprotocol.io
+      MCP_SERVER_NAME: io.github.fallow-rs/fallow
+      MCP_PUBLISHER_VERSION: v1.8.6
+      MCP_PUBLISHER_SHA256: 1fbe93fc0783c2394d8012c8d6e50a59e98cb2cc2d216264cc69f405d0e21340
+    steps:
+      - name: Checkout reviewed server.json
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout: server.json
+          sparse-checkout-cone-mode: false
+
+      - name: Verify the server.json name and release version
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="${RELEASE_TAG#v}"
+          if ! jq -e --arg name "$MCP_SERVER_NAME" --arg v "$VERSION" '
+              .name == $name and .version == $v and
+              ([.packages[] | select(.registryType == "npm" and .identifier == "fallow" and .version == $v)] | length) == 1
+            ' server.json >/dev/null; then
+            echo "::error::server.json must name ${MCP_SERVER_NAME} at version ${VERSION} with the fallow npm package at the same version"
+            exit 1
+          fi
+
+      - name: Install the pinned mcp-publisher
+        shell: bash
+        run: |
+          set -euo pipefail
+          install_root="${RUNNER_TEMP}/mcp-publisher"
+          archive="${install_root}/mcp-publisher_linux_amd64.tar.gz"
+          mkdir -p "$install_root"
+          curl --proto '=https' --tlsv1.2 --fail --location --silent --show-error \
+            --retry 5 --retry-connrefused --retry-delay 2 \
+            --output "$archive" \
+            "https://github.com/modelcontextprotocol/registry/releases/download/${MCP_PUBLISHER_VERSION}/mcp-publisher_linux_amd64.tar.gz"
+          printf '%s *%s\n' "$MCP_PUBLISHER_SHA256" "$archive" | sha256sum --check --strict
+          tar -xzf "$archive" -C "$install_root" mcp-publisher
+          rm -f "$archive"
+          echo "MCP_PUBLISHER=${install_root}/mcp-publisher" >> "$GITHUB_ENV"
+
+      - name: Publish server.json to the MCP Registry
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="${RELEASE_TAG#v}"
+          entry_url="${MCP_REGISTRY_URL}/v0.1/servers/${MCP_SERVER_NAME//\//%2F}/versions/${VERSION}"
+          # 0: listed with the fallow package at this version. 1: not listed.
+          # 2: the registry did not answer, or it lists other packages.
+          lookup() {
+            local status
+            if ! status=$(curl --proto '=https' --tlsv1.2 --silent --show-error \
+                --output registry-entry.json --write-out '%{http_code}' \
+                -H 'Cache-Control: no-cache' "$entry_url"); then
+              echo "::error::The MCP Registry did not answer for ${MCP_SERVER_NAME}@${VERSION}"
+              return 2
+            fi
+            case "$status" in
+              200)
+                if jq -e --arg v "$VERSION" '
+                    .server.version == $v and
+                    ([.server.packages[]? | select(.registryType == "npm" and .identifier == "fallow" and .version == $v)] | length) == 1
+                  ' registry-entry.json >/dev/null; then
+                  return 0
+                fi
+                echo "::error::The MCP Registry lists ${MCP_SERVER_NAME}@${VERSION} without the fallow npm package at that version"
+                return 2
+                ;;
+              404) return 1 ;;
+              *)
+                echo "::error::The MCP Registry answered HTTP ${status} for ${MCP_SERVER_NAME}@${VERSION}"
+                return 2
+                ;;
+            esac
+          }
+          state=0
+          lookup || state=$?
+          if [ "$state" -eq 0 ]; then
+            echo "${MCP_SERVER_NAME}@${VERSION} is already in the MCP Registry, skipping"
+            echo "- \`${MCP_SERVER_NAME}@${VERSION}\` was already in the MCP Registry." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          if [ "$state" -ne 1 ]; then
+            exit 1
+          fi
+          "$MCP_PUBLISHER" login github-oidc
+          publish_status=0
+          "$MCP_PUBLISHER" publish || publish_status=$?
+          # A publish that failed because a parallel attempt listed the version
+          # first is success. Any other failure leaves the version unlisted.
+          for _ in 1 2 3 4 5 6; do
+            state=0
+            lookup || state=$?
+            if [ "$state" -eq 0 ]; then
+              echo "- \`${MCP_SERVER_NAME}@${VERSION}\` is in the MCP Registry." >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            if [ "$state" -ne 1 ] || [ "$publish_status" -ne 0 ]; then
+              break
+            fi
+            sleep 10
+          done
+          echo "::error::${MCP_SERVER_NAME}@${VERSION} is not in the MCP Registry (publish exit ${publish_status}). Rerun the failed job: a listed version passes at once."
+          exit 1
+
+  # A release candidate skips some publication jobs on purpose, and GitHub skips
+  # a job after a skipped need. So this job always runs, and its first step
+  # requires the exact result of each needed job for the release channel.
   release-ready:
     name: Release ready for signed tag
-    if: ${{ !inputs.auth_check }}
-    needs: [publish-crates, npm-publish, npm-root-approved, vscode-public-verify, release-assets]
+    if: ${{ !cancelled() && !inputs.auth_check }}
+    needs: [release-context, publish-crates, npm-publish, npm-root-approved, npm-candidate-tags, mcp-registry-publish, vscode-publish-marketplace, vscode-publish-open-vsx, vscode-public-verify, release-assets]
     runs-on: ubuntu-26.04
     timeout-minutes: 10
     permissions:
       contents: read
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts/release-channel.mjs
+          sparse-checkout-cone-mode: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '26'
+
+      - name: Require the job results of the release channel
+        env:
+          RELEASE_CHANNEL: ${{ needs.release-context.outputs.channel }}
+          RELEASE_NEEDS: ${{ toJSON(needs) }}
+        run: node scripts/release-channel.mjs gate --channel "$RELEASE_CHANNEL"
+
       - name: Require the release tag to remain absent
         shell: bash
         env:
@@ -2914,6 +3651,7 @@ jobs:
   publisher-auth-check:
     name: Check registry publishing identities
     if: inputs.auth_check && github.ref == 'refs/heads/main'
+    needs: release-approval
     environment: release
     runs-on: ubuntu-26.04
     timeout-minutes: 5
@@ -2928,7 +3666,7 @@ jobs:
           persist-credentials: false
           sparse-checkout: .github/scripts/publisher-auth-check.mjs
           sparse-checkout-cone-mode: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '26'
           package-manager-cache: false

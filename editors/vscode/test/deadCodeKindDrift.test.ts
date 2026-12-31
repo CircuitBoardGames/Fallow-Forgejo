@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 
 // The tree-view provider constructs `vscode.TreeItem` / `vscode.ThemeIcon`
 // instances and reads `vscode.workspace.workspaceFolders`, so it needs the same
-// mock the dedicated tree-view test uses. `countCheckIssues` and the label table
+// mock the dedicated tree-view test uses. `countCheckFindings` and the label table
 // are pure and need nothing from vscode, but they ride along in the same module
 // graph, so one shared mock covers all three surfaces under test.
 vi.mock("vscode", async () => {
@@ -10,18 +10,19 @@ vi.mock("vscode", async () => {
   return createTreeViewVscodeMock("/workspace");
 });
 
-import { countCheckIssues } from "../src/analysis-utils.js";
+import { SECURITY_CODES } from "../src/generated/rules.js";
+import { countCheckFindings } from "../src/analysis-utils.js";
 import { DIAGNOSTIC_CATEGORIES } from "../src/diagnosticFilter.js";
-import { ISSUE_CATEGORY_LABELS, type IssueCategory } from "../src/labels.js";
-import { buildParamsFromCli, buildStatusBarPartsFromLsp } from "../src/statusBar-utils.js";
+import { FINDING_CATEGORY_LABELS, type FindingCategory } from "../src/labels.js";
+import { buildParamsFromCli } from "../src/statusBar-utils.js";
 import { DeadCodeTreeProvider } from "../src/treeView.js";
-import type { CheckOutput, FallowCheckResult } from "../src/types.js";
+import type { FallowCheckResult } from "../src/types.js";
 import { emptyCheck } from "./checkFixtures.js";
 import type { TestTreeItem } from "./vscodeTreeMock.js";
 
 /**
  * Diagnostic codes in `DIAGNOSTIC_CATEGORIES` that are NOT dead-code findings
- * and therefore have no `CheckOutput` result array, no `countCheckIssues`
+ * and therefore have no `FallowCheckResult` result array, no `countCheckFindings`
  * branch, and no `DeadCodeTreeProvider` category node. They are surfaced through
  * other counters/providers (duplication groups, the security tree, the health
  * view) or other pipelines entirely. This mirrors the way the LSP/CI guard
@@ -29,39 +30,38 @@ import type { TestTreeItem } from "./vscodeTreeMock.js";
  *
  * Documented reasons:
  * - `code-duplication`: counted by `countDuplicationGroups`, rendered by
- *   `DuplicatesTreeProvider` (clone families), not the dead-code tree. There is
- *   no `CheckOutput` field for it (it lives in `DupesOutput`).
+ *   `DuplicationTreeProvider` (clone families), not the dead-code tree. There is
+ *   no `FallowCheckResult` field for it (it lives in `DuplicationOutput`).
  *
- * Security (`security-sink`, `security-client-server-leak`), coverage-gap, and
- * feature-flag codes are not present in `DIAGNOSTIC_CATEGORIES` (the bundled
- * fallback list) at all, so they need no explicit exclusion entry; the runtime
- * completeness assertion below tolerates their absence by only requiring that
- * every code PRESENT in `DIAGNOSTIC_CATEGORIES` is either mapped or excluded.
+ * - The security tree owns the sink and client-server leak diagnostics.
  */
-const NON_DEAD_CODE_CODES = new Set<string>(["code-duplication"]);
+const NON_DEAD_CODE_CODES = new Set<string>([
+  "code-duplication",
+  ...SECURITY_CODES,
+]);
 
 /**
  * Dead-code codes that the sidebar renders but does not count. The opt-in
  * component health signals are advisory: the CLI keeps them out of
- * `total_issues`, so `countCheckIssues` keeps them out of the status bar too.
+ * `total_findings`, so `countCheckFindings` keeps them out of the status bar too.
  */
 const ADVISORY_CODES = new Set<string>(["prop-drilling", "thin-wrapper", "duplicate-prop-shape"]);
 
 /**
  * One synthetic dead-code finding plus the wiring it must light up:
- * - `field` is the `CheckOutput` result array that carries findings of this
- *   kind. Typing it as `keyof CheckOutput` makes TypeScript compilation FAIL if
- *   a `CheckOutput` field is renamed in the generated contract, so this map can
+ * - `field` is the `FallowCheckResult` result array that carries findings of this
+ *   kind. Typing it as `keyof FallowCheckResult` makes TypeScript compilation FAIL if
+ *   a `FallowCheckResult` field is renamed in the generated contract, so this map can
  *   never silently drift away from the schema (compile-time auto-sync).
- * - `category` is the `IssueCategory` (label/tree key). Typing it as
- *   `IssueCategory` makes compilation FAIL if a label key is renamed.
+ * - `category` is the `FindingCategory` (label/tree key). Typing it as
+ *   `FindingCategory` makes compilation FAIL if a label key is renamed.
  * - `finding` is a minimal finding object for `field`; only the fields read by
- *   `countCheckIssues` (none) and `DeadCodeTreeProvider.getChildren` (label /
+ *   `countCheckFindings` (none) and `DeadCodeTreeProvider.getChildren` (label /
  *   path / line / col accessors) are populated.
  */
 interface KindWiring {
-  readonly field: keyof CheckOutput;
-  readonly category: IssueCategory;
+  readonly field: keyof FallowCheckResult;
+  readonly category: FindingCategory;
   readonly diagnosticCode?: string;
   readonly finding: unknown;
 }
@@ -90,11 +90,36 @@ const absentProp = {
     },
   ],
 } satisfies NonNullable<FallowCheckResult["absent_component_props"]>[number];
+const constantParameter = {
+  path: "src/format.ts",
+  line: 1,
+  col: 38,
+  function_name: "format",
+  parameter_name: "compact",
+  parameter_index: 1,
+  reason: "identical-argument",
+  value: { kind: "boolean", text: "true" },
+  optional: false,
+  has_default: false,
+  condition_reads: 1,
+  call_site_count: 3,
+  inspected_call_sites: [{ path: "src/main.ts", line: 2, col: 0 }],
+  explanation: "Each visible call passes the same value for this parameter.",
+  finding_id: "dc1:constant-parameter:0123456789abcdef",
+  effective_severity: "warn",
+  actions: [
+    {
+      type: "review-constant-parameter",
+      auto_fixable: false,
+      description: "Review the calls, the default and the intent of the parameter",
+    },
+  ],
+} satisfies NonNullable<FallowCheckResult["constant_parameters"]>[number];
 
 /**
  * Code -> wiring. Keyed by the dead-code subset of `DIAGNOSTIC_CATEGORIES`
  * codes. The `satisfies` clause keeps each value typed without widening, so the
- * `keyof CheckOutput` / `IssueCategory` guarantees above stay live. A new
+ * `keyof FallowCheckResult` / `FindingCategory` guarantees above stay live. A new
  * dead-code code added to `DIAGNOSTIC_CATEGORIES` will trip the runtime
  * completeness assertion (it is neither here nor in `NON_DEAD_CODE_CODES`).
  */
@@ -154,6 +179,107 @@ const DEAD_CODE_WIRING = {
     category: "unused-namespace-member",
     finding: { ...member, actions: [] },
   },
+  "unused-protected-class-member": {
+    field: "unused_protected_class_members",
+    category: "unused-protected-class-member",
+    finding: { ...member, actions: [] },
+  },
+  "namespace-escape": {
+    field: "namespace_escapes",
+    category: "namespace-escape",
+    finding: {
+      ...loc,
+      local_name: "Ns",
+      module: "src/targets.ts",
+      hidden_exports: 2,
+      reason: "whole-object-use",
+      actions: [],
+    },
+  },
+  "test-only-export": {
+    field: "test_only_exports",
+    category: "test-only-export",
+    finding: {
+      ...loc,
+      export_name: "seam",
+      test_importers: { files: ["src/a.test.ts"], remaining: 0 },
+      colocated_only: true,
+      actions: [],
+    },
+  },
+  "test-only-file": {
+    field: "test_only_files",
+    category: "test-only-file",
+    finding: {
+      path: "src/legacy.ts",
+      test_importers: { files: ["src/legacy.test.ts"], remaining: 0 },
+      colocated_only: true,
+      actions: [],
+    },
+  },
+  "unconsumed-workspace-export": {
+    field: "unconsumed_workspace_exports",
+    category: "unconsumed-workspace-export",
+    finding: {
+      path: "packages/shared/package.json",
+      package_name: "@mono/shared",
+      subpath: "./legacy",
+      target: "./src/legacy.ts",
+      line: 5,
+      actions: [],
+    },
+  },
+  "unused-package-import": {
+    field: "unused_package_imports",
+    category: "unused-package-import",
+    finding: {
+      path: "package.json",
+      package_name: "app",
+      specifier: "#legacy",
+      target: "./src/legacy.ts",
+      line: 6,
+      actions: [],
+    },
+  },
+  "missing-package-target": {
+    field: "missing_package_targets",
+    category: "missing-package-target",
+    finding: {
+      path: "package.json",
+      package_name: "app",
+      field: "exports",
+      specifier: "./missing",
+      target: "./src/missing.ts",
+      line: 8,
+      actions: [],
+    },
+  },
+  "low-signal-test": {
+    field: "low_signal_tests",
+    category: "low-signal-test",
+    finding: {
+      ...loc,
+      category: "smoke",
+      evidence: "no assertion",
+      title_path: ["suite", "case"],
+      actions: [],
+    },
+  },
+  "missing-unique-constraint": {
+    field: "missing_unique_constraints",
+    category: "missing-unique-constraint",
+    finding: {
+      ...loc,
+      check_line: 2,
+      model: "User",
+      table: "User",
+      fields: ["email"],
+      null_fields: [],
+      schema_path: "schema.prisma",
+      schema_line: 1,
+      actions: [],
+    },
+  },
   "unused-server-action": {
     field: "unused_server_actions",
     category: "unused-server-action",
@@ -173,6 +299,16 @@ const DEAD_CODE_WIRING = {
     field: "absent_component_props",
     category: "absent-component-prop",
     finding: absentProp,
+  },
+  "constant-parameter": {
+    field: "constant_parameters",
+    category: "constant-parameter",
+    finding: constantParameter,
+  },
+  "unused-return-key": {
+    field: "unused_return_keys",
+    category: "unused-return-key",
+    finding: { ...loc, function_name: "getStats", key_name: "sorted", actions: [] },
   },
   "unused-component-emit": {
     field: "unused_component_emits",
@@ -197,7 +333,13 @@ const DEAD_CODE_WIRING = {
   "unused-effect-layer": {
     field: "unused_effect_layers",
     category: "unused-effect-layer",
-    finding: { ...loc, name: "CacheLive", kind: "top_level", dead_consumers: ["OrphanLive"], actions: [] },
+    finding: {
+      ...loc,
+      name: "CacheLive",
+      kind: "top_level",
+      dead_consumers: ["OrphanLive"],
+      actions: [],
+    },
   },
   "unused-tagged-error": {
     field: "unused_tagged_errors",
@@ -218,6 +360,18 @@ const DEAD_CODE_WIRING = {
     field: "unprovided_injects",
     category: "unprovided-inject",
     finding: { ...loc, key_name: "theme", actions: [] },
+  },
+  "write-outside-transaction": {
+    field: "writes_outside_transaction",
+    category: "write-outside-transaction",
+    finding: {
+      ...loc,
+      callee: "prisma.payment.create",
+      outer_client: "prisma",
+      transaction_client: "tx",
+      transaction_line: 1,
+      actions: [],
+    },
   },
   "invalid-client-export": {
     field: "invalid_client_exports",
@@ -364,14 +518,12 @@ const DEAD_CODE_WIRING = {
   },
   "boundary-coverage": {
     field: "boundary_coverage_violations",
-    category: "boundary-violation",
-    diagnosticCode: "boundary-violation",
+    category: "boundary-coverage",
     finding: { ...loc, actions: [] },
   },
   "boundary-call-violation": {
     field: "boundary_call_violations",
-    category: "boundary-violation",
-    diagnosticCode: "boundary-violation",
+    category: "boundary-call-violation",
     finding: { ...loc, zone: "ui", callee: "cp.exec", pattern: "child_process.*", actions: [] },
   },
   "policy-violation": {
@@ -395,7 +547,7 @@ const DEAD_CODE_WIRING = {
     category: "stale-suppressions",
     finding: {
       ...loc,
-      origin: { type: "comment", issue_kind: "unused-export", is_file_level: false },
+      origin: { type: "comment", finding_kind: "unused-export", is_file_level: false },
     },
   },
   "missing-suppression-reason": {
@@ -404,7 +556,7 @@ const DEAD_CODE_WIRING = {
     diagnosticCode: "stale-suppression",
     finding: {
       ...loc,
-      origin: { type: "comment", issue_kind: "unused-export", is_file_level: false },
+      origin: { type: "comment", finding_kind: "unused-export", is_file_level: false },
       missing_reason: true,
     },
   },
@@ -493,8 +645,8 @@ const DEAD_CODE_WIRING = {
 
 type MappedCode = keyof typeof DEAD_CODE_WIRING;
 
-/** Build a `CheckOutput` with exactly one finding in `field`. */
-const checkWith = (field: keyof CheckOutput, finding: unknown): FallowCheckResult =>
+/** Build a `FallowCheckResult` with exactly one finding in `field`. */
+const checkWith = (field: keyof FallowCheckResult, finding: unknown): FallowCheckResult =>
   ({
     ...emptyCheck(),
     [field]: [finding],
@@ -506,14 +658,11 @@ const canonicalLabel = (code: string): string => {
   return category?.label ?? "";
 };
 
-describe("dead-code IssueKind drift guard", () => {
+describe("dead-code Rule drift guard", () => {
   it("renders an absent optional prop candidate at its declaration for manual review", () => {
     const provider = new DeadCodeTreeProvider();
     const check = checkWith("absent_component_props", absentProp);
-    expect(buildStatusBarPartsFromLsp(buildParamsFromCli(check, null, null))).toEqual([
-      "1 issues",
-      "0.0% duplication",
-    ]);
+    expect(buildParamsFromCli(check, null, null).totalFindings).toBe(1);
     provider.update(check);
     const categories = provider.getChildren();
     expect(categories).toHaveLength(1);
@@ -534,7 +683,7 @@ describe("dead-code IssueKind drift guard", () => {
     });
     provider.update(emptyCheck());
     expect(provider.getChildren()).toEqual([]);
-    expect(countCheckIssues(emptyCheck())).toBe(0);
+    expect(countCheckFindings(emptyCheck())).toBe(0);
     provider.dispose();
   });
 
@@ -566,11 +715,11 @@ describe("dead-code IssueKind drift guard", () => {
     const { field, category, diagnosticCode, finding } = wiring;
     const check = checkWith(field, finding);
 
-    // (a) countCheckIssues counts it, unless the code is advisory.
+    // (a) countCheckFindings counts it, unless the code is advisory.
     if (ADVISORY_CODES.has(code)) {
-      expect(countCheckIssues(check)).toBe(0);
+      expect(countCheckFindings(check)).toBe(0);
     } else {
-      expect(countCheckIssues(check)).toBeGreaterThanOrEqual(1);
+      expect(countCheckFindings(check)).toBeGreaterThanOrEqual(1);
     }
 
     // (b) DeadCodeTreeProvider renders a category node for it.
@@ -580,10 +729,10 @@ describe("dead-code IssueKind drift guard", () => {
     expect(categories).toHaveLength(1);
     const node = categories[0] as TestTreeItem;
 
-    // (c) ISSUE_CATEGORY_LABELS has a real label (not the generic "warning"
+    // (c) FINDING_CATEGORY_LABELS has a real label (not the generic "warning"
     // fallback the tree falls back to for an unmapped icon), and the rendered
     // category node uses it. The node label is `${label} (count)`.
-    const label = ISSUE_CATEGORY_LABELS[category];
+    const label = FINDING_CATEGORY_LABELS[category];
     expect(label).toBeTruthy();
     expect(node.label).toBe(`${label} (1)`);
 

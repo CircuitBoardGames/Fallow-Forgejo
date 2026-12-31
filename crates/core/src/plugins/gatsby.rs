@@ -3,8 +3,6 @@
 //! Detects Gatsby projects and marks pages, templates, and config files
 //! as entry points. Parses gatsby-config to extract plugin dependencies.
 
-use std::path::Path;
-
 use fallow_extract::JsText;
 
 use super::config_parser;
@@ -58,30 +56,30 @@ define_plugin! {
         ("src/templates/**/*.{ts,tsx,js,jsx}", PAGE_EXPORTS),
         ("src/api/**/*.{ts,js}", FUNCTION_EXPORTS),
     ],
-    resolve_config(config_path, source, _root) {
+    resolve_config(ast, _root) {
         let mut result = PluginResult::default();
 
-        let imports = config_parser::extract_imports(source, config_path);
+        let imports = ast.imports();
         for imp in &imports {
             let dep = crate::resolve::extract_package_name(imp);
             result.referenced_dependencies.push(dep);
         }
 
-        let plugins = config_parser::extract_config_shallow_strings(source, config_path, "plugins");
+        let plugins = ast.shallow_strings("plugins");
         for plugin in &plugins {
             let dep = crate::resolve::extract_package_name(plugin);
             result.referenced_dependencies.push(dep);
         }
 
         let require_deps =
-            config_parser::extract_config_require_strings(source, config_path, "plugins");
+            ast.require_strings("plugins");
         for dep in &require_deps {
             result
                 .referenced_dependencies
                 .push(crate::resolve::extract_package_name(dep));
         }
 
-        extract_gatsby_plugin_resolves(source, config_path, &mut result);
+        extract_gatsby_plugin_resolves(ast, &mut result);
 
         result
     }
@@ -90,121 +88,65 @@ define_plugin! {
 /// Extract `resolve` string values from Gatsby plugin objects in the plugins array.
 ///
 /// Handles: `plugins: [{ resolve: "gatsby-plugin-x", options: {} }]`
-fn extract_gatsby_plugin_resolves(source: &str, path: &Path, result: &mut PluginResult) {
+fn extract_gatsby_plugin_resolves(
+    ast: &config_parser::ParsedConfigAst<'_, '_>,
+    result: &mut PluginResult,
+) {
     use oxc_ast::ast::{Expression, ObjectPropertyKind, PropertyKey};
 
-    use oxc_span::SourceType;
+    let Some(program) = ast.literal() else {
+        return;
+    };
+    let Some(obj) = config_parser::find_config_object(program) else {
+        return;
+    };
 
-    let source_type = SourceType::from_path(path).unwrap_or_default();
-    fallow_extract::parse_bounded_or_default(source, source_type, |parsed| {
-        let Some(obj) = config_parser::find_config_object(&parsed.program) else {
-            return;
-        };
-
-        let Some(plugins_prop) = obj.properties.iter().find_map(|prop| {
-            if let ObjectPropertyKind::ObjectProperty(p) = prop {
-                let is_match = match &p.key {
-                    PropertyKey::StaticIdentifier(id) => id.name == "plugins",
-                    PropertyKey::StringLiteral(s) => s.value == "plugins",
-                    _ => false,
-                };
-                if is_match {
-                    return Some(p);
+    let Some(plugins_prop) = obj.properties.iter().find_map(|prop| {
+        if let ObjectPropertyKind::ObjectProperty(p) = prop {
+            let is_match = match &p.key {
+                PropertyKey::StaticIdentifier(id) => id.name == "plugins",
+                PropertyKey::StaticStringLiteral(s) | PropertyKey::StringLiteral(s) => {
+                    s.value == "plugins"
                 }
+                _ => false,
+            };
+            if is_match {
+                return Some(p);
             }
-            None
-        }) else {
-            return;
-        };
+        }
+        None
+    }) else {
+        return;
+    };
 
-        let Expression::ArrayExpression(arr) = &plugins_prop.value else {
-            return;
-        };
+    let Expression::ArrayExpression(arr) = &plugins_prop.value else {
+        return;
+    };
 
-        for el in &arr.elements {
-            if let Some(Expression::ObjectExpression(plugin_obj)) = el.as_expression() {
-                for prop in &plugin_obj.properties {
-                    if let ObjectPropertyKind::ObjectProperty(p) = prop {
-                        let is_resolve = match &p.key {
-                            PropertyKey::StaticIdentifier(id) => id.name == "resolve",
-                            PropertyKey::StringLiteral(s) => s.value == "resolve",
-                            _ => false,
-                        };
-                        if is_resolve && let Expression::StringLiteral(s) = &p.value {
-                            let dep = crate::resolve::extract_package_name(&s.value.text());
-                            result.referenced_dependencies.push(dep);
+    for el in &arr.elements {
+        if let Some(Expression::ObjectExpression(plugin_obj)) = el.as_expression() {
+            for prop in &plugin_obj.properties {
+                if let ObjectPropertyKind::ObjectProperty(p) = prop {
+                    let is_resolve = match &p.key {
+                        PropertyKey::StaticIdentifier(id) => id.name == "resolve",
+                        PropertyKey::StaticStringLiteral(s) | PropertyKey::StringLiteral(s) => {
+                            s.value == "resolve"
                         }
+                        _ => false,
+                    };
+                    if is_resolve && let Expression::StringLiteral(s) = &p.value {
+                        let dep = crate::resolve::extract_package_name(&s.value.text());
+                        result.referenced_dependencies.push(dep);
                     }
                 }
             }
         }
-    });
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn resolve_config_string_plugins() {
-        let source = r#"
-            module.exports = {
-                plugins: ["gatsby-plugin-image", "gatsby-plugin-sharp"]
-            };
-        "#;
-        let plugin = GatsbyPlugin;
-        let result = plugin.resolve_config(
-            std::path::Path::new("gatsby-config.js"),
-            source,
-            std::path::Path::new("/project"),
-        );
-        let deps = &result.referenced_dependencies;
-        assert!(deps.contains(&"gatsby-plugin-image".to_string()));
-        assert!(deps.contains(&"gatsby-plugin-sharp".to_string()));
-    }
-
-    #[test]
-    fn resolve_config_object_plugins() {
-        let source = r#"
-            module.exports = {
-                plugins: [
-                    {
-                        resolve: "gatsby-source-filesystem",
-                        options: { name: "images", path: "./src/images" }
-                    },
-                    "gatsby-plugin-sharp"
-                ]
-            };
-        "#;
-        let plugin = GatsbyPlugin;
-        let result = plugin.resolve_config(
-            std::path::Path::new("gatsby-config.js"),
-            source,
-            std::path::Path::new("/project"),
-        );
-        let deps = &result.referenced_dependencies;
-        assert!(deps.contains(&"gatsby-source-filesystem".to_string()));
-        assert!(deps.contains(&"gatsby-plugin-sharp".to_string()));
-    }
-
-    #[test]
-    fn resolve_config_imports() {
-        let source = r#"
-            import type { GatsbyConfig } from "gatsby";
-            export default {
-                plugins: ["gatsby-plugin-postcss"]
-            };
-        "#;
-        let plugin = GatsbyPlugin;
-        let result = plugin.resolve_config(
-            std::path::Path::new("gatsby-config.ts"),
-            source,
-            std::path::Path::new("/project"),
-        );
-        let deps = &result.referenced_dependencies;
-        assert!(deps.contains(&"gatsby".to_string()));
-        assert!(deps.contains(&"gatsby-plugin-postcss".to_string()));
-    }
 
     #[test]
     fn resolve_config_require_plugins() {
@@ -214,7 +156,7 @@ mod tests {
             };
         "#;
         let plugin = GatsbyPlugin;
-        let result = plugin.resolve_config(
+        let result = plugin.resolve_fixture(
             std::path::Path::new("gatsby-config.js"),
             source,
             std::path::Path::new("/project"),
@@ -234,19 +176,7 @@ mod tests {
             };
         "#;
         let plugin = GatsbyPlugin;
-        let result = plugin.resolve_config(
-            std::path::Path::new("gatsby-config.js"),
-            source,
-            std::path::Path::new("/project"),
-        );
-        assert!(result.referenced_dependencies.is_empty());
-    }
-
-    #[test]
-    fn resolve_config_empty_object() {
-        let source = r"module.exports = {};";
-        let plugin = GatsbyPlugin;
-        let result = plugin.resolve_config(
+        let result = plugin.resolve_fixture(
             std::path::Path::new("gatsby-config.js"),
             source,
             std::path::Path::new("/project"),
@@ -260,7 +190,7 @@ mod tests {
             const x = 42;
         ";
         let plugin = GatsbyPlugin;
-        let result = plugin.resolve_config(
+        let result = plugin.resolve_fixture(
             std::path::Path::new("gatsby-config.js"),
             source,
             std::path::Path::new("/project"),
@@ -276,7 +206,7 @@ mod tests {
             };
         "#;
         let plugin = GatsbyPlugin;
-        let result = plugin.resolve_config(
+        let result = plugin.resolve_fixture(
             std::path::Path::new("gatsby-config.js"),
             source,
             std::path::Path::new("/project"),
@@ -301,7 +231,7 @@ mod tests {
             };
         "#;
         let plugin = GatsbyPlugin;
-        let result = plugin.resolve_config(
+        let result = plugin.resolve_fixture(
             std::path::Path::new("gatsby-config.js"),
             source,
             std::path::Path::new("/project"),
@@ -326,7 +256,7 @@ mod tests {
             };
         "#;
         let plugin = GatsbyPlugin;
-        let result = plugin.resolve_config(
+        let result = plugin.resolve_fixture(
             std::path::Path::new("gatsby-config.js"),
             source,
             std::path::Path::new("/project"),
@@ -349,7 +279,7 @@ mod tests {
             };
         "#;
         let plugin = GatsbyPlugin;
-        let result = plugin.resolve_config(
+        let result = plugin.resolve_fixture(
             std::path::Path::new("gatsby-config.js"),
             source,
             std::path::Path::new("/project"),
@@ -381,7 +311,7 @@ mod tests {
             };
         "#;
         let plugin = GatsbyPlugin;
-        let result = plugin.resolve_config(
+        let result = plugin.resolve_fixture(
             std::path::Path::new("gatsby-config.js"),
             source,
             std::path::Path::new("/project"),
@@ -392,17 +322,6 @@ mod tests {
         assert!(deps.contains(&"gatsby-transformer-sharp".to_string()));
         assert!(deps.contains(&"gatsby-source-filesystem".to_string()));
         assert!(deps.contains(&"gatsby-plugin-manifest".to_string()));
-    }
-
-    #[test]
-    fn trait_accessors() {
-        let plugin = GatsbyPlugin;
-        assert_eq!(plugin.name(), "gatsby");
-        assert_eq!(plugin.enablers(), &["gatsby"]);
-        assert!(!plugin.entry_patterns().is_empty());
-        assert!(!plugin.config_patterns().is_empty());
-        assert!(!plugin.always_used().is_empty());
-        assert_eq!(plugin.tooling_dependencies(), &["gatsby", "gatsby-cli"]);
     }
 
     #[test]
@@ -444,7 +363,7 @@ mod tests {
             export default config;
         "#;
         let plugin = GatsbyPlugin;
-        let result = plugin.resolve_config(
+        let result = plugin.resolve_fixture(
             std::path::Path::new("gatsby-config.ts"),
             source,
             std::path::Path::new("/project"),

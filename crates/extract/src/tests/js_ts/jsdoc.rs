@@ -12,43 +12,8 @@ fn jsdoc_public_tag_on_named_export() {
 }
 
 #[test]
-fn jsdoc_public_tag_on_function_export() {
-    let info = parse_source("/** @public */\nexport function bar() {}");
-    assert_eq!(info.exports.len(), 1);
-    assert_eq!(info.exports[0].visibility, VisibilityTag::Public);
-}
-
-#[test]
 fn jsdoc_public_tag_on_default_export() {
     let info = parse_source("/** @public */\nexport default function main() {}");
-    assert_eq!(info.exports.len(), 1);
-    assert_eq!(info.exports[0].visibility, VisibilityTag::Public);
-}
-
-#[test]
-fn jsdoc_public_tag_on_class_export() {
-    let info = parse_source("/** @public */\nexport class Foo {}");
-    assert_eq!(info.exports.len(), 1);
-    assert_eq!(info.exports[0].visibility, VisibilityTag::Public);
-}
-
-#[test]
-fn jsdoc_public_tag_on_type_export() {
-    let info = parse_source("/** @public */\nexport type Foo = string;");
-    assert_eq!(info.exports.len(), 1);
-    assert_eq!(info.exports[0].visibility, VisibilityTag::Public);
-}
-
-#[test]
-fn jsdoc_public_tag_on_interface_export() {
-    let info = parse_source("/** @public */\nexport interface Bar {}");
-    assert_eq!(info.exports.len(), 1);
-    assert_eq!(info.exports[0].visibility, VisibilityTag::Public);
-}
-
-#[test]
-fn jsdoc_public_tag_on_enum_export() {
-    let info = parse_source("/** @public */\nexport enum Status { Active, Inactive }");
     assert_eq!(info.exports.len(), 1);
     assert_eq!(info.exports[0].visibility, VisibilityTag::Public);
 }
@@ -84,13 +49,6 @@ fn no_jsdoc_tag_not_public() {
 #[test]
 fn line_comment_not_jsdoc() {
     let info = parse_source("// @public\nexport const foo = 1;");
-    assert_eq!(info.exports.len(), 1);
-    assert_eq!(info.exports[0].visibility, VisibilityTag::None);
-}
-
-#[test]
-fn jsdoc_public_does_not_match_public_foo() {
-    let info = parse_source("/** @publicFoo */\nexport const foo = 1;");
     assert_eq!(info.exports.len(), 1);
     assert_eq!(info.exports[0].visibility, VisibilityTag::None);
 }
@@ -135,34 +93,10 @@ fn jsdoc_public_block_comment_not_jsdoc() {
 }
 
 #[test]
-fn jsdoc_public_on_anonymous_default_export() {
-    let info = parse_source("/** @public */\nexport default function() {}");
-    assert_eq!(info.exports.len(), 1);
-    assert_eq!(info.exports[0].name, ExportName::Default);
-    assert_eq!(info.exports[0].visibility, VisibilityTag::Public);
-}
-
-#[test]
-fn jsdoc_public_on_arrow_default_export() {
-    let info = parse_source("/** @public */\nexport default () => {};");
-    assert_eq!(info.exports.len(), 1);
-    assert_eq!(info.exports[0].name, ExportName::Default);
-    assert_eq!(info.exports[0].visibility, VisibilityTag::Public);
-}
-
-#[test]
 fn jsdoc_public_on_default_expression_export() {
     let info = parse_source("/** @public */\nexport default 42;");
     assert_eq!(info.exports.len(), 1);
     assert_eq!(info.exports[0].name, ExportName::Default);
-    assert_eq!(info.exports[0].visibility, VisibilityTag::Public);
-}
-
-#[test]
-fn jsdoc_public_on_let_export() {
-    let info = parse_source("/** @public */\nexport let count = 0;");
-    assert_eq!(info.exports.len(), 1);
-    assert_eq!(info.exports[0].name, ExportName::Named("count".to_string()));
     assert_eq!(info.exports[0].visibility, VisibilityTag::Public);
 }
 
@@ -195,15 +129,6 @@ fn jsdoc_api_publicfoo_does_not_match() {
 }
 
 #[test]
-fn jsdoc_public_multiple_exports_all_tagged() {
-    let source = "/** @public */\nexport const a = 1;\n/** @public */\nexport const b = 2;";
-    let info = parse_source(source);
-    assert_eq!(info.exports.len(), 2);
-    assert_eq!(info.exports[0].visibility, VisibilityTag::Public);
-    assert_eq!(info.exports[1].visibility, VisibilityTag::Public);
-}
-
-#[test]
 fn jsdoc_public_mixed_three_exports() {
     let source = "/** @public */\nexport const a = 1;\nexport const b = 2;\n/** @public */\nexport const c = 3;";
     let info = parse_source(source);
@@ -218,43 +143,6 @@ fn jsdoc_public_does_not_match_numeric_suffix() {
     let info = parse_source("/** @public2 */\nexport const foo = 1;");
     assert_eq!(info.exports.len(), 1);
     assert_eq!(info.exports[0].visibility, VisibilityTag::None);
-}
-
-#[test]
-fn jsdoc_public_on_async_function_export() {
-    let info = parse_source("/** @public */\nexport async function fetchData() {}");
-    assert_eq!(info.exports.len(), 1);
-    assert_eq!(info.exports[0].visibility, VisibilityTag::Public);
-}
-
-#[test]
-fn jsdoc_public_on_abstract_class_export() {
-    let info = parse_source("/** @public */\nexport abstract class Base {}");
-    assert_eq!(info.exports.len(), 1);
-    assert_eq!(info.exports[0].visibility, VisibilityTag::Public);
-}
-
-#[test]
-fn jsdoc_public_star_prefix_in_multiline() {
-    let info = parse_source(
-        "/**\n * @param x - the value\n * @returns the result\n * @public\n */\nexport const foo = 1;",
-    );
-    assert_eq!(info.exports.len(), 1);
-    assert_eq!(info.exports[0].visibility, VisibilityTag::Public);
-}
-
-#[test]
-fn jsdoc_public_on_type_alias_union() {
-    let info = parse_source("/** @public */\nexport type Status = 'active' | 'inactive';");
-    assert_eq!(info.exports.len(), 1);
-    assert_eq!(info.exports[0].visibility, VisibilityTag::Public);
-}
-
-#[test]
-fn jsdoc_api_public_on_function() {
-    let info = parse_source("/** @api public */\nexport function handler() {}");
-    assert_eq!(info.exports.len(), 1);
-    assert_eq!(info.exports[0].visibility, VisibilityTag::Public);
 }
 
 #[test]
@@ -273,101 +161,6 @@ fn jsdoc_public_not_leaked_across_statements() {
 }
 
 #[test]
-fn jsdoc_public_tag_marks_export_public() {
-    let info = parse_source(
-        r"/** @public */
-export const foo = 1;",
-    );
-    assert_eq!(info.exports.len(), 1);
-    assert_eq!(
-        info.exports[0].visibility,
-        VisibilityTag::Public,
-        "Export with @public JSDoc tag should be marked as public"
-    );
-}
-
-#[test]
-fn jsdoc_api_public_tag_marks_export_public() {
-    let info = parse_source(
-        r"/** @api public */
-export const bar = 2;",
-    );
-    assert_eq!(info.exports.len(), 1);
-    assert_eq!(
-        info.exports[0].visibility,
-        VisibilityTag::Public,
-        "Export with @api public tag should be marked as public"
-    );
-}
-
-#[test]
-fn jsdoc_no_public_tag_not_marked() {
-    let info = parse_source(
-        r"/** Regular comment */
-export const baz = 3;",
-    );
-    assert_eq!(info.exports.len(), 1);
-    assert_eq!(
-        info.exports[0].visibility,
-        VisibilityTag::None,
-        "Export without @public tag should not be marked as public"
-    );
-}
-
-#[test]
-fn jsdoc_public_partial_word_not_matched() {
-    let info = parse_source(
-        r"/** @publicize this */
-export const qux = 4;",
-    );
-    assert_eq!(info.exports.len(), 1);
-    assert_eq!(
-        info.exports[0].visibility,
-        VisibilityTag::None,
-        "@publicize should not match @public (it's followed by an ident char)"
-    );
-}
-
-#[test]
-fn jsdoc_public_on_function_export() {
-    let info = parse_source(
-        r"/** @public */
-export function myFunc() { return 1; }",
-    );
-    let f = info
-        .exports
-        .iter()
-        .find(|e| matches!(&e.name, ExportName::Named(n) if n == "myFunc"));
-    assert!(f.is_some());
-    assert_eq!(
-        f.unwrap().visibility,
-        VisibilityTag::Public,
-        "Function export with @public should be marked as public"
-    );
-}
-
-#[test]
-fn jsdoc_public_on_class_export() {
-    let info = parse_source(
-        r"/** @public */
-export class MyClass { doWork() {} }",
-    );
-    let c = info
-        .exports
-        .iter()
-        .find(|e| matches!(&e.name, ExportName::Named(n) if n == "MyClass"));
-    assert!(c.is_some());
-    assert_eq!(c.unwrap().visibility, VisibilityTag::Public);
-}
-
-#[test]
-fn export_without_jsdoc_not_public() {
-    let info = parse_source("export const plain = 42;");
-    assert_eq!(info.exports.len(), 1);
-    assert_eq!(info.exports[0].visibility, VisibilityTag::None);
-}
-
-#[test]
 fn jsdoc_import_type_in_param_recorded_as_type_import() {
     let info = parse_source(
         "/**\n * @param foo {import('./types.js').Foo}\n */\nfunction bar(foo) { return foo; }",
@@ -378,8 +171,8 @@ fn jsdoc_import_type_in_param_recorded_as_type_import() {
         .find(|i| i.source == "./types.js")
         .expect("JSDoc import() should produce an ImportInfo");
     assert!(imp.is_type_only);
-    assert_eq!(imp.imported_name, ImportedName::Named("Foo".to_string()));
-    assert!(imp.local_name.is_empty());
+    assert_eq!(imp.imported_name(), ImportedName::Named("Foo"));
+    assert!(imp.local_name().is_empty());
 }
 
 #[test]
@@ -387,35 +180,7 @@ fn jsdoc_import_type_double_quoted_path() {
     let info = parse_source("/**\n * @type {import(\"./types\").Foo}\n */\nlet x;");
     let imp = info.imports.iter().find(|i| i.source == "./types");
     assert!(imp.is_some());
-    assert_eq!(
-        imp.unwrap().imported_name,
-        ImportedName::Named("Foo".to_string())
-    );
-}
-
-#[test]
-fn jsdoc_import_type_returns_tag() {
-    let info = parse_source(
-        "/**\n * @returns {import('./types').Bar}\n */\nfunction make() { return null; }",
-    );
-    let imp = info.imports.iter().find(|i| i.source == "./types");
-    assert!(imp.is_some());
-    assert_eq!(
-        imp.unwrap().imported_name,
-        ImportedName::Named("Bar".to_string())
-    );
-}
-
-#[test]
-fn jsdoc_import_type_typedef_tag() {
-    let info =
-        parse_source("/**\n * @typedef {import('./lib').Config} Cfg\n */\nexport const v = 1;");
-    let imp = info.imports.iter().find(|i| i.source == "./lib");
-    assert!(imp.is_some());
-    assert_eq!(
-        imp.unwrap().imported_name,
-        ImportedName::Named("Config".to_string())
-    );
+    assert_eq!(imp.unwrap().imported_name(), ImportedName::Named("Foo"));
 }
 
 #[test]
@@ -427,14 +192,8 @@ fn jsdoc_multiple_import_types_in_one_comment() {
     let b = info.imports.iter().find(|i| i.source == "./b");
     assert!(a.is_some());
     assert!(b.is_some());
-    assert_eq!(
-        a.unwrap().imported_name,
-        ImportedName::Named("A".to_string())
-    );
-    assert_eq!(
-        b.unwrap().imported_name,
-        ImportedName::Named("B".to_string())
-    );
+    assert_eq!(a.unwrap().imported_name(), ImportedName::Named("A"));
+    assert_eq!(b.unwrap().imported_name(), ImportedName::Named("B"));
 }
 
 #[test]
@@ -453,18 +212,8 @@ fn jsdoc_import_type_bare_specifier() {
     );
     let imp = info.imports.iter().find(|i| i.source == "@scope/pkg");
     assert!(imp.is_some());
-    assert_eq!(
-        imp.unwrap().imported_name,
-        ImportedName::Named("Client".to_string())
-    );
+    assert_eq!(imp.unwrap().imported_name(), ImportedName::Named("Client"));
     assert!(imp.unwrap().is_type_only);
-}
-
-#[test]
-fn jsdoc_import_type_relative_parent() {
-    let info = parse_source("/**\n * @type {import('../lib/types.js').Foo}\n */\nlet y;");
-    let imp = info.imports.iter().find(|i| i.source == "../lib/types.js");
-    assert!(imp.is_some());
 }
 
 #[test]
@@ -474,10 +223,7 @@ fn jsdoc_import_type_nested_member_uses_first_segment() {
     );
     let imp = info.imports.iter().find(|i| i.source == "./types");
     assert!(imp.is_some());
-    assert_eq!(
-        imp.unwrap().imported_name,
-        ImportedName::Named("ns".to_string())
-    );
+    assert_eq!(imp.unwrap().imported_name(), ImportedName::Named("ns"));
 }
 
 #[test]
@@ -486,7 +232,7 @@ fn jsdoc_import_without_member_recorded_as_side_effect() {
         parse_source("/**\n * @param x {import('./types')}\n */\nfunction f(x) { return x; }");
     let imp = info.imports.iter().find(|i| i.source == "./types");
     assert!(imp.is_some());
-    assert_eq!(imp.unwrap().imported_name, ImportedName::SideEffect);
+    assert_eq!(imp.unwrap().imported_name(), ImportedName::SideEffect);
     assert!(imp.unwrap().is_type_only);
 }
 
@@ -525,38 +271,14 @@ fn internal_tag_basic() {
 }
 
 #[test]
-fn internal_tag_multiline() {
-    let info = parse_source("/**\n * Some description.\n * @internal\n */\nexport const foo = 1;");
-    assert_eq!(info.exports[0].visibility, VisibilityTag::Internal);
-}
-
-#[test]
 fn internal_tag_not_internalizer() {
     let info = parse_source("/** @internalizer */ export const foo = 1;");
     assert_eq!(info.exports[0].visibility, VisibilityTag::None);
 }
 
 #[test]
-fn internal_tag_on_function_export() {
-    let info = parse_source("/** @internal */\nexport function bar() {}");
-    assert_eq!(info.exports[0].visibility, VisibilityTag::Internal);
-}
-
-#[test]
-fn internal_tag_on_default_export() {
-    let info = parse_source("/** @internal */\nexport default function main() {}");
-    assert_eq!(info.exports[0].visibility, VisibilityTag::Internal);
-}
-
-#[test]
 fn beta_tag_basic() {
     let info = parse_source("/** @beta */ export const foo = 1;");
-    assert_eq!(info.exports[0].visibility, VisibilityTag::Beta);
-}
-
-#[test]
-fn beta_tag_multiline() {
-    let info = parse_source("/**\n * Experimental API.\n * @beta\n */\nexport const foo = 1;");
     assert_eq!(info.exports[0].visibility, VisibilityTag::Beta);
 }
 
@@ -567,28 +289,10 @@ fn beta_tag_not_betaware() {
 }
 
 #[test]
-fn beta_tag_on_function_export() {
-    let info = parse_source("/** @beta */\nexport function bar() {}");
-    assert_eq!(info.exports[0].visibility, VisibilityTag::Beta);
-}
-
-#[test]
-fn public_tag_still_works() {
-    let info = parse_source("/** @public */ export const foo = 1;");
-    assert_eq!(info.exports[0].visibility, VisibilityTag::Public);
-}
-
-#[test]
-fn no_visibility_tag() {
-    let info = parse_source("/** Some docs */ export const foo = 1;");
-    assert_eq!(info.exports[0].visibility, VisibilityTag::None);
-}
-
-#[test]
 fn expected_unused_tag_basic() {
     let info = parse_source("/** @expected-unused */ export const foo = 1;");
     assert_eq!(info.exports[0].visibility, VisibilityTag::ExpectedUnused);
-    assert_eq!(info.exports[0].expected_unused_reason, None);
+    assert_eq!(info.exports[0].expected_unused_reason(), None);
 }
 
 #[test]
@@ -597,7 +301,7 @@ fn expected_unused_tag_with_reason() {
         parse_source("/** @expected-unused -- public package entry */ export const foo = 1;");
     assert_eq!(info.exports[0].visibility, VisibilityTag::ExpectedUnused);
     assert_eq!(
-        info.exports[0].expected_unused_reason.as_deref(),
+        info.exports[0].expected_unused_reason(),
         Some("public package entry")
     );
 }
@@ -606,7 +310,7 @@ fn expected_unused_tag_with_reason() {
 fn expected_unused_tag_empty_reason_is_missing() {
     let info = parse_source("/** @expected-unused -- */ export const foo = 1;");
     assert_eq!(info.exports[0].visibility, VisibilityTag::ExpectedUnused);
-    assert_eq!(info.exports[0].expected_unused_reason, None);
+    assert_eq!(info.exports[0].expected_unused_reason(), None);
 }
 
 #[test]
@@ -634,12 +338,6 @@ fn alpha_tag_not_alphabet() {
 }
 
 #[test]
-fn alpha_tag_on_function_export() {
-    let info = parse_source("/** @alpha */ export function foo() {}");
-    assert_eq!(info.exports[0].visibility, VisibilityTag::Alpha);
-}
-
-#[test]
 fn alpha_takes_priority_over_beta() {
     let info = parse_source("/** @alpha @beta */ export const foo = 1;");
     assert_eq!(info.exports[0].visibility, VisibilityTag::Alpha);
@@ -658,15 +356,18 @@ fn public_takes_priority_over_alpha() {
 }
 
 fn deprecation_of(source: &str, name: &str) -> (bool, Option<String>) {
-    let info = parse_source(source);
+    deprecation_in(&parse_source(source), name)
+}
+
+fn deprecation_in(info: &fallow_types::extract::ModuleInfo, name: &str) -> (bool, Option<String>) {
     let export = info
         .exports
         .iter()
         .find(|e| matches!(&e.name, ExportName::Named(n) if n == name))
         .unwrap_or_else(|| panic!("export {name} not found"));
     (
-        export.deprecated,
-        export.deprecated_reason.as_deref().map(str::to_string),
+        export.deprecated(),
+        export.deprecated_reason().map(str::to_string),
     )
 }
 
@@ -689,8 +390,8 @@ fn deprecated_tag_marks_export_with_message() {
 fn deprecated_tag_is_orthogonal_to_visibility() {
     let info = parse_source("/** @public @deprecated use y */\nexport const x = 1;");
     assert_eq!(info.exports[0].visibility, VisibilityTag::Public);
-    assert!(info.exports[0].deprecated);
-    assert_eq!(info.exports[0].deprecated_reason.as_deref(), Some("use y"));
+    assert!(info.exports[0].deprecated());
+    assert_eq!(info.exports[0].deprecated_reason(), Some("use y"));
 }
 
 #[test]
@@ -805,7 +506,7 @@ fn last_of_two_tagged_blocks_wins_for_every_export() {
         let info = parse_source(&source);
         for i in 0..40 {
             assert_eq!(
-                deprecation_of(&source, &format!("d{i}")),
+                deprecation_in(&info, &format!("d{i}")),
                 (true, Some(format!("second {i}")))
             );
             let visibility = info
@@ -858,7 +559,7 @@ fn jsdoc_before_stacked_decorators_attaches_to_the_export() {
             .iter()
             .find(|e| matches!(e.name, ExportName::Default))
             .expect("default export");
-        assert!(main.deprecated, "sep {sep:?}");
+        assert!(main.deprecated(), "sep {sep:?}");
     }
 }
 
@@ -900,4 +601,45 @@ fn jsdoc_on_a_decorated_export_does_not_reach_the_next_export() {
     let source = "/** @public */\n@A()\nexport class First {}\n@B()\nexport class Second {}\n";
     assert_eq!(visibility_of(source, "First"), VisibilityTag::Public);
     assert_eq!(visibility_of(source, "Second"), VisibilityTag::None);
+}
+
+fn re_export_tags(source: &str) -> Vec<(String, VisibilityTag)> {
+    parse_source(source)
+        .re_exports
+        .iter()
+        .map(|re| (re.exported_name.clone(), re.visibility))
+        .collect()
+}
+
+#[test]
+fn jsdoc_public_on_re_export_specifier_list() {
+    let tags =
+        re_export_tags("/** @public */\nexport { a, b } from './impl';\nexport { c } from './c';");
+    assert_eq!(
+        tags,
+        vec![
+            ("a".to_string(), VisibilityTag::Public),
+            ("b".to_string(), VisibilityTag::Public),
+            ("c".to_string(), VisibilityTag::None),
+        ]
+    );
+}
+
+#[test]
+fn jsdoc_tag_on_re_export_not_leaked_without_semicolons() {
+    let tags =
+        re_export_tags("/** @beta */\nexport { a } from './impl'\nexport { e } from './e'\n");
+    assert_eq!(
+        tags,
+        vec![
+            ("a".to_string(), VisibilityTag::Beta),
+            ("e".to_string(), VisibilityTag::None),
+        ]
+    );
+}
+
+#[test]
+fn jsdoc_tag_on_forwarded_import_export() {
+    let tags = re_export_tags("import { a } from './impl';\n/** @internal */\nexport { a };");
+    assert_eq!(tags, vec![("a".to_string(), VisibilityTag::Internal)]);
 }

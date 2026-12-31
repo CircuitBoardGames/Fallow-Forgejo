@@ -12,12 +12,16 @@ name: Oracle Seeds
 # steps of the failing sequence. Add that sequence to REGRESSIONS in the
 # sequences.rs file of the cache model when you fix the cause: in
 # crates/engine/tests/integration/cache_model for the analysis caches, and in
-# crates/api/src/mutation/cache_model for the mutation result cache. A
+# crates/mutation-runner/src/mutation/cache_model for the mutation result cache. A
 # permutation oracle failure prints the template, the project seed and the
 # permutation seed: add that pair as a fixed test in
 # crates/cli/tests/integration/permutation/oracle.rs when you fix the cause.
 # A Unicode span failure prints the shrunk input. Add it as a named test to
 # the unicode_span_oracle module that failed.
+# A reach selection differential failure prints the smallest generated
+# project that still differs. File an issue with it, and add the project to
+# REGRESSIONS in crates/mutation-runner/src/mutation/cache_model/reach_differential.rs
+# when you fix the rule.
 # The platform oracle in crates/cli/tests/integration/platform prints the
 # project seed and the line-ending form of a failing project.
 # A surface differential failure prints the project seed and each fact on
@@ -43,6 +47,14 @@ on:
         default: 100
       mutation_start:
         description: 'The first mutation result cache seed number (0: run number times MUTATION_SEED_STRIDE)'
+        type: number
+        default: 0
+      reach_seeds:
+        description: 'The number of reach selection differential seeds to run'
+        type: number
+        default: 100
+      reach_start:
+        description: 'The first reach selection differential seed number (0: (run number - 1) times REACH_SEED_STRIDE, plus 1)'
         type: number
         default: 0
       permutation_seeds:
@@ -90,6 +102,9 @@ env:
   # Each mutation result cache seed runs the real test runner about ten
   # times, so its range is smaller.
   MUTATION_SEED_STRIDE: 100
+  # Each reach selection differential seed runs the real Vitest runner three
+  # times, in about 4 s.
+  REACH_SEED_STRIDE: 100
   # Each permutation oracle seed runs the binary about 180 times (each
   # command and format, with and without the permutation).
   PERMUTATION_SEED_STRIDE: 60
@@ -123,6 +138,7 @@ jobs:
       - name: Set up Rust
         uses: ./.github/actions/setup-rust
         with:
+          save-if: 'false'
           cache-key: oracle-seeds
 
       - name: Build the cache model tests
@@ -187,12 +203,15 @@ jobs:
       - name: Set up Rust
         uses: ./.github/actions/setup-rust
         with:
+          save-if: 'false'
           cache-key: oracle-seeds-mutation
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '26'
 
+      # `ci.yml` pins Bun, so that a new Bun release cannot fail a pull request.
+      # This job takes the newest release, so that a break shows here first.
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: '1.x'
@@ -201,8 +220,13 @@ jobs:
       - name: Install mutation runner dependencies
         run: npm ci --prefix tools/mutation-runner --no-audit --no-fund --ignore-scripts
 
+      - name: Test the bun-test adapter with the newest Bun
+        env:
+          FALLOW_REQUIRE_BUN: '1'
+        run: node --test tools/mutation-runner/test/bun*.test.mjs
+
       - name: Build the mutation result cache model tests
-        run: cargo test --locked -p fallow-api --lib --no-run
+        run: cargo test --locked -p fallow-mutation-runner --lib --no-run
 
       - name: Run the wide seed range
         shell: bash
@@ -230,7 +254,7 @@ jobs:
           export FALLOW_MUTATION_CACHE_MODEL_SEED_START="$start"
           echo "Seed numbers $start to $(( start + count - 1 ))"
           status=0
-          cargo test --locked -p fallow-api --lib mutation::cache_model::sequences::seed_sweep_matches_cache_free_runs \
+          cargo test --locked -p fallow-mutation-runner --lib mutation::cache_model::sequences::seed_sweep_matches_cache_free_runs \
             -- --ignored --exact 2>&1 | tee seeds.log || status=$?
           {
             echo "## Mutation result cache model wide seed range"
@@ -251,6 +275,60 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
           exit "$status"
 
+      - name: Run the wide seed range of the reach selection differential
+        if: ${{ !cancelled() }}
+        shell: bash
+        env:
+          INPUT_SEEDS: ${{ inputs.reach_seeds }}
+          INPUT_START: ${{ inputs.reach_start }}
+          RUN_NUMBER: ${{ github.run_number }}
+          # A missing runner fails the run instead of a skip.
+          FALLOW_MUTATION_E2E_REQUIRED: '1'
+        run: |
+          set -euo pipefail
+          count="${INPUT_SEEDS:-$REACH_SEED_STRIDE}"
+          start="${INPUT_START:-0}"
+          case "$count:$start" in
+            *[!0-9:]* | :* | *:) echo "::error::seeds and start must be whole numbers"; exit 2 ;;
+          esac
+          if [ "$count" -lt 1 ]; then
+            echo "::error::seeds must be 1 or more"
+            exit 2
+          fi
+          if [ "$start" = 0 ]; then
+            start=$(( (RUN_NUMBER - 1) * REACH_SEED_STRIDE + 1 ))
+          fi
+          export FALLOW_MUTATION_REACH_MODEL_SEEDS="$count"
+          export FALLOW_MUTATION_REACH_MODEL_SEED_START="$start"
+          echo "Seed numbers $start to $(( start + count - 1 ))"
+          status=0
+          cargo test --locked -p fallow-mutation-runner --lib mutation::cache_model::reach_differential::reach_seed_sweep \
+            -- --ignored --exact 2>&1 | tee reach-seeds.log || status=$?
+          {
+            echo "## Reach selection differential wide seed range"
+            echo
+            echo "Seed numbers $start to $(( start + count - 1 )). Run again with \`FALLOW_MUTATION_REACH_MODEL_SEED_START=$start FALLOW_MUTATION_REACH_MODEL_SEEDS=$count\`."
+            echo
+            if [ "$status" = 0 ]; then
+              echo "Each run with reach selection gave the verdicts of the full run."
+            elif grep -q 'differs from the full run' reach-seeds.log; then
+              echo "A run with reach selection dropped a test file that it needs. File an issue with the smallest project below, and add it to \`REGRESSIONS\` when you fix the rule:"
+              echo
+              echo '```text'
+              sed -n '/seeds failed:/,$p' reach-seeds.log | head -400
+              echo '```'
+            elif grep -q 'seeds failed:' reach-seeds.log; then
+              echo "A generated project is broken: the generator or the oracle is wrong, not the rule. The failing seeds:"
+              echo
+              echo '```text'
+              sed -n '/seeds failed:/,$p' reach-seeds.log | head -400
+              echo '```'
+            else
+              echo "The run failed before it compared a project. Read the log of this step."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit "$status"
+
   permutation-seeds:
     name: Permutation oracle wide seed range
     runs-on: ubuntu-26.04
@@ -265,6 +343,7 @@ jobs:
       - name: Set up Rust
         uses: ./.github/actions/setup-rust
         with:
+          save-if: 'false'
           cache-key: oracle-seeds-permutation
 
       - name: Build the permutation oracle tests
@@ -329,15 +408,17 @@ jobs:
       - name: Set up Rust
         uses: ./.github/actions/setup-rust
         with:
+          save-if: 'false'
           cache-key: oracle-seeds-surface
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '26'
 
       # The test binary first, then the binaries that it runs.
       - name: Build the surface differential tests
         run: |
+          npm ci --prefix tools/type-aware-sidecar --no-audit --no-fund --ignore-scripts
           cargo test --locked -p fallow-mcp --test integration surface_differential --no-run
           cargo build --locked -p fallow-cli -p fallow-lsp
 
@@ -408,10 +489,11 @@ jobs:
       - name: Set up Rust
         uses: ./.github/actions/setup-rust
         with:
+          save-if: 'false'
           cache-key: oracle-seeds-unicode
 
       - name: Build the Unicode span tests
-        run: cargo test --locked -p fallow-lsp -p fallow-core -p fallow-extract -p fallow-cli --lib --no-run
+        run: cargo test --locked -p fallow-lsp -p fallow-core -p fallow-extract -p fallow-cli -p fallow-engine -p fallow-output --lib --no-run
 
       - name: Run the wide case range
         shell: bash
@@ -437,7 +519,7 @@ jobs:
           export PROPTEST_RNG_SEED="$seed"
           echo "Seed $seed, $cases cases for each test"
           status=0
-          cargo test --locked -p fallow-lsp -p fallow-core -p fallow-extract -p fallow-cli --lib unicode_span_oracle \
+          cargo test --locked -p fallow-lsp -p fallow-core -p fallow-extract -p fallow-cli -p fallow-engine -p fallow-output --lib unicode_span_oracle \
             2>&1 | tee seeds.log || status=$?
           {
             echo "## Unicode span wide case range"
@@ -472,6 +554,7 @@ jobs:
       - name: Set up Rust
         uses: ./.github/actions/setup-rust
         with:
+          save-if: 'false'
           cache-key: oracle-seeds-platform
 
       - name: Build the platform oracle tests

@@ -5,6 +5,12 @@
 //! without calling deprecated core entry points directly. Public modules should
 //! expose owned engine runners, typed result structs, or narrowly scoped aliases
 //! instead of broad core re-exports.
+//!
+//! User documentation for the analysis engine is on [fallow.tools](https://fallow.tools/docs/analysis/):
+//!
+//! - [Analysis overview](https://fallow.tools/docs/analysis/)
+//! - [Duplication analysis](https://fallow.tools/docs/analysis/duplication/)
+//! - [Similar code](https://fallow.tools/docs/analysis/similar-code/)
 
 #![warn(missing_docs)]
 #![cfg_attr(not(test), deny(clippy::disallowed_methods))]
@@ -17,106 +23,298 @@
     )
 )]
 
+#[macro_use(errln)]
+extern crate fallow_io;
+
+pub mod ci_env;
+pub mod companion_install;
+pub mod release_signature;
+pub mod saved_file;
+pub mod type_aware_setup;
+
+/// Protocol constants shared with the semantic client.
+pub mod type_aware_manifest;
+
+#[cfg(feature = "analysis")]
 use std::fmt;
-#[cfg(test)]
+#[cfg(all(test, feature = "analysis"))]
 use std::path::Path;
 
+/// Advisory test selection for a diff (`fallow project info --affected-tests`).
+#[cfg(feature = "analysis")]
+pub mod affected_tests;
+#[cfg(feature = "analysis")]
+mod api_entry_points;
+#[cfg(feature = "analysis")]
+pub mod audit;
+/// In-memory delta base snapshot helpers for `fallow audit`.
+#[cfg(feature = "analysis")]
+pub mod audit_delta;
+/// The private directory of this user that holds the audit base snapshots.
+#[cfg(feature = "analysis")]
+pub mod audit_snapshot_dir;
 /// Finding-count and finding-identity baselines for suppressing known issues
 /// across runs.
+#[cfg(feature = "analysis")]
 pub mod baseline;
+#[cfg(feature = "analysis")]
 pub mod baseline_growth;
+#[cfg(feature = "analysis")]
 pub mod baseline_location;
 /// Read-only inspection of the persisted extraction cache, for `fallow doctor`.
+#[cfg(feature = "analysis")]
 pub mod cache_status;
+#[cfg(feature = "analysis")]
 pub mod change_coupling;
+#[cfg(feature = "analysis")]
 pub mod change_scope;
+#[cfg(feature = "analysis")]
 pub mod changed_files;
+#[cfg(feature = "analysis")]
 pub mod churn;
-/// Continuous integration detection shared by the API runtime and the CLI.
-pub mod ci_env;
+#[cfg(feature = "analysis")]
+mod churn_shallow;
+#[cfg(feature = "analysis")]
 pub mod clock;
+#[cfg(feature = "analysis")]
 pub mod code_routes;
+#[cfg(feature = "analysis")]
 pub mod codeowners;
+#[cfg(feature = "analysis")]
 mod core_backend;
+#[cfg(feature = "analysis")]
+pub mod diff_risk;
+/// The files that a workflow path filter misses (`fallow project info --workflow-paths`).
+#[cfg(feature = "analysis")]
+pub mod workflow_paths;
+#[doc(hidden)]
+#[cfg(feature = "analysis")]
+pub use core_backend::{ListingScope, ProgressReporter, open_listing_scope, set_progress_factory};
+#[cfg(feature = "analysis")]
+mod clone_metadata;
+#[cfg(feature = "analysis")]
+pub mod critical_entries;
+#[cfg(feature = "analysis")]
 pub mod cross_reference;
-mod css;
+#[cfg(feature = "analysis")]
+mod custom_rules;
+#[cfg(feature = "analysis")]
 pub mod dead_code;
+#[cfg(feature = "analysis")]
+mod dead_code_export_hints;
+#[cfg(feature = "analysis")]
 pub mod diff_scope;
+#[cfg(feature = "analysis")]
 pub mod diff_source;
+#[cfg(feature = "analysis")]
 pub mod discover;
-pub mod duplicates;
+#[cfg(feature = "analysis")]
+pub mod duplication;
+#[cfg(feature = "analysis")]
 mod effective_severity;
+#[cfg(feature = "analysis")]
 pub mod entry_weight;
+#[cfg(feature = "analysis")]
 pub mod error_severity;
+#[cfg(feature = "analysis")]
 mod feature_flags;
+#[cfg(feature = "analysis")]
+pub mod fix_plan;
+#[cfg(feature = "analysis")]
 pub mod flag_age;
+#[cfg(feature = "analysis")]
 mod flag_registry;
+#[cfg(feature = "analysis")]
 pub mod flag_report;
+#[cfg(feature = "analysis")]
 pub mod flag_retirement;
+#[cfg(feature = "analysis")]
 pub mod flag_vendor;
+#[cfg(feature = "analysis")]
 pub mod flags;
+#[cfg(feature = "analysis")]
+mod graph_queries;
+#[cfg(feature = "analysis")]
+pub mod ignore_list_notes;
+#[cfg(feature = "analysis")]
+pub mod import_bindings;
+#[cfg(feature = "analysis")]
+mod installed_package;
+/// The installed files that a cached base result depends on.
+#[cfg(feature = "analysis")]
+pub mod installed_reads;
+#[cfg(feature = "analysis")]
 pub(crate) mod graph {
     pub use fallow_graph::graph::*;
 }
+#[cfg(feature = "analysis")]
+mod base_worktree_context;
+#[cfg(feature = "analysis")]
+mod base_worktree_links;
+#[cfg(feature = "analysis")]
 mod base_worktree_orphans;
+#[cfg(feature = "analysis")]
 mod base_worktree_registration;
 #[path = "git_env.rs"]
-mod git_env;
+mod git_process;
+mod git_snapshot;
+#[cfg(feature = "analysis")]
+mod resolved_audit_base;
+/// Git commands with repository hooks disabled, also available without analysis.
+pub mod git_env {
+    pub use super::git_process::git_command;
+}
+
+/// Git commands for the test fixtures of this crate and of the crates that
+/// use it.
+#[cfg(any(test, feature = "testing"))]
+#[cfg(feature = "analysis")]
+pub mod git_fixture;
+#[cfg(feature = "analysis")]
+mod git_identity;
+#[cfg(feature = "analysis")]
 pub mod guard;
+#[cfg(feature = "analysis")]
 pub mod health;
+#[cfg(feature = "coverage")]
+pub mod instrumented_inventory;
+#[cfg(feature = "analysis")]
 pub mod list_inventory;
+#[cfg(feature = "analysis")]
 pub mod module_graph;
 /// The static half of mutation testing: mutant selection, test mapping,
 /// pruning and ranking.
+#[cfg(feature = "mutation")]
+#[cfg(feature = "analysis")]
 pub mod mutation;
+#[cfg(feature = "analysis")]
 pub mod package_baselines;
+#[cfg(feature = "analysis")]
 pub mod plugins;
+#[cfg(feature = "analysis")]
+pub mod post_edit;
+#[cfg(feature = "analysis")]
+pub mod programmatic;
+#[cfg(feature = "analysis")]
 pub mod project_analysis;
+#[cfg(feature = "analysis")]
 pub mod project_config;
+/// Bounded reads of the project files that a change names.
+pub mod project_text;
+#[cfg(feature = "analysis")]
 mod public_api;
+#[cfg(feature = "analysis")]
 pub mod repo_refs;
+#[cfg(feature = "analysis")]
+mod repo_refs_fast;
+#[cfg(feature = "analysis")]
 pub mod requested_rule_off;
+#[cfg(feature = "analysis")]
+pub mod resolved_run;
+#[cfg(feature = "analysis")]
+mod result_scope;
+#[cfg(feature = "analysis")]
 mod results;
+#[cfg(feature = "analysis")]
+mod run_beside;
+#[cfg(feature = "analysis")]
+mod runner_entry;
+#[cfg(feature = "analysis")]
 pub mod search_visibility;
+#[cfg(feature = "analysis")]
 mod security;
+#[cfg(feature = "analysis")]
 pub mod session;
+#[cfg(feature = "analysis")]
+mod session_graph;
+#[cfg(feature = "analysis")]
 mod session_reuse;
+#[cfg(feature = "analysis")]
 pub mod shell_quote;
+#[cfg(feature = "analysis")]
 pub mod similar_code;
+#[cfg(feature = "analysis")]
 pub mod sink_substitution;
 pub mod source;
+#[cfg(feature = "analysis")]
+pub mod source_edits;
+#[cfg(feature = "coverage")]
+#[path = "health/coverage_v8/source_map_cache.rs"]
+pub mod source_map_cache;
+/// Stub executables for the tests of this crate and of the crates that use
+/// it.
+#[cfg(all(unix, any(test, feature = "testing")))]
+#[cfg(feature = "analysis")]
+pub mod stub_executable;
+#[cfg(feature = "analysis")]
 mod suppress;
+#[cfg(feature = "analysis")]
 pub mod test_paths;
+/// Static test-to-production reach computation for test intelligence uploads.
+#[cfg(feature = "analysis")]
+pub mod test_reach;
+#[cfg(feature = "analysis")]
+mod test_side_dependencies;
+#[cfg(feature = "analysis")]
+pub mod test_side_imports;
+#[cfg(feature = "analysis")]
 pub mod thread_pool;
+#[cfg(feature = "analysis")]
 pub mod trace;
+#[cfg(feature = "analysis")]
 pub mod trace_chain;
+#[cfg(feature = "analysis")]
 pub mod trace_error;
+#[cfg(feature = "analysis")]
 pub mod unprovable;
+#[cfg(any(feature = "analysis", feature = "coverage"))]
+mod url_path;
 /// Input validation shared by CLI-facing entry points: git refs, root paths,
 /// and control-character rejection.
+#[cfg(feature = "analysis")]
 pub mod validate;
+#[cfg(feature = "analysis")]
 pub mod vital_signs;
+#[cfg(feature = "analysis")]
 pub mod viz;
+#[cfg(feature = "analysis")]
 pub mod warm_parse;
+#[cfg(feature = "analysis")]
 pub mod workspace_scope;
+#[cfg(feature = "analysis")]
 pub mod write_guard;
 
 /// Result alias for typed engine operations.
+#[cfg(feature = "analysis")]
 pub type EngineResult<T> = Result<T, EngineError>;
 
 /// Error type exposed by the typed engine boundary.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg(feature = "analysis")]
 pub struct EngineError {
     message: String,
+    code: Option<&'static str>,
     cancelled: bool,
 }
 
+#[cfg(feature = "analysis")]
 impl EngineError {
     /// Create an engine error from a user-facing message.
     #[must_use]
     fn new(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
+            code: None,
+            cancelled: false,
+        }
+    }
+
+    /// Create an engine error carrying a stable machine-readable error code.
+    #[must_use]
+    pub(crate) fn with_code(code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            code: Some(code),
             cancelled: false,
         }
     }
@@ -129,8 +327,16 @@ impl EngineError {
     pub fn cancelled(stage: &str) -> Self {
         Self {
             message: format!("analysis was cancelled before {stage}"),
+            code: None,
             cancelled: true,
         }
+    }
+
+    /// Stable machine-readable error code when this failure has one
+    /// (for example `FALLOW_CODE_RULE_FAILED`).
+    #[must_use]
+    pub const fn code(&self) -> Option<&'static str> {
+        self.code
     }
 
     /// Whether this error reports a caller-requested cancellation rather than
@@ -147,19 +353,23 @@ impl EngineError {
     }
 }
 
+#[cfg(feature = "analysis")]
 impl fmt::Display for EngineError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.message)
     }
 }
 
+#[cfg(feature = "analysis")]
 impl std::error::Error for EngineError {}
 
+#[cfg(feature = "analysis")]
 fn engine_error(err: impl fmt::Display) -> EngineError {
     EngineError::new(err.to_string())
 }
 
 #[cfg(test)]
+#[cfg(feature = "analysis")]
 mod tests {
     use super::*;
     use crate::{
@@ -174,14 +384,6 @@ mod tests {
     use fallow_types::output_format::OutputFormat;
     use std::fs;
     use std::path::PathBuf;
-
-    #[test]
-    fn engine_error_displays_message() {
-        let err = EngineError::new("config failed");
-
-        assert_eq!(err.message(), "config failed");
-        assert_eq!(err.to_string(), "config failed");
-    }
 
     #[test]
     fn engine_resolves_parse_cache_size_policy() {
@@ -241,13 +443,14 @@ mod tests {
 
     #[test]
     fn engine_session_owns_dead_code_pipeline_sequence() {
-        let session_source = fs::read_to_string(
-            std::path::PathBuf::from(
-                std::env::var_os("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR"),
-            )
-            .join("src/session.rs"),
+        // The session splits its dead-code pipeline across these two files.
+        let src = std::path::PathBuf::from(
+            std::env::var_os("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR"),
         )
-        .expect("read engine session");
+        .join("src");
+        let session_source = ["session.rs", "session_graph.rs"]
+            .map(|file| fs::read_to_string(src.join(file)).expect("read engine session"))
+            .concat();
         assert!(
             !session_source.contains("analyze_with_owned_parse_result_from_discovery"),
             "engine session must not delegate dead-code orchestration to the old core monolith"
@@ -322,7 +525,9 @@ mod tests {
             .expect("test source file");
 
         let session = AnalysisSession::load_with_config(temp.path(), None, |config| {
-            config.production = true;
+            config.runtime = config
+                .runtime
+                .with(fallow_config::ResolvedConfigFlags::PRODUCTION);
         })
         .expect("session loads");
 
@@ -545,7 +750,7 @@ mod tests {
 
         let session = AnalysisSession::load(temp.path(), None).expect("session loads");
         let first = session
-            .analyze_project_with(&fallow_config::DuplicatesConfig::default(), true)
+            .analyze_project_with(&fallow_config::DuplicationConfig::default(), true)
             .expect("first analysis succeeds");
         assert!(first.dead_code.results.unused_exports.is_empty());
 
@@ -556,7 +761,7 @@ mod tests {
         .expect("updated source file");
 
         let second = session
-            .analyze_project_with(&fallow_config::DuplicatesConfig::default(), true)
+            .analyze_project_with(&fallow_config::DuplicationConfig::default(), true)
             .expect("second analysis succeeds");
         assert!(
             second
@@ -579,7 +784,7 @@ mod tests {
         std::fs::write(src.join("b.ts"), repeated).expect("source file");
 
         let session = AnalysisSession::load(temp.path(), None).expect("session loads");
-        let mut config = session.config().duplicates.clone();
+        let mut config = session.config().duplication.clone();
         config.min_tokens = 1;
         config.min_lines = 1;
 
@@ -611,6 +816,45 @@ mod tests {
                 .iter()
                 .all(|finding| !finding.file.path.ends_with("late.ts")),
             "session analysis must not rediscover files added after session load"
+        );
+    }
+
+    /// The editor session loads the config with `config_for_project`, so the
+    /// `production.ignore` globs must reach discovery there too (issue #4622).
+    #[test]
+    fn editor_session_applies_production_ignore() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = temp.path();
+        std::fs::create_dir_all(root.join("src")).expect("src dir");
+        std::fs::create_dir_all(root.join("scripts")).expect("scripts dir");
+        std::fs::write(root.join("src/index.ts"), "export const a = 1;\n").expect("index");
+        std::fs::write(root.join("scripts/seed.ts"), "export const s = 1;\n").expect("seed");
+        std::fs::write(
+            root.join(".fallowrc.json"),
+            r#"{ "production": { "deadCode": true, "ignore": ["scripts/**"] } }"#,
+        )
+        .expect("config");
+
+        let session = AnalysisSession::load_with_config_options(
+            root,
+            None,
+            fallow_config::ConfigLoadOptions::default(),
+            |_| {},
+        )
+        .expect("session");
+        let files: Vec<String> = session
+            .files()
+            .iter()
+            .map(|file| file.path.to_string_lossy().replace('\\', "/"))
+            .collect();
+
+        assert!(
+            files.iter().any(|file| file.ends_with("/src/index.ts")),
+            "{files:?}"
+        );
+        assert!(
+            !files.iter().any(|file| file.ends_with("/scripts/seed.ts")),
+            "production.ignore drops scripts/ in the editor session: {files:?}"
         );
     }
 
@@ -669,6 +913,37 @@ mod tests {
     }
 
     #[test]
+    fn analysis_session_keeps_the_graph_without_trace_work() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let src = temp.path().join("src");
+        std::fs::create_dir(&src).expect("src dir");
+        std::fs::write(
+            temp.path().join("package.json"),
+            r#"{"name": "graph-only", "main": "src/index.ts"}"#,
+        )
+        .expect("package.json");
+        std::fs::write(src.join("index.ts"), "export { a } from './mod';\n").expect("index");
+        std::fs::write(src.join("mod.ts"), "export const a = 1;\n").expect("mod");
+
+        let session = AnalysisSession::load(temp.path(), None).expect("session loads");
+        let artifacts = session
+            .analyze_dead_code_keeping_graph()
+            .expect("analysis succeeds");
+
+        let graph = artifacts.graph.as_ref().expect("the graph is kept");
+        assert!(
+            artifacts.timings.is_none(),
+            "the graph-only run collects no pipeline timings"
+        );
+        let re_exports = crate::module_graph::named_re_exports(graph);
+        assert_eq!(re_exports.len(), 1, "{re_exports:?}");
+        assert_eq!(re_exports[0].exported_name, "a");
+        assert_eq!(re_exports[0].imported_name, "a");
+        assert!(re_exports[0].path.ends_with("src/index.ts"));
+        assert!(re_exports[0].source_path.ends_with("src/mod.ts"));
+    }
+
+    #[test]
     fn analysis_session_returns_project_artifacts_with_reuse_metadata() {
         let temp = tempfile::tempdir().expect("tempdir");
         let src = temp.path().join("src");
@@ -681,12 +956,13 @@ mod tests {
         changed_files.insert(source.clone());
         let artifacts = session
             .analyze_project_with_artifacts(
-                &session.config().duplicates,
+                &session.config().duplication,
                 ProjectAnalysisArtifactOptions {
                     retain_complexity_artifacts: true,
                     retain_graph: true,
                     changed_files: Some(changed_files),
                     collect_source_fingerprints: true,
+                    source_hashes: crate::project_analysis::SourceHashes::WithGraph,
                 },
             )
             .expect("project analysis succeeds");
@@ -708,7 +984,7 @@ mod tests {
 
         let lightweight = session
             .analyze_project_with_artifacts(
-                &session.config().duplicates,
+                &session.config().duplication,
                 ProjectAnalysisArtifactOptions::default(),
             )
             .expect("project analysis succeeds");
@@ -734,7 +1010,7 @@ mod tests {
         std::fs::write(src.join("b.ts"), repeated).expect("source file");
 
         let session = AnalysisSession::load(temp.path(), None).expect("session loads");
-        let mut config = session.config().duplicates.clone();
+        let mut config = session.config().duplication.clone();
         config.min_tokens = 1;
         config.min_lines = 1;
 
@@ -784,11 +1060,11 @@ mod tests {
         std::fs::write(generated.join("generated.ts"), repeated).expect("generated file");
 
         let session = AnalysisSession::load(temp.path(), None).expect("session loads");
-        let mut config = session.config().duplicates.clone();
+        let mut config = session.config().duplication.clone();
         config.min_tokens = 1;
         config.min_lines = 1;
 
-        let analysis = session.find_duplicates_with_defaults(&config, None);
+        let analysis = session.find_duplication_with_defaults(&config, None);
 
         assert!(!analysis.report.clone_groups.is_empty());
         assert!(analysis.default_ignore_skips.total > 0);
@@ -1126,4 +1402,61 @@ mod tests {
             "trace should include the consumer named import"
         );
     }
+
+    #[test]
+    fn trace_export_credits_entry_type_reexport_through_star_barrel() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = temp.path();
+        std::fs::create_dir_all(root.join("src/kit")).expect("src/kit dir");
+        std::fs::write(
+            root.join(".fallowrc.json"),
+            r#"{ "entry": ["src/index.ts"] }"#,
+        )
+        .expect("fallowrc");
+        std::fs::write(
+            root.join("src/index.ts"),
+            "export type { ViaStar } from './kit';\n",
+        )
+        .expect("src/index.ts");
+        std::fs::write(root.join("src/kit/index.ts"), "export * from './types';\n")
+            .expect("src/kit/index.ts");
+        std::fs::write(
+            root.join("src/kit/types.ts"),
+            "export type ViaStar = { a: string };\n",
+        )
+        .expect("src/kit/types.ts");
+
+        let config = config_for_project(root, None).expect("config").config;
+        let session = AnalysisSession::from_resolved_config(config).expect("session");
+        let artifacts = session
+            .analyze_dead_code_with_artifacts(false, true)
+            .expect("analysis succeeds");
+        let graph = artifacts.graph.as_ref().expect("graph is retained");
+        let trace =
+            crate::trace::trace_export(graph, session.root(), "src/kit/types.ts", "ViaStar")
+                .expect("trace exists");
+
+        assert!(
+            trace.is_used,
+            "entry type re-export through a star barrel must mark declaration as used, got {trace:?}"
+        );
+        assert_eq!(trace.direct_references.len(), 1);
+        assert_eq!(trace.direct_references[0].kind, "re-export");
+        assert_eq!(
+            trace.reason,
+            "Used by 1 file(s), re-exported through 2 barrel(s)"
+        );
+        let star_hop = trace
+            .re_export_chains
+            .iter()
+            .find(|hop| hop.barrel_file.to_string_lossy().replace('\\', "/") == "src/kit/index.ts")
+            .expect("star barrel hop must appear in re_export_chains");
+        assert_eq!(
+            star_hop.reference_count, 1,
+            "star barrel hop must reflect the entry re-export reference"
+        );
+    }
 }
+
+#[cfg(feature = "analysis")]
+mod shared_state;

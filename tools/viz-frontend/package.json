@@ -1,0 +1,27 @@
+{
+  "name": "fallow-viz-frontend",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "rolldown -c rolldown.config.mjs && node build-css.mjs && cp src/shell.html ../../crates/viz/assets/shell.html",
+    "lint": "tsc --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "d3-force": "^3.0.1",
+    "d3-selection": "^3.0.1",
+    "d3-transition": "^3.0.2",
+    "d3-zoom": "^3.0.1",
+    "graphology": "^0.26.0",
+    "graphology-communities-louvain": "^2.0.2"
+  },
+  "devDependencies": {
+    "@types/d3-force": "^3.0.10",
+    "@types/d3-selection": "^3.0.14",
+    "@types/d3-transition": "^3.0.9",
+    "@types/d3-zoom": "^3.0.9",
+    "rolldown": "1.5.1",
+    "typescript": "^7.1.2",
+    "vitest": "^5.1.2"
+  }
+}

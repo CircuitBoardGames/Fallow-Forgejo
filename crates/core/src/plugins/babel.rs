@@ -4,21 +4,20 @@
 //! Parses babel config to extract presets, plugins, and imports as referenced dependencies.
 //! Supports Babel short name resolution for presets/plugins and JSON config files.
 
-use super::config_parser;
 use super::{Plugin, PluginResult};
 
 const ENABLERS: &[&str] = &["@babel/core"];
 
 const CONFIG_PATTERNS: &[&str] = &[
-    "babel.config.{js,cjs,mjs,ts,cts}",
+    "babel.config.{json,js,cjs,mjs,ts,cts,mts}",
     ".babelrc",
-    ".babelrc.{js,cjs,mjs,json}",
+    ".babelrc.{json,js,cjs,mjs,cts}",
 ];
 
 const ALWAYS_USED: &[&str] = &[
-    "babel.config.{js,cjs,mjs,ts,cts}",
+    "babel.config.{json,js,cjs,mjs,ts,cts,mts}",
     ".babelrc",
-    ".babelrc.{js,cjs,mjs,json}",
+    ".babelrc.{json,js,cjs,mjs,cts}",
 ];
 
 const TOOLING_DEPENDENCIES: &[&str] = &["@babel/core", "@babel/cli", "@babel/runtime"];
@@ -30,156 +29,36 @@ define_plugin! {
     always_used: ALWAYS_USED,
     tooling_dependencies: TOOLING_DEPENDENCIES,
     package_json_config_key: "babel",
-    resolve_config(config_path, source, _root) {
-        let mut result = PluginResult::default();
+    resolve_config(ast, _root) {
+        ast.query(|ast| {
+            let mut result = PluginResult::default();
 
-        let is_json = config_path.extension().is_some_and(|ext| ext == "json")
-            || config_path
-                .file_name()
-                .is_some_and(|name| name == ".babelrc");
-        let (parse_source, parse_path_buf) = if is_json {
-            (config_parser::wrap_json_as_expression(source), config_path.with_extension("js"))
-        } else {
-            (source.to_string(), config_path.to_path_buf())
-        };
-        let parse_path: &std::path::Path = &parse_path_buf;
+            let imports = ast.imports();
+            for imp in &imports {
+                let dep = crate::resolve::extract_package_name(imp);
+                result.referenced_dependencies.push(dep);
+            }
 
-        let imports = config_parser::extract_imports(&parse_source, parse_path);
-        for imp in &imports {
-            let dep = crate::resolve::extract_package_name(imp);
-            result.referenced_dependencies.push(dep);
-        }
-
-        let presets =
-            config_parser::extract_config_shallow_strings(&parse_source, parse_path, "presets");
-        for preset in &presets {
             result
                 .referenced_dependencies
-                .push(resolve_babel_preset_name(preset));
-        }
+                .extend(ast.babel_options_packages());
 
-        let plugins =
-            config_parser::extract_config_shallow_strings(&parse_source, parse_path, "plugins");
-        for plugin in &plugins {
+            if let Some(extends) = ast.string(&["extends"]) {
+                let dep = crate::resolve::extract_package_name(&extends);
+                result.referenced_dependencies.push(dep);
+            }
+
             result
-                .referenced_dependencies
-                .push(resolve_babel_plugin_name(plugin));
-        }
-
-        if let Some(extends) =
-            config_parser::extract_config_string(&parse_source, parse_path, &["extends"])
-        {
-            let dep = crate::resolve::extract_package_name(&extends);
-            result.referenced_dependencies.push(dep);
-        }
-
-        result
+        })
+        .unwrap_or_default()
     }
 }
 
-/// Resolve Babel preset short name to full package name.
-///
-/// - `"env"` → `"babel-preset-env"` (third-party short name)
-/// - `"@babel/env"` → `"@babel/preset-env"`
-/// - `"@babel/preset-env"` → `"@babel/preset-env"` (already full)
-/// - `"babel-preset-foo"` → `"babel-preset-foo"` (already full)
-/// - `"module:my-preset"` → `"my-preset"` (module: prefix)
-fn resolve_babel_preset_name(name: &str) -> String {
-    let name = name.strip_prefix("module:").unwrap_or(name);
-
-    if name.starts_with("babel-preset-") || name.contains("/preset-") {
-        name.to_string()
-    } else if let Some(rest) = name.strip_prefix("@babel/") {
-        if rest.starts_with("preset-") {
-            format!("@babel/{rest}")
-        } else {
-            format!("@babel/preset-{rest}")
-        }
-    } else if name.starts_with('@') {
-        name.to_string()
-    } else {
-        format!("babel-preset-{name}")
-    }
-}
-
-/// Resolve Babel plugin short name to full package name.
-///
-/// - `"transform-runtime"` → `"babel-plugin-transform-runtime"` (third-party short name)
-/// - `"@babel/transform-runtime"` → `"@babel/plugin-transform-runtime"`
-/// - `"@babel/plugin-transform-runtime"` → `"@babel/plugin-transform-runtime"` (already full)
-/// - `"babel-plugin-foo"` → `"babel-plugin-foo"` (already full)
-/// - `"module:my-plugin"` → `"my-plugin"` (module: prefix)
-pub(super) fn resolve_babel_plugin_name(name: &str) -> String {
-    let name = name.strip_prefix("module:").unwrap_or(name);
-
-    if name.starts_with("babel-plugin-") || name.contains("/plugin-") {
-        name.to_string()
-    } else if let Some(rest) = name.strip_prefix("@babel/") {
-        if rest.starts_with("plugin-") {
-            format!("@babel/{rest}")
-        } else {
-            format!("@babel/plugin-{rest}")
-        }
-    } else if name.starts_with('@') {
-        name.to_string()
-    } else {
-        format!("babel-plugin-{name}")
-    }
-}
+pub(super) use fallow_extract::{resolve_babel_plugin_name, resolve_babel_preset_name};
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn preset_short_name() {
-        assert_eq!(resolve_babel_preset_name("env"), "babel-preset-env");
-    }
-
-    #[test]
-    fn preset_babel_scoped_short() {
-        assert_eq!(resolve_babel_preset_name("@babel/env"), "@babel/preset-env");
-    }
-
-    #[test]
-    fn preset_already_full() {
-        assert_eq!(
-            resolve_babel_preset_name("@babel/preset-env"),
-            "@babel/preset-env"
-        );
-    }
-
-    #[test]
-    fn preset_module_prefix() {
-        assert_eq!(
-            resolve_babel_preset_name("module:my-preset"),
-            "babel-preset-my-preset"
-        );
-    }
-
-    #[test]
-    fn plugin_short_name() {
-        assert_eq!(
-            resolve_babel_plugin_name("transform-runtime"),
-            "babel-plugin-transform-runtime"
-        );
-    }
-
-    #[test]
-    fn plugin_babel_scoped_short() {
-        assert_eq!(
-            resolve_babel_plugin_name("@babel/transform-runtime"),
-            "@babel/plugin-transform-runtime"
-        );
-    }
-
-    #[test]
-    fn plugin_already_full() {
-        assert_eq!(
-            resolve_babel_plugin_name("@babel/plugin-transform-runtime"),
-            "@babel/plugin-transform-runtime"
-        );
-    }
 
     #[test]
     fn resolve_config_presets_and_plugins() {
@@ -190,7 +69,7 @@ mod tests {
             };
         "#;
         let plugin = BabelPlugin;
-        let result = plugin.resolve_config(
+        let result = plugin.resolve_fixture(
             std::path::Path::new("babel.config.js"),
             source,
             std::path::Path::new("/project"),
@@ -206,7 +85,7 @@ mod tests {
     fn resolve_config_json_babelrc() {
         let source = r#"{"presets": ["@babel/env"], "plugins": ["@babel/transform-runtime"]}"#;
         let plugin = BabelPlugin;
-        let result = plugin.resolve_config(
+        let result = plugin.resolve_fixture(
             std::path::Path::new(".babelrc"),
             source,
             std::path::Path::new("/project"),
@@ -221,11 +100,181 @@ mod tests {
     fn resolve_config_extends() {
         let source = r#"module.exports = { extends: "./base.config.js" };"#;
         let plugin = BabelPlugin;
-        let result = plugin.resolve_config(
+        let result = plugin.resolve_fixture(
             std::path::Path::new("babel.config.js"),
             source,
             std::path::Path::new("/project"),
         );
         assert!(!result.referenced_dependencies.is_empty());
+    }
+
+    fn packages(source: &str) -> Vec<String> {
+        let mut packages = BabelPlugin
+            .resolve_fixture(
+                std::path::Path::new("babel.config.js"),
+                source,
+                std::path::Path::new("/project"),
+            )
+            .referenced_dependencies;
+        packages.sort_unstable();
+        packages.dedup();
+        packages
+    }
+
+    #[test]
+    fn reads_entries_from_constants_and_functions() {
+        let source = r#"
+            const defines = require("./defines.cjs");
+            const shared = ["macros", "dev-expression"];
+            function replacement(env) {
+                return ["transform-replace-expressions", { replace: defines[env] }];
+            }
+            const makePresets = () => [["@babel/typescript", {}], reactPreset()];
+            function reactPreset() {
+                const preset = ["@babel/react", { runtime: "automatic" }];
+                return preset;
+            }
+            module.exports = {
+                env: {
+                    test: { presets: makePresets(), plugins: [...shared, replacement("test")] },
+                },
+            };
+        "#;
+        assert_eq!(
+            packages(source),
+            [
+                "@babel/preset-react",
+                "@babel/preset-typescript",
+                "babel-plugin-dev-expression",
+                "babel-plugin-macros",
+                "babel-plugin-transform-replace-expressions",
+            ]
+        );
+    }
+
+    #[test]
+    fn reads_entries_that_conditions_add() {
+        let source = r#"
+            function makePlugins(env) {
+                if (env === "test") {
+                    return ["from-test"];
+                }
+                const plugins = ["from-other"];
+                if (env === "production") {
+                    plugins.push("from-push");
+                }
+                return plugins;
+            }
+            module.exports = function (api) {
+                const presets = ["base"];
+                if (api.env("test")) {
+                    presets.push("added");
+                }
+                return {
+                    presets,
+                    plugins: [
+                        ...makePlugins(api.env()),
+                        ...(process.env.CI && ["ci"]),
+                        ...["filtered", process.env.X && "optional"].filter(Boolean),
+                    ],
+                };
+            };
+        "#;
+        assert_eq!(
+            packages(source),
+            [
+                "babel-plugin-ci",
+                "babel-plugin-filtered",
+                "babel-plugin-from-other",
+                "babel-plugin-from-push",
+                "babel-plugin-from-test",
+                "babel-plugin-optional",
+                "babel-preset-added",
+                "babel-preset-base",
+            ]
+        );
+    }
+
+    #[test]
+    fn each_return_of_a_function_gives_its_own_entry() {
+        let source = r#"
+            function pick(env) {
+                if (env) return pair();
+                return ["second", {}];
+            }
+            function pair() { return ["first", {}]; }
+            function nested() {
+                const picked = pick(process.env.X);
+                if (process.env.Y) return picked;
+                return ["third", {}];
+            }
+            function name() {
+                switch (process.env.X) {
+                    case "a": return "name-a";
+                    default: return "name-b";
+                }
+                return "after-switch";
+            }
+            function last() {
+                try { return ["replaced"]; } finally { return ["final"]; }
+            }
+            const tuple = [{}];
+            tuple.unshift("named");
+            module.exports = {
+                plugins: [nested(), name(), tuple, ...last()],
+            };
+        "#;
+        assert_eq!(
+            packages(source),
+            [
+                "babel-plugin-final",
+                "babel-plugin-first",
+                "babel-plugin-name-a",
+                "babel-plugin-name-b",
+                "babel-plugin-named",
+                "babel-plugin-second",
+                "babel-plugin-third",
+            ]
+        );
+    }
+
+    #[test]
+    fn an_unused_list_leaves_the_budget_for_the_config() {
+        let source = r#"
+            const list = [["used", { a: 1, b: 2, c: 3 }]];
+            const unused = [...list, ...list, ...list, ...list, ...list, ...list, ...list];
+            module.exports = { plugins: list };
+        "#;
+        assert_eq!(packages(source), ["babel-plugin-used"]);
+    }
+
+    #[test]
+    fn a_list_that_the_config_does_not_use_gives_no_entries() {
+        let source = r#"
+            const unusedList = ["unused-constant"];
+            function unusedFunction() { return ["unused-function"]; }
+            let replaced = () => ["replaced"];
+            replaced = () => [];
+            const loop = [...loop, ...again()];
+            function again() { return again(); }
+            function early(env) {
+                const list = ["branch"];
+                if (env) { return list; } else { throw new Error(env); }
+                list.push("after-end");
+                return ["after-return"];
+            }
+            const removed = ["kept"];
+            removed.push("removed");
+            const getRemoved = () => removed;
+            const alias = getRemoved();
+            alias.pop();
+            module.exports = {
+                plugins: ["used", ...replaced(), ...loop, ...again(), ...early(1), ...removed, unknown()],
+            };
+        "#;
+        assert_eq!(
+            packages(source),
+            ["babel-plugin-branch", "babel-plugin-used"]
+        );
     }
 }

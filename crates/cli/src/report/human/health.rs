@@ -1,14 +1,23 @@
+use super::HumanFlags;
 use crate::report::sink::outln;
 use std::borrow::Cow;
 use std::fmt::Write as _;
 use std::path::Path;
 use std::time::Duration;
 
-use colored::Colorize;
+use crate::report::colorize::Colorize;
 
+use super::health_crap_notes::{
+    STATIC_CRAP_ESTIMATE_EXPLAIN, STATIC_CRAP_ESTIMATE_NOTE, breach_marker, crap_coverage_note,
+    file_scores_crap_note, finding_crap_line,
+};
 use super::health_hotspots::{render_change_coupling, render_hotspots};
+use super::health_large_functions::render_large_functions;
+use super::health_mocked_seams::{push_coverage_gaps_header, push_mocked_seams};
 use super::health_runtime::render_runtime_coverage;
+use super::health_status::{functions_above_after_baseline, print_health_final_status};
 use super::health_targets::render_refactoring_targets;
+use super::health_type_coupling::render_type_coupling;
 use super::{
     MAX_FLAT_ITEMS, format_path, plural, print_explain_tip_if_tty, push_docs_footer,
     split_dir_filename, thousands,
@@ -25,17 +34,8 @@ pub(in crate::report) struct PrintHealthHumanInput<'a> {
     pub(in crate::report) report: &'a fallow_output::HealthReport,
     pub(in crate::report) root: &'a Path,
     pub(in crate::report) elapsed: Duration,
-    pub(in crate::report) quiet: bool,
-    pub(in crate::report) show_explain_tip: bool,
-    pub(in crate::report) explain: bool,
-    pub(in crate::report) skip_score_and_trend: bool,
-    /// Whether `--css` was requested. Drives the empty-CSS explanatory note when
-    /// no stylesheet was import-reachable; defaults `false` for non-css callers.
-    pub(in crate::report) css_requested: bool,
+    pub(in crate::report) flags: HumanFlags,
     pub(in crate::report) type_aware: Option<&'a fallow_types::envelope::TypeAwareMeta>,
-    /// Whether a gate of this run fails it. Picks the mark of the final
-    /// status line.
-    pub(in crate::report) run_fails: bool,
     /// The files that did not parse cleanly. The report names them in the body
     /// next to the score, because their functions and imports can be missing
     /// from it.
@@ -46,48 +46,33 @@ pub(in crate::report) fn print_health_human(input: &PrintHealthHumanInput<'_>) {
     let report = input.report;
     let root = input.root;
     let elapsed = input.elapsed;
-    let quiet = input.quiet;
-    let show_explain_tip = input.show_explain_tip;
-    let explain = input.explain;
-    let skip_score_and_trend = input.skip_score_and_trend;
-    let css_requested = input.css_requested;
+    let quiet = input.flags.contains(HumanFlags::QUIET);
+    let show_explain_tip = input.flags.contains(HumanFlags::SHOW_EXPLAIN_TIP);
+    let explain = input.flags.contains(HumanFlags::EXPLAIN);
+    let skip_score_and_trend = input.flags.contains(HumanFlags::SKIP_SCORE_AND_TREND);
+    let css_requested = input.flags.contains(HumanFlags::CSS_REQUESTED);
     let type_coupling = input
         .type_aware
         .and_then(|meta| meta.type_coupling.as_ref());
     if !quiet {
-        eprintln!();
+        errln!();
     }
 
     let has_score = report.health_score.is_some();
     let parse_note = parse_degraded_note_lines(input.parse_degraded);
-    if report.findings.is_empty()
-        && report.file_scores.is_empty()
-        && report.coverage_gaps.is_none()
-        && report.hotspots.is_empty()
-        && report.targets.is_empty()
-        && report.runtime_coverage.is_none()
-        && report.coverage_intelligence.is_none()
-        && report.threshold_overrides.is_empty()
-        && report.css_analytics.is_none()
+    if super::health_status::has_nothing_to_render(report)
         && !css_requested
         && type_coupling.is_none()
         && !has_score
     {
         for line in parse_note {
-            outln!("{line}");
+            outln!("{}", super::report_line(&line));
         }
         print_health_empty_state(report, elapsed, quiet);
         return;
     }
 
-    let has_findings = !report.findings.is_empty()
-        || report.coverage_gaps.as_ref().is_some_and(|gaps| {
-            gaps.summary.untested_files > 0 || gaps.summary.untested_exports > 0
-        })
-        || report
-            .runtime_coverage
-            .as_ref()
-            .is_some_and(|coverage| !coverage.findings.is_empty());
+    let has_findings = super::health_status::has_findings(report);
     print_explain_tip_if_tty(show_explain_tip && has_findings, quiet);
 
     let mut lines = build_health_human_lines_with_explain(
@@ -100,16 +85,18 @@ pub(in crate::report) fn print_health_human(input: &PrintHealthHumanInput<'_>) {
     );
     insert_parse_degraded_note(&mut lines, parse_note, has_score && !skip_score_and_trend);
     for line in lines {
-        outln!("{line}");
+        outln!("{}", super::report_line(&line));
     }
 
     if !quiet {
-        if type_coupling.is_some()
-            && report.findings.is_empty()
-            && report.coverage_gaps.is_none()
-            && report.runtime_coverage.is_none()
-        {
-            eprintln!(
+        let run_fails = input.flags.contains(HumanFlags::RUN_FAILS);
+        if super::health_status::is_clean_type_coupling_only(
+            report,
+            type_coupling.is_some(),
+            has_findings,
+            run_fails,
+        ) {
+            errln!(
                 "{}",
                 format!(
                     "\u{2713} Type coupling analyzed ({:.2}s)",
@@ -119,7 +106,7 @@ pub(in crate::report) fn print_health_human(input: &PrintHealthHumanInput<'_>) {
                 .bold()
             );
         } else {
-            print_health_final_status(report, elapsed, has_findings, input.run_fails);
+            print_health_final_status(report, elapsed, has_findings, run_fails);
         }
     }
 }
@@ -129,7 +116,7 @@ fn print_health_empty_state(report: &fallow_output::HealthReport, elapsed: Durat
         return;
     }
 
-    eprintln!(
+    errln!(
         "{}",
         format!(
             "\u{2713} No functions exceed complexity thresholds ({:.2}s)",
@@ -138,7 +125,7 @@ fn print_health_empty_state(report: &fallow_output::HealthReport, elapsed: Durat
         .green()
         .bold()
     );
-    eprintln!(
+    errln!(
         "{}",
         format!(
             "  {} functions analyzed (max cyclomatic: {}, max cognitive: {}, max CRAP: {:.1})",
@@ -149,55 +136,6 @@ fn print_health_empty_state(report: &fallow_output::HealthReport, elapsed: Durat
         )
         .dimmed()
     );
-}
-
-/// The final status line of a health run. A run with no finding and no
-/// failing gate shows the success mark. Otherwise the mark follows the gate
-/// result, see [`super::findings_status_line`].
-fn print_health_final_status(
-    report: &fallow_output::HealthReport,
-    elapsed: Duration,
-    has_findings: bool,
-    run_fails: bool,
-) {
-    let s = &report.summary;
-    let mut parts = Vec::new();
-    parts.push(format!("{} above threshold", s.functions_above_threshold));
-    parts.push(format!("{} analyzed", s.functions_analyzed));
-    if let Some(avg) = s.average_maintainability {
-        let label = if avg >= 85.0 {
-            "good"
-        } else if avg >= 65.0 {
-            "moderate"
-        } else {
-            "low"
-        };
-        parts.push(format!("maintainability {avg:.1} ({label})"));
-    }
-    if let Some(unhit) = report
-        .runtime_coverage
-        .as_ref()
-        .and_then(|production| production.summary.functions_unhit)
-    {
-        parts.push(format!("{unhit} unhit in production"));
-    }
-    let text = format!(
-        "{} ({:.2}s)",
-        parts.join(" \u{00b7} "),
-        elapsed.as_secs_f64()
-    );
-    if has_findings || run_fails {
-        eprintln!("{}", super::findings_status_line(&text, run_fails));
-    } else {
-        eprintln!("{}", format!("\u{2713} {text}").green().bold());
-    }
-    if s.average_maintainability.is_some_and(|mi| mi < 85.0) {
-        eprintln!(
-            "{}",
-            "  Maintainability scale: good \u{2265}85, moderate \u{2265}65, low <65 (0\u{2013}100)"
-                .dimmed()
-        );
-    }
 }
 
 /// The body note for files that did not parse cleanly, empty when every file
@@ -217,7 +155,7 @@ fn parse_degraded_note_lines(files: &[fallow_output::GateFile]) -> Vec<String> {
     lines.extend(files.iter().map(|file| {
         format!(
             "    {}: {}",
-            file.path,
+            fallow_output::display_text(&file.path),
             crate::gates::parse_error_reason(file).dimmed()
         )
     }));
@@ -244,7 +182,6 @@ fn insert_parse_degraded_note(lines: &mut Vec<String>, note: Vec<String>, after_
 }
 
 /// Build human-readable output lines for health (complexity) findings.
-///
 #[cfg(test)]
 fn build_health_human_lines(report: &fallow_output::HealthReport, root: &Path) -> Vec<String> {
     build_health_human_lines_with_explain(report, root, false, false, false, None)
@@ -271,81 +208,20 @@ fn build_health_human_lines_with_explain(
     render_render_fan_in(&mut lines, report);
     render_large_functions(&mut lines, report, root);
     render_findings(&mut lines, report, root);
-    render_threshold_overrides(&mut lines, report, root);
+    super::health_crap_notes::render_crap_unmatched(&mut lines, report, root);
+    super::health_threshold_overrides::render_threshold_overrides(&mut lines, report, root);
+    super::health_threshold_overrides::render_inline_threshold_overrides(&mut lines, report, root);
     render_coverage_gaps(&mut lines, report, root);
     render_file_scores(&mut lines, report, root);
     render_hotspots(&mut lines, report, root);
     render_change_coupling(&mut lines, report, root);
+    super::health_shallow::render_shallow_directories(&mut lines, report);
     render_refactoring_targets(&mut lines, report, root);
     render_css_analytics(&mut lines, report, css_requested);
     if explain {
         inject_explain_blocks(lines)
     } else {
         lines
-    }
-}
-
-fn render_type_coupling(
-    lines: &mut Vec<String>,
-    type_aware: Option<&fallow_types::envelope::TypeAwareMeta>,
-) {
-    let Some(coupling) = type_aware.and_then(|meta| meta.type_coupling.as_ref()) else {
-        return;
-    };
-    lines.push(String::new());
-    lines.push("Type coupling".bold().to_string());
-    lines.push(format!(
-        "  {}",
-        crate::report::human_status_line(
-            crate::report::semantic_status(coupling.status),
-            format_args!("Proof: {} ({:?})", coupling.assertion, coupling.status)
-        )
-    ));
-    if let Some(summary) = &coupling.summary {
-        lines.push(format!(
-            "  Scope: {}, {}, {} of {} files coupled ({:.1}%), {} edges",
-            summary.scope,
-            summary.direction,
-            summary.distinct_coupled_files,
-            summary.project_size,
-            summary.coupled_file_pct,
-            summary.edge_count
-        ));
-        lines.push(format!(
-            "  Connections: p50 {:.1}, p90 {:.1}; public API depends on: p95 {:.1}, public types used by: p95 {:.1}",
-            summary.p50_distinct_connections,
-            summary.p90_distinct_connections,
-            summary.p95_public_api_depends_on,
-            summary.p95_public_types_used_by
-        ));
-        lines.push(format!(
-            "  High coupling: {:.1}%, top concentration: {:.1}%, type cycles: {}",
-            summary.high_coupling_pct,
-            summary.concentration * 100.0,
-            summary.cycle_count
-        ));
-    }
-    for file in coupling.top_contributors.iter().take(10) {
-        lines.push(format!(
-            "    {}: depends on {}, used by {}",
-            file.path.display(),
-            file.public_api_depends_on,
-            file.public_types_used_by
-        ));
-    }
-    for cycle in coupling.cycles.iter().take(5) {
-        lines.push(format!(
-            "    Cycle: {}",
-            cycle
-                .files
-                .iter()
-                .map(|path| path.display().to_string())
-                .collect::<Vec<_>>()
-                .join(" -> ")
-        ));
-    }
-    for action in &coupling.actions {
-        lines.push(format!("  Next: {action}"));
     }
 }
 
@@ -379,6 +255,7 @@ fn render_css_analytics(
     lines.push("CSS health".bold().to_string());
     render_styling_health(lines, report);
     render_css_analytics_summary(lines, &css.summary);
+    super::health_custom_properties::render(lines, css);
     render_css_preprocessor_caveat(lines, &css.summary);
     render_css_keyframe_candidates(lines, css);
     render_css_unused_at_rules(lines, css);
@@ -499,21 +376,6 @@ fn render_css_analytics_summary(
             .dimmed()
             .to_string(),
         );
-    }
-    // Cleanup candidates. Custom properties stay a count in BOTH directions
-    // (high-cardinality and often JS/cross-app consumed, so locating them would
-    // be net-noise); the lower-cardinality @keyframes are located.
-    if summary.custom_properties_defined > 0 || summary.custom_properties_undefined > 0 {
-        let undefined = if summary.custom_properties_undefined > 0 {
-            format!(", {} undefined", summary.custom_properties_undefined)
-        } else {
-            String::new()
-        };
-        lines.push(format!(
-            "  custom properties: {} defined, {} unreferenced in CSS{undefined} (candidates; may be set from JS)",
-            summary.custom_properties_defined,
-            summary.custom_properties_unreferenced,
-        ));
     }
 }
 
@@ -1123,7 +985,7 @@ fn health_explain_for_header(line: &str) -> Option<String> {
     }
     if line.contains("Health score:") {
         return Some(
-            "The score starts at 100 and subtracts capped penalties for available metrics. N/A means a metric was unavailable and added no deduction; it does not mean the project has no issue in that area. Duplication adds no penalty through 5%, then subtracts one point per percentage point above 5%, up to 10 points."
+            "The score starts at 100 and subtracts capped penalties for available metrics. N/A means a metric was unavailable and added no deduction; it does not mean the project has no finding in that area. Duplication adds no penalty through 5%, then subtracts one point per percentage point above 5%, up to 10 points."
                 .to_string(),
         );
     }
@@ -1143,7 +1005,7 @@ fn health_explain_for_header(line: &str) -> Option<String> {
         return rule_full("fallow/high-cyclomatic-complexity");
     }
     if line.contains("High complexity functions (") {
-        return rule_full("fallow/high-complexity");
+        return rule_full("fallow/high-cyclomatic-complexity");
     }
     if line.contains("Coverage gaps (") {
         return Some(
@@ -1157,6 +1019,9 @@ fn health_explain_for_header(line: &str) -> Option<String> {
                 .to_string(),
         );
     }
+    if line.contains(STATIC_CRAP_ESTIMATE_NOTE) {
+        return Some(STATIC_CRAP_ESTIMATE_EXPLAIN.to_string());
+    }
     if line.contains("Refactoring targets (") {
         return rule_full("fallow/refactoring-target");
     }
@@ -1165,27 +1030,6 @@ fn health_explain_for_header(line: &str) -> Option<String> {
 
 fn rule_full(id: &str) -> Option<String> {
     crate::explain::rule_by_id(id).map(|rule| rule.full.to_string())
-}
-
-/// Format `seconds` as a human-readable window label like "12 min" or "6 h".
-///
-/// Used by both the terminal and markdown renderers so a multi-day window
-/// consistently reads as "N d" in both surfaces instead of diverging to
-/// "N h" in one of them.
-pub(in crate::report) fn format_window(seconds: u64) -> String {
-    if seconds < 60 {
-        return format!("{seconds} s");
-    }
-    let minutes = seconds / 60;
-    if minutes < 120 {
-        return format!("{minutes} min");
-    }
-    let hours = minutes / 60;
-    if hours < 48 {
-        format!("{hours} h")
-    } else {
-        format!("{} d", hours / 24)
-    }
 }
 
 pub fn render_health_score(lines: &mut Vec<String>, report: &fallow_output::HealthReport) {
@@ -1215,7 +1059,7 @@ pub fn render_health_score(lines: &mut Vec<String>, report: &fallow_output::Heal
     if p.duplication.is_some_and(|dp| dp >= 5.0) {
         lines.push(format!(
             "  {}",
-            "Tip: add \"dist\" or \"__generated__\" to health.ignore in your config to exclude from duplication analysis"
+            "Tip: add \"dist\" or \"__generated__\" to duplication.ignore in your config to exclude from duplication analysis"
                 .dimmed()
         ));
     }
@@ -1536,8 +1380,7 @@ fn push_vital_signal_parts(
         let since_suffix = report
             .hotspot_summary
             .as_ref()
-            .map(|s| format!(" (since {})", s.since))
-            .unwrap_or_default();
+            .map_or_default(|s| format!(" (since {})", s.since));
         parts.push(format!(
             "{hc} churn hotspot{}{since_suffix}",
             plural(hc as usize)
@@ -1647,59 +1490,6 @@ fn render_render_fan_in(lines: &mut Vec<String>, report: &fallow_output::HealthR
     lines.push(String::new());
 }
 
-fn render_large_functions(
-    lines: &mut Vec<String>,
-    report: &fallow_output::HealthReport,
-    root: &Path,
-) {
-    if report.large_functions.is_empty() {
-        return;
-    }
-
-    let total = report.large_functions.len();
-    let shown = total.min(MAX_FLAT_ITEMS);
-    lines.push(format!(
-        "{} {}",
-        "\u{25cf}".red(),
-        if shown < total {
-            format!("Large functions ({shown} shown, {total} total)")
-        } else {
-            format!("Large functions ({total})")
-        }
-        .red()
-        .bold()
-    ));
-
-    let mut last_file = String::new();
-    for entry in report.large_functions.iter().take(MAX_FLAT_ITEMS) {
-        let file_str = format_display_path(&entry.path, root);
-        if file_str != last_file {
-            lines.push(format!("  {}", format_path(&file_str)));
-            last_file = file_str;
-        }
-        lines.push(format!(
-            "    {} {}  {} lines",
-            format!(":{}", entry.line).dimmed(),
-            entry.name.bold(),
-            format!("{:>3}", entry.line_count).red().bold(),
-        ));
-    }
-    let unit_ceiling = report.summary.max_unit_size_threshold;
-    let unit_word = if unit_ceiling == 1 { "line" } else { "lines" };
-    push_docs_footer(
-        lines,
-        &format!("Functions exceeding {unit_ceiling} {unit_word} of code (very high risk)"),
-        &format!("{DOCS_HEALTH}#unit-size"),
-    );
-    if shown < total {
-        lines.push(format!(
-            "  {}",
-            format!("use --top {total} to see all").dimmed()
-        ));
-    }
-    lines.push(String::new());
-}
-
 /// Human twin of the `suppress-line` action built for SFC templates. Sources the
 /// comment from `fallow_output` so the hint and the JSON action cannot drift. The
 /// template unit is anchored at its FIRST contributing construct, not at the top
@@ -1737,12 +1527,11 @@ fn template_finding_extension(finding: &fallow_output::ComplexityViolation) -> O
 /// Generic function findings get the catch-all hint above a `>=3` noise
 /// threshold. Extracted from `render_findings` to keep that function under the
 /// SIG unit-size threshold.
-fn append_suppression_hints(lines: &mut Vec<String>, report: &fallow_output::HealthReport) {
-    let has_html_template = report.findings.iter().any(|finding| {
+fn append_suppression_hints(lines: &mut Vec<String>, rows: &[fallow_output::HealthFinding]) {
+    let has_html_template = rows.iter().any(|finding| {
         template_finding_extension(finding).is_some_and(|ext| ext.eq_ignore_ascii_case("html"))
     });
-    let has_sfc_template = report
-        .findings
+    let has_sfc_template = rows
         .iter()
         .any(|finding| template_finding_extension(finding).is_some_and(is_sfc_template_extension));
     // Exact complement of the `above-angular-decorator` fallthrough in
@@ -1752,7 +1541,7 @@ fn append_suppression_hints(lines: &mut Vec<String>, report: &fallow_output::Hea
     // silent while JSON still advertises the action. Keep the family guard
     // explicit rather than routing through `template_finding_extension`,
     // whose `None` also covers ordinary function findings.
-    let has_inline_template = report.findings.iter().any(|finding| {
+    let has_inline_template = rows.iter().any(|finding| {
         fallow_types::extract::is_synthetic_template_unit(&finding.name)
             && finding
                 .path
@@ -1762,22 +1551,16 @@ fn append_suppression_hints(lines: &mut Vec<String>, report: &fallow_output::Hea
                     !ext.eq_ignore_ascii_case("html") && !is_sfc_template_extension(ext)
                 })
     });
-    let has_component_rollup = report
-        .findings
-        .iter()
-        .any(|finding| finding.name == "<component>");
+    let has_component_rollup = rows.iter().any(|finding| finding.name == "<component>");
     // Snippet units are template-family, so a snippet-only report must not
     // print the generic `//` function suppression hint (rendered text in
     // Svelte markup).
-    let has_function_finding = report.findings.iter().any(|finding| {
+    let has_function_finding = rows.iter().any(|finding| {
         !fallow_types::extract::is_synthetic_template_unit(&finding.name)
             && finding.name != "<component>"
             && !finding.exceeded.is_file_lines()
     });
-    let has_file_lines = report
-        .findings
-        .iter()
-        .any(|finding| finding.exceeded.is_file_lines());
+    let has_file_lines = rows.iter().any(|finding| finding.exceeded.is_file_lines());
     if has_html_template {
         lines.push(format!(
             "  {}",
@@ -1801,7 +1584,7 @@ fn append_suppression_hints(lines: &mut Vec<String>, report: &fallow_output::Hea
                 .dimmed()
         ));
     }
-    if has_function_finding && report.findings.len() >= 3 {
+    if has_function_finding && rows.len() >= 3 {
         lines.push(format!(
             "  {}",
             "To suppress: // fallow-ignore-next-line complexity".dimmed()
@@ -1855,7 +1638,8 @@ fn render_findings(lines: &mut Vec<String>, report: &fallow_output::HealthReport
         return;
     }
 
-    push_findings_header(lines, report);
+    let rows = fallow_output::function_rows(&report.findings);
+    push_findings_header(lines, report, rows.len());
     if let Some(note) = crap_coverage_note(report) {
         lines.push(format!("  {}", note.dimmed()));
     }
@@ -1867,7 +1651,7 @@ fn render_findings(lines: &mut Vec<String>, report: &fallow_output::HealthReport
     }
 
     let mut last_file = String::new();
-    for finding in &report.findings {
+    for finding in &rows {
         push_finding_file_header(lines, finding, root, &mut last_file);
         push_finding_metric_rows(lines, finding, report, root);
     }
@@ -1888,9 +1672,9 @@ fn render_findings(lines: &mut Vec<String>, report: &fallow_output::HealthReport
         ),
         &format!("{DOCS_HEALTH}#complexity-metrics"),
     );
-    append_suppression_hints(lines, report);
-    if report.findings.len() < report.summary.functions_above_threshold {
-        let total = report.summary.functions_above_threshold;
+    append_suppression_hints(lines, &rows);
+    let (total, _) = functions_above_after_baseline(&report.summary);
+    if rows.len() < total {
         lines.push(format!(
             "  {}",
             format!("use --top {total} to see all").dimmed()
@@ -1899,20 +1683,21 @@ fn render_findings(lines: &mut Vec<String>, report: &fallow_output::HealthReport
     lines.push(String::new());
 }
 
-fn push_findings_header(lines: &mut Vec<String>, report: &fallow_output::HealthReport) {
+fn push_findings_header(
+    lines: &mut Vec<String>,
+    report: &fallow_output::HealthReport,
+    shown: usize,
+) {
     let subject = if has_synthetic_complexity_entries(report) {
         "High complexity findings"
     } else {
         "High complexity functions"
     };
-    let title = if report.findings.len() < report.summary.functions_above_threshold {
-        format!(
-            "{subject} ({} shown, {} total)",
-            report.findings.len(),
-            report.summary.functions_above_threshold
-        )
+    let (total, _) = functions_above_after_baseline(&report.summary);
+    let title = if shown < total {
+        format!("{subject} ({shown} shown, {total} total)")
     } else {
-        format!("{subject} ({})", report.summary.functions_above_threshold)
+        format!("{subject} ({total})")
     };
     lines.push(format!("{} {}", "\u{25cf}".red(), title.red().bold()));
 }
@@ -2012,16 +1797,6 @@ fn push_file_lines_rows(lines: &mut Vec<String>, finding: &fallow_output::Comple
     ));
 }
 
-/// Colour-independent marker for the dimension that actually breached.
-///
-/// Driven off `exceeded`, never a re-comparison, so human output can never
-/// disagree with the JSON discriminant. Fixed width so the metric columns stay
-/// aligned, and plain ASCII so the signal survives `NO_COLOR`, pipes, and
-/// pasted terminal logs (issue #2163).
-fn breach_marker(breached: bool) -> &'static str {
-    if breached { " !" } else { "  " }
-}
-
 /// Name the ceilings a finding was actually measured against when a
 /// `thresholdOverrides` entry moved them.
 ///
@@ -2039,10 +1814,14 @@ fn finding_override_thresholds_line(
     ) {
         return None;
     }
+    let source = finding.override_comment_line.map_or_else(
+        || "config".to_string(),
+        |line| format!("comment, line {line}"),
+    );
     Some(format!(
         "         {}",
         format!(
-            "override: cyclomatic {}, cognitive {}, CRAP {:.1}, unit size {}",
+            "override ({source}): cyclomatic {}, cognitive {}, CRAP {:.1}, unit size {}",
             thresholds.max_cyclomatic,
             thresholds.max_cognitive,
             thresholds.max_crap,
@@ -2060,7 +1839,7 @@ fn finding_override_thresholds_line(
 /// max effect deps come from the cached `hook_uses` IR (component-scope hooks
 /// only) and are shown only when a profile was attributed; `react_hook_count`
 /// stays the headline so the documented breakdown-vs-total divergence is a
-/// non-issue.
+/// non-finding.
 fn render_react_context(finding: &fallow_output::ComplexityViolation) -> Option<String> {
     if finding.react_prop_count == 0
         && finding.react_hook_count == 0
@@ -2140,23 +1919,19 @@ fn render_blast_radius_context(
 /// memo`), gating each segment on `> 0` so empty kinds never produce dangling
 /// fragments. Returns an empty string when no kind was attributed.
 fn hook_breakdown_fragment(profile: &fallow_output::ReactHookProfile) -> String {
-    let mut segments: Vec<String> = Vec::new();
-    if profile.state > 0 {
-        segments.push(format!("{} state", profile.state));
-    }
-    if profile.effect > 0 {
-        segments.push(format!("{} effect", profile.effect));
-    }
-    if profile.memo > 0 {
-        segments.push(format!("{} memo", profile.memo));
-    }
-    if profile.callback > 0 {
-        segments.push(format!("{} callback", profile.callback));
-    }
-    if profile.custom > 0 {
-        segments.push(format!("{} custom", profile.custom));
-    }
-    segments.join(", ")
+    [
+        (profile.state, "state"),
+        (profile.effect, "effect"),
+        (profile.memo, "memo"),
+        (profile.callback, "callback"),
+        (profile.builtin, "builtin"),
+        (profile.custom, "custom"),
+    ]
+    .into_iter()
+    .filter(|&(count, _)| count > 0)
+    .map(|(count, label)| format!("{count} {label}"))
+    .collect::<Vec<_>>()
+    .join(", ")
 }
 
 fn finding_thresholds(
@@ -2189,40 +1964,6 @@ fn finding_generated_tag(finding: &fallow_output::ComplexityViolation) -> String
     } else {
         String::new()
     }
-}
-
-/// Render the CRAP row.
-///
-/// The CRAP value is highlighted only when CRAP is one of the dimensions that
-/// produced the finding. A value that is always red makes a benign CRAP look
-/// identical to a breaching one and leaves the colour channel carrying no
-/// information (issue #2163).
-fn finding_crap_line(finding: &fallow_output::ComplexityViolation, root: &Path) -> Option<String> {
-    let crap = finding.crap?;
-    let breached = finding.exceeded.includes_crap();
-    let formatted = format!("{crap:>5.1}");
-    let crap_colored = if breached {
-        formatted.red().bold().to_string()
-    } else {
-        formatted.dimmed().to_string()
-    };
-    let coverage_suffix = if let Some(pct) = finding.coverage_pct {
-        format!("  ({pct:.0}% tested)")
-    } else if matches!(
-        finding.coverage_source,
-        Some(fallow_output::CoverageSource::EstimatedComponentInherited)
-    ) && let Some(ref owner) = finding.inherited_from
-    {
-        let owner_display = crate::report::format_display_path(owner, root);
-        format!("  (inherited from {owner_display})")
-    } else {
-        String::new()
-    };
-    Some(format!(
-        "         {crap_colored}{} CRAP{}",
-        breach_marker(breached),
-        coverage_suffix.dimmed(),
-    ))
 }
 
 /// The mutation score from `--mutation-report`, under the CRAP line. A stale
@@ -2287,173 +2028,6 @@ fn mutation_report_note(report: &fallow_output::HealthReport) -> Option<String> 
     Some(note)
 }
 
-fn render_threshold_overrides(
-    lines: &mut Vec<String>,
-    report: &fallow_output::HealthReport,
-    root: &Path,
-) {
-    if report.threshold_overrides.is_empty() {
-        return;
-    }
-
-    // Count configured overrides, not state rows: one override contributes one
-    // row per dimension it participates in, and interpolating the row count read
-    // as "you configured N overrides" (issue #2163).
-    let configured_count = {
-        let mut indexes: Vec<usize> = report
-            .threshold_overrides
-            .iter()
-            .map(|entry| entry.override_index)
-            .collect();
-        indexes.sort_unstable();
-        indexes.dedup();
-        indexes.len()
-    };
-    lines.push(format!(
-        "{} {}",
-        "\u{25cf}".yellow(),
-        format!("Health threshold overrides ({configured_count})")
-            .yellow()
-            .bold()
-    ));
-    // Rows are prioritized by actionability before the cap: `no_match` and
-    // `insufficient` need a config or code change, `active` is confirmation,
-    // and `stale` is pure noise at volume. A wide glob produces one row per
-    // matched function, so an uncapped section drowned the actionable rows
-    // (issue #2163 follow-up). The stable sort preserves the engine's
-    // deterministic order within each status. JSON stays uncapped.
-    let mut display: Vec<&fallow_output::ThresholdOverrideState> =
-        report.threshold_overrides.iter().collect();
-    display.sort_by_key(|entry| threshold_override_status_display_rank(entry.status));
-    for entry in display.iter().take(MAX_FLAT_ITEMS) {
-        let status = threshold_override_status_label(entry.status);
-        let dimension = threshold_override_dimension_label(entry.dimension);
-        let outstanding = threshold_override_outstanding_suffix(&entry.outstanding);
-        let target = entry.path.as_ref().map_or_else(
-            || "<no matching file or function>".to_string(),
-            |path| entry.target_label(&crate::report::format_display_path(path, root)),
-        );
-        let metrics = entry.metrics.map_or(String::new(), |metrics| {
-            let crap = metrics
-                .crap
-                .map_or(String::new(), |value| format!(" crap={value:.1}"));
-            let line_count = metrics
-                .line_count
-                .map_or(String::new(), |value| format!(" lines={value}"));
-            format!(
-                " cyclomatic={} cognitive={}{}{}",
-                metrics.cyclomatic, metrics.cognitive, line_count, crap
-            )
-        });
-        // A crap-dimension row on a template-family unit is not a success or a
-        // failure: the unit is not scored on CRAP at all, so the entry buys
-        // nothing and can be deleted (issue #2235).
-        let note = if threshold_override_crap_not_applicable(entry) {
-            " (template units are not scored on CRAP; this entry can be removed)"
-        } else {
-            ""
-        };
-        lines.push(format!(
-            "    #{idx} {dimension} {status} {target}{metrics}{outstanding}{note}",
-            idx = entry.override_index
-        ));
-    }
-    push_threshold_overrides_overflow(lines, &display);
-    lines.push(String::new());
-}
-
-/// True for a crap-dimension override row recorded against a synthetic
-/// template-family unit. Recognized by shape: the row carries measured
-/// complexity metrics but no CRAP value, because the unit is excluded from
-/// the CRAP dimension and the score was never computed.
-fn threshold_override_crap_not_applicable(entry: &fallow_output::ThresholdOverrideState) -> bool {
-    matches!(
-        entry.dimension,
-        fallow_output::ThresholdOverrideDimension::Crap
-    ) && entry.metrics.is_some_and(|metrics| metrics.crap.is_none())
-        && entry
-            .function
-            .as_deref()
-            .is_some_and(fallow_types::extract::is_synthetic_template_unit)
-}
-
-fn threshold_override_status_label(status: fallow_output::ThresholdOverrideStatus) -> &'static str {
-    match status {
-        fallow_output::ThresholdOverrideStatus::Active => "active",
-        fallow_output::ThresholdOverrideStatus::Stale => "stale",
-        fallow_output::ThresholdOverrideStatus::Insufficient => "insufficient",
-        fallow_output::ThresholdOverrideStatus::NoMatch => "no_match",
-    }
-}
-
-fn threshold_override_status_display_rank(status: fallow_output::ThresholdOverrideStatus) -> u8 {
-    match status {
-        fallow_output::ThresholdOverrideStatus::NoMatch => 0,
-        fallow_output::ThresholdOverrideStatus::Insufficient => 1,
-        fallow_output::ThresholdOverrideStatus::Active => 2,
-        fallow_output::ThresholdOverrideStatus::Stale => 3,
-    }
-}
-
-fn push_threshold_overrides_overflow(
-    lines: &mut Vec<String>,
-    display: &[&fallow_output::ThresholdOverrideState],
-) {
-    if display.len() <= MAX_FLAT_ITEMS {
-        return;
-    }
-    let hidden = &display[MAX_FLAT_ITEMS..];
-    let mut counts: Vec<(&'static str, usize)> = Vec::new();
-    for entry in hidden {
-        let label = threshold_override_status_label(entry.status);
-        match counts.iter_mut().find(|(name, _)| *name == label) {
-            Some((_, count)) => *count += 1,
-            None => counts.push((label, 1)),
-        }
-    }
-    let breakdown = counts
-        .iter()
-        .map(|(name, count)| format!("{count} {name}"))
-        .collect::<Vec<_>>()
-        .join(", ");
-    lines.push(format!(
-        "    {}",
-        format!(
-            "... and {} more rows ({breakdown}) (--format json for full list)",
-            hidden.len()
-        )
-        .dimmed()
-    ));
-}
-
-fn threshold_override_dimension_label(
-    dimension: fallow_output::ThresholdOverrideDimension,
-) -> &'static str {
-    match dimension {
-        fallow_output::ThresholdOverrideDimension::Complexity => "complexity",
-        fallow_output::ThresholdOverrideDimension::Crap => "crap",
-    }
-}
-
-fn threshold_override_outstanding_suffix(
-    outstanding: &[fallow_output::ThresholdOverrideDimension],
-) -> String {
-    if outstanding.is_empty() {
-        return String::new();
-    }
-    let names: Vec<&str> = outstanding
-        .iter()
-        .map(|dimension| match dimension {
-            fallow_output::ThresholdOverrideDimension::Complexity => "complexity",
-            fallow_output::ThresholdOverrideDimension::Crap => "CRAP",
-        })
-        .collect();
-    // "still breaches", not "finding still fires": the complexity dimension
-    // covers `maxUnitSize`, which keeps a unit in the large-function list
-    // without ever emitting a finding of its own.
-    format!(" (still breaches: {})", names.join(", "))
-}
-
 /// Warn when the coverage file describes files that no analyzed file matched.
 ///
 /// Without this, a coverage file written for a different root, a container
@@ -2474,49 +2048,6 @@ fn coverage_join_warning(report: &fallow_output::HealthReport) -> Option<String>
     Some(format!(
         "note: {matched} of {total} {file_word} in the coverage file matched an analyzed file; the rest scored from their estimate."
     ))
-}
-
-fn crap_coverage_note(report: &fallow_output::HealthReport) -> Option<String> {
-    if !report.findings.iter().any(|finding| finding.crap.is_some()) {
-        return None;
-    }
-
-    let istanbul_counts = (
-        report.summary.istanbul_matched,
-        report.summary.istanbul_total,
-    );
-    let has_istanbul_counts = matches!(istanbul_counts, (Some(_), Some(total)) if total > 0);
-
-    if matches!(
-        report.summary.coverage_model,
-        Some(fallow_output::CoverageModel::Istanbul)
-    ) || has_istanbul_counts
-    {
-        let match_info = match (
-            report.summary.istanbul_matched,
-            report.summary.istanbul_total,
-        ) {
-            (Some(matched), Some(total)) if total > 0 && matched < total => {
-                return Some(format!(
-                    "CRAP scores use {} coverage where matched ({matched}/{total} functions); the rest fall back to the static estimate.",
-                    measured_coverage_label(report)
-                ));
-            }
-            (Some(matched), Some(total)) if total > 0 => {
-                format!(" ({matched}/{total} functions matched)")
-            }
-            _ => String::new(),
-        };
-        return Some(format!(
-            "CRAP scores use {} coverage data{match_info}.",
-            measured_coverage_label(report)
-        ));
-    }
-
-    Some(
-        "CRAP scores are estimated from export references; run `fallow health --coverage <coverage-final.json>` for exact scores."
-            .to_string(),
-    )
 }
 
 /// Detect likely generated code based on function name patterns.
@@ -2743,35 +2274,6 @@ fn push_file_scores_overflow(lines: &mut Vec<String>, score_count: usize) {
     lines.push(String::new());
 }
 
-/// Name of the coverage input behind measured CRAP scores.
-fn measured_coverage_label(report: &fallow_output::HealthReport) -> &'static str {
-    match report.summary.coverage_input_format {
-        Some(fallow_output::CoverageInputFormat::V8) => "V8",
-        _ => "Istanbul",
-    }
-}
-
-fn file_scores_crap_note(report: &fallow_output::HealthReport) -> String {
-    if matches!(
-        report.summary.coverage_model,
-        Some(fallow_output::CoverageModel::Istanbul)
-    ) {
-        let match_info = match (
-            report.summary.istanbul_matched,
-            report.summary.istanbul_total,
-        ) {
-            (Some(m), Some(t)) if t > 0 => format!(" ({m}/{t} functions matched)"),
-            _ => String::new(),
-        };
-        format!(
-            "CRAP from {} coverage data{match_info}.",
-            measured_coverage_label(report)
-        )
-    } else {
-        "CRAP estimated from export references (85% direct, 40% indirect, 0% untested). Run `fallow health --coverage <coverage-final.json>` for exact scores.".to_string()
-    }
-}
-
 fn render_coverage_gaps(
     lines: &mut Vec<String>,
     report: &fallow_output::HealthReport,
@@ -2784,37 +2286,12 @@ fn render_coverage_gaps(
     push_coverage_gaps_header(lines, gaps);
     push_coverage_gap_files(lines, gaps, root);
     push_coverage_gap_exports(lines, gaps, root);
+    push_mocked_seams(lines, gaps, root);
     push_docs_footer(
         lines,
         "Static test dependency gaps (not line-level coverage)",
         &format!("{DOCS_HEALTH}#coverage-gaps"),
     );
-    lines.push(String::new());
-}
-
-fn push_coverage_gaps_header(lines: &mut Vec<String>, gaps: &fallow_output::CoverageGaps) {
-    lines.push(format!(
-        "{} {}",
-        "\u{25cf}".yellow(),
-        format!(
-            "Coverage gaps ({} untested {}, {} untested {}, {:.1}% file coverage)",
-            gaps.summary.untested_files,
-            if gaps.summary.untested_files == 1 {
-                "file"
-            } else {
-                "files"
-            },
-            gaps.summary.untested_exports,
-            if gaps.summary.untested_exports == 1 {
-                "export"
-            } else {
-                "exports"
-            },
-            gaps.summary.file_coverage_pct,
-        )
-        .yellow()
-        .bold()
-    ));
     lines.push(String::new());
 }
 
@@ -2950,7 +2427,7 @@ pub(in crate::report) fn print_health_summary(
     print_health_summary_coverage(report);
 
     if !quiet {
-        eprintln!(
+        errln!(
             "{}",
             format!(
                 "\u{2713} {} functions analyzed ({:.2}s)",
@@ -3049,7 +2526,7 @@ pub(in crate::report) fn print_health_grouping(
         return;
     }
     if !quiet {
-        eprintln!();
+        errln!();
     }
     outln!(
         "{} {}",
@@ -3059,7 +2536,7 @@ pub(in crate::report) fn print_health_grouping(
     let key_width = grouping
         .groups
         .iter()
-        .map(|g| g.key.len())
+        .map(|g| fallow_output::display_text(&g.key).chars().count())
         .max()
         .unwrap_or(0)
         .max(8);
@@ -3077,16 +2554,16 @@ pub(in crate::report) fn print_health_grouping(
         if group.key == "(root)" {
             has_root_bucket = true;
         }
-        outln!("{}", grouping_row(group, &columns));
+        outln!("{}", super::report_line(&grouping_row(group, &columns)));
     }
     if !quiet {
         if has_root_bucket {
-            eprintln!(
+            errln!(
                 "  {}",
                 "(root) = files outside any workspace package".dimmed()
             );
         }
-        eprintln!(
+        errln!(
             "  {}",
             "per-group summary only; --format json includes per-group findings, file scores, and hotspots"
                 .dimmed()
@@ -3126,20 +2603,15 @@ fn grouping_header(columns: &GroupingColumns) -> String {
 
 /// Builds one per-group data row, matching the column layout of `grouping_header`.
 fn grouping_row(group: &fallow_output::HealthGroup, columns: &GroupingColumns) -> String {
-    let mut row = format!("  {:<width$}", group.key, width = columns.key_width);
+    let key = fallow_output::display_text(&group.key);
+    let mut row = format!("  {key:<width$}", width = columns.key_width);
     if columns.score {
         if let Some(ref hs) = group.health_score {
             let grade_colored = colorize_grade(hs.grade);
             // The color codes break `{:<5}`, so pad the grade to the
             // header width by hand.
             let pad = "grade".len().saturating_sub(hs.grade.len());
-            let _ = write!(
-                row,
-                "  {:>9.1}  {grade_colored}{:pad$}",
-                hs.score,
-                "",
-                pad = pad
-            );
+            let _ = write!(row, "  {:>9.1}  {grade_colored}{:pad$}", hs.score, "");
         } else {
             row.push_str("                  ");
         }

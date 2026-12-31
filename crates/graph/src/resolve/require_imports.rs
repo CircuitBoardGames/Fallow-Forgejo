@@ -14,7 +14,7 @@
 
 use std::path::Path;
 
-use fallow_types::extract::{ImportInfo, ImportedName, RequireCallInfo};
+use fallow_types::extract::{ImportInfo, ImportedName, RequireCallInfo, StyleImport};
 
 use super::ResolvedImport;
 use super::specifier::resolve_import_specifier;
@@ -39,39 +39,45 @@ pub(super) fn resolve_single_require(
     file_path: &Path,
     req: &RequireCallInfo,
 ) -> Vec<ResolvedImport> {
-    let target =
-        resolve_import_specifier(ctx, file_path, &req.source, false).into_commonjs_require();
+    let target = resolve_import_specifier(ctx, file_path, &req.source, StyleImport::None)
+        .into_commonjs_require();
 
     if req.destructured_names.is_empty() {
         return vec![ResolvedImport {
-            info: ImportInfo {
-                source: req.source.clone(),
-                imported_name: ImportedName::Namespace,
-                local_name: req.local_name.clone().unwrap_or_default(),
-                is_type_only: req.is_type_only,
-                is_type_only_star: false,
-                from_style: false,
-                span: req.span,
-                source_span: req.source_span,
-            },
+            info: ImportInfo::new(
+                req.source.clone(),
+                ImportedName::Namespace,
+                req.local_name.clone().unwrap_or_default(),
+            )
+            .with_spans(req.span, req.source_span, oxc_span::Span::default())
+            .with_type_only(req.is_type_only),
             target,
         }];
     }
 
+    let mut consumed = if req.destructured_locals.is_empty() {
+        Vec::new()
+    } else {
+        vec![false; req.destructured_locals.len()]
+    };
     req.destructured_names
         .iter()
-        .map(|name| ResolvedImport {
-            info: ImportInfo {
-                source: req.source.clone(),
-                imported_name: ImportedName::Named(name.clone()),
-                local_name: name.clone(),
-                is_type_only: req.is_type_only,
-                is_type_only_star: false,
-                from_style: false,
-                span: req.span,
-                source_span: req.source_span,
-            },
-            target: target.clone(),
+        .map(|name| {
+            let local_name = super::dynamic_imports::match_destructured_local(
+                name,
+                &req.destructured_locals,
+                &mut consumed,
+            );
+            ResolvedImport {
+                info: ImportInfo::new(
+                    req.source.clone(),
+                    ImportedName::Named(name.clone()),
+                    local_name,
+                )
+                .with_spans(req.span, req.source_span, oxc_span::Span::default())
+                .with_type_only(req.is_type_only),
+                target: target.clone(),
+            }
         })
         .collect()
 }

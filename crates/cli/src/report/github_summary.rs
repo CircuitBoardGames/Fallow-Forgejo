@@ -1,40 +1,45 @@
 //! `--format github-summary`: GitHub Actions job-summary markdown, written
 //! by workflows as `fallow ... --format github-summary >> "$GITHUB_STEP_SUMMARY"`.
 //!
-//! Sections, ordering, and truncation caps were first ported from the bundled
-//! action's jq renderers (`action/jq/summary-{check,dupes,health,audit,
-//! security,fix,combined}.jq`). This renderer is now the source of truth for
-//! fallow 3.4.2 and later. The action keeps the jq files as frozen legacy
-//! renderers for older binaries, so new issue kinds go here and not into the
-//! jq files (`summary-fix.jq` still serves `fix` on every version). Deviations
-//! from the jq layer: em dashes in
-//! the jq templates render as plain hyphens (repo style rule), and the
-//! combined view's dupes file links read `GH_REPO` / `GITHUB_REPOSITORY` and
-//! `PR_HEAD_SHA` / `GITHUB_SHA` (the jq layer read only the action-set
-//! `GH_REPO` / `PR_HEAD_SHA`), with the link path prefix coming from the
-//! path-rebase resolution instead of the action-set `PREFIX` env var.
-//!
 //! Like the annotations renderer, this is value-driven over the `--format
 //! json` envelope, which keeps `fallow report --from` output byte-identical
 //! to the direct format run.
 
+#[path = "github_summary_check_sections.rs"]
+mod check_sections;
+use check_sections::check_sections_core;
+#[path = "github_summary_comments.rs"]
+mod comment_sections;
 #[path = "github_summary_component_health.rs"]
 mod component_health;
 #[path = "github_summary_fix.rs"]
 mod fix_summary;
+#[path = "github_summary_frameworks.rs"]
+mod frameworks;
+#[path = "github_summary_health_runtime.rs"]
+mod health_runtime;
 #[path = "github_summary_runtime_footer.rs"]
 mod runtime_footer;
+use frameworks::check_sections_frameworks_and_hygiene;
 
 pub use fix_summary::render_fix_summary;
 
+use comment_sections::{
+    duplication_comment_sections, gate_failed_on_unlisted_finding, health_comment_sections,
+    remaining_functions_above,
+};
 use component_health::{component_shape_sections, prop_drilling_section};
+use health_runtime::{has_runtime_rows, render_health_with_runtime};
 use runtime_footer::health_runtime_footer;
 
 use std::fmt::Write as _;
 use std::path::Path;
 use std::process::ExitCode;
 
-use fallow_output::{markdown_code_span, markdown_table_code_span, markdown_table_text};
+use fallow_output::{
+    MutationCiView, MutationHeading, markdown_code_span, markdown_table_code_span,
+    markdown_table_prose, markdown_table_text, render_mutation_section,
+};
 use fallow_types::output_dead_code::caveat_labels_for_tokens;
 use serde_json::Value;
 
@@ -44,17 +49,24 @@ use crate::report::sink::outln;
 #[path = "github_summary_audit.rs"]
 mod audit;
 use audit::render_audit_summary;
+#[path = "github_summary_combined.rs"]
+mod combined;
+use combined::render_combined_summary;
 
 #[path = "github_summary_architecture.rs"]
 mod architecture_sections;
 use architecture_sections::check_sections_architecture;
+#[path = "github_summary_catalog.rs"]
+mod catalog_sections;
+use catalog_sections::check_sections_catalog;
 
 const DEAD_CODE_DOCS: &str = "https://fallow.tools/docs/explanations/dead-code/";
+const RULES_DOCS: &str = "https://fallow.tools/docs/rules/";
 const HEALTH_DOCS: &str = "https://fallow.tools/docs/explanations/health/";
-const DUPES_DOCS: &str = "https://fallow.tools/docs/explanations/duplication/";
+const DUPLICATION_DOCS: &str = "https://fallow.tools/docs/explanations/duplication/";
 const SUPPRESSION_DOCS: &str = "https://fallow.tools/docs/configuration/suppression/";
 
-/// Environment-derived context for the combined view's dupes file links.
+/// Environment-derived context for the combined view's duplication file links.
 #[derive(Debug, Default, Clone)]
 pub struct LinkContext {
     /// Repo-root path prefix for link targets (empty or `dir/` with a
@@ -69,7 +81,7 @@ pub struct LinkContext {
 impl LinkContext {
     /// Resolve from the workflow environment plus the path-rebase offset.
     #[must_use]
-    pub(crate) fn from_env(rebase: &PathRebase) -> Self {
+    fn from_env(rebase: &PathRebase) -> Self {
         let env = |primary: &str, fallback: &str| {
             std::env::var(primary)
                 .or_else(|_| std::env::var(fallback))
@@ -89,9 +101,27 @@ impl LinkContext {
 
 /// Render and print the job-summary markdown for one envelope.
 pub(crate) fn print_summary(kind: EnvelopeKind, envelope: &Value, root: &Path) -> ExitCode {
+    print_summary_with_mutation(kind, envelope, root, None)
+}
+
+/// [`print_summary`] with the mutation section of a saved render, after the
+/// per-kind body and before the config patterns.
+pub(crate) fn print_summary_with_mutation(
+    kind: EnvelopeKind,
+    envelope: &Value,
+    root: &Path,
+    mutation: Option<&MutationCiView>,
+) -> ExitCode {
     let options = resolve_render_options(root);
     let links = LinkContext::from_env(&options.rebase);
     outln!("{}", render_summary(kind, envelope, &links));
+    if let Some(view) = mutation {
+        outln!("");
+        outln!(
+            "{}",
+            render_mutation_section(view, MutationHeading::Summary)
+        );
+    }
     // The unmatched config patterns follow the findings, as in `--format
     // markdown`. The section reads the envelope, so a live summary and one
     // from `fallow report --from` list the same patterns.
@@ -120,36 +150,33 @@ pub(crate) fn print_summary(kind: EnvelopeKind, envelope: &Value, root: &Path) -
 /// envelope has no `kind` field; `fallow report --from` reaches the same
 /// renderer via [`EnvelopeKind::Fix`] (resolved by field detection), while the
 /// live `fallow fix` command calls this entry point.
-pub(crate) fn print_fix_summary(envelope: &Value) -> ExitCode {
-    outln!("{}", render_fix_summary(envelope));
-    ExitCode::SUCCESS
+pub(crate) fn print_fix_summary(envelope: &Value, root: &Path) -> ExitCode {
+    print_summary(EnvelopeKind::Fix, envelope, root)
 }
 
 /// Pure renderer, dispatching on the envelope family.
 #[must_use]
 pub fn render_summary(kind: EnvelopeKind, envelope: &Value, links: &LinkContext) -> String {
-    match kind {
+    with_summary_path_prefix(&links.prefix, || match kind {
         EnvelopeKind::DeadCode | EnvelopeKind::Architecture => render_check_summary(envelope),
-        EnvelopeKind::Dupes => render_dupes_summary(envelope),
+        EnvelopeKind::Duplication => render_duplication_summary(envelope),
         EnvelopeKind::Health => render_health_summary(envelope),
         EnvelopeKind::Audit => render_audit_summary(envelope),
         EnvelopeKind::Security => render_security_summary(envelope),
         EnvelopeKind::Combined => render_combined_summary(envelope, links),
         EnvelopeKind::Fix => render_fix_summary(envelope),
-    }
+    })
 }
 
-// ---------------------------------------------------------------------------
-// Shared numeric / path helpers (jq `pct`, `signed`, `rel_path`).
-// ---------------------------------------------------------------------------
+// Number and path formats.
 
-/// jq `pct`: `. * 10 | round / 10`, interpolated without a trailing `.0`.
+/// Round to one decimal place and omit a trailing `.0`.
 fn pct(value: f64) -> String {
     let rounded = (value * 10.0).round() / 10.0;
     fmt_num(&serde_json::json!(rounded))
 }
 
-/// jq `signed`: `+x` for positive, plain for negative, `0.0` for zero.
+/// Show the sign for a nonzero value. Show zero as `0.0`.
 fn signed(value: f64) -> String {
     if value > 0.0 {
         format!("+{}", pct(value))
@@ -168,28 +195,8 @@ fn f_or_zero(value: &Value, key: &str) -> f64 {
     opt_f(value, key).unwrap_or_default()
 }
 
-/// jq `rel_path` (audit/security flavor): shorten only absolute paths to
-/// their last three segments.
-fn rel_path_absolute_only(path: &str) -> String {
-    if path.starts_with('/') {
-        last_three_segments(path)
-    } else {
-        path.to_owned()
-    }
-}
+use github_summary_audit_rows::{display_summary_path, with_summary_path_prefix};
 
-/// jq `rel_path` (combined flavor): always shorten to the last three
-/// segments.
-fn last_three_segments(path: &str) -> String {
-    let segments: Vec<&str> = path.split('/').collect();
-    if segments.len() > 3 {
-        segments[segments.len() - 3..].join("/")
-    } else {
-        segments.join("/")
-    }
-}
-
-/// jq `plural(n; word)`.
 fn plural_n(n: usize, word: &str) -> String {
     let suffix = if n == 1 { "" } else { "s" };
     format!("{n} {word}{suffix}")
@@ -199,10 +206,9 @@ fn str_or<'v>(value: &'v Value, key: &str, default: &'v str) -> &'v str {
     value.get(key).and_then(Value::as_str).unwrap_or(default)
 }
 
-/// `` `path` `` / `` `path:line` `` with the jq truthiness gate: the `:line`
-/// suffix renders whenever `line` is present and non-null (0 included).
+/// Append the line number if present, including zero.
 fn path_line(item: &Value) -> String {
-    let path = rel_path_absolute_only(s(item, "path"));
+    let path = display_summary_path(s(item, "path"));
     match item.get("line").filter(|line| !line.is_null()) {
         Some(line) => markdown_table_code_span(&format!("{path}:{}", fmt_num(line))),
         None => markdown_table_code_span(&path),
@@ -212,6 +218,12 @@ fn path_line(item: &Value) -> String {
 /// Escaped code-span table cell for an untrusted envelope string.
 fn code_cell(item: &Value, key: &str) -> String {
     markdown_table_code_span(s(item, key))
+}
+
+/// Escaped code-span table cell for a file path, normalized through the shared
+/// summary path privacy guard.
+fn path_cell(item: &Value, key: &str) -> String {
+    markdown_table_code_span(&display_summary_path(s(item, key)))
 }
 
 /// The italic caveat marker appended inside a dead-code table cell when the
@@ -234,7 +246,7 @@ fn caveat_cell_suffix(item: &Value) -> String {
 fn rel_path_line_cell(item: &Value, path_key: &str) -> String {
     markdown_table_code_span(&format!(
         "{}:{}",
-        rel_path_absolute_only(s(item, path_key)),
+        display_summary_path(s(item, path_key)),
         num(item, "line")
     ))
 }
@@ -247,275 +259,31 @@ fn backtick_join(item: &Value, key: &str) -> String {
         .join(", ")
 }
 
-// ---------------------------------------------------------------------------
-// Dead-code category table (shared by the check summary and the combined
-// code-issues breakdown). Labels, result keys, and docs anchors come from the
-// issue registry; a unit test below holds the two equal.
-// ---------------------------------------------------------------------------
+use check_sections::DEAD_CODE_CATEGORIES;
 
-const DEAD_CODE_CATEGORIES: &[(&str, &str, &str)] = &[
-    ("Prop drilling", "prop_drilling_chains", "prop-drilling"),
-    ("Thin wrappers", "thin_wrappers", "thin-wrapper"),
-    (
-        "Duplicate prop shapes",
-        "duplicate_prop_shapes",
-        "duplicate-prop-shape",
-    ),
-    ("Unused files", "unused_files", "unused-files"),
-    ("Unused exports", "unused_exports", "unused-exports"),
-    ("Unused types", "unused_types", "unused-types"),
-    (
-        "Private type leaks",
-        "private_type_leaks",
-        "private-type-leaks",
-    ),
-    (
-        "Deprecated exports in use",
-        "deprecated_exports_in_use",
-        "deprecated-exports-in-use",
-    ),
-    (
-        "Unused dependencies",
-        "unused_dependencies",
-        "unused-dependencies",
-    ),
-    (
-        "Unused devDependencies",
-        "unused_dev_dependencies",
-        "unused-dependencies",
-    ),
-    (
-        "Unused optionalDependencies",
-        "unused_optional_dependencies",
-        "unused-dependencies",
-    ),
-    (
-        "Unused enum members",
-        "unused_enum_members",
-        "unused-enum-members",
-    ),
-    (
-        "Unused class members",
-        "unused_class_members",
-        "unused-class-members",
-    ),
-    (
-        "Unused store members",
-        "unused_store_members",
-        "unused-store-members",
-    ),
-    (
-        "Unused namespace members",
-        "unused_namespace_members",
-        "unused-namespace-members",
-    ),
-    (
-        "Unresolved imports",
-        "unresolved_imports",
-        "unresolved-imports",
-    ),
-    (
-        "Unlisted dependencies",
-        "unlisted_dependencies",
-        "unlisted-dependencies",
-    ),
-    (
-        "Unlisted binaries",
-        "unlisted_binaries",
-        "unlisted-binaries",
-    ),
-    (
-        "Duplicate exports",
-        "duplicate_exports",
-        "duplicate-exports",
-    ),
-    (
-        "Duplicate export aliases",
-        "duplicate_export_aliases",
-        "duplicate-export-aliases",
-    ),
-    (
-        "Circular dependencies",
-        "circular_dependencies",
-        "circular-dependencies",
-    ),
-    ("Re-export cycles", "re_export_cycles", "re-export-cycles"),
-    ("Package cycles", "package_cycles", "package-cycles"),
-    (
-        "Boundary violations",
-        "boundary_violations",
-        "boundary-violations",
-    ),
-    (
-        "Boundary coverage",
-        "boundary_coverage_violations",
-        "boundary-violations",
-    ),
-    (
-        "Boundary calls",
-        "boundary_call_violations",
-        "boundary-violations",
-    ),
-    (
-        "Policy violations",
-        "policy_violations",
-        "policy-violations",
-    ),
-    (
-        "Invalid client exports",
-        "invalid_client_exports",
-        "invalid-client-exports",
-    ),
-    (
-        "Mixed client/server barrels",
-        "mixed_client_server_barrels",
-        "mixed-client-server-barrels",
-    ),
-    (
-        "Misplaced directives",
-        "misplaced_directives",
-        "misplaced-directives",
-    ),
-    (
-        "Unused server actions",
-        "unused_server_actions",
-        "unused-server-actions",
-    ),
-    ("Route collisions", "route_collisions", "route-collisions"),
-    (
-        "Dynamic segment conflicts",
-        "dynamic_segment_name_conflicts",
-        "dynamic-segment-name-conflicts",
-    ),
-    (
-        "Unrendered components",
-        "unrendered_components",
-        "unrendered-components",
-    ),
-    (
-        "Unused component props",
-        "unused_component_props",
-        "unused-component-props",
-    ),
-    (
-        "Absent optional component props",
-        "absent_component_props",
-        "absent-component-props",
-    ),
-    (
-        "Unused component emits",
-        "unused_component_emits",
-        "unused-component-emits",
-    ),
-    (
-        "Unused component inputs",
-        "unused_component_inputs",
-        "unused-component-inputs",
-    ),
-    (
-        "Unused component outputs",
-        "unused_component_outputs",
-        "unused-component-outputs",
-    ),
-    (
-        "Unused Svelte events",
-        "unused_svelte_events",
-        "unused-svelte-events",
-    ),
-    (
-        "Unused Effect layers",
-        "unused_effect_layers",
-        "unused-effect-layers",
-    ),
-    (
-        "Unused tagged errors",
-        "unused_tagged_errors",
-        "unused-tagged-errors",
-    ),
-    (
-        "Unproduced catch tags",
-        "unproduced_catch_tags",
-        "unproduced-catch-tags",
-    ),
-    (
-        "Unprovided injects",
-        "unprovided_injects",
-        "unprovided-injects",
-    ),
-    (
-        "Unused load data keys",
-        "unused_load_data_keys",
-        "unused-load-data-keys",
-    ),
-    (
-        "Type-only dependencies",
-        "type_only_dependencies",
-        "type-only-dependencies",
-    ),
-    (
-        "Test-only dependencies",
-        "test_only_dependencies",
-        "test-only-dependencies",
-    ),
-    (
-        "Dev dependencies used in production",
-        "dev_dependencies_in_production",
-        "dev-dependencies-in-production",
-    ),
-    (
-        "Stale suppressions",
-        "stale_suppressions",
-        "stale-suppressions",
-    ),
-    (
-        "Unused catalog entries",
-        "unused_catalog_entries",
-        "unused-catalog-entries",
-    ),
-    (
-        "Empty catalog groups",
-        "empty_catalog_groups",
-        "empty-catalog-groups",
-    ),
-    (
-        "Unresolved catalog references",
-        "unresolved_catalog_references",
-        "unresolved-catalog-references",
-    ),
-    (
-        "Unused dependency overrides",
-        "unused_dependency_overrides",
-        "unused-dependency-overrides",
-    ),
-    (
-        "Misconfigured dependency overrides",
-        "misconfigured_dependency_overrides",
-        "misconfigured-dependency-overrides",
-    ),
-];
-
-fn dead_code_docs(anchor: &str) -> String {
-    format!("{DEAD_CODE_DOCS}#{anchor}")
+/// Rule page of a finding code.
+fn rule_page(code: &str) -> String {
+    format!("{RULES_DOCS}{code}/")
 }
 
 fn dead_code_category_table(env: &Value) -> String {
     DEAD_CODE_CATEGORIES
         .iter()
-        .filter_map(|(name, key, anchor)| {
+        .filter_map(|(name, key, code)| {
             let n = arr(env, key)
                 .filter(|item| {
                     !fallow_types::results::ERROR_ONLY_RESULT_KEYS.contains(key)
                         || s(item, "effective_severity") == "error"
                 })
                 .count();
-            (n > 0).then(|| format!("| [{name}]({}) | {n} |", dead_code_docs(anchor)))
+            (n > 0).then(|| format!("| [{name}]({}) | {n} |", rule_page(code)))
         })
         .collect::<Vec<_>>()
         .join("\n")
 }
 
 // ---------------------------------------------------------------------------
-// summary-check.jq
+// Check summary
 // ---------------------------------------------------------------------------
 
 struct SectionSpec {
@@ -613,254 +381,6 @@ fn check_workspace_context(item: &Value) -> String {
     }
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "a flat data table of 14 per-kind row templates ported 1:1 from summary-check.jq; splitting would obscure the correspondence"
-)]
-fn check_sections_core() -> Vec<SectionSpec> {
-    vec![
-        SectionSpec {
-            name: "Unused files",
-            key: "unused_files",
-            header: "Files not reachable from any entry point.\n\n| File |\n|------|\n",
-            row: |it| format!("| {}{} |", code_cell(it, "path"), caveat_cell_suffix(it)),
-        },
-        SectionSpec {
-            name: "Unused exports",
-            key: "unused_exports",
-            header: "Exported symbols with no known consumers.\n\n| File | Line | Export |\n|------|-----:|--------|\n",
-            row: |it| {
-                format!(
-                    "| {} | {} | {}{}{} |",
-                    code_cell(it, "path"),
-                    num(it, "line"),
-                    code_cell(it, "export_name"),
-                    if b(it, "is_re_export") {
-                        " *(re-export)*"
-                    } else {
-                        ""
-                    },
-                    caveat_cell_suffix(it),
-                )
-            },
-        },
-        SectionSpec {
-            name: "Unused types",
-            key: "unused_types",
-            header: "Type exports with no known consumers.\n\n| File | Line | Type |\n|------|-----:|------|\n",
-            row: |it| {
-                format!(
-                    "| {} | {} | {}{} |",
-                    code_cell(it, "path"),
-                    num(it, "line"),
-                    code_cell(it, "export_name"),
-                    caveat_cell_suffix(it),
-                )
-            },
-        },
-        SectionSpec {
-            name: "Private type leaks",
-            key: "private_type_leaks",
-            header: "Exported signatures that reference same-file private types.\n\n| File | Line | Export | Private type |\n|------|-----:|--------|--------------|\n",
-            row: |it| {
-                format!(
-                    "| {} | {} | {} | {} |",
-                    code_cell(it, "path"),
-                    num(it, "line"),
-                    code_cell(it, "export_name"),
-                    code_cell(it, "type_name"),
-                )
-            },
-        },
-        SectionSpec {
-            name: "Deprecated exports in use",
-            key: "deprecated_exports_in_use",
-            header: "Exports marked `@deprecated` that still have consumers.\n\n| File | Line | Export | Consumers |\n|------|-----:|--------|----------:|\n",
-            row: |it| {
-                format!(
-                    "| {} | {} | {} | {} |",
-                    code_cell(it, "path"),
-                    num(it, "line"),
-                    code_cell(it, "export_name"),
-                    num(it, "consumer_count"),
-                )
-            },
-        },
-        SectionSpec {
-            name: "Unused dependencies",
-            key: "unused_dependencies",
-            header: "Listed in `dependencies` but never imported by the declaring workspace.\n\n| Package | Imported elsewhere |\n|---------|--------------------|\n",
-            row: |it| {
-                format!(
-                    "| {}{} | {} |",
-                    code_cell(it, "package_name"),
-                    caveat_cell_suffix(it),
-                    check_workspace_context(it),
-                )
-            },
-        },
-        SectionSpec {
-            name: "Unused devDependencies",
-            key: "unused_dev_dependencies",
-            header: "Listed in `devDependencies` but never imported or referenced by the declaring workspace.\n\n| Package | Imported elsewhere |\n|---------|--------------------|\n",
-            row: |it| {
-                format!(
-                    "| {}{} | {} |",
-                    code_cell(it, "package_name"),
-                    caveat_cell_suffix(it),
-                    check_workspace_context(it),
-                )
-            },
-        },
-        SectionSpec {
-            name: "Unused optionalDependencies",
-            key: "unused_optional_dependencies",
-            header: "Listed in `optionalDependencies` but never imported by the declaring workspace.\n\n| Package | Imported elsewhere |\n|---------|--------------------|\n",
-            row: |it| {
-                format!(
-                    "| {}{} | {} |",
-                    code_cell(it, "package_name"),
-                    caveat_cell_suffix(it),
-                    check_workspace_context(it),
-                )
-            },
-        },
-        SectionSpec {
-            name: "Unused enum members",
-            key: "unused_enum_members",
-            header: "Enum members never referenced outside their declaration.\n\n| File | Line | Enum | Member |\n|------|-----:|------|--------|\n",
-            row: member_row,
-        },
-        SectionSpec {
-            name: "Unused class members",
-            key: "unused_class_members",
-            header: "Class methods or properties never referenced outside their class.\n\n| File | Line | Class | Member |\n|------|-----:|-------|--------|\n",
-            row: member_row,
-        },
-        SectionSpec {
-            name: "Unused store members",
-            key: "unused_store_members",
-            header: "Pinia store members (state, getter, action) never accessed by any consumer.\n\n| File | Line | Store | Member |\n|------|-----:|-------|--------|\n",
-            row: member_row,
-        },
-        SectionSpec {
-            name: "Unused namespace members",
-            key: "unused_namespace_members",
-            header: "Exported members of an exported TypeScript namespace that no code reads.\n\n| File | Line | Namespace | Member |\n|------|-----:|-----------|--------|\n",
-            row: member_row,
-        },
-        SectionSpec {
-            name: "Unresolved imports",
-            key: "unresolved_imports",
-            header: "Import paths that could not be resolved - check for missing packages or broken paths.\n\n| File | Line | Import |\n|------|-----:|--------|\n",
-            row: |it| {
-                format!(
-                    "| {} | {} | {} |",
-                    code_cell(it, "path"),
-                    num(it, "line"),
-                    code_cell(it, "specifier"),
-                )
-            },
-        },
-        SectionSpec {
-            name: "Unlisted dependencies",
-            key: "unlisted_dependencies",
-            header: "Packages imported in code but missing from `package.json`.\n\n| Package | Used in |\n|---------|--------|\n",
-            row: |it| {
-                let sites: Vec<&Value> = arr(it, "imported_from").collect();
-                let cell = if sites.is_empty() {
-                    String::new()
-                } else {
-                    let shown = sites
-                        .iter()
-                        .take(3)
-                        .map(|site| {
-                            markdown_table_code_span(&format!(
-                                "{}:{}",
-                                s(site, "path"),
-                                num(site, "line")
-                            ))
-                        })
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    let more = if sites.len() > 3 {
-                        format!(" *+{} more*", sites.len() - 3)
-                    } else {
-                        String::new()
-                    };
-                    format!("{shown}{more}")
-                };
-                format!("| {} | {cell} |", code_cell(it, "package_name"))
-            },
-        },
-        SectionSpec {
-            name: "Unlisted binaries",
-            key: "unlisted_binaries",
-            header: "Binaries that scripts or process calls run, but that no installed package provides.\n\n| Binary | Used in |\n|--------|--------|\n",
-            row: |it| {
-                let sites: Vec<&Value> = arr(it, "used_in").collect();
-                let shown = sites
-                    .iter()
-                    .take(3)
-                    .map(|site| {
-                        markdown_table_code_span(&format!(
-                            "{}:{}",
-                            s(site, "path"),
-                            num(site, "line")
-                        ))
-                    })
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                let more = if sites.len() > 3 {
-                    format!(" *+{} more*", sites.len() - 3)
-                } else {
-                    String::new()
-                };
-                format!("| {} | {shown}{more} |", code_cell(it, "binary_name"))
-            },
-        },
-        SectionSpec {
-            name: "Duplicate exports",
-            key: "duplicate_exports",
-            header: "Same export name defined in multiple files - barrel re-exports may resolve ambiguously.\n\n| Export | Locations |\n|--------|-----------|\n",
-            row: |it| {
-                let locations: Vec<&Value> = arr(it, "locations").collect();
-                let shown = locations
-                    .iter()
-                    .take(3)
-                    .map(|location| {
-                        markdown_table_code_span(&format!(
-                            "{}:{}",
-                            s(location, "path"),
-                            num(location, "line")
-                        ))
-                    })
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                let more = if locations.len() > 3 {
-                    format!(" *+{} more*", locations.len() - 3)
-                } else {
-                    String::new()
-                };
-                format!("| {} | {shown}{more} |", code_cell(it, "export_name"))
-            },
-        },
-        SectionSpec {
-            name: "Circular dependencies",
-            key: "circular_dependencies",
-            header: "Import cycles that can cause initialization failures and prevent tree-shaking.\n\n| Cycle | Length |\n|-------|-------:|\n",
-            row: |it| {
-                let cycle = arr(it, "files")
-                    .filter_map(Value::as_str)
-                    .map(markdown_table_code_span)
-                    .collect::<Vec<_>>()
-                    .join(" \u{2192} ");
-                format!("| {cycle} | {} |", num(it, "length"))
-            },
-        },
-    ]
-}
-
 /// Shared by the enum, class, and store member sections. `caveat_cell_suffix`
 /// renders nothing for an array the analysis pass does not stamp, so the three
 /// sections stay correct without each knowing which set it belongs to, and a
@@ -868,7 +388,7 @@ fn check_sections_core() -> Vec<SectionSpec> {
 fn member_row(it: &Value) -> String {
     format!(
         "| {} | {} | {} | {}{} |",
-        code_cell(it, "path"),
+        path_cell(it, "path"),
         num(it, "line"),
         code_cell(it, "parent_name"),
         code_cell(it, "member_name"),
@@ -884,180 +404,7 @@ fn plain_join(item: &Value, key: &str, separator: &str) -> String {
 }
 
 fn path_line_cell(it: &Value) -> String {
-    markdown_table_code_span(&format!("{}:{}", s(it, "path"), num(it, "line")))
-}
-
-#[expect(
-    clippy::too_many_lines,
-    reason = "a flat data table of 14 per-kind row templates ported 1:1 from summary-check.jq; splitting would obscure the correspondence"
-)]
-fn check_sections_frameworks_and_hygiene() -> Vec<SectionSpec> {
-    vec![
-        SectionSpec {
-            name: "Unrendered components",
-            key: "unrendered_components",
-            header: "Vue/Svelte components reachable in the module graph but rendered nowhere: no tag, no dynamic binding, no registration. A barrel re-export keeps them alive even though nothing instantiates them.\n\n| File | Component | Framework |\n|------|-----------|-----------|\n",
-            row: |it| {
-                format!(
-                    "| {} | {} | {} |",
-                    path_line_cell(it),
-                    code_cell(it, "component_name"),
-                    markdown_table_text(s(it, "framework")),
-                )
-            },
-        },
-        SectionSpec {
-            name: "Absent optional component props",
-            key: "absent_component_props",
-            header: "Known reachable callers omit this used optional prop. Review defaults and API intent manually; static analysis does not prove runtime unreachability.\n\n| File | Component prop | Default | Inspected callers |\n|------|----------------|---------|-------------------|\n",
-            row: |it| {
-                let callers = arr(it, "inspected_call_sites")
-                    .map(path_line_cell)
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                format!(
-                    "| {} | {} | {} | {} |",
-                    path_line_cell(it),
-                    component_member_item(it, "prop_name"),
-                    if it.get("has_default").and_then(Value::as_bool) == Some(true) {
-                        "present"
-                    } else {
-                        "absent"
-                    },
-                    callers
-                )
-            },
-        },
-        SectionSpec {
-            name: "Unused component props",
-            key: "unused_component_props",
-            header: "Vue `defineProps` props referenced nowhere inside their own single-file component (neither script nor template).\n\n| File | Component | Prop |\n|------|-----------|------|\n",
-            row: |it| component_detail_row(it, "prop_name"),
-        },
-        SectionSpec {
-            name: "Unused component emits",
-            key: "unused_component_emits",
-            header: "Vue `defineEmits` events emitted nowhere inside their own single-file component (no matching `emit()` call).\n\n| File | Component | Event |\n|------|-----------|-------|\n",
-            row: |it| component_detail_row(it, "emit_name"),
-        },
-        SectionSpec {
-            name: "Unused component inputs",
-            key: "unused_component_inputs",
-            header: "Angular `@Input()` / signal `input()` declarations read nowhere inside their own component (neither class body nor template).\n\n| File | Component | Input |\n|------|-----------|-------|\n",
-            row: |it| component_detail_row(it, "input_name"),
-        },
-        SectionSpec {
-            name: "Unused component outputs",
-            key: "unused_component_outputs",
-            header: "Angular `@Output()` / signal `output()` declarations emitted nowhere inside their own component (no matching `emit()` call).\n\n| File | Component | Output |\n|------|-----------|--------|\n",
-            row: |it| component_detail_row(it, "output_name"),
-        },
-        SectionSpec {
-            name: "Unused Svelte events",
-            key: "unused_svelte_events",
-            header: "Svelte components dispatching a `createEventDispatcher` event listened to nowhere in the project (cross-file dead-output direction).\n\n| File | Component | Event |\n|------|-----------|-------|\n",
-            row: |it| component_detail_row(it, "event_name"),
-        },
-        SectionSpec {
-            name: "Duplicate export aliases",
-            key: "duplicate_export_aliases",
-            header: "One binding exported under two or more names in one file.\n\n| File | Binding | Names |\n|------|---------|-------|\n",
-            row: |it| {
-                let names = arr(it, "export_names")
-                    .filter_map(Value::as_str)
-                    .map(markdown_table_code_span)
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                format!(
-                    "| {} | {} | {names} |",
-                    path_line_cell(it),
-                    code_cell(it, "local_name")
-                )
-            },
-        },
-        SectionSpec {
-            name: "Unused Effect layers",
-            key: "unused_effect_layers",
-            header: "Effect layers composed only into layers that nothing uses.\n\n| File | Layer |\n|------|-------|\n",
-            row: |it| format!("| {} | {} |", path_line_cell(it), code_cell(it, "name")),
-        },
-        SectionSpec {
-            name: "Unused tagged errors",
-            key: "unused_tagged_errors",
-            header: "Effect tagged errors that no code constructs or fails with.\n\n| File | Class | Tag |\n|------|-------|-----|\n",
-            row: |it| {
-                format!(
-                    "| {} | {} | {} |",
-                    path_line_cell(it),
-                    code_cell(it, "name"),
-                    code_cell(it, "tag")
-                )
-            },
-        },
-        SectionSpec {
-            name: "Unproduced catch tags",
-            key: "unproduced_catch_tags",
-            header: "`catchTag` handlers for a project tag that no code produces.\n\n| File | Tag |\n|------|-----|\n",
-            row: |it| format!("| {} | {} |", path_line_cell(it), code_cell(it, "tag")),
-        },
-        SectionSpec {
-            name: "Unprovided injects",
-            key: "unprovided_injects",
-            header: "Vue `inject` / Svelte `getContext` calls for a key that no ancestor `provide` / `setContext` supplies.\n\n| File | Key | Framework |\n|------|-----|-----------|\n",
-            row: |it| {
-                format!(
-                    "| {} | {} | {} |",
-                    path_line_cell(it),
-                    code_cell(it, "key_name"),
-                    markdown_table_text(s(it, "framework")),
-                )
-            },
-        },
-        SectionSpec {
-            name: "Unused load data keys",
-            key: "unused_load_data_keys",
-            header: "SvelteKit `load()` return-object keys read by no consumer (neither the sibling `+page.svelte` nor `$page.data`). The key runs a real server fetch / DB cost per request for data nothing renders.\n\n| File | Route | Key |\n|------|-------|-----|\n",
-            row: |it| {
-                format!(
-                    "| {} | {} | {} |",
-                    path_line_cell(it),
-                    code_cell(it, "route_dir"),
-                    code_cell(it, "key_name"),
-                )
-            },
-        },
-        SectionSpec {
-            name: "Type-only dependencies",
-            key: "type_only_dependencies",
-            header: "Dependencies only used for type imports - consider moving to `devDependencies`.\n\n| Package |\n|---------|\n",
-            row: package_row,
-        },
-        SectionSpec {
-            name: "Test-only dependencies",
-            key: "test_only_dependencies",
-            header: "Production dependencies only imported by test files - consider moving to `devDependencies`.\n\n| Package |\n|---------|\n",
-            row: package_row,
-        },
-        SectionSpec {
-            name: "Dev dependencies used in production",
-            key: "dev_dependencies_in_production",
-            header: "`devDependencies` imported by production code at runtime - consider moving to `dependencies` so a production-only install does not break.\n\n| Package |\n|---------|\n",
-            row: package_row,
-        },
-        SectionSpec {
-            name: "Stale suppressions",
-            key: "stale_suppressions",
-            header: "Suppression comments or JSDoc tags that no longer match any active issue.\n\n| File | Line | Description |\n|------|-----:|-------------|\n",
-            row: |it| {
-                format!(
-                    "| {} | {} | {} |",
-                    code_cell(it, "path"),
-                    num(it, "line"),
-                    stale_suppression_description(it),
-                )
-            },
-        },
-    ]
+    rel_path_line_cell(it, "path")
 }
 
 fn component_detail_row(it: &Value, detail_key: &str) -> String {
@@ -1074,96 +421,7 @@ fn package_row(it: &Value) -> String {
 }
 
 fn stale_suppression_description(it: &Value) -> String {
-    let origin = it.get("origin").cloned().unwrap_or(Value::Null);
-    if s(&origin, "type") == "jsdoc_tag" {
-        return format!(
-            "`@expected-unused` on {}",
-            code_cell(&origin, "export_name")
-        );
-    }
-    if origin.get("kind_known").and_then(Value::as_bool) == Some(false) {
-        return format!("unknown kind {}", code_cell(&origin, "issue_kind"));
-    }
-    match origin.get("issue_kind").and_then(Value::as_str) {
-        Some(kind) => markdown_table_code_span(kind),
-        None => "blanket".to_owned(),
-    }
-}
-
-fn check_sections_catalog() -> Vec<SectionSpec> {
-    vec![
-        SectionSpec {
-            name: "Unused catalog entries",
-            key: "unused_catalog_entries",
-            header: "pnpm catalog entries not referenced by any workspace package.\n\n| Entry | Catalog | Location | Hardcoded consumers |\n|-------|---------|----------|---------------------|\n",
-            row: |it| {
-                format!(
-                    "| {} | {} | {} | {} |",
-                    code_cell(it, "entry_name"),
-                    code_cell(it, "catalog_name"),
-                    path_line_cell(it),
-                    backtick_join(it, "hardcoded_consumers"),
-                )
-            },
-        },
-        SectionSpec {
-            name: "Empty catalog groups",
-            key: "empty_catalog_groups",
-            header: "Named pnpm catalog groups with no entries.\n\n| Catalog | Location |\n|---------|----------|\n",
-            row: |it| {
-                format!(
-                    "| {} | {} |",
-                    code_cell(it, "catalog_name"),
-                    path_line_cell(it)
-                )
-            },
-        },
-        SectionSpec {
-            name: "Unresolved catalog references",
-            key: "unresolved_catalog_references",
-            header: "Workspace `package.json` references to catalogs that do not declare the package. `pnpm install` will fail until each entry is added to its named catalog or the reference is switched.\n\n| Entry | Catalog | Location | Available in |\n|-------|---------|----------|--------------|\n",
-            row: |it| {
-                format!(
-                    "| {} | {} | {} | {} |",
-                    code_cell(it, "entry_name"),
-                    code_cell(it, "catalog_name"),
-                    path_line_cell(it),
-                    backtick_join(it, "available_in_catalogs"),
-                )
-            },
-        },
-        SectionSpec {
-            name: "Unused dependency overrides",
-            key: "unused_dependency_overrides",
-            header: "Package-manager override entries forcing a version no workspace package depends on. Some entries may be intentional pins for transitive CVEs; the hint column flags those.\n\n| Override | Forces | Source | Location | Hint |\n|----------|--------|--------|----------|------|\n",
-            row: |it| {
-                format!(
-                    "| {} | {} -> {} | {} | {} | {} |",
-                    code_cell(it, "raw_key"),
-                    code_cell(it, "target_package"),
-                    code_cell(it, "version_range"),
-                    code_cell(it, "source"),
-                    path_line_cell(it),
-                    markdown_table_text(str_or(it, "hint", "")),
-                )
-            },
-        },
-        SectionSpec {
-            name: "Misconfigured dependency overrides",
-            key: "misconfigured_dependency_overrides",
-            header: "Package-manager override entries with an unparsable key or empty value. The active package manager will reject or ignore these.\n\n| Override | Value | Source | Location | Reason |\n|----------|-------|--------|----------|--------|\n",
-            row: |it| {
-                format!(
-                    "| {} | {} | {} | {} | {} |",
-                    markdown_table_code_span(str_or(it, "raw_key", "")),
-                    markdown_table_code_span(str_or(it, "raw_value", "")),
-                    code_cell(it, "source"),
-                    path_line_cell(it),
-                    markdown_table_text(str_or(it, "reason", "unparsable")),
-                )
-            },
-        },
-    ]
+    check_sections::stale_suppression_description(it)
 }
 
 fn check_tips(env: &Value) -> String {
@@ -1188,12 +446,9 @@ fn check_tips(env: &Value) -> String {
 }
 
 fn render_check_summary(env: &Value) -> String {
-    let elapsed = num(env, "elapsed_ms");
-    let total_issues = u(env, "total_issues");
-    if total_issues == 0 {
-        return format!(
-            "# Fallow Analysis\n\n> [!NOTE]\n> **No issues found** \u{b7} {elapsed}ms\n\nAll exports are used, all dependencies are declared, and no issues were detected."
-        );
+    let total_findings = u(env, "total_findings");
+    if total_findings == 0 {
+        return "## Fallow codebase report\n\n> [!NOTE]\n> **No findings found**".to_owned();
     }
     let mut sections = String::new();
     for group in [
@@ -1208,22 +463,22 @@ fn render_check_summary(env: &Value) -> String {
     }
     sections.push_str(&prop_drilling_section(env));
     sections.push_str(&component_shape_sections(env));
-    let issue_noun = if total_issues == 1 { "issue" } else { "issues" };
+    let suffix = if total_findings == 1 { "" } else { "s" };
     format!(
-        "# Fallow Analysis\n\n> [!WARNING]\n> **{total_issues} {issue_noun}** found \u{b7} {elapsed}ms\n\n| Category | Count |\n|----------|------:|\n{}\n\n---\n{sections}{}",
+        "## Fallow codebase report\n\n> [!WARNING]\n> **{total_findings} finding{suffix}** found\n\n| Category | Count |\n|----------|------:|\n{}\n\n---\n{sections}{}",
         dead_code_category_table(env),
         check_tips(env),
     )
 }
 
 // ---------------------------------------------------------------------------
-// summary-dupes.jq
+// Duplication summary
 // ---------------------------------------------------------------------------
 
-fn dupes_family_entry(family: &Value) -> String {
+fn duplication_family_entry(family: &Value) -> String {
     let files: Vec<String> = arr(family, "files")
         .filter_map(Value::as_str)
-        .map(markdown_code_span)
+        .map(|file| markdown_code_span(&display_summary_path(file)))
         .collect();
     let shown = files[..files.len().min(3)].join(", ");
     let more = if files.len() > 3 {
@@ -1250,7 +505,7 @@ fn dupes_family_entry(family: &Value) -> String {
             .map(|suggestion| {
                 format!(
                     "  - {} (~{} lines)",
-                    markdown_table_text(s(suggestion, "description")),
+                    markdown_table_prose(s(suggestion, "description")),
                     num(suggestion, "estimated_savings"),
                 )
             })
@@ -1264,7 +519,7 @@ fn dupes_family_entry(family: &Value) -> String {
 fn instance_location(instance: &Value) -> String {
     markdown_code_span(&format!(
         "{}:{}-{}",
-        s(instance, "file"),
+        display_summary_path(s(instance, "file")),
         num(instance, "start_line"),
         num(instance, "end_line"),
     ))
@@ -1347,7 +602,7 @@ fn sorted_clone_families(env: &Value) -> Vec<&Value> {
 ///
 /// `clone_groups_omitted` / `clone_families_omitted` are `0` on an untruncated
 /// run, so this is the plain array length in the common case.
-fn dupes_corpus_total(env: &Value, listed: usize, omitted_key: &str) -> usize {
+fn duplication_corpus_total(env: &Value, listed: usize, omitted_key: &str) -> usize {
     listed.saturating_add(u(env, omitted_key) as usize)
 }
 
@@ -1359,7 +614,7 @@ fn dupes_corpus_total(env: &Value, listed: usize, omitted_key: &str) -> usize {
 /// own display limit after, and a reader who acts on the listing needs the
 /// total of both. Empty when the listing is complete, which keeps an
 /// untruncated run's summary byte-identical.
-fn dupes_omission_tail(withheld: usize, capped_by_top: usize, noun: &str) -> String {
+fn duplication_omission_tail(withheld: usize, capped_by_top: usize, noun: &str) -> String {
     if withheld == 0 {
         return String::new();
     }
@@ -1371,7 +626,7 @@ fn dupes_omission_tail(withheld: usize, capped_by_top: usize, noun: &str) -> Str
     )
 }
 
-fn dupes_details(env: &Value) -> String {
+fn duplication_details(env: &Value) -> String {
     let families = sorted_clone_families(env);
     if families.is_empty() {
         let groups = sorted_clone_groups(env);
@@ -1394,8 +649,8 @@ fn dupes_details(env: &Value) -> String {
         // Subtract what this listing actually rendered, not the display limit:
         // a `--top` below the limit leaves fewer rows than 20, and measuring
         // the withholding against the limit would under-report it.
-        let total = dupes_corpus_total(env, groups.len(), "clone_groups_omitted");
-        let tail = dupes_omission_tail(
+        let total = duplication_corpus_total(env, groups.len(), "clone_groups_omitted");
+        let tail = duplication_omission_tail(
             total.saturating_sub(groups.len().min(20)),
             u(env, "clone_groups_omitted") as usize,
             "groups",
@@ -1405,11 +660,11 @@ fn dupes_details(env: &Value) -> String {
         let entries = families
             .iter()
             .take(15)
-            .map(|family| dupes_family_entry(family))
+            .map(|family| duplication_family_entry(family))
             .collect::<Vec<_>>()
             .join("\n");
-        let total = dupes_corpus_total(env, families.len(), "clone_families_omitted");
-        let tail = dupes_omission_tail(
+        let total = duplication_corpus_total(env, families.len(), "clone_families_omitted");
+        let tail = duplication_omission_tail(
             total.saturating_sub(families.len().min(15)),
             u(env, "clone_families_omitted") as usize,
             "families",
@@ -1418,19 +673,27 @@ fn dupes_details(env: &Value) -> String {
     }
 }
 
-/// Port of `summary-dupes.jq`.
 #[must_use]
-fn render_dupes_summary(env: &Value) -> String {
+fn render_duplication_summary(env: &Value) -> String {
+    let body = render_clone_summary(env);
+    let comments = duplication_comment_sections(env);
+    if comments.is_empty() {
+        body
+    } else {
+        format!("{body}\n{}", comments.trim_end())
+    }
+}
+
+fn render_clone_summary(env: &Value) -> String {
     let stats = env.get("stats").cloned().unwrap_or(Value::Null);
-    let elapsed = num(env, "elapsed_ms");
     if u(&stats, "clone_groups") == 0 {
         return format!(
-            "## Fallow - Code Duplication\n\nNo code duplication found.\n\n*Analyzed {} files in {elapsed}ms*",
+            "## Fallow duplication report\n\nNo code duplication found in {} files.",
             num(&stats, "total_files"),
         );
     }
     format!(
-        "## Fallow - Code Duplication\n\nFound **{} clone groups** ({} instances) across {} files in {elapsed}ms\n\n| Metric | Value |\n|--------|-------|\n| Files analyzed | {} |\n| Files with clones | {} |\n| Clone groups | {} |\n| Clone instances | {} |\n| Duplicated lines | {} / {} ({}%) |\n\n<details>\n<summary>View details</summary>\n\n{}\n\n</details>",
+        "## Fallow duplication report\n\nFound **{} clone groups** ({} instances) in {} files.\n\n| Metric | Value |\n|--------|-------|\n| Files analyzed | {} |\n| Files with clones | {} |\n| Clone groups | {} |\n| Clone instances | {} |\n| Duplicated lines | {} / {} ({}%) |\n\n<details>\n<summary>View details</summary>\n\n{}\n\n</details>",
         num(&stats, "clone_groups"),
         num(&stats, "clone_instances"),
         num(&stats, "files_with_clones"),
@@ -1441,12 +704,12 @@ fn render_dupes_summary(env: &Value) -> String {
         num(&stats, "duplicated_lines"),
         num(&stats, "total_lines"),
         pct(f_or_zero(&stats, "duplication_percentage")),
-        dupes_details(env),
+        duplication_details(env),
     )
 }
 
 // ---------------------------------------------------------------------------
-// summary-health.jq
+// Health summary
 // ---------------------------------------------------------------------------
 
 fn metric_delta<'v>(score_env: &'v Value, name: &str) -> Option<&'v Value> {
@@ -1457,8 +720,7 @@ fn metric_delta<'v>(score_env: &'v Value, name: &str) -> Option<&'v Value> {
         .and_then(|metrics| metrics.iter().find(|metric| s(metric, "name") == name))
 }
 
-/// The `> **Health: ...**` trend header shared by `summary-health.jq` and
-/// `summary-combined.jq`. Empty when no `health_score` block is present.
+/// The health and combined reports show a trend header if `health_score` is present.
 fn health_score_header(score_env: &Value) -> String {
     let Some(score) = score_env
         .get("health_score")
@@ -1479,7 +741,7 @@ fn health_score_header(score_env: &Value) -> String {
             .unwrap_or(Value::Null);
         let _ = write!(
             header,
-            " \u{b7} {} pts vs previous ({} {})",
+            ", {} points against the previous run ({} {})",
             signed(f_or_zero(score_delta, "delta")),
             s(&compared, "grade"),
             pct(f_or_zero(&compared, "score")),
@@ -1489,7 +751,7 @@ fn health_score_header(score_env: &Value) -> String {
         {
             let _ = write!(
                 header,
-                " \u{b7} {} {}% ({}%)",
+                ", {} {}% ({}%)",
                 s(dead_delta, "label").to_ascii_lowercase(),
                 pct(f_or_zero(dead_delta, "current")),
                 signed(f_or_zero(dead_delta, "delta")),
@@ -1503,7 +765,7 @@ fn health_score_header(score_env: &Value) -> String {
         {
             let _ = write!(
                 header,
-                " \u{b7} {} {} ({})",
+                ", {} {} ({})",
                 s(cx_delta, "label").to_ascii_lowercase(),
                 pct(f_or_zero(cx_delta, "current")),
                 signed(f_or_zero(cx_delta, "delta")),
@@ -1536,27 +798,30 @@ fn health_score_header(score_env: &Value) -> String {
     header
 }
 
-fn exceeded_marker(it: &Value, needles: &[&str]) -> &'static str {
+/// A metric value, in bold when the finding exceeded the threshold of that
+/// metric.
+fn metric_cell(it: &Value, key: &str, needles: &[&str]) -> String {
+    let value = num(it, key);
     let exceeded = s(it, "exceeded");
     if needles.iter().any(|needle| exceeded.contains(needle)) {
-        " **!**"
+        format!("**{value}**")
     } else {
-        ""
+        value
     }
 }
 
 fn crap_cell(it: &Value) -> String {
-    match it.get("crap").filter(|crap| !crap.is_null()) {
-        None => "-".to_owned(),
-        Some(crap) => format!("{}{}", fmt_num(crap), exceeded_marker(it, &["crap", "all"])),
+    if it.get("crap").is_none_or(Value::is_null) {
+        return "-".to_owned();
     }
+    metric_cell(it, "crap", &["crap", "all"])
 }
 
 fn complexity_table_row(it: &Value) -> String {
     if s(it, "exceeded") == "file_lines" {
         // A file-length finding has no complexity values of its own.
         return format!(
-            "| {} | {} | {} | - | - | - | {} **!** (threshold: {}) |",
+            "| {} | {} | {} | - | - | - | **{}** (threshold: {}) |",
             path_line_cell(it),
             code_cell(it, "name"),
             markdown_table_text(str_or(it, "severity", "moderate")),
@@ -1565,14 +830,12 @@ fn complexity_table_row(it: &Value) -> String {
         );
     }
     format!(
-        "| {} | {} | {} | {}{} | {}{} | {} | {} |",
+        "| {} | {} | {} | {} | {} | {} | {} |",
         path_line_cell(it),
         code_cell(it, "name"),
         markdown_table_text(str_or(it, "severity", "moderate")),
-        num(it, "cyclomatic"),
-        exceeded_marker(it, &["cyclomatic", "both", "all"]),
-        num(it, "cognitive"),
-        exceeded_marker(it, &["cognitive", "both", "all"]),
+        metric_cell(it, "cyclomatic", &["cyclomatic", "both", "all"]),
+        metric_cell(it, "cognitive", &["cognitive", "both", "all"]),
         crap_cell(it),
         num(it, "line_count"),
     )
@@ -1580,17 +843,26 @@ fn complexity_table_row(it: &Value) -> String {
 
 const COMPLEXITY_TABLE_HEADER: &str = "| File | Function | Severity | Cyclomatic | Cognitive | CRAP | Lines |\n|:-----|:---------|:---------|:-----------|:----------|:-----|:------|\n";
 
+fn count_word<'a>(rendered_count: &str, singular: &'a str, plural: &'a str) -> &'a str {
+    if rendered_count == "1" {
+        singular
+    } else {
+        plural
+    }
+}
+
 fn health_thresholds_footer(env: &Value) -> String {
     let summary = env.get("summary").cloned().unwrap_or(Value::Null);
+    let files = num(&summary, "files_analyzed");
+    let functions = num(&summary, "functions_analyzed");
     let file_lines = summary
         .get("max_file_lines_threshold")
         .filter(|value| !value.is_null())
-        .map(|value| format!(", file lines > {}", fmt_num(value)))
-        .unwrap_or_default();
+        .map_or_default(|value| format!(", file lines > {}", fmt_num(value)));
     format!(
-        "\n\n**!** marks the dimension that breached.\n\n**{}** files, **{}** functions analyzed (thresholds: cyclomatic > {}, cognitive > {}, CRAP >= {}{file_lines})",
-        num(&summary, "files_analyzed"),
-        num(&summary, "functions_analyzed"),
+        "\n\nA bold value exceeds its threshold.\n\n**{files}** {}, **{functions}** {} analyzed (thresholds: cyclomatic > {}, cognitive > {}, CRAP >= {}{file_lines})",
+        count_word(&files, "file", "files"),
+        count_word(&functions, "function", "functions"),
         num(&summary, "max_cyclomatic_threshold"),
         num(&summary, "max_cognitive_threshold"),
         threshold_or(&summary, "max_crap_threshold", "30"),
@@ -1604,13 +876,23 @@ fn threshold_or(summary: &Value, key: &str, default: &str) -> String {
         .map_or_else(|| default.to_owned(), fmt_num)
 }
 
-fn complexity_rows(findings: &[&Value], cap: usize) -> String {
-    findings
+/// The rows of the complexity table and the note for the rows above `cap`.
+fn complexity_rows(env: &Value, cap: usize) -> String {
+    let rows = fallow_output::json_function_rows(arr(env, "findings"));
+    let mut table = rows
         .iter()
         .take(cap)
-        .map(|finding| complexity_table_row(finding))
+        .map(complexity_table_row)
         .collect::<Vec<_>>()
-        .join("\n")
+        .join("\n");
+    if rows.len() > cap {
+        let _ = write!(
+            table,
+            "\n\n> {} more - run `fallow health` locally for the full list",
+            rows.len() - cap,
+        );
+    }
+    table
 }
 
 fn runtime_finding_row(it: &Value) -> String {
@@ -1643,12 +925,12 @@ fn baselined_complexity(summary: &Value) -> Option<(u64, u64)> {
     Some((remaining, accepted))
 }
 
-fn render_health_complexity_only(env: &Value, complex: usize, elapsed: &str) -> String {
+fn render_health_complexity_only(env: &Value, complex: usize) -> String {
     let summary = env.get("summary").cloned().unwrap_or(Value::Null);
     let above = u(&summary, "functions_above_threshold");
     let listing = complexity_listing(env, &summary, complex, above);
     if listing.count_unlisted() {
-        return render_health_complexity_not_listed(&summary, above, &listing, elapsed);
+        return render_health_complexity_not_listed(&summary, above, &listing);
     }
     let baselined = baselined_complexity(&summary).filter(|&(_, accepted)| accepted > 0);
     if complex == 0 {
@@ -1664,32 +946,24 @@ fn render_health_complexity_only(env: &Value, complex: usize, elapsed: &str) -> 
                     )
                 },
             );
+        let functions = num(&summary, "functions_analyzed");
         return format!(
-            "## Fallow - Code Complexity\n\n> [!NOTE]\n> **{headline}** \u{b7} {elapsed}ms\n\n{} functions analyzed (max cyclomatic: {}, max cognitive: {}, max CRAP: {})",
-            num(&summary, "functions_analyzed"),
+            "## Fallow health report\n\n> [!NOTE]\n> **{headline}**\n\n{functions} {} analyzed (max cyclomatic: {}, max cognitive: {}, max CRAP: {})",
+            count_word(&functions, "function", "functions"),
             num(&summary, "max_cyclomatic_threshold"),
             num(&summary, "max_cognitive_threshold"),
             threshold_or(&summary, "max_crap_threshold", "30"),
         );
     }
-    let findings: Vec<&Value> = arr(env, "findings").collect();
-    let tail = if complex > 25 {
-        format!(
-            "\n\n> {} more - run `fallow health` locally for the full list",
-            complex - 25
-        )
-    } else {
-        String::new()
-    };
     let (shown, new, baseline_note) = baselined
         .map_or((above, "", String::new()), |(remaining, accepted)| {
             (remaining, "new ", format!(" ({accepted} in the baseline)"))
         });
     format!(
-        "## Fallow - Code Complexity\n\n> [!WARNING]\n> **{shown} {new}function{} exceed{} thresholds{baseline_note}** \u{b7} {elapsed}ms\n\n{COMPLEXITY_TABLE_HEADER}{}{tail}{}",
+        "## Fallow health report\n\n> [!WARNING]\n> **{shown} {new}function{} exceed{} thresholds{baseline_note}**\n\n{COMPLEXITY_TABLE_HEADER}{}{}",
         if shown == 1 { "" } else { "s" },
         if shown == 1 { "s" } else { "" },
-        complexity_rows(&findings, 25),
+        complexity_rows(env, 25),
         health_thresholds_footer(env),
     )
 }
@@ -1701,11 +975,11 @@ fn complexity_listing(
     summary: &Value,
     complex: usize,
     above: u64,
-) -> fallow_api::ComplexityListing {
+) -> fallow_output::ComplexityListing {
     let staleness = summary
         .get("baseline_staleness")
         .filter(|value| !value.is_null());
-    fallow_api::ComplexityListing {
+    fallow_output::ComplexityListing {
         listed: complex,
         above: usize::try_from(above).unwrap_or(usize::MAX),
         // An envelope from an older fallow has no `sections`.
@@ -1729,14 +1003,14 @@ fn complexity_listing(
 fn render_health_complexity_not_listed(
     summary: &Value,
     above: u64,
-    listing: &fallow_api::ComplexityListing,
-    elapsed: &str,
+    listing: &fallow_output::ComplexityListing,
 ) -> String {
+    let functions = num(summary, "functions_analyzed");
     format!(
-        "## Fallow - Code Complexity\n\n> [!NOTE]\n> **{above} function{} exceed{} thresholds** \u{b7} {elapsed}ms\n\n{} functions analyzed (max cyclomatic: {}, max cognitive: {}, max CRAP: {}). {}",
+        "## Fallow health report\n\n> [!NOTE]\n> **{above} function{} exceed{} thresholds**\n\n{functions} {} analyzed (max cyclomatic: {}, max cognitive: {}, max CRAP: {}). {}",
         if above == 1 { "" } else { "s" },
         if above == 1 { "s" } else { "" },
-        num(summary, "functions_analyzed"),
+        count_word(&functions, "function", "functions"),
         num(summary, "max_cyclomatic_threshold"),
         num(summary, "max_cognitive_threshold"),
         threshold_or(summary, "max_crap_threshold", "30"),
@@ -1762,104 +1036,22 @@ fn prod_phrase(complex: usize, prod: usize) -> String {
     }
 }
 
-fn render_health_with_runtime(env: &Value, complex: usize, elapsed: &str) -> String {
-    let runtime = env.get("runtime_coverage").cloned().unwrap_or(Value::Null);
-    let prod_findings: Vec<&Value> = arr(&runtime, "findings").collect();
-    let hot_paths: Vec<&Value> = arr(&runtime, "hot_paths").collect();
-    let prod = prod_findings.len();
-    let hot = hot_paths.len();
-    let mut out = String::from("## Fallow - Health\n\n");
-    if complex == 0 && prod == 0 {
-        let _ = write!(
-            out,
-            "> [!NOTE]\n> **No failing health findings** \u{b7} {elapsed}ms\n\n"
-        );
-    } else {
-        let _ = write!(
-            out,
-            "> [!WARNING]\n> **{}** \u{b7} {elapsed}ms\n\n",
-            prod_phrase(complex, prod),
-        );
-    }
-    if complex > 0 {
-        let findings: Vec<&Value> = arr(env, "findings").collect();
-        let _ = write!(
-            out,
-            "### Complexity\n\n{COMPLEXITY_TABLE_HEADER}{}",
-            complexity_rows(&findings, 25),
-        );
-        if complex > 25 {
-            let _ = write!(
-                out,
-                "\n\n> {} more complexity findings - run `fallow health` locally for the full list",
-                complex - 25,
-            );
-        }
-    }
-    if prod > 0 {
-        if complex > 0 {
-            out.push_str("\n\n");
-        }
-        out.push_str("### Runtime Coverage\n\n| File | Function | Verdict | Invocations | Confidence |\n|:-----|:---------|:--------|------------:|:-----------|\n");
-        out.push_str(
-            &prod_findings
-                .iter()
-                .take(25)
-                .map(|finding| runtime_finding_row(finding))
-                .collect::<Vec<_>>()
-                .join("\n"),
-        );
-        if prod > 25 {
-            let _ = write!(
-                out,
-                "\n\n> {} more runtime coverage findings - run `fallow health` locally for the full list",
-                prod - 25,
-            );
-        }
-    }
-    if hot > 0 {
-        if complex > 0 || prod > 0 {
-            out.push_str("\n\n");
-        }
-        out.push_str("### Hot Paths\n\n| File | Function | Invocations | Percentile |\n|:-----|:---------|------------:|-----------:|\n");
-        out.push_str(
-            &hot_paths
-                .iter()
-                .take(10)
-                .map(|path| {
-                    format!(
-                        "| {} | {} | {} | {} |",
-                        path_line_cell(path),
-                        code_cell(path, "function"),
-                        num(path, "invocations"),
-                        num(path, "percentile"),
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join("\n"),
-        );
-        if hot > 10 {
-            let _ = write!(out, "\n\n> {} more hot paths in the full report", hot - 10);
-        }
-    }
-    out.push_str(&health_runtime_footer(env, complex, prod, hot, &runtime));
-    out
-}
-
-/// Port of `summary-health.jq`.
 #[must_use]
 fn render_health_summary(env: &Value) -> String {
-    let elapsed = num(env, "elapsed_ms");
     let complex = arr(env, "findings").count();
-    let runtime = env.get("runtime_coverage").cloned().unwrap_or(Value::Null);
-    let prod = arr(&runtime, "findings").count();
-    let hot = arr(&runtime, "hot_paths").count();
-    let body = if prod == 0 && hot == 0 {
-        render_health_complexity_only(env, complex, &elapsed)
+    let mut body = if has_runtime_rows(&env["runtime_coverage"]) {
+        render_health_with_runtime(env, complex)
     } else {
-        render_health_with_runtime(env, complex, &elapsed)
+        render_health_complexity_only(env, complex)
     };
-    let groups = fallow_api::build_health_groups_markdown(env, "");
+    let comments = health_comment_sections(env);
+    if !comments.is_empty() {
+        let _ = write!(body, "\n{}", comments.trim_end());
+    }
+    if gate_failed_on_unlisted_finding(env) {
+        body.push_str("\n\n> [!WARNING]\n> The `health-findings` gate failed on a finding that this summary does not list. Run `fallow health --complexity` to see complexity findings and invalid threshold override comments, or `fallow health --css` to see styling findings.");
+    }
+    let groups = fallow_output::build_health_groups_markdown(env, "");
     if groups.is_empty() {
         format!("{}{body}", health_score_header(env))
     } else {
@@ -1868,12 +1060,12 @@ fn render_health_summary(env: &Value) -> String {
 }
 
 // ---------------------------------------------------------------------------
-// summary-audit.jq
+// Audit summary
 // ---------------------------------------------------------------------------
 
 const fn audit_verdict_label(verdict: &str) -> &'static str {
     match verdict.as_bytes() {
-        b"fail" => "[!WARNING]\n> **Audit failed**",
+        b"fail" => "[!CAUTION]\n> **Audit failed**",
         b"warn" => "[!WARNING]\n> **Audit passed with warnings**",
         _ => "[!NOTE]\n> **Audit passed**",
     }
@@ -1973,7 +1165,7 @@ fn audit_row(kind: &'static str, location: String, item: String, finding: &Value
 
 type AuditRowSpec = (&'static str, &'static str, fn(&Value) -> String);
 
-/// jq order positions 2-11: exports, types, leaks, dependencies, members,
+/// Exports, types, leaks, dependencies, members,
 /// unresolved imports.
 const AUDIT_EXPORT_DEP_ROWS: &[AuditRowSpec] = &[
     ("Unused export", "unused_exports", |it| {
@@ -2012,13 +1204,21 @@ const AUDIT_EXPORT_DEP_ROWS: &[AuditRowSpec] = &[
         "unused_namespace_members",
         member_item,
     ),
+    (
+        "Unused protected class member",
+        "unused_protected_class_members",
+        member_item,
+    ),
+    ("Namespace escape", "namespace_escapes", |it| {
+        code_cell(it, "local_name")
+    }),
     ("Unused store member", "unused_store_members", member_item),
     ("Unresolved import", "unresolved_imports", |it| {
         code_cell(it, "specifier")
     }),
 ];
 
-/// jq order positions 26-33: component-model kinds.
+/// Component-model kinds.
 const AUDIT_COMPONENT_ROWS: &[AuditRowSpec] = &[
     ("Unrendered component", "unrendered_components", |it| {
         format!(
@@ -2035,6 +1235,20 @@ const AUDIT_COMPONENT_ROWS: &[AuditRowSpec] = &[
         "absent_component_props",
         |it| component_member_item(it, "prop_name"),
     ),
+    ("Unused return key", "unused_return_keys", |it| {
+        markdown_table_code_span(&format!(
+            "{}().{}",
+            s(it, "function_name"),
+            s(it, "key_name")
+        ))
+    }),
+    ("Constant parameter", "constant_parameters", |it| {
+        markdown_table_code_span(&format!(
+            "{}({})",
+            s(it, "function_name"),
+            crate::report::github::constant_parameter_label(it)
+        ))
+    }),
     ("Unused component emit", "unused_component_emits", |it| {
         format!(
             "{} emit {}",
@@ -2082,12 +1296,17 @@ const AUDIT_COMPONENT_ROWS: &[AuditRowSpec] = &[
             markdown_table_text(s(it, "framework"))
         )
     }),
+    (
+        "Write outside a transaction",
+        "writes_outside_transaction",
+        |it| code_cell(it, "callee"),
+    ),
     ("Unused load data key", "unused_load_data_keys", |it| {
         code_cell(it, "key_name")
     }),
 ];
 
-/// jq order positions 34-42: dependency hygiene, suppressions, catalog.
+/// Dependency hygiene, suppressions, catalog.
 const AUDIT_HYGIENE_ROWS: &[AuditRowSpec] = &[
     ("Type-only dependency", "type_only_dependencies", |it| {
         code_cell(it, "package_name")
@@ -2173,103 +1392,14 @@ fn first_import_site(it: &Value) -> String {
         |site| {
             markdown_table_code_span(&format!(
                 "{}:{}",
-                rel_path_absolute_only(s(site, "path")),
+                display_summary_path(s(site, "path")),
                 num(site, "line"),
             ))
         },
     )
 }
 
-/// jq order positions 12-15: unlisted dependencies, duplicate exports,
-/// circular dependencies, re-export cycles.
-fn audit_rows_graph(dead_code: &Value, rows: &mut Vec<AuditRow>) {
-    for it in arr(dead_code, "unlisted_dependencies") {
-        rows.push(audit_row(
-            "Unlisted dependency",
-            first_import_site(it),
-            code_cell(it, "package_name"),
-            it,
-        ));
-    }
-    for it in arr(dead_code, "unlisted_binaries") {
-        let site = arr(it, "used_in").next().map_or_else(String::new, |site| {
-            markdown_table_code_span(&format!(
-                "{}:{}",
-                rel_path_absolute_only(s(site, "path")),
-                num(site, "line"),
-            ))
-        });
-        rows.push(audit_row(
-            "Unlisted binary",
-            site,
-            code_cell(it, "binary_name"),
-            it,
-        ));
-    }
-    for it in arr(dead_code, "duplicate_exports") {
-        let location = arr(it, "locations")
-            .take(3)
-            .map(|loc| {
-                markdown_table_code_span(&format!(
-                    "{}:{}",
-                    rel_path_absolute_only(s(loc, "path")),
-                    num(loc, "line")
-                ))
-            })
-            .collect::<Vec<_>>()
-            .join(", ");
-        rows.push(audit_row(
-            "Duplicate export",
-            location,
-            code_cell(it, "export_name"),
-            it,
-        ));
-    }
-    for it in arr(dead_code, "circular_dependencies") {
-        let location = arr(it, "files")
-            .filter_map(Value::as_str)
-            .map(|file| markdown_table_code_span(&rel_path_absolute_only(file)))
-            .collect::<Vec<_>>()
-            .join(" -> ");
-        rows.push(audit_row(
-            "Circular dependency",
-            location,
-            "cycle".to_owned(),
-            it,
-        ));
-    }
-    for it in arr(dead_code, "re_export_cycles") {
-        let location = arr(it, "files")
-            .filter_map(Value::as_str)
-            .map(|file| markdown_table_code_span(&rel_path_absolute_only(file)))
-            .collect::<Vec<_>>()
-            .join(" <-> ");
-        rows.push(audit_row(
-            "Re-export cycle",
-            location,
-            markdown_table_text(str_or(it, "kind", "cycle")),
-            it,
-        ));
-    }
-    for it in arr(dead_code, "package_cycles") {
-        let location = arr(it, "packages")
-            .filter_map(Value::as_str)
-            .map(markdown_table_code_span)
-            .collect::<Vec<_>>()
-            .join(" -> ");
-        let detail = if it.get("group_truncated").and_then(Value::as_bool) == Some(true) {
-            format!(
-                "cycle ({})",
-                fallow_types::results::PackageCycle::GROUP_TRUNCATED_NOTE
-            )
-        } else {
-            "cycle".to_owned()
-        };
-        rows.push(audit_row("Package cycle", location, detail, it));
-    }
-}
-
-/// jq order positions 16-19: boundary and policy kinds.
+/// Boundary and policy kinds.
 fn audit_rows_boundaries(dead_code: &Value, rows: &mut Vec<AuditRow>) {
     for it in arr(dead_code, "boundary_violations") {
         rows.push(audit_row(
@@ -2317,74 +1447,13 @@ fn audit_rows_boundaries(dead_code: &Value, rows: &mut Vec<AuditRow>) {
     }
 }
 
-/// jq order positions 20-25: RSC/Next.js kinds, including unused server
-/// actions between misplaced directives and route collisions.
-fn audit_rows_frameworks(dead_code: &Value, rows: &mut Vec<AuditRow>) {
-    for it in arr(dead_code, "invalid_client_exports") {
-        rows.push(audit_row(
-            "Invalid client export",
-            rel_path_line_cell(it, "path"),
-            format!(
-                "{} in {}",
-                code_cell(it, "export_name"),
-                markdown_table_code_span(&format!("\"{}\"", s(it, "directive")))
-            ),
-            it,
-        ));
-    }
-    for it in arr(dead_code, "mixed_client_server_barrels") {
-        rows.push(audit_row(
-            "Mixed client/server barrel",
-            rel_path_line_cell(it, "path"),
-            format!(
-                "{} + {}",
-                code_cell(it, "client_origin"),
-                code_cell(it, "server_origin")
-            ),
-            it,
-        ));
-    }
-    for it in arr(dead_code, "misplaced_directives") {
-        rows.push(audit_row(
-            "Misplaced directive",
-            rel_path_line_cell(it, "path"),
-            markdown_table_code_span(&format!("\"{}\"", s(it, "directive"))),
-            it,
-        ));
-    }
-    for it in arr(dead_code, "unused_server_actions") {
-        rows.push(audit_row(
-            "Unused server action",
-            path_line(it),
-            code_cell(it, "action_name"),
-            it,
-        ));
-    }
-    for it in arr(dead_code, "route_collisions") {
-        rows.push(audit_row(
-            "Route collision",
-            markdown_table_code_span(&rel_path_absolute_only(s(it, "path"))),
-            code_cell(it, "url"),
-            it,
-        ));
-    }
-    for it in arr(dead_code, "dynamic_segment_name_conflicts") {
-        rows.push(audit_row(
-            "Dynamic segment conflict",
-            markdown_table_code_span(&rel_path_absolute_only(s(it, "path"))),
-            markdown_table_code_span(&plain_join(it, "conflicting_segments", ", ")),
-            it,
-        ));
-    }
-}
-
-/// Rows in `summary-audit.jq`'s `dead_code_rows` declaration order.
+/// Dead-code rows in the order of the audit summary.
 fn audit_dead_code_rows(dead_code: &Value) -> Vec<AuditRow> {
     let mut rows: Vec<AuditRow> = Vec::new();
     for it in arr(dead_code, "unused_files") {
         rows.push(audit_row(
             "Unused file",
-            markdown_table_code_span(&rel_path_absolute_only(s(it, "path"))),
+            path_cell(it, "path"),
             "-".to_owned(),
             it,
         ));
@@ -2397,47 +1466,6 @@ fn audit_dead_code_rows(dead_code: &Value) -> Vec<AuditRow> {
     audit_rows_from_table(dead_code, AUDIT_HYGIENE_ROWS, &mut rows);
     component_health::push_audit_component_health_rows(dead_code, &mut rows);
     rows
-}
-
-fn audit_complexity_section(env: &Value) -> String {
-    let complexity = env.get("complexity").cloned().unwrap_or(Value::Null);
-    let findings = sorted_audit_findings(env, &complexity, "findings");
-    if findings.is_empty() {
-        return String::new();
-    }
-    let rows = findings
-        .iter()
-        .take(15)
-        .map(|it| {
-            format!(
-                "| {} | {} | {} | {} | {} | {} | {} | {} | {} |",
-                path_line_cell(it),
-                code_cell(it, "name"),
-                complexity_status_label(it),
-                audit_rule_severity(it),
-                markdown_table_text(str_or(it, "severity", "moderate")),
-                num(it, "cyclomatic"),
-                num(it, "cognitive"),
-                markdown_table_text(str_or(it, "coverage_tier", "-")),
-                it.get("crap")
-                    .filter(|crap| !crap.is_null())
-                    .map_or_else(|| "-".to_owned(), fmt_num),
-            )
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
-    let tail = if findings.len() > 15 {
-        format!(
-            "\n\n> {} more complexity findings in the full audit report",
-            findings.len() - 15,
-        )
-    } else {
-        String::new()
-    };
-    format!(
-        "### Complexity\n\n| File | Function | Status | Rule severity | Complexity band | Cyclomatic | Cognitive | Coverage | CRAP |\n|:-----|:---------|:-------|:--------------|:----------------|:-----------|:----------|:---------|:-----|\n{rows}{tail}{}\n\n",
-        audit_coverage_model_note(&complexity),
-    )
 }
 
 /// Point at the coverage root only when the coverage file failed to join.
@@ -2507,29 +1535,24 @@ fn audit_duplication_section(env: &Value) -> String {
         .take(10)
         .map(|group| {
             let instances: Vec<&Value> = arr(group, "instances").collect();
-            let location = instances.first().map_or_else(
+            let location = clone_row_anchor(&instances).map_or_else(
                 || "-".to_owned(),
-                |first| {
-                    let file = s(first, "file");
+                |anchor| {
+                    let file = s(anchor, "file");
                     if file.is_empty() {
                         "-".to_owned()
                     } else {
-                        let start = first
+                        let start = anchor
                             .get("start_line")
                             .filter(|line| !line.is_null())
                             .map_or_else(|| "1".to_owned(), fmt_num);
-                        markdown_table_code_span(&format!(
-                            "{}:{start}",
-                            rel_path_absolute_only(file)
-                        ))
+                        markdown_table_code_span(&format!("{}:{start}", display_summary_path(file)))
                     }
                 },
             );
             let mut files: Vec<String> = instances
                 .iter()
-                .map(|instance| {
-                    markdown_table_code_span(&rel_path_absolute_only(s(instance, "file")))
-                })
+                .map(|instance| path_cell(instance, "file"))
                 .collect();
             files.sort();
             files.dedup();
@@ -2602,7 +1625,7 @@ fn audit_diff_risk_section(env: &Value) -> String {
         .iter()
         .take(15)
         .map(|finding| {
-            let path = rel_path_absolute_only(s(finding, "path"));
+            let path = display_summary_path(s(finding, "path"));
             let line = u(finding, "line");
             let location = if line > 0 {
                 format!("{path}:{line}")
@@ -2678,8 +1701,16 @@ fn audit_worsened_note(env: &Value, attribution: &Value) -> String {
     } else {
         "they make the verdict at least warn and do not fail it"
     };
+    let reason = if env["complexity"]["findings"]
+        .as_array()
+        .is_some_and(|rows| rows.iter().any(|row| row["anchor_source"] == "baseline"))
+    {
+        "exceeded the audit budget"
+    } else {
+        "got worse than the base"
+    };
     format!(
-        "> {} got worse than the base (status `worsened`): {effect}.\n\n",
+        "> {} {reason} (status `worsened`): {effect}.\n\n",
         plural_n(
             usize::try_from(count).unwrap_or(usize::MAX),
             "inherited complexity finding"
@@ -2688,15 +1719,60 @@ fn audit_worsened_note(env: &Value, attribution: &Value) -> String {
 }
 
 // ---------------------------------------------------------------------------
-// summary-security.jq
+// Security summary
 // ---------------------------------------------------------------------------
 
-/// Port of `summary-security.jq`.
+/// Sanitized candidate row extracted from a `security` envelope.
+/// Only location, kind, severity, and sink callee are read; source snippets
+/// and secret values are never read or rendered.
+pub(crate) struct SecurityDetailsRow {
+    pub location: String,
+    pub kind: String,
+    pub severity: String,
+    pub sink: String,
+}
+
+/// Rendered Markdown and aggregate counts for a `security` report.
+pub(crate) struct SecurityMarkdownSummary {
+    pub markdown: String,
+    pub candidate_count: usize,
+    pub omitted_matches: usize,
+    pub shown_findings: usize,
+    pub total_findings: usize,
+    pub gate_failed: bool,
+    pub rows: Vec<SecurityDetailsRow>,
+}
+
+impl SecurityMarkdownSummary {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.candidate_count == 0 && self.total_findings == 0 && self.omitted_matches == 0
+    }
+}
+
+/// Render the built-in sanitized security report with the active
+/// `--report-path-prefix` applied to candidate locations.
 #[must_use]
-fn render_security_summary(env: &Value) -> String {
+pub(crate) fn render_security_markdown_summary_with_prefix(
+    env: &Value,
+    max_rows: usize,
+    include_table: bool,
+    github_alerts: bool,
+) -> SecurityMarkdownSummary {
+    with_summary_path_prefix(crate::report::github::report_prefix(), || {
+        render_security_markdown_summary(env, max_rows, include_table, github_alerts)
+    })
+}
+
+#[must_use]
+fn render_security_markdown_summary(
+    env: &Value,
+    max_rows: usize,
+    include_table: bool,
+    github_alerts: bool,
+) -> SecurityMarkdownSummary {
     let findings: Vec<&Value> = arr(env, "security_findings").collect();
     let gate = env.get("gate").filter(|gate| !gate.is_null());
-    let count = gate.map_or_else(
+    let candidate_count = gate.map_or_else(
         || {
             env.get("summary")
                 .and_then(|summary| summary.get("security_findings"))
@@ -2705,20 +1781,41 @@ fn render_security_summary(env: &Value) -> String {
         },
         |gate| u(gate, "new_count") as usize,
     );
-    let mut out = String::from("## Fallow Security\n\n");
-    if count == 0 {
-        let _ = write!(
-            out,
-            "> [!NOTE]\n> **No security candidates matched** \u{b7} {}ms",
-            num(env, "elapsed_ms"),
-        );
+    let gate_failed = gate
+        .and_then(|gate| gate.get("verdict"))
+        .and_then(Value::as_str)
+        == Some("fail");
+    let omitted_matches = env
+        .get("matches_without_source_evidence")
+        .or_else(|| env.pointer("/summary/matches_without_source_evidence"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0) as usize;
+    let mut out = String::from("## Fallow security report\n\n");
+    if candidate_count == 0 {
+        if github_alerts {
+            out.push_str("> [!NOTE]\n");
+        }
+        if omitted_matches > 0 {
+            out.push_str("> **No security candidates to list**");
+        } else {
+            out.push_str("> **No security candidates matched**");
+        }
     } else {
+        if github_alerts {
+            out.push_str("> [!WARNING]\n");
+        }
         let _ = write!(
             out,
-            "> [!WARNING]\n> **{} matched** \u{b7} {}ms",
-            plural_n(count, "security candidate"),
-            num(env, "elapsed_ms"),
+            "> **{} matched**",
+            plural_n(candidate_count, "security candidate"),
         );
+    }
+    if let Some(notice) = fallow_output::security_omission_notice(omitted_matches, "`--candidates`")
+    {
+        let _ = write!(out, "\n\n{notice}");
+        if env.pointer("/_meta/scope/kind").and_then(Value::as_str) == Some("changed-files") {
+            out.push_str(" This count applies to the original scan.");
+        }
     }
     if let Some(gate) = gate {
         let _ = write!(
@@ -2729,46 +1826,83 @@ fn render_security_summary(env: &Value) -> String {
             num(gate, "new_count"),
         );
     }
-    if !findings.is_empty() {
-        let rows = findings
+    let rows = security_details_rows(&findings);
+    let shown_findings = if include_table {
+        rows.len().min(max_rows)
+    } else {
+        0
+    };
+    if shown_findings > 0 {
+        let table_rows = rows
             .iter()
-            .take(15)
-            .map(|finding| {
+            .take(shown_findings)
+            .map(|row| {
                 format!(
                     "| {} | {} | {} | {} |",
-                    path_line(finding),
-                    markdown_table_text(s(finding, "kind")),
-                    markdown_table_text(str_or(finding, "severity", "unknown")),
-                    markdown_table_code_span(
-                        finding
-                            .get("candidate")
-                            .and_then(|candidate| candidate.get("sink"))
-                            .and_then(|sink| sink.get("callee"))
-                            .and_then(Value::as_str)
-                            .unwrap_or("-")
-                    ),
+                    markdown_table_code_span(&row.location),
+                    markdown_table_text(&row.kind),
+                    markdown_table_text(&row.severity),
+                    markdown_table_code_span(&row.sink),
                 )
             })
             .collect::<Vec<_>>()
             .join("\n");
         let _ = write!(
             out,
-            "\n\n| Location | Kind | Severity | Sink |\n|:---------|:-----|:---------|:-----|\n{rows}"
+            "\n\n| Location | Kind | Severity | Sink |\n|:---------|:-----|:---------|:-----|\n{table_rows}"
         );
-        if findings.len() > 15 {
+        if rows.len() > shown_findings {
             let _ = write!(
                 out,
                 "\n\n> {} more candidates in the full report",
-                findings.len() - 15,
+                rows.len() - shown_findings,
             );
         }
     }
     out.push_str("\n\nTreat these as candidates for verification, not confirmed vulnerabilities.");
-    out
+    SecurityMarkdownSummary {
+        markdown: out,
+        candidate_count,
+        omitted_matches,
+        shown_findings,
+        total_findings: rows.len(),
+        gate_failed,
+        rows,
+    }
+}
+
+fn security_details_rows(findings: &[&Value]) -> Vec<SecurityDetailsRow> {
+    findings
+        .iter()
+        .map(|finding| {
+            let path = display_summary_path(s(finding, "path"));
+            let location = match finding.get("line").filter(|line| !line.is_null()) {
+                Some(line) => format!("{path}:{}", fmt_num(line)),
+                None => path,
+            };
+            SecurityDetailsRow {
+                location,
+                kind: s(finding, "kind").to_owned(),
+                severity: str_or(finding, "severity", "unknown").to_owned(),
+                sink: finding
+                    .get("candidate")
+                    .and_then(|candidate| candidate.get("sink"))
+                    .and_then(|sink| sink.get("callee"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("-")
+                    .to_owned(),
+            }
+        })
+        .collect()
+}
+
+#[must_use]
+fn render_security_summary(env: &Value) -> String {
+    render_security_markdown_summary(env, 15, true, true).markdown
 }
 
 // ---------------------------------------------------------------------------
-// summary-fix.jq
+// Fix summary
 // ---------------------------------------------------------------------------
 
 /// The entries of one fix type that actually landed (or, in a dry run, would).
@@ -2798,35 +1932,8 @@ fn fix_detail_block(label: &str, entries: &[&Value], row: impl Fn(&Value) -> Str
 }
 
 // ---------------------------------------------------------------------------
-// summary-combined.jq
+// Combined summary
 // ---------------------------------------------------------------------------
-
-fn file_link(links: &LinkContext, path: &str, start: &str, end: &str) -> String {
-    let display = markdown_table_code_span(&format!("{}:{start}-{end}", last_three_segments(path)));
-    if links.repo.is_empty() || links.sha.is_empty() {
-        display
-    } else {
-        format!(
-            "[{display}](https://github.com/{}/blob/{}/{}{}#L{start}-L{end})",
-            links.repo,
-            links.sha,
-            links.prefix,
-            encode_link_path(path),
-        )
-    }
-}
-
-/// Percent-encode the characters that would break a Markdown link destination
-/// or the surrounding table cell.
-fn encode_link_path(path: &str) -> String {
-    path.replace('%', "%25")
-        .replace(' ', "%20")
-        .replace('(', "%28")
-        .replace(')', "%29")
-        .replace('<', "%3C")
-        .replace('>', "%3E")
-        .replace('|', "%7C")
-}
 
 fn exceeded_priority(it: &Value) -> u8 {
     match s(it, "exceeded") {
@@ -2848,544 +1955,11 @@ fn severity_priority(it: &Value) -> u8 {
     }
 }
 
-/// jq `ranked_health_findings`: stable ascending sort by the priority tuple,
-/// then a full reverse (ties land in reverse input order).
-fn ranked_health_findings(health: &Value) -> Vec<&Value> {
-    let mut findings: Vec<&Value> = arr(health, "findings").collect();
-    findings.sort_by_key(|it| {
-        (
-            exceeded_priority(it),
-            severity_priority(it),
-            it.get("crap").is_some_and(|crap| !crap.is_null()),
-            u(it, "cyclomatic"),
-            u(it, "cognitive"),
-            u(it, "line_count"),
-        )
-    });
-    findings.reverse();
-    findings
-}
-
-const PROD_FAILING_VERDICTS: &[&str] = &["safe_to_delete", "review_required", "low_traffic"];
-
-struct CombinedCounts {
-    check: usize,
-    dupes: usize,
-    complex: usize,
-    prod_failing: usize,
-    prod_advisory: usize,
-    hot_paths: usize,
-}
-
-impl CombinedCounts {
-    fn health(&self) -> usize {
-        self.complex + self.prod_failing
-    }
-
-    fn total(&self) -> usize {
-        self.check + self.dupes + self.health()
-    }
-}
-
-fn combined_counts(env: &Value) -> CombinedCounts {
-    let check = env
-        .get("check")
-        .map_or(0, |check| u(check, "total_issues") as usize);
-    // Visible groups plus what a presentation cap withheld, NOT
-    // `stats.clone_groups`. The two differ for two unrelated reasons and only
-    // one of them belongs here: a filtered combined run leaves `stats`
-    // describing the unfiltered corpus while `clone_groups[]` holds the
-    // actionable set, and counting `stats` there reports issues a reader
-    // cannot inspect (issue #1250); a presentation cap such as `--top`
-    // truncates the array while `stats` stays right. `clone_groups_omitted`
-    // counts only the second, and no combined envelope carries it today
-    // because the bare command takes no `--top`.
-    let dupes = env.get("dupes").map_or(0, |dupes| {
-        arr(dupes, "clone_groups")
-            .count()
-            .saturating_add(u(dupes, "clone_groups_omitted") as usize)
-    });
-    let health = env.get("health").cloned().unwrap_or(Value::Null);
-    // After the baseline when one is loaded: the functions it accepts are
-    // not health findings of this run.
-    let complex = health.get("summary").map_or(0, |summary| {
-        baselined_complexity(summary).map_or_else(
-            || u(summary, "functions_above_threshold"),
-            |(remaining, _)| remaining,
-        ) as usize
-    });
-    let runtime = health
-        .get("runtime_coverage")
-        .cloned()
-        .unwrap_or(Value::Null);
-    let prod_failing = arr(&runtime, "findings")
-        .filter(|finding| PROD_FAILING_VERDICTS.contains(&s(finding, "verdict")))
-        .count();
-    let prod_advisory = arr(&runtime, "findings")
-        .filter(|finding| !PROD_FAILING_VERDICTS.contains(&s(finding, "verdict")))
-        .count();
-    let hot_paths = arr(&runtime, "hot_paths").count();
-    CombinedCounts {
-        check,
-        dupes,
-        complex,
-        prod_failing,
-        prod_advisory,
-        hot_paths,
-    }
-}
-
-fn hot_path_label(env: &Value, n: usize) -> String {
-    let touched = env
-        .get("health")
-        .and_then(|health| health.get("runtime_coverage"))
-        .is_some_and(|runtime| s(runtime, "verdict") == "hot-path-touched");
-    let plural = if n == 1 { "" } else { "s" };
-    if touched {
-        format!("hot path{plural} touched")
-    } else {
-        format!("hot path{plural}")
-    }
-}
-
-fn combined_zero_case(env: &Value, counts: &CombinedCounts) -> String {
-    let vitals = env
-        .get("health")
-        .and_then(|health| health.get("vital_signs"))
-        .cloned()
-        .unwrap_or(Value::Null);
-    let mut out = String::from("# \u{1F33F} Fallow\n\n");
-    if counts.prod_advisory > 0 || counts.hot_paths > 0 {
-        out.push_str(
-            "> [!NOTE]\n> **Quality gate passed**\n\n:white_check_mark: No code issues \u{b7} :white_check_mark: No duplication \u{b7} :white_check_mark: No blocking health findings",
-        );
-        if counts.prod_advisory > 0 {
-            let _ = write!(
-                out,
-                " \u{b7} :information_source: **{}** runtime coverage advisory finding{}",
-                counts.prod_advisory,
-                if counts.prod_advisory == 1 { "" } else { "s" },
-            );
-        }
-        if counts.hot_paths > 0 {
-            let _ = write!(
-                out,
-                " \u{b7} :eyes: **{}** {}",
-                counts.hot_paths,
-                hot_path_label(env, counts.hot_paths),
-            );
-        }
-    } else {
-        out.push_str(
-            "> [!NOTE]\n> **Quality gate passed**\n\n:white_check_mark: No code issues \u{b7} :white_check_mark: No duplication \u{b7} :white_check_mark: ",
-        );
-        // A health baseline that accepts functions gets them as context, so
-        // the line does not read as a project with no complex functions.
-        let accepted = env
-            .get("health")
-            .and_then(|health| health.get("summary"))
-            .and_then(baselined_complexity)
-            .map_or(0, |(_, accepted)| accepted);
-        if accepted > 0 {
-            let _ = write!(out, "No new complex functions ({accepted} in the baseline)");
-        } else {
-            out.push_str("No complex functions");
-        }
-    }
-    if let Some(maintainability) = opt_f(&vitals, "maintainability_avg") {
-        let _ = write!(
-            out,
-            "\n\n| Metric | Value |\n|:-------|------:|\n| [Maintainability]({HEALTH_DOCS}#maintainability-index-mi) | **{}** / 100 |\n",
-            pct(maintainability),
-        );
-    }
-    out
-}
-
-fn combined_status_line(env: &Value, counts: &CombinedCounts) -> String {
-    let mut out = String::new();
-    if counts.check > 0 {
-        let _ = write!(
-            out,
-            ":warning: **{}** code {}",
-            counts.check,
-            if counts.check == 1 { "issue" } else { "issues" },
-        );
-    } else {
-        out.push_str(":white_check_mark: No code issues");
-    }
-    out.push_str(" \u{b7} ");
-    if counts.dupes > 0 {
-        let _ = write!(
-            out,
-            ":warning: **{}** clone {}",
-            counts.dupes,
-            if counts.dupes == 1 { "group" } else { "groups" },
-        );
-    } else {
-        out.push_str(":white_check_mark: No duplication");
-    }
-    out.push_str(" \u{b7} ");
-    let health = counts.health();
-    if health > 0 {
-        let _ = write!(
-            out,
-            ":warning: **{health}** health {}",
-            if health == 1 { "finding" } else { "findings" },
-        );
-    } else {
-        out.push_str(":white_check_mark: No blocking health findings");
-    }
-    if counts.prod_advisory > 0 {
-        let _ = write!(
-            out,
-            " \u{b7} :information_source: **{}** coverage advisory finding{}",
-            counts.prod_advisory,
-            if counts.prod_advisory == 1 { "" } else { "s" },
-        );
-    }
-    if counts.hot_paths > 0 {
-        let _ = write!(
-            out,
-            " \u{b7} :eyes: **{}** {}",
-            counts.hot_paths,
-            hot_path_label(env, counts.hot_paths),
-        );
-    }
-    out.push_str("\n\n");
-    out
-}
-
-fn combined_check_breakdown(env: &Value, counts: &CombinedCounts) -> String {
-    if counts.check == 0 {
-        return String::new();
-    }
-    let check = env.get("check").cloned().unwrap_or(Value::Null);
-    format!(
-        "<details>\n<summary><strong><a href=\"{DEAD_CODE_DOCS}\">Code issues</a> ({})</strong></summary>\n\n| Category | Count |\n|:---------|------:|\n{}\n\n</details>\n\n",
-        counts.check,
-        dead_code_category_table(&check),
-    )
-}
-
-fn combined_dupes_breakdown(env: &Value, counts: &CombinedCounts, links: &LinkContext) -> String {
-    if counts.dupes == 0 {
-        return String::new();
-    }
-    let dupes = env.get("dupes").cloned().unwrap_or(Value::Null);
-    let stats = dupes.get("stats").cloned().unwrap_or(Value::Null);
-    let groups = sorted_clone_groups(&dupes);
-    let files_with_clones = u(&stats, "files_with_clones") as usize;
-    let rows = groups
-        .iter()
-        .take(5)
-        .map(|group| {
-            let locations = arr(group, "instances")
-                .map(|instance| {
-                    file_link(
-                        links,
-                        s(instance, "file"),
-                        &num(instance, "start_line"),
-                        &num(instance, "end_line"),
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join("<br>");
-            format!(
-                "| {locations} | {} | {} |",
-                num(group, "line_count"),
-                num(group, "token_count"),
-            )
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
-    let tail = if counts.dupes > 5 {
-        format!("\n\n*\u{2026} and {} more groups.*", counts.dupes - 5)
-    } else {
-        String::new()
-    };
-    format!(
-        "<details>\n<summary><strong><a href=\"{DUPES_DOCS}\">Duplication</a> ({} {} \u{b7} {} lines \u{b7} {}%)</strong></summary>\n\n| Locations | Lines | Tokens |\n|:----------|------:|-------:|\n{rows}{tail}\n\nAcross {files_with_clones} {}.\n\n</details>\n\n",
-        counts.dupes,
-        if counts.dupes == 1 { "group" } else { "groups" },
-        num(&stats, "duplicated_lines"),
-        pct(f_or_zero(&stats, "duplication_percentage")),
-        if files_with_clones == 1 {
-            "file"
-        } else {
-            "files"
-        },
-    )
-}
-
-fn combined_complexity_breakdown(env: &Value, counts: &CombinedCounts) -> String {
-    if counts.complex == 0 {
-        return String::new();
-    }
-    let health = env.get("health").cloned().unwrap_or(Value::Null);
-    let summary = health.get("summary").cloned().unwrap_or(Value::Null);
-    let findings = ranked_health_findings(&health);
-    let show_crap = summary
-        .get("max_crap_threshold")
-        .is_some_and(|threshold| !threshold.is_null())
-        || findings
-            .iter()
-            .any(|finding| finding.get("crap").is_some_and(|crap| !crap.is_null()));
-    let cyc_t = threshold_or(&summary, "max_cyclomatic_threshold", "default");
-    let cog_t = threshold_or(&summary, "max_cognitive_threshold", "default");
-    let crap_t = threshold_or(&summary, "max_crap_threshold", "default");
-    let crap_header = if show_crap {
-        format!(" | [CRAP]({HEALTH_DOCS}#crap-score)")
-    } else {
-        String::new()
-    };
-    let crap_separator = if show_crap { "|-----:" } else { "" };
-    let rows = findings
-        .iter()
-        .take(5)
-        .map(|it| {
-            let crap_column = if show_crap {
-                format!(" | {}", crap_cell(it))
-            } else {
-                String::new()
-            };
-            format!(
-                "| {} | {} | {} | {}{} | {}{}{crap_column} | {} |",
-                markdown_table_code_span(&format!(
-                    "{}:{}",
-                    last_three_segments(s(it, "path")),
-                    num(it, "line")
-                )),
-                code_cell(it, "name"),
-                markdown_table_text(str_or(it, "severity", "moderate")),
-                num(it, "cyclomatic"),
-                exceeded_marker(it, &["cyclomatic", "both", "all"]),
-                num(it, "cognitive"),
-                exceeded_marker(it, &["cognitive", "both", "all"]),
-                num(it, "line_count"),
-            )
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
-    let crap_footer = if show_crap {
-        format!(", CRAP >= {crap_t}")
-    } else {
-        String::new()
-    };
-    let label = match baselined_complexity(&summary).filter(|&(_, accepted)| accepted > 0) {
-        Some((_, accepted)) => format!(
-            "{} new {} above threshold, {accepted} in the baseline",
-            counts.complex,
-            if counts.complex == 1 {
-                "function"
-            } else {
-                "functions"
-            },
-        ),
-        None => format!(
-            "{} {} above threshold",
-            counts.complex,
-            if counts.complex == 1 {
-                "function"
-            } else {
-                "functions"
-            },
-        ),
-    };
-    format!(
-        "<details>\n<summary><strong><a href=\"{HEALTH_DOCS}#complexity-metrics\">Complexity</a> ({label})</strong></summary>\n\n| File | Function | Severity | [Cyclomatic]({HEALTH_DOCS}#cyclomatic-complexity) | [Cognitive]({HEALTH_DOCS}#cognitive-complexity){crap_header} | Lines |\n|:-----|:---------|:---------|----------:|---------:{crap_separator}|------:|\n{rows}\n\n**{}** files, **{}** functions analyzed (thresholds: cyclomatic > {cyc_t}, cognitive > {cog_t}{crap_footer})\n\n</details>\n\n",
-        threshold_or(&summary, "files_analyzed", "unknown"),
-        threshold_or(&summary, "functions_analyzed", "unknown"),
-    )
-}
-
-fn combined_runtime_breakdown(env: &Value, counts: &CombinedCounts) -> String {
-    let prod_total = counts.prod_failing + counts.prod_advisory;
-    if prod_total == 0 && counts.hot_paths == 0 {
-        return String::new();
-    }
-    let runtime = env
-        .get("health")
-        .and_then(|health| health.get("runtime_coverage"))
-        .cloned()
-        .unwrap_or(Value::Null);
-    let hot_suffix = if counts.hot_paths > 0 {
-        format!(
-            ", {} {}",
-            counts.hot_paths,
-            hot_path_label(env, counts.hot_paths)
-        )
-    } else {
-        String::new()
-    };
-    let mut out = format!(
-        "<details>\n<summary><strong><a href=\"{HEALTH_DOCS}#runtime-coverage\">Runtime coverage</a> ({prod_total} finding{}{hot_suffix})</strong></summary>\n\n",
-        if prod_total == 1 { "" } else { "s" },
-    );
-    if prod_total > 0 {
-        out.push_str("| File | Function | Verdict | Invocations | Confidence |\n|:-----|:---------|:--------|------------:|:-----------|\n");
-        out.push_str(
-            &arr(&runtime, "findings")
-                .take(5)
-                .map(|it| {
-                    let invocations = it
-                        .get("invocations")
-                        .filter(|value| !value.is_null())
-                        .map_or_else(|| "-".to_owned(), fmt_num);
-                    format!(
-                        "| {} | {} | {} | {invocations} | {} |",
-                        markdown_table_code_span(&format!(
-                            "{}:{}",
-                            last_three_segments(s(it, "path")),
-                            num(it, "line")
-                        )),
-                        code_cell(it, "function"),
-                        code_cell(it, "verdict"),
-                        markdown_table_text(s(it, "confidence")),
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join("\n"),
-        );
-        if counts.hot_paths > 0 {
-            out.push_str("\n\n");
-        }
-    }
-    if counts.hot_paths > 0 {
-        out.push_str("| File | Function | Invocations | Percentile |\n|:-----|:---------|------------:|-----------:|\n");
-        out.push_str(
-            &arr(&runtime, "hot_paths")
-                .take(5)
-                .map(|it| {
-                    format!(
-                        "| {} | {} | {} | {} |",
-                        markdown_table_code_span(&format!(
-                            "{}:{}",
-                            last_three_segments(s(it, "path")),
-                            num(it, "line")
-                        )),
-                        code_cell(it, "function"),
-                        num(it, "invocations"),
-                        num(it, "percentile"),
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join("\n"),
-        );
-        out.push_str("\n\n");
-    }
-    out.push_str("</details>\n\n");
-    out
-}
-
-fn combined_vitals(env: &Value) -> String {
-    let health = env.get("health").cloned().unwrap_or(Value::Null);
-    let vitals = health.get("vital_signs").cloned().unwrap_or(Value::Null);
-    let has_vitals = vitals.as_object().is_some_and(|vitals| !vitals.is_empty());
-    if !has_vitals {
-        return String::new();
-    }
-    let scores: Vec<f64> = arr(&health, "file_scores")
-        .filter_map(|score| opt_f(score, "maintainability_index"))
-        .collect();
-    let scoped_maintainability = if scores.is_empty() {
-        None
-    } else {
-        let avg = scores.iter().sum::<f64>() / scores.len() as f64;
-        Some((avg * 10.0).round() / 10.0)
-    };
-    let mut out = format!(
-        "#### [Codebase health]({HEALTH_DOCS})\n\n| Metric | Value |\n|:-------|------:|\n"
-    );
-    let maintainability = opt_f(&vitals, "maintainability_avg");
-    if let Some(avg) = maintainability {
-        let _ = writeln!(
-            out,
-            "| [Maintainability]({HEALTH_DOCS}#maintainability-index-mi) | **{}** / 100 |",
-            pct(avg),
-        );
-    }
-    if let Some(scoped) = scoped_maintainability {
-        let rounded_avg = (maintainability.unwrap_or_default() * 10.0).round() / 10.0;
-        if (scoped - rounded_avg).abs() > f64::EPSILON {
-            let _ = writeln!(
-                out,
-                "| [Maintainability]({HEALTH_DOCS}#maintainability-index-mi) (changed files) | **{}** / 100 |",
-                fmt_num(&serde_json::json!(scoped)),
-            );
-        }
-    }
-    if let Some(avg_cyclomatic) = opt_f(&vitals, "avg_cyclomatic") {
-        let _ = writeln!(
-            out,
-            "| [Avg complexity]({HEALTH_DOCS}#cyclomatic-complexity) | {} |",
-            pct(avg_cyclomatic),
-        );
-    }
-    if let Some(population) = vitals
-        .get("cyclomatic_population")
-        .filter(|value| value.is_object())
-    {
-        let _ = writeln!(
-            out,
-            "| Cyclomatic units | Functions: {}, module scopes: {}, templates: {} |",
-            num(&population["functions"], "count"),
-            num(&population["modules"], "count"),
-            num(&population["templates"], "count")
-        );
-        if let Some(max) = population["modules"]["max"].as_u64() {
-            let _ = writeln!(
-                out,
-                "| Module-scope max cyclomatic (aggregate only) | {max} |"
-            );
-        }
-    }
-    out.push('\n');
-    out
-}
-
-fn combined_tips(env: &Value) -> String {
-    let check = env.get("check").cloned().unwrap_or(Value::Null);
-    let fixable = arr(&check, "unused_exports").count()
-        + arr(&check, "unused_dependencies").count()
-        + arr(&check, "unused_enum_members").count();
-    if fixable == 0 {
-        return String::new();
-    }
-    let mut out = String::from("> [!TIP]\n> Run `fallow fix --dry-run` to preview auto-fixes.\n");
-    if arr(&check, "unused_exports").count() > 0 {
-        let _ = writeln!(
-            out,
-            "> Add [`/** @public */`]({SUPPRESSION_DOCS}) above exports to preserve them."
-        );
-    }
-    out
-}
-
-/// Port of `summary-combined.jq`.
-#[must_use]
-fn render_combined_summary(env: &Value, links: &LinkContext) -> String {
-    let counts = combined_counts(env);
-    let header = health_score_header(&env.get("health").cloned().unwrap_or(Value::Null));
-    if counts.total() == 0 {
-        return format!("{header}{}", combined_zero_case(env, &counts));
-    }
-    let pointer = if counts.check > 0 || counts.dupes > 0 || counts.health() > 0 {
-        "See inline review comments for per-finding details.\n\n"
-    } else {
-        ""
-    };
-    format!(
-        "{header}# \u{1F33F} Fallow\n\n> [!WARNING]\n> **Review needed**\n\n{}{pointer}{}{}{}{}{}{}",
-        combined_status_line(env, &counts),
-        combined_check_breakdown(env, &counts),
-        combined_dupes_breakdown(env, &counts, links),
-        combined_complexity_breakdown(env, &counts),
-        combined_runtime_breakdown(env, &counts),
-        combined_vitals(env),
-        combined_tips(env),
-    )
-}
+#[path = "github_summary_audit_rows.rs"]
+mod github_summary_audit_rows;
+use github_summary_audit_rows::{
+    audit_complexity_section, audit_rows_frameworks, audit_rows_graph, clone_row_anchor,
+};
 
 #[cfg(test)]
 #[path = "github_summary_tests.rs"]

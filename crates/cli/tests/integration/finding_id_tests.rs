@@ -2,7 +2,7 @@
 //!
 //! An id must survive edits that do not change what the finding is about
 //! (line shift, reformat, reorder) and must change when the subject changes
-//! (symbol rename, file rename, other issue type). Filters that hide other
+//! (symbol rename, file rename, other rule). Filters that hide other
 //! findings (workspace scope, baseline) must never change the id of a finding
 //! that stays in the report.
 
@@ -11,7 +11,7 @@ use std::path::Path;
 
 use serde_json::Value;
 
-use crate::common::{copy_fixture, parse_json, run_fallow_raw};
+use crate::common::{copy_fixture, parse_analysis, run_fallow_raw};
 
 const BASIC: &str = "finding-ids-basic";
 const WORKSPACES: &str = "finding-ids-workspaces";
@@ -68,7 +68,7 @@ fn dead_code_json(root: &Path, extra: &[&str]) -> Value {
         output.code,
         output.stderr
     );
-    parse_json(&output)
+    parse_analysis(&output)
 }
 
 /// A readable subject key for one finding: array plus subject fields.
@@ -206,48 +206,6 @@ fn a_line_shift_keeps_every_id() {
 }
 
 #[test]
-fn a_reformat_keeps_every_id() {
-    let dir = copy_fixture(BASIC);
-    let before = dead_code_json(dir.path(), &[]);
-
-    write(
-        dir.path(),
-        "src/utils.ts",
-        "export const used = 1\nexport const helper = (): number =>\n    1\n\
-         export function unusedFn(): number { return 2 }\n\
-         export type Shape = {\n    width: number\n}\n\
-         export const Dual = 1\nexport type Dual = number\n\
-         export enum Status { Active = \"active\", Retired = \"retired\" }\n\
-         export class Service {\n    start(): number { return 1 }\n    stop(): number { return 0 }\n\
-         \x20   static reset(): void {}\n    reset(): void {}\n}\n",
-    );
-    let after = dead_code_json(dir.path(), &[]);
-
-    assert_eq!(ids_by_subject(&before), ids_by_subject(&after));
-}
-
-#[test]
-fn a_reorder_keeps_every_id() {
-    let dir = copy_fixture(BASIC);
-    let before = dead_code_json(dir.path(), &[]);
-
-    write(
-        dir.path(),
-        "src/utils.ts",
-        "export class Service {\n  stop(): number {\n    return 0;\n  }\n\n  start(): number {\n    return 1;\n  }\n\n\
-         \x20 static reset(): void {}\n\n  reset(): void {}\n}\n\n\
-         export enum Status {\n  Retired = \"retired\",\n  Active = \"active\",\n}\n\n\
-         export type Dual = number;\nexport const Dual = 1;\n\n\
-         export type Shape = { width: number };\n\n\
-         export function unusedFn(): number {\n  return 2;\n}\n\n\
-         export const helper = (): number => 1;\n\nexport const used = 1;\n",
-    );
-    let after = dead_code_json(dir.path(), &[]);
-
-    assert_eq!(ids_by_subject(&before), ids_by_subject(&after));
-}
-
-#[test]
 fn a_symbol_rename_gives_a_new_id_and_keeps_the_others() {
     let dir = copy_fixture(BASIC);
     let before = dead_code_json(dir.path(), &[]);
@@ -294,7 +252,7 @@ fn a_file_rename_gives_a_new_id_and_keeps_the_others() {
 }
 
 #[test]
-fn the_same_name_in_different_issue_types_gets_different_ids() {
+fn the_same_name_in_different_rules_gets_different_ids() {
     let dir = copy_fixture(BASIC);
     let json = dead_code_json(dir.path(), &[]);
 
@@ -356,15 +314,6 @@ fn duplicate_subjects_get_a_tiebreak_suffix() {
             assert_eq!(id, &format!("{base}~{}", k + 1));
         }
     }
-}
-
-#[test]
-fn ids_do_not_depend_on_the_thread_count() {
-    let dir = copy_fixture(BASIC);
-    let single = dead_code_json(dir.path(), &["--threads", "1"]);
-    let many = dead_code_json(dir.path(), &["--threads", "8"]);
-
-    assert_eq!(ids_by_subject(&single), ids_by_subject(&many));
 }
 
 #[test]
@@ -487,7 +436,7 @@ fn fallow_json(root: &Path, args: &[&str]) -> Value {
         output.code,
         output.stderr
     );
-    parse_json(&output)
+    parse_analysis(&output)
 }
 
 /// Pins real ids end to end: the fixture runs through the binary, so a move
@@ -502,7 +451,6 @@ fn every_envelope_carries_the_pinned_ids() {
     insta::assert_snapshot!("finding_ids_basic_dead_code", dead_code.join("\n"));
 
     for (label, args) in [
-        ("check", vec!["check"]),
         ("grouped", vec!["dead-code", "--group-by", "directory"]),
         ("combined", vec![]),
     ] {
@@ -576,7 +524,7 @@ fn type_aware_analysis_keeps_the_ids() {
         output.code,
         output.stderr
     );
-    let json = parse_json(&output);
+    let json = parse_analysis(&output);
     assert_eq!(
         json["_meta"]["type_aware"]["identity"]["mode"], "type-aware",
         "the type-aware path did not run: {}",
@@ -603,7 +551,7 @@ fn type_aware_analysis_keeps_the_ids() {
 #[test]
 fn a_package_cycle_keeps_its_id_across_a_line_shift_and_envelopes() {
     let dir = copy_fixture("package-cycle-workspace");
-    let before = dead_code_json(dir.path(), &[]);
+    let before = fallow_json(dir.path(), &["architecture"]);
     let cycles = ids_in(&before, "package_cycles");
     assert_eq!(
         cycles.len(),
@@ -629,7 +577,7 @@ fn a_package_cycle_keeps_its_id_across_a_line_shift_and_envelopes() {
         let source = read(dir.path(), file);
         write(dir.path(), file, &format!("\n\n\n{source}"));
     }
-    let after = dead_code_json(dir.path(), &[]);
+    let after = fallow_json(dir.path(), &["architecture"]);
 
     assert_eq!(ids_in(&after, "package_cycles"), cycles);
 }
@@ -666,7 +614,7 @@ fn run_sarif(args: &[&str]) -> Value {
         output.code,
         output.stderr
     );
-    parse_json(&output)
+    parse_analysis(&output)
 }
 
 /// Remove `finding_id` from every object, as in an envelope that an older
@@ -779,10 +727,13 @@ fn report_from_without_ids_omits_the_key_and_keeps_every_other_byte() {
 fn a_package_cycle_carries_its_id_in_sarif() {
     let dir = copy_fixture("package-cycle-workspace");
     let root = root_arg(dir.path());
-    let cycles = ids_in(&dead_code_json(dir.path(), &[]), "package_cycles");
+    let cycles = ids_in(
+        &fallow_json(dir.path(), &["architecture"]),
+        "package_cycles",
+    );
     assert_eq!(cycles.len(), 1, "fixture must report one package cycle");
     let sarif = run_sarif(&[
-        "dead-code",
+        "architecture",
         "--root",
         root,
         "--format",

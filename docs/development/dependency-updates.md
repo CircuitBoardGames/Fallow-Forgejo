@@ -8,9 +8,10 @@ workflows take them to `main` without a maintainer in most cases.
 1. Dependabot opens a pull request. The cooldown in `.github/dependabot.yml`
    waits 7 days after each upstream release.
 2. `dependabot-auto-merge.yml` arms GitHub auto-merge for every update that is
-   not a major version. It uses the token of the fallow-dependabot GitHub App,
-   so a merge of a workflow change works and starts CI on `main`. When the
-   checks already passed, it merges at once.
+   not a major version. It runs on `pull_request`, because GitHub restricts
+   `pull_request_target` on public repositories by default. It uses the token
+   of the fallow-dependabot GitHub App, so a merge of a workflow change works
+   and starts CI on `main`. When the checks already passed, it merges at once.
 3. `dependabot.yml` calls the org-wide workflow in
    [`fallow-rs/.github`](https://github.com/fallow-rs/.github/blob/main/dependabot/README.md)
    after each CI or CodeQL run on a Dependabot branch, and every three hours:
@@ -28,12 +29,23 @@ workflows take them to `main` without a maintainer in most cases.
      patch, the list of changed files and a command that applies the patch
      after a SHA-256 check.
    - After a successful run, it merges the pull request when every check on
-     the head commit passed, except CodSpeed, majors included. A pull request
-     with a repair merges only on top of the current `main`. The squash
-     subject stays within the 100 character limit of commitlint.
+     the head commit passed, except CodSpeed. A pull request with a repair
+     merges only on top of the current `main`. The squash subject stays
+     within the 100 character limit of commitlint.
+   - A major update does not merge, also in a test fixture folder. When every
+     check passed, the pull request gets the `needs-review` label and a
+     comment, and a maintainer merges it. The update is major when the
+     Dependabot metadata says `semver-major`, or when the commit message
+     raises the first version number. A grouped or security update can lack
+     the update type in its metadata.
 
-The commit lint and the title lint in `commitlint.yml` skip bot pull requests:
-their commit headers and long titles never reach `main`.
+The commit lint and the title lint in `commitlint.yml` skip bot pull requests.
+The workflow writes its own short squash subject, so a long Dependabot title
+does not reach `main`. A merge by hand uses the pull request title as the
+subject, and Commitlint on `main` fails for a header longer than 100
+characters. So the scheduled run also gives each open pull request with a long
+title a short one. Until that run, give a shorter subject when you merge a
+Dependabot pull request by hand.
 
 A Dependabot pull request that changes a file with a code owner in
 `.github/CODEOWNERS` waits for that review, because branch protection requires

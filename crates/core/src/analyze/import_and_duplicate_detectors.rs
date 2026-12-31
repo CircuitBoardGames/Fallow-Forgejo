@@ -6,7 +6,7 @@ use super::*;
 pub(super) fn run_import_and_duplicate_detectors(
     input: DeadCodeDetectorInput<'_>,
 ) -> (
-    Vec<UnresolvedImportFinding>,
+    UnresolvedImports,
     (
         Vec<DuplicateExportFinding>,
         Vec<DuplicateExportAliasFinding>,
@@ -14,14 +14,22 @@ pub(super) fn run_import_and_duplicate_detectors(
 ) {
     rayon::join(
         || {
-            run_unresolved_import_detector(UnresolvedImportDetectorInput {
+            find_unresolved_imports(&UnresolvedImportInput {
                 resolved_modules: input.resolved_modules,
                 config: input.config,
                 suppressions: input.suppressions,
                 virtual_prefixes: input.virtual_prefixes,
                 generated_patterns: input.generated_patterns,
                 generated_type_prefixes: input.generated_type_prefixes,
+                checked_alias_prefixes: input
+                    .plugin_result
+                    .map_or(&[], |result| result.checked_alias_prefixes.as_slice()),
+                provided_dependencies: input
+                    .plugin_result
+                    .map_or(&[], |result| result.provided_dependencies.as_slice()),
                 line_offsets_by_file: input.line_offsets_by_file,
+                declared_deps: input.declared_deps,
+                report: input.config.rules.unresolved_imports != Severity::Off,
             })
         },
         || {

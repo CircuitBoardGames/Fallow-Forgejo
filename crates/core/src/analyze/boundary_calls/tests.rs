@@ -24,18 +24,21 @@ fn make_config(root: PathBuf, forbidden: Vec<ForbiddenCallRule>) -> ResolvedConf
             coverage: BoundaryCoverageConfig::default(),
             calls: BoundaryCallsConfig { forbidden },
             preset: None,
+            preset_public_files: false,
             zones: vec![
                 BoundaryZone {
                     name: "domain".to_string(),
                     patterns: vec!["src/domain/**".to_string()],
                     auto_discover: vec![],
                     root: None,
+                    public_files: vec![],
                 },
                 BoundaryZone {
                     name: "ui".to_string(),
                     patterns: vec!["src/ui/**".to_string()],
                     auto_discover: vec![],
                     root: None,
+                    public_files: vec![],
                 },
             ],
             rules: vec![],
@@ -95,6 +98,8 @@ fn build_graph(root: &std::path::Path, file_names: &[&str]) -> ModuleGraph {
             exported_factory_return_object_shapes: std::sync::Arc::default(),
             type_member_types: std::sync::Arc::default(),
             missing_export_targets: vec![],
+            resolved_augmentations: Vec::new(),
+            multiline_statement_spans: Box::default(),
         })
         .collect();
 
@@ -114,6 +119,7 @@ fn callee(path: &str, span_start: u32) -> CalleeUse {
         callee_path: path.to_string(),
         span_starts: vec![span_start],
         is_new: false,
+        root_local: false,
     }
 }
 
@@ -125,16 +131,13 @@ fn new_callee(path: &str, span_start: u32) -> CalleeUse {
 }
 
 fn import(source: &str, imported: ImportedName, local: &str, is_type_only: bool) -> ImportInfo {
-    ImportInfo {
-        source: source.to_string(),
-        imported_name: imported,
-        local_name: local.to_string(),
-        is_type_only,
-        is_type_only_star: false,
-        from_style: false,
-        span: oxc_span::Span::new(0, 10),
-        source_span: oxc_span::Span::new(0, 10),
-    }
+    ImportInfo::new(source.to_string(), imported, local.to_string())
+        .with_spans(
+            oxc_span::Span::new(0, 10),
+            oxc_span::Span::new(0, 10),
+            oxc_span::Span::default(),
+        )
+        .with_type_only(is_type_only)
 }
 
 #[test]
@@ -252,6 +255,37 @@ fn leading_wildcard_suffix_matches() {
         find_boundary_call_violations(&graph, &modules, &config, &suppressions, &line_offsets);
     assert_eq!(violations.len(), 1);
     assert_eq!(violations[0].callee, "el.innerHTML");
+}
+
+#[test]
+fn leading_wildcard_matches_this_rooted_and_injected_chains() {
+    let root = PathBuf::from("/tmp/boundary-calls-test");
+    let config = make_config(root.clone(), vec![forbid("domain", "*.booking.update")]);
+    let graph = build_graph(&root, &["src/domain/service.ts"]);
+    let modules = vec![module(
+        0,
+        vec![
+            callee("this.prismaClient.booking.update", 0),
+            callee("this.dbWrite.prisma.booking.update", 5),
+            callee("deps.prismaClient.booking.update", 10),
+            callee("this.prismaClient.user.update", 15),
+        ],
+        Vec::new(),
+    )];
+    let suppressions = SuppressionContext::empty();
+    let line_offsets = FxHashMap::default();
+
+    let violations =
+        find_boundary_call_violations(&graph, &modules, &config, &suppressions, &line_offsets);
+    let callees: Vec<_> = violations.iter().map(|v| v.callee.as_str()).collect();
+    assert_eq!(
+        callees,
+        [
+            "this.prismaClient.booking.update",
+            "this.dbWrite.prisma.booking.update",
+            "deps.prismaClient.booking.update",
+        ]
+    );
 }
 
 #[test]
@@ -381,10 +415,10 @@ fn file_level_suppression_is_consumed() {
     let config = make_config(root.clone(), vec![forbid("domain", "console.*")]);
     let graph = build_graph(&root, &["src/domain/rules.ts"]);
     let mut m = module(0, vec![callee("console.log", 0)], Vec::new());
-    m.suppressions.push(Suppression::issue(
+    m.suppressions.push(Suppression::finding(
         0,
         1,
-        crate::suppress::IssueKind::BoundaryViolation,
+        crate::suppress::Rule::BoundaryCallViolation,
     ));
     let modules = vec![m];
     let suppressions = SuppressionContext::new(&modules);
@@ -402,10 +436,10 @@ fn line_level_suppression_is_consumed() {
     let graph = build_graph(&root, &["src/domain/rules.ts"]);
     // Offsets put span 25 on line 3; the suppression targets line 3.
     let mut m = module(0, vec![callee("console.log", 25)], Vec::new());
-    m.suppressions.push(Suppression::issue(
+    m.suppressions.push(Suppression::finding(
         3,
         2,
-        crate::suppress::IssueKind::BoundaryViolation,
+        crate::suppress::Rule::BoundaryCallViolation,
     ));
     let modules = vec![m];
     let suppressions = SuppressionContext::new(&modules);
@@ -525,4 +559,72 @@ fn distinct_written_paths_for_same_canonical_callee_both_report() {
     let callees: Vec<&str> = violations.iter().map(|v| v.callee.as_str()).collect();
     assert!(callees.contains(&"cp.exec"));
     assert!(callees.contains(&"execSync"));
+}
+
+#[test]
+fn globalthis_prefixed_callee_matches_unprefixed_and_explicit_patterns() {
+    let root = PathBuf::from("/tmp/boundary-calls-test");
+    let config = make_config(
+        root.clone(),
+        vec![
+            forbid("domain", "Math.random"),
+            forbid("domain", "my-math.*"),
+            forbid("ui", "globalThis.*"),
+        ],
+    );
+    let graph = build_graph(
+        &root,
+        &[
+            "src/domain/sim.ts",
+            "src/ui/App.tsx",
+            "src/domain/shadow.ts",
+        ],
+    );
+    let modules = vec![
+        module(
+            0,
+            vec![
+                callee("globalThis.Math.random", 0),
+                callee("window.Math.random", 5),
+                callee("globalThis.Math.floor", 10),
+            ],
+            vec![import(
+                "my-math",
+                ImportedName::Named("Math".to_string()),
+                "Math",
+                false,
+            )],
+        ),
+        module(
+            1,
+            vec![callee("globalThis.fetch", 0), callee("fetch", 5)],
+            Vec::new(),
+        ),
+        module(
+            2,
+            vec![callee("globalThis.Math.random", 0)],
+            vec![import(
+                "./clock",
+                ImportedName::Namespace,
+                "globalThis",
+                false,
+            )],
+        ),
+    ];
+    let suppressions = SuppressionContext::empty();
+    let line_offsets = FxHashMap::default();
+
+    let violations =
+        find_boundary_call_violations(&graph, &modules, &config, &suppressions, &line_offsets);
+    let found: Vec<(&str, &str, &str)> = violations
+        .iter()
+        .map(|v| (v.zone.as_str(), v.callee.as_str(), v.pattern.as_str()))
+        .collect();
+    assert_eq!(
+        found,
+        vec![
+            ("domain", "globalThis.Math.random", "Math.random"),
+            ("ui", "globalThis.fetch", "globalThis.*"),
+        ]
+    );
 }

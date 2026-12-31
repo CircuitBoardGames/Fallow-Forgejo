@@ -6,20 +6,25 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true
-documentation.workspace = true
+documentation = "https://fallow.tools/docs/cli/"
 keywords.workspace = true
 categories.workspace = true
-description = "Shared child-process lifecycle and process-tree cleanup for fallow"
+description = "Shared child-process lifecycle, process-tree cleanup and host paths for fallow"
 readme = "../../README.md"
 
 [lib]
 doctest = false
 
 [features]
+extension = ["dep:ed25519-dalek", "dep:serde", "dep:serde_json", "dep:sha2"]
 tokio = ["dep:tokio"]
 
 [dependencies]
+ed25519-dalek = { version = "3", default-features = false, features = ["alloc"], optional = true }
 rustc-hash = { workspace = true }
+serde = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
+sha2 = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true }
 
 [target.'cfg(unix)'.dependencies]

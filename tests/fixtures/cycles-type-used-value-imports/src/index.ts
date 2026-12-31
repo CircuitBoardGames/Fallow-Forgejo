@@ -1,0 +1,17 @@
+export * as classType from './class-type/a';
+export * as unused from './unused/a';
+export * as unusedTsx from './unused-tsx/a';
+export * as reexported from './reexported/a';
+export * as decorators from './decorators/a';
+export * as metadata from './metadata/a';
+export * as metadataNoDecorators from './metadata-no-decorators/a';
+export * as metadataNotEmitted from './metadata-not-emitted/a';
+export * as generatedExtends from './generated-extends/a';
+export * as typeOnlyTsx from './type-only-tsx/a';
+export * as namespaceUnused from './namespace-unused/a';
+export * as namespaceDecorators from './namespace-decorators/a';
+export * as namespaceMetadata from './namespace-metadata/a';
+export * as namespaceExported from './namespace-exported/a';
+export * as namespaceAlias from './namespace-alias/a';
+export * as namespaceTsx from './namespace-tsx/a';
+export * as namespaceMetadataSetter from './namespace-metadata-setter/a';

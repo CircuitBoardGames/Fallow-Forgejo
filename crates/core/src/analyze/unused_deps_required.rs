@@ -24,11 +24,13 @@ pub(super) fn extend(
     let required = plugin_result.map_or(&[][..], |pr| pr.required_dependencies.as_slice());
     for requirement in required {
         let package_name = requirement.package_name.as_str();
-        if (requirement.dev_only && ctx.config.production)
+        if (requirement.dev_only && ctx.config.production())
             || config_path_is_ignored(&requirement.config_path, ctx.config)
             || should_skip_unlisted_package(package_name, ctx)
             || ctx.ignore_deps.suppresses(package_name)
-            || config_dependency_is_declared(package_name, &requirement.config_path, ctx)
+            || std::iter::once(package_name)
+                .chain(requirement.provided_by.iter().copied())
+                .any(|name| config_dependency_is_declared(name, &requirement.config_path, ctx))
         {
             continue;
         }
@@ -62,11 +64,38 @@ pub(super) fn extend(
     unlisted
 }
 
-/// Whether `ignorePatterns` covers the config file.
+/// The packages that plugins credit as used.
+///
+/// A required dependency counts as a use: the config needs the package, so a
+/// manifest that lists it uses it. Without this credit, a listed package is
+/// unused and an unlisted one is unlisted, and no project state is clean.
+/// A package that also provides the need gets the same credit. A requirement
+/// that the config scope moved to some manifests credits only those manifests.
+pub(super) fn plugin_referenced_set(
+    plugin_result: Option<&AggregatedPluginResult>,
+) -> FxHashSet<&str> {
+    plugin_result.map_or_default(|pr| {
+        pr.referenced_dependencies
+            .iter()
+            .map(String::as_str)
+            .chain(
+                pr.required_dependencies
+                    .iter()
+                    .filter(|requirement| requirement.credits_every_manifest)
+                    .flat_map(|requirement| {
+                        std::iter::once(requirement.package_name.as_str())
+                            .chain(requirement.provided_by.iter().copied())
+                    }),
+            )
+            .collect()
+    })
+}
+
+/// Whether `ignorePatterns` or `ignoreWorkspaces` covers the config file.
 fn config_path_is_ignored(config_path: &Path, config: &ResolvedConfig) -> bool {
     config_path
         .strip_prefix(&config.root)
-        .is_ok_and(|relative| config.ignore_patterns.is_match(relative))
+        .is_ok_and(|relative| config.is_path_ignored(relative))
 }
 
 /// Whether the manifest that owns `config_path`, an ancestor manifest, or the

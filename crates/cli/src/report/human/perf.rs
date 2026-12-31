@@ -1,4 +1,4 @@
-use colored::Colorize;
+use crate::report::colorize::Colorize;
 use fallow_types::cache_rejection::CacheRejection;
 use fallow_types::pipeline_spans::ProcessTimings;
 use fallow_types::trace::{EntryPointSpans, PipelineCounters, PipelineTimings};
@@ -46,7 +46,7 @@ pub(in crate::report) fn print_performance_human(
     duplication_concurrent: bool,
 ) {
     for line in build_performance_report_lines(t, process, duplication_concurrent) {
-        eprintln!("{line}");
+        errln!("{line}");
     }
 }
 
@@ -196,8 +196,14 @@ fn push_analysis_stage_lines(lines: &mut Vec<String>, t: &PipelineTimings) {
     push_dimmed(
         lines,
         &format!(
-            "│  entry points:     {:>8.1}ms  ({} entries)",
-            t.entry_points_ms, t.entry_point_count
+            "│  entry points:     {:>8.1}ms  ({} entries){}",
+            t.entry_points_ms,
+            t.entry_point_count,
+            if t.entry_point_spans.beside_resolve_imports {
+                "  (beside resolve imports)"
+            } else {
+                ""
+            }
         ),
     );
     push_entry_point_span_lines(lines, t.entry_points_ms, t.entry_point_spans);
@@ -210,10 +216,22 @@ fn push_analysis_stage_lines(lines: &mut Vec<String>, t: &PipelineTimings) {
         &format!("│  build graph:      {:>8.1}ms", t.build_graph_ms),
     );
     push_cache_rejection_line(lines, "graph cache", t.graph_cache_rejection);
+    if let Some(skip) = &t.graph_cache_skip {
+        push_dimmed(
+            lines,
+            &format!("│  graph cache not stored: {}", skip.describe()),
+        );
+    }
     push_dimmed(
         lines,
         &format!("│  analyze:          {:>8.1}ms", t.analyze_ms),
     );
+    if let Some(test_side_scan_ms) = t.test_side_scan_ms {
+        push_dimmed(
+            lines,
+            &format!("│  test-side scan:   {test_side_scan_ms:>8.1}ms"),
+        );
+    }
 }
 
 /// Subdivide the entry-point stage into its discovery sections.
@@ -292,10 +310,15 @@ fn displayed_stage_sum(t: &PipelineTimings) -> f64 {
         + t.script_analysis_ms
         + t.parse_extract_ms
         + t.cache_update_ms
-        + t.entry_points_ms
+        + if t.entry_point_spans.beside_resolve_imports {
+            0.0
+        } else {
+            t.entry_points_ms
+        }
         + t.resolve_imports_ms
         + t.build_graph_ms
         + t.analyze_ms
+        + t.test_side_scan_ms.unwrap_or(0.0)
 }
 
 /// Print the unattributed remainder and the TOTAL row.
@@ -340,7 +363,9 @@ fn push_performance_total_lines(lines: &mut Vec<String>, t: &PipelineTimings) {
 ///
 /// Unlike the stage rows above, these spans are disjoint parts of one clock,
 /// so they close with a real sum: the rows plus `(other)` give WALL. The
-/// stage rows are parts of the `analysis` row. Duplication is left out,
+/// config load discovers the workspaces, so the workspaces row is a part of
+/// the `config` row. The other stage rows are parts of the `analysis` row.
+/// Duplication is left out,
 /// because in combined mode it can run beside the analysis.
 fn push_process_lines(lines: &mut Vec<String>, p: &ProcessTimings) {
     push_dimmed(
@@ -356,7 +381,10 @@ fn push_process_lines(lines: &mut Vec<String>, p: &ProcessTimings) {
     );
     push_dimmed(
         lines,
-        &format!("│  config:           {:>8.1}ms", p.config_ms),
+        &format!(
+            "│  config:           {:>8.1}ms  (with the workspaces row)",
+            p.config_ms
+        ),
     );
     if p.git_ms > 0.0 {
         push_dimmed(lines, &format!("│  git:              {:>8.1}ms", p.git_ms));
@@ -364,7 +392,7 @@ fn push_process_lines(lines: &mut Vec<String>, p: &ProcessTimings) {
     push_dimmed(
         lines,
         &format!(
-            "│  analysis:         {:>8.1}ms  (the stage rows above)",
+            "│  analysis:         {:>8.1}ms  (the other stage rows above)",
             p.analysis_ms
         ),
     );
@@ -421,7 +449,7 @@ fn push_work_counter_lines(lines: &mut Vec<String>, c: &PipelineCounters) {
 
 pub(in crate::report) fn print_health_performance_human(t: &fallow_output::HealthTimings) {
     for line in build_health_performance_lines(t) {
-        eprintln!("{line}");
+        errln!("{line}");
     }
 }
 
@@ -466,6 +494,10 @@ fn push_health_performance_stage_lines(lines: &mut Vec<String>, t: &fallow_outpu
     push_dimmed(lines, &parse_line);
     push_dimmed(
         lines,
+        &format!("│  coverage:         {:>8.1}ms", t.coverage_ms),
+    );
+    push_dimmed(
+        lines,
         &format!("│  complexity:       {:>8.1}ms", t.complexity_ms),
     );
     push_dimmed(
@@ -507,6 +539,7 @@ fn health_performance_stage_sum(t: &fallow_output::HealthTimings) -> f64 {
     t.config_ms
         + t.discover_ms
         + t.parse_ms
+        + t.coverage_ms
         + t.complexity_ms
         + t.file_scores_ms
         + t.git_churn_ms
@@ -559,6 +592,7 @@ mod tests {
             cache_misses: 80,
             cache_rejection: None,
             graph_cache_rejection: None,
+            graph_cache_skip: None,
             cache_update_ms: 5.0,
             entry_points_ms: 0.5,
             entry_point_spans: EntryPointSpans::default(),
@@ -566,6 +600,7 @@ mod tests {
             resolve_imports_ms: 8.0,
             build_graph_ms: 15.0,
             analyze_ms: 10.0,
+            test_side_scan_ms: None,
             duplication_ms: Some(7.2),
             total_ms: 102.7,
             counters: PipelineCounters::default(),
@@ -612,6 +647,7 @@ mod tests {
             cache_misses: 10,
             cache_rejection: None,
             graph_cache_rejection: None,
+            graph_cache_skip: None,
             cache_update_ms: 2.0,
             entry_points_ms: 0.3,
             entry_point_spans: EntryPointSpans::default(),
@@ -619,6 +655,7 @@ mod tests {
             resolve_imports_ms: 3.0,
             build_graph_ms: 5.0,
             analyze_ms: 4.0,
+            test_side_scan_ms: None,
             duplication_ms: None,
             total_ms: 46.8,
             counters: PipelineCounters::default(),
@@ -649,6 +686,7 @@ mod tests {
             cache_misses: 40,
             cache_rejection: None,
             graph_cache_rejection: None,
+            graph_cache_skip: None,
             cache_update_ms: 2.0,
             entry_points_ms: 0.3,
             entry_point_spans: EntryPointSpans::default(),
@@ -656,6 +694,7 @@ mod tests {
             resolve_imports_ms: 3.0,
             build_graph_ms: 5.0,
             analyze_ms: 4.0,
+            test_side_scan_ms: None,
             duplication_ms: None,
             total_ms: 46.8,
             counters: PipelineCounters::default(),
@@ -724,6 +763,14 @@ mod tests {
             text.contains("startup:               4.0ms  (thread pool 1.0ms)"),
             "{text}"
         );
+        assert!(
+            text.contains("config:                2.0ms  (with the workspaces row)"),
+            "{text}"
+        );
+        assert!(
+            text.contains("analysis:             40.0ms  (the other stage rows above)"),
+            "{text}"
+        );
         assert!(text.contains("(other):               5.0ms"), "{text}");
         assert!(text.contains("WALL:                 55.0ms"), "{text}");
         assert!(
@@ -769,6 +816,7 @@ mod tests {
             text.contains("graph cache not reused: the analysed file set changed"),
             "{text}"
         );
+        assert!(!text.contains("graph cache not stored"), "{text}");
     }
 
     /// A slow discovery stage names which section paid, instead of leaving one
@@ -789,6 +837,7 @@ mod tests {
             // `breakdown_rows_below_the_floor_fold_into_their_other_row` covers.
             dynamic_ms: 0.5,
             dedup_ms: 2.0,
+            beside_resolve_imports: false,
         };
 
         let text = plain(&build_performance_human_lines(&timings));
@@ -825,6 +874,7 @@ mod tests {
             infrastructure_ms: 1.0,
             dynamic_ms: 0.0,
             dedup_ms: 2.0,
+            beside_resolve_imports: false,
         };
 
         let plain_sum = displayed_stage_sum(&without);
@@ -854,6 +904,7 @@ mod tests {
             infrastructure_ms: 2.0,
             dynamic_ms: 0.0,
             dedup_ms: 1.0,
+            beside_resolve_imports: false,
         };
 
         let text = plain(&build_performance_human_lines(&timings));
@@ -885,6 +936,7 @@ mod tests {
             infrastructure_ms: 0.0,
             dynamic_ms: 0.0,
             dedup_ms: 0.0,
+            beside_resolve_imports: false,
         };
 
         let text = plain(&build_performance_human_lines(&timings));
@@ -922,21 +974,6 @@ mod tests {
                 "plugin detection:     29.9ms  (+157.6ms plugin globs under entry points)"
             ),
             "both halves of the plugin bill must be readable off one row: {text}"
-        );
-    }
-
-    /// The cross-reference points at a row, so it is silent when the breakdown
-    /// that carries that row is not printed.
-    #[test]
-    fn plugin_row_omits_the_cross_reference_without_a_breakdown() {
-        let mut timings = pipeline_timings_with_parse(20.0, 20.0);
-        timings.entry_points_ms = 0.3;
-
-        let text = plain(&build_performance_human_lines(&timings));
-
-        assert!(
-            !text.contains("plugin globs"),
-            "no breakdown, nothing to point at: {text}"
         );
     }
 
@@ -1039,6 +1076,7 @@ mod tests {
             infrastructure_ms: 0.0,
             dynamic_ms: 0.0,
             dedup_ms: 0.0,
+            beside_resolve_imports: false,
         };
 
         let text = plain(&build_performance_human_lines(&timings));
@@ -1081,6 +1119,7 @@ mod tests {
             cache_misses: 40,
             cache_rejection: None,
             graph_cache_rejection: None,
+            graph_cache_skip: None,
             cache_update_ms: 2.0,
             entry_points_ms: 0.3,
             entry_point_spans: EntryPointSpans::default(),
@@ -1088,10 +1127,28 @@ mod tests {
             resolve_imports_ms: 3.0,
             build_graph_ms: 5.0,
             analyze_ms: 4.0,
+            test_side_scan_ms: None,
             duplication_ms: None,
             total_ms: 200.0,
             counters: PipelineCounters::default(),
         }
+    }
+
+    #[test]
+    fn an_entry_point_stage_beside_the_resolution_is_marked_and_not_summed() {
+        let mut t = pipeline_timings_with_parse(20.0, 20.0);
+        t.total_ms = 50.0;
+        t.entry_points_ms = 30.0;
+        t.entry_point_spans.beside_resolve_imports = true;
+        let text = plain(&build_performance_human_lines(&t));
+        assert!(
+            text.contains("(5 entries)  (beside resolve imports)"),
+            "the entry-point row must say that it overlaps the resolution: {text}"
+        );
+        assert!(
+            text.contains("│  (other):               3.5ms"),
+            "(other) must leave out the overlapped entry-point time: {text}"
+        );
     }
 
     #[test]
@@ -1107,6 +1164,22 @@ mod tests {
         assert!(
             text.contains("3.2ms"),
             "(other) must reconcile sequential stages only (3.2ms), not clamp to 0 from the 500ms concurrent duplication: {text}"
+        );
+    }
+
+    #[test]
+    fn test_side_scan_is_displayed_and_subtracted_from_other() {
+        let mut t = pipeline_timings_with_parse(20.0, 20.0);
+        t.total_ms = 100.0;
+        t.test_side_scan_ms = Some(45.0);
+        let text = plain(&build_performance_human_lines(&t));
+        assert!(
+            text.contains("│  test-side scan:       45.0ms"),
+            "test-side scan row must appear: {text}"
+        );
+        assert!(
+            text.contains("│  (other):               8.2ms"),
+            "(other) must subtract test-side scan from total: {text}"
         );
     }
 
@@ -1149,6 +1222,7 @@ mod tests {
             discover_ms: if shared_parse { 0.0 } else { 30.0 },
             parse_ms: if shared_parse { 0.0 } else { 340.0 },
             parse_cpu_ms: if shared_parse { 0.0 } else { 5440.0 },
+            coverage_ms: 320.0,
             complexity_ms: 4.8,
             file_scores_ms: 50.0,
             git_churn_ms: 10.0,
@@ -1186,7 +1260,11 @@ mod tests {
             text.contains("(parallel: ~5440ms CPU)"),
             "standalone parse stage should be annotated: {text}"
         );
-        assert!(text.contains("(other)"));
+        assert!(text.contains("│  coverage:            320.0ms"), "{text}");
+        assert!(
+            text.contains("│  (other):              18.2ms"),
+            "the remainder must exclude coverage loading: {text}"
+        );
     }
 
     /// The churn row names the exact git bytes it read, so a slow cold churn

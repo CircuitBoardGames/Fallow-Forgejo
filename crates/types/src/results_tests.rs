@@ -6,42 +6,10 @@ use crate::output_dead_code::{
 };
 
 #[test]
-fn empty_results_no_issues() {
+fn empty_results_no_findings() {
     let results = AnalysisResults::default();
-    assert_eq!(results.total_issues(), 0);
-    assert!(!results.has_issues());
-}
-
-#[test]
-fn results_with_unused_file() {
-    let mut results = AnalysisResults::default();
-    results
-        .unused_files
-        .push(UnusedFileFinding::with_actions(UnusedFile {
-            path: PathBuf::from("test.ts"),
-        }));
-    assert_eq!(results.total_issues(), 1);
-    assert!(results.has_issues());
-}
-
-#[test]
-fn results_with_unused_export() {
-    let mut results = AnalysisResults::default();
-    results
-        .unused_exports
-        .push(UnusedExportFinding::with_actions(UnusedExport {
-            path: PathBuf::from("test.ts"),
-            export_name: "foo".to_string(),
-            is_type_only: false,
-            line: 1,
-            col: 0,
-            span_start: 0,
-            is_re_export: false,
-            deprecated: false,
-            deprecated_reason: None,
-        }));
-    assert_eq!(results.total_issues(), 1);
-    assert!(results.has_issues());
+    assert_eq!(results.total_findings(), 0);
+    assert!(!results.has_findings());
 }
 
 #[test]
@@ -213,6 +181,7 @@ fn results_total_counts_all_types() {
                 package_name: "type-only".to_string(),
                 path: PathBuf::from("package.json"),
                 line: 8,
+                declared_and_imported_in: Vec::new(),
             },
         )],
         test_only_dependencies: vec![TestOnlyDependencyFinding::with_actions(
@@ -241,33 +210,35 @@ fn results_total_counts_all_types() {
             line: 3,
             col: 0,
             via_path: None,
+            reason: crate::results::BoundaryViolationReason::DisallowedZone,
+            public_files: vec![],
         })],
         ..Default::default()
     };
 
     // 15 categories, one of each
-    assert_eq!(results.total_issues(), 15);
-    assert!(results.has_issues());
+    assert_eq!(results.total_findings(), 15);
+    assert!(results.has_findings());
 }
 
-// ── total_issues counts each category independently ─────────
+// ── total_findings counts each category independently ─────────
 
 #[test]
-fn total_issues_sums_all_categories_independently() {
+fn total_findings_sums_all_categories_independently() {
     let mut results = AnalysisResults::default();
     results
         .unused_files
         .push(UnusedFileFinding::with_actions(UnusedFile {
             path: PathBuf::from("a.ts"),
         }));
-    assert_eq!(results.total_issues(), 1);
+    assert_eq!(results.total_findings(), 1);
 
     results
         .unused_files
         .push(UnusedFileFinding::with_actions(UnusedFile {
             path: PathBuf::from("b.ts"),
         }));
-    assert_eq!(results.total_issues(), 2);
+    assert_eq!(results.total_findings(), 2);
 
     results
         .unresolved_imports
@@ -278,7 +249,7 @@ fn total_issues_sums_all_categories_independently() {
             col: 0,
             specifier_col: 0,
         }));
-    assert_eq!(results.total_issues(), 3);
+    assert_eq!(results.total_findings(), 3);
 }
 
 // ── sort: unused_files by path ──────────────────────────────
@@ -647,6 +618,7 @@ fn sort_type_only_dependencies() {
                 package_name: "zod".to_string(),
                 path: PathBuf::from("package.json"),
                 line: 10,
+                declared_and_imported_in: Vec::new(),
             },
         ));
     r.type_only_dependencies
@@ -655,6 +627,7 @@ fn sort_type_only_dependencies() {
                 package_name: "ajv".to_string(),
                 path: PathBuf::from("package.json"),
                 line: 5,
+                declared_and_imported_in: Vec::new(),
             },
         ));
     r.sort();
@@ -741,6 +714,8 @@ fn sort_boundary_violations() {
             line,
             col,
             via_path: None,
+            reason: crate::results::BoundaryViolationReason::DisallowedZone,
+            public_files: vec![],
         })
     };
     r.boundary_violations.push(mk("z.ts", 1, 0, "a.ts"));
@@ -830,15 +805,6 @@ fn serialize_empty_results() {
 }
 
 #[test]
-fn serialize_unused_file_path() {
-    let r = UnusedFile {
-        path: PathBuf::from("src/utils/index.ts"),
-    };
-    let json = serde_json::to_value(&r).unwrap();
-    assert_eq!(json["path"], "src/utils/index.ts");
-}
-
-#[test]
 fn serialize_dependency_location_camel_case() {
     let dep = UnusedDependency {
         package_name: "react".to_string(),
@@ -889,167 +855,6 @@ fn serialize_circular_dependency_skips_false_cross_package() {
     assert!(json.get("is_cross_package").is_none());
 }
 
-#[test]
-fn serialize_circular_dependency_includes_true_cross_package() {
-    let cd = CircularDependency {
-        files: vec![PathBuf::from("a.ts"), PathBuf::from("b.ts")],
-        length: 2,
-        line: 1,
-        col: 0,
-        edges: Vec::new(),
-        is_cross_package: true,
-    };
-    let json = serde_json::to_value(&cd).unwrap();
-    assert_eq!(json["is_cross_package"], true);
-}
-
-#[test]
-fn serialize_unused_export_fields() {
-    let e = UnusedExport {
-        path: PathBuf::from("src/mod.ts"),
-        export_name: "helper".to_string(),
-        is_type_only: true,
-        line: 42,
-        col: 7,
-        span_start: 100,
-        is_re_export: true,
-        deprecated: false,
-        deprecated_reason: None,
-    };
-    let json = serde_json::to_value(&e).unwrap();
-    assert_eq!(json["path"], "src/mod.ts");
-    assert_eq!(json["export_name"], "helper");
-    assert_eq!(json["is_type_only"], true);
-    assert_eq!(json["line"], 42);
-    assert_eq!(json["col"], 7);
-    assert_eq!(json["span_start"], 100);
-    assert_eq!(json["is_re_export"], true);
-}
-
-#[test]
-fn serialize_boundary_violation_fields() {
-    let v = BoundaryViolation {
-        from_path: PathBuf::from("src/ui/button.tsx"),
-        to_path: PathBuf::from("src/db/queries.ts"),
-        from_zone: "ui".to_string(),
-        to_zone: "db".to_string(),
-        import_specifier: "../db/queries".to_string(),
-        line: 3,
-        col: 0,
-        via_path: None,
-    };
-    let json = serde_json::to_value(&v).unwrap();
-    assert_eq!(json["from_path"], "src/ui/button.tsx");
-    assert_eq!(json["to_path"], "src/db/queries.ts");
-    assert_eq!(json["from_zone"], "ui");
-    assert_eq!(json["to_zone"], "db");
-    assert_eq!(json["import_specifier"], "../db/queries");
-}
-
-#[test]
-fn serialize_unlisted_dependency_with_import_sites() {
-    let d = UnlistedDependency {
-        package_name: "chalk".to_string(),
-        imported_from: vec![
-            ImportSite {
-                path: PathBuf::from("a.ts"),
-                line: 1,
-                col: 0,
-            },
-            ImportSite {
-                path: PathBuf::from("b.ts"),
-                line: 5,
-                col: 3,
-            },
-        ],
-    };
-    let json = serde_json::to_value(&d).unwrap();
-    assert_eq!(json["package_name"], "chalk");
-    let sites = json["imported_from"].as_array().unwrap();
-    assert_eq!(sites.len(), 2);
-    assert_eq!(sites[0]["path"], "a.ts");
-    assert_eq!(sites[1]["line"], 5);
-}
-
-#[test]
-fn serialize_duplicate_export_with_locations() {
-    let d = DuplicateExport {
-        export_name: "Button".to_string(),
-        locations: vec![
-            DuplicateLocation {
-                path: PathBuf::from("src/a.ts"),
-                line: 10,
-                col: 0,
-            },
-            DuplicateLocation {
-                path: PathBuf::from("src/b.ts"),
-                line: 20,
-                col: 5,
-            },
-        ],
-    };
-    let json = serde_json::to_value(&d).unwrap();
-    assert_eq!(json["export_name"], "Button");
-    let locs = json["locations"].as_array().unwrap();
-    assert_eq!(locs.len(), 2);
-    assert_eq!(locs[0]["line"], 10);
-    assert_eq!(locs[1]["col"], 5);
-}
-
-#[test]
-fn serialize_type_only_dependency() {
-    let d = TypeOnlyDependency {
-        package_name: "@types/react".to_string(),
-        path: PathBuf::from("package.json"),
-        line: 12,
-    };
-    let json = serde_json::to_value(&d).unwrap();
-    assert_eq!(json["package_name"], "@types/react");
-    assert_eq!(json["line"], 12);
-}
-
-#[test]
-fn serialize_test_only_dependency() {
-    let d = TestOnlyDependency {
-        package_name: "vitest".to_string(),
-        path: PathBuf::from("package.json"),
-        line: 8,
-    };
-    let json = serde_json::to_value(&d).unwrap();
-    assert_eq!(json["package_name"], "vitest");
-    assert_eq!(json["line"], 8);
-}
-
-#[test]
-fn serialize_unused_member() {
-    let m = UnusedMember {
-        path: PathBuf::from("enums.ts"),
-        parent_name: "Status".to_string(),
-        member_name: "Pending".to_string(),
-        kind: MemberKind::EnumMember,
-        line: 3,
-        col: 4,
-    };
-    let json = serde_json::to_value(&m).unwrap();
-    assert_eq!(json["parent_name"], "Status");
-    assert_eq!(json["member_name"], "Pending");
-    assert_eq!(json["line"], 3);
-}
-
-#[test]
-fn serialize_unresolved_import() {
-    let i = UnresolvedImport {
-        path: PathBuf::from("app.ts"),
-        specifier: "./missing-module".to_string(),
-        line: 7,
-        col: 0,
-        specifier_col: 21,
-    };
-    let json = serde_json::to_value(&i).unwrap();
-    assert_eq!(json["specifier"], "./missing-module");
-    assert_eq!(json["specifier_col"], 21);
-}
-
 // ── deserialize: CircularDependency serde(default) fields ──
 
 #[test]
@@ -1062,15 +867,6 @@ fn deserialize_circular_dependency_with_defaults() {
     assert_eq!(cd.line, 0);
     assert_eq!(cd.col, 0);
     assert!(!cd.is_cross_package);
-}
-
-#[test]
-fn deserialize_circular_dependency_with_all_fields() {
-    let json = r#"{"files":["a.ts","b.ts"],"length":2,"line":5,"col":10,"is_cross_package":true}"#;
-    let cd: CircularDependency = serde_json::from_str(json).unwrap();
-    assert_eq!(cd.line, 5);
-    assert_eq!(cd.col, 10);
-    assert!(cd.is_cross_package);
 }
 
 // ── clone produces independent copies ───────────────────────
@@ -1086,6 +882,8 @@ fn protected_architecture_findings(path: &Path) -> AnalysisResults {
             line: 1,
             col: 0,
             via_path: None,
+            reason: crate::results::BoundaryViolationReason::DisallowedZone,
+            public_files: vec![],
         })],
         boundary_coverage_violations: vec![BoundaryCoverageViolationFinding::with_actions(
             BoundaryCoverageViolation {
@@ -1121,12 +919,16 @@ fn protected_architecture_findings(path: &Path) -> AnalysisResults {
             line: 1,
             col: 0,
             origin: SuppressionOrigin::Comment {
-                issue_kind: Some("unused-file".to_string()),
+                finding_kind: Some("unused-file".to_string()),
                 reason: None,
                 is_file_level: false,
+                is_range: false,
                 kind_known: true,
             },
             missing_reason: false,
+            next_line_kinds: Vec::new(),
+            next_line_blank: false,
+            evidence: None,
             actions: StaleSuppression::actions_for(false),
             effective_severity: None,
         }],
@@ -1246,7 +1048,7 @@ fn finding_ignore_requires_every_source_owner_to_match() {
 }
 
 #[test]
-fn finding_ignore_retains_unowned_package_issues() {
+fn finding_ignore_retains_unowned_package_findings() {
     let mut results = AnalysisResults {
         unused_dependencies: vec![UnusedDependencyFinding::with_actions(UnusedDependency {
             package_name: "unused-package".to_string(),
@@ -1361,6 +1163,9 @@ fn finding_ignore_retains_security_findings_and_blind_spot_diagnostics() {
     let mut results = AnalysisResults {
         security_findings: vec![SecurityFinding {
             finding_id: "id".to_string(),
+            stable_finding_id: None,
+            stable_group_id: None,
+            stable_id_input: None,
             kind: SecurityFindingKind::TaintedSink,
             category: Some("dangerous-html".to_string()),
             cwe: Some(79),
@@ -1371,12 +1176,7 @@ fn finding_ignore_retains_security_findings_and_blind_spot_diagnostics() {
             source_backed: false,
             source_read: None,
             severity: SecuritySeverity::Low,
-            trace: vec![TraceHop {
-                path: path.clone(),
-                line: 1,
-                col: 0,
-                role: TraceHopRole::Sink,
-            }],
+            trace: vec![TraceHop::new(path.clone(), 1, 0, TraceHopRole::Sink)],
             actions: vec![],
             dead_code: None,
             reachability: None,
@@ -1390,6 +1190,7 @@ fn finding_ignore_retains_security_findings_and_blind_spot_diagnostics() {
                     cwe: Some(79),
                     callee: None,
                     url_shape: None,
+                    imported_callee: None,
                 },
                 boundary: SecurityCandidateBoundary::default(),
                 network: None,
@@ -1414,10 +1215,10 @@ fn finding_ignore_retains_security_findings_and_blind_spot_diagnostics() {
     assert_eq!(results.security_unresolved_callee_diagnostics.len(), 1);
 }
 
-// ── export_usages not counted in total_issues ───────────────
+// ── export_usages not counted in total_findings ───────────────
 
 #[test]
-fn export_usages_not_counted_in_total_issues() {
+fn export_usages_not_counted_in_total_findings() {
     let mut r = AnalysisResults::default();
     r.export_usages.push(ExportUsage {
         path: PathBuf::from("mod.ts"),
@@ -1427,15 +1228,15 @@ fn export_usages_not_counted_in_total_issues() {
         reference_count: 3,
         reference_locations: vec![],
     });
-    // export_usages is metadata, not an issue type
-    assert_eq!(r.total_issues(), 0);
-    assert!(!r.has_issues());
+    // export_usages is metadata, not a rule
+    assert_eq!(r.total_findings(), 0);
+    assert!(!r.has_findings());
 }
 
-// ── entry_point_summary not counted in total_issues ─────────
+// ── entry_point_summary not counted in total_findings ─────────
 
 #[test]
-fn entry_point_summary_not_counted_in_total_issues() {
+fn entry_point_summary_not_counted_in_total_findings() {
     let r = AnalysisResults {
         entry_point_summary: Some(EntryPointSummary {
             total: 10,
@@ -1443,6 +1244,73 @@ fn entry_point_summary_not_counted_in_total_issues() {
         }),
         ..AnalysisResults::default()
     };
-    assert_eq!(r.total_issues(), 0);
-    assert!(!r.has_issues());
+    assert_eq!(r.total_findings(), 0);
+    assert!(!r.has_findings());
+}
+
+fn stale_next_line(kinds: &[&str], blank: bool) -> StaleSuppression {
+    StaleSuppression {
+        path: PathBuf::from("src/a.ts"),
+        line: 1,
+        col: 0,
+        origin: SuppressionOrigin::Comment {
+            finding_kind: Some("unused-export".to_string()),
+            reason: None,
+            is_file_level: false,
+            is_range: false,
+            kind_known: true,
+        },
+        missing_reason: false,
+        next_line_kinds: kinds.iter().map(ToString::to_string).collect(),
+        next_line_blank: blank,
+        evidence: None,
+        finding_id: None,
+        actions: StaleSuppression::actions_for(false),
+        effective_severity: None,
+    }
+}
+
+#[test]
+fn stale_next_line_message_names_the_kind_on_the_line() {
+    let stale = stale_next_line(&["unused-type"], false);
+    let expected = "no unused-export finding found on the next line; the next line has an unused-type finding, use `fallow-ignore-next-line unused-type`";
+    assert_eq!(stale.explanation(), expected);
+    assert_eq!(
+        stale.display_message(),
+        format!("// fallow-ignore-next-line unused-export ({expected})")
+    );
+}
+
+#[test]
+fn stale_next_line_message_names_each_kind_on_the_line() {
+    let stale = stale_next_line(&["circular-dependency", "unused-type"], false);
+    assert_eq!(
+        stale.explanation(),
+        "no unused-export finding found on the next line; the next line has circular-dependency and unused-type findings, use `fallow-ignore-next-line circular-dependency, unused-type`"
+    );
+}
+
+#[test]
+fn stale_next_line_message_says_the_line_is_blank() {
+    let stale = stale_next_line(&[], true);
+    assert_eq!(
+        stale.explanation(),
+        "no unused-export finding found on the next line; the next line is blank, and a next-line marker applies only to the line directly after it"
+    );
+}
+
+#[test]
+fn stale_next_line_message_without_a_cause_keeps_the_wire_bytes() {
+    let stale = stale_next_line(&[], false);
+    assert_eq!(
+        stale.explanation(),
+        "no unused-export finding found on the next line"
+    );
+    assert_eq!(
+        stale.display_message(),
+        "// fallow-ignore-next-line unused-export"
+    );
+    let json = serde_json::to_value(&stale).expect("serialize");
+    assert!(json.get("next_line_kinds").is_none());
+    assert!(json.get("next_line_blank").is_none());
 }

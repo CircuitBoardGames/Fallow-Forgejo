@@ -11,18 +11,15 @@ use std::path::{Path, PathBuf};
 use oxc_ast::ast::*;
 use rustc_hash::FxHashSet;
 
-use super::merge_config::find_merged_config_objects;
+use super::alias_entry::names_config_directory;
+use super::merge_config::{MAX_MULTI_CONFIGS, find_merged_config_objects};
+use super::path_helper::is_working_directory;
 use super::{
-    PathScope, collect_require_sources, collect_shallow_string_values, expression_to_path,
-    extract_from_source, find_property, get_nested_expression, get_nested_string_or_array,
-    is_module_exports_target, object_expression, path_from_config_string,
-    resolve_alias_pairs_kinded,
+    AliasResolveState, ParsedConfigAst, PathScope, collect_require_sources,
+    collect_shallow_string_values, find_property, get_nested_expression,
+    get_nested_string_or_array, is_module_exports_target, object_expression,
+    path_from_config_string, path_string_in, resolve_alias_pairs_kinded,
 };
-
-/// The maximum number of configs read from one exported array, in source order.
-/// A build can export one config per locale or per target. The work for each
-/// config is linear in its size, and the inline budget bounds the copies.
-pub(super) const MAX_MULTI_CONFIGS: usize = 64;
 
 /// The config objects of a program: the objects that `find_merged_config_objects`
 /// finds, or else each object element of an exported config array. Elements
@@ -51,77 +48,99 @@ pub fn find_config_objects<'a>(program: &'a Program<'a>) -> Vec<&'a ObjectExpres
     objects
 }
 
-/// Run `read` on each config object of the source and collect the results in
-/// source order.
-fn extract_each_config<T: Send>(
-    source: &str,
-    path: &Path,
-    read: impl Fn(&Program<'_>, &ObjectExpression<'_>) -> Vec<T> + Send + Sync,
-) -> Vec<T> {
-    extract_from_source(source, path, |program| {
-        Some(
-            find_config_objects(program)
-                .into_iter()
-                .flat_map(|object| read(program, object))
-                .collect(),
-        )
-    })
-    .unwrap_or_default()
+/// The base directory option of one config.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DeclaredBase {
+    /// The config does not set the option.
+    Missing,
+    /// The value is not static.
+    Unread,
+    /// The path as written, or the absolute path below a directory anchor.
+    Path(PathBuf),
 }
 
-/// The entries of each config, with the base directory path that the same
-/// config declares under `base_key`.
-pub fn extract_each_config_entries(
-    source: &str,
-    path: &Path,
-    entry_key: &[&str],
-    base_key: &str,
-) -> Vec<(Vec<String>, Option<PathBuf>)> {
-    extract_each_config(source, path, |program, object| {
-        let entries = get_nested_string_or_array(object, entry_key, PathScope::Program(program))
-            .unwrap_or_default();
-        let base = get_nested_expression(object, &[base_key]).and_then(expression_to_path);
-        vec![(entries, base)]
-    })
-}
+impl ParsedConfigAst<'_, '_> {
+    /// Run `read` on each config object of the source and collect the results in
+    /// source order.
+    fn each_config<T>(
+        &self,
+        read: impl Fn(&Program<'_>, &ObjectExpression<'_>) -> Vec<T>,
+    ) -> Vec<T> {
+        self.read(|program| {
+            Some(
+                find_config_objects(program)
+                    .into_iter()
+                    .flat_map(|object| read(program, object))
+                    .collect(),
+            )
+        })
+        .unwrap_or_default()
+    }
 
-/// The path aliases of all configs, without duplicate pairs.
-pub fn extract_each_config_path_aliases(
-    source: &str,
-    path: &Path,
-    prop_path: &[&str],
-) -> Vec<(String, PathBuf)> {
-    let pairs = extract_each_config(source, path, |program, object| {
-        let Some(expr) = get_nested_expression(object, prop_path) else {
-            return Vec::new();
-        };
-        let mut visited = FxHashSet::default();
-        resolve_alias_pairs_kinded(program, path, expr, &mut visited, 0)
-    });
-    let mut seen = FxHashSet::default();
-    pairs
-        .into_iter()
-        .filter(|(find, replacement, _)| seen.insert((find.clone(), replacement.clone())))
-        .map(|(find, replacement, _)| (find, path_from_config_string(&replacement)))
-        .collect()
-}
+    /// The entries of each config, with the base directory that the same config
+    /// declares under `base_key`. A path below a directory anchor such as
+    /// `__dirname` is absolute.
+    pub(crate) fn each_config_entries(
+        &self,
+        entry_key: &[&str],
+        base_key: &str,
+    ) -> Vec<(Vec<String>, DeclaredBase)> {
+        let dir = self.path.parent().unwrap_or_else(|| Path::new(""));
+        self.each_config(|program, object| {
+            let scope = PathScope::ProgramIn { program, dir };
+            let entries = get_nested_string_or_array(object, entry_key, scope).unwrap_or_default();
+            let base = match get_nested_expression(object, &[base_key]) {
+                None => DeclaredBase::Missing,
+                // The working directory is the default of the option.
+                Some(value) if is_working_directory(value) => DeclaredBase::Missing,
+                Some(value) if names_config_directory(value, scope) => {
+                    DeclaredBase::Path(dir.to_path_buf())
+                }
+                Some(value) => path_string_in(value, scope).map_or(DeclaredBase::Unread, |path| {
+                    DeclaredBase::Path(path_from_config_string(&path))
+                }),
+            };
+            vec![(entries, base)]
+        })
+    }
 
-/// The `require('...')` sources in the `key` property of all configs.
-pub fn extract_each_config_require_strings(source: &str, path: &Path, key: &str) -> Vec<String> {
-    dedup(extract_each_config(source, path, |_, object| {
-        find_property(object, key)
-            .map(|prop| collect_require_sources(&prop.value))
-            .unwrap_or_default()
-    }))
-}
+    /// The path aliases of all configs, without duplicate pairs. The flag is
+    /// true for a replacement that is a string without a leading `.` or `/`.
+    pub(crate) fn each_config_path_aliases(
+        &self,
+        prop_path: &[&str],
+    ) -> Vec<(String, PathBuf, bool)> {
+        let pairs = self.each_config(|program, object| {
+            let Some(expr) = get_nested_expression(object, prop_path) else {
+                return Vec::new();
+            };
+            let mut state = AliasResolveState::default();
+            resolve_alias_pairs_kinded(program, self.path, expr, &mut state, 0)
+        });
+        let mut seen = FxHashSet::default();
+        pairs
+            .into_iter()
+            .filter(|(find, replacement, _)| seen.insert((find.clone(), replacement.clone())))
+            .map(|(find, replacement, is_bare)| {
+                (find, path_from_config_string(&replacement), is_bare)
+            })
+            .collect()
+    }
 
-/// The top-level string values of the `key` property of all configs.
-pub fn extract_each_config_shallow_strings(source: &str, path: &Path, key: &str) -> Vec<String> {
-    dedup(extract_each_config(source, path, |_, object| {
-        find_property(object, key)
-            .map(|prop| collect_shallow_string_values(&prop.value))
-            .unwrap_or_default()
-    }))
+    /// The `require('...')` sources in the `key` property of all configs.
+    pub(crate) fn each_config_require_strings(&self, key: &str) -> Vec<String> {
+        dedup(self.each_config(|_, object| {
+            find_property(object, key).map_or_default(|prop| collect_require_sources(&prop.value))
+        }))
+    }
+
+    /// The top-level string values of the `key` property of all configs.
+    pub(crate) fn each_config_shallow_strings(&self, key: &str) -> Vec<String> {
+        dedup(self.each_config(|_, object| {
+            find_property(object, key)
+                .map_or_default(|prop| collect_shallow_string_values(&prop.value))
+        }))
+    }
 }
 
 fn dedup(values: Vec<String>) -> Vec<String> {
@@ -230,18 +249,16 @@ fn array_from_expression<'a>(expr: &'a Expression<'a>) -> Option<&'a ArrayExpres
 mod tests {
     use std::path::Path;
 
-    use oxc_allocator::Allocator;
-    use oxc_parser::Parser;
-    use oxc_span::SourceType;
-
-    use super::super::extract_from_source;
     use super::super::find_config_object;
+    use super::ParsedConfigAst;
     use super::find_config_objects;
 
     fn count(source: &str) -> usize {
-        extract_from_source(source, Path::new("webpack.config.js"), |program| {
-            Some(find_config_objects(program).len())
-        })
+        crate::plugins::config_parser::ParsedConfigAst::with(
+            source,
+            Path::new("webpack.config.js"),
+            |ast| ast.read(|program| Some(find_config_objects(program).len())),
+        )
         .unwrap_or_default()
     }
 
@@ -282,9 +299,9 @@ mod tests {
 
     #[test]
     fn single_config_reader_keeps_none_for_an_array_export() {
-        let allocator = Allocator::default();
         let source = "module.exports = [{ entry: 'a' }, { entry: 'b' }];";
-        let parsed = Parser::new(&allocator, source, SourceType::cjs()).parse();
-        assert!(find_config_object(&parsed.program).is_none());
+        ParsedConfigAst::with(source, Path::new("config.cjs"), |ast| {
+            assert!(find_config_object(ast.literal().unwrap()).is_none());
+        });
     }
 }

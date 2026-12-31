@@ -11,12 +11,54 @@ use super::fallbacks::{
 use super::path_info::{
     extract_package_name, is_bare_specifier, is_path_alias, is_valid_package_name,
 };
-use super::specifier::{
-    local_tsconfig_chain, path_alias_capture, path_alias_specificity, read_tsconfig_json_cached,
-    tsconfig_paths_base_dir,
-};
+use super::specifier::{local_tsconfig_chain, merged_tsconfig_cached, select_path_alias};
 use super::types::ResolveContext;
 use crate::read_trace::TracedPath;
+
+/// Return the workspace package that a direct bare import reached through its
+/// install link.
+///
+/// npm, yarn and pnpm link a workspace package into `node_modules`, so an
+/// import such as `@acme/lib/x` resolves to the source file of the package.
+/// Node.js uses the first `node_modules/@acme/lib` in the ancestor directories
+/// of the importing file. The package receives the credit only when that link
+/// points at the workspace package root and the resolved file is inside it. An
+/// import that only a tsconfig `paths` alias or a bundler alias resolves has no
+/// such link, so it keeps its plain internal edge.
+///
+/// A dependency can install a workspace package under another name
+/// (`"aliased": "workspace:@acme/lib@*"`, `"aliased": "file:../lib"`). No
+/// workspace package has that name, so the link itself then gives the package
+/// root. The importing package must declare the name.
+pub(super) fn installed_workspace_package_target(
+    ctx: &ResolveContext<'_>,
+    from_file: &Path,
+    specifier: &str,
+    resolved_file: &Path,
+) -> Option<String> {
+    let name = package_usage_name_for_external_bare_specifier(specifier)?;
+    let workspace_root = ctx.workspace_roots.get(name.as_str()).copied();
+    if workspace_root.is_none() && !ctx.package_manifests.declares_dependency(from_file, &name) {
+        return None;
+    }
+    let resolved = ctx
+        .canonicalize_cache
+        .get(resolved_file)
+        .unwrap_or_else(|| resolved_file.to_path_buf());
+    if workspace_root.is_some_and(|root| !resolved.starts_with(root)) {
+        return None;
+    }
+    let installed = fallow_io::audit_snapshot::lookup_parents(from_file).find_map(|dir| {
+        ctx.canonicalize_cache
+            .get(&dir.join("node_modules").join(&name))
+    })?;
+    workspace_root
+        .map_or_else(
+            || resolved.starts_with(&installed),
+            |root| installed == root,
+        )
+        .then_some(name)
+}
 
 /// Package-usage key for an import from `from_file` that resolved into
 /// `node_modules`.
@@ -166,11 +208,15 @@ fn alias_target_credit(specifier: &str, target: String) -> Option<String> {
         return Some(target);
     }
     let declared = declared_package_name(specifier)?;
-    let types_name = match declared.strip_prefix('@') {
+    (types_package_name(&declared) == target).then_some(declared)
+}
+
+/// The companion package for a plain or scoped package name.
+pub(super) fn types_package_name(package: &str) -> String {
+    match package.strip_prefix('@') {
         Some(scoped) => format!("@types/{}", scoped.replacen('/', "__", 1)),
-        None => format!("@types/{declared}"),
-    };
-    (types_name == target).then_some(declared)
+        None => format!("@types/{package}"),
+    }
 }
 
 /// Package name of a bare specifier, when it is a valid package name.
@@ -180,49 +226,44 @@ fn declared_package_name(specifier: &str) -> Option<String> {
 }
 
 /// Expanded `paths` targets for `specifier` from the nearest tsconfig with
-/// `paths`, most specific pattern first, as `try_tsconfig_paths_from_config`
-/// tries them. The catch-all pattern `*` never counts as an alias.
-fn nearest_tsconfig_alias_targets(
+/// `paths`, from the one pattern that `try_tsconfig_paths_from_config`
+/// selects. The catch-all pattern `*` never counts as an alias.
+pub(super) fn nearest_tsconfig_alias_targets(
     ctx: &ResolveContext<'_>,
     from_file: &Path,
     specifier: &str,
 ) -> Vec<PathBuf> {
     let chain = local_tsconfig_chain(ctx, from_file);
-    let Some((tsconfig_path, json)) = chain.iter().find_map(|tsconfig_path| {
-        let json = read_tsconfig_json_cached(ctx, tsconfig_path)?;
-        json.get("compilerOptions")?.get("paths")?;
-        Some((tsconfig_path, json))
-    }) else {
-        return Vec::new();
-    };
-    let Some(compiler_options) = json.get("compilerOptions") else {
-        return Vec::new();
-    };
-    let Some(paths) = compiler_options.get("paths").and_then(Value::as_object) else {
-        return Vec::new();
-    };
-    let mut matches: Vec<_> = paths
+    let Some(merged) = chain
         .iter()
-        .filter(|(pattern, _)| pattern.as_str() != "*")
-        .filter_map(|(pattern, targets)| {
-            path_alias_capture(pattern, specifier).map(|capture| (pattern, capture, targets))
-        })
-        .collect();
-    if matches.is_empty() {
+        .filter_map(|tsconfig_path| merged_tsconfig_cached(ctx, tsconfig_path))
+        .find(|merged| merged.paths().is_some())
+    else {
         return Vec::new();
-    }
-    matches.sort_by_key(|(pattern, _, _)| std::cmp::Reverse(path_alias_specificity(pattern)));
-    let base_dir = tsconfig_paths_base_dir(ctx, tsconfig_path, compiler_options);
-    matches
-        .into_iter()
-        .filter_map(|(_, capture, targets)| Some((capture, targets.as_array()?)))
-        .flat_map(|(capture, targets)| {
+    };
+    let Some(tsconfig_paths) = merged.paths() else {
+        return Vec::new();
+    };
+    let Some((pattern, capture, targets)) = select_path_alias(tsconfig_paths.patterns, specifier)
+    else {
+        return Vec::new();
+    };
+    let Some(targets) = targets.as_array().filter(|_| pattern != "*") else {
+        return Vec::new();
+    };
+    let targets: Vec<String> = targets
+        .iter()
+        .filter_map(Value::as_str)
+        .map(|target| target.replacen('*', capture, 1))
+        .collect();
+    tsconfig_paths
+        .base_dirs()
+        .flat_map(|base| {
             targets
                 .iter()
-                .filter_map(Value::as_str)
-                .map(move |target| target.replacen('*', capture, 1))
+                .filter_map(|target| merged.resolve_path(target, base))
+                .collect::<Vec<_>>()
         })
-        .map(|target| base_dir.join(target))
         .collect()
 }
 

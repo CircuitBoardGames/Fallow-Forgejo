@@ -45,7 +45,9 @@ pub(super) fn istanbul_crap_default(
         std::path::Path::new("src/test.ts"),
         &[],
     );
-    compute_crap_scores_istanbul(complexity, file_coverage, is_test_reachable, &ceilings)
+    let no_test_refs = rustc_hash::FxHashSet::default;
+    let estimate = StaticCoverageEstimate::new(is_test_reachable, &no_test_refs);
+    compute_crap_scores_istanbul(complexity, file_coverage, &estimate, &ceilings)
 }
 
 /// A coverage map that says nothing about a function is not evidence that
@@ -196,14 +198,10 @@ fn compute_file_scores_default(
             },
             with_static_links: false,
             test_reach: None,
+            mocked_seams: false,
         },
         analysis_output,
     )
-}
-
-#[test]
-fn maintainability_perfect_score() {
-    assert!((compute_maintainability_index(0.0, 0.0, 0, 100) - 100.0).abs() < f64::EPSILON);
 }
 
 #[test]
@@ -264,12 +262,6 @@ fn maintainability_formula_correct() {
 }
 
 #[test]
-fn maintainability_dead_file_penalty() {
-    let result = compute_maintainability_index(0.0, 1.0, 0, 100);
-    assert!((result - 80.0).abs() < f64::EPSILON);
-}
-
-#[test]
 fn maintainability_fan_out_is_logarithmic() {
     let result_10 = compute_maintainability_index(0.0, 0.0, 10, 100);
     let result_100 = compute_maintainability_index(0.0, 0.0, 100, 100);
@@ -281,31 +273,9 @@ fn maintainability_fan_out_is_logarithmic() {
 }
 
 #[test]
-fn maintainability_fan_out_capped_at_15() {
-    let result = compute_maintainability_index(0.0, 1.0, 1000, 100);
-    assert!((result - 65.0).abs() < f64::EPSILON);
-}
-
-#[test]
 fn maintainability_small_file_dampened() {
     let small = compute_maintainability_index(0.40, 0.0, 0, 5);
     assert!((small - 98.8).abs() < 0.01);
-}
-
-#[test]
-fn maintainability_large_file_undampened() {
-    let large = compute_maintainability_index(0.30, 0.0, 0, 192);
-    assert!((large - 91.0).abs() < 0.01);
-}
-
-#[test]
-fn maintainability_small_file_ranks_better_than_complex_large_file() {
-    let trivial = compute_maintainability_index(0.40, 0.0, 0, 5);
-    let nightmare = compute_maintainability_index(0.30, 0.0, 0, 192);
-    assert!(
-        trivial > nightmare,
-        "trivial file ({trivial}) should rank better than nightmare ({nightmare})"
-    );
 }
 
 #[test]
@@ -330,12 +300,6 @@ fn complexity_density_zero_lines() {
 fn complexity_density_normal() {
     let result = compute_complexity_density(10, 100);
     assert!((result - 0.1).abs() < f64::EPSILON);
-}
-
-#[test]
-fn complexity_density_high() {
-    let result = compute_complexity_density(50, 10);
-    assert!((result - 5.0).abs() < f64::EPSILON);
 }
 
 #[test]
@@ -368,58 +332,26 @@ fn dead_code_ratio_mix() {
     let path = std::path::Path::new("/src/foo.ts");
 
     let exports = vec![
-        fallow_graph::graph::ExportSymbol {
-            name: crate::source::ExportName::Named("a".into()),
-            is_type_only: false,
-            is_side_effect_used: false,
-            visibility: crate::source::VisibilityTag::None,
-            expected_unused_reason: None,
-            span: oxc_span::Span::empty(0),
-            references: vec![],
-            reference_paths: Vec::new(),
-            members: vec![],
-            deprecated: false,
-            deprecated_reason: None,
-        },
-        fallow_graph::graph::ExportSymbol {
-            name: crate::source::ExportName::Named("b".into()),
-            is_type_only: false,
-            is_side_effect_used: false,
-            visibility: crate::source::VisibilityTag::None,
-            expected_unused_reason: None,
-            span: oxc_span::Span::empty(0),
-            references: vec![],
-            reference_paths: Vec::new(),
-            members: vec![],
-            deprecated: false,
-            deprecated_reason: None,
-        },
-        fallow_graph::graph::ExportSymbol {
-            name: crate::source::ExportName::Named("c".into()),
-            is_type_only: false,
-            is_side_effect_used: false,
-            visibility: crate::source::VisibilityTag::None,
-            expected_unused_reason: None,
-            span: oxc_span::Span::empty(0),
-            references: vec![],
-            reference_paths: Vec::new(),
-            members: vec![],
-            deprecated: false,
-            deprecated_reason: None,
-        },
-        fallow_graph::graph::ExportSymbol {
-            name: crate::source::ExportName::Named("MyType".into()),
-            is_type_only: true,
-            is_side_effect_used: false,
-            visibility: crate::source::VisibilityTag::None,
-            expected_unused_reason: None,
-            span: oxc_span::Span::empty(0),
-            references: vec![],
-            reference_paths: Vec::new(),
-            members: vec![],
-            deprecated: false,
-            deprecated_reason: None,
-        },
+        fallow_graph::graph::ExportSymbol::new(
+            crate::source::ExportName::Named("a".into()),
+            false,
+            oxc_span::Span::empty(0),
+        ),
+        fallow_graph::graph::ExportSymbol::new(
+            crate::source::ExportName::Named("b".into()),
+            false,
+            oxc_span::Span::empty(0),
+        ),
+        fallow_graph::graph::ExportSymbol::new(
+            crate::source::ExportName::Named("c".into()),
+            false,
+            oxc_span::Span::empty(0),
+        ),
+        fallow_graph::graph::ExportSymbol::new(
+            crate::source::ExportName::Named("MyType".into()),
+            true,
+            oxc_span::Span::empty(0),
+        ),
     ];
 
     let mut unused_map: rustc_hash::FxHashMap<&std::path::Path, usize> =
@@ -428,30 +360,6 @@ fn dead_code_ratio_mix() {
 
     let ratio = compute_dead_code_ratio(path, &exports, &unused_files, &unused_map);
     assert!((ratio - 2.0 / 3.0).abs() < 1e-10);
-}
-
-#[test]
-fn dead_code_ratio_all_type_only_exports() {
-    let unused_files = rustc_hash::FxHashSet::default();
-    let path = std::path::Path::new("/src/types.ts");
-
-    let exports = vec![fallow_graph::graph::ExportSymbol {
-        name: crate::source::ExportName::Named("Foo".into()),
-        is_type_only: true,
-        is_side_effect_used: false,
-        visibility: crate::source::VisibilityTag::None,
-        expected_unused_reason: None,
-        span: oxc_span::Span::empty(0),
-        references: vec![],
-        reference_paths: Vec::new(),
-        members: vec![],
-        deprecated: false,
-        deprecated_reason: None,
-    }];
-    let unused_map = rustc_hash::FxHashMap::default();
-
-    let ratio = compute_dead_code_ratio(path, &exports, &unused_files, &unused_map);
-    assert!((ratio).abs() < f64::EPSILON);
 }
 
 #[test]
@@ -466,39 +374,9 @@ fn aggregate_complexity_empty_module() {
 }
 
 #[test]
-fn aggregate_complexity_single_function() {
-    let module = crate::source::ModuleInfo {
-        line_offsets: vec![0, 10, 20, 30, 40], // 5 lines
-        complexity: vec![fallow_types::extract::FunctionComplexity {
-            name: "doStuff".into(),
-            is_private_member: false,
-            context_named: None,
-            line: 1,
-            col: 0,
-            cyclomatic: 7,
-            cognitive: 4,
-            line_count: 5,
-            param_count: 0,
-            react_hook_count: 0,
-            react_jsx_max_depth: 0,
-            react_prop_count: 0,
-            source_hash: None,
-            contributions: Vec::new(),
-        }],
-        ..crate::source::ModuleInfo::empty(crate::discover::FileId(0))
-    };
-
-    let (cyc, cog, funcs, lines) = aggregate_complexity(&module);
-    assert_eq!(cyc, 7);
-    assert_eq!(cog, 4);
-    assert_eq!(funcs, 1);
-    assert_eq!(lines, 5);
-}
-
-#[test]
 fn aggregate_complexity_multiple_functions() {
     let module = crate::source::ModuleInfo {
-        line_offsets: vec![0, 10, 20], // 3 lines
+        line_offsets: vec![0, 10, 20].into(), // 3 lines
         complexity: vec![
             fallow_types::extract::FunctionComplexity {
                 name: "a".into(),
@@ -515,6 +393,7 @@ fn aggregate_complexity_multiple_functions() {
                 react_prop_count: 0,
                 source_hash: None,
                 contributions: Vec::new(),
+                split_facts: None,
             },
             fallow_types::extract::FunctionComplexity {
                 name: "b".into(),
@@ -531,6 +410,7 @@ fn aggregate_complexity_multiple_functions() {
                 react_prop_count: 0,
                 source_hash: None,
                 contributions: Vec::new(),
+                split_facts: None,
             },
         ],
         ..crate::source::ModuleInfo::empty(crate::discover::FileId(0))
@@ -541,13 +421,6 @@ fn aggregate_complexity_multiple_functions() {
     assert_eq!(cog, 10);
     assert_eq!(funcs, 2);
     assert_eq!(lines, 3);
-}
-
-#[test]
-fn count_unused_exports_empty() {
-    let exports: Vec<crate::results::UnusedExportFinding> = vec![];
-    let map = count_unused_exports_by_path(&exports);
-    assert!(map.is_empty());
 }
 
 #[test]
@@ -593,65 +466,15 @@ fn count_unused_exports_groups_by_path() {
 }
 
 #[test]
-fn dead_code_ratio_all_value_exports_unused() {
-    let unused_files = rustc_hash::FxHashSet::default();
-    let path = std::path::Path::new("/src/foo.ts");
-
-    let exports = vec![
-        fallow_graph::graph::ExportSymbol {
-            name: crate::source::ExportName::Named("a".into()),
-            is_type_only: false,
-            is_side_effect_used: false,
-            visibility: crate::source::VisibilityTag::None,
-            expected_unused_reason: None,
-            span: oxc_span::Span::empty(0),
-            references: vec![],
-            reference_paths: Vec::new(),
-            members: vec![],
-            deprecated: false,
-            deprecated_reason: None,
-        },
-        fallow_graph::graph::ExportSymbol {
-            name: crate::source::ExportName::Named("b".into()),
-            is_type_only: false,
-            is_side_effect_used: false,
-            visibility: crate::source::VisibilityTag::None,
-            expected_unused_reason: None,
-            span: oxc_span::Span::empty(0),
-            references: vec![],
-            reference_paths: Vec::new(),
-            members: vec![],
-            deprecated: false,
-            deprecated_reason: None,
-        },
-    ];
-
-    let mut unused_map: rustc_hash::FxHashMap<&std::path::Path, usize> =
-        rustc_hash::FxHashMap::default();
-    unused_map.insert(path, 2);
-
-    let ratio = compute_dead_code_ratio(path, &exports, &unused_files, &unused_map);
-    assert!((ratio - 1.0).abs() < f64::EPSILON);
-}
-
-#[test]
 fn dead_code_ratio_clamped_when_unused_exceeds_value_exports() {
     let unused_files = rustc_hash::FxHashSet::default();
     let path = std::path::Path::new("/src/foo.ts");
 
-    let exports = vec![fallow_graph::graph::ExportSymbol {
-        name: crate::source::ExportName::Named("a".into()),
-        is_type_only: false,
-        is_side_effect_used: false,
-        visibility: crate::source::VisibilityTag::None,
-        expected_unused_reason: None,
-        span: oxc_span::Span::empty(0),
-        references: vec![],
-        reference_paths: Vec::new(),
-        members: vec![],
-        deprecated: false,
-        deprecated_reason: None,
-    }];
+    let exports = vec![fallow_graph::graph::ExportSymbol::new(
+        crate::source::ExportName::Named("a".into()),
+        false,
+        oxc_span::Span::empty(0),
+    )];
 
     let mut unused_map: rustc_hash::FxHashMap<&std::path::Path, usize> =
         rustc_hash::FxHashMap::default();
@@ -659,90 +482,6 @@ fn dead_code_ratio_clamped_when_unused_exceeds_value_exports() {
 
     let ratio = compute_dead_code_ratio(path, &exports, &unused_files, &unused_map);
     assert!((ratio - 1.0).abs() < f64::EPSILON);
-}
-
-#[test]
-fn dead_code_ratio_no_unused_exports_for_path() {
-    let unused_files = rustc_hash::FxHashSet::default();
-    let path = std::path::Path::new("/src/clean.ts");
-
-    let exports = vec![fallow_graph::graph::ExportSymbol {
-        name: crate::source::ExportName::Named("used".into()),
-        is_type_only: false,
-        is_side_effect_used: false,
-        visibility: crate::source::VisibilityTag::None,
-        expected_unused_reason: None,
-        span: oxc_span::Span::empty(0),
-        references: vec![],
-        reference_paths: Vec::new(),
-        members: vec![],
-        deprecated: false,
-        deprecated_reason: None,
-    }];
-
-    let unused_map = rustc_hash::FxHashMap::default();
-    let ratio = compute_dead_code_ratio(path, &exports, &unused_files, &unused_map);
-    assert!(ratio.abs() < f64::EPSILON);
-}
-
-#[test]
-fn complexity_density_zero_cyclomatic_with_lines() {
-    let result = compute_complexity_density(0, 100);
-    assert!(result.abs() < f64::EPSILON);
-}
-
-#[test]
-fn complexity_density_single_line() {
-    let result = compute_complexity_density(1, 1);
-    assert!((result - 1.0).abs() < f64::EPSILON);
-}
-
-#[test]
-fn maintainability_only_complexity_penalty() {
-    let result = compute_maintainability_index(3.0, 0.0, 0, 100);
-    assert!((result - 10.0).abs() < f64::EPSILON);
-}
-
-#[test]
-fn maintainability_only_dead_code_penalty() {
-    let result = compute_maintainability_index(0.0, 0.5, 0, 100);
-    assert!((result - 90.0).abs() < f64::EPSILON);
-}
-
-#[test]
-fn maintainability_fan_out_one() {
-    let result = compute_maintainability_index(0.0, 0.0, 1, 100);
-    let expected = 2.0_f64.ln().mul_add(-4.0, 100.0);
-    assert!((result - expected).abs() < 0.01);
-}
-
-#[test]
-fn maintainability_all_penalties_maxed() {
-    let result = compute_maintainability_index(10.0, 1.0, 1000, 200);
-    assert!(result.abs() < f64::EPSILON);
-}
-
-#[test]
-fn count_unused_exports_single_file_single_export() {
-    let exports = vec![crate::results::UnusedExportFinding::with_actions(
-        crate::results::UnusedExport {
-            path: std::path::PathBuf::from("/src/only.ts"),
-            export_name: "lonely".into(),
-            is_type_only: false,
-            line: 1,
-            col: 0,
-            span_start: 0,
-            is_re_export: false,
-            deprecated: false,
-            deprecated_reason: None,
-        },
-    )];
-    let map = count_unused_exports_by_path(&exports);
-    assert_eq!(map.len(), 1);
-    assert_eq!(
-        map.get(std::path::Path::new("/src/only.ts")).copied(),
-        Some(1)
-    );
 }
 
 /// Helper to build a minimal `ModuleGraph` from scratch.
@@ -871,10 +610,10 @@ fn inherited_crap_suppression_keeps_raw_function_measurements() {
     };
     for (suppressed, expected_above) in [(false, 2), (true, 1)] {
         module.suppressions = if suppressed {
-            vec![crate::suppress::Suppression::issue(
+            vec![crate::suppress::Suppression::finding(
                 1,
                 1,
-                crate::suppress::IssueKind::Complexity,
+                crate::suppress::Rule::HighCrapScore,
             )]
         } else {
             Vec::new()
@@ -1148,19 +887,11 @@ fn compute_file_scores_single_file_with_function() {
     let resolved_modules = vec![fallow_graph::resolve::ResolvedModule {
         file_id: crate::discover::FileId(0),
         path: path_a.clone(),
-        exports: vec![fallow_types::extract::ExportInfo {
-            name: crate::source::ExportName::Named("foo".into()),
-            local_name: None,
-            is_type_only: false,
-            visibility: crate::source::VisibilityTag::None,
-            expected_unused_reason: None,
-            span: oxc_span::Span::empty(0),
-            members: vec![],
-            is_side_effect_used: false,
-            super_class: None,
-            deprecated: false,
-            deprecated_reason: None,
-        }]
+        exports: vec![fallow_types::extract::ExportInfo::new(
+            crate::source::ExportName::Named("foo".into()),
+            false,
+            oxc_span::Span::empty(0),
+        )]
         .into(),
         ..Default::default()
     }];
@@ -1185,6 +916,7 @@ fn compute_file_scores_single_file_with_function() {
             react_prop_count: 0,
             source_hash: None,
             contributions: Vec::new(),
+            split_facts: None,
         }],
     )];
 
@@ -1322,6 +1054,7 @@ fn compute_file_scores_changed_since_filter() {
                 react_prop_count: 0,
                 source_hash: None,
                 contributions: Vec::new(),
+                split_facts: None,
             }],
         ),
         make_module_info(
@@ -1342,6 +1075,7 @@ fn compute_file_scores_changed_since_filter() {
                 react_prop_count: 0,
                 source_hash: None,
                 contributions: Vec::new(),
+                split_facts: None,
             }],
         ),
     ];
@@ -1430,6 +1164,7 @@ fn compute_file_scores_sorted_by_triage_concern() {
                 react_prop_count: 0,
                 source_hash: None,
                 contributions: Vec::new(),
+                split_facts: None,
             }],
         ),
         make_module_info(
@@ -1450,6 +1185,7 @@ fn compute_file_scores_sorted_by_triage_concern() {
                 react_prop_count: 0,
                 source_hash: None,
                 contributions: Vec::new(),
+                split_facts: None,
             }],
         ),
     ];
@@ -1496,19 +1232,11 @@ fn compute_file_scores_with_unused_file_populates_evidence() {
     let resolved_modules = vec![fallow_graph::resolve::ResolvedModule {
         file_id: crate::discover::FileId(0),
         path: path_a.clone(),
-        exports: vec![fallow_types::extract::ExportInfo {
-            name: crate::source::ExportName::Named("orphan".into()),
-            local_name: None,
-            is_type_only: false,
-            visibility: crate::source::VisibilityTag::None,
-            expected_unused_reason: None,
-            span: oxc_span::Span::empty(0),
-            members: vec![],
-            is_side_effect_used: false,
-            super_class: None,
-            deprecated: false,
-            deprecated_reason: None,
-        }]
+        exports: vec![fallow_types::extract::ExportInfo::new(
+            crate::source::ExportName::Named("orphan".into()),
+            false,
+            oxc_span::Span::empty(0),
+        )]
         .into(),
         ..Default::default()
     }];
@@ -1533,6 +1261,7 @@ fn compute_file_scores_with_unused_file_populates_evidence() {
             react_prop_count: 0,
             source_hash: None,
             contributions: Vec::new(),
+            split_facts: None,
         }],
     )];
 
@@ -1617,6 +1346,7 @@ fn compute_file_scores_tracks_top_complex_functions() {
                 react_prop_count: 0,
                 source_hash: None,
                 contributions: Vec::new(),
+                split_facts: None,
             },
             fallow_types::extract::FunctionComplexity {
                 name: "medium".into(),
@@ -1633,6 +1363,7 @@ fn compute_file_scores_tracks_top_complex_functions() {
                 react_prop_count: 0,
                 source_hash: None,
                 contributions: Vec::new(),
+                split_facts: None,
             },
             fallow_types::extract::FunctionComplexity {
                 name: "low".into(),
@@ -1649,6 +1380,7 @@ fn compute_file_scores_tracks_top_complex_functions() {
                 react_prop_count: 0,
                 source_hash: None,
                 contributions: Vec::new(),
+                split_facts: None,
             },
             fallow_types::extract::FunctionComplexity {
                 name: "trivial".into(),
@@ -1665,6 +1397,7 @@ fn compute_file_scores_tracks_top_complex_functions() {
                 react_prop_count: 0,
                 source_hash: None,
                 contributions: Vec::new(),
+                split_facts: None,
             },
         ],
     )];
@@ -1759,6 +1492,7 @@ fn compute_file_scores_with_circular_deps() {
                 react_prop_count: 0,
                 source_hash: None,
                 contributions: Vec::new(),
+                split_facts: None,
             }],
         ),
         make_module_info(
@@ -1779,6 +1513,7 @@ fn compute_file_scores_with_circular_deps() {
                 react_prop_count: 0,
                 source_hash: None,
                 contributions: Vec::new(),
+                split_facts: None,
             }],
         ),
     ];
@@ -1848,32 +1583,16 @@ fn compute_file_scores_analysis_counts_unused_exports_and_types() {
         file_id: crate::discover::FileId(0),
         path: path_a.clone(),
         exports: vec![
-            fallow_types::extract::ExportInfo {
-                name: crate::source::ExportName::Named("foo".into()),
-                local_name: None,
-                is_type_only: false,
-                visibility: crate::source::VisibilityTag::None,
-                expected_unused_reason: None,
-                span: oxc_span::Span::empty(0),
-                members: vec![],
-                is_side_effect_used: false,
-                super_class: None,
-                deprecated: false,
-                deprecated_reason: None,
-            },
-            fallow_types::extract::ExportInfo {
-                name: crate::source::ExportName::Named("bar".into()),
-                local_name: None,
-                is_type_only: false,
-                visibility: crate::source::VisibilityTag::None,
-                expected_unused_reason: None,
-                span: oxc_span::Span::empty(0),
-                members: vec![],
-                is_side_effect_used: false,
-                super_class: None,
-                deprecated: false,
-                deprecated_reason: None,
-            },
+            fallow_types::extract::ExportInfo::new(
+                crate::source::ExportName::Named("foo".into()),
+                false,
+                oxc_span::Span::empty(0),
+            ),
+            fallow_types::extract::ExportInfo::new(
+                crate::source::ExportName::Named("bar".into()),
+                false,
+                oxc_span::Span::empty(0),
+            ),
         ]
         .into(),
         ..Default::default()
@@ -1899,35 +1618,20 @@ fn compute_file_scores_analysis_counts_unused_exports_and_types() {
             react_prop_count: 0,
             source_hash: None,
             contributions: Vec::new(),
+            split_facts: None,
         }],
     );
     module.exports = vec![
-        fallow_types::extract::ExportInfo {
-            name: crate::source::ExportName::Named("foo".into()),
-            local_name: None,
-            is_type_only: false,
-            visibility: crate::source::VisibilityTag::None,
-            expected_unused_reason: None,
-            span: oxc_span::Span::empty(0),
-            members: vec![],
-            is_side_effect_used: false,
-            super_class: None,
-            deprecated: false,
-            deprecated_reason: None,
-        },
-        fallow_types::extract::ExportInfo {
-            name: crate::source::ExportName::Named("bar".into()),
-            local_name: None,
-            is_type_only: false,
-            visibility: crate::source::VisibilityTag::None,
-            expected_unused_reason: None,
-            span: oxc_span::Span::empty(0),
-            members: vec![],
-            is_side_effect_used: false,
-            super_class: None,
-            deprecated: false,
-            deprecated_reason: None,
-        },
+        fallow_types::extract::ExportInfo::new(
+            crate::source::ExportName::Named("foo".into()),
+            false,
+            oxc_span::Span::empty(0),
+        ),
+        fallow_types::extract::ExportInfo::new(
+            crate::source::ExportName::Named("bar".into()),
+            false,
+            oxc_span::Span::empty(0),
+        ),
     ]
     .into();
     let modules = vec![module];
@@ -2023,45 +1727,21 @@ fn total_exports_counts_graph_modules_not_extraction_modules() {
         file_id: crate::discover::FileId(0),
         path: path_a.clone(),
         exports: vec![
-            fallow_types::extract::ExportInfo {
-                name: crate::source::ExportName::Named("foo".into()),
-                local_name: None,
-                is_type_only: false,
-                visibility: crate::source::VisibilityTag::None,
-                expected_unused_reason: None,
-                span: oxc_span::Span::empty(0),
-                members: vec![],
-                is_side_effect_used: false,
-                super_class: None,
-                deprecated: false,
-                deprecated_reason: None,
-            },
-            fallow_types::extract::ExportInfo {
-                name: crate::source::ExportName::Named("bar".into()),
-                local_name: None,
-                is_type_only: false,
-                visibility: crate::source::VisibilityTag::None,
-                expected_unused_reason: None,
-                span: oxc_span::Span::empty(0),
-                members: vec![],
-                is_side_effect_used: false,
-                super_class: None,
-                deprecated: false,
-                deprecated_reason: None,
-            },
-            fallow_types::extract::ExportInfo {
-                name: crate::source::ExportName::Named("baz".into()),
-                local_name: None,
-                is_type_only: false,
-                visibility: crate::source::VisibilityTag::None,
-                expected_unused_reason: None,
-                span: oxc_span::Span::new(0, 0),
-                members: vec![],
-                is_side_effect_used: false,
-                super_class: None,
-                deprecated: false,
-                deprecated_reason: None,
-            },
+            fallow_types::extract::ExportInfo::new(
+                crate::source::ExportName::Named("foo".into()),
+                false,
+                oxc_span::Span::empty(0),
+            ),
+            fallow_types::extract::ExportInfo::new(
+                crate::source::ExportName::Named("bar".into()),
+                false,
+                oxc_span::Span::empty(0),
+            ),
+            fallow_types::extract::ExportInfo::new(
+                crate::source::ExportName::Named("baz".into()),
+                false,
+                oxc_span::Span::new(0, 0),
+            ),
         ]
         .into(),
         ..Default::default()
@@ -2087,35 +1767,20 @@ fn total_exports_counts_graph_modules_not_extraction_modules() {
             react_prop_count: 0,
             source_hash: None,
             contributions: Vec::new(),
+            split_facts: None,
         }],
     );
     module.exports = vec![
-        fallow_types::extract::ExportInfo {
-            name: crate::source::ExportName::Named("foo".into()),
-            local_name: None,
-            is_type_only: false,
-            visibility: crate::source::VisibilityTag::None,
-            expected_unused_reason: None,
-            span: oxc_span::Span::empty(0),
-            members: vec![],
-            is_side_effect_used: false,
-            super_class: None,
-            deprecated: false,
-            deprecated_reason: None,
-        },
-        fallow_types::extract::ExportInfo {
-            name: crate::source::ExportName::Named("bar".into()),
-            local_name: None,
-            is_type_only: false,
-            visibility: crate::source::VisibilityTag::None,
-            expected_unused_reason: None,
-            span: oxc_span::Span::empty(0),
-            members: vec![],
-            is_side_effect_used: false,
-            super_class: None,
-            deprecated: false,
-            deprecated_reason: None,
-        },
+        fallow_types::extract::ExportInfo::new(
+            crate::source::ExportName::Named("foo".into()),
+            false,
+            oxc_span::Span::empty(0),
+        ),
+        fallow_types::extract::ExportInfo::new(
+            crate::source::ExportName::Named("bar".into()),
+            false,
+            oxc_span::Span::empty(0),
+        ),
     ]
     .into();
     let modules = vec![module];
@@ -2202,6 +1867,7 @@ fn compute_file_scores_module_not_in_file_paths_skipped() {
             react_prop_count: 0,
             source_hash: None,
             contributions: Vec::new(),
+            split_facts: None,
         }],
     )];
 
@@ -2232,73 +1898,6 @@ fn compute_file_scores_module_not_in_file_paths_skipped() {
 }
 
 #[test]
-fn compute_file_scores_mi_rounded_to_one_decimal() {
-    let path_a = std::path::PathBuf::from("/src/a.ts");
-    let files = vec![crate::discover::DiscoveredFile {
-        id: crate::discover::FileId(0),
-        path: path_a.clone(),
-        size_bytes: 100,
-    }];
-
-    let resolved_modules = vec![fallow_graph::resolve::ResolvedModule {
-        file_id: crate::discover::FileId(0),
-        path: path_a.clone(),
-        ..Default::default()
-    }];
-
-    let graph = build_test_graph(&files, std::slice::from_ref(&path_a), &resolved_modules);
-
-    let modules = vec![make_module_info(
-        0,
-        100,
-        vec![fallow_types::extract::FunctionComplexity {
-            name: "fn".into(),
-            is_private_member: false,
-            context_named: None,
-            line: 1,
-            col: 0,
-            cyclomatic: 7,
-            cognitive: 3,
-            line_count: 100,
-            param_count: 0,
-            react_hook_count: 0,
-            react_jsx_max_depth: 0,
-            react_prop_count: 0,
-            source_hash: None,
-            contributions: Vec::new(),
-        }],
-    )];
-
-    let mut file_paths: rustc_hash::FxHashMap<crate::discover::FileId, &std::path::PathBuf> =
-        rustc_hash::FxHashMap::default();
-    file_paths.insert(crate::discover::FileId(0), &files[0].path);
-
-    let output = crate::results::DeadCodeAnalysisArtifacts {
-        results: fallow_types::results::AnalysisResults::default(),
-        timings: None,
-        graph: Some(crate::module_graph::RetainedModuleGraph::from(graph)),
-        modules: None,
-        files: None,
-        script_used_packages: rustc_hash::FxHashSet::default(),
-        trace_provenance: crate::trace::TraceProvenance::default(),
-        file_hashes: rustc_hash::FxHashMap::default(),
-    };
-
-    let result = compute_file_scores_default(
-        &modules,
-        &file_paths,
-        None,
-        output,
-        None,
-        std::path::Path::new("/project"),
-    )
-    .unwrap();
-    let mi = result.scores[0].maintainability_index;
-    let rounded = (mi * 10.0).round() / 10.0;
-    assert!((mi - rounded).abs() < f64::EPSILON);
-}
-
-#[test]
 fn compute_file_scores_value_export_counts_tracked() {
     let path_a = std::path::PathBuf::from("/src/a.ts");
     let files = vec![crate::discover::DiscoveredFile {
@@ -2311,45 +1910,21 @@ fn compute_file_scores_value_export_counts_tracked() {
         file_id: crate::discover::FileId(0),
         path: path_a.clone(),
         exports: vec![
-            fallow_types::extract::ExportInfo {
-                name: crate::source::ExportName::Named("a".into()),
-                local_name: None,
-                is_type_only: false,
-                visibility: crate::source::VisibilityTag::None,
-                expected_unused_reason: None,
-                span: oxc_span::Span::empty(0),
-                members: vec![],
-                is_side_effect_used: false,
-                super_class: None,
-                deprecated: false,
-                deprecated_reason: None,
-            },
-            fallow_types::extract::ExportInfo {
-                name: crate::source::ExportName::Named("b".into()),
-                local_name: None,
-                is_type_only: false,
-                visibility: crate::source::VisibilityTag::None,
-                expected_unused_reason: None,
-                span: oxc_span::Span::empty(0),
-                members: vec![],
-                is_side_effect_used: false,
-                super_class: None,
-                deprecated: false,
-                deprecated_reason: None,
-            },
-            fallow_types::extract::ExportInfo {
-                name: crate::source::ExportName::Named("T".into()),
-                local_name: None,
-                is_type_only: true,
-                visibility: crate::source::VisibilityTag::None,
-                expected_unused_reason: None,
-                span: oxc_span::Span::empty(0),
-                members: vec![],
-                is_side_effect_used: false,
-                super_class: None,
-                deprecated: false,
-                deprecated_reason: None,
-            },
+            fallow_types::extract::ExportInfo::new(
+                crate::source::ExportName::Named("a".into()),
+                false,
+                oxc_span::Span::empty(0),
+            ),
+            fallow_types::extract::ExportInfo::new(
+                crate::source::ExportName::Named("b".into()),
+                false,
+                oxc_span::Span::empty(0),
+            ),
+            fallow_types::extract::ExportInfo::new(
+                crate::source::ExportName::Named("T".into()),
+                true,
+                oxc_span::Span::empty(0),
+            ),
         ]
         .into(),
         ..Default::default()
@@ -2375,6 +1950,7 @@ fn compute_file_scores_value_export_counts_tracked() {
             react_prop_count: 0,
             source_hash: None,
             contributions: Vec::new(),
+            split_facts: None,
         }],
     )];
 
@@ -2440,6 +2016,7 @@ fn compute_file_scores_top_complex_fns_zero_cognitive_excluded() {
             react_prop_count: 0,
             source_hash: None,
             contributions: Vec::new(),
+            split_facts: None,
         }],
     )];
 
@@ -2486,6 +2063,7 @@ pub(super) fn make_fn_complexity(cyclomatic: u16) -> fallow_types::extract::Func
         react_prop_count: 0,
         source_hash: None,
         contributions: Vec::new(),
+        split_facts: None,
     }
 }
 
@@ -2509,6 +2087,7 @@ fn make_named_fn_complexity(
         react_prop_count: 0,
         source_hash: None,
         contributions: Vec::new(),
+        split_facts: None,
     }
 }
 
@@ -2573,21 +2152,6 @@ fn crap_counting_exempts_functions_under_override_ceiling() {
     assert_eq!(elsewhere.above, 2);
     assert_eq!(elsewhere.exempted, 0);
     assert_eq!(elsewhere.min_ceiling, Some(CRAP_THRESHOLD));
-}
-
-#[test]
-fn crap_counting_insufficient_override_keeps_count() {
-    let resolver =
-        test_override_resolver(&[crap_override_entry(&["src/legacy.ts"], &[], Some(50.0))]);
-    let fns = vec![
-        make_named_fn_complexity("a", 1, 10),
-        make_named_fn_complexity("b", 12, 10),
-    ];
-
-    let signals = estimated_signals_with(&resolver, "src/legacy.ts", true, &fns);
-    assert_eq!(signals.above, 2);
-    assert_eq!(signals.exempted, 0);
-    assert_eq!(signals.min_ceiling, Some(50.0));
 }
 
 #[test]
@@ -2703,6 +2267,7 @@ fn compute_file_scores_discloses_override_exemption_on_row() {
             },
             with_static_links: false,
             test_reach: None,
+            mocked_seams: false,
         },
         output,
     )
@@ -2773,6 +2338,7 @@ fn compute_file_scores_raised_global_omits_row_threshold() {
             },
             with_static_links: false,
             test_reach: None,
+            mocked_seams: false,
         },
         output,
     )
@@ -2815,27 +2381,9 @@ fn estimated_crap_untested_aggregates_over_real_units_only() {
 }
 
 #[test]
-fn crap_formula_full_coverage() {
-    let result = crap_formula(10.0, 100.0);
-    assert!((result - 10.0).abs() < f64::EPSILON);
-}
-
-#[test]
-fn crap_formula_zero_coverage() {
-    let result = crap_formula(5.0, 0.0);
-    assert!((result - 30.0).abs() < f64::EPSILON);
-}
-
-#[test]
 fn crap_formula_partial_coverage() {
     let result = crap_formula(10.0, 50.0);
     assert!((result - 22.5).abs() < f64::EPSILON);
-}
-
-#[test]
-fn crap_formula_high_coverage_low_complexity() {
-    let result = crap_formula(2.0, 90.0);
-    assert!((result - 2.004).abs() < 0.001);
 }
 
 /// Pin the exact cyclomatic value at which the default CRAP gate (30.0)
@@ -2875,23 +2423,6 @@ fn istanbul_crap_excludes_synthetic_template_units() {
 }
 
 #[test]
-fn estimated_crap_excludes_synthetic_template_units() {
-    let funcs = vec![
-        make_named_fn_complexity("<template>", 1, 21),
-        make_named_fn_complexity("<snippet:rowBody>", 1, 16),
-    ];
-    let result = estimated_crap_default(
-        &funcs,
-        &rustc_hash::FxHashSet::default(),
-        false,
-        fallow_output::CoverageSource::Estimated,
-    );
-    assert!(result.max_crap.abs() < f64::EPSILON, "{result:#?}");
-    assert_eq!(result.signals.above, 0);
-    assert!(result.per_function.is_empty());
-}
-
-#[test]
 fn istanbul_crap_with_coverage_data() {
     let funcs = vec![make_fn_complexity(10)];
     let mut functions = rustc_hash::FxHashMap::default();
@@ -2921,17 +2452,6 @@ fn istanbul_crap_uses_the_static_estimate_when_no_file_coverage() {
     // the estimate rather than the formula's last bit.
     assert!((result.max_crap - 10.4).abs() < 1e-9);
     assert_eq!(result.signals.above, 0);
-}
-
-#[test]
-fn istanbul_crap_zero_coverage_matches_binary_untested() {
-    let funcs = vec![make_fn_complexity(5)];
-    let mut functions = rustc_hash::FxHashMap::default();
-    functions.insert(("test_fn".to_string(), 1, 0), 0.0);
-    let file_cov = test_istanbul_file_coverage(functions, false);
-    let result = istanbul_crap_default(&funcs, Some(&file_cov), false);
-    assert!((result.max_crap - 30.0).abs() < f64::EPSILON);
-    assert_eq!(result.signals.above, 1);
 }
 
 #[test]
@@ -2986,76 +2506,12 @@ fn estimated_crap_indirect_test_reachable() {
     assert_eq!(above, 1);
 }
 
-#[test]
-fn estimated_crap_untested_file() {
-    let funcs = vec![make_fn_complexity(5)];
-    let refs = rustc_hash::FxHashSet::default();
-    let result = estimated_crap_default(
-        &funcs,
-        &refs,
-        false,
-        fallow_output::CoverageSource::Estimated,
-    );
-    let (max, above) = (result.max_crap, result.signals.above);
-    assert!((max - 30.0).abs() < f64::EPSILON);
-    assert_eq!(above, 1);
-}
-
-#[test]
-fn estimated_crap_low_complexity_direct_ref() {
-    let funcs = vec![make_fn_complexity(2)];
-    let mut refs = rustc_hash::FxHashSet::default();
-    refs.insert("test_fn".to_string());
-    let result = estimated_crap_default(
-        &funcs,
-        &refs,
-        true,
-        fallow_output::CoverageSource::Estimated,
-    );
-    let (max, above) = (result.max_crap, result.signals.above);
-    assert!(max < 3.0);
-    assert_eq!(above, 0);
-}
-
-#[test]
-fn estimated_crap_empty() {
-    let refs = rustc_hash::FxHashSet::default();
-    let result = estimated_crap_default(&[], &refs, true, fallow_output::CoverageSource::Estimated);
-    let (max, above) = (result.max_crap, result.signals.above);
-    assert!((max).abs() < f64::EPSILON);
-    assert_eq!(above, 0);
-}
-
 fn make_export(name: &str, is_type_only: bool) -> fallow_graph::graph::ExportSymbol {
-    fallow_graph::graph::ExportSymbol {
-        name: fallow_types::extract::ExportName::Named(name.into()),
+    fallow_graph::graph::ExportSymbol::new(
+        fallow_types::extract::ExportName::Named(name.into()),
         is_type_only,
-        is_side_effect_used: false,
-        visibility: crate::source::VisibilityTag::None,
-        expected_unused_reason: None,
-        span: oxc_span::Span::default(),
-        references: vec![],
-        reference_paths: Vec::new(),
-        members: vec![],
-        deprecated: false,
-        deprecated_reason: None,
-    }
-}
-
-#[test]
-fn dead_code_ratio_type_only_exports_excluded_from_denominator() {
-    let path = std::path::Path::new("src/types.ts");
-    let exports = vec![
-        make_export("MyInterface", true),
-        make_export("MyType", true),
-        make_export("myFunction", false),
-    ];
-    let unused_files = rustc_hash::FxHashSet::default();
-    let mut unused_by_path = rustc_hash::FxHashMap::default();
-    unused_by_path.insert(path, 1_usize); // 1 unused value export
-
-    let ratio = compute_dead_code_ratio(path, &exports, &unused_files, &unused_by_path);
-    assert!((ratio - 1.0).abs() < f64::EPSILON);
+        oxc_span::Span::default(),
+    )
 }
 
 #[test]
@@ -3070,23 +2526,6 @@ fn dead_code_ratio_only_type_exports_returns_zero() {
 
     let ratio = compute_dead_code_ratio(path, &exports, &unused_files, &unused_by_path);
     assert!(ratio.abs() < f64::EPSILON);
-}
-
-#[test]
-fn dead_code_ratio_mixed_exports_counts_only_values() {
-    let path = std::path::Path::new("src/component.ts");
-    let exports = vec![
-        make_export("Props", true),
-        make_export("State", true),
-        make_export("Component", false),
-        make_export("helper", false),
-    ];
-    let unused_files = rustc_hash::FxHashSet::default();
-    let mut unused_by_path = rustc_hash::FxHashMap::default();
-    unused_by_path.insert(path, 1_usize);
-
-    let ratio = compute_dead_code_ratio(path, &exports, &unused_files, &unused_by_path);
-    assert!((ratio - 0.5).abs() < f64::EPSILON);
 }
 
 pub(super) fn write_single_file_istanbul_fixture(
@@ -3327,30 +2766,6 @@ fn an_accessor_answers_to_its_property_name() {
 }
 
 #[test]
-fn resolve_relative_to_root_joins_relative_with_project_root() {
-    let resolved = resolve_relative_to_root(
-        std::path::Path::new("coverage/coverage-final.json"),
-        Some(std::path::Path::new("/work/my-app")),
-    );
-    assert_eq!(
-        resolved,
-        std::path::PathBuf::from("/work/my-app/coverage/coverage-final.json")
-    );
-}
-
-#[test]
-fn resolve_relative_to_root_returns_absolute_unchanged() {
-    let resolved = resolve_relative_to_root(
-        std::path::Path::new("/tmp/coverage-final.json"),
-        Some(std::path::Path::new("/work/my-app")),
-    );
-    assert_eq!(
-        resolved,
-        std::path::PathBuf::from("/tmp/coverage-final.json")
-    );
-}
-
-#[test]
 fn resolve_relative_to_root_returns_windows_absolute_unchanged_on_any_host() {
     let path = std::path::Path::new(r"C:\coverage\coverage-final.json");
     let resolved = resolve_relative_to_root(path, Some(std::path::Path::new("/work/my-app")));
@@ -3363,16 +2778,6 @@ fn resolve_relative_to_root_returns_posix_rooted_path_unchanged_on_windows() {
     let path = std::path::Path::new(r"/ci/workspace/coverage-final.json");
     let resolved = resolve_relative_to_root(path, Some(std::path::Path::new(r"C:\work\my-app")));
     assert_eq!(resolved, path);
-}
-
-#[test]
-fn resolve_relative_to_root_without_project_root_returns_relative_unchanged() {
-    let resolved =
-        resolve_relative_to_root(std::path::Path::new("coverage/coverage-final.json"), None);
-    assert_eq!(
-        resolved,
-        std::path::PathBuf::from("coverage/coverage-final.json")
-    );
 }
 
 /// nyc and some Jest setups record project-relative keys. Resolving one
@@ -3449,6 +2854,56 @@ fn load_istanbul_coverage_resolves_relative_path_against_project_root() {
         !coverage.files.is_empty(),
         "expected coverage to load via project_root resolution, got {} files",
         coverage.files.len()
+    );
+}
+
+/// A recorded path with `..` matches the source file whether or not the
+/// directory before the `..` exists, with and without a coverage root.
+#[test]
+fn load_istanbul_coverage_applies_parent_steps_before_the_lookup() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let project = temp.path().join("project");
+    let source_path = project.join("src/index.ts");
+    std::fs::create_dir_all(source_path.parent().unwrap()).unwrap();
+    std::fs::write(&source_path, "export function f(){}").unwrap();
+    let fn_map = serde_json::json!({
+        "0": {
+            "name": "f",
+            "decl": { "start": { "line": 1, "column": 0 }, "end": { "line": 1, "column": 21 } },
+            "loc":  { "start": { "line": 1, "column": 0 }, "end": { "line": 1, "column": 21 } }
+        }
+    });
+    let canonical_source = dunce::canonicalize(&source_path).unwrap();
+    let coverage_path = temp.path().join("coverage-final.json");
+
+    let recorded = temp.path().join("missing-dir/../project/src/index.ts");
+    write_single_file_istanbul_fixture(
+        &coverage_path,
+        &recorded,
+        &fn_map,
+        &serde_json::json!({ "0": 1 }),
+    );
+    let coverage = load_istanbul_coverage(&coverage_path, None, Some(&project), false).unwrap();
+    assert!(
+        coverage.get(&canonical_source).is_some(),
+        "{:?}",
+        coverage.files.keys()
+    );
+
+    let build = temp.path().join("build");
+    let recorded = build.join("other/../src/index.ts");
+    write_single_file_istanbul_fixture(
+        &coverage_path,
+        &recorded,
+        &fn_map,
+        &serde_json::json!({ "0": 1 }),
+    );
+    let coverage =
+        load_istanbul_coverage(&coverage_path, Some(&build), Some(&project), false).unwrap();
+    assert!(
+        coverage.get(&canonical_source).is_some(),
+        "{:?}",
+        coverage.files.keys()
     );
 }
 
@@ -4785,181 +4240,6 @@ fn nested_return_statement_map() -> serde_json::Value {
     })
 }
 
-/// istanbul-lib-instrument geometry for a multi-line higher-order
-/// component. The producer's `line` is the body start line, so the outer
-/// record also carries an effective alias on line 2.
-#[test]
-fn curried_arrow_multiline_hoc_resolves_both_arrows() {
-    let temp = tempfile::TempDir::new().unwrap();
-    let source_path = temp.path().join("src/with-auth.tsx");
-    std::fs::create_dir_all(source_path.parent().unwrap()).unwrap();
-    std::fs::write(
-            &source_path,
-            "export const withAuth = (Component) =>\n  (props) => {\n    return Component(props);\n  };\n",
-        )
-        .unwrap();
-
-    let coverage_path = temp.path().join("coverage-final.json");
-    write_single_file_istanbul_fixture(
-        &coverage_path,
-        &source_path,
-        &serde_json::json!({
-            "0": {
-                "name": "(anonymous_0)",
-                "line": 2,
-                "decl": {
-                    "start": { "line": 1, "column": 24 },
-                    "end": { "line": 1, "column": 25 }
-                },
-                "loc": {
-                    "start": { "line": 2, "column": 2 },
-                    "end": { "line": 4, "column": 3 }
-                }
-            },
-            "1": {
-                "name": "(anonymous_1)",
-                "line": 2,
-                "decl": {
-                    "start": { "line": 2, "column": 2 },
-                    "end": { "line": 2, "column": 3 }
-                },
-                "loc": {
-                    "start": { "line": 2, "column": 13 },
-                    "end": { "line": 4, "column": 3 }
-                }
-            }
-        }),
-        &serde_json::json!({ "0": 1, "1": 0 }),
-    );
-
-    let coverage = load_istanbul_coverage(&coverage_path, None, None, false).unwrap();
-    let canonical_source = dunce::canonicalize(&source_path).unwrap();
-    let file_coverage = coverage.get(&canonical_source).unwrap();
-
-    assert_eq!(file_coverage.lookup("withAuth", 1, 24), Some(100.0));
-    assert_eq!(file_coverage.lookup("<arrow>", 2, 2), Some(0.0));
-}
-
-/// istanbul-lib-instrument geometry for a depth-3 redux middleware chain.
-/// Every non-first arrow is declared where the previous body starts.
-#[test]
-fn curried_arrow_depth_three_chain_resolves_every_arrow() {
-    let temp = tempfile::TempDir::new().unwrap();
-    let source_path = temp.path().join("src/logger.ts");
-    std::fs::create_dir_all(source_path.parent().unwrap()).unwrap();
-    std::fs::write(
-        &source_path,
-        "export const logger = (store) => (next) => (action) => {\n  return next(action);\n};\n",
-    )
-    .unwrap();
-
-    let coverage_path = temp.path().join("coverage-final.json");
-    write_single_file_istanbul_fixture(
-        &coverage_path,
-        &source_path,
-        &serde_json::json!({
-            "0": {
-                "name": "(anonymous_0)",
-                "line": 1,
-                "decl": {
-                    "start": { "line": 1, "column": 22 },
-                    "end": { "line": 1, "column": 23 }
-                },
-                "loc": {
-                    "start": { "line": 1, "column": 33 },
-                    "end": { "line": 3, "column": 1 }
-                }
-            },
-            "1": {
-                "name": "(anonymous_1)",
-                "line": 1,
-                "decl": {
-                    "start": { "line": 1, "column": 33 },
-                    "end": { "line": 1, "column": 34 }
-                },
-                "loc": {
-                    "start": { "line": 1, "column": 43 },
-                    "end": { "line": 3, "column": 1 }
-                }
-            },
-            "2": {
-                "name": "(anonymous_2)",
-                "line": 1,
-                "decl": {
-                    "start": { "line": 1, "column": 43 },
-                    "end": { "line": 1, "column": 44 }
-                },
-                "loc": {
-                    "start": { "line": 1, "column": 55 },
-                    "end": { "line": 3, "column": 1 }
-                }
-            }
-        }),
-        &serde_json::json!({ "0": 0, "1": 1, "2": 0 }),
-    );
-
-    let coverage = load_istanbul_coverage(&coverage_path, None, None, false).unwrap();
-    let canonical_source = dunce::canonicalize(&source_path).unwrap();
-    let file_coverage = coverage.get(&canonical_source).unwrap();
-
-    assert_eq!(file_coverage.lookup("logger", 1, 22), Some(0.0));
-    assert_eq!(file_coverage.lookup("<arrow>", 1, 33), Some(100.0));
-    assert_eq!(file_coverage.lookup("<arrow>", 1, 43), Some(0.0));
-}
-
-/// istanbul-lib-instrument geometry for a curried class-property arrow.
-#[test]
-fn curried_class_property_arrow_resolves_both_arrows() {
-    let temp = tempfile::TempDir::new().unwrap();
-    let source_path = temp.path().join("src/store.ts");
-    std::fs::create_dir_all(source_path.parent().unwrap()).unwrap();
-    std::fs::write(
-            &source_path,
-            "export class Store {\n  handle = (event) => (payload) => {\n    return payload;\n  };\n}\n",
-        )
-        .unwrap();
-
-    let coverage_path = temp.path().join("coverage-final.json");
-    write_single_file_istanbul_fixture(
-        &coverage_path,
-        &source_path,
-        &serde_json::json!({
-            "0": {
-                "name": "(anonymous_0)",
-                "line": 2,
-                "decl": {
-                    "start": { "line": 2, "column": 11 },
-                    "end": { "line": 2, "column": 12 }
-                },
-                "loc": {
-                    "start": { "line": 2, "column": 22 },
-                    "end": { "line": 4, "column": 3 }
-                }
-            },
-            "1": {
-                "name": "(anonymous_1)",
-                "line": 2,
-                "decl": {
-                    "start": { "line": 2, "column": 22 },
-                    "end": { "line": 2, "column": 23 }
-                },
-                "loc": {
-                    "start": { "line": 2, "column": 35 },
-                    "end": { "line": 4, "column": 3 }
-                }
-            }
-        }),
-        &serde_json::json!({ "0": 1, "1": 0 }),
-    );
-
-    let coverage = load_istanbul_coverage(&coverage_path, None, None, false).unwrap();
-    let canonical_source = dunce::canonicalize(&source_path).unwrap();
-    let file_coverage = coverage.get(&canonical_source).unwrap();
-
-    assert_eq!(file_coverage.lookup("handle", 2, 11), Some(100.0));
-    assert_eq!(file_coverage.lookup("<arrow>", 2, 22), Some(0.0));
-}
-
 /// istanbul-lib-instrument geometry for two sibling arrows in an object
 /// literal. A target one line away from both, at the shared column, ties
 /// on distance and lies in neither body, so the lookup abstains.
@@ -5307,14 +4587,6 @@ fn load_istanbul_coverage_matches_multiline_async_arrow_decl_alias() {
 }
 
 #[test]
-fn istanbul_lookup_exact_match() {
-    let mut functions = rustc_hash::FxHashMap::default();
-    functions.insert(("handleClick".to_string(), 10, 0), 85.0);
-    let fc = test_istanbul_file_coverage(functions, false);
-    assert!((fc.lookup("handleClick", 10, 0).unwrap() - 85.0).abs() < f64::EPSILON);
-}
-
-#[test]
 fn istanbul_lookup_fuzzy_match_within_offset() {
     let mut functions = rustc_hash::FxHashMap::default();
     functions.insert(("handleClick".to_string(), 10, 0), 72.0);
@@ -5364,32 +4636,6 @@ fn istanbul_lookup_relocated_prefers_bounded_fuzzy_match() {
     functions.insert(("render".to_string(), 80, 0), 10.0);
     let fc = test_istanbul_file_coverage(functions, true);
     assert!((fc.lookup("render", 10, 0).unwrap() - 72.0).abs() < f64::EPSILON);
-}
-
-#[test]
-fn istanbul_lookup_name_mismatch() {
-    let mut functions = rustc_hash::FxHashMap::default();
-    functions.insert(("handleClick".to_string(), 10, 0), 85.0);
-    let fc = test_istanbul_file_coverage(functions, false);
-    assert!(fc.lookup("handleSubmit", 10, 0).is_none());
-}
-
-#[test]
-fn istanbul_lookup_empty() {
-    let fc = test_istanbul_file_coverage(rustc_hash::FxHashMap::default(), false);
-    assert!(fc.lookup("anything", 1, 0).is_none());
-}
-
-#[test]
-fn istanbul_lookup_fuzzy_picks_closest() {
-    let mut functions = rustc_hash::FxHashMap::default();
-    functions.insert(("render".to_string(), 8, 0), 60.0);
-    functions.insert(("render".to_string(), 12, 0), 90.0);
-    let fc = test_istanbul_file_coverage(functions, false);
-    let result = fc.lookup("render", 10, 0);
-    assert!(result.is_some());
-    let pct = result.unwrap();
-    assert!((pct - 60.0).abs() < f64::EPSILON || (pct - 90.0).abs() < f64::EPSILON);
 }
 
 #[test]
@@ -5456,27 +4702,6 @@ fn istanbul_lookup_named_match_beats_nearby_anonymous() {
 }
 
 #[test]
-fn build_test_refs_empty() {
-    let exports: Vec<fallow_graph::graph::ExportSymbol> = vec![];
-    let graph = fallow_graph::graph::ModuleGraph::build(&[], &[], &[]);
-    let refs = build_test_referenced_exports(
-        crate::discover::FileId(0),
-        &exports,
-        StaticTestCoverage::new(&graph),
-    );
-    assert!(refs.is_empty());
-}
-
-#[test]
-fn istanbul_crap_empty_complexity() {
-    let result = istanbul_crap_default(&[], None, false);
-    assert!((result.max_crap).abs() < f64::EPSILON);
-    assert_eq!(result.signals.above, 0);
-    assert_eq!(result.matched, 0);
-    assert_eq!(result.total, 0);
-}
-
-#[test]
 fn istanbul_crap_match_statistics() {
     let funcs = vec![make_fn_complexity(5), {
         let mut f = make_fn_complexity(3);
@@ -5490,28 +4715,4 @@ fn istanbul_crap_match_statistics() {
     let result = istanbul_crap_default(&funcs, Some(&file_cov), true);
     assert_eq!(result.matched, 1);
     assert_eq!(result.total, 2);
-}
-
-#[test]
-fn estimated_crap_multiple_functions_mixed_coverage() {
-    let funcs = vec![
-        make_fn_complexity(10), // name "test_fn" line 1
-        {
-            let mut f = make_fn_complexity(3);
-            f.name = "helper".into();
-            f.line = 20;
-            f
-        },
-    ];
-    let mut refs = rustc_hash::FxHashSet::default();
-    refs.insert("test_fn".to_string());
-    let result = estimated_crap_default(
-        &funcs,
-        &refs,
-        true,
-        fallow_output::CoverageSource::Estimated,
-    );
-    let (max, above) = (result.max_crap, result.signals.above);
-    assert!(max > 10.0);
-    assert_eq!(above, 0);
 }

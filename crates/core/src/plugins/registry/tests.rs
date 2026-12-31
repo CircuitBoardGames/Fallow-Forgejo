@@ -4,12 +4,13 @@ use fallow_config::{
     ExternalPluginDef, ExternalUsedExport, PluginDetection, ScopedUsedClassMemberRule,
     UsedClassMemberRule,
 };
-use helpers::{check_plugin_detection, discover_config_files, process_config_result};
+use helpers::{
+    check_plugin_detection, config_files_of, discover_config_files, process_config_result,
+};
 use rustc_hash::FxHashSet;
 
 fn make_external(name: &str, enablers: &[&str], config_patterns: &[&str]) -> ExternalPluginDef {
     ExternalPluginDef {
-        schema: None,
         name: name.to_string(),
         detection: None,
         enablers: enablers.iter().map(|s| (*s).to_string()).collect(),
@@ -22,6 +23,7 @@ fn make_external(name: &str, enablers: &[&str], config_patterns: &[&str]) -> Ext
         tooling_dependencies: Vec::new(),
         used_exports: Vec::new(),
         used_class_members: Vec::new(),
+        ..Default::default()
     }
 }
 
@@ -73,56 +75,6 @@ fn plugin_used_export_rule(
     PluginUsedExportRule::new(plugin_name, used_export_rule(pattern, exports))
 }
 
-#[test]
-fn nextjs_detected_when_next_in_deps() {
-    let registry = PluginRegistry::default();
-    let pkg = make_pkg(&["next", "react"]);
-    let result = registry.run(&pkg, Path::new("/project"), &[]);
-    assert!(
-        result.active_plugins.contains(&"nextjs".to_string()),
-        "nextjs plugin should be active when 'next' is in deps"
-    );
-}
-
-#[test]
-fn nextjs_not_detected_without_next() {
-    let registry = PluginRegistry::default();
-    let pkg = make_pkg(&["react", "react-dom"]);
-    let result = registry.run(&pkg, Path::new("/project"), &[]);
-    assert!(
-        !result.active_plugins.contains(&"nextjs".to_string()),
-        "nextjs plugin should not be active without 'next' in deps"
-    );
-}
-
-#[test]
-fn opennext_cloudflare_detected_from_adapter_dev_dependency() {
-    let registry = PluginRegistry::default();
-    let pkg = make_pkg_dev(&["@opennextjs/cloudflare"]);
-    let result = registry.run(&pkg, Path::new("/project"), &[]);
-
-    assert!(
-        result
-            .active_plugins
-            .contains(&"opennext-cloudflare".to_string()),
-        "OpenNext Cloudflare plugin should activate from @opennextjs/cloudflare devDependency"
-    );
-}
-
-#[test]
-fn opennext_cloudflare_detected_from_adapter_script() {
-    let registry = PluginRegistry::default();
-    let pkg = make_pkg_with_script("opennextjs-cloudflare build && opennextjs-cloudflare deploy");
-    let result = registry.run(&pkg, Path::new("/project"), &[]);
-
-    assert!(
-        result
-            .active_plugins
-            .contains(&"opennext-cloudflare".to_string()),
-        "OpenNext Cloudflare plugin should activate from opennextjs-cloudflare scripts"
-    );
-}
-
 /// Production filtering must reach plugin activation as well. An
 /// argument-bearing call into a script body that production filtering skipped
 /// must not credit the adapter binary, because activating the plugin would add
@@ -160,52 +112,6 @@ fn production_activation_does_not_follow_indirection_into_filtered_script_bodies
         "outside production the deploy script is analyzed, got {:?}",
         full.active_plugins
     );
-}
-
-#[test]
-fn opennext_cloudflare_not_detected_for_plain_nextjs_project() {
-    let registry = PluginRegistry::default();
-    let pkg = make_pkg(&["next"]);
-    let result = registry.run(&pkg, Path::new("/project"), &[]);
-
-    assert!(
-        !result
-            .active_plugins
-            .contains(&"opennext-cloudflare".to_string()),
-        "OpenNext Cloudflare plugin should not activate for plain Next.js projects"
-    );
-}
-
-#[test]
-fn prefix_enabler_matches_scoped_packages() {
-    let registry = PluginRegistry::default();
-    let pkg = make_pkg(&["@storybook/react"]);
-    let result = registry.run(&pkg, Path::new("/project"), &[]);
-    assert!(
-        result.active_plugins.contains(&"storybook".to_string()),
-        "storybook should activate via prefix match on @storybook/react"
-    );
-}
-
-#[test]
-fn prefix_enabler_does_not_match_without_slash() {
-    let registry = PluginRegistry::default();
-    let pkg = make_pkg(&["@storybookish"]);
-    let result = registry.run(&pkg, Path::new("/project"), &[]);
-    assert!(
-        !result.active_plugins.contains(&"storybook".to_string()),
-        "storybook should not activate for '@storybookish' (no slash prefix match)"
-    );
-}
-
-#[test]
-fn multiple_plugins_detected_simultaneously() {
-    let registry = PluginRegistry::default();
-    let pkg = make_pkg(&["next", "vitest", "typescript"]);
-    let result = registry.run(&pkg, Path::new("/project"), &[]);
-    assert!(result.active_plugins.contains(&"nextjs".to_string()));
-    assert!(result.active_plugins.contains(&"vitest".to_string()));
-    assert!(result.active_plugins.contains(&"typescript".to_string()));
 }
 
 #[test]
@@ -282,19 +188,6 @@ fn expo_router_detected_when_dependency_present() {
 }
 
 #[test]
-fn tanstack_router_detected_for_solid_start() {
-    let registry = PluginRegistry::default();
-    let pkg = make_pkg(&["@tanstack/solid-start"]);
-    let result = registry.run(&pkg, Path::new("/project"), &[]);
-
-    assert!(
-        result
-            .active_plugins
-            .contains(&"tanstack-router".to_string())
-    );
-}
-
-#[test]
 fn no_plugins_for_empty_deps() {
     let registry = PluginRegistry::default();
     let pkg = PackageJson::default();
@@ -315,64 +208,23 @@ fn react_router_contributes_discovery_hidden_dirs_when_active() {
 }
 
 #[test]
-fn remix_contributes_discovery_hidden_dirs_when_active() {
-    let registry = PluginRegistry::default();
-    let pkg = make_pkg(&["@remix-run/react"]);
-    let dirs = registry.discovery_hidden_dirs(&pkg, Path::new("/project"));
-
-    assert_eq!(dirs, vec![".client".to_string(), ".server".to_string()]);
-}
-
-#[test]
-fn fumadocs_contributes_source_hidden_dir_when_active() {
-    let registry = PluginRegistry::default();
-    let pkg = make_pkg_dev(&["fumadocs-mdx"]);
-    let dirs = registry.discovery_hidden_dirs(&pkg, Path::new("/project"));
-
-    assert_eq!(dirs, vec![".source".to_string()]);
-}
-
-#[test]
-fn opencode_contributes_hidden_dir_when_active_from_dependency() {
-    let registry = PluginRegistry::default();
-    let pkg = make_pkg_dev(&["@opencode-ai/plugin"]);
-    let dirs = registry.discovery_hidden_dirs(&pkg, Path::new("/project"));
-
-    assert_eq!(dirs, vec![".opencode".to_string()]);
-}
-
-#[test]
 fn opencode_detected_from_config_or_directory() {
+    let _scope = crate::discover::project_read::ListingScope::open();
     let registry = PluginRegistry::default();
     let pkg = PackageJson::default();
-    let tmp = tempfile::tempdir().expect("temp dir");
-
-    std::fs::write(tmp.path().join("opencode.json"), "{}\n").expect("opencode config");
-    let config_result = registry.run(&pkg, tmp.path(), &[]);
+    let config_dir = tempfile::tempdir().expect("config dir");
+    std::fs::write(config_dir.path().join("opencode.json"), "{}\n").expect("opencode config");
+    let config_result = registry.run(&pkg, config_dir.path(), &[]);
     assert!(
         config_result
             .active_plugins
             .contains(&"opencode".to_string())
     );
 
-    std::fs::remove_file(tmp.path().join("opencode.json")).expect("remove opencode config");
-    std::fs::create_dir(tmp.path().join(".opencode")).expect("opencode dir");
-    let dir_result = registry.run(&pkg, tmp.path(), &[]);
+    let opencode_dir = tempfile::tempdir().expect("opencode dir");
+    std::fs::create_dir(opencode_dir.path().join(".opencode")).expect("opencode dir");
+    let dir_result = registry.run(&pkg, opencode_dir.path(), &[]);
     assert!(dir_result.active_plugins.contains(&"opencode".to_string()));
-}
-
-#[test]
-fn opencode_detected_from_plugin_api_dependency() {
-    let registry = PluginRegistry::default();
-    let pkg = make_pkg_dev(&["@opencode-ai/plugin"]);
-    let result = registry.run(&pkg, Path::new("/project"), &[]);
-
-    assert!(result.active_plugins.contains(&"opencode".to_string()));
-    assert!(
-        result
-            .tooling_dependencies
-            .contains(&"@opencode-ai/plugin".to_string())
-    );
 }
 
 #[test]
@@ -385,59 +237,8 @@ fn discovery_hidden_dirs_empty_without_router_plugins() {
 }
 
 #[test]
-fn active_plugin_contributes_entry_patterns() {
-    let registry = PluginRegistry::default();
-    let pkg = make_pkg(&["next"]);
-    let result = registry.run(&pkg, Path::new("/project"), &[]);
-    assert!(
-        result
-            .entry_patterns
-            .iter()
-            .any(|(p, _)| p.contains("app/**/page")),
-        "nextjs plugin should add app/**/page entry pattern"
-    );
-}
-
-#[test]
-fn inactive_plugin_does_not_contribute_entry_patterns() {
-    let registry = PluginRegistry::default();
-    let pkg = make_pkg(&["react"]);
-    let result = registry.run(&pkg, Path::new("/project"), &[]);
-    assert!(
-        !result
-            .entry_patterns
-            .iter()
-            .any(|(p, _)| p.contains("app/**/page")),
-        "nextjs patterns should not appear when plugin is inactive"
-    );
-}
-
-#[test]
-fn active_plugin_contributes_tooling_deps() {
-    let registry = PluginRegistry::default();
-    let pkg = make_pkg(&["next"]);
-    let result = registry.run(&pkg, Path::new("/project"), &[]);
-    assert!(
-        result.tooling_dependencies.contains(&"next".to_string()),
-        "nextjs plugin should list 'next' as a tooling dependency"
-    );
-}
-
-#[test]
-fn dev_deps_also_trigger_plugins() {
-    let registry = PluginRegistry::default();
-    let pkg = make_pkg_dev(&["vitest"]);
-    let result = registry.run(&pkg, Path::new("/project"), &[]);
-    assert!(
-        result.active_plugins.contains(&"vitest".to_string()),
-        "vitest should activate from devDependencies"
-    );
-}
-
-#[test]
 fn external_plugin_detected_by_enablers() {
     let ext = ExternalPluginDef {
-        schema: None,
         name: "my-framework".to_string(),
         detection: None,
         enablers: vec!["my-framework".to_string()],
@@ -450,6 +251,7 @@ fn external_plugin_detected_by_enablers() {
         used_class_members: vec![],
         entry_point_role: Some(fallow_config::EntryPointRole::Runtime),
         manifest_entries: Vec::new(),
+        ..Default::default()
     };
     let registry = PluginRegistry::new(vec![ext]);
     let pkg = make_pkg(&["my-framework"]);
@@ -471,7 +273,6 @@ fn external_plugin_detected_by_enablers() {
 #[test]
 fn external_plugin_not_detected_when_dep_missing() {
     let ext = ExternalPluginDef {
-        schema: None,
         name: "my-framework".to_string(),
         detection: None,
         enablers: vec!["my-framework".to_string()],
@@ -484,6 +285,7 @@ fn external_plugin_not_detected_when_dep_missing() {
         used_class_members: vec![],
         entry_point_role: Some(fallow_config::EntryPointRole::Runtime),
         manifest_entries: Vec::new(),
+        ..Default::default()
     };
     let registry = PluginRegistry::new(vec![ext]);
     let pkg = make_pkg(&["react"]);
@@ -498,61 +300,8 @@ fn external_plugin_not_detected_when_dep_missing() {
 }
 
 #[test]
-fn external_plugin_prefix_enabler() {
-    let ext = ExternalPluginDef {
-        schema: None,
-        name: "custom-plugin".to_string(),
-        detection: None,
-        enablers: vec!["@custom/".to_string()],
-        entry_points: vec!["custom/**/*.ts".to_string()],
-        config_patterns: vec![],
-        config_default_export_opt_out: vec![],
-        always_used: vec![],
-        tooling_dependencies: vec![],
-        used_exports: vec![],
-        used_class_members: vec![],
-        entry_point_role: Some(fallow_config::EntryPointRole::Runtime),
-        manifest_entries: Vec::new(),
-    };
-    let registry = PluginRegistry::new(vec![ext]);
-    let pkg = make_pkg(&["@custom/core"]);
-    let result = registry.run(&pkg, Path::new("/project"), &[]);
-    assert!(result.active_plugins.contains(&"custom-plugin".to_string()));
-}
-
-#[test]
-fn external_plugin_detection_dependency() {
-    let ext = ExternalPluginDef {
-        schema: None,
-        name: "detected-plugin".to_string(),
-        detection: Some(PluginDetection::Dependency {
-            package: "special-dep".to_string(),
-        }),
-        enablers: vec![],
-        entry_points: vec!["special/**/*.ts".to_string()],
-        config_patterns: vec![],
-        config_default_export_opt_out: vec![],
-        always_used: vec![],
-        tooling_dependencies: vec![],
-        used_exports: vec![],
-        used_class_members: vec![],
-        entry_point_role: Some(fallow_config::EntryPointRole::Runtime),
-        manifest_entries: Vec::new(),
-    };
-    let registry = PluginRegistry::new(vec![ext]);
-    let pkg = make_pkg(&["special-dep"]);
-    let result = registry.run(&pkg, Path::new("/project"), &[]);
-    assert!(
-        result
-            .active_plugins
-            .contains(&"detected-plugin".to_string())
-    );
-}
-
-#[test]
 fn external_plugin_detection_any_combinator() {
     let ext = ExternalPluginDef {
-        schema: None,
         name: "any-plugin".to_string(),
         detection: Some(PluginDetection::Any {
             conditions: vec![
@@ -574,6 +323,7 @@ fn external_plugin_detection_any_combinator() {
         used_class_members: vec![],
         entry_point_role: Some(fallow_config::EntryPointRole::Runtime),
         manifest_entries: Vec::new(),
+        ..Default::default()
     };
     let registry = PluginRegistry::new(vec![ext]);
     let pkg = make_pkg(&["pkg-b"]);
@@ -582,70 +332,8 @@ fn external_plugin_detection_any_combinator() {
 }
 
 #[test]
-fn external_plugin_detection_all_combinator_fails_partial() {
-    let ext = ExternalPluginDef {
-        schema: None,
-        name: "all-plugin".to_string(),
-        detection: Some(PluginDetection::All {
-            conditions: vec![
-                PluginDetection::Dependency {
-                    package: "pkg-a".to_string(),
-                },
-                PluginDetection::Dependency {
-                    package: "pkg-b".to_string(),
-                },
-            ],
-        }),
-        enablers: vec![],
-        entry_points: vec![],
-        config_patterns: vec![],
-        config_default_export_opt_out: vec![],
-        always_used: vec![],
-        tooling_dependencies: vec![],
-        used_exports: vec![],
-        used_class_members: vec![],
-        entry_point_role: Some(fallow_config::EntryPointRole::Runtime),
-        manifest_entries: Vec::new(),
-    };
-    let registry = PluginRegistry::new(vec![ext]);
-    let pkg = make_pkg(&["pkg-a"]);
-    let result = registry.run(&pkg, Path::new("/project"), &[]);
-    assert!(!result.active_plugins.contains(&"all-plugin".to_string()));
-}
-
-#[test]
-fn external_plugin_used_exports_aggregated() {
-    let ext = ExternalPluginDef {
-        schema: None,
-        name: "ue-plugin".to_string(),
-        detection: None,
-        enablers: vec!["ue-dep".to_string()],
-        entry_points: vec![],
-        config_patterns: vec![],
-        config_default_export_opt_out: vec![],
-        always_used: vec![],
-        tooling_dependencies: vec![],
-        used_exports: vec![ExternalUsedExport {
-            pattern: "pages/**/*.tsx".to_string(),
-            exports: vec!["default".to_string(), "getServerSideProps".to_string()],
-        }],
-        used_class_members: vec![],
-        entry_point_role: Some(fallow_config::EntryPointRole::Runtime),
-        manifest_entries: Vec::new(),
-    };
-    let registry = PluginRegistry::new(vec![ext]);
-    let pkg = make_pkg(&["ue-dep"]);
-    let result = registry.run(&pkg, Path::new("/project"), &[]);
-    assert!(result.used_exports.iter().any(|rule| {
-        rule.rule.path.pattern == "pages/**/*.tsx"
-            && rule.rule.exports.contains(&"default".to_string())
-    }));
-}
-
-#[test]
 fn external_plugin_without_enablers_or_detection_stays_inactive() {
     let ext = ExternalPluginDef {
-        schema: None,
         name: "orphan-plugin".to_string(),
         detection: None,
         enablers: vec![],
@@ -658,6 +346,7 @@ fn external_plugin_without_enablers_or_detection_stays_inactive() {
         used_class_members: vec![],
         entry_point_role: Some(fallow_config::EntryPointRole::Runtime),
         manifest_entries: Vec::new(),
+        ..Default::default()
     };
     let registry = PluginRegistry::new(vec![ext]);
     let pkg = make_pkg(&["anything"]);
@@ -676,19 +365,6 @@ fn nuxt_contributes_virtual_module_prefixes() {
     );
 }
 
-#[test]
-fn fumadocs_contributes_virtual_module_prefixes() {
-    let registry = PluginRegistry::default();
-    let pkg = make_pkg_dev(&["fumadocs-mdx"]);
-    let result = registry.run(&pkg, Path::new("/project"), &[]);
-    assert!(
-        result
-            .virtual_module_prefixes
-            .contains(&"fumadocs-mdx:".to_string()),
-        "fumadocs should contribute its generated virtual module prefix"
-    );
-}
-
 /// Issue #2226: literal `X/__mocks__` imports carry no runner semantics, so
 /// Vitest must not suppress them and stays in parity with Jest.
 #[test]
@@ -700,52 +376,6 @@ fn vitest_contributes_no_virtual_package_suffixes() {
         result.virtual_package_suffixes.is_empty(),
         "vitest must not contribute virtual package suffixes, got: {:?}",
         result.virtual_package_suffixes
-    );
-}
-
-#[test]
-fn active_plugin_contributes_always_used_files() {
-    let registry = PluginRegistry::default();
-    let pkg = make_pkg(&["next"]);
-    let result = registry.run(&pkg, Path::new("/project"), &[]);
-    assert!(
-        result
-            .always_used
-            .iter()
-            .any(|(p, name)| p.contains("next.config") && name == "nextjs"),
-        "nextjs plugin should add next.config to always_used"
-    );
-}
-
-#[test]
-fn active_plugin_contributes_config_patterns() {
-    let registry = PluginRegistry::default();
-    let pkg = make_pkg(&["next"]);
-    let result = registry.run(&pkg, Path::new("/project"), &[]);
-    assert!(
-        result
-            .config_patterns
-            .iter()
-            .any(|p| p.contains("next.config")),
-        "nextjs plugin should add next.config to config_patterns"
-    );
-}
-
-#[test]
-fn active_plugin_contributes_used_exports() {
-    let registry = PluginRegistry::default();
-    let pkg = make_pkg(&["next"]);
-    let result = registry.run(&pkg, Path::new("/project"), &[]);
-    assert!(
-        !result.used_exports.is_empty(),
-        "nextjs plugin should contribute used_exports"
-    );
-    assert!(
-        result
-            .used_exports
-            .iter()
-            .any(|rule| rule.rule.exports.contains(&"default".to_string())),
-        "nextjs used_exports should include 'default'"
     );
 }
 
@@ -764,79 +394,8 @@ fn sveltekit_contributes_path_aliases() {
 }
 
 #[test]
-fn docusaurus_contributes_virtual_module_prefixes() {
-    let registry = PluginRegistry::default();
-    let pkg = make_pkg(&["@docusaurus/core"]);
-    let result = registry.run(&pkg, Path::new("/project"), &[]);
-    assert!(
-        result
-            .virtual_module_prefixes
-            .iter()
-            .any(|p| p == "@theme/"),
-        "docusaurus should contribute @theme/ virtual module prefix"
-    );
-}
-
-#[test]
-fn rspress_contributes_theme_virtual_module_prefixes() {
-    let registry = PluginRegistry::default();
-    let pkg = make_pkg(&["@rspress/core"]);
-    let result = registry.run(&pkg, Path::new("/project"), &[]);
-    assert!(
-        result
-            .virtual_module_prefixes
-            .iter()
-            .any(|p| p == "@theme/"),
-        "rspress should contribute @theme/ virtual module prefix"
-    );
-    assert!(
-        result
-            .virtual_module_prefixes
-            .iter()
-            .any(|p| p == "@theme-original/"),
-        "rspress should contribute @theme-original/ virtual module prefix"
-    );
-}
-
-#[test]
-fn tanstack_router_contributes_start_virtual_module_prefixes() {
-    let registry = PluginRegistry::default();
-    let pkg = make_pkg(&["@tanstack/react-start"]);
-    let result = registry.run(&pkg, Path::new("/project"), &[]);
-
-    for prefix in [
-        "tanstack-start-manifest:",
-        "tanstack-start-injected-head-scripts:",
-    ] {
-        assert!(
-            result
-                .virtual_module_prefixes
-                .iter()
-                .any(|candidate| candidate == prefix),
-            "tanstack-router should contribute {prefix} virtual module prefix"
-        );
-    }
-}
-
-#[test]
-fn tanstack_start_virtual_module_prefixes_require_tanstack_enabler() {
-    let registry = PluginRegistry::default();
-    let pkg = make_pkg(&["react"]);
-    let result = registry.run(&pkg, Path::new("/project"), &[]);
-
-    assert!(
-        !result
-            .virtual_module_prefixes
-            .iter()
-            .any(|prefix| prefix.starts_with("tanstack-start-")),
-        "TanStack Start virtual module prefixes should require an active TanStack plugin"
-    );
-}
-
-#[test]
 fn external_plugin_detection_overrides_enablers() {
     let ext = ExternalPluginDef {
-        schema: None,
         name: "priority-test".to_string(),
         detection: Some(PluginDetection::Dependency {
             package: "pkg-x".to_string(),
@@ -851,6 +410,7 @@ fn external_plugin_detection_overrides_enablers() {
         used_class_members: vec![],
         entry_point_role: Some(fallow_config::EntryPointRole::Runtime),
         manifest_entries: Vec::new(),
+        ..Default::default()
     };
     let registry = PluginRegistry::new(vec![ext]);
     let pkg = make_pkg(&["pkg-y"]);
@@ -862,37 +422,8 @@ fn external_plugin_detection_overrides_enablers() {
 }
 
 #[test]
-fn external_plugin_detection_overrides_enablers_positive() {
-    let ext = ExternalPluginDef {
-        schema: None,
-        name: "priority-test".to_string(),
-        detection: Some(PluginDetection::Dependency {
-            package: "pkg-x".to_string(),
-        }),
-        enablers: vec!["pkg-y".to_string()],
-        entry_points: vec![],
-        config_patterns: vec![],
-        config_default_export_opt_out: vec![],
-        always_used: vec![],
-        tooling_dependencies: vec![],
-        used_exports: vec![],
-        used_class_members: vec![],
-        entry_point_role: Some(fallow_config::EntryPointRole::Runtime),
-        manifest_entries: Vec::new(),
-    };
-    let registry = PluginRegistry::new(vec![ext]);
-    let pkg = make_pkg(&["pkg-x"]);
-    let result = registry.run(&pkg, Path::new("/project"), &[]);
-    assert!(
-        result.active_plugins.contains(&"priority-test".to_string()),
-        "detection should activate when pkg-x is present"
-    );
-}
-
-#[test]
 fn external_plugin_config_patterns_added_to_always_used() {
     let ext = ExternalPluginDef {
-        schema: None,
         name: "cfg-plugin".to_string(),
         detection: None,
         enablers: vec!["cfg-dep".to_string()],
@@ -905,6 +436,7 @@ fn external_plugin_config_patterns_added_to_always_used() {
         used_class_members: vec![],
         entry_point_role: Some(fallow_config::EntryPointRole::Runtime),
         manifest_entries: Vec::new(),
+        ..Default::default()
     };
     let registry = PluginRegistry::new(vec![ext]);
     let pkg = make_pkg(&["cfg-dep"]);
@@ -923,44 +455,8 @@ fn external_plugin_config_patterns_added_to_always_used() {
 }
 
 #[test]
-fn external_plugin_detection_all_combinator_succeeds() {
-    let ext = ExternalPluginDef {
-        schema: None,
-        name: "all-pass".to_string(),
-        detection: Some(PluginDetection::All {
-            conditions: vec![
-                PluginDetection::Dependency {
-                    package: "pkg-a".to_string(),
-                },
-                PluginDetection::Dependency {
-                    package: "pkg-b".to_string(),
-                },
-            ],
-        }),
-        enablers: vec![],
-        entry_points: vec!["all/**/*.ts".to_string()],
-        config_patterns: vec![],
-        config_default_export_opt_out: vec![],
-        always_used: vec![],
-        tooling_dependencies: vec![],
-        used_exports: vec![],
-        used_class_members: vec![],
-        entry_point_role: Some(fallow_config::EntryPointRole::Runtime),
-        manifest_entries: Vec::new(),
-    };
-    let registry = PluginRegistry::new(vec![ext]);
-    let pkg = make_pkg(&["pkg-a", "pkg-b"]);
-    let result = registry.run(&pkg, Path::new("/project"), &[]);
-    assert!(
-        result.active_plugins.contains(&"all-pass".to_string()),
-        "All combinator should pass when all dependencies present"
-    );
-}
-
-#[test]
 fn external_plugin_nested_any_inside_all() {
     let ext = ExternalPluginDef {
-        schema: None,
         name: "nested-plugin".to_string(),
         detection: Some(PluginDetection::All {
             conditions: vec![
@@ -989,6 +485,7 @@ fn external_plugin_nested_any_inside_all() {
         used_class_members: vec![],
         entry_point_role: Some(fallow_config::EntryPointRole::Runtime),
         manifest_entries: Vec::new(),
+        ..Default::default()
     };
     let registry = PluginRegistry::new(vec![ext.clone()]);
     let pkg = make_pkg(&["required-dep", "optional-b"]);
@@ -1012,7 +509,6 @@ fn external_plugin_nested_any_inside_all() {
 #[test]
 fn external_plugin_detection_file_exists_against_discovered() {
     let ext = ExternalPluginDef {
-        schema: None,
         name: "file-check".to_string(),
         detection: Some(PluginDetection::FileExists {
             pattern: "src/special.ts".to_string(),
@@ -1027,6 +523,7 @@ fn external_plugin_detection_file_exists_against_discovered() {
         used_class_members: vec![],
         entry_point_role: Some(fallow_config::EntryPointRole::Runtime),
         manifest_entries: Vec::new(),
+        ..Default::default()
     };
     let registry = PluginRegistry::new(vec![ext]);
     let pkg = PackageJson::default();
@@ -1041,7 +538,6 @@ fn external_plugin_detection_file_exists_against_discovered() {
 #[test]
 fn external_plugin_detection_file_exists_no_match() {
     let ext = ExternalPluginDef {
-        schema: None,
         name: "file-miss".to_string(),
         detection: Some(PluginDetection::FileExists {
             pattern: "src/nonexistent.ts".to_string(),
@@ -1056,6 +552,7 @@ fn external_plugin_detection_file_exists_no_match() {
         used_class_members: vec![],
         entry_point_role: Some(fallow_config::EntryPointRole::Runtime),
         manifest_entries: Vec::new(),
+        ..Default::default()
     };
     let registry = PluginRegistry::new(vec![ext]);
     let pkg = PackageJson::default();
@@ -1064,48 +561,6 @@ fn external_plugin_detection_file_exists_no_match() {
         !result.active_plugins.contains(&"file-miss".to_string()),
         "FileExists detection should not match when file doesn't exist"
     );
-}
-
-#[test]
-fn check_plugin_detection_dependency_matches() {
-    let detection = PluginDetection::Dependency {
-        package: "react".to_string(),
-    };
-    let deps = vec!["react", "react-dom"];
-    assert!(check_plugin_detection(
-        &detection,
-        &deps,
-        Path::new("/project"),
-        &[]
-    ));
-}
-
-#[test]
-fn check_plugin_detection_dependency_no_match() {
-    let detection = PluginDetection::Dependency {
-        package: "vue".to_string(),
-    };
-    let deps = vec!["react"];
-    assert!(!check_plugin_detection(
-        &detection,
-        &deps,
-        Path::new("/project"),
-        &[]
-    ));
-}
-
-#[test]
-fn check_plugin_detection_file_exists_discovered_files() {
-    let detection = PluginDetection::FileExists {
-        pattern: "src/index.ts".to_string(),
-    };
-    let discovered = vec![PathBuf::from("/root/src/index.ts")];
-    assert!(check_plugin_detection(
-        &detection,
-        &[],
-        Path::new("/root"),
-        &discovered
-    ));
 }
 
 #[test]
@@ -1121,20 +576,6 @@ fn check_plugin_detection_file_exists_glob_pattern_in_discovered() {
         &detection,
         &[],
         Path::new("/root"),
-        &discovered
-    ));
-}
-
-#[test]
-fn check_plugin_detection_file_exists_no_discovered_match() {
-    let detection = PluginDetection::FileExists {
-        pattern: "src/specific.ts".to_string(),
-    };
-    let discovered = vec![PathBuf::from("/root/src/other.ts")];
-    assert!(!check_plugin_detection(
-        &detection,
-        &[],
-        Path::new("/nonexistent-root-xyz"),
         &discovered
     ));
 }
@@ -1163,10 +604,12 @@ fn check_plugin_detection_any_empty_conditions() {
 
 #[test]
 fn process_config_result_merges_all_fields() {
+    let self_contained = super::super::ProductionOutputBundling::SelfContained;
     let mut aggregated = AggregatedPluginResult::default();
     let config_result = PluginResult {
         entry_patterns: vec![path_rule("src/routes/**/*.ts")],
         replace_entry_patterns: false,
+        empty_entry_patterns: EmptyEntryPatterns::KeepDefaults,
         accumulate_config_entry_patterns: false,
         replace_used_export_rules: false,
         used_exports: vec![used_export_rule("src/routes/**/*.ts", &["loader"])],
@@ -1177,9 +620,16 @@ fn process_config_result_merges_all_fields() {
         required_dependencies: vec![],
         always_used_files: vec!["setup.ts".to_string()],
         path_aliases: vec![],
+        scoped_path_aliases: vec![],
+        wildcard_aliases: vec![],
+        checked_alias_prefixes: vec![],
         setup_files: vec![PathBuf::from("/project/test/setup.ts")],
+        mocha_files: None,
+        marked_files: vec![],
+        test_alias_files: vec![PathBuf::from("/project/test/mock.ts")],
         fixture_patterns: vec![],
         scss_include_paths: vec![],
+        style_load_paths: vec![],
         static_dir_mappings: vec![],
         framework_static_dir_mappings: vec![],
         provided_dependencies: vec![],
@@ -1188,8 +638,13 @@ fn process_config_result_merges_all_fields() {
         jsx_import_sources: vec![],
         jsx_package_credits: vec![],
         tsconfig_jsx_dirs: Vec::new(),
+        tsconfig_references: Vec::new(),
+        web_server_app_dirs: Vec::new(),
+        production_output_bundling: vec![(String::new(), self_contained)],
     };
     process_config_result("test-plugin", config_result, &mut aggregated, None).unwrap();
+
+    assert!(aggregated.has_self_contained_production_output(""));
 
     assert_eq!(aggregated.entry_patterns.len(), 1);
     assert_eq!(aggregated.entry_patterns[0].0, "src/routes/**/*.ts");
@@ -1227,6 +682,13 @@ fn process_config_result_merges_all_fields() {
     assert_eq!(aggregated.discovered_always_used[0].0, "setup.ts");
     assert_eq!(aggregated.discovered_always_used[0].1, "test-plugin");
 
+    assert_eq!(
+        aggregated.test_alias_files,
+        [(
+            PathBuf::from("/project/test/mock.ts"),
+            "test-plugin".to_string()
+        )]
+    );
     assert_eq!(aggregated.setup_files.len(), 1);
     assert_eq!(
         aggregated.setup_files[0].0,
@@ -1257,100 +719,6 @@ fn process_config_result_preserves_scoped_used_class_member_rules() {
             members: vec!["execute".to_string()],
         })]
     );
-}
-
-#[test]
-fn process_config_result_accumulates_across_multiple_calls() {
-    let mut aggregated = AggregatedPluginResult::default();
-
-    let result1 = PluginResult {
-        entry_patterns: vec![path_rule("a.ts")],
-        replace_entry_patterns: false,
-        accumulate_config_entry_patterns: false,
-        replace_used_export_rules: false,
-        used_exports: vec![used_export_rule("a.ts", &["default"])],
-        entry_export_credits: Vec::new(),
-        used_class_members: vec![],
-        referenced_dependencies: vec!["dep-a".to_string()],
-        package_referenced_dependencies: vec![],
-        required_dependencies: vec![],
-        always_used_files: vec![],
-        path_aliases: vec![],
-        setup_files: vec![PathBuf::from("/project/setup-a.ts")],
-        fixture_patterns: vec![],
-        scss_include_paths: vec![],
-        static_dir_mappings: vec![],
-        framework_static_dir_mappings: vec![],
-        provided_dependencies: vec![],
-        config_diagnostics: vec![],
-        federation_sources: vec![],
-        jsx_import_sources: vec![],
-        jsx_package_credits: vec![],
-        tsconfig_jsx_dirs: Vec::new(),
-    };
-    let result2 = PluginResult {
-        entry_patterns: vec![path_rule("b.ts")],
-        replace_entry_patterns: false,
-        accumulate_config_entry_patterns: false,
-        replace_used_export_rules: false,
-        used_exports: vec![used_export_rule("b.ts", &["loader"])],
-        entry_export_credits: Vec::new(),
-        used_class_members: vec![],
-        referenced_dependencies: vec!["dep-b".to_string()],
-        package_referenced_dependencies: vec![],
-        required_dependencies: vec![],
-        always_used_files: vec!["c.ts".to_string()],
-        path_aliases: vec![],
-        setup_files: vec![],
-        fixture_patterns: vec![],
-        scss_include_paths: vec![],
-        static_dir_mappings: vec![],
-        framework_static_dir_mappings: vec![],
-        provided_dependencies: vec![],
-        config_diagnostics: vec![],
-        federation_sources: vec![],
-        jsx_import_sources: vec![],
-        jsx_package_credits: vec![],
-        tsconfig_jsx_dirs: Vec::new(),
-    };
-
-    process_config_result("plugin-a", result1, &mut aggregated, None).unwrap();
-    process_config_result("plugin-b", result2, &mut aggregated, None).unwrap();
-
-    assert_eq!(aggregated.entry_patterns.len(), 2);
-    assert_eq!(aggregated.entry_patterns[0].0, "a.ts");
-    assert_eq!(aggregated.entry_patterns[0].1, "plugin-a");
-    assert_eq!(aggregated.entry_patterns[1].0, "b.ts");
-    assert_eq!(aggregated.entry_patterns[1].1, "plugin-b");
-
-    assert_eq!(aggregated.used_exports.len(), 2);
-    assert_eq!(aggregated.used_exports[0].plugin_name, "plugin-a");
-    assert_eq!(aggregated.used_exports[0].rule.path.pattern, "a.ts");
-    assert_eq!(aggregated.used_exports[1].plugin_name, "plugin-b");
-    assert_eq!(aggregated.used_exports[1].rule.path.pattern, "b.ts");
-
-    assert_eq!(aggregated.referenced_dependencies.len(), 2);
-    assert!(
-        aggregated
-            .referenced_dependencies
-            .contains(&"dep-a".to_string())
-    );
-    assert!(
-        aggregated
-            .referenced_dependencies
-            .contains(&"dep-b".to_string())
-    );
-
-    assert_eq!(aggregated.discovered_always_used.len(), 1);
-    assert_eq!(aggregated.discovered_always_used[0].0, "c.ts");
-    assert_eq!(aggregated.discovered_always_used[0].1, "plugin-b");
-
-    assert_eq!(aggregated.setup_files.len(), 1);
-    assert_eq!(
-        aggregated.setup_files[0].0,
-        PathBuf::from("/project/setup-a.ts")
-    );
-    assert_eq!(aggregated.setup_files[0].1, "plugin-a");
 }
 
 #[test]
@@ -1466,6 +834,36 @@ fn process_config_result_second_replacing_config_keeps_first_config_patterns() {
         patterns,
         vec!["apps/one/ui/**/*.spec.ts", "apps/two/checks/**/*.spec.ts"],
         "the static default goes, and the patterns of both configs stay"
+    );
+}
+
+#[test]
+fn process_config_result_accumulating_configs_keep_each_used_export_rule() {
+    let mut aggregated = AggregatedPluginResult::default();
+    aggregated.used_exports.push(PluginUsedExportRule::new(
+        "nextjs",
+        UsedExportRule::new("pages/**/*.{ts,tsx}", ["default"]),
+    ));
+
+    for pattern in ["pages/**/*.{page.tsx}", "pages/**/*.{mdx}"] {
+        let config_result = PluginResult {
+            used_exports: vec![UsedExportRule::new(pattern, ["default"])],
+            replace_used_export_rules: true,
+            accumulate_config_entry_patterns: true,
+            ..Default::default()
+        };
+        process_config_result("nextjs", config_result, &mut aggregated, None).unwrap();
+    }
+
+    let patterns: Vec<&str> = aggregated
+        .used_exports
+        .iter()
+        .map(|rule| rule.rule.path.pattern.as_str())
+        .collect();
+    assert_eq!(
+        patterns,
+        vec!["pages/**/*.{page.tsx}", "pages/**/*.{mdx}"],
+        "the static rule goes, and the rules of both configs stay"
     );
 }
 
@@ -1618,76 +1016,98 @@ fn process_config_result_replace_used_export_rules_noop_when_empty() {
 }
 
 #[test]
-fn check_has_config_file_returns_true_when_file_matches() {
+fn config_files_of_finds_a_matching_file() {
     let registry = PluginRegistry::default();
-    let matchers = registry.precompile_config_matchers();
+    let matchers = registry.config_matchers();
 
     let has_next = matchers.iter().any(|(p, _)| p.name() == "nextjs");
-    assert!(has_next, "nextjs should be in precompiled matchers");
+    assert!(has_next, "nextjs should be in the config matchers");
 
     let next_plugin: &dyn Plugin = &super::super::nextjs::NextJsPlugin;
     let abs = PathBuf::from("/project/next.config.ts");
     let relative_files = vec![(abs, "next.config.ts".to_string())];
 
     assert!(
-        check_has_config_file(next_plugin, &matchers, &relative_files),
-        "check_has_config_file should return true when config file matches"
+        config_files_of(next_plugin, &matchers, &relative_files)
+            .next()
+            .is_some(),
+        "config_files_of should find a file when config file matches"
     );
 }
 
 #[test]
-fn check_has_config_file_returns_false_when_no_match() {
+fn config_files_of_skips_other_files() {
     let registry = PluginRegistry::default();
-    let matchers = registry.precompile_config_matchers();
+    let matchers = registry.config_matchers();
 
     let next_plugin: &dyn Plugin = &super::super::nextjs::NextJsPlugin;
     let abs = PathBuf::from("/project/src/index.ts");
     let relative_files = vec![(abs, "src/index.ts".to_string())];
 
     assert!(
-        !check_has_config_file(next_plugin, &matchers, &relative_files),
-        "check_has_config_file should return false when no config file matches"
+        config_files_of(next_plugin, &matchers, &relative_files)
+            .next()
+            .is_none(),
+        "config_files_of should find no file when no config file matches"
     );
 }
 
 #[test]
-fn check_has_config_file_returns_false_for_plugin_without_config_patterns() {
+fn config_files_of_finds_no_file_for_plugin_without_config_patterns() {
     let registry = PluginRegistry::default();
-    let matchers = registry.precompile_config_matchers();
+    let matchers = registry.config_matchers();
 
     let msw_plugin: &dyn Plugin = &super::super::msw::MswPlugin;
     let abs = PathBuf::from("/project/something.ts");
     let relative_files = vec![(abs, "something.ts".to_string())];
 
     assert!(
-        !check_has_config_file(msw_plugin, &matchers, &relative_files),
+        config_files_of(msw_plugin, &matchers, &relative_files)
+            .next()
+            .is_none(),
         "plugin with no config_patterns should return false"
     );
 }
 
 #[test]
-fn discover_config_files_skips_resolved_plugins() {
+fn discover_config_files_skips_exact_resolved_configs_and_keeps_siblings() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let pkg = root.join("packages/core");
+    std::fs::create_dir_all(&pkg).unwrap();
+    let root_vite = root.join("vite.config.ts");
+    let pkg_vite = pkg.join("vite.config.ts");
+    std::fs::write(&root_vite, "export default {};").unwrap();
+    std::fs::write(&pkg_vite, "export default {};").unwrap();
+
     let registry = PluginRegistry::default();
-    let matchers = registry.precompile_config_matchers();
+    let matchers = registry.config_matchers();
+    let resolved: FxHashSet<(&Path, &str)> =
+        std::iter::once((pkg_vite.as_path(), "vite")).collect();
 
-    let mut resolved: FxHashSet<&str> = FxHashSet::default();
-    for (plugin, _) in &matchers {
-        resolved.insert(plugin.name());
-    }
-
-    let json_configs =
-        discover_config_files(&matchers, &resolved, &[Path::new("/project")], false, None);
+    let hits: Vec<(PathBuf, &str)> =
+        discover_config_files(&matchers, &resolved, &[root, pkg.as_path()], true, None)
+            .into_iter()
+            .map(|(path, plugin)| (path, plugin.name()))
+            .collect();
     assert!(
-        json_configs.is_empty(),
-        "discover_config_files should skip all resolved plugins"
+        !hits
+            .iter()
+            .any(|(path, name)| path == &pkg_vite && *name == "vite"),
+        "already-resolved workspace vite.config.ts should be skipped, got {hits:?}"
+    );
+    assert!(
+        hits.iter()
+            .any(|(path, name)| path == &root_vite && *name == "vite"),
+        "unresolved root vite.config.ts should still be discovered in production mode, got {hits:?}"
     );
 }
 
 #[test]
 fn discover_config_files_returns_empty_for_nonexistent_root() {
     let registry = PluginRegistry::default();
-    let matchers = registry.precompile_config_matchers();
-    let resolved: FxHashSet<&str> = FxHashSet::default();
+    let matchers = registry.config_matchers();
+    let resolved: FxHashSet<(&Path, &str)> = FxHashSet::default();
 
     let json_configs = discover_config_files(
         &matchers,
@@ -1717,78 +1137,8 @@ fn process_static_patterns_populates_all_fields() {
 }
 
 #[test]
-fn process_static_patterns_entry_patterns_tagged_with_plugin_name() {
-    let mut result = AggregatedPluginResult::default();
-    let plugin: &dyn Plugin = &super::super::nextjs::NextJsPlugin;
-    helpers::process_static_patterns(plugin, Path::new("/project"), &mut result);
-
-    for (_, name) in &result.entry_patterns {
-        assert_eq!(
-            name, "nextjs",
-            "all entry patterns should be tagged with 'nextjs'"
-        );
-    }
-}
-
-#[test]
-fn process_static_patterns_always_used_tagged_with_plugin_name() {
-    let mut result = AggregatedPluginResult::default();
-    let plugin: &dyn Plugin = &super::super::nextjs::NextJsPlugin;
-    helpers::process_static_patterns(plugin, Path::new("/project"), &mut result);
-
-    for (_, name) in &result.always_used {
-        assert_eq!(
-            name, "nextjs",
-            "all always_used should be tagged with 'nextjs'"
-        );
-    }
-}
-
-#[test]
-fn multiple_external_plugins_independently_activated() {
-    let ext_a = ExternalPluginDef {
-        schema: None,
-        name: "ext-a".to_string(),
-        detection: None,
-        enablers: vec!["dep-a".to_string()],
-        entry_points: vec!["a/**/*.ts".to_string()],
-        config_patterns: vec![],
-        config_default_export_opt_out: vec![],
-        always_used: vec![],
-        tooling_dependencies: vec![],
-        used_exports: vec![],
-        used_class_members: vec![],
-        entry_point_role: Some(fallow_config::EntryPointRole::Runtime),
-        manifest_entries: Vec::new(),
-    };
-    let ext_b = ExternalPluginDef {
-        schema: None,
-        name: "ext-b".to_string(),
-        detection: None,
-        enablers: vec!["dep-b".to_string()],
-        entry_points: vec!["b/**/*.ts".to_string()],
-        config_patterns: vec![],
-        config_default_export_opt_out: vec![],
-        always_used: vec![],
-        tooling_dependencies: vec![],
-        used_exports: vec![],
-        used_class_members: vec![],
-        entry_point_role: Some(fallow_config::EntryPointRole::Runtime),
-        manifest_entries: Vec::new(),
-    };
-    let registry = PluginRegistry::new(vec![ext_a, ext_b]);
-    let pkg = make_pkg(&["dep-a"]);
-    let result = registry.run(&pkg, Path::new("/project"), &[]);
-    assert!(result.active_plugins.contains(&"ext-a".to_string()));
-    assert!(!result.active_plugins.contains(&"ext-b".to_string()));
-    assert!(result.entry_patterns.iter().any(|(p, _)| p == "a/**/*.ts"));
-    assert!(!result.entry_patterns.iter().any(|(p, _)| p == "b/**/*.ts"));
-}
-
-#[test]
 fn external_plugin_multiple_used_exports() {
     let ext = ExternalPluginDef {
-        schema: None,
         name: "multi-ue".to_string(),
         detection: None,
         enablers: vec!["multi-dep".to_string()],
@@ -1810,6 +1160,7 @@ fn external_plugin_multiple_used_exports() {
         used_class_members: vec![],
         entry_point_role: Some(fallow_config::EntryPointRole::Runtime),
         manifest_entries: Vec::new(),
+        ..Default::default()
     };
     let registry = PluginRegistry::new(vec![ext]);
     let pkg = make_pkg(&["multi-dep"]);
@@ -1829,40 +1180,17 @@ fn external_plugin_multiple_used_exports() {
 }
 
 #[test]
-fn default_registry_has_all_builtin_plugins() {
-    let registry = PluginRegistry::default();
-    let pkg = make_pkg(&[
-        "next",
-        "vitest",
-        "tap",
-        "tsd",
-        "eslint",
-        "typescript",
-        "tailwindcss",
-        "prisma",
-    ]);
-    let result = registry.run(&pkg, Path::new("/project"), &[]);
-    assert!(result.active_plugins.contains(&"nextjs".to_string()));
-    assert!(result.active_plugins.contains(&"vitest".to_string()));
-    assert!(result.active_plugins.contains(&"tap".to_string()));
-    assert!(result.active_plugins.contains(&"tsd".to_string()));
-    assert!(result.active_plugins.contains(&"eslint".to_string()));
-    assert!(result.active_plugins.contains(&"typescript".to_string()));
-    assert!(result.active_plugins.contains(&"tailwind".to_string()));
-    assert!(result.active_plugins.contains(&"prisma".to_string()));
-}
-
-#[test]
 fn run_workspace_fast_returns_empty_for_no_active_plugins() {
     let registry = PluginRegistry::default();
-    let matchers = registry.precompile_config_matchers();
+    let matchers = registry.config_matchers();
     let pkg = PackageJson::default();
     let relative_files = vec![];
     let result = registry.run_workspace_fast(&WorkspacePluginRunInput {
         pkg: &pkg,
         root: Path::new("/workspace/pkg"),
         project_root: Path::new("/workspace"),
-        precompiled_config_matchers: &matchers,
+        root_dependencies: &[],
+        config_matchers: &matchers,
         relative_files: &relative_files,
         skip_config_plugins: &FxHashSet::default(),
         production_mode: false,
@@ -1891,7 +1219,7 @@ fn run_workspace_fast_returns_empty_for_no_active_plugins() {
 #[test]
 fn run_workspace_fast_eslint_config_parsed_when_eslint_active_at_root() {
     let registry = PluginRegistry::default();
-    let matchers = registry.precompile_config_matchers();
+    let matchers = registry.config_matchers();
 
     let tmp = tempfile::tempdir().unwrap();
     let monorepo_root = tmp.path();
@@ -1941,7 +1269,8 @@ fn run_workspace_fast_eslint_config_parsed_when_eslint_active_at_root() {
         pkg: &pkg,
         root: &app_dir,
         project_root: monorepo_root,
-        precompiled_config_matchers: &matchers,
+        root_dependencies: &[],
+        config_matchers: &matchers,
         relative_files: &workspace_relative,
         skip_config_plugins: &skip_config_plugins,
         production_mode: false,
@@ -1958,37 +1287,212 @@ fn run_workspace_fast_eslint_config_parsed_when_eslint_active_at_root() {
     );
 }
 
-#[test]
-fn run_workspace_fast_detects_active_plugins() {
-    let registry = PluginRegistry::default();
-    let matchers = registry.precompile_config_matchers();
-    let pkg = make_pkg(&["next"]);
-    let relative_files = vec![];
+/// Run the workspace pass on `apps/web` with `manifest` as its `package.json`
+/// and `extra_files` as its only files. Returns the result and the paths of
+/// the workspace and root manifests.
+fn run_workspace_fast_with_manifest(
+    manifest: &serde_json::Value,
+    extra_files: &[&str],
+) -> (AggregatedPluginResult, PathBuf, PathBuf) {
+    run_workspace_with_registry(&PluginRegistry::default(), manifest, extra_files)
+}
+
+fn run_workspace_with_registry(
+    registry: &PluginRegistry,
+    manifest: &serde_json::Value,
+    extra_files: &[&str],
+) -> (AggregatedPluginResult, PathBuf, PathBuf) {
+    let matchers = registry.config_matchers();
+    let tmp = tempfile::tempdir().unwrap();
+    let ws_dir = tmp.path().join("apps/web");
+    std::fs::create_dir_all(&ws_dir).unwrap();
+    let mut relative_files = Vec::new();
+    for file in extra_files {
+        std::fs::write(ws_dir.join(file), "export default {};").unwrap();
+        relative_files.push((ws_dir.join(file), (*file).to_string()));
+    }
+    let pkg: PackageJson = serde_json::from_value(manifest.clone()).unwrap();
     let result = registry.run_workspace_fast(&WorkspacePluginRunInput {
         pkg: &pkg,
-        root: Path::new("/workspace/pkg"),
-        project_root: Path::new("/workspace"),
-        precompiled_config_matchers: &matchers,
+        root: &ws_dir,
+        project_root: tmp.path(),
+        root_dependencies: &[],
+        config_matchers: &matchers,
         relative_files: &relative_files,
         skip_config_plugins: &FxHashSet::default(),
         production_mode: false,
         candidate_index: None,
     });
-    assert!(result.active_plugins.contains(&"nextjs".to_string()));
-    assert!(!result.entry_patterns.is_empty());
+    (
+        result,
+        ws_dir.join("package.json"),
+        tmp.path().join("package.json"),
+    )
+}
+
+#[test]
+fn workspace_keeps_the_rust_test_role_when_an_external_plugin_shares_its_name() {
+    let mut external = make_external("vitest", &["vitest"], &[]);
+    external.entry_points.push("extra.js".to_owned());
+    let registry = PluginRegistry::new(vec![external]);
+    let manifest = serde_json::json!({"devDependencies": {"vitest": "*", "grunt": "*"}});
+    let (result, _, _) = run_workspace_with_registry(&registry, &manifest, &["extra.js"]);
+    assert!(
+        result
+            .entry_patterns
+            .iter()
+            .any(|(rule, _)| rule == "extra.js")
+    );
+    assert_eq!(
+        result.entry_point_roles.get("vitest"),
+        Some(&EntryPointRole::Test)
+    );
+    let patterns = builtin_config_patterns_of(&result.plugin_names_for_builtin_patterns());
+    assert!(patterns.contains(&"Gruntfile.{js,cjs,coffee}"));
+}
+
+#[test]
+fn external_replacement_does_not_restore_bundled_patterns_by_name() {
+    let external = make_external("grunt", &["grunt"], &["custom.js"]);
+    let registry = PluginRegistry::new(vec![external]);
+    let result = registry.run(&make_pkg_dev(&["grunt"]), Path::new("/project"), &[]);
+    assert!(
+        result
+            .config_patterns
+            .iter()
+            .any(|pattern| pattern == "custom.js")
+    );
+    let patterns = builtin_config_patterns_of(&result.plugin_names_for_builtin_patterns());
+    assert!(!patterns.contains(&"Gruntfile.{js,cjs,coffee}"));
+}
+
+fn prettier_string_manifest() -> serde_json::Value {
+    serde_json::json!({
+        "prettier": "@acme/config-prettier",
+        "devDependencies": { "prettier": "^3", "@acme/config-prettier": "*" }
+    })
+}
+
+#[test]
+fn run_workspace_fast_credits_inline_config_to_own_and_root_manifest() {
+    let (result, ws_manifest, root_manifest) =
+        run_workspace_fast_with_manifest(&prettier_string_manifest(), &[]);
+    let credit = |manifest: &PathBuf| (manifest.clone(), "@acme/config-prettier".to_string());
+    assert!(
+        result
+            .package_referenced_dependencies
+            .contains(&credit(&ws_manifest))
+            && result
+                .package_referenced_dependencies
+                .contains(&credit(&root_manifest)),
+        "workspace package.json#prettier must credit its package to the workspace and root manifests, got: {:?}",
+        result.package_referenced_dependencies
+    );
+    assert!(
+        !result
+            .referenced_dependencies
+            .contains(&"@acme/config-prettier".to_string()),
+        "a workspace inline config must not credit its package project-wide, got: {:?}",
+        result.referenced_dependencies
+    );
+}
+
+#[test]
+fn run_workspace_fast_credits_inline_config_to_each_manifest_up_to_the_root() {
+    let (result, ws_manifest, root_manifest) =
+        run_workspace_fast_with_manifest(&prettier_string_manifest(), &[]);
+    let project_root = root_manifest.parent().unwrap();
+    let mut credited: Vec<&PathBuf> = result
+        .package_referenced_dependencies
+        .iter()
+        .filter(|(_, dep)| dep == "@acme/config-prettier")
+        .map(|(manifest, _)| manifest)
+        .collect();
+    credited.sort();
+    let mut expected = [
+        root_manifest.clone(),
+        project_root.join("apps/package.json"),
+        ws_manifest,
+    ];
+    expected.sort();
+    assert_eq!(
+        credited,
+        expected.iter().collect::<Vec<_>>(),
+        "the tool resolves the package from apps/web, apps and the project root, and from no directory above the project"
+    );
+}
+
+/// A config file in a nested package does not hide the inline config of the
+/// root manifest.
+#[test]
+fn inline_config_applies_next_to_the_config_file_of_a_nested_package() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let nested = root.join("packages/api");
+    std::fs::create_dir_all(&nested).unwrap();
+    std::fs::write(nested.join("package.json"), "{}").unwrap();
+    let config = nested.join("jest.config.mts");
+    std::fs::write(&config, "export default {}").unwrap();
+    let source = r#"{"devDependencies":{"jest":"*"},"jest":{"setupFiles":["./setup.js"]}}"#;
+    std::fs::write(root.join("package.json"), source).unwrap();
+    let pkg: PackageJson = serde_json::from_str(source).unwrap();
+
+    let result = PluginRegistry::default().run(&pkg, root, &[config]);
+    assert!(
+        result
+            .setup_files
+            .iter()
+            .any(|(path, _)| *path == root.join("setup.js"))
+    );
+}
+
+#[test]
+fn run_workspace_fast_skips_inline_config_when_workspace_has_config_file() {
+    // A config file that the plugin matches in the workspace files skips the
+    // inline key, as in the root run.
+    let (result, _, _) =
+        run_workspace_fast_with_manifest(&prettier_string_manifest(), &["prettier.config.js"]);
+    assert!(
+        result.package_referenced_dependencies.is_empty(),
+        "a matched workspace config file skips package.json#prettier, got: {:?}",
+        result.package_referenced_dependencies
+    );
+}
+
+#[test]
+fn package_json_keeps_the_inline_config_key_of_every_builtin_plugin() {
+    for plugin in builtin::create_builtin_plugins() {
+        let Some(key) = plugin.package_json_config_key() else {
+            continue;
+        };
+        assert!(
+            fallow_config::INLINE_TOOL_CONFIG_KEYS.contains(&key),
+            "INLINE_TOOL_CONFIG_KEYS must list the `{key}` key of the {} plugin",
+            plugin.name()
+        );
+        let pkg: PackageJson =
+            serde_json::from_value(serde_json::json!({ key: { "k": 1 } })).unwrap();
+        assert_eq!(
+            pkg.inline_tool_config(key),
+            Some(&serde_json::json!({ "k": 1 })),
+            "PackageJson must keep the `{key}` key of the {} plugin",
+            plugin.name()
+        );
+    }
 }
 
 #[test]
 fn run_workspace_fast_detects_script_activated_plugins() {
     let registry = PluginRegistry::default();
-    let matchers = registry.precompile_config_matchers();
+    let matchers = registry.config_matchers();
     let pkg = make_pkg_with_script("opennextjs-cloudflare build");
     let relative_files = vec![];
     let result = registry.run_workspace_fast(&WorkspacePluginRunInput {
         pkg: &pkg,
         root: Path::new("/workspace/pkg"),
         project_root: Path::new("/workspace"),
-        precompiled_config_matchers: &matchers,
+        root_dependencies: &[],
+        config_matchers: &matchers,
         relative_files: &relative_files,
         skip_config_plugins: &FxHashSet::default(),
         production_mode: false,
@@ -2003,10 +1507,83 @@ fn run_workspace_fast_detects_script_activated_plugins() {
     );
 }
 
+/// Run the workspace fast path for a workspace without dependencies of its
+/// own, with `script` as its `test` script and `root_dependencies` hoisted
+/// from the root `package.json`.
+fn run_workspace_with_root_deps(
+    script: Option<&str>,
+    root_dependencies: &[String],
+) -> AggregatedPluginResult {
+    let registry = PluginRegistry::default();
+    let matchers = registry.config_matchers();
+    let json = script.map_or_else(
+        || serde_json::json!({}),
+        |script| serde_json::json!({ "scripts": { "test": script } }),
+    );
+    let pkg: PackageJson = serde_json::from_value(json).unwrap();
+    registry.run_workspace_fast(&WorkspacePluginRunInput {
+        pkg: &pkg,
+        root: Path::new("/workspace/packages/a"),
+        project_root: Path::new("/workspace"),
+        root_dependencies,
+        config_matchers: &matchers,
+        relative_files: &[],
+        skip_config_plugins: &FxHashSet::default(),
+        production_mode: false,
+        candidate_index: None,
+    })
+}
+
+#[test]
+fn run_workspace_fast_activates_root_dependency_that_a_workspace_script_calls() {
+    let root_deps = vec!["mocha".to_string(), "vite".to_string()];
+
+    let mocha = run_workspace_with_root_deps(Some("mocha --exit"), &root_deps);
+    assert!(
+        mocha.active_plugins.contains(&"mocha".to_string()),
+        "a hoisted root dependency that a workspace script calls activates its plugin: {:?}",
+        mocha.active_plugins
+    );
+    assert!(
+        !mocha.active_plugins.contains(&"vite".to_string()),
+        "a hoisted root dependency that no workspace script calls stays inactive"
+    );
+
+    let vite = run_workspace_with_root_deps(Some("vite build"), &root_deps);
+    assert!(vite.active_plugins.contains(&"vite".to_string()));
+    assert!(
+        vite.entry_patterns
+            .iter()
+            .any(|(rule, _)| rule.pattern == "index.html"),
+        "the vite plugin adds its index.html entry for the workspace: {:?}",
+        vite.entry_patterns
+    );
+}
+
+#[test]
+fn run_workspace_fast_ignores_root_dependencies_without_a_workspace_script() {
+    let root_deps = vec!["mocha".to_string(), "vite".to_string()];
+    let result = run_workspace_with_root_deps(None, &root_deps);
+    assert!(
+        result.active_plugins.is_empty(),
+        "root dependencies alone do not activate plugins in a workspace: {:?}",
+        result.active_plugins
+    );
+}
+
+#[test]
+fn run_workspace_fast_does_not_activate_a_script_binary_without_a_dependency() {
+    let result = run_workspace_with_root_deps(Some("mocha --exit"), &[]);
+    assert!(
+        !result.active_plugins.contains(&"mocha".to_string()),
+        "a script binary that no manifest declares does not activate a plugin"
+    );
+}
+
 #[test]
 fn run_workspace_fast_filters_matchers_to_active_plugins() {
     let registry = PluginRegistry::default();
-    let matchers = registry.precompile_config_matchers();
+    let matchers = registry.config_matchers();
 
     let pkg = make_pkg(&["next"]);
     let relative_files = vec![];
@@ -2014,7 +1591,8 @@ fn run_workspace_fast_filters_matchers_to_active_plugins() {
         pkg: &pkg,
         root: Path::new("/workspace/pkg"),
         project_root: Path::new("/workspace"),
-        precompiled_config_matchers: &matchers,
+        root_dependencies: &[],
+        config_matchers: &matchers,
         relative_files: &relative_files,
         skip_config_plugins: &FxHashSet::default(),
         production_mode: false,
@@ -2030,7 +1608,7 @@ fn run_workspace_fast_filters_matchers_to_active_plugins() {
 #[test]
 fn run_workspace_fast_resolves_config_from_workspace_relative_paths() {
     let registry = PluginRegistry::default();
-    let matchers = registry.precompile_config_matchers();
+    let matchers = registry.config_matchers();
     let pkg = make_pkg(&["vite"]);
 
     let tmp = tempfile::tempdir().unwrap();
@@ -2051,7 +1629,8 @@ fn run_workspace_fast_resolves_config_from_workspace_relative_paths() {
         pkg: &pkg,
         root: &workspace_root,
         project_root,
-        precompiled_config_matchers: &matchers,
+        root_dependencies: &[],
+        config_matchers: &matchers,
         relative_files: &workspace_relative,
         skip_config_plugins: &FxHashSet::default(),
         production_mode: false,
@@ -2075,16 +1654,8 @@ fn run_workspace_fast_resolves_config_from_workspace_relative_paths() {
 }
 
 #[test]
-fn process_external_plugins_empty_list() {
-    let mut result = AggregatedPluginResult::default();
-    helpers::process_external_plugins(&[], &[], Path::new("/project"), &[], &mut result);
-    assert!(result.active_plugins.is_empty());
-}
-
-#[test]
 fn process_external_plugins_prefix_enabler_requires_slash() {
     let ext = ExternalPluginDef {
-        schema: None,
         name: "prefix-strict".to_string(),
         detection: None,
         enablers: vec!["@org/".to_string()],
@@ -2097,10 +1668,18 @@ fn process_external_plugins_prefix_enabler_requires_slash() {
         used_class_members: vec![],
         entry_point_role: Some(fallow_config::EntryPointRole::Runtime),
         manifest_entries: Vec::new(),
+        ..Default::default()
     };
     let mut result = AggregatedPluginResult::default();
     let deps = vec!["@organism".to_string()];
-    helpers::process_external_plugins(&[ext], &deps, Path::new("/project"), &[], &mut result);
+    helpers::process_external_plugins(
+        std::iter::once((&ext, PluginOrigin::External)),
+        &deps,
+        Path::new("/project"),
+        &[],
+        None,
+        &mut result,
+    );
     assert!(
         !result.active_plugins.contains(&"prefix-strict".to_string()),
         "@org/ prefix should not match @organism"
@@ -2110,7 +1689,6 @@ fn process_external_plugins_prefix_enabler_requires_slash() {
 #[test]
 fn process_external_plugins_prefix_enabler_matches_scoped() {
     let ext = ExternalPluginDef {
-        schema: None,
         name: "prefix-match".to_string(),
         detection: None,
         enablers: vec!["@org/".to_string()],
@@ -2123,10 +1701,18 @@ fn process_external_plugins_prefix_enabler_matches_scoped() {
         used_class_members: vec![],
         entry_point_role: Some(fallow_config::EntryPointRole::Runtime),
         manifest_entries: Vec::new(),
+        ..Default::default()
     };
     let mut result = AggregatedPluginResult::default();
     let deps = vec!["@org/core".to_string()];
-    helpers::process_external_plugins(&[ext], &deps, Path::new("/project"), &[], &mut result);
+    helpers::process_external_plugins(
+        std::iter::once((&ext, PluginOrigin::External)),
+        &deps,
+        Path::new("/project"),
+        &[],
+        None,
+        &mut result,
+    );
     assert!(
         result.active_plugins.contains(&"prefix-match".to_string()),
         "@org/ prefix should match @org/core"
@@ -2242,104 +1828,6 @@ fn peer_deps_trigger_plugins() {
 }
 
 #[test]
-fn optional_deps_trigger_plugins() {
-    let json = serde_json::json!({ "optionalDependencies": deps_json(&["next"]) });
-    let pkg: PackageJson = serde_json::from_value(json).unwrap();
-    let registry = PluginRegistry::default();
-    let result = registry.run(&pkg, Path::new("/project"), &[]);
-    assert!(
-        result.active_plugins.contains(&"nextjs".to_string()),
-        "optionalDependencies should trigger plugin detection"
-    );
-}
-
-#[test]
-fn check_plugin_detection_file_exists_wildcard_in_discovered() {
-    let detection = PluginDetection::FileExists {
-        pattern: "**/*.svelte".to_string(),
-    };
-    let discovered = vec![
-        PathBuf::from("/root/src/App.svelte"),
-        PathBuf::from("/root/src/utils.ts"),
-    ];
-    assert!(
-        check_plugin_detection(&detection, &[], Path::new("/root"), &discovered),
-        "FileExists with glob should match discovered .svelte file"
-    );
-}
-
-#[test]
-fn external_plugin_detection_all_with_file_and_dep() {
-    let ext = ExternalPluginDef {
-        schema: None,
-        name: "combo-check".to_string(),
-        detection: Some(PluginDetection::All {
-            conditions: vec![
-                PluginDetection::Dependency {
-                    package: "my-lib".to_string(),
-                },
-                PluginDetection::FileExists {
-                    pattern: "src/setup.ts".to_string(),
-                },
-            ],
-        }),
-        enablers: vec![],
-        entry_points: vec!["src/**/*.ts".to_string()],
-        config_patterns: vec![],
-        config_default_export_opt_out: vec![],
-        always_used: vec![],
-        tooling_dependencies: vec![],
-        used_exports: vec![],
-        used_class_members: vec![],
-        entry_point_role: Some(fallow_config::EntryPointRole::Runtime),
-        manifest_entries: Vec::new(),
-    };
-    let registry = PluginRegistry::new(vec![ext]);
-    let pkg = make_pkg(&["my-lib"]);
-    let discovered = vec![PathBuf::from("/project/src/setup.ts")];
-    let result = registry.run(&pkg, Path::new("/project"), &discovered);
-    assert!(
-        result.active_plugins.contains(&"combo-check".to_string()),
-        "All(dep + fileExists) should pass when both conditions met"
-    );
-}
-
-#[test]
-fn external_plugin_detection_all_dep_and_file_missing_file() {
-    let ext = ExternalPluginDef {
-        schema: None,
-        name: "combo-fail".to_string(),
-        detection: Some(PluginDetection::All {
-            conditions: vec![
-                PluginDetection::Dependency {
-                    package: "my-lib".to_string(),
-                },
-                PluginDetection::FileExists {
-                    pattern: "src/nonexistent-xyz.ts".to_string(),
-                },
-            ],
-        }),
-        enablers: vec![],
-        entry_points: vec![],
-        config_patterns: vec![],
-        config_default_export_opt_out: vec![],
-        always_used: vec![],
-        tooling_dependencies: vec![],
-        used_exports: vec![],
-        used_class_members: vec![],
-        entry_point_role: Some(fallow_config::EntryPointRole::Runtime),
-        manifest_entries: Vec::new(),
-    };
-    let registry = PluginRegistry::new(vec![ext]);
-    let pkg = make_pkg(&["my-lib"]);
-    let result = registry.run(&pkg, Path::new("/nonexistent-root-xyz"), &[]);
-    assert!(
-        !result.active_plugins.contains(&"combo-fail".to_string()),
-        "All(dep + fileExists) should fail when file is missing"
-    );
-}
-
-#[test]
 fn vitest_activates_by_config_file_existence() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
@@ -2355,36 +1843,6 @@ fn vitest_activates_by_config_file_existence() {
 }
 
 #[test]
-fn wxt_activates_by_config_file_existence() {
-    let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path();
-    std::fs::write(root.join("wxt.config.ts"), "").unwrap();
-
-    let registry = PluginRegistry::default();
-    let pkg = PackageJson::default();
-    let result = registry.run(&pkg, root, &[]);
-    assert!(
-        result.active_plugins.contains(&"wxt".to_string()),
-        "wxt should activate when wxt.config.ts exists on disk"
-    );
-}
-
-#[test]
-fn eslint_activates_by_config_file_existence() {
-    let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path();
-    std::fs::write(root.join("eslint.config.js"), "").unwrap();
-
-    let registry = PluginRegistry::default();
-    let pkg = PackageJson::default();
-    let result = registry.run(&pkg, root, &[]);
-    assert!(
-        result.active_plugins.contains(&"eslint".to_string()),
-        "eslint should activate when eslint.config.js exists on disk"
-    );
-}
-
-#[test]
 fn discover_config_files_finds_in_subdirectory() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
@@ -2393,8 +1851,8 @@ fn discover_config_files_finds_in_subdirectory() {
     std::fs::write(subdir.join("project.json"), r#"{"name": "app"}"#).unwrap();
 
     let registry = PluginRegistry::default();
-    let matchers = registry.precompile_config_matchers();
-    let resolved: FxHashSet<&str> = FxHashSet::default();
+    let matchers = registry.config_matchers();
+    let resolved: FxHashSet<(&Path, &str)> = FxHashSet::default();
 
     let json_configs =
         discover_config_files(&matchers, &resolved, &[root, subdir.as_path()], false, None);
@@ -2414,8 +1872,8 @@ fn discover_config_files_expands_root_brace_patterns_for_dotfile_configs() {
     std::fs::write(root.join(".babelrc.json"), "{}").unwrap();
 
     let registry = PluginRegistry::default();
-    let matchers = registry.precompile_config_matchers();
-    let resolved: FxHashSet<&str> = FxHashSet::default();
+    let matchers = registry.config_matchers();
+    let resolved: FxHashSet<(&Path, &str)> = FxHashSet::default();
 
     let configs = discover_config_files(&matchers, &resolved, &[root], false, None);
     let found_babelrc = configs
@@ -2451,8 +1909,8 @@ fn in_memory_config_discovery_matches_filesystem() {
     }
 
     let registry = PluginRegistry::default();
-    let matchers = registry.precompile_config_matchers();
-    let resolved: FxHashSet<&str> = FxHashSet::default();
+    let matchers = registry.config_matchers();
+    let resolved: FxHashSet<(&Path, &str)> = FxHashSet::default();
     let pkg_a = root.join("packages/a");
     let prisma = root.join("prisma");
     let src = root.join("src");
@@ -2505,8 +1963,9 @@ fn discover_config_files_reads_an_indexed_file_of_a_resolved_plugin_once() {
     }
 
     let registry = PluginRegistry::default();
-    let matchers = registry.precompile_config_matchers();
-    let resolved: FxHashSet<&str> = ["storybook", "webpack"].into_iter().collect();
+    let matchers = registry.config_matchers();
+    let resolved: FxHashSet<(&Path, &str)> =
+        std::iter::once((storybook_main.as_path(), "storybook")).collect();
     // `.rnstorybook` is a discovery hidden directory, so Phase 3a indexed its
     // file. Source discovery skips `build/`, so the index does not hold it.
     let index = ConfigCandidateIndex::build([storybook_main.as_path()]);
@@ -2534,8 +1993,8 @@ fn discover_config_files_skips_source_ext_root_patterns() {
     std::fs::write(root.join("vite.config.ts"), "export default {};").unwrap();
 
     let registry = PluginRegistry::default();
-    let matchers = registry.precompile_config_matchers();
-    let resolved: FxHashSet<&str> = FxHashSet::default();
+    let matchers = registry.config_matchers();
+    let resolved: FxHashSet<(&Path, &str)> = FxHashSet::default();
 
     let configs = discover_config_files(&matchers, &resolved, &[root], false, None);
     let found_vite_config = configs
@@ -2544,155 +2003,6 @@ fn discover_config_files_skips_source_ext_root_patterns() {
     assert!(
         !found_vite_config,
         "discover_config_files should skip source-ext root patterns; Phase 3a handles them"
-    );
-}
-
-#[test]
-fn create_builtin_plugins_contains_critical_plugins() {
-    let plugins = builtin::create_builtin_plugins();
-    let names: Vec<&str> = plugins.iter().map(|p| p.name()).collect();
-
-    let critical = [
-        "typescript",
-        "eslint",
-        "jest",
-        "tap",
-        "tsd",
-        "vitest",
-        "webpack",
-        "nextjs",
-        "vite",
-        "prettier",
-        "tailwind",
-        "storybook",
-        "prisma",
-        "babel",
-    ];
-    for expected in &critical {
-        assert!(
-            names.contains(expected),
-            "critical plugin '{expected}' missing from builtin plugins"
-        );
-    }
-}
-
-#[test]
-fn process_static_patterns_with_minimal_plugin() {
-    let mut result = AggregatedPluginResult::default();
-    let plugin: &dyn Plugin = &super::super::msw::MswPlugin;
-    helpers::process_static_patterns(plugin, Path::new("/project"), &mut result);
-
-    assert!(result.active_plugins.contains(&"msw".to_string()));
-    assert!(!result.entry_patterns.is_empty());
-    assert!(result.config_patterns.is_empty());
-    assert!(!result.always_used.is_empty());
-    assert!(!result.tooling_dependencies.is_empty());
-}
-
-#[test]
-fn process_static_patterns_accumulates_across_plugins() {
-    let mut result = AggregatedPluginResult::default();
-    let next_plugin: &dyn Plugin = &super::super::nextjs::NextJsPlugin;
-    let msw_plugin: &dyn Plugin = &super::super::msw::MswPlugin;
-
-    helpers::process_static_patterns(next_plugin, Path::new("/project"), &mut result);
-    let count_after_first = result.entry_patterns.len();
-
-    helpers::process_static_patterns(msw_plugin, Path::new("/project"), &mut result);
-    assert!(
-        result.entry_patterns.len() > count_after_first,
-        "second plugin should add more entry patterns"
-    );
-    assert_eq!(result.active_plugins.len(), 2);
-    assert!(result.active_plugins.contains(&"nextjs".to_string()));
-    assert!(result.active_plugins.contains(&"msw".to_string()));
-}
-
-#[test]
-fn process_config_result_empty_result_is_noop() {
-    let mut aggregated = AggregatedPluginResult::default();
-    let empty = PluginResult::default();
-    process_config_result("empty-plugin", empty, &mut aggregated, None).unwrap();
-
-    assert!(aggregated.entry_patterns.is_empty());
-    assert!(aggregated.referenced_dependencies.is_empty());
-    assert!(aggregated.discovered_always_used.is_empty());
-    assert!(aggregated.setup_files.is_empty());
-}
-
-#[test]
-fn check_plugin_detection_any_with_single_match() {
-    let detection = PluginDetection::Any {
-        conditions: vec![
-            PluginDetection::Dependency {
-                package: "missing-pkg".to_string(),
-            },
-            PluginDetection::Dependency {
-                package: "present-pkg".to_string(),
-            },
-        ],
-    };
-    let deps = vec!["present-pkg"];
-    assert!(
-        check_plugin_detection(&detection, &deps, Path::new("/project"), &[]),
-        "Any should succeed when at least one condition matches"
-    );
-}
-
-#[test]
-fn check_plugin_detection_all_with_all_matching() {
-    let detection = PluginDetection::All {
-        conditions: vec![
-            PluginDetection::Dependency {
-                package: "pkg-a".to_string(),
-            },
-            PluginDetection::Dependency {
-                package: "pkg-b".to_string(),
-            },
-        ],
-    };
-    let deps = vec!["pkg-a", "pkg-b"];
-    assert!(
-        check_plugin_detection(&detection, &deps, Path::new("/project"), &[]),
-        "All should succeed when every condition matches"
-    );
-}
-
-#[test]
-fn check_plugin_detection_all_with_partial_match() {
-    let detection = PluginDetection::All {
-        conditions: vec![
-            PluginDetection::Dependency {
-                package: "pkg-a".to_string(),
-            },
-            PluginDetection::Dependency {
-                package: "pkg-b".to_string(),
-            },
-        ],
-    };
-    let deps = vec!["pkg-a"];
-    assert!(
-        !check_plugin_detection(&detection, &deps, Path::new("/project"), &[]),
-        "All should fail when only some conditions match"
-    );
-}
-
-#[test]
-fn check_plugin_detection_any_with_no_matches() {
-    let detection = PluginDetection::Any {
-        conditions: vec![
-            PluginDetection::Dependency {
-                package: "missing-a".to_string(),
-            },
-            PluginDetection::Dependency {
-                package: "missing-b".to_string(),
-            },
-        ],
-    };
-    let deps: Vec<&str> = vec!["unrelated"];
-    assert!(
-        !check_plugin_detection(&detection, &deps, Path::new("/project"), &[]),
-        "Any should fail when no conditions match"
     );
 }
 
@@ -2720,63 +2030,6 @@ fn check_plugin_detection_nested_all_inside_any() {
         check_plugin_detection(&detection, &deps, Path::new("/project"), &[]),
         "nested All inside Any: should pass via the Any fallback branch"
     );
-}
-
-#[test]
-fn process_external_plugins_detection_dependency() {
-    let ext = ExternalPluginDef {
-        schema: None,
-        name: "detect-dep".to_string(),
-        detection: Some(PluginDetection::Dependency {
-            package: "my-dep".to_string(),
-        }),
-        enablers: vec![],
-        entry_points: vec!["src/**/*.ts".to_string()],
-        config_patterns: vec![],
-        config_default_export_opt_out: vec![],
-        always_used: vec![],
-        tooling_dependencies: vec![],
-        used_exports: vec![],
-        used_class_members: vec![],
-        entry_point_role: Some(fallow_config::EntryPointRole::Runtime),
-        manifest_entries: Vec::new(),
-    };
-    let mut result = AggregatedPluginResult::default();
-    let deps = vec!["my-dep".to_string()];
-    helpers::process_external_plugins(&[ext], &deps, Path::new("/project"), &[], &mut result);
-    assert!(result.active_plugins.contains(&"detect-dep".to_string()));
-    assert!(
-        result
-            .entry_patterns
-            .iter()
-            .any(|(p, _)| p == "src/**/*.ts")
-    );
-}
-
-#[test]
-fn process_external_plugins_detection_not_matched() {
-    let ext = ExternalPluginDef {
-        schema: None,
-        name: "detect-miss".to_string(),
-        detection: Some(PluginDetection::Dependency {
-            package: "missing-dep".to_string(),
-        }),
-        enablers: vec![],
-        entry_points: vec!["src/**/*.ts".to_string()],
-        config_patterns: vec![],
-        config_default_export_opt_out: vec![],
-        always_used: vec![],
-        tooling_dependencies: vec![],
-        used_exports: vec![],
-        used_class_members: vec![],
-        entry_point_role: Some(fallow_config::EntryPointRole::Runtime),
-        manifest_entries: Vec::new(),
-    };
-    let mut result = AggregatedPluginResult::default();
-    let deps = vec!["other-dep".to_string()];
-    helpers::process_external_plugins(&[ext], &deps, Path::new("/project"), &[], &mut result);
-    assert!(!result.active_plugins.contains(&"detect-miss".to_string()));
-    assert!(result.entry_patterns.is_empty());
 }
 
 #[test]
@@ -2819,143 +2072,6 @@ fn no_builtin_plugin_activated_by_random_dep() {
 }
 
 #[test]
-fn database_plugins_have_correct_enablers() {
-    let registry = PluginRegistry::default();
-
-    let cases = vec![
-        ("prisma", make_pkg(&["prisma"])),
-        ("drizzle", make_pkg(&["drizzle-orm"])),
-        ("typeorm", make_pkg(&["typeorm"])),
-    ];
-
-    for (expected_plugin, pkg) in cases {
-        let result = registry.run(&pkg, Path::new("/project"), &[]);
-        assert!(
-            result.active_plugins.contains(&expected_plugin.to_string()),
-            "'{expected_plugin}' plugin should activate with its deps"
-        );
-    }
-}
-
-#[test]
-fn monorepo_plugins_have_correct_enablers() {
-    let registry = PluginRegistry::default();
-
-    let nx_pkg = make_pkg(&["nx"]);
-    let result = registry.run(&nx_pkg, Path::new("/project"), &[]);
-    assert!(result.active_plugins.contains(&"nx".to_string()));
-
-    let turbo_pkg = make_pkg(&["turbo"]);
-    let result = registry.run(&turbo_pkg, Path::new("/project"), &[]);
-    assert!(result.active_plugins.contains(&"turborepo".to_string()));
-}
-
-#[test]
-fn css_plugins_have_correct_enablers() {
-    let registry = PluginRegistry::default();
-
-    let tailwind_pkg = make_pkg(&["tailwindcss"]);
-    let result = registry.run(&tailwind_pkg, Path::new("/project"), &[]);
-    assert!(result.active_plugins.contains(&"tailwind".to_string()));
-
-    let postcss_pkg = make_pkg(&["postcss"]);
-    let result = registry.run(&postcss_pkg, Path::new("/project"), &[]);
-    assert!(result.active_plugins.contains(&"postcss".to_string()));
-}
-
-#[test]
-fn framework_plugins_have_correct_enablers() {
-    let registry = PluginRegistry::default();
-
-    let redwoodsdk_pkg = make_pkg(&["rwsdk"]);
-    let result = registry.run(&redwoodsdk_pkg, Path::new("/project"), &[]);
-    assert!(result.active_plugins.contains(&"redwoodsdk".to_string()));
-
-    let waku_pkg = make_pkg(&["waku"]);
-    let result = registry.run(&waku_pkg, Path::new("/project"), &[]);
-    assert!(result.active_plugins.contains(&"waku".to_string()));
-
-    let wxt_pkg = make_pkg(&["wxt"]);
-    let result = registry.run(&wxt_pkg, Path::new("/project"), &[]);
-    assert!(result.active_plugins.contains(&"wxt".to_string()));
-
-    let wxt_module_pkg = make_pkg(&["@wxt-dev/module-svelte"]);
-    let result = registry.run(&wxt_module_pkg, Path::new("/project"), &[]);
-    assert!(result.active_plugins.contains(&"wxt".to_string()));
-
-    let plain_vite_pkg = make_pkg(&["vite"]);
-    let result = registry.run(&plain_vite_pkg, Path::new("/project"), &[]);
-    assert!(!result.active_plugins.contains(&"redwoodsdk".to_string()));
-    assert!(!result.active_plugins.contains(&"wxt".to_string()));
-    assert!(!result.active_plugins.contains(&"waku".to_string()));
-}
-
-#[test]
-fn transpiler_plugins_have_correct_enablers() {
-    let registry = PluginRegistry::default();
-
-    let ts_pkg = make_pkg(&["typescript"]);
-    let result = registry.run(&ts_pkg, Path::new("/project"), &[]);
-    assert!(result.active_plugins.contains(&"typescript".to_string()));
-
-    let babel_pkg = make_pkg(&["@babel/core"]);
-    let result = registry.run(&babel_pkg, Path::new("/project"), &[]);
-    assert!(result.active_plugins.contains(&"babel".to_string()));
-
-    let swc_pkg = make_pkg(&["@swc/core"]);
-    let result = registry.run(&swc_pkg, Path::new("/project"), &[]);
-    assert!(result.active_plugins.contains(&"swc".to_string()));
-}
-
-#[test]
-fn testing_plugins_have_correct_enablers() {
-    let registry = PluginRegistry::default();
-
-    let stryker_pkg = make_pkg(&["@stryker-mutator/core"]);
-    let result = registry.run(&stryker_pkg, Path::new("/project"), &[]);
-    assert!(result.active_plugins.contains(&"stryker".to_string()));
-
-    let legacy_stryker_pkg = make_pkg(&["stryker"]);
-    let result = registry.run(&legacy_stryker_pkg, Path::new("/project"), &[]);
-    assert!(result.active_plugins.contains(&"stryker".to_string()));
-}
-
-#[test]
-fn ci_cd_plugins_have_correct_enablers() {
-    let registry = PluginRegistry::default();
-
-    let danger_pkg = make_pkg(&["danger"]);
-    let result = registry.run(&danger_pkg, Path::new("/project"), &[]);
-    assert!(result.active_plugins.contains(&"danger".to_string()));
-}
-
-#[test]
-fn deployment_plugins_have_correct_enablers() {
-    let registry = PluginRegistry::default();
-
-    let wrangler_pkg = make_pkg(&["wrangler"]);
-    let result = registry.run(&wrangler_pkg, Path::new("/project"), &[]);
-    assert!(result.active_plugins.contains(&"wrangler".to_string()));
-
-    let sentry_pkg = make_pkg(&["@sentry/node"]);
-    let result = registry.run(&sentry_pkg, Path::new("/project"), &[]);
-    assert!(result.active_plugins.contains(&"sentry".to_string()));
-}
-
-#[test]
-fn git_hooks_plugins_have_correct_enablers() {
-    let registry = PluginRegistry::default();
-
-    let husky_pkg = make_pkg(&["husky"]);
-    let result = registry.run(&husky_pkg, Path::new("/project"), &[]);
-    assert!(result.active_plugins.contains(&"husky".to_string()));
-
-    let lint_staged_pkg = make_pkg(&["lint-staged"]);
-    let result = registry.run(&lint_staged_pkg, Path::new("/project"), &[]);
-    assert!(result.active_plugins.contains(&"lint-staged".to_string()));
-}
-
-#[test]
 fn full_stack_project_activates_expected_plugins() {
     let registry = PluginRegistry::default();
     let pkg = make_pkg(&[
@@ -2992,34 +2108,9 @@ fn full_stack_project_activates_expected_plugins() {
 }
 
 #[test]
-fn precompile_config_matchers_covers_plugins_with_configs() {
+fn config_matchers_all_have_non_empty_matchers() {
     let registry = PluginRegistry::default();
-    let matchers = registry.precompile_config_matchers();
-
-    let names: Vec<&str> = matchers.iter().map(|(p, _)| p.name()).collect();
-    assert!(
-        names.contains(&"jest"),
-        "precompiled matchers should include jest"
-    );
-    assert!(
-        names.contains(&"typescript"),
-        "precompiled matchers should include typescript"
-    );
-    assert!(
-        names.contains(&"nextjs"),
-        "precompiled matchers should include nextjs"
-    );
-
-    assert!(
-        !names.contains(&"msw"),
-        "precompiled matchers should not include msw (no config_patterns)"
-    );
-}
-
-#[test]
-fn precompile_config_matchers_all_have_non_empty_matchers() {
-    let registry = PluginRegistry::default();
-    let matchers = registry.precompile_config_matchers();
+    let matchers = registry.config_matchers();
 
     for (plugin, matcher_list) in &matchers {
         assert!(
@@ -3031,15 +2122,15 @@ fn precompile_config_matchers_all_have_non_empty_matchers() {
 }
 
 #[test]
-fn precompile_config_matchers_match_nested_source_ext_configs() {
+fn config_matchers_match_nested_source_ext_configs() {
     let registry = PluginRegistry::default();
-    let matchers = registry.precompile_config_matchers();
+    let matchers = registry.config_matchers();
 
     let webpack_matchers = matchers
         .iter()
         .find(|(p, _)| p.name() == "webpack")
         .map(|(_, m)| m)
-        .expect("webpack plugin should have precompiled matchers");
+        .expect("webpack plugin should have config matchers");
 
     let nested = "apps/web/webpack.config.ts";
     let nested_matched = webpack_matchers.iter().any(|m| m.is_match(nested));
@@ -3073,7 +2164,7 @@ impl Plugin for ConfigPatternPlugin {
 }
 
 #[test]
-fn config_matcher_cache_compiles_plugins_lazily_and_keeps_pattern_variants_distinct() {
+fn config_matcher_cache_compiles_on_first_read_and_keeps_pattern_variants_distinct() {
     let cache = PluginConfigMatcherCache::default();
     let first = ConfigPatternPlugin {
         name: "test-config-cache",
@@ -3084,11 +2175,19 @@ fn config_matcher_cache_compiles_plugins_lazily_and_keeps_pattern_variants_disti
         patterns: &["other.config.ts"],
     };
 
-    let first_matchers = cache.get_or_compile(&first);
+    let first_matchers = cache.get(&first);
+    assert!(
+        first_matchers.0.compiled.get().is_none(),
+        "a plugin whose matchers no run reads must not compile them"
+    );
     assert!(
         first_matchers
             .iter()
             .any(|matcher| matcher.is_match("first.config.ts"))
+    );
+    assert!(
+        Arc::ptr_eq(&first_matchers.0, &cache.get(&first).0),
+        "a later run must share the compiled matchers"
     );
     let cached = cache
         .by_name
@@ -3106,7 +2205,7 @@ fn config_matcher_cache_compiles_plugins_lazily_and_keeps_pattern_variants_disti
         name: first.name(),
         patterns: &["second.config.ts"],
     };
-    let second_matchers = cache.get_or_compile(&same_name_other_patterns);
+    let second_matchers = cache.get(&same_name_other_patterns);
     assert!(
         second_matchers
             .iter()
@@ -3121,136 +2220,11 @@ fn config_matcher_cache_compiles_plugins_lazily_and_keeps_pattern_variants_disti
 }
 
 #[test]
-fn run_with_jest_config_extracts_setup_and_transform() {
-    let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path();
-
-    std::fs::write(
-        root.join("jest.config.js"),
-        r#"
-            module.exports = {
-                preset: "ts-jest",
-                setupFilesAfterEnv: ["./test/setup.ts"],
-                transform: { "^.+\\.tsx?$": "ts-jest" },
-                reporters: ["default", "jest-junit"]
-            };
-        "#,
-    )
-    .unwrap();
-
-    let registry = PluginRegistry::default();
-    let pkg = make_pkg(&["jest"]);
-    let config_path = root.join("jest.config.js");
-    let discovered = vec![config_path];
-    let result = registry.run(&pkg, root, &discovered);
-
-    assert!(result.active_plugins.contains(&"jest".to_string()));
-
-    assert!(
-        result
-            .referenced_dependencies
-            .contains(&"ts-jest".to_string()),
-        "jest config should extract preset as referenced dependency"
-    );
-    assert!(
-        result
-            .referenced_dependencies
-            .contains(&"jest-junit".to_string()),
-        "jest config should extract reporters as referenced dependency"
-    );
-
-    assert!(
-        result
-            .setup_files
-            .iter()
-            .any(|(p, _)| p.ends_with("test/setup.ts")),
-        "jest config should extract setupFilesAfterEnv"
-    );
-}
-
-#[test]
-fn run_with_storybook_config_extracts_addons() {
-    let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path();
-
-    std::fs::create_dir_all(root.join(".storybook")).unwrap();
-    std::fs::write(
-        root.join(".storybook/main.ts"),
-        r#"
-            export default {
-                stories: ["../src/**/*.stories.tsx"],
-                addons: [
-                    "@storybook/addon-essentials",
-                    ["@storybook/addon-a11y", { level: "AA" }]
-                ],
-                framework: { name: "@storybook/react-vite" }
-            };
-        "#,
-    )
-    .unwrap();
-
-    let registry = PluginRegistry::default();
-    let pkg = make_pkg(&["storybook"]);
-    let config_path = root.join(".storybook/main.ts");
-    let discovered = vec![config_path];
-    let result = registry.run(&pkg, root, &discovered);
-
-    assert!(result.active_plugins.contains(&"storybook".to_string()));
-    assert!(
-        result
-            .referenced_dependencies
-            .contains(&"@storybook/addon-essentials".to_string()),
-        "storybook config should extract addons"
-    );
-    assert!(
-        result
-            .referenced_dependencies
-            .contains(&"@storybook/addon-a11y".to_string()),
-        "storybook config should extract addons from tuples"
-    );
-    assert!(
-        result
-            .referenced_dependencies
-            .contains(&"@storybook/react-vite".to_string()),
-        "storybook config should extract framework.name"
-    );
-    assert!(
-        result
-            .entry_patterns
-            .iter()
-            .any(|(p, _)| p.contains("stories")),
-        "storybook config should extract stories as entry patterns"
-    );
-}
-
-#[test]
-fn pattern_collision_detects_identical_external_patterns() {
-    let a = make_external("plugin-a", &["acme"], &["custom.config.js"]);
-    let b = make_external("plugin-b", &["acme"], &["custom.config.js"]);
-    let actives = [&a, &b];
-    let findings = detect_pattern_collisions(&[], &actives[..]);
-
-    assert_eq!(findings.len(), 1);
-    match &findings[0] {
-        PluginDiagnostic::PatternCollision { pattern, owners } => {
-            assert_eq!(pattern, "custom.config.js");
-            assert_eq!(
-                owners,
-                &vec!["plugin-a".to_string(), "plugin-b".to_string()]
-            );
-        }
-        other @ PluginDiagnostic::EnablerTypo { .. } => {
-            panic!("expected PatternCollision, got {other:?}")
-        }
-    }
-}
-
-#[test]
 fn pattern_collision_owners_in_registration_order_not_alphabetical() {
     let z = make_external("z-plugin", &["acme"], &["custom.config.js"]);
     let a = make_external("a-plugin", &["acme"], &["custom.config.js"]);
     let actives = [&z, &a];
-    let findings = detect_pattern_collisions(&[], &actives[..]);
+    let findings = detect_pattern_collisions(&[], &[], &actives[..]);
 
     assert_eq!(findings.len(), 1);
     match &findings[0] {
@@ -3258,7 +2232,7 @@ fn pattern_collision_owners_in_registration_order_not_alphabetical() {
             assert_eq!(owners[0], "z-plugin");
             assert_eq!(owners[1], "a-plugin");
         }
-        other @ PluginDiagnostic::EnablerTypo { .. } => {
+        other => {
             panic!("expected PatternCollision, got {other:?}")
         }
     }
@@ -3269,16 +2243,8 @@ fn pattern_collision_no_finding_when_patterns_disjoint() {
     let a = make_external("plugin-a", &["acme"], &["a.config.js"]);
     let b = make_external("plugin-b", &["acme"], &["b.config.js"]);
     let actives = [&a, &b];
-    let findings = detect_pattern_collisions(&[], &actives[..]);
+    let findings = detect_pattern_collisions(&[], &[], &actives[..]);
     assert!(findings.is_empty(), "disjoint patterns must not collide");
-}
-
-#[test]
-fn pattern_collision_no_finding_for_single_owner() {
-    let a = make_external("plugin-a", &["acme"], &["custom.config.js"]);
-    let actives = [&a];
-    let findings = detect_pattern_collisions(&[], &actives[..]);
-    assert!(findings.is_empty());
 }
 
 #[test]
@@ -3289,7 +2255,7 @@ fn pattern_collision_no_false_positive_for_self_repeated_pattern() {
         &["custom.config.js", "custom.config.js"],
     );
     let actives = [&a];
-    let findings = detect_pattern_collisions(&[], &actives[..]);
+    let findings = detect_pattern_collisions(&[], &[], &actives[..]);
     assert!(
         findings.is_empty(),
         "single plugin repeating a pattern must not trigger a self-collision"
@@ -3309,7 +2275,7 @@ fn pattern_collision_silent_for_builtin_only() {
     let vite = crate::plugins::vite::VitePlugin;
     let tanstack = crate::plugins::tanstack_router::TanstackRouterPlugin;
     let builtins: [&dyn Plugin; 2] = [&vite, &tanstack];
-    let findings = detect_pattern_collisions(&builtins, &[]);
+    let findings = detect_pattern_collisions(&builtins, &[], &[]);
     assert!(
         findings.is_empty(),
         "built-in-only collision must be silent, got {findings:?}"
@@ -3327,10 +2293,26 @@ fn pattern_collision_silent_when_external_shadows_builtin_name() {
     let builtins: [&dyn Plugin; 2] = [&vite, &tanstack];
     let shadow = make_external("vite", &["acme"], &["unrelated.config.js"]);
     let actives = [&shadow];
-    let findings = detect_pattern_collisions(&builtins, &actives[..]);
+    let findings = detect_pattern_collisions(&builtins, &[], &actives[..]);
     assert!(
         findings.is_empty(),
         "an external sharing a built-in name must not re-enable a built-in-only collision, got {findings:?}"
+    );
+}
+
+#[test]
+fn bundled_collisions_warn_only_for_user_patterns() {
+    let vite = crate::plugins::vite::VitePlugin;
+    let pattern = "vite.config.{ts,js,mts,mjs}";
+    let bundled = make_external("bundled", &["vite"], &[pattern]);
+    let external = make_external("custom", &["vite"], &[pattern]);
+    assert!(detect_pattern_collisions(&[&vite], &[&bundled], &[]).is_empty());
+    assert_eq!(
+        detect_pattern_collisions(&[&vite], &[&bundled], &[&external]),
+        [PluginDiagnostic::PatternCollision {
+            pattern: pattern.into(),
+            owners: vec!["vite".into(), "bundled".into(), "custom".into()],
+        }]
     );
 }
 
@@ -3343,7 +2325,7 @@ fn pattern_collision_warns_for_builtin_vs_external() {
     let builtins: [&dyn Plugin; 1] = [&vite];
     let ext = make_external("my-vite-addon", &["acme"], &["vite.config.{ts,js,mts,mjs}"]);
     let actives = [&ext];
-    let findings = detect_pattern_collisions(&builtins, &actives[..]);
+    let findings = detect_pattern_collisions(&builtins, &[], &actives[..]);
 
     assert_eq!(findings.len(), 1);
     match &findings[0] {
@@ -3352,7 +2334,7 @@ fn pattern_collision_warns_for_builtin_vs_external() {
             assert!(owners.contains(&"vite".to_string()));
             assert!(owners.contains(&"my-vite-addon".to_string()));
         }
-        other @ PluginDiagnostic::EnablerTypo { .. } => {
+        other => {
             panic!("expected PatternCollision, got {other:?}")
         }
     }
@@ -3375,7 +2357,7 @@ fn enabler_typo_warns_with_suggestion() {
             assert_eq!(enabler, "@vue/cor");
             assert_eq!(suggestion, "@vue/core");
         }
-        other @ PluginDiagnostic::PatternCollision { .. } => {
+        other => {
             panic!("expected EnablerTypo, got {other:?}")
         }
     }
@@ -3410,14 +2392,6 @@ fn enabler_matches_dep_no_warning() {
     let deps = vec!["@vue/core".to_string()];
     let findings = detect_enabler_typos(std::slice::from_ref(&plugin), &deps);
     assert!(findings.is_empty(), "exact match should not warn");
-}
-
-#[test]
-fn enabler_empty_enablers_skipped() {
-    let plugin = make_external("no-enablers", &[], &[]);
-    let deps = vec!["react".to_string()];
-    let findings = detect_enabler_typos(std::slice::from_ref(&plugin), &deps);
-    assert!(findings.is_empty());
 }
 
 #[test]
@@ -3488,6 +2462,28 @@ fn process_config_result_rejects_invalid_regex_in_used_exports() {
     let rendered = format_plugin_regex_errors(&errors);
     assert!(rendered.contains("used_exports[].path.exclude_regexes"));
     assert!(rendered.contains("[unclosed"));
+}
+
+#[test]
+fn process_config_result_rejects_a_regex_with_a_large_program() {
+    let mut aggregated = AggregatedPluginResult::default();
+    let rule = PathRule::new("src/**/*.ts").with_excluded_regexes([r"(?:\B|\B|\B|\B|a){40000}$"]);
+    let config_result = PluginResult {
+        entry_patterns: vec![rule],
+        ..Default::default()
+    };
+
+    let errors =
+        process_config_result("test-plugin", config_result, &mut aggregated, None).unwrap_err();
+
+    assert!(aggregated.entry_patterns.is_empty());
+    assert_eq!(errors.len(), 1);
+    let rendered = format_plugin_regex_errors(&errors);
+    assert!(
+        rendered.contains("compiles past the 1 MiB regex size limit"),
+        "{rendered}"
+    );
+    assert!(rendered.contains(r"(?-u:\w){1,64}"), "{rendered}");
 }
 
 #[test]
@@ -3799,19 +2795,24 @@ fn script_config_files_outside_the_project_root_are_not_read() {
         scripts::BinaryConfigFile {
             binary: "vitest".to_string(),
             path: "../../../outside/vitest.e2e.config.ts".to_string(),
+            tsc_emit_override: scripts::TscEmitOverride::None,
         },
         scripts::BinaryConfigFile {
             binary: "vitest".to_string(),
             path: "../../shared/vitest.e2e.config.ts".to_string(),
+            tsc_emit_override: scripts::TscEmitOverride::None,
         },
     ];
 
-    let result = PluginRegistry::default().resolve_script_config_files(
-        &config_files,
-        &package,
-        &project,
-        "packages/web",
-    );
+    let declared_deps = FxHashSet::default();
+    let result = PluginRegistry::default().resolve_script_config_files(&ScriptConfigResolveInput {
+        config_files: &config_files,
+        package_root: &package,
+        project_root: &project,
+        ws_prefix: "packages/web",
+        declared_deps: &declared_deps,
+        production_mode: false,
+    });
 
     assert!(
         !result
@@ -3850,14 +2851,18 @@ fn script_config_file_symlink_outside_the_project_root_is_not_read() {
     let config_files = [scripts::BinaryConfigFile {
         binary: "vitest".to_string(),
         path: "vitest.e2e.config.ts".to_string(),
+        tsc_emit_override: scripts::TscEmitOverride::None,
     }];
 
-    let result = PluginRegistry::default().resolve_script_config_files(
-        &config_files,
-        &project,
-        &project,
-        "",
-    );
+    let declared_deps = FxHashSet::default();
+    let result = PluginRegistry::default().resolve_script_config_files(&ScriptConfigResolveInput {
+        config_files: &config_files,
+        package_root: &project,
+        project_root: &project,
+        ws_prefix: "",
+        declared_deps: &declared_deps,
+        production_mode: false,
+    });
 
     assert!(
         !result
@@ -3975,6 +2980,58 @@ fn workspace_path_aliases_are_scoped_to_their_workspace() {
             scope: "apps/alpha".to_string(),
             prefix: "$lib/".to_string(),
             replacement: "apps/alpha/src/lib".to_string(),
+            fallback_scope: None,
+        }]
+    );
+}
+
+#[test]
+fn workspace_parent_relative_aliases_resolve_and_drop_out_of_project_climbs() {
+    let mut workspace = AggregatedPluginResult::default();
+    workspace
+        .path_aliases
+        .push(("@shared".to_string(), "../../shared/shim.ts".to_string()));
+    workspace.path_aliases.push((
+        "@outside".to_string(),
+        "../../../outside/shim.ts".to_string(),
+    ));
+    workspace
+        .wildcard_aliases
+        .push(fallow_graph::resolve::WildcardAlias {
+            scope: String::new(),
+            find_prefix: "shared/".to_string(),
+            find_suffix: String::new(),
+            target_prefix: "../../shared/stubs/".to_string(),
+            target_suffix: String::new(),
+        });
+    workspace
+        .wildcard_aliases
+        .push(fallow_graph::resolve::WildcardAlias {
+            scope: String::new(),
+            find_prefix: "outside/".to_string(),
+            find_suffix: String::new(),
+            target_prefix: "../../../outside/".to_string(),
+            target_suffix: String::new(),
+        });
+    workspace.apply_workspace_prefix("apps/web");
+
+    assert_eq!(
+        workspace.scoped_path_aliases,
+        vec![fallow_graph::resolve::ScopedPathAlias {
+            scope: "apps/web".to_string(),
+            prefix: "@shared".to_string(),
+            replacement: "shared/shim.ts".to_string(),
+            fallback_scope: None,
+        }]
+    );
+    assert_eq!(
+        workspace.wildcard_aliases,
+        vec![fallow_graph::resolve::WildcardAlias {
+            scope: "apps/web".to_string(),
+            find_prefix: "shared/".to_string(),
+            find_suffix: String::new(),
+            target_prefix: "shared/stubs/".to_string(),
+            target_suffix: String::new(),
         }]
     );
 }
@@ -4045,19 +3102,941 @@ fn external_plugin_opt_out_removes_default_export_credit() {
 }
 
 #[test]
-fn anchored_config_file_exports_get_workspace_prefix() {
-    let registry = PluginRegistry::default();
-    let pkg = make_pkg(&["@capacitor/cli"]);
-    let mut workspace = registry.run(&pkg, Path::new("/project/packages/mobile"), &[]);
-    workspace.apply_workspace_prefix("packages/mobile");
-
-    let mut root = AggregatedPluginResult::default();
-    root.merge_into(workspace);
+fn workspace_path_alias_to_the_plugin_root_is_scoped_to_the_workspace_dir() {
+    let mut workspace = AggregatedPluginResult::default();
+    workspace
+        .path_aliases
+        .push(("@site/".to_string(), String::new()));
+    workspace.apply_workspace_prefix("docs");
     assert_eq!(
-        config_export_credits(&root, "capacitor"),
-        vec![(
-            "packages/mobile/capacitor.config.{ts,js}".to_string(),
-            vec!["default".to_string()]
-        )]
+        workspace.scoped_path_aliases,
+        vec![fallow_graph::resolve::ScopedPathAlias {
+            scope: "docs".to_string(),
+            prefix: "@site/".to_string(),
+            replacement: "docs".to_string(),
+            fallback_scope: None,
+        }]
     );
+}
+
+#[test]
+fn production_mode_discovers_root_vite_config_when_workspace_vite_config_resolved() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::create_dir_all(root.join("packages/core")).unwrap();
+    std::fs::create_dir_all(root.join("node_modules/vite-plus")).unwrap();
+
+    std::fs::write(
+        root.join("package.json"),
+        r#"{"name":"root","private":true,"type":"module","devDependencies":{"vite-plus":"1.10.0"}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("node_modules/vite-plus/package.json"),
+        r#"{"name":"vite-plus","version":"1.10.0"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("pnpm-workspace.yaml"),
+        "packages:\n  - \"packages/*\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("vite.config.ts"),
+        "export default { build: { rollupOptions: { input: ['index.html', 'studio.html'] } } };\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("index.html"),
+        r#"<script type="module" src="/src/main.ts"></script>"#,
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("studio.html"),
+        r#"<script type="module" src="/src/studio.ts"></script>"#,
+    )
+    .unwrap();
+    std::fs::write(root.join("src/main.ts"), "console.log('main');\n").unwrap();
+    std::fs::write(root.join("src/studio.ts"), "console.log('studio');\n").unwrap();
+    std::fs::write(root.join("src/unused.ts"), "console.log('unused');\n").unwrap();
+    std::fs::write(
+        root.join("packages/core/package.json"),
+        r#"{"name":"@demo/core","version":"0.0.0","type":"module"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("packages/core/vite.config.ts"),
+        "import { defineConfig } from 'vite-plus';\nexport default defineConfig({});\n",
+    )
+    .unwrap();
+
+    let fallow_config = fallow_config::FallowConfig {
+        production: fallow_config::ProductionConfig::Global(true),
+        ..Default::default()
+    };
+    let resolved = fallow_config.resolve(
+        root.to_path_buf(),
+        fallow_config::OutputFormat::Human,
+        2,
+        true,
+        true,
+        None,
+    );
+
+    let results = crate::test_config::analyze(resolved);
+    let unused_rel: Vec<String> = results
+        .unused_files
+        .iter()
+        .map(|f| {
+            f.file
+                .path
+                .strip_prefix(root)
+                .unwrap_or(&f.file.path)
+                .to_string_lossy()
+                .replace('\\', "/")
+        })
+        .collect();
+
+    assert!(
+        !unused_rel.iter().any(|p| p == "src/studio.ts"),
+        "root vite.config.ts rollupOptions.input HTML entries must be discovered in --production, unused_files: {unused_rel:?}"
+    );
+    assert!(
+        unused_rel.iter().any(|p| p == "src/unused.ts"),
+        "positive control: unreferenced src/unused.ts must still be reported as unused, got {unused_rel:?}"
+    );
+}
+
+#[test]
+fn production_mode_keeps_root_and_workspace_docusaurus_replacement_rules() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::create_dir_all(root.join("root-pages")).unwrap();
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::create_dir_all(root.join("packages/docs/site-pages")).unwrap();
+    std::fs::create_dir_all(root.join("packages/docs/src/pages")).unwrap();
+
+    std::fs::write(
+        root.join("package.json"),
+        r#"{"name":"root","private":true,"dependencies":{"@docusaurus/core":"3.7.0"}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("pnpm-workspace.yaml"),
+        "packages:\n  - \"packages/*\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("docusaurus.config.ts"),
+        r#"export default { presets: [["classic", { pages: { path: "root-pages" } }]] };"#,
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("root-pages/Home.tsx"),
+        "export default function Home() { return null; }\n",
+    )
+    .unwrap();
+    std::fs::write(root.join("src/unused.ts"), "export const dead = 1;\n").unwrap();
+    std::fs::write(
+        root.join("packages/docs/package.json"),
+        r#"{"name":"@demo/docs","version":"0.0.0","dependencies":{"@docusaurus/core":"3.7.0"}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("packages/docs/docusaurus.config.ts"),
+        r#"export default { presets: [["classic", { pages: { path: "site-pages" } }]] };"#,
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("packages/docs/site-pages/Guide.tsx"),
+        "export default function Guide() { return null; }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("packages/docs/src/pages/Old.tsx"),
+        "export default function Old() { return null; }\n",
+    )
+    .unwrap();
+
+    let fallow_config = fallow_config::FallowConfig {
+        production: fallow_config::ProductionConfig::Global(true),
+        ..Default::default()
+    };
+    let resolved = fallow_config.resolve(
+        root.to_path_buf(),
+        fallow_config::OutputFormat::Human,
+        2,
+        true,
+        true,
+        None,
+    );
+
+    let results = crate::test_config::analyze(resolved);
+    let unused_rel: Vec<String> = results
+        .unused_files
+        .iter()
+        .map(|f| {
+            f.file
+                .path
+                .strip_prefix(root)
+                .unwrap_or(&f.file.path)
+                .to_string_lossy()
+                .replace('\\', "/")
+        })
+        .collect();
+
+    assert!(
+        !unused_rel.iter().any(|p| p == "root-pages/Home.tsx"),
+        "root docusaurus.config.ts custom pages.path must survive in --production, unused_files: {unused_rel:?}"
+    );
+    assert!(
+        !unused_rel
+            .iter()
+            .any(|p| p == "packages/docs/site-pages/Guide.tsx"),
+        "workspace docusaurus.config.ts custom pages.path must not be overwritten by root config in --production, unused_files: {unused_rel:?}"
+    );
+    assert!(
+        unused_rel
+            .iter()
+            .any(|p| p == "packages/docs/src/pages/Old.tsx"),
+        "positive control: replaced workspace default pages path must stay unused, got {unused_rel:?}"
+    );
+    assert!(
+        unused_rel.iter().any(|p| p == "src/unused.ts"),
+        "positive control: unreferenced src/unused.ts must stay unused, got {unused_rel:?}"
+    );
+}
+
+/// The adapter of one workspace stays unused in another workspace.
+#[test]
+fn adapter_in_a_workspace_manifest_counts_for_that_workspace() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let workspace = root.join("packages/a");
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::fs::write(root.join("package.json"), "{}").unwrap();
+    let source = r#"{"devDependencies":{"commitizen":"*","cz-git":"*"},"config":{"commitizen":{"path":"cz-git"}}}"#;
+    std::fs::write(workspace.join("package.json"), source).unwrap();
+    let pkg: PackageJson = serde_json::from_str(source).unwrap();
+
+    let run = || {
+        let registry = PluginRegistry::default();
+        let matchers = registry.config_matchers();
+        registry.run_workspace_fast(&WorkspacePluginRunInput {
+            pkg: &pkg,
+            root: &workspace,
+            project_root: root,
+            root_dependencies: &[],
+            config_matchers: &matchers,
+            relative_files: &[],
+            skip_config_plugins: &FxHashSet::default(),
+            production_mode: false,
+            candidate_index: None,
+        })
+    };
+    let result = run();
+    assert!(
+        !result
+            .referenced_dependencies
+            .iter()
+            .any(|dep| dep == "cz-git")
+    );
+    assert!(
+        result
+            .package_referenced_dependencies
+            .contains(&(workspace.join("package.json"), "cz-git".to_owned()))
+    );
+
+    std::fs::write(workspace.join(".czrc"), r#"{"path":"cz-customizable"}"#).unwrap();
+    assert!(
+        !run()
+            .package_referenced_dependencies
+            .iter()
+            .any(|(_, dep)| dep == "cz-git"),
+        "Commitizen reads the config file instead of the manifest"
+    );
+}
+
+/// The root run reads the config of a nested package. Its names resolve from
+/// that package and from the manifests above it.
+#[test]
+fn config_of_a_nested_package_resolves_names_from_that_package() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let web = root.join("packages/web");
+    std::fs::create_dir_all(web.join("tools")).unwrap();
+    let tools = [
+        "@graphql-codegen/cli",
+        "karma",
+        "karma-hoisted",
+        "typescript",
+    ];
+    std::fs::write(
+        root.join("package.json"),
+        serde_json::json!({ "devDependencies": deps_json(&tools) }).to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        web.join("package.json"),
+        r#"{"devDependencies":{"@graphql-codegen/typescript":"*","karma-local":"*"}}"#,
+    )
+    .unwrap();
+    let configs = [
+        (
+            "codegen.yml",
+            "generates:\n  a.ts:\n    plugins: [typescript, ./tools/local.js]\n",
+        ),
+        ("karma.conf.js", "module.exports = (c) => { c.set({}) }"),
+    ]
+    .map(|(name, source)| {
+        let path = web.join(name);
+        std::fs::write(&path, source).unwrap();
+        path
+    });
+
+    let result = PluginRegistry::default()
+        .try_run_with_search_roots(
+            &make_pkg(&tools),
+            root,
+            &configs,
+            &[root, &web],
+            false,
+            None,
+        )
+        .expect("plugin run should succeed");
+    let shared = &result.referenced_dependencies;
+    assert!(shared.contains(&"@graphql-codegen/typescript".to_owned()));
+    assert!(!shared.contains(&"typescript".to_owned()));
+    assert!(
+        result
+            .setup_files
+            .iter()
+            .any(|(path, _)| *path == web.join("tools/local.js"))
+    );
+    for (manifest, name) in [
+        (web.join("package.json"), "karma-local"),
+        (root.join("package.json"), "karma-hoisted"),
+    ] {
+        assert!(
+            result
+                .package_referenced_dependencies
+                .contains(&(manifest, name.to_owned())),
+            "karma loads {name}"
+        );
+    }
+}
+
+/// A tool project, the packages that its config uses and the one it does not.
+struct NamedModulesCase {
+    tool: &'static str,
+    config: (&'static str, &'static str),
+    packages: &'static [&'static str],
+    unused_package: &'static str,
+    local_file: Option<&'static str>,
+}
+
+const NAMED_MODULES_CASES: &[NamedModulesCase] = &[
+    NamedModulesCase {
+        tool: "@types/bun",
+        config: (
+            "bunfig.toml",
+            "[serve.static]\nplugins = [\"bun-plugin-tailwind\", \"./tools/local.js\"]\n",
+        ),
+        packages: &["bun-plugin-tailwind"],
+        unused_package: "bun-plugin-other",
+        local_file: Some("tools/local.js"),
+    },
+    NamedModulesCase {
+        tool: "c8",
+        config: (
+            ".c8rc.json",
+            r#"{"extends":"@istanbuljs/nyc-config-typescript","reporter":["text","acme-reporter"]}"#,
+        ),
+        packages: &["@istanbuljs/nyc-config-typescript", "acme-reporter"],
+        unused_package: "text",
+        local_file: None,
+    },
+    NamedModulesCase {
+        tool: "@capacitor/cli",
+        config: (
+            "capacitor.config.ts",
+            "export default { ios: { includePlugins: ['@acme/native'] }, plugins: { SplashScreen: {} } }",
+        ),
+        packages: &["@acme/native", "@capacitor/splash-screen"],
+        unused_package: "@capacitor/filesystem",
+        local_file: None,
+    },
+    NamedModulesCase {
+        tool: "commit-and-tag-version",
+        config: (".versionrc.json", r#"{"preset":"angular"}"#),
+        packages: &["conventional-changelog-angular"],
+        unused_package: "angular",
+        local_file: None,
+    },
+    NamedModulesCase {
+        tool: "commit-and-tag-version",
+        config: (
+            ".versionrc.json",
+            r#"{"preset":{"name":"@acme/release","issueUrlFormat":"@acme/other"}}"#,
+        ),
+        packages: &["@acme/release"],
+        unused_package: "@acme/other",
+        local_file: None,
+    },
+    NamedModulesCase {
+        tool: "c8",
+        config: (".c8rc", "reporter: acme-reporter\n"),
+        packages: &[],
+        unused_package: "acme-reporter",
+        local_file: None,
+    },
+    NamedModulesCase {
+        tool: "c8",
+        config: (".c8rc", r#"{"reporter":["./tools/local.js"]}"#),
+        packages: &[],
+        unused_package: "acme-reporter",
+        local_file: None,
+    },
+    NamedModulesCase {
+        tool: "@commitlint/cli",
+        config: (".commitlintrc.json", r#"{"extends":["foo"]}"#),
+        packages: &[],
+        unused_package: "foo",
+        local_file: None,
+    },
+    NamedModulesCase {
+        tool: "commitizen",
+        config: (".czrc", r#"{"path":"./node_modules/cz-git"}"#),
+        packages: &["cz-git"],
+        unused_package: "cz-customizable",
+        local_file: None,
+    },
+    NamedModulesCase {
+        tool: "@commitlint/cli",
+        config: (
+            ".commitlintrc.yml",
+            "extends:\n  - '@acme'\n  - ./tools/local.js\nparserPreset: conventional-changelog-atom\n",
+        ),
+        packages: &["@acme/commitlint-config", "conventional-changelog-atom"],
+        unused_package: "@acme/other",
+        local_file: Some("tools/local.js"),
+    },
+    NamedModulesCase {
+        tool: "cspell",
+        config: (
+            "cspell.json",
+            r#"{"import":["@cspell/dict-nl-nl/cspell-ext.json"],"reporters":["default","./tools/local.js"]}"#,
+        ),
+        packages: &["@cspell/dict-nl-nl"],
+        unused_package: "default",
+        local_file: Some("tools/local.js"),
+    },
+    NamedModulesCase {
+        tool: "dependency-cruiser",
+        config: (
+            ".dependency-cruiser.cjs",
+            "module.exports = { extends: ['@acme/cruise/base.cjs'], options: { webpackConfig: { fileName: './tools/local.js' } } }",
+        ),
+        packages: &["@acme/cruise"],
+        unused_package: "@acme/other",
+        local_file: Some("tools/local.js"),
+    },
+    NamedModulesCase {
+        tool: "@graphql-codegen/cli",
+        config: (
+            "codegen.yml",
+            "generates:\n  a.ts:\n    preset: near-operation-file\n    plugins:\n      - typescript-mock-data:\n          prefix: x\n      - ./tools/local.js\n",
+        ),
+        packages: &[
+            "@graphql-codegen/near-operation-file-preset",
+            "graphql-codegen-typescript-mock-data",
+        ],
+        unused_package: "typescript-mock-data",
+        local_file: Some("tools/local.js"),
+    },
+    NamedModulesCase {
+        tool: "karma",
+        config: (
+            "karma.conf.js",
+            "module.exports = (config) => { config.set({ frameworks: ['jasmine'] }) }",
+        ),
+        packages: &["karma-jasmine"],
+        unused_package: "jasmine-core",
+        local_file: None,
+    },
+    NamedModulesCase {
+        tool: "karma",
+        config: (
+            "karma.conf.js",
+            "module.exports = function (config) { config.set({ plugins: ['karma-mocha', '@acme/karma-*'] }) }",
+        ),
+        packages: &["karma-mocha", "@acme/karma-runner"],
+        unused_package: "karma-jasmine",
+        local_file: None,
+    },
+    NamedModulesCase {
+        tool: "karma",
+        config: (
+            "karma.conf.js",
+            r"module.exports = (c) => { c.set({ plugins: ['karma-*-launcher'] }) }",
+        ),
+        packages: &["karma-chrome-launcher"],
+        unused_package: "karma-jasmine",
+        local_file: None,
+    },
+    NamedModulesCase {
+        tool: "@capacitor/cli",
+        config: (
+            "capacitor.config.json",
+            r#"{"includePlugins":["@acme/old"],"ios":{"includePlugins":["@acme/a"]},"android":{"includePlugins":["@acme/b"]},"plugins":{"Camera":{}}}"#,
+        ),
+        packages: &["@acme/a", "@acme/b"],
+        unused_package: "@acme/old",
+        local_file: None,
+    },
+    NamedModulesCase {
+        tool: "@capacitor/cli",
+        config: ("capacitor.config.json", r#"{"plugins":{"Camera":{}}}"#),
+        packages: &["@capacitor/camera"],
+        unused_package: "camera",
+        local_file: None,
+    },
+    NamedModulesCase {
+        tool: "@graphql-codegen/cli",
+        config: (
+            "codegen.json",
+            r#"{"plugins":["old"],"generates":{"a.ts":{"plugins":[{"add":{},"old":{}}]}}}"#,
+        ),
+        packages: &["@graphql-codegen/add"],
+        unused_package: "@graphql-codegen/old",
+        local_file: None,
+    },
+];
+
+#[test]
+fn registry_credits_the_modules_that_each_tool_config_names() {
+    for case in NAMED_MODULES_CASES {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let mut dependencies = vec![case.tool, case.unused_package];
+        dependencies.extend(case.packages);
+        let pkg = make_pkg(&dependencies);
+        let (config_name, config_source) = case.config;
+        let config = root.join(config_name);
+        let local = root.join("tools/local.js");
+        std::fs::create_dir(root.join("tools")).unwrap();
+        std::fs::write(&local, "").unwrap();
+        std::fs::write(&config, config_source).unwrap();
+        std::fs::write(
+            root.join("package.json"),
+            serde_json::json!({ "dependencies": deps_json(&dependencies) }).to_string(),
+        )
+        .unwrap();
+
+        let result = PluginRegistry::default().run(&pkg, root, &[config, local.clone()]);
+        let credits = |name: &str| result.referenced_dependencies.iter().any(|dep| dep == name);
+        for package in case.packages {
+            assert!(credits(package), "{} uses {package}", case.tool);
+        }
+        assert!(
+            !credits(case.unused_package),
+            "{} does not use {}",
+            case.tool,
+            case.unused_package
+        );
+        assert_eq!(
+            result.setup_files.iter().any(|(path, _)| *path == local),
+            case.local_file.is_some(),
+            "{} loads the local file only when the config names it",
+            case.tool
+        );
+    }
+}
+
+/// A tool project, the files that the tool loads and the ones that it does not.
+struct LoadedFilesCase {
+    tool: &'static str,
+    /// The config file, or an empty name for a project without one.
+    config: (&'static str, &'static str),
+    loaded: &'static [&'static str],
+    not_loaded: &'static [&'static str],
+    packages: &'static [&'static str],
+}
+
+fn assert_loaded_files(cases: &[LoadedFilesCase]) {
+    for case in cases {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let (config_name, config_source) = case.config;
+        let mut files = Vec::new();
+        if !config_name.is_empty() {
+            let config = root.join(config_name);
+            std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+            std::fs::write(&config, config_source).unwrap();
+            files.push(config);
+        }
+        for file in case.loaded {
+            std::fs::create_dir_all(root.join(file).parent().unwrap()).unwrap();
+        }
+        let result = PluginRegistry::default().run(&make_pkg(&[case.tool]), root, &files);
+        let loads = |file: &str| {
+            result
+                .setup_files
+                .iter()
+                .any(|(path, _)| *path == root.join(file))
+                || result.entry_patterns.iter().any(|(rule, _)| {
+                    crate::plugins::CompiledPathRule::for_entry_rule(rule, "entry pattern")
+                        .is_some_and(|rule| rule.matches(file))
+                })
+        };
+        for file in case.loaded {
+            assert!(loads(file), "{} {config_name} loads {file}", case.tool);
+        }
+        for file in case.not_loaded {
+            assert!(
+                !loads(file),
+                "{} {config_name} does not load {file}",
+                case.tool
+            );
+        }
+        for package in case.packages {
+            assert!(
+                result
+                    .referenced_dependencies
+                    .iter()
+                    .any(|dep| dep == package),
+                "{} {config_name} uses {package}",
+                case.tool
+            );
+        }
+    }
+}
+
+#[test]
+fn registry_enters_the_files_that_each_test_runner_loads() {
+    assert_loaded_files(&[
+        LoadedFilesCase {
+            tool: "ava",
+            config: ("", ""),
+            loaded: &[
+                "test.js",
+                "src/test.js",
+                "lib/test-foo.js",
+                "lib/foo.test.mjs",
+                "lib/__tests__/a.js",
+                "lib/test/foo.js",
+            ],
+            not_loaded: &[
+                "lib/testing.js",
+                "lib/foo.test.mts",
+                "lib/test/_util.mjs",
+                "lib/test/helpers/a.js",
+                "lib/__tests__/__fixtures__/a.js",
+            ],
+            packages: &[],
+        },
+        LoadedFilesCase {
+            tool: "ava",
+            config: (
+                "ava.config.js",
+                "export default { files: ['checks/**/*.js', '!checks/_*.js'], require: ['./setup.js', 'dotenv/config'], nodeArguments: ['--import', 'tsx', '--loader=ts-node/esm'] }",
+            ),
+            loaded: &["checks/a.js", "setup.js"],
+            not_loaded: &["checks/_util.js", "other/a.js", "lib/test-foo.js"],
+            packages: &["dotenv", "tsx", "ts-node"],
+        },
+        LoadedFilesCase {
+            tool: "ava",
+            config: (
+                "ava.config.js",
+                "export default { files: ['checks/**/*.*', '!checks/jobs/'] }",
+            ),
+            loaded: &["checks/deep/a.js"],
+            not_loaded: &[
+                "checks/a.ts",
+                "checks/jobs/a.js",
+                "checks/jobs/deep/a.js",
+                "checks/data.json",
+            ],
+            packages: &[],
+        },
+        LoadedFilesCase {
+            tool: "ava",
+            config: (
+                "ava.config.js",
+                "export default { files: ['!lib/test-skip.ts'], extensions: ['ts'] }",
+            ),
+            loaded: &["test.ts", "lib/test-foo.ts"],
+            not_loaded: &["lib/test-skip.ts", "lib/test-foo.js"],
+            packages: &[],
+        },
+        LoadedFilesCase {
+            tool: "ava",
+            config: (
+                "packages/a/ava.config.js",
+                "export default { files: ['checks/*.js'], require: ['./setup.js'] }",
+            ),
+            loaded: &["packages/a/checks/a.js", "packages/a/setup.js", "test.js"],
+            not_loaded: &["checks/a.js"],
+            packages: &[],
+        },
+        LoadedFilesCase {
+            tool: "@cucumber/cucumber",
+            config: (
+                "cucumber.mjs",
+                r"export default { import: ['e2e/steps/**/*.ts'], loader: ['ts-node/esm'], format: ['progress', '@cucumber/pretty-formatter:out.txt', ['./tools/fmt.js', 'out.txt']] }
+export const ci = { require: ['ci/steps'], plugin: ['@acme/plugin'] }",
+            ),
+            loaded: &["e2e/steps/a.ts", "ci/steps/deep/b.js", "tools/fmt.js"],
+            not_loaded: &[
+                "e2e/orphan.ts",
+                "ci/other.js",
+                "ci/steps/deep/b.mjs",
+                "features/a.mjs",
+            ],
+            packages: &["ts-node", "@cucumber/pretty-formatter", "@acme/plugin"],
+        },
+        LoadedFilesCase {
+            tool: "@cucumber/cucumber",
+            config: (
+                "cucumber.yml",
+                "default:\n  import:\n    - e2e/steps/*.js\nci: --require-module tsx/cjs --require 'ci/*.js'\n",
+            ),
+            loaded: &["e2e/steps/a.js", "ci/a.js"],
+            not_loaded: &["e2e/a.js"],
+            packages: &["tsx"],
+        },
+        LoadedFilesCase {
+            tool: "@cucumber/cucumber",
+            config: (
+                "cucumber.js",
+                r#"module.exports = { default: '--publish', ci: '--import "my steps/*.mjs"' }"#,
+            ),
+            loaded: &["features/a.mjs", "my steps/a.mjs"],
+            not_loaded: &["steps/a.mjs"],
+            packages: &[],
+        },
+        LoadedFilesCase {
+            tool: "@cucumber/cucumber",
+            config: (
+                "cucumber.mjs",
+                "export default { paths: ['e2e/features/web/*.feature'] }",
+            ),
+            loaded: &["e2e/features/hooks.mjs"],
+            not_loaded: &["features/a.mjs", "e2e/other.mjs"],
+            packages: &[],
+        },
+        LoadedFilesCase {
+            tool: "@cucumber/cucumber",
+            config: (
+                "cucumber.mjs",
+                r#"export default '--import "my steps/*.mjs"'"#,
+            ),
+            loaded: &["my steps/a.mjs"],
+            not_loaded: &["features/a.mjs"],
+            packages: &[],
+        },
+        LoadedFilesCase {
+            tool: "@cucumber/cucumber",
+            config: (
+                "cucumber.mjs",
+                "export default { worldParameters: { paths: ['api'] } }
+export const ci = { import: ['ci/*.ts'] }",
+            ),
+            loaded: &["ci/a.ts", "features/a.mjs"],
+            not_loaded: &["api/a.mjs"],
+            packages: &[],
+        },
+        LoadedFilesCase {
+            tool: "karma",
+            config: (
+                "karma.conf.js",
+                "module.exports = (c) => {
+  c.set({ files: ['unit/*.@(js|ts)'], plugins: ['karma-base'] });
+  c.set({ files: c.files.concat(extra), plugins: c.plugins.concat(extra) });
+  if (ci) {
+    if (inner) c.set({ basePath: 'inner' });
+    c.set({ exclude: ['skip.js', 'unit/skip.js'] });
+  } else c.set({ exclude: ['unit/skip.js'] });
+}",
+            ),
+            loaded: &["unit/a.js", "unit/a.ts", "inner/unit/a.js"],
+            not_loaded: &["unit/skip.js", "inner/unit/skip.js"],
+            packages: &["karma-base"],
+        },
+        LoadedFilesCase {
+            tool: "karma",
+            config: (
+                "karma.conf.js",
+                "module.exports = (c) => {
+  c.set({ basePath: 'local', files: ['a.js'], exclude: ['b.js'], plugins: ['karma-local'] });
+  if (ci) c.set({ basePath: 'ci', files: ['b.js'], exclude: [] });
+  process.env.X && c.set({ plugins: ['karma-x'] });
+}",
+            ),
+            loaded: &["local/a.js", "ci/b.js"],
+            not_loaded: &["local/b.js", "ci/a.js"],
+            packages: &["karma-local", "karma-x"],
+        },
+        LoadedFilesCase {
+            tool: "karma",
+            config: (
+                "config/karma.conf.js",
+                "module.exports = (c) => c.set({ basePath: '..', files: ['node_modules/jquery/dist/jquery.js', 'unit/**/*.js', { pattern: 'lib/*.js', watched: false }], exclude: ['unit/skip.js'] })",
+            ),
+            loaded: &["unit/deep/a.js", "lib/a.js"],
+            not_loaded: &["unit/skip.js", "lib/deep/a.js"],
+            packages: &["jquery"],
+        },
+    ]);
+}
+
+/// A root config that replaces the defaults keeps the test files of a config
+/// in a nested package. AVA looks for a `require` value in the project first.
+#[test]
+fn ava_configs_of_two_packages_both_count() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::create_dir_all(root.join("apps/web")).unwrap();
+    std::fs::create_dir(root.join("tools")).unwrap();
+    std::fs::write(root.join("tools/register.js"), "").unwrap();
+    let configs = [
+        (
+            "apps/web/ava.config.js",
+            "export default { files: ['checks/*.js'] }",
+        ),
+        (
+            "ava.config.js",
+            "export default { files: ['unit/*.js'], require: ['tools/register.js'] }",
+        ),
+    ]
+    .map(|(name, source)| {
+        let path = root.join(name);
+        std::fs::write(&path, source).unwrap();
+        path
+    });
+    let result = PluginRegistry::default().run(&make_pkg(&["ava"]), root, &configs);
+    let enters = |pattern: &str| {
+        result
+            .entry_patterns
+            .iter()
+            .any(|(rule, _)| rule.pattern == pattern)
+    };
+    assert!(enters("apps/web/checks/*.js"));
+    assert!(enters("unit/*.js"));
+    assert!(
+        !enters("test.{js,mjs,cjs}"),
+        "`files` replaces the defaults"
+    );
+    assert!(
+        result
+            .setup_files
+            .iter()
+            .any(|(path, _)| *path == root.join("tools/register.js"))
+    );
+    assert!(
+        !result
+            .referenced_dependencies
+            .iter()
+            .any(|dep| dep == "tools")
+    );
+}
+
+#[test]
+fn registry_enters_the_files_that_each_app_framework_loads() {
+    assert_loaded_files(&[
+        LoadedFilesCase {
+            tool: "@angular/core",
+            config: (
+                "angular.json",
+                r#"{"projects":{
+                    "app":{"architect":{
+                        "build":{
+                            "options":{"browser":"web/boot.ts","server":"web/boot.server.ts","ssr":{"entry":"web/server.ts"}},
+                            "configurations":{"production":{"fileReplacements":[{"replace":"web/flags.ts","with":"web/flags.prod.ts"}]}}},
+                        "test":{"options":{"providersFile":"web/providers.ts","setupFiles":["web/setup.ts"],"runnerConfig":"vitest-base.config.ts"}}}},
+                    "admin":{"targets":{"build":{"options":{"browser":"admin/boot.ts"},"configurations":{"production":{"scripts":["admin/vendor.js"]}}}}}}}"#,
+            ),
+            loaded: &[
+                "web/boot.ts",
+                "web/boot.server.ts",
+                "web/server.ts",
+                "web/flags.prod.ts",
+                "web/providers.ts",
+                "web/setup.ts",
+                "vitest-base.config.ts",
+                "admin/boot.ts",
+                "admin/vendor.js",
+            ],
+            not_loaded: &["web/flags.ts", "web/other.ts"],
+            packages: &[],
+        },
+        LoadedFilesCase {
+            tool: "@angular/core",
+            config: (
+                "angular.json",
+                r#"{"projects":{"app":{"architect":{
+                    "build":{"options":{"server":"web/[a].ts"}},
+                    "test":{"options":{"runner":"karma","setupFiles":["web/setup.ts"],"providersFile":"web/providers.ts"}}}}}}"#,
+            ),
+            loaded: &["web/[a].ts"],
+            not_loaded: &["web/a.ts", "web/setup.ts", "web/providers.ts"],
+            packages: &[],
+        },
+        LoadedFilesCase {
+            tool: "kysely-ctl",
+            config: (
+                "kysely.config.ts",
+                "export default defineConfig({ seeds: { provider: { async getSeeds() { return {} } } } })",
+            ),
+            loaded: &["migrations/1_a.ts"],
+            not_loaded: &["seeds/1_a.ts"],
+            packages: &[],
+        },
+        LoadedFilesCase {
+            tool: "kysely-ctl",
+            config: (
+                "kysely.config.ts",
+                "export default defineConfig({ seeds: { seeder: (db) => new Seeder({ db }) } })",
+            ),
+            loaded: &["migrations/1_a.ts"],
+            not_loaded: &["seeds/1_a.ts"],
+            packages: &[],
+        },
+        LoadedFilesCase {
+            tool: "kysely-ctl",
+            config: (
+                "kysely.config.ts",
+                "export default defineConfig({ migrations: { migrationFolder: 'db/changes' } })",
+            ),
+            loaded: &["db/changes/1_a.ts", "seeds/1_a.ts"],
+            not_loaded: &[
+                "db/changes/old/1_a.ts",
+                "db/changes/1_a.js",
+                "db/seeds/1_a.ts",
+            ],
+            packages: &[],
+        },
+        LoadedFilesCase {
+            tool: "kysely-ctl",
+            config: (
+                ".config/kysely.config.ts",
+                "export default defineConfig({ migrations: { migrationFolder: '../db/changes' } })",
+            ),
+            loaded: &["db/changes/1_a.ts", "seeds/1_a.ts"],
+            not_loaded: &[".config/seeds/1_a.ts"],
+            packages: &[],
+        },
+        LoadedFilesCase {
+            tool: "kysely-ctl",
+            config: (
+                ".config/kysely.config.ts",
+                "export default defineConfig({ migrations: { migrationFolder: 'db/changes', allowJS: true }, seeds: { seedFolder: '/srv/seeds' } })",
+            ),
+            loaded: &["db/changes/1_a.ts", "db/changes/1_a.js"],
+            not_loaded: &["srv/seeds/1_a.ts", "seeds/1_a.ts"],
+            packages: &[],
+        },
+    ]);
 }

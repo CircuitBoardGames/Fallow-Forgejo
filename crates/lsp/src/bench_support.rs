@@ -10,11 +10,11 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use ls_types::Uri;
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashSet;
 
 use crate::analysis::{BlockingAnalysisInput, SharedSessionStore, run_blocking_analysis};
 use crate::diagnostic_filter::attach_changed_since_data;
-use crate::document_state::VersionSnapshot;
+use crate::document_state::{Documents, RunEvidence};
 use crate::publish::{DiagnosticCache, PublishContext, plan_clears, plan_new_diagnostics};
 use crate::session_store::EditorSessionStore;
 
@@ -72,15 +72,11 @@ impl SavePublishLab {
     pub fn save(&mut self) -> Result<SavePublishCounts, String> {
         let input = BlockingAnalysisInput {
             project_roots: vec![self.root.clone()],
-            config_path: None,
-            allow_remote_extends: false,
+            run_options: crate::initialization::LspInitializationOptions::default(),
             duplication_options: None,
-            production_override: None,
-            no_package_baselines: false,
             inline_complexity_enabled: false,
-            type_aware_options: None,
             type_aware_sessions: Arc::default(),
-            type_aware_changes: fallow_api::TypeAwareFileChanges::default(),
+            type_aware_changes: fallow_type_aware::TypeAwareFileChanges::default(),
             root: self.root.clone(),
             toplevel: None,
             changed_since: None,
@@ -99,11 +95,11 @@ impl SavePublishLab {
         let files_with_diagnostics = diagnostics_by_file.len();
 
         let disabled = FxHashSet::default();
-        let snapshot = VersionSnapshot::default();
-        let live_documents = FxHashMap::default();
+        let evidence = RunEvidence::default();
+        let live_documents = Documents::default();
         let context = PublishContext {
             disabled: &disabled,
-            snapshot: &snapshot,
+            evidence: &evidence,
             live_documents: &live_documents,
         };
         let plan = plan_new_diagnostics(&mut self.cache, diagnostics_by_file, &context);

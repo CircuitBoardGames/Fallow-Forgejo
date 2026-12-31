@@ -1,3 +1,4 @@
+use crate::visitor::VisitorFlags;
 use oxc_ast::ast::*;
 
 use fallow_types::extract::{
@@ -7,12 +8,19 @@ use fallow_types::extract::{
 use super::super::{ModuleInfoExtractor, SecurityPathSinkBinding};
 use super::{
     extract_arrow_return_expr, extract_function_body_final_return_expr, flatten_callee_path,
-    is_dompurify_source, static_string_literal_value, unwrap_parens, unwrap_static_expr,
+    has_literal_same_origin_path_prefix, is_dompurify_source, static_string_literal_value,
+    unwrap_parens, unwrap_static_expr,
 };
 use crate::js_text::JsText;
 
 #[path = "visit_impl_trusted_paths.rs"]
 mod trusted_paths;
+
+#[path = "visit_impl_same_origin_paths.rs"]
+mod same_origin_paths;
+
+/// Packages that export the React Router `href` path builder.
+const REACT_ROUTER_HREF_SOURCES: &[&str] = &["react-router", "react-router-dom"];
 
 fn statement_exits_current_flow(stmt: &Statement<'_>) -> bool {
     match stmt {
@@ -233,10 +241,72 @@ impl ModuleInfoExtractor {
         }
     }
 
+    fn record_same_origin_path_helper(
+        &mut self,
+        name: &str,
+        params: &FormalParameters<'_>,
+        body: Option<&FunctionBody<'_>>,
+    ) {
+        if !self.is_module_scope() {
+            return;
+        }
+        let helper = body.and_then(|body| {
+            same_origin_paths::same_origin_path_helper(
+                params,
+                body,
+                &self.react_router_href_bindings,
+            )
+        });
+        match helper {
+            Some(origin) => {
+                let origin_arg = match origin {
+                    same_origin_paths::HelperOrigin::Trusted => None,
+                    same_origin_paths::HelperOrigin::Argument(index) => Some(index),
+                };
+                self.module_same_origin_path_helpers
+                    .insert(name.to_string(), origin_arg);
+            }
+            None => {
+                self.module_same_origin_path_helpers.remove(name);
+            }
+        }
+    }
+
+    /// Record the local name of each value import of `href` from React
+    /// Router.
+    pub(super) fn record_react_router_href_bindings(&mut self, program: &Program<'_>) {
+        if self.flags.contains(VisitorFlags::SKIP_SECURITY) {
+            return;
+        }
+        for statement in &program.body {
+            let Statement::ImportDeclaration(decl) = statement else {
+                continue;
+            };
+            if decl.import_kind.is_type()
+                || !REACT_ROUTER_HREF_SOURCES.contains(&decl.source.value.text().as_ref())
+            {
+                continue;
+            }
+            for specifier in decl.specifiers.iter().flatten() {
+                if let ImportDeclarationSpecifier::ImportSpecifier(specifier) = specifier
+                    && !specifier.import_kind.is_type()
+                    && specifier.imported.name() == "href"
+                {
+                    self.react_router_href_bindings
+                        .push(specifier.local.name.to_string());
+                }
+            }
+        }
+    }
+
     pub(super) fn record_sanitizer_function_declaration(&mut self, function: &Function<'_>) {
+        if self.flags.contains(VisitorFlags::SKIP_SECURITY) {
+            return;
+        }
         let (Some(id), Some(body)) = (function.id.as_ref(), function.body.as_deref()) else {
             return;
         };
+        self.record_same_origin_path_helper(id.name.as_str(), &function.params, Some(body));
         let Some(expr) = extract_function_body_final_return_expr(body) else {
             self.module_sanitizer_helpers.remove(id.name.as_str());
             return;
@@ -250,7 +320,7 @@ impl ModuleInfoExtractor {
         declarator: &VariableDeclarator<'_>,
         init: &Expression<'_>,
     ) {
-        if !self.is_module_scope() {
+        if self.flags.contains(VisitorFlags::SKIP_SECURITY) || !self.is_module_scope() {
             return;
         }
         let BindingPattern::BindingIdentifier(id) = &declarator.id else {
@@ -258,7 +328,29 @@ impl ModuleInfoExtractor {
         };
         if decl.kind != VariableDeclarationKind::Const {
             self.module_sanitizer_helpers.remove(id.name.as_str());
+            self.module_same_origin_path_helpers
+                .remove(id.name.as_str());
             return;
+        }
+        let helper_body = match init {
+            Expression::ArrowFunctionExpression(arrow) => match &arrow.body {
+                ArrowFunctionBody::FunctionBody(body) => Some((&arrow.params, &**body)),
+                _ => None,
+            },
+            Expression::FunctionExpression(function) => function
+                .body
+                .as_deref()
+                .map(|body| (&function.params, body)),
+            _ => None,
+        };
+        match helper_body {
+            Some((params, body)) => {
+                self.record_same_origin_path_helper(id.name.as_str(), params, Some(body));
+            }
+            None => {
+                self.module_same_origin_path_helpers
+                    .remove(id.name.as_str());
+            }
         }
         let helper = match init {
             Expression::ArrowFunctionExpression(arrow) => {
@@ -284,7 +376,11 @@ impl ModuleInfoExtractor {
         local: &str,
         is_type_only: bool,
     ) {
-        if !is_type_only && self.is_module_scope() && is_dompurify_source(source) {
+        if !self.flags.contains(VisitorFlags::SKIP_SECURITY)
+            && !is_type_only
+            && self.is_module_scope()
+            && is_dompurify_source(source)
+        {
             self.dompurify_bindings.insert(local.to_string());
         }
     }
@@ -294,7 +390,10 @@ impl ModuleInfoExtractor {
         declarator: &VariableDeclarator<'_>,
         source: &str,
     ) {
-        if !self.is_module_scope() || !is_dompurify_source(source) {
+        if self.flags.contains(VisitorFlags::SKIP_SECURITY)
+            || !self.is_module_scope()
+            || !is_dompurify_source(source)
+        {
             return;
         }
         if let BindingPattern::BindingIdentifier(id) = &declarator.id {
@@ -303,6 +402,9 @@ impl ModuleInfoExtractor {
     }
 
     pub(super) fn sanitizer_scope_for_expr(&self, expr: &Expression<'_>) -> Option<SanitizerScope> {
+        if self.is_same_origin_path_expr(expr) {
+            return Some(SanitizerScope::Url);
+        }
         match unwrap_parens(expr) {
             Expression::Identifier(ident) => self.sanitizer_scope_for_identifier(&ident.name),
             Expression::AwaitExpression(await_expr) => {
@@ -356,6 +458,24 @@ impl ModuleInfoExtractor {
         if self.nested_scope_shadows(&callee.name) || call.arguments.is_empty() {
             return None;
         }
+        if let Some(origin_arg) = self
+            .module_same_origin_path_helpers
+            .get(callee.name.as_str())
+        {
+            let trusted = origin_arg.is_none_or(|index| {
+                let index = index as usize;
+                // A spread before the origin moves the argument positions.
+                call.arguments
+                    .iter()
+                    .take(index)
+                    .all(|arg| !matches!(arg, Argument::SpreadElement(_)))
+                    && call
+                        .arguments
+                        .get(index)
+                        .is_some_and(|arg| self.is_trusted_origin_arg(arg))
+            });
+            return trusted.then_some(SanitizerScope::Url);
+        }
         self.module_sanitizer_helpers
             .get(callee.name.as_str())
             .copied()
@@ -395,7 +515,10 @@ impl ModuleInfoExtractor {
         arg_index: u32,
         expr: &Expression<'_>,
     ) {
-        let Some(scope) = self.sanitizer_scope_for_expr(expr) else {
+        let Some(scope) = self.sanitizer_scope_for_expr(expr).or_else(|| {
+            has_literal_same_origin_path_prefix(expr, self)
+                .then_some(SanitizerScope::SameOriginPath)
+        }) else {
             return;
         };
         self.sanitized_sink_args.push(SanitizedSinkArg {
@@ -403,6 +526,12 @@ impl ModuleInfoExtractor {
             arg_index,
             scope,
         });
+        // A literal path prefix limits only the origin, not the value. Rows
+        // other than redirects (command, file path, SSRF) still see a
+        // dynamic value, so the module must not list a sanitization control.
+        if scope == SanitizerScope::SameOriginPath {
+            return;
+        }
         self.security_control_sites.push(SecurityControlSite {
             kind: SecurityControlKind::Sanitization,
             callee_path: "sanitized-sink-argument".to_string(),
@@ -426,6 +555,9 @@ impl ModuleInfoExtractor {
     }
 
     pub(super) fn record_fail_closed_guard_after_statement(&mut self, stmt: &Statement<'_>) {
+        if self.flags.contains(VisitorFlags::SKIP_SECURITY) {
+            return;
+        }
         let Statement::IfStatement(if_stmt) = stmt else {
             return;
         };

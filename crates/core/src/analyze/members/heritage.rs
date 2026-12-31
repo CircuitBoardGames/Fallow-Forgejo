@@ -1,6 +1,8 @@
+use std::fmt::Write as _;
+
 use super::*;
 
-pub(super) fn heritage_clause(rule: &ScopedUsedClassMemberRule) -> String {
+fn heritage_clause(rule: &ScopedUsedClassMemberRule) -> String {
     match (rule.extends.as_deref(), rule.implements.as_deref()) {
         (Some(extends), Some(implements)) => {
             format!("extends='{extends}', implements='{implements}'")
@@ -9,6 +11,39 @@ pub(super) fn heritage_clause(rule: &ScopedUsedClassMemberRule) -> String {
         (None, Some(implements)) => format!("implements='{implements}'"),
         (None, None) => "unconstrained heritage".to_string(),
     }
+}
+
+/// The warning for a scoped `usedClassMembers` glob that matched no unused
+/// member.
+///
+/// A user can expect `{"extends": "Cls"}` to cover the members of `Cls`
+/// itself, but it covers only the subclasses of `Cls`. The message names
+/// that scope and the suppression for one class. See issue #5233.
+pub(super) fn unmatched_scoped_pattern_message(
+    raw: &str,
+    rule: &ScopedUsedClassMemberRule,
+) -> String {
+    let scope = match (rule.extends.as_deref(), rule.implements.as_deref()) {
+        (Some(extends), Some(implements)) => {
+            format!("a class that extends '{extends}' and implements '{implements}'")
+        }
+        (Some(extends), None) => format!("a class that extends '{extends}'"),
+        (None, Some(implements)) => format!("a class that implements '{implements}'"),
+        (None, None) => "any class".to_string(),
+    };
+    let mut message = format!(
+        "usedClassMembers scoped glob pattern '{raw}' ({}) matched no unused class member. \
+         A scoped rule matches the members of {scope}",
+        heritage_clause(rule)
+    );
+    if let Some(extends) = rule.extends.as_deref() {
+        let _ = write!(
+            message,
+            ", not of '{extends}' itself. To keep the members of one class, put \
+             `// fallow-ignore-file unused-class-member` in the file of that class"
+        );
+    }
+    message
 }
 
 /// Credit one Angular external-template member access `<object>.<member>` whose
@@ -61,9 +96,9 @@ fn credit_angular_token_chain_member(input: &mut AngularTokenChainCreditInput<'_
     }
 }
 
-fn build_angular_template_refs(
-    resolved_modules: &[ResolvedModule],
-) -> FxHashMap<FileId, Vec<&str>> {
+fn build_angular_template_refs<'a>(
+    resolved_modules: &[&'a ResolvedModule],
+) -> FxHashMap<FileId, Vec<&'a str>> {
     resolved_modules
         .iter()
         .filter_map(|module| {
@@ -80,9 +115,9 @@ fn build_angular_template_refs(
         .collect()
 }
 
-fn build_angular_template_chain_accesses(
-    resolved_modules: &[ResolvedModule],
-) -> FxHashMap<FileId, Vec<(&str, &str)>> {
+fn build_angular_template_chain_accesses<'a>(
+    resolved_modules: &[&'a ResolvedModule],
+) -> FxHashMap<FileId, Vec<(&'a str, &'a str)>> {
     resolved_modules
         .iter()
         .filter_map(|module| {
@@ -112,7 +147,7 @@ struct AngularTemplateRefContext<'a, 'b> {
 }
 
 impl AngularTemplateRefContext<'_, '_> {
-    fn propagate(&mut self, resolved_modules: &[ResolvedModule]) {
+    fn propagate(&mut self, resolved_modules: &[&ResolvedModule]) {
         if self.refs.is_empty() {
             return;
         }
@@ -172,11 +207,7 @@ pub(super) struct MemberHeritageContext<'a> {
     pub(super) token_to_interface: FxHashMap<ExportKey, &'a str>,
     pub(super) implementers_by_name: FxHashMap<&'a str, Vec<ExportKey>>,
     pub(super) interface_implementations: InterfaceImplementationContracts,
-}
-
-#[derive(Default)]
-struct RequiredTypeMemberIndex {
-    by_file: FxHashMap<FileId, FxHashMap<String, FxHashSet<String>>>,
+    pub(super) required_type_members: RequiredTypeMemberIndex,
 }
 
 pub(super) struct InterfaceImplementationContracts {
@@ -184,43 +215,9 @@ pub(super) struct InterfaceImplementationContracts {
     pub(super) required_members_by_implementer: FxHashMap<ExportKey, FxHashSet<String>>,
 }
 
-impl RequiredTypeMemberIndex {
-    fn insert_module(&mut self, module: &ModuleInfo) {
-        for required in SemanticFactView::new(&module.semantic_facts, &module.member_accesses)
-            .required_type_members()
-        {
-            self.by_file
-                .entry(module.file_id)
-                .or_default()
-                .entry(required.type_name.clone())
-                .or_default()
-                .insert(required.member.clone());
-        }
-    }
-
-    fn get(&self, file_id: FileId, type_name: &str) -> Option<&FxHashSet<String>> {
-        self.by_file.get(&file_id)?.get(type_name)
-    }
-
-    fn get_for_export<'a>(
-        &'a self,
-        indexes: &MemberPassIndexes<'_>,
-        key: &ExportKey,
-    ) -> Option<&'a FxHashSet<String>> {
-        let module = indexes.module_by_id.get(&key.file_id)?;
-        let local_name = module
-            .exports
-            .iter()
-            .find(|export| export.name.matches_str(key.export_name.as_str()))
-            .and_then(|export| export.local_name.as_deref())
-            .unwrap_or(key.export_name.as_str());
-        self.get(key.file_id, local_name)
-    }
-}
-
 pub(super) fn build_member_heritage_context<'a>(
     graph: &ModuleGraph,
-    resolved_modules: &[ResolvedModule],
+    resolved_modules: &[&ResolvedModule],
     modules: &'a [ModuleInfo],
     indexes: &MemberPassIndexes<'_>,
 ) -> MemberHeritageContext<'a> {
@@ -240,7 +237,7 @@ pub(super) fn build_member_heritage_context<'a>(
                 (heritage.super_class.clone(), heritage.implements.clone()),
             )
         }));
-        for (token_name, interface_name) in &module.injection_tokens {
+        for (token_name, interface_name) in module.injection_tokens() {
             token_to_interface.insert(
                 ExportKey::new(module.file_id, token_name.clone()),
                 interface_name.as_str(),
@@ -271,6 +268,7 @@ pub(super) fn build_member_heritage_context<'a>(
         token_to_interface,
         implementers_by_name,
         interface_implementations,
+        required_type_members,
     }
 }
 
@@ -303,12 +301,15 @@ pub(super) fn propagate_interface_member_accesses(
 
 pub(super) fn propagate_angular_template_member_accesses(
     graph: &ModuleGraph,
-    resolved_modules: &[ResolvedModule],
+    resolved_modules: &[&ResolvedModule],
     heritage_context: &MemberHeritageContext<'_>,
     indexes: &MemberPassIndexes<'_>,
     accessed_members: &mut FxHashMap<ExportKey, FxHashSet<String>>,
     self_accessed_members: &mut FxHashMap<FileId, FxHashSet<String>>,
 ) {
+    if !indexes.facts.has_angular_template_members {
+        return;
+    }
     let angular_tpl_refs = build_angular_template_refs(resolved_modules);
     let mut angular_ref_context = AngularTemplateRefContext {
         refs: &angular_tpl_refs,
@@ -364,7 +365,7 @@ impl AngularTemplateChainContext<'_, '_> {
         }
     }
 
-    fn propagate(&mut self, resolved_modules: &[ResolvedModule], indexes: &MemberPassIndexes<'_>) {
+    fn propagate(&mut self, resolved_modules: &[&ResolvedModule], indexes: &MemberPassIndexes<'_>) {
         if self.chain_accesses.is_empty() {
             return;
         }
@@ -403,7 +404,7 @@ impl AngularTemplateChainContext<'_, '_> {
 /// `extends` clause.
 pub(super) fn build_parent_to_children(
     graph: &ModuleGraph,
-    resolved_modules: &[ResolvedModule],
+    resolved_modules: &[&ResolvedModule],
     indexes: &MemberPassIndexes<'_>,
 ) -> FxHashMap<ExportKey, Vec<ExportKey>> {
     let mut parent_to_children: FxHashMap<ExportKey, Vec<ExportKey>> = FxHashMap::default();
@@ -416,8 +417,8 @@ pub(super) fn build_parent_to_children(
         let local_to_export_keys = indexes.local_keys(resolved.file_id);
 
         for export in resolved.exports.iter() {
-            if let Some(super_local) = &export.super_class {
-                let Some(parent_keys) = local_to_export_keys.get(super_local.as_str()) else {
+            if let Some(super_local) = export.super_class() {
+                let Some(parent_keys) = local_to_export_keys.get(super_local) else {
                     continue;
                 };
                 let child_key = ExportKey::new(resolved.file_id, export.name.to_string());
@@ -565,7 +566,7 @@ fn close_downward(
 
 fn build_interface_implementation_contracts(
     graph: &ModuleGraph,
-    resolved_modules: &[ResolvedModule],
+    resolved_modules: &[&ResolvedModule],
     class_heritage_by_file: &FxHashMap<FileId, &[fallow_types::extract::ClassHeritageInfo]>,
     indexes: &MemberPassIndexes<'_>,
     required_by_type: &RequiredTypeMemberIndex,
@@ -593,24 +594,33 @@ fn build_interface_implementation_contracts(
 
             let implementer_key = ExportKey::new(resolved.file_id, heritage.export_name.clone());
             for interface_name in &heritage.implements {
-                if let Some(required) = required_by_type.get(resolved.file_id, interface_name) {
+                let required = required_by_type.required_closure(
+                    graph,
+                    indexes,
+                    resolved.file_id,
+                    interface_name,
+                );
+                if !required.is_empty() {
                     required_by_implementer
                         .entry(implementer_key.clone())
                         .or_default()
-                        .extend(required.iter().cloned());
+                        .extend(required);
                 }
                 let Some(interface_keys) = local_to_export_keys.get(interface_name.as_str()) else {
                     continue;
                 };
                 for interface_key in interface_keys {
                     for resolved_interface_key in export_key_with_origins(graph, interface_key) {
-                        if let Some(required) =
-                            required_by_type.get_for_export(indexes, &resolved_interface_key)
-                        {
+                        let required = required_by_type.required_closure_for_export(
+                            graph,
+                            indexes,
+                            &resolved_interface_key,
+                        );
+                        if !required.is_empty() {
                             required_by_implementer
                                 .entry(implementer_key.clone())
                                 .or_default()
-                                .extend(required.iter().cloned());
+                                .extend(required);
                         }
                         if seen_pairs
                             .insert((resolved_interface_key.clone(), implementer_key.clone()))

@@ -1,6 +1,6 @@
 {
   "name": "@fallow-cli/fallow-similar-code-linux-arm64-musl",
-  "version": "3.41.0",
+  "version": "4.2.0",
   "description": "Fallow similar-code sidecar binary for Linux ARM64 (musl)",
   "license": "MIT",
   "repository": {
@@ -18,6 +18,7 @@
   ],
   "files": [
     "fallow-similar-code",
-    "fallow-similar-code.sig"
+    "fallow-similar-code.sig",
+    "fallow-similar-code.mldsa65.sig"
   ]
 }

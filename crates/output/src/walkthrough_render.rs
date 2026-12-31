@@ -1,7 +1,7 @@
 //! Shared, render-surface-agnostic helpers for the review walkthrough (W2).
 //!
 //! Both the human terminal renderer (`fallow-cli`) and the markdown renderer
-//! (`fallow-api`) project the SAME [`StandardWalkthroughGuide`] into a staged
+//! (`fallow-output`) project the SAME [`StandardWalkthroughGuide`] into a staged
 //! tour. The per-file "why" fact line, the staged/cleared membership split, and
 //! the file-accounting math were independently re-derived in each surface and
 //! drifted (double-counted files, a path printed twice, mid-word truncation,
@@ -126,7 +126,7 @@ impl WalkthroughAccounting {
 pub fn clean_decision_fact(question: &str, anchor_file: &str, max_members: usize) -> String {
     let stripped = strip_leading_path(question, anchor_file);
     let capped = cap_member_list(&stripped, max_members);
-    drop_trailing_question(&capped)
+    crate::display_text(&drop_trailing_question(&capped)).into_owned()
 }
 
 /// Drop a leading `` `<anchor_file>` `` token (with one trailing space) from the
@@ -361,7 +361,9 @@ mod tests {
         let units: Vec<DirectionUnit> = order.iter().map(|f| dir_unit(f)).collect();
         let digest = StandardReviewBriefOutput {
             branching: None,
+            cleared_complexity: None,
             test_reach: None,
+            critical_entries: None,
             schema_version: ReviewBriefSchemaVersion::default(),
             version: "test".to_string(),
             command: "audit-brief".to_string(),
@@ -374,6 +376,7 @@ mod tests {
             },
             graph_facts: GraphFacts {
                 exports_added: 0,
+                exports_removed: 0,
                 api_width_delta: 0,
                 boundaries_touched: Vec::new(),
             },

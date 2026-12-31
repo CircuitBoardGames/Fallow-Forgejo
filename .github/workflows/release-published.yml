@@ -31,7 +31,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v6
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v6
         with:
           node-version: '26'
 
@@ -47,3 +47,88 @@ jobs:
           node scripts/verify-release-metadata.mjs \
             --tag "$TAG_NAME" \
             --release-json release.json
+
+  # The published Action on a glibc Linux runner, with binary verification on.
+  # The smoke jobs in `test-action.yml` set FALLOW_SKIP_BINARY_VERIFY, because
+  # a pull request can carry a verifier that is newer than the published
+  # packages. So this job is the only one that runs the verifier of the Action
+  # against the packages that npm installs for the new release. With 3.43.0 the
+  # verifier looked for the musl package on a glibc host, and no job failed
+  # (issue #4591).
+  action-smoke:
+    name: Run the published Action on Linux
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      fallow_version: ${{ steps.check.outputs.fallow_version }}
+      commit: ${{ steps.check.outputs.commit }}
+    env:
+      TAG_NAME: ${{ github.event.release.tag_name }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+
+      # A stable release sets no version, so the Action installs the latest v4
+      # release, as a workflow of a user does. The default range never selects
+      # a release candidate, so a release candidate sets its exact version.
+      - name: Read the release channel
+        id: release
+        run: node scripts/release-channel.mjs outputs --tag "$TAG_NAME"
+
+      - name: Run the Action with binary verification
+        id: fallow
+        uses: ./
+        with:
+          version: ${{ steps.release.outputs.channel == 'rc' && steps.release.outputs.version || '' }}
+          command: dead-code
+          root: tests/fixtures/basic-project
+          format: json
+          findings-gate: false
+
+      - name: Check the result and the installed version
+        id: check
+        shell: bash
+        env:
+          RESULTS_PATH: ${{ steps.fallow.outputs.results }}
+          RELEASE_CHANNEL: ${{ steps.release.outputs.channel }}
+        run: |
+          set -euo pipefail
+          jq -e '.summary.total_findings' "$RESULTS_PATH" > /dev/null
+          installed="$(jq -r '.version' "$RESULTS_PATH")"
+          if [ "v${installed}" != "$TAG_NAME" ]; then
+            echo "::error::The Action installed fallow ${installed}, but the release is ${TAG_NAME}"
+            exit 1
+          fi
+          # Only a stable release moves the plugin release in fallow-skills.
+          if [ "$RELEASE_CHANNEL" = stable ]; then
+            echo "fallow_version=${installed}" >> "$GITHUB_OUTPUT"
+          fi
+          echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+  # After `action-smoke` proves the new release is live and verified on npm,
+  # open the companion pull request that raises `source-lock.json`'s
+  # `fallowVersion`, re-pins every plugin launcher, and rebuilds `codex-app`.
+  sync-skills-release:
+    name: Sync plugin release to fallow-skills
+    needs: [action-smoke]
+    if: >-
+      github.repository == 'fallow-rs/fallow' &&
+      !github.event.release.draft &&
+      !github.event.release.prerelease &&
+      needs.action-smoke.outputs.fallow_version != ''
+    permissions:
+      contents: read
+    uses: ./.github/workflows/skills-companion-sync.yml
+    with:
+      pin: ${{ needs.action-smoke.outputs.commit }}
+      fallow_version: ${{ needs.action-smoke.outputs.fallow_version }}
+    secrets:
+      SKILLS_SYNC_APP_PRIVATE_KEY: ${{ secrets.SKILLS_SYNC_APP_PRIVATE_KEY }}
+      SKILLS_SYNC_TOKEN: ${{ secrets.SKILLS_SYNC_TOKEN }}

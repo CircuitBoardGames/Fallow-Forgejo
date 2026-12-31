@@ -7,6 +7,9 @@
     reason = "tests use unwrap and expect to keep fixture setup concise"
 )]
 
+mod damaged;
+#[cfg(unix)]
+mod directory_links;
 mod project;
 mod read_set;
 mod sequences;

@@ -4,27 +4,30 @@
 //! declaration AST nodes, binding patterns, and require/import patterns.
 
 use oxc_ast::ast::{
-    Argument, ArrayExpressionElement, ArrayPattern, BindingPattern, CallExpression, Declaration,
-    Expression, IdentifierReference, ObjectPattern, Statement, TSEnumMemberName,
-    TSImportEqualsDeclaration, TSModuleReference, TSNamespaceDeclaration,
-    TSNamespaceDeclarationBody, VariableDeclarator,
+    Argument, ArrayExpressionElement, ArrayPattern, ArrowFunctionExpression, AssignmentTarget,
+    AssignmentTargetMaybeDefault, AssignmentTargetProperty, BindingPattern, CallExpression,
+    Declaration, Expression, Function, IdentifierReference, ObjectAssignmentTarget, ObjectPattern,
+    Statement, TSEnumMemberName, TSImportEqualsDeclaration, TSModuleReference,
+    TSNamespaceDeclaration, TSNamespaceDeclarationBody, VariableDeclarator,
 };
+
+use oxc_ast_visit::{Visit, walk};
+use rustc_hash::FxHashSet;
 
 use crate::js_text::JsText;
 use crate::{
     ExportInfo, ExportName, MemberInfo, MemberKind, RequireCallInfo, SemanticFact,
-    StringEnumMemberValueFact, VisibilityTag,
+    StringEnumMemberValueFact,
 };
 use fallow_types::extract::ClassHeritageInfo;
 
 use super::helpers::{
     extract_class_generic_instance_bindings, extract_class_instance_bindings,
-    extract_class_members, extract_class_type_parameter_names, extract_implemented_interface_names,
+    extract_class_type_parameter_names, extract_implemented_interface_names,
     extract_super_class_name, extract_super_class_type_args, has_angular_class_decorator,
 };
 use super::{
-    MemberAccess, ModuleInfoExtractor, collect_static_import_specifiers,
-    extract_destructured_names, extract_import_expression,
+    MemberAccess, ModuleInfoExtractor, destructured_static_keys, extract_import_expression,
 };
 
 /// What a module-scope binding holds when it names a path of the current
@@ -35,8 +38,49 @@ pub(super) enum ModulePathBinding {
     File,
     /// The directory of the current module.
     Directory,
+    /// The working directory can differ from the directory of the module.
+    WorkingDirectory,
     /// A `__filename` or `__dirname` binding that holds another value.
     Other,
+}
+
+/// A path relative to the directory of the current module, as normalized
+/// segments: `parents` steps up, then `parts` down.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(super) struct ModuleRelativePath {
+    pub(super) parents: usize,
+    pub(super) parts: Vec<String>,
+}
+
+/// Collects the identifiers in enum initializers that name an enum member. A
+/// binding of a function in the initializer hides the member of that name.
+struct EnumSiblingReads {
+    members: FxHashSet<String>,
+    read: Vec<String>,
+}
+
+impl<'a> Visit<'a> for EnumSiblingReads {
+    fn visit_identifier_reference(&mut self, identifier: &oxc_ast::ast::IdentifierReference<'a>) {
+        if self.members.contains(identifier.name.as_str()) {
+            self.read.push(identifier.name.to_string());
+        }
+    }
+
+    fn visit_binding_identifier(&mut self, identifier: &oxc_ast::ast::BindingIdentifier<'a>) {
+        self.members.remove(identifier.name.as_str());
+    }
+
+    fn visit_function(&mut self, function: &Function<'a>, flags: oxc_semantic::ScopeFlags) {
+        let outer = self.members.clone();
+        walk::walk_function(self, function, flags);
+        self.members = outer;
+    }
+
+    fn visit_arrow_function_expression(&mut self, arrow: &ArrowFunctionExpression<'a>) {
+        let outer = self.members.clone();
+        walk::walk_arrow_function_expression(self, arrow);
+        self.members = outer;
+    }
 }
 
 impl ModuleInfoExtractor {
@@ -73,41 +117,65 @@ impl ModuleInfoExtractor {
         }
     }
 
-    pub(crate) fn extract_declaration_exports(
+    /// Record each bare read of a sibling member in an enum initializer
+    /// (`RW = R | W`) as the member access that `Enum.R` gives.
+    pub(crate) fn record_enum_sibling_reads(
         &mut self,
-        decl: &Declaration<'_>,
-        is_type_only: bool,
+        enumd: &oxc_ast::ast::TSEnumDeclaration<'_>,
     ) {
+        let mut reads = EnumSiblingReads {
+            members: enumd
+                .body
+                .members
+                .iter()
+                .map(|member| member.id.static_name().text().into_owned())
+                .collect(),
+            read: Vec::new(),
+        };
+        for initializer in enumd
+            .body
+            .members
+            .iter()
+            .filter_map(|member| member.initializer.as_ref())
+        {
+            reads.visit_expression(initializer);
+        }
+        self.member_accesses
+            .extend(reads.read.into_iter().map(|member| MemberAccess {
+                object: enumd.id.name.to_string(),
+                member,
+            }));
+    }
+
+    pub(crate) fn extract_declaration_exports(&mut self, decl: &Declaration<'_>) {
         match decl {
             Declaration::VariableDeclaration(var) => {
                 for declarator in &var.declarations {
-                    self.extract_binding_pattern_names(&declarator.id, is_type_only);
-                    if !is_type_only {
+                    self.extract_binding_pattern_names(&declarator.id, var.declare);
+                    if !var.declare {
                         self.record_inline_server_action_const(declarator);
                     }
                 }
             }
             Declaration::FunctionDeclaration(func) => {
                 if let Some(id) = func.id.as_ref() {
-                    self.upsert_function_declaration_export(
-                        id.name.as_str(),
-                        id.span,
-                        is_type_only,
-                    );
+                    self.upsert_function_declaration_export(id.name.as_str(), id.span);
+                    if func.declare {
+                        self.semantic_facts
+                            .push(SemanticFact::AmbientValueExport(id.span.start));
+                    }
                     // An exported `async function f() { "use server" }` in a
                     // non-`"use server"` file is an inline Server Action; record
                     // its export name so the `unused-server-action` reclassifier
                     // can move a dead one out of `unused-export`. Only exported
                     // declarations reach this path, so capture is exported-only.
-                    if !is_type_only
-                        && super::visit_impl::function_body_has_use_server(func.body.as_deref())
-                    {
+                    if super::visit_impl::function_body_has_use_server(func.body.as_deref()) {
                         self.inline_server_action_exports.push(id.name.to_string());
                     }
                 }
             }
             Declaration::ClassDeclaration(class) => {
-                self.extract_class_declaration_export(class, is_type_only);
+                self.extract_class_declaration_export(class);
             }
             Declaration::TSTypeAliasDeclaration(alias) => {
                 self.push_type_export(&alias.id.name, alias.id.span);
@@ -116,26 +184,32 @@ impl ModuleInfoExtractor {
                 self.push_type_export(&iface.id.name, iface.id.span);
             }
             Declaration::TSEnumDeclaration(enumd) => {
-                self.extract_enum_declaration_export(enumd, is_type_only);
+                self.extract_enum_declaration_export(enumd);
             }
             Declaration::TSNamespaceDeclaration(namespace) => {
-                let structurally_type_only =
-                    !is_type_only && !namespace.declare && !namespace_is_instantiated(namespace);
+                let is_type_only = namespace_is_type_only(namespace);
+                let structurally_type_only = is_type_only && !namespace.declare;
                 if structurally_type_only {
                     self.structural_type_only_namespace_spans
                         .push(namespace.id.span);
                 }
+                if is_type_only {
+                    self.semantic_facts
+                        .push(SemanticFact::TypeOnlyNamespaceExport(
+                            namespace.id.span.start,
+                        ));
+                }
                 self.extract_module_declaration_export(
                     namespace.id.name.to_string(),
                     namespace.id.span,
-                    is_type_only || namespace.declare || structurally_type_only,
+                    is_type_only,
                 );
             }
             Declaration::TSExternalModuleDeclaration(module) => {
                 self.extract_module_declaration_export(
                     module.id.value.text().into_owned(),
                     module.id.span,
-                    module.declare || is_type_only,
+                    module.declare,
                 );
             }
             Declaration::TSImportEqualsDeclaration(import_equals) => {
@@ -147,53 +221,38 @@ impl ModuleInfoExtractor {
         }
     }
 
-    fn upsert_function_declaration_export(
-        &mut self,
-        name: &str,
-        span: oxc_span::Span,
-        is_type_only: bool,
-    ) {
-        let export_name = ExportName::Named(name.to_string());
-        if let Some(existing) = self.exports.iter_mut().find(|e| e.name == export_name) {
+    fn upsert_function_declaration_export(&mut self, name: &str, span: oxc_span::Span) {
+        if let Some(existing) = self
+            .exports
+            .iter_mut()
+            .find(|e| matches!(&e.name, ExportName::Named(n) if n == name))
+        {
             existing.span = span;
-            existing.is_type_only = is_type_only;
+            existing.set_type_only(false);
         } else {
-            self.exports.push(ExportInfo {
-                name: export_name,
-                local_name: Some(name.to_string()),
-                is_type_only,
-                visibility: VisibilityTag::None,
-                expected_unused_reason: None,
-                span,
-                members: vec![],
-                is_side_effect_used: false,
-                super_class: None,
-                deprecated: false,
-                deprecated_reason: None,
-            });
+            self.exports
+                .push(ExportInfo::named(name.to_owned(), false, span));
         }
     }
 
-    fn extract_class_declaration_export(
-        &mut self,
-        class: &oxc_ast::ast::Class<'_>,
-        is_type_only: bool,
-    ) {
+    fn extract_class_declaration_export(&mut self, class: &oxc_ast::ast::Class<'_>) {
         let Some(id) = class.id.as_ref() else {
             return;
         };
         let is_angular = has_angular_class_decorator(class);
         self.record_angular_inputs_outputs(class, is_angular);
-        let members = extract_class_members(class, is_angular, self.heritage_objects());
+        let members = self.class_members(class, is_angular);
         let super_class = extract_super_class_name(class);
         let implemented_interfaces = extract_implemented_interface_names(class);
         let instance_bindings =
             extract_class_instance_bindings(class, |local_name, source, imported_name| {
                 self.is_named_import_from(local_name, source, imported_name)
             });
+        let generic_instance_bindings = extract_class_generic_instance_bindings(class);
         if super_class.is_some()
             || !implemented_interfaces.is_empty()
             || !instance_bindings.is_empty()
+            || !generic_instance_bindings.is_empty()
         {
             self.class_heritage.push(ClassHeritageInfo {
                 export_name: id.name.to_string(),
@@ -202,30 +261,28 @@ impl ModuleInfoExtractor {
                 type_parameters: extract_class_type_parameter_names(class),
                 instance_bindings,
                 super_class_type_args: extract_super_class_type_args(class),
-                generic_instance_bindings: extract_class_generic_instance_bindings(class),
+                generic_instance_bindings,
                 binding_super_class: None,
+                extends_root: None,
+                local_base_extends: Vec::new(),
+                local_base_implements: Vec::new(),
             });
         }
-        self.exports.push(ExportInfo {
-            name: ExportName::Named(id.name.to_string()),
-            local_name: Some(id.name.to_string()),
-            is_type_only,
-            is_side_effect_used: false,
-            visibility: VisibilityTag::None,
-            expected_unused_reason: None,
-            span: id.span,
-            members,
-            super_class,
-            deprecated: false,
-            deprecated_reason: None,
+        if class.declare {
+            self.semantic_facts
+                .push(SemanticFact::AmbientValueExport(id.span.start));
+        }
+        self.exports.push({
+            let mut export_info = ExportInfo::named(id.name.to_string(), false, id.span);
+            export_info.set_members(members);
+            if let Some(value) = super_class {
+                export_info.set_super_class(value);
+            }
+            export_info
         });
     }
 
-    fn extract_enum_declaration_export(
-        &mut self,
-        enumd: &oxc_ast::ast::TSEnumDeclaration<'_>,
-        is_type_only: bool,
-    ) {
+    fn extract_enum_declaration_export(&mut self, enumd: &oxc_ast::ast::TSEnumDeclaration<'_>) {
         let members: Vec<MemberInfo> = enumd
             .body
             .members
@@ -247,21 +304,22 @@ impl ModuleInfoExtractor {
                     is_instance_returning_static: false,
                     is_self_returning: false,
                     override_base: None,
+                    is_protected: false,
+                    is_static: false,
+                    pairs_with_symbol_dispose: false,
+                    is_declaration_only: false,
                 })
             })
             .collect();
-        self.exports.push(ExportInfo {
-            name: ExportName::Named(enumd.id.name.to_string()),
-            local_name: Some(enumd.id.name.to_string()),
-            is_type_only,
-            visibility: VisibilityTag::None,
-            expected_unused_reason: None,
-            span: enumd.id.span,
-            members,
-            is_side_effect_used: false,
-            super_class: None,
-            deprecated: false,
-            deprecated_reason: None,
+        if enumd.declare {
+            self.semantic_facts
+                .push(SemanticFact::AmbientValueExport(enumd.id.span.start));
+        }
+        self.exports.push({
+            let mut export_info =
+                ExportInfo::named(enumd.id.name.to_string(), false, enumd.id.span);
+            export_info.set_members(members);
+            export_info
         });
     }
 
@@ -280,7 +338,7 @@ impl ModuleInfoExtractor {
             .filter(|export| spans.contains(&export.span))
             .filter(|namespace| {
                 self.exports.iter().any(|other| {
-                    !other.is_type_only
+                    !other.is_type_only()
                         && other.name == namespace.name
                         && !spans.contains(&other.span)
                 })
@@ -289,7 +347,7 @@ impl ModuleInfoExtractor {
             .collect();
         for export in &mut self.exports {
             if spans.contains(&export.span) && merged_value_names.contains(&export.name) {
-                export.is_type_only = false;
+                export.set_type_only(false);
             }
         }
     }
@@ -300,36 +358,18 @@ impl ModuleInfoExtractor {
         span: oxc_span::Span,
         ns_type_only: bool,
     ) {
-        self.exports.push(ExportInfo {
-            name: ExportName::Named(name.clone()),
-            local_name: Some(name),
-            is_type_only: ns_type_only,
-            visibility: VisibilityTag::None,
-            expected_unused_reason: None,
-            span,
-            members: vec![],
-            is_side_effect_used: false,
-            super_class: None,
-            deprecated: false,
-            deprecated_reason: None,
-        });
+        self.exports
+            .push(ExportInfo::named(name, ns_type_only, span));
     }
 
-    fn extract_binding_pattern_names(&mut self, pattern: &BindingPattern<'_>, is_type_only: bool) {
+    fn extract_binding_pattern_names(&mut self, pattern: &BindingPattern<'_>, is_ambient: bool) {
         for id in pattern.get_binding_identifiers() {
-            self.exports.push(ExportInfo {
-                name: ExportName::Named(id.name.to_string()),
-                local_name: Some(id.name.to_string()),
-                is_type_only,
-                visibility: VisibilityTag::None,
-                expected_unused_reason: None,
-                span: id.span,
-                members: vec![],
-                is_side_effect_used: false,
-                super_class: None,
-                deprecated: false,
-                deprecated_reason: None,
-            });
+            if is_ambient {
+                self.semantic_facts
+                    .push(SemanticFact::AmbientValueExport(id.span.start));
+            }
+            self.exports
+                .push(ExportInfo::named(id.name.to_string(), false, id.span));
         }
     }
 
@@ -426,6 +466,10 @@ impl ModuleInfoExtractor {
             is_instance_returning_static: false,
             is_self_returning: false,
             override_base: None,
+            is_protected: false,
+            is_static: false,
+            pairs_with_symbol_dispose: false,
+            is_declaration_only: false,
         });
     }
 
@@ -446,7 +490,10 @@ impl ModuleInfoExtractor {
         };
         match &declarator.id {
             BindingPattern::ObjectPattern(obj_pat) => {
-                let names = extract_destructured_names(obj_pat);
+                // An empty name list means the whole module object. A computed
+                // key reads an export that has no static name, so the pattern
+                // keeps no name list then.
+                let names = destructured_static_keys(obj_pat).unwrap_or_default();
                 self.require_calls.push(RequireCallInfo {
                     source: source.to_string(),
                     span: call.span,
@@ -579,17 +626,15 @@ impl ModuleInfoExtractor {
             return;
         }
         if let BindingPattern::ObjectPattern(obj_pat) = &declarator.id {
-            if obj_pat.rest.is_some() {
+            let Some(names) = destructured_static_keys(obj_pat) else {
                 self.whole_object_uses.push(ident_name.to_string());
-            } else {
-                for prop in &obj_pat.properties {
-                    if let Some(name) = prop.key.static_name() {
-                        self.member_accesses.push(MemberAccess {
-                            object: ident_name.to_string(),
-                            member: name.text().into_owned(),
-                        });
-                    }
-                }
+                return;
+            };
+            for member in names {
+                self.member_accesses.push(MemberAccess {
+                    object: ident_name.to_string(),
+                    member,
+                });
             }
         }
     }
@@ -615,8 +660,18 @@ impl ModuleInfoExtractor {
                 self.handle_dynamic_import_declaration(&assign.left, import_span, sources);
             }
             BindingPattern::ObjectPattern(obj_pat) => {
-                let names = extract_destructured_names(obj_pat);
-                self.push_dynamic_import_branches(sources, import_span, &names, None);
+                match destructured_static_keys(obj_pat) {
+                    Some(names) => self.push_dynamic_import_branches_with_locals(
+                        sources,
+                        import_span,
+                        &names,
+                        &extract_dynamic_import_destructured_locals(obj_pat),
+                        None,
+                    ),
+                    None => {
+                        self.push_bindingless_dynamic_import_branches(sources, import_span, true);
+                    }
+                }
                 self.handled_import_spans.insert(import_span);
             }
             BindingPattern::BindingIdentifier(id) => {
@@ -648,12 +703,12 @@ impl ModuleInfoExtractor {
                 continue;
             };
             let mut sources = Vec::new();
-            collect_static_import_specifiers(&import_expr.source, &mut sources);
+            self.collect_dynamic_import_specifiers(&import_expr.source, &mut sources);
             if sources.is_empty() {
                 continue;
             }
             if let Some(binding) = pattern.elements.get(index) {
-                if let Some(binding) = binding {
+                if let Some(binding) = binding.as_binding_pattern() {
                     self.handle_dynamic_import_declaration(binding, import_expr.span, &sources);
                 } else {
                     self.discarded_import_spans.insert(import_expr.span);
@@ -710,6 +765,49 @@ impl ModuleInfoExtractor {
         self.structured_namespace_reference_spans
             .insert(target.span);
     }
+
+    /// Record dynamic-import edges for `({ a, b: localB } = await import(...))`,
+    /// mirroring `const { a, b: localB } = await import(...)`. A rest target,
+    /// computed property key, or unawaited promise falls through to the unbound
+    /// dynamic-import path so whole-module credit stays intact.
+    pub(super) fn handle_dynamic_import_object_assignment(
+        &mut self,
+        target: &ObjectAssignmentTarget<'_>,
+        right: &Expression<'_>,
+    ) {
+        if target.rest.is_some() || super::is_unawaited_import(right) {
+            return;
+        }
+        let Some(import_expr) = super::extract_import_expression(right) else {
+            return;
+        };
+        let mut sources = Vec::new();
+        self.collect_dynamic_import_specifiers(&import_expr.source, &mut sources);
+        if sources.is_empty() {
+            return;
+        }
+        let Some(bindings) = extract_object_assignment_names_and_locals(target) else {
+            return;
+        };
+        if bindings.names.is_empty() {
+            return;
+        }
+        self.push_dynamic_import_branches_with_locals(
+            &sources,
+            import_expr.span,
+            &bindings.names,
+            &bindings.locals,
+            None,
+        );
+        self.handled_import_spans.insert(import_expr.span);
+    }
+}
+
+/// Whether the export of `namespace` counts as a type: the namespace is
+/// ambient, or it has no statement that creates a runtime object.
+#[must_use]
+pub fn namespace_is_type_only(namespace: &TSNamespaceDeclaration<'_>) -> bool {
+    namespace.declare || !namespace_is_instantiated(namespace)
 }
 
 /// Whether a TypeScript namespace emits JavaScript, following the TypeScript
@@ -785,4 +883,74 @@ fn extract_destructured_locals(obj_pat: &ObjectPattern<'_>) -> Vec<(String, Stri
             Some((key.text().into_owned(), local.name.to_string()))
         })
         .collect()
+}
+
+/// Like [`extract_destructured_locals`], but keeps `(exported, "")` for
+/// non-identifier targets (such as `{ Foo: { nested } }`) so dynamic-import
+/// resolution knows no local variable `Foo` was bound.
+pub(super) fn extract_dynamic_import_destructured_locals(
+    obj_pat: &ObjectPattern<'_>,
+) -> Vec<(String, String)> {
+    if obj_pat.rest.is_some() {
+        return Vec::new();
+    }
+    obj_pat
+        .properties
+        .iter()
+        .filter_map(|prop| {
+            let key = prop.key.static_name()?;
+            let target = match &prop.value {
+                BindingPattern::AssignmentPattern(assign) => &assign.left,
+                value => value,
+            };
+            let local = match target {
+                BindingPattern::BindingIdentifier(local) => local.name.to_string(),
+                _ => String::new(),
+            };
+            Some((key.text().into_owned(), local))
+        })
+        .collect()
+}
+
+struct DestructuredAssignmentBindings {
+    names: Vec<String>,
+    locals: Vec<(String, String)>,
+}
+
+/// Extract exported names and `(exported_name, local_name)` pairs from an object
+/// assignment target (`({ a, b: localB } = await import(...))`). Returns `None`
+/// when any property uses a computed key so the caller keeps whole-module credit.
+fn extract_object_assignment_names_and_locals(
+    target: &ObjectAssignmentTarget<'_>,
+) -> Option<DestructuredAssignmentBindings> {
+    let mut names = Vec::new();
+    let mut locals = Vec::new();
+    for property in &target.properties {
+        match property {
+            AssignmentTargetProperty::AssignmentTargetPropertyIdentifier(shorthand) => {
+                let name = shorthand.binding.name.to_string();
+                locals.push((name.clone(), name.clone()));
+                names.push(name);
+            }
+            AssignmentTargetProperty::AssignmentTargetPropertyProperty(prop) => {
+                let key = prop.name.static_name()?;
+                let exported = key.text().into_owned();
+                let binding = match &prop.binding {
+                    AssignmentTargetMaybeDefault::AssignmentTargetWithDefault(with_default) => {
+                        Some(&with_default.binding)
+                    }
+                    other => other.as_assignment_target(),
+                };
+                let local = match binding {
+                    Some(AssignmentTarget::AssignmentTargetIdentifier(local)) => {
+                        local.name.to_string()
+                    }
+                    _ => String::new(),
+                };
+                locals.push((exported.clone(), local));
+                names.push(exported);
+            }
+        }
+    }
+    Some(DestructuredAssignmentBindings { names, locals })
 }

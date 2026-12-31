@@ -3,10 +3,11 @@
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use fallow_config::ResolvedConfig;
-use fallow_types::extract::{ExportName, ImportedName, ModuleInfo};
+use fallow_types::extract::{ExportName, ModuleInfo};
+use fallow_types::trace::{SignatureBackedType, SignatureBacking, SignatureBackingReason};
 
 use crate::discover::FileId;
-use crate::graph::{ExportNamespace, ModuleGraph};
+use crate::graph::{ExportNamespace, ImportedNameRef, ModuleGraph};
 use crate::results::UnusedExport;
 
 /// Sorted Effect schema export names per file, or `None` when
@@ -15,8 +16,11 @@ use crate::results::UnusedExport;
 /// An export also counts as a schema when it forwards a schema of another
 /// module (`import { A } from "./a"; export { A }` or `export { A } from
 /// "./a"`), or when its chain starts at an imported schema
-/// (`Imported.pipe(Schema.brand("B"))`). A forwarded non-schema value stays
-/// a value export.
+/// (`Imported.pipe(Schema.brand("B"))`), or at a member of a namespace import
+/// (`Imported.User.pipe(...)`). A call of an imported function is a schema
+/// when each `return` of that function is a schema (`makeImported()`,
+/// `Imported.makeUser()`). The function export itself stays a value export, as
+/// does a forwarded non-schema value.
 pub(super) fn schema_exports_by_file(
     config: &ResolvedConfig,
     graph: &ModuleGraph,
@@ -35,18 +39,43 @@ pub(super) fn schema_exports_by_file(
                 .map(move |name| (file_id, name.clone()))
         })
         .collect();
+    let mut factories: FxHashSet<(FileId, String)> = modules
+        .iter()
+        .filter_map(|module| Some((module.file_id, module.effect_facts.as_deref()?)))
+        .flat_map(|(file_id, facts)| {
+            facts
+                .schema_factory_exports
+                .iter()
+                .map(move |name| (file_id, name.clone()))
+        })
+        .collect();
     let candidates: Vec<ForwardCandidate> = modules
         .iter()
         .flat_map(|module| forward_candidates(graph, module))
         .collect();
     loop {
-        let before = schemas.len();
+        let before = schemas.len() + factories.len();
         for candidate in &candidates {
-            if schemas.contains(&candidate.origin) {
-                schemas.insert((candidate.file_id, candidate.export_name.clone()));
+            let export = || (candidate.file_id, candidate.export_name.clone());
+            let origin_is_schema = schemas.contains(&candidate.origin);
+            let origin_is_factory = factories.contains(&candidate.origin);
+            match candidate.link {
+                Link::Forward => {
+                    if origin_is_schema {
+                        schemas.insert(export());
+                    }
+                    if origin_is_factory {
+                        factories.insert(export());
+                    }
+                }
+                Link::Chain { through_call } => {
+                    if origin_is_schema || (through_call && origin_is_factory) {
+                        schemas.insert(export());
+                    }
+                }
             }
         }
-        if schemas.len() == before {
+        if schemas.len() + factories.len() == before {
             break;
         }
     }
@@ -70,11 +99,25 @@ fn declaring_origin(graph: &ModuleGraph, file_id: FileId, name: String) -> (File
         })
 }
 
-/// An export that is a schema when the export `origin` is one.
+/// An export whose kind follows from the export `origin`.
 struct ForwardCandidate {
     file_id: FileId,
     export_name: String,
     origin: (FileId, String),
+    link: Link,
+}
+
+/// How an export uses its origin.
+#[derive(Clone, Copy)]
+enum Link {
+    /// The export is the origin binding: a schema when the origin is a
+    /// schema, and a function that returns a schema when the origin is one.
+    Forward,
+    /// The export is a schema chain on the origin. It is a schema when the
+    /// origin is a schema. With `through_call`, the chain calls the origin,
+    /// so it is also a schema when the origin is a function that returns a
+    /// schema.
+    Chain { through_call: bool },
 }
 
 /// The value exports of `module` that forward an imported binding, or whose
@@ -82,60 +125,77 @@ struct ForwardCandidate {
 fn forward_candidates(graph: &ModuleGraph, module: &ModuleInfo) -> Vec<ForwardCandidate> {
     let file_id = module.file_id;
     let mut imports: FxHashMap<&str, (FileId, &str)> = FxHashMap::default();
+    let mut namespaces: FxHashMap<&str, FileId> = FxHashMap::default();
     for (target, symbols) in graph.outgoing_symbol_edges(file_id) {
         for symbol in symbols
             .iter()
             .filter(|symbol| !symbol.is_type_only && !symbol.local_name.is_empty())
         {
-            let imported = match &symbol.imported_name {
-                ImportedName::Named(name) => name.as_str(),
-                ImportedName::Default => "default",
-                ImportedName::Namespace | ImportedName::SideEffect => continue,
+            let imported = match symbol.imported_name {
+                ImportedNameRef::Named(name) => name,
+                ImportedNameRef::Default => "default",
+                ImportedNameRef::Namespace => {
+                    namespaces.insert(symbol.local_name, target);
+                    continue;
+                }
+                ImportedNameRef::SideEffect => continue,
             };
-            imports.insert(symbol.local_name.as_str(), (target, imported));
+            imports.insert(symbol.local_name, (target, imported));
         }
     }
-    let candidate = |export_name: String, local: &str| {
+    let candidate = |export_name: String, local: &str, link: Link| {
         imports
             .get(local)
             .map(|&(target, imported)| ForwardCandidate {
                 file_id,
                 export_name,
                 origin: declaring_origin(graph, target, imported.to_string()),
+                link,
             })
     };
     let mut candidates: Vec<ForwardCandidate> = module
         .exports
         .iter()
-        .filter(|export| !export.is_type_only)
+        .filter(|export| !export.is_type_only())
         .filter_map(|export| {
-            let local = export.local_name.as_deref().or(match &export.name {
+            let local = export.local_name().or(match &export.name {
                 ExportName::Named(name) => Some(name.as_str()),
                 ExportName::Default => None,
             })?;
-            candidate(export.name.to_string(), local)
+            candidate(export.name.to_string(), local, Link::Forward)
         })
         .collect();
     if let Some(facts) = module.effect_facts.as_deref() {
-        candidates.extend(
-            facts.derived_schema_exports.iter().filter_map(|derived| {
-                candidate(derived.export_name.clone(), &derived.import_local)
-            }),
-        );
+        candidates.extend(facts.derived_schema_exports.iter().filter_map(|derived| {
+            let link = Link::Chain {
+                through_call: derived.through_call,
+            };
+            let Some(member) = &derived.member else {
+                return candidate(derived.export_name.clone(), &derived.import_local, link);
+            };
+            let &target = namespaces.get(derived.import_local.as_str())?;
+            Some(ForwardCandidate {
+                file_id,
+                export_name: derived.export_name.clone(),
+                origin: declaring_origin(graph, target, member.clone()),
+                link,
+            })
+        }));
     }
-    if let Some(node) = graph.modules.get(file_id.0 as usize) {
+    if let Some(node) = graph.module(file_id) {
         candidates.extend(
             node.re_exports
                 .iter()
-                .filter(|re_export| !re_export.is_type_only && re_export.imported_name != "*")
+                .filter(|re_export| !re_export.is_type_only && !re_export.imports_star())
                 .map(|re_export| ForwardCandidate {
                     file_id,
-                    export_name: re_export.exported_name.clone(),
+                    export_name: re_export.exported_name(graph).to_owned(),
                     origin: declaring_origin(
                         graph,
                         re_export.source_file,
-                        re_export.imported_name.clone(),
+                        re_export.imported_name(graph).to_owned(),
                     ),
+                    link: Link::Forward,
                 }),
         );
     }
@@ -160,7 +220,10 @@ pub(super) fn drop_types_paired_with_schemas(unused_types: &mut Vec<UnusedExport
 }
 
 /// Remove exported type findings when the type is only exported to support
-/// another public signature in the same module.
+/// another public signature in the same module, and return the removed types.
+///
+/// `keep_reason` says why a signature use keeps the type exports of a file.
+/// A file without a reason keeps no type this way, so its findings stay.
 ///
 /// A backing export counts as live when it is not in `unused_values` or
 /// `unused_types`. A type stays hidden only while at least one of its backing
@@ -171,21 +234,33 @@ pub fn suppress_signature_backing_types(
     unused_values: &[UnusedExport],
     graph: &ModuleGraph,
     modules: &[ModuleInfo],
-) {
+    keep_reason: &mut dyn FnMut(&std::path::Path) -> Option<SignatureBackingReason>,
+) -> Vec<SignatureBackedType> {
     if unused_types.is_empty() {
-        return;
+        return Vec::new();
     }
 
     let path_by_id: FxHashMap<FileId, &std::path::Path> = graph
-        .modules
+        .modules()
         .iter()
         .map(|module| (module.file_id, module.path.as_path()))
         .collect();
+    let candidate_paths: FxHashSet<&std::path::Path> = unused_types
+        .iter()
+        .map(|unused| unused.path.as_path())
+        .collect();
+    let mut reasons: FxHashMap<&std::path::Path, SignatureBackingReason> = FxHashMap::default();
     let mut backers_by_type: FxHashMap<(&std::path::Path, &str), Vec<&str>> = FxHashMap::default();
     for (module, path) in modules
         .iter()
+        .filter(|module| !module.public_signature_type_references.is_empty())
         .filter_map(|module| path_by_id.get(&module.file_id).map(|path| (module, *path)))
+        .filter(|(_, path)| candidate_paths.contains(path))
     {
+        let Some(reason) = keep_reason(path) else {
+            continue;
+        };
+        reasons.insert(path, reason);
         for reference in &module.public_signature_type_references {
             backers_by_type
                 .entry((path, reference.type_name.as_str()))
@@ -227,6 +302,31 @@ pub fn suppress_signature_backing_types(
         }
     }
 
+    let mut kept = Vec::new();
+    for (index, key) in keys.iter().enumerate() {
+        if !hidden[index] {
+            continue;
+        }
+        let mut backers: Vec<String> = Vec::new();
+        for backer in backers_by_type.get(key).into_iter().flatten() {
+            if !dead.contains(&(key.0, *backer)) && !backers.iter().any(|known| known == backer) {
+                backers.push((*backer).to_string());
+            }
+        }
+        if let Some(reason) = reasons.get(key.0) {
+            kept.push(SignatureBackedType {
+                path: key.0.to_path_buf(),
+                export_name: key.1.to_string(),
+                backing: SignatureBacking {
+                    backers,
+                    reason: reason.clone(),
+                },
+                assumed: false,
+            });
+        }
+    }
+
     let mut hidden = hidden.into_iter();
     unused_types.retain(|_| !hidden.next().unwrap_or(false));
+    kept
 }

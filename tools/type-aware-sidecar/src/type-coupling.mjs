@@ -1,4 +1,5 @@
 import { findCycles } from "./graph-algorithms.mjs";
+import { signatureInputGaps } from "./public-api-graph.mjs";
 import { projectSourceFiles, sourceFileIdentity } from "./semantic-identity.mjs";
 
 const compareText = (left, right) => Buffer.compare(Buffer.from(left), Buffer.from(right));
@@ -11,8 +12,10 @@ const percentile = (values, ratio) => {
 
 const couplingCollection = () => ({
   edges: [],
+  untypedExports: new Set(),
   projectFiles: new Set(),
   resolvedEntryPoints: new Set(),
+  projectsWithoutEntryPoint: 0,
 });
 
 const collectProjectCoupling = (root, query, collected, state, services) => {
@@ -23,11 +26,10 @@ const collectProjectCoupling = (root, query, collected, state, services) => {
   entries.forEach((entryPoint) =>
     collected.resolvedEntryPoints.add(sourceFileIdentity(entryPoint)),
   );
-  collected.edges.push(
-    ...services
-      .publicApiGraph(root, state.project, entries)
-      .edges.filter((edge) => edge.source.path !== edge.target.path),
-  );
+  if (entries.length === 0) collected.projectsWithoutEntryPoint++;
+  const graph = services.publicApiGraph(root, state.project, entries);
+  graph.untypedExports.forEach((key) => collected.untypedExports.add(key));
+  collected.edges.push(...graph.edges.filter((edge) => edge.source.path !== edge.target.path));
 };
 
 const collectTypeCoupling = (root, query, ready, services) => {
@@ -95,7 +97,13 @@ const percentage = (numerator, denominator) =>
 
 const couplingConcentration = (edges, contributors) => {
   if (edges.length === 0) return 0;
-  return contributors.reduce((sum, entry) => sum + connectionDegree(entry), 0) / (edges.length * 2);
+  const paths = new Set(contributors.map((entry) => entry.path));
+  let endpoints = 0;
+  for (const { source, target } of edges) {
+    if (paths.has(source.path)) endpoints++;
+    if (paths.has(target.path)) endpoints++;
+  }
+  return endpoints / (edges.length * 2);
 };
 
 const couplingEvidence = (edges) =>
@@ -105,6 +113,14 @@ const couplingEvidence = (edges) =>
     relation: edge.relation,
     evidence: edge.evidence,
   }));
+
+// The coupling scope is the package-public signature graph. A project with no
+// resolved API entry point adds its files to the denominator, but none of its
+// signatures to the graph, so its empty share is not evidence of no coupling.
+// Requested entry points replace package discovery, and the
+// `unknown-entry-point` omission already reports each one that did not resolve.
+const noApiEntryPointCount = (query, collected) =>
+  query.entryPoints.length > 0 ? 0 : collected.projectsWithoutEntryPoint;
 
 export const analyzeTypeCoupling = ({ root, query, states, evidenceLimit }, services) => {
   const readiness = services.readyProjectStates(query, states);
@@ -124,6 +140,7 @@ export const analyzeTypeCoupling = ({ root, query, states, evidenceLimit }, serv
   return services.boundedResult({
     query,
     assertion: edges.length > 0 ? "coupling-found" : "no-coupling-found",
+    inputGaps: signatureInputGaps(collected.untypedExports),
     evidence: couplingEvidence(edges),
     evidenceLimit,
     data: {
@@ -131,6 +148,7 @@ export const analyzeTypeCoupling = ({ root, query, states, evidenceLimit }, serv
       direction: "directed",
       project_size: projectFiles.size,
       files_analyzed: projectFiles.size,
+      api_entry_point_count: resolvedEntryPoints.size,
       distinct_coupled_files: files.size,
       edge_count: edges.length,
       coupled_file_percentage: percentage(files.size, projectFiles.size),
@@ -160,6 +178,7 @@ export const analyzeTypeCoupling = ({ root, query, states, evidenceLimit }, serv
       },
       ...services.unavailableProjectOmissions(states),
       { reason_code: "unknown-entry-point", count: missingEntryPointCount },
+      { reason_code: "no-api-entry-point", count: noApiEntryPointCount(query, collected) },
     ],
   });
 };

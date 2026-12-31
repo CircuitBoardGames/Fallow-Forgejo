@@ -28,7 +28,7 @@ fn project(files: &[(&str, &str)]) -> tempfile::TempDir {
 fn unused_files(root: &Path) -> Vec<String> {
     let mut config = create_config(root.to_path_buf());
     config.entry_patterns = vec!["src/index.*".to_string()];
-    fallow_core::analyze(&config)
+    crate::run(&config)
         .expect("analysis")
         .unused_files
         .iter()
@@ -46,18 +46,19 @@ fn unused_files(root: &Path) -> Vec<String> {
 fn assert_edge(root: &Path, from: &str, target: &str, expected: bool) {
     let mut config = create_config(root.to_path_buf());
     config.entry_patterns = vec!["src/index.*".to_string()];
-    let graph = fallow_core::analyze_with_trace(&config)
+    let graph = crate::common::trace(&config)
         .expect("analysis with graph")
         .graph
         .expect("retained graph");
+    let graph = graph.graph_for_test();
     let source = graph
-        .modules
+        .modules()
         .iter()
         .find(|module| module.path.ends_with(from))
         .expect("importer discovered");
     assert!(source.is_reachable(), "importer must be live: {from}");
     let target = graph
-        .modules
+        .modules()
         .iter()
         .find(|module| module.path.ends_with(target))
         .expect("target discovered");
@@ -342,19 +343,25 @@ fn cache_from_before_script_extension_policy_is_rejected_on_unchanged_files() {
     ]);
     let cache = tempfile::tempdir().expect("cache");
     let config = create_config_with_cache(dir.path().to_path_buf(), cache.path().to_path_buf());
-    let cold = fallow_core::analyze(&config).expect("cold analysis");
-    let mut store = fallow_core::graph_cache::GraphCacheStore::load(cache.path()).expect("cache");
+    let cold = crate::run(&config).expect("cold analysis");
+    let mut store = fallow_core::graph_cache::GraphCacheStore::load(
+        fallow_io::path_guard::CacheTarget::inside(cache.path()),
+    )
+    .expect("cache");
     store.version = PRE_SCRIPT_EXTENSION_CACHE_VERSION;
     store.manifest.version = PRE_SCRIPT_EXTENSION_CACHE_VERSION;
     // Model an old resolver graph without touching any project input fingerprint.
-    store.graph.modules.clear();
-    store.save(cache.path());
+    store.graph.modules_mut().clear();
+    store.save(fallow_io::path_guard::CacheTarget::inside(cache.path()));
     assert_eq!(
-        fallow_core::graph_cache::GraphCacheStore::load(cache.path()).err(),
+        fallow_core::graph_cache::GraphCacheStore::load(
+            fallow_io::path_guard::CacheTarget::inside(cache.path())
+        )
+        .err(),
         Some(CacheRejection::VersionMismatch),
         "the previous graph version must never replay after this resolution change"
     );
-    let warm = fallow_core::analyze(&config).expect("upgraded analysis");
+    let warm = crate::run(&config).expect("upgraded analysis");
     assert_eq!(
         serde_json::to_value(&cold).expect("cold JSON"),
         serde_json::to_value(&warm).expect("warm JSON"),

@@ -9,9 +9,8 @@
 //! the repo toplevel, which is what every other fixture covers.
 
 use std::path::Path;
-use std::process::Command;
 
-use crate::common::{fallow_bin, git, git_command, parse_json};
+use crate::common::{git, git_command, parse_json, required_array};
 
 /// A repo whose `packages/pkg` is the analysis root, holding one function that
 /// trips a complexity rule.
@@ -54,44 +53,15 @@ const COMPLEX_JS: &str = "export function complex(a, b, c, d, e) {
 ";
 
 fn run(root: &Path, args: &[&str]) -> crate::common::CommandOutput {
-    let mut cmd = Command::new(fallow_bin());
-    cmd.current_dir(root)
-        .env("RUST_LOG", "")
-        .env("NO_COLOR", "1");
-    for arg in args {
-        cmd.arg(arg);
-    }
-    let output = cmd.output().expect("failed to run fallow");
-    crate::common::CommandOutput {
-        stdout: String::from_utf8_lossy(&output.stdout).to_string(),
-        stderr: String::from_utf8_lossy(&output.stderr).to_string(),
-        code: output.status.code().unwrap_or(-1),
-    }
+    run_with_env(root, args, &[])
 }
 
 fn run_with_env(root: &Path, args: &[&str], env: &[(&str, &str)]) -> crate::common::CommandOutput {
-    let mut cmd = Command::new(fallow_bin());
-    cmd.current_dir(root)
-        .env("RUST_LOG", "")
-        .env("NO_COLOR", "1");
-    for (key, value) in env {
-        cmd.env(key, value);
-    }
-    for arg in args {
-        cmd.arg(arg);
-    }
-    let output = cmd.output().expect("failed to run fallow");
-    crate::common::CommandOutput {
-        stdout: String::from_utf8_lossy(&output.stdout).to_string(),
-        stderr: String::from_utf8_lossy(&output.stderr).to_string(),
-        code: output.status.code().unwrap_or(-1),
-    }
+    crate::common::run_fallow_raw_in_dir_with_env(root, args, env)
 }
 
 fn review_comment_count(output: &crate::common::CommandOutput) -> usize {
-    parse_json(output)["comments"]
-        .as_array()
-        .map_or(0, Vec::len)
+    required_array(&parse_json(output), "/comments").len()
 }
 
 fn codeclimate_paths(output: &crate::common::CommandOutput) -> Vec<String> {
@@ -155,6 +125,70 @@ fn report_path_prefix_overrides_the_detected_offset() {
     );
 
     for path in codeclimate_paths(&out) {
+        assert!(path.starts_with("custom/base/"), "got {path}");
+    }
+}
+
+/// The live `audit --format codeclimate` output passes the same path boundary
+/// as the other CodeClimate emitters, so CI consumers address its files from
+/// the repo root.
+#[test]
+fn live_audit_codeclimate_paths_are_repo_root_relative_below_the_toplevel() {
+    let dir = monorepo();
+    let root = dir.path();
+    std::fs::write(
+        root.join("packages/pkg/src/complex.js"),
+        format!("{COMPLEX_JS}export const unusedAfterBase = 1\n"),
+    )
+    .expect("write");
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-qm", "change"]);
+
+    let out = run(
+        root,
+        &[
+            "audit",
+            "--root",
+            "packages/pkg",
+            "--base",
+            "HEAD~1",
+            "--quiet",
+            "--format",
+            "codeclimate",
+        ],
+    );
+
+    let paths = codeclimate_paths(&out);
+    assert!(!paths.is_empty(), "expected findings, got {}", out.stdout);
+    for path in &paths {
+        assert!(
+            path.starts_with("packages/pkg/"),
+            "CI consumers address files from the repo root; got {path}"
+        );
+    }
+
+    let prefixed = run(
+        root,
+        &[
+            "audit",
+            "--root",
+            "packages/pkg",
+            "--base",
+            "HEAD~1",
+            "--quiet",
+            "--format",
+            "codeclimate",
+            "--report-path-prefix",
+            "custom/base",
+        ],
+    );
+    let paths = codeclimate_paths(&prefixed);
+    assert!(
+        !paths.is_empty(),
+        "expected findings, got {}",
+        prefixed.stdout
+    );
+    for path in &paths {
         assert!(path.starts_with("custom/base/"), "got {path}");
     }
 }
@@ -295,8 +329,14 @@ fn deprecated_annotations_path_prefix_alias_still_parses() {
         ],
     );
 
-    assert_eq!(out.code, 0, "alias should be accepted: {}", out.stderr);
-    for path in codeclimate_paths(&out) {
+    assert_eq!(
+        out.code, 0,
+        "the alias must preserve the fixture findings: {}",
+        out.stderr
+    );
+    let paths = codeclimate_paths(&out);
+    assert!(!paths.is_empty(), "expected fixture findings");
+    for path in paths {
         assert!(path.starts_with("custom/base/"), "got {path}");
     }
 }
@@ -538,7 +578,6 @@ fn analysis_root_at_the_toplevel_is_unchanged() {
 fn ambiguous_diff_base_warns_instead_of_guessing_silently() {
     let dir = monorepo();
     let root = dir.path();
-    // Now `src/complex.js` resolves under the toplevel AND under packages/pkg.
     std::fs::create_dir_all(root.join("src")).expect("mkdir");
     std::fs::write(root.join("src/complex.js"), COMPLEX_JS).expect("write");
     git(root, &["add", "-A"]);
@@ -612,7 +651,7 @@ fn unambiguous_diff_base_stays_quiet() {
     );
 }
 
-/// The review / sticky-summary filter matches issues against the diff. Its keys
+/// The review / sticky-summary filter matches findings against the diff. Its keys
 /// must come from the analysis-root-relative path and the diff's own base, never
 /// from the rendered path, or `--report-path-prefix` would silently decide which
 /// inline comments survive.
@@ -707,7 +746,7 @@ fn duplication_review_peer_locations_use_repository_root_paths() {
     let out = run(
         root,
         &[
-            "dupes",
+            "duplication",
             "--root",
             "packages/pkg",
             "--quiet",
@@ -731,8 +770,8 @@ fn duplication_review_peer_locations_use_repository_root_paths() {
         .filter_map(|comment| comment["body"].as_str())
         .collect::<Vec<_>>()
         .join("\n");
-    assert!(bodies.contains("Code clone dup:"), "{bodies}");
-    assert!(bodies.contains("Other locations:"), "{bodies}");
+    assert!(bodies.contains("(clone group dup:"), "{bodies}");
+    assert!(bodies.contains("Also in:"), "{bodies}");
     assert!(bodies.contains("packages/pkg/src/clone-a.js"), "{bodies}");
     assert!(bodies.contains("packages/pkg/src/clone-b.js"), "{bodies}");
 }
@@ -1233,4 +1272,102 @@ fn env_diff_file_honours_discard_and_keeps_comments_at_full_scope() {
         "a discarded (foreign) diff reports at full scope; the FALLOW_DIFF_FILE \
          comment filter must not re-filter and drop comments"
     );
+}
+
+#[test]
+fn security_report_only_github_formats_match_replay_with_subroot_and_prefix() {
+    let dir = monorepo();
+    let root = dir.path();
+    std::fs::write(
+        root.join("packages/pkg/src/sink.tsx"),
+        "export function Markup(props: { html: string }) {\n  return <div dangerouslySetInnerHTML={{ __html: props.html }} />;\n}\n",
+    )
+    .expect("write sink");
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-qm", "add sink"]);
+
+    let json_out = run(
+        root,
+        &[
+            "security",
+            "--root",
+            "packages/pkg",
+            "--candidates",
+            "--report-only",
+            "--fail-on-findings",
+            "--quiet",
+            "--format",
+            "json",
+        ],
+    );
+    assert_eq!(
+        json_out.code, 0,
+        "report-only security must exit 0: {}",
+        json_out.stderr
+    );
+    let saved = root.join("security-report.json");
+    std::fs::write(&saved, &json_out.stdout).expect("write saved report");
+    let saved_str = saved.to_str().expect("utf8");
+
+    for (prefix, expected_path) in [
+        (None, "packages/pkg/src/sink.tsx"),
+        (Some("custom/base"), "custom/base/src/sink.tsx"),
+    ] {
+        for format in ["github-annotations", "github-summary"] {
+            let mut live_args = vec![
+                "security",
+                "--root",
+                "packages/pkg",
+                "--candidates",
+                "--report-only",
+                "--fail-on-findings",
+                "--quiet",
+                "--format",
+                format,
+            ];
+            let mut replay_args = vec![
+                "report",
+                "--from",
+                saved_str,
+                "--root",
+                "packages/pkg",
+                "--quiet",
+                "--format",
+                format,
+            ];
+            if let Some(value) = prefix {
+                live_args.extend(["--report-path-prefix", value]);
+                replay_args.extend(["--report-path-prefix", value]);
+            }
+
+            let live = run(root, &live_args);
+            assert_eq!(
+                live.code, 0,
+                "live {format} ({prefix:?}) must exit 0: {}",
+                live.stderr
+            );
+            let replay = run(root, &replay_args);
+            assert_eq!(
+                replay.code, 0,
+                "replay {format} ({prefix:?}) must exit 0: {}",
+                replay.stderr
+            );
+            assert_eq!(
+                live.stdout, replay.stdout,
+                "live {format} ({prefix:?}) must match report --from byte-for-byte"
+            );
+            assert!(
+                live.stdout.contains("Gates: failed security-advisory."),
+                "live {format} ({prefix:?}) must include failed verdict: {}",
+                live.stdout
+            );
+            if format == "github-annotations" {
+                assert!(
+                    live.stdout.contains(expected_path),
+                    "live {format} ({prefix:?}) must rebase path to {expected_path}: {}",
+                    live.stdout
+                );
+            }
+        }
+    }
 }

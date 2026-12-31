@@ -4,11 +4,15 @@ use std::path::PathBuf;
 
 use serde::Serialize;
 
+use crate::output_dead_code::ReachabilityCaveat;
 use crate::semantic::SemanticNamespace;
 use crate::serde_path;
 
 /// Default chain depth when `--depth` is unset.
 pub const DEFAULT_TRACE_DEPTH: u32 = 2;
+
+/// Maximum resolved hops in a symbol trace by default.
+pub const DEFAULT_CALLEE_LIMIT: u16 = 50;
 
 /// Which directions to walk.
 #[derive(Debug, Clone, Copy)]
@@ -17,6 +21,17 @@ pub struct TraceDirections {
     pub callers: bool,
     /// Walk down to callees.
     pub callees: bool,
+}
+
+impl TraceDirections {
+    /// Walk both directions unless the caller selects one.
+    #[must_use]
+    pub const fn from_flags(callers: bool, callees: bool) -> Self {
+        Self {
+            callers: callers || !callees,
+            callees: callees || !callers,
+        }
+    }
 }
 
 /// The result of a symbol-level call-chain trace. Its own surface (`kind:
@@ -40,10 +55,13 @@ pub struct SymbolChainTrace {
     /// Caller chain hops (UP). Present only when `--callers` was requested.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub callers: Option<Vec<ChainHop>>,
-    /// Callee chain hops (DOWN) resolved to an import-symbol edge. Present only
+    /// Callee chain hops (down) resolved to an import-symbol edge. Present only
     /// when `--callees` was requested.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub callees: Option<Vec<ChainHop>>,
+    /// Number of resolved hops beyond the limit. Absent when the list is complete.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub callees_omitted: Option<usize>,
     /// Callees referenced at a call site in the symbol's module that the
     /// syntactic walk could NOT resolve to an import-symbol edge (locals,
     /// globals, dynamic dispatch, re-bound callees). Reported, never dropped.
@@ -59,6 +77,16 @@ pub struct SymbolChainTrace {
     pub star_export_ambiguity: Option<StarExportAmbiguity>,
     /// A human-readable summary of the trace outcome.
     pub reason: String,
+    /// Limits on this answer. A complete answer omits this field.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reachability_caveats: Vec<ReachabilityCaveat>,
+    /// Up to 20 project-relative paths that the analysis did not read in full.
+    #[serde(
+        default,
+        serialize_with = "serde_path::serialize_vec",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub unread_sources: Vec<PathBuf>,
 }
 
 /// The `export *` collision that keeps a name from being exported.
@@ -86,7 +114,8 @@ pub struct ChainHop {
     /// The symbol name as imported across the edge (`default`, `*` for namespace,
     /// the imported name otherwise).
     pub imported_as: String,
-    /// The local binding name in the file at this hop.
+    /// The local import name, or the forwarded export name for a re-export
+    /// (`*` for an unaliased star re-export).
     pub local_name: String,
     /// Whether the import edge is type-only (`import type { ... }`).
     pub type_only: bool,
@@ -111,8 +140,8 @@ pub struct UnresolvedCallee {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "kebab-case")]
 pub enum UnresolvedReason {
-    /// A bare identifier call with no matching import binding (a same-module
-    /// local function, a global, or a re-bound callee).
+    /// A call through a bare identifier with no matching import-symbol edge.
+    /// This includes local bindings imported from external packages.
     LocalOrGlobal,
     /// A computed / member-expression callee (`obj.method`, dynamic dispatch).
     MemberOrDynamic,

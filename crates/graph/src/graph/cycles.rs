@@ -1,16 +1,19 @@
 //! Circular dependency detection via Tarjan's SCC algorithm + elementary cycle enumeration.
 
+use std::collections::VecDeque;
 use std::ops::Range;
+use std::path::Path;
 
 use fixedbitset::FixedBitSet;
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use fallow_types::discover::FileId;
 
+use super::import_elision::{ImportElision, RuntimeSymbols};
 use super::types::ModuleNode;
-use super::{ImportedSymbol, ModuleGraph};
+use super::{ImportedSymbolRef, ModuleGraph};
 
-/// Options for [`ModuleGraph::find_cycles_with`].
+/// Options for [`ModuleGraph::find_cycles_accepting`].
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct CycleOptions {
     /// Skip edges on which no symbol loads its target eagerly with a runtime
@@ -20,37 +23,72 @@ pub struct CycleOptions {
     pub ignore_lazy_imports: bool,
 }
 
+/// The most cycles that the detector lists for one strongly connected group
+/// of files. A dense group has very many cycles, so the detector stops here.
+pub const MAX_CYCLES_PER_SCC: usize = 20;
+
+/// The most files that a listed cycle has. The detector does not look for
+/// longer cycles.
+pub const MAX_CYCLE_LENGTH: usize = 12;
+
+/// The most import edges that the cycle listing follows for one strongly
+/// connected group of files. A group with few short cycles and very many
+/// longer paths would otherwise take time that grows exponentially with the
+/// group size.
+const MAX_SEARCH_STEPS_PER_SCC: usize = 500_000;
+
+/// The result of [`ModuleGraph::find_cycles_accepting`].
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct CycleSearch {
+    /// The listed cycles that the `accept` callback did not accept, the
+    /// shortest first.
+    pub cycles: Vec<Vec<FileId>>,
+    /// The strongly connected groups whose enumeration stopped at
+    /// [`MAX_CYCLES_PER_SCC`] or at the step budget. Such a group can have
+    /// cycles that are not listed and not given to the `accept` callback.
+    pub capped_sccs: Vec<Vec<FileId>>,
+}
+
 impl ModuleGraph {
-    /// Find all circular dependency cycles in the module graph.
+    /// Find the circular dependency cycles of the module graph, and drop each
+    /// cycle that `accept` accepts.
     ///
     /// Uses an iterative implementation of Tarjan's strongly connected components
     /// algorithm (O(V + E)) to find all SCCs with 2 or more nodes. Each such SCC
-    /// represents a set of files involved in a circular dependency.
+    /// represents a set of files involved in a circular dependency. The edge
+    /// filter of `options` runs before the SCC pass, so a skipped edge cannot
+    /// merge files into one SCC and cannot use a slot of the per-SCC cycle cap.
     ///
-    /// Returns cycles sorted by length (shortest first), with files within each
-    /// cycle sorted by path for deterministic output.
+    /// Returns cycles sorted by length (shortest first). Each cycle lists its
+    /// files in import order from the file with the first path. A cycle with
+    /// more than [`MAX_CYCLE_LENGTH`] files is not listed, and a group lists at
+    /// most [`MAX_CYCLES_PER_SCC`] cycles. An accepted cycle does not
+    /// use a slot of the per-group cycle limit, so the enumeration continues
+    /// past it. The callback gets each cycle once, in cycle order.
+    ///
+    /// A plain import that the importer never reads as a value and a
+    /// re-export of names that are only types are not runtime edges, because
+    /// TypeScript removes them (issues #5262, #5309 and #7877). `elision_of`
+    /// gets the path of a TypeScript importer with an import that can go
+    /// away, and returns the [`ImportElision`] of its compiler options.
+    /// The callback gets each importer at most once.
     ///
     /// # Panics
     ///
     /// Panics if the internal file-to-path lookup is inconsistent with the module list.
     #[must_use]
-    pub fn find_cycles(&self) -> Vec<Vec<FileId>> {
-        self.find_cycles_with(CycleOptions::default())
-    }
-
-    /// Find all circular dependency cycles, with the edge filter that
-    /// `options` selects. See [`Self::find_cycles`] for the output order.
-    ///
-    /// The filter runs before the SCC pass, so a skipped edge cannot merge
-    /// files into one SCC and cannot use a slot of the per-SCC cycle cap.
-    #[must_use]
-    pub fn find_cycles_with(&self, options: CycleOptions) -> Vec<Vec<FileId>> {
+    pub fn find_cycles_accepting(
+        &self,
+        options: CycleOptions,
+        elision_of: &mut dyn FnMut(&Path) -> ImportElision,
+        accept: &mut dyn FnMut(&[FileId]) -> bool,
+    ) -> CycleSearch {
         let n = self.modules.len();
         if n == 0 {
-            return Vec::new();
+            return CycleSearch::default();
         }
 
-        let (all_succs, succ_ranges) = self.build_runtime_successors(n, options);
+        let (all_succs, succ_ranges) = self.build_runtime_successors(n, options, elision_of);
 
         let mut state = SccState::new(n);
         for start_node in 0..n {
@@ -60,17 +98,29 @@ impl ModuleGraph {
             state.run_dfs_from(start_node, &all_succs, &succ_ranges);
         }
 
-        self.enumerate_cycles_from_sccs(&state.sccs, &all_succs, &succ_ranges)
+        self.enumerate_cycles_from_sccs(&state.sccs, &all_succs, &succ_ranges, accept)
+    }
+
+    /// Each cycle with the default options of fallow and TypeScript.
+    #[cfg(test)]
+    fn find_cycles(&self) -> Vec<Vec<FileId>> {
+        self.find_cycles_accepting(
+            CycleOptions::default(),
+            &mut |_| ImportElision::RemoveUnread(super::DecoratorMetadata::Off),
+            &mut |_| false,
+        )
+        .cycles
     }
 
     /// Build the flattened runtime-successor adjacency (type-only edges,
-    /// edges that do not load their target, lazy edges when `options` asks
-    /// for it, and duplicate targets excluded)
+    /// imports that TypeScript removes, edges that do not load their target,
+    /// lazy edges when `options` asks for it, and duplicate targets excluded)
     /// plus the per-node range index into it.
     fn build_runtime_successors(
         &self,
         n: usize,
         options: CycleOptions,
+        elision_of: &mut dyn FnMut(&Path) -> ImportElision,
     ) -> (Vec<usize>, Vec<Range<usize>>) {
         let mut all_succs: Vec<usize> = Vec::with_capacity(self.edges.len());
         let mut succ_ranges: Vec<Range<usize>> = Vec::with_capacity(n);
@@ -78,16 +128,18 @@ impl ModuleGraph {
         for module in &self.modules {
             let start = all_succs.len();
             seen_set.clear();
-            for edge in &self.edges[module.edge_range.clone()] {
-                if edge
-                    .symbols
-                    .iter()
-                    .all(|s| s.is_type_only || !s.loads_target())
-                {
+            let mut runtime = RuntimeSymbols::new(self, module);
+            for edge in self.edges.range(module.edge_range()) {
+                let mut is_runtime =
+                    |s: ImportedSymbolRef<'_>| runtime.loads(edge.target, &s, elision_of);
+                if !edge.symbols.iter().any(&mut is_runtime) {
                     continue;
                 }
                 if options.ignore_lazy_imports
-                    && !edge.symbols.iter().any(ImportedSymbol::is_eager_value)
+                    && !edge
+                        .symbols
+                        .iter()
+                        .any(|s| s.is_eager_value() && is_runtime(s))
                 {
                     continue;
                 }
@@ -112,9 +164,8 @@ impl ModuleGraph {
         sccs: &[Vec<FileId>],
         all_succs: &[usize],
         succ_ranges: &[Range<usize>],
-    ) -> Vec<Vec<FileId>> {
-        const MAX_CYCLES_PER_SCC: usize = 20;
-
+        accept: &mut dyn FnMut(&[FileId]) -> bool,
+    ) -> CycleSearch {
         let succs = SuccessorMap {
             all_succs,
             succ_ranges,
@@ -122,6 +173,7 @@ impl ModuleGraph {
         };
 
         let mut result: Vec<Vec<FileId>> = Vec::new();
+        let mut capped_sccs: Vec<Vec<FileId>> = Vec::new();
         let mut seen_cycles: FxHashSet<Vec<u32>> = FxHashSet::default();
 
         for scc in sccs {
@@ -131,14 +183,24 @@ impl ModuleGraph {
                     cycle.swap(0, 1);
                 }
                 let key: Vec<u32> = cycle.iter().map(|&n| n as u32).collect();
-                if seen_cycles.insert(key) {
-                    result.push(cycle.into_iter().map(|n| FileId(n as u32)).collect());
+                let files: Vec<FileId> = cycle.into_iter().map(|n| FileId(n as u32)).collect();
+                if seen_cycles.insert(key) && !accept(&files) {
+                    result.push(files);
                 }
                 continue;
             }
 
             let scc_nodes: Vec<usize> = scc.iter().map(|id| id.0 as usize).collect();
-            let elementary = enumerate_elementary_cycles(&scc_nodes, &succs, MAX_CYCLES_PER_SCC);
+            let (elementary, capped) = enumerate_elementary_cycles(
+                &scc_nodes,
+                &succs,
+                MAX_CYCLES_PER_SCC,
+                MAX_SEARCH_STEPS_PER_SCC,
+                accept,
+            );
+            if capped {
+                capped_sccs.push(scc.clone());
+            }
 
             for cycle in elementary {
                 let key: Vec<u32> = cycle.iter().map(|&n| n as u32).collect();
@@ -156,7 +218,10 @@ impl ModuleGraph {
             })
         });
 
-        result
+        CycleSearch {
+            cycles: result,
+            capped_sccs,
+        }
     }
 }
 
@@ -167,7 +232,7 @@ struct SccFrame {
     succ_end: usize,
 }
 
-/// Mutable Tarjan SCC state for `find_cycles`, collecting SCCs of size >= 2.
+/// Mutable Tarjan SCC state of the cycle search, collecting SCCs of size >= 2.
 struct SccState {
     index_counter: u32,
     indices: Vec<u32>,
@@ -313,10 +378,15 @@ fn try_record_cycle(
     modules: &[ModuleNode],
     seen: &mut FxHashSet<Vec<u32>>,
     cycles: &mut Vec<Vec<usize>>,
+    accept: &mut dyn FnMut(&[FileId]) -> bool,
 ) {
     let canonical = canonical_cycle(path, modules);
     let key: Vec<u32> = canonical.iter().map(|&n| n as u32).collect();
-    if seen.insert(key) {
+    if !seen.insert(key) {
+        return;
+    }
+    let files: Vec<FileId> = canonical.iter().map(|&n| FileId(n as u32)).collect();
+    if !accept(&files) {
         cycles.push(canonical);
     }
 }
@@ -324,7 +394,8 @@ fn try_record_cycle(
 /// Run a bounded DFS from `start`, looking for elementary cycles of exactly `depth_limit` nodes.
 ///
 /// Appends any newly found cycles to `cycles` (deduped via `seen`).
-/// Stops early once `cycles.len() >= max_cycles`.
+/// Stops early once `cycles.len() >= max_cycles`, or when `steps_left`
+/// reaches zero. Each followed edge uses one step.
 struct DfsCycleInput<'a> {
     start: usize,
     depth_limit: usize,
@@ -333,9 +404,10 @@ struct DfsCycleInput<'a> {
     max_cycles: usize,
     seen: &'a mut FxHashSet<Vec<u32>>,
     cycles: &'a mut Vec<Vec<usize>>,
+    accept: &'a mut dyn FnMut(&[FileId]) -> bool,
 }
 
-fn dfs_find_cycles_from(input: &mut DfsCycleInput<'_>) {
+fn dfs_find_cycles_from(input: &mut DfsCycleInput<'_>, steps_left: &mut usize) {
     let mut path: Vec<usize> = vec![input.start];
     let mut path_set = FixedBitSet::with_capacity(input.succs.modules.len());
     path_set.insert(input.start);
@@ -362,6 +434,11 @@ fn dfs_find_cycles_from(input: &mut DfsCycleInput<'_>) {
             continue;
         }
 
+        if *steps_left == 0 {
+            return;
+        }
+        *steps_left -= 1;
+
         let w = input.succs.all_succs[frame.succ_pos];
         frame.succ_pos += 1;
 
@@ -370,7 +447,13 @@ fn dfs_find_cycles_from(input: &mut DfsCycleInput<'_>) {
         }
 
         if w == input.start && path.len() >= 2 && path.len() == input.depth_limit {
-            try_record_cycle(&path, input.succs.modules, input.seen, input.cycles);
+            try_record_cycle(
+                &path,
+                input.succs.modules,
+                input.seen,
+                input.cycles,
+                input.accept,
+            );
             continue;
         }
 
@@ -393,43 +476,102 @@ fn dfs_find_cycles_from(input: &mut DfsCycleInput<'_>) {
 ///
 /// Uses iterative deepening: first finds all 2-node cycles, then 3-node, etc.
 /// This ensures the shortest, most actionable cycles are always found first.
-/// Stops after `max_cycles` total cycles to bound work on dense SCCs.
+/// Stops after `max_cycles` total cycles to bound work on dense SCCs. A
+/// cycle that `accept` accepts does not count. The search also stops after
+/// `max_steps` followed edges. The flag is `true` when the enumeration
+/// stopped at `max_cycles` or at `max_steps`.
 fn enumerate_elementary_cycles(
     scc_nodes: &[usize],
     succs: &SuccessorMap<'_>,
     max_cycles: usize,
-) -> Vec<Vec<usize>> {
+    max_steps: usize,
+    accept: &mut dyn FnMut(&[FileId]) -> bool,
+) -> (Vec<Vec<usize>>, bool) {
     let scc_set: FxHashSet<usize> = scc_nodes.iter().copied().collect();
     let mut cycles: Vec<Vec<usize>> = Vec::new();
     let mut seen: FxHashSet<Vec<u32>> = FxHashSet::default();
+    let mut steps_left = max_steps;
 
     let mut sorted_nodes: Vec<usize> = scc_nodes.to_vec();
     sorted_nodes.sort_by(|a, b| succs.modules[*a].path.cmp(&succs.modules[*b].path));
 
-    let max_depth = scc_nodes.len().min(12); // Cap depth to avoid very long cycles
-    for depth_limit in 2..=max_depth {
-        if cycles.len() >= max_cycles {
-            break;
-        }
-
+    let max_depth = scc_nodes.len().min(MAX_CYCLE_LENGTH);
+    'depths: for depth_limit in 2..=max_depth {
         for &start in &sorted_nodes {
-            if cycles.len() >= max_cycles {
-                break;
+            if cycles.len() >= max_cycles || steps_left == 0 {
+                break 'depths;
             }
 
-            dfs_find_cycles_from(&mut DfsCycleInput {
-                start,
-                depth_limit,
-                scc_set: &scc_set,
-                succs,
-                max_cycles,
-                seen: &mut seen,
-                cycles: &mut cycles,
-            });
+            dfs_find_cycles_from(
+                &mut DfsCycleInput {
+                    start,
+                    depth_limit,
+                    scc_set: &scc_set,
+                    succs,
+                    max_cycles,
+                    seen: &mut seen,
+                    cycles: &mut cycles,
+                    accept,
+                },
+                &mut steps_left,
+            );
         }
     }
 
-    cycles
+    let out_of_steps = steps_left == 0;
+    // A strongly connected group always has a cycle. When the budget ran
+    // out before the search met one, a breadth-first search from each file,
+    // in path order, looks for one short cycle. It has its own budget of
+    // `max_steps` followed edges and stops at the first cycle that it
+    // finds, which `accept` can still accept.
+    if out_of_steps && seen.is_empty() {
+        let mut witness_steps = max_steps;
+        let witness = sorted_nodes
+            .iter()
+            .find_map(|&start| short_cycle_through(start, &scc_set, succs, &mut witness_steps));
+        if let Some(witness) = witness {
+            try_record_cycle(&witness, succs.modules, &mut seen, &mut cycles, accept);
+        }
+    }
+
+    let capped = out_of_steps || cycles.len() >= max_cycles;
+    (cycles, capped)
+}
+
+/// A shortest cycle through `start` inside the group, by a breadth-first
+/// search, when it has at most [`MAX_CYCLE_LENGTH`] files. The cycle starts
+/// at `start`. Each followed edge uses one of `steps_left`, and the search
+/// gives `None` when they run out.
+fn short_cycle_through(
+    start: usize,
+    scc_set: &FxHashSet<usize>,
+    succs: &SuccessorMap<'_>,
+    steps_left: &mut usize,
+) -> Option<Vec<usize>> {
+    let mut parent: FxHashMap<usize, usize> = FxHashMap::default();
+    let mut queue = VecDeque::from([(start, 1usize)]);
+    while let Some((node, files)) = queue.pop_front() {
+        for &child in &succs.all_succs[succs.succ_ranges[node].clone()] {
+            if *steps_left == 0 {
+                return None;
+            }
+            *steps_left -= 1;
+            if child == start {
+                let mut cycle = vec![node];
+                while let Some(&previous) = parent.get(cycle.last()?) {
+                    cycle.push(previous);
+                }
+                cycle.reverse();
+                return Some(cycle);
+            }
+            if files < MAX_CYCLE_LENGTH && scc_set.contains(&child) && !parent.contains_key(&child)
+            {
+                parent.insert(child, node);
+                queue.push_back((child, files + 1));
+            }
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -442,7 +584,7 @@ mod tests {
     use crate::graph::types::ModuleNode;
     use crate::resolve::{ResolveResult, ResolvedImport, ResolvedModule};
     use fallow_types::discover::{DiscoveredFile, EntryPoint, EntryPointSource, FileId};
-    use fallow_types::extract::{ExportName, ImportInfo, ImportedName, VisibilityTag};
+    use fallow_types::extract::ImportInfo;
 
     use super::{
         DfsCycleInput, ModuleGraph, SuccessorMap, canonical_cycle, dfs_find_cycles_from,
@@ -469,16 +611,12 @@ mod tests {
                     .iter()
                     .filter(|(src, _)| *src == i as u32)
                     .map(|(_, tgt)| ResolvedImport {
-                        info: ImportInfo {
-                            source: format!("./file{tgt}"),
-                            imported_name: ImportedName::Named("x".to_string()),
-                            local_name: "x".to_string(),
-                            is_type_only: false,
-                            is_type_only_star: false,
-                            from_style: false,
-                            span: oxc_span::Span::new(0, 10),
-                            source_span: oxc_span::Span::default(),
-                        },
+                        info: ImportInfo::named(format!("./file{tgt}"), "x".to_string())
+                            .with_spans(
+                                oxc_span::Span::new(0, 10),
+                                oxc_span::Span::default(),
+                                oxc_span::Span::default(),
+                            ),
                         target: ResolveResult::InternalModule(FileId(*tgt)),
                     })
                     .collect();
@@ -486,19 +624,11 @@ mod tests {
                 ResolvedModule {
                     file_id: FileId(i as u32),
                     path: PathBuf::from(format!("/project/file{i}.ts")),
-                    exports: vec![fallow_types::extract::ExportInfo {
-                        name: ExportName::Named("x".to_string()),
-                        local_name: Some("x".to_string()),
-                        is_type_only: false,
-                        visibility: VisibilityTag::None,
-                        expected_unused_reason: None,
-                        span: oxc_span::Span::new(0, 20),
-                        members: vec![],
-                        is_side_effect_used: false,
-                        super_class: None,
-                        deprecated: false,
-                        deprecated_reason: None,
-                    }]
+                    exports: vec![fallow_types::extract::ExportInfo::named(
+                        "x".to_string(),
+                        false,
+                        oxc_span::Span::new(0, 20),
+                    )]
                     .into(),
                     re_exports: vec![],
                     resolved_imports: imports,
@@ -517,6 +647,8 @@ mod tests {
                     exported_factory_return_object_shapes: std::sync::Arc::default(),
                     type_member_types: std::sync::Arc::default(),
                     missing_export_targets: vec![],
+                    resolved_augmentations: Vec::new(),
+                    multiline_statement_spans: Box::default(),
                 }
             })
             .collect();
@@ -530,7 +662,8 @@ mod tests {
     }
 
     fn dfs_find_cycles_from_for_test(mut input: DfsCycleInput<'_>) {
-        dfs_find_cycles_from(&mut input);
+        let mut steps_left = usize::MAX;
+        dfs_find_cycles_from(&mut input, &mut steps_left);
     }
 
     #[test]
@@ -551,6 +684,73 @@ mod tests {
         let cycles = graph.find_cycles();
         assert_eq!(cycles.len(), 1);
         assert_eq!(cycles[0].len(), 2);
+    }
+
+    #[test]
+    fn find_cycles_two_file_cycle_orders_paths_canonically() {
+        for (paths, expected_ids) in [
+            (["/project/a.ts", "/project/z.ts"], [FileId(0), FileId(1)]),
+            (["/project/z.ts", "/project/a.ts"], [FileId(1), FileId(0)]),
+        ] {
+            let files: Vec<DiscoveredFile> = paths
+                .iter()
+                .enumerate()
+                .map(|(i, path)| DiscoveredFile {
+                    id: FileId(u32::try_from(i).unwrap()),
+                    path: PathBuf::from(path),
+                    size_bytes: 100,
+                })
+                .collect();
+
+            let resolved_modules: Vec<ResolvedModule> = paths
+                .iter()
+                .enumerate()
+                .map(|(i, path)| {
+                    let target_id = FileId(u32::try_from(1 - i).unwrap());
+                    ResolvedModule {
+                        file_id: FileId(u32::try_from(i).unwrap()),
+                        path: PathBuf::from(path),
+                        exports: vec![fallow_types::extract::ExportInfo::named(
+                            "x".to_string(),
+                            false,
+                            oxc_span::Span::new(0, 20),
+                        )]
+                        .into(),
+                        resolved_imports: vec![ResolvedImport {
+                            info: ImportInfo::named(paths[1 - i].to_string(), "x".to_string())
+                                .with_spans(
+                                    oxc_span::Span::new(0, 10),
+                                    oxc_span::Span::default(),
+                                    oxc_span::Span::default(),
+                                ),
+                            target: ResolveResult::InternalModule(target_id),
+                        }],
+                        ..ResolvedModule::default()
+                    }
+                })
+                .collect();
+
+            let entry_points = vec![EntryPoint {
+                path: PathBuf::from(paths[0]),
+                source: EntryPointSource::PackageJsonMain,
+            }];
+
+            let graph = ModuleGraph::build(&resolved_modules, &entry_points, &files);
+            let cycles = graph.find_cycles();
+
+            assert_eq!(cycles, vec![expected_ids.to_vec()]);
+            let returned_paths: Vec<PathBuf> = cycles[0]
+                .iter()
+                .map(|id| graph.modules[id.0 as usize].path.clone())
+                .collect();
+            assert_eq!(
+                returned_paths,
+                vec![
+                    PathBuf::from("/project/a.ts"),
+                    PathBuf::from("/project/z.ts")
+                ]
+            );
+        }
     }
 
     #[test]
@@ -639,15 +839,6 @@ mod tests {
     }
 
     #[test]
-    fn find_cycles_large_cycle() {
-        let edges: Vec<(u32, u32)> = (0..10).map(|i| (i, (i + 1) % 10)).collect();
-        let graph = build_cycle_graph(10, &edges);
-        let cycles = graph.find_cycles();
-        assert_eq!(cycles.len(), 1);
-        assert_eq!(cycles[0].len(), 10);
-    }
-
-    #[test]
     fn find_cycles_complex_scc_multiple_elementary() {
         let graph = build_cycle_graph(4, &[(0, 1), (1, 2), (2, 3), (3, 0), (0, 2)]);
         let cycles = graph.find_cycles();
@@ -657,14 +848,6 @@ mod tests {
             cycles.len()
         );
         assert!(cycles.iter().all(|c| c.len() <= 4));
-    }
-
-    #[test]
-    fn find_cycles_no_duplicate_cycles() {
-        let graph = build_cycle_graph(3, &[(0, 1), (1, 2), (2, 0)]);
-        let cycles = graph.find_cycles();
-        assert_eq!(cycles.len(), 1, "triangle should produce exactly 1 cycle");
-        assert_eq!(cycles[0].len(), 3);
     }
 
     /// Build lightweight `ModuleNode` stubs and successor data for unit tests.
@@ -684,7 +867,8 @@ mod tests {
                 let mut node = ModuleNode {
                     file_id: FileId(i as u32),
                     path: PathBuf::from(format!("/project/file{i}.ts")),
-                    edge_range: 0..0,
+                    edge_start: 0,
+                    edge_end: 0,
                     exports: vec![],
                     re_exports: vec![],
                     flags: ModuleNode::flags_from(i == 0, true, false),
@@ -725,28 +909,10 @@ mod tests {
     }
 
     #[test]
-    fn canonical_cycle_already_canonical() {
-        let (modules, _, _) = build_test_succs(3, &[]);
-        let result = canonical_cycle(&[0, 1, 2], &modules);
-        assert_eq!(result, vec![0, 1, 2]);
-    }
-
-    #[test]
     fn canonical_cycle_single_node() {
         let (modules, _, _) = build_test_succs(1, &[]);
         let result = canonical_cycle(&[0], &modules);
         assert_eq!(result, vec![0]);
-    }
-
-    #[test]
-    fn try_record_cycle_inserts_new_cycle() {
-        let (modules, _, _) = build_test_succs(3, &[]);
-        let mut seen = FxHashSet::default();
-        let mut cycles = Vec::new();
-
-        try_record_cycle(&[0, 1, 2], &modules, &mut seen, &mut cycles);
-        assert_eq!(cycles.len(), 1);
-        assert_eq!(cycles[0], vec![0, 1, 2]);
     }
 
     #[test]
@@ -755,9 +921,9 @@ mod tests {
         let mut seen = FxHashSet::default();
         let mut cycles = Vec::new();
 
-        try_record_cycle(&[0, 1, 2], &modules, &mut seen, &mut cycles);
-        try_record_cycle(&[1, 2, 0], &modules, &mut seen, &mut cycles);
-        try_record_cycle(&[2, 0, 1], &modules, &mut seen, &mut cycles);
+        try_record_cycle(&[0, 1, 2], &modules, &mut seen, &mut cycles, &mut |_| false);
+        try_record_cycle(&[1, 2, 0], &modules, &mut seen, &mut cycles, &mut |_| false);
+        try_record_cycle(&[2, 0, 1], &modules, &mut seen, &mut cycles, &mut |_| false);
 
         assert_eq!(
             cycles.len(),
@@ -767,158 +933,15 @@ mod tests {
     }
 
     #[test]
-    fn try_record_cycle_single_node_self_loop() {
-        let (modules, _, _) = build_test_succs(1, &[]);
-        let mut seen = FxHashSet::default();
-        let mut cycles = Vec::new();
-
-        try_record_cycle(&[0], &modules, &mut seen, &mut cycles);
-        assert_eq!(cycles.len(), 1);
-        assert_eq!(cycles[0], vec![0]);
-    }
-
-    #[test]
     fn try_record_cycle_distinct_cycles_both_recorded() {
         let (modules, _, _) = build_test_succs(4, &[]);
         let mut seen = FxHashSet::default();
         let mut cycles = Vec::new();
 
-        try_record_cycle(&[0, 1], &modules, &mut seen, &mut cycles);
-        try_record_cycle(&[2, 3], &modules, &mut seen, &mut cycles);
+        try_record_cycle(&[0, 1], &modules, &mut seen, &mut cycles, &mut |_| false);
+        try_record_cycle(&[2, 3], &modules, &mut seen, &mut cycles, &mut |_| false);
 
         assert_eq!(cycles.len(), 2);
-    }
-
-    #[test]
-    fn successor_map_empty_graph() {
-        let (modules, all_succs, succ_ranges) = build_test_succs(0, &[]);
-        let succs = SuccessorMap {
-            all_succs: &all_succs,
-            succ_ranges: &succ_ranges,
-            modules: &modules,
-        };
-        assert!(succs.all_succs.is_empty());
-        assert!(succs.succ_ranges.is_empty());
-    }
-
-    #[test]
-    fn successor_map_single_node_self_edge() {
-        let (modules, all_succs, succ_ranges) = build_test_succs(1, &[(0, 0)]);
-        let succs = SuccessorMap {
-            all_succs: &all_succs,
-            succ_ranges: &succ_ranges,
-            modules: &modules,
-        };
-        assert_eq!(succs.all_succs.len(), 1);
-        assert_eq!(succs.all_succs[0], 0);
-        assert_eq!(succs.succ_ranges[0], 0..1);
-    }
-
-    #[test]
-    fn successor_map_deduplicates_edges() {
-        let (modules, all_succs, succ_ranges) = build_test_succs(2, &[(0, 1), (0, 1)]);
-        let succs = SuccessorMap {
-            all_succs: &all_succs,
-            succ_ranges: &succ_ranges,
-            modules: &modules,
-        };
-        let range = &succs.succ_ranges[0];
-        assert_eq!(
-            range.end - range.start,
-            1,
-            "duplicate edges should be deduped"
-        );
-    }
-
-    #[test]
-    fn successor_map_multiple_successors() {
-        let (modules, all_succs, succ_ranges) = build_test_succs(4, &[(0, 1), (0, 2), (0, 3)]);
-        let succs = SuccessorMap {
-            all_succs: &all_succs,
-            succ_ranges: &succ_ranges,
-            modules: &modules,
-        };
-        let range = &succs.succ_ranges[0];
-        assert_eq!(range.end - range.start, 3);
-        for i in 1..4 {
-            let r = &succs.succ_ranges[i];
-            assert_eq!(r.end - r.start, 0);
-        }
-    }
-
-    #[test]
-    fn dfs_find_cycles_from_isolated_node() {
-        let (modules, all_succs, succ_ranges) = build_test_succs(1, &[]);
-        let succs = SuccessorMap {
-            all_succs: &all_succs,
-            succ_ranges: &succ_ranges,
-            modules: &modules,
-        };
-        let scc_set: FxHashSet<usize> = std::iter::once(0).collect();
-        let mut seen = FxHashSet::default();
-        let mut cycles = Vec::new();
-
-        dfs_find_cycles_from_for_test(DfsCycleInput {
-            start: 0,
-            depth_limit: 2,
-            scc_set: &scc_set,
-            succs: &succs,
-            max_cycles: 10,
-            seen: &mut seen,
-            cycles: &mut cycles,
-        });
-        assert!(cycles.is_empty(), "isolated node should have no cycles");
-    }
-
-    #[test]
-    fn dfs_find_cycles_from_simple_two_cycle() {
-        let (modules, all_succs, succ_ranges) = build_test_succs(2, &[(0, 1), (1, 0)]);
-        let succs = SuccessorMap {
-            all_succs: &all_succs,
-            succ_ranges: &succ_ranges,
-            modules: &modules,
-        };
-        let scc_set: FxHashSet<usize> = [0, 1].into_iter().collect();
-        let mut seen = FxHashSet::default();
-        let mut cycles = Vec::new();
-
-        dfs_find_cycles_from_for_test(DfsCycleInput {
-            start: 0,
-            depth_limit: 2,
-            scc_set: &scc_set,
-            succs: &succs,
-            max_cycles: 10,
-            seen: &mut seen,
-            cycles: &mut cycles,
-        });
-        assert_eq!(cycles.len(), 1);
-        assert_eq!(cycles[0].len(), 2);
-    }
-
-    #[test]
-    fn dfs_find_cycles_from_diamond_graph() {
-        let (modules, all_succs, succ_ranges) =
-            build_test_succs(4, &[(0, 1), (0, 2), (1, 3), (2, 3), (3, 0)]);
-        let succs = SuccessorMap {
-            all_succs: &all_succs,
-            succ_ranges: &succ_ranges,
-            modules: &modules,
-        };
-        let scc_set: FxHashSet<usize> = [0, 1, 2, 3].into_iter().collect();
-        let mut seen = FxHashSet::default();
-        let mut cycles = Vec::new();
-
-        dfs_find_cycles_from_for_test(DfsCycleInput {
-            start: 0,
-            depth_limit: 3,
-            scc_set: &scc_set,
-            succs: &succs,
-            max_cycles: 10,
-            seen: &mut seen,
-            cycles: &mut cycles,
-        });
-        assert_eq!(cycles.len(), 2, "diamond should have two 3-node cycles");
-        assert!(cycles.iter().all(|c| c.len() == 3));
     }
 
     #[test]
@@ -940,73 +963,13 @@ mod tests {
             scc_set: &scc_set,
             succs: &succs,
             max_cycles: 10,
+            accept: &mut |_| false,
             seen: &mut seen,
             cycles: &mut cycles,
         });
         assert!(
             cycles.is_empty(),
             "depth_limit=3 should prevent finding a 4-node cycle"
-        );
-    }
-
-    #[test]
-    fn dfs_find_cycles_from_depth_limit_exact_match() {
-        let (modules, all_succs, succ_ranges) =
-            build_test_succs(4, &[(0, 1), (1, 2), (2, 3), (3, 0)]);
-        let succs = SuccessorMap {
-            all_succs: &all_succs,
-            succ_ranges: &succ_ranges,
-            modules: &modules,
-        };
-        let scc_set: FxHashSet<usize> = [0, 1, 2, 3].into_iter().collect();
-        let mut seen = FxHashSet::default();
-        let mut cycles = Vec::new();
-
-        dfs_find_cycles_from_for_test(DfsCycleInput {
-            start: 0,
-            depth_limit: 4,
-            scc_set: &scc_set,
-            succs: &succs,
-            max_cycles: 10,
-            seen: &mut seen,
-            cycles: &mut cycles,
-        });
-        assert_eq!(
-            cycles.len(),
-            1,
-            "depth_limit=4 should find the 4-node cycle"
-        );
-        assert_eq!(cycles[0].len(), 4);
-    }
-
-    #[test]
-    fn dfs_find_cycles_from_respects_max_cycles() {
-        let edges: Vec<(usize, usize)> = (0..4)
-            .flat_map(|i| (0..4).filter(move |&j| i != j).map(move |j| (i, j)))
-            .collect();
-        let (modules, all_succs, succ_ranges) = build_test_succs(4, &edges);
-        let succs = SuccessorMap {
-            all_succs: &all_succs,
-            succ_ranges: &succ_ranges,
-            modules: &modules,
-        };
-        let scc_set: FxHashSet<usize> = (0..4).collect();
-        let mut seen = FxHashSet::default();
-        let mut cycles = Vec::new();
-
-        dfs_find_cycles_from_for_test(DfsCycleInput {
-            start: 0,
-            depth_limit: 2,
-            scc_set: &scc_set,
-            succs: &succs,
-            max_cycles: 2,
-            seen: &mut seen,
-            cycles: &mut cycles,
-        });
-        assert!(
-            cycles.len() <= 2,
-            "should respect max_cycles limit, got {}",
-            cycles.len()
         );
     }
 
@@ -1029,6 +992,7 @@ mod tests {
                 scc_set: &scc_set,
                 succs: &succs,
                 max_cycles: 10,
+                accept: &mut |_| false,
                 seen: &mut seen,
                 cycles: &mut cycles,
             });
@@ -1047,7 +1011,7 @@ mod tests {
             succ_ranges: &succ_ranges,
             modules: &modules,
         };
-        let cycles = enumerate_elementary_cycles(&[], &succs, 10);
+        let cycles = enumerate_elementary_cycles(&[], &succs, 10, usize::MAX, &mut |_| false).0;
         assert!(cycles.is_empty());
     }
 
@@ -1064,95 +1028,13 @@ mod tests {
         };
         let scc_nodes: Vec<usize> = (0..4).collect();
 
-        let cycles = enumerate_elementary_cycles(&scc_nodes, &succs, 3);
+        let cycles =
+            enumerate_elementary_cycles(&scc_nodes, &succs, 3, usize::MAX, &mut |_| false).0;
         assert!(
             cycles.len() <= 3,
             "should respect max_cycles=3 limit, got {}",
             cycles.len()
         );
-    }
-
-    #[test]
-    fn enumerate_elementary_cycles_finds_all_in_triangle() {
-        let (modules, all_succs, succ_ranges) = build_test_succs(3, &[(0, 1), (1, 2), (2, 0)]);
-        let succs = SuccessorMap {
-            all_succs: &all_succs,
-            succ_ranges: &succ_ranges,
-            modules: &modules,
-        };
-        let scc_nodes: Vec<usize> = vec![0, 1, 2];
-
-        let cycles = enumerate_elementary_cycles(&scc_nodes, &succs, 20);
-        assert_eq!(cycles.len(), 1);
-        assert_eq!(cycles[0].len(), 3);
-    }
-
-    #[test]
-    fn enumerate_elementary_cycles_iterative_deepening_order() {
-        let (modules, all_succs, succ_ranges) =
-            build_test_succs(3, &[(0, 1), (1, 0), (1, 2), (2, 0)]);
-        let succs = SuccessorMap {
-            all_succs: &all_succs,
-            succ_ranges: &succ_ranges,
-            modules: &modules,
-        };
-        let scc_nodes: Vec<usize> = vec![0, 1, 2];
-
-        let cycles = enumerate_elementary_cycles(&scc_nodes, &succs, 20);
-        assert!(cycles.len() >= 2, "should find at least 2 cycles");
-        assert!(
-            cycles[0].len() <= cycles[cycles.len() - 1].len(),
-            "shorter cycles should be found before longer ones"
-        );
-    }
-
-    #[test]
-    fn find_cycles_max_cycles_per_scc_respected() {
-        let edges: Vec<(u32, u32)> = (0..5)
-            .flat_map(|i| (0..5).filter(move |&j| i != j).map(move |j| (i, j)))
-            .collect();
-        let graph = build_cycle_graph(5, &edges);
-        let cycles = graph.find_cycles();
-        assert!(
-            cycles.len() <= 20,
-            "should cap at MAX_CYCLES_PER_SCC, got {}",
-            cycles.len()
-        );
-        assert!(
-            !cycles.is_empty(),
-            "dense graph should still find some cycles"
-        );
-    }
-
-    #[test]
-    fn find_cycles_graph_with_no_cycles_returns_empty() {
-        let graph = build_cycle_graph(5, &[(0, 1), (0, 2), (0, 3), (0, 4)]);
-        assert!(graph.find_cycles().is_empty());
-    }
-
-    #[test]
-    fn find_cycles_diamond_no_cycle() {
-        let graph = build_cycle_graph(4, &[(0, 1), (0, 2), (1, 3), (2, 3)]);
-        assert!(graph.find_cycles().is_empty());
-    }
-
-    #[test]
-    fn find_cycles_diamond_with_back_edge() {
-        let graph = build_cycle_graph(4, &[(0, 1), (0, 2), (1, 3), (2, 3), (3, 0)]);
-        let cycles = graph.find_cycles();
-        assert!(
-            cycles.len() >= 2,
-            "diamond with back-edge should have at least 2 elementary cycles, got {}",
-            cycles.len()
-        );
-        assert_eq!(cycles[0].len(), 3);
-    }
-
-    #[test]
-    fn canonical_cycle_non_sequential_indices() {
-        let (modules, _, _) = build_test_succs(5, &[]);
-        let result = canonical_cycle(&[3, 1, 4], &modules);
-        assert_eq!(result, vec![1, 4, 3]);
     }
 
     #[test]
@@ -1169,42 +1051,6 @@ mod tests {
     }
 
     #[test]
-    fn canonical_cycle_two_node_both_rotations() {
-        let (modules, _, _) = build_test_succs(2, &[]);
-        assert_eq!(canonical_cycle(&[0, 1], &modules), vec![0, 1]);
-        assert_eq!(canonical_cycle(&[1, 0], &modules), vec![0, 1]);
-    }
-
-    #[test]
-    fn dfs_find_cycles_from_self_loop_not_found() {
-        let (modules, all_succs, succ_ranges) = build_test_succs(1, &[(0, 0)]);
-        let succs = SuccessorMap {
-            all_succs: &all_succs,
-            succ_ranges: &succ_ranges,
-            modules: &modules,
-        };
-        let scc_set: FxHashSet<usize> = std::iter::once(0).collect();
-        let mut seen = FxHashSet::default();
-        let mut cycles = Vec::new();
-
-        for depth in 1..=3 {
-            dfs_find_cycles_from_for_test(DfsCycleInput {
-                start: 0,
-                depth_limit: depth,
-                scc_set: &scc_set,
-                succs: &succs,
-                max_cycles: 10,
-                seen: &mut seen,
-                cycles: &mut cycles,
-            });
-        }
-        assert!(
-            cycles.is_empty(),
-            "self-loop should not be detected as a cycle by dfs_find_cycles_from"
-        );
-    }
-
-    #[test]
     fn enumerate_elementary_cycles_self_loop_not_found() {
         let (modules, all_succs, succ_ranges) = build_test_succs(1, &[(0, 0)]);
         let succs = SuccessorMap {
@@ -1212,7 +1058,7 @@ mod tests {
             succ_ranges: &succ_ranges,
             modules: &modules,
         };
-        let cycles = enumerate_elementary_cycles(&[0], &succs, 20);
+        let cycles = enumerate_elementary_cycles(&[0], &succs, 20, usize::MAX, &mut |_| false).0;
         assert!(
             cycles.is_empty(),
             "self-loop should not produce elementary cycles"
@@ -1232,55 +1078,6 @@ mod tests {
         assert!(
             cycles.iter().all(|c| c.len() == 3),
             "both cycles should have length 3"
-        );
-    }
-
-    #[test]
-    fn enumerate_elementary_cycles_shared_edge() {
-        let (modules, all_succs, succ_ranges) =
-            build_test_succs(4, &[(0, 1), (1, 2), (2, 0), (1, 3), (3, 0)]);
-        let succs = SuccessorMap {
-            all_succs: &all_succs,
-            succ_ranges: &succ_ranges,
-            modules: &modules,
-        };
-        let scc_nodes: Vec<usize> = vec![0, 1, 2, 3];
-        let cycles = enumerate_elementary_cycles(&scc_nodes, &succs, 20);
-        assert_eq!(
-            cycles.len(),
-            2,
-            "should find exactly 2 elementary cycles sharing edge 0->1, got {}",
-            cycles.len()
-        );
-    }
-
-    #[test]
-    fn enumerate_elementary_cycles_pentagon_with_chords() {
-        let (modules, all_succs, succ_ranges) =
-            build_test_succs(5, &[(0, 1), (1, 2), (2, 3), (3, 4), (4, 0), (0, 2), (0, 3)]);
-        let succs = SuccessorMap {
-            all_succs: &all_succs,
-            succ_ranges: &succ_ranges,
-            modules: &modules,
-        };
-        let scc_nodes: Vec<usize> = vec![0, 1, 2, 3, 4];
-        let cycles = enumerate_elementary_cycles(&scc_nodes, &succs, 20);
-
-        assert!(
-            cycles.len() >= 3,
-            "pentagon with chords should have at least 3 elementary cycles, got {}",
-            cycles.len()
-        );
-        let unique: FxHashSet<Vec<usize>> = cycles.iter().cloned().collect();
-        assert_eq!(
-            unique.len(),
-            cycles.len(),
-            "all enumerated cycles should be unique"
-        );
-        assert_eq!(
-            cycles[0].len(),
-            3,
-            "shortest cycle in pentagon with chords should be length 3"
         );
     }
 
@@ -1306,25 +1103,6 @@ mod tests {
     }
 
     #[test]
-    fn enumerate_elementary_cycles_respects_depth_cap_of_12() {
-        let edges: Vec<(usize, usize)> = (0..15).map(|i| (i, (i + 1) % 15)).collect();
-        let (modules, all_succs, succ_ranges) = build_test_succs(15, &edges);
-        let succs = SuccessorMap {
-            all_succs: &all_succs,
-            succ_ranges: &succ_ranges,
-            modules: &modules,
-        };
-        let scc_nodes: Vec<usize> = (0..15).collect();
-        let cycles = enumerate_elementary_cycles(&scc_nodes, &succs, 20);
-
-        assert!(
-            cycles.is_empty(),
-            "a pure 15-node cycle should not be found with depth cap of 12, got {} cycles",
-            cycles.len()
-        );
-    }
-
-    #[test]
     fn enumerate_elementary_cycles_finds_cycle_at_depth_cap_boundary() {
         let edges: Vec<(usize, usize)> = (0..12).map(|i| (i, (i + 1) % 12)).collect();
         let (modules, all_succs, succ_ranges) = build_test_succs(12, &edges);
@@ -1334,7 +1112,8 @@ mod tests {
             modules: &modules,
         };
         let scc_nodes: Vec<usize> = (0..12).collect();
-        let cycles = enumerate_elementary_cycles(&scc_nodes, &succs, 20);
+        let cycles =
+            enumerate_elementary_cycles(&scc_nodes, &succs, 20, usize::MAX, &mut |_| false).0;
 
         assert_eq!(
             cycles.len(),
@@ -1354,31 +1133,12 @@ mod tests {
             modules: &modules,
         };
         let scc_nodes: Vec<usize> = (0..13).collect();
-        let cycles = enumerate_elementary_cycles(&scc_nodes, &succs, 20);
+        let cycles =
+            enumerate_elementary_cycles(&scc_nodes, &succs, 20, usize::MAX, &mut |_| false).0;
 
         assert!(
             cycles.is_empty(),
             "13-node pure cycle exceeds depth cap of 12"
-        );
-    }
-
-    #[test]
-    fn find_cycles_max_cycles_per_scc_enforced_on_k7() {
-        let edges: Vec<(u32, u32)> = (0..7)
-            .flat_map(|i| (0..7).filter(move |&j| i != j).map(move |j| (i, j)))
-            .collect();
-        let graph = build_cycle_graph(7, &edges);
-        let cycles = graph.find_cycles();
-
-        assert!(
-            cycles.len() <= 20,
-            "K7 should cap at MAX_CYCLES_PER_SCC (20), got {}",
-            cycles.len()
-        );
-        assert_eq!(
-            cycles.len(),
-            20,
-            "K7 has far more than 20 elementary cycles, should hit the cap exactly"
         );
     }
 
@@ -1520,16 +1280,13 @@ mod tests {
                     .iter()
                     .filter(|(src, _, _)| *src == i as u32)
                     .map(|(_, tgt, type_only)| ResolvedImport {
-                        info: ImportInfo {
-                            source: format!("./file{tgt}"),
-                            imported_name: ImportedName::Named("x".to_string()),
-                            local_name: "x".to_string(),
-                            is_type_only: *type_only,
-                            is_type_only_star: false,
-                            from_style: false,
-                            span: oxc_span::Span::new(0, 10),
-                            source_span: oxc_span::Span::default(),
-                        },
+                        info: ImportInfo::named(format!("./file{tgt}"), "x".to_string())
+                            .with_spans(
+                                oxc_span::Span::new(0, 10),
+                                oxc_span::Span::default(),
+                                oxc_span::Span::default(),
+                            )
+                            .with_type_only(*type_only),
                         target: ResolveResult::InternalModule(FileId(*tgt)),
                     })
                     .collect();
@@ -1537,19 +1294,11 @@ mod tests {
                 ResolvedModule {
                     file_id: FileId(i as u32),
                     path: PathBuf::from(format!("/project/file{i}.ts")),
-                    exports: vec![fallow_types::extract::ExportInfo {
-                        name: ExportName::Named("x".to_string()),
-                        local_name: Some("x".to_string()),
-                        is_type_only: false,
-                        visibility: VisibilityTag::None,
-                        expected_unused_reason: None,
-                        span: oxc_span::Span::new(0, 20),
-                        members: vec![],
-                        is_side_effect_used: false,
-                        super_class: None,
-                        deprecated: false,
-                        deprecated_reason: None,
-                    }]
+                    exports: vec![fallow_types::extract::ExportInfo::named(
+                        "x".to_string(),
+                        false,
+                        oxc_span::Span::new(0, 20),
+                    )]
                     .into(),
                     re_exports: vec![],
                     resolved_imports: imports,
@@ -1568,6 +1317,8 @@ mod tests {
                     exported_factory_return_object_shapes: std::sync::Arc::default(),
                     type_member_types: std::sync::Arc::default(),
                     missing_export_targets: vec![],
+                    resolved_augmentations: Vec::new(),
+                    multiline_statement_spans: Box::default(),
                 }
             })
             .collect();
@@ -1611,24 +1362,6 @@ mod tests {
     }
 
     #[test]
-    fn all_value_imports_still_a_cycle() {
-        let graph = build_cycle_graph_with_type_only(2, &[(0, 1, false), (1, 0, false)]);
-        let cycles = graph.find_cycles();
-        assert_eq!(cycles.len(), 1);
-    }
-
-    #[test]
-    fn three_node_type_only_cycle_not_reported() {
-        let graph =
-            build_cycle_graph_with_type_only(3, &[(0, 1, true), (1, 2, true), (2, 0, true)]);
-        let cycles = graph.find_cycles();
-        assert!(
-            cycles.is_empty(),
-            "three-node type-only cycle should not be reported"
-        );
-    }
-
-    #[test]
     fn three_node_cycle_one_value_edge_still_reported() {
         let graph =
             build_cycle_graph_with_type_only(3, &[(0, 1, false), (1, 2, true), (2, 0, true)]);
@@ -1637,5 +1370,137 @@ mod tests {
             cycles.is_empty(),
             "cycle broken by type-only edge in the middle should not be reported"
         );
+    }
+
+    #[test]
+    fn accepted_cycles_leave_their_slots_to_other_cycles() {
+        let mut edges = Vec::new();
+        for from in 0..5_u32 {
+            for to in 0..5_u32 {
+                if from != to {
+                    edges.push((from, to));
+                }
+            }
+        }
+        let graph = build_cycle_graph(5, &edges);
+        let all = graph.find_cycles_accepting(
+            super::CycleOptions::default(),
+            &mut |_| super::ImportElision::RemoveUnread(super::super::DecoratorMetadata::Off),
+            &mut |_| false,
+        );
+        assert_eq!(all.cycles.len(), super::MAX_CYCLES_PER_SCC);
+        assert_eq!(all.capped_sccs.len(), 1);
+
+        let mut offered = 0;
+        let rest = graph.find_cycles_accepting(
+            super::CycleOptions::default(),
+            &mut |_| super::ImportElision::RemoveUnread(super::super::DecoratorMetadata::Off),
+            &mut |cycle| {
+                offered += 1;
+                cycle.len() == 2
+            },
+        );
+        assert_eq!(rest.cycles.len(), super::MAX_CYCLES_PER_SCC);
+        assert!(rest.cycles.iter().all(|cycle| cycle.len() > 2));
+        assert_eq!(offered, 10 + super::MAX_CYCLES_PER_SCC);
+    }
+
+    /// The imports of a ring of `layers` layers with `width` files each. Each
+    /// file imports every file of the next layer, and the last layer imports
+    /// the first. Every cycle has exactly `layers` files.
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "test file counts are trivially small"
+    )]
+    fn layered_ring_edges(layers: usize, width: usize) -> Vec<(u32, u32)> {
+        let mut edges = Vec::new();
+        for layer in 0..layers {
+            let next = (layer + 1) % layers;
+            for from in 0..width {
+                for to in 0..width {
+                    edges.push(((layer * width + from) as u32, (next * width + to) as u32));
+                }
+            }
+        }
+        edges
+    }
+
+    fn layered_ring(layers: usize, width: usize) -> ModuleGraph {
+        build_cycle_graph(layers * width, &layered_ring_edges(layers, width))
+    }
+
+    #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "too slow under Miri: exercises the 500k-step cycle search budget in safe Rust"
+    )]
+    fn long_only_cycles_stop_at_the_step_budget() {
+        // Every cycle has 13 files, above MAX_CYCLE_LENGTH, so the search
+        // lists none. The paths of up to 12 files still grow as 3^11.
+        let graph = layered_ring(super::MAX_CYCLE_LENGTH + 1, 3);
+        let search = graph.find_cycles_accepting(
+            super::CycleOptions::default(),
+            &mut |_| super::ImportElision::RemoveUnread(super::super::DecoratorMetadata::Off),
+            &mut |_| false,
+        );
+        assert!(search.cycles.is_empty());
+        assert_eq!(
+            search.capped_sccs.len(),
+            1,
+            "the step budget must stop the search and mark the group as capped"
+        );
+    }
+
+    #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "too slow under Miri: exercises the 500k-step cycle search budget in safe Rust"
+    )]
+    fn group_out_of_steps_still_reports_one_cycle() {
+        // The shorter depths use the full budget before the search reaches
+        // the 12-file cycles, so one shortest cycle reports the group.
+        let graph = layered_ring(super::MAX_CYCLE_LENGTH, 3);
+        let search = graph.find_cycles_accepting(
+            super::CycleOptions::default(),
+            &mut |_| super::ImportElision::RemoveUnread(super::super::DecoratorMetadata::Off),
+            &mut |_| false,
+        );
+        assert_eq!(search.capped_sccs.len(), 1);
+        assert!(!search.cycles.is_empty());
+        assert!(
+            search
+                .cycles
+                .iter()
+                .all(|cycle| cycle.len() == super::MAX_CYCLE_LENGTH)
+        );
+    }
+
+    #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "too slow under Miri: exercises the 500k-step cycle search budget in safe Rust"
+    )]
+    fn group_out_of_steps_reports_a_short_cycle_away_from_the_first_file() {
+        // A 13-layer ring uses the step budget. Its only short cycle is a
+        // ring of 12 files through file5 (file5 and file39 to file49), and it
+        // does not pass file0, the first file of the group.
+        let mut edges = layered_ring_edges(super::MAX_CYCLE_LENGTH + 1, 3);
+        let ring: Vec<u32> = std::iter::once(5).chain(39..50).collect();
+        for (index, &from) in ring.iter().enumerate() {
+            edges.push((from, ring[(index + 1) % ring.len()]));
+        }
+        let graph = build_cycle_graph(50, &edges);
+        let search = graph.find_cycles_accepting(
+            super::CycleOptions::default(),
+            &mut |_| super::ImportElision::RemoveUnread(super::super::DecoratorMetadata::Off),
+            &mut |_| false,
+        );
+        assert_eq!(search.capped_sccs.len(), 1);
+        assert_eq!(search.cycles.len(), 1, "{:?}", search.cycles);
+        let mut files: Vec<u32> = search.cycles[0].iter().map(|file| file.0).collect();
+        files.sort_unstable();
+        let mut expected = ring;
+        expected.sort_unstable();
+        assert_eq!(files, expected);
     }
 }

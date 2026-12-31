@@ -22,16 +22,13 @@ fn graph_with_import_from(
         exports: vec![].into(),
         re_exports: vec![],
         resolved_imports: vec![ResolvedImport {
-            info: ImportInfo {
-                source: package.to_string(),
-                imported_name: ImportedName::Named("thing".to_string()),
-                local_name: "thing".to_string(),
-                is_type_only,
-                is_type_only_star: false,
-                from_style: false,
-                span: oxc_span::Span::new(0, 20),
-                source_span: oxc_span::Span::default(),
-            },
+            info: ImportInfo::named(package.to_string(), "thing".to_string())
+                .with_spans(
+                    oxc_span::Span::new(0, 20),
+                    oxc_span::Span::default(),
+                    oxc_span::Span::default(),
+                )
+                .with_type_only(is_type_only),
             target: ResolveResult::NpmPackage(package.to_string()),
         }],
         resolved_dynamic_imports: vec![],
@@ -49,6 +46,8 @@ fn graph_with_import_from(
         exported_factory_return_object_shapes: std::sync::Arc::default(),
         type_member_types: std::sync::Arc::default(),
         missing_export_targets: vec![],
+        resolved_augmentations: Vec::new(),
+        multiline_statement_spans: Box::default(),
     }];
     let graph = ModuleGraph::build(&resolved_modules, &entry_points, &files);
     (graph, resolved_modules)
@@ -259,16 +258,11 @@ fn dev_dep_not_flagged_when_importing_file_is_unreachable() {
             exports: vec![].into(),
             re_exports: vec![],
             resolved_imports: vec![ResolvedImport {
-                info: ImportInfo {
-                    source: "enquirer".to_string(),
-                    imported_name: ImportedName::Named("prompt".to_string()),
-                    local_name: "prompt".to_string(),
-                    is_type_only: false,
-                    is_type_only_star: false,
-                    from_style: false,
-                    span: oxc_span::Span::new(0, 20),
-                    source_span: oxc_span::Span::default(),
-                },
+                info: ImportInfo::named("enquirer".to_string(), "prompt".to_string()).with_spans(
+                    oxc_span::Span::new(0, 20),
+                    oxc_span::Span::default(),
+                    oxc_span::Span::default(),
+                ),
                 target: ResolveResult::NpmPackage("enquirer".to_string()),
             }],
             resolved_dynamic_imports: vec![],
@@ -286,6 +280,8 @@ fn dev_dep_not_flagged_when_importing_file_is_unreachable() {
             exported_factory_return_object_shapes: std::sync::Arc::default(),
             type_member_types: std::sync::Arc::default(),
             missing_export_targets: vec![],
+            resolved_augmentations: Vec::new(),
+            multiline_statement_spans: Box::default(),
         }];
         let graph = ModuleGraph::build(&resolved_modules, &entry_points, &files);
         (graph, resolved_modules)
@@ -301,11 +297,8 @@ fn dev_dep_not_flagged_when_importing_file_is_unreachable() {
     );
 }
 
-/// A framework's own packages are build-time tooling, and the plugin that
-/// recognizes the framework already declares which they are. Every sibling
-/// dependency rule reads that declaration; this one used to skip it, so a
-/// scaffold that keeps its framework in devDependencies (which is what the
-/// SvelteKit scaffold generates) was told to promote the framework itself.
+/// SvelteKit scaffolds list `@sveltejs/kit` in `devDependencies`.
+/// A route may import it without a promotion finding when the plugin identifies it as tooling.
 #[test]
 fn plugin_declared_framework_tooling_is_not_promoted() {
     let (graph, _) = graph_with_import_from(

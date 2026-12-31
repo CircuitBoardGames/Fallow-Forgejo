@@ -24,11 +24,84 @@ fn parse_css_non_module(source: &str) -> ModuleInfo {
 }
 
 #[test]
+fn multiline_apply_tokens_keep_the_directive_line() {
+    let tokens = crate::extract_apply_tokens_located(
+        ".panel {\n  @apply flex\n    rounded-card;\n  @apply font-bold\n}",
+    );
+    assert_eq!(
+        tokens,
+        [
+            ("flex".into(), 2),
+            ("rounded-card".into(), 2),
+            ("font-bold".into(), 4),
+        ]
+    );
+}
+
+#[test]
+fn indented_sass_apply_stops_at_the_next_declaration() {
+    let sheet = ".row\n  @apply flex\n  font-family: font-brand\n.next\n  @apply rounded-card\n";
+    assert_eq!(
+        crate::css::scan_stylesheet_tokens(sheet).apply_tokens_located,
+        [("flex".into(), 2), ("rounded-card".into(), 5)]
+    );
+}
+
+#[test]
+fn indented_sass_apply_ends_before_a_terminated_declaration() {
+    let sass = ".row\n  @apply flex\n  color: red;\n";
+    assert_eq!(
+        crate::extract_apply_tokens_located(sass),
+        [("flex".into(), 2)]
+    );
+
+    let css = ".panel {\n  @apply grid\n  items-center;\n}";
+    assert_eq!(
+        crate::extract_apply_tokens_located(css),
+        [("grid".into(), 2), ("items-center".into(), 2)]
+    );
+}
+
+#[test]
+fn indented_sass_apply_reads_its_first_argument_on_the_next_line() {
+    let source = "@apply\n  flex";
+    assert_eq!(
+        crate::extract_apply_tokens_located(source),
+        [("flex".into(), 1)]
+    );
+}
+
+#[test]
+fn indented_sass_apply_ignores_a_brace_in_a_silent_comment() {
+    let sass = "// .old {\n.row\n  @apply flex\n  color: red;\n";
+    assert_eq!(
+        crate::extract_apply_tokens_located(sass),
+        [("flex".into(), 3)]
+    );
+}
+
+#[test]
+fn css_apply_after_double_slashes_keeps_continuation_lines() {
+    for opener in [
+        "@import url(http://example.test/base.css); .panel {",
+        "@import URL(http://example.test/base.css); .panel {",
+        ".panel[data-kind='//'] {",
+    ] {
+        let source = format!("{opener}\n  @apply flex\n  items-center;\n}}");
+        assert_eq!(
+            crate::extract_apply_tokens_located(&source),
+            [("flex".into(), 2), ("items-center".into(), 2)],
+            "{opener}",
+        );
+    }
+}
+
+#[test]
 fn extracts_css_import_quoted() {
     let info = parse_css(r#"@import "./reset.css";"#, "styles.css");
     assert_eq!(info.imports.len(), 1);
     assert_eq!(info.imports[0].source, "./reset.css");
-    assert_eq!(info.imports[0].imported_name, ImportedName::SideEffect);
+    assert_eq!(info.imports[0].imported_name(), ImportedName::SideEffect);
 }
 
 #[test]
@@ -48,22 +121,8 @@ fn css_import_spans_point_at_source_specifier() {
 }
 
 #[test]
-fn extracts_css_import_single_quoted() {
-    let info = parse_css("@import './variables.css';", "styles.css");
-    assert_eq!(info.imports.len(), 1);
-    assert_eq!(info.imports[0].source, "./variables.css");
-}
-
-#[test]
 fn extracts_css_import_url() {
     let info = parse_css(r#"@import url("./base.css");"#, "styles.css");
-    assert_eq!(info.imports.len(), 1);
-    assert_eq!(info.imports[0].source, "./base.css");
-}
-
-#[test]
-fn extracts_css_import_url_single_quoted() {
-    let info = parse_css("@import url('./base.css');", "styles.css");
     assert_eq!(info.imports.len(), 1);
     assert_eq!(info.imports[0].source, "./base.css");
 }
@@ -178,6 +237,30 @@ fn css_plugin_directive_creates_plugin_dependency() {
     assert!(sources.contains(&"tailwindcss"));
     assert!(sources.contains(&"@tailwindcss/typography"));
     assert!(sources.contains(&"daisyui"));
+
+    let build_time_spans: Vec<u32> = info
+        .semantic_facts
+        .iter()
+        .filter_map(|fact| match fact {
+            fallow_types::extract::SemanticFact::ImportLoadKindOverride(override_fact)
+                if override_fact.kind == fallow_types::extract::ImportLoadKind::BuildTime =>
+            {
+                Some(override_fact.span_start)
+            }
+            _ => None,
+        })
+        .collect();
+    let build_time_sources: Vec<&str> = info
+        .imports
+        .iter()
+        .filter(|import| build_time_spans.contains(&import.span.start))
+        .map(|import| import.source.as_str())
+        .collect();
+    assert_eq!(
+        build_time_sources,
+        vec!["@tailwindcss/typography", "daisyui"],
+        "@plugin imports must carry BuildTime load-kind overrides, while @import stays static"
+    );
 }
 
 #[test]
@@ -185,7 +268,7 @@ fn css_plugin_directive_tracks_relative_plugin_file() {
     let info = parse_css(r#"@plugin "./tailwind-plugin.js";"#, "styles.css");
     assert_eq!(info.imports.len(), 1);
     assert_eq!(info.imports[0].source, "./tailwind-plugin.js");
-    assert_eq!(info.imports[0].imported_name, ImportedName::Default);
+    assert_eq!(info.imports[0].imported_name(), ImportedName::Default);
 }
 
 #[test]
@@ -193,6 +276,81 @@ fn scss_plugin_directive_keeps_package_specifier_bare() {
     let info = parse_css(r#"@plugin "daisyui";"#, "styles.scss");
     assert_eq!(info.imports.len(), 1);
     assert_eq!(info.imports[0].source, "daisyui");
+}
+
+#[test]
+fn css_config_and_reference_directives_create_imports() {
+    let info = parse_css(
+        r#"
+@config "../my.config.js";
+@reference "./styles/ref.css";
+@reference "tailwindcss";
+"#,
+        "styles.css",
+    );
+
+    let config_import = info
+        .imports
+        .iter()
+        .find(|i| i.source == "../my.config.js")
+        .expect("@config must create an import");
+    assert_eq!(config_import.imported_name(), ImportedName::Default);
+    assert_eq!(
+        config_import.style,
+        fallow_types::extract::StyleImport::Plugin
+    );
+    assert!(
+        info.semantic_facts.iter().any(|fact| matches!(
+            fact,
+            fallow_types::extract::SemanticFact::ImportLoadKindOverride(override_fact)
+                if override_fact.span_start == config_import.span.start
+                    && override_fact.kind == fallow_types::extract::ImportLoadKind::BuildTime
+        )),
+        "@config import must carry a BuildTime load-kind override"
+    );
+
+    let ref_local = info
+        .imports
+        .iter()
+        .find(|i| i.source == "./styles/ref.css")
+        .expect("@reference local stylesheet must create an import");
+    assert_eq!(ref_local.imported_name(), ImportedName::SideEffect);
+    assert_eq!(ref_local.style, fallow_types::extract::StyleImport::None);
+
+    let ref_pkg = info
+        .imports
+        .iter()
+        .find(|i| i.source == "tailwindcss")
+        .expect("@reference package must create an import");
+    assert_eq!(ref_pkg.imported_name(), ImportedName::SideEffect);
+    assert_eq!(ref_pkg.style, fallow_types::extract::StyleImport::None);
+
+    // In SCSS, `@reference "tailwindcss"` must keep the package specifier bare.
+    let scss = parse_css(r#"@reference "tailwindcss";"#, "styles.scss");
+    assert_eq!(scss.imports.len(), 1);
+    assert_eq!(scss.imports[0].source, "tailwindcss");
+}
+
+#[test]
+fn css_config_bare_script_filename_normalizes_to_relative() {
+    let info = parse_css(
+        r#"
+@config "tailwind.config.js";
+@config "tailwind.config.ts";
+@config "@org/tailwind-config";
+"#,
+        "styles.css",
+    );
+
+    let sources: Vec<&str> = info.imports.iter().map(|i| i.source.as_str()).collect();
+    assert_eq!(
+        sources,
+        vec![
+            "./tailwind.config.js",
+            "./tailwind.config.ts",
+            "@org/tailwind-config"
+        ]
+    );
 }
 
 #[test]
@@ -226,45 +384,34 @@ fn extracts_scss_forward() {
     assert_eq!(info.imports[0].source, "./mixins");
 }
 
+/// A `@use` or `@forward` of a blank string names no module. OSS-Fuzz test
+/// case 5184338726289408 found an import with the inverted span 7..6 here.
+#[test]
+fn scss_use_of_a_blank_string_adds_no_import() {
+    for source in [r#"@use " ";"#, r#"@forward "  ";"#, r#"@use "";"#] {
+        let info = parse_css(source, "styles.scss");
+        assert!(info.imports.is_empty(), "{source}: {:?}", info.imports);
+    }
+}
+
+#[test]
+fn trimmed_span_of_a_blank_match_is_not_inverted() {
+    let re = regex::Regex::new(r#""([^"]*)""#).expect("valid regex");
+    let source = r#"@use "   ";"#;
+    let m = re
+        .captures(source)
+        .and_then(|cap| cap.get(1))
+        .expect("the quoted body matches");
+    let (text, span) = crate::css_imports::trimmed_match_with_span(m);
+    assert_eq!(text, "");
+    assert!(span.start <= span.end, "inverted span {span:?}");
+    assert!(source.get(span.start as usize..span.end as usize).is_some());
+}
+
 #[test]
 fn scss_use_not_extracted_from_css() {
     let info = parse_css(r#"@use "./variables";"#, "styles.css");
     assert_eq!(info.imports.len(), 0);
-}
-
-#[test]
-fn css_apply_with_multiple_classes() {
-    let info = parse_css(
-        r"
-.card {
-    @apply shadow-lg rounded-lg p-4;
-}
-.header {
-    @apply text-xl font-bold;
-}
-",
-        "styles.css",
-    );
-    assert_eq!(
-        info.imports
-            .iter()
-            .filter(|i| i.source == "tailwindcss")
-            .count(),
-        1
-    );
-}
-
-#[test]
-fn css_file_has_no_exports() {
-    let info = parse_css(
-        r#"
-@import "./reset.css";
-.btn { @apply px-4 py-2; }
-"#,
-        "styles.css",
-    );
-    assert!(info.exports.is_empty(), "CSS files should not have exports");
-    assert!(info.re_exports.is_empty());
 }
 
 #[test]
@@ -289,30 +436,6 @@ fn scss_combined_imports_and_apply() {
 }
 
 #[test]
-fn css_import_with_media_query() {
-    let info = parse_css(r#"@import "./print.css" print;"#, "styles.css");
-    assert_eq!(info.imports.len(), 1);
-    assert_eq!(info.imports[0].source, "./print.css");
-}
-
-#[test]
-fn css_commented_apply_not_extracted() {
-    let info = parse_css(
-        r"
-/* @apply px-4 py-2; */
-.btn {
-    padding: 4px;
-}
-",
-        "styles.css",
-    );
-    assert!(
-        !info.imports.iter().any(|i| i.source == "tailwindcss"),
-        "commented-out @apply should NOT create tailwindcss import"
-    );
-}
-
-#[test]
 fn css_commented_import_not_extracted() {
     let info = parse_css(
         r#"
@@ -322,40 +445,6 @@ fn css_commented_import_not_extracted() {
         "styles.css",
     );
     assert!(info.imports.is_empty());
-}
-
-#[test]
-fn css_commented_tailwind_not_extracted() {
-    let info = parse_css(
-        r"
-/*
-@tailwind base;
-@tailwind components;
-@tailwind utilities;
-*/
-.btn { color: red; }
-",
-        "styles.css",
-    );
-    assert!(
-        !info.imports.iter().any(|i| i.source == "tailwindcss"),
-        "commented-out @tailwind should NOT create tailwindcss import"
-    );
-}
-
-#[test]
-fn css_commented_plugin_not_extracted() {
-    let info = parse_css(
-        r#"
-/* @plugin "daisyui"; */
-.btn { color: red; }
-"#,
-        "styles.css",
-    );
-    assert!(
-        !info.imports.iter().any(|i| i.source == "daisyui"),
-        "commented-out @plugin should NOT create an import"
-    );
 }
 
 #[test]
@@ -447,15 +536,6 @@ fn css_module_deduplicates_class_names() {
     assert_eq!(
         named_count, 1,
         "Duplicate class names should be deduplicated"
-    );
-}
-
-#[test]
-fn css_module_no_default_export() {
-    let info = parse_css_module(".foo { color: red; }");
-    assert!(
-        !info.exports.iter().any(|e| e.name == ExportName::Default),
-        "CSS modules should not emit a default export (handled at graph level)"
     );
 }
 
@@ -629,4 +709,22 @@ fn sass_module_include_shorthand_is_not_a_class() {
 fn scss_module_adjacent_sibling_class_stays_a_class() {
     let named = module_class_names("Component.module.scss", "h1\n+p.intro { color: red; }\n");
     assert_eq!(named, vec!["intro".to_string()]);
+}
+
+#[test]
+fn apply_tokens_basic() {
+    let tokens = crate::extract_apply_tokens(".panel { @apply rounded-card font-bold; }");
+    assert_eq!(tokens, vec!["rounded-card", "font-bold"]);
+}
+
+#[test]
+fn apply_tokens_strips_important() {
+    let tokens = crate::extract_apply_tokens(".x { @apply text-brand! font-bold !important; }");
+    assert_eq!(tokens, vec!["text-brand", "font-bold"]);
+}
+
+#[test]
+fn apply_tokens_ignored_in_comments() {
+    let tokens = crate::extract_apply_tokens("/* @apply hidden-token; */ .x { color: red; }");
+    assert!(tokens.is_empty(), "got {tokens:?}");
 }

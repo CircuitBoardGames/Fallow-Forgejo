@@ -1,7 +1,6 @@
 #![allow(
-    clippy::unwrap_used,
     clippy::expect_used,
-    reason = "tests use unwrap and expect to keep fixture setup concise"
+    reason = "tests use expect to keep fixture setup concise"
 )]
 
 //! Parity guard for the multicall binary.
@@ -46,14 +45,6 @@ fn fallow_cli_binary() -> PathBuf {
     fallow
 }
 
-fn is_semver(token: &str) -> bool {
-    let parts: Vec<&str> = token.split('.').collect();
-    parts.len() == 3
-        && parts
-            .iter()
-            .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
-}
-
 #[test]
 fn version_matches_cli_and_keeps_fallow_shape() {
     let multicall = env!("CARGO_BIN_EXE_fallow-multicall");
@@ -84,17 +75,9 @@ fn version_matches_cli_and_keeps_fallow_shape() {
 
     let stdout = String::from_utf8(multicall_out.stdout).expect("utf8 version output");
     let first_line = stdout.lines().next().unwrap_or_default();
-    // The VS Code binary-skew probe parses exactly `fallow X.Y.Z`.
-    let mut tokens = first_line.split(' ');
-    assert_eq!(
-        tokens.next(),
-        Some("fallow"),
-        "version line must start with `fallow`: {first_line:?}"
-    );
-    assert!(
-        tokens.next().is_some_and(is_semver),
-        "version line must be `fallow X.Y.Z`: {first_line:?}"
-    );
+    // The VS Code binary-skew probe parses exactly `fallow <version>`. A
+    // release candidate has a prerelease part in its version.
+    assert_eq!(first_line, concat!("fallow ", env!("CARGO_PKG_VERSION")));
 }
 
 #[test]
@@ -103,7 +86,7 @@ fn real_command_matches_cli() {
     let cli = fallow_cli_binary();
     // Human-format `explain` is fully deterministic; the JSON envelope carries a
     // per-run `analysis_run_id` that would differ between any two invocations.
-    let args = ["explain", "unused-files"];
+    let args = ["explain", "unused-file"];
 
     let multicall_out = Command::new(multicall)
         .args(args)

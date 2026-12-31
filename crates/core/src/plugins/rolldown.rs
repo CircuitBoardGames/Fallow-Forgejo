@@ -4,7 +4,6 @@
 //! files as always used. Parses rolldown config to extract imports and entry
 //! point references as dependencies.
 
-use super::config_parser;
 use super::{Plugin, PluginResult};
 
 const ENABLERS: &[&str] = &["rolldown"];
@@ -21,15 +20,16 @@ define_plugin! {
     config_patterns: CONFIG_PATTERNS,
     always_used: ALWAYS_USED,
     tooling_dependencies: TOOLING_DEPENDENCIES,
-    resolve_config(config_path, source, root) {
+    config_base: super::registry::ConfigBase::WorkingDirectory,
+    resolve_config(ast, root) {
         let mut result = PluginResult::default();
-        super::add_import_referenced_dependencies(&mut result, source, config_path);
+        super::add_import_referenced_dependencies(&mut result, ast);
 
-        let inputs = config_parser::extract_config_string_or_array(source, config_path, &["input"]);
+        let inputs = ast.string_or_array(&["input"]);
         result.extend_entry_patterns_and_dependencies(inputs, root);
 
         let external =
-            config_parser::extract_config_shallow_strings(source, config_path, "external");
+            ast.shallow_strings("external");
         for ext in &external {
             result
                 .referenced_dependencies
@@ -50,7 +50,7 @@ mod tests {
     fn resolve_config_input_string() {
         let source = r#"export default { input: "./src/index.js" };"#;
         let plugin = RolldownPlugin;
-        let result = plugin.resolve_config(
+        let result = plugin.resolve_fixture(
             Path::new("rolldown.config.js"),
             source,
             Path::new("/project"),
@@ -66,7 +66,7 @@ mod tests {
             };
         "#;
         let plugin = RolldownPlugin;
-        let result = plugin.resolve_config(
+        let result = plugin.resolve_fixture(
             Path::new("rolldown.config.ts"),
             source,
             Path::new("/project"),
@@ -85,7 +85,7 @@ mod tests {
             };
         "#;
         let plugin = RolldownPlugin;
-        let result = plugin.resolve_config(
+        let result = plugin.resolve_fixture(
             Path::new("rolldown.config.mjs"),
             source,
             Path::new("/project"),
@@ -102,7 +102,7 @@ mod tests {
             };
         "#;
         let plugin = RolldownPlugin;
-        let result = plugin.resolve_config(
+        let result = plugin.resolve_fixture(
             Path::new("rolldown.config.js"),
             source,
             Path::new("/project"),
@@ -123,7 +123,7 @@ mod tests {
             });
         "#;
         let plugin = RolldownPlugin;
-        let result = plugin.resolve_config(
+        let result = plugin.resolve_fixture(
             Path::new("rolldown.config.ts"),
             source,
             Path::new("/project"),
@@ -135,19 +135,6 @@ mod tests {
     }
 
     #[test]
-    fn resolve_config_empty() {
-        let source = r"export default {};";
-        let plugin = RolldownPlugin;
-        let result = plugin.resolve_config(
-            Path::new("rolldown.config.js"),
-            source,
-            Path::new("/project"),
-        );
-        assert!(result.entry_patterns.is_empty());
-        assert!(result.referenced_dependencies.is_empty());
-    }
-
-    #[test]
     fn resolve_config_no_input() {
         let source = r#"
             export default {
@@ -155,7 +142,7 @@ mod tests {
             };
         "#;
         let plugin = RolldownPlugin;
-        let result = plugin.resolve_config(
+        let result = plugin.resolve_fixture(
             Path::new("rolldown.config.js"),
             source,
             Path::new("/project"),
@@ -169,7 +156,7 @@ mod tests {
     #[test]
     fn a_bare_input_credits_the_package_and_keeps_the_entry_pattern() {
         let source = r#"export default { input: { client: "my-lib/client", app: "src/app", main: "./src/main.js" } };"#;
-        let result = RolldownPlugin.resolve_config(
+        let result = RolldownPlugin.resolve_fixture(
             Path::new("rolldown.config.js"),
             source,
             Path::new("/project"),

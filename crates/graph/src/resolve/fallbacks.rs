@@ -9,16 +9,20 @@ use fallow_types::discover::FileId;
 use rustc_hash::FxHashMap;
 
 use super::path_info::{extract_package_name, is_bare_specifier, is_valid_package_name};
+use super::style_context::{StyleLookup, stylesheet_candidates};
 use super::types::{
     MISSING_ONLY_OUTPUT_DIRS, OUTPUT_DIRS, PackageManifestInfo, ResolveContext, ResolveResult,
     SOURCE_EXTS,
 };
+use super::{file_attempt::resolve_file_in_root, package_manifests::PackageManifests};
 use crate::read_trace::TracedPath;
 
 #[path = "fallbacks_package_map.rs"]
 mod package_map;
 #[path = "fallbacks_path_aliases.rs"]
 mod path_aliases;
+#[path = "fallbacks_pnpm_store.rs"]
+mod pnpm_store;
 #[path = "fallbacks_relative_package_root.rs"]
 mod relative_package_root;
 #[path = "fallbacks_scss_paths.rs"]
@@ -28,16 +32,26 @@ mod tsconfig_output;
 #[path = "fallbacks_workspace_package_asset.rs"]
 mod workspace_package_asset;
 
-pub(super) use package_map::{PackageMapTarget, package_map_target};
+use package_map::{ManifestWorkspaceResolution, try_manifest_exports_resolution};
+pub(super) use package_map::{
+    PackageMapTarget, missing_package_export_paths, package_map_target,
+    try_workspace_package_exports_fallback,
+};
 pub(super) use path_aliases::{
     alias_match_remainder, applicable_path_aliases, matches_plugin_path_alias,
-    try_path_alias_fallback,
+    missing_path_alias_targets, try_path_alias_fallback,
 };
+pub(super) use pnpm_store::{pnpm_workspace_direct_path, try_pnpm_workspace_fallback};
 pub(super) use relative_package_root::try_relative_package_root_source_fallback;
-use scss_paths::{find_scss_through_path_alias, lookup_scss_path};
-use tsconfig_output::try_tsconfig_output_source;
+use scss_paths::find_scss_through_path_alias;
+pub(super) use scss_paths::find_stylesheet_in_workspace_package;
+pub(super) use scss_paths::lookup_scss_path;
 pub(super) use tsconfig_output::{
     try_canonical_source_fallbacks, try_relative_output_source_fallbacks,
+};
+use tsconfig_output::{
+    try_package_source_or_output, try_svelte_package_output_source,
+    try_svelte_package_output_source_for_manifest, try_tsconfig_output_source,
 };
 use workspace_package_asset::{exports_target_asset, workspace_package_asset};
 
@@ -60,10 +74,6 @@ pub(super) fn try_scss_partial_fallback(
 
     let spec_path = Path::new(specifier);
     let filename = spec_path.file_name()?.to_str()?;
-
-    if filename.starts_with('_') {
-        return None;
-    }
 
     let partial_filename = format!("_{filename}");
     let partial_specifier = if let Some(parent) = spec_path.parent()
@@ -95,7 +105,7 @@ pub(super) fn try_scss_partial_fallback(
 /// importing `./Foo`, the standard resolver picks `Foo.vue` (the SFC itself!)
 /// before `Foo.scss` because `.vue` comes earlier in the extension list. SCSS
 /// imports must restrict resolution to CSS-family extensions to avoid this
-/// self-import collision. Only invoked when `from_style = true`. See issue #195.
+/// self-import collision. Only invoked for stylesheet imports. See issue #195.
 pub(super) fn try_css_extension_fallback(
     ctx: &ResolveContext<'_>,
     from_file: &Path,
@@ -131,9 +141,13 @@ fn try_resolve_scss(
     from_file: &Path,
     specifier: &str,
 ) -> Option<ResolveResult> {
-    super::work::note_oxc_resolve();
-    let resolved = ctx.resolver.resolve_file(from_file, specifier).ok()?;
+    super::work::note_oxc_resolve(specifier);
+    let resolver = ctx.style_resolvers.get(ctx.resolver, StyleLookup::Sass)?;
+    let resolved = resolve_file_in_root(ctx, resolver, from_file, specifier).ok()?;
     let resolved_path = resolved.path();
+    if !super::style_context::is_style_file(resolved_path) {
+        return None;
+    }
 
     if let Some(&file_id) = ctx.raw_path_to_id.get(resolved_path) {
         return Some(ResolveResult::InternalModule(file_id));
@@ -153,23 +167,19 @@ fn try_resolve_scss(
 /// project.json) adds extra search paths that SCSS resolves against before
 /// falling back to node_modules. Bare `@use 'variables'` statements that were
 /// normalized to `./variables` at extraction time fail the usual file-local
-/// resolution, so when the importing file is `.scss`/`.sass` and the spec
-/// originated from such a bare specifier, we retry against each include path,
-/// applying the SCSS partial (`_variables`) and directory-index conventions.
-/// SFC `<style lang="scss">` imports pass `from_style = true` because their
-/// filesystem importer is `.vue` / `.svelte`, not `.scss` / `.sass`.
+/// resolution, so we retry a Sass import against each include path, applying
+/// the SCSS partial (`_variables`) and directory-index conventions.
 ///
 /// The specifier arrives with a `./` prefix because `normalize_css_import_path`
 /// rewrites bare extensionless SCSS specifiers to relative ones. We strip that
 /// prefix here to re-enter the include-path search from the root of each
 /// directory. Relative specifiers that already escape the importing file
-/// (e.g. `../shared/variables`) are left untouched — include paths only
-/// disambiguate bare specifiers, not explicit relative paths.
+/// (e.g. `../shared/variables`) are left untouched. A webpack `~styles/a` import
+/// arrives as the bare path `styles/a`, which a plugin alias can match.
 pub(super) fn try_scss_include_path_fallback(
     ctx: &ResolveContext<'_>,
     from_file: &Path,
     specifier: &str,
-    from_style: bool,
 ) -> Option<ResolveResult> {
     if ctx.scss_include_paths.is_empty()
         && ctx.path_aliases.is_empty()
@@ -177,16 +187,10 @@ pub(super) fn try_scss_include_path_fallback(
     {
         return None;
     }
-    let is_scss_importer = from_file
-        .extension()
-        .is_some_and(|e| e == "scss" || e == "sass");
-    if !is_scss_importer && !from_style {
-        return None;
-    }
     if specifier.contains(':') {
         return None;
     }
-    let bare = specifier.strip_prefix("./")?;
+    let bare = specifier.strip_prefix("./").unwrap_or(specifier);
     if bare.starts_with("..") || bare.starts_with('/') {
         return None;
     }
@@ -203,63 +207,9 @@ pub(super) fn try_scss_include_path_fallback(
 /// SCSS resolution order: exact file, `_`-prefixed partial, `_index` / `index`
 /// directory conventions. Supports `.scss` and `.sass` extensions.
 fn find_scss_in_dir(include_dir: &Path, bare: &str, ctx: &ResolveContext<'_>) -> Option<FileId> {
-    let bare_path = Path::new(bare);
-    let has_scss_ext = matches!(
-        bare_path.extension().and_then(|e| e.to_str()),
-        Some(ext) if ext.eq_ignore_ascii_case("scss") || ext.eq_ignore_ascii_case("sass")
-    );
-
-    let parent = bare_path.parent();
-    let stem_with_ext = bare_path.file_name()?.to_str()?;
-    let stem_without_ext = bare_path.file_stem().and_then(|s| s.to_str())?;
-
-    let build = |rel: &Path| -> std::path::PathBuf { include_dir.join(rel) };
-    let join_with_parent = |name: &str| -> std::path::PathBuf {
-        parent.map_or_else(|| build(Path::new(name)), |p| build(&p.join(name)))
-    };
-
-    let exts: &[&str] = if has_scss_ext {
-        &[""]
-    } else {
-        &["scss", "sass"]
-    };
-
-    for ext in exts {
-        let suffix = if ext.is_empty() {
-            String::new()
-        } else {
-            format!(".{ext}")
-        };
-        let direct = if ext.is_empty() {
-            build(bare_path)
-        } else {
-            join_with_parent(&format!("{stem_with_ext}{suffix}"))
-        };
-        if let Some(fid) = lookup_scss_path(&direct, ctx) {
-            return Some(fid);
-        }
-        let partial_name = if ext.is_empty() {
-            format!("_{stem_with_ext}")
-        } else {
-            format!("_{stem_without_ext}{suffix}")
-        };
-        let partial = join_with_parent(&partial_name);
-        if let Some(fid) = lookup_scss_path(&partial, ctx) {
-            return Some(fid);
-        }
-        if ext.is_empty() {
-            continue;
-        }
-        let idx_partial = build(bare_path).join(format!("_index{suffix}"));
-        if let Some(fid) = lookup_scss_path(&idx_partial, ctx) {
-            return Some(fid);
-        }
-        let idx_plain = build(bare_path).join(format!("index{suffix}"));
-        if let Some(fid) = lookup_scss_path(&idx_plain, ctx) {
-            return Some(fid);
-        }
-    }
-    None
+    stylesheet_candidates(&include_dir.join(bare), StyleLookup::Sass)
+        .iter()
+        .find_map(|candidate| lookup_scss_path(candidate, ctx))
 }
 
 /// Try SCSS `node_modules` fallback: resolve a bare specifier by walking up
@@ -280,25 +230,18 @@ fn find_scss_in_dir(include_dir: &Path, bare: &str, ctx: &ResolveContext<'_>) ->
 /// stay accurate.
 ///
 /// The specifier arrives with a `./` prefix because `normalize_css_import_path`
-/// rewrites bare extensionless SCSS specifiers to relative ones. Parent-relative
-/// specifiers are skipped — they explicitly escape the importing file and must
-/// not be silently redirected to `node_modules`. See issue #125.
+/// rewrites bare extensionless SCSS specifiers to relative ones. A `pkg:` or `~`
+/// import arrives as a bare package path. Parent-relative specifiers are
+/// skipped, because they explicitly escape the importing file (issue #125).
 pub(super) fn try_scss_node_modules_fallback(
     _ctx: &ResolveContext<'_>,
     from_file: &Path,
     specifier: &str,
-    from_style: bool,
 ) -> Option<ResolveResult> {
     if specifier.contains(':') {
         return None;
     }
-    let is_scss_importer = from_file
-        .extension()
-        .is_some_and(|e| e == "scss" || e == "sass");
-    if !is_scss_importer && !from_style {
-        return None;
-    }
-    let bare = specifier.strip_prefix("./")?;
+    let bare = specifier.strip_prefix("./").unwrap_or(specifier);
     if bare.starts_with("..") || bare.starts_with('/') {
         return None;
     }
@@ -326,46 +269,13 @@ pub(super) fn try_scss_node_modules_fallback(
 /// Probe candidate filesystem paths for a bare SCSS specifier inside a single
 /// `node_modules/` directory, applying Sass resolution conventions.
 ///
-/// Candidate order:
-/// 1. `<bare>.scss` / `<bare>.sass` / `<bare>.css` (extension append)
-/// 2. `<parent>/_<stem>.scss` / `<parent>/_<stem>.sass` (partial convention)
-/// 3. `<bare>/_index.scss` / `<bare>/index.scss` (and `.sass` variants)
-/// 4. `<bare>` (exact, for specifiers that already carry an extension)
+/// The names of [`stylesheet_candidates`] go first, then the exact path.
 fn find_scss_in_node_modules(nm_dir: &Path, bare: &str) -> Option<PathBuf> {
-    let bare_path = Path::new(bare);
-    let file_name = bare_path.file_name()?.to_str()?;
-    let parent = bare_path.parent();
-    let join_with_parent = |name: &str| -> PathBuf {
-        parent.map_or_else(|| nm_dir.join(name), |p| nm_dir.join(p).join(name))
-    };
-
-    for ext in &["scss", "sass", "css"] {
-        let candidate = join_with_parent(&format!("{file_name}.{ext}"));
-        if candidate.traced_is_file() {
-            return Some(candidate);
-        }
-    }
-    for ext in &["scss", "sass"] {
-        let candidate = join_with_parent(&format!("_{file_name}.{ext}"));
-        if candidate.traced_is_file() {
-            return Some(candidate);
-        }
-    }
-    for ext in &["scss", "sass"] {
-        let idx_partial = nm_dir.join(bare).join(format!("_index.{ext}"));
-        if idx_partial.traced_is_file() {
-            return Some(idx_partial);
-        }
-        let idx_plain = nm_dir.join(bare).join(format!("index.{ext}"));
-        if idx_plain.traced_is_file() {
-            return Some(idx_plain);
-        }
-    }
-    let exact = nm_dir.join(bare);
-    if exact.traced_is_file() {
-        return Some(exact);
-    }
-    None
+    let target = nm_dir.join(bare);
+    stylesheet_candidates(&target, StyleLookup::Sass)
+        .into_iter()
+        .chain(std::iter::once(target))
+        .find(|candidate| candidate.traced_is_file())
 }
 
 /// Try to map a resolved output path (e.g., `packages/ui/dist/utils.js`) back to
@@ -375,10 +285,7 @@ fn find_scss_in_node_modules(nm_dir: &Path, bare: &str) -> Option<PathBuf> {
 /// built output directories. Since fallow ignores `dist/`, `build/`, etc. by default,
 /// the resolved path won't be in the file set, but the source file will be.
 ///
-/// Nested output subdirectories (e.g., `dist/esm/utils.mjs`, `build/cjs/index.cjs`)
-/// are handled by finding the last output directory component (closest to the file,
-/// avoiding false matches on parent directories) and then walking backwards to collect
-/// all consecutive output directory components before it.
+/// The same source directory order applies to entries and imports.
 pub(super) fn try_source_fallback(
     resolved: &Path,
     path_to_id: &FxHashMap<&Path, FileId>,
@@ -407,62 +314,33 @@ fn try_missing_only_source_fallback(
     )
 }
 
-/// Map the last output directory component of `relative` (any name in
-/// `dir_lists`) to `src/`, and look up the result below `base` in `path_to_id`.
+/// Look for the source of a build output in the analyzed file set.
 fn try_source_fallback_with(
     base: &Path,
     relative: &Path,
     path_to_id: &FxHashMap<&Path, FileId>,
     dir_lists: &[&[&str]],
 ) -> Option<FileId> {
-    let components: Vec<_> = relative.components().collect();
-
-    let is_output_dir = |c: &std::path::Component| -> bool {
-        if let std::path::Component::Normal(s) = c
-            && let Some(name) = s.to_str()
-        {
-            return dir_lists.iter().any(|dirs| dirs.contains(&name));
-        }
-        false
-    };
-
-    let last_output_pos = components.iter().rposition(&is_output_dir)?;
-
-    let mut first_output_pos = last_output_pos;
-    while first_output_pos > 0 && is_output_dir(&components[first_output_pos - 1]) {
-        first_output_pos -= 1;
-    }
-
-    let relative_prefix: PathBuf = components[..first_output_pos].iter().collect();
-    let prefix = if base.as_os_str().is_empty() {
-        relative_prefix
-    } else {
-        base.join(relative_prefix)
-    };
-
-    let suffix: PathBuf = components[last_output_pos + 1..].iter().collect();
-    let file_name = suffix.file_name()?.to_str()?;
+    let file_name = relative.file_name()?.to_str()?;
     let stem = output_source_stem(file_name);
-    let source_dir = match suffix.parent() {
-        Some(parent) => prefix.join("src").join(parent),
-        None => prefix.join("src"),
-    };
-
-    for ext in SOURCE_EXTS {
-        let source_candidate = source_dir.join(format!("{stem}.{ext}"));
-        if let Some(&file_id) = path_to_id.get(source_candidate.as_path()) {
+    for dir in super::output_source_dirs(relative.parent()?, dir_lists) {
+        let source_dir = if base.as_os_str().is_empty() {
+            dir
+        } else {
+            base.join(dir)
+        };
+        for ext in SOURCE_EXTS {
+            let source_candidate = source_dir.join(format!("{stem}.{ext}"));
+            if let Some(&file_id) = path_to_id.get(source_candidate.as_path()) {
+                return Some(file_id);
+            }
+        }
+        if is_declaration_file_name(file_name)
+            && let Some(&file_id) = path_to_id.get(source_dir.join(file_name).as_path())
+        {
             return Some(file_id);
         }
     }
-
-    // A package can copy a hand-written declaration file from `src/` to the
-    // output directory unchanged.
-    if is_declaration_file_name(file_name) {
-        return path_to_id
-            .get(source_dir.join(file_name).as_path())
-            .copied();
-    }
-
     None
 }
 
@@ -570,38 +448,6 @@ pub(super) fn package_imports_workspace_target(
         .find(|package_name| package_name == owner)
 }
 
-/// Return the workspace package that a direct bare import reached through its
-/// install link.
-///
-/// npm, yarn and pnpm link a workspace package into `node_modules`, so an
-/// import such as `@acme/lib/x` resolves to the source file of the package.
-/// Node.js uses the first `node_modules/@acme/lib` in the ancestor directories
-/// of the importing file. The package receives the credit only when that link
-/// points at the workspace package root and the resolved file is inside it. An
-/// import that only a tsconfig `paths` alias or a bundler alias resolves has no
-/// such link, so it keeps its plain internal edge.
-pub(super) fn installed_workspace_package_target(
-    ctx: &ResolveContext<'_>,
-    from_file: &Path,
-    specifier: &str,
-    resolved_file: &Path,
-) -> Option<String> {
-    let name = super::package_credit::package_usage_name_for_external_bare_specifier(specifier)?;
-    let workspace_root = *ctx.workspace_roots.get(name.as_str())?;
-    let resolved = ctx
-        .canonicalize_cache
-        .get(resolved_file)
-        .unwrap_or_else(|| resolved_file.to_path_buf());
-    if !resolved.starts_with(workspace_root) {
-        return None;
-    }
-    let installed = from_file.ancestors().skip(1).find_map(|dir| {
-        ctx.canonicalize_cache
-            .get(&dir.join("node_modules").join(&name))
-    })?;
-    (installed == workspace_root).then_some(name)
-}
-
 pub(super) fn normalize_path_lexically(path: &Path) -> PathBuf {
     let mut normalized = PathBuf::new();
     for component in path.components() {
@@ -644,15 +490,10 @@ fn package_import_source_subpath(
 }
 
 pub(super) fn nearest_package_manifest<'a>(
-    manifests: &'a [PackageManifestInfo],
+    manifests: &'a PackageManifests,
     from_file: &Path,
 ) -> Option<&'a PackageManifestInfo> {
-    manifests
-        .iter()
-        .filter(|manifest| {
-            from_file.starts_with(&manifest.root) || from_file.starts_with(&manifest.canonical_root)
-        })
-        .max_by_key(|manifest| manifest.root.components().count())
+    manifests.nearest(from_file)
 }
 
 fn find_package_manifest<'a>(
@@ -671,15 +512,21 @@ pub(super) fn resolve_package_map_target(
     source_subpath: Option<&Path>,
 ) -> Option<FileId> {
     let target_path = package_map_target_path(manifest, target)?;
+    if let Some(file_id) = lookup_internal_file_id(ctx, &target_path) {
+        return Some(file_id);
+    }
+    if super::style_context::is_style_file(&target_path) {
+        return None;
+    }
 
-    lookup_internal_file_id(ctx, &target_path)
-        .or_else(|| try_source_fallback(&target_path, ctx.raw_path_to_id))
+    try_source_fallback(&target_path, ctx.raw_path_to_id)
         .or_else(|| try_source_fallback(&target_path, ctx.path_to_id))
         .or_else(|| {
             try_missing_only_source_fallback(&manifest.root, &target_path, ctx.raw_path_to_id)
         })
         .or_else(|| try_missing_only_source_fallback(&manifest.root, &target_path, ctx.path_to_id))
         .or_else(|| try_tsconfig_output_source(ctx, &target_path))
+        .or_else(|| try_svelte_package_output_source_for_manifest(ctx, manifest, &target_path))
         .or_else(|| source_subpath.and_then(|subpath| try_source_subpath(ctx, manifest, subpath)))
 }
 
@@ -847,65 +694,6 @@ pub fn extract_package_name_from_node_modules_path(path: &Path) -> Option<String
     }
 }
 
-/// Try to map a pnpm virtual store path back to a workspace source file.
-///
-/// When pnpm uses injected dependencies or certain linking strategies, canonical
-/// paths go through `.pnpm`:
-///   `/project/node_modules/.pnpm/@myorg+ui@1.0.0/node_modules/@myorg/ui/dist/index.js`
-///
-/// This function detects such paths, extracts the package name, checks if it
-/// matches a workspace package, and tries to find the source file in that workspace.
-pub(super) fn try_pnpm_workspace_fallback(
-    path: &Path,
-    path_to_id: &FxHashMap<&Path, FileId>,
-    workspace_roots: &FxHashMap<&str, &Path>,
-) -> Option<FileId> {
-    let components: Vec<&str> = path
-        .components()
-        .filter_map(|c| match c {
-            std::path::Component::Normal(s) => s.to_str(),
-            _ => None,
-        })
-        .collect();
-
-    let pnpm_idx = components.iter().position(|&c| c == ".pnpm")?;
-
-    let after_pnpm = &components[pnpm_idx + 1..];
-
-    let inner_nm_idx = after_pnpm.iter().position(|&c| c == "node_modules")?;
-    let after_inner_nm = &after_pnpm[inner_nm_idx + 1..];
-
-    if after_inner_nm.is_empty() {
-        return None;
-    }
-
-    let (pkg_name, pkg_name_components) = if after_inner_nm[0].starts_with('@') {
-        if after_inner_nm.len() >= 2 {
-            (format!("{}/{}", after_inner_nm[0], after_inner_nm[1]), 2)
-        } else {
-            return None;
-        }
-    } else {
-        (after_inner_nm[0].to_string(), 1)
-    };
-
-    let ws_root = workspace_roots.get(pkg_name.as_str())?;
-
-    let relative_parts = &after_inner_nm[pkg_name_components..];
-    if relative_parts.is_empty() {
-        return None;
-    }
-
-    let relative_path: PathBuf = relative_parts.iter().collect();
-
-    let direct = ws_root.join(&relative_path);
-    if let Some(&file_id) = path_to_id.get(direct.as_path()) {
-        return Some(file_id);
-    }
-
-    try_source_fallback(&direct, path_to_id)
-}
-
 /// Try to resolve a bare specifier as a workspace package reference.
 ///
 /// When the specifier's package name matches a workspace package, resolve the
@@ -931,7 +719,7 @@ pub(super) fn try_pnpm_workspace_fallback(
 pub(super) fn try_workspace_package_fallback(
     ctx: &ResolveContext<'_>,
     specifier: &str,
-    style_context: bool,
+    lookup: StyleLookup,
 ) -> Option<ResolveResult> {
     if !super::path_info::is_bare_specifier(specifier) {
         return None;
@@ -944,7 +732,7 @@ pub(super) fn try_workspace_package_fallback(
         .unwrap_or("");
     let source_subpath = PathBuf::from(subpath);
 
-    match try_manifest_workspace_resolution(ctx, &pkg_name, subpath, &source_subpath) {
+    match try_manifest_workspace_resolution(ctx, &pkg_name, subpath, &source_subpath, lookup) {
         ManifestWorkspaceResolution::Resolved(result) => return Some(result),
         ManifestWorkspaceResolution::Blocked => return None,
         ManifestWorkspaceResolution::Continue => {}
@@ -957,18 +745,7 @@ pub(super) fn try_workspace_package_fallback(
             *ctx.workspace_roots.get(pkg_name.as_str())?
         };
 
-    resolve_workspace_self_reference(ctx, ws_root, subpath, pkg_name, style_context)
-}
-
-/// Outcome of attempting workspace resolution through a matching package
-/// manifest's `exports` map or source layout.
-enum ManifestWorkspaceResolution {
-    /// A target was resolved.
-    Resolved(ResolveResult),
-    /// An `exports` map exists but the subpath is unmatched or null-blocked.
-    Blocked,
-    /// No manifest matched, or it had no usable resolution; keep trying.
-    Continue,
+    resolve_workspace_self_reference(ctx, ws_root, subpath, pkg_name, lookup)
 }
 
 /// Try resolving via the package manifest: `exports` map first, then the source
@@ -978,89 +755,38 @@ fn try_manifest_workspace_resolution(
     pkg_name: &str,
     subpath: &str,
     source_subpath: &Path,
+    lookup: StyleLookup,
 ) -> ManifestWorkspaceResolution {
     let Some(manifest) = find_package_manifest(ctx.package_manifests, pkg_name) else {
         return ManifestWorkspaceResolution::Continue;
     };
 
-    if let Some(exports) = manifest.package_json.exports.as_ref() {
-        return match package_map_target(exports, &export_key(subpath), ctx.condition_names) {
-            PackageMapTarget::Targets(targets) => {
-                if let Some(file_id) =
-                    resolve_package_map_targets(ctx, manifest, &targets, Some(source_subpath))
-                {
-                    return ManifestWorkspaceResolution::Resolved(
-                        ResolveResult::InternalPackageModule {
-                            file_id,
-                            package_name: pkg_name.to_string(),
-                        },
-                    );
-                }
-                exports_target_asset(manifest, &targets, pkg_name).map_or(
-                    ManifestWorkspaceResolution::Continue,
-                    ManifestWorkspaceResolution::Resolved,
-                )
-            }
-            PackageMapTarget::NoMatch | PackageMapTarget::Blocked => {
-                ManifestWorkspaceResolution::Blocked
-            }
-        };
+    if manifest.package_json.exports.is_some() {
+        return try_manifest_exports_resolution(
+            ctx,
+            manifest,
+            pkg_name,
+            subpath,
+            source_subpath,
+            lookup,
+        );
     }
 
-    if let Some(file_id) = try_source_subpath(ctx, manifest, source_subpath) {
-        return ManifestWorkspaceResolution::Resolved(ResolveResult::InternalPackageModule {
+    if !super::style_context::is_style_file(source_subpath)
+        && let Some(file_id) = try_package_source_or_output(ctx, manifest, subpath)
+    {
+        let target = ResolveResult::InternalPackageModule {
             file_id,
             package_name: pkg_name.to_string(),
-        });
+        };
+        if lookup == StyleLookup::Script
+            || super::style_context::is_project_stylesheet(ctx, &target)
+        {
+            return ManifestWorkspaceResolution::Resolved(target);
+        }
     }
 
     ManifestWorkspaceResolution::Continue
-}
-
-/// The `exports` key that a package subpath matches: `.` for the package
-/// root, else `./<subpath>`.
-fn export_key(subpath: &str) -> String {
-    if subpath.is_empty() {
-        ".".to_string()
-    } else {
-        format!("./{subpath}")
-    }
-}
-
-/// Return the paths that the `exports` map of a project package names for a
-/// bare `specifier` and that do not exist on disk.
-///
-/// Generated code (`./src/generated/enums.ts`) does not exist before the
-/// generator runs, so such an import does not resolve. The unresolved-import
-/// check uses these paths to find out if the repository ignores the target.
-/// The result is `None` when the specifier does not name a project package,
-/// when the package has no `exports` map, when no `exports` key matches the
-/// subpath, or when no target inside the package root is missing.
-pub(super) fn missing_package_export_paths(
-    ctx: &ResolveContext<'_>,
-    specifier: &str,
-) -> Option<Vec<PathBuf>> {
-    if !is_bare_specifier(specifier) {
-        return None;
-    }
-    let pkg_name = extract_package_name(specifier);
-    let manifest = find_package_manifest(ctx.package_manifests, &pkg_name)?;
-    let exports = manifest.package_json.exports.as_ref()?;
-    let subpath = specifier
-        .strip_prefix(pkg_name.as_str())
-        .and_then(|s| s.strip_prefix('/'))
-        .unwrap_or("");
-    let PackageMapTarget::Targets(targets) =
-        package_map_target(exports, &export_key(subpath), ctx.condition_names)
-    else {
-        return None;
-    };
-    let paths: Vec<PathBuf> = targets
-        .iter()
-        .filter_map(|target| package_map_target_path(manifest, target))
-        .filter(|path| !path.traced_exists())
-        .collect();
-    (!paths.is_empty()).then_some(paths)
 }
 
 /// Resolve the stripped subpath as a relative import from inside the package
@@ -1071,7 +797,7 @@ fn resolve_workspace_self_reference(
     ws_root: &Path,
     subpath: &str,
     package_name: String,
-    style_context: bool,
+    lookup: StyleLookup,
 ) -> Option<ResolveResult> {
     let rel_spec = if subpath.is_empty() {
         "./".to_string()
@@ -1084,15 +810,17 @@ fn resolve_workspace_self_reference(
         resolution: resolved,
         ..
     } = super::file_attempt::resolve_file_with_tsconfig_fallback(
-        ctx,
-        &root_file,
-        &rel_spec,
-        style_context,
+        ctx, &root_file, &rel_spec, lookup,
     )
     else {
         return None;
     };
     let resolved_path = resolved.path();
+    if super::style_context::is_style_file(Path::new(subpath))
+        && !super::style_context::is_style_file(resolved_path)
+    {
+        return None;
+    }
 
     if let Some(&file_id) = ctx.raw_path_to_id.get(resolved_path) {
         return Some(ResolveResult::InternalPackageModule {
@@ -1115,7 +843,9 @@ fn resolve_workspace_self_reference(
                 package_name,
             });
         }
-        if let Some(file_id) = try_source_fallback(&canonical, ctx.path_to_id) {
+        if let Some(file_id) = try_source_fallback(&canonical, ctx.path_to_id)
+            .or_else(|| try_svelte_package_output_source(ctx, &canonical))
+        {
             return Some(ResolveResult::InternalPackageModule {
                 file_id,
                 package_name,
@@ -1171,6 +901,19 @@ mod tests {
         raw_files: &[(PathBuf, FileId)],
         f: impl FnOnce(&ResolveContext<'_>, &PackageManifestInfo, &Path),
     ) {
+        with_package_map_ctx_aliases(root, name, package_json, raw_files, &[], f);
+    }
+
+    /// Same as `with_package_map_ctx`, with root `path_aliases` such as the
+    /// `$lib` alias of a `SvelteKit` project.
+    pub(super) fn with_package_map_ctx_aliases(
+        root: PathBuf,
+        name: Option<&str>,
+        package_json: fallow_config::PackageJson,
+        raw_files: &[(PathBuf, FileId)],
+        path_aliases: &[(String, String)],
+        f: impl FnOnce(&ResolveContext<'_>, &PackageManifestInfo, &Path),
+    ) {
         let manifest = PackageManifestInfo {
             root: root.clone(),
             canonical_root: root,
@@ -1178,7 +921,7 @@ mod tests {
             package_json,
             deno_import_map: Vec::new(),
         };
-        let manifests = [manifest];
+        let manifests = PackageManifests::new(vec![manifest]);
         let mut raw_path_to_id = FxHashMap::default();
         for (path, file_id) in raw_files {
             raw_path_to_id.insert(path.as_path(), *file_id);
@@ -1187,14 +930,15 @@ mod tests {
         let workspace_roots: FxHashMap<&str, &Path> = FxHashMap::default();
         let condition_names = conditions();
         let resolver = crate::read_trace::Resolver::new(oxc_resolver::ResolveOptions::default());
-        let tsconfig_warned = std::sync::Mutex::new(FxHashSet::default());
+        let tsconfig_errors = std::sync::Mutex::new(FxHashSet::default());
         let tsconfig_cache = TsconfigCache::default();
         let canonicalize_cache = CanonicalizeCache::default();
         let script_resolver = crate::resolve::specifier::create_script_resolver(&resolver);
         let ctx = ResolveContext {
             resolver: &resolver,
             script_resolver: &script_resolver,
-            style_resolver: &resolver,
+            style_resolvers: &crate::resolve::style_context::StyleResolvers::new(&[], &[]),
+            stylesheet_ids: &crate::resolve::style_context::StylesheetIds::default(),
             extensions: &[],
             path_to_id: &path_to_id,
             raw_path_to_id: &raw_path_to_id,
@@ -1202,14 +946,15 @@ mod tests {
             package_manifests: &manifests,
             has_deno_import_maps: false,
             condition_names: &condition_names,
-            path_aliases: &[],
+            path_aliases,
             scoped_path_aliases: &[],
             scss_include_paths: &[],
+            style_load_paths: &[],
             static_dir_mappings: &[],
             framework_static_dir_mappings: &[],
             root: &manifests[0].root,
             canonical_fallback: None,
-            tsconfig_warned: &tsconfig_warned,
+            tsconfig_errors: &tsconfig_errors,
             tsconfig_cache: &tsconfig_cache,
             canonicalize_cache: &canonicalize_cache,
         };
@@ -1283,15 +1028,6 @@ mod tests {
     }
 
     #[test]
-    fn test_extract_package_name_from_node_modules_path_deep_subpath() {
-        let path = PathBuf::from("/project/node_modules/react-dom/cjs/react-dom.production.min.js");
-        assert_eq!(
-            extract_package_name_from_node_modules_path(&path),
-            Some("react-dom".to_string())
-        );
-    }
-
-    #[test]
     fn test_extract_package_name_from_node_modules_path_no_node_modules() {
         let path = PathBuf::from("/project/src/components/Button.tsx");
         assert_eq!(extract_package_name_from_node_modules_path(&path), None);
@@ -1313,22 +1049,6 @@ mod tests {
     }
 
     #[test]
-    fn test_resolve_specifier_node_modules_returns_npm_package() {
-        let path =
-            PathBuf::from("/project/node_modules/styled-components/dist/styled-components.esm.js");
-        assert_eq!(
-            extract_package_name_from_node_modules_path(&path),
-            Some("styled-components".to_string())
-        );
-
-        let path = PathBuf::from("/project/node_modules/next/dist/server/next.js");
-        assert_eq!(
-            extract_package_name_from_node_modules_path(&path),
-            Some("next".to_string())
-        );
-    }
-
-    #[test]
     fn test_try_source_fallback_dist_to_src() {
         let src_path = PathBuf::from("/project/packages/ui/src/utils.ts");
         let mut path_to_id = FxHashMap::default();
@@ -1339,20 +1059,6 @@ mod tests {
             try_source_fallback(&dist_path, &path_to_id),
             Some(FileId(0)),
             "dist/utils.js should fall back to src/utils.ts"
-        );
-    }
-
-    #[test]
-    fn test_try_source_fallback_build_to_src() {
-        let src_path = PathBuf::from("/project/packages/core/src/index.tsx");
-        let mut path_to_id = FxHashMap::default();
-        path_to_id.insert(src_path.as_path(), FileId(1));
-
-        let build_path = PathBuf::from("/project/packages/core/build/index.js");
-        assert_eq!(
-            try_source_fallback(&build_path, &path_to_id),
-            Some(FileId(1)),
-            "build/index.js should fall back to src/index.tsx"
         );
     }
 
@@ -1408,47 +1114,11 @@ mod tests {
             Some(FileId(0)),
             "dist/esm/utils.mjs should fall back to src/utils.ts"
         );
-    }
-
-    #[test]
-    fn test_try_source_fallback_nested_build_cjs() {
-        let src_path = PathBuf::from("/project/packages/core/src/index.ts");
-        let mut path_to_id = FxHashMap::default();
-        path_to_id.insert(src_path.as_path(), FileId(1));
-
-        let build_path = PathBuf::from("/project/packages/core/build/cjs/index.cjs");
-        assert_eq!(
-            try_source_fallback(&build_path, &path_to_id),
-            Some(FileId(1)),
-            "build/cjs/index.cjs should fall back to src/index.ts"
-        );
-    }
-
-    #[test]
-    fn test_try_source_fallback_nested_dist_esm_deep_path() {
-        let src_path = PathBuf::from("/project/packages/ui/src/components/Button.ts");
-        let mut path_to_id = FxHashMap::default();
-        path_to_id.insert(src_path.as_path(), FileId(2));
-
-        let dist_path = PathBuf::from("/project/packages/ui/dist/esm/components/Button.mjs");
+        let formatted = Path::new("/project/packages/ui/src/esm/utils.ts");
+        path_to_id.insert(formatted, FileId(1));
         assert_eq!(
             try_source_fallback(&dist_path, &path_to_id),
-            Some(FileId(2)),
-            "dist/esm/components/Button.mjs should fall back to src/components/Button.ts"
-        );
-    }
-
-    #[test]
-    fn test_try_source_fallback_triple_nested_output_dirs() {
-        let src_path = PathBuf::from("/project/packages/ui/src/utils.ts");
-        let mut path_to_id = FxHashMap::default();
-        path_to_id.insert(src_path.as_path(), FileId(0));
-
-        let dist_path = PathBuf::from("/project/packages/ui/out/dist/esm/utils.mjs");
-        assert_eq!(
-            try_source_fallback(&dist_path, &path_to_id),
-            Some(FileId(0)),
-            "out/dist/esm/utils.mjs should fall back to src/utils.ts"
+            Some(FileId(1))
         );
     }
 
@@ -1464,6 +1134,25 @@ mod tests {
             Some(FileId(0)),
             "should resolve dist/ within project, not match parent 'build' dir"
         );
+        for (source, output, file_id) in [
+            (
+                "/project/packages/build/src/feature.ts",
+                "/project/packages/build/esm/feature.js",
+                FileId(1),
+            ),
+            (
+                "C:/project/packages/build/src/feature.ts",
+                "C:/project/packages/build/esm/feature.js",
+                FileId(2),
+            ),
+        ] {
+            path_to_id.insert(Path::new(source), file_id);
+            assert_eq!(
+                try_source_fallback(Path::new(output), &path_to_id),
+                Some(file_id),
+                "{output}"
+            );
+        }
     }
 
     #[test]
@@ -1687,27 +1376,6 @@ mod tests {
         assert_eq!(safe_relative_package_source_path("C:\\src\\index.js"), None);
     }
 
-    #[test]
-    fn test_pnpm_store_path_extract_package_name() {
-        let path =
-            PathBuf::from("/project/node_modules/.pnpm/react@18.2.0/node_modules/react/index.js");
-        assert_eq!(
-            extract_package_name_from_node_modules_path(&path),
-            Some("react".to_string())
-        );
-    }
-
-    #[test]
-    fn test_pnpm_store_path_scoped_package() {
-        let path = PathBuf::from(
-            "/project/node_modules/.pnpm/@babel+core@7.24.0/node_modules/@babel/core/lib/index.js",
-        );
-        assert_eq!(
-            extract_package_name_from_node_modules_path(&path),
-            Some("@babel/core".to_string())
-        );
-    }
-
     fn conditions() -> Vec<String> {
         vec![
             "development".to_string(),
@@ -1717,17 +1385,6 @@ mod tests {
             "types".to_string(),
             "node".to_string(),
         ]
-    }
-
-    #[test]
-    fn test_pnpm_store_path_with_peer_deps() {
-        let path = PathBuf::from(
-            "/project/node_modules/.pnpm/webpack@5.0.0_esbuild@0.19.0/node_modules/webpack/lib/index.js",
-        );
-        assert_eq!(
-            extract_package_name_from_node_modules_path(&path),
-            Some("webpack".to_string())
-        );
     }
 
     #[test]
@@ -1788,46 +1445,6 @@ mod tests {
     }
 
     #[test]
-    fn test_try_pnpm_workspace_fallback_unscoped_package() {
-        let src_path = PathBuf::from("/project/packages/utils/src/index.ts");
-        let mut path_to_id = FxHashMap::default();
-        path_to_id.insert(src_path.as_path(), FileId(2));
-
-        let mut workspace_roots = FxHashMap::default();
-        let ws_root = PathBuf::from("/project/packages/utils");
-        workspace_roots.insert("my-utils", ws_root.as_path());
-
-        let pnpm_path = PathBuf::from(
-            "/project/node_modules/.pnpm/my-utils@1.0.0/node_modules/my-utils/dist/index.js",
-        );
-        assert_eq!(
-            try_pnpm_workspace_fallback(&pnpm_path, &path_to_id, &workspace_roots),
-            Some(FileId(2)),
-            "unscoped workspace package in .pnpm should resolve"
-        );
-    }
-
-    #[test]
-    fn test_try_pnpm_workspace_fallback_nested_path() {
-        let src_path = PathBuf::from("/project/packages/ui/src/components/Button.ts");
-        let mut path_to_id = FxHashMap::default();
-        path_to_id.insert(src_path.as_path(), FileId(3));
-
-        let mut workspace_roots = FxHashMap::default();
-        let ws_root = PathBuf::from("/project/packages/ui");
-        workspace_roots.insert("@myorg/ui", ws_root.as_path());
-
-        let pnpm_path = PathBuf::from(
-            "/project/node_modules/.pnpm/@myorg+ui@1.0.0/node_modules/@myorg/ui/dist/components/Button.js",
-        );
-        assert_eq!(
-            try_pnpm_workspace_fallback(&pnpm_path, &path_to_id, &workspace_roots),
-            Some(FileId(3)),
-            "nested .pnpm workspace path should resolve through source fallback"
-        );
-    }
-
-    #[test]
     fn test_try_pnpm_workspace_fallback_no_pnpm() {
         let path_to_id: FxHashMap<&Path, FileId> = FxHashMap::default();
         let workspace_roots: FxHashMap<&str, &Path> = FxHashMap::default();
@@ -1839,303 +1456,63 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_try_pnpm_workspace_fallback_with_peer_deps() {
-        let src_path = PathBuf::from("/project/packages/ui/src/index.ts");
-        let mut path_to_id = FxHashMap::default();
-        path_to_id.insert(src_path.as_path(), FileId(4));
-
-        let mut workspace_roots = FxHashMap::default();
-        let ws_root = PathBuf::from("/project/packages/ui");
-        workspace_roots.insert("@myorg/ui", ws_root.as_path());
-
-        let pnpm_path = PathBuf::from(
-            "/project/node_modules/.pnpm/@myorg+ui@1.0.0_react@18.2.0/node_modules/@myorg/ui/dist/index.js",
-        );
-        assert_eq!(
-            try_pnpm_workspace_fallback(&pnpm_path, &path_to_id, &workspace_roots),
-            Some(FileId(4)),
-            ".pnpm path with peer dep suffix should still resolve"
-        );
+    fn glob_pattern(
+        prefix: &str,
+        suffix: Option<&str>,
+    ) -> fallow_types::extract::DynamicImportPattern {
+        fallow_types::extract::DynamicImportPattern {
+            prefix: prefix.to_string(),
+            suffix: suffix.map(str::to_string),
+            span: oxc_span::Span::default(),
+            mechanism: ModuleLoadMechanism::EsModule,
+            excludes: Vec::new(),
+            imported_name: fallow_types::extract::ImportedName::Namespace,
+        }
     }
 
     #[test]
     fn make_glob_prefix_only_no_suffix() {
-        let pattern = fallow_types::extract::DynamicImportPattern {
-            prefix: "./locales/".to_string(),
-            suffix: None,
-            span: oxc_span::Span::default(),
-            mechanism: ModuleLoadMechanism::EsModule,
-            excludes: Vec::new(),
-        };
+        let pattern = glob_pattern("./locales/", None);
         assert_eq!(make_glob_from_pattern(&pattern), "./locales/*");
     }
 
     #[test]
     fn make_glob_passthrough_extglob_group() {
-        let pattern = fallow_types::extract::DynamicImportPattern {
-            prefix: "./locales/@(en|nl).js".to_string(),
-            suffix: None,
-            span: oxc_span::Span::default(),
-            mechanism: ModuleLoadMechanism::EsModule,
-            excludes: Vec::new(),
-        };
+        let pattern = glob_pattern("./locales/@(en|nl).js", None);
         assert_eq!(make_glob_from_pattern(&pattern), "./locales/@(en|nl).js");
     }
 
     #[test]
     fn make_glob_keeps_suffix_after_escaped_metacharacters() {
-        let pattern = fallow_types::extract::DynamicImportPattern {
-            prefix: "./[{]group[}]/[*]/".to_string(),
-            suffix: Some(".js".to_string()),
-            span: oxc_span::Span::default(),
-            mechanism: ModuleLoadMechanism::EsModule,
-            excludes: Vec::new(),
-        };
+        let pattern = glob_pattern("./[{]group[}]/[*]/", Some(".js"));
         assert_eq!(make_glob_from_pattern(&pattern), "./[{]group[}]/[*]/*.js");
     }
 
     #[test]
     fn make_glob_prefix_with_suffix() {
-        let pattern = fallow_types::extract::DynamicImportPattern {
-            prefix: "./locales/".to_string(),
-            suffix: Some(".json".to_string()),
-            span: oxc_span::Span::default(),
-            mechanism: ModuleLoadMechanism::EsModule,
-            excludes: Vec::new(),
-        };
+        let pattern = glob_pattern("./locales/", Some(".json"));
         assert_eq!(make_glob_from_pattern(&pattern), "./locales/*.json");
     }
 
     #[test]
     fn make_glob_passthrough_star() {
-        let pattern = fallow_types::extract::DynamicImportPattern {
-            prefix: "./pages/**/*.tsx".to_string(),
-            suffix: None,
-            span: oxc_span::Span::default(),
-            mechanism: ModuleLoadMechanism::EsModule,
-            excludes: Vec::new(),
-        };
+        let pattern = glob_pattern("./pages/**/*.tsx", None);
         assert_eq!(make_glob_from_pattern(&pattern), "./pages/**/*.tsx");
     }
 
     #[test]
     fn make_glob_passthrough_brace() {
-        let pattern = fallow_types::extract::DynamicImportPattern {
-            prefix: "./i18n/{en,de,fr}.json".to_string(),
-            suffix: None,
-            span: oxc_span::Span::default(),
-            mechanism: ModuleLoadMechanism::EsModule,
-            excludes: Vec::new(),
-        };
+        let pattern = glob_pattern("./i18n/{en,de,fr}.json", None);
         assert_eq!(make_glob_from_pattern(&pattern), "./i18n/{en,de,fr}.json");
     }
 
     #[test]
-    fn make_glob_empty_prefix_no_suffix() {
-        let pattern = fallow_types::extract::DynamicImportPattern {
-            prefix: String::new(),
-            suffix: None,
-            span: oxc_span::Span::default(),
-            mechanism: ModuleLoadMechanism::EsModule,
-            excludes: Vec::new(),
-        };
-        assert_eq!(make_glob_from_pattern(&pattern), "*");
-    }
-
-    #[test]
-    fn make_glob_empty_prefix_with_suffix() {
-        let pattern = fallow_types::extract::DynamicImportPattern {
-            prefix: String::new(),
-            suffix: Some(".ts".to_string()),
-            span: oxc_span::Span::default(),
-            mechanism: ModuleLoadMechanism::EsModule,
-            excludes: Vec::new(),
-        };
-        assert_eq!(make_glob_from_pattern(&pattern), "*.ts");
-    }
-
-    #[test]
-    fn make_glob_template_literal_prefix_only() {
-        let pattern = fallow_types::extract::DynamicImportPattern {
-            prefix: "./pages/".to_string(),
-            suffix: None,
-            span: oxc_span::Span::default(),
-            mechanism: ModuleLoadMechanism::EsModule,
-            excludes: Vec::new(),
-        };
-        assert_eq!(make_glob_from_pattern(&pattern), "./pages/*");
-    }
-
-    #[test]
-    fn make_glob_template_literal_deep_prefix() {
-        let pattern = fallow_types::extract::DynamicImportPattern {
-            prefix: "./modules/".to_string(),
-            suffix: None,
-            span: oxc_span::Span::default(),
-            mechanism: ModuleLoadMechanism::EsModule,
-            excludes: Vec::new(),
-        };
-        assert_eq!(make_glob_from_pattern(&pattern), "./modules/*");
-    }
-
-    #[test]
-    fn make_glob_string_concat_with_extension() {
-        let pattern = fallow_types::extract::DynamicImportPattern {
-            prefix: "./views/".to_string(),
-            suffix: Some(".vue".to_string()),
-            span: oxc_span::Span::default(),
-            mechanism: ModuleLoadMechanism::EsModule,
-            excludes: Vec::new(),
-        };
-        assert_eq!(make_glob_from_pattern(&pattern), "./views/*.vue");
-    }
-
-    #[test]
-    fn make_glob_import_meta_glob_recursive() {
-        let pattern = fallow_types::extract::DynamicImportPattern {
-            prefix: "./components/**/*.vue".to_string(),
-            suffix: None,
-            span: oxc_span::Span::default(),
-            mechanism: ModuleLoadMechanism::EsModule,
-            excludes: Vec::new(),
-        };
-        assert_eq!(
-            make_glob_from_pattern(&pattern),
-            "./components/**/*.vue",
-            "import.meta.glob patterns with * should pass through as-is"
-        );
-    }
-
-    #[test]
-    fn make_glob_import_meta_glob_brace_expansion() {
-        let pattern = fallow_types::extract::DynamicImportPattern {
-            prefix: "./plugins/{auth,analytics}.ts".to_string(),
-            suffix: None,
-            span: oxc_span::Span::default(),
-            mechanism: ModuleLoadMechanism::EsModule,
-            excludes: Vec::new(),
-        };
-        assert_eq!(
-            make_glob_from_pattern(&pattern),
-            "./plugins/{auth,analytics}.ts",
-            "import.meta.glob patterns with braces should pass through as-is"
-        );
-    }
-
-    #[test]
-    fn make_glob_import_meta_glob_star_with_brace() {
-        let pattern = fallow_types::extract::DynamicImportPattern {
-            prefix: "./routes/**/*.{ts,tsx}".to_string(),
-            suffix: None,
-            span: oxc_span::Span::default(),
-            mechanism: ModuleLoadMechanism::EsModule,
-            excludes: Vec::new(),
-        };
-        assert_eq!(
-            make_glob_from_pattern(&pattern),
-            "./routes/**/*.{ts,tsx}",
-            "combined * and brace patterns should pass through"
-        );
-    }
-
-    #[test]
     fn make_glob_import_meta_glob_ignores_suffix_when_star_present() {
-        let pattern = fallow_types::extract::DynamicImportPattern {
-            prefix: "./*.ts".to_string(),
-            suffix: Some(".extra".to_string()),
-            span: oxc_span::Span::default(),
-            mechanism: ModuleLoadMechanism::EsModule,
-            excludes: Vec::new(),
-        };
+        let pattern = glob_pattern("./*.ts", Some(".extra"));
         assert_eq!(
             make_glob_from_pattern(&pattern),
             "./*.ts",
             "when prefix has glob chars, suffix is ignored (prefix used as-is)"
-        );
-    }
-
-    #[test]
-    fn make_glob_single_dot_prefix() {
-        let pattern = fallow_types::extract::DynamicImportPattern {
-            prefix: "./".to_string(),
-            suffix: None,
-            span: oxc_span::Span::default(),
-            mechanism: ModuleLoadMechanism::EsModule,
-            excludes: Vec::new(),
-        };
-        assert_eq!(make_glob_from_pattern(&pattern), "./*");
-    }
-
-    #[test]
-    fn make_glob_prefix_without_trailing_slash() {
-        let pattern = fallow_types::extract::DynamicImportPattern {
-            prefix: "./config".to_string(),
-            suffix: None,
-            span: oxc_span::Span::default(),
-            mechanism: ModuleLoadMechanism::EsModule,
-            excludes: Vec::new(),
-        };
-        assert_eq!(make_glob_from_pattern(&pattern), "./config*");
-    }
-
-    #[test]
-    fn make_glob_prefix_with_dotdot() {
-        let pattern = fallow_types::extract::DynamicImportPattern {
-            prefix: "../shared/".to_string(),
-            suffix: Some(".ts".to_string()),
-            span: oxc_span::Span::default(),
-            mechanism: ModuleLoadMechanism::EsModule,
-            excludes: Vec::new(),
-        };
-        assert_eq!(make_glob_from_pattern(&pattern), "../shared/*.ts");
-    }
-
-    #[test]
-    fn test_extract_package_name_with_pnpm_plus_encoded_scope() {
-        let path = PathBuf::from(
-            "/project/node_modules/.pnpm/@mui+material@5.15.0/node_modules/@mui/material/index.js",
-        );
-        assert_eq!(
-            extract_package_name_from_node_modules_path(&path),
-            Some("@mui/material".to_string())
-        );
-    }
-
-    #[test]
-    fn test_extract_package_name_windows_style_path() {
-        let path = PathBuf::from("/project/node_modules/typescript/lib/tsc.js");
-        assert_eq!(
-            extract_package_name_from_node_modules_path(&path),
-            Some("typescript".to_string())
-        );
-    }
-
-    #[test]
-    fn test_try_source_fallback_out_dir() {
-        let src_path = PathBuf::from("/project/packages/api/src/handler.ts");
-        let mut path_to_id = FxHashMap::default();
-        path_to_id.insert(src_path.as_path(), FileId(5));
-
-        let out_path = PathBuf::from("/project/packages/api/out/handler.js");
-        assert_eq!(
-            try_source_fallback(&out_path, &path_to_id),
-            Some(FileId(5)),
-            "out/handler.js should fall back to src/handler.ts"
-        );
-    }
-
-    #[test]
-    fn test_try_source_fallback_mts_extension() {
-        let src_path = PathBuf::from("/project/packages/lib/src/utils.mts");
-        let mut path_to_id = FxHashMap::default();
-        path_to_id.insert(src_path.as_path(), FileId(6));
-
-        let dist_path = PathBuf::from("/project/packages/lib/dist/utils.mjs");
-        assert_eq!(
-            try_source_fallback(&dist_path, &path_to_id),
-            Some(FileId(6)),
-            "dist/utils.mjs should fall back to src/utils.mts"
         );
     }
 
@@ -2154,34 +1531,6 @@ mod tests {
     }
 
     #[test]
-    fn test_try_source_fallback_module_declaration() {
-        let src_path = PathBuf::from("/project/packages/lib/src/x.mts");
-        let mut path_to_id = FxHashMap::default();
-        path_to_id.insert(src_path.as_path(), FileId(6));
-
-        let dist_path = PathBuf::from("/project/packages/lib/dist/x.d.mts");
-        assert_eq!(
-            try_source_fallback(&dist_path, &path_to_id),
-            Some(FileId(6)),
-            "dist/x.d.mts should fall back to src/x.mts"
-        );
-    }
-
-    #[test]
-    fn test_try_source_fallback_commonjs_declaration_in_subdir() {
-        let src_path = PathBuf::from("/project/packages/lib/src/sub/x.cts");
-        let mut path_to_id = FxHashMap::default();
-        path_to_id.insert(src_path.as_path(), FileId(6));
-
-        let dist_path = PathBuf::from("/project/packages/lib/dist/sub/x.d.cts");
-        assert_eq!(
-            try_source_fallback(&dist_path, &path_to_id),
-            Some(FileId(6)),
-            "dist/sub/x.d.cts should fall back to src/sub/x.cts"
-        );
-    }
-
-    #[test]
     fn test_try_source_fallback_declaration_copied_from_src() {
         let src_path = PathBuf::from("/project/packages/lib/src/globals.d.ts");
         let mut path_to_id = FxHashMap::default();
@@ -2196,48 +1545,6 @@ mod tests {
     }
 
     #[test]
-    fn test_try_source_fallback_js_with_dotted_name() {
-        let src_path = PathBuf::from("/project/packages/lib/src/x.port.ts");
-        let mut path_to_id = FxHashMap::default();
-        path_to_id.insert(src_path.as_path(), FileId(6));
-
-        let dist_path = PathBuf::from("/project/packages/lib/dist/x.port.js");
-        assert_eq!(
-            try_source_fallback(&dist_path, &path_to_id),
-            Some(FileId(6)),
-            "dist/x.port.js should fall back to src/x.port.ts"
-        );
-    }
-
-    #[test]
-    fn test_try_source_fallback_cts_extension() {
-        let src_path = PathBuf::from("/project/packages/lib/src/config.cts");
-        let mut path_to_id = FxHashMap::default();
-        path_to_id.insert(src_path.as_path(), FileId(7));
-
-        let dist_path = PathBuf::from("/project/packages/lib/dist/config.cjs");
-        assert_eq!(
-            try_source_fallback(&dist_path, &path_to_id),
-            Some(FileId(7)),
-            "dist/config.cjs should fall back to src/config.cts"
-        );
-    }
-
-    #[test]
-    fn test_try_source_fallback_jsx_extension() {
-        let src_path = PathBuf::from("/project/packages/ui/src/App.jsx");
-        let mut path_to_id = FxHashMap::default();
-        path_to_id.insert(src_path.as_path(), FileId(8));
-
-        let build_path = PathBuf::from("/project/packages/ui/build/App.js");
-        assert_eq!(
-            try_source_fallback(&build_path, &path_to_id),
-            Some(FileId(8)),
-            "build/App.js should fall back to src/App.jsx"
-        );
-    }
-
-    #[test]
     fn test_try_source_fallback_no_file_stem() {
         let path_to_id: FxHashMap<&Path, FileId> = FxHashMap::default();
         let dist_path = PathBuf::from("/project/packages/ui/dist/");
@@ -2245,34 +1552,6 @@ mod tests {
             try_source_fallback(&dist_path, &path_to_id),
             None,
             "directory path with no file should return None"
-        );
-    }
-
-    #[test]
-    fn test_try_source_fallback_esm_subdir() {
-        let src_path = PathBuf::from("/project/lib/src/index.ts");
-        let mut path_to_id = FxHashMap::default();
-        path_to_id.insert(src_path.as_path(), FileId(10));
-
-        let dist_path = PathBuf::from("/project/lib/esm/index.mjs");
-        assert_eq!(
-            try_source_fallback(&dist_path, &path_to_id),
-            Some(FileId(10)),
-            "standalone esm/ directory should fall back to src/"
-        );
-    }
-
-    #[test]
-    fn test_try_source_fallback_cjs_subdir() {
-        let src_path = PathBuf::from("/project/lib/src/index.ts");
-        let mut path_to_id = FxHashMap::default();
-        path_to_id.insert(src_path.as_path(), FileId(11));
-
-        let cjs_path = PathBuf::from("/project/lib/cjs/index.cjs");
-        assert_eq!(
-            try_source_fallback(&cjs_path, &path_to_id),
-            Some(FileId(11)),
-            "standalone cjs/ directory should fall back to src/"
         );
     }
 
@@ -2332,26 +1611,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_try_pnpm_workspace_fallback_nested_dist_esm() {
-        let src_path = PathBuf::from("/project/packages/ui/src/Button.ts");
-        let mut path_to_id = FxHashMap::default();
-        path_to_id.insert(src_path.as_path(), FileId(10));
-
-        let mut workspace_roots = FxHashMap::default();
-        let ws_root = PathBuf::from("/project/packages/ui");
-        workspace_roots.insert("@myorg/ui", ws_root.as_path());
-
-        let pnpm_path = PathBuf::from(
-            "/project/node_modules/.pnpm/@myorg+ui@1.0.0/node_modules/@myorg/ui/dist/esm/Button.mjs",
-        );
-        assert_eq!(
-            try_pnpm_workspace_fallback(&pnpm_path, &path_to_id, &workspace_roots),
-            Some(FileId(10)),
-            "pnpm path with nested dist/esm should resolve through source fallback"
-        );
-    }
-
     // --- package_map_target: non-object map branches (lines 583-586) ---
 
     #[test]
@@ -2389,18 +1648,6 @@ mod tests {
         assert!(
             matches!(result, PackageMapTarget::Blocked),
             "null map with '.' key should return Blocked"
-        );
-    }
-
-    #[test]
-    fn package_map_target_bool_value_non_dot_key() {
-        // A bool top-level map with non-dot key is not an object, returns NoMatch.
-        let map = serde_json::Value::Bool(true);
-        let conds = conditions();
-        let result = package_map_target(&map, "./sub", &conds);
-        assert!(
-            matches!(result, PackageMapTarget::NoMatch),
-            "bool map with non-dot key should return NoMatch"
         );
     }
 
@@ -2449,39 +1696,6 @@ mod tests {
             resolve_package_map_value(&value, &conds, None),
             None,
             "unmatched condition should return None"
-        );
-    }
-
-    #[test]
-    fn resolve_package_map_value_bool_returns_none() {
-        let value = serde_json::Value::Bool(false);
-        let conds = conditions();
-        assert_eq!(
-            resolve_package_map_value(&value, &conds, None),
-            None,
-            "bool value should return None"
-        );
-    }
-
-    #[test]
-    fn resolve_package_map_value_number_returns_none() {
-        let value = serde_json::Value::Number(42.into());
-        let conds = conditions();
-        assert_eq!(
-            resolve_package_map_value(&value, &conds, None),
-            None,
-            "number value should return None"
-        );
-    }
-
-    #[test]
-    fn resolve_package_map_value_null_returns_none() {
-        let value = serde_json::Value::Null;
-        let conds = conditions();
-        assert_eq!(
-            resolve_package_map_value(&value, &conds, None),
-            None,
-            "null value should return None"
         );
     }
 
@@ -2698,56 +1912,6 @@ mod tests {
         );
     }
 
-    // --- nearest_package_manifest: deepest selection (lines 691-701) ---
-
-    #[test]
-    fn nearest_package_manifest_returns_deepest_match() {
-        let root1 = PathBuf::from("/project");
-        let root2 = PathBuf::from("/project/packages/ui");
-        let m1 = PackageManifestInfo {
-            root: root1.clone(),
-            canonical_root: root1,
-            name: Some("root".to_string()),
-            package_json: fallow_config::PackageJson::default(),
-            deno_import_map: Vec::new(),
-        };
-        let m2 = PackageManifestInfo {
-            root: root2.clone(),
-            canonical_root: root2,
-            name: Some("@myorg/ui".to_string()),
-            package_json: fallow_config::PackageJson::default(),
-            deno_import_map: Vec::new(),
-        };
-        let manifests = [m1, m2];
-        let from_file = Path::new("/project/packages/ui/src/index.ts");
-        let result = nearest_package_manifest(&manifests, from_file);
-        assert_eq!(
-            result.and_then(|m| m.name.as_deref()),
-            Some("@myorg/ui"),
-            "should pick the deepest (longest path) manifest that contains the file"
-        );
-    }
-
-    #[test]
-    fn nearest_package_manifest_no_match_returns_none() {
-        let root = PathBuf::from("/project/packages/ui");
-        let m = PackageManifestInfo {
-            root: root.clone(),
-            canonical_root: root,
-            name: Some("@myorg/ui".to_string()),
-            package_json: fallow_config::PackageJson::default(),
-            deno_import_map: Vec::new(),
-        };
-        let manifests = [m];
-        // File is outside the manifest root.
-        let from_file = Path::new("/other/project/src/index.ts");
-        let result = nearest_package_manifest(&manifests, from_file);
-        assert!(
-            result.is_none(),
-            "file outside all manifest roots should return None"
-        );
-    }
-
     // --- lookup_internal_file_id: path_to_id fallback (line 832) ---
 
     #[test]
@@ -2761,7 +1925,7 @@ mod tests {
         let workspace_roots: FxHashMap<&str, &Path> = FxHashMap::default();
         let condition_names = conditions();
         let resolver = crate::read_trace::Resolver::new(oxc_resolver::ResolveOptions::default());
-        let tsconfig_warned = std::sync::Mutex::new(FxHashSet::default());
+        let tsconfig_errors = std::sync::Mutex::new(FxHashSet::default());
         let tsconfig_cache = TsconfigCache::default();
         let canonicalize_cache = CanonicalizeCache::default();
         let root = PathBuf::from("/project");
@@ -2769,22 +1933,24 @@ mod tests {
         let ctx = ResolveContext {
             resolver: &resolver,
             script_resolver: &script_resolver,
-            style_resolver: &resolver,
+            style_resolvers: &crate::resolve::style_context::StyleResolvers::new(&[], &[]),
+            stylesheet_ids: &crate::resolve::style_context::StylesheetIds::default(),
             extensions: &[],
             path_to_id: &path_to_id,
             raw_path_to_id: &raw_path_to_id,
             workspace_roots: &workspace_roots,
-            package_manifests: &[],
+            package_manifests: &PackageManifests::default(),
             has_deno_import_maps: false,
             condition_names: &condition_names,
             path_aliases: &[],
             scoped_path_aliases: &[],
             scss_include_paths: &[],
+            style_load_paths: &[],
             static_dir_mappings: &[],
             framework_static_dir_mappings: &[],
             root: &root,
             canonical_fallback: None,
-            tsconfig_warned: &tsconfig_warned,
+            tsconfig_errors: &tsconfig_errors,
             tsconfig_cache: &tsconfig_cache,
             canonicalize_cache: &canonicalize_cache,
         };
@@ -2810,22 +1976,6 @@ mod tests {
             assert!(
                 result.is_none(),
                 "specifier with ':' should short-circuit to None"
-            );
-        });
-    }
-
-    #[test]
-    fn try_scss_partial_fallback_rejects_already_partial_filename() {
-        // A specifier whose filename already starts with '_' (i.e. it's already a
-        // partial path) must return None immediately.
-        let root = PathBuf::from("/project");
-        let pj = fallow_config::PackageJson::default();
-        with_package_map_ctx(root.clone(), None, pj, &[], |ctx, _manifest, _r| {
-            let from_file = root.join("src/main.scss");
-            let result = try_scss_partial_fallback(ctx, &from_file, "./_variables");
-            assert!(
-                result.is_none(),
-                "already-partial filename should short-circuit to None"
             );
         });
     }

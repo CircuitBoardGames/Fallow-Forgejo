@@ -2,7 +2,7 @@
 //!
 //! The model of a warm run is the cache-free run on the same tree. After each
 //! step of a sequence, the warm run of each cached analysis (graph, extract
-//! and dupes caches) must give the same JSON as the cache-free run.
+//! and duplication caches) must give the same JSON as the cache-free run.
 //!
 //! PR CI runs the regression sequences and a fixed set of seeds. Set
 //! `FALLOW_CACHE_MODEL_SEEDS=<count>` and run the ignored sweep test for a
@@ -34,6 +34,39 @@ const REGRESSIONS: &[Regression] = &[
         name: "same-length edit with the old modification time",
         template: &NODE,
         steps: &[Step::SwapUtilUse { keep_mtime: true }],
+    },
+    Regression {
+        name: "body edit that keeps the import statements",
+        template: &NODE,
+        steps: &[Step::SwapBodyUse, Step::SwapBodyUse],
+    },
+    Regression {
+        name: "import edit, then a body edit",
+        template: &NODE,
+        steps: &[Step::SwapUtilUse { keep_mtime: false }, Step::SwapBodyUse],
+    },
+    Regression {
+        name: "body edit, then a file at a missed candidate path",
+        template: &NODE,
+        steps: &[
+            Step::SwapBodyUse,
+            Step::ToggleExtensionlessUtil,
+            Step::ToggleExtensionlessUtil,
+        ],
+    },
+    Regression {
+        name: "body edit, then npm install into node_modules",
+        template: &NODE,
+        steps: &[Step::SwapBodyUse, Step::ToggleNpmInstall],
+    },
+    Regression {
+        name: "body edit, then a bun hoisted version with the same lockfile",
+        template: &BUN,
+        steps: &[
+            Step::SwapBodyUse,
+            Step::SwapBunHoistedVersion,
+            Step::SwapBunHoistedVersion,
+        ],
     },
     Regression {
         name: "file add and delete",
@@ -172,8 +205,13 @@ struct Outcome {
 /// difference.
 fn run_sequence(label: &str, template: &Template, steps: &[Step]) -> Outcome {
     let mut project = Project::new(template.files);
-    let mut previous = project.observe_cold();
-    let first_warm = project.observe_warm();
+    let (mut previous, cold_counts) = project.observe(true);
+    let (first_warm, initial) = project.observe(false);
+    assert_eq!(initial.disk_cache_hits, 0, "{label}: empty extract cache");
+    assert_eq!(
+        initial.modules_parsed, cold_counts.modules_parsed,
+        "{label}: initial misses"
+    );
     assert_observations_equal(label, template, &[], &first_warm, &previous);
     assert_caches_persisted(label, &project);
 
@@ -181,11 +219,34 @@ fn run_sequence(label: &str, template: &Template, steps: &[Step]) -> Outcome {
     for (index, step) in steps.iter().enumerate() {
         apply(&mut project, *step);
         let before = project.graph_cache_bytes();
-        let warm = project.observe_warm();
+        let (warm, counts) = project.observe(false);
         if before.is_some() && before == project.graph_cache_bytes() {
             outcome.graph_hits += 1;
         }
-        let cold = project.observe_cold();
+        let (cold, cold_counts) = project.observe(true);
+        assert_eq!(
+            counts.disk_cache_hits + counts.modules_parsed,
+            cold_counts.modules_parsed,
+            "{label}: extract cache accounting after {step:?}"
+        );
+        if matches!(
+            step,
+            Step::SwapUtilUse { .. }
+                | Step::SwapBodyUse
+                | Step::EditClone { .. }
+                | Step::TouchSource
+        ) {
+            let misses = usize::from(*step != Step::TouchSource);
+            assert_eq!(
+                counts.modules_parsed, misses,
+                "{label}: extract misses after {step:?}"
+            );
+            assert_eq!(
+                counts.disk_cache_hits,
+                cold_counts.modules_parsed - misses,
+                "{label}: extract hits after {step:?}"
+            );
+        }
         assert_observations_equal(label, template, &steps[..=index], &warm, &cold);
         if cold != previous {
             outcome.changed += 1;
@@ -195,7 +256,7 @@ fn run_sequence(label: &str, template: &Template, steps: &[Step]) -> Outcome {
     outcome
 }
 
-/// The graph, extract and dupes caches each wrote their file, so the warm
+/// The graph, extract and duplication caches each wrote their file, so the warm
 /// runs read real caches.
 fn assert_caches_persisted(label: &str, project: &Project) {
     let snapshot = project.cache_snapshot();
@@ -207,7 +268,7 @@ fn assert_caches_persisted(label: &str, project: &Project) {
     for (cache, matches) in [
         ("graph", "graph-cache.bin"),
         ("extract", "cache.bin"),
-        ("dupes", "dupes-tokens-"),
+        ("duplication", "duplication-tokens-"),
     ] {
         assert!(
             names
@@ -234,7 +295,7 @@ fn assert_observations_equal(
     );
     for (part, warm, cold) in [
         ("analysis", &warm.analysis, &cold.analysis),
-        ("dupes", &warm.dupes, &cold.dupes),
+        ("duplication", &warm.duplication, &cold.duplication),
     ] {
         describe_difference(&mut report, part, warm, cold);
     }

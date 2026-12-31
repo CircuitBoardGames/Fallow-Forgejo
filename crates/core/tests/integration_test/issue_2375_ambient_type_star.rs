@@ -88,8 +88,8 @@ fn holds(findings: &[(String, String)], suffix: &str, name: &str) -> bool {
 
 #[test]
 fn ambient_type_star_credits_the_target_type_surface() {
-    let results = fallow_core::analyze(&create_config(fixture_path(FIXTURE)))
-        .expect("analysis should succeed");
+    let results =
+        crate::run(&create_config(fixture_path(FIXTURE))).expect("analysis should succeed");
     let unused_exports = unused_export_pairs(&results);
     let unused_types = unused_type_pairs(&results);
 
@@ -141,13 +141,12 @@ fn ambient_type_star_credits_the_target_type_surface() {
 
 #[test]
 fn ambient_type_star_leaves_the_value_meaning_reporting() {
-    let results = fallow_core::analyze(&create_config(fixture_path(FIXTURE)))
-        .expect("analysis should succeed");
+    let results =
+        crate::run(&create_config(fixture_path(FIXTURE))).expect("analysis should succeed");
     let unused_exports = unused_export_pairs(&results);
 
-    // The value half of a same-name pair is not forwarded: `export type *`
-    // erases it. On `entry-pair.ts` the entry `.d.ts` star used to launder it
-    // into the entry surface, so this row is new.
+    // A type-only star does not forward the value half of a same-name pair.
+    // This also applies when the declaration file is an entry point.
     for (path, name) in [
         ("src/entry-pair.ts", "EntryPair"),
         ("src/shim-pair.ts", "ShimPair"),
@@ -170,20 +169,21 @@ fn ambient_type_star_leaves_the_value_meaning_reporting() {
 
 #[test]
 fn ambient_type_star_leaves_no_surface_on_the_declaring_file() {
-    let output = fallow_core::analyze_with_trace(&create_config(fixture_path(FIXTURE)))
+    let output = crate::common::trace(&create_config(fixture_path(FIXTURE)))
         .expect("analysis should succeed");
     let graph = output
         .graph
         .as_ref()
-        .expect("analyze_with_trace retains the graph");
+        .expect("analyze_with_trace retains the graph")
+        .graph_for_test();
 
-    let ambient = module_named(&graph.modules, "src/ambient.d.ts");
+    let ambient = module_named(graph.modules(), "src/ambient.d.ts");
     assert!(
         ambient.is_entry_point(),
         "the fixture must keep the declaring file an entry point (package.json `types`): \
          that is where the type star used to launder the target's value exports"
     );
-    let shim = module_named(&graph.modules, "src/shim.ts");
+    let shim = module_named(graph.modules(), "src/shim.ts");
     assert!(
         shim.is_reachable() && !shim.is_entry_point(),
         "the fixture must keep shim.ts a reachable non-entry module so the credit cannot \
@@ -196,11 +196,11 @@ fn ambient_type_star_leaves_no_surface_on_the_declaring_file() {
         "src/ambient-value.d.ts",
         "src/shim.ts",
     ] {
-        let module = module_named(&graph.modules, path);
+        let module = module_named(graph.modules(), path);
         let re_exports: Vec<(&str, &str)> = module
             .re_exports
             .iter()
-            .map(|e| (e.imported_name.as_str(), e.exported_name.as_str()))
+            .map(|e| (e.imported_name(graph), e.exported_name(graph)))
             .collect();
         assert!(
             re_exports.is_empty(),
@@ -217,14 +217,15 @@ fn ambient_type_star_leaves_no_surface_on_the_declaring_file() {
 
 #[test]
 fn ambient_type_star_references_land_in_the_type_namespace() {
-    let output = fallow_core::analyze_with_trace(&create_config(fixture_path(FIXTURE)))
+    let output = crate::common::trace(&create_config(fixture_path(FIXTURE)))
         .expect("analysis should succeed");
     let graph = output
         .graph
         .as_ref()
-        .expect("analyze_with_trace retains the graph");
+        .expect("analyze_with_trace retains the graph")
+        .graph_for_test();
 
-    let entry_pair = module_named(&graph.modules, "src/entry-pair.ts");
+    let entry_pair = module_named(graph.modules(), "src/entry-pair.ts");
     assert_eq!(
         reference_shapes(slot(entry_pair, "EntryPair", true)),
         vec![(ReferenceKind::NamespaceImport, ExportNamespace::Type)],
@@ -235,9 +236,9 @@ fn ambient_type_star_references_land_in_the_type_namespace() {
         "the const half of the pair carries no reference at all"
     );
 
-    let ns_pair = module_named(&graph.modules, "src/ns-pair.ts");
+    let ns_pair = module_named(graph.modules(), "src/ns-pair.ts");
     assert!(
-        reference_shapes(slot(ns_pair, "default", false))
+        reference_shapes(slot(ns_pair, "default", true))
             .contains(&(ReferenceKind::DefaultImport, ExportNamespace::Type)),
         "`export type * as ns` reaches `ns.default` in the type namespace"
     );

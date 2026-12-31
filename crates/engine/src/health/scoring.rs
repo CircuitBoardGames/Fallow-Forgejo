@@ -1,11 +1,33 @@
+#[path = "scoring_changed.rs"]
+mod changed;
+#[path = "scoring_coverage_error.rs"]
+pub(super) mod coverage_error;
+#[path = "scoring_crap_estimated.rs"]
+mod crap_estimated;
+#[path = "scoring_group_counts.rs"]
+mod group_counts;
+#[path = "scoring_istanbul.rs"]
+mod istanbul;
+#[path = "scoring_unused.rs"]
+mod unused;
+pub(super) use changed::compute_changed_crap_file_scores;
+use crap_estimated::{EstimatedCrapResult, StaticCoverageEstimate, compute_crap_scores_estimated};
+use group_counts::dep_in_subset;
+use istanbul::{CoverageMapSources, build_istanbul_coverage};
+use unused::{
+    collect_unused_export_names, compute_dead_code_ratio, count_unused_exports_by_path,
+    record_unused_file_export_names,
+};
+
 use fallow_output::{DirectCallerEvidence, DirectCallerSymbolEvidence, FileHealthScore};
 
 use crate::module_graph::StaticTestCoverage;
 
-use super::coverage_gaps::compute_coverage_gaps;
 pub(super) use super::coverage_gaps::{CoverageGapData, build_coverage_summary};
-use super::test_reach::build_test_referenced_exports;
+use super::coverage_gaps::{FileScoreCoverageSetup, prepare_file_score_coverage_setup};
+use super::coverage_input::{CoverageInput, read_coverage_input};
 use super::threshold_overrides::ThresholdOverrideResolver;
+use super::{subset_filter::SubsetFilter, test_reach::build_test_referenced_exports};
 
 const MAX_FUNCTION_EVIDENCE: usize = 3;
 
@@ -74,6 +96,8 @@ pub struct FileScoreOutput {
     /// hidden co-change pair from a pair that an import already explains.
     /// `None` when the run reads no commit history.
     pub(crate) static_links: Option<crate::change_coupling::StaticLinkIndex>,
+    /// Shallow directories. `Some` when the run has `--shallow-directories`.
+    pub(crate) shallow_directories: Option<fallow_output::ShallowDirectoriesReport>,
 }
 
 struct FileScoreOutputParts<'a> {
@@ -106,7 +130,7 @@ struct FileScoreOutputParts<'a> {
 ///
 /// All paths are absolute (matching `AnalysisResults` and `FileHealthScore`).
 #[derive(Clone, Default)]
-pub struct AnalysisCountsSnapshot {
+pub(crate) struct AnalysisCountsSnapshot {
     /// One entry per unused file.
     unused_file_paths: Vec<std::path::PathBuf>,
     /// One entry per unused value or type export, keyed by the file containing
@@ -142,7 +166,7 @@ impl AnalysisCountsSnapshot {
     /// available per-subset today (mirrors the project-wide behaviour).
     pub(crate) fn counts_for(
         &self,
-        subset: &crate::health::SubsetFilter<'_>,
+        subset: &SubsetFilter<'_>,
         defaults: &crate::vital_signs::AnalysisCounts,
     ) -> crate::vital_signs::AnalysisCounts {
         if subset.is_full() {
@@ -185,24 +209,6 @@ impl AnalysisCountsSnapshot {
     }
 }
 
-/// Return true when an unused dependency's `package.json` path belongs to
-/// the subset.
-///
-/// For [`crate::health::SubsetFilter::Paths`] the dep's containing workspace
-/// (its `package.json` parent directory) is considered in scope when at
-/// least one source file in the subset lives under that directory.
-fn dep_in_subset(subset: &crate::health::SubsetFilter<'_>, dep_path: &std::path::Path) -> bool {
-    match subset {
-        crate::health::SubsetFilter::Full => true,
-        crate::health::SubsetFilter::Paths(set) => {
-            let Some(workspace_root) = dep_path.parent() else {
-                return false;
-            };
-            set.iter().any(|p| p.starts_with(workspace_root))
-        }
-    }
-}
-
 /// Aggregate complexity totals from a parsed module.
 ///
 /// Returns `(total_cyclomatic, total_cognitive, function_count, lines)`.
@@ -230,30 +236,6 @@ fn aggregate_complexity(module: &crate::source::ModuleInfo) -> (u32, u32, usize,
     let funcs = module.complexity.len();
     let lines = module.line_offsets.len() as u32;
     (cyc, cog, funcs, lines)
-}
-
-/// Compute the dead code ratio for a single file.
-///
-/// Returns the fraction of VALUE exports with zero references (0.0-1.0).
-/// Type-only exports (interfaces, type aliases) are excluded from both
-/// numerator and denominator to avoid inflating the ratio for well-typed
-/// codebases. Returns 1.0 if the entire file is unused, 0.0 if it has no
-/// value exports.
-fn compute_dead_code_ratio(
-    path: &std::path::Path,
-    exports: &[fallow_graph::graph::ExportSymbol],
-    unused_files: &rustc_hash::FxHashSet<&std::path::Path>,
-    unused_exports_by_path: &rustc_hash::FxHashMap<&std::path::Path, usize>,
-) -> f64 {
-    if unused_files.contains(path) {
-        return 1.0;
-    }
-    let value_exports = exports.iter().filter(|e| !e.is_type_only).count();
-    if value_exports == 0 {
-        return 0.0;
-    }
-    let unused = unused_exports_by_path.get(path).copied().unwrap_or(0);
-    (unused as f64 / value_exports as f64).min(1.0)
 }
 
 /// Compute complexity density: total cyclomatic / lines of code.
@@ -337,9 +319,9 @@ impl<'a> CrapCeilingLookup<'a> {
         crap_rounded: f64,
         signals: &mut CrapThresholdSignals,
     ) {
-        let ceiling = self
-            .resolver
-            .effective_max_crap(self.relative, &function.name);
+        let ceiling =
+            self.resolver
+                .effective_max_crap(self.relative, &function.name, function.line);
         signals.min_ceiling = Some(signals.min_ceiling.map_or(ceiling, |m| m.min(ceiling)));
         if (!self.enforce_crap || crap_rounded < ceiling) && crap_rounded >= CRAP_THRESHOLD {
             signals.exempted += 1;
@@ -347,7 +329,7 @@ impl<'a> CrapCeilingLookup<'a> {
         if crate::suppress::is_suppressed(
             self.suppressions,
             function.line,
-            crate::suppress::IssueKind::Complexity,
+            crate::suppress::Rule::HighCrapScore,
         ) {
             signals.suppressed += 1;
             return;
@@ -396,6 +378,9 @@ pub struct PerFunctionCrap {
     /// `templateUrl` edge. Threaded into `ComplexityViolation.coverage_source` by
     /// `merge_crap_findings`.
     pub(crate) coverage_source: fallow_output::CoverageSource,
+    /// Why a loaded coverage map gave no measured coverage for this function.
+    /// `None` for a matched function. Read only when a coverage map is loaded.
+    pub(crate) unmatched: Option<fallow_output::CrapUnmatchedReason>,
 }
 
 /// Istanbul CRAP result: CRAP scores plus match statistics.
@@ -418,14 +403,14 @@ struct IstanbulCrapResult {
 /// from the Istanbul data and applies the canonical CRAP formula:
 /// `CRAP = CC^2 * (1 - cov/100)^3 + CC`
 ///
-/// Functions not found in the coverage data fall back to the estimated model
-/// using the file's test-reachability status.
+/// Functions not found in the coverage data fall back to the static estimate
+/// that a run without coverage data uses.
 ///
 /// Returns CRAP scores and match statistics for reporting.
 fn compute_crap_scores_istanbul(
     complexity: &[fallow_types::extract::FunctionComplexity],
     file_coverage: Option<&IstanbulFileCoverage>,
-    is_test_reachable: bool,
+    estimate: &StaticCoverageEstimate<'_>,
     ceilings: &CrapCeilingLookup<'_>,
 ) -> IstanbulCrapResult {
     if complexity.is_empty() {
@@ -459,7 +444,7 @@ fn compute_crap_scores_istanbul(
         total += 1;
         let cc = f64::from(ceilings.resolver.gate_cyclomatic(f));
         let (crap, coverage_pct, tier, source) =
-            crap_for_function(f, cc, file_coverage, is_test_reachable, &mut matched);
+            crap_for_function(f, cc, file_coverage, estimate, &mut matched);
         let crap_rounded = (crap * 10.0).round() / 10.0;
         max = max.max(crap);
         ceilings.observe(f, crap_rounded, &mut signals);
@@ -470,6 +455,7 @@ fn compute_crap_scores_istanbul(
             coverage_pct,
             coverage_tier: tier,
             coverage_source: source,
+            unmatched: istanbul_unmatched_reason(source, file_coverage.is_some()),
         });
     }
     IstanbulCrapResult {
@@ -481,18 +467,27 @@ fn compute_crap_scores_istanbul(
     }
 }
 
+/// Why the coverage map gave no measured coverage for a function scored in
+/// the Istanbul path. `None` when the map matched the function.
+const fn istanbul_unmatched_reason(
+    source: fallow_output::CoverageSource,
+    file_in_map: bool,
+) -> Option<fallow_output::CrapUnmatchedReason> {
+    match source {
+        fallow_output::CoverageSource::Istanbul => None,
+        _ if file_in_map => Some(fallow_output::CrapUnmatchedReason::FunctionNotInMap),
+        _ => Some(fallow_output::CrapUnmatchedReason::FileNotInMap),
+    }
+}
+
 /// Resolve one function's `(crap, coverage_pct, tier, source)` from Istanbul
-/// coverage, falling back to the test-reachability estimate model. Increments
-/// `matched` when a real coverage value is found.
-#[expect(
-    clippy::suboptimal_flops,
-    reason = "cc * cc + cc matches the CRAP formula specification"
-)]
+/// coverage, falling back to the static estimate. Increments `matched` when a
+/// real coverage value is found.
 fn crap_for_function(
     f: &fallow_types::extract::FunctionComplexity,
     cc: f64,
     file_coverage: Option<&IstanbulFileCoverage>,
-    is_test_reachable: bool,
+    estimate: &StaticCoverageEstimate<'_>,
     matched: &mut usize,
 ) -> (
     f64,
@@ -510,21 +505,15 @@ fn crap_for_function(
             fallow_output::CoverageSource::Istanbul,
         );
     }
-    // The same static estimate the run without a coverage map would have
-    // used. A map that says nothing about this function is not evidence that
-    // it ran, so passing one must never lower its CRAP below the estimate.
-    if is_test_reachable {
-        return (
-            crap_formula(cc, INDIRECT_TEST_COVERAGE_ESTIMATE),
-            None,
-            fallow_output::CoverageTier::from_pct(INDIRECT_TEST_COVERAGE_ESTIMATE),
-            fallow_output::CoverageSource::Estimated,
-        );
-    }
+    // The same static estimate that a run without a coverage map uses. A map
+    // that says nothing about this function is not evidence that it ran, and
+    // it is not evidence that it did not run, so the score must equal the
+    // score of a run without the map.
+    let estimated_pct = estimate.coverage_pct(f);
     (
-        cc * cc + cc,
+        crap_formula(cc, estimated_pct),
         None,
-        fallow_output::CoverageTier::None,
+        fallow_output::CoverageTier::from_pct(estimated_pct),
         fallow_output::CoverageSource::Estimated,
     )
 }
@@ -538,81 +527,6 @@ const DIRECT_TEST_COVERAGE_ESTIMATE: f64 = 85.0;
 /// be exercised indirectly, but with lower confidence.
 const INDIRECT_TEST_COVERAGE_ESTIMATE: f64 = 40.0;
 const MAX_DIRECT_CALLER_EVIDENCE: usize = 5;
-
-/// Compute per-function CRAP scores using graph-based coverage estimation.
-///
-/// For each function, estimates coverage from the module graph:
-/// - Function name matches an export with test-reachable references: 85%
-/// - File is test-reachable but function not directly referenced: 40%
-/// - File is not test-reachable at all: 0%
-///
-/// Applies the canonical CRAP formula with these estimates.
-/// Estimated CRAP result: score aggregates plus per-function data.
-#[derive(Debug)]
-struct EstimatedCrapResult {
-    pub max_crap: f64,
-    /// Threshold-relative counts and the lowest effective ceiling.
-    pub signals: CrapThresholdSignals,
-    pub per_function: Vec<PerFunctionCrap>,
-}
-
-fn compute_crap_scores_estimated(
-    complexity: &[fallow_types::extract::FunctionComplexity],
-    test_referenced_exports: &rustc_hash::FxHashSet<String>,
-    is_test_reachable: bool,
-    coverage_source: fallow_output::CoverageSource,
-    ceilings: &CrapCeilingLookup<'_>,
-) -> EstimatedCrapResult {
-    if complexity.is_empty() {
-        return EstimatedCrapResult {
-            max_crap: 0.0,
-            signals: CrapThresholdSignals::default(),
-            per_function: Vec::new(),
-        };
-    }
-    let mut max = 0.0_f64;
-    let mut signals = CrapThresholdSignals::default();
-    let mut per_function = Vec::with_capacity(complexity.len());
-    for f in complexity {
-        // Template-family units leave the CRAP dimension: their name never
-        // appears in `test_referenced_exports`, so the estimate could only
-        // ever restate the file's reachability as a disguised cyclomatic gate.
-        // The module-scope unit is not an export either, so it leaves too.
-        if fallow_types::extract::is_synthetic_template_unit(&f.name)
-            || fallow_types::extract::is_synthetic_module_unit(&f.name)
-        {
-            continue;
-        }
-        let cc = f64::from(ceilings.resolver.gate_cyclomatic(f));
-        // A context name is not an export name, also when it repeats the name
-        // of the export that returns the function (`const load = () =>
-        // Effect.gen(...)`), so the lookup uses the identity name.
-        let estimated_coverage = if test_referenced_exports.contains(f.identity_name()) {
-            DIRECT_TEST_COVERAGE_ESTIMATE
-        } else if is_test_reachable {
-            INDIRECT_TEST_COVERAGE_ESTIMATE
-        } else {
-            0.0
-        };
-        let crap = crap_formula(cc, estimated_coverage);
-        let crap_rounded = (crap * 10.0).round() / 10.0;
-        max = max.max(crap);
-        ceilings.observe(f, crap_rounded, &mut signals);
-        per_function.push(PerFunctionCrap {
-            line: f.line,
-            col: f.col,
-            crap: crap_rounded,
-            coverage_pct: None,
-            coverage_tier: fallow_output::CoverageTier::from_pct(estimated_coverage),
-            coverage_source,
-        });
-    }
-    EstimatedCrapResult {
-        max_crap: (max * 10.0).round() / 10.0,
-        signals,
-        per_function,
-    }
-}
 
 /// Inherited CRAP context for a synthetic `<template>` finding on an Angular
 /// `.html` template. Populated by `build_template_inherit_contexts` for every
@@ -666,7 +580,7 @@ fn build_template_inherit_contexts(
     file_paths: &rustc_hash::FxHashMap<crate::discover::FileId, &std::path::PathBuf>,
 ) -> rustc_hash::FxHashMap<crate::discover::FileId, TemplateInheritContext> {
     let mut out = rustc_hash::FxHashMap::default();
-    for node in &graph.modules {
+    for node in graph.modules() {
         if let Some(context) =
             template_inherit_context_for_node(node, graph, test_coverage, module_by_id, file_paths)
         {
@@ -686,7 +600,7 @@ fn template_inherit_context_for_node(
     if !is_template_inherit_candidate(node, module_by_id, file_paths) {
         return None;
     }
-    let importers = graph.reverse_deps.get(node.file_id.0 as usize)?;
+    let importers = graph.reverse_deps(node.file_id);
     template_inherit_context_from_importers(
         importers,
         graph,
@@ -766,14 +680,14 @@ fn template_owner<'a>(
     module_by_id: &rustc_hash::FxHashMap<crate::discover::FileId, &crate::source::ModuleInfo>,
     file_paths: &'a rustc_hash::FxHashMap<crate::discover::FileId, &std::path::PathBuf>,
 ) -> Option<(&'a fallow_graph::graph::ModuleNode, &'a std::path::PathBuf)> {
-    let owner_node = graph.modules.get(importer_id.0 as usize)?;
+    let owner_node = graph.module(importer_id)?;
     let owner_path = *file_paths.get(&importer_id)?;
     if !is_template_owner_path(owner_path) || graph.test_entry_points.contains(&importer_id) {
         return None;
     }
     let owner_has_component = module_by_id
         .get(&importer_id)
-        .is_some_and(|module| module.has_angular_component_template_url);
+        .is_some_and(|module| module.has_angular_component_template_url());
     owner_has_component.then_some((owner_node, owner_path))
 }
 
@@ -793,7 +707,7 @@ fn collect_direct_callers(
     file_paths: &rustc_hash::FxHashMap<crate::discover::FileId, &std::path::PathBuf>,
 ) -> rustc_hash::FxHashMap<std::path::PathBuf, Vec<DirectCallerEvidence>> {
     let mut callers_by_target = rustc_hash::FxHashMap::default();
-    for node in &graph.modules {
+    for node in graph.modules() {
         let Some(target_path) = file_paths.get(&node.file_id) else {
             continue;
         };
@@ -877,7 +791,7 @@ struct IstanbulSpan {
 
 impl IstanbulSpan {
     fn from_entry(
-        fn_entry: &oxc_coverage_instrument::FnEntry,
+        fn_entry: &oxc_coverage_types::FnEntry,
         source_index: Option<&IstanbulSourceIndex<'_>>,
     ) -> Option<Self> {
         let start = normalized_istanbul_position(
@@ -894,7 +808,7 @@ impl IstanbulSpan {
     }
 
     fn header_from_entry(
-        fn_entry: &oxc_coverage_instrument::FnEntry,
+        fn_entry: &oxc_coverage_types::FnEntry,
         source_index: Option<&IstanbulSourceIndex<'_>>,
     ) -> Option<Self> {
         let start = normalized_istanbul_position(
@@ -1127,7 +1041,7 @@ impl IstanbulFileCoverage {
     /// The entry point callers outside this module get, because the
     /// private-member rule has to hold for every consumer: gating it at one
     /// call site leaves the next one free to reintroduce the bug.
-    pub fn lookup_function(
+    pub(crate) fn lookup_function(
         &self,
         function: &fallow_types::extract::FunctionComplexity,
     ) -> Option<f64> {
@@ -1578,12 +1492,12 @@ impl IstanbulCoverage {
     }
 
     /// How many files the coverage map describes, joined or not.
-    pub fn file_count(&self) -> usize {
+    pub(crate) fn file_count(&self) -> usize {
         self.files.len()
     }
 
     /// The input format the coverage was read from.
-    pub const fn format(&self) -> fallow_output::CoverageInputFormat {
+    pub(crate) const fn format(&self) -> fallow_output::CoverageInputFormat {
         self.format
     }
 }
@@ -1611,28 +1525,30 @@ fn resolve_crap_coverage<'a>(
     if let Some(inherit_ctx) = template_inherit {
         CrapCoverageResolution::TemplateInherited(inherit_ctx)
     } else if let Some(istanbul) = istanbul_coverage {
-        let canonical = dunce::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-        CrapCoverageResolution::Istanbul {
-            file_coverage: istanbul.get(&canonical),
-        }
+        // The map keys are canonical paths, so a direct hit needs no lookup on
+        // disk.
+        let file_coverage = istanbul.get(path).or_else(|| {
+            let canonical = dunce::canonicalize(path).ok()?;
+            istanbul.get(&canonical)
+        });
+        CrapCoverageResolution::Istanbul { file_coverage }
     } else {
         CrapCoverageResolution::StaticEstimated
     }
 }
 
-/// Auto-detect a `coverage-final.json` file in common locations relative to the project root.
-///
-/// Checks (in order): `coverage/coverage-final.json`, `.nyc_output/coverage-final.json`.
-/// Returns the first path found, or `None` if no coverage file exists.
-/// The audit base-worktree pass uses the same detection against the head
-/// project root, so auto-detected coverage scores both attribution sides
-/// (#2347).
-pub fn auto_detect_coverage(root: &std::path::Path) -> Option<std::path::PathBuf> {
+/// Auto-detect a `coverage-final.json` file in `coverage/`, then in `.nyc_output/`, of the
+/// project root. Returns the first regular file that resolves inside the root. The audit
+/// base-worktree pass uses the same detection against the head project root, so
+/// auto-detected coverage scores both attribution sides (#2347).
+pub(crate) fn auto_detect_coverage(root: &std::path::Path) -> Option<std::path::PathBuf> {
     let candidates = [
         root.join("coverage/coverage-final.json"),
         root.join(".nyc_output/coverage-final.json"),
     ];
-    candidates.into_iter().find(|p| p.is_file())
+    candidates
+        .into_iter()
+        .find(|p| p.is_file() && fallow_io::read_guard::is_inside_root(root, p))
 }
 
 /// Resolve a relative path against the fallow project root. Returns `path`
@@ -1686,26 +1602,25 @@ pub(super) fn load_istanbul_coverage_for_sources(
 ) -> Result<IstanbulCoverage, String> {
     super::validate_coverage_root_absolute(coverage_root)?;
     let resolved = resolve_relative_to_root(path, project_root);
-    match read_coverage_input(&resolved)? {
+    let (raw, coverage_root, format) = match read_coverage_input(&resolved, project_root)? {
         CoverageInput::Istanbul { file_path, json } => {
             let raw = parse_coverage_map_tolerantly(&json).map_err(|e| {
-                format!(
-                    "failed to parse coverage data from {}: {e}",
-                    file_path.display()
-                )
+                coverage_error::parse_error("coverage data from", &file_path, project_root, &e)
             })?;
-            let sources = CoverageMapSources {
+            (
+                raw,
                 coverage_root,
-                project_root,
-                discovered_sources,
-                relocated,
-            };
-            Ok(build_istanbul_coverage(
-                &raw,
-                &sources,
                 fallow_output::CoverageInputFormat::Istanbul,
-            ))
+            )
         }
+        #[cfg(not(feature = "coverage"))]
+        CoverageInput::V8 { dump_files } => {
+            return Err(format!(
+                "Cannot read V8 coverage from '{}'. Rebuild with `--features coverage`.",
+                dump_files.first().unwrap_or(&resolved).display()
+            ));
+        }
+        #[cfg(feature = "coverage")]
         CoverageInput::V8 { dump_files } => {
             let scope = super::coverage_v8::V8ScriptScope {
                 coverage_root,
@@ -1714,140 +1629,16 @@ pub(super) fn load_istanbul_coverage_for_sources(
             };
             let raw = super::coverage_v8::load_v8_coverage_map(&dump_files, &scope)?;
             // The V8 records already carry rebased canonical paths.
-            let sources = CoverageMapSources {
-                coverage_root: None,
-                project_root,
-                discovered_sources,
-                relocated,
-            };
-            Ok(build_istanbul_coverage(
-                &raw,
-                &sources,
-                fallow_output::CoverageInputFormat::V8,
-            ))
+            (raw, None, fallow_output::CoverageInputFormat::V8)
         }
-    }
-}
-
-/// A `--coverage` input after format detection.
-enum CoverageInput {
-    Istanbul {
-        file_path: std::path::PathBuf,
-        json: String,
-    },
-    V8 {
-        dump_files: Vec<std::path::PathBuf>,
-    },
-}
-
-/// Detect the format of a `--coverage` path. A directory holds either an
-/// Istanbul `coverage-final.json` (preferred) or `NODE_V8_COVERAGE` dumps; a
-/// file is an Istanbul map or one V8 dump.
-fn read_coverage_input(resolved: &std::path::Path) -> Result<CoverageInput, String> {
-    if resolved.is_dir() {
-        let candidate = resolved.join("coverage-final.json");
-        if candidate.is_file() {
-            return read_coverage_file(candidate);
-        }
-        let dump_files = super::coverage_v8::dump_files_in(resolved)?;
-        if dump_files.is_empty() {
-            return Err(format!(
-                "no coverage-final.json or V8 coverage files found in {}",
-                resolved.display()
-            ));
-        }
-        return Ok(CoverageInput::V8 { dump_files });
-    }
-    read_coverage_file(resolved.to_path_buf())
-}
-
-fn read_coverage_file(file_path: std::path::PathBuf) -> Result<CoverageInput, String> {
-    let json = std::fs::read_to_string(&file_path)
-        .map_err(|e| format!("failed to read coverage file {}: {e}", file_path.display()))?;
-    if super::coverage_v8::is_v8_dump(&json) {
-        return Ok(CoverageInput::V8 {
-            dump_files: vec![file_path],
-        });
-    }
-    Ok(CoverageInput::Istanbul { file_path, json })
-}
-
-/// How the file paths of a coverage map relate to the analyzed project.
-#[derive(Clone, Copy)]
-struct CoverageMapSources<'a> {
-    coverage_root: Option<&'a std::path::Path>,
-    project_root: Option<&'a std::path::Path>,
-    discovered_sources: Option<&'a rustc_hash::FxHashSet<std::path::PathBuf>>,
-    relocated: bool,
-}
-
-fn build_istanbul_coverage(
-    raw: &std::collections::BTreeMap<String, oxc_coverage_instrument::FileCoverage>,
-    sources: &CoverageMapSources<'_>,
-    format: fallow_output::CoverageInputFormat,
-) -> IstanbulCoverage {
-    let CoverageMapSources {
+    };
+    let sources = CoverageMapSources {
         coverage_root,
         project_root,
         discovered_sources,
         relocated,
-    } = *sources;
-    let mut files = rustc_hash::FxHashMap::default();
-    for file_cov in raw.values() {
-        // A producer may record project-relative keys. They are relative to
-        // the project, not to wherever the process happens to run, and
-        // resolving them against the current directory fails the whole map at
-        // once with every unit silently falling back to its estimate.
-        let raw_path = resolve_relative_to_root(std::path::Path::new(&file_cov.path), project_root);
-        let file_path = if let (Some(cov_root), Some(proj_root)) = (coverage_root, project_root) {
-            rebase_coverage_path(raw_path, cov_root, proj_root)
-        } else {
-            raw_path
-        };
-        let canonical = dunce::canonicalize(&file_path).unwrap_or(file_path);
-        let source = read_discovered_source(&canonical, discovered_sources, relocated);
-        let source_index = source
-            .as_deref()
-            .map(|source| IstanbulSourceIndex::new(source, &canonical));
-
-        let statement_owners = tally_statements_by_owner(file_cov);
-        let mut functions = Vec::with_capacity(file_cov.fn_map.len());
-        for (fn_id, fn_entry) in &file_cov.fn_map {
-            let coverage_pct = compute_function_statement_coverage(
-                file_cov,
-                fn_id,
-                statement_owners.get(fn_id.as_str()),
-            );
-            if let Some(function) =
-                istanbul_function_coverage(fn_entry, coverage_pct, source_index.as_ref())
-            {
-                functions.push(function);
-            }
-        }
-
-        files.insert(canonical, IstanbulFileCoverage::new(functions, relocated));
-    }
-
-    IstanbulCoverage { files, format }
-}
-
-#[expect(
-    clippy::filetype_is_file,
-    reason = "coverage provenance must admit regular files and reject every special file type"
-)]
-fn read_discovered_source(
-    path: &std::path::Path,
-    discovered_sources: Option<&rustc_hash::FxHashSet<std::path::PathBuf>>,
-    relocated: bool,
-) -> Option<String> {
-    if relocated || !discovered_sources.is_some_and(|sources| sources.contains(path)) {
-        return None;
-    }
-    if std::fs::symlink_metadata(path).ok()?.file_type().is_file() {
-        std::fs::read_to_string(path).ok()
-    } else {
-        None
-    }
+    };
+    Ok(build_istanbul_coverage(raw, &sources, format))
 }
 
 /// Parse a coverage map, retrying once with negative values clamped.
@@ -1861,18 +1652,19 @@ fn read_discovered_source(
 /// the strict one has already failed.
 fn parse_coverage_map_tolerantly(
     json: &str,
-) -> Result<std::collections::BTreeMap<String, oxc_coverage_instrument::FileCoverage>, String> {
-    match oxc_coverage_instrument::parse_coverage_map(json) {
+) -> serde_json::Result<std::collections::BTreeMap<String, oxc_coverage_types::FileCoverage>> {
+    match oxc_coverage_types::parse_coverage_map(json) {
         Ok(raw) => Ok(raw),
         Err(strict_error) => {
-            let mut value: serde_json::Value =
-                serde_json::from_str(json).map_err(|_| strict_error.to_string())?;
+            let Ok(mut value) = serde_json::from_str::<serde_json::Value>(json) else {
+                return Err(strict_error);
+            };
             let positions = clamp_negative_positions(&mut value);
             let counts = clamp_negative_counts(&mut value);
             if !positions && !counts {
-                return Err(strict_error.to_string());
+                return Err(strict_error);
             }
-            serde_json::from_value(value).map_err(|_| strict_error.to_string())
+            serde_json::from_value(value).map_err(|_| strict_error)
         }
     }
 }
@@ -1959,31 +1751,8 @@ fn accessor_property_name(name: &str) -> Option<&str> {
     (!property.is_empty() && !property.contains(' ')).then_some(property)
 }
 
-/// Rebase one Istanbul file path from `coverage_root` onto `project_root`.
-///
-/// When the recorded path does not start with `coverage_root` verbatim, retry
-/// with its canonicalized form: coverage generated inside a symlinked
-/// directory (macOS `/var` vs `/private/var`) records the symlinked spelling
-/// while the rebase prefix is typically canonical. Paths under neither
-/// spelling are kept as-is.
-fn rebase_coverage_path(
-    raw_path: std::path::PathBuf,
-    coverage_root: &std::path::Path,
-    project_root: &std::path::Path,
-) -> std::path::PathBuf {
-    if let Ok(rel) = raw_path.strip_prefix(coverage_root) {
-        return project_root.join(rel);
-    }
-    if let Ok(canonical) = dunce::canonicalize(&raw_path)
-        && let Ok(rel) = canonical.strip_prefix(coverage_root)
-    {
-        return project_root.join(rel);
-    }
-    raw_path
-}
-
 fn istanbul_function_coverage(
-    fn_entry: &oxc_coverage_instrument::FnEntry,
+    fn_entry: &oxc_coverage_types::FnEntry,
     coverage_pct: f64,
     source_index: Option<&IstanbulSourceIndex<'_>>,
 ) -> Option<IstanbulFunctionCoverage> {
@@ -2119,7 +1888,7 @@ impl<'a> IstanbulSourceIndex<'a> {
 
     fn named_function_start(
         &self,
-        fn_entry: &oxc_coverage_instrument::FnEntry,
+        fn_entry: &oxc_coverage_types::FnEntry,
     ) -> Option<IstanbulPosition> {
         let declaration_offset =
             self.absolute_offset(fn_entry.decl.start.line, fn_entry.decl.start.column)?;
@@ -2273,7 +2042,7 @@ fn normalized_istanbul_position(
 /// the containing `function` or `async` keyword. Parser tokens distinguish
 /// that real syntax across legal trivia from unrelated same-width text.
 fn named_function_syntax_alias(
-    fn_entry: &oxc_coverage_instrument::FnEntry,
+    fn_entry: &oxc_coverage_types::FnEntry,
     source_index: Option<&IstanbulSourceIndex<'_>>,
 ) -> Option<IstanbulAlias> {
     if is_anonymous_istanbul_name(&fn_entry.name) {
@@ -2285,131 +2054,12 @@ fn named_function_syntax_alias(
     })
 }
 
-fn effective_istanbul_fn_line(fn_entry: &oxc_coverage_instrument::FnEntry) -> u32 {
+fn effective_istanbul_fn_line(fn_entry: &oxc_coverage_types::FnEntry) -> u32 {
     if fn_entry.line > 0 {
         fn_entry.line
     } else {
         fn_entry.decl.start.line
     }
-}
-
-/// Statements owned by a single `fnMap` record.
-#[derive(Default)]
-struct StatementTally {
-    covered: u32,
-    total: u32,
-}
-
-/// Whether `outer` encloses `inner`, with both bounds inclusive.
-///
-/// These are the bounds the per-function statement scan has always used, so
-/// which statements a function can claim is unchanged; only how a contested
-/// statement is awarded moved.
-fn istanbul_range_contains(
-    outer: &oxc_coverage_instrument::Location,
-    inner: &oxc_coverage_instrument::Location,
-) -> bool {
-    let after_start = inner.start.line > outer.start.line
-        || (inner.start.line == outer.start.line && inner.start.column >= outer.start.column);
-    let before_end = inner.end.line < outer.end.line
-        || (inner.end.line == outer.end.line && inner.end.column <= outer.end.column);
-    after_start && before_end
-}
-
-/// Assign every statement to the innermost `fnMap` record that encloses it.
-///
-/// A nested function body lies inside the enclosing function's `loc`, so a
-/// bare containment test charges a closure's statements to the function that
-/// returns it as well, and an outer function that ran every statement of its
-/// own is scored down for code it does not own. Ownership here is exclusive:
-/// a statement counts for exactly one record, or for none at all when no
-/// record encloses it, which keeps module-scope statements out of every
-/// function as before.
-///
-/// Innermost is the record with the greatest `loc` start. A tie breaks on the
-/// smallest `loc` end, and a remaining tie between two byte-identical ranges
-/// keeps the first record in `fnMap` key order, which is stable because the
-/// map is a `BTreeMap`. Identical ranges are pathological and any winner is
-/// arbitrary, so determinism is the property that matters.
-///
-/// Computed once per file for the same reason as
-/// [`mark_headers_holding_other_fns`]: every record needs the answer, and the
-/// alternative rescans the whole statement map once per record.
-fn tally_statements_by_owner(
-    file_cov: &oxc_coverage_instrument::FileCoverage,
-) -> rustc_hash::FxHashMap<&str, StatementTally> {
-    let mut owners: rustc_hash::FxHashMap<&str, StatementTally> = rustc_hash::FxHashMap::default();
-
-    for (stmt_id, stmt_loc) in &file_cov.statement_map {
-        let mut owner: Option<(&str, &oxc_coverage_instrument::Location)> = None;
-
-        for (fn_id, fn_entry) in &file_cov.fn_map {
-            if !istanbul_range_contains(&fn_entry.loc, stmt_loc) {
-                continue;
-            }
-            let inner_than_current = owner.is_none_or(|(_, best)| {
-                let candidate = (
-                    (fn_entry.loc.start.line, fn_entry.loc.start.column),
-                    std::cmp::Reverse((fn_entry.loc.end.line, fn_entry.loc.end.column)),
-                );
-                let incumbent = (
-                    (best.start.line, best.start.column),
-                    std::cmp::Reverse((best.end.line, best.end.column)),
-                );
-                candidate > incumbent
-            });
-            if inner_than_current {
-                owner = Some((fn_id.as_str(), &fn_entry.loc));
-            }
-        }
-
-        let Some((fn_id, _)) = owner else {
-            continue;
-        };
-        let tally = owners.entry(fn_id).or_default();
-        tally.total += 1;
-        if file_cov.s.get(stmt_id).copied().unwrap_or(0) > 0 {
-            tally.covered += 1;
-        }
-    }
-
-    owners
-}
-
-/// Compute statement-level coverage percentage for a single function.
-///
-/// Takes the fraction of the statements the function owns that have non-zero
-/// hit counts, where ownership comes from [`tally_statements_by_owner`] and a
-/// statement belongs only to the innermost function that encloses it. When the
-/// function owns no statements (a one-liner arrow, a getter, an outer function
-/// whose whole body is a nested declaration, or a producer that emits an empty
-/// `statementMap`), falls back to the function hit count as a binary signal.
-fn compute_function_statement_coverage(
-    file_cov: &oxc_coverage_instrument::FileCoverage,
-    fn_id: &str,
-    owned: Option<&StatementTally>,
-) -> f64 {
-    match owned {
-        Some(tally) if tally.total > 0 => f64::from(tally.covered) / f64::from(tally.total) * 100.0,
-        _ => {
-            let hit = file_cov.f.get(fn_id).copied().unwrap_or(0);
-            if hit > 0 { 100.0 } else { 0.0 }
-        }
-    }
-}
-
-/// Count unused VALUE exports per file path for O(1) lookup.
-///
-/// Type-only exports (interfaces, type aliases) are intentionally excluded ---
-/// they are a different concern than unused functions/components.
-fn count_unused_exports_by_path(
-    unused_exports: &[crate::results::UnusedExportFinding],
-) -> rustc_hash::FxHashMap<&std::path::Path, usize> {
-    let mut map: rustc_hash::FxHashMap<&std::path::Path, usize> = rustc_hash::FxHashMap::default();
-    for exp in unused_exports {
-        *map.entry(exp.export.path.as_path()).or_default() += 1;
-    }
-    map
 }
 
 /// Compute the maintainability index for a single file.
@@ -2471,45 +2121,7 @@ pub fn file_score_fully_crap_exempt(score: &FileHealthScore, max_crap_threshold:
             })
 }
 
-/// The complete CRAP metric/ceiling pair used for triage and remediation.
-pub struct FileScoreCrapSignal {
-    /// Maximum remaining score, or the raw maximum for legacy rows.
-    pub maximum: f64,
-    /// Effective ceiling belonging to the same population as the maximum.
-    pub threshold: f64,
-    suppression_aware: bool,
-}
-
-impl FileScoreCrapSignal {
-    /// JSON metric whose value the signal carries.
-    pub const fn metric(&self) -> &'static str {
-        if self.suppression_aware {
-            "crap_unsuppressed_max"
-        } else {
-            "crap_max"
-        }
-    }
-}
-
-/// Select the unsuppressed pair only when complete. Absent or partial external
-/// metadata uses the complete legacy pair, never a mixture of populations.
-pub fn file_score_crap_signal(score: &FileHealthScore, global: f64) -> FileScoreCrapSignal {
-    match (
-        score.crap_unsuppressed_max,
-        score.crap_unsuppressed_effective_threshold,
-    ) {
-        (Some(maximum), Some(threshold)) => FileScoreCrapSignal {
-            maximum,
-            threshold,
-            suppression_aware: true,
-        },
-        _ => FileScoreCrapSignal {
-            maximum: score.crap_max,
-            threshold: score.crap_effective_threshold.unwrap_or(global),
-            suppression_aware: false,
-        },
-    }
-}
+pub use fallow_output::{FileScoreCrapSignal, file_score_crap_signal};
 
 /// CRAP concern bands generalized over the selected metric pair's ceiling `t`.
 /// The complete unsuppressed pair takes precedence over legacy metrics. At `t = 30`
@@ -2601,11 +2213,10 @@ fn compare_file_score_triage(
                 .total_cmp(&file_score_crap_signal(a, max_crap_threshold).maximum)
         })
         .then_with(|| a.maintainability_index.total_cmp(&b.maintainability_index))
-        .then_with(|| a.path.cmp(&b.path))
+        .then_with(|| fallow_types::cmp_paths(&a.path, &b.path))
 }
 
-/// Inputs for [`compute_file_scores`], bundled so the analysis artifacts stay
-/// a separate owned argument.
+/// Inputs for [`compute_file_scores`].
 #[derive(Clone, Copy)]
 pub(super) struct FileScoreComputeInput<'a> {
     pub(super) modules: &'a [crate::source::ModuleInfo],
@@ -2615,45 +2226,31 @@ pub(super) struct FileScoreComputeInput<'a> {
     pub(super) istanbul_coverage: Option<&'a IstanbulCoverage>,
     pub(super) root: &'a std::path::Path,
     pub(super) crap_thresholds: CrapScoreThresholds<'a>,
-    /// Build the static edge index for change coupling. Only a run that reads
-    /// the commit history needs it, so other runs skip the graph walk.
+    /// Build the static edge index for change coupling when commit history runs.
     pub(super) with_static_links: bool,
-    /// Graph of the full project that supplies test reachability when the
-    /// analysis graph has no test files (production mode).
+    /// Full-project graph for test reachability in production mode.
     pub(super) test_reach: Option<&'a super::test_reach::TestReachGraph>,
+    /// Compute the mocked seams of the coverage gaps.
+    pub(super) mocked_seams: bool,
 }
 
-/// Compute per-file health scores using a pre-computed analysis output.
-///
-/// The caller provides an `AnalysisOutput` (with graph and dead code results)
-/// so this function does not need to re-run the analysis pipeline. Complexity
-/// density is derived from the already-parsed modules.
+/// Compute per-file health scores from a pre-computed dead-code analysis output.
 pub(super) fn compute_file_scores(
     input: FileScoreComputeInput<'_>,
     analysis_output: crate::results::DeadCodeAnalysisArtifacts,
 ) -> Result<FileScoreOutput, String> {
-    let FileScoreComputeInput {
-        modules,
-        file_paths,
-        changed_files,
-        istanbul_coverage,
-        root,
-        crap_thresholds,
-        with_static_links,
-        test_reach,
-    } = input;
     let retained_graph = analysis_output.graph.ok_or("graph not available")?;
-    let test_coverage = test_reach.map_or_else(
+    let test_coverage = input.test_reach.map_or_else(
         || retained_graph.static_test_coverage(),
         super::test_reach::TestReachGraph::static_test_coverage,
     );
     let graph = retained_graph.as_graph();
     let results = &analysis_output.results;
 
-    let circular_files = collect_circular_files(results);
-    let top_complex_fns = collect_top_complex_fns(modules, file_paths);
-    let cycle_members = collect_cycle_members(results);
-    let direct_callers = collect_direct_callers(graph, file_paths);
+    let circular_files = super::cycle_files::collect_circular_files(results);
+    let top_complex_fns = collect_top_complex_fns(input.modules, input.file_paths);
+    let cycle_members = super::cycle_files::collect_cycle_members(results);
+    let direct_callers = collect_direct_callers(graph, input.file_paths);
     let unused_export_names = collect_unused_export_names(results);
 
     let unused_files: rustc_hash::FxHashSet<&std::path::Path> = results
@@ -2667,36 +2264,36 @@ pub(super) fn compute_file_scores(
     let FileScoreCoverageSetup {
         module_by_id,
         coverage,
-    } = prepare_file_score_coverage_setup(modules, file_paths, results, graph, test_coverage, root);
+    } = prepare_file_score_coverage_setup(&input, results, graph, test_coverage);
 
     let template_inherit =
-        build_template_inherit_contexts(graph, test_coverage, &module_by_id, file_paths);
+        build_template_inherit_contexts(graph, test_coverage, &module_by_id, input.file_paths);
 
     let mut acc = accumulate_file_scores(
         unused_export_names,
         &FileScoreLoopCtx {
             graph,
             test_coverage,
-            file_paths,
+            file_paths: input.file_paths,
             module_by_id: &module_by_id,
             unused_files: &unused_files,
             unused_exports_by_path: &unused_exports_by_path,
             template_inherit: &template_inherit,
-            istanbul_coverage,
-            root,
-            crap_thresholds,
+            istanbul_coverage: input.istanbul_coverage,
+            root: input.root,
+            crap_thresholds: input.crap_thresholds,
         },
     );
     acc.scores = finalize_file_score_list(
         acc.scores,
-        changed_files,
-        crap_thresholds.resolver.global.crap,
+        input.changed_files,
+        input.crap_thresholds.resolver.global.crap,
     );
 
     Ok(build_file_score_output(FileScoreOutputParts {
         graph,
-        with_static_links,
-        file_paths,
+        with_static_links: input.with_static_links,
+        file_paths: input.file_paths,
         results,
         scores: acc.scores,
         coverage,
@@ -2712,7 +2309,7 @@ pub(super) fn compute_file_scores(
         istanbul_total: acc.istanbul_total,
         istanbul_files_joined: acc.istanbul_files_joined,
         istanbul_files_total: acc.istanbul_files_total,
-        coverage_input_format: istanbul_coverage.map(IstanbulCoverage::format),
+        coverage_input_format: input.istanbul_coverage.map(IstanbulCoverage::format),
         per_function_crap: acc.per_function_crap,
         template_inherit,
     }))
@@ -2777,9 +2374,9 @@ fn accumulate_file_scores(
         istanbul_files_total: ctx
             .istanbul_coverage
             .map_or(0, IstanbulCoverage::file_count),
-        ..FileScoreAccumulator::with_capacity(ctx.graph.modules.len())
+        ..FileScoreAccumulator::with_capacity(ctx.graph.module_count())
     };
-    for node in &ctx.graph.modules {
+    for node in ctx.graph.modules() {
         let Some(path) = ctx.file_paths.get(&node.file_id) else {
             continue;
         };
@@ -2795,13 +2392,13 @@ fn accumulate_file_scores(
 fn finalize_file_score_list(
     mut scores: Vec<FileHealthScore>,
     changed_files: Option<&rustc_hash::FxHashSet<std::path::PathBuf>>,
-    max_crap_threshold: f64,
+    limit: f64,
 ) -> Vec<FileHealthScore> {
     if let Some(changed) = changed_files {
         scores.retain(|s| changed.contains(&s.path));
     }
     scores.retain(|s| s.function_count > 0);
-    scores.sort_by(|a, b| compare_file_score_triage(a, b, max_crap_threshold));
+    fallow_types::sort_rows(&mut scores, |a, b| compare_file_score_triage(a, b, limit));
     scores
 }
 
@@ -2812,12 +2409,8 @@ fn compute_one_file_score(
     node: &fallow_graph::graph::ModuleNode,
     path: &std::path::Path,
 ) -> FileHealthScore {
-    let fan_in = ctx
-        .graph
-        .reverse_deps
-        .get(node.file_id.0 as usize)
-        .map_or(0, Vec::len);
-    let fan_out = node.edge_range.len();
+    let fan_in = ctx.graph.reverse_deps(node.file_id).len();
+    let fan_out = node.edge_range().len();
 
     let (total_cyclomatic, total_cognitive, function_count, lines) = ctx
         .module_by_id
@@ -2925,7 +2518,7 @@ fn compute_file_score_metrics(
 }
 
 fn build_file_score_output(parts: FileScoreOutputParts<'_>) -> FileScoreOutput {
-    let total_exports: usize = parts.graph.modules.iter().map(|m| m.exports.len()).sum();
+    let total_exports: usize = parts.graph.modules().iter().map(|m| m.exports.len()).sum();
     let unused_deps = parts.results.unused_dependencies.len()
         + parts.results.unused_dev_dependencies.len()
         + parts.results.unused_optional_dependencies.len();
@@ -2961,6 +2554,7 @@ fn build_file_score_output(parts: FileScoreOutputParts<'_>) -> FileScoreOutput {
         static_links: parts
             .with_static_links
             .then(|| crate::change_coupling::StaticLinkIndex::from_graph(parts.graph)),
+        shallow_directories: None,
     }
 }
 
@@ -3000,26 +2594,6 @@ fn record_entry_point(
 ) {
     if node.is_entry_point() {
         entry_points.insert(path.to_path_buf());
-    }
-}
-
-fn record_unused_file_export_names(
-    path: &std::path::Path,
-    exports: &[fallow_graph::graph::ExportSymbol],
-    unused_files: &rustc_hash::FxHashSet<&std::path::Path>,
-    unused_export_names: &mut rustc_hash::FxHashMap<std::path::PathBuf, Vec<String>>,
-) {
-    if !unused_files.contains(path) || unused_export_names.contains_key(path) {
-        return;
-    }
-
-    let names: Vec<String> = exports
-        .iter()
-        .filter(|export| !export.is_type_only)
-        .map(|export| export.name.to_string())
-        .collect();
-    if !names.is_empty() {
-        unused_export_names.insert(path.to_path_buf(), names);
     }
 }
 
@@ -3081,7 +2655,7 @@ fn compute_file_score_crap(
 
     let is_coverage_suppressed = crate::suppress::is_file_suppressed(
         &module.suppressions,
-        fallow_types::suppress::IssueKind::CoverageGaps,
+        fallow_types::suppress::Rule::UntestedFile,
     );
     let is_test_reachable = ctx.test_coverage.covers_file(node.file_id) || is_coverage_suppressed;
     let resolution = resolve_crap_coverage(
@@ -3094,7 +2668,10 @@ fn compute_file_score_crap(
             compute_template_inherited_crap(module, inherit_ctx, ceilings)
         }
         CrapCoverageResolution::Istanbul { file_coverage } => {
-            compute_istanbul_file_crap(module, file_coverage, is_test_reachable, ceilings)
+            let build_test_refs =
+                || build_test_referenced_exports(node.file_id, &node.exports, ctx.test_coverage);
+            let estimate = StaticCoverageEstimate::new(is_test_reachable, &build_test_refs);
+            compute_istanbul_file_crap(module, file_coverage, &estimate, ceilings)
         }
         CrapCoverageResolution::StaticEstimated => {
             compute_static_file_crap(module, node, ctx.test_coverage, is_test_reachable, ceilings)
@@ -3119,16 +2696,11 @@ fn compute_template_inherited_crap(
 fn compute_istanbul_file_crap(
     module: &crate::source::ModuleInfo,
     file_coverage: Option<&IstanbulFileCoverage>,
-    is_test_reachable: bool,
+    estimate: &StaticCoverageEstimate<'_>,
     ceilings: &CrapCeilingLookup<'_>,
 ) -> FileScoreCrap {
     FileScoreCrap::istanbul(
-        compute_crap_scores_istanbul(
-            &module.complexity,
-            file_coverage,
-            is_test_reachable,
-            ceilings,
-        ),
+        compute_crap_scores_istanbul(&module.complexity, file_coverage, estimate, ceilings),
         file_coverage.is_some(),
     )
 }
@@ -3158,55 +2730,6 @@ fn record_per_function_crap(
     if !per_function.is_empty() {
         per_function_crap.insert(path.to_path_buf(), per_function);
     }
-}
-
-struct FileScoreCoverageSetup<'a> {
-    module_by_id: rustc_hash::FxHashMap<crate::discover::FileId, &'a crate::source::ModuleInfo>,
-    coverage: CoverageGapData,
-}
-
-fn prepare_file_score_coverage_setup<'a>(
-    modules: &'a [crate::source::ModuleInfo],
-    file_paths: &rustc_hash::FxHashMap<crate::discover::FileId, &std::path::PathBuf>,
-    results: &crate::results::AnalysisResults,
-    graph: &fallow_graph::graph::ModuleGraph,
-    test_coverage: StaticTestCoverage<'_>,
-    root: &std::path::Path,
-) -> FileScoreCoverageSetup<'a> {
-    let module_by_id: rustc_hash::FxHashMap<_, _> =
-        modules.iter().map(|m| (m.file_id, m)).collect();
-    let unused_exports: rustc_hash::FxHashSet<(&std::path::Path, String)> = results
-        .unused_exports
-        .iter()
-        .map(|export| {
-            (
-                export.export.path.as_path(),
-                export.export.export_name.clone(),
-            )
-        })
-        .collect();
-    let coverage = compute_coverage_gaps(
-        graph,
-        test_coverage,
-        file_paths,
-        &module_by_id,
-        &unused_exports,
-        root,
-    );
-    FileScoreCoverageSetup {
-        module_by_id,
-        coverage,
-    }
-}
-
-fn collect_circular_files(
-    results: &crate::results::AnalysisResults,
-) -> rustc_hash::FxHashSet<std::path::PathBuf> {
-    results
-        .circular_dependencies
-        .iter()
-        .flat_map(|c| c.cycle.files.iter().cloned())
-        .collect()
 }
 
 fn collect_top_complex_fns(
@@ -3240,47 +2763,6 @@ fn collect_top_complex_fns(
     top_complex_fns
 }
 
-fn collect_cycle_members(
-    results: &crate::results::AnalysisResults,
-) -> rustc_hash::FxHashMap<std::path::PathBuf, Vec<std::path::PathBuf>> {
-    let mut cycle_members: rustc_hash::FxHashMap<std::path::PathBuf, Vec<std::path::PathBuf>> =
-        rustc_hash::FxHashMap::default();
-    for cycle in &results.circular_dependencies {
-        for file in &cycle.cycle.files {
-            let others: Vec<std::path::PathBuf> = cycle
-                .cycle
-                .files
-                .iter()
-                .filter(|f| *f != file)
-                .cloned()
-                .collect();
-            cycle_members
-                .entry(file.clone())
-                .or_default()
-                .extend(others);
-        }
-    }
-    for members in cycle_members.values_mut() {
-        members.sort();
-        members.dedup();
-    }
-    cycle_members
-}
-
-fn collect_unused_export_names(
-    results: &crate::results::AnalysisResults,
-) -> rustc_hash::FxHashMap<std::path::PathBuf, Vec<String>> {
-    let mut unused_export_names: rustc_hash::FxHashMap<std::path::PathBuf, Vec<String>> =
-        rustc_hash::FxHashMap::default();
-    for exp in &results.unused_exports {
-        unused_export_names
-            .entry(exp.export.path.clone())
-            .or_default()
-            .push(exp.export.export_name.clone());
-    }
-    unused_export_names
-}
-
 fn build_analysis_counts_snapshot(
     graph: &fallow_graph::graph::ModuleGraph,
     file_paths: &rustc_hash::FxHashMap<crate::discover::FileId, &std::path::PathBuf>,
@@ -3288,10 +2770,10 @@ fn build_analysis_counts_snapshot(
     unused_deps: usize,
 ) -> AnalysisCountsSnapshot {
     let mut module_export_counts = rustc_hash::FxHashMap::with_capacity_and_hasher(
-        graph.modules.len(),
+        graph.module_count(),
         rustc_hash::FxBuildHasher,
     );
-    for module in &graph.modules {
+    for module in graph.modules() {
         if let Some(path) = file_paths.get(&module.file_id) {
             module_export_counts.insert((*path).clone(), module.exports.len());
         }

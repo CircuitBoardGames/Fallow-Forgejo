@@ -18,7 +18,7 @@ use fallow_types::discover::FileId;
 use fixedbitset::FixedBitSet;
 use rustc_hash::FxHashMap;
 
-use super::{ImportedSymbol, ModuleGraph, is_declaration_file_path};
+use super::{ModuleGraph, is_declaration_file_path};
 use fallow_types::extract::ImportLoadKind;
 
 /// The modules that one entry reaches, split by when they load.
@@ -63,16 +63,16 @@ impl ModuleGraph {
         if entry.0 as usize >= self.modules.len() {
             return EntryLoadClosure::default();
         }
-        let eager = self.symbol_closure(&[entry], ImportedSymbol::is_eager_value);
+        let eager = self.symbol_closure(&[entry], ImportLoadKind::is_eager);
         let eager_ids = set_members(&eager);
-        let same_thread = self.symbol_closure(&eager_ids, |symbol| {
-            !symbol.is_type_only
-                && symbol.loads_target()
-                && symbol.load_kind() != ImportLoadKind::OutOfThread
+        // A macro import runs its target only in the bundler, so no closure
+        // follows it.
+        let same_thread = self.symbol_closure(&eager_ids, |kind| {
+            kind.loads_target() && kind.runs_at_runtime() && kind != ImportLoadKind::OutOfThread
         });
         let same_thread_ids = set_members(&same_thread);
-        let everything = self.symbol_closure(&same_thread_ids, |symbol| {
-            !symbol.is_type_only && symbol.loads_target()
+        let everything = self.symbol_closure(&same_thread_ids, |kind| {
+            kind.loads_target() && kind.runs_at_runtime()
         });
 
         let mut deferred = same_thread.clone();
@@ -85,6 +85,19 @@ impl ModuleGraph {
             deferred: set_members(&deferred),
             out_of_thread: set_members(&out_of_thread),
         }
+    }
+
+    /// The modules that a runtime entry point loads at runtime, on any
+    /// thread, in ascending `FileId` order. Unlike the runtime-reachable
+    /// flag of a module, a type-only import never counts, because it loads
+    /// nothing.
+    #[must_use]
+    pub fn runtime_loaded_modules(&self) -> Vec<FileId> {
+        let mut seeds: Vec<FileId> = self.runtime_entry_points.iter().copied().collect();
+        seeds.sort_unstable_by_key(|id| id.0);
+        set_members(
+            &self.symbol_closure(&seeds, |kind| kind.loads_target() && kind.runs_at_runtime()),
+        )
     }
 
     /// The import edges that each keep a subtree of the eager closure eager,
@@ -148,7 +161,7 @@ impl ModuleGraph {
         imports
     }
 
-    /// Modules reachable from `seeds` over edges with at least one symbol
+    /// Modules reachable from `seeds` over edges with at least one value symbol
     /// that `follows` accepts. The seeds are part of the result.
     ///
     /// A declaration file is never a target: even a value import of one
@@ -156,7 +169,7 @@ impl ModuleGraph {
     fn symbol_closure(
         &self,
         seeds: &[FileId],
-        follows: impl Fn(&ImportedSymbol) -> bool,
+        follows: impl Fn(ImportLoadKind) -> bool,
     ) -> FixedBitSet {
         let capacity = self.modules.len();
         let mut visited = FixedBitSet::with_capacity(capacity);
@@ -169,12 +182,16 @@ impl ModuleGraph {
             }
         }
         while let Some(current) = stack.pop() {
-            let range = self.modules[current.0 as usize].edge_range.clone();
-            for edge in &self.edges[range] {
+            let range = self.modules[current.0 as usize].edge_range();
+            for edge in self.edges.range(range) {
                 let idx = edge.target.0 as usize;
                 if idx < capacity
                     && !visited.contains(idx)
-                    && edge.symbols.iter().any(&follows)
+                    && edge
+                        .symbols
+                        .bindings
+                        .iter()
+                        .any(|s| !s.is_type_only() && follows(s.load_kind()))
                     && !is_declaration_file_path(&self.modules[idx].path)
                 {
                     visited.insert(idx);
@@ -218,7 +235,7 @@ impl EagerSubgraph {
             let Some(module) = graph.modules.get(source.0 as usize) else {
                 continue;
             };
-            for edge in &graph.edges[module.edge_range.clone()] {
+            for edge in graph.edges.range(module.edge_range()) {
                 let Some(&target_idx) = local.get(&edge.target) else {
                     continue;
                 };
@@ -388,16 +405,12 @@ mod tests {
 
     fn import(to: u32, start: u32) -> ResolvedImport {
         ResolvedImport {
-            info: ImportInfo {
-                source: format!("./m{to}"),
-                imported_name: ImportedName::SideEffect,
-                local_name: String::new(),
-                is_type_only: false,
-                is_type_only_star: false,
-                from_style: false,
-                span: oxc_span::Span::new(start, start + 10),
-                source_span: oxc_span::Span::default(),
-            },
+            info: ImportInfo::new(format!("./m{to}"), ImportedName::SideEffect, String::new())
+                .with_spans(
+                    oxc_span::Span::new(start, start + 10),
+                    oxc_span::Span::default(),
+                    oxc_span::Span::default(),
+                ),
             target: ResolveResult::InternalModule(FileId(to)),
         }
     }

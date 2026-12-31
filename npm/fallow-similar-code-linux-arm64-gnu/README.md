@@ -1,6 +1,6 @@
 # @fallow-cli/fallow-similar-code-linux-arm64-gnu
 
-This package contains the Linux ARM64 (glibc) binary of [`fallow-similar-code`](https://www.npmjs.com/package/fallow-similar-code), the local embedding sidecar for fallow similar-code analysis. Fallow is codebase intelligence for TypeScript and JavaScript: unused code, duplication, circular dependencies, complexity and architecture checks.
+This package contains the Linux ARM64 (glibc) binary of [`fallow-similar-code`](https://npmx.dev/package/fallow-similar-code), the local embedding sidecar for fallow similar-code analysis. Fallow keeps TypeScript and JavaScript codebases clean: dead code, duplication, architecture rules, import cycles, complexity, styling drift, and PR gates.
 
 ## Install
 
@@ -12,7 +12,7 @@ npm install --save-dev fallow fallow-similar-code
 
 ## Verification
 
-Before the first run, `fallow-similar-code` checks the Ed25519 signature (`fallow-similar-code.sig`) and the SHA-256 digest (`fallowDigests` in `package.json`) of the binary. When a check fails, it does not run the binary.
+Before the first run, `fallow-similar-code` checks the Ed25519 signature (`fallow-similar-code.sig`), the ML-DSA-65 signature (`fallow-similar-code.mldsa65.sig`) and the SHA-256 digest (`fallowDigests` in `package.json`) of the binary. When a check fails, it does not run the binary.
 
 ## Links
 

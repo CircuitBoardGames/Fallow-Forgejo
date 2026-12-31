@@ -15,9 +15,8 @@ use serde::{Deserialize, Serialize};
 use crate::audit::{AuditSummary, AuditVerdict};
 use crate::report::format_display_path;
 
-/// Version 7 replaced the per-record `gate: bool` with `gate_source`; older
-/// stores migrate on read (see [`StoredImpactRecord`]).
-const STORE_SCHEMA_VERSION: u32 = 7;
+/// Fallow 4 stores total_findings in run and containment counts.
+const STORE_SCHEMA_VERSION: u32 = 4000;
 
 const MAX_RECORDS: usize = 200;
 
@@ -43,10 +42,10 @@ const BLANKET_SUPPRESSION: &str = "*";
 
 fn impact_counts_from_summary(summary: &AuditSummary) -> ImpactCounts {
     ImpactCounts {
-        total_issues: summary.dead_code_issues
+        total_findings: summary.dead_code_findings
             + summary.complexity_findings
             + summary.duplication_clone_groups,
-        dead_code: summary.dead_code_issues,
+        dead_code: summary.dead_code_findings,
         complexity: summary.complexity_findings,
         duplication: summary.duplication_clone_groups,
     }
@@ -180,8 +179,10 @@ pub struct ImpactStore {
     pub project_records: Vec<ImpactRecord>,
     #[serde(default)]
     pub containment: Vec<ContainmentEvent>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pending_containment: Option<PendingContainment>,
+    #[serde(default)]
+    archived_containment_count: usize,
+    #[serde(default, skip_serializing_if = "FxHashMap::is_empty")]
+    pending_by_worktree: FxHashMap<String, PendingContainment>,
     /// Per-finding attribution baseline, namespaced by worktree key (schema v4)
     /// so two worktrees of one repo (collapsed to a single store) do not prune
     /// each other's per-file frontier. Inner map is rel-path -> findings.
@@ -196,10 +197,10 @@ pub struct ImpactStore {
     #[serde(default)]
     pub suppressed_total: usize,
     #[serde(default)]
-    pub recent_resolved: Vec<ResolutionEvent>,
+    recent_resolved: Vec<StoredResolution>,
     #[serde(default)]
     pub onboarding_declined: bool,
-    /// Whether the user ever ran an explicit `impact enable` or `impact
+    /// Whether the user ever ran an explicit `project impact enable` or `impact
     /// disable`. Distinguishes "deliberately declined" from "never asked" so
     /// the agent skill asks for the impact opt-in exactly once per project.
     #[serde(default)]
@@ -210,7 +211,7 @@ pub struct ImpactStore {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_digest_epoch: Option<u64>,
     /// Repo display name (the git-toplevel BASENAME only, never a full path),
-    /// captured at record time so the cross-repo `fallow impact --all` view can
+    /// captured at record time so the cross-repo `fallow project impact --all` view can
     /// label rows legibly without reversing the opaque project-key hash. Absent
     /// on pre-v5 stores (rows fall back to the short key) and on stores written
     /// by older builds. v5.
@@ -226,10 +227,12 @@ pub struct ImpactStore {
 /// `frontier` / `clone_frontier` were FLAT (not worktree-namespaced). Used once
 /// during migration to import a legacy `.fallow/impact.json` into the user
 /// store. Every field carries `#[serde(default)]` so any of v1/v2/v3 reads.
+///
+/// The view keeps the counters and the history only. The opt-in, the
+/// onboarding answer and the digest cadence are user decisions, and a file in
+/// the checkout cannot make them, so the import leaves them unset.
 #[derive(Debug, Default, Deserialize)]
 struct LegacyFlatStore {
-    #[serde(default)]
-    enabled: bool,
     #[serde(default)]
     first_recorded: Option<String>,
     #[serde(default)]
@@ -250,12 +253,6 @@ struct LegacyFlatStore {
     suppressed_total: usize,
     #[serde(default)]
     recent_resolved: Vec<ResolutionEvent>,
-    #[serde(default)]
-    onboarding_declined: bool,
-    #[serde(default)]
-    explicit_decision: bool,
-    #[serde(default)]
-    last_digest_epoch: Option<u64>,
 }
 
 impl LegacyFlatStore {
@@ -272,20 +269,32 @@ impl LegacyFlatStore {
         }
         ImpactStore {
             schema_version: STORE_SCHEMA_VERSION,
-            enabled: self.enabled,
+            enabled: false,
             first_recorded: self.first_recorded,
             records: self.records,
             project_records: self.project_records,
             containment: self.containment,
-            pending_containment: self.pending_containment,
+            archived_containment_count: 0,
+            pending_by_worktree: self
+                .pending_containment
+                .into_iter()
+                .map(|pending| (worktree_key.to_owned(), pending))
+                .collect(),
             frontier,
             clone_frontier,
             resolved_total: self.resolved_total,
             suppressed_total: self.suppressed_total,
-            recent_resolved: self.recent_resolved,
-            onboarding_declined: self.onboarding_declined,
-            explicit_decision: self.explicit_decision,
-            last_digest_epoch: self.last_digest_epoch,
+            recent_resolved: self
+                .recent_resolved
+                .into_iter()
+                .map(|event| StoredResolution {
+                    event,
+                    worktree: Some(worktree_key.to_owned()),
+                })
+                .collect(),
+            onboarding_declined: false,
+            explicit_decision: false,
+            last_digest_epoch: None,
             // Legacy stores carry no label; the next recorded run backfills it.
             label: None,
             analysis_identity: fallow_types::semantic::SemanticAnalysisIdentity::default(),
@@ -327,32 +336,6 @@ fn resolve_or_root(resolved: Option<PathBuf>, root: &Path) -> PathBuf {
         .unwrap_or_else(|| root.to_path_buf())
 }
 
-/// The git common dir and toplevel for `root`, from the result of the combined
-/// probe.
-///
-/// One git call answers both in a work tree. Outside a repository, or without
-/// git, each single probe fails in the same way, so both paths fall back to
-/// the root and no more git processes start. After another git error, for
-/// example in a bare repository, each single probe decides on its own.
-fn identity_paths_from(
-    root: &Path,
-    combined: Result<(PathBuf, PathBuf), ChangedFilesError>,
-    common_dir: impl FnOnce() -> Option<PathBuf>,
-    toplevel: impl FnOnce() -> Option<PathBuf>,
-) -> (PathBuf, PathBuf) {
-    match combined {
-        Ok(paths) => paths,
-        Err(ChangedFilesError::NotARepository | ChangedFilesError::GitMissing(_)) => {
-            let fallback = resolve_or_root(None, root);
-            (fallback.clone(), fallback)
-        }
-        Err(_) => (
-            resolve_or_root(common_dir(), root),
-            resolve_or_root(toplevel(), root),
-        ),
-    }
-}
-
 /// The repo's display name for cross-repo rows: the folder that owns the shared
 /// `.git` (stable across worktrees), else the directory's own basename. This is
 /// a BASENAME only (e.g. `fallow`), never a full path, so persisting it does not
@@ -366,37 +349,11 @@ fn repo_basename(common_or_dir: &Path) -> Option<String> {
     dir.file_name().map(|n| n.to_string_lossy().into_owned())
 }
 
-/// Resolve (and memoize) the `(project_key, worktree_key, display_name)` for
-/// `root`. `project_key` collapses all worktrees of a repo onto one identity via
-/// the git common dir (falling back to the canonicalized root for non-git);
-/// `worktree_key` is the per-tree toplevel (namespaces the attribution frontier
-/// so concurrent worktrees do not prune each other's baseline); `display_name`
-/// is the repo's basename for legible cross-repo rows. All three derive from a
-/// single common-dir + toplevel resolution so the git subprocesses run at most
-/// once per root per run (`fallow audit` is the perf-priority path).
-fn project_identity(root: &Path) -> ProjectIdentity {
-    let cache = IDENTITY_CACHE.get_or_init(|| std::sync::Mutex::new(FxHashMap::default()));
-    if let Ok(map) = cache.lock()
-        && let Some(found) = map.get(root)
-    {
-        return found.clone();
-    }
-    let (common, toplevel) = identity_paths_from(
-        root,
-        fallow_engine::changed_files::resolve_git_common_dir_and_toplevel(root),
-        || fallow_engine::changed_files::resolve_git_common_dir(root).ok(),
-        || fallow_engine::changed_files::resolve_git_toplevel(root).ok(),
-    );
-    let identity = (
-        hash_path_identity(&common),
-        hash_path_identity(&toplevel),
-        repo_basename(&common),
-    );
-    if let Ok(mut map) = cache.lock() {
-        map.insert(root.to_path_buf(), identity.clone());
-    }
-    identity
-}
+#[path = "impact_identity.rs"]
+pub mod impact_identity;
+#[cfg(test)]
+use impact_identity::identity_paths_from;
+use impact_identity::{project_identity, validate_store_identity};
 
 #[cfg(test)]
 thread_local! {
@@ -426,280 +383,28 @@ fn impact_config_dir() -> Option<PathBuf> {
     }
     #[cfg(not(test))]
     {
-        crate::telemetry::config_dir()
+        crate::state_file::config_dir()
     }
 }
 
-/// Whether this run should be treated as CI for the Impact record gate. In
-/// production it is `fallow_engine::ci_env::is_ci()`; under test it reads the per-test
-/// `TEST_FORCE_CI` override (default `false`) so the suite records into its
-/// isolated store regardless of the ambient CI env. The store path is ALWAYS
-/// the per-test temp dir under `#[cfg(test)]` (see [`impact_config_dir`]), so
-/// bypassing the CI gate in tests can never touch a real user store.
-fn record_gate_is_ci() -> bool {
-    #[cfg(test)]
-    {
-        TEST_FORCE_CI.with(std::cell::Cell::get)
-    }
-    #[cfg(not(test))]
-    {
-        fallow_engine::ci_env::is_ci()
-    }
-}
-
-/// Path to the per-project store file in the user's private config dir, or
-/// `None` when no config dir is resolvable (e.g. stripped CI env), in which
-/// case Impact is inert (no persistence). NEVER writes into the analyzed repo.
-fn store_path(root: &Path) -> Option<PathBuf> {
-    let (project_key, _, _) = project_identity(root);
-    Some(
-        impact_config_dir()?
-            .join("impact")
-            .join(format!("{project_key}.json")),
-    )
-}
-
-/// Path to a project's legacy in-repo store (`<root>/.fallow/impact.json`),
-/// read ONCE for migration into the user store, never written.
-fn legacy_store_path(root: &Path) -> PathBuf {
-    root.join(".fallow").join(STORE_FILE)
-}
-
-/// Load the store. Missing or unreadable files fall back to defaults; unreadable
-/// files are warned about rather than silently disabling tracking.
-pub fn load(root: &Path) -> ImpactStore {
-    let Some(path) = store_path(root) else {
-        return ImpactStore::default();
-    };
-    match std::fs::read_to_string(&path) {
-        Ok(content) => parse_store(&content, &path),
-        // No user-store file yet: attempt a one-time import of a legacy in-repo
-        // `.fallow/impact.json` (pre-relocation). Returns default if none.
-        Err(_) => migrate_legacy_store(root),
-    }
-}
-
-/// Stable failure states for status-bar callers. The statusline loader never
-/// logs the store path or substitutes corrupt/newer data with an empty report.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum StatuslineLoadError {
-    /// The store is unreadable or corrupt.
-    DataUnavailable,
-    /// The store was written by a newer Fallow whose schema this build cannot read.
-    NewerSchema,
-}
-
-/// Load Impact state without writes, warnings, or path-bearing diagnostics.
-///
-/// Unlike [`load`], this does not persist a legacy in-repo store when the user
-/// store is missing. A corrupt, unreadable, or newer-schema store is reported
-/// as unavailable so the compact renderer cannot mislabel lost data as "off".
-pub fn load_statusline(root: &Path) -> Result<ImpactStore, StatuslineLoadError> {
-    let Some(path) = store_path(root) else {
-        return Ok(ImpactStore::default());
-    };
-    match std::fs::read_to_string(&path) {
-        Ok(content) => parse_statusline_store(&content),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            load_legacy_statusline_store(root)
-        }
-        Err(_) => Err(StatuslineLoadError::DataUnavailable),
-    }
-}
-
-fn parse_statusline_store(content: &str) -> Result<ImpactStore, StatuslineLoadError> {
-    let store = serde_json::from_str::<ImpactStore>(content)
-        .map_err(|_| StatuslineLoadError::DataUnavailable)?;
-    if store.schema_version > STORE_SCHEMA_VERSION {
-        return Err(StatuslineLoadError::NewerSchema);
-    }
-    Ok(store)
-}
-
-fn load_legacy_statusline_store(root: &Path) -> Result<ImpactStore, StatuslineLoadError> {
-    let legacy_path = legacy_store_path(root);
-    let content = match std::fs::read_to_string(legacy_path) {
-        Ok(content) => content,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(ImpactStore::default());
-        }
-        Err(_) => return Err(StatuslineLoadError::DataUnavailable),
-    };
-    let legacy = serde_json::from_str::<LegacyFlatStore>(&content)
-        .map_err(|_| StatuslineLoadError::DataUnavailable)?;
-    let (_, worktree, display) = project_identity(root);
-    let mut store = legacy.into_store(&worktree);
-    store.label = display;
-    Ok(store)
-}
-
-fn parse_store(content: &str, path: &Path) -> ImpactStore {
-    match serde_json::from_str::<ImpactStore>(content) {
-        Ok(store) => {
-            if store.schema_version > STORE_SCHEMA_VERSION {
-                tracing::warn!(
-                    "fallow impact: store at {} has schema_version {} but this build understands up to {}; reading it as best-effort. This build does not write to it, so the store stays unchanged. Upgrade fallow to read it fully.",
-                    path.display(),
-                    store.schema_version,
-                    STORE_SCHEMA_VERSION,
-                );
-            }
-            store
-        }
-        Err(err) => {
-            if let Some(newer) = newer_schema_in(content, path) {
-                tracing::warn!("{}", newer.message());
-            } else {
-                tracing::warn!(
-                    "fallow impact: ignoring unreadable store at {} ({err}); run `fallow impact enable` to reset it",
-                    path.display()
-                );
-            }
-            ImpactStore::default()
-        }
-    }
-}
-
-/// An Impact store written by a newer Fallow. This build refuses to write it,
-/// because a typed round trip through the older [`ImpactStore`] drops every
-/// field and every record shape that this build does not know.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct NewerStoreSchema {
-    path: PathBuf,
-    schema_version: u32,
-    writer_version: Option<String>,
-}
-
-impl NewerStoreSchema {
-    /// The user-facing explanation, with the next step.
-    #[must_use]
-    pub fn message(&self) -> String {
-        let writer = self
-            .writer_version
-            .as_deref()
-            .map_or_else(String::new, |version| {
-                format!(" (newest record by fallow {version})")
-            });
-        format!(
-            "fallow impact: the store at {} has schema_version {}{writer}, but this build supports up to schema_version {}. The store is unchanged. Upgrade fallow, or use the newer fallow binary, to change or record Impact data for this project.",
-            self.path.display(),
-            self.schema_version,
-            STORE_SCHEMA_VERSION,
-        )
-    }
-}
-
-/// Read only the schema marker and the newest writer version of a raw store.
-/// This works when the typed parse fails, because a newer schema can change
-/// the shape of a known field. Returns `None` for a supported or corrupt store.
-fn newer_schema_in(content: &str, path: &Path) -> Option<NewerStoreSchema> {
-    let raw: serde_json::Value = serde_json::from_str(content).ok()?;
-    let schema_version = raw.get("schema_version")?.as_u64()?;
-    if schema_version <= u64::from(STORE_SCHEMA_VERSION) {
-        return None;
-    }
-    Some(NewerStoreSchema {
-        path: path.to_path_buf(),
-        schema_version: u32::try_from(schema_version).unwrap_or(u32::MAX),
-        writer_version: newest_writer_version(&raw),
-    })
-}
-
-/// The fallow version on the newest record of either track, when present.
-fn newest_writer_version(raw: &serde_json::Value) -> Option<String> {
-    ["records", "project_records"]
-        .iter()
-        .filter_map(|track| raw.get(*track)?.as_array()?.last())
-        .filter_map(|record| {
-            let timestamp = record.get("timestamp")?.as_str()?;
-            let version = record.get("version")?.as_str()?;
-            Some((timestamp, version))
-        })
-        .max_by(|a, b| a.0.cmp(b.0))
-        .map(|(_, version)| version.to_owned())
-}
-
-/// Load the store for a load, mutate, and save cycle. Refuses a store that a
-/// newer Fallow wrote, so the caller leaves the file unchanged. Every write
-/// path must use this instead of [`load`].
-fn load_for_write(root: &Path) -> Result<ImpactStore, NewerStoreSchema> {
-    let Some(path) = store_path(root) else {
-        return Ok(ImpactStore::default());
-    };
-    let Ok(content) = std::fs::read_to_string(&path) else {
-        return Ok(migrate_legacy_store(root));
-    };
-    if let Some(newer) = newer_schema_in(&content, &path) {
-        return Err(newer);
-    }
-    Ok(parse_store(&content, &path))
-}
-
-/// Persist the store best-effort using atomic replace. No-op when no config dir
-/// is resolvable (e.g. stripped CI env). NEVER writes into the analyzed repo.
-fn save(store: &ImpactStore, root: &Path) {
-    let Some(path) = store_path(root) else {
-        return;
-    };
-    if let Some(parent) = path.parent()
-        && std::fs::create_dir_all(parent).is_err()
-    {
-        return;
-    }
-    if let Ok(json) = serde_json::to_string_pretty(store) {
-        let _ = fallow_config::atomic_write(&path, json.as_bytes());
-    }
-}
-
-/// The advisory-lock sidecar path for a store file (`<store>.json.lock`).
-fn lock_path_for(store: &Path) -> PathBuf {
-    let mut raw = store.as_os_str().to_owned();
-    raw.push(".lock");
-    PathBuf::from(raw)
-}
-
-/// Advisory lock serialising the load -> mutate -> save critical section of an
-/// Impact record across concurrent `fallow` processes.
-///
-/// Two worktrees of the same repo collapse to the SAME store key (and SAME
-/// store path), so a pre-commit gate firing in both at once would otherwise
-/// lost-update each other (A loads, B loads, A saves, B saves => A's record is
-/// dropped). Records BLOCK on this lock so a contended run is serialised rather
-/// than dropped. The `.lock` sidecar is intentionally never deleted (an
-/// unlinked-but-locked inode plus a racer's `O_CREAT` would split the lock
-/// across two inodes); the kernel releases the lock when the handle drops,
-/// including at process exit, so an abandoned record never wedges the next run.
-struct ImpactStoreLock {
-    _file: std::fs::File,
-}
-
-impl ImpactStoreLock {
-    /// Block until the per-project store lock for `root` is held. Best-effort:
-    /// returns `None` (proceed unlocked) when no store path resolves or the lock
-    /// file cannot be opened/locked, so a lock-layer failure never drops a
-    /// record (it only loses the cross-worktree serialisation guarantee).
-    fn acquire(root: &Path) -> Option<Self> {
-        let lock_path = lock_path_for(&store_path(root)?);
-        if let Some(parent) = lock_path.parent()
-            && std::fs::create_dir_all(parent).is_err()
-        {
-            return None;
-        }
-        let file = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(&lock_path)
-            .ok()?;
-        match file.lock() {
-            Ok(()) => Some(Self { _file: file }),
-            Err(err) => {
-                tracing::debug!(error = %err, "could not acquire impact store lock");
-                None
-            }
-        }
-    }
-}
+#[path = "impact_history.rs"]
+mod history;
+use history::{StoredResolution, consume_appearance, uncredit_cross_run_moves};
+#[path = "impact_record_gate.rs"]
+mod record_gate;
+use record_gate::record_gate_skips;
+#[path = "impact_store.rs"]
+mod store;
+use store::{Change, OnInvalid, finish_record, load_all, load_global_default};
+#[cfg(test)]
+use store::{
+    ImpactStoreLock, StoreReadError, legacy_store_path, lock_path_for, migration_marker_path,
+    write_store,
+};
+pub use store::{
+    StatuslineLoadError, StoreWriteError, load, load_statusline, reset, reset_all,
+    set_global_default, store_dir, store_path,
+};
 
 /// Resolve the store-GC window from [`STORE_MAX_AGE_ENV`]. `None` (no sweep)
 /// when unset, `0`, or unparseable.
@@ -709,8 +414,11 @@ fn resolve_store_max_age() -> Option<std::time::Duration> {
     crate::base_worktree::days_to_duration(days)
 }
 
-/// Remove per-project store files older than `max_age`, reclaiming stores left
-/// behind by deleted repos. Age is the store FILE's mtime (any recorded run
+/// Expire per-project store files older than `max_age`, reclaiming stores left
+/// behind by deleted repos. A store that holds a user decision (an explicit
+/// enable or disable, or a declined opt-in) keeps that decision and loses its
+/// history. See [`store::expire_store`].
+/// Age is the store FILE's mtime (any recorded run
 /// rewrites the file via atomic replace, refreshing the mtime), so an
 /// actively-tracked repo never ages out. Best-effort and opportunistic (called
 /// after a successful record), gated entirely on [`STORE_MAX_AGE_ENV`]. Never
@@ -719,20 +427,8 @@ fn resolve_store_max_age() -> Option<std::time::Duration> {
 /// `impact/` dir). Skips `keep_key`'s own store so the just-written file is
 /// never reclaimed by a stale-mtime race in the same run.
 ///
-/// Cross-project GC race: this sweep does NOT take the per-store
-/// [`ImpactStoreLock`] of the OTHER projects it inspects, so in principle it
-/// could delete a store another process is mid-writing. This is a bounded,
-/// best-effort limitation rather than a corruption bug. A store becomes a
-/// deletion candidate only when its file mtime is already older than
-/// `max_age`, and any record refreshes the mtime via an atomic replace, so a
-/// repo with even occasional activity never ages out. The one genuinely lossy
-/// window is sub-millisecond: a concurrent writer that completes its atomic
-/// replace AFTER this fn's `metadata().modified()` read but BEFORE the
-/// `remove_file` would have its just-written (fresh) record deleted. That
-/// window is vanishingly small, the deletion is opt-in (gated on
-/// [`STORE_MAX_AGE_ENV`]), and the store is reconstructed on the project's
-/// next recorded run, so the worst case is the loss of a single just-written
-/// record for an otherwise-dormant project, never partial/corrupt state.
+/// The expiry takes the lock of each aged store and checks the age again under
+/// that lock, so a record that a concurrent run writes is never removed.
 fn sweep_old_stores(keep_key: &str, max_age: std::time::Duration) {
     let Some(dir) = store_dir() else {
         return;
@@ -751,59 +447,27 @@ fn sweep_old_stores(keep_key: &str, max_age: std::time::Duration) {
         if path.file_stem().and_then(|s| s.to_str()) == Some(keep_key) {
             continue;
         }
-        let aged_out = std::fs::metadata(&path)
-            .and_then(|m| m.modified())
-            .ok()
-            .and_then(|mtime| now.duration_since(mtime).ok())
-            .is_some_and(|age| age >= max_age);
-        if aged_out {
-            let _ = std::fs::remove_file(&path);
+        if store::is_aged_out(&path, now, max_age) {
+            store::expire_store(&path, now, max_age);
         }
     }
 }
 
-/// One-time import of a pre-relocation in-repo `.fallow/impact.json` into the
-/// user store. The legacy store had a FLAT frontier (schema <= 3); this reads
-/// it via [`LegacyFlatStore`] and wraps the flat frontier under the current
-/// worktree key. The legacy file is left byte-for-byte untouched (it is no
-/// longer read once the user store exists; re-running finds the user store and
-/// does not re-import). Monorepo note: N subdir stores share one repo key, so
-/// whichever subdir runs first wins (pick-first); the others are not merged.
-fn migrate_legacy_store(root: &Path) -> ImpactStore {
-    let legacy_path = legacy_store_path(root);
-    let Ok(content) = std::fs::read_to_string(&legacy_path) else {
-        return ImpactStore::default();
-    };
-    let Ok(legacy) = serde_json::from_str::<LegacyFlatStore>(&content) else {
-        return ImpactStore::default();
-    };
-    let (_, worktree, display) = project_identity(root);
-    let mut store = legacy.into_store(&worktree);
-    // Backfill the cross-repo display label on migration so the imported repo
-    // is legible in `impact --all` without waiting for its next recorded run.
-    store.label = display;
-    save(&store, root);
-    store
-}
-
 /// Enable Impact tracking for THIS project (an explicit per-repo decision that
 /// overrides the user-global default). Writes nothing into the repo: the store
-/// lives in the user config dir.
+/// lives in the user config dir. A store that does not parse is replaced.
 ///
 /// # Errors
 ///
-/// Returns [`NewerStoreSchema`] and leaves the store unchanged when a newer
-/// Fallow wrote it.
-pub fn enable(root: &Path) -> Result<bool, NewerStoreSchema> {
-    let mut store = load_for_write(root)?;
-    let was_enabled = store.enabled;
-    store.enabled = true;
-    store.explicit_decision = true;
-    if store.schema_version == 0 {
-        store.schema_version = STORE_SCHEMA_VERSION;
-    }
-    save(&store, root);
-    Ok(!was_enabled)
+/// Returns [`StoreWriteError`] and leaves the store unchanged when a newer
+/// Fallow wrote it, when it cannot be read, or when the write fails.
+pub fn enable(root: &Path) -> Result<bool, StoreWriteError> {
+    store::transact(root, OnInvalid::Replace, |store| {
+        let (was_enabled, _) = resolve_enabled(store);
+        store.enabled = true;
+        store.explicit_decision = true;
+        Change::Write(!was_enabled)
+    })
 }
 
 /// Disable Impact tracking. Retains existing history. Returns whether it was
@@ -813,62 +477,64 @@ pub fn enable(root: &Path) -> Result<bool, NewerStoreSchema> {
 ///
 /// # Errors
 ///
-/// Returns [`NewerStoreSchema`] and leaves the store unchanged when a newer
-/// Fallow wrote it. This keeps the retained-history promise for that store.
-pub fn disable(root: &Path) -> Result<bool, NewerStoreSchema> {
-    let mut store = load_for_write(root)?;
-    let was_enabled = store.enabled;
-    store.enabled = false;
-    store.explicit_decision = true;
-    if store.schema_version == 0 {
-        store.schema_version = STORE_SCHEMA_VERSION;
-    }
-    save(&store, root);
-    Ok(was_enabled)
+/// Returns [`StoreWriteError`] and leaves the store unchanged when a newer
+/// Fallow wrote it, when it is not usable, or when the write fails.
+pub fn disable(root: &Path) -> Result<bool, StoreWriteError> {
+    store::transact(root, OnInvalid::Stop, |store| {
+        let (was_enabled, _) = resolve_enabled(store);
+        store.enabled = false;
+        store.explicit_decision = true;
+        Change::Write(was_enabled)
+    })
 }
 
-/// A due periodic value digest: the headline counters for "what has fallow
-/// done for you here". Returned by [`take_due_digest`] at most once per
-/// `DIGEST_INTERVAL_SECS` per project.
+/// A due periodic value digest returned by [`take_due_digest`].
 #[derive(Debug, Clone, Copy)]
 pub struct ImpactDigest {
     pub containment_count: usize,
     pub resolved_total: usize,
 }
-
-/// Minimum seconds between periodic digest surfacings (one week).
 const DIGEST_INTERVAL_SECS: u64 = 7 * 24 * 60 * 60;
-
-/// Return the periodic value digest when it is due, stamping the store so the
-/// next one is at least `DIGEST_INTERVAL_SECS` away. Due means: tracking is
-/// enabled, there is non-zero value to report (anti-nag: a zero digest never
-/// surfaces), and the previous digest is older than the interval (or never
-/// happened). Best-effort like the rest of the store: a clean run that drops
-/// the emitted step simply defers the digest to the next interval.
+/// Return whether a periodic value digest is currently due without writing.
+#[must_use]
+pub fn has_due_digest(store: &ImpactStore) -> bool {
+    due_digest_if_eligible(store).is_some()
+}
+/// Return the periodic value digest when it is due, stamping the store.
 pub fn take_due_digest(root: &Path) -> Option<ImpactDigest> {
-    let mut store = load_for_write(root).ok()?;
-    if !resolve_enabled(&store).0 {
-        return None;
-    }
-    let containment_count = store.containment.len();
-    if containment_count == 0 && store.resolved_total == 0 {
+    due_digest_if_eligible(&load(root))?;
+    store::transact(root, OnInvalid::Stop, |store| {
+        due_digest_if_eligible(store).map_or(Change::Keep(None), |(now, digest)| {
+            store.last_digest_epoch = Some(now);
+            Change::Write(Some(digest))
+        })
+    })
+    .ok()
+    .flatten()
+}
+fn due_digest_if_eligible(store: &ImpactStore) -> Option<(u64, ImpactDigest)> {
+    let containment_count = store.containment_count();
+    if !resolve_enabled(store).0 || (containment_count == 0 && store.resolved_total == 0) {
         return None;
     }
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .ok()?
         .as_secs();
-    if let Some(last) = store.last_digest_epoch
-        && now.saturating_sub(last) < DIGEST_INTERVAL_SECS
+    if store
+        .last_digest_epoch
+        .is_some_and(|last| now.saturating_sub(last) < DIGEST_INTERVAL_SECS)
     {
         return None;
     }
-    store.last_digest_epoch = Some(now);
-    save(&store, root);
-    Some(ImpactDigest {
-        containment_count,
-        resolved_total: store.resolved_total,
-    })
+    let resolved_total = store.resolved_total;
+    Some((
+        now,
+        ImpactDigest {
+            containment_count,
+            resolved_total,
+        },
+    ))
 }
 
 /// Persist that the local user declined the agent onboarding prompt. Writes
@@ -876,60 +542,14 @@ pub fn take_due_digest(root: &Path) -> Option<ImpactDigest> {
 ///
 /// # Errors
 ///
-/// Returns [`NewerStoreSchema`] and leaves the store unchanged when a newer
-/// Fallow wrote it.
-pub fn decline_onboarding(root: &Path) -> Result<bool, NewerStoreSchema> {
-    let mut store = load_for_write(root)?;
-    let was_declined = store.onboarding_declined;
-    store.onboarding_declined = true;
-    if store.schema_version == 0 {
-        store.schema_version = STORE_SCHEMA_VERSION;
-    }
-    save(&store, root);
-    Ok(!was_declined)
-}
-
-/// The user-global Impact default, stored at `<config-dir>/fallow/impact.json`
-/// (sibling to `telemetry.json`). A single toggle: when on, new projects record
-/// without a per-repo `enable`. A per-repo explicit decision always wins.
-#[derive(Debug, Default, Serialize, Deserialize)]
-struct GlobalImpactConfig {
-    #[serde(default)]
-    default_enabled: bool,
-}
-
-fn global_config_path() -> Option<PathBuf> {
-    Some(impact_config_dir()?.join(STORE_FILE))
-}
-
-/// Whether the user-global default is on. False when unset or unreadable.
-fn load_global_default() -> bool {
-    let Some(path) = global_config_path() else {
-        return false;
-    };
-    std::fs::read_to_string(&path)
-        .ok()
-        .and_then(|c| serde_json::from_str::<GlobalImpactConfig>(&c).ok())
-        .is_some_and(|c| c.default_enabled)
-}
-
-/// Set the user-global default. Returns whether the value changed.
-pub fn set_global_default(on: bool) -> bool {
-    let was = load_global_default();
-    if let Some(path) = global_config_path() {
-        if let Some(parent) = path.parent()
-            && std::fs::create_dir_all(parent).is_err()
-        {
-            return false;
-        }
-        let config = GlobalImpactConfig {
-            default_enabled: on,
-        };
-        if let Ok(json) = serde_json::to_string_pretty(&config) {
-            let _ = fallow_config::atomic_write(&path, json.as_bytes());
-        }
-    }
-    was != on
+/// Returns [`StoreWriteError`] and leaves the store unchanged when a newer
+/// Fallow wrote it, when it is not usable, or when the write fails.
+pub fn decline_onboarding(root: &Path) -> Result<bool, StoreWriteError> {
+    store::transact(root, OnInvalid::Stop, |store| {
+        let was_declined = store.onboarding_declined;
+        store.onboarding_declined = true;
+        Change::Write(!was_declined)
+    })
 }
 
 /// Resolve whether Impact is active for this project and WHY. Precedence:
@@ -955,40 +575,10 @@ fn resolve_enabled(store: &ImpactStore) -> (bool, EnabledSource) {
     (false, EnabledSource::Default)
 }
 
-/// The resolved per-project store-file path for `root`, for `status` display
-/// (so a wrong key is debuggable). `None` when no config dir is resolvable.
-#[must_use]
-pub fn resolved_store_path(root: &Path) -> Option<PathBuf> {
-    store_path(root)
-}
-
 /// The resolved (worktree-collapsed) project key for `root`, for display.
 #[must_use]
 pub fn resolved_project_key(root: &Path) -> String {
     project_identity(root).0
-}
-
-/// The per-project store directory (`<config-dir>/fallow/impact/`), for the
-/// `impact --all` human discoverability footer. `None` when no config dir.
-#[must_use]
-pub fn store_dir() -> Option<PathBuf> {
-    impact_config_dir().map(|d| d.join("impact"))
-}
-
-/// Delete THIS project's store file. Returns whether a file was removed.
-pub fn reset(root: &Path) -> bool {
-    store_path(root).is_some_and(|p| std::fs::remove_file(&p).is_ok())
-}
-
-/// Delete the whole per-project impact dir (`<config-dir>/fallow/impact/`).
-/// Does NOT touch the global default toggle (`impact.json`): a data wipe should
-/// not silently re-disable an opt-in the user made. Returns whether the dir was
-/// present and removed.
-pub fn reset_all() -> bool {
-    let Some(dir) = impact_config_dir().map(|d| d.join("impact")) else {
-        return false;
-    };
-    dir.is_dir() && std::fs::remove_dir_all(&dir).is_ok()
 }
 
 /// Record an audit run into the rolling store.
@@ -1007,6 +597,26 @@ pub fn record_audit_run(
     summary: &AuditSummary,
     record: &AuditRunRecord<'_>,
 ) -> Result<(), String> {
+    // Impact is a LOCAL-DEV signal. Never record in CI: a user-global default
+    // baked into a devcontainer/dotfiles image would otherwise start writing
+    // per-project files on every CI run (pre-relocation this was emergent from
+    // a fresh CI checkout having no in-repo store file; now it is explicit).
+    // A root in a temp folder is skipped too, see `record_gate_skips`.
+    if record_gate_skips(root) {
+        return Ok(());
+    }
+    let outcome = store::transact(root, OnInvalid::Stop, |store| {
+        apply_audit_record(store, root, summary, record)
+    });
+    finish_record(root, outcome)
+}
+
+fn apply_audit_record(
+    store: &mut ImpactStore,
+    root: &Path,
+    summary: &AuditSummary,
+    record: &AuditRunRecord<'_>,
+) -> Change<Result<bool, String>> {
     let AuditRunRecord {
         verdict,
         gate_source,
@@ -1016,30 +626,17 @@ pub fn record_audit_run(
         attribution,
         analysis_identity,
     } = record;
-    // Impact is a LOCAL-DEV signal. Never record in CI: a user-global default
-    // baked into a devcontainer/dotfiles image would otherwise start writing
-    // per-project files on every CI run (pre-relocation this was emergent from
-    // a fresh CI checkout having no in-repo store file; now it is explicit).
-    if record_gate_is_ci() {
-        return Ok(());
+    if !resolve_enabled(store).0 {
+        return Change::Keep(Ok(false));
     }
-    // Serialise the load -> mutate -> save window so two worktrees of the same
-    // repo (same store key) cannot lost-update each other's record.
-    let _lock = ImpactStoreLock::acquire(root);
-    let mut store = load_for_write(root).map_err(|newer| {
-        let message = newer.message();
-        tracing::warn!("{message}");
-        message
-    })?;
-    if !resolve_enabled(&store).0 {
-        return Ok(());
+    if let Err(message) = validate_store_identity(store, analysis_identity) {
+        return Change::Keep(Err(message));
     }
-    validate_store_identity(&store, analysis_identity)?;
-    store.schema_version = STORE_SCHEMA_VERSION;
     store.analysis_identity = (*analysis_identity).clone();
     // Capture the repo basename for the cross-repo view (memoized; no extra git
     // probe). Refreshed each run so a renamed repo folder updates its label.
-    store.label = project_identity(root).2;
+    let (_, worktree, label) = project_identity(root);
+    store.label = label;
 
     let counts = impact_counts_from_summary(summary);
     let verdict_str = verdict_label(*verdict);
@@ -1048,14 +645,9 @@ pub fn record_audit_run(
         store.first_recorded = Some((*timestamp).to_owned());
     }
 
-    apply_containment(
-        &mut store,
-        *verdict,
-        gate_source.is_some(),
-        *git_sha,
-        timestamp,
-        &counts,
-    );
+    if gate_source.is_some() {
+        store.record_gate(&worktree, *verdict, *git_sha, timestamp, &counts);
+    }
 
     store.records.push(ImpactRecord {
         timestamp: (*timestamp).to_owned(),
@@ -1065,18 +657,13 @@ pub fn record_audit_run(
         gate_source: *gate_source,
         counts,
     });
-    compact(&mut store);
+    compact(store);
 
     if let Some(attribution) = attribution {
-        let (_, worktree, _) = project_identity(root);
-        apply_attribution(&mut store, attribution, &worktree, *git_sha, timestamp);
+        apply_attribution(store, attribution, &worktree, *git_sha, timestamp);
     }
 
-    save(&store, root);
-    if let Some(max_age) = resolve_store_max_age() {
-        sweep_old_stores(&project_identity(root).0, max_age);
-    }
-    Ok(())
+    Change::Write(Ok(true))
 }
 
 /// Record a whole-project combined run into the project track.
@@ -1093,20 +680,44 @@ pub fn record_combined_run(
     attribution: Option<&AttributionInput<'_>>,
     analysis_identity: &fallow_types::semantic::SemanticAnalysisIdentity,
 ) -> Result<(), String> {
-    if record_gate_is_ci() {
+    if record_gate_skips(root) {
         return Ok(());
     }
-    let _lock = ImpactStoreLock::acquire(root);
-    let mut store = load_for_write(root).map_err(|newer| {
-        let message = newer.message();
-        tracing::warn!("{message}");
-        message
-    })?;
-    if !resolve_enabled(&store).0 {
-        return Ok(());
+    let outcome = store::transact(root, OnInvalid::Stop, |store| {
+        apply_combined_record(
+            store,
+            root,
+            counts,
+            git_sha,
+            version,
+            timestamp,
+            attribution,
+            analysis_identity,
+        )
+    });
+    finish_record(root, outcome)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "historical impact writes keep provenance and analysis identity explicit"
+)]
+fn apply_combined_record(
+    store: &mut ImpactStore,
+    root: &Path,
+    counts: ImpactCounts,
+    git_sha: Option<&str>,
+    version: &str,
+    timestamp: &str,
+    attribution: Option<&AttributionInput<'_>>,
+    analysis_identity: &fallow_types::semantic::SemanticAnalysisIdentity,
+) -> Change<Result<bool, String>> {
+    if !resolve_enabled(store).0 {
+        return Change::Keep(Ok(false));
     }
-    validate_store_identity(&store, analysis_identity)?;
-    store.schema_version = STORE_SCHEMA_VERSION;
+    if let Err(message) = validate_store_identity(store, analysis_identity) {
+        return Change::Keep(Err(message));
+    }
     store.analysis_identity = analysis_identity.clone();
     store.label = project_identity(root).2;
 
@@ -1114,7 +725,7 @@ pub fn record_combined_run(
         store.first_recorded = Some(timestamp.to_owned());
     }
 
-    let verdict_str = if counts.total_issues == 0 {
+    let verdict_str = if counts.total_findings == 0 {
         "pass"
     } else {
         "warn"
@@ -1134,69 +745,10 @@ pub fn record_combined_run(
 
     if let Some(attribution) = attribution {
         let (_, worktree, _) = project_identity(root);
-        apply_attribution(&mut store, attribution, &worktree, git_sha, timestamp);
+        apply_attribution(store, attribution, &worktree, git_sha, timestamp);
     }
 
-    save(&store, root);
-    if let Some(max_age) = resolve_store_max_age() {
-        sweep_old_stores(&project_identity(root).0, max_age);
-    }
-    Ok(())
-}
-
-fn validate_store_identity(
-    store: &ImpactStore,
-    current: &fallow_types::semantic::SemanticAnalysisIdentity,
-) -> Result<(), String> {
-    let has_history = !store.records.is_empty()
-        || !store.project_records.is_empty()
-        || !store.frontier.is_empty()
-        || !store.clone_frontier.is_empty();
-    if !has_history {
-        return Ok(());
-    }
-    let incompatible = store.analysis_identity.incompatible_fields(current);
-    if incompatible.is_empty() {
-        return Ok(());
-    }
-    Err(format!(
-        "impact history has an incompatible analysis identity ({}); run `fallow impact reset` before switching semantic analysis modes or capability sets",
-        incompatible.join(", ")
-    ))
-}
-
-/// Update pending/contained state from a gate run's verdict.
-fn apply_containment(
-    store: &mut ImpactStore,
-    verdict: AuditVerdict,
-    gate: bool,
-    git_sha: Option<&str>,
-    timestamp: &str,
-    counts: &ImpactCounts,
-) {
-    if !gate {
-        return;
-    }
-    if verdict == AuditVerdict::Fail {
-        if store.pending_containment.is_none() {
-            store.pending_containment = Some(PendingContainment {
-                blocked_at: timestamp.to_owned(),
-                git_sha: git_sha.map(ToOwned::to_owned),
-                blocked_counts: counts.clone(),
-            });
-        }
-    } else if let Some(pending) = store.pending_containment.take() {
-        store.containment.push(ContainmentEvent {
-            blocked_at: pending.blocked_at,
-            cleared_at: timestamp.to_owned(),
-            git_sha: pending.git_sha,
-            blocked_counts: pending.blocked_counts,
-        });
-        if store.containment.len() > MAX_CONTAINMENT {
-            let overflow = store.containment.len() - MAX_CONTAINMENT;
-            store.containment.drain(0..overflow);
-        }
-    }
+    Change::Write(Ok(true))
 }
 
 fn compact(store: &mut ImpactStore) {
@@ -1228,7 +780,8 @@ pub struct AttributionInput<'a> {
     pub root: &'a Path,
     pub scope: Scope<'a>,
     pub findings: Vec<FindingInput>,
-    pub clones: Vec<CloneInput>,
+    /// `None` when duplication did not run: keep the clone frontier, credit no clone.
+    pub clones: Option<Vec<CloneInput>>,
     pub suppressions: &'a [ActiveSuppression],
 }
 
@@ -1275,9 +828,9 @@ fn apply_attribution(
 
     let (current_findings, current_supps) = collect_current_state(input, &changed, root);
 
-    let appeared_move_keys = compute_appeared_move_keys(&frontier, &current_findings);
+    let mut appeared_move_keys = compute_appeared_move_keys(&frontier, &current_findings);
 
-    uncredit_cross_run_moves(store, &appeared_move_keys);
+    let prior_history_len = store.recent_resolved.len();
 
     let mut disappearance_input = FileDisappearancesInput {
         store,
@@ -1285,11 +838,18 @@ fn apply_attribution(
         changed: &changed,
         current_findings: &current_findings,
         current_supps: &current_supps,
-        appeared_move_keys: &appeared_move_keys,
+        appeared_move_keys: &mut appeared_move_keys,
+        worktree_key,
         git_sha,
         timestamp,
     };
     classify_file_disappearances(&mut disappearance_input);
+    uncredit_cross_run_moves(
+        store,
+        worktree_key,
+        &mut appeared_move_keys,
+        prior_history_len,
+    );
     update_file_frontier(&mut frontier, &changed, current_findings, current_supps);
     classify_clone_disappearances(&mut CloneDisappearancesInput {
         store,
@@ -1300,7 +860,7 @@ fn apply_attribution(
         git_sha,
         timestamp,
     });
-    prune_frontier(&mut frontier, &mut clone_frontier, root);
+    prune_frontier(&mut frontier, root);
     bound_recent_resolved(store);
 
     store_worktree_baseline(store, worktree_key, frontier, clone_frontier);
@@ -1311,16 +871,15 @@ fn apply_attribution(
 fn compute_appeared_move_keys(
     frontier: &FlatFrontier,
     current_findings: &FxHashMap<String, Vec<FrontierFinding>>,
-) -> FxHashSet<String> {
-    let mut appeared_move_keys: FxHashSet<String> = FxHashSet::default();
+) -> FxHashMap<String, usize> {
+    let mut appeared_move_keys = FxHashMap::default();
     for (rel, findings) in current_findings {
         let prior_ids: FxHashSet<&str> = frontier
             .get(rel)
-            .map(|f| f.findings.iter().map(|x| x.id.as_str()).collect())
-            .unwrap_or_default();
+            .map_or_default(|f| f.findings.iter().map(|x| x.id.as_str()).collect());
         for ff in findings {
             if !prior_ids.contains(ff.id.as_str()) {
-                appeared_move_keys.insert(ff.move_key());
+                *appeared_move_keys.entry(ff.move_key()).or_default() += 1;
             }
         }
     }
@@ -1354,7 +913,7 @@ fn collect_current_state(
     let mut current_supps: FxHashMap<String, FxHashSet<String>> = FxHashMap::default();
     for s in input.suppressions {
         let rel = format_display_path(&s.path, root);
-        if !changed.contains(&rel) {
+        if s.range_problem.is_some() || !s.kind_known || !changed.contains(&rel) {
             continue;
         }
         let key = s
@@ -1403,7 +962,7 @@ fn whole_project_scope(
     for f in &input.findings {
         set.insert(format_display_path(&f.path, root));
     }
-    for c in &input.clones {
+    for c in input.clones.iter().flatten() {
         for p in &c.instance_paths {
             set.insert(format_display_path(p, root));
         }
@@ -1417,7 +976,8 @@ struct FileDisappearancesInput<'a> {
     changed: &'a FxHashSet<String>,
     current_findings: &'a FxHashMap<String, Vec<FrontierFinding>>,
     current_supps: &'a FxHashMap<String, FxHashSet<String>>,
-    appeared_move_keys: &'a FxHashSet<String>,
+    appeared_move_keys: &'a mut FxHashMap<String, usize>,
+    worktree_key: &'a str,
     git_sha: Option<&'a str>,
     timestamp: &'a str,
 }
@@ -1428,18 +988,20 @@ fn classify_file_disappearances(input: &mut FileDisappearancesInput<'_>) {
     let changed = input.changed;
     let current_findings = input.current_findings;
     let current_supps = input.current_supps;
-    let appeared_move_keys = input.appeared_move_keys;
     let git_sha = input.git_sha;
     let timestamp = input.timestamp;
     let empty_supps = FxHashSet::default();
-    for rel in changed {
-        let Some(prior) = frontier.get(rel) else {
-            continue;
-        };
+    // Multiple paths can lose the same symbol. Break ties by path so the
+    // credited event is stable when Git lists the files in another order.
+    let mut prior_files: Vec<_> = changed
+        .iter()
+        .filter_map(|rel| frontier.get(rel).map(|prior| (rel, prior)))
+        .collect();
+    prior_files.sort_unstable_by(|a, b| a.0.cmp(b.0));
+    for (rel, prior) in prior_files {
         let now_ids: FxHashSet<&str> = current_findings
             .get(rel)
-            .map(|fs| fs.iter().map(|f| f.id.as_str()).collect())
-            .unwrap_or_default();
+            .map_or_default(|fs| fs.iter().map(|f| f.id.as_str()).collect());
         let now_supps = current_supps.get(rel).unwrap_or(&empty_supps);
         let prior_supps: FxHashSet<&str> = prior.suppressions.iter().map(String::as_str).collect();
         let new_supp_kinds: FxHashSet<String> = now_supps
@@ -1454,24 +1016,24 @@ fn classify_file_disappearances(input: &mut FileDisappearancesInput<'_>) {
             if now_ids.contains(pf.id.as_str()) {
                 continue; // still present
             }
-            if appeared_move_keys.contains(&pf.move_key()) {
-                continue; // moved to another file this run
-            }
             if covered_by(&new_supp_kinds, &pf.kind) {
-                suppressed += 1; // conservative: a fresh fallow-ignore, never a win
-            } else {
+                suppressed += 1;
+            } else if !consume_appearance(input.appeared_move_keys, &pf.move_key()) {
                 resolved.push(pf.clone());
             }
         }
         store.suppressed_total += suppressed;
         for pf in resolved {
             store.resolved_total += 1;
-            store.recent_resolved.push(ResolutionEvent {
-                kind: pf.kind,
-                path: rel.clone(),
-                symbol: pf.symbol,
-                git_sha: git_sha.map(ToOwned::to_owned),
-                timestamp: timestamp.to_owned(),
+            store.recent_resolved.push(StoredResolution {
+                worktree: Some(input.worktree_key.to_owned()),
+                event: ResolutionEvent {
+                    kind: pf.kind,
+                    path: rel.clone(),
+                    symbol: pf.symbol,
+                    git_sha: git_sha.map(ToOwned::to_owned),
+                    timestamp: timestamp.to_owned(),
+                },
             });
         }
     }
@@ -1505,9 +1067,6 @@ fn update_file_frontier(
     }
 }
 
-/// Inputs to the clone-disappearance classifier, bundled so it takes a single
-/// parameter struct instead of seven (mirrors the sibling
-/// `FileDisappearancesInput` used by `classify_file_disappearances`).
 struct CloneDisappearancesInput<'a> {
     store: &'a mut ImpactStore,
     frontier: &'a FlatFrontier,
@@ -1519,14 +1078,16 @@ struct CloneDisappearancesInput<'a> {
 }
 
 fn classify_clone_disappearances(args: &mut CloneDisappearancesInput<'_>) {
+    let Some(clones) = args.input.clones.as_deref() else {
+        return;
+    };
     let store = &mut *args.store;
     let frontier = args.frontier;
     let clone_frontier = &mut *args.clone_frontier;
-    let input = args.input;
     let changed = args.changed;
     let git_sha = args.git_sha;
     let timestamp = args.timestamp;
-    let current = collect_changed_clone_groups(input, changed);
+    let current = collect_changed_clone_groups(clones, args.input.root, changed);
 
     let still_duplicated: FxHashSet<&String> = current.values().flatten().collect();
 
@@ -1549,17 +1110,19 @@ fn classify_clone_disappearances(args: &mut CloneDisappearancesInput<'_>) {
     for (fp, paths) in current {
         clone_frontier.insert(fp, paths);
     }
+    let root = args.input.root;
+    clone_frontier.retain(|_, paths| paths.iter().any(|p| root.join(p).exists()));
 }
 
 /// Build this run's changed-touching clone groups (fingerprint -> sorted/deduped
 /// display paths), keeping only groups with at least one changed instance path.
 fn collect_changed_clone_groups(
-    input: &AttributionInput<'_>,
+    clones: &[CloneInput],
+    root: &Path,
     changed: &FxHashSet<String>,
 ) -> FxHashMap<String, Vec<String>> {
-    let root = input.root;
     let mut current: FxHashMap<String, Vec<String>> = FxHashMap::default();
-    for c in &input.clones {
+    for c in clones {
         let mut paths: Vec<String> = c
             .instance_paths
             .iter()
@@ -1605,23 +1168,21 @@ fn credit_clone_disappearance(
     } else {
         store.resolved_total += 1;
         let path = paths.first().cloned().unwrap_or_default();
-        store.recent_resolved.push(ResolutionEvent {
-            kind: CODE_DUPLICATION_KIND.to_owned(),
-            path,
-            symbol: None,
-            git_sha: git_sha.map(ToOwned::to_owned),
-            timestamp: timestamp.to_owned(),
+        store.recent_resolved.push(StoredResolution {
+            worktree: None,
+            event: ResolutionEvent {
+                kind: CODE_DUPLICATION_KIND.to_owned(),
+                path,
+                symbol: None,
+                git_sha: git_sha.map(ToOwned::to_owned),
+                timestamp: timestamp.to_owned(),
+            },
         });
     }
 }
 
-fn prune_frontier(
-    frontier: &mut FlatFrontier,
-    clone_frontier: &mut FlatCloneFrontier,
-    root: &Path,
-) {
+fn prune_frontier(frontier: &mut FlatFrontier, root: &Path) {
     frontier.retain(|rel, _| root.join(rel).exists());
-    clone_frontier.retain(|_, paths| paths.iter().any(|p| root.join(p).exists()));
 }
 
 fn bound_recent_resolved(store: &mut ImpactStore) {
@@ -1629,27 +1190,6 @@ fn bound_recent_resolved(store: &mut ImpactStore) {
         let overflow = store.recent_resolved.len() - MAX_RECENT_RESOLVED;
         store.recent_resolved.drain(0..overflow);
     }
-}
-
-fn event_move_key(ev: &ResolutionEvent) -> Option<String> {
-    ev.symbol
-        .as_ref()
-        .map(|symbol| format!("{}{ID_SEP}{symbol}", ev.kind))
-}
-
-fn uncredit_cross_run_moves(store: &mut ImpactStore, appeared_move_keys: &FxHashSet<String>) {
-    if appeared_move_keys.is_empty() {
-        return;
-    }
-    let mut uncredited = 0usize;
-    store.recent_resolved.retain(|ev| match event_move_key(ev) {
-        Some(mk) if appeared_move_keys.contains(&mk) => {
-            uncredited += 1;
-            false
-        }
-        _ => true,
-    });
-    store.resolved_total = store.resolved_total.saturating_sub(uncredited);
 }
 
 #[must_use]
@@ -1719,111 +1259,13 @@ fn collect_file_and_export_findings(
     }
 }
 
-/// Push unused enum/class/store member and unprovided-inject findings.
-fn collect_member_findings(
-    results: &AnalysisResults,
-    push: &mut impl FnMut(&Path, &'static str, Option<String>),
-) {
-    for f in &results.unused_enum_members {
-        push(
-            &f.member.path,
-            "unused-enum-member",
-            Some(format!(
-                "{}{ID_SEP}{}",
-                f.member.parent_name, f.member.member_name
-            )),
-        );
-    }
-    for f in &results.unused_class_members {
-        push(
-            &f.member.path,
-            "unused-class-member",
-            Some(format!(
-                "{}{ID_SEP}{}",
-                f.member.parent_name, f.member.member_name
-            )),
-        );
-    }
-    for f in &results.unused_store_members {
-        push(
-            &f.member.path,
-            "unused-store-member",
-            Some(format!(
-                "{}{ID_SEP}{}",
-                f.member.parent_name, f.member.member_name
-            )),
-        );
-    }
-    for f in &results.unused_namespace_members {
-        push(
-            &f.member.path,
-            "unused-namespace-member",
-            Some(format!(
-                "{}{ID_SEP}{}",
-                f.member.parent_name, f.member.member_name
-            )),
-        );
-    }
-    for f in &results.unprovided_injects {
-        push(
-            &f.inject.path,
-            "unprovided-inject",
-            Some(f.inject.key_name.clone()),
-        );
-    }
-}
+#[path = "impact_member_findings.rs"]
+mod member_findings;
+use member_findings::collect_member_findings;
 
-/// Push unrendered-component and component prop/emit/input/output findings.
-fn collect_component_findings(
-    results: &AnalysisResults,
-    push: &mut impl FnMut(&Path, &'static str, Option<String>),
-) {
-    for f in &results.unrendered_components {
-        push(
-            &f.component.path,
-            "unrendered-component",
-            Some(f.component.component_name.clone()),
-        );
-    }
-    for finding in &results.absent_component_props {
-        push(
-            &finding.prop.path,
-            "absent-component-prop",
-            Some(format!(
-                "{}.{}",
-                finding.prop.component_name, finding.prop.prop_name
-            )),
-        );
-    }
-    for f in &results.unused_component_props {
-        push(
-            &f.prop.path,
-            "unused-component-prop",
-            Some(f.prop.prop_name.clone()),
-        );
-    }
-    for f in &results.unused_component_emits {
-        push(
-            &f.emit.path,
-            "unused-component-emit",
-            Some(f.emit.emit_name.clone()),
-        );
-    }
-    for f in &results.unused_component_inputs {
-        push(
-            &f.input.path,
-            "unused-component-input",
-            Some(f.input.input_name.clone()),
-        );
-    }
-    for f in &results.unused_component_outputs {
-        push(
-            &f.output.path,
-            "unused-component-output",
-            Some(f.output.output_name.clone()),
-        );
-    }
-}
+#[path = "impact_component_findings.rs"]
+mod component_findings;
+use component_findings::collect_component_findings;
 
 /// Push unresolved-import and boundary-violation findings.
 fn collect_import_boundary_findings(
@@ -1963,13 +1405,12 @@ pub fn collect_complexity_findings(report: &fallow_output::HealthReport) -> Vec<
 /// is stable across pure relocation.
 #[must_use]
 pub fn collect_clone_findings(
-    report: &fallow_types::duplicates::DuplicationReport,
+    report: &fallow_types::duplication::DuplicationReport,
 ) -> Vec<CloneInput> {
-    report
-        .clone_groups
-        .iter()
-        .map(|g| CloneInput {
-            fingerprint: fallow_engine::duplicates::clone_fingerprint(&g.instances),
+    let fingerprints = fallow_engine::duplication::clone_fingerprints(&report.clone_groups);
+    (report.clone_groups.iter().zip(fingerprints))
+        .map(|(g, fingerprint)| CloneInput {
+            fingerprint,
             instance_paths: g.instances.iter().map(|i| i.file.clone()).collect(),
         })
         .collect()
@@ -2004,8 +1445,8 @@ fn trend_for(records: &[ImpactRecord]) -> Option<TrendSummary> {
     }
     let current = &records[records.len() - 1];
     let previous = &records[records.len() - 2];
-    let current_total = current.counts.total_issues;
-    let previous_total = previous.counts.total_issues;
+    let current_total = current.counts.total_findings;
+    let previous_total = previous.counts.total_findings;
     let total_delta = crate::count_delta::signed_delta(current_total, previous_total);
     Some(TrendSummary {
         direction: direction_for(total_delta),
@@ -2053,7 +1494,7 @@ pub fn build_report(store: &ImpactStore) -> ImpactReport {
         .rev()
         .take(5)
         .rev()
-        .cloned()
+        .map(|stored| stored.event.clone())
         .collect();
     let attribution_active = !store.frontier.is_empty()
         || !store.clone_frontier.is_empty()
@@ -2062,7 +1503,7 @@ pub fn build_report(store: &ImpactStore) -> ImpactReport {
 
     let (enabled, enabled_source) = resolve_enabled(store);
     ImpactReport {
-        schema_version: ImpactReportSchemaVersion::V2,
+        schema_version: ImpactReportSchemaVersion::V1,
         enabled,
         enabled_source,
         record_count: store.records.len(),
@@ -2074,7 +1515,7 @@ pub fn build_report(store: &ImpactStore) -> ImpactReport {
         project_surfacing,
         project_trend,
         gate_runs: gate_run_counts(&store.records),
-        containment_count: store.containment.len(),
+        containment_count: store.containment_count(),
         recent_containment,
         resolved_total: store.resolved_total,
         suppressed_total: store.suppressed_total,
@@ -2108,40 +1549,6 @@ fn latest_activity(store: &ImpactStore) -> Option<String> {
     }
 }
 
-/// Enumerate every per-project store in `<config-dir>/fallow/impact/`, returning
-/// `(project_key, store)` pairs plus the count of files that failed to parse.
-/// Read-only; never writes. The global `impact.json` toggle is a sibling FILE of
-/// this dir (one level up), so it is naturally excluded. Corrupt/newer-schema
-/// files are skipped and counted, never substituted with a default store.
-#[must_use]
-pub fn load_all() -> (Vec<(String, ImpactStore)>, usize) {
-    let Some(dir) = impact_config_dir().map(|d| d.join("impact")) else {
-        return (Vec::new(), 0);
-    };
-    let Ok(read) = std::fs::read_dir(&dir) else {
-        return (Vec::new(), 0);
-    };
-    let mut stores = Vec::new();
-    let mut unreadable = 0usize;
-    for entry in read.flatten() {
-        let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) != Some("json") {
-            continue;
-        }
-        let Some(key) = path.file_stem().and_then(|s| s.to_str()).map(str::to_owned) else {
-            continue;
-        };
-        match std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|c| serde_json::from_str::<ImpactStore>(&c).ok())
-        {
-            Some(store) => stores.push((key, store)),
-            None => unreadable += 1,
-        }
-    }
-    (stores, unreadable)
-}
-
 /// Build the cross-repo aggregate from enumerated stores. Excludes
 /// enabled-but-empty projects from the rows (counted in `project_count`), sums
 /// totals over every tracked project, and sorts the rows by `sort`.
@@ -2167,7 +1574,7 @@ pub fn build_aggregate_report(
         totals.suppressed_total += report.suppressed_total;
         totals.containment_count += report.containment_count;
         if let Some(ps) = &report.project_surfacing {
-            totals.project_wide_issues += ps.total_issues;
+            totals.project_wide_findings += ps.total_findings;
             totals.projects_with_baseline += 1;
         }
         projects.push(CrossRepoProjectEntry {
@@ -2179,7 +1586,7 @@ pub fn build_aggregate_report(
     }
     sort_cross_repo(&mut projects, sort);
     CrossRepoImpactReport {
-        schema_version: CrossRepoImpactSchemaVersion::V2,
+        schema_version: CrossRepoImpactSchemaVersion::V1,
         project_count,
         tracked_count: projects.len(),
         unreadable_count: unreadable,
@@ -2252,9 +1659,9 @@ fn render_project_section(out: &mut String, report: &ImpactReport) {
         return;
     };
     out.push_str(&format!(
-        "  WHOLE PROJECT (whole-repo context, not a to-do)\n    {} issue{} across the whole project at your last full `fallow` run\n",
-        s.total_issues,
-        plural(s.total_issues),
+        "  WHOLE PROJECT (whole-repo context, not a to-do)\n    {} finding{} across the whole project at your last full `fallow` run\n",
+        s.total_findings,
+        plural(s.total_findings),
     ));
     if let Some(t) = &report.project_trend {
         let arrow = trend_arrow(t.direction);
@@ -2279,7 +1686,7 @@ pub fn render_human(report: &ImpactReport) -> String {
 
     if !report.enabled {
         out.push_str(
-            "Impact tracking is off. Enable it with `fallow impact enable`, then\n\
+            "Impact tracking is off. Enable it with `fallow project impact enable`, then\n\
              let your pre-commit gate run a few times to build history.\n",
         );
         return out;
@@ -2287,8 +1694,8 @@ pub fn render_human(report: &ImpactReport) -> String {
 
     if report.enabled_source == EnabledSource::User {
         out.push_str(
-            "Enabled by your user-global default (`fallow impact default on`). Run\n\
-             `fallow impact disable` to opt this project out.\n\n",
+            "Enabled by your user-global default (`fallow project impact default on`). Run\n\
+             `fallow project impact disable` to opt this project out.\n\n",
         );
     }
 
@@ -2329,9 +1736,9 @@ pub fn render_statusline(report: &ImpactReport) -> String {
     let cleared = statusline_cleared_segment(report);
     if let Some(surfacing) = &report.project_surfacing {
         let mut segments = vec![format!(
-            "{} issue{} in last full scan",
-            surfacing.total_issues,
-            plural(surfacing.total_issues)
+            "{} finding{} in last full scan",
+            surfacing.total_findings,
+            plural(surfacing.total_findings)
         )];
         segments.push(match &report.project_trend {
             Some(trend) => statusline_trend_segment(trend),
@@ -2345,9 +1752,9 @@ pub fn render_statusline(report: &ImpactReport) -> String {
 
     if let Some(surfacing) = &report.surfacing {
         let mut segments = vec![format!(
-            "{} issue{} in last changed-file scan",
-            surfacing.total_issues,
-            plural(surfacing.total_issues)
+            "{} finding{} in last changed-file scan",
+            surfacing.total_findings,
+            plural(surfacing.total_findings)
         )];
         if let Some(cleared) = cleared {
             segments.push(cleared);
@@ -2421,9 +1828,9 @@ fn compact_count(count: usize) -> String {
 fn render_human_changed_section(out: &mut String, report: &ImpactReport) {
     if let Some(s) = &report.surfacing {
         out.push_str(&format!(
-            "  LATEST RUN (changed files, act on these now)\n    {} issue{} flagged in your last `fallow audit` run\n",
-            s.total_issues,
-            plural(s.total_issues),
+            "  LATEST RUN (changed files, act on these now)\n    {} finding{} flagged in your last `fallow audit` run\n",
+            s.total_findings,
+            plural(s.total_findings),
         ));
         out.push_str(&format!(
             "      dead code {}  ·  complexity {}  ·  duplication {}\n\n",
@@ -2434,7 +1841,7 @@ fn render_human_changed_section(out: &mut String, report: &ImpactReport) {
     if let Some(t) = &report.trend {
         let arrow = trend_arrow(t.direction);
         out.push_str(&format!(
-            "  TREND\n    {} -> {} issues ({}) across your last two recorded runs\n      each run is changed-file scope, so consecutive runs may cover different changes\n\n",
+            "  TREND\n    {} -> {} findings ({}) across your last two recorded runs\n      each run is changed-file scope, so consecutive runs may cover different changes\n\n",
             t.previous_total, t.current_total, arrow,
         ));
     }
@@ -2530,7 +1937,7 @@ fn render_human_footer(out: &mut String, report: &ImpactReport) {
 
 /// Render the report as JSON.
 #[cfg(test)]
-pub fn render_json(report: &ImpactReport) -> String {
+fn render_json(report: &ImpactReport) -> String {
     render_json_with_style(report, crate::json_style::JsonStyle::Compact)
 }
 
@@ -2544,7 +1951,7 @@ pub fn render_json_with_style(
     )
     .unwrap_or_else(|_| serde_json::json!({"error":"failed to serialize impact report"}));
     json_style
-        .serialize(&value)
+        .serialize_report(value)
         .unwrap_or_else(|_| "{\"error\":\"failed to serialize impact report\"}".to_owned())
 }
 
@@ -2560,9 +1967,9 @@ fn render_project_markdown(out: &mut String, report: &ImpactReport) {
         return;
     };
     out.push_str(&format!(
-        "- **Whole project (whole-repo context, last full `fallow` run):** {} issue{} (dead code {}, complexity {}, duplication {})\n",
-        s.total_issues,
-        plural(s.total_issues),
+        "- **Whole project (whole-repo context, last full `fallow` run):** {} finding{} (dead code {}, complexity {}, duplication {})\n",
+        s.total_findings,
+        plural(s.total_findings),
         s.dead_code,
         s.complexity,
         s.duplication,
@@ -2586,7 +1993,7 @@ pub fn render_markdown(report: &ImpactReport) -> String {
     out.push_str("## Fallow impact\n\n");
 
     if !report.enabled {
-        out.push_str("Impact tracking is off. Run `fallow impact enable` to start.\n");
+        out.push_str("Impact tracking is off. Run `fallow project impact enable` to start.\n");
         return out;
     }
     if report.record_count == 0 && report.project_surfacing.is_none() {
@@ -2596,9 +2003,9 @@ pub fn render_markdown(report: &ImpactReport) -> String {
 
     if let Some(s) = &report.surfacing {
         out.push_str(&format!(
-            "- **Latest run (changed files):** {} issue{} (dead code {}, complexity {}, duplication {})\n",
-            s.total_issues,
-            plural(s.total_issues),
+            "- **Latest run (changed files):** {} finding{} (dead code {}, complexity {}, duplication {})\n",
+            s.total_findings,
+            plural(s.total_findings),
             s.dead_code,
             s.complexity,
             s.duplication,
@@ -2676,7 +2083,7 @@ fn render_markdown_footer(out: &mut String, report: &ImpactReport) {
 /// Render the cross-repo report as JSON via the typed `ImpactCrossRepo` envelope.
 #[must_use]
 #[cfg(test)]
-pub fn render_cross_repo_json(report: &CrossRepoImpactReport) -> String {
+fn render_cross_repo_json(report: &CrossRepoImpactReport) -> String {
     render_cross_repo_json_with_style(report, crate::json_style::JsonStyle::Compact)
 }
 
@@ -2691,7 +2098,7 @@ pub fn render_cross_repo_json_with_style(
     .unwrap_or_else(
         |_| serde_json::json!({"error":"failed to serialize cross-repo impact report"}),
     );
-    json_style.serialize(&value).unwrap_or_else(|_| {
+    json_style.serialize_report(value).unwrap_or_else(|_| {
         "{\"error\":\"failed to serialize cross-repo impact report\"}".to_owned()
     })
 }
@@ -2703,7 +2110,7 @@ fn row_label(entry: &CrossRepoProjectEntry) -> String {
 }
 
 fn opt_count(c: Option<&ImpactCounts>) -> String {
-    c.map_or_else(|| "-".to_owned(), |c| c.total_issues.to_string())
+    c.map_or_else(|| "-".to_owned(), |c| c.total_findings.to_string())
 }
 
 fn row_trend(report: &ImpactReport) -> &'static str {
@@ -2736,8 +2143,8 @@ pub fn render_cross_repo_human(report: &CrossRepoImpactReport, limit: Option<usi
             ));
         } else {
             out.push_str(
-                "No projects tracked yet. Enable in a repo with `fallow impact enable`, or for \
-                 every project with `fallow impact default on`.\n",
+                "No projects tracked yet. Enable in a repo with `fallow project impact enable`, or for \
+                 every project with `fallow project impact default on`.\n",
             );
         }
         return out;
@@ -2844,9 +2251,9 @@ fn render_cross_repo_totals(out: &mut String, report: &CrossRepoImpactReport) {
     ));
     if t.projects_with_baseline > 0 {
         out.push_str(&format!(
-            "  {} issue{} project-wide across {} project{} with a full-run baseline (as of each project's last full run)\n",
-            t.project_wide_issues,
-            plural(t.project_wide_issues),
+            "  {} finding{} project-wide across {} project{} with a full-run baseline (as of each project's last full run)\n",
+            t.project_wide_findings,
+            plural(t.project_wide_findings),
             t.projects_with_baseline,
             plural(t.projects_with_baseline),
         ));
@@ -2906,9 +2313,9 @@ pub fn render_cross_repo_markdown(report: &CrossRepoImpactReport) -> String {
     ));
     if t.projects_with_baseline > 0 {
         out.push_str(&format!(
-            "; {} issue{} project-wide across {} project{} with a full-run baseline (as of each project's last full run)",
-            t.project_wide_issues,
-            plural(t.project_wide_issues),
+            "; {} finding{} project-wide across {} project{} with a full-run baseline (as of each project's last full run)",
+            t.project_wide_findings,
+            plural(t.project_wide_findings),
             t.projects_with_baseline,
             plural(t.projects_with_baseline),
         ));

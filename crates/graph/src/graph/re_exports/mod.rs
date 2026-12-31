@@ -27,11 +27,12 @@ use crate::resolve::ResolvedModule;
 use fallow_types::discover::FileId;
 
 use super::types::{ReferencePathInterner, RoutedReferenceKey};
-use super::{Edge, ModuleGraph};
+use super::{EdgeTable, ModuleGraph};
 
+use fallow_types::extract::ModuleLoadMechanism;
 use propagate::{
-    EffectiveDeclarationRouteCache, ImportBindingUsageIndex, NamedPropagationScratch,
-    NamedReExportPropagation, NamedStarRefCache, StarReExportPropagation,
+    EffectiveDeclarationRouteCache, ForwardedImport, ImportBindingUsageIndex,
+    NamedPropagationScratch, NamedReExportPropagation, NamedStarRefCache, StarReExportPropagation,
     propagate_named_re_export, propagate_star_re_export,
 };
 
@@ -84,12 +85,17 @@ pub struct GraphReExportCycle {
     pub files: Vec<PathBuf>,
     /// Parallel array to `files`: the FileId for each member. Kept alongside
     /// the paths so the core-layer detector can call
-    /// `suppressions.is_file_suppressed(id, IssueKind::ReExportCycle)`
+    /// `suppressions.is_file_suppressed(id, Rule::ReExportCycle)`
     /// without an extra path-to-FileId lookup.
     pub file_ids: Vec<FileId>,
     /// `true` for single-file self-re-exports (`export * from './'`), `false`
     /// for multi-node strongly connected components.
     pub is_self_loop: bool,
+    /// Byte offset of the `export ... from` statement in `files[0]` that
+    /// re-exports from a member of the cycle. `None` when every such
+    /// statement was synthesized inside the graph layer and has no span.
+    #[serde(default)]
+    pub anchor_span_start: Option<u32>,
 }
 
 /// A single re-export edge collected from the module graph.
@@ -100,8 +106,8 @@ pub struct GraphReExportCycle {
 struct ReExportTuple {
     barrel: FileId,
     source: FileId,
-    imported_name: String,
-    exported_name: String,
+    imported_name: super::symbols::SymId,
+    exported_name: super::symbols::SymId,
     /// `true` when the triggering re-export edge is `export type * from ...`
     /// or `export type { foo } from ...`. Threaded into star propagation so
     /// any synthetic stub created on the source module reflects the chain's
@@ -109,10 +115,18 @@ struct ReExportTuple {
     is_type_only: bool,
 }
 
+impl ReExportTuple {
+    /// `export * as ns from './x'`, see [`is_namespace_re_export`].
+    fn is_namespace(&self) -> bool {
+        self.imported_name == super::symbols::SymId::STAR
+            && self.exported_name != super::symbols::SymId::STAR
+    }
+}
+
 struct ReExportContext<'a> {
-    entry_star_targets: &'a FxHashSet<FileId>,
+    open_star_barrels: &'a FxHashSet<FileId>,
     edges_by_target: &'a FxHashMap<FileId, Vec<usize>>,
-    binding_usage: &'a ImportBindingUsageIndex,
+    binding_usage: &'a ImportBindingUsageIndex<'a>,
     effective_exports: &'a super::effective_exports::EffectiveExportIndex,
     existing_refs: &'a mut FxHashSet<RoutedReferenceKey>,
     synthetic_stubs: &'a mut FxHashSet<(FileId, String, bool)>,
@@ -148,12 +162,29 @@ pub(in crate::graph) struct WholeModuleObservations {
     ambient: FxHashMap<FileId, Exposure>,
     /// Targets a consumer in this graph observes as a whole object.
     observed: FxHashSet<FileId>,
+    /// The namespace bindings that got the full credit in this pass.
+    escapes: Vec<super::namespace_escapes::NamespaceEscape>,
 }
 
 impl WholeModuleObservations {
     /// Record a whole-object observation made by a consumer in this graph.
     pub(in crate::graph) fn observe(&mut self, target: FileId) {
         self.observed.insert(target);
+    }
+
+    /// Record a namespace binding that got the full credit of its target.
+    pub(in crate::graph) fn record_escape(
+        &mut self,
+        escape: super::namespace_escapes::NamespaceEscape,
+    ) {
+        self.escapes.push(escape);
+    }
+
+    /// Move the recorded escapes out.
+    pub(in crate::graph) fn take_escapes(
+        &mut self,
+    ) -> Vec<super::namespace_escapes::NamespaceEscape> {
+        std::mem::take(&mut self.escapes)
     }
 
     /// Record the target of an ambient plain `export *`.
@@ -245,7 +276,7 @@ impl ExposedNamespaceTargets {
 /// `export * as ns from './x'`: the barrel exposes x's namespace object under
 /// a single name instead of forwarding x's names.
 fn is_namespace_re_export(re: &super::types::ReExportEdge) -> bool {
-    re.imported_name == "*" && re.exported_name != "*"
+    re.imports_star() && !re.exports_star()
 }
 
 /// Reverse index of the re-export edges that carry one exported name outward,
@@ -276,13 +307,13 @@ struct NameSearchScratch<'a> {
 }
 
 impl<'a> NameForwarders<'a> {
-    fn build(modules: &'a [super::types::ModuleNode]) -> Self {
+    fn build(modules: &[super::types::ModuleNode], arena: &'a super::symbols::SymbolArena) -> Self {
         let mut named: FxHashMap<(FileId, &'a str), Vec<(FileId, &'a str)>> = FxHashMap::default();
         let mut stars: FxHashMap<FileId, Vec<FileId>> = FxHashMap::default();
         for module in modules {
             for re in &module.re_exports {
-                if re.imported_name == "*" {
-                    if re.exported_name == "*" {
+                if re.imports_star() {
+                    if re.exports_star() {
                         stars
                             .entry(re.source_file)
                             .or_default()
@@ -290,9 +321,9 @@ impl<'a> NameForwarders<'a> {
                     }
                 } else {
                     named
-                        .entry((re.source_file, re.imported_name.as_str()))
+                        .entry((re.source_file, arena.get(re.imported_name)))
                         .or_default()
-                        .push((module.file_id, re.exported_name.as_str()));
+                        .push((module.file_id, arena.get(re.exported_name)));
                 }
             }
         }
@@ -359,7 +390,8 @@ struct ExposedNameSearch<'a> {
 
 impl<'a> ExposedNameSearch<'a> {
     fn build(
-        modules: &'a [super::types::ModuleNode],
+        modules: &[super::types::ModuleNode],
+        arena: &'a super::symbols::SymbolArena,
         module_by_id: &FxHashMap<FileId, &ResolvedModule>,
     ) -> Self {
         let mut whole_object_names: FxHashMap<FileId, Vec<String>> = FxHashMap::default();
@@ -371,12 +403,12 @@ impl<'a> ExposedNameSearch<'a> {
                 let Some(target) = import.target.internal_file_id() else {
                     continue;
                 };
-                let imported_name = match &import.info.imported_name {
-                    fallow_types::extract::ImportedName::Named(name) => name.as_str(),
+                let imported_name = match import.info.imported_name() {
+                    fallow_types::extract::ImportedName::Named(name) => name,
                     fallow_types::extract::ImportedName::Default => "default",
                     _ => continue,
                 };
-                let local_name = import.info.local_name.as_str();
+                let local_name = import.info.local_name();
                 if local_name.is_empty()
                     || !consumer
                         .whole_object_uses
@@ -398,13 +430,13 @@ impl<'a> ExposedNameSearch<'a> {
             &mut may_reach,
             modules
                 .iter()
-                .filter(|m| m.is_entry_point())
+                .filter(|m| m.exposes_entry_surface())
                 .map(|m| m.file_id)
                 .chain(whole_object_names.keys().copied()),
         );
 
         Self {
-            forwarders: NameForwarders::build(modules),
+            forwarders: NameForwarders::build(modules, arena),
             whole_object_names,
             may_reach,
             scratch: NameSearchScratch::default(),
@@ -499,7 +531,8 @@ impl<'a> ExposedNameSearch<'a> {
 /// graph cannot enumerate, with no further re-export hop needed.
 ///
 /// An entry point exposes every name it exports, `default` included: it is the
-/// public API. A closure member exposes what its own exposure allows. A name
+/// public API. An entry point that `includeEntryExports` covers exposes
+/// nothing here, because its exports need an importer in the project. A closure member exposes what its own exposure allows. A name
 /// some importer uses as a whole object is observed in full by that importer.
 fn exposes_here(
     graph: &ModuleGraph,
@@ -508,7 +541,7 @@ fn exposes_here(
     file: FileId,
     name: &str,
 ) -> bool {
-    graph.is_entry_point_file(file)
+    graph.exposes_entry_surface_file(file)
         || closure.exposes_name(file, name)
         || whole_object_names
             .get(&file)
@@ -517,7 +550,7 @@ fn exposes_here(
 
 struct ReExportFixpointInput<'a> {
     re_export_info: &'a [ReExportTuple],
-    entry_star_targets: &'a FxHashSet<FileId>,
+    open_star_barrels: &'a FxHashSet<FileId>,
     edges_by_target: &'a FxHashMap<FileId, Vec<usize>>,
     module_by_id: &'a FxHashMap<FileId, &'a ResolvedModule>,
     reference_paths: &'a mut ReferencePathInterner,
@@ -526,9 +559,9 @@ struct ReExportFixpointInput<'a> {
 #[cfg(test)]
 struct LegacyReExportFullScan<'a> {
     modules: &'a mut [super::types::ModuleNode],
-    edges: &'a [Edge],
+    edges: &'a EdgeTable,
     re_export_info: &'a [ReExportTuple],
-    entry_star_targets: &'a FxHashSet<FileId>,
+    open_star_barrels: &'a FxHashSet<FileId>,
     edges_by_target: &'a FxHashMap<FileId, Vec<usize>>,
     module_by_id: &'a FxHashMap<FileId, &'a ResolvedModule>,
     effective_exports: &'a super::effective_exports::EffectiveExportIndex,
@@ -596,6 +629,7 @@ impl ModuleGraph {
         &mut self,
         module_by_id: &FxHashMap<FileId, &ResolvedModule>,
         exposed_namespace_targets: &ExposedNamespaceTargets,
+        consumer_checked: &FxHashSet<FileId>,
         reference_paths: &mut ReferencePathInterner,
     ) -> Vec<GraphReExportCycle> {
         let re_export_info = self.collect_re_export_tuples();
@@ -606,18 +640,52 @@ impl ModuleGraph {
 
         let cycles = find_re_export_cycles(&self.modules, &re_export_info);
 
-        let entry_star_targets = self.collect_entry_star_targets(exposed_namespace_targets);
+        let open_star_barrels =
+            self.collect_open_star_barrels(exposed_namespace_targets, consumer_checked);
         let edges_by_target = self.build_edges_by_target();
 
         self.run_re_export_fixpoint(ReExportFixpointInput {
             re_export_info: &re_export_info,
-            entry_star_targets: &entry_star_targets,
+            open_star_barrels: &open_star_barrels,
             edges_by_target: &edges_by_target,
             module_by_id,
             reference_paths,
         });
 
         cycles
+    }
+
+    /// Log one warning for each re-export cycle and self-loop.
+    ///
+    /// The graph build does not log them, because a run that loads the graph
+    /// from the cache must log them too (issue #7052).
+    pub fn log_re_export_cycles(&self) {
+        for cycle in &self.re_export_cycles {
+            let members = cycle
+                .files
+                .iter()
+                .map(|path| path.display().to_string())
+                .collect::<Vec<_>>()
+                .join(" <-> ");
+            if cycle.is_self_loop {
+                tracing::warn!(
+                    file = members.as_str(),
+                    "Re-export self-loop detected: this file re-exports from \
+                     itself. Chain propagation is structurally a no-op for \
+                     these edges. Inspect the barrel for an accidental \
+                     `export * from './<this-file>'` after a rename or move."
+                );
+            } else {
+                tracing::warn!(
+                    target: fallow_types::ANALYSIS_DIAGNOSTIC_LOG_TARGET,
+                    cycle_size = cycle.files.len(),
+                    members = members.as_str(),
+                    "Re-export cycle detected: chain propagation may be incomplete \
+                     for symbols on this barrel loop. Break the cycle to restore \
+                     full reachability analysis."
+                );
+            }
+        }
     }
 
     /// Flatten every module's re-export edges into a single tuple list.
@@ -635,8 +703,8 @@ impl ModuleGraph {
                 m.re_exports.iter().map(move |re| ReExportTuple {
                     barrel: m.file_id,
                     source: re.source_file,
-                    imported_name: re.imported_name.clone(),
-                    exported_name: re.exported_name.clone(),
+                    imported_name: re.imported_name,
+                    exported_name: re.exported_name,
                     is_type_only: re.is_type_only,
                 })
             })
@@ -649,7 +717,7 @@ impl ModuleGraph {
         let total = self.modules.len();
         let mut asset_loaded = FixedBitSet::with_capacity(total);
         let mut run_loaded = FixedBitSet::with_capacity(total);
-        for edge in &self.edges {
+        for edge in self.edges.iter() {
             let target = edge.target.0 as usize;
             if target >= total {
                 continue;
@@ -669,26 +737,28 @@ impl ModuleGraph {
         asset_loaded
     }
 
-    /// Compute the transitive closure of `export *` source files whose every
-    /// named export is credited: star sources of entry-point barrels, closed
-    /// over plain `export *` chains, plus every member of the exposed
-    /// namespace closure (`collect_exposed_namespace_targets`, computed once
-    /// per build and threaded in).
-    fn collect_entry_star_targets(
+    /// The modules whose plain `export *` credits every named export of its
+    /// source, because a consumer that the graph cannot list reads the names.
+    ///
+    /// The members are the entry points, their star sources closed over plain
+    /// `export *` chains, and every member of the exposed namespace closure
+    /// (`collect_exposed_namespace_targets`, computed once per build and
+    /// threaded in). An entry point in `consumer_checked` is not a member on
+    /// its own: its `export *` credits only the names that an importer uses.
+    fn collect_open_star_barrels(
         &self,
         exposed_namespace_targets: &ExposedNamespaceTargets,
+        consumer_checked: &FxHashSet<FileId>,
     ) -> FxHashSet<FileId> {
-        let mut entry_star_targets: FxHashSet<FileId> = exposed_namespace_targets.files().collect();
-        entry_star_targets.extend(self.modules.iter().filter(|m| m.is_entry_point()).flat_map(
-            |m| {
-                m.re_exports
-                    .iter()
-                    .filter(|re| re.exported_name == "*")
-                    .map(|re| re.source_file)
-            },
-        ));
-        self.extend_plain_star_closure(&mut entry_star_targets);
-        entry_star_targets
+        let mut open_star_barrels: FxHashSet<FileId> = exposed_namespace_targets.files().collect();
+        open_star_barrels.extend(
+            self.modules
+                .iter()
+                .filter(|m| m.is_entry_point() && !consumer_checked.contains(&m.file_id))
+                .map(|m| m.file_id),
+        );
+        self.extend_plain_star_closure(&mut open_star_barrels);
+        open_star_barrels
     }
 
     /// Every module whose full namespace object is handed to consumers the
@@ -758,12 +828,12 @@ impl ModuleGraph {
                 m.re_exports
                     .iter()
                     .filter(|re| is_namespace_re_export(re))
-                    .map(move |re| (m.file_id, re.exported_name.as_str(), re.source_file))
+                    .map(move |re| (m.file_id, re.exported_name(self), re.source_file))
             })
             .filter(|(_, _, source)| entry_reachable.contains(source.0 as usize))
             .collect();
-        let mut search =
-            (!pending.is_empty()).then(|| ExposedNameSearch::build(&self.modules, module_by_id));
+        let mut search = (!pending.is_empty())
+            .then(|| ExposedNameSearch::build(&self.modules, &self.edges.arena, module_by_id));
 
         loop {
             self.extend_exposure_walk(&mut closure, &mut stack);
@@ -810,12 +880,14 @@ impl ModuleGraph {
                 continue;
             };
             for re in &module.re_exports {
-                if re.imported_name != "*" {
+                if !re.imports_star() {
                     continue;
                 }
-                let next = if re.exported_name == "*" {
+                let next = if re.exports_star() {
                     Exposure::StarSurface
-                } else if exposure == Exposure::NamespaceObject || re.exported_name != "default" {
+                } else if exposure == Exposure::NamespaceObject
+                    || re.exported_name != crate::graph::symbols::SymId::DEFAULT
+                {
                     Exposure::NamespaceObject
                 } else {
                     continue;
@@ -860,11 +932,12 @@ impl ModuleGraph {
         false
     }
 
-    /// Whether the file is an entry point of this graph.
-    fn is_entry_point_file(&self, file_id: FileId) -> bool {
+    /// Whether the file is an entry point whose exports reach consumers that
+    /// the graph cannot list.
+    fn exposes_entry_surface_file(&self, file_id: FileId) -> bool {
         self.modules
             .get(file_id.0 as usize)
-            .is_some_and(super::types::ModuleNode::is_entry_point)
+            .is_some_and(super::types::ModuleNode::exposes_entry_surface)
     }
 
     /// Extend `targets` with every module its members reach through plain
@@ -878,7 +951,7 @@ impl ModuleGraph {
             for re in module
                 .re_exports
                 .iter()
-                .filter(|re| re.imported_name == "*" && re.exported_name == "*")
+                .filter(|re| re.imports_star() && re.exports_star())
             {
                 if targets.insert(re.source_file) {
                     stack.push(re.source_file);
@@ -890,7 +963,7 @@ impl ModuleGraph {
     /// Index every edge by its target file for fast star-propagation lookups.
     fn build_edges_by_target(&self) -> FxHashMap<FileId, Vec<usize>> {
         let mut edges_by_target: FxHashMap<FileId, Vec<usize>> = FxHashMap::default();
-        for (idx, edge) in self.edges.iter().enumerate() {
+        for (idx, edge) in self.edges.headers.iter().enumerate() {
             edges_by_target.entry(edge.target).or_default().push(idx);
         }
         edges_by_target
@@ -900,7 +973,7 @@ impl ModuleGraph {
     fn run_re_export_fixpoint(&mut self, input: ReExportFixpointInput<'_>) {
         let ReExportFixpointInput {
             re_export_info,
-            entry_star_targets,
+            open_star_barrels,
             edges_by_target,
             module_by_id,
             reference_paths,
@@ -942,7 +1015,7 @@ impl ModuleGraph {
             processed += 1;
 
             let mut context = ReExportContext {
-                entry_star_targets,
+                open_star_barrels,
                 edges_by_target,
                 binding_usage: &binding_usage,
                 effective_exports: &self.effective_exports,
@@ -961,6 +1034,9 @@ impl ModuleGraph {
             {
                 plan.enqueue_observers(entry.source);
             }
+            for forwarder in scratch.drain_credited_forwarders() {
+                plan.enqueue_observers(forwarder);
+            }
         }
 
         #[cfg(test)]
@@ -972,7 +1048,7 @@ impl ModuleGraph {
                     modules: legacy_modules,
                     edges: &self.edges,
                     re_export_info,
-                    entry_star_targets,
+                    open_star_barrels,
                     edges_by_target,
                     module_by_id,
                     effective_exports: &self.effective_exports,
@@ -999,14 +1075,9 @@ impl ModuleGraph {
             .sum::<usize>();
         let named_inputs = self
             .edges
+            .edge_symbols
             .iter()
-            .flat_map(|edge| &edge.symbols)
-            .filter(|symbol| {
-                matches!(
-                    &symbol.imported_name,
-                    fallow_types::extract::ImportedName::Named(_)
-                )
-            })
+            .filter(|symbol| symbol.is_named())
             .count()
             .saturating_add(initial_exports)
             .saturating_add(re_export_info.len());
@@ -1019,7 +1090,7 @@ impl ModuleGraph {
                 module
                     .re_exports
                     .iter()
-                    .any(|re_export| re_export.exported_name == "*")
+                    .any(|re_export| re_export.exports_star())
             })
             .count();
         let synthetic_exports = synthetic_export_hosts
@@ -1038,7 +1109,7 @@ impl ModuleGraph {
     /// Propagate references for one re-export edge, dispatching star vs named.
     fn propagate_re_export_entry(
         modules: &mut [super::types::ModuleNode],
-        edges: &[Edge],
+        edges: &EdgeTable,
         entry: &ReExportTuple,
         context: &mut ReExportContext<'_>,
     ) -> bool {
@@ -1049,7 +1120,7 @@ impl ModuleGraph {
             return false;
         }
 
-        if entry.exported_name == "*" {
+        if entry.exported_name == super::symbols::SymId::STAR {
             propagate_star_re_export(StarReExportPropagation {
                 modules,
                 edges,
@@ -1060,7 +1131,7 @@ impl ModuleGraph {
                 barrel_idx,
                 source_id: entry.source,
                 source_idx,
-                entry_star_targets: context.entry_star_targets,
+                open_star_barrels: context.open_star_barrels,
                 triggering_is_type_only: entry.is_type_only,
                 synthetic_stubs: context.synthetic_stubs,
                 reference_paths: context.reference_paths,
@@ -1068,15 +1139,30 @@ impl ModuleGraph {
             })
         } else {
             propagate_named_re_export(NamedReExportPropagation {
+                arena: &edges.arena,
                 modules,
                 effective_exports: context.effective_exports,
                 barrel_id: entry.barrel,
                 barrel_idx,
                 source_id: entry.source,
                 source_idx,
-                imported_name: &entry.imported_name,
-                exported_name: &entry.exported_name,
+                imported_name: edges.arena.get(entry.imported_name),
+                exported_name: edges.arena.get(entry.exported_name),
                 is_type_only: entry.is_type_only,
+                forwarded_import: context
+                    .binding_usage
+                    .forwarded_import(
+                        entry.barrel,
+                        entry.source,
+                        edges.arena.get(entry.imported_name),
+                    )
+                    .map(|(import_span, kind)| ForwardedImport {
+                        import_span,
+                        kind,
+                        path: context
+                            .reference_paths
+                            .direct(entry.source, ModuleLoadMechanism::EsModule),
+                    }),
                 existing_refs: context.existing_refs,
                 declaration_routes: context.declaration_routes,
                 scratch: context.scratch,
@@ -1091,7 +1177,7 @@ impl ModuleGraph {
             modules,
             edges,
             re_export_info,
-            entry_star_targets,
+            open_star_barrels,
             edges_by_target,
             module_by_id,
             effective_exports,
@@ -1108,7 +1194,7 @@ impl ModuleGraph {
             let mut changed = false;
             for entry in re_export_info {
                 let mut context = ReExportContext {
-                    entry_star_targets,
+                    open_star_barrels,
                     edges_by_target,
                     binding_usage: &binding_usage,
                     effective_exports,
@@ -1122,6 +1208,8 @@ impl ModuleGraph {
                     named_star_refs: &mut NamedStarRefCache::default(),
                 };
                 changed |= Self::propagate_re_export_entry(modules, edges, entry, &mut context);
+                // The full scan visits every entry again after a change.
+                scratch.drain_credited_forwarders().for_each(drop);
             }
             if !changed {
                 break;
@@ -1131,13 +1219,11 @@ impl ModuleGraph {
 }
 
 /// Find SCCs of size >= 2 in the re-export subgraph and self-re-export
-/// edges, emit one `tracing::warn!` per cycle, AND return structured cycle
-/// data for the user-visible `re-export-cycle` finding type.
+/// edges, and return structured cycle data.
 ///
-/// The `tracing::warn!` emissions remain unchanged from #442 (RUST_LOG=warn
-/// operators still see them). The returned `Vec<GraphReExportCycle>` is the
-/// structured surface that the analysis backend consumes and wraps in typed
-/// `ReExportCycleFinding`s for end-user output. See issue #515.
+/// The analysis backend wraps the cycles in typed `ReExportCycleFinding`s for
+/// the `re-export-cycle` finding type (issue #515).
+/// [`ModuleGraph::log_re_export_cycles`] logs them.
 fn find_re_export_cycles(
     modules: &[super::types::ModuleNode],
     re_export_info: &[ReExportTuple],
@@ -1158,7 +1244,30 @@ fn find_re_export_cycles(
         cycles.push(build_multi_node_cycle(scc, &nodes, modules));
     }
 
+    for cycle in &mut cycles {
+        cycle.anchor_span_start = cycle_anchor_span_start(&cycle.file_ids, modules);
+    }
+
     cycles
+}
+
+/// The byte offset of the first `export ... from` statement in the first
+/// member that re-exports from a member of the cycle. A namespace re-export
+/// (`export * as ns`) is not part of the cycle, and a re-export without a
+/// source span cannot anchor a line.
+fn cycle_anchor_span_start(
+    file_ids: &[FileId],
+    modules: &[super::types::ModuleNode],
+) -> Option<u32> {
+    let anchor = modules.get(file_ids.first()?.0 as usize)?;
+    anchor
+        .re_exports
+        .iter()
+        .filter(|re| file_ids.contains(&re.source_file))
+        .filter(|re| !is_namespace_re_export(re))
+        .filter(|re| re.span.end > re.span.start)
+        .map(|re| re.span.start)
+        .min()
 }
 
 /// Assign a dense node index to every distinct barrel / source file id.
@@ -1179,8 +1288,11 @@ fn build_re_export_node_index(
     (node_index, nodes)
 }
 
-/// Build the adjacency list for the re-export subgraph, emitting a self-loop
+/// Build the adjacency list for the re-export subgraph, and add a self-loop
 /// `GraphReExportCycle` for any barrel that re-exports from itself.
+///
+/// `export * as ns` edges stay out of the subgraph. They expose one namespace
+/// object and forward no names, so chain propagation cannot loop through them.
 fn build_re_export_adjacency(
     re_export_info: &[ReExportTuple],
     node_index: &FxHashMap<FileId, usize>,
@@ -1191,6 +1303,9 @@ fn build_re_export_adjacency(
     let mut seen_edge: FxHashSet<(usize, usize)> = FxHashSet::default();
     let mut seen_self_loop: FxHashSet<FileId> = FxHashSet::default();
     for entry in re_export_info {
+        if entry.is_namespace() {
+            continue;
+        }
         let from = node_index[&entry.barrel];
         let to = node_index[&entry.source];
         if from == to {
@@ -1206,27 +1321,21 @@ fn build_re_export_adjacency(
     adj
 }
 
-/// Emit the `tracing::warn!` and structured cycle for a self-re-export edge.
+/// The structured cycle for a self-re-export edge.
 fn build_self_loop_cycle(
     barrel: FileId,
     modules: &[super::types::ModuleNode],
 ) -> GraphReExportCycle {
-    let (path_buf, path_display) = module_path_and_display(barrel, modules);
-    tracing::warn!(
-        file = path_display.as_str(),
-        "Re-export self-loop detected: this file re-exports from \
-         itself. Chain propagation is structurally a no-op for \
-         these edges. Inspect the barrel for an accidental \
-         `export * from './<this-file>'` after a rename or move."
-    );
+    let (path_buf, _) = module_path_and_display(barrel, modules);
     GraphReExportCycle {
         files: vec![path_buf],
         file_ids: vec![barrel],
         is_self_loop: true,
+        anchor_span_start: None,
     }
 }
 
-/// Emit the `tracing::warn!` and structured cycle for a multi-node SCC.
+/// The structured cycle for a multi-node SCC.
 fn build_multi_node_cycle(
     scc: &[usize],
     nodes: &[FileId],
@@ -1241,19 +1350,6 @@ fn build_multi_node_cycle(
         })
         .collect();
     triples.sort_by(|a, b| a.1.cmp(&b.1));
-    let members = triples
-        .iter()
-        .map(|(_, d, _)| d.as_str())
-        .collect::<Vec<_>>()
-        .join(" <-> ");
-    tracing::warn!(
-        target: fallow_types::ANALYSIS_DIAGNOSTIC_LOG_TARGET,
-        cycle_size = scc.len(),
-        members = members.as_str(),
-        "Re-export cycle detected: chain propagation may be incomplete \
-         for symbols on this barrel loop. Break the cycle to restore \
-         full reachability analysis."
-    );
     let (files, file_ids) = triples.into_iter().fold(
         (Vec::new(), Vec::new()),
         |(mut paths, mut ids), (p, _, id)| {
@@ -1266,6 +1362,7 @@ fn build_multi_node_cycle(
         files,
         file_ids,
         is_self_loop: false,
+        anchor_span_start: None,
     }
 }
 

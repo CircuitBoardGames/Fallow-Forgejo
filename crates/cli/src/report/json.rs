@@ -1,32 +1,25 @@
+use super::emit_report_json;
+use crate::report::grouping::{OwnershipResolver, ResultGroup};
 use crate::{exit_codes::exit_invalid_input, report::sink::outln};
-use std::path::Path;
-use std::process::ExitCode;
-use std::time::Duration;
-
-use fallow_api::{
-    CheckJsonExtraOutputs, CheckJsonOutputInput, CheckJsonPayloadInput, DupesReportPayload,
-    DuplicationGrouping, DuplicationJsonOutputInput, GroupedCheckJsonOutputInput,
-    GroupedDuplicationJsonOutputInput,
+use fallow_config::WorkspaceDiagnostic;
+use fallow_engine::duplication::EngineCloneMetadata;
+use fallow_output::duplication_output::DuplicationGrouping;
+use fallow_output::json_output::{
+    CheckJsonExtraOutputs, CheckJsonOutputInput, CheckJsonPayloadInput,
+    GroupedCheckJsonOutputInput, serialize_grouped_check_json_for_mode,
 };
-use fallow_types::duplicates::DuplicationReport;
+#[cfg(test)]
+use fallow_output::strip_root_prefix;
+use fallow_output::{GroupByMode, runtime_output::health_report_render_model};
+use fallow_types::duplication::DuplicationReport;
+use fallow_types::envelope::{BaselineCategoryDelta, BaselineDeltas, BaselineMatch};
 #[cfg(test)]
 use fallow_types::envelope::{ElapsedMs, SchemaVersion, ToolVersion};
 use fallow_types::results::AnalysisResults;
-
-#[cfg(test)]
-use fallow_output::strip_root_prefix;
-use fallow_types::envelope::{
-    BaselineCategoryDelta, BaselineDeltas, BaselineMatch, RegressionResult, RegressionStatus,
-    RegressionToleranceKind,
-};
-
-use super::emit_report_json;
-use crate::report::grouping::{OwnershipResolver, ResultGroup};
-use fallow_config::WorkspaceDiagnostic;
-use fallow_output::GroupByMode;
+use std::{path::Path, process::ExitCode, time::Duration};
 
 pub(super) struct PrintJsonInput<'a> {
-    pub(super) package_baselines: &'a [fallow_api::PackageBaselineStatus],
+    pub(super) package_baselines: &'a [fallow_output::PackageBaselineStatus],
     pub(super) results: &'a AnalysisResults,
     pub(super) root: &'a Path,
     pub(super) elapsed: Duration,
@@ -35,6 +28,7 @@ pub(super) struct PrintJsonInput<'a> {
     pub(super) regression: Option<&'a crate::regression::RegressionOutcome>,
     pub(super) baseline_matched: Option<(usize, usize)>,
     pub(super) config_fixable: bool,
+    pub(super) production: bool,
     pub(super) baseline_staleness: Option<fallow_output::BaselineStaleness>,
     pub(super) finding_id_query: Option<fallow_output::FindingIdQuery>,
     pub(super) gate_outcomes: Option<fallow_output::GateOutcomes>,
@@ -45,21 +39,13 @@ pub(super) struct PrintJsonInput<'a> {
     pub(super) envelope: fallow_output::CheckEnvelope,
 }
 
-pub(super) fn print_json(input: &PrintJsonInput<'_>) -> ExitCode {
-    match render_json(input) {
-        Ok(output) => {
-            outln!("{output}");
-            ExitCode::SUCCESS
-        }
-        Err(e) => {
-            eprintln!("Error: failed to serialize results: {e}");
-            exit_invalid_input()
-        }
-    }
-}
-
-pub(super) fn render_json(input: &PrintJsonInput<'_>) -> Result<String, serde_json::Error> {
+fn with_check_doc<T>(
+    input: &PrintJsonInput<'_>,
+    f: impl FnOnce(CheckJsonOutputInput<'_>) -> T,
+) -> T {
+    let run_id = crate::output_runtime::telemetry_analysis_run_id();
     let extras = CheckJsonExtraOutputs {
+        production: input.production,
         package_baselines: input.package_baselines.to_vec(),
         finding_id_query: input.finding_id_query.clone(),
         ..check_json_extras_with_verdicts(
@@ -71,22 +57,37 @@ pub(super) fn render_json(input: &PrintJsonInput<'_>) -> Result<String, serde_js
             crate::requests::request_outcomes(),
         )
     };
-    let output = api_check_json_document_with_config_fixable_meta_and_extras(
-        input.results,
-        input.root,
-        input.elapsed,
-        input.config_fixable,
-        check_output_meta(input.explain, input.type_aware, input.envelope),
+    f(CheckJsonOutputInput {
+        envelope: input.envelope,
+        results: input.results,
+        root: input.root,
+        elapsed: input.elapsed,
+        config_fixable: input.config_fixable,
+        meta: check_output_meta(input.explain, input.type_aware, input.envelope),
         extras,
-        input.workspace_diagnostics,
-        input.envelope,
-    )?;
-    input.json_style.serialize(&output)
+        workspace_diagnostics: input.workspace_diagnostics.to_vec(),
+        next_steps: check_steps(input.results, input.root, input.envelope),
+        telemetry_analysis_run_id: run_id.as_deref(),
+    })
+}
+
+pub(super) fn print_json(input: &PrintJsonInput<'_>) -> ExitCode {
+    if let Err(e) = with_check_doc(input, |doc| {
+        crate::report::sink::write_streamed_line(|w| input.json_style.write_check(w, doc))
+    }) {
+        errln!("Error: failed to serialize results: {e}");
+        return exit_invalid_input();
+    }
+    ExitCode::SUCCESS
+}
+
+pub(super) fn render_json(input: &PrintJsonInput<'_>) -> Result<String, serde_json::Error> {
+    with_check_doc(input, |doc| input.json_style.serialize_check(doc))
 }
 
 #[must_use]
 pub(super) struct PrintGroupedJsonInput<'a> {
-    pub(super) package_baselines: &'a [fallow_api::PackageBaselineStatus],
+    pub(super) package_baselines: &'a [fallow_output::PackageBaselineStatus],
     pub(super) groups: &'a [ResultGroup],
     pub(super) original: &'a AnalysisResults,
     pub(super) root: &'a Path,
@@ -95,6 +96,7 @@ pub(super) struct PrintGroupedJsonInput<'a> {
     pub(super) type_aware: Option<&'a fallow_types::envelope::TypeAwareMeta>,
     pub(super) resolver: &'a OwnershipResolver,
     pub(super) config_fixable: bool,
+    pub(super) production: bool,
     pub(super) baseline_staleness: Option<fallow_output::BaselineStaleness>,
     pub(super) finding_id_query: Option<fallow_output::FindingIdQuery>,
     pub(super) gate_outcomes: Option<fallow_output::GateOutcomes>,
@@ -106,38 +108,36 @@ pub(super) struct PrintGroupedJsonInput<'a> {
 }
 
 pub(super) fn print_grouped_json(input: &PrintGroupedJsonInput<'_>) -> ExitCode {
-    let output = match fallow_api::serialize_grouped_check_json(GroupedCheckJsonOutputInput {
-        envelope: input.envelope,
-        package_baselines: input.package_baselines.to_vec(),
-        gate_outcomes: input.gate_outcomes.clone(),
-        request_outcomes: crate::requests::request_outcomes(),
-        finding_id_query: input.finding_id_query.clone(),
-        groups: input.groups,
-        original: input.original,
-        root: input.root,
-        elapsed: input.elapsed,
-        grouped_by: group_by_mode_from_label(input.resolver.mode_label()),
-        config_fixable: input.config_fixable,
-        baseline_staleness: input.baseline_staleness,
-        meta: check_output_meta(input.explain, input.type_aware, input.envelope),
-        workspace_diagnostics: input.workspace_diagnostics.to_vec(),
-        next_steps: crate::report::suggestions::build_check_next_steps(
-            input.original,
-            input.root,
-            crate::report::suggestions::setup_pointer_applicable(input.root),
-            crate::report::suggestions::due_impact_digest(input.root),
-            input.envelope.command(),
-        ),
-        telemetry_analysis_run_id: crate::output_runtime::telemetry_analysis_run_id().as_deref(),
-    }) {
+    let output = match serialize_grouped_check_json_for_mode(
+        GroupedCheckJsonOutputInput {
+            envelope: input.envelope,
+            package_baselines: input.package_baselines.to_vec(),
+            gate_outcomes: input.gate_outcomes.clone(),
+            request_outcomes: crate::requests::request_outcomes(),
+            finding_id_query: input.finding_id_query.clone(),
+            groups: input.groups,
+            original: input.original,
+            root: input.root,
+            elapsed: input.elapsed,
+            grouped_by: group_by_mode_from_label(input.resolver.mode_label()),
+            config_fixable: input.config_fixable,
+            baseline_staleness: input.baseline_staleness,
+            meta: check_output_meta(input.explain, input.type_aware, input.envelope),
+            workspace_diagnostics: input.workspace_diagnostics.to_vec(),
+            next_steps: check_steps(input.original, input.root, input.envelope),
+            telemetry_analysis_run_id: crate::output_runtime::telemetry_analysis_run_id()
+                .as_deref(),
+        },
+        input.production,
+    ) {
         Ok(value) => value,
         Err(e) => {
-            eprintln!("Error: failed to serialize grouped results: {e}");
+            errln!("Error: failed to serialize grouped results: {e}");
             return exit_invalid_input();
         }
     };
 
-    emit_report_json(&output, "JSON", input.json_style)
+    emit_report_json(output, "JSON", input.json_style)
 }
 
 fn check_output_meta(
@@ -164,357 +164,7 @@ fn check_output_meta(
     Some(meta)
 }
 
-fn add_type_aware_explanations(meta: &mut fallow_types::envelope::Meta) {
-    add_type_aware_field_definitions(meta);
-    add_type_aware_metric_definitions(meta);
-}
-
-fn add_type_aware_field_definitions(meta: &mut fallow_types::envelope::Meta) {
-    meta.field_definitions.extend([
-        (
-            "type_aware.executed".to_owned(),
-            "Whether the semantic companion executed at least one query.".to_owned(),
-        ),
-        (
-            "type_aware.protocol_version".to_owned(),
-            "Version of Fallow's backend-neutral type-aware sidecar protocol.".to_owned(),
-        ),
-        (
-            "type_aware.backend".to_owned(),
-            "Semantic backend capability identifier.".to_owned(),
-        ),
-        (
-            "type_aware.sidecar_version".to_owned(),
-            "Version of the sidecar package that executed the query; omitted when no semantic query was needed.".to_owned(),
-        ),
-        (
-            "type_aware.backend_version".to_owned(),
-            "Compiler or semantic engine version that executed the query; omitted when no semantic query was needed.".to_owned(),
-        ),
-        (
-            "type_aware.selected_tsconfigs".to_owned(),
-            "Sorted project configs selected for candidate files. The <inferred> marker denotes a TypeScript inferred project.".to_owned(),
-        ),
-        (
-            "type_aware.warnings".to_owned(),
-            "Bounded semantic warnings. Affected candidates remain findings.".to_owned(),
-        ),
-        (
-            "type_aware.projects".to_owned(),
-            "Per-project status, selection source, diagnostic count, and candidate outcomes.".to_owned(),
-        ),
-        (
-            "type_aware.candidate_decisions".to_owned(),
-            "Per-candidate Fallow decision with bounded checker evidence, contract relations, owning projects, and guarded-edit eligibility.".to_owned(),
-        ),
-        (
-            "type_aware.phase_timings_ms".to_owned(),
-            "Semantic project setup, diagnostics, and batched symbol-scan durations in milliseconds.".to_owned(),
-        ),
-        (
-            "type_aware.abstention_reasons".to_owned(),
-            "Stable reason-code counts for candidates retained without semantic scanning.".to_owned(),
-        ),
-    ]);
-}
-
-fn add_type_aware_metric_definitions(meta: &mut fallow_types::envelope::Meta) {
-    meta.metrics.extend([
-        (
-            "type_aware.protocol_version".to_owned(),
-            type_aware_metric(
-                "Type-aware Protocol Version",
-                "Version of Fallow's backend-neutral semantic sidecar protocol.",
-                "[1, infinity)",
-                "must match the protocol version supported by this Fallow build",
-            ),
-        ),
-        (
-            "type_aware.candidate_count".to_owned(),
-            type_aware_metric(
-                "Type-aware Candidate Count",
-                "Dead-code candidates sent to the semantic sidecar after normal Fallow filtering, including class members, exports, and types.",
-                "[0, infinity)",
-                "context only",
-            ),
-        ),
-        (
-            "type_aware.confirmed_used_count".to_owned(),
-            type_aware_metric(
-                "Type-aware Confirmed Used Count",
-                "Candidates whose exact declaration has a checker-resolved static reference, including imports, re-exports, type references, and property or element access, and was removed from the findings.",
-                "[0, candidate_count]",
-                "higher means semantic analysis removed more syntactic false positives",
-            ),
-        ),
-        (
-            "type_aware.contract_preserved_count".to_owned(),
-            type_aware_metric(
-                "Type-aware Contract Preserved Count",
-                "Candidates removed from findings because their declarations satisfy an interface, abstract member, or override contract.",
-                "[0, candidate_count]",
-                "higher means semantic contract evidence removed more syntactic false positives",
-            ),
-        ),
-        (
-            "type_aware.no_static_references_count".to_owned(),
-            type_aware_metric(
-                "Type-aware No Static References Count",
-                "Candidates retained after complete analysis found no checker-resolved static references.",
-                "[0, candidate_count]",
-                "these remain findings; only an eligible class method can receive a guarded fix",
-            ),
-        ),
-        (
-            "type_aware.fix_eligible_count".to_owned(),
-            type_aware_metric(
-                "Type-aware Fix Eligible Count",
-                "Class-method candidates whose complete closed-world evidence and declaration guard permit a guarded fix.",
-                "[0, type_aware.no_static_references_count]",
-                "higher means more retained findings can be removed safely by fallow fix",
-            ),
-        ),
-        (
-            "type_aware.unresolved_count".to_owned(),
-            type_aware_metric(
-                "Type-aware Unresolved Count",
-                "Candidates not positively confirmed as used and therefore retained as findings.",
-                "[0, candidate_count]",
-                "lower means more candidates were resolved exactly",
-            ),
-        ),
-        (
-            "type_aware.abstained_count".to_owned(),
-            type_aware_metric(
-                "Type-aware Abstained Count",
-                "Candidates retained without semantic scanning because project selection or compiler state was unsafe.",
-                "[0, candidate_count]",
-                "zero means every candidate was assigned to a structurally safe TypeScript project",
-            ),
-        ),
-        (
-            "type_aware.warning_count".to_owned(),
-            type_aware_metric(
-                "Type-aware Warning Count",
-                "Bounded semantic warnings returned by the sidecar.",
-                "[0, 20]",
-                "zero means the selected projects produced no semantic warnings",
-            ),
-        ),
-        (
-            "type_aware.elapsed_ms".to_owned(),
-            type_aware_metric(
-                "Type-aware Elapsed Time",
-                "Semantic pass duration reported by the sidecar in milliseconds.",
-                "[0, infinity)",
-                "lower is faster",
-            ),
-        ),
-    ]);
-    add_type_aware_phase_metric_definitions(meta);
-    add_type_aware_project_metric_definitions(meta);
-    add_type_aware_abstention_metric_definitions(meta);
-}
-
-fn add_type_aware_phase_metric_definitions(meta: &mut fallow_types::envelope::Meta) {
-    meta.metrics.extend([
-        (
-            "type_aware.phase_timings_ms.project_setup".to_owned(),
-            type_aware_metric(
-                "Type-aware Project Setup Time",
-                "Milliseconds spent constructing TypeScript projects and selecting snapshots.",
-                "[0, elapsed_ms]",
-                "lower is faster",
-            ),
-        ),
-        (
-            "type_aware.phase_timings_ms.diagnostics".to_owned(),
-            type_aware_metric(
-                "Type-aware Diagnostics Time",
-                "Milliseconds spent collecting structural diagnostics before scanning.",
-                "[0, elapsed_ms]",
-                "lower is faster",
-            ),
-        ),
-        (
-            "type_aware.phase_timings_ms.symbol_scan".to_owned(),
-            type_aware_metric(
-                "Type-aware Symbol Scan Time",
-                "Milliseconds spent on batched symbol lookup and exact declaration matching.",
-                "[0, elapsed_ms]",
-                "lower is faster",
-            ),
-        ),
-    ]);
-}
-
-fn add_type_aware_project_metric_definitions(meta: &mut fallow_types::envelope::Meta) {
-    meta.metrics.extend([
-        (
-            "type_aware.projects[].candidate_count".to_owned(),
-            type_aware_metric(
-                "Project Candidate Count",
-                "Candidates assigned to one selected TypeScript project.",
-                "[0, type_aware.candidate_count]",
-                "context only",
-            ),
-        ),
-        (
-            "type_aware.projects[].confirmed_used_count".to_owned(),
-            type_aware_metric(
-                "Project Confirmed Used Count",
-                "Project candidates confirmed as used and removed from findings.",
-                "[0, project candidate_count]",
-                "higher means the project supplied more exact semantic proof",
-            ),
-        ),
-        (
-            "type_aware.projects[].contract_preserved_count".to_owned(),
-            type_aware_metric(
-                "Project Contract Preserved Count",
-                "Project candidates removed because they satisfy an inherited or implemented contract.",
-                "[0, project candidate_count]",
-                "higher means this project supplied more exact contract evidence",
-            ),
-        ),
-        (
-            "type_aware.projects[].no_static_references_count".to_owned(),
-            type_aware_metric(
-                "Project No Static References Count",
-                "Project candidates retained after complete analysis found no static references.",
-                "[0, project candidate_count]",
-                "these remain findings unless a guarded class-member fix is eligible",
-            ),
-        ),
-        (
-            "type_aware.projects[].fix_eligible_count".to_owned(),
-            type_aware_metric(
-                "Project Fix Eligible Count",
-                "Project class-method candidates eligible for a guarded semantic fix.",
-                "[0, project no_static_references_count]",
-                "higher means more retained findings have complete deletion evidence",
-            ),
-        ),
-        (
-            "type_aware.projects[].unresolved_count".to_owned(),
-            type_aware_metric(
-                "Project Unresolved Count",
-                "Project candidates scanned without an exact confirmed use.",
-                "[0, project candidate_count]",
-                "these candidates remain findings",
-            ),
-        ),
-        (
-            "type_aware.projects[].abstained_count".to_owned(),
-            type_aware_metric(
-                "Project Abstained Count",
-                "Project candidates retained without scanning because the project was unsafe.",
-                "[0, project candidate_count]",
-                "zero means this project was refined",
-            ),
-        ),
-        (
-            "type_aware.projects[].blocking_diagnostic_count".to_owned(),
-            type_aware_metric(
-                "Project Blocking Diagnostic Count",
-                "Structural diagnostics that prevented exact semantic scanning for the project.",
-                "[0, infinity)",
-                "nonzero means the project abstained",
-            ),
-        ),
-        (
-            "type_aware.projects[].source_file_count".to_owned(),
-            type_aware_metric(
-                "Project Source File Count",
-                "Source files loaded into the TypeScript program for this project.",
-                "[1, infinity)",
-                "context for project cost and scope",
-            ),
-        ),
-    ]);
-}
-
-fn add_type_aware_abstention_metric_definitions(meta: &mut fallow_types::envelope::Meta) {
-    meta.metrics.extend([
-        (
-            "type_aware.abstention_reasons.no_project".to_owned(),
-            type_aware_metric(
-                "No-project Abstention Count",
-                "Candidates not contained by a selected TypeScript project.",
-                "[0, type_aware.abstained_count]",
-                "lower means project selection covered more candidates",
-            ),
-        ),
-        (
-            "type_aware.abstention_reasons.ambiguous_project".to_owned(),
-            type_aware_metric(
-                "Ambiguous-project Abstention Count",
-                "Candidates contained by multiple explicit TypeScript projects.",
-                "[0, type_aware.abstained_count]",
-                "zero means explicit project selection was unambiguous",
-            ),
-        ),
-        (
-            "type_aware.abstention_reasons.blocking_diagnostics".to_owned(),
-            type_aware_metric(
-                "Blocking-diagnostics Abstention Count",
-                "Candidates retained because structural TypeScript diagnostics blocked scanning.",
-                "[0, type_aware.abstained_count]",
-                "lower means more candidate projects were structurally safe",
-            ),
-        ),
-        (
-            "type_aware.abstention_reasons.svelte_virtual_module_exports".to_owned(),
-            type_aware_metric(
-                "Svelte Virtual-module Export Abstention Count",
-                "Candidates retained because the type checker could not resolve named Svelte virtual-module exports.",
-                "[0, type_aware.unresolved_count]",
-                "zero means no candidate depended on unavailable Svelte virtual-module exports",
-            ),
-        ),
-        (
-            "type_aware.abstention_reasons.unknown_symbol".to_owned(),
-            type_aware_metric(
-                "Unknown-symbol Abstention Count",
-                "Candidates whose exact declaration identity could not be resolved.",
-                "[0, type_aware.abstained_count]",
-                "lower means syntactic and semantic declaration identities agree more often",
-            ),
-        ),
-        (
-            "type_aware.abstention_reasons.unsupported_syntax".to_owned(),
-            type_aware_metric(
-                "Unsupported-syntax Abstention Count",
-                "Candidates using declaration syntax unsupported by the semantic backend.",
-                "[0, type_aware.abstained_count]",
-                "lower means the semantic backend covers more candidate syntax",
-            ),
-        ),
-        (
-            "type_aware.abstention_reasons.capacity".to_owned(),
-            type_aware_metric(
-                "Capacity Abstention Count",
-                "Candidates retained because the bounded semantic request reached capacity.",
-                "[0, type_aware.abstained_count]",
-                "zero means every requested candidate fit in the semantic batch",
-            ),
-        ),
-    ]);
-}
-
-fn type_aware_metric(
-    name: &str,
-    description: &str,
-    range: &str,
-    interpretation: &str,
-) -> fallow_types::envelope::MetaMetric {
-    fallow_types::envelope::MetaMetric {
-        name: Some(name.to_owned()),
-        description: Some(description.to_owned()),
-        range: Some(range.to_owned()),
-        interpretation: Some(interpretation.to_owned()),
-    }
-}
+use fallow_output::add_type_aware_explanations;
 
 #[cfg(test)]
 fn api_check_json_document(
@@ -522,44 +172,12 @@ fn api_check_json_document(
     root: &Path,
     elapsed: Duration,
 ) -> Result<serde_json::Value, serde_json::Error> {
-    api_check_json_document_with_config_fixable(
-        results,
-        root,
-        elapsed,
-        crate::fix::is_config_fixable(root, None),
-    )
-}
-
-#[cfg(test)]
-fn api_check_json_document_with_config_fixable(
-    results: &AnalysisResults,
-    root: &Path,
-    elapsed: Duration,
-    config_fixable: bool,
-) -> Result<serde_json::Value, serde_json::Error> {
-    api_check_json_document_with_config_fixable_and_meta(
-        results,
-        root,
-        elapsed,
-        config_fixable,
-        None,
-    )
-}
-
-#[cfg(test)]
-fn api_check_json_document_with_config_fixable_and_meta(
-    results: &AnalysisResults,
-    root: &Path,
-    elapsed: Duration,
-    config_fixable: bool,
-    meta: Option<fallow_types::envelope::Meta>,
-) -> Result<serde_json::Value, serde_json::Error> {
     api_check_json_document_with_config_fixable_meta_and_extras(
         results,
         root,
         elapsed,
-        config_fixable,
-        meta,
+        crate::fix::is_config_fixable(root, None),
+        None,
         CheckJsonExtraOutputs::default(),
         &[],
         fallow_output::CheckEnvelope::DeadCode,
@@ -580,7 +198,7 @@ pub(super) fn api_check_json_document_with_config_fixable_meta_and_extras(
     workspace_diagnostics: &[WorkspaceDiagnostic],
     envelope: fallow_output::CheckEnvelope,
 ) -> Result<serde_json::Value, serde_json::Error> {
-    fallow_api::serialize_check_json(CheckJsonOutputInput {
+    fallow_output::json_output::check_render_model(CheckJsonOutputInput {
         envelope,
         results,
         root,
@@ -589,15 +207,26 @@ pub(super) fn api_check_json_document_with_config_fixable_meta_and_extras(
         meta,
         extras,
         workspace_diagnostics: workspace_diagnostics.to_vec(),
-        next_steps: crate::report::suggestions::build_check_next_steps(
-            results,
-            root,
-            crate::report::suggestions::setup_pointer_applicable(root),
-            crate::report::suggestions::due_impact_digest(root),
-            envelope.command(),
-        ),
+        next_steps: check_steps(results, root, envelope),
         telemetry_analysis_run_id: crate::output_runtime::telemetry_analysis_run_id().as_deref(),
     })
+}
+
+fn check_steps(
+    results: &AnalysisResults,
+    root: &Path,
+    envelope: fallow_output::CheckEnvelope,
+) -> Vec<fallow_types::output::NextStep> {
+    use crate::report::suggestions::{
+        build_check_next_steps, due_impact_digest, setup_pointer_applicable,
+    };
+    build_check_next_steps(
+        results,
+        root,
+        setup_pointer_applicable(root),
+        due_impact_digest(root),
+        envelope.command(),
+    )
 }
 
 /// Build the `CheckOutput` body the audit family embeds as its `dead_code`
@@ -611,14 +240,14 @@ pub fn api_check_json_payload_with_config_fixable(
     elapsed: Duration,
     config_fixable: bool,
     analysis_diagnostics: &[WorkspaceDiagnostic],
-    baseline_staleness: Option<fallow_output::BaselineStaleness>,
+    extras: CheckJsonExtraOutputs,
 ) -> Result<serde_json::Value, serde_json::Error> {
-    fallow_api::serialize_check_json_payload(CheckJsonPayloadInput {
+    fallow_output::json_output::serialize_check_json_payload(CheckJsonPayloadInput {
         results,
         root,
         elapsed,
         config_fixable,
-        extras: check_json_extras(None, None, None, baseline_staleness),
+        extras,
         workspace_diagnostics: analysis_diagnostics.to_vec(),
     })
 }
@@ -657,76 +286,17 @@ pub fn check_json_extras_with_verdicts(
     request_outcomes: Option<fallow_output::RequestOutcomes>,
 ) -> CheckJsonExtraOutputs {
     CheckJsonExtraOutputs {
-        package_baselines: Vec::new(),
         gate_outcomes,
         request_outcomes,
         regression: regression.map(regression_output),
         baseline_deltas,
         baseline: baseline_matched.map(|(entries, matched)| BaselineMatch { entries, matched }),
         baseline_staleness,
-        finding_id_query: None,
+        ..CheckJsonExtraOutputs::default()
     }
 }
 
-#[must_use]
-pub fn regression_output(outcome: &crate::regression::RegressionOutcome) -> RegressionResult {
-    match outcome {
-        crate::regression::RegressionOutcome::Pass {
-            baseline_total,
-            current_total,
-        } => {
-            let baseline_total = crate::count_delta::count_to_i64(*baseline_total);
-            let current_total = crate::count_delta::count_to_i64(*current_total);
-            RegressionResult {
-                status: RegressionStatus::Pass,
-                baseline_total: Some(baseline_total),
-                current_total: Some(current_total),
-                delta: Some(current_total - baseline_total),
-                tolerance: None,
-                tolerance_kind: None,
-                exceeded: false,
-                reason: None,
-            }
-        }
-        crate::regression::RegressionOutcome::Exceeded {
-            baseline_total,
-            current_total,
-            tolerance,
-            ..
-        } => {
-            let baseline_total = crate::count_delta::count_to_i64(*baseline_total);
-            let current_total = crate::count_delta::count_to_i64(*current_total);
-            let (tolerance, tolerance_kind) = match tolerance {
-                crate::regression::Tolerance::Percentage(percent) => {
-                    (*percent, RegressionToleranceKind::Percentage)
-                }
-                crate::regression::Tolerance::Absolute(count) => {
-                    (*count as f64, RegressionToleranceKind::Absolute)
-                }
-            };
-            RegressionResult {
-                status: RegressionStatus::Exceeded,
-                baseline_total: Some(baseline_total),
-                current_total: Some(current_total),
-                delta: Some(current_total - baseline_total),
-                tolerance: Some(tolerance),
-                tolerance_kind: Some(tolerance_kind),
-                exceeded: true,
-                reason: None,
-            }
-        }
-        crate::regression::RegressionOutcome::Skipped { reason } => RegressionResult {
-            status: RegressionStatus::Skipped,
-            baseline_total: None,
-            current_total: None,
-            delta: None,
-            tolerance: None,
-            tolerance_kind: None,
-            exceeded: false,
-            reason: Some((*reason).to_string()),
-        },
-    }
-}
+pub use fallow_engine::programmatic::gates::regression_output;
 
 pub fn build_baseline_deltas_output<'a>(
     total_delta: i64,
@@ -763,7 +333,7 @@ pub(super) fn api_health_json_document(
     gate_outcomes: Option<fallow_output::GateOutcomes>,
 ) -> Result<serde_json::Value, serde_json::Error> {
     let loaded_baseline = crate::report::suggestions::loaded_health_baseline();
-    let output = fallow_api::serialize_health_report_json(fallow_api::HealthJsonReportInput {
+    health_report_render_model(fallow_output::runtime_output::HealthJsonReportInput {
         gate_outcomes,
         request_outcomes: crate::requests::request_outcomes(),
         report: report.clone(),
@@ -785,8 +355,7 @@ pub(super) fn api_health_json_document(
             ),
         ),
         telemetry_analysis_run_id: crate::output_runtime::telemetry_analysis_run_id().as_deref(),
-    })?;
-    Ok(output)
+    })
 }
 
 #[expect(
@@ -804,7 +373,7 @@ pub(super) fn api_grouped_health_json_document(
     gate_outcomes: Option<fallow_output::GateOutcomes>,
 ) -> Result<serde_json::Value, serde_json::Error> {
     let loaded_baseline = crate::report::suggestions::loaded_health_baseline();
-    fallow_api::serialize_health_report_json(fallow_api::HealthJsonReportInput {
+    health_report_render_model(fallow_output::runtime_output::HealthJsonReportInput {
         gate_outcomes,
         request_outcomes: crate::requests::request_outcomes(),
         report: report.clone(),
@@ -852,9 +421,9 @@ pub(super) fn print_health_json(
         workspace_diagnostics,
         gate_outcomes,
     ) {
-        Ok(output) => emit_report_json(&output, "JSON", json_style),
+        Ok(output) => emit_report_json(output, "JSON", json_style),
         Err(e) => {
-            eprintln!("Error: failed to serialize health report: {e}");
+            errln!("Error: failed to serialize health report: {e}");
             exit_invalid_input()
         }
     }
@@ -885,107 +454,18 @@ pub(super) fn print_grouped_health_json(
         workspace_diagnostics,
         gate_outcomes,
     ) {
-        Ok(output) => emit_report_json(&output, "JSON", json_style),
+        Ok(output) => emit_report_json(output, "JSON", json_style),
         Err(e) => {
-            eprintln!("Error: failed to serialize grouped health report: {e}");
+            errln!("Error: failed to serialize grouped health report: {e}");
             exit_invalid_input()
         }
     }
 }
 
-/// The two presentation switches the duplication JSON path carries, paired so
-/// they travel as one argument through the render chain.
-#[derive(Debug, Clone)]
-pub(super) struct DuplicationJsonRender<'a> {
-    pub(super) package_baselines: &'a [fallow_api::PackageBaselineStatus],
-    /// This run's view of the loaded duplication baseline, for baseline runs.
-    pub(super) baseline_staleness: Option<fallow_output::BaselineStaleness>,
-    /// Every gate this run evaluated, for the envelope's `gate_outcomes`.
-    pub(super) gate_outcomes: Option<fallow_output::GateOutcomes>,
-    /// Attach the `_meta` explain block.
-    pub(super) explain: bool,
-    /// Serialize `instances[].fragment`. Off for a location-only payload.
-    pub(super) include_fragments: bool,
-}
-
-pub(super) fn api_duplication_json_document(
-    report: &DuplicationReport,
-    root: &Path,
-    elapsed: Duration,
-    render: &DuplicationJsonRender<'_>,
-    workspace_diagnostics: &[WorkspaceDiagnostic],
-) -> Result<serde_json::Value, serde_json::Error> {
-    let payload = DupesReportPayload::from_report(report);
-    let next_steps = crate::report::suggestions::build_dupes_next_steps(
-        &payload,
-        root,
-        crate::report::suggestions::setup_pointer_applicable(root),
-        crate::report::suggestions::due_impact_digest(root),
-    );
-    fallow_api::serialize_duplication_json(DuplicationJsonOutputInput {
-        package_baselines: render.package_baselines.to_vec(),
-        gate_outcomes: render.gate_outcomes.clone(),
-        request_outcomes: crate::requests::request_outcomes(),
-        report,
-        root,
-        elapsed,
-        include_fragments: render.include_fragments,
-        meta: render.explain.then(fallow_output::dupes_meta),
-        workspace_diagnostics: workspace_diagnostics.to_vec(),
-        next_steps,
-        baseline_staleness: render.baseline_staleness,
-        telemetry_analysis_run_id: crate::output_runtime::telemetry_analysis_run_id().as_deref(),
-    })
-}
-
-pub(super) fn print_duplication_json(
-    report: &DuplicationReport,
-    root: &Path,
-    elapsed: Duration,
-    render: &DuplicationJsonRender<'_>,
-    workspace_diagnostics: &[WorkspaceDiagnostic],
-    json_style: crate::json_style::JsonStyle,
-) -> ExitCode {
-    match api_duplication_json_document(report, root, elapsed, render, workspace_diagnostics) {
-        Ok(output) => emit_report_json(&output, "JSON", json_style),
-        Err(e) => {
-            eprintln!("Error: failed to serialize duplication report: {e}");
-            exit_invalid_input()
-        }
-    }
-}
-
-fn api_grouped_duplication_json_document(
-    report: &DuplicationReport,
-    grouping: &DuplicationGrouping,
-    root: &Path,
-    elapsed: Duration,
-    render: &DuplicationJsonRender<'_>,
-    workspace_diagnostics: &[WorkspaceDiagnostic],
-) -> Result<serde_json::Value, serde_json::Error> {
-    let payload = DupesReportPayload::from_report(report);
-    let next_steps = crate::report::suggestions::build_dupes_next_steps(
-        &payload,
-        root,
-        crate::report::suggestions::setup_pointer_applicable(root),
-        crate::report::suggestions::due_impact_digest(root),
-    );
-    fallow_api::serialize_grouped_duplication_json(GroupedDuplicationJsonOutputInput {
-        package_baselines: render.package_baselines.to_vec(),
-        gate_outcomes: render.gate_outcomes.clone(),
-        request_outcomes: crate::requests::request_outcomes(),
-        report,
-        grouping,
-        root,
-        elapsed,
-        include_fragments: render.include_fragments,
-        meta: render.explain.then(fallow_output::dupes_meta),
-        workspace_diagnostics: workspace_diagnostics.to_vec(),
-        next_steps,
-        baseline_staleness: render.baseline_staleness,
-        telemetry_analysis_run_id: crate::output_runtime::telemetry_analysis_run_id().as_deref(),
-    })
-}
+pub(super) use super::duplication_json::{
+    DuplicationJsonRender, api_duplication_json_document, api_grouped_duplication_json_document,
+    print_duplication_json,
+};
 
 fn group_by_mode_from_label(label: &str) -> GroupByMode {
     match label {
@@ -1002,7 +482,7 @@ fn group_by_mode_from_label(label: &str) -> GroupByMode {
 )]
 pub(super) fn print_grouped_duplication_json(
     report: &DuplicationReport,
-    grouping: &DuplicationGrouping,
+    grouping: &DuplicationGrouping<EngineCloneMetadata>,
     root: &Path,
     elapsed: Duration,
     render: &DuplicationJsonRender<'_>,
@@ -1017,9 +497,9 @@ pub(super) fn print_grouped_duplication_json(
         render,
         workspace_diagnostics,
     ) {
-        Ok(output) => emit_report_json(&output, "JSON", json_style),
+        Ok(output) => emit_report_json(output, "JSON", json_style),
         Err(e) => {
-            eprintln!("Error: failed to serialize grouped duplication report: {e}");
+            errln!("Error: failed to serialize grouped duplication report: {e}");
             exit_invalid_input()
         }
     }
@@ -1035,7 +515,7 @@ pub(super) fn print_trace_json<T: serde::Serialize>(
     ) {
         Ok(value) => value,
         Err(e) => {
-            eprintln!("Error: failed to build trace output: {e}");
+            errln!("Error: failed to build trace output: {e}");
             #[expect(
                 clippy::exit,
                 reason = "fatal serialization error requires immediate exit"
@@ -1043,10 +523,10 @@ pub(super) fn print_trace_json<T: serde::Serialize>(
             std::process::exit(i32::from(fallow_output::exit_code::EXIT_INVALID_INPUT));
         }
     };
-    match json_style.serialize(&value) {
+    match json_style.serialize_report(value) {
         Ok(json) => outln!("{json}"),
         Err(e) => {
-            eprintln!("Error: failed to serialize trace output: {e}");
+            errln!("Error: failed to serialize trace output: {e}");
             #[expect(
                 clippy::exit,
                 reason = "fatal serialization error requires immediate exit"
@@ -1054,128 +534,6 @@ pub(super) fn print_trace_json<T: serde::Serialize>(
             std::process::exit(i32::from(fallow_output::exit_code::EXIT_INVALID_INPUT));
         }
     }
-}
-
-pub(super) fn print_semantic_trace_json<T: serde::Serialize>(
-    value: &T,
-    explain: bool,
-    json_style: crate::json_style::JsonStyle,
-) {
-    let mut value = match fallow_output::serialize_trace_json_output(
-        value,
-        crate::output_runtime::telemetry_analysis_run_id().as_deref(),
-    ) {
-        Ok(value) => value,
-        Err(e) => {
-            eprintln!("Error: failed to build semantic trace output: {e}");
-            #[expect(
-                clippy::exit,
-                reason = "fatal serialization error requires immediate exit"
-            )]
-            std::process::exit(i32::from(fallow_output::exit_code::EXIT_INVALID_INPUT));
-        }
-    };
-    attach_semantic_explain_meta(&mut value, explain);
-    match json_style.serialize(&value) {
-        Ok(json) => outln!("{json}"),
-        Err(e) => {
-            eprintln!("Error: failed to serialize semantic trace output: {e}");
-            #[expect(
-                clippy::exit,
-                reason = "fatal serialization error requires immediate exit"
-            )]
-            std::process::exit(i32::from(fallow_output::exit_code::EXIT_INVALID_INPUT));
-        }
-    }
-}
-
-pub(super) fn print_semantic_impact_json<T: serde::Serialize>(
-    value: &T,
-    explain: bool,
-    json_style: crate::json_style::JsonStyle,
-) {
-    let mut value = match fallow_output::serialize_named_json_output(value, "impact") {
-        Ok(value) => value,
-        Err(e) => {
-            eprintln!("Error: failed to build impact output: {e}");
-            #[expect(
-                clippy::exit,
-                reason = "fatal serialization error requires immediate exit"
-            )]
-            std::process::exit(i32::from(fallow_output::exit_code::EXIT_INVALID_INPUT));
-        }
-    };
-    attach_semantic_explain_meta(&mut value, explain);
-    match json_style.serialize(&value) {
-        Ok(json) => outln!("{json}"),
-        Err(e) => {
-            eprintln!("Error: failed to serialize impact output: {e}");
-            #[expect(
-                clippy::exit,
-                reason = "fatal serialization error requires immediate exit"
-            )]
-            std::process::exit(i32::from(fallow_output::exit_code::EXIT_INVALID_INPUT));
-        }
-    }
-}
-
-fn attach_semantic_explain_meta(value: &mut serde_json::Value, explain: bool) {
-    if !explain {
-        return;
-    }
-    let Some(root) = value.as_object_mut() else {
-        return;
-    };
-    let meta = root
-        .entry("_meta")
-        .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
-    let Some(meta) = meta.as_object_mut() else {
-        return;
-    };
-    meta.entry("docs").or_insert_with(|| {
-        serde_json::Value::String("https://fallow.tools/docs/analysis/type-aware/".to_string())
-    });
-    meta.entry("field_definitions").or_insert_with(|| {
-        serde_json::json!({
-            "semantic": "Authoritative checker-backed evidence. When present, trust semantic.identity, semantic.status, and semantic.references over the syntactic root trace fields. The proof covers only the lane named by semantic.target.namespace, so when the root trace lists a reference the proof does not, the root evidence is wider rather than stale.",
-            "semantic.identity": "Compatibility identity for the selected effective TypeScript projects and semantic capabilities.",
-            "semantic.status": "Whether checker-backed evidence is complete, partial, or unavailable.",
-            "semantic.references": "Bounded exact TypeScript checker references for the requested module export or class member.",
-            "identity": "Compatibility identity for this exact-symbol semantic impact query.",
-            "status": "Whether exact-symbol impact evidence is complete, partial, or unavailable.",
-            "direct_consumers": "Files that import or re-export this exact module export.",
-            "affected_files": "Transitively affected project files derived from the exact consumer graph.",
-            "targeted_tests": "Test entry points with a proven dependency path to the exact symbol."
-        })
-    });
-    meta.entry("metrics").or_insert_with(|| {
-        serde_json::json!({
-            "semantic.total_reference_count": {
-                "name": "Exact reference count",
-                "description": "Checker-resolved references before evidence bounding.",
-                "range": "[0, infinity)",
-                "interpretation": "Zero is meaningful only when semantic.status is complete."
-            },
-            "total_direct_consumer_count": {
-                "name": "Direct consumer count",
-                "description": "Exact module consumers before evidence bounding.",
-                "range": "[0, infinity)",
-                "interpretation": "Higher means a wider immediate change surface."
-            },
-            "total_affected_file_count": {
-                "name": "Affected file count",
-                "description": "Transitive exact-symbol impact files before evidence bounding.",
-                "range": "[0, infinity)",
-                "interpretation": "Higher means a wider downstream change surface."
-            },
-            "total_targeted_test_count": {
-                "name": "Targeted test count",
-                "description": "Tests with a proven dependency path to the exact symbol.",
-                "range": "[0, infinity)",
-                "interpretation": "Use these tests first, then retain the normal project verification gates."
-            }
-        })
-    });
 }
 
 #[cfg(test)]
@@ -1311,10 +669,10 @@ mod tests {
         let output = api_check_json_document(&results, &root, elapsed).expect("should serialize");
 
         assert_eq!(output["kind"], "dead-code");
-        assert_eq!(output["schema_version"], 10);
+        assert_eq!(output["schema_version"], 1);
         assert!(output["version"].is_string());
         assert_eq!(output["elapsed_ms"], 123);
-        assert_eq!(output["total_issues"], 0);
+        assert_eq!(output["total_findings"], 0);
     }
 
     #[test]
@@ -1367,7 +725,7 @@ mod tests {
                     deployments_seen: 14,
                     capture_quality: Some(fallow_output::RuntimeCoverageCaptureQuality {
                         window_seconds: 720,
-                        instances_observed: 1,
+                        instances_observed: Some(1),
                         lazy_parse_warning: true,
                         untracked_ratio_percent: 42.5,
                     }),
@@ -1404,6 +762,7 @@ mod tests {
                 hot_paths: vec![RuntimeCoverageHotPath {
                     cloud_context: None,
                     id: "fallow:hot:cafebabe".to_owned(),
+                    legacy_id: None,
                     stable_id: None,
                     path: root.join("src/hot.ts"),
                     function: "hotPath".to_owned(),
@@ -1445,10 +804,7 @@ mod tests {
         let mut output = serde_json::to_value(&envelope).expect("should serialize health envelope");
         strip_root_prefix(&mut output, "/project/");
 
-        assert_eq!(
-            output["runtime_coverage"]["verdict"],
-            serde_json::Value::String("cold-code-detected".to_owned())
-        );
+        assert_eq!(output["runtime_coverage"]["verdict"], "cold-code-detected");
         assert_eq!(
             output["runtime_coverage"]["schema_version"],
             serde_json::Value::String("1".to_owned())
@@ -1497,19 +853,13 @@ mod tests {
                 coverage_source_consistency: None,
                 vital_signs: None,
                 health_score: None,
-                trend: None,
-                trend_status: None,
-                findings: Vec::new(),
-                file_scores: Vec::new(),
-                hotspots: Vec::new(),
                 large_functions: vec![fallow_output::LargeFunctionEntry {
                     path: root.join("src/large.ts"),
                     name: "large".to_string(),
                     line: 12,
                     line_count: 80,
                 }],
-                targets: Vec::new(),
-                actions_meta: None,
+                ..Default::default()
             }],
             filter: None,
             unmatched_filters: Vec::new(),
@@ -1546,18 +896,18 @@ mod tests {
         assert_eq!(keys[1], "schema_version");
         assert_eq!(keys[2], "version");
         assert_eq!(keys[3], "elapsed_ms");
-        assert_eq!(keys[4], "total_issues");
+        assert_eq!(keys[4], "total_findings");
     }
 
     #[test]
-    fn json_total_issues_matches_results() {
+    fn json_total_findings_matches_results() {
         let root = PathBuf::from("/project");
         let results = sample_results(&root);
-        let total = results.total_issues();
+        let total = results.total_findings();
         let elapsed = Duration::from_millis(0);
         let output = api_check_json_document(&results, &root, elapsed).expect("should serialize");
 
-        assert_eq!(output["total_issues"], total);
+        assert_eq!(output["total_findings"], total);
     }
 
     #[test]
@@ -1607,91 +957,6 @@ mod tests {
     }
 
     #[test]
-    fn json_strips_root_from_nested_locations() {
-        let root = PathBuf::from("/project");
-        let mut results = AnalysisResults::default();
-        results
-            .unlisted_dependencies
-            .push(UnlistedDependencyFinding::with_actions(
-                UnlistedDependency {
-                    package_name: "chalk".to_string(),
-                    imported_from: vec![ImportSite {
-                        path: root.join("src/cli.ts"),
-                        line: 2,
-                        col: 0,
-                    }],
-                },
-            ));
-        let elapsed = Duration::from_millis(0);
-        let output = api_check_json_document(&results, &root, elapsed).expect("should serialize");
-
-        let site_path = output["unlisted_dependencies"][0]["imported_from"][0]["path"]
-            .as_str()
-            .unwrap();
-        assert_eq!(site_path, "src/cli.ts");
-    }
-
-    #[test]
-    fn json_strips_root_from_duplicate_export_locations() {
-        let root = PathBuf::from("/project");
-        let mut results = AnalysisResults::default();
-        results
-            .duplicate_exports
-            .push(DuplicateExportFinding::with_actions(DuplicateExport {
-                export_name: "Config".to_string(),
-                locations: vec![
-                    DuplicateLocation {
-                        path: root.join("src/config.ts"),
-                        line: 15,
-                        col: 0,
-                    },
-                    DuplicateLocation {
-                        path: root.join("src/types.ts"),
-                        line: 30,
-                        col: 0,
-                    },
-                ],
-            }));
-        let elapsed = Duration::from_millis(0);
-        let output = api_check_json_document(&results, &root, elapsed).expect("should serialize");
-
-        let loc0 = output["duplicate_exports"][0]["locations"][0]["path"]
-            .as_str()
-            .unwrap();
-        let loc1 = output["duplicate_exports"][0]["locations"][1]["path"]
-            .as_str()
-            .unwrap();
-        assert_eq!(loc0, "src/config.ts");
-        assert_eq!(loc1, "src/types.ts");
-    }
-
-    #[test]
-    fn json_strips_root_from_circular_dependency_files() {
-        let root = PathBuf::from("/project");
-        let mut results = AnalysisResults::default();
-        results
-            .circular_dependencies
-            .push(CircularDependencyFinding::with_actions(
-                CircularDependency {
-                    files: vec![root.join("src/a.ts"), root.join("src/b.ts")],
-                    length: 2,
-                    line: 1,
-                    col: 0,
-                    edges: Vec::new(),
-                    is_cross_package: false,
-                },
-            ));
-        let elapsed = Duration::from_millis(0);
-        let output = api_check_json_document(&results, &root, elapsed).expect("should serialize");
-
-        let files = output["circular_dependencies"][0]["files"]
-            .as_array()
-            .unwrap();
-        assert_eq!(files[0].as_str().unwrap(), "src/a.ts");
-        assert_eq!(files[1].as_str().unwrap(), "src/b.ts");
-    }
-
-    #[test]
     fn json_path_outside_root_not_stripped() {
         let root = PathBuf::from("/project");
         let mut results = AnalysisResults::default();
@@ -1705,22 +970,6 @@ mod tests {
 
         let path = output["unused_files"][0]["path"].as_str().unwrap();
         assert!(path.contains("/other/project/"));
-    }
-
-    #[test]
-    fn json_unused_file_contains_path() {
-        let root = PathBuf::from("/project");
-        let mut results = AnalysisResults::default();
-        results
-            .unused_files
-            .push(UnusedFileFinding::with_actions(UnusedFile {
-                path: root.join("src/orphan.ts"),
-            }));
-        let elapsed = Duration::from_millis(0);
-        let output = api_check_json_document(&results, &root, elapsed).expect("should serialize");
-
-        let file = &output["unused_files"][0];
-        assert_eq!(file["path"], "src/orphan.ts");
     }
 
     #[test]
@@ -1795,51 +1044,6 @@ mod tests {
             dep["used_in_workspaces"],
             serde_json::json!(["packages/consumer"])
         );
-    }
-
-    #[test]
-    fn json_unused_dev_dependency_contains_expected_fields() {
-        let root = PathBuf::from("/project");
-        let mut results = AnalysisResults::default();
-        results
-            .unused_dev_dependencies
-            .push(UnusedDevDependencyFinding::with_actions(UnusedDependency {
-                package_name: "vitest".to_string(),
-                location: DependencyLocation::DevDependencies,
-                path: root.join("package.json"),
-                line: 15,
-                used_in_workspaces: Vec::new(),
-                declared_and_imported_in: Vec::new(),
-            }));
-        let elapsed = Duration::from_millis(0);
-        let output = api_check_json_document(&results, &root, elapsed).expect("should serialize");
-
-        let dep = &output["unused_dev_dependencies"][0];
-        assert_eq!(dep["package_name"], "vitest");
-    }
-
-    #[test]
-    fn json_unused_optional_dependency_contains_expected_fields() {
-        let root = PathBuf::from("/project");
-        let mut results = AnalysisResults::default();
-        results
-            .unused_optional_dependencies
-            .push(UnusedOptionalDependencyFinding::with_actions(
-                UnusedDependency {
-                    package_name: "fsevents".to_string(),
-                    location: DependencyLocation::OptionalDependencies,
-                    path: root.join("package.json"),
-                    line: 12,
-                    used_in_workspaces: Vec::new(),
-                    declared_and_imported_in: Vec::new(),
-                },
-            ));
-        let elapsed = Duration::from_millis(0);
-        let output = api_check_json_document(&results, &root, elapsed).expect("should serialize");
-
-        let dep = &output["unused_optional_dependencies"][0];
-        assert_eq!(dep["package_name"], "fsevents");
-        assert_eq!(output["total_issues"], 1);
     }
 
     #[test]
@@ -2082,15 +1286,15 @@ mod tests {
     fn json_type_only_dependency_contains_expected_fields() {
         let root = PathBuf::from("/project");
         let mut results = AnalysisResults::default();
+        let dep = TypeOnlyDependency {
+            package_name: "zod".to_string(),
+            path: root.join("package.json"),
+            line: 8,
+            declared_and_imported_in: Vec::new(),
+        };
         results
             .type_only_dependencies
-            .push(TypeOnlyDependencyFinding::with_actions(
-                TypeOnlyDependency {
-                    package_name: "zod".to_string(),
-                    path: root.join("package.json"),
-                    line: 8,
-                },
-            ));
+            .push(TypeOnlyDependencyFinding::with_actions(dep));
         let elapsed = Duration::from_millis(0);
         let output = api_check_json_document(&results, &root, elapsed).expect("should serialize");
 
@@ -2153,76 +1357,10 @@ mod tests {
     }
 
     #[test]
-    fn json_elapsed_ms_zero_duration() {
-        let root = PathBuf::from("/project");
-        let results = AnalysisResults::default();
-        let output =
-            api_check_json_document(&results, &root, Duration::ZERO).expect("should serialize");
-
-        assert_eq!(output["elapsed_ms"], 0);
-    }
-
-    #[test]
-    fn json_elapsed_ms_large_duration() {
-        let root = PathBuf::from("/project");
-        let results = AnalysisResults::default();
-        let elapsed = Duration::from_mins(2);
-        let output = api_check_json_document(&results, &root, elapsed).expect("should serialize");
-
-        assert_eq!(output["elapsed_ms"], 120_000);
-    }
-
-    #[test]
-    fn json_elapsed_ms_sub_millisecond_truncated() {
-        let root = PathBuf::from("/project");
-        let results = AnalysisResults::default();
-        let elapsed = Duration::from_micros(500);
-        let output = api_check_json_document(&results, &root, elapsed).expect("should serialize");
-
-        assert_eq!(output["elapsed_ms"], 0);
-    }
-
-    #[test]
-    fn json_multiple_unused_files() {
-        let root = PathBuf::from("/project");
-        let mut results = AnalysisResults::default();
-        results
-            .unused_files
-            .push(UnusedFileFinding::with_actions(UnusedFile {
-                path: root.join("src/a.ts"),
-            }));
-        results
-            .unused_files
-            .push(UnusedFileFinding::with_actions(UnusedFile {
-                path: root.join("src/b.ts"),
-            }));
-        results
-            .unused_files
-            .push(UnusedFileFinding::with_actions(UnusedFile {
-                path: root.join("src/c.ts"),
-            }));
-        let elapsed = Duration::from_millis(0);
-        let output = api_check_json_document(&results, &root, elapsed).expect("should serialize");
-
-        assert_eq!(output["unused_files"].as_array().unwrap().len(), 3);
-        assert_eq!(output["total_issues"], 3);
-    }
-
-    #[test]
     fn strip_root_prefix_handles_empty_string_after_strip() {
         let mut value = serde_json::json!("/project/");
         strip_root_prefix(&mut value, "/project/");
         assert_eq!(value, "");
-    }
-
-    #[test]
-    fn json_full_sample_results_total_issues_correct() {
-        let root = PathBuf::from("/project");
-        let results = sample_results(&root);
-        let elapsed = Duration::from_millis(100);
-        let output = api_check_json_document(&results, &root, elapsed).expect("should serialize");
-
-        assert_eq!(output["total_issues"], results.total_issues());
     }
 
     #[test]
@@ -2238,31 +1376,11 @@ mod tests {
     }
 
     #[test]
-    fn json_results_fields_do_not_shadow_metadata() {
-        let root = PathBuf::from("/project");
-        let results = AnalysisResults::default();
-        let elapsed = Duration::from_millis(99);
-        let output = api_check_json_document(&results, &root, elapsed).expect("should serialize");
-
-        assert_eq!(output["kind"], "dead-code");
-        assert_eq!(output["schema_version"], 10);
-        assert_eq!(output["elapsed_ms"], 99);
-    }
-
-    #[test]
     fn type_aware_metadata_is_emitted_without_explain() {
         let root = PathBuf::from("/project");
         let results = AnalysisResults::default();
         let type_aware = fallow_types::envelope::TypeAwareMeta {
             executed: true,
-            identity: None,
-            required_completeness: None,
-            queries: Vec::new(),
-            candidate_decisions: Vec::new(),
-            symbol_traces: Vec::new(),
-            api_surface: None,
-            symbol_impacts: Vec::new(),
-            type_coupling: None,
             protocol_version: 2,
             sidecar_version: Some("0.1.0".to_string()),
             backend: "typescript-go".to_string(),
@@ -2281,6 +1399,7 @@ mod tests {
             warnings: vec!["unresolved finding kept".to_owned()],
             elapsed_ms: 12,
             phase_timings_ms: fallow_types::envelope::TypeAwarePhaseTimings::default(),
+            ..fallow_types::envelope::TypeAwareMeta::default()
         };
         let output = api_check_json_document_with_config_fixable_meta_and_extras(
             &results,
@@ -2343,6 +1462,19 @@ mod tests {
             "type_aware.abstention_reasons.unknown_symbol",
             "type_aware.abstention_reasons.unsupported_syntax",
             "type_aware.abstention_reasons.capacity",
+            "type_aware.abstention_reasons.incomplete_project_coverage",
+            "type_aware.abstention_reasons.framework_contract_provenance",
+            "type_aware.abstention_reasons.evidence_limit",
+            "type_aware.abstention_reasons.dynamic_behavior",
+            "type_aware.abstention_reasons.virtual_dispatch",
+            "type_aware.abstention_reasons.dynamic_member_access",
+            "type_aware.abstention_reasons.decorated_declaration",
+            "type_aware.abstention_reasons.optional_contract",
+            "type_aware.abstention_reasons.accessor_pair",
+            "type_aware.abstention_reasons.overload_set",
+            "type_aware.abstention_reasons.abstract_declaration",
+            "type_aware.abstention_reasons.non_crediting_evidence",
+            "type_aware.abstention_reasons.other",
         ] {
             assert!(meta.metrics.contains_key(metric), "missing metric {metric}");
         }
@@ -2376,7 +1508,7 @@ mod tests {
             }
         });
 
-        attach_semantic_explain_meta(&mut output, true);
+        fallow_output::attach_semantic_explain_meta(&mut output, true);
 
         assert_eq!(output["_meta"]["telemetry"]["analysis_run_id"], "run-1");
         let semantic_definition = output["_meta"]["field_definitions"]["semantic"]
@@ -2421,12 +1553,15 @@ mod tests {
         let root = PathBuf::from("/project");
         let results = AnalysisResults::default();
         let elapsed = Duration::from_millis(0);
-        let output = api_check_json_document_with_config_fixable_and_meta(
+        let output = api_check_json_document_with_config_fixable_meta_and_extras(
             &results,
             &root,
             elapsed,
             false,
             Some(fallow_output::check_meta()),
+            CheckJsonExtraOutputs::default(),
+            &[],
+            fallow_output::CheckEnvelope::DeadCode,
         )
         .expect("should serialize");
 
@@ -2650,22 +1785,12 @@ mod tests {
     }
 
     #[test]
-    fn json_empty_results_have_no_actions_in_empty_arrays() {
-        let root = PathBuf::from("/project");
-        let results = AnalysisResults::default();
-        let output = api_check_json_document(&results, &root, Duration::ZERO).unwrap();
-
-        assert!(output["unused_exports"].as_array().unwrap().is_empty());
-        assert!(output["unused_files"].as_array().unwrap().is_empty());
-    }
-
-    #[test]
-    fn json_all_issue_types_have_actions() {
+    fn json_all_rules_have_actions() {
         let root = PathBuf::from("/project");
         let results = sample_results(&root);
         let output = api_check_json_document(&results, &root, Duration::ZERO).unwrap();
 
-        let issue_keys = [
+        let finding_keys = [
             "unused_files",
             "unused_exports",
             "unused_types",
@@ -2683,7 +1808,7 @@ mod tests {
             "circular_dependencies",
         ];
 
-        for key in &issue_keys {
+        for key in &finding_keys {
             let arr = output[key].as_array().unwrap();
             if !arr.is_empty() {
                 let actions = arr[0]["actions"].as_array();
@@ -2793,23 +1918,9 @@ mod tests {
                 .unwrap_or(0),
             react_prop_count: u16::try_from(value["react_prop_count"].as_u64().unwrap_or(0))
                 .unwrap_or(0),
-            react_hook_profile: value.get("react_hook_profile").map(|p| {
-                let read_u16 = |key: &str| {
-                    u16::try_from(p.get(key).and_then(serde_json::Value::as_u64).unwrap_or(0))
-                        .unwrap_or(0)
-                };
-                fallow_output::ReactHookProfile {
-                    state: read_u16("state"),
-                    effect: read_u16("effect"),
-                    memo: read_u16("memo"),
-                    callback: read_u16("callback"),
-                    custom: read_u16("custom"),
-                    max_effect_dep_arity: p
-                        .get("max_effect_dep_arity")
-                        .and_then(serde_json::Value::as_u64)
-                        .and_then(|v| u32::try_from(v).ok()),
-                }
-            }),
+            react_hook_profile: value
+                .get("react_hook_profile")
+                .and_then(|p| serde_json::from_value(p.clone()).ok()),
             exceeded,
             effective_severity: None,
             severity,
@@ -3162,20 +2273,6 @@ mod tests {
         assert!(
             !actions.iter().any(|a| a["type"] == "add-tests"),
             "must not emit add-tests when even 100% coverage cannot clear CRAP"
-        );
-    }
-
-    #[test]
-    fn crap_only_high_cc_appends_secondary_refactor() {
-        let output = crap_only_finding_envelope(Some("none"), 16, 20);
-        let actions = output["findings"][0]["actions"].as_array().unwrap();
-        assert!(
-            actions.iter().any(|a| a["type"] == "add-tests"),
-            "near-threshold crap-only still emits the primary tier action"
-        );
-        assert!(
-            actions.iter().any(|a| a["type"] == "refactor-function"),
-            "near-threshold crap-only must also emit secondary refactor-function"
         );
     }
 

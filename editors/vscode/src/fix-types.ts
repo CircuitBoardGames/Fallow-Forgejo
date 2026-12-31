@@ -3,7 +3,7 @@
  * yet covered by `docs/output-schema.json`, so these stay hand-written. The
  * runtime `FixAction` here is distinct from the schema's `FixAction` in
  * `generated/output-contract.d.ts` (which describes a SUGGESTION inside an
- * `issue.actions[]` array). They share the name historically but represent
+ * `finding.actions[]` array). They share the name historically but represent
  * different concepts.
  */
 
@@ -48,6 +48,9 @@ export interface FixAction {
    *   refused to create `.fallowrc.json` inside a monorepo subpackage).
    * - `no_create_config` (`--no-create-config` was passed and no fallow
    *   config exists).
+   * - `config_link_outside_scope` (the fallow config file is a symbolic
+   *   link that resolves outside the project scope base, so the
+   *   duplicate-export config-add path does not write through it).
    * - `content_changed` (#454: file's xxh3 content hash at fix time
    *   differs from the hash captured during analysis; applying offsets
    *   would land on bytes the analysis never saw). Re-run `fallow fix`
@@ -56,7 +59,7 @@ export interface FixAction {
    *   endings; not self-healing, normalize with `dos2unix` first).
    * - `low_confidence_off_graph` (#602: export lives in a test, mock, or
    *   fixture directory whose consumers fallow's graph cannot see;
-   *   removal withheld. Still reported by `fallow check`).
+   *   removal withheld. Still reported by `fallow dead-code`).
    * - `low_confidence_unresolved_imports` (#602: the file has an
    *   unresolved import, so its usage graph is incomplete; export removal
    *   withheld).
@@ -65,12 +68,39 @@ export interface FixAction {
    *   did not parse cleanly, so the import that would have credited the
    *   export or the package may never have been seen. Both the export
    *   removal and the `remove-dependency` write are withheld).
+   * - `kept_re_export` (#4636: a `remove_export` entry whose removal is
+   *   withheld because a re-export that the run keeps still names the
+   *   export. Counted by `skipped_kept_re_exports`).
+   * - `shared_declaration_in_use` (#4659: a `remove_export` entry whose
+   *   removal is withheld because the same `export` keyword also exports a
+   *   name that is in use, as in `export const { a, b } = x;`. Counted by
+   *   `skipped_shared_declarations`).
+   * - `generated_source` (#4912: the file is generated code, and its
+   *   generator writes it again, so the export removal is withheld).
+   * - `test_importers` (#5251: a `remove_export`, `remove_enum_member` or
+   *   `remove_dependency` entry of a production run whose removal is withheld
+   *   because a reachable test, story, fixture or other file outside the
+   *   production scope uses the export, member or package. Counted by
+   *   `skipped_test_importers`).
+   * - `kept_import` (#5822: a `remove_export` entry whose removal is
+   *   withheld because a file imports the export without a read of the
+   *   binding, and fix cannot remove that import binding. Counted by
+   *   `skipped_kept_imports`).
+   * - `no_safe_edit` (#6707: a finding with an auto-fixable action that
+   *   no fixer has an edit for, such as an enum member whose removal drops
+   *   an initializer that can run code. Counted by `skipped`).
+   * - `post_edit_check` (#6707: an edit that the post-edit check rejects;
+   *   `help` holds the reason. Counted by `skipped`).
    *
-   * The three `low_confidence_*` reasons are INTENTIONAL skips: they do
-   * NOT cause a non-zero exit code (unlike `content_changed` /
-   * `mixed_line_endings`).
+   * The three `low_confidence_*` reasons, `kept_re_export`,
+   * `shared_declaration_in_use`, `generated_source`, `test_importers` and
+   * `kept_import` are
+   * INTENTIONAL skips: they do NOT cause a non-zero exit code (unlike
+   * `content_changed` / `mixed_line_endings`).
    */
   readonly skip_reason?: string;
+  /** Recovery advice for a skipped fix. */
+  readonly help?: string;
   /**
    * Reachability caveat tokens copied from the finding, present on
    * `skip_reason: "low_confidence_incomplete_analysis"` entries so a
@@ -84,16 +114,31 @@ export interface FixAction {
    * monorepo root. Relative to the analysis root.
    */
   readonly workspace_root?: string;
+  /** The edit targets a config file above the analysis root. */
+  readonly config_above_root?: boolean;
+  /** Directory of that config file, relative to the analysis root. */
+  readonly config_root?: string;
+  /**
+   * True on a `remove_export` entry of a file that also gets `export {};`
+   * at its end, because the removals take away its last `import` or
+   * `export` statement.
+   */
+  readonly adds_module_marker?: boolean;
 }
 
 export interface FallowFixResult {
+  /** The CLI verifies the full plan. The editor forwards the original JSON. */
+  readonly plan?: { readonly version: number; readonly files: readonly unknown[] };
   readonly dry_run: boolean;
   readonly fixes: ReadonlyArray<FixAction>;
   readonly total_fixed: number;
   /**
    * Count of fixer-logic skips (catalog `hardcoded_consumers`,
-   * `multi_document_yaml`, `line_out_of_range`, `monorepo_subpackage`,
-   * `no_create_config`). Semantics unchanged since pre-#454; disjoint
+   * `multi_document_yaml`, `not_found`, `not_empty`,
+   * `unsupported_yaml_style`, `unsafe_edit`, `monorepo_subpackage`,
+   * `no_create_config`, `config_link_outside_scope`,
+   * `no_safe_edit`, `post_edit_check`). Semantics unchanged
+   * since pre-#454; disjoint
    * from `skipped_content_changed`.
    */
   readonly skipped?: number;
@@ -117,19 +162,66 @@ export interface FallowFixResult {
    * an unresolved import. Always present; defaults to 0. Unlike the two
    * counters above, a non-zero value does NOT change the exit code (it
    * is an intentional, conservative skip). The exports stay reported by
-   * `fallow check`; the per-entry `skip_reason` distinguishes the three
+   * `fallow dead-code`; the per-entry `skip_reason` distinguishes the three
    * `low_confidence_*` causes, the third being a finding whose verdict
    * rests on a source file the run did not fully analyze.
    */
   readonly skipped_low_confidence_exports?: number;
   /**
-   * Count of declared packages whose `remove-dependency` write was
-   * withheld because the finding carried `reachability_caveats`: a source
-   * file was skipped, unreadable, or did not parse cleanly, so the import
-   * that would have credited the package may never have been seen. Always present; defaults to 0.
-   * Counted apart from `skipped_low_confidence_exports` so neither name
-   * lies about what it counts, and likewise does NOT change the exit
-   * code.
+   * Count of declared packages whose `remove_dependency` entry was withheld.
+   * There are two causes:
+   * - The finding carried `reachability_caveats`: the analysis was incomplete,
+   *   for example for a source file that did not parse cleanly or for
+   *   peer-dependency evidence that was not available.
+   * - A package script names a binary of the package.
+   * The per-entry `skip_reason` gives the cause. Always present; defaults to 0.
+   * Counted apart from `skipped_low_confidence_exports`, and does NOT change
+   * the exit code.
    */
   readonly skipped_low_confidence_dependencies?: number;
+  /**
+   * Count of `remove_export` entries withheld with
+   * `skip_reason: "kept_re_export"`: a re-export that the run keeps still
+   * names the export, so its removal would break that re-export. Counts
+   * exports, not files. Always present; defaults to 0. Does NOT change the
+   * exit code.
+   */
+  readonly skipped_kept_re_exports?: number;
+  /**
+   * Count of `remove_export` entries withheld with
+   * `skip_reason: "shared_declaration_in_use"`: the same `export` keyword
+   * also exports a name that is in use, so the removal of the keyword would
+   * remove that export too. Counts exports, not files. Always present;
+   * defaults to 0. Does NOT change the exit code.
+   */
+  readonly skipped_shared_declarations?: number;
+  /**
+   * Count of `remove_export`, `remove_enum_member` and `remove_dependency`
+   * entries withheld with `skip_reason: "test_importers"`: in production mode,
+   * a reachable test, story, fixture or other file outside the production
+   * scope uses the export, member or package, so the removal would break that
+   * file. Counts removals, not files. Always present; defaults to 0. Does NOT
+   * change the exit code.
+   */
+  readonly skipped_test_importers?: number;
+  /**
+   * Count of `remove_export` entries withheld with
+   * `skip_reason: "kept_import"`: a file imports the export without a read
+   * of the binding, and fix cannot remove that import binding, so the
+   * removal would break that import. Counts exports, not files. Always
+   * present; defaults to 0. Does NOT change the exit code.
+   */
+  readonly skipped_kept_imports?: number;
+  /**
+   * The diagnostics that can withhold the entries with
+   * `skip_reason: "low_confidence_incomplete_analysis"`, each with the
+   * `action` that unblocks the fix. Omitted when no fix is withheld for
+   * this reason.
+   */
+  readonly incomplete_analysis_diagnostics?: ReadonlyArray<{
+    readonly kind: string;
+    readonly path: string;
+    readonly message: string;
+    readonly action: string;
+  }>;
 }

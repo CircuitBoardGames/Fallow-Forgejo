@@ -17,10 +17,14 @@ for contributors and maintainers of the open-source codebase.
 - [AI tooling](development/ai-tooling.md): canonical skills and generated
   adapters for Codex and Claude.
 - [Task context map](development/task-context-map.md): ordered reads by task.
+- [Output assembly](development/output-assembly.md): the sites that build
+  output outside `crates/output`, with a verdict for each.
 - [Repository map](development/repo-map.md): crates, pipeline, and subsystem
   hotspots.
 - [Quality gates](development/quality-gates.md): local verification and hook
   parity.
+- [CI placement](development/ci-placement.md): where each check runs, the
+  rule for a new workflow, and the release gate.
 - [Review routing](development/review-routing.md): review lenses by changed
   path.
 - [Release procedure](development/release-procedure.md): maintainer publication
@@ -29,6 +33,8 @@ for contributors and maintainers of the open-source codebase.
   and publication workflow ownership.
 - [Dependency updates](development/dependency-updates.md): Dependabot
   auto-merge, the repair workflow, and its setup.
+- [Issue status](development/issue-status.md): the meaning of each issue
+  status, which skill sets it, and the GraphQL commands.
 
 ## Architecture and extension points
 
@@ -49,6 +55,9 @@ for contributors and maintainers of the open-source codebase.
   inspect and verdict flow, privacy boundary, packaging, and version 1 scope.
 - [Mutation testing](mutation-testing.md): the opt-in `fallow mutation`
   command, its safety boundary, exit codes, verdicts, inspect, and config.
+
+- [Shared-state inventory](shared-state-inventory.md): opt-in evidence, limits,
+  selection, suppression and cache identity.
 
 ## Internal implementation references
 
@@ -79,6 +88,8 @@ for contributors and maintainers of the open-source codebase.
   research.
 - [Security agent verification](security-agent-verification.md): verification
   of syntactic security candidates.
+- [Rule precision](rule-precision.md): the measured precision of each rule,
+  its pinned corpus, and the sampling and review method.
 - [Security corpus](security-corpus.md): precision and advisory recall of
   `fallow security` on public projects.
 - [Fallow compliance](fallow-compliance.md): compliance workflow.

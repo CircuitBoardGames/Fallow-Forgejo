@@ -1,30 +1,33 @@
 use crate::report::sink::outln;
 use std::path::Path;
 
-use fallow_api::ResultGroup;
-use fallow_types::duplicates::DuplicationReport;
+use fallow_output::grouped_output::ResultGroup;
+use fallow_types::duplication::DuplicationReport;
 use fallow_types::results::AnalysisResults;
 
 use super::OwnershipResolver;
 use super::github_annotations::EnvelopeKind;
 
 pub(super) fn print_markdown(results: &AnalysisResults, root: &Path) {
-    outln!("{}", fallow_api::build_markdown(results, root));
+    outln!("{}", fallow_output::build_markdown(results, root));
 }
 
 pub(super) fn print_grouped_markdown(groups: &[ResultGroup], root: &Path, cascade_hidden: usize) {
     outln!(
         "{}",
-        fallow_api::build_grouped_markdown(groups, root, cascade_hidden)
+        fallow_output::build_grouped_markdown(groups, root, cascade_hidden)
     );
 }
 
 pub(super) fn print_duplication_markdown(report: &DuplicationReport, root: &Path) {
-    outln!("{}", fallow_api::build_duplication_markdown(report, root));
+    outln!(
+        "{}",
+        fallow_output::build_duplication_markdown(report, root)
+    );
 }
 
 pub(super) fn print_health_markdown(report: &fallow_output::HealthReport, root: &Path) {
-    outln!("{}", fallow_api::build_health_markdown(report, root));
+    outln!("{}", fallow_output::build_health_markdown(report, root));
 }
 
 /// Print the `## Health by <mode>` section of a grouped health run.
@@ -40,7 +43,7 @@ pub(super) fn print_health_grouping_markdown(
         "groups": grouping.groups,
         "group_filter": grouping.filter,
     });
-    let section = fallow_api::build_health_groups_markdown(&envelope, &root.to_string_lossy());
+    let section = fallow_output::build_health_groups_markdown(&envelope, &root.to_string_lossy());
     if !section.is_empty() {
         outln!("{section}");
     }
@@ -100,10 +103,9 @@ pub(super) fn print_config_pattern_markdown(diagnostics: &[fallow_config::Worksp
 
 /// Print the markdown document of a saved `--format json` envelope.
 ///
-/// The document is byte-identical to the live `--format markdown` run that
-/// produced the envelope, because both runs call the same section printers in
-/// the same order. Every section is parsed before the first line prints, so a
-/// malformed envelope prints nothing to stdout.
+/// The live and saved reports use the same section printers. Some saved
+/// findings omit header facts, so the renderer checks the original checkout.
+/// The parser checks all sections before the first line prints.
 ///
 /// `resolver` is set exactly when the saved dead-code envelope was grouped.
 ///
@@ -125,12 +127,12 @@ pub fn print_saved_markdown(
 /// The sections of a saved envelope that its markdown document reads.
 enum SavedMarkdown {
     DeadCode(SavedDeadCode),
-    Dupes(DuplicationReport),
+    Duplication(DuplicationReport),
     Health(SavedHealth),
     Combined {
         check: Option<SavedDeadCode>,
-        dupes: Option<DuplicationReport>,
-        health: Option<Box<fallow_output::HealthReport>>,
+        duplication: Option<Box<DuplicationReport>>,
+        health: Option<Box<SavedHealth>>,
     },
 }
 
@@ -163,13 +165,16 @@ impl SavedMarkdown {
             EnvelopeKind::DeadCode | EnvelopeKind::Architecture => Ok(Self::DeadCode(
                 SavedDeadCode::parse(envelope, envelope, root, resolver, None)?,
             )),
-            EnvelopeKind::Dupes => Ok(Self::Dupes(parse_saved(envelope, "dupes envelope")?)),
+            EnvelopeKind::Duplication => Ok(Self::Duplication(parse_saved(
+                envelope,
+                "duplication envelope",
+            )?)),
             EnvelopeKind::Health => Ok(Self::Health(SavedHealth {
                 report: Box::new(parse_saved(envelope, "health envelope")?),
-                groups: fallow_api::build_health_groups_markdown(envelope, ""),
+                groups: fallow_output::build_health_groups_markdown(envelope, ""),
                 type_aware: saved_type_aware(envelope)?,
             })),
-            EnvelopeKind::Combined => parse_saved_combined(envelope, root),
+            EnvelopeKind::Combined => parse_saved_combined(envelope, root, resolver),
             EnvelopeKind::Audit | EnvelopeKind::Security | EnvelopeKind::Fix => {
                 Err(saved_markdown_unsupported(kind))
             }
@@ -179,7 +184,7 @@ impl SavedMarkdown {
     fn print(&self, root: &Path) {
         match self {
             Self::DeadCode(check) => check.print(root),
-            Self::Dupes(report) => print_duplication_markdown(report, root),
+            Self::Duplication(report) => print_duplication_markdown(report, root),
             Self::Health(health) => {
                 print_health_markdown(&health.report, root);
                 if !health.groups.is_empty() {
@@ -189,17 +194,20 @@ impl SavedMarkdown {
             }
             Self::Combined {
                 check,
-                dupes,
+                duplication,
                 health,
             } => {
                 if let Some(check) = check {
                     check.print(root);
                 }
-                if let Some(report) = dupes {
+                if let Some(report) = duplication {
                     print_duplication_markdown(report, root);
                 }
-                if let Some(report) = health {
-                    print_health_markdown(report, root);
+                if let Some(health) = health {
+                    print_health_markdown(&health.report, root);
+                    if !health.groups.is_empty() {
+                        outln!("{}", health.groups);
+                    }
                 }
             }
         }
@@ -215,6 +223,9 @@ impl SavedDeadCode {
         type_aware_scope: Option<&'static str>,
     ) -> Result<Self, String> {
         let mut results: AnalysisResults = parse_saved(section, "dead-code envelope")?;
+        if section.get("finding_id_query").is_some() {
+            results.generated_files = fallow_types::results::GeneratedFiles::Targeted;
+        }
         // A grouped envelope is flattened in group order. The live render
         // reads the findings in the order of the analysis.
         results.sort();
@@ -240,12 +251,13 @@ impl SavedDeadCode {
 }
 
 /// The bare combined run. Its envelope keeps the type-aware evidence of the
-/// dead-code section only, while the live markdown also prints the evidence
-/// of the health section. An envelope with type-aware evidence is therefore
-/// refused.
+/// dead-code section at `_meta.check` and of the health section at
+/// `_meta.health`, but this render has no place for either. An envelope with
+/// type-aware evidence of any section is therefore refused.
 fn parse_saved_combined(
     envelope: &serde_json::Value,
     root: &Path,
+    resolver: Option<&OwnershipResolver>,
 ) -> Result<SavedMarkdown, String> {
     if !super::ci::saved_type_aware_metadata(envelope)?.is_empty() {
         return Err(
@@ -255,17 +267,23 @@ fn parse_saved_combined(
         );
     }
     let check = present_section(envelope, "/check")
-        .map(|section| SavedDeadCode::parse(section, envelope, root, None, Some("dead-code")))
+        .map(|section| SavedDeadCode::parse(section, envelope, root, resolver, Some("dead-code")))
         .transpose()?;
-    let dupes = present_section(envelope, "/dupes")
-        .map(|section| parse_saved(section, "section `/dupes`"))
+    let duplication = present_section(envelope, "/duplication")
+        .map(|section| parse_saved(section, "section `/duplication`").map(Box::new))
         .transpose()?;
     let health = present_section(envelope, "/health")
-        .map(|section| parse_saved(section, "section `/health`").map(Box::new))
+        .map(|section| {
+            Ok::<_, String>(Box::new(SavedHealth {
+                report: Box::new(parse_saved(section, "section `/health`")?),
+                groups: fallow_output::build_health_groups_markdown(section, ""),
+                type_aware: None,
+            }))
+        })
         .transpose()?;
     Ok(SavedMarkdown::Combined {
         check,
-        dupes,
+        duplication,
         health,
     })
 }
@@ -290,7 +308,7 @@ fn parse_saved<T: serde::de::DeserializeOwned>(
     value: &serde_json::Value,
     label: &str,
 ) -> Result<T, String> {
-    serde_json::from_value(value.clone())
+    T::deserialize(value)
         .map_err(|error| format!("saved {label} is incompatible with this Fallow version: {error}"))
 }
 
@@ -305,7 +323,7 @@ pub fn saved_markdown_unsupported(kind: EnvelopeKind) -> String {
         EnvelopeKind::Fix => "fix",
         EnvelopeKind::DeadCode => "dead-code",
         EnvelopeKind::Architecture => "architecture",
-        EnvelopeKind::Dupes => "dupes",
+        EnvelopeKind::Duplication => "duplication",
         EnvelopeKind::Health => "health",
         EnvelopeKind::Combined => "combined",
     };

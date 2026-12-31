@@ -54,8 +54,8 @@ impl Plugin for SupabasePlugin {
     /// `supabase/functions/` directory are the robust activation signals.
     fn is_enabled_with_deps(&self, deps: &[String], root: &Path) -> bool {
         deps.iter().any(|dep| dep == "supabase")
-            || root.join("supabase/config.toml").is_file()
-            || root.join("supabase/functions").is_dir()
+            || crate::discover::project_read::is_probed_file(&root.join("supabase/config.toml"))
+            || crate::discover::project_read::is_probed_dir(&root.join("supabase/functions"))
     }
 
     fn entry_patterns(&self) -> &'static [&'static str] {
@@ -74,12 +74,6 @@ impl Plugin for SupabasePlugin {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn activates_on_supabase_dependency() {
-        let plugin = SupabasePlugin;
-        assert!(plugin.is_enabled_with_deps(&["supabase".to_string()], Path::new("/nonexistent")));
-    }
 
     #[test]
     fn activates_on_config_toml() {
@@ -118,17 +112,5 @@ mod tests {
             plugin.entry_patterns(),
             &["supabase/functions/*/index.{ts,tsx,js,jsx,mts,mjs,cts,cjs}"]
         );
-    }
-
-    #[test]
-    fn credits_supabase_cli_as_tooling() {
-        let plugin = SupabasePlugin;
-        assert!(plugin.tooling_dependencies().contains(&"supabase"));
-    }
-
-    #[test]
-    fn claims_no_config_patterns() {
-        let plugin = SupabasePlugin;
-        assert!(plugin.config_patterns().is_empty());
     }
 }

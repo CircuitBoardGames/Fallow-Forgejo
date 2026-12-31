@@ -23,6 +23,8 @@ fn plain_re_export(source: &str, name: &str, target: ResolveResult) -> ResolvedR
             span: oxc_span::Span::default(),
             statement_span: oxc_span::Span::default(),
             source_span: oxc_span::Span::default(),
+            visibility: VisibilityTag::None,
+            expected_unused_reason: None,
         },
         target,
     }
@@ -58,16 +60,11 @@ fn graph_re_export_chain_propagates_references() {
             file_id: FileId(0),
             path: PathBuf::from("/project/entry.ts"),
             resolved_imports: vec![ResolvedImport {
-                info: ImportInfo {
-                    source: "./barrel".to_string(),
-                    imported_name: ImportedName::Named("foo".to_string()),
-                    local_name: "foo".to_string(),
-                    is_type_only: false,
-                    is_type_only_star: false,
-                    from_style: false,
-                    span: oxc_span::Span::new(0, 10),
-                    source_span: oxc_span::Span::default(),
-                },
+                info: ImportInfo::named("./barrel".to_string(), "foo".to_string()).with_spans(
+                    oxc_span::Span::new(0, 10),
+                    oxc_span::Span::default(),
+                    oxc_span::Span::default(),
+                ),
                 target: ResolveResult::InternalModule(FileId(1)),
             }],
             ..Default::default()
@@ -84,6 +81,8 @@ fn graph_re_export_chain_propagates_references() {
                     span: oxc_span::Span::default(),
                     statement_span: oxc_span::Span::new(0, 0),
                     source_span: oxc_span::Span::new(0, 0),
+                    visibility: VisibilityTag::None,
+                    expected_unused_reason: None,
                 },
                 target: ResolveResult::InternalModule(FileId(2)),
             }],
@@ -92,19 +91,11 @@ fn graph_re_export_chain_propagates_references() {
         ResolvedModule {
             file_id: FileId(2),
             path: PathBuf::from("/project/source.ts"),
-            exports: vec![fallow_types::extract::ExportInfo {
-                name: ExportName::Named("foo".to_string()),
-                local_name: Some("foo".to_string()),
-                is_type_only: false,
-                visibility: VisibilityTag::None,
-                expected_unused_reason: None,
-                span: oxc_span::Span::new(0, 20),
-                members: vec![],
-                is_side_effect_used: false,
-                super_class: None,
-                deprecated: false,
-                deprecated_reason: None,
-            }]
+            exports: vec![fallow_types::extract::ExportInfo::named(
+                "foo".to_string(),
+                false,
+                oxc_span::Span::new(0, 20),
+            )]
             .into(),
             ..Default::default()
         },
@@ -154,16 +145,11 @@ fn barrel_re_export_creates_export_symbol() {
             file_id: FileId(0),
             path: PathBuf::from("/project/entry.ts"),
             resolved_imports: vec![ResolvedImport {
-                info: ImportInfo {
-                    source: "./barrel".to_string(),
-                    imported_name: ImportedName::Named("foo".to_string()),
-                    local_name: "foo".to_string(),
-                    is_type_only: false,
-                    is_type_only_star: false,
-                    from_style: false,
-                    span: oxc_span::Span::new(0, 10),
-                    source_span: oxc_span::Span::default(),
-                },
+                info: ImportInfo::named("./barrel".to_string(), "foo".to_string()).with_spans(
+                    oxc_span::Span::new(0, 10),
+                    oxc_span::Span::default(),
+                    oxc_span::Span::default(),
+                ),
                 target: ResolveResult::InternalModule(FileId(1)),
             }],
             ..Default::default()
@@ -181,19 +167,11 @@ fn barrel_re_export_creates_export_symbol() {
         ResolvedModule {
             file_id: FileId(2),
             path: PathBuf::from("/project/source.ts"),
-            exports: vec![fallow_types::extract::ExportInfo {
-                name: ExportName::Named("foo".to_string()),
-                local_name: Some("foo".to_string()),
-                is_type_only: false,
-                visibility: VisibilityTag::None,
-                expected_unused_reason: None,
-                span: oxc_span::Span::new(0, 20),
-                members: vec![],
-                is_side_effect_used: false,
-                super_class: None,
-                deprecated: false,
-                deprecated_reason: None,
-            }]
+            exports: vec![fallow_types::extract::ExportInfo::named(
+                "foo".to_string(),
+                false,
+                oxc_span::Span::new(0, 20),
+            )]
             .into(),
             ..Default::default()
         },
@@ -260,16 +238,11 @@ fn barrel_unused_re_export_has_no_references() {
             file_id: FileId(0),
             path: PathBuf::from("/project/entry.ts"),
             resolved_imports: vec![ResolvedImport {
-                info: ImportInfo {
-                    source: "./barrel".to_string(),
-                    imported_name: ImportedName::Named("foo".to_string()),
-                    local_name: "foo".to_string(),
-                    is_type_only: false,
-                    is_type_only_star: false,
-                    from_style: false,
-                    span: oxc_span::Span::new(0, 10),
-                    source_span: oxc_span::Span::default(),
-                },
+                info: ImportInfo::named("./barrel".to_string(), "foo".to_string()).with_spans(
+                    oxc_span::Span::new(0, 10),
+                    oxc_span::Span::default(),
+                    oxc_span::Span::default(),
+                ),
                 target: ResolveResult::InternalModule(FileId(1)),
             }],
             ..Default::default()
@@ -287,6 +260,8 @@ fn barrel_unused_re_export_has_no_references() {
                         span: oxc_span::Span::default(),
                         statement_span: oxc_span::Span::new(0, 0),
                         source_span: oxc_span::Span::new(0, 0),
+                        visibility: VisibilityTag::None,
+                        expected_unused_reason: None,
                     },
                     target: ResolveResult::InternalModule(FileId(2)),
                 },
@@ -299,6 +274,8 @@ fn barrel_unused_re_export_has_no_references() {
                         span: oxc_span::Span::default(),
                         statement_span: oxc_span::Span::new(0, 0),
                         source_span: oxc_span::Span::new(0, 0),
+                        visibility: VisibilityTag::None,
+                        expected_unused_reason: None,
                     },
                     target: ResolveResult::InternalModule(FileId(2)),
                 },
@@ -309,32 +286,16 @@ fn barrel_unused_re_export_has_no_references() {
             file_id: FileId(2),
             path: PathBuf::from("/project/source.ts"),
             exports: vec![
-                fallow_types::extract::ExportInfo {
-                    name: ExportName::Named("foo".to_string()),
-                    local_name: Some("foo".to_string()),
-                    is_type_only: false,
-                    visibility: VisibilityTag::None,
-                    expected_unused_reason: None,
-                    span: oxc_span::Span::new(0, 20),
-                    members: vec![],
-                    is_side_effect_used: false,
-                    super_class: None,
-                    deprecated: false,
-                    deprecated_reason: None,
-                },
-                fallow_types::extract::ExportInfo {
-                    name: ExportName::Named("bar".to_string()),
-                    local_name: Some("bar".to_string()),
-                    is_type_only: false,
-                    visibility: VisibilityTag::None,
-                    expected_unused_reason: None,
-                    span: oxc_span::Span::new(25, 45),
-                    members: vec![],
-                    is_side_effect_used: false,
-                    super_class: None,
-                    deprecated: false,
-                    deprecated_reason: None,
-                },
+                fallow_types::extract::ExportInfo::named(
+                    "foo".to_string(),
+                    false,
+                    oxc_span::Span::new(0, 20),
+                ),
+                fallow_types::extract::ExportInfo::named(
+                    "bar".to_string(),
+                    false,
+                    oxc_span::Span::new(25, 45),
+                ),
             ]
             .into(),
             ..Default::default()
@@ -396,16 +357,13 @@ fn type_only_re_export_creates_type_only_export_symbol() {
             file_id: FileId(0),
             path: PathBuf::from("/project/entry.ts"),
             resolved_imports: vec![ResolvedImport {
-                info: ImportInfo {
-                    source: "./barrel".to_string(),
-                    imported_name: ImportedName::Named("UsedType".to_string()),
-                    local_name: "UsedType".to_string(),
-                    is_type_only: true,
-                    is_type_only_star: false,
-                    from_style: false,
-                    span: oxc_span::Span::new(0, 10),
-                    source_span: oxc_span::Span::default(),
-                },
+                info: ImportInfo::named("./barrel".to_string(), "UsedType".to_string())
+                    .with_spans(
+                        oxc_span::Span::new(0, 10),
+                        oxc_span::Span::default(),
+                        oxc_span::Span::default(),
+                    )
+                    .with_type_only(true),
                 target: ResolveResult::InternalModule(FileId(1)),
             }],
             ..Default::default()
@@ -423,6 +381,8 @@ fn type_only_re_export_creates_type_only_export_symbol() {
                         span: oxc_span::Span::default(),
                         statement_span: oxc_span::Span::new(0, 0),
                         source_span: oxc_span::Span::new(0, 0),
+                        visibility: VisibilityTag::None,
+                        expected_unused_reason: None,
                     },
                     target: ResolveResult::InternalModule(FileId(2)),
                 },
@@ -435,6 +395,8 @@ fn type_only_re_export_creates_type_only_export_symbol() {
                         span: oxc_span::Span::default(),
                         statement_span: oxc_span::Span::new(0, 0),
                         source_span: oxc_span::Span::new(0, 0),
+                        visibility: VisibilityTag::None,
+                        expected_unused_reason: None,
                     },
                     target: ResolveResult::InternalModule(FileId(2)),
                 },
@@ -445,32 +407,16 @@ fn type_only_re_export_creates_type_only_export_symbol() {
             file_id: FileId(2),
             path: PathBuf::from("/project/source.ts"),
             exports: vec![
-                fallow_types::extract::ExportInfo {
-                    name: ExportName::Named("UsedType".to_string()),
-                    local_name: Some("UsedType".to_string()),
-                    is_type_only: true,
-                    visibility: VisibilityTag::None,
-                    expected_unused_reason: None,
-                    span: oxc_span::Span::new(0, 20),
-                    members: vec![],
-                    is_side_effect_used: false,
-                    super_class: None,
-                    deprecated: false,
-                    deprecated_reason: None,
-                },
-                fallow_types::extract::ExportInfo {
-                    name: ExportName::Named("UnusedType".to_string()),
-                    local_name: Some("UnusedType".to_string()),
-                    is_type_only: true,
-                    visibility: VisibilityTag::None,
-                    expected_unused_reason: None,
-                    span: oxc_span::Span::new(25, 45),
-                    members: vec![],
-                    is_side_effect_used: false,
-                    super_class: None,
-                    deprecated: false,
-                    deprecated_reason: None,
-                },
+                fallow_types::extract::ExportInfo::named(
+                    "UsedType".to_string(),
+                    true,
+                    oxc_span::Span::new(0, 20),
+                ),
+                fallow_types::extract::ExportInfo::named(
+                    "UnusedType".to_string(),
+                    true,
+                    oxc_span::Span::new(25, 45),
+                ),
             ]
             .into(),
             ..Default::default()
@@ -534,16 +480,12 @@ fn default_re_export_creates_default_export_symbol() {
             file_id: FileId(0),
             path: PathBuf::from("/project/entry.ts"),
             resolved_imports: vec![ResolvedImport {
-                info: ImportInfo {
-                    source: "./barrel".to_string(),
-                    imported_name: ImportedName::Named("Accordion".to_string()),
-                    local_name: "Accordion".to_string(),
-                    is_type_only: false,
-                    is_type_only_star: false,
-                    from_style: false,
-                    span: oxc_span::Span::new(0, 10),
-                    source_span: oxc_span::Span::default(),
-                },
+                info: ImportInfo::named("./barrel".to_string(), "Accordion".to_string())
+                    .with_spans(
+                        oxc_span::Span::new(0, 10),
+                        oxc_span::Span::default(),
+                        oxc_span::Span::default(),
+                    ),
                 target: ResolveResult::InternalModule(FileId(1)),
             }],
             ..Default::default()
@@ -560,6 +502,7 @@ fn default_re_export_creates_default_export_symbol() {
                     span: oxc_span::Span::default(),
                     statement_span: oxc_span::Span::new(0, 0),
                     source_span: oxc_span::Span::new(0, 0),
+                    ..Default::default()
                 },
                 target: ResolveResult::InternalModule(FileId(2)),
             }],
@@ -568,19 +511,11 @@ fn default_re_export_creates_default_export_symbol() {
         ResolvedModule {
             file_id: FileId(2),
             path: PathBuf::from("/project/source.ts"),
-            exports: vec![fallow_types::extract::ExportInfo {
-                name: ExportName::Default,
-                local_name: None,
-                is_type_only: false,
-                visibility: VisibilityTag::None,
-                expected_unused_reason: None,
-                span: oxc_span::Span::new(0, 20),
-                members: vec![],
-                is_side_effect_used: false,
-                super_class: None,
-                deprecated: false,
-                deprecated_reason: None,
-            }]
+            exports: vec![fallow_types::extract::ExportInfo::new(
+                ExportName::Default,
+                false,
+                oxc_span::Span::new(0, 20),
+            )]
             .into(),
             ..Default::default()
         },
@@ -650,16 +585,11 @@ fn multi_level_re_export_chain_propagation() {
             file_id: FileId(0),
             path: PathBuf::from("/project/entry.ts"),
             resolved_imports: vec![ResolvedImport {
-                info: ImportInfo {
-                    source: "./barrel1".to_string(),
-                    imported_name: ImportedName::Named("foo".to_string()),
-                    local_name: "foo".to_string(),
-                    is_type_only: false,
-                    is_type_only_star: false,
-                    from_style: false,
-                    span: oxc_span::Span::new(0, 10),
-                    source_span: oxc_span::Span::default(),
-                },
+                info: ImportInfo::named("./barrel1".to_string(), "foo".to_string()).with_spans(
+                    oxc_span::Span::new(0, 10),
+                    oxc_span::Span::default(),
+                    oxc_span::Span::default(),
+                ),
                 target: ResolveResult::InternalModule(FileId(1)),
             }],
             ..Default::default()
@@ -676,6 +606,8 @@ fn multi_level_re_export_chain_propagation() {
                     span: oxc_span::Span::default(),
                     statement_span: oxc_span::Span::new(0, 0),
                     source_span: oxc_span::Span::new(0, 0),
+                    visibility: VisibilityTag::None,
+                    expected_unused_reason: None,
                 },
                 target: ResolveResult::InternalModule(FileId(2)),
             }],
@@ -693,6 +625,8 @@ fn multi_level_re_export_chain_propagation() {
                     span: oxc_span::Span::default(),
                     statement_span: oxc_span::Span::new(0, 0),
                     source_span: oxc_span::Span::new(0, 0),
+                    visibility: VisibilityTag::None,
+                    expected_unused_reason: None,
                 },
                 target: ResolveResult::InternalModule(FileId(3)),
             }],
@@ -701,19 +635,11 @@ fn multi_level_re_export_chain_propagation() {
         ResolvedModule {
             file_id: FileId(3),
             path: PathBuf::from("/project/source.ts"),
-            exports: vec![fallow_types::extract::ExportInfo {
-                name: ExportName::Named("foo".to_string()),
-                local_name: Some("foo".to_string()),
-                is_type_only: false,
-                visibility: VisibilityTag::None,
-                expected_unused_reason: None,
-                span: oxc_span::Span::new(0, 20),
-                members: vec![],
-                is_side_effect_used: false,
-                super_class: None,
-                deprecated: false,
-                deprecated_reason: None,
-            }]
+            exports: vec![fallow_types::extract::ExportInfo::named(
+                "foo".to_string(),
+                false,
+                oxc_span::Span::new(0, 20),
+            )]
             .into(),
             ..Default::default()
         },
@@ -756,124 +682,6 @@ fn multi_level_re_export_chain_propagation() {
 }
 
 #[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "the fixture names every ExportInfo field so a new field is a compile error here"
-)]
-fn entry_point_named_re_export_propagates_to_source() {
-    let files = vec![
-        DiscoveredFile {
-            id: FileId(0),
-            path: PathBuf::from("/project/src/index.js"),
-            size_bytes: 100,
-        },
-        DiscoveredFile {
-            id: FileId(1),
-            path: PathBuf::from("/project/src/render.js"),
-            size_bytes: 200,
-        },
-    ];
-
-    let entry_points = vec![EntryPoint {
-        path: PathBuf::from("/project/src/index.js"),
-        source: EntryPointSource::PackageJsonMain,
-    }];
-
-    let resolved_modules = vec![
-        ResolvedModule {
-            file_id: FileId(0),
-            path: PathBuf::from("/project/src/index.js"),
-            re_exports: vec![
-                ResolvedReExport {
-                    info: fallow_types::extract::ReExportInfo {
-                        source: "./render".to_string(),
-                        imported_name: "render".to_string(),
-                        exported_name: "render".to_string(),
-                        is_type_only: false,
-                        span: oxc_span::Span::default(),
-                        statement_span: oxc_span::Span::new(0, 0),
-                        source_span: oxc_span::Span::new(0, 0),
-                    },
-                    target: ResolveResult::InternalModule(FileId(1)),
-                },
-                ResolvedReExport {
-                    info: fallow_types::extract::ReExportInfo {
-                        source: "./render".to_string(),
-                        imported_name: "hydrate".to_string(),
-                        exported_name: "hydrate".to_string(),
-                        is_type_only: false,
-                        span: oxc_span::Span::default(),
-                        statement_span: oxc_span::Span::new(0, 0),
-                        source_span: oxc_span::Span::new(0, 0),
-                    },
-                    target: ResolveResult::InternalModule(FileId(1)),
-                },
-            ],
-            ..Default::default()
-        },
-        ResolvedModule {
-            file_id: FileId(1),
-            path: PathBuf::from("/project/src/render.js"),
-            exports: vec![
-                fallow_types::extract::ExportInfo {
-                    name: ExportName::Named("render".to_string()),
-                    local_name: Some("render".to_string()),
-                    is_type_only: false,
-                    visibility: VisibilityTag::None,
-                    expected_unused_reason: None,
-                    span: oxc_span::Span::new(0, 30),
-                    members: vec![],
-                    is_side_effect_used: false,
-                    super_class: None,
-                    deprecated: false,
-                    deprecated_reason: None,
-                },
-                fallow_types::extract::ExportInfo {
-                    name: ExportName::Named("hydrate".to_string()),
-                    local_name: Some("hydrate".to_string()),
-                    is_type_only: false,
-                    visibility: VisibilityTag::None,
-                    expected_unused_reason: None,
-                    span: oxc_span::Span::new(35, 65),
-                    members: vec![],
-                    is_side_effect_used: false,
-                    super_class: None,
-                    deprecated: false,
-                    deprecated_reason: None,
-                },
-            ]
-            .into(),
-            ..Default::default()
-        },
-    ];
-
-    let graph = ModuleGraph::build(&resolved_modules, &entry_points, &files);
-
-    assert!(graph.modules[0].is_entry_point());
-
-    let render_module = &graph.modules[1];
-    let render_export = render_module
-        .exports
-        .iter()
-        .find(|e| e.name.to_string() == "render")
-        .expect("render.js should have render export");
-    assert!(
-        !render_export.references.is_empty(),
-        "render should be marked as used via entry point re-export"
-    );
-
-    let hydrate_export = render_module
-        .exports
-        .iter()
-        .find(|e| e.name.to_string() == "hydrate")
-        .expect("render.js should have hydrate export");
-    assert!(
-        !hydrate_export.references.is_empty(),
-        "hydrate should be marked as used via entry point re-export"
-    );
-}
-
-#[test]
 fn entry_point_star_re_export_propagates_to_source() {
     let files = vec![
         DiscoveredFile {
@@ -906,6 +714,8 @@ fn entry_point_star_re_export_propagates_to_source() {
                     span: oxc_span::Span::default(),
                     statement_span: oxc_span::Span::new(0, 0),
                     source_span: oxc_span::Span::new(0, 0),
+                    visibility: VisibilityTag::None,
+                    expected_unused_reason: None,
                 },
                 target: ResolveResult::InternalModule(FileId(1)),
             }],
@@ -915,32 +725,16 @@ fn entry_point_star_re_export_propagates_to_source() {
             file_id: FileId(1),
             path: PathBuf::from("/project/src/utils.js"),
             exports: vec![
-                fallow_types::extract::ExportInfo {
-                    name: ExportName::Named("foo".to_string()),
-                    local_name: Some("foo".to_string()),
-                    is_type_only: false,
-                    visibility: VisibilityTag::None,
-                    expected_unused_reason: None,
-                    span: oxc_span::Span::new(0, 20),
-                    members: vec![],
-                    is_side_effect_used: false,
-                    super_class: None,
-                    deprecated: false,
-                    deprecated_reason: None,
-                },
-                fallow_types::extract::ExportInfo {
-                    name: ExportName::Named("bar".to_string()),
-                    local_name: Some("bar".to_string()),
-                    is_type_only: false,
-                    visibility: VisibilityTag::None,
-                    expected_unused_reason: None,
-                    span: oxc_span::Span::new(25, 45),
-                    members: vec![],
-                    is_side_effect_used: false,
-                    super_class: None,
-                    deprecated: false,
-                    deprecated_reason: None,
-                },
+                fallow_types::extract::ExportInfo::named(
+                    "foo".to_string(),
+                    false,
+                    oxc_span::Span::new(0, 20),
+                ),
+                fallow_types::extract::ExportInfo::named(
+                    "bar".to_string(),
+                    false,
+                    oxc_span::Span::new(25, 45),
+                ),
             ]
             .into(),
             ..Default::default()
@@ -990,6 +784,8 @@ fn entry_point_type_star_credits_value_backed_type_binding() {
                     span: oxc_span::Span::default(),
                     statement_span: oxc_span::Span::default(),
                     source_span: oxc_span::Span::default(),
+                    visibility: VisibilityTag::None,
+                    expected_unused_reason: None,
                 },
                 target: ResolveResult::InternalModule(FileId(1)),
             }],
@@ -1055,6 +851,8 @@ fn entry_point_star_re_export_does_not_mark_default_as_used() {
                     span: oxc_span::Span::default(),
                     statement_span: oxc_span::Span::new(0, 0),
                     source_span: oxc_span::Span::new(0, 0),
+                    visibility: VisibilityTag::None,
+                    expected_unused_reason: None,
                 },
                 target: ResolveResult::InternalModule(FileId(1)),
             }],
@@ -1064,32 +862,16 @@ fn entry_point_star_re_export_does_not_mark_default_as_used() {
             file_id: FileId(1),
             path: PathBuf::from("/project/src/utils.js"),
             exports: vec![
-                fallow_types::extract::ExportInfo {
-                    name: ExportName::Named("foo".to_string()),
-                    local_name: Some("foo".to_string()),
-                    is_type_only: false,
-                    visibility: VisibilityTag::None,
-                    expected_unused_reason: None,
-                    span: oxc_span::Span::new(0, 20),
-                    members: vec![],
-                    is_side_effect_used: false,
-                    super_class: None,
-                    deprecated: false,
-                    deprecated_reason: None,
-                },
-                fallow_types::extract::ExportInfo {
-                    name: ExportName::Default,
-                    local_name: None,
-                    is_type_only: false,
-                    visibility: VisibilityTag::None,
-                    expected_unused_reason: None,
-                    span: oxc_span::Span::new(25, 45),
-                    members: vec![],
-                    is_side_effect_used: false,
-                    super_class: None,
-                    deprecated: false,
-                    deprecated_reason: None,
-                },
+                fallow_types::extract::ExportInfo::named(
+                    "foo".to_string(),
+                    false,
+                    oxc_span::Span::new(0, 20),
+                ),
+                fallow_types::extract::ExportInfo::new(
+                    ExportName::Default,
+                    false,
+                    oxc_span::Span::new(25, 45),
+                ),
             ]
             .into(),
             ..Default::default()
@@ -1156,8 +938,7 @@ fn entry_point_multi_level_named_re_export_chain() {
                     exported_name: "foo".to_string(),
                     is_type_only: false,
                     span: oxc_span::Span::default(),
-                    statement_span: oxc_span::Span::new(0, 0),
-                    source_span: oxc_span::Span::new(0, 0),
+                    ..Default::default()
                 },
                 target: ResolveResult::InternalModule(FileId(1)),
             }],
@@ -1173,8 +954,7 @@ fn entry_point_multi_level_named_re_export_chain() {
                     exported_name: "foo".to_string(),
                     is_type_only: false,
                     span: oxc_span::Span::default(),
-                    statement_span: oxc_span::Span::new(0, 0),
-                    source_span: oxc_span::Span::new(0, 0),
+                    ..Default::default()
                 },
                 target: ResolveResult::InternalModule(FileId(2)),
             }],
@@ -1183,19 +963,11 @@ fn entry_point_multi_level_named_re_export_chain() {
         ResolvedModule {
             file_id: FileId(2),
             path: PathBuf::from("/project/src/source.ts"),
-            exports: vec![fallow_types::extract::ExportInfo {
-                name: ExportName::Named("foo".to_string()),
-                local_name: Some("foo".to_string()),
-                is_type_only: false,
-                visibility: VisibilityTag::None,
-                expected_unused_reason: None,
-                span: oxc_span::Span::new(0, 20),
-                members: vec![],
-                is_side_effect_used: false,
-                super_class: None,
-                deprecated: false,
-                deprecated_reason: None,
-            }]
+            exports: vec![fallow_types::extract::ExportInfo::named(
+                "foo".to_string(),
+                false,
+                oxc_span::Span::new(0, 20),
+            )]
             .into(),
             ..Default::default()
         },
@@ -1265,16 +1037,11 @@ fn star_re_export_through_multiple_barrel_layers() {
             file_id: FileId(0),
             path: PathBuf::from("/project/consumer.ts"),
             resolved_imports: vec![ResolvedImport {
-                info: ImportInfo {
-                    source: "./barrel_a".to_string(),
-                    imported_name: ImportedName::Named("foo".to_string()),
-                    local_name: "foo".to_string(),
-                    is_type_only: false,
-                    is_type_only_star: false,
-                    from_style: false,
-                    span: oxc_span::Span::new(0, 10),
-                    source_span: oxc_span::Span::default(),
-                },
+                info: ImportInfo::named("./barrel_a".to_string(), "foo".to_string()).with_spans(
+                    oxc_span::Span::new(0, 10),
+                    oxc_span::Span::default(),
+                    oxc_span::Span::default(),
+                ),
                 target: ResolveResult::InternalModule(FileId(1)),
             }],
             ..Default::default()
@@ -1291,6 +1058,8 @@ fn star_re_export_through_multiple_barrel_layers() {
                     span: oxc_span::Span::default(),
                     statement_span: oxc_span::Span::new(0, 0),
                     source_span: oxc_span::Span::new(0, 0),
+                    visibility: VisibilityTag::None,
+                    expected_unused_reason: None,
                 },
                 target: ResolveResult::InternalModule(FileId(2)),
             }],
@@ -1308,6 +1077,8 @@ fn star_re_export_through_multiple_barrel_layers() {
                     span: oxc_span::Span::default(),
                     statement_span: oxc_span::Span::new(0, 0),
                     source_span: oxc_span::Span::new(0, 0),
+                    visibility: VisibilityTag::None,
+                    expected_unused_reason: None,
                 },
                 target: ResolveResult::InternalModule(FileId(3)),
             }],
@@ -1317,32 +1088,16 @@ fn star_re_export_through_multiple_barrel_layers() {
             file_id: FileId(3),
             path: PathBuf::from("/project/source.ts"),
             exports: vec![
-                fallow_types::extract::ExportInfo {
-                    name: ExportName::Named("foo".to_string()),
-                    local_name: Some("foo".to_string()),
-                    is_type_only: false,
-                    visibility: VisibilityTag::None,
-                    expected_unused_reason: None,
-                    span: oxc_span::Span::new(0, 20),
-                    members: vec![],
-                    is_side_effect_used: false,
-                    super_class: None,
-                    deprecated: false,
-                    deprecated_reason: None,
-                },
-                fallow_types::extract::ExportInfo {
-                    name: ExportName::Named("bar".to_string()),
-                    local_name: Some("bar".to_string()),
-                    is_type_only: false,
-                    visibility: VisibilityTag::None,
-                    expected_unused_reason: None,
-                    span: oxc_span::Span::new(25, 45),
-                    members: vec![],
-                    is_side_effect_used: false,
-                    super_class: None,
-                    deprecated: false,
-                    deprecated_reason: None,
-                },
+                fallow_types::extract::ExportInfo::named(
+                    "foo".to_string(),
+                    false,
+                    oxc_span::Span::new(0, 20),
+                ),
+                fallow_types::extract::ExportInfo::named(
+                    "bar".to_string(),
+                    false,
+                    oxc_span::Span::new(25, 45),
+                ),
             ]
             .into(),
             ..Default::default()
@@ -1437,19 +1192,11 @@ fn entry_point_star_re_export_through_multiple_barrel_layers() {
         ResolvedModule {
             file_id: FileId(3),
             path: PathBuf::from("/project/source.ts"),
-            exports: vec![fallow_types::extract::ExportInfo {
-                name: ExportName::Named("foo".to_string()),
-                local_name: Some("foo".to_string()),
-                is_type_only: false,
-                visibility: VisibilityTag::None,
-                expected_unused_reason: None,
-                span: oxc_span::Span::new(0, 20),
-                members: vec![],
-                is_side_effect_used: false,
-                super_class: None,
-                deprecated: false,
-                deprecated_reason: None,
-            }]
+            exports: vec![fallow_types::extract::ExportInfo::named(
+                "foo".to_string(),
+                false,
+                oxc_span::Span::new(0, 20),
+            )]
             .into(),
             ..Default::default()
         },
@@ -1498,16 +1245,11 @@ fn named_re_export_with_rename() {
             file_id: FileId(0),
             path: PathBuf::from("/project/consumer.ts"),
             resolved_imports: vec![ResolvedImport {
-                info: ImportInfo {
-                    source: "./barrel".to_string(),
-                    imported_name: ImportedName::Named("bar".to_string()),
-                    local_name: "bar".to_string(),
-                    is_type_only: false,
-                    is_type_only_star: false,
-                    from_style: false,
-                    span: oxc_span::Span::new(0, 10),
-                    source_span: oxc_span::Span::default(),
-                },
+                info: ImportInfo::named("./barrel".to_string(), "bar".to_string()).with_spans(
+                    oxc_span::Span::new(0, 10),
+                    oxc_span::Span::default(),
+                    oxc_span::Span::default(),
+                ),
                 target: ResolveResult::InternalModule(FileId(1)),
             }],
             ..Default::default()
@@ -1524,6 +1266,7 @@ fn named_re_export_with_rename() {
                     span: oxc_span::Span::default(),
                     statement_span: oxc_span::Span::new(0, 0),
                     source_span: oxc_span::Span::new(0, 0),
+                    ..Default::default()
                 },
                 target: ResolveResult::InternalModule(FileId(2)),
             }],
@@ -1532,19 +1275,11 @@ fn named_re_export_with_rename() {
         ResolvedModule {
             file_id: FileId(2),
             path: PathBuf::from("/project/source.ts"),
-            exports: vec![fallow_types::extract::ExportInfo {
-                name: ExportName::Named("foo".to_string()),
-                local_name: Some("foo".to_string()),
-                is_type_only: false,
-                visibility: VisibilityTag::None,
-                expected_unused_reason: None,
-                span: oxc_span::Span::new(0, 20),
-                members: vec![],
-                is_side_effect_used: false,
-                super_class: None,
-                deprecated: false,
-                deprecated_reason: None,
-            }]
+            exports: vec![fallow_types::extract::ExportInfo::named(
+                "foo".to_string(),
+                false,
+                oxc_span::Span::new(0, 20),
+            )]
             .into(),
             ..Default::default()
         },
@@ -1608,6 +1343,8 @@ fn entry_point_star_re_export_source_has_only_default() {
                     span: oxc_span::Span::default(),
                     statement_span: oxc_span::Span::new(0, 0),
                     source_span: oxc_span::Span::new(0, 0),
+                    visibility: VisibilityTag::None,
+                    expected_unused_reason: None,
                 },
                 target: ResolveResult::InternalModule(FileId(1)),
             }],
@@ -1616,19 +1353,11 @@ fn entry_point_star_re_export_source_has_only_default() {
         ResolvedModule {
             file_id: FileId(1),
             path: PathBuf::from("/project/src/source.js"),
-            exports: vec![fallow_types::extract::ExportInfo {
-                name: ExportName::Default,
-                local_name: None,
-                is_type_only: false,
-                visibility: VisibilityTag::None,
-                expected_unused_reason: None,
-                span: oxc_span::Span::new(0, 20),
-                members: vec![],
-                is_side_effect_used: false,
-                super_class: None,
-                deprecated: false,
-                deprecated_reason: None,
-            }]
+            exports: vec![fallow_types::extract::ExportInfo::new(
+                ExportName::Default,
+                false,
+                oxc_span::Span::new(0, 20),
+            )]
             .into(),
             ..Default::default()
         },
@@ -1647,89 +1376,6 @@ fn entry_point_star_re_export_source_has_only_default() {
         "default export should NOT be marked used — export * skips default, \
          and source has no named exports to propagate"
     );
-}
-
-#[test]
-fn cycle_detection_does_not_infinite_loop() {
-    let files = vec![
-        DiscoveredFile {
-            id: FileId(0),
-            path: PathBuf::from("/project/a.ts"),
-            size_bytes: 50,
-        },
-        DiscoveredFile {
-            id: FileId(1),
-            path: PathBuf::from("/project/b.ts"),
-            size_bytes: 50,
-        },
-        DiscoveredFile {
-            id: FileId(2),
-            path: PathBuf::from("/project/consumer.ts"),
-            size_bytes: 100,
-        },
-    ];
-
-    let entry_points = vec![EntryPoint {
-        path: PathBuf::from("/project/consumer.ts"),
-        source: EntryPointSource::PackageJsonMain,
-    }];
-
-    let resolved_modules = vec![
-        ResolvedModule {
-            file_id: FileId(0),
-            path: PathBuf::from("/project/a.ts"),
-            re_exports: vec![ResolvedReExport {
-                info: fallow_types::extract::ReExportInfo {
-                    source: "./b".to_string(),
-                    imported_name: "foo".to_string(),
-                    exported_name: "foo".to_string(),
-                    is_type_only: false,
-                    span: oxc_span::Span::default(),
-                    statement_span: oxc_span::Span::new(0, 0),
-                    source_span: oxc_span::Span::new(0, 0),
-                },
-                target: ResolveResult::InternalModule(FileId(1)),
-            }],
-            ..Default::default()
-        },
-        ResolvedModule {
-            file_id: FileId(1),
-            path: PathBuf::from("/project/b.ts"),
-            re_exports: vec![ResolvedReExport {
-                info: fallow_types::extract::ReExportInfo {
-                    source: "./a".to_string(),
-                    imported_name: "foo".to_string(),
-                    exported_name: "foo".to_string(),
-                    is_type_only: false,
-                    span: oxc_span::Span::default(),
-                    statement_span: oxc_span::Span::new(0, 0),
-                    source_span: oxc_span::Span::new(0, 0),
-                },
-                target: ResolveResult::InternalModule(FileId(0)),
-            }],
-            ..Default::default()
-        },
-        ResolvedModule {
-            file_id: FileId(2),
-            path: PathBuf::from("/project/consumer.ts"),
-            resolved_imports: vec![ResolvedImport {
-                info: ImportInfo {
-                    source: "./a".to_string(),
-                    imported_name: ImportedName::Named("foo".to_string()),
-                    local_name: "foo".to_string(),
-                    is_type_only: false,
-                    is_type_only_star: false,
-                    from_style: false,
-                    span: oxc_span::Span::new(0, 10),
-                    source_span: oxc_span::Span::default(),
-                },
-                target: ResolveResult::InternalModule(FileId(0)),
-            }],
-            ..Default::default()
-        },
-    ];
-
-    let _graph = ModuleGraph::build(&resolved_modules, &entry_points, &files);
 }
 
 #[test]
@@ -1761,20 +1407,7 @@ fn star_re_export_cycle_terminates() {
         ResolvedModule {
             file_id: FileId(0),
             path: PathBuf::from("/project/a.ts"),
-            exports: vec![fallow_types::extract::ExportInfo {
-                name: ExportName::Named("x".to_string()),
-                local_name: Some("x".to_string()),
-                is_type_only: false,
-                visibility: VisibilityTag::None,
-                expected_unused_reason: None,
-                span: oxc_span::Span::new(0, 10),
-                members: vec![],
-                is_side_effect_used: false,
-                super_class: None,
-                deprecated: false,
-                deprecated_reason: None,
-            }]
-            .into(),
+            exports: vec![super::test_support::export("x")].into(),
             re_exports: vec![ResolvedReExport {
                 info: fallow_types::extract::ReExportInfo {
                     source: "./b".to_string(),
@@ -1784,6 +1417,8 @@ fn star_re_export_cycle_terminates() {
                     span: oxc_span::Span::default(),
                     statement_span: oxc_span::Span::new(0, 0),
                     source_span: oxc_span::Span::new(0, 0),
+                    visibility: VisibilityTag::None,
+                    expected_unused_reason: None,
                 },
                 target: ResolveResult::InternalModule(FileId(1)),
             }],
@@ -1801,6 +1436,8 @@ fn star_re_export_cycle_terminates() {
                     span: oxc_span::Span::default(),
                     statement_span: oxc_span::Span::new(0, 0),
                     source_span: oxc_span::Span::new(0, 0),
+                    visibility: VisibilityTag::None,
+                    expected_unused_reason: None,
                 },
                 target: ResolveResult::InternalModule(FileId(0)),
             }],
@@ -1810,16 +1447,11 @@ fn star_re_export_cycle_terminates() {
             file_id: FileId(2),
             path: PathBuf::from("/project/consumer.ts"),
             resolved_imports: vec![ResolvedImport {
-                info: ImportInfo {
-                    source: "./a".to_string(),
-                    imported_name: ImportedName::Named("x".to_string()),
-                    local_name: "x".to_string(),
-                    is_type_only: false,
-                    is_type_only_star: false,
-                    from_style: false,
-                    span: oxc_span::Span::new(0, 10),
-                    source_span: oxc_span::Span::default(),
-                },
+                info: ImportInfo::named("./a".to_string(), "x".to_string()).with_spans(
+                    oxc_span::Span::new(0, 10),
+                    oxc_span::Span::default(),
+                    oxc_span::Span::default(),
+                ),
                 target: ResolveResult::InternalModule(FileId(0)),
             }],
             ..Default::default()
@@ -1875,29 +1507,19 @@ fn mixed_star_and_named_re_exports_from_same_source() {
             path: PathBuf::from("/project/consumer.ts"),
             resolved_imports: vec![
                 ResolvedImport {
-                    info: ImportInfo {
-                        source: "./barrel".to_string(),
-                        imported_name: ImportedName::Named("foo".to_string()),
-                        local_name: "foo".to_string(),
-                        is_type_only: false,
-                        is_type_only_star: false,
-                        from_style: false,
-                        span: oxc_span::Span::new(0, 10),
-                        source_span: oxc_span::Span::default(),
-                    },
+                    info: ImportInfo::named("./barrel".to_string(), "foo".to_string()).with_spans(
+                        oxc_span::Span::new(0, 10),
+                        oxc_span::Span::default(),
+                        oxc_span::Span::default(),
+                    ),
                     target: ResolveResult::InternalModule(FileId(1)),
                 },
                 ResolvedImport {
-                    info: ImportInfo {
-                        source: "./barrel".to_string(),
-                        imported_name: ImportedName::Named("bar".to_string()),
-                        local_name: "bar".to_string(),
-                        is_type_only: false,
-                        is_type_only_star: false,
-                        from_style: false,
-                        span: oxc_span::Span::new(15, 25),
-                        source_span: oxc_span::Span::default(),
-                    },
+                    info: ImportInfo::named("./barrel".to_string(), "bar".to_string()).with_spans(
+                        oxc_span::Span::new(15, 25),
+                        oxc_span::Span::default(),
+                        oxc_span::Span::default(),
+                    ),
                     target: ResolveResult::InternalModule(FileId(1)),
                 },
             ],
@@ -1916,6 +1538,8 @@ fn mixed_star_and_named_re_exports_from_same_source() {
                         span: oxc_span::Span::default(),
                         statement_span: oxc_span::Span::new(0, 0),
                         source_span: oxc_span::Span::new(0, 0),
+                        visibility: VisibilityTag::None,
+                        expected_unused_reason: None,
                     },
                     target: ResolveResult::InternalModule(FileId(2)),
                 },
@@ -1928,6 +1552,8 @@ fn mixed_star_and_named_re_exports_from_same_source() {
                         span: oxc_span::Span::default(),
                         statement_span: oxc_span::Span::new(0, 0),
                         source_span: oxc_span::Span::new(0, 0),
+                        visibility: VisibilityTag::None,
+                        expected_unused_reason: None,
                     },
                     target: ResolveResult::InternalModule(FileId(2)),
                 },
@@ -1938,32 +1564,16 @@ fn mixed_star_and_named_re_exports_from_same_source() {
             file_id: FileId(2),
             path: PathBuf::from("/project/source.ts"),
             exports: vec![
-                fallow_types::extract::ExportInfo {
-                    name: ExportName::Named("foo".to_string()),
-                    local_name: Some("foo".to_string()),
-                    is_type_only: false,
-                    visibility: VisibilityTag::None,
-                    expected_unused_reason: None,
-                    span: oxc_span::Span::new(0, 20),
-                    members: vec![],
-                    is_side_effect_used: false,
-                    super_class: None,
-                    deprecated: false,
-                    deprecated_reason: None,
-                },
-                fallow_types::extract::ExportInfo {
-                    name: ExportName::Named("baz".to_string()),
-                    local_name: Some("baz".to_string()),
-                    is_type_only: false,
-                    visibility: VisibilityTag::None,
-                    expected_unused_reason: None,
-                    span: oxc_span::Span::new(25, 45),
-                    members: vec![],
-                    is_side_effect_used: false,
-                    super_class: None,
-                    deprecated: false,
-                    deprecated_reason: None,
-                },
+                fallow_types::extract::ExportInfo::named(
+                    "foo".to_string(),
+                    false,
+                    oxc_span::Span::new(0, 20),
+                ),
+                fallow_types::extract::ExportInfo::named(
+                    "baz".to_string(),
+                    false,
+                    oxc_span::Span::new(25, 45),
+                ),
             ]
             .into(),
             ..Default::default()
@@ -2033,6 +1643,8 @@ fn entry_point_named_re_export_no_in_graph_consumers_multiple_exports() {
                         span: oxc_span::Span::default(),
                         statement_span: oxc_span::Span::new(0, 0),
                         source_span: oxc_span::Span::new(0, 0),
+                        visibility: VisibilityTag::None,
+                        expected_unused_reason: None,
                     },
                     target: ResolveResult::InternalModule(FileId(1)),
                 },
@@ -2045,6 +1657,8 @@ fn entry_point_named_re_export_no_in_graph_consumers_multiple_exports() {
                         span: oxc_span::Span::default(),
                         statement_span: oxc_span::Span::new(0, 0),
                         source_span: oxc_span::Span::new(0, 0),
+                        visibility: VisibilityTag::None,
+                        expected_unused_reason: None,
                     },
                     target: ResolveResult::InternalModule(FileId(1)),
                 },
@@ -2055,45 +1669,21 @@ fn entry_point_named_re_export_no_in_graph_consumers_multiple_exports() {
             file_id: FileId(1),
             path: PathBuf::from("/project/src/lib.ts"),
             exports: vec![
-                fallow_types::extract::ExportInfo {
-                    name: ExportName::Named("create".to_string()),
-                    local_name: Some("create".to_string()),
-                    is_type_only: false,
-                    visibility: VisibilityTag::None,
-                    expected_unused_reason: None,
-                    span: oxc_span::Span::new(0, 30),
-                    members: vec![],
-                    is_side_effect_used: false,
-                    super_class: None,
-                    deprecated: false,
-                    deprecated_reason: None,
-                },
-                fallow_types::extract::ExportInfo {
-                    name: ExportName::Named("destroy".to_string()),
-                    local_name: Some("destroy".to_string()),
-                    is_type_only: false,
-                    visibility: VisibilityTag::None,
-                    expected_unused_reason: None,
-                    span: oxc_span::Span::new(35, 65),
-                    members: vec![],
-                    is_side_effect_used: false,
-                    super_class: None,
-                    deprecated: false,
-                    deprecated_reason: None,
-                },
-                fallow_types::extract::ExportInfo {
-                    name: ExportName::Named("internal_helper".to_string()),
-                    local_name: Some("internal_helper".to_string()),
-                    is_type_only: false,
-                    visibility: VisibilityTag::None,
-                    expected_unused_reason: None,
-                    span: oxc_span::Span::new(70, 100),
-                    members: vec![],
-                    is_side_effect_used: false,
-                    super_class: None,
-                    deprecated: false,
-                    deprecated_reason: None,
-                },
+                fallow_types::extract::ExportInfo::named(
+                    "create".to_string(),
+                    false,
+                    oxc_span::Span::new(0, 30),
+                ),
+                fallow_types::extract::ExportInfo::named(
+                    "destroy".to_string(),
+                    false,
+                    oxc_span::Span::new(35, 65),
+                ),
+                fallow_types::extract::ExportInfo::named(
+                    "internal_helper".to_string(),
+                    false,
+                    oxc_span::Span::new(70, 100),
+                ),
             ]
             .into(),
             ..Default::default()
@@ -2135,185 +1725,12 @@ fn entry_point_named_re_export_no_in_graph_consumers_multiple_exports() {
     );
 }
 
-#[test]
-fn entry_point_star_re_export_skips_default() {
-    let files = vec![
-        DiscoveredFile {
-            id: FileId(0),
-            path: PathBuf::from("/project/index.ts"),
-            size_bytes: 100,
-        },
-        DiscoveredFile {
-            id: FileId(1),
-            path: PathBuf::from("/project/source.ts"),
-            size_bytes: 50,
-        },
-    ];
-    let entry_points = vec![EntryPoint {
-        path: PathBuf::from("/project/index.ts"),
-        source: EntryPointSource::PackageJsonMain,
-    }];
-    let resolved_modules = vec![
-        ResolvedModule {
-            file_id: FileId(0),
-            path: PathBuf::from("/project/index.ts"),
-            re_exports: vec![ResolvedReExport {
-                info: fallow_types::extract::ReExportInfo {
-                    source: "./source".to_string(),
-                    imported_name: "*".to_string(),
-                    exported_name: "*".to_string(),
-                    is_type_only: false,
-                    span: oxc_span::Span::default(),
-                    statement_span: oxc_span::Span::new(0, 0),
-                    source_span: oxc_span::Span::new(0, 0),
-                },
-                target: ResolveResult::InternalModule(FileId(1)),
-            }],
-            ..Default::default()
-        },
-        ResolvedModule {
-            file_id: FileId(1),
-            path: PathBuf::from("/project/source.ts"),
-            exports: vec![
-                fallow_types::extract::ExportInfo {
-                    name: ExportName::Default,
-                    local_name: None,
-                    is_type_only: false,
-                    visibility: VisibilityTag::None,
-                    expected_unused_reason: None,
-                    span: oxc_span::Span::new(0, 20),
-                    members: vec![],
-                    is_side_effect_used: false,
-                    super_class: None,
-                    deprecated: false,
-                    deprecated_reason: None,
-                },
-                fallow_types::extract::ExportInfo {
-                    name: ExportName::Named("named".to_string()),
-                    local_name: Some("named".to_string()),
-                    is_type_only: false,
-                    visibility: VisibilityTag::None,
-                    expected_unused_reason: None,
-                    span: oxc_span::Span::new(25, 45),
-                    members: vec![],
-                    is_side_effect_used: false,
-                    super_class: None,
-                    deprecated: false,
-                    deprecated_reason: None,
-                },
-            ]
-            .into(),
-            ..Default::default()
-        },
-    ];
-
-    let graph = ModuleGraph::build(&resolved_modules, &entry_points, &files);
-    let source = &graph.modules[1];
-
-    let default_export = source
-        .exports
-        .iter()
-        .find(|e| matches!(e.name, ExportName::Default))
-        .unwrap();
-    assert!(
-        default_export.references.is_empty(),
-        "default export should NOT be marked as used by `export *` (ES spec)"
-    );
-
-    let named_export = source
-        .exports
-        .iter()
-        .find(|e| e.name.to_string() == "named")
-        .unwrap();
-    assert!(
-        !named_export.references.is_empty(),
-        "named export should be marked as used by entry point `export *`"
-    );
-}
-
-#[test]
-fn no_re_exports_skips_chain_resolution() {
-    let files = vec![
-        DiscoveredFile {
-            id: FileId(0),
-            path: PathBuf::from("/project/entry.ts"),
-            size_bytes: 100,
-        },
-        DiscoveredFile {
-            id: FileId(1),
-            path: PathBuf::from("/project/utils.ts"),
-            size_bytes: 50,
-        },
-    ];
-    let entry_points = vec![EntryPoint {
-        path: PathBuf::from("/project/entry.ts"),
-        source: EntryPointSource::PackageJsonMain,
-    }];
-    let resolved_modules = vec![
-        ResolvedModule {
-            file_id: FileId(0),
-            path: PathBuf::from("/project/entry.ts"),
-            resolved_imports: vec![ResolvedImport {
-                info: ImportInfo {
-                    source: "./utils".to_string(),
-                    imported_name: ImportedName::Named("foo".to_string()),
-                    local_name: "foo".to_string(),
-                    is_type_only: false,
-                    is_type_only_star: false,
-                    from_style: false,
-                    span: oxc_span::Span::new(0, 10),
-                    source_span: oxc_span::Span::default(),
-                },
-                target: ResolveResult::InternalModule(FileId(1)),
-            }],
-            ..Default::default()
-        },
-        ResolvedModule {
-            file_id: FileId(1),
-            path: PathBuf::from("/project/utils.ts"),
-            exports: vec![fallow_types::extract::ExportInfo {
-                name: ExportName::Named("foo".to_string()),
-                local_name: Some("foo".to_string()),
-                is_type_only: false,
-                visibility: VisibilityTag::None,
-                expected_unused_reason: None,
-                span: oxc_span::Span::new(0, 20),
-                members: vec![],
-                is_side_effect_used: false,
-                super_class: None,
-                deprecated: false,
-                deprecated_reason: None,
-            }]
-            .into(),
-            ..Default::default()
-        },
-    ];
-
-    let graph = ModuleGraph::build(&resolved_modules, &entry_points, &files);
-    let utils = &graph.modules[1];
-    let foo = utils
-        .exports
-        .iter()
-        .find(|e| e.name.to_string() == "foo")
-        .unwrap();
-    assert_eq!(foo.references.len(), 1);
-    assert_eq!(foo.references[0].from_file, FileId(0));
-}
-
 fn fan_out_export(name: String) -> fallow_types::extract::ExportInfo {
-    fallow_types::extract::ExportInfo {
-        name: ExportName::Named(name),
-        local_name: None,
-        is_type_only: false,
-        visibility: VisibilityTag::None,
-        expected_unused_reason: None,
-        span: oxc_span::Span::new(0, 10),
-        members: vec![],
-        is_side_effect_used: false,
-        super_class: None,
-        deprecated: false,
-        deprecated_reason: None,
-    }
+    fallow_types::extract::ExportInfo::new(
+        ExportName::Named(name),
+        false,
+        oxc_span::Span::new(0, 10),
+    )
 }
 
 /// A root barrel that `export *`s `packages` package barrels, each of which
@@ -2342,16 +1759,7 @@ fn star_fan_out_graph(packages: u32) -> ModuleGraph {
             path: PathBuf::from("/project/main.ts"),
             resolved_imports: (0..packages)
                 .map(|package| ResolvedImport {
-                    info: ImportInfo {
-                        source: "./packages".to_string(),
-                        imported_name: ImportedName::Named(format!("p{package}")),
-                        local_name: format!("p{package}"),
-                        is_type_only: false,
-                        is_type_only_star: false,
-                        from_style: false,
-                        span: oxc_span::Span::default(),
-                        source_span: oxc_span::Span::default(),
-                    },
+                    info: ImportInfo::named("./packages".to_string(), format!("p{package}")),
                     target: ResolveResult::InternalModule(root),
                 })
                 .collect(),
@@ -2489,16 +1897,11 @@ fn star_re_export_many_consumers_no_quadratic_blowup() {
             file_id: FileId(i as u32),
             path: PathBuf::from(format!("/project/consumer{i}.ts")),
             resolved_imports: vec![ResolvedImport {
-                info: ImportInfo {
-                    source: "./barrel".to_string(),
-                    imported_name: ImportedName::Named("shared".to_string()),
-                    local_name: "shared".to_string(),
-                    is_type_only: false,
-                    is_type_only_star: false,
-                    from_style: false,
-                    span: oxc_span::Span::new(0, 10),
-                    source_span: oxc_span::Span::default(),
-                },
+                info: ImportInfo::named("./barrel".to_string(), "shared".to_string()).with_spans(
+                    oxc_span::Span::new(0, 10),
+                    oxc_span::Span::default(),
+                    oxc_span::Span::default(),
+                ),
                 target: ResolveResult::InternalModule(barrel_id),
             }],
             ..Default::default()
@@ -2517,6 +1920,8 @@ fn star_re_export_many_consumers_no_quadratic_blowup() {
                 span: oxc_span::Span::default(),
                 statement_span: oxc_span::Span::new(0, 0),
                 source_span: oxc_span::Span::new(0, 0),
+                visibility: VisibilityTag::None,
+                expected_unused_reason: None,
             },
             target: ResolveResult::InternalModule(source_id),
         }],
@@ -2527,32 +1932,16 @@ fn star_re_export_many_consumers_no_quadratic_blowup() {
         file_id: source_id,
         path: PathBuf::from("/project/source.ts"),
         exports: vec![
-            fallow_types::extract::ExportInfo {
-                name: ExportName::Named("shared".to_string()),
-                local_name: Some("shared".to_string()),
-                is_type_only: false,
-                visibility: VisibilityTag::None,
-                expected_unused_reason: None,
-                span: oxc_span::Span::new(0, 20),
-                members: vec![],
-                is_side_effect_used: false,
-                super_class: None,
-                deprecated: false,
-                deprecated_reason: None,
-            },
-            fallow_types::extract::ExportInfo {
-                name: ExportName::Named("other".to_string()),
-                local_name: Some("other".to_string()),
-                is_type_only: false,
-                visibility: VisibilityTag::None,
-                expected_unused_reason: None,
-                span: oxc_span::Span::new(25, 45),
-                members: vec![],
-                is_side_effect_used: false,
-                super_class: None,
-                deprecated: false,
-                deprecated_reason: None,
-            },
+            fallow_types::extract::ExportInfo::named(
+                "shared".to_string(),
+                false,
+                oxc_span::Span::new(0, 20),
+            ),
+            fallow_types::extract::ExportInfo::named(
+                "other".to_string(),
+                false,
+                oxc_span::Span::new(25, 45),
+            ),
         ]
         .into(),
         ..Default::default()
@@ -2604,7 +1993,7 @@ fn deep_named_re_export_chain_propagates_25_hops() {
         let consumer_id = FileId(0);
         let leaf_id = FileId(barrel_count + 1);
 
-        let mut files: Vec<DiscoveredFile> = (0..=barrel_count + 1)
+        let files: Vec<DiscoveredFile> = (0..=barrel_count + 1)
             .map(|i| DiscoveredFile {
                 id: FileId(i),
                 path: if i == 0 {
@@ -2627,16 +2016,11 @@ fn deep_named_re_export_chain_propagates_25_hops() {
             file_id: consumer_id,
             path: PathBuf::from("/project/consumer.ts"),
             resolved_imports: vec![ResolvedImport {
-                info: ImportInfo {
-                    source: "./barrel_1".to_string(),
-                    imported_name: ImportedName::Named("foo".to_string()),
-                    local_name: "foo".to_string(),
-                    is_type_only: false,
-                    is_type_only_star: false,
-                    from_style: false,
-                    span: oxc_span::Span::new(0, 10),
-                    source_span: oxc_span::Span::default(),
-                },
+                info: ImportInfo::named("./barrel_1".to_string(), "foo".to_string()).with_spans(
+                    oxc_span::Span::new(0, 10),
+                    oxc_span::Span::default(),
+                    oxc_span::Span::default(),
+                ),
                 target: ResolveResult::InternalModule(FileId(1)),
             }],
             ..Default::default()
@@ -2661,6 +2045,8 @@ fn deep_named_re_export_chain_propagates_25_hops() {
                         span: oxc_span::Span::default(),
                         statement_span: oxc_span::Span::new(0, 0),
                         source_span: oxc_span::Span::new(0, 0),
+                        visibility: VisibilityTag::None,
+                        expected_unused_reason: None,
                     },
                     target: ResolveResult::InternalModule(next_id),
                 }],
@@ -2671,24 +2057,15 @@ fn deep_named_re_export_chain_propagates_25_hops() {
         resolved_modules.push(ResolvedModule {
             file_id: leaf_id,
             path: PathBuf::from("/project/leaf.ts"),
-            exports: vec![fallow_types::extract::ExportInfo {
-                name: ExportName::Named("foo".to_string()),
-                local_name: Some("foo".to_string()),
-                is_type_only: false,
-                visibility: VisibilityTag::None,
-                expected_unused_reason: None,
-                span: oxc_span::Span::new(0, 20),
-                members: vec![],
-                is_side_effect_used: false,
-                super_class: None,
-                deprecated: false,
-                deprecated_reason: None,
-            }]
+            exports: vec![fallow_types::extract::ExportInfo::named(
+                "foo".to_string(),
+                false,
+                oxc_span::Span::new(0, 20),
+            )]
             .into(),
             ..Default::default()
         });
 
-        let _ = &mut files; // silence unused warning under expect
         let graph = ModuleGraph::build(&resolved_modules, &entry_points, &files);
 
         let leaf = &graph.modules[leaf_id.0 as usize];
@@ -2744,6 +2121,8 @@ fn work_queue_does_not_revisit_unrelated_settled_edge() {
                     span: oxc_span::Span::default(),
                     statement_span: oxc_span::Span::new(0, 0),
                     source_span: oxc_span::Span::new(0, 0),
+                    visibility: VisibilityTag::None,
+                    expected_unused_reason: None,
                 },
                 target: ResolveResult::InternalModule(FileId(idx - 1)),
             }],
@@ -2760,16 +2139,12 @@ fn work_queue_does_not_revisit_unrelated_settled_edge() {
         file_id: chain_consumer_id,
         path: PathBuf::from("/project/chain_consumer.ts"),
         resolved_imports: vec![ResolvedImport {
-            info: ImportInfo {
-                source: format!("./barrel_{CHAIN_LENGTH}"),
-                imported_name: ImportedName::Named("Merged".to_string()),
-                local_name: "Merged".to_string(),
-                is_type_only: false,
-                is_type_only_star: false,
-                from_style: false,
-                span: oxc_span::Span::new(0, 10),
-                source_span: oxc_span::Span::default(),
-            },
+            info: ImportInfo::named(format!("./barrel_{CHAIN_LENGTH}"), "Merged".to_string())
+                .with_spans(
+                    oxc_span::Span::new(0, 10),
+                    oxc_span::Span::default(),
+                    oxc_span::Span::default(),
+                ),
             target: ResolveResult::InternalModule(FileId(CHAIN_LENGTH)),
         }],
         ..Default::default()
@@ -2791,6 +2166,8 @@ fn work_queue_does_not_revisit_unrelated_settled_edge() {
                 span: oxc_span::Span::default(),
                 statement_span: oxc_span::Span::new(0, 0),
                 source_span: oxc_span::Span::new(0, 0),
+                visibility: VisibilityTag::None,
+                expected_unused_reason: None,
             },
             target: ResolveResult::InternalModule(unrelated_source_id),
         }],
@@ -2816,16 +2193,12 @@ fn work_queue_does_not_revisit_unrelated_settled_edge() {
         file_id: unrelated_consumer_id,
         path: PathBuf::from("/project/unrelated_consumer.ts"),
         resolved_imports: vec![ResolvedImport {
-            info: ImportInfo {
-                source: "./unrelated_barrel".to_string(),
-                imported_name: ImportedName::Named("Merged".to_string()),
-                local_name: "Merged".to_string(),
-                is_type_only: false,
-                is_type_only_star: false,
-                from_style: false,
-                span: oxc_span::Span::new(0, 10),
-                source_span: oxc_span::Span::default(),
-            },
+            info: ImportInfo::named("./unrelated_barrel".to_string(), "Merged".to_string())
+                .with_spans(
+                    oxc_span::Span::new(0, 10),
+                    oxc_span::Span::default(),
+                    oxc_span::Span::default(),
+                ),
             target: ResolveResult::InternalModule(unrelated_barrel_id),
         }],
         ..Default::default()
@@ -2966,8 +2339,8 @@ fn re_export_tuple(barrel: u32, source: u32) -> ReExportTuple {
     ReExportTuple {
         barrel: FileId(barrel),
         source: FileId(source),
-        imported_name: "Merged".to_string(),
-        exported_name: "Merged".to_string(),
+        imported_name: crate::graph::symbols::SymId::DEFAULT,
+        exported_name: crate::graph::symbols::SymId::DEFAULT,
         is_type_only: false,
     }
 }
@@ -2997,6 +2370,8 @@ fn graph_for_named_chain(barrel_count: u32) -> ModuleGraph {
                     span: oxc_span::Span::default(),
                     statement_span: oxc_span::Span::new(0, 0),
                     source_span: oxc_span::Span::new(0, 0),
+                    visibility: VisibilityTag::None,
+                    expected_unused_reason: None,
                 },
                 target: ResolveResult::InternalModule(FileId(idx - 1)),
             }],
@@ -3009,16 +2384,12 @@ fn graph_for_named_chain(barrel_count: u32) -> ModuleGraph {
         file_id: consumer_id,
         path: PathBuf::from("/project/consumer.ts"),
         resolved_imports: vec![ResolvedImport {
-            info: ImportInfo {
-                source: format!("./barrel_{barrel_count}"),
-                imported_name: ImportedName::Named("Merged".to_string()),
-                local_name: "Merged".to_string(),
-                is_type_only: false,
-                is_type_only_star: false,
-                from_style: false,
-                span: oxc_span::Span::new(0, 10),
-                source_span: oxc_span::Span::default(),
-            },
+            info: ImportInfo::named(format!("./barrel_{barrel_count}"), "Merged".to_string())
+                .with_spans(
+                    oxc_span::Span::new(0, 10),
+                    oxc_span::Span::default(),
+                    oxc_span::Span::default(),
+                ),
             target: ResolveResult::InternalModule(FileId(barrel_count)),
         }],
         ..Default::default()
@@ -3052,6 +2423,8 @@ fn graph_for_parallel_named_re_exports(reverse: bool) -> ModuleGraph {
                 span: oxc_span::Span::default(),
                 statement_span: oxc_span::Span::new(0, 0),
                 source_span: oxc_span::Span::new(0, 0),
+                visibility: VisibilityTag::None,
+                expected_unused_reason: None,
             },
             target: ResolveResult::InternalModule(FileId(2)),
         },
@@ -3064,6 +2437,8 @@ fn graph_for_parallel_named_re_exports(reverse: bool) -> ModuleGraph {
                 span: oxc_span::Span::default(),
                 statement_span: oxc_span::Span::new(0, 0),
                 source_span: oxc_span::Span::new(0, 0),
+                visibility: VisibilityTag::None,
+                expected_unused_reason: None,
             },
             target: ResolveResult::InternalModule(FileId(3)),
         },
@@ -3154,19 +2529,11 @@ fn re_export_cycle_terminates_and_does_not_block_unrelated_propagation() {
         ResolvedModule {
             file_id: FileId(0),
             path: PathBuf::from("/project/a.ts"),
-            exports: vec![fallow_types::extract::ExportInfo {
-                name: ExportName::Named("x".to_string()),
-                local_name: Some("x".to_string()),
-                is_type_only: false,
-                visibility: VisibilityTag::None,
-                expected_unused_reason: None,
-                span: oxc_span::Span::new(0, 10),
-                members: vec![],
-                is_side_effect_used: false,
-                super_class: None,
-                deprecated: false,
-                deprecated_reason: None,
-            }]
+            exports: vec![fallow_types::extract::ExportInfo::named(
+                "x".to_string(),
+                false,
+                oxc_span::Span::new(0, 10),
+            )]
             .into(),
             re_exports: vec![ResolvedReExport {
                 info: fallow_types::extract::ReExportInfo {
@@ -3177,6 +2544,8 @@ fn re_export_cycle_terminates_and_does_not_block_unrelated_propagation() {
                     span: oxc_span::Span::default(),
                     statement_span: oxc_span::Span::new(0, 0),
                     source_span: oxc_span::Span::new(0, 0),
+                    visibility: VisibilityTag::None,
+                    expected_unused_reason: None,
                 },
                 target: ResolveResult::InternalModule(FileId(1)),
             }],
@@ -3195,6 +2564,8 @@ fn re_export_cycle_terminates_and_does_not_block_unrelated_propagation() {
                         span: oxc_span::Span::default(),
                         statement_span: oxc_span::Span::new(0, 0),
                         source_span: oxc_span::Span::new(0, 0),
+                        visibility: VisibilityTag::None,
+                        expected_unused_reason: None,
                     },
                     target: ResolveResult::InternalModule(FileId(2)),
                 },
@@ -3207,6 +2578,8 @@ fn re_export_cycle_terminates_and_does_not_block_unrelated_propagation() {
                         span: oxc_span::Span::default(),
                         statement_span: oxc_span::Span::new(0, 0),
                         source_span: oxc_span::Span::new(0, 0),
+                        visibility: VisibilityTag::None,
+                        expected_unused_reason: None,
                     },
                     target: ResolveResult::InternalModule(FileId(0)),
                 },
@@ -3225,6 +2598,8 @@ fn re_export_cycle_terminates_and_does_not_block_unrelated_propagation() {
                     span: oxc_span::Span::default(),
                     statement_span: oxc_span::Span::new(0, 0),
                     source_span: oxc_span::Span::new(0, 0),
+                    visibility: VisibilityTag::None,
+                    expected_unused_reason: None,
                 },
                 target: ResolveResult::InternalModule(FileId(0)),
             }],
@@ -3233,19 +2608,11 @@ fn re_export_cycle_terminates_and_does_not_block_unrelated_propagation() {
         ResolvedModule {
             file_id: FileId(3),
             path: PathBuf::from("/project/outside.ts"),
-            exports: vec![fallow_types::extract::ExportInfo {
-                name: ExportName::Named("y".to_string()),
-                local_name: Some("y".to_string()),
-                is_type_only: false,
-                visibility: VisibilityTag::None,
-                expected_unused_reason: None,
-                span: oxc_span::Span::new(0, 10),
-                members: vec![],
-                is_side_effect_used: false,
-                super_class: None,
-                deprecated: false,
-                deprecated_reason: None,
-            }]
+            exports: vec![fallow_types::extract::ExportInfo::named(
+                "y".to_string(),
+                false,
+                oxc_span::Span::new(0, 10),
+            )]
             .into(),
             ..Default::default()
         },
@@ -3254,29 +2621,19 @@ fn re_export_cycle_terminates_and_does_not_block_unrelated_propagation() {
             path: PathBuf::from("/project/consumer.ts"),
             resolved_imports: vec![
                 ResolvedImport {
-                    info: ImportInfo {
-                        source: "./a".to_string(),
-                        imported_name: ImportedName::Named("x".to_string()),
-                        local_name: "x".to_string(),
-                        is_type_only: false,
-                        is_type_only_star: false,
-                        from_style: false,
-                        span: oxc_span::Span::new(0, 10),
-                        source_span: oxc_span::Span::default(),
-                    },
+                    info: ImportInfo::named("./a".to_string(), "x".to_string()).with_spans(
+                        oxc_span::Span::new(0, 10),
+                        oxc_span::Span::default(),
+                        oxc_span::Span::default(),
+                    ),
                     target: ResolveResult::InternalModule(FileId(0)),
                 },
                 ResolvedImport {
-                    info: ImportInfo {
-                        source: "./outside".to_string(),
-                        imported_name: ImportedName::Named("y".to_string()),
-                        local_name: "y".to_string(),
-                        is_type_only: false,
-                        is_type_only_star: false,
-                        from_style: false,
-                        span: oxc_span::Span::new(15, 25),
-                        source_span: oxc_span::Span::default(),
-                    },
+                    info: ImportInfo::named("./outside".to_string(), "y".to_string()).with_spans(
+                        oxc_span::Span::new(15, 25),
+                        oxc_span::Span::default(),
+                        oxc_span::Span::default(),
+                    ),
                     target: ResolveResult::InternalModule(FileId(3)),
                 },
             ],
@@ -3347,6 +2704,8 @@ fn type_only_star_chain_synthesizes_type_only_stub() {
                     span: oxc_span::Span::default(),
                     statement_span: oxc_span::Span::new(0, 0),
                     source_span: oxc_span::Span::new(0, 0),
+                    visibility: VisibilityTag::None,
+                    expected_unused_reason: None,
                 },
                 target: ResolveResult::InternalModule(FileId(1)),
             }],
@@ -3364,6 +2723,8 @@ fn type_only_star_chain_synthesizes_type_only_stub() {
                     span: oxc_span::Span::default(),
                     statement_span: oxc_span::Span::new(0, 0),
                     source_span: oxc_span::Span::new(0, 0),
+                    visibility: VisibilityTag::None,
+                    expected_unused_reason: None,
                 },
                 target: ResolveResult::InternalModule(FileId(2)),
             }],
@@ -3372,19 +2733,11 @@ fn type_only_star_chain_synthesizes_type_only_stub() {
         ResolvedModule {
             file_id: FileId(2),
             path: PathBuf::from("/project/leaf.ts"),
-            exports: vec![fallow_types::extract::ExportInfo {
-                name: ExportName::Named("X".to_string()),
-                local_name: Some("X".to_string()),
-                is_type_only: true,
-                visibility: VisibilityTag::None,
-                expected_unused_reason: None,
-                span: oxc_span::Span::new(0, 20),
-                members: vec![],
-                is_side_effect_used: false,
-                super_class: None,
-                deprecated: false,
-                deprecated_reason: None,
-            }]
+            exports: vec![fallow_types::extract::ExportInfo::named(
+                "X".to_string(),
+                true,
+                oxc_span::Span::new(0, 20),
+            )]
             .into(),
             ..Default::default()
         },
@@ -3452,16 +2805,13 @@ fn type_only_star_chain_named_consumer_synthesizes_type_only_stub() {
             file_id: FileId(0),
             path: PathBuf::from("/project/consumer.ts"),
             resolved_imports: vec![ResolvedImport {
-                info: ImportInfo {
-                    source: "./barrel".to_string(),
-                    imported_name: ImportedName::Named("X".to_string()),
-                    local_name: "X".to_string(),
-                    is_type_only: true,
-                    is_type_only_star: false,
-                    from_style: false,
-                    span: oxc_span::Span::new(0, 10),
-                    source_span: oxc_span::Span::default(),
-                },
+                info: ImportInfo::named("./barrel".to_string(), "X".to_string())
+                    .with_spans(
+                        oxc_span::Span::new(0, 10),
+                        oxc_span::Span::default(),
+                        oxc_span::Span::default(),
+                    )
+                    .with_type_only(true),
                 target: ResolveResult::InternalModule(FileId(1)),
             }],
             ..Default::default()
@@ -3478,6 +2828,8 @@ fn type_only_star_chain_named_consumer_synthesizes_type_only_stub() {
                     span: oxc_span::Span::default(),
                     statement_span: oxc_span::Span::new(0, 0),
                     source_span: oxc_span::Span::new(0, 0),
+                    visibility: VisibilityTag::None,
+                    expected_unused_reason: None,
                 },
                 target: ResolveResult::InternalModule(FileId(2)),
             }],
@@ -3495,6 +2847,8 @@ fn type_only_star_chain_named_consumer_synthesizes_type_only_stub() {
                     span: oxc_span::Span::default(),
                     statement_span: oxc_span::Span::new(0, 0),
                     source_span: oxc_span::Span::new(0, 0),
+                    visibility: VisibilityTag::None,
+                    expected_unused_reason: None,
                 },
                 target: ResolveResult::InternalModule(FileId(3)),
             }],
@@ -3503,19 +2857,11 @@ fn type_only_star_chain_named_consumer_synthesizes_type_only_stub() {
         ResolvedModule {
             file_id: FileId(3),
             path: PathBuf::from("/project/leaf.ts"),
-            exports: vec![fallow_types::extract::ExportInfo {
-                name: ExportName::Named("X".to_string()),
-                local_name: Some("X".to_string()),
-                is_type_only: true,
-                visibility: VisibilityTag::None,
-                expected_unused_reason: None,
-                span: oxc_span::Span::new(0, 20),
-                members: vec![],
-                is_side_effect_used: false,
-                super_class: None,
-                deprecated: false,
-                deprecated_reason: None,
-            }]
+            exports: vec![fallow_types::extract::ExportInfo::named(
+                "X".to_string(),
+                true,
+                oxc_span::Span::new(0, 20),
+            )]
             .into(),
             ..Default::default()
         },
@@ -3591,16 +2937,13 @@ fn value_star_path_does_not_invent_a_value_binding_for_a_type_export() {
             file_id: FileId(0),
             path: PathBuf::from("/project/consumer_type.ts"),
             resolved_imports: vec![ResolvedImport {
-                info: ImportInfo {
-                    source: "./barrel_type".to_string(),
-                    imported_name: ImportedName::Named("X".to_string()),
-                    local_name: "X".to_string(),
-                    is_type_only: true,
-                    is_type_only_star: false,
-                    from_style: false,
-                    span: oxc_span::Span::new(0, 10),
-                    source_span: oxc_span::Span::default(),
-                },
+                info: ImportInfo::named("./barrel_type".to_string(), "X".to_string())
+                    .with_spans(
+                        oxc_span::Span::new(0, 10),
+                        oxc_span::Span::default(),
+                        oxc_span::Span::default(),
+                    )
+                    .with_type_only(true),
                 target: ResolveResult::InternalModule(FileId(2)),
             }],
             ..Default::default()
@@ -3609,16 +2952,11 @@ fn value_star_path_does_not_invent_a_value_binding_for_a_type_export() {
             file_id: FileId(1),
             path: PathBuf::from("/project/consumer_val.ts"),
             resolved_imports: vec![ResolvedImport {
-                info: ImportInfo {
-                    source: "./barrel_val".to_string(),
-                    imported_name: ImportedName::Named("X".to_string()),
-                    local_name: "X".to_string(),
-                    is_type_only: false,
-                    is_type_only_star: false,
-                    from_style: false,
-                    span: oxc_span::Span::new(0, 10),
-                    source_span: oxc_span::Span::default(),
-                },
+                info: ImportInfo::named("./barrel_val".to_string(), "X".to_string()).with_spans(
+                    oxc_span::Span::new(0, 10),
+                    oxc_span::Span::default(),
+                    oxc_span::Span::default(),
+                ),
                 target: ResolveResult::InternalModule(FileId(3)),
             }],
             ..Default::default()
@@ -3635,6 +2973,8 @@ fn value_star_path_does_not_invent_a_value_binding_for_a_type_export() {
                     span: oxc_span::Span::default(),
                     statement_span: oxc_span::Span::new(0, 0),
                     source_span: oxc_span::Span::new(0, 0),
+                    visibility: VisibilityTag::None,
+                    expected_unused_reason: None,
                 },
                 target: ResolveResult::InternalModule(FileId(4)),
             }],
@@ -3652,6 +2992,8 @@ fn value_star_path_does_not_invent_a_value_binding_for_a_type_export() {
                     span: oxc_span::Span::default(),
                     statement_span: oxc_span::Span::new(0, 0),
                     source_span: oxc_span::Span::new(0, 0),
+                    visibility: VisibilityTag::None,
+                    expected_unused_reason: None,
                 },
                 target: ResolveResult::InternalModule(FileId(4)),
             }],
@@ -3669,6 +3011,8 @@ fn value_star_path_does_not_invent_a_value_binding_for_a_type_export() {
                     span: oxc_span::Span::default(),
                     statement_span: oxc_span::Span::new(0, 0),
                     source_span: oxc_span::Span::new(0, 0),
+                    visibility: VisibilityTag::None,
+                    expected_unused_reason: None,
                 },
                 target: ResolveResult::InternalModule(FileId(5)),
             }],
@@ -3677,19 +3021,11 @@ fn value_star_path_does_not_invent_a_value_binding_for_a_type_export() {
         ResolvedModule {
             file_id: FileId(5),
             path: PathBuf::from("/project/leaf.ts"),
-            exports: vec![fallow_types::extract::ExportInfo {
-                name: ExportName::Named("X".to_string()),
-                local_name: Some("X".to_string()),
-                is_type_only: true,
-                visibility: VisibilityTag::None,
-                expected_unused_reason: None,
-                span: oxc_span::Span::new(0, 20),
-                members: vec![],
-                is_side_effect_used: false,
-                super_class: None,
-                deprecated: false,
-                deprecated_reason: None,
-            }]
+            exports: vec![fallow_types::extract::ExportInfo::named(
+                "X".to_string(),
+                true,
+                oxc_span::Span::new(0, 20),
+            )]
             .into(),
             ..Default::default()
         },
@@ -3714,40 +3050,6 @@ fn value_star_path_does_not_invent_a_value_binding_for_a_type_export() {
             .any(|export| export.name.to_string() == "X" && !export.is_type_only),
         "a value star path must not synthesize a value binding for a type-only export"
     );
-}
-
-#[test]
-fn self_re_export_does_not_panic() {
-    let files = vec![DiscoveredFile {
-        id: FileId(0),
-        path: PathBuf::from("/project/barrel.ts"),
-        size_bytes: 50,
-    }];
-
-    let entry_points = vec![EntryPoint {
-        path: PathBuf::from("/project/barrel.ts"),
-        source: EntryPointSource::PackageJsonMain,
-    }];
-
-    let resolved_modules = vec![ResolvedModule {
-        file_id: FileId(0),
-        path: PathBuf::from("/project/barrel.ts"),
-        re_exports: vec![ResolvedReExport {
-            info: fallow_types::extract::ReExportInfo {
-                source: "./barrel".to_string(),
-                imported_name: "*".to_string(),
-                exported_name: "*".to_string(),
-                is_type_only: false,
-                span: oxc_span::Span::default(),
-                statement_span: oxc_span::Span::new(0, 0),
-                source_span: oxc_span::Span::new(0, 0),
-            },
-            target: ResolveResult::InternalModule(FileId(0)),
-        }],
-        ..Default::default()
-    }];
-
-    let _graph = ModuleGraph::build(&resolved_modules, &entry_points, &files);
 }
 
 #[test]
@@ -3797,6 +3099,8 @@ fn re_export_cycle_payload_lists_member_paths() {
                     span: oxc_span::Span::default(),
                     statement_span: oxc_span::Span::new(0, 0),
                     source_span: oxc_span::Span::new(0, 0),
+                    visibility: VisibilityTag::None,
+                    expected_unused_reason: None,
                 },
                 target: ResolveResult::InternalModule(FileId(1)),
             }],
@@ -3814,6 +3118,8 @@ fn re_export_cycle_payload_lists_member_paths() {
                     span: oxc_span::Span::default(),
                     statement_span: oxc_span::Span::new(0, 0),
                     source_span: oxc_span::Span::new(0, 0),
+                    visibility: VisibilityTag::None,
+                    expected_unused_reason: None,
                 },
                 target: ResolveResult::InternalModule(FileId(2)),
             }],
@@ -3831,6 +3137,8 @@ fn re_export_cycle_payload_lists_member_paths() {
                     span: oxc_span::Span::default(),
                     statement_span: oxc_span::Span::new(0, 0),
                     source_span: oxc_span::Span::new(0, 0),
+                    visibility: VisibilityTag::None,
+                    expected_unused_reason: None,
                 },
                 target: ResolveResult::InternalModule(FileId(0)),
             }],
@@ -3896,6 +3204,8 @@ fn self_re_export_payload_names_file() {
                 span: oxc_span::Span::default(),
                 statement_span: oxc_span::Span::new(0, 0),
                 source_span: oxc_span::Span::new(0, 0),
+                visibility: VisibilityTag::None,
+                expected_unused_reason: None,
             },
             target: ResolveResult::InternalModule(FileId(0)),
         }],
@@ -3982,6 +3292,8 @@ fn named_type_re_export_does_not_credit_same_named_value_export() {
                     span: oxc_span::Span::default(),
                     statement_span: oxc_span::Span::default(),
                     source_span: oxc_span::Span::default(),
+                    visibility: VisibilityTag::None,
+                    expected_unused_reason: None,
                 },
                 target: ResolveResult::InternalModule(FileId(2)),
             }],
@@ -4115,7 +3427,7 @@ fn assert_single_merged_barrel_stub(graph: &ModuleGraph, namespaces: &[ExportNam
         .collect();
     assert_eq!(stubs.len(), 1);
     assert_eq!(reference_namespaces(stubs[0]), namespaces);
-    assert!(stubs[0].reference_paths.is_empty());
+    assert!(stubs[0].reference_paths().is_empty());
 }
 
 #[test]
@@ -4295,6 +3607,8 @@ fn graph_for_star_import(
                     span: oxc_span::Span::default(),
                     statement_span: oxc_span::Span::new(0, 0),
                     source_span: oxc_span::Span::new(0, 0),
+                    visibility: VisibilityTag::None,
+                    expected_unused_reason: None,
                 },
                 target: ResolveResult::InternalModule(FileId(2)),
             }],
@@ -4365,6 +3679,8 @@ fn graph_for_named_import(
                     span: oxc_span::Span::default(),
                     statement_span: oxc_span::Span::default(),
                     source_span: oxc_span::Span::default(),
+                    visibility: VisibilityTag::None,
+                    expected_unused_reason: None,
                 },
                 target: ResolveResult::InternalModule(FileId(2)),
             }],
@@ -4421,6 +3737,8 @@ fn graph_for_merged_star_chain_import(
                     span: oxc_span::Span::default(),
                     statement_span: oxc_span::Span::new(0, 0),
                     source_span: oxc_span::Span::new(0, 0),
+                    visibility: VisibilityTag::None,
+                    expected_unused_reason: None,
                 },
                 target: ResolveResult::InternalModule(FileId(2)),
             }],
@@ -4438,6 +3756,8 @@ fn graph_for_merged_star_chain_import(
                     span: oxc_span::Span::default(),
                     statement_span: oxc_span::Span::new(0, 0),
                     source_span: oxc_span::Span::new(0, 0),
+                    visibility: VisibilityTag::None,
+                    expected_unused_reason: None,
                 },
                 target: ResolveResult::InternalModule(FileId(3)),
             }],
@@ -4474,16 +3794,17 @@ fn named_import_with_span(
     span_end: u32,
 ) -> ResolvedImport {
     ResolvedImport {
-        info: ImportInfo {
-            source: "./barrel".to_string(),
-            imported_name: ImportedName::Named(imported_name.to_string()),
-            local_name: local_name.to_string(),
-            is_type_only,
-            is_type_only_star: false,
-            from_style: false,
-            span: oxc_span::Span::new(span_start, span_end),
-            source_span: oxc_span::Span::default(),
-        },
+        info: ImportInfo::new(
+            "./barrel".to_string(),
+            ImportedName::Named(imported_name.to_string()),
+            local_name.to_string(),
+        )
+        .with_spans(
+            oxc_span::Span::new(span_start, span_end),
+            oxc_span::Span::default(),
+            oxc_span::Span::default(),
+        )
+        .with_type_only(is_type_only),
         target: ResolveResult::InternalModule(FileId(1)),
     }
 }
@@ -4493,19 +3814,11 @@ fn merged_export(is_type_only: bool) -> fallow_types::extract::ExportInfo {
 }
 
 fn named_export(name: &str, is_type_only: bool) -> fallow_types::extract::ExportInfo {
-    fallow_types::extract::ExportInfo {
-        name: ExportName::Named(name.to_string()),
-        local_name: Some(name.to_string()),
+    fallow_types::extract::ExportInfo::named(
+        name.to_string(),
         is_type_only,
-        visibility: VisibilityTag::None,
-        expected_unused_reason: None,
-        span: oxc_span::Span::new(0, 20),
-        members: vec![],
-        is_side_effect_used: false,
-        super_class: None,
-        deprecated: false,
-        deprecated_reason: None,
-    }
+        oxc_span::Span::new(0, 20),
+    )
 }
 
 fn merged_exports(
@@ -4548,6 +3861,8 @@ fn renaming_re_export(
             span: oxc_span::Span::default(),
             statement_span: oxc_span::Span::default(),
             source_span: oxc_span::Span::default(),
+            visibility: VisibilityTag::None,
+            expected_unused_reason: None,
         },
         target,
     }
@@ -4704,4 +4019,109 @@ fn tarjan_scc_acyclic_chain_has_no_components() {
         .map(|i| if i < 63 { vec![i + 1] } else { vec![] })
         .collect();
     assert!(tarjan_scc(adj.len(), &adj).is_empty());
+}
+
+/// `export * as Ns from './self'` adds one named export and forwards no names,
+/// so it cannot loop chain propagation. See issue #4722.
+#[test]
+fn self_namespace_re_export_is_not_a_cycle() {
+    let files = vec![DiscoveredFile {
+        id: FileId(0),
+        path: PathBuf::from("/project/process_signal.ts"),
+        size_bytes: 50,
+    }];
+
+    let entry_points = vec![EntryPoint {
+        path: PathBuf::from("/project/process_signal.ts"),
+        source: EntryPointSource::PackageJsonMain,
+    }];
+
+    let resolved_modules = vec![ResolvedModule {
+        file_id: FileId(0),
+        path: PathBuf::from("/project/process_signal.ts"),
+        re_exports: vec![ResolvedReExport {
+            info: fallow_types::extract::ReExportInfo {
+                source: "./process_signal".to_string(),
+                imported_name: "*".to_string(),
+                exported_name: "ProcessSignal".to_string(),
+                is_type_only: false,
+                span: oxc_span::Span::default(),
+                statement_span: oxc_span::Span::new(0, 0),
+                source_span: oxc_span::Span::new(0, 0),
+                visibility: VisibilityTag::None,
+                expected_unused_reason: None,
+            },
+            target: ResolveResult::InternalModule(FileId(0)),
+        }],
+        ..Default::default()
+    }];
+
+    let graph = ModuleGraph::build(&resolved_modules, &entry_points, &files);
+
+    assert!(
+        graph.re_export_cycles.is_empty(),
+        "a namespace re-export of the same file is not a cycle: {:?}",
+        graph.re_export_cycles
+    );
+}
+
+/// A loop that closes only through `export * as ns` forwards no names in a
+/// circle, so it is not a re-export cycle either.
+#[test]
+fn namespace_re_export_does_not_close_a_cycle() {
+    let files = vec![
+        DiscoveredFile {
+            id: FileId(0),
+            path: PathBuf::from("/project/a.ts"),
+            size_bytes: 50,
+        },
+        DiscoveredFile {
+            id: FileId(1),
+            path: PathBuf::from("/project/b.ts"),
+            size_bytes: 50,
+        },
+    ];
+
+    let entry_points = vec![EntryPoint {
+        path: PathBuf::from("/project/a.ts"),
+        source: EntryPointSource::PackageJsonMain,
+    }];
+
+    let re_export = |source: &str, exported_name: &str, target: u32| ResolvedReExport {
+        info: fallow_types::extract::ReExportInfo {
+            source: source.to_string(),
+            imported_name: "*".to_string(),
+            exported_name: exported_name.to_string(),
+            is_type_only: false,
+            span: oxc_span::Span::default(),
+            statement_span: oxc_span::Span::new(0, 0),
+            source_span: oxc_span::Span::new(0, 0),
+            visibility: VisibilityTag::None,
+            expected_unused_reason: None,
+        },
+        target: ResolveResult::InternalModule(FileId(target)),
+    };
+
+    let resolved_modules = vec![
+        ResolvedModule {
+            file_id: FileId(0),
+            path: PathBuf::from("/project/a.ts"),
+            re_exports: vec![re_export("./b", "B", 1)],
+            ..Default::default()
+        },
+        ResolvedModule {
+            file_id: FileId(1),
+            path: PathBuf::from("/project/b.ts"),
+            re_exports: vec![re_export("./a", "*", 0)],
+            ..Default::default()
+        },
+    ];
+
+    let graph = ModuleGraph::build(&resolved_modules, &entry_points, &files);
+
+    assert!(
+        graph.re_export_cycles.is_empty(),
+        "a loop through a namespace re-export is not a cycle: {:?}",
+        graph.re_export_cycles
+    );
 }

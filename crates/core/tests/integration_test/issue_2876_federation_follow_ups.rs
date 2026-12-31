@@ -47,7 +47,7 @@ fn analyze(files: &[(&str, &str)]) -> Outcome {
         write(&root.join(path), contents);
     }
     let config = create_config(root.clone());
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    let results = crate::run(&config).expect("analysis should succeed");
     let unused = results
         .unused_dependencies
         .iter()
@@ -82,15 +82,14 @@ fn analyze(files: &[(&str, &str)]) -> Outcome {
         .iter()
         .map(|finding| relative(&root, &finding.file.path))
         .collect();
-    let unreadable = fallow_config::workspace_diagnostics_for(&config.root)
+    let unreadable = fallow_config::workspace_diagnostics_for(&config)
         .into_iter()
         .filter_map(|diagnostic| match diagnostic.kind {
             WorkspaceDiagnosticKind::PluginConfigUnreadable { key, reason, .. } => Some((
                 diagnostic
                     .path
                     .file_name()
-                    .map(|name| name.to_string_lossy().into_owned())
-                    .unwrap_or_default(),
+                    .map_or_default(|name| name.to_string_lossy().into_owned()),
                 key,
                 reason,
             )),

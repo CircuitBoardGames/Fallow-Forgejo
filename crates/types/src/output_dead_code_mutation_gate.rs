@@ -117,13 +117,13 @@ fn every_finding_type() -> Vec<GatedPair> {
 /// Erases the finding type down to what a mutation surface needs: the gate,
 /// the actions it gates, and the annotation-pass write.
 trait Gated {
-    fn actions(&self) -> &[IssueAction];
+    fn actions(&self) -> &[FindingAction];
     fn gate_allows_mutation(&self) -> bool;
     fn stamp(&mut self, caveats: Vec<ReachabilityCaveat>);
 }
 
 impl<T: MutationEvidence + CaveatedFinding + HasActions> Gated for T {
-    fn actions(&self) -> &[IssueAction] {
+    fn actions(&self) -> &[FindingAction] {
         HasActions::actions(self)
     }
     fn gate_allows_mutation(&self) -> bool {
@@ -135,12 +135,12 @@ impl<T: MutationEvidence + CaveatedFinding + HasActions> Gated for T {
 }
 
 trait HasActions {
-    fn actions(&self) -> &[IssueAction];
+    fn actions(&self) -> &[FindingAction];
 }
 
 macro_rules! has_actions {
         ($($ty:ty),+ $(,)?) => { $( impl HasActions for $ty {
-            fn actions(&self) -> &[IssueAction] { &self.actions }
+            fn actions(&self) -> &[FindingAction] { &self.actions }
         } )+ };
     }
 has_actions!(
@@ -196,7 +196,7 @@ fn an_uncaveated_finding_keeps_its_auto_fix() {
         );
         if auto_fixable_types.contains(&name) {
             assert!(
-                clean.actions().iter().any(IssueAction::is_auto_fixable),
+                clean.actions().iter().any(FindingAction::is_auto_fixable),
                 "{name}: the gate must not withhold a mutation the run has the evidence for"
             );
         }
@@ -213,7 +213,7 @@ fn the_gate_downgrades_a_mutation_without_removing_it() {
     caveated.set_reachability_caveats(BOTH.to_vec());
 
     assert_eq!(caveated.actions.len(), clean.actions.len());
-    let IssueAction::Fix(fix) = &caveated.actions[0] else {
+    let FindingAction::Fix(fix) = &caveated.actions[0] else {
         panic!("position 0 stays the fix action");
     };
     assert!(!fix.auto_fixable);
@@ -234,7 +234,7 @@ fn a_gated_mutation_keeps_the_note_it_already_had() {
     let mut finding = UnusedExportFinding::with_actions(re_export);
     finding.set_reachability_caveats(vec![ReachabilityCaveat::IncompleteImportGraph]);
 
-    let IssueAction::Fix(fix) = &finding.actions[0] else {
+    let FindingAction::Fix(fix) = &finding.actions[0] else {
         panic!("position 0 stays the fix action");
     };
     let note = fix.note.as_deref().expect("note present");
@@ -245,42 +245,55 @@ fn a_gated_mutation_keeps_the_note_it_already_had() {
     );
 }
 
-/// The gate is complete only if every finding type that can ever expose an
-/// auto-fixable mutation is in it. The one member type deliberately left
-/// out is safe for a different reason, and this pins that reason rather
-/// than trusting a comment: a store member exposes no fix action at all,
-/// because reflective access via a Pinia plugin or `$onAction` is
-/// invisible to syntactic analysis, so no evidence this run could gather
-/// would open the removal. If it ever ships one, it needs
-/// `reachability_caveats` and a row in `impl_caveated_finding!` first.
+#[test]
+fn peer_dependency_caveat_marks_dependency_removal_manual_with_peer_note() {
+    let mut dep = UnusedDependencyFinding::with_actions(dependency("esbuild"));
+    dep.set_reachability_caveats(vec![ReachabilityCaveat::IncompletePeerDependencies]);
+
+    assert!(!dep.may_auto_apply_mutation());
+    let FindingAction::Fix(fix) = &dep.actions[0] else {
+        panic!("position 0 stays the fix action");
+    };
+    assert!(!fix.auto_fixable);
+    assert_eq!(fix.note.as_deref(), Some(INCOMPLETE_PEER_EVIDENCE_NOTE));
+
+    let mut both = UnusedDevDependencyFinding::with_actions(dependency("esbuild"));
+    both.set_reachability_caveats(vec![
+        ReachabilityCaveat::IncompleteImportGraph,
+        ReachabilityCaveat::IncompletePeerDependencies,
+    ]);
+    let FindingAction::Fix(both_fix) = &both.actions[0] else {
+        panic!("position 0 stays the fix action");
+    };
+    let note = both_fix.note.as_deref().expect("combined note");
+    assert!(note.contains(INCOMPLETE_EVIDENCE_NOTE), "{note}");
+    assert!(note.contains(INCOMPLETE_PEER_EVIDENCE_NOTE), "{note}");
+}
+
+/// Store members expose no fix action because syntactic analysis cannot see
+/// reflective access through a Pinia plugin or `$onAction`. They still carry caveats.
 ///
-/// A class member used to sit here on the weaker argument that its removal
-/// STARTS withheld. That argument covered only the syntactic finding: the
-/// type-aware sidecar reopens the removal through
-/// [`UnusedClassMemberFinding::set_semantic_decision`], and the review
-/// formats rendered a one-click commit for it regardless of
-/// `auto_fixable`. It is inside the gate now, so the assertion here is
-/// only that the SYNTACTIC finding still ships no auto-fix; the reopening
-/// path is pinned by `a_complete_semantic_verdict_cannot_reopen_a_
-/// caveated_class_member`.
+/// Class members also start without an automatic fix. See
+/// [`a_complete_semantic_verdict_cannot_reopen_a_caveated_class_member`]
+/// for the semantic decision case.
 #[test]
 fn a_store_member_exposes_no_mutation_at_all() {
     let store = UnusedStoreMemberFinding::with_actions(member("total"));
     assert!(
-        !store.actions.iter().any(IssueAction::is_auto_fixable),
+        !store.actions.iter().any(FindingAction::is_auto_fixable),
         "a store member must expose no automatically applicable mutation"
     );
     assert!(
         !store
             .actions
             .iter()
-            .any(|action| matches!(action, IssueAction::Fix(_))),
+            .any(|action| matches!(action, FindingAction::Fix(_))),
         "and no fix action at all"
     );
 
     let class = UnusedClassMemberFinding::with_actions(class_member("helper"));
     assert!(
-        !class.actions.iter().any(IssueAction::is_auto_fixable),
+        !class.actions.iter().any(FindingAction::is_auto_fixable),
         "a class member's syntactic removal stays withheld until semantic evidence opens it"
     );
 }
@@ -315,6 +328,7 @@ fn a_complete_semantic_verdict_cannot_reopen_a_caveated_mutation() {
         framework_contract: None,
         closed_world_eligible: false,
         edit_guard: None,
+        edit_blockers: Vec::new(),
         reason_code: None,
         explanation: String::new(),
         actions: Vec::new(),
@@ -326,7 +340,7 @@ fn a_complete_semantic_verdict_cannot_reopen_a_caveated_mutation() {
     let mut clean = UnusedExportFinding::with_actions(export("helper"));
     clean.set_semantic_decision(complete_negative());
     assert!(
-        clean.actions.iter().any(IssueAction::is_auto_fixable),
+        clean.actions.iter().any(FindingAction::is_auto_fixable),
         "a complete negative verdict on a clean run still enables the fix"
     );
 
@@ -334,7 +348,7 @@ fn a_complete_semantic_verdict_cannot_reopen_a_caveated_mutation() {
     caveated.set_reachability_caveats(vec![ReachabilityCaveat::IncompleteImportGraph]);
     caveated.set_semantic_decision(complete_negative());
     assert!(
-        !caveated.actions.iter().any(IssueAction::is_auto_fixable),
+        !caveated.actions.iter().any(FindingAction::is_auto_fixable),
         "the semantic pass must ask the gate too"
     );
 }
@@ -372,6 +386,7 @@ fn a_complete_semantic_verdict_cannot_reopen_a_caveated_class_member() {
         framework_contract: None,
         closed_world_eligible: true,
         edit_guard: None,
+        edit_blockers: Vec::new(),
         reason_code: None,
         explanation: "closed world proved".to_string(),
         actions: Vec::new(),
@@ -383,7 +398,7 @@ fn a_complete_semantic_verdict_cannot_reopen_a_caveated_class_member() {
     let mut clean = UnusedClassMemberFinding::with_actions(class_member("legacyMethod"));
     clean.set_semantic_decision(eligible());
     assert!(
-        clean.actions.iter().any(IssueAction::is_auto_fixable),
+        clean.actions.iter().any(FindingAction::is_auto_fixable),
         "a closed-world verdict on a run that read every file still opens the removal"
     );
 
@@ -391,10 +406,10 @@ fn a_complete_semantic_verdict_cannot_reopen_a_caveated_class_member() {
     caveated.set_reachability_caveats(vec![ReachabilityCaveat::IncompleteImportGraph]);
     caveated.set_semantic_decision(eligible());
     assert!(
-        !caveated.actions.iter().any(IssueAction::is_auto_fixable),
+        !caveated.actions.iter().any(FindingAction::is_auto_fixable),
         "the class-member semantic pass must ask the gate too"
     );
-    let IssueAction::Fix(fix) = &caveated.actions[0] else {
+    let FindingAction::Fix(fix) = &caveated.actions[0] else {
         panic!("position 0 stays the fix action");
     };
     assert_eq!(
@@ -402,5 +417,71 @@ fn a_complete_semantic_verdict_cannot_reopen_a_caveated_class_member() {
         Some(INCOMPLETE_EVIDENCE_NOTE),
         "the withheld action says why, rather than repeating a closed-world explanation \
              computed over a program the run did not fully read"
+    );
+}
+
+#[test]
+fn edit_blockers_withhold_auto_fixable_on_exports_types_and_class_members() {
+    use crate::semantic::{
+        SemanticCandidateDecision, SemanticCandidateDecisionKind, SemanticCompleteness,
+        SemanticEditBlocker, SemanticNamespace, SemanticSymbol,
+    };
+
+    let blocked = |closed_world_eligible| SemanticCandidateDecision {
+        query_id: 0,
+        subject: SemanticSymbol {
+            path: PathBuf::from("/p/src/mod.ts"),
+            namespace: SemanticNamespace::Value,
+            declaration_kind: "function".to_string(),
+            exported_name: "docUnused".to_string(),
+            local_name: "docUnused".to_string(),
+            owner: None,
+            line: 2,
+            col: 0,
+        },
+        decision: SemanticCandidateDecisionKind::ConfirmedNoStaticReferences,
+        status: SemanticCompleteness::Complete,
+        owning_projects: vec!["tsconfig.json".to_string()],
+        evidence: Vec::new(),
+        contract: None,
+        framework_contract: None,
+        closed_world_eligible,
+        edit_guard: None,
+        edit_blockers: vec![SemanticEditBlocker::AttachedComment],
+        reason_code: None,
+        explanation:
+            "Review the attached source comment before editing or removing this declaration."
+                .to_string(),
+        actions: Vec::new(),
+        total_evidence_count: 0,
+        truncated: false,
+        omissions: Vec::new(),
+    };
+
+    let mut export_finding = UnusedExportFinding::with_actions(export("docUnused"));
+    export_finding.set_semantic_decision(blocked(false));
+    assert!(
+        !export_finding
+            .actions
+            .iter()
+            .any(FindingAction::is_auto_fixable)
+    );
+
+    let mut type_finding = UnusedTypeFinding::with_actions(export("DocType"));
+    type_finding.set_semantic_decision(blocked(false));
+    assert!(
+        !type_finding
+            .actions
+            .iter()
+            .any(FindingAction::is_auto_fixable)
+    );
+
+    let mut member_finding = UnusedClassMemberFinding::with_actions(class_member("documented"));
+    member_finding.set_semantic_decision(blocked(true));
+    assert!(
+        !member_finding
+            .actions
+            .iter()
+            .any(FindingAction::is_auto_fixable)
     );
 }

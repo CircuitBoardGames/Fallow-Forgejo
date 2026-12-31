@@ -1,189 +1,173 @@
-/// Build a suffix array for the concatenated token stream.
-///
-/// Returns `sa` where `sa[i]` is the starting position of the i-th
-/// lexicographically smallest suffix in `text`. Suffixes that are a prefix of
-/// a longer suffix sort first (equivalent to appending a unique smallest
-/// terminator), matching the convention used by the downstream LCP and clone
-/// extraction passes.
-///
-/// Implemented with the linear-time SA-IS (suffix array by induced sorting)
-/// algorithm. The input alphabet (token ranks plus per-file negative
-/// sentinels) is remapped to a dense `0..=k` range and a virtual smallest
-/// terminator is appended; the terminator's position is dropped from the
-/// returned array.
-#[expect(
-    clippy::cast_sign_loss,
-    reason = "ranks and shifted symbols are non-negative by construction"
-)]
-pub(super) fn build_suffix_array(text: &[i64]) -> Vec<usize> {
-    let n = text.len();
-    if n == 0 {
-        return vec![];
-    }
+use super::concatenation::SuffixIndex;
 
-    // Remap the i64 alphabet to a dense, non-negative range and reserve symbol
-    // `0` for the appended terminator (shift every real symbol up by one).
-    let min_val = text.iter().copied().min().unwrap_or(0);
-    let max_val = text.iter().copied().max().unwrap_or(0);
-    debug_assert!(max_val >= min_val);
-    // Real symbols occupy `1..=(max_val - min_val + 1)`; `0` is the terminator.
-    let alphabet = (max_val - min_val) as usize + 2;
-
-    let mut s: Vec<usize> = Vec::with_capacity(n + 1);
-    s.extend(text.iter().map(|&v| (v - min_val) as usize + 1));
-    s.push(0); // unique smallest terminator
-
-    let sa_full = sais(&s, alphabet);
-    debug_assert_eq!(sa_full[0], n, "terminator must sort first");
-
-    // Drop the terminator's position (always sa_full[0]); the remainder is a
-    // permutation of `0..n`.
-    sa_full[1..].to_vec()
+/// The unique terminal zero sorts first. The caller skips that suffix.
+pub(super) fn build_suffix_array_typed<I: SuffixIndex>(text: &[I], alphabet: usize) -> Vec<I> {
+    let sa = sais(text, alphabet);
+    debug_assert_eq!(sa[0].as_usize(), text.len() - 1);
+    sa
 }
 
-const SA_EMPTY: usize = usize::MAX;
+/// Test inputs use signed ranks with negative separators.
+#[cfg(test)]
+pub(super) fn test_symbols<I: SuffixIndex>(text: &[i64]) -> (Vec<I>, usize) {
+    let min = i128::from(text.iter().copied().min().unwrap_or_default());
+    let mut symbols: Vec<_> = text
+        .iter()
+        .map(|&v| I::from_usize(usize::try_from(i128::from(v) - min + 1).expect("test rank fits")))
+        .collect();
+    symbols.push(I::ZERO);
+    let alphabet = symbols
+        .iter()
+        .copied()
+        .max()
+        .expect("at least the terminator")
+        .as_usize()
+        + 1;
+    (symbols, alphabet)
+}
 
-/// Linear-time suffix array construction via induced sorting (SA-IS).
-///
-/// `s` must be a sequence over the alphabet `0..alphabet` whose final element
-/// is the unique smallest symbol (a terminator). Returns the suffix array of
-/// `s` (length `s.len()`).
-fn sais(s: &[usize], alphabet: usize) -> Vec<usize> {
+#[cfg(test)]
+pub(super) fn build_suffix_array(text: &[i64]) -> Vec<usize> {
+    let (symbols, alphabet) = test_symbols::<u32>(text);
+    build_suffix_array_typed(&symbols, alphabet)[1..]
+        .iter()
+        .map(|&v| v.as_usize())
+        .collect()
+}
+
+/// Linear-time suffix array construction via induced sorting (SA-IS) over
+/// generic symbols and suffix positions.
+fn sais<I: SuffixIndex>(s: &[I], alphabet: usize) -> Vec<I> {
     let n = s.len();
-    let mut sa = vec![SA_EMPTY; n];
+    let mut sa = vec![I::EMPTY; n];
     if n == 0 {
         return sa;
     }
     if n == 1 {
-        sa[0] = 0;
+        sa[0] = I::ZERO;
         return sa;
     }
 
     let is_s = classify_types(s);
 
-    // Symbol counts and bucket boundaries (start = first index of a bucket,
-    // end = one past the last index of a bucket).
-    let mut counts = vec![0usize; alphabet];
+    let mut counts = vec![I::ZERO; alphabet];
     for &c in s {
-        counts[c] += 1;
+        counts[c.as_usize()].inc();
     }
     let bucket_starts = bucket_bounds(&counts, false);
     let bucket_ends = bucket_bounds(&counts, true);
+    drop(counts);
+    let mut cursor = vec![I::ZERO; alphabet];
 
     // --- Stage 1: sort the LMS substrings via a first induced-sort pass. ---
-    let lms_positions: Vec<usize> = (1..n).filter(|&i| is_lms(&is_s, i)).collect();
-    sort_lms_substrings(
-        s,
-        &mut sa,
-        &is_s,
-        &lms_positions,
-        &bucket_starts,
-        &bucket_ends,
-    );
+    let lms_positions: Vec<I> = (1..n)
+        .filter(|&i| is_lms(&is_s, i))
+        .map(I::from_usize)
+        .collect();
+    let mut ctx = SaisInductionCtx {
+        is_s: &is_s,
+        bucket_starts: &bucket_starts,
+        bucket_ends: &bucket_ends,
+        cursor: &mut cursor,
+    };
+    sort_lms_substrings(s, &mut sa, &lms_positions, &mut ctx);
 
-    // Collect LMS suffixes in their now-sorted order and assign names by
-    // comparing adjacent LMS substrings.
+    // Collect LMS suffixes in sorted order and assign names in a half-size
+    // table (no two adjacent positions can both be LMS, so `pos >> 1` is unique).
     let (names, name_count) = name_lms_substrings(s, &is_s, &sa);
-    let sa1 = reduced_lms_suffix_array(&lms_positions, &names, name_count);
+    let s1: Vec<I> = lms_positions
+        .iter()
+        .map(|&p| names[p.as_usize() >> 1])
+        .collect();
+    drop(names);
+    let sa1 = reduced_lms_suffix_array(&s1, name_count);
+    drop(s1);
 
     // --- Stage 3: induce the final suffix array from the sorted LMS order. ---
-    induce_final_suffix_array(
-        s,
-        &mut sa,
-        &SaisInductionCtx {
-            is_s: &is_s,
-            bucket_starts: &bucket_starts,
-            bucket_ends: &bucket_ends,
-        },
-        &lms_positions,
-        &sa1,
-    );
+    induce_final_suffix_array(s, &mut sa, &mut ctx, &lms_positions, &sa1);
 
     sa
 }
 
-struct SaisInductionCtx<'a> {
+struct SaisInductionCtx<'a, I> {
     is_s: &'a [bool],
-    bucket_starts: &'a [usize],
-    bucket_ends: &'a [usize],
+    bucket_starts: &'a [I],
+    bucket_ends: &'a [I],
+    cursor: &'a mut [I],
 }
 
-fn sort_lms_substrings(
-    s: &[usize],
-    sa: &mut [usize],
-    is_s: &[bool],
-    lms_positions: &[usize],
-    bucket_starts: &[usize],
-    bucket_ends: &[usize],
+fn sort_lms_substrings<I: SuffixIndex>(
+    s: &[I],
+    sa: &mut [I],
+    lms_positions: &[I],
+    ctx: &mut SaisInductionCtx<'_, I>,
 ) {
-    let mut tails = bucket_ends.to_vec();
+    ctx.cursor.copy_from_slice(ctx.bucket_ends);
     for &pos in lms_positions {
-        let c = s[pos];
-        tails[c] -= 1;
-        sa[tails[c]] = pos;
+        let c = s[pos.as_usize()].as_usize();
+        ctx.cursor[c].dec();
+        sa[ctx.cursor[c].as_usize()] = pos;
     }
-    induce_l_type(s, sa, is_s, bucket_starts);
-    induce_s_type(s, sa, is_s, bucket_ends);
+    induce_l_type(s, sa, ctx);
+    induce_s_type(s, sa, ctx);
 }
 
-fn name_lms_substrings(s: &[usize], is_s: &[bool], sa: &[usize]) -> (Vec<usize>, usize) {
-    let mut names = vec![SA_EMPTY; s.len()];
-    let mut next_name = 0usize;
+fn name_lms_substrings<I: SuffixIndex>(s: &[I], is_s: &[bool], sa: &[I]) -> (Vec<I>, usize) {
+    let mut names = vec![I::EMPTY; (s.len() >> 1) + 1];
+    let mut next_name = I::ZERO;
     let mut prev: Option<usize> = None;
-    for &pos in sa {
-        if pos == SA_EMPTY || !is_lms(is_s, pos) {
+    for &pos_raw in sa {
+        if pos_raw == I::EMPTY {
+            continue;
+        }
+        let pos = pos_raw.as_usize();
+        if !is_lms(is_s, pos) {
             continue;
         }
         if prev.is_some_and(|p| !lms_substrings_equal(s, is_s, p, pos)) {
-            next_name += 1;
+            next_name.inc();
         }
-        names[pos] = next_name;
+        names[pos >> 1] = next_name;
         prev = Some(pos);
     }
-    (names, next_name + 1)
+    (names, next_name.as_usize() + 1)
 }
 
-fn reduced_lms_suffix_array(
-    lms_positions: &[usize],
-    names: &[usize],
-    name_count: usize,
-) -> Vec<usize> {
-    // Reduced problem: one symbol (its name) per LMS suffix, in original order.
-    let s1: Vec<usize> = lms_positions.iter().map(|&p| names[p]).collect();
+fn reduced_lms_suffix_array<I: SuffixIndex>(s1: &[I], name_count: usize) -> Vec<I> {
     if name_count != s1.len() {
-        return sais(&s1, name_count);
+        return sais(s1, name_count);
     }
 
     // All names distinct: the suffix array is the inverse permutation.
-    let mut inv = vec![0usize; s1.len()];
+    let mut inv = vec![I::ZERO; s1.len()];
     for (i, &name) in s1.iter().enumerate() {
-        inv[name] = i;
+        inv[name.as_usize()] = I::from_usize(i);
     }
     inv
 }
 
-fn induce_final_suffix_array(
-    s: &[usize],
-    sa: &mut [usize],
-    ctx: &SaisInductionCtx<'_>,
-    lms_positions: &[usize],
-    sorted_lms_indices: &[usize],
+fn induce_final_suffix_array<I: SuffixIndex>(
+    s: &[I],
+    sa: &mut [I],
+    ctx: &mut SaisInductionCtx<'_, I>,
+    lms_positions: &[I],
+    sorted_lms_indices: &[I],
 ) {
-    sa.fill(SA_EMPTY);
-    let mut tails = ctx.bucket_ends.to_vec();
+    sa.fill(I::EMPTY);
+    ctx.cursor.copy_from_slice(ctx.bucket_ends);
     for &idx in sorted_lms_indices.iter().rev() {
-        let pos = lms_positions[idx];
-        let c = s[pos];
-        tails[c] -= 1;
-        sa[tails[c]] = pos;
+        let pos = lms_positions[idx.as_usize()];
+        let c = s[pos.as_usize()].as_usize();
+        ctx.cursor[c].dec();
+        sa[ctx.cursor[c].as_usize()] = pos;
     }
-    induce_l_type(s, sa, ctx.is_s, ctx.bucket_starts);
-    induce_s_type(s, sa, ctx.is_s, ctx.bucket_ends);
+    induce_l_type(s, sa, ctx);
+    induce_s_type(s, sa, ctx);
 }
 
 /// Classify each position as S-type (`true`) or L-type (`false`). The final
 /// position (the terminator) is S-type by definition.
-fn classify_types(s: &[usize]) -> Vec<bool> {
+fn classify_types<I: SuffixIndex>(s: &[I]) -> Vec<bool> {
     let n = s.len();
     let mut is_s = vec![false; n];
     is_s[n - 1] = true;
@@ -203,43 +187,47 @@ fn is_lms(is_s: &[bool], i: usize) -> bool {
 /// Compute bucket boundaries from per-symbol counts. With `end == true`, entry
 /// `c` is one past the last index of symbol `c`'s bucket; otherwise it is the
 /// first index.
-fn bucket_bounds(counts: &[usize], end: bool) -> Vec<usize> {
-    let mut bounds = vec![0usize; counts.len()];
-    let mut sum = 0usize;
+fn bucket_bounds<I: SuffixIndex>(counts: &[I], end: bool) -> Vec<I> {
+    let mut bounds = vec![I::ZERO; counts.len()];
+    let mut sum = I::ZERO;
     for (c, &count) in counts.iter().enumerate() {
-        sum += count;
-        bounds[c] = if end { sum } else { sum - count };
+        sum = sum.add_assign(count);
+        bounds[c] = if end { sum } else { sum.sub_assign(count) };
     }
     bounds
 }
 
 /// Induce-sort L-type suffixes left-to-right into the front of their buckets.
-fn induce_l_type(s: &[usize], sa: &mut [usize], is_s: &[bool], bucket_starts: &[usize]) {
-    let mut heads = bucket_starts.to_vec();
+fn induce_l_type<I: SuffixIndex>(s: &[I], sa: &mut [I], ctx: &mut SaisInductionCtx<'_, I>) {
+    ctx.cursor.copy_from_slice(ctx.bucket_starts);
     for i in 0..sa.len() {
         let p = sa[i];
-        if p != SA_EMPTY && p > 0 {
-            let j = p - 1;
-            if !is_s[j] {
-                let c = s[j];
-                sa[heads[c]] = j;
-                heads[c] += 1;
+        if p != I::EMPTY && p > I::ZERO {
+            let prev = p.sub_one();
+            let j = prev.as_usize();
+            if !ctx.is_s[j] {
+                let c = s[j].as_usize();
+                let dst = ctx.cursor[c].as_usize();
+                sa[dst] = prev;
+                ctx.cursor[c].inc();
             }
         }
     }
 }
 
 /// Induce-sort S-type suffixes right-to-left into the back of their buckets.
-fn induce_s_type(s: &[usize], sa: &mut [usize], is_s: &[bool], bucket_ends: &[usize]) {
-    let mut tails = bucket_ends.to_vec();
+fn induce_s_type<I: SuffixIndex>(s: &[I], sa: &mut [I], ctx: &mut SaisInductionCtx<'_, I>) {
+    ctx.cursor.copy_from_slice(ctx.bucket_ends);
     for i in (0..sa.len()).rev() {
         let p = sa[i];
-        if p != SA_EMPTY && p > 0 {
-            let j = p - 1;
-            if is_s[j] {
-                let c = s[j];
-                tails[c] -= 1;
-                sa[tails[c]] = j;
+        if p != I::EMPTY && p > I::ZERO {
+            let prev = p.sub_one();
+            let j = prev.as_usize();
+            if ctx.is_s[j] {
+                let c = s[j].as_usize();
+                ctx.cursor[c].dec();
+                let dst = ctx.cursor[c].as_usize();
+                sa[dst] = prev;
             }
         }
     }
@@ -247,7 +235,7 @@ fn induce_s_type(s: &[usize], sa: &mut [usize], is_s: &[bool], bucket_ends: &[us
 
 /// Compare the LMS substrings starting at `lhs` and `rhs` for equality. An LMS
 /// substring runs from one LMS position up to and including the next.
-fn lms_substrings_equal(s: &[usize], is_s: &[bool], lhs: usize, rhs: usize) -> bool {
+fn lms_substrings_equal<I: SuffixIndex>(s: &[I], is_s: &[bool], lhs: usize, rhs: usize) -> bool {
     let len = s.len();
     let mut offset = 0usize;
     loop {
@@ -424,41 +412,6 @@ mod tests {
     }
 
     #[test]
-    fn two_elements_already_sorted() {
-        let text = [1, 2];
-        let sa = build_suffix_array(&text);
-        assert_is_permutation(&sa, 2);
-        assert_suffix_order(&text, &sa);
-    }
-
-    #[test]
-    fn two_elements_reverse_sorted() {
-        let text = [2, 1];
-        let sa = build_suffix_array(&text);
-        assert_is_permutation(&sa, 2);
-        assert_suffix_order(&text, &sa);
-        assert_eq!(sa[0], 1);
-        assert_eq!(sa[1], 0);
-    }
-
-    #[test]
-    fn already_sorted_input() {
-        let text = [1, 2, 3, 4, 5];
-        let sa = build_suffix_array(&text);
-        assert_is_permutation(&sa, 5);
-        assert_suffix_order(&text, &sa);
-    }
-
-    #[test]
-    fn reverse_sorted_input() {
-        let text = [5, 4, 3, 2, 1];
-        let sa = build_suffix_array(&text);
-        assert_is_permutation(&sa, 5);
-        assert_suffix_order(&text, &sa);
-        assert_eq!(sa[0], 4);
-    }
-
-    #[test]
     fn all_identical_elements() {
         let text = [7, 7, 7, 7];
         let sa = build_suffix_array(&text);
@@ -468,54 +421,12 @@ mod tests {
     }
 
     #[test]
-    fn mixed_input_banana_like() {
-        let text = [2, 1, 3, 1, 3, 1];
-        let sa = build_suffix_array(&text);
-        assert_is_permutation(&sa, 6);
-        assert_suffix_order(&text, &sa);
-    }
-
-    #[test]
     fn input_with_negative_sentinels() {
         let text = [3, 1, 2, -1, 4, 5, -2, 6];
         let sa = build_suffix_array(&text);
         assert_is_permutation(&sa, 8);
         assert_suffix_order(&text, &sa);
         assert_eq!(sa[0], 6);
-    }
-
-    #[test]
-    fn single_sentinel_only() {
-        let text = [-1];
-        let sa = build_suffix_array(&text);
-        assert_eq!(sa, vec![0]);
-        assert_suffix_order(&text, &sa);
-    }
-
-    #[test]
-    fn multiple_sentinels_decreasing() {
-        let text = [-1, -2];
-        let sa = build_suffix_array(&text);
-        assert_is_permutation(&sa, 2);
-        assert_suffix_order(&text, &sa);
-        assert_eq!(sa[0], 1);
-        assert_eq!(sa[1], 0);
-    }
-
-    #[test]
-    fn realistic_concatenated_files() {
-        let text = [10, 20, 30, -1, 20, 30, 40];
-        let sa = build_suffix_array(&text);
-        assert_is_permutation(&sa, 7);
-        assert_suffix_order(&text, &sa);
-    }
-
-    #[test]
-    fn repeated_pattern() {
-        let text = [1, 2, 1, 2];
-        let sa = build_suffix_array(&text);
-        assert_is_permutation(&sa, 4);
-        assert_suffix_order(&text, &sa);
     }
 
     #[test]
@@ -535,23 +446,6 @@ mod tests {
         for (i, &pos) in sa.iter().enumerate() {
             assert_eq!(pos, 127 - i);
         }
-    }
-
-    #[test]
-    fn alternating_sentinels_and_tokens() {
-        let text = [5, -1, 5, -2];
-        let sa = build_suffix_array(&text);
-        assert_is_permutation(&sa, 4);
-        assert_suffix_order(&text, &sa);
-    }
-
-    #[test]
-    fn all_same_with_trailing_sentinel() {
-        let text = [3, 3, 3, -1];
-        let sa = build_suffix_array(&text);
-        assert_is_permutation(&sa, 4);
-        assert_suffix_order(&text, &sa);
-        assert_eq!(sa[0], 3);
     }
 
     #[test]

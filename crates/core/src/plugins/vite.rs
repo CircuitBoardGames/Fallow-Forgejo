@@ -15,96 +15,16 @@ const CONFIG_EXPORTS: &[&str] = &["default"];
 const CSS_IMPLEMENTATION_SELECTOR_PATHS: &[&[&str]] =
     &[&["css", "transformer"], &["build", "cssMinify"]];
 
-fn additional_data_entry_pattern(
-    root: &std::path::Path,
-    source: &fallow_extract::css::CssImportSource,
-) -> Option<String> {
-    let normalized = source.normalized.trim_start_matches("./");
-    if normalized.is_empty()
-        || normalized.starts_with('/')
-        || is_additional_data_package_import(root, source, normalized)
-    {
-        return None;
-    }
-    // Sass resolves `@use "src/styles/tokens"` to `_tokens.scss`, `tokens.scss`
-    // or a directory index. An entry pattern is a glob, so it must name the
-    // file that Sass loads, not the specifier text.
-    Some(local_style_candidate(root, normalized).unwrap_or_else(|| normalized.to_string()))
-}
-
-fn additional_data_package_name(
-    root: &std::path::Path,
-    source: &fallow_extract::css::CssImportSource,
-) -> Option<String> {
-    let normalized = source.normalized.trim_start_matches("./");
-    is_additional_data_package_import(root, source, normalized)
-        .then(|| crate::resolve::extract_package_name(&source.raw))
-}
-
-fn is_additional_data_package_import(
-    root: &std::path::Path,
-    source: &fallow_extract::css::CssImportSource,
-    normalized: &str,
-) -> bool {
-    let raw = source.raw.as_str();
-    if raw.starts_with('.') || raw.starts_with('/') || raw.contains(':') {
-        return false;
-    }
-    local_style_candidate(root, normalized).is_none()
-}
-
-/// The root-relative path of the local style file that a preprocessor loads
-/// for `normalized`: the exact file, then `<name>.<ext>`, the `_<name>.<ext>`
-/// partial, and the `<name>/_index.<ext>` and `<name>/index.<ext>` indexes.
-fn local_style_candidate(root: &std::path::Path, normalized: &str) -> Option<String> {
-    let path = std::path::Path::new(normalized);
-    if root.join(path).is_file() {
-        return Some(normalized.to_string());
-    }
-
-    let has_style_ext = path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
-        matches!(
-            e.to_ascii_lowercase().as_str(),
-            "css" | "scss" | "sass" | "less" | "stylus"
-        )
-    });
-    if has_style_ext {
-        return None;
-    }
-
-    let file_name = path.file_name().and_then(|name| name.to_str())?;
-    let parent = normalized
-        .rsplit_once('/')
-        .map(|(parent, _)| parent)
-        .filter(|parent| !parent.is_empty());
-    let with_parent =
-        |name: &str| parent.map_or_else(|| name.to_string(), |p| format!("{p}/{name}"));
-
-    ["scss", "sass", "css", "less", "stylus"]
-        .iter()
-        .flat_map(|ext| {
-            [
-                with_parent(&format!("{file_name}.{ext}")),
-                with_parent(&format!("_{file_name}.{ext}")),
-                format!("{normalized}/_index.{ext}"),
-                format!("{normalized}/index.{ext}"),
-            ]
-        })
-        .find(|candidate| root.join(candidate).is_file())
-}
-
 /// Credit the CSS implementation package named under one of the CSS keys.
 ///
 /// The first key that carries a catalogued value wins; Vite loads one
 /// implementation, so a second credit would exempt a package it never requires.
 fn add_css_implementation_dependency(
     result: &mut PluginResult,
-    source: &str,
-    config_path: &std::path::Path,
+    ast: &config_parser::ParsedConfigAst<'_, '_>,
 ) {
     for selector in CSS_IMPLEMENTATION_SELECTOR_PATHS {
-        let Some(value) = config_parser::extract_config_string(source, config_path, selector)
-        else {
+        let Some(value) = ast.string(selector) else {
             continue;
         };
         if super::credit_config_value(
@@ -121,21 +41,18 @@ fn add_css_implementation_dependency(
 /// `styles.configFile`. No module imports that file, so it is an entry.
 fn add_vuetify_config_file(
     result: &mut PluginResult,
-    source: &str,
-    config_path: &std::path::Path,
+    ast: &config_parser::ParsedConfigAst<'_, '_>,
     root: &std::path::Path,
 ) {
-    let Some(raw) = config_parser::extract_vite_plugin_call_option_path(
-        source,
-        config_path,
-        "vite-plugin-vuetify",
-        &["styles", "configFile"],
-    ) else {
+    let config_path = ast.path;
+    let Some(raw) =
+        ast.vite_plugin_option_path("vite-plugin-vuetify", "default", &["styles", "configFile"])
+    else {
         return;
     };
     // The plugin resolves the file against the Vite root: the `root` option
     // when the config sets it, otherwise the config directory.
-    let base = vite_root(source, config_path, root).map_or_else(
+    let base = vite_root(ast, root).map_or_else(
         || config_path.to_path_buf(),
         |dir| root.join(dir).join("vite.config"),
     );
@@ -146,12 +63,12 @@ fn add_vuetify_config_file(
 
 /// The root-relative directory that the Vite `root` option names, if the
 /// config sets it.
-fn vite_root(
-    source: &str,
-    config_path: &std::path::Path,
+pub(super) fn vite_root(
+    ast: &config_parser::ParsedConfigAst<'_, '_>,
     root: &std::path::Path,
 ) -> Option<String> {
-    let raw = config_parser::extract_config_path(source, config_path, &["root"])?;
+    let config_path = ast.path;
+    let raw = ast.path(&["root"])?;
     let vite_root = config_parser::normalize_filesystem_config_path(&raw, config_path, root)?;
     Some(vite_root.trim_end_matches('/').to_string())
 }
@@ -170,19 +87,18 @@ const ROOT_ENTRY_PATTERNS: &[&str] = &[
 /// the entries under a root other than that directory.
 fn add_root_entry_patterns(
     result: &mut PluginResult,
-    source: &str,
-    config_path: &std::path::Path,
+    ast: &config_parser::ParsedConfigAst<'_, '_>,
     root: &std::path::Path,
 ) {
-    let Some(vite_root) = vite_root(source, config_path, root) else {
+    let config_path = ast.path;
+    let Some(vite_root) = vite_root(ast, root) else {
         return;
     };
     let vite_root = vite_root.as_str();
     let config_dir = config_path
         .parent()
         .and_then(|dir| dir.strip_prefix(root).ok())
-        .map(config_parser::path_to_config_string)
-        .unwrap_or_default();
+        .map_or_default(config_parser::path_to_config_string);
     if vite_root.is_empty() || vite_root == config_dir {
         return;
     }
@@ -197,7 +113,21 @@ fn add_root_entry_patterns(
 /// config `vite.config.<target>.ts` and runs it with `vite build -c`.
 const CONFIG_PATTERNS: &[&str] = &[
     "vite.config.{ts,js,mts,mjs}",
+    "vite.config.{cts,cjs}",
     "vite.config.*.{ts,js,mts,mjs}",
+    "vite.config.*.{cts,cjs}",
+];
+
+/// Vite config files in any directory. A workspace package can keep its own
+/// config while only the root manifest lists `vite`. When no script of that
+/// package calls `vite`, the workspace run does not activate this plugin. These
+/// patterns make the nested config an entry point, so its local imports stay
+/// reachable.
+const ALWAYS_USED: &[&str] = &[
+    "**/vite.config.{ts,js,mts,mjs}",
+    "**/vite.config.{cts,cjs}",
+    "**/vite.config.*.{ts,js,mts,mjs}",
+    "**/vite.config.*.{cts,cjs}",
 ];
 
 /// The dependency lists of a Vite config, as key paths below the config root.
@@ -217,13 +147,12 @@ const DEPENDENCY_LIST_KEYS: &[&[&str]] = &[
 /// credits `parent`.
 pub(super) fn credit_dependency_lists(
     result: &mut PluginResult,
-    source: &str,
-    config_path: &std::path::Path,
+    ast: &config_parser::ParsedConfigAst<'_, '_>,
     prefix: &[&str],
 ) {
     for keys in DEPENDENCY_LIST_KEYS {
         let path: Vec<&str> = prefix.iter().chain(keys.iter()).copied().collect();
-        for spec in config_parser::extract_config_string_array(source, config_path, &path) {
+        for spec in ast.string_array(&path) {
             let parent = spec.split('>').next().unwrap_or(&spec).trim();
             if !parent.is_empty() {
                 result
@@ -234,116 +163,304 @@ pub(super) fn credit_dependency_lists(
     }
 }
 
-define_plugin!(
-    struct VitePlugin => "vite",
-    enablers: &["vite", "rolldown-vite"],
-    entry_patterns: ROOT_ENTRY_PATTERNS,
-    config_patterns: CONFIG_PATTERNS,
-    always_used: CONFIG_PATTERNS,
-    tooling_dependencies: &["vite", "@vitejs/plugin-react", "@vitejs/plugin-vue"],
-    virtual_module_prefixes: &["virtual:"],
-    used_exports: [
-        ("vite.config.{ts,js,mts,mjs}", CONFIG_EXPORTS),
-        ("vite.config.*.{ts,js,mts,mjs}", CONFIG_EXPORTS)
-    ],
-    resolve_config(config_path, source, root) {
+/// The packages that turn on the Vite plugin. A Vite+ project can list only
+/// `vite-plus`, which runs Vite and reads the same `vite.config.*`.
+const ENABLERS: &[&str] = &["vite", "rolldown-vite", "vite-plus"];
+
+pub struct VitePlugin;
+
+impl Plugin for VitePlugin {
+    fn name(&self) -> &'static str {
+        "vite"
+    }
+
+    fn enablers(&self) -> &'static [&'static str] {
+        ENABLERS
+    }
+
+    fn entry_patterns(&self) -> &'static [&'static str] {
+        ROOT_ENTRY_PATTERNS
+    }
+
+    fn config_patterns(&self) -> &'static [&'static str] {
+        CONFIG_PATTERNS
+    }
+
+    fn always_used(&self) -> &'static [&'static str] {
+        ALWAYS_USED
+    }
+
+    fn tooling_dependencies(&self) -> &'static [&'static str] {
+        &["vite", "@vitejs/plugin-react", "@vitejs/plugin-vue"]
+    }
+
+    fn virtual_module_prefixes(&self) -> &'static [&'static str] {
+        &["virtual:"]
+    }
+
+    fn used_exports(&self) -> Vec<(&'static str, &'static [&'static str])> {
+        vec![
+            ("vite.config.{ts,js,mts,mjs}", CONFIG_EXPORTS),
+            ("vite.config.{cts,cjs}", CONFIG_EXPORTS),
+            ("vite.config.*.{ts,js,mts,mjs}", CONFIG_EXPORTS),
+            ("vite.config.*.{cts,cjs}", CONFIG_EXPORTS),
+        ]
+    }
+
+    fn resolve_package_json(
+        &self,
+        pkg: &fallow_config::PackageJson,
+        root: &std::path::Path,
+    ) -> PluginResult {
         let mut result = PluginResult::default();
-
-        let imports = config_parser::extract_imports(source, config_path);
-        for imp in &imports {
-            let dep = crate::resolve::extract_package_name(imp);
-            result.referenced_dependencies.push(dep);
-        }
-        result.referenced_dependencies.extend(
-            config_parser::extract_vite_plugin_option_dependencies(source, config_path),
-        );
-
-        result.referenced_dependencies.extend(super::react_compiler::extract_dependencies(
-            source,
-            config_path,
-            &[&["plugins"]],
+        result.set_production_output_bundling(super::production_output::vite_package_bundling(
+            pkg, root,
         ));
-
-        super::module_federation::apply_bundler_plugin_options(
-            &mut result,
-            source,
-            config_path,
-            root,
-            super::module_federation::FederationBase::default(),
-            "vite",
-        );
-
-        for (find, replacement) in
-            config_parser::extract_config_path_aliases(source, config_path, &["resolve", "alias"])
-        {
-            if let Some(normalized) =
-                config_parser::normalize_config_path(&replacement, config_path, root)
-            {
-                super::alias_replacement::credit_unrouted_replacement(
-                    &mut result,
-                    &find,
-                    &normalized,
-                    config_path,
-                    root,
-                );
-                result.path_aliases.push((find, normalized));
-            }
-        }
-
-        super::test_alias::apply_test_block_aliases(&mut result, source, config_path, root);
-
-        add_root_entry_patterns(&mut result, source, config_path, root);
-
-        let rollup_input = config_parser::extract_config_string_or_array(
-            source,
-            config_path,
-            &["build", "rollupOptions", "input"],
-        );
-        result.extend_entry_patterns_and_dependencies(rollup_input, root);
-
-        let lib_entry = config_parser::extract_config_string_or_array(
-            source,
-            config_path,
-            &["build", "lib", "entry"],
-        );
-        // Vite resolves `lib.entry` against its root with `path.resolve`, so the
-        // value is a path only and never names a package.
-        result.extend_entry_paths(lib_entry);
-
-        credit_dependency_lists(&mut result, source, config_path, &[]);
-
-        add_css_implementation_dependency(&mut result, source, config_path);
-
-        add_vuetify_config_file(&mut result, source, config_path, root);
-
-        for preprocessor in ["scss", "sass", "less", "stylus"] {
-            let body = config_parser::extract_config_string_or_array(
-                source,
-                config_path,
-                &["css", "preprocessorOptions", preprocessor, "additionalData"],
-            );
-            let is_scss_like = matches!(preprocessor, "scss" | "sass");
-            for blob in body {
-                for spec in fallow_extract::css::extract_css_import_sources(&blob, is_scss_like) {
-                    if let Some(dep) = additional_data_package_name(root, &spec) {
-                        result.referenced_dependencies.push(dep);
-                    }
-                    if let Some(pattern) = additional_data_entry_pattern(root, &spec) {
-                        result.push_entry_pattern(pattern);
-                    }
-                }
-            }
-        }
-
         result
-    },
-);
+    }
+
+    fn resolve_config(
+        &self,
+        ast: &config_parser::ParsedConfigAst<'_, '_>,
+        root: &std::path::Path,
+    ) -> PluginResult {
+        let config_path = ast.path;
+        ast.query(|ast| resolve_vite(ast, root)).unwrap_or_else(|| {
+            let mut result = PluginResult::default();
+            result.set_config_production_output_bundling(
+                config_path,
+                root,
+                super::ProductionOutputBundling::ExternalRuntime,
+            );
+            result
+        })
+    }
+}
+
+fn resolve_vite(
+    ast: &config_parser::ParsedConfigAst<'_, '_>,
+    root: &std::path::Path,
+) -> PluginResult {
+    let config_path = ast.path;
+    let mut result = PluginResult::default();
+
+    let imports = ast.imports();
+    for imp in &imports {
+        let dep = crate::resolve::extract_package_name(imp);
+        result.referenced_dependencies.push(dep);
+    }
+    super::unocss::credit_icon_collection(&mut result, ast);
+    result
+        .referenced_dependencies
+        .extend(ast.vite_plugin_option_dependencies());
+
+    result
+        .referenced_dependencies
+        .extend(super::react_compiler::dependencies(ast, &[&["plugins"]]));
+
+    super::module_federation::apply_bundler_options(
+        &mut result,
+        ast,
+        root,
+        super::module_federation::FederationBase::default(),
+        "vite",
+    );
+
+    add_resolve_aliases(&mut result, ast, &["resolve", "alias"], root);
+
+    super::test_alias::credit_regex_alias_packages(&mut result, ast, &["resolve", "alias"]);
+    super::test_alias::apply_test_block_aliases(&mut result, ast, root);
+
+    add_root_entry_patterns(&mut result, ast, root);
+
+    add_bundler_inputs(&mut result, ast, root, &[]);
+    add_environment_bundler_inputs(&mut result, ast, root);
+
+    let lib_entry = ast.string_or_array(&["build", "lib", "entry"]);
+    // Vite resolves `lib.entry` against its root with `path.resolve`, so the
+    // value is a path only and never names a package.
+    result.extend_entry_paths(
+        lib_entry
+            .into_iter()
+            .map(|entry| root_relative_input(entry, config_path, root)),
+    );
+
+    credit_dependency_lists(&mut result, ast, &[]);
+
+    add_css_implementation_dependency(&mut result, ast);
+
+    add_vuetify_config_file(&mut result, ast, root);
+
+    super::paraglide::credit_project(&mut result, ast, root);
+
+    super::style_load_paths::add_style_load_paths(&mut result, ast, root, &[]);
+
+    super::vite_additional_data::credit_additional_data(&mut result, ast, root);
+
+    result.set_config_production_output_bundling(
+        config_path,
+        root,
+        super::production_output::vite_config_bundling(ast, root),
+    );
+
+    result
+}
+
+/// Read the alias entries at `alias_path`, such as `resolve.alias`.
+pub(super) fn add_resolve_aliases(
+    result: &mut PluginResult,
+    ast: &config_parser::ParsedConfigAst<'_, '_>,
+    alias_path: &[&str],
+    root: &std::path::Path,
+) {
+    let config_path = ast.path;
+    let site_root = std::cell::LazyCell::new(|| nested_site_root(ast, root));
+    for (find, raw, is_bare) in ast.aliases_kinded(alias_path) {
+        if is_bare
+            && super::alias_replacement::credit_package_alias(
+                result,
+                &find,
+                &raw,
+                config_path,
+                root,
+            )
+        {
+            continue;
+        }
+        let replacement = config_parser::path_from_config_string(&raw);
+        let replacement_str = config_parser::path_to_config_string(&replacement);
+        let replacement = if replacement_str.starts_with('/') {
+            from_vite_root(replacement, site_root.as_deref(), root)
+        } else {
+            replacement
+        };
+        let Some(normalized) =
+            config_parser::normalize_alias_target(&replacement, config_path, root).or_else(|| {
+                config_parser::parent_relative_config_path(&replacement_str, config_path, root)
+            })
+        else {
+            continue;
+        };
+        super::alias_replacement::push_path_alias(result, &find, normalized, config_path, root);
+    }
+}
+
+/// The directory that Vite uses as its root for a config in a nested package:
+/// the `root` option, else the package. `None` for a config of `root` itself.
+fn nested_site_root(
+    ast: &config_parser::ParsedConfigAst<'_, '_>,
+    root: &std::path::Path,
+) -> Option<std::path::PathBuf> {
+    let package_dir = super::registry::nested_package_dir(ast.path, root)?;
+    let declared = ast
+        .path(&["root"])
+        .and_then(|raw| config_parser::normalize_filesystem_alias_target(raw, ast.path, root));
+    Some(declared.map_or_else(|| package_dir.to_path_buf(), |dir| root.join(dir)))
+}
+
+/// An alias target with a leading `/` as a path below `site_root`. An absolute
+/// path in the project stays as it is.
+fn from_vite_root(
+    target: std::path::PathBuf,
+    site_root: Option<&std::path::Path>,
+    root: &std::path::Path,
+) -> std::path::PathBuf {
+    match (site_root, target.strip_prefix("/")) {
+        (Some(dir), Ok(relative)) if !target.starts_with(root) => dir.join(relative),
+        _ => target,
+    }
+}
+
+/// A Vite input value as a project-root-relative path.
+///
+/// Vite reads an input relative to the directory of its config. A root run
+/// also reads a config in a workspace package, so `src/main.ts` names
+/// `<package>/src/main.ts` and not `<root>/src/main.ts`.
+fn root_relative_input(
+    value: String,
+    config_path: &std::path::Path,
+    root: &std::path::Path,
+) -> String {
+    config_parser::normalize_config_path(&value, config_path, root).unwrap_or(value)
+}
+
+/// Register a Vite bundler `input` value as an entry path, and credit
+/// the package that an ambiguous bare value names.
+///
+/// This applies the rules of `extend_entry_patterns_and_dependencies`, with
+/// the config directory as the base of each value.
+fn extend_config_relative_input(
+    result: &mut PluginResult,
+    values: Vec<String>,
+    config_path: &std::path::Path,
+    root: &std::path::Path,
+) {
+    let config_dir = config_path.parent().unwrap_or(root);
+    for value in values {
+        if let Some(request) = super::module_request(&value)
+            && !super::names_project_file(config_dir, request)
+        {
+            result
+                .referenced_dependencies
+                .push(crate::resolve::extract_package_name(request));
+        }
+        result.push_entry_path(root_relative_input(value, config_path, root));
+    }
+}
+
+/// The names of the bundler options object inside a Vite `build` block.
+///
+/// Vite 8 bundles with Rolldown and names the object `rolldownOptions`. It
+/// still reads `rollupOptions`, the name of Vite 7 and earlier, as an alias.
+pub(super) const BUNDLER_OPTIONS_KEYS: &[&str] = &["rollupOptions", "rolldownOptions"];
+
+/// Register the bundler `input` entries of the `build` block under `prefix`.
+fn add_bundler_inputs(
+    result: &mut PluginResult,
+    ast: &config_parser::ParsedConfigAst<'_, '_>,
+    root: &std::path::Path,
+    prefix: &[&str],
+) {
+    let config_path = ast.path;
+    for options_key in BUNDLER_OPTIONS_KEYS {
+        let mut path = prefix.to_vec();
+        path.extend(["build", options_key, "input"]);
+        let input = ast.string_or_array(&path);
+        extend_config_relative_input(result, input, config_path, root);
+    }
+}
+
+/// Register the bundler `input` entries of each Vite environment.
+///
+/// Vite 6 and later read the build options of each environment from
+/// `environments.<name>.build`, in addition to the top-level `build`.
+fn add_environment_bundler_inputs(
+    result: &mut PluginResult,
+    ast: &config_parser::ParsedConfigAst<'_, '_>,
+    root: &std::path::Path,
+) {
+    for name in ast.object_keys(&["environments"]) {
+        add_bundler_inputs(result, ast, root, &["environments", &name]);
+    }
+}
 
 #[cfg(test)]
 mod tests {
     use std::path::Path;
 
     use super::*;
+
+    #[test]
+    fn vite_plus_dependency_enables_the_vite_plugin() {
+        let root = Path::new("/project");
+        for dep in ["vite", "rolldown-vite", "vite-plus"] {
+            assert!(
+                VitePlugin.is_enabled_with_deps(&[dep.to_string()], root),
+                "{dep} must enable the Vite plugin"
+            );
+        }
+        assert!(!VitePlugin.is_enabled_with_deps(&["vitest".to_string()], root));
+    }
 
     #[test]
     fn resolve_config_ssr_external() {
@@ -356,7 +473,7 @@ mod tests {
             };
         "#;
         let plugin = VitePlugin;
-        let result = plugin.resolve_config(
+        let result = plugin.resolve_fixture(
             std::path::Path::new("vite.config.ts"),
             source,
             std::path::Path::new("/project"),
@@ -378,7 +495,7 @@ mod tests {
             };
         "#;
         let plugin = VitePlugin;
-        let result = plugin.resolve_config(
+        let result = plugin.resolve_fixture(
             std::path::Path::new("vite.config.ts"),
             source,
             std::path::Path::new("/project"),
@@ -409,7 +526,7 @@ mod tests {
 
     fn resolve_vite_deps(source: &str) -> Vec<String> {
         VitePlugin
-            .resolve_config(Path::new("vite.config.ts"), source, Path::new("/project"))
+            .resolve_fixture(Path::new("vite.config.ts"), source, Path::new("/project"))
             .referenced_dependencies
     }
 
@@ -525,7 +642,7 @@ mod tests {
             });
         "#;
         let plugin = VitePlugin;
-        let result = plugin.resolve_config(
+        let result = plugin.resolve_fixture(
             std::path::Path::new("vite.config.ts"),
             source,
             std::path::Path::new("/project"),
@@ -556,7 +673,7 @@ mod tests {
             });
         "#;
         let plugin = VitePlugin;
-        let result = plugin.resolve_config(
+        let result = plugin.resolve_fixture(
             std::path::Path::new("/project/vite.config.ts"),
             source,
             std::path::Path::new("/project"),
@@ -566,6 +683,63 @@ mod tests {
             result.path_aliases,
             vec![("@".to_string(), "src".to_string())]
         );
+    }
+
+    #[test]
+    fn package_aliases_credit_the_replacement_and_provide_the_original() {
+        let result = VitePlugin.resolve_fixture(
+            std::path::Path::new("/project/vite.config.ts"),
+            r#"export default {
+                resolve: { alias: { react: "preact/compat", "@": "./src" } },
+            };"#,
+            std::path::Path::new("/project"),
+        );
+        assert_eq!(result.referenced_dependencies, ["preact"]);
+        assert_eq!(
+            result.path_aliases,
+            [
+                ("react".to_string(), "npm:preact/compat".to_string()),
+                ("@".to_string(), "src".to_string()),
+            ]
+        );
+        assert_eq!(result.provided_dependencies.len(), 1);
+    }
+
+    #[test]
+    fn resolve_config_reads_alias_shapes_behind_functions_and_calls() {
+        for source in [
+            r#"export default defineConfig(() => {
+                const base = { resolve: { alias: { "@": "/src" } } };
+                return mergeConfig(base, {});
+            });"#,
+            r#"function config() { return { resolve: { alias: { "@": "/src" } } }; }
+               export default defineConfig(config);"#,
+            r#"export default defineConfig({
+                resolve: { alias: { "@": path.join(process.cwd(), "src") } },
+            });"#,
+            r#"export default defineConfig({
+                resolve: { alias: { "@": __dirname + "/src" } },
+            });"#,
+        ] {
+            let result = VitePlugin.resolve_fixture(
+                std::path::Path::new("/project/vite.config.ts"),
+                source,
+                std::path::Path::new("/project"),
+            );
+            assert_eq!(
+                result.path_aliases,
+                [("@".to_string(), "src".to_string())],
+                "{source}"
+            );
+        }
+        let regex = VitePlugin.resolve_fixture(
+            std::path::Path::new("/project/vite.config.ts"),
+            r#"export default defineConfig({ resolve: { alias: [
+                { find: /^~\//, replacement: path.resolve(__dirname, "src") + "/" },
+            ] } });"#,
+            std::path::Path::new("/project"),
+        );
+        assert_eq!(regex.path_aliases, [("~/".to_string(), "src".to_string())]);
     }
 
     #[test]
@@ -587,7 +761,7 @@ mod tests {
                 }
             };
         "#;
-        let result = VitePlugin.resolve_config(&root.join("vite.config.prod.ts"), source, root);
+        let result = VitePlugin.resolve_fixture(&root.join("vite.config.prod.ts"), source, root);
 
         assert_eq!(
             result.entry_export_credits,
@@ -618,7 +792,7 @@ mod tests {
             });
         ";
         let plugin = VitePlugin;
-        let result = plugin.resolve_config(
+        let result = plugin.resolve_fixture(
             std::path::Path::new("/project/vite.config.ts"),
             source,
             std::path::Path::new("/project"),
@@ -659,7 +833,7 @@ mod tests {
                 }
             };
         ";
-        let result = VitePlugin.resolve_config(
+        let result = VitePlugin.resolve_fixture(
             std::path::Path::new("/project/vite.config.ts"),
             source,
             std::path::Path::new("/project"),
@@ -668,13 +842,60 @@ mod tests {
         assert_eq!(
             result.path_aliases,
             vec![
-                ("node:module".to_string(), "src/shim.ts".to_string()),
+                ("node:module$".to_string(), "src/shim.ts".to_string()),
                 ("@".to_string(), "src".to_string()),
                 ("#/".to_string(), "src/lib".to_string()),
                 ("~lib".to_string(), "lib".to_string()),
                 ("regex".to_string(), "dir".to_string()),
             ]
         );
+    }
+
+    /// Vite applies `/^@scope\/ui$/` to `@scope/ui` and loads
+    /// `@scope/ui/styles.css` from the package.
+    #[test]
+    fn exact_regex_alias_of_a_declared_package_captures_no_subpath() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let root = dir.path();
+        std::fs::write(
+            root.join("package.json"),
+            r#"{ "dependencies": { "@scope/ui": "1.0.0", "react": "1.0.0" } }"#,
+        )
+        .expect("write manifest");
+        std::fs::create_dir_all(root.join("src/ui")).expect("create dir");
+        std::fs::write(root.join("src/ui/index.ts"), "export {};").expect("write file");
+        let result = VitePlugin.resolve_fixture(
+            &root.join("vite.config.ts"),
+            r"export default { resolve: { alias: [
+                { find: /^@scope\/ui$/, replacement: path.resolve(__dirname, 'src/ui') },
+                { find: /^react$/, replacement: 'preact/compat' },
+                { find: /^virtual$/, replacement: path.resolve(__dirname, 'src/virtual.ts') },
+            ] } };",
+            root,
+        );
+        assert_eq!(
+            result.path_aliases,
+            [
+                ("react$".to_string(), "npm:preact/compat".to_string()),
+                ("virtual$".to_string(), "src/virtual.ts".to_string()),
+            ]
+        );
+        assert_eq!(result.entry_patterns, vec!["src/ui/index.ts"]);
+        assert_eq!(
+            result.entry_export_credits,
+            [crate::plugins::UsedExportRule::new(
+                "src/ui/index.ts",
+                ["*"]
+            )]
+        );
+        let provides = |specifier: &str| {
+            result
+                .provided_dependencies
+                .iter()
+                .any(|rule| rule.covers_specifier(specifier))
+        };
+        assert!(provides("@scope/ui") && provides("react"));
+        assert!(!provides("@scope/ui/styles.css") && !provides("react/jsx-runtime"));
     }
 
     #[test]
@@ -693,13 +914,13 @@ mod tests {
                 },
             };
         "#;
-        let result = VitePlugin.resolve_config(
+        let result = VitePlugin.resolve_fixture(
             std::path::Path::new("/project/vite.config.ts"),
             source,
             std::path::Path::new("/project"),
         );
 
-        for pair in [("virtual-a", "src/a.ts"), ("virtual-b", "mock/b.ts")] {
+        for pair in [("virtual-a$", "src/a.ts"), ("virtual-b$", "mock/b.ts")] {
             assert!(
                 result
                     .path_aliases
@@ -725,7 +946,7 @@ mod tests {
             };
         ";
         let plugin = VitePlugin;
-        let result = plugin.resolve_config(
+        let result = plugin.resolve_fixture(
             std::path::Path::new("/project/vite.config.ts"),
             source,
             std::path::Path::new("/project"),
@@ -743,7 +964,7 @@ mod tests {
             };
         "#;
         let plugin = VitePlugin;
-        let result = plugin.resolve_config(
+        let result = plugin.resolve_fixture(
             std::path::Path::new("/project/vite.config.ts"),
             source,
             std::path::Path::new("/project"),
@@ -770,7 +991,7 @@ mod tests {
             });
         "#;
         let plugin = VitePlugin;
-        let result = plugin.resolve_config(
+        let result = plugin.resolve_fixture(
             std::path::Path::new("/project/vite.config.ts"),
             source,
             std::path::Path::new("/project"),
@@ -813,7 +1034,7 @@ mod tests {
             });
         "#;
         let plugin = VitePlugin;
-        let result = plugin.resolve_config(&tmp.path().join("vite.config.ts"), source, tmp.path());
+        let result = plugin.resolve_fixture(&tmp.path().join("vite.config.ts"), source, tmp.path());
 
         assert!(
             result
@@ -844,6 +1065,121 @@ mod tests {
     }
 
     #[test]
+    fn resolve_config_additional_data_reads_package_prefixes() {
+        let tmp = tempfile::tempdir().expect("create temp dir");
+        let result = VitePlugin.resolve_fixture(
+            &tmp.path().join("vite.config.ts"),
+            r#"export default { css: { preprocessorOptions: { scss: {
+                additionalData: `@use "pkg:bootstrap/scss/functions"; @import "~@scope/ui/theme";`,
+            } } } };"#,
+            tmp.path(),
+        );
+        for package in ["bootstrap", "@scope/ui"] {
+            assert!(
+                result
+                    .referenced_dependencies
+                    .iter()
+                    .any(|name| name == package),
+                "{package} missing: {:?}",
+                result.referenced_dependencies
+            );
+        }
+        assert!(result.entry_patterns.is_empty());
+    }
+
+    #[test]
+    fn resolve_config_reads_rollup_input_of_each_environment() {
+        let source = r#"
+            import path from "path";
+            import { defineConfig } from "vite";
+
+            export default defineConfig({
+                environments: {
+                    client: {
+                        build: {
+                            rollupOptions: {
+                                input: {
+                                    index: path.resolve(__dirname, "index.html"),
+                                    second: path.resolve(__dirname, "second.html"),
+                                },
+                            },
+                        },
+                    },
+                    sw: {
+                        consumer: "client",
+                        build: { rollupOptions: { input: "src/sw-main.ts" } },
+                    },
+                },
+            });
+        "#;
+        let result = VitePlugin.resolve_fixture(
+            Path::new("/project/vite.config.ts"),
+            source,
+            Path::new("/project"),
+        );
+        let patterns: Vec<&str> = result
+            .entry_patterns
+            .iter()
+            .map(|rule| rule.pattern.as_str())
+            .collect();
+        for expected in ["index.html", "second.html", "src/sw-main.ts"] {
+            assert!(
+                patterns.contains(&expected),
+                "environment input {expected} should be an entry: {patterns:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn resolve_config_reads_rollup_input_relative_to_a_package_config() {
+        let source = r#"
+            import path from "path";
+            import { defineConfig } from "vite";
+
+            export default defineConfig({
+                build: {
+                    lib: { entry: "src/lib.ts" },
+                    rollupOptions: { input: { third: "src/third.ts", page: "index.html" } },
+                },
+                environments: {
+                    sw: {
+                        build: {
+                            rollupOptions: {
+                                input: { second: path.resolve(__dirname, "src/second.ts") },
+                            },
+                        },
+                    },
+                },
+            });
+        "#;
+        let result = VitePlugin.resolve_fixture(
+            Path::new("/project/packages/app/vite.config.ts"),
+            source,
+            Path::new("/project"),
+        );
+        let patterns: Vec<&str> = result
+            .entry_patterns
+            .iter()
+            .map(|rule| rule.pattern.as_str())
+            .collect();
+        for expected in [
+            "packages/app/src/second.ts",
+            "packages/app/src/third.ts",
+            "packages/app/index.html",
+            "packages/app/src/lib.ts",
+        ] {
+            assert!(
+                patterns.contains(&expected),
+                "input {expected} should be an entry below the package: {patterns:?}"
+            );
+        }
+        assert!(
+            !patterns.contains(&"src/third.ts"),
+            "an input must not resolve from the project root: {patterns:?}"
+        );
+    }
+
+    #[test]
     fn resolve_config_rollup_input_evaluates_path_helpers() {
         let source = r#"
             import { resolve, join } from "node:path";
@@ -865,7 +1201,7 @@ mod tests {
             });
         "#;
         let plugin = VitePlugin;
-        let result = plugin.resolve_config(
+        let result = plugin.resolve_fixture(
             std::path::Path::new("/project/vite.config.ts"),
             source,
             std::path::Path::new("/project"),
@@ -904,7 +1240,7 @@ mod tests {
             });
         "#;
         let plugin = VitePlugin;
-        let result = plugin.resolve_config(
+        let result = plugin.resolve_fixture(
             std::path::Path::new("/project/vite.config.ts"),
             source,
             std::path::Path::new("/project"),
@@ -952,7 +1288,7 @@ mod tests {
                 },
             };
         ";
-        let result = VitePlugin.resolve_config(
+        let result = VitePlugin.resolve_fixture(
             std::path::Path::new("/project/vite.config.ts"),
             source,
             std::path::Path::new("/project"),
@@ -992,7 +1328,7 @@ mod tests {
                 },
             };
         ";
-        let result = VitePlugin.resolve_config(
+        let result = VitePlugin.resolve_fixture(
             std::path::Path::new("/project/vite.config.ts"),
             source,
             std::path::Path::new("/project"),
@@ -1006,36 +1342,6 @@ mod tests {
             );
         }
         assert!(result.path_aliases.is_empty(), "{:?}", result.path_aliases);
-    }
-
-    #[test]
-    fn resolve_config_react_babel_plugin_references_react_compiler_dependency() {
-        let source = r#"
-            import { defineConfig } from "vite";
-            import react from "@vitejs/plugin-react";
-
-            export default defineConfig({
-                plugins: [
-                    react({
-                        babel: {
-                            plugins: ["babel-plugin-react-compiler"],
-                        },
-                    }),
-                ],
-            });
-        "#;
-        let plugin = VitePlugin;
-        let result = plugin.resolve_config(
-            std::path::Path::new("/project/vite.config.ts"),
-            source,
-            std::path::Path::new("/project"),
-        );
-
-        assert!(
-            result
-                .referenced_dependencies
-                .contains(&"babel-plugin-react-compiler".to_string())
-        );
     }
 
     #[test]
@@ -1055,7 +1361,7 @@ mod tests {
             });
         "#;
         let plugin = VitePlugin;
-        let result = plugin.resolve_config(
+        let result = plugin.resolve_fixture(
             std::path::Path::new("/project/vite.config.ts"),
             source,
             std::path::Path::new("/project"),
@@ -1085,7 +1391,7 @@ mod tests {
             });
         "#;
         let plugin = VitePlugin;
-        let result = plugin.resolve_config(
+        let result = plugin.resolve_fixture(
             std::path::Path::new("/project/vite.config.ts"),
             source,
             std::path::Path::new("/project"),
@@ -1093,62 +1399,6 @@ mod tests {
 
         assert!(
             result
-                .referenced_dependencies
-                .contains(&"babel-plugin-react-compiler".to_string())
-        );
-    }
-
-    #[test]
-    fn resolve_config_react_compiler_preset_call_references_dependency() {
-        let source = r#"
-            import { defineConfig } from "vite";
-            import react, { reactCompilerPreset } from "@vitejs/plugin-react";
-            import babel from "@rolldown/plugin-babel";
-
-            export default defineConfig({
-                plugins: [react(), babel({ presets: [reactCompilerPreset()] })],
-            });
-        "#;
-        let plugin = VitePlugin;
-        let result = plugin.resolve_config(
-            std::path::Path::new("/project/vite.config.ts"),
-            source,
-            std::path::Path::new("/project"),
-        );
-
-        assert!(
-            result
-                .referenced_dependencies
-                .contains(&"babel-plugin-react-compiler".to_string())
-        );
-    }
-
-    #[test]
-    fn resolve_config_unrelated_string_does_not_reference_react_compiler_dependency() {
-        let source = r#"
-            import { defineConfig } from "vite";
-            import react from "@vitejs/plugin-react";
-
-            export default defineConfig({
-                plugins: [
-                    react({
-                        notes: "babel-plugin-react-compiler",
-                        babel: {
-                            plugins: [["other-plugin", { note: "babel-plugin-react-compiler" }]],
-                        },
-                    }),
-                ],
-            });
-        "#;
-        let plugin = VitePlugin;
-        let result = plugin.resolve_config(
-            std::path::Path::new("/project/vite.config.ts"),
-            source,
-            std::path::Path::new("/project"),
-        );
-
-        assert!(
-            !result
                 .referenced_dependencies
                 .contains(&"babel-plugin-react-compiler".to_string())
         );
@@ -1174,34 +1424,7 @@ mod tests {
             });
         "#;
         let plugin = VitePlugin;
-        let result = plugin.resolve_config(
-            std::path::Path::new("/project/vite.config.ts"),
-            source,
-            std::path::Path::new("/project"),
-        );
-
-        assert!(
-            !result
-                .referenced_dependencies
-                .contains(&"babel-plugin-react-compiler".to_string())
-        );
-    }
-
-    #[test]
-    fn resolve_config_local_react_compiler_preset_call_does_not_reference_dependency() {
-        let source = r#"
-            import { defineConfig } from "vite";
-
-            function reactCompilerPreset() {
-                return {};
-            }
-
-            export default defineConfig({
-                plugins: [reactCompilerPreset()],
-            });
-        "#;
-        let plugin = VitePlugin;
-        let result = plugin.resolve_config(
+        let result = plugin.resolve_fixture(
             std::path::Path::new("/project/vite.config.ts"),
             source,
             std::path::Path::new("/project"),
@@ -1224,7 +1447,7 @@ mod tests {
                 plugins: [vuetify({ styles: { configFile: './src/styles/settings.scss' } })],
             });
         ";
-        let result = VitePlugin.resolve_config(
+        let result = VitePlugin.resolve_fixture(
             Path::new("/project/web/vite.config.ts"),
             source,
             Path::new("/project"),
@@ -1248,7 +1471,7 @@ mod tests {
                 plugins: [vuetify({ styles: { configFile: 'settings.scss' } })],
             }));
         ";
-        let result = VitePlugin.resolve_config(
+        let result = VitePlugin.resolve_fixture(
             Path::new("/project/dev/vite.config.mjs"),
             source,
             Path::new("/project"),
@@ -1271,7 +1494,7 @@ mod tests {
                 plugins: [vuetify({ styles: { configFile: 'src/styles/settings.scss' } })],
             });
         ";
-        let result = VitePlugin.resolve_config(
+        let result = VitePlugin.resolve_fixture(
             Path::new("/project/vite.config.ts"),
             source,
             Path::new("/project"),
@@ -1302,7 +1525,7 @@ mod tests {
             });
         "#;
         let plugin = VitePlugin;
-        let result = plugin.resolve_config(&tmp.path().join("vite.config.ts"), source, tmp.path());
+        let result = plugin.resolve_fixture(&tmp.path().join("vite.config.ts"), source, tmp.path());
 
         assert!(
             result
@@ -1321,7 +1544,7 @@ mod tests {
     #[test]
     fn resolve_config_lightningcss_transformer_credits_dependency() {
         let source = r#"export default defineConfig({ css: { transformer: "lightningcss" } });"#;
-        let result = VitePlugin.resolve_config(
+        let result = VitePlugin.resolve_fixture(
             Path::new("/project/vite.config.ts"),
             source,
             Path::new("/project"),
@@ -1338,7 +1561,7 @@ mod tests {
     #[test]
     fn resolve_config_lightningcss_css_minify_credits_dependency() {
         let source = r#"export default defineConfig({ build: { cssMinify: "lightningcss" } });"#;
-        let result = VitePlugin.resolve_config(
+        let result = VitePlugin.resolve_fixture(
             Path::new("/project/vite.config.ts"),
             source,
             Path::new("/project"),
@@ -1353,7 +1576,7 @@ mod tests {
     #[test]
     fn resolve_config_default_css_pipeline_does_not_credit_lightningcss() {
         let source = r#"export default defineConfig({ css: { transformer: "postcss" }, build: { cssMinify: "esbuild" } });"#;
-        let result = VitePlugin.resolve_config(
+        let result = VitePlugin.resolve_fixture(
             Path::new("/project/vite.config.ts"),
             source,
             Path::new("/project"),
@@ -1369,7 +1592,7 @@ mod tests {
     #[test]
     fn resolve_config_lightningcss_string_under_another_key_does_not_credit_dependency() {
         let source = r#"export default defineConfig({ define: { __CSS_ENGINE__: "lightningcss" }, build: { minify: "lightningcss" } });"#;
-        let result = VitePlugin.resolve_config(
+        let result = VitePlugin.resolve_fixture(
             Path::new("/project/vite.config.ts"),
             source,
             Path::new("/project"),
@@ -1397,7 +1620,7 @@ mod tests {
                 ],
             });
         "#;
-        let result = VitePlugin.resolve_config(
+        let result = VitePlugin.resolve_fixture(
             Path::new("/project/vite.config.ts"),
             source,
             Path::new("/project"),
@@ -1427,7 +1650,7 @@ mod tests {
             };
         "#;
         let result =
-            VitePlugin.resolve_config(Path::new("vite.config.ts"), source, Path::new("/project"));
+            VitePlugin.resolve_fixture(Path::new("vite.config.ts"), source, Path::new("/project"));
         assert!(
             result
                 .referenced_dependencies
@@ -1500,7 +1723,7 @@ mod tests {
 
     fn entry_patterns_for(source: &str) -> Vec<String> {
         VitePlugin
-            .resolve_config(
+            .resolve_fixture(
                 Path::new("/project/vite.config.ts"),
                 source,
                 Path::new("/project"),
@@ -1543,7 +1766,7 @@ mod tests {
 
     #[test]
     fn resolve_config_root_is_read_relative_to_the_config_directory() {
-        let result = VitePlugin.resolve_config(
+        let result = VitePlugin.resolve_fixture(
             Path::new("/project/config/vite.config.ts"),
             r#"export default { root: "../web" };"#,
             Path::new("/project"),
@@ -1573,5 +1796,114 @@ mod tests {
                 "no root means no extra entry: {patterns:?} for {source}"
             );
         }
+    }
+
+    /// Vite 8 names the bundler options `rolldownOptions` (issue #5385).
+    #[test]
+    fn resolve_config_reads_rolldown_options_input_in_each_form() {
+        let cases = [
+            (
+                r#"export default { build: { rolldownOptions: { input: "src/single.ts" } } };"#,
+                vec!["src/single.ts"],
+            ),
+            (
+                r#"export default { build: { rolldownOptions: { input: ["index.html", "second.html"] } } };"#,
+                vec!["index.html", "second.html"],
+            ),
+            (
+                r#"
+                import { resolve } from "node:path";
+                import { defineConfig } from "vite";
+                export default defineConfig({
+                    build: {
+                        rolldownOptions: {
+                            input: { app: resolve(__dirname, "src/app.ts"), page: "page.html" },
+                        },
+                    },
+                });
+                "#,
+                vec!["src/app.ts", "page.html"],
+            ),
+            (
+                r#"
+                import { defineConfig } from "vite";
+                export default defineConfig({
+                    environments: {
+                        client: { build: { rolldownOptions: { input: ["client.html"] } } },
+                        sw: { build: { rolldownOptions: { input: "src/sw-main.ts" } } },
+                    },
+                });
+                "#,
+                vec!["client.html", "src/sw-main.ts"],
+            ),
+            (
+                r#"
+                export default {
+                    build: {
+                        rollupOptions: { input: "src/old-name.ts" },
+                        rolldownOptions: { input: "src/new-name.ts" },
+                    },
+                };
+                "#,
+                vec!["src/old-name.ts", "src/new-name.ts"],
+            ),
+        ];
+        for (source, expected) in cases {
+            let result = VitePlugin.resolve_fixture(
+                Path::new("/project/vite.config.ts"),
+                source,
+                Path::new("/project"),
+            );
+            let patterns: Vec<&str> = result
+                .entry_patterns
+                .iter()
+                .map(|rule| rule.pattern.as_str())
+                .collect();
+            for entry in expected {
+                assert!(
+                    patterns.contains(&entry),
+                    "rolldownOptions.input {entry} should be an entry: {patterns:?} for {source}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn resolve_config_keeps_parent_relative_alias_and_export_credit() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let root = dir.path().join("apps/web");
+        let pkg = dir.path().join("node_modules/pkg");
+        std::fs::create_dir_all(&root).expect("create workspace dir");
+        std::fs::create_dir_all(&pkg).expect("create package dir");
+        std::fs::write(pkg.join("package.json"), r#"{ "name": "pkg" }"#).expect("write manifest");
+        let source = r#"
+            import path from "node:path";
+            export default {
+                resolve: {
+                    alias: {
+                        "@shared": path.resolve(__dirname, "../../shared"),
+                        pkg: "../../shared/shim.ts",
+                    },
+                },
+            };
+        "#;
+        let result = VitePlugin.resolve_fixture(&root.join("vite.config.ts"), source, &root);
+
+        assert_eq!(
+            result.path_aliases,
+            vec![
+                ("@shared".to_string(), "../../shared".to_string()),
+                ("pkg".to_string(), "../../shared/shim.ts".to_string()),
+            ]
+        );
+        assert_eq!(result.entry_patterns.len(), 1);
+        assert_eq!(result.entry_patterns[0].pattern, "../../shared/shim.ts");
+        assert!(result.entry_patterns[0].parent_relative);
+        assert_eq!(result.entry_export_credits.len(), 1);
+        assert_eq!(
+            result.entry_export_credits[0].path.pattern,
+            "../../shared/shim.ts"
+        );
+        assert!(result.entry_export_credits[0].path.parent_relative);
     }
 }

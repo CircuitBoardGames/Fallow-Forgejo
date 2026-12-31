@@ -7,10 +7,9 @@
 //! unresolved callees are reported honestly: an unresolved callee is surfaced
 //! in `unresolved_callees`, never silently dropped.
 
-use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use fallow_config::{OutputFormat, ProductionAnalysis};
+use fallow_config::OutputFormat;
 use fallow_types::semantic::SemanticNamespace;
 use fallow_types::trace_chain::{
     StarExportAmbiguity, SymbolChainQuery, SymbolChainTrace, TraceDirections,
@@ -19,18 +18,15 @@ use fallow_types::trace_chain::{
 use crate::error::emit_input_error;
 use crate::report;
 use crate::report::sink::outln;
-use crate::{ConfigLoadOptions, load_config_for_analysis};
 
 /// Options for `fallow trace`.
 pub struct TraceChainOptions<'a> {
-    pub root: &'a Path,
-    pub config_path: &'a Option<PathBuf>,
     pub output: OutputFormat,
     pub json_style: crate::json_style::JsonStyle,
-    pub no_cache: bool,
-    pub threads: usize,
     pub quiet: bool,
-    pub allow_remote_extends: bool,
+    /// Resolves the run of the command line. The command calls it after its
+    /// own checks of the command line.
+    pub resolve: crate::cli_production::ResolveRun<'a>,
     /// `FILE:SYMBOL` target.
     pub target: String,
     /// Walk UP to callers.
@@ -39,6 +35,8 @@ pub struct TraceChainOptions<'a> {
     pub callees: bool,
     /// Chain depth bound (already resolved to a concrete value by the caller).
     pub depth: u32,
+    /// Maximum resolved callee hops. Zero returns all hops.
+    pub limit: Option<u16>,
 }
 
 /// Run the symbol-level call-chain trace and emit its own output surface.
@@ -50,49 +48,23 @@ pub fn run_trace(opts: &TraceChainOptions<'_>) -> ExitCode {
         );
     };
 
-    // Default to walking BOTH directions when neither flag is set, so a bare
-    // `fallow trace <symbol>` is useful without remembering the flags.
-    let directions = if !opts.callers && !opts.callees {
-        TraceDirections {
-            callers: true,
-            callees: true,
-        }
-    } else {
-        TraceDirections {
-            callers: opts.callers,
-            callees: opts.callees,
-        }
-    };
-
-    let config = match load_config_for_analysis(
-        opts.root,
-        opts.config_path,
-        ConfigLoadOptions {
-            output: opts.output,
-            no_cache: opts.no_cache,
-            threads: opts.threads,
-            production_override: None,
-            quiet: opts.quiet,
-            allow_remote_extends: opts.allow_remote_extends,
-        },
-        ProductionAnalysis::DeadCode,
-    ) {
-        Ok(config) => config,
+    let run = match (opts.resolve)() {
+        Ok(run) => run,
         Err(code) => return code,
     };
-
-    let session = match fallow_engine::session::AnalysisSession::from_resolved_config(config) {
-        Ok(session) => session,
-        Err(err) => return emit_input_error(&format!("Analysis error: {err}"), opts.output),
+    let session = match crate::cli_production::dead_code_runnable(&run, opts.output) {
+        Ok(runnable) => runnable.open_session(),
+        Err(code) => return code,
     };
-    let trace = match fallow_engine::trace_chain::trace_symbol_chain_with_session(
+    let trace = match fallow_engine::trace_chain::trace_symbol_chain_with_limit(
         &session,
         SymbolChainQuery {
             file: &file,
             symbol: &symbol,
             depth: opts.depth,
-            directions,
+            directions: TraceDirections::from_flags(opts.callers, opts.callees),
         },
+        opts.limit,
     ) {
         Ok(Some(trace)) => trace,
         Ok(None) => {
@@ -129,7 +101,7 @@ fn emit_trace(trace: SymbolChainTrace, opts: &TraceChainOptions<'_>) -> ExitCode
                     );
                 }
             };
-            report::emit_report_json(&value, "trace", opts.json_style)
+            report::emit_report_json(value, "trace", opts.json_style)
         }
         OutputFormat::Human => {
             print_human(&trace, opts.quiet);
@@ -142,22 +114,23 @@ fn emit_trace(trace: SymbolChainTrace, opts: &TraceChainOptions<'_>) -> ExitCode
 fn print_human(trace: &SymbolChainTrace, quiet: bool) {
     outln!("Symbol-level call chain (best-effort, syntactic; OFF the ranked path)");
     outln!();
-    outln!("  symbol: {}:{}", trace.file.display(), trace.symbol);
+    crate::report::sink::textln!("  symbol: {}:{}", trace.file.display(), trace.symbol);
     outln!("  found:  {}", trace.symbol_found);
     outln!("  depth:  {}", trace.depth);
+    crate::report::print_trace_caveat(&trace.reachability_caveats, &trace.unread_sources);
     outln!();
     // Prose, like `trace.reason` below: `--quiet` drops the explanation from
     // human output. Both stay in the JSON payload either way.
     if let Some(ambiguity) = trace.star_export_ambiguity.as_ref().filter(|_| !quiet) {
         for line in ambiguity_lines(ambiguity) {
-            outln!("{line}");
+            crate::report::sink::textln!("{line}");
         }
         outln!();
     }
     if let Some(callers) = trace.callers.as_ref() {
         outln!("Callers (up): {}", callers.len());
         for hop in callers {
-            outln!(
+            crate::report::sink::textln!(
                 "  [{}] {} (imported as {} -> local {}){}",
                 hop.depth,
                 hop.file.display(),
@@ -171,7 +144,7 @@ fn print_human(trace: &SymbolChainTrace, quiet: bool) {
     if let Some(callees) = trace.callees.as_ref() {
         outln!("Resolved callees (down): {}", callees.len());
         for hop in callees {
-            outln!(
+            crate::report::sink::textln!(
                 "  [{}] {} (imported as {} -> local {}){}",
                 hop.depth,
                 hop.file.display(),
@@ -179,6 +152,9 @@ fn print_human(trace: &SymbolChainTrace, quiet: bool) {
                 hop.local_name,
                 if hop.type_only { " [type-only]" } else { "" }
             );
+        }
+        if let Some(omitted) = trace.callees_omitted {
+            outln!("  Fallow omitted {omitted} more. Use --limit 0 to show all resolved callees.");
         }
         outln!();
     }
@@ -188,12 +164,12 @@ fn print_human(trace: &SymbolChainTrace, quiet: bool) {
             unresolved.len()
         );
         for u in unresolved {
-            outln!("  {} ({:?})", u.callee, u.reason);
+            crate::report::sink::textln!("  {} ({:?})", u.callee, u.reason);
         }
         outln!();
     }
     if !quiet {
-        outln!("  {}", trace.reason);
+        crate::report::sink::textln!("  {}", trace.reason);
     }
 }
 
@@ -229,6 +205,8 @@ fn namespace_label(namespaces: &[SemanticNamespace]) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
     use super::*;
 
     #[test]

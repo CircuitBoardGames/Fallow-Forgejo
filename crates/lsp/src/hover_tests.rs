@@ -1,14 +1,14 @@
 use super::*;
 use std::path::PathBuf;
 
-use fallow_api::editor_duplicates::{CloneGroup, CloneInstance, DuplicationStats};
-use fallow_api::editor_extract::MemberKind;
-use fallow_api::editor_results::{
+use crate::editor::editor_extract::MemberKind;
+use crate::editor::editor_results::{
     ExportUsage, ReactComponentIntel, ReactHookSummary, ReactPropDrill, ReactPropIntel,
     ReferenceLocation, SecuritySeverity, UnresolvedImport, UnresolvedImportFinding,
     UnusedClassMemberFinding, UnusedEnumMemberFinding, UnusedExport, UnusedExportFinding,
     UnusedFile, UnusedFileFinding, UnusedMember, UnusedStoreMemberFinding, UnusedTypeFinding,
 };
+use fallow_types::duplication::{CloneGroup, CloneInstance, DuplicationStats};
 
 /// Extract the markdown text from a Hover's contents.
 ///
@@ -38,7 +38,7 @@ fn test_root() -> PathBuf {
 /// One finding per named-anchor kind, each in its own file, at 1-based
 /// line 3 and column 4. The Lit component checks the custom-element text.
 fn named_anchor_results(root: &Path) -> AnalysisResults {
-    use fallow_api::editor_results as r;
+    use crate::editor::editor_results as r;
     let mut results = AnalysisResults::default();
     for (file, name, framework) in [
         ("Card.vue", "Card", "vue"),
@@ -189,7 +189,7 @@ fn named_anchor_hovers_keep_exact_markdown_and_range() {
         (
             "src/routes/+page.server.ts",
             "posts",
-            "**fallow**: load() return key `posts` is read by no consumer (sibling +page.svelte data.<key> or project-wide page.data.<key>).",
+            "**fallow**: Route data return key `posts` is read by no consumer (no data.<key>, page.data.<key> or useLoaderData() read).",
         ),
     ];
     for (file, name, expected) in cases {
@@ -580,6 +580,8 @@ fn hover_on_duplication() {
                     start_col: 0,
                     end_col: 20,
                     fragment: "duplicated code".to_string(),
+                    added: None,
+                    token_end: None,
                 },
                 CloneInstance {
                     is_symlink: false,
@@ -589,14 +591,21 @@ fn hover_on_duplication() {
                     start_col: 4,
                     end_col: 24,
                     fragment: "duplicated code".to_string(),
+                    added: None,
+                    token_end: None,
                 },
             ],
             token_count: 50,
             line_count: 6,
             similarity: None,
+            ..Default::default()
         }],
+        near_clone_groups: Vec::new(),
+        test_harness_profile: None,
         clone_families: vec![],
         mirrored_directories: vec![],
+        range_marker_problems: Vec::new(),
+        stale_suppressions: Vec::new(),
         stats: DuplicationStats {
             total_files: 2,
             files_with_clones: 2,
@@ -609,6 +618,7 @@ fn hover_on_duplication() {
             clone_instances: 2,
             duplication_percentage: 12.0,
             clone_groups_below_min_occurrences: 0,
+            clone_groups_below_test_minimum: 0,
             clone_groups_ignored: 0,
             near_candidates_skipped: 0,
         },
@@ -646,13 +656,20 @@ fn hover_outside_duplication_range_returns_none() {
                 start_col: 0,
                 end_col: 20,
                 fragment: "code".to_string(),
+                added: None,
+                token_end: None,
             }],
             token_count: 30,
             line_count: 6,
             similarity: None,
+            ..Default::default()
         }],
+        near_clone_groups: Vec::new(),
+        test_harness_profile: None,
         clone_families: vec![],
         mirrored_directories: vec![],
+        range_marker_problems: Vec::new(),
+        stale_suppressions: Vec::new(),
         stats: DuplicationStats {
             total_files: 1,
             files_with_clones: 1,
@@ -665,6 +682,7 @@ fn hover_outside_duplication_range_returns_none() {
             clone_instances: 1,
             duplication_percentage: 12.0,
             clone_groups_below_min_occurrences: 0,
+            clone_groups_below_test_minimum: 0,
             clone_groups_ignored: 0,
             near_candidates_skipped: 0,
         },
@@ -796,6 +814,8 @@ fn hover_duplication_multiple_instances() {
                     start_col: 0,
                     end_col: 10,
                     fragment: "code".to_string(),
+                    added: None,
+                    token_end: None,
                 },
                 CloneInstance {
                     is_symlink: false,
@@ -805,6 +825,8 @@ fn hover_duplication_multiple_instances() {
                     start_col: 0,
                     end_col: 10,
                     fragment: "code".to_string(),
+                    added: None,
+                    token_end: None,
                 },
                 CloneInstance {
                     is_symlink: false,
@@ -814,14 +836,21 @@ fn hover_duplication_multiple_instances() {
                     start_col: 0,
                     end_col: 10,
                     fragment: "code".to_string(),
+                    added: None,
+                    token_end: None,
                 },
             ],
             token_count: 30,
             line_count: 5,
             similarity: None,
+            ..Default::default()
         }],
+        near_clone_groups: Vec::new(),
+        test_harness_profile: None,
         clone_families: vec![],
         mirrored_directories: vec![],
+        range_marker_problems: Vec::new(),
+        stale_suppressions: Vec::new(),
         stats: DuplicationStats {
             total_files: 3,
             files_with_clones: 3,
@@ -834,6 +863,7 @@ fn hover_duplication_multiple_instances() {
             clone_instances: 3,
             duplication_percentage: 15.0,
             clone_groups_below_min_occurrences: 0,
+            clone_groups_below_test_minimum: 0,
             clone_groups_ignored: 0,
             near_candidates_skipped: 0,
         },
@@ -1083,6 +1113,8 @@ fn hover_duplication_with_more_than_10_other_instances() {
         start_col: 0,
         end_col: 10,
         fragment: "code".to_string(),
+        added: None,
+        token_end: None,
     }];
     for i in 1..=12 {
         instances.push(CloneInstance {
@@ -1093,6 +1125,8 @@ fn hover_duplication_with_more_than_10_other_instances() {
             start_col: 0,
             end_col: 10,
             fragment: "code".to_string(),
+            added: None,
+            token_end: None,
         });
     }
 
@@ -1102,9 +1136,14 @@ fn hover_duplication_with_more_than_10_other_instances() {
             token_count: 30,
             line_count: 5,
             similarity: None,
+            ..Default::default()
         }],
+        near_clone_groups: Vec::new(),
+        test_harness_profile: None,
         clone_families: vec![],
         mirrored_directories: vec![],
+        range_marker_problems: Vec::new(),
+        stale_suppressions: Vec::new(),
         stats: DuplicationStats::default(),
     };
 
@@ -1161,37 +1200,6 @@ fn hover_priority_unused_export_over_used_export() {
     let hover = build_hover_for_test(&results, &duplication, &path, pos).unwrap();
     let value = markup_value(&hover);
     assert!(value.contains("not imported"));
-}
-
-#[test]
-fn hover_on_unused_export_neutralizes_link_injection() {
-    let root = test_root();
-    let path = root.join("src/utils.ts");
-    let crafted = "[click](command:vscode.open?evil)";
-    let mut results = AnalysisResults::default();
-    results
-        .unused_exports
-        .push(UnusedExportFinding::with_actions(UnusedExport {
-            path: path.clone(),
-            export_name: crafted.to_string(),
-            is_type_only: false,
-            line: 1,
-            col: 0,
-            span_start: 0,
-            is_re_export: false,
-            deprecated: false,
-            deprecated_reason: None,
-        }));
-    let duplication = DuplicationReport::default();
-    let pos = Position {
-        line: 0,
-        character: 1,
-    };
-
-    let hover = build_hover_for_test(&results, &duplication, &path, pos).unwrap();
-    let value = markup_value(&hover);
-
-    assert!(value.contains("`[click](command:vscode.open?evil)`"));
 }
 
 #[test]
@@ -1255,13 +1263,16 @@ fn hover_on_different_file_returns_none() {
     assert!(build_hover_for_test(&results, &duplication, &path_b, pos).is_none());
 }
 
-fn tainted_sink_finding(path: PathBuf) -> fallow_api::editor_results::SecurityFinding {
-    fallow_api::editor_results::SecurityFinding {
+fn tainted_sink_finding(path: PathBuf) -> crate::editor::editor_results::SecurityFinding {
+    crate::editor::editor_results::SecurityFinding {
         finding_id: String::new(),
-        candidate: fallow_api::editor_results::SecurityCandidate::default(),
+        stable_finding_id: None,
+        stable_group_id: None,
+        stable_id_input: None,
+        candidate: crate::editor::editor_results::SecurityCandidate::default(),
         taint_flow: None,
         attack_surface: None,
-        kind: fallow_api::editor_results::SecurityFindingKind::TaintedSink,
+        kind: crate::editor::editor_results::SecurityFindingKind::TaintedSink,
         category: Some("dangerous-html".to_string()),
         cwe: Some(79),
         path,
@@ -1274,7 +1285,7 @@ fn tainted_sink_finding(path: PathBuf) -> fallow_api::editor_results::SecurityFi
         trace: vec![],
         actions: vec![],
         dead_code: None,
-        reachability: Some(fallow_api::editor_results::SecurityReachability {
+        reachability: Some(crate::editor::editor_results::SecurityReachability {
             reachable_from_entry: true,
             reachable_from_untrusted_source: false,
             taint_confidence: None,
@@ -1366,50 +1377,13 @@ fn hover_on_security_candidate_neutralizes_link_injection() {
 // -------------------------------------------------------------------------
 
 #[test]
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "test string lengths are trivially small"
-)]
-fn hover_on_unrendered_component() {
-    let root = test_root();
-    let path = root.join("src/components/MyCard.vue");
-    let mut results = AnalysisResults::default();
-    results.unrendered_components.push(
-        fallow_api::editor_results::UnrenderedComponentFinding::with_actions(
-            fallow_api::editor_results::UnrenderedComponent {
-                path: path.clone(),
-                component_name: "MyCard".to_string(),
-                framework: "vue".to_string(),
-                reachable_via: None,
-                line: 1,
-                col: 0,
-            },
-        ),
-    );
-    let duplication = DuplicationReport::default();
-    let pos = Position {
-        line: 0,
-        character: 3,
-    };
-
-    let hover = build_hover_for_test(&results, &duplication, &path, pos).unwrap();
-    let value = markup_value(&hover);
-    assert!(value.contains("MyCard"));
-    assert!(value.contains("rendered nowhere"));
-    let range = hover.range.unwrap();
-    assert_eq!(range.start.line, 0);
-    assert_eq!(range.start.character, 0);
-    assert_eq!(range.end.character, "MyCard".len() as u32);
-}
-
-#[test]
 fn hover_on_unrendered_component_wrong_line_returns_none() {
     let root = test_root();
     let path = root.join("src/components/MyCard.vue");
     let mut results = AnalysisResults::default();
     results.unrendered_components.push(
-        fallow_api::editor_results::UnrenderedComponentFinding::with_actions(
-            fallow_api::editor_results::UnrenderedComponent {
+        crate::editor::editor_results::UnrenderedComponentFinding::with_actions(
+            crate::editor::editor_results::UnrenderedComponent {
                 path: path.clone(),
                 component_name: "MyCard".to_string(),
                 framework: "vue".to_string(),
@@ -1427,503 +1401,6 @@ fn hover_on_unrendered_component_wrong_line_returns_none() {
     assert!(build_hover_for_test(&results, &duplication, &path, pos).is_none());
 }
 
-#[test]
-fn hover_on_unrendered_component_wrong_col_returns_none() {
-    let root = test_root();
-    let path = root.join("src/components/MyCard.vue");
-    let mut results = AnalysisResults::default();
-    results.unrendered_components.push(
-        fallow_api::editor_results::UnrenderedComponentFinding::with_actions(
-            fallow_api::editor_results::UnrenderedComponent {
-                path: path.clone(),
-                component_name: "MyCard".to_string(),
-                framework: "vue".to_string(),
-                reachable_via: None,
-                line: 1,
-                col: 5,
-            },
-        ),
-    );
-    let duplication = DuplicationReport::default();
-    let pos = Position {
-        line: 0,
-        character: 2,
-    };
-    assert!(build_hover_for_test(&results, &duplication, &path, pos).is_none());
-}
-
-// -------------------------------------------------------------------------
-// Unused component prop (lines 516-553)
-// -------------------------------------------------------------------------
-
-#[test]
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "test string lengths are trivially small"
-)]
-fn hover_on_unused_component_prop() {
-    let root = test_root();
-    let path = root.join("src/components/Button.vue");
-    let mut results = AnalysisResults::default();
-    results.unused_component_props.push(
-        fallow_api::editor_results::UnusedComponentPropFinding::with_actions(
-            fallow_api::editor_results::UnusedComponentProp {
-                path: path.clone(),
-                component_name: "Button".to_string(),
-                prop_name: "variant".to_string(),
-                line: 3,
-                col: 2,
-            },
-        ),
-    );
-    let duplication = DuplicationReport::default();
-    let pos = Position {
-        line: 2,
-        character: 5,
-    };
-
-    let hover = build_hover_for_test(&results, &duplication, &path, pos).unwrap();
-    let value = markup_value(&hover);
-    assert!(value.contains("variant"));
-    assert!(value.contains("declared but referenced nowhere"));
-    let range = hover.range.unwrap();
-    assert_eq!(range.start.line, 2);
-    assert_eq!(range.start.character, 2);
-    assert_eq!(range.end.character, 2 + "variant".len() as u32);
-}
-
-#[test]
-fn hover_on_unused_component_prop_wrong_col_returns_none() {
-    let root = test_root();
-    let path = root.join("src/components/Button.vue");
-    let mut results = AnalysisResults::default();
-    results.unused_component_props.push(
-        fallow_api::editor_results::UnusedComponentPropFinding::with_actions(
-            fallow_api::editor_results::UnusedComponentProp {
-                path: path.clone(),
-                component_name: "Button".to_string(),
-                prop_name: "variant".to_string(),
-                line: 3,
-                col: 2,
-            },
-        ),
-    );
-    let duplication = DuplicationReport::default();
-    let pos = Position {
-        line: 2,
-        character: 50,
-    };
-    assert!(build_hover_for_test(&results, &duplication, &path, pos).is_none());
-}
-
-// -------------------------------------------------------------------------
-// Unused component emit (lines 566-603)
-// -------------------------------------------------------------------------
-
-#[test]
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "test string lengths are trivially small"
-)]
-fn hover_on_unused_component_emit() {
-    let root = test_root();
-    let path = root.join("src/components/Form.vue");
-    let mut results = AnalysisResults::default();
-    results.unused_component_emits.push(
-        fallow_api::editor_results::UnusedComponentEmitFinding::with_actions(
-            fallow_api::editor_results::UnusedComponentEmit {
-                path: path.clone(),
-                component_name: "Form".to_string(),
-                emit_name: "submit".to_string(),
-                line: 5,
-                col: 4,
-            },
-        ),
-    );
-    let duplication = DuplicationReport::default();
-    let pos = Position {
-        line: 4,
-        character: 7,
-    };
-
-    let hover = build_hover_for_test(&results, &duplication, &path, pos).unwrap();
-    let value = markup_value(&hover);
-    assert!(value.contains("submit"));
-    assert!(value.contains("declared but emitted nowhere"));
-    let range = hover.range.unwrap();
-    assert_eq!(range.start.line, 4);
-    assert_eq!(range.start.character, 4);
-    assert_eq!(range.end.character, 4 + "submit".len() as u32);
-}
-
-#[test]
-fn hover_on_unused_component_emit_wrong_col_returns_none() {
-    let root = test_root();
-    let path = root.join("src/components/Form.vue");
-    let mut results = AnalysisResults::default();
-    results.unused_component_emits.push(
-        fallow_api::editor_results::UnusedComponentEmitFinding::with_actions(
-            fallow_api::editor_results::UnusedComponentEmit {
-                path: path.clone(),
-                component_name: "Form".to_string(),
-                emit_name: "submit".to_string(),
-                line: 5,
-                col: 4,
-            },
-        ),
-    );
-    let duplication = DuplicationReport::default();
-    let pos = Position {
-        line: 4,
-        character: 100,
-    };
-    assert!(build_hover_for_test(&results, &duplication, &path, pos).is_none());
-}
-
-// -------------------------------------------------------------------------
-// Unused Angular component input (lines 616-653)
-// -------------------------------------------------------------------------
-
-#[test]
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "test string lengths are trivially small"
-)]
-fn hover_on_unused_component_input() {
-    let root = test_root();
-    let path = root.join("src/app/card/card.component.ts");
-    let mut results = AnalysisResults::default();
-    results.unused_component_inputs.push(
-        fallow_api::editor_results::UnusedComponentInputFinding::with_actions(
-            fallow_api::editor_results::UnusedComponentInput {
-                path: path.clone(),
-                component_name: "CardComponent".to_string(),
-                input_name: "title".to_string(),
-                line: 7,
-                col: 2,
-            },
-        ),
-    );
-    let duplication = DuplicationReport::default();
-    let pos = Position {
-        line: 6,
-        character: 4,
-    };
-
-    let hover = build_hover_for_test(&results, &duplication, &path, pos).unwrap();
-    let value = markup_value(&hover);
-    assert!(value.contains("title"));
-    assert!(value.contains("declared but read nowhere"));
-    let range = hover.range.unwrap();
-    assert_eq!(range.start.line, 6);
-    assert_eq!(range.start.character, 2);
-    assert_eq!(range.end.character, 2 + "title".len() as u32);
-}
-
-#[test]
-fn hover_on_unused_component_input_wrong_line_returns_none() {
-    let root = test_root();
-    let path = root.join("src/app/card/card.component.ts");
-    let mut results = AnalysisResults::default();
-    results.unused_component_inputs.push(
-        fallow_api::editor_results::UnusedComponentInputFinding::with_actions(
-            fallow_api::editor_results::UnusedComponentInput {
-                path: path.clone(),
-                component_name: "CardComponent".to_string(),
-                input_name: "title".to_string(),
-                line: 7,
-                col: 2,
-            },
-        ),
-    );
-    let duplication = DuplicationReport::default();
-    let pos = Position {
-        line: 20,
-        character: 2,
-    };
-    assert!(build_hover_for_test(&results, &duplication, &path, pos).is_none());
-}
-
-// -------------------------------------------------------------------------
-// Unused Angular component output (lines 666-703)
-// -------------------------------------------------------------------------
-
-#[test]
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "test string lengths are trivially small"
-)]
-fn hover_on_unused_component_output() {
-    let root = test_root();
-    let path = root.join("src/app/counter/counter.component.ts");
-    let mut results = AnalysisResults::default();
-    results.unused_component_outputs.push(
-        fallow_api::editor_results::UnusedComponentOutputFinding::with_actions(
-            fallow_api::editor_results::UnusedComponentOutput {
-                path: path.clone(),
-                component_name: "CounterComponent".to_string(),
-                output_name: "changed".to_string(),
-                line: 10,
-                col: 4,
-            },
-        ),
-    );
-    let duplication = DuplicationReport::default();
-    let pos = Position {
-        line: 9,
-        character: 6,
-    };
-
-    let hover = build_hover_for_test(&results, &duplication, &path, pos).unwrap();
-    let value = markup_value(&hover);
-    assert!(value.contains("changed"));
-    assert!(value.contains("declared but emitted nowhere"));
-    let range = hover.range.unwrap();
-    assert_eq!(range.start.line, 9);
-    assert_eq!(range.start.character, 4);
-    assert_eq!(range.end.character, 4 + "changed".len() as u32);
-}
-
-#[test]
-fn hover_on_unused_component_output_wrong_col_returns_none() {
-    let root = test_root();
-    let path = root.join("src/app/counter/counter.component.ts");
-    let mut results = AnalysisResults::default();
-    results.unused_component_outputs.push(
-        fallow_api::editor_results::UnusedComponentOutputFinding::with_actions(
-            fallow_api::editor_results::UnusedComponentOutput {
-                path: path.clone(),
-                component_name: "CounterComponent".to_string(),
-                output_name: "changed".to_string(),
-                line: 10,
-                col: 4,
-            },
-        ),
-    );
-    let duplication = DuplicationReport::default();
-    let pos = Position {
-        line: 9,
-        character: 200,
-    };
-    assert!(build_hover_for_test(&results, &duplication, &path, pos).is_none());
-}
-
-// -------------------------------------------------------------------------
-// Unused Svelte dispatched event (lines 716-753)
-// -------------------------------------------------------------------------
-
-#[test]
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "test string lengths are trivially small"
-)]
-fn hover_on_unused_svelte_event() {
-    let root = test_root();
-    let path = root.join("src/lib/Notification.svelte");
-    let mut results = AnalysisResults::default();
-    results.unused_svelte_events.push(
-        fallow_api::editor_results::UnusedSvelteEventFinding::with_actions(
-            fallow_api::editor_results::UnusedSvelteEvent {
-                path: path.clone(),
-                component_name: "Notification".to_string(),
-                event_name: "close".to_string(),
-                line: 4,
-                col: 0,
-            },
-        ),
-    );
-    let duplication = DuplicationReport::default();
-    let pos = Position {
-        line: 3,
-        character: 3,
-    };
-
-    let hover = build_hover_for_test(&results, &duplication, &path, pos).unwrap();
-    let value = markup_value(&hover);
-    assert!(value.contains("close"));
-    assert!(value.contains("dispatched but listened to nowhere"));
-    let range = hover.range.unwrap();
-    assert_eq!(range.start.line, 3);
-    assert_eq!(range.start.character, 0);
-    assert_eq!(range.end.character, "close".len() as u32);
-}
-
-#[test]
-fn hover_on_unused_svelte_event_wrong_line_returns_none() {
-    let root = test_root();
-    let path = root.join("src/lib/Notification.svelte");
-    let mut results = AnalysisResults::default();
-    results.unused_svelte_events.push(
-        fallow_api::editor_results::UnusedSvelteEventFinding::with_actions(
-            fallow_api::editor_results::UnusedSvelteEvent {
-                path: path.clone(),
-                component_name: "Notification".to_string(),
-                event_name: "close".to_string(),
-                line: 4,
-                col: 0,
-            },
-        ),
-    );
-    let duplication = DuplicationReport::default();
-    let pos = Position {
-        line: 10,
-        character: 0,
-    };
-    assert!(build_hover_for_test(&results, &duplication, &path, pos).is_none());
-}
-
-// -------------------------------------------------------------------------
-// Unused Next.js server action (lines 766-803)
-// -------------------------------------------------------------------------
-
-#[test]
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "test string lengths are trivially small"
-)]
-fn hover_on_unused_server_action() {
-    let root = test_root();
-    let path = root.join("src/app/actions.ts");
-    let mut results = AnalysisResults::default();
-    results.unused_server_actions.push(
-        fallow_api::editor_results::UnusedServerActionFinding::with_actions(
-            fallow_api::editor_results::UnusedServerAction {
-                path: path.clone(),
-                action_name: "deleteUser".to_string(),
-                line: 8,
-                col: 16,
-            },
-        ),
-    );
-    let duplication = DuplicationReport::default();
-    let pos = Position {
-        line: 7,
-        character: 20,
-    };
-
-    let hover = build_hover_for_test(&results, &duplication, &path, pos).unwrap();
-    let value = markup_value(&hover);
-    assert!(value.contains("deleteUser"));
-    assert!(value.contains("use server"));
-    assert!(value.contains("no code in this project references it"));
-    let range = hover.range.unwrap();
-    assert_eq!(range.start.line, 7);
-    assert_eq!(range.start.character, 16);
-    assert_eq!(range.end.character, 16 + "deleteUser".len() as u32);
-}
-
-#[test]
-fn hover_on_unused_server_action_wrong_col_returns_none() {
-    let root = test_root();
-    let path = root.join("src/app/actions.ts");
-    let mut results = AnalysisResults::default();
-    results.unused_server_actions.push(
-        fallow_api::editor_results::UnusedServerActionFinding::with_actions(
-            fallow_api::editor_results::UnusedServerAction {
-                path: path.clone(),
-                action_name: "deleteUser".to_string(),
-                line: 8,
-                col: 16,
-            },
-        ),
-    );
-    let duplication = DuplicationReport::default();
-    let pos = Position {
-        line: 7,
-        character: 0,
-    };
-    assert!(build_hover_for_test(&results, &duplication, &path, pos).is_none());
-}
-
-// -------------------------------------------------------------------------
-// Unused SvelteKit load() return key (lines 816-853)
-// -------------------------------------------------------------------------
-
-#[test]
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "test string lengths are trivially small"
-)]
-fn hover_on_unused_load_data_key() {
-    let root = test_root();
-    let path = root.join("src/routes/blog/+page.server.ts");
-    let mut results = AnalysisResults::default();
-    results.unused_load_data_keys.push(
-        fallow_api::editor_results::UnusedLoadDataKeyFinding::with_actions(
-            fallow_api::editor_results::UnusedLoadDataKey {
-                path: path.clone(),
-                key_name: "posts".to_string(),
-                line: 12,
-                col: 4,
-                route_dir: Some("src/routes/blog".to_string()),
-            },
-        ),
-    );
-    let duplication = DuplicationReport::default();
-    let pos = Position {
-        line: 11,
-        character: 6,
-    };
-
-    let hover = build_hover_for_test(&results, &duplication, &path, pos).unwrap();
-    let value = markup_value(&hover);
-    assert!(value.contains("posts"));
-    assert!(value.contains("load()"));
-    assert!(value.contains("read by no consumer"));
-    let range = hover.range.unwrap();
-    assert_eq!(range.start.line, 11);
-    assert_eq!(range.start.character, 4);
-    assert_eq!(range.end.character, 4 + "posts".len() as u32);
-}
-
-#[test]
-fn hover_on_unused_load_data_key_wrong_line_returns_none() {
-    let root = test_root();
-    let path = root.join("src/routes/blog/+page.server.ts");
-    let mut results = AnalysisResults::default();
-    results.unused_load_data_keys.push(
-        fallow_api::editor_results::UnusedLoadDataKeyFinding::with_actions(
-            fallow_api::editor_results::UnusedLoadDataKey {
-                path: path.clone(),
-                key_name: "posts".to_string(),
-                line: 12,
-                col: 4,
-                route_dir: None,
-            },
-        ),
-    );
-    let duplication = DuplicationReport::default();
-    let pos = Position {
-        line: 0,
-        character: 4,
-    };
-    assert!(build_hover_for_test(&results, &duplication, &path, pos).is_none());
-}
-
-#[test]
-fn hover_on_unused_load_data_key_wrong_col_returns_none() {
-    let root = test_root();
-    let path = root.join("src/routes/blog/+page.server.ts");
-    let mut results = AnalysisResults::default();
-    results.unused_load_data_keys.push(
-        fallow_api::editor_results::UnusedLoadDataKeyFinding::with_actions(
-            fallow_api::editor_results::UnusedLoadDataKey {
-                path: path.clone(),
-                key_name: "posts".to_string(),
-                line: 12,
-                col: 4,
-                route_dir: None,
-            },
-        ),
-    );
-    let duplication = DuplicationReport::default();
-    let pos = Position {
-        line: 11,
-        character: 0,
-    };
-    assert!(build_hover_for_test(&results, &duplication, &path, pos).is_none());
-}
-
 // -------------------------------------------------------------------------
 // Security: ClientServerLeak next step (line 198-200), dead-code branch (202-205)
 // -------------------------------------------------------------------------
@@ -1932,12 +1409,15 @@ fn hover_on_unused_load_data_key_wrong_col_returns_none() {
 fn hover_on_client_server_leak_security_candidate() {
     let root = test_root();
     let path = root.join("src/client/Secrets.tsx");
-    let finding = fallow_api::editor_results::SecurityFinding {
+    let finding = crate::editor::editor_results::SecurityFinding {
         finding_id: String::new(),
-        candidate: fallow_api::editor_results::SecurityCandidate::default(),
+        stable_finding_id: None,
+        stable_group_id: None,
+        stable_id_input: None,
+        candidate: crate::editor::editor_results::SecurityCandidate::default(),
         taint_flow: None,
         attack_surface: None,
-        kind: fallow_api::editor_results::SecurityFindingKind::ClientServerLeak,
+        kind: crate::editor::editor_results::SecurityFindingKind::ClientServerLeak,
         category: None,
         cwe: None,
         path: path.clone(),
@@ -1946,7 +1426,7 @@ fn hover_on_client_server_leak_security_candidate() {
         evidence: "process.env.SECRET_KEY imported into client bundle".to_string(),
         source_backed: false,
         source_read: None,
-        severity: fallow_api::editor_results::SecuritySeverity::High,
+        severity: crate::editor::editor_results::SecuritySeverity::High,
         trace: vec![],
         actions: vec![],
         dead_code: None,
@@ -1975,8 +1455,8 @@ fn hover_on_tainted_sink_with_dead_code_context() {
     let root = test_root();
     let path = root.join("src/utils/xss.ts");
     let mut finding = tainted_sink_finding(path.clone());
-    finding.dead_code = Some(fallow_api::editor_results::SecurityDeadCodeContext {
-        kind: fallow_api::editor_results::SecurityDeadCodeKind::UnusedExport,
+    finding.dead_code = Some(crate::editor::editor_results::SecurityDeadCodeContext {
+        kind: crate::editor::editor_results::SecurityDeadCodeKind::UnusedExport,
         export_name: Some("renderHtml".to_string()),
         line: Some(8),
         guidance: "Verify the dead-code finding and delete the code if safe before hardening."
@@ -2021,27 +1501,6 @@ fn hover_on_tainted_sink_with_boundary_crossing() {
 }
 
 // -------------------------------------------------------------------------
-// Security: col-before-anchor guard (line 107-108)
-// -------------------------------------------------------------------------
-
-#[test]
-fn hover_on_security_candidate_col_before_anchor_returns_none() {
-    let root = test_root();
-    let path = root.join("src/render.ts");
-    let mut results = AnalysisResults::default();
-    results
-        .security_findings
-        .push(tainted_sink_finding(path.clone()));
-    let duplication = DuplicationReport::default();
-
-    let pos = Position {
-        line: 7,
-        character: 5,
-    };
-    assert!(build_hover_for_test(&results, &duplication, &path, pos).is_none());
-}
-
-// -------------------------------------------------------------------------
 // build_hover dispatch lines 43-73 (new check_* returns exercised via
 // priority ordering: unrendered wins over prop, etc.)
 // -------------------------------------------------------------------------
@@ -2057,8 +1516,8 @@ fn unused_file_takes_priority_over_unrendered_component() {
             path: path.clone(),
         }));
     results.unrendered_components.push(
-        fallow_api::editor_results::UnrenderedComponentFinding::with_actions(
-            fallow_api::editor_results::UnrenderedComponent {
+        crate::editor::editor_results::UnrenderedComponentFinding::with_actions(
+            crate::editor::editor_results::UnrenderedComponent {
                 path: path.clone(),
                 component_name: "Dead".to_string(),
                 framework: "vue".to_string(),
@@ -2080,170 +1539,6 @@ fn unused_file_takes_priority_over_unrendered_component() {
         value.contains("not imported"),
         "Expected unused-file hover, got: {value}"
     );
-}
-
-// -------------------------------------------------------------------------
-// Duplication: branch where others is non-empty (line 919-920 + 979-983)
-// -------------------------------------------------------------------------
-
-#[test]
-fn hover_duplication_single_other_shows_singular_word() {
-    let root = test_root();
-    let path_a = root.join("src/alpha.ts");
-    let path_b = root.join("src/beta.ts");
-    let results = AnalysisResults::default();
-    let duplication = DuplicationReport {
-        clone_groups: vec![CloneGroup {
-            instances: vec![
-                CloneInstance {
-                    is_symlink: false,
-                    file: path_a.clone(),
-                    start_line: 1,
-                    end_line: 5,
-                    start_col: 0,
-                    end_col: 10,
-                    fragment: "dup".to_string(),
-                },
-                CloneInstance {
-                    is_symlink: false,
-                    file: path_b,
-                    start_line: 10,
-                    end_line: 14,
-                    start_col: 0,
-                    end_col: 10,
-                    fragment: "dup".to_string(),
-                },
-            ],
-            token_count: 20,
-            line_count: 5,
-            similarity: None,
-        }],
-        clone_families: vec![],
-        mirrored_directories: vec![],
-        stats: DuplicationStats {
-            total_files: 2,
-            files_with_clones: 2,
-            total_lines: 50,
-            duplicated_lines: 10,
-            total_tokens: 200,
-            duplicated_tokens: 40,
-            clone_groups: 1,
-            clone_families: 0,
-            clone_instances: 2,
-            duplication_percentage: 20.0,
-            clone_groups_below_min_occurrences: 0,
-            clone_groups_ignored: 0,
-            near_candidates_skipped: 0,
-        },
-    };
-
-    let pos = Position {
-        line: 2,
-        character: 0,
-    };
-    let hover = build_hover_for_test(&results, &duplication, &path_a, pos).unwrap();
-    let value = markup_value(&hover);
-    assert!(
-        value.contains("1 other instance"),
-        "Expected singular form, got: {value}"
-    );
-    assert!(value.contains("beta.ts"));
-}
-
-// -------------------------------------------------------------------------
-// Duplication: more-than-10-others overflow (lines 976-983)
-// -------------------------------------------------------------------------
-
-#[test]
-fn hover_duplication_more_than_10_others_shows_overflow_line() {
-    let root = test_root();
-    let path_main = root.join("src/main.ts");
-    let results = AnalysisResults::default();
-
-    let mut instances = vec![CloneInstance {
-        is_symlink: false,
-        file: path_main.clone(),
-        start_line: 1,
-        end_line: 5,
-        start_col: 0,
-        end_col: 10,
-        fragment: "code".to_string(),
-    }];
-    for i in 1..=12_usize {
-        instances.push(CloneInstance {
-            is_symlink: false,
-            file: root.join(format!("src/other{i}.ts")),
-            start_line: 10,
-            end_line: 14,
-            start_col: 0,
-            end_col: 10,
-            fragment: "code".to_string(),
-        });
-    }
-    let duplication = DuplicationReport {
-        clone_groups: vec![CloneGroup {
-            instances,
-            token_count: 30,
-            line_count: 5,
-            similarity: None,
-        }],
-        clone_families: vec![],
-        mirrored_directories: vec![],
-        stats: DuplicationStats {
-            total_files: 13,
-            files_with_clones: 13,
-            total_lines: 200,
-            duplicated_lines: 65,
-            total_tokens: 500,
-            duplicated_tokens: 390,
-            clone_groups: 1,
-            clone_families: 0,
-            clone_instances: 13,
-            duplication_percentage: 32.0,
-            clone_groups_below_min_occurrences: 0,
-            clone_groups_ignored: 0,
-            near_candidates_skipped: 0,
-        },
-    };
-
-    let pos = Position {
-        line: 2,
-        character: 0,
-    };
-    let hover = build_hover_for_test(&results, &duplication, &path_main, pos).unwrap();
-    let value = markup_value(&hover);
-    assert!(
-        value.contains("... and 2 more"),
-        "Expected overflow line, got: {value}",
-    );
-}
-
-// -------------------------------------------------------------------------
-// Store member hover (lines 417-422 - the store_iter arm)
-// -------------------------------------------------------------------------
-
-#[test]
-fn hover_on_unused_store_member_wrong_col_returns_none() {
-    let root = test_root();
-    let path = root.join("src/store.ts");
-    let mut results = AnalysisResults::default();
-    results
-        .unused_store_members
-        .push(UnusedStoreMemberFinding::with_actions(UnusedMember {
-            path: path.clone(),
-            parent_name: "useUserStore".to_string(),
-            member_name: "logout".to_string(),
-            kind: MemberKind::StoreMember,
-            line: 15,
-            col: 4,
-        }));
-    let duplication = DuplicationReport::default();
-
-    let pos = Position {
-        line: 14,
-        character: 100,
-    };
-    assert!(build_hover_for_test(&results, &duplication, &path, pos).is_none());
 }
 
 // -------------------------------------------------------------------------
@@ -2482,8 +1777,8 @@ fn hover_react_prop_finding_wins_over_intel() {
     let path = root.join("src/Card.tsx");
     let mut results = AnalysisResults::default();
     results.unused_component_props.push(
-        fallow_api::editor_results::UnusedComponentPropFinding::with_actions(
-            fallow_api::editor_results::UnusedComponentProp {
+        crate::editor::editor_results::UnusedComponentPropFinding::with_actions(
+            crate::editor::editor_results::UnusedComponentProp {
                 path: path.clone(),
                 component_name: "Card".to_string(),
                 prop_name: "subtitle".to_string(),

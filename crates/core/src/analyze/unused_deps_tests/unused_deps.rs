@@ -278,6 +278,14 @@ fn peer_dependency_of_parent_installed_package_not_flagged() {
         r#"{"name":"react-dom","peerDependencies":{"react":"^18.0.0"}}"#,
     )
     .expect("write parent react-dom package");
+    // The root manifest of the workspace lists the app, so the installed
+    // packages of the workspace root are in the scope of the app.
+    std::fs::create_dir_all(&root).expect("create app dir");
+    std::fs::write(
+        parent.join("package.json"),
+        r#"{"private":true,"workspaces":["packages/*"]}"#,
+    )
+    .expect("write workspace root package");
 
     let (graph, _) = build_graph_with_npm_imports(&[("react-dom", false)]);
     let pkg = make_pkg(&["react", "react-dom"], &[], &[]);
@@ -551,47 +559,6 @@ fn no_deps_produces_no_unused() {
 }
 
 #[test]
-fn no_imports_flags_all_non_implicit_deps() {
-    let (graph, _) = build_graph_with_npm_imports(&[]);
-    let pkg = make_pkg(&["lodash", "axios"], &[], &[]);
-    let config = test_config(PathBuf::from("/project"));
-
-    let (unused, _, _) = find_unused_dependencies(&graph, &pkg, &config, None, &[]);
-
-    assert!(unused.iter().any(|d| d.package_name == "lodash"));
-    assert!(unused.iter().any(|d| d.package_name == "axios"));
-}
-
-#[test]
-fn unlisted_dep_has_import_sites() {
-    let (graph, resolved_modules) = build_graph_with_npm_imports(&[("unlisted-pkg", false)]);
-    let pkg = make_pkg(&[], &[], &[]);
-    let config = test_config(PathBuf::from("/project"));
-    let line_offsets: LineOffsetsMap<'_> = FxHashMap::default();
-
-    let unlisted = find_unlisted_dependencies(
-        &graph,
-        &pkg,
-        &config,
-        &[],
-        None,
-        &resolved_modules,
-        &line_offsets,
-    );
-
-    assert_eq!(unlisted.len(), 1);
-    assert_eq!(unlisted[0].package_name, "unlisted-pkg");
-    assert!(
-        !unlisted[0].imported_from.is_empty(),
-        "unlisted dep should have at least one import site"
-    );
-    assert_eq!(
-        unlisted[0].imported_from[0].path,
-        PathBuf::from("/project/src/index.ts")
-    );
-}
-
-#[test]
 fn path_alias_imports_not_reported_as_unlisted() {
     let files = vec![DiscoveredFile {
         id: FileId(0),
@@ -609,29 +576,21 @@ fn path_alias_imports_not_reported_as_unlisted() {
         re_exports: vec![],
         resolved_imports: vec![
             ResolvedImport {
-                info: ImportInfo {
-                    source: "@/components/Button".to_string(),
-                    imported_name: ImportedName::Named("Button".to_string()),
-                    local_name: "Button".to_string(),
-                    is_type_only: false,
-                    is_type_only_star: false,
-                    from_style: false,
-                    span: oxc_span::Span::new(0, 30),
-                    source_span: oxc_span::Span::default(),
-                },
+                info: ImportInfo::named("@/components/Button".to_string(), "Button".to_string())
+                    .with_spans(
+                        oxc_span::Span::new(0, 30),
+                        oxc_span::Span::default(),
+                        oxc_span::Span::default(),
+                    ),
                 target: ResolveResult::NpmPackage("@/components/Button".to_string()),
             },
             ResolvedImport {
-                info: ImportInfo {
-                    source: "~/utils/helper".to_string(),
-                    imported_name: ImportedName::Named("helper".to_string()),
-                    local_name: "helper".to_string(),
-                    is_type_only: false,
-                    is_type_only_star: false,
-                    from_style: false,
-                    span: oxc_span::Span::new(35, 60),
-                    source_span: oxc_span::Span::default(),
-                },
+                info: ImportInfo::named("~/utils/helper".to_string(), "helper".to_string())
+                    .with_spans(
+                        oxc_span::Span::new(35, 60),
+                        oxc_span::Span::default(),
+                        oxc_span::Span::default(),
+                    ),
                 target: ResolveResult::NpmPackage("~/utils/helper".to_string()),
             },
         ],
@@ -650,6 +609,8 @@ fn path_alias_imports_not_reported_as_unlisted() {
         exported_factory_return_object_shapes: std::sync::Arc::default(),
         type_member_types: std::sync::Arc::default(),
         missing_export_targets: vec![],
+        resolved_augmentations: Vec::new(),
+        multiline_statement_spans: Box::default(),
     }];
     let graph = ModuleGraph::build(&resolved_modules, &entry_points, &files);
     let pkg = make_pkg(&[], &[], &[]);
@@ -670,95 +631,6 @@ fn path_alias_imports_not_reported_as_unlisted() {
         unlisted.is_empty(),
         "path aliases should never be flagged as unlisted dependencies"
     );
-}
-
-#[test]
-fn multiple_unresolved_imports_collected() {
-    let resolved_modules = vec![ResolvedModule {
-        file_id: FileId(0),
-        path: PathBuf::from("/project/src/index.ts"),
-        exports: vec![].into(),
-        re_exports: vec![],
-        resolved_imports: vec![
-            ResolvedImport {
-                info: ImportInfo {
-                    source: "./missing-a".to_string(),
-                    imported_name: ImportedName::Named("a".to_string()),
-                    local_name: "a".to_string(),
-                    is_type_only: false,
-                    is_type_only_star: false,
-                    from_style: false,
-                    span: oxc_span::Span::new(0, 20),
-                    source_span: oxc_span::Span::default(),
-                },
-                target: ResolveResult::Unresolvable("./missing-a".to_string()),
-            },
-            ResolvedImport {
-                info: ImportInfo {
-                    source: "./missing-b".to_string(),
-                    imported_name: ImportedName::Named("b".to_string()),
-                    local_name: "b".to_string(),
-                    is_type_only: false,
-                    is_type_only_star: false,
-                    from_style: false,
-                    span: oxc_span::Span::new(25, 45),
-                    source_span: oxc_span::Span::default(),
-                },
-                target: ResolveResult::Unresolvable("./missing-b".to_string()),
-            },
-        ],
-        resolved_dynamic_imports: vec![],
-        resolved_dynamic_patterns: vec![],
-        member_accesses: vec![].into(),
-        semantic_facts: std::sync::Arc::default(),
-        whole_object_uses: std::sync::Arc::default(),
-        has_cjs_exports: false,
-        has_angular_component_template_url: false,
-        unused_import_bindings: FxHashSet::default(),
-        type_referenced_import_bindings: vec![],
-        value_referenced_import_bindings: vec![],
-        namespace_object_aliases: vec![],
-        exported_factory_returns: std::sync::Arc::default(),
-        exported_factory_return_object_shapes: std::sync::Arc::default(),
-        type_member_types: std::sync::Arc::default(),
-        missing_export_targets: vec![],
-    }];
-
-    let config = test_config(PathBuf::from("/project"));
-    let suppressions = SuppressionContext::empty();
-    let line_offsets: LineOffsetsMap<'_> = FxHashMap::default();
-
-    let unresolved = find_unresolved_imports(
-        &resolved_modules,
-        &config,
-        &suppressions,
-        &[],
-        &[],
-        &[],
-        &line_offsets,
-    );
-
-    assert_eq!(unresolved.len(), 2);
-    assert!(unresolved.iter().any(|u| u.specifier == "./missing-a"));
-    assert!(unresolved.iter().any(|u| u.specifier == "./missing-b"));
-}
-
-#[test]
-fn all_deps_used_produces_no_unused() {
-    let (graph, _) =
-        build_graph_with_npm_imports(&[("react", false), ("lodash", false), ("axios", false)]);
-    let pkg = make_pkg(&["react", "lodash", "axios"], &[], &[]);
-    let config = test_config(PathBuf::from("/project"));
-
-    let (unused, unused_dev, unused_optional) =
-        find_unused_dependencies(&graph, &pkg, &config, None, &[]);
-
-    assert!(
-        unused.is_empty(),
-        "all deps are used, none should be flagged"
-    );
-    assert!(unused_dev.is_empty());
-    assert!(unused_optional.is_empty());
 }
 
 #[test]
@@ -825,5 +697,210 @@ fn plugin_tooling_prod_deps_keep_declared_credit() {
     assert!(
         unused.is_empty(),
         "the evidence rule covers devDependencies only, found: {unused:?}"
+    );
+}
+
+#[test]
+fn platform_binary_optional_deps_not_flagged() {
+    let (graph, _) = build_graph_with_npm_imports(&[]);
+    let pkg = make_pkg(
+        &[],
+        &[],
+        &[
+            "@esbuild/darwin-arm64",
+            "@fallow-cli/darwin-arm64",
+            "@rollup/rollup-linux-arm64-gnu",
+            "@rollup/rollup-linux-x64-gnu",
+            "@rollup/rollup-win32-x64-msvc",
+            "@swc/core-linux-x64-gnu",
+            "@tailwindcss/oxide-linux-x64-gnu",
+            "@img/sharp-darwin-arm64",
+            "@img/sharp-linux-arm",
+            "@e2e-dev/desktop-win32-x64",
+            "@img/sharp-darwin-universal",
+            "@swc/wasm-wasm32-wasi",
+            "@scope/wasm32-wasi",
+            "esbuild-darwin-arm64",
+            "redis",
+            "some-linux-helper",
+            "darwin-arm64",
+        ],
+    );
+    let config = test_config(PathBuf::from("/project"));
+
+    let (_, _, unused_optional) = find_unused_dependencies(&graph, &pkg, &config, None, &[]);
+    let mut names: Vec<String> = unused_optional
+        .into_iter()
+        .map(|d| d.package_name)
+        .collect();
+    names.sort();
+
+    assert_eq!(
+        names,
+        vec![
+            "darwin-arm64".to_string(),
+            "redis".to_string(),
+            "some-linux-helper".to_string(),
+        ],
+        "platform binary optionalDependencies must be skipped while regular optionalDependencies stay flagged"
+    );
+}
+
+#[test]
+fn platform_binary_packages_in_prod_or_dev_still_flagged() {
+    let (graph, _) = build_graph_with_npm_imports(&[]);
+    let pkg = make_pkg(
+        &["@rollup/rollup-linux-x64-gnu", "@esbuild/darwin-arm64"],
+        &["@swc/core-linux-x64-gnu", "@img/sharp-darwin-arm64"],
+        &[],
+    );
+    let config = test_config(PathBuf::from("/project"));
+
+    let (unused, unused_dev, unused_optional) =
+        find_unused_dependencies(&graph, &pkg, &config, None, &[]);
+    let mut prod_names: Vec<String> = unused.into_iter().map(|d| d.package_name).collect();
+    prod_names.sort();
+    let mut dev_names: Vec<String> = unused_dev.into_iter().map(|d| d.package_name).collect();
+    dev_names.sort();
+
+    assert_eq!(
+        prod_names,
+        vec![
+            "@esbuild/darwin-arm64".to_string(),
+            "@rollup/rollup-linux-x64-gnu".to_string(),
+        ]
+    );
+    assert_eq!(
+        dev_names,
+        vec![
+            "@img/sharp-darwin-arm64".to_string(),
+            "@swc/core-linux-x64-gnu".to_string(),
+        ]
+    );
+    assert!(unused_optional.is_empty());
+}
+
+#[test]
+fn platform_binary_package_matcher_cases() {
+    for matching in [
+        "@esbuild/darwin-arm64",
+        "@esbuild/linux-x64",
+        "@esbuild/linux-arm64",
+        "@esbuild/freebsd-x64",
+        "@esbuild/netbsd-x64",
+        "@esbuild/openbsd-arm64",
+        "@esbuild/sunos-x64",
+        "@esbuild/aix-ppc64",
+        "@esbuild/android-arm64",
+        "@esbuild/linux-s390x",
+        "@esbuild/linux-riscv64",
+        "@esbuild/linux-mips",
+        "@esbuild/linux-mipsel",
+        "@esbuild/linux-mips64el",
+        "@esbuild/linux-loong64",
+        "@esbuild/win32-ia32",
+        "@fallow-cli/darwin-arm64",
+        "@scope/linux-x64-gnu",
+        "@scope/linux-x64-glibc",
+        "@scope/linux-x64-musl",
+        "@scope/win32-x64-msvc",
+        "@scope/linux-arm-gnueabihf",
+        "@scope/linux-arm-gnueabi",
+        "@scope/linux-arm-musleabihf",
+        "@scope/android-arm-eabi",
+        "@scope/linux-x64-gnux32",
+        "@scope/darwin-universal",
+        "@scope/wasm32-wasi",
+        "@scope/haiku-x64",
+        "@scope/cygwin-x64",
+        "@scope/linux-ppc",
+        "@scope/linux-s390",
+        "@rollup/rollup-linux-arm64-gnu",
+        "@rollup/rollup-linux-x64-gnu",
+        "@rollup/rollup-linux-arm-musleabihf",
+        "@rollup/rollup-openharmony-arm64",
+        "@rollup/rollup-win32-x64-msvc",
+        "@parcel/watcher-linux-x64-glibc",
+        "@oxfmt/binding-openharmony-arm64",
+        "@oxlint/binding-linux-arm-musleabihf",
+        "@typescript/typescript-linux-mips64el",
+        "@typescript/typescript-netbsd-arm64",
+        "@swc/core-linux-x64-gnu",
+        "@tailwindcss/oxide-linux-x64-gnu",
+        "@img/sharp-darwin-arm64",
+        "@img/sharp-darwin-x64",
+        "@img/sharp-linux-arm",
+        "@img/sharp-linux-arm64",
+        "@img/sharp-linux-x64",
+        "@img/sharp-linuxmusl-x64",
+        "@img/sharp-freebsd-wasm32",
+        "@e2e-dev/desktop-darwin-arm64",
+        "@e2e-dev/desktop-darwin-x64",
+        "@e2e-dev/desktop-win32-x64",
+        "@swc/wasm-wasm32-wasi",
+        "esbuild-darwin-arm64",
+        "turbo-linux-x64-gnu",
+        "pkg-wasm32-wasi",
+    ] {
+        assert!(
+            super::super::platform::is_platform_binary_package(matching),
+            "expected {matching} to match as a platform binary package"
+        );
+    }
+
+    for non_matching in [
+        "",
+        "redis",
+        "lodash",
+        "fsevents",
+        "my-linux-tool",
+        "some-linux-helper",
+        "darwin-arm64",
+        "linux-x64-gnu",
+        "wasm32-wasi",
+        "-darwin-arm64",
+        "--linux-x64",
+        "@/darwin-arm64",
+        "@scope/",
+        "@scope/sub/darwin-arm64",
+        "scope/darwin-arm64",
+        "@scope/linux-tool",
+        "@scope/foo-bar-gnu",
+        "@scope/foo-darwin-gnu",
+        "linux-only",
+    ] {
+        assert!(
+            !super::super::platform::is_platform_binary_package(non_matching),
+            "expected {non_matching} NOT to match as a platform binary package"
+        );
+    }
+}
+
+#[test]
+fn ignore_dependencies_entry_for_platform_optional_dep_is_redundant() {
+    let (graph, _) = build_graph_with_npm_imports(&[]);
+    let pkg = make_pkg(&[], &[], &["@rollup/rollup-linux-x64-gnu", "redis"]);
+    let config = FallowConfig {
+        ignore_dependencies: vec![
+            "@rollup/rollup-linux-x64-gnu".to_string(),
+            "redis".to_string(),
+        ],
+        ..Default::default()
+    }
+    .resolve(
+        PathBuf::from("/project"),
+        OutputFormat::Human,
+        1,
+        true,
+        true,
+        None,
+    );
+
+    let (_, _, unused_optional) = find_unused_dependencies(&graph, &pkg, &config, None, &[]);
+    assert!(unused_optional.is_empty());
+    assert_eq!(
+        config.ignore_dependencies.redundant_entries(),
+        vec!["@rollup/rollup-linux-x64-gnu"],
+        "an ignoreDependencies entry for an automatically skipped platform optional dep must be reported as redundant"
     );
 }

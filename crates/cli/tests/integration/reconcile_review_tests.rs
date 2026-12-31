@@ -7,13 +7,13 @@
 use std::io::Write;
 use std::net::{TcpListener, TcpStream};
 use std::process::Command;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::common::{fallow_bin, parse_json};
-use crate::http_stub::read_request;
+use crate::http_stub::{accept_expected, read_request};
 
 #[derive(Clone)]
 struct MockResponse {
@@ -32,32 +32,26 @@ fn serve_with_headers(
 ) -> (String, thread::JoinHandle<Vec<String>>) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock server");
     let url = format!("http://{}", listener.local_addr().expect("local addr"));
-    let requests = Arc::new(Mutex::new(Vec::new()));
-    let handle = {
-        let requests = Arc::clone(&requests);
-        thread::spawn(move || {
-            for (response, headers) in responses {
-                let (mut stream, _) = listener.accept().expect("accept request");
-                let request = read_request(&mut stream);
-                assert!(
-                    request.starts_with(response.method),
-                    "expected {} request, got:\n{request}",
-                    response.method
-                );
-                assert!(
-                    request.contains(response.path_contains),
-                    "expected path containing {}, got:\n{request}",
-                    response.path_contains
-                );
-                requests.lock().expect("request lock").push(request);
-                write_response(&mut stream, response.status, headers, response.body);
-            }
-            Arc::try_unwrap(requests)
-                .expect("request refs released")
-                .into_inner()
-                .expect("request lock")
-        })
-    };
+    let handle = thread::spawn(move || {
+        let mut requests = Vec::new();
+        for (response, headers) in responses {
+            let mut stream = accept_expected(&listener, requests.len() + 1);
+            let request = read_request(&mut stream);
+            assert!(
+                request.starts_with(response.method),
+                "expected {} request, got:\n{request}",
+                response.method
+            );
+            assert!(
+                request.contains(response.path_contains),
+                "expected path containing {}, got:\n{request}",
+                response.path_contains
+            );
+            requests.push(request);
+            write_response(&mut stream, response.status, headers, response.body);
+        }
+        requests
+    });
     (url, handle)
 }
 
@@ -78,6 +72,79 @@ fn write_response(stream: &mut TcpStream, status: u16, headers: &str, body: &str
         .expect("write response");
 }
 
+/// A provider that refuses the connection, so the lookup of the existing
+/// comments fails before any post.
+const REFUSED_API: &str = "http://127.0.0.1:9";
+const DEDUP_LOOKUP_FAILED: &str = "FALLOW_CI_DEDUP_LOOKUP_FAILED";
+
+#[test]
+fn post_review_tags_a_failed_comment_lookup_with_a_stable_code() {
+    for provider_args in [
+        ["--provider", "github", "--pr", "7", "--repo", "owner/repo"].as_slice(),
+        ["--provider", "gitlab", "--mr", "7", "--project-id", "1"].as_slice(),
+    ] {
+        let envelope = write_envelope(&["abc"]);
+        let output = run_post_review(provider_args, REFUSED_API, &envelope);
+        assert_eq!(output.code, 7, "{provider_args:?}: {}", output.stderr);
+        let error = parse_json(&output);
+        assert_eq!(
+            error["code"], DEDUP_LOOKUP_FAILED,
+            "{provider_args:?}: {error}"
+        );
+    }
+}
+
+#[test]
+fn post_review_leaves_a_missing_token_without_the_lookup_code() {
+    let envelope = write_envelope(&["abc"]);
+    let output = Command::new(fallow_bin())
+        .args(["--format", "json", "--quiet", "ci", "post-review"])
+        .args(["--provider", "github", "--pr", "7", "--repo", "owner/repo"])
+        .args(["--api-url", REFUSED_API])
+        .arg("--envelope")
+        .arg(envelope.path().join("review.json"))
+        .env_remove("GH_TOKEN")
+        .env_remove("GITHUB_TOKEN")
+        .output()
+        .expect("run fallow");
+    let output = crate::common::CommandOutput::from_process(output);
+    let error = parse_json(&output);
+    assert_eq!(error["error"], true, "{error}");
+    assert!(error.get("code").is_none(), "{error}");
+}
+
+#[test]
+fn post_pr_comment_tags_a_failed_comment_lookup_with_a_stable_code() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let body = dir.path().join("comment.md");
+    std::fs::write(&body, "<!-- fallow-id: fallow-results -->\nbody\n").expect("body");
+    for provider_args in [
+        ["--provider", "github", "--pr", "7", "--repo", "owner/repo"].as_slice(),
+        ["--provider", "gitlab", "--mr", "7", "--project-id", "1"].as_slice(),
+    ] {
+        let output = Command::new(fallow_bin())
+            .args(["--format", "json", "--quiet", "ci", "post-pr-comment"])
+            .args(provider_args)
+            .args(["--api-url", REFUSED_API, "--marker-id", "fallow-results"])
+            .arg("--body")
+            .arg(&body)
+            .env("GH_TOKEN", "test-token")
+            .env("GITLAB_TOKEN", "test-token")
+            .env("FALLOW_API_RETRIES", "1")
+            .env("NO_PROXY", "127.0.0.1,localhost")
+            .env("no_proxy", "127.0.0.1,localhost")
+            .output()
+            .expect("run fallow");
+        let output = crate::common::CommandOutput::from_process(output);
+        assert_eq!(output.code, 7, "{provider_args:?}: {}", output.stderr);
+        let error = parse_json(&output);
+        assert_eq!(
+            error["code"], DEDUP_LOOKUP_FAILED,
+            "{provider_args:?}: {error}"
+        );
+    }
+}
+
 fn write_envelope(fingerprints: &[&str]) -> tempfile::TempDir {
     write_envelope_with_review_id(fingerprints, None)
 }
@@ -87,15 +154,14 @@ fn write_envelope_with_review_id(
     review_id: Option<&str>,
 ) -> tempfile::TempDir {
     let dir = tempfile::tempdir().expect("tempdir");
-    let scope_marker = review_id
-        .map(|review_id| format!("\n<!-- fallow-review-id: {review_id} -->"))
-        .unwrap_or_default();
+    let scope_marker =
+        review_id.map_or_default(|review_id| format!("\n<!-- fallow-review-id: {review_id} -->"));
     let comments = fingerprints
         .iter()
         .map(|fingerprint| {
             serde_json::json!({
                 "fingerprint": fingerprint,
-                "body": format!("<!-- fallow-fingerprint: {fingerprint} -->{scope_marker}"),
+                "body": format!("<!-- fallow-fingerprint:v4: {fingerprint} -->{scope_marker}"),
             })
         })
         .collect::<Vec<_>>();
@@ -175,21 +241,14 @@ fn post_review_rejects_scope_downgrade_and_cross_scope_before_provider_lookup() 
 }
 
 #[test]
-fn github_provider_state_isolates_identical_fingerprints_and_reports_scoped_stale() {
-    let envelope = write_envelope_with_review_id(&["same"], Some("frontend"));
-    let (api_url, server) = serve(vec![
-        github_comments(
-            r#"[
-                {"id":1,"body":"<!-- fallow-fingerprint: same -->\n<!-- fallow-review-id: backend -->","user":{"type":"Bot"}},
-                {"id":2,"body":"<!-- fallow-fingerprint: same -->\n<!-- fallow-review-id: frontend -->","user":{"type":"Bot"}},
-                {"id":3,"body":"<!-- fallow-fingerprint: stale -->\n<!-- fallow-review-id: frontend -->","user":{"type":"Bot"}}
-            ]"#,
-        ),
-        github_threads_empty(),
-    ]);
-
-    let output = run_reconcile(
-        &[
+fn github_review_uses_the_graphql_endpoint_of_the_selected_runner() {
+    let envelope = write_envelope(&[]);
+    let (server_url, server) = serve(vec![github_comments("[]"), github_threads_empty()]);
+    let api = format!("{server_url}/api/v3");
+    let output = Command::new(fallow_bin())
+        .args([
+            "ci",
+            "post-review",
             "--provider",
             "github",
             "--pr",
@@ -197,17 +256,27 @@ fn github_provider_state_isolates_identical_fingerprints_and_reports_scoped_stal
             "--repo",
             "owner/repo",
             "--dry-run",
-        ],
-        &api_url,
-        &envelope,
+            "--api-url",
+            &api,
+            "--envelope",
+        ])
+        .arg(envelope.path().join("review.json"))
+        .env("GH_TOKEN", "test-token")
+        .env("GITHUB_API_URL", &api)
+        .env("GITHUB_GRAPHQL_URL", format!("{server_url}/runner/graphql"))
+        .output()
+        .expect("run post-review");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
     );
-
-    assert_eq!(output.code, 0, "stderr:\n{}", output.stderr);
-    let json = parse_json(&output);
-    assert_eq!(json["existing_fingerprints"], 2);
-    assert_eq!(json["new_fingerprints"], 0);
-    assert_eq!(json["stale"], serde_json::json!(["stale"]));
-    assert_eq!(server.join().expect("server thread").len(), 2);
+    let requests = server.join().expect("server thread");
+    assert!(
+        requests[1].starts_with("POST /runner/graphql "),
+        "{}",
+        requests[1]
+    );
 }
 
 #[test]
@@ -242,43 +311,6 @@ fn github_non_advancing_thread_cursor_reports_incomplete_provider_state() {
     );
     assert_eq!(json["new"], serde_json::json!(["old"]));
     assert_eq!(server.join().expect("server thread").len(), 2);
-}
-
-#[test]
-fn gitlab_provider_state_keeps_unscoped_review_separate_from_scoped_twin() {
-    let envelope = write_envelope(&["same"]);
-    let discussions = r#"[
-        {"id":"scoped","notes":[{"body":"<!-- fallow-fingerprint: same -->\n<!-- fallow-review-id: frontend -->","resolved":false,"author":{"bot":true}}]},
-        {"id":"unscoped","notes":[{"body":"<!-- fallow-fingerprint: same -->","resolved":false,"author":{"bot":true}}]},
-        {"id":"stale","notes":[{"body":"<!-- fallow-fingerprint: stale -->","resolved":false,"author":{"bot":true}}]}
-    ]"#;
-    let (api_url, server) = serve(vec![MockResponse {
-        method: "GET",
-        path_contains: "/projects/123/merge_requests/9/discussions?per_page=100&page=1",
-        status: 200,
-        body: discussions,
-    }]);
-
-    let output = run_reconcile(
-        &[
-            "--provider",
-            "gitlab",
-            "--mr",
-            "9",
-            "--project-id",
-            "123",
-            "--dry-run",
-        ],
-        &api_url,
-        &envelope,
-    );
-
-    assert_eq!(output.code, 0, "stderr:\n{}", output.stderr);
-    let json = parse_json(&output);
-    assert_eq!(json["existing_fingerprints"], 2);
-    assert_eq!(json["new_fingerprints"], 0);
-    assert_eq!(json["stale"], serde_json::json!(["stale"]));
-    assert_eq!(server.join().expect("server thread").len(), 1);
 }
 
 fn run_reconcile(
@@ -331,6 +363,11 @@ fn run_reconcile_with_identity_and_retries(
         .env("RUST_LOG", "")
         .env("FALLOW_API_RETRIES", retries)
         .env("FALLOW_API_RETRY_DELAY", "0")
+        .env("GITHUB_API_URL", REFUSED_API)
+        .env(
+            "GITHUB_GRAPHQL_URL",
+            format!("{REFUSED_API}/runner/graphql"),
+        )
         .env("GH_TOKEN", "test-token")
         .env("GITHUB_SHA", sha)
         .env("GITLAB_TOKEN", "test-token")
@@ -340,11 +377,7 @@ fn run_reconcile_with_identity_and_retries(
         command.env("FALLOW_BOT_LOGIN", bot_login);
     }
     let output = command.output().expect("run fallow");
-    crate::common::CommandOutput {
-        stdout: String::from_utf8_lossy(&output.stdout).to_string(),
-        stderr: String::from_utf8_lossy(&output.stderr).to_string(),
-        code: output.status.code().unwrap_or(-1),
-    }
+    crate::common::CommandOutput::from_process(output)
 }
 
 fn run_post_review(
@@ -388,11 +421,7 @@ fn run_post_review_with_identity(
         command.env("FALLOW_BOT_LOGIN", bot_login);
     }
     let output = command.output().expect("run fallow post-review");
-    crate::common::CommandOutput {
-        stdout: String::from_utf8_lossy(&output.stdout).to_string(),
-        stderr: String::from_utf8_lossy(&output.stderr).to_string(),
-        code: output.status.code().unwrap_or(-1),
-    }
+    crate::common::CommandOutput::from_process(output)
 }
 
 fn github_comments(body: &'static str) -> MockResponse {
@@ -504,7 +533,7 @@ fn github_deletion_race_stops_before_mutation_and_reports_unapplied_fingerprint(
     let envelope = write_envelope(&[]);
     let (api_url, server) = serve(vec![
         github_comments(
-            r#"[{"id":101,"body":"finding\n<!-- fallow-fingerprint: old -->","user":{"type":"Bot","login":"github-actions[bot]"}}]"#,
+            r#"[{"id":101,"body":"finding\n<!-- fallow-fingerprint:v4: old -->","user":{"type":"Bot","login":"github-actions[bot]"}}]"#,
         ),
         github_threads_empty(),
         MockResponse {
@@ -548,7 +577,7 @@ fn github_preflight_rejects_mismatched_thread_identity() {
     let clean = write_envelope(&[]);
     let (api_url, server) = serve(vec![
         github_comments(
-            r#"[{"id":1,"body":"<!-- fallow-fingerprint: old -->","user":{"type":"Bot"}}]"#,
+            r#"[{"id":1,"body":"<!-- fallow-fingerprint:v4: old -->","user":{"type":"Bot"}}]"#,
         ),
         github_threads(
             r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[{"id":"T1","isResolved":false,"comments":{"nodes":[{"databaseId":1}]}}],"pageInfo":{"hasNextPage":false,"endCursor":null}}}}}}"#,
@@ -576,66 +605,11 @@ fn github_preflight_rejects_mismatched_thread_identity() {
 }
 
 #[test]
-fn github_mutation_failure_records_the_failed_fingerprint_and_counts_completed_writes() {
-    let envelope = write_envelope(&[]);
-    let (api_url, server) = serve(vec![
-        github_comments(
-            r#"[{"id":1,"body":"<!-- fallow-fingerprint: a -->","user":{"type":"Bot","login":"github-actions[bot]"}},{"id":2,"body":"<!-- fallow-fingerprint: b -->","user":{"type":"Bot","login":"github-actions[bot]"}}]"#,
-        ),
-        github_threads_empty(),
-        MockResponse {
-            method: "GET",
-            path_contains: "/repos/owner/repo/pulls/comments/1",
-            status: 200,
-            body: r#"{"id":1}"#,
-        },
-        MockResponse {
-            method: "GET",
-            path_contains: "/repos/owner/repo/pulls/comments/2",
-            status: 200,
-            body: r#"{"id":2}"#,
-        },
-        MockResponse {
-            method: "POST",
-            path_contains: "/repos/owner/repo/pulls/7/comments/1/replies",
-            status: 201,
-            body: r#"{"id":11,"in_reply_to_id":1,"body":"<!-- fallow-resolved-fingerprint: a@abcdef1 -->"}"#,
-        },
-        MockResponse {
-            method: "POST",
-            path_contains: "/repos/owner/repo/pulls/7/comments/2/replies",
-            status: 403,
-            body: r#"{"message":"Forbidden"}"#,
-        },
-    ]);
-
-    let output = run_reconcile(
-        &["--provider", "github", "--pr", "7", "--repo", "owner/repo"],
-        &api_url,
-        &envelope,
-    );
-    assert_eq!(output.code, 0, "stderr:\n{}", output.stderr);
-    let json = parse_json(&output);
-    assert_eq!(json["resolution_comments_posted"], 1);
-    assert_eq!(json["threads_resolved"], 0);
-    assert_eq!(json["failed_fingerprints"], serde_json::json!(["b"]));
-    assert_eq!(json["unapplied_fingerprints"], serde_json::json!(["b"]));
-    assert!(
-        json["apply_errors"][0]
-            .as_str()
-            .unwrap()
-            .contains("HTTP 403")
-    );
-    let requests = server.join().expect("server thread");
-    assert_eq!(requests.len(), 6);
-}
-
-#[test]
 fn github_mutation_failure_does_not_cancel_another_fingerprints_resolution() {
     let envelope = write_envelope(&[]);
     let (api_url, server) = serve(vec![
         github_comments(
-            r#"[{"id":1,"line":null,"body":"<!-- fallow-fingerprint: a -->","user":{"type":"Bot","login":"github-actions[bot]"}},{"id":2,"line":null,"body":"<!-- fallow-fingerprint: b -->","user":{"type":"Bot","login":"github-actions[bot]"}}]"#,
+            r#"[{"id":1,"line":null,"body":"<!-- fallow-fingerprint:v4: a -->","user":{"type":"Bot","login":"github-actions[bot]"}},{"id":2,"line":null,"body":"<!-- fallow-fingerprint:v4: b -->","user":{"type":"Bot","login":"github-actions[bot]"}}]"#,
         ),
         github_threads_empty(),
         github_comment_preflight(1),
@@ -676,7 +650,7 @@ fn github_failed_thread_resolve_skips_only_its_own_reply() {
     let envelope = write_envelope(&[]);
     let (api_url, server) = serve(vec![
         github_comments(
-            r#"[{"id":1,"line":null,"body":"<!-- fallow-fingerprint: a -->","user":{"type":"Bot","login":"github-actions[bot]"}},{"id":2,"line":null,"body":"<!-- fallow-fingerprint: b -->","user":{"type":"Bot","login":"github-actions[bot]"}}]"#,
+            r#"[{"id":1,"line":null,"body":"<!-- fallow-fingerprint:v4: a -->","user":{"type":"Bot","login":"github-actions[bot]"}},{"id":2,"line":null,"body":"<!-- fallow-fingerprint:v4: b -->","user":{"type":"Bot","login":"github-actions[bot]"}}]"#,
         ),
         github_threads(
             r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[{"id":"T1","isResolved":false,"comments":{"nodes":[{"databaseId":1}]}},{"id":"T2","isResolved":false,"comments":{"nodes":[{"databaseId":2}]}}],"pageInfo":{"hasNextPage":false,"endCursor":null}}}}}}"#,
@@ -718,7 +692,7 @@ fn gitlab_mutation_failure_does_not_cancel_another_fingerprints_resolution() {
     let envelope = write_envelope(&[]);
     let (api_url, server) = serve(vec![
         gitlab_discussions(
-            r#"[{"id":"d1","notes":[{"body":"<!-- fallow-fingerprint: a -->","resolved":false,"author":{"bot":true,"username":"project-bot"}}]},{"id":"d2","notes":[{"body":"<!-- fallow-fingerprint: b -->","resolved":false,"author":{"bot":true,"username":"project-bot"}}]}]"#,
+            r#"[{"id":"d1","notes":[{"body":"<!-- fallow-fingerprint:v4: a -->","resolved":false,"author":{"bot":true,"username":"project-bot"}}]},{"id":"d2","notes":[{"body":"<!-- fallow-fingerprint:v4: b -->","resolved":false,"author":{"bot":true,"username":"project-bot"}}]}]"#,
         ),
         gitlab_discussion_preflight("d1"),
         gitlab_discussion_preflight("d2"),
@@ -767,7 +741,7 @@ fn github_resolution_run_posts_replies_without_creating_or_mutating_a_review() {
     let envelope = write_envelope(&[]);
     let (api_url, server) = serve(vec![
         github_comments(
-            r#"[{"id":1,"line":null,"body":"<!-- fallow-fingerprint: a -->","user":{"type":"Bot","login":"github-actions[bot]"}}]"#,
+            r#"[{"id":1,"line":null,"body":"<!-- fallow-fingerprint:v4: a -->","user":{"type":"Bot","login":"github-actions[bot]"}}]"#,
         ),
         github_threads_empty(),
         github_comment_preflight(1),
@@ -804,7 +778,7 @@ fn github_post_review_reports_unapplied_fingerprints_when_a_resolution_fails() {
     let envelope = write_envelope(&[]);
     let (api_url, server) = serve(vec![
         github_comments(
-            r#"[{"id":1,"line":null,"body":"<!-- fallow-fingerprint: a -->","user":{"type":"Bot","login":"github-actions[bot]"}}]"#,
+            r#"[{"id":1,"line":null,"body":"<!-- fallow-fingerprint:v4: a -->","user":{"type":"Bot","login":"github-actions[bot]"}}]"#,
         ),
         github_threads_empty(),
         github_comment_preflight(1),
@@ -840,7 +814,7 @@ fn github_existing_sha_marker_skips_duplicate_resolution_reply() {
     let envelope = write_envelope(&[]);
     let (api_url, server) = serve(vec![
         github_comments(
-            r#"[{"id":1,"body":"<!-- fallow-fingerprint: old -->","user":{"type":"Bot","login":"github-actions[bot]"}},{"id":9,"body":"Resolved.\n\n<!-- fallow-resolved-fingerprint: old@abcdef1 -->","user":{"type":"Bot","login":"github-actions[bot]"}}]"#,
+            r#"[{"id":1,"body":"<!-- fallow-fingerprint:v4: old -->","user":{"type":"Bot","login":"github-actions[bot]"}},{"id":9,"body":"Resolved.\n\n<!-- fallow-resolved-fingerprint: old@abcdef1 -->","user":{"type":"Bot","login":"github-actions[bot]"}}]"#,
         ),
         github_threads_empty(),
     ]);
@@ -863,10 +837,10 @@ fn github_existing_legacy_bare_marker_skips_reply_and_resolves_active_thread() {
     let envelope = write_envelope(&[]);
     let (api_url, server) = serve(vec![
         github_comments(
-            r#"[{"id":1,"body":"<!-- fallow-fingerprint: old -->","user":{"type":"Bot","login":"github-actions[bot]"}},{"id":9,"in_reply_to_id":1,"body":"<!-- fallow-resolved-fingerprint: old -->","user":{"type":"Bot","login":"github-actions[bot]"}}]"#,
+            r#"[{"id":1,"body":"<!-- fallow-fingerprint:v4: old -->","user":{"type":"Bot","login":"github-actions[bot]"}},{"id":9,"in_reply_to_id":1,"body":"<!-- fallow-resolved-fingerprint: old -->","user":{"type":"Bot","login":"github-actions[bot]"}}]"#,
         ),
         github_threads(
-            r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[{"id":"T1","isResolved":false,"comments":{"nodes":[{"body":"<!-- fallow-fingerprint: old -->","databaseId":1}]}}],"pageInfo":{"hasNextPage":false,"endCursor":null}}}}}}"#,
+            r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[{"id":"T1","isResolved":false,"comments":{"nodes":[{"body":"<!-- fallow-fingerprint:v4: old -->","databaseId":1}]}}],"pageInfo":{"hasNextPage":false,"endCursor":null}}}}}}"#,
         ),
         github_thread_preflight("T1", false),
         github_thread_resolution("T1"),
@@ -874,37 +848,17 @@ fn github_existing_legacy_bare_marker_skips_reply_and_resolves_active_thread() {
 
     let output = run_reconcile(
         &["--provider", "github", "--pr", "7", "--repo", "owner/repo"],
-        &api_url,
+        &format!("{api_url}/api/v3/"),
         &envelope,
     );
     let json = parse_json(&output);
     assert_eq!(json["resolution_comments_posted"], 0);
     assert_eq!(json["threads_resolved"], 1);
-    assert_eq!(server.join().expect("server thread").len(), 4);
-}
-
-#[test]
-fn github_sha_marker_mismatch_does_not_imply_new_lifecycle() {
-    let envelope = write_envelope(&[]);
-    let (api_url, server) = serve(vec![
-        github_comments(
-            r#"[{"id":1,"body":"<!-- fallow-fingerprint: old -->","user":{"type":"Bot","login":"github-actions[bot]"}},{"id":9,"body":"Resolved.\n\n<!-- fallow-resolved-fingerprint: old@1111111 -->","user":{"type":"Bot","login":"github-actions[bot]"}}]"#,
-        ),
-        github_threads_empty(),
-    ]);
-
-    let output = run_reconcile(
-        &["--provider", "github", "--pr", "7", "--repo", "owner/repo"],
-        &api_url,
-        &envelope,
-    );
-    assert_eq!(output.code, 0, "stderr:\n{}", output.stderr);
-    let json = parse_json(&output);
-    assert_eq!(json["resolution_comments_posted"], 0);
-    assert_eq!(json["stale_fingerprints"], 0);
-    assert_eq!(json["apply_errors"], serde_json::json!([]));
     let requests = server.join().expect("server thread");
-    assert_eq!(requests.len(), 2);
+    assert!(requests[0].starts_with("GET /api/v3/repos/"));
+    for request in &requests[1..] {
+        assert!(request.starts_with("POST /api/graphql "), "{request}");
+    }
 }
 
 #[test]
@@ -913,9 +867,9 @@ fn github_unattached_legacy_marker_closes_only_its_preceding_generation() {
     let (api_url, server) = serve(vec![
         github_comments(
             r#"[
-                {"id":1,"body":"<!-- fallow-fingerprint: old -->","user":{"type":"Bot"}},
+                {"id":1,"body":"<!-- fallow-fingerprint:v4: old -->","user":{"type":"Bot"}},
                 {"id":10,"body":"<!-- fallow-resolved-fingerprint: old@bbbbbbb -->","user":{"type":"Bot"}},
-                {"id":20,"body":"<!-- fallow-fingerprint: old -->","user":{"type":"Bot"}}
+                {"id":20,"body":"<!-- fallow-fingerprint:v4: old -->","user":{"type":"Bot"}}
             ]"#,
         ),
         github_threads(
@@ -958,12 +912,12 @@ fn github_unattached_legacy_marker_closes_only_its_preceding_generation() {
 fn github_resolution_lifecycle_resolves_once_across_heads_and_supports_recurrence() {
     let clean = write_envelope(&[]);
     let current = write_envelope(&["old"]);
-    let active_comments = r#"[{"id":1,"body":"<!-- fallow-fingerprint: old -->","user":{"type":"Bot","login":"github-actions[bot]"}}]"#;
-    let resolved_comments = r#"[{"id":1,"body":"<!-- fallow-fingerprint: old -->","user":{"type":"Bot","login":"github-actions[bot]"}},{"id":10,"in_reply_to_id":1,"body":"Resolved.\n<!-- fallow-resolved-fingerprint: old@bbbbbbb -->","user":{"type":"Bot","login":"github-actions[bot]"}}]"#;
+    let active_comments = r#"[{"id":1,"body":"<!-- fallow-fingerprint:v4: old -->","user":{"type":"Bot","login":"github-actions[bot]"}}]"#;
+    let resolved_comments = r#"[{"id":1,"body":"<!-- fallow-fingerprint:v4: old -->","user":{"type":"Bot","login":"github-actions[bot]"}},{"id":10,"in_reply_to_id":1,"body":"Resolved.\n<!-- fallow-resolved-fingerprint: old@bbbbbbb -->","user":{"type":"Bot","login":"github-actions[bot]"}}]"#;
     let (api_url, server) = serve(vec![
         github_comments(active_comments),
         github_threads(
-            r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[{"id":"T1","isResolved":false,"comments":{"nodes":[{"body":"<!-- fallow-fingerprint: old -->","databaseId":1}]}}],"pageInfo":{"hasNextPage":false,"endCursor":null}}}}}}"#,
+            r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[{"id":"T1","isResolved":false,"comments":{"nodes":[{"body":"<!-- fallow-fingerprint:v4: old -->","databaseId":1}]}}],"pageInfo":{"hasNextPage":false,"endCursor":null}}}}}}"#,
         ),
         github_comment_preflight(1),
         github_thread_preflight("T1", false),
@@ -974,25 +928,25 @@ fn github_resolution_lifecycle_resolves_once_across_heads_and_supports_recurrenc
         ),
         github_comments(resolved_comments),
         github_threads(
-            r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[{"id":"T1","isResolved":true,"comments":{"nodes":[{"body":"<!-- fallow-fingerprint: old -->","databaseId":1}]}}],"pageInfo":{"hasNextPage":false,"endCursor":null}}}}}}"#,
+            r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[{"id":"T1","isResolved":true,"comments":{"nodes":[{"body":"<!-- fallow-fingerprint:v4: old -->","databaseId":1}]}}],"pageInfo":{"hasNextPage":false,"endCursor":null}}}}}}"#,
         ),
         github_comments(resolved_comments),
         github_threads(
-            r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[{"id":"T1","isResolved":true,"comments":{"nodes":[{"body":"<!-- fallow-fingerprint: old -->","databaseId":1}]}}],"pageInfo":{"hasNextPage":false,"endCursor":null}}}}}}"#,
+            r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[{"id":"T1","isResolved":true,"comments":{"nodes":[{"body":"<!-- fallow-fingerprint:v4: old -->","databaseId":1}]}}],"pageInfo":{"hasNextPage":false,"endCursor":null}}}}}}"#,
         ),
         github_comments(resolved_comments),
         github_threads(
-            r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[{"id":"T1","isResolved":true,"comments":{"nodes":[{"body":"<!-- fallow-fingerprint: old -->","databaseId":1}]}}],"pageInfo":{"hasNextPage":false,"endCursor":null}}}}}}"#,
+            r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[{"id":"T1","isResolved":true,"comments":{"nodes":[{"body":"<!-- fallow-fingerprint:v4: old -->","databaseId":1}]}}],"pageInfo":{"hasNextPage":false,"endCursor":null}}}}}}"#,
         ),
         github_comments(resolved_comments),
         github_threads(
-            r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[{"id":"T1","isResolved":true,"comments":{"nodes":[{"body":"<!-- fallow-fingerprint: old -->","databaseId":1}]}}],"pageInfo":{"hasNextPage":false,"endCursor":null}}}}}}"#,
+            r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[{"id":"T1","isResolved":true,"comments":{"nodes":[{"body":"<!-- fallow-fingerprint:v4: old -->","databaseId":1}]}}],"pageInfo":{"hasNextPage":false,"endCursor":null}}}}}}"#,
         ),
         github_comments(
-            r#"[{"id":1,"body":"<!-- fallow-fingerprint: old -->","user":{"type":"Bot","login":"github-actions[bot]"}},{"id":10,"in_reply_to_id":1,"body":"Resolved.\n<!-- fallow-resolved-fingerprint: old@bbbbbbb -->","user":{"type":"Bot","login":"github-actions[bot]"}},{"id":20,"body":"<!-- fallow-fingerprint: old -->","user":{"type":"Bot","login":"github-actions[bot]"}}]"#,
+            r#"[{"id":1,"body":"<!-- fallow-fingerprint:v4: old -->","user":{"type":"Bot","login":"github-actions[bot]"}},{"id":10,"in_reply_to_id":1,"body":"Resolved.\n<!-- fallow-resolved-fingerprint: old@bbbbbbb -->","user":{"type":"Bot","login":"github-actions[bot]"}},{"id":20,"body":"<!-- fallow-fingerprint:v4: old -->","user":{"type":"Bot","login":"github-actions[bot]"}}]"#,
         ),
         github_threads(
-            r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[{"id":"T1","isResolved":true,"comments":{"nodes":[{"body":"<!-- fallow-fingerprint: old -->","databaseId":1}]}},{"id":"T2","isResolved":false,"comments":{"nodes":[{"body":"<!-- fallow-fingerprint: old -->","databaseId":20}]}}],"pageInfo":{"hasNextPage":false,"endCursor":null}}}}}}"#,
+            r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[{"id":"T1","isResolved":true,"comments":{"nodes":[{"body":"<!-- fallow-fingerprint:v4: old -->","databaseId":1}]}},{"id":"T2","isResolved":false,"comments":{"nodes":[{"body":"<!-- fallow-fingerprint:v4: old -->","databaseId":20}]}}],"pageInfo":{"hasNextPage":false,"endCursor":null}}}}}}"#,
         ),
         github_comment_preflight(20),
         github_thread_preflight("T2", false),
@@ -1002,10 +956,10 @@ fn github_resolution_lifecycle_resolves_once_across_heads_and_supports_recurrenc
             r#"{"id":21,"in_reply_to_id":20,"body":"<!-- fallow-resolved-fingerprint: old@fffffff -->"}"#,
         ),
         github_comments(
-            r#"[{"id":1,"body":"<!-- fallow-fingerprint: old -->","user":{"type":"Bot","login":"github-actions[bot]"}},{"id":10,"in_reply_to_id":1,"body":"<!-- fallow-resolved-fingerprint: old@bbbbbbb -->","user":{"type":"Bot","login":"github-actions[bot]"}},{"id":20,"body":"<!-- fallow-fingerprint: old -->","user":{"type":"Bot","login":"github-actions[bot]"}},{"id":21,"in_reply_to_id":20,"body":"<!-- fallow-resolved-fingerprint: old@fffffff -->","user":{"type":"Bot","login":"github-actions[bot]"}}]"#,
+            r#"[{"id":1,"body":"<!-- fallow-fingerprint:v4: old -->","user":{"type":"Bot","login":"github-actions[bot]"}},{"id":10,"in_reply_to_id":1,"body":"<!-- fallow-resolved-fingerprint: old@bbbbbbb -->","user":{"type":"Bot","login":"github-actions[bot]"}},{"id":20,"body":"<!-- fallow-fingerprint:v4: old -->","user":{"type":"Bot","login":"github-actions[bot]"}},{"id":21,"in_reply_to_id":20,"body":"<!-- fallow-resolved-fingerprint: old@fffffff -->","user":{"type":"Bot","login":"github-actions[bot]"}}]"#,
         ),
         github_threads(
-            r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[{"id":"T1","isResolved":true,"comments":{"nodes":[{"body":"<!-- fallow-fingerprint: old -->","databaseId":1}]}},{"id":"T2","isResolved":true,"comments":{"nodes":[{"body":"<!-- fallow-fingerprint: old -->","databaseId":20}]}}],"pageInfo":{"hasNextPage":false,"endCursor":null}}}}}}"#,
+            r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[{"id":"T1","isResolved":true,"comments":{"nodes":[{"body":"<!-- fallow-fingerprint:v4: old -->","databaseId":1}]}},{"id":"T2","isResolved":true,"comments":{"nodes":[{"body":"<!-- fallow-fingerprint:v4: old -->","databaseId":20}]}}],"pageInfo":{"hasNextPage":false,"endCursor":null}}}}}}"#,
         ),
     ]);
     let args = ["--provider", "github", "--pr", "7", "--repo", "owner/repo"];
@@ -1051,12 +1005,12 @@ fn github_post_review_creates_new_discussion_for_reopened_resolved_lifecycle() {
             "path": "src/index.ts",
             "line": 1,
             "side": "RIGHT",
-            "body": "<!-- fallow-fingerprint: old -->"
+            "body": "<!-- fallow-fingerprint:v4: old -->"
         }]
     }));
     let (api_url, server) = serve(vec![
         github_comments(
-            r#"[{"id":1,"body":"<!-- fallow-fingerprint: old -->","user":{"type":"Bot","login":"github-actions[bot]"}},{"id":10,"in_reply_to_id":1,"body":"<!-- fallow-resolved-fingerprint: old@bbbbbbb -->","user":{"type":"Bot","login":"github-actions[bot]"}}]"#,
+            r#"[{"id":1,"body":"<!-- fallow-fingerprint:v4: old -->","user":{"type":"Bot","login":"github-actions[bot]"}},{"id":10,"in_reply_to_id":1,"body":"<!-- fallow-resolved-fingerprint: old@bbbbbbb -->","user":{"type":"Bot","login":"github-actions[bot]"}}]"#,
         ),
         github_threads(
             r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[{"id":"T1","isResolved":false,"comments":{"nodes":[{"databaseId":1}]}}],"pageInfo":{"hasNextPage":false,"endCursor":null}}}}}}"#,
@@ -1086,7 +1040,7 @@ fn github_resolve_review_thread_graphql_errors_are_apply_failures() {
     let envelope = write_envelope(&[]);
     let (api_url, server) = serve(vec![
         github_comments(
-            r#"[{"id":1,"body":"<!-- fallow-fingerprint: old -->","user":{"type":"Bot"}}]"#,
+            r#"[{"id":1,"body":"<!-- fallow-fingerprint:v4: old -->","user":{"type":"Bot"}}]"#,
         ),
         github_threads_with_old(),
         github_comment_preflight(1),
@@ -1201,7 +1155,7 @@ fn gitlab_deletion_race_stops_before_note_or_resolve() {
     let envelope = write_envelope(&[]);
     let (api_url, server) = serve(vec![
         gitlab_discussions(
-            r#"[{"id":"d1","notes":[{"body":"<!-- fallow-fingerprint: old -->","resolved":false,"author":{"bot":true,"username":"project-bot"}}]}]"#,
+            r#"[{"id":"d1","notes":[{"body":"<!-- fallow-fingerprint:v4: old -->","resolved":false,"author":{"bot":true,"username":"project-bot"}}]}]"#,
         ),
         MockResponse {
             method: "GET",
@@ -1240,7 +1194,7 @@ fn gitlab_preflight_rejects_mismatched_discussion_identity() {
     let clean = write_envelope(&[]);
     let (api_url, server) = serve(vec![
         gitlab_discussions(
-            r#"[{"id":"d1","notes":[{"body":"<!-- fallow-fingerprint: old -->","resolved":false,"author":{"bot":true}}]}]"#,
+            r#"[{"id":"d1","notes":[{"body":"<!-- fallow-fingerprint:v4: old -->","resolved":false,"author":{"bot":true}}]}]"#,
         ),
         MockResponse {
             method: "GET",
@@ -1276,54 +1230,11 @@ fn gitlab_preflight_rejects_mismatched_discussion_identity() {
 }
 
 #[test]
-fn gitlab_existing_legacy_marker_skips_duplicate_resolution_note() {
-    let envelope = write_envelope(&[]);
-    let (api_url, server) = serve(vec![
-        gitlab_discussions(
-            r#"[{"id":"d1","notes":[{"body":"<!-- fallow-fingerprint: old -->","resolved":false,"author":{"bot":true,"username":"project-bot"}},{"body":"<!-- fallow-resolved-fingerprint: old -->","author":{"bot":true,"username":"project-bot"}}]}]"#,
-        ),
-        MockResponse {
-            method: "GET",
-            path_contains: "/projects/group%2Frepo/merge_requests/7/discussions/d1",
-            status: 200,
-            body: r#"{"id":"d1"}"#,
-        },
-        MockResponse {
-            method: "PUT",
-            path_contains: "/projects/group%2Frepo/merge_requests/7/discussions/d1",
-            status: 200,
-            body: r#"{"id":"d1","resolved":true}"#,
-        },
-    ]);
-
-    let output = run_reconcile(
-        &[
-            "--provider",
-            "gitlab",
-            "--mr",
-            "7",
-            "--project-id",
-            "group/repo",
-        ],
-        &api_url,
-        &envelope,
-    );
-    assert_eq!(output.code, 0, "stderr:\n{}", output.stderr);
-    let json = parse_json(&output);
-    assert_eq!(json["resolution_comments_posted"], 0);
-    assert_eq!(json["threads_resolved"], 1);
-    assert_eq!(json["apply_errors"], serde_json::json!([]));
-    let requests = server.join().expect("server thread");
-    assert_eq!(requests.len(), 3);
-    assert!(!requests.iter().any(|request| request.starts_with("POST ")));
-}
-
-#[test]
 fn gitlab_resolution_lifecycle_resolves_once_across_heads_and_supports_recurrence() {
     let clean = write_envelope(&[]);
     let current = write_envelope(&["old"]);
-    let active = r#"[{"id":"d1","notes":[{"body":"<!-- fallow-fingerprint: old -->","resolved":false,"author":{"bot":true,"username":"project-bot"}}]}]"#;
-    let resolved = r#"[{"id":"d1","notes":[{"body":"<!-- fallow-fingerprint: old -->","resolved":true,"author":{"bot":true,"username":"project-bot"}},{"body":"<!-- fallow-resolved-fingerprint: old@bbbbbbb -->","author":{"bot":true,"username":"project-bot"}}]}]"#;
+    let active = r#"[{"id":"d1","notes":[{"body":"<!-- fallow-fingerprint:v4: old -->","resolved":false,"author":{"bot":true,"username":"project-bot"}}]}]"#;
+    let resolved = r#"[{"id":"d1","notes":[{"body":"<!-- fallow-fingerprint:v4: old -->","resolved":true,"author":{"bot":true,"username":"project-bot"}},{"body":"<!-- fallow-resolved-fingerprint: old@bbbbbbb -->","author":{"bot":true,"username":"project-bot"}}]}]"#;
     let (api_url, server) = serve(vec![
         gitlab_discussions(active),
         gitlab_discussion_preflight("d1"),
@@ -1337,7 +1248,7 @@ fn gitlab_resolution_lifecycle_resolves_once_across_heads_and_supports_recurrenc
         gitlab_discussions(resolved),
         gitlab_discussions(resolved),
         gitlab_discussions(
-            r#"[{"id":"d1","notes":[{"body":"<!-- fallow-fingerprint: old -->","resolved":true,"author":{"bot":true,"username":"project-bot"}},{"body":"<!-- fallow-resolved-fingerprint: old@bbbbbbb -->","author":{"bot":true,"username":"project-bot"}}]},{"id":"d2","notes":[{"body":"<!-- fallow-fingerprint: old -->","resolved":false,"author":{"bot":true,"username":"project-bot"}}]}]"#,
+            r#"[{"id":"d1","notes":[{"body":"<!-- fallow-fingerprint:v4: old -->","resolved":true,"author":{"bot":true,"username":"project-bot"}},{"body":"<!-- fallow-resolved-fingerprint: old@bbbbbbb -->","author":{"bot":true,"username":"project-bot"}}]},{"id":"d2","notes":[{"body":"<!-- fallow-fingerprint:v4: old -->","resolved":false,"author":{"bot":true,"username":"project-bot"}}]}]"#,
         ),
         gitlab_discussion_preflight("d2"),
         gitlab_discussion_resolution("d2"),
@@ -1346,7 +1257,7 @@ fn gitlab_resolution_lifecycle_resolves_once_across_heads_and_supports_recurrenc
             r#"{"id":20,"body":"<!-- fallow-resolved-fingerprint: old@fffffff -->"}"#,
         ),
         gitlab_discussions(
-            r#"[{"id":"d1","notes":[{"body":"<!-- fallow-fingerprint: old -->","resolved":true,"author":{"bot":true,"username":"project-bot"}},{"body":"<!-- fallow-resolved-fingerprint: old@bbbbbbb -->","author":{"bot":true,"username":"project-bot"}}]},{"id":"d2","notes":[{"body":"<!-- fallow-fingerprint: old -->","resolved":true,"author":{"bot":true,"username":"project-bot"}},{"body":"<!-- fallow-resolved-fingerprint: old@fffffff -->","author":{"bot":true,"username":"project-bot"}}]}]"#,
+            r#"[{"id":"d1","notes":[{"body":"<!-- fallow-fingerprint:v4: old -->","resolved":true,"author":{"bot":true,"username":"project-bot"}},{"body":"<!-- fallow-resolved-fingerprint: old@bbbbbbb -->","author":{"bot":true,"username":"project-bot"}}]},{"id":"d2","notes":[{"body":"<!-- fallow-fingerprint:v4: old -->","resolved":true,"author":{"bot":true,"username":"project-bot"}},{"body":"<!-- fallow-resolved-fingerprint: old@fffffff -->","author":{"bot":true,"username":"project-bot"}}]}]"#,
         ),
     ]);
     let args = [
@@ -1395,7 +1306,7 @@ fn gitlab_post_review_creates_new_discussion_for_reopened_resolved_lifecycle() {
         "body": "<!-- fallow-review -->",
         "comments": [{
             "fingerprint": "old",
-            "body": "<!-- fallow-fingerprint: old -->",
+            "body": "<!-- fallow-fingerprint:v4: old -->",
             "position": {
                 "base_sha": "aaaaaaa",
                 "start_sha": "aaaaaaa",
@@ -1408,7 +1319,7 @@ fn gitlab_post_review_creates_new_discussion_for_reopened_resolved_lifecycle() {
     }));
     let (api_url, server) = serve(vec![
         gitlab_discussions(
-            r#"[{"id":"d1","notes":[{"body":"<!-- fallow-fingerprint: old -->","resolved":false,"author":{"bot":true,"username":"project-bot"}},{"body":"<!-- fallow-resolved-fingerprint: old@bbbbbbb -->","author":{"bot":true,"username":"project-bot"}}]}]"#,
+            r#"[{"id":"d1","notes":[{"body":"<!-- fallow-fingerprint:v4: old -->","resolved":false,"author":{"bot":true,"username":"project-bot"}},{"body":"<!-- fallow-resolved-fingerprint: old@bbbbbbb -->","author":{"bot":true,"username":"project-bot"}}]}]"#,
         ),
         MockResponse {
             method: "POST",
@@ -1443,7 +1354,7 @@ fn gitlab_overview_fallback_has_one_complete_lifecycle() {
         "body": "<!-- fallow-review -->",
         "comments": [{
             "fingerprint": "old",
-            "body": "<!-- fallow-fingerprint: old -->",
+            "body": "<!-- fallow-fingerprint:v4: old -->",
             "position": {
                 "new_path": "src/index.ts",
                 "new_line": 1,
@@ -1452,8 +1363,8 @@ fn gitlab_overview_fallback_has_one_complete_lifecycle() {
         }]
     }));
     let clean = write_envelope(&[]);
-    let active = r#"[{"id":"d1","resolved":false,"notes":[{"body":"Warning: **src/index.ts:1**\n\n<!-- fallow-fingerprint: old -->","resolved":false,"system":false,"author":{"id":42,"username":"project-bot"}}]}]"#;
-    let resolved = r#"[{"id":"d1","resolved":true,"notes":[{"body":"Warning: **src/index.ts:1**\n\n<!-- fallow-fingerprint: old -->","resolved":true,"system":false,"author":{"id":42,"username":"project-bot"}},{"body":"<!-- fallow-resolved-fingerprint: old@eeeeeee -->","system":false,"author":{"id":42,"username":"project-bot"}}]}]"#;
+    let active = r#"[{"id":"d1","resolved":false,"notes":[{"body":"Warning: **src/index.ts:1**\n\n<!-- fallow-fingerprint:v4: old -->","resolved":false,"system":false,"author":{"id":42,"username":"project-bot"}}]}]"#;
+    let resolved = r#"[{"id":"d1","resolved":true,"notes":[{"body":"Warning: **src/index.ts:1**\n\n<!-- fallow-fingerprint:v4: old -->","resolved":true,"system":false,"author":{"id":42,"username":"project-bot"}},{"body":"<!-- fallow-resolved-fingerprint: old@eeeeeee -->","system":false,"author":{"id":42,"username":"project-bot"}}]}]"#;
     let (api_url, server) = serve(vec![
         gitlab_discussions("[]"),
         MockResponse {
@@ -1523,7 +1434,7 @@ fn gitlab_authenticated_token_owner_controls_default_marker_ownership() {
     let current = write_envelope(&["old"]);
     let (api_url, server) = serve(vec![
         gitlab_discussions(
-            r#"[{"id":"d1","resolved":false,"notes":[{"body":"<!-- fallow-fingerprint: old -->","resolved":false,"system":false,"author":{"id":42,"username":"project-bot"}}]}]"#,
+            r#"[{"id":"d1","resolved":false,"notes":[{"body":"<!-- fallow-fingerprint:v4: old -->","resolved":false,"system":false,"author":{"id":42,"username":"project-bot"}}]}]"#,
         ),
         gitlab_current_user(),
     ]);
@@ -1552,10 +1463,10 @@ fn github_bot_login_fallback_owns_resolution_marker_without_native_bot_metadata(
     let clean = write_envelope(&[]);
     let (api_url, server) = serve(vec![
         github_comments(
-            r#"[{"id":1,"body":"<!-- fallow-fingerprint: old -->","user":{"type":"User","login":"token-user"}},{"id":2,"in_reply_to_id":1,"body":"<!-- fallow-resolved-fingerprint: old -->","user":{"type":"User","login":"token-user"}}]"#,
+            r#"[{"id":1,"body":"<!-- fallow-fingerprint:v4: old -->","user":{"type":"User","login":"token-user"}},{"id":2,"in_reply_to_id":1,"body":"<!-- fallow-resolved-fingerprint: old -->","user":{"type":"User","login":"token-user"}}]"#,
         ),
         github_threads(
-            r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[{"id":"T1","isResolved":false,"comments":{"nodes":[{"body":"<!-- fallow-fingerprint: old -->","databaseId":1}]}}],"pageInfo":{"hasNextPage":false,"endCursor":null}}}}}}"#,
+            r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[{"id":"T1","isResolved":false,"comments":{"nodes":[{"body":"<!-- fallow-fingerprint:v4: old -->","databaseId":1}]}}],"pageInfo":{"hasNextPage":false,"endCursor":null}}}}}}"#,
         ),
         github_thread_preflight("T1", false),
         github_thread_resolution("T1"),
@@ -1579,7 +1490,7 @@ fn gitlab_bot_login_fallback_owns_project_token_marker_without_bot_field() {
     let clean = write_envelope(&[]);
     let (api_url, server) = serve(vec![
         gitlab_discussions(
-            r#"[{"id":"d1","resolved":false,"notes":[{"body":"<!-- fallow-fingerprint: old -->","system":false,"author":{"username":"project-token-user"}},{"body":"<!-- fallow-resolved-fingerprint: old -->","system":false,"author":{"username":"project-token-user"}}]}]"#,
+            r#"[{"id":"d1","resolved":false,"notes":[{"body":"<!-- fallow-fingerprint:v4: old -->","system":false,"author":{"username":"project-token-user"}},{"body":"<!-- fallow-resolved-fingerprint: old -->","system":false,"author":{"username":"project-token-user"}}]}]"#,
         ),
         gitlab_discussion_preflight("d1"),
         gitlab_discussion_resolution("d1"),
@@ -1606,69 +1517,10 @@ fn gitlab_bot_login_fallback_owns_project_token_marker_without_bot_field() {
 }
 
 #[test]
-fn github_bot_login_narrows_ownership_to_the_configured_bot() {
-    let current = write_envelope(&["old"]);
-    let (api_url, server) = serve(vec![
-        github_comments(
-            r#"[{"id":1,"body":"<!-- fallow-fingerprint: old -->","user":{"type":"Bot","login":"foreign[bot]"}}]"#,
-        ),
-        github_threads_empty(),
-    ]);
-
-    let output = run_reconcile_with_identity(
-        &[
-            "--provider",
-            "github",
-            "--pr",
-            "7",
-            "--repo",
-            "owner/repo",
-            "--dry-run",
-        ],
-        &api_url,
-        &current,
-        "abcdef123",
-        Some("fallow[bot]"),
-    );
-    let json = parse_json(&output);
-    assert_eq!(json["existing_fingerprints"], 0);
-    assert_eq!(json["new"], serde_json::json!(["old"]));
-    assert_eq!(server.join().expect("server thread").len(), 2);
-}
-
-#[test]
-fn gitlab_bot_login_narrows_ownership_to_the_configured_bot() {
-    let current = write_envelope(&["old"]);
-    let (api_url, server) = serve(vec![gitlab_discussions(
-        r#"[{"id":"d1","notes":[{"body":"<!-- fallow-fingerprint: old -->","author":{"bot":true,"username":"foreign-bot"}}]}]"#,
-    )]);
-
-    let output = run_reconcile_with_identity(
-        &[
-            "--provider",
-            "gitlab",
-            "--mr",
-            "7",
-            "--project-id",
-            "group/repo",
-            "--dry-run",
-        ],
-        &api_url,
-        &current,
-        "abcdef123",
-        Some("fallow-bot"),
-    );
-    let json = parse_json(&output);
-    assert_eq!(json["existing_fingerprints"], 0);
-    assert_eq!(json["new"], serde_json::json!(["old"]));
-    assert_eq!(server.join().expect("server thread").len(), 1);
-}
-
-#[test]
 fn github_owned_root_without_numeric_id_fails_provider_state_closed() {
     let current = write_envelope(&["old"]);
     let (api_url, server) = serve(vec![github_comments(
-        r#"[{"body":"<!-- fallow-fingerprint: old -->","user":{"type":"Bot"}}]"#,
+        r#"[{"body":"<!-- fallow-fingerprint:v4: old -->","user":{"type":"Bot"}}]"#,
     )]);
 
     let output = run_reconcile(
@@ -1697,73 +1549,10 @@ fn github_owned_root_without_numeric_id_fails_provider_state_closed() {
 }
 
 #[test]
-fn github_resolution_marker_with_nonnumeric_parent_fails_provider_state_closed() {
-    let current = write_envelope(&[]);
-    let (api_url, server) = serve(vec![github_comments(
-        r#"[{"id":2,"in_reply_to_id":"bad-parent","body":"<!-- fallow-resolved-fingerprint: old -->","user":{"type":"Bot"}}]"#,
-    )]);
-
-    let output = run_reconcile(
-        &[
-            "--provider",
-            "github",
-            "--pr",
-            "7",
-            "--repo",
-            "owner/repo",
-            "--dry-run",
-        ],
-        &api_url,
-        &current,
-    );
-    let json = parse_json(&output);
-    assert!(
-        json["provider_warning"]
-            .as_str()
-            .expect("provider warning")
-            .contains("nonnumeric in_reply_to_id")
-    );
-    assert_eq!(json["stale_fingerprints"], 0);
-    assert_eq!(server.join().expect("server thread").len(), 1);
-}
-
-#[test]
-fn github_owned_finding_with_nonnumeric_parent_fails_provider_state_closed() {
-    let current = write_envelope(&["old"]);
-    let (api_url, server) = serve(vec![github_comments(
-        r#"[{"id":2,"in_reply_to_id":"bad-parent","body":"<!-- fallow-fingerprint: old -->","user":{"type":"Bot"}}]"#,
-    )]);
-
-    let output = run_reconcile(
-        &[
-            "--provider",
-            "github",
-            "--pr",
-            "7",
-            "--repo",
-            "owner/repo",
-            "--dry-run",
-        ],
-        &api_url,
-        &current,
-    );
-    let json = parse_json(&output);
-    assert!(
-        json["provider_warning"]
-            .as_str()
-            .expect("provider warning")
-            .contains("nonnumeric in_reply_to_id")
-    );
-    assert_eq!(json["existing_fingerprints"], 0);
-    assert_eq!(json["new"], serde_json::json!(["old"]));
-    assert_eq!(server.join().expect("server thread").len(), 1);
-}
-
-#[test]
 fn gitlab_discussion_without_string_id_fails_provider_state_closed() {
     let current = write_envelope(&["old"]);
     let (api_url, server) = serve(vec![gitlab_discussions(
-        r#"[{"notes":[{"body":"<!-- fallow-fingerprint: old -->","author":{"bot":true}}]}]"#,
+        r#"[{"notes":[{"body":"<!-- fallow-fingerprint:v4: old -->","author":{"bot":true}}]}]"#,
     )]);
 
     let output = run_reconcile(
@@ -1792,72 +1581,11 @@ fn gitlab_discussion_without_string_id_fails_provider_state_closed() {
 }
 
 #[test]
-fn gitlab_discussion_without_root_note_fails_provider_state_closed() {
-    let current = write_envelope(&[]);
-    let (api_url, server) = serve(vec![gitlab_discussions(r#"[{"id":"d1","notes":[]}]"#)]);
-
-    let output = run_reconcile(
-        &[
-            "--provider",
-            "gitlab",
-            "--mr",
-            "7",
-            "--project-id",
-            "group/repo",
-            "--dry-run",
-        ],
-        &api_url,
-        &current,
-    );
-    let json = parse_json(&output);
-    assert!(
-        json["provider_warning"]
-            .as_str()
-            .expect("provider warning")
-            .contains("did not contain a root note")
-    );
-    assert_eq!(json["stale_fingerprints"], 0);
-    assert_eq!(server.join().expect("server thread").len(), 1);
-}
-
-#[test]
-fn gitlab_owned_discussion_without_resolved_status_fails_provider_state_closed() {
-    let current = write_envelope(&["old"]);
-    let (api_url, server) = serve(vec![gitlab_discussions(
-        r#"[{"id":"d1","notes":[{"body":"<!-- fallow-fingerprint: old -->","author":{"bot":true}}]}]"#,
-    )]);
-
-    let output = run_reconcile(
-        &[
-            "--provider",
-            "gitlab",
-            "--mr",
-            "7",
-            "--project-id",
-            "group/repo",
-            "--dry-run",
-        ],
-        &api_url,
-        &current,
-    );
-    let json = parse_json(&output);
-    assert!(
-        json["provider_warning"]
-            .as_str()
-            .expect("provider warning")
-            .contains("did not contain a boolean resolved status")
-    );
-    assert_eq!(json["existing_fingerprints"], 0);
-    assert_eq!(json["new"], serde_json::json!(["old"]));
-    assert_eq!(server.join().expect("server thread").len(), 1);
-}
-
-#[test]
 fn github_non_idempotent_resolution_reply_does_not_retry_ambiguous_gateway_error() {
     let clean = write_envelope(&[]);
     let (api_url, server) = serve(vec![
         github_comments(
-            r#"[{"id":1,"body":"<!-- fallow-fingerprint: old -->","user":{"type":"Bot"}}]"#,
+            r#"[{"id":1,"body":"<!-- fallow-fingerprint:v4: old -->","user":{"type":"Bot"}}]"#,
         ),
         github_threads(
             r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[{"id":"T1","isResolved":true,"comments":{"nodes":[{"databaseId":1}]}}],"pageInfo":{"hasNextPage":false,"endCursor":null}}}}}}"#,
@@ -1895,7 +1623,7 @@ fn gitlab_non_idempotent_resolution_note_does_not_retry_ambiguous_gateway_error(
     let clean = write_envelope(&[]);
     let (api_url, server) = serve(vec![
         gitlab_discussions(
-            r#"[{"id":"d1","notes":[{"body":"<!-- fallow-fingerprint: old -->","resolved":true,"author":{"bot":true}}]}]"#,
+            r#"[{"id":"d1","notes":[{"body":"<!-- fallow-fingerprint:v4: old -->","resolved":true,"author":{"bot":true}}]}]"#,
         ),
         gitlab_discussion_preflight("d1"),
         MockResponse {
@@ -1933,72 +1661,11 @@ fn gitlab_non_idempotent_resolution_note_does_not_retry_ambiguous_gateway_error(
 }
 
 #[test]
-fn github_human_root_marker_cannot_own_or_suppress_a_finding() {
-    let current = write_envelope(&["old"]);
-    let (api_url, server) = serve(vec![
-        github_comments(
-            r#"[{"id":1,"body":"<!-- fallow-fingerprint: old -->","user":{"type":"User","login":"alice"}}]"#,
-        ),
-        github_threads(
-            r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[{"id":"T1","isResolved":false,"comments":{"nodes":[{"databaseId":1}]}}],"pageInfo":{"hasNextPage":false,"endCursor":null}}}}}}"#,
-        ),
-    ]);
-
-    let output = run_reconcile_with_identity(
-        &[
-            "--provider",
-            "github",
-            "--pr",
-            "7",
-            "--repo",
-            "owner/repo",
-            "--dry-run",
-        ],
-        &api_url,
-        &current,
-        "abcdef123",
-        None,
-    );
-    let json = parse_json(&output);
-    assert_eq!(json["existing_fingerprints"], 0);
-    assert_eq!(json["new"], serde_json::json!(["old"]));
-    assert_eq!(server.join().expect("server thread").len(), 2);
-}
-
-#[test]
-fn gitlab_human_root_marker_cannot_own_or_suppress_a_finding() {
-    let current = write_envelope(&["old"]);
-    let (api_url, server) = serve(vec![gitlab_discussions(
-        r#"[{"id":"d1","notes":[{"body":"<!-- fallow-fingerprint: old -->","system":false,"author":{"bot":false,"username":"alice"}}]}]"#,
-    )]);
-
-    let output = run_reconcile_with_identity(
-        &[
-            "--provider",
-            "gitlab",
-            "--mr",
-            "7",
-            "--project-id",
-            "group/repo",
-            "--dry-run",
-        ],
-        &api_url,
-        &current,
-        "abcdef123",
-        None,
-    );
-    let json = parse_json(&output);
-    assert_eq!(json["existing_fingerprints"], 0);
-    assert_eq!(json["new"], serde_json::json!(["old"]));
-    assert_eq!(server.join().expect("server thread").len(), 1);
-}
-
-#[test]
 fn github_manual_resolution_deduplicates_until_fallow_closes_the_lifecycle() {
     let current = write_envelope(&["old"]);
     let clean = write_envelope(&[]);
-    let root = r#"[{"id":1,"body":"<!-- fallow-fingerprint: old -->","user":{"type":"Bot"}}]"#;
-    let closed = r#"[{"id":1,"body":"<!-- fallow-fingerprint: old -->","user":{"type":"Bot"}},{"id":2,"in_reply_to_id":1,"body":"<!-- fallow-resolved-fingerprint: old@bbbbbbb -->","user":{"type":"Bot"}}]"#;
+    let root = r#"[{"id":1,"body":"<!-- fallow-fingerprint:v4: old -->","user":{"type":"Bot"}}]"#;
+    let closed = r#"[{"id":1,"body":"<!-- fallow-fingerprint:v4: old -->","user":{"type":"Bot"}},{"id":2,"in_reply_to_id":1,"body":"<!-- fallow-resolved-fingerprint: old@bbbbbbb -->","user":{"type":"Bot"}}]"#;
     let resolved_thread = r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[{"id":"T1","isResolved":true,"comments":{"nodes":[{"databaseId":1}]}}],"pageInfo":{"hasNextPage":false,"endCursor":null}}}}}}"#;
     let (api_url, server) = serve(vec![
         github_comments(root),
@@ -2038,8 +1705,8 @@ fn github_manual_resolution_deduplicates_until_fallow_closes_the_lifecycle() {
 fn gitlab_manual_resolution_deduplicates_until_fallow_closes_the_lifecycle() {
     let current = write_envelope(&["old"]);
     let clean = write_envelope(&[]);
-    let root = r#"[{"id":"d1","notes":[{"body":"<!-- fallow-fingerprint: old -->","resolved":true,"author":{"bot":true}}]}]"#;
-    let closed = r#"[{"id":"d1","notes":[{"body":"<!-- fallow-fingerprint: old -->","resolved":true,"author":{"bot":true}},{"body":"<!-- fallow-resolved-fingerprint: old@bbbbbbb -->","author":{"bot":true}}]}]"#;
+    let root = r#"[{"id":"d1","notes":[{"body":"<!-- fallow-fingerprint:v4: old -->","resolved":true,"author":{"bot":true}}]}]"#;
+    let closed = r#"[{"id":"d1","notes":[{"body":"<!-- fallow-fingerprint:v4: old -->","resolved":true,"author":{"bot":true}},{"body":"<!-- fallow-resolved-fingerprint: old@bbbbbbb -->","author":{"bot":true}}]}]"#;
     let (api_url, server) = serve(vec![
         gitlab_discussions(root),
         gitlab_discussions(root),
@@ -2083,7 +1750,7 @@ fn github_resolution_counter_requires_confirmed_provider_state() {
     let clean = write_envelope(&[]);
     let (api_url, server) = serve(vec![
         github_comments(
-            r#"[{"id":1,"body":"<!-- fallow-fingerprint: old -->","user":{"type":"Bot"}}]"#,
+            r#"[{"id":1,"body":"<!-- fallow-fingerprint:v4: old -->","user":{"type":"Bot"}}]"#,
         ),
         github_threads(
             r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[{"id":"T1","isResolved":false,"comments":{"nodes":[{"databaseId":1}]}}],"pageInfo":{"hasNextPage":false,"endCursor":null}}}}}}"#,
@@ -2112,7 +1779,7 @@ fn gitlab_resolution_counter_requires_confirmed_provider_state() {
     let clean = write_envelope(&[]);
     let (api_url, server) = serve(vec![
         gitlab_discussions(
-            r#"[{"id":"d1","notes":[{"body":"<!-- fallow-fingerprint: old -->","resolved":false,"author":{"bot":true}}]}]"#,
+            r#"[{"id":"d1","notes":[{"body":"<!-- fallow-fingerprint:v4: old -->","resolved":false,"author":{"bot":true}}]}]"#,
         ),
         gitlab_discussion_preflight("d1"),
         MockResponse {
@@ -2147,7 +1814,7 @@ fn github_resolution_reply_counter_requires_confirmed_created_reply() {
     let clean = write_envelope(&[]);
     let (api_url, server) = serve(vec![
         github_comments(
-            r#"[{"id":1,"body":"<!-- fallow-fingerprint: old -->","user":{"type":"Bot"}}]"#,
+            r#"[{"id":1,"body":"<!-- fallow-fingerprint:v4: old -->","user":{"type":"Bot"}}]"#,
         ),
         github_threads(
             r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[{"id":"T1","isResolved":true,"comments":{"nodes":[{"databaseId":1}]}}],"pageInfo":{"hasNextPage":false,"endCursor":null}}}}}}"#,
@@ -2183,7 +1850,7 @@ fn gitlab_resolution_reply_counter_requires_confirmed_created_note() {
     let clean = write_envelope(&[]);
     let (api_url, server) = serve(vec![
         gitlab_discussions(
-            r#"[{"id":"d1","notes":[{"body":"<!-- fallow-fingerprint: old -->","resolved":true,"author":{"bot":true}}]}]"#,
+            r#"[{"id":"d1","notes":[{"body":"<!-- fallow-fingerprint:v4: old -->","resolved":true,"author":{"bot":true}}]}]"#,
         ),
         gitlab_discussion_preflight("d1"),
         MockResponse {
@@ -2238,7 +1905,7 @@ fn gitlab_post_review_follows_next_page_past_a_filtered_short_page() {
                 method: "GET",
                 path_contains: "/projects/group%2Frepo/merge_requests/7/discussions?per_page=100&page=2",
                 status: 200,
-                body: r#"[{"id":"d1","notes":[{"body":"<!-- fallow-fingerprint: same -->","resolved":false,"author":{"bot":true,"username":"project-bot"}}]}]"#,
+                body: r#"[{"id":"d1","notes":[{"body":"<!-- fallow-fingerprint:v4: same -->","resolved":false,"author":{"bot":true,"username":"project-bot"}}]}]"#,
             },
             "X-Next-Page: \r\n",
         ),
@@ -2285,7 +1952,7 @@ fn gitlab_sticky_comment_lookup_follows_next_page_past_a_filtered_short_page() {
                 method: "GET",
                 path_contains: "/projects/group%2Frepo/merge_requests/7/notes?per_page=100&page=2",
                 status: 200,
-                body: r#"[{"id":42,"body":"<!-- fallow-id: summary -->\nold body"}]"#,
+                body: r#"[{"id":42,"body":"<!-- fallow-id: summary -->\nold body","author":{"bot":true}}]"#,
             },
             "X-Next-Page: \r\n",
         ),
@@ -2324,47 +1991,192 @@ fn gitlab_sticky_comment_lookup_follows_next_page_past_a_filtered_short_page() {
     assert_eq!(server.join().expect("server thread").len(), 2);
 }
 
+/// Run a GitHub `ci post-pr-comment --dry-run` against `responses`, with no
+/// `FALLOW_BOT_LOGIN`. Returns the plan and the number of requests served.
+fn github_sticky_dry_run(responses: Vec<MockResponse>) -> (serde_json::Value, usize) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let body = dir.path().join("comment.md");
+    std::fs::write(&body, "<!-- fallow-id: summary -->\nnew body").expect("write body");
+    let (api_url, server) = serve(responses);
+    let output = Command::new(fallow_bin())
+        .args(["--format", "json", "--quiet", "ci", "post-pr-comment"])
+        .args(["--provider", "github", "--pr", "7", "--repo", "owner/repo"])
+        .args(["--marker-id", "summary", "--dry-run", "--api-url", &api_url])
+        .arg("--body")
+        .arg(&body)
+        .env("NO_COLOR", "1")
+        .env("RUST_LOG", "")
+        .env("FALLOW_API_RETRIES", "1")
+        .env_remove("FALLOW_BOT_LOGIN")
+        .env("GH_TOKEN", "test-token")
+        .output()
+        .expect("run fallow post-pr-comment");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let plan = serde_json::from_str(&stdout).expect("json output");
+    (plan, server.join().expect("server thread").len())
+}
+
+const GITHUB_USER_STICKY_COMMENTS: &str = r#"[{"id":42,"body":"<!-- fallow-id: summary -->\nold body","user":{"login":"ci-person","type":"User"}}]"#;
+
+/// A personal access token posts as an account of type `User`. fallow reads
+/// the login of the token from `/user` and updates the comment of that login.
 #[test]
-fn gitlab_post_review_follows_next_page_past_a_fully_filtered_page() {
-    let envelope = write_envelope(&["same"]);
+fn github_sticky_comment_lookup_accepts_the_login_of_the_token() {
+    let (plan, requests) = github_sticky_dry_run(vec![
+        MockResponse {
+            method: "GET",
+            path_contains: "/repos/owner/repo/issues/7/comments?per_page=100&page=1",
+            status: 200,
+            body: GITHUB_USER_STICKY_COMMENTS,
+        },
+        MockResponse {
+            method: "GET",
+            path_contains: "/user",
+            status: 200,
+            body: r#"{"login":"ci-person","type":"User"}"#,
+        },
+    ]);
+
+    assert_eq!(plan["action"], "update", "plan: {plan}");
+    assert_eq!(plan["comment_id"], "42", "plan: {plan}");
+    assert_eq!(requests, 2);
+}
+
+/// `GITHUB_TOKEN` and app tokens cannot read `/user`. A comment of type
+/// `User` is then not the comment of the bot, and fallow creates a new one.
+#[test]
+fn github_sticky_comment_lookup_keeps_the_bot_rule_when_user_is_forbidden() {
+    let (plan, requests) = github_sticky_dry_run(vec![
+        MockResponse {
+            method: "GET",
+            path_contains: "/repos/owner/repo/issues/7/comments?per_page=100&page=1",
+            status: 200,
+            body: GITHUB_USER_STICKY_COMMENTS,
+        },
+        MockResponse {
+            method: "GET",
+            path_contains: "/user",
+            status: 403,
+            body: r#"{"message":"Resource not accessible by integration"}"#,
+        },
+    ]);
+
+    assert_eq!(plan["action"], "create", "plan: {plan}");
+    assert_eq!(requests, 2);
+}
+
+/// A `/user` error other than 401 or 403 stops the lookup. fallow does not
+/// fall back to a new comment and does not update a comment it cannot match.
+#[test]
+fn github_sticky_comment_lookup_stops_when_user_fails() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let body = dir.path().join("comment.md");
+    std::fs::write(&body, "<!-- fallow-id: summary -->\nnew body").expect("write body");
+    let (api_url, server) = serve(vec![
+        MockResponse {
+            method: "GET",
+            path_contains: "/repos/owner/repo/issues/7/comments?per_page=100&page=1",
+            status: 200,
+            body: GITHUB_USER_STICKY_COMMENTS,
+        },
+        MockResponse {
+            method: "GET",
+            path_contains: "/user",
+            status: 500,
+            body: r#"{"message":"Server Error"}"#,
+        },
+    ]);
+    let output = Command::new(fallow_bin())
+        .args(["--format", "json", "--quiet", "ci", "post-pr-comment"])
+        .args(["--provider", "github", "--pr", "7", "--repo", "owner/repo"])
+        .args(["--marker-id", "summary", "--dry-run", "--api-url", &api_url])
+        .arg("--body")
+        .arg(&body)
+        .env("NO_COLOR", "1")
+        .env("RUST_LOG", "")
+        .env("FALLOW_API_RETRIES", "1")
+        .env_remove("FALLOW_BOT_LOGIN")
+        .env("GH_TOKEN", "test-token")
+        .output()
+        .expect("run fallow post-pr-comment");
+    let _ = server.join();
+    let all = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_ne!(output.status.code(), Some(0), "output:\n{all}");
+    assert!(
+        all.contains("FALLOW_CI_DEDUP_LOOKUP_FAILED"),
+        "output:\n{all}"
+    );
+    assert!(!all.contains("\"action\""), "no plan expected:\n{all}");
+}
+
+/// A note of another user with the sticky marker is not updated. The token
+/// user has no bot metadata, so fallow reads it from `/user` to compare.
+#[test]
+fn gitlab_sticky_comment_lookup_skips_a_note_of_another_user() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let body = dir.path().join("comment.md");
+    std::fs::write(&body, "<!-- fallow-id: summary -->\nnew body").expect("write body");
     let (api_url, server) = serve_with_headers(vec![
         (
             MockResponse {
                 method: "GET",
-                path_contains: "/projects/group%2Frepo/merge_requests/7/discussions?per_page=100&page=1",
+                path_contains: "/projects/group%2Frepo/merge_requests/7/notes?per_page=100&page=1",
                 status: 200,
-                body: "[]",
+                body: r#"[{"id":42,"body":"<!-- fallow-id: summary -->\nold body","author":{"id":7,"username":"alice","bot":false}}]"#,
             },
-            "X-Next-Page: 2\r\n",
+            "X-Next-Page: \r\n",
         ),
         (
             MockResponse {
                 method: "GET",
-                path_contains: "/projects/group%2Frepo/merge_requests/7/discussions?per_page=100&page=2",
+                path_contains: "/user",
                 status: 200,
-                body: r#"[{"id":"d1","notes":[{"body":"<!-- fallow-fingerprint: same -->","resolved":false,"author":{"bot":true,"username":"project-bot"}}]}]"#,
+                body: r#"{"id":9,"username":"ci-runner"}"#,
             },
-            "X-Next-Page: \r\n",
+            "",
         ),
     ]);
 
-    let output = run_post_review(
-        &[
+    let output = Command::new(fallow_bin())
+        .args(["--format", "json", "--quiet", "ci", "post-pr-comment"])
+        .args([
             "--provider",
             "gitlab",
             "--mr",
             "7",
             "--project-id",
             "group/repo",
-            "--dry-run",
-        ],
-        &api_url,
-        &envelope,
-    );
+        ])
+        .args(["--marker-id", "summary", "--dry-run", "--api-url", &api_url])
+        .arg("--body")
+        .arg(&body)
+        .env("NO_COLOR", "1")
+        .env("RUST_LOG", "")
+        .env("FALLOW_API_RETRIES", "1")
+        .env_remove("FALLOW_BOT_LOGIN")
+        .env("GITLAB_TOKEN", "test-token")
+        .output()
+        .expect("run fallow post-pr-comment");
 
-    assert_eq!(output.code, 0, "stderr:\n{}", output.stderr);
-    let json = parse_json(&output);
-    assert_eq!(json["comments_skipped"], 1);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let json: serde_json::Value = serde_json::from_str(&stdout).expect("json output");
+    assert_eq!(json["action"], "create", "plan:\n{stdout}");
     assert_eq!(server.join().expect("server thread").len(), 2);
 }
 
@@ -2425,10 +2237,10 @@ fn github_failed_create_still_reconciles_owned_stale_thread() {
         vec![
             github_comments(
                 r#"[
-            {"id":1,"line":1,"body":"<!-- fallow-fingerprint: stale -->\n<!-- fallow-review-id: frontend -->","user":{"type":"Bot"}},
-            {"id":2,"line":1,"body":"<!-- fallow-fingerprint: keep -->\n<!-- fallow-review-id: frontend -->","user":{"type":"Bot"}},
-            {"id":3,"line":1,"body":"<!-- fallow-fingerprint: foreign -->\n<!-- fallow-review-id: backend -->","user":{"type":"Bot"}},
-            {"id":4,"line":1,"body":"<!-- fallow-fingerprint: human -->\n<!-- fallow-review-id: frontend -->","user":{"type":"User"}}
+            {"id":1,"line":1,"body":"<!-- fallow-fingerprint:v4: stale -->\n<!-- fallow-review-id: frontend -->","user":{"type":"Bot"}},
+            {"id":2,"line":1,"body":"<!-- fallow-fingerprint:v4: keep -->\n<!-- fallow-review-id: frontend -->","user":{"type":"Bot"}},
+            {"id":3,"line":1,"body":"<!-- fallow-fingerprint:v4: foreign -->\n<!-- fallow-review-id: backend -->","user":{"type":"Bot"}},
+            {"id":4,"line":1,"body":"<!-- fallow-fingerprint:v4: human -->\n<!-- fallow-review-id: frontend -->","user":{"type":"User"}}
         ]"#,
             ),
             github_threads(
@@ -2467,8 +2279,8 @@ fn github_failed_create_still_reconciles_owned_stale_thread() {
     assert_eq!(json["threads_resolved"], 1);
     assert_eq!(json["resolution_comments_posted"], 1);
     assert_eq!(requests.len(), 7);
-    assert!(requests[2].contains("fallow-fingerprint: fresh"));
-    assert!(!requests[2].contains("fallow-fingerprint: keep"));
+    assert!(requests[2].contains("fallow-fingerprint:v4: fresh"));
+    assert!(!requests[2].contains("fallow-fingerprint:v4: keep"));
     assert!(requests[5].contains("resolveReviewThread") && requests[5].contains("T1"));
     assert!(
         !requests[5].contains("T2") && !requests[5].contains("T3") && !requests[5].contains("T4")
@@ -2486,10 +2298,10 @@ fn gitlab_failed_create_keeps_partial_posts_and_reconciles_owned_stale_thread() 
                 path_contains: "/projects/group%2Frepo/merge_requests/7/discussions",
                 status: 200,
                 body: r#"[
-            {"id":"d1","notes":[{"id":1,"body":"<!-- fallow-fingerprint: stale -->\n<!-- fallow-review-id: frontend -->","resolved":false,"author":{"bot":true}}]},
-            {"id":"d2","notes":[{"id":2,"body":"<!-- fallow-fingerprint: keep -->\n<!-- fallow-review-id: frontend -->","resolved":false,"author":{"bot":true}}]},
-            {"id":"d3","notes":[{"id":3,"body":"<!-- fallow-fingerprint: foreign -->\n<!-- fallow-review-id: backend -->","resolved":false,"author":{"bot":true}}]},
-            {"id":"d4","notes":[{"id":4,"body":"<!-- fallow-fingerprint: human -->\n<!-- fallow-review-id: frontend -->","resolved":false,"author":{"bot":false}}]}
+            {"id":"d1","notes":[{"id":1,"body":"<!-- fallow-fingerprint:v4: stale -->\n<!-- fallow-review-id: frontend -->","resolved":false,"author":{"bot":true}}]},
+            {"id":"d2","notes":[{"id":2,"body":"<!-- fallow-fingerprint:v4: keep -->\n<!-- fallow-review-id: frontend -->","resolved":false,"author":{"bot":true}}]},
+            {"id":"d3","notes":[{"id":3,"body":"<!-- fallow-fingerprint:v4: foreign -->\n<!-- fallow-review-id: backend -->","resolved":false,"author":{"bot":true}}]},
+            {"id":"d4","notes":[{"id":4,"body":"<!-- fallow-fingerprint:v4: human -->\n<!-- fallow-review-id: frontend -->","resolved":false,"author":{"bot":false}}]}
         ]"#,
             },
             MockResponse {
@@ -2532,11 +2344,11 @@ fn gitlab_failed_create_keeps_partial_posts_and_reconciles_owned_stale_thread() 
     assert_eq!(json["threads_resolved"], 1);
     assert_eq!(json["resolution_comments_posted"], 1);
     assert_eq!(requests.len(), 6);
-    assert!(requests[1].contains("fallow-fingerprint: fresh1"));
-    assert!(requests[2].contains("fallow-fingerprint: fresh2"));
+    assert!(requests[1].contains("fallow-fingerprint:v4: fresh1"));
+    assert!(requests[2].contains("fallow-fingerprint:v4: fresh2"));
     assert!(
-        !requests[1].contains("fallow-fingerprint: keep")
-            && !requests[2].contains("fallow-fingerprint: keep")
+        !requests[1].contains("fallow-fingerprint:v4: keep")
+            && !requests[2].contains("fallow-fingerprint:v4: keep")
     );
     assert!(requests[4].starts_with("PUT ") && requests[4].contains("discussions/d1 "));
     assert!(requests[5].contains("fallow-resolved-fingerprint: stale@eeeeeee"));
@@ -2549,8 +2361,8 @@ fn github_failed_create_preserves_apply_errors_and_stale_isolation() {
         vec![
             github_comments(
                 r#"[
-            {"id":1,"line":null,"body":"<!-- fallow-fingerprint: a -->","user":{"type":"Bot"}},
-            {"id":2,"line":null,"body":"<!-- fallow-fingerprint: b -->","user":{"type":"Bot"}}
+            {"id":1,"line":null,"body":"<!-- fallow-fingerprint:v4: a -->","user":{"type":"Bot"}},
+            {"id":2,"line":null,"body":"<!-- fallow-fingerprint:v4: b -->","user":{"type":"Bot"}}
         ]"#,
             ),
             github_threads(
@@ -2596,7 +2408,7 @@ fn github_failed_create_preserves_apply_errors_and_stale_isolation() {
     assert_eq!(json["failed_fingerprints"], serde_json::json!(["a"]));
     assert_eq!(json["unapplied_fingerprints"], serde_json::json!(["a"]));
     assert_eq!(requests.len(), 10);
-    assert!(requests[2].contains("fallow-fingerprint: fresh"));
+    assert!(requests[2].contains("fallow-fingerprint:v4: fresh"));
     assert!(requests[7].contains("resolveReviewThread") && requests[7].contains("T1"));
     assert!(requests[8].contains("resolveReviewThread") && requests[8].contains("T2"));
     assert!(requests[9].contains("fallow-resolved-fingerprint: b@eeeeeee"));

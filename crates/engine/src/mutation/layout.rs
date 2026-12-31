@@ -5,6 +5,7 @@
 //! blocks. The extract crate finds the blocks, so the plan and inspect use
 //! the same blocks as the analysis.
 
+use fallow_extract::sfc::SfcScriptFlags;
 use std::borrow::Cow;
 
 use fallow_extract::sfc::SfcScript;
@@ -156,7 +157,11 @@ fn script_blocks(component: Component, source: &str) -> Vec<ScriptBlock> {
             .iter()
             .filter(|script| script.src.is_none())
             .filter_map(|script| {
-                let role = match (component, script.is_setup, script.is_context_module) {
+                let role = match (
+                    component,
+                    script.flags.contains(SfcScriptFlags::IS_SETUP),
+                    script.flags.contains(SfcScriptFlags::IS_CONTEXT_MODULE),
+                ) {
                     (Component::Vue, true, _) => ScriptRole::VueSetup,
                     (Component::Vue, false, _) => ScriptRole::VueScript,
                     (_, _, true) => ScriptRole::SvelteModule,
@@ -175,7 +180,10 @@ fn script_blocks(component: Component, source: &str) -> Vec<ScriptBlock> {
 fn block(script: &SfcScript, role: ScriptRole) -> Option<ScriptBlock> {
     let start = u32::try_from(script.byte_offset).ok()?;
     let end = u32::try_from(script.byte_offset + script.body.len()).ok()?;
-    let kind = match (script.is_typescript, script.is_jsx) {
+    let kind = match (
+        script.flags.contains(SfcScriptFlags::IS_TYPESCRIPT),
+        script.flags.contains(SfcScriptFlags::IS_JSX),
+    ) {
         (true, true) => SourceKind::Tsx,
         (true, false) => SourceKind::Ts,
         (false, true) => SourceKind::Jsx,
@@ -194,6 +202,20 @@ fn block(script: &SfcScript, role: ScriptRole) -> Option<ScriptBlock> {
 #[must_use]
 pub fn is_component_file(path: &str) -> bool {
     matches!(Layout::from_path(path), Some(Layout::Component(_)))
+}
+
+/// The export whose declaration holds `span` in a plain JavaScript or
+/// TypeScript source (see [`fallow_mutation::export_containing`]). The parse
+/// runs inside `parse_bounded`, so a deep source gives `None`.
+pub fn export_containing(
+    source: &str,
+    kind: fallow_mutation::SourceKind,
+    span: (u32, u32),
+) -> Option<String> {
+    fallow_extract::parse_bounded(source, || {
+        fallow_mutation::export_containing(source, kind, span)
+    })
+    .flatten()
 }
 
 /// Instruments a source file of any layout that `fallow mutation` supports:

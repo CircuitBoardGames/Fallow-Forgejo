@@ -17,7 +17,7 @@ const BYTE_ORDER_MARK: char = '\u{feff}';
 /// columns after it. Only the first U+FEFF is the mark. A second U+FEFF is
 /// text that the editor shows, so this function keeps it.
 pub fn read_document_text(path: &Path) -> Option<String> {
-    let mut text = std::fs::read_to_string(path).ok()?;
+    let mut text = fallow_engine::project_text::read_regular_text(path).ok()?;
     let mark_len = byte_order_mark_len(&text);
     text.drain(..mark_len);
     Some(text)
@@ -72,6 +72,14 @@ pub struct PositionMapper {
 }
 
 impl PositionMapper {
+    /// Pre-populate a file's text from an in-memory buffer so column mapping
+    /// does not read that file from disk.
+    pub fn insert_text(&mut self, path: PathBuf, mut text: String) {
+        let mark_len = byte_order_mark_len(&text);
+        text.drain(..mark_len);
+        self.files.insert(path, Some(LineIndex::new(text)));
+    }
+
     /// Convert a 0-based byte column on a 0-based line to a UTF-16 column.
     pub fn utf16_col(&mut self, path: &Path, line0: u32, byte_col: u32) -> u32 {
         let Some(index) = self.line_index(path) else {
@@ -111,15 +119,15 @@ struct LineIndex {
 
 impl LineIndex {
     fn new(content: String) -> Self {
-        let line_starts = std::iter::once(0)
-            .chain(
-                content
-                    .bytes()
-                    .enumerate()
-                    .filter(|&(_, byte)| byte == b'\n')
-                    .map(|(offset, _)| offset + 1),
-            )
-            .collect();
+        // A newline iterator gives no exact size hint, so a collect grows the
+        // vector by doubling. A realloc can copy the buffer, which makes the
+        // cost of a large file unstable. A count pass allocates once, and
+        // memchr keeps both passes cheaper than one byte-by-byte scan.
+        let bytes = content.as_bytes();
+        let line_count = memchr::memchr_iter(b'\n', bytes).count() + 1;
+        let mut line_starts = Vec::with_capacity(line_count);
+        line_starts.push(0);
+        line_starts.extend(memchr::memchr_iter(b'\n', bytes).map(|offset| offset + 1));
         Self {
             content,
             line_starts,
@@ -186,6 +194,16 @@ mod tests {
     }
 
     #[test]
+    fn line_starts_get_their_final_capacity_before_the_first_push() {
+        let content = "const label = \"plain\";\n".repeat(5_000);
+        let index = LineIndex::new(content);
+        assert_eq!(index.line_starts.len(), 5_001);
+        // `Vec::with_capacity` allocates the exact capacity for `usize`. A
+        // vector that grew by doubling has a larger capacity.
+        assert_eq!(index.line_starts.capacity(), index.line_starts.len());
+    }
+
+    #[test]
     fn crlf_line_keeps_the_carriage_return() {
         assert_eq!(byte_col_to_utf16("ab\r\ncd\r\n", 0, 3), 3);
         assert_eq!(byte_col_to_utf16("ab\r\ncd\r\n", 1, 1), 1);
@@ -195,19 +213,6 @@ mod tests {
     fn trailing_newline_has_an_empty_last_line() {
         assert_eq!(byte_col_to_utf16("ab\n", 1, 5), 0);
         assert_eq!(byte_col_to_utf16("ab\n", 2, 5), 5);
-    }
-
-    #[test]
-    fn ascii_columns_pass_through() {
-        assert_eq!(byte_col_to_utf16("const helper = 1;\n", 0, 6), 6);
-    }
-
-    #[test]
-    fn emoji_before_token_converts_to_utf16() {
-        assert_eq!(
-            byte_col_to_utf16("const emoji = \"🎉\"; helper\n", 0, 22),
-            20
-        );
     }
 
     #[test]

@@ -11,6 +11,7 @@ fn make_config(
     ignore_exports: Vec<IgnoreExportRule>,
 ) -> fallow_config::ResolvedConfig {
     FallowConfig {
+        shared_state_allowlist: Vec::new(),
         type_aware: fallow_config::TypeAwareConfig::default(),
         schema: None,
         minimum_version: None,
@@ -18,6 +19,7 @@ fn make_config(
         entry: vec![],
         support_entry: vec![],
         ignore_patterns: vec![],
+        ignore_workspaces: vec![],
         ignore_findings: vec![],
         framework: vec![],
         workspaces: None,
@@ -29,12 +31,15 @@ fn make_config(
         ignore_catalog_references: vec![],
         ignore_dependency_overrides: vec![],
         ignore_exports_used_in_file: IgnoreExportsUsedInFileConfig::default(),
+        keep_export_tags: fallow_config::KeepExportTags::default(),
         used_class_members: vec![],
         ignore_decorators: vec![],
         unused_component_props: fallow_config::UnusedComponentPropsConfig::default(),
         circular_dependencies: fallow_config::CircularDependenciesConfig::default(),
         effect: fallow_config::EffectConfig::default(),
-        duplicates: fallow_config::DuplicatesConfig::default(),
+        test_only_exports: fallow_config::TestOnlyExportsConfig::default(),
+        low_signal_tests: fallow_config::LowSignalTestsConfig::default(),
+        duplication: fallow_config::DuplicationConfig::default(),
         similar_code: fallow_config::SimilarCodeConfig::default(),
         mutation: fallow_config::MutationConfig::default(),
         health: fallow_config::HealthConfig::default(),
@@ -43,11 +48,13 @@ fn make_config(
         production: false.into(),
         plugins: vec![],
         rule_packs: vec![],
+        banned_dependencies: fallow_config::BannedDependenciesConfig::default(),
         dynamically_loaded: vec![],
+        contract_consumers: vec![],
         markup_extensions: vec![],
         overrides: vec![],
-        regression: None,
         audit: fallow_config::AuditConfig::default(),
+        baselines: fallow_config::BaselinesConfig::default(),
         codeowners: None,
         public_packages: vec![],
         flags: fallow_config::FlagsConfig::default(),
@@ -58,8 +65,13 @@ fn make_config(
         include_entry_exports: false,
         show_cascade: false,
         auto_imports: false,
+        credit_merged_namespaces: false,
         fail_on_parse_error: false,
         cache: fallow_config::CacheConfig::default(),
+        paths: fallow_config::ConfigPaths::default(),
+        outside_keys: fallow_config::OutsideKeys::default(),
+        production_sources: fallow_config::ProductionSources::default(),
+        code: None,
     }
     .resolve(root, OutputFormat::Human, 4, true, true, None)
 }
@@ -68,7 +80,7 @@ fn make_config(
 fn duplicate_exports_flagged_without_ignore_exports() {
     let root = fixture_path("issue-317-namespace-barrel-ignore-exports");
     let config = make_config(root, vec![]);
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    let results = crate::run(&config).expect("analysis should succeed");
 
     let dupe_names: Vec<&str> = results
         .duplicate_exports
@@ -99,7 +111,7 @@ fn ignore_exports_wildcard_clears_duplicate_exports() {
             exports: vec!["*".to_owned()],
         }],
     );
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    let results = crate::run(&config).expect("analysis should succeed");
 
     assert!(
         results.duplicate_exports.is_empty(),
@@ -122,7 +134,7 @@ fn ignore_exports_named_clears_only_listed_names() {
             exports: vec!["Root".to_owned()],
         }],
     );
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    let results = crate::run(&config).expect("analysis should succeed");
 
     let dupe_names: Vec<&str> = results
         .duplicate_exports

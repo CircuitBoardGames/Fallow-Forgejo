@@ -11,16 +11,23 @@
 //! the `audit` hot path on non-React repos.
 
 use oxc_ast::ast::*;
+use oxc_span::Span;
 use rustc_hash::FxHashSet;
 
 use fallow_types::extract::{
-    ComponentFunction, ComponentFunctionKind, ComponentProp, ForwardAttr, HookUse, HookUseKind,
-    RenderEdge,
+    ComponentFunction, ComponentFunctionKind, ComponentProp, ComponentPropSource, ForwardAttr,
+    HookUse, HookUseKind, RenderEdge,
 };
 
-use super::{ModuleInfoExtractor, PendingComponentArrow, PendingTypedReactProps};
+use super::react_declared_props::{
+    PendingTypedReactProps, PropsBinding, PropsTypeSource, WrapperPropsType,
+};
+use super::{ModuleInfoExtractor, PendingComponentArrow};
 use crate::function_body::BodyRef;
 use crate::js_text::JsText;
+
+/// The callee name of the React `memo` wrapper.
+const MEMO_WRAPPER: &str = "memo";
 
 impl ModuleInfoExtractor {
     /// Pre-scan a variable declaration for named arrow / function-expression
@@ -33,7 +40,10 @@ impl ModuleInfoExtractor {
     /// - `const Foo = forwardRef((props, ref) => <.../>)` (ForwardRefWrapper)
     /// - `const Foo = memo((props) => <.../>)` (MemoWrapper)
     pub(crate) fn react_prescan_variable_declaration(&mut self, decl: &VariableDeclaration<'_>) {
-        if !self.jsx_capable {
+        if !self
+            .flags
+            .contains(crate::visitor::VisitorFlags::JSX_CAPABLE)
+        {
             return;
         }
         for declarator in &decl.declarations {
@@ -48,17 +58,47 @@ impl ModuleInfoExtractor {
                 continue;
             };
             let is_exported = self.is_exported_binding(name);
-            if let Some((func_span, kind, props_type_name)) = classify_component_init(init) {
+            if let Some((func_span, kind, wrapper_props_type)) = classify_component_init(init) {
                 self.pending_component_arrows.insert(
                     func_span,
                     PendingComponentArrow {
                         name: name.to_string(),
                         kind,
                         is_exported,
-                        props_type_name,
+                        wrapper_props_type,
                     },
                 );
+            } else if matches!(init.get_inner_expression(), Expression::CallExpression(_))
+                && let Expression::Identifier(target) = unwrap_component(init).component
+                && target.name.as_str() != name
+            {
+                self.component_wrappers
+                    .push((name.to_string(), target.name.to_string()));
             }
+        }
+    }
+
+    /// Record `export default memo(Inner)` / `export default forwardRef(Inner)`
+    /// so entry-point exposure of `default` protects `Inner` without silencing
+    /// unrelated local components in the same file.
+    pub(crate) fn react_record_default_export_wrapper(
+        &mut self,
+        decl: &ExportDefaultDeclaration<'_>,
+    ) {
+        if !self
+            .flags
+            .contains(crate::visitor::VisitorFlags::JSX_CAPABLE)
+        {
+            return;
+        }
+        let Some(expr) = decl.declaration.as_expression() else {
+            return;
+        };
+        if matches!(expr.get_inner_expression(), Expression::CallExpression(_))
+            && let Expression::Identifier(target) = unwrap_component(expr).component
+        {
+            self.component_wrappers
+                .push(("default".to_string(), target.name.to_string()));
         }
     }
 
@@ -66,7 +106,10 @@ impl ModuleInfoExtractor {
     /// component. Returns `true` if a component scope was pushed (the caller must
     /// call [`Self::react_exit_component`] with the same bool after the walk).
     pub(crate) fn react_enter_function(&mut self, func: &Function<'_>) -> bool {
-        if !self.jsx_capable {
+        if !self
+            .flags
+            .contains(crate::visitor::VisitorFlags::JSX_CAPABLE)
+        {
             return false;
         }
         // A named arrow / function-expression binding (`const Foo = forwardRef(...)`)
@@ -75,18 +118,19 @@ impl ModuleInfoExtractor {
         // function id.
         if let Some(pending) = self.pending_component_arrows.remove(&func.span) {
             let component = pending.name.clone();
-            let wrapper_props_type = pending.props_type_name.clone();
+            let wrapper_props_type = pending.wrapper_props_type;
             self.begin_component(
                 pending.name,
                 func.span.start,
                 pending.kind,
                 pending.is_exported,
             );
-            self.harvest_function_props(
+            self.harvest_props_from_params(
                 &component,
+                func.span,
                 &func.params,
                 func.body.as_deref().map(BodyRef::Block),
-                wrapper_props_type.as_deref(),
+                wrapper_props_type,
             );
             return true;
         }
@@ -104,8 +148,9 @@ impl ModuleInfoExtractor {
             ComponentFunctionKind::FnDecl,
             is_exported,
         );
-        self.harvest_function_props(
+        self.harvest_props_from_params(
             name,
+            func.span,
             &func.params,
             func.body.as_deref().map(BodyRef::Block),
             None,
@@ -118,25 +163,29 @@ impl ModuleInfoExtractor {
     /// (an anonymous inline arrow is never a component definition we name).
     /// Returns `true` if a component scope was pushed.
     pub(crate) fn react_enter_arrow(&mut self, expr: &ArrowFunctionExpression<'_>) -> bool {
-        if !self.jsx_capable {
+        if !self
+            .flags
+            .contains(crate::visitor::VisitorFlags::JSX_CAPABLE)
+        {
             return false;
         }
         let Some(pending) = self.pending_component_arrows.remove(&expr.span) else {
             return false;
         };
         let component = pending.name.clone();
-        let wrapper_props_type = pending.props_type_name.clone();
+        let wrapper_props_type = pending.wrapper_props_type;
         self.begin_component(
             pending.name,
             expr.span.start,
             pending.kind,
             pending.is_exported,
         );
-        self.harvest_arrow_props(
+        self.harvest_props_from_params(
             &component,
+            expr.span,
             &expr.params,
-            BodyRef::arrow(&expr.body),
-            wrapper_props_type.as_deref(),
+            Some(BodyRef::arrow(&expr.body)),
+            wrapper_props_type,
         );
         true
     }
@@ -154,7 +203,10 @@ impl ModuleInfoExtractor {
     /// a spread is present. Lowercase host tags are skipped for render purposes.
     /// No-op unless `jsx_capable`.
     pub(crate) fn react_record_jsx_element(&mut self, element: &JSXElement<'_>) {
-        if !self.jsx_capable {
+        if !self
+            .flags
+            .contains(crate::visitor::VisitorFlags::JSX_CAPABLE)
+        {
             return;
         }
         let opening = &element.opening_element;
@@ -213,7 +265,11 @@ impl ModuleInfoExtractor {
     /// a component-shaped scope only when it renders JSX) is not recorded as a
     /// component hook. No-op unless `jsx_capable`.
     pub(crate) fn react_record_hook_call(&mut self, call: &CallExpression<'_>) {
-        if !self.jsx_capable || self.component_stack.is_empty() {
+        if !self
+            .flags
+            .contains(crate::visitor::VisitorFlags::JSX_CAPABLE)
+            || self.component_stack.is_empty()
+        {
             return;
         }
         // `cloneElement` / `React.cloneElement` injects props by reflection, so
@@ -272,42 +328,6 @@ impl ModuleInfoExtractor {
         self.component_stack.push(name);
     }
 
-    /// Harvest props from a `function` component's parameter list, computing
-    /// each prop's used-in-body flag against `body`.
-    fn harvest_function_props(
-        &mut self,
-        component: &str,
-        params: &FormalParameters<'_>,
-        body: Option<BodyRef<'_, '_>>,
-        wrapper_props_type: Option<&str>,
-    ) {
-        self.harvest_props_from_params(
-            component,
-            params.items.first(),
-            params.rest.is_some(),
-            body,
-            wrapper_props_type,
-        );
-    }
-
-    /// Harvest props from an arrow component's parameter list, computing each
-    /// prop's used-in-body flag against `body`.
-    fn harvest_arrow_props(
-        &mut self,
-        component: &str,
-        params: &FormalParameters<'_>,
-        body: BodyRef<'_, '_>,
-        wrapper_props_type: Option<&str>,
-    ) {
-        self.harvest_props_from_params(
-            component,
-            params.items.first(),
-            params.rest.is_some(),
-            Some(body),
-            wrapper_props_type,
-        );
-    }
-
     /// Harvest props from the first (props) parameter. v1 covers two shapes: the
     /// inline-destructured literal form (`{ a, b }`), and a bare-identifier param
     /// carrying a SAME-FILE object-type annotation (`(props: Props) => props.x`,
@@ -323,15 +343,16 @@ impl ModuleInfoExtractor {
     fn harvest_props_from_params(
         &mut self,
         component: &str,
-        first: Option<&FormalParameter<'_>>,
-        has_rest_param: bool,
+        function_span: Span,
+        params: &FormalParameters<'_>,
         body: Option<BodyRef<'_, '_>>,
-        wrapper_props_type: Option<&str>,
+        wrapper_props_type: Option<WrapperPropsType>,
     ) {
+        let first = params.items.first();
         let pattern = first.map(|p| &p.pattern);
         self.mark_current_component_passthrough(pattern, body);
 
-        if has_rest_param {
+        if params.rest.is_some() {
             self.mark_current_component_unharvestable();
             return;
         }
@@ -340,23 +361,22 @@ impl ModuleInfoExtractor {
             return;
         };
         let pattern = &param.pattern;
-        // Bare-identifier typed param (`(props: Props) =>`, or a generic
+        let scope = ComponentScope { params, body };
+        let names_props_type = self.capture_typed_react_props(
+            component,
+            param,
+            function_span,
+            scope,
+            wrapper_props_type,
+        );
+        // Bare-identifier param (`(props: Props) =>`, or a generic
         // `forwardRef<Ref, Props>((props, ref) => ...)` whose props type is on the
-        // wrapper): try the typed-interface path before falling back to abstain. A
-        // bare identifier WITHOUT a resolvable same-file object type (own
-        // annotation or wrapper-supplied) still abstains (handled in the attempt's
-        // `else`).
-        if let BindingPattern::BindingIdentifier(id) = pattern {
-            if self.try_capture_typed_react_props(
-                component,
-                id.name.as_str(),
-                param,
-                body,
-                wrapper_props_type,
-            ) {
-                return;
+        // wrapper): the props are resolved in finalize when the type is a bare
+        // name. Any other type abstains here.
+        if matches!(pattern, BindingPattern::BindingIdentifier(_)) {
+            if !names_props_type {
+                self.mark_current_component_unharvestable();
             }
-            self.mark_current_component_unharvestable();
             return;
         }
         let Some(harvested) = harvest_destructured_props(pattern) else {
@@ -368,8 +388,8 @@ impl ModuleInfoExtractor {
         }
 
         // Used-in-body: a destructured local with at least one resolved
-        // reference inside the component body (mirrors the Vue script-usage
-        // check). `used_outside_forward` additionally tracks whether the local is
+        // reference in the component body or a parameter default (mirrors the Vue
+        // script-usage check). `used_outside_forward` also tracks whether the local is
         // referenced OUTSIDE a child-JSX attribute value expression (a
         // substantive consumption vs a pure forward), the prop-drilling signal.
         // Both are computed in one body pass for all locals.
@@ -377,7 +397,7 @@ impl ModuleInfoExtractor {
             .iter()
             .map(|prop| prop.local.as_str())
             .collect::<Vec<_>>();
-        let usage = resolve_body_local_usage(body, &local_refs);
+        let usage = resolve_body_local_usage(scope, &local_refs);
         self.push_harvested_react_props(component, harvested, &usage);
     }
 
@@ -387,56 +407,58 @@ impl ModuleInfoExtractor {
         }
     }
 
-    /// Try to capture a bare-identifier typed props param (`(props: Props) =>`)
-    /// for the typed-interface harvest. The props type name comes from the
-    /// param's own annotation when present, otherwise from `wrapper_props_type`
-    /// (the second generic arg of a `forwardRef<Ref, Props>(...)` wrapper, whose
-    /// inner `props` param carries no annotation). Returns `true` when a bare
-    /// single-name type is resolved (the only shape resolvable to a same-file
-    /// `interface`/`type` object literal); the actual prop-name set is resolved in
-    /// finalize because the backing type may be declared after the component (type
-    /// hoisting). Returns `false` when there is no type at all, or the own
-    /// annotation is an unresolvable shape (`React.PropsWithChildren<...>`,
-    /// intersection, generic-with-args, qualified `NS.Props`, union), so the
-    /// caller abstains. The own annotation always wins: a `forwardRef<Ref, A>`
-    /// whose inner param is annotated `(props: B)` uses `B`.
+    /// Capture a component whose props parameter has a same-file object type for
+    /// the resolution after the walk, because the type can follow the component.
+    /// The type comes from the annotation of the parameter, or else from the
+    /// second type argument of `forwardRef<Ref, Props>(...)`. An annotation of
+    /// another shape (`React.PropsWithChildren<...>`, a union, a type with
+    /// arguments, `NS.Props`) is not replaced by the type of the wrapper.
     ///
-    /// The `props.<name>` member-access usage is computed HERE, against the body
-    /// in hand, and recorded on the pending entry. Whole-object use of the props
-    /// binding (passed to a call/hook, spread, returned, assigned) is detected in
-    /// the same pass and forces abstain at finalize (the prop set is then opaque).
-    fn try_capture_typed_react_props(
+    /// Returns whether the type is a bare name. Reads of the props are computed
+    /// here, while the body is in hand. A destructure with a rest element or a
+    /// computed key can read any prop and is not captured.
+    fn capture_typed_react_props(
         &mut self,
         component: &str,
-        props_local: &str,
         param: &FormalParameter<'_>,
-        body: Option<BodyRef<'_, '_>>,
-        wrapper_props_type: Option<&str>,
+        component_span: Span,
+        scope: ComponentScope<'_, '_>,
+        wrapper_props_type: Option<WrapperPropsType>,
     ) -> bool {
-        // The inner param's own annotation wins; only when it is absent do we fall
-        // back to the wrapper's generic second type argument.
-        let type_name = match param.type_annotation.as_deref() {
-            Some(annotation) => match bare_props_type_name(&annotation.type_annotation) {
-                Some(name) => name,
-                // An own annotation of an unresolvable shape abstains outright; we
-                // do NOT silently substitute the wrapper type, since the author
-                // annotated the param deliberately.
-                None => return false,
-            },
-            None => match wrapper_props_type {
-                Some(name) => name.to_string(),
-                None => return false,
-            },
+        let wrapper_reference = wrapper_props_type
+            .as_ref()
+            .and_then(|(_, reference)| *reference);
+        let props_type = match param.type_annotation.as_deref() {
+            Some(annotation) => PropsTypeSource::from_type(&annotation.type_annotation),
+            None => wrapper_props_type,
         };
-        let usage = resolve_typed_props_body_usage(body, props_local);
+        let Some((type_source, reference)) = props_type else {
+            return false;
+        };
+        let is_named = matches!(type_source, PropsTypeSource::Named(_));
+        let binding = match &param.pattern {
+            BindingPattern::BindingIdentifier(id) => {
+                let usage = resolve_typed_props_body_usage(scope, id.name.as_str());
+                PropsBinding::Whole {
+                    local: id.name.to_string(),
+                    member_uses: usage.member_uses,
+                    has_whole_object_use: usage.has_whole_object_use,
+                }
+            }
+            BindingPattern::ObjectPattern(pattern) => match static_pattern_keys(pattern) {
+                Some(taken) => PropsBinding::Destructured { taken },
+                None => return is_named,
+            },
+            _ => return is_named,
+        };
         self.pending_typed_react_props.push(PendingTypedReactProps {
             component: component.to_string(),
-            props_local: props_local.to_string(),
-            type_name,
-            member_uses: usage.member_uses,
-            has_whole_object_use: usage.has_whole_object_use,
+            component_span,
+            binding,
+            type_source,
+            type_references: reference.into_iter().chain(wrapper_reference).collect(),
         });
-        true
+        is_named
     }
 
     /// Mark the current component as a pure props passthrough when the props
@@ -475,6 +497,7 @@ impl ModuleInfoExtractor {
                 used_in_template: false,
                 component: component.to_string(),
                 used_outside_forward,
+                source: ComponentPropSource::Binding,
             });
         }
     }
@@ -493,27 +516,40 @@ impl ModuleInfoExtractor {
         }
         let pending = std::mem::take(&mut self.pending_typed_react_props);
         for entry in pending {
-            let resolvable = !entry.has_whole_object_use
-                && self.react_object_type_props.contains_key(&entry.type_name);
-            if !resolvable {
+            let (
+                PropsBinding::Whole {
+                    local,
+                    member_uses,
+                    has_whole_object_use,
+                },
+                PropsTypeSource::Named(type_name),
+            ) = (entry.binding, entry.type_source)
+            else {
+                continue;
+            };
+            // A method signature is not a harvested prop here.
+            let members: Vec<(String, u32)> = self
+                .react_object_type_props
+                .get(&type_name)
+                .filter(|_| !has_whole_object_use)
+                .into_iter()
+                .flatten()
+                .filter(|member| !member.is_method)
+                .map(|member| (member.name.clone(), member.span_start))
+                .collect();
+            if members.is_empty() {
                 // Imported / unresolvable-shape type, or a whole-object props use:
                 // the prop set is opaque, abstain on the whole component.
                 self.mark_named_component_unharvestable(&entry.component);
                 continue;
             }
-            // Clone the member list out of the map to avoid borrowing `self` while
-            // pushing onto `self.react_props`.
-            let members = self.react_object_type_props[&entry.type_name].clone();
             for (name, span_start) in members {
-                let used_in_script = entry.member_uses.contains(&name);
+                let used_in_script = member_uses.contains(&name);
                 self.react_props.push(ComponentProp {
                     name,
-                    // The harvested prop is read through `props.<name>`, not a
-                    // destructured local; record the props binding as the local so
-                    // the finding anchors on the right component. The detector
-                    // keys usage off `used_in_script` (already computed), not the
-                    // local, so this is purely descriptive.
-                    local: entry.props_local.clone(),
+                    // The prop is read through `props.<name>`, so its local is the
+                    // props parameter.
+                    local: local.clone(),
                     span_start,
                     used_in_script,
                     used_in_template: false,
@@ -523,8 +559,50 @@ impl ModuleInfoExtractor {
                     // forward local), so `used_outside_forward` mirrors
                     // `used_in_script`. This arm does not feed prop-drilling.
                     used_outside_forward: used_in_script,
+                    source: ComponentPropSource::TypeMember,
                 });
             }
+        }
+    }
+
+    /// Make the component of `memo(Component, areEqual)` abstain. The
+    /// comparator decides when the component renders again, so it can read a
+    /// prop that the body leaves unread (`prev.nonce !== next.nonce`). The
+    /// prop phase does not follow the comparator. Runs after the walk of the
+    /// call arguments, so an inline component (`memo((props) => ..., eq)`)
+    /// is registered at its function span.
+    pub(crate) fn react_record_memo_comparator(&mut self, call: &CallExpression<'_>) {
+        if !self
+            .flags
+            .contains(crate::visitor::VisitorFlags::JSX_CAPABLE)
+            || !is_memo_call_with_comparator(call)
+        {
+            return;
+        }
+        let Some(first) = call.arguments.first().and_then(Argument::as_expression) else {
+            return;
+        };
+        match unwrap_component(first).component {
+            Expression::Identifier(component) => {
+                self.mark_named_component_unharvestable(component.name.as_str());
+            }
+            Expression::ArrowFunctionExpression(arrow) => {
+                self.mark_component_at_unharvestable(arrow.span.start);
+            }
+            Expression::FunctionExpression(func) => {
+                self.mark_component_at_unharvestable(func.span.start);
+            }
+            _ => {}
+        }
+    }
+
+    fn mark_component_at_unharvestable(&mut self, span_start: u32) {
+        if let Some(found) = self
+            .component_functions
+            .iter_mut()
+            .find(|c| c.span_start == span_start)
+        {
+            found.has_unharvestable_props = true;
         }
     }
 
@@ -546,12 +624,32 @@ impl ModuleInfoExtractor {
     /// components.
     fn is_exported_binding(&self, name: &str) -> bool {
         self.exports.iter().any(|export| {
-            export
-                .local_name
-                .as_deref()
-                .is_some_and(|local| local == name)
-                || export.name.matches_str(name)
+            export.local_name().is_some_and(|local| local == name) || export.name.matches_str(name)
         })
+    }
+}
+
+/// The code of a component that can read its props: the parameter defaults and
+/// the body.
+#[derive(Clone, Copy)]
+struct ComponentScope<'b, 'a> {
+    params: &'b FormalParameters<'a>,
+    body: Option<BodyRef<'b, 'a>>,
+}
+
+impl<'a> ComponentScope<'_, 'a> {
+    /// Visit the parameter defaults, then the body. A default can read an
+    /// earlier prop: `({ a, b = a }) => b`. Type annotations are not visited.
+    fn visit<V: oxc_ast_visit::Visit<'a>>(self, visitor: &mut V) {
+        for param in &self.params.items {
+            visitor.visit_binding_pattern(&param.pattern);
+            if let Some(initializer) = &param.initializer {
+                visitor.visit_expression(initializer);
+            }
+        }
+        if let Some(body) = self.body {
+            body.visit_statements(visitor);
+        }
     }
 }
 
@@ -585,7 +683,9 @@ fn harvest_destructured_props(pattern: &BindingPattern<'_>) -> Option<Vec<Harves
     for prop in &obj.properties {
         let key_name = match &prop.key {
             PropertyKey::StaticIdentifier(id) => id.name.to_string(),
-            PropertyKey::StringLiteral(s) => s.value.text().into_owned(),
+            PropertyKey::StaticStringLiteral(s) | PropertyKey::StringLiteral(s) => {
+                s.value.text().into_owned()
+            }
             _ => return None,
         };
         let local = binding_pattern_local_name(&prop.value)?;
@@ -599,8 +699,8 @@ fn harvest_destructured_props(pattern: &BindingPattern<'_>) -> Option<Vec<Harves
 }
 
 /// Compute, for each of `locals`, whether it is referenced anywhere in the
-/// component `body` and whether it is referenced outside a child-JSX attribute
-/// value expression.
+/// component body or its parameter defaults, and whether it is referenced
+/// outside a child-JSX attribute value expression.
 ///
 /// Pure syntactic, no `oxc_semantic`: a body fragment cannot be fed to
 /// `SemanticBuilder` in isolation (it is not a `Program`). A focused `Visit`
@@ -612,13 +712,10 @@ fn harvest_destructured_props(pattern: &BindingPattern<'_>) -> Option<Vec<Harves
 /// inside an attribute value container are excluded; anything else, including JSX
 /// CHILDREN expressions, counts as substantive consumption). Both directions
 /// favour false-negatives over false-positives, the zero-FP house rule.
-fn resolve_body_local_usage(body: Option<BodyRef<'_, '_>>, locals: &[&str]) -> BodyLocalUsage {
+fn resolve_body_local_usage(scope: ComponentScope<'_, '_>, locals: &[&str]) -> BodyLocalUsage {
     let mut usage = BodyLocalUsage {
         used: FxHashSet::default(),
         used_outside_forward: FxHashSet::default(),
-    };
-    let Some(body) = body else {
-        return usage;
     };
     if locals.is_empty() {
         return usage;
@@ -630,7 +727,7 @@ fn resolve_body_local_usage(body: Option<BodyRef<'_, '_>>, locals: &[&str]) -> B
         used_outside_forward: &mut usage.used_outside_forward,
         attr_value_depth: 0,
     };
-    body.visit_statements(&mut visitor);
+    scope.visit(&mut visitor);
     usage
 }
 
@@ -670,35 +767,6 @@ impl<'a> oxc_ast_visit::Visit<'a> for BodyIdentVisitor<'_, '_> {
     }
 }
 
-/// The bare single-identifier name of a props type annotation, or `None` for any
-/// shape fallow cannot resolve to a same-file object-type declaration in v1: a
-/// generic-with-args (`Props<T>`), a qualified name (`NS.Props`,
-/// `React.PropsWithChildren`), an intersection (`A & B`), a union, an inline
-/// object literal (handled by the destructure path, not here), or a mapped /
-/// index-signature type. A nullable union (`Props | undefined`) reduces to the
-/// single non-null branch name via `extract_type_reference_name`, but a generic
-/// type reference carrying type ARGUMENTS is rejected so `Props<T>` abstains.
-fn bare_props_type_name(ty: &TSType<'_>) -> Option<String> {
-    match ty {
-        TSType::TSTypeReference(type_ref) => {
-            // A bare single identifier with NO type arguments. `Props<T>`,
-            // `Partial<Props>`, `React.PropsWithChildren<P>`, and `NS.Props`
-            // (qualified) all abstain.
-            if type_ref.type_arguments.is_some() {
-                return None;
-            }
-            match &type_ref.type_name {
-                TSTypeName::IdentifierReference(ident) => Some(ident.name.to_string()),
-                // Qualified (`NS.Props`) and `this`-typed annotations are not a
-                // bare same-file declaration name: abstain.
-                TSTypeName::QualifiedName(_) | TSTypeName::ThisExpression(_) => None,
-            }
-        }
-        TSType::TSParenthesizedType(paren) => bare_props_type_name(&paren.type_annotation),
-        _ => None,
-    }
-}
-
 /// Per-component typed-props body usage: which declared prop NAMES are read via
 /// `<props_local>.<name>` member access or a `const { name } = props` destructure
 /// (`member_uses`), and whether the props binding is consumed as a whole object
@@ -711,7 +779,7 @@ struct TypedPropsUsage {
 }
 
 /// Compute the typed-props body usage for a bare-identifier props param. Walks
-/// the component `body`, crediting each `props.<name>` static-member read and
+/// the parameter defaults and the body, crediting each `props.<name>` static-member read and
 /// each `const { ... } = props` destructure key as a member use, and flagging a
 /// whole-object use when the props binding is referenced in any OTHER position
 /// (a call/hook argument, a `{...props}` spread, a `return props`, an assignment,
@@ -719,15 +787,12 @@ struct TypedPropsUsage {
 /// the `member_uses` direction (a name read anywhere suppresses, never creates a
 /// finding) and over-abstaining in the `has_whole_object_use` direction.
 fn resolve_typed_props_body_usage(
-    body: Option<BodyRef<'_, '_>>,
+    scope: ComponentScope<'_, '_>,
     props_local: &str,
 ) -> TypedPropsUsage {
     let mut usage = TypedPropsUsage {
         member_uses: FxHashSet::default(),
         has_whole_object_use: false,
-    };
-    let Some(body) = body else {
-        return usage;
     };
     let mut visitor = TypedPropsVisitor {
         props_local,
@@ -735,7 +800,7 @@ fn resolve_typed_props_body_usage(
         total_refs: 0,
         accounted_refs: 0,
     };
-    body.visit_statements(&mut visitor);
+    scope.visit(&mut visitor);
     // Any `props` reference not accounted for as a static-member object root or a
     // destructure-from-props init is a whole-object consumption (the prop set is
     // then opaque).
@@ -779,23 +844,32 @@ impl<'a> oxc_ast_visit::Visit<'a> for TypedPropsVisitor<'_, '_> {
     fn visit_variable_declarator(&mut self, decl: &VariableDeclarator<'a>) {
         // `const { a, b } = props` / `const { a: alias } = props`: credit each
         // destructured KEY (the prop name, not the alias) and account the `props`
-        // init reference. A rest element (`{ a, ...rest } = props`) makes the set
-        // opaque, so it is NOT accounted and the trailing `props` ref counts as a
-        // whole-object use.
+        // init reference. A rest element (`{ a, ...rest } = props`) or a computed
+        // key (`{ [key]: value } = props`) makes the set opaque, so it is NOT
+        // accounted and the trailing `props` ref counts as a whole-object use.
         if let (BindingPattern::ObjectPattern(pattern), Some(Expression::Identifier(init))) =
             (&decl.id, &decl.init)
             && init.name.as_str() == self.props_local
-            && pattern.rest.is_none()
+            && let Some(keys) = static_pattern_keys(pattern)
         {
-            for prop in &pattern.properties {
-                if let Some(key) = prop.key.static_name() {
-                    self.member_uses.insert(key.text().into_owned());
-                }
-            }
+            self.member_uses.extend(keys);
             self.accounted_refs += 1;
         }
         oxc_ast_visit::walk::walk_variable_declarator(self, decl);
     }
+}
+
+/// The property names that an object pattern takes, or `None` when a rest
+/// element or a computed key can take any other property.
+fn static_pattern_keys(pattern: &ObjectPattern<'_>) -> Option<Vec<String>> {
+    if pattern.rest.is_some() {
+        return None;
+    }
+    pattern
+        .properties
+        .iter()
+        .map(|prop| Some(prop.key.static_name()?.text().into_owned()))
+        .collect()
 }
 
 /// React convention: a component is named with a capital first letter. A
@@ -806,14 +880,14 @@ fn is_component_name(name: &str) -> bool {
 
 /// Classify a variable initializer as a React component definition, returning
 /// the inner function/arrow span (the key the body visit looks up), the
-/// component kind, and an optional props-type name supplied by a generic wrapper
+/// component kind, and an optional props type supplied by a generic wrapper
 /// (`forwardRef<Ref, Props>`). Returns `None` when the init is not a component
 /// shape. The third tuple element is `None` for every non-generic shape; a
 /// direct arrow / function expression carries its props type on its own param,
 /// not here.
 fn classify_component_init(
     init: &Expression<'_>,
-) -> Option<(oxc_span::Span, ComponentFunctionKind, Option<String>)> {
+) -> Option<(Span, ComponentFunctionKind, Option<WrapperPropsType>)> {
     match init {
         Expression::ArrowFunctionExpression(arrow) if arrow_returns_jsx(arrow) => {
             Some((arrow.span, ComponentFunctionKind::Arrow, None))
@@ -829,57 +903,85 @@ fn classify_component_init(
     }
 }
 
+/// What the `memo` and `forwardRef` calls of an expression wrap.
+pub(super) struct UnwrappedComponent<'b, 'a> {
+    /// The innermost argument: a component name, a function, or another
+    /// expression.
+    pub(super) component: &'b Expression<'a>,
+    /// A `memo` call in the chain has a comparator, which can read any prop.
+    pub(super) has_comparator: bool,
+}
+
+/// Follow `memo(forwardRef(C))` to `C`. Parentheses and type casts are skipped.
+pub(super) fn unwrap_component<'b, 'a>(
+    expression: &'b Expression<'a>,
+) -> UnwrappedComponent<'b, 'a> {
+    let mut unwrapped = UnwrappedComponent {
+        component: expression.get_inner_expression(),
+        has_comparator: false,
+    };
+    while let Expression::CallExpression(call) = unwrapped.component
+        && matches!(
+            wrapper_callee_name(&call.callee),
+            Some(MEMO_WRAPPER | "forwardRef")
+        )
+        && let Some(argument) = call.arguments.first().and_then(Argument::as_expression)
+    {
+        unwrapped.has_comparator |= is_memo_call_with_comparator(call);
+        unwrapped.component = argument.get_inner_expression();
+    }
+    unwrapped
+}
+
+/// Whether `call` is `memo(...)` or `React.memo(...)` with a comparator.
+fn is_memo_call_with_comparator(call: &CallExpression<'_>) -> bool {
+    wrapper_callee_name(&call.callee) == Some(MEMO_WRAPPER) && call.arguments.len() > 1
+}
+
 /// Classify a `forwardRef(...)` / `memo(...)` / `React.forwardRef(...)` /
 /// `React.memo(...)` wrapper whose first argument is an arrow / function
 /// expression. The inner function's span is the stack-push key. For a
-/// `forwardRef<Ref, Props>(...)` whose SECOND generic argument is a bare
-/// same-file-resolvable type name, that name is returned as the wrapper-supplied
+/// `forwardRef<Ref, Props>(...)` whose SECOND generic argument is a bare type
+/// name or an inline object type, that type is returned as the wrapper-supplied
 /// props type (the inner `props` param carries no annotation in this shape).
 fn classify_wrapper_call(
     call: &CallExpression<'_>,
-) -> Option<(oxc_span::Span, ComponentFunctionKind, Option<String>)> {
+) -> Option<(Span, ComponentFunctionKind, Option<WrapperPropsType>)> {
     let wrapper = wrapper_callee_name(&call.callee)?;
     let kind = match wrapper {
         "forwardRef" => ComponentFunctionKind::ForwardRefWrapper,
-        "memo" => ComponentFunctionKind::MemoWrapper,
+        MEMO_WRAPPER => ComponentFunctionKind::MemoWrapper,
         _ => return None,
     };
     // `forwardRef<Ref, Props>(...)`: the props type is the SECOND type arg. `memo`
     // is excluded: `memo<Props>(...)` takes ONE type arg, but a memo component's
     // props come from the inner param annotation in practice, and crediting the
     // sole memo generic arg would be a different (untested) shape.
-    let props_type_name = if kind == ComponentFunctionKind::ForwardRefWrapper {
+    let props_type = if kind == ComponentFunctionKind::ForwardRefWrapper {
         forward_ref_second_type_arg(call.type_arguments.as_deref())
     } else {
         None
     };
     let first = call.arguments.first()?.as_expression()?;
     match first {
-        Expression::ArrowFunctionExpression(arrow) => Some((arrow.span, kind, props_type_name)),
-        Expression::FunctionExpression(func) => Some((func.span, kind, props_type_name)),
+        Expression::ArrowFunctionExpression(arrow) => Some((arrow.span, kind, props_type)),
+        Expression::FunctionExpression(func) => Some((func.span, kind, props_type)),
         Expression::ParenthesizedExpression(paren) => match &paren.expression {
-            Expression::ArrowFunctionExpression(arrow) => Some((arrow.span, kind, props_type_name)),
-            Expression::FunctionExpression(func) => Some((func.span, kind, props_type_name)),
+            Expression::ArrowFunctionExpression(arrow) => Some((arrow.span, kind, props_type)),
+            Expression::FunctionExpression(func) => Some((func.span, kind, props_type)),
             _ => None,
         },
         _ => None,
     }
 }
 
-/// The bare single-name SECOND type argument of a `forwardRef<Ref, Props>(...)`
-/// call (`Props`), or `None` when there are fewer than two type arguments or the
-/// second is not a bare same-file-resolvable type reference (a generic-with-args,
-/// qualified name, intersection, union, or inline literal all abstain via
-/// `bare_props_type_name`). The FIRST type arg is the ref element type and is
-/// ignored.
+/// The SECOND type argument of a `forwardRef<Ref, Props>(...)` call, or `None`
+/// when there are fewer than two or [`PropsTypeSource::from_type`] does not
+/// accept the second. The FIRST is the ref element type.
 fn forward_ref_second_type_arg(
     type_arguments: Option<&TSTypeParameterInstantiation<'_>>,
-) -> Option<String> {
-    let params = &type_arguments?.params;
-    // Need both the ref type (index 0) AND the props type (index 1). A single
-    // type arg (`forwardRef<Ref>`) carries no props type.
-    let props_ty = params.get(1)?;
-    bare_props_type_name(props_ty)
+) -> Option<WrapperPropsType> {
+    PropsTypeSource::from_type(type_arguments?.params.get(1)?)
 }
 
 /// Extract the trailing identifier of a wrapper callee: `forwardRef` from a bare
@@ -1320,10 +1422,24 @@ fn binding_pattern_local_name(pattern: &BindingPattern<'_>) -> Option<String> {
 /// non-hook (anything not matching the `use*` convention).
 fn hook_kind(name: &str) -> Option<HookUseKind> {
     match name {
-        "useState" => Some(HookUseKind::UseState),
-        "useEffect" => Some(HookUseKind::UseEffect),
+        "useState" | "useReducer" => Some(HookUseKind::UseState),
+        "useEffect" | "useLayoutEffect" | "useInsertionEffect" => Some(HookUseKind::UseEffect),
         "useMemo" => Some(HookUseKind::UseMemo),
         "useCallback" => Some(HookUseKind::UseCallback),
+        "useRef"
+        | "useImperativeHandle"
+        | "useContext"
+        | "useId"
+        | "useTransition"
+        | "useDeferredValue"
+        | "useSyncExternalStore"
+        | "useDebugValue"
+        | "useActionState"
+        | "useOptimistic"
+        | "useEffectEvent"
+        | "useFormStatus"
+        | "useFormState"
+        | "useErrorBoundary" => Some(HookUseKind::Builtin),
         _ if is_custom_hook_name(name) => Some(HookUseKind::Custom),
         _ => None,
     }
@@ -1338,14 +1454,15 @@ fn is_custom_hook_name(name: &str) -> bool {
 }
 
 /// The dependency-array arity for a hook, recorded ONLY when a literal array is
-/// present at the dependency-array position. `useEffect` / `useCallback` /
-/// `useMemo` take the deps array as the SECOND argument; other hooks have none.
-/// Returns `None` when the position has no literal array (ADR-001: do not guess).
+/// present at the dependency-array position. `useEffect` / `useLayoutEffect` /
+/// `useInsertionEffect` / `useCallback` / `useMemo` take the deps array as the
+/// SECOND argument; other hooks have none. Returns `None` when the position has
+/// no literal array (ADR-001: do not guess).
 fn hook_dep_array_arity(kind: HookUseKind, args: &[Argument<'_>]) -> Option<u32> {
     let dep_index = match kind {
         HookUseKind::UseEffect | HookUseKind::UseMemo | HookUseKind::UseCallback => 1,
-        // useState has no dependency array; a custom hook's arg shape is unknown.
-        HookUseKind::UseState | HookUseKind::Custom => return None,
+        // State, other built-in hooks, and custom hooks do not carry an effect deps array at index 1.
+        HookUseKind::UseState | HookUseKind::Builtin | HookUseKind::Custom => return None,
     };
     let arg = args.get(dep_index)?.as_expression()?;
     let Expression::ArrayExpression(array) = arg.get_inner_expression() else {

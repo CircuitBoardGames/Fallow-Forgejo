@@ -44,6 +44,9 @@ impl ModuleInfoExtractor {
     /// True when `local_name` is the named import `imported_name` from a
     /// Playwright test runner source.
     fn is_playwright_test_import(&self, local_name: &str, imported_name: &str) -> bool {
+        if !self.has_import_flag(super::super::ImportPresenceFlags::HAS_PLAYWRIGHT) {
+            return false;
+        }
         PLAYWRIGHT_TEST_SOURCES
             .iter()
             .any(|source| self.is_named_import_from(local_name, source, imported_name))
@@ -127,12 +130,11 @@ impl ModuleInfoExtractor {
     /// const that extends such a name.
     pub(crate) fn is_conditional_playwright_base(&self, name: &str) -> bool {
         self.playwright_conditional_tests.contains(name)
-            || self.imports.iter().any(|import| {
-                import.local_name == name
-                    && matches!(
-                        import.imported_name,
-                        ImportedName::Named(_) | ImportedName::Default
-                    )
+            || self.imports_for_local(name).any(|import| {
+                matches!(
+                    import.imported_name(),
+                    ImportedName::Named(_) | ImportedName::Default
+                )
             })
     }
 
@@ -260,7 +262,7 @@ impl ModuleInfoExtractor {
         for (fixture_name, type_name) in bindings {
             self.record_playwright_fixture_definition_fact(
                 test_name.to_string(),
-                fixture_name.clone(),
+                fixture_name,
                 type_name,
             );
         }
@@ -482,6 +484,7 @@ impl ModuleInfoExtractor {
             source: target_source.to_string(),
             span,
             destructured_names: Vec::new(),
+            destructured_locals: Vec::new(),
             local_name: None,
             is_speculative: false,
             value_escapes: false,
@@ -508,6 +511,7 @@ impl ModuleInfoExtractor {
                 source: mock_source,
                 span,
                 destructured_names: Vec::new(),
+                destructured_locals: Vec::new(),
                 local_name: Some(String::new()),
                 is_speculative: true,
                 value_escapes: false,
@@ -603,7 +607,7 @@ impl ModuleInfoExtractor {
 
 /// The base test name a `mergeTests(...)` argument contributes: a bare fixture
 /// identifier (`mergeTests(testA, testB)`, issue #1210) or a factory call with a
-/// bare identifier callee (`mergeTests(billingTest(), ordersUiTest())`, issue
+/// bare identifier callee (`mergeTests(billingTest(), ordersUiTest())`, finding
 /// #1795). Other argument shapes (spreads, member-expression callees) abstain.
 fn playwright_merge_argument_base_name(argument: &Argument<'_>) -> Option<String> {
     match argument {

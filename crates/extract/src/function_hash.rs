@@ -9,6 +9,7 @@
 //! hash that a function keeps has the same value as before.
 
 use oxc_span::Span;
+use sha2::{Digest as _, Sha256};
 
 /// Levels of nested functions below a function, above which the function
 /// gets no `source_hash`. Real code stays far below it: the deepest function
@@ -38,7 +39,10 @@ pub fn function_source_hash(source: &str, span: Span, height: u32) -> Option<Str
     let slice = source.get(span.start as usize..span.end as usize)?;
     #[cfg(test)]
     HASHED_BYTES.with(|hashed| hashed.set(hashed.get() + slice.len()));
-    Some(fallow_cov_protocol::source_hash_for(slice.as_bytes()))
+    // The coverage protocol uses the first eight SHA-256 bytes in lowercase hex.
+    let digest = Sha256::digest(slice.as_bytes());
+    let prefix = u64::from_be_bytes(digest[..8].try_into().ok()?);
+    Some(format!("{prefix:016x}"))
 }
 
 #[cfg(all(test, not(miri)))]
@@ -73,14 +77,18 @@ mod tests {
 
     #[test]
     fn hashed_bytes_stay_linear_on_nested_arrows() {
-        take_hashed_bytes();
-        let (source, _) = nested_arrows(4_000);
-        let hashed = take_hashed_bytes();
-        let bound = source.len() * (MAX_HASHED_FUNCTION_HEIGHT as usize + 1);
-        assert!(
-            hashed <= bound,
-            "hashed {hashed} bytes for a {} byte source",
-            source.len()
-        );
+        // The parser descends through 4,000 arrows. Read the thread-local
+        // counter on the same stack that parses and hashes the functions.
+        crate::stack::run_with_stack(16 * 1024 * 1024, || {
+            take_hashed_bytes();
+            let (source, _) = nested_arrows(4_000);
+            let hashed = take_hashed_bytes();
+            let bound = source.len() * (MAX_HASHED_FUNCTION_HEIGHT as usize + 1);
+            assert!(
+                hashed <= bound,
+                "hashed {hashed} bytes for a {} byte source",
+                source.len()
+            );
+        });
     }
 }

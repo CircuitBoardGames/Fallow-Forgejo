@@ -17,7 +17,7 @@ for (const { packageName, version } of VITEST_MAJORS) {
     let nextId = 1;
     let dryRunLine;
 
-    const request = (message) => companion.request({ v: 1, id: nextId++, ...message });
+    const request = (message) => companion.request({ id: nextId++, ...message });
 
     before(async () => {
       fixture = createFixtureProject({ packageName });
@@ -32,8 +32,15 @@ for (const { packageName, version } of VITEST_MAJORS) {
         options: {},
       });
       assert.equal(ready.type, "ready", JSON.stringify(ready));
-      companion.send({ v: 1, id: nextId++, type: "dry_run", test_files: [FILE] });
-      dryRunLine = await companion.nextLine();
+      companion.send({ id: nextId++, type: "dry_run", test_files: [FILE] });
+      for (;;) {
+        const line = await companion.nextLine();
+        assert.doesNotMatch(line, LONE_SURROGATE_ESCAPE);
+        if (JSON.parse(line).type !== "dry_run_progress") {
+          dryRunLine = line;
+          break;
+        }
+      }
     });
 
     after(() => {

@@ -1,6 +1,11 @@
 //! Source-time property receivers of strict object-returning factories.
 
+use crate::visitor::DirectBindingValueFlags;
+use crate::visitor::VisitorFlags;
+use std::sync::LazyLock;
+
 use fallow_types::extract::{FactoryPropertySource, FactoryReturnObjectPropertySourceFact};
+use memchr::memmem;
 use oxc_ast::ast::*;
 use oxc_span::{GetSpan, Span};
 
@@ -9,11 +14,14 @@ use super::super::{
     ModuleInfoExtractor, SemanticFact,
 };
 use super::unwrap_static_expr;
-use super::visit_chain_names::MAX_RECORDED_CHAIN_LINKS;
 use super::visit_factory_returns::object_literal_from_return;
 use super::visit_projections::MAX_PROJECTION_VALUES;
+use super::visit_source_paths::MAX_RECORDED_CHAIN_LINKS;
 use crate::function_body::BodyRef;
 use crate::js_text::JsText;
+
+static NEW_KEYWORD_FINDER: LazyLock<memmem::Finder<'static>> =
+    LazyLock::new(|| memmem::Finder::new(b"new"));
 
 /// Whether the module can produce a captured callback proof: a `new` expression
 /// and a synchronous callback whose single return is a bare identifier, in a
@@ -22,6 +30,13 @@ use crate::js_text::JsText;
 /// whole module, so it stays closed for ordinary functions that return a local.
 pub(super) fn program_has_captured_callback(program: &Program<'_>) -> bool {
     use oxc_ast_visit::{Visit, walk};
+
+    if NEW_KEYWORD_FINDER
+        .find(program.source_text.as_bytes())
+        .is_none()
+    {
+        return false;
+    }
 
     #[derive(Default)]
     struct CapturedCallback {
@@ -34,7 +49,9 @@ pub(super) fn program_has_captured_callback(program: &Program<'_>) -> bool {
         }
 
         fn check(&mut self, expression: &Expression<'_>) {
-            self.callback |= returns_captured_identifier(expression);
+            if !self.callback {
+                self.callback = returns_captured_identifier(expression);
+            }
         }
     }
     impl<'a> Visit<'a> for CapturedCallback {
@@ -46,28 +63,45 @@ pub(super) fn program_has_captured_callback(program: &Program<'_>) -> bool {
 
         fn visit_new_expression(&mut self, expression: &NewExpression<'a>) {
             self.new_expression = true;
-            walk::walk_new_expression(self, expression);
+            if !self.done() {
+                walk::walk_new_expression(self, expression);
+            }
         }
 
         fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
-            for argument in &call.arguments {
-                if let Some(expression) = argument.as_expression() {
-                    self.check(expression);
+            if !self.callback {
+                for argument in &call.arguments {
+                    if let Some(expression) = argument.as_expression() {
+                        self.check(expression);
+                        if self.callback {
+                            break;
+                        }
+                    }
                 }
             }
-            walk::walk_call_expression(self, call);
+            if !self.done() {
+                walk::walk_call_expression(self, call);
+            }
         }
 
         fn visit_variable_declarator(&mut self, declarator: &VariableDeclarator<'a>) {
-            if let Some(init) = &declarator.init {
+            if !self.callback
+                && let Some(init) = &declarator.init
+            {
                 self.check(init);
             }
-            walk::walk_variable_declarator(self, declarator);
+            if !self.done() {
+                walk::walk_variable_declarator(self, declarator);
+            }
         }
 
         fn visit_object_property(&mut self, property: &ObjectProperty<'a>) {
-            self.check(&property.value);
-            walk::walk_object_property(self, property);
+            if !self.callback {
+                self.check(&property.value);
+            }
+            if !self.done() {
+                walk::walk_object_property(self, property);
+            }
         }
     }
 
@@ -150,7 +184,6 @@ fn property_observations(
         if key.as_js_str().is_empty()
             || key.as_js_str().contains('.')
             || !keys.insert(key.text().into_owned())
-            || property.method
             || out.len() >= MAX_PROJECTION_VALUES
         {
             return None;
@@ -226,14 +259,16 @@ impl ModuleInfoExtractor {
     }
 
     pub(super) fn record_factory_property_class(&mut self, binding: &BindingIdentifier<'_>) {
-        if !self.capture_factory_properties {
+        if !self
+            .flags
+            .contains(VisitorFlags::CAPTURE_FACTORY_PROPERTIES)
+        {
             return;
         }
         self.record_binding_declaration(binding.name.as_str(), binding.span);
         let mut value = self
             .direct_binding_value(binding.name.as_str())
-            .map(|(id, _)| self.projection_value_view(id).clone())
-            .unwrap_or_default();
+            .map_or_default(|(id, _)| self.projection_value_view(id).clone());
         value.factory_callee = Some((binding.name.to_string(), binding.span));
         if let Some(id) = self.allocate_projection_value(value) {
             self.attach_direct_binding_value(binding.name.as_str(), id);
@@ -326,7 +361,13 @@ impl ModuleInfoExtractor {
             return;
         };
         let source = self.projection_value_view(source);
-        if source.unknown_properties || !source.factory_constructed {
+        if source
+            .flags
+            .contains(DirectBindingValueFlags::UNKNOWN_PROPERTIES)
+            || !source
+                .flags
+                .contains(DirectBindingValueFlags::FACTORY_CONSTRUCTED)
+        {
             return;
         }
         let local_value = source.constructor_owner == self.active_constructor_function;
@@ -380,7 +421,10 @@ impl ModuleInfoExtractor {
             let mut value_requirements = super::super::BindingRequirements::Empty;
             if let Some(id) = entry.value {
                 let value = self.projection_value_view(id);
-                if value.unknown_properties {
+                if value
+                    .flags
+                    .contains(DirectBindingValueFlags::UNKNOWN_PROPERTIES)
+                {
                     return None;
                 }
                 value_requirements = value.requirements;
@@ -438,7 +482,9 @@ impl ModuleInfoExtractor {
     ) -> Option<FactoryPropertyProof> {
         if let Some((id, entry)) = self.direct_binding_value(path) {
             let value = self.projection_value_view(id);
-            if !value.unknown_properties
+            if !value
+                .flags
+                .contains(DirectBindingValueFlags::UNKNOWN_PROPERTIES)
                 && let Some(mut proof) = value.factory_property.clone()
             {
                 proof.requirements = self.combine_requirements(
@@ -450,7 +496,10 @@ impl ModuleInfoExtractor {
         }
         let (root, remainder) = path.split_once('.')?;
         let (mut value, entry) = self.direct_binding_value(root)?;
-        if !self.projection_value_view(value).unknown_properties
+        if !self
+            .projection_value_view(value)
+            .flags
+            .contains(DirectBindingValueFlags::UNKNOWN_PROPERTIES)
             && let Some(mut proof) = self.projection_value_view(value).factory_property.clone()
             && let FactoryPropertyOrigin::Call { callbacks, .. } = &proof.origin
         {
@@ -472,7 +521,10 @@ impl ModuleInfoExtractor {
         let mut prefix_end = root.len();
         for part in remainder.split('.') {
             let current = self.projection_value_view(value);
-            if current.unknown_properties {
+            if current
+                .flags
+                .contains(DirectBindingValueFlags::UNKNOWN_PROPERTIES)
+            {
                 return None;
             }
             let Some(child) = current.properties.get(part) else {
@@ -520,7 +572,10 @@ impl ModuleInfoExtractor {
                 .declaration_span = Some(id.span);
         }
         if let Expression::ObjectExpression(object) = unwrap_static_expr(expression) {
-            if !self.capture_factory_properties {
+            if !self
+                .flags
+                .contains(VisitorFlags::CAPTURE_FACTORY_PROPERTIES)
+            {
                 return;
             }
             let mut paths = Vec::new();
@@ -548,7 +603,9 @@ impl ModuleInfoExtractor {
         if let Some((value, _)) = self.direct_binding_value(path) {
             let value = self.projection_view_id(value);
             if !self.is_projection_barrier(value)
-                && !self.direct_binding_values[value].unknown_properties
+                && !self.direct_binding_values[value]
+                    .flags
+                    .contains(DirectBindingValueFlags::UNKNOWN_PROPERTIES)
             {
                 self.direct_binding_values[value]
                     .factory_property
@@ -689,7 +746,10 @@ impl ModuleInfoExtractor {
         for part in path.split('.') {
             prefix_end += part.len();
             let current = self.projection_value_view(value);
-            if current.unknown_properties {
+            if current
+                .flags
+                .contains(DirectBindingValueFlags::UNKNOWN_PROPERTIES)
+            {
                 return false;
             }
             let Some(child) = current.properties.get(part) else {
@@ -703,7 +763,9 @@ impl ModuleInfoExtractor {
             else {
                 return false;
             };
-            if child_value.unknown_properties
+            if child_value
+                .flags
+                .contains(DirectBindingValueFlags::UNKNOWN_PROPERTIES)
                 || self.projection_view_id(*result) != self.projection_view_id(root_value)
                 || original != &path[..prefix_end]
             {
@@ -712,7 +774,10 @@ impl ModuleInfoExtractor {
             prefix_end += 1;
             value = *child;
         }
-        !self.projection_value_view(value).unknown_properties
+        !self
+            .projection_value_view(value)
+            .flags
+            .contains(DirectBindingValueFlags::UNKNOWN_PROPERTIES)
     }
 
     pub(super) fn is_factory_property_value(&self, id: usize) -> bool {
@@ -720,7 +785,10 @@ impl ModuleInfoExtractor {
         if value.factory_property.is_some()
             || value.factory_callee.is_some()
             || value.callback_result.is_some()
-            || (self.capture_factory_properties && value.proof.is_some())
+            || (self
+                .flags
+                .contains(VisitorFlags::CAPTURE_FACTORY_PROPERTIES)
+                && value.proof.is_some())
         {
             return true;
         }
@@ -764,14 +832,14 @@ impl ModuleInfoExtractor {
             self.factory_property_sources
                 .entry(factory)
                 .or_default()
-                .insert(property_path.clone(), source.clone());
+                .insert(property_path, source);
         }
         let mut emitted = 0;
         for export in &self.exports {
-            if export.is_type_only {
+            if export.is_type_only() {
                 continue;
             }
-            let local = match (export.local_name.as_deref(), &export.name) {
+            let local = match (export.local_name(), &export.name) {
                 (Some(local), _) => local,
                 (None, ExportName::Named(name)) => name.as_str(),
                 _ => continue,
@@ -876,6 +944,7 @@ impl ModuleInfoExtractor {
                                 callee_name: callee_name.clone(),
                                 member: member.clone(),
                                 awaited: false,
+                                element: false,
                             },
                         )
                     }
@@ -947,9 +1016,8 @@ impl ModuleInfoExtractor {
     }
 
     pub(super) fn factory_import_binding(&self, name: &str, declaration: Span) -> bool {
-        self.imports.iter().any(|import| {
+        self.imports_for_local(name).any(|import| {
             !import.is_type_only
-                && import.local_name == name
                 && import.span.start <= declaration.start
                 && import.span.end >= declaration.end
         })
@@ -1008,13 +1076,19 @@ mod tests {
 
     fn chain_receiver_path(links: usize) -> Option<(String, Span)> {
         let allocator = oxc_allocator::Allocator::default();
-        let source = format!("(a{});", ".b".repeat(links));
-        let parsed =
-            oxc_parser::Parser::new(&allocator, &source, oxc_span::SourceType::ts()).parse();
-        let Some(Statement::ExpressionStatement(statement)) = parsed.program.body.first() else {
-            panic!("expected an expression statement");
-        };
-        receiver_path(&statement.expression)
+        let builder = oxc_ast::builder::AstBuilder::new_fresh(&allocator);
+        let mut expr = Expression::new_identifier(Span::new(1, 2), "a", &builder);
+        for _ in 0..links {
+            expr = Expression::new_static_member_expression(
+                Span::default(),
+                expr,
+                IdentifierName::new(Span::default(), "b", &builder),
+                false,
+                &builder,
+            );
+        }
+        let expr = Expression::new_parenthesized_expression(Span::default(), expr, &builder);
+        receiver_path(&expr)
     }
 
     #[test]

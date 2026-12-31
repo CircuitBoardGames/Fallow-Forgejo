@@ -1,4 +1,4 @@
-//! `fallow plugin-check`: a read-only dry-run that surfaces, as structured JSON,
+//! `fallow config plugins`: a read-only dry-run that surfaces, as structured JSON,
 //! what each external plugin actually does, so an agent authoring a
 //! `fallow-plugin-*.jsonc` can verify it (write -> run -> observe -> fix)
 //! without parsing stderr `tracing::warn!` noise.
@@ -8,18 +8,23 @@
 //! not match, which was previously silent), and for active plugins with
 //! `manifestEntries` the per-rule report from `check_manifest_entries`.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use colored::Colorize;
+use crate::report::colorize::Colorize;
 use fallow_config::{ExternalPluginDef, OutputFormat, PackageJson, PluginDetection};
-use serde_json::{Value, json};
+use fallow_output::{
+    PluginCheckManifest, PluginCheckOutput, PluginCheckPlugin, PluginCheckRule,
+    PluginCheckSeededEntry, PluginCheckWarning,
+};
 
 use fallow_engine::plugins::{
     CheckWarning, RuleReport, WarningKind, check_manifest_entries, is_external_plugin_active,
+    workspace_activation_dependencies,
 };
 
 use crate::error::emit_input_error;
+use crate::report::sink::outln;
 
 /// Caveat surfaced at the JSON root: `path_exists` is a filesystem check, not a
 /// reachability proof (the command deliberately skips the discovery walk to stay
@@ -30,12 +35,19 @@ const NOTE: &str = "path_exists reports whether a file matches the seeded glob o
     gitignored and wrong-extension files).";
 
 /// Run the `plugin-check` command.
-pub fn run_plugin_check(
-    root: &Path,
-    output: OutputFormat,
-    json_style: crate::json_style::JsonStyle,
-) -> ExitCode {
-    let doc = match build_plugin_check_doc(root) {
+pub fn run_plugin_check(dispatch: &crate::DispatchContext<'_>) -> ExitCode {
+    let (output, json_style) = (dispatch.output, dispatch.json_style);
+    // The command printed no `loaded config` line before it resolved a run.
+    let run = match (crate::DispatchContext {
+        quiet: true,
+        ..*dispatch
+    })
+    .resolve_run()
+    {
+        Ok(run) => run,
+        Err(code) => return code,
+    };
+    let doc = match build_plugin_check_doc(dispatch.root, &run) {
         Ok(doc) => doc,
         Err(e) => return emit_input_error(&e, output),
     };
@@ -45,7 +57,7 @@ pub fn run_plugin_check(
     }
     match render_plugin_check_json(&doc, json_style) {
         Ok(json) => {
-            println!("{json}");
+            outln!("{json}");
             ExitCode::SUCCESS
         }
         Err(e) => crate::error::emit_input_error_with_style(
@@ -57,98 +69,228 @@ pub fn run_plugin_check(
 }
 
 fn render_plugin_check_json(
-    doc: &Value,
+    doc: &PluginCheckOutput,
     json_style: crate::json_style::JsonStyle,
 ) -> Result<String, serde_json::Error> {
-    json_style.serialize(doc)
+    json_style.serialize_report(fallow_output::render_model(doc, "plugin-check")?)
 }
 
 /// Build the `plugin-check` JSON document (pure, no output side effects).
-fn build_plugin_check_doc(root: &Path) -> Result<Value, String> {
+fn build_plugin_check_doc(
+    root: &Path,
+    run: &fallow_engine::resolved_run::ResolvedRun,
+) -> Result<PluginCheckOutput, String> {
     // Canonicalize so a `..`-relative root does not make every seeded entry fail
     // the under-root check (main.rs already canonicalizes `--root`, but a
     // programmatic caller might not).
     let canonical = dunce::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     let root = canonical.as_path();
-    let project = fallow_engine::project_config::config_for_project(root, None)
-        .map_err(|e| format!("failed to load config: {e}"))?;
-    let external = &project.config.external_plugins;
+    let dead_code = crate::cli_production::runnable(run, fallow_config::PlannedAnalysis::DeadCode)
+        .ok_or_else(|| "the run skips the dead-code analysis".to_owned())?;
+    // The resolved config leaves out a plugin with a glob that leaves the
+    // root, but this command exists to report such a plugin.
+    let external = run.declared_external_plugins();
 
-    // Activation needs the project's dependency set; the manifest walk and
-    // detection's file-existence fallback do the filesystem work, so an empty
-    // discovered-file set is passed (no full source-discovery walk).
-    let info = crate::init::detect_project(root);
-    let root_pkg = PackageJson::load(&root.join("package.json")).ok();
-    let all_deps = crate::init::collect_dependency_names(root, root_pkg.as_ref(), info.is_monorepo);
-
-    let mut plugins: Vec<Value> = external
-        .iter()
-        .map(|ext| plugin_value(ext, &all_deps, root))
+    let packages = plugin_packages(root, dead_code.config())?;
+    let ignore_workspaces = dead_code.config().ignore_workspaces.snapshot_for(root);
+    let mut plugins: Vec<PluginCheckPlugin> = fallow_config::plugin_groups(&external)
+        .filter_map(|copies| {
+            copies
+                .iter()
+                .map(|ext| plugin_value(ext, &packages, root, &ignore_workspaces))
+                .reduce(merge_copies)
+        })
         .collect();
-    plugins.sort_by(|a, b| plugin_name(a).cmp(plugin_name(b)));
+    plugins.sort_by(|a, b| a.name.cmp(&b.name));
 
-    Ok(json!({
-        "kind": "plugin-check",
-        "schema_version": "1",
-        "note": NOTE,
-        "plugins": plugins,
-    }))
-}
-
-fn plugin_name(plugin: &Value) -> &str {
-    plugin.get("name").and_then(Value::as_str).unwrap_or("")
-}
-
-/// Build the JSON for one external plugin.
-fn plugin_value(ext: &ExternalPluginDef, all_deps: &[String], root: &Path) -> Value {
-    let active = is_external_plugin_active(ext, all_deps, root, &[]);
-    if !active {
-        return json!({
-            "name": ext.name,
-            "active": false,
-            "activation_requirement": activation_requirement(ext),
-        });
-    }
-    let rules: Vec<Value> = check_manifest_entries(ext, root)
-        .iter()
-        .map(|report| rule_value(report, root))
-        .collect();
-    json!({
-        "name": ext.name,
-        "active": true,
-        "manifest_rules": rules,
+    Ok(PluginCheckOutput {
+        note: NOTE,
+        plugins,
     })
 }
 
-/// Build the JSON for one `manifestEntries` rule report, enriching each seeded
+/// One package that runs plugins: the project root or a workspace.
+struct PluginPackage {
+    /// The package folder relative to the project root, `.` for the root.
+    label: String,
+    dir: PathBuf,
+    dependencies: Vec<String>,
+}
+
+/// The packages that run external plugins, each with the dependencies that
+/// activate them, in the order of the analysis: the root, then each
+/// workspace by path. The analysis skips a package whose `package.json` does
+/// not load, so the check skips it too. A workspace counts its own
+/// dependencies and each root dependency that one of its scripts calls.
+/// Detection's file-existence fallback gets no discovered files, so the
+/// check needs no full discovery walk.
+fn plugin_packages(
+    root: &Path,
+    config: &fallow_config::ResolvedConfig,
+) -> Result<Vec<PluginPackage>, String> {
+    let root_pkg = fallow_config::load_dir_package_json(root);
+    let root_dependencies = root_pkg
+        .as_ref()
+        .map_or_default(PackageJson::all_dependency_names);
+    let mut packages: Vec<PluginPackage> = root_pkg
+        .map(|_| PluginPackage {
+            label: ".".to_owned(),
+            dir: root.to_path_buf(),
+            dependencies: root_dependencies.clone(),
+        })
+        .into_iter()
+        .collect();
+    let (mut workspaces, _) =
+        fallow_engine::discover::discover_workspace_packages_for_config(root, config)
+            .map_err(|error| error.to_string())?;
+    workspaces.sort_by(|a, b| a.root.cmp(&b.root));
+    for ws in workspaces.into_iter().filter(|ws| ws.root != root) {
+        let Some(pkg) = fallow_config::load_dir_package_json(&ws.root) else {
+            continue;
+        };
+        let dependencies = workspace_activation_dependencies(
+            &pkg,
+            &ws.root,
+            root,
+            &root_dependencies,
+            config.production(),
+        );
+        packages.push(PluginPackage {
+            label: ws
+                .root
+                .strip_prefix(root)
+                .unwrap_or(&ws.root)
+                .to_string_lossy()
+                .replace('\\', "/"),
+            dir: ws.root,
+            dependencies,
+        });
+    }
+    Ok(packages)
+}
+
+/// Put `package` before each path of a rule report, so every path in the
+/// output is relative to the project root.
+fn root_relative_rule(mut rule: PluginCheckRule, package: &str) -> PluginCheckRule {
+    if package == "." {
+        return rule;
+    }
+    let join = |path: &mut String| *path = format!("{package}/{path}");
+    rule.manifests_matched.iter_mut().for_each(join);
+    for manifest in &mut rule.matched {
+        join(&mut manifest.path);
+        for entry in &mut manifest.seeded {
+            join(&mut entry.path);
+        }
+    }
+    for warning in &mut rule.warnings {
+        for path in [&mut warning.manifest, &mut warning.entry]
+            .into_iter()
+            .flatten()
+        {
+            join(path);
+        }
+    }
+    rule.package = Some(package.to_owned());
+    rule
+}
+
+/// Build the report of one external plugin.
+fn plugin_value(
+    ext: &ExternalPluginDef,
+    packages: &[PluginPackage],
+    project_root: &Path,
+    ignore_workspaces: &fallow_config::BoundIgnoreWorkspacesSnapshot,
+) -> PluginCheckPlugin {
+    let inactive = |requirement: String| PluginCheckPlugin {
+        name: ext.name.clone(),
+        active: false,
+        activation_requirement: Some(requirement),
+        active_in: None,
+        manifest_rules: None,
+    };
+    // The globs of a plugin that fails validation can reach outside the
+    // project, so its detection is not evaluated.
+    if let Err(errors) = ext.validate_user_globs() {
+        let messages: Vec<String> = errors.iter().map(ToString::to_string).collect();
+        return inactive(format!("fix the invalid globs: {}", messages.join("; ")));
+    }
+    let active: Vec<&PluginPackage> = packages
+        .iter()
+        .filter(|package| is_external_plugin_active(ext, &package.dependencies, &package.dir, &[]))
+        .collect();
+    if active.is_empty() {
+        return inactive(activation_requirement(ext));
+    }
+    let rules = active
+        .iter()
+        .flat_map(|package| {
+            check_manifest_entries(ext, &package.dir, Some((project_root, ignore_workspaces)))
+                .iter()
+                .map(|report| root_relative_rule(rule_value(report, &package.dir), &package.label))
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    PluginCheckPlugin {
+        name: ext.name.clone(),
+        active: true,
+        activation_requirement: None,
+        active_in: Some(active.iter().map(|package| package.label.clone()).collect()),
+        manifest_rules: Some(rules),
+    }
+}
+
+/// Merge the reports of two copies of one plugin. The plugin is active when a
+/// copy is active, and each package and each rule result appears one time.
+fn merge_copies(mut first: PluginCheckPlugin, second: PluginCheckPlugin) -> PluginCheckPlugin {
+    if !second.active {
+        return first;
+    }
+    if !first.active {
+        return second;
+    }
+    fn add_missing<T: PartialEq>(to: &mut Option<Vec<T>>, from: Option<Vec<T>>) {
+        let to = to.get_or_insert_default();
+        for item in from.into_iter().flatten() {
+            if !to.contains(&item) {
+                to.push(item);
+            }
+        }
+    }
+    add_missing(&mut first.active_in, second.active_in);
+    add_missing(&mut first.manifest_rules, second.manifest_rules);
+    first
+}
+
+/// Build the report of one `manifestEntries` rule, enriching each seeded
 /// entry with `path_exists` and appending the check-only `seeded-paths-missing`
 /// warning when a rule seeded entries but none exist on disk.
-fn rule_value(report: &RuleReport, root: &Path) -> Value {
+fn rule_value(report: &RuleReport, root: &Path) -> PluginCheckRule {
     let mut any_seeded = false;
     let mut any_exists = false;
-    let matched: Vec<Value> = report
+    let matched = report
         .matched
         .iter()
-        .map(|manifest| {
-            let seeded: Vec<Value> = manifest
+        .map(|manifest| PluginCheckManifest {
+            path: manifest.path.clone(),
+            when_passed: manifest.when_passed,
+            seeded: manifest
                 .seeded
                 .iter()
                 .map(|entry| {
-                    let exists = entry_path_exists(root, entry);
+                    let path_exists = entry_path_exists(root, entry);
                     any_seeded = true;
-                    any_exists |= exists;
-                    json!({ "path": entry, "path_exists": exists })
+                    any_exists |= path_exists;
+                    PluginCheckSeededEntry {
+                        path: entry.clone(),
+                        path_exists,
+                    }
                 })
-                .collect();
-            json!({
-                "path": manifest.path,
-                "when_passed": manifest.when_passed,
-                "seeded": seeded,
-            })
+                .collect(),
         })
         .collect();
 
-    let mut warnings: Vec<Value> = report.warnings.iter().map(warning_value).collect();
+    let mut warnings: Vec<PluginCheckWarning> = report.warnings.iter().map(warning_value).collect();
     if any_seeded && !any_exists {
         warnings.push(warning_value(&CheckWarning {
             kind: WarningKind::SeededPathsMissing,
@@ -158,60 +300,59 @@ fn rule_value(report: &RuleReport, root: &Path) -> Value {
             entry: None,
         }));
     }
-    warnings.sort_by(|a, b| warning_kind(a).cmp(warning_kind(b)));
+    warnings.sort_by(|a, b| a.kind.cmp(b.kind));
 
-    json!({
-        "manifests": report.manifests,
-        "manifests_matched": report.manifests_matched,
-        "matched": matched,
-        "warnings": warnings,
-    })
+    PluginCheckRule {
+        manifests: report.manifests.clone(),
+        manifests_matched: report.manifests_matched.clone(),
+        matched,
+        warnings,
+        package: None,
+    }
 }
 
-fn warning_kind(warning: &Value) -> &str {
-    warning.get("kind").and_then(Value::as_str).unwrap_or("")
-}
-
-/// Serialize a warning as `{ kind, <typed slot> }` (agents read the slot their
+/// Convert a warning to `{ kind, <typed slot> }` (agents read the slot their
 /// `kind` implies rather than parsing prose).
-fn warning_value(warning: &CheckWarning) -> Value {
-    let mut value = json!({ "kind": warning.kind.as_kebab() });
-    if let Some(glob) = &warning.glob {
-        value["glob"] = json!(glob);
+fn warning_value(warning: &CheckWarning) -> PluginCheckWarning {
+    PluginCheckWarning {
+        kind: warning.kind.as_kebab(),
+        glob: warning.glob.clone(),
+        field_path: warning.field_path.clone(),
+        manifest: warning.manifest.clone(),
+        entry: warning.entry.clone(),
+        limit: warning.kind.expansion_limit(),
     }
-    if let Some(field_path) = &warning.field_path {
-        value["field_path"] = json!(field_path);
-    }
-    if let Some(manifest) = &warning.manifest {
-        value["manifest"] = json!(manifest);
-    }
-    if let Some(entry) = &warning.entry {
-        value["entry"] = json!(entry);
-    }
-    if let Some(limit) = warning.kind.expansion_limit() {
-        value["limit"] = json!(limit);
-    }
-    value
 }
 
 /// Whether a seeded entry glob (`public/index.{ts,tsx}`) matches any file on
 /// disk. Brace groups are expanded first (the `glob` crate does not support
 /// them); wildcard expansions are checked via `glob::glob`, literal ones via a
 /// direct stat.
+/// An expansion that is absolute or has a `..` segment never matches, so the
+/// probe stays below `root`.
 fn entry_path_exists(root: &Path, entry: &str) -> bool {
+    let base = fallow_config::project_scope_base(root);
     expand_braces(entry).iter().any(|pattern| {
+        if fallow_config::glob_validation::validate_user_path(pattern, "entry").is_err() {
+            return false;
+        }
         if pattern.contains(['*', '?', '[']) {
-            fallow_config::glob_validation::expand_disk_glob(root, pattern)
-                .is_some_and(|mut paths| paths.next().is_some())
+            // A match through a link that leaves the read scope does not
+            // count.
+            fallow_config::glob_validation::expand_disk_glob(root, pattern).is_some_and(|paths| {
+                paths
+                    .filter_map(Result::ok)
+                    .any(|path| fallow_io::read_guard::is_inside_root(&base, &path))
+            })
         } else {
-            root.join(pattern).exists()
+            fallow_io::read_guard::is_inside_root(&base, &root.join(pattern))
         }
     })
 }
 
 /// Expand `{a,b}` brace groups into their cartesian product. `index.{ts,tsx}`
 /// yields `index.ts`, `index.tsx`; a pattern with no braces yields itself.
-fn expand_braces(pattern: &str) -> Vec<String> {
+pub fn expand_braces(pattern: &str) -> Vec<String> {
     let Some(open) = pattern.find('{') else {
         return vec![pattern.to_string()];
     };
@@ -274,72 +415,47 @@ fn describe_detection(detection: &PluginDetection) -> String {
 
 /// Human output: a per-plugin summary with a loud warning-count line so a
 /// warning is impossible to miss on the exit-0 advisory path.
-fn print_human(doc: &Value) {
-    let plugins = doc.get("plugins").and_then(Value::as_array);
-    let Some(plugins) = plugins else {
-        return;
-    };
-    if plugins.is_empty() {
-        println!("No external plugins found in the resolved config.");
+fn print_human(doc: &PluginCheckOutput) {
+    if doc.plugins.is_empty() {
+        outln!("No external plugins found in the resolved config.");
         return;
     }
     let mut total_warnings = 0usize;
-    for plugin in plugins {
-        let name = plugin_name(plugin);
-        let active = plugin
-            .get("active")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        if !active {
-            let reason = plugin
-                .get("activation_requirement")
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            println!("plugin '{name}': INACTIVE ({reason})");
+    for plugin in &doc.plugins {
+        let name = &plugin.name;
+        if !plugin.active {
+            let reason = plugin.activation_requirement.as_deref().unwrap_or("");
+            outln!("plugin '{name}': INACTIVE ({reason})");
             continue;
         }
-        let rules = plugin.get("manifest_rules").and_then(Value::as_array);
-        let rules = rules.map_or(&[][..], |r| r.as_slice());
+        let rules = plugin.manifest_rules.as_deref().unwrap_or_default();
         if rules.is_empty() {
-            println!("plugin '{name}': active, 0 manifestEntries rules");
+            outln!("plugin '{name}': active, 0 manifestEntries rules");
             continue;
         }
         for rule in rules {
-            let glob = rule.get("manifests").and_then(Value::as_str).unwrap_or("");
-            let matched = rule
-                .get("manifests_matched")
-                .and_then(Value::as_array)
-                .map_or(0, Vec::len);
-            let seeded: usize = rule
-                .get("matched")
-                .and_then(Value::as_array)
-                .map_or(0, |ms| {
-                    ms.iter()
-                        .filter_map(|m| m.get("seeded").and_then(Value::as_array))
-                        .map(Vec::len)
-                        .sum()
-                });
-            let warnings = rule.get("warnings").and_then(Value::as_array);
-            let warn_count = warnings.map_or(0, Vec::len);
+            let glob = &rule.manifests;
+            let matched = rule.manifests_matched.len();
+            let seeded: usize = rule.matched.iter().map(|m| m.seeded.len()).sum();
+            let warn_count = rule.warnings.len();
             total_warnings += warn_count;
-            println!(
-                "plugin '{name}': rule '{glob}' matched {matched} manifest(s), seeded {seeded} \
-                 entry pattern(s), {warn_count} warning(s)"
+            let package = rule.package.as_deref().unwrap_or("the root");
+            outln!(
+                "plugin '{name}' in {package}: rule '{glob}' matched {matched} manifest(s), \
+                 seeded {seeded} entry pattern(s), {warn_count} warning(s)"
             );
-            if let Some(warnings) = warnings {
-                for warning in warnings {
-                    println!("    ! {}", human_warning(warning));
-                }
+            for warning in &rule.warnings {
+                outln!("    ! {}", human_warning(warning));
             }
         }
     }
     if total_warnings == 0 {
         // Colored for the TTY human (impossible-to-miss pass/fail); `colored`
         // auto-disables on non-TTY / NO_COLOR, so the agent-pipe stays plain.
-        println!("\n{}", "0 warnings.".green());
+        outln!("\n{}", "0 warnings.".green());
     } else {
         let plural = if total_warnings == 1 { "" } else { "s" };
-        println!(
+        outln!(
             "\n{}",
             format!(
                 "{total_warnings} warning{plural} above. Fix them so your plugin seeds what you \
@@ -351,58 +467,47 @@ fn print_human(doc: &Value) {
 }
 
 /// A one-line human remediation for a warning.
-fn human_warning(warning: &Value) -> String {
-    let kind = warning_kind(warning);
-    let slot = |key: &str| warning.get(key).and_then(Value::as_str).unwrap_or("");
-    match kind {
+fn human_warning(warning: &PluginCheckWarning) -> String {
+    let glob = warning.glob.as_deref().unwrap_or("");
+    let field_path = warning.field_path.as_deref().unwrap_or("");
+    let manifest = warning.manifest.as_deref().unwrap_or("");
+    let entry = warning.entry.as_deref().unwrap_or("");
+    let limit = warning.limit.unwrap_or(0);
+    match warning.kind {
         "manifests-matched-none" => format!(
-            "manifests-matched-none: glob '{}' matched no files. Check the glob and whether the \
-             manifests are under an ignored directory.",
-            slot("glob")
+            "manifests-matched-none: glob '{glob}' matched no files. Check the glob and whether the \
+             manifests are under an ignored directory."
         ),
         "when-excluded-all" => format!(
-            "when-excluded-all: the 'when' gate excluded every manifest matched by '{}'. \
-             Loosen the gate or check the field values.",
-            slot("glob")
+            "when-excluded-all: the 'when' gate excluded every manifest matched by '{glob}'. \
+             Loosen the gate or check the field values."
         ),
         "field-path-unresolved" => format!(
-            "field-path-unresolved: field path '{}' resolved in no matched manifest. Likely a \
-             typo in a 'when' key or a ${{...}} interpolation.",
-            slot("field_path")
+            "field-path-unresolved: field path '{field_path}' resolved in no matched manifest. Likely a \
+             typo in a 'when' key or a ${{...}} interpolation."
         ),
         "entries-empty" => format!(
-            "entries-empty: rule for '{}' has an empty 'entries' list; it seeds nothing.",
-            slot("glob")
+            "entries-empty: rule for '{glob}' has an empty 'entries' list; it seeds nothing."
         ),
         "manifest-parse-failed" => format!(
-            "manifest-parse-failed: manifest '{}' could not be read or parsed using the rule's \
-             declared format.",
-            slot("manifest")
+            "manifest-parse-failed: manifest '{manifest}' could not be read or parsed using the rule's \
+             declared format."
         ),
         "field-values-limit-exceeded" => format!(
-            "field-values-limit-exceeded: field path '{}' in manifest '{}' exceeded the value \
-             limit of {}; reduce the manifest array or split the rule.",
-            slot("field_path"),
-            slot("manifest"),
-            warning.get("limit").and_then(Value::as_u64).unwrap_or(0)
+            "field-values-limit-exceeded: field path '{field_path}' in manifest '{manifest}' exceeded the value \
+             limit of {limit}; reduce the manifest array or split the rule."
         ),
         "entry-expansion-limit-exceeded" => format!(
-            "entry-expansion-limit-exceeded: template '{}' in manifest '{}' exceeded the concrete \
-             entry limit of {}; reduce its interpolation fan-out.",
-            slot("entry"),
-            slot("manifest"),
-            warning.get("limit").and_then(Value::as_u64).unwrap_or(0)
+            "entry-expansion-limit-exceeded: template '{entry}' in manifest '{manifest}' exceeded the concrete \
+             entry limit of {limit}; reduce its interpolation fan-out."
         ),
         "entry-outside-root" => format!(
-            "entry-outside-root: entry '{}' (from '{}') resolved outside the project root and was \
-             skipped.",
-            slot("entry"),
-            slot("manifest")
+            "entry-outside-root: entry '{entry}' (from '{manifest}') resolved outside the project root and was \
+             skipped."
         ),
         "seeded-paths-missing" => format!(
-            "seeded-paths-missing: rule for '{}' seeded entries but none exist on disk. The \
-             ${{...}} interpolation likely resolved to the wrong directory.",
-            slot("glob")
+            "seeded-paths-missing: rule for '{glob}' seeded entries but none exist on disk. The \
+             ${{...}} interpolation likely resolved to the wrong directory."
         ),
         other => other.to_string(),
     }
@@ -411,6 +516,64 @@ fn human_warning(warning: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg_attr(miri, ignore = "tempdir is blocked by Miri isolation")]
+    fn entry_brace_expansions_never_probe_outside_the_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("project");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(dir.path().join("outside.txt"), "").unwrap();
+        let absolute = dir.path().join("outside.txt");
+        assert!(!entry_path_exists(&root, "{..,x}/outside.txt"));
+        assert!(!entry_path_exists(
+            &root,
+            &format!("{{{},x}}", absolute.display())
+        ));
+        assert!(!entry_path_exists(&root, "{..,x}/outside.*"));
+        std::fs::write(root.join("inside.ts"), "").unwrap();
+        assert!(entry_path_exists(&root, "inside.{js,ts}"));
+    }
+
+    fn test_run(root: &Path) -> fallow_engine::resolved_run::ResolvedRun {
+        crate::cli_production::benchmark_run(root, fallow_config::CommandKind::PluginCheck, 1)
+            .expect("fixture run")
+    }
+
+    /// A seeded entry through a directory link out of the root does not
+    /// exist for the check.
+    #[test]
+    #[cfg(unix)]
+    fn entry_path_exists_skips_a_link_out_of_the_root() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let root = dir.path().join("project");
+        let outside = dir.path().join("elsewhere");
+        std::fs::create_dir_all(&root).expect("mkdir");
+        std::fs::create_dir_all(&outside).expect("mkdir");
+        std::fs::write(outside.join("index.ts"), "").expect("write");
+        std::os::unix::fs::symlink(&outside, root.join("linked")).expect("link");
+
+        assert!(!entry_path_exists(&root, "linked/*.ts"));
+        assert!(!entry_path_exists(&root, "linked/index.ts"));
+    }
+
+    /// A seeded entry that links to a shared file of the Git work tree above
+    /// the root exists for the check.
+    #[test]
+    #[cfg(unix)]
+    fn entry_path_exists_follows_a_link_into_the_work_tree() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let top = dir.path().join("repo");
+        let root = top.join("packages/app");
+        std::fs::create_dir_all(&root).expect("mkdir");
+        std::fs::create_dir(top.join(".git")).expect("mkdir");
+        std::fs::write(top.join("jest.base.js"), "").expect("write");
+        std::os::unix::fs::symlink("../../jest.base.js", root.join("jest.config.js"))
+            .expect("link");
+
+        assert!(entry_path_exists(&root, "jest.config.js"));
+        assert!(entry_path_exists(&root, "jest.config.*"));
+    }
 
     #[test]
     fn expand_braces_single_group() {
@@ -508,6 +671,7 @@ mod tests {
             manifest: None,
             entry: None,
         });
+        let w = serde_json::to_value(w).expect("warning should serialize");
         assert_eq!(w["kind"], "field-path-unresolved");
         assert_eq!(w["field_path"], "plugin.typo");
         assert!(w.get("glob").is_none());
@@ -531,7 +695,10 @@ mod tests {
 
     #[test]
     fn plugin_check_json_respects_explicit_style() {
-        let doc = json!({"kind": "plugin-check", "plugins": []});
+        let doc = PluginCheckOutput {
+            note: NOTE,
+            plugins: Vec::new(),
+        };
         let compact = render_plugin_check_json(&doc, crate::json_style::JsonStyle::Compact)
             .expect("compact plugin-check should serialize");
         let pretty = render_plugin_check_json(&doc, crate::json_style::JsonStyle::Pretty)
@@ -543,9 +710,14 @@ mod tests {
         );
         assert!(pretty.contains("\n  \""), "pretty JSON must be indented");
         assert_eq!(
-            serde_json::from_str::<Value>(&compact).unwrap(),
-            serde_json::from_str::<Value>(&pretty).unwrap(),
+            serde_json::from_str::<serde_json::Value>(&compact).unwrap(),
+            serde_json::from_str::<serde_json::Value>(&pretty).unwrap(),
         );
+    }
+
+    fn plugin_check_json(root: &Path) -> serde_json::Value {
+        let doc = build_plugin_check_doc(root, &test_run(root)).expect("build doc");
+        fallow_output::render_model(&doc, "plugin-check").expect("document should serialize")
     }
 
     fn manifest_fixture() -> std::path::PathBuf {
@@ -563,7 +735,8 @@ mod tests {
 
     #[test]
     fn doc_reports_active_manifest_plugin_seeded_entries() {
-        let doc = build_plugin_check_doc(&manifest_fixture()).expect("build doc");
+        let root = manifest_fixture();
+        let doc = plugin_check_json(&root);
         assert_eq!(doc["kind"], "plugin-check");
         let plugins = doc["plugins"].as_array().unwrap();
         let acme = plugins.iter().find(|p| p["name"] == "acme").unwrap();
@@ -606,7 +779,7 @@ mod tests {
         )
         .unwrap();
 
-        let doc = build_plugin_check_doc(root).expect("build doc");
+        let doc = plugin_check_json(root);
         let plugins = doc["plugins"].as_array().unwrap();
         let plugin = plugins.iter().find(|p| p["name"] == "x").unwrap();
         assert_eq!(
@@ -676,7 +849,7 @@ mod tests {
             std::fs::write(extension.join(path), "export {};").unwrap();
         }
 
-        let doc = build_plugin_check_doc(root).expect("build plugin-check document");
+        let doc = plugin_check_json(root);
         let plugin = doc["plugins"]
             .as_array()
             .unwrap()

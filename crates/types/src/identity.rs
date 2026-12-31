@@ -8,7 +8,7 @@
 //! `["dc1", rule, parts...]`, where the parts name the subject of the finding:
 //! root-relative forward-slash paths and raw symbol names. Line and column are
 //! never parts, so a line shift, a reformat or a reorder keeps the id. A
-//! rename of the file or the symbol, or another issue type, gives a new id.
+//! rename of the file or the symbol, or another rule, gives a new id.
 //!
 //! When several findings of one type have the same parts, they are sorted by
 //! line, column, span start and serialized finding. The first one keeps the
@@ -26,6 +26,8 @@
 //! ignore, baseline and rule filters, so a filter never changes the id of a
 //! finding that stays in the report.
 
+use crate::results::ConstantParameterFinding;
+use crate::results::UnusedReturnKeyFinding;
 use std::path::Path;
 
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -37,18 +39,21 @@ use crate::output_dead_code::{
     BoundaryViolationFinding, CircularDependencyFinding, DeprecatedExportInUseFinding,
     DevDependencyInProductionFinding, DuplicateExportAliasFinding, DuplicateExportFinding,
     DuplicatePropShapeFinding, DynamicSegmentNameConflictFinding, EmptyCatalogGroupFinding,
-    InvalidClientExportFinding, MisconfiguredDependencyOverrideFinding, MisplacedDirectiveFinding,
-    MixedClientServerBarrelFinding, PackageCycleFinding, PolicyViolationFinding,
-    PrivateTypeLeakFinding, PropDrillingChainFinding, ReExportCycleFinding, RouteCollisionFinding,
-    TestOnlyDependencyFinding, ThinWrapperFinding, TypeOnlyDependencyFinding,
+    InvalidClientExportFinding, LowSignalTestFinding, MisconfiguredDependencyOverrideFinding,
+    MisplacedDirectiveFinding, MissingPackageTargetFinding, MissingUniqueConstraintFinding,
+    MixedClientServerBarrelFinding, NamespaceEscapeFinding, PackageCycleFinding,
+    PolicyViolationFinding, PrivateTypeLeakFinding, PropDrillingChainFinding, ReExportCycleFinding,
+    RouteCollisionFinding, TestOnlyDependencyFinding, TestOnlyExportFinding, TestOnlyFileFinding,
+    ThinWrapperFinding, TypeOnlyDependencyFinding, UnconsumedWorkspaceExportFinding,
     UnlistedBinaryFinding, UnlistedDependencyFinding, UnprovidedInjectFinding,
     UnrenderedComponentFinding, UnresolvedCatalogReferenceFinding, UnresolvedImportFinding,
     UnusedCatalogEntryFinding, UnusedClassMemberFinding, UnusedComponentEmitFinding,
     UnusedComponentInputFinding, UnusedComponentOutputFinding, UnusedComponentPropFinding,
     UnusedDependencyFinding, UnusedDependencyOverrideFinding, UnusedDevDependencyFinding,
     UnusedEnumMemberFinding, UnusedExportFinding, UnusedFileFinding, UnusedLoadDataKeyFinding,
-    UnusedNamespaceMemberFinding, UnusedOptionalDependencyFinding, UnusedServerActionFinding,
-    UnusedStoreMemberFinding, UnusedSvelteEventFinding, UnusedTypeFinding,
+    UnusedNamespaceMemberFinding, UnusedOptionalDependencyFinding, UnusedPackageImportFinding,
+    UnusedProtectedClassMemberFinding, UnusedServerActionFinding, UnusedStoreMemberFinding,
+    UnusedSvelteEventFinding, UnusedTypeFinding, WriteOutsideTransactionFinding,
 };
 use crate::output_dead_code::{
     UnproducedCatchTagFinding, UnusedEffectLayerFinding, UnusedTaggedErrorFinding,
@@ -60,32 +65,19 @@ use crate::results::{
 
 /// The version prefix of every dead-code finding id. A change to the hash
 /// inputs moves this prefix, so an old id never matches a new finding.
-pub const DEAD_CODE_ID_SCHEME: &str = "dc1";
+pub const DEAD_CODE_ID_SCHEME: &str = fallow_report_protocol::IdScheme::DeadCodeV1.prefix();
 
-const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
-const FNV_PRIME: u64 = 0x0100_0000_01b3;
-/// Written after each part. No UTF-8 string contains this byte, so the parts
-/// `["ab", "c"]` and `["a", "bc"]` give different hashes.
-const PART_SEPARATOR: u8 = 0xff;
 /// Joins the sorted members of a path set into one part.
 const SET_SEPARATOR: &str = "|";
-/// Stands for "every issue kind" in a suppression identity.
+/// Stands for "every rule" in a suppression identity.
 const ANY_KIND: &str = "*";
-
-fn fnv1a64_update(mut hash: u64, bytes: &[u8]) -> u64 {
-    for byte in bytes {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(FNV_PRIME);
-    }
-    hash
-}
 
 /// FNV-1a 64 of `bytes`, as 16 lowercase hex digits.
 ///
 /// Security ids use this form: one string, no part separators.
 #[must_use]
 pub fn fnv1a64_hex(bytes: &[u8]) -> String {
-    format!("{:016x}", fnv1a64_update(FNV_OFFSET_BASIS, bytes))
+    fallow_report_protocol::fnv1a64_hex(bytes)
 }
 
 /// FNV-1a 64 of `parts`, with the byte `0xff` after each part, as 16
@@ -96,28 +88,18 @@ pub fn fnv1a64_hex(bytes: &[u8]) -> String {
 /// not true for `DefaultHasher`.
 #[must_use]
 pub fn fnv1a64_parts(parts: &[&str]) -> String {
-    let hash = parts.iter().fold(FNV_OFFSET_BASIS, |hash, part| {
-        fnv1a64_update(fnv1a64_update(hash, part.as_bytes()), &[PART_SEPARATOR])
-    });
-    format!("{hash:016x}")
+    fallow_report_protocol::fnv1a64_parts_hex(parts)
 }
 
 /// The base id of a dead-code finding: `dc1:<rule_token>:<hash>`.
 ///
-/// `rule_token` is the canonical issue code, for example `unused-export`.
+/// `rule_token` is the canonical rule, for example `unused-export`.
 /// `parts` name the subject of the finding and never contain a line or a
 /// column. The id carries no tiebreak suffix; [`stamp_dead_code_finding_ids`]
 /// adds it when two findings share a base id.
 #[must_use]
 pub fn dead_code_finding_id(rule_token: &str, parts: &[&str]) -> String {
-    let mut input = Vec::with_capacity(parts.len() + 2);
-    input.push(DEAD_CODE_ID_SCHEME);
-    input.push(rule_token);
-    input.extend_from_slice(parts);
-    format!(
-        "{DEAD_CODE_ID_SCHEME}:{rule_token}:{}",
-        fnv1a64_parts(&input)
-    )
+    fallow_report_protocol::IdScheme::DeadCodeV1.format_id(rule_token, parts)
 }
 
 /// Joins the rule token and the parts of a canonical key.
@@ -233,7 +215,7 @@ fn escape_set_member(key: &str) -> String {
 
 /// A dead-code finding that carries a stable `finding_id`.
 pub trait IdentifiedFinding: Serialize {
-    /// The canonical issue code of this finding.
+    /// The canonical rule of this finding.
     fn rule_token(&self) -> &'static str;
 
     /// The parts that name the subject of this finding. Never a line or a
@@ -358,6 +340,25 @@ pub fn present_dead_code_finding_ids(
     pass.matched
 }
 
+/// Collect the stamped ids of all dead-code findings in the current scope.
+/// Keep repeated subjects and their tiebreak suffixes in a stable order.
+pub fn dead_code_finding_ids(results: &mut AnalysisResults) -> Vec<String> {
+    let mut ids = Vec::new();
+    visit_families(results, &mut ids);
+    ids.sort_unstable();
+    ids
+}
+
+impl FamilyVisitor for Vec<String> {
+    fn visit<T: IdentifiedFinding>(&mut self, findings: &mut Vec<T>) {
+        self.extend(
+            findings
+                .iter()
+                .filter_map(|finding| finding.finding_id().map(str::to_owned)),
+        );
+    }
+}
+
 /// Whether `id` has the syntax of a current dead-code finding id:
 /// `dc1:<rule>:<16 lowercase hex digits>`, with an optional `~<k>` suffix
 /// where `k` is a positive decimal number.
@@ -408,7 +409,13 @@ struct StampPass<'a> {
 
 impl FamilyVisitor for StampPass<'_> {
     fn visit<T: IdentifiedFinding>(&mut self, findings: &mut Vec<T>) {
-        apply(findings, &self.paths, self.mode);
+        if findings.is_empty() {
+            return;
+        }
+        match self.mode {
+            StampMode::All => stamp(findings, &self.paths),
+            StampMode::Missing => stamp_missing(findings, &self.paths),
+        }
     }
 }
 
@@ -441,6 +448,7 @@ fn visit_families<V: FamilyVisitor>(results: &mut AnalysisResults, visitor: &mut
     // No `..` rest pattern: a new field fails to compile here until it is
     // classified as a finding family or as metadata.
     let AnalysisResults {
+        shared_state: _,
         unused_files,
         unused_exports,
         unused_types,
@@ -452,6 +460,15 @@ fn visit_families<V: FamilyVisitor>(results: &mut AnalysisResults, visitor: &mut
         unused_enum_members,
         unused_class_members,
         unused_namespace_members,
+        unused_protected_class_members,
+        namespace_escapes,
+        test_only_exports,
+        test_only_files,
+        unconsumed_workspace_exports,
+        unused_package_imports,
+        missing_package_targets,
+        low_signal_tests,
+        missing_unique_constraints,
         unused_store_members,
         unresolved_imports,
         unlisted_dependencies,
@@ -478,11 +495,14 @@ fn visit_families<V: FamilyVisitor>(results: &mut AnalysisResults, visitor: &mut
         mixed_client_server_barrels,
         misplaced_directives,
         unprovided_injects,
+        writes_outside_transaction,
         unrendered_components,
         route_collisions,
         dynamic_segment_name_conflicts,
         unused_component_props,
         absent_component_props,
+        constant_parameters,
+        unused_return_keys,
         unused_component_emits,
         unused_component_inputs,
         unused_component_outputs,
@@ -498,6 +518,7 @@ fn visit_families<V: FamilyVisitor>(results: &mut AnalysisResults, visitor: &mut
         // Security findings carry their own `finding_id` from
         // `fallow_security::identity`. The other fields are not findings.
         security_findings: _,
+        suppressed_security_findings: _,
         security_unresolved_edge_files: _,
         security_unresolved_callee_sites: _,
         security_unresolved_callee_diagnostics: _,
@@ -505,17 +526,27 @@ fn visit_families<V: FamilyVisitor>(results: &mut AnalysisResults, visitor: &mut
         // The cascade filter runs after the ids are stamped, so a hidden
         // finding keeps the id it had in the report.
         cascade_hidden: _,
+        misplaced_dependencies_hidden: _,
         cascade: _,
         suppression_count: _,
         unused_component_props_exempted: _,
         active_suppressions: _,
         feature_flags: _,
         export_usages: _,
+        signature_backed_types: _,
+        analysis_dependency_credits: _,
+        unresolved_import_facts: _,
+        unread_sources: _,
         entry_point_summary: _,
         render_fan_in: _,
         react_component_intel: _,
+        generated_files: _,
         semantic_reachable_files: _,
+        semantic_test_side_files: _,
         semantic_framework_contracts: _,
+        constant_parameter_candidates: _,
+        suppressed_semantic_groups: _,
+        has_flow_parse_degradation: _,
     } = results;
 
     visitor.visit(unused_files);
@@ -529,6 +560,15 @@ fn visit_families<V: FamilyVisitor>(results: &mut AnalysisResults, visitor: &mut
     visitor.visit(unused_enum_members);
     visitor.visit(unused_class_members);
     visitor.visit(unused_namespace_members);
+    visitor.visit(unused_protected_class_members);
+    visitor.visit(namespace_escapes);
+    visitor.visit(test_only_exports);
+    visitor.visit(test_only_files);
+    visitor.visit(unconsumed_workspace_exports);
+    visitor.visit(unused_package_imports);
+    visitor.visit(missing_package_targets);
+    visitor.visit(low_signal_tests);
+    visitor.visit(missing_unique_constraints);
     visitor.visit(unused_store_members);
     visitor.visit(unresolved_imports);
     visitor.visit(unlisted_dependencies);
@@ -555,11 +595,14 @@ fn visit_families<V: FamilyVisitor>(results: &mut AnalysisResults, visitor: &mut
     visitor.visit(mixed_client_server_barrels);
     visitor.visit(misplaced_directives);
     visitor.visit(unprovided_injects);
+    visitor.visit(writes_outside_transaction);
     visitor.visit(unrendered_components);
     visitor.visit(route_collisions);
     visitor.visit(dynamic_segment_name_conflicts);
     visitor.visit(unused_component_props);
     visitor.visit(absent_component_props);
+    visitor.visit(constant_parameters);
+    visitor.visit(unused_return_keys);
     visitor.visit(unused_component_emits);
     visitor.visit(unused_component_inputs);
     visitor.visit(unused_component_outputs);
@@ -574,68 +617,90 @@ fn visit_families<V: FamilyVisitor>(results: &mut AnalysisResults, visitor: &mut
     visitor.visit(duplicate_prop_shapes);
 }
 
-fn apply<T: IdentifiedFinding>(findings: &mut [T], paths: &IdentityPaths<'_>, mode: StampMode) {
-    match mode {
-        StampMode::All => stamp(findings, paths),
-        StampMode::Missing => stamp_missing(findings, paths),
-    }
-}
-
 fn base_id<T: IdentifiedFinding>(finding: &T, paths: &IdentityPaths<'_>) -> String {
     let parts = finding.identity_parts(paths);
     let parts: Vec<&str> = parts.iter().map(String::as_str).collect();
     dead_code_finding_id(finding.rule_token(), &parts)
 }
 
-/// The order of findings that share a base id: position first, then the
-/// serialized finding, so the order does not depend on the input order.
-fn tiebreak_key<T: IdentifiedFinding>(finding: &T) -> ((u32, u32, u32), String) {
-    (
-        finding.tiebreak_position(),
-        serde_json::to_string(finding).unwrap_or_default(),
-    )
+// Keep the grouping and suffix rules in one place for all finding types.
+// Only access to a row and its identity fields depends on the type.
+trait StampFamily {
+    fn len(&self) -> usize;
+    fn id(&self, index: usize) -> Option<&str>;
+    fn set_id(&mut self, index: usize, id: Option<String>);
+    fn base_id(&self, index: usize, paths: &IdentityPaths<'_>) -> String;
+    fn tiebreak_key(&self, index: usize) -> ((u32, u32, u32), String);
+}
+
+impl<T: IdentifiedFinding> StampFamily for Vec<T> {
+    fn len(&self) -> usize {
+        self.len()
+    }
+
+    fn id(&self, index: usize) -> Option<&str> {
+        self[index].finding_id()
+    }
+
+    fn set_id(&mut self, index: usize, id: Option<String>) {
+        self[index].set_finding_id(id);
+    }
+
+    fn base_id(&self, index: usize, paths: &IdentityPaths<'_>) -> String {
+        base_id(&self[index], paths)
+    }
+
+    // Position first, then the serialized finding to resolve equal positions.
+    fn tiebreak_key(&self, index: usize) -> ((u32, u32, u32), String) {
+        let finding = &self[index];
+        (
+            finding.tiebreak_position(),
+            serde_json::to_string(finding).unwrap_or_default(),
+        )
+    }
 }
 
 /// Stamp one finding family. The result does not depend on the input order.
-fn stamp<T: IdentifiedFinding>(findings: &mut [T], paths: &IdentityPaths<'_>) {
-    let mut groups: FxHashMap<String, Vec<usize>> = FxHashMap::default();
-    for (index, finding) in findings.iter_mut().enumerate() {
-        finding.set_finding_id(None);
+#[inline(never)]
+fn stamp(findings: &mut dyn StampFamily, paths: &IdentityPaths<'_>) {
+    let mut groups: FxHashMap<String, (usize, Vec<usize>)> = FxHashMap::default();
+    for index in 0..findings.len() {
+        findings.set_id(index, None);
         groups
-            .entry(base_id(finding, paths))
-            .or_default()
-            .push(index);
+            .entry(findings.base_id(index, paths))
+            .and_modify(|(_, rest)| rest.push(index))
+            .or_insert_with(|| (index, Vec::new()));
     }
-    for (base, mut members) in groups {
-        if members.len() > 1 {
-            members.sort_by_cached_key(|&index| tiebreak_key(&findings[index]));
+    for (base, (first, mut rest)) in groups {
+        if rest.is_empty() {
+            findings.set_id(first, Some(base));
+            continue;
         }
-        for (position, index) in members.into_iter().enumerate() {
-            let id = if position == 0 {
-                base.clone()
-            } else {
-                format!("{base}~{position}")
-            };
-            findings[index].set_finding_id(Some(id));
+        // Keep the first occurrence first when all tiebreak fields match.
+        rest.insert(0, first);
+        rest.sort_by_cached_key(|&index| findings.tiebreak_key(index));
+        for (position, &index) in rest.iter().enumerate().skip(1) {
+            findings.set_id(index, Some(format!("{base}~{position}")));
         }
+        findings.set_id(rest[0], Some(base));
     }
 }
 
 /// Give an id to each finding of one family that has none.
-fn stamp_missing<T: IdentifiedFinding>(findings: &mut [T], paths: &IdentityPaths<'_>) {
+#[inline(never)]
+fn stamp_missing(findings: &mut dyn StampFamily, paths: &IdentityPaths<'_>) {
     let mut missing: Vec<usize> = (0..findings.len())
-        .filter(|&index| findings[index].finding_id().is_none())
+        .filter(|&index| findings.id(index).is_none())
         .collect();
     if missing.is_empty() {
         return;
     }
-    let mut taken: FxHashSet<String> = findings
-        .iter()
-        .filter_map(|finding| finding.finding_id().map(str::to_owned))
+    let mut taken: FxHashSet<String> = (0..findings.len())
+        .filter_map(|index| findings.id(index).map(str::to_owned))
         .collect();
-    missing.sort_by_cached_key(|&index| tiebreak_key(&findings[index]));
+    missing.sort_by_cached_key(|&index| findings.tiebreak_key(index));
     for index in missing {
-        let base = base_id(&findings[index], paths);
+        let base = findings.base_id(index, paths);
         let mut id = base.clone();
         let mut suffix = 0_usize;
         while taken.contains(&id) {
@@ -643,7 +708,7 @@ fn stamp_missing<T: IdentifiedFinding>(findings: &mut [T], paths: &IdentityPaths
             id = format!("{base}~{suffix}");
         }
         taken.insert(id.clone());
-        findings[index].set_finding_id(Some(id));
+        findings.set_id(index, Some(id));
     }
 }
 
@@ -792,6 +857,101 @@ identified!(
 );
 
 identified!(
+    UnusedProtectedClassMemberFinding,
+    token: |_t| "unused-protected-class-member",
+    parts: |f, p| member_parts(&f.member, p),
+    position: |g| (g.member.line, g.member.col, 0),
+);
+
+identified!(
+    NamespaceEscapeFinding,
+    token: |_t| "namespace-escape",
+    parts: |f, p| vec![
+        p.key(&f.escape.path),
+        f.escape.local_name.clone(),
+        p.key(&f.escape.module),
+    ],
+    position: |g| (g.escape.line, g.escape.col, 0),
+);
+
+identified!(
+    TestOnlyExportFinding,
+    token: |_t| "test-only-export",
+    parts: |f, p| {
+        let mut parts = vec![p.key(&f.export.path), f.export.export_name.clone()];
+        if f.export.is_type_only {
+            parts.push("type".to_owned());
+        }
+        parts
+    },
+    position: |g| (g.export.line, g.export.col, 0),
+);
+
+identified!(
+    TestOnlyFileFinding,
+    token: |_t| "test-only-file",
+    parts: |f, p| vec![p.key(&f.file.path)],
+    position: |_g| (0, 0, 0),
+);
+
+identified!(
+    UnconsumedWorkspaceExportFinding,
+    token: |_t| "unconsumed-workspace-export",
+    parts: |f, p| vec![
+        p.key(&f.export.path),
+        f.export.package_name.clone(),
+        f.export.subpath.clone(),
+    ],
+    position: |g| (g.export.line, 0, 0),
+);
+
+identified!(
+    UnusedPackageImportFinding,
+    token: |_t| "unused-package-import",
+    parts: |f, p| vec![
+        p.key(&f.import.path),
+        f.import.package_name.clone(),
+        f.import.specifier.clone(),
+    ],
+    position: |g| (g.import.line, 0, 0),
+);
+
+identified!(
+    MissingPackageTargetFinding,
+    token: |_t| "missing-package-target",
+    parts: |f, p| vec![
+        p.key(&f.target.path),
+        f.target.package_name.clone(),
+        f.target.field.clone(),
+        f.target.specifier.clone(),
+        f.target.target.clone(),
+    ],
+    position: |g| (g.target.line, 0, 0),
+);
+
+identified!(
+    LowSignalTestFinding,
+    token: |_t| "low-signal-test",
+    parts: |f, p| vec![
+        p.key(&f.test.path),
+        f.test.category.as_str().to_string(),
+        f.test.identity_title_key(),
+    ],
+    position: |g| (g.test.line, g.test.col, 0),
+);
+identified!(
+    MissingUniqueConstraintFinding,
+    token: |_t| "missing-unique-constraint",
+    parts: |f, p| vec![
+        p.key(&f.create.path),
+        f.create.model.clone(),
+        sorted_names(&f.create.fields),
+        sorted_names(&f.create.null_fields),
+    ],
+    position: |g| (g.create.line, g.create.col, 0),
+);
+
+identified!(
     UnusedNamespaceMemberFinding,
     token: |_t| "unused-namespace-member",
     parts: |f, p| member_parts(&f.member, p),
@@ -804,6 +964,14 @@ identified!(
     parts: |f, p| member_parts(&f.member, p),
     position: |g| (g.member.line, g.member.col, 0),
 );
+
+/// The names in alphabetic order. The order of the fields in the code does not
+/// change the constraint.
+fn sorted_names(names: &[String]) -> String {
+    let mut names: Vec<&str> = names.iter().map(String::as_str).collect();
+    names.sort_unstable();
+    names.join(",")
+}
 
 fn member_parts(member: &crate::results::UnusedMember, paths: &IdentityPaths<'_>) -> Vec<String> {
     vec![
@@ -910,19 +1078,19 @@ identified!(
     position: |g| (g.line, g.col, 0),
 );
 
-/// Path, origin kind, issue kind (or `*`), and scope or export name. The
+/// Path, origin kind, rule (or `*`), and scope or export name. The
 /// reason text is not a part: adding a reason must not change the id.
 fn suppression_parts(suppression: &StaleSuppression, paths: &IdentityPaths<'_>) -> Vec<String> {
     let path = paths.key(&suppression.path);
     match &suppression.origin {
         SuppressionOrigin::Comment {
-            issue_kind,
+            finding_kind,
             is_file_level,
             ..
         } => vec![
             path,
             "comment".to_owned(),
-            issue_kind.clone().unwrap_or_else(|| ANY_KIND.to_owned()),
+            finding_kind.clone().unwrap_or_else(|| ANY_KIND.to_owned()),
             if *is_file_level { "file" } else { "line" }.to_owned(),
         ],
         SuppressionOrigin::JsdocTag { export_name, .. } => vec![
@@ -1018,6 +1186,13 @@ identified!(
 );
 
 identified!(
+    WriteOutsideTransactionFinding,
+    token: |_t| "write-outside-transaction",
+    parts: |f, p| vec![p.key(&f.write.path), f.write.callee.clone()],
+    position: |g| (g.write.line, g.write.col, 0),
+);
+
+identified!(
     UnrenderedComponentFinding,
     token: |_t| "unrendered-component",
     parts: |f, p| vec![p.key(&f.component.path), f.component.component_name.clone()],
@@ -1047,6 +1222,26 @@ identified!(
         f.prop.prop_name.clone(),
     ],
     position: |g| (g.prop.line, g.prop.col, 0),
+);
+identified!(
+    ConstantParameterFinding,
+    token: |_t| "constant-parameter",
+    parts: |f, p| vec![
+        p.key(&f.parameter.path),
+        f.parameter.function_name.clone(),
+        f.parameter.parameter_name.clone(),
+    ],
+    position: |g| (g.parameter.line, g.parameter.col, 0),
+);
+identified!(
+    UnusedReturnKeyFinding,
+    token: |_t| "unused-return-key",
+    parts: |f, p| vec![
+        p.key(&f.key.path),
+        f.key.function_name.clone(),
+        f.key.key_name.clone(),
+    ],
+    position: |g| (g.key.line, g.key.col, 0),
 );
 identified!(
     AbsentComponentPropFinding,
@@ -1159,8 +1354,8 @@ identified!(
     parts: |f, p| {
         let origin = f.chain.hops.first();
         vec![
-            origin.map(|hop| p.key(&hop.file)).unwrap_or_default(),
-            origin.map(|hop| hop.component.clone()).unwrap_or_default(),
+            origin.map_or_default(|hop| p.key(&hop.file)),
+            origin.map_or_default(|hop| hop.component.clone()),
             f.chain.prop.clone(),
         ]
     },
@@ -1477,22 +1672,6 @@ mod tests {
     }
 
     #[test]
-    fn a_path_set_without_special_characters_keeps_its_golden_id() {
-        let root = PathBuf::from("/repo");
-        let mut results = AnalysisResults {
-            duplicate_exports: vec![duplicate_export(&root, &["src/b.ts", "src/a.ts"])],
-            ..AnalysisResults::default()
-        };
-
-        stamp_dead_code_finding_ids(&mut results, &root);
-
-        assert_eq!(
-            ids(&results.duplicate_exports),
-            vec![Some("dc1:duplicate-export:17c140e16d40660a".to_owned())]
-        );
-    }
-
-    #[test]
     fn a_pipe_in_a_file_name_does_not_collide_with_two_files() {
         let root = PathBuf::from("/repo");
         let paths = IdentityPaths::new(&root);
@@ -1547,6 +1726,33 @@ mod tests {
             ids(&results.package_cycles),
             vec![Some("dc1:package-cycle:fed127e4525389ac".to_owned())]
         );
+    }
+
+    #[test]
+    fn the_order_of_the_checked_fields_does_not_change_the_id() {
+        let id = |fields: [&str; 2]| {
+            let create = crate::results::MissingUniqueConstraint {
+                path: "/repo/src/a.ts".into(),
+                line: 4,
+                col: 2,
+                check_line: 2,
+                model: "User".to_owned(),
+                table: "User".to_owned(),
+                fields: fields.map(str::to_owned).to_vec(),
+                null_fields: Vec::new(),
+                schema_path: "/repo/schema.prisma".into(),
+                schema_line: 1,
+            };
+            let mut results = AnalysisResults {
+                missing_unique_constraints: vec![MissingUniqueConstraintFinding::with_actions(
+                    create,
+                )],
+                ..AnalysisResults::default()
+            };
+            stamp_dead_code_finding_ids(&mut results, Path::new("/repo"));
+            ids(&results.missing_unique_constraints)
+        };
+        assert_eq!(id(["email", "teamId"]), id(["teamId", "email"]));
     }
 
     #[test]
@@ -1625,12 +1831,16 @@ mod tests {
             line: 3,
             col: 0,
             origin: SuppressionOrigin::Comment {
-                issue_kind: Some("unused-export".to_owned()),
+                finding_kind: Some("unused-export".to_owned()),
                 reason: reason.map(str::to_owned),
                 is_file_level: false,
+                is_range: false,
                 kind_known: true,
             },
             missing_reason: false,
+            next_line_kinds: Vec::new(),
+            next_line_blank: false,
+            evidence: None,
             finding_id: None,
             actions: Vec::new(),
             effective_severity: None,

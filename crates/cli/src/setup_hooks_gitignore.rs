@@ -1,9 +1,9 @@
 //! Add an entry to the `.gitignore` of the project, for
-//! `fallow hooks install --target agent --gitignore-claude`.
+//! `fallow setup hooks install --target agent --gitignore-claude`.
 
 use std::path::Path;
 
-use super::read_optional_text;
+use crate::state_file::read_optional_text;
 
 /// Append `entry` to `.gitignore` under `root`. Returns `false` when the file
 /// already lists the entry and nothing changed.

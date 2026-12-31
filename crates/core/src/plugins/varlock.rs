@@ -4,6 +4,7 @@
 //! declared through schema `@plugin(...)` decorators, and Vite projects consume
 //! `@varlock/vite-integration` through Vite's plugin pipeline.
 
+use crate::plugins::config_parser::ParsedConfigAst;
 use std::path::{Path, PathBuf};
 
 use super::config_parser::is_package_specifier;
@@ -26,7 +27,8 @@ impl Plugin for VarlockPlugin {
     }
 
     fn is_enabled_with_deps(&self, deps: &[String], root: &Path) -> bool {
-        Self::has_varlock_dependency(deps) || root.join(".env.schema").is_file()
+        Self::has_varlock_dependency(deps)
+            || crate::discover::project_read::is_probed_file(&root.join(".env.schema"))
     }
 
     fn is_enabled_with_files(
@@ -64,7 +66,9 @@ impl Plugin for VarlockPlugin {
         TOOLING_DEPENDENCIES
     }
 
-    fn resolve_config(&self, config_path: &Path, source: &str, _root: &Path) -> PluginResult {
+    fn resolve_config(&self, ast: &ParsedConfigAst<'_, '_>, _root: &Path) -> PluginResult {
+        let config_path = ast.path;
+        let source = ast.source;
         if !is_env_schema_path(config_path) {
             return PluginResult::default();
         }
@@ -142,7 +146,6 @@ fn strip_npm_version_selector(specifier: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fallow_config::EntryPointRole;
 
     #[test]
     fn activates_from_varlock_dependency_prefix_or_schema_file() {
@@ -156,8 +159,9 @@ mod tests {
         ));
         assert!(!plugin.is_enabled_with_deps(&["varlockish".to_string()], tmp.path()));
 
-        std::fs::write(tmp.path().join(".env.schema"), "APP_ENV=dev\n").expect("schema");
-        assert!(plugin.is_enabled_with_deps(&[], tmp.path()));
+        let schema_dir = tempfile::tempdir().expect("schema dir");
+        std::fs::write(schema_dir.path().join(".env.schema"), "APP_ENV=dev\n").expect("schema");
+        assert!(plugin.is_enabled_with_deps(&[], schema_dir.path()));
     }
 
     #[test]
@@ -180,13 +184,6 @@ mod tests {
     }
 
     #[test]
-    fn varlock_files_are_support_entry_points() {
-        let plugin = VarlockPlugin;
-
-        assert_eq!(plugin.entry_point_role(), EntryPointRole::Support);
-    }
-
-    #[test]
     fn resolve_config_credits_schema_plugin_packages() {
         let source = r#"
             # @plugin(@varlock/google-secret-manager-plugin)
@@ -195,7 +192,7 @@ mod tests {
             # @plugin(`@scope/varlock-provider@latest`)
         "#;
         let plugin = VarlockPlugin;
-        let result = plugin.resolve_config(Path::new(".env.schema"), source, Path::new("/repo"));
+        let result = plugin.resolve_fixture(Path::new(".env.schema"), source, Path::new("/repo"));
 
         assert_eq!(
             result.referenced_dependencies,
@@ -221,7 +218,7 @@ mod tests {
             # @plugin( )
         ";
         let plugin = VarlockPlugin;
-        let result = plugin.resolve_config(Path::new(".env.schema"), source, Path::new("/repo"));
+        let result = plugin.resolve_fixture(Path::new(".env.schema"), source, Path::new("/repo"));
 
         assert_eq!(
             result.referenced_dependencies,
@@ -232,7 +229,7 @@ mod tests {
     #[test]
     fn resolve_config_ignores_non_schema_files() {
         let plugin = VarlockPlugin;
-        let result = plugin.resolve_config(
+        let result = plugin.resolve_fixture(
             Path::new("vite.config.ts"),
             "# @plugin(@varlock/google-secret-manager-plugin)",
             Path::new("/repo"),

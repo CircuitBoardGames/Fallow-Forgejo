@@ -11,6 +11,7 @@
 //! Only a manifest whose `runs.using` names a `node` runtime activates the
 //! plugin. A composite or Docker action runs no JavaScript entry file.
 
+use crate::plugins::config_parser::ParsedConfigAst;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
@@ -48,8 +49,8 @@ impl Plugin for GithubActionPlugin {
             if candidate_index.is_some_and(|index| !index.dir_contains(root, OsStr::new(name))) {
                 return false;
             }
-            std::fs::read_to_string(root.join(name))
-                .is_ok_and(|source| !node_action_entries(&source).is_empty())
+            crate::discover::project_read::read_project_file(root, &root.join(name))
+                .is_some_and(|source| !node_action_entries(&source).is_empty())
         })
     }
 
@@ -64,7 +65,9 @@ impl Plugin for GithubActionPlugin {
     /// Resolve the manifest entries inside `root`. The filesystem config
     /// path of the registry calls `resolve_config` without the analysis
     /// root, so the package root is the bound for every entry.
-    fn resolve_config(&self, config_path: &Path, source: &str, root: &Path) -> PluginResult {
+    fn resolve_config(&self, ast: &ParsedConfigAst<'_, '_>, root: &Path) -> PluginResult {
+        let config_path = ast.path;
+        let source = ast.source;
         let mut result = PluginResult::default();
         let Some(base) = config_path.parent() else {
             return result;
@@ -142,6 +145,21 @@ fn root_relative_pattern(path: &Path, root: &Path) -> Option<String> {
 mod tests {
     use super::*;
 
+    /// An action manifest that links out of the project does not activate.
+    #[test]
+    #[cfg(unix)]
+    fn an_action_manifest_that_links_out_of_the_project_does_not_activate() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let root = dir.path().join("project");
+        let outside = dir.path().join("elsewhere");
+        std::fs::create_dir_all(&root).expect("create root");
+        std::fs::create_dir_all(&outside).expect("create outside");
+        std::fs::write(outside.join("action.yml"), NODE_ACTION).expect("write");
+        std::os::unix::fs::symlink(outside.join("action.yml"), root.join("action.yml"))
+            .expect("link");
+        assert!(!GithubActionPlugin.is_enabled_with_files(&[], &root, &[], None));
+    }
+
     struct Project {
         _dir: tempfile::TempDir,
         root: PathBuf,
@@ -161,7 +179,7 @@ mod tests {
     fn entries(project: &Project, manifest: &str) -> Vec<String> {
         let source = std::fs::read_to_string(project.root.join(manifest)).expect("manifest");
         GithubActionPlugin
-            .resolve_config(&project.root.join(manifest), &source, &project.root)
+            .resolve_fixture(&project.root.join(manifest), &source, &project.root)
             .entry_patterns
             .iter()
             .map(|rule| rule.pattern.clone())

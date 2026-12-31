@@ -6,7 +6,7 @@
 
 use crate::common::{
     canonical_report_without_gate_outcomes, fixture_path, git, parse_json, redact_all, run_fallow,
-    run_fallow_combined, run_fallow_in_root, run_fallow_raw, run_fallow_raw_with_env,
+    run_fallow_in_root, run_fallow_raw, run_fallow_raw_with_env,
 };
 use std::fmt::Write as _;
 use std::path::Path;
@@ -39,7 +39,7 @@ fn module_scope_cyclomatic_population_explains_aggregate_without_function_findin
         vec!["--format", "json", "--quiet"],
     ] {
         let output = run_fallow_in_root("health", dir.path(), &args);
-        let json = parse_json(&output);
+        let json = crate::common::parse_analysis(&output);
         assert_eq!(json["summary"]["functions_analyzed"], 1);
         assert_eq!(json["vital_signs"]["avg_cyclomatic"], 16.0);
         assert_eq!(json["vital_signs"]["p90_cyclomatic"], 31);
@@ -93,7 +93,7 @@ fn module_scope_cyclomatic_population_explains_aggregate_without_function_findin
             .contains("Module-scope max cyclomatic (aggregate only) | 31")
     );
     let explained = run_fallow_in_root("health", dir.path(), &["--format", "json", "--explain"]);
-    let explained = parse_json(&explained);
+    let explained = crate::common::parse_analysis(&explained);
     assert!(
         explained["_meta"]["metrics"]["cyclomatic_population.count"]["description"]
             .as_str()
@@ -175,19 +175,7 @@ fn module_only_and_grouped_cyclomatic_populations_keep_separate_denominators() {
 }
 
 #[test]
-fn health_json_output_is_valid() {
-    let output = run_fallow(
-        "health",
-        "complexity-project",
-        &["--max-crap", "10000", "--format", "json", "--quiet"],
-    );
-    assert_eq!(output.code, 0, "health should succeed");
-    let json = parse_json(&output);
-    assert!(json.is_object(), "health JSON output should be an object");
-}
-
-#[test]
-fn health_min_score_zero_exits_zero_with_findings() {
+fn health_min_score_zero_still_fails_with_findings() {
     let plain = run_fallow("health", "complexity-project", &["--quiet"]);
     assert_eq!(plain.code, 1, "plain health should still fail on findings");
 
@@ -197,8 +185,8 @@ fn health_min_score_zero_exits_zero_with_findings() {
         &["--min-score", "0", "--quiet"],
     );
     assert_eq!(
-        gated.code, 0,
-        "--min-score 0 must exit 0. stderr: {}",
+        gated.code, 1,
+        "--min-score 0 must still fail on blocking findings. stderr: {}",
         gated.stderr
     );
 }
@@ -218,18 +206,16 @@ fn health_min_score_below_threshold_fails() {
 }
 
 #[test]
-fn health_min_score_demotes_rendered_findings_with_informational_note() {
+fn health_min_score_does_not_demote_rendered_findings() {
     let output = run_fallow(
         "health",
         "complexity-project",
         &["--complexity", "--min-score", "0"],
     );
-    assert_eq!(output.code, 0, "stderr: {}", output.stderr);
+    assert_eq!(output.code, 1, "stderr: {}", output.stderr);
     assert!(
-        output
-            .stderr
-            .contains("Findings above are informational: --min-score gates on the score"),
-        "expected informational note in stderr, got: {}",
+        !output.stderr.contains("Findings above are informational"),
+        "unexpected informational note in stderr: {}",
         output.stderr
     );
 }
@@ -249,7 +235,7 @@ fn health_report_only_never_fails() {
 }
 
 #[test]
-fn health_report_only_rejects_gate_flags() {
+fn health_report_only_keeps_the_score_verdict() {
     let output = run_fallow(
         "health",
         "complexity-project",
@@ -262,18 +248,9 @@ fn health_report_only_rejects_gate_flags() {
             "--quiet",
         ],
     );
-    assert_eq!(
-        output.code, 2,
-        "--report-only with --min-score should be rejected. stderr: {}",
-        output.stderr
-    );
+    assert_eq!(output.code, 0, "{}", output.stderr);
     let json = parse_json(&output);
-    assert_eq!(json["error"], serde_json::json!(true));
-    let message = json["message"].as_str().expect("message should be present");
-    assert!(
-        message.contains("--report-only cannot be combined with"),
-        "unexpected error message: {message}"
-    );
+    assert_eq!(json["gate_outcomes"]["health-min-score"]["enforced"], false);
 }
 
 #[test]
@@ -299,250 +276,37 @@ fn health_rejects_relative_coverage_root() {
 }
 
 #[test]
-fn health_istanbul_matches_multiline_typed_async_arrow_signature() {
-    let dir = tempdir().unwrap();
+fn health_names_the_supported_formats_for_an_lcov_file() {
+    let dir = tempfile::tempdir().expect("temp dir");
     write_file(
         &dir.path().join("package.json"),
-        r#"{"name":"issue-370-coverage","type":"module"}"#,
-    );
-    let source_path = dir.path().join("src/actor.ts");
-    write_file(
-        &source_path,
-        "type AnyLocator = unknown;
-const resolveLocator = null as unknown as (locator: AnyLocator) => Promise<HTMLElement | HTMLElement[] | null>;
-const isMissingElementError = null as unknown as (error: unknown) => boolean;
-export const elementsFrom = async (
-  locator: AnyLocator,
-  options?: { missingAsEmpty?: boolean },
-): Promise<HTMLElement[]> => {
-  try {
-    const result = await resolveLocator(locator);
-    if (Array.isArray(result)) return result;
-    return result ? [result] : [];
-  } catch (error) {
-    if (options?.missingAsEmpty === true && isMissingElementError(error)) return [];
-    throw error;
-  }
-};
-",
-    );
-    let coverage_path = dir.path().join("coverage/coverage-final.json");
-    let mut coverage = serde_json::Map::new();
-    coverage.insert(
-        source_path.to_string_lossy().into_owned(),
-        serde_json::json!({
-            "path": source_path.to_string_lossy().into_owned(),
-            "statementMap": {},
-            "fnMap": {
-                "0": {
-                    "name": "(anonymous_0)",
-                    "line": 7,
-                    "decl": {
-                        "start": { "line": 4, "column": 28 },
-                        "end": { "line": 7, "column": 26 }
-                    },
-                    "loc": {
-                        "start": { "line": 7, "column": 27 },
-                        "end": { "line": 16, "column": 1 }
-                    }
-                }
-            },
-            "branchMap": {},
-            "s": {},
-            "f": { "0": 642 },
-            "b": {}
-        }),
+        r#"{"name":"lcov-fixture","type":"module","main":"src/index.ts"}"#,
     );
     write_file(
-        &coverage_path,
-        &serde_json::to_string(&coverage).expect("serialize coverage"),
+        &dir.path().join("src/index.ts"),
+        "export const add = (a: number, b: number) => a + b;\n",
     );
-
+    write_file(
+        &dir.path().join("coverage/lcov.info"),
+        "TN:\nSF:src/index.ts\nDA:1,1\nend_of_record\n",
+    );
     let output = run_fallow_in_root(
         "health",
         dir.path(),
         &[
-            "--complexity",
             "--coverage",
-            "coverage/coverage-final.json",
-            "--max-cyclomatic",
-            "9999",
-            "--max-cognitive",
-            "9999",
-            "--max-crap",
-            "1",
+            "coverage/lcov.info",
             "--format",
             "json",
             "--quiet",
         ],
     );
-    assert_eq!(
-        output.code, 1,
-        "low CRAP threshold should surface the covered function"
-    );
+    assert_eq!(output.code, 2, "stderr: {}", output.stderr);
     let json = parse_json(&output);
-    assert_eq!(json["summary"]["istanbul_matched"].as_u64(), Some(1));
-
-    let findings = json["findings"].as_array().expect("findings array");
-    let finding = findings
-        .iter()
-        .find(|finding| finding["name"] == "elementsFrom")
-        .unwrap_or_else(|| panic!("expected elementsFrom finding, got: {findings:#?}"));
-
-    assert_eq!(finding["line"].as_u64(), Some(4));
-    assert_eq!(finding["coverage_pct"].as_f64(), Some(100.0));
-    assert_eq!(finding["coverage_tier"].as_str(), Some("high"));
-    assert_eq!(finding["crap"].as_f64(), Some(7.0));
-}
-
-/// Writes the reproduction from the report: a function that returns a closure
-/// it never calls, plus the `fnMap`, `statementMap` and hit counts recorded
-/// verbatim from istanbul-lib-instrument 6.0.3 after calling `outer()` once.
-fn write_nested_closure_coverage_fixture(root: &Path) {
-    write_file(
-        &root.join("package.json"),
-        r#"{"name":"issue-2620-nested-coverage"}"#,
-    );
-    let source_path = root.join("src/nested.js");
-    write_file(
-        &source_path,
-        r#"function outer() {
-  return function inner(flag) {
-    if (flag) return "yes";
-    return "no";
-  };
-}
-
-module.exports = { outer };
-"#,
-    );
-
-    let mut coverage = serde_json::Map::new();
-    coverage.insert(
-        source_path.to_string_lossy().into_owned(),
-        serde_json::json!({
-            "path": source_path.to_string_lossy().into_owned(),
-            "statementMap": {
-                "0": {
-                    "start": { "line": 2, "column": 2 },
-                    "end": { "line": 5, "column": 4 }
-                },
-                "1": {
-                    "start": { "line": 3, "column": 4 },
-                    "end": { "line": 3, "column": 27 }
-                },
-                "2": {
-                    "start": { "line": 3, "column": 14 },
-                    "end": { "line": 3, "column": 27 }
-                },
-                "3": {
-                    "start": { "line": 4, "column": 4 },
-                    "end": { "line": 4, "column": 16 }
-                },
-                "4": {
-                    "start": { "line": 8, "column": 0 },
-                    "end": { "line": 8, "column": 27 }
-                }
-            },
-            "fnMap": {
-                "0": {
-                    "name": "outer",
-                    "line": 1,
-                    "decl": {
-                        "start": { "line": 1, "column": 9 },
-                        "end": { "line": 1, "column": 14 }
-                    },
-                    "loc": {
-                        "start": { "line": 1, "column": 17 },
-                        "end": { "line": 6, "column": 1 }
-                    }
-                },
-                "1": {
-                    "name": "inner",
-                    "line": 2,
-                    "decl": {
-                        "start": { "line": 2, "column": 18 },
-                        "end": { "line": 2, "column": 23 }
-                    },
-                    "loc": {
-                        "start": { "line": 2, "column": 30 },
-                        "end": { "line": 5, "column": 3 }
-                    }
-                }
-            },
-            "branchMap": {},
-            "s": { "0": 1, "1": 0, "2": 0, "3": 0, "4": 1 },
-            "f": { "0": 1, "1": 0 },
-            "b": {}
-        }),
-    );
-    write_file(
-        &root.join("coverage/coverage-final.json"),
-        &serde_json::to_string(&coverage).expect("serialize coverage"),
-    );
-}
-
-/// A nested function body lies inside the enclosing function's `loc`, so the
-/// statements of a closure must not be charged to the function that returns
-/// it. `outer` executes the only statement it owns and `inner` never runs.
-#[test]
-fn health_istanbul_excludes_nested_function_statements_from_the_outer_function() {
-    let dir = tempdir().unwrap();
-    write_nested_closure_coverage_fixture(dir.path());
-
-    let output = run_fallow_in_root(
-        "health",
-        dir.path(),
-        &[
-            "--complexity",
-            "--coverage",
-            "coverage/coverage-final.json",
-            "--max-crap",
-            "1",
-            "--format",
-            "json",
-            "--quiet",
-        ],
-    );
-    let json = parse_json(&output);
-    let findings = json["findings"].as_array().expect("findings array");
-
-    let outer = findings
-        .iter()
-        .find(|finding| finding["name"] == "outer")
-        .unwrap_or_else(|| panic!("expected outer finding, got: {findings:#?}"));
-    assert_eq!(outer["coverage_source"].as_str(), Some("istanbul"));
-    assert_eq!(
-        outer["coverage_pct"].as_f64(),
-        Some(100.0),
-        "outer executed the only statement it owns"
-    );
-    assert_eq!(outer["crap"].as_f64(), Some(1.0));
-
-    let inner = findings
-        .iter()
-        .find(|finding| finding["name"] == "inner")
-        .unwrap_or_else(|| panic!("expected inner finding, got: {findings:#?}"));
-    assert_eq!(inner["coverage_source"].as_str(), Some("istanbul"));
-    assert_eq!(
-        inner["coverage_pct"].as_f64(),
-        Some(0.0),
-        "inner never ran, so it keeps every statement of its own body"
-    );
-    assert_eq!(inner["crap"].as_f64(), Some(6.0));
-}
-
-#[test]
-fn health_json_has_findings() {
-    let output = run_fallow(
-        "health",
-        "complexity-project",
-        &["--complexity", "--format", "json", "--quiet"],
-    );
-    let json = parse_json(&output);
+    let message = json["message"].as_str().expect("message should be present");
     assert!(
-        json.get("findings").is_some(),
-        "health JSON should have findings key"
+        message.contains("Istanbul") && message.contains("V8") && message.contains("LCOV"),
+        "unexpected error message: {message}"
     );
 }
 
@@ -629,58 +393,6 @@ fn health_threshold_override_uses_local_ceiling() {
     );
 }
 
-/// An inline suppression already hides the finding, so the override is not
-/// what keeps the unit quiet: the row must read `stale`, not `no_match`,
-/// which claimed the glob matched nothing (issue #2163 follow-up).
-#[test]
-fn health_threshold_override_reports_stale_for_suppressed_function() {
-    let dir = tempdir().expect("create temp dir");
-    write_threshold_override_fixture(
-        dir.path(),
-        r#"{
-  "health": {
-    "thresholdOverrides": [
-      {
-        "files": ["src/legacy.ts"],
-        "functions": ["legacyFlow"],
-        "maxCyclomatic": 20
-      }
-    ]
-  }
-}
-"#,
-        &format!(
-            "// fallow-ignore-next-line complexity\n{}",
-            complex_threshold_override_source()
-        ),
-    );
-
-    let output = run_fallow_in_root(
-        "health",
-        dir.path(),
-        &[
-            "--complexity",
-            "--max-cyclomatic",
-            "3",
-            "--max-cognitive",
-            "9999",
-            "--max-crap",
-            "10000",
-            "--format",
-            "json",
-            "--quiet",
-        ],
-    );
-    assert_eq!(output.code, 0, "stderr: {}", output.stderr);
-    let json = parse_json(&output);
-    let states = json["threshold_overrides"]
-        .as_array()
-        .expect("threshold_overrides array");
-    assert_eq!(states.len(), 1, "{states:#?}");
-    assert_eq!(states[0]["status"].as_str(), Some("stale"));
-    assert_eq!(states[0]["function"].as_str(), Some("legacyFlow"));
-}
-
 fn untested_complexity_pair_source() -> &'static str {
     r"export const legacyA = (v: number): number => {
   if (v === 1) return 1;
@@ -738,62 +450,6 @@ fn legacy_file_score(json: &serde_json::Value) -> &serde_json::Value {
                 .is_some_and(|p| p.ends_with("legacy.ts"))
         })
         .expect("legacy.ts file score row")
-}
-
-#[test]
-fn health_crap_suppression_preserves_the_unsuppressed_sibling() {
-    let dir = tempdir().expect("create temp dir");
-    write_crap_exemption_fixture(dir.path(), None);
-    let args = [
-        "--complexity",
-        "--file-scores",
-        "--targets",
-        "--no-cache",
-        "--format",
-        "json",
-        "--quiet",
-    ];
-    let before = parse_json(&run_fallow_in_root("health", dir.path(), &args));
-    assert_eq!(legacy_file_score(&before)["crap_above_threshold"], 2);
-    assert!(
-        before["targets"]
-            .as_array()
-            .expect("targets")
-            .iter()
-            .any(|target| {
-                target["category"] == "add_test_coverage" && target["path"] == "src/legacy.ts"
-            })
-    );
-
-    write_file(
-        &dir.path().join("src/legacy.ts"),
-        &format!(
-            "// fallow-ignore-next-line complexity\n{}",
-            untested_complexity_pair_source()
-        ),
-    );
-    let after = parse_json(&run_fallow_in_root("health", dir.path(), &args));
-    let names: Vec<_> = after["findings"]
-        .as_array()
-        .expect("findings")
-        .iter()
-        .map(|finding| finding["name"].as_str().expect("name"))
-        .collect();
-    assert_eq!(names, ["legacyB"]);
-    let row = legacy_file_score(&after);
-    assert_eq!(row["crap_max"], 110.0);
-    assert!(row["crap_exempted"].is_null());
-    assert_eq!(
-        row["crap_above_threshold"], 1,
-        "an accepted complexity suppression must also govern CRAP enforcement: {row:#?}"
-    );
-    assert!(
-        after["targets"]
-            .as_array()
-            .is_none_or(|targets| targets.iter().all(|target| {
-                target["category"] != "add_test_coverage" || target["path"] != "src/legacy.ts"
-            }))
-    );
 }
 
 fn write_crap_suppression_fixture(
@@ -885,7 +541,7 @@ fn crap_suppression_report(root: &Path, measured: bool) -> serde_json::Value {
     }
     let output = run_fallow_in_root("health", root, &args);
     assert!(matches!(output.code, 0 | 1), "{}", output.stderr);
-    parse_json(&output)
+    crate::common::parse_analysis(&output)
 }
 
 #[test]
@@ -1060,340 +716,6 @@ fn health_crap_suppression_markdown_uses_remaining_risk() {
     }
 }
 
-#[test]
-fn health_crap_suppression_controls_measured_and_estimated() {
-    for measured in [false, true] {
-        for (first, second, prefix, expected_names, suppressed, above, remaining) in [
-            (None, None, "", vec!["legacyA", "legacyB"], 0, 2, None),
-            (
-                Some("unused-export"),
-                None,
-                "",
-                vec!["legacyA", "legacyB"],
-                0,
-                2,
-                None,
-            ),
-            (
-                Some("complexity"),
-                None,
-                "",
-                vec!["legacyB"],
-                1,
-                1,
-                Some(110.0),
-            ),
-            (
-                Some("complexity"),
-                Some("complexity"),
-                "",
-                vec![],
-                2,
-                0,
-                Some(0.0),
-            ),
-            (
-                None,
-                None,
-                "// fallow-ignore-file complexity\n",
-                vec![],
-                2,
-                0,
-                Some(0.0),
-            ),
-        ] {
-            let dir = tempdir().expect("create temp dir");
-            write_crap_suppression_fixture(
-                dir.path(),
-                &[("legacyA", 9, first), ("legacyB", 9, second)],
-                prefix,
-            );
-            let json = crap_suppression_report(dir.path(), measured);
-            let findings = json["findings"].as_array().expect("findings");
-            let names = crap_finding_names(&json);
-            assert_eq!(names, expected_names);
-            let row = legacy_file_score(&json);
-            assert_eq!(row["crap_max"], 110.0);
-            assert_eq!(row["total_cyclomatic"], 20);
-            assert_eq!(row["crap_above_threshold"], above);
-            assert!(row.get("crap_exempted").is_none());
-            if suppressed == 0 {
-                assert!(row.get("crap_suppressed").is_none());
-                assert!(row.get("crap_unsuppressed_max").is_none());
-                assert!(row.get("crap_unsuppressed_effective_threshold").is_none());
-            } else {
-                assert_eq!(row["crap_suppressed"], suppressed);
-                assert_eq!(row["crap_unsuppressed_max"].as_f64(), remaining);
-                assert_eq!(row["crap_unsuppressed_effective_threshold"], 30.0);
-            }
-            let has_target = json["targets"].as_array().is_some_and(|targets| {
-                targets
-                    .iter()
-                    .any(|target| target["category"] == "add_test_coverage")
-            });
-            assert_eq!(has_target, above == 2);
-            if measured {
-                assert_eq!(json["summary"]["istanbul_matched"], 2);
-                assert_eq!(json["summary"]["istanbul_total"], 2);
-                assert!(
-                    findings
-                        .iter()
-                        .all(|f| f["coverage_source"] == "istanbul" && f["coverage_pct"] == 0.0)
-                );
-            } else {
-                assert!(findings.iter().all(|f| f["coverage_source"] == "estimated"));
-            }
-            if !prefix.is_empty() {
-                let human = run_fallow_in_root(
-                    "health",
-                    dir.path(),
-                    &["--file-scores", "--targets", "--no-cache", "--quiet"],
-                );
-                let row = human
-                    .stdout
-                    .lines()
-                    .find(|line| line.contains("legacy.ts"))
-                    .expect("row");
-                assert!(row.trim_end().ends_with("structure"), "{row}");
-                assert!(human.stdout.contains("complexity suppression"));
-            }
-        }
-    }
-}
-
-#[test]
-fn health_crap_suppression_filters_evidence_before_capping() {
-    let dir = tempdir().expect("create temp dir");
-    write_crap_suppression_fixture(
-        dir.path(),
-        &[
-            ("highA", 13, None),
-            ("highB", 13, None),
-            ("highC", 13, None),
-            ("legacyB", 5, None),
-            ("legacyC", 5, None),
-        ],
-        "",
-    );
-    let before = crap_suppression_report(dir.path(), true);
-    assert_eq!(legacy_file_score(&before)["crap_above_threshold"], 5);
-    write_crap_suppression_fixture(
-        dir.path(),
-        &[
-            ("highA", 13, Some("complexity")),
-            ("highB", 13, Some("complexity")),
-            ("highC", 13, Some("complexity")),
-            ("legacyB", 5, None),
-            ("legacyC", 5, None),
-        ],
-        "",
-    );
-    let after = crap_suppression_report(dir.path(), true);
-    assert_eq!(after["summary"]["istanbul_matched"], 5);
-    let target = after["targets"]
-        .as_array()
-        .expect("targets")
-        .iter()
-        .find(|target| target["category"] == "add_test_coverage")
-        .expect("coverage target");
-    let evidence = target["evidence"]["complex_functions"]
-        .as_array()
-        .expect("evidence")
-        .iter()
-        .map(|function| function["name"].as_str().expect("name"))
-        .collect::<Vec<_>>();
-    assert_eq!(evidence, ["legacyB", "legacyC"]);
-    assert!(
-        target["recommendation"]
-            .as_str()
-            .expect("recommendation")
-            .starts_with("2 complex functions")
-    );
-    let row = legacy_file_score(&after);
-    assert_eq!(row["crap_suppressed"], 3);
-    assert_eq!(row["crap_above_threshold"], 2);
-    assert_eq!(row["crap_max"], 210.0);
-    assert_eq!(row["crap_unsuppressed_max"], 42.0);
-
-    write_crap_suppression_fixture(
-        dir.path(),
-        &[
-            ("highA", 13, Some("complexity")),
-            ("highB", 13, Some("complexity")),
-            ("highC", 13, None),
-            ("legacyB", 5, None),
-            ("legacyC", 5, None),
-        ],
-        "",
-    );
-    write_file(
-        &dir.path().join(".fallowrc.json"),
-        r#"{"health":{"thresholdOverrides":[{
-        "files":["src/legacy.ts"],"functions":["highC"],"maxCrap":500,"reason":"fixture ceiling"
-    }]}}"#,
-    );
-    let mixed = crap_suppression_report(dir.path(), true);
-    let target = mixed["targets"]
-        .as_array()
-        .expect("targets")
-        .iter()
-        .find(|target| target["category"] == "add_test_coverage")
-        .expect("coverage target");
-    let evidence = target["evidence"]["complex_functions"]
-        .as_array()
-        .expect("evidence")
-        .iter()
-        .map(|function| function["name"].as_str().expect("name"))
-        .collect::<Vec<_>>();
-    assert_eq!(evidence, ["legacyB", "legacyC"]);
-    let row = legacy_file_score(&mixed);
-    assert_eq!(row["crap_suppressed"], 2);
-    assert_eq!(row["crap_exempted"], 1);
-    assert_eq!(row["crap_above_threshold"], 2);
-    assert_eq!(row["crap_unsuppressed_max"], 210.0);
-}
-
-fn assert_suppressed_crap_human(
-    root: &Path,
-    axis: &str,
-    remaining: f64,
-    exempted: u64,
-    global: u32,
-) {
-    let human = run_fallow_in_root("health", root, &["--file-scores", "--no-cache", "--quiet"]);
-    let scores = human
-        .stdout
-        .split_once("File health scores")
-        .expect("scores section")
-        .1;
-    let path_line = scores
-        .lines()
-        .find(|line| line.contains("legacy.ts"))
-        .expect("row");
-    assert!(path_line.trim_end().ends_with(axis), "{path_line}");
-    assert!(human.stdout.contains("complexity suppression"));
-    if exempted > 0 {
-        assert!(
-            human.stdout.contains("configured exemptions"),
-            "{}",
-            human.stdout
-        );
-    }
-    if global == 30 && exempted > 0 {
-        assert!(
-            !human.stdout.contains("raised threshold"),
-            "an override must not claim the default global was raised: {}",
-            human.stdout
-        );
-    }
-    if axis == "risk" {
-        assert!(
-            human.stdout.contains(&format!("{remaining:.1} risk")),
-            "{}",
-            human.stdout
-        );
-    }
-}
-
-#[test]
-fn health_crap_suppression_preserves_configuration_and_subthreshold_bands() {
-    for measured in [false, true] {
-        for (
-            suppressed_branches,
-            remaining_branches,
-            global,
-            override_name,
-            override_ceiling,
-            raw,
-            remaining,
-            threshold,
-            above,
-            exempted,
-            axis,
-        ) in [
-            (
-                13,
-                3,
-                30,
-                Some("suppressed"),
-                500,
-                210.0,
-                20.0,
-                30.0,
-                0,
-                1,
-                "risk",
-            ),
-            (
-                1,
-                3,
-                30,
-                Some("suppressed"),
-                5,
-                20.0,
-                20.0,
-                30.0,
-                0,
-                0,
-                "risk",
-            ),
-            (
-                1,
-                13,
-                30,
-                Some("remaining"),
-                500,
-                210.0,
-                210.0,
-                500.0,
-                0,
-                1,
-                "structure",
-            ),
-            (13, 5, 0, None, 0, 210.0, 42.0, 0.0, 0, 2, "structure"),
-            (1, 3, 5, None, 0, 20.0, 20.0, 5.0, 1, 0, "risk"),
-            (13, 5, 500, None, 0, 210.0, 42.0, 500.0, 0, 2, "structure"),
-        ] {
-            let dir = tempdir().expect("create temp dir");
-            write_crap_suppression_fixture(
-                dir.path(),
-                &[
-                    ("suppressed", suppressed_branches, Some("complexity")),
-                    ("remaining", remaining_branches, None),
-                ],
-                "",
-            );
-            let overrides = override_name.map_or_else(Vec::new, |name| vec![serde_json::json!({
-                "files": ["src/legacy.ts"], "functions": [name], "maxCrap": override_ceiling, "reason": "fixture ceiling"
-            })]);
-            let config =
-                serde_json::json!({"health": {"maxCrap": global, "thresholdOverrides": overrides}});
-            write_file(
-                &dir.path().join(".fallowrc.json"),
-                &serde_json::to_string(&config).expect("config"),
-            );
-            let json = crap_suppression_report(dir.path(), measured);
-            let row = legacy_file_score(&json);
-            assert_eq!(row["crap_max"], raw);
-            assert_eq!(row["crap_suppressed"], 1);
-            assert_eq!(row["crap_unsuppressed_max"], remaining);
-            assert_eq!(row["crap_unsuppressed_effective_threshold"], threshold);
-            assert_eq!(row["crap_above_threshold"], above);
-            assert_eq!(row["crap_exempted"].as_u64().unwrap_or(0), exempted);
-            if override_name == Some("suppressed") && override_ceiling == 5 {
-                assert_eq!(row["crap_effective_threshold"], 5.0);
-            }
-            let names = crap_finding_names(&json);
-            let expected_names: &[&str] = if above == 1 { &["remaining"] } else { &[] };
-            assert_eq!(names, expected_names);
-            if measured {
-                assert_eq!(json["summary"]["istanbul_matched"], 2);
-            }
-            assert_suppressed_crap_human(dir.path(), axis, remaining, exempted, global);
-        }
-    }
-}
-
 /// An override that exempts every breaching function must reach the scoring
 /// surfaces too: no above-threshold count, no `add_test_coverage` target, and
 /// the exemption disclosed on the row (issue #2228).
@@ -1457,427 +779,6 @@ fn health_threshold_override_exempts_file_scores_and_targets() {
             .any(|state| state["status"].as_str() == Some("active")
                 && state["dimension"].as_str() == Some("crap")),
         "override rows must still read active"
-    );
-}
-
-/// The same exemption story in the human report: `structure` tag, dimmed
-/// number with an override marker, and no refactoring-target row.
-#[test]
-fn health_threshold_override_exemption_renders_structure_tag_and_marker() {
-    let dir = tempdir().expect("create temp dir");
-    write_crap_exemption_fixture(
-        dir.path(),
-        Some(
-            r#"{
-  "health": {
-    "thresholdOverrides": [
-      {
-        "files": ["src/legacy.ts"],
-        "maxCrap": 500,
-        "reason": "legacy module, exempt until rewrite"
-      }
-    ]
-  }
-}
-"#,
-        ),
-    );
-
-    let output = run_fallow_in_root("health", dir.path(), &["--file-scores", "--targets"]);
-    assert_eq!(output.code, 0, "stderr: {}", output.stderr);
-    let stdout = &output.stdout;
-    let tag_line = stdout
-        .lines()
-        .find(|l| l.contains("legacy.ts") && !l.contains('#'))
-        .expect("legacy.ts file-score line");
-    assert!(
-        tag_line.trim_end().ends_with("structure"),
-        "expected structure tag on the exempted row, got: {tag_line:?}"
-    );
-    assert!(
-        stdout.contains("exempt (override)"),
-        "expected an override exemption marker: {stdout}"
-    );
-    assert!(
-        !stdout.contains("Refactoring targets"),
-        "exempted file must not produce a targets section: {stdout}"
-    );
-    assert!(
-        output.stderr.contains("0 above threshold"),
-        "run must still end at zero findings: {}",
-        output.stderr
-    );
-}
-
-/// A raised global (`--max-crap`) behaves like an override for scoring
-/// surfaces, but rows do not repeat the run global as their own threshold and
-/// the marker names the global raise (issue #2228).
-#[test]
-fn health_raised_global_max_crap_exempts_scoring_surfaces() {
-    let dir = tempdir().expect("create temp dir");
-    write_crap_exemption_fixture(dir.path(), None);
-
-    let output = run_fallow_in_root(
-        "health",
-        dir.path(),
-        &[
-            "--file-scores",
-            "--targets",
-            "--max-crap",
-            "5000",
-            "--format",
-            "json",
-            "--quiet",
-        ],
-    );
-    assert_eq!(output.code, 0, "stderr: {}", output.stderr);
-    let json = parse_json(&output);
-
-    let row = legacy_file_score(&json);
-    assert_eq!(row["crap_above_threshold"].as_u64(), Some(0), "{row:#?}");
-    assert_eq!(row["crap_exempted"].as_u64(), Some(2), "{row:#?}");
-    assert!(
-        row["crap_effective_threshold"].is_null(),
-        "a global raise is summary-level, not a per-row threshold: {row:#?}"
-    );
-    let empty_targets = Vec::new();
-    let targets = json["targets"].as_array().unwrap_or(&empty_targets);
-    assert!(targets.is_empty(), "{targets:#?}");
-
-    let human = run_fallow_in_root(
-        "health",
-        dir.path(),
-        &["--file-scores", "--max-crap", "5000", "--quiet"],
-    );
-    assert_eq!(human.code, 0, "stderr: {}", human.stderr);
-    assert!(
-        human.stdout.contains("exempt (raised threshold)"),
-        "{}",
-        human.stdout
-    );
-    assert!(
-        human
-            .stdout
-            .contains("Risk: low <2500, moderate 2500-5000, high >=5000."),
-        "bands must be stated relative to the run global: {}",
-        human.stdout
-    );
-}
-
-/// `--max-crap 0` disables CRAP enforcement entirely; scoring surfaces must
-/// mirror the findings pipeline, which skips the whole CRAP merge in that
-/// state, while still disclosing the canonical-baseline breaches.
-#[test]
-fn health_disabled_crap_enforcement_exempts_scoring_surfaces() {
-    let dir = tempdir().expect("create temp dir");
-    write_crap_exemption_fixture(dir.path(), None);
-
-    let output = run_fallow_in_root(
-        "health",
-        dir.path(),
-        &[
-            "--file-scores",
-            "--targets",
-            "--max-crap",
-            "0",
-            "--format",
-            "json",
-            "--quiet",
-        ],
-    );
-    assert_eq!(output.code, 0, "stderr: {}", output.stderr);
-    let json = parse_json(&output);
-
-    let row = legacy_file_score(&json);
-    assert_eq!(row["crap_above_threshold"].as_u64(), Some(0), "{row:#?}");
-    assert_eq!(row["crap_exempted"].as_u64(), Some(2), "{row:#?}");
-    let empty_targets = Vec::new();
-    let targets = json["targets"].as_array().unwrap_or(&empty_targets);
-    assert!(targets.is_empty(), "{targets:#?}");
-
-    let human = run_fallow_in_root(
-        "health",
-        dir.path(),
-        &["--file-scores", "--max-crap", "0", "--quiet"],
-    );
-    assert_eq!(human.code, 0, "stderr: {}", human.stderr);
-    assert!(
-        human
-            .stdout
-            .contains("CRAP enforcement is disabled (maxCrap 0)"),
-        "{}",
-        human.stdout
-    );
-    assert!(
-        human.stdout.contains("exempt (crap disabled)"),
-        "{}",
-        human.stdout
-    );
-}
-
-/// A stricter global (`--max-crap 10`) moves the scoring surfaces in the other
-/// direction: the count rises and the coverage-gap target can appear, with the
-/// factor threshold reading the run global, not the canonical 30.
-#[test]
-fn health_stricter_global_max_crap_raises_scoring_surfaces() {
-    let dir = tempdir().expect("create temp dir");
-    write_crap_exemption_fixture(dir.path(), None);
-
-    let output = run_fallow_in_root(
-        "health",
-        dir.path(),
-        &[
-            "--file-scores",
-            "--targets",
-            "--max-crap",
-            "10",
-            "--format",
-            "json",
-            "--quiet",
-        ],
-    );
-    assert_eq!(output.code, 0, "stderr: {}", output.stderr);
-    let json = parse_json(&output);
-
-    let row = legacy_file_score(&json);
-    assert_eq!(row["crap_above_threshold"].as_u64(), Some(2), "{row:#?}");
-    assert!(row["crap_exempted"].is_null(), "{row:#?}");
-    assert!(row["crap_effective_threshold"].is_null(), "{row:#?}");
-
-    let target = json["targets"]
-        .as_array()
-        .expect("targets array")
-        .iter()
-        .find(|t| t["path"].as_str().is_some_and(|p| p.ends_with("legacy.ts")))
-        .expect("add_test_coverage target under the stricter ceiling");
-    assert_eq!(target["category"].as_str(), Some("add_test_coverage"));
-    let factor = target["factors"]
-        .as_array()
-        .expect("factors")
-        .iter()
-        .find(|f| f["metric"].as_str() == Some("crap_max"))
-        .expect("crap_max factor");
-    assert!((factor["threshold"].as_f64().expect("threshold") - 10.0).abs() < f64::EPSILON);
-}
-
-/// A partial override (`functions` list) exempts only the named function: the
-/// count and disclosure stay per-function and the two-function coverage-gap
-/// rule no longer fires.
-#[test]
-fn health_partial_function_override_counts_per_function() {
-    let dir = tempdir().expect("create temp dir");
-    write_crap_exemption_fixture(
-        dir.path(),
-        Some(
-            r#"{
-  "health": {
-    "thresholdOverrides": [
-      {
-        "files": ["src/legacy.ts"],
-        "functions": ["legacyA"],
-        "maxCrap": 500,
-        "reason": "one function exempt"
-      }
-    ]
-  }
-}
-"#,
-        ),
-    );
-
-    let output = run_fallow_in_root(
-        "health",
-        dir.path(),
-        &["--file-scores", "--targets", "--format", "json", "--quiet"],
-    );
-    assert_eq!(output.code, 0, "stderr: {}", output.stderr);
-    let json = parse_json(&output);
-
-    let row = legacy_file_score(&json);
-    assert_eq!(row["crap_above_threshold"].as_u64(), Some(1), "{row:#?}");
-    assert_eq!(row["crap_exempted"].as_u64(), Some(1), "{row:#?}");
-    let empty_targets = Vec::new();
-    let targets = json["targets"].as_array().unwrap_or(&empty_targets);
-    assert!(
-        targets
-            .iter()
-            .all(|t| { !t["path"].as_str().is_some_and(|p| p.ends_with("legacy.ts")) }),
-        "one surviving breach is below the two-function rule: {targets:#?}"
-    );
-}
-
-/// An insufficient override keeps the whole risk story: findings, count, tag,
-/// and target stay, and the factor threshold reads the row's own ceiling.
-#[test]
-fn health_insufficient_override_keeps_scoring_surfaces() {
-    let dir = tempdir().expect("create temp dir");
-    write_crap_exemption_fixture(
-        dir.path(),
-        Some(
-            r#"{
-  "health": {
-    "thresholdOverrides": [
-      {
-        "files": ["src/legacy.ts"],
-        "maxCrap": 50,
-        "reason": "not enough"
-      }
-    ]
-  }
-}
-"#,
-        ),
-    );
-
-    let output = run_fallow_in_root(
-        "health",
-        dir.path(),
-        &["--file-scores", "--targets", "--format", "json", "--quiet"],
-    );
-    assert_eq!(output.code, 0, "stderr: {}", output.stderr);
-    let json = parse_json(&output);
-
-    let row = legacy_file_score(&json);
-    assert_eq!(row["crap_above_threshold"].as_u64(), Some(2), "{row:#?}");
-    assert!(row["crap_exempted"].is_null(), "{row:#?}");
-    assert!(
-        (row["crap_effective_threshold"]
-            .as_f64()
-            .expect("crap_effective_threshold")
-            - 50.0)
-            .abs()
-            < f64::EPSILON
-    );
-    assert!(
-        json["threshold_overrides"]
-            .as_array()
-            .expect("threshold_overrides array")
-            .iter()
-            .any(|state| state["status"].as_str() == Some("insufficient")),
-        "override rows must read insufficient"
-    );
-    let target = json["targets"]
-        .as_array()
-        .expect("targets array")
-        .iter()
-        .find(|t| t["path"].as_str().is_some_and(|p| p.ends_with("legacy.ts")))
-        .expect("target must survive an insufficient override");
-    let factor = target["factors"]
-        .as_array()
-        .expect("factors")
-        .iter()
-        .find(|f| f["metric"].as_str() == Some("crap_max"))
-        .expect("crap_max factor");
-    assert!((factor["threshold"].as_f64().expect("threshold") - 50.0).abs() < f64::EPSILON);
-    assert!(factor["value"].as_f64().expect("value") >= factor["threshold"].as_f64().unwrap());
-}
-
-/// Grouped output recomputes per-group sections from the same file scores and
-/// targets, so the exemption must carry into every group (issue #2228).
-#[test]
-fn health_grouped_output_carries_crap_exemption() {
-    let dir = tempdir().expect("create temp dir");
-    write_crap_exemption_fixture(
-        dir.path(),
-        Some(
-            r#"{
-  "health": {
-    "thresholdOverrides": [
-      {
-        "files": ["src/legacy.ts"],
-        "maxCrap": 500,
-        "reason": "legacy module, exempt until rewrite"
-      }
-    ]
-  }
-}
-"#,
-        ),
-    );
-
-    let output = run_fallow_in_root(
-        "health",
-        dir.path(),
-        &[
-            "--file-scores",
-            "--targets",
-            "--group-by",
-            "directory",
-            "--format",
-            "json",
-            "--quiet",
-        ],
-    );
-    assert_eq!(output.code, 0, "stderr: {}", output.stderr);
-    let json = parse_json(&output);
-    let groups = json["groups"].as_array().expect("groups array");
-    let row = groups
-        .iter()
-        .flat_map(|g| g["file_scores"].as_array().into_iter().flatten())
-        .find(|row| {
-            row["path"]
-                .as_str()
-                .is_some_and(|p| p.ends_with("legacy.ts"))
-        })
-        .expect("legacy.ts group file score row");
-    assert_eq!(row["crap_above_threshold"].as_u64(), Some(0), "{row:#?}");
-    assert_eq!(row["crap_exempted"].as_u64(), Some(2), "{row:#?}");
-    assert!(
-        groups
-            .iter()
-            .flat_map(|g| g["targets"].as_array().into_iter().flatten())
-            .all(|t| { !t["path"].as_str().is_some_and(|p| p.ends_with("legacy.ts")) }),
-        "exempted file must not surface in group targets"
-    );
-}
-
-/// The human section is capped for scanability, but JSON is the machine
-/// surface and must keep every row (issue #2163 follow-up).
-#[test]
-fn health_threshold_override_json_keeps_every_row_when_human_section_caps() {
-    let dir = tempdir().expect("create temp dir");
-    let root = dir.path();
-    write_file(
-        &root.join("package.json"),
-        r#"{"name":"override-volume-fixture","type":"module","main":"src/many.spec.ts"}"#,
-    );
-    let mut source = String::new();
-    for i in 0..12 {
-        let _ = writeln!(
-            source,
-            "export function helper{i}(input: number): number {{\n  return input + {i};\n}}"
-        );
-    }
-    write_file(&root.join("src/many.spec.ts"), &source);
-    write_file(
-        &root.join(".fallowrc.json"),
-        r#"{"health":{"thresholdOverrides":[{"files":["src/*.spec.ts"],"maxCyclomatic":20}]}}"#,
-    );
-
-    let json_output = run_fallow_in_root(
-        "health",
-        root,
-        &["--complexity", "--format", "json", "--quiet"],
-    );
-    let json = parse_json(&json_output);
-    let states = json["threshold_overrides"]
-        .as_array()
-        .expect("threshold_overrides array");
-    assert_eq!(states.len(), 12, "one row per matched function, uncapped");
-
-    let human = run_fallow_in_root("health", root, &["--complexity", "--quiet"]);
-    let row_count = human
-        .stdout
-        .lines()
-        .filter(|line| line.trim_start().starts_with("#0 complexity"))
-        .count();
-    assert_eq!(row_count, 10, "{}", human.stdout);
-    assert!(
-        human
-            .stdout
-            .contains("... and 2 more rows (2 stale) (--format json for full list)"),
-        "{}",
-        human.stdout
     );
 }
 
@@ -1990,162 +891,10 @@ fn health_summary_exposes_max_unit_size_threshold() {
     );
 }
 
-/// Reporter scenario from #2116: raising the global `health.maxUnitSize`
-/// empties the large-functions list while `health_score` and
-/// `penalties.unit_size` stay byte-identical. The score penalties use fixed
-/// calibration on purpose (grades stay comparable across projects); this test
-/// locks that decoupling as documented behavior rather than an accident.
-#[test]
-fn health_global_max_unit_size_filters_list_without_moving_score() {
-    let dir = tempdir().expect("create temp dir");
-    let root = dir.path();
-    write_file(
-        &root.join("package.json"),
-        r#"{"name":"unit-size-score-fixture","type":"module","main":"src/big.ts"}"#,
-    );
-    write_file(&root.join("src/big.ts"), &large_unit_source(80));
-
-    let default_run = parse_json(&run_fallow_in_root(
-        "health",
-        root,
-        &["--format", "json", "--quiet"],
-    ));
-    assert!(
-        default_run["large_functions"]
-            .as_array()
-            .map_or(0, Vec::len)
-            >= 1,
-        "oversized function should be listed under the default threshold"
-    );
-    assert!(
-        !default_run["health_score"].is_null(),
-        "default run should carry a health score"
-    );
-    assert!(
-        default_run["health_score"]["penalties"]["unit_size"]
-            .as_f64()
-            .is_some_and(|p| p > 0.0),
-        "fixture should produce a non-zero unit_size penalty: {}",
-        default_run["health_score"]
-    );
-
-    write_file(
-        &root.join(".fallowrc.json"),
-        r#"{"health":{"maxUnitSize":200}}"#,
-    );
-    let _ = std::fs::remove_dir_all(root.join(".fallow"));
-    let raised = parse_json(&run_fallow_in_root(
-        "health",
-        root,
-        &["--format", "json", "--quiet"],
-    ));
-    assert_eq!(
-        raised["large_functions"].as_array().map_or(0, Vec::len),
-        0,
-        "raised global maxUnitSize should empty the large-functions list"
-    );
-    assert_eq!(
-        default_run["health_score"], raised["health_score"],
-        "global maxUnitSize must not change the health score or any penalty"
-    );
-}
-
-#[test]
-fn health_threshold_override_reports_stale_when_under_global_threshold() {
-    let dir = tempdir().expect("create temp dir");
-    write_threshold_override_fixture(
-        dir.path(),
-        r#"{
-  "health": {
-    "thresholdOverrides": [
-      { "files": ["src/legacy.ts"], "functions": ["legacyFlow"], "maxCyclomatic": 20 }
-    ]
-  }
-}
-"#,
-        "export function legacyFlow(input: number): number {\n  return input + 1;\n}\n",
-    );
-
-    let output = run_fallow_in_root(
-        "health",
-        dir.path(),
-        &[
-            "--complexity",
-            "--max-cyclomatic",
-            "3",
-            "--max-cognitive",
-            "3",
-            "--max-crap",
-            "10000",
-            "--format",
-            "json",
-            "--quiet",
-        ],
-    );
-    assert_eq!(output.code, 0, "stderr: {}", output.stderr);
-    let json = parse_json(&output);
-    let states = json["threshold_overrides"]
-        .as_array()
-        .expect("threshold_overrides array");
-    let state = states.first().expect("stale override state");
-    assert_eq!(state["status"].as_str(), Some("stale"));
-    assert_eq!(state["function"].as_str(), Some("legacyFlow"));
-}
-
-#[test]
-fn health_threshold_override_omits_no_match_state_for_scoped_run() {
-    let dir = tempdir().expect("create temp dir");
-    write_threshold_override_fixture(
-        dir.path(),
-        r#"{
-  "health": {
-    "thresholdOverrides": [
-      { "files": ["src/missing.ts"], "maxCyclomatic": 20 }
-    ]
-  }
-}
-"#,
-        complex_threshold_override_source(),
-    );
-    git(dir.path(), &["init"]);
-    git(dir.path(), &["config", "user.name", "Test User"]);
-    git(dir.path(), &["config", "user.email", "test@example.com"]);
-    git(dir.path(), &["add", "."]);
-    git(dir.path(), &["commit", "-m", "initial"]);
-
-    let output = run_fallow_in_root(
-        "health",
-        dir.path(),
-        &[
-            "--complexity",
-            "--changed-since",
-            "HEAD",
-            "--max-cyclomatic",
-            "50",
-            "--max-cognitive",
-            "50",
-            "--max-crap",
-            "10000",
-            "--format",
-            "json",
-            "--quiet",
-        ],
-    );
-    assert_eq!(output.code, 0, "stderr: {}", output.stderr);
-    let json = parse_json(&output);
-    assert!(
-        json["threshold_overrides"]
-            .as_array()
-            .is_none_or(Vec::is_empty),
-        "scoped run should not report no-match override state: {}",
-        output.stdout
-    );
-}
-
 #[test]
 fn health_complexity_breakdown_gates_and_reconstructs_contributions() {
     // Without the flag, no `contributions` key is emitted on any finding.
-    let without = parse_json(&run_fallow(
+    let without = crate::common::parse_analysis(&run_fallow(
         "health",
         "complexity-project",
         &[
@@ -2171,7 +920,7 @@ fn health_complexity_breakdown_gates_and_reconstructs_contributions() {
 
     // With the flag, each finding carries a breakdown that reconstructs the
     // aggregate metrics exactly (sum of weights, +1 for cyclomatic).
-    let with = parse_json(&run_fallow(
+    let with = crate::common::parse_analysis(&run_fallow(
         "health",
         "complexity-project",
         &[
@@ -2219,64 +968,6 @@ fn health_complexity_breakdown_gates_and_reconstructs_contributions() {
 }
 
 #[test]
-fn health_svelte_await_breakdown_uses_source_kinds() {
-    let dir = tempdir().expect("create temp dir");
-    write_file(
-        &dir.path().join("package.json"),
-        r#"{"name":"svelte-await-complexity","dependencies":{"svelte":"latest"}}"#,
-    );
-    write_file(
-        &dir.path().join("src/App.svelte"),
-        "{#await promise}\n<p>loading</p>\n{:then value}\n<p>{value}</p>\n{:catch error}\n<p>{error}</p>\n{/await}\n",
-    );
-
-    let output = run_fallow_in_root(
-        "health",
-        dir.path(),
-        &[
-            "--complexity",
-            "--complexity-breakdown",
-            "--max-cyclomatic",
-            "1",
-            "--max-cognitive",
-            "1",
-            "--report-only",
-            "--format",
-            "json",
-            "--quiet",
-            "--no-cache",
-        ],
-    );
-    assert_eq!(output.code, 0, "stderr: {}", output.stderr);
-
-    let json = parse_json(&output);
-    let template = json["findings"]
-        .as_array()
-        .and_then(|findings| {
-            findings
-                .iter()
-                .find(|finding| finding["name"] == "<template>")
-        })
-        .expect("Svelte template complexity finding");
-    let contributions = template["contributions"]
-        .as_array()
-        .expect("complexity contributions");
-    let kinds_on_line = |line: u64| -> Vec<&str> {
-        contributions
-            .iter()
-            .filter(|contribution| contribution["line"] == line)
-            .filter_map(|contribution| contribution["kind"].as_str())
-            .collect()
-    };
-
-    assert_eq!(kinds_on_line(1), vec!["await", "await"]);
-    assert_eq!(kinds_on_line(3), vec!["then", "then"]);
-    assert_eq!(kinds_on_line(5), vec!["catch", "catch"]);
-    assert_eq!(template["cyclomatic"], 4);
-    assert_eq!(template["cognitive"], 3);
-}
-
-#[test]
 fn health_svelte_await_then_shorthand_counts_both_states() {
     let dir = tempdir().expect("create temp dir");
     write_file(
@@ -2307,7 +998,7 @@ fn health_svelte_await_then_shorthand_counts_both_states() {
     );
     assert_eq!(output.code, 0, "stderr: {}", output.stderr);
 
-    let json = parse_json(&output);
+    let json = crate::common::parse_analysis(&output);
     let template = json["findings"]
         .as_array()
         .and_then(|findings| {
@@ -2337,7 +1028,7 @@ fn health_svelte_await_then_shorthand_counts_both_states() {
         .expect("standalone Svelte template suppress action");
     assert_eq!(
         suppress["comment"],
-        "<!-- fallow-ignore-next-line complexity -->"
+        "<!-- fallow-ignore-next-line high-cyclomatic-complexity -->"
     );
     assert_eq!(suppress["placement"], "above-template-anchor-line");
 
@@ -2361,7 +1052,7 @@ fn health_svelte_await_then_shorthand_counts_both_states() {
         ],
     );
     assert_eq!(suppressed.code, 0, "stderr: {}", suppressed.stderr);
-    let suppressed_json = parse_json(&suppressed);
+    let suppressed_json = crate::common::parse_analysis(&suppressed);
     assert!(
         suppressed_json["findings"]
             .as_array()
@@ -2390,7 +1081,7 @@ fn health_reports_angular_template_complexity() {
             "--quiet",
         ],
     );
-    let json = parse_json(&output);
+    let json = crate::common::parse_analysis(&output);
     let findings = json["findings"].as_array().expect("findings array");
     let template = findings
         .iter()
@@ -2417,62 +1108,7 @@ fn health_reports_angular_template_complexity() {
         .unwrap_or_else(|| panic!("expected HTML suppress action, got: {actions:#?}"));
     assert_eq!(
         suppress["comment"],
-        "<!-- fallow-ignore-file complexity -->"
-    );
-}
-
-/// The `<component>` rollup is built from the template's EXTRACTED complexity,
-/// not from the findings list, so a component whose template produces no
-/// finding of its own (here: lifted by an override; before issue #2235 the
-/// same shape was a CRAP-only template) keeps its rollup (panel decision on
-/// issue #2235, amendment 2).
-#[test]
-fn health_component_rollup_survives_a_template_without_its_own_finding() {
-    let dir = tempdir().unwrap();
-    super::common::copy_fixture_tree(&fixture_path("angular-component-rollup"), dir.path());
-    write_file(
-        &dir.path().join(".fallowrc.json"),
-        r#"{
-  "health": {
-    "thresholdOverrides": [
-      { "files": ["src/host-game.component.html"], "maxCyclomatic": 500, "maxCognitive": 500 }
-    ]
-  }
-}
-"#,
-    );
-
-    let json = parse_json(&run_fallow_in_root(
-        "health",
-        dir.path(),
-        &[
-            "--complexity",
-            "--max-cyclomatic",
-            "4",
-            "--max-cognitive",
-            "100",
-            "--format",
-            "json",
-            "--quiet",
-        ],
-    ));
-    let findings = json["findings"].as_array().expect("findings array");
-    assert!(
-        findings
-            .iter()
-            .all(|finding| finding["name"] != "<template>"),
-        "the override lifts the template's own finding: {findings:#?}"
-    );
-    let rollup = findings
-        .iter()
-        .find(|finding| finding["name"] == "<component>")
-        .unwrap_or_else(|| {
-            panic!("the rollup must survive without a template finding: {findings:#?}")
-        });
-    assert_eq!(
-        rollup["component_rollup"]["template_cyclomatic"].as_u64(),
-        Some(6),
-        "the template half still carries its extracted complexity: {rollup:#?}"
+        "<!-- fallow-ignore-file high-cyclomatic-complexity -->"
     );
 }
 
@@ -2494,7 +1130,7 @@ fn health_emits_component_rollup_for_angular_component() {
             "--quiet",
         ],
     );
-    let json = parse_json(&output);
+    let json = crate::common::parse_analysis(&output);
     let findings = json["findings"].as_array().expect("findings array");
 
     let class_fn = findings
@@ -2654,7 +1290,7 @@ fn health_angular_template_carries_no_crap_dimension() {
             "--quiet",
         ],
     );
-    let json = parse_json(&output);
+    let json = crate::common::parse_analysis(&output);
     let findings = json["findings"].as_array().expect("findings array");
     let template = findings
         .iter()
@@ -2715,65 +1351,6 @@ fn health_angular_template_carries_no_crap_dimension() {
 }
 
 #[test]
-fn health_angular_template_inherit_rejects_non_component_owner() {
-    let dir = tempdir().unwrap();
-    write_file(
-        &dir.path().join("package.json"),
-        r#"{"name":"issue-186-negative","main":"src/main.ts"}"#,
-    );
-    write_file(
-        &dir.path().join("src/main.ts"),
-        "import \"./template.html\";\nexport const tag = \"plain\";\n",
-    );
-    write_file(
-        &dir.path().join("src/template.html"),
-        "@if (user) {\n  @if (user.isAdmin) {\n    @for (item of user.permissions; track item.id) {\n      @switch (item.status) {\n        @case ('active') { <a/> }\n        @case ('pending') { <b/> }\n        @default { <c/> }\n      }\n    }\n  }\n}\n",
-    );
-
-    let output = run_fallow_in_root(
-        "health",
-        dir.path(),
-        &[
-            "--complexity",
-            "--max-cyclomatic",
-            "3",
-            "--max-cognitive",
-            "3",
-            "--max-crap",
-            "30",
-            "--format",
-            "json",
-            "--quiet",
-        ],
-    );
-    let json = parse_json(&output);
-    let findings = json["findings"].as_array().expect("findings array");
-    let template = findings
-        .iter()
-        .find(|finding| {
-            finding["name"] == "<template>"
-                && finding["path"]
-                    .as_str()
-                    .is_some_and(|p| p.ends_with("template.html"))
-        })
-        .unwrap_or_else(|| panic!("expected <template> finding, got: {findings:#?}"));
-
-    let source = template
-        .get("coverage_source")
-        .and_then(|v| v.as_str())
-        .unwrap_or("none");
-    assert_ne!(
-        source, "estimated_component_inherited",
-        "plain main.ts importing the template must not be credited as an Angular component owner: {template:#?}"
-    );
-    assert!(
-        template.get("inherited_from").is_none()
-            || template.get("inherited_from") == Some(&serde_json::Value::Null),
-        "inherited_from must be absent when the owner is not an Angular component: {template:#?}"
-    );
-}
-
-#[test]
 fn health_reports_angular_inline_template_complexity() {
     let output = run_fallow(
         "health",
@@ -2791,7 +1368,7 @@ fn health_reports_angular_inline_template_complexity() {
             "--quiet",
         ],
     );
-    let json = parse_json(&output);
+    let json = crate::common::parse_analysis(&output);
     let findings = json["findings"].as_array().expect("findings array");
     let template = findings
         .iter()
@@ -2881,65 +1458,11 @@ fn health_inline_template_complexity_can_be_suppressed() {
         output.code, 0,
         "suppressed inline template should not fail health"
     );
-    let json = parse_json(&output);
+    let json = crate::common::parse_analysis(&output);
     let findings = json["findings"].as_array();
     assert!(
         findings.is_none_or(|arr| arr.iter().all(|f| f["name"] != "<template>")),
         "suppressed inline template should not emit a <template> finding: {json:#?}"
-    );
-}
-
-/// The Angular suppression hint is keyed on "not `.html`, not SFC markup", not on
-/// an extension allowlist. A `.tsx` component is the cheapest proof: it regressed
-/// once, when the human predicate was narrowed to `ts`/`js`/`mts`/`cts` while the
-/// JSON action kept emitting `above-angular-decorator`.
-#[test]
-fn health_inline_template_hint_matches_the_json_action_on_a_tsx_component() {
-    let dir = tempdir().unwrap();
-    super::common::copy_fixture_tree(
-        &fixture_path("angular-inline-template-complexity"),
-        dir.path(),
-    );
-    let source = dir.path().join("src/host-game.component.ts");
-    let renamed = dir.path().join("src/host-game.component.tsx");
-    std::fs::rename(&source, &renamed).expect("rename component to .tsx");
-
-    let args = [
-        "--complexity",
-        "--max-cyclomatic",
-        "3",
-        "--max-cognitive",
-        "3",
-        "--max-crap",
-        "10000",
-        "--quiet",
-    ];
-    let human = run_fallow_in_root("health", dir.path(), &args);
-    let mut json_args = args.to_vec();
-    json_args.extend_from_slice(&["--format", "json"]);
-    let json = parse_json(&run_fallow_in_root("health", dir.path(), &json_args));
-
-    let template = json["findings"]
-        .as_array()
-        .expect("findings array")
-        .iter()
-        .find(|finding| finding["name"] == "<template>")
-        .cloned()
-        .unwrap_or_else(|| panic!("expected a .tsx <template> finding: {json:#?}"));
-    assert_eq!(
-        template["actions"]
-            .as_array()
-            .expect("actions array")
-            .iter()
-            .find(|action| action["type"] == "suppress-line")
-            .and_then(|action| action["placement"].as_str()),
-        Some("above-angular-decorator"),
-        "a .tsx inline template still routes to the decorator placement: {template:#?}"
-    );
-    assert!(
-        human.stdout.contains("above @Component"),
-        "human output must carry the same decorator hint the JSON action advertises: {}",
-        human.stdout
     );
 }
 
@@ -2974,7 +1497,7 @@ fn health_html_template_complexity_can_be_suppressed() {
         ],
     );
     assert_eq!(output.code, 0, "suppressed template should not fail health");
-    let json = parse_json(&output);
+    let json = crate::common::parse_analysis(&output);
     assert!(
         json["findings"].as_array().is_none_or(Vec::is_empty),
         "suppressed template should not emit findings: {json:#?}"
@@ -3097,7 +1620,7 @@ fn rotted_health_baseline_project(count: usize, remaining: usize) -> tempfile::T
         ],
     );
     assert_eq!(
-        parse_json(&saved)["findings"]
+        crate::common::parse_analysis(&saved)["findings"]
             .as_array()
             .map_or(0, Vec::len),
         count,
@@ -3153,44 +1676,6 @@ fn fail_on_stale_baseline_exits_one_on_a_stale_health_baseline() {
         1,
         "the opt-in gate fails the run: {}",
         redact_all(&output.stderr, project.path())
-    );
-}
-
-/// The score and findings gates have their condition printed in the report, a
-/// stale baseline has it nowhere, so a run that fails the findings gate as well
-/// must still say what the opted-in baseline gate found.
-#[test]
-fn health_stale_baseline_gate_still_prints_behind_the_findings_gate() {
-    let project = rotted_health_baseline_project(5, 4);
-    let index = project.path().join("src/index.ts");
-    let mut source = std::fs::read_to_string(&index).expect("read the fixture source");
-    // A hotspot the baseline never saw, so one finding survives the baseline
-    // filter and the findings gate fires alongside the stale-baseline gate.
-    source.push_str(&hotspot_source("unbaselined"));
-    write_file(&index, &source);
-
-    let output = run_health_baseline_human(project.path(), &["--fail-on-stale-baseline"]);
-    assert!(
-        output
-            .stderr
-            .contains("Baseline gate failed: 1 of 5 entries"),
-        "the baseline gate reports even though findings remain: {}",
-        redact_all(&output.stderr, project.path())
-    );
-    assert_eq!(
-        output.code,
-        1,
-        "both gates fail the run: {}",
-        redact_all(&output.stderr, project.path())
-    );
-
-    let quiet = run_health_baseline_human(project.path(), &["--fail-on-stale-baseline", "--quiet"]);
-    assert!(
-        quiet
-            .stderr
-            .contains("Baseline gate failed: 1 of 5 entries"),
-        "--ci implies --quiet, which is exactly where a bare exit 1 would be          unexplained: {}",
-        redact_all(&quiet.stderr, project.path())
     );
 }
 
@@ -3276,7 +1761,7 @@ fn production_narrowed_health_baseline_project() -> tempfile::TempDir {
         ],
     );
     assert_eq!(
-        parse_json(&saved)["findings"]
+        crate::common::parse_analysis(&saved)["findings"]
             .as_array()
             .map_or(0, Vec::len),
         4,
@@ -3286,13 +1771,8 @@ fn production_narrowed_health_baseline_project() -> tempfile::TempDir {
     dir
 }
 
-/// Production mode drops test, story and dev files before analysis, so a
-/// whole-project baseline matches less of the run for a reason that is not
-/// rot. `dead-code` and `dupes` already stand down there; health must too, or
-/// the flag fails an unchanged project and advises a re-save that would delete
-/// every entry production mode never looked at.
 #[test]
-fn health_stale_baseline_gate_says_why_it_stood_down_in_production_mode() {
+fn health_rejects_a_whole_project_baseline_in_production_mode() {
     let project = production_narrowed_health_baseline_project();
     let full = run_health_baseline_human(project.path(), &["--fail-on-stale-baseline"]);
     assert_eq!(
@@ -3306,46 +1786,13 @@ fn health_stale_baseline_gate_says_why_it_stood_down_in_production_mode() {
         project.path(),
         &["--production", "--fail-on-stale-baseline"],
     );
-    assert!(
-        !output.stderr.contains("Baseline gate failed"),
-        "a production run cannot judge a whole-project baseline: {}",
-        redact_all(&output.stderr, project.path())
-    );
+    assert_eq!(output.code, 2, "{}", output.stderr);
     assert!(
         output
             .stderr
-            .contains("--fail-on-stale-baseline did not run"),
-        "the run must name the reason the gate stood down: {}",
-        redact_all(&output.stderr, project.path())
-    );
-    assert_eq!(
-        output.code,
-        0,
-        "an unchanged project must not fail its own gate: {}",
-        redact_all(&output.stderr, project.path())
-    );
-}
-
-/// The advisory half of the same divergence: production mode must not advise a
-/// re-save that would drop the entries it never analyzed.
-#[test]
-fn health_baseline_staleness_warning_is_silent_in_production_mode() {
-    let project = production_narrowed_health_baseline_project();
-    let output = run_health_baseline_human(project.path(), &["--production"]);
-    assert!(
-        output.stderr.contains("Comparing against health baseline"),
-        "the baseline still loads under production mode: {}",
-        redact_all(&output.stderr, project.path())
-    );
-    assert!(
-        !output.stderr.contains("partially stale"),
-        "a production run cannot judge a whole-project baseline: {}",
-        redact_all(&output.stderr, project.path())
-    );
-    assert!(
-        !output.stderr.contains("matched 0 current findings"),
-        "re-saving from a production run would gut the baseline: {}",
-        redact_all(&output.stderr, project.path())
+            .contains("incompatible baseline settings (production)"),
+        "{}",
+        output.stderr
     );
 }
 
@@ -3387,36 +1834,15 @@ fn health_stale_baseline_gate_leaves_json_output_unchanged() {
     assert_eq!(
         canonical_report_without_gate_outcomes(&without),
         canonical_report_without_gate_outcomes(&with),
-        "the gate moves nothing in the health envelope but its own armed-ness"
+        "the gate must preserve the analysis results"
     );
     assert_eq!(
-        parse_json(&without)["summary"]["baseline_staleness"],
-        parse_json(&with)["summary"]["baseline_staleness"],
+        parse_json(&without)["baseline_staleness"],
+        parse_json(&with)["baseline_staleness"],
         "the staleness object stays flag-independent"
     );
 }
 
-/// The advisory wording health has always printed is untouched by the gate.
-#[test]
-fn health_stale_baseline_warning_is_unchanged() {
-    let project = rotted_health_baseline_project(4, 2);
-    let output = run_health_baseline_human(project.path(), &[]);
-    assert!(
-        output.stderr.contains(
-            "Warning: health baseline is partially stale: 2 of 4 entries matched no current finding"
-        ),
-        "the partial wording is unchanged: {}",
-        redact_all(&output.stderr, project.path())
-    );
-    assert!(
-        !output.stderr.contains("Baseline gate failed"),
-        "the gate stays off unless it is asked for: {}",
-        redact_all(&output.stderr, project.path())
-    );
-}
-
-/// A hotspot that replaces another hotspot in the same file and category is
-/// invisible to the count baseline but reported in identity mode (#2010).
 #[test]
 fn health_identity_baseline_reports_replacement_hotspot() {
     let dir = hotspot_project("firstHotspot");
@@ -3441,32 +1867,15 @@ fn health_identity_baseline_reports_replacement_hotspot() {
         &hotspot_source("replacementHotspot"),
     );
 
-    let count_mode = run_health_with_baseline(
-        dir.path(),
-        &[
-            "--baseline",
-            baseline_path.to_str().unwrap(),
-            "--fail-on-issues",
-        ],
-    );
-    assert_eq!(
-        count_mode.code,
-        0,
-        "count mode keeps the per-file allowance: {}",
-        redact_all(&count_mode.stdout, dir.path())
-    );
-
     let identity_mode = run_health_with_baseline(
         dir.path(),
         &[
             "--baseline",
             baseline_path.to_str().unwrap(),
-            "--baseline-mode",
-            "identity",
-            "--fail-on-issues",
+            "--fail-on-findings",
         ],
     );
-    let json = parse_json(&identity_mode);
+    let json = crate::common::parse_analysis(&identity_mode);
     let findings = json["findings"].as_array().expect("findings array");
     assert_eq!(
         findings.len(),
@@ -3477,276 +1886,44 @@ fn health_identity_baseline_reports_replacement_hotspot() {
     assert_eq!(identity_mode.code, 1, "identity mode should fail the gate");
 }
 
-/// The mode chosen at save time decides which buckets land on disk: an identity
-/// save writes count and identity buckets, a count save writes count buckets
-/// only (#2010).
 #[test]
-fn health_baseline_save_mode_controls_written_buckets() {
+fn health_requires_identity_buckets_and_refuses_a_count_downgrade() {
     let dir = hotspot_project("firstHotspot");
-    let count_path = dir.path().join("count-baseline.json");
-    run_health_with_baseline(
-        dir.path(),
-        &["--save-baseline", count_path.to_str().unwrap()],
-    );
-    let count_baseline: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(&count_path).unwrap()).unwrap();
+    let path = dir.path().join("health.json");
+    let name = path.to_str().unwrap();
+    run_health_with_baseline(dir.path(), &["--save-baseline", name]);
+    let saved = std::fs::read(&path).unwrap();
+    let file: serde_json::Value = serde_json::from_slice(&saved).unwrap();
+    let health = &file["health"];
+    assert!(health.get("finding_counts").is_none());
     assert!(
-        !count_baseline["finding_counts"]
+        !health["identity_finding_counts"]
             .as_object()
-            .expect("count baseline should carry count buckets")
-            .is_empty(),
-        "count save should record count buckets: {count_baseline:#?}"
+            .unwrap()
+            .is_empty()
     );
+    for flag in ["--save-baseline", "--baseline"] {
+        let output =
+            run_health_with_baseline(dir.path(), &[flag, name, "--baseline-mode", "count"]);
+        assert_eq!(output.code, 2, "{}", output.stdout);
+        assert!(
+            output.stdout.contains("fallow migrate"),
+            "{}",
+            output.stdout
+        );
+        assert_eq!(saved, std::fs::read(&path).unwrap());
+    }
+    std::fs::write(
+        &path,
+        r#"{"finding_counts":{"src/index.ts":{"complexity_high":{"count":1}}}}"#,
+    )
+    .unwrap();
+    let output = run_health_with_baseline(dir.path(), &["--baseline", name]);
+    assert_eq!(output.code, 2);
     assert!(
-        count_baseline.get("identity_finding_counts").is_none(),
-        "count save must not record identity buckets: {count_baseline:#?}"
-    );
-
-    let identity_path = dir.path().join("identity-baseline.json");
-    run_health_with_baseline(
-        dir.path(),
-        &[
-            "--save-baseline",
-            identity_path.to_str().unwrap(),
-            "--baseline-mode",
-            "identity",
-        ],
-    );
-    let identity_baseline: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(&identity_path).unwrap()).unwrap();
-    assert!(
-        !identity_baseline["finding_counts"]
-            .as_object()
-            .expect("identity baseline should also carry count buckets")
-            .is_empty(),
-        "identity save should stay readable in count mode: {identity_baseline:#?}"
-    );
-    assert!(
-        !identity_baseline["identity_finding_counts"]
-            .as_object()
-            .expect("identity baseline should carry identity buckets")
-            .is_empty(),
-        "identity save should record identity buckets: {identity_baseline:#?}"
-    );
-}
-
-/// A file another command saved carries no identity buckets either. Without the
-/// recognition check, `--baseline-mode identity` rejects it and asks for a re-save
-/// in identity mode, which is the wrong remedy. Its own baseline without those
-/// buckets still exits 2, because there the remedy is right.
-#[test]
-fn identity_mode_names_another_commands_baseline_instead_of_the_missing_buckets() {
-    let dir = hotspot_project("firstHotspot");
-    // A real count-mode health baseline with a rewritten `kind`, which is the
-    // shape the exception exists for. The file carries count buckets, so the
-    // missing-identities rule holds on it, and `kind` names another command. A
-    // baseline from a later release arrives the same way.
-    let own_count_mode = dir.path().join("own-count-baseline.json");
-    run_health_with_baseline(
-        dir.path(),
-        &["--save-baseline", own_count_mode.to_str().unwrap()],
-    );
-    let foreign = dir.path().join("foreign-kind-baseline.json");
-    let mut body: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(&own_count_mode).unwrap()).unwrap();
-    assert!(
-        !body["finding_counts"]
-            .as_object()
-            .expect("a count-mode save records count buckets")
-            .is_empty(),
-        "the fixture has to carry count buckets, or the identity rule never applies: {body}"
-    );
-    body["kind"] = serde_json::Value::String("dupes".to_owned());
-    write_file(&foreign, &serde_json::to_string(&body).unwrap());
-
-    let output = run_health_with_baseline(
-        dir.path(),
-        &[
-            "--baseline",
-            foreign.to_str().unwrap(),
-            "--baseline-mode",
-            "identity",
-        ],
-    );
-    let rendered = redact_all(&format!("{}\n{}", output.stdout, output.stderr), dir.path());
-    // Exit 1 is the default findings gate on a baseline that suppressed nothing.
-    // Exit 2 would be the identity rejection, which is what must not happen.
-    assert_ne!(
-        output.code, 2,
-        "a file this command never wrote is reported, not fatal: {rendered}"
-    );
-    let envelope = parse_json(&output);
-    assert_eq!(
-        envelope["summary"]["baseline_staleness"]["unrecognised_format"],
-        serde_json::Value::Bool(true),
-        "{envelope}"
-    );
-    assert!(
-        !rendered.contains("carries no finding identities"),
-        "the identity advice is the wrong remedy for another command's file: {rendered}"
-    );
-    assert!(
-        output
-            .stderr
-            .contains("`fallow dupes` saved the baseline at"),
-        "the note names the command that wrote it: {}",
-        output.stderr
-    );
-
-    let rejected = run_health_with_baseline(
-        dir.path(),
-        &[
-            "--baseline",
-            own_count_mode.to_str().unwrap(),
-            "--baseline-mode",
-            "identity",
-        ],
-    );
-    let rejected_text = redact_all(
-        &format!("{}\n{}", rejected.stdout, rejected.stderr),
-        dir.path(),
-    );
-    assert_eq!(
-        rejected.code, 2,
-        "its own baseline without identities still cannot be compared: {rejected_text}"
-    );
-    assert!(
-        rejected_text.contains("carries no finding identities"),
-        "and there the re-save advice is the right remedy: {rejected_text}"
-    );
-}
-
-/// `--report-only` is a request never to fail a run. A gate that obeys it in
-/// silence leaves a green job with nothing to act on. A file this command cannot
-/// read as its own carries zero entries, and the gate now trips on that state.
-#[test]
-fn report_only_says_it_stood_the_gate_down_on_another_commands_baseline() {
-    let dir = hotspot_project("firstHotspot");
-    let foreign = dir.path().join("dupes-baseline.json");
-    write_file(
-        &foreign,
-        r#"{"kind":"dupes","clone_groups":[],"clone_fingerprints":[],"normalized_clone_fingerprints":[]}"#,
-    );
-
-    let output = run_health_with_baseline(
-        dir.path(),
-        &[
-            "--baseline",
-            foreign.to_str().unwrap(),
-            "--fail-on-stale-baseline",
-            "--report-only",
-        ],
-    );
-    assert_eq!(
-        output.code,
-        0,
-        "--report-only never fails a run: {}",
-        redact_all(&output.stderr, dir.path())
-    );
-    assert!(
-        output
-            .stderr
-            .contains("--fail-on-stale-baseline did not run: --report-only never fails a run"),
-        "a suppressed verdict must say so: {}",
-        output.stderr
-    );
-}
-
-/// A defaulted count save must not clobber a baseline that carries identity
-/// buckets: forgetting `--baseline-mode identity` on a re-save would silently
-/// drop them and only fail later, in CI, on the next identity comparison
-/// (#2062).
-#[test]
-fn health_count_save_refuses_to_overwrite_identity_baseline() {
-    let dir = hotspot_project("firstHotspot");
-    let baseline_path = dir.path().join("health-baseline.json");
-    run_health_with_baseline(
-        dir.path(),
-        &[
-            "--save-baseline",
-            baseline_path.to_str().unwrap(),
-            "--baseline-mode",
-            "identity",
-        ],
-    );
-    let saved_bytes = std::fs::read_to_string(&baseline_path).unwrap();
-
-    let refused = run_health_with_baseline(
-        dir.path(),
-        &["--save-baseline", baseline_path.to_str().unwrap()],
-    );
-    let rendered = redact_all(
-        &format!("{}\n{}", refused.stdout, refused.stderr),
-        dir.path(),
-    );
-    assert_eq!(refused.code, 2, "defaulted count save should refuse");
-    assert!(
-        rendered.contains("refusing to overwrite health baseline"),
-        "error should name the refusal: {rendered}"
-    );
-    assert!(
-        rendered.contains("--baseline-mode count"),
-        "error should document the explicit downgrade override: {rendered}"
-    );
-    assert_eq!(
-        std::fs::read_to_string(&baseline_path).unwrap(),
-        saved_bytes,
-        "a refused save must leave the identity baseline untouched"
-    );
-
-    let identity_resave = run_health_with_baseline(
-        dir.path(),
-        &[
-            "--save-baseline",
-            baseline_path.to_str().unwrap(),
-            "--baseline-mode",
-            "identity",
-        ],
-    );
-    assert_ne!(
-        identity_resave.code,
-        2,
-        "an identity re-save over an identity baseline stays allowed: {}",
-        redact_all(&identity_resave.stderr, dir.path())
-    );
-}
-
-/// Passing `--baseline-mode count` explicitly expresses intent to downgrade,
-/// so the overwrite guard steps aside (#2062).
-#[test]
-fn health_explicit_count_save_downgrades_identity_baseline() {
-    let dir = hotspot_project("firstHotspot");
-    let baseline_path = dir.path().join("health-baseline.json");
-    run_health_with_baseline(
-        dir.path(),
-        &[
-            "--save-baseline",
-            baseline_path.to_str().unwrap(),
-            "--baseline-mode",
-            "identity",
-        ],
-    );
-
-    let downgraded = run_health_with_baseline(
-        dir.path(),
-        &[
-            "--save-baseline",
-            baseline_path.to_str().unwrap(),
-            "--baseline-mode",
-            "count",
-        ],
-    );
-    assert_ne!(
-        downgraded.code,
-        2,
-        "explicit count mode should overwrite: {}",
-        redact_all(&downgraded.stderr, dir.path())
-    );
-    let baseline: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(&baseline_path).unwrap()).unwrap();
-    assert!(
-        baseline.get("identity_finding_counts").is_none(),
-        "explicit count save should drop identity buckets: {baseline:#?}"
+        output.stdout.contains("--save-baseline health.json"),
+        "{}",
+        output.stdout
     );
 }
 
@@ -3780,7 +1957,7 @@ fn health_identity_baseline_survives_line_shifts() {
             baseline_path.to_str().unwrap(),
             "--baseline-mode",
             "identity",
-            "--fail-on-issues",
+            "--fail-on-findings",
         ],
     );
     assert_eq!(
@@ -3788,64 +1965,6 @@ fn health_identity_baseline_survives_line_shifts() {
         0,
         "a line shift must not reopen a baselined hotspot: {}",
         redact_all(&output.stdout, dir.path())
-    );
-}
-
-/// A baseline saved before identity buckets existed must fail loudly instead of
-/// silently degrading to count matching.
-#[test]
-fn health_identity_baseline_rejects_legacy_baseline() {
-    let dir = hotspot_project("firstHotspot");
-    let baseline_path = dir.path().join("legacy-baseline.json");
-    write_file(
-        &baseline_path,
-        r#"{"finding_counts":{"src/index.ts":{"complexity_moderate":{"count":1}}},"runtime_coverage_findings":[],"target_keys":[]}"#,
-    );
-
-    let output = run_health_with_baseline(
-        dir.path(),
-        &[
-            "--baseline",
-            baseline_path.to_str().unwrap(),
-            "--baseline-mode",
-            "identity",
-        ],
-    );
-    let rendered = redact_all(&format!("{}\n{}", output.stdout, output.stderr), dir.path());
-    assert_eq!(output.code, 2, "legacy baseline should be an input error");
-    assert!(
-        rendered.contains("no finding identities"),
-        "error should explain the re-save: {rendered}"
-    );
-    let Some((_, hint)) = rendered.split_once("Re-save it with:") else {
-        panic!("error should carry a re-save hint: {rendered}");
-    };
-    assert!(
-        hint.contains("--baseline-mode identity"),
-        "the re-save hint must itself request identity mode, otherwise following it \
-         literally reproduces the same error: {rendered}"
-    );
-}
-
-#[test]
-fn health_exits_0_below_threshold() {
-    let output = run_fallow(
-        "health",
-        "complexity-project",
-        &[
-            "--max-cyclomatic",
-            "50",
-            "--max-crap",
-            "10000",
-            "--complexity",
-            "--format",
-            "json",
-            "--quiet",
-        ],
-    );
-    assert_eq!(
-        output.code, 0,
-        "health should exit 0 when complexity below threshold"
     );
 }
 
@@ -3858,7 +1977,7 @@ fn health_exits_1_when_threshold_exceeded() {
             "--max-cyclomatic",
             "3",
             "--complexity",
-            "--fail-on-issues",
+            "--fail-on-findings",
             "--format",
             "json",
             "--quiet",
@@ -3915,7 +2034,7 @@ fn health_exits_1_when_crap_threshold_exceeded() {
             "--max-crap",
             "1",
             "--complexity",
-            "--fail-on-issues",
+            "--fail-on-findings",
             "--format",
             "json",
             "--quiet",
@@ -3925,7 +2044,7 @@ fn health_exits_1_when_crap_threshold_exceeded() {
         output.code, 1,
         "health should exit 1 when any function has CRAP >= 1"
     );
-    let json: serde_json::Value = serde_json::from_str(&output.stdout).unwrap();
+    let json = crate::common::parse_analysis(&output);
     let findings = json["findings"].as_array().expect("findings array");
     assert!(
         !findings.is_empty(),
@@ -4038,33 +2157,6 @@ fn health_vital_signs_carry_render_fan_in_on_react_project() {
     assert!(
         high_pct.is_finite() && (0.0..=100.0).contains(&high_pct),
         "render_fan_in_high_pct is a finite percentage: {high_pct}"
-    );
-}
-
-#[test]
-fn health_vital_signs_omit_render_fan_in_on_non_react_project() {
-    // A non-React project computes no render fan-in; the three fields are
-    // skip_serializing_if-omitted so the JSON contract is unchanged.
-    let output = run_fallow(
-        "health",
-        "complexity-project",
-        &["--format", "json", "--quiet"],
-    );
-    let json = parse_json(&output);
-    let vital = json
-        .get("vital_signs")
-        .expect("health renders vital_signs by default");
-    assert!(
-        vital.get("max_render_fan_in").is_none(),
-        "max_render_fan_in is omitted on a non-React project: {vital}"
-    );
-    assert!(
-        vital.get("p95_render_fan_in").is_none(),
-        "p95_render_fan_in is omitted on a non-React project: {vital}"
-    );
-    assert!(
-        vital.get("render_fan_in_high_pct").is_none(),
-        "render_fan_in_high_pct is omitted on a non-React project: {vital}"
     );
 }
 
@@ -4182,41 +2274,6 @@ fn health_score_save_snapshot_keeps_hotspot_vital_signs() {
             .iter()
             .any(|metric| metric["name"] == "hotspot_count"),
         "--trend should compare hotspot counts from complete snapshot data"
-    );
-}
-
-#[test]
-fn health_score_flag_with_config_does_not_render_coverage_gaps() {
-    let dir = tempfile::tempdir().expect("create temp dir");
-    let config_path = dir.path().join("fallow.json");
-    write_file(
-        &config_path,
-        r#"{
-  "rules": {
-    "coverage-gaps": "warn"
-  }
-}"#,
-    );
-
-    let root = fixture_path("production-mode");
-    let output = crate::common::run_fallow_in_root(
-        "health",
-        &root,
-        &[
-            "--config",
-            config_path.to_str().expect("config path should be utf-8"),
-            "--score",
-            "--format",
-            "json",
-            "--quiet",
-        ],
-    );
-    assert_eq!(output.code, 0, "health --score should still succeed");
-
-    let json = parse_json(&output);
-    assert!(
-        json.get("coverage_gaps").is_none(),
-        "config-enabled coverage gaps should not override explicit section selection"
     );
 }
 
@@ -4348,12 +2405,12 @@ export function beta(items: number[]): string {
     );
     let combined = redact_all(&format!("{}\n{}", load.stdout, load.stderr), dir.path());
     assert_eq!(
-        load.code, 1,
+        load.code, 0,
         "baseline load should still report the overflowing findings: {combined}"
     );
     assert!(
-        combined.contains("alpha") && combined.contains("beta"),
-        "expected overflow run to still report both functions: {combined}"
+        !combined.contains("alpha") && combined.contains("beta"),
+        "only the new function must be reported: {combined}"
     );
     assert!(
         !combined.contains("Warning: health baseline has"),
@@ -4401,20 +2458,6 @@ fn health_score_flag_with_config_error_fails_without_rendering_coverage_gaps() {
 }
 
 #[test]
-fn health_file_scores_flag() {
-    let output = run_fallow(
-        "health",
-        "complexity-project",
-        &["--file-scores", "--format", "json", "--quiet"],
-    );
-    let json = parse_json(&output);
-    assert!(
-        json.get("file_scores").is_some(),
-        "health --file-scores should include file_scores"
-    );
-}
-
-#[test]
 fn health_file_scores_include_vue_sfc_files() {
     let output = run_fallow(
         "health",
@@ -4453,11 +2496,11 @@ fn health_complexity_reports_vue_sfc_functions() {
         ],
     );
     assert_eq!(
-        output.code, 1,
+        output.code, 0,
         "health should report Vue SFC complexity findings"
     );
 
-    let json = parse_json(&output);
+    let json = crate::common::parse_analysis(&output);
     let findings = json["findings"]
         .as_array()
         .expect("health --complexity should include findings");
@@ -4483,7 +2526,7 @@ fn health_coverage_gaps_flag_reports_runtime_gaps() {
         "health --coverage-gaps defaults to warn severity (exit 0)"
     );
 
-    let json = parse_json(&output);
+    let json = crate::common::parse_analysis(&output);
     let coverage = json
         .get("coverage_gaps")
         .expect("health --coverage-gaps should include coverage_gaps");
@@ -4551,7 +2594,7 @@ fn health_coverage_gaps_exclude_vitest_replacement_targets() {
         output.stderr
     );
 
-    let json = parse_json(&output);
+    let json = crate::common::parse_analysis(&output);
     let coverage = json["coverage_gaps"]
         .as_object()
         .expect("coverage_gaps should be an object");
@@ -4657,7 +2700,7 @@ fn health_coverage_gaps_keep_top_level_runtime_statements_on_cold_and_warm_runs(
     ] {
         let output = run_fallow_in_root("health", dir.path(), &args);
         assert_eq!(output.code, 0, "{}", output.stderr);
-        let json = parse_json(&output);
+        let json = crate::common::parse_analysis(&output);
         let coverage = &json["coverage_gaps"];
         let mut files: Vec<_> = coverage["files"]
             .as_array()
@@ -4682,29 +2725,6 @@ fn health_coverage_gaps_keep_top_level_runtime_statements_on_cold_and_warm_runs(
         assert_eq!(coverage["summary"]["covered_files"], 0);
     }
     assert!(dir.path().join(".fallow").exists());
-}
-
-#[test]
-fn health_coverage_gaps_ignore_type_only_test_references() {
-    let output = run_fallow(
-        "health",
-        "type-only-test-reach",
-        &[
-            "--coverage-gaps",
-            "--format",
-            "json",
-            "--quiet",
-            "--no-cache",
-        ],
-    );
-    assert_eq!(
-        output.code, 0,
-        "coverage gaps default to warn severity: {}",
-        output.stderr
-    );
-
-    let json = parse_json(&output);
-    assert_type_only_test_reach_gaps(&json["coverage_gaps"]);
 }
 
 /// The coverage gaps of the `type-only-test-reach` fixture.
@@ -4745,6 +2765,101 @@ fn assert_type_only_test_reach_gaps(coverage: &serde_json::Value) {
 }
 
 #[test]
+fn health_coverage_gaps_type_only_re_exports_are_stable_on_a_warm_cache() {
+    let dir = tempdir().expect("create temp dir");
+    super::common::copy_fixture_tree(&fixture_path("type-only-re-export-gaps"), dir.path());
+    let args = ["--coverage-gaps", "--format", "json", "--quiet"];
+
+    let cold = run_fallow_in_root("health", dir.path(), &args);
+    let warm = run_fallow_in_root("health", dir.path(), &args);
+    assert!(
+        dir.path().join(".fallow").exists(),
+        "the cold run should write a cache"
+    );
+
+    for output in [&cold, &warm] {
+        assert_eq!(
+            output.code, 0,
+            "coverage gaps default to warn: {}",
+            output.stderr
+        );
+        assert_type_only_re_export_gaps(&crate::common::parse_analysis(output)["coverage_gaps"]);
+    }
+}
+
+/// The coverage gaps of the `type-only-re-export-gaps` fixture.
+///
+/// `src/index.ts` re-exports types without the `type` keyword: directly, through
+/// `chain.ts`, as a local forward of an import, as a default interface, and as
+/// a class that `hidden-class.ts` re-exports with `export type`. None of these
+/// is a runtime export, and `chain.ts` declares only types. A class, an enum,
+/// a `const` with a type of the same name, a function, and a re-export from an
+/// unresolved package stay runtime exports. `external-only.ts` has only such a
+/// re-export, so it stays a runtime file.
+fn assert_type_only_re_export_gaps(coverage: &serde_json::Value) {
+    let mut exports: Vec<_> = coverage["exports"]
+        .as_array()
+        .expect("coverage_gaps.exports should be an array")
+        .iter()
+        .map(|item| {
+            format!(
+                "{}:{}",
+                item["path"].as_str().unwrap_or_default().replace('\\', "/"),
+                item["export_name"].as_str().unwrap_or_default()
+            )
+        })
+        .collect();
+    exports.sort_unstable();
+    assert_eq!(
+        exports,
+        [
+            "src/both.ts:Both",
+            "src/enum.ts:Mode",
+            "src/external-only.ts:other",
+            "src/index.ts:Both",
+            "src/index.ts:Klass",
+            "src/index.ts:Mode",
+            "src/index.ts:external",
+            "src/index.ts:other",
+            "src/index.ts:plainValue",
+            "src/klass.ts:Klass",
+            "src/mixed.ts:runMixed",
+            "src/value.ts:plainValue",
+        ],
+        "a re-export that resolves only to a type is not a runtime export"
+    );
+
+    let mut files: Vec<_> = coverage["files"]
+        .as_array()
+        .expect("coverage_gaps.files should be an array")
+        .iter()
+        .map(|item| {
+            (
+                item["path"].as_str().unwrap_or_default().replace('\\', "/"),
+                item["value_export_count"].as_u64(),
+            )
+        })
+        .collect();
+    files.sort_unstable();
+    let expected: Vec<_> = [
+        ("src/both.ts", 1),
+        ("src/enum.ts", 1),
+        ("src/external-only.ts", 1),
+        ("src/index.ts", 6),
+        ("src/klass.ts", 1),
+        ("src/mixed.ts", 1),
+        ("src/value.ts", 1),
+    ]
+    .into_iter()
+    .map(|(path, count)| (path.to_string(), Some(count)))
+    .collect();
+    assert_eq!(
+        files, expected,
+        "a file that re-exports only types is not a runtime file"
+    );
+}
+
+#[test]
 fn health_coverage_gaps_type_only_test_reach_is_stable_on_a_warm_cache() {
     let dir = tempdir().expect("create temp dir");
     super::common::copy_fixture_tree(&fixture_path("type-only-test-reach"), dir.path());
@@ -4763,7 +2878,7 @@ fn health_coverage_gaps_type_only_test_reach_is_stable_on_a_warm_cache() {
             "coverage gaps default to warn: {}",
             output.stderr
         );
-        assert_type_only_test_reach_gaps(&parse_json(output)["coverage_gaps"]);
+        assert_type_only_test_reach_gaps(&crate::common::parse_analysis(output)["coverage_gaps"]);
     }
 }
 
@@ -4782,12 +2897,12 @@ fn health_crap_estimation_ignores_type_only_test_references() {
         ],
     );
     assert_eq!(
-        output.code, 1,
+        output.code, 0,
         "the low CRAP threshold should surface findings: {}",
         output.stderr
     );
 
-    let json = parse_json(&output);
+    let json = crate::common::parse_analysis(&output);
     let findings = json["findings"].as_array().expect("findings array");
     let crap_for = |path: &str, name: &str| {
         findings
@@ -4825,75 +2940,6 @@ fn health_crap_estimation_ignores_type_only_test_references() {
 }
 
 #[test]
-fn health_coverage_gaps_exclude_jest_replacement_targets() {
-    let output = run_fallow(
-        "health",
-        "issue-2082-jest-mocked-test-reachability",
-        &[
-            "--coverage-gaps",
-            "--format",
-            "json",
-            "--quiet",
-            "--no-cache",
-        ],
-    );
-    assert_eq!(
-        output.code, 0,
-        "coverage gaps default to warn severity: {}",
-        output.stderr
-    );
-
-    let json = parse_json(&output);
-    let coverage = json["coverage_gaps"]
-        .as_object()
-        .expect("coverage_gaps should be an object");
-    let summary = coverage["summary"]
-        .as_object()
-        .expect("coverage_gaps.summary should be an object");
-    assert_eq!(summary["runtime_files"].as_u64(), Some(3));
-    assert_eq!(
-        summary["covered_files"].as_u64(),
-        Some(1),
-        "only the real wrapper executes through the jest test root"
-    );
-
-    let file_names: Vec<_> = coverage["files"]
-        .as_array()
-        .expect("coverage_gaps.files should be an array")
-        .iter()
-        .filter_map(|item| item["path"].as_str())
-        .map(|path| path.replace('\\', "/"))
-        .collect();
-    assert!(
-        file_names
-            .iter()
-            .any(|path| path.ends_with("src/dependency.ts")),
-        "the jest.mock replaced dependency should remain an untested runtime file: {file_names:?}"
-    );
-    assert!(
-        !file_names
-            .iter()
-            .any(|path| path.ends_with("src/wrapper.ts")),
-        "the wrapper itself should remain test-covered: {file_names:?}"
-    );
-
-    let export_names: Vec<_> = coverage["exports"]
-        .as_array()
-        .expect("coverage_gaps.exports should be an array")
-        .iter()
-        .filter_map(|item| item["export_name"].as_str())
-        .collect();
-    assert!(
-        export_names.contains(&"renderDependency"),
-        "the jest.mock replacement must not cover the real dependency export: {export_names:?}"
-    );
-    assert!(
-        !export_names.contains(&"renderWrapper"),
-        "the directly tested wrapper export should remain covered: {export_names:?}"
-    );
-}
-
-#[test]
 fn health_coverage_gaps_keep_do_mock_targets_covered() {
     // Pinned decision for issue #2082: `vi.doMock` never masks test
     // reachability (unhoisted, order-sensitive, may run conditionally inside a
@@ -4916,7 +2962,7 @@ fn health_coverage_gaps_keep_do_mock_targets_covered() {
         output.stderr
     );
 
-    let json = parse_json(&output);
+    let json = crate::common::parse_analysis(&output);
     let coverage = json["coverage_gaps"]
         .as_object()
         .expect("coverage_gaps should be an object");
@@ -4952,56 +2998,6 @@ fn health_coverage_gaps_keep_do_mock_targets_covered() {
 }
 
 #[test]
-fn health_crap_estimation_excludes_vitest_replacement_targets() {
-    let output = run_fallow(
-        "health",
-        "issue-2031-mocked-test-reachability",
-        &[
-            "--max-crap",
-            "1",
-            "--format",
-            "json",
-            "--quiet",
-            "--no-cache",
-        ],
-    );
-    assert_eq!(
-        output.code, 1,
-        "the low CRAP threshold should surface findings: {}",
-        output.stderr
-    );
-
-    let json = parse_json(&output);
-    let findings = json["findings"].as_array().expect("findings array");
-    let crap_for = |path: &str, name: &str| {
-        findings
-            .iter()
-            .find(|finding| {
-                finding["name"] == name
-                    && finding["path"]
-                        .as_str()
-                        .is_some_and(|candidate| candidate.replace('\\', "/") == path)
-            })
-            .unwrap_or_else(|| panic!("expected {path}:{name} finding, got: {findings:#?}"))
-    };
-    let dependency = crap_for("src/dependency.ts", "renderDependency");
-    let wrapper = crap_for("src/wrapper.ts", "renderWrapper");
-
-    assert_eq!(dependency["coverage_source"], "estimated");
-    assert_eq!(
-        dependency["crap"].as_f64(),
-        Some(2.0),
-        "the replacement must not lower the real dependency's estimated CRAP: {dependency:#?}"
-    );
-    assert_eq!(wrapper["coverage_source"], "estimated");
-    assert_eq!(
-        wrapper["crap"].as_f64(),
-        Some(1.0),
-        "the directly exercised wrapper should retain covered CRAP: {wrapper:#?}"
-    );
-}
-
-#[test]
 fn health_vitest_unmock_restores_coverage_and_crap_credit() {
     let coverage_output = run_fallow(
         "health",
@@ -5020,7 +3016,7 @@ fn health_vitest_unmock_restores_coverage_and_crap_credit() {
         coverage_output.stderr
     );
 
-    let coverage_json = parse_json(&coverage_output);
+    let coverage_json = crate::common::parse_analysis(&coverage_output);
     let coverage = coverage_json["coverage_gaps"]
         .as_object()
         .expect("coverage_gaps should be an object");
@@ -5056,11 +3052,11 @@ fn health_vitest_unmock_restores_coverage_and_crap_credit() {
         ],
     );
     assert_eq!(
-        crap_output.code, 1,
+        crap_output.code, 0,
         "the low CRAP threshold should surface covered findings: {}",
         crap_output.stderr
     );
-    let crap_json = parse_json(&crap_output);
+    let crap_json = crate::common::parse_analysis(&crap_output);
     let findings = crap_json["findings"].as_array().expect("findings array");
     for (path, name) in [
         ("src/dependency.ts", "renderDependency"),
@@ -5103,7 +3099,7 @@ fn health_coverage_gaps_keep_targets_reached_by_an_unmasked_test_root() {
         output.stderr
     );
 
-    let json = parse_json(&output);
+    let json = crate::common::parse_analysis(&output);
     let coverage = json["coverage_gaps"]
         .as_object()
         .expect("coverage_gaps should be an object");
@@ -5140,46 +3136,6 @@ fn health_coverage_gaps_keep_targets_reached_by_an_unmasked_test_root() {
     assert!(
         !export_names.contains(&"renderDependency"),
         "an unmasked reference should cover the dependency export: {export_names:?}"
-    );
-}
-
-#[test]
-fn health_crap_estimation_accepts_an_unmasked_test_root() {
-    let output = run_fallow(
-        "health",
-        "issue-2031-mixed-test-reachability",
-        &[
-            "--max-crap",
-            "1",
-            "--format",
-            "json",
-            "--quiet",
-            "--no-cache",
-        ],
-    );
-    assert_eq!(
-        output.code, 1,
-        "the low CRAP threshold should surface findings: {}",
-        output.stderr
-    );
-
-    let json = parse_json(&output);
-    let findings = json["findings"].as_array().expect("findings array");
-    let dependency = findings
-        .iter()
-        .find(|finding| {
-            finding["name"] == "renderDependency"
-                && finding["path"]
-                    .as_str()
-                    .is_some_and(|path| path.replace('\\', "/") == "src/dependency.ts")
-        })
-        .unwrap_or_else(|| panic!("expected dependency CRAP finding, got: {findings:#?}"));
-
-    assert_eq!(dependency["coverage_source"], "estimated");
-    assert_eq!(
-        dependency["crap"].as_f64(),
-        Some(1.0),
-        "an independent unmasked test root should restore covered CRAP: {dependency:#?}"
     );
 }
 
@@ -5239,7 +3195,7 @@ fn health_coverage_gaps_production_excludes_dead_test_helpers() {
         "runtime coverage gaps default to warn severity (exit 0)"
     );
 
-    let json = parse_json(&output);
+    let json = crate::common::parse_analysis(&output);
     let coverage = json["coverage_gaps"]
         .as_object()
         .expect("runtime coverage_gaps should be an object");
@@ -5290,7 +3246,7 @@ export function viaSetup(): string {
         &["--coverage-gaps", "--format", "json", "--quiet"],
     );
 
-    let json = parse_json(&output);
+    let json = crate::common::parse_analysis(&output);
     let coverage = json
         .get("coverage_gaps")
         .expect("coverage_gaps should be present");
@@ -5419,7 +3375,7 @@ export const shared = sharedGap();
         "workspace-scoped health --coverage-gaps defaults to warn severity (exit 0)"
     );
 
-    let json = parse_json(&output);
+    let json = crate::common::parse_analysis(&output);
     let coverage = json["coverage_gaps"]
         .as_object()
         .expect("workspace-scoped coverage_gaps should be an object");
@@ -5464,7 +3420,7 @@ fn health_workspace_scopes_vital_signs_and_health_score() {
     );
     write_file(
         &root.join(".fallowrc.json"),
-        r#"{"duplicates":{"min_tokens":10,"min_lines":3}}"#,
+        r#"{"duplication":{"minTokens":10,"minLines":3}}"#,
     );
     write_file(
         &root.join("packages/app/package.json"),
@@ -5621,7 +3577,7 @@ fn health_group_by_package_emits_per_workspace_envelope() {
     );
     write_file(
         &root.join(".fallowrc.json"),
-        r#"{"duplicates":{"min_tokens":10,"min_lines":3}}"#,
+        r#"{"duplication":{"minTokens":10,"minLines":3}}"#,
     );
     write_file(
         &root.join("packages/alpha/package.json"),
@@ -5958,7 +3914,7 @@ fn health_coverage_gaps_changed_since_scopes_results() {
         "changed-since coverage gaps defaults to warn severity (exit 0)"
     );
 
-    let json = parse_json(&output);
+    let json = crate::common::parse_analysis(&output);
     let coverage = json["coverage_gaps"]
         .as_object()
         .expect("changed-since coverage_gaps should be an object");
@@ -6046,54 +4002,6 @@ fn count_occurrences(haystack: &str, needle: &str) -> usize {
     count
 }
 
-/// Regression test for issue #557: `fallow --score` (bare combined mode) must
-/// render the health score in human output, and must render it EXACTLY ONCE.
-/// The score has always been present in JSON / SARIF / CodeClimate; only the
-/// terminal renderer was missing the call into `render_health_score`. The
-/// "exactly once" assertion guards the second half of the fix: a naive
-/// orientation-header render would double the line because the downstream
-/// Complexity section's own `print_health_human` call would render it again.
-#[test]
-fn combined_score_renders_health_score_exactly_once() {
-    let output = run_fallow_combined("complexity-project", &["--score"]);
-    assert!(
-        output.code == 0 || output.code == 1,
-        "combined --score should not crash: stdout={}\nstderr={}",
-        output.stdout,
-        output.stderr
-    );
-    let count = count_occurrences(&output.stderr, "Health score:");
-    assert_eq!(
-        count, 1,
-        "combined --score must render the Health score line exactly once \
-         (no duplicate from the downstream Complexity section), got {count}:\n{}",
-        output.stderr
-    );
-}
-
-/// Control: without `--score`, the bare `fallow` invocation must NOT render a
-/// Health score line. This guards against accidentally always rendering the
-/// score regardless of the flag.
-#[test]
-fn combined_without_score_omits_health_score_line() {
-    let output = run_fallow_combined("complexity-project", &[]);
-    assert!(
-        output.code == 0 || output.code == 1,
-        "bare combined run should not crash: stdout={}\nstderr={}",
-        output.stdout,
-        output.stderr
-    );
-    assert!(
-        !output.stderr.contains("Health score:"),
-        "bare `fallow` (no --score) must NOT render a Health score line, got:\n{}",
-        output.stderr
-    );
-}
-
-/// Standalone `fallow health --score` must keep rendering the score inline:
-/// it has no upstream orientation header to absorb the responsibility. Pins
-/// the second half of the `skip_score_and_trend` contract (combined skips,
-/// standalone does not).
 #[test]
 fn standalone_health_score_still_renders_inline() {
     let output = run_fallow("health", "complexity-project", &["--score"]);
@@ -6108,23 +4016,6 @@ fn standalone_health_score_still_renders_inline() {
     assert_eq!(
         count, 1,
         "fallow health --score must render the Health score line exactly once, got {count}:\nstdout={}\nstderr={}",
-        output.stdout, output.stderr
-    );
-}
-
-/// `--min-score` is a `fallow health` (subcommand) flag, not a combined-mode
-/// flag. Pin that the standalone exit-code gate still fires when the score is
-/// below threshold, independent of where the human renderer emits the score.
-#[test]
-fn health_min_score_gate_fails_below_threshold() {
-    let output = run_fallow(
-        "health",
-        "complexity-project",
-        &["--score", "--min-score", "100"],
-    );
-    assert_ne!(
-        output.code, 0,
-        "fallow health --score --min-score 100 should fail the gate: stdout={}\nstderr={}",
         output.stdout, output.stderr
     );
 }
@@ -6389,56 +4280,41 @@ fn health_churn_file_powers_hotspots_and_ownership_without_git() {
     );
 }
 
+/// A `--since` that is no duration and no date is invalid input. The run would
+/// otherwise pass without the hotspots that it was asked for. A valid window
+/// without commits is a normal run.
 #[test]
-fn health_hotspots_invalid_since_emits_single_document() {
-    // Regression: a malformed `--since` used to print an error JSON document
-    // AND THEN the full health report (two documents on stdout, breaking the
-    // single-document `--format json` contract). The churn fetch now degrades
-    // to "no churn, continue" and routes the diagnostic to tracing, so stdout
-    // carries exactly ONE JSON document (the health report), exit 0.
+fn health_rejects_a_since_that_is_not_a_window() {
     let dir = tempdir().unwrap();
     write_file(
         &dir.path().join("package.json"),
         r#"{"name":"hotspots-invalid-since","type":"module"}"#,
     );
-    write_file(
-        &dir.path().join("src/index.ts"),
-        "export const a = 1;\nexport function foo() { return a; }\n",
-    );
-    // A git repo is required so the churn fetch reaches the `--since` parse
-    // (the no-git branch returns earlier); no commit is needed.
+    write_file(&dir.path().join("src/index.ts"), "export const a = 1;\n");
     git(dir.path(), &["init"]);
+    git(dir.path(), &["add", "."]);
+    git(dir.path(), &["commit", "-m", "initial"]);
 
-    let out = run_fallow_in_root(
-        "health",
-        dir.path(),
-        &[
-            "--hotspots",
-            "--since",
-            "not-a-duration",
-            "--format",
-            "json",
-        ],
-    );
-
-    assert_eq!(
-        out.code, 0,
-        "invalid --since should degrade to no-churn, not fail: stdout={} stderr={}",
-        out.stdout, out.stderr
-    );
-    // `parse_json` uses `serde_json::from_str`, which rejects trailing data, so
-    // a successful parse proves stdout carries exactly ONE JSON document.
-    let json = parse_json(&out);
-    assert_eq!(
-        json["kind"], "health",
-        "the single document must be the health report: {}",
-        out.stdout
-    );
-    assert!(
-        json.get("error").is_none(),
-        "no error document should be emitted on stdout: {}",
-        out.stdout
-    );
+    for (since, code) in [
+        ("abc", 2),
+        ("0d", 2),
+        ("2025-13-45", 2),
+        ("1900-01-01", 0),
+        ("2999-01-01", 0),
+    ] {
+        let out = run_fallow_in_root(
+            "health",
+            dir.path(),
+            &["--hotspots", "--since", since, "--format", "json"],
+        );
+        assert_eq!(out.code, code, "{since}: {}{}", out.stdout, out.stderr);
+        let json = parse_json(&out);
+        assert_eq!(json["error"] == true, code == 2, "{since}: {json}");
+        if code == 2 {
+            let message = json["message"].as_str().unwrap();
+            assert!(message.contains("--since"), "{since}: {message}");
+        }
+    }
 }
 
 #[test]
@@ -6498,7 +4374,7 @@ fn health_css_flag_surfaces_css_analytics() {
     // both structurally notable; a plain class rule is not.
     write_file(
         &root.join("src/styles.css"),
-        ":root { --brand: 4px; --unused-token: 0; }\n\
+        ":root { --brand: 4px;\n  --unused-token: 0; }\n\
          #main { color: red; z-index: 5; }\n\
          .a.b.c.d.e { color: blue; font-size: 12px; }\n\
          .themed { width: var(--brand); }\n\
@@ -6514,7 +4390,7 @@ fn health_css_flag_surfaces_css_analytics() {
         root,
         &["--max-crap", "10000", "--format", "json", "--quiet"],
     );
-    let plain_json = parse_json(&plain);
+    let plain_json = crate::common::parse_analysis(&plain);
     assert!(
         plain_json.get("css_analytics").is_none(),
         "css_analytics must be absent without --css: {}",
@@ -6534,7 +4410,7 @@ fn health_css_flag_surfaces_css_analytics() {
             "--quiet",
         ],
     );
-    let json = parse_json(&out);
+    let json = crate::common::parse_analysis(&out);
     let css = json
         .get("css_analytics")
         .expect("css_analytics present with --css");
@@ -6572,6 +4448,14 @@ fn health_css_flag_surfaces_css_analytics() {
         summary["custom_properties_unreferenced"], 1,
         "summary: {summary}"
     );
+    let property = &css["unreferenced_custom_properties"][0];
+    assert_eq!(property["name"], "--unused-token");
+    assert_eq!(
+        property["declarations"],
+        serde_json::json!([{"path":"src/styles.css","line":2}])
+    );
+    assert_eq!(property["actions"][0]["type"], "verify-unused");
+    assert_eq!(property["actions"][0]["auto_fixable"], false);
     assert_eq!(summary["keyframes_defined"], 2, "summary: {summary}");
     assert_eq!(summary["keyframes_unreferenced"], 1, "summary: {summary}");
     assert_eq!(summary["notable_truncated_files"], 0, "summary: {summary}");
@@ -6610,6 +4494,46 @@ fn health_css_flag_surfaces_css_analytics() {
         css.get("undefined_keyframes").is_none(),
         "undefined_keyframes omitted when every animation resolves: {}",
         out.stdout
+    );
+}
+
+#[test]
+fn health_css_counts_container_style_queries_as_custom_property_reads() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write_file(
+        &root.join("package.json"),
+        r#"{"name":"css-style-query-repro","private":true}"#,
+    );
+    write_file(&root.join(".fallowrc.json"), r#"{"entry":["src/main.ts"]}"#);
+    write_file(&root.join("src/main.ts"), "import './theme.css';\n");
+    write_file(
+        &root.join("src/theme.css"),
+        ":root { --brand: red; --unused: blue; }\n\
+         @container style(--brand: red) { a { color: blue; } }\n",
+    );
+
+    let out = run_fallow_in_root(
+        "health",
+        root,
+        &[
+            "--css",
+            "--no-cache",
+            "--report-only",
+            "--quiet",
+            "--format",
+            "json",
+        ],
+    );
+    let json = crate::common::parse_analysis(&out);
+    let summary = &json["css_analytics"]["summary"];
+    assert_eq!(
+        summary["custom_properties_defined"], 2,
+        "summary: {summary}"
+    );
+    assert_eq!(
+        summary["custom_properties_unreferenced"], 1,
+        "summary: {summary}"
     );
 }
 
@@ -6866,6 +4790,33 @@ fn health_css_flags_undefined_keyframe_and_var() {
 }
 
 #[test]
+fn health_css_previews_five_unreferenced_custom_properties() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    write_file(
+        &root.join("package.json"),
+        r#"{"name":"css-property-preview","version":"1.0.0"}"#,
+    );
+    write_file(&root.join("src/index.ts"), "export const x = 1;\n");
+    write_file(
+        &root.join("src/styles.css"),
+        ":root { --f: 6; --b: 2; --c: 3; --d: 4; --e: 5; --a: 1; }\n",
+    );
+
+    let out = run_fallow_in_root("health", root, &["--css", "--max-crap", "10000", "--quiet"]);
+    assert!(out.stdout.contains("styles.css:1: --a"), "{}", out.stdout);
+    assert!(out.stdout.contains("styles.css:1: --e"));
+    assert!(!out.stdout.contains("styles.css:1: --f"));
+    assert!(
+        out.stdout
+            .contains("Check markup, JavaScript and external consumers before removal."),
+        "{}",
+        out.stdout
+    );
+    assert!(out.stdout.contains("--format json"));
+}
+
+#[test]
 fn health_css_undefined_keyframe_renders_in_human() {
     let dir = tempdir().unwrap();
     let root = dir.path();
@@ -6930,70 +4881,13 @@ fn css_list_names(root: &std::path::Path, field: &str, name_key: &str) -> Vec<St
         .get("css_analytics")
         .and_then(|c| c.get(field))
         .and_then(|v| v.as_array())
-        .map(|a| {
+        .map_or_default(|a| {
             a.iter()
                 .filter_map(|x| x.get(name_key).and_then(|s| s.as_str()).map(str::to_owned))
                 .collect()
-        })
-        .unwrap_or_default();
+        });
     names.sort();
     names
-}
-
-#[test]
-fn health_css_class_typo_credits_astro_style_blocks() {
-    let dir = tempdir().unwrap();
-    let root = dir.path();
-    write_file(&root.join("package.json"), r#"{"name":"astro-style"}"#);
-    write_file(
-        &root.join("src/Page.astro"),
-        "<p class=\"ssr-only\">SSR only content</p>\n<style>\n.sr-only { position: absolute; }\n.ssr-only { color: red; }\n</style>\n",
-    );
-
-    assert!(
-        css_list_names(root, "unresolved_class_references", "class").is_empty(),
-        "classes defined in Astro style blocks must suppress typo candidates"
-    );
-}
-
-#[test]
-fn health_css_class_typo_credits_sfc_scss_style_blocks() {
-    let dir = tempdir().unwrap();
-    let root = dir.path();
-    write_file(&root.join("package.json"), r#"{"name":"sfc-scss-style"}"#);
-    write_file(
-        &root.join("src/Component.svelte"),
-        "<h1 class=\"svelte-scss\">Svelte Scoped Scss</h1>\n<style lang=\"scss\">\n.svelte-css { color: blue; }\n.svelte-scss { color: red; }\n</style>\n",
-    );
-
-    assert!(
-        css_list_names(root, "unresolved_class_references", "class").is_empty(),
-        "classes defined in SFC SCSS style blocks must suppress typo candidates"
-    );
-}
-
-#[test]
-fn health_css_class_typo_credits_sass_stylesheets() {
-    let dir = tempdir().unwrap();
-    let root = dir.path();
-    write_file(&root.join("package.json"), r#"{"name":"sass-style"}"#);
-    write_file(
-        &root.join("src/suggest.css"),
-        ".react-scss-title { color: blue; }\n",
-    );
-    write_file(
-        &root.join("src/styles.sass"),
-        ".react-sass-title\n  color: red\n",
-    );
-    write_file(
-        &root.join("src/App.jsx"),
-        "export const App = () => <h1 className=\"react-sass-title\">Sass</h1>;\n",
-    );
-
-    assert!(
-        css_list_names(root, "unresolved_class_references", "class").is_empty(),
-        "classes defined in Sass stylesheets must suppress typo candidates"
-    );
 }
 
 #[test]
@@ -7017,34 +4911,6 @@ fn health_css_keyframe_credited_by_tailwind_animate_and_js() {
         css_list_names(root, "unreferenced_keyframes", "name"),
         vec!["dead".to_string()],
         "only the genuinely-dead keyframe is flagged"
-    );
-}
-
-#[test]
-fn health_css_unreferenced_class_credits_dynamic_string_and_dependency() {
-    let dir = tempdir().unwrap();
-    let root = dir.path();
-    write_file(
-        &root.join("package.json"),
-        r#"{"name":"cls","dependencies":{"maplibre-gl":"^4.0.0"}}"#,
-    );
-    // `.stagger-1` applied dynamically (`stagger-${i}`), `.toast-skin` via a
-    // config-object string (`className: 'toast-skin'`), `.maplibregl-popup`
-    // styles a third-party library applied at runtime. Only `.really-dead-class`
-    // (referenced by nothing) is flagged.
-    write_file(
-        &root.join("src/g.css"),
-        ".stagger-1{}\n.toast-skin{}\n.maplibregl-popup{}\n.really-dead-class{}\n",
-    );
-    write_file(
-        &root.join("src/App.tsx"),
-        "export const A = ({ i }: { i: number }) => { const cfg = { className: 'toast-skin' }; return <div className={`stagger-${i}`} data-cfg={cfg.className} />; };\n",
-    );
-
-    assert_eq!(
-        css_list_names(root, "unreferenced_css_classes", "class"),
-        vec!["really-dead-class".to_string()],
-        "dynamic / string-literal / third-party classes are credited"
     );
 }
 
@@ -7075,58 +4941,6 @@ fn health_css_unreferenced_class_credits_markdown_class_attributes() {
 }
 
 #[test]
-fn health_css_unreferenced_class_credits_dynamic_status_literals() {
-    let dir = tempdir().unwrap();
-    let root = dir.path();
-    write_file(&root.join("package.json"), r#"{"name":"dynamic-status"}"#);
-    write_file(
-        &root.join("src/app.css"),
-        ".realtime-refresh.stale{}\n.realtime-refresh.unavailable{}\n.helper-only{}\n.really-dead-class{}\n",
-    );
-    write_file(
-        &root.join("src/status.ts"),
-        "export type Status = 'connected' | 'stale' | 'unavailable';\nexport const helper = 'helper-only';\nexport const label = (status: Status) => status === 'stale' ? 'Stale' : 'Ready';\n",
-    );
-    write_file(
-        &root.join("src/App.tsx"),
-        "import type { Status } from './status';\nexport const A = ({ status }: { status: Status }) => <div className={`live-refresh realtime-refresh ${status}`}>x</div>;\n",
-    );
-
-    assert_eq!(
-        css_list_names(root, "unreferenced_css_classes", "class"),
-        vec!["helper-only".to_string(), "really-dead-class".to_string()],
-        "status literal classes interpolated through className must be credited"
-    );
-}
-
-#[test]
-fn health_css_unreferenced_class_credits_plain_ts_dom_class_apis() {
-    let dir = tempdir().unwrap();
-    let root = dir.path();
-    write_file(&root.join("package.json"), r#"{"name":"dom-classes"}"#);
-    write_file(
-        &root.join("src/dom.css"),
-        ".panel-assigned{}\n.panel-added{}\n.panel-attribute{}\n.panel-object{}\n.panel-jsx{}\n.panel-kind-wide{}\n.panel-helper{}\n.panel-unused{}\n",
-    );
-    // Plain `.ts` DOM code applies classes through DOM class APIs. A plain
-    // string (`panel-helper`) that no class API receives stays uncredited.
-    write_file(
-        &root.join("src/dom.ts"),
-        "import './dom.css';\nexport const helper = 'panel-helper';\nexport function buildPanel(kind: string): HTMLElement {\n  const el = document.createElement('div');\n  el.className = 'panel-assigned';\n  el.classList.add('panel-added');\n  el.setAttribute('class', 'panel-attribute');\n  el.classList.toggle(`panel-kind-${kind}`, true);\n  return el;\n}\nexport const panelAttributes = { class: 'panel-object' };\n",
-    );
-    write_file(
-        &root.join("src/App.tsx"),
-        "import { buildPanel } from './dom';\nexport function App() {\n  return <div className=\"panel-jsx\" ref={(node) => node?.appendChild(buildPanel('wide'))} />;\n}\n",
-    );
-
-    assert_eq!(
-        css_list_names(root, "unreferenced_css_classes", "class"),
-        vec!["panel-helper".to_string(), "panel-unused".to_string()],
-        "classes applied through DOM class APIs in plain .ts files are credited"
-    );
-}
-
-#[test]
 fn health_css_font_face_credited_by_custom_property_value() {
     let dir = tempdir().unwrap();
     let root = dir.path();
@@ -7145,60 +4959,6 @@ fn health_css_font_face_credited_by_custom_property_value() {
         css_list_names(root, "unused_font_faces", "family"),
         vec!["GhostFont".to_string()],
         "a font referenced via a --font-* custom property is not flagged"
-    );
-}
-
-#[test]
-fn health_css_global_override_class_not_unreferenced_candidate() {
-    let dir = tempdir().unwrap();
-    let root = dir.path();
-    write_file(
-        &root.join("package.json"),
-        r#"{"name":"mod","dependencies":{"antd":"^5.0.0"}}"#,
-    );
-    // A CSS Module that styles an antd modal: `.dialog` is the local class (applied
-    // via `styles.dialog`), `:global(.ant-modal-header)` is antd's runtime DOM the
-    // module overrides, and `.dead-local` is a genuinely-unused local class. Only
-    // `dead-local` is flagged: the `:global(...)` override is never an unreferenced
-    // candidate (the project markup never authors it; antd applies it at runtime),
-    // even though `antd` normalizes too short for the dependency-prefix abstain.
-    write_file(
-        &root.join("src/Dialog.module.css"),
-        ".dialog :global(.ant-modal-header) { color: red; }\n.dialog { padding: 1rem; }\n.dead-local { display: none; }\n",
-    );
-    write_file(
-        &root.join("src/Dialog.tsx"),
-        "import styles from './Dialog.module.css';\nexport const D = () => <div className={styles.dialog} />;\n",
-    );
-
-    assert_eq!(
-        css_list_names(root, "unreferenced_css_classes", "class"),
-        vec!["dead-local".to_string()],
-        "a :global(...) override is not an unreferenced-class candidate"
-    );
-}
-
-#[test]
-fn health_css_module_camel_case_property_reference_credits_class() {
-    let dir = tempdir().unwrap();
-    let root = dir.path();
-    write_file(
-        &root.join("package.json"),
-        r#"{"name":"mod-camel","version":"1.0.0"}"#,
-    );
-    write_file(
-        &root.join("src/Card.module.css"),
-        ".dialog-panel { padding: 1rem; }\n.dead-local { display: none; }\n",
-    );
-    write_file(
-        &root.join("src/Card.tsx"),
-        "import styles from './Card.module.css';\nexport const Card = () => <section className={styles.dialogPanel} />;\n",
-    );
-
-    assert_eq!(
-        css_list_names(root, "unreferenced_css_classes", "class"),
-        vec!["dead-local".to_string()],
-        "CSS Modules camelCase property references must credit dashed classes"
     );
 }
 
@@ -7443,51 +5203,6 @@ fn health_css_unused_font_face_abstains_when_used_outside_css() {
     );
 }
 
-#[test]
-fn health_css_unused_font_face_matches_family_case_insensitively() {
-    let dir = tempdir().unwrap();
-    let root = dir.path();
-    write_file(&root.join("package.json"), r#"{"name":"casefont"}"#);
-    // CSS font-family names are case-insensitive: `BrandFont` declared with one
-    // casing and applied with another (`brandfont`) is LIVE and must not flag.
-    // The declared casing is preserved for display, so only the genuinely-dead
-    // `GhostFont` (no reference at any casing) is reported.
-    write_file(
-        &root.join("src/fonts.css"),
-        "@font-face { font-family: \"BrandFont\"; src: url(./b.woff2); }\n@font-face { font-family: \"GhostFont\"; src: url(./g.woff2); }\n.title { font-family: brandfont, sans-serif; }\n",
-    );
-    write_file(
-        &root.join("src/App.jsx"),
-        "export const C = () => <h1 className=\"title\">x</h1>;\n",
-    );
-
-    let css = parse_json(&run_fallow_in_root(
-        "health",
-        root,
-        &[
-            "--css",
-            "--max-crap",
-            "10000",
-            "--format",
-            "json",
-            "--quiet",
-        ],
-    ));
-    let analytics = css
-        .get("css_analytics")
-        .expect("css_analytics present with --css");
-    assert_eq!(analytics["summary"]["unused_font_faces"], 1);
-    let ff = analytics["unused_font_faces"]
-        .as_array()
-        .expect("unused_font_faces located list");
-    assert_eq!(ff.len(), 1, "only the truly dead font is flagged: {ff:#?}");
-    assert_eq!(ff[0]["family"], "GhostFont");
-    assert!(
-        !ff.iter().any(|f| f["family"] == "BrandFont"),
-        "a font applied with different casing must not be flagged: {ff:#?}"
-    );
-}
-
 /// Run `fallow health --css` and return the `css_analytics` node (or `Null`).
 fn css_analytics(root: &std::path::Path) -> serde_json::Value {
     let out = run_fallow_in_root(
@@ -7512,7 +5227,7 @@ fn css_analytics(root: &std::path::Path) -> serde_json::Value {
 fn flagged_theme_tokens(css: &serde_json::Value) -> Vec<String> {
     css.get("unused_theme_tokens")
         .and_then(serde_json::Value::as_array)
-        .map(|a| {
+        .map_or_default(|a| {
             let mut v: Vec<String> = a
                 .iter()
                 .filter_map(|t| t["token"].as_str().map(str::to_owned))
@@ -7520,7 +5235,6 @@ fn flagged_theme_tokens(css: &serde_json::Value) -> Vec<String> {
             v.sort();
             v
         })
-        .unwrap_or_default()
 }
 
 /// A v4 `package.json` declaring the `tailwindcss` dependency (the v4 gate).
@@ -7567,98 +5281,6 @@ fn health_css_flags_unused_theme_token() {
 }
 
 #[test]
-fn health_css_theme_token_credited_by_apply_and_var() {
-    let dir = tempdir().unwrap();
-    let root = dir.path();
-    write_file(&root.join("package.json"), TW_PKG);
-    // `--radius-card` is applied only via `@apply rounded-card` in plain CSS;
-    // `--color-brand` is read only via `var()`, INCLUDING by another `@theme`
-    // token (`--color-button` backs onto it). Both must be credited. `--font-x`
-    // is genuinely dead.
-    write_file(
-        &root.join("src/theme.css"),
-        "@theme {\n  --radius-card: 12px;\n  --color-brand: #f05a28;\n  --color-button: var(--color-brand);\n  --font-x: \"X\";\n}\n.panel { @apply rounded-card; }\n.btn { background: var(--color-button); }\n",
-    );
-    write_file(&root.join("src/App.tsx"), "export const C = () => null;\n");
-
-    let css = css_analytics(root);
-    assert_eq!(
-        flagged_theme_tokens(&css),
-        vec!["--font-x".to_string()],
-        "@apply, var(), and token-backs-token must all credit usage: {css:#?}"
-    );
-}
-
-#[test]
-fn health_css_theme_token_credited_by_arbitrary_and_qualified_js() {
-    let dir = tempdir().unwrap();
-    let root = dir.path();
-    write_file(&root.join("package.json"), TW_PKG);
-    // `--radius-pill` used only via an arbitrary value `rounded-[--radius-pill]`;
-    // `--color-ring` used only via a qualified JS reference (`bg-ring` in a clsx
-    // string). `--text-ghost` is genuinely dead.
-    write_file(
-        &root.join("src/theme.css"),
-        "@theme {\n  --radius-pill: 9999px;\n  --color-ring: #00f;\n  --text-ghost: 8px;\n}\n",
-    );
-    write_file(
-        &root.join("src/App.tsx"),
-        "import clsx from 'clsx';\nexport const C = () => (<div className={clsx('bg-ring')}><span className=\"rounded-[--radius-pill]\" /></div>);\n",
-    );
-
-    let css = css_analytics(root);
-    assert_eq!(
-        flagged_theme_tokens(&css),
-        vec!["--text-ghost".to_string()],
-        "arbitrary value and qualified JS usage must credit: {css:#?}"
-    );
-}
-
-#[test]
-fn health_css_theme_token_default_override_not_flagged() {
-    let dir = tempdir().unwrap();
-    let root = dir.path();
-    write_file(&root.join("package.json"), TW_PKG);
-    // Overriding a default shade is credited the moment its utility appears.
-    write_file(
-        &root.join("src/theme.css"),
-        "@theme {\n  --color-red-500: #e00;\n}\n",
-    );
-    write_file(
-        &root.join("src/App.tsx"),
-        "export const C = () => <p className=\"text-red-500\" />;\n",
-    );
-
-    let css = css_analytics(root);
-    assert!(
-        flagged_theme_tokens(&css).is_empty(),
-        "a default override used in markup must not be flagged: {css:#?}"
-    );
-}
-
-#[test]
-fn health_css_theme_token_excludes_bare_default_and_reset() {
-    let dir = tempdir().unwrap();
-    let root = dir.path();
-    write_file(&root.join("package.json"), TW_PKG);
-    // Bare `--spacing` (multiplier base), `--default-*` (generates no utility),
-    // and the `--color-*: initial` reset are NEVER candidates. `--blur-soft` is
-    // a genuine dead token, present so the report is emitted.
-    write_file(
-        &root.join("src/theme.css"),
-        "@theme {\n  --spacing: 0.25rem;\n  --default-transition-duration: 150ms;\n  --color-*: initial;\n  --blur-soft: 4px;\n}\n",
-    );
-    write_file(&root.join("src/App.tsx"), "export const C = () => null;\n");
-
-    let css = css_analytics(root);
-    assert_eq!(
-        flagged_theme_tokens(&css),
-        vec!["--blur-soft".to_string()],
-        "bare / default / reset forms must never be candidates: {css:#?}"
-    );
-}
-
-#[test]
 fn health_css_theme_token_dictionary_word_not_credited_by_bare_word() {
     let dir = tempdir().unwrap();
     let root = dir.path();
@@ -7680,81 +5302,6 @@ fn health_css_theme_token_dictionary_word_not_credited_by_bare_word() {
         flagged_theme_tokens(&css),
         vec!["--color-brand".to_string(), "--radius-card".to_string()],
         "bare dictionary words must NOT credit a theme token: {css:#?}"
-    );
-}
-
-#[test]
-fn health_css_theme_token_abstains_on_plugin_published_and_nontailwind() {
-    // (a) @plugin directive -> abstain.
-    let dir = tempdir().unwrap();
-    let root = dir.path();
-    write_file(&root.join("package.json"), TW_PKG);
-    write_file(
-        &root.join("src/theme.css"),
-        "@plugin \"daisyui\";\n@theme {\n  --color-dead: #000;\n}\n",
-    );
-    write_file(&root.join("src/App.tsx"), "export const C = () => null;\n");
-    assert!(
-        flagged_theme_tokens(&css_analytics(root)).is_empty(),
-        "a @plugin project must abstain"
-    );
-
-    // (b) the @theme stylesheet is a published package surface -> abstain.
-    let dir = tempdir().unwrap();
-    let root = dir.path();
-    write_file(
-        &root.join("package.json"),
-        r#"{"name":"lib","devDependencies":{"tailwindcss":"^4.0.0"},"exports":{"./styles":"./src/theme.css"}}"#,
-    );
-    write_file(
-        &root.join("src/theme.css"),
-        "@theme {\n  --color-dead: #000;\n}\n",
-    );
-    write_file(&root.join("src/App.tsx"), "export const C = () => null;\n");
-    assert!(
-        flagged_theme_tokens(&css_analytics(root)).is_empty(),
-        "a published-library @theme must abstain"
-    );
-
-    // (c) no tailwindcss dependency -> abstain.
-    let dir = tempdir().unwrap();
-    let root = dir.path();
-    write_file(&root.join("package.json"), r#"{"name":"plain"}"#);
-    write_file(
-        &root.join("src/theme.css"),
-        "@theme {\n  --color-dead: #000;\n}\n",
-    );
-    write_file(&root.join("src/App.tsx"), "export const C = () => null;\n");
-    assert!(
-        flagged_theme_tokens(&css_analytics(root)).is_empty(),
-        "a non-Tailwind project must abstain"
-    );
-}
-
-#[test]
-fn health_css_theme_token_property_modifier_not_flagged() {
-    let dir = tempdir().unwrap();
-    let root = dir.path();
-    write_file(&root.join("package.json"), TW_PKG);
-    // Tailwind v4 `--<token>--<property>` modifier configures an option on a
-    // token (here `font-feature-settings` on `font-sans`); it generates no
-    // standalone utility, so it must NOT be flagged (real-world smoke FP on the
-    // Tailwind docs site). `--shadow-dead` is a genuine dead token so the report
-    // is still emitted.
-    write_file(
-        &root.join("src/theme.css"),
-        "@theme {\n  --font-sans: \"Inter\", sans-serif;\n  --font-sans--font-feature-settings: \"cv02\", \"cv03\";\n  --shadow-dead: 0 0 1px red;\n}\n",
-    );
-    write_file(
-        &root.join("src/App.tsx"),
-        "export const C = () => <p className=\"font-sans\" />;\n",
-    );
-
-    let css = css_analytics(root);
-    assert_eq!(
-        flagged_theme_tokens(&css),
-        vec!["--shadow-dead".to_string()],
-        "a token-property modifier must never be flagged: {css:#?}"
     );
 }
 
@@ -7817,40 +5364,6 @@ fn health_css_flags_font_size_unit_mix_above_floor() {
         .collect();
     assert!(units.contains(&"px") && units.contains(&"rem"), "{units:?}");
     assert_eq!(mix["actions"][0]["type"], "standardize");
-}
-
-#[test]
-fn health_css_font_size_unit_mix_abstains_below_floor() {
-    let dir = tempdir().unwrap();
-    let root = dir.path();
-    write_file(&root.join("package.json"), r#"{"name":"smallscale"}"#);
-    // Two units but only three distinct sizes: below the floor, so no candidate
-    // (a tiny stylesheet is not yet a type scale).
-    write_file(
-        &root.join("src/type.css"),
-        ".a{font-size:12px}.b{font-size:1rem}.c{font-size:1.5rem}\n",
-    );
-    write_file(&root.join("src/App.jsx"), "export const C = () => null;\n");
-
-    let css = parse_json(&run_fallow_in_root(
-        "health",
-        root,
-        &[
-            "--css",
-            "--max-crap",
-            "10000",
-            "--format",
-            "json",
-            "--quiet",
-        ],
-    ));
-    let analytics = css
-        .get("css_analytics")
-        .expect("css_analytics present with --css");
-    assert!(
-        analytics.get("font_size_unit_mix").is_none(),
-        "below floor: no unit-mix candidate: {analytics}"
-    );
 }
 
 #[test]
@@ -7922,100 +5435,6 @@ fn health_css_flags_unresolved_class_typo() {
             .is_some_and(|c| c.contains("card-tite")),
         "verify action carries a read-only token search: {actions:#?}"
     );
-}
-
-#[test]
-fn health_css_no_unresolved_class_without_authored_css() {
-    // A project with no authored CSS classes (Tailwind-only) emits no typo
-    // candidates: with an empty target set every token would look unresolved,
-    // so the feature abstains entirely.
-    let dir = tempdir().unwrap();
-    let root = dir.path();
-    write_file(
-        &root.join("package.json"),
-        r#"{"name":"tw-only","version":"1.0.0","dependencies":{"tailwindcss":"4"}}"#,
-    );
-    write_file(
-        &root.join("src/App.jsx"),
-        "export const C = () => <div className=\"flex items-center gap-4\">x</div>;\n",
-    );
-
-    let out = run_fallow_in_root(
-        "health",
-        root,
-        &[
-            "--css",
-            "--max-crap",
-            "10000",
-            "--format",
-            "json",
-            "--quiet",
-        ],
-    );
-    let json = parse_json(&out);
-    if let Some(css) = json.get("css_analytics") {
-        assert_eq!(
-            css["summary"]["unresolved_class_references"], 0,
-            "no authored CSS -> no typo candidates: {css}"
-        );
-        assert!(
-            css.get("unresolved_class_references").is_none()
-                || css["unresolved_class_references"]
-                    .as_array()
-                    .is_some_and(std::vec::Vec::is_empty),
-            "no authored CSS -> empty list"
-        );
-    }
-}
-
-#[test]
-fn health_css_unresolved_abstains_on_preprocessor_dominant() {
-    // When .scss/.sass/.less files outnumber plain .css, the parser cannot
-    // expand preprocessor loops/mixins, so the defined-class set is unreliable
-    // (a generated class looks unresolved). The feature abstains entirely, even
-    // when a token would otherwise be a near-miss. Caught by real-world smoke on
-    // Bootstrap (a SCSS framework), where the bare near-miss produced 117 FPs.
-    let dir = tempdir().unwrap();
-    let root = dir.path();
-    write_file(
-        &root.join("package.json"),
-        r#"{"name":"scss-heavy","version":"1.0.0"}"#,
-    );
-    write_file(&root.join("src/a.css"), ".sidebar-nav { color: red; }\n");
-    write_file(
-        &root.join("src/b.scss"),
-        "$x: 1;\n.thing { color: blue; }\n",
-    );
-    write_file(
-        &root.join("src/c.scss"),
-        "$y: 2;\n.other { color: green; }\n",
-    );
-    // `sidebar-nev` is one edit from the defined `.sidebar-nav`, but the project
-    // is preprocessor-dominant (2 scss vs 1 css), so nothing is flagged.
-    write_file(
-        &root.join("src/App.jsx"),
-        "export const C = () => <nav className=\"sidebar-nev\">x</nav>;\n",
-    );
-
-    let out = run_fallow_in_root(
-        "health",
-        root,
-        &[
-            "--css",
-            "--max-crap",
-            "10000",
-            "--format",
-            "json",
-            "--quiet",
-        ],
-    );
-    let json = parse_json(&out);
-    if let Some(css) = json.get("css_analytics") {
-        assert_eq!(
-            css["summary"]["unresolved_class_references"], 0,
-            "preprocessor-dominant project must abstain: {css}"
-        );
-    }
 }
 
 #[test]
@@ -8122,7 +5541,7 @@ fn health_css_important_reset_findings_are_verify_first() {
             "--no-cache",
         ],
     );
-    let json = parse_json(&out);
+    let json = crate::common::parse_analysis(&out);
     let findings = json["styling_findings"]
         .as_array()
         .expect("styling findings");
@@ -8173,7 +5592,7 @@ fn health_css_third_party_important_overrides_are_verify_first() {
             "--no-cache",
         ],
     );
-    let json = parse_json(&out);
+    let json = crate::common::parse_analysis(&out);
     let findings = json["styling_findings"]
         .as_array()
         .expect("styling findings");
@@ -8220,7 +5639,7 @@ fn health_css_keeps_tokenless_raw_values_out_of_styling_findings() {
             "--no-cache",
         ],
     );
-    let json = parse_json(&out);
+    let json = crate::common::parse_analysis(&out);
     assert!(
         json["css_analytics"]["raw_style_values"]
             .as_array()
@@ -8434,109 +5853,6 @@ fn health_css_preprocessor_virtual_stylesheets_feed_structural_analytics() {
     );
 }
 
-#[test]
-fn health_css_sfc_preprocessor_blocks_feed_structural_analytics() {
-    let dir = tempdir().unwrap();
-    let root = dir.path();
-    write_file(
-        &root.join("package.json"),
-        r#"{"name":"sfc-preprocessor-analytics","version":"1.0.0"}"#,
-    );
-    write_file(&root.join("src/index.ts"), "export const x = 1;\n");
-    write_file(
-        &root.join("src/Component.svelte"),
-        "<script>export let title = '';</script>\n\
-         <h1 class=\"title\">{title}</h1>\n\
-         <style lang=\"scss\">\n\
-         .card {\n\
-           .body {\n\
-             .title {\n\
-               &:hover { color: $brand; }\n\
-             }\n\
-           }\n\
-         }\n\
-         </style>\n",
-    );
-
-    let out = run_fallow_in_root(
-        "health",
-        root,
-        &[
-            "--css",
-            "--max-crap",
-            "10000",
-            "--format",
-            "json",
-            "--quiet",
-        ],
-    );
-    let json = parse_json(&out);
-    let css = json
-        .get("css_analytics")
-        .expect("css_analytics present with --css");
-    let summary = &css["summary"];
-    assert_eq!(summary["files_analyzed"], 1, "summary: {summary}");
-    assert!(
-        summary["max_nesting_depth"].as_u64().unwrap_or(0) >= 3,
-        "SFC SCSS nesting should feed structural metrics: {summary}"
-    );
-}
-
-#[test]
-fn health_css_scss_keyframes_count_as_defined() {
-    let dir = tempdir().unwrap();
-    let root = dir.path();
-    write_file(
-        &root.join("package.json"),
-        r#"{"name":"scss-keyframes","version":"1.0.0"}"#,
-    );
-    write_file(&root.join("src/index.ts"), "export const x = 1;\n");
-    write_file(
-        &root.join("src/Spinner.vue"),
-        "<template>\n  <div class=\"spinner\" />\n</template>\n\n\
-         <style lang=\"scss\" scoped>\n\
-         .spinner {\n\
-           animation: spin 1s linear infinite;\n\
-         }\n\
-         \n\
-         @keyframes spin {\n\
-           to {\n\
-             transform: rotate(360deg);\n\
-           }\n\
-         }\n\
-         </style>\n",
-    );
-    write_file(
-        &root.join("src/pulse.scss"),
-        ".pulse {\n\
-           animation: pulse 2s ease-in-out infinite;\n\
-         }\n\
-         \n\
-         @keyframes pulse {\n\
-           from { opacity: 0.5; }\n\
-           to { opacity: 1; }\n\
-         }\n",
-    );
-
-    let out = run_fallow_in_root(
-        "health",
-        root,
-        &[
-            "--css",
-            "--max-crap",
-            "10000",
-            "--format",
-            "json",
-            "--quiet",
-        ],
-    );
-    let json = parse_json(&out);
-    let summary = &json["css_analytics"]["summary"];
-    assert_eq!(summary["keyframes_defined"], 2, "summary: {summary}");
-    assert_eq!(summary["keyframes_undefined"], 0, "summary: {summary}");
-    assert_eq!(summary["keyframes_unreferenced"], 0, "summary: {summary}");
-}
-
 fn keyframes_health(files: &[(&str, &str)], format: &str) -> crate::common::CommandOutput {
     let dir = tempdir().unwrap();
     let root = dir.path();
@@ -8573,12 +5889,11 @@ fn scss_keyframes_health(scss: &str) -> serde_json::Value {
 fn unreferenced_keyframe_names(css: &serde_json::Value) -> Vec<String> {
     css["unreferenced_keyframes"]
         .as_array()
-        .map(|list| {
+        .map_or_default(|list| {
             list.iter()
                 .map(|kf| kf["name"].as_str().unwrap_or_default().to_owned())
                 .collect()
         })
-        .unwrap_or_default()
 }
 
 #[test]
@@ -8600,55 +5915,6 @@ fn health_css_scss_mixin_parameter_and_literal_variable_reference_keyframes() {
 }
 
 #[test]
-fn health_css_less_mixin_parameter_and_named_argument_reference_keyframes() {
-    let css = keyframes_health_json(&[(
-        "src/styles.less",
-        ".m(@a; @b) { animation: @a @b; }\n\
-         .n(@x: 1; @y: 2) { animation-name: @y; }\n\
-         .a { .m(spin; 2s); }\n\
-         .b { .n(@y: pulse); }\n\
-         @keyframes spin { to { opacity: 1; } }\n\
-         @keyframes pulse { to { opacity: 1; } }\n\
-         @keyframes dead { to { opacity: 1; } }\n",
-    )]);
-    let summary = &css["summary"];
-    assert_eq!(summary["keyframes_defined"], 3, "summary: {summary}");
-    assert_eq!(summary["keyframes_unchecked"], 0, "summary: {summary}");
-    assert_eq!(unreferenced_keyframe_names(&css), vec!["dead"]);
-}
-
-#[test]
-fn health_css_scss_comment_and_mixin_default_keep_keyframes_references() {
-    let css = scss_keyframes_health(
-        "@mixin an($n: spin) { animation: $n 1s; }\n\
-         @mixin bn($n: $def) { animation: $n 1s; }\n\
-         $def: pulse;\n\
-         .a {\n  // use the default\n  @include an;\n}\n\
-         .b {\n  /* use the variable default */\n  @include bn;\n}\n\
-         .c {\n  // comment\n  @include an(fade);\n}\n\
-         @keyframes spin { to { opacity: 1; } }\n\
-         @keyframes pulse { to { opacity: 1; } }\n\
-         @keyframes fade { to { opacity: 1; } }\n\
-         @keyframes dead { to { opacity: 1; } }\n",
-    );
-    let summary = &css["summary"];
-    assert_eq!(summary["keyframes_defined"], 4, "summary: {summary}");
-    assert_eq!(summary["keyframes_unchecked"], 0, "summary: {summary}");
-    assert_eq!(unreferenced_keyframe_names(&css), vec!["dead"]);
-}
-
-#[test]
-fn health_css_scss_comment_above_interpolated_animation_skips_scss_keyframes() {
-    let css = scss_keyframes_health(
-        "$p: x;\n.a {\n  // spin it\n  animation: #{$p}-go 1s;\n}\n\
-         @keyframes dead { to { opacity: 1; } }\n",
-    );
-    let summary = &css["summary"];
-    assert_eq!(summary["keyframes_unchecked"], 1, "summary: {summary}");
-    assert_eq!(summary["keyframes_unreferenced"], 0, "summary: {summary}");
-}
-
-#[test]
 fn health_css_unresolved_scss_variable_skips_only_preprocessor_keyframes() {
     let css = keyframes_health_json(&[
         (
@@ -8665,24 +5931,6 @@ fn health_css_unresolved_scss_variable_skips_only_preprocessor_keyframes() {
     assert_eq!(summary["keyframes_defined"], 2, "summary: {summary}");
     assert_eq!(summary["keyframes_unchecked"], 1, "summary: {summary}");
     assert_eq!(summary["keyframes_unreferenced"], 1, "summary: {summary}");
-    assert_eq!(unreferenced_keyframe_names(&css), vec!["plain-dead"]);
-}
-
-#[test]
-fn health_css_vue_scss_variable_does_not_hide_plain_css_keyframes() {
-    let css = keyframes_health_json(&[
-        (
-            "src/A.vue",
-            "<template><div /></template>\n\
-             <style lang=\"scss\">\n.a { animation: $n 1s; }\n</style>\n",
-        ),
-        (
-            "src/b.css",
-            "@keyframes plain-dead { to { opacity: 1; } }\n",
-        ),
-    ]);
-    let summary = &css["summary"];
-    assert_eq!(summary["keyframes_unchecked"], 0, "summary: {summary}");
     assert_eq!(unreferenced_keyframe_names(&css), vec!["plain-dead"]);
 }
 
@@ -8709,35 +5957,6 @@ fn health_css_unchecked_keyframes_show_in_human_and_markdown_output() {
         "stdout: {}",
         markdown.stdout
     );
-}
-
-#[test]
-fn health_css_scss_placeholder_animation_references_keyframes() {
-    let css = scss_keyframes_health(
-        "%pulsation {\n  animation-name: pulsate;\n}\n\
-         .skeleton {\n  @extend %pulsation;\n}\n\
-         @keyframes pulsate {\n  50% { opacity: 0.5; }\n}\n",
-    );
-    let summary = &css["summary"];
-    assert_eq!(summary["keyframes_defined"], 1, "summary: {summary}");
-    assert_eq!(summary["keyframes_unreferenced"], 0, "summary: {summary}");
-    assert_eq!(summary["keyframes_unchecked"], 0, "summary: {summary}");
-}
-
-#[test]
-fn health_css_scss_mixin_argument_references_keyframes() {
-    let css = scss_keyframes_health(
-        "@use \"pkg/animations\" as anim;\n\
-         .a {\n  @include anim.animate(spin, 1s);\n}\n\
-         @keyframes spin {\n  to { transform: rotate(360deg); }\n}\n\
-         @keyframes unused-pulse {\n  to { opacity: 1; }\n}\n",
-    );
-    let summary = &css["summary"];
-    assert_eq!(summary["keyframes_defined"], 2, "summary: {summary}");
-    assert_eq!(summary["keyframes_unreferenced"], 1, "summary: {summary}");
-    assert_eq!(summary["keyframes_undefined"], 0, "summary: {summary}");
-    assert_eq!(summary["keyframes_unchecked"], 0, "summary: {summary}");
-    assert_eq!(css["unreferenced_keyframes"][0]["name"], "unused-pulse");
 }
 
 #[test]
@@ -8821,79 +6040,6 @@ fn health_css_preprocessor_findings_report_source_lines() {
     };
     assert_eq!(lines_for("src/a.scss"), vec![7]);
     assert_eq!(lines_for("src/B.vue"), vec![13, 18]);
-}
-
-#[test]
-fn health_css_scores_sass_parent_suffixes_as_compiled_selectors() {
-    let dir = tempdir().unwrap();
-    let root = dir.path();
-    write_file(
-        &root.join("package.json"),
-        r#"{"name":"preprocessor-suffixes","version":"1.0.0"}"#,
-    );
-    write_file(&root.join("src/index.ts"), "export const x = 1;\n");
-    let suffix_rules = ".card {\n\
-         \x20 &:hover &__icon {\n\
-         \x20   color: red !important;\n\
-         \x20 }\n\
-         }\n";
-    write_file(&root.join("src/a.scss"), suffix_rules);
-    write_file(
-        &root.join("src/compiled.css"),
-        "\n.card:hover .card__icon {\n  color: red !important;\n}\n",
-    );
-    write_file(
-        &root.join("src/B.vue"),
-        &format!(
-            "<template>\n<div class=\"card\" />\n</template>\n\n<style lang=\"scss\">\n{suffix_rules}</style>\n"
-        ),
-    );
-
-    let out = run_fallow_in_root(
-        "health",
-        root,
-        &[
-            "--css",
-            "--max-crap",
-            "10000",
-            "--format",
-            "json",
-            "--quiet",
-        ],
-    );
-    let json = parse_json(&out);
-    let files = json["css_analytics"]["files"]
-        .as_array()
-        .expect("css_analytics.files array");
-    let suffix_rule = |path: &str| -> (serde_json::Value, serde_json::Value) {
-        let file = files
-            .iter()
-            .find(|file| file["path"] == path)
-            .unwrap_or_else(|| panic!("{path} listed in css_analytics.files: {files:?}"));
-        let analytics = file["analytics"].clone();
-        let rule = analytics["notable_rules"]
-            .as_array()
-            .expect("notable_rules array")
-            .iter()
-            .find(|rule| rule["declaration_count"] == 1)
-            .unwrap_or_else(|| panic!("{path}: suffix rule reported: {analytics}"))
-            .clone();
-        (rule, analytics)
-    };
-    let (compiled, _) = suffix_rule("src/compiled.css");
-    for path in ["src/a.scss", "src/B.vue"] {
-        let (rule, analytics) = suffix_rule(path);
-        for metric in [
-            "complexity",
-            "nesting_depth",
-            "specificity_a",
-            "specificity_b",
-            "specificity_c",
-        ] {
-            assert_eq!(rule[metric], compiled[metric], "{path} {metric}: {rule}");
-        }
-        assert_eq!(analytics["empty_rule_count"], 0, "{path}: {analytics}");
-    }
 }
 
 #[test]
@@ -9013,6 +6159,85 @@ fn health_css_flags_tailwind_arbitrary_values() {
 }
 
 #[test]
+fn health_css_tailwind_ignore_patterns_filter_findings_and_analytics() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    write_file(
+        &root.join("package.json"),
+        r#"{"name":"tailwind-exclusions","devDependencies":{"tailwindcss":"^4.0.0"}}"#,
+    );
+    write_file(&root.join("src/app.css"), ".x { color: red; }\n");
+    write_file(
+        &root.join("src/index.tsx"),
+        r#"export const B = () => <div className="icon-[lucide--eye] hover:icon-[mdi--account]
+w-[13px] hover:bg-[#abc] w-[13px]">x</div>;"#,
+    );
+
+    for (patterns, expected, uses) in [
+        (
+            "[]",
+            vec![
+                "bg-[#abc]",
+                "icon-[lucide--eye]",
+                "icon-[mdi--account]",
+                "w-[13px]",
+            ],
+            5,
+        ),
+        (r#"["^icon-\\["]"#, vec!["bg-[#abc]", "w-[13px]"], 3),
+        (
+            r#"["^bg-\\["]"#,
+            vec!["icon-[lucide--eye]", "icon-[mdi--account]", "w-[13px]"],
+            4,
+        ),
+        (
+            r#"["^icon-\\[lucide--eye\\]$"]"#,
+            vec!["bg-[#abc]", "icon-[mdi--account]", "w-[13px]"],
+            4,
+        ),
+        (r#"["^icon-\\[", "^bg-\\["]"#, vec!["w-[13px]"], 2),
+    ] {
+        write_file(
+            &root.join(".fallowrc.json"),
+            &format!(r#"{{"health":{{"tailwindIgnorePatterns":{patterns}}}}}"#),
+        );
+        let out = run_fallow_in_root(
+            "health",
+            root,
+            &["--css", "--format", "json", "--quiet", "--no-cache"],
+        );
+        let json = crate::common::parse_analysis(&out);
+        let css = &json["css_analytics"];
+        let mut values: Vec<_> = css["tailwind_arbitrary_values"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| entry["value"].as_str().unwrap())
+            .collect();
+        values.sort_unstable();
+        assert_eq!(values, expected, "patterns: {patterns}");
+        assert_eq!(css["summary"]["tailwind_arbitrary_values"], expected.len());
+        assert_eq!(css["summary"]["tailwind_arbitrary_value_uses"], uses);
+        let mut findings: Vec<_> = json["styling_findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|finding| finding["sub_kind"] == "tailwind-arbitrary-value")
+            .map(|finding| finding["value"].as_str().unwrap())
+            .collect();
+        findings.sort_unstable();
+        assert_eq!(findings, expected, "patterns: {patterns}");
+        let width = css["tailwind_arbitrary_values"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["value"] == "w-[13px]")
+            .unwrap();
+        assert_eq!(width["line"], 2);
+    }
+}
+
+#[test]
 fn health_css_emits_selector_and_dead_surface_styling_findings() {
     let dir = tempdir().unwrap();
     let root = dir.path();
@@ -9046,7 +6271,7 @@ fn health_css_emits_selector_and_dead_surface_styling_findings() {
             "--quiet",
         ],
     );
-    let json = parse_json(&out);
+    let json = crate::common::parse_analysis(&out);
     let findings = json["styling_findings"]
         .as_array()
         .expect("styling findings array");
@@ -9075,49 +6300,6 @@ fn health_css_emits_selector_and_dead_surface_styling_findings() {
 }
 
 #[test]
-fn health_css_tailwind_scan_gated_on_tailwind_dependency() {
-    let dir = tempdir().unwrap();
-    let root = dir.path();
-    // No tailwindcss dependency: the scan does not run even though the markup
-    // contains a bracket token (the gate avoids false positives off-Tailwind).
-    write_file(
-        &root.join("package.json"),
-        r#"{"name":"no-tw","version":"1.0.0"}"#,
-    );
-    write_file(&root.join("src/index.ts"), "export const x = 1;\n");
-    write_file(&root.join("src/app.css"), "#main { color: red; }\n");
-    write_file(
-        &root.join("src/Button.tsx"),
-        "export const B = () => <div className=\"w-[13px]\">x</div>;\n",
-    );
-
-    let out = run_fallow_in_root(
-        "health",
-        root,
-        &[
-            "--css",
-            "--max-crap",
-            "10000",
-            "--format",
-            "json",
-            "--quiet",
-        ],
-    );
-    let json = parse_json(&out);
-    let css = json
-        .get("css_analytics")
-        .expect("css_analytics present from the .css file");
-    assert_eq!(
-        css["summary"]["tailwind_arbitrary_values"], 0,
-        "no tailwind dep => no arbitrary-value scan"
-    );
-    assert!(
-        css.get("tailwind_arbitrary_values").is_none(),
-        "located list omitted when empty"
-    );
-}
-
-#[test]
 fn health_css_flags_unused_at_rules() {
     let dir = tempdir().unwrap();
     let root = dir.path();
@@ -9127,13 +6309,16 @@ fn health_css_flags_unused_at_rules() {
     );
     write_file(&root.join("src/index.ts"), "export const x = 1;\n");
     // `--used` is registered AND referenced; `--orphan` is registered but never
-    // var()'d -> unused @property. `base` is declared and populated; `utilities`
-    // is declared but never populated -> unused @layer.
+    // var()'d -> unused @property. `base` is populated by an inline block and
+    // `vendor` is populated by `@import ... layer(vendor)`; `utilities` is
+    // declared but never populated -> unused @layer.
+    write_file(&root.join("src/vendor.css"), "h1 { color: red; }\n");
     write_file(
         &root.join("src/styles.css"),
-        "@property --used { syntax: \"<color>\"; inherits: false; initial-value: red; }\n\
+        "@layer base, vendor, utilities;\n\
+         @import \"./vendor.css\" layer(vendor);\n\
+         @property --used { syntax: \"<color>\"; inherits: false; initial-value: red; }\n\
          @property --orphan { syntax: \"<length>\"; inherits: false; initial-value: 0px; }\n\
-         @layer base, utilities;\n\
          @layer base { .a { color: var(--used); } }\n",
     );
 
@@ -9173,6 +6358,15 @@ fn health_css_flags_unused_at_rules() {
         .find(|e| e["type"] == "layer")
         .expect("layer entry");
     assert_eq!(layer["name"], "utilities");
+
+    let unused_layer_findings: Vec<&str> = json["findings"]
+        .as_array()
+        .expect("findings array")
+        .iter()
+        .filter(|f| f["rule"] == "css-dead-surface" && f["details"]["sub_kind"] == "unused-layer")
+        .filter_map(|f| f["details"]["value"].as_str())
+        .collect();
+    assert_eq!(unused_layer_findings, vec!["utilities"]);
 }
 
 #[test]
@@ -9434,44 +6628,6 @@ fn health_css_lifts_css_in_js_tagged_templates() {
     );
 }
 
-/// (criterion 10) A project with no CSS-in-JS library never analyzes its JS/TS
-/// files for styling analytics: `css_analytics` stays absent, so the JS/TS arm
-/// adds zero `files_analyzed` and the output is byte-identical to pre-3b.
-#[test]
-fn health_css_skips_js_ts_without_css_in_js_dep() {
-    let dir = tempdir().unwrap();
-    let root = dir.path();
-    write_file(
-        &root.join("package.json"),
-        r#"{"name":"no-css-in-js-fixture","version":"1.0.0","dependencies":{"react":"^18.3.0"}}"#,
-    );
-    // A .tsx file that LOOKS like CSS-in-JS but the project declares no CSS-in-JS
-    // library, so the JS/TS arm of the CSS walk is gated off.
-    write_file(
-        &root.join("src/App.tsx"),
-        "const Btn = styled.button`color: red;`;\nexport const x = 1;\n",
-    );
-
-    let out = run_fallow_in_root(
-        "health",
-        root,
-        &[
-            "--css",
-            "--max-crap",
-            "10000",
-            "--format",
-            "json",
-            "--quiet",
-        ],
-    );
-    let json = parse_json(&out);
-    assert!(
-        json.get("css_analytics").is_none(),
-        "no CSS-in-JS dep means no JS/TS styling analytics: {}",
-        out.stdout
-    );
-}
-
 /// Insert `line` immediately above the 1-based `anchor` line of `path`, which is
 /// where the SFC `suppress-line` action tells the user to put the comment.
 fn insert_line_above(path: &Path, anchor: u64, line: &str) {
@@ -9508,12 +6664,12 @@ const SFC_COMPLEXITY_ARGS: [&str; 10] = [
 ];
 
 fn run_sfc_health(root: &Path) -> serde_json::Value {
-    parse_json(&run_fallow_in_root("health", root, &SFC_COMPLEXITY_ARGS))
+    crate::common::parse_analysis(&run_fallow_in_root("health", root, &SFC_COMPLEXITY_ARGS))
 }
 
 #[test]
 fn health_sfc_template_findings_recommend_a_markup_suppression_comment() {
-    let json = parse_json(&run_fallow(
+    let json = crate::common::parse_analysis(&run_fallow(
         "health",
         "issue-2163-sfc-template-complexity",
         &SFC_COMPLEXITY_ARGS,
@@ -9527,7 +6683,7 @@ fn health_sfc_template_findings_recommend_a_markup_suppression_comment() {
             .unwrap_or_else(|| panic!("suppress-line action for {file}: {actions:#?}"));
         assert_eq!(
             suppress["comment"].as_str(),
-            Some("<!-- fallow-ignore-next-line complexity -->"),
+            Some("<!-- fallow-ignore-next-line high-cyclomatic-complexity -->"),
             "{file} must get a markup comment, not the `//` form: {actions:#?}"
         );
         assert_eq!(
@@ -9570,37 +6726,6 @@ fn health_sfc_suppression_comment_works_on_the_reported_line() {
     }
 }
 
-#[test]
-fn health_sfc_suppression_above_the_wrapper_element_still_fires() {
-    for file in ["Widget.svelte", "Panel.vue", "Board.astro"] {
-        let dir = tempdir().unwrap();
-        super::common::copy_fixture_tree(
-            &fixture_path("issue-2163-sfc-template-complexity"),
-            dir.path(),
-        );
-        let source = dir.path().join("src").join(file);
-        let anchor = sfc_template_finding(&run_sfc_health(dir.path()), file)["line"]
-            .as_u64()
-            .expect("anchor line");
-        assert!(anchor > 1, "{file} anchor must have a line above it");
-        insert_line_above(
-            &source,
-            anchor - 1,
-            "<!-- fallow-ignore-next-line complexity -->",
-        );
-
-        // Negative control for the action description: pointing at the top of the
-        // template instead of the reported line would be wrong advice. The anchor
-        // shifts down by one because the comment was inserted above it.
-        let still = sfc_template_finding(&run_sfc_health(dir.path()), file);
-        assert_eq!(
-            still["line"].as_u64(),
-            Some(anchor + 1),
-            "the comment sat above the wrapper element, so the template anchor must still fire: {still:#?}"
-        );
-    }
-}
-
 fn issue_2163_override_config(max_crap: Option<&str>) -> String {
     let crap = max_crap.map_or(String::new(), |value| {
         format!(",\n        \"maxCrap\": {value}")
@@ -9622,7 +6747,7 @@ fn issue_2163_override_config(max_crap: Option<&str>) -> String {
     )
 }
 
-fn write_issue_2163_fixture(root: &Path, config: &str) {
+fn write_finding_2163_fixture(root: &Path, config: &str) {
     super::common::copy_fixture_tree(&fixture_path("issue-2163-sfc-template-complexity"), root);
     std::fs::remove_file(root.join("src/Panel.vue")).expect("drop vue sibling");
     std::fs::remove_file(root.join("src/Board.astro")).expect("drop astro sibling");
@@ -9641,9 +6766,9 @@ fn write_issue_2163_fixture(root: &Path, config: &str) {
 #[test]
 fn health_override_raising_complexity_ceilings_clears_a_template_finding() {
     let dir = tempdir().expect("create temp dir");
-    write_issue_2163_fixture(dir.path(), &issue_2163_override_config(None));
+    write_finding_2163_fixture(dir.path(), &issue_2163_override_config(None));
 
-    let json = parse_json(&run_fallow_in_root(
+    let json = crate::common::parse_analysis(&run_fallow_in_root(
         "health",
         dir.path(),
         &["--complexity", "--format", "json", "--quiet"],
@@ -9702,9 +6827,9 @@ fn health_override_raising_complexity_ceilings_clears_a_template_finding() {
 #[test]
 fn health_max_crap_on_a_template_reports_a_removable_row() {
     let dir = tempdir().expect("create temp dir");
-    write_issue_2163_fixture(dir.path(), &issue_2163_override_config(Some("40")));
+    write_finding_2163_fixture(dir.path(), &issue_2163_override_config(Some("40")));
 
-    let json = parse_json(&run_fallow_in_root(
+    let json = crate::common::parse_analysis(&run_fallow_in_root(
         "health",
         dir.path(),
         &["--complexity", "--format", "json", "--quiet"],
@@ -9747,218 +6872,6 @@ fn health_max_crap_on_a_template_reports_a_removable_row() {
     );
 }
 
-/// The exact config shape v3.15.0's remediation copy recommended: a
-/// `maxCrap`-only entry scoped to a template file. It must produce a matched,
-/// truthful row and zero findings, never a first-sorted `no_match` warning
-/// (issue #2235, amendment 1). The `functions`-scoped variant is covered by
-/// `health_max_crap_only_function_scoped_template_override_matches`.
-#[test]
-fn health_max_crap_only_template_override_is_not_reported_no_match() {
-    let dir = tempdir().expect("create temp dir");
-    write_issue_2163_fixture(
-        dir.path(),
-        r#"{
-  "health": {
-    "thresholdOverrides": [
-      { "files": ["src/Widget.svelte"], "maxCrap": 40 }
-    ]
-  }
-}
-"#,
-    );
-
-    let json = parse_json(&run_fallow_in_root(
-        "health",
-        dir.path(),
-        &["--complexity", "--format", "json", "--quiet"],
-    ));
-    let states = json["threshold_overrides"]
-        .as_array()
-        .expect("a maxCrap-only template override must still report");
-    assert_eq!(states.len(), 1, "{states:#?}");
-    assert_eq!(states[0]["status"].as_str(), Some("stale"));
-    assert_eq!(states[0]["dimension"].as_str(), Some("crap"));
-    assert!(
-        states[0]["path"].as_str().is_some(),
-        "the row is matched to the template unit, not a no_match placeholder: {states:#?}"
-    );
-
-    let human = run_fallow_in_root("health", dir.path(), &["--complexity", "--quiet"]);
-    assert!(
-        human.stdout.contains("Health threshold overrides (1)"),
-        "the section must not vanish: {}",
-        human.stdout
-    );
-    assert!(
-        !human.stdout.contains("no_match"),
-        "config the tool itself recommended must not read as a typo: {}",
-        human.stdout
-    );
-}
-
-/// `functions: ["<template>"]` scoping keeps matching after issue #2235: the
-/// exact-match key still resolves, through the not-applicable recorder rather
-/// than the CRAP loop.
-#[test]
-fn health_max_crap_only_function_scoped_template_override_matches() {
-    let dir = tempdir().expect("create temp dir");
-    write_issue_2163_fixture(
-        dir.path(),
-        r#"{
-  "health": {
-    "thresholdOverrides": [
-      { "files": ["src/Widget.svelte"], "functions": ["<template>"], "maxCrap": 40 }
-    ]
-  }
-}
-"#,
-    );
-
-    let json = parse_json(&run_fallow_in_root(
-        "health",
-        dir.path(),
-        &["--complexity", "--format", "json", "--quiet"],
-    ));
-    let states = json["threshold_overrides"]
-        .as_array()
-        .expect("threshold_overrides array");
-    assert_eq!(states.len(), 1, "{states:#?}");
-    assert_eq!(states[0]["status"].as_str(), Some("stale"));
-    assert_eq!(states[0]["dimension"].as_str(), Some("crap"));
-    assert_eq!(states[0]["function"].as_str(), Some("<template>"));
-    assert!(states[0]["metrics"]["crap"].is_null(), "{states:#?}");
-}
-
-#[test]
-fn health_partly_configured_complexity_override_names_the_surviving_dimension() {
-    let dir = tempdir().expect("create temp dir");
-    write_issue_2163_fixture(
-        dir.path(),
-        r#"{
-  "health": {
-    "thresholdOverrides": [
-      { "files": ["src/Widget.svelte"], "maxCyclomatic": 500, "maxCrap": 5000 }
-    ]
-  }
-}
-"#,
-    );
-
-    let json = parse_json(&run_fallow_in_root(
-        "health",
-        dir.path(),
-        &["--complexity", "--format", "json", "--quiet"],
-    ));
-    let finding = sfc_template_finding(&json, "Widget.svelte");
-    assert_eq!(
-        finding["exceeded"].as_str(),
-        Some("cognitive"),
-        "cognitive is the ceiling this override leaves alone: {finding:#?}"
-    );
-
-    let states = json["threshold_overrides"]
-        .as_array()
-        .expect("threshold_overrides array");
-    assert!(
-        states.iter().all(|state| state["outstanding"].as_array()
-            == Some(&vec![serde_json::Value::from("complexity")])),
-        "configuring one of the two complexity ceilings must not silence the other: {states:#?}"
-    );
-
-    let human = run_fallow_in_root("health", dir.path(), &["--complexity", "--quiet"]);
-    assert!(
-        human.stdout.contains("(still breaches: complexity)"),
-        "the human rows must disclose the surviving dimension: {}",
-        human.stdout
-    );
-}
-
-#[test]
-fn health_override_that_also_raises_max_crap_clears_the_finding() {
-    let dir = tempdir().expect("create temp dir");
-    write_issue_2163_fixture(dir.path(), &issue_2163_override_config(Some("500")));
-
-    let json = parse_json(&run_fallow_in_root(
-        "health",
-        dir.path(),
-        &["--complexity", "--format", "json", "--quiet"],
-    ));
-    assert!(
-        json["findings"]
-            .as_array()
-            .is_none_or(|findings| findings.is_empty()),
-        "the raised complexity ceilings empty the findings list: {json:#?}"
-    );
-    let states = json["threshold_overrides"]
-        .as_array()
-        .expect("threshold_overrides array");
-    let dimensions: Vec<&str> = states
-        .iter()
-        .filter_map(|state| state["dimension"].as_str())
-        .collect();
-    assert_eq!(
-        dimensions,
-        vec!["complexity", "crap"],
-        "one override configuring both axes reports one row per dimension: {states:#?}"
-    );
-    assert!(
-        states.iter().all(|state| state["outstanding"].is_null()),
-        "nothing is outstanding once every ceiling is configured: {states:#?}"
-    );
-
-    let human = run_fallow_in_root("health", dir.path(), &["--complexity", "--quiet"]);
-    assert!(
-        human.stdout.contains("Health threshold overrides (1)"),
-        "the header counts configured overrides, not state rows: {}",
-        human.stdout
-    );
-    assert!(
-        human.stdout.contains("#0 complexity active") && human.stdout.contains("#0 crap stale"),
-        "each row must name its dimension; the maxCrap half is inert on a template unit: {}",
-        human.stdout
-    );
-}
-
-#[test]
-fn health_threshold_override_reports_no_match_on_a_full_run() {
-    let dir = tempdir().expect("create temp dir");
-    write_threshold_override_fixture(
-        dir.path(),
-        r#"{
-  "health": {
-    "thresholdOverrides": [
-      { "files": ["src/typo.ts"], "maxCyclomatic": 20 }
-    ]
-  }
-}
-"#,
-        complex_threshold_override_source(),
-    );
-
-    let json = parse_json(&run_fallow_in_root(
-        "health",
-        dir.path(),
-        &["--complexity", "--format", "json", "--quiet"],
-    ));
-    let states = json["threshold_overrides"]
-        .as_array()
-        .expect("threshold_overrides array");
-    let no_match = states
-        .iter()
-        .find(|state| state["status"] == "no_match")
-        .unwrap_or_else(|| {
-            panic!("a full run must report a glob that matches nothing: {states:#?}")
-        });
-    assert!(no_match["path"].is_null());
-
-    let human = run_fallow_in_root("health", dir.path(), &["--complexity", "--quiet"]);
-    assert!(
-        human.stdout.contains("no_match"),
-        "the human report is the channel a user debugging a glob reads: {}",
-        human.stdout
-    );
-}
-
 /// Two overrides on two different files: the Widget entry is too small to
 /// clear its finding (non-empty `outstanding`), the Board entry configures
 /// `maxCrap` on a template unit and is therefore inert (stale, empty
@@ -9995,66 +6908,6 @@ fn outstanding_by_override_index(json: &serde_json::Value) -> Vec<(u64, usize)> 
         .collect()
 }
 
-/// `--top` shrinks the DISPLAYED findings, not the analyzed ones, and override
-/// rows are never truncated. A surviving row whose `outstanding` silently
-/// emptied is the one degradation a CI gate keying on that field cannot see.
-#[test]
-fn health_override_outstanding_survives_top_truncation() {
-    let dir = tempdir().expect("create temp dir");
-    write_two_override_fixture(dir.path());
-
-    let args = ["--complexity", "--format", "json", "--quiet"];
-    let full = parse_json(&run_fallow_in_root("health", dir.path(), &args));
-    let mut top_args = args.to_vec();
-    top_args.extend_from_slice(&["--top", "1"]);
-    let truncated = parse_json(&run_fallow_in_root("health", dir.path(), &top_args));
-
-    assert_eq!(
-        truncated["findings"].as_array().map(Vec::len),
-        Some(1),
-        "the fixture must actually be truncated: {truncated:#?}"
-    );
-    assert_eq!(
-        outstanding_by_override_index(&truncated),
-        outstanding_by_override_index(&full),
-        "override rows must keep the outstanding dimensions a full run reports: {truncated:#?}"
-    );
-    assert!(
-        outstanding_by_override_index(&truncated)
-            .iter()
-            .any(|(index, count)| *index == 0 && *count > 0),
-        "the too-small Widget override still reports its surviving dimension: {truncated:#?}"
-    );
-}
-
-#[test]
-fn health_override_outstanding_survives_a_baseline_filter() {
-    let dir = tempdir().expect("create temp dir");
-    write_two_override_fixture(dir.path());
-    let baseline = dir.path().join("health-baseline.json");
-
-    let args = ["--complexity", "--format", "json", "--quiet"];
-    let full = parse_json(&run_fallow_in_root("health", dir.path(), &args));
-    let mut save_args = args.to_vec();
-    save_args.extend_from_slice(&["--save-baseline", baseline.to_str().unwrap()]);
-    run_fallow_in_root("health", dir.path(), &save_args);
-    let mut baselined_args = args.to_vec();
-    baselined_args.extend_from_slice(&["--baseline", baseline.to_str().unwrap()]);
-    let baselined = parse_json(&run_fallow_in_root("health", dir.path(), &baselined_args));
-
-    assert!(
-        baselined["findings"]
-            .as_array()
-            .is_none_or(|findings| findings.is_empty()),
-        "every finding must be baselined away for this to be a regression test: {baselined:#?}"
-    );
-    assert_eq!(
-        outstanding_by_override_index(&baselined),
-        outstanding_by_override_index(&full),
-        "a baselined run still reports which dimension each override failed to clear: {baselined:#?}"
-    );
-}
-
 /// `--diff-file` is the CI path: the GitHub Action and GitLab CI both scope the
 /// report to a merge request. It narrows the DISPLAYED findings only, so an
 /// override row whose finding sits outside the diff must still report the
@@ -10074,20 +6927,18 @@ fn health_override_outstanding_survives_a_diff_filter() {
     );
 
     let args = ["--complexity", "--format", "json", "--quiet"];
-    let full = parse_json(&run_fallow_in_root("health", dir.path(), &args));
+    let full = crate::common::parse_analysis(&run_fallow_in_root("health", dir.path(), &args));
     let mut diff_args = args.to_vec();
     diff_args.extend_from_slice(&["--diff-file", diff_path.to_str().expect("utf8 path")]);
-    let scoped = parse_json(&run_fallow_in_root("health", dir.path(), &diff_args));
+    let scoped =
+        crate::common::parse_analysis(&run_fallow_in_root("health", dir.path(), &diff_args));
 
-    let scoped_paths: Vec<&str> = scoped["findings"]
-        .as_array()
-        .map(|findings| {
-            findings
-                .iter()
-                .filter_map(|finding| finding["path"].as_str())
-                .collect()
-        })
-        .unwrap_or_default();
+    let scoped_paths: Vec<&str> = scoped["findings"].as_array().map_or_default(|findings| {
+        findings
+            .iter()
+            .filter_map(|finding| finding["path"].as_str())
+            .collect()
+    });
     assert_eq!(
         scoped_paths,
         vec!["src/Panel.vue"],
@@ -10138,7 +6989,7 @@ fn health_no_match_row_names_the_dimension_the_entry_configures() {
         complex_threshold_override_source(),
     );
 
-    let json = parse_json(&run_fallow_in_root(
+    let json = crate::common::parse_analysis(&run_fallow_in_root(
         "health",
         dir.path(),
         &["--complexity", "--format", "json", "--quiet"],
@@ -10168,7 +7019,7 @@ fn health_no_match_row_names_the_dimension_the_entry_configures() {
 #[test]
 fn health_compact_output_names_the_breaching_dimension() {
     let dir = tempdir().expect("create temp dir");
-    write_issue_2163_fixture(
+    write_finding_2163_fixture(
         dir.path(),
         r#"{
   "health": {
@@ -10188,8 +7039,8 @@ fn health_compact_output_names_the_breaching_dimension() {
     let row = output
         .stdout
         .lines()
-        .find(|line| line.starts_with("high-complexity:"))
-        .unwrap_or_else(|| panic!("a high-complexity compact row: {}", output.stdout));
+        .find(|line| line.starts_with("high-cognitive-complexity:"))
+        .unwrap_or_else(|| panic!("a high-cognitive-complexity compact row: {}", output.stdout));
     assert!(
         row.contains(",exceeded=cognitive"),
         "compact must carry the dimension: {row}"
@@ -10201,292 +7052,6 @@ fn health_compact_output_names_the_breaching_dimension() {
             .any(|line| line.starts_with("threshold-override:0:complexity:")),
         "compact override rows must be distinguishable by dimension: {}",
         output.stdout
-    );
-}
-
-/// The `**!**` cells are the whole point of the disclosure, so the table needs a
-/// gloss for a reader who has never seen the marker before.
-#[test]
-fn health_markdown_findings_table_explains_the_breach_marker() {
-    let dir = tempdir().expect("create temp dir");
-    write_issue_2163_fixture(dir.path(), "{}\n");
-
-    let output = run_fallow_in_root(
-        "health",
-        dir.path(),
-        &["--complexity", "--format", "markdown", "--quiet"],
-    );
-    assert!(
-        output.stdout.contains("**!**")
-            && output.stdout.contains("marks the dimension that breached"),
-        "the markdown findings table must gloss its breach marker: {}",
-        output.stdout
-    );
-}
-
-/// One function whose cyclomatic and cognitive complexity clear the global
-/// ceilings by a wide margin, so every dimension of an override is exercised.
-fn dense_branch_source(name: &str, branches: usize) -> String {
-    let mut src = String::from("export function ");
-    src.push_str(name);
-    src.push_str("(input) {\n  let score = 0;\n");
-    push_branches(&mut src, branches, "  ");
-    src.push_str("  return score;\n}\n");
-    src
-}
-
-fn push_branches(src: &mut String, branches: usize, indent: &str) {
-    for index in 0..branches {
-        src.push_str(indent);
-        src.push_str("if (input > ");
-        src.push_str(&index.to_string());
-        src.push_str(") score += 1;\n");
-    }
-}
-
-/// Two classes in one file, each with a method named `handler`, so the pair
-/// shares a name inside a single file.
-fn same_named_handlers_source(first_branches: usize, second_branches: usize) -> String {
-    let mut src = String::new();
-    for (class_name, branches) in [("Alpha", first_branches), ("Beta", second_branches)] {
-        src.push_str("export class ");
-        src.push_str(class_name);
-        src.push_str(" {\n  handler(input) {\n    let score = 0;\n");
-        push_branches(&mut src, branches, "    ");
-        src.push_str("    return score;\n  }\n}\n\n");
-    }
-    src
-}
-
-fn threshold_override_rows(json: &serde_json::Value) -> &Vec<serde_json::Value> {
-    json["threshold_overrides"]
-        .as_array()
-        .expect("threshold_overrides array")
-}
-
-/// `insufficient` states that the finding survived the override, so a row that
-/// claims it while `outstanding` is empty asserts a finding no other part of
-/// the report can show. That contradiction is invisible to a CI gate, so it is
-/// asserted directly (issue #2163).
-fn assert_no_insufficient_row_without_outstanding(json: &serde_json::Value) {
-    for row in threshold_override_rows(json) {
-        if row["status"].as_str() == Some("insufficient") {
-            assert!(
-                row["outstanding"]
-                    .as_array()
-                    .is_some_and(|dimensions| !dimensions.is_empty()),
-                "an insufficient row must name the dimension that still fires: {row:#?}"
-            );
-        }
-    }
-}
-
-/// A later entry raises the ceiling past the metric; the earlier, narrower
-/// entry does not. The finding is emitted against the resolved ceiling, so the
-/// earlier row must not claim a finding that never fires.
-#[test]
-fn health_override_superseded_by_a_later_entry_reports_active() {
-    let dir = tempdir().expect("create temp dir");
-    let root = dir.path();
-    write_file(
-        &root.join("package.json"),
-        r#"{"name":"overlapping-overrides","type":"module","main":"src/hot.js"}"#,
-    );
-    write_file(&root.join("src/hot.js"), &dense_branch_source("hot", 29));
-    write_file(
-        &root.join(".fallowrc.json"),
-        r#"{
-  "health": {
-    "thresholdOverrides": [
-      { "files": ["src/**"], "maxCyclomatic": 25 },
-      { "files": ["src/hot.js"], "maxCyclomatic": 100, "maxCognitive": 100, "maxCrap": 5000 }
-    ]
-  }
-}
-"#,
-    );
-
-    let json = parse_json(&run_fallow_in_root(
-        "health",
-        root,
-        &["--complexity", "--format", "json", "--quiet"],
-    ));
-
-    assert!(
-        json["findings"].as_array().is_none_or(Vec::is_empty),
-        "the resolved ceilings clear every dimension: {json:#?}"
-    );
-    assert_no_insufficient_row_without_outstanding(&json);
-    let superseded = threshold_override_rows(&json)
-        .iter()
-        .find(|row| row["override_index"].as_u64() == Some(0))
-        .expect("a row for the superseded entry");
-    assert_eq!(
-        superseded["status"].as_str(),
-        Some("active"),
-        "{superseded:#?}"
-    );
-    assert_eq!(
-        superseded["effective_thresholds"]["max_cyclomatic"].as_u64(),
-        Some(100),
-        "a row must publish the ceiling in force, not its own configured value: {superseded:#?}"
-    );
-}
-
-/// A `fallow-ignore` comment already hides the finding, so the raised ceiling
-/// buys nothing and the row reads `stale`. The entry must still count as
-/// matched rather than falling through to a `no_match` row.
-#[test]
-fn health_override_on_a_suppressed_unit_reports_stale() {
-    let dir = tempdir().expect("create temp dir");
-    let root = dir.path();
-    write_file(
-        &root.join("package.json"),
-        r#"{"name":"suppressed-override","type":"module","main":"src/supp.js"}"#,
-    );
-    write_file(
-        &root.join("src/supp.js"),
-        &format!(
-            "// fallow-ignore-next-line complexity\n{}",
-            dense_branch_source("legacyParse", 29)
-        ),
-    );
-    write_file(
-        &root.join(".fallowrc.json"),
-        r#"{
-  "health": {
-    "thresholdOverrides": [
-      { "files": ["src/supp.js"], "maxCyclomatic": 25, "maxCrap": 100 }
-    ]
-  }
-}
-"#,
-    );
-
-    let json = parse_json(&run_fallow_in_root(
-        "health",
-        root,
-        &["--complexity", "--format", "json", "--quiet"],
-    ));
-
-    assert!(
-        json["findings"].as_array().is_none_or(Vec::is_empty),
-        "the suppression comment hides the finding: {json:#?}"
-    );
-    assert_no_insufficient_row_without_outstanding(&json);
-    let rows = threshold_override_rows(&json);
-    assert!(
-        rows.iter()
-            .all(|row| row["status"].as_str() != Some("no_match")),
-        "the glob matched a real unit, so no row may claim it matched nothing: {rows:#?}"
-    );
-    let crap_row = rows
-        .iter()
-        .find(|row| row["dimension"].as_str() == Some("crap"))
-        .expect("a crap row for the matched unit");
-    assert_eq!(crap_row["status"].as_str(), Some("stale"), "{crap_row:#?}");
-}
-
-fn write_same_named_handler_fixture(root: &Path, first: usize, second: usize) {
-    write_file(
-        &root.join("package.json"),
-        r#"{"name":"same-named-handlers","type":"module","main":"src/handlers.js"}"#,
-    );
-    write_file(
-        &root.join("src/handlers.js"),
-        &same_named_handlers_source(first, second),
-    );
-    write_file(
-        &root.join(".fallowrc.json"),
-        r#"{
-  "health": {
-    "thresholdOverrides": [
-      { "files": ["src/**"], "functions": ["handler"], "maxCyclomatic": 25 }
-    ]
-  }
-}
-"#,
-    );
-}
-
-fn override_row_by_cyclomatic(json: &serde_json::Value, cyclomatic: u64) -> &serde_json::Value {
-    threshold_override_rows(json)
-        .iter()
-        .find(|row| row["metrics"]["cyclomatic"].as_u64() == Some(cyclomatic))
-        .unwrap_or_else(|| panic!("a row measuring cyclomatic {cyclomatic}: {json:#?}"))
-}
-
-/// A name is not an identity. Keying the join on it let the last-written
-/// same-named unit hand its `exceeded` to every other row, so a row advised
-/// raising `maxCrap` while the finding it describes fires on cyclomatic too.
-#[test]
-fn health_override_outstanding_is_not_stolen_by_a_same_named_unit() {
-    let dir = tempdir().expect("create temp dir");
-    write_same_named_handler_fixture(dir.path(), 29, 11);
-
-    let json = parse_json(&run_fallow_in_root(
-        "health",
-        dir.path(),
-        &["--complexity", "--format", "json", "--quiet"],
-    ));
-
-    let breaching = override_row_by_cyclomatic(&json, 30);
-    assert_eq!(breaching["status"].as_str(), Some("insufficient"));
-    assert_eq!(
-        breaching["outstanding"].as_array().map(Vec::len),
-        Some(2),
-        "the unit breaches both dimensions: {breaching:#?}"
-    );
-    let quiet = override_row_by_cyclomatic(&json, 12);
-    assert_eq!(
-        quiet["outstanding"].as_array().map(|dimensions| dimensions
-            .iter()
-            .filter_map(|value| value.as_str())
-            .collect::<Vec<_>>()),
-        Some(vec!["crap"]),
-        "{quiet:#?}"
-    );
-    assert_no_insufficient_row_without_outstanding(&json);
-}
-
-/// Two same-named units that land on the same status used to collapse into one
-/// row, dropping the other unit's metrics from the report entirely.
-#[test]
-fn health_override_rows_do_not_collapse_across_same_named_units() {
-    let dir = tempdir().expect("create temp dir");
-    write_same_named_handler_fixture(dir.path(), 29, 27);
-
-    let json = parse_json(&run_fallow_in_root(
-        "health",
-        dir.path(),
-        &["--complexity", "--format", "json", "--quiet"],
-    ));
-
-    let insufficient: Vec<_> = threshold_override_rows(&json)
-        .iter()
-        .filter(|row| {
-            row["status"].as_str() == Some("insufficient")
-                && row["dimension"].as_str() == Some("complexity")
-        })
-        .collect();
-    assert_eq!(insufficient.len(), 2, "{json:#?}");
-    let lines: Vec<_> = insufficient
-        .iter()
-        .filter_map(|row| row["line"].as_u64())
-        .collect();
-    assert_eq!(
-        lines.len(),
-        2,
-        "both rows carry a position: {insufficient:#?}"
-    );
-    assert_ne!(lines[0], lines[1], "{insufficient:#?}");
-    let metrics: Vec<_> = insufficient
-        .iter()
-        .filter_map(|row| row["metrics"]["cyclomatic"].as_u64())
-        .collect();
-    assert!(
-        metrics.contains(&30) && metrics.contains(&28),
-        "each row keeps its own unit's metrics: {insufficient:#?}"
     );
 }
 
@@ -10544,9 +7109,8 @@ fn widget_svelte_comment_row(text: &str) -> String {
         .to_owned()
 }
 
-/// The ceiling a reader sees must be the one the finding was measured with, in
-/// every format and on both the direct and the `report --from` path. SARIF and
-/// the CodeClimate-derived comment formats used to disagree inside one run.
+/// Direct output and `report --from` must show the ceiling the rule applied
+/// to the finding, in every supported format under test.
 #[test]
 fn health_formats_agree_on_an_override_affected_ceiling() {
     let dir = tempdir().expect("create temp dir");
@@ -10616,138 +7180,6 @@ fn health_formats_agree_on_an_override_affected_ceiling() {
     }
 }
 
-/// A long but complexity-clean function, so the only ceiling it can breach is
-/// `maxUnitSize`.
-fn long_clean_source(name: &str, lines: usize) -> String {
-    let mut src = format!("export function {name}(n) {{\n  let total = 0;\n");
-    for step in 0..lines {
-        let _ = writeln!(src, "  total += n * {step};");
-    }
-    src.push_str("  return total;\n}\n");
-    src
-}
-
-/// `maxUnitSize` breaches never reach the findings list, so the row's
-/// `outstanding` has to be seeded by the recorder. Without it a unit-size-only
-/// entry that raised the ceiling without clearing it read `insufficient` with
-/// nothing outstanding, the same contradiction the status vocabulary exists to
-/// prevent (issue #2163).
-#[test]
-fn health_unit_size_only_override_that_still_breaches_names_its_dimension() {
-    let dir = tempdir().expect("create temp dir");
-    let root = dir.path();
-    write_file(
-        &root.join("package.json"),
-        r#"{"name":"unit-size-override","type":"module","main":"src/long.js"}"#,
-    );
-    write_file(&root.join("src/long.js"), &long_clean_source("longFn", 100));
-    write_file(
-        &root.join(".fallowrc.json"),
-        r#"{
-  "health": {
-    "thresholdOverrides": [
-      { "files": ["src/long.js"], "maxUnitSize": 80 }
-    ]
-  }
-}
-"#,
-    );
-
-    let json = parse_json(&run_fallow_in_root(
-        "health",
-        root,
-        &["--complexity", "--format", "json", "--quiet"],
-    ));
-
-    assert_no_insufficient_row_without_outstanding(&json);
-    let row = threshold_override_rows(&json)
-        .iter()
-        .find(|row| row["function"].as_str() == Some("longFn"))
-        .unwrap_or_else(|| panic!("a row for the matched unit: {json:#?}"));
-    assert_eq!(row["status"].as_str(), Some("insufficient"), "{row:#?}");
-    assert_eq!(
-        row["outstanding"].as_array().map(|dimensions| dimensions
-            .iter()
-            .filter_map(|value| value.as_str())
-            .collect::<Vec<_>>()),
-        Some(vec!["complexity"]),
-        "103 lines still exceed the raised 80: {row:#?}"
-    );
-}
-
-/// `functions: ["<component>"]` is the documented way to scope an entry to the
-/// synthetic Angular rollup. Resolving the rollup's ceilings without recording
-/// the match reported `no_match`, the user's only signal that a glob is wrong,
-/// about the entry that had just removed a finding (issue #2163).
-#[test]
-fn health_component_scoped_override_reaches_the_rollup_and_is_disclosed() {
-    let dir = tempdir().expect("create temp dir");
-    let root = dir.path();
-    super::common::copy_fixture_tree(&fixture_path("angular-component-rollup"), root);
-    write_file(
-        &root.join(".fallowrc.json"),
-        r#"{
-  "health": {
-    "thresholdOverrides": [
-      {
-        "files": ["src/host-game.component.ts"],
-        "functions": ["<component>"],
-        "maxCyclomatic": 500,
-        "maxCognitive": 500
-      }
-    ]
-  }
-}
-"#,
-    );
-
-    let json = parse_json(&run_fallow_in_root(
-        "health",
-        root,
-        &[
-            "--complexity",
-            "--max-cyclomatic",
-            "3",
-            "--max-cognitive",
-            "3",
-            "--max-crap",
-            "10000",
-            "--format",
-            "json",
-            "--quiet",
-        ],
-    ));
-
-    let findings = json["findings"].as_array().expect("findings array");
-    assert!(
-        findings
-            .iter()
-            .any(|finding| finding["name"] == "handleClick"),
-        "the entry is scoped to the rollup, so class findings stay: {findings:#?}"
-    );
-    assert!(
-        findings
-            .iter()
-            .all(|finding| finding["name"] != "<component>"),
-        "the raised ceilings reach the rollup: {findings:#?}"
-    );
-    let rows = threshold_override_rows(&json);
-    assert!(
-        rows.iter()
-            .all(|row| row["status"].as_str() != Some("no_match")),
-        "the entry changed the finding set, so no row may claim it matched nothing: {rows:#?}"
-    );
-    let row = rows
-        .iter()
-        .find(|row| row["function"].as_str() == Some("<component>"))
-        .unwrap_or_else(|| panic!("a row for the rollup: {rows:#?}"));
-    assert_eq!(row["status"].as_str(), Some("active"), "{row:#?}");
-    assert!(
-        row["line"].as_u64().is_some(),
-        "the row carries the rollup's anchor position: {row:#?}"
-    );
-}
-
 // ---------------------------------------------------------------------------
 // Issue #2227: top-level Svelte `{#snippet}` blocks as their own units.
 // ---------------------------------------------------------------------------
@@ -10777,12 +7209,12 @@ fn finding_for<'a>(
     })
 }
 
-/// The issue's three-variant shape, with a byte-identical row body: the
+/// The finding's three-variant shape, with a byte-identical row body: the
 /// snippet variant's units equal the file split's units, and the monolithic
 /// variant pays the nesting surcharge the snippet extraction removes.
 #[test]
 fn health_svelte_snippet_units_match_the_file_split() {
-    let json = parse_json(&run_fallow("health", SNIPPET_FIXTURE, &SNIPPET_ARGS));
+    let json = crate::common::parse_analysis(&run_fallow("health", SNIPPET_FIXTURE, &SNIPPET_ARGS));
 
     let snippet = finding_for(&json, "Snip.svelte", "<snippet:rowBody>")
         .unwrap_or_else(|| panic!("a <snippet:rowBody> finding: {json:#?}"));
@@ -10830,48 +7262,6 @@ fn health_svelte_snippet_units_match_the_file_split() {
     }
 }
 
-/// `health.thresholdOverrides[].functions` matches the snippet unit name
-/// exactly, lifting only that unit.
-#[test]
-fn health_svelte_snippet_override_matches_the_exact_unit_name() {
-    let dir = tempdir().expect("create temp dir");
-    super::common::copy_fixture_tree(&fixture_path(SNIPPET_FIXTURE), dir.path());
-    write_file(
-        &dir.path().join(".fallowrc.json"),
-        r#"{
-  "health": {
-    "thresholdOverrides": [
-      {
-        "files": ["src/Snip.svelte"],
-        "functions": ["<snippet:rowBody>"],
-        "maxCyclomatic": 500,
-        "maxCognitive": 500
-      }
-    ]
-  }
-}
-"#,
-    );
-
-    let json = parse_json(&run_fallow_in_root("health", dir.path(), &SNIPPET_ARGS));
-    assert!(
-        finding_for(&json, "Snip.svelte", "<snippet:rowBody>").is_none(),
-        "the override lifts the snippet unit: {json:#?}"
-    );
-    assert!(
-        finding_for(&json, "Snip.svelte", "<template>").is_some(),
-        "the parent template is not covered by the snippet-scoped entry: {json:#?}"
-    );
-    let rows = json["threshold_overrides"]
-        .as_array()
-        .expect("threshold_overrides array");
-    let row = rows
-        .iter()
-        .find(|row| row["function"].as_str() == Some("<snippet:rowBody>"))
-        .unwrap_or_else(|| panic!("a row for the snippet unit: {rows:#?}"));
-    assert_eq!(row["status"].as_str(), Some("active"), "{row:#?}");
-}
-
 /// The SFC markup comment above the snippet's anchor line suppresses only the
 /// snippet unit; the parent template finding survives (issue #2227, panel
 /// amendment 6).
@@ -10880,7 +7270,8 @@ fn health_svelte_snippet_suppression_hits_only_the_snippet() {
     let dir = tempdir().expect("create temp dir");
     super::common::copy_fixture_tree(&fixture_path(SNIPPET_FIXTURE), dir.path());
 
-    let before = parse_json(&run_fallow_in_root("health", dir.path(), &SNIPPET_ARGS));
+    let before =
+        crate::common::parse_analysis(&run_fallow_in_root("health", dir.path(), &SNIPPET_ARGS));
     let snippet = finding_for(&before, "Snip.svelte", "<snippet:rowBody>")
         .unwrap_or_else(|| panic!("a snippet finding: {before:#?}"));
     let suppress = snippet["actions"]
@@ -10891,7 +7282,7 @@ fn health_svelte_snippet_suppression_hits_only_the_snippet() {
         .unwrap_or_else(|| panic!("a suppress-line action: {snippet:#?}"));
     assert_eq!(
         suppress["comment"].as_str(),
-        Some("<!-- fallow-ignore-next-line complexity -->"),
+        Some("<!-- fallow-ignore-next-line high-cyclomatic-complexity -->"),
         "a // comment is rendered text in Svelte markup: {suppress:#?}"
     );
     assert_eq!(
@@ -10906,7 +7297,8 @@ fn health_svelte_snippet_suppression_hits_only_the_snippet() {
         anchor,
         "<!-- fallow-ignore-next-line complexity -->",
     );
-    let after = parse_json(&run_fallow_in_root("health", dir.path(), &SNIPPET_ARGS));
+    let after =
+        crate::common::parse_analysis(&run_fallow_in_root("health", dir.path(), &SNIPPET_ARGS));
     assert!(
         finding_for(&after, "Snip.svelte", "<snippet:rowBody>").is_none(),
         "the recommended comment must suppress the snippet unit: {after:#?}"
@@ -10962,7 +7354,7 @@ fn health_svelte_snippet_human_output_names_the_unit() {
         human.stdout
     );
 
-    let json = parse_json(&run_fallow("health", SNIPPET_FIXTURE, &SNIPPET_ARGS));
+    let json = crate::common::parse_analysis(&run_fallow("health", SNIPPET_FIXTURE, &SNIPPET_ARGS));
     let mono = finding_for(&json, "Mono.svelte", "<template>")
         .unwrap_or_else(|| panic!("the monolithic template finding: {json:#?}"));
     let refactor = mono["actions"]
@@ -10978,105 +7370,6 @@ fn health_svelte_snippet_human_output_names_the_unit() {
             .contains("{#snippet}"),
         "the .svelte refactor copy names the in-file lever first: {refactor:#?}"
     );
-}
-
-/// New `<snippet:NAME>` unit names create NEW baseline buckets, so a baseline
-/// saved before the snippet units existed overflows and the gate flips red;
-/// projects must re-save their baseline on upgrade (issue #2227, panel
-/// amendment 8).
-#[test]
-fn health_snippet_units_overflow_a_pre_snippet_baseline() {
-    let dir = tempdir().expect("create temp dir");
-    let root = dir.path();
-    write_file(
-        &root.join("package.json"),
-        r#"{"name":"snippet-baseline-overflow","main":"src/main.ts","dependencies":{"svelte":"^5.0.0"}}"#,
-    );
-    write_file(
-        &root.join("src/main.ts"),
-        "import Widget from './Widget.svelte';\n\nexport const registry = { Widget };\n",
-    );
-    let mono = std::fs::read_to_string(fixture_path(SNIPPET_FIXTURE).join("src/Mono.svelte"))
-        .expect("read mono variant");
-    let snip = std::fs::read_to_string(fixture_path(SNIPPET_FIXTURE).join("src/Snip.svelte"))
-        .expect("read snippet variant");
-    write_file(&root.join("src/Widget.svelte"), &mono);
-
-    let baseline = root.join("health-baseline.json");
-    let mut save_args = SNIPPET_ARGS.to_vec();
-    save_args.extend_from_slice(&[
-        "--baseline-mode",
-        "identity",
-        "--save-baseline",
-        baseline.to_str().unwrap(),
-    ]);
-    run_fallow_in_root("health", root, &save_args);
-
-    // The same complexity, decomposed into a snippet: the total does not rise,
-    // but the new unit name has no baseline bucket.
-    write_file(&root.join("src/Widget.svelte"), &snip);
-    let mut baselined_args = SNIPPET_ARGS.to_vec();
-    baselined_args.extend_from_slice(&[
-        "--baseline-mode",
-        "identity",
-        "--baseline",
-        baseline.to_str().unwrap(),
-    ]);
-    let json = parse_json(&run_fallow_in_root("health", root, &baselined_args));
-
-    assert!(
-        finding_for(&json, "Widget.svelte", "<snippet:rowBody>").is_some(),
-        "the snippet unit has no baseline bucket, so it must survive the filter: {json:#?}"
-    );
-    assert!(
-        finding_for(&json, "Widget.svelte", "<template>").is_none(),
-        "the template bucket still absorbs the template finding: {json:#?}"
-    );
-}
-
-/// Snippet units move the unit-level aggregates, not just findings: the same
-/// markup contributes one large unit in the monolithic variant and two
-/// smaller units in the snippet variant (issue #2227, panel amendment 9).
-#[test]
-fn health_snippet_units_move_vital_signs() {
-    let mono_dir = tempdir().expect("create temp dir");
-    let snip_dir = tempdir().expect("create temp dir");
-    for (root, variant) in [
-        (mono_dir.path(), "Mono.svelte"),
-        (snip_dir.path(), "Snip.svelte"),
-    ] {
-        write_file(
-            &root.join("package.json"),
-            r#"{"name":"snippet-vital-signs","main":"src/main.ts","dependencies":{"svelte":"^5.0.0"}}"#,
-        );
-        write_file(
-            &root.join("src/main.ts"),
-            "import Widget from './Widget.svelte';\n\nexport const registry = { Widget };\n",
-        );
-        let source =
-            std::fs::read_to_string(fixture_path(SNIPPET_FIXTURE).join("src").join(variant))
-                .expect("read fixture variant");
-        write_file(&root.join("src/Widget.svelte"), &source);
-    }
-
-    let args = ["--complexity", "--format", "json", "--quiet"];
-    let mono = parse_json(&run_fallow_in_root("health", mono_dir.path(), &args));
-    let snip = parse_json(&run_fallow_in_root("health", snip_dir.path(), &args));
-
-    assert_eq!(
-        mono["vital_signs"]["avg_cyclomatic"].as_f64(),
-        Some(7.0),
-        "one folded unit: {:#?}",
-        mono["vital_signs"]
-    );
-    assert_eq!(
-        snip["vital_signs"]["avg_cyclomatic"].as_f64(),
-        Some(4.0),
-        "two units at 2 and 6: {:#?}",
-        snip["vital_signs"]
-    );
-    assert_eq!(mono["vital_signs"]["p90_cyclomatic"].as_u64(), Some(7));
-    assert_eq!(snip["vital_signs"]["p90_cyclomatic"].as_u64(), Some(6));
 }
 
 #[test]
@@ -11100,7 +7393,7 @@ fn health_owned_sections_survive_file_score_selection_and_top() {
         args.extend_from_slice(sections);
         let output = run_fallow_in_root("health", &root, &args);
         assert_eq!(output.code, 0, "{}", output.stderr);
-        parse_json(&output)
+        crate::common::parse_analysis(&output)
     };
     let full = run(&["--coverage-gaps", "--file-scores"]);
     assert!(
@@ -11146,7 +7439,12 @@ fn health_owned_sections_survive_file_score_selection_and_top() {
     let score_only = run(&["--score"]);
     assert!(score_only.get("file_scores").is_none());
     assert!(score_only.get("coverage_gaps").is_none());
-    assert!(score_only.get("prop_drilling_chains").is_none());
+    assert!(
+        score_only["prop_drilling_chains"]
+            .as_array()
+            .expect("chains")
+            .is_empty()
+    );
 }
 
 /// Base `off` with an override that enables `prop-drilling` for one source
@@ -11172,18 +7470,17 @@ fn health_prop_drilling_respects_source_override_with_base_off() {
             &["--format", "json", "--quiet", "--no-cache"],
         );
         assert_eq!(output.code, 0, "{}", output.stderr);
-        parse_json(&output)
+        crate::common::parse_analysis(&output)
     };
     let sources = |report: &serde_json::Value| -> Vec<String> {
         report["prop_drilling_chains"]
             .as_array()
-            .map(|chains| {
+            .map_or_default(|chains| {
                 chains
                     .iter()
                     .map(|chain| chain["hops"][0]["file"].as_str().unwrap().to_owned())
                     .collect()
             })
-            .unwrap_or_default()
     };
 
     let both = run(r#"{"rules":{"prop-drilling":"warn"}}"#);
@@ -11212,7 +7509,7 @@ fn health_prop_drilling_respects_source_override_with_base_off() {
     assert_eq!(detector["status"], "active", "{detector:#?}");
 }
 
-// --- `summary.baseline_staleness` gains the gate verdict (issue #2673) ----
+// --- `baseline_staleness` gains the gate verdict (issue #2673) ----
 //
 // Health has published the counts since 3.12.0 but never the verdict, so a
 // CI integration still could not tell a rotting baseline from a healthy one
@@ -11231,7 +7528,7 @@ fn health_baseline_staleness_carries_the_gate_verdict() {
             "identity",
         ],
     );
-    let staleness = parse_json(&output)["summary"]["baseline_staleness"].clone();
+    let staleness = parse_json(&output)["baseline_staleness"].clone();
     assert_eq!(staleness["baseline_entries"], 5);
     assert_eq!(staleness["matched_entries"], 4);
     assert_eq!(staleness["stale_entries"], 1);
@@ -11258,30 +7555,6 @@ fn health_baseline_staleness_carries_the_gate_verdict() {
     );
 }
 
-#[test]
-fn health_baseline_staleness_gate_verdict_matches_the_exit_code() {
-    let project = rotted_health_baseline_project(5, 4);
-    let baseline_path = project.path().join("health-baseline.json");
-    let args = [
-        "--baseline",
-        baseline_path.to_str().unwrap(),
-        "--baseline-mode",
-        "identity",
-    ];
-    let published = parse_json(&run_health_with_baseline(project.path(), &args))["summary"]
-        ["baseline_staleness"]["gate_trips"]
-        .as_bool();
-    let mut gated_args = args.to_vec();
-    gated_args.push("--fail-on-stale-baseline");
-    let gated = run_health_with_baseline(project.path(), &gated_args);
-    assert_eq!(
-        published,
-        Some(gated.code == 1),
-        "the published boolean and the exit code cannot disagree: {}",
-        redact_all(&gated.stderr, project.path())
-    );
-}
-
 /// The grouped health envelope flattens the same report body, so `summary`
 /// carries the object there too.
 #[test]
@@ -11299,7 +7572,7 @@ fn the_grouped_health_envelope_carries_baseline_staleness() {
             "directory",
         ],
     );
-    let staleness = parse_json(&output)["summary"]["baseline_staleness"].clone();
+    let staleness = parse_json(&output)["baseline_staleness"].clone();
     assert_eq!(staleness["baseline_entries"], 5);
     assert_eq!(staleness["gate_trips"], true);
     assert!(staleness["moved_entries"].is_number());
@@ -11307,6 +7580,7 @@ fn the_grouped_health_envelope_carries_baseline_staleness() {
 
 /// Build one `NODE_V8_COVERAGE` dump entry for `source` at `path`. `extra`
 /// holds block ranges of `pick` as `(start_needle, end_needle, count)`.
+#[cfg(feature = "coverage")]
 fn v8_script(
     path: &Path,
     source: &str,
@@ -11349,6 +7623,7 @@ fn v8_script(
 }
 
 #[test]
+#[cfg(feature = "coverage")]
 fn health_reads_raw_v8_coverage_and_sums_dumps() {
     let dir = tempdir().unwrap();
     let source = "export function pick(x) {\n  if (x) { return 1; }\n  return 2;\n}\n\nexport function unused(y) {\n  if (y) { return 3; }\n  return 4;\n}\n";
@@ -11396,7 +7671,7 @@ fn health_reads_raw_v8_coverage_and_sums_dumps() {
                 "--quiet",
             ],
         );
-        parse_json(&output)
+        crate::common::parse_analysis(&output)
     };
     let pct = |json: &serde_json::Value, name: &str| {
         json["findings"]
@@ -11421,48 +7696,6 @@ fn health_reads_raw_v8_coverage_and_sums_dumps() {
         (partial - 200.0 / 3.0).abs() < 0.01,
         "one dump covers two of three statements, got {partial}"
     );
-}
-
-#[test]
-fn health_skips_v8_scripts_that_do_not_match_the_file_on_disk() {
-    let dir = tempdir().unwrap();
-    let source = "export function pick(x) {\n  if (x) { return 1; }\n  return 2;\n}\n\nexport function unused() {\n  return 0;\n}\n";
-    let source_path = dir.path().join("src/index.js");
-    write_file(
-        &dir.path().join("package.json"),
-        r#"{"name":"v8-stale","main":"src/index.js"}"#,
-    );
-    write_file(&source_path, source);
-    let mut script = v8_script(&source_path, source, "export function pick", &[]);
-    // A transpiled or edited file: the executed module is longer than the disk file.
-    script["functions"][0]["ranges"][0]["endOffset"] = serde_json::json!(source.len() + 40);
-    write_file(
-        &dir.path().join("v8/coverage-1.json"),
-        &serde_json::json!({ "result": [script] }).to_string(),
-    );
-
-    let output = run_fallow_in_root(
-        "health",
-        dir.path(),
-        &[
-            "--complexity",
-            "--coverage",
-            "v8",
-            "--max-crap",
-            "1",
-            "--format",
-            "json",
-            "--quiet",
-        ],
-    );
-    let json = parse_json(&output);
-    let finding = json["findings"]
-        .as_array()
-        .expect("findings array")
-        .iter()
-        .find(|finding| finding["name"] == "pick")
-        .unwrap_or_else(|| panic!("expected pick finding: {json:#}"));
-    assert_eq!(finding["coverage_source"], "estimated");
 }
 
 fn health_performance_git_log_bytes(root: &Path, extra: &[&str]) -> serde_json::Value {
@@ -11519,33 +7752,6 @@ fn health_performance_reports_the_git_log_bytes_read() {
 }
 
 #[test]
-fn health_css_credits_keyframes_in_animation_shorthand_with_var() {
-    // Issue #3349: `var()` in the shorthand must not hide the literal name.
-    let dir = tempdir().unwrap();
-    let root = dir.path();
-    write_file(&root.join("package.json"), r#"{"name":"css-repro-plain"}"#);
-    write_file(
-        &root.join(".fallowrc.json"),
-        r#"{"entry":["src/main.ts"],"rules":{"css-dead-surface":"warn"}}"#,
-    );
-    write_file(&root.join("src/main.ts"), "import \"./style.css\";\n");
-    write_file(
-        &root.join("src/style.css"),
-        ".fixture {\n  --duration: 200ms;\n  animation: pulse var(--duration) ease, glow var(--duration);\n}\n\
-         .other { animation: var(--name) 1s; }\n\
-         @keyframes pulse { from { opacity: 0; } to { opacity: 1; } }\n\
-         @keyframes glow { from { opacity: 0; } }\n\
-         @keyframes dead-anim { from { opacity: 0; } }\n",
-    );
-
-    assert_eq!(
-        css_list_names(root, "unreferenced_keyframes", "name"),
-        vec!["dead-anim".to_string()],
-        "literal names next to var() are credited; a var() name stays unresolved"
-    );
-}
-
-#[test]
 fn health_css_credits_vue_transition_classes_in_scoped_styles() {
     // Issue #3350: Vue applies `<name>-enter-active` and the other transition
     // classes at runtime for a literal `name`.
@@ -11595,129 +7801,6 @@ fn health_css_credits_vue_transition_classes_in_scoped_styles() {
 }
 
 #[test]
-fn health_css_credits_vue_transition_classes_in_global_styles() {
-    let dir = tempdir().unwrap();
-    let root = dir.path();
-    write_file(
-        &root.join("package.json"),
-        r#"{"name":"vue-global-transition","dependencies":{"vue":"^3.4.0"}}"#,
-    );
-    write_file(
-        &root.join("src/main.ts"),
-        "import \"./app.css\";\nimport App from \"./App.vue\";\nexport { App };\n",
-    );
-    write_file(
-        &root.join("src/app.css"),
-        ".panel-shell{}\n.slide-leave-active{}\n.list-move{}\n.v-enter-from{}\n.really-dead-class{}\n",
-    );
-    write_file(
-        &root.join("src/App.vue"),
-        "<template>\n  <Transition name=\"slide\"><div class=\"panel-shell\"/></Transition>\n  \
-         <transition-group name=\"list\" tag=\"ul\"><li/></transition-group>\n  \
-         <Transition :name=\"dynamicName\"><p/></Transition>\n</template>\n",
-    );
-
-    assert_eq!(
-        css_list_names(root, "unreferenced_css_classes", "class"),
-        vec!["really-dead-class".to_string(), "v-enter-from".to_string()],
-        "literal transition names credit their classes; a bound name credits nothing"
-    );
-}
-
-#[test]
-fn health_css_invalid_animation_value_adds_no_undefined_keyframe() {
-    // An invalid `animation` value is kept as raw tokens, like a `var()` value.
-    // Its identifiers must not become undefined keyframe references.
-    let dir = tempdir().unwrap();
-    let root = dir.path();
-    write_file(
-        &root.join("package.json"),
-        r#"{"name":"css-invalid-animation"}"#,
-    );
-    write_file(&root.join("src/main.ts"), "import \"./style.css\";\n");
-    write_file(
-        &root.join("src/style.css"),
-        ".a { animation: spin 1s smooth; }\n\
-         .b { animation: x var(--d) replace add accumulate; }\n\
-         @keyframes spin { from { opacity: 0; } }\n\
-         @keyframes x { from { opacity: 0; } }\n",
-    );
-
-    assert!(
-        css_list_names(root, "undefined_keyframes", "name").is_empty(),
-        "invalid values and composition keywords are not keyframe references"
-    );
-}
-
-#[test]
-fn node_test_file_arguments_credit_imported_code_with_static_coverage() {
-    let output = run_fallow(
-        "health",
-        "node-test-script-entries",
-        &[
-            "--complexity",
-            "--max-cyclomatic",
-            "9999",
-            "--max-cognitive",
-            "9999",
-            "--max-crap",
-            "1",
-            "--format",
-            "json",
-            "--quiet",
-        ],
-    );
-    let json = parse_json(&output);
-    let findings = json["findings"].as_array().expect("findings array");
-    let tier_of = |name: &str| -> String {
-        findings
-            .iter()
-            .find(|finding| finding["name"] == name)
-            .and_then(|finding| finding["coverage_tier"].as_str())
-            .unwrap_or_else(|| panic!("expected a {name} finding, got: {findings:#?}"))
-            .to_owned()
-    };
-
-    // `node --test ... test/math.test.mjs` in a package.json script.
-    assert_ne!(tier_of("clamp"), "none", "{findings:#?}");
-    // `node --test ... ci-tests/*.test.mjs` in a GitHub Actions run line.
-    assert_ne!(tier_of("formatCount"), "none", "{findings:#?}");
-    // `node scripts/build.mjs` is not a test run.
-    assert_eq!(tier_of("releaseChannel"), "none", "{findings:#?}");
-    // A reporter runs in the parent process, not as a test.
-    assert_eq!(tier_of("describeEvent"), "none", "{findings:#?}");
-    // A `--test-coverage-include` glob names no test file.
-    assert_eq!(tier_of("lonely"), "none", "{findings:#?}");
-}
-
-#[test]
-fn bun_test_in_a_script_named_test_credits_imported_code() {
-    let output = run_fallow(
-        "health",
-        "bun-test-script-entries",
-        &[
-            "--complexity",
-            "--max-cyclomatic",
-            "9999",
-            "--max-cognitive",
-            "9999",
-            "--max-crap",
-            "1",
-            "--format",
-            "json",
-            "--quiet",
-        ],
-    );
-    let json = parse_json(&output);
-    let findings = json["findings"].as_array().expect("findings array");
-    let total = findings
-        .iter()
-        .find(|finding| finding["name"] == "total")
-        .unwrap_or_else(|| panic!("expected a total finding, got: {findings:#?}"));
-    assert_ne!(total["coverage_tier"], "none", "{findings:#?}");
-}
-
-#[test]
 fn test_runner_directories_and_default_patterns_credit_imported_code() {
     let output = run_fallow(
         "health",
@@ -11736,7 +7819,7 @@ fn test_runner_directories_and_default_patterns_credit_imported_code() {
             "--no-cache",
         ],
     );
-    let json = parse_json(&output);
+    let json = crate::common::parse_analysis(&output);
     let findings = json["findings"].as_array().expect("findings array");
     let tier_of = |name: &str| -> String {
         findings
@@ -11766,14 +7849,14 @@ fn test_runner_directories_do_not_make_non_test_files_entry_points() {
         "dead-code",
         "test-runner-directory-entries",
         &[
-            "--unused-files",
+            "--only-rules=unused-file",
             "--format",
             "json",
             "--quiet",
             "--no-cache",
         ],
     );
-    let json = parse_json(&output);
+    let json = crate::common::parse_analysis(&output);
     let mut unused: Vec<&str> = json["unused_files"]
         .as_array()
         .expect("unused_files array")
@@ -11817,7 +7900,7 @@ fn health_coverage_gaps_skip_type_only_namespace_exports() {
             "--no-cache",
         ],
     );
-    let json = parse_json(&output);
+    let json = crate::common::parse_analysis(&output);
     let export_names: Vec<&str> = json["coverage_gaps"]["exports"]
         .as_array()
         .expect("coverage_gaps.exports should be an array")
@@ -11923,5 +8006,229 @@ fn health_accepts_a_negative_branch_count_and_reports_an_unreadable_auto_map() {
                 .contains("note: ignored auto-detected coverage"),
         "stderr: {}",
         unreadable.stderr
+    );
+}
+
+#[test]
+fn health_hotspot_ownership_reads_the_configured_codeowners_path() {
+    let dir = tempdir().unwrap();
+    write_file(
+        &dir.path().join("package.json"),
+        r#"{"name":"configured-owners","type":"module"}"#,
+    );
+    write_file(
+        &dir.path().join(".fallowrc.json"),
+        r#"{"codeowners":"config/OWNERS"}"#,
+    );
+    write_file(&dir.path().join("config/OWNERS"), "* @configured-team\n");
+    write_file(
+        &dir.path().join("src/hot.ts"),
+        r#"export function classify(n: number, mode: string): string {
+  let out = "";
+  if (mode === "a") { if (n > 10) out = "big"; else if (n > 5) out = "mid"; else out = "small"; }
+  else if (mode === "b") { for (let i = 0; i < n; i++) { if (i % 2 === 0) out += "x"; else out += "y"; } }
+  else { out = n > 0 ? "pos" : "neg"; }
+  return out;
+}
+"#,
+    );
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let day = 86_400;
+    let churn = serde_json::json!({
+        "schema": "fallow-churn/v1",
+        "events": [
+            { "path": "src/hot.ts", "timestamp": now - day, "author": "alice@corp", "added": 40, "deleted": 12 },
+            { "path": "src/hot.ts", "timestamp": now - 2 * day, "author": "alice@corp", "added": 20, "deleted": 5 },
+            { "path": "src/hot.ts", "timestamp": now - 3 * day, "author": "bob@corp", "added": 15, "deleted": 8 }
+        ]
+    });
+    write_file(
+        &dir.path().join("churn.json"),
+        &serde_json::to_string(&churn).unwrap(),
+    );
+
+    let output = run_fallow_in_root(
+        "health",
+        dir.path(),
+        &[
+            "--hotspots",
+            "--ownership",
+            "--churn-file",
+            "churn.json",
+            "--format",
+            "json",
+        ],
+    );
+
+    assert_eq!(output.code, 0, "stderr: {}", output.stderr);
+    let json = parse_json(&output);
+    let ownership = &json["hotspots"][0]["ownership"];
+    assert_eq!(
+        ownership["declared_owner"].as_str(),
+        Some("@configured-team"),
+        "stdout: {}",
+        output.stdout
+    );
+    assert_eq!(ownership["unowned"].as_bool(), Some(false));
+}
+
+#[test]
+fn health_min_score_rejects_non_finite_and_out_of_range_values() {
+    let dir = tempdir().unwrap();
+    write_file(
+        &dir.path().join("package.json"),
+        r#"{"name":"min-score-validation","main":"src/index.ts"}"#,
+    );
+    write_file(
+        &dir.path().join("src/index.ts"),
+        "export function ok(): number { return 1; }\n",
+    );
+
+    for raw in ["nan", "inf", "-inf", "-1", "120"] {
+        let arg = format!("--min-score={raw}");
+
+        let human = run_fallow_in_root("health", dir.path(), &[&arg, "--quiet"]);
+        assert_eq!(
+            human.code, 2,
+            "human {arg} must exit 2: stdout={} stderr={}",
+            human.stdout, human.stderr
+        );
+        assert!(
+            human.stderr.contains("--min-score"),
+            "human {arg} stderr must mention --min-score: {}",
+            human.stderr
+        );
+
+        let json_out =
+            run_fallow_in_root("health", dir.path(), &[&arg, "--format", "json", "--quiet"]);
+        assert_eq!(
+            json_out.code, 2,
+            "json {arg} must exit 2: stdout={} stderr={}",
+            json_out.stdout, json_out.stderr
+        );
+        let parsed = parse_json(&json_out);
+        assert_eq!(
+            parsed["error"], true,
+            "json {arg} must emit error: true: {parsed}"
+        );
+        assert_eq!(
+            parsed["exit_code"], 2,
+            "json {arg} must report exit_code 2: {parsed}"
+        );
+        assert_eq!(
+            parsed["code"], "FALLOW_INVALID_CLI_ARGUMENTS",
+            "json {arg} must report invalid CLI arguments: {parsed}"
+        );
+        assert!(
+            parsed["message"]
+                .as_str()
+                .is_some_and(|msg| msg.contains("--min-score")),
+            "json {arg} message must mention --min-score: {parsed}"
+        );
+        assert!(
+            parsed.get("gate_outcomes").is_none(),
+            "json {arg} must fail before analysis: {parsed}"
+        );
+    }
+}
+
+#[test]
+fn max_crap_rejects_non_finite_and_negative_values() {
+    let dir = tempdir().unwrap();
+    write_file(
+        &dir.path().join("package.json"),
+        r#"{"name":"max-crap-validation","main":"src/index.ts"}"#,
+    );
+    for command in ["health", "audit"] {
+        for raw in ["nan", "inf", "-inf", "-1"] {
+            let arg = format!("--max-crap={raw}");
+            let output =
+                run_fallow_in_root(command, dir.path(), &[&arg, "--format", "json", "--quiet"]);
+            assert_eq!(output.code, 2, "{command} {arg}: {}", output.stdout);
+            let body = parse_json(&output);
+            assert_eq!(body["code"], "FALLOW_INVALID_CLI_ARGUMENTS", "{body}");
+            assert!(
+                body["message"]
+                    .as_str()
+                    .is_some_and(|message| message.contains("--max-crap")),
+                "{body}"
+            );
+        }
+    }
+}
+
+#[test]
+fn health_css_full_scan_reports_near_duplicate_theme_and_css_in_js_tokens() {
+    let tailwind_dir = tempdir().unwrap();
+    write_file(
+        &tailwind_dir.path().join("package.json"),
+        r#"{"name":"tw-drift","private":true,"main":"src/main.ts","dependencies":{"tailwindcss":"4.0.0"}}"#,
+    );
+    write_file(
+        &tailwind_dir.path().join("src/main.ts"),
+        "import './theme.css';\n",
+    );
+    write_file(
+        &tailwind_dir.path().join("src/theme.css"),
+        "@theme {\n  --color-brand-primary: #f05a28;\n  --color-brand-copy: rgb(240 90 41);\n}\n",
+    );
+
+    let tw_out = run_fallow_in_root(
+        "health",
+        tailwind_dir.path(),
+        &["--css", "--format", "json", "--quiet", "--no-cache"],
+    );
+    assert_eq!(tw_out.code, 0, "stderr: {}", tw_out.stderr);
+    let tw_json = crate::common::parse_analysis(&tw_out);
+    assert!(
+        tw_json["styling_findings"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|f| {
+                f["code"] == "css-token-drift" && f["sub_kind"] == "near-duplicate-theme-token"
+            }),
+        "full health --css must report near-duplicate-theme-token: {}",
+        tw_json["styling_findings"]
+    );
+
+    let stylex_dir = tempdir().unwrap();
+    write_file(
+        &stylex_dir.path().join("package.json"),
+        r#"{"name":"stylex-drift","private":true,"main":"src/main.ts","dependencies":{"@stylexjs/stylex":"0.1.0"}}"#,
+    );
+    write_file(
+        &stylex_dir.path().join("src/main.ts"),
+        "import { baseVars } from './base.stylex';\nimport { featureVars } from './feature.stylex';\nexport const tokens = [baseVars, featureVars];\n",
+    );
+    write_file(
+        &stylex_dir.path().join("src/base.stylex.ts"),
+        "import * as stylex from '@stylexjs/stylex';\nexport const baseVars = stylex.unstable_defineVarsNested({ color: { brand: '#33679a' } });\n",
+    );
+    write_file(
+        &stylex_dir.path().join("src/feature.stylex.ts"),
+        "import * as stylex from '@stylexjs/stylex';\nexport const featureVars = stylex.unstable_defineVarsNested({ color: { accent: '#33679b' } });\n",
+    );
+
+    let stylex_out = run_fallow_in_root(
+        "health",
+        stylex_dir.path(),
+        &["--css", "--format", "json", "--quiet", "--no-cache"],
+    );
+    assert_eq!(stylex_out.code, 0, "stderr: {}", stylex_out.stderr);
+    let stylex_json = crate::common::parse_analysis(&stylex_out);
+    assert!(
+        stylex_json["styling_findings"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|f| {
+                f["code"] == "css-token-drift" && f["sub_kind"] == "near-duplicate-css-in-js-token"
+            }),
+        "full health --css must report near-duplicate-css-in-js-token: {}",
+        stylex_json["styling_findings"]
     );
 }

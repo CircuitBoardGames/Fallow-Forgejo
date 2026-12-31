@@ -27,7 +27,7 @@ fn barrel_paths(results: &fallow_core::results::AnalysisResults) -> Vec<String> 
 #[test]
 fn client_and_server_only_barrel_is_flagged_once() {
     let config = fixture_config("mixed-client-server-barrel");
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    let results = crate::run(&config).expect("analysis should succeed");
 
     let offending: Vec<&fallow_core::results::MixedClientServerBarrelFinding> = results
         .mixed_client_server_barrels
@@ -60,7 +60,7 @@ fn client_plus_plain_util_barrel_is_not_flagged() {
     // component alongside an ordinary undirected utility module must NOT flag.
     // The trigger is client + SERVER-ONLY, never client + plain-util.
     let config = fixture_config("mixed-client-server-barrel");
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    let results = crate::run(&config).expect("analysis should succeed");
 
     assert!(
         !results.mixed_client_server_barrels.iter().any(|f| f
@@ -80,7 +80,7 @@ fn type_only_client_reexport_alongside_server_is_not_flagged() {
     // no runtime directive context, so a type-only client re-export alongside a
     // server-only value re-export is NOT a client/server mix.
     let config = fixture_config("mixed-client-server-barrel");
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    let results = crate::run(&config).expect("analysis should succeed");
 
     assert!(
         !results.mixed_client_server_barrels.iter().any(|f| f
@@ -95,9 +95,46 @@ fn type_only_client_reexport_alongside_server_is_not_flagged() {
 }
 
 #[test]
+fn an_origin_that_re_exports_a_server_only_module_is_server_only() {
+    let config = fixture_config("mixed-client-server-barrel");
+    let results = crate::run(&config).expect("analysis should succeed");
+
+    let finding = results
+        .mixed_client_server_barrels
+        .iter()
+        .find(|f| {
+            f.barrel
+                .path
+                .to_string_lossy()
+                .replace('\\', "/")
+                .ends_with("app/re-export-barrel/index.ts")
+        })
+        .unwrap_or_else(|| panic!("no finding: {:?}", barrel_paths(&results)));
+    assert_eq!(finding.barrel.client_origin, "./Panel");
+    assert_eq!(finding.barrel.server_origin, "./files");
+}
+
+#[test]
+fn an_origin_with_only_a_type_only_re_export_is_not_server_only() {
+    let config = fixture_config("mixed-client-server-barrel");
+    let results = crate::run(&config).expect("analysis should succeed");
+
+    assert!(
+        !results.mixed_client_server_barrels.iter().any(|f| f
+            .barrel
+            .path
+            .to_string_lossy()
+            .replace('\\', "/")
+            .ends_with("app/type-re-export-barrel/index.ts")),
+        "a type-only re-export of node:fs must not make the origin server-only: {:?}",
+        barrel_paths(&results)
+    );
+}
+
+#[test]
 fn no_findings_when_next_is_absent() {
     let config = fixture_config("mixed-client-server-barrel-no-next");
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    let results = crate::run(&config).expect("analysis should succeed");
 
     assert!(
         results.mixed_client_server_barrels.is_empty(),

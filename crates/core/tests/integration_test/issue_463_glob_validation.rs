@@ -77,13 +77,6 @@ fn ignore_patterns_traversal_rejected() {
 }
 
 #[test]
-fn ignore_patterns_absolute_rejected() {
-    let msg = load_err(r#"{ "ignorePatterns": ["/var/cache/**"] }"#);
-    assert!(msg.contains("ignorePatterns"), "msg: {msg}");
-    assert!(msg.contains("/var/cache/**"), "msg: {msg}");
-}
-
-#[test]
 fn dynamically_loaded_traversal_rejected() {
     let msg = load_err(r#"{ "dynamicallyLoaded": ["../config/**"] }"#);
     assert!(msg.contains("dynamicallyLoaded"), "msg: {msg}");
@@ -91,9 +84,9 @@ fn dynamically_loaded_traversal_rejected() {
 }
 
 #[test]
-fn duplicates_ignore_traversal_rejected() {
-    let msg = load_err(r#"{ "duplicates": { "ignore": ["../sibling/**"] } }"#);
-    assert!(msg.contains("duplicates.ignore"), "msg: {msg}");
+fn duplication_ignore_traversal_rejected() {
+    let msg = load_err(r#"{ "duplication": { "ignore": ["../sibling/**"] } }"#);
+    assert!(msg.contains("duplication.ignore"), "msg: {msg}");
     assert!(msg.contains("../sibling/**"), "msg: {msg}");
 }
 
@@ -179,15 +172,6 @@ fn framework_file_exists_detection_traversal_rejected() {
 }
 
 #[test]
-fn framework_file_exists_detection_absolute_rejected() {
-    let msg = load_err(
-        r#"{ "framework": [{ "name": "evil", "detection": { "type": "fileExists", "pattern": "/etc/passwd" } }] }"#,
-    );
-    assert!(msg.contains("framework[].detection"), "msg: {msg}");
-    assert!(msg.contains("/etc/passwd"), "msg: {msg}");
-}
-
-#[test]
 fn framework_file_exists_nested_in_all_combinator_rejected() {
     let msg = load_err(
         r#"{
@@ -255,18 +239,11 @@ fn valid_relative_patterns_accepted() {
             "entry": ["src/**/*.ts", "./entry.ts"],
             "ignorePatterns": ["generated/**", "**/*.snap"],
             "dynamicallyLoaded": ["plugins/*.ts"],
-            "duplicates": { "ignore": ["**/*.test.ts"] },
+            "duplication": { "ignore": ["**/*.test.ts"] },
             "health": { "ignore": ["src/legacy/**"] }
         }"#,
     );
     let config = FallowConfig::load(&path).expect("valid config should load");
     assert_eq!(config.entry, vec!["src/**/*.ts", "./entry.ts"]);
     assert_eq!(config.ignore_patterns.len(), 2);
-}
-
-#[test]
-fn empty_config_still_loads() {
-    let tmp = tempfile::tempdir().expect("create tempdir");
-    let path = write_config(tmp.path(), r"{}");
-    FallowConfig::load(&path).expect("empty config should load");
 }

@@ -1,4 +1,4 @@
-//! `fallow rule-pack` subcommands: init, list, test, schema.
+//! `fallow config rule-pack` subcommands: init, list, test, schema.
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -17,34 +17,24 @@ pub struct RulePackContext<'a> {
     pub config_path: &'a Option<PathBuf>,
     pub output: OutputFormat,
     pub json_style: crate::json_style::JsonStyle,
-    pub quiet: bool,
-    pub no_cache: bool,
+    /// The worker threads of a benchmark hook.
     pub threads: Option<usize>,
-    pub allow_remote_extends: bool,
+    /// Resolves the run of the command line. `None` in a benchmark hook,
+    /// which resolves the run of [`crate::cli_production::benchmark_run`].
+    pub resolve: Option<crate::cli_production::ResolveRun<'a>>,
 }
 
-fn render_json(
-    value: &serde_json::Value,
-    json_style: crate::json_style::JsonStyle,
-) -> Result<String, serde_json::Error> {
-    json_style.serialize(value)
-}
-
-fn emit_json(
-    value: &serde_json::Value,
-    kind: &str,
-    json_style: crate::json_style::JsonStyle,
-) -> ExitCode {
-    match render_json(value, json_style) {
-        Ok(json) => {
-            crate::report::sink::outln!("{json}");
-            ExitCode::SUCCESS
+impl RulePackContext<'_> {
+    /// The run of the command line, or the run of a benchmark hook.
+    fn run(&self) -> Result<fallow_engine::resolved_run::ResolvedRun, ExitCode> {
+        match self.resolve {
+            Some(resolve) => resolve(),
+            None => crate::cli_production::benchmark_run(
+                self.root,
+                fallow_config::CommandKind::RulePack,
+                self.threads.unwrap_or(1),
+            ),
         }
-        Err(error) => crate::error::emit_input_error_with_style(
-            &format!("failed to serialize {kind} output: {error}"),
-            OutputFormat::Json,
-            json_style,
-        ),
     }
 }
 
@@ -72,27 +62,5 @@ pub fn run(subcommand: &RulePackSubcommand, ctx: &RulePackContext<'_>) -> ExitCo
         RulePackSubcommand::Init(args) => init::run(args, ctx),
         RulePackSubcommand::List => list::run(ctx),
         RulePackSubcommand::Test(args) => test::run(args, ctx),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn rule_pack_json_respects_explicit_style() {
-        let value = serde_json::json!({"kind": "rule-pack-test", "rules": []});
-        let compact = super::render_json(&value, crate::json_style::JsonStyle::Compact)
-            .expect("compact rule-pack JSON should serialize");
-        let pretty = super::render_json(&value, crate::json_style::JsonStyle::Pretty)
-            .expect("pretty rule-pack JSON should serialize");
-
-        assert!(
-            !compact.contains('\n'),
-            "compact JSON must stay on one line"
-        );
-        assert!(pretty.contains("\n  \""), "pretty JSON must be indented");
-        assert_eq!(
-            serde_json::from_str::<serde_json::Value>(&compact).unwrap(),
-            serde_json::from_str::<serde_json::Value>(&pretty).unwrap(),
-        );
     }
 }

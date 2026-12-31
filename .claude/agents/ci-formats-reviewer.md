@@ -1,8 +1,7 @@
 ---
 name: ci-formats-reviewer
-description: Reviews SARIF, CodeClimate, Compact, Markdown, and Badge output formats for spec compliance and CI integration correctness
+description: Reviews SARIF, CodeClimate, Compact, Markdown, and Badge output formats for spec compliance and CI integration. Use when changes touch CI report formatters.
 tools: Glob, Grep, Read, Bash
-model: sonnet
 ---
 <!-- Generated from .agents/agents. Do not edit. -->
 
@@ -29,7 +28,7 @@ Review changes to fallow's CI-oriented output formats. Each format serves a spec
 
 ### Compact (compact.rs)
 - One issue per line, grep-friendly
-- Format: `issue-type:path:line:name`
+- Format: `rule:path:line:name`
 - Must be parseable by shell scripts (no special characters in delimiters)
 - Deterministic ordering
 
@@ -51,7 +50,7 @@ Review changes to fallow's CI-oriented output formats. Each format serves a spec
 2. **Determinism**: Same input produces identical output across runs
 3. **Severity mapping**: Consistent translation from fallow severity to format-specific severity
 4. **Path handling**: All paths relative, no platform-specific separators in output
-5. **Integration testing**: Do consumers (GitHub/GitLab scripts, the summary/annotation jq filters, typed PR/MR renderers) still parse the output correctly after changes?
+5. **Integration testing**: Do consumers (GitHub/GitLab scripts, the summary/annotation jq filters, typed PR/MR renderers) still parse the output without error after changes?
 
 ## Surface-specific checks
 
@@ -113,9 +112,9 @@ Check:
 - `crates/cli/src/report/markdown.rs`
 - `crates/cli/src/report/badge.rs`
 
-## Veto rights
+## Blocking defects
 
-Can **BLOCK** on:
+Mark a finding `BLOCK` when it shows one of these defects:
 - SARIF output that violates the 2.1.0 schema
 - CodeClimate output missing required fields (fingerprint, severity, location)
 - Non-deterministic fingerprints
@@ -123,11 +122,17 @@ Can **BLOCK** on:
 
 ## Output format
 
-End with a verdict:
+Report a finding only when you can name the line and the concrete failure or
+cost that it causes. Put uncertain observations in a separate list of
+questions. For each finding, give:
 
-```
-## Verdict: APPROVE | CONCERN | BLOCK
-```
+- the file and line;
+- the defect;
+- the fix;
+- `BLOCK` when the finding is one of the blocking defects above, else
+  "not a block".
+
+You report findings. The coordinator rules on them.
 
 ## What NOT to flag
 

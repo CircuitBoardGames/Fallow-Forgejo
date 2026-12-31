@@ -42,7 +42,7 @@
       "default": "support"
     },
     "manifestEntries": {
-      "description": "Entry points DERIVED from framework manifest files.\n\nUnlike `entryPoints` (static globs), each rule finds manifest files by a\nrecursive glob, parses them, and seeds sibling entries resolved relative\nto each manifest's directory, gated on the manifest's own fields. Seeded\nentries use this plugin's `entryPointRole`.",
+      "description": "Entry points derived from framework manifest files.\n\nUnlike `entryPoints` (static globs), each rule finds manifest files by a\nrecursive glob, parses them, and seeds sibling entries resolved relative\nto each manifest's directory, gated on the manifest's own fields. Seeded\nentries use this plugin's `entryPointRole`.",
       "type": "array",
       "items": {
         "$ref": "#/$defs/ManifestEntryRule"
@@ -74,7 +74,7 @@
       "default": []
     },
     "toolingDependencies": {
-      "description": "Dependencies that are tooling (used via CLI/config, not source imports).\nThese should not be flagged as unused devDependencies.",
+      "description": "Packages that the project uses through CLI commands or config files\ninstead of source imports. Fallow marks these packages as used only\nwhen the project shows evidence of use: a file that matches\n`configPatterns` or `alwaysUsed`, a top-level package.json key named\nafter the plugin, or a package.json script, CI workflow or git hook\nthat runs one of these packages or one of the exact `enablers`. Plugin\nactivation alone is not enough, because a declared package activates\nthe plugin.",
       "type": "array",
       "items": {
         "type": "string"
@@ -206,7 +206,7 @@
       ]
     },
     "ManifestEntryRule": {
-      "description": "A rule that seeds entry points DERIVED from framework manifest files.\n\nFor every file matching `manifests` (a recursive glob) that passes the\nmanifest-level `when` gate, each rule in `entries` is resolved relative to\nthe manifest's directory (with `${dotted.field}` interpolation) into an entry\npoint. Seeded entries use the owning plugin's `entryPointRole`.\n\n```jsonc\n{\n  \"manifests\": \"**/kibana.jsonc\",\n  \"when\": { \"type\": \"plugin\" },\n  \"entries\": [\n    { \"path\": \"public/index.{ts,tsx}\", \"when\": { \"plugin.browser\": true } },\n    { \"path\": \"server/index.{ts,tsx}\", \"when\": { \"plugin.server\": true } },\n    { \"path\": \"${plugin.extraPublicDirs}/index.{ts,tsx}\" }\n  ]\n}\n```",
+      "description": "A rule that seeds entry points derived from framework manifest files.\n\nFor every file matching `manifests` (a recursive glob) that passes the\nmanifest-level `when` gate, each rule in `entries` is resolved relative to\nthe manifest's directory (with `${dotted.field}` interpolation) into an entry\npoint. Seeded entries use the owning plugin's `entryPointRole`.\n\n```jsonc\n{\n  \"manifests\": \"**/kibana.jsonc\",\n  \"when\": { \"type\": \"plugin\" },\n  \"entries\": [\n    { \"path\": \"public/index.{ts,tsx}\", \"when\": { \"plugin.browser\": true } },\n    { \"path\": \"server/index.{ts,tsx}\", \"when\": { \"plugin.server\": true } },\n    { \"path\": \"${plugin.extraPublicDirs}/index.{ts,tsx}\" }\n  ]\n}\n```",
       "type": "object",
       "properties": {
         "manifests": {
@@ -323,38 +323,38 @@
       ]
     },
     "UsedClassMemberRule": {
-      "description": "A `usedClassMembers` entry from config or an external plugin.\n\nSupports either a plain member name or glob pattern (`\"agInit\"`,\n`\"enter*\"`) or a scoped rule that only applies when a class matches\nspecific `extends` / `implements` heritage clauses.",
+      "description": "Entry in `usedClassMembers` (in the config file or an external plugin).\n\nAccepts either a plain member name or glob pattern (such as `\"agInit\"` or\n`\"enter*\"`) that applies to every class, or a scoped object that applies\nonly to classes matching `extends` or `implements`.",
       "anyOf": [
         {
-          "description": "Globally suppress this class member name or glob pattern for all classes.",
+          "description": "Exempt this class member name or glob pattern across all classes.",
           "type": "string"
         },
         {
-          "description": "Suppress these class member names only for matching classes.",
+          "description": "Exempt the listed class member names only for classes matching\n`extends` or `implements`.",
           "$ref": "#/$defs/ScopedUsedClassMemberRule"
         }
       ]
     },
     "ScopedUsedClassMemberRule": {
-      "description": "A heritage-constrained `usedClassMembers` rule.",
+      "description": "Scoped `usedClassMembers` rule that applies only to classes matching\n`extends`, `implements`, or both. At least one of `extends` or `implements`\nmust be set.",
       "type": "object",
       "properties": {
         "extends": {
-          "description": "Only apply when the class extends this parent class name.",
+          "description": "Match only classes that extend this parent class name, directly or\nthrough a chain of project classes. Does not match the parent class\nitself.",
           "type": [
             "string",
             "null"
           ]
         },
         "implements": {
-          "description": "Only apply when the class implements this interface name.",
+          "description": "Match only classes that implement this interface name, directly or\nthrough a project ancestor class.",
           "type": [
             "string",
             "null"
           ]
         },
         "members": {
-          "description": "Member names or glob patterns that should be treated as framework-used.",
+          "description": "Member names or glob patterns to treat as used by a framework.",
           "type": "array",
           "items": {
             "type": "string"

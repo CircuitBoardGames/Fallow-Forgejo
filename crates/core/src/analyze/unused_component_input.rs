@@ -21,7 +21,13 @@
 //! - ANY `member_access` in this module with `member == foo` regardless of
 //!   object (credits `this.foo`, `changes.foo` / `changes['foo']` in
 //!   `ngOnChanges`, destructured reads); broad on purpose, to kill the
-//!   ngOnChanges-by-name false positive without a blanket abstain.
+//!   ngOnChanges-by-name false positive without a blanket abstain;
+//! - (in extraction) a `@HostBinding` decorator on the input member: Angular
+//!   reads the input to update the host element, so the harvest skips it;
+//! - any of the evidence above in a module that declares a subclass of the
+//!   component class, directly or through an intermediate class, in another
+//!   file. A base `@Directive()` often declares inputs that only its
+//!   subclasses read.
 //!
 //! Whole-component ABSTAIN (skip ALL inputs for the component) when the
 //! component class declares an `extends` heritage clause: a base class in
@@ -44,6 +50,11 @@ use crate::results::UnusedComponentInput;
 use super::predicates::component_name_for;
 use super::{LineOffsetsMap, byte_offset_to_line_col};
 
+/// Shared with the output detector, which reads the same subclass evidence.
+#[path = "angular_subclasses.rs"]
+pub(super) mod angular_subclasses;
+use angular_subclasses::AngularSubclassIndex;
+
 /// Find Angular component/directive inputs read nowhere in their own component.
 /// Returns empty unless the project declares `@angular/core`.
 #[must_use]
@@ -59,26 +70,26 @@ pub fn find_unused_component_inputs(
 
     let modules_by_id: FxHashMap<FileId, &ModuleInfo> =
         modules.iter().map(|m| (m.file_id, m)).collect();
+    let subclasses = AngularSubclassIndex::build(graph, modules);
+    let ctx = InputScanContext {
+        graph,
+        modules_by_id: &modules_by_id,
+        subclasses: &subclasses,
+        line_offsets_by_file,
+    };
 
     let mut findings = Vec::new();
-    for node in &graph.modules {
+    for node in graph.modules() {
         if !node.is_reachable() {
             continue;
         }
         let Some(module) = modules_by_id.get(&node.file_id) else {
             continue;
         };
-        collect_module_unused_component_inputs(
-            node,
-            module,
-            graph,
-            &modules_by_id,
-            line_offsets_by_file,
-            &mut findings,
-        );
+        collect_module_unused_component_inputs(&ctx, node, module, &mut findings);
     }
 
-    findings.sort_by(|a, b| {
+    fallow_types::sort_rows(&mut findings, |a, b| {
         a.path
             .cmp(&b.path)
             .then(a.line.cmp(&b.line))
@@ -87,30 +98,45 @@ pub fn find_unused_component_inputs(
     findings
 }
 
+struct InputScanContext<'a> {
+    graph: &'a ModuleGraph,
+    modules_by_id: &'a FxHashMap<FileId, &'a ModuleInfo>,
+    subclasses: &'a AngularSubclassIndex,
+    line_offsets_by_file: &'a LineOffsetsMap<'a>,
+}
+
 fn collect_module_unused_component_inputs(
+    ctx: &InputScanContext<'_>,
     node: &ModuleNode,
     module: &ModuleInfo,
-    graph: &ModuleGraph,
-    modules_by_id: &FxHashMap<FileId, &ModuleInfo>,
-    line_offsets_by_file: &LineOffsetsMap<'_>,
     findings: &mut Vec<UnusedComponentInput>,
 ) {
-    if module.angular_inputs.is_empty() || component_abstains_inputs(module) {
+    if module.angular_inputs().is_empty() || component_abstains_inputs(module) {
         return;
     }
 
     // Collect linked external `templateUrl` module(s) so template evidence in
     // the `.html` file credits the input too.
-    let external_templates = external_template_modules(graph, modules_by_id, node.file_id);
-    let used = input_usage_set(module, &external_templates);
+    let external_templates = external_template_modules(ctx.graph, ctx.modules_by_id, node.file_id);
+    let mut used = input_usage_set(module, &external_templates);
+    // A subclass in another file reads an inherited input through `this.foo`
+    // or its own template.
+    for descendant in ctx.subclasses.descendants(node.file_id) {
+        let Some(subclass) = ctx.modules_by_id.get(&descendant) else {
+            continue;
+        };
+        let subclass_templates =
+            external_template_modules(ctx.graph, ctx.modules_by_id, descendant);
+        used.extend(input_usage_set(subclass, &subclass_templates));
+    }
 
     let component_name = component_name_for(&node.path);
-    for input in &module.angular_inputs {
+    for input in module.angular_inputs() {
         if used.contains(input.name.as_str()) || is_js_reserved_word(&input.name) {
             continue;
         }
         let (line, col) =
-            byte_offset_to_line_col(line_offsets_by_file, node.file_id, input.span_start);
+            byte_offset_to_line_col(ctx.line_offsets_by_file, node.file_id, input.span_start);
         findings.push(UnusedComponentInput {
             path: node.path.clone(),
             component_name: component_name.clone(),
@@ -171,7 +197,7 @@ pub(super) fn insert_angular_template_members<'a>(
 /// module. Conservative: any exported class with a `super_class`, or any
 /// `class_heritage` entry with a `super_class`, abstains the whole component.
 fn component_has_extends(module: &ModuleInfo) -> bool {
-    module.exports.iter().any(|e| e.super_class.is_some())
+    module.exports.iter().any(|e| e.super_class().is_some())
         || module
             .class_heritage
             .iter()
@@ -197,7 +223,7 @@ fn external_template_modules<'a>(
     let Some(component) = modules_by_id.get(&from) else {
         return Vec::new();
     };
-    if !component.has_angular_component_template_url {
+    if !component.has_angular_component_template_url() {
         return Vec::new();
     }
     let mut out = Vec::new();
@@ -268,8 +294,9 @@ pub(super) fn is_js_reserved_word(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use fallow_types::discover::FileId;
+    use fallow_types::extract::ModuleFlags;
     use fallow_types::extract::{
-        AngularInputMember, AngularTemplateMemberAccessFact, AngularThisSpreadFact,
+        AngularFacts, AngularInputMember, AngularTemplateMemberAccessFact, AngularThisSpreadFact,
         ClassHeritageInfo, MemberAccess, SemanticFact,
     };
     use rustc_hash::FxHashSet;
@@ -277,11 +304,15 @@ mod tests {
     use super::*;
     use crate::analyze::test_support::empty_module;
 
-    fn input(name: &str, span: u32) -> AngularInputMember {
-        AngularInputMember {
-            name: name.to_string(),
-            span_start: span,
+    fn facts_with_input(name: &str, span: u32) -> Option<Box<AngularFacts>> {
+        AngularFacts {
+            angular_inputs: vec![AngularInputMember {
+                name: name.to_string(),
+                span_start: span,
+            }],
+            ..Default::default()
         }
+        .into_option()
     }
 
     fn tpl_fact(member: &str) -> SemanticFact {
@@ -304,7 +335,7 @@ mod tests {
     #[test]
     fn unread_input_is_not_in_usage_set() {
         let component = ModuleInfo {
-            angular_inputs: vec![input("label", 10)],
+            angular_facts: facts_with_input("label", 10),
             ..empty_module()
         };
         let used = input_usage_set(&component, &[]);
@@ -317,7 +348,7 @@ mod tests {
     #[test]
     fn template_credited_input_is_used() {
         let component = ModuleInfo {
-            angular_inputs: vec![input("label", 10)],
+            angular_facts: facts_with_input("label", 10),
             semantic_facts: vec![tpl_fact("label")].into(),
             ..empty_module()
         };
@@ -331,7 +362,7 @@ mod tests {
     #[test]
     fn typed_template_fact_credits_input() {
         let component = ModuleInfo {
-            angular_inputs: vec![input("label", 10)],
+            angular_facts: facts_with_input("label", 10),
             semantic_facts: vec![tpl_fact("label")].into(),
             ..empty_module()
         };
@@ -345,7 +376,7 @@ mod tests {
     #[test]
     fn script_credited_input_is_used() {
         let component = ModuleInfo {
-            angular_inputs: vec![input("count", 10)],
+            angular_facts: facts_with_input("count", 10),
             member_accesses: vec![this_access("count")].into(),
             ..empty_module()
         };
@@ -359,8 +390,8 @@ mod tests {
     #[test]
     fn external_template_credited_input_is_used() {
         let component = ModuleInfo {
-            angular_inputs: vec![input("title", 10)],
-            has_angular_component_template_url: true,
+            angular_facts: facts_with_input("title", 10),
+            module_flags: ModuleFlags::HAS_ANGULAR_COMPONENT_TEMPLATE_URL,
             ..empty_module()
         };
         let external = ModuleInfo {
@@ -378,7 +409,7 @@ mod tests {
     #[test]
     fn extends_abstain_holds() {
         let component = ModuleInfo {
-            angular_inputs: vec![input("label", 10)],
+            angular_facts: facts_with_input("label", 10),
             class_heritage: vec![ClassHeritageInfo {
                 export_name: "Foo".to_string(),
                 super_class: Some("Base".to_string()),
@@ -388,6 +419,9 @@ mod tests {
                 super_class_type_args: Vec::new(),
                 generic_instance_bindings: Vec::new(),
                 binding_super_class: None,
+                extends_root: None,
+                local_base_extends: Vec::new(),
+                local_base_implements: Vec::new(),
             }],
             ..empty_module()
         };
@@ -400,7 +434,7 @@ mod tests {
     #[test]
     fn no_extends_does_not_abstain() {
         let component = ModuleInfo {
-            angular_inputs: vec![input("label", 10)],
+            angular_facts: facts_with_input("label", 10),
             ..empty_module()
         };
         assert!(
@@ -412,7 +446,7 @@ mod tests {
     #[test]
     fn typed_this_spread_fact_abstains_component() {
         let component = ModuleInfo {
-            angular_inputs: vec![input("label", 10)],
+            angular_facts: facts_with_input("label", 10),
             semantic_facts: vec![this_spread_fact()].into(),
             ..empty_module()
         };

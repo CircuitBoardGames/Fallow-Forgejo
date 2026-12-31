@@ -55,24 +55,28 @@ pub fn review_id_marker(review_id: &ReviewId) -> String {
     )
 }
 
-/// Parse the sole canonical review-scope marker from a rendered body.
+/// Parse the review-scope marker from the last non-blank line of a rendered
+/// body, where fallow writes it. Other lines can quote project text, so they
+/// are not read. A last line that names the marker but has another shape is
+/// an error.
 pub fn parse_review_id_marker(body: &str) -> Result<Option<ReviewId>, String> {
-    let mut found = None;
-    for line in body.lines() {
-        if !line.contains("fallow-review-id") {
-            continue;
-        }
-        let value = line
-            .strip_prefix(REVIEW_ID_MARKER_PREFIX)
-            .and_then(|line| line.strip_suffix(REVIEW_ID_MARKER_SUFFIX))
-            .ok_or_else(|| "malformed fallow review-id marker".to_owned())?;
-        let review_id = ReviewId::parse(value.to_owned())
-            .map_err(|error| format!("invalid fallow review-id marker: {error}"))?;
-        if found.replace(review_id).is_some() {
-            return Err("duplicate fallow review-id marker".to_owned());
-        }
+    let Some(line) = body
+        .lines()
+        .map(str::trim_end)
+        .rfind(|line| !line.is_empty())
+    else {
+        return Ok(None);
+    };
+    if !line.contains("fallow-review-id") {
+        return Ok(None);
     }
-    Ok(found)
+    let value = line
+        .strip_prefix(REVIEW_ID_MARKER_PREFIX)
+        .and_then(|line| line.strip_suffix(REVIEW_ID_MARKER_SUFFIX))
+        .ok_or_else(|| "malformed fallow review-id marker".to_owned())?;
+    ReviewId::parse(value.to_owned())
+        .map(Some)
+        .map_err(|error| format!("invalid fallow review-id marker: {error}"))
 }
 
 /// Require a body marker to match the expected review scope exactly.
@@ -108,10 +112,8 @@ pub struct ReviewEnvelopeOutput {
     pub summary: ReviewEnvelopeSummary,
     /// Inline review comments, all from the same provider.
     pub comments: Vec<ReviewComment>,
-    /// Regex integrations use to find fallow fingerprint markers in existing
-    /// comment bodies. It matches the current `v3` marker and the older `v2`
-    /// marker. Match a captured value against `comments[].fingerprint` and
-    /// `comments[].legacy_fingerprint`.
+    /// Match the v4 marker in a review comment. Compare the captured value
+    /// with `comments[].fingerprint`.
     #[serde(default = "default_marker_regex")]
     pub marker_regex: String,
     /// Regex flags accompanying `marker_regex` (multiline).
@@ -225,23 +227,21 @@ fn validate_review_envelope_scope(
 /// Default for [`ReviewEnvelopeOutput::marker_regex`].
 #[must_use]
 pub fn default_marker_regex() -> String {
-    MARKER_REGEX_V3.to_owned()
+    MARKER_REGEX_V4.to_owned()
 }
 
 /// Default for [`ReviewEnvelopeOutput::marker_regex_flags`].
 #[must_use]
 pub fn default_marker_regex_flags() -> String {
-    MARKER_REGEX_FLAGS_V3.to_owned()
+    MARKER_REGEX_FLAGS_V4.to_owned()
 }
 
-/// Canonical marker-regex literal. It matches the current `v3` marker and the
-/// older `v2` marker, so an integration still finds comments that an older
-/// release wrote.
-pub const MARKER_REGEX_V3: &str =
-    r"^<!-- fallow-fingerprint:v[23]: ((?:[a-z]+:)?[0-9a-f]{16}) -->\s*$";
+/// Match the fingerprint trailer of a v4 review.
+pub const MARKER_REGEX_V4: &str =
+    r"^<!-- fallow-fingerprint:v4: ((?:[a-z]+:)?[0-9a-f]{16}) -->\s*$";
 
 /// Canonical marker-regex flags.
-pub const MARKER_REGEX_FLAGS_V3: &str = "m";
+pub const MARKER_REGEX_FLAGS_V4: &str = "m";
 
 /// Summary block on [`ReviewEnvelopeOutput`].
 #[derive(Debug, Clone, Serialize, Default)]
@@ -298,12 +298,6 @@ pub struct GitHubReviewComment {
     pub body: String,
     /// Stable finding fingerprint used for comment reconciliation.
     pub fingerprint: String,
-    /// The fingerprint that an older Fallow release wrote into the
-    /// `fallow-fingerprint:v2:` marker of this comment, when it is different
-    /// from `fingerprint`. For one release, an existing comment whose marker
-    /// holds this value is the same comment. Omitted when equal.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub legacy_fingerprint: Option<String>,
     /// True when the body was cut to fit the provider size limit; omitted
     /// when false.
     #[serde(default, skip_serializing_if = "is_false")]
@@ -329,12 +323,6 @@ pub struct GitLabReviewComment {
     pub position: GitLabReviewPosition,
     /// Stable finding fingerprint used for comment reconciliation.
     pub fingerprint: String,
-    /// The fingerprint that an older Fallow release wrote into the
-    /// `fallow-fingerprint:v2:` marker of this comment, when it is different
-    /// from `fingerprint`. For one release, an existing comment whose marker
-    /// holds this value is the same comment. Omitted when equal.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub legacy_fingerprint: Option<String>,
     /// True when the body was cut to fit the provider size limit; omitted
     /// when false.
     #[serde(default, skip_serializing_if = "is_false")]
@@ -512,6 +500,26 @@ pub enum ReviewReconcileSchema {
 mod tests {
     use super::*;
 
+    /// A finding message can quote project text with the marker name, for
+    /// example an import path. Only the last non-blank line holds the scope.
+    #[test]
+    fn review_id_marker_is_read_only_from_the_last_line() {
+        let unscoped = "**error** Import './fallow-review-id' could not be resolved\n\n\
+            <!-- fallow-fingerprint:v4: 1111111111111111 -->\n";
+        assert_eq!(parse_review_id_marker(unscoped), Ok(None));
+
+        let scoped = "Import './fallow-review-id: x' could not be resolved\n\
+            <!-- fallow-review-id: quoted -->\n\n\
+            <!-- fallow-fingerprint:v4: 1111111111111111 -->\n\
+            <!-- fallow-review-id: web -->\n\n";
+        assert_eq!(
+            parse_review_id_marker(scoped),
+            Ok(Some(ReviewId::parse("web").expect("valid review id")))
+        );
+
+        assert!(parse_review_id_marker("text\n<!-- fallow-review-id : web -->").is_err());
+    }
+
     fn legacy_review_envelope(body: &str) -> ReviewEnvelopeOutput {
         ReviewEnvelopeOutput {
             event: None,
@@ -545,6 +553,7 @@ mod tests {
         let mut expected =
             serde_json::to_value(&output).expect("legacy review envelope should serialize");
         crate::root_envelopes::apply_root_kind(&mut expected, "review-envelope");
+        let expected = crate::wire::into_report(expected);
         let actual = serialize_review_envelope_json_output(output, None)
             .expect("review envelope should serialize");
 

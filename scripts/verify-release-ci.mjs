@@ -42,7 +42,6 @@ export const REQUIRED_WORKFLOWS = Object.freeze([
   { name: "Cross-Architecture", file: "cross-arch.yml" },
   { name: "Fuzz Smoke", file: "fuzz-smoke.yml" },
   { name: "Benchmarks", file: "bench.yml" },
-  { name: "Type-aware Benchmarks", file: "bench-type-aware.yml" },
   { name: "Protocol parity", file: "protocol-parity.yml" },
   { name: "Scorecard", file: "scorecard.yml" },
   { name: "osv-scanner ignores", file: "osv-ignores.yml" },
@@ -57,8 +56,23 @@ const WORKFLOW_DIR = ".github/workflows/";
  */
 const IGNORED_EVENTS = new Set(["pull_request", "pull_request_target", "merge_group", "dynamic"]);
 
-/** The release workflows themselves. An earlier failed release attempt must not block a retry. */
-const IGNORED_FILES = new Set(["release.yml", "release-published.yml"]);
+/**
+ * The release workflows themselves. An earlier failed release attempt must not
+ * block a retry, and a run for `@fallow-cli/instrument` must not block a Fallow
+ * release.
+ */
+const IGNORED_FILES = new Set(["release.yml", "release-published.yml", "release-instrument.yml"]);
+
+/**
+ * Scheduled runs that do not count for the release commit. The nightly
+ * Benchmarks run adds walltime jobs on a macro runner from a shared monthly
+ * minute pool. It can stay queued, and a release must not wait on it. The push
+ * run of the release commit is the result that counts. That run also carries
+ * the walltime jobs, so the gate waits on them. They usually end before the
+ * slowest simulation shard of that run. When they wait on a macro runner, a
+ * plain dispatch of bench.yml replaces that run without walltime jobs.
+ */
+const IGNORED_SCHEDULED_FILES = new Set(["bench.yml"]);
 
 const PASSING_CONCLUSIONS = new Set(["success", "skipped", "neutral"]);
 
@@ -90,6 +104,7 @@ export const latestRunPerWorkflow = (runs) => {
     if (IGNORED_EVENTS.has(run.event)) continue;
     const file = workflowFile(run);
     if (IGNORED_FILES.has(file)) continue;
+    if (run.event === "schedule" && IGNORED_SCHEDULED_FILES.has(file)) continue;
     const current = latest.get(file);
     if (current === undefined || run.id > current.id) latest.set(file, run);
   }

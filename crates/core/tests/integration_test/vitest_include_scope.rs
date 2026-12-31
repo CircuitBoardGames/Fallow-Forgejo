@@ -8,7 +8,7 @@ use super::common::{create_config, fixture_path};
 
 fn unused_files(fixture: &str) -> Vec<String> {
     let config = create_config(fixture_path(fixture));
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    let results = crate::run(&config).expect("analysis should succeed");
     let mut files: Vec<String> = results
         .unused_files
         .iter()
@@ -60,8 +60,9 @@ fn vitest_root_and_dir_set_the_base_of_includes_and_setup_files() {
     assert_eq!(
         unused_files("vitest-root-and-dir"),
         vec!["app/other/outside.check.ts", "app/src/other.ts"],
-        "`test.include` is relative to `test.dir` below `test.root`, and \
-         `setupFiles` is relative to `test.root`"
+        "`test.include` is relative to `test.dir`, which is relative to the \
+         directory that Vitest runs in, and `setupFiles` is relative to \
+         `test.root`"
     );
 }
 
@@ -73,5 +74,25 @@ fn vitest_project_files_with_other_names_add_their_includes_and_setup_files() {
         "a project file is the root of its project, a project without an \
          include runs the default include, and `.mts` and `.cts` test files \
          are entries"
+    );
+}
+
+#[test]
+fn root_vitest_include_keeps_the_default_test_patterns_of_a_workspace() {
+    assert_eq!(
+        unused_files("vitest-root-include-workspaces"),
+        vec!["packages/a/src/orphan.ts"],
+        "the include of the root config applies to the root; a workspace \
+         without its own config keeps the default test patterns"
+    );
+}
+
+#[test]
+fn vitest_config_that_reexports_its_default_gives_the_includes_of_that_module() {
+    assert_eq!(
+        unused_files("vitest-reexported-config"),
+        vec!["packages/b/src/orphan.ts"],
+        "`export {{ default }} from` a workspace package or a sibling file \
+         gives the includes of that module, below the workspace of the config"
     );
 }

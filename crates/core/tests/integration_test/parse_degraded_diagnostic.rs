@@ -14,8 +14,8 @@ use fallow_types::output_dead_code::ReachabilityCaveat;
 
 use super::common::create_config_with_cache;
 
-fn degraded_diagnostics(root: &Path) -> Vec<WorkspaceDiagnostic> {
-    fallow_config::workspace_diagnostics_for(root)
+fn degraded_diagnostics(config: &fallow_config::ResolvedConfig) -> Vec<WorkspaceDiagnostic> {
+    fallow_config::workspace_diagnostics_for(config)
         .into_iter()
         .filter(|diagnostic| {
             matches!(
@@ -53,9 +53,9 @@ fn a_file_that_fails_to_parse_is_reported_as_degraded() {
     write_broken_project(&root);
     let config = create_config_with_cache(root, temp.path().join("cache"));
 
-    let results = fallow_core::analyze(&config).expect("analysis succeeds on a broken source");
+    let results = crate::run(&config).expect("analysis succeeds on a broken source");
 
-    let degraded = degraded_diagnostics(&config.root);
+    let degraded = degraded_diagnostics(&config);
     assert_eq!(
         degraded.len(),
         1,
@@ -89,10 +89,10 @@ fn a_degraded_parse_is_still_reported_from_a_warm_cache() {
     write_broken_project(&root);
     let config = create_config_with_cache(root, temp.path().join("cache"));
 
-    let _ = fallow_core::analyze(&config).expect("cold analysis succeeds");
-    let _ = fallow_core::analyze(&config).expect("warm analysis succeeds");
+    let _ = crate::run(&config).expect("cold analysis succeeds");
+    let _ = crate::run(&config).expect("warm analysis succeeds");
 
-    let degraded = degraded_diagnostics(&config.root);
+    let degraded = degraded_diagnostics(&config);
     assert_eq!(
         degraded.len(),
         1,
@@ -112,10 +112,10 @@ fn a_project_that_parses_cleanly_reports_no_degradation() {
     .expect("write valid entry module");
     let config = create_config_with_cache(root, temp.path().join("cache"));
 
-    let results = fallow_core::analyze(&config).expect("analysis succeeds");
+    let results = crate::run(&config).expect("analysis succeeds");
 
     assert!(
-        degraded_diagnostics(&config.root).is_empty(),
+        degraded_diagnostics(&config).is_empty(),
         "a clean parse must not be reported as degraded"
     );
     assert!(
@@ -141,7 +141,7 @@ fn a_finding_a_degraded_parse_can_distort_carries_the_caveat() {
     write_broken_project(&root);
     let config = create_config_with_cache(root, temp.path().join("cache"));
 
-    let results = fallow_core::analyze(&config).expect("analysis succeeds on a broken source");
+    let results = crate::run(&config).expect("analysis succeeds on a broken source");
 
     let helper = results
         .unused_files
@@ -186,7 +186,7 @@ fn a_dependency_only_the_broken_file_imports_carries_the_caveat() {
     .expect("write broken entry module");
     let config = create_config_with_cache(root, temp.path().join("cache"));
 
-    let results = fallow_core::analyze(&config).expect("analysis succeeds on a broken source");
+    let results = crate::run(&config).expect("analysis succeeds on a broken source");
 
     let lodash = results
         .unused_dependencies
@@ -242,9 +242,9 @@ fn ignore_findings_hides_the_degradation_of_a_covered_file() {
         fallow_config::FindingIgnoreMatcher::try_compile(&["test/fixtures/**".to_owned()])
             .expect("valid ignoreFindings pattern");
 
-    let results = fallow_core::analyze(&config).expect("analysis succeeds on a broken source");
+    let results = crate::run(&config).expect("analysis succeeds on a broken source");
 
-    let degraded = degraded_diagnostics(&config.root);
+    let degraded = degraded_diagnostics(&config);
     assert_eq!(
         degraded.len(),
         1,
@@ -266,5 +266,52 @@ fn ignore_findings_hides_the_degradation_of_a_covered_file() {
     assert!(
         config.ignore_findings.unmatched_patterns().is_empty(),
         "a pattern that covers a broken fixture is a used pattern"
+    );
+}
+
+#[test]
+fn an_astro_page_with_top_level_frontmatter_return_reports_no_degradation() {
+    let temp = tempfile::tempdir().expect("create temp dir");
+    let root = temp.path().join("project");
+    std::fs::create_dir_all(root.join("src/pages")).expect("create pages dir");
+    std::fs::create_dir_all(root.join("src/components")).expect("create components dir");
+    std::fs::write(
+        root.join("package.json"),
+        r#"{ "name": "astro-top-level-return", "private": true, "type": "module", "dependencies": { "astro": "5.0.0" } }"#,
+    )
+    .expect("write manifest");
+    std::fs::write(root.join("astro.config.mjs"), "export default {};\n")
+        .expect("write astro config");
+    std::fs::write(
+        root.join("src/components/Banner.astro"),
+        "---\nexport interface Props { title: string }\nconst { title } = Astro.props;\n---\n<p>{title}</p>\n",
+    )
+    .expect("write component");
+    std::fs::write(
+        root.join("src/pages/rewrite-to-privacy.astro"),
+        "---\nreturn Astro.rewrite('/privacy');\n---\n",
+    )
+    .expect("write rewrite page");
+    std::fs::write(
+        root.join("src/pages/guarded.astro"),
+        "---\nimport Banner from '../components/Banner.astro';\nif (!Astro.locals.user) {\n  return Astro.redirect('/');\n}\n---\n<Banner title=\"hi\" />\n",
+    )
+    .expect("write redirect page");
+    let config = create_config_with_cache(root, temp.path().join("cache"));
+
+    let results = crate::run(&config).expect("astro analysis succeeds");
+
+    let degraded = degraded_diagnostics(&config);
+    assert!(
+        degraded.is_empty(),
+        "top-level return in Astro frontmatter must not report source-parse-degraded: {degraded:?}"
+    );
+    assert!(
+        !results
+            .unused_files
+            .iter()
+            .any(|issue| issue.file.path.ends_with("Banner.astro")),
+        "Banner.astro imported alongside top-level frontmatter return must stay reachable: {:?}",
+        results.unused_files
     );
 }

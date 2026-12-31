@@ -53,6 +53,21 @@ pub enum SemanticCompleteness {
     Unavailable,
 }
 
+impl SemanticCompleteness {
+    /// Whether `self` answered fewer queries safely than `other`.
+    #[must_use]
+    pub const fn is_less_complete_than(self, other: Self) -> bool {
+        const fn rank(completeness: SemanticCompleteness) -> u8 {
+            match completeness {
+                SemanticCompleteness::Complete => 0,
+                SemanticCompleteness::Partial => 1,
+                SemanticCompleteness::Unavailable => 2,
+            }
+        }
+        rank(self) > rank(other)
+    }
+}
+
 /// Analysis mode stored with baselines, snapshots, audit sides, and impact data.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -90,6 +105,25 @@ pub struct SemanticAnalysisIdentity {
 /// as deferred until a later run has an actual semantic candidate.
 pub const DEFERRED_PROJECT_CONFIG_HASH: &str = "deferred:no-semantic-queries";
 
+/// Advice for an incompatible identity, as a leading-space sentence, or an
+/// empty string.
+///
+/// Without explicit projects, the backend selects the TypeScript projects that
+/// own a candidate, and each selected project can change the verdict of other
+/// candidates. A finding in a new project thus changes `project_config_hash`,
+/// and the stored result does not compare with the run (#6348).
+#[must_use]
+pub fn incompatible_identity_advice(fields: &[&str]) -> &'static str {
+    if fields.contains(&"project_config_hash") {
+        " A TypeScript config changed, or the set of TypeScript projects changed. \
+         Without `typeAware.projects`, fallow selects the projects that own a finding, \
+         so a finding in another project changes the set. \
+         Set `typeAware.projects` or `--type-aware-project` to use one fixed set of projects."
+    } else {
+        ""
+    }
+}
+
 impl Default for SemanticAnalysisIdentity {
     fn default() -> Self {
         Self {
@@ -114,8 +148,27 @@ impl SemanticAnalysisIdentity {
     /// Name the compatibility fields that differ between two stored results.
     /// Tool, package, protocol, and exact backend versions are provenance and
     /// therefore intentionally excluded.
+    ///
+    /// Counts, trends and impact history compare whole results, so a change of
+    /// `completeness` makes them incompatible.
     #[must_use]
     pub fn incompatible_fields(&self, other: &Self) -> Vec<&'static str> {
+        let mut fields = self.incompatible_option_fields(other);
+        if self.completeness != other.completeness {
+            fields.push("completeness");
+        }
+        fields
+    }
+
+    /// Name the fields that differ in the analysis options: every field of
+    /// [`Self::incompatible_fields`] except `completeness`.
+    ///
+    /// Completeness is a result of one run, and a code change can move it.
+    /// A comparison that matches findings one by one, such as a dead-code
+    /// baseline, uses this function so that a new finding is reported and
+    /// does not reject the file (#6344).
+    #[must_use]
+    pub fn incompatible_option_fields(&self, other: &Self) -> Vec<&'static str> {
         let mut fields = Vec::new();
         if self.mode != other.mode {
             fields.push("mode");
@@ -133,9 +186,6 @@ impl SemanticAnalysisIdentity {
         }
         if self.backend_family != other.backend_family {
             fields.push("backend_family");
-        }
-        if self.completeness != other.completeness {
-            fields.push("completeness");
         }
         fields
     }
@@ -208,6 +258,9 @@ pub enum SemanticGapReason {
     UnknownSymbol,
     /// A requested package-public entry point could not be resolved.
     UnknownEntryPoint,
+    /// No package-public API entry point resolved to a project source file,
+    /// so the public-signature scope was empty.
+    NoApiEntryPoint,
     /// Evidence was truncated at the configured limit.
     EvidenceLimit,
     /// Dynamic runtime behavior is outside checker-visible semantics.
@@ -234,6 +287,9 @@ pub enum SemanticGapReason {
     /// An external framework declaration could not be attributed to an exact
     /// package.
     FrameworkContractProvenance,
+    /// A module request that does not resolve can hide a use or a type, and
+    /// `typeAware.unresolvedTypes` is `incomplete`.
+    UnresolvedTypes,
     /// A configured request or response capacity was reached.
     Capacity,
     /// The requested syntax or declaration kind is unsupported.
@@ -247,6 +303,36 @@ pub struct SemanticOmission {
     /// Stable omission reason.
     pub reason_code: SemanticGapReason,
     /// Number of omitted items or relations.
+    pub count: usize,
+}
+
+/// Kind of a use or a type that the checker cannot see, because a module
+/// request of a selected project does not resolve.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "kebab-case")]
+pub enum SemanticInputGapKind {
+    /// An unresolved module request can name the module of the declaration.
+    UnresolvedModuleRequest,
+    /// A project with an unresolved request reads a member with the same name
+    /// from a value without a known type.
+    UntypedMemberRead,
+    /// A base class or an interface of the owning class has no known type.
+    UntypedHeritage,
+    /// The signature of a public export has a part without a known type, or
+    /// the export comes from a module request that does not resolve.
+    UntypedPublicSignature,
+}
+
+/// Counted input that the checker did not have for one query.
+///
+/// A gap does not change the status of the query.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct SemanticInputGap {
+    /// Kind of the missing input.
+    pub kind: SemanticInputGapKind,
+    /// Number of distinct requests, reads, classes or exports of this kind.
     pub count: usize,
 }
 
@@ -280,6 +366,10 @@ pub enum SemanticContractRelation {
     Override,
     /// An optional inherited or interface member that still blocks auto-fix.
     OptionalContract,
+    /// An optional member of an interface or base class that a dependency or
+    /// the platform declares. Code of the dependency can call it as a hook,
+    /// so the contract keeps the declaration.
+    DependencyHook,
 }
 
 /// Exact declaration evidence for an inherited or implemented class-member relation.
@@ -337,6 +427,49 @@ pub struct SemanticFrameworkContractEvidence {
     pub declaration: SemanticSymbol,
 }
 
+/// Stable reason why a semantically confirmed finding is withheld from
+/// automatic source edits while remaining semantically complete.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "kebab-case")]
+pub enum SemanticEditBlocker {
+    /// Source comments are attached to the declaration and must be reviewed
+    /// before editing or removing it.
+    AttachedComment,
+    /// Dynamic imports, namespace escapes, or `require()` calls in files
+    /// outside the active analysis scope may still consume the symbol at
+    /// runtime.
+    OutOfScopeDynamicBehavior,
+    /// Computed, string-dispatched, or unresolved shorthand member access in
+    /// files outside the active analysis scope may still read the member.
+    OutOfScopeDynamicMemberAccess,
+    /// Virtual or structural dispatch in files outside the active analysis
+    /// scope may still call the member.
+    OutOfScopeVirtualDispatch,
+    /// A module request of a selected project does not resolve, so the type
+    /// checker cannot see a use of the declaration behind that request.
+    UnresolvedTypes,
+    /// A selected project loads the declaration files of the package that
+    /// holds the declaration, so a use there names the build output and not
+    /// this source declaration.
+    BuildOutputTypes,
+}
+
+impl SemanticEditBlocker {
+    /// Canonical kebab-case wire name of this edit blocker.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::AttachedComment => "attached-comment",
+            Self::OutOfScopeDynamicBehavior => "out-of-scope-dynamic-behavior",
+            Self::OutOfScopeDynamicMemberAccess => "out-of-scope-dynamic-member-access",
+            Self::OutOfScopeVirtualDispatch => "out-of-scope-virtual-dispatch",
+            Self::UnresolvedTypes => "unresolved-types",
+            Self::BuildOutputTypes => "build-output-types",
+        }
+    }
+}
+
 /// Exact source span and content hash used to guard semantic source edits.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -377,6 +510,10 @@ pub struct SemanticCandidateDecision {
     /// Exact declaration guard required before a source edit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub edit_guard: Option<SemanticEditGuard>,
+    /// Reasons why automatic source edits are withheld for this candidate even
+    /// when semantic evidence is complete.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub edit_blockers: Vec<SemanticEditBlocker>,
     /// Primary reason when the candidate remains unresolved or abstained.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason_code: Option<SemanticGapReason>,
@@ -416,6 +553,9 @@ pub struct SemanticQuerySummary {
     /// Counted omissions.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub omissions: Vec<SemanticOmission>,
+    /// Input that the checker did not have, and that can change this result.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub input_gaps: Vec<SemanticInputGap>,
     /// Plain next actions.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub actions: Vec<String>,
@@ -685,6 +825,9 @@ pub struct TypeCouplingSummary {
     pub project_size: usize,
     /// Distinct project files included in the denominator.
     pub files_analyzed: usize,
+    /// Package-public API entry points that resolved to a project source
+    /// file. Zero means the public-signature scope was empty.
+    pub api_entry_point_count: usize,
     /// Files participating in at least one project-local type edge.
     pub distinct_coupled_files: usize,
     /// Project-local public-signature edge count before evidence bounding.
@@ -765,6 +908,25 @@ mod tests {
             ]
         );
 
+        let mut unavailable = type_aware.clone();
+        unavailable.completeness = SemanticCompleteness::Unavailable;
+        assert_eq!(
+            unavailable.incompatible_fields(&type_aware),
+            vec!["completeness"]
+        );
+        assert!(
+            unavailable
+                .incompatible_option_fields(&type_aware)
+                .is_empty(),
+            "completeness is a run result, not an analysis option (#6344)"
+        );
+        assert!(
+            SemanticCompleteness::Unavailable.is_less_complete_than(SemanticCompleteness::Partial)
+        );
+        assert!(
+            !SemanticCompleteness::Complete.is_less_complete_than(SemanticCompleteness::Partial)
+        );
+
         let mut deferred = type_aware.clone();
         deferred.project_config_hash = DEFERRED_PROJECT_CONFIG_HASH.to_string();
         assert!(
@@ -773,5 +935,14 @@ mod tests {
                 .iter()
                 .all(|field| *field != "project_config_hash")
         );
+    }
+
+    #[test]
+    fn project_set_advice_names_the_fixed_project_setting() {
+        assert!(
+            incompatible_identity_advice(&["capabilities", "project_config_hash"])
+                .contains("`typeAware.projects`")
+        );
+        assert_eq!(incompatible_identity_advice(&["completeness"]), "");
     }
 }

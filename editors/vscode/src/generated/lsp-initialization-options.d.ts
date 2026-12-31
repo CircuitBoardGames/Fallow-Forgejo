@@ -9,7 +9,7 @@
  */
 /* eslint-disable */
 
-export type LspDuplicationMode = "strict" | "mild" | "weak" | "semantic";
+export type LspDuplicationMode = "exact" | "structural" | "loose";
 
 export interface LspDuplicationOptions {
   readonly mode: LspDuplicationMode | undefined;
@@ -35,15 +35,17 @@ export interface LspTypeAwareInitializationOptions {
 }
 
 export interface LspInitializationOptions {
-  readonly issueTypes: Record<string, boolean>;
+  readonly rules: Record<string, boolean>;
   readonly mutedCategories?: readonly string[];
   readonly changedSince: string;
   readonly packageBaselines?: boolean;
   readonly configPath: string;
   readonly allowRemoteExtends: boolean;
+  readonly codeConfig?: "allow" | "deny";
   readonly production: boolean | undefined;
   readonly duplication: LspDuplicationOptions;
   readonly health?: LspHealthInitializationOptions;
   readonly typeAware?: LspTypeAwareInitializationOptions;
   readonly prewarm?: boolean;
+  readonly requireConfigFile?: boolean;
 }

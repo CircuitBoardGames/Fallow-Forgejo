@@ -43,9 +43,10 @@ pub struct ParseCacheStatus {
 pub fn inspect_parse_cache(config: &ResolvedConfig) -> ParseCacheStatus {
     let size_bytes = cache_file_size(&config.cache_dir);
     let rejection = fallow_extract::cache::CacheStore::load(
-        &config.cache_dir,
+        config.cache_target(),
         &config.root,
-        fallow_config::cache_config_hash(&config.external_plugins, &config.flags),
+        fallow_config::cache_config_hash(&config.external_plugins, &config.flags)
+            ^ config.markdown_sources.cache_key(&config.root),
         crate::project_config::resolve_cache_max_size_bytes(config),
     )
     .err();
@@ -59,7 +60,8 @@ pub fn inspect_parse_cache(config: &ResolvedConfig) -> ParseCacheStatus {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GraphCacheStatus {
     /// Why the persisted graph could not be loaded, or `None` when it decodes
-    /// into the current shape and belongs to this project root.
+    /// into the current shape, belongs to this project root, and matches the
+    /// current extraction cache version.
     ///
     /// Whether a run would REUSE the graph also
     /// depends on the resolver options, entry points, and per-file
@@ -78,8 +80,14 @@ pub struct GraphCacheStatus {
 #[must_use]
 pub fn inspect_graph_cache(config: &ResolvedConfig) -> GraphCacheStatus {
     let size_bytes = cache_entry_size(&config.cache_dir, fallow_graph::cache::GRAPH_CACHE_FILE);
-    let rejection = match fallow_graph::cache::GraphCacheStore::load(&config.cache_dir) {
-        Ok(store) => (store.manifest.root != config.root).then_some(CacheRejection::RootMismatch),
+    let rejection = match fallow_graph::cache::GraphCacheStore::load(config.cache_target()) {
+        Ok(store) if store.manifest.root != config.root => Some(CacheRejection::RootMismatch),
+        Ok(store)
+            if store.manifest.mode.extraction_version() != fallow_extract::cache::CACHE_VERSION =>
+        {
+            Some(CacheRejection::VersionMismatch)
+        }
+        Ok(_) => None,
         Err(rejection) => Some(rejection),
     };
     GraphCacheStatus {
@@ -135,7 +143,7 @@ mod tests {
         let mut store = fallow_extract::cache::CacheStore::new(&analysis.root);
         store
             .save(
-                &analysis.cache_dir,
+                fallow_io::path_guard::CacheTarget::inside(&analysis.cache_dir),
                 analysis.cache_config_hash,
                 fallow_extract::cache::DEFAULT_CACHE_MAX_SIZE,
             )
@@ -253,6 +261,32 @@ mod tests {
         assert_eq!(
             inspect_graph_cache(&relocated_config).rejection,
             Some(CacheRejection::RootMismatch)
+        );
+    }
+
+    #[test]
+    fn a_loadable_graph_from_another_extraction_version_reports_version_mismatch() {
+        let original = tempfile::tempdir().expect("original root");
+        let root = original.path().canonicalize().expect("canonical root");
+        std::fs::create_dir(root.join("src")).expect("source directory");
+        std::fs::write(root.join("src/index.ts"), "export const entry = 1;\n").expect("source");
+        crate::session::AnalysisSession::load_default(&root)
+            .analyze_dead_code_with_artifacts(false, true)
+            .expect("prime graph cache");
+        let config = config_for(&root, true);
+        let mut store = fallow_graph::cache::GraphCacheStore::load(config.cache_target())
+            .expect("load primed graph cache");
+        store.manifest.mode = fallow_graph::cache::GraphCacheMode::new(
+            fallow_extract::cache::CACHE_VERSION.wrapping_add(1),
+            0,
+            0,
+            0,
+        );
+        assert!(store.save(config.cache_target()));
+
+        assert_eq!(
+            inspect_graph_cache(&config).rejection,
+            Some(CacheRejection::VersionMismatch)
         );
     }
 

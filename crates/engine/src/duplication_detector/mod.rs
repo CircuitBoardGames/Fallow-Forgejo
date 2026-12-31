@@ -1,24 +1,48 @@
 //! Code duplication / clone detection module.
 //!
 //! This module implements suffix array + LCP based clone detection
-//! for TypeScript/JavaScript source files. It supports multiple detection
-//! modes from strict (exact matches only) to semantic (structure-aware
-//! matching that ignores identifier names and literal values).
+//! for TypeScript and JavaScript. Exact mode compares names and literals.
+//! Structural mode permits local renames. Loose mode also normalizes API
+//! names and literal values.
 
 mod cache;
+#[cfg(test)]
+mod clone_edge_tests;
 pub mod deepdive;
+mod delta;
 pub mod detect;
+mod drift;
+mod exact_copies;
 pub mod families;
+mod focused_stream;
+#[cfg(test)]
+mod handle_tests;
+mod location;
 mod near;
 /// Token normalization and rolling-hash computation for detection modes that
 /// ignore identifier names and literal values.
 pub mod normalize;
+mod range_mask;
+#[cfg(test)]
+mod range_tests;
+mod shared_parse;
 mod shingle_filter;
+mod source_problems;
+#[cfg(test)]
+mod stale_marker_tests;
+mod stale_markers;
+mod symlinks;
+mod test_profile;
+mod token_details;
+mod token_roles;
+pub mod token_stream;
 pub mod token_types;
 mod token_visitor;
 /// AST-based tokenization of source files into normalized token streams.
 pub mod tokenize;
 pub mod types;
+#[cfg(test)]
+mod unicode_span_oracle;
 
 use rustc_hash::FxHashMap;
 use std::path::{Path, PathBuf};
@@ -28,28 +52,33 @@ use globset::{GlobSet, GlobSetBuilder};
 use rayon::prelude::*;
 use rustc_hash::FxHashSet;
 
-use cache::{TokenCache, TokenCacheEntry, TokenCacheMode};
+use cache::{TokenCache, TokenCacheEntry, TokenCacheFile, TokenCacheMode};
 pub use deepdive::{
     CloneFingerprintKey, CloneFingerprintSet, FINGERPRINT_PREFIX, clone_fingerprint,
-    dominant_identifier, group_refactoring_suggestion, is_unparsed_collision_key,
+    clone_fingerprints, clone_identity, dominant_identifier, group_refactoring_suggestion,
+    is_unparsed_collision_key,
 };
-use detect::CloneDetector;
-use normalize::normalize_and_hash_resolved;
-use tokenize::{tokenize_file, tokenize_file_cross_language};
+pub use delta::{AuditDupeDeltaSlot, AuditDupeDeltaState};
+use detect::{CloneDetector, ConsistencyScope};
+use exact_copies::{DetectedClones, apply_markers, detect_clones};
+use normalize::{IdentifierBlinding, NormalizationPlan, normalize_and_hash_plan};
+pub use shared_parse::SharedParseTokens;
+use symlinks::{SymlinkMemo, mark_symlinked_instances};
+use tokenize::TypeStripping;
 #[cfg(test)]
 pub use types::DetectionMode;
-pub use types::{DefaultIgnoreSkipCount, DefaultIgnoreSkips, DuplicatesConfig, DuplicationReport};
+pub use types::{DefaultIgnoreSkipCount, DefaultIgnoreSkips, DuplicationConfig, DuplicationReport};
 
 use crate::discover::DiscoveredFile;
 use crate::results::DuplicationAnalysis;
-use crate::suppress::{self, IssueKind, Suppression};
+use crate::suppress::{self, Rule, Suppression};
 
-/// Built-in duplicates ignores for generated framework, tool, and test output.
+/// Built-in duplication ignores for generated framework and tool output.
 ///
-/// These are engine policy defaults, not config-file defaults: `duplicates.ignore`
+/// These are engine policy defaults, not config-file defaults: `duplication.ignore`
 /// stays empty in round-tripped configs, while the analyzer merges these patterns
-/// unless `duplicates.ignoreDefaults` is set to `false`.
-pub const DUPES_DEFAULT_IGNORES: &[&str] = &[
+/// unless `duplication.ignoreDefaults` is set to `false`.
+pub const DUPLICATION_DEFAULT_IGNORES: &[&str] = &[
     "**/.next/**",
     "**/.nuxt/**",
     "**/.svelte-kit/**",
@@ -59,11 +88,24 @@ pub const DUPES_DEFAULT_IGNORES: &[&str] = &[
     "**/.cache/**",
     "**/out/**",
     "**/storybook-static/**",
-    "**/*.test.*",
-    "**/*.spec.*",
-    "**/__tests__/**",
-    "**/__mocks__/**",
 ];
+
+/// Content digest of a BOM-stripped source file whose text was omitted during
+/// compact tokenization and must be verified on deferred reload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct SourceDigest {
+    pub(super) len: usize,
+    pub(super) hash: u64,
+}
+
+impl SourceDigest {
+    pub(super) fn of(source: &str) -> Self {
+        Self {
+            len: source.len(),
+            hash: xxhash_rust::xxh3::xxh3_64(source.as_bytes()),
+        }
+    }
+}
 
 #[derive(Clone)]
 pub(super) struct TokenizedFile {
@@ -71,8 +113,50 @@ pub(super) struct TokenizedFile {
     hashed_tokens: Vec<normalize::HashedToken>,
     file_tokens: tokenize::FileTokens,
     metadata: Option<std::fs::Metadata>,
-    cache_hit: bool,
     suppressions: Vec<Suppression>,
+    range_problems: Vec<fallow_types::suppress::RangeMarkerProblem>,
+    /// A `fallow-ignore-file` marker hides the file from clone detection.
+    /// The file stays in the token data for the stale-marker check.
+    file_suppressed: bool,
+    detail: TokenDetail,
+    source_digest: Option<SourceDigest>,
+    parse_problem: Option<source_problems::ParseProblem>,
+}
+
+#[derive(Clone)]
+enum TokenDetail {
+    Full,
+    /// Only the hashes, until the shingle filter runs. The digest is that of
+    /// the source that gave the hashes.
+    Deferred(SourceDigest),
+    /// The worker kept the source and only the token data for exact detection.
+    Exact(token_stream::ExactTokens),
+}
+
+/// The result of tokenizing one file for clone detection.
+enum TokenizeOutcome {
+    Tokenized(Box<TokenizedFile>),
+    /// A file too small to hold a clone, with its `code-duplication`
+    /// markers. Each of those markers is stale.
+    TooSmall(SmallFileMarkers),
+}
+
+#[derive(Clone)]
+struct SmallFileMarkers {
+    path: PathBuf,
+    suppressions: Vec<Suppression>,
+    range_problems: Vec<fallow_types::suppress::RangeMarkerProblem>,
+}
+
+/// The tokenized corpus of one run.
+#[derive(Clone)]
+struct TokenizedCorpus {
+    files: Vec<TokenizedFile>,
+    small_files: Vec<SmallFileMarkers>,
+    totals: crate::duplication::CorpusTotals,
+    test_totals: Option<crate::duplication::CorpusTotals>,
+    /// The tokens for [`exact_copies`], when the mode needs them.
+    exact: Option<Box<Self>>,
 }
 
 struct IgnoreSet {
@@ -99,24 +183,34 @@ impl IgnoreSet {
 
 struct DuplicationTokenizeContext<'a> {
     root: &'a Path,
-    config: &'a DuplicatesConfig,
+    config: &'a DuplicationConfig,
     extra_ignores: Option<&'a IgnoreSet>,
     default_skip_counts: &'a [AtomicUsize],
-    token_cache: Option<&'a TokenCache>,
     token_cache_mode: TokenCacheMode,
-    normalization: fallow_config::ResolvedNormalization,
-    strip_types: bool,
+    normalization: NormalizationPlan,
+    type_stripping: TypeStripping,
     skip_imports: bool,
+    shared_parse: Option<&'a SharedParseTokens>,
+    /// The store for the tokens of the exact comparison.
+    exact_store: Option<&'a SharedParseTokens>,
+    symlinks: &'a SymlinkMemo<'a>,
+    problems: &'a source_problems::ProblemCollector,
 }
 
 #[derive(Clone, Copy)]
 struct TokenizeCorpusInput<'a> {
     root: &'a Path,
     files: &'a [DiscoveredFile],
-    config: &'a DuplicatesConfig,
+    config: &'a DuplicationConfig,
     extra_ignores: Option<&'a IgnoreSet>,
     default_skip_counts: &'a [AtomicUsize],
     cache_root: Option<&'a Path>,
+    cache_file: TokenCacheFile,
+    shared_parse: Option<&'a SharedParseTokens>,
+    focus_files: Option<&'a FxHashSet<PathBuf>>,
+    retain_full_corpus: bool,
+    symlinks: &'a SymlinkMemo<'a>,
+    problems: &'a source_problems::ProblemCollector,
 }
 
 /// Run duplication detection on the given files.
@@ -127,208 +221,404 @@ struct TokenizeCorpusInput<'a> {
 /// 3. Runs suffix array + LCP clone detection
 /// 4. Groups clone instances into families with refactoring suggestions
 /// 5. Applies inline suppression filters
-pub fn find_duplicates(
+pub fn find_duplication(
     root: &Path,
     files: &[DiscoveredFile],
-    config: &DuplicatesConfig,
+    config: &DuplicationConfig,
 ) -> DuplicationReport {
-    detect_duplicates(root, files, config, None, None).report
+    detect_duplication(root, files, config, None, None).report
 }
 
 /// Tokenize the corpus for duplication detection: resolves normalization and
 /// cache config, tokenizes files (writing the token cache when enabled), and
 /// returns the per-file token data alongside the corpus totals.
-fn tokenize_corpus_for_duplicates(
-    input: TokenizeCorpusInput<'_>,
-) -> (Vec<TokenizedFile>, detect::CorpusTotals) {
-    let (files, config) = (input.files, input.config);
-    let normalization =
-        fallow_config::ResolvedNormalization::resolve(config.mode, &config.normalization);
+///
+/// The totals leave out the files that a `fallow-ignore-file` marker hides.
+fn tokenize_corpus_for_duplication(input: TokenizeCorpusInput<'_>) -> TokenizedCorpus {
+    let Some(config) = exact_copies::exact_copies_config(input.config) else {
+        return tokenize_corpus_in_mode(input, None);
+    };
+    // The first pass over the files counted the skips.
+    let skip_counts: Vec<AtomicUsize> = input
+        .default_skip_counts
+        .iter()
+        .map(|_| AtomicUsize::new(0))
+        .collect();
+    // The first pass also names each file with a read or parse problem.
+    let repeated_problems = source_problems::ProblemCollector::default();
+    let exact_input = TokenizeCorpusInput {
+        config: &config,
+        default_skip_counts: &skip_counts,
+        problems: &repeated_problems,
+        cache_file: TokenCacheFile::ExactCopies,
+        ..input
+    };
+    // A file that the first pass parses gives its exact tokens to the store,
+    // so the second pass does not read or parse that file.
+    let own_store;
+    let exact_store = match input.shared_parse.and_then(SharedParseTokens::exact) {
+        Some(store) => store,
+        None => {
+            own_store = SharedParseTokens::for_input(&exact_input);
+            &own_store
+        }
+    };
+    let mut corpus = tokenize_corpus_in_mode(input, Some(exact_store));
+    corpus.exact = Some(Box::new(tokenize_corpus_in_mode(
+        TokenizeCorpusInput {
+            shared_parse: Some(exact_store),
+            ..exact_input
+        },
+        None,
+    )));
+    corpus
+}
 
-    let (strip_types, skip_imports) = (config.cross_language, config.ignore_imports);
+/// Tokenize the corpus for the mode of `input.config` only. `exact_store` gets
+/// the parse of each JS/TS file that this pass parses.
+fn tokenize_corpus_in_mode(
+    input: TokenizeCorpusInput<'_>,
+    exact_store: Option<&SharedParseTokens>,
+) -> TokenizedCorpus {
+    let (files, config) = (input.files, input.config);
+    let normalization = NormalizationPlan::from(fallow_config::ResolvedNormalization::resolve(
+        config.mode,
+        &config.normalization,
+    ));
+    let type_stripping = TypeStripping::for_config(config);
+    let skip_imports = config.ignore_imports;
 
     tracing::debug!(
         ignore_imports = skip_imports,
         "duplication tokenization config"
     );
 
-    let token_cache_mode = TokenCacheMode::new(normalization, strip_types, skip_imports);
+    let mut ctx = DuplicationTokenizeContext {
+        root: input.root,
+        config,
+        extra_ignores: input.extra_ignores,
+        default_skip_counts: input.default_skip_counts,
+        token_cache_mode: TokenCacheMode::new(normalization, type_stripping, skip_imports),
+        normalization,
+        type_stripping,
+        skip_imports,
+        shared_parse: None,
+        exact_store,
+        symlinks: input.symlinks,
+        problems: input.problems,
+    };
+    let kept: Vec<&DiscoveredFile> = files
+        .par_iter()
+        .filter(|file| !should_skip_duplicate_file(file, &ctx))
+        .collect();
+
+    // Near detection reads the names, the literals and the function spans of
+    // every file. The cache does not store them, so it saves no work there.
     let cache_root = input
         .cache_root
-        .filter(|_| files.len() >= config.min_corpus_size_for_token_cache);
-    let token_cache = cache_root.map(TokenCache::load);
-
-    let read_started_ns = fallow_types::source_fingerprint::now_ns();
-    let file_data = tokenize_duplication_files(
-        files,
-        &DuplicationTokenizeContext {
-            root: input.root,
-            config,
-            extra_ignores: input.extra_ignores,
-            default_skip_counts: input.default_skip_counts,
-            token_cache: token_cache.as_ref(),
-            token_cache_mode,
-            normalization,
-            strip_types,
-            skip_imports,
-        },
-    );
-
-    if let (Some(cache_root), Some(cache)) = (cache_root, token_cache) {
-        save_duplication_token_cache(
+        .filter(|_| !config.near && kept.len() >= config.min_corpus_size_for_token_cache);
+    let token_cache = cache_root.map(|cache_root| {
+        TokenCache::load(
             cache_root,
-            cache,
-            files,
-            &file_data,
-            TokenCacheWrite {
-                mode: token_cache_mode,
-                read_started_ns,
-            },
-        );
+            &fallow_io::path_guard::cache_write_base(input.root, cache_root),
+            input.cache_file,
+        )
+    });
+
+    let shared_parse = input
+        .shared_parse
+        .filter(|shared| shared.serves(config, cache_root.is_some(), input.focus_files.is_some()));
+    let read_started_ns = shared_parse.map_or_else(
+        fallow_types::source_fingerprint::now_ns,
+        SharedParseTokens::read_started_ns,
+    );
+    ctx.shared_parse = shared_parse;
+
+    if let Some(corpus) = focused_stream::maybe_tokenize_focused_streaming(
+        &input,
+        &kept,
+        &ctx,
+        cache_root.is_some(),
+        shared_parse.is_some(),
+    ) {
+        return corpus;
     }
+
+    let (file_data, small_files) = focused_stream::tokenize_duplication_files(
+        &input,
+        &kept,
+        &ctx,
+        token_cache.map(|cache| (cache, read_started_ns)),
+    );
 
     tracing::info!(
         files = file_data.len(),
         "tokenized files for duplication analysis"
     );
 
-    let corpus_totals = detect::CorpusTotals {
-        files: file_data.len(),
-        lines: file_data
-            .iter()
-            .map(|file| file.file_tokens.line_count)
-            .sum(),
-        tokens: file_data.iter().map(|file| file.hashed_tokens.len()).sum(),
+    let detected = || file_data.iter().filter(|file| !file.file_suppressed);
+    let totals = crate::duplication::CorpusTotals {
+        files: detected().count(),
+        lines: detected().map(|file| file.file_tokens.line_count).sum(),
+        tokens: detected().map(|file| file.hashed_tokens.len()).sum(),
     };
-    (file_data, corpus_totals)
+    let test_totals = config
+        .tests
+        .is_report_only()
+        .then(|| test_profile::measure_test_totals(&file_data, input.root, config));
+    TokenizedCorpus {
+        files: file_data,
+        small_files,
+        totals,
+        test_totals,
+        exact: None,
+    }
 }
 
-/// Run clone detection over tokenized files, then apply suppression and
-/// min-occurrence filters, family grouping, mirrored-directory detection, and
-/// final sorting.
-fn detect_and_postprocess(
-    root: &Path,
-    config: &DuplicatesConfig,
-    mut file_data: Vec<TokenizedFile>,
-    corpus_totals: detect::CorpusTotals,
+/// The tokens of one comparison, ready for clone detection.
+struct PreparedCorpus {
+    file_data: Vec<TokenizedFile>,
+    totals: crate::duplication::CorpusTotals,
+    test_totals: Option<crate::duplication::CorpusTotals>,
+    stale_check: stale_markers::StaleMarkerCheck,
+    already_focus_filtered: bool,
+    /// The tokens for [`exact_copies`], when the mode needs them.
+    exact: Option<Box<Self>>,
+}
+
+impl PreparedCorpus {
+    fn new(
+        corpus: TokenizedCorpus,
+        focus_files: Option<&FxHashSet<PathBuf>>,
+        config: &DuplicationConfig,
+    ) -> Self {
+        let TokenizedCorpus {
+            files: mut file_data,
+            small_files,
+            totals,
+            test_totals,
+            exact,
+        } = corpus;
+        // Before the range mask and the drop of the files that a file marker hides.
+        let stale_check =
+            stale_markers::StaleMarkerCheck::prepare(&file_data, &small_files, focus_files, config);
+        file_data.retain(|file| !file.file_suppressed);
+        Self {
+            file_data,
+            totals,
+            test_totals,
+            stale_check,
+            already_focus_filtered: false,
+            exact: exact
+                .zip(exact_copies::exact_copies_config(config))
+                .map(|(exact, config)| Box::new(Self::new(*exact, focus_files, &config))),
+        }
+    }
+}
+
+fn detect_near_matches(
+    files: &mut Vec<TokenizedFile>,
+    config: &DuplicationConfig,
+    normalization: NormalizationPlan,
     focus_files: Option<&FxHashSet<PathBuf>>,
-) -> DuplicationReport {
+) -> Option<near::NearDetectionResult> {
+    if !config.near {
+        return None;
+    }
+    shared_parse::hydrate_deferred_files(
+        files,
+        TypeStripping::for_config(config),
+        config.ignore_imports,
+        normalization,
+    );
+    Some(near::detect_near_clones(&near::NearDetectionInput {
+        files,
+        min_tokens: config.min_tokens,
+        min_lines: config.min_lines,
+        skip_local: config.skip_local,
+        focus_files,
+    }))
+}
+
+/// Find the clones of the prepared corpus in the mode of `config`, before a
+/// marker hides one.
+fn detect_clones_in_mode(
+    config: &DuplicationConfig,
+    corpus: PreparedCorpus,
+    focus_files: Option<&FxHashSet<PathBuf>>,
+) -> DetectedClones {
+    let PreparedCorpus {
+        mut file_data,
+        totals,
+        stale_check,
+        already_focus_filtered,
+        ..
+    } = corpus;
+    let normalization = NormalizationPlan::from(fallow_config::ResolvedNormalization::resolve(
+        config.mode,
+        &config.normalization,
+    ));
     let suppressions_by_file: FxHashMap<PathBuf, Vec<Suppression>> = file_data
         .iter()
         .filter(|file| !file.suppressions.is_empty())
         .map(|file| (file.path.clone(), file.suppressions.clone()))
         .collect();
-    let mut near_result = config.near.then(|| {
-        near::detect_near_clones(&near::NearDetectionInput {
-            files: &file_data,
-            min_tokens: config.min_tokens,
-            min_lines: config.min_lines,
-            skip_local: config.skip_local,
-            focus_files,
-        })
-    });
+    let ranges_by_file = range_mask::ranges_by_file(&file_data);
+    range_mask::mask_range_tokens(&mut file_data);
+    let near_result = detect_near_matches(&mut file_data, config, normalization, focus_files);
 
     if file_data.len() >= config.min_corpus_size_for_shingle_filter {
         if let Some(focus_files) = focus_files {
-            shingle_filter::filter_to_focus_candidates(
-                &mut file_data,
-                focus_files,
-                config.min_tokens,
-            );
+            if !already_focus_filtered || !ranges_by_file.is_empty() {
+                shingle_filter::filter_to_focus_candidates(
+                    &mut file_data,
+                    focus_files,
+                    config.min_tokens,
+                );
+            }
         } else {
             shingle_filter::filter_to_duplicate_candidates(&mut file_data, config.min_tokens);
         }
     }
 
-    let detector_data: Vec<(PathBuf, Vec<normalize::HashedToken>, tokenize::FileTokens)> =
-        file_data
-            .into_iter()
-            .map(|file| (file.path, file.hashed_tokens, file.file_tokens))
-            .collect();
+    shared_parse::hydrate_deferred_files(
+        &mut file_data,
+        TypeStripping::for_config(config),
+        config.ignore_imports,
+        normalization,
+    );
+    let detector = CloneDetector::new(config.min_tokens, config.min_lines, config.skip_local)
+        .with_identifier_consistency(consistency_scope_for_plan(normalization));
+    let mut report = detector.detect_tokenized(file_data, None, Some(totals));
 
-    let detector = CloneDetector::new(config.min_tokens, config.min_lines, config.skip_local);
-    let mut report = if let Some(focus_files) = focus_files {
-        detector.detect_touching_files(detector_data, focus_files)
-    } else {
-        detector.detect_with_totals(detector_data, corpus_totals)
-    };
-
-    if let Some(result) = near_result.as_mut() {
+    let counted = report.clone_groups.len();
+    if let Some(mut result) = near_result {
         near::suppress_exact_covered_near_groups(&mut result.clone_groups, &report.clone_groups);
         report.clone_groups.extend(
             result
                 .clone_groups
-                .drain(..)
+                .into_iter()
                 .map(near::NearCloneGroup::into_clone_group),
         );
         report.stats.near_candidates_skipped = result.skipped_candidates;
-        report.stats = crate::duplicates::recompute_stats(&report);
     }
 
-    if !suppressions_by_file.is_empty() {
-        apply_line_suppressions(&mut report, &suppressions_by_file);
-        report.stats = crate::duplicates::recompute_stats(&report);
+    report.stale_suppressions = stale_check.finish(&report.clone_groups, &detector, config);
+    DetectedClones {
+        near_groups: report.clone_groups.split_off(counted),
+        report,
+        suppressions_by_file,
+        ranges_by_file,
     }
+}
 
-    apply_ignored_clones_filter(&mut report, &config.ignored_clones);
-    apply_min_occurrences_filter(&mut report, config.min_occurrences);
-    // Families copy their groups, so mark the instances before the copy.
-    mark_symlinked_instances(&mut report, root);
+/// Run clone detection over a prepared corpus, then apply suppression and
+/// min-occurrence filters, family grouping, mirrored-directory detection, and
+/// final sorting.
+fn detect_and_postprocess(
+    root: &Path,
+    config: &DuplicationConfig,
+    corpus: PreparedCorpus,
+    focus_files: Option<&FxHashSet<PathBuf>>,
+    symlinks: &SymlinkMemo<'_>,
+) -> (
+    DuplicationReport,
+    Vec<crate::duplication::IgnoredCloneGroup>,
+) {
+    let test_totals = corpus.test_totals;
+    let DetectedClones {
+        mut report,
+        near_groups,
+        suppressions_by_file,
+        ranges_by_file,
+    } = detect_clones(root, config, corpus, focus_files);
 
+    // A suppression can cover either kind of match. Only counted groups
+    // contribute to the report statistics and audit attribution.
+    let filter = |report: &mut DuplicationReport| {
+        if report
+            .clone_groups
+            .iter()
+            .any(|group| group.handle.is_none())
+        {
+            let is_kept = |group: &types::CloneGroup| location::meets_minimums(group, config);
+            deepdive::assign_handles([&mut report.clone_groups], is_kept);
+        }
+        if let Some(focus) = focus_files {
+            detect::retain_touching_files(report, focus);
+        }
+        let ignored = apply_ignored_clones_filter(report, &config.ignored_clones);
+        if location::apply_test_minimums(report, config)
+            || !ranges_by_file.is_empty()
+            || !suppressions_by_file.is_empty()
+        {
+            report.stats = crate::duplication::recompute_stats(report);
+        }
+        apply_min_occurrences_filter(report, config.min_occurrences);
+        if !config.ignore_symlinks {
+            mark_symlinked_instances(report, symlinks);
+        }
+        ignored
+    };
+    if !near_groups.is_empty() {
+        let mut advisory = DuplicationReport {
+            clone_groups: near_groups,
+            ..DuplicationReport::default()
+        };
+        apply_markers(
+            &mut advisory,
+            &ranges_by_file,
+            &suppressions_by_file,
+            root,
+            config,
+        );
+        filter(&mut advisory);
+        report.near_clone_groups = advisory.clone_groups;
+    }
+    let ignored = filter(&mut report);
+    drift::annotate_report_drift(&mut report, config);
+    if let Some(test_totals) = test_totals {
+        test_profile::split_test_harness_profile(&mut report, test_totals, root, config);
+    }
     report.clone_families = families::group_into_families(&report.clone_groups, root);
     report.mirrored_directories =
         families::detect_mirrored_directories(&report.clone_families, root);
     report.stats.clone_families = report.clone_families.len();
     report.sort();
-    report
+    (report, ignored)
 }
 
-/// Whether `path` is a symlink, or lies under a symlinked directory, below
-/// `root`. Components of `root` itself are not checked, so a project that is
-/// opened through a symlinked path (for example `/tmp` on macOS) is not
-/// affected.
-fn is_symlinked_path(root: &Path, path: &Path) -> bool {
-    let Ok(relative) = path.strip_prefix(root) else {
-        return false;
-    };
-    let mut current = root.to_path_buf();
-    relative.components().any(|component| {
-        current.push(component);
-        std::fs::symlink_metadata(&current).is_ok_and(|metadata| metadata.file_type().is_symlink())
-    })
-}
-
-fn mark_symlinked_instances(report: &mut DuplicationReport, root: &Path) {
-    let mut symlinked: FxHashMap<PathBuf, bool> = FxHashMap::default();
-    for instance in report
-        .clone_groups
-        .iter_mut()
-        .flat_map(|group| group.instances.iter_mut())
-    {
-        instance.is_symlink = *symlinked
-            .entry(instance.file.clone())
-            .or_insert_with(|| is_symlinked_path(root, &instance.file));
-    }
-}
-
-fn apply_ignored_clones_filter(report: &mut DuplicationReport, ignored: &[String]) {
+/// Remove the groups that `ignored` names, and return them with the key that
+/// hid each one.
+fn apply_ignored_clones_filter(
+    report: &mut DuplicationReport,
+    ignored: &[String],
+) -> Vec<crate::duplication::IgnoredCloneGroup> {
     if ignored.is_empty() || report.clone_groups.is_empty() {
-        return;
+        return Vec::new();
     }
 
     let ignored = ignored.iter().map(String::as_str).collect::<FxHashSet<_>>();
     let fingerprints = CloneFingerprintSet::from_groups(&report.clone_groups);
-    let before = report.clone_groups.len();
-    report.clone_groups.retain(|group| {
-        !ignored.contains(fingerprints.ignored_clone_key_for_group(group).as_str())
-    });
-    let hidden = before.saturating_sub(report.clone_groups.len());
-    if hidden == 0 {
-        return;
+    let mut hidden = Vec::new();
+    for group in std::mem::take(&mut report.clone_groups) {
+        let key = fingerprints.ignored_clone_key_for_group(&group);
+        if ignored.contains(key.as_str()) {
+            hidden.push(crate::duplication::IgnoredCloneGroup { key, group });
+        } else {
+            report.clone_groups.push(group);
+        }
+    }
+    if hidden.is_empty() {
+        return hidden;
     }
 
-    report.stats.clone_groups_ignored = report.stats.clone_groups_ignored.saturating_add(hidden);
-    report.stats = crate::duplicates::recompute_stats(report);
+    report.stats.clone_groups_ignored = report
+        .stats
+        .clone_groups_ignored
+        .saturating_add(hidden.len());
+    report.stats = crate::duplication::recompute_stats(report);
+    hidden
 }
 
 /// Run duplication detection with optional focus files and token cache.
@@ -337,85 +627,167 @@ fn apply_ignored_clones_filter(report: &mut DuplicationReport, ignored: &[String
 /// keeps only clone groups that touch a focus file. This keeps changed-file
 /// versus unchanged-file matches for diff-scoped audit runs. With
 /// `cache_root`, the persistent token cache is used.
-pub fn detect_duplicates(
+pub fn detect_duplication(
     root: &Path,
     files: &[DiscoveredFile],
-    config: &DuplicatesConfig,
+    config: &DuplicationConfig,
     focus_files: Option<&FxHashSet<PathBuf>>,
     cache_root: Option<&Path>,
 ) -> DuplicationAnalysis {
-    let _span = tracing::info_span!("find_duplicates").entered();
+    detect_duplication_sharing_parse(root, files, config, focus_files, cache_root, None)
+}
 
-    let extra_ignores = build_ignore_set(config);
-    let default_skip_counts = extra_ignores
-        .as_ref()
-        .map(|ignores| {
-            std::iter::repeat_with(|| AtomicUsize::new(0))
-                .take(ignores.defaults.len())
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
-
-    let (file_data, corpus_totals) = tokenize_corpus_for_duplicates(TokenizeCorpusInput {
+/// [`detect_duplication`] that takes the tokens of a file from `shared_parse`
+/// when the token cache has no entry for it.
+pub fn detect_duplication_sharing_parse(
+    root: &Path,
+    files: &[DiscoveredFile],
+    config: &DuplicationConfig,
+    focus_files: Option<&FxHashSet<PathBuf>>,
+    cache_root: Option<&Path>,
+    shared_parse: Option<&SharedParseTokens>,
+) -> DuplicationAnalysis {
+    detect_duplication_sharing_parse_with_delta(&SharedParseDuplicateInput {
         root,
         files,
         config,
-        extra_ignores: extra_ignores.as_ref(),
+        focus_files,
+        cache_root,
+        shared_parse,
+        delta_slot: None,
+        discovered_symlinks: None,
+    })
+}
+
+/// Inputs for [`detect_duplication_sharing_parse_with_delta`].
+pub struct SharedParseDuplicateInput<'a> {
+    /// Project root directory.
+    pub root: &'a Path,
+    /// Discovered files to analyze.
+    pub files: &'a [DiscoveredFile],
+    /// Duplication configuration.
+    pub config: &'a DuplicationConfig,
+    /// Optional changed-file focus set.
+    pub focus_files: Option<&'a FxHashSet<PathBuf>>,
+    /// Optional cache root directory.
+    pub cache_root: Option<&'a Path>,
+    /// Optional shared parse tokens from the dead-code pass.
+    pub shared_parse: Option<&'a SharedParseTokens>,
+    /// Optional slot capturing HEAD's pre-detection corpus for an in-memory
+    /// base delta pass.
+    pub delta_slot: Option<&'a AuditDupeDeltaSlot>,
+    /// Optional symlink facts recorded during file discovery.
+    pub discovered_symlinks: Option<&'a fallow_types::discover::DiscoveredSymlinks>,
+}
+
+/// Like [`detect_duplication_sharing_parse`], also capturing the pre-detection
+/// tokenized corpus into `delta_slot` when provided.
+pub fn detect_duplication_sharing_parse_with_delta(
+    input: &SharedParseDuplicateInput<'_>,
+) -> DuplicationAnalysis {
+    let &SharedParseDuplicateInput {
+        root,
+        files,
+        config,
+        focus_files,
+        cache_root,
+        shared_parse,
+        delta_slot,
+        discovered_symlinks,
+    } = input;
+    let _span = tracing::info_span!("find_duplication").entered();
+
+    let local = std::sync::OnceLock::new();
+    let extra_ignores = shared_parse::detection_ignores(config, shared_parse, &local);
+    let default_count = extra_ignores.map_or(0, |ignores| ignores.defaults.len());
+    let default_skip_counts = std::iter::repeat_with(|| AtomicUsize::new(0))
+        .take(default_count)
+        .collect::<Vec<_>>();
+
+    let symlinks = discovered_symlinks.map_or_else(
+        || SymlinkMemo::new(root),
+        |known| SymlinkMemo::from_discovered(root, known),
+    );
+
+    let source_problems = source_problems::ProblemCollector::default();
+    let corpus = tokenize_corpus_for_duplication(TokenizeCorpusInput {
+        root,
+        files,
+        config,
+        extra_ignores,
         default_skip_counts: &default_skip_counts,
         cache_root,
+        cache_file: TokenCacheFile::Main,
+        shared_parse,
+        focus_files,
+        retain_full_corpus: delta_slot.is_some(),
+        symlinks: &symlinks,
+        problems: &source_problems,
     });
+    let problems = range_mask::collect_problems(&corpus, focus_files);
+    let prepared = match delta_slot {
+        Some(slot) => delta::capture_corpus_for_delta(corpus, slot, focus_files, config),
+        None => PreparedCorpus::new(corpus, focus_files, config),
+    };
+    let (mut report, ignored_clone_groups) =
+        detect_and_postprocess(root, config, prepared, focus_files, &symlinks);
+    report.range_marker_problems = problems;
 
-    let report = detect_and_postprocess(root, config, file_data, corpus_totals, focus_files);
-
-    let default_ignore_skips =
-        build_default_ignore_skips(extra_ignores.as_ref(), &default_skip_counts);
+    let default_ignore_skips = build_default_ignore_skips(extra_ignores, &default_skip_counts);
 
     DuplicationAnalysis {
         report,
         default_ignore_skips,
+        ignored_clone_groups,
+        source_problems: source_problems.finish(),
     }
 }
 
-fn tokenize_duplication_files(
-    files: &[DiscoveredFile],
-    ctx: &DuplicationTokenizeContext<'_>,
-) -> Vec<TokenizedFile> {
-    files
-        .par_iter()
-        .filter_map(|file| tokenize_duplication_file(file, ctx))
-        .collect()
-}
-
-fn tokenize_duplication_file(
+/// Tokenize a file that the token cache does not hold.
+fn tokenize_uncached_file(
     file: &DiscoveredFile,
     ctx: &DuplicationTokenizeContext<'_>,
-) -> Option<TokenizedFile> {
-    if should_skip_duplicate_file(file, ctx) {
-        return None;
+    metadata: Option<std::fs::Metadata>,
+) -> Option<TokenizeOutcome> {
+    if let Some(shared) = ctx.shared_parse.and_then(|s| s.take(&file.path)) {
+        return shared_parse::tokenized_file_from_shared(
+            &file.path,
+            shared,
+            metadata,
+            ctx.config.min_tokens,
+        );
     }
+    let entry = focused_stream::read_token_cache_entry(file, ctx)?;
+    ctx.problems.parse(file, entry.parse_problem);
+    shared_parse::tokenized_file_from_entry(&file.path, entry, metadata, ctx.config.min_tokens)
+}
 
-    let metadata = std::fs::metadata(&file.path).ok()?;
-    let cached_entry = ctx
-        .token_cache
-        .and_then(|cache| cache.get(&file.path, &metadata, ctx.token_cache_mode));
-    let cache_hit = cached_entry.is_some();
-    let (mut entry, suppressions) = duplication_token_cache_entry(file, ctx, cached_entry)?;
-    if entry.file_tokens.tokens.is_empty() || entry.hashed_tokens.len() < ctx.config.min_tokens {
-        return None;
+/// The number of files that count for `minCorpusSizeForTokenCache`. The count
+/// can include symlinks that the run then skips. A project below the minimum
+/// gives its file count without a check of the ignore patterns.
+pub fn token_cache_corpus_size(
+    root: &Path,
+    files: &[DiscoveredFile],
+    config: &DuplicationConfig,
+) -> usize {
+    if files.len() < config.min_corpus_size_for_token_cache {
+        return files.len();
     }
-
-    Some(TokenizedFile {
-        path: file.path.clone(),
-        hashed_tokens: std::mem::take(&mut entry.hashed_tokens),
-        file_tokens: entry.file_tokens,
-        metadata: Some(metadata),
-        cache_hit,
-        suppressions,
-    })
+    let local = std::sync::OnceLock::new();
+    let Some(ignores) = shared_parse::detection_ignores(config, None, &local) else {
+        return files.len();
+    };
+    files
+        .par_iter()
+        .filter(|file| {
+            let relative = file.path.strip_prefix(root).unwrap_or(&file.path);
+            ignores.match_path(relative, &mut Vec::new()).is_none()
+        })
+        .count()
 }
 
 fn should_skip_duplicate_file(file: &DiscoveredFile, ctx: &DuplicationTokenizeContext<'_>) -> bool {
-    if ctx.config.ignore_symlinks && is_symlinked_path(ctx.root, &file.path) {
+    if ctx.config.ignore_symlinks && ctx.symlinks.is_symlinked(&file.path) {
         return true;
     }
     let relative = file.path.strip_prefix(ctx.root).unwrap_or(&file.path);
@@ -433,38 +805,34 @@ fn should_skip_duplicate_file(file: &DiscoveredFile, ctx: &DuplicationTokenizeCo
     }
 }
 
-fn duplication_token_cache_entry(
-    file: &DiscoveredFile,
-    ctx: &DuplicationTokenizeContext<'_>,
-    cached_entry: Option<TokenCacheEntry>,
-) -> Option<(TokenCacheEntry, Vec<Suppression>)> {
-    if let Some(entry) = cached_entry {
-        let suppressions = entry.suppressions.clone();
-        if suppress::is_file_suppressed(&suppressions, IssueKind::CodeDuplication) {
-            return None;
-        }
-        return Some((entry, suppressions));
+/// The token cache entry of `source`: the tokens, their hashes, and the
+/// suppression markers outside string literals.
+fn token_cache_entry(
+    source: &str,
+    file_tokens: tokenize::FileTokens,
+    normalization: NormalizationPlan,
+) -> TokenCacheEntry {
+    let mut parsed = fallow_extract::suppress::scan_suppressions_from_source(source);
+    range_mask::drop_markers_in_strings(&mut parsed, &file_tokens);
+    let hashed_tokens = normalize_and_hash_plan(&file_tokens.tokens, normalization);
+    TokenCacheEntry {
+        hashed_tokens,
+        file_tokens,
+        suppressions: parsed.suppressions,
+        range_problems: parsed.range_problems,
+        parse_problem: None,
     }
+}
 
-    let raw = std::fs::read_to_string(&file.path).ok()?;
-    let source = without_byte_order_mark(&raw);
-    let suppressions = suppress::parse_suppressions_from_source(source).suppressions;
-    if suppress::is_file_suppressed(&suppressions, IssueKind::CodeDuplication) {
-        return None;
+const fn consistency_scope_for_plan(plan: NormalizationPlan) -> ConsistencyScope {
+    if !plan.consistent_identifiers {
+        return ConsistencyScope::Disabled;
     }
-    let file_tokens = tokenize_duplication_source(file, ctx, source);
-    if file_tokens.tokens.is_empty() {
-        return None;
+    match plan.identifiers {
+        IdentifierBlinding::None => ConsistencyScope::Disabled,
+        IdentifierBlinding::LocalsOnly => ConsistencyScope::LocalsOnly,
+        IdentifierBlinding::All => ConsistencyScope::AllRoles,
     }
-    let hashed_tokens = normalize_and_hash_resolved(&file_tokens.tokens, ctx.normalization);
-    Some((
-        TokenCacheEntry {
-            hashed_tokens,
-            file_tokens,
-            suppressions: suppressions.clone(),
-        },
-        suppressions,
-    ))
 }
 
 /// The source without its leading UTF-8 byte order mark.
@@ -481,58 +849,7 @@ fn tokenize_duplication_source(
     ctx: &DuplicationTokenizeContext<'_>,
     source: &str,
 ) -> tokenize::FileTokens {
-    if ctx.strip_types {
-        tokenize_file_cross_language(&file.path, source, true, ctx.skip_imports)
-    } else {
-        tokenize_file(&file.path, source, ctx.skip_imports)
-    }
-}
-
-/// How the token cache stores the tokens of one run.
-#[derive(Clone, Copy)]
-struct TokenCacheWrite {
-    mode: TokenCacheMode,
-    /// The time before the run took file metadata and read sources.
-    read_started_ns: u64,
-}
-
-fn save_duplication_token_cache(
-    cache_root: &Path,
-    mut cache: TokenCache,
-    files: &[DiscoveredFile],
-    file_data: &[TokenizedFile],
-    write: TokenCacheWrite,
-) {
-    for file in file_data {
-        let Some(metadata) = &file.metadata else {
-            continue;
-        };
-        if file.cache_hit {
-            cache.refresh_fingerprint(&file.path, metadata, write.read_started_ns);
-        } else {
-            cache.insert(
-                &file.path,
-                metadata,
-                write.read_started_ns,
-                write.mode,
-                &cache::TokenPayload {
-                    hashed_tokens: &file.hashed_tokens,
-                    file_tokens: &file.file_tokens,
-                    suppressions: &file.suppressions,
-                },
-            );
-        }
-    }
-    cache.retain_paths(files);
-    match cache.save_if_dirty() {
-        Ok(true) => {
-            tracing::debug!(cache_root = %cache_root.display(), "saved duplication token cache");
-        }
-        Ok(false) => {
-            tracing::debug!(cache_root = %cache_root.display(), "duplication token cache unchanged");
-        }
-        Err(err) => tracing::warn!("Failed to save duplication token cache: {err}"),
-    }
+    tokenize::tokenize_owned_with_options(&file.path, source.to_owned(), ctx, |_| {})
 }
 
 /// Drop clone groups with fewer than `min` instances and record the count on
@@ -580,7 +897,7 @@ fn apply_line_suppressions(
         group.instances.retain(|instance| {
             if let Some(supps) = suppressions_by_file.get(&instance.file) {
                 for line in instance.start_line..=instance.end_line {
-                    if suppress::is_suppressed(supps, line as u32, IssueKind::CodeDuplication) {
+                    if suppress::is_suppressed(supps, line as u32, Rule::CodeDuplication) {
                         return false;
                     }
                 }
@@ -597,13 +914,15 @@ fn apply_line_suppressions(
     });
 }
 
-/// Build a merged ignore set from built-in and user-provided duplicates ignores.
+/// Build a merged ignore set from built-in and user-provided duplication ignores.
 #[expect(
     clippy::expect_used,
     reason = "duplicate ignore globs are validated before clone detection"
 )]
-fn build_ignore_set(config: &DuplicatesConfig) -> Option<IgnoreSet> {
-    if !config.ignore_defaults && config.ignore.is_empty() {
+fn build_ignore_set(config: &DuplicationConfig) -> Option<IgnoreSet> {
+    #[cfg(test)]
+    shared_parse::IGNORE_BUILDS.set(shared_parse::IGNORE_BUILDS.get() + 1);
+    if !config.ignore_defaults && !config.tests.ignores_test_files() && config.ignore.is_empty() {
         return None;
     }
 
@@ -611,7 +930,7 @@ fn build_ignore_set(config: &DuplicatesConfig) -> Option<IgnoreSet> {
     let mut defaults = Vec::new();
 
     if config.ignore_defaults {
-        for pattern in DUPES_DEFAULT_IGNORES {
+        for pattern in DUPLICATION_DEFAULT_IGNORES {
             let glob = fallow_config::compile_path_glob(pattern)
                 .expect("default duplication ignore pattern is valid");
             defaults.push(*pattern);
@@ -619,10 +938,13 @@ fn build_ignore_set(config: &DuplicatesConfig) -> Option<IgnoreSet> {
         }
     }
 
+    if config.tests.ignores_test_files() {
+        location::add_test_patterns(&mut builder, config);
+    }
     for pattern in &config.ignore {
         builder.add(
             fallow_config::compile_path_glob(pattern)
-                .expect("duplicates.ignore pattern was validated at config load time"),
+                .expect("duplication.ignore pattern was validated at config load time"),
         );
     }
 
@@ -662,9 +984,24 @@ mod tests {
     }
 
     #[test]
-    fn find_duplicates_empty_files() {
-        let config = DuplicatesConfig::default();
-        let report = find_duplicates(Path::new("/tmp"), &[], &config);
+    fn ignore_defaults_config_doc_names_every_default_pattern() {
+        let schema = fallow_config::FallowConfig::json_schema();
+        let doc =
+            schema["$defs"]["DuplicationConfig"]["properties"]["ignoreDefaults"]["description"]
+                .as_str()
+                .expect("ignoreDefaults has a description");
+        for pattern in DUPLICATION_DEFAULT_IGNORES {
+            assert!(
+                doc.contains(&format!("`{pattern}`")),
+                "the ignoreDefaults doc does not name {pattern}"
+            );
+        }
+    }
+
+    #[test]
+    fn find_duplication_empty_files() {
+        let config = DuplicationConfig::default();
+        let report = find_duplication(Path::new("/tmp"), &[], &config);
         assert!(report.clone_groups.is_empty());
         assert!(report.clone_families.is_empty());
         assert_eq!(report.stats.total_files, 0);
@@ -684,21 +1021,21 @@ mod tests {
                 size_bytes: source.len() as u64,
             });
         }
-        let base_config = DuplicatesConfig {
+        let base_config = DuplicationConfig {
             min_tokens: 5,
             min_lines: 2,
-            ..DuplicatesConfig::default()
+            ..DuplicationConfig::default()
         };
-        let first = find_duplicates(dir.path(), &files, &base_config);
+        let first = find_duplication(dir.path(), &files, &base_config);
         let group = first.clone_groups.first().expect("clone group");
         let fingerprints = CloneFingerprintSet::from_groups(&first.clone_groups);
         let ignored_key = fingerprints.ignored_clone_key_for_group(group);
 
-        let ignored_config = DuplicatesConfig {
+        let ignored_config = DuplicationConfig {
             ignored_clones: vec![ignored_key],
             ..base_config
         };
-        let ignored = find_duplicates(dir.path(), &files, &ignored_config);
+        let ignored = find_duplication(dir.path(), &files, &ignored_config);
         assert!(ignored.clone_groups.is_empty());
         assert_eq!(ignored.stats.clone_groups_ignored, 1);
 
@@ -709,7 +1046,7 @@ mod tests {
             path: third_path,
             size_bytes: source.len() as u64,
         });
-        let resurfaced = find_duplicates(dir.path(), &files, &ignored_config);
+        let resurfaced = find_duplication(dir.path(), &files, &ignored_config);
         assert!(!resurfaced.clone_groups.is_empty());
         assert_eq!(resurfaced.stats.clone_groups_ignored, 0);
     }
@@ -730,13 +1067,13 @@ mod tests {
                 size_bytes: content.len() as u64,
             });
         }
-        let config = DuplicatesConfig {
+        let config = DuplicationConfig {
             min_tokens: 5,
             min_lines: 2,
-            ..DuplicatesConfig::default()
+            ..DuplicationConfig::default()
         };
 
-        let report = find_duplicates(dir.path(), &files, &config);
+        let report = find_duplication(dir.path(), &files, &config);
 
         let group = report.clone_groups.first().expect("clone group");
         assert_eq!(group.instances.len(), 2);
@@ -746,36 +1083,86 @@ mod tests {
         }
     }
 
+    /// Issue #4378: the LSP and SARIF read clone columns as byte columns.
+    #[test]
+    fn clone_columns_are_byte_columns() {
+        let dir = tempfile::tempdir().expect("create temp dir");
+        let body = "export function shared(value: number): number {\n  const doubled = value * 2;\n  const shifted = doubled + 3;\n  const tripled = shifted * 3;\n";
+        let mut files = Vec::new();
+        let mut contents = Vec::new();
+        for (index, (name, marker)) in [("a.ts", "é \u{1F600}"), ("b.ts", "e")]
+            .into_iter()
+            .enumerate()
+        {
+            let path = dir.path().join(name);
+            let content =
+                format!("/* {marker} */ {body}  return tripled * 4;\n/* {marker} */ }}\n");
+            std::fs::write(&path, &content).expect("write clone");
+            files.push(DiscoveredFile {
+                id: FileId(index as u32),
+                path: path.clone(),
+                size_bytes: content.len() as u64,
+            });
+            contents.push((path, content));
+        }
+        let config = DuplicationConfig {
+            min_tokens: 5,
+            min_lines: 2,
+            ..DuplicationConfig::default()
+        };
+
+        let report = find_duplication(dir.path(), &files, &config);
+
+        let group = report.clone_groups.first().expect("clone group");
+        assert_eq!(group.instances.len(), 2);
+        for instance in &group.instances {
+            let (_, content) = contents
+                .iter()
+                .find(|(path, _)| *path == instance.file)
+                .expect("instance file");
+            let lines: Vec<&str> = content.lines().collect();
+            let start_line = lines[instance.start_line - 1];
+            let end_line = lines[instance.end_line - 1];
+            assert!(
+                start_line
+                    .get(instance.start_col..)
+                    .is_some_and(|rest| rest.starts_with("export function shared")),
+                "start_col {} is not the byte column of the clone start in {start_line:?}",
+                instance.start_col,
+            );
+            assert!(
+                end_line
+                    .get(..instance.end_col)
+                    .is_some_and(|head| head.ends_with('}')),
+                "end_col {} is not the byte column of the clone end in {end_line:?}",
+                instance.end_col,
+            );
+        }
+    }
+
     #[test]
     fn build_ignore_set_empty() {
-        let config = DuplicatesConfig {
+        let config = DuplicationConfig {
             ignore_defaults: false,
-            ..DuplicatesConfig::default()
+            tests: fallow_config::DuplicationTestsConfig {
+                ignore: false,
+                ..Default::default()
+            },
+            ..DuplicationConfig::default()
         };
         assert!(build_ignore_set(&config).is_none());
     }
 
     #[test]
-    fn build_ignore_set_valid_patterns() {
-        let config = DuplicatesConfig {
-            ignore_defaults: false,
-            ignore: vec!["**/*.test.ts".to_string(), "**/*.spec.ts".to_string()],
-            ..DuplicatesConfig::default()
-        };
-        let set = build_ignore_set(&config);
-        assert!(set.is_some());
-        let set = set.unwrap();
-        assert!(ignore_set_matches(&set, "src/foo.test.ts"));
-        assert!(ignore_set_matches(&set, "src/bar.spec.ts"));
-        assert!(!ignore_set_matches(&set, "src/baz.ts"));
-    }
-
-    #[test]
     fn build_ignore_set_single_star_stays_within_one_segment() {
-        let config = DuplicatesConfig {
+        let config = DuplicationConfig {
             ignore_defaults: false,
+            tests: fallow_config::DuplicationTestsConfig {
+                ignore: false,
+                ..Default::default()
+            },
             ignore: vec!["src/gen/*.ts".to_string()],
-            ..DuplicatesConfig::default()
+            ..DuplicationConfig::default()
         };
         let set = build_ignore_set(&config).expect("ignore set");
         assert!(ignore_set_matches(&set, "src/gen/a.ts"));
@@ -784,9 +1171,9 @@ mod tests {
 
     #[test]
     fn build_ignore_set_merges_defaults_with_user_patterns() {
-        let config = DuplicatesConfig {
+        let config = DuplicationConfig {
             ignore: vec!["**/foo/**".to_string()],
-            ..DuplicatesConfig::default()
+            ..DuplicationConfig::default()
         };
         let set = build_ignore_set(&config).expect("ignore set");
         assert!(ignore_set_matches(&set, ".next/static/chunks/app.js"));
@@ -794,15 +1181,20 @@ mod tests {
         assert!(ignore_set_matches(&set, "src/foo.spec.tsx"));
         assert!(ignore_set_matches(&set, "src/__tests__/foo.ts"));
         assert!(ignore_set_matches(&set, "src/__mocks__/foo.ts"));
+        assert!(ignore_set_matches(&set, "tests/helper.ts"));
         assert!(ignore_set_matches(&set, "src/foo/generated.js"));
     }
 
     #[test]
     fn build_ignore_set_ignore_defaults_false_uses_only_user_patterns() {
-        let config = DuplicatesConfig {
+        let config = DuplicationConfig {
             ignore_defaults: false,
+            tests: fallow_config::DuplicationTestsConfig {
+                ignore: false,
+                ..Default::default()
+            },
             ignore: vec!["**/foo/**".to_string()],
-            ..DuplicatesConfig::default()
+            ..DuplicationConfig::default()
         };
         let set = build_ignore_set(&config).expect("ignore set");
         assert!(!ignore_set_matches(&set, ".next/static/chunks/app.js"));
@@ -813,94 +1205,72 @@ mod tests {
         assert!(ignore_set_matches(&set, "src/foo/generated.js"));
     }
 
-    #[test]
-    fn default_ignores_skip_duplicate_test_files() {
+    fn duplicate_test_fixture() -> (tempfile::TempDir, Vec<DiscoveredFile>) {
         let dir = tempfile::tempdir().expect("create temp dir");
         let tests_dir = dir.path().join("src").join("__tests__");
         std::fs::create_dir_all(&tests_dir).expect("create tests dir");
-
-        let code = r#"
-export function repeatedTestHelper(input: string): string {
-    const trimmed = input.trim();
-    const lowered = trimmed.toLowerCase();
-    const compact = lowered.replaceAll(" ", "-");
-    return compact;
-}
-"#;
-        let first = tests_dir.join("first.test.ts");
-        let second = tests_dir.join("second.test.ts");
-        std::fs::write(&first, code).expect("write first");
-        std::fs::write(&second, code).expect("write second");
-
-        let files = vec![
-            DiscoveredFile {
-                id: FileId(0),
-                path: first,
-                size_bytes: code.len() as u64,
-            },
-            DiscoveredFile {
-                id: FileId(1),
-                path: second,
-                size_bytes: code.len() as u64,
-            },
-        ];
-        let config = DuplicatesConfig {
-            min_tokens: 5,
-            min_lines: 2,
-            ..DuplicatesConfig::default()
-        };
-
-        let run = detect_duplicates(dir.path(), &files, &config, None, None);
-
-        assert!(run.report.clone_groups.is_empty());
-        assert_eq!(run.default_ignore_skips.total, 2);
+        let code = "\nexport function repeatedTestHelper(input: string): string {\n    const trimmed = input.trim();\n    const lowered = trimmed.toLowerCase();\n    const compact = lowered.replaceAll(\" \", \"-\");\n    return compact;\n}\n";
+        let files = ["first.test.ts", "second.test.ts"]
+            .into_iter()
+            .enumerate()
+            .map(|(idx, name)| {
+                let path = tests_dir.join(name);
+                std::fs::write(&path, code).expect("write test fixture");
+                DiscoveredFile {
+                    id: FileId(idx as u32),
+                    path,
+                    size_bytes: code.len() as u64,
+                }
+            })
+            .collect();
+        (dir, files)
     }
 
     #[test]
-    fn ignore_defaults_false_restores_duplicate_test_files() {
-        let dir = tempfile::tempdir().expect("create temp dir");
-        let tests_dir = dir.path().join("src").join("__tests__");
-        std::fs::create_dir_all(&tests_dir).expect("create tests dir");
+    fn test_exclusion_skips_duplicate_test_files() {
+        let (dir, files) = duplicate_test_fixture();
+        let config = DuplicationConfig {
+            min_tokens: 5,
+            min_lines: 2,
+            ..DuplicationConfig::default()
+        };
+        let run = detect_duplication(dir.path(), &files, &config, None, None);
+        assert!(run.report.clone_groups.is_empty());
+        assert_eq!(run.default_ignore_skips.total, 0);
+    }
 
-        let code = r#"
-export function repeatedTestHelper(input: string): string {
-    const trimmed = input.trim();
-    const lowered = trimmed.toLowerCase();
-    const compact = lowered.replaceAll(" ", "-");
-    return compact;
-}
-"#;
-        let first = tests_dir.join("first.test.ts");
-        let second = tests_dir.join("second.test.ts");
-        std::fs::write(&first, code).expect("write first");
-        std::fs::write(&second, code).expect("write second");
-
-        let files = vec![
-            DiscoveredFile {
-                id: FileId(0),
-                path: first,
-                size_bytes: code.len() as u64,
-            },
-            DiscoveredFile {
-                id: FileId(1),
-                path: second,
-                size_bytes: code.len() as u64,
-            },
-        ];
-        let config = DuplicatesConfig {
+    #[test]
+    fn tests_ignore_false_restores_duplicate_test_files() {
+        let (dir, files) = duplicate_test_fixture();
+        let ignore_defaults_off = DuplicationConfig {
             min_tokens: 5,
             min_lines: 2,
             ignore_defaults: false,
-            ..DuplicatesConfig::default()
+            ..DuplicationConfig::default()
         };
-
-        let report = find_duplicates(dir.path(), &files, &config);
-
-        assert!(!report.clone_groups.is_empty());
+        assert!(
+            find_duplication(dir.path(), &files, &ignore_defaults_off)
+                .clone_groups
+                .is_empty()
+        );
+        let config = DuplicationConfig {
+            min_tokens: 5,
+            min_lines: 2,
+            tests: fallow_config::DuplicationTestsConfig {
+                ignore: false,
+                ..Default::default()
+            },
+            ..DuplicationConfig::default()
+        };
+        assert!(
+            !find_duplication(dir.path(), &files, &config)
+                .clone_groups
+                .is_empty()
+        );
     }
 
     #[test]
-    fn find_duplicates_with_real_files() {
+    fn find_duplication_with_real_files() {
         let dir = tempfile::tempdir().expect("create temp dir");
         let src_dir = dir.path().join("src");
         std::fs::create_dir_all(&src_dir).expect("create src dir");
@@ -947,13 +1317,13 @@ export function validateInput(data: string): boolean {
             },
         ];
 
-        let config = DuplicatesConfig {
+        let config = DuplicationConfig {
             min_tokens: 10,
             min_lines: 2,
-            ..DuplicatesConfig::default()
+            ..DuplicationConfig::default()
         };
 
-        let report = find_duplicates(dir.path(), &files, &config);
+        let report = find_duplication(dir.path(), &files, &config);
         assert!(
             !report.clone_groups.is_empty(),
             "Should detect clones in identical files"
@@ -1012,14 +1382,14 @@ export function renderInvoice(id: string): string {
                 size_bytes: unique.len() as u64,
             },
         ];
-        let config = DuplicatesConfig {
+        let config = DuplicationConfig {
             min_tokens: 5,
             min_lines: 2,
             min_corpus_size_for_shingle_filter: 1,
-            ..DuplicatesConfig::default()
+            ..DuplicationConfig::default()
         };
 
-        let report = find_duplicates(dir.path(), &files, &config);
+        let report = find_duplication(dir.path(), &files, &config);
 
         assert!(!report.clone_groups.is_empty());
         assert_eq!(report.stats.total_files, 3);
@@ -1027,7 +1397,7 @@ export function renderInvoice(id: string): string {
     }
 
     #[test]
-    fn find_duplicates_cached_skips_token_cache_for_small_corpus() {
+    fn find_duplication_cached_skips_token_cache_for_small_corpus() {
         let dir = tempfile::tempdir().expect("create temp dir");
         let src_dir = dir.path().join("src");
         std::fs::create_dir_all(&src_dir).expect("create src dir");
@@ -1050,14 +1420,15 @@ export function renderInvoice(id: string): string {
                 size_bytes: code.len() as u64,
             },
         ];
-        let config = DuplicatesConfig {
+        let config = DuplicationConfig {
             min_tokens: 5,
             min_lines: 2,
-            ..DuplicatesConfig::default()
+            ..DuplicationConfig::default()
         };
         let cache_root = dir.path().join(".fallow");
 
-        let report = detect_duplicates(dir.path(), &files, &config, None, Some(&cache_root)).report;
+        let report =
+            detect_duplication(dir.path(), &files, &config, None, Some(&cache_root)).report;
 
         assert!(!report.clone_groups.is_empty());
         assert!(
@@ -1067,7 +1438,7 @@ export function renderInvoice(id: string): string {
     }
 
     #[test]
-    fn find_duplicates_touching_files_keeps_cross_corpus_matches_only_for_focus() {
+    fn focused_shingle_prefilter_preserves_corpus_totals() {
         let dir = tempfile::tempdir().expect("create temp dir");
         let src_dir = dir.path().join("src");
         std::fs::create_dir_all(&src_dir).expect("create src dir");
@@ -1086,6 +1457,82 @@ export function untouched(input: string): string {
     return padded.slice(0, 8);
 }
 "#;
+        let table_code =
+            "export const primes = [2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43];\n";
+
+        let changed_path = src_dir.join("changed.ts");
+        let sources = [
+            (changed_path.clone(), focused_code),
+            (src_dir.join("focused-copy.ts"), focused_code),
+            (src_dir.join("untouched-a.ts"), untouched_code),
+            (src_dir.join("untouched-b.ts"), untouched_code),
+            (src_dir.join("table.ts"), table_code),
+        ];
+        let files: Vec<DiscoveredFile> = sources
+            .iter()
+            .enumerate()
+            .map(|(index, (path, code))| {
+                std::fs::write(path, code).expect("write source");
+                DiscoveredFile {
+                    id: FileId(u32::try_from(index).expect("small index")),
+                    path: path.clone(),
+                    size_bytes: code.len() as u64,
+                }
+            })
+            .collect();
+
+        let config_for = |min_corpus_size_for_shingle_filter| DuplicationConfig {
+            mode: DetectionMode::Exact,
+            min_tokens: 5,
+            min_lines: 2,
+            min_corpus_size_for_shingle_filter,
+            ..DuplicationConfig::default()
+        };
+        let mut focus = FxHashSet::default();
+        focus.insert(changed_path);
+
+        let filtered =
+            detect_duplication(dir.path(), &files, &config_for(1), Some(&focus), None).report;
+        let unfiltered = detect_duplication(
+            dir.path(),
+            &files,
+            &config_for(usize::MAX),
+            Some(&focus),
+            None,
+        )
+        .report;
+
+        assert_eq!(filtered.stats.total_files, files.len());
+        assert_eq!(filtered.stats.total_files, unfiltered.stats.total_files);
+        assert_eq!(filtered.stats.total_lines, unfiltered.stats.total_lines);
+        assert_eq!(filtered.stats.total_tokens, unfiltered.stats.total_tokens);
+        assert!(
+            (filtered.stats.duplication_percentage - unfiltered.stats.duplication_percentage).abs()
+                < f64::EPSILON
+        );
+    }
+
+    #[test]
+    fn find_duplication_touching_files_keeps_cross_corpus_matches_only_for_focus() {
+        let dir = tempfile::tempdir().expect("create temp dir");
+        let src_dir = dir.path().join("src");
+        std::fs::create_dir_all(&src_dir).expect("create src dir");
+
+        let focused_code = r"
+export function focused(input: number): number {
+    const doubled = input * 2;
+    const shifted = doubled + 10;
+    return shifted / 2;
+}
+";
+        // Both pairs share a short block. Each pair covers it in its own files.
+        let untouched_code = r"
+export function untouched(input: number, factor: number): number {
+    const doubled = input * 2;
+    const shifted = doubled + 10;
+    return factor * shifted;
+}
+";
 
         let changed_path = src_dir.join("changed.ts");
         let focused_copy_path = src_dir.join("focused-copy.ts");
@@ -1119,52 +1566,52 @@ export function untouched(input: string): string {
             },
         ];
 
-        let config = DuplicatesConfig {
-            mode: DetectionMode::Strict,
+        let config = DuplicationConfig {
+            mode: DetectionMode::Exact,
             min_tokens: 5,
             min_lines: 2,
             min_corpus_size_for_shingle_filter: 1,
-            ..DuplicatesConfig::default()
+            ..DuplicationConfig::default()
         };
         let mut focus = FxHashSet::default();
         focus.insert(changed_path.clone());
 
-        let full_report = find_duplicates(dir.path(), &files, &config);
-        let report = detect_duplicates(dir.path(), &files, &config, Some(&focus), None).report;
-        let expected_touching = full_report
-            .clone_groups
-            .iter()
-            .filter(|group| {
-                group
-                    .instances
-                    .iter()
-                    .any(|instance| instance.file == changed_path)
-            })
-            .count();
-
-        assert!(
-            !report.clone_groups.is_empty(),
-            "focused file should still match an unchanged duplicate"
-        );
-        assert_eq!(
-            report.clone_groups.len(),
-            expected_touching,
-            "focused shingle filtering must not drop clone groups touching the focused file"
-        );
-        assert!(report.clone_groups.iter().all(|group| {
+        let full_report = find_duplication(dir.path(), &files, &config);
+        let report = detect_duplication(dir.path(), &files, &config, Some(&focus), None).report;
+        let touches_changed = |group: &types::CloneGroup| {
             group
                 .instances
                 .iter()
                 .any(|instance| instance.file == changed_path)
-        }));
+        };
+        assert_eq!(full_report.clone_groups.len(), 2);
+        assert_eq!(
+            full_report
+                .clone_groups
+                .iter()
+                .filter(|g| touches_changed(g))
+                .count(),
+            1
+        );
+        assert_eq!(
+            report.clone_groups.len(),
+            1,
+            "the focused run must exclude the short block that both pairs cover"
+        );
+        assert_eq!(report.stats.clone_groups, 1);
+        let group = &report.clone_groups[0];
+        assert!(touches_changed(group));
+        assert_eq!(group.instances.len(), 2);
+        assert!(
+            group
+                .instances
+                .iter()
+                .any(|instance| instance.file.ends_with("focused-copy.ts"))
+        );
     }
 
     #[test]
     fn file_wide_suppression_excludes_file() {
-        let dir = tempfile::tempdir().expect("create temp dir");
-        let src_dir = dir.path().join("src");
-        std::fs::create_dir_all(&src_dir).expect("create src dir");
-
         let code = r#"
 export function processData(input: string): string {
     const trimmed = input.trim();
@@ -1177,37 +1624,46 @@ export function processData(input: string): string {
     return mapped.join(", ");
 }
 "#;
-        let suppressed_code = format!("// fallow-ignore-file code-duplication\n{code}");
+        for header in [
+            "// fallow-ignore-file code-duplication\n",
+            "/**\n * fallow-ignore-file code-duplication\n */\n",
+        ] {
+            let dir = tempfile::tempdir().expect("create temp dir");
+            let src_dir = dir.path().join("src");
+            std::fs::create_dir_all(&src_dir).expect("create src dir");
+            let suppressed_code = format!("{header}{code}");
 
-        std::fs::write(src_dir.join("original.ts"), code).expect("write original");
-        std::fs::write(src_dir.join("suppressed.ts"), &suppressed_code).expect("write suppressed");
-        std::fs::write(dir.path().join("package.json"), r#"{"name": "test"}"#)
-            .expect("write package.json");
+            std::fs::write(src_dir.join("original.ts"), code).expect("write original");
+            std::fs::write(src_dir.join("suppressed.ts"), &suppressed_code)
+                .expect("write suppressed");
+            std::fs::write(dir.path().join("package.json"), r#"{"name": "test"}"#)
+                .expect("write package.json");
 
-        let files = vec![
-            DiscoveredFile {
-                id: FileId(0),
-                path: src_dir.join("original.ts"),
-                size_bytes: code.len() as u64,
-            },
-            DiscoveredFile {
-                id: FileId(1),
-                path: src_dir.join("suppressed.ts"),
-                size_bytes: suppressed_code.len() as u64,
-            },
-        ];
+            let files = vec![
+                DiscoveredFile {
+                    id: FileId(0),
+                    path: src_dir.join("original.ts"),
+                    size_bytes: code.len() as u64,
+                },
+                DiscoveredFile {
+                    id: FileId(1),
+                    path: src_dir.join("suppressed.ts"),
+                    size_bytes: suppressed_code.len() as u64,
+                },
+            ];
 
-        let config = DuplicatesConfig {
-            min_tokens: 10,
-            min_lines: 2,
-            ..DuplicatesConfig::default()
-        };
+            let config = DuplicationConfig {
+                min_tokens: 10,
+                min_lines: 2,
+                ..DuplicationConfig::default()
+            };
 
-        let report = find_duplicates(dir.path(), &files, &config);
-        assert!(
-            report.clone_groups.is_empty(),
-            "File-wide suppression should exclude file from duplication analysis"
-        );
+            let report = find_duplication(dir.path(), &files, &config);
+            assert!(
+                report.clone_groups.is_empty(),
+                "file-wide suppression {header:?} should exclude the file from duplication analysis"
+            );
+        }
     }
 
     #[test]
@@ -1285,12 +1741,12 @@ export function blockB(value: number): number {
             },
         ];
 
-        let default_config = DuplicatesConfig {
+        let default_config = DuplicationConfig {
             min_tokens: 10,
             min_lines: 2,
-            ..DuplicatesConfig::default()
+            ..DuplicationConfig::default()
         };
-        let baseline = find_duplicates(dir.path(), &files, &default_config);
+        let baseline = find_duplication(dir.path(), &files, &default_config);
         assert_eq!(
             baseline.clone_groups.len(),
             2,
@@ -1302,13 +1758,13 @@ export function blockB(value: number): number {
         );
         let baseline_pct = baseline.stats.duplication_percentage;
 
-        let raised_config = DuplicatesConfig {
+        let raised_config = DuplicationConfig {
             min_tokens: 10,
             min_lines: 2,
             min_occurrences: 3,
-            ..DuplicatesConfig::default()
+            ..DuplicationConfig::default()
         };
-        let report = find_duplicates(dir.path(), &files, &raised_config);
+        let report = find_duplication(dir.path(), &files, &raised_config);
         assert_eq!(
             report.clone_groups.len(),
             1,
@@ -1338,7 +1794,7 @@ export function blockB(value: number): number {
     }
 
     #[test]
-    fn min_occurrences_evaluates_after_line_suppressions() {
+    fn min_occurrences_evaluates_after_file_suppressions() {
         let dir = tempfile::tempdir().expect("create temp dir");
         let src_dir = dir.path().join("src");
         std::fs::create_dir_all(&src_dir).expect("create src dir");
@@ -1382,13 +1838,13 @@ export function shared(input: string): string {
             },
         ];
 
-        let config = DuplicatesConfig {
+        let config = DuplicationConfig {
             min_tokens: 10,
             min_lines: 2,
             min_occurrences: 3,
-            ..DuplicatesConfig::default()
+            ..DuplicationConfig::default()
         };
-        let report = find_duplicates(dir.path(), &files, &config);
+        let report = find_duplication(dir.path(), &files, &config);
         assert!(
             report.clone_groups.is_empty(),
             "post-suppression 2-instance group must be hidden by minOccurrences=3, \
@@ -1409,155 +1865,133 @@ export function shared(input: string): string {
         );
     }
 
-    #[cfg(unix)]
-    mod symlinks {
-        use super::*;
+    #[test]
+    fn min_occurrences_evaluates_after_line_suppressions() {
+        let dir = tempfile::tempdir().expect("create temp dir");
+        let src_dir = dir.path().join("src");
+        std::fs::create_dir_all(&src_dir).expect("create src dir");
 
-        const CODE: &str = r#"
-export function repeatedHelper(input: string): string {
+        let block = r#"
+export function shared(input: string): string {
     const trimmed = input.trim();
-    const lowered = trimmed.toLowerCase();
-    const compact = lowered.replaceAll(" ", "-");
-    return compact;
+    if (trimmed.length === 0) {
+        return "";
+    }
+    const parts = trimmed.split(",");
+    const filtered = parts.filter(p => p.length > 0);
+    const mapped = filtered.map(p => p.toUpperCase());
+    return mapped.join(", ");
 }
 "#;
-        const OTHER: &str = r"
-export function otherHelper(value: number): number {
-    const doubled = value * 2;
-    const shifted = doubled + 7;
-    const clamped = Math.min(shifted, 100);
-    return clamped;
-}
-";
-
-        /// `src/real.ts` with a file symlink `src/link.ts` to it, a directory
-        /// symlink `src/linked-dir` to `shared/`, and two real copies of
-        /// `OTHER` (`shared/other.ts` and `src/other-copy.ts`).
-        fn fixture() -> (tempfile::TempDir, Vec<DiscoveredFile>) {
-            let dir = tempfile::tempdir().expect("create temp dir");
-            let src = dir.path().join("src");
-            let shared = dir.path().join("shared");
-            std::fs::create_dir_all(&src).expect("create src");
-            std::fs::create_dir_all(&shared).expect("create shared");
-            std::fs::write(src.join("real.ts"), CODE).expect("write real");
-            std::os::unix::fs::symlink("real.ts", src.join("link.ts")).expect("file symlink");
-            std::fs::write(shared.join("other.ts"), OTHER).expect("write other");
-            std::fs::write(src.join("other-copy.ts"), OTHER).expect("write copy");
-            std::os::unix::fs::symlink("../shared", src.join("linked-dir"))
-                .expect("directory symlink");
-            let paths = [
-                src.join("real.ts"),
-                src.join("link.ts"),
-                shared.join("other.ts"),
-                src.join("other-copy.ts"),
-                src.join("linked-dir").join("other.ts"),
-            ];
-            let files = paths
-                .into_iter()
-                .enumerate()
-                .map(|(index, path)| DiscoveredFile {
-                    id: FileId(u32::try_from(index).expect("small index")),
-                    path,
-                    size_bytes: 0,
-                })
-                .collect();
-            (dir, files)
-        }
-
-        fn config(ignore_symlinks: bool) -> DuplicatesConfig {
-            DuplicatesConfig {
-                min_tokens: 5,
-                min_lines: 2,
-                ignore_symlinks,
-                ..DuplicatesConfig::default()
+        let mut files = [(0, "a.ts"), (1, "b.ts"), (2, "c.ts")].map(|(id, name)| {
+            let path = src_dir.join(name);
+            std::fs::write(&path, block).expect("write clone");
+            DiscoveredFile {
+                id: FileId(id),
+                path,
+                size_bytes: block.len() as u64,
             }
-        }
+        });
+        let mut config = DuplicationConfig {
+            min_tokens: 10,
+            min_lines: 2,
+            min_occurrences: 2,
+            ..DuplicationConfig::default()
+        };
 
-        fn instances(report: &DuplicationReport, root: &Path) -> Vec<Vec<(String, bool)>> {
+        let original = find_duplication(dir.path(), &files, &config);
+        let [group] = original.clone_groups.as_slice() else {
+            panic!("expected one clone group before suppression");
+        };
+        assert_eq!(group.instances.len(), 3);
+
+        let suppressed = block.replace(
+            "    return mapped.join",
+            "    // fallow-ignore-next-line code-duplication\n    return mapped.join",
+        );
+        std::fs::write(&files[2].path, &suppressed).expect("write suppressed clone");
+        files[2].size_bytes = suppressed.len() as u64;
+
+        let marked = find_duplication(dir.path(), &files, &config);
+        let [group] = marked.clone_groups.as_slice() else {
+            panic!("expected one clone group after suppression");
+        };
+        assert_eq!(group.instances.len(), 2);
+
+        config.min_occurrences = 3;
+        let report = find_duplication(dir.path(), &files, &config);
+        assert!(
+            report.clone_groups.is_empty(),
+            "post-suppression 2-instance group must be hidden by minOccurrences=3, \
+             got groups: {:?}",
             report
                 .clone_groups
                 .iter()
-                .map(|group| {
-                    let mut instances: Vec<(String, bool)> = group
-                        .instances
-                        .iter()
-                        .map(|instance| {
-                            let relative = instance.file.strip_prefix(root).expect("under root");
-                            (
-                                relative.to_string_lossy().replace('\\', "/"),
-                                instance.is_symlink,
-                            )
-                        })
-                        .collect();
-                    instances.sort();
-                    instances
-                })
-                .collect()
-        }
+                .map(|g| g.instances.len())
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(report.stats.clone_groups_below_min_occurrences, 1);
+        assert_eq!(
+            report.stats.clone_groups, 0,
+            "stats.clone_groups must match the empty post-filter array"
+        );
+        assert_eq!(
+            report.stats.clone_instances, 0,
+            "stats.clone_instances must match the empty post-filter array"
+        );
+    }
 
-        #[test]
-        fn symlinked_instances_are_reported_and_marked_by_default() {
-            let (dir, files) = fixture();
-            let report = detect_duplicates(dir.path(), &files, &config(false), None, None).report;
-            let mut groups = instances(&report, dir.path());
-            groups.sort();
-            assert_eq!(
-                groups,
-                vec![
-                    vec![
-                        ("shared/other.ts".to_owned(), false),
-                        ("src/linked-dir/other.ts".to_owned(), true),
-                        ("src/other-copy.ts".to_owned(), false),
-                    ],
-                    vec![
-                        ("src/link.ts".to_owned(), true),
-                        ("src/real.ts".to_owned(), false),
-                    ],
-                ]
-            );
-            let json = serde_json::to_value(&report.clone_groups[0].instances).expect("json");
-            for instance in json.as_array().expect("array") {
-                assert_ne!(
-                    instance.get("is_symlink"),
-                    Some(&serde_json::Value::Bool(false)),
-                    "is_symlink is omitted when false"
-                );
-            }
-            let mut family_marks: Vec<(String, bool)> = report
-                .clone_families
-                .iter()
-                .flat_map(|family| family.groups.iter())
-                .flat_map(|group| group.instances.iter())
-                .filter(|instance| instance.is_symlink)
-                .map(|instance| {
-                    let relative = instance.file.strip_prefix(dir.path()).expect("under root");
-                    (relative.to_string_lossy().replace('\\', "/"), true)
-                })
-                .collect();
-            family_marks.sort();
-            assert_eq!(
-                family_marks,
-                vec![
-                    ("src/link.ts".to_owned(), true),
-                    ("src/linked-dir/other.ts".to_owned(), true),
-                ],
-                "clone families carry the same symlink marks as clone groups"
-            );
-        }
+    #[test]
+    fn structural_mode_matches_renamed_locals_and_strips_body_types() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let a_src = "import { formatDate } from './fmt';
+export function renderInvoice(order: Order, locale: string): string {
+  const total: number = order.items.reduce((sum: number, item: LineItem) => sum + item.price, 0);
+  const label: string = formatDate(order.createdAt, locale);
+  if (total <= 0) {
+    return `${label}:empty`;
+  }
+  return `${label}:${total.toFixed(2)}`;
+}
+";
+        let b_src = "import { formatDate } from './fmt';
+export function renderReceipt(cart, lang) {
+  const amount = cart.items.reduce((acc, entry) => acc + entry.price, 0);
+  const stamp = formatDate(cart.createdAt, lang);
+  if (amount <= 0) {
+    return `${stamp}:empty`;
+  }
+  return `${stamp}:${amount.toFixed(2)}`;
+}
+";
+        let a_path = dir.path().join("invoice.ts");
+        let b_path = dir.path().join("receipt.js");
+        std::fs::write(&a_path, a_src).expect("write a");
+        std::fs::write(&b_path, b_src).expect("write b");
 
-        #[test]
-        fn ignore_symlinks_drops_symlinked_instances_and_keeps_real_duplication() {
-            let (dir, files) = fixture();
-            let report = detect_duplicates(dir.path(), &files, &config(true), None, None).report;
-            assert_eq!(
-                instances(&report, dir.path()),
-                vec![vec![
-                    ("shared/other.ts".to_owned(), false),
-                    ("src/other-copy.ts".to_owned(), false),
-                ]],
-                "the file-symlink group has one instance left and disappears"
-            );
-            assert_eq!(report.stats.total_files, 3);
-        }
+        let files = vec![
+            DiscoveredFile {
+                id: crate::discover::FileId(0),
+                path: a_path,
+                size_bytes: a_src.len() as u64,
+            },
+            DiscoveredFile {
+                id: crate::discover::FileId(1),
+                path: b_path,
+                size_bytes: b_src.len() as u64,
+            },
+        ];
+        let config = DuplicationConfig {
+            mode: fallow_config::DetectionMode::Structural,
+            min_tokens: 30,
+            min_lines: 4,
+            ..DuplicationConfig::default()
+        };
+        let report = find_duplication(dir.path(), &files, &config);
+        assert_eq!(
+            report.clone_groups.len(),
+            1,
+            "expected TS and JS copies with renamed locals to match under structural plan"
+        );
     }
 }

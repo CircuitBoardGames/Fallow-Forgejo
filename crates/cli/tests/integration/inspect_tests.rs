@@ -40,8 +40,8 @@ fn inspect_file_outputs_typed_evidence_bundle() {
     );
     assert_eq!(output.code, 0, "inspect should exit 0: {}", output.stderr);
 
-    let json = parse_json(&output);
-    assert_eq!(json["kind"].as_str(), Some("inspect_target"));
+    let json = crate::common::parse_analysis(&output);
+    assert_eq!(json["kind"].as_str(), Some("inspect-target"));
     assert_eq!(json["target"]["type"].as_str(), Some("file"));
     assert_eq!(json["target"]["file"].as_str(), Some("src/api.ts"));
     assert_eq!(json["identity"]["file"].as_str(), Some("src/api.ts"));
@@ -184,7 +184,7 @@ fn inspect_symbol_outputs_trace_export_section() {
     assert_eq!(output.code, 0, "inspect should exit 0: {}", output.stderr);
 
     let json = parse_json(&output);
-    assert_eq!(json["kind"].as_str(), Some("inspect_target"));
+    assert_eq!(json["kind"].as_str(), Some("inspect-target"));
     assert_eq!(json["target"]["type"].as_str(), Some("symbol"));
     assert_eq!(json["target"]["export_name"].as_str(), Some("fetchUser"));
     assert_eq!(json["identity"]["export_name"].as_str(), Some("fetchUser"));
@@ -214,6 +214,40 @@ fn inspect_human_output_includes_evidence_summary() {
             .stdout
             .contains("duplication: ok [project filtered to file]")
     );
+}
+
+/// The human view renders the target and identity blocks as `key: value`
+/// lines, not as raw JSON.
+#[test]
+fn inspect_human_output_renders_target_and_identity_as_fields() {
+    let dir = tempdir().unwrap();
+    write_project(dir.path());
+
+    let file = run_fallow_in_root("inspect", dir.path(), &["--file", "src/api.ts"]);
+    assert_eq!(file.code, 0, "inspect should exit 0: {}", file.stderr);
+    let symbol = run_fallow_in_root(
+        "inspect",
+        dir.path(),
+        &["--symbol", "src/api.ts:fetchUser", "--quiet"],
+    );
+    assert_eq!(symbol.code, 0, "inspect should exit 0: {}", symbol.stderr);
+
+    let head = |stdout: &str| {
+        stdout
+            .lines()
+            .take_while(|line| *line != "Evidence")
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    for output in [&file, &symbol] {
+        assert!(
+            !output.stdout.contains(": {\""),
+            "human output must not print raw JSON: {}",
+            output.stdout
+        );
+    }
+    insta::assert_snapshot!("inspect_human_file_target", head(&file.stdout));
+    insta::assert_snapshot!("inspect_human_symbol_target", head(&symbol.stdout));
 }
 
 #[test]

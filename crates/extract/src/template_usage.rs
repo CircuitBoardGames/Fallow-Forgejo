@@ -1,7 +1,8 @@
-use fallow_types::extract::{SinkArgKind, SinkShape, SinkSite};
+use fallow_types::extract::{SinkArgKind, SinkLiteralValue, SinkShape, SinkSite};
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
-    BinaryOperator, CallExpression, Expression, ObjectExpression, ObjectPropertyKind, Statement,
+    BinaryOperator, CallExpression, Declaration, Expression, ImportDeclarationSpecifier,
+    ObjectExpression, ObjectPropertyKind, Program, Statement,
 };
 use oxc_ast_visit::Visit;
 use oxc_parser::Parser;
@@ -9,22 +10,282 @@ use oxc_semantic::SemanticBuilder;
 use oxc_span::SourceType;
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use crate::MemberAccess;
 use crate::visitor::ModuleInfoExtractor;
+use crate::{MemberAccess, ModuleInfo};
+
+/// The bindings that the script pass of a component declares and that its
+/// markup can call. The template-visible imports and bound targets reach the
+/// snippet scan as their own parameters; this context adds the bindings that
+/// the visitor needs to read a call in markup the same way as in script.
+#[derive(Debug, Default, Clone)]
+pub struct ScriptBindingContext {
+    /// Top-level script locals that hold the result of an imported factory.
+    pub(crate) factory_bindings: FxHashMap<String, TemplateFactory>,
+    /// Import locals that markup can call as a factory: `make().save()`.
+    pub(crate) factory_import_locals: FxHashSet<String>,
+    /// Svelte `createEventDispatcher()` bindings.
+    pub(crate) event_dispatch_bindings: FxHashSet<String>,
+    /// Vue emit bindings: the `defineEmits()` return binding and `$emit`.
+    pub(crate) emit_bindings: FxHashSet<String>,
+    /// VueUse model refs (`useVModel` / `useVModels`) with the events that a
+    /// write of the ref emits.
+    pub(crate) model_ref_events: FxHashMap<String, Vec<String>>,
+    /// Script constants with a literal value (`const cmd = "ls"`). A security
+    /// sink in markup reads such an argument as a literal, as in script.
+    pub(crate) static_sink_literals: FxHashMap<String, StaticSinkValue>,
+}
+
+/// The static value of a binding or an expression for the sink checks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StaticSinkValue {
+    /// A value with its text.
+    Known(SinkLiteralValue),
+    /// A static string longer than the limit of a static sink literal.
+    /// Extraction does not keep its text, so a check that reads the text
+    /// treats it as unknown, and a check for a dynamic value treats it as
+    /// static.
+    Long,
+}
+
+impl StaticSinkValue {
+    /// The value, when its text is known.
+    pub fn known(self) -> Option<SinkLiteralValue> {
+        match self {
+            Self::Known(value) => Some(value),
+            Self::Long => None,
+        }
+    }
+}
+
+/// The imported factory call that initializes a script local.
+#[derive(Debug, Clone)]
+pub enum TemplateFactory {
+    /// The callee name of `make()` or `ns.make()`.
+    Function(String),
+    /// `object.method()` on an import: the static method of a class, such as
+    /// `Store.create()`, or the read of a runed context, such as `Ctx.get()`.
+    Method { object: String, method: String },
+}
+
+/// Collect the names that the top level of `program` binds to a value. They
+/// shadow module-script bindings in Svelte instance scripts and markup. A
+/// type-only import binds no value.
+pub fn top_level_declared_names<'a>(program: &'a Program<'_>) -> Vec<&'a str> {
+    let mut names = Vec::new();
+    for statement in &program.body {
+        if let Statement::ImportDeclaration(import) = statement {
+            if !import.import_kind.is_type() {
+                names.extend(
+                    import
+                        .specifiers
+                        .iter()
+                        .flatten()
+                        .filter(|specifier| {
+                            !matches!(specifier, ImportDeclarationSpecifier::ImportSpecifier(named)
+                                if named.import_kind.is_type())
+                        })
+                        .map(|specifier| specifier.local().name.as_str()),
+                );
+            }
+            continue;
+        }
+        let declaration = match statement {
+            Statement::ExportDeclaration(export) => Some(&export.declaration),
+            statement => statement.as_declaration(),
+        };
+        match declaration {
+            Some(Declaration::VariableDeclaration(variables)) => names.extend(
+                variables
+                    .declarations
+                    .iter()
+                    .flat_map(|declarator| declarator.id.get_binding_identifiers())
+                    .map(|id| id.name.as_str()),
+            ),
+            Some(Declaration::FunctionDeclaration(function)) => {
+                names.extend(function.id.as_ref().map(|id| id.name.as_str()));
+            }
+            Some(Declaration::ClassDeclaration(class)) => {
+                names.extend(class.id.as_ref().map(|id| id.name.as_str()));
+            }
+            Some(Declaration::TSEnumDeclaration(enumeration)) => {
+                names.push(enumeration.id.name.as_str());
+            }
+            Some(Declaration::TSNamespaceDeclaration(namespace)) => {
+                names.push(namespace.id.name.as_str());
+            }
+            Some(Declaration::TSImportEqualsDeclaration(import))
+                if !import.import_kind.is_type() =>
+            {
+                names.push(import.id.name.as_str());
+            }
+            _ => {}
+        }
+    }
+    names
+}
+
+impl ScriptBindingContext {
+    /// Clone only the factory imports and bindings so a Svelte instance script
+    /// can see module-script factories without inheriting markup-only state.
+    pub(crate) fn factory_scope(&self) -> Self {
+        Self {
+            factory_bindings: self.factory_bindings.clone(),
+            factory_import_locals: self.factory_import_locals.clone(),
+            ..Self::default()
+        }
+    }
+
+    /// Remove the factories of an earlier script block that the top level of
+    /// `program` declares again. The Svelte instance script can hide a name of
+    /// the module script.
+    pub(crate) fn drop_redeclared_factories(&mut self, program: &Program<'_>) {
+        if self.factory_bindings.is_empty() && self.factory_import_locals.is_empty() {
+            return;
+        }
+        for name in top_level_declared_names(program) {
+            self.factory_bindings.remove(name);
+            self.factory_import_locals.remove(name);
+        }
+    }
+
+    /// Whether `snippet` names a dispatch or emit binding of the context.
+    fn names_event_binding(&self, snippet: &str) -> (bool, bool) {
+        (
+            self.event_dispatch_bindings
+                .iter()
+                .any(|name| snippet.contains(name.as_str())),
+            self.emit_bindings
+                .iter()
+                .any(|name| snippet.contains(name.as_str())),
+        )
+    }
+}
+
+/// The module of a component while its markup snippets merge into it. Each
+/// snippet extractor merges through [`ModuleInfoExtractor::merge_into`], the
+/// same merge that the script blocks use. A markup snippet has no source
+/// position of its own, so each of its spans moves to `anchor`, the start of
+/// the markup tag that holds the snippet.
+#[derive(Debug, Clone)]
+pub struct MarkupFactSink {
+    context: std::sync::Arc<ScriptBindingContext>,
+    module: Box<ModuleInfo>,
+    anchor: u32,
+    /// The snippets that merged, by anchor and text. The Svelte scanner reads
+    /// the `{...}` of an attribute both as a brace section of the tag and as
+    /// the attribute value. The usage fields are sets, so a second read
+    /// changes nothing there, but a fact list such as the dispatched events
+    /// must get each snippet once.
+    absorbed: FxHashSet<(u32, String)>,
+    /// The asset links of the `` html`...` `` templates of the snippets. See
+    /// `ModuleInfo::runtime_stylesheet_urls`.
+    html_template_assets: Vec<(String, crate::html::AssetRefKind)>,
+}
+
+impl MarkupFactSink {
+    /// A snippet that does not parse can hide a dispatch or emit call. When it
+    /// names a dispatch or emit binding, the component abstains, as for a call
+    /// with no literal event name.
+    fn abstain_on_unparsed(&mut self, snippet: &str) {
+        let (dispatch, emit) = self.context.names_event_binding(snippet);
+        self.module.update_sfc_facts(|facts| {
+            facts.has_dynamic_dispatch |= dispatch;
+            facts.has_dynamic_emit |= emit;
+        });
+    }
+
+    /// Whether the snippet `text` at the current anchor merges for the first time.
+    fn first_absorb(&mut self, text: &str) -> bool {
+        self.absorbed.insert((self.anchor, text.to_string()))
+    }
+
+    fn absorb(&mut self, mut extractor: ModuleInfoExtractor) {
+        extractor.clear_script_only_facts();
+        let anchor = self.anchor;
+        extractor.remap_spans_with(|_| oxc_span::Span::new(anchor, anchor));
+        let dispatch_base = self.module.svelte_dispatched_events().len();
+        self.html_template_assets
+            .append(&mut extractor.take_html_template_assets());
+        extractor.merge_into(&mut self.module);
+        self.module.update_sfc_facts(|facts| {
+            for event in &mut facts.svelte_dispatched_events[dispatch_base..] {
+                event.span_start = anchor;
+            }
+        });
+    }
+}
+
+/// The component module that [`TemplateUsage::take_markup_module`] gives back.
+pub struct MarkupModule {
+    pub module: ModuleInfo,
+    pub html_template_assets: Vec<(String, crate::html::AssetRefKind)>,
+}
 
 #[derive(Debug, Default, Clone)]
 pub struct TemplateUsage {
     pub(crate) used_bindings: FxHashSet<String>,
+    /// Type names in markup do not read a prop or a value of the same name.
+    pub(crate) type_bindings: FxHashSet<String>,
     pub(crate) member_accesses: Vec<MemberAccess>,
     pub(crate) whole_object_uses: Vec<String>,
     /// PascalCase tag names that matched no import or local binding.
     pub(crate) unresolved_tag_names: FxHashSet<String>,
     pub(crate) security_sinks: Vec<SinkSite>,
+    /// The component module that the markup snippet facts merge into. `None`
+    /// for a scan that keeps only the usage fields above.
+    markup: Option<Box<MarkupFactSink>>,
 }
 
 impl TemplateUsage {
-    pub(crate) fn merge(&mut self, other: Self) {
+    /// A usage scan whose markup snippets merge all their facts into `module`.
+    pub(crate) fn with_markup_sink(context: ScriptBindingContext, module: ModuleInfo) -> Self {
+        Self {
+            markup: Some(Box::new(MarkupFactSink {
+                context: std::sync::Arc::new(context),
+                module: Box::new(module),
+                anchor: 0,
+                absorbed: FxHashSet::default(),
+                html_template_assets: Vec::new(),
+            })),
+            ..Self::default()
+        }
+    }
+
+    /// Move the markup sink of `other` into this usage. A scanner that starts
+    /// a nested usage takes the sink first and gives it back with this call.
+    pub(crate) fn take_markup_sink_from(&mut self, other: &mut Self) {
+        if self.markup.is_none() {
+            self.markup = other.markup.take();
+        }
+    }
+
+    /// Set the source offset of the markup tag that holds the next snippets.
+    pub(crate) fn set_markup_anchor(&mut self, offset: usize) {
+        if let Some(sink) = self.markup.as_mut() {
+            sink.anchor = u32::try_from(offset).unwrap_or(u32::MAX);
+        }
+    }
+
+    /// Whether `name` is a VueUse model ref of the component script.
+    pub(crate) fn names_model_ref(&self, name: &str) -> bool {
+        self.markup
+            .as_ref()
+            .is_some_and(|sink| sink.context.model_ref_events.contains_key(name))
+    }
+
+    /// Give back the component module with the markup snippet facts merged,
+    /// and the asset links of the `` html`...` `` templates of the snippets.
+    pub(crate) fn take_markup_module(&mut self) -> Option<MarkupModule> {
+        self.markup.take().map(|sink| MarkupModule {
+            module: *sink.module,
+            html_template_assets: sink.html_template_assets,
+        })
+    }
+
+    pub(crate) fn merge(&mut self, mut other: Self) {
+        self.take_markup_sink_from(&mut other);
         self.used_bindings.extend(other.used_bindings);
+        self.type_bindings.extend(other.type_bindings);
         self.unresolved_tag_names.extend(other.unresolved_tag_names);
         self.security_sinks.extend(other.security_sinks);
         for access in other.member_accesses {
@@ -48,9 +309,17 @@ impl TemplateUsage {
         }
     }
 
+    /// Whether the template mentions `name` other than as the object of a
+    /// member access, for example in a shorthand attribute, a spread or a
+    /// call argument.
+    pub(crate) fn uses_whole(&self, name: &str) -> bool {
+        self.whole_object_uses.iter().any(|whole| whole == name)
+    }
+
     #[cfg(test)]
     pub(crate) fn is_empty(&self) -> bool {
         self.used_bindings.is_empty()
+            && self.type_bindings.is_empty()
             && self.member_accesses.is_empty()
             && self.whole_object_uses.is_empty()
             && self.unresolved_tag_names.is_empty()
@@ -62,9 +331,11 @@ impl TemplateUsage {
 pub enum TemplateSnippetKind {
     Expression,
     Statement,
+    Parameters,
 }
 
-pub fn analyze_template_snippet(
+#[cfg(test)]
+fn analyze_template_snippet(
     snippet: &str,
     kind: TemplateSnippetKind,
     imported_bindings: &FxHashSet<String>,
@@ -81,7 +352,8 @@ pub fn analyze_template_snippet(
     )
 }
 
-pub fn analyze_template_snippet_with_bound_targets(
+#[cfg(test)]
+fn analyze_template_snippet_with_bound_targets(
     snippet: &str,
     kind: TemplateSnippetKind,
     imported_bindings: &FxHashSet<String>,
@@ -89,38 +361,113 @@ pub fn analyze_template_snippet_with_bound_targets(
     locals: &[String],
     allow_dollar_prefixed_refs: bool,
 ) -> TemplateUsage {
-    let snippet = snippet.trim();
-    if snippet.is_empty() || (imported_bindings.is_empty() && bound_targets.is_empty()) {
-        return TemplateUsage::default();
+    let mut usage = TemplateUsage::default();
+    analyze_template_snippet_into(
+        &mut usage,
+        &TemplateSnippet {
+            source: snippet,
+            kind,
+            imported_bindings,
+            bound_targets,
+            locals,
+            allow_dollar_prefixed_refs,
+        },
+    );
+    usage
+}
+
+/// One markup snippet and the template-visible names it can read.
+pub struct TemplateSnippet<'a> {
+    pub(crate) source: &'a str,
+    pub(crate) kind: TemplateSnippetKind,
+    pub(crate) imported_bindings: &'a FxHashSet<String>,
+    pub(crate) bound_targets: &'a FxHashMap<String, String>,
+    pub(crate) locals: &'a [String],
+    pub(crate) allow_dollar_prefixed_refs: bool,
+}
+
+/// Analyze one markup snippet into `usage` and return the locals declared by
+/// a parameter list. With a markup sink, the snippet
+/// extractor starts from the script binding context of the component, and
+/// every fact that is not script-only merges into the component module.
+/// Without a sink, only the usage fields of [`TemplateUsage`] are kept.
+pub fn analyze_template_snippet_into(
+    usage: &mut TemplateUsage,
+    input: &TemplateSnippet<'_>,
+) -> Vec<String> {
+    let snippet = input.source.trim();
+    let has_sink = usage.markup.is_some();
+    let parameters = input.kind == TemplateSnippetKind::Parameters;
+    if snippet.is_empty()
+        || (!parameters
+            && !has_sink
+            && input.imported_bindings.is_empty()
+            && input.bound_targets.is_empty())
+    {
+        return Vec::new();
     }
 
-    let wrapped = wrap_snippet(snippet, kind, locals);
+    let locals = named_locals(snippet, input.locals);
+    let wrapped = wrap_snippet(snippet, input.kind, &locals);
+    if !crate::nesting::fragment_within_limits(&wrapped) {
+        return Vec::new();
+    }
     let allocator = Allocator::default();
     let parser_return = Parser::new(&allocator, &wrapped, SourceType::ts()).parse();
+    let bindings = if parameters
+        && let Some(Statement::ExpressionStatement(stmt)) = parser_return.program.body.last()
+        && let Expression::ArrowFunctionExpression(arrow) = &stmt.expression
+    {
+        arrow
+            .params
+            .iter_bindings()
+            .flat_map(oxc_ast::ast::BindingPattern::get_binding_identifiers)
+            .map(|id| id.name.to_string())
+            .collect()
+    } else {
+        Vec::new()
+    };
 
     let semantic_ret = SemanticBuilder::new().build(&parser_return.program);
     let (used_bindings, unresolved_targets) = classify_unresolved_references(
         &semantic_ret,
-        imported_bindings,
-        bound_targets,
-        allow_dollar_prefixed_refs,
+        &mut usage.type_bindings,
+        input.imported_bindings,
+        input.bound_targets,
+        input.allow_dollar_prefixed_refs,
     );
 
-    if unresolved_targets.is_empty() {
-        return TemplateUsage::default();
+    if unresolved_targets.is_empty() && !has_sink {
+        return bindings;
     }
 
     let mut extractor = ModuleInfoExtractor::new();
+    if let Some(sink) = usage.markup.as_mut() {
+        if parser_return.fatal_error || !parser_return.diagnostics.is_empty() {
+            sink.abstain_on_unparsed(snippet);
+        }
+        extractor.use_script_binding_context(std::sync::Arc::clone(&sink.context), &locals);
+    }
     extractor.register_template_object_locals(used_bindings.iter().cloned());
     extractor.visit_program(&parser_return.program);
 
-    build_template_usage(
+    extractor.flush_pending_namespace_whole_object_uses();
+    let member_accesses = std::mem::take(&mut extractor.member_accesses);
+    let whole_object_uses = std::mem::take(&mut extractor.whole_object_uses);
+    if let Some(sink) = usage.markup.as_mut()
+        && sink.first_absorb(snippet)
+    {
+        sink.absorb(extractor);
+    }
+    usage.merge(build_template_usage(
         used_bindings,
         &unresolved_targets,
-        bound_targets,
-        allow_dollar_prefixed_refs,
-        extractor,
-    )
+        input.bound_targets,
+        input.allow_dollar_prefixed_refs,
+        member_accesses,
+        whole_object_uses,
+    ));
+    bindings
 }
 
 /// Split a parsed snippet's root unresolved references into the imported
@@ -128,22 +475,27 @@ pub fn analyze_template_snippet_with_bound_targets(
 /// (imported bindings + bound targets, with optional `$`-prefix stripping).
 fn classify_unresolved_references(
     semantic_ret: &oxc_semantic::SemanticBuilderReturn<'_>,
+    type_bindings: &mut FxHashSet<String>,
     imported_bindings: &FxHashSet<String>,
     bound_targets: &FxHashMap<String, String>,
     allow_dollar_prefixed_refs: bool,
 ) -> (FxHashSet<String>, FxHashSet<String>) {
     let mut used_bindings = FxHashSet::default();
     let mut unresolved_targets = FxHashSet::default();
-    for name in semantic_ret
-        .semantic
-        .scoping()
-        .root_unresolved_references()
-        .keys()
-    {
+    let scoping = semantic_ret.semantic.scoping();
+    for (name, ids) in scoping.root_unresolved_references() {
         let name = name.as_str();
         if imported_bindings.contains(name) {
-            used_bindings.insert(name.to_string());
+            // A qualified type such as Rows.Row still needs member narrowing.
             unresolved_targets.insert(name.to_string());
+            let references = || ids.iter().map(|id| scoping.get_reference(*id));
+            if references().any(oxc_semantic::Reference::is_type) {
+                type_bindings.insert(name.to_string());
+                if !references().any(oxc_semantic::Reference::is_value) {
+                    continue;
+                }
+            }
+            used_bindings.insert(name.to_string());
             continue;
         }
         if bound_targets.contains_key(name) {
@@ -169,13 +521,14 @@ fn build_template_usage(
     unresolved_targets: &FxHashSet<String>,
     bound_targets: &FxHashMap<String, String>,
     allow_dollar_prefixed_refs: bool,
-    extractor: ModuleInfoExtractor,
+    member_accesses: Vec<MemberAccess>,
+    whole_object_uses: Vec<String>,
 ) -> TemplateUsage {
     TemplateUsage {
         used_bindings,
+        type_bindings: FxHashSet::default(),
         member_accesses: dedup_member_accesses(
-            extractor
-                .member_accesses
+            member_accesses
                 .into_iter()
                 .filter_map(|access| {
                     remap_object_name(
@@ -192,8 +545,7 @@ fn build_template_usage(
                 .collect(),
         ),
         whole_object_uses: dedup_names(
-            extractor
-                .whole_object_uses
+            whole_object_uses
                 .into_iter()
                 .filter_map(|name| {
                     remap_object_name(
@@ -207,22 +559,24 @@ fn build_template_usage(
         ),
         unresolved_tag_names: FxHashSet::default(),
         security_sinks: Vec::new(),
+        markup: None,
     }
 }
 
 /// Collect both unresolved identifier references AND static member-access chains
 /// (`obj.member`) where `obj` is unresolved.
 ///
-/// Unlike [`analyze_template_snippet`], this does NOT filter against imported bindings.
+/// Unlike `analyze_template_snippet`, this does NOT filter against imported bindings.
 /// Returns `(identifiers, member_accesses)`. Used by the Angular template scanner
 /// for external templates where unresolved identifiers are potential component
 /// class member refs and member-access chains (`dataService.getTotal()`) must
 /// be resolved against the component's constructor-injected type bindings to
-/// credit the target class's member as used.
+/// credit the target class's member as used. `locals` are the template locals
+/// that the snippet names, as [`named_locals`] gives them.
 pub fn collect_unresolved_refs_and_accesses(
     snippet: &str,
     kind: TemplateSnippetKind,
-    locals: &[String],
+    locals: &[&str],
 ) -> (FxHashSet<String>, Vec<MemberAccess>) {
     let snippet = snippet.trim();
     if snippet.is_empty() {
@@ -230,6 +584,9 @@ pub fn collect_unresolved_refs_and_accesses(
     }
 
     let wrapped = wrap_snippet(snippet, kind, locals);
+    if !crate::nesting::fragment_within_limits(&wrapped) {
+        return (FxHashSet::default(), Vec::new());
+    }
     let allocator = Allocator::default();
     let parser_return = Parser::new(&allocator, &wrapped, SourceType::ts()).parse();
     let semantic_ret = SemanticBuilder::new().build(&parser_return.program);
@@ -258,6 +615,11 @@ pub fn collect_unresolved_refs_and_accesses(
 
     (unresolved_names, member_accesses)
 }
+
+/// The callee path prefix of a sink in template markup (`template.innerHTML`
+/// for Vue `v-html`, Svelte `{@html}` and Angular `[innerHTML]`). The span of
+/// such a sink covers its tag or attribute, not the exact sink expression.
+pub const TEMPLATE_SINK_CALLEE_PREFIX: &str = "template.";
 
 pub fn template_html_sink(snippet: &str, span_start: usize, span_end: usize) -> Option<SinkSite> {
     template_dom_sink("innerHTML", snippet, span_start, span_end)
@@ -297,7 +659,7 @@ fn template_dom_sink(
 
     Some(SinkSite {
         sink_shape: SinkShape::MemberAssign,
-        callee_path: format!("template.{property}"),
+        callee_path: format!("{TEMPLATE_SINK_CALLEE_PREFIX}{property}"),
         arg_index: 0,
         arg_is_non_literal: true,
         arg_kind,
@@ -308,10 +670,13 @@ fn template_dom_sink(
         object_property_keys_complete: false,
         arg_idents,
         arg_source_paths: Vec::new(),
+        arg_reads_only_identifiers: false,
         span_start: u32::try_from(span_start).ok()?,
         span_end: u32::try_from(span_end).ok()?,
         url_arg_literal: None,
         url_shape: None,
+        call_options: None,
+        callee_root_local: false,
     })
 }
 
@@ -324,6 +689,9 @@ fn with_parsed_template_expression<R>(
         return None;
     }
     let wrapped = format!("const __f_tpl_sink = ({snippet});");
+    if !crate::nesting::fragment_within_limits(&wrapped) {
+        return None;
+    }
     let allocator = Allocator::default();
     let parser_return = Parser::new(&allocator, &wrapped, SourceType::ts()).parse();
     let Statement::VariableDeclaration(decl) = parser_return.program.body.first()? else {
@@ -502,7 +870,40 @@ fn remap_object_name(
     None
 }
 
-fn wrap_snippet(snippet: &str, kind: TemplateSnippetKind, locals: &[String]) -> String {
+/// The locals in `locals` that `snippet` names, in order.
+///
+/// Each local becomes a declaration in the wrapped snippet, and a template
+/// can hold many snippets inside a scope with many locals. A local that the
+/// snippet does not name cannot change how its references resolve, so only
+/// the named locals are declared and passed to the markup extractor. A Svelte `$name` store read names `name`.
+/// A snippet with a non-ASCII character or a backslash (a Unicode escape in
+/// an identifier) keeps every local, because the word scan below reads ASCII
+/// identifiers only.
+pub fn named_locals<'l>(snippet: &str, locals: &'l [String]) -> Vec<&'l str> {
+    if locals.is_empty() {
+        return Vec::new();
+    }
+    if !snippet.is_ascii() || snippet.contains('\\') {
+        return locals.iter().map(String::as_str).collect();
+    }
+    let mut words: FxHashSet<&str> = FxHashSet::default();
+    for word in snippet
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '$'))
+        .filter(|word| !word.is_empty())
+    {
+        words.insert(word);
+        if let Some(store) = word.strip_prefix('$') {
+            words.insert(store);
+        }
+    }
+    locals
+        .iter()
+        .map(String::as_str)
+        .filter(|local| words.contains(local))
+        .collect()
+}
+
+fn wrap_snippet(snippet: &str, kind: TemplateSnippetKind, locals: &[&str]) -> String {
     let mut wrapped = String::new();
     if !locals.is_empty() {
         wrapped.push_str("const __f_tpl_local = undefined;\n");
@@ -523,6 +924,11 @@ fn wrap_snippet(snippet: &str, kind: TemplateSnippetKind, locals: &[String]) -> 
             wrapped.push_str("(() => {\n");
             wrapped.push_str(snippet);
             wrapped.push_str("\n})();\n");
+        }
+        TemplateSnippetKind::Parameters => {
+            wrapped.push('(');
+            wrapped.push_str(snippet);
+            wrapped.push_str(") => {};\n");
         }
     }
 
@@ -602,6 +1008,18 @@ mod tests {
         );
 
         assert!(usage.is_empty());
+    }
+
+    #[test]
+    fn named_locals_keeps_the_locals_that_the_snippet_names() {
+        let locals = ["other", "item", "count", "item2"].map(str::to_string);
+        assert_eq!(
+            named_locals("$item.name + count(item2)", &locals),
+            ["item", "count", "item2"]
+        );
+        assert!(named_locals("helper(1)", &locals).is_empty());
+        assert_eq!(named_locals("caf\u{e9}(item)", &locals), locals);
+        assert_eq!(named_locals("\\u0069tem", &locals), locals);
     }
 
     #[test]

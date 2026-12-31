@@ -21,6 +21,7 @@ const FAST_COMMANDS = [
   ["npm", ["run", "check:knowledge-architecture"]],
   ["npm", ["run", "check:agent-adapters"]],
   ["cargo", ["fallow", "size", "--base", "origin/main", "--fail-on-growth", "--quiet"]],
+  ["cargo", ["fallow", "size", "--staged", "--fail-on-growth", "--quiet"]],
   ["node", ["scripts/changelog-fragments.mjs", "check", "--base", "origin/main"]],
   ["cargo", ["fmt", "--all", "--", "--check"]],
   ["cargo", ["clippy", "--workspace", "--all-targets", "--", "-D", "warnings"]],
@@ -41,15 +42,14 @@ const FAST_COMMANDS = [
   ["npm", ["run", "lint:js"]],
   ["npm", ["run", "fmt:js:check"]],
   ["npm", ["run", "generate:contracts:check"]],
-  [
-    "cargo",
-    ["fallow", "check", "--baseline", "cargo-fallow-baseline.json", "--fail-on-issues", "--quiet"],
-  ],
+  ["sh", ["scripts/hook-cargo-fallow.sh", "origin/main", "upstream/main"]],
   ["npm", ["run", "check:emitted-versions"]],
   ["npm", ["run", "check:conformance-fixtures"]],
   ["sh", ["scripts/hook-file-length.sh", "origin/main"]],
   ["node", ["--test", "scripts/workflow-policy.test.mjs"]],
   ["npm", ["run", "check:miri-fs-tests"]],
+  ["npm", ["run", "check:host-reads"]],
+  ["npm", ["run", "check:tsconfig-reads"]],
 ];
 
 const FULL_ONLY_COMMANDS = [
@@ -57,10 +57,15 @@ const FULL_ONLY_COMMANDS = [
   ["node", ["--test", ".github/scripts/*.test.mjs"]],
   ["npm", ["--prefix", "npm/fallow", "test"]],
   ["npm", ["--prefix", "npm/fallow-similar-code", "test"]],
+  [
+    "cargo",
+    ["build", "--locked", "--workspace", "--bin", "fallow-connect", "--bin", "fallow-coverage"],
+  ],
   ["cargo", ["test", "--workspace", "--lib", "--bins", "--tests", "--examples"]],
+  ["npm", ["run", "check:self-analysis"]],
   ["npm", ["run", "check:coverage-producers"]],
   ["npm", ["run", "check:semantic-clone-conformance"]],
-  ["npm", ["run", "check:dupes-accuracy"]],
+  ["npm", ["run", "check:duplication-accuracy"]],
   ["cargo", ["check", "--workspace", "--benches"]],
   ["cargo", ["doc", "--workspace", "--no-deps", "--document-private-items"]],
   ["npm", ["--prefix", "crates/napi", "run", "build:debug"]],
@@ -153,6 +158,25 @@ test("the base ref steps run when the base ref exists", () => {
   assert.ok(executed.includes("Large file growth"));
   assert.ok(executed.includes("Changelog fragments"));
   assert.ok(executed.includes("File length"));
+});
+
+test("the staged growth step runs without the base ref", () => {
+  const executed = [];
+  const exitCode = runVerification("fast", {
+    assertInstall: () => {},
+    hasRef: () => false,
+    runCommand: (command) => {
+      executed.push(command);
+      return 0;
+    },
+    write: () => {},
+  });
+
+  assert.equal(exitCode, 0);
+  // `--base` compares only commits, so staged growth needs its own step.
+  const staged = executed.find(({ label }) => label === "Staged file growth");
+  assert.ok(staged, "verify:fast has no staged file growth step");
+  assert.deepEqual(staged.args, ["fallow", "size", "--staged", "--fail-on-growth", "--quiet"]);
 });
 
 test("the base ref steps are skipped when the base ref is missing", () => {

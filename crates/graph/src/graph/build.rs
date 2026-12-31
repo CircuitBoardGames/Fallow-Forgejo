@@ -1,18 +1,54 @@
 //! Phase 1 (populate_edges) and Phase 2 (populate_references) of graph construction.
 
+use std::path::PathBuf;
+
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::resolve::InlineLoaderRequest;
 use crate::resolve::{ResolveResult, ResolvedImport, ResolvedModule};
 use fallow_types::discover::{DiscoveredFile, FileId};
 use fallow_types::extract::{
-    ExportName, ImportLoadKind, ImportedName, ModuleLoadMechanism, SemanticFact, VisibilityTag,
+    ExportName, ImportLoadKind, ImportedName, ModuleLoadMechanism, SemanticFact,
 };
 
+use super::entry_marks::untracked_load_targets;
+use super::import_elision::{BindingUse, BindingUses};
 use super::narrowing::{AttachContext, ReferenceDedup, attach_symbol_reference};
+use super::symbols::{SymId, SymbolArena};
 use super::types::{ExportSymbol, ReExportEdge};
 use super::types::{ModuleNode, ReferencePathInterner};
-use super::{EagerPackageImport, Edge, ImportedSymbol, ModuleGraph};
+use super::{EagerPackageImport, EdgeTable, ImportedNameRef, ImportedSymbolRef, ModuleGraph};
+
+impl ModuleGraph {
+    /// Build the effective export index and mark the entry points that
+    /// `includeEntryExports` covers.
+    ///
+    /// An entry point that a dynamic import, an import pattern or a
+    /// `require()` loads stays unmarked. The namespace re-export pass reads
+    /// only static ES import bindings, so it cannot list the member reads of
+    /// such a module object, and the entry keeps crediting its namespace
+    /// re-exports in full.
+    pub(super) fn index_exports(
+        &mut self,
+        resolved_modules: &[ResolvedModule],
+        consumer_checked: &FxHashSet<FileId>,
+    ) {
+        self.effective_exports =
+            super::effective_exports::EffectiveExportIndex::build(resolved_modules);
+        if consumer_checked.is_empty() {
+            return;
+        }
+        let untracked_loads = untracked_load_targets(resolved_modules);
+        for file_id in consumer_checked {
+            if untracked_loads.contains(file_id) {
+                continue;
+            }
+            if let Some(module) = self.modules.get_mut(file_id.0 as usize) {
+                module.set_consumer_checked();
+            }
+        }
+    }
+}
 
 pub(super) struct PopulateEdgesInput<'a> {
     pub(super) files: &'a [DiscoveredFile],
@@ -42,11 +78,25 @@ struct EdgeAccumulator<'a> {
     type_only_package_usage: FxHashMap<String, Vec<FileId>>,
     asset_package_usage: FxHashMap<String, Vec<FileId>>,
     eager_package_imports: FxHashMap<FileId, Vec<EagerPackageImport>>,
+    external_files: FxHashMap<FileId, Vec<PathBuf>>,
     namespace_imported: fixedbitset::FixedBitSet,
     total_capacity: usize,
 }
 
 impl EdgeAccumulator<'_> {
+    /// Records `target` of an import of `file_id` when it is a file on disk
+    /// without a graph node, for example a JSON file.
+    fn record_external_file(&mut self, file_id: FileId, target: &ResolveResult) {
+        if let ResolveResult::ExternalFile(path) = target
+            && path.is_absolute()
+        {
+            self.external_files
+                .entry(file_id)
+                .or_default()
+                .push(path.clone());
+        }
+    }
+
     /// The inline loader request that `source` resolved through to `target`,
     /// or `None` when `source` resolved as a plain path.
     fn loader_request<'s>(
@@ -148,39 +198,51 @@ fn record_package_usage(
     }
 }
 
-/// Process a single resolved import (static or dynamic), adding it to the edge map.
+/// Record a static import for an edge test.
 ///
-/// Internal module imports create an `ImportedSymbol` entry grouped by target.
+/// Internal module imports create a binding grouped by target.
 /// Namespace imports are also recorded in the namespace-imported bitset.
 /// npm package imports are recorded in the package usage maps.
-fn collect_import_edge(
-    import: &ResolvedImport,
+#[cfg(test)]
+fn collect_import_edge<'a>(
+    import: &'a ResolvedImport,
     file_id: FileId,
-    edges_by_target: &mut FxHashMap<FileId, Vec<ImportedSymbol>>,
+    pending: &mut Vec<(FileId, ImportedSymbolRef<'a>)>,
     acc: &mut EdgeAccumulator<'_>,
 ) {
     collect_import_edge_with_kind(
         import,
         file_id,
         ImportLoadKind::Static,
-        edges_by_target,
+        &BindingUses::unknown(&FxHashSet::default()),
+        pending,
         acc,
     );
 }
 
-/// [`collect_import_edge`] for an edge whose target loads as `load_kind`.
-fn collect_import_edge_with_kind(
-    import: &ResolvedImport,
+/// Collect one resolved import whose target loads as `load_kind`. Internal
+/// module imports create a binding grouped by target, and npm
+/// package imports are recorded in the package usage maps. `uses` tells how
+/// the importer uses each import binding.
+fn collect_import_edge_with_kind<'a>(
+    import: &'a ResolvedImport,
     file_id: FileId,
     load_kind: ImportLoadKind,
-    edges_by_target: &mut FxHashMap<FileId, Vec<ImportedSymbol>>,
+    uses: &BindingUses<'_>,
+    pending: &mut Vec<(FileId, ImportedSymbolRef<'a>)>,
     acc: &mut EdgeAccumulator<'_>,
 ) {
+    let load_kind = if import.target.is_build_time_package() {
+        ImportLoadKind::BuildTime
+    } else {
+        load_kind
+    };
     let loader = LoaderEdge::new(
         acc.loader_request(&import.info.source, &import.target)
             .as_ref(),
         load_kind,
     );
+    acc.record_external_file(file_id, &import.target);
     if let Some(package_name) = import.target.package_usage_name() {
         record_package_import(
             acc,
@@ -197,40 +259,44 @@ fn collect_import_edge_with_kind(
         // imported bindings name loader output, not resource exports. Credit
         // the whole resource, like a dynamic import pattern match.
         let (imported_name, local_name) = if loader.through_loader {
-            (ImportedName::Namespace, String::new())
+            (ImportedNameRef::Namespace, "")
         } else {
             (
-                import.info.imported_name.clone(),
-                import.info.local_name.clone(),
+                ImportedNameRef::from(import.info.imported_name()),
+                import.info.local_name(),
             )
         };
-        if matches!(imported_name, ImportedName::Namespace) {
+        if matches!(imported_name, ImportedNameRef::Namespace) {
             record_namespace_import(target_id, &mut acc.namespace_imported, acc.total_capacity);
         }
-        edges_by_target
-            .entry(target_id)
-            .or_default()
-            .push(ImportedSymbol {
+        let binding_use = uses.of_binding(local_name);
+        pending.push((
+            target_id,
+            ImportedSymbolRef {
                 imported_name,
                 local_name,
                 import_span: import.info.span,
                 is_type_only: import.info.is_type_only,
                 is_type_only_star: import.info.is_type_only_star,
+                is_augmentation: false,
                 mechanism: if import.target.is_commonjs_require() {
                     ModuleLoadMechanism::CommonJsRequire
                 } else {
                     ModuleLoadMechanism::EsModule
                 },
                 load_kind: loader.load_kind,
-            });
+                binding_use,
+            },
+        ));
     }
 }
 
 /// Record the package side of an import or a re-export of `specifier`.
 ///
 /// Every import uses the package. An import through an asset loader reads a
-/// file of the package at build time, so it is also recorded as a build-time
-/// use. A static value import that runs the package is startup weight.
+/// file of the package at build time, and a macro import runs the package at
+/// build time, so both are also recorded as a build-time use.
+/// A static value import that runs the package is startup weight.
 fn record_package_import(
     acc: &mut EdgeAccumulator<'_>,
     package_name: &str,
@@ -240,7 +306,11 @@ fn record_package_import(
     loader: LoaderEdge,
 ) {
     record_package_usage(acc, package_name, file_id, is_type_only);
-    if loader.load_kind == ImportLoadKind::AssetReference && !is_type_only {
+    let build_time = matches!(
+        loader.load_kind,
+        ImportLoadKind::AssetReference | ImportLoadKind::BuildTime
+    );
+    if build_time && !is_type_only {
         acc.asset_package_usage
             .entry(package_name.to_owned())
             .or_default()
@@ -272,8 +342,8 @@ fn record_eager_package_import(
     });
 }
 
-/// The load kinds that extraction recorded for dynamic imports and patterns
-/// whose kind differs from the default of their list, keyed by span start.
+/// The load kinds that extraction recorded for imports and patterns whose
+/// kind differs from the default of their list, keyed by span start.
 fn import_load_kind_overrides(resolved: &ResolvedModule) -> FxHashMap<u32, ImportLoadKind> {
     resolved
         .semantic_facts
@@ -303,19 +373,22 @@ fn pattern_load_kind(
         .unwrap_or(ImportLoadKind::DynamicPattern)
 }
 
-/// Collect edges from a resolved module's static imports, re-exports, dynamic imports,
-/// and dynamic import patterns into a grouped edge map.
-///
-/// Returns the grouped edges sorted by target `FileId` for deterministic ordering.
-fn collect_edges_for_module(
-    resolved: &ResolvedModule,
+/// Collect one module in import order. The caller reuses the buffer for the next module.
+fn collect_module_symbols<'a>(
+    resolved: &'a ResolvedModule,
     file_id: FileId,
     acc: &mut EdgeAccumulator<'_>,
-) -> Vec<(FileId, Vec<ImportedSymbol>)> {
-    let mut edges_by_target: FxHashMap<FileId, Vec<ImportedSymbol>> = FxHashMap::default();
+    pending: &mut Vec<(FileId, ImportedSymbolRef<'a>)>,
+) {
+    let load_kind_overrides = import_load_kind_overrides(resolved);
+    let reads = &BindingUses::of(resolved);
 
     for import in &resolved.resolved_imports {
-        collect_import_edge(import, file_id, &mut edges_by_target, acc);
+        let load_kind = load_kind_overrides
+            .get(&import.info.span.start)
+            .copied()
+            .unwrap_or(ImportLoadKind::Static);
+        collect_import_edge_with_kind(import, file_id, load_kind, reads, pending, acc);
     }
 
     for re_export in &resolved.re_exports {
@@ -324,6 +397,7 @@ fn collect_edges_for_module(
                 .as_ref(),
             ImportLoadKind::Static,
         );
+        acc.record_external_file(file_id, &re_export.target);
         if let Some(package_name) = re_export.target.package_usage_name() {
             record_package_import(
                 acc,
@@ -340,106 +414,172 @@ fn collect_edges_for_module(
             // edge credits the whole resource, the same as a loader import.
             let imported_name = if loader.through_loader {
                 record_namespace_import(target_id, &mut acc.namespace_imported, acc.total_capacity);
-                ImportedName::Namespace
+                ImportedNameRef::Namespace
             } else {
-                ImportedName::SideEffect
+                ImportedNameRef::SideEffect
             };
-            edges_by_target
-                .entry(target_id)
-                .or_default()
-                .push(ImportedSymbol {
+            pending.push((
+                target_id,
+                ImportedSymbolRef {
                     imported_name,
-                    local_name: String::new(),
+                    local_name: "",
                     import_span: oxc_span::Span::new(0, 0),
                     is_type_only: re_export.info.is_type_only,
                     is_type_only_star: false,
+                    is_augmentation: false,
                     mechanism: ModuleLoadMechanism::EsModule,
                     load_kind: loader.load_kind,
-                });
+                    binding_use: BindingUse::Value,
+                },
+            ));
         }
     }
 
-    let load_kind_overrides = import_load_kind_overrides(resolved);
+    // A module augmentation of a project file credits the exports that it
+    // merges into, as a type-only import of each declared name would
+    // (issue #6547). The edge is type-only, so cycle detection skips it.
+    // An augmentation of an npm package already credits the package in
+    // extraction, so only project targets are collected here. A dotted name
+    // (`Plugins.Options`) names a namespace member; the member pass of the
+    // analysis credits it.
+    for augmentation in &resolved.resolved_augmentations {
+        let Some(target_id) = augmentation.target.internal_file_id() else {
+            continue;
+        };
+        let imported_name = ImportedNameRef::from(augmentation.info.imported_name());
+        if matches!(imported_name, ImportedNameRef::Named(name) if name.contains('.')) {
+            continue;
+        }
+        pending.push((
+            target_id,
+            ImportedSymbolRef {
+                imported_name,
+                local_name: "",
+                import_span: augmentation.info.span,
+                is_type_only: true,
+                is_type_only_star: false,
+                is_augmentation: true,
+                mechanism: ModuleLoadMechanism::EsModule,
+                load_kind: ImportLoadKind::Static,
+                binding_use: BindingUse::TypeOnly,
+            },
+        ));
+    }
+
     for import in &resolved.resolved_dynamic_imports {
         let load_kind = load_kind_overrides
             .get(&import.info.span.start)
             .copied()
             .unwrap_or(ImportLoadKind::Dynamic);
-        collect_import_edge_with_kind(import, file_id, load_kind, &mut edges_by_target, acc);
+        collect_import_edge_with_kind(import, file_id, load_kind, reads, pending, acc);
     }
 
-    // Patterns from `import()`, `import.meta.glob`, and `require.context` each
-    // resolve to a set of target files. A single importer can hold many patterns
-    // whose match sets overlap heavily, so duplicate matches would otherwise add
-    // redundant namespace symbols and references. Deduplicate by target and load
-    // mechanism: matches with the same mechanism carry no additional information,
-    // while ESM and CommonJS matches must remain distinct for mock-aware coverage.
-    // The set is per-file, so different importers still create their own edges.
-    //
-    // The load kind is part of the key too: an eager `import.meta.glob` and a
-    // lazy template `import()` that match the same file must both stay, so the
-    // eager match keeps the target on the startup path.
-    let mut credited_pattern_targets: FxHashSet<(FileId, ModuleLoadMechanism, ImportLoadKind)> =
-        FxHashSet::default();
-    for (pattern, matched_ids) in &resolved.resolved_dynamic_patterns {
-        let load_kind = pattern_load_kind(pattern, &load_kind_overrides);
-        for target_id in matched_ids {
-            if !credited_pattern_targets.insert((*target_id, pattern.mechanism, load_kind)) {
-                continue;
-            }
-            record_namespace_import(*target_id, &mut acc.namespace_imported, acc.total_capacity);
-            edges_by_target
-                .entry(*target_id)
-                .or_default()
-                .push(ImportedSymbol {
-                    imported_name: ImportedName::Namespace,
-                    local_name: String::new(),
-                    import_span: oxc_span::Span::new(0, 0),
-                    is_type_only: false,
-                    is_type_only_star: false,
-                    mechanism: pattern.mechanism,
-                    load_kind,
-                });
+    for (target_id, mechanism, load_kind, imported_name) in
+        pattern_targets(resolved, &load_kind_overrides)
+    {
+        if matches!(imported_name, ImportedName::Namespace) {
+            record_namespace_import(target_id, &mut acc.namespace_imported, acc.total_capacity);
         }
+        pending.push((
+            target_id,
+            ImportedSymbolRef {
+                imported_name: ImportedNameRef::from(imported_name),
+                local_name: "",
+                import_span: oxc_span::Span::new(0, 0),
+                is_type_only: false,
+                is_type_only_star: false,
+                is_augmentation: false,
+                mechanism,
+                load_kind,
+                binding_use: BindingUse::Value,
+            },
+        ));
     }
+}
 
-    let mut sorted: Vec<_> = edges_by_target.into_iter().collect();
-    sorted.sort_by_key(|(target_id, _)| target_id.0);
-    sorted
+/// Overlapping globs share a symbol only when the target, mechanism, load kind and name match.
+fn pattern_targets<'a>(
+    resolved: &'a ResolvedModule,
+    overrides: &FxHashMap<u32, ImportLoadKind>,
+) -> impl Iterator<
+    Item = (
+        FileId,
+        ModuleLoadMechanism,
+        ImportLoadKind,
+        &'a ImportedName,
+    ),
+> {
+    let mut seen = FxHashSet::default();
+    resolved
+        .resolved_dynamic_patterns
+        .iter()
+        .flat_map(move |(pattern, targets)| {
+            let kind = pattern_load_kind(pattern, overrides);
+            targets
+                .iter()
+                .map(move |&id| (id, pattern.mechanism, kind, &pattern.imported_name))
+        })
+        .filter(move |key| seen.insert(*key))
+}
+
+/// Count only internal imports. A sum of raw glob matches can far exceed the number of symbols.
+fn symbol_count(module: &ResolvedModule) -> usize {
+    let direct = module
+        .resolved_imports
+        .iter()
+        .chain(&module.resolved_dynamic_imports)
+        .chain(&module.resolved_augmentations)
+        .map(|import| &import.target)
+        .chain(module.re_exports.iter().map(|export| &export.target))
+        .filter(|target| target.internal_file_id().is_some())
+        .count();
+    if module.resolved_dynamic_patterns.is_empty() {
+        return direct;
+    }
+    direct + pattern_targets(module, &import_load_kind_overrides(module)).count()
 }
 
 /// Build a `ModuleNode` for a file, including exports, re-export edges, and metadata.
-fn build_module_node(
-    files: &[DiscoveredFile],
+fn build_module_node<'a>(
+    input: &PopulateEdgesInput<'_>,
     file: &DiscoveredFile,
-    module_by_id: &FxHashMap<FileId, &ResolvedModule>,
-    entry_point_ids: &FxHashSet<FileId>,
-    edge_range: std::ops::Range<usize>,
+    resolved: Option<&'a ResolvedModule>,
+    edge_range: std::ops::Range<u32>,
+    arena: &mut SymbolArena,
+    names: &mut FxHashMap<&'a str, SymId>,
 ) -> (ModuleNode, NamespaceFeatures) {
-    let resolved = module_by_id.get(&file.id).copied();
-
     let mut exports = build_export_symbols(resolved);
     if let Some(resolved) = resolved {
         append_named_re_export_stubs(&mut exports, resolved);
     }
 
     let has_cjs_exports = resolved.is_some_and(|m| m.has_cjs_exports);
-    let (re_export_edges, has_namespace_re_exports) = build_re_export_edges(files, resolved);
+    let (re_export_edges, has_namespace_re_exports) =
+        build_re_export_edges(input.files, resolved, arena, names);
     let has_namespace_aliases = resolved.is_some_and(|m| !m.namespace_object_aliases.is_empty());
 
+    let mut node = ModuleNode {
+        file_id: file.id,
+        path: file.path.clone(),
+        edge_start: edge_range.start,
+        edge_end: edge_range.end,
+        exports,
+        re_exports: re_export_edges,
+        flags: ModuleNode::flags_from(
+            input.entry_point_ids.contains(&file.id),
+            false,
+            has_cjs_exports,
+        ),
+    };
+    if resolved.is_some_and(|m| {
+        m.semantic_facts
+            .iter()
+            .any(|fact| matches!(fact, SemanticFact::DecoratorMetadataReference(_)))
+    }) {
+        node.set_has_decorator_metadata();
+    }
     (
-        ModuleNode {
-            file_id: file.id,
-            path: file.path.clone(),
-            edge_range,
-            exports,
-            re_exports: re_export_edges,
-            flags: ModuleNode::flags_from(
-                entry_point_ids.contains(&file.id),
-                false,
-                has_cjs_exports,
-            ),
-        },
+        node,
         NamespaceFeatures {
             has_aliases: has_namespace_aliases,
             has_re_exports: has_namespace_re_exports,
@@ -450,26 +590,7 @@ fn build_module_node(
 /// Copy a resolved module's own exports into fresh `ExportSymbol` entries
 /// (references start empty; they are populated in Phase 2).
 fn build_export_symbols(resolved: Option<&ResolvedModule>) -> Vec<ExportSymbol> {
-    resolved
-        .map(|m| {
-            m.exports
-                .iter()
-                .map(|e| ExportSymbol {
-                    name: e.name.clone(),
-                    is_type_only: e.is_type_only,
-                    is_side_effect_used: e.is_side_effect_used,
-                    visibility: e.visibility,
-                    expected_unused_reason: e.expected_unused_reason.clone(),
-                    deprecated: e.deprecated,
-                    deprecated_reason: e.deprecated_reason.clone(),
-                    span: e.span,
-                    references: Vec::new(),
-                    reference_paths: Vec::new(),
-                    members: e.members.clone(),
-                })
-                .collect()
-        })
-        .unwrap_or_default()
+    resolved.map_or_default(|m| m.exports.iter().map(ExportSymbol::from_export).collect())
 }
 
 /// Add a synthetic `ExportSymbol` for each named re-export that does not already
@@ -542,19 +663,12 @@ fn push_re_export_stub(
     name: ExportName,
     re_export: &crate::resolve::ResolvedReExport,
 ) {
-    exports.push(ExportSymbol {
-        name,
-        is_type_only: re_export.info.is_type_only,
-        is_side_effect_used: false,
-        visibility: VisibilityTag::None,
-        expected_unused_reason: None,
-        span: re_export.info.span,
-        references: Vec::new(),
-        reference_paths: Vec::new(),
-        members: Vec::new(),
-        deprecated: false,
-        deprecated_reason: None,
-    });
+    let mut symbol = ExportSymbol::new(name, re_export.info.is_type_only, re_export.info.span);
+    symbol.visibility = re_export.info.visibility;
+    if let Some(reason) = &re_export.info.expected_unused_reason {
+        symbol.set_expected_unused_reason(reason);
+    }
+    exports.push(symbol);
 }
 
 /// Build the internal re-export edge list for a module (external re-export
@@ -563,9 +677,11 @@ fn push_re_export_stub(
 /// A re-export through a webpack inline loader is dropped too. The loader
 /// replaces the exports of its resource, so the re-exported names do not name
 /// resource exports. The module edge credits the whole resource instead.
-fn build_re_export_edges(
+fn build_re_export_edges<'a>(
     files: &[DiscoveredFile],
-    resolved: Option<&ResolvedModule>,
+    resolved: Option<&'a ResolvedModule>,
+    arena: &mut SymbolArena,
+    names: &mut FxHashMap<&'a str, SymId>,
 ) -> (Vec<ReExportEdge>, bool) {
     let Some(resolved) = resolved else {
         return (Vec::new(), false);
@@ -579,14 +695,25 @@ fn build_re_export_edges(
             if target_id.is_some_and(|id| loader_request(files, &re.info.source, id).is_some()) {
                 return None;
             }
-            has_namespace_re_exports |=
-                re.info.imported_name == "*" && re.info.exported_name != "*";
-            target_id.map(|target_id| ReExportEdge {
-                source_file: target_id,
-                imported_name: re.info.imported_name.clone(),
-                exported_name: re.info.exported_name.clone(),
-                is_type_only: re.info.is_type_only,
-                span: re.info.span,
+            has_namespace_re_exports |= (re.info.imported_name == "*"
+                && re.info.exported_name != "*")
+                || target_id
+                    .and_then(|id| file_path(files, id))
+                    .is_some_and(|target| re_exports_class_map(&re.info.imported_name, target));
+            target_id.map(|target_id| {
+                let imported_name = arena.intern(&re.info.imported_name, names);
+                let exported_name = if re.info.exported_name == re.info.imported_name {
+                    imported_name
+                } else {
+                    arena.intern(&re.info.exported_name, names)
+                };
+                ReExportEdge {
+                    source_file: target_id,
+                    imported_name,
+                    exported_name,
+                    is_type_only: re.info.is_type_only,
+                    span: re.info.span,
+                }
             })
         })
         .collect();
@@ -606,9 +733,15 @@ impl ModuleGraph {
         let test_entry_point_ids = input.test_entry_point_ids;
         let module_count = input.module_count;
         let total_capacity = input.total_capacity;
-        let mut all_edges = Vec::new();
+        let symbol_count = module_by_id
+            .values()
+            .map(|module| symbol_count(module))
+            .fold(0_usize, usize::saturating_add);
+        let mut all_edges = EdgeTable::with_capacity(symbol_count);
+        let mut names = FxHashMap::default();
+        let mut pending = Vec::new();
         let mut modules = Vec::with_capacity(module_count);
-        let mut reverse_deps = vec![Vec::new(); total_capacity];
+        let mut statement_spans = Vec::new();
         let mut namespace_features = NamespaceFeatures::default();
         let mut acc = EdgeAccumulator {
             files,
@@ -616,61 +749,75 @@ impl ModuleGraph {
             type_only_package_usage: FxHashMap::default(),
             asset_package_usage: FxHashMap::default(),
             eager_package_imports: FxHashMap::default(),
+            external_files: FxHashMap::default(),
             namespace_imported: fixedbitset::FixedBitSet::with_capacity(total_capacity),
             total_capacity,
         };
 
+        let mut edge_end = 0;
         for file in files {
-            let edge_start = all_edges.len();
+            let edge_start = edge_end;
 
-            if let Some(resolved) = module_by_id.get(&file.id) {
-                let sorted_edges = collect_edges_for_module(resolved, file.id, &mut acc);
-
-                for (target_id, symbols) in sorted_edges {
-                    all_edges.push(Edge {
-                        source: file.id,
-                        target: target_id,
-                        symbols,
-                    });
-
-                    if (target_id.0 as usize) < reverse_deps.len() {
-                        reverse_deps[target_id.0 as usize].push(file.id);
+            let resolved = module_by_id.get(&file.id).copied();
+            if let Some(resolved) = resolved {
+                statement_spans.extend(resolved.multiline_statement_spans.iter().map(|&span| {
+                    super::StatementSpan {
+                        file: file.id,
+                        span,
                     }
-                }
+                }));
+                collect_module_symbols(resolved, file.id, &mut acc, &mut pending);
+                all_edges.append_module(file.id, &mut pending, &mut names);
             }
 
-            let edge_end = all_edges.len();
+            let Ok(end) = u32::try_from(all_edges.len()) else {
+                panic!("the graph supports at most u32::MAX edges");
+            };
+            edge_end = end;
 
             let (module, features) = build_module_node(
-                files,
+                input,
                 file,
-                module_by_id,
-                entry_point_ids,
+                resolved,
                 edge_start..edge_end,
+                &mut all_edges.arena,
+                &mut names,
             );
             namespace_features.has_aliases |= features.has_aliases;
             namespace_features.has_re_exports |= features.has_re_exports;
             modules.push(module);
         }
 
+        drop(names);
+        all_edges.arena.shrink_to_fit();
         (
             Self {
                 modules,
+                statement_spans,
+                reverse_deps: super::reverse_deps::ReverseDeps::build(
+                    total_capacity,
+                    &all_edges.headers,
+                ),
                 edges: all_edges,
                 package_usage: acc.package_usage,
                 type_only_package_usage: acc.type_only_package_usage,
                 asset_package_usage: acc.asset_package_usage,
                 eager_package_imports: acc.eager_package_imports,
+                external_files: acc.external_files,
                 entry_points: entry_point_ids.clone(),
                 runtime_entry_points: runtime_entry_point_ids.clone(),
                 test_entry_points: test_entry_point_ids.clone(),
+                support_entry_points: FxHashSet::default(),
+                ambient_script_entry_points: FxHashSet::default(),
                 test_reachability_index: super::TestReachabilityIndex::default(),
                 reference_paths: Vec::new(),
                 reference_routes: super::types::ReferenceRoutes::default(),
-                reverse_deps,
                 namespace_imported: acc.namespace_imported,
                 re_export_cycles: Vec::new(),
+                namespace_escapes: Vec::new(),
                 effective_exports: super::effective_exports::EffectiveExportIndex::default(),
+                decorator_metadata_elision: FxHashMap::default(),
+                no_discovered_symlinks: false,
             },
             namespace_features,
         )
@@ -700,22 +847,21 @@ impl ModuleGraph {
         let mut dedup = ReferenceDedup::default();
         let mut export_indices: FxHashMap<usize, ExportNameIndex> = FxHashMap::default();
         let mut whole_module_targets = super::re_exports::WholeModuleObservations::default();
-        for edge_idx in 0..self.edges.len() {
-            let source_id = self.edges[edge_idx].source;
-            let target_id = self.edges[edge_idx].target;
+        let forward_only = super::narrowing::ForwardOnlyImportBindings::build(module_by_id);
+        for edge in self.edges.iter() {
+            let source_id = edge.source;
+            let target_id = edge.target;
             let target_idx = target_id.0 as usize;
             if target_idx >= self.modules.len() {
                 continue;
             }
-            for sym_idx in 0..self.edges[edge_idx].symbols.len() {
-                let sym = &self.edges[edge_idx].symbols[sym_idx];
-                if matches!(sym.imported_name, ImportedName::SideEffect) {
-                    // Preserve the direct path interned by `attach_symbol_reference`.
-                    // Side-effect imports affect reachability but never reference an
-                    // export, so building the target's name index cannot change output.
-                    let _ = reference_paths.direct(target_id, sym.mechanism);
+            for binding in edge.symbols.bindings {
+                if binding.is_side_effect() {
+                    // A side-effect import needs a direct path but no export lookup or name.
+                    let _ = reference_paths.direct(target_id, binding.mechanism());
                     continue;
                 }
+                let sym = binding.resolve(&self.edges.arena);
                 let module = &mut self.modules[target_idx];
                 let export_index = export_indices
                     .entry(target_idx)
@@ -729,13 +875,14 @@ impl ModuleGraph {
                 attach_symbol_reference(
                     module,
                     source_id,
-                    sym,
+                    &sym,
                     reference_paths,
                     AttachContext {
                         module_by_id,
                         entry_point_ids,
                         export_index,
                         effective_exports: &self.effective_exports,
+                        forward_only: &forward_only,
                         dedup: &mut dedup,
                         whole_module_targets: &mut whole_module_targets,
                     },
@@ -762,13 +909,23 @@ pub(super) fn is_css_module_path(path: &std::path::Path) -> bool {
             .is_some_and(|ext| matches!(ext, "css" | "scss" | "sass" | "less"))
 }
 
+/// Whether a re-export of `imported_name` from `source` forwards the class
+/// map of a CSS Module: `export { default as ui } from './ui.module.css'`.
+///
+/// The default of a CSS Module is the class map object, so the namespace
+/// re-export pass credits the classes that consumers of the re-exported name
+/// read, as it does for `export * as ui` (issue #5162).
+fn re_exports_class_map(imported_name: &str, source: &std::path::Path) -> bool {
+    imported_name == DEFAULT_EXPORT_NAME && is_css_module_stylesheet(source)
+}
+
 /// Check if a path is a CSS Module stylesheet in any syntax the extractor
 /// treats as one: `.module.css`, `.module.scss`, `.module.sass` or
 /// `.module.less`. This mirrors `fallow_extract`'s own `is_css_module_file`,
 /// which decides where the class-name export list comes from, so it answers
 /// "are this module's exports a class map?".
 ///
-fn is_css_module_stylesheet(path: &std::path::Path) -> bool {
+pub(super) fn is_css_module_stylesheet(path: &std::path::Path) -> bool {
     is_css_module_path(path)
 }
 
@@ -889,16 +1046,16 @@ impl ExportNameIndex {
     /// x } from './m'` binds the same export as `import x from './m'`), so it
     /// reads the default slot, unless the target spells `default` as an
     /// ordinary name.
-    pub(super) fn matches(&self, import: &ImportedName) -> &[usize] {
+    pub(super) fn matches(&self, import: ImportedNameRef<'_>) -> &[usize] {
         match import {
-            ImportedName::Named(name)
+            ImportedNameRef::Named(name)
                 if self.named_default.folds() && name == DEFAULT_EXPORT_NAME =>
             {
                 &self.default
             }
-            ImportedName::Named(name) => self.named.get(name).map_or(&[], Vec::as_slice),
-            ImportedName::Default => &self.default,
-            ImportedName::Namespace | ImportedName::SideEffect => &[],
+            ImportedNameRef::Named(name) => self.named.get(name).map_or(&[], Vec::as_slice),
+            ImportedNameRef::Default => &self.default,
+            ImportedNameRef::Namespace | ImportedNameRef::SideEffect => &[],
         }
     }
 }
@@ -908,22 +1065,10 @@ mod tests {
     use super::*;
     use crate::resolve::{ResolveResult, ResolvedImport, ResolvedModule};
     use fallow_types::discover::{DiscoveredFile, FileId};
-    use fallow_types::extract::ImportedName;
+    use fallow_types::extract::{ImportedName, VisibilityTag};
 
     fn make_export(name: ExportName) -> ExportSymbol {
-        ExportSymbol {
-            name,
-            is_type_only: false,
-            is_side_effect_used: false,
-            visibility: VisibilityTag::None,
-            expected_unused_reason: None,
-            span: oxc_span::Span::new(0, 0),
-            references: Vec::new(),
-            reference_paths: Vec::new(),
-            members: Vec::new(),
-            deprecated: false,
-            deprecated_reason: None,
-        }
+        ExportSymbol::new(name, false, oxc_span::Span::new(0, 0))
     }
 
     #[test]
@@ -936,17 +1081,10 @@ mod tests {
         ];
         let index = ExportNameIndex::build(&exports, NamedDefaultSpelling::IsDefaultExport);
 
-        assert_eq!(
-            index.matches(&ImportedName::Named("foo".to_string())),
-            &[0, 2]
-        );
-        assert_eq!(index.matches(&ImportedName::Named("bar".to_string())), &[3]);
-        assert_eq!(index.matches(&ImportedName::Default), &[1]);
-        assert!(
-            index
-                .matches(&ImportedName::Named("missing".to_string()))
-                .is_empty()
-        );
+        assert_eq!(index.matches(ImportedNameRef::Named("foo")), &[0, 2]);
+        assert_eq!(index.matches(ImportedNameRef::Named("bar")), &[3]);
+        assert_eq!(index.matches(ImportedNameRef::Default), &[1]);
+        assert!(index.matches(ImportedNameRef::Named("missing")).is_empty());
     }
 
     /// Issue #2374: `default` is one importable name however each side spells
@@ -962,14 +1100,11 @@ mod tests {
         ];
         let index = ExportNameIndex::build(&exports, NamedDefaultSpelling::IsDefaultExport);
 
-        assert_eq!(index.matches(&ImportedName::Default), &[1, 2]);
-        assert_eq!(
-            index.matches(&ImportedName::Named("default".to_string())),
-            &[1, 2]
-        );
+        assert_eq!(index.matches(ImportedNameRef::Default), &[1, 2]);
+        assert_eq!(index.matches(ImportedNameRef::Named("default")), &[1, 2]);
         // The default slot never leaks into an unrelated name lookup.
-        assert_eq!(index.matches(&ImportedName::Named("foo".to_string())), &[0]);
-        assert_eq!(index.matches(&ImportedName::Named("bar".to_string())), &[3]);
+        assert_eq!(index.matches(ImportedNameRef::Named("foo")), &[0]);
+        assert_eq!(index.matches(ImportedNameRef::Named("bar")), &[3]);
     }
 
     /// A module that only declares `export { x as default }` still answers a
@@ -979,11 +1114,8 @@ mod tests {
         let exports = vec![make_export(ExportName::Named("default".to_string()))];
         let index = ExportNameIndex::build(&exports, NamedDefaultSpelling::IsDefaultExport);
 
-        assert_eq!(index.matches(&ImportedName::Default), &[0]);
-        assert_eq!(
-            index.matches(&ImportedName::Named("default".to_string())),
-            &[0]
-        );
+        assert_eq!(index.matches(ImportedNameRef::Default), &[0]);
+        assert_eq!(index.matches(ImportedNameRef::Named("default")), &[0]);
     }
 
     /// Issue #2374 review: a CSS Module exports class names, so a class
@@ -1000,18 +1132,15 @@ mod tests {
         let index = ExportNameIndex::build(&exports, NamedDefaultSpelling::IsOrdinaryName);
 
         assert!(
-            index.matches(&ImportedName::Default).is_empty(),
+            index.matches(ImportedNameRef::Default).is_empty(),
             "a plain default import of a class map names no single class"
         );
         assert_eq!(
-            index.matches(&ImportedName::Named("default".to_string())),
+            index.matches(ImportedNameRef::Named("default")),
             &[0],
             "the class keeps its own string key"
         );
-        assert_eq!(
-            index.matches(&ImportedName::Named("primary".to_string())),
-            &[1]
-        );
+        assert_eq!(index.matches(ImportedNameRef::Named("primary")), &[1]);
     }
 
     /// Issue #2374 review round 2: the exception must cover every stylesheet
@@ -1093,8 +1222,8 @@ mod tests {
         ];
         let index = ExportNameIndex::build(&exports, NamedDefaultSpelling::IsDefaultExport);
 
-        assert!(index.matches(&ImportedName::Namespace).is_empty());
-        assert!(index.matches(&ImportedName::SideEffect).is_empty());
+        assert!(index.matches(ImportedNameRef::Namespace).is_empty());
+        assert!(index.matches(ImportedNameRef::SideEffect).is_empty());
     }
 
     #[test]
@@ -1106,70 +1235,28 @@ mod tests {
         exports.push(make_export(ExportName::Default));
         index.sync(&exports);
 
-        assert_eq!(
-            index.matches(&ImportedName::Named("foo".to_string())),
-            &[0, 1]
-        );
-        assert_eq!(index.matches(&ImportedName::Default), &[2]);
+        assert_eq!(index.matches(ImportedNameRef::Named("foo")), &[0, 1]);
+        assert_eq!(index.matches(ImportedNameRef::Default), &[2]);
     }
 
     #[test]
-    fn css_module_path_css() {
-        assert!(is_css_module_path(std::path::Path::new(
-            "Button.module.css"
-        )));
-    }
-
-    #[test]
-    fn css_module_path_scss() {
-        assert!(is_css_module_path(std::path::Path::new(
-            "Button.module.scss"
-        )));
-    }
-
-    #[test]
-    fn css_module_path_plain_css() {
-        assert!(!is_css_module_path(std::path::Path::new("Button.css")));
-    }
-
-    #[test]
-    fn css_module_path_ts() {
-        assert!(!is_css_module_path(std::path::Path::new(
-            "Button.module.ts"
-        )));
-    }
-
-    #[test]
-    fn css_module_path_less_is_matched() {
-        assert!(is_css_module_path(std::path::Path::new(
-            "Button.module.less"
-        )));
-    }
-
-    #[test]
-    fn css_module_path_nested_directory() {
-        assert!(is_css_module_path(std::path::Path::new(
-            "/project/src/components/Button.module.css"
-        )));
-    }
-
-    #[test]
-    fn css_module_path_no_extension() {
-        assert!(!is_css_module_path(std::path::Path::new("Button.module")));
-    }
-
-    #[test]
-    fn css_module_path_double_module() {
-        assert!(is_css_module_path(std::path::Path::new(
-            "Button.module.module.css"
-        )));
-    }
-
-    #[test]
-    fn record_namespace_import_within_bounds() {
-        let mut bitset = fixedbitset::FixedBitSet::with_capacity(4);
-        record_namespace_import(FileId(2), &mut bitset, 4);
-        assert!(bitset.contains(2));
+    fn css_module_path_matches_module_stylesheets_only() {
+        for (path, expected) in [
+            ("Button.module.css", true),
+            ("Button.module.scss", true),
+            ("Button.css", false),
+            ("Button.module.ts", false),
+            ("Button.module.less", true),
+            ("/project/src/components/Button.module.css", true),
+            ("Button.module", false),
+            ("Button.module.module.css", true),
+        ] {
+            assert_eq!(
+                is_css_module_path(std::path::Path::new(path)),
+                expected,
+                "{path}"
+            );
+        }
     }
 
     #[test]
@@ -1180,48 +1267,8 @@ mod tests {
     }
 
     #[test]
-    fn record_package_usage_non_type_only() {
-        let mut acc = EdgeAccumulator {
-            files: &[],
-            package_usage: FxHashMap::default(),
-            type_only_package_usage: FxHashMap::default(),
-            asset_package_usage: FxHashMap::default(),
-            eager_package_imports: FxHashMap::default(),
-            namespace_imported: fixedbitset::FixedBitSet::with_capacity(4),
-            total_capacity: 4,
-        };
-        record_package_usage(&mut acc, "react", FileId(0), false);
-        assert_eq!(acc.package_usage["react"], vec![FileId(0)]);
-        assert!(!acc.type_only_package_usage.contains_key("react"));
-    }
-
-    #[test]
-    fn record_package_usage_type_only() {
-        let mut acc = EdgeAccumulator {
-            files: &[],
-            package_usage: FxHashMap::default(),
-            type_only_package_usage: FxHashMap::default(),
-            asset_package_usage: FxHashMap::default(),
-            eager_package_imports: FxHashMap::default(),
-            namespace_imported: fixedbitset::FixedBitSet::with_capacity(4),
-            total_capacity: 4,
-        };
-        record_package_usage(&mut acc, "react", FileId(1), true);
-        assert_eq!(acc.package_usage["react"], vec![FileId(1)]);
-        assert_eq!(acc.type_only_package_usage["react"], vec![FileId(1)]);
-    }
-
-    #[test]
     fn record_package_usage_multiple_files() {
-        let mut acc = EdgeAccumulator {
-            files: &[],
-            package_usage: FxHashMap::default(),
-            type_only_package_usage: FxHashMap::default(),
-            asset_package_usage: FxHashMap::default(),
-            eager_package_imports: FxHashMap::default(),
-            namespace_imported: fixedbitset::FixedBitSet::with_capacity(4),
-            total_capacity: 4,
-        };
+        let mut acc = make_acc(4);
         record_package_usage(&mut acc, "lodash", FileId(0), false);
         record_package_usage(&mut acc, "lodash", FileId(1), true);
         assert_eq!(acc.package_usage["lodash"], vec![FileId(0), FileId(1)]);
@@ -1235,6 +1282,7 @@ mod tests {
             type_only_package_usage: FxHashMap::default(),
             asset_package_usage: FxHashMap::default(),
             eager_package_imports: FxHashMap::default(),
+            external_files: FxHashMap::default(),
             namespace_imported: fixedbitset::FixedBitSet::with_capacity(cap),
             total_capacity: cap,
         }
@@ -1242,16 +1290,16 @@ mod tests {
 
     fn make_import(imported_name: ImportedName, target: ResolveResult) -> ResolvedImport {
         ResolvedImport {
-            info: fallow_types::extract::ImportInfo {
-                source: "./target".to_string(),
+            info: fallow_types::extract::ImportInfo::new(
+                "./target".to_string(),
                 imported_name,
-                local_name: "localVar".to_string(),
-                is_type_only: false,
-                is_type_only_star: false,
-                from_style: false,
-                span: oxc_span::Span::new(0, 10),
-                source_span: oxc_span::Span::default(),
-            },
+                "localVar".to_string(),
+            )
+            .with_spans(
+                oxc_span::Span::new(0, 10),
+                oxc_span::Span::default(),
+                oxc_span::Span::default(),
+            ),
             target,
         }
     }
@@ -1259,7 +1307,7 @@ mod tests {
     #[test]
     fn collect_import_edge_named_internal() {
         let mut acc = make_acc(4);
-        let mut edges: FxHashMap<FileId, Vec<ImportedSymbol>> = FxHashMap::default();
+        let mut edges = Vec::new();
         let import = make_import(
             ImportedName::Named("foo".to_string()),
             ResolveResult::InternalModule(FileId(2)),
@@ -1267,22 +1315,19 @@ mod tests {
         collect_import_edge(&import, FileId(0), &mut edges, &mut acc);
 
         assert_eq!(edges.len(), 1);
-        assert_eq!(edges[&FileId(2)].len(), 1);
+        assert_eq!(edges[0].0, FileId(2));
         assert!(matches!(
-            edges[&FileId(2)][0].imported_name,
-            ImportedName::Named(ref n) if n == "foo"
+            edges[0].1.imported_name,
+            ImportedNameRef::Named("foo")
         ));
         assert!(!acc.namespace_imported.contains(2));
-        assert_eq!(
-            edges[&FileId(2)][0].mechanism,
-            ModuleLoadMechanism::EsModule
-        );
+        assert_eq!(edges[0].1.mechanism, ModuleLoadMechanism::EsModule);
     }
 
     #[test]
     fn collect_import_edge_retains_commonjs_mechanism() {
         let mut acc = make_acc(4);
-        let mut edges: FxHashMap<FileId, Vec<ImportedSymbol>> = FxHashMap::default();
+        let mut edges = Vec::new();
         let import = make_import(
             ImportedName::Namespace,
             ResolveResult::CommonJsInternalModule(FileId(2)),
@@ -1290,33 +1335,28 @@ mod tests {
 
         collect_import_edge(&import, FileId(0), &mut edges, &mut acc);
 
-        assert_eq!(
-            edges[&FileId(2)][0].mechanism,
-            ModuleLoadMechanism::CommonJsRequire
-        );
+        assert_eq!(edges[0].1.mechanism, ModuleLoadMechanism::CommonJsRequire);
     }
 
     #[test]
     fn collect_import_edge_default_internal() {
         let mut acc = make_acc(4);
-        let mut edges: FxHashMap<FileId, Vec<ImportedSymbol>> = FxHashMap::default();
+        let mut edges = Vec::new();
         let import = make_import(
             ImportedName::Default,
             ResolveResult::InternalModule(FileId(1)),
         );
         collect_import_edge(&import, FileId(0), &mut edges, &mut acc);
 
-        assert_eq!(edges[&FileId(1)].len(), 1);
-        assert!(matches!(
-            edges[&FileId(1)][0].imported_name,
-            ImportedName::Default
-        ));
+        assert_eq!(edges.len(), 1);
+        assert_eq!(edges[0].0, FileId(1));
+        assert!(matches!(edges[0].1.imported_name, ImportedNameRef::Default));
     }
 
     #[test]
     fn collect_import_edge_namespace_sets_bitset() {
         let mut acc = make_acc(4);
-        let mut edges: FxHashMap<FileId, Vec<ImportedSymbol>> = FxHashMap::default();
+        let mut edges = Vec::new();
         let import = make_import(
             ImportedName::Namespace,
             ResolveResult::InternalModule(FileId(3)),
@@ -1324,23 +1364,25 @@ mod tests {
         collect_import_edge(&import, FileId(0), &mut edges, &mut acc);
 
         assert!(acc.namespace_imported.contains(3));
-        assert_eq!(edges[&FileId(3)].len(), 1);
+        assert_eq!(edges.len(), 1);
+        assert_eq!(edges[0].0, FileId(3));
     }
 
     #[test]
     fn collect_import_edge_side_effect_internal() {
         let mut acc = make_acc(4);
-        let mut edges: FxHashMap<FileId, Vec<ImportedSymbol>> = FxHashMap::default();
+        let mut edges = Vec::new();
         let import = make_import(
             ImportedName::SideEffect,
             ResolveResult::InternalModule(FileId(1)),
         );
         collect_import_edge(&import, FileId(0), &mut edges, &mut acc);
 
-        assert_eq!(edges[&FileId(1)].len(), 1);
+        assert_eq!(edges.len(), 1);
+        assert_eq!(edges[0].0, FileId(1));
         assert!(matches!(
-            edges[&FileId(1)][0].imported_name,
-            ImportedName::SideEffect
+            edges[0].1.imported_name,
+            ImportedNameRef::SideEffect
         ));
         assert!(!acc.namespace_imported.contains(1));
     }
@@ -1348,7 +1390,7 @@ mod tests {
     #[test]
     fn collect_import_edge_npm_package() {
         let mut acc = make_acc(4);
-        let mut edges: FxHashMap<FileId, Vec<ImportedSymbol>> = FxHashMap::default();
+        let mut edges = Vec::new();
         let import = make_import(
             ImportedName::Named("merge".to_string()),
             ResolveResult::NpmPackage("lodash".to_string()),
@@ -1362,18 +1404,15 @@ mod tests {
     #[test]
     fn collect_import_edge_npm_type_only() {
         let mut acc = make_acc(4);
-        let mut edges: FxHashMap<FileId, Vec<ImportedSymbol>> = FxHashMap::default();
+        let mut edges = Vec::new();
         let import = ResolvedImport {
-            info: fallow_types::extract::ImportInfo {
-                source: "react".to_string(),
-                imported_name: ImportedName::Named("FC".to_string()),
-                local_name: "FC".to_string(),
-                is_type_only: true,
-                is_type_only_star: false,
-                from_style: false,
-                span: oxc_span::Span::new(0, 10),
-                source_span: oxc_span::Span::default(),
-            },
+            info: fallow_types::extract::ImportInfo::named("react".to_string(), "FC".to_string())
+                .with_spans(
+                    oxc_span::Span::new(0, 10),
+                    oxc_span::Span::default(),
+                    oxc_span::Span::default(),
+                )
+                .with_type_only(true),
             target: ResolveResult::NpmPackage("react".to_string()),
         };
         collect_import_edge(&import, FileId(0), &mut edges, &mut acc);
@@ -1385,7 +1424,7 @@ mod tests {
     #[test]
     fn collect_import_edge_external_file_ignored() {
         let mut acc = make_acc(4);
-        let mut edges: FxHashMap<FileId, Vec<ImportedSymbol>> = FxHashMap::default();
+        let mut edges = Vec::new();
         let import = make_import(
             ImportedName::Named("x".to_string()),
             ResolveResult::ExternalFile(std::path::PathBuf::from("/node_modules/foo/index.js")),
@@ -1397,9 +1436,28 @@ mod tests {
     }
 
     #[test]
+    fn an_import_of_a_file_without_a_node_records_its_path() {
+        let mut acc = make_acc(4);
+        let data = std::env::temp_dir().join("project/src/data.json");
+        for target in [
+            data.clone(),
+            PathBuf::from("https://cdn.example.com/lib.js"),
+        ] {
+            let import = make_import(ImportedName::Default, ResolveResult::ExternalFile(target));
+            collect_import_edge(&import, FileId(1), &mut Vec::new(), &mut acc);
+        }
+
+        assert_eq!(
+            acc.external_files[&FileId(1)],
+            vec![data],
+            "a URL is not a file on disk"
+        );
+    }
+
+    #[test]
     fn collect_import_edge_unresolvable_ignored() {
         let mut acc = make_acc(4);
-        let mut edges: FxHashMap<FileId, Vec<ImportedSymbol>> = FxHashMap::default();
+        let mut edges = Vec::new();
         let import = make_import(
             ImportedName::Named("x".to_string()),
             ResolveResult::Unresolvable("./missing".to_string()),
@@ -1409,47 +1467,63 @@ mod tests {
         assert!(edges.is_empty());
     }
 
+    fn collect_edges_for_module(
+        resolved: &ResolvedModule,
+        file_id: FileId,
+        acc: &mut EdgeAccumulator<'_>,
+    ) -> EdgeTable {
+        let mut edges = EdgeTable::with_capacity(symbol_count(resolved));
+        let mut pending = Vec::new();
+        collect_module_symbols(resolved, file_id, acc, &mut pending);
+        edges.append_module(file_id, &mut pending, &mut FxHashMap::default());
+        assert_eq!(edges.edge_symbols.len(), symbol_count(resolved));
+        edges
+    }
+
     #[test]
     fn collect_edges_sorted_by_target_id() {
         let resolved = ResolvedModule {
             file_id: FileId(0),
             path: std::path::PathBuf::from("/project/entry.ts"),
-            resolved_imports: vec![
-                ResolvedImport {
-                    info: fallow_types::extract::ImportInfo {
-                        source: "./c".to_string(),
-                        imported_name: ImportedName::Named("c".to_string()),
-                        local_name: "c".to_string(),
-                        is_type_only: false,
-                        is_type_only_star: false,
-                        from_style: false,
-                        span: oxc_span::Span::new(0, 5),
-                        source_span: oxc_span::Span::default(),
-                    },
-                    target: ResolveResult::InternalModule(FileId(3)),
-                },
-                ResolvedImport {
-                    info: fallow_types::extract::ImportInfo {
-                        source: "./a".to_string(),
-                        imported_name: ImportedName::Named("a".to_string()),
-                        local_name: "a".to_string(),
-                        is_type_only: false,
-                        is_type_only_star: false,
-                        from_style: false,
-                        span: oxc_span::Span::new(10, 15),
-                        source_span: oxc_span::Span::default(),
-                    },
-                    target: ResolveResult::InternalModule(FileId(1)),
-                },
-            ],
+            resolved_imports: [("c", 0, 3), ("a", 10, 1), ("b", 20, 3), ("c", 30, 3)]
+                .into_iter()
+                .map(|(name, start, target)| ResolvedImport {
+                    info: fallow_types::extract::ImportInfo::named(
+                        format!("./{name}"),
+                        name.to_string(),
+                    )
+                    .with_spans(
+                        oxc_span::Span::new(start, start + 5),
+                        oxc_span::Span::default(),
+                        oxc_span::Span::default(),
+                    ),
+                    target: ResolveResult::InternalModule(FileId(target)),
+                })
+                .collect(),
             ..Default::default()
         };
         let mut acc = make_acc(4);
         let sorted = collect_edges_for_module(&resolved, FileId(0), &mut acc);
 
         assert_eq!(sorted.len(), 2);
-        assert_eq!(sorted[0].0, FileId(1));
-        assert_eq!(sorted[1].0, FileId(3));
+        assert_eq!(sorted.at(0).target, FileId(1));
+        assert_eq!(sorted.at(1).target, FileId(3));
+        assert_eq!(
+            sorted
+                .at(0)
+                .symbols
+                .first()
+                .expect("first binding")
+                .local_name,
+            "a"
+        );
+        let names: Vec<_> = sorted
+            .at(1)
+            .symbols
+            .iter()
+            .map(|symbol| symbol.local_name)
+            .collect();
+        assert_eq!(names, ["c", "b", "c"]);
     }
 
     #[test]
@@ -1466,6 +1540,8 @@ mod tests {
                     span: oxc_span::Span::default(),
                     statement_span: oxc_span::Span::new(0, 0),
                     source_span: oxc_span::Span::new(0, 0),
+                    visibility: VisibilityTag::None,
+                    expected_unused_reason: None,
                 },
                 target: ResolveResult::InternalModule(FileId(1)),
             }],
@@ -1475,10 +1551,15 @@ mod tests {
         let sorted = collect_edges_for_module(&resolved, FileId(0), &mut acc);
 
         assert_eq!(sorted.len(), 1);
-        assert_eq!(sorted[0].0, FileId(1));
+        assert_eq!(sorted.at(0).target, FileId(1));
         assert!(matches!(
-            sorted[0].1[0].imported_name,
-            ImportedName::SideEffect
+            sorted
+                .at(0)
+                .symbols
+                .first()
+                .expect("first binding")
+                .imported_name,
+            ImportedNameRef::SideEffect
         ));
     }
 
@@ -1496,6 +1577,8 @@ mod tests {
                     span: oxc_span::Span::default(),
                     statement_span: oxc_span::Span::new(0, 0),
                     source_span: oxc_span::Span::new(0, 0),
+                    visibility: VisibilityTag::None,
+                    expected_unused_reason: None,
                 },
                 target: ResolveResult::NpmPackage("react".to_string()),
             }],
@@ -1504,7 +1587,10 @@ mod tests {
         let mut acc = make_acc(4);
         let sorted = collect_edges_for_module(&resolved, FileId(0), &mut acc);
 
-        assert!(sorted.is_empty(), "npm re-exports should not create edges");
+        assert!(
+            sorted.headers.is_empty(),
+            "npm re-exports should not create edges"
+        );
         assert_eq!(acc.package_usage["react"], vec![FileId(0)]);
     }
 
@@ -1522,6 +1608,8 @@ mod tests {
                 span: oxc_span::Span::default(),
                 statement_span: oxc_span::Span::new(0, 0),
                 source_span: oxc_span::Span::new(0, 0),
+                visibility: VisibilityTag::None,
+                expected_unused_reason: None,
             },
             target: ResolveResult::NpmPackage(source.to_string()),
         }
@@ -1561,6 +1649,7 @@ mod tests {
             span: oxc_span::Span::new(0, 10),
             mechanism: ModuleLoadMechanism::EsModule,
             excludes: Vec::new(),
+            imported_name: fallow_types::extract::ImportedName::Namespace,
         };
         let resolved = ResolvedModule {
             file_id: FileId(0),
@@ -1588,6 +1677,7 @@ mod tests {
             span: oxc_span::Span::new(0, 1),
             mechanism: ModuleLoadMechanism::EsModule,
             excludes: Vec::new(),
+            imported_name: fallow_types::extract::ImportedName::Namespace,
         };
         let resolved = ResolvedModule {
             file_id: FileId(0),
@@ -1605,10 +1695,10 @@ mod tests {
         assert_eq!(sorted.len(), 2, "two distinct targets (FileId 1 and 2)");
         let target_one = sorted
             .iter()
-            .find(|(t, _)| *t == FileId(1))
+            .find(|edge| edge.target == FileId(1))
             .expect("target 1 present");
         assert_eq!(
-            target_one.1.len(),
+            target_one.symbols.len(),
             1,
             "FileId(1) credited once despite three matching patterns"
         );
@@ -1628,6 +1718,7 @@ mod tests {
             span: oxc_span::Span::new(0, 1),
             mechanism: ModuleLoadMechanism::EsModule,
             excludes: Vec::new(),
+            imported_name: fallow_types::extract::ImportedName::Namespace,
         };
         let importer_a = ResolvedModule {
             file_id: FileId(0),
@@ -1655,8 +1746,8 @@ mod tests {
             1,
             "importer B independently creates its own edge to target 2"
         );
-        assert_eq!(edges_a[0].0, FileId(2));
-        assert_eq!(edges_b[0].0, FileId(2));
+        assert_eq!(edges_a.at(0).target, FileId(2));
+        assert_eq!(edges_b.at(0).target, FileId(2));
     }
 
     #[test]
@@ -1667,6 +1758,7 @@ mod tests {
             span: oxc_span::Span::new(0, 1),
             mechanism,
             excludes: Vec::new(),
+            imported_name: fallow_types::extract::ImportedName::Namespace,
         };
         let resolved = ResolvedModule {
             file_id: FileId(0),
@@ -1683,10 +1775,15 @@ mod tests {
         let mut acc = make_acc(2);
 
         let edges = collect_edges_for_module(&resolved, FileId(0), &mut acc);
-        let mechanisms: FxHashSet<_> = edges[0].1.iter().map(|symbol| symbol.mechanism).collect();
+        let mechanisms: FxHashSet<_> = edges
+            .at(0)
+            .symbols
+            .iter()
+            .map(|symbol| symbol.mechanism)
+            .collect();
 
         assert_eq!(edges.len(), 1);
-        assert_eq!(edges[0].1.len(), 2);
+        assert_eq!(edges.at(0).symbols.len(), 2);
         assert_eq!(
             mechanisms,
             FxHashSet::from_iter([
@@ -1694,6 +1791,50 @@ mod tests {
                 ModuleLoadMechanism::CommonJsRequire,
             ])
         );
+    }
+
+    #[test]
+    fn collect_edges_dynamic_patterns_keep_each_imported_name() {
+        let pattern = |imported_name| fallow_types::extract::DynamicImportPattern {
+            prefix: "./modules/".to_string(),
+            suffix: None,
+            span: oxc_span::Span::new(0, 1),
+            mechanism: ModuleLoadMechanism::EsModule,
+            excludes: Vec::new(),
+            imported_name,
+        };
+        let resolved = ResolvedModule {
+            file_id: FileId(0),
+            path: std::path::PathBuf::from("/project/loader.ts"),
+            resolved_dynamic_patterns: vec![
+                (pattern(ImportedName::SideEffect), vec![FileId(1)]),
+                (pattern(ImportedName::Namespace), vec![FileId(1)]),
+                (pattern(ImportedName::SideEffect), vec![FileId(2)]),
+            ],
+            ..Default::default()
+        };
+        let mut acc = make_acc(3);
+
+        let edges = collect_edges_for_module(&resolved, FileId(0), &mut acc);
+        let names: Vec<Vec<ImportedNameRef<'_>>> = edges
+            .iter()
+            .map(|edge| {
+                edge.symbols
+                    .iter()
+                    .map(|symbol| symbol.imported_name)
+                    .collect()
+            })
+            .collect();
+
+        assert_eq!(
+            names,
+            vec![
+                vec![ImportedNameRef::SideEffect, ImportedNameRef::Namespace],
+                vec![ImportedNameRef::SideEffect],
+            ]
+        );
+        assert!(acc.namespace_imported.contains(1));
+        assert!(!acc.namespace_imported.contains(2));
     }
 
     #[test]
@@ -1727,6 +1868,8 @@ mod tests {
                         span: oxc_span::Span::default(),
                         statement_span: oxc_span::Span::new(0, 0),
                         source_span: oxc_span::Span::new(0, 0),
+                        visibility: VisibilityTag::None,
+                        expected_unused_reason: None,
                     },
                     target: ResolveResult::InternalModule(FileId(1)),
                 }],
@@ -1735,19 +1878,11 @@ mod tests {
             ResolvedModule {
                 file_id: FileId(1),
                 path: std::path::PathBuf::from("/project/source.ts"),
-                exports: vec![fallow_types::extract::ExportInfo {
-                    name: ExportName::Named("helper".to_string()),
-                    local_name: Some("helper".to_string()),
-                    is_type_only: false,
-                    visibility: VisibilityTag::None,
-                    expected_unused_reason: None,
-                    span: oxc_span::Span::new(0, 20),
-                    members: vec![],
-                    is_side_effect_used: false,
-                    super_class: None,
-                    deprecated: false,
-                    deprecated_reason: None,
-                }]
+                exports: vec![fallow_types::extract::ExportInfo::named(
+                    "helper".to_string(),
+                    false,
+                    oxc_span::Span::new(0, 20),
+                )]
                 .into(),
                 ..Default::default()
             },
@@ -1775,19 +1910,11 @@ mod tests {
         let resolved_modules = vec![ResolvedModule {
             file_id: FileId(0),
             path: std::path::PathBuf::from("/project/barrel.ts"),
-            exports: vec![fallow_types::extract::ExportInfo {
-                name: ExportName::Named("foo".to_string()),
-                local_name: Some("foo".to_string()),
-                is_type_only: false,
-                visibility: VisibilityTag::None,
-                expected_unused_reason: None,
-                span: oxc_span::Span::new(0, 20),
-                members: vec![],
-                is_side_effect_used: false,
-                super_class: None,
-                deprecated: false,
-                deprecated_reason: None,
-            }]
+            exports: vec![fallow_types::extract::ExportInfo::named(
+                "foo".to_string(),
+                false,
+                oxc_span::Span::new(0, 20),
+            )]
             .into(),
             re_exports: vec![crate::resolve::ResolvedReExport {
                 info: fallow_types::extract::ReExportInfo {
@@ -1798,6 +1925,8 @@ mod tests {
                     span: oxc_span::Span::default(),
                     statement_span: oxc_span::Span::new(0, 0),
                     source_span: oxc_span::Span::new(0, 0),
+                    visibility: VisibilityTag::None,
+                    expected_unused_reason: None,
                 },
                 target: ResolveResult::InternalModule(FileId(1)),
             }],
@@ -1829,6 +1958,8 @@ mod tests {
                     span: oxc_span::Span::new(start, start + 1),
                     statement_span: oxc_span::Span::new(0, 0),
                     source_span: oxc_span::Span::new(0, 0),
+                    visibility: VisibilityTag::None,
+                    expected_unused_reason: None,
                 },
                 target: ResolveResult::Unresolvable("./source".to_string()),
             };

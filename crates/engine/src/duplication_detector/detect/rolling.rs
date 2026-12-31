@@ -1,9 +1,9 @@
 use rustc_hash::FxHashMap;
 
 use super::boundary::{build_boundary_prefixes, range_contains_boundary};
-use super::extraction::RawGroup;
-use super::{CorpusTotals, FileData, filtering, ranking, statistics};
-use crate::duplicates::types::DuplicationReport;
+use super::candidates::Candidates;
+use super::{CorpusTotals, FileData, consistency, filtering, ranking};
+use crate::duplication::types::DuplicationReport;
 
 const HASH_BASE: u64 = 0x0000_0100_0000_01b3;
 const MAX_ADJACENCY_LOOKAHEAD_PAIRS: usize = 512;
@@ -39,6 +39,7 @@ pub(super) struct RollingDetectInput<'a> {
     pub(super) skip_local: bool,
     pub(super) totals: CorpusTotals,
     pub(super) may_have_boundaries: bool,
+    pub(super) consistency_scope: consistency::ConsistencyScope,
 }
 
 impl SeedOccurrences {
@@ -129,6 +130,7 @@ pub(super) fn detect(input: RollingDetectInput<'_>) -> DuplicationReport {
         skip_local,
         totals,
         may_have_boundaries,
+        consistency_scope,
     } = input;
     let t0 = std::time::Instant::now();
     let ranked_files = ranking::rank_reduce(files);
@@ -161,12 +163,22 @@ pub(super) fn detect(input: RollingDetectInput<'_>) -> DuplicationReport {
         "rolling_step3_raw_groups"
     );
 
+    let raw_groups = if consistency_scope == consistency::ConsistencyScope::Disabled {
+        raw_groups
+    } else {
+        consistency::refine_groups(raw_groups, files, min_tokens, consistency_scope)
+    };
+
     let t0 = std::time::Instant::now();
     let clone_groups = filtering::build_groups(raw_groups, files, min_lines, skip_local);
     let build_time = t0.elapsed();
 
     let t0 = std::time::Instant::now();
-    let stats = statistics::compute_stats(&clone_groups, totals.files, totals.lines, totals.tokens);
+    let stats = crate::duplication::duplication_stats(
+        &clone_groups,
+        totals,
+        crate::duplication::CarriedCounters::default(),
+    );
     let stats_time = t0.elapsed();
 
     tracing::info!(
@@ -183,9 +195,13 @@ pub(super) fn detect(input: RollingDetectInput<'_>) -> DuplicationReport {
 
     DuplicationReport {
         clone_groups,
+        near_clone_groups: Vec::new(),
         clone_families: vec![],
         mirrored_directories: vec![],
+        range_marker_problems: Vec::new(),
+        stale_suppressions: Vec::new(),
         stats,
+        test_harness_profile: None,
     }
 }
 
@@ -269,8 +285,8 @@ fn build_raw_groups(
     has_boundaries: bool,
     seed_buckets: FxHashMap<u64, SeedBucket>,
     min_tokens: usize,
-) -> (Vec<RawGroup>, usize) {
-    let mut groups = Vec::new();
+) -> (Candidates<usize>, usize) {
+    let mut groups = Candidates::new();
     let mut seed_class_count = 0_usize;
 
     {
@@ -306,14 +322,14 @@ struct SeedClassContext<'a, 'b> {
     has_boundaries: bool,
     min_tokens: usize,
     seed_class_count: &'b mut usize,
-    groups: &'b mut Vec<RawGroup>,
+    groups: &'b mut Candidates<usize>,
 }
 
 struct GroupCollectionContext<'a, 'b> {
     ranked_files: &'a [Vec<u32>],
     boundary_prefixes: &'a [Option<Vec<u32>>],
     has_boundaries: bool,
-    groups: &'b mut Vec<RawGroup>,
+    groups: &'b mut Candidates<usize>,
 }
 
 fn process_seed_class(ctx: &mut SeedClassContext<'_, '_>, class: SeedClass) {
@@ -727,7 +743,7 @@ fn pair_extends_to_adjacency(input: AdjacentPairInput<'_>) -> bool {
     extended == distance
 }
 
-fn push_raw_group(occurrences: &[Occurrence], length: usize, groups: &mut Vec<RawGroup>) {
+fn push_raw_group(occurrences: &[Occurrence], length: usize, groups: &mut Candidates<usize>) {
     debug_assert_occurrences_sorted(occurrences);
 
     let mut deduped = Vec::with_capacity(occurrences.len());
@@ -744,10 +760,7 @@ fn push_raw_group(occurrences: &[Occurrence], length: usize, groups: &mut Vec<Ra
     }
 
     if deduped.len() >= 2 {
-        groups.push(RawGroup {
-            instances: deduped,
-            length,
-        });
+        groups.push(length, &deduped);
     }
 }
 
@@ -787,8 +800,8 @@ mod tests {
     use oxc_span::Span;
 
     use super::*;
-    use crate::duplicates::normalize::HashedToken;
-    use crate::duplicates::tokenize::{FileTokens, SourceToken, TokenKind};
+    use crate::duplication::normalize::HashedToken;
+    use crate::duplication::tokenize::{FileTokens, ParseStatus, SourceToken, TokenKind};
 
     #[expect(
         clippy::cast_possible_truncation,
@@ -799,19 +812,17 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         FileData {
+            exact: None,
+            source_digest: None,
             path: PathBuf::from(path),
-            hashed_tokens: hashes
-                .iter()
-                .enumerate()
-                .map(|(index, &hash)| HashedToken {
-                    hash,
-                    original_index: index,
-                })
-                .collect(),
+            hashed_tokens: hashes.iter().map(|&hash| HashedToken { hash }).collect(),
             file_tokens: FileTokens {
                 tokens: (0..hashes.len())
                     .map(|index| SourceToken {
-                        kind: TokenKind::Identifier(format!("t{index}")),
+                        kind: TokenKind::Identifier(
+                            format!("t{index}"),
+                            crate::duplication::tokenize::IdentifierRole::Local,
+                        ),
                         span: Span::new((index * 2) as u32, (index * 2 + 1) as u32),
                     })
                     .collect(),
@@ -820,8 +831,8 @@ mod tests {
                 literal_argument_spans: Vec::new(),
                 source,
                 line_count: hashes.len(),
+                parse_status: ParseStatus::default(),
             },
-            atomic_invocation_spans: Vec::new(),
         }
     }
 
@@ -841,6 +852,7 @@ mod tests {
             skip_local: false,
             totals: totals(files),
             may_have_boundaries: false,
+            consistency_scope: consistency::ConsistencyScope::Disabled,
         })
     }
 
@@ -933,7 +945,7 @@ mod tests {
                 offset: 0,
             },
         ];
-        let mut groups = Vec::new();
+        let mut groups = Candidates::new();
         let boundary_prefixes = vec![None, None, None];
         let mut ctx = GroupCollectionContext {
             ranked_files: &ranked_files,
@@ -944,6 +956,7 @@ mod tests {
 
         collect_extended_groups(&mut ctx, &occurrences, 3);
 
+        let groups = groups.to_groups();
         assert_eq!(groups.len(), 1);
         assert_eq!(groups[0].length, 20_000);
         assert_eq!(groups[0].instances, vec![(0, 0), (1, 0), (2, 0)]);

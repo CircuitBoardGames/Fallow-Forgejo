@@ -5,7 +5,7 @@ const DIRECT_OBJECT_TARGET_CAP: usize = 4096;
 #[test]
 fn destructured_class_members_credit_reads_and_opaque_patterns() {
     let config = create_config(fixture_path("destructured-class-members"));
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    let results = crate::run(&config).expect("analysis should succeed");
     let mut unused: Vec<(&str, &str)> = results
         .unused_class_members
         .iter()
@@ -23,7 +23,7 @@ fn destructured_class_members_credit_reads_and_opaque_patterns() {
 #[test]
 fn destructured_fields_of_typed_parameters_credit_their_classes() {
     let config = create_config(fixture_path("typed-destructured-class-members"));
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    let results = crate::run(&config).expect("analysis should succeed");
     let mut unused: Vec<(&str, &str)> = results
         .unused_class_members
         .iter()
@@ -52,7 +52,7 @@ fn destructured_fields_of_typed_parameters_credit_their_classes() {
 #[test]
 fn parameter_and_assignment_destructures_credit_class_members() {
     let config = create_config(fixture_path("parameter-destructured-class-members"));
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    let results = crate::run(&config).expect("analysis should succeed");
     let mut unused: Vec<(&str, &str)> = results
         .unused_class_members
         .iter()
@@ -87,7 +87,7 @@ fn parameter_and_assignment_destructures_credit_class_members() {
 #[test]
 fn imported_instance_and_this_field_destructures_credit_class_members() {
     let config = create_config(fixture_path("instance-path-destructured-class-members"));
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    let results = crate::run(&config).expect("analysis should succeed");
     let mut unused: Vec<(&str, &str)> = results
         .unused_class_members
         .iter()
@@ -116,7 +116,7 @@ fn imported_instance_and_this_field_destructures_credit_class_members() {
 #[test]
 fn nested_non_instance_shadow_gives_no_class_member_credit() {
     let config = create_config(fixture_path("shadowed-class-binding-members"));
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    let results = crate::run(&config).expect("analysis should succeed");
     let mut unused: Vec<(&str, &str)> = results
         .unused_class_members
         .iter()
@@ -185,7 +185,7 @@ fn type_guard_subject_member_access_credits_only_its_predicate_class() {
     .expect("write entry point");
 
     let config = create_config(project.path().to_path_buf());
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    let results = crate::run(&config).expect("analysis should succeed");
     let mut unused_class_members: Vec<(String, String)> = results
         .unused_class_members
         .iter()
@@ -246,7 +246,7 @@ fn generic_type_predicates_only_credit_members_of_actual_call_arguments() {
         )
         .expect("write entry point");
 
-        let results = fallow_core::analyze(&create_config(project.path().to_path_buf()))
+        let results = crate::run(&create_config(project.path().to_path_buf()))
             .expect("analysis should succeed");
         let mut unused: Vec<&str> = results
             .unused_class_members
@@ -266,7 +266,7 @@ fn generic_type_predicates_only_credit_members_of_actual_call_arguments() {
 fn enum_class_members_detects_unused_members() {
     let root = fixture_path("enum-class-members");
     let config = create_config(root);
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    let results = crate::run(&config).expect("analysis should succeed");
 
     let unused_enum_member_names: Vec<&str> = results
         .unused_enum_members
@@ -354,7 +354,7 @@ fn direct_object_target_cap_conservatively_credits_tail_class() {
     std::fs::write(source_dir.join("index.ts"), source).expect("write source");
 
     let config = create_config(project.path().to_path_buf());
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    let results = crate::run(&config).expect("analysis should succeed");
     assert!(
         !results
             .unused_class_members
@@ -373,7 +373,7 @@ fn direct_object_target_cap_conservatively_credits_tail_class() {
 fn exported_instance_class_members_are_credited_to_class() {
     let root = fixture_path("exported-instance-class-members");
     let config = create_config(root);
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    let results = crate::run(&config).expect("analysis should succeed");
 
     let unused_class_members: Vec<String> = results
         .unused_class_members
@@ -399,7 +399,7 @@ fn exported_instance_class_members_are_credited_to_class() {
 fn public_api_class_members_reexported_from_entry_points_are_not_reported() {
     let root = fixture_path("issue-643-public-api-class-members");
     let config = create_config(root.clone());
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    let results = crate::run(&config).expect("analysis should succeed");
 
     let unused_class_members: Vec<(String, String, String)> = results
         .unused_class_members
@@ -475,13 +475,13 @@ fn public_api_class_members_reexported_from_entry_points_are_not_reported() {
             )
         })
         .collect();
+    // The entry re-exports `PublicStatus`, so a consumer of the package can
+    // read each of its members (issue #5261).
     assert!(
-        unused_enum_members.contains(&(
-            "src/status.ts".to_string(),
-            "PublicStatus".to_string(),
-            "External".to_string(),
-        )),
-        "entry-point enum member behavior is unchanged by the public class API skip, found: {unused_enum_members:?}"
+        !unused_enum_members
+            .iter()
+            .any(|(path, parent, _)| path == "src/status.ts" && parent == "PublicStatus"),
+        "members of an enum that a public entry re-exports should not be reported, found: {unused_enum_members:?}"
     );
 }
 
@@ -489,7 +489,7 @@ fn public_api_class_members_reexported_from_entry_points_are_not_reported() {
 fn cross_package_enum_class_members_credit_re_exported_origin() {
     let root = fixture_path("cross-package-enum-class-members");
     let config = create_config(root);
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    let results = crate::run(&config).expect("analysis should succeed");
 
     let unused_enum_member_names: Vec<&str> = results
         .unused_enum_members
@@ -555,7 +555,7 @@ fn cross_package_enum_class_members_credit_re_exported_origin() {
 fn injected_dependency_object_credits_class_member_usage() {
     let root = fixture_path("injected-dependency-class-members");
     let config = create_config(root);
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    let results = crate::run(&config).expect("analysis should succeed");
 
     let unused_class_members: Vec<(&str, &str)> = results
         .unused_class_members
@@ -577,7 +577,7 @@ fn injected_dependency_object_credits_class_member_usage() {
 fn playwright_fixture_pom_methods_are_credited_from_tests() {
     let root = fixture_path("playwright-pom-fixtures");
     let config = create_config(root);
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    let results = crate::run(&config).expect("analysis should succeed");
 
     let unused_class_members: Vec<String> = results
         .unused_class_members
@@ -607,7 +607,7 @@ fn playwright_fixture_pom_methods_are_credited_from_tests() {
 fn playwright_nested_fixture_pom_methods_are_credited_from_tests() {
     let root = fixture_path("playwright-pom-fixtures-nested");
     let config = create_config(root);
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    let results = crate::run(&config).expect("analysis should succeed");
 
     let unused_class_members: Vec<String> = results
         .unused_class_members
@@ -640,7 +640,7 @@ fn playwright_indexed_access_getter_fixture_credits_target_class_members() {
     // return-type class.
     let root = fixture_path("issue-2070-playwright-indexed-access-getter");
     let config = create_config(root);
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    let results = crate::run(&config).expect("analysis should succeed");
 
     let unused_class_members: Vec<String> = results
         .unused_class_members
@@ -662,7 +662,7 @@ fn playwright_indexed_access_getter_fixture_credits_target_class_members() {
 fn playwright_helper_function_fixture_pom_methods_are_credited() {
     let root = fixture_path("issue-491-playwright-fixture-helper-function");
     let config = create_config(root);
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    let results = crate::run(&config).expect("analysis should succeed");
 
     let unused_class_members: Vec<String> = results
         .unused_class_members
@@ -696,7 +696,7 @@ fn playwright_factory_wrapping_fixture_const_credits_pom_methods() {
     // const's fixture bindings so POM methods used only through it are credited.
     let root = fixture_path("issue-1791-playwright-factory-wraps-fixture-const");
     let config = create_config(root);
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    let results = crate::run(&config).expect("analysis should succeed");
 
     let unused_class_members: Vec<String> = results
         .unused_class_members
@@ -728,7 +728,7 @@ fn playwright_mergetests_wrapping_helper_credits_pom_methods() {
     // (fix b) and the imported `.extend` wrap consumed directly (fix a2).
     let root = fixture_path("issue-1795-playwright-mergetests-helper");
     let config = create_config(root);
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    let results = crate::run(&config).expect("analysis should succeed");
 
     let unused_class_members: Vec<String> = results
         .unused_class_members
@@ -783,7 +783,7 @@ fn playwright_mergetests_wrapping_helper_credits_pom_methods() {
 fn playwright_helper_function_with_local_setup_fixture_pom_methods_are_credited() {
     let root = fixture_path("issue-586-playwright-helper-local-setup");
     let config = create_config(root);
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    let results = crate::run(&config).expect("analysis should succeed");
 
     let unused_class_members: Vec<String> = results
         .unused_class_members
@@ -813,7 +813,7 @@ fn playwright_helper_function_with_local_setup_fixture_pom_methods_are_credited(
 fn playwright_fixture_teardown_credits_factory_getter_member_usage() {
     let root = fixture_path("issue-386-playwright-fixture-teardown");
     let config = create_config(root);
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    let results = crate::run(&config).expect("analysis should succeed");
 
     let unused_class_members: Vec<String> = results
         .unused_class_members
@@ -841,7 +841,7 @@ fn playwright_fixture_teardown_credits_factory_getter_member_usage() {
 fn playwright_fixture_getter_chain_credits_nested_fixture_methods() {
     let root = fixture_path("issue-1190-playwright-fixture-getter-chain");
     let config = create_config_with_ignore_decorators(root, vec!["@step".to_string()]);
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    let results = crate::run(&config).expect("analysis should succeed");
 
     let unused_class_members: Vec<String> = results
         .unused_class_members
@@ -871,7 +871,7 @@ fn playwright_chained_merge_tests_extend_credits_pom_methods() {
     // a chain of two `.extend<T>` calls on one `mergeTests(...)` call.
     let root = fixture_path("issue-3462-playwright-mergetests-chained-extend");
     let config = create_config(root);
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    let results = crate::run(&config).expect("analysis should succeed");
 
     let mut unused_class_members: Vec<String> = results
         .unused_class_members
@@ -903,7 +903,7 @@ fn playwright_extend_of_imported_test_credits_pom_methods() {
     // nothing.
     let root = fixture_path("playwright-imported-base-extend");
     let config = create_config(root);
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    let results = crate::run(&config).expect("analysis should succeed");
 
     let mut unused_class_members: Vec<String> = results
         .unused_class_members
@@ -937,7 +937,7 @@ fn playwright_test_subpath_import_credits_pom_methods() {
     // source must credit fixture methods the same as `@playwright/test`.
     let root = fixture_path("playwright-test-subpath-import");
     let config = create_config(root);
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    let results = crate::run(&config).expect("analysis should succeed");
 
     let mut unused_class_members: Vec<String> = results
         .unused_class_members
@@ -960,7 +960,7 @@ fn playwright_test_subpath_import_credits_pom_methods() {
 fn playwright_wrapper_fixtures_credit_nested_fixture_methods() {
     let root = fixture_path("issue-1210-playwright-wrapper-fixtures");
     let config = create_config_with_ignore_decorators(root, vec!["@step".to_string()]);
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    let results = crate::run(&config).expect("analysis should succeed");
 
     let unused_class_members: Vec<String> = results
         .unused_class_members
@@ -1010,7 +1010,7 @@ fn playwright_wrapper_fixtures_credit_nested_fixture_methods() {
 fn playwright_branch_selected_fixture_aliases_are_credited() {
     let root = fixture_path("issue-1270-playwright-fixture-branch-aliases");
     let config = create_config(root);
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    let results = crate::run(&config).expect("analysis should succeed");
 
     let unused_class_members: Vec<String> = results
         .unused_class_members
@@ -1050,7 +1050,7 @@ fn playwright_branch_selected_fixture_aliases_are_credited() {
 fn fluent_builder_chain_credits_intermediate_setters() {
     let root = fixture_path("issue-387-fluent-builder");
     let config = create_config(root);
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    let results = crate::run(&config).expect("analysis should succeed");
 
     let unused_class_members: Vec<String> = results
         .unused_class_members
@@ -1085,7 +1085,7 @@ fn long_new_rooted_fluent_chain_credits_every_step() {
     const STEPS: usize = 70;
     let root = fixture_path("long-fluent-builder-chain");
     let config = create_config(root);
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    let results = crate::run(&config).expect("analysis should succeed");
 
     let unused_class_members: Vec<String> = results
         .unused_class_members
@@ -1104,7 +1104,7 @@ fn long_new_rooted_fluent_chain_credits_every_step() {
 fn generic_constrained_param_credits_base_class_member() {
     let root = fixture_path("issue-388-generic-constraint");
     let config = create_config(root);
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    let results = crate::run(&config).expect("analysis should succeed");
 
     let unused_class_members: Vec<String> = results
         .unused_class_members
@@ -1126,7 +1126,7 @@ fn generic_constrained_param_credits_base_class_member() {
 fn angular_inject_fields_credit_service_member_usage() {
     let root = fixture_path("angular-inject-class-members");
     let config = create_config(root);
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    let results = crate::run(&config).expect("analysis should succeed");
 
     let unused_class_members: Vec<String> = results
         .unused_class_members
@@ -1152,7 +1152,7 @@ fn angular_inject_fields_credit_service_member_usage() {
 fn enum_whole_object_uses_no_false_positives() {
     let root = fixture_path("enum-whole-object");
     let config = create_config(root);
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    let results = crate::run(&config).expect("analysis should succeed");
 
     let unused_enum_member_names: Vec<&str> = results
         .unused_enum_members
@@ -1205,7 +1205,7 @@ fn enum_whole_object_uses_no_false_positives() {
 fn enum_type_level_usage_no_false_positives() {
     let root = fixture_path("enum-type-level");
     let config = create_config(root);
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    let results = crate::run(&config).expect("analysis should succeed");
 
     let unused_enum_member_names: Vec<&str> = results
         .unused_enum_members
@@ -1259,7 +1259,7 @@ fn enum_type_level_usage_no_false_positives() {
 fn typed_binding_through_nullable_unions_credits_class_methods() {
     let root = fixture_path("typed-binding-wrappers");
     let config = create_config(root);
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    let results = crate::run(&config).expect("analysis should succeed");
 
     let unused: Vec<String> = results
         .unused_class_members
@@ -1287,7 +1287,7 @@ fn typed_binding_through_nullable_unions_credits_class_methods() {
 fn ignore_decorators_unlocks_only_listed_decorators() {
     let root = fixture_path("ignore-decorators-mixed");
     let config = create_config_with_ignore_decorators(root, vec!["@step".to_string()]);
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    let results = crate::run(&config).expect("analysis should succeed");
 
     let unused: Vec<String> = results
         .unused_class_members
@@ -1321,7 +1321,7 @@ fn ignore_decorators_unlocks_only_listed_decorators() {
 fn ignore_decorators_dotted_entry_matches_exact_path() {
     let root = fixture_path("ignore-decorators-namespaced");
     let config = create_config_with_ignore_decorators(root, vec!["decorators.log".to_string()]);
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    let results = crate::run(&config).expect("analysis should succeed");
 
     let unused: Vec<String> = results
         .unused_class_members
@@ -1347,7 +1347,7 @@ fn ignore_decorators_dotted_entry_matches_exact_path() {
 fn ignore_decorators_bare_entry_collapses_namespace() {
     let root = fixture_path("ignore-decorators-namespaced");
     let config = create_config_with_ignore_decorators(root, vec!["decorators".to_string()]);
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    let results = crate::run(&config).expect("analysis should succeed");
 
     let unused: Vec<String> = results
         .unused_class_members
@@ -1369,7 +1369,7 @@ fn ignore_decorators_bare_entry_collapses_namespace() {
 fn ignore_decorators_applies_to_declaring_class_only() {
     let root = fixture_path("ignore-decorators-inheritance");
     let config = create_config_with_ignore_decorators(root, vec!["@step".to_string()]);
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    let results = crate::run(&config).expect("analysis should succeed");
 
     let unused: Vec<String> = results
         .unused_class_members
@@ -1394,7 +1394,7 @@ fn ignore_decorators_applies_to_declaring_class_only() {
 #[test]
 fn nullish_fallback_and_nullable_ternary_inits_credit_class_members() {
     let config = create_config(fixture_path("fallback-init-class-members"));
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    let results = crate::run(&config).expect("analysis should succeed");
     let mut unused: Vec<(&str, &str)> = results
         .unused_class_members
         .iter()
@@ -1421,7 +1421,7 @@ fn nullish_fallback_and_nullable_ternary_inits_credit_class_members() {
 fn map_value_type_credits_class_members_read_through_get() {
     let root = fixture_path("map-value-class-members");
     let config = create_config(root);
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    let results = crate::run(&config).expect("analysis should succeed");
 
     let mut unused: Vec<String> = results
         .unused_class_members
@@ -1446,7 +1446,7 @@ fn map_value_type_credits_class_members_read_through_get() {
 fn map_iteration_credits_values_without_crediting_keys_or_other_receivers() {
     let root = fixture_path("map-iteration-class-members");
     let config = create_config(root);
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    let results = crate::run(&config).expect("analysis should succeed");
     let mut unused: Vec<String> = results
         .unused_class_members
         .iter()
@@ -1466,5 +1466,469 @@ fn map_iteration_credits_values_without_crediting_keys_or_other_receivers() {
             "Item.unsupportedOnly",
         ],
         "Map iteration must bind the value position within its lexical scope"
+    );
+}
+
+#[test]
+fn declare_and_abstract_class_declaration_slots_are_not_unused_class_members() {
+    let project = tempfile::tempdir().expect("create project");
+    std::fs::write(
+        project.path().join("package.json"),
+        r#"{"name":"decl-abstract-test","private":true,"main":"src/index.ts"}"#,
+    )
+    .expect("write package.json");
+    std::fs::create_dir_all(project.path().join("src")).expect("create src");
+    std::fs::write(
+        project.path().join("src/h3.ts"),
+        r"
+export declare class H3Core {
+  handler: string;
+  post(path: string): this;
+}
+export declare class H3 extends H3Core {
+  get(path: string): this;
+}
+",
+    )
+    .expect("write src/h3.ts");
+    std::fs::write(
+        project.path().join("src/h3-dts.d.ts"),
+        r"
+export class H3DtsCore {
+  handler: string;
+  post(path: string): this;
+}
+export class H3Dts extends H3DtsCore {
+  get(path: string): this;
+}
+",
+    )
+    .expect("write src/h3-dts.d.ts");
+    std::fs::write(
+        project.path().join("src/universal.ts"),
+        r"
+export abstract class UniversalRequest {
+  abstract url: string;
+  abstract clone(): this;
+  abstract execute(): void;
+  unusedConcreteProp: number = 1;
+  unusedConcreteMethod(): number {
+    return 42;
+  }
+}
+",
+    )
+    .expect("write src/universal.ts");
+    std::fs::write(
+        project.path().join("src/indexed.ts"),
+        r"
+export class ConcreteHost {
+  handler(): void {}
+  unusedMethod(): void {}
+}
+",
+    )
+    .expect("write src/indexed.ts");
+    std::fs::write(
+        project.path().join("src/index.ts"),
+        r"
+import { H3, H3Core } from './h3';
+import type { H3Dts, H3DtsCore } from './h3-dts';
+import { UniversalRequest } from './universal';
+import { ConcreteHost } from './indexed';
+
+export type Hook = ConcreteHost['handler'];
+export type UsedTypes = [H3Core, H3, H3DtsCore, H3Dts, UniversalRequest];
+export function keep(): [typeof H3Core, typeof H3, typeof UniversalRequest, typeof ConcreteHost] {
+  return [H3Core, H3, UniversalRequest, ConcreteHost];
+}
+",
+    )
+    .expect("write src/index.ts");
+
+    let config = create_config(project.path().to_path_buf());
+    let results = crate::run(&config).expect("analysis should succeed");
+    let mut unused: Vec<String> = results
+        .unused_class_members
+        .iter()
+        .map(|m| format!("{}.{}", m.member.parent_name, m.member.member_name))
+        .collect();
+    unused.sort();
+    assert_eq!(
+        unused,
+        vec![
+            "ConcreteHost.unusedMethod".to_string(),
+            "UniversalRequest.unusedConcreteMethod".to_string(),
+            "UniversalRequest.unusedConcreteProp".to_string(),
+        ],
+        "declare class and abstract slots must be exempt while concrete unused members stay flagged"
+    );
+}
+
+#[test]
+fn namespace_factory_calls_credit_returned_class_members_and_ignore_plain_objects() {
+    let project = tempfile::tempdir().expect("create project");
+    std::fs::write(
+        project.path().join("package.json"),
+        r#"{"name":"ns-factory-test","private":true,"main":"src/index.ts"}"#,
+    )
+    .expect("write package.json");
+    std::fs::create_dir_all(project.path().join("src")).expect("create src");
+    std::fs::write(
+        project.path().join("src/zod.ts"),
+        r"
+export class ZodString {
+  email(): this { return this; }
+  min(): this { return this; }
+  fromLocal(): this { return this; }
+  unused(): this { return this; }
+}
+export function string(): ZodString {
+  return new ZodString();
+}
+export class PlainTarget {
+  email(): this { return this; }
+}
+export function other(): PlainTarget {
+  return new PlainTarget();
+}
+",
+    )
+    .expect("write src/zod.ts");
+    std::fs::write(
+        project.path().join("src/barrel.ts"),
+        r"export { string, ZodString } from './zod';
+",
+    )
+    .expect("write src/barrel.ts");
+    std::fs::write(
+        project.path().join("src/index.ts"),
+        r"
+import * as z from './zod';
+import * as zb from './barrel';
+
+export function run() {
+  z.string().email();
+  zb.string().min();
+  const s = z.string();
+  s.fromLocal();
+  const obj = { string: () => ({ email() {} }) };
+  obj.string().email();
+  return [z.ZodString, z.other];
+}
+",
+    )
+    .expect("write src/index.ts");
+
+    let config = create_config(project.path().to_path_buf());
+    let results = crate::run(&config).expect("analysis should succeed");
+    let mut unused: Vec<String> = results
+        .unused_class_members
+        .iter()
+        .map(|m| format!("{}.{}", m.member.parent_name, m.member.member_name))
+        .collect();
+    unused.sort();
+    assert_eq!(
+        unused,
+        vec![
+            "PlainTarget.email".to_string(),
+            "ZodString.unused".to_string(),
+        ],
+        "namespace factory calls must credit returned class members directly and through barrels without crediting unrelated plain object methods"
+    );
+}
+
+fn run_temp_unused_class_members(files: &[(&str, &str)]) -> Vec<String> {
+    let project = tempfile::tempdir().expect("create project");
+    std::fs::write(
+        project.path().join("package.json"),
+        r#"{"name":"static-this-scope-test","private":true,"main":"src/index.ts"}"#,
+    )
+    .expect("write package.json");
+    std::fs::create_dir_all(project.path().join("src")).expect("create src");
+    for (relative_path, content) in files {
+        std::fs::write(project.path().join(relative_path), content).expect("write fixture file");
+    }
+    let mut config = create_config(project.path().to_path_buf());
+    config.rules.unused_class_members = fallow_config::Severity::Error;
+    let results = crate::run(&config).expect("analysis should succeed");
+    let mut unused: Vec<String> = results
+        .unused_class_members
+        .iter()
+        .map(|m| format!("{}.{}", m.member.parent_name, m.member.member_name))
+        .collect();
+    unused.sort();
+    unused
+}
+
+/// Issue #7995: static `this` reads do not credit same-named instance member
+/// types, while static getters, static arrays, and static methods still credit
+/// their declared types even when an instance member shares the same name.
+#[test]
+fn static_this_scopes_instance_members_and_preserves_static_getters() {
+    let unused = run_temp_unused_class_members(&[
+        (
+            "src/repos.ts",
+            r"
+export class InstanceOnlyRepo { save() {} wholeOnly() {} }
+export class InstanceArrayRepo { save() {} }
+export class InstanceParamRepo { save() {} }
+export class NamedGetterRepo { save() {} unused() {} }
+export class DefaultGetterRepo { save() {} unused() {} }
+export class ShadowedInstanceRepo { save() {} wholeOnly() {} }
+export class StaticOverInstanceRepo { save() {} wholeOnly() {} }
+export class PrivateStaticRepo { save() {} unused() {} }
+export class StaticArrayRepo { save() {} fromGetter() {} unused() {} }
+export class StaticMethodRepo { direct() {} viaAlias() {} unused() {} }
+",
+        ),
+        (
+            "src/default-service.ts",
+            r"
+import { DefaultGetterRepo } from './repos';
+export default class {
+  static get repo(): DefaultGetterRepo { return null!; }
+  static run() { this.repo.save(); }
+}
+",
+        ),
+        (
+            "src/index.ts",
+            r"
+import DefaultService from './default-service';
+import {
+  InstanceArrayRepo, InstanceOnlyRepo, InstanceParamRepo, NamedGetterRepo,
+  PrivateStaticRepo, ShadowedInstanceRepo, StaticArrayRepo, StaticMethodRepo,
+  StaticOverInstanceRepo,
+} from './repos';
+
+export class Issue7995Service {
+  repo: InstanceOnlyRepo = null!;
+  repos: InstanceArrayRepo[] = [];
+  constructor(public paramRepo: InstanceParamRepo) {}
+  static get repo() { return { save() {} }; }
+  static get repos() { return [{ save() {} }]; }
+  static get paramRepo() { return { save() {} }; }
+  static run() {
+    this.repo.save();
+    Object.keys(this.repo);
+    this.repos[0].save();
+    this.paramRepo.save();
+  }
+}
+
+export class NamedStaticGetterService {
+  static get repo(): NamedGetterRepo { return null!; }
+  static get #priv(): PrivateStaticRepo { return null!; }
+  static run() { this.repo.save(); this.#priv.save(); }
+}
+
+export class BothStaticAndInstanceService {
+  repo: ShadowedInstanceRepo = null!;
+  repos: ShadowedInstanceRepo[] = [];
+  get getterRepos() { return BothStaticAndInstanceService.getterRepos; }
+  getRepo(): ShadowedInstanceRepo { return null!; }
+  static get repo(): StaticOverInstanceRepo { return null!; }
+  static repos: StaticArrayRepo[] = [];
+  static get getterRepos(): StaticArrayRepo[] { return []; }
+  static getRepo(): StaticMethodRepo { return null!; }
+  static run() {
+    this.repo.save();
+    Object.keys(this.repo);
+    this.repos[0].save();
+    this.getterRepos[0].fromGetter();
+    this.getRepo().direct();
+    const r = this.getRepo();
+    r.viaAlias();
+  }
+}
+
+export function boot() {
+  Issue7995Service.run();
+  NamedStaticGetterService.run();
+  BothStaticAndInstanceService.run();
+  DefaultService.run();
+}
+",
+        ),
+    ]);
+    assert_eq!(
+        unused,
+        vec![
+            "DefaultGetterRepo.unused",
+            "InstanceArrayRepo.save",
+            "InstanceOnlyRepo.save",
+            "InstanceOnlyRepo.wholeOnly",
+            "InstanceParamRepo.save",
+            "NamedGetterRepo.unused",
+            "PrivateStaticRepo.unused",
+            "ShadowedInstanceRepo.save",
+            "ShadowedInstanceRepo.wholeOnly",
+            "StaticArrayRepo.unused",
+            "StaticMethodRepo.unused",
+        ],
+        "static `this` must not credit same-named instance member types while keeping static getters, arrays, and methods credited"
+    );
+}
+
+/// Static `this` reads of inherited static fields, getters, and methods credit
+/// their declared types in exported subclasses, unexported subclasses,
+/// whole-object calls, static blocks, and subclasses that declare a same-named
+/// instance member.
+#[test]
+fn static_this_preserves_inherited_static_member_credits() {
+    let unused = run_temp_unused_class_members(&[
+        (
+            "src/repos.ts",
+            r"
+export class InheritedFieldRepo { save() {} shadowedRead() {} unused() {} }
+export class InheritedWholeRepo { wholeOnly() {} }
+export class InheritedGetterRepo { save() {} shadowedRead() {} unused() {} }
+export class InheritedBlockRepo { init() {} unused() {} }
+export class InheritedMethodRepo { direct() {} viaAlias() {} unused() {} }
+export class LocalSubRepo { save() {} unused() {} }
+export class SubInstanceOtherRepo { shadowedRead() {} }
+",
+        ),
+        (
+            "src/base.ts",
+            r"
+import {
+  InheritedBlockRepo, InheritedFieldRepo, InheritedGetterRepo,
+  InheritedMethodRepo, InheritedWholeRepo, LocalSubRepo,
+} from './repos';
+
+export class BaseService {
+  static repo: InheritedFieldRepo = null!;
+  static wholeRepo: InheritedWholeRepo = null!;
+  static blockRepo: InheritedBlockRepo = null!;
+  static localRepo: LocalSubRepo = null!;
+  static get getterRepo(): InheritedGetterRepo { return null!; }
+  getMethodRepo(): InheritedMethodRepo { return null!; }
+  static getMethodRepo(): InheritedMethodRepo { return null!; }
+}
+",
+        ),
+        (
+            "src/index.ts",
+            r"
+import { BaseService } from './base';
+import { SubInstanceOtherRepo } from './repos';
+
+export class ExportedSubService extends BaseService {
+  static run() {
+    this.repo.save();
+    this.getterRepo.save();
+    this.getMethodRepo().direct();
+    const m = this.getMethodRepo();
+    m.viaAlias();
+  }
+  static { this.blockRepo.init(); }
+}
+
+export class ShadowedInstanceSubService extends BaseService {
+  repo: SubInstanceOtherRepo = null!;
+  constructor(public wholeRepo: string) { super(); }
+  get getterRepo() { return ShadowedInstanceSubService.getterRepo; }
+  static run() {
+    this.repo.shadowedRead();
+    Object.keys(this.wholeRepo);
+    this.getterRepo.shadowedRead();
+  }
+}
+
+class LocalSubService extends BaseService {
+  static run() { this.localRepo.save(); }
+}
+
+export function boot() {
+  ExportedSubService.run();
+  ShadowedInstanceSubService.run();
+  LocalSubService.run();
+  return BaseService;
+}
+",
+        ),
+    ]);
+    assert_eq!(
+        unused,
+        vec![
+            "InheritedBlockRepo.unused",
+            "InheritedFieldRepo.unused",
+            "InheritedGetterRepo.unused",
+            "InheritedMethodRepo.unused",
+            "LocalSubRepo.unused",
+            "SubInstanceOtherRepo.shadowedRead",
+        ],
+        "inherited static fields, getters, and methods must remain credited through static `this`"
+    );
+}
+
+/// Static `this` reads through an unexported same-file base class (directly or
+/// across multiple unexported local bases) keep their credits when the subclass
+/// declares a same-named instance member, without crediting the instance type.
+#[test]
+fn static_this_preserves_unexported_local_base_credits_under_instance_shadowing() {
+    let unused = run_temp_unused_class_members(&[
+        (
+            "src/repos.ts",
+            r"
+export class LocalBaseRepo { save() {} viaMid() {} viaArray() {} viaChain() {} unused() {} }
+export class LocalBaseWhole { wholeOnly() {} }
+export class Holder { repo: LocalBaseRepo = null!; }
+export class ShadowedOther { save() {} viaMid() {} viaArray() {} }
+",
+        ),
+        (
+            "src/index.ts",
+            r"
+import { Holder, LocalBaseRepo, LocalBaseWhole, ShadowedOther } from './repos';
+
+class LocalBase {
+  static repo: LocalBaseRepo = null!;
+  static get getterRepo(): LocalBaseRepo { return null!; }
+  static repos: LocalBaseRepo[] = [];
+  static holder: Holder = null!;
+  static wholeRepo: LocalBaseWhole = null!;
+}
+
+class LocalMid extends LocalBase {}
+
+export class DirectSub extends LocalBase {
+  get repo() { return DirectSub.repo; }
+  repos: ShadowedOther[] = [];
+  holder = 1;
+  constructor(public wholeRepo: string) { super(); }
+  static run() {
+    this.repo.save();
+    this.repos[0].viaArray();
+    this.holder.repo.viaChain();
+    Object.keys(this.wholeRepo);
+  }
+}
+
+export class DeepSub extends LocalMid {
+  getterRepo: ShadowedOther = null!;
+  static run() {
+    this.getterRepo.viaMid();
+  }
+}
+
+export function boot() {
+  DirectSub.run();
+  DeepSub.run();
+}
+",
+        ),
+    ]);
+    assert_eq!(
+        unused,
+        vec![
+            "LocalBaseRepo.unused",
+            "ShadowedOther.save",
+            "ShadowedOther.viaArray",
+            "ShadowedOther.viaMid",
+        ],
+        "unexported local base static bindings must remain credited when subclasses declare same-named instance members"
     );
 }

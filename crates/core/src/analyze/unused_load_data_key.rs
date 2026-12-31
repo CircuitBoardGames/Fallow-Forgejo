@@ -37,7 +37,7 @@ use fallow_types::extract::ModuleInfo;
 use crate::discover::FileId;
 use crate::graph::{ModuleGraph, ModuleNode};
 use crate::results::UnusedLoadDataKey;
-use crate::suppress::{IssueKind, SuppressionContext};
+use crate::suppress::{Rule, SuppressionContext};
 
 use super::{LineOffsetsMap, byte_offset_to_line_col};
 
@@ -99,7 +99,7 @@ pub fn find_unused_load_data_keys(
     // branch. Read the persisted `has_page_data_store_whole_use` signal (derived
     // in `release_resolution_payload` from `whole_object_uses` before that
     // vector is released), NOT the now-drained `whole_object_uses` itself.
-    let global_abstain = has_sveltekit && modules.iter().any(|m| m.has_page_data_store_whole_use);
+    let global_abstain = has_sveltekit && modules.iter().any(|m| m.has_page_data_store_whole_use());
 
     let module_indexes = build_module_indexes(graph, modules);
     let global_used = collect_global_page_data_member_accesses(modules);
@@ -139,7 +139,7 @@ fn collect_unused_route_loader_data_key_findings(
     input: &LoadDataKeyScanInput<'_>,
 ) -> Vec<UnusedLoadDataKey> {
     let mut findings = Vec::new();
-    for node in &input.graph.modules {
+    for node in input.graph.modules() {
         let Some(candidate) =
             route_loader_candidate_for_node(node, input.module_indexes, input.root)
         else {
@@ -173,10 +173,10 @@ fn route_loader_candidate_for_node<'a>(
     root: &Path,
 ) -> Option<ProducerCandidate<'a>> {
     let producer = module_indexes.module_by_id.get(&node.file_id).copied()?;
-    if producer.load_return_keys.is_empty() || producer.has_unharvestable_load {
+    if producer.load_return_keys().is_empty() || producer.has_unharvestable_load() {
         return None;
     }
-    if !is_conventional_route_loader_file(&node.path) {
+    if !is_conventional_route_loader_file(&node.path) || !has_default_export(producer) {
         return None;
     }
     let route_used = collect_route_loader_used_keys(producer)?;
@@ -192,8 +192,22 @@ fn route_loader_candidate_for_node<'a>(
     })
 }
 
+/// Whether a route module renders a component. A route module with a `loader`
+/// and no default export is a resource route: its loader answers HTTP requests,
+/// so no component reads the returned keys.
+fn has_default_export(module: &ModuleInfo) -> bool {
+    module
+        .exports
+        .iter()
+        .any(|export| export.name.matches_str("default"))
+        || module
+            .re_exports
+            .iter()
+            .any(|re_export| re_export.exported_name == "default")
+}
+
 fn collect_route_loader_used_keys(module: &ModuleInfo) -> Option<FxHashSet<&str>> {
-    if module.has_route_loader_data_whole_use
+    if module.has_route_loader_data_whole_use()
         || module
             .whole_object_uses
             .iter()
@@ -225,7 +239,7 @@ fn collect_unused_load_data_key_findings(
     input: &LoadDataKeyScanInput<'_>,
 ) -> Vec<UnusedLoadDataKey> {
     let mut findings = Vec::new();
-    for node in &input.graph.modules {
+    for node in input.graph.modules() {
         let Some(candidate) =
             producer_candidate_for_node(node, input.module_indexes, input.global_used, input.root)
         else {
@@ -269,7 +283,7 @@ fn producer_candidate_for_node<'a>(
     root: &Path,
 ) -> Option<ProducerCandidate<'a>> {
     let producer = module_indexes.module_by_id.get(&node.file_id).copied()?;
-    if producer.load_return_keys.is_empty() || producer.has_unharvestable_load {
+    if producer.load_return_keys().is_empty() || producer.has_unharvestable_load() {
         return None;
     }
     if !is_page_load_producer(&node.path) {
@@ -318,7 +332,7 @@ fn build_module_indexes<'a>(
         .collect();
     ModuleIndexes {
         module_by_path: graph
-            .modules
+            .modules()
             .iter()
             .filter_map(|node| {
                 let module = module_by_id.get(&node.file_id).copied()?;
@@ -327,7 +341,7 @@ fn build_module_indexes<'a>(
             .collect(),
         module_by_id,
         path_by_id: graph
-            .modules
+            .modules()
             .iter()
             .map(|node| (node.file_id, node.path.as_path()))
             .collect(),
@@ -421,7 +435,7 @@ fn append_unused_keys_for_producer(
     findings: &mut Vec<UnusedLoadDataKey>,
     input: &ProducerFindingInput<'_>,
 ) {
-    for key in &input.producer.load_return_keys {
+    for key in input.producer.load_return_keys() {
         if input.route_used.contains(key.name.as_str()) {
             continue;
         }
@@ -429,10 +443,10 @@ fn append_unused_keys_for_producer(
             byte_offset_to_line_col(input.line_offsets_by_file, input.file_id, key.span_start);
         if input
             .suppressions
-            .is_suppressed(input.file_id, line, IssueKind::UnusedLoadDataKey)
+            .is_suppressed(input.file_id, line, Rule::UnusedLoadDataKey)
             || input
                 .suppressions
-                .is_file_suppressed(input.file_id, IssueKind::UnusedLoadDataKey)
+                .is_file_suppressed(input.file_id, Rule::UnusedLoadDataKey)
         {
             continue;
         }
@@ -454,7 +468,7 @@ fn append_unused_keys_for_producer(
 /// `whole_object_uses` vector is released before the detector runs, so it is not
 /// consulted here.
 fn sibling_passes_whole_data(module: &ModuleInfo) -> bool {
-    module.has_load_data_whole_use
+    module.has_load_data_whole_use()
 }
 
 /// Credit every `data.<key>` member access on a consumer SFC into `used`.
@@ -538,7 +552,7 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     use fallow_types::discover::{DiscoveredFile, EntryPoint, FileId};
-    use fallow_types::extract::{LoadReturnKey, MemberAccess};
+    use fallow_types::extract::{ExportInfo, ExportName, LoadReturnKey, MemberAccess, ModuleInfo};
     use rustc_hash::{FxHashMap, FxHashSet};
 
     use crate::analyze::test_support::empty_module;
@@ -547,6 +561,16 @@ mod tests {
     use crate::suppress::SuppressionContext;
 
     use super::{ROUTE_LOADER_DATA_OBJECT, find_unused_load_data_keys};
+
+    fn with_default_export(mut module: ModuleInfo) -> ModuleInfo {
+        module.exports = vec![ExportInfo::new(
+            ExportName::Default,
+            false,
+            oxc_span::Span::default(),
+        )]
+        .into();
+        module
+    }
 
     fn graph_for_paths(paths: &[PathBuf]) -> ModuleGraph {
         let files: Vec<DiscoveredFile> = paths
@@ -579,22 +603,25 @@ mod tests {
 
         let mut global = empty_module();
         global.file_id = FileId(0);
-        global.has_page_data_store_whole_use = true;
+        global.whole_object_uses = ["page.data".to_string()].into();
+        global.prepare_analysis_facts();
 
-        let mut route = empty_module();
+        let mut route = with_default_export(empty_module());
         route.file_id = FileId(1);
-        route.load_return_keys = vec![
-            LoadReturnKey {
-                name: "used".to_string(),
-                span_start: 0,
-                span_end: 4,
-            },
-            LoadReturnKey {
-                name: "dead".to_string(),
-                span_start: 6,
-                span_end: 10,
-            },
-        ];
+        route.update_loader_facts(|facts| {
+            facts.load_return_keys = vec![
+                LoadReturnKey {
+                    name: "used".to_string(),
+                    span_start: 0,
+                    span_end: 4,
+                },
+                LoadReturnKey {
+                    name: "dead".to_string(),
+                    span_start: 6,
+                    span_end: 10,
+                },
+            ];
+        });
         route.member_accesses = vec![MemberAccess {
             object: ROUTE_LOADER_DATA_OBJECT.to_string(),
             member: "used".to_string(),
@@ -630,13 +657,15 @@ mod tests {
         let route_path = root.join("app/routes/home.tsx");
         let graph = graph_for_paths(std::slice::from_ref(&route_path));
 
-        let mut route = empty_module();
+        let mut route = with_default_export(empty_module());
         route.file_id = FileId(0);
-        route.load_return_keys = vec![LoadReturnKey {
-            name: "opaque".to_string(),
-            span_start: 0,
-            span_end: 6,
-        }];
+        route.update_loader_facts(|facts| {
+            facts.load_return_keys = vec![LoadReturnKey {
+                name: "opaque".to_string(),
+                span_start: 0,
+                span_end: 6,
+            }];
+        });
         route.whole_object_uses = vec![ROUTE_LOADER_DATA_OBJECT.to_string()].into();
         route.release_resolution_payload();
 
@@ -667,13 +696,15 @@ mod tests {
 
         let mut first = empty_module();
         first.file_id = FileId(0);
-        let mut producer = empty_module();
+        let mut producer = with_default_export(empty_module());
         producer.file_id = FileId(2);
-        producer.load_return_keys = vec![LoadReturnKey {
-            name: "dead".to_string(),
-            span_start: 0,
-            span_end: 4,
-        }];
+        producer.update_loader_facts(|facts| {
+            facts.load_return_keys = vec![LoadReturnKey {
+                name: "dead".to_string(),
+                span_start: 0,
+                span_end: 4,
+            }];
+        });
 
         let mut declared_deps = FxHashSet::default();
         declared_deps.insert("react-router".to_string());
@@ -689,5 +720,38 @@ mod tests {
         assert_eq!(result.findings.len(), 1);
         assert_eq!(result.findings[0].path, producer_path);
         assert_ne!(result.findings[0].path, missing_path);
+    }
+
+    #[test]
+    fn resource_route_without_default_export_abstains() {
+        let root = Path::new("/repo");
+        let route_path = root.join("app/routes/api.health.ts");
+        let graph = graph_for_paths(std::slice::from_ref(&route_path));
+
+        let mut route = empty_module();
+        route.file_id = FileId(0);
+        route.update_loader_facts(|facts| {
+            facts.load_return_keys = vec![LoadReturnKey {
+                name: "status".to_string(),
+                span_start: 0,
+                span_end: 6,
+            }];
+        });
+
+        let mut declared_deps = FxHashSet::default();
+        declared_deps.insert("react-router".to_string());
+        let result = find_unused_load_data_keys(
+            &graph,
+            &[route],
+            &declared_deps,
+            &SuppressionContext::empty(),
+            &FxHashMap::default(),
+            root,
+        );
+
+        assert!(
+            result.findings.is_empty(),
+            "a resource route has no component that can read its loader keys"
+        );
     }
 }

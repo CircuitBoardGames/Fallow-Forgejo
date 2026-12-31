@@ -66,7 +66,8 @@ impl EffectiveExportBinding {
         }
     }
 
-    /// Whether this binding is the implicit default export of an SFC file.
+    /// Whether this binding is a default export that no declaration spells: the
+    /// component of an SFC file, or the module object of a CommonJS module.
     #[must_use]
     pub const fn is_implicit_default(self) -> bool {
         matches!(self.kind, EffectiveExportBindingKind::ImplicitDefault)
@@ -137,6 +138,10 @@ pub(in crate::graph) struct ExportNameId(usize);
 
 impl ExportNameId {
     const DEFAULT: Self = Self(0);
+
+    pub(super) const fn index(self) -> usize {
+        self.0
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
@@ -200,11 +205,9 @@ impl ExportLookup {
 
 /// Which lanes of one exported name are claimed by the module itself.
 ///
-/// Seeding used to carry this in two `(file, name, lane)` hash sets alongside
-/// the resolution table. The bits live on the resolution entry instead, so a
-/// seed or observer registration hashes the name once instead of three times.
-/// Build-time only: the flags are rebuilt with the index and stay out of the
-/// serialized cache.
+/// The resolution entry stores these bits so seeding and observer registration
+/// need no separate hash lookup for each lane. Index construction rebuilds the
+/// flags, so the serialized cache omits them.
 #[derive(Debug, Clone, Copy, Default)]
 struct SeededLanes(u8);
 
@@ -307,17 +310,22 @@ impl NamespaceResolutions {
     }
 
     fn effective(self, namespace: ExportNamespace) -> EffectiveExportResolution {
+        self.get(self.effective_lane(namespace))
+    }
+
+    /// The lane that answers a `namespace` query.
+    const fn effective_lane(self, namespace: ExportNamespace) -> ResolutionLane {
         match namespace {
-            ExportNamespace::Value => self.value,
+            ExportNamespace::Value => ResolutionLane::Value,
             // Where the fallback lane is not seeded it is also not needed: the
             // value lane then carries the same seeds over the same edges, so
             // it answers the type query unchanged.
             ExportNamespace::Type => match (self.r#type, self.type_fallback) {
                 (EffectiveExportResolution::Missing, EffectiveExportResolution::Missing) => {
-                    self.value
+                    ResolutionLane::Value
                 }
-                (EffectiveExportResolution::Missing, fallback) => fallback,
-                (resolution, _) => resolution,
+                (EffectiveExportResolution::Missing, _) => ResolutionLane::TypeFallback,
+                _ => ResolutionLane::Type,
             },
         }
     }
@@ -348,7 +356,7 @@ impl ProjectExportSizes {
                 module
                     .exports
                     .iter()
-                    .filter(|export| !export.is_type_only)
+                    .filter(|export| !export.is_type_only())
                     .count()
             } else {
                 0
@@ -494,6 +502,19 @@ impl EffectiveExportIndex {
         }
     }
 
+    pub(super) fn resolve_id(
+        &self,
+        file_id: FileId,
+        name: ExportNameId,
+        namespace: ExportNamespace,
+    ) -> EffectiveExportResolution {
+        self.resolutions
+            .get(&ExportKey::new(file_id, name))
+            .map_or(EffectiveExportResolution::Missing, |resolutions| {
+                resolutions.effective(namespace)
+            })
+    }
+
     pub(super) fn resolve(
         &self,
         file_id: FileId,
@@ -503,10 +524,26 @@ impl EffectiveExportIndex {
         let Some(name) = self.name_ids.get(name) else {
             return EffectiveExportResolution::Missing;
         };
+        self.resolve_id(file_id, *name, namespace)
+    }
+
+    /// Resolve `name` on `file_id` to a declaration in type space only: an
+    /// interface, a type alias or another type-only export. Unlike
+    /// [`Self::resolve`] with [`ExportNamespace::Type`], a value export does
+    /// not answer, so a module augmentation never credits a value of the
+    /// same name (issue #6547).
+    pub(super) fn resolve_declared_type(
+        &self,
+        file_id: FileId,
+        name: &str,
+    ) -> EffectiveExportResolution {
+        let Some(name) = self.name_ids.get(name) else {
+            return EffectiveExportResolution::Missing;
+        };
         self.resolutions
             .get(&ExportKey::new(file_id, *name))
             .map_or(EffectiveExportResolution::Missing, |resolutions| {
-                resolutions.effective(namespace)
+                resolutions.r#type
             })
     }
 
@@ -527,7 +564,8 @@ impl EffectiveExportIndex {
             .contains_key(&ExportKey::new(file_id, name))
     }
 
-    pub(super) fn resolves_through(
+    #[cfg(test)]
+    fn resolves_through(
         &self,
         barrel: FileId,
         barrel_name: &str,
@@ -544,6 +582,45 @@ impl EffectiveExportIndex {
                 EffectiveExportResolution::Unique(barrel_binding),
                 EffectiveExportResolution::Unique(source_binding),
             ) if barrel_binding == source_binding
+        )
+    }
+
+    /// Whether `export * from source` on `barrel` supplies `name`: the barrel
+    /// and the source resolve `name` to the same declaration, and no export
+    /// statement of the barrel itself names it. An explicit export shadows
+    /// every star, also a star whose source reaches the same declaration back
+    /// through a re-export cycle (issue #6715).
+    ///
+    /// The explicit flags exist only on an index that `build` made. The graph
+    /// build is the only caller, so a deserialized index never reaches here.
+    pub(super) fn star_supplies(
+        &self,
+        barrel: FileId,
+        source: FileId,
+        name: &str,
+        namespace: ExportNamespace,
+    ) -> bool {
+        let Some(name) = self.name_ids.get(name) else {
+            return false;
+        };
+        let Some(barrel_lanes) = self.resolutions.get(&ExportKey::new(barrel, *name)) else {
+            return false;
+        };
+        if barrel_lanes
+            .seeded
+            .is_explicit(barrel_lanes.effective_lane(namespace))
+        {
+            return false;
+        }
+        let EffectiveExportResolution::Unique(barrel_binding) = barrel_lanes.effective(namespace)
+        else {
+            return false;
+        };
+        matches!(
+            self.resolutions
+                .get(&ExportKey::new(source, *name))
+                .map(|source_lanes| source_lanes.effective(namespace)),
+            Some(EffectiveExportResolution::Unique(source_binding)) if source_binding == barrel_binding
         )
     }
 
@@ -644,7 +721,7 @@ impl EffectiveExportIndex {
     }
 
     /// Interned names indexed by their id, for reporting an id back as text.
-    fn name_table(&self) -> Vec<&str> {
+    pub(super) fn name_table(&self) -> Vec<&str> {
         let mut table = vec![""; self.name_ids.len()];
         for (name, id) in &self.name_ids {
             if let Some(slot) = table.get_mut(id.0) {
@@ -659,24 +736,29 @@ impl EffectiveExportIndex {
         file_id: FileId,
         namespace: ExportNamespace,
     ) -> FxHashSet<EffectiveExportBinding> {
+        let mut bindings = FxHashSet::default();
+        self.extend_unique_bindings(file_id, namespace, &mut bindings);
+        bindings
+    }
+
+    pub(super) fn extend_unique_bindings(
+        &self,
+        file_id: FileId,
+        namespace: ExportNamespace,
+        bindings: &mut FxHashSet<EffectiveExportBinding>,
+    ) {
         let Some(names) = self.names_by_file.get(&file_id) else {
-            return FxHashSet::default();
+            return;
         };
-        names
-            .iter()
-            .filter_map(|name| {
-                match self
-                    .resolutions
-                    .get(&ExportKey::new(file_id, *name))?
-                    .effective(namespace)
-                {
-                    EffectiveExportResolution::Unique(binding) => Some(binding),
-                    EffectiveExportResolution::Missing | EffectiveExportResolution::Ambiguous => {
-                        None
-                    }
-                }
-            })
-            .collect()
+        for &name in names {
+            if let Some(EffectiveExportResolution::Unique(binding)) = self
+                .resolutions
+                .get(&ExportKey::new(file_id, name))
+                .map(|resolutions| resolutions.effective(namespace))
+            {
+                bindings.insert(binding);
+            }
+        }
     }
 
     pub(super) fn declaration_group_slots(&self, binding: EffectiveExportBinding) -> &[usize] {
@@ -689,6 +771,21 @@ impl EffectiveExportIndex {
             })
             .and_then(|group| self.declaration_merge_groups.groups.get(*group))
             .map_or(&[], Box::as_ref)
+    }
+
+    /// Whether a default import of `module` can bind its CommonJS module
+    /// object. A read of a member of that default then reads the named export.
+    ///
+    /// Node binds `module.exports`, also when the module sets
+    /// `exports.default`. A module that only forwards a `default` does not
+    /// count: its default is the value of the other module.
+    pub(super) fn defaults_to_module_object(&self, module: &super::ModuleNode) -> bool {
+        module.has_cjs_exports()
+            && matches!(
+                self.resolve(module.file_id, "default", ExportNamespace::Value),
+                EffectiveExportResolution::Unique(binding)
+                    if binding.origin_file() == module.file_id
+            )
     }
 
     pub(super) fn is_declaration_slot(
@@ -914,6 +1011,9 @@ impl ReExportEdges {
                 let Some(source) = re_export.target.internal_file_id() else {
                     continue;
                 };
+                if is_loader_re_export(modules, re_export, source) {
+                    continue;
+                }
                 edges
                     .sources_by_barrel
                     .entry(module.file_id)
@@ -947,7 +1047,7 @@ fn seed_direct_bindings(
     for module in modules {
         let seed_type_fallback = type_fallback_modules.contains(&module.file_id);
         for (slot, export) in module.exports.iter().enumerate() {
-            let lane = if export.is_type_only {
+            let lane = if export.is_type_only() {
                 ResolutionLane::Type
             } else {
                 ResolutionLane::Value
@@ -983,17 +1083,17 @@ fn seed_direct_bindings(
                 }
             }
         }
-        seed_implicit_sfc_default(module, interner, resolutions, queue);
+        seed_implicit_default(module, interner, resolutions, queue);
     }
 }
 
-fn seed_implicit_sfc_default(
+fn seed_implicit_default(
     module: &ResolvedModule,
     interner: &mut ExportNameInterner,
     resolutions: &mut FxHashMap<ExportKey, NamespaceResolutions>,
     queue: &mut VecDeque<ExportLookup>,
 ) {
-    if !is_sfc_path(&module.path) {
+    if !has_implicit_default(module) {
         return;
     }
     let name = interner.intern("default");
@@ -1014,11 +1114,37 @@ fn seed_implicit_sfc_default(
     }
 }
 
-fn is_sfc_path(path: &std::path::Path) -> bool {
+/// Whether the module has a default export that no declaration spells.
+///
+/// An SFC file defaults to its component. A CSS Module defaults to its class
+/// map object, so `export { default as ui } from './ui.module.css'` binds a
+/// real export (issue #5162). A CommonJS module defaults to its module object,
+/// unless the module exports or forwards a `default` of its own.
+fn has_implicit_default(module: &ResolvedModule) -> bool {
     matches!(
-        path.extension().and_then(std::ffi::OsStr::to_str),
+        module.path.extension().and_then(std::ffi::OsStr::to_str),
         Some("vue" | "svelte" | "astro")
-    )
+    ) || super::build::is_css_module_path(&module.path)
+        || (module.has_cjs_exports
+            && !module
+                .re_exports
+                .iter()
+                .any(|re_export| re_export.info.exported_name == "default"))
+}
+
+fn is_loader_re_export(
+    modules: &[ResolvedModule],
+    re_export: &crate::resolve::ResolvedReExport,
+    source: FileId,
+) -> bool {
+    crate::resolve::InlineLoaderRequest::resolved(&re_export.info.source, || {
+        modules
+            .get(source.0 as usize)
+            .filter(|m| m.file_id == source)
+            .or_else(|| modules.iter().find(|m| m.file_id == source))
+            .map(|m| m.path.as_path())
+    })
+    .is_some()
 }
 
 fn collect_observers(
@@ -1048,6 +1174,9 @@ fn collect_observers(
                 }
                 continue;
             };
+            if is_loader_re_export(modules, re_export, source) {
+                continue;
+            }
             if re_export.info.exported_name == "*" {
                 observers
                     .star
@@ -1259,19 +1388,7 @@ mod tests {
     use fallow_types::extract::{ExportInfo, ReExportInfo, VisibilityTag};
 
     fn value_export(name: &str) -> ExportInfo {
-        ExportInfo {
-            name: ExportName::Named(name.to_string()),
-            local_name: Some(name.to_string()),
-            is_type_only: false,
-            visibility: VisibilityTag::None,
-            expected_unused_reason: None,
-            span: oxc_span::Span::default(),
-            members: Vec::new(),
-            is_side_effect_used: false,
-            super_class: None,
-            deprecated: false,
-            deprecated_reason: None,
-        }
+        ExportInfo::named(name.to_string(), false, oxc_span::Span::default())
     }
 
     fn re_export(source: FileId, imported: &str, exported: &str) -> ResolvedReExport {
@@ -1284,6 +1401,8 @@ mod tests {
                 span: oxc_span::Span::default(),
                 statement_span: oxc_span::Span::default(),
                 source_span: oxc_span::Span::default(),
+                visibility: VisibilityTag::None,
+                expected_unused_reason: None,
             },
             target: ResolveResult::InternalModule(source),
         }
@@ -1321,6 +1440,8 @@ mod tests {
                 span: oxc_span::Span::default(),
                 statement_span: oxc_span::Span::default(),
                 source_span: oxc_span::Span::default(),
+                visibility: VisibilityTag::None,
+                expected_unused_reason: None,
             },
             target: ResolveResult::NpmPackage("node:path".to_string()),
         }
@@ -1418,7 +1539,7 @@ mod tests {
     #[test]
     fn declaration_merge_groups_survive_graph_cache_roundtrip() {
         let mut interface = value_export("Merged");
-        interface.is_type_only = true;
+        interface.set_type_only(true);
         interface.span = oxc_span::Span::new(0, 6);
         let mut namespace = value_export("Merged");
         namespace.span = oxc_span::Span::new(10, 16);
@@ -1531,7 +1652,7 @@ mod tests {
     #[test]
     fn a_real_type_declaration_wins_over_a_value_type_fallback() {
         let mut interface = value_export("User");
-        interface.is_type_only = true;
+        interface.set_type_only(true);
         let modules = vec![
             module(
                 0,
@@ -1574,7 +1695,7 @@ mod tests {
     fn colliding_real_type_declarations_stay_ambiguous() {
         let type_export = |name: &str| {
             let mut export = value_export(name);
-            export.is_type_only = true;
+            export.set_type_only(true);
             export
         };
         let modules = vec![

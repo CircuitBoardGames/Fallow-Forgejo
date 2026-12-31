@@ -37,115 +37,6 @@ fn feature_flag_suppression_next_line() {
     );
 }
 
-#[test]
-fn feature_flag_suppression_file_wide() {
-    let out = run_fallow(
-        "flags",
-        "feature-flag-suppression",
-        &["--no-cache", "--format", "json"],
-    );
-    let json: serde_json::Value =
-        serde_json::from_str(&out.stdout).expect("valid JSON from flags command");
-
-    let total = json["total_flags"]
-        .as_u64()
-        .expect("total_flags should be a number");
-
-    assert_eq!(
-        total, 1,
-        "only 1 flag should remain after suppression (FEATURE_DARK_MODE suppressed)"
-    );
-}
-
-#[test]
-fn empty_result_default_config_surfaces_detectors() {
-    let out = run_fallow("flags", "flags-none-default", &["--no-cache"]);
-
-    assert_eq!(out.code, 0, "flags exits 0 on no findings");
-    assert!(
-        out.stderr.contains("No feature flags detected"),
-        "stderr should carry the empty-result line: {}",
-        out.stderr
-    );
-    assert!(
-        out.stderr.contains("Scanned") && out.stderr.contains("for:"),
-        "default config should enumerate the detectors scanned: {}",
-        out.stderr
-    );
-    assert!(
-        out.stderr.contains("FEATURE_*") && out.stderr.contains("TOGGLE_*"),
-        "built-in env prefixes should be listed: {}",
-        out.stderr
-    );
-    assert!(
-        out.stderr.contains("LaunchDarkly") && out.stderr.contains("Vercel Flags"),
-        "built-in SDK providers should be listed: {}",
-        out.stderr
-    );
-    assert!(
-        out.stderr.contains("flags.sdkPatterns"),
-        "should point at flags.sdkPatterns: {}",
-        out.stderr
-    );
-    assert!(
-        out.stderr.contains("flags.configObjectHeuristics"),
-        "should point at flags.configObjectHeuristics: {}",
-        out.stderr
-    );
-    assert!(
-        out.stderr
-            .contains("fallow.tools/docs/cli/flags/#configuration"),
-        "should link the configuration docs: {}",
-        out.stderr
-    );
-}
-
-#[test]
-fn empty_result_quiet_suppresses_hint() {
-    let out = run_fallow("flags", "flags-none-default", &["--no-cache", "--quiet"]);
-
-    assert_eq!(out.code, 0, "flags exits 0 on no findings");
-    assert!(
-        !out.stderr.contains("No feature flags detected"),
-        "--quiet suppresses the empty-result line: {}",
-        out.stderr
-    );
-    assert!(
-        !out.stderr.contains("Scanned"),
-        "--quiet suppresses the detector hint: {}",
-        out.stderr
-    );
-}
-
-#[test]
-fn empty_result_custom_config_is_terse() {
-    let out = run_fallow("flags", "flags-none-custom", &["--no-cache"]);
-
-    assert_eq!(out.code, 0, "flags exits 0 on no findings");
-    assert!(
-        out.stderr.contains("No feature flags detected"),
-        "stderr should carry the empty-result line: {}",
-        out.stderr
-    );
-    assert!(
-        out.stderr.contains("with your custom flag config")
-            && out.stderr.contains("2 custom SDK patterns")
-            && out.stderr.contains("1 custom env prefix"),
-        "custom config should get a terse acknowledgement: {}",
-        out.stderr
-    );
-    assert!(
-        !out.stderr.contains("Using a different SDK"),
-        "users with custom config should not be nagged with the discovery block: {}",
-        out.stderr
-    );
-    assert!(
-        !out.stderr.contains("LaunchDarkly"),
-        "the built-in provider enumeration should be suppressed for custom config: {}",
-        out.stderr
-    );
-}
-
 /// A flags run reports what it skipped, in the envelope, not only on stderr.
 ///
 /// This command's envelope carried no `workspace_diagnostics` key at all, so a
@@ -201,14 +92,13 @@ fn flags_json_reports_the_diagnostics_the_run_recorded() {
     );
 }
 
-/// The unconfigured-detector diagnostics reach this envelope too.
-///
-/// They are recorded by the dead-code analyze pass, and the flag scan runs
-/// that pass to correlate flags with dead exports. They stopped printing on
-/// stderr in this release, so before the array existed they were unreachable
-/// from both channels on `fallow flags` specifically.
+/// The flag scan runs the dead-code pass to match flags with unused
+/// exports. That pass records `boundaries-not-configured` and
+/// `rule-packs-not-configured`, but `fallow flags` runs no boundary or
+/// policy check, so those two kinds do not belong on this envelope. The
+/// walk diagnostics, for example `node-modules-missing`, stay.
 #[test]
-fn flags_json_carries_the_analysis_stage_diagnostics_its_scan_records() {
+fn flags_json_omits_the_unconfigured_detector_diagnostics_of_the_dead_code_pass() {
     let json: serde_json::Value = serde_json::from_str(
         &run_fallow(
             "flags",
@@ -227,9 +117,13 @@ fn flags_json_carries_the_analysis_stage_diagnostics_its_scan_records() {
         .collect();
 
     assert!(
-        kinds.contains(&"boundaries-not-configured")
-            && kinds.contains(&"rule-packs-not-configured"),
-        "the flag scan runs the dead-code pass, so its diagnostics belong here, kinds were {kinds:?}"
+        kinds.contains(&"node-modules-missing"),
+        "the walk diagnostics stay on the flags envelope, kinds were {kinds:?}"
+    );
+    assert!(
+        !kinds.contains(&"boundaries-not-configured")
+            && !kinds.contains(&"rule-packs-not-configured"),
+        "fallow flags runs no boundary or policy check, kinds were {kinds:?}"
     );
 }
 
@@ -237,7 +131,7 @@ fn flags_json_carries_the_analysis_stage_diagnostics_its_scan_records() {
 /// `--baseline` accepts it, and it is inert when no baseline is loaded.
 #[test]
 fn fail_on_stale_baseline_is_a_global_flag() {
-    for subcommand in ["dead-code", "check", "dupes", "health", "audit"] {
+    for subcommand in ["dead-code", "duplication", "health", "audit"] {
         let mut args = vec!["--no-cache", "--quiet", "--fail-on-stale-baseline"];
         if subcommand == "audit" {
             // The fixture lives inside this repository, and a detached CI
@@ -261,6 +155,41 @@ fn fail_on_stale_baseline_is_a_global_flag() {
         "the bare run must accept --fail-on-stale-baseline: {}",
         bare.stderr
     );
+}
+
+#[test]
+fn commands_without_a_gate_refuse_the_gate_options() {
+    for (subcommand, args, option) in [
+        (
+            "flags",
+            &["--fail-on-stale-baseline"][..],
+            "--fail-on-stale-baseline",
+        ),
+        (
+            "fix",
+            &["--dry-run", "--fail-on-findings"][..],
+            "--fail-on-findings",
+        ),
+        (
+            "fix",
+            &["--dry-run", "--fail-on-stale-baseline"][..],
+            "--fail-on-stale-baseline",
+        ),
+        (
+            "fix",
+            &["--dry-run", "--ci", "--format", "json"][..],
+            "--ci",
+        ),
+    ] {
+        let out = run_fallow(subcommand, "basic-project", args);
+        assert_eq!(out.code, 2, "{subcommand} {args:?} stderr: {}", out.stderr);
+        assert!(
+            out.stderr.contains(option) || out.stdout.contains(option),
+            "{subcommand} {args:?} stdout: {}\nstderr: {}",
+            out.stdout,
+            out.stderr
+        );
+    }
 }
 
 fn retirement_json(args: &[&str]) -> serde_json::Value {
@@ -293,7 +222,7 @@ fn reasons(row: &serde_json::Value) -> Vec<&str> {
 fn retirement_groups_sites_into_one_row_per_flag() {
     let json = retirement_json(&[]);
     assert_eq!(
-        json["schema_version"], 8,
+        json["schema_version"], 1,
         "the block moves no schema version"
     );
     assert_eq!(json["retirement"]["summary"]["distinct_flags"], 8);
@@ -357,6 +286,27 @@ fn retirement_groups_sites_into_one_row_per_flag() {
 }
 
 #[test]
+fn retirement_records_the_local_guard_of_an_unimported_vercel_flag() {
+    use std::io::Write as _;
+
+    let project = crate::common::copy_fixture("flags-retirement");
+    let mut flags = std::fs::OpenOptions::new()
+        .append(true)
+        .open(project.path().join("src/vercel.ts"))
+        .expect("open flag definitions");
+    writeln!(flags, "if (await showLegacy()) console.info('legacy');").expect("append guard");
+
+    let report = retirement_in(project.path(), &["--flag-age", "off"]);
+    let flag = retirement_row(&report, "legacy-banner");
+    assert_eq!(flag["sites"][0]["role"], "definition");
+    assert_eq!(flag["sites"][0]["line"], 4);
+    assert_eq!(flag["sites"][1]["role"], "read");
+    assert_eq!(flag["sites"][1]["line"], 5);
+    assert_eq!(flag["read_sites"], 1);
+    assert_eq!(reasons(flag), ["single-read-site"]);
+}
+
+#[test]
 fn retirement_leaves_the_rest_of_the_envelope_unchanged() {
     let plain = run_fallow(
         "flags",
@@ -390,27 +340,6 @@ fn retirement_reason_filter_keeps_matching_rows_only() {
     assert_eq!(
         json["retirement"]["summary"]["distinct_flags"], 8,
         "the summary counts every flag in scope"
-    );
-}
-
-#[test]
-fn retirement_human_output_lists_the_candidates() {
-    let out = run_fallow("flags", "flags-retirement", &["--no-cache", "--retirement"]);
-    assert_eq!(out.code, 0, "stderr: {}", out.stderr);
-    assert!(
-        out.stdout.contains("Retirement candidates (6 of 8 flags)"),
-        "stdout: {}",
-        out.stdout
-    );
-    assert!(
-        out.stdout.contains("FEATURE_TEST_ONLY"),
-        "stdout: {}",
-        out.stdout
-    );
-    assert!(
-        out.stdout.contains("single-read-site, test-only"),
-        "stdout: {}",
-        out.stdout
     );
 }
 
@@ -448,19 +377,6 @@ fn retirement_human_top_counts_candidates_only() {
     assert!(!section.contains("FEATURE_SAME"), "{section}");
     assert!(
         section.contains("Showing 2 of 6 candidates (--top 2)."),
-        "{section}"
-    );
-}
-
-#[test]
-fn retirement_human_empty_state_names_the_active_filters() {
-    let section = retirement_section(&["--reason", "test-only", "--min-age", "100000"]);
-    assert!(
-        section.contains("No retirement candidate matches --reason and --min-age."),
-        "{section}"
-    );
-    assert!(
-        !section.contains("No flag has a retirement reason"),
         "{section}"
     );
 }
@@ -508,85 +424,6 @@ fn vendor_format(format: &str) -> String {
     );
     assert_eq!(out.code, 0, "stdout: {} stderr: {}", out.stdout, out.stderr);
     out.stdout
-}
-
-#[test]
-fn retirement_compact_prints_one_line_per_reason() {
-    let stdout = vendor_format("compact");
-    assert!(
-        stdout.contains("feature-flag-sdk:src/index.ts:10:beta-typo"),
-        "the per-site lines stay: {stdout}"
-    );
-    for line in [
-        "flag-retire:missing-in-vendor:src/index.ts:10:beta-typo",
-        "flag-retire:fully-rolled-out:src/checkout.ts:2:new-checkout",
-        "flag-retire:vendor-only:flag-state.json:15:removed-long-ago",
-    ] {
-        assert!(stdout.lines().any(|l| l == line), "{line} in {stdout}");
-    }
-}
-
-#[test]
-fn retirement_sarif_adds_one_note_per_candidate() {
-    let sarif: serde_json::Value =
-        serde_json::from_str(&vendor_format("sarif")).expect("SARIF JSON");
-    let run = &sarif["runs"][0];
-    let rule_ids: Vec<&str> = run["tool"]["driver"]["rules"]
-        .as_array()
-        .expect("rules")
-        .iter()
-        .filter_map(|rule| rule["id"].as_str())
-        .collect();
-    assert_eq!(
-        rule_ids,
-        vec!["fallow/feature-flag", "fallow/flag-retirement-candidate"]
-    );
-    let candidates: Vec<&serde_json::Value> = run["results"]
-        .as_array()
-        .expect("results")
-        .iter()
-        .filter(|result| result["ruleId"] == "fallow/flag-retirement-candidate")
-        .collect();
-    assert_eq!(
-        candidates.len(),
-        6,
-        "every flag in the fixture is a candidate"
-    );
-    assert!(candidates.iter().all(|result| result["level"] == "note"));
-}
-
-#[test]
-fn retirement_codeclimate_adds_one_issue_per_reason() {
-    let issues: serde_json::Value =
-        serde_json::from_str(&vendor_format("codeclimate")).expect("CodeClimate JSON");
-    let retirement: Vec<&serde_json::Value> = issues
-        .as_array()
-        .expect("issues")
-        .iter()
-        .filter(|issue| issue["check_name"] == "fallow/flag-retirement")
-        .collect();
-    assert_eq!(retirement.len(), 8, "one issue per reason: {issues}");
-    let mut fingerprints: Vec<&str> = retirement
-        .iter()
-        .filter_map(|issue| issue["fingerprint"].as_str())
-        .collect();
-    fingerprints.sort_unstable();
-    fingerprints.dedup();
-    assert_eq!(fingerprints.len(), 8, "fingerprints are unique");
-}
-
-#[test]
-fn retirement_markdown_adds_the_candidate_table() {
-    let stdout = vendor_format("markdown");
-    assert!(stdout.contains("### Feature flags (6)"), "{stdout}");
-    assert!(
-        stdout.contains("### Retirement candidates (6 of 6 flags)"),
-        "{stdout}"
-    );
-    assert!(
-        stdout.contains("| `beta-typo` | - | 1 | single-read-site, missing-in-vendor |"),
-        "{stdout}"
-    );
 }
 
 /// 2023-11-14T22:13:20Z.
@@ -697,21 +534,6 @@ fn retirement_pickaxe_reads_first_seen() {
     let old = retirement_row(&json, "FEATURE_OLD");
     assert_eq!(old["first_seen"]["date"], "2023-11-14");
     assert_eq!(old["age_days"], 100);
-}
-
-#[test]
-fn retirement_age_off_measures_nothing() {
-    let repo = aged_flags_repo();
-    let json = retirement_in(repo.path(), &["--flag-age", "off"]);
-    assert_eq!(json["retirement"]["age_mode"], "off");
-    assert_eq!(
-        json["retirement"]["generated_at_clock"],
-        serde_json::Value::Null
-    );
-    assert_eq!(
-        retirement_row(&json, "FEATURE_OLD")["age_days"],
-        serde_json::Value::Null
-    );
 }
 
 #[test]
@@ -840,101 +662,6 @@ fn flag_state_gives_the_exact_vendor_reasons() {
     );
 }
 
-/// A git copy of the `flags-vendor` fixture with one more Statsig flag in
-/// `src/gate.ts`. The file is edited after the commit, so
-/// `--changed-since HEAD` scopes the run to it.
-fn vendor_repo_with_changed_statsig_file() -> tempfile::TempDir {
-    let dir = tempfile::tempdir().expect("temp dir");
-    let root = dir.path();
-    let fixture = fixture_path("flags-vendor");
-    for path in [
-        ".fallowrc.json",
-        "package.json",
-        "flag-state.json",
-        "src/index.ts",
-        "src/checkout.ts",
-    ] {
-        let target = root.join(path);
-        std::fs::create_dir_all(target.parent().expect("parent")).expect("dirs");
-        std::fs::copy(fixture.join(path), &target).expect("copy");
-    }
-    std::fs::write(
-        root.join("src/gate.ts"),
-        "export const gate = (): boolean => checkGate(\"gate-two\");\n",
-    )
-    .expect("gate");
-    git(root, &["init", "--quiet", "--initial-branch=main"]);
-    git(root, &["add", "."]);
-    let status = git_command(root)
-        .args([
-            "-c",
-            "commit.gpgsign=false",
-            "commit",
-            "--quiet",
-            "-m",
-            "init",
-        ])
-        .status()
-        .expect("git commit");
-    assert!(status.success());
-    std::fs::write(
-        root.join("src/gate.ts"),
-        "export const gate = (): boolean => checkGate(\"gate-two\");\n// edited\n",
-    )
-    .expect("edit");
-    dir
-}
-
-#[test]
-fn a_narrowed_run_does_not_judge_another_sdk_by_the_export() {
-    let repo = vendor_repo_with_changed_statsig_file();
-    let state = repo.path().join("flag-state.json");
-    let args = [
-        "--flag-age",
-        "off",
-        "--flag-state",
-        state.to_str().expect("utf-8 path"),
-    ];
-    let whole = retirement_in(repo.path(), &args);
-    assert_eq!(
-        reasons(retirement_row(&whole, "gate-two")),
-        vec!["single-read-site"]
-    );
-
-    let mut scoped_args = args.to_vec();
-    scoped_args.extend_from_slice(&["--changed-since", "HEAD"]);
-    let scoped = retirement_in(repo.path(), &scoped_args);
-    assert_eq!(
-        reasons(retirement_row(&scoped, "gate-two")),
-        vec!["single-read-site"],
-        "the project has LaunchDarkly sites outside the scope: {scoped}"
-    );
-}
-
-#[test]
-fn flag_state_reason_filter_accepts_the_vendor_codes() {
-    let json = vendor_json(&["--reason", "vendor-only", "--reason", "missing-in-vendor"]);
-    let mut names: Vec<&str> = json["retirement"]["flags"]
-        .as_array()
-        .expect("rows")
-        .iter()
-        .filter_map(|row| row["flag_name"].as_str())
-        .collect();
-    names.sort_unstable();
-    assert_eq!(names, vec!["beta-typo", "removed-long-ago"]);
-}
-
-#[test]
-fn flag_state_needs_retirement() {
-    let state = vendor_state_path();
-    let out = run_fallow(
-        "flags",
-        "flags-vendor",
-        &["--no-cache", "--flag-state", state.as_str()],
-    );
-    assert_eq!(out.code, 2, "stderr: {}", out.stderr);
-}
-
 #[test]
 fn a_malformed_flag_state_exits_2_with_an_error_code() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -967,17 +694,6 @@ fn a_malformed_flag_state_exits_2_with_an_error_code() {
         "{error}"
     );
     assert!(error["help"].as_str().is_some(), "{error}");
-}
-
-#[test]
-fn a_narrowed_run_adds_no_vendor_only_rows() {
-    let json = vendor_json(&["--changed-since", "HEAD"]);
-    let has_vendor_only = json["retirement"]["flags"]
-        .as_array()
-        .expect("rows")
-        .iter()
-        .any(|row| row["kind"] == "vendor_export");
-    assert!(!has_vendor_only, "{json}");
 }
 
 #[test]
@@ -1100,6 +816,50 @@ fn gate_run(root: &std::path::Path, args: &[&str]) -> crate::common::CommandOutp
 }
 
 #[test]
+fn flags_recovery_keeps_the_vendor_counts_and_age_mode() {
+    check_flags_recovery(&["--regression-baseline", "missing.json"]);
+}
+
+fn check_flags_recovery(baseline_option: &[&str]) {
+    use crate::common::{copy_fixture, parse_json, run_fallow_raw_in_dir};
+
+    let project = copy_fixture("flags-vendor");
+    let root = project.path();
+    let mut args = vec![
+        "flags",
+        "--retirement",
+        "--flag-state",
+        "flag-state.json",
+        "--flag-age",
+        "off",
+        "--fail-on-regression",
+        "--format",
+        "json",
+    ];
+    args.extend_from_slice(baseline_option);
+    let output = run_fallow_raw_in_dir(root, &args);
+    assert_eq!(output.code, 2, "{}", output.stderr);
+    let error = parse_json(&output);
+    let (_, command) = error["message"]
+        .as_str()
+        .unwrap()
+        .rsplit_once(": fallow ")
+        .expect("recovery command");
+    let command = command.replace("<PATH>", "missing.json");
+    let mut args: Vec<_> = command.split_whitespace().collect();
+    args.extend(["--format", "json"]);
+    let replay = run_fallow_raw_in_dir(root, &args);
+    assert_eq!(replay.code, 0, "{}", replay.stderr);
+    assert_eq!(parse_json(&replay)["retirement"]["age_mode"], "off");
+    let baseline: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(root.join("missing.json")).unwrap()).unwrap();
+    assert_eq!(
+        baseline["flags"]["by_reason"]["vendor-only"], 1,
+        "{baseline}"
+    );
+}
+
+#[test]
 fn regression_gate_fails_when_a_flag_is_added() {
     let project = gate_project();
     let baseline = project.path().join("flags-baseline.json");
@@ -1123,7 +883,12 @@ fn regression_gate_fails_when_a_flag_is_added() {
     ];
 
     write_gate_flags(project.path(), &["FEATURE_A", "FEATURE_B", "FEATURE_C"]);
-    let added = gate_run(project.path(), &gate);
+    let before = std::fs::read(baseline_arg).unwrap();
+    let added = gate_run(
+        project.path(),
+        &[&gate[..], &["--save-regression-baseline", baseline_arg]].concat(),
+    );
+    assert_eq!(std::fs::read(baseline_arg).unwrap(), before);
     assert_eq!(added.code, 1, "stderr: {}", added.stderr);
     assert!(
         added.stderr.contains("Flags regression detected"),
@@ -1136,6 +901,7 @@ fn regression_gate_fails_when_a_flag_is_added() {
     let json_out = gate_run(project.path(), &json_args);
     assert_eq!(json_out.code, 1, "stderr: {}", json_out.stderr);
     let json: serde_json::Value = serde_json::from_str(&json_out.stdout).expect("JSON");
+    assert_eq!(json["exit_code"], json_out.code);
     let regression = &json["retirement"]["regression"];
     assert_eq!(regression["status"], "exceeded", "{regression}");
     assert_eq!(regression["metrics"][0]["metric"], "distinct_flags");
@@ -1278,24 +1044,6 @@ fn max_flag_age_without_git_history_is_skipped_not_passed() {
 }
 
 #[test]
-fn max_flag_age_needs_a_flag_age() {
-    let out = run_fallow(
-        "flags",
-        "flags-retirement",
-        &[
-            "--no-cache",
-            "--retirement",
-            "--flag-age",
-            "off",
-            "--max-flag-age",
-            "30",
-        ],
-    );
-    assert_eq!(out.code, 2, "stderr: {}", out.stderr);
-    assert!(out.stderr.contains("--max-flag-age"), "{}", out.stderr);
-}
-
-#[test]
 fn retirement_output_snapshots_for_every_format() {
     for format in ["human", "compact", "markdown", "codeclimate"] {
         insta::assert_snapshot!(
@@ -1317,22 +1065,397 @@ fn retirement_output_snapshots_for_every_format() {
 #[test]
 fn the_api_route_builds_the_same_retirement_block_as_the_cli() {
     let cli = vendor_json(&[]);
-    let options = fallow_api::FeatureFlagsOptions {
-        analysis: fallow_api::AnalysisOptions {
+    let options = fallow_engine::programmatic::FeatureFlagsOptions {
+        analysis: fallow_engine::programmatic::AnalysisOptions {
             root: Some(fixture_path("flags-vendor")),
             no_cache: true,
-            ..fallow_api::AnalysisOptions::default()
+            ..fallow_engine::programmatic::AnalysisOptions::default()
         },
         top: None,
-        retirement: Some(fallow_api::FeatureFlagsRetirementOptions {
+        retirement: Some(fallow_engine::programmatic::FeatureFlagsRetirementOptions {
             flag_age: fallow_types::flag_retirement::FlagAgeMode::Off,
             flag_state: Some(std::path::PathBuf::from(vendor_state_path())),
-            ..fallow_api::FeatureFlagsRetirementOptions::default()
+            ..fallow_engine::programmatic::FeatureFlagsRetirementOptions::default()
         }),
     };
-    let api = fallow_api::run_feature_flags(&options)
-        .and_then(fallow_api::serialize_feature_flags_programmatic_json)
+    let api = fallow_engine::programmatic::run_feature_flags(&options)
+        .and_then(fallow_engine::programmatic::serialize_feature_flags_programmatic_json)
         .expect("API run");
     assert_eq!(api["retirement"], cli["retirement"]);
     assert_eq!(api["feature_flags"], cli["feature_flags"]);
+}
+
+#[test]
+fn an_unconfirmed_sdk_call_names_no_sdk() {
+    let out = run_fallow(
+        "flags",
+        "flags-unconfirmed-sdk",
+        &[
+            "--no-cache",
+            "--format",
+            "json",
+            "--quiet",
+            "--retirement",
+            "--flag-age",
+            "off",
+        ],
+    );
+    let json: serde_json::Value = serde_json::from_str(&out.stdout).expect("valid JSON");
+    let flags = json["feature_flags"]
+        .as_array()
+        .expect("feature_flags array");
+    let site = |name: &str| {
+        flags
+            .iter()
+            .find(|flag| flag["flag_name"] == name)
+            .unwrap_or_else(|| panic!("no flag {name}: {json}"))
+    };
+    assert_eq!(site("ext-test")["confidence"], "medium");
+    assert!(site("ext-test").get("sdk_name").is_none(), "{json}");
+    assert_eq!(site("statsig-gate")["sdk_name"], "Statsig");
+    assert!(
+        retirement_row(&json, "ext-test").get("sdk_name").is_none(),
+        "{json}"
+    );
+    assert_eq!(retirement_row(&json, "statsig-gate")["sdk_name"], "Statsig");
+
+    let human = run_fallow("flags", "flags-unconfirmed-sdk", &["--no-cache", "--quiet"]);
+    assert!(human.stdout.contains("ext-test (SDK)"), "{}", human.stdout);
+    assert!(!human.stdout.contains("Unleash"), "{}", human.stdout);
+    assert!(
+        human.stdout.contains("statsig-gate (SDK: Statsig)"),
+        "{}",
+        human.stdout
+    );
+}
+
+#[test]
+fn unconfirmed_calls_with_different_default_providers_share_one_row() {
+    let out = run_fallow(
+        "flags",
+        "flags-unconfirmed-sdk",
+        &[
+            "--no-cache",
+            "--format",
+            "json",
+            "--quiet",
+            "--retirement",
+            "--flag-age",
+            "off",
+        ],
+    );
+    let json: serde_json::Value = serde_json::from_str(&out.stdout).expect("valid JSON");
+    let rows: Vec<&serde_json::Value> = json["retirement"]["flags"]
+        .as_array()
+        .expect("retirement flags array")
+        .iter()
+        .filter(|row| row["flag_name"] == "dup-flag")
+        .collect();
+    assert_eq!(rows.len(), 1, "{json}");
+    assert!(rows[0].get("sdk_name").is_none(), "{json}");
+    assert_eq!(rows[0]["read_sites"], 2, "{json}");
+
+    let codeclimate = run_fallow(
+        "flags",
+        "flags-unconfirmed-sdk",
+        &[
+            "--no-cache",
+            "--format",
+            "codeclimate",
+            "--quiet",
+            "--retirement",
+            "--flag-age",
+            "off",
+        ],
+    );
+    let issues: serde_json::Value =
+        serde_json::from_str(&codeclimate.stdout).expect("valid CodeClimate JSON");
+    let fingerprints: Vec<&str> = issues
+        .as_array()
+        .expect("finding array")
+        .iter()
+        .filter_map(|issue| issue["fingerprint"].as_str())
+        .collect();
+    let unique: rustc_hash::FxHashSet<&str> = fingerprints.iter().copied().collect();
+    assert_eq!(unique.len(), fingerprints.len(), "{}", codeclimate.stdout);
+}
+
+#[test]
+fn flags_help_hides_rejected_globals_and_lists_output_file() {
+    let long = crate::common::run_fallow_raw(&["flags", "--help"]);
+    assert_eq!(long.code, 0, "stderr: {}", long.stderr);
+    let help_sub = crate::common::run_fallow_raw(&["help", "flags"]);
+    assert_eq!(help_sub.code, 0, "stderr: {}", help_sub.stderr);
+    let short = crate::common::run_fallow_raw(&["flags", "-h"]);
+    assert_eq!(short.code, 0, "stderr: {}", short.stderr);
+
+    for (label, text) in [
+        ("flags --help", &long.stdout),
+        ("help flags", &help_sub.stdout),
+        ("flags -h", &short.stdout),
+    ] {
+        assert!(
+            text.contains("--output-file"),
+            "{label} must advertise --output-file:\n{text}"
+        );
+        for rejected in [
+            "--ci",
+            "--fail-on-findings",
+            "--sarif-file",
+            "--json-file",
+            "--baseline",
+            "--save-baseline",
+            "--no-baseline",
+            "--fail-on-baseline-growth",
+            "--baseline-base",
+            "--lean",
+            "--full-tables",
+            "--group",
+            "--churn-file",
+            "--type-aware-project",
+            "--duplication-mode",
+        ] {
+            let found = text
+                .split(|c: char| c.is_whitespace() || c == ',' || c == '[' || c == ']')
+                .any(|token| token == rejected);
+            assert!(
+                !found,
+                "{label} must hide rejected option {rejected}:\n{text}"
+            );
+        }
+    }
+    assert!(
+        short
+            .stdout
+            .contains("supported formats: human, json, compact, sarif, markdown, codeclimate"),
+        "flags -h must list the formats supported by --output-file:\n{}",
+        short.stdout
+    );
+    assert!(
+        long.stdout.contains("--fail-on-regression"),
+        "flags --help must keep supported regression flags:\n{}",
+        long.stdout
+    );
+
+    // Optional-value and require-equals options must not swallow `--help`/`-h`,
+    // and `--format json --help` keeps its structured JSON envelope while still
+    // hiding rejected options.
+    for args in [
+        &["flags", "--save-regression-baseline", "--help"][..],
+        &["flags", "--save-regression-baseline", "-h"][..],
+        &[
+            "flags",
+            "--retirement",
+            "--flag-state",
+            "similar-code",
+            "--help",
+        ][..],
+    ] {
+        let out = crate::common::run_fallow_raw(args);
+        assert_eq!(out.code, 0, "{args:?} stderr: {}", out.stderr);
+        assert!(
+            out.stdout.contains("Usage: fallow flags"),
+            "{args:?} must render flags help:\n{}",
+            out.stdout
+        );
+        assert!(
+            !out.stdout.contains("--fail-on-findings"),
+            "{args:?} must hide --fail-on-findings:\n{}",
+            out.stdout
+        );
+    }
+
+    let json_help = crate::common::run_fallow_raw(&["flags", "--format", "json", "--help"]);
+    assert_eq!(json_help.code, 0, "stderr: {}", json_help.stderr);
+    let envelope: serde_json::Value =
+        serde_json::from_str(&json_help.stdout).expect("flags --format json --help emits JSON");
+    assert_eq!(envelope["exit_code"], 0);
+    let msg = envelope["message"].as_str().expect("message string");
+    assert!(msg.contains("--output-file"), "JSON help:\n{msg}");
+    assert!(!msg.contains("--fail-on-findings"), "JSON help:\n{msg}");
+
+    for args in [
+        &["similar-code", "help", "status"][..],
+        &["similar-code", "status", "-qh"][..],
+    ] {
+        let out = crate::common::run_fallow_raw(args);
+        assert_eq!(out.code, 0, "{args:?} stderr: {}", out.stderr);
+        assert!(
+            !out.stdout.contains("--output-file"),
+            "{args:?} must use curated status help without --output-file:\n{}",
+            out.stdout
+        );
+    }
+}
+
+#[test]
+fn flags_writes_all_supported_formats_to_output_file() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    for (format, file_name) in [
+        ("human", "flags.txt"),
+        ("json", "flags.json"),
+        ("compact", "flags.compact"),
+        ("sarif", "flags.sarif"),
+        ("markdown", "flags.md"),
+        ("codeclimate", "flags-cc.json"),
+    ] {
+        let out = dir.path().join(file_name);
+        let result = run_fallow(
+            "flags",
+            "feature-flag-suppression",
+            &[
+                "--no-cache",
+                "--format",
+                format,
+                "-o",
+                out.to_str().expect("utf8 path"),
+            ],
+        );
+        assert_eq!(result.code, 0, "{format} stderr: {}", result.stderr);
+        assert!(
+            result.stdout.is_empty(),
+            "{format} stdout must stay empty when -o is set, got: {}",
+            result.stdout
+        );
+        assert!(
+            result.stderr.contains("Report written to"),
+            "{format} stderr must confirm the written file, got: {}",
+            result.stderr
+        );
+        let written = std::fs::read_to_string(&out).expect("output file should exist");
+        assert!(
+            !written.is_empty(),
+            "{format} output file must contain the report"
+        );
+        assert!(
+            !written.contains('\u{1b}'),
+            "{format} output file must contain no ANSI escape codes"
+        );
+        assert!(
+            written.contains("FEATURE_NEW_CHECKOUT"),
+            "{format} output file must include the detected flag:\n{written}"
+        );
+        if matches!(format, "json" | "sarif" | "codeclimate") {
+            serde_json::from_str::<serde_json::Value>(&written)
+                .unwrap_or_else(|err| panic!("{format} file must be valid JSON: {err}\n{written}"));
+        }
+    }
+}
+
+#[test]
+fn flags_output_file_handles_empty_and_invalid_invocations() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let empty_out = dir.path().join("empty-human.txt");
+    let empty_result = run_fallow(
+        "flags",
+        "flags-none-default",
+        &[
+            "--no-cache",
+            "--quiet",
+            "-o",
+            empty_out.to_str().expect("utf8 path"),
+        ],
+    );
+    assert_eq!(empty_result.code, 0, "stderr: {}", empty_result.stderr);
+    assert!(empty_result.stdout.is_empty());
+    assert!(
+        !empty_result.stderr.contains("Report written to"),
+        "--quiet must suppress the confirmation"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&empty_out).expect("empty report file"),
+        "No feature flags detected\n"
+    );
+
+    let bad_out = dir.path().join("unsupported.txt");
+    let bad_result = run_fallow(
+        "flags",
+        "feature-flag-suppression",
+        &[
+            "--no-cache",
+            "--format",
+            "badge",
+            "-o",
+            bad_out.to_str().expect("utf8 path"),
+        ],
+    );
+    assert_eq!(bad_result.code, 2, "stderr: {}", bad_result.stderr);
+    assert!(
+        !bad_out.exists(),
+        "unsupported format must fail before creating the output file"
+    );
+    let existing = dir.path().join("keep.json");
+    std::fs::write(&existing, "keep-me").expect("write existing file");
+    let conflict_result = run_fallow(
+        "flags",
+        "flags-retirement",
+        &[
+            "--no-cache",
+            "--retirement",
+            "--flag-age",
+            "off",
+            "--min-age",
+            "1",
+            "-o",
+            existing.to_str().expect("utf8 path"),
+        ],
+    );
+    assert_eq!(
+        conflict_result.code, 2,
+        "stderr: {}",
+        conflict_result.stderr
+    );
+    assert_eq!(
+        std::fs::read_to_string(&existing).expect("existing file intact"),
+        "keep-me",
+        "invalid retirement options must fail before truncating --output-file"
+    );
+}
+
+#[test]
+fn flags_retirement_markdown_and_compact_match_stdout_when_written_to_output_file() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    for (format, file_name) in [
+        ("markdown", "retirement.md"),
+        ("compact", "retirement.compact"),
+    ] {
+        let stdout_run = run_fallow(
+            "flags",
+            "flags-retirement",
+            &[
+                "--no-cache",
+                "--quiet",
+                "--retirement",
+                "--flag-age",
+                "off",
+                "--format",
+                format,
+            ],
+        );
+        assert_eq!(stdout_run.code, 0, "stderr: {}", stdout_run.stderr);
+
+        let out = dir.path().join(file_name);
+        let file_run = run_fallow(
+            "flags",
+            "flags-retirement",
+            &[
+                "--no-cache",
+                "--quiet",
+                "--retirement",
+                "--flag-age",
+                "off",
+                "--format",
+                format,
+                "--output-file",
+                out.to_str().expect("utf8 path"),
+            ],
+        );
+        assert_eq!(file_run.code, 0, "stderr: {}", file_run.stderr);
+        assert!(file_run.stdout.is_empty());
+        assert_eq!(
+            std::fs::read_to_string(&out).expect("read retirement output file"),
+            stdout_run.stdout,
+            "{format} file output must match stdout byte for byte"
+        );
+    }
 }

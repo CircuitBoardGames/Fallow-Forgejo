@@ -1,13 +1,7 @@
 //! `--format github-annotations`: GitHub Actions workflow-command
 //! annotations (`::error` / `::warning` / `::notice` lines on stdout).
 //!
-//! The per-kind titles and message templates were first ported from the
-//! bundled action's jq renderers (`action/jq/annotations-{check,dupes,
-//! health}.jq`); the security emitter is net-new (the jq layer has no security
-//! annotations). This renderer is now the source of truth for fallow 3.4.2 and
-//! later. The action keeps the jq files as frozen legacy renderers for older
-//! binaries, so new issue kinds go here and not into the jq files. Messages are built with real newlines and escaped at the
-//! render boundary per the strict contract in [`super::github`].
+//! Escape messages at the render boundary as specified in [`super::github`].
 //!
 //! The renderer is value-driven: it consumes the same JSON envelope that
 //! `--format json` serializes, which is what makes `fallow report --from
@@ -16,14 +10,30 @@
 use std::path::Path;
 use std::process::ExitCode;
 
+use fallow_output::{CodeClimateFinding, MutationCiView, PrDecisionAnnotationLevel};
+use fallow_types::finding_meta::rule_for_result_key;
 use fallow_types::output_dead_code::caveat_labels_for_tokens;
+use fallow_types::rules::Rule;
+use fallow_types::suppress::RangeMarkerProblemKind;
+use serde::Deserialize;
 use serde_json::Value;
 
+use crate::report::ci::pr_comment::MutationSurface;
+
 use super::github::{
-    Annotation, AnnotationLevel, PackageManager, RenderOptions, arr, b, budget_notice, fmt_num,
-    num, one_based_col, render_annotation, resolve_render_options, s, sort_annotations, u,
+    Annotation, AnnotationLevel, PackageManager, RenderOptions, arr, b, budget_notice,
+    escape_message, escape_property, fmt_num, num, one_based_col, render_annotation,
+    resolve_render_options, s, sort_annotations, u,
 };
 use crate::report::sink::outln;
+
+#[path = "github_annotation_rules.rs"]
+mod rules;
+pub(crate) use rules::validate_saved_rules;
+
+#[path = "github_annotations_members.rs"]
+mod members;
+use members::{collect_check_members, collect_component_shapes, collect_prop_drilling};
 
 /// Which JSON envelope family is being rendered. Mirrors the `kind` field on
 /// the `--format json` root plus the two aggregate shapes.
@@ -33,21 +43,18 @@ pub enum EnvelopeKind {
     /// `fallow architecture`: the dead-code body with its own `kind` and
     /// `schema_version`.
     Architecture,
-    Dupes,
+    Duplication,
     Health,
     Audit,
     Combined,
     Security,
-    /// The `fallow fix --format json` envelope. It carries no top-level `kind`
-    /// field (see `crates/output/src/fix.rs`), so `fallow report --from`
-    /// detects it by its stable top-level keys rather than a `kind` string.
     Fix,
 }
 
 impl EnvelopeKind {
     /// Whether the envelope has the dead-code body at its root:
     /// `dead-code` or `architecture`.
-    pub const fn is_dead_code_family(self) -> bool {
+    pub(crate) const fn is_dead_code_family(self) -> bool {
         matches!(self, Self::DeadCode | Self::Architecture)
     }
 }
@@ -64,8 +71,21 @@ impl From<fallow_output::CheckEnvelope> for EnvelopeKind {
 /// Render and print the annotation stream for one envelope, resolving the
 /// ambient path-rebase and package-manager options at this boundary.
 pub(crate) fn print_annotations(kind: EnvelopeKind, envelope: &Value, root: &Path) -> ExitCode {
+    print_annotations_with_mutation(kind, envelope, root, None)
+}
+
+/// [`print_annotations`] with the mutation evidence of a saved render: the
+/// run-state line after the verdict lines, and the survivor warnings after
+/// the analysis annotations.
+pub(crate) fn print_annotations_with_mutation(
+    kind: EnvelopeKind,
+    envelope: &Value,
+    root: &Path,
+    mutation: Option<MutationSurface<'_>>,
+) -> ExitCode {
     let options = resolve_render_options(root);
-    let rendered = render_annotations(kind, envelope, &options);
+    let survivors = mutation.map_or(&[][..], |mutation| mutation.survivors);
+    let rendered = render_annotations_with_survivors(kind, envelope, &options, survivors);
     // Before the findings, because the consumer caps this stream: the action
     // pipes it through `head -n "$MAX"` (`action/scripts/annotate.sh`), so a
     // verdict appended after the findings is the first thing a noisy run drops.
@@ -75,10 +95,31 @@ pub(crate) fn print_annotations(kind: EnvelopeKind, envelope: &Value, root: &Pat
     if let Some(line) = crate::report::request_outcome_text::annotation_line(envelope) {
         outln!("{line}");
     }
+    if let Some(line) = mutation.and_then(|mutation| mutation_run_notice_line(mutation.view)) {
+        outln!("{line}");
+    }
     if !rendered.is_empty() {
         outln!("{rendered}");
     }
+    crate::report::sink::mark_rendered();
     ExitCode::SUCCESS
+}
+
+/// The workflow command that states the mutation run state: `::error` for a
+/// failed, stopped or unreadable run, and `::notice` for a partial run.
+/// `None` for a complete run and for a run that the job did not start.
+fn mutation_run_notice_line(view: &MutationCiView) -> Option<String> {
+    let notice = fallow_output::mutation_run_notice(view)?;
+    let command = match notice.level {
+        PrDecisionAnnotationLevel::Failure => "error",
+        PrDecisionAnnotationLevel::Warning => "warning",
+        PrDecisionAnnotationLevel::Notice => "notice",
+    };
+    Some(format!(
+        "::{command} title={}::{}",
+        escape_property(notice.title),
+        escape_message(&notice.message)
+    ))
 }
 
 /// Pure renderer: collect per-kind annotations, sort most-severe-first
@@ -86,12 +127,30 @@ pub(crate) fn print_annotations(kind: EnvelopeKind, envelope: &Value, root: &Pat
 /// append the trailing budget notice.
 #[must_use]
 pub fn render_annotations(kind: EnvelopeKind, envelope: &Value, options: &RenderOptions) -> String {
+    render_annotations_with_survivors(kind, envelope, options, &[])
+}
+
+/// [`render_annotations`] with the survivor findings of a mutation report
+/// after the sorted analysis annotations. The budget notice counts both.
+fn render_annotations_with_survivors(
+    kind: EnvelopeKind,
+    envelope: &Value,
+    options: &RenderOptions,
+    survivors: &[CodeClimateFinding],
+) -> String {
     let mut annotations = collect_annotations(kind, envelope, options.pm);
+    if kind == EnvelopeKind::Security {
+        // GitHub shows unverified candidates as notices.
+        for annotation in &mut annotations {
+            annotation.level = AnnotationLevel::Notice;
+        }
+    }
     sort_annotations(&mut annotations);
     if kind == EnvelopeKind::Audit && envelope["attribution"]["gate"] == "new-only" {
         annotations
             .sort_by_key(|annotation| (annotation.level, annotation.introduced != Some(true)));
     }
+    annotations.extend(survivors.iter().map(survivor_annotation));
     let mut lines: Vec<String> = Vec::with_capacity(annotations.len() + 1);
     for annotation in &mut annotations {
         annotation.path = options.rebase.apply(&annotation.path);
@@ -101,6 +160,22 @@ pub fn render_annotations(kind: EnvelopeKind, envelope: &Value, options: &Render
         lines.push(notice);
     }
     lines.join("\n")
+}
+
+/// The warning of one survived mutant. The finding has no column, so the
+/// annotation names the line only.
+fn survivor_annotation(finding: &CodeClimateFinding) -> Annotation {
+    Annotation {
+        level: AnnotationLevel::Warning,
+        path: finding.location.path.clone(),
+        line: Some(u64::from(finding.location.lines.begin)),
+        end_line: None,
+        col: None,
+        rule_id: fallow_output::MUTATION_SURVIVED_RULE,
+        title: "Survived mutant".to_owned(),
+        message: fallow_output::unwrap_code_spans(&finding.description),
+        introduced: None,
+    }
 }
 
 pub(crate) fn collect_annotations(
@@ -113,20 +188,20 @@ pub(crate) fn collect_annotations(
         EnvelopeKind::DeadCode | EnvelopeKind::Architecture => {
             collect_check(envelope, pm, &mut out);
         }
-        EnvelopeKind::Dupes => collect_dupes(envelope, &mut out),
+        EnvelopeKind::Duplication => collect_duplication(envelope, &mut out),
         EnvelopeKind::Health => collect_health(envelope, &mut out),
         EnvelopeKind::Security => collect_security(envelope, &mut out),
         EnvelopeKind::Audit => {
             collect_section(envelope, "dead_code", pm, &mut out, collect_check);
             collect_value_section(envelope, "complexity", &mut out, collect_health);
             collect_value_section(envelope, "complexity", &mut out, collect_audit_styling);
-            collect_value_section(envelope, "duplication", &mut out, collect_dupes);
+            collect_audit_duplication(envelope, &mut out);
             collect_value_section(envelope, "diff_risk", &mut out, collect_diff_risk);
         }
         EnvelopeKind::Combined => {
             collect_section(envelope, "check", pm, &mut out, collect_check);
             collect_value_section(envelope, "health", &mut out, collect_health);
-            collect_value_section(envelope, "dupes", &mut out, collect_dupes);
+            collect_value_section(envelope, "duplication", &mut out, collect_duplication);
         }
         // The bundled action no-ops annotations for the fix command
         // (`action/scripts/annotate.sh` skips fix), so the native renderer
@@ -173,7 +248,7 @@ impl Anchor {
         self
     }
 
-    /// Unconditional `line=` + 1-based `col=` (the common jq shape).
+    /// Include the line and a one-based column.
     fn line_col(item: &Value) -> Self {
         Self {
             line: Some(u(item, "line")),
@@ -182,7 +257,7 @@ impl Anchor {
         }
     }
 
-    /// `line=` only, no column (jq templates without `col`).
+    /// Include the line only.
     fn line_only(item: &Value) -> Self {
         Self {
             line: Some(u(item, "line")),
@@ -191,7 +266,7 @@ impl Anchor {
         }
     }
 
-    /// jq's `if .line > 0 then ",line=..,col=.." else ""` gate.
+    /// Include the line and column when the line is positive.
     fn gated_line_col(item: &Value) -> Self {
         if u(item, "line") > 0 {
             Self::line_col(item)
@@ -200,7 +275,7 @@ impl Anchor {
         }
     }
 
-    /// jq's `if .line > 0 then ",line=.." else ""` gate (dependency kinds).
+    /// Include only a positive line number for a dependency.
     fn gated_line(item: &Value) -> Self {
         let line = u(item, "line");
         Self {
@@ -213,13 +288,14 @@ impl Anchor {
 
 fn push(
     out: &mut Vec<Annotation>,
+    rule_id: &'static str,
     level: AnnotationLevel,
-    path: &str,
-    anchor: Anchor,
+    (path, anchor): (&str, Anchor),
     title: String,
     message: String,
 ) {
     out.push(Annotation {
+        rule_id,
         level,
         path: path.to_owned(),
         line: anchor.line,
@@ -256,12 +332,13 @@ fn push_each(
     anchor: fn(&Value) -> Anchor,
     message: impl Fn(&Value) -> String,
 ) {
+    let rule = rule_for_result_key(key).unwrap_or_else(|| panic!("no rule for {key}"));
     for item in arr(env, key) {
         push(
             out,
+            rule.report_id(),
             gate_level(item, AnnotationLevel::Warning),
-            s(item, "path"),
-            anchor(item),
+            (s(item, "path"), anchor(item)),
             title.to_owned(),
             message(item),
         );
@@ -344,72 +421,10 @@ fn collect_check(env: &Value, pm: PackageManager, out: &mut Vec<Annotation>) {
     collect_component_shapes(env, out);
 }
 
-fn collect_prop_drilling(env: &Value, out: &mut Vec<Annotation>) {
-    for item in arr(env, "prop_drilling_chains") {
-        if s(item, "effective_severity") != "error" {
-            continue;
-        }
-        let Some(source) = arr(item, "hops").next() else {
-            continue;
-        };
-        push(
-            out,
-            AnnotationLevel::Error,
-            s(source, "file"),
-            Anchor {
-                line: Some(u(source, "line")),
-                col: None,
-                ..no_anchor(item)
-            },
-            "Prop drilling".to_owned(),
-            format!(
-                "Prop '{}' is forwarded unchanged through {} components. Review composition, colocation or context, or suppress the source prop declaration.",
-                s(item, "prop"),
-                u(item, "depth")
-            ),
-        );
-    }
-}
-
-fn collect_component_shapes(env: &Value, out: &mut Vec<Annotation>) {
-    for (collection, title) in [
-        ("thin_wrappers", "Thin wrapper"),
-        ("duplicate_prop_shapes", "Duplicate prop shape"),
-    ] {
-        for item in arr(env, collection).filter(|item| s(item, "effective_severity") == "error") {
-            let description = if collection == "thin_wrappers" {
-                format!(
-                    "Component '{}' only forwards its props to '{}'. Consider inlining it at its call sites.",
-                    s(item, "component"),
-                    s(item, "child_component")
-                )
-            } else {
-                format!(
-                    "Component '{}' shares its prop shape with {} components. Consider a shared Props type.",
-                    s(item, "component"),
-                    u(item, "group_size").saturating_sub(1)
-                )
-            };
-            push(
-                out,
-                AnnotationLevel::Error,
-                s(item, "file"),
-                Anchor {
-                    line: Some(u(item, "line")),
-                    col: None,
-                    ..no_anchor(item)
-                },
-                title.to_owned(),
-                description,
-            );
-        }
-    }
-}
-
 fn collect_check_files_and_exports(env: &Value, out: &mut Vec<Annotation>) {
     push_each(out, env, "unused_files", "Unused file", no_anchor, |it| {
         format!(
-            "This file is not imported by any other module and unreachable from entry points.\nConsider removing it or importing it where needed.{}",
+            "No module imports this file, and no entry point reaches it.\nRemove the file, or import it where it is needed.{}",
             caveat_note(it),
         )
     });
@@ -421,7 +436,7 @@ fn collect_check_files_and_exports(env: &Value, out: &mut Vec<Annotation>) {
         Anchor::line_col,
         |it| {
             format!(
-                "{} {} '{}' is never imported by other modules.\n\nIf this export is part of a public API, consider adding it to the entry configuration.\nOtherwise, remove the export keyword or delete the declaration.{}",
+                "{} {} '{}' is never imported by other modules.\n\nRemove the export keyword or the declaration. If the export is public API, add its file to the entry configuration.{}",
                 if b(it, "is_re_export") {
                     "Re-exported"
                 } else {
@@ -445,7 +460,7 @@ fn collect_check_files_and_exports(env: &Value, out: &mut Vec<Annotation>) {
         Anchor::line_col,
         |it| {
             format!(
-                "{} type '{}' is never imported by other modules.\n\nIf only used internally, remove the export keyword.{}",
+                "{} type '{}' is never imported by other modules.\n\nRemove the export keyword when only this module uses the type.{}",
                 if b(it, "is_re_export") {
                     "Re-exported"
                 } else {
@@ -525,9 +540,12 @@ fn collect_check_dependencies(env: &Value, pm: PackageManager, out: &mut Vec<Ann
         for site in arr(dependency, "imported_from") {
             push(
                 out,
+                Rule::UnlistedDependency.report_id(),
                 gate_level(dependency, AnnotationLevel::Warning),
-                s(site, "path"),
-                Anchor::line_col(site).with_introduced(dependency),
+                (
+                    s(site, "path"),
+                    Anchor::line_col(site).with_introduced(dependency),
+                ),
                 "Unlisted dependency".to_owned(),
                 format!(
                     "Package '{package}' is imported here but not listed in package.json.\n\nRun: {}",
@@ -541,9 +559,12 @@ fn collect_check_dependencies(env: &Value, pm: PackageManager, out: &mut Vec<Ann
         for site in arr(binary, "used_in") {
             push(
                 out,
+                Rule::UnlistedBinary.report_id(),
                 gate_level(binary, AnnotationLevel::Warning),
-                s(site, "path"),
-                Anchor::line_col(site).with_introduced(binary),
+                (
+                    s(site, "path"),
+                    Anchor::line_col(site).with_introduced(binary),
+                ),
                 "Unlisted binary".to_owned(),
                 format!(
                     "Binary '{name}' runs here, but no installed or listed package provides it.\n\nAdd the package that provides it to devDependencies, or add '{name}' to ignoreBinaries when the system provides it.",
@@ -559,7 +580,7 @@ fn collect_check_dependencies(env: &Value, pm: PackageManager, out: &mut Vec<Ann
         Anchor::gated_line,
         |it| {
             format!(
-                "Package '{}' is only used via type imports.\n\nMove it from dependencies to devDependencies to reduce production bundle size.",
+                "Package '{}' is only used via type imports.\n\nMove it from dependencies to devDependencies.",
                 s(it, "package_name"),
             )
         },
@@ -572,7 +593,7 @@ fn collect_check_dependencies(env: &Value, pm: PackageManager, out: &mut Vec<Ann
         Anchor::gated_line,
         |it| {
             format!(
-                "Package '{}' is only imported from test or config files.\n\nMove it from dependencies to devDependencies to reduce production bundle size.",
+                "Package '{}' is only imported from test or config files.\n\nMove it from dependencies to devDependencies.",
                 s(it, "package_name"),
             )
         },
@@ -592,69 +613,6 @@ fn collect_check_dependencies(env: &Value, pm: PackageManager, out: &mut Vec<Ann
     );
 }
 
-fn collect_check_members(env: &Value, out: &mut Vec<Annotation>) {
-    push_each(
-        out,
-        env,
-        "unused_enum_members",
-        "Unused enum member",
-        Anchor::line_col,
-        |it| {
-            format!(
-                "Enum member '{}.{}' is never referenced in the codebase.\n\nConsider removing it to keep the enum minimal.{}",
-                s(it, "parent_name"),
-                s(it, "member_name"),
-                caveat_note(it),
-            )
-        },
-    );
-    push_each(
-        out,
-        env,
-        "unused_class_members",
-        "Unused class member",
-        Anchor::line_col,
-        |it| {
-            format!(
-                "Class member '{}.{}' is never referenced.\n\nConsider removing it or marking it as private.{}",
-                s(it, "parent_name"),
-                s(it, "member_name"),
-                caveat_note(it),
-            )
-        },
-    );
-    push_each(
-        out,
-        env,
-        "unused_namespace_members",
-        "Unused namespace member",
-        Anchor::line_col,
-        |it| {
-            format!(
-                "Namespace member '{}.{}' is never referenced.\n\nConsider removing it, or removing its export keyword when only the namespace body uses it.{}",
-                s(it, "parent_name"),
-                s(it, "member_name"),
-                caveat_note(it),
-            )
-        },
-    );
-    push_each(
-        out,
-        env,
-        "unused_store_members",
-        "Unused store member",
-        Anchor::line_col,
-        |it| {
-            format!(
-                "Store member '{}.{}' is never accessed by any consumer.\n\nConsider removing the unused store state, getter, or action.{}",
-                s(it, "parent_name"),
-                s(it, "member_name"),
-                caveat_note(it),
-            )
-        },
-    );
-}
-
 fn collect_check_graph(env: &Value, out: &mut Vec<Annotation>) {
     push_each(
         out,
@@ -664,7 +622,7 @@ fn collect_check_graph(env: &Value, out: &mut Vec<Annotation>) {
         Anchor::line_col,
         |it| {
             format!(
-                "Import '{}' could not be resolved to a file or package.\n\nCheck for typos, missing dependencies, or incorrect path aliases.",
+                "Import '{}' could not be resolved to a file or package.\n\nFix the import path or the path alias, or install the missing package.",
                 s(it, "specifier"),
             )
         },
@@ -674,24 +632,21 @@ fn collect_check_graph(env: &Value, out: &mut Vec<Annotation>) {
         let locations: Vec<&Value> = arr(duplicate, "locations").collect();
         let listing = locations
             .iter()
-            .map(|location| {
-                format!(
-                    "  \u{2022} {}:{}",
-                    s(location, "path"),
-                    num(location, "line")
-                )
-            })
+            .map(|location| format!("- {}:{}", s(location, "path"), num(location, "line")))
             .collect::<Vec<_>>()
             .join("\n");
         for location in &locations {
             push(
                 out,
+                Rule::DuplicateExport.report_id(),
                 gate_level(duplicate, AnnotationLevel::Warning),
-                s(location, "path"),
-                Anchor::line_col(location).with_introduced(duplicate),
+                (
+                    s(location, "path"),
+                    Anchor::line_col(location).with_introduced(duplicate),
+                ),
                 "Duplicate export".to_owned(),
                 format!(
-                    "Export '{name}' is defined in {} modules:\n{listing}\n\nThis causes ambiguity for consumers. Keep one canonical location.",
+                    "Export '{name}' is defined in {} modules:\n{listing}\n\nKeep the export in one module.",
                     locations.len(),
                 ),
             );
@@ -702,13 +657,13 @@ fn collect_check_graph(env: &Value, out: &mut Vec<Annotation>) {
         let first = files.first().copied().unwrap_or_default();
         push(
             out,
+            Rule::CircularDependency.report_id(),
             gate_level(cycle, AnnotationLevel::Warning),
-            first,
-            Anchor::gated_line_col(cycle),
+            (first, Anchor::gated_line_col(cycle)),
             "Circular dependency".to_owned(),
             format!(
-                "Circular import chain detected:\n{} \u{2192} {first}\n\nCircular dependencies can cause initialization bugs and make code harder to reason about.\nConsider extracting shared logic into a separate module.",
-                files.join(" \u{2192} "),
+                "Circular import: {} -> {first}\n\nMove the shared code to a new module that each file imports.",
+                files.join(" -> "),
             ),
         );
     }
@@ -731,12 +686,15 @@ fn collect_check_graph(env: &Value, out: &mut Vec<Annotation>) {
         };
         push(
             out,
+            Rule::ReExportCycle.report_id(),
             gate_level(cycle, AnnotationLevel::Warning),
-            files.first().copied().unwrap_or_default(),
-            no_anchor(cycle),
+            (
+                files.first().copied().unwrap_or_default(),
+                Anchor::gated_line_col(cycle),
+            ),
             "Re-export cycle".to_owned(),
             format!(
-                "{headline}\n\nChain propagation through the loop is a no-op, so imports through any member may silently come up empty.\n{remedy}",
+                "{headline}\n\nAn import through a member of the loop can resolve to nothing.\n{remedy}",
             ),
         );
     }
@@ -758,7 +716,7 @@ fn collect_check_package_cycles(env: &Value, out: &mut Vec<Annotation>) {
                     ""
                 };
                 format!(
-                    "  \u{2022} {} \u{2192} {}: {}:{}{type_tag}",
+                    "- {} -> {}: {}:{}{type_tag}",
                     s(edge, "from_package"),
                     s(edge, "to_package"),
                     s(edge, "path"),
@@ -777,33 +735,60 @@ fn collect_check_package_cycles(env: &Value, out: &mut Vec<Annotation>) {
         };
         push(
             out,
+            Rule::PackageCycle.report_id(),
             gate_level(cycle, AnnotationLevel::Warning),
-            s(anchor, "path"),
-            Anchor::line_col(anchor).with_introduced(cycle),
+            (
+                s(anchor, "path"),
+                Anchor::line_col(anchor).with_introduced(cycle),
+            ),
             "Package cycle".to_owned(),
             format!(
-                "Workspace packages import each other in a loop:\n{} \u{2192} {first}\n{hops}\n\nPackages in a cycle cannot be built in dependency order.\nRemove the imports on one hop to break the cycle.{note}",
-                packages.join(" \u{2192} "),
+                "Workspace packages import each other in a loop: {} -> {first}\n{hops}\n\nRemove the imports on one hop. A package cycle has no build order.{note}",
+                packages.join(" -> "),
             ),
         );
     }
+}
+
+/// The annotation text of one boundary violation. An `internal_file` finding
+/// names the public entry files of the target zone.
+fn boundary_annotation_message(violation: &Value) -> String {
+    let edge = format!(
+        "{} -> {}",
+        s(violation, "from_path"),
+        s(violation, "to_path")
+    );
+    if s(violation, "reason") != "internal_file" {
+        return format!(
+            "Import from zone '{}' to zone '{}' is not allowed.\n{edge}\n\nImport through an allowed zone, or move the code.",
+            s(violation, "from_zone"),
+            s(violation, "to_zone"),
+        );
+    }
+    let entries: Vec<&str> = arr(violation, "public_files")
+        .filter_map(Value::as_str)
+        .collect();
+    let fix = if entries.is_empty() {
+        "No file of the zone matches its publicFiles globs.".to_owned()
+    } else {
+        format!("Import it through {}.", entries.join(", "))
+    };
+    format!(
+        "{} is not a public entry file of zone '{}'.\n{edge}\n\n{fix}",
+        s(violation, "to_path"),
+        s(violation, "to_zone"),
+    )
 }
 
 fn collect_check_boundaries(env: &Value, out: &mut Vec<Annotation>) {
     for violation in arr(env, "boundary_violations") {
         push(
             out,
+            Rule::BoundaryViolation.report_id(),
             gate_level(violation, AnnotationLevel::Warning),
-            s(violation, "from_path"),
-            Anchor::gated_line_col(violation),
+            (s(violation, "from_path"), Anchor::gated_line_col(violation)),
             "Boundary violation".to_owned(),
-            format!(
-                "Import from zone '{}' to zone '{}' is not allowed.\n{} -> {}\n\nRoute the import through an allowed zone or restructure the dependency.",
-                s(violation, "from_zone"),
-                s(violation, "to_zone"),
-                s(violation, "from_path"),
-                s(violation, "to_path"),
-            ),
+            boundary_annotation_message(violation),
         );
     }
     push_each(
@@ -824,7 +809,7 @@ fn collect_check_boundaries(env: &Value, out: &mut Vec<Annotation>) {
         Anchor::gated_line_col,
         |it| {
             format!(
-                "Call to '{}' matches forbidden pattern '{}' in zone '{}'.\n\nMove the call behind an allowed abstraction or adjust boundaries.calls.forbidden.",
+                "Call to '{}' matches forbidden pattern '{}' in zone '{}'.\n\nMove the call to an allowed zone, or change boundaries.calls.forbidden.",
                 s(it, "callee"),
                 s(it, "pattern"),
                 s(it, "zone"),
@@ -840,13 +825,12 @@ fn collect_check_boundaries(env: &Value, out: &mut Vec<Annotation>) {
         let message_suffix = violation
             .get("message")
             .and_then(Value::as_str)
-            .map(|message| format!("\n\n{message}"))
-            .unwrap_or_default();
+            .map_or_default(|message| format!("\n\n{message}"));
         push(
             out,
+            Rule::PolicyViolation.report_id(),
             level,
-            s(violation, "path"),
-            Anchor::gated_line_col(violation),
+            (s(violation, "path"), Anchor::gated_line_col(violation)),
             "Policy violation".to_owned(),
             format!(
                 "'{}' is banned by rule '{}/{}'.{message_suffix}",
@@ -943,6 +927,42 @@ fn collect_check_frameworks(env: &Value, out: &mut Vec<Annotation>) {
     );
 }
 
+fn collect_constant_parameters(env: &Value, out: &mut Vec<Annotation>) {
+    push_each(
+        out,
+        env,
+        "constant_parameters",
+        "Constant parameter",
+        Anchor::line_col,
+        |it| {
+            format!(
+                "Parameter '{}' of '{}' is passed in one way by each visible call ({}). {}",
+                crate::report::github::constant_parameter_label(it),
+                s(it, "function_name"),
+                s(it, "reason"),
+                s(it, "explanation")
+            )
+        },
+    );
+}
+
+fn collect_unused_return_keys(env: &Value, out: &mut Vec<Annotation>) {
+    push_each(
+        out,
+        env,
+        "unused_return_keys",
+        "Unused return key",
+        Anchor::line_col,
+        |it| {
+            format!(
+                "No caller of '{}' reads the returned key '{}'. Check the value for side effects before removal.",
+                s(it, "function_name"),
+                s(it, "key_name")
+            )
+        },
+    );
+}
+
 fn collect_check_components(env: &Value, out: &mut Vec<Annotation>) {
     push_each(
         out,
@@ -958,6 +978,8 @@ fn collect_check_components(env: &Value, out: &mut Vec<Annotation>) {
             )
         },
     );
+    collect_constant_parameters(env, out);
+    collect_unused_return_keys(env, out);
     push_each(
         out,
         env,
@@ -1126,7 +1148,7 @@ fn collect_check_component_wiring(env: &Value, out: &mut Vec<Annotation>) {
         Anchor::line_only,
         |it| {
             format!(
-                "SvelteKit load() return key '{}' is read by no consumer (neither the sibling +page.svelte nor $page.data).\n\nThe key runs a real server fetch / DB cost per request for data nothing renders. Remove the key, or use it.",
+                "Route data return key '{}' is read by no consumer (no read in the route component, page.data or useLoaderData()).\n\nThe key runs a real server fetch / DB cost per request for data nothing renders. Remove the key, or use it.",
                 s(it, "key_name"),
             )
         },
@@ -1135,7 +1157,9 @@ fn collect_check_component_wiring(env: &Value, out: &mut Vec<Annotation>) {
 
 fn stale_suppression_message(item: &Value) -> (String, String) {
     let origin = item.get("origin").cloned().unwrap_or(Value::Null);
-    let comment_form = if b(&origin, "is_file_level") {
+    let comment_form = if b(&origin, "is_range") {
+        "fallow-ignore-start"
+    } else if b(&origin, "is_file_level") {
         "fallow-ignore-file"
     } else {
         "fallow-ignore-next-line"
@@ -1152,21 +1176,17 @@ fn stale_suppression_message(item: &Value) -> (String, String) {
     if origin.get("kind_known").and_then(Value::as_bool) == Some(false) {
         return (
             "Unknown suppression kind".to_owned(),
-            format!(
-                "'{}' is not a recognized fallow issue kind. Other tokens on this '{comment_form}' line still apply.\n\nFix the typo or remove the unknown token.",
-                s(&origin, "issue_kind"),
-            ),
+            fallow_types::suppress::unknown_suppression_message(s(&origin, "finding_kind")),
         );
     }
     let kind_clause = origin
-        .get("issue_kind")
+        .get("finding_kind")
         .and_then(Value::as_str)
-        .map(|kind| format!(" for '{kind}'"))
-        .unwrap_or_default();
+        .map_or_default(|kind| format!(" for '{kind}'"));
     (
         "Stale suppression".to_owned(),
         format!(
-            "This '{comment_form}' comment{kind_clause} no longer matches any active issue.\n\nRemove the suppression comment to keep the codebase clean.",
+            "This '{comment_form}' comment{kind_clause} no longer matches any active finding.\n\nRemove the suppression comment.",
         ),
     )
 }
@@ -1176,9 +1196,14 @@ fn collect_check_suppressions(env: &Value, out: &mut Vec<Annotation>) {
         let (title, message) = stale_suppression_message(item);
         push(
             out,
+            if b(item, "missing_reason") {
+                Rule::MissingSuppressionReason
+            } else {
+                Rule::StaleSuppression
+            }
+            .report_id(),
             gate_level(item, AnnotationLevel::Warning),
-            s(item, "path"),
-            Anchor::line_col(item),
+            (s(item, "path"), Anchor::line_col(item)),
             title,
             message,
         );
@@ -1245,9 +1270,9 @@ fn collect_check_catalog(env: &Value, out: &mut Vec<Annotation>) {
     for item in arr(env, "unresolved_catalog_references") {
         push(
             out,
+            Rule::UnresolvedCatalogReference.report_id(),
             gate_level(item, AnnotationLevel::Error),
-            s(item, "path"),
-            Anchor::line_only(item),
+            (s(item, "path"), Anchor::line_only(item)),
             "Unresolved catalog reference".to_owned(),
             unresolved_catalog_reference_message(item),
         );
@@ -1263,8 +1288,7 @@ fn collect_check_catalog(env: &Value, out: &mut Vec<Annotation>) {
             let hint = it
                 .get("hint")
                 .and_then(Value::as_str)
-                .map(|hint| format!("{hint}.\n"))
-                .unwrap_or_default();
+                .map_or_default(|hint| format!("{hint}.\n"));
             format!(
                 "Override `{}` forces `{target}` to `{}` but no workspace package depends on `{target}`.\n\n{hint}Delete the entry, or scope it under a real parent (`pkg>{target}`) if it pins a transitive.",
                 s(it, "raw_key"),
@@ -1279,9 +1303,9 @@ fn collect_check_catalog(env: &Value, out: &mut Vec<Annotation>) {
             .unwrap_or("unparsable");
         push(
             out,
+            Rule::MisconfiguredDependencyOverride.report_id(),
             gate_level(item, AnnotationLevel::Error),
-            s(item, "path"),
-            Anchor::line_only(item),
+            (s(item, "path"), Anchor::line_only(item)),
             "Misconfigured dependency override".to_owned(),
             format!(
                 "Override `{}` -> `{}` is malformed ({reason}). The active package manager will reject or ignore this entry.\n\nFix the key or value to match its override grammar, or remove the entry.",
@@ -1301,12 +1325,42 @@ fn short_path(path: &str) -> String {
     }
 }
 
-fn collect_dupes(env: &Value, out: &mut Vec<Annotation>) {
-    for group in arr(env, "clone_groups") {
+fn collect_duplication(env: &Value, out: &mut Vec<Annotation>) {
+    collect_clone_groups(env, &[], out);
+    collect_range_marker_problems(env, out);
+    collect_check_suppressions(env, out);
+}
+
+/// The duplication section of an audit. Each clone instance takes the level
+/// of the audit grade, the same grade as the audit SARIF output: `error`,
+/// `warning` or `notice`.
+fn collect_audit_duplication(envelope: &Value, out: &mut Vec<Annotation>) {
+    let Some(section) = envelope
+        .get("duplication")
+        .filter(|section| !section.is_null())
+    else {
+        return;
+    };
+    let grades = super::sarif::audit_clone_sarif_grades_of(envelope);
+    collect_clone_groups(section, &grades, out);
+    collect_range_marker_problems(section, out);
+    collect_check_suppressions(section, out);
+}
+
+/// One annotation per clone instance. `grades` holds the audit grade of each
+/// clone group. Without a grade of this report, each instance is a warning.
+fn collect_clone_groups(
+    env: &Value,
+    grades: &[fallow_output::CloneGroupSarifGrade],
+    out: &mut Vec<Annotation>,
+) {
+    let groups: Vec<&Value> = arr(env, "clone_groups").collect();
+    let grades = (grades.len() == groups.len()).then_some(grades);
+    for (group_index, group) in groups.into_iter().enumerate() {
         let instances: Vec<&Value> = arr(group, "instances").collect();
-        for instance in &instances {
-            // jq removes every instance deep-equal to the current one, so
-            // identical duplicates drop out of their own "Also in" list.
+        let levels = grades.and_then(|grades| grades.get(group_index));
+        for (position, instance) in instances.iter().enumerate() {
+            // Exclude identical instances from the "Also in" list.
             let others = instances
                 .iter()
                 .filter(|other| ***other != **instance)
@@ -1314,22 +1368,29 @@ fn collect_dupes(env: &Value, out: &mut Vec<Annotation>) {
                     use std::fmt::Write as _;
                     let _ = write!(
                         acc,
-                        "\n  \u{2192} {}:{}-{}",
+                        "\n- {}:{}-{}",
                         short_path(s(other, "file")),
                         num(other, "start_line"),
                         num(other, "end_line"),
                     );
                     acc
                 });
+            let level = match levels.and_then(|grade| grade.levels.get(position)) {
+                Some(&"error") => AnnotationLevel::Error,
+                Some(&"note") => AnnotationLevel::Notice,
+                None if s(group, "effective_severity") == "error" => AnnotationLevel::Error,
+                _ => AnnotationLevel::Warning,
+            };
             out.push(Annotation {
-                level: AnnotationLevel::Warning,
+                level,
                 path: s(instance, "file").to_owned(),
                 line: Some(u(instance, "start_line")),
                 end_line: Some(u(instance, "end_line")),
                 col: Some(one_based_col(u(instance, "start_col"))),
+                rule_id: Rule::CodeDuplication.report_id(),
                 title: "Code duplication".to_owned(),
                 message: format!(
-                    "{} duplicated lines ({} tokens)\n\n{} instances found. Also in:{others}\n\nExtract a shared function to eliminate this duplication.",
+                    "{} duplicated lines ({} tokens)\n\n{} copies. Also in:{others}\n\nMove the duplicate code to one shared function.",
                     num(group, "line_count"),
                     num(group, "token_count"),
                     instances.len(),
@@ -1337,6 +1398,38 @@ fn collect_dupes(env: &Value, out: &mut Vec<Annotation>) {
                 introduced: group.get("introduced").and_then(Value::as_bool),
             });
         }
+    }
+}
+
+/// One annotation per `fallow-ignore-start` / `fallow-ignore-end` marker with
+/// a problem. Such a marker suppresses nothing.
+fn collect_range_marker_problems(env: &Value, out: &mut Vec<Annotation>) {
+    for problem in arr(env, "range_marker_problems") {
+        let Some(kind) = problem
+            .get("problem")
+            .cloned()
+            .and_then(|kind| serde_json::from_value::<RangeMarkerProblemKind>(kind).ok())
+        else {
+            continue;
+        };
+        let token = problem
+            .get("token")
+            .and_then(Value::as_str)
+            .map_or_default(|token| format!(" (`{token}`)"));
+        out.push(Annotation {
+            rule_id: Rule::InvalidSuppressionMarker.report_id(),
+            level: gate_level(problem, AnnotationLevel::Warning),
+            path: s(problem, "path").to_owned(),
+            line: Some(u(problem, "line")),
+            end_line: None,
+            col: None,
+            title: "Invalid suppression marker".to_owned(),
+            message: format!(
+                "{}{token}.\n\nFix the marker: a range needs `// fallow-ignore-start code-duplication` and `// fallow-ignore-end code-duplication`, each on its own line.",
+                kind.description(),
+            ),
+            introduced: problem.get("introduced").and_then(Value::as_bool),
+        });
     }
 }
 
@@ -1389,6 +1482,31 @@ fn finding_thresholds(finding: &Value, run: &ComplexityThresholds) -> Complexity
     }
 }
 
+/// The advice line of a cyclomatic or cognitive annotation. It names no
+/// split: advice to move code to helper functions gives single-use helpers
+/// that pass the threshold and are harder to read (issue #5246).
+const READABILITY_ADVICE: &str = "Make the function easier to read: use guard clauses, a named predicate or a lookup table. Do not move code to a helper only to pass the threshold.";
+
+/// The advice line of a CRAP annotation. At full coverage the CRAP score is
+/// the cyclomatic complexity, so tests alone cannot clear a function whose
+/// cyclomatic complexity is at or above the CRAP threshold.
+fn crap_advice(finding: &Value, ctx: &ComplexityThresholds) -> String {
+    let cyclomatic = finding.get("cyclomatic").and_then(Value::as_f64);
+    let threshold = ctx.crap.parse::<f64>().ok();
+    let tests_can_clear = match (cyclomatic, threshold) {
+        (Some(cyclomatic), Some(threshold)) => cyclomatic < threshold,
+        _ => true,
+    };
+    if tests_can_clear {
+        "Add tests for the function first. CRAP grows with complexity and falls with test coverage."
+            .to_owned()
+    } else {
+        format!(
+            "Add tests for the function first. Tests alone cannot bring the score under the threshold, because the score at full coverage is the cyclomatic complexity. {READABILITY_ADVICE}"
+        )
+    }
+}
+
 fn complexity_annotation(finding: &Value, ctx: &ComplexityThresholds) -> (String, String) {
     let severity = finding
         .get("severity")
@@ -1401,48 +1519,42 @@ fn complexity_annotation(finding: &Value, ctx: &ComplexityThresholds) -> (String
     let crap_line = finding
         .get("crap")
         .filter(|crap| !crap.is_null())
-        .map(|crap| {
-            format!(
-                "  \u{2022} CRAP: {} (threshold: {})\n",
-                fmt_num(crap),
-                ctx.crap
-            )
-        })
-        .unwrap_or_default();
+        .map_or_default(|crap| format!("- CRAP: {} (threshold: {})\n", fmt_num(crap), ctx.crap));
     match s(finding, "exceeded") {
         "file_lines" => (
             "Long file".to_owned(),
             format!(
-                "File has {lines} lines (threshold: {}).\n\nConsider moving cohesive groups of exports into their own modules.",
+                "File has {lines} lines (threshold: {}).\n\nMove groups of related exports to their own modules.",
                 num(finding, "max_file_lines"),
             ),
         ),
         "crap" | "cyclomatic_crap" | "cognitive_crap" | "all" => (
             format!("High CRAP score ({severity})"),
             format!(
-                "Function '{name}' has a CRAP score of {} (threshold: {}).\n\n  \u{2022} Severity: {severity}\n  \u{2022} Cyclomatic: {cyclomatic}\n  \u{2022} Cognitive: {cognitive}\n{crap_line}  \u{2022} Lines: {lines}\n\nCRAP combines complexity with coverage: high CRAP means changes here carry high risk.\nConsider adding tests, simplifying the function, or both.",
+                "Function '{name}' has a CRAP score of {} (threshold: {}).\n\n- Severity: {severity}\n- Cyclomatic: {cyclomatic}\n- Cognitive: {cognitive}\n{crap_line}- Lines: {lines}\n\n{}",
                 num(finding, "crap"),
                 ctx.crap,
+                crap_advice(finding, ctx),
             ),
         ),
         "both" => (
             format!("High complexity ({severity})"),
             format!(
-                "Function '{name}' exceeds both complexity thresholds:\n\n  \u{2022} Severity: {severity}\n  \u{2022} Cyclomatic: {cyclomatic} (threshold: {})\n  \u{2022} Cognitive: {cognitive} (threshold: {})\n{crap_line}  \u{2022} Lines: {lines}\n\nConsider splitting this function into smaller, focused functions.",
+                "Function '{name}' exceeds both complexity thresholds:\n\n- Severity: {severity}\n- Cyclomatic: {cyclomatic} (threshold: {})\n- Cognitive: {cognitive} (threshold: {})\n{crap_line}- Lines: {lines}\n\n{READABILITY_ADVICE}",
                 ctx.cyclomatic, ctx.cognitive,
             ),
         ),
         "cyclomatic" => (
             format!("High cyclomatic complexity ({severity})"),
             format!(
-                "Function '{name}' has {cyclomatic} code paths (threshold: {}).\n\n  \u{2022} Severity: {severity}\n  \u{2022} Cyclomatic: {cyclomatic}\n  \u{2022} Cognitive: {cognitive}\n{crap_line}  \u{2022} Lines: {lines}\n\nHigh cyclomatic complexity means many branches to test.\nConsider extracting conditionals or using early returns.",
+                "Function '{name}' has {cyclomatic} code paths (threshold: {}).\n\n- Severity: {severity}\n- Cyclomatic: {cyclomatic}\n- Cognitive: {cognitive}\n{crap_line}- Lines: {lines}\n\n{READABILITY_ADVICE}",
                 ctx.cyclomatic,
             ),
         ),
         _ => (
             format!("High cognitive complexity ({severity})"),
             format!(
-                "Function '{name}' is hard to understand (cognitive: {cognitive}, threshold: {}).\n\n  \u{2022} Severity: {severity}\n  \u{2022} Cyclomatic: {cyclomatic}\n  \u{2022} Cognitive: {cognitive}\n{crap_line}  \u{2022} Lines: {lines}\n\nHigh cognitive complexity means deeply nested or interleaved logic.\nConsider flattening control flow or extracting helper functions.",
+                "Function '{name}' is hard to understand (cognitive: {cognitive}, threshold: {}).\n\n- Severity: {severity}\n- Cyclomatic: {cyclomatic}\n- Cognitive: {cognitive}\n{crap_line}- Lines: {lines}\n\n{READABILITY_ADVICE}",
                 ctx.cognitive,
             ),
         ),
@@ -1460,15 +1572,30 @@ fn collect_health(env: &Value, out: &mut Vec<Annotation>) {
             .get("severity")
             .and_then(Value::as_str)
             .unwrap_or("moderate");
+        let Some(rule_id) = rules::complexity(finding) else {
+            continue;
+        };
         let (title, message) = complexity_annotation(finding, &finding_thresholds(finding, &ctx));
         push(
             out,
+            rule_id,
             complexity_level(finding, severity),
-            s(finding, "path"),
-            Anchor::line_col(finding),
+            (s(finding, "path"), Anchor::line_col(finding)),
             title,
-            message,
+            super::github::with_audit_growth(finding, message),
         );
+    }
+    for row in arr(env, "threshold_findings") {
+        if let Ok(finding) = fallow_output::InvalidThresholdOverrideFinding::deserialize(row) {
+            push(
+                out,
+                Rule::InvalidThresholdOverride.report_id(),
+                gate_level(row, AnnotationLevel::Warning),
+                (s(row, "path"), Anchor::line_only(row)),
+                "Invalid threshold override".to_owned(),
+                finding.description(),
+            );
+        }
     }
     collect_runtime_coverage(env, out);
     collect_coverage_intelligence(env, out);
@@ -1477,11 +1604,14 @@ fn collect_health(env: &Value, out: &mut Vec<Annotation>) {
 
 fn collect_audit_styling(env: &Value, out: &mut Vec<Annotation>) {
     for finding in arr(env, "styling_findings") {
+        let Some(rule) = rules::styling(finding) else {
+            continue;
+        };
         push(
             out,
+            rule.report_id(),
             gate_level(finding, AnnotationLevel::Warning),
-            s(finding, "path"),
-            Anchor::line_only(finding),
+            (s(finding, "path"), Anchor::line_only(finding)),
             format!("fallow/{}", s(finding, "code")),
             format!(
                 "[{}] {}: {}",
@@ -1499,6 +1629,9 @@ fn collect_runtime_coverage(env: &Value, out: &mut Vec<Annotation>) {
     };
     for finding in arr(runtime, "findings") {
         let verdict = s(finding, "verdict");
+        let Some(rule_id) = rules::runtime(finding) else {
+            continue;
+        };
         let level = if verdict == "coverage_unavailable" {
             AnnotationLevel::Notice
         } else {
@@ -1538,12 +1671,12 @@ fn collect_runtime_coverage(env: &Value, out: &mut Vec<Annotation>) {
             .unwrap_or("Review the runtime evidence before changing this path.");
         push(
             out,
+            rule_id,
             level,
-            s(finding, "path"),
-            Anchor::line_only(finding),
+            (s(finding, "path"), Anchor::line_only(finding)),
             format!("Runtime coverage ({verdict})"),
             format!(
-                "Function '{}' is flagged by runtime coverage.\n\n  \u{2022} Verdict: {verdict}\n  \u{2022} Invocations: {invocations}\n  \u{2022} Confidence: {}\n  \u{2022} Static: {static_status}\n  \u{2022} Tests: {}\n  \u{2022} V8: {tracking}\n\n{advice}",
+                "Function '{}' is flagged by runtime coverage.\n\n- Verdict: {verdict}\n- Invocations: {invocations}\n- Confidence: {}\n- Static: {static_status}\n- Tests: {}\n- V8: {tracking}\n\n{advice}",
                 s(finding, "function"),
                 s(finding, "confidence"),
                 s(&evidence, "test_coverage"),
@@ -1562,6 +1695,9 @@ fn collect_coverage_intelligence(env: &Value, out: &mut Vec<Annotation>) {
             continue;
         }
         let recommendation = s(finding, "recommendation");
+        let Some(rule_id) = rules::recommendation(finding) else {
+            continue;
+        };
         let level = if matches!(verdict, "risky-change-detected" | "high-confidence-delete") {
             AnnotationLevel::Error
         } else {
@@ -1573,9 +1709,9 @@ fn collect_coverage_intelligence(env: &Value, out: &mut Vec<Annotation>) {
             .unwrap_or("code");
         push(
             out,
+            rule_id,
             level,
-            s(finding, "path"),
-            Anchor::line_only(finding),
+            (s(finding, "path"), Anchor::line_only(finding)),
             format!("Coverage intelligence ({recommendation})"),
             format!("'{identity}' coverage intelligence verdict: {verdict} ({recommendation})"),
         );
@@ -1588,15 +1724,13 @@ fn collect_targets(env: &Value, out: &mut Vec<Annotation>) {
         .filter(|value| !value.is_null())
         .or_else(|| env.get("refactoring_targets"))
         .and_then(Value::as_array)
-        .map(Vec::as_slice)
-        .unwrap_or_default();
-    // The jq template annotates only the top 5 targets (a content decision in
-    // `annotations-health.jq`, distinct from the removed MAX_ANNOTATIONS cap).
+        .map_or_default(Vec::as_slice);
+    // Annotate only the first five targets.
     for target in targets.iter().take(5) {
         let factors = target
             .get("factors")
             .and_then(Value::as_array)
-            .map(|factors| {
+            .map_or_default(|factors| {
                 factors
                     .iter()
                     .map(|factor| {
@@ -1604,21 +1738,20 @@ fn collect_targets(env: &Value, out: &mut Vec<Annotation>) {
                             .get("detail")
                             .and_then(Value::as_str)
                             .map_or_else(|| num(factor, "value"), str::to_owned);
-                        format!("  \u{2022} {}: {detail}", s(factor, "metric"))
+                        format!("- {}: {detail}", s(factor, "metric"))
                     })
                     .collect::<Vec<_>>()
                     .join("\n")
-            })
-            .unwrap_or_default();
+            });
         push(
             out,
+            "fallow/refactoring-target",
             AnnotationLevel::Notice,
-            s(target, "path"),
-            Anchor::default(),
+            (s(target, "path"), Anchor::default()),
             format!("Refactoring target ({} effort)", s(target, "effort")),
             format!(
-                "Priority: {} | Confidence: {}\n\n{}\n\n{factors}",
-                s(target, "priority"),
+                "Priority: {}. Confidence: {}.\n\n{}\n\n{factors}",
+                num(target, "priority"),
                 s(target, "confidence"),
                 s(target, "recommendation"),
             ),
@@ -1626,12 +1759,13 @@ fn collect_targets(env: &Value, out: &mut Vec<Annotation>) {
     }
 }
 
-/// Net-new security annotations (the jq layer has no
-/// `annotations-security.jq`): every candidate renders at `::notice`, because
-/// fallow surfaces unverified candidates, not confirmed vulnerabilities.
+/// Keep the rule level separate from the verification priority of the candidate.
 fn collect_security(env: &Value, out: &mut Vec<Annotation>) {
     for finding in arr(env, "security_findings") {
         let kind = s(finding, "kind");
+        let Some(rule) = fallow_output::wire::security_rule(finding) else {
+            continue;
+        };
         let severity = finding
             .get("severity")
             .and_then(Value::as_str)
@@ -1643,14 +1777,22 @@ fn collect_security(env: &Value, out: &mut Vec<Annotation>) {
             .and_then(Value::as_str)
             .filter(|callee| !callee.is_empty())
             .unwrap_or("-");
+        let config = &env["config"];
+        let level = config["severity_overrides"][s(finding, "finding_id")]
+            .as_str()
+            .or_else(|| config["rules"][rule.descriptor().code]["effective"].as_str());
         push(
             out,
-            AnnotationLevel::Notice,
-            s(finding, "path"),
-            Anchor::line_col(finding),
+            rule.report_id(),
+            match level {
+                Some("error") => AnnotationLevel::Error,
+                Some("warn") => AnnotationLevel::Warning,
+                _ => AnnotationLevel::Notice,
+            },
+            (s(finding, "path"), Anchor::line_col(finding)),
             format!("Security candidate ({kind})"),
             format!(
-                "Local security candidate (severity: {severity}).\n\n  \u{2022} Sink: {callee}\n  \u{2022} Evidence: {}\n\nTreat this as a candidate for verification, not a confirmed vulnerability.",
+                "Local security candidate (severity: {severity}).\n\n- Sink: {callee}\n- Evidence: {}\n\nThis is a candidate. Verify it before you treat it as a vulnerability.",
                 s(finding, "evidence"),
             ),
         );
@@ -1662,6 +1804,9 @@ fn collect_security(env: &Value, out: &mut Vec<Annotation>) {
 /// gives `::warning`.
 fn collect_diff_risk(env: &Value, out: &mut Vec<Annotation>) {
     for finding in arr(env, "findings") {
+        let Some(rule) = rules::diff_risk(finding) else {
+            continue;
+        };
         let level = if s(finding, "severity") == "error" {
             AnnotationLevel::Error
         } else {
@@ -1669,11 +1814,182 @@ fn collect_diff_risk(env: &Value, out: &mut Vec<Annotation>) {
         };
         push(
             out,
+            rule.report_id(),
             level,
-            s(finding, "path"),
-            Anchor::gated_line(finding),
+            (s(finding, "path"), Anchor::gated_line(finding)),
             format!("fallow/{}", s(finding, "rule")),
             format!("{} ({})", s(finding, "message"), s(finding, "evidence")),
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::report::github::PathRebase;
+    use fallow_output::{
+        CodeClimateFindingInput, CodeClimateSeverity, MutationCiState, MutationCiView,
+        MutationCompletion, MutationCompletionStatus, MutationIncompleteReason,
+        MutationNotRunReason, build_codeclimate_finding,
+    };
+
+    fn survivor(path: &str, line: u32) -> CodeClimateFinding {
+        build_codeclimate_finding(CodeClimateFindingInput {
+            check_name: fallow_output::MUTATION_SURVIVED_RULE,
+            description: "Changing >= to > in isAdult made no test fail. Mutant 9f3c2a1b.",
+            severity: CodeClimateSeverity::Minor,
+            category: "Bug Risk",
+            path,
+            begin_line: Some(line),
+            fingerprint: "fp",
+        })
+    }
+
+    fn options() -> RenderOptions {
+        RenderOptions {
+            rebase: PathRebase::Prefix("pkg".to_owned()),
+            ..RenderOptions::default()
+        }
+    }
+
+    fn envelope() -> Value {
+        serde_json::json!({
+            "kind": "dead-code",
+            "unused_files": [{ "path": "src/zz-dead.ts" }]
+        })
+    }
+
+    #[test]
+    fn range_markers_get_their_own_annotations_and_directive() {
+        let duplication = serde_json::json!({
+            "kind": "duplication",
+            "clone_groups": [],
+            "range_marker_problems": [
+                { "path": "src/a.ts", "line": 4, "problem": "not_own_line" },
+                { "path": "src/a.ts", "line": 9, "problem": "unsupported_kind", "token": "unused-export" },
+            ]
+        });
+        let annotations =
+            collect_annotations(EnvelopeKind::Duplication, &duplication, PackageManager::Npm);
+        let lines: Vec<(&str, Option<u64>, &str)> = annotations
+            .iter()
+            .map(|a| (a.path.as_str(), a.line, a.title.as_str()))
+            .collect();
+        assert_eq!(
+            lines,
+            vec![
+                ("src/a.ts", Some(4), "Invalid suppression marker"),
+                ("src/a.ts", Some(9), "Invalid suppression marker"),
+            ]
+        );
+        assert!(annotations[0].message.contains("put it on its own line"));
+        assert!(annotations[1].message.contains("(`unused-export`)"));
+
+        let stale = serde_json::json!({
+            "origin": { "type": "comment", "finding_kind": "code-duplication", "is_file_level": false, "is_range": true }
+        });
+        assert!(
+            stale_suppression_message(&stale)
+                .1
+                .contains("'fallow-ignore-start'")
+        );
+    }
+
+    #[test]
+    fn survivors_follow_the_analysis_annotations_inside_the_budget_notice() {
+        let rendered = render_annotations_with_survivors(
+            EnvelopeKind::DeadCode,
+            &envelope(),
+            &options(),
+            &[survivor("src/age.ts", 14)],
+        );
+        let lines: Vec<&str> = rendered.lines().collect();
+        assert_eq!(lines.len(), 3, "{rendered}");
+        assert!(
+            lines[0].starts_with("::warning file=pkg/src/zz-dead.ts,title=Unused file::"),
+            "{rendered}"
+        );
+        assert_eq!(
+            lines[1],
+            "::warning file=pkg/src/age.ts,line=14,title=Survived mutant::Changing >= to > in isAdult made no test fail. Mutant 9f3c2a1b."
+        );
+        assert_eq!(
+            lines[2],
+            "::notice::Fallow wrote 2 annotations. GitHub shows at most 10 of each level for each step."
+        );
+    }
+
+    #[test]
+    fn no_survivor_keeps_the_plain_render() {
+        assert_eq!(
+            render_annotations_with_survivors(EnvelopeKind::DeadCode, &envelope(), &options(), &[]),
+            render_annotations(EnvelopeKind::DeadCode, &envelope(), &options()),
+        );
+    }
+
+    #[test]
+    fn a_failed_run_gives_one_escaped_error_line() {
+        let view = MutationCiView::new(MutationCiState::Failed {
+            exit_code: 2,
+            code: "FALLOW_X".to_owned(),
+            message: "100% broken\n::add-mask::secret".to_owned(),
+            help: None,
+        });
+        let line = mutation_run_notice_line(&view).expect("a failed run has a line");
+        assert!(
+            line.starts_with(
+                "::error title=Mutation testing::Mutation testing failed (exit code 2, FALLOW_X): 100%25 broken%0A::add-mask::secret"
+            ),
+            "{line}"
+        );
+        assert_eq!(line.lines().count(), 1, "{line}");
+    }
+
+    #[test]
+    fn a_partial_run_gives_a_notice_and_a_skipped_run_gives_nothing() {
+        let partial = MutationCiView {
+            completion: Some(MutationCompletion {
+                status: MutationCompletionStatus::Partial,
+                reasons: vec![MutationIncompleteReason::TimeBudget],
+            }),
+            ..MutationCiView::new(MutationCiState::Ran)
+        };
+        assert_eq!(
+            mutation_run_notice_line(&partial).as_deref(),
+            Some(
+                "::notice title=Mutation testing::Partial run: the run reached its time budget. The annotations cover only the mutants that ran."
+            )
+        );
+        let skipped =
+            MutationCiView::new(MutationCiState::NotRun(MutationNotRunReason::EventRefused));
+        assert_eq!(mutation_run_notice_line(&skipped), None);
+        assert_eq!(
+            mutation_run_notice_line(&MutationCiView::new(MutationCiState::Ran)),
+            None
+        );
+    }
+    #[test]
+    fn crap_annotation_names_a_refactor_only_when_tests_cannot_clear_the_score() {
+        let ctx = ComplexityThresholds {
+            cyclomatic: "20".to_owned(),
+            cognitive: "15".to_owned(),
+            crap: "30".to_owned(),
+        };
+        let finding = |cyclomatic: u16| {
+            serde_json::json!({
+                "name": "f", "exceeded": "crap", "severity": "high",
+                "cyclomatic": cyclomatic, "cognitive": 4, "crap": 72.0, "line_count": 30
+            })
+        };
+
+        let (_, clearable) = complexity_annotation(&finding(8), &ctx);
+        assert!(clearable.contains("Add tests for the function first."));
+        assert!(!clearable.contains("easier to read"), "{clearable}");
+
+        let (_, stuck) = complexity_annotation(&finding(30), &ctx);
+        assert!(stuck.contains("Add tests for the function first."));
+        assert!(stuck.contains("Tests alone cannot"), "{stuck}");
+        assert!(stuck.contains("easier to read"), "{stuck}");
+        assert!(!stuck.to_lowercase().contains("split"), "{stuck}");
     }
 }

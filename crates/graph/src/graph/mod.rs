@@ -5,33 +5,47 @@
 
 mod ambiguity;
 mod build;
+mod cache_check;
+mod cycle_edge_span;
 mod cycles;
+mod edges;
 mod effective_exports;
 mod effective_re_exports;
 mod entry_load;
+mod entry_marks;
+mod entry_reach;
 mod fan_io;
 mod impact_closure;
+mod import_elision;
+mod mocked_seams;
 mod namespace_aliases;
+mod namespace_escapes;
 mod namespace_indexes;
+mod namespace_object_sources;
 mod namespace_re_exports;
 mod narrowing;
 pub mod package_entry;
 mod partition_order;
+mod platform_family_credit;
 mod public_exports;
 mod re_exports;
 mod reachability;
+mod reverse_deps;
+mod runtime_imports;
 mod shortest_import_path;
+mod support_reach;
+mod symbols;
 mod test_reach;
 pub mod types;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use fixedbitset::FixedBitSet;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::resolve::{ResolvedModule, ResolvedReplacedModuleTarget};
 use fallow_types::discover::{DiscoveredFile, EntryPoint, FileId};
-use fallow_types::extract::{ImportLoadKind, ImportedName, ModuleLoadMechanism};
+use fallow_types::extract::{ImportLoadKind, ModuleLoadMechanism};
 use types::{ReferencePathInterner, ReferencePathNode, ReferenceRouteNodeId, ReferenceRoutes};
 
 /// Strip `root` and forward-slash-normalize a module path so report keys match
@@ -45,21 +59,30 @@ pub(super) fn relativize(path: &Path, root: &Path) -> String {
 }
 
 pub use ambiguity::{AmbiguityParticipants, AmbiguousStarExport};
-pub use cycles::CycleOptions;
+pub use cycles::{CycleOptions, CycleSearch, MAX_CYCLE_LENGTH, MAX_CYCLES_PER_SCC};
+pub use edges::{Edge, EdgeSymbolIter, EdgeSymbols};
+use edges::{EdgeRef, EdgeTable};
 pub use effective_exports::{EffectiveExportBinding, EffectiveExportResolution, ExportNamespace};
 pub use effective_re_exports::EffectiveReExportRoute;
 pub use entry_load::{DominatingImport, EntryLoadClosure};
+pub use entry_marks::untracked_load_targets;
 pub use fan_io::{FocusFileFacts, FocusFileFactsPaths};
 pub use impact_closure::{
     CoordinationGap, CoordinationGapPaths, ImpactClosure, ImpactClosurePaths,
 };
+pub use import_elision::{DecoratorMetadata, ImportElision, MetadataEmit};
+pub use mocked_seams::MockedSeam;
+pub use namespace_escapes::{NamespaceEscape, NamespaceEscapeReason};
 pub use partition_order::{PartitionOrder, PartitionOrderPaths, ReviewUnit, ReviewUnitPaths};
 pub use public_exports::PublicExportOrigin;
 pub use re_exports::GraphReExportCycle;
+pub use runtime_imports::RuntimeImports;
 pub use shortest_import_path::ImportPathHop;
+pub use symbols::ImportedNameRef;
 pub use test_reach::{ExportTestReach, ExportTestReachResult, TestMaskingState};
 pub use types::{
-    ExportSymbol, ModuleNode, ReExportEdge, ReferenceKind, ReferencePathId, SymbolReference,
+    ExportSymbol, ModuleNode, ReExportEdge, ReachabilityRoots, ReferenceKind, ReferencePathId,
+    SymbolReference, SymbolReferences,
 };
 
 /// Direct declaration selected by one unique effective export binding.
@@ -123,6 +146,23 @@ impl<'graph> EffectiveExportOrigin<'graph> {
     }
 }
 
+/// Declaration and ambient TypeScript files whose entry-point seeding differs
+/// from the path-based default.
+///
+/// By default, `.d.ts`, `.d.mts`, and `.d.cts` files are seeded as entry
+/// points and `.ts` or `.tsx` files are not. `unseeded_declarations` names
+/// orphan module declaration files to withhold from seeding, and
+/// `seeded_ambient_scripts` names tsconfig-covered ambient-only `.ts` or `.tsx`
+/// scripts to seed as entry points.
+#[derive(Debug, Default)]
+pub struct DeclarationSeeding {
+    /// Orphan module declaration files that are not seeded as entry points.
+    pub unseeded_declarations: FxHashSet<FileId>,
+    /// Ambient-only `.ts` or `.tsx` scripts covered by a tsconfig or reference
+    /// directive that are seeded as entry points.
+    pub seeded_ambient_scripts: FxHashSet<FileId>,
+}
+
 /// True when the path's final component looks like a TypeScript declaration
 /// file (`.d.ts`, `.d.mts`, `.d.cts`). Used to seed declaration files as
 /// overall entry points so ambient `typeof import()` references stay alive;
@@ -140,15 +180,12 @@ pub fn is_declaration_file_path(path: &Path) -> bool {
         })
 }
 
-/// The entry points of a graph build, split by reachability role.
-#[derive(Debug, Clone, Copy)]
-pub struct ReachabilityRoots<'a> {
-    /// Every entry point, of any role.
-    pub all: &'a [EntryPoint],
-    /// Runtime/application entry points.
-    pub runtime: &'a [EntryPoint],
-    /// Test entry points.
-    pub test: &'a [EntryPoint],
+/// A multi-line import or re-export that can carry a suppression comment.
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+struct StatementSpan {
+    file: FileId,
+    #[serde(with = "crate::cache::span_serde")]
+    span: oxc_span::Span,
 }
 
 /// The core module dependency graph.
@@ -159,6 +196,7 @@ pub struct ReachabilityRoots<'a> {
 /// set on cache load (`reconstruct_namespace_imported`), so it is
 /// `#[serde(skip, default)]` rather than persisted.
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[serde(remote = "Self")]
 pub struct ModuleGraph {
     /// All modules indexed by `FileId`.
     ///
@@ -166,12 +204,15 @@ pub struct ModuleGraph {
     /// `FileId` in the graph. Holds because `discover/walk.rs` assigns FileIds
     /// sequentially via `.enumerate()` after path-sorting, and
     /// `build::populate_edges` pushes one `ModuleNode` per file in iteration
-    /// order. Detectors rely on this for O(1) FileId-to-module lookup
-    /// (`graph.modules.get(file_id.0 as usize)`) instead of building a
-    /// per-call `FxHashMap<FileId, &ModuleNode>`.
-    pub modules: Vec<ModuleNode>,
+    /// order. [`ModuleGraph::module`] relies on this for O(1) FileId-to-module
+    /// lookup, so callers do not build a per-call `FxHashMap<FileId, &ModuleNode>`.
+    /// The field is private so that only this crate can break the invariant.
+    modules: Vec<ModuleNode>,
+    /// Multi-line statements in file and source order.
+    statement_spans: Vec<StatementSpan>,
     /// Flat edge storage for cache-friendly iteration.
-    edges: Vec<Edge>,
+    #[serde(deserialize_with = "EdgeTable::deserialize_checked")]
+    edges: EdgeTable,
     /// Maps npm package names to the `FileId`s that import them, with one
     /// entry per import. A file with two imports of a package appears twice.
     pub package_usage: FxHashMap<String, Vec<FileId>>,
@@ -181,21 +222,32 @@ pub struct ModuleGraph {
     /// it's only used for types and could be a devDependency.
     pub type_only_package_usage: FxHashMap<String, Vec<FileId>>,
     /// Maps npm package names to the `FileId`s that read a file of the
-    /// package through a webpack asset loader (`raw-loader!pkg/file.txt`).
-    /// The bundle holds the text, the bytes or a URL of the file, so the
-    /// package is used at build time and the import is not a runtime import.
+    /// package through a webpack asset loader (`raw-loader!pkg/file.txt`),
+    /// or that run the package as a macro (`with { type: "macro" }`).
+    /// The bundle holds the text, the bytes, a URL of the file or the macro
+    /// result, so the package is used at build time and the import is not a
+    /// runtime import.
     /// Every entry is also in `package_usage`.
     pub asset_package_usage: FxHashMap<String, Vec<FileId>>,
     /// Package specifiers that each module imports statically with a runtime
     /// value (no `import()`, no type-only import). Read by the startup weight
     /// report to list the packages on the startup path of an entry.
     pub eager_package_imports: FxHashMap<FileId, Vec<EagerPackageImport>>,
+    /// The absolute paths of the files that each module imports, re-exports,
+    /// requires or dynamically imports, and that resolve to a file without a
+    /// graph node, for example a JSON file. One entry per import.
+    external_files: FxHashMap<FileId, Vec<PathBuf>>,
     /// All entry point `FileId`s.
     pub entry_points: FxHashSet<FileId>,
     /// Runtime/application entry point `FileId`s.
     pub runtime_entry_points: FxHashSet<FileId>,
     /// Test entry point `FileId`s.
     pub test_entry_points: FxHashSet<FileId>,
+    /// Support entry point `FileId`s, such as files that package.json scripts run.
+    support_entry_points: FxHashSet<FileId>,
+    /// Ambient TypeScript script entry point `FileId`s (`.ts` or `.tsx`) seeded
+    /// by tsconfig coverage or a leading `/// <reference path>` directive.
+    ambient_script_entry_points: FxHashSet<FileId>,
     /// Compact correlation index for distinct test-root replacement profiles.
     ///
     /// Empty when no test root declares a project-internal replacement. That
@@ -206,11 +258,11 @@ pub struct ModuleGraph {
     /// Compact transition graphs used by namespace-derived references.
     reference_routes: ReferenceRoutes,
     /// Reverse index: for each `FileId`, which files import it.
-    pub reverse_deps: Vec<Vec<FileId>>,
+    reverse_deps: reverse_deps::ReverseDeps,
     /// Precomputed: which modules have namespace imports (import * as ns).
     ///
     /// Derived entirely from the edge set (a module is namespace-imported iff
-    /// some edge to it carries an `ImportedName::Namespace` symbol), so it is
+    /// some edge to it carries an `ImportedNameRef::Namespace` symbol), so it is
     /// not persisted: on cache load it is rebuilt by
     /// [`ModuleGraph::reconstruct_namespace_imported`], which replicates the
     /// exact insertion logic from `build.rs`.
@@ -223,27 +275,26 @@ pub struct ModuleGraph {
     /// `re_exports::find_re_export_cycles` and consumed by the analysis
     /// backend, which wraps each entry in a typed `ReExportCycleFinding`.
     pub re_export_cycles: Vec<GraphReExportCycle>,
+    /// Namespace bindings that get the full export credit of their target,
+    /// sorted by consumer and import position. See [`NamespaceEscape`].
+    pub namespace_escapes: Vec<NamespaceEscape>,
     /// Canonical direct and transitive export binding resolution.
     effective_exports: effective_exports::EffectiveExportIndex,
+    /// The [`ImportElision`] of each module whose decorator metadata emits an
+    /// import binding. The persisted graph does not track `tsconfig.json`, so
+    /// the caller reads the options after each build or cache load with
+    /// [`ModuleGraph::read_decorator_metadata_options`].
+    #[serde(skip, default)]
+    decorator_metadata_elision: FxHashMap<FileId, ImportElision>,
+    /// True when source discovery confirmed that no discovered source file was
+    /// a symlink (`!DiscoveredSymlinks::has_symlinks()`). Not persisted; set
+    /// after build or cache load so [`package_entry::PackageEntryResolver`] can
+    /// skip building a full canonical module index.
+    #[serde(skip, default)]
+    no_discovered_symlinks: bool,
 }
 
-/// An edge in the module graph.
-///
-/// Public consumers inspect relationships through summary methods such as
-/// [`ModuleGraph::direct_importer_summaries`] and
-/// [`ModuleGraph::outgoing_edge_summaries`]. Keeping the raw storage private
-/// preserves graph invariants and the `Edge == 32` size assertion below.
-#[derive(Debug, serde::Serialize, serde::Deserialize)]
-pub struct Edge {
-    /// Source module of this import edge.
-    source: FileId,
-    /// Target module imported by `source`.
-    target: FileId,
-    /// Symbols imported across this edge.
-    symbols: Vec<ImportedSymbol>,
-}
-
-impl Edge {
+impl EdgeRef<'_> {
     /// Whether the target can run as code through this edge (see
     /// [`ImportLoadKind::runs_target_code`]). An edge whose every symbol is an
     /// asset reference keeps the target in use, but reachability does not
@@ -253,8 +304,23 @@ impl Edge {
         self.symbols.is_empty()
             || self
                 .symbols
+                .bindings
                 .iter()
-                .any(|symbol| symbol.load_kind.runs_target_code())
+                .any(|symbol| symbol.load_kind().runs_target_code())
+    }
+
+    /// Whether the target can run as code in the shipped program through this
+    /// edge (see [`ImportLoadKind::runs_at_runtime`]). An edge whose every
+    /// symbol is a macro import keeps the target reachable, but not runtime
+    /// reachable.
+    #[must_use]
+    fn runs_target_code_at_runtime(&self) -> bool {
+        self.symbols.is_empty()
+            || self
+                .symbols
+                .bindings
+                .iter()
+                .any(|symbol| symbol.load_kind().runs_at_runtime())
     }
 
     /// Whether a test that loads the target through this edge runs target
@@ -266,8 +332,9 @@ impl Edge {
         self.symbols.is_empty()
             || self
                 .symbols
+                .bindings
                 .iter()
-                .any(|symbol| !symbol.is_type_only && symbol.load_kind.runs_target_code())
+                .any(|symbol| !symbol.is_type_only() && symbol.load_kind().runs_target_code())
     }
 }
 
@@ -280,16 +347,15 @@ pub struct EagerPackageImport {
     pub specifier: String,
 }
 
-/// A symbol imported across an edge.
-#[derive(Debug, serde::Serialize, serde::Deserialize)]
-pub struct ImportedSymbol {
+/// One import binding with names that borrow the graph's symbol buffer.
+#[derive(Debug, Clone, Copy)]
+pub struct ImportedSymbolRef<'a> {
     /// The name as imported from the target (`Named`, `Default`, `Namespace`,
     /// `SideEffect`).
-    pub imported_name: ImportedName,
+    pub imported_name: ImportedNameRef<'a>,
     /// Local binding name in the importing file.
-    pub local_name: String,
+    pub local_name: &'a str,
     /// Byte span of the import statement in the source file.
-    #[serde(with = "crate::cache::span_serde")]
     pub import_span: oxc_span::Span,
     /// Whether this import is type-only (`import type { ... }`).
     /// Used to skip type-only edges in circular dependency detection.
@@ -297,16 +363,35 @@ pub struct ImportedSymbol {
     /// Whether the ambient star this symbol stands for is spelled
     /// `export type *` (issue #2375), which forwards type meanings only.
     pub(crate) is_type_only_star: bool,
+    /// Whether this symbol stands for a name that a module augmentation
+    /// (`declare module './x' { interface A {} }`) declares. Such a name
+    /// credits only an export that the declaration can merge into
+    /// (issue #6547).
+    is_augmentation: bool,
     /// Runtime module mechanism that created this symbol edge.
     mechanism: ModuleLoadMechanism,
+    /// How the importer uses the local binding. TypeScript keeps an import
+    /// that the file reads as a value, also when the name has no value
+    /// declaration in the target (an ambient namespace, issue #5262), and
+    /// removes one that the file never reads as a value (issue #5309).
+    binding_use: import_elision::BindingUse,
     /// When the target loads relative to the importer, and whether it runs
-    /// at all. Fits in the padding after the flags, so the 64-byte size
-    /// assertion holds.
+    /// at all.
     load_kind: ImportLoadKind,
 }
 
-impl ImportedSymbol {
-    /// When the target of this symbol edge loads, relative to the importer.
+impl ImportedSymbolRef<'_> {
+    /// How the decorator metadata of the importer emits this binding, when
+    /// the importer uses it only in type positions. TypeScript always erases
+    /// an `import type`, so its binding never reaches the metadata.
+    pub(crate) const fn decorator_metadata(&self) -> Option<MetadataEmit> {
+        match self.binding_use {
+            import_elision::BindingUse::DecoratorMetadata(emit) if !self.is_type_only => Some(emit),
+            _ => None,
+        }
+    }
+
+    /// When the target loads. Use [`ImportLoadKind::runs_target_code`] to check if it can run.
     #[must_use]
     pub const fn load_kind(&self) -> ImportLoadKind {
         self.load_kind
@@ -344,7 +429,7 @@ impl ImportedSymbol {
             && self.local_name.is_empty()
             && matches!(
                 self.imported_name,
-                ImportedName::Namespace | ImportedName::Default
+                ImportedNameRef::Namespace | ImportedNameRef::Default
             )
     }
 
@@ -645,12 +730,13 @@ pub struct OutgoingEdgeSummary<'a> {
     /// Whether every symbol that loads the target is type-only, so the build
     /// erases the import.
     pub all_type_only: bool,
-    /// Byte offset of the first value symbol that loads the target, or of
-    /// the first loading symbol when all of them are type-only.
+    /// Byte offset of the first value symbol that loads the target, or the
+    /// first loading symbol when all of them are type-only. A symbol inside a
+    /// multi-line statement gives the start of the statement.
     pub span_start: Option<u32>,
     /// Every symbol of the edge, also the symbols that do not load the
-    /// target. Filter with [`ImportedSymbol::loads_target`].
-    pub symbols: &'a [ImportedSymbol],
+    /// target. Filter with [`ImportedSymbolRef::loads_target`].
+    pub symbols: EdgeSymbols<'a>,
 }
 
 /// Importer details for one file that directly imports a target module.
@@ -673,11 +759,6 @@ pub struct ImportedSymbolSummary {
     /// Whether this symbol came from a type-only import.
     pub type_only: bool,
 }
-
-#[cfg(target_pointer_width = "64")]
-const _: () = assert!(std::mem::size_of::<Edge>() == 32);
-#[cfg(target_pointer_width = "64")]
-const _: () = assert!(std::mem::size_of::<ImportedSymbol>() == 64);
 
 #[cold]
 #[inline(never)]
@@ -708,6 +789,28 @@ fn propagate_namespace_references(
 }
 
 impl ModuleGraph {
+    /// Whether `file_id` is a seeded ambient TypeScript script entry point.
+    #[must_use]
+    pub fn is_ambient_script_entry_point(&self, file_id: FileId) -> bool {
+        self.ambient_script_entry_points.contains(&file_id)
+    }
+
+    /// True when the graph has a valid structure and holds exactly one module
+    /// for each file of `files`, with the same `FileId` and the same path.
+    ///
+    /// A graph from the cache is reused only when this holds, so each module
+    /// path that goes into a finding is a path that discovery found.
+    #[must_use]
+    pub fn describes_files(&self, files: &[DiscoveredFile]) -> bool {
+        self.modules.len() == files.len()
+            && self.has_valid_structure()
+            && self
+                .modules
+                .iter()
+                .zip(files)
+                .all(|(module, file)| (module.file_id, &module.path) == (file.id, &file.path))
+    }
+
     fn resolve_entry_point_ids(
         entry_points: &[EntryPoint],
         path_to_id: &FxHashMap<&Path, FileId>,
@@ -773,33 +876,35 @@ impl ModuleGraph {
                 all: entry_points,
                 runtime: runtime_entry_points,
                 test: test_entry_points,
+                consumer_checked: &FxHashSet::default(),
             },
             files,
-            &FxHashSet::default(),
+            &DeclarationSeeding::default(),
         )
     }
 
     /// Build the module graph like
-    /// [`Self::build_with_reachability_roots_and_replacements`], except that
-    /// the declaration files in `unseeded_declaration_files` are not seeded as
-    /// entry points.
+    /// [`Self::build_with_reachability_roots_and_replacements`], applying
+    /// `declaration_seeding` to override the path-based declaration defaults.
     ///
-    /// Every other declaration file is seeded so ambient declarations and
-    /// their `typeof import()` references stay alive. The caller names the
-    /// orphan module declaration files: a module declaration file that nothing
-    /// points to adds nothing to the global scope, so it must be reachable
-    /// through an import to stay used.
+    /// Every `.d.ts`, `.d.mts`, or `.d.cts` file outside
+    /// `declaration_seeding.unseeded_declarations` is seeded so ambient
+    /// declarations and their `typeof import()` references stay alive. Each
+    /// file in `declaration_seeding.seeded_ambient_scripts` is seeded for the
+    /// same reason when a tsconfig covers an ambient-only `.ts` or `.tsx`
+    /// script.
     pub fn build_with_declaration_seeding(
         resolved_modules: &[ResolvedModule],
         replaced_module_targets: &[ResolvedReplacedModuleTarget],
         roots: &ReachabilityRoots<'_>,
         files: &[DiscoveredFile],
-        unseeded_declaration_files: &FxHashSet<FileId>,
+        declaration_seeding: &DeclarationSeeding,
     ) -> Self {
         let ReachabilityRoots {
             all: entry_points,
             runtime: runtime_entry_points,
             test: test_entry_points,
+            consumer_checked,
         } = *roots;
         let _span = tracing::info_span!("build_graph").entered();
 
@@ -823,11 +928,18 @@ impl ModuleGraph {
             Self::resolve_entry_point_ids(runtime_entry_points, &path_to_id);
         let test_entry_point_ids = Self::resolve_entry_point_ids(test_entry_points, &path_to_id);
 
+        let mut ambient_script_entry_points = FxHashSet::default();
         for file in files {
-            if is_declaration_file_path(&file.path)
-                && !unseeded_declaration_files.contains(&file.id)
+            if is_declaration_file_path(&file.path) {
+                if !declaration_seeding.unseeded_declarations.contains(&file.id) {
+                    entry_point_ids.insert(file.id);
+                }
+            } else if declaration_seeding
+                .seeded_ambient_scripts
+                .contains(&file.id)
             {
                 entry_point_ids.insert(file.id);
+                ambient_script_entry_points.insert(file.id);
             }
         }
 
@@ -840,7 +952,8 @@ impl ModuleGraph {
             module_count,
             total_capacity,
         });
-        graph.effective_exports = effective_exports::EffectiveExportIndex::build(resolved_modules);
+        graph.ambient_script_entry_points = ambient_script_entry_points;
+        graph.index_exports(resolved_modules, consumer_checked);
 
         let test_reachability_plan = reachability::TestReachabilityPlan::new(
             &test_entry_point_ids,
@@ -850,8 +963,9 @@ impl ModuleGraph {
 
         let mut reference_paths =
             ReferencePathInterner::new(test_reachability_plan.requires_reference_provenance());
-        let whole_module_targets =
+        let mut whole_module_targets =
             graph.populate_references(&module_by_id, &entry_point_ids, &mut reference_paths);
+        graph.namespace_escapes = whole_module_targets.take_escapes();
         // Entry-point reachability depends on edges alone, so it is available
         // here and is reused verbatim by `mark_reachable` below. The exposed
         // namespace closure needs it to stay off modules the report already
@@ -884,8 +998,11 @@ impl ModuleGraph {
         graph.re_export_cycles = graph.resolve_re_export_chains(
             &module_by_id,
             &exposed_namespace_targets,
+            consumer_checked,
             &mut reference_paths,
         );
+        graph.credit_platform_family_re_exports(&module_by_id);
+        namespace_escapes::normalize(&mut graph.namespace_escapes);
         let finalized_paths = reference_paths.finalize(&mut graph.modules);
         graph.reference_paths = finalized_paths.paths;
         graph.reference_routes = finalized_paths.routes;
@@ -897,6 +1014,49 @@ impl ModuleGraph {
     #[must_use]
     pub const fn module_count(&self) -> usize {
         self.modules.len()
+    }
+
+    /// All modules, in `FileId` order: the module at index `i` has
+    /// `file_id == FileId(i)`.
+    #[inline]
+    #[must_use]
+    pub fn modules(&self) -> &[ModuleNode] {
+        &self.modules
+    }
+
+    /// The module of `file_id`, or `None` when the id is not in the graph.
+    #[inline]
+    #[must_use]
+    pub fn module(&self, file_id: FileId) -> Option<&ModuleNode> {
+        self.modules.get(file_id.0 as usize)
+    }
+
+    /// Mutable access to the modules, for tests in other crates that patch
+    /// a built graph.
+    #[cfg(any(test, feature = "testing"))]
+    #[must_use]
+    pub fn modules_mut(&mut self) -> &mut Vec<ModuleNode> {
+        &mut self.modules
+    }
+
+    /// Add a re-export to a test graph after construction.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn add_test_re_export(
+        &mut self,
+        module: usize,
+        source_file: FileId,
+        (imported, exported): (&str, &str),
+        is_type_only: bool,
+        span: oxc_span::Span,
+    ) {
+        let mut index = FxHashMap::default();
+        self.modules[module].re_exports.push(ReExportEdge {
+            source_file,
+            imported_name: self.edges.arena.intern(imported, &mut index),
+            exported_name: self.edges.arena.intern(exported, &mut index),
+            is_type_only,
+            span,
+        });
     }
 
     /// Total number of edges.
@@ -921,15 +1081,14 @@ impl ModuleGraph {
     /// hop target; CommonJS hops remain active because Vitest replacement mocks
     /// do not intercept `require()`.
     ///
-    /// Only a value reference can give coverage. A type reference never runs
-    /// the export, so it never gives coverage. This includes `import type` and
-    /// a plain import that the test uses only in type positions.
+    /// Only a reference that runs the export can give coverage (see
+    /// [`ModuleGraph::reference_runs_export`]).
     #[must_use]
     fn is_test_reference_covered(&self, export: &ExportSymbol, reference_index: usize) -> bool {
         let Some(reference) = export.references.get(reference_index) else {
             return false;
         };
-        if reference.namespace != ExportNamespace::Value {
+        if !self.reference_runs_export(reference) {
             return false;
         }
         if self.test_reachability_index.profile_count == 0 {
@@ -946,6 +1105,53 @@ impl ModuleGraph {
             &self.reference_paths,
             &self.reference_routes,
         )
+    }
+
+    /// Whether `reference` reads the export at runtime. A value reference
+    /// does. A type reference does not, which includes `import type` and a
+    /// plain import that the file uses only in type positions. The exception
+    /// is a type position that the decorator metadata of the file reads
+    /// (issue #5362).
+    fn reference_runs_export(&self, reference: &SymbolReference) -> bool {
+        reference.namespace == ExportNamespace::Value
+            || reference.decorator_metadata.is_some_and(|emit| {
+                self.decorator_metadata_elision
+                    .get(&reference.from_file)
+                    .is_some_and(|elision| elision.reads_decorator_metadata(emit))
+            })
+    }
+
+    /// Record whether source discovery confirmed that no discovered source file
+    /// was a symlink.
+    pub const fn set_no_discovered_symlinks(&mut self, no_symlinks: bool) {
+        self.no_discovered_symlinks = no_symlinks;
+    }
+
+    /// Whether source discovery confirmed that no discovered source file was a
+    /// symlink.
+    #[must_use]
+    const fn no_discovered_symlinks(&self) -> bool {
+        self.no_discovered_symlinks
+    }
+
+    /// Read the [`ImportElision`] of each module whose decorator metadata
+    /// emits an import binding. `elision_of` gets the path of each such
+    /// TypeScript module. Call it after each build or cache load, before a
+    /// test coverage query.
+    pub fn read_decorator_metadata_options(
+        &mut self,
+        elision_of: &mut dyn FnMut(&Path) -> ImportElision,
+    ) {
+        self.decorator_metadata_elision = self
+            .modules
+            .iter()
+            .filter(|module| module.has_decorator_metadata())
+            .map(|module| {
+                let elision = import_elision::ImporterElision::new(&module.path)
+                    .get(&module.path, elision_of);
+                (module.file_id, elision)
+            })
+            .collect();
     }
 
     /// Return whether any reference on `export` is covered by a test-root
@@ -992,32 +1198,17 @@ impl ModuleGraph {
 
     /// Rebuild the `namespace_imported` bitset from the edge set.
     ///
-    /// `namespace_imported` is `#[serde(skip)]`, so a graph loaded from the
-    /// persisted cache (`crate::cache`) arrives with an empty default bitset.
-    /// This restores it by replicating the EXACT insertion rule from
-    /// `build.rs`: a target `FileId` is namespace-imported iff some edge to it
-    /// carries an `ImportedName::Namespace` symbol. Both build-time insertion
-    /// sites (static / dynamic `import * as ns` in `collect_import_edge`, and
-    /// glob dynamic-import patterns in `collect_edges_for_module`) push a
-    /// `Namespace` symbol onto the target's edge, so iterating the persisted
-    /// edges and checking for a `Namespace` symbol reproduces the original
-    /// bitset bit-for-bit. The capacity matches `build.rs`'s
-    /// `max_file_id.max(module_count)`, which equals `modules.len()` under the
-    /// dense path-sorted FileId invariant.
+    /// The cache omits this bitset. Only targets with a namespace symbol need a bit.
+    /// Use the module count because the cache can supply an invalid target before validation.
     pub(crate) fn reconstruct_namespace_imported(&mut self) {
-        let capacity = self
-            .edges
-            .iter()
-            .map(|edge| edge.target.0 as usize + 1)
-            .max()
-            .unwrap_or(0)
-            .max(self.modules.len());
+        let capacity = self.modules.len();
         let mut bitset = FixedBitSet::with_capacity(capacity);
-        for edge in &self.edges {
+        for edge in self.edges.iter() {
             if edge
                 .symbols
+                .bindings
                 .iter()
-                .any(|sym| matches!(sym.imported_name, ImportedName::Namespace))
+                .any(|symbol| symbol.is_namespace())
             {
                 let idx = edge.target.0 as usize;
                 if idx < capacity {
@@ -1147,14 +1338,14 @@ impl ModuleGraph {
             .re_exports
             .iter()
             .find(|re_export| {
-                re_export.exported_name == name
+                re_export.exported_name(self) == name
                     && (namespace == ExportNamespace::Type || !re_export.is_type_only)
-                    && if re_export.imported_name == "*" {
+                    && if re_export.imports_star() {
                         binding.namespace_source() == Some(re_export.source_file)
                     } else {
                         self.resolve_export(
                             re_export.source_file,
-                            &re_export.imported_name,
+                            re_export.imported_name(self),
                             namespace,
                         ) == EffectiveExportResolution::Unique(binding)
                     }
@@ -1223,11 +1414,11 @@ impl ModuleGraph {
                         && (namespace == ExportNamespace::Type
                             || !symbol.is_type_only
                             || symbol.is_value_bearing_ambient_star())
-                        && match &symbol.imported_name {
-                            ImportedName::Named(imported) => names.contains(imported.as_str()),
-                            ImportedName::Default => names.contains("default"),
-                            ImportedName::Namespace => true,
-                            ImportedName::SideEffect => false,
+                        && match symbol.imported_name {
+                            ImportedNameRef::Named(imported) => names.contains(imported),
+                            ImportedNameRef::Default => names.contains("default"),
+                            ImportedNameRef::Namespace => true,
+                            ImportedNameRef::SideEffect => false,
                         }
                 })
             })
@@ -1267,7 +1458,9 @@ impl ModuleGraph {
     /// Whether `importer` connects to `source` as an origin of `name`.
     ///
     /// Any direct import connects the two modules for duplicate-export
-    /// grouping, even when it imports a different symbol. A re-export-only edge
+    /// grouping, even when it imports a different symbol. An edge that gives
+    /// the importer no export (see [`ImportLoadKind::gives_exports`]) does not
+    /// connect them. A re-export-only edge
     /// connects them only when it contributes this binding, including each
     /// contributor to an ambiguous star export and excluding star bindings
     /// shadowed by an explicit export.
@@ -1287,10 +1480,18 @@ impl ModuleGraph {
             .iter()
             .filter(|re_export| re_export.source_file == source)
             .count();
-        if self.edges[importer_module.edge_range.clone()]
-            .iter()
-            .any(|edge| edge.target == source && edge.symbols.len() > re_export_count)
-        {
+        if self.edges.range(importer_module.edge_range()).any(|edge| {
+            edge.target == source
+                && edge
+                    .symbols
+                    .bindings
+                    .iter()
+                    .filter(|symbol| {
+                        symbol.load_kind().gives_exports() && !symbol.is_pattern_named_selection()
+                    })
+                    .nth(re_export_count)
+                    .is_some()
+        }) {
             return true;
         }
 
@@ -1300,16 +1501,16 @@ impl ModuleGraph {
             {
                 return false;
             }
-            let exported_name = if re_export.imported_name == "*" {
-                if re_export.exported_name != "*" || name == "default" {
+            let exported_name = if re_export.imports_star() {
+                if !re_export.exports_star() || name == "default" {
                     return false;
                 }
                 name
             } else {
-                if re_export.imported_name != name {
+                if re_export.imported_name(self) != name {
                     return false;
                 }
-                &re_export.exported_name
+                re_export.exported_name(self)
             };
             self.effective_exports.contributes_through(
                 importer,
@@ -1325,11 +1526,16 @@ impl ModuleGraph {
     /// Uses precomputed bitset, O(1) lookup.
     #[must_use]
     pub fn has_namespace_import(&self, file_id: FileId) -> bool {
-        let idx = file_id.0 as usize;
-        if idx >= self.namespace_imported.len() {
-            return false;
-        }
-        self.namespace_imported.contains(idx)
+        // `FixedBitSet::contains` is false for an index past the end.
+        self.namespace_imported.contains(file_id.0 as usize)
+    }
+
+    /// The files without a graph node that `file_id` imports, re-exports,
+    /// requires or dynamically imports, as absolute paths. A path can be
+    /// outside the project or below `node_modules`.
+    #[must_use]
+    pub fn external_files_of(&self, file_id: FileId) -> &[PathBuf] {
+        self.external_files.get(&file_id).map_or(&[], Vec::as_slice)
     }
 
     /// Get the target `FileId`s of all outgoing edges for a module.
@@ -1339,28 +1545,45 @@ impl ModuleGraph {
         if idx >= self.modules.len() {
             return Vec::new();
         }
-        let range = &self.modules[idx].edge_range;
-        self.edges[range.clone()].iter().map(|e| e.target).collect()
+        let range = self.modules[idx].edge_range();
+        self.edges.headers[range].iter().map(|e| e.target).collect()
+    }
+
+    /// The target `FileId`s of the outgoing edges of a module that run target
+    /// code in a test. An edge whose every symbol is type-only does not count,
+    /// because the build erases it before the test runs.
+    #[must_use]
+    pub fn test_runtime_edges_for(&self, file_id: FileId) -> Vec<FileId> {
+        let idx = file_id.0 as usize;
+        if idx >= self.modules.len() {
+            return Vec::new();
+        }
+        let range = self.modules[idx].edge_range();
+        self.edges
+            .range(range)
+            .filter(|edge| edge.runs_target_code_in_tests())
+            .map(|edge| edge.target)
+            .collect()
     }
 
     /// Iterate the outgoing edges of `file_id` with full per-symbol data.
     ///
-    /// `fallow trace` needs the raw `ImportedSymbol` set on each edge in
+    /// `fallow trace` needs the full set of import bindings on each edge in
     /// both directions, which the flattened summary structs cannot express.
     /// Returns an empty iterator for out-of-range file ids.
     pub fn outgoing_symbol_edges(
         &self,
         file_id: FileId,
-    ) -> impl Iterator<Item = (FileId, &[ImportedSymbol])> + '_ {
+    ) -> impl Iterator<Item = (FileId, EdgeSymbols<'_>)> + '_ {
         let idx = file_id.0 as usize;
         let range = if idx < self.modules.len() {
-            self.modules[idx].edge_range.clone()
+            self.modules[idx].edge_range()
         } else {
             0..0
         };
-        self.edges[range]
-            .iter()
-            .map(|edge| (edge.target, edge.symbols.as_slice()))
+        self.edges
+            .range(range)
+            .map(|edge| (edge.target, edge.symbols))
     }
 
     /// The importer `FileId`s that directly import `target` (reverse-dep view).
@@ -1368,9 +1591,23 @@ impl ModuleGraph {
     /// Returns an empty slice when `target` is out of range.
     #[must_use]
     pub fn importers_of(&self, target: FileId) -> &[FileId] {
-        self.reverse_deps
-            .get(target.0 as usize)
-            .map_or(&[], Vec::as_slice)
+        self.reverse_deps(target)
+    }
+
+    /// The files that import `target` through an edge that runs its code in
+    /// a test. A type-only import gives no test reach, as in
+    /// the test reachability of the graph.
+    pub fn test_reach_importers_of(&self, target: FileId) -> impl Iterator<Item = FileId> + '_ {
+        self.importers_of(target)
+            .iter()
+            .copied()
+            .filter(move |&source| {
+                self.modules.get(source.0 as usize).is_some_and(|node| {
+                    self.edges
+                        .range(node.edge_range())
+                        .any(|edge| edge.target == target && edge.runs_target_code_in_tests())
+                })
+            })
     }
 
     /// Summarize files that directly import `target`.
@@ -1379,24 +1616,20 @@ impl ModuleGraph {
     /// list when the target is out of range or has no importers.
     #[must_use]
     pub fn direct_importer_summaries(&self, target: FileId) -> Vec<DirectImporterSummary> {
-        let Some(importers) = self.reverse_deps.get(target.0 as usize) else {
-            return Vec::new();
-        };
-
         let mut summaries = Vec::new();
-        for &source in importers {
+        for &source in self.reverse_deps(target) {
             let idx = source.0 as usize;
             let Some(source_node) = self.modules.get(idx) else {
                 continue;
             };
             let mut symbols = Vec::new();
-            for edge in &self.edges[source_node.edge_range.clone()] {
+            for edge in self.edges.range(source_node.edge_range()) {
                 if edge.target != target {
                     continue;
                 }
                 symbols.extend(edge.symbols.iter().map(|symbol| ImportedSymbolSummary {
-                    imported: imported_name_label(&symbol.imported_name),
-                    local: symbol.local_name.clone(),
+                    imported: symbol.imported_name.label().to_owned(),
+                    local: symbol.local_name.to_owned(),
                     type_only: symbol.is_type_only,
                 }));
             }
@@ -1413,41 +1646,12 @@ impl ModuleGraph {
         summaries
     }
 
-    /// Find the byte offset of the import statement from `source` to `target`.
-    ///
-    /// Mixed imports to the same target are stored as one edge. Prefer the
-    /// first eager value import, then the first value-carrying import, so
-    /// runtime-cycle diagnostics and line suppressions anchor on the import
-    /// that actually participates in the cycle. With lazy edges skipped, a
-    /// lazy `import()` on a mixed edge is not part of the cycle.
-    /// Returns `None` if no edge exists or the edge has no symbols.
-    #[must_use]
-    pub fn find_import_span_start(&self, source: FileId, target: FileId) -> Option<u32> {
-        let idx = source.0 as usize;
-        if idx >= self.modules.len() {
-            return None;
-        }
-        let range = &self.modules[idx].edge_range;
-        for edge in &self.edges[range.clone()] {
-            if edge.target == target {
-                return edge
-                    .symbols
-                    .iter()
-                    .find(|s| s.is_eager_value())
-                    .or_else(|| edge.symbols.iter().find(|s| !s.is_type_only))
-                    .or_else(|| edge.symbols.first())
-                    .map(|s| s.import_span.start);
-            }
-        }
-        None
-    }
-
     /// Iterate the outgoing edges of `file_id` that run their target, with
     /// the data the boundary detector and the security scans need in a single
     /// pass.
     ///
     /// Only symbols that load the target count (see
-    /// [`ImportedSymbol::loads_target`]). A `require.resolve('./x')` path
+    /// [`ImportedSymbolRef::loads_target`]). A `require.resolve('./x')` path
     /// reference and an asset loader request (`raw-loader!./x.js`) keep the
     /// target in use but do not run it, so they cannot cross an architecture
     /// boundary or carry code into a bundle. An edge without such a symbol is
@@ -1460,23 +1664,56 @@ impl ModuleGraph {
     /// line; otherwise a `// fallow-ignore-next-line` above the type-only line
     /// would silently suppress the real violation.
     ///
+    /// For a re-export edge, the re-export record gives the anchor symbol,
+    /// because the `import_span` of the edge is empty. An anchor inside a
+    /// multi-line statement gives the start of the statement.
+    ///
     /// Returns an empty iterator for out-of-range file ids.
     pub fn outgoing_edge_summaries(
         &self,
         file_id: FileId,
     ) -> impl Iterator<Item = OutgoingEdgeSummary<'_>> + '_ {
         self.outgoing_symbol_edges(file_id)
-            .filter_map(|(target, symbols)| {
+            .filter_map(move |(target, symbols)| {
                 let mut loading = symbols.iter().filter(|s| s.loads_target()).peekable();
                 let first = loading.peek().copied()?;
                 let value = loading.find(|s| !s.is_type_only);
                 Some(OutgoingEdgeSummary {
                     target,
                     all_type_only: value.is_none(),
-                    span_start: Some(value.unwrap_or(first).import_span.start),
+                    span_start: Some(self.edge_anchor_span_start(
+                        file_id,
+                        target,
+                        value.unwrap_or(first),
+                    )),
                     symbols,
                 })
             })
+    }
+
+    /// Byte offset of the statement that makes `anchor` on the edge from
+    /// `source` to `target`. A re-export symbol has an empty `import_span`,
+    /// so its re-export record gives the binding. A binding inside a
+    /// multi-line statement gives the start of the statement, so a
+    /// suppression comment above the statement covers the finding (issue
+    /// #5831). A re-export
+    /// through an inline loader has no re-export record and keeps offset 0.
+    fn edge_anchor_span_start(
+        &self,
+        source: FileId,
+        target: FileId,
+        anchor: ImportedSymbolRef<'_>,
+    ) -> u32 {
+        let Some(node) = self.modules.get(source.0 as usize) else {
+            return anchor.import_span.start;
+        };
+        let start = if anchor.import_span.is_empty() {
+            node.re_export_span_start(target, anchor.is_type_only)
+                .unwrap_or(anchor.import_span.start)
+        } else {
+            anchor.import_span.start
+        };
+        self.statement_start(source, start)
     }
 
     /// Iterate outgoing edges with the symbols of each edge.
@@ -1492,16 +1729,8 @@ impl ModuleGraph {
     pub fn outgoing_edge_symbols(
         &self,
         file_id: FileId,
-    ) -> impl Iterator<Item = (FileId, &[ImportedSymbol])> + '_ {
-        let idx = file_id.0 as usize;
-        let range = if idx < self.modules.len() {
-            self.modules[idx].edge_range.clone()
-        } else {
-            0..0
-        };
-        self.edges[range]
-            .iter()
-            .map(|edge| (edge.target, edge.symbols.as_slice()))
+    ) -> impl Iterator<Item = (FileId, EdgeSymbols<'_>)> + '_ {
+        self.outgoing_symbol_edges(file_id)
     }
 
     /// Like [`Self::outgoing_edge_summaries`] (only edges that run their
@@ -1521,6 +1750,10 @@ impl ModuleGraph {
     /// leak into a client bundle. Default, namespace, and side-effect imports,
     /// and names that do not resolve to a type, stay live.
     ///
+    /// For a re-export edge, the re-export record gives the anchor symbol,
+    /// because the `import_span` of the edge is empty. An anchor inside a
+    /// multi-line statement gives the start of the statement.
+    ///
     /// Returns an empty iterator for out-of-range file ids.
     pub fn outgoing_edge_summaries_with_exclusions<'a>(
         &'a self,
@@ -1529,22 +1762,19 @@ impl ModuleGraph {
     ) -> impl Iterator<Item = (FileId, bool, Option<u32>, bool)> + 'a {
         let idx = file_id.0 as usize;
         let range = if idx < self.modules.len() {
-            self.modules[idx].edge_range.clone()
+            self.modules[idx].edge_range()
         } else {
             0..0
         };
-        self.edges[range].iter().filter_map(move |edge| {
+        self.edges.range(range).filter_map(move |edge| {
             let loading = || edge.symbols.iter().filter(|s| s.loads_target());
             let first = loading().next()?;
-            let erased = |s: &&ImportedSymbol| {
-                s.is_type_only || self.names_only_type_exports(edge.target, &s.imported_name)
+            let erased = |s: &ImportedSymbolRef<'_>| {
+                s.is_type_only || self.names_only_type_exports(edge.target, s.imported_name)
             };
             let all_type_only = loading().all(|s| erased(&s));
-            let span = loading()
-                .find(|s| !erased(s))
-                .unwrap_or(first)
-                .import_span
-                .start;
+            let anchor = loading().find(|s| !erased(s)).unwrap_or(first);
+            let span = self.edge_anchor_span_start(file_id, edge.target, anchor);
             // `all_client_only`: there is at least one non-type-only symbol and
             // every such symbol's import span is in the excluded set. A
             // non-excluded value symbol keeps the edge live.
@@ -1554,6 +1784,37 @@ impl ModuleGraph {
             Some((edge.target, all_type_only, Some(span), all_client_only))
         })
     }
+
+    /// The names that `file_id` imports as values from `target`, for the
+    /// symbols that load the target and whose import span start is not in
+    /// `excluded_span_starts`. A re-export gives `None`, because its edge
+    /// symbol does not name the exports that it forwards.
+    pub fn value_import_names_with_exclusions<'a>(
+        &'a self,
+        file_id: FileId,
+        target: FileId,
+        excluded_span_starts: &'a FxHashSet<u32>,
+    ) -> impl Iterator<Item = Option<ImportedNameRef<'a>>> + 'a {
+        let range = self
+            .modules
+            .get(file_id.0 as usize)
+            .map_or(0..0, ModuleNode::edge_range);
+        self.edges
+            .range(range)
+            .filter(move |edge| edge.target == target)
+            .flat_map(|edge| edge.symbols.iter())
+            .filter(move |symbol| {
+                symbol.loads_target()
+                    && !symbol.is_type_only
+                    && !self.names_only_type_exports(target, symbol.imported_name)
+                    && !excluded_span_starts.contains(&symbol.import_span.start)
+            })
+            .map(|symbol| {
+                let re_export = symbol.import_span.is_empty()
+                    && matches!(symbol.imported_name, ImportedNameRef::SideEffect);
+                (!re_export).then_some(symbol.imported_name)
+            })
+    }
 }
 
 impl ModuleGraph {
@@ -1561,8 +1822,8 @@ impl ModuleGraph {
     /// to a type declaration and to no value declaration. Default, namespace,
     /// and side-effect imports return `false`, and so does a name that the
     /// graph cannot resolve in the type namespace.
-    fn names_only_type_exports(&self, target: FileId, name: &ImportedName) -> bool {
-        let ImportedName::Named(name) = name else {
+    fn names_only_type_exports(&self, target: FileId, name: ImportedNameRef<'_>) -> bool {
+        let ImportedNameRef::Named(name) = name else {
             return false;
         };
         matches!(
@@ -1573,1235 +1834,32 @@ impl ModuleGraph {
             EffectiveExportResolution::Unique(_)
         )
     }
-}
 
-fn imported_name_label(name: &ImportedName) -> String {
-    match name {
-        ImportedName::Named(name) => name.clone(),
-        ImportedName::Default => "default".to_string(),
-        ImportedName::Namespace => "*".to_string(),
-        ImportedName::SideEffect => "side-effect".to_string(),
+    /// Whether an edge holds a macro import. A macro import runs its target
+    /// only in the bundler, so without one the runtime pass over the overall
+    /// entry points equals the overall pass.
+    fn has_build_time_edge(&self) -> bool {
+        self.edges
+            .edge_symbols
+            .iter()
+            .any(|symbol| symbol.load_kind() == ImportLoadKind::BuildTime)
+    }
+
+    /// BFS from `entry_points` over the edges that run their target in the
+    /// shipped program.
+    fn collect_runtime_reachable(
+        &self,
+        entry_points: &FxHashSet<FileId>,
+        total_capacity: usize,
+    ) -> FixedBitSet {
+        self.collect_reachable_along(
+            entry_points,
+            total_capacity,
+            EdgeRef::runs_target_code_at_runtime,
+        )
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::resolve::{ResolveResult, ResolvedImport, ResolvedModule};
-    use fallow_types::discover::{DiscoveredFile, EntryPoint, EntryPointSource, FileId};
-    use fallow_types::extract::{ExportName, ImportInfo, ImportedName, VisibilityTag};
-    use std::path::PathBuf;
-
-    fn build_simple_graph() -> ModuleGraph {
-        let files = vec![
-            DiscoveredFile {
-                id: FileId(0),
-                path: PathBuf::from("/project/src/entry.ts"),
-                size_bytes: 100,
-            },
-            DiscoveredFile {
-                id: FileId(1),
-                path: PathBuf::from("/project/src/utils.ts"),
-                size_bytes: 50,
-            },
-        ];
-
-        let entry_points = vec![EntryPoint {
-            path: PathBuf::from("/project/src/entry.ts"),
-            source: EntryPointSource::PackageJsonMain,
-        }];
-
-        let resolved_modules = vec![
-            ResolvedModule {
-                file_id: FileId(0),
-                path: PathBuf::from("/project/src/entry.ts"),
-                resolved_imports: vec![ResolvedImport {
-                    info: ImportInfo {
-                        source: "./utils".to_string(),
-                        imported_name: ImportedName::Named("foo".to_string()),
-                        local_name: "foo".to_string(),
-                        is_type_only: false,
-                        is_type_only_star: false,
-                        from_style: false,
-                        span: oxc_span::Span::new(0, 10),
-                        source_span: oxc_span::Span::default(),
-                    },
-                    target: ResolveResult::InternalModule(FileId(1)),
-                }],
-                ..Default::default()
-            },
-            ResolvedModule {
-                file_id: FileId(1),
-                path: PathBuf::from("/project/src/utils.ts"),
-                exports: vec![
-                    fallow_types::extract::ExportInfo {
-                        name: ExportName::Named("foo".to_string()),
-                        local_name: Some("foo".to_string()),
-                        is_type_only: false,
-                        visibility: VisibilityTag::None,
-                        expected_unused_reason: None,
-                        span: oxc_span::Span::new(0, 20),
-                        members: vec![],
-                        is_side_effect_used: false,
-                        super_class: None,
-                        deprecated: false,
-                        deprecated_reason: None,
-                    },
-                    fallow_types::extract::ExportInfo {
-                        name: ExportName::Named("bar".to_string()),
-                        local_name: Some("bar".to_string()),
-                        is_type_only: false,
-                        visibility: VisibilityTag::None,
-                        expected_unused_reason: None,
-                        span: oxc_span::Span::new(25, 45),
-                        members: vec![],
-                        is_side_effect_used: false,
-                        super_class: None,
-                        deprecated: false,
-                        deprecated_reason: None,
-                    },
-                ]
-                .into(),
-                ..Default::default()
-            },
-        ];
-
-        ModuleGraph::build(&resolved_modules, &entry_points, &files)
-    }
-
-    fn declaration_seeding_graph(unseeded: &FxHashSet<FileId>) -> ModuleGraph {
-        let paths = [
-            "/project/types/ambient.d.ts",
-            "/project/types/orphan.d.ts",
-            "/project/types/helper.ts",
-        ];
-        let files: Vec<DiscoveredFile> = paths
-            .iter()
-            .zip(0u32..)
-            .map(|(path, id)| DiscoveredFile {
-                id: FileId(id),
-                path: PathBuf::from(path),
-                size_bytes: 10,
-            })
-            .collect();
-        let resolved_modules = vec![
-            ResolvedModule {
-                file_id: FileId(0),
-                path: files[0].path.clone(),
-                ..Default::default()
-            },
-            ResolvedModule {
-                file_id: FileId(1),
-                path: files[1].path.clone(),
-                resolved_imports: vec![ResolvedImport {
-                    info: ImportInfo {
-                        source: "./helper".to_string(),
-                        imported_name: ImportedName::Named("Helper".to_string()),
-                        local_name: "Helper".to_string(),
-                        is_type_only: true,
-                        is_type_only_star: false,
-                        from_style: false,
-                        span: oxc_span::Span::new(0, 10),
-                        source_span: oxc_span::Span::default(),
-                    },
-                    target: ResolveResult::InternalModule(FileId(2)),
-                }],
-                ..Default::default()
-            },
-            ResolvedModule {
-                file_id: FileId(2),
-                path: files[2].path.clone(),
-                ..Default::default()
-            },
-        ];
-        ModuleGraph::build_with_declaration_seeding(
-            &resolved_modules,
-            &[],
-            &ReachabilityRoots {
-                all: &[],
-                runtime: &[],
-                test: &[],
-            },
-            &files,
-            unseeded,
-        )
-    }
-
-    #[test]
-    fn every_declaration_file_is_seeded_by_default() {
-        let graph = declaration_seeding_graph(&FxHashSet::default());
-        assert!(graph.modules[0].is_entry_point());
-        assert!(graph.modules[1].is_entry_point());
-        assert!(graph.modules[2].is_reachable());
-    }
-
-    #[test]
-    fn unseeded_declaration_file_no_longer_keeps_its_imports_reachable() {
-        let unseeded: FxHashSet<FileId> = std::iter::once(FileId(1)).collect();
-        let graph = declaration_seeding_graph(&unseeded);
-        assert!(graph.modules[0].is_entry_point());
-        assert!(!graph.modules[1].is_entry_point());
-        assert!(!graph.modules[1].is_reachable());
-        assert!(!graph.modules[2].is_reachable());
-    }
-
-    #[test]
-    fn graph_module_count() {
-        let graph = build_simple_graph();
-        assert_eq!(graph.module_count(), 2);
-    }
-
-    #[test]
-    fn graph_edge_count() {
-        let graph = build_simple_graph();
-        assert_eq!(graph.edge_count(), 1);
-    }
-
-    #[test]
-    fn graph_entry_point_is_reachable() {
-        let graph = build_simple_graph();
-        assert!(graph.modules[0].is_entry_point());
-        assert!(graph.modules[0].is_reachable());
-    }
-
-    #[test]
-    fn graph_imported_module_is_reachable() {
-        let graph = build_simple_graph();
-        assert!(!graph.modules[1].is_entry_point());
-        assert!(graph.modules[1].is_reachable());
-    }
-
-    #[test]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "this test fixture exercises four reachability roles end-to-end; splitting it \
-                  would obscure the cross-role assertions"
-    )]
-    fn graph_distinguishes_runtime_test_and_support_reachability() {
-        let files = vec![
-            DiscoveredFile {
-                id: FileId(0),
-                path: PathBuf::from("/project/src/main.ts"),
-                size_bytes: 100,
-            },
-            DiscoveredFile {
-                id: FileId(1),
-                path: PathBuf::from("/project/src/runtime-only.ts"),
-                size_bytes: 50,
-            },
-            DiscoveredFile {
-                id: FileId(2),
-                path: PathBuf::from("/project/tests/app.test.ts"),
-                size_bytes: 50,
-            },
-            DiscoveredFile {
-                id: FileId(3),
-                path: PathBuf::from("/project/tests/setup.ts"),
-                size_bytes: 50,
-            },
-            DiscoveredFile {
-                id: FileId(4),
-                path: PathBuf::from("/project/src/covered.ts"),
-                size_bytes: 50,
-            },
-        ];
-
-        let all_entry_points = vec![
-            EntryPoint {
-                path: PathBuf::from("/project/src/main.ts"),
-                source: EntryPointSource::PackageJsonMain,
-            },
-            EntryPoint {
-                path: PathBuf::from("/project/tests/app.test.ts"),
-                source: EntryPointSource::TestFile,
-            },
-            EntryPoint {
-                path: PathBuf::from("/project/tests/setup.ts"),
-                source: EntryPointSource::Plugin {
-                    name: "vitest".to_string(),
-                },
-            },
-        ];
-        let runtime_entry_points = vec![EntryPoint {
-            path: PathBuf::from("/project/src/main.ts"),
-            source: EntryPointSource::PackageJsonMain,
-        }];
-        let test_entry_points = vec![EntryPoint {
-            path: PathBuf::from("/project/tests/app.test.ts"),
-            source: EntryPointSource::TestFile,
-        }];
-
-        let resolved_modules = vec![
-            ResolvedModule {
-                file_id: FileId(0),
-                path: PathBuf::from("/project/src/main.ts"),
-                resolved_imports: vec![ResolvedImport {
-                    info: ImportInfo {
-                        source: "./runtime-only".to_string(),
-                        imported_name: ImportedName::Named("runtimeOnly".to_string()),
-                        local_name: "runtimeOnly".to_string(),
-                        is_type_only: false,
-                        is_type_only_star: false,
-                        from_style: false,
-                        span: oxc_span::Span::new(0, 10),
-                        source_span: oxc_span::Span::default(),
-                    },
-                    target: ResolveResult::InternalModule(FileId(1)),
-                }],
-                ..Default::default()
-            },
-            ResolvedModule {
-                file_id: FileId(1),
-                path: PathBuf::from("/project/src/runtime-only.ts"),
-                exports: vec![fallow_types::extract::ExportInfo {
-                    name: ExportName::Named("runtimeOnly".to_string()),
-                    local_name: Some("runtimeOnly".to_string()),
-                    is_type_only: false,
-                    visibility: VisibilityTag::None,
-                    expected_unused_reason: None,
-                    span: oxc_span::Span::new(0, 20),
-                    members: vec![],
-                    is_side_effect_used: false,
-                    super_class: None,
-                    deprecated: false,
-                    deprecated_reason: None,
-                }]
-                .into(),
-                ..Default::default()
-            },
-            ResolvedModule {
-                file_id: FileId(2),
-                path: PathBuf::from("/project/tests/app.test.ts"),
-                resolved_imports: vec![ResolvedImport {
-                    info: ImportInfo {
-                        source: "../src/covered".to_string(),
-                        imported_name: ImportedName::Named("covered".to_string()),
-                        local_name: "covered".to_string(),
-                        is_type_only: false,
-                        is_type_only_star: false,
-                        from_style: false,
-                        span: oxc_span::Span::new(0, 10),
-                        source_span: oxc_span::Span::default(),
-                    },
-                    target: ResolveResult::InternalModule(FileId(4)),
-                }],
-                ..Default::default()
-            },
-            ResolvedModule {
-                file_id: FileId(3),
-                path: PathBuf::from("/project/tests/setup.ts"),
-                resolved_imports: vec![ResolvedImport {
-                    info: ImportInfo {
-                        source: "../src/runtime-only".to_string(),
-                        imported_name: ImportedName::Named("runtimeOnly".to_string()),
-                        local_name: "runtimeOnly".to_string(),
-                        is_type_only: false,
-                        is_type_only_star: false,
-                        from_style: false,
-                        span: oxc_span::Span::new(0, 10),
-                        source_span: oxc_span::Span::default(),
-                    },
-                    target: ResolveResult::InternalModule(FileId(1)),
-                }],
-                ..Default::default()
-            },
-            ResolvedModule {
-                file_id: FileId(4),
-                path: PathBuf::from("/project/src/covered.ts"),
-                exports: vec![fallow_types::extract::ExportInfo {
-                    name: ExportName::Named("covered".to_string()),
-                    local_name: Some("covered".to_string()),
-                    is_type_only: false,
-                    visibility: VisibilityTag::None,
-                    expected_unused_reason: None,
-                    span: oxc_span::Span::new(0, 20),
-                    members: vec![],
-                    is_side_effect_used: false,
-                    super_class: None,
-                    deprecated: false,
-                    deprecated_reason: None,
-                }]
-                .into(),
-                ..Default::default()
-            },
-        ];
-
-        let graph = ModuleGraph::build_with_reachability_roots(
-            &resolved_modules,
-            &all_entry_points,
-            &runtime_entry_points,
-            &test_entry_points,
-            &files,
-        );
-
-        assert!(graph.modules[1].is_reachable());
-        assert!(graph.modules[1].is_runtime_reachable());
-        assert!(
-            !graph.modules[1].is_test_reachable(),
-            "support roots should not make runtime-only modules test reachable"
-        );
-
-        assert!(graph.modules[4].is_reachable());
-        assert!(graph.modules[4].is_test_reachable());
-        assert!(
-            !graph.modules[4].is_runtime_reachable(),
-            "test-only reachability should stay separate from runtime roots"
-        );
-    }
-
-    #[test]
-    fn graph_export_has_reference() {
-        let graph = build_simple_graph();
-        let utils = &graph.modules[1];
-        let foo_export = utils
-            .exports
-            .iter()
-            .find(|e| e.name.to_string() == "foo")
-            .unwrap();
-        assert!(
-            !foo_export.references.is_empty(),
-            "foo should have references"
-        );
-    }
-
-    #[test]
-    fn graph_unused_export_no_reference() {
-        let graph = build_simple_graph();
-        let utils = &graph.modules[1];
-        let bar_export = utils
-            .exports
-            .iter()
-            .find(|e| e.name.to_string() == "bar")
-            .unwrap();
-        assert!(
-            bar_export.references.is_empty(),
-            "bar should have no references"
-        );
-    }
-
-    #[test]
-    fn graph_no_namespace_import() {
-        let graph = build_simple_graph();
-        assert!(!graph.has_namespace_import(FileId(0)));
-        assert!(!graph.has_namespace_import(FileId(1)));
-    }
-
-    #[test]
-    fn graph_has_namespace_import() {
-        let files = vec![
-            DiscoveredFile {
-                id: FileId(0),
-                path: PathBuf::from("/project/entry.ts"),
-                size_bytes: 100,
-            },
-            DiscoveredFile {
-                id: FileId(1),
-                path: PathBuf::from("/project/utils.ts"),
-                size_bytes: 50,
-            },
-        ];
-
-        let entry_points = vec![EntryPoint {
-            path: PathBuf::from("/project/entry.ts"),
-            source: EntryPointSource::PackageJsonMain,
-        }];
-
-        let resolved_modules = vec![
-            ResolvedModule {
-                file_id: FileId(0),
-                path: PathBuf::from("/project/entry.ts"),
-                resolved_imports: vec![ResolvedImport {
-                    info: ImportInfo {
-                        source: "./utils".to_string(),
-                        imported_name: ImportedName::Namespace,
-                        local_name: "utils".to_string(),
-                        is_type_only: false,
-                        is_type_only_star: false,
-                        from_style: false,
-                        span: oxc_span::Span::new(0, 10),
-                        source_span: oxc_span::Span::default(),
-                    },
-                    target: ResolveResult::InternalModule(FileId(1)),
-                }],
-                ..Default::default()
-            },
-            ResolvedModule {
-                file_id: FileId(1),
-                path: PathBuf::from("/project/utils.ts"),
-                exports: vec![fallow_types::extract::ExportInfo {
-                    name: ExportName::Named("foo".to_string()),
-                    local_name: Some("foo".to_string()),
-                    is_type_only: false,
-                    visibility: VisibilityTag::None,
-                    expected_unused_reason: None,
-                    span: oxc_span::Span::new(0, 20),
-                    members: vec![],
-                    is_side_effect_used: false,
-                    super_class: None,
-                    deprecated: false,
-                    deprecated_reason: None,
-                }]
-                .into(),
-                ..Default::default()
-            },
-        ];
-
-        let graph = ModuleGraph::build(&resolved_modules, &entry_points, &files);
-        assert!(
-            graph.has_namespace_import(FileId(1)),
-            "utils should have namespace import"
-        );
-    }
-
-    #[test]
-    fn graph_has_namespace_import_out_of_bounds() {
-        let graph = build_simple_graph();
-        assert!(!graph.has_namespace_import(FileId(999)));
-    }
-
-    /// The persisted graph cache skips `namespace_imported` and rebuilds it from
-    /// the edge set on load. This asserts the reconstruction reproduces the
-    /// fresh-built bitset BIT-FOR-BIT on a graph that exercises `import * as ns`,
-    /// matching what `build.rs` records at build time.
-    #[test]
-    fn reconstruct_namespace_imported_matches_fresh_build() {
-        let files = vec![
-            DiscoveredFile {
-                id: FileId(0),
-                path: PathBuf::from("/project/entry.ts"),
-                size_bytes: 100,
-            },
-            DiscoveredFile {
-                id: FileId(1),
-                path: PathBuf::from("/project/utils.ts"),
-                size_bytes: 50,
-            },
-            DiscoveredFile {
-                id: FileId(2),
-                path: PathBuf::from("/project/named-only.ts"),
-                size_bytes: 50,
-            },
-        ];
-        let entry_points = vec![EntryPoint {
-            path: PathBuf::from("/project/entry.ts"),
-            source: EntryPointSource::PackageJsonMain,
-        }];
-        let resolved_modules = vec![
-            ResolvedModule {
-                file_id: FileId(0),
-                path: PathBuf::from("/project/entry.ts"),
-                resolved_imports: vec![
-                    ResolvedImport {
-                        info: ImportInfo {
-                            source: "./utils".to_string(),
-                            imported_name: ImportedName::Namespace,
-                            local_name: "utils".to_string(),
-                            is_type_only: false,
-                            is_type_only_star: false,
-                            from_style: false,
-                            span: oxc_span::Span::new(0, 10),
-                            source_span: oxc_span::Span::default(),
-                        },
-                        target: ResolveResult::InternalModule(FileId(1)),
-                    },
-                    ResolvedImport {
-                        info: ImportInfo {
-                            source: "./named-only".to_string(),
-                            imported_name: ImportedName::Named("foo".to_string()),
-                            local_name: "foo".to_string(),
-                            is_type_only: false,
-                            is_type_only_star: false,
-                            from_style: false,
-                            span: oxc_span::Span::new(11, 20),
-                            source_span: oxc_span::Span::default(),
-                        },
-                        target: ResolveResult::InternalModule(FileId(2)),
-                    },
-                ],
-                ..Default::default()
-            },
-            ResolvedModule {
-                file_id: FileId(1),
-                path: PathBuf::from("/project/utils.ts"),
-                ..Default::default()
-            },
-            ResolvedModule {
-                file_id: FileId(2),
-                path: PathBuf::from("/project/named-only.ts"),
-                exports: vec![fallow_types::extract::ExportInfo {
-                    name: ExportName::Named("foo".to_string()),
-                    local_name: Some("foo".to_string()),
-                    is_type_only: false,
-                    visibility: VisibilityTag::None,
-                    expected_unused_reason: None,
-                    span: oxc_span::Span::new(0, 20),
-                    members: vec![],
-                    is_side_effect_used: false,
-                    super_class: None,
-                    deprecated: false,
-                    deprecated_reason: None,
-                }]
-                .into(),
-                ..Default::default()
-            },
-        ];
-
-        let mut graph = ModuleGraph::build(&resolved_modules, &entry_points, &files);
-        let fresh = graph.namespace_imported.clone();
-
-        // Sanity: the namespace target is set, the named-only target is not.
-        assert!(graph.has_namespace_import(FileId(1)));
-        assert!(!graph.has_namespace_import(FileId(2)));
-
-        // Simulate the cache load: the bitset arrives empty (serde-skipped), then
-        // the loader reconstructs it from the persisted edges.
-        graph.namespace_imported = FixedBitSet::default();
-        graph.reconstruct_namespace_imported();
-
-        assert_eq!(
-            graph.namespace_imported, fresh,
-            "reconstructed namespace_imported must equal the fresh-built bitset"
-        );
-        assert!(graph.has_namespace_import(FileId(1)));
-        assert!(!graph.has_namespace_import(FileId(2)));
-    }
-
-    #[test]
-    fn graph_unreachable_module() {
-        let files = vec![
-            DiscoveredFile {
-                id: FileId(0),
-                path: PathBuf::from("/project/entry.ts"),
-                size_bytes: 100,
-            },
-            DiscoveredFile {
-                id: FileId(1),
-                path: PathBuf::from("/project/utils.ts"),
-                size_bytes: 50,
-            },
-            DiscoveredFile {
-                id: FileId(2),
-                path: PathBuf::from("/project/orphan.ts"),
-                size_bytes: 30,
-            },
-        ];
-
-        let entry_points = vec![EntryPoint {
-            path: PathBuf::from("/project/entry.ts"),
-            source: EntryPointSource::PackageJsonMain,
-        }];
-
-        let resolved_modules = vec![
-            ResolvedModule {
-                file_id: FileId(0),
-                path: PathBuf::from("/project/entry.ts"),
-                resolved_imports: vec![ResolvedImport {
-                    info: ImportInfo {
-                        source: "./utils".to_string(),
-                        imported_name: ImportedName::Named("foo".to_string()),
-                        local_name: "foo".to_string(),
-                        is_type_only: false,
-                        is_type_only_star: false,
-                        from_style: false,
-                        span: oxc_span::Span::new(0, 10),
-                        source_span: oxc_span::Span::default(),
-                    },
-                    target: ResolveResult::InternalModule(FileId(1)),
-                }],
-                ..Default::default()
-            },
-            ResolvedModule {
-                file_id: FileId(1),
-                path: PathBuf::from("/project/utils.ts"),
-                exports: vec![fallow_types::extract::ExportInfo {
-                    name: ExportName::Named("foo".to_string()),
-                    local_name: Some("foo".to_string()),
-                    is_type_only: false,
-                    visibility: VisibilityTag::None,
-                    expected_unused_reason: None,
-                    span: oxc_span::Span::new(0, 20),
-                    members: vec![],
-                    is_side_effect_used: false,
-                    super_class: None,
-                    deprecated: false,
-                    deprecated_reason: None,
-                }]
-                .into(),
-                ..Default::default()
-            },
-            ResolvedModule {
-                file_id: FileId(2),
-                path: PathBuf::from("/project/orphan.ts"),
-                exports: vec![fallow_types::extract::ExportInfo {
-                    name: ExportName::Named("orphan".to_string()),
-                    local_name: Some("orphan".to_string()),
-                    is_type_only: false,
-                    visibility: VisibilityTag::None,
-                    expected_unused_reason: None,
-                    span: oxc_span::Span::new(0, 20),
-                    members: vec![],
-                    is_side_effect_used: false,
-                    super_class: None,
-                    deprecated: false,
-                    deprecated_reason: None,
-                }]
-                .into(),
-                ..Default::default()
-            },
-        ];
-
-        let graph = ModuleGraph::build(&resolved_modules, &entry_points, &files);
-
-        assert!(graph.modules[0].is_reachable(), "entry should be reachable");
-        assert!(graph.modules[1].is_reachable(), "utils should be reachable");
-        assert!(
-            !graph.modules[2].is_reachable(),
-            "orphan should NOT be reachable"
-        );
-    }
-
-    #[test]
-    fn graph_package_usage_tracked() {
-        let files = vec![DiscoveredFile {
-            id: FileId(0),
-            path: PathBuf::from("/project/entry.ts"),
-            size_bytes: 100,
-        }];
-
-        let entry_points = vec![EntryPoint {
-            path: PathBuf::from("/project/entry.ts"),
-            source: EntryPointSource::PackageJsonMain,
-        }];
-
-        let resolved_modules = vec![ResolvedModule {
-            file_id: FileId(0),
-            path: PathBuf::from("/project/entry.ts"),
-            exports: vec![].into(),
-            re_exports: vec![],
-            resolved_imports: vec![
-                ResolvedImport {
-                    info: ImportInfo {
-                        source: "react".to_string(),
-                        imported_name: ImportedName::Default,
-                        local_name: "React".to_string(),
-                        is_type_only: false,
-                        is_type_only_star: false,
-                        from_style: false,
-                        span: oxc_span::Span::new(0, 10),
-                        source_span: oxc_span::Span::default(),
-                    },
-                    target: ResolveResult::NpmPackage("react".to_string()),
-                },
-                ResolvedImport {
-                    info: ImportInfo {
-                        source: "lodash".to_string(),
-                        imported_name: ImportedName::Named("merge".to_string()),
-                        local_name: "merge".to_string(),
-                        is_type_only: false,
-                        is_type_only_star: false,
-                        from_style: false,
-                        span: oxc_span::Span::new(15, 30),
-                        source_span: oxc_span::Span::default(),
-                    },
-                    target: ResolveResult::NpmPackage("lodash".to_string()),
-                },
-            ],
-            ..Default::default()
-        }];
-
-        let graph = ModuleGraph::build(&resolved_modules, &entry_points, &files);
-        assert!(graph.package_usage.contains_key("react"));
-        assert!(graph.package_usage.contains_key("lodash"));
-        assert!(!graph.package_usage.contains_key("express"));
-    }
-
-    #[test]
-    fn graph_empty() {
-        let graph = ModuleGraph::build(&[], &[], &[]);
-        assert_eq!(graph.module_count(), 0);
-        assert_eq!(graph.edge_count(), 0);
-    }
-
-    /// The persisted graph cache postcard-encodes the whole `ModuleGraph` and
-    /// decodes it on a warm run. This proves the serde round-trip is lossless
-    /// for the structural surface analysis reads: module / edge / export /
-    /// reference counts and the `namespace_imported` bitset (reconstructed on
-    /// load) all survive.
-    #[test]
-    fn graph_postcard_round_trip_is_lossless() {
-        let graph = build_simple_graph();
-
-        let encoded = postcard::to_allocvec(&graph).expect("encode graph");
-        let mut decoded: ModuleGraph = postcard::from_bytes(&encoded).expect("decode graph");
-        // The store does this on load; do it here so the bitset is restored.
-        decoded.reconstruct_namespace_imported();
-
-        assert_eq!(decoded.module_count(), graph.module_count());
-        assert_eq!(decoded.edge_count(), graph.edge_count());
-        assert_eq!(decoded.namespace_imported, graph.namespace_imported);
-
-        // Export + reference + member surface survives byte-for-byte.
-        let utils = &decoded.modules[1];
-        let foo = utils
-            .exports
-            .iter()
-            .find(|e| e.name.to_string() == "foo")
-            .expect("foo export survives round-trip");
-        assert!(!foo.references.is_empty());
-        let bar = utils
-            .exports
-            .iter()
-            .find(|e| e.name.to_string() == "bar")
-            .expect("bar export survives round-trip");
-        assert!(bar.references.is_empty());
-
-        // Reachability flags and entry-point sets survive.
-        assert!(decoded.modules[0].is_entry_point());
-        assert!(decoded.modules[0].is_reachable());
-        assert!(decoded.modules[1].is_reachable());
-        assert_eq!(decoded.entry_points, graph.entry_points);
-    }
-
-    #[test]
-    fn graph_cjs_exports_tracked() {
-        let files = vec![DiscoveredFile {
-            id: FileId(0),
-            path: PathBuf::from("/project/entry.ts"),
-            size_bytes: 100,
-        }];
-
-        let entry_points = vec![EntryPoint {
-            path: PathBuf::from("/project/entry.ts"),
-            source: EntryPointSource::PackageJsonMain,
-        }];
-
-        let resolved_modules = vec![ResolvedModule {
-            file_id: FileId(0),
-            path: PathBuf::from("/project/entry.ts"),
-            has_cjs_exports: true,
-            has_angular_component_template_url: false,
-            ..Default::default()
-        }];
-
-        let graph = ModuleGraph::build(&resolved_modules, &entry_points, &files);
-        assert!(graph.modules[0].has_cjs_exports());
-    }
-
-    #[test]
-    fn graph_edges_for_returns_targets() {
-        let graph = build_simple_graph();
-        let targets = graph.edges_for(FileId(0));
-        assert_eq!(targets, vec![FileId(1)]);
-    }
-
-    #[test]
-    fn graph_edges_for_no_imports() {
-        let graph = build_simple_graph();
-        let targets = graph.edges_for(FileId(1));
-        assert!(targets.is_empty());
-    }
-
-    #[test]
-    fn graph_edges_for_out_of_bounds() {
-        let graph = build_simple_graph();
-        let targets = graph.edges_for(FileId(999));
-        assert!(targets.is_empty());
-    }
-
-    #[test]
-    fn graph_direct_importer_summaries_include_symbols() {
-        let graph = build_simple_graph();
-        let summaries = graph.direct_importer_summaries(FileId(1));
-
-        assert_eq!(
-            summaries,
-            vec![DirectImporterSummary {
-                source: FileId(0),
-                symbols: vec![ImportedSymbolSummary {
-                    imported: "foo".to_string(),
-                    local: "foo".to_string(),
-                    type_only: false,
-                }],
-            }]
-        );
-    }
-
-    #[test]
-    fn graph_find_import_span_start_found() {
-        let graph = build_simple_graph();
-        let span_start = graph.find_import_span_start(FileId(0), FileId(1));
-        assert!(span_start.is_some());
-        assert_eq!(span_start.unwrap(), 0);
-    }
-
-    #[test]
-    fn graph_find_import_span_start_prefers_value_import_on_mixed_edge() {
-        let files = vec![
-            DiscoveredFile {
-                id: FileId(0),
-                path: PathBuf::from("/project/entry.ts"),
-                size_bytes: 100,
-            },
-            DiscoveredFile {
-                id: FileId(1),
-                path: PathBuf::from("/project/utils.ts"),
-                size_bytes: 50,
-            },
-        ];
-        let entry_points = vec![EntryPoint {
-            path: PathBuf::from("/project/entry.ts"),
-            source: EntryPointSource::PackageJsonMain,
-        }];
-        let resolved_modules = vec![
-            ResolvedModule {
-                file_id: FileId(0),
-                path: PathBuf::from("/project/entry.ts"),
-                resolved_imports: vec![
-                    ResolvedImport {
-                        info: ImportInfo {
-                            source: "./utils".to_string(),
-                            imported_name: ImportedName::Named("Foo".to_string()),
-                            local_name: "Foo".to_string(),
-                            is_type_only: true,
-                            is_type_only_star: false,
-                            from_style: false,
-                            span: oxc_span::Span::new(10, 20),
-                            source_span: oxc_span::Span::default(),
-                        },
-                        target: ResolveResult::InternalModule(FileId(1)),
-                    },
-                    ResolvedImport {
-                        info: ImportInfo {
-                            source: "./utils".to_string(),
-                            imported_name: ImportedName::Named("foo".to_string()),
-                            local_name: "foo".to_string(),
-                            is_type_only: false,
-                            is_type_only_star: false,
-                            from_style: false,
-                            span: oxc_span::Span::new(50, 60),
-                            source_span: oxc_span::Span::default(),
-                        },
-                        target: ResolveResult::InternalModule(FileId(1)),
-                    },
-                ],
-                ..Default::default()
-            },
-            ResolvedModule {
-                file_id: FileId(1),
-                path: PathBuf::from("/project/utils.ts"),
-                ..Default::default()
-            },
-        ];
-
-        let graph = ModuleGraph::build(&resolved_modules, &entry_points, &files);
-        assert_eq!(graph.find_import_span_start(FileId(0), FileId(1)), Some(50));
-    }
-
-    #[test]
-    fn graph_find_import_span_start_wrong_target() {
-        let graph = build_simple_graph();
-        let span_start = graph.find_import_span_start(FileId(0), FileId(0));
-        assert!(span_start.is_none());
-    }
-
-    #[test]
-    fn graph_find_import_span_start_source_out_of_bounds() {
-        let graph = build_simple_graph();
-        let span_start = graph.find_import_span_start(FileId(999), FileId(1));
-        assert!(span_start.is_none());
-    }
-
-    #[test]
-    fn graph_find_import_span_start_no_edges() {
-        let graph = build_simple_graph();
-        let span_start = graph.find_import_span_start(FileId(1), FileId(0));
-        assert!(span_start.is_none());
-    }
-
-    #[test]
-    fn graph_reverse_deps_populated() {
-        let graph = build_simple_graph();
-        assert!(graph.reverse_deps[1].contains(&FileId(0)));
-        assert!(graph.reverse_deps[0].is_empty());
-    }
-
-    #[test]
-    fn graph_type_only_package_usage_tracked() {
-        let files = vec![DiscoveredFile {
-            id: FileId(0),
-            path: PathBuf::from("/project/entry.ts"),
-            size_bytes: 100,
-        }];
-        let entry_points = vec![EntryPoint {
-            path: PathBuf::from("/project/entry.ts"),
-            source: EntryPointSource::PackageJsonMain,
-        }];
-        let resolved_modules = vec![ResolvedModule {
-            file_id: FileId(0),
-            path: PathBuf::from("/project/entry.ts"),
-            resolved_imports: vec![
-                ResolvedImport {
-                    info: ImportInfo {
-                        source: "react".to_string(),
-                        imported_name: ImportedName::Named("FC".to_string()),
-                        local_name: "FC".to_string(),
-                        is_type_only: true,
-                        is_type_only_star: false,
-                        from_style: false,
-                        span: oxc_span::Span::new(0, 10),
-                        source_span: oxc_span::Span::default(),
-                    },
-                    target: ResolveResult::NpmPackage("react".to_string()),
-                },
-                ResolvedImport {
-                    info: ImportInfo {
-                        source: "react".to_string(),
-                        imported_name: ImportedName::Named("useState".to_string()),
-                        local_name: "useState".to_string(),
-                        is_type_only: false,
-                        is_type_only_star: false,
-                        from_style: false,
-                        span: oxc_span::Span::new(15, 30),
-                        source_span: oxc_span::Span::default(),
-                    },
-                    target: ResolveResult::NpmPackage("react".to_string()),
-                },
-            ],
-            ..Default::default()
-        }];
-
-        let graph = ModuleGraph::build(&resolved_modules, &entry_points, &files);
-        assert!(graph.package_usage.contains_key("react"));
-        assert!(graph.type_only_package_usage.contains_key("react"));
-    }
-
-    #[test]
-    fn graph_default_import_reference() {
-        let files = vec![
-            DiscoveredFile {
-                id: FileId(0),
-                path: PathBuf::from("/project/entry.ts"),
-                size_bytes: 100,
-            },
-            DiscoveredFile {
-                id: FileId(1),
-                path: PathBuf::from("/project/utils.ts"),
-                size_bytes: 50,
-            },
-        ];
-        let entry_points = vec![EntryPoint {
-            path: PathBuf::from("/project/entry.ts"),
-            source: EntryPointSource::PackageJsonMain,
-        }];
-        let resolved_modules = vec![
-            ResolvedModule {
-                file_id: FileId(0),
-                path: PathBuf::from("/project/entry.ts"),
-                resolved_imports: vec![ResolvedImport {
-                    info: ImportInfo {
-                        source: "./utils".to_string(),
-                        imported_name: ImportedName::Default,
-                        local_name: "Utils".to_string(),
-                        is_type_only: false,
-                        is_type_only_star: false,
-                        from_style: false,
-                        span: oxc_span::Span::new(0, 10),
-                        source_span: oxc_span::Span::default(),
-                    },
-                    target: ResolveResult::InternalModule(FileId(1)),
-                }],
-                ..Default::default()
-            },
-            ResolvedModule {
-                file_id: FileId(1),
-                path: PathBuf::from("/project/utils.ts"),
-                exports: vec![fallow_types::extract::ExportInfo {
-                    name: ExportName::Default,
-                    local_name: None,
-                    is_type_only: false,
-                    visibility: VisibilityTag::None,
-                    expected_unused_reason: None,
-                    span: oxc_span::Span::new(0, 20),
-                    members: vec![],
-                    is_side_effect_used: false,
-                    super_class: None,
-                    deprecated: false,
-                    deprecated_reason: None,
-                }]
-                .into(),
-                ..Default::default()
-            },
-        ];
-
-        let graph = ModuleGraph::build(&resolved_modules, &entry_points, &files);
-        let utils = &graph.modules[1];
-        let default_export = utils
-            .exports
-            .iter()
-            .find(|e| matches!(e.name, ExportName::Default))
-            .unwrap();
-        assert!(!default_export.references.is_empty());
-        assert_eq!(
-            default_export.references[0].kind,
-            ReferenceKind::DefaultImport
-        );
-    }
-
-    #[test]
-    fn graph_side_effect_import_no_export_reference() {
-        let files = vec![
-            DiscoveredFile {
-                id: FileId(0),
-                path: PathBuf::from("/project/entry.ts"),
-                size_bytes: 100,
-            },
-            DiscoveredFile {
-                id: FileId(1),
-                path: PathBuf::from("/project/styles.ts"),
-                size_bytes: 50,
-            },
-        ];
-        let entry_points = vec![EntryPoint {
-            path: PathBuf::from("/project/entry.ts"),
-            source: EntryPointSource::PackageJsonMain,
-        }];
-        let resolved_modules = vec![
-            ResolvedModule {
-                file_id: FileId(0),
-                path: PathBuf::from("/project/entry.ts"),
-                resolved_imports: vec![ResolvedImport {
-                    info: ImportInfo {
-                        source: "./styles".to_string(),
-                        imported_name: ImportedName::SideEffect,
-                        local_name: String::new(),
-                        is_type_only: false,
-                        is_type_only_star: false,
-                        from_style: false,
-                        span: oxc_span::Span::new(0, 10),
-                        source_span: oxc_span::Span::default(),
-                    },
-                    target: ResolveResult::InternalModule(FileId(1)),
-                }],
-                ..Default::default()
-            },
-            ResolvedModule {
-                file_id: FileId(1),
-                path: PathBuf::from("/project/styles.ts"),
-                exports: vec![fallow_types::extract::ExportInfo {
-                    name: ExportName::Named("primaryColor".to_string()),
-                    local_name: Some("primaryColor".to_string()),
-                    is_type_only: false,
-                    visibility: VisibilityTag::None,
-                    expected_unused_reason: None,
-                    span: oxc_span::Span::new(0, 20),
-                    members: vec![],
-                    is_side_effect_used: false,
-                    super_class: None,
-                    deprecated: false,
-                    deprecated_reason: None,
-                }]
-                .into(),
-                ..Default::default()
-            },
-        ];
-
-        let graph = ModuleGraph::build(&resolved_modules, &entry_points, &files);
-        assert_eq!(graph.edge_count(), 1);
-        let styles = &graph.modules[1];
-        assert!(styles.is_reachable());
-        let export = &styles.exports[0];
-        assert!(
-            export.references.is_empty(),
-            "side-effect import should not reference named exports"
-        );
-
-        let encoded = postcard::to_allocvec(&graph).expect("encode graph");
-        let decoded: ModuleGraph = postcard::from_bytes(&encoded).expect("decode graph");
-        assert_eq!(decoded.edge_count(), 1);
-        assert!(decoded.modules[1].is_reachable());
-        assert!(decoded.modules[1].exports[0].references.is_empty());
-    }
-
-    #[test]
-    fn graph_multiple_entry_points() {
-        let files = vec![
-            DiscoveredFile {
-                id: FileId(0),
-                path: PathBuf::from("/project/main.ts"),
-                size_bytes: 100,
-            },
-            DiscoveredFile {
-                id: FileId(1),
-                path: PathBuf::from("/project/worker.ts"),
-                size_bytes: 100,
-            },
-            DiscoveredFile {
-                id: FileId(2),
-                path: PathBuf::from("/project/shared.ts"),
-                size_bytes: 50,
-            },
-        ];
-        let entry_points = vec![
-            EntryPoint {
-                path: PathBuf::from("/project/main.ts"),
-                source: EntryPointSource::PackageJsonMain,
-            },
-            EntryPoint {
-                path: PathBuf::from("/project/worker.ts"),
-                source: EntryPointSource::PackageJsonMain,
-            },
-        ];
-        let resolved_modules = vec![
-            ResolvedModule {
-                file_id: FileId(0),
-                path: PathBuf::from("/project/main.ts"),
-                resolved_imports: vec![ResolvedImport {
-                    info: ImportInfo {
-                        source: "./shared".to_string(),
-                        imported_name: ImportedName::Named("helper".to_string()),
-                        local_name: "helper".to_string(),
-                        is_type_only: false,
-                        is_type_only_star: false,
-                        from_style: false,
-                        span: oxc_span::Span::new(0, 10),
-                        source_span: oxc_span::Span::default(),
-                    },
-                    target: ResolveResult::InternalModule(FileId(2)),
-                }],
-                ..Default::default()
-            },
-            ResolvedModule {
-                file_id: FileId(1),
-                path: PathBuf::from("/project/worker.ts"),
-                ..Default::default()
-            },
-            ResolvedModule {
-                file_id: FileId(2),
-                path: PathBuf::from("/project/shared.ts"),
-                exports: vec![fallow_types::extract::ExportInfo {
-                    name: ExportName::Named("helper".to_string()),
-                    local_name: Some("helper".to_string()),
-                    is_type_only: false,
-                    visibility: VisibilityTag::None,
-                    expected_unused_reason: None,
-                    span: oxc_span::Span::new(0, 20),
-                    members: vec![],
-                    is_side_effect_used: false,
-                    super_class: None,
-                    deprecated: false,
-                    deprecated_reason: None,
-                }]
-                .into(),
-                ..Default::default()
-            },
-        ];
-
-        let graph = ModuleGraph::build(&resolved_modules, &entry_points, &files);
-        assert!(graph.modules[0].is_entry_point());
-        assert!(graph.modules[1].is_entry_point());
-        assert!(!graph.modules[2].is_entry_point());
-        assert!(graph.modules[0].is_reachable());
-        assert!(graph.modules[1].is_reachable());
-        assert!(graph.modules[2].is_reachable());
-    }
-}
+#[path = "graph_tests.rs"]
+mod tests;

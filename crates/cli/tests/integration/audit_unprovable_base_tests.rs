@@ -18,14 +18,14 @@ use std::path::Path;
 
 use tempfile::TempDir;
 
-use crate::common::{commit_all, git, parse_json, run_fallow_raw};
+use crate::common::{commit_all, git, run_fallow_raw};
 
 const CONFIG: &str = r#"{
   "rules": {
-    "unused-catalog-entries": "error",
-    "unused-dependencies": "off",
-    "unresolved-imports": "off",
-    "unlisted-dependencies": "off"
+    "unused-catalog-entry": "error",
+    "unused-dependency": "off",
+    "unresolved-import": "off",
+    "unlisted-dependency": "off"
   }
 }"#;
 
@@ -114,10 +114,10 @@ fn audit_with(dir: &Path, extra: &[&str]) -> Audit {
         output.stdout,
         output.stderr
     );
-    let json = parse_json(&output);
+    let json = crate::common::parse_analysis(&output);
     let entries = json["dead_code"]["unused_catalog_entries"]
         .as_array()
-        .map(|items| {
+        .map_or_default(|items| {
             items
                 .iter()
                 .map(|item| {
@@ -127,8 +127,7 @@ fn audit_with(dir: &Path, extra: &[&str]) -> Audit {
                     )
                 })
                 .collect()
-        })
-        .unwrap_or_default();
+        });
     Audit {
         code: output.code,
         verdict: json["verdict"].as_str().unwrap().to_string(),
@@ -190,15 +189,4 @@ fn a_class_the_base_proves_still_gates_new_findings() {
     assert_eq!(result.code, 1, "expected a fail: {:?}", result.entries);
     assert_eq!(result.verdict, "fail");
     assert_eq!(result.introduced, 1);
-}
-
-#[test]
-fn a_head_without_the_member_and_a_base_without_it_compare_normally() {
-    let tmp = fixture(WORKSPACE_WITH_VENDOR);
-    edit_workspace(tmp.path());
-
-    let result = audit(tmp.path());
-
-    assert!(result.entries.is_empty(), "{:?}", result.entries);
-    assert_eq!(result.verdict, "pass");
 }

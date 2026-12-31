@@ -4,30 +4,36 @@
     reason = "tests and benches use unwrap and expect to keep fixture setup concise"
 )]
 
+use fallow_engine::duplication::EngineCloneMetadata;
+use fallow_output::DeadCodeNextStepsInputFlags;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use fallow_api::{
-    build_codeclimate, build_duplication_codeclimate, build_health_codeclimate,
-    build_health_sarif as build_api_health_sarif, build_sarif as build_api_sarif,
-};
 use fallow_cli::report::{
     build_compact_lines, build_duplication_markdown, build_health_markdown, build_markdown,
     ci::{
         pr_comment::{
-            Provider, issues_from_codeclimate, render_pr_comment,
+            Provider, findings_from_codeclimate, render_pr_comment,
             render_pr_comment_with_status_note,
         },
         review::render_review_envelope,
     },
 };
 use fallow_config::RulesConfig;
-use fallow_output::codeclimate_issues_to_value;
 use fallow_output::*;
-use fallow_types::duplicates::{CloneGroup, CloneInstance, DuplicationReport, DuplicationStats};
+use fallow_output::{
+    build_dead_code_codeclimate as build_codeclimate, build_dead_code_sarif as build_api_sarif,
+    build_health_codeclimate, build_health_sarif as build_api_health_sarif,
+    duplication_output::build_duplication_codeclimate,
+};
+use fallow_types::duplication::{CloneGroup, CloneInstance, DuplicationReport, DuplicationStats};
 use fallow_types::extract::MemberKind;
 use fallow_types::output_dead_code::*;
 use fallow_types::results::*;
+
+#[path = "snapshot_sample_results.rs"]
+mod sample;
+use sample::{sample_health_report, sample_results};
 
 fn sarif_rule(id: &str, fallback_short: &str, level: &str) -> serde_json::Value {
     let def = fallow_cli::explain::rule_by_id(id);
@@ -56,29 +62,28 @@ fn api_check_json_document(
     root: &Path,
     elapsed: Duration,
 ) -> Result<serde_json::Value, serde_json::Error> {
-    fallow_api::serialize_check_json(fallow_api::CheckJsonOutputInput {
-        envelope: fallow_output::CheckEnvelope::DeadCode,
-        results,
-        root,
-        elapsed,
-        config_fixable: true,
-        meta: None,
-        extras: fallow_api::CheckJsonExtraOutputs::default(),
-        workspace_diagnostics: Vec::new(),
-        next_steps: build_dead_code_next_steps(DeadCodeNextStepsInput {
-            suggestions_enabled: true,
+    fallow_output::json_output::serialize_check_json(
+        fallow_output::json_output::CheckJsonOutputInput {
+            envelope: fallow_output::CheckEnvelope::DeadCode,
             results,
             root,
-            offer_setup: false,
-            impact_digest: None,
-            workspace_ref: None,
-            audit_changed: false,
-            has_external_plugins: false,
-            baseline_recheck: None,
-            command: "dead-code",
-        }),
-        telemetry_analysis_run_id: None,
-    })
+            elapsed,
+            config_fixable: true,
+            meta: None,
+            extras: fallow_output::json_output::CheckJsonExtraOutputs::default(),
+            workspace_diagnostics: Vec::new(),
+            next_steps: build_dead_code_next_steps(DeadCodeNextStepsInput {
+                flags: DeadCodeNextStepsInputFlags::SUGGESTIONS_ENABLED,
+                results,
+                root,
+                impact_digest: None,
+                workspace_ref: None,
+                baseline_recheck: None,
+                command: "dead-code",
+            }),
+            telemetry_analysis_run_id: None,
+        },
+    )
 }
 
 fn api_health_json_document(
@@ -87,347 +92,66 @@ fn api_health_json_document(
     elapsed: Duration,
     explain: bool,
 ) -> Result<serde_json::Value, serde_json::Error> {
-    fallow_api::serialize_health_report_json(fallow_api::HealthJsonReportInput {
-        gate_outcomes: None,
-        request_outcomes: None,
-        report: report.clone(),
-        root,
-        elapsed,
-        explain,
-        type_aware: None,
-        grouped_by: None,
-        groups: None,
-        group_filter: None,
-        workspace_diagnostics: Vec::new(),
-        next_steps: build_health_next_steps(build_health_next_steps_input(
-            report, true, false, None, false, None,
-        )),
-        telemetry_analysis_run_id: None,
-    })
+    fallow_output::runtime_output::serialize_health_report_json(
+        fallow_output::runtime_output::HealthJsonReportInput {
+            gate_outcomes: None,
+            request_outcomes: None,
+            report: report.clone(),
+            root,
+            elapsed,
+            explain,
+            type_aware: None,
+            grouped_by: None,
+            groups: None,
+            group_filter: None,
+            workspace_diagnostics: Vec::new(),
+            next_steps: build_health_next_steps(build_health_next_steps_input(
+                report, true, false, None, false, None,
+            )),
+            telemetry_analysis_run_id: None,
+        },
+    )
 }
 
 fn api_grouped_duplication_json_document(
     report: &DuplicationReport,
-    grouping: &fallow_api::DuplicationGrouping,
+    grouping: &fallow_output::duplication_output::DuplicationGrouping<EngineCloneMetadata>,
     root: &Path,
     elapsed: Duration,
     explain: bool,
 ) -> Result<serde_json::Value, serde_json::Error> {
-    let payload = fallow_api::DupesReportPayload::from_report(report);
+    let payload =
+        fallow_output::duplication_output::DuplicationReportPayload::<EngineCloneMetadata>::from_report(report);
     let fingerprints: Vec<&str> = payload
         .clone_groups
         .iter()
         .map(|group| group.fingerprint.as_str())
         .collect();
-    fallow_api::serialize_grouped_duplication_json(fallow_api::GroupedDuplicationJsonOutputInput {
-        package_baselines: Vec::new(),
-        gate_outcomes: None,
-        request_outcomes: None,
-        baseline_staleness: None,
-        report,
-        grouping,
-        root,
-        elapsed,
-        include_fragments: true,
-        meta: explain.then(dupes_meta),
-        workspace_diagnostics: Vec::new(),
-        next_steps: build_dupes_next_steps(DupesNextStepsInput {
-            suggestions_enabled: true,
-            clone_fingerprints: &fingerprints,
-            offer_setup: false,
-            impact_digest: None,
-            audit_changed: false,
-            baseline_recheck: None,
-        }),
-        telemetry_analysis_run_id: None,
-    })
-}
-
-/// Build sample `AnalysisResults` with one issue of each type for consistent snapshots.
-#[expect(
-    clippy::too_many_lines,
-    reason = "One block per issue type used across the snapshot suite; the line count grows with new issue types and the structure is intentional."
-)]
-fn sample_results(root: &Path) -> AnalysisResults {
-    let mut r = AnalysisResults::default();
-
-    r.unused_files
-        .push(UnusedFileFinding::with_actions(UnusedFile {
-            path: root.join("src/dead.ts"),
-        }));
-    r.unused_exports
-        .push(UnusedExportFinding::with_actions(UnusedExport {
-            path: root.join("src/utils.ts"),
-            export_name: "helperFn".to_string(),
-            is_type_only: false,
-            line: 10,
-            col: 4,
-            span_start: 120,
-            is_re_export: false,
-            deprecated: false,
-            deprecated_reason: None,
-        }));
-    r.unused_types
-        .push(UnusedTypeFinding::with_actions(UnusedExport {
-            path: root.join("src/types.ts"),
-            export_name: "OldType".to_string(),
-            is_type_only: true,
-            line: 5,
-            col: 0,
-            span_start: 60,
-            is_re_export: false,
-            deprecated: false,
-            deprecated_reason: None,
-        }));
-    r.unused_dependencies
-        .push(UnusedDependencyFinding::with_actions(UnusedDependency {
-            package_name: "lodash".to_string(),
-            location: DependencyLocation::Dependencies,
-            path: root.join("package.json"),
-            line: 5,
-            used_in_workspaces: Vec::new(),
-            declared_and_imported_in: Vec::new(),
-        }));
-    r.unused_dev_dependencies
-        .push(UnusedDevDependencyFinding::with_actions(UnusedDependency {
-            package_name: "jest".to_string(),
-            location: DependencyLocation::DevDependencies,
-            path: root.join("package.json"),
-            line: 5,
-            used_in_workspaces: Vec::new(),
-            declared_and_imported_in: Vec::new(),
-        }));
-    r.unused_enum_members
-        .push(UnusedEnumMemberFinding::with_actions(UnusedMember {
-            path: root.join("src/enums.ts"),
-            parent_name: "Status".to_string(),
-            member_name: "Deprecated".to_string(),
-            kind: MemberKind::EnumMember,
-            line: 8,
-            col: 2,
-        }));
-    r.unused_class_members
-        .push(UnusedClassMemberFinding::with_actions(UnusedMember {
-            path: root.join("src/service.ts"),
-            parent_name: "UserService".to_string(),
-            member_name: "legacyMethod".to_string(),
-            kind: MemberKind::ClassMethod,
-            line: 42,
-            col: 4,
-        }));
-    r.unused_store_members
-        .push(UnusedStoreMemberFinding::with_actions(UnusedMember {
-            path: root.join("src/stores/counter.ts"),
-            parent_name: "useCounterStore".to_string(),
-            member_name: "legacyAction".to_string(),
-            kind: MemberKind::StoreMember,
-            line: 24,
-            col: 2,
-        }));
-    r.unresolved_imports
-        .push(UnresolvedImportFinding::with_actions(UnresolvedImport {
-            path: root.join("src/app.ts"),
-            specifier: "./missing-module".to_string(),
-            line: 3,
-            col: 0,
-            specifier_col: 0,
-        }));
-    r.unlisted_dependencies
-        .push(UnlistedDependencyFinding::with_actions(
-            UnlistedDependency {
-                package_name: "chalk".to_string(),
-                imported_from: vec![ImportSite {
-                    path: root.join("src/cli.ts"),
-                    line: 2,
-                    col: 0,
-                }],
-            },
-        ));
-    r.duplicate_exports
-        .push(DuplicateExportFinding::with_actions(DuplicateExport {
-            export_name: "Config".to_string(),
-            locations: vec![
-                DuplicateLocation {
-                    path: root.join("src/config.ts"),
-                    line: 15,
-                    col: 0,
-                },
-                DuplicateLocation {
-                    path: root.join("src/types.ts"),
-                    line: 30,
-                    col: 0,
-                },
-            ],
-        }));
-    r.unused_optional_dependencies
-        .push(UnusedOptionalDependencyFinding::with_actions(
-            UnusedDependency {
-                package_name: "fsevents".to_string(),
-                location: DependencyLocation::OptionalDependencies,
-                path: root.join("package.json"),
-                line: 5,
-                used_in_workspaces: Vec::new(),
-                declared_and_imported_in: Vec::new(),
-            },
-        ));
-    r.type_only_dependencies
-        .push(TypeOnlyDependencyFinding::with_actions(
-            TypeOnlyDependency {
-                package_name: "zod".to_string(),
-                path: root.join("package.json"),
-                line: 8,
-            },
-        ));
-    r.test_only_dependencies
-        .push(TestOnlyDependencyFinding::with_actions(
-            TestOnlyDependency {
-                package_name: "msw".to_string(),
-                path: root.join("package.json"),
-                line: 12,
-            },
-        ));
-    r.circular_dependencies
-        .push(CircularDependencyFinding::with_actions(
-            CircularDependency {
-                files: vec![root.join("src/a.ts"), root.join("src/b.ts")],
-                length: 2,
-                line: 3,
-                col: 0,
-                edges: Vec::new(),
-                is_cross_package: false,
-            },
-        ));
-    r.re_export_cycles
-        .push(ReExportCycleFinding::with_actions(ReExportCycle {
-            files: vec![
-                root.join("src/api/index.ts"),
-                root.join("src/api/internal/index.ts"),
-            ],
-            kind: ReExportCycleKind::MultiNode,
-        }));
-    r.unused_catalog_entries
-        .push(UnusedCatalogEntryFinding::with_actions(
-            UnusedCatalogEntry {
-                entry_name: "is-even".to_string(),
-                catalog_name: "default".to_string(),
-                path: PathBuf::from("pnpm-workspace.yaml"),
-                line: 6,
-                hardcoded_consumers: vec![],
-            },
-        ));
-    r.unused_catalog_entries
-        .push(UnusedCatalogEntryFinding::with_actions(
-            UnusedCatalogEntry {
-                entry_name: "old-thing".to_string(),
-                catalog_name: "legacy".to_string(),
-                path: PathBuf::from("pnpm-workspace.yaml"),
-                line: 12,
-                hardcoded_consumers: vec![PathBuf::from("apps/web/package.json")],
-            },
-        ));
-    r.empty_catalog_groups
-        .push(EmptyCatalogGroupFinding::with_actions(EmptyCatalogGroup {
-            catalog_name: "react17".to_string(),
-            path: PathBuf::from("pnpm-workspace.yaml"),
-            line: 10,
-        }));
-    r.unresolved_catalog_references
-        .push(UnresolvedCatalogReferenceFinding::with_actions(
-            UnresolvedCatalogReference {
-                entry_name: "old-react".to_string(),
-                catalog_name: "react17".to_string(),
-                path: root.join("packages/app/package.json"),
-                line: 14,
-                available_in_catalogs: vec!["react18".to_string()],
-            },
-        ));
-    r.unused_dependency_overrides.push(
-        UnusedDependencyOverrideFinding::with_actions(
-            UnusedDependencyOverride {
-                raw_key: "axios".to_string(),
-                target_package: "axios".to_string(),
-                parent_package: None,
-                version_constraint: None,
-                version_range: "^1.6.0".to_string(),
-                source: DependencyOverrideSource::PnpmWorkspaceYaml,
-                path: root.join("pnpm-workspace.yaml"),
-                line: 9,
-                hint: Some(
-                    "may target a transitive dependency; pnpm install --frozen-lockfile is the ground truth"
-                        .to_string(),
-                ),
-            },
-        ),
-    );
-    r.misconfigured_dependency_overrides.push(
-        MisconfiguredDependencyOverrideFinding::with_actions(MisconfiguredDependencyOverride {
-            raw_key: "@types/react@<<18".to_string(),
-            target_package: None,
-            raw_value: "18.0.0".to_string(),
-            reason: DependencyOverrideMisconfigReason::UnparsableKey,
-            source: DependencyOverrideSource::PnpmPackageJson,
-            path: root.join("package.json"),
-            line: 3,
-        }),
-    );
-    r.invalid_client_exports
-        .push(InvalidClientExportFinding::with_actions(
-            InvalidClientExport {
-                path: root.join("app/page.tsx"),
-                export_name: "metadata".to_string(),
-                directive: "use client".to_string(),
-                line: 3,
-                col: 0,
-            },
-        ));
-    r.mixed_client_server_barrels
-        .push(MixedClientServerBarrelFinding::with_actions(
-            MixedClientServerBarrel {
-                path: root.join("app/components/index.ts"),
-                client_origin: "./Button".to_string(),
-                server_origin: "./fetchUser".to_string(),
-                line: 2,
-                col: 0,
-            },
-        ));
-    r.unprovided_injects
-        .push(UnprovidedInjectFinding::with_actions(UnprovidedInject {
-            path: root.join("src/useTheme.ts"),
-            key_name: "THEME_KEY".to_string(),
-            framework: "vue".to_string(),
-            line: 5,
-            col: 2,
-        }));
-    r.unused_component_inputs
-        .push(UnusedComponentInputFinding::with_actions(
-            UnusedComponentInput {
-                path: root.join("src/user-card.component.ts"),
-                component_name: "UserCardComponent".to_string(),
-                input_name: "variant".to_string(),
-                line: 12,
-                col: 2,
-            },
-        ));
-    r.unused_component_outputs
-        .push(UnusedComponentOutputFinding::with_actions(
-            UnusedComponentOutput {
-                path: root.join("src/user-card.component.ts"),
-                component_name: "UserCardComponent".to_string(),
-                output_name: "selected".to_string(),
-                line: 15,
-                col: 2,
-            },
-        ));
-    r.unused_svelte_events
-        .push(UnusedSvelteEventFinding::with_actions(UnusedSvelteEvent {
-            path: root.join("src/Child.svelte"),
-            component_name: "Child".to_string(),
-            event_name: "dead".to_string(),
-            line: 6,
-            col: 2,
-        }));
-
-    r
+    fallow_output::json_output::serialize_grouped_duplication_json_with_payload(
+        fallow_output::json_output::GroupedDuplicationJsonOutputInput {
+            package_baselines: Vec::new(),
+            gate_outcomes: None,
+            request_outcomes: None,
+            baseline_staleness: None,
+            report,
+            grouping,
+            root,
+            elapsed,
+            include_fragments: true,
+            meta: explain.then(duplication_meta),
+            workspace_diagnostics: Vec::new(),
+            next_steps: build_duplication_next_steps(DuplicationNextStepsInput {
+                suggestions_enabled: true,
+                clone_fingerprints: &fingerprints,
+                offer_setup: false,
+                impact_digest: None,
+                audit_changed: false,
+                baseline_recheck: None,
+            }),
+            telemetry_analysis_run_id: None,
+        },
+        payload,
+    )
 }
 
 #[test]
@@ -472,7 +196,7 @@ fn next_steps_are_read_only_and_placeholder_free() {
             !command.contains('<') && !command.contains('>'),
             "command must be placeholder-free: {command}"
         );
-        for verb in ["agent", "fix", "init", "hooks", "migrate", "setup-hooks"] {
+        for verb in ["agent", "fix", "init", "hooks", "migrate", "cache"] {
             assert!(
                 !command.split_whitespace().any(|token| token == verb),
                 "command must be read-only: {command}"
@@ -878,16 +602,15 @@ fn sarif_re_export_variant_snapshot() {
     insta::assert_snapshot!("sarif_re_export_variant", redact_sarif_version(&json_str));
 }
 
-#[test]
-fn sarif_mixed_severity_snapshot() {
-    let root = PathBuf::from("/project");
-    let results = sample_results(&root);
-    let rules = RulesConfig {
+fn mixed_severity_rules() -> RulesConfig {
+    RulesConfig {
         unused_files: fallow_config::Severity::Error,
         unused_exports: fallow_config::Severity::Warn,
         unused_types: fallow_config::Severity::Warn,
         private_type_leaks: fallow_config::Severity::Warn,
         private_type_leaks_configured: false,
+        unused_class_members_configured: false,
+        low_signal_tests_configured: false,
         deprecated_exports_in_use: fallow_config::Severity::Warn,
         unused_dependencies: fallow_config::Severity::Error,
         unused_dev_dependencies: fallow_config::Severity::Warn,
@@ -897,9 +620,12 @@ fn sarif_mixed_severity_snapshot() {
         unused_namespace_members: fallow_config::Severity::Warn,
         unused_store_members: fallow_config::Severity::Warn,
         unprovided_injects: fallow_config::Severity::Warn,
+        writes_outside_transaction: fallow_config::Severity::Off,
         unrendered_components: fallow_config::Severity::Warn,
         unused_component_props: fallow_config::Severity::Warn,
         absent_component_props: fallow_config::Severity::Off,
+        constant_parameters: fallow_config::Severity::Off,
+        unused_return_keys: fallow_config::Severity::Off,
         unused_component_emits: fallow_config::Severity::Warn,
         unused_component_inputs: fallow_config::Severity::Warn,
         unused_component_outputs: fallow_config::Severity::Warn,
@@ -933,17 +659,23 @@ fn sarif_mixed_severity_snapshot() {
         test_only_dependencies: fallow_config::Severity::Warn,
         dev_dependencies_in_production: fallow_config::Severity::Warn,
         boundary_violation: fallow_config::Severity::Warn,
-        coverage_gaps: fallow_config::Severity::Warn,
+        boundary_coverage: fallow_config::Severity::Warn,
+        boundary_call_violation: fallow_config::Severity::Warn,
+        explicitly_disabled: fallow_types::rules::RuleSet::empty(),
+        untested_file: fallow_config::Severity::Warn,
+        untested_export: fallow_config::Severity::Warn,
         feature_flags: fallow_config::Severity::Off,
         stale_suppressions: fallow_config::Severity::Warn,
+        code_duplication: fallow_config::Severity::Warn,
+        invalid_suppression_marker: fallow_config::Severity::Warn,
+        invalid_threshold_override: fallow_config::Severity::Warn,
         require_suppression_reason: fallow_config::Severity::Warn,
         unused_catalog_entries: fallow_config::Severity::Warn,
         empty_catalog_groups: fallow_config::Severity::Warn,
         unresolved_catalog_references: fallow_config::Severity::Error,
         unused_dependency_overrides: fallow_config::Severity::Warn,
         misconfigured_dependency_overrides: fallow_config::Severity::Error,
-        security_client_server_leak: fallow_config::Severity::Off,
-        security_sink: fallow_config::Severity::Off,
+        security: fallow_config::SecurityLevels::default(),
         policy_violation: fallow_config::Severity::Warn,
         invalid_client_export: fallow_config::Severity::Warn,
         mixed_client_server_barrel: fallow_config::Severity::Warn,
@@ -954,9 +686,17 @@ fn sarif_mixed_severity_snapshot() {
         added_suppression: fallow_config::Severity::Warn,
         test_only_branch: fallow_config::Severity::Warn,
         diverged_clone_sibling: fallow_config::Severity::Warn,
+        introduced_clone_group: fallow_config::Severity::Warn,
         added_dependency: fallow_config::Severity::Warn,
-    };
-    let sarif = build_sarif(&results, &root, &rules);
+        dropped_mapped_column: fallow_config::Severity::Warn,
+        ..RulesConfig::default()
+    }
+}
+
+#[test]
+fn sarif_mixed_severity_snapshot() {
+    let root = PathBuf::from("/project");
+    let sarif = build_sarif(&sample_results(&root), &root, &mixed_severity_rules());
     let json_str = serde_json::to_string_pretty(&sarif).expect("should serialize");
     insta::assert_snapshot!("sarif_mixed_severity", redact_sarif_version(&json_str));
 }
@@ -972,6 +712,7 @@ fn json_type_only_deps_snapshot() {
                 package_name: "zod".to_string(),
                 path: root.join("package.json"),
                 line: 8,
+                declared_and_imported_in: Vec::new(),
             },
         ));
     results
@@ -981,6 +722,7 @@ fn json_type_only_deps_snapshot() {
                 package_name: "@types/react".to_string(),
                 path: root.join("package.json"),
                 line: 8,
+                declared_and_imported_in: Vec::new(),
             },
         ));
     let elapsed = Duration::from_millis(10);
@@ -1202,12 +944,16 @@ fn json_stale_suppression_unknown_kind_snapshot() {
         line: 1,
         col: 0,
         origin: SuppressionOrigin::Comment {
-            issue_kind: Some("complexity-typo".to_string()),
+            finding_kind: Some("complexity-typo".to_string()),
             reason: None,
             is_file_level: false,
+            is_range: false,
             kind_known: false,
         },
         missing_reason: false,
+        next_line_kinds: Vec::new(),
+        next_line_blank: false,
+        evidence: None,
         actions: StaleSuppression::actions_for(false),
         effective_severity: None,
     });
@@ -1217,12 +963,16 @@ fn json_stale_suppression_unknown_kind_snapshot() {
         line: 10,
         col: 0,
         origin: SuppressionOrigin::Comment {
-            issue_kind: Some("unused-export".to_string()),
+            finding_kind: Some("unused-export".to_string()),
             reason: None,
             is_file_level: false,
+            is_range: false,
             kind_known: true,
         },
         missing_reason: false,
+        next_line_kinds: Vec::new(),
+        next_line_blank: false,
+        evidence: None,
         actions: StaleSuppression::actions_for(false),
         effective_severity: None,
     });
@@ -1614,7 +1364,7 @@ fn codeclimate_output_snapshot() {
     let root = PathBuf::from("/project");
     let results = sample_results(&root);
     let rules = RulesConfig::default();
-    let cc = codeclimate_issues_to_value(&build_codeclimate(&results, &root, &rules));
+    let cc = codeclimate_findings_to_value(&build_codeclimate(&results, &root, &rules));
     let json_str = serde_json::to_string_pretty(&cc).expect("should serialize");
     insta::assert_snapshot!("codeclimate_output", json_str);
 }
@@ -1624,7 +1374,7 @@ fn codeclimate_empty_results_snapshot() {
     let root = PathBuf::from("/project");
     let results = AnalysisResults::default();
     let rules = RulesConfig::default();
-    let cc = codeclimate_issues_to_value(&build_codeclimate(&results, &root, &rules));
+    let cc = codeclimate_findings_to_value(&build_codeclimate(&results, &root, &rules));
     let json_str = serde_json::to_string_pretty(&cc).expect("should serialize");
     insta::assert_snapshot!("codeclimate_empty", json_str);
 }
@@ -1639,7 +1389,7 @@ fn codeclimate_unused_files_only_snapshot() {
             path: root.join("src/dead.ts"),
         }));
     let cc =
-        codeclimate_issues_to_value(&build_codeclimate(&results, &root, &RulesConfig::default()));
+        codeclimate_findings_to_value(&build_codeclimate(&results, &root, &RulesConfig::default()));
     let json_str = serde_json::to_string_pretty(&cc).expect("should serialize");
     insta::assert_snapshot!("codeclimate_unused_files_only", json_str);
 }
@@ -1662,7 +1412,7 @@ fn codeclimate_unused_exports_only_snapshot() {
             deprecated_reason: None,
         }));
     let cc =
-        codeclimate_issues_to_value(&build_codeclimate(&results, &root, &RulesConfig::default()));
+        codeclimate_findings_to_value(&build_codeclimate(&results, &root, &RulesConfig::default()));
     let json_str = serde_json::to_string_pretty(&cc).expect("should serialize");
     insta::assert_snapshot!("codeclimate_unused_exports_only", json_str);
 }
@@ -1685,7 +1435,7 @@ fn codeclimate_unused_types_only_snapshot() {
             deprecated_reason: None,
         }));
     let cc =
-        codeclimate_issues_to_value(&build_codeclimate(&results, &root, &RulesConfig::default()));
+        codeclimate_findings_to_value(&build_codeclimate(&results, &root, &RulesConfig::default()));
     let json_str = serde_json::to_string_pretty(&cc).expect("should serialize");
     insta::assert_snapshot!("codeclimate_unused_types_only", json_str);
 }
@@ -1705,7 +1455,7 @@ fn codeclimate_unused_deps_only_snapshot() {
             declared_and_imported_in: Vec::new(),
         }));
     let cc =
-        codeclimate_issues_to_value(&build_codeclimate(&results, &root, &RulesConfig::default()));
+        codeclimate_findings_to_value(&build_codeclimate(&results, &root, &RulesConfig::default()));
     let json_str = serde_json::to_string_pretty(&cc).expect("should serialize");
     insta::assert_snapshot!("codeclimate_unused_deps_only", json_str);
 }
@@ -1724,7 +1474,7 @@ fn codeclimate_unresolved_imports_only_snapshot() {
             specifier_col: 0,
         }));
     let cc =
-        codeclimate_issues_to_value(&build_codeclimate(&results, &root, &RulesConfig::default()));
+        codeclimate_findings_to_value(&build_codeclimate(&results, &root, &RulesConfig::default()));
     let json_str = serde_json::to_string_pretty(&cc).expect("should serialize");
     insta::assert_snapshot!("codeclimate_unresolved_imports_only", json_str);
 }
@@ -1746,7 +1496,7 @@ fn codeclimate_unlisted_deps_only_snapshot() {
             },
         ));
     let cc =
-        codeclimate_issues_to_value(&build_codeclimate(&results, &root, &RulesConfig::default()));
+        codeclimate_findings_to_value(&build_codeclimate(&results, &root, &RulesConfig::default()));
     let json_str = serde_json::to_string_pretty(&cc).expect("should serialize");
     insta::assert_snapshot!("codeclimate_unlisted_deps_only", json_str);
 }
@@ -1766,7 +1516,7 @@ fn codeclimate_unused_enum_members_only_snapshot() {
             col: 2,
         }));
     let cc =
-        codeclimate_issues_to_value(&build_codeclimate(&results, &root, &RulesConfig::default()));
+        codeclimate_findings_to_value(&build_codeclimate(&results, &root, &RulesConfig::default()));
     let json_str = serde_json::to_string_pretty(&cc).expect("should serialize");
     insta::assert_snapshot!("codeclimate_unused_enum_members_only", json_str);
 }
@@ -1786,7 +1536,7 @@ fn codeclimate_unused_class_members_only_snapshot() {
             col: 4,
         }));
     let cc =
-        codeclimate_issues_to_value(&build_codeclimate(&results, &root, &RulesConfig::default()));
+        codeclimate_findings_to_value(&build_codeclimate(&results, &root, &RulesConfig::default()));
     let json_str = serde_json::to_string_pretty(&cc).expect("should serialize");
     insta::assert_snapshot!("codeclimate_unused_class_members_only", json_str);
 }
@@ -1813,7 +1563,7 @@ fn codeclimate_duplicate_exports_only_snapshot() {
             ],
         }));
     let cc =
-        codeclimate_issues_to_value(&build_codeclimate(&results, &root, &RulesConfig::default()));
+        codeclimate_findings_to_value(&build_codeclimate(&results, &root, &RulesConfig::default()));
     let json_str = serde_json::to_string_pretty(&cc).expect("should serialize");
     insta::assert_snapshot!("codeclimate_duplicate_exports_only", json_str);
 }
@@ -1836,7 +1586,7 @@ fn codeclimate_re_export_variant_snapshot() {
             deprecated_reason: None,
         }));
     let cc =
-        codeclimate_issues_to_value(&build_codeclimate(&results, &root, &RulesConfig::default()));
+        codeclimate_findings_to_value(&build_codeclimate(&results, &root, &RulesConfig::default()));
     let json_str = serde_json::to_string_pretty(&cc).expect("should serialize");
     insta::assert_snapshot!("codeclimate_re_export_variant", json_str);
 }
@@ -1845,81 +1595,8 @@ fn codeclimate_re_export_variant_snapshot() {
 fn codeclimate_mixed_severity_snapshot() {
     let root = PathBuf::from("/project");
     let results = sample_results(&root);
-    let rules = RulesConfig {
-        unused_files: fallow_config::Severity::Error,
-        unused_exports: fallow_config::Severity::Warn,
-        unused_types: fallow_config::Severity::Warn,
-        private_type_leaks: fallow_config::Severity::Warn,
-        private_type_leaks_configured: false,
-        deprecated_exports_in_use: fallow_config::Severity::Warn,
-        unused_dependencies: fallow_config::Severity::Error,
-        unused_dev_dependencies: fallow_config::Severity::Warn,
-        unused_optional_dependencies: fallow_config::Severity::Warn,
-        unused_enum_members: fallow_config::Severity::Warn,
-        unused_class_members: fallow_config::Severity::Warn,
-        unused_namespace_members: fallow_config::Severity::Warn,
-        unused_store_members: fallow_config::Severity::Warn,
-        unprovided_injects: fallow_config::Severity::Warn,
-        unrendered_components: fallow_config::Severity::Warn,
-        unused_component_props: fallow_config::Severity::Warn,
-        absent_component_props: fallow_config::Severity::Off,
-        unused_component_emits: fallow_config::Severity::Warn,
-        unused_component_inputs: fallow_config::Severity::Warn,
-        unused_component_outputs: fallow_config::Severity::Warn,
-        unused_svelte_events: fallow_config::Severity::Warn,
-        unused_effect_layers: fallow_config::Severity::Warn,
-        unused_tagged_errors: fallow_config::Severity::Warn,
-        unproduced_catch_tags: fallow_config::Severity::Warn,
-        unused_server_actions: fallow_config::Severity::Warn,
-        unused_load_data_keys: fallow_config::Severity::Warn,
-        prop_drilling: fallow_config::Severity::Off,
-        thin_wrapper: fallow_config::Severity::Off,
-        duplicate_prop_shape: fallow_config::Severity::Off,
-        css_token_drift: fallow_config::Severity::Off,
-        css_duplicate_block: fallow_config::Severity::Off,
-        css_selector_complexity: fallow_config::Severity::Off,
-        css_dead_surface: fallow_config::Severity::Off,
-        css_broken_reference: fallow_config::Severity::Off,
-        complexity_cyclomatic: fallow_config::Severity::Off,
-        complexity_cognitive: fallow_config::Severity::Off,
-        complexity_crap: fallow_config::Severity::Off,
-        complexity_file_lines: fallow_config::Severity::Off,
-        unresolved_imports: fallow_config::Severity::Error,
-        unlisted_dependencies: fallow_config::Severity::Error,
-        unlisted_binaries: fallow_config::Severity::Warn,
-        duplicate_exports: fallow_config::Severity::Warn,
-        duplicate_export_aliases: fallow_config::Severity::Warn,
-        type_only_dependencies: fallow_config::Severity::Warn,
-        circular_dependencies: fallow_config::Severity::Warn,
-        re_export_cycle: fallow_config::Severity::Warn,
-        package_cycle: fallow_config::Severity::Warn,
-        test_only_dependencies: fallow_config::Severity::Warn,
-        dev_dependencies_in_production: fallow_config::Severity::Warn,
-        boundary_violation: fallow_config::Severity::Warn,
-        coverage_gaps: fallow_config::Severity::Warn,
-        feature_flags: fallow_config::Severity::Off,
-        stale_suppressions: fallow_config::Severity::Warn,
-        require_suppression_reason: fallow_config::Severity::Warn,
-        unused_catalog_entries: fallow_config::Severity::Warn,
-        empty_catalog_groups: fallow_config::Severity::Warn,
-        unresolved_catalog_references: fallow_config::Severity::Error,
-        unused_dependency_overrides: fallow_config::Severity::Warn,
-        misconfigured_dependency_overrides: fallow_config::Severity::Error,
-        security_client_server_leak: fallow_config::Severity::Off,
-        security_sink: fallow_config::Severity::Off,
-        policy_violation: fallow_config::Severity::Warn,
-        invalid_client_export: fallow_config::Severity::Warn,
-        mixed_client_server_barrel: fallow_config::Severity::Warn,
-        misplaced_directive: fallow_config::Severity::Warn,
-        route_collision: fallow_config::Severity::Warn,
-        dynamic_segment_name_conflict: fallow_config::Severity::Warn,
-        weakened_tests: fallow_config::Severity::Warn,
-        added_suppression: fallow_config::Severity::Warn,
-        test_only_branch: fallow_config::Severity::Warn,
-        diverged_clone_sibling: fallow_config::Severity::Warn,
-        added_dependency: fallow_config::Severity::Warn,
-    };
-    let cc = codeclimate_issues_to_value(&build_codeclimate(&results, &root, &rules));
+    let rules = mixed_severity_rules();
+    let cc = codeclimate_findings_to_value(&build_codeclimate(&results, &root, &rules));
     let json_str = serde_json::to_string_pretty(&cc).expect("should serialize");
     insta::assert_snapshot!("codeclimate_mixed_severity", json_str);
 }
@@ -1935,10 +1612,11 @@ fn codeclimate_type_only_deps_snapshot() {
                 package_name: "zod".to_string(),
                 path: root.join("package.json"),
                 line: 8,
+                declared_and_imported_in: Vec::new(),
             },
         ));
     let cc =
-        codeclimate_issues_to_value(&build_codeclimate(&results, &root, &RulesConfig::default()));
+        codeclimate_findings_to_value(&build_codeclimate(&results, &root, &RulesConfig::default()));
     let json_str = serde_json::to_string_pretty(&cc).expect("should serialize");
     insta::assert_snapshot!("codeclimate_type_only_deps", json_str);
 }
@@ -1958,7 +1636,7 @@ fn codeclimate_unused_dev_deps_only_snapshot() {
             declared_and_imported_in: Vec::new(),
         }));
     let cc =
-        codeclimate_issues_to_value(&build_codeclimate(&results, &root, &RulesConfig::default()));
+        codeclimate_findings_to_value(&build_codeclimate(&results, &root, &RulesConfig::default()));
     let json_str = serde_json::to_string_pretty(&cc).expect("should serialize");
     insta::assert_snapshot!("codeclimate_unused_dev_deps_only", json_str);
 }
@@ -1980,7 +1658,7 @@ fn codeclimate_unused_optional_deps_only_snapshot() {
             },
         ));
     let cc =
-        codeclimate_issues_to_value(&build_codeclimate(&results, &root, &RulesConfig::default()));
+        codeclimate_findings_to_value(&build_codeclimate(&results, &root, &RulesConfig::default()));
     let json_str = serde_json::to_string_pretty(&cc).expect("should serialize");
     insta::assert_snapshot!("codeclimate_unused_optional_deps_only", json_str);
 }
@@ -2002,7 +1680,7 @@ fn codeclimate_circular_deps_only_snapshot() {
             },
         ));
     let cc =
-        codeclimate_issues_to_value(&build_codeclimate(&results, &root, &RulesConfig::default()));
+        codeclimate_findings_to_value(&build_codeclimate(&results, &root, &RulesConfig::default()));
     let json_str = serde_json::to_string_pretty(&cc).expect("should serialize");
     insta::assert_snapshot!("codeclimate_circular_deps_only", json_str);
 }
@@ -2051,7 +1729,7 @@ fn codeclimate_multiple_exports_same_file_snapshot() {
             deprecated_reason: None,
         }));
     let cc =
-        codeclimate_issues_to_value(&build_codeclimate(&results, &root, &RulesConfig::default()));
+        codeclimate_findings_to_value(&build_codeclimate(&results, &root, &RulesConfig::default()));
     let json_str = serde_json::to_string_pretty(&cc).expect("should serialize");
     insta::assert_snapshot!("codeclimate_multiple_exports_same_file", json_str);
 }
@@ -2071,7 +1749,7 @@ fn codeclimate_workspace_dep_snapshot() {
             declared_and_imported_in: Vec::new(),
         }));
     let cc =
-        codeclimate_issues_to_value(&build_codeclimate(&results, &root, &RulesConfig::default()));
+        codeclimate_findings_to_value(&build_codeclimate(&results, &root, &RulesConfig::default()));
     let json_str = serde_json::to_string_pretty(&cc).expect("should serialize");
     insta::assert_snapshot!("codeclimate_workspace_deps", json_str);
 }
@@ -2081,8 +1759,8 @@ fn pr_comment_github_snapshot() {
     let root = PathBuf::from("/project");
     let results = sample_results(&root);
     let codeclimate =
-        codeclimate_issues_to_value(&build_codeclimate(&results, &root, &RulesConfig::default()));
-    let issues = issues_from_codeclimate(&codeclimate);
+        codeclimate_findings_to_value(&build_codeclimate(&results, &root, &RulesConfig::default()));
+    let issues = findings_from_codeclimate(&codeclimate);
     let output = render_pr_comment("check", Provider::Github, &issues, None);
 
     insta::assert_snapshot!("pr_comment_github", output);
@@ -2093,8 +1771,8 @@ fn pr_comment_gitlab_snapshot() {
     let root = PathBuf::from("/project");
     let results = sample_results(&root);
     let codeclimate =
-        codeclimate_issues_to_value(&build_codeclimate(&results, &root, &RulesConfig::default()));
-    let issues = issues_from_codeclimate(&codeclimate);
+        codeclimate_findings_to_value(&build_codeclimate(&results, &root, &RulesConfig::default()));
+    let issues = findings_from_codeclimate(&codeclimate);
     let output = render_pr_comment("check", Provider::Gitlab, &issues, None);
 
     insta::assert_snapshot!("pr_comment_gitlab", output);
@@ -2147,6 +1825,7 @@ fn baseline_staleness_fixture(
         baseline_entries: 8,
         matched_entries: matched,
         stale_entries: 8 - matched,
+        tightenable_entries: None,
         current_findings: 6,
         remaining_findings: None,
         change_scoped: false,
@@ -2158,6 +1837,7 @@ fn baseline_staleness_fixture(
         saved_by: None,
         format: None,
         scope_reasons: BaselineScopeReasons::empty(),
+        source: None,
     }
 }
 
@@ -2170,6 +1850,7 @@ fn unrecognised_baseline_fixture() -> BaselineStaleness {
         baseline_entries: 0,
         matched_entries: 0,
         stale_entries: 0,
+        tightenable_entries: None,
         current_findings: 6,
         remaining_findings: None,
         change_scoped: false,
@@ -2181,13 +1862,14 @@ fn unrecognised_baseline_fixture() -> BaselineStaleness {
         saved_by: Some("health"),
         format: None,
         scope_reasons: BaselineScopeReasons::empty(),
+        source: None,
     }
 }
 
 /// One finding rather than the full sample set: these snapshots exist to pin
 /// the status note, and a body carrying every rule would move all four of them
 /// whenever an unrelated message changes.
-fn baseline_sample_issues() -> Vec<CiIssue> {
+fn baseline_sample_findings() -> Vec<CiFinding> {
     let root = PathBuf::from("/project");
     let mut results = AnalysisResults::default();
     results
@@ -2204,12 +1886,12 @@ fn baseline_sample_issues() -> Vec<CiIssue> {
             deprecated_reason: None,
         }));
     let codeclimate =
-        codeclimate_issues_to_value(&build_codeclimate(&results, &root, &RulesConfig::default()));
-    issues_from_codeclimate(&codeclimate)
+        codeclimate_findings_to_value(&build_codeclimate(&results, &root, &RulesConfig::default()));
+    findings_from_codeclimate(&codeclimate)
 }
 
 fn baseline_pr_comment(staleness: &BaselineStaleness, provider: Provider) -> String {
-    let issues = baseline_sample_issues();
+    let issues = baseline_sample_findings();
     let mut gates = GateOutcomes::new();
     gates.insert(
         GateName::StaleBaseline,
@@ -2270,8 +1952,8 @@ fn review_github_envelope_snapshot() {
     let root = PathBuf::from("/project");
     let results = sample_results(&root);
     let codeclimate =
-        codeclimate_issues_to_value(&build_codeclimate(&results, &root, &RulesConfig::default()));
-    let issues = issues_from_codeclimate(&codeclimate);
+        codeclimate_findings_to_value(&build_codeclimate(&results, &root, &RulesConfig::default()));
+    let issues = findings_from_codeclimate(&codeclimate);
     let envelope = render_review_envelope("check", Provider::Github, &issues);
     let json_str = serde_json::to_string_pretty(&envelope).expect("should serialize");
 
@@ -2283,8 +1965,8 @@ fn review_gitlab_envelope_snapshot() {
     let root = PathBuf::from("/project");
     let results = sample_results(&root);
     let codeclimate =
-        codeclimate_issues_to_value(&build_codeclimate(&results, &root, &RulesConfig::default()));
-    let issues = issues_from_codeclimate(&codeclimate);
+        codeclimate_findings_to_value(&build_codeclimate(&results, &root, &RulesConfig::default()));
+    let issues = findings_from_codeclimate(&codeclimate);
     let envelope = render_review_envelope("check", Provider::Gitlab, &issues);
     let json_str = serde_json::to_string_pretty(&envelope).expect("should serialize");
 
@@ -2364,12 +2046,16 @@ fn re_export_cycles_results(root: &Path) -> AnalysisResults {
                 root.join("src/api/internal/index.ts"),
             ],
             kind: ReExportCycleKind::MultiNode,
+            line: 1,
+            col: 0,
         }));
     results
         .re_export_cycles
         .push(ReExportCycleFinding::with_actions(ReExportCycle {
             files: vec![root.join("src/utils/index.ts")],
             kind: ReExportCycleKind::SelfLoop,
+            line: 3,
+            col: 0,
         }));
     results
 }
@@ -2417,7 +2103,7 @@ fn codeclimate_re_export_cycles_only_snapshot() {
     let root = PathBuf::from("/project");
     let results = re_export_cycles_results(&root);
     let cc =
-        codeclimate_issues_to_value(&build_codeclimate(&results, &root, &RulesConfig::default()));
+        codeclimate_findings_to_value(&build_codeclimate(&results, &root, &RulesConfig::default()));
     let json_str = serde_json::to_string_pretty(&cc).expect("should serialize");
     insta::assert_snapshot!("codeclimate_re_export_cycles_only", json_str);
 }
@@ -2526,7 +2212,7 @@ fn codeclimate_package_cycles_only_snapshot() {
     let root = PathBuf::from("/project");
     let results = package_cycles_results(&root);
     let cc =
-        codeclimate_issues_to_value(&build_codeclimate(&results, &root, &RulesConfig::default()));
+        codeclimate_findings_to_value(&build_codeclimate(&results, &root, &RulesConfig::default()));
     let json_str = serde_json::to_string_pretty(&cc).expect("should serialize");
     insta::assert_snapshot!("codeclimate_package_cycles_only", json_str);
 }
@@ -2542,6 +2228,7 @@ fn sarif_type_only_deps_snapshot() {
                 package_name: "zod".to_string(),
                 path: root.join("package.json"),
                 line: 8,
+                declared_and_imported_in: Vec::new(),
             },
         ));
     let sarif = build_sarif(&results, &root, &RulesConfig::default());
@@ -2560,6 +2247,7 @@ fn compact_type_only_deps_snapshot() {
                 package_name: "zod".to_string(),
                 path: root.join("package.json"),
                 line: 8,
+                declared_and_imported_in: Vec::new(),
             },
         ));
     let lines = build_compact_lines(&results, &root);
@@ -2914,6 +2602,7 @@ fn markdown_type_only_deps_only_snapshot() {
                 package_name: "zod".to_string(),
                 path: root.join("package.json"),
                 line: 8,
+                declared_and_imported_in: Vec::new(),
             },
         ));
     let output = build_markdown(&results, &root);
@@ -2957,98 +2646,6 @@ fn markdown_workspace_dep_snapshot() {
         }));
     let output = build_markdown(&results, &root);
     insta::assert_snapshot!("markdown_workspace_deps", output);
-}
-
-/// Build a minimal health report with one finding for snapshot tests.
-fn sample_health_report(root: &Path) -> HealthReport {
-    let action_ctx = fallow_output::HealthActionContext {
-        opts: fallow_output::HealthActionOptions::default(),
-        max_cyclomatic_threshold: 20,
-        max_cognitive_threshold: 15,
-        max_crap_threshold: 30.0,
-        crap_refactor_band: 5,
-    };
-    HealthReport {
-        sections: None,
-        mutation: None,
-        findings: vec![fallow_output::HealthFinding::with_actions(
-            ComplexityViolation {
-                path: root.join("src/complex.ts"),
-                name: "processData".to_string(),
-                line: 42,
-                col: 0,
-                cyclomatic: 25,
-                standard_cyclomatic: None,
-                cognitive: 30,
-                line_count: 120,
-                param_count: 0,
-                react_hook_count: 0,
-                react_jsx_max_depth: 0,
-                react_prop_count: 0,
-                react_hook_profile: None,
-                exceeded: ExceededThreshold::Both,
-                effective_severity: None,
-                severity: FindingSeverity::High,
-                crap: None,
-                mutation: None,
-                coverage_pct: None,
-                coverage_tier: None,
-                coverage_source: None,
-                inherited_from: None,
-                component_rollup: None,
-                contributions: Vec::new(),
-                effective_thresholds: None,
-                threshold_source: None,
-                max_file_lines: None,
-            },
-            &action_ctx,
-        )],
-        summary: HealthSummary {
-            files_analyzed: 50,
-            functions_analyzed: 200,
-            functions_above_threshold: 1,
-            max_cyclomatic_threshold: 20,
-            cyclomatic_policy: None,
-            max_cognitive_threshold: 15,
-            max_crap_threshold: 30.0,
-            max_unit_size_threshold: 60,
-            max_file_lines_threshold: None,
-            files_scored: None,
-            average_maintainability: None,
-            coverage_model: None,
-            coverage_input_format: None,
-            coverage_source_consistency: None,
-            istanbul_matched: None,
-            istanbul_files_matched: None,
-            istanbul_files_total: None,
-            istanbul_total: None,
-            severity_critical_count: 0,
-            severity_high_count: 1,
-            severity_moderate_count: 0,
-            baseline_staleness: None,
-        },
-        vital_signs: None,
-        health_score: None,
-        file_scores: vec![],
-        coverage_gaps: None,
-        threshold_overrides: vec![],
-        prop_drilling_chains: vec![],
-        hotspots: vec![],
-        hotspot_summary: None,
-        change_coupling: None,
-        large_functions: vec![],
-        targets: vec![],
-        target_thresholds: None,
-        health_trend: None,
-        runtime_coverage: None,
-        coverage_intelligence: None,
-        actions_meta: None,
-        framework_health: None,
-        css_analytics: None,
-        styling_health: None,
-        styling_findings: vec![],
-        render_fan_in_top: rustc_hash::FxHashMap::default(),
-    }
 }
 
 fn health_report_with_runtime_coverage(root: &Path) -> HealthReport {
@@ -3129,6 +2726,7 @@ fn health_report_with_runtime_coverage(root: &Path) -> HealthReport {
         hot_paths: vec![RuntimeCoverageHotPath {
             cloud_context: None,
             id: "fallow:hot:cafebabe".to_string(),
+            legacy_id: None,
             stable_id: Some("fallow:fn:00000002".to_string()),
             path: root.join("src/hot.ts"),
             function: "hotPath".to_string(),
@@ -3279,7 +2877,7 @@ fn sarif_health_with_coverage_intelligence_snapshot() {
 fn codeclimate_health_with_coverage_intelligence_snapshot() {
     let root = PathBuf::from("/project");
     let report = health_report_with_coverage_intelligence(&root);
-    let cc = codeclimate_issues_to_value(&build_health_codeclimate(&report, &root));
+    let cc = codeclimate_findings_to_value(&build_health_codeclimate(&report, &root));
     let json_str = serde_json::to_string_pretty(&cc).expect("should serialize");
     insta::assert_snapshot!("codeclimate_health_with_coverage_intelligence", json_str);
 }
@@ -3287,15 +2885,13 @@ fn codeclimate_health_with_coverage_intelligence_snapshot() {
 /// Build an empty health report (no findings).
 fn empty_health_report() -> HealthReport {
     HealthReport {
-        sections: None,
-        mutation: None,
-        findings: vec![],
         summary: HealthSummary {
             files_analyzed: 50,
             functions_analyzed: 200,
             functions_above_threshold: 0,
             max_cyclomatic_threshold: 20,
             cyclomatic_policy: None,
+            crap_coverage: None,
             max_cognitive_threshold: 15,
             max_crap_threshold: 30.0,
             max_unit_size_threshold: 60,
@@ -3314,27 +2910,7 @@ fn empty_health_report() -> HealthReport {
             severity_moderate_count: 0,
             baseline_staleness: None,
         },
-        vital_signs: None,
-        health_score: None,
-        file_scores: vec![],
-        coverage_gaps: None,
-        threshold_overrides: vec![],
-        prop_drilling_chains: vec![],
-        hotspots: vec![],
-        hotspot_summary: None,
-        change_coupling: None,
-        large_functions: vec![],
-        targets: vec![],
-        target_thresholds: None,
-        health_trend: None,
-        runtime_coverage: None,
-        coverage_intelligence: None,
-        actions_meta: None,
-        framework_health: None,
-        css_analytics: None,
-        styling_health: None,
-        styling_findings: vec![],
-        render_fan_in_top: rustc_hash::FxHashMap::default(),
+        ..HealthReport::default()
     }
 }
 
@@ -3415,7 +2991,7 @@ fn sarif_health_empty_snapshot() {
 fn codeclimate_health_output_snapshot() {
     let root = PathBuf::from("/project");
     let report = sample_health_report(&root);
-    let cc = codeclimate_issues_to_value(&build_health_codeclimate(&report, &root));
+    let cc = codeclimate_findings_to_value(&build_health_codeclimate(&report, &root));
     let json_str = serde_json::to_string_pretty(&cc).expect("should serialize");
     insta::assert_snapshot!("codeclimate_health_output", json_str);
 }
@@ -3424,7 +3000,7 @@ fn codeclimate_health_output_snapshot() {
 fn codeclimate_health_empty_snapshot() {
     let root = PathBuf::from("/project");
     let report = empty_health_report();
-    let cc = codeclimate_issues_to_value(&build_health_codeclimate(&report, &root));
+    let cc = codeclimate_findings_to_value(&build_health_codeclimate(&report, &root));
     let json_str = serde_json::to_string_pretty(&cc).expect("should serialize");
     insta::assert_snapshot!("codeclimate_health_empty", json_str);
 }
@@ -3453,7 +3029,7 @@ fn sarif_health_with_runtime_coverage_snapshot() {
 fn codeclimate_health_with_runtime_coverage_snapshot() {
     let root = PathBuf::from("/project");
     let report = health_report_with_runtime_coverage(&root);
-    let cc = codeclimate_issues_to_value(&build_health_codeclimate(&report, &root));
+    let cc = codeclimate_findings_to_value(&build_health_codeclimate(&report, &root));
     let json_str = serde_json::to_string_pretty(&cc).expect("should serialize");
     insta::assert_snapshot!("codeclimate_health_with_runtime_coverage", json_str);
 }
@@ -3483,6 +3059,7 @@ fn health_report_with_coverage_gaps(root: &Path) -> HealthReport {
             file_coverage_pct: 62.5,
             untested_files: 2,
             untested_exports: 1,
+            mocked_seams: 0,
         },
         files: vec![
             UntestedFileFinding::with_actions(
@@ -3509,6 +3086,7 @@ fn health_report_with_coverage_gaps(root: &Path) -> HealthReport {
             },
             root,
         )],
+        mocked_seams: Vec::new(),
     });
     report
 }
@@ -3590,7 +3168,7 @@ fn sarif_health_with_score_snapshot() {
 fn codeclimate_health_with_score_snapshot() {
     let root = PathBuf::from("/project");
     let report = health_report_with_score(&root);
-    let cc = codeclimate_issues_to_value(&build_health_codeclimate(&report, &root));
+    let cc = codeclimate_findings_to_value(&build_health_codeclimate(&report, &root));
     let json_str = serde_json::to_string_pretty(&cc).expect("should serialize");
     insta::assert_snapshot!("codeclimate_health_with_score", json_str);
 }
@@ -3689,6 +3267,8 @@ fn sample_duplication_report(root: &Path) -> DuplicationReport {
                     fragment:
                         "function validate(input) {\n  if (!input) return false;\n  return true;\n}"
                             .to_string(),
+                    added: None,
+                    token_end: None,
                 },
                 CloneInstance {
                     is_symlink: false,
@@ -3700,14 +3280,14 @@ fn sample_duplication_report(root: &Path) -> DuplicationReport {
                     fragment:
                         "function validate(input) {\n  if (!input) return false;\n  return true;\n}"
                             .to_string(),
+                    added: None,
+                    token_end: None,
                 },
             ],
             token_count: 25,
             line_count: 11,
-            similarity: None,
+            ..Default::default()
         }],
-        clone_families: vec![],
-        mirrored_directories: vec![],
         stats: DuplicationStats {
             total_files: 100,
             files_with_clones: 2,
@@ -3720,9 +3300,11 @@ fn sample_duplication_report(root: &Path) -> DuplicationReport {
             clone_instances: 2,
             duplication_percentage: 0.22,
             clone_groups_below_min_occurrences: 0,
+            clone_groups_below_test_minimum: 0,
             clone_groups_ignored: 0,
             near_candidates_skipped: 0,
         },
+        ..DuplicationReport::default()
     }
 }
 
@@ -3746,7 +3328,9 @@ fn markdown_duplication_empty_snapshot() {
 fn codeclimate_duplication_output_snapshot() {
     let root = PathBuf::from("/project");
     let report = sample_duplication_report(&root);
-    let cc = codeclimate_issues_to_value(&build_duplication_codeclimate(&report, &root));
+    let cc = codeclimate_findings_to_value(&build_duplication_codeclimate::<EngineCloneMetadata>(
+        &report, &root,
+    ));
     let json_str = serde_json::to_string_pretty(&cc).expect("should serialize");
     insta::assert_snapshot!("codeclimate_duplication_output", json_str);
 }
@@ -3755,7 +3339,9 @@ fn codeclimate_duplication_output_snapshot() {
 fn codeclimate_duplication_empty_snapshot() {
     let root = PathBuf::from("/project");
     let report = DuplicationReport::default();
-    let cc = codeclimate_issues_to_value(&build_duplication_codeclimate(&report, &root));
+    let cc = codeclimate_findings_to_value(&build_duplication_codeclimate::<EngineCloneMetadata>(
+        &report, &root,
+    ));
     let json_str = serde_json::to_string_pretty(&cc).expect("should serialize");
     insta::assert_snapshot!("codeclimate_duplication_empty", json_str);
 }
@@ -3774,6 +3360,8 @@ fn sample_grouped_duplication_report(root: &Path) -> DuplicationReport {
                         start_col: 0,
                         end_col: 1,
                         fragment: "function a() { return 1; }".to_string(),
+                        added: None,
+                        token_end: None,
                     },
                     CloneInstance {
                         is_symlink: false,
@@ -3783,6 +3371,8 @@ fn sample_grouped_duplication_report(root: &Path) -> DuplicationReport {
                         start_col: 0,
                         end_col: 1,
                         fragment: "function a() { return 1; }".to_string(),
+                        added: None,
+                        token_end: None,
                     },
                     CloneInstance {
                         is_symlink: false,
@@ -3792,11 +3382,14 @@ fn sample_grouped_duplication_report(root: &Path) -> DuplicationReport {
                         start_col: 0,
                         end_col: 1,
                         fragment: "function a() { return 1; }".to_string(),
+                        added: None,
+                        token_end: None,
                     },
                 ],
                 token_count: 25,
                 line_count: 11,
                 similarity: None,
+                ..Default::default()
             },
             CloneGroup {
                 instances: vec![
@@ -3808,6 +3401,8 @@ fn sample_grouped_duplication_report(root: &Path) -> DuplicationReport {
                         start_col: 0,
                         end_col: 1,
                         fragment: "const x = 1;".to_string(),
+                        added: None,
+                        token_end: None,
                     },
                     CloneInstance {
                         is_symlink: false,
@@ -3817,15 +3412,16 @@ fn sample_grouped_duplication_report(root: &Path) -> DuplicationReport {
                         start_col: 0,
                         end_col: 1,
                         fragment: "const x = 1;".to_string(),
+                        added: None,
+                        token_end: None,
                     },
                 ],
                 token_count: 18,
                 line_count: 8,
                 similarity: None,
+                ..Default::default()
             },
         ],
-        clone_families: vec![],
-        mirrored_directories: vec![],
         stats: DuplicationStats {
             total_files: 100,
             files_with_clones: 5,
@@ -3838,9 +3434,11 @@ fn sample_grouped_duplication_report(root: &Path) -> DuplicationReport {
             clone_instances: 5,
             duplication_percentage: 0.7,
             clone_groups_below_min_occurrences: 0,
+            clone_groups_below_test_minimum: 0,
             clone_groups_ignored: 0,
             near_candidates_skipped: 0,
         },
+        ..DuplicationReport::default()
     }
 }
 
@@ -3849,8 +3447,9 @@ fn grouped_duplication_json_directory_snapshot() {
     let root = PathBuf::from("/project");
     let report = sample_grouped_duplication_report(&root);
     let resolver = fallow_cli::report::OwnershipResolver::Directory;
-    let grouping =
-        fallow_cli::report::dupes_grouping::build_duplication_grouping(&report, &root, &resolver);
+    let grouping = fallow_cli::report::duplication_grouping::build_duplication_grouping(
+        &report, &root, &resolver,
+    );
     let value = api_grouped_duplication_json_document(
         &report,
         &grouping,
@@ -3871,34 +3470,31 @@ fn grouped_duplication_json_directory_snapshot() {
 
 #[test]
 fn grouped_duplication_codeclimate_directory_snapshot() {
-    let root = PathBuf::from("/project");
-    let report = sample_grouped_duplication_report(&root);
+    let project = tempfile::tempdir().expect("project root");
+    let root = project.path();
+    let report = sample_grouped_duplication_report(root);
     let resolver = fallow_cli::report::OwnershipResolver::Directory;
-    let mut issues = build_duplication_codeclimate(&report, &root);
-    let mut path_to_owner = rustc_hash::FxHashMap::<String, String>::default();
-    for group in &report.clone_groups {
-        let owner = fallow_cli::report::dupes_grouping::largest_owner(group, &root, &resolver);
-        for instance in &group.instances {
-            let rel = instance
-                .file
-                .strip_prefix(&root)
-                .unwrap_or(&instance.file)
-                .to_string_lossy()
-                .replace('\\', "/");
-            path_to_owner.insert(rel, owner.clone());
-        }
-    }
-    fallow_output::annotate_codeclimate_issues(
-        &mut issues,
-        fallow_output::CodeClimateAnnotationField::Group,
-        |path| {
-            path_to_owner
-                .get(path)
-                .cloned()
-                .unwrap_or_else(|| "(unowned)".to_string())
-        },
+    let grouping = fallow_cli::report::duplication_grouping::build_duplication_grouping(
+        &report, root, &resolver,
     );
-    let value = codeclimate_issues_to_value(&issues);
+    let saved =
+        api_grouped_duplication_json_document(&report, &grouping, root, Duration::ZERO, false)
+            .expect("serialize duplication report");
+    let path = root.join("duplication.json");
+    std::fs::write(&path, saved.to_string()).expect("save duplication report");
+    let rendered = crate::common::run_fallow_in_root(
+        "report",
+        root,
+        &[
+            "--from",
+            path.to_str().expect("path"),
+            "--group-by",
+            "directory",
+            "--format",
+            "codeclimate",
+        ],
+    );
+    let value = crate::common::parse_json(&rendered);
     let json_str = serde_json::to_string_pretty(&value).expect("should serialize");
     insta::assert_snapshot!("grouped_duplication_codeclimate_directory", json_str);
 }

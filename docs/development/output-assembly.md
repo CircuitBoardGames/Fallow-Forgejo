@@ -1,0 +1,94 @@
+# Output assembly outside `crates/output`
+
+`fallow-output` owns the typed output contracts: the envelope types, the
+schema, and the shared format builders. Some output is still built in other
+crates. This page lists each such site, what it builds, and the verdict for
+it. Read it before you change a JSON, SARIF, CodeClimate, Markdown, compact
+or editor output, so that you change the site that builds it.
+
+A verdict is one of these:
+
+- **stays**: the site owns a fact that only its surface has.
+- **move**: the builder belongs in `fallow-output`. An issue tracks a move
+  with a known need. A move without a known need waits until a change
+  touches the site.
+- **contract decision**: the move changes output that a user can see, so the
+  maintainer decides the shape first.
+
+The line numbers are the entry points at the time of writing. Search for the
+function name when a line moved.
+
+## JSON envelopes
+
+`crates/output/src/wire.rs` owns the report header, section names, finding
+shape, rule counts and root metadata. Apply `into_report` after the analysis
+has attached attribution and converted paths to project-relative paths.
+`read_report` checks the protocol and counts before it gives the saved
+report to the same renderers as a live analysis.
+
+`fallow-output` builds the check, duplication, combined, audit and list
+documents and their groups. The adapters in `crates/engine/src/programmatic/runtime_json.rs`
+supply engine data, such as clone fingerprints and the audit base snapshot.
+Keep those dependencies in the API. CLI, MCP and Node consumers use the
+same projection at the JSON boundary.
+
+## Text and CodeClimate formats
+
+`fallow-output` builds Markdown, compact text and CodeClimate reports.
+`crates/engine/src/clone_metadata.rs` supplies fingerprints and names for
+duplication reports. The formatters take this information through the
+`CloneMetadata` trait in `crates/output/src/duplication_output.rs`.
+
+## Saved-envelope renderers of `fallow report --from`
+
+`crates/output/src/wire.rs` sets `summary.total_findings` to the sum of
+`summary.by_rule`. The combined and audit roots sum the section counts.
+`--changed-files` reads a JSON array of paths relative to the project root,
+applies the engine scope and records it in `_meta.scope`. It keeps each finding
+of an audit report, because the audit already limited its findings to the
+change, and adds no `_meta.scope`. The CLI rebuilds the counts and keeps the
+exit code of the analysis. It renders a saved
+`fix` report with the same summary renderer as a live preview.
+
+| Site | What it builds | Verdict |
+|---|---|---|
+| `crates/cli/src/report/sarif.rs:225` (`print_envelope_sarif_with_config`) | SARIF from a saved envelope | stays in the CLI |
+| `crates/cli/src/report/sarif_mutation.rs` (`append_mutation_run`, `print_mutation_sarif`) | the mutation SARIF run from the JSON report | input in the CLI; run from `fallow_output::mutation_sarif_document` |
+| `crates/cli/src/report/codeclimate.rs:65` (`print_envelope_codeclimate_with_config`) | CodeClimate from a saved envelope | stays in the CLI |
+| `crates/cli/src/report/markdown.rs:114` (`print_saved_markdown`) | Markdown from a saved envelope | stays in the CLI |
+
+`fallow report` is a CLI command. These renderers read a JSON file, not an
+analysis result, and only the CLI has that input.
+
+## Sentences from envelope members
+
+| Site | What it builds | Verdict |
+|---|---|---|
+| `crates/output/src/verdict_facts.rs` (`read_gate_verdicts`, `read_request_verdicts`, `read_baseline_verdict`, `EmptyScope`, `gate_number_text`) | the facts of a verdict: which gates an envelope reports, the enforced default, the gate number text, the requests that applied over an empty scope, and the facts of each loaded baseline | owned by `fallow-output` |
+| `crates/cli/src/report/gate_outcome_text.rs` (`summary_line`, `gate_rows`, `exit_reason_line`) | the CLI gate lines from `gate_outcomes` | sentences stay in the CLI; facts from `verdict_facts` |
+| `crates/cli/src/report/request_outcome_text.rs` (`summary_line`) | the CLI request lines from `request_outcomes` | sentences stay in the CLI; facts from `verdict_facts` |
+| `crates/cli/src/report/baseline_advisory_text.rs` (`advisory_line`) | the stale baseline advisory from `baseline_staleness` | sentences stay in the CLI; facts from `verdict_facts` |
+| `crates/mcp/src/tools/mod.rs` | The CLI report in `structuredContent` | Read `exit_code` and `gate_outcomes` directly. |
+
+The MCP server keeps the CLI verdict fields. The CLI uses `fallow-output`
+to format each verdict.
+
+- A gate number shows two decimals at most, and a whole number shows no
+  fraction. The mutation score shows one decimal, rounded down. An observed
+  number that differs from its threshold never shows as equal to it: the
+  text then shows more decimals, for example `5.004` against `5`.
+- A gate entry without `enforced` reports as not enforced.
+- A baseline reads `warning`, `gate_trips`, the entry counts,
+  `change_scoped`, `unrecognised_format` and `scope_reasons` with one set of
+  defaults. A `saved_by` value that is not a kebab-case command name reads as
+  absent.
+- Only a change scope (`changed-since`, `diff-filter`) that applied over an
+  empty scope gets the advice to check the diff or the base ref.
+
+## Surface-owned members and text
+
+| Site | What it builds | Verdict |
+|---|---|---|
+| `crates/cli/src/report/json.rs:143` (`check_output_meta`) | the `_meta` member of the CLI JSON | stays; it picks a builder of `fallow-output` (`check_meta`, `architecture_meta`), and the programmatic JSON has `_meta` too |
+| `crates/lsp/src/diagnostics/unused.rs`, `structural.rs`, `quality.rs` and the other files in `crates/lsp/src/diagnostics/` | the message text of each editor diagnostic | a shared message source later; no known need |
+| `action/scripts/analyze.sh` | the baseline advisory of the GitHub Action, read with `jq` | out of scope: the Action reads the envelope with shell tools |

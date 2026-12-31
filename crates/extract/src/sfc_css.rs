@@ -12,19 +12,10 @@
 
 use std::sync::LazyLock;
 
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 
-use crate::ExportName;
-use crate::css::extract_css_module_exports;
-
-/// Matches `<style ...>BODY</style>` blocks, capturing the opening-tag
-/// attributes and the body. Mirrors the SFC style scanner: handles `>` inside
-/// quoted attribute values.
-static STYLE_BLOCK_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
-    crate::static_regex(
-        r#"(?is)<style\b(?P<attrs>(?:[^>"']|"[^"]*"|'[^']*')*)>(?P<body>[\s\S]*?)</style>"#,
-    )
-});
+use crate::css::extract_css_class_occurrences;
+use crate::sfc_blocks::style_blocks;
 
 /// Returns `true` when an opening-`<style>` attribute string carries a bare
 /// `scoped` attribute.
@@ -78,44 +69,108 @@ fn block_escapes_scope(body: &str) -> bool {
         || body.contains("@apply")
 }
 
+/// One unused `<style scoped>` class definition occurrence in an SFC.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScopedUnusedClass {
+    /// Class name without a leading dot.
+    pub name: String,
+    /// 1-based line of this class definition in the SFC source.
+    pub line: u32,
+}
+
+/// The scoped classes of one SFC that appear nowhere else in the component.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScopedUnusedClasses {
+    /// The class names, sorted.
+    pub classes: Vec<String>,
+    /// The 1-based line of the first definition of one of the classes in the
+    /// SFC source.
+    pub line: u32,
+    /// Each unused class occurrence with its 1-based line, sorted by `(name, line)`.
+    pub definitions: Vec<ScopedUnusedClass>,
+}
+
 /// Returns class names defined in `<style scoped>` blocks of an SFC that appear
 /// nowhere else in the component (cleanup candidates), sorted. Returns an empty
 /// vec when the source has no analyzable scoped block.
 #[must_use]
 pub fn scoped_unused_classes(source: &str) -> Vec<String> {
-    let mut scoped_classes: FxHashSet<String> = FxHashSet::default();
+    scoped_unused_classes_at(source).map_or_else(Vec::new, |found| found.classes)
+}
+
+/// [`scoped_unused_classes`] with the line of the first definition. `None`
+/// when no scoped class is unused.
+#[must_use]
+pub fn scoped_unused_classes_at(source: &str) -> Option<ScopedUnusedClasses> {
+    // Byte offsets in `source` of every definition of each class.
+    let mut scoped_classes: FxHashMap<String, Vec<usize>> = FxHashMap::default();
     // Byte ranges of every `<style>` block, blanked out of the search text so a
     // class's own definition does not count as a use of itself.
     let mut style_ranges: Vec<(usize, usize)> = Vec::new();
 
-    for caps in STYLE_BLOCK_RE.captures_iter(source) {
-        if let Some(whole) = caps.get(0) {
-            style_ranges.push((whole.start(), whole.end()));
-        }
-        let attrs = caps.name("attrs").map_or("", |m| m.as_str());
-        let body = caps.name("body").map_or("", |m| m.as_str());
+    for block in style_blocks(source) {
+        style_ranges.push((block.span.start, block.span.end));
+        let attrs = &source[block.attrs];
+        let body = &source[block.body.clone()];
         if !has_scoped_attr(attrs) || has_non_css_lang(attrs) || block_escapes_scope(body) {
             continue;
         }
-        for export in extract_css_module_exports(body, false) {
-            if let ExportName::Named(name) = export.name {
-                scoped_classes.insert(name);
-            }
+        for (name, rel_offset) in extract_css_class_occurrences(body, false) {
+            let offset = block.body.start + rel_offset as usize;
+            scoped_classes.entry(name).or_default().push(offset);
         }
     }
 
     if scoped_classes.is_empty() {
-        return Vec::new();
+        return None;
     }
 
     let search = blank_ranges(source, &style_ranges);
     let transition_classes = vue_transition_classes(&search);
-    let mut candidates: Vec<String> = scoped_classes
+    let mut candidates: Vec<(String, Vec<usize>)> = scoped_classes
         .into_iter()
-        .filter(|class| !transition_classes.contains(class) && !class_token_appears(&search, class))
+        .filter(|(class, _)| {
+            !transition_classes.contains(class) && !class_token_appears(&search, class)
+        })
         .collect();
-    candidates.sort_unstable();
-    candidates
+    let first_offset = candidates
+        .iter()
+        .flat_map(|(_, offsets)| offsets.iter().copied())
+        .min()?;
+    candidates.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    let line_offsets = fallow_types::extract::compute_line_offsets(source);
+    let (line, _) = fallow_types::extract::byte_offset_to_line_col(
+        &line_offsets,
+        u32::try_from(first_offset).unwrap_or(u32::MAX),
+    );
+    let mut classes = Vec::with_capacity(candidates.len());
+    let mut definitions = Vec::with_capacity(candidates.len());
+    for (class, offsets) in candidates {
+        classes.push(class.clone());
+        let mut class_lines: Vec<u32> = offsets
+            .into_iter()
+            .map(|offset| {
+                fallow_types::extract::byte_offset_to_line_col(
+                    &line_offsets,
+                    u32::try_from(offset).unwrap_or(u32::MAX),
+                )
+                .0
+            })
+            .collect();
+        class_lines.sort_unstable();
+        class_lines.dedup();
+        for class_line in class_lines {
+            definitions.push(ScopedUnusedClass {
+                name: class.clone(),
+                line: class_line,
+            });
+        }
+    }
+    Some(ScopedUnusedClasses {
+        classes,
+        line,
+        definitions,
+    })
 }
 
 /// Matches an opening Vue `<Transition>` / `<TransitionGroup>` tag in
@@ -279,6 +334,15 @@ pub fn sfc_preprocessor_virtual_stylesheet(source: &str) -> Option<String> {
     virtual_stylesheet(source, has_preprocessor_lang)
 }
 
+/// Return non-CSS style bodies (such as `lang="postcss"` or `lang="stylus"`)
+/// that neither the CSS nor the Sass/Less virtual stylesheet lowers.
+pub fn non_css_style_bodies(source: &str) -> impl Iterator<Item = &str> {
+    style_blocks(source).into_iter().filter_map(|block| {
+        let attrs = &source[block.attrs];
+        (has_non_css_lang(attrs) && !has_preprocessor_lang(attrs)).then(|| &source[block.body])
+    })
+}
+
 /// Build a virtual stylesheet from the `<style>` blocks whose opening-tag
 /// attribute string satisfies `keep`. Each kept body is placed at its real line
 /// in the SFC via blank-line padding, so CSS metric line numbers map straight
@@ -291,16 +355,13 @@ fn virtual_stylesheet(source: &str, keep: impl Fn(&str) -> bool) -> Option<Strin
     let mut out = String::new();
     let mut current_line: usize = 1;
     let mut found = false;
-    for caps in STYLE_BLOCK_RE.captures_iter(source) {
-        let attrs = caps.name("attrs").map_or("", |m| m.as_str());
-        if !keep(attrs) {
+    for block in style_blocks(source) {
+        if !keep(&source[block.attrs]) {
             continue;
         }
-        let Some(body) = caps.name("body") else {
-            continue;
-        };
+        let body = &source[block.body.clone()];
         found = true;
-        let block_line = 1 + source[..body.start()]
+        let block_line = 1 + source[..block.body.start]
             .bytes()
             .filter(|&b| b == b'\n')
             .count();
@@ -308,8 +369,8 @@ fn virtual_stylesheet(source: &str, keep: impl Fn(&str) -> bool) -> Option<Strin
             out.push('\n');
             current_line += 1;
         }
-        out.push_str(body.as_str());
-        current_line += body.as_str().bytes().filter(|&b| b == b'\n').count();
+        out.push_str(body);
+        current_line += body.bytes().filter(|&b| b == b'\n').count();
     }
     found.then_some(out)
 }
@@ -366,12 +427,29 @@ mod tests {
     use super::*;
 
     #[test]
-    fn flags_unused_scoped_class() {
-        let dead = scoped_unused_classes(
-            "<template><div class=\"used\"></div></template>\n\
-             <style scoped>.used { color: red; } .dead { color: blue; }</style>",
+    fn scoped_unused_classes_have_the_line_of_the_first_definition() {
+        let found = scoped_unused_classes_at(
+            "<template>\n  <div class=\"card\"></div>\n</template>\n\n<style scoped>\n\
+             .card {\n  padding: 16px;\n}\n.card__badge {\n  color: green;\n}\n\
+             .card__old {\n  color: red;\n}\n</style>\n",
+        )
+        .expect("two classes are unused");
+        assert_eq!(found.classes, vec!["card__badge", "card__old"]);
+        assert_eq!(found.line, 9);
+        assert_eq!(
+            found.definitions,
+            vec![
+                ScopedUnusedClass {
+                    name: "card__badge".to_string(),
+                    line: 9,
+                },
+                ScopedUnusedClass {
+                    name: "card__old".to_string(),
+                    line: 12,
+                },
+            ]
         );
-        assert_eq!(dead, vec!["dead".to_string()]);
+        assert!(scoped_unused_classes_at("<style scoped>.a {}</style><p class=\"a\">").is_none());
     }
 
     #[test]

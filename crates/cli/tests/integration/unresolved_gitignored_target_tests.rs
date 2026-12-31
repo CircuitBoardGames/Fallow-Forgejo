@@ -6,7 +6,7 @@
 
 use std::path::Path;
 
-use crate::common::{copy_fixture, git, parse_json, run_fallow_in_root};
+use crate::common::{copy_fixture, git, run_fallow_in_root};
 
 const FIXTURE: &str = "unresolved-gitignored-target";
 
@@ -18,9 +18,14 @@ fn unresolved_imports(root: &Path) -> Vec<(String, String)> {
 /// The unresolved-import findings of a run with the extra `args`, sorted.
 fn unresolved_imports_with(root: &Path, args: &[&str]) -> Vec<(String, String)> {
     let mut all_args = args.to_vec();
-    all_args.extend(["--format", "json", "--quiet", "--unresolved-imports"]);
+    all_args.extend([
+        "--format",
+        "json",
+        "--quiet",
+        "--only-rules=unresolved-import",
+    ]);
     let out = run_fallow_in_root("dead-code", root, &all_args);
-    let json = parse_json(&out);
+    let json = crate::common::parse_analysis(&out);
     let mut pairs: Vec<(String, String)> = json["unresolved_imports"]
         .as_array()
         .expect("unresolved_imports array")
@@ -40,8 +45,8 @@ fn pair(path: &str, specifier: &str) -> (String, String) {
     (path.to_owned(), specifier.to_owned())
 }
 
-/// Every relative import in the fixture, as the analysis reports it when no
-/// gitignore rule applies.
+/// Every relative and tsconfig alias import in the fixture, as the analysis
+/// reports it when no gitignore rule applies.
 fn all_fixture_imports() -> Vec<(String, String)> {
     vec![
         pair("lib/helper.ts", "./generated/client"),
@@ -49,6 +54,17 @@ fn all_fixture_imports() -> Vec<(String, String)> {
         pair("src/index.ts", "../dist/out.js"),
         pair("src/index.ts", "../lib/generated/client"),
         pair("src/index.ts", "./missing"),
+        pair("src/routes.ts", "@/.next/types/routes"),
+        pair("src/routes.ts", "@/src/missing-alias"),
+    ]
+}
+
+/// The findings of the fixture when its gitignore rules apply: only the
+/// missing targets that no rule ignores.
+fn not_ignored_fixture_imports() -> Vec<(String, String)> {
+    vec![
+        pair("src/index.ts", "./missing"),
+        pair("src/routes.ts", "@/src/missing-alias"),
     ]
 }
 
@@ -59,9 +75,25 @@ fn relative_import_of_missing_gitignored_path_is_not_unresolved() {
 
     assert_eq!(
         unresolved_imports(dir.path()),
-        vec![pair("src/index.ts", "./missing")],
+        not_ignored_fixture_imports(),
         "a missing target below a gitignored directory is build output, \
          but a missing target that no rule ignores stays unresolved"
+    );
+}
+
+#[test]
+fn alias_import_of_missing_gitignored_path_stays_silent_on_a_cache_hit() {
+    let dir = copy_fixture(FIXTURE);
+    git(dir.path(), &["init", "-q"]);
+
+    assert_eq!(
+        unresolved_imports_with(dir.path(), &[]),
+        not_ignored_fixture_imports()
+    );
+    assert_eq!(
+        unresolved_imports_with(dir.path(), &[]),
+        not_ignored_fixture_imports(),
+        "the second run restores the resolved graph from the cache"
     );
 }
 
@@ -151,7 +183,7 @@ fn workspace_subpath_export_keeps_dependency_findings() {
         dir.path(),
         &["--no-cache", "--format", "json", "--quiet"],
     );
-    let json = parse_json(&out);
+    let json = crate::common::parse_analysis(&out);
     for kind in ["unused_dependencies", "unlisted_dependencies"] {
         assert_eq!(
             json[kind].as_array().map(Vec::len),

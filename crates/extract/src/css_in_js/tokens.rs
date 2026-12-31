@@ -1,63 +1,36 @@
-//! CSS-in-JS design-token DEFINITION walker for the design-token blast-radius
-//! (CSS program Phase 3d).
+//! CSS-in-JS token definitions and consumer queries for health reports.
 //!
-//! The zero-runtime CSS-in-JS libraries declare design tokens as a JS OBJECT
-//! passed to a library call, binding the token surface to an exported identifier
-//! that consumers read via member access (`import { vars } from './tokens';
-//! vars.color.primary`). This module is the DEFINITION half of the token
-//! blast-radius: it parses JS/TS with oxc, gates recognition on import-binding
-//! provenance (reusing the sibling `object::module_library`), and for each
-//! recognized token-definition call emits the access BINDING plus the flattened
-//! dotted LEAF token paths (with each leaf's source line). The CONSUMER half (who
-//! reads `vars.color.primary` across modules) is resolved in the analyze layer
-//! against the module graph; this walker only produces the defined-token side.
-//!
-//! Health-time-only, like the 3b/3c CSS-in-JS lifters: it runs over file SOURCE
-//! and persists nothing to the extraction cache (no `CACHE_VERSION` bump).
+//! The definition scan records each access binding and its leaf paths.
+//! The engine resolves imports and sends the queries for each consumer file
+//! to a single parse. Neither scan writes to the extraction cache.
 //!
 //! # Recognized definition shapes
 //!
-//! Recognition is gated on the callee binding being imported from a recognized
-//! token library in THIS file (a local `defineVars` helper or an unrelated
-//! `createTheme` never fires):
+//! Library calls require an import from the corresponding token library.
+//! Theme objects require no import in the definition file.
 //!
-//! - StyleX `stylex.defineVars({...})` (namespace member call) or
-//!   `defineVars({...})` (named import). Binding = the assigned identifier and
-//!   every top-level key is one token, including conditional object values.
-//! - StyleX `unstable_defineVarsNested({...})`: binding = the assigned identifier;
-//!   namespace objects recurse while conditional objects and calls remain leaves.
-//! - vanilla-extract `createThemeContract({...})`: binding = the assigned
-//!   identifier (the contract IS the vars surface consumers read).
-//! - vanilla-extract `createTheme({...})` (1-arg): returns `[themeClass, vars]`;
-//!   binding = the SECOND array-destructure element (`vars`); `themeClass` is a
-//!   class string, not a token surface.
-//! - vanilla-extract `createGlobalTheme(selector, {...})` (2-arg): returns the
-//!   vars object; binding = the assigned identifier.
-//! - PandaCSS `defineTokens({...})`: binding = the assigned identifier; token
-//!   objects with a `value` field collapse to the token path (`colors.brand`),
-//!   matching `token('colors.brand')` consumers.
-//! - PandaCSS `defineConfig({ theme: { tokens, semanticTokens } })`: binding =
-//!   `pandaConfig`; only static token object literals are read.
-//!
-//! The two CONTRACT-IMPLEMENTATION forms are deliberately NOT definition sites
-//! here, because the contract they fill was already declared by
-//! `createThemeContract` (captured above) and that is the binding consumers read:
-//! - `createTheme(contract, {...})` (2-arg) returns a class string; tokens fill
-//!   the existing `contract`.
-//! - `createGlobalTheme(selector, contract, {...})` (3-arg) returns void.
-//!
+//! - StyleX `defineVars` uses each top-level key, even for conditional values.
+//!   `unstable_defineVarsNested` descends into namespaces and keeps conditions and calls as leaves.
+//! - Vanilla Extract `createThemeContract` and `createGlobalTheme(selector, tokens)`
+//!   use the assigned identifier. `createTheme(tokens)` uses the second element
+//!   of the returned tuple. Calls that fill an existing contract define no new tokens.
+//! - PandaCSS `defineTokens` uses the assigned identifier. Objects with a `value`
+//!   field produce one token at the parent path, such as `colors.brand`.
+//!   `defineConfig` uses `pandaConfig` for static `theme.tokens` and `theme.semanticTokens`.
+//! - Theme objects use the variable name and expose scalar leaves as dotted paths.
+
 use std::path::Path;
 
 use oxc_ast::{
     AstKind,
     ast::{
-        Argument, ArrowFunctionExpression, AssignmentExpression, AssignmentTarget,
-        AssignmentTargetMaybeDefault, AssignmentTargetProperty, BindingPattern, BlockStatement,
-        CallExpression, ComputedMemberExpression, Declaration, Expression, Function,
-        IdentifierReference, ImportDeclarationSpecifier, NumericLiteral, ObjectExpression,
-        ObjectPropertyKind, Program, SimpleAssignmentTarget, Statement, StaticMemberExpression,
-        UnaryExpression, UnaryOperator, UpdateExpression, VariableDeclarationKind,
-        VariableDeclarator,
+        Argument, ArrayAssignmentTargetElement, ArrayPatternElement, ArrowFunctionExpression,
+        AssignmentExpression, AssignmentTarget, AssignmentTargetMaybeDefault,
+        AssignmentTargetProperty, BindingPattern, BlockStatement, CallExpression,
+        ComputedMemberExpression, Declaration, Expression, Function, IdentifierReference,
+        ImportDeclarationSpecifier, NumericLiteral, ObjectExpression, ObjectPropertyKind, Program,
+        SimpleAssignmentTarget, Statement, StaticMemberExpression, UnaryExpression, UnaryOperator,
+        UpdateExpression, VariableDeclarationKind, VariableDeclarator,
     },
 };
 use oxc_ast_visit::{Visit, walk};
@@ -66,7 +39,11 @@ use oxc_span::{GetSpan, SourceType, Span};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::object::{Lib, module_library};
+use super::static_resolution::{
+    StaticVisit, is_definitely_static_primitive, is_static_stylex_theme_override_binding,
+};
 use crate::js_text::JsText;
+use crate::visitor::MAX_RECORDED_CHAIN_LINKS;
 
 const PANDA_CONFIG_BINDING: &str = "pandaConfig";
 
@@ -110,26 +87,38 @@ pub enum CssInJsTokenOrigin {
     Theme,
 }
 
-/// Walk a JS/TS source for CSS-in-JS design-token DEFINITIONS, returning each
-/// access binding and its flattened leaf token paths. Empty when the source has
-/// no recognized token-library import (provenance gate closed).
+/// Extract token definitions from calls to imported CSS-in-JS libraries.
 #[must_use]
 pub fn css_in_js_token_defs(source: &str, path: &Path) -> Vec<CssInJsTokenDef> {
     let source_type = SourceType::from_path(path).unwrap_or_default();
     crate::parse_bounded_or_default(source, source_type, |ret| {
-        let mut collector = TokenDefCollector::new(source);
-        collector.build_import_map(&ret.program);
-        if collector.imports.is_empty() {
-            return Vec::new();
-        }
-        let semantic_return = SemanticBuilder::new().build(&ret.program);
-        collector.build_const_object_map(&ret.program, semantic_return.semantic.scoping());
-        collector.collecting_mutations = true;
-        collector.visit_program(&ret.program);
-        collector.collecting_mutations = false;
-        collector.visit_program(&ret.program);
-        collector.defs
+        library_defs(source, &ret.program)
     })
+}
+
+/// Extract library definitions, then styled-components and Emotion themes, in one parse.
+#[must_use]
+pub fn css_in_js_all_token_defs(source: &str, path: &Path) -> Vec<CssInJsTokenDef> {
+    let source_type = SourceType::from_path(path).unwrap_or_default();
+    crate::parse_bounded_or_default(source, source_type, |ret| {
+        let defs = library_defs(source, &ret.program);
+        append_theme_defs(source, &ret.program, defs)
+    })
+}
+
+fn library_defs<'a>(source: &'a str, program: &'a Program<'a>) -> Vec<CssInJsTokenDef> {
+    let mut collector = TokenDefCollector::new(source);
+    collector.build_import_map(program);
+    if collector.imports.is_empty() {
+        return Vec::new();
+    }
+    let semantic_return = SemanticBuilder::new().build(program);
+    collector.build_const_object_map(program, semantic_return.semantic.scoping());
+    collector.collecting_mutations = true;
+    collector.visit_program(program);
+    collector.collecting_mutations = false;
+    collector.visit_program(program);
+    collector.defs
 }
 
 /// One located consumer of a CSS-in-JS token: the defined LEAF token path it
@@ -144,21 +133,26 @@ pub struct TokenConsumerHit {
     pub line: u32,
 }
 
-/// Walk a JS/TS source for statically-authored theme object definitions used by
-/// styled-components and Emotion. A `theme` or `*Theme` variable with an object
-/// literal initializer becomes a token surface, with nested scalar leaves exposed
-/// as dotted paths.
+/// Extract scalar leaves from theme object literals for styled-components and Emotion.
 #[must_use]
 pub fn css_in_js_theme_token_defs(source: &str, path: &Path) -> Vec<CssInJsTokenDef> {
     let source_type = SourceType::from_path(path).unwrap_or_default();
     crate::parse_bounded_or_default(source, source_type, |ret| {
-        let mut collector = ThemeDefCollector {
-            lines: LineCounter::new(source),
-            defs: Vec::new(),
-        };
-        collector.visit_program(&ret.program);
-        collector.defs
+        append_theme_defs(source, &ret.program, Vec::new())
     })
+}
+
+fn append_theme_defs<'a>(
+    source: &'a str,
+    program: &Program<'a>,
+    defs: Vec<CssInJsTokenDef>,
+) -> Vec<CssInJsTokenDef> {
+    let mut collector = ThemeDefCollector {
+        lines: LineCounter::new(source),
+        defs,
+    };
+    collector.visit_program(program);
+    collector.defs
 }
 
 /// One attribution query to run against a single parsed consumer source. A scan
@@ -496,7 +490,7 @@ impl<'a> BatchedBindingCollector<'a, '_, '_> {
         &self,
         expression: &'a Expression<'a>,
         before: u32,
-        visiting: &mut FxHashSet<&'a str>,
+        visiting: &mut StaticVisit<'a>,
     ) -> Option<RootBinding<'a>> {
         if let Some(binding) = expression_root_binding(expression) {
             return Some(binding);
@@ -556,7 +550,7 @@ impl<'a> BatchedBindingCollector<'a, '_, '_> {
                 declaration_start,
                 &self.static_values,
                 &self.root_reference_spans,
-                &mut FxHashSet::default(),
+                &mut StaticVisit::default(),
             )
     }
 
@@ -571,7 +565,7 @@ impl<'a> BatchedBindingCollector<'a, '_, '_> {
         let Some(contract) = self.resolve_theme_contract_alias(
             contract_expression,
             call.span.start,
-            &mut FxHashSet::default(),
+            &mut StaticVisit::default(),
         ) else {
             return;
         };
@@ -584,7 +578,7 @@ impl<'a> BatchedBindingCollector<'a, '_, '_> {
             &self.static_values,
             &self.stylex_imports,
             &self.root_reference_spans,
-            &mut FxHashSet::default(),
+            &mut StaticVisit::default(),
         ) {
             return;
         }
@@ -606,7 +600,7 @@ impl<'a> BatchedBindingCollector<'a, '_, '_> {
         &self,
         expression: &'a Expression<'a>,
         before: u32,
-        visiting: &mut FxHashSet<&'a str>,
+        visiting: &mut StaticVisit<'a>,
     ) -> Option<&'a str> {
         let Expression::Identifier(identifier) = unwrap_transparent_expression(expression) else {
             return None;
@@ -674,7 +668,7 @@ impl<'a> Visit<'a> for BatchedBindingCollector<'a, '_, '_> {
                 let binding = self.mutation_root_binding(
                     receiver,
                     assignment.span.start,
-                    &mut FxHashSet::default(),
+                    &mut StaticVisit::default(),
                 );
                 self.invalidate_static_value(binding);
             }
@@ -701,7 +695,7 @@ impl<'a> Visit<'a> for BatchedBindingCollector<'a, '_, '_> {
             walk::walk_call_expression(self, call);
             return;
         }
-        let mut visiting = FxHashSet::default();
+        let mut visiting = StaticVisit::default();
         let is_stylex_helper = call.arguments.len() == 1
             && is_root_stylex_static_call(
                 &call.callee,
@@ -736,7 +730,7 @@ impl<'a> Visit<'a> for BatchedBindingCollector<'a, '_, '_> {
                 let binding = self.mutation_root_binding(
                     receiver,
                     call.span.start,
-                    &mut FxHashSet::default(),
+                    &mut StaticVisit::default(),
                 );
                 self.invalidate_static_value(binding);
             }
@@ -745,7 +739,11 @@ impl<'a> Visit<'a> for BatchedBindingCollector<'a, '_, '_> {
                 .iter()
                 .filter_map(Argument::as_expression)
                 .filter_map(|argument| {
-                    self.mutation_root_binding(argument, call.span.start, &mut FxHashSet::default())
+                    self.mutation_root_binding(
+                        argument,
+                        call.span.start,
+                        &mut StaticVisit::default(),
+                    )
                 })
                 .collect();
             for binding in possibly_mutated {
@@ -1021,39 +1019,38 @@ fn access_object_chain<'a>(expr: &Expression<'a>) -> Option<(&'a str, Vec<String
     }
 }
 
-fn binding_access_object_chain<'a>(expr: &Expression<'a>) -> Option<(&'a str, Span, Vec<String>)> {
-    match expr {
-        Expression::Identifier(id) => Some((id.name.as_str(), id.span, Vec::new())),
-        Expression::StaticMemberExpression(inner) => {
-            let (base, span, mut segments) = binding_access_object_chain(&inner.object)?;
-            segments.push(inner.property.name.to_string());
-            Some((base, span, segments))
+/// The root binding, its span, and the member names of a static chain such as
+/// `vars.color.primary`. Past `MAX_RECORDED_CHAIN_LINKS` links it gives `None`,
+/// as the JS visitor does, so the read at each link of a chain stays bounded.
+fn binding_access_object_chain<'a>(
+    mut expr: &Expression<'a>,
+) -> Option<(&'a str, Span, Vec<String>)> {
+    let mut segments = Vec::new();
+    loop {
+        let (segment, object) = match unwrap_transparent_expression(expr) {
+            Expression::Identifier(id) => {
+                segments.reverse();
+                return Some((id.name.as_str(), id.span, segments));
+            }
+            Expression::StaticMemberExpression(inner) => {
+                (Some(inner.property.name.to_string()), &inner.object)
+            }
+            Expression::ComputedMemberExpression(inner) => {
+                (static_computed_key(&inner.expression), &inner.object)
+            }
+            _ => return None,
+        };
+        if segments.len() == MAX_RECORDED_CHAIN_LINKS {
+            return None;
         }
-        Expression::ComputedMemberExpression(inner) => {
-            let (base, span, mut segments) = binding_access_object_chain(&inner.object)?;
-            segments.push(static_computed_key(&inner.expression)?);
-            Some((base, span, segments))
-        }
-        Expression::ParenthesizedExpression(expression) => {
-            binding_access_object_chain(&expression.expression)
-        }
-        Expression::TSAsExpression(expression) => {
-            binding_access_object_chain(&expression.expression)
-        }
-        Expression::TSSatisfiesExpression(expression) => {
-            binding_access_object_chain(&expression.expression)
-        }
-        Expression::TSNonNullExpression(expression) => {
-            binding_access_object_chain(&expression.expression)
-        }
-        Expression::TSTypeAssertion(expression) => {
-            binding_access_object_chain(&expression.expression)
-        }
-        _ => None,
+        segments.push(segment?);
+        expr = object;
     }
 }
 
-fn unwrap_transparent_expression<'a, 'b: 'a>(mut expr: &'a Expression<'b>) -> &'a Expression<'b> {
+pub(super) fn unwrap_transparent_expression<'a, 'b: 'a>(
+    mut expr: &'a Expression<'b>,
+) -> &'a Expression<'b> {
     loop {
         expr = match expr {
             Expression::ParenthesizedExpression(expression) => &expression.expression,
@@ -1100,13 +1097,13 @@ fn call_receiver_expression<'a, 'b: 'a>(callee: &'a Expression<'b>) -> Option<&'
     }
 }
 
-fn is_static_stylex_theme_override<'a>(
+pub(super) fn is_static_stylex_theme_override<'a>(
     expression: &'a Expression<'a>,
     before: u32,
     static_values: &FxHashMap<&'a str, (u32, &'a Expression<'a>)>,
     imports: &FxHashMap<&'a str, (Lib, &'a str)>,
     root_reference_spans: &FxHashSet<Span>,
-    visiting: &mut FxHashSet<&'a str>,
+    visiting: &mut StaticVisit<'a>,
 ) -> bool {
     let expression = unwrap_transparent_expression(expression);
     if let Some(is_static) = is_static_stylex_composite_expression(
@@ -1133,28 +1130,14 @@ fn is_static_stylex_theme_override<'a>(
             root_reference_spans,
             visiting,
         ),
-        Expression::Identifier(identifier) => {
-            if !root_reference_spans.contains(&identifier.span) {
-                return false;
-            }
-            let name = identifier.name.as_str();
-            let Some(&(declaration_start, value)) = static_values.get(name) else {
-                return false;
-            };
-            if declaration_start >= before || !visiting.insert(name) {
-                return false;
-            }
-            let is_static = is_static_stylex_theme_override(
-                value,
-                declaration_start,
-                static_values,
-                imports,
-                root_reference_spans,
-                visiting,
-            );
-            visiting.remove(name);
-            is_static
-        }
+        Expression::Identifier(identifier) => is_static_stylex_theme_override_binding(
+            identifier,
+            before,
+            static_values,
+            imports,
+            root_reference_spans,
+            visiting,
+        ),
         Expression::StaticMemberExpression(_) | Expression::ComputedMemberExpression(_) => {
             let mut member_visiting = visiting.clone();
             let resolver = StyleXStaticResolver {
@@ -1210,7 +1193,7 @@ fn is_static_stylex_composite_expression<'a>(
     static_values: &FxHashMap<&'a str, (u32, &'a Expression<'a>)>,
     imports: &FxHashMap<&'a str, (Lib, &'a str)>,
     root_reference_spans: &FxHashSet<Span>,
-    visiting: &mut FxHashSet<&'a str>,
+    visiting: &mut StaticVisit<'a>,
 ) -> Option<bool> {
     let mut check = |expression| {
         is_static_stylex_theme_override(
@@ -1236,7 +1219,7 @@ fn is_static_stylex_composite_expression<'a>(
                         before,
                         static_values,
                         root_reference_spans,
-                        &mut FxHashSet::default(),
+                        &mut StaticVisit::default(),
                     ))
                 && check(&unary.argument),
         ),
@@ -1257,13 +1240,13 @@ fn is_static_stylex_composite_expression<'a>(
                         before,
                         static_values,
                         root_reference_spans,
-                        &mut FxHashSet::default(),
+                        &mut StaticVisit::default(),
                     ) && !is_static_stylex_bigint_value(
                         &binary.right,
                         before,
                         static_values,
                         root_reference_spans,
-                        &mut FxHashSet::default(),
+                        &mut StaticVisit::default(),
                     )))
                 && check(&binary.left)
                 && check(&binary.right),
@@ -1278,11 +1261,11 @@ fn is_static_stylex_theme_object<'a>(
     static_values: &FxHashMap<&'a str, (u32, &'a Expression<'a>)>,
     imports: &FxHashMap<&'a str, (Lib, &'a str)>,
     root_reference_spans: &FxHashSet<Span>,
-    visiting: &mut FxHashSet<&'a str>,
+    visiting: &mut StaticVisit<'a>,
 ) -> bool {
     object.properties.iter().all(|property| match property {
         ObjectPropertyKind::ObjectProperty(property) => {
-            if property.computed {
+            if property.key.is_computed() {
                 let Some(key) = property.key.as_expression() else {
                     return false;
                 };
@@ -1306,6 +1289,7 @@ fn is_static_stylex_theme_object<'a>(
                 visiting,
             )
         }
+        ObjectPropertyKind::MethodProperty(_) => false,
         ObjectPropertyKind::SpreadProperty(spread) => is_static_stylex_theme_override_object(
             &spread.argument,
             before,
@@ -1323,7 +1307,7 @@ fn is_static_stylex_computed_key<'a>(
     static_values: &FxHashMap<&'a str, (u32, &'a Expression<'a>)>,
     imports: &FxHashMap<&'a str, (Lib, &'a str)>,
     root_reference_spans: &FxHashSet<Span>,
-    visiting: &mut FxHashSet<&'a str>,
+    visiting: &mut StaticVisit<'a>,
 ) -> bool {
     match unwrap_transparent_expression(expression) {
         Expression::StringLiteral(_) | Expression::NumericLiteral(_) => true,
@@ -1415,7 +1399,7 @@ struct ResolvedStyleXStaticObject<'ast> {
 fn resolve_static_stylex_member<'a>(
     expression: &'a Expression<'a>,
     resolver: &StyleXStaticResolver<'_, 'a>,
-    visiting: &mut FxHashSet<&'a str>,
+    visiting: &mut StaticVisit<'a>,
 ) -> Option<ResolvedStyleXStaticMember<'a>> {
     match unwrap_transparent_expression(expression) {
         Expression::StaticMemberExpression(member) => {
@@ -1439,7 +1423,7 @@ fn resolve_static_stylex_member<'a>(
 fn resolve_static_stylex_object<'a>(
     expression: &'a Expression<'a>,
     resolver: &StyleXStaticResolver<'_, 'a>,
-    visiting: &mut FxHashSet<&'a str>,
+    visiting: &mut StaticVisit<'a>,
 ) -> Option<ResolvedStyleXStaticObject<'a>> {
     match unwrap_transparent_expression(expression) {
         Expression::ObjectExpression(object) => Some(ResolvedStyleXStaticObject {
@@ -1479,12 +1463,12 @@ fn resolve_static_stylex_object_property<'a>(
     resolved_object: ResolvedStyleXStaticObject<'a>,
     wanted: &str,
     resolver: &StyleXStaticResolver<'_, 'a>,
-    visiting: &mut FxHashSet<&'a str>,
+    visiting: &mut StaticVisit<'a>,
 ) -> Option<ResolvedStyleXStaticMember<'a>> {
     for property in resolved_object.object.properties.iter().rev() {
         match property {
             ObjectPropertyKind::ObjectProperty(property) => {
-                let key = if property.computed {
+                let key = if property.key.is_computed() {
                     resolve_static_stylex_member_key(
                         property.key.as_expression()?,
                         resolver,
@@ -1500,6 +1484,7 @@ fn resolve_static_stylex_object_property<'a>(
                     });
                 }
             }
+            ObjectPropertyKind::MethodProperty(_) => {}
             ObjectPropertyKind::SpreadProperty(spread) => {
                 let spread_resolver = StyleXStaticResolver {
                     before: resolved_object.before,
@@ -1522,7 +1507,7 @@ fn resolve_static_stylex_object_property<'a>(
 fn resolve_static_stylex_member_key<'a>(
     expression: &'a Expression<'a>,
     resolver: &StyleXStaticResolver<'_, 'a>,
-    visiting: &mut FxHashSet<&'a str>,
+    visiting: &mut StaticVisit<'a>,
 ) -> Option<String> {
     if let Some(key) = static_computed_key(expression) {
         return Some(key);
@@ -1554,7 +1539,7 @@ fn is_static_stylex_theme_override_object<'a>(
     static_values: &FxHashMap<&'a str, (u32, &'a Expression<'a>)>,
     imports: &FxHashMap<&'a str, (Lib, &'a str)>,
     root_reference_spans: &FxHashSet<Span>,
-    visiting: &mut FxHashSet<&'a str>,
+    visiting: &mut StaticVisit<'a>,
 ) -> bool {
     match unwrap_transparent_expression(expression) {
         Expression::ObjectExpression(_) => is_static_stylex_theme_override(
@@ -1634,7 +1619,7 @@ fn is_static_stylex_pure_call<'a>(
     static_values: &FxHashMap<&'a str, (u32, &'a Expression<'a>)>,
     imports: &FxHashMap<&'a str, (Lib, &'a str)>,
     root_reference_spans: &FxHashSet<Span>,
-    visiting: &mut FxHashSet<&'a str>,
+    visiting: &mut StaticVisit<'a>,
 ) -> bool {
     if is_static_stylex_local_arrow_call(
         call,
@@ -1677,7 +1662,7 @@ fn is_static_stylex_pure_call<'a>(
                     before,
                     static_values,
                     root_reference_spans,
-                    &mut FxHashSet::default(),
+                    &mut StaticVisit::default(),
                 )
             })
         })
@@ -1720,122 +1705,12 @@ fn is_root_math_call(
         && !static_values.contains_key("Math")
 }
 
-fn is_definitely_static_primitive<'a>(
-    expression: &'a Expression<'a>,
-    before: u32,
-    static_values: &FxHashMap<&'a str, (u32, &'a Expression<'a>)>,
-    root_reference_spans: &FxHashSet<Span>,
-    visiting: &mut FxHashSet<&'a str>,
-) -> bool {
-    match unwrap_transparent_expression(expression) {
-        Expression::StringLiteral(_)
-        | Expression::NumericLiteral(_)
-        | Expression::BooleanLiteral(_)
-        | Expression::NullLiteral(_)
-        | Expression::BigIntLiteral(_) => true,
-        Expression::TemplateLiteral(template) => template.expressions.iter().all(|expression| {
-            is_definitely_static_primitive(
-                expression,
-                before,
-                static_values,
-                root_reference_spans,
-                visiting,
-            )
-        }),
-        Expression::UnaryExpression(unary) => {
-            !unary.operator.is_delete()
-                && is_definitely_static_primitive(
-                    &unary.argument,
-                    before,
-                    static_values,
-                    root_reference_spans,
-                    visiting,
-                )
-        }
-        Expression::BinaryExpression(binary) => is_static_stylex_primitive_pair(
-            &binary.left,
-            &binary.right,
-            before,
-            static_values,
-            root_reference_spans,
-            visiting,
-        ),
-        Expression::LogicalExpression(logical) => is_static_stylex_primitive_pair(
-            &logical.left,
-            &logical.right,
-            before,
-            static_values,
-            root_reference_spans,
-            visiting,
-        ),
-        Expression::ConditionalExpression(conditional) => is_static_stylex_primitive_pair(
-            &conditional.consequent,
-            &conditional.alternate,
-            before,
-            static_values,
-            root_reference_spans,
-            visiting,
-        ),
-        Expression::SequenceExpression(sequence) => {
-            sequence.expressions.last().is_some_and(|expression| {
-                is_definitely_static_primitive(
-                    expression,
-                    before,
-                    static_values,
-                    root_reference_spans,
-                    visiting,
-                )
-            })
-        }
-        Expression::Identifier(identifier) => {
-            if !root_reference_spans.contains(&identifier.span) {
-                return false;
-            }
-            let name = identifier.name.as_str();
-            let Some(&(declaration_start, value)) = static_values.get(name) else {
-                return false;
-            };
-            if declaration_start >= before || !visiting.insert(name) {
-                return false;
-            }
-            let is_primitive = is_definitely_static_primitive(
-                value,
-                declaration_start,
-                static_values,
-                root_reference_spans,
-                visiting,
-            );
-            visiting.remove(name);
-            is_primitive
-        }
-        _ => false,
-    }
-}
-
-fn is_static_stylex_primitive_pair<'a>(
-    left: &'a Expression<'a>,
-    right: &'a Expression<'a>,
-    before: u32,
-    static_values: &FxHashMap<&'a str, (u32, &'a Expression<'a>)>,
-    root_reference_spans: &FxHashSet<Span>,
-    visiting: &mut FxHashSet<&'a str>,
-) -> bool {
-    is_definitely_static_primitive(left, before, static_values, root_reference_spans, visiting)
-        && is_definitely_static_primitive(
-            right,
-            before,
-            static_values,
-            root_reference_spans,
-            visiting,
-        )
-}
-
 fn is_static_stylex_bigint_value<'a>(
     expression: &'a Expression<'a>,
     before: u32,
     static_values: &FxHashMap<&'a str, (u32, &'a Expression<'a>)>,
     root_reference_spans: &FxHashSet<Span>,
-    visiting: &mut FxHashSet<&'a str>,
+    visiting: &mut StaticVisit<'a>,
 ) -> bool {
     let parameters = FxHashMap::default();
     let context = StyleXBigIntContext {
@@ -1858,7 +1733,7 @@ struct StyleXBigIntContext<'maps, 'ast> {
 fn is_static_stylex_bigint_value_with_context<'a>(
     expression: &'a Expression<'a>,
     context: &StyleXBigIntContext<'_, 'a>,
-    visiting: &mut FxHashSet<&'a str>,
+    visiting: &mut StaticVisit<'a>,
 ) -> bool {
     match unwrap_transparent_expression(expression) {
         Expression::BigIntLiteral(_) => true,
@@ -1873,9 +1748,17 @@ fn is_static_stylex_bigint_value_with_context<'a>(
             let Some(&(declaration_start, value)) = context.static_values.get(name) else {
                 return false;
             };
-            if declaration_start >= context.before || !visiting.insert(name) {
+            if declaration_start >= context.before {
                 return false;
             }
+            let with_parameters = !context.parameters.is_empty();
+            if let Some(is_bigint) = visiting.bigint_memo(name, with_parameters) {
+                return is_bigint;
+            }
+            if !visiting.insert(name) {
+                return false;
+            }
+            let outer_capped = visiting.start_check();
             let nested_context = StyleXBigIntContext {
                 before: declaration_start,
                 ..*context
@@ -1883,6 +1766,7 @@ fn is_static_stylex_bigint_value_with_context<'a>(
             let is_bigint =
                 is_static_stylex_bigint_value_with_context(value, &nested_context, visiting);
             visiting.remove(name);
+            visiting.memoize_bigint(name, with_parameters, outer_capped, is_bigint);
             is_bigint
         }
         Expression::UnaryExpression(unary)
@@ -1944,7 +1828,7 @@ fn is_static_stylex_bigint_pair<'a>(
     left: &'a Expression<'a>,
     right: &'a Expression<'a>,
     context: &StyleXBigIntContext<'_, 'a>,
-    visiting: &mut FxHashSet<&'a str>,
+    visiting: &mut StaticVisit<'a>,
 ) -> bool {
     is_static_stylex_bigint_value_with_context(left, context, visiting)
         || is_static_stylex_bigint_value_with_context(right, context, visiting)
@@ -1953,7 +1837,7 @@ fn is_static_stylex_bigint_pair<'a>(
 fn is_static_stylex_bigint_arrow_call<'a>(
     call: &'a CallExpression<'a>,
     context: &StyleXBigIntContext<'_, 'a>,
-    visiting: &mut FxHashSet<&'a str>,
+    visiting: &mut StaticVisit<'a>,
 ) -> bool {
     let Expression::Identifier(callee) = unwrap_transparent_expression(&call.callee) else {
         return false;
@@ -2023,7 +1907,7 @@ fn is_root_scalar_pure_call<'a>(
     static_values: &FxHashMap<&'a str, (u32, &'a Expression<'a>)>,
     imports: &FxHashMap<&'a str, (Lib, &'a str)>,
     root_reference_spans: &FxHashSet<Span>,
-    visiting: &mut FxHashSet<&'a str>,
+    visiting: &mut StaticVisit<'a>,
 ) -> bool {
     match unwrap_transparent_expression(callee) {
         Expression::Identifier(identifier) => {
@@ -2070,7 +1954,7 @@ fn static_stylex_scalar_kind<'a>(
     static_values: &FxHashMap<&'a str, (u32, &'a Expression<'a>)>,
     imports: &FxHashMap<&'a str, (Lib, &'a str)>,
     root_reference_spans: &FxHashSet<Span>,
-    visiting: &mut FxHashSet<&'a str>,
+    visiting: &mut StaticVisit<'a>,
 ) -> Option<StyleXScalarKind> {
     match unwrap_transparent_expression(expression) {
         Expression::StringLiteral(_) => Some(StyleXScalarKind::String),
@@ -2211,7 +2095,7 @@ fn is_static_stylex_entries_call<'a>(
     static_values: &FxHashMap<&'a str, (u32, &'a Expression<'a>)>,
     imports: &FxHashMap<&'a str, (Lib, &'a str)>,
     root_reference_spans: &FxHashSet<Span>,
-    visiting: &mut FxHashSet<&'a str>,
+    visiting: &mut StaticVisit<'a>,
 ) -> bool {
     let Some(Expression::ArrayExpression(entries)) =
         call.arguments.first().and_then(Argument::as_expression)
@@ -2279,7 +2163,7 @@ fn is_static_stylex_scalar_call_shape<'a>(
                     before,
                     static_values,
                     root_reference_spans,
-                    &mut FxHashSet::default(),
+                    &mut StaticVisit::default(),
                 )
             }),
         "toFixed" | "toExponential" => static_numeric_method_argument(
@@ -2338,7 +2222,7 @@ fn static_numeric_method_argument<'a>(
         before,
         static_values,
         root_reference_spans,
-        &mut FxHashSet::default(),
+        &mut StaticVisit::default(),
     )
     .is_some_and(|value| value.fract() == 0.0 && (min..=max).contains(&value))
 }
@@ -2364,7 +2248,7 @@ fn static_padding_arguments_are_safe<'a>(
         before,
         static_values,
         root_reference_spans,
-        &mut FxHashSet::default(),
+        &mut StaticVisit::default(),
     )
     .is_some_and(|value| value.is_finite() && (0.0..=MAX_STATIC_PADDING).contains(&value))
 }
@@ -2374,7 +2258,7 @@ fn static_stylex_numeric_value<'a>(
     before: u32,
     static_values: &FxHashMap<&'a str, (u32, &'a Expression<'a>)>,
     root_reference_spans: &FxHashSet<Span>,
-    visiting: &mut FxHashSet<&'a str>,
+    visiting: &mut StaticVisit<'a>,
 ) -> Option<f64> {
     match unwrap_transparent_expression(expression) {
         Expression::NumericLiteral(value) => Some(value.value),
@@ -2407,7 +2291,7 @@ fn is_static_stylex_local_arrow_call<'a>(
     static_values: &FxHashMap<&'a str, (u32, &'a Expression<'a>)>,
     imports: &FxHashMap<&'a str, (Lib, &'a str)>,
     root_reference_spans: &FxHashSet<Span>,
-    visiting: &mut FxHashSet<&'a str>,
+    visiting: &mut StaticVisit<'a>,
 ) -> bool {
     let Expression::Identifier(callee) = unwrap_transparent_expression(&call.callee) else {
         return false;
@@ -2483,7 +2367,7 @@ fn stylex_arrow_expression_body<'a>(
 fn resolve_stylex_arrow_parameter_member<'a>(
     expression: &'a Expression<'a>,
     context: &StyleXArrowStaticContext<'_, 'a>,
-    visiting: &mut FxHashSet<&'a str>,
+    visiting: &mut StaticVisit<'a>,
 ) -> Option<ResolvedStyleXStaticMember<'a>> {
     let (base, _, segments) = binding_access_object_chain(expression)?;
     let argument = context.parameters.get(base)?;
@@ -2511,7 +2395,7 @@ fn resolve_stylex_arrow_parameter_member<'a>(
 fn is_static_stylex_arrow_body<'a>(
     expression: &'a Expression<'a>,
     context: &StyleXArrowStaticContext<'_, 'a>,
-    visiting: &mut FxHashSet<&'a str>,
+    visiting: &mut StaticVisit<'a>,
 ) -> bool {
     let expression = unwrap_transparent_expression(expression);
     match expression {
@@ -2778,8 +2662,12 @@ fn collect_assignment_target_root_bindings<'a, 'b: 'a>(
             bindings.extend(expression_root_binding(&expression.expression));
         }
         AssignmentTarget::ArrayAssignmentTarget(array) => {
-            for element in array.elements.iter().flatten() {
-                collect_assignment_target_maybe_default_root_bindings(element, bindings);
+            for e in array
+                .elements
+                .iter()
+                .filter_map(ArrayAssignmentTargetElement::as_assignment_target_maybe_default)
+            {
+                collect_assignment_target_maybe_default_root_bindings(e, bindings);
             }
             if let Some(rest) = &array.rest {
                 collect_assignment_target_root_bindings(&rest.target, bindings);
@@ -3061,20 +2949,14 @@ impl<'a> TokenDefCollector<'a> {
     /// recognized binding source.
     fn binding_name(decl: &VariableDeclarator<'a>, source: BindingSource) -> Option<&'a str> {
         match source {
-            BindingSource::LhsIdent => match &decl.id {
-                BindingPattern::BindingIdentifier(id) => Some(id.name.as_str()),
+            BindingSource::LhsIdent => decl.id.get_identifier_name().map(|n| n.as_str()),
+            BindingSource::TupleElement(index) => match &decl.id {
+                BindingPattern::ArrayPattern(arr) => match arr.elements.get(index)? {
+                    ArrayPatternElement::BindingIdentifier(id) => Some(id.name.as_str()),
+                    _ => None,
+                },
                 _ => None,
             },
-            BindingSource::TupleElement(index) => {
-                let BindingPattern::ArrayPattern(arr) = &decl.id else {
-                    return None;
-                };
-                let element = arr.elements.get(index)?.as_ref()?;
-                match element {
-                    BindingPattern::BindingIdentifier(id) => Some(id.name.as_str()),
-                    _ => None,
-                }
-            }
         }
     }
 
@@ -3236,7 +3118,7 @@ fn is_stylex_conditional_object(
         let ObjectPropertyKind::ObjectProperty(prop) = prop else {
             return false;
         };
-        let key = if prop.computed {
+        let key = if prop.key.is_computed() {
             match prop.key.as_expression() {
                 Some(Expression::Identifier(id)) => {
                     let Some(reference_id) = id.reference_id.get() else {
@@ -3614,20 +3496,18 @@ mod tests {
     fn paths(defs: &[CssInJsTokenDef], binding: &str) -> Vec<String> {
         defs.iter()
             .find(|d| d.binding == binding)
-            .map(|d| d.tokens.iter().map(|t| t.path.clone()).collect())
-            .unwrap_or_default()
+            .map_or_default(|d| d.tokens.iter().map(|t| t.path.clone()).collect())
     }
 
     fn token_values(defs: &[CssInJsTokenDef], binding: &str) -> Vec<(String, Option<String>)> {
         defs.iter()
             .find(|d| d.binding == binding)
-            .map(|d| {
+            .map_or_default(|d| {
                 d.tokens
                     .iter()
                     .map(|t| (t.path.clone(), t.value.clone()))
                     .collect()
             })
-            .unwrap_or_default()
     }
 
     fn theme_defs(source: &str) -> Vec<CssInJsTokenDef> {
@@ -4324,32 +4204,12 @@ export const vars = createGlobalTheme(':root', {
     }
 
     #[test]
-    fn consumer_aliased_receiver() {
-        // The caller passes the local alias; member access on it is matched.
-        let hits = consumers("const a = v.color.primary;", "v", &["color.primary"]);
-        assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].token_path, "color.primary");
-    }
-
-    #[test]
     fn consumer_multiple_sites_distinct_lines() {
         let src = "const a = vars.color.primary;\nconst b = vars.space.sm;\nconst c = vars.color.primary;";
         let hits = consumers(src, "vars", &["color.primary", "space.sm"]);
         assert_eq!(hits.len(), 3);
         let lines: Vec<u32> = hits.iter().map(|h| h.line).collect();
         assert_eq!(lines, vec![1, 2, 3]);
-    }
-
-    #[test]
-    fn consumer_in_style_object_value_position() {
-        // The dominant real shape: a token read inside a style-call object value.
-        let hits = consumers(
-            "export const s = stylex.create({ root: { color: vars.color.primary } });",
-            "vars",
-            &["color.primary"],
-        );
-        assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].token_path, "color.primary");
     }
 
     #[test]

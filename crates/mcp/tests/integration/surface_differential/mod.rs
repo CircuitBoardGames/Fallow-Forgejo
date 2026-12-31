@@ -13,13 +13,16 @@
 //! - `trace` for a dependency or an export agrees with the report about it,
 //!   and the trace answers agree on each surface;
 //! - `FALLOW_CACHE_DIR` and `FALLOW_CACHE_MAX_SIZE` have the same effect on
-//!   each surface (`cache_env.rs`).
+//!   each surface (`cache_env.rs`);
+//! - each option in `options.rs` has the same effect on each surface.
 //!
-//! Mutation testing is out of scope, because MCP does not run mutants.
+//! `reports` checks whole reports and fails if an MCP analysis calls
+//! the CLI. It needs no language server. Set `FALLOW_SURFACE_NODE_ADDON`
+//! to compare the real Node exports, as the NAPI package and Oracle Seeds jobs do.
 //!
 //! The Node bindings run only when `FALLOW_SURFACE_NODE_ADDON` names the
-//! `crates/napi` directory of a build. Without it, the oracle calls the
-//! `fallow_api` runners and serializers that the bindings call.
+//! `crates/napi` directory of a build. Without it, the seeded oracle calls the
+//! `fallow_engine` runners and serializers that the bindings call.
 //!
 //! Pull request CI runs three fixed project seeds. The daily `Oracle Seeds`
 //! workflow runs `seed_sweep_agrees_on_every_surface` over
@@ -36,7 +39,9 @@
 
 mod cache_env;
 mod facts;
+mod options;
 mod oracle;
-mod project;
+pub mod project;
+mod reports;
 mod surfaces;
 mod templates;

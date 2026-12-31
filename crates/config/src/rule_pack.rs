@@ -1,12 +1,134 @@
 use std::path::{Path, PathBuf};
 
-use fallow_types::suppress::is_valid_policy_identifier;
 use rustc_hash::FxHashSet;
-use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::config::glob_validation::compile_user_glob;
 use crate::config::{BoundaryConfig, Severity};
+
+/// Helper for `serde` defaults that are `true`.
+const fn default_true() -> bool {
+    true
+}
+
+/// Helper for `skip_serializing_if` on boolean fields defaulting to `true`.
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde skip_serializing_if requires &T"
+)]
+const fn is_true(value: &bool) -> bool {
+    *value
+}
+
+/// One entry in `rulePacks`: either a project-root-relative path to a `.json`
+/// or `.jsonc` rule-pack file, or an inline [`RulePackDef`] object.
+#[derive(Debug, Clone, Serialize)]
+#[serde(untagged)]
+pub enum RulePackRef {
+    /// Path to a standalone JSON or JSONC rule-pack file.
+    Path(String),
+    /// Inline rule-pack definition embedded directly in config (for example
+    /// returned from `fallow.config.ts`).
+    Inline(Box<RulePackDef>),
+}
+
+impl RulePackRef {
+    /// Returns the file path when this entry references an external pack file.
+    #[must_use]
+    pub fn as_path(&self) -> Option<&str> {
+        match self {
+            Self::Path(path) => Some(path.as_str()),
+            Self::Inline(_) => None,
+        }
+    }
+
+    /// Returns the inline pack definition when this entry is embedded inline.
+    #[must_use]
+    pub fn as_inline(&self) -> Option<&RulePackDef> {
+        match self {
+            Self::Path(_) => None,
+            Self::Inline(def) => Some(def),
+        }
+    }
+
+    /// Stable label used in diagnostics, zone validation, and source tracking.
+    #[must_use]
+    pub fn source_label(&self) -> String {
+        match self {
+            Self::Path(path) => path.clone(),
+            Self::Inline(def) => format!("<inline:{}>", def.name),
+        }
+    }
+}
+
+impl From<String> for RulePackRef {
+    fn from(path: String) -> Self {
+        Self::Path(path)
+    }
+}
+
+impl From<&str> for RulePackRef {
+    fn from(path: &str) -> Self {
+        Self::Path(path.to_owned())
+    }
+}
+
+impl<'de> Deserialize<'de> for RulePackRef {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct RulePackRefVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for RulePackRefVisitor {
+            type Value = RulePackRef;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a rule-pack file path string or an inline rule-pack object")
+            }
+
+            fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                Ok(RulePackRef::Path(value.to_owned()))
+            }
+
+            fn visit_string<E>(self, value: String) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                Ok(RulePackRef::Path(value))
+            }
+
+            fn visit_map<A>(self, map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let def =
+                    RulePackDef::deserialize(serde::de::value::MapAccessDeserializer::new(map))?;
+                Ok(RulePackRef::Inline(Box::new(def)))
+            }
+        }
+
+        deserializer.deserialize_any(RulePackRefVisitor)
+    }
+}
+
+#[cfg(feature = "schema")]
+impl schemars::JsonSchema for RulePackRef {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        std::borrow::Cow::Borrowed("RulePackRef")
+    }
+
+    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        let string_schema = generator.subschema_for::<String>();
+        let inline_schema = generator.subschema_for::<RulePackDef>();
+        schemars::json_schema!({
+            "description": "Path to a JSON/JSONC rule-pack file or an inline rule-pack object.",
+            "anyOf": [string_schema, inline_schema]
+        })
+    }
+}
 
 /// Supported rule-pack file extensions. TOML is intentionally not supported:
 /// JSON Schema autocomplete is the headline authoring feature and TOML
@@ -17,7 +139,8 @@ const RULE_PACK_EXTENSIONS: &[&str] = &["json", "jsonc"];
 const SUPPORTED_PACK_VERSION: u32 = 1;
 
 /// Which check a rule-pack rule performs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "kebab-case")]
 pub enum RulePackRuleKind {
     /// Ban call sites whose callee path matches one of `callees`.
@@ -30,11 +153,102 @@ pub enum RulePackRuleKind {
     /// Ban exported names that match one of `exports`.
     BannedExport,
     /// Restrict gdp-ts proof factory calls to explicitly allowed modules.
+    /// Same check as `proof-producer` with the fixed factory
+    /// `@gdp-ts/core` `defineProof`.
     GdpProofProducer,
+    /// Restrict calls of the configured proof or brand `factories` to
+    /// explicitly allowed modules.
+    ProofProducer,
+}
+
+impl RulePackRuleKind {
+    /// The kebab-case identifier used in rule packs and output.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::BannedCall => "banned-call",
+            Self::BannedImport => "banned-import",
+            Self::BannedEffect => "banned-effect",
+            Self::BannedExport => "banned-export",
+            Self::GdpProofProducer => "gdp-proof-producer",
+            Self::ProofProducer => "proof-producer",
+        }
+    }
+
+    /// Whether the kind restricts where proof factories may be called.
+    #[must_use]
+    pub const fn is_proof_producer(self) -> bool {
+        matches!(self, Self::GdpProofProducer | Self::ProofProducer)
+    }
+}
+
+/// The package that a `gdp-proof-producer` rule checks.
+pub const GDP_PACKAGE: &str = "@gdp-ts/core";
+/// The factory export that a `gdp-proof-producer` rule checks.
+pub const GDP_FACTORY: &str = "defineProof";
+
+/// The proof types of `@gdp-ts/core` that a `gdp-proof-producer` rule
+/// protects from forging.
+const GDP_PROOF_TYPES: [&str; 2] = ["Proof", "Named"];
+
+/// One exported symbol named by a rule: an export of an npm package or of a
+/// project module. Set exactly one of `package` and `module`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct RulePackSymbol {
+    /// Import specifier of an npm package, matched exactly against the
+    /// written specifier. A subpath such as `effect/Brand` is allowed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub package: Option<String>,
+    /// Path of the module that exports the symbol, such as
+    /// `src/auth/proofs.ts`, relative to the directory of the config file. Fallow follows re-exports of this module
+    /// to the module that declares the symbol.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub module: Option<String>,
+    /// Export name, with a dot-separated member path for a namespace member
+    /// (`Brand.refined`). Use `default` for a default export.
+    pub export: String,
+}
+
+impl RulePackSymbol {
+    /// A display label: `<package>.<export>` or `<module>#<export>`, with the
+    /// normalized module path.
+    #[must_use]
+    pub fn label(&self) -> String {
+        match (&self.package, &self.module) {
+            (Some(package), _) => format!("{package}.{}", self.export),
+            (None, Some(_)) => format!(
+                "{}#{}",
+                self.normalized_module().unwrap_or_default(),
+                self.export
+            ),
+            (None, None) => self.export.clone(),
+        }
+    }
+
+    /// The `module` path with `\\` as `/` and without empty or `.`
+    /// segments, relative to the directory of the config file.
+    #[must_use]
+    pub fn normalized_module(&self) -> Option<String> {
+        let module = self.module.as_deref()?.replace('\\', "/");
+        let segments: Vec<&str> = module
+            .split('/')
+            .filter(|segment| !segment.is_empty() && *segment != ".")
+            .collect();
+        Some(segments.join("/"))
+    }
+
+    /// The export name followed by its member path.
+    #[must_use]
+    pub fn export_path(&self) -> Vec<String> {
+        self.export.split('.').map(str::to_owned).collect()
+    }
 }
 
 /// Internal side-effect taxonomy derived from security catalogue rows.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "kebab-case")]
 pub enum EffectKind {
     /// No observable side effect.
@@ -93,11 +307,14 @@ impl EffectKind {
 /// `callees` applies only to `banned-call` rules; `specifiers`,
 /// `allowNames` and `ignoreTypeOnly` apply only to `banned-import` rules; `effects` applies
 /// only to `banned-effect` rules; `exports` applies only to `banned-export`
-/// rules. `allowedFiles` and `proofKinds` apply only to `gdp-proof-producer`
-/// rules. `zones` can scope any rule kind to files classified into one of the
+/// rules. `allowedFiles`, `proofKinds`, `uniqueKinds`, `strictProvenance`,
+/// `noExportedProvers`, `noProofForging` and `proofTypes` apply only to
+/// `proof-producer` and `gdp-proof-producer` rules; `factories`
+/// applies only to `proof-producer` rules. `zones` can scope any rule kind to files classified into one of the
 /// named boundary zones. Setting a field on the wrong kind is a load error
 /// (fail loud, never silently ignore policy).
-#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct RulePackRule {
     /// Rule id, unique within the pack. Must use only ASCII letters, digits,
@@ -117,11 +334,12 @@ pub struct RulePackRule {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub callees: Vec<String>,
     /// Import specifiers to ban (`banned-import` only). Matched segment-aware
-    /// against the RAW specifier: `moment` covers `moment` and
-    /// `moment/locale/nl` but not `moment-timezone`. A trailing `/*` form,
-    /// such as `@org/ui/*`, matches subpaths only (`@org/ui/internal`) and
-    /// not the package root (`@org/ui`). Aliased or rewritten specifiers
-    /// (e.g. `npm:moment`) are not matched.
+    /// against the RAW specifier across static imports, re-exports, literal
+    /// `require()` / `import x = require()`, and literal dynamic `import()`:
+    /// `moment` covers `moment` and `moment/locale/nl` but not `moment-timezone`.
+    /// A trailing `/*` form, such as `@org/ui/*`, matches subpaths only
+    /// (`@org/ui/internal`) and not the package root (`@org/ui`). Aliased or
+    /// rewritten specifiers (e.g. `npm:moment`) are not matched.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub specifiers: Vec<String>,
     /// Imported names that a matched specifier may still bind (`banned-import`
@@ -130,18 +348,34 @@ pub struct RulePackRule {
     /// `import { Mesh as Vector3 }` binds `Mesh`. The list applies to every
     /// `specifiers` entry and to its subpaths.
     ///
-    /// A namespace import, a star re-export and a side-effect import always
-    /// report, because they cannot be proven to stay in the list. `allowNames`
-    /// does not cover `require()`, `import()` or `import x = require()`, because
-    /// `banned-import` does not read them.
+    /// Destructured `require()` and `import()` bindings and direct
+    /// `(await import(...)).name` reads allow listed names. Namespace, star,
+    /// side-effect, and other `require()` or `import()` forms always report,
+    /// because fallow cannot prove that they stay in the list.
     ///
     /// A nonempty list changes `matched` to `<specifier>: <binding>`, so it
     /// changes the baseline keys of the rule. Empty or absent keeps the raw
-    /// specifier. For a deny list, use `banned-call` with `three.Mesh`.
-    /// `banned-call` reports calls and `new` expressions. It does not report the
-    /// import, a re-export, `extends Mesh` or a value reference.
+    /// specifier. For an import deny list, use `denyNames`. For a call-site
+    /// ban, use `banned-call` with `three.Mesh`. `banned-call` reports calls
+    /// and `new` expressions; it does not report imports, re-exports,
+    /// `extends Mesh`, or value references.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub allow_names: Vec<String>,
+    /// Imported names that a matched specifier must not bind (`banned-import`
+    /// only). Mutually exclusive with `allowNames`. Each entry is an exact
+    /// imported name, with no globs. `"default"` bans a default import.
+    /// Namespace imports, star re-exports, and non-destructured `require()` or
+    /// `import()` forms always report because fallow cannot prove they exclude
+    /// the denied names; side-effect imports (`import "pkg"`) do not report.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deny_names: Vec<String>,
+    /// Whether `specifiers` entries in a `banned-import` rule also match
+    /// subpaths (default: `true`). Set to `false` to match only the exact
+    /// specifier (for example `"effect"` without matching `"effect/Schema"`).
+    /// Applies only to `banned-import` rules and cannot be combined with a
+    /// trailing `/*` specifier pattern.
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub match_subpaths: bool,
     /// Effect classes to ban (`banned-effect` only). Effects are derived from
     /// `security_matchers.toml` catalogue rows and matched against captured
     /// call sites after import-resolution canonicalization. `banned-effect`
@@ -154,28 +388,74 @@ pub struct RulePackRule {
     /// glob syntax is supported. Re-exports are out of scope for this rule.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub exports: Vec<String>,
-    /// Project-root-relative globs allowed to call `@gdp-ts/core.defineProof`
-    /// (`gdp-proof-producer` only). At least one pattern is required.
+    /// Proof or brand factories that a `proof-producer` rule restricts
+    /// (`proof-producer` only). At least one entry is required. Fallow
+    /// resolves each call through imports and re-export chains to its
+    /// declaring package or module.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub factories: Vec<RulePackSymbol>,
+    /// Globs, relative to the directory of the config file, of the files that
+    /// are allowed to call the factories
+    /// (`proof-producer` and `gdp-proof-producer` only; `gdp-proof-producer`
+    /// checks `@gdp-ts/core.defineProof`). At least one pattern is required.
     /// A single `*` stays within one path segment; use `**` to match across directories.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub allowed_files: Vec<String>,
-    /// Exact literal proof labels checked by a `gdp-proof-producer` rule.
+    /// Exact literal proof labels checked by a proof producer rule.
     /// Empty or absent checks every recognized factory call, including calls
     /// with dynamic labels. A nonempty list checks only static string labels.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub proof_kinds: Vec<String>,
-    /// When `true`, type-only imports (`import type ...` and type-only
-    /// re-exports) are ignored by `banned-import`; type-only exports are
-    /// ignored by `banned-export`. Defaults to `false`: type-only sites are
-    /// flagged too.
+    /// Report each factory call whose static first argument (the proof kind or
+    /// brand tag) is also used by another factory call of the rule, also in
+    /// allowed files. Defaults to `true` for `proof-producer` and `false` for
+    /// `gdp-proof-producer`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unique_kinds: Option<bool>,
+    /// Report calls outside `allowedFiles` that fallow cannot trace to one
+    /// origin, when the written callee ends with the last segment of a
+    /// factory export. Defaults to `false`: such calls pass.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub strict_provenance: bool,
+    /// Report each export of a prover: the value that a factory call returns
+    /// and that a top-level `const` keeps, such as
+    /// `export const Admin = defineProof("Admin")`. The rule also reports
+    /// each re-export outside `allowedFiles` that forwards a prover, also
+    /// through `export *` and barrel chains. A prover mints proofs without
+    /// the check, so a trusted module exports only the proof type and the
+    /// check function. Defaults to `true` for `gdp-proof-producer` and
+    /// `false` for `proof-producer`, because a brand constructor that a
+    /// factory returns is often the checked public API.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub no_exported_provers: Option<bool>,
+    /// Report each site outside `allowedFiles` that forges a proof type: a
+    /// type assertion (`x as T`, `<T>x`), a definite assignment
+    /// (`let x!: T`), an ambient declaration (`declare const x: T`,
+    /// `declare function f(): T`), and a module augmentation of a module
+    /// that declares proof types. The proof types are the exports of the
+    /// modules in `allowedFiles` and the `proofTypes` entries. Fallow
+    /// resolves each type reference through imports and re-export chains,
+    /// also type-only ones. Defaults to `true` for `gdp-proof-producer` and
+    /// `false` for `proof-producer`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub no_proof_forging: Option<bool>,
+    /// Library proof or brand types that `noProofForging` protects, in the
+    /// same shape as `factories`. A `gdp-proof-producer` rule also protects
+    /// `@gdp-ts/core.Proof` and `@gdp-ts/core.Named`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub proof_types: Vec<RulePackSymbol>,
+    /// When `true`, type-only imports (`import type ...`, `import type X = require(...)`,
+    /// and type-only re-exports) are ignored by `banned-import`; type-only exports are
+    /// ignored by `banned-export`. Defaults to `false`: type-only sites are flagged too.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub ignore_type_only: bool,
-    /// Optional include globs (project-root-relative). Empty or absent means
-    /// the rule applies to every analyzed file.
+    /// Optional include globs, relative to the directory of the config file.
+    /// Empty or absent means the rule applies to every analyzed file.
     /// A single `*` stays within one path segment; use `**` to match across directories.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub files: Vec<String>,
-    /// Optional exclude globs (project-root-relative), applied after `files`.
+    /// Optional exclude globs, relative to the directory of the config file,
+    /// applied after `files`.
     /// A single `*` stays within one path segment; use `**` to match across directories.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub exclude: Vec<String>,
@@ -195,8 +475,84 @@ pub struct RulePackRule {
     pub severity: Option<Severity>,
 }
 
-/// A declarative rule pack loaded from a standalone JSON or JSONC file listed
-/// in the `rulePacks` config key.
+impl RulePackRule {
+    /// The factories that a proof producer rule restricts. A
+    /// `gdp-proof-producer` rule checks `@gdp-ts/core.defineProof`; other
+    /// kinds have none.
+    #[must_use]
+    pub fn proof_factories(&self) -> Vec<RulePackSymbol> {
+        match self.kind {
+            RulePackRuleKind::GdpProofProducer => vec![RulePackSymbol {
+                package: Some(GDP_PACKAGE.to_owned()),
+                module: None,
+                export: GDP_FACTORY.to_owned(),
+            }],
+            RulePackRuleKind::ProofProducer => self.factories.clone(),
+            RulePackRuleKind::BannedCall
+            | RulePackRuleKind::BannedImport
+            | RulePackRuleKind::BannedEffect
+            | RulePackRuleKind::BannedExport => Vec::new(),
+        }
+    }
+
+    /// Whether the rule needs the calls that a module makes of its own
+    /// functions: a `proof-producer` rule with a `module` factory.
+    #[must_use]
+    pub fn reads_local_factory_calls(&self) -> bool {
+        self.kind == RulePackRuleKind::ProofProducer
+            && self.severity != Some(Severity::Off)
+            && self
+                .factories
+                .iter()
+                .any(|factory| factory.module.is_some())
+    }
+
+    /// Whether a proof producer rule reports duplicate proof kinds.
+    #[must_use]
+    pub fn checks_unique_kinds(&self) -> bool {
+        self.unique_kinds
+            .unwrap_or(self.kind == RulePackRuleKind::ProofProducer)
+    }
+
+    /// Whether an enabled proof producer rule reports forged proof types.
+    #[must_use]
+    pub fn checks_proof_forging(&self) -> bool {
+        self.kind.is_proof_producer()
+            && self.severity != Some(Severity::Off)
+            && self
+                .no_proof_forging
+                .unwrap_or(self.kind == RulePackRuleKind::GdpProofProducer)
+    }
+
+    /// The library proof types that `noProofForging` protects: the
+    /// `proofTypes` entries, plus `@gdp-ts/core.Proof` and
+    /// `@gdp-ts/core.Named` for a `gdp-proof-producer` rule.
+    #[must_use]
+    pub fn library_proof_types(&self) -> Vec<RulePackSymbol> {
+        let mut types = self.proof_types.clone();
+        if self.kind == RulePackRuleKind::GdpProofProducer {
+            types.extend(GDP_PROOF_TYPES.iter().map(|export| RulePackSymbol {
+                package: Some(GDP_PACKAGE.to_owned()),
+                module: None,
+                export: (*export).to_owned(),
+            }));
+        }
+        types
+    }
+
+    /// Whether an enabled proof producer rule reports exported provers.
+    #[must_use]
+    pub fn checks_exported_provers(&self) -> bool {
+        self.kind.is_proof_producer()
+            && self.severity != Some(Severity::Off)
+            && self
+                .no_exported_provers
+                .unwrap_or(self.kind == RulePackRuleKind::GdpProofProducer)
+    }
+}
+
+/// A declarative rule pack loaded from a standalone JSON or JSONC file or
+/// embedded inline in the `rulePacks` config key.
 ///
 /// Rule packs are pure data: loading a pack never executes project code. They
 /// encode project-specific policy (banned calls, banned imports, and
@@ -233,12 +589,13 @@ pub struct RulePackRule {
 ///   ]
 /// }
 /// ```
-#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct RulePackDef {
     /// JSON Schema reference (ignored during deserialization).
     #[serde(rename = "$schema", default, skip_serializing)]
-    #[schemars(skip)]
+    #[cfg_attr(feature = "schema", schemars(skip))]
     pub schema: Option<String>,
     /// Pack format version. Must be `1`; the field exists so future rule
     /// kinds can be added without breaking older fallow builds silently.
@@ -255,15 +612,6 @@ pub struct RulePackDef {
     pub rules: Vec<RulePackRule>,
 }
 
-impl RulePackDef {
-    /// Generate JSON Schema for the rule-pack format (consumed by
-    /// `fallow rule-pack-schema` for editor autocomplete).
-    #[must_use]
-    pub fn json_schema() -> serde_json::Value {
-        serde_json::to_value(schemars::schema_for!(RulePackDef)).unwrap_or_default()
-    }
-}
-
 /// One rule-pack load or validation failure, anchored at the offending pack
 /// file.
 #[derive(Debug, Clone)]
@@ -276,13 +624,18 @@ pub struct RulePackError {
 
 impl std::fmt::Display for RulePackError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}: {}", self.path.display(), self.message)
+        write!(
+            f,
+            "{}: {}",
+            fallow_types::display_text::display_path(&self.path),
+            fallow_types::display_text::display_text(&self.message)
+        )
     }
 }
 
 /// Load and validate every rule pack listed in the `rulePacks` config key.
 ///
-/// Paths are project-root-relative. Every failure is collected (missing file,
+/// Paths are relative to `root`. Every failure is collected (missing file,
 /// unsupported extension, parse error, schema violation) so the user sees all
 /// problems in one run. A pack that fails any check fails the whole load:
 /// silently skipping policy would be worse than failing.
@@ -293,17 +646,47 @@ impl std::fmt::Display for RulePackError {
 /// pack is missing, unparsable, or invalid.
 pub fn load_rule_packs(
     root: &Path,
-    pack_paths: &[String],
+    pack_refs: &[RulePackRef],
 ) -> Result<Vec<RulePackDef>, Vec<RulePackError>> {
     let mut packs = Vec::new();
+    let mut pack_sources: Vec<String> = Vec::new();
     let mut errors = Vec::new();
     let canonical_root = dunce::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
 
-    for path_str in pack_paths {
-        load_one_rule_pack(root, path_str, &canonical_root, &mut packs, &mut errors);
+    let mut seen_paths: FxHashSet<PathBuf> = FxHashSet::default();
+    let mut repeated_paths: FxHashSet<PathBuf> = FxHashSet::default();
+    for entry in pack_refs {
+        match entry {
+            RulePackRef::Path(path_str) => {
+                let path = root.join(path_str);
+                let key = dunce::canonicalize(&path).unwrap_or_else(|_| path.clone());
+                if seen_paths.insert(key.clone()) {
+                    let before = packs.len();
+                    load_one_rule_pack(root, path_str, &canonical_root, &mut packs, &mut errors);
+                    if packs.len() > before {
+                        pack_sources.push(path_str.clone());
+                    }
+                } else if repeated_paths.insert(key) {
+                    errors.push(RulePackError {
+                        path,
+                        message: "rule pack is listed more than once in `rulePacks`".to_owned(),
+                    });
+                }
+            }
+            RulePackRef::Inline(def) => {
+                let source = entry.source_label();
+                let label = root.join(&source);
+                let before = errors.len();
+                validate_pack(def, &label, &mut errors);
+                if errors.len() == before {
+                    packs.push((**def).clone());
+                    pack_sources.push(source);
+                }
+            }
+        }
     }
 
-    push_duplicate_pack_name_errors(root, &packs, &mut errors);
+    push_duplicate_pack_name_errors(root, &packs, &pack_sources, &mut errors);
 
     if errors.is_empty() {
         Ok(packs)
@@ -323,7 +706,20 @@ pub fn load_rule_packs(
 pub fn validate_rule_pack_zones(
     root: &Path,
     boundaries: &BoundaryConfig,
-    pack_paths: &[String],
+    pack_refs: &[RulePackRef],
+    packs: &[RulePackDef],
+) -> Vec<RulePackError> {
+    validate_rule_pack_zones_from(root, root, boundaries, pack_refs, packs)
+}
+
+/// Validate rule-pack `zones` references against boundary zones expanded on
+/// `root`, reporting pack paths under `rule_pack_root`.
+#[must_use]
+pub fn validate_rule_pack_zones_from(
+    root: &Path,
+    rule_pack_root: &Path,
+    boundaries: &BoundaryConfig,
+    pack_refs: &[RulePackRef],
     packs: &[RulePackDef],
 ) -> Vec<RulePackError> {
     if packs
@@ -333,40 +729,75 @@ pub fn validate_rule_pack_zones(
         return Vec::new();
     }
     let zone_names = expanded_zone_names(boundaries.clone(), root);
-    zone_reference_errors(root, pack_paths, packs, &zone_names)
+    zone_reference_errors(rule_pack_root, pack_refs, packs, &zone_names)
 }
 
-fn expanded_zone_names(mut boundaries: BoundaryConfig, root: &Path) -> Vec<String> {
-    if boundaries.preset.is_some() {
-        let source_root = crate::workspace::parse_tsconfig_root_dir(root)
-            .filter(|r| r != "." && !r.starts_with("..") && !Path::new(r).is_absolute())
-            .unwrap_or_else(|| "src".to_owned());
-        boundaries.expand(&source_root);
-    }
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "lib.rs glob-reexports rule_pack; pub(crate) keeps this helper crate-internal"
+)]
+pub(crate) fn expanded_zone_names(mut boundaries: BoundaryConfig, root: &Path) -> Vec<String> {
+    crate::config::expand_boundary_preset(&mut boundaries, root);
     let _logical_groups = boundaries.expand_auto_discover(root);
     boundaries.zones.into_iter().map(|zone| zone.name).collect()
 }
 
+/// The most `unknown zone` errors that one rule gets. One more error gives
+/// the count of the other unknown zones.
+const MAX_UNKNOWN_ZONE_ERRORS: usize = 10;
+
+/// The most bytes of zone names that an `unknown zone` error lists.
+const MAX_ZONE_LIST_BYTES: usize = 512;
+
+/// The sorted names of the configured zones for an error message, with at
+/// most [`MAX_ZONE_LIST_BYTES`] of names and the count of the others.
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "lib.rs glob-reexports rule_pack; pub(crate) keeps this helper crate-internal"
+)]
+pub(crate) fn configured_zone_list(configured_zones: &FxHashSet<&str>) -> String {
+    if configured_zones.is_empty() {
+        return "none".to_owned();
+    }
+    let mut zones: Vec<&str> = configured_zones.iter().copied().collect();
+    zones.sort_unstable();
+    let mut list = String::new();
+    for (index, zone) in zones.iter().enumerate() {
+        if index > 0 && list.len() + zone.len() > MAX_ZONE_LIST_BYTES {
+            list.push_str(" and ");
+            list.push_str(&(zones.len() - index).to_string());
+            list.push_str(" more");
+            break;
+        }
+        if index > 0 {
+            list.push_str(", ");
+        }
+        if zone.len() > MAX_ZONE_LIST_BYTES {
+            let end = zone.floor_char_boundary(MAX_ZONE_LIST_BYTES);
+            list.push_str(&zone[..end]);
+            list.push_str("...");
+        } else {
+            list.push_str(zone);
+        }
+    }
+    list
+}
+
 fn zone_reference_errors(
     root: &Path,
-    pack_paths: &[String],
+    pack_refs: &[RulePackRef],
     packs: &[RulePackDef],
     zone_names: &[String],
 ) -> Vec<RulePackError> {
     let configured_zones: FxHashSet<&str> = zone_names.iter().map(String::as_str).collect();
-    let configured_zone_list = if configured_zones.is_empty() {
-        "none".to_owned()
-    } else {
-        let mut zones: Vec<&str> = configured_zones.iter().copied().collect();
-        zones.sort_unstable();
-        zones.join(", ")
-    };
+    let configured_zone_list = configured_zone_list(&configured_zones);
 
     let mut errors = Vec::new();
     for (pack_index, pack) in packs.iter().enumerate() {
-        let path = pack_paths
-            .get(pack_index)
-            .map_or_else(|| root.to_path_buf(), |path| root.join(path));
+        let path = pack_refs.get(pack_index).map_or_else(
+            || root.to_path_buf(),
+            |entry| root.join(entry.source_label()),
+        );
         for rule in &pack.rules {
             if rule.zones.is_empty() {
                 continue;
@@ -381,16 +812,31 @@ fn zone_reference_errors(
                 });
                 continue;
             }
+            let mut unknown: Vec<&str> = Vec::new();
+            let mut seen_unknown: FxHashSet<&str> = FxHashSet::default();
             for zone in &rule.zones {
-                if !configured_zones.contains(zone.as_str()) {
-                    errors.push(RulePackError {
-                        path: path.clone(),
-                        message: format!(
-                            "rule '{}': unknown zone '{}' in `zones`; configured zones: {}",
-                            rule.id, zone, configured_zone_list
-                        ),
-                    });
+                if !configured_zones.contains(zone.as_str()) && seen_unknown.insert(zone) {
+                    unknown.push(zone);
                 }
+            }
+            for zone in unknown.iter().take(MAX_UNKNOWN_ZONE_ERRORS) {
+                errors.push(RulePackError {
+                    path: path.clone(),
+                    message: format!(
+                        "rule '{}': unknown zone '{}' in `zones`; configured zones: {}",
+                        rule.id, zone, configured_zone_list
+                    ),
+                });
+            }
+            if unknown.len() > MAX_UNKNOWN_ZONE_ERRORS {
+                errors.push(RulePackError {
+                    path: path.clone(),
+                    message: format!(
+                        "rule '{}': {} more unknown zones in `zones`",
+                        rule.id,
+                        unknown.len() - MAX_UNKNOWN_ZONE_ERRORS
+                    ),
+                });
             }
         }
     }
@@ -414,8 +860,29 @@ fn load_one_rule_pack(
         });
         return;
     }
-    let content = match std::fs::read_to_string(&path) {
+    // The root check runs before the read, and a missing file outside the
+    // root gets the same error as a file there that exists.
+    let outside = || RulePackError {
+        path: path.clone(),
+        message: "resolves outside the project root".to_owned(),
+    };
+    match crate::project_read::project_entry(canonical_root, Path::new(path_str)) {
+        crate::project_read::ProjectEntry::Outside => {
+            errors.push(outside());
+            return;
+        }
+        crate::project_read::ProjectEntry::Missing | crate::project_read::ProjectEntry::Inside => {}
+    }
+    let content = match fallow_io::read_guard::read_to_string_inside(
+        canonical_root,
+        &path,
+        fallow_io::read_guard::DEFAULT_MAX_READ_BYTES,
+    ) {
         Ok(content) => content,
+        Err(fallow_io::read_guard::ReadRefusal::OutsideRoot { .. }) => {
+            errors.push(outside());
+            return;
+        }
         Err(e) => {
             errors.push(RulePackError {
                 path,
@@ -424,15 +891,6 @@ fn load_one_rule_pack(
             return;
         }
     };
-    // Checked after the read so a missing file reports as missing even on
-    // platforms where the project root itself sits behind a symlink.
-    if !crate::external_plugin::is_within_root(&path, canonical_root) {
-        errors.push(RulePackError {
-            path,
-            message: "resolves outside the project root".to_owned(),
-        });
-        return;
-    }
     let parsed: Result<RulePackDef, String> = if ext == "jsonc" {
         crate::jsonc::parse_to_value::<RulePackDef>(&content).map_err(|e| e.to_string())
     } else {
@@ -459,17 +917,18 @@ fn load_one_rule_pack(
 fn push_duplicate_pack_name_errors(
     root: &Path,
     packs: &[RulePackDef],
+    pack_sources: &[String],
     errors: &mut Vec<RulePackError>,
 ) {
-    let mut seen_names: FxHashSet<&str> = FxHashSet::default();
-    for pack in packs {
-        if !seen_names.insert(pack.name.as_str()) {
+    let mut seen_names: rustc_hash::FxHashMap<&str, &str> = rustc_hash::FxHashMap::default();
+    for (pack, source) in packs.iter().zip(pack_sources.iter()) {
+        if let Some(first_source) = seen_names.insert(pack.name.as_str(), source.as_str()) {
             errors.push(RulePackError {
-                path: root.to_path_buf(),
+                path: root.join(source),
                 message: format!(
-                    "rule pack name '{}' is declared by more than one pack; pack names must be \
+                    "rule pack name '{}' is declared by both '{}' and '{}'; pack names must be \
                      unique because findings are identified as '<pack>/<rule-id>'",
-                    pack.name
+                    pack.name, first_source, source
                 ),
             });
         }
@@ -478,988 +937,14 @@ fn push_duplicate_pack_name_errors(
 
 /// Validate a parsed pack. Pushes one error per problem so a pack with three
 /// bad rules reports all three.
-fn validate_pack(pack: &RulePackDef, path: &Path, errors: &mut Vec<RulePackError>) {
-    let err = |message: String| RulePackError {
-        path: path.to_path_buf(),
-        message,
-    };
-
-    if pack.version != SUPPORTED_PACK_VERSION {
-        errors.push(err(format!(
-            "unsupported rule pack version {}; this fallow build supports version \
-             {SUPPORTED_PACK_VERSION}",
-            pack.version
-        )));
-    }
-    if pack.name.trim().is_empty() {
-        errors.push(err("pack `name` must not be empty".to_owned()));
-    } else if !is_valid_policy_identifier(&pack.name) {
-        errors.push(err(format!(
-            "pack `name` '{}' must use only ASCII letters, digits, '.', '_', and '-'",
-            pack.name
-        )));
-    }
-    if pack.rules.is_empty() {
-        errors.push(err(
-            "pack declares no rules; an empty pack would silently enforce nothing".to_owned(),
-        ));
-    }
-
-    let mut seen_ids: FxHashSet<&str> = FxHashSet::default();
-    for rule in &pack.rules {
-        if rule.id.trim().is_empty() {
-            errors.push(err("rule `id` must not be empty".to_owned()));
-            continue;
-        }
-        if !is_valid_policy_identifier(&rule.id) {
-            errors.push(err(format!(
-                "rule `id` '{}' must use only ASCII letters, digits, '.', '_', and '-'",
-                rule.id
-            )));
-            continue;
-        }
-        if !seen_ids.insert(rule.id.as_str()) {
-            errors.push(err(format!(
-                "duplicate rule id '{}'; rule ids must be unique within a pack",
-                rule.id
-            )));
-        }
-        validate_rule(rule, path, errors);
-    }
-}
-
-/// Validate one rule's kind-specific fields and patterns.
-fn validate_rule(rule: &RulePackRule, path: &Path, errors: &mut Vec<RulePackError>) {
-    let err = |message: String| RulePackError {
-        path: path.to_path_buf(),
-        message: format!("rule '{}': {message}", rule.id),
-    };
-
-    match rule.kind {
-        RulePackRuleKind::BannedCall => validate_banned_call_rule(rule, &err, errors),
-        RulePackRuleKind::BannedImport => validate_banned_import_rule(rule, &err, errors),
-        RulePackRuleKind::BannedEffect => validate_banned_effect_rule(rule, &err, errors),
-        RulePackRuleKind::BannedExport => validate_banned_export_rule(rule, &err, errors),
-        RulePackRuleKind::GdpProofProducer => validate_gdp_producer_rule(rule, &err, errors),
-    }
-
-    if rule.kind != RulePackRuleKind::GdpProofProducer {
-        for (field, values) in [
-            ("allowedFiles", &rule.allowed_files),
-            ("proofKinds", &rule.proof_kinds),
-        ] {
-            if !values.is_empty() {
-                errors.push(err(format!(
-                    "`{field}` applies only to gdp-proof-producer rules"
-                )));
-            }
-        }
-    }
-
-    if rule.kind != RulePackRuleKind::BannedImport && !rule.allow_names.is_empty() {
-        errors.push(err(
-            "`allowNames` applies only to banned-import rules".to_owned()
-        ));
-    }
-
-    validate_rule_file_globs(rule, &err, errors);
-}
-
-fn validate_gdp_producer_rule(
-    rule: &RulePackRule,
-    err: &impl Fn(String) -> RulePackError,
-    errors: &mut Vec<RulePackError>,
-) {
-    if rule.allowed_files.is_empty() {
-        errors.push(err(
-            "gdp-proof-producer rules must list at least one `allowedFiles` pattern".to_owned(),
-        ));
-    }
-    for (field, values) in [
-        ("callees", &rule.callees),
-        ("specifiers", &rule.specifiers),
-        ("exports", &rule.exports),
-    ] {
-        if !values.is_empty() {
-            errors.push(err(format!(
-                "`{field}` does not apply to gdp-proof-producer rules"
-            )));
-        }
-    }
-    if !rule.effects.is_empty() || rule.ignore_type_only {
-        errors.push(err(
-            "`effects` and `ignoreTypeOnly` do not apply to gdp-proof-producer rules".to_owned(),
-        ));
-    }
-    for pattern in &rule.allowed_files {
-        if pattern.trim().is_empty() {
-            errors.push(err("`allowedFiles` patterns must not be empty".to_owned()));
-            continue;
-        }
-        if let Err(error) = compile_user_glob(pattern, "rulePacks rules[].allowedFiles") {
-            errors.push(err(format!(
-                "invalid `allowedFiles` glob `{pattern}`: {error}"
-            )));
-        }
-    }
-}
-
-/// Validate a `banned-call` rule's required and cross-kind fields.
-fn validate_banned_call_rule(
-    rule: &RulePackRule,
-    err: &impl Fn(String) -> RulePackError,
-    errors: &mut Vec<RulePackError>,
-) {
-    if rule.callees.is_empty() {
-        errors.push(err(
-            "banned-call rules must list at least one `callees` pattern".to_owned(),
-        ));
-    }
-    if !rule.specifiers.is_empty() {
-        errors.push(err(
-            "`specifiers` applies only to banned-import rules".to_owned()
-        ));
-    }
-    if !rule.effects.is_empty() {
-        errors.push(err(
-            "`effects` applies only to banned-effect rules".to_owned()
-        ));
-    }
-    if !rule.exports.is_empty() {
-        errors.push(err(
-            "`exports` applies only to banned-export rules".to_owned()
-        ));
-    }
-    if rule.ignore_type_only {
-        errors.push(err(
-            "`ignoreTypeOnly` applies only to banned-import rules".to_owned()
-        ));
-    }
-    for pattern in &rule.callees {
-        if let Some(reason) = callee_pattern_error(pattern) {
-            errors.push(err(format!("callee pattern `{pattern}` {reason}")));
-        }
-    }
-}
-
-/// Validate a `banned-import` rule's required and cross-kind fields.
-fn validate_banned_import_rule(
-    rule: &RulePackRule,
-    err: &impl Fn(String) -> RulePackError,
-    errors: &mut Vec<RulePackError>,
-) {
-    if rule.specifiers.is_empty() {
-        errors.push(err(
-            "banned-import rules must list at least one `specifiers` entry".to_owned(),
-        ));
-    }
-    if !rule.callees.is_empty() {
-        errors.push(err("`callees` applies only to banned-call rules".to_owned()));
-    }
-    if !rule.effects.is_empty() {
-        errors.push(err(
-            "`effects` applies only to banned-effect rules".to_owned()
-        ));
-    }
-    if !rule.exports.is_empty() {
-        errors.push(err(
-            "`exports` applies only to banned-export rules".to_owned()
-        ));
-    }
-    for specifier in &rule.specifiers {
-        if specifier.trim().is_empty() {
-            errors.push(err("specifier must not be empty".to_owned()));
-        } else if let Some(prefix) = specifier.strip_suffix("/*") {
-            if prefix.is_empty() || prefix.contains('*') {
-                errors.push(err(format!(
-                    "specifier `{specifier}` contains `*`; specifier matching is segment-aware, \
-                     not glob. Only a single trailing `/*` deep-import form is allowed"
-                )));
-            }
-        } else if specifier.contains('*') {
-            errors.push(err(format!(
-                "specifier `{specifier}` contains `*`; specifier matching is \
-                 segment-aware, not glob. List the package or path prefix; subpaths are \
-                 covered automatically, or use a single trailing `/*` to match subpaths only"
-            )));
-        }
-    }
-    for name in &rule.allow_names {
-        if name.trim().is_empty() {
-            errors.push(err("`allowNames` entries must not be empty".to_owned()));
-        } else if name.contains('*') {
-            errors.push(err(format!(
-                "`allowNames` entry `{name}` contains `*`; entries are exact imported names, \
-                 not globs"
-            )));
-        }
-    }
-}
-
-/// Validate a `banned-effect` rule's required and cross-kind fields.
-fn validate_banned_effect_rule(
-    rule: &RulePackRule,
-    err: &impl Fn(String) -> RulePackError,
-    errors: &mut Vec<RulePackError>,
-) {
-    if rule.effects.is_empty() {
-        errors.push(err(
-            "banned-effect rules must list at least one `effects` entry".to_owned(),
-        ));
-    }
-    if !rule.callees.is_empty() {
-        errors.push(err("`callees` applies only to banned-call rules".to_owned()));
-    }
-    if !rule.specifiers.is_empty() {
-        errors.push(err(
-            "`specifiers` applies only to banned-import rules".to_owned()
-        ));
-    }
-    if !rule.exports.is_empty() {
-        errors.push(err(
-            "`exports` applies only to banned-export rules".to_owned()
-        ));
-    }
-    if rule.ignore_type_only {
-        errors.push(err(
-            "`ignoreTypeOnly` applies only to banned-import and banned-export rules".to_owned(),
-        ));
-    }
-}
-
-/// Validate a `banned-export` rule's required and cross-kind fields.
-fn validate_banned_export_rule(
-    rule: &RulePackRule,
-    err: &impl Fn(String) -> RulePackError,
-    errors: &mut Vec<RulePackError>,
-) {
-    if rule.exports.is_empty() {
-        errors.push(err(
-            "banned-export rules must list at least one `exports` entry".to_owned(),
-        ));
-    }
-    if !rule.callees.is_empty() {
-        errors.push(err("`callees` applies only to banned-call rules".to_owned()));
-    }
-    if !rule.specifiers.is_empty() {
-        errors.push(err(
-            "`specifiers` applies only to banned-import rules".to_owned()
-        ));
-    }
-    if !rule.effects.is_empty() {
-        errors.push(err(
-            "`effects` applies only to banned-effect rules".to_owned()
-        ));
-    }
-    for export in &rule.exports {
-        if export.trim().is_empty() {
-            errors.push(err("export pattern must not be empty".to_owned()));
-        } else if let Some(stripped) = export.strip_suffix('*') {
-            if stripped.is_empty() || stripped.contains('*') {
-                errors.push(err(format!(
-                    "export pattern `{export}` may only use a single trailing `*` after a prefix"
-                )));
-            }
-        } else if export.contains('*') {
-            errors.push(err(format!(
-                "export pattern `{export}` may only use `*` as a single trailing prefix wildcard"
-            )));
-        }
-    }
-}
-
-/// Validate a rule's `files` and `exclude` include/exclude globs.
-fn validate_rule_file_globs(
-    rule: &RulePackRule,
-    err: &impl Fn(String) -> RulePackError,
-    errors: &mut Vec<RulePackError>,
-) {
-    for (field, patterns) in [("files", &rule.files), ("exclude", &rule.exclude)] {
-        for pattern in patterns {
-            if let Err(e) = compile_user_glob(pattern, "rulePacks rules[].files/exclude") {
-                errors.push(err(format!("invalid `{field}` glob `{pattern}`: {e}")));
-            }
-        }
-    }
-}
-
-/// Reject callee patterns the segment-aware matcher cannot honor, using the
-/// same rules as `boundaries.calls.forbidden` (`validate_call_rules`).
-fn callee_pattern_error(pattern: &str) -> Option<String> {
-    let trimmed = pattern.trim();
-    if trimmed.is_empty() {
-        return Some("must not be empty".to_owned());
-    }
-    if trimmed == "*" {
-        return Some(
-            "matches nothing: a bare `*` has no callee segments. Name a specific callee such as \
-             `console.*` or `child_process.exec`"
-                .to_owned(),
-        );
-    }
-    if trimmed.split('.').any(|segment| segment.trim().is_empty()) {
-        return Some("contains an empty path segment".to_owned());
-    }
-    crate::config::wildcard_placement_error(trimmed)
-}
+#[path = "rule_pack_validate.rs"]
+mod validate;
+use validate::validate_pack;
 
 #[cfg(test)]
-mod tests {
-    use super::*;
+#[path = "rule_pack_tests.rs"]
+mod tests;
 
-    #[test]
-    fn loads_gdp_producer_permissions_and_kind_ownership() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = write_pack(
-            dir.path(),
-            "gdp.json",
-            r#"{
-            "version": 1, "name": "gdp",
-            "rules": [
-                {"id": "trusted", "kind": "gdp-proof-producer", "allowedFiles": ["src/proofs/**"]},
-                {"id": "owner", "kind": "gdp-proof-producer", "allowedFiles": ["src/proofs/delete.ts"], "proofKinds": ["CanDeleteProject"]}
-            ]
-        }"#,
-        );
-        let loaded = load_rule_packs(dir.path(), &[path]);
-        assert!(loaded.is_ok(), "gdp proof rules must load: {loaded:?}");
-        let pack = &loaded.unwrap()[0];
-        let rules = serde_json::to_value(&pack.rules).unwrap();
-        assert_eq!(
-            rules[0]["allowedFiles"],
-            serde_json::json!(["src/proofs/**"])
-        );
-        assert_eq!(
-            rules[1]["proofKinds"],
-            serde_json::json!(["CanDeleteProject"])
-        );
-    }
-
-    #[test]
-    fn rejects_empty_gdp_producer_location_patterns() {
-        let dir = tempfile::tempdir().unwrap();
-        for pattern in ["", "   "] {
-            let content = serde_json::json!({
-                "version": 1, "name": "gdp",
-                "rules": [{"id": "trusted", "kind": "gdp-proof-producer", "allowedFiles": [pattern]}]
-            });
-            let path = write_pack(dir.path(), "gdp.json", &content.to_string());
-            let result = load_rule_packs(dir.path(), &[path]);
-            assert!(
-                result.is_err(),
-                "empty producer permission must fail: {pattern:?}"
-            );
-        }
-        let path = write_pack(
-            dir.path(),
-            "gdp.json",
-            r#"{
-            "version": 1, "name": "gdp", "rules": [
-                {"id": "trusted", "kind": "gdp-proof-producer", "allowedFiles": ["src/proofs/**"]}
-            ]
-        }"#,
-        );
-        assert_eq!(
-            load_rule_packs(dir.path(), &[path]).unwrap()[0].rules[0].allowed_files,
-            ["src/proofs/**"]
-        );
-    }
-
-    fn write_pack(dir: &Path, name: &str, content: &str) -> String {
-        std::fs::write(dir.join(name), content).unwrap();
-        name.to_owned()
-    }
-
-    fn valid_pack_json() -> &'static str {
-        r#"{
-            "version": 1,
-            "name": "team-policy",
-            "description": "House rules",
-            "rules": [
-                {
-                    "id": "no-child-process",
-                    "kind": "banned-call",
-                    "callees": ["child_process.*", "execa"],
-                    "files": ["src/**"],
-                    "exclude": ["src/tooling/**"],
-                    "message": "Use the sandboxed runner instead.",
-                    "severity": "error"
-                },
-                {
-                    "id": "no-network",
-                    "kind": "banned-effect",
-                    "effects": ["network"],
-                    "message": "Keep this package side-effect free."
-                },
-                {
-                    "id": "no-moment",
-                    "kind": "banned-import",
-                    "specifiers": ["moment"],
-                    "ignoreTypeOnly": true,
-                    "message": "Use date-fns."
-                }
-            ]
-        }"#
-    }
-
-    #[test]
-    fn loads_valid_json_pack() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = write_pack(dir.path(), "policy.json", valid_pack_json());
-        let packs = load_rule_packs(dir.path(), &[path]).unwrap();
-        assert_eq!(packs.len(), 1);
-        assert_eq!(packs[0].name, "team-policy");
-        assert_eq!(packs[0].rules.len(), 3);
-        assert_eq!(packs[0].rules[0].kind, RulePackRuleKind::BannedCall);
-        assert_eq!(packs[0].rules[0].severity, Some(Severity::Error));
-        assert_eq!(packs[0].rules[1].kind, RulePackRuleKind::BannedEffect);
-        assert_eq!(packs[0].rules[1].effects, vec![EffectKind::Network]);
-        assert_eq!(packs[0].rules[2].kind, RulePackRuleKind::BannedImport);
-        assert!(packs[0].rules[2].ignore_type_only);
-        assert_eq!(packs[0].rules[2].severity, None);
-    }
-
-    #[test]
-    fn loads_jsonc_pack_with_comments() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = write_pack(
-            dir.path(),
-            "policy.jsonc",
-            r#"{
-                // why: keep the domain layer pure
-                "version": 1,
-                "name": "jsonc-policy",
-                "rules": [
-                    { "id": "no-console", "kind": "banned-call", "callees": ["console.*"] },
-                ]
-            }"#,
-        );
-        let packs = load_rule_packs(dir.path(), &[path]).unwrap();
-        assert_eq!(packs[0].name, "jsonc-policy");
-    }
-
-    #[test]
-    fn parses_zone_scoped_rules() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = write_pack(
-            dir.path(),
-            "policy.json",
-            r#"{ "version": 1, "name": "p", "rules": [
-                { "id": "domain-network", "kind": "banned-effect",
-                  "effects": ["network"], "zones": ["domain"] }
-            ] }"#,
-        );
-        let packs = load_rule_packs(dir.path(), &[path]).unwrap();
-        assert_eq!(packs[0].rules[0].zones, vec!["domain"]);
-    }
-
-    #[test]
-    fn validates_rule_pack_zones_against_resolved_boundaries() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = write_pack(
-            dir.path(),
-            "policy.json",
-            r#"{ "version": 1, "name": "p", "rules": [
-                { "id": "domain-network", "kind": "banned-effect",
-                  "effects": ["network"], "zones": ["unknown"] }
-            ] }"#,
-        );
-        let packs = load_rule_packs(dir.path(), std::slice::from_ref(&path)).unwrap();
-        let boundaries = BoundaryConfig {
-            zones: vec![crate::config::BoundaryZone {
-                name: "domain".to_owned(),
-                patterns: vec!["src/domain/**".to_owned()],
-                auto_discover: Vec::new(),
-                root: None,
-            }],
-            ..BoundaryConfig::default()
-        };
-
-        let errors = validate_rule_pack_zones(dir.path(), &boundaries, &[path], &packs);
-        assert_eq!(errors.len(), 1);
-        assert!(errors[0].message.contains("unknown zone 'unknown'"));
-        assert!(errors[0].message.contains("configured zones: domain"));
-    }
-
-    #[test]
-    fn accepts_rule_pack_zones_that_match_configured_zones() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = write_pack(
-            dir.path(),
-            "policy.json",
-            r#"{ "version": 1, "name": "p", "rules": [
-                { "id": "domain-network", "kind": "banned-effect",
-                  "effects": ["network"], "zones": ["domain"] }
-            ] }"#,
-        );
-        let packs = load_rule_packs(dir.path(), std::slice::from_ref(&path)).unwrap();
-        let boundaries = BoundaryConfig {
-            zones: vec![crate::config::BoundaryZone {
-                name: "domain".to_owned(),
-                patterns: vec!["src/domain/**".to_owned()],
-                auto_discover: Vec::new(),
-                root: None,
-            }],
-            ..BoundaryConfig::default()
-        };
-
-        assert!(validate_rule_pack_zones(dir.path(), &boundaries, &[path], &packs).is_empty());
-    }
-
-    #[test]
-    fn rule_packs_without_zone_scopes_need_no_boundaries() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = write_pack(
-            dir.path(),
-            "policy.json",
-            r#"{ "version": 1, "name": "p", "rules": [
-                { "id": "no-network", "kind": "banned-effect", "effects": ["network"] }
-            ] }"#,
-        );
-        let packs = load_rule_packs(dir.path(), std::slice::from_ref(&path)).unwrap();
-
-        assert!(
-            validate_rule_pack_zones(dir.path(), &BoundaryConfig::default(), &[path], &packs)
-                .is_empty()
-        );
-    }
-
-    #[test]
-    fn rejects_rule_pack_zones_when_boundaries_are_empty() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = write_pack(
-            dir.path(),
-            "policy.json",
-            r#"{ "version": 1, "name": "p", "rules": [
-                { "id": "domain-network", "kind": "banned-effect",
-                  "effects": ["network"], "zones": ["domain"] }
-            ] }"#,
-        );
-        let packs = load_rule_packs(dir.path(), std::slice::from_ref(&path)).unwrap();
-        let errors =
-            validate_rule_pack_zones(dir.path(), &BoundaryConfig::default(), &[path], &packs);
-        assert_eq!(errors.len(), 1);
-        assert!(
-            errors[0]
-                .message
-                .contains("`zones` requires configured boundary zones")
-        );
-    }
-
-    #[test]
-    fn rejects_unsupported_version() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = write_pack(
-            dir.path(),
-            "policy.json",
-            r#"{ "version": 2, "name": "p", "rules": [
-                { "id": "a", "kind": "banned-call", "callees": ["fetch"] }
-            ] }"#,
-        );
-        let errors = load_rule_packs(dir.path(), &[path]).unwrap_err();
-        assert!(
-            errors[0]
-                .message
-                .contains("unsupported rule pack version 2")
-        );
-    }
-
-    #[test]
-    fn rejects_unknown_kind_with_expected_list() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = write_pack(
-            dir.path(),
-            "policy.json",
-            r#"{ "version": 1, "name": "p", "rules": [
-                { "id": "a", "kind": "banned-thing", "callees": ["fetch"] }
-            ] }"#,
-        );
-        let errors = load_rule_packs(dir.path(), &[path]).unwrap_err();
-        assert!(errors[0].message.contains("banned-thing"));
-        assert!(errors[0].message.contains("banned-effect"));
-        assert!(errors[0].message.contains("banned-call"));
-        assert!(errors[0].message.contains("banned-import"));
-        assert!(errors[0].message.contains("banned-export"));
-    }
-
-    #[test]
-    fn rejects_unknown_field() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = write_pack(
-            dir.path(),
-            "policy.json",
-            r#"{ "version": 1, "name": "p", "rules": [
-                { "id": "a", "kind": "banned-call", "callees": ["fetch"], "file": ["src/**"] }
-            ] }"#,
-        );
-        let errors = load_rule_packs(dir.path(), &[path]).unwrap_err();
-        assert!(errors[0].message.contains("file"));
-    }
-
-    #[test]
-    fn rejects_empty_rules_and_empty_pack_name() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = write_pack(
-            dir.path(),
-            "policy.json",
-            r#"{ "version": 1, "name": " ", "rules": [] }"#,
-        );
-        let errors = load_rule_packs(dir.path(), &[path]).unwrap_err();
-        let joined = errors
-            .iter()
-            .map(|e| e.message.clone())
-            .collect::<Vec<_>>()
-            .join("\n");
-        assert!(joined.contains("declares no rules"));
-        assert!(joined.contains("`name` must not be empty"));
-    }
-
-    #[test]
-    fn rejects_pack_names_that_cannot_be_scoped_suppression_tokens() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = write_pack(
-            dir.path(),
-            "policy.json",
-            r#"{ "version": 1, "name": "team/policy", "rules": [
-                { "id": "no-child-process", "kind": "banned-call", "callees": ["fetch"] }
-            ] }"#,
-        );
-        let errors = load_rule_packs(dir.path(), &[path]).unwrap_err();
-        assert!(errors[0].message.contains("pack `name` 'team/policy'"));
-        assert!(errors[0].message.contains("ASCII letters"));
-    }
-
-    #[test]
-    fn rejects_rule_ids_that_cannot_be_scoped_suppression_tokens() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = write_pack(
-            dir.path(),
-            "policy.json",
-            r#"{ "version": 1, "name": "team-policy", "rules": [
-                { "id": "no:child-process", "kind": "banned-call", "callees": ["fetch"] }
-            ] }"#,
-        );
-        let errors = load_rule_packs(dir.path(), &[path]).unwrap_err();
-        assert!(errors[0].message.contains("rule `id` 'no:child-process'"));
-        assert!(errors[0].message.contains("ASCII letters"));
-    }
-
-    #[test]
-    fn rejects_duplicate_rule_ids_within_pack() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = write_pack(
-            dir.path(),
-            "policy.json",
-            r#"{ "version": 1, "name": "p", "rules": [
-                { "id": "a", "kind": "banned-call", "callees": ["fetch"] },
-                { "id": "a", "kind": "banned-import", "specifiers": ["moment"] }
-            ] }"#,
-        );
-        let errors = load_rule_packs(dir.path(), &[path]).unwrap_err();
-        assert!(errors[0].message.contains("duplicate rule id 'a'"));
-    }
-
-    #[test]
-    fn rejects_duplicate_pack_names() {
-        let dir = tempfile::tempdir().unwrap();
-        let a = write_pack(
-            dir.path(),
-            "a.json",
-            r#"{ "version": 1, "name": "p", "rules": [
-                { "id": "a", "kind": "banned-call", "callees": ["fetch"] }
-            ] }"#,
-        );
-        let b = write_pack(
-            dir.path(),
-            "b.json",
-            r#"{ "version": 1, "name": "p", "rules": [
-                { "id": "b", "kind": "banned-call", "callees": ["eval"] }
-            ] }"#,
-        );
-        let errors = load_rule_packs(dir.path(), &[a, b]).unwrap_err();
-        assert!(errors[0].message.contains("rule pack name 'p'"));
-    }
-
-    #[test]
-    fn rejects_cross_kind_fields() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = write_pack(
-            dir.path(),
-            "policy.json",
-            r#"{ "version": 1, "name": "p", "rules": [
-                { "id": "a", "kind": "banned-call", "callees": ["fetch"],
-                  "specifiers": ["moment"], "effects": ["network"], "exports": ["default"],
-                  "ignoreTypeOnly": true },
-                { "id": "b", "kind": "banned-import", "specifiers": ["moment"],
-                  "callees": ["fetch"], "effects": ["network"], "exports": ["default"] },
-                { "id": "c", "kind": "banned-effect", "effects": ["network"],
-                  "callees": ["fetch"], "specifiers": ["moment"], "exports": ["default"],
-                  "ignoreTypeOnly": true },
-                { "id": "d", "kind": "banned-export", "exports": ["default"],
-                  "callees": ["fetch"], "specifiers": ["moment"], "effects": ["network"] }
-            ] }"#,
-        );
-        let errors = load_rule_packs(dir.path(), &[path]).unwrap_err();
-        let joined = errors
-            .iter()
-            .map(|e| e.message.clone())
-            .collect::<Vec<_>>()
-            .join("\n");
-        assert!(joined.contains("`specifiers` applies only to banned-import"));
-        assert!(
-            joined.contains("`ignoreTypeOnly` applies only to banned-import and banned-export")
-        );
-        assert!(joined.contains("`callees` applies only to banned-call"));
-        assert!(joined.contains("`effects` applies only to banned-effect"));
-        assert!(joined.contains("`exports` applies only to banned-export"));
-    }
-
-    #[test]
-    fn accepts_allow_names_on_banned_import_rules() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = write_pack(
-            dir.path(),
-            "policy.json",
-            r#"{ "version": 1, "name": "p", "rules": [
-                { "id": "a", "kind": "banned-import", "specifiers": ["three"],
-                  "allowNames": ["Vector3", "default"] }
-            ] }"#,
-        );
-        let packs = load_rule_packs(dir.path(), &[path]).unwrap();
-        assert_eq!(packs[0].rules[0].allow_names, ["Vector3", "default"]);
-    }
-
-    #[test]
-    fn rejects_allow_names_on_other_kinds_and_inexact_entries() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = write_pack(
-            dir.path(),
-            "policy.json",
-            r#"{ "version": 1, "name": "p", "rules": [
-                { "id": "a", "kind": "banned-call", "callees": ["fetch"], "allowNames": ["x"] },
-                { "id": "b", "kind": "banned-effect", "effects": ["network"], "allowNames": ["x"] },
-                { "id": "c", "kind": "banned-export", "exports": ["default"], "allowNames": ["x"] },
-                { "id": "d", "kind": "gdp-proof-producer", "allowedFiles": ["src/**"], "allowNames": ["x"] },
-                { "id": "e", "kind": "banned-import", "specifiers": ["three"],
-                  "allowNames": ["Vector*", "*", " "] }
-            ] }"#,
-        );
-        let errors = load_rule_packs(dir.path(), &[path]).unwrap_err();
-        let joined = errors
-            .iter()
-            .map(|e| e.message.clone())
-            .collect::<Vec<_>>()
-            .join("\n");
-        for id in ["a", "b", "c", "d"] {
-            assert!(
-                joined.contains(&format!(
-                    "rule '{id}': `allowNames` applies only to banned-import rules"
-                )),
-                "{joined}"
-            );
-        }
-        assert!(
-            joined.contains(
-                "rule 'e': `allowNames` entry `Vector*` contains `*`; entries are exact imported names, not globs"
-            ),
-            "{joined}"
-        );
-        assert!(
-            joined.contains("rule 'e': `allowNames` entry `*` contains `*`"),
-            "{joined}"
-        );
-        assert!(
-            joined.contains("rule 'e': `allowNames` entries must not be empty"),
-            "{joined}"
-        );
-    }
-
-    #[test]
-    fn rejects_missing_kind_fields() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = write_pack(
-            dir.path(),
-            "policy.json",
-            r#"{ "version": 1, "name": "p", "rules": [
-                { "id": "a", "kind": "banned-call" },
-                { "id": "b", "kind": "banned-import" },
-                { "id": "c", "kind": "banned-effect" },
-                { "id": "d", "kind": "banned-export" }
-            ] }"#,
-        );
-        let errors = load_rule_packs(dir.path(), &[path]).unwrap_err();
-        let joined = errors
-            .iter()
-            .map(|e| e.message.clone())
-            .collect::<Vec<_>>()
-            .join("\n");
-        assert!(joined.contains("must list at least one `callees` pattern"));
-        assert!(joined.contains("must list at least one `specifiers` entry"));
-        assert!(joined.contains("must list at least one `effects` entry"));
-        assert!(joined.contains("must list at least one `exports` entry"));
-    }
-
-    #[test]
-    fn loads_banned_export_rule() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = write_pack(
-            dir.path(),
-            "policy.json",
-            r#"{ "version": 1, "name": "p", "rules": [
-                { "id": "no-default", "kind": "banned-export",
-                  "exports": ["default", "internal*"], "ignoreTypeOnly": true }
-            ] }"#,
-        );
-        let packs = load_rule_packs(dir.path(), &[path]).unwrap();
-        assert_eq!(packs[0].rules[0].kind, RulePackRuleKind::BannedExport);
-        assert_eq!(packs[0].rules[0].exports, vec!["default", "internal*"]);
-        assert!(packs[0].rules[0].ignore_type_only);
-    }
-
-    #[test]
-    fn rejects_invalid_banned_export_patterns() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = write_pack(
-            dir.path(),
-            "policy.json",
-            r#"{ "version": 1, "name": "p", "rules": [
-                { "id": "bad", "kind": "banned-export",
-                  "exports": ["", "*", "a*b"] }
-            ] }"#,
-        );
-        let errors = load_rule_packs(dir.path(), &[path]).unwrap_err();
-        let joined = errors
-            .iter()
-            .map(|e| e.message.clone())
-            .collect::<Vec<_>>()
-            .join("\n");
-        assert!(joined.contains("export pattern must not be empty"));
-        assert!(joined.contains("may only use a single trailing `*` after a prefix"));
-        assert!(joined.contains("may only use `*` as a single trailing prefix wildcard"));
-    }
-
-    #[test]
-    fn rejects_inert_callee_patterns() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = write_pack(
-            dir.path(),
-            "policy.json",
-            r#"{ "version": 1, "name": "p", "rules": [
-                { "id": "a", "kind": "banned-call",
-                  "callees": ["*", "a..b", "child*", "a.*.b"] }
-            ] }"#,
-        );
-        let errors = load_rule_packs(dir.path(), &[path]).unwrap_err();
-        assert_eq!(errors.len(), 4);
-    }
-
-    #[test]
-    fn rejects_glob_specifiers() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = write_pack(
-            dir.path(),
-            "policy.json",
-            r#"{ "version": 1, "name": "p", "rules": [
-                { "id": "a", "kind": "banned-import", "specifiers": ["moment/**"] }
-            ] }"#,
-        );
-        let errors = load_rule_packs(dir.path(), &[path]).unwrap_err();
-        assert!(errors[0].message.contains("segment-aware, not glob"));
-    }
-
-    #[test]
-    fn accepts_trailing_star_deep_import_specifier() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = write_pack(
-            dir.path(),
-            "policy.json",
-            r#"{ "version": 1, "name": "p", "rules": [
-                { "id": "no-ui-deep-imports", "kind": "banned-import",
-                  "specifiers": ["@org/ui/*"] }
-            ] }"#,
-        );
-        let packs = load_rule_packs(dir.path(), &[path]).unwrap();
-        assert_eq!(packs[0].rules[0].specifiers, vec!["@org/ui/*"]);
-    }
-
-    #[test]
-    fn rejects_non_trailing_star_import_specifier() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = write_pack(
-            dir.path(),
-            "policy.json",
-            r#"{ "version": 1, "name": "p", "rules": [
-                { "id": "bad-deep-imports", "kind": "banned-import",
-                  "specifiers": ["@org/*/x"] }
-            ] }"#,
-        );
-        let errors = load_rule_packs(dir.path(), &[path]).unwrap_err();
-        assert!(errors[0].message.contains("single trailing `/*`"));
-    }
-
-    #[test]
-    fn rejects_traversal_globs() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = write_pack(
-            dir.path(),
-            "policy.json",
-            r#"{ "version": 1, "name": "p", "rules": [
-                { "id": "a", "kind": "banned-call", "callees": ["fetch"],
-                  "files": ["../outside/**"] }
-            ] }"#,
-        );
-        let errors = load_rule_packs(dir.path(), &[path]).unwrap_err();
-        assert!(errors[0].message.contains("invalid `files` glob"));
-    }
-
-    #[test]
-    fn rejects_missing_pack_file_and_bad_extension() {
-        let dir = tempfile::tempdir().unwrap();
-        write_pack(dir.path(), "policy.toml", "version = 1");
-        let errors = load_rule_packs(
-            dir.path(),
-            &["missing.json".to_owned(), "policy.toml".to_owned()],
-        )
-        .unwrap_err();
-        assert_eq!(errors.len(), 2);
-        assert!(errors[0].message.contains("failed to read rule pack"));
-        assert!(
-            errors[1]
-                .message
-                .contains("unsupported rule pack extension")
-        );
-    }
-
-    #[test]
-    fn rejects_paths_outside_root() {
-        let dir = tempfile::tempdir().unwrap();
-        let inner = dir.path().join("project");
-        std::fs::create_dir_all(&inner).unwrap();
-        std::fs::write(
-            dir.path().join("outside.json"),
-            r#"{ "version": 1, "name": "p", "rules": [
-                { "id": "a", "kind": "banned-call", "callees": ["fetch"] }
-            ] }"#,
-        )
-        .unwrap();
-        let errors = load_rule_packs(&inner, &["../outside.json".to_owned()]).unwrap_err();
-        assert!(errors[0].message.contains("outside the project root"));
-    }
-
-    #[test]
-    fn schema_validates_doc_example_shape() {
-        let schema = RulePackDef::json_schema();
-        let properties = schema
-            .get("properties")
-            .and_then(|p| p.as_object())
-            .expect("schema should expose properties");
-        assert!(properties.contains_key("version"));
-        assert!(properties.contains_key("name"));
-        assert!(properties.contains_key("rules"));
-
-        // The doc-comment example must parse with the same serde shape the
-        // schema is generated from.
-        let pack: RulePackDef = serde_json::from_str(valid_pack_json()).unwrap();
-        assert_eq!(pack.version, 1);
-    }
-}
+#[cfg(test)]
+#[path = "rule_pack_budget_tests.rs"]
+mod budget_tests;

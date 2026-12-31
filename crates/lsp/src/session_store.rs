@@ -10,7 +10,9 @@
 
 use std::path::{Path, PathBuf};
 
-use fallow_api::EditorAnalysisSession;
+use crate::editor::EditorAnalysisSession;
+use fallow_config::RunInputs;
+use fallow_engine::programmatic::run::ResolvedRun;
 use rustc_hash::FxHashMap;
 
 /// Set to `0`, `false`, `off` or `no` to load a new session on each run, as
@@ -28,167 +30,164 @@ pub fn session_reuse_allowed(value: Option<&str>) -> bool {
     })
 }
 
-/// The fixed file names, other than [`fallow_config::CONFIG_FILE_NAMES`],
-/// that can change the resolved config or the workspace set of a session.
-/// The server asks the client to watch each of them. The `fallow.*` names
-/// are legacy spellings that `initializationOptions.configPath` can name.
-pub const SESSION_INPUT_FILE_NAMES: &[&str] = &[
-    "package.json",
-    "package-lock.json",
-    "pnpm-lock.yaml",
-    "pnpm-workspace.yaml",
-    "yarn.lock",
-    "bun.lock",
-    "bun.lockb",
-    "deno.json",
-    "deno.jsonc",
-    "fallow.json",
-    "fallow.jsonc",
-    "fallow.yaml",
-    "fallow.yml",
-];
+pub use fallow_config::{SESSION_INPUT_FILE_NAMES, is_session_input_file as session_input_file};
 
-/// Whether a change to `path` can change the resolved config or the
-/// workspace set of a session. Source files do not: a run parses them again.
+/// Glob patterns for local YAML files declared by `pnpm-workspace.yaml`
+/// `include:` directives under `root` (including targets that do not exist yet).
 #[must_use]
-pub fn session_input_file(path: &Path) -> bool {
-    let name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or_default();
-    if name.ends_with(".d.ts") {
-        return false;
-    }
-    name.starts_with("tsconfig")
-        || name.starts_with("jsconfig")
-        || SESSION_INPUT_FILE_NAMES.contains(&name)
-        || fallow_config::CONFIG_FILE_NAMES.contains(&name)
-        || fallow_config::is_default_external_plugin_file(path)
+pub fn pnpm_include_watched_globs(root: Option<&Path>) -> Vec<String> {
+    let Some(root) = root else {
+        return Vec::new();
+    };
+    fallow_config::pnpm_workspace_include_paths(root)
+        .into_iter()
+        .map(|relative| format!("**/{}", relative.to_string_lossy().replace('\\', "/")))
+        .collect()
 }
 
-/// The editor settings that shape the config of a session. A run reuses a
-/// session only for the same settings.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Whether `path` matches a `pnpm-workspace.yaml` `include:` target under `root`.
+#[must_use]
+pub fn is_pnpm_include_file(root: Option<&Path>, path: &Path) -> bool {
+    let Some(root) = root else {
+        return false;
+    };
+    let canonical_root = dunce::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let canonical_path = dunce::canonicalize(path).ok();
+    fallow_config::pnpm_workspace_include_paths(root)
+        .into_iter()
+        .any(|relative| {
+            let direct = root.join(&relative);
+            let under_canon_root = canonical_root.join(&relative);
+            path == direct
+                || path == under_canon_root
+                || canonical_path
+                    .as_ref()
+                    .is_some_and(|canon| dunce::canonicalize(&direct).ok().as_ref() == Some(canon))
+        })
+}
+
+/// The run inputs that shape the config of a session, without the
+/// environment snapshot. A run reuses a session only for the same key.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SessionKey {
     pub config_path: Option<PathBuf>,
-    pub allow_remote_extends: bool,
-    pub production_override: Option<bool>,
+    pub allow_remote_extends: Option<bool>,
+    pub code_config: Option<fallow_config::CodeConfigTrust>,
+    pub production: Option<bool>,
+    pub package_baselines: Option<bool>,
+    pub type_aware: fallow_config::TypeAwareInputs,
 }
 
-/// The config inputs of a session and their content when the session
-/// loaded: the config file, each local `extends` target, and the plugin
-/// files, rule packs and `autoDiscover` directories that config resolution
-/// read.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+impl SessionKey {
+    /// The key of the session of `inputs`. The editor translator sets no
+    /// other input of the run.
+    #[must_use]
+    pub fn of(inputs: &RunInputs) -> Self {
+        Self {
+            config_path: inputs.config_path.as_ref().map(|given| given.value.clone()),
+            allow_remote_extends: inputs
+                .allow_remote_extends
+                .as_ref()
+                .map(|given| given.value),
+            code_config: inputs.code_config.as_ref().map(|given| given.value),
+            production: inputs.production.as_ref().map(|given| given.value),
+            package_baselines: inputs.package_baselines.as_ref().map(|given| given.value),
+            type_aware: inputs.type_aware.clone(),
+        }
+    }
+}
+
+/// The config inputs of a session: the resolved run that the session opened
+/// from. See [`ResolvedRun::sources_changed`].
+#[derive(Debug, Default)]
 pub struct ConfigSources {
-    /// Each file with its content, or `None` when the file did not read.
-    files: Vec<(PathBuf, Option<Vec<u8>>)>,
-    /// A config file changed while the session loaded.
-    changed_during_load: bool,
-    inputs: fallow_config::ConfigInputs,
-    inputs_snapshot: fallow_config::ConfigInputsSnapshot,
+    run: Option<Box<ResolvedRun>>,
 }
 
 impl ConfigSources {
-    /// Read the config file at `config_path` and each local file that it
-    /// extends. No config file gives an empty set.
+    /// The config inputs of the session of `run`.
     #[must_use]
-    pub fn read(config_path: Option<&Path>) -> Self {
-        let files = config_path
-            .map(fallow_config::FallowConfig::local_source_files)
-            .unwrap_or_default()
-            .into_iter()
-            .map(|path| {
-                let content = std::fs::read(&path).ok();
-                (path, content)
-            })
-            .collect();
+    pub fn of(run: ResolvedRun) -> Self {
         Self {
-            files,
-            ..Self::default()
+            run: Some(Box::new(run)),
         }
     }
 
-    /// Add the other config inputs of a loaded session, with their content
-    /// now. The session also holds their content from just before config
-    /// resolution read them. When the two differ, an input changed during
-    /// the load, and the next run loads the session again.
-    #[must_use]
-    pub fn with_inputs(self, session: &EditorAnalysisSession) -> Self {
-        let inputs = session.config_inputs();
-        let inputs_snapshot = inputs.snapshot();
-        Self {
-            changed_during_load: self.changed_during_load
-                || inputs_snapshot != *session.config_inputs_before_resolve(),
-            inputs: inputs.clone(),
-            inputs_snapshot,
-            ..self
-        }
-    }
-
-    /// The config files of a session. `before` was read before the session
-    /// loaded its config, and `after` was read after. When the two differ, a
-    /// config file changed during the load, and the session can hold either
-    /// version. The next run then loads the session again.
-    #[must_use]
-    pub fn around_load(before: &Self, after: Self) -> Self {
-        Self {
-            changed_during_load: *before != after,
-            ..after
-        }
-    }
-
-    /// Whether a config input changed since the session loaded.
+    /// Whether a config input changed since the session loaded, or changed
+    /// while it loaded. No run means no input.
     #[must_use]
     pub fn changed(&self) -> bool {
-        self.changed_during_load
-            || self
-                .files
-                .iter()
-                .any(|(path, content)| std::fs::read(path).ok() != *content)
-            || self.inputs.snapshot() != self.inputs_snapshot
+        self.run.as_ref().is_some_and(|run| run.sources_changed())
+    }
+
+    /// A named tsconfig can disappear while the session is cached.
+    pub fn validate_projects(&self) -> Result<(), String> {
+        if let Some(run) = &self.run {
+            let settings = run.type_aware().map_err(|error| error.message())?;
+            run.validate_type_aware_projects(settings)?;
+        }
+        Ok(())
+    }
+
+    /// The notices of the run of the session. A run that reuses the kept
+    /// session logs them again, as it logs the `loaded config` line.
+    #[must_use]
+    pub fn notices(&self) -> &[fallow_config::WorkspaceDiagnostic] {
+        self.run.as_ref().map_or(&[], |run| run.notices())
+    }
+}
+
+/// Memory that a session counts toward the store limit.
+pub trait SessionSize {
+    fn retained_bytes(&self) -> u64;
+}
+
+impl SessionSize for EditorAnalysisSession {
+    fn retained_bytes(&self) -> u64 {
+        self.retained_bytes_estimate()
     }
 }
 
 /// A session that [`EditorSessionStore::take`] took out of the store.
 #[derive(Debug)]
-pub enum TakenSession {
+pub enum TakenSession<S> {
     /// The session was kept for the same settings. It comes with its config
     /// inputs, so the caller can see if they changed.
-    SameSettings(EditorAnalysisSession, ConfigSources),
+    SameSettings(S, ConfigSources),
     /// The session was kept for other settings. The caller writes its parse
     /// cache outside the store lock and loads a new session.
-    OtherSettings(EditorAnalysisSession),
+    OtherSettings(S),
 }
 
 /// A session kept between runs, with the settings and config files that it
 /// loaded with.
 #[derive(Debug)]
-struct KeptSession {
+struct KeptSession<S> {
     key: SessionKey,
     sources: ConfigSources,
-    session: EditorAnalysisSession,
+    session: S,
     /// The estimated memory of the session when the store took it.
     retained_bytes: u64,
 }
 
 /// The default limit on the estimated memory of all kept sessions. It is
 /// the same limit as the store of parsed modules of the MCP server.
-pub const DEFAULT_MAX_KEPT_SESSION_BYTES: u64 = fallow_api::warm_parse::DEFAULT_MAX_RETAINED_BYTES;
+pub const DEFAULT_MAX_KEPT_SESSION_BYTES: u64 =
+    fallow_engine::warm_parse::DEFAULT_MAX_RETAINED_BYTES;
 
 /// The sessions of the project roots, kept between runs.
 #[derive(Debug)]
-pub struct EditorSessionStore {
+pub struct EditorSessionStore<S = EditorAnalysisSession> {
     enabled: bool,
     /// A config input changed since the sessions loaded.
     stale: bool,
     /// The limit on the estimated memory of all kept sessions. A session
     /// that goes over the limit is not kept, so each run loads its session.
     max_retained_bytes: u64,
-    sessions: FxHashMap<PathBuf, KeptSession>,
+    sessions: FxHashMap<PathBuf, KeptSession<S>>,
 }
 
-impl Default for EditorSessionStore {
+impl<S> Default for EditorSessionStore<S> {
     fn default() -> Self {
         Self {
             enabled: false,
@@ -199,7 +198,7 @@ impl Default for EditorSessionStore {
     }
 }
 
-impl EditorSessionStore {
+impl<S: SessionSize> EditorSessionStore<S> {
     /// A store that keeps sessions between runs when `enabled`, and else
     /// drops each session after its run.
     #[must_use]
@@ -220,7 +219,7 @@ impl EditorSessionStore {
 
     /// Turn reuse on or off. Turning it off returns the kept sessions, so the
     /// caller can write their parse cache.
-    pub fn set_enabled(&mut self, enabled: bool) -> Vec<EditorAnalysisSession> {
+    pub fn set_enabled(&mut self, enabled: bool) -> Vec<S> {
         self.enabled = enabled;
         if enabled {
             return Vec::new();
@@ -237,7 +236,7 @@ impl EditorSessionStore {
     /// loaded, and forget them. Also forget the roots that a run no longer
     /// analyzes. The caller writes the parse cache of the returned sessions
     /// outside the store lock.
-    pub fn retire(&mut self, project_roots: &[PathBuf]) -> Vec<EditorAnalysisSession> {
+    pub fn retire(&mut self, project_roots: &[PathBuf]) -> Vec<S> {
         if std::mem::take(&mut self.stale) {
             return self.drain();
         }
@@ -253,7 +252,7 @@ impl EditorSessionStore {
     }
 
     /// Take the session of `project_root` out of the store for one run.
-    pub fn take(&mut self, project_root: &Path, key: &SessionKey) -> Option<TakenSession> {
+    pub fn take(&mut self, project_root: &Path, key: &SessionKey) -> Option<TakenSession<S>> {
         let kept = self.sessions.remove(project_root)?;
         Some(if kept.key == *key {
             TakenSession::SameSettings(kept.session, kept.sources)
@@ -279,12 +278,12 @@ impl EditorSessionStore {
         project_root: &Path,
         key: SessionKey,
         sources: ConfigSources,
-        session: EditorAnalysisSession,
-    ) -> Option<EditorAnalysisSession> {
+        session: S,
+    ) -> Option<S> {
         if !self.enabled || self.stale {
             return Some(session);
         }
-        let retained_bytes = session.retained_bytes_estimate();
+        let retained_bytes = session.retained_bytes();
         let other_roots_bytes: u64 = self
             .sessions
             .iter()
@@ -319,7 +318,7 @@ impl EditorSessionStore {
     }
 
     /// Forget every kept session and return them.
-    pub fn drain(&mut self) -> Vec<EditorAnalysisSession> {
+    pub fn drain(&mut self) -> Vec<S> {
         self.sessions
             .drain()
             .map(|(_, kept)| kept.session)
@@ -332,11 +331,7 @@ mod tests {
     use super::*;
 
     fn key() -> SessionKey {
-        SessionKey {
-            config_path: None,
-            allow_remote_extends: false,
-            production_override: None,
-        }
+        SessionKey::default()
     }
 
     fn session(root: &Path) -> EditorAnalysisSession {
@@ -373,56 +368,25 @@ mod tests {
     #[test]
     fn config_sources_see_an_edit_to_an_extended_file() {
         let dir = tempfile::tempdir().expect("temp dir");
-        let config = dir.path().join("fallow.json");
-        let base = dir.path().join("base.json");
-        std::fs::write(&config, r#"{"extends":"./base.json"}"#).expect("config");
+        let root = dunce::canonicalize(dir.path()).expect("canonical root");
+        std::fs::create_dir_all(root.join(".git")).expect("git marker");
+        let base = root.join("base.json");
+        std::fs::write(root.join(".fallowrc.json"), r#"{"extends":"./base.json"}"#)
+            .expect("config");
         std::fs::write(&base, r#"{"entry":["a.ts"]}"#).expect("base");
+        let inputs = crate::run_inputs::run_inputs(
+            &crate::initialization::LspInitializationOptions::default(),
+            &root,
+            fallow_config::EnvSnapshot::none(),
+        );
 
-        let sources = ConfigSources::read(Some(&config));
+        let sources = ConfigSources::of(
+            fallow_engine::programmatic::run::resolve_run(&inputs).expect("the run resolves"),
+        );
         assert!(!sources.changed());
         std::fs::write(&base, r#"{"entry":["b.ts"]}"#).expect("same-size edit");
         assert!(sources.changed());
-        assert!(!ConfigSources::read(None).changed());
-    }
-
-    #[test]
-    fn a_plugin_edit_during_the_load_counts_as_changed() {
-        let dir = tempfile::tempdir().expect("temp dir");
-        let root = dir.path();
-        let config = root.join(".fallowrc.json");
-        let plugin = root.join("tools/entries.json");
-        std::fs::create_dir_all(root.join("tools")).expect("plugin dir");
-        std::fs::write(&config, r#"{"plugins":["tools/entries.json"]}"#).expect("config");
-        std::fs::write(&plugin, r#"{"name":"entries","entryPoints":["a.ts"]}"#).expect("plugin");
-
-        let session = EditorAnalysisSession::load_with_config_options(
-            root,
-            Some(&config),
-            fallow_config::ConfigLoadOptions::default(),
-            |_| {},
-        )
-        .expect("load");
-        std::fs::write(&plugin, r#"{"name":"entries","entryPoints":["b.ts"]}"#)
-            .expect("an edit after the loader read the plugin");
-        let sources = ConfigSources::read(Some(&config)).with_inputs(&session);
-
-        assert!(
-            sources.changed(),
-            "the session holds the older plugin, so the next run must load it again"
-        );
-    }
-
-    #[test]
-    fn config_sources_that_moved_during_the_load_count_as_changed() {
-        let dir = tempfile::tempdir().expect("temp dir");
-        let config = dir.path().join("fallow.json");
-        std::fs::write(&config, "{}").expect("config");
-        let before = ConfigSources::read(Some(&config));
-        std::fs::write(&config, r#"{"entry":[]}"#).expect("edit during the load");
-        let after = ConfigSources::read(Some(&config));
-
-        assert!(ConfigSources::around_load(&before, after.clone()).changed());
-        assert!(!ConfigSources::around_load(&after.clone(), after).changed());
+        assert!(!ConfigSources::default().changed());
     }
 
     #[test]
@@ -437,7 +401,7 @@ mod tests {
                 .is_none()
         );
         let other = SessionKey {
-            production_override: Some(true),
+            production: Some(true),
             ..key()
         };
         assert!(

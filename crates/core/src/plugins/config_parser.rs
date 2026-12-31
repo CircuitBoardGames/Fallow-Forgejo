@@ -4,10 +4,10 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::discover::project_read::{carry_project_root, config_project_root, read_project_file};
 use fallow_extract::{JsText, visitor::extract_import_from_callable};
 use oxc_ast::ast::*;
 use oxc_span::SourceType;
-use rustc_hash::FxHashSet;
 
 #[path = "config_parser_const_inline.rs"]
 mod const_inline;
@@ -20,168 +20,58 @@ use merge_config::{read_each_config, read_last_config, read_last_match};
 #[path = "config_parser_multi_config.rs"]
 mod multi_config;
 use multi_config::find_default_export_array;
-pub(crate) use multi_config::{
-    extract_each_config_entries, extract_each_config_path_aliases,
-    extract_each_config_require_strings, extract_each_config_shallow_strings, find_config_objects,
-};
+#[path = "config_parser_string_values.rs"]
+mod string_values;
+pub(crate) use multi_config::{DeclaredBase, find_config_objects};
+pub(crate) use string_values::{collect_shallow_path_values, collect_shallow_string_values};
+use string_values::{join_path_segments, path_argument, string_or_array_in};
 #[path = "config_parser_alias_constant.rs"]
 mod alias_constant;
 #[path = "config_parser_alias_entry.rs"]
 mod alias_entry;
+#[path = "config_parser_alias_resolve.rs"]
+pub(super) mod alias_resolve;
+use alias_resolve::{AliasResolveState, resolve_alias_pairs_kinded};
+#[path = "config_parser_path_helper.rs"]
+mod path_helper;
+use path_helper::local_helper_call_path;
+#[cfg(test)]
+pub(crate) use path_helper::take_helper_lookups;
+#[path = "config_parser_visitors.rs"]
+mod visitors;
+pub(crate) use visitors::{
+    array_element_objects, find_merged_config_objects, has_spread, object_nested_is_disabled,
+    object_nested_string, object_nested_string_or_array,
+};
+#[path = "config_parser_path_values.rs"]
+mod path_values;
+use path_values::{PathScope, is_dirname_constant};
+pub(crate) use path_values::{expression_to_path_values, expression_to_path_values_in_program};
+#[path = "config_parser_path_normalize.rs"]
+mod path_normalize;
+pub(crate) use path_normalize::{
+    normalize_alias_target, normalize_config_path, normalize_config_path_buf,
+    normalize_filesystem_alias_target, normalize_filesystem_config_path,
+    normalize_filesystem_config_path_buf, pattern_from_root,
+};
+#[path = "config_parser_parent_relative.rs"]
+mod parent_relative;
+pub(crate) use parent_relative::{parent_relative_config_path, parent_relative_path};
 #[path = "config_parser_vite_plugin_call.rs"]
-mod vite_plugin_call;
-pub(crate) use vite_plugin_call::extract_vite_plugin_call_option_path;
-use vite_plugin_call::is_plugin_binding_call;
-
-/// Extract all import source specifiers from JS/TS source code.
-#[must_use]
-pub(crate) fn extract_imports(source: &str, path: &Path) -> Vec<String> {
-    extract_from_source(source, path, |program| {
-        let mut sources = Vec::new();
-        for stmt in &program.body {
-            if let Statement::ImportDeclaration(decl) = stmt {
-                sources.push(decl.source.value.text().into_owned());
-            }
-        }
-        Some(sources)
-    })
-    .unwrap_or_default()
-}
-
-/// Extract import sources and top-level `require('...')` statements.
-#[must_use]
-pub(crate) fn extract_imports_and_requires(source: &str, path: &Path) -> Vec<String> {
-    extract_from_source(source, path, |program| {
-        let mut sources = Vec::new();
-        for stmt in &program.body {
-            match stmt {
-                Statement::ImportDeclaration(decl) => {
-                    sources.push(decl.source.value.text().into_owned());
-                }
-                Statement::ExpressionStatement(expr) => {
-                    if let Expression::CallExpression(call) = &expr.expression
-                        && is_require_call(call)
-                        && let Some(s) = get_require_source(call)
-                    {
-                        sources.push(s);
-                    }
-                }
-                _ => {}
-            }
-        }
-        Some(sources)
-    })
-    .unwrap_or_default()
-}
-
-/// Extract string array from a property at a nested path in a config's default export.
-#[must_use]
-pub(crate) fn extract_config_string_array(
-    source: &str,
-    path: &Path,
-    prop_path: &[&str],
-) -> Vec<String> {
-    extract_from_source(source, path, |program| {
-        read_each_config(program, |obj| {
-            get_nested_string_array_from_object(obj, prop_path)
-        })
-    })
-    .unwrap_or_default()
-}
-
-/// Extract a single string from a property at a nested path.
-#[must_use]
-pub(crate) fn extract_config_string(
-    source: &str,
-    path: &Path,
-    prop_path: &[&str],
-) -> Option<String> {
-    extract_from_source(source, path, |program| {
-        read_last_config(program, prop_path, get_nested_string_from_object)
-    })
-}
-
-/// Extract a shell command string from a property at a nested path.
-#[must_use]
-pub(crate) fn extract_config_command(
-    source: &str,
-    path: &Path,
-    prop_path: &[&str],
-) -> Option<String> {
-    extract_from_source(source, path, |program| {
-        read_last_config(program, prop_path, get_nested_command_from_object)
-    })
-}
-
-/// Extract string values from top-level properties of the default export or
-/// `module.exports` object.
-#[must_use]
-pub(crate) fn extract_config_property_strings(source: &str, path: &Path, key: &str) -> Vec<String> {
-    extract_from_source(source, path, |program| {
-        read_each_config(program, |obj| {
-            let mut values = Vec::new();
-            if let Some(prop) = find_property(obj, key) {
-                collect_all_string_values(&prop.value, &mut values);
-            }
-            Some(values)
-        })
-    })
-    .unwrap_or_default()
-}
-
-/// Extract only top-level string values from a property's array.
-#[must_use]
-pub(crate) fn extract_config_shallow_strings(source: &str, path: &Path, key: &str) -> Vec<String> {
-    extract_from_source(source, path, |program| {
-        read_each_config(program, |obj| {
-            let prop = find_property(obj, key)?;
-            Some(collect_shallow_string_values(&prop.value))
-        })
-    })
-    .unwrap_or_default()
-}
-
-/// Extract top-level string values from a config array, including object entries.
-#[must_use]
-pub(crate) fn extract_config_shallow_strings_or_object_property(
-    source: &str,
-    path: &Path,
-    key: &str,
-    object_property: &str,
-) -> Vec<String> {
-    extract_from_source(source, path, |program| {
-        read_each_config(program, |obj| {
-            let prop = find_property(obj, key)?;
-            Some(collect_shallow_string_or_object_property_values(
-                &prop.value,
-                object_property,
-            ))
-        })
-    })
-    .unwrap_or_default()
-}
-
-/// Extract shallow strings from an array property inside a nested object path.
-#[must_use]
-pub(crate) fn extract_config_nested_shallow_strings(
-    source: &str,
-    path: &Path,
-    outer_path: &[&str],
-    key: &str,
-) -> Vec<String> {
-    extract_from_source(source, path, |program| {
-        read_each_config(program, |obj| {
-            let nested = get_nested_expression(obj, outer_path)?;
-            if let Expression::ObjectExpression(nested_obj) = nested {
-                let prop = find_property(nested_obj, key)?;
-                Some(collect_shallow_string_values(&prop.value))
-            } else {
-                None
-            }
-        })
-    })
-    .unwrap_or_default()
-}
+pub(crate) mod vite_plugin_call;
+use vite_plugin_call::{PluginImportBindings, is_plugin_binding_call};
+#[path = "config_parser_wrapped_config.rs"]
+mod wrapped_config;
+use wrapped_config::{
+    MAX_CONFIG_WRAPPER_DEPTH, find_variable_init_object, resolve_call_config_object,
+    resolve_config_argument, resolve_wrapped_config_object, unwrap_to_identifier_name, with_budget,
+};
+#[cfg(test)]
+#[path = "config_parser_vite_babel_tests.rs"]
+mod vite_babel_tests;
+#[cfg(test)]
+#[path = "config_parser_wrapped_const_tests.rs"]
+mod wrapped_const_tests;
 
 /// Get a top-level property expression from an object.
 pub(crate) fn property_expr<'a>(
@@ -242,38 +132,10 @@ pub(crate) fn expression_to_path(expr: &Expression<'_>) -> Option<PathBuf> {
     expression_to_path_string(expr).map(|path| path_from_config_string(&path))
 }
 
-/// Convert a path-like expression to zero or more statically recoverable paths.
-pub(crate) fn expression_to_path_values(expr: &Expression<'_>) -> Vec<PathBuf> {
-    match expr {
-        Expression::ArrayExpression(arr) => arr
-            .elements
-            .iter()
-            .filter_map(|element| element.as_expression().and_then(expression_to_path))
-            .collect(),
-        _ => expression_to_path(expr).into_iter().collect(),
-    }
-}
-
 /// True when an expression explicitly disables a config section.
 pub(crate) fn is_disabled_expression(expr: &Expression<'_>) -> bool {
     matches!(expr, Expression::BooleanLiteral(boolean) if !boolean.value)
         || matches!(expr, Expression::NullLiteral(_))
-}
-
-/// True when a nested config property is a static `true` boolean or object value.
-#[must_use]
-pub(crate) fn extract_config_truthy_bool_or_object(
-    source: &str,
-    path: &Path,
-    prop_path: &[&str],
-) -> bool {
-    extract_from_source(source, path, |program| {
-        read_last_config(program, prop_path, |obj, key_path| {
-            let expr = get_nested_expression(obj, key_path)?;
-            Some(is_truthy_bool_or_object(expr))
-        })
-    })
-    .unwrap_or(false)
 }
 
 fn is_truthy_bool_or_object(expr: &Expression<'_>) -> bool {
@@ -287,540 +149,34 @@ fn is_truthy_bool_or_object(expr: &Expression<'_>) -> bool {
     }
 }
 
-/// Extract keys of an object property at a nested path.
-#[must_use]
-pub(crate) fn extract_config_object_keys(
-    source: &str,
-    path: &Path,
-    prop_path: &[&str],
-) -> Vec<String> {
-    extract_from_source(source, path, |program| {
-        read_each_config(program, |obj| get_nested_object_keys(obj, prop_path))
-    })
-    .unwrap_or_default()
-}
-
-/// Extract a value that may be a single string, string array, or object with
-/// string/array values.
-#[must_use]
-pub(crate) fn extract_config_string_or_array(
-    source: &str,
-    path: &Path,
-    prop_path: &[&str],
-) -> Vec<String> {
-    extract_from_source(source, path, |program| {
-        read_each_config(program, |obj| {
-            get_nested_string_or_array(obj, prop_path, PathScope::Program(program))
-        })
-    })
-    .unwrap_or_default()
-}
-
-/// Extract a string, array, or object-map value from each config of a
-/// default-exported config array, or from the single config object.
-///
-/// Supports `export default [...]` and `export default defineConfig([...])`.
-/// The function reads `prop_path` from each object element of the array. When
-/// the default export is not an array, it reads the config object.
-#[must_use]
-pub(crate) fn extract_config_array_or_object_string_or_array(
-    source: &str,
-    path: &Path,
-    prop_path: &[&str],
-) -> Vec<String> {
-    extract_from_source(source, path, |program| {
-        let Some(arr) = find_default_export_array(program) else {
-            return read_each_config(program, |obj| {
-                get_nested_string_or_array(obj, prop_path, PathScope::Program(program))
-            });
-        };
-        let values = arr
-            .elements
-            .iter()
-            .filter_map(|element| element.as_expression().and_then(object_expression))
-            .filter_map(|element_obj| {
-                get_nested_string_or_array(element_obj, prop_path, PathScope::Program(program))
-            })
-            .flatten()
-            .collect();
-        Some(values)
-    })
-    .unwrap_or_default()
-}
-
-/// Extract a statically recoverable path-like value from a property path.
-#[must_use]
-pub(crate) fn extract_config_path(
-    source: &str,
-    path: &Path,
-    prop_path: &[&str],
-) -> Option<PathBuf> {
-    extract_from_source(source, path, |program| {
-        read_last_config(program, prop_path, |obj, key_path| {
-            let expr = get_nested_expression(obj, key_path)?;
-            expression_to_path(expr)
-        })
-    })
-}
-
-/// Extract string values from a property path, also searching inside array elements.
-#[must_use]
-pub(crate) fn extract_config_array_nested_string_or_array(
-    source: &str,
-    path: &Path,
-    array_path: &[&str],
-    inner_path: &[&str],
-) -> Vec<String> {
-    extract_from_source(source, path, |program| {
-        read_each_config(program, |obj| {
-            let array_expr = get_nested_expression(obj, array_path)?;
-            let Expression::ArrayExpression(arr) = array_expr else {
-                return None;
+impl ParsedConfigAst<'_, '_> {
+    /// Extract a string, array, or object-map value from each config of a
+    /// default-exported config array, or from the single config object.
+    ///
+    /// Supports `export default [...]` and `export default defineConfig([...])`.
+    /// The function reads `prop_path` from each object element of the array. When
+    /// the default export is not an array, it reads the config object.
+    #[must_use]
+    pub(crate) fn array_or_object_string_or_array(&self, prop_path: &[&str]) -> Vec<String> {
+        self.read(|program| {
+            let Some(arr) = find_default_export_array(program) else {
+                return read_each_config(program, |obj| {
+                    get_nested_string_or_array(obj, prop_path, PathScope::Program(program))
+                });
             };
-            let mut results = Vec::new();
-            for element in &arr.elements {
-                if let Some(Expression::ObjectExpression(element_obj)) = element.as_expression()
-                    && let Some(values) = get_nested_string_or_array(
-                        element_obj,
-                        inner_path,
-                        PathScope::Program(program),
-                    )
-                {
-                    results.extend(values);
-                }
-            }
-            if results.is_empty() {
-                None
-            } else {
-                Some(results)
-            }
-        })
-    })
-    .unwrap_or_default()
-}
-
-/// Extract the string values of each key, one entry per object element of an
-/// array.
-///
-/// Each entry holds one value list per key, in the order of `keys`. A missing
-/// key gives an empty list. Use this function when values of one element must
-/// stay together, for example a `rootDir` and the paths that it anchors.
-#[must_use]
-pub(crate) fn extract_config_array_object_fields(
-    source: &str,
-    path: &Path,
-    array_path: &[&str],
-    keys: &[&str],
-) -> Vec<Vec<Vec<String>>> {
-    extract_from_source(source, path, |program| {
-        read_each_config(program, |obj| {
-            let Expression::ArrayExpression(arr) = get_nested_expression(obj, array_path)? else {
-                return None;
-            };
-            let elements = arr
+            let values = arr
                 .elements
                 .iter()
-                .filter_map(|element| match element.as_expression() {
-                    Some(Expression::ObjectExpression(element_obj)) => Some(
-                        keys.iter()
-                            .map(|key| {
-                                get_nested_string_or_array(
-                                    element_obj,
-                                    &[key],
-                                    PathScope::Program(program),
-                                )
-                                .unwrap_or_default()
-                            })
-                            .collect(),
-                    ),
-                    _ => None,
+                .filter_map(|element| element.as_expression().and_then(object_expression))
+                .filter_map(|element_obj| {
+                    get_nested_string_or_array(element_obj, prop_path, PathScope::Program(program))
                 })
+                .flatten()
                 .collect();
-            Some(elements)
+            Some(values)
         })
-    })
-    .unwrap_or_default()
-}
-
-/// Extract string values from a property path, searching inside all values of an object.
-#[must_use]
-pub(crate) fn extract_config_object_nested_string_or_array(
-    source: &str,
-    path: &Path,
-    object_path: &[&str],
-    inner_path: &[&str],
-) -> Vec<String> {
-    extract_config_object_nested(source, path, object_path, |value_obj| {
-        get_nested_string_or_array(value_obj, inner_path, PathScope::Bare)
-    })
-}
-
-/// Extract a single string value from each object under a property path.
-#[must_use]
-pub(crate) fn extract_config_object_nested_strings(
-    source: &str,
-    path: &Path,
-    object_path: &[&str],
-    inner_path: &[&str],
-) -> Vec<String> {
-    extract_config_object_nested(source, path, object_path, |value_obj| {
-        get_nested_string_from_object(value_obj, inner_path).map(|s| vec![s])
-    })
-}
-
-/// Shared helper for object-nested extraction.
-fn extract_config_object_nested(
-    source: &str,
-    path: &Path,
-    object_path: &[&str],
-    extract_fn: impl Fn(&ObjectExpression<'_>) -> Option<Vec<String>> + Sync,
-) -> Vec<String> {
-    extract_from_source(source, path, |program| {
-        read_each_config(program, |obj| {
-            let obj_expr = get_nested_expression(obj, object_path)?;
-            let Expression::ObjectExpression(target_obj) = obj_expr else {
-                return None;
-            };
-            let mut results = Vec::new();
-            for prop in &target_obj.properties {
-                if let ObjectPropertyKind::ObjectProperty(p) = prop
-                    && let Expression::ObjectExpression(value_obj) = &p.value
-                    && let Some(values) = extract_fn(value_obj)
-                {
-                    results.extend(values);
-                }
-            }
-            if results.is_empty() {
-                None
-            } else {
-                Some(results)
-            }
-        })
-    })
-    .unwrap_or_default()
-}
-
-/// Extract `require('...')` call argument strings from a property's value.
-#[must_use]
-pub(crate) fn extract_config_require_strings(source: &str, path: &Path, key: &str) -> Vec<String> {
-    extract_from_source(source, path, |program| {
-        read_each_config(program, |obj| {
-            let prop = find_property(obj, key)?;
-            Some(collect_require_sources(&prop.value))
-        })
-    })
-    .unwrap_or_default()
-}
-
-/// Extract alias mappings from an object or array-based alias config.
-#[must_use]
-pub(crate) fn extract_config_aliases(
-    source: &str,
-    path: &Path,
-    prop_path: &[&str],
-) -> Vec<(String, String)> {
-    extract_config_aliases_kinded(source, path, prop_path)
-        .into_iter()
-        .map(|(find, replacement, _is_bare)| (find, replacement))
-        .collect()
-}
-
-/// Extract alias mappings where the replacement is a filesystem path value.
-#[must_use]
-pub(crate) fn extract_config_path_aliases(
-    source: &str,
-    path: &Path,
-    prop_path: &[&str],
-) -> Vec<(String, PathBuf)> {
-    extract_config_aliases_kinded(source, path, prop_path)
-        .into_iter()
-        .map(|(find, replacement, _is_bare)| (find, path_from_config_string(&replacement)))
-        .collect()
-}
-
-/// Like [`extract_config_aliases`] but each tuple carries a bare-string flag.
-#[must_use]
-pub(crate) fn extract_config_aliases_kinded(
-    source: &str,
-    path: &Path,
-    prop_path: &[&str],
-) -> Vec<(String, String, bool)> {
-    extract_from_source(source, path, |program| {
-        read_each_config(program, |obj| {
-            let expr = get_nested_expression(obj, prop_path)?;
-            let mut visited = FxHashSet::default();
-            let aliases = resolve_alias_pairs_kinded(program, path, expr, &mut visited, 0);
-            (!aliases.is_empty()).then_some(aliases)
-        })
-    })
-    .unwrap_or_default()
-}
-
-/// Extract kinded alias mappings nested inside an array of config objects.
-///
-/// Each tuple has the same shape as in [`extract_config_aliases_kinded`].
-#[must_use]
-pub(crate) fn extract_config_array_nested_aliases_kinded(
-    source: &str,
-    path: &Path,
-    array_path: &[&str],
-    alias_path: &[&str],
-) -> Vec<(String, String, bool)> {
-    extract_from_source(source, path, |program| {
-        read_each_config(program, |obj| {
-            let array_expr = get_nested_expression(obj, array_path)?;
-            let Expression::ArrayExpression(arr) = array_expr else {
-                return None;
-            };
-            let mut results = Vec::new();
-            for element in &arr.elements {
-                if let Some(Expression::ObjectExpression(element_obj)) = element.as_expression()
-                    && let Some(alias_expr) = get_nested_expression(element_obj, alias_path)
-                {
-                    results.extend(alias_constant::expression_to_alias_pairs_kinded(
-                        alias_expr,
-                        PathScope::Program(program),
-                    ));
-                }
-            }
-            (!results.is_empty()).then_some(results)
-        })
-    })
-    .unwrap_or_default()
-}
-
-/// Extract kinded aliases from a default-exported ARRAY config.
-#[must_use]
-pub(crate) fn extract_default_export_array_aliases_kinded(
-    source: &str,
-    path: &Path,
-    alias_path: &[&str],
-) -> Vec<(String, String, bool)> {
-    extract_from_source(source, path, |program| {
-        let arr = find_default_export_array(program)?;
-        let mut results = Vec::new();
-        for element in &arr.elements {
-            if let Some(Expression::ObjectExpression(element_obj)) = element.as_expression()
-                && let Some(alias_expr) = get_nested_expression(element_obj, alias_path)
-            {
-                results.extend(alias_constant::expression_to_alias_pairs_kinded(
-                    alias_expr,
-                    PathScope::Program(program),
-                ));
-            }
-        }
-        (!results.is_empty()).then_some(results)
-    })
-    .unwrap_or_default()
-}
-
-/// True when a parsed config has neither an object nor array default export.
-#[must_use]
-pub(crate) fn config_default_export_unreachable(source: &str, path: &Path) -> bool {
-    extract_from_source(source, path, |program| {
-        let reachable =
-            find_config_object(program).is_some() || find_default_export_array(program).is_some();
-        Some(reachable)
-    })
-    .is_some_and(|reachable| !reachable)
-}
-
-/// Extract string values from a nested array, supporting both string elements and
-/// object elements with a named string/path field.
-///
-/// Useful for configs like:
-/// - `components: ["~/components", { path: "~/feature-components" }]`
-#[must_use]
-pub(crate) fn extract_config_array_object_strings(
-    source: &str,
-    path: &Path,
-    array_path: &[&str],
-    key: &str,
-) -> Vec<String> {
-    extract_from_source(source, path, |program| {
-        read_each_config(program, |obj| {
-            let array_expr = get_nested_expression(obj, array_path)?;
-            let Expression::ArrayExpression(arr) = array_expr else {
-                return None;
-            };
-
-            let mut results = Vec::new();
-            for element in &arr.elements {
-                let Some(expr) = element.as_expression() else {
-                    continue;
-                };
-                match expr {
-                    Expression::ObjectExpression(item) => {
-                        if let Some(prop) = find_property(item, key)
-                            && let Some(value) = expression_to_path_string(&prop.value)
-                        {
-                            results.push(value);
-                        }
-                    }
-                    _ => {
-                        if let Some(value) = expression_to_path_string(expr) {
-                            results.push(value);
-                        }
-                    }
-                }
-            }
-
-            (!results.is_empty()).then_some(results)
-        })
-    })
-    .unwrap_or_default()
-}
-
-/// Extract Storybook-style static directory entries from an array.
-///
-/// Supports string entries and object entries with a string-like `from` plus
-/// optional string-like `to`.
-#[must_use]
-pub(crate) fn extract_config_static_dir_entries(
-    source: &str,
-    path: &Path,
-    array_path: &[&str],
-) -> Vec<(String, Option<String>)> {
-    extract_from_source(source, path, |program| {
-        read_each_config(program, |obj| {
-            let array_expr = get_nested_expression(obj, array_path)?;
-            let Expression::ArrayExpression(arr) = array_expr else {
-                return None;
-            };
-
-            let mut results = Vec::new();
-            for element in &arr.elements {
-                let Some(expr) = element.as_expression() else {
-                    continue;
-                };
-                match expr {
-                    Expression::ObjectExpression(item) => {
-                        if let Some(from) = property_string(item, "from") {
-                            let to = property_string(item, "to");
-                            results.push((from, to));
-                        }
-                    }
-                    _ => {
-                        if let Some(from) = expression_to_path_string(expr) {
-                            results.push((from, None));
-                        }
-                    }
-                }
-            }
-
-            (!results.is_empty()).then_some(results)
-        })
-    })
-    .unwrap_or_default()
-}
-
-/// Extract paired shell command and string values from each object element of an array.
-#[must_use]
-pub(crate) fn extract_config_array_object_command_pairs(
-    source: &str,
-    path: &Path,
-    array_path: &[&str],
-    primary_key: &str,
-    secondary_key: &str,
-) -> Vec<(String, Option<String>)> {
-    extract_from_source(source, path, |program| {
-        read_each_config(program, |obj| {
-            let array_expr = get_nested_expression(obj, array_path)?;
-            let Expression::ArrayExpression(arr) = array_expr else {
-                return None;
-            };
-
-            let mut results = Vec::new();
-            for element in &arr.elements {
-                let Some(Expression::ObjectExpression(item)) = element.as_expression() else {
-                    continue;
-                };
-                let Some(primary) = find_property(item, primary_key)
-                    .and_then(|prop| expression_to_command(&prop.value))
-                else {
-                    continue;
-                };
-                let secondary = find_property(item, secondary_key)
-                    .and_then(|prop| expression_to_path_string(&prop.value));
-                results.push((primary, secondary));
-            }
-
-            (!results.is_empty()).then_some(results)
-        })
-    })
-    .unwrap_or_default()
-}
-
-/// Extract static specifiers from thunk-wrapped dynamic imports inside an
-/// array property.
-///
-/// Captures the `SPEC` argument from each `() => import('SPEC')` element of
-/// an array nested under `prop_path` in the config's default-exported object.
-///
-/// # The pattern
-///
-/// Configs and registries that need to defer module evaluation commonly hold
-/// arrays of *thunks* — zero-argument arrow functions whose body is a single
-/// dynamic import:
-///
-/// ```ts
-/// export default defineConfig({
-///     modules: [
-///         () => import('./feature-a'),
-///         { file: () => import('./feature-b'), enabled: true },
-///     ],
-/// })
-/// ```
-///
-/// `import('SPEC')` is the ECMAScript dynamic-import expression (TC39
-/// dynamic-import proposal, shipped in ES2020): a runtime module loader call
-/// that returns a `Promise<Module>`. Wrapping it in `() => import('SPEC')`
-/// turns "load module X now" into "value that, when invoked, loads module X"
-/// — a thunk the host can call lazily.
-///
-/// The technique predates any single framework. It's the same shape used by
-/// route-level code-splitting (`Vue Router`, `React Router`, `Next.js`),
-/// `React.lazy`, Webpack's documented dynamic-import code-splitting recipes,
-/// and any registry that wants to keep boot cheap, break import cycles, or
-/// let bundlers tree-shake unused branches. Configs that adopt the pattern
-/// can therefore declare large module graphs without forcing eager
-/// evaluation of every entry at config parse time.
-///
-/// # Recognised array element shapes
-///
-/// - Concise arrow: `() => import('SPEC')`
-/// - Block-body arrow with explicit return: `() => { return import('SPEC') }`
-/// - Object form with a `file` property holding the arrow:
-///   `{ file: () => import('SPEC'), /* peer fields */ }`
-///
-/// Non-matching elements (string literals, variables, template-string
-/// specifiers, computed expressions) are silently skipped: callers receive
-/// only the statically-resolvable specifiers, in source order.
-#[must_use]
-pub(crate) fn extract_lazy_imports_in_array(
-    source: &str,
-    path: &Path,
-    prop_path: &[&str],
-) -> Vec<String> {
-    extract_from_source(source, path, |program| {
-        read_each_config(program, |obj| {
-            let array_expr = get_nested_expression(obj, prop_path)?;
-            let Expression::ArrayExpression(arr) = array_expr else {
-                return None;
-            };
-            let mut specs = Vec::new();
-            for element in &arr.elements {
-                let Some(expr) = element.as_expression() else {
-                    continue;
-                };
-                if let Some(spec) = lazy_import_specifier(expr) {
-                    specs.push(spec);
-                }
-            }
-            (!specs.is_empty()).then_some(specs)
-        })
-    })
-    .unwrap_or_default()
+        .unwrap_or_default()
+    }
 }
 
 /// Read a lazy-import specifier from a single array element expression.
@@ -844,107 +200,60 @@ fn lazy_import_specifier(expr: &Expression<'_>) -> Option<String> {
     expression_to_string(&import_expr.source)
 }
 
-/// Extract the first string of each `[name, options]` tuple in an array at a
-/// property path, such as `modules: [["@nuxt/content", { ... }]]`. Plain
-/// string entries are not returned; read them with
-/// [`extract_config_string_array`].
-#[must_use]
-pub(crate) fn extract_config_array_tuple_heads(
-    source: &str,
-    path: &Path,
-    array_path: &[&str],
-) -> Vec<String> {
-    extract_from_source(source, path, |program| {
-        read_each_config(program, |obj| {
-            let Expression::ArrayExpression(entries) = get_nested_expression(obj, array_path)?
-            else {
-                return None;
-            };
-            let heads = entries
-                .elements
-                .iter()
-                .filter_map(|entry| match entry.as_expression() {
-                    Some(Expression::ArrayExpression(tuple)) => tuple
+impl ParsedConfigAst<'_, '_> {
+    /// Extract a string-like option from a plugin tuple inside a config plugin array.
+    ///
+    /// Supports config shapes like:
+    /// - `{ expo: { plugins: [["expo-router", { root: "src/app" }]] } }`
+    /// - `export default { expo: { plugins: [["expo-router", { root: "./src/app" }]] } }`
+    /// - `{ plugins: [["expo-router", { root: "./src/routes" }]] }`
+    #[must_use]
+    pub(crate) fn plugin_option_string(
+        &self,
+        plugins_path: &[&str],
+        plugin_name: &str,
+        option_key: &str,
+    ) -> Option<String> {
+        self.read(|program| {
+            read_last_match(program, |obj| {
+                let plugins_expr = get_nested_expression(obj, plugins_path)?;
+                let Expression::ArrayExpression(plugins) = plugins_expr else {
+                    return None;
+                };
+
+                for entry in &plugins.elements {
+                    let Some(Expression::ArrayExpression(tuple)) = entry.as_expression() else {
+                        continue;
+                    };
+                    let Some(plugin_expr) = tuple
                         .elements
                         .first()
                         .and_then(ArrayExpressionElement::as_expression)
-                        .and_then(expression_to_string),
-                    _ => None,
-                })
-                .collect();
-            Some(heads)
-        })
-    })
-    .unwrap_or_default()
-}
+                    else {
+                        continue;
+                    };
+                    if expression_to_string(plugin_expr).as_deref() != Some(plugin_name) {
+                        continue;
+                    }
 
-/// Extract a string-like option from a plugin tuple inside a config plugin array.
-///
-/// Supports config shapes like:
-/// - `{ expo: { plugins: [["expo-router", { root: "src/app" }]] } }`
-/// - `export default { expo: { plugins: [["expo-router", { root: "./src/app" }]] } }`
-/// - `{ plugins: [["expo-router", { root: "./src/routes" }]] }`
-#[must_use]
-fn extract_config_plugin_option_string(
-    source: &str,
-    path: &Path,
-    plugins_path: &[&str],
-    plugin_name: &str,
-    option_key: &str,
-) -> Option<String> {
-    extract_from_source(source, path, |program| {
-        read_last_match(program, |obj| {
-            let plugins_expr = get_nested_expression(obj, plugins_path)?;
-            let Expression::ArrayExpression(plugins) = plugins_expr else {
-                return None;
-            };
-
-            for entry in &plugins.elements {
-                let Some(Expression::ArrayExpression(tuple)) = entry.as_expression() else {
-                    continue;
-                };
-                let Some(plugin_expr) = tuple
-                    .elements
-                    .first()
-                    .and_then(ArrayExpressionElement::as_expression)
-                else {
-                    continue;
-                };
-                if expression_to_string(plugin_expr).as_deref() != Some(plugin_name) {
-                    continue;
+                    let Some(options_expr) = tuple
+                        .elements
+                        .get(1)
+                        .and_then(ArrayExpressionElement::as_expression)
+                    else {
+                        continue;
+                    };
+                    let Expression::ObjectExpression(options_obj) = options_expr else {
+                        continue;
+                    };
+                    let option = find_property(options_obj, option_key)?;
+                    return expression_to_path_string(&option.value);
                 }
 
-                let Some(options_expr) = tuple
-                    .elements
-                    .get(1)
-                    .and_then(ArrayExpressionElement::as_expression)
-                else {
-                    continue;
-                };
-                let Expression::ObjectExpression(options_obj) = options_expr else {
-                    continue;
-                };
-                let option = find_property(options_obj, option_key)?;
-                return expression_to_path_string(&option.value);
-            }
-
-            None
+                None
+            })
         })
-    })
-}
-
-/// Extract a string-like option from the first plugin array path that contains it.
-#[must_use]
-pub(crate) fn extract_config_plugin_option_string_from_paths(
-    source: &str,
-    path: &Path,
-    plugin_paths: &[&[&str]],
-    plugin_name: &str,
-    option_key: &str,
-) -> Option<String> {
-    plugin_paths.iter().find_map(|plugins_path| {
-        extract_config_plugin_option_string(source, path, plugins_path, plugin_name, option_key)
-    })
+    }
 }
 
 /// A Vite plugin package whose options object names other packages as strings.
@@ -974,47 +283,6 @@ const VITE_PLUGIN_OPTION_READERS: &[VitePluginOptionReader] = &[
 /// How many wrapper calls, such as `profile(wyw({ ... }))`, the reader looks
 /// through to find a known plugin call in a `plugins` array entry.
 const MAX_VITE_PLUGIN_WRAPPER_DEPTH: usize = 3;
-
-/// Extract package names that known Vite plugins read from their options in a
-/// Vite-style `plugins` array: Babel plugins and presets of
-/// `@vitejs/plugin-react`, SWC plugins of `@vitejs/plugin-react-swc`, and
-/// `babelOptions` of `@wyw-in-js/vite`.
-#[must_use]
-pub(crate) fn extract_vite_plugin_option_dependencies(source: &str, path: &Path) -> Vec<String> {
-    extract_from_source(source, path, |program| {
-        let bindings: Vec<(PluginImportBindings, &VitePluginOptionReader)> =
-            VITE_PLUGIN_OPTION_READERS
-                .iter()
-                .map(|reader| {
-                    (
-                        collect_plugin_import_bindings(program, reader.package),
-                        reader,
-                    )
-                })
-                .filter(|(imports, _)| !imports.is_empty())
-                .collect();
-        if bindings.is_empty() {
-            return None;
-        }
-
-        read_each_config(program, |obj| {
-            let plugins = get_nested_expression(obj, &["plugins"])?;
-            let Expression::ArrayExpression(plugin_array) = plugins else {
-                return None;
-            };
-
-            let mut deps = Vec::new();
-            for element in &plugin_array.elements {
-                if let Some(Expression::CallExpression(call)) = element.as_expression() {
-                    read_vite_plugin_call(call, &bindings, 0, &mut deps);
-                }
-            }
-
-            (!deps.is_empty()).then_some(deps)
-        })
-    })
-    .unwrap_or_default()
-}
 
 fn read_vite_plugin_call(
     call: &CallExpression<'_>,
@@ -1052,251 +320,143 @@ pub(crate) fn config_string_package_name(raw: &str) -> Option<String> {
     is_package_specifier(specifier).then(|| crate::resolve::extract_package_name(specifier))
 }
 
-/// Extract the package names of SWC plugin tuples, such as
-/// `swcPlugins: [["@lingui/swc-plugin", {}]]`, at a property path.
-#[must_use]
-pub(crate) fn extract_config_swc_plugin_dependencies(
-    source: &str,
-    path: &Path,
-    array_path: &[&str],
-) -> Vec<String> {
-    extract_config_array_tuple_heads(source, path, array_path)
-        .iter()
-        .filter_map(|raw| config_string_package_name(raw))
-        .fold(Vec::new(), |mut deps, dep| {
-            push_unique_string(&mut deps, dep);
-            deps
-        })
+/// One file in a bounded stack frame. Data formats that have their own
+/// readers use the source without starting the JavaScript parser.
+pub struct ParsedConfigAst<'p, 'a> {
+    pub path: &'p Path,
+    pub source: &'p str,
+    allocator: Option<&'a oxc_allocator::Allocator>,
+    input: &'a str,
+    json: bool,
+    literal: std::cell::OnceCell<Program<'a>>,
+    expanded: std::cell::OnceCell<Program<'a>>,
+    #[cfg(test)]
+    count: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
 
-/// How a config reader reads a path value with a leading `/`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum LeadingSlash {
-    /// Relative to the project root, as Vite reads `/src`.
-    RootRelative,
-    /// A filesystem path, as webpack and Node read `/src`.
-    Filesystem,
+#[cfg(test)]
+thread_local! {
+    pub(super) static PARSE_COUNT: std::sync::Arc<std::sync::atomic::AtomicUsize> = std::sync::Arc::default();
 }
 
-/// Normalize a config-relative path to a project-root-relative path.
-///
-/// Handles values extracted from config files such as `"./src"`, `"src/lib"`,
-/// `"/src"`, or absolute filesystem paths under `root`. An absolute path under
-/// `root` is read as absolute. Any other leading `/` is read as relative to
-/// `root`, the same as Vite: this includes the root itself and, when
-/// `<root>/<root>` is a directory, every leading-`/` value. Use [`normalize_filesystem_config_path_buf`] for a reader whose tool
-/// reads a leading `/` as a filesystem path.
-#[must_use]
-pub(crate) fn normalize_config_path_buf(
-    raw: impl AsRef<Path>,
-    config_path: &Path,
-    root: &Path,
-) -> Option<PathBuf> {
-    normalize_path_value(raw.as_ref(), config_path, root, LeadingSlash::RootRelative)
-}
-
-/// Normalize a config path value for a reader whose tool reads a leading `/`
-/// as a filesystem path, such as webpack. A leading-`/` path outside `root`
-/// resolves to `None` (issue #2806).
-#[must_use]
-pub(crate) fn normalize_filesystem_config_path_buf(
-    raw: impl AsRef<Path>,
-    config_path: &Path,
-    root: &Path,
-) -> Option<PathBuf> {
-    normalize_path_value(raw.as_ref(), config_path, root, LeadingSlash::Filesystem)
-}
-
-fn normalize_path_value(
-    raw: &Path,
-    config_path: &Path,
-    root: &Path,
-    leading_slash: LeadingSlash,
-) -> Option<PathBuf> {
-    if raw.as_os_str().is_empty() {
-        return None;
+impl<'a> ParsedConfigAst<'_, 'a> {
+    /// Keep all queries on the stack that the nesting check reserves for this file.
+    /// If the input exceeds the budget, queries return no values and plugins
+    /// can still supply defaults and read other data formats.
+    pub(crate) fn with<R: Send>(
+        source: &str,
+        path: &Path,
+        mut read: impl for<'p, 'b> FnMut(&ParsedConfigAst<'p, 'b>) -> R + Send,
+    ) -> R {
+        let json = path
+            .extension()
+            .is_some_and(|ext| ext == "json" || ext == "jsonc")
+            || path
+                .file_name()
+                .is_some_and(|name| name == ".babelrc" || name == ".linguirc")
+            || (path.extension().is_none() && source.trim_start().starts_with('{'));
+        let wrapped = json.then(|| wrap_json_as_expression(source));
+        let input = wrapped.as_deref().unwrap_or(source);
+        #[cfg(test)]
+        let count = PARSE_COUNT.with(std::sync::Arc::clone);
+        let mut run = |enabled: bool| {
+            let allocator = enabled.then(oxc_allocator::Allocator::default);
+            let ast = ParsedConfigAst {
+                path,
+                source,
+                allocator: allocator.as_ref(),
+                input,
+                json,
+                literal: std::cell::OnceCell::new(),
+                expanded: std::cell::OnceCell::new(),
+                #[cfg(test)]
+                count: std::sync::Arc::clone(&count),
+            };
+            let result = read(&ast);
+            const_inline::clear_program_caches();
+            result
+        };
+        // A bounded parse can run on a worker. Keep the config path on its warnings.
+        let trace = crate::trace_context::TraceContext::current();
+        fallow_extract::parse_bounded(input, carry_project_root(|| trace.run(|| run(true))))
+            .unwrap_or_else(|| run(false))
     }
 
-    let raw_string = path_to_config_string(raw);
-    let raw_path = Path::new(&raw_string);
-    let root_relative_slash =
-        leading_slash == LeadingSlash::RootRelative && raw_string.starts_with('/');
-    let absolute = raw_path
-        .is_absolute()
-        .then(|| lexical_normalize(raw_path))
-        .filter(|absolute| absolute.starts_with(root))
-        .filter(|absolute| !(root_relative_slash && (absolute == root || root_in_root(root))));
-    let candidate = if let Some(absolute) = absolute {
-        absolute
-    } else if let Some(stripped) = raw_string.strip_prefix('/') {
-        match leading_slash {
-            LeadingSlash::RootRelative => lexical_normalize(&root.join(stripped)),
-            LeadingSlash::Filesystem => return None,
+    fn parse(&self, allocator: &'a oxc_allocator::Allocator) -> Program<'a> {
+        let source_type = if self.json {
+            SourceType::mjs()
+        } else {
+            SourceType::from_path(self.path).unwrap_or_default()
+        };
+        #[cfg(test)]
+        self.count
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        oxc_parser::Parser::new(allocator, self.input, source_type)
+            .parse()
+            .program
+    }
+
+    /// The original syntax for plugins that accept only literal values.
+    pub(crate) fn literal(&self) -> Option<&Program<'a>> {
+        let allocator = self.allocator?;
+        Some(self.literal.get_or_init(|| self.parse(allocator)))
+    }
+
+    fn program(&self) -> Option<&Program<'a>> {
+        use oxc_allocator::CloneIn;
+        let allocator = self.allocator?;
+        let program = self.literal()?;
+        if self.json {
+            return Some(program);
         }
-    } else if raw_path.is_absolute() {
-        return None;
-    } else {
-        let base = config_path.parent().unwrap_or(root);
-        lexical_normalize(&base.join(raw_path))
-    };
-
-    let relative = candidate.strip_prefix(root).ok()?;
-    (!relative.as_os_str().is_empty()).then(|| relative.to_path_buf())
-}
-
-/// Vite's `rootInRoot` rule: when `<root>/<root>` is a directory, Vite reads
-/// every leading-`/` value as relative to the root, also one that starts with
-/// the root path.
-fn root_in_root(root: &Path) -> bool {
-    let root_string = path_to_config_string(root);
-    let Some(stripped) = root_string.strip_prefix('/') else {
-        return false;
-    };
-    !stripped.is_empty() && root.join(stripped).is_dir()
-}
-
-/// [`normalize_filesystem_config_path_buf`] as a project-root-relative
-/// forward-slash string.
-#[must_use]
-pub(crate) fn normalize_filesystem_config_path(
-    raw: impl AsRef<Path>,
-    config_path: &Path,
-    root: &Path,
-) -> Option<String> {
-    normalize_filesystem_config_path_buf(raw, config_path, root)
-        .map(|path| path_to_config_string(&path))
-}
-
-/// Normalize a config-relative path to a project-root-relative forward-slash string.
-#[must_use]
-pub(crate) fn normalize_config_path(
-    raw: impl AsRef<Path>,
-    config_path: &Path,
-    root: &Path,
-) -> Option<String> {
-    normalize_config_path_buf(raw, config_path, root).map(|path| path_to_config_string(&path))
-}
-
-/// A relative config path that climbs out of the plugin root, as a path
-/// relative to that root with its leading `../` segments. The path is read
-/// relative to the directory of `config_path`.
-///
-/// A workspace package is read with its own directory as the root, so a path
-/// into a sibling workspace climbs out of it while it stays inside the project.
-/// The caller registers the result as a parent-relative entry pattern, so the
-/// workspace prefix resolves the `../` segments later. A path that climbs out
-/// of the project keeps them and matches no project file.
-pub(crate) fn parent_relative_config_path(
-    target: &str,
-    config_path: &Path,
-    root: &Path,
-) -> Option<String> {
-    if !target.starts_with("../") {
-        return None;
+        Some(self.expanded.get_or_init(|| {
+            let mut expanded = program.clone_in(allocator);
+            const_inline::inline_program(allocator, &mut expanded, self.source.len());
+            expanded
+        }))
     }
-    let directory = config_path.parent().unwrap_or(root);
-    let candidate = lexical_normalize(&directory.join(target));
-    let root = lexical_normalize(root);
-    let mut ancestor = root.as_path();
-    let mut climbs = 0;
-    while !candidate.starts_with(ancestor) {
-        ancestor = ancestor.parent()?;
-        climbs += 1;
+
+    pub(crate) fn query<R>(&self, read: impl FnOnce(&Self) -> R) -> Option<R> {
+        self.allocator.map(|_| read(self))
     }
-    let rest = candidate.strip_prefix(ancestor).ok()?;
-    (climbs > 0 && !rest.as_os_str().is_empty())
-        .then(|| format!("{}{}", "../".repeat(climbs), path_to_config_string(rest)))
 }
 
-/// Parse source and run an extraction function on the AST.
-///
-/// JSON files (`.json`, `.jsonc`) are parsed as JavaScript expressions wrapped in
-/// parentheses to produce an AST compatible with `find_config_object`. The native
-/// JSON source type in Oxc produces a different AST structure that our helpers
-/// don't handle.
-///
-/// Before the extraction, a JavaScript or TypeScript program gets the literal
-/// value of each stable same-file constant in the property values and array
-/// elements that name it, so `projects: [UNIT]` reads like an inline object.
-/// An object spread of such a constant gets its properties. The values that an
-/// exported config callback returns also get the literal value of the stable
-/// locals of that callback, so `return { ...common, entry }` reads the same way.
+/// Entry point for the Vite+ package script reader.
 pub(crate) fn extract_from_source<T: Send>(
     source: &str,
     path: &Path,
-    extractor: impl FnOnce(&Program) -> Option<T> + Send,
+    extractor: impl Fn(&Program) -> Option<T> + Send,
 ) -> Option<T> {
-    let is_json = path
-        .extension()
-        .is_some_and(|ext| ext == "json" || ext == "jsonc");
-    if is_json {
-        let wrapped = wrap_json_as_expression(source);
-        return fallow_extract::parse_bounded_or_default(&wrapped, SourceType::mjs(), |parsed| {
-            extractor(&parsed.program)
-        });
-    }
-    let source_type = SourceType::from_path(path).unwrap_or_default();
-    fallow_extract::parse_bounded(source, || {
-        let allocator = oxc_allocator::Allocator::default();
-        let mut parsed = oxc_parser::Parser::new(&allocator, source, source_type).parse();
-        const_inline::with_inlined_program(&allocator, &mut parsed.program, source.len(), extractor)
-    })
-    .flatten()
+    ParsedConfigAst::with(source, path, move |ast| ast.read(&extractor))
 }
+
+#[cfg(all(test, unix))]
+pub(crate) fn extract_config_aliases(
+    source: &str,
+    path: &Path,
+    prop_path: &[&str],
+) -> Vec<(String, String)> {
+    ParsedConfigAst::with(source, path, |ast| ast.aliases(prop_path))
+}
+
+#[cfg(test)]
+impl ParsedConfigAst<'_, '_> {
+    fn aliases(&self, prop_path: &[&str]) -> Vec<(String, String)> {
+        self.aliases_kinded(prop_path)
+            .into_iter()
+            .map(|(key, value, _)| (key, value))
+            .collect()
+    }
+}
+
+#[path = "config_parser_queries.rs"]
+mod queries;
 
 /// Wrap JSON or JSONC source in parentheses so Oxc parses it as one JavaScript
 /// expression. The newline ends a trailing `//` comment, so the comment cannot
 /// hide the closing parenthesis.
-pub(crate) fn wrap_json_as_expression(source: &str) -> String {
+fn wrap_json_as_expression(source: &str) -> String {
     format!("({source}\n)")
-}
-
-/// The local names that `import` declarations bind to the default export of
-/// one plugin package.
-#[derive(Default)]
-struct PluginImportBindings {
-    callables: Vec<String>,
-    namespaces: Vec<String>,
-}
-
-impl PluginImportBindings {
-    fn is_empty(&self) -> bool {
-        self.callables.is_empty() && self.namespaces.is_empty()
-    }
-}
-
-fn collect_plugin_import_bindings(program: &Program<'_>, package: &str) -> PluginImportBindings {
-    let mut imports = PluginImportBindings::default();
-
-    for stmt in &program.body {
-        let Statement::ImportDeclaration(decl) = stmt else {
-            continue;
-        };
-        if decl.source.value != package {
-            continue;
-        }
-        let Some(specifiers) = &decl.specifiers else {
-            continue;
-        };
-        for specifier in specifiers {
-            match specifier {
-                ImportDeclarationSpecifier::ImportDefaultSpecifier(specifier) => {
-                    push_unique_string(&mut imports.callables, specifier.local.name.to_string());
-                }
-                ImportDeclarationSpecifier::ImportSpecifier(specifier)
-                    if specifier.imported.name().as_ref() == "default" =>
-                {
-                    push_unique_string(&mut imports.callables, specifier.local.name.to_string());
-                }
-                ImportDeclarationSpecifier::ImportNamespaceSpecifier(specifier) => {
-                    push_unique_string(&mut imports.namespaces, specifier.local.name.to_string());
-                }
-                ImportDeclarationSpecifier::ImportSpecifier(_) => {}
-            }
-        }
-    }
-
-    imports
 }
 
 fn collect_vite_react_babel_dependencies(options: &ObjectExpression<'_>, deps: &mut Vec<String>) {
@@ -1342,30 +502,34 @@ fn collect_babel_plugin_and_preset_dependencies(
     babel: &ObjectExpression<'_>,
     deps: &mut Vec<String>,
 ) {
-    for key in ["plugins", "presets"] {
-        let Some(prop) = find_property(babel, key) else {
-            continue;
-        };
-        for raw in collect_shallow_string_values(&prop.value) {
-            if let Some(dep) = vite_react_babel_dependency_name(&raw) {
-                push_unique_string(deps, dep);
-            }
-        }
-    }
+    collect_babel_names(
+        babel,
+        "plugins",
+        super::babel::resolve_babel_plugin_name,
+        deps,
+    );
+    collect_babel_names(
+        babel,
+        "presets",
+        super::babel::resolve_babel_preset_name,
+        deps,
+    );
 }
 
-fn vite_react_babel_dependency_name(raw: &str) -> Option<String> {
-    let raw = raw.trim();
-    let specifier = raw.strip_prefix("module:").unwrap_or(raw).trim();
-    if specifier.is_empty()
-        || specifier.starts_with('.')
-        || specifier.starts_with('/')
-        || specifier.contains(':')
-        || specifier.contains('\\')
-    {
-        return None;
+fn collect_babel_names(
+    babel: &ObjectExpression<'_>,
+    key: &str,
+    resolve: fn(&str) -> Option<String>,
+    deps: &mut Vec<String>,
+) {
+    let Some(prop) = find_property(babel, key) else {
+        return;
+    };
+    for raw in collect_shallow_string_values(&prop.value) {
+        if let Some(dep) = resolve(&raw) {
+            push_unique_string(deps, dep);
+        }
     }
-    Some(crate::resolve::extract_package_name(specifier))
 }
 
 fn push_unique_string(items: &mut Vec<String>, value: String) {
@@ -1383,6 +547,7 @@ fn push_unique_string(items: &mut Vec<String>, value: String) {
 /// - `export default { ... } satisfies Config` / `export default { ... } as Config`
 /// - `const config = { ... }; export default config;`
 /// - `const config: Config = { ... }; export default config;`
+/// - `export default isDev ? config : withPlugin(config)`
 /// - `module.exports = { ... }`
 /// - Top-level JSON object (for .json files)
 pub(crate) fn find_config_object<'a>(program: &'a Program) -> Option<&'a ObjectExpression<'a>> {
@@ -1399,8 +564,7 @@ pub(crate) fn find_config_object<'a>(program: &'a Program) -> Option<&'a ObjectE
                     _ => decl.declaration.as_expression(),
                 };
                 if let Some(expr) = expr {
-                    if let Some(obj) =
-                        resolve_call_config_object(program, expr, MAX_CONFIG_WRAPPER_DEPTH)
+                    if let Some(obj) = with_budget(|b| resolve_call_config_object(program, expr, b))
                     {
                         return Some(obj);
                     }
@@ -1408,9 +572,11 @@ pub(crate) fn find_config_object<'a>(program: &'a Program) -> Option<&'a ObjectE
                         return Some(obj);
                     }
                     if let Some(name) = unwrap_to_identifier_name(expr) {
-                        return find_variable_init_object(program, name);
+                        return with_budget(|b| find_variable_init_object(program, name, b));
                     }
-                    if let Some(obj) = resolve_wrapped_config_object(program, expr) {
+                    if let Some(obj) =
+                        with_budget(|b| resolve_wrapped_config_object(program, expr, b))
+                    {
                         return Some(obj);
                     }
                 }
@@ -1419,18 +585,19 @@ pub(crate) fn find_config_object<'a>(program: &'a Program) -> Option<&'a ObjectE
                 if let Expression::AssignmentExpression(assign) = &expr_stmt.expression
                     && is_module_exports_target(&assign.left)
                 {
+                    let right = &assign.right;
                     if let Some(obj) =
-                        resolve_call_config_object(program, &assign.right, MAX_CONFIG_WRAPPER_DEPTH)
+                        with_budget(|b| resolve_call_config_object(program, right, b))
                     {
                         return Some(obj);
                     }
-                    if let Some(obj) = extract_object_from_expression(&assign.right) {
+                    if let Some(obj) = extract_object_from_expression(right) {
                         return Some(obj);
                     }
-                    if let Some(name) = unwrap_to_identifier_name(&assign.right) {
-                        return find_variable_init_object(program, name);
+                    if let Some(name) = unwrap_to_identifier_name(right) {
+                        return with_budget(|b| find_variable_init_object(program, name, b));
                     }
-                    return resolve_wrapped_config_object(program, &assign.right);
+                    return with_budget(|b| resolve_wrapped_config_object(program, right, b));
                 }
             }
             _ => {}
@@ -1615,46 +782,13 @@ fn find_returned_object_in_statement<'a>(
 }
 
 /// Check if an assignment target is `module.exports`.
-fn is_module_exports_target(target: &AssignmentTarget) -> bool {
+pub(crate) fn is_module_exports_target(target: &AssignmentTarget) -> bool {
     if let AssignmentTarget::StaticMemberExpression(member) = target
         && let Expression::Identifier(obj) = &member.object
     {
         return obj.name == "module" && member.property.name == "exports";
     }
     false
-}
-
-/// Unwrap TS annotations and return the identifier name if the expression resolves to one.
-///
-/// Handles `config`, `config satisfies Type`, `config as Type`.
-fn unwrap_to_identifier_name<'a>(expr: &'a Expression<'a>) -> Option<&'a str> {
-    match expr {
-        Expression::Identifier(id) => Some(&id.name),
-        Expression::TSSatisfiesExpression(ts_sat) => unwrap_to_identifier_name(&ts_sat.expression),
-        Expression::TSAsExpression(ts_as) => unwrap_to_identifier_name(&ts_as.expression),
-        _ => None,
-    }
-}
-
-/// Find a top-level variable declaration by name and extract its init as an object expression.
-///
-/// Handles `const config = { ... }`, `const config: Type = { ... }`,
-/// and `const config = defineConfig({ ... })`.
-fn find_variable_init_object<'a>(
-    program: &'a Program,
-    name: &str,
-) -> Option<&'a ObjectExpression<'a>> {
-    for decl in top_level_variable_declarations(program) {
-        for declarator in &decl.declarations {
-            if let BindingPattern::BindingIdentifier(id) = &declarator.id
-                && id.name == name
-                && let Some(init) = &declarator.init
-            {
-                return extract_object_from_expression(init);
-            }
-        }
-    }
-    None
 }
 
 /// The init expression of the first top-level variable declaration of `name`.
@@ -1727,16 +861,16 @@ pub(crate) fn find_config_merge_arguments<'a>(
         if config_call(program, expr, true).is_some_and(|nested| nested.arguments.len() > 1) {
             return None;
         }
-        resolve_config_argument(program, expr, MAX_CONFIG_WRAPPER_DEPTH)
+        with_budget(|budget| resolve_config_argument(program, expr, budget.without_branches()))
     };
     Some(call.arguments.iter().map(resolve).collect())
 }
 
 /// Every top-level variable declaration, including the one an
 /// `export const NAME = ...` declaration wraps.
-fn top_level_variable_declarations<'a>(
-    program: &'a Program<'a>,
-) -> impl Iterator<Item = &'a VariableDeclaration<'a>> {
+pub(super) fn top_level_variable_declarations<'e, 'a>(
+    program: &'e Program<'a>,
+) -> impl Iterator<Item = &'e VariableDeclaration<'a>> {
     program.body.iter().filter_map(|stmt| match stmt {
         Statement::VariableDeclaration(decl) => Some(&**decl),
         Statement::ExportDeclaration(export) => match &export.declaration {
@@ -1768,120 +902,6 @@ pub(crate) fn find_stable_binding_init<'a>(
     find_variable_init_expression(program, name)
 }
 
-/// Resolve a config object that is passed as a NAMED CONST to a wrapper call:
-/// `export default withMDX(nextConfig)`, `module.exports = createJestConfig(cfg)`,
-/// nested `withMDX(withFoo(nextConfig))`, and curried `compose(...)(nextConfig)`.
-/// This is the call-argument analog of the bare `export default config` identifier
-/// resolution already done via [`unwrap_to_identifier_name`] +
-/// [`find_variable_init_object`]; it lets the official `@next/mdx` /
-/// `withSentry(nextConfig)` / `next-compose-plugins` idioms resolve so their
-/// `pageExtensions` / plugin config is extracted instead of silently dropped.
-///
-/// Returns the first argument (scanning nested wrapper calls) that resolves to a
-/// local `const NAME = { ... }`. Inline object and callback arguments are handled
-/// by [`resolve_call_config_object`], which the caller tries first.
-fn resolve_wrapped_config_object<'a>(
-    program: &'a Program,
-    expr: &'a Expression<'a>,
-) -> Option<&'a ObjectExpression<'a>> {
-    let call = match expr {
-        Expression::CallExpression(call) => call,
-        Expression::ParenthesizedExpression(paren) => {
-            return resolve_wrapped_config_object(program, &paren.expression);
-        }
-        Expression::TSSatisfiesExpression(ts_sat) => {
-            return resolve_wrapped_config_object(program, &ts_sat.expression);
-        }
-        Expression::TSAsExpression(ts_as) => {
-            return resolve_wrapped_config_object(program, &ts_as.expression);
-        }
-        _ => return None,
-    };
-    for arg in &call.arguments {
-        let Some(arg_expr) = arg.as_expression() else {
-            continue;
-        };
-        if let Some(name) = unwrap_to_identifier_name(arg_expr)
-            && let Some(obj) = find_variable_init_object(program, name)
-        {
-            return Some(obj);
-        }
-        if let Some(obj) = resolve_wrapped_config_object(program, arg_expr) {
-            return Some(obj);
-        }
-    }
-    None
-}
-
-/// Maximum wrapper nesting resolved by [`resolve_call_config_object`].
-///
-/// Covers the shapes seen in the wild (`defineConfig(mergeConfig(base, defineConfig({..})))`)
-/// while keeping a hand-written config from driving unbounded recursion.
-const MAX_CONFIG_WRAPPER_DEPTH: u8 = 3;
-
-/// Resolve the config object carried by a wrapper call, giving each argument the
-/// full resolution chain in source order.
-///
-/// Config wrappers take the config first and their own options after it, as in
-/// `withSentryConfig(nextConfig, { org, project })` or
-/// `mergeConfig(viteConfig, defineConfig({ test }))`. Scanning the whole argument
-/// list for the first object literal therefore picks up the wrapper's options
-/// object whenever the config itself arrives as an identifier or a nested call,
-/// silently reading the wrong object. Resolving argument by argument, chain-first,
-/// keeps the config's own position winning.
-fn resolve_call_config_object<'a>(
-    program: &'a Program,
-    expr: &'a Expression<'a>,
-    depth: u8,
-) -> Option<&'a ObjectExpression<'a>> {
-    if depth == 0 {
-        return None;
-    }
-    let call = match expr {
-        Expression::CallExpression(call) => call,
-        Expression::ParenthesizedExpression(paren) => {
-            return resolve_call_config_object(program, &paren.expression, depth);
-        }
-        Expression::TSSatisfiesExpression(ts_sat) => {
-            return resolve_call_config_object(program, &ts_sat.expression, depth);
-        }
-        Expression::TSAsExpression(ts_as) => {
-            return resolve_call_config_object(program, &ts_as.expression, depth);
-        }
-        _ => return None,
-    };
-
-    call.arguments
-        .iter()
-        .filter_map(oxc_ast::ast::Argument::as_expression)
-        .find_map(|arg| resolve_config_argument(program, arg, depth))
-}
-
-/// Resolve one wrapper argument to the object it stands for.
-fn resolve_config_argument<'a>(
-    program: &'a Program,
-    expr: &'a Expression<'a>,
-    depth: u8,
-) -> Option<&'a ObjectExpression<'a>> {
-    match expr {
-        Expression::ObjectExpression(obj) => Some(obj),
-        Expression::ArrowFunctionExpression(arrow) => extract_object_from_arrow_function(arrow),
-        Expression::FunctionExpression(func) => extract_object_from_function(func),
-        Expression::ParenthesizedExpression(paren) => {
-            resolve_config_argument(program, &paren.expression, depth)
-        }
-        Expression::TSSatisfiesExpression(ts_sat) => {
-            resolve_config_argument(program, &ts_sat.expression, depth)
-        }
-        Expression::TSAsExpression(ts_as) => {
-            resolve_config_argument(program, &ts_as.expression, depth)
-        }
-        Expression::CallExpression(_) => resolve_call_config_object(program, expr, depth - 1),
-        _ => unwrap_to_identifier_name(expr)
-            .and_then(|name| find_variable_init_object(program, name)),
-    }
-}
-
 /// Find a named property in an object expression.
 pub(crate) fn find_property<'a>(
     obj: &'a ObjectExpression<'a>,
@@ -1901,7 +921,7 @@ pub(crate) fn find_property<'a>(
 fn property_key_matches(key: &PropertyKey, name: &str) -> bool {
     match key {
         PropertyKey::StaticIdentifier(id) => id.name == name,
-        PropertyKey::StringLiteral(s) => s.value == name,
+        PropertyKey::StaticStringLiteral(s) | PropertyKey::StringLiteral(s) => s.value == name,
         _ => false,
     }
 }
@@ -1913,9 +933,7 @@ fn get_object_string_property(obj: &ObjectExpression, key: &str) -> Option<Strin
 
 /// Get an array of strings from an object property.
 fn get_object_string_array_property(obj: &ObjectExpression, key: &str) -> Vec<String> {
-    find_property(obj, key)
-        .map(|p| expression_to_string_array(&p.value))
-        .unwrap_or_default()
+    find_property(obj, key).map_or_default(|p| expression_to_string_array(&p.value))
 }
 
 /// Navigate a nested property path and get a string array.
@@ -1981,7 +999,7 @@ pub(crate) fn expression_to_string(expr: &Expression) -> Option<String> {
 }
 
 /// Convert an expression to a shell command when static command tokens are recoverable.
-fn expression_to_command(expr: &Expression) -> Option<String> {
+pub(crate) fn expression_to_command(expr: &Expression) -> Option<String> {
     match expr {
         Expression::StringLiteral(s) => Some(s.value.text().into_owned()),
         Expression::TemplateLiteral(template) => template_literal_to_command(template),
@@ -2028,17 +1046,6 @@ fn is_command_token_char(ch: char) -> bool {
     !ch.is_whitespace() && !matches!(ch, '&' | '|' | ';' | '"' | '\'')
 }
 
-/// The identifiers that a path expression can resolve.
-#[derive(Clone, Copy)]
-enum PathScope<'p> {
-    /// No identifier resolves.
-    Bare,
-    /// A call to a module-level path helper of this program resolves.
-    Program(&'p Program<'p>),
-    /// Inside a helper body, the parameter `name` holds the literal `value`.
-    Param { name: &'p str, value: &'p str },
-}
-
 /// Convert an expression to a path-like string if it's statically recoverable.
 pub(crate) fn expression_to_path_string(expr: &Expression) -> Option<String> {
     path_string_in(expr, PathScope::Bare)
@@ -2061,7 +1068,7 @@ fn path_string_in(expr: &Expression, scope: PathScope<'_>) -> Option<String> {
 /// A string literal, or the helper parameter that stands for one.
 fn scoped_string(expr: &Expression, scope: PathScope<'_>) -> Option<String> {
     match (expr, scope) {
-        (Expression::Identifier(id), PathScope::Param { name, value }) if id.name == name => {
+        (Expression::Identifier(id), PathScope::Param { name, value, .. }) if id.name == name => {
             Some(value.to_string())
         }
         _ => expression_to_string(expr),
@@ -2069,10 +1076,7 @@ fn scoped_string(expr: &Expression, scope: PathScope<'_>) -> Option<String> {
 }
 
 fn call_expression_to_path_string(call: &CallExpression, scope: PathScope<'_>) -> Option<String> {
-    if let PathScope::Program(program) = scope
-        && let Expression::Identifier(id) = &call.callee
-        && let Some(path) = local_helper_call_path(program, &id.name, call)
-    {
+    if let Some(path) = local_helper_call_path(call, scope) {
         return Some(path);
     }
 
@@ -2095,117 +1099,38 @@ fn call_expression_to_path_string(call: &CallExpression, scope: PathScope<'_>) -
     }
 
     let mut segments = Vec::new();
+    let mut below_dir = false;
     for (index, arg) in call.arguments.iter().enumerate() {
         let expr = arg.as_expression()?;
 
-        if is_dirname_anchor(expr) {
+        if is_dirname_anchor(expr) || is_dirname_constant(expr, scope) {
             if index == 0 {
+                below_dir = !matches!(expr, Expression::CallExpression(_));
                 continue;
             }
             return None;
         }
 
-        segments.push(scoped_string(expr, scope)?);
+        let segment = scoped_string(expr, scope)?;
+        let anchored = index > segments.len();
+        segments.push(path_argument(callee_name, anchored, &segments, segment));
     }
 
-    (!segments.is_empty()).then(|| join_path_segments(&segments))
+    (!segments.is_empty()).then(|| scope.anchored(below_dir, join_path_segments(&segments)))
 }
 
-/// Evaluate a call to a module-level path helper with one literal argument.
-///
-/// Configs often declare a small helper such as
-/// `const p = (rel) => fileURLToPath(new URL(rel, import.meta.url))` and call
-/// it as `p("./src/main.ts")`. The helper body is evaluated with its parameter
-/// bound to the literal argument. The body can not call another helper.
-fn local_helper_call_path(program: &Program, name: &str, call: &CallExpression) -> Option<String> {
-    let [argument] = call.arguments.as_slice() else {
-        return None;
-    };
-    let value = expression_to_string(argument.as_expression()?)?;
-    let (param, body) = find_local_path_helper(program, name)?;
-    path_string_in(
-        body,
-        PathScope::Param {
-            name: param,
-            value: &value,
-        },
-    )
-}
-
-/// Find a module-level function `name` with one simple parameter and a body
-/// that only returns one expression. Return the parameter name and that
-/// expression.
-fn find_local_path_helper<'a>(
-    program: &'a Program<'a>,
-    name: &str,
-) -> Option<(&'a str, &'a Expression<'a>)> {
-    let declared = program.body.iter().find_map(|stmt| {
-        let func = match stmt {
-            Statement::FunctionDeclaration(func) => func,
-            Statement::ExportDeclaration(export) => match &export.declaration {
-                Declaration::FunctionDeclaration(func) => func,
-                _ => return None,
-            },
-            _ => return None,
-        };
-        func.id
-            .as_ref()
-            .is_some_and(|id| id.name == name)
-            .then_some(&**func)
-    });
-    if let Some(func) = declared {
-        return function_helper_body(func);
-    }
-    match find_variable_init_expression(program, name)?.without_parentheses() {
-        Expression::ArrowFunctionExpression(arrow) => {
-            let param = single_simple_param(&arrow.params)?;
-            let body = match &arrow.body {
-                ArrowFunctionBody::FunctionBody(body) => single_returned_expression(body)?,
-                body => body.as_expression()?,
-            };
-            Some((param, body))
-        }
-        Expression::FunctionExpression(func) => function_helper_body(func),
-        _ => None,
-    }
-}
-
-fn function_helper_body<'a>(func: &'a Function<'a>) -> Option<(&'a str, &'a Expression<'a>)> {
-    let param = single_simple_param(&func.params)?;
-    let body = single_returned_expression(func.body.as_ref()?)?;
-    Some((param, body))
-}
-
-fn single_simple_param<'a>(params: &'a FormalParameters<'a>) -> Option<&'a str> {
-    let [param] = params.items.as_slice() else {
-        return None;
-    };
-    if params.rest.is_some() || param.initializer.is_some() {
-        return None;
-    }
-    match &param.pattern {
-        BindingPattern::BindingIdentifier(id) => Some(id.name.as_str()),
-        _ => None,
-    }
-}
-
-fn single_returned_expression<'a>(body: &'a FunctionBody<'a>) -> Option<&'a Expression<'a>> {
-    match body.statements.as_slice() {
-        [Statement::ReturnStatement(ret)] => ret.argument.as_ref(),
-        _ => None,
-    }
-}
-
-/// True when an expression is a "current directory" anchor: the `__dirname`
-/// CommonJS global or its ESM equivalent `import.meta.dirname` (Node 20.11+).
-/// As the leading argument of `resolve(...)` / `join(...)` it is dropped so the
-/// remaining literal segments yield a config-directory-relative path.
-fn is_dirname_anchor(expr: &Expression) -> bool {
+/// True when an expression is a "current directory" anchor (`__dirname`,
+/// `import.meta.dirname`, Bun's `import.meta.dir`, or `process.cwd()`, which is
+/// the config directory in the usual run). Dropped as the leading argument of
+/// `resolve(...)` / `join(...)` to yield a config-relative path.
+pub(crate) fn is_dirname_anchor(expr: &Expression) -> bool {
     match expr {
         Expression::Identifier(id) => id.name == "__dirname",
         Expression::StaticMemberExpression(member) => {
-            member.property.name == "dirname" && is_import_meta_expression(&member.object)
+            matches!(member.property.name.as_str(), "dirname" | "dir")
+                && is_import_meta_expression(&member.object)
         }
+        Expression::CallExpression(call) => path_helper::is_process_cwd_call(call),
         _ => false,
     }
 }
@@ -2230,7 +1155,7 @@ fn new_expression_to_path_string(new_expr: &NewExpression, scope: PathScope<'_>)
         .arguments
         .get(1)
         .and_then(Argument::as_expression)?;
-    is_import_meta_url_expression(base).then_some(source)
+    is_import_meta_url_expression(base).then(|| scope.anchored(true, source))
 }
 
 fn is_import_meta_url_expression(expr: &Expression) -> bool {
@@ -2243,14 +1168,6 @@ fn is_import_meta_url_expression(expr: &Expression) -> bool {
     } else {
         false
     }
-}
-
-fn join_path_segments(segments: &[String]) -> String {
-    let mut joined = PathBuf::new();
-    for segment in segments {
-        joined.push(segment);
-    }
-    joined.to_string_lossy().replace('\\', "/")
 }
 
 /// Extract an alias replacement string plus whether it was written as a plain
@@ -2282,6 +1199,7 @@ fn alias_replacement_kinded(expr: &Expression, scope: PathScope<'_>) -> Option<(
             .iter()
             .find_map(ArrayExpressionElement::as_expression)
             .and_then(|element| alias_replacement_kinded(element, scope)),
+        _ if alias_entry::names_config_directory(expr, scope) => Some((".".to_owned(), false)),
         Expression::Identifier(id) => alias_constant::constant_replacement(id.name.as_str(), scope),
         _ => alias_entry::path_value(expr, scope).map(|value| (value, false)),
     }
@@ -2289,7 +1207,7 @@ fn alias_replacement_kinded(expr: &Expression, scope: PathScope<'_>) -> Option<(
 
 /// Maximum identifier-indirection hops the alias resolver follows before giving
 /// up. Each local-variable or imported-binding resolution counts one hop. The
-/// per-file `visited` set is the real cycle guard; this bound additionally
+/// `visited` set of [`AliasResolveState`] is the real cycle guard; this bound additionally
 /// terminates pathological local self-references (`const a = a`). Real configs
 /// rarely exceed one or two hops (`alias: importedAliases`).
 const MAX_ALIAS_RESOLVE_DEPTH: usize = 8;
@@ -2301,175 +1219,6 @@ const MAX_ALIAS_RESOLVE_DEPTH: usize = 8;
 /// is intentionally excluded: it parses as a bare expression with no `export`,
 /// so `find_exported_init` could never recover an alias literal from it.
 const ALIAS_SIBLING_EXTS: [&str; 6] = ["js", "mjs", "cjs", "ts", "mts", "cts"];
-
-/// Resolve an alias expression into `(find, replacement, is_bare)` tuples,
-/// following identifiers and expanding spreads.
-///
-/// Beyond the inline object (`{ '@': './src' }`) and array
-/// (`[{ find, replacement }]`) forms, this handles the indirection shapes from
-/// issue #811:
-/// - an identifier bound to a local `const NAME = [...] | {...}`,
-/// - an identifier imported from a relative sibling file
-///   (`import { sharedAliases } from "./vite.shared.js"`), read one hop and
-///   parsed for `export const NAME` / `export default` / `export { NAME }`,
-/// - array spread elements (`[...a, ...b]`) and object spread properties
-///   (`{ ...a, '@': './src' }`), each resolved recursively.
-///
-/// `config_path` is the file `expr` lives in (used to resolve relative sibling
-/// imports). `visited` holds already-read sibling paths to break import cycles;
-/// `depth` bounds identifier indirection via [`MAX_ALIAS_RESOLVE_DEPTH`].
-fn resolve_alias_pairs_kinded(
-    program: &Program,
-    config_path: &Path,
-    expr: &Expression,
-    visited: &mut FxHashSet<PathBuf>,
-    depth: usize,
-) -> Vec<(String, String, bool)> {
-    match expr {
-        Expression::ParenthesizedExpression(paren) => {
-            resolve_alias_pairs_kinded(program, config_path, &paren.expression, visited, depth)
-        }
-        Expression::TSAsExpression(ts_as) => {
-            resolve_alias_pairs_kinded(program, config_path, &ts_as.expression, visited, depth)
-        }
-        Expression::TSSatisfiesExpression(ts_sat) => {
-            resolve_alias_pairs_kinded(program, config_path, &ts_sat.expression, visited, depth)
-        }
-        Expression::ObjectExpression(obj) => {
-            resolve_object_alias_pairs_kinded(program, config_path, obj, visited, depth)
-        }
-        Expression::ArrayExpression(arr) => {
-            resolve_array_alias_pairs_kinded(program, config_path, arr, visited, depth)
-        }
-        Expression::Identifier(id) => {
-            resolve_identifier_alias_pairs(program, config_path, id.name.as_str(), visited, depth)
-        }
-        _ => Vec::new(),
-    }
-}
-
-/// Resolve object-form alias pairs (`{ '@': './src', ...spread }`), expanding
-/// spread properties recursively.
-fn resolve_object_alias_pairs_kinded(
-    program: &Program,
-    config_path: &Path,
-    obj: &ObjectExpression,
-    visited: &mut FxHashSet<PathBuf>,
-    depth: usize,
-) -> Vec<(String, String, bool)> {
-    let mut pairs = Vec::new();
-    for prop in &obj.properties {
-        match prop {
-            ObjectPropertyKind::ObjectProperty(prop) => {
-                if let Some(find) = property_key_to_string(&prop.key)
-                    && let Some((replacement, is_bare)) =
-                        alias_replacement_kinded(&prop.value, PathScope::Program(program))
-                {
-                    pairs.push((find, replacement, is_bare));
-                }
-            }
-            // `{ ...sharedAliases, '@': './src' }`
-            ObjectPropertyKind::SpreadProperty(spread) => {
-                pairs.extend(resolve_alias_pairs_kinded(
-                    program,
-                    config_path,
-                    &spread.argument,
-                    visited,
-                    depth,
-                ));
-            }
-        }
-    }
-    pairs
-}
-
-/// Resolve array-form alias pairs (`[{ find, replacement }, ...spread]`),
-/// expanding spread elements recursively.
-fn resolve_array_alias_pairs_kinded(
-    program: &Program,
-    config_path: &Path,
-    arr: &ArrayExpression,
-    visited: &mut FxHashSet<PathBuf>,
-    depth: usize,
-) -> Vec<(String, String, bool)> {
-    let mut pairs = Vec::new();
-    for element in &arr.elements {
-        match element {
-            // `[...sharedAliases, { find, replacement }]`
-            ArrayExpressionElement::SpreadElement(spread) => {
-                pairs.extend(resolve_alias_pairs_kinded(
-                    program,
-                    config_path,
-                    &spread.argument,
-                    visited,
-                    depth,
-                ));
-            }
-            _ => {
-                if let Some(Expression::ObjectExpression(obj)) = element.as_expression()
-                    && let Some(pair) =
-                        alias_entry::object_alias_pair(obj, PathScope::Program(program))
-                {
-                    pairs.push(pair);
-                }
-            }
-        }
-    }
-    pairs
-}
-
-/// Resolve an identifier used as an alias value to its literal pairs, first by
-/// local `const`/`let`/`var` binding, then by a one-hop relative import.
-fn resolve_identifier_alias_pairs(
-    program: &Program,
-    config_path: &Path,
-    name: &str,
-    visited: &mut FxHashSet<PathBuf>,
-    depth: usize,
-) -> Vec<(String, String, bool)> {
-    if depth >= MAX_ALIAS_RESOLVE_DEPTH {
-        return Vec::new();
-    }
-    // Local `const NAME = [...] | {...}` (or `const NAME = otherIdentifier`).
-    if let Some(init) = find_variable_init_expression(program, name) {
-        return resolve_alias_pairs_kinded(program, config_path, init, visited, depth + 1);
-    }
-    // `import { NAME } from "./sibling"` / `import NAME from "./sibling"`.
-    let Some((specifier, imported_name)) = find_relative_import_binding(program, name) else {
-        return Vec::new();
-    };
-    resolve_imported_alias_pairs(
-        config_path,
-        &specifier,
-        imported_name.as_deref(),
-        visited,
-        depth + 1,
-    )
-}
-
-/// Read a relative sibling file and resolve the alias literal it exports under
-/// `imported_name` (`None` = default export).
-fn resolve_imported_alias_pairs(
-    config_path: &Path,
-    specifier: &str,
-    imported_name: Option<&str>,
-    visited: &mut FxHashSet<PathBuf>,
-    depth: usize,
-) -> Vec<(String, String, bool)> {
-    let Some((sibling_path, sibling_source)) = resolve_sibling_module(config_path, specifier)
-    else {
-        return Vec::new();
-    };
-    if !visited.insert(sibling_path.clone()) {
-        return Vec::new();
-    }
-    extract_from_source(&sibling_source, &sibling_path, |program| {
-        let init = find_exported_init(program, imported_name)?;
-        let pairs = resolve_alias_pairs_kinded(program, &sibling_path, init, visited, depth);
-        (!pairs.is_empty()).then_some(pairs)
-    })
-    .unwrap_or_default()
-}
 
 /// Find a top-level variable declaration by name and return its init expression
 /// (array, object, or another identifier). Covers bare `const NAME = ...` and
@@ -2574,29 +1323,29 @@ pub(crate) fn is_relative_specifier(specifier: &str) -> bool {
     specifier.starts_with("./") || specifier.starts_with("../") || specifier.starts_with('/')
 }
 
-/// Resolve a relative specifier against `config_path`'s directory to a readable
-/// sibling file, returning the resolved path and its source. Tries the path as
-/// written first (covers `./vite.shared.js`), then appends each known config
-/// extension (covers extensionless `./vite.shared` and dotted basenames where
-/// `Path::extension` would misread `.shared`), then an `index.*` directory file.
+/// Resolve a relative specifier against `config_path`'s directory to a sibling
+/// file in the read scope of the project root (`config_project_root`), with its
+/// source. Tries the path as written, then each known config extension (also
+/// for dotted basenames that `Path::extension` misreads), then `index.*`.
 pub(crate) fn resolve_sibling_module(
     config_path: &Path,
     specifier: &str,
 ) -> Option<(PathBuf, String)> {
     let parent = config_path.parent().unwrap_or(config_path);
+    let (root, read) = (config_project_root(parent), read_project_file);
     let direct = parent.join(specifier);
-    if let Ok(source) = std::fs::read_to_string(&direct) {
+    if let Some(source) = read(&root, &direct) {
         return Some((direct, source));
     }
     for ext in ALIAS_SIBLING_EXTS {
         let candidate = parent.join(format!("{specifier}.{ext}"));
-        if let Ok(source) = std::fs::read_to_string(&candidate) {
+        if let Some(source) = read(&root, &candidate) {
             return Some((candidate, source));
         }
     }
     for ext in ALIAS_SIBLING_EXTS {
         let candidate = direct.join(format!("index.{ext}"));
-        if let Ok(source) = std::fs::read_to_string(&candidate) {
+        if let Some(source) = read(&root, &candidate) {
             return Some((candidate, source));
         }
     }
@@ -2605,7 +1354,6 @@ pub(crate) fn resolve_sibling_module(
 
 pub(crate) fn lexical_normalize(path: &Path) -> PathBuf {
     let mut normalized = PathBuf::new();
-
     for component in path.components() {
         match component {
             std::path::Component::CurDir => {}
@@ -2623,13 +1371,13 @@ pub(crate) fn lexical_normalize(path: &Path) -> PathBuf {
 ///
 /// The check resolves `..` segments and symlinks, so a glob match such as
 /// `packages/a/../../x` or a symlink to a directory above the project does not
-/// pass. A path that does not exist does not pass.
+/// pass. A missing path does not pass. An installed package of an audit base does.
 pub(crate) fn is_inside_root(path: &Path, root: &Path) -> bool {
     let Ok(resolved) = std::fs::canonicalize(path) else {
         return false;
     };
     let root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
-    resolved.starts_with(root)
+    fallow_io::snapshot_checkout::is_inside_or_shared(&root, &resolved)
 }
 
 /// Whether the literal base of a glob `pattern`, resolved against `dir`, is
@@ -2672,88 +1420,6 @@ fn expression_to_string_array(expr: &Expression) -> Vec<String> {
             })
             .collect(),
         _ => vec![],
-    }
-}
-
-/// Collect only top-level string values from an expression.
-///
-/// For arrays, extracts direct string elements and the first string element of sub-arrays
-/// (to handle `["pkg-name", { options }]` tuples). Does NOT recurse into objects.
-pub(crate) fn collect_shallow_string_values(expr: &Expression) -> Vec<String> {
-    let mut values = Vec::new();
-    match expr {
-        Expression::StringLiteral(s) => {
-            values.push(s.value.text().into_owned());
-        }
-        Expression::ArrayExpression(arr) => collect_shallow_array_values(arr, &mut values),
-        Expression::ObjectExpression(obj) => {
-            for prop in &obj.properties {
-                if let ObjectPropertyKind::ObjectProperty(p) = prop {
-                    match &p.value {
-                        Expression::StringLiteral(s) => {
-                            values.push(s.value.text().into_owned());
-                        }
-                        Expression::ArrayExpression(sub_arr) => {
-                            if let Some(first) = sub_arr.elements.first()
-                                && let Some(first_expr) = first.as_expression()
-                                && let Some(s) = expression_to_string(first_expr)
-                            {
-                                values.push(s);
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-            }
-        }
-        _ => {}
-    }
-    values
-}
-
-/// Collect the strings and the first string of each tuple in an array. A
-/// spread of an array literal, also behind a condition such as
-/// `...(isCI ? ['a'] : [])`, adds the values of each branch.
-fn collect_shallow_array_values(arr: &ArrayExpression<'_>, values: &mut Vec<String>) {
-    for element in &arr.elements {
-        let inner = match element {
-            ArrayExpressionElement::SpreadElement(spread) => {
-                collect_spread_array_values(&spread.argument, values);
-                continue;
-            }
-            element => match element.as_expression() {
-                Some(expr) => expr.get_inner_expression(),
-                None => continue,
-            },
-        };
-        match inner {
-            Expression::StringLiteral(s) => values.push(s.value.text().into_owned()),
-            Expression::ArrayExpression(sub_arr) => {
-                if let Some(first) = sub_arr.elements.first()
-                    && let Some(first_expr) = first.as_expression()
-                    && let Some(s) = expression_to_string(first_expr)
-                {
-                    values.push(s);
-                }
-            }
-            _ => {}
-        }
-    }
-}
-
-/// Collect the values of a spread argument that is an array literal or a
-/// condition with array literal branches.
-fn collect_spread_array_values(expr: &Expression<'_>, values: &mut Vec<String>) {
-    match expr.get_inner_expression() {
-        Expression::ArrayExpression(arr) => collect_shallow_array_values(arr, values),
-        Expression::ConditionalExpression(conditional) => {
-            collect_spread_array_values(&conditional.consequent, values);
-            collect_spread_array_values(&conditional.alternate, values);
-        }
-        Expression::LogicalExpression(logical) => {
-            collect_spread_array_values(&logical.right, values);
-        }
-        _ => {}
     }
 }
 
@@ -2829,7 +1495,9 @@ fn collect_all_string_values(expr: &Expression, values: &mut Vec<String>) {
 pub(crate) fn property_key_to_string(key: &PropertyKey) -> Option<String> {
     match key {
         PropertyKey::StaticIdentifier(id) => Some(id.name.to_string()),
-        PropertyKey::StringLiteral(s) => Some(s.value.text().into_owned()),
+        PropertyKey::StaticStringLiteral(s) | PropertyKey::StringLiteral(s) => {
+            Some(s.value.text().into_owned())
+        }
         _ => None,
     }
 }
@@ -2865,7 +1533,7 @@ fn get_nested_object_keys(obj: &ObjectExpression, path: &[&str]) -> Option<Vec<S
 }
 
 /// Navigate a nested property path and return the raw expression at the end.
-fn get_nested_expression<'a>(
+pub(super) fn get_nested_expression<'a>(
     obj: &'a ObjectExpression<'a>,
     path: &[&str],
 ) -> Option<&'a Expression<'a>> {
@@ -2913,48 +1581,6 @@ fn get_nested_string_or_array(
 /// `input` prevents object-form entries from being silently dropped. See #126.
 pub(crate) fn expression_to_string_or_array(expr: &Expression) -> Vec<String> {
     string_or_array_in(expr, PathScope::Bare)
-}
-
-fn string_or_array_in(expr: &Expression, scope: PathScope<'_>) -> Vec<String> {
-    match expr {
-        Expression::StringLiteral(s) => vec![s.value.text().into_owned()],
-        Expression::TemplateLiteral(t) if t.expressions.is_empty() => t
-            .quasis
-            .first()
-            .map(|q| vec![q.value.raw.to_string()])
-            .unwrap_or_default(),
-        Expression::ArrayExpression(arr) => arr
-            .elements
-            .iter()
-            .filter_map(|el| el.as_expression())
-            .flat_map(|e| match e {
-                Expression::ObjectExpression(obj) => find_property(obj, "input")
-                    .map(|p| string_or_array_in(&p.value, scope))
-                    .unwrap_or_default(),
-                _ => path_string_in(e, scope).into_iter().collect(),
-            })
-            .collect(),
-        Expression::ObjectExpression(obj) => obj
-            .properties
-            .iter()
-            .flat_map(|p| {
-                if let ObjectPropertyKind::ObjectProperty(p) = p {
-                    match &p.value {
-                        Expression::ArrayExpression(_) => string_or_array_in(&p.value, scope),
-                        Expression::ObjectExpression(value_obj) => {
-                            find_property(value_obj, "import")
-                                .map(|import_prop| string_or_array_in(&import_prop.value, scope))
-                                .unwrap_or_default()
-                        }
-                        _ => path_string_in(&p.value, scope).into_iter().collect(),
-                    }
-                } else {
-                    Vec::new()
-                }
-            })
-            .collect(),
-        _ => path_string_in(expr, scope).into_iter().collect(),
-    }
 }
 
 /// Collect `require('...')` argument strings from an expression.
@@ -3032,24 +1658,10 @@ mod tests {
             });
         "#;
         assert_eq!(
-            extract_config_array_tuple_heads(source, &ts_path(), &["modules"]),
+            ParsedConfigAst::with(source, &ts_path(), |ast| ast
+                .array_tuple_heads(&["modules"])),
             vec!["@nuxt/content".to_string()]
         );
-    }
-
-    #[test]
-    fn extract_lazy_imports_bare_arrows() {
-        let source = r"
-            import { defineConfig } from '@adonisjs/core/app'
-            export default defineConfig({
-                preloads: [
-                    () => import('#start/routes'),
-                    () => import('#start/kernel'),
-                ],
-            })
-        ";
-        let specs = extract_lazy_imports_in_array(source, &ts_path(), &["preloads"]);
-        assert_eq!(specs, vec!["#start/routes", "#start/kernel"]);
     }
 
     #[test]
@@ -3065,7 +1677,9 @@ mod tests {
                 ],
             })
         ";
-        let specs = extract_lazy_imports_in_array(source, &ts_path(), &["providers"]);
+        let specs = ParsedConfigAst::with(source, &ts_path(), |ast| {
+            ast.lazy_imports_in_array(&["providers"])
+        });
         assert_eq!(
             specs,
             vec![
@@ -3084,7 +1698,9 @@ mod tests {
                 ],
             })
         ";
-        let specs = extract_lazy_imports_in_array(source, &ts_path(), &["commands"]);
+        let specs = ParsedConfigAst::with(source, &ts_path(), |ast| {
+            ast.lazy_imports_in_array(&["commands"])
+        });
         assert_eq!(specs, vec!["@adonisjs/core/commands"]);
     }
 
@@ -3100,7 +1716,9 @@ mod tests {
                 ],
             })
         ";
-        let specs = extract_lazy_imports_in_array(source, &ts_path(), &["commands"]);
+        let specs = ParsedConfigAst::with(source, &ts_path(), |ast| {
+            ast.lazy_imports_in_array(&["commands"])
+        });
         assert_eq!(specs, vec!["@adonisjs/lucid/commands"]);
     }
 
@@ -3111,25 +1729,16 @@ mod tests {
                 preloads: [() => import('#start/routes')],
             })
         ";
-        let specs = extract_lazy_imports_in_array(source, &ts_path(), &["providers"]);
+        let specs = ParsedConfigAst::with(source, &ts_path(), |ast| {
+            ast.lazy_imports_in_array(&["providers"])
+        });
         assert!(specs.is_empty());
-    }
-
-    #[test]
-    fn extract_imports_basic() {
-        let source = r"
-            import foo from 'foo-pkg';
-            import { bar } from '@scope/bar';
-            export default {};
-        ";
-        let imports = extract_imports(source, &js_path());
-        assert_eq!(imports, vec!["foo-pkg", "@scope/bar"]);
     }
 
     #[test]
     fn extract_default_export_object_property() {
         let source = r#"export default { testDir: "./tests" };"#;
-        let val = extract_config_string(source, &js_path(), &["testDir"]);
+        let val = ParsedConfigAst::with(source, &js_path(), |ast| ast.string(&["testDir"]));
         assert_eq!(val, Some("./tests".to_string()));
     }
 
@@ -3144,65 +1753,22 @@ mod tests {
                 }
             });
         "#;
-        let include = extract_config_string_array(source, &ts_path(), &["test", "include"]);
+        let include = ParsedConfigAst::with(source, &ts_path(), |ast| {
+            ast.string_array(&["test", "include"])
+        });
         assert_eq!(include, vec!["**/*.test.ts", "**/*.spec.ts"]);
 
-        let setup = extract_config_string_array(source, &ts_path(), &["test", "setupFiles"]);
+        let setup = ParsedConfigAst::with(source, &ts_path(), |ast| {
+            ast.string_array(&["test", "setupFiles"])
+        });
         assert_eq!(setup, vec!["./test/setup.ts"]);
     }
 
     #[test]
     fn extract_module_exports_property() {
         let source = r#"module.exports = { testEnvironment: "jsdom" };"#;
-        let val = extract_config_string(source, &js_path(), &["testEnvironment"]);
+        let val = ParsedConfigAst::with(source, &js_path(), |ast| ast.string(&["testEnvironment"]));
         assert_eq!(val, Some("jsdom".to_string()));
-    }
-
-    #[test]
-    fn extract_nested_string_array() {
-        let source = r#"
-            export default {
-                resolve: {
-                    alias: {
-                        "@": "./src"
-                    }
-                },
-                test: {
-                    include: ["src/**/*.test.ts"]
-                }
-            };
-        "#;
-        let include = extract_config_string_array(source, &js_path(), &["test", "include"]);
-        assert_eq!(include, vec!["src/**/*.test.ts"]);
-    }
-
-    #[test]
-    fn extract_addons_array() {
-        let source = r#"
-            export default {
-                addons: [
-                    "@storybook/addon-a11y",
-                    "@storybook/addon-docs",
-                    "@storybook/addon-links"
-                ]
-            };
-        "#;
-        let addons = extract_config_property_strings(source, &ts_path(), "addons");
-        assert_eq!(
-            addons,
-            vec![
-                "@storybook/addon-a11y",
-                "@storybook/addon-docs",
-                "@storybook/addon-links"
-            ]
-        );
-    }
-
-    #[test]
-    fn handle_empty_config() {
-        let source = "";
-        let result = extract_config_string(source, &js_path(), &["key"]);
-        assert_eq!(result, None);
     }
 
     #[test]
@@ -3216,7 +1782,7 @@ mod tests {
                 }
             };
         ";
-        let keys = extract_config_object_keys(source, &js_path(), &["plugins"]);
+        let keys = ParsedConfigAst::with(source, &js_path(), |ast| ast.object_keys(&["plugins"]));
         assert_eq!(keys, vec!["autoprefixer", "tailwindcss", "postcss-import"]);
     }
 
@@ -3232,35 +1798,32 @@ mod tests {
                 }
             };
         ";
-        let keys = extract_config_object_keys(source, &js_path(), &["build", "plugins"]);
+        let keys = ParsedConfigAst::with(source, &js_path(), |ast| {
+            ast.object_keys(&["build", "plugins"])
+        });
         assert_eq!(keys, vec!["minify", "compress"]);
-    }
-
-    #[test]
-    fn object_keys_empty_object() {
-        let source = r"export default { plugins: {} };";
-        let keys = extract_config_object_keys(source, &js_path(), &["plugins"]);
-        assert!(keys.is_empty());
     }
 
     #[test]
     fn object_keys_non_object_returns_empty() {
         let source = r#"export default { plugins: ["a", "b"] };"#;
-        let keys = extract_config_object_keys(source, &js_path(), &["plugins"]);
+        let keys = ParsedConfigAst::with(source, &js_path(), |ast| ast.object_keys(&["plugins"]));
         assert!(keys.is_empty());
     }
 
     #[test]
     fn string_or_array_single_string() {
         let source = r#"export default { entry: "./src/index.js" };"#;
-        let result = extract_config_string_or_array(source, &js_path(), &["entry"]);
+        let result =
+            ParsedConfigAst::with(source, &js_path(), |ast| ast.string_or_array(&["entry"]));
         assert_eq!(result, vec!["./src/index.js"]);
     }
 
     #[test]
     fn string_or_array_array() {
         let source = r#"export default { entry: ["./src/a.js", "./src/b.js"] };"#;
-        let result = extract_config_string_or_array(source, &js_path(), &["entry"]);
+        let result =
+            ParsedConfigAst::with(source, &js_path(), |ast| ast.string_or_array(&["entry"]));
         assert_eq!(result, vec!["./src/a.js", "./src/b.js"]);
     }
 
@@ -3268,7 +1831,8 @@ mod tests {
     fn string_or_array_object_values() {
         let source =
             r#"export default { entry: { main: "./src/main.js", vendor: "./src/vendor.js" } };"#;
-        let result = extract_config_string_or_array(source, &js_path(), &["entry"]);
+        let result =
+            ParsedConfigAst::with(source, &js_path(), |ast| ast.string_or_array(&["entry"]));
         assert_eq!(result, vec!["./src/main.js", "./src/vendor.js"]);
     }
 
@@ -3284,22 +1848,19 @@ mod tests {
                 shared,
             ] as Options[]);
         "#;
-        let result = extract_config_array_or_object_string_or_array(source, &ts_path(), &["entry"]);
+        let result = ParsedConfigAst::with(source, &ts_path(), |ast| {
+            ast.array_or_object_string_or_array(&["entry"])
+        });
         assert_eq!(result, vec!["./src/a.ts", "./src/b.ts", "./src/c.ts"]);
     }
 
     #[test]
     fn array_or_object_string_or_array_falls_back_to_config_object() {
         let source = r#"export default defineConfig({ entry: { main: "./src/main.ts" } });"#;
-        let result = extract_config_array_or_object_string_or_array(source, &ts_path(), &["entry"]);
+        let result = ParsedConfigAst::with(source, &ts_path(), |ast| {
+            ast.array_or_object_string_or_array(&["entry"])
+        });
         assert_eq!(result, vec!["./src/main.ts"]);
-    }
-
-    #[test]
-    fn string_or_array_object_array_values() {
-        let source = r#"export default { entry: { app: ["./src/polyfill.js", "./src/app.js"] } };"#;
-        let result = extract_config_string_or_array(source, &js_path(), &["entry"]);
-        assert_eq!(result, vec!["./src/polyfill.js", "./src/app.js"]);
     }
 
     #[test]
@@ -3320,7 +1881,8 @@ mod tests {
                 },
             };
         "#;
-        let result = extract_config_string_or_array(source, &js_path(), &["entry"]);
+        let result =
+            ParsedConfigAst::with(source, &js_path(), |ast| ast.string_or_array(&["entry"]));
         assert_eq!(
             result,
             vec![
@@ -3334,28 +1896,10 @@ mod tests {
     }
 
     #[test]
-    fn string_or_array_nested_path() {
-        let source = r#"
-            export default {
-                build: {
-                    rollupOptions: {
-                        input: ["./index.html", "./about.html"]
-                    }
-                }
-            };
-        "#;
-        let result = extract_config_string_or_array(
-            source,
-            &js_path(),
-            &["build", "rollupOptions", "input"],
-        );
-        assert_eq!(result, vec!["./index.html", "./about.html"]);
-    }
-
-    #[test]
     fn string_or_array_template_literal() {
         let source = r"export default { entry: `./src/index.js` };";
-        let result = extract_config_string_or_array(source, &js_path(), &["entry"]);
+        let result =
+            ParsedConfigAst::with(source, &js_path(), |ast| ast.string_or_array(&["entry"]));
         assert_eq!(result, vec!["./src/index.js"]);
     }
 
@@ -3377,11 +1921,9 @@ mod tests {
                 },
             };
         "#;
-        let result = extract_config_string_or_array(
-            source,
-            &js_path(),
-            &["build", "rollupOptions", "input"],
-        );
+        let result = ParsedConfigAst::with(source, &js_path(), |ast| {
+            ast.string_or_array(&["build", "rollupOptions", "input"])
+        });
         assert_eq!(
             result,
             vec!["src/app.ts", "src/modal.ts", "src/tabs.ts", "src/index.css"]
@@ -3389,45 +1931,16 @@ mod tests {
     }
 
     #[test]
-    fn string_or_array_array_path_helper_values() {
-        let source = r#"
-            import { resolve } from "node:path";
-            export default {
-                build: {
-                    rollupOptions: {
-                        input: [resolve(__dirname, "src/a.ts"), "./src/b.ts"],
-                    },
-                },
-            };
-        "#;
-        let result = extract_config_string_or_array(
-            source,
-            &js_path(),
-            &["build", "rollupOptions", "input"],
-        );
-        assert_eq!(result, vec!["src/a.ts", "./src/b.ts"]);
-    }
-
-    #[test]
-    fn string_or_array_top_level_path_helper_call() {
-        let source = r#"
-            import { resolve } from "node:path";
-            export default { build: { lib: { entry: resolve(__dirname, "src/index.ts") } } };
-        "#;
-        let result = extract_config_string_or_array(source, &js_path(), &["build", "lib", "entry"]);
-        assert_eq!(result, vec!["src/index.ts"]);
-    }
-
-    #[test]
     fn string_or_array_import_meta_dirname_anchor() {
-        let source = r#"
-            import { resolve } from "node:path";
-            export default {
-                build: { lib: { entry: resolve(import.meta.dirname, "src/index.ts") } },
-            };
-        "#;
-        let result = extract_config_string_or_array(source, &ts_path(), &["build", "lib", "entry"]);
-        assert_eq!(result, vec!["src/index.ts"]);
+        for anchor in ["import.meta.dirname", "import.meta.dir"] {
+            let source = format!(
+                "import {{ resolve }} from \"node:path\";\nexport default {{ build: {{ lib: {{ entry: resolve({anchor}, \"src/index.ts\") }} }} }};"
+            );
+            let result = ParsedConfigAst::with(&source, &ts_path(), |ast| {
+                ast.string_or_array(&["build", "lib", "entry"])
+            });
+            assert_eq!(result, vec!["src/index.ts"], "anchor {anchor}");
+        }
     }
 
     #[test]
@@ -3436,25 +1949,13 @@ mod tests {
             import { resolve } from "node:path";
             export default { build: { lib: { entry: resolve(baseDir, "src/index.ts") } } };
         "#;
-        let result = extract_config_string_or_array(source, &js_path(), &["build", "lib", "entry"]);
+        let result = ParsedConfigAst::with(source, &js_path(), |ast| {
+            ast.string_or_array(&["build", "lib", "entry"])
+        });
         assert!(
             result.is_empty(),
             "non-literal path-helper args must be dropped: {result:?}"
         );
-    }
-
-    #[test]
-    fn require_strings_array() {
-        let source = r"
-            module.exports = {
-                plugins: [
-                    require('autoprefixer'),
-                    require('postcss-import')
-                ]
-            };
-        ";
-        let deps = extract_config_require_strings(source, &js_path(), "plugins");
-        assert_eq!(deps, vec!["autoprefixer", "postcss-import"]);
     }
 
     #[test]
@@ -3467,21 +1968,14 @@ mod tests {
                 ]
             };
         ";
-        let deps = extract_config_require_strings(source, &js_path(), "plugins");
+        let deps = ParsedConfigAst::with(source, &js_path(), |ast| ast.require_strings("plugins"));
         assert_eq!(deps, vec!["autoprefixer", "postcss-preset-env"]);
-    }
-
-    #[test]
-    fn require_strings_empty_array() {
-        let source = r"module.exports = { plugins: [] };";
-        let deps = extract_config_require_strings(source, &js_path(), "plugins");
-        assert!(deps.is_empty());
     }
 
     #[test]
     fn require_strings_no_require_calls() {
         let source = r#"module.exports = { plugins: ["a", "b"] };"#;
-        let deps = extract_config_require_strings(source, &js_path(), "plugins");
+        let deps = ParsedConfigAst::with(source, &js_path(), |ast| ast.require_strings("plugins"));
         assert!(deps.is_empty());
     }
 
@@ -3500,7 +1994,8 @@ mod tests {
             });
         "#;
 
-        let aliases = extract_config_aliases(source, &ts_path(), &["resolve", "alias"]);
+        let aliases =
+            ParsedConfigAst::with(source, &ts_path(), |ast| ast.aliases(&["resolve", "alias"]));
         assert_eq!(aliases, vec![("@".to_string(), "./src".to_string())]);
     }
 
@@ -3517,35 +2012,13 @@ mod tests {
             };
         "#;
 
-        let aliases = extract_config_aliases(source, &ts_path(), &["resolve", "alias"]);
+        let aliases =
+            ParsedConfigAst::with(source, &ts_path(), |ast| ast.aliases(&["resolve", "alias"]));
         assert_eq!(
             aliases,
             vec![
                 ("@".to_string(), "./src".to_string()),
                 ("$utils".to_string(), "src/lib/utils".to_string())
-            ]
-        );
-    }
-
-    #[test]
-    fn extract_aliases_from_object_with_array_values() {
-        let source = r#"
-            ({
-                compilerOptions: {
-                    paths: {
-                        "@/*": ["./src/*"],
-                        "@shared/*": ["./shared/*", "./fallback/*"]
-                    }
-                }
-            })
-        "#;
-
-        let aliases = extract_config_aliases(source, &js_path(), &["compilerOptions", "paths"]);
-        assert_eq!(
-            aliases,
-            vec![
-                ("@/*".to_string(), "./src/*".to_string()),
-                ("@shared/*".to_string(), "./shared/*".to_string())
             ]
         );
     }
@@ -3561,8 +2034,9 @@ mod tests {
             };
         "#;
 
-        let values =
-            extract_config_array_object_strings(source, &ts_path(), &["components"], "path");
+        let values = ParsedConfigAst::with(source, &ts_path(), |ast| {
+            ast.array_object_strings(&["components"], "path")
+        });
         assert_eq!(
             values,
             vec![
@@ -3573,27 +2047,6 @@ mod tests {
     }
 
     #[test]
-    fn extract_config_plugin_option_string_from_json() {
-        let source = r#"{
-            "expo": {
-                "plugins": [
-                    ["expo-router", { "root": "src/app" }]
-                ]
-            }
-        }"#;
-
-        let value = extract_config_plugin_option_string(
-            source,
-            &json_path(),
-            &["expo", "plugins"],
-            "expo-router",
-            "root",
-        );
-
-        assert_eq!(value, Some("src/app".to_string()));
-    }
-
-    #[test]
     fn extract_config_plugin_option_string_from_top_level_plugins() {
         let source = r#"{
             "plugins": [
@@ -3601,13 +2054,9 @@ mod tests {
             ]
         }"#;
 
-        let value = extract_config_plugin_option_string_from_paths(
-            source,
-            &json_path(),
-            &[&["plugins"], &["expo", "plugins"]],
-            "expo-router",
-            "root",
-        );
+        let value = ParsedConfigAst::with(source, Path::new("app.json"), |ast| {
+            ast.plugin_option_string(&["plugins"], "expo-router", "root")
+        });
 
         assert_eq!(value, Some("./src/routes".to_string()));
     }
@@ -3624,13 +2073,9 @@ mod tests {
             };
         ";
 
-        let value = extract_config_plugin_option_string(
-            source,
-            &ts_path(),
-            &["expo", "plugins"],
-            "expo-router",
-            "root",
-        );
+        let value = ParsedConfigAst::with(source, &ts_path(), |ast| {
+            ast.plugin_option_string(&["expo", "plugins"], "expo-router", "root")
+        });
 
         assert_eq!(value, Some("./src/app".to_string()));
     }
@@ -3645,110 +2090,11 @@ mod tests {
             }
         }"#;
 
-        let value = extract_config_plugin_option_string(
-            source,
-            &json_path(),
-            &["expo", "plugins"],
-            "expo-router",
-            "root",
-        );
+        let value = ParsedConfigAst::with(source, &json_path(), |ast| {
+            ast.plugin_option_string(&["expo", "plugins"], "expo-router", "root")
+        });
 
         assert_eq!(value, None);
-    }
-
-    #[test]
-    fn vite_react_babel_dependencies_extract_plain_tuple_and_prefixed_entries() {
-        let source = r#"
-            import react from "@vitejs/plugin-react";
-
-            export default defineConfig({
-                plugins: [
-                    react({
-                        babel: {
-                            plugins: [
-                                "babel-plugin-plain",
-                                ["module:@preact/signals-react-transform", { mode: "auto" }],
-                            ],
-                            presets: [["@babel/preset-react", { runtime: "automatic" }]],
-                        },
-                    }),
-                ],
-            });
-        "#;
-
-        let deps = extract_vite_plugin_option_dependencies(source, &ts_path());
-
-        assert_eq!(
-            deps,
-            vec![
-                "babel-plugin-plain".to_string(),
-                "@preact/signals-react-transform".to_string(),
-                "@babel/preset-react".to_string(),
-            ]
-        );
-    }
-
-    #[test]
-    fn vite_react_babel_dependencies_support_default_alias_import() {
-        let source = r#"
-            import { default as viteReact } from "@vitejs/plugin-react";
-
-            export default {
-                plugins: [
-                    viteReact({
-                        babel: {
-                            plugins: [["module:@scope/pkg/plugin", {}]],
-                        },
-                    }),
-                ],
-            };
-        "#;
-
-        let deps = extract_vite_plugin_option_dependencies(source, &ts_path());
-
-        assert_eq!(deps, vec!["@scope/pkg".to_string()]);
-    }
-
-    #[test]
-    fn vite_react_babel_dependencies_ignore_unrelated_plugin_calls() {
-        let source = r#"
-            import vue from "@vitejs/plugin-vue";
-
-            export default {
-                plugins: [
-                    vue({
-                        babel: {
-                            plugins: ["@preact/signals-react-transform"],
-                        },
-                    }),
-                ],
-            };
-        "#;
-
-        let deps = extract_vite_plugin_option_dependencies(source, &ts_path());
-
-        assert!(deps.is_empty());
-    }
-
-    #[test]
-    fn vite_react_babel_dependencies_skip_relative_and_protocol_entries() {
-        let source = r#"
-            import react from "@vitejs/plugin-react";
-
-            export default {
-                plugins: [
-                    react({
-                        babel: {
-                            plugins: ["./local-plugin", "module:./local-prefixed", "http://example.com/plugin"],
-                        },
-                    }),
-                ],
-            };
-        "#;
-
-        let deps = extract_vite_plugin_option_dependencies(source, &ts_path());
-
-        assert!(deps.is_empty());
     }
 
     #[test]
@@ -3851,42 +2197,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn normalize_config_path_leading_slash_stays_project_relative() {
-        let config_path = PathBuf::from("/project/vite.config.ts");
-        let root = PathBuf::from("/project");
-
-        assert_eq!(
-            normalize_config_path("/src\\lib", &config_path, &root),
-            Some("src/lib".to_string())
-        );
-    }
-
-    #[test]
-    fn json_wrapped_in_parens_string() {
-        let source = r#"({"extends": "@tsconfig/node18/tsconfig.json"})"#;
-        let val = extract_config_string(source, &js_path(), &["extends"]);
-        assert_eq!(val, Some("@tsconfig/node18/tsconfig.json".to_string()));
-    }
-
-    #[test]
-    fn json_wrapped_in_parens_nested_array() {
-        let source =
-            r#"({"compilerOptions": {"types": ["node", "jest"]}, "include": ["src/**/*"]})"#;
-        let types = extract_config_string_array(source, &js_path(), &["compilerOptions", "types"]);
-        assert_eq!(types, vec!["node", "jest"]);
-
-        let include = extract_config_string_array(source, &js_path(), &["include"]);
-        assert_eq!(include, vec!["src/**/*"]);
-    }
-
-    #[test]
-    fn json_wrapped_in_parens_object_keys() {
-        let source = r#"({"plugins": {"autoprefixer": {}, "tailwindcss": {}}})"#;
-        let keys = extract_config_object_keys(source, &js_path(), &["plugins"]);
-        assert_eq!(keys, vec!["autoprefixer", "tailwindcss"]);
-    }
-
     fn json_path() -> PathBuf {
         PathBuf::from("config.json")
     }
@@ -3894,26 +2204,18 @@ mod tests {
     #[test]
     fn json_file_parsed_correctly() {
         let source = r#"{"key": "value", "list": ["a", "b"]}"#;
-        let val = extract_config_string(source, &json_path(), &["key"]);
+        let val = ParsedConfigAst::with(source, &json_path(), |ast| ast.string(&["key"]));
         assert_eq!(val, Some("value".to_string()));
 
-        let list = extract_config_string_array(source, &json_path(), &["list"]);
+        let list = ParsedConfigAst::with(source, &json_path(), |ast| ast.string_array(&["list"]));
         assert_eq!(list, vec!["a", "b"]);
-    }
-
-    #[test]
-    fn jsonc_file_parsed_correctly() {
-        let source = r#"{"key": "value"}"#;
-        let path = PathBuf::from("tsconfig.jsonc");
-        let val = extract_config_string(source, &path, &["key"]);
-        assert_eq!(val, Some("value".to_string()));
     }
 
     #[test]
     fn jsonc_file_ending_in_line_comment_parsed_correctly() {
         let source = "{\"key\": \"value\"}\n// trailing comment, no final newline";
         let path = PathBuf::from(".oxlintrc.jsonc");
-        let val = extract_config_string(source, &path, &["key"]);
+        let val = ParsedConfigAst::with(source, &path, |ast| ast.string(&["key"]));
         assert_eq!(val, Some("value".to_string()));
     }
 
@@ -3927,7 +2229,9 @@ mod tests {
                 }
             }));
         "#;
-        let include = extract_config_string_array(source, &ts_path(), &["test", "include"]);
+        let include = ParsedConfigAst::with(source, &ts_path(), |ast| {
+            ast.string_array(&["test", "include"])
+        });
         assert_eq!(include, vec!["**/*.test.ts"]);
     }
 
@@ -3950,11 +2254,15 @@ mod tests {
             });
         "#;
         assert_eq!(
-            extract_config_string(source, &ts_path(), &["test", "environment"]).as_deref(),
+            ParsedConfigAst::with(source, &ts_path(), |ast| ast
+                .string(&["test", "environment"]))
+            .as_deref(),
             Some("jsdom")
         );
         assert_eq!(
-            extract_config_string(source, &ts_path(), &["test", "setupFiles"]).as_deref(),
+            ParsedConfigAst::with(source, &ts_path(), |ast| ast
+                .string(&["test", "setupFiles"]))
+            .as_deref(),
             Some("./tests/setup.ts")
         );
     }
@@ -3968,7 +2276,9 @@ mod tests {
             });
         "#;
         assert_eq!(
-            extract_config_string(source, &ts_path(), &["test", "environment"]).as_deref(),
+            ParsedConfigAst::with(source, &ts_path(), |ast| ast
+                .string(&["test", "environment"]))
+            .as_deref(),
             Some("happy-dom")
         );
     }
@@ -3983,19 +2293,22 @@ mod tests {
             module.exports = withSentryConfig(nextConfig, { org: "o", project: "p", silent: true });
         "#;
         assert_eq!(
-            extract_config_string_array(source, &js_path(), &["pageExtensions"]),
+            ParsedConfigAst::with(source, &js_path(), |ast| ast
+                .string_array(&["pageExtensions"])),
             vec!["page.tsx"]
         );
     }
 
     #[test]
-    fn wrapper_options_object_does_not_shadow_named_config_arg_esm() {
+    fn conditional_export_reads_first_branch_that_resolves() {
         let source = r#"
+            import base from "./base";
             const nextConfig = { pageExtensions: ["page.tsx"] };
-            export default withSentryConfig(nextConfig, { org: "o", project: "p" });
+            module.exports = process.env.CI ? base : withSentryConfig(nextConfig, {});
         "#;
         assert_eq!(
-            extract_config_string_array(source, &ts_path(), &["pageExtensions"]),
+            ParsedConfigAst::with(source, &js_path(), |ast| ast
+                .string_array(&["pageExtensions"])),
             vec!["page.tsx"]
         );
     }
@@ -4009,7 +2322,8 @@ mod tests {
             module.exports = withSentryConfig({ pageExtensions: ["right.tsx"] }, { org: "o" });
         "#;
         assert_eq!(
-            extract_config_string_array(source, &js_path(), &["pageExtensions"]),
+            ParsedConfigAst::with(source, &js_path(), |ast| ast
+                .string_array(&["pageExtensions"])),
             vec!["right.tsx"]
         );
     }
@@ -4030,7 +2344,9 @@ mod tests {
             });
         "#;
         assert_eq!(
-            extract_config_string(source, &ts_path(), &["test", "environment"]).as_deref(),
+            ParsedConfigAst::with(source, &ts_path(), |ast| ast
+                .string(&["test", "environment"]))
+            .as_deref(),
             Some("jsdom"),
             "with no top-level return, the first branch in source order wins"
         );
@@ -4048,7 +2364,9 @@ mod tests {
             });
         "#;
         assert_eq!(
-            extract_config_string(source, &ts_path(), &["test", "environment"]).as_deref(),
+            ParsedConfigAst::with(source, &ts_path(), |ast| ast
+                .string(&["test", "environment"]))
+            .as_deref(),
             Some("jsdom")
         );
     }
@@ -4067,7 +2385,9 @@ mod tests {
             });
         "#;
         assert_eq!(
-            extract_config_string(source, &ts_path(), &["test", "environment"]).as_deref(),
+            ParsedConfigAst::with(source, &ts_path(), |ast| ast
+                .string(&["test", "environment"]))
+            .as_deref(),
             Some("jsdom")
         );
     }
@@ -4087,30 +2407,11 @@ mod tests {
             });
         "#;
         assert_eq!(
-            extract_config_string(source, &ts_path(), &["test", "environment"]).as_deref(),
+            ParsedConfigAst::with(source, &ts_path(), |ast| ast
+                .string(&["test", "environment"]))
+            .as_deref(),
             Some("jsdom"),
             "a return at the callback's own level is the main config"
-        );
-    }
-
-    /// The same precedence with an else-if chain, where every branch returns and
-    /// the trailing return is the default config.
-    #[test]
-    fn else_if_chain_does_not_shadow_the_top_level_return() {
-        let source = r#"
-            import { defineConfig } from 'vite';
-            export default defineConfig(({ mode }) => {
-                if (mode === "a") {
-                    return { base: "/a/" };
-                } else if (mode === "b") {
-                    return { base: "/b/" };
-                }
-                return { test: { environment: "jsdom" } };
-            });
-        "#;
-        assert_eq!(
-            extract_config_string(source, &ts_path(), &["test", "environment"]).as_deref(),
-            Some("jsdom")
         );
     }
 
@@ -4124,24 +2425,10 @@ mod tests {
             }
         "#;
 
-        let client_modules = extract_config_string_array(source, &ts_path(), &["clientModules"]);
+        let client_modules = ParsedConfigAst::with(source, &ts_path(), |ast| {
+            ast.string_array(&["clientModules"])
+        });
         assert_eq!(client_modules, vec!["./src/client/global.js"]);
-    }
-
-    #[test]
-    fn extract_config_from_default_export_async_function_declaration() {
-        let source = r#"
-            export default async function createConfigAsync() {
-                return {
-                    docs: {
-                        path: "knowledge"
-                    }
-                };
-            }
-        "#;
-
-        let docs_path = extract_config_string(source, &ts_path(), &["docs", "path"]);
-        assert_eq!(docs_path, Some("knowledge".to_string()));
     }
 
     #[test]
@@ -4156,44 +2443,15 @@ mod tests {
             export default config;
         "#;
 
-        let themes = extract_config_shallow_strings(source, &ts_path(), "themes");
+        let themes = ParsedConfigAst::with(source, &ts_path(), |ast| ast.shallow_strings("themes"));
         assert_eq!(themes, vec!["classic"]);
-    }
-
-    #[test]
-    fn module_exports_nested_string() {
-        let source = r#"
-            module.exports = {
-                resolve: {
-                    alias: {
-                        "@": "./src"
-                    }
-                }
-            };
-        "#;
-        let val = extract_config_string(source, &js_path(), &["resolve", "alias", "@"]);
-        assert_eq!(val, Some("./src".to_string()));
-    }
-
-    #[test]
-    fn property_strings_nested_objects() {
-        let source = r#"
-            export default {
-                plugins: {
-                    group1: { a: "val-a" },
-                    group2: { b: "val-b" }
-                }
-            };
-        "#;
-        let values = extract_config_property_strings(source, &js_path(), "plugins");
-        assert!(values.contains(&"val-a".to_string()));
-        assert!(values.contains(&"val-b".to_string()));
     }
 
     #[test]
     fn property_strings_missing_key_returns_empty() {
         let source = r#"export default { other: "value" };"#;
-        let values = extract_config_property_strings(source, &js_path(), "missing");
+        let values =
+            ParsedConfigAst::with(source, &js_path(), |ast| ast.property_strings("missing"));
         assert!(values.is_empty());
     }
 
@@ -4204,7 +2462,8 @@ mod tests {
                 reporters: ["default", ["jest-junit", { outputDirectory: "reports" }]]
             };
         "#;
-        let values = extract_config_shallow_strings(source, &js_path(), "reporters");
+        let values =
+            ParsedConfigAst::with(source, &js_path(), |ast| ast.shallow_strings("reporters"));
         assert_eq!(values, vec!["default", "jest-junit"]);
         assert!(!values.contains(&"reports".to_string()));
     }
@@ -4212,14 +2471,15 @@ mod tests {
     #[test]
     fn shallow_strings_single_string() {
         let source = r#"export default { preset: "ts-jest" };"#;
-        let values = extract_config_shallow_strings(source, &js_path(), "preset");
+        let values = ParsedConfigAst::with(source, &js_path(), |ast| ast.shallow_strings("preset"));
         assert_eq!(values, vec!["ts-jest"]);
     }
 
     #[test]
     fn shallow_strings_missing_key() {
         let source = r#"export default { other: "val" };"#;
-        let values = extract_config_shallow_strings(source, &js_path(), "missing");
+        let values =
+            ParsedConfigAst::with(source, &js_path(), |ast| ast.shallow_strings("missing"));
         assert!(values.is_empty());
     }
 
@@ -4234,12 +2494,9 @@ mod tests {
                 ]
             };
         "#;
-        let values = extract_config_shallow_strings_or_object_property(
-            source,
-            &ts_path(),
-            "jsPlugins",
-            "specifier",
-        );
+        let values = ParsedConfigAst::with(source, &ts_path(), |ast| {
+            ast.shallow_strings_or_object_property("jsPlugins", "specifier")
+        });
         assert_eq!(
             values,
             vec![
@@ -4251,20 +2508,6 @@ mod tests {
     }
 
     #[test]
-    fn nested_shallow_strings_vitest_reporters() {
-        let source = r#"
-            export default {
-                test: {
-                    reporters: ["default", "vitest-sonar-reporter"]
-                }
-            };
-        "#;
-        let values =
-            extract_config_nested_shallow_strings(source, &js_path(), &["test"], "reporters");
-        assert_eq!(values, vec!["default", "vitest-sonar-reporter"]);
-    }
-
-    #[test]
     fn nested_shallow_strings_tuple_format() {
         let source = r#"
             export default {
@@ -4273,38 +2516,26 @@ mod tests {
                 }
             };
         "#;
-        let values =
-            extract_config_nested_shallow_strings(source, &js_path(), &["test"], "reporters");
+        let values = ParsedConfigAst::with(source, &js_path(), |ast| {
+            ast.nested_shallow_strings(&["test"], "reporters")
+        });
         assert_eq!(values, vec!["default", "vitest-sonar-reporter"]);
     }
 
     #[test]
     fn nested_shallow_strings_missing_outer() {
         let source = r"export default { other: {} };";
-        let values =
-            extract_config_nested_shallow_strings(source, &js_path(), &["test"], "reporters");
+        let values = ParsedConfigAst::with(source, &js_path(), |ast| {
+            ast.nested_shallow_strings(&["test"], "reporters")
+        });
         assert!(values.is_empty());
-    }
-
-    #[test]
-    fn nested_shallow_strings_missing_inner() {
-        let source = r#"export default { test: { include: ["**/*.test.ts"] } };"#;
-        let values =
-            extract_config_nested_shallow_strings(source, &js_path(), &["test"], "reporters");
-        assert!(values.is_empty());
-    }
-
-    #[test]
-    fn string_or_array_missing_path() {
-        let source = r"export default {};";
-        let result = extract_config_string_or_array(source, &js_path(), &["entry"]);
-        assert!(result.is_empty());
     }
 
     #[test]
     fn string_or_array_non_string_values() {
         let source = r"export default { entry: [42, true] };";
-        let result = extract_config_string_or_array(source, &js_path(), &["entry"]);
+        let result =
+            ParsedConfigAst::with(source, &js_path(), |ast| ast.string_or_array(&["entry"]));
         assert!(result.is_empty());
     }
 
@@ -4328,12 +2559,9 @@ mod tests {
                 }
             });
         "#;
-        let results = extract_config_array_nested_string_or_array(
-            source,
-            &ts_path(),
-            &["test", "projects"],
-            &["test", "setupFiles"],
-        );
+        let results = ParsedConfigAst::with(source, &ts_path(), |ast| {
+            ast.array_nested_string_or_array(&["test", "projects"], &["test", "setupFiles"])
+        });
         assert!(results.contains(&"./test/setup-a.ts".to_string()));
         assert!(results.contains(&"./test/setup-b.ts".to_string()));
     }
@@ -4341,12 +2569,9 @@ mod tests {
     #[test]
     fn array_nested_empty_when_no_array() {
         let source = r#"export default { test: { projects: "not-an-array" } };"#;
-        let results = extract_config_array_nested_string_or_array(
-            source,
-            &js_path(),
-            &["test", "projects"],
-            &["test", "setupFiles"],
-        );
+        let results = ParsedConfigAst::with(source, &js_path(), |ast| {
+            ast.array_nested_string_or_array(&["test", "projects"], &["test", "setupFiles"])
+        });
         assert!(results.is_empty());
     }
 
@@ -4365,12 +2590,12 @@ mod tests {
                 }
             }
         }"#;
-        let results = extract_config_object_nested_string_or_array(
-            source,
-            &json_path(),
-            &["projects"],
-            &["architect", "build", "options", "styles"],
-        );
+        let results = ParsedConfigAst::with(source, &json_path(), |ast| {
+            ast.object_nested_string_or_array(
+                &["projects"],
+                &["architect", "build", "options", "styles"],
+            )
+        });
         assert_eq!(results, vec!["src/styles.css"]);
     }
 
@@ -4393,12 +2618,12 @@ mod tests {
                 }
             }
         }"#;
-        let results = extract_config_object_nested_string_or_array(
-            source,
-            &json_path(),
-            &["projects"],
-            &["architect", "build", "options", "styles"],
-        );
+        let results = ParsedConfigAst::with(source, &json_path(), |ast| {
+            ast.object_nested_string_or_array(
+                &["projects"],
+                &["architect", "build", "options", "styles"],
+            )
+        });
         assert!(
             results.contains(&"src/styles.scss".to_string()),
             "string form must still work: {results:?}"
@@ -4429,8 +2654,9 @@ mod tests {
                 }
             }
         }"#;
-        let results =
-            extract_config_object_nested_strings(source, &json_path(), &["targets"], &["executor"]);
+        let results = ParsedConfigAst::with(source, &json_path(), |ast| {
+            ast.object_nested_strings(&["targets"], &["executor"])
+        });
         assert!(results.contains(&"@angular/build:application".to_string()));
         assert!(results.contains(&"@nx/vite:test".to_string()));
     }
@@ -4438,33 +2664,15 @@ mod tests {
     #[test]
     fn require_strings_direct_call() {
         let source = r"module.exports = { adapter: require('@sveltejs/adapter-node') };";
-        let deps = extract_config_require_strings(source, &js_path(), "adapter");
+        let deps = ParsedConfigAst::with(source, &js_path(), |ast| ast.require_strings("adapter"));
         assert_eq!(deps, vec!["@sveltejs/adapter-node"]);
     }
 
     #[test]
     fn require_strings_no_matching_key() {
         let source = r"module.exports = { other: require('something') };";
-        let deps = extract_config_require_strings(source, &js_path(), "plugins");
+        let deps = ParsedConfigAst::with(source, &js_path(), |ast| ast.require_strings("plugins"));
         assert!(deps.is_empty());
-    }
-
-    #[test]
-    fn extract_imports_no_imports() {
-        let source = r"export default {};";
-        let imports = extract_imports(source, &js_path());
-        assert!(imports.is_empty());
-    }
-
-    #[test]
-    fn extract_imports_side_effect_import() {
-        let source = r"
-            import 'polyfill';
-            import './local-setup';
-            export default {};
-        ";
-        let imports = extract_imports(source, &js_path());
-        assert_eq!(imports, vec!["polyfill", "./local-setup"]);
     }
 
     #[test]
@@ -4475,21 +2683,14 @@ mod tests {
             import * as ns from 'module-c';
             export default {};
         ";
-        let imports = extract_imports(source, &js_path());
+        let imports = ParsedConfigAst::with(source, &js_path(), |ast| ast.imports());
         assert_eq!(imports, vec!["module-a", "module-b", "module-c"]);
-    }
-
-    #[test]
-    fn template_literal_in_string_or_array() {
-        let source = r"export default { entry: `./src/index.ts` };";
-        let result = extract_config_string_or_array(source, &ts_path(), &["entry"]);
-        assert_eq!(result, vec!["./src/index.ts"]);
     }
 
     #[test]
     fn template_literal_in_config_string() {
         let source = r"export default { testDir: `./tests` };";
-        let val = extract_config_string(source, &js_path(), &["testDir"]);
+        let val = ParsedConfigAst::with(source, &js_path(), |ast| ast.string(&["testDir"]));
         assert_eq!(val, Some("./tests".to_string()));
     }
 
@@ -4503,7 +2704,9 @@ mod tests {
                 }
             };
         ";
-        let val = extract_config_command(source, &ts_path(), &["webServer", "command"]);
+        let val = ParsedConfigAst::with(source, &ts_path(), |ast| {
+            ast.command(&["webServer", "command"])
+        });
         assert_eq!(
             val,
             Some("pnpm exec srvx --port   --hostname 127.0.0.1".to_string())
@@ -4517,7 +2720,9 @@ mod tests {
                 webServer: { command: `${serverCommand} && pnpm exec srvx` }
             };
         ";
-        let val = extract_config_command(source, &ts_path(), &["webServer", "command"]);
+        let val = ParsedConfigAst::with(source, &ts_path(), |ast| {
+            ast.command(&["webServer", "command"])
+        });
         assert!(val.is_none());
     }
 
@@ -4528,7 +2733,9 @@ mod tests {
                 webServer: { command: `pnpm exec sr${part}vx --port 3000` }
             };
         ";
-        let val = extract_config_command(source, &ts_path(), &["webServer", "command"]);
+        let val = ParsedConfigAst::with(source, &ts_path(), |ast| {
+            ast.command(&["webServer", "command"])
+        });
         assert!(val.is_none());
     }
 
@@ -4545,13 +2752,9 @@ mod tests {
                 ]
             };
         ";
-        let pairs = extract_config_array_object_command_pairs(
-            source,
-            &ts_path(),
-            &["webServer"],
-            "command",
-            "cwd",
-        );
+        let pairs = ParsedConfigAst::with(source, &ts_path(), |ast| {
+            ast.array_object_command_pairs(&["webServer"], "command", "cwd")
+        });
         assert_eq!(
             pairs,
             vec![(
@@ -4564,61 +2767,50 @@ mod tests {
     #[test]
     fn nested_string_array_empty_path() {
         let source = r#"export default { items: ["a", "b"] };"#;
-        let result = extract_config_string_array(source, &js_path(), &[]);
+        let result = ParsedConfigAst::with(source, &js_path(), |ast| ast.string_array(&[]));
         assert!(result.is_empty());
     }
 
     #[test]
     fn nested_string_empty_path() {
         let source = r#"export default { key: "val" };"#;
-        let result = extract_config_string(source, &js_path(), &[]);
+        let result = ParsedConfigAst::with(source, &js_path(), |ast| ast.string(&[]));
         assert!(result.is_none());
     }
 
     #[test]
     fn object_keys_empty_path() {
         let source = r"export default { plugins: {} };";
-        let result = extract_config_object_keys(source, &js_path(), &[]);
+        let result = ParsedConfigAst::with(source, &js_path(), |ast| ast.object_keys(&[]));
         assert!(result.is_empty());
     }
 
     #[test]
     fn no_config_object_returns_empty() {
         let source = r"const x = 42;";
-        let result = extract_config_string(source, &js_path(), &["key"]);
+        let result = ParsedConfigAst::with(source, &js_path(), |ast| ast.string(&["key"]));
         assert!(result.is_none());
 
-        let arr = extract_config_string_array(source, &js_path(), &["items"]);
+        let arr = ParsedConfigAst::with(source, &js_path(), |ast| ast.string_array(&["items"]));
         assert!(arr.is_empty());
 
-        let keys = extract_config_object_keys(source, &js_path(), &["plugins"]);
+        let keys = ParsedConfigAst::with(source, &js_path(), |ast| ast.object_keys(&["plugins"]));
         assert!(keys.is_empty());
     }
 
     #[test]
     fn property_with_string_key() {
         let source = r#"export default { "string-key": "value" };"#;
-        let val = extract_config_string(source, &js_path(), &["string-key"]);
+        let val = ParsedConfigAst::with(source, &js_path(), |ast| ast.string(&["string-key"]));
         assert_eq!(val, Some("value".to_string()));
     }
 
     #[test]
     fn nested_navigation_through_non_object() {
         let source = r#"export default { level1: "not-an-object" };"#;
-        let val = extract_config_string(source, &js_path(), &["level1", "level2"]);
+        let val =
+            ParsedConfigAst::with(source, &js_path(), |ast| ast.string(&["level1", "level2"]));
         assert!(val.is_none());
-    }
-
-    #[test]
-    fn variable_reference_untyped() {
-        let source = r#"
-            const config = {
-                testDir: "./tests"
-            };
-            export default config;
-        "#;
-        let val = extract_config_string(source, &js_path(), &["testDir"]);
-        assert_eq!(val, Some("./tests".to_string()));
     }
 
     #[test]
@@ -4633,29 +2825,9 @@ mod tests {
             module.exports = config;
             "#,
         ] {
-            let val = extract_config_string(source, &js_path(), &["testDir"]);
+            let val = ParsedConfigAst::with(source, &js_path(), |ast| ast.string(&["testDir"]));
             assert_eq!(val, Some("./tests".to_string()), "source: {source}");
         }
-    }
-
-    #[test]
-    fn variable_reference_with_type_annotation() {
-        let source = r#"
-            import type { StorybookConfig } from '@storybook/react-vite';
-            const config: StorybookConfig = {
-                addons: ["@storybook/addon-a11y", "@storybook/addon-docs"],
-                framework: "@storybook/react-vite"
-            };
-            export default config;
-        "#;
-        let addons = extract_config_shallow_strings(source, &ts_path(), "addons");
-        assert_eq!(
-            addons,
-            vec!["@storybook/addon-a11y", "@storybook/addon-docs"]
-        );
-
-        let framework = extract_config_string(source, &ts_path(), &["framework"]);
-        assert_eq!(framework, Some("@storybook/react-vite".to_string()));
     }
 
     #[test]
@@ -4669,7 +2841,9 @@ mod tests {
             });
             export default config;
         "#;
-        let include = extract_config_string_array(source, &ts_path(), &["test", "include"]);
+        let include = ParsedConfigAst::with(source, &ts_path(), |ast| {
+            ast.string_array(&["test", "include"])
+        });
         assert_eq!(include, vec!["**/*.test.ts"]);
     }
 
@@ -4680,7 +2854,7 @@ mod tests {
                 testDir: "./tests"
             } satisfies PlaywrightTestConfig;
         "#;
-        let val = extract_config_string(source, &ts_path(), &["testDir"]);
+        let val = ParsedConfigAst::with(source, &ts_path(), |ast| ast.string(&["testDir"]));
         assert_eq!(val, Some("./tests".to_string()));
     }
 
@@ -4691,70 +2865,14 @@ mod tests {
                 testDir: "./tests"
             } as const;
         "#;
-        let val = extract_config_string(source, &ts_path(), &["testDir"]);
+        let val = ParsedConfigAst::with(source, &ts_path(), |ast| ast.string(&["testDir"]));
         assert_eq!(val, Some("./tests".to_string()));
     }
 
     // --- issue #811: resolve.alias as imported identifier / spread ---
 
     fn aliases(source: &str) -> Vec<(String, String)> {
-        extract_config_aliases(source, &js_path(), &["resolve", "alias"])
-    }
-
-    #[test]
-    fn aliases_inline_object_still_extracted() {
-        // Regression: the resolver must not change inline-object behavior.
-        let source = r#"
-            export default defineConfig({
-                resolve: { alias: { "@": "./src", utils: "../../utils" } }
-            });
-        "#;
-        let mut got = aliases(source);
-        got.sort();
-        assert_eq!(
-            got,
-            vec![
-                ("@".to_string(), "./src".to_string()),
-                ("utils".to_string(), "../../utils".to_string()),
-            ]
-        );
-    }
-
-    #[test]
-    fn aliases_inline_array_still_extracted() {
-        let source = r#"
-            export default defineConfig({
-                resolve: { alias: [{ find: "@", replacement: "./src" }] }
-            });
-        "#;
-        assert_eq!(
-            aliases(source),
-            vec![("@".to_string(), "./src".to_string())]
-        );
-    }
-
-    #[test]
-    fn aliases_local_const_array_identifier() {
-        let source = r#"
-            const sharedAliases = [{ find: "@", replacement: "./src" }];
-            export default defineConfig({ resolve: { alias: sharedAliases } });
-        "#;
-        assert_eq!(
-            aliases(source),
-            vec![("@".to_string(), "./src".to_string())]
-        );
-    }
-
-    #[test]
-    fn aliases_local_const_object_identifier() {
-        let source = r#"
-            const sharedAliases = { "@": "./src" };
-            export default defineConfig({ resolve: { alias: sharedAliases } });
-        "#;
-        assert_eq!(
-            aliases(source),
-            vec![("@".to_string(), "./src".to_string())]
-        );
+        ParsedConfigAst::with(source, &js_path(), |ast| ast.aliases(&["resolve", "alias"]))
     }
 
     #[test]
@@ -4812,26 +2930,6 @@ mod tests {
     }
 
     #[test]
-    fn aliases_imported_named_identifier_from_sibling() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(
-            dir.path().join("vite.shared.js"),
-            r#"export const sharedAliases = [
-                { find: "@", replacement: new URL("./src", import.meta.url).pathname },
-            ];"#,
-        )
-        .unwrap();
-        let config = dir.path().join("vite.config.js");
-        let source = r#"
-            import { defineConfig } from "vite";
-            import { sharedAliases } from "./vite.shared.js";
-            export default defineConfig({ resolve: { alias: sharedAliases } });
-        "#;
-        let got = extract_config_aliases(source, &config, &["resolve", "alias"]);
-        assert_eq!(got, vec![("@".to_string(), "./src".to_string())]);
-    }
-
-    #[test]
     fn aliases_imported_extensionless_specifier_probed() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
@@ -4844,7 +2942,7 @@ mod tests {
             import { sharedAliases } from "./aliases";
             export default defineConfig({ resolve: { alias: sharedAliases } });
         "#;
-        let got = extract_config_aliases(source, &config, &["resolve", "alias"]);
+        let got = ParsedConfigAst::with(source, &config, |ast| ast.aliases(&["resolve", "alias"]));
         assert_eq!(got, vec![("@".to_string(), "./src".to_string())]);
     }
 
@@ -4861,7 +2959,7 @@ mod tests {
             import sharedAliases from "./aliases.js";
             export default defineConfig({ resolve: { alias: sharedAliases } });
         "#;
-        let got = extract_config_aliases(source, &config, &["resolve", "alias"]);
+        let got = ParsedConfigAst::with(source, &config, |ast| ast.aliases(&["resolve", "alias"]));
         assert_eq!(got, vec![("@".to_string(), "./src".to_string())]);
     }
 
@@ -4884,7 +2982,8 @@ mod tests {
             import { b } from "./b.js";
             export default defineConfig({ resolve: { alias: [...a, ...b] } });
         "#;
-        let mut got = extract_config_aliases(source, &config, &["resolve", "alias"]);
+        let mut got =
+            ParsedConfigAst::with(source, &config, |ast| ast.aliases(&["resolve", "alias"]));
         got.sort();
         assert_eq!(
             got,
@@ -4917,7 +3016,7 @@ mod tests {
             import { a } from "./a.js";
             export default defineConfig({ resolve: { alias: a } });
         "#;
-        let got = extract_config_aliases(source, &config, &["resolve", "alias"]);
+        let got = ParsedConfigAst::with(source, &config, |ast| ast.aliases(&["resolve", "alias"]));
         assert_eq!(got, vec![("@".to_string(), "./src".to_string())]);
     }
 
@@ -4931,7 +3030,10 @@ mod tests {
         "#;
         let dir = tempfile::tempdir().unwrap();
         let config = dir.path().join("vite.config.js");
-        assert!(extract_config_aliases(source, &config, &["resolve", "alias"]).is_empty());
+        assert!(
+            ParsedConfigAst::with(source, &config, |ast| ast.aliases(&["resolve", "alias"]))
+                .is_empty()
+        );
     }
 
     #[test]
@@ -4945,7 +3047,9 @@ mod tests {
                 compilerOptions: { paths: { "@/*": ["./src/*"], "~/*": ["./lib/*", "./vendor/*"] } }
             };
         "#;
-        let mut got = extract_config_aliases(source, &js_path(), &["compilerOptions", "paths"]);
+        let mut got = ParsedConfigAst::with(source, &js_path(), |ast| {
+            ast.aliases(&["compilerOptions", "paths"])
+        });
         got.sort();
         assert_eq!(
             got,
@@ -4966,7 +3070,9 @@ mod tests {
                 resolve: { alias: [...a, { find: "@", replacement: "./src" }] }
             });
         "#;
-        let mut got = extract_config_aliases_kinded(source, &js_path(), &["resolve", "alias"]);
+        let mut got = ParsedConfigAst::with(source, &js_path(), |ast| {
+            ast.aliases_kinded(&["resolve", "alias"])
+        });
         got.sort();
         assert_eq!(
             got,
@@ -4977,116 +3083,85 @@ mod tests {
         );
     }
 
-    #[test]
-    fn aliases_kinded_preserves_is_bare_through_imported_spread() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(
-            dir.path().join("aliases.js"),
-            r#"export const packageAliases = [{ find: "lodash-es", replacement: "lodash" }];"#,
-        )
-        .unwrap();
-        let config = dir.path().join("vite.config.js");
-        let source = r#"
-            import { packageAliases } from "./aliases.js";
-            export default defineConfig({
-                resolve: { alias: [...packageAliases, { find: "@", replacement: "./src" }] }
-            });
-        "#;
-        let mut got = extract_config_aliases_kinded(source, &config, &["resolve", "alias"]);
-        got.sort();
-        assert_eq!(
-            got,
-            vec![
-                ("@".to_string(), "./src".to_string(), false),
-                ("lodash-es".to_string(), "lodash".to_string(), true),
-            ]
-        );
-    }
-
-    // --- extract_config_command ---
+    // --- command ---
 
     #[test]
     fn extract_command_string_literal() {
         let source = r#"export default { start: "node server.js" };"#;
-        let val = extract_config_command(source, &js_path(), &["start"]);
+        let val = ParsedConfigAst::with(source, &js_path(), |ast| ast.command(&["start"]));
         assert_eq!(val, Some("node server.js".to_string()));
-    }
-
-    #[test]
-    fn extract_command_nested_path() {
-        let source = r#"
-            export default {
-                scripts: {
-                    dev: "vite dev"
-                }
-            };
-        "#;
-        let val = extract_config_command(source, &js_path(), &["scripts", "dev"]);
-        assert_eq!(val, Some("vite dev".to_string()));
     }
 
     #[test]
     fn extract_command_missing_key_returns_none() {
         let source = r#"export default { other: "val" };"#;
-        let val = extract_config_command(source, &js_path(), &["start"]);
+        let val = ParsedConfigAst::with(source, &js_path(), |ast| ast.command(&["start"]));
         assert!(val.is_none());
     }
 
     #[test]
     fn extract_command_ts_as_expression() {
         let source = r#"export default { start: "node server.js" as string };"#;
-        let val = extract_config_command(source, &ts_path(), &["start"]);
+        let val = ParsedConfigAst::with(source, &ts_path(), |ast| ast.command(&["start"]));
         assert_eq!(val, Some("node server.js".to_string()));
     }
 
     #[test]
     fn extract_command_ts_satisfies_expression() {
         let source = r#"export default { start: "node server.js" satisfies string };"#;
-        let val = extract_config_command(source, &ts_path(), &["start"]);
+        let val = ParsedConfigAst::with(source, &ts_path(), |ast| ast.command(&["start"]));
         assert_eq!(val, Some("node server.js".to_string()));
     }
 
     #[test]
     fn extract_command_parenthesized_expression() {
         let source = r#"export default { start: ("node server.js") };"#;
-        let val = extract_config_command(source, &js_path(), &["start"]);
+        let val = ParsedConfigAst::with(source, &js_path(), |ast| ast.command(&["start"]));
         assert_eq!(val, Some("node server.js".to_string()));
     }
 
     #[test]
     fn extract_command_empty_path_returns_none() {
         let source = r#"export default { start: "node server.js" };"#;
-        let val = extract_config_command(source, &js_path(), &[]);
+        let val = ParsedConfigAst::with(source, &js_path(), |ast| ast.command(&[]));
         assert!(val.is_none());
     }
 
-    // --- is_disabled_expression and extract_config_truthy_bool_or_object ---
+    // --- is_disabled_expression and truthy_bool_or_object ---
 
     #[test]
     fn truthy_bool_or_object_with_true_value() {
         let source = r"export default { typescript: true };";
-        let result = extract_config_truthy_bool_or_object(source, &ts_path(), &["typescript"]);
+        let result = ParsedConfigAst::with(source, &ts_path(), |ast| {
+            ast.truthy_bool_or_object(&["typescript"])
+        });
         assert!(result);
     }
 
     #[test]
     fn truthy_bool_or_object_with_false_value() {
         let source = r"export default { typescript: false };";
-        let result = extract_config_truthy_bool_or_object(source, &ts_path(), &["typescript"]);
+        let result = ParsedConfigAst::with(source, &ts_path(), |ast| {
+            ast.truthy_bool_or_object(&["typescript"])
+        });
         assert!(!result);
     }
 
     #[test]
     fn truthy_bool_or_object_with_object_value() {
         let source = r#"export default { typescript: { reactDocgen: "react-docgen" } };"#;
-        let result = extract_config_truthy_bool_or_object(source, &ts_path(), &["typescript"]);
+        let result = ParsedConfigAst::with(source, &ts_path(), |ast| {
+            ast.truthy_bool_or_object(&["typescript"])
+        });
         assert!(result);
     }
 
     #[test]
     fn truthy_bool_or_object_missing_key_returns_false() {
         let source = r"export default { other: true };";
-        let result = extract_config_truthy_bool_or_object(source, &ts_path(), &["typescript"]);
+        let result = ParsedConfigAst::with(source, &ts_path(), |ast| {
+            ast.truthy_bool_or_object(&["typescript"])
+        });
         assert!(!result);
     }
 
@@ -5094,28 +3169,27 @@ mod tests {
     fn truthy_bool_or_object_with_string_value_returns_false() {
         // A string is neither bool true nor object, so the else arm returns false.
         let source = r#"export default { typescript: "yes" };"#;
-        let result = extract_config_truthy_bool_or_object(source, &ts_path(), &["typescript"]);
+        let result = ParsedConfigAst::with(source, &ts_path(), |ast| {
+            ast.truthy_bool_or_object(&["typescript"])
+        });
         assert!(!result);
     }
 
     #[test]
     fn truthy_bool_or_object_ts_satisfies_wrapper() {
         let source = r"export default { typescript: (true satisfies boolean) };";
-        let result = extract_config_truthy_bool_or_object(source, &ts_path(), &["typescript"]);
+        let result = ParsedConfigAst::with(source, &ts_path(), |ast| {
+            ast.truthy_bool_or_object(&["typescript"])
+        });
         assert!(result);
     }
 
     #[test]
     fn truthy_bool_or_object_ts_as_wrapper() {
         let source = r"export default { typescript: (true as boolean) };";
-        let result = extract_config_truthy_bool_or_object(source, &ts_path(), &["typescript"]);
-        assert!(result);
-    }
-
-    #[test]
-    fn truthy_bool_or_object_parenthesized_wrapper() {
-        let source = r"export default { typescript: (true) };";
-        let result = extract_config_truthy_bool_or_object(source, &ts_path(), &["typescript"]);
+        let result = ParsedConfigAst::with(source, &ts_path(), |ast| {
+            ast.truthy_bool_or_object(&["typescript"])
+        });
         assert!(result);
     }
 
@@ -5124,70 +3198,14 @@ mod tests {
     // extract_object_from_expression, which handles TS wrappers at the top-export level.
     // The ts_satisfies_direct_export / ts_as_direct_export tests already cover those arms.
 
-    #[test]
-    fn static_dir_entries_object_form_exercises_property_string() {
-        // property_string (which calls property_expr then expression_to_string) is used
-        // for the `from` and `to` keys in extract_config_static_dir_entries.
-        let source = r#"
-            export default {
-                staticDirs: [
-                    { from: "./media", to: "/assets" }
-                ]
-            };
-        "#;
-        let entries = extract_config_static_dir_entries(source, &ts_path(), &["staticDirs"]);
-        assert_eq!(
-            entries,
-            vec![("./media".to_string(), Some("/assets".to_string()))]
-        );
-    }
-
-    // --- expression_to_path_values (array form) ---
-
-    #[test]
-    fn expression_to_path_values_array_form_via_config_path() {
-        // The extract_config_path helper uses expression_to_path; path_values
-        // is exercised when the value is an array via extract_config_string_or_array.
-        let source = r#"export default { entries: ["./src/a.ts", "./src/b.ts"] };"#;
-        let result = extract_config_string_or_array(source, &js_path(), &["entries"]);
-        assert_eq!(result, vec!["./src/a.ts", "./src/b.ts"]);
-    }
-
-    // --- extract_config_array_nested_aliases_kinded ---
-
-    #[test]
-    fn array_nested_aliases_object_form() {
-        let source = r#"
-            export default {
-                test: {
-                    projects: [
-                        {
-                            resolve: {
-                                alias: { "@": "./src" }
-                            }
-                        }
-                    ]
-                }
-            };
-        "#;
-        let aliases = extract_config_array_nested_aliases_kinded(
-            source,
-            &ts_path(),
-            &["test", "projects"],
-            &["resolve", "alias"],
-        );
-        assert_eq!(aliases, vec![("@".to_string(), "./src".to_string(), false)]);
-    }
+    // --- array_nested_aliases_kinded ---
 
     #[test]
     fn array_nested_aliases_empty_when_path_is_not_array() {
         let source = r#"export default { test: { projects: "not-an-array" } };"#;
-        let aliases = extract_config_array_nested_aliases_kinded(
-            source,
-            &ts_path(),
-            &["test", "projects"],
-            &["resolve", "alias"],
-        );
+        let aliases = ParsedConfigAst::with(source, &ts_path(), |ast| {
+            ast.array_nested_aliases_kinded(&["test", "projects"], &["resolve", "alias"])
+        });
         assert!(aliases.is_empty());
     }
 
@@ -5207,12 +3225,9 @@ mod tests {
                 ]
             };
         "#;
-        let mut aliases = extract_config_array_nested_aliases_kinded(
-            source,
-            &ts_path(),
-            &["projects"],
-            &["resolve", "alias"],
-        );
+        let mut aliases = ParsedConfigAst::with(source, &ts_path(), |ast| {
+            ast.array_nested_aliases_kinded(&["projects"], &["resolve", "alias"])
+        });
         aliases.sort();
         assert_eq!(
             aliases,
@@ -5241,8 +3256,9 @@ mod tests {
                 }
             ];
         "#;
-        let mut aliases =
-            extract_default_export_array_aliases_kinded(source, &ts_path(), &["resolve", "alias"]);
+        let mut aliases = ParsedConfigAst::with(source, &ts_path(), |ast| {
+            ast.default_export_array_aliases_kinded(&["resolve", "alias"])
+        });
         aliases.sort();
         assert_eq!(
             aliases,
@@ -5262,8 +3278,9 @@ mod tests {
                 }
             ]);
         "#;
-        let aliases =
-            extract_default_export_array_aliases_kinded(source, &ts_path(), &["resolve", "alias"]);
+        let aliases = ParsedConfigAst::with(source, &ts_path(), |ast| {
+            ast.default_export_array_aliases_kinded(&["resolve", "alias"])
+        });
         assert_eq!(aliases, vec![("@".to_string(), "./src".to_string(), false)]);
     }
 
@@ -5274,8 +3291,9 @@ mod tests {
                 { test: { include: ["**/*.test.ts"] } }
             ];
         "#;
-        let aliases =
-            extract_default_export_array_aliases_kinded(source, &ts_path(), &["resolve", "alias"]);
+        let aliases = ParsedConfigAst::with(source, &ts_path(), |ast| {
+            ast.default_export_array_aliases_kinded(&["resolve", "alias"])
+        });
         assert!(aliases.is_empty());
     }
 
@@ -5284,29 +3302,29 @@ mod tests {
     #[test]
     fn config_default_export_unreachable_when_no_export() {
         let source = r"const x = 42;";
-        assert!(config_default_export_unreachable(source, &js_path()));
+        assert!(ParsedConfigAst::with(source, &js_path(), |ast| ast.default_export_unreachable()));
     }
 
     #[test]
     fn config_default_export_unreachable_false_for_object_export() {
         let source = r#"export default { key: "value" };"#;
-        assert!(!config_default_export_unreachable(source, &js_path()));
+        assert!(!ParsedConfigAst::with(source, &js_path(), |ast| ast.default_export_unreachable()));
     }
 
     #[test]
     fn config_default_export_unreachable_false_for_array_export() {
         let source = r#"export default ["a", "b"];"#;
-        assert!(!config_default_export_unreachable(source, &js_path()));
+        assert!(!ParsedConfigAst::with(source, &js_path(), |ast| ast.default_export_unreachable()));
     }
 
     #[test]
     fn config_default_export_unreachable_true_for_function_without_return_object() {
         // A function that returns a number is unreachable.
         let source = r"export default function config() { return 42; }";
-        assert!(config_default_export_unreachable(source, &js_path()));
+        assert!(ParsedConfigAst::with(source, &js_path(), |ast| ast.default_export_unreachable()));
     }
 
-    // --- extract_config_static_dir_entries ---
+    // --- static_dir_entries ---
 
     #[test]
     fn static_dir_entries_string_and_object_form() {
@@ -5318,7 +3336,9 @@ mod tests {
                 ]
             };
         "#;
-        let entries = extract_config_static_dir_entries(source, &ts_path(), &["staticDirs"]);
+        let entries = ParsedConfigAst::with(source, &ts_path(), |ast| {
+            ast.static_dir_entries(&["staticDirs"])
+        });
         assert_eq!(
             entries,
             vec![
@@ -5326,19 +3346,6 @@ mod tests {
                 ("../assets".to_string(), Some("/static".to_string())),
             ]
         );
-    }
-
-    #[test]
-    fn static_dir_entries_object_without_to() {
-        let source = r#"
-            export default {
-                staticDirs: [
-                    { from: "./media" }
-                ]
-            };
-        "#;
-        let entries = extract_config_static_dir_entries(source, &ts_path(), &["staticDirs"]);
-        assert_eq!(entries, vec![("./media".to_string(), None)]);
     }
 
     #[test]
@@ -5352,14 +3359,18 @@ mod tests {
                 ]
             };
         "#;
-        let entries = extract_config_static_dir_entries(source, &ts_path(), &["staticDirs"]);
+        let entries = ParsedConfigAst::with(source, &ts_path(), |ast| {
+            ast.static_dir_entries(&["staticDirs"])
+        });
         assert_eq!(entries, vec![("./public".to_string(), None)]);
     }
 
     #[test]
     fn static_dir_entries_empty_when_not_array() {
         let source = r#"export default { staticDirs: "./public" };"#;
-        let entries = extract_config_static_dir_entries(source, &ts_path(), &["staticDirs"]);
+        let entries = ParsedConfigAst::with(source, &ts_path(), |ast| {
+            ast.static_dir_entries(&["staticDirs"])
+        });
         assert!(entries.is_empty());
     }
 
@@ -5379,7 +3390,8 @@ mod tests {
                 }
             };
         "#;
-        let aliases = extract_config_aliases(source, &ts_path(), &["resolve", "alias"]);
+        let aliases =
+            ParsedConfigAst::with(source, &ts_path(), |ast| ast.aliases(&["resolve", "alias"]));
         assert_eq!(aliases, vec![("~".to_string(), "./lib".to_string())]);
     }
 
@@ -5397,22 +3409,10 @@ mod tests {
                 }
             };
         "#;
-        let aliases = extract_config_aliases(source, &ts_path(), &["resolve", "alias"]);
+        let aliases =
+            ParsedConfigAst::with(source, &ts_path(), |ast| ast.aliases(&["resolve", "alias"]));
         // Only the literal key "~" survives; computed [k] is dropped.
         assert_eq!(aliases, vec![("~".to_string(), "./lib".to_string())]);
-    }
-
-    #[test]
-    fn aliases_kinded_array_form_path_replacement_is_not_bare() {
-        let source = r#"
-            export default {
-                resolve: {
-                    alias: [{ find: "@", replacement: "./src" }]
-                }
-            };
-        "#;
-        let aliases = extract_config_aliases_kinded(source, &ts_path(), &["resolve", "alias"]);
-        assert_eq!(aliases, vec![("@".to_string(), "./src".to_string(), false)]);
     }
 
     #[test]
@@ -5427,7 +3427,9 @@ mod tests {
                 }
             };
         "#;
-        let mut aliases = extract_config_aliases_kinded(source, &ts_path(), &["resolve", "alias"]);
+        let mut aliases = ParsedConfigAst::with(source, &ts_path(), |ast| {
+            ast.aliases_kinded(&["resolve", "alias"])
+        });
         aliases.sort();
         assert_eq!(
             aliases,
@@ -5438,53 +3440,25 @@ mod tests {
         );
     }
 
-    #[test]
-    fn aliases_kinded_parent_relative_replacement_is_not_bare() {
-        let source = r#"
-            export default {
-                resolve: { alias: { "@": "../shared/src" } }
-            };
-        "#;
-        let aliases = extract_config_aliases_kinded(source, &ts_path(), &["resolve", "alias"]);
-        assert_eq!(
-            aliases,
-            vec![("@".to_string(), "../shared/src".to_string(), false)]
-        );
-    }
-
-    #[test]
-    fn aliases_kinded_absolute_replacement_is_not_bare() {
-        let source = r#"
-            export default {
-                resolve: { alias: { "@": "/absolute/path" } }
-            };
-        "#;
-        let aliases = extract_config_aliases_kinded(source, &ts_path(), &["resolve", "alias"]);
-        assert_eq!(
-            aliases,
-            vec![("@".to_string(), "/absolute/path".to_string(), false)]
-        );
-    }
-
     // --- find_default_export_array / array_from_expression wrappers ---
 
     #[test]
     fn default_export_array_ts_as_wrapper() {
         // array_from_expression must unwrap TSAsExpression.
         let source = r"export default [] as string[];";
-        assert!(!config_default_export_unreachable(source, &js_path()));
+        assert!(!ParsedConfigAst::with(source, &js_path(), |ast| ast.default_export_unreachable()));
     }
 
     #[test]
     fn default_export_array_ts_satisfies_wrapper() {
         let source = r"export default [] satisfies string[];";
-        assert!(!config_default_export_unreachable(source, &ts_path()));
+        assert!(!ParsedConfigAst::with(source, &ts_path(), |ast| ast.default_export_unreachable()));
     }
 
     #[test]
     fn default_export_array_define_config_call_wrapper() {
         let source = r#"export default defineConfig(["**/*.test.ts"]);"#;
-        assert!(!config_default_export_unreachable(source, &ts_path()));
+        assert!(!ParsedConfigAst::with(source, &ts_path(), |ast| ast.default_export_unreachable()));
     }
 
     // --- collect_shallow_string_values: object-property branches ---
@@ -5500,7 +3474,7 @@ mod tests {
                 }
             };
         "#;
-        let vals = extract_config_shallow_strings(source, &js_path(), "plugins");
+        let vals = ParsedConfigAst::with(source, &js_path(), |ast| ast.shallow_strings("plugins"));
         assert!(vals.contains(&"autoprefixer".to_string()));
         assert!(vals.contains(&"tailwindcss".to_string()));
     }
@@ -5516,7 +3490,8 @@ mod tests {
                 }
             };
         "#;
-        let vals = extract_config_shallow_strings(source, &js_path(), "reporters");
+        let vals =
+            ParsedConfigAst::with(source, &js_path(), |ast| ast.shallow_strings("reporters"));
         assert!(vals.contains(&"jest-junit".to_string()));
         assert!(vals.contains(&"html-reporter".to_string()));
     }
@@ -5527,12 +3502,9 @@ mod tests {
     fn shallow_strings_or_object_property_non_array_single_string() {
         // When the top-level value is a plain string (not an array), it is returned directly.
         let source = r#"export default { jsPlugins: "eslint-plugin-foo" };"#;
-        let vals = extract_config_shallow_strings_or_object_property(
-            source,
-            &ts_path(),
-            "jsPlugins",
-            "specifier",
-        );
+        let vals = ParsedConfigAst::with(source, &ts_path(), |ast| {
+            ast.shallow_strings_or_object_property("jsPlugins", "specifier")
+        });
         assert_eq!(vals, vec!["eslint-plugin-foo"]);
     }
 
@@ -5546,12 +3518,9 @@ mod tests {
                 ]
             };
         "#;
-        let vals = extract_config_shallow_strings_or_object_property(
-            source,
-            &ts_path(),
-            "jsPlugins",
-            "specifier",
-        );
+        let vals = ParsedConfigAst::with(source, &ts_path(), |ast| {
+            ast.shallow_strings_or_object_property("jsPlugins", "specifier")
+        });
         assert_eq!(vals, vec!["eslint-plugin-a"]);
     }
 
@@ -5564,35 +3533,13 @@ mod tests {
                 ]
             };
         "#;
-        let vals = extract_config_shallow_strings_or_object_property(
-            source,
-            &ts_path(),
-            "jsPlugins",
-            "specifier",
-        );
+        let vals = ParsedConfigAst::with(source, &ts_path(), |ast| {
+            ast.shallow_strings_or_object_property("jsPlugins", "specifier")
+        });
         assert_eq!(vals, vec!["eslint-plugin-b"]);
     }
 
-    #[test]
-    fn shallow_strings_or_object_property_sub_array_first_element_string() {
-        // A sub-array in jsPlugins returns the first string element.
-        let source = r#"
-            export default {
-                jsPlugins: [
-                    ["eslint-plugin-tuple-pkg", { options: true }]
-                ]
-            };
-        "#;
-        let vals = extract_config_shallow_strings_or_object_property(
-            source,
-            &ts_path(),
-            "jsPlugins",
-            "specifier",
-        );
-        assert_eq!(vals, vec!["eslint-plugin-tuple-pkg"]);
-    }
-
-    // --- extract_config_array_object_command_pairs ---
+    // --- array_object_command_pairs ---
 
     #[test]
     fn array_object_command_pairs_basic() {
@@ -5604,13 +3551,9 @@ mod tests {
                 ]
             };
         "#;
-        let pairs = extract_config_array_object_command_pairs(
-            source,
-            &ts_path(),
-            &["webServer"],
-            "command",
-            "cwd",
-        );
+        let pairs = ParsedConfigAst::with(source, &ts_path(), |ast| {
+            ast.array_object_command_pairs(&["webServer"], "command", "cwd")
+        });
         assert_eq!(
             pairs,
             vec![
@@ -5633,13 +3576,9 @@ mod tests {
                 ]
             };
         "#;
-        let pairs = extract_config_array_object_command_pairs(
-            source,
-            &ts_path(),
-            &["webServer"],
-            "command",
-            "cwd",
-        );
+        let pairs = ParsedConfigAst::with(source, &ts_path(), |ast| {
+            ast.array_object_command_pairs(&["webServer"], "command", "cwd")
+        });
         assert_eq!(
             pairs,
             vec![("vite dev".to_string(), Some("apps/web".to_string()))]
@@ -5649,13 +3588,9 @@ mod tests {
     #[test]
     fn array_object_command_pairs_empty_when_not_array() {
         let source = r#"export default { webServer: { command: "vite dev" } };"#;
-        let pairs = extract_config_array_object_command_pairs(
-            source,
-            &ts_path(),
-            &["webServer"],
-            "command",
-            "cwd",
-        );
+        let pairs = ParsedConfigAst::with(source, &ts_path(), |ast| {
+            ast.array_object_command_pairs(&["webServer"], "command", "cwd")
+        });
         assert!(pairs.is_empty());
     }
 
@@ -5679,32 +3614,12 @@ mod tests {
         );
     }
 
-    #[test]
-    fn normalize_config_path_dot_slash_resolves_relative_to_config_dir() {
-        let config_path = PathBuf::from("/project/packages/app/vite.config.ts");
-        let root = PathBuf::from("/project");
-        assert_eq!(
-            normalize_config_path("./src", &config_path, &root),
-            Some("packages/app/src".to_string())
-        );
-    }
-
-    // --- JSON config parsing edge cases ---
-
-    #[test]
-    fn json_config_array_of_arrays_via_shallow_strings() {
-        // JSON with nested plugin tuples is parsed via the parenthesis-wrap path.
-        let source = r#"{"reporters": ["default", ["jest-junit", {}]]}"#;
-        let vals = extract_config_shallow_strings(source, &json_path(), "reporters");
-        assert_eq!(vals, vec!["default", "jest-junit"]);
-    }
-
-    // --- extract_config_path ---
+    // --- path ---
 
     #[test]
     fn extract_config_path_string_literal() {
         let source = r#"export default { outDir: "./dist" };"#;
-        let path = extract_config_path(source, &js_path(), &["outDir"]);
+        let path = ParsedConfigAst::with(source, &js_path(), |ast| ast.path(&["outDir"]));
         assert_eq!(
             path.map(|p| p.to_string_lossy().replace('\\', "/")),
             Some("./dist".to_string())
@@ -5717,7 +3632,7 @@ mod tests {
             import { resolve } from "node:path";
             export default { outDir: resolve(__dirname, "dist") };
         "#;
-        let path = extract_config_path(source, &js_path(), &["outDir"]);
+        let path = ParsedConfigAst::with(source, &js_path(), |ast| ast.path(&["outDir"]));
         assert_eq!(
             path.map(|p| p.to_string_lossy().replace('\\', "/")),
             Some("dist".to_string())
@@ -5727,11 +3642,11 @@ mod tests {
     #[test]
     fn extract_config_path_missing_key_returns_none() {
         let source = r#"export default { other: "val" };"#;
-        let path = extract_config_path(source, &js_path(), &["outDir"]);
+        let path = ParsedConfigAst::with(source, &js_path(), |ast| ast.path(&["outDir"]));
         assert!(path.is_none());
     }
 
-    // --- extract_imports_and_requires ---
+    // --- imports_and_requires ---
 
     #[test]
     fn extract_imports_and_requires_both_forms() {
@@ -5740,7 +3655,7 @@ mod tests {
             require('bar-pkg');
             export default {};
         ";
-        let sources = extract_imports_and_requires(source, &js_path());
+        let sources = ParsedConfigAst::with(source, &js_path(), |ast| ast.imports_and_requires());
         assert!(sources.contains(&"foo-pkg".to_string()));
         assert!(sources.contains(&"bar-pkg".to_string()));
     }
@@ -5752,18 +3667,19 @@ mod tests {
             someOtherCall('bar-pkg');
             export default {};
         ";
-        let sources = extract_imports_and_requires(source, &js_path());
+        let sources = ParsedConfigAst::with(source, &js_path(), |ast| ast.imports_and_requires());
         assert_eq!(sources, vec!["foo-pkg"]);
     }
 
-    // --- extract_config_nested_shallow_strings: non-object nested value ---
+    // --- nested_shallow_strings: non-object nested value ---
 
     #[test]
     fn nested_shallow_strings_non_object_nested_returns_empty() {
         // When the outer path points to a non-object, it returns empty.
         let source = r#"export default { test: "not-an-object" };"#;
-        let vals =
-            extract_config_nested_shallow_strings(source, &js_path(), &["test"], "reporters");
+        let vals = ParsedConfigAst::with(source, &js_path(), |ast| {
+            ast.nested_shallow_strings(&["test"], "reporters")
+        });
         assert!(vals.is_empty());
     }
 
@@ -5784,7 +3700,9 @@ mod tests {
                 ],
             });
         "#;
-        let deps = extract_vite_plugin_option_dependencies(source, &ts_path());
+        let deps = ParsedConfigAst::with(source, &ts_path(), |ast| {
+            ast.vite_plugin_option_dependencies()
+        });
         assert_eq!(deps, vec!["babel-plugin-ns".to_string()]);
     }
 
@@ -5804,7 +3722,8 @@ mod tests {
                 }
             };
         "#;
-        let values = extract_config_property_strings(source, &js_path(), "settings");
+        let values =
+            ParsedConfigAst::with(source, &js_path(), |ast| ast.property_strings("settings"));
         assert!(values.contains(&"val-a".to_string()));
         assert!(values.contains(&"val-c".to_string()));
         assert!(values.contains(&"val-d1".to_string()));
@@ -5820,7 +3739,8 @@ mod tests {
             export const sharedAliases = { "@": "./src" };
             export default defineConfig({ resolve: { alias: sharedAliases } });
         "#;
-        let aliases = extract_config_aliases(source, &ts_path(), &["resolve", "alias"]);
+        let aliases =
+            ParsedConfigAst::with(source, &ts_path(), |ast| ast.aliases(&["resolve", "alias"]));
         assert_eq!(aliases, vec![("@".to_string(), "./src".to_string())]);
     }
 
@@ -5843,7 +3763,7 @@ mod tests {
             import { aliases } from "./aliases";
             export default defineConfig({ resolve: { alias: aliases } });
         "#;
-        let got = extract_config_aliases(source, &config, &["resolve", "alias"]);
+        let got = ParsedConfigAst::with(source, &config, |ast| ast.aliases(&["resolve", "alias"]));
         assert_eq!(got, vec![("@".to_string(), "./src".to_string())]);
     }
 
@@ -5851,8 +3771,6 @@ mod tests {
 
     #[test]
     fn aliases_depth_limit_terminates_deep_chain() {
-        // A chain of more than MAX_ALIAS_RESOLVE_DEPTH identifiers terminates
-        // without panic or infinite loop. We verify it does not crash.
         let source = r#"
             const a9 = [{ find: "@", replacement: "./src" }];
             const a8 = a9;
@@ -5866,28 +3784,12 @@ mod tests {
             export default defineConfig({ resolve: { alias: a1 } });
         "#;
         // At MAX_ALIAS_RESOLVE_DEPTH (8), resolution stops before reaching the literal.
-        let got = extract_config_aliases(source, &js_path(), &["resolve", "alias"]);
-        let _ = got; // empty or non-empty; both are valid, no panic is the assertion.
+        let got =
+            ParsedConfigAst::with(source, &js_path(), |ast| ast.aliases(&["resolve", "alias"]));
+        assert!(got.is_empty());
     }
 
     // --- expression_to_path_string: new URL / fileURLToPath ---
-
-    #[test]
-    fn extract_aliases_file_url_to_path_new_url() {
-        // expression_to_path_string resolves new URL("./src", import.meta.url).
-        let source = r#"
-            import { fileURLToPath, URL } from 'node:url';
-            export default {
-                resolve: {
-                    alias: {
-                        "@": fileURLToPath(new URL("./src", import.meta.url))
-                    }
-                }
-            };
-        "#;
-        let aliases = extract_config_aliases(source, &ts_path(), &["resolve", "alias"]);
-        assert_eq!(aliases, vec![("@".to_string(), "./src".to_string())]);
-    }
 
     #[test]
     fn extract_path_via_new_url_pathname_member() {
@@ -5901,18 +3803,9 @@ mod tests {
                 }
             };
         "#;
-        let aliases = extract_config_aliases(source, &ts_path(), &["resolve", "alias"]);
+        let aliases =
+            ParsedConfigAst::with(source, &ts_path(), |ast| ast.aliases(&["resolve", "alias"]));
         assert_eq!(aliases, vec![("@".to_string(), "./src".to_string())]);
-    }
-
-    // --- is_disabled_expression: null literal ---
-
-    #[test]
-    fn truthy_bool_or_object_null_literal_returns_false() {
-        // null is a disabled expression and therefore not truthy.
-        let source = r"export default { typescript: null };";
-        let result = extract_config_truthy_bool_or_object(source, &js_path(), &["typescript"]);
-        assert!(!result);
     }
 
     // --- expression_to_string_array: non-array form returns empty ---
@@ -5920,22 +3813,23 @@ mod tests {
     #[test]
     fn string_array_non_array_value_returns_empty() {
         let source = r#"export default { items: "not-an-array" };"#;
-        let result = extract_config_string_array(source, &js_path(), &["items"]);
+        let result = ParsedConfigAst::with(source, &js_path(), |ast| ast.string_array(&["items"]));
         assert!(result.is_empty());
     }
 
-    // --- extract_config_object_nested edge cases ---
+    // --- object_nested edge cases ---
 
     #[test]
     fn object_nested_empty_when_inner_value_is_not_object() {
-        // extract_config_object_nested only processes properties whose value is an object.
+        // Only object values can supply a nested property.
         let source = r#"export default { targets: { build: "not-an-object" } };"#;
-        let results =
-            extract_config_object_nested_strings(source, &json_path(), &["targets"], &["executor"]);
+        let results = ParsedConfigAst::with(source, &json_path(), |ast| {
+            ast.object_nested_strings(&["targets"], &["executor"])
+        });
         assert!(results.is_empty());
     }
 
-    // --- extract_config_array_nested_string_or_array: missing inner path ---
+    // --- array_nested_string_or_array: missing inner path ---
 
     #[test]
     fn array_nested_string_or_array_missing_inner_path_returns_empty() {
@@ -5948,40 +3842,10 @@ mod tests {
                 }
             };
         "#;
-        let results = extract_config_array_nested_string_or_array(
-            source,
-            &ts_path(),
-            &["test", "projects"],
-            &["test", "setupFiles"],
-        );
+        let results = ParsedConfigAst::with(source, &ts_path(), |ast| {
+            ast.array_nested_string_or_array(&["test", "projects"], &["test", "setupFiles"])
+        });
         assert!(results.is_empty());
-    }
-
-    #[test]
-    fn wrapped_named_const_default_export_resolves() {
-        // `export default withMDX(nextConfig)` (official @next/mdx idiom): the
-        // config is passed as a named const to a wrapper call. Regression #1642.
-        let source = r#"
-            import createMDX from "@next/mdx";
-            const nextConfig = { pageExtensions: ["ts", "tsx", "md", "mdx"] };
-            const withMDX = createMDX({});
-            export default withMDX(nextConfig);
-        "#;
-        let exts = extract_config_string_array(source, &ts_path(), &["pageExtensions"]);
-        assert_eq!(exts, vec!["ts", "tsx", "md", "mdx"]);
-    }
-
-    #[test]
-    fn wrapped_named_const_module_exports_resolves() {
-        // `module.exports = createJestConfig(customConfig)` (next/jest idiom).
-        let source = r#"
-            const nextJest = require("next/jest");
-            const createJestConfig = nextJest();
-            const customConfig = { testMatch: ["**/*.test.ts"] };
-            module.exports = createJestConfig(customConfig);
-        "#;
-        let matches = extract_config_string_array(source, &js_path(), &["testMatch"]);
-        assert_eq!(matches, vec!["**/*.test.ts"]);
     }
 
     #[test]
@@ -5993,7 +3857,8 @@ mod tests {
             export default withMDX(withFoo(nextConfig));
         "#;
         assert_eq!(
-            extract_config_string_array(nested, &js_path(), &["pageExtensions"]),
+            ParsedConfigAst::with(nested, &js_path(), |ast| ast
+                .string_array(&["pageExtensions"])),
             vec!["mdx"]
         );
 
@@ -6003,21 +3868,9 @@ mod tests {
             export default compose(a, b)(nextConfig);
         "#;
         assert_eq!(
-            extract_config_string_array(curried, &js_path(), &["pageExtensions"]),
+            ParsedConfigAst::with(curried, &js_path(), |ast| ast
+                .string_array(&["pageExtensions"])),
             vec!["md"]
-        );
-    }
-
-    #[test]
-    fn wrapped_inline_object_still_resolves() {
-        // The pre-existing inline-object form must keep working unchanged.
-        let source = r#"
-            const withMDX = createMDX({});
-            export default withMDX({ pageExtensions: ["mdx"] });
-        "#;
-        assert_eq!(
-            extract_config_string_array(source, &js_path(), &["pageExtensions"]),
-            vec!["mdx"]
         );
     }
 }

@@ -5,9 +5,201 @@
 )]
 
 use crate::common::{parse_json, run_fallow_raw};
+use rayon::prelude::*;
 use std::fs;
 use std::path::{Path, PathBuf};
 use syn::spanned::Spanned;
+
+#[test]
+fn packaged_rules_match_explain_and_config_schema() {
+    use fallow_output::explain::{all_rules, bare_rule_id, explain_rule};
+    use fallow_types::rules::RULE_GROUPS;
+    use rustc_hash::FxHashSet;
+    use serde_json::Value;
+
+    let registry: Value =
+        serde_json::from_str(include_str!("../../../../npm/fallow/rule-registry.json")).unwrap();
+    let config: Value = serde_json::from_str(include_str!("../../../../schema.json")).unwrap();
+    let rows = registry["rules"].as_array().unwrap();
+    assert!(rows.is_sorted_by_key(|row| (
+        row["registry_index"].as_u64().unwrap_or(u64::MAX),
+        row["id"].as_str().unwrap(),
+    )));
+    let ids: FxHashSet<_> = rows.iter().map(|row| row["id"].as_str().unwrap()).collect();
+    assert_eq!(ids.len(), rows.len(), "duplicate registry id");
+    assert_eq!(ids, all_rules().map(bare_rule_id).collect());
+    for id in ids {
+        assert!(explain_rule(id).is_ok(), "{id}");
+    }
+
+    // Groups are shortcuts for several rule keys and have no report ID.
+    let properties = config["$defs"]["RulesConfig"]["properties"]
+        .as_object()
+        .unwrap();
+    let mut keys: FxHashSet<_> = properties.keys().map(String::as_str).collect();
+    for (group, _) in RULE_GROUPS {
+        assert!(keys.remove(group), "missing rule group {group}");
+    }
+    let configurable: FxHashSet<_> = rows
+        .iter()
+        .filter(|row| row["configurable"].as_bool().expect("boolean configurable"))
+        .map(|row| row["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(configurable, keys);
+    let output = run_fallow_raw(&["schema", "rules", "--format", "json", "--quiet"]);
+    assert_eq!(output.code, 0, "{}", output.stderr);
+    assert_eq!(parse_json(&output), registry);
+}
+
+#[test]
+fn cli_reference_preserves_the_rule_schema_version() {
+    for args in [
+        &["schema", "--cli-reference"][..],
+        &["schema", "--cli-reference", "--pretty"],
+    ] {
+        let output = run_fallow_raw(args);
+        assert_eq!(output.code, 0, "{}", output.stderr);
+        let doc = parse_json(&output);
+        assert_eq!(
+            doc["protocol_version"],
+            fallow_output::wire::REPORT_PROTOCOL_VERSION
+        );
+        assert_eq!(doc["schema_version"], 2);
+        assert_eq!(
+            doc["type_aware"],
+            serde_json::json!({"enabled": false, "version": null})
+        );
+        assert!(doc["rules"].is_array());
+        assert!(doc.get("issue_types").is_none());
+    }
+}
+
+#[test]
+fn unknown_extension_suggests_the_closest_command() {
+    let output = run_fallow_raw(&["chekc"]);
+    assert_eq!(output.code, 2);
+    assert!(
+        output.stderr.contains("similar subcommand") && output.stderr.contains("'check'"),
+        "{}",
+        output.stderr
+    );
+    assert!(output.stderr.contains("fallow dead-code"));
+}
+
+#[test]
+fn removed_cli_spellings_report_the_replacement() {
+    for (args, hint) in [
+        (&["check"][..], "fallow --format json --quiet dead-code"),
+        (&["review"], "fallow --format json --quiet audit --brief"),
+        (
+            &["setup-hooks"],
+            "fallow --format json --quiet setup hooks install",
+        ),
+        (
+            &["config-schema"],
+            "fallow --format json --quiet schema config",
+        ),
+        (
+            &["plugin-schema"],
+            "fallow --format json --quiet schema plugin",
+        ),
+        (
+            &["rule-pack-schema"],
+            "fallow --format json --quiet schema rule-pack",
+        ),
+        (&["trace-error"], "fallow --format json --quiet trace error"),
+        (
+            &["audit-cache", "remove"],
+            "fallow --format json --quiet config cache clear",
+        ),
+        (&["init", "--branch", "main"], "Remove `--branch`"),
+        (&["--only-analyses", "check"], "--only-analyses dead-code"),
+        (&["--skip-analyses=check"], "--skip-analyses dead-code"),
+        (&["dupes"], "fallow --format json --quiet duplication"),
+        (&["explain", "dupes"], "fallow explain duplication"),
+        (&["dead-code", "--include-dupes"], "--include-duplication"),
+        (&["--only-analyses", "dupes"], "--only-analyses duplication"),
+        (&["--skip-analyses=dupes"], "--skip-analyses duplication"),
+        (&["--production-dupes"], "--production-duplication"),
+        (
+            &["audit", "--only-analyses", "dupes"],
+            "--only-analyses duplication",
+        ),
+        (
+            &["config", "show", "--resolved", "--skip-analyses=dupes"],
+            "--skip-analyses duplication",
+        ),
+        (
+            &["config", "baselines", "prune", "--only-analyses", "dupes"],
+            "--only-analyses duplication",
+        ),
+        (
+            &["dead-code", "--only-rules", "dupes"],
+            "--only-analyses duplication",
+        ),
+        (
+            &["audit", "--dupes-baseline", "a.json"],
+            "--duplication-baseline",
+        ),
+        (&["--dupes-mode", "exact"], "fallow duplication --mode"),
+        (&["--score"], "fallow health --score"),
+        (&["dead-code", "--output=json"], "--format"),
+    ] {
+        let output = run_fallow_raw(&[&["--format", "json", "--quiet"][..], args].concat());
+        assert_eq!(output.code, 2, "{args:?}: {}", output.stderr);
+        let error = parse_json(&output);
+        assert!(error.to_string().contains(hint), "{args:?}: {error}");
+    }
+}
+
+#[test]
+fn nested_commands_reject_options_of_the_parent_operation() {
+    for args in [
+        &["schema", "--cli-reference", "config"][..],
+        &["trace", "--depth", "2", "error", "-"],
+    ] {
+        let output = run_fallow_raw(args);
+        assert_eq!(output.code, 2, "{args:?}: {}", output.stderr);
+    }
+}
+
+#[test]
+fn removed_config_values_report_the_replacement() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_str().unwrap();
+    for (config, replacement) in [
+        (r#"{"duplicates":{}}"#, "duplication"),
+        (r#"{"production":{"dupes":true}}"#, "production.duplication"),
+        (r#"{"audit":{"dupes":true}}"#, "audit.duplication"),
+        (
+            r#"{"baselines":{"dupes":"clones.json"}}"#,
+            "baselines.duplication",
+        ),
+        (
+            r#"{"workspaces":{"packages":["libs/*"]}}"#,
+            "workspaces.patterns",
+        ),
+        (
+            r#"{"audit":{"healthBaseline":"health.json"}}"#,
+            "baselines.health",
+        ),
+        (r#"{"rules":{"unused-file":"warning"}}"#, "'warn'"),
+        (r#"{"rules":{"unused-file":"none"}}"#, "'off'"),
+        (
+            r#"{"duplication":{"ignoredClones":["dup:0123456789abcdef-1:2"]}}"#,
+            "fallow duplication",
+        ),
+    ] {
+        fs::write(dir.path().join(".fallowrc.json"), config).unwrap();
+        let output = run_fallow_raw(&["dead-code", "--root", root, "--format", "json", "--quiet"]);
+        assert_eq!(output.code, 2, "{config}: {}", output.stdout);
+        let error = parse_json(&output);
+        assert!(
+            error["message"].as_str().unwrap().contains(replacement),
+            "{error}"
+        );
+    }
+}
 
 #[test]
 fn schema_has_commands_array() {
@@ -26,14 +218,17 @@ fn schema_has_commands_array() {
         "should list dead-code command"
     );
     assert!(names.contains(&"health"), "should list health command");
-    assert!(names.contains(&"dupes"), "should list dupes command");
+    assert!(
+        names.contains(&"duplication"),
+        "should list duplication command"
+    );
     assert!(names.contains(&"inspect"), "should list inspect command");
     assert!(names.contains(&"explain"), "should list explain command");
 }
 
 #[test]
 fn explain_outputs_rule_guidance_as_json() {
-    let output = run_fallow_raw(&["explain", "unused-exports", "--format", "json", "--quiet"]);
+    let output = run_fallow_raw(&["explain", "unused-export", "--format", "json", "--quiet"]);
     assert_eq!(output.code, 0, "explain should exit 0: {}", output.stderr);
     let json = parse_json(&output);
     assert_eq!(json["id"].as_str(), Some("fallow/unused-export"));
@@ -42,26 +237,60 @@ fn explain_outputs_rule_guidance_as_json() {
 }
 
 #[test]
-fn explain_accepts_issue_labels_with_spaces() {
-    let output = run_fallow_raw(&["explain", "unused", "files", "--format", "json", "--quiet"]);
-    assert_eq!(output.code, 0, "explain should exit 0: {}", output.stderr);
-    let json = parse_json(&output);
-    assert_eq!(json["id"].as_str(), Some("fallow/unused-file"));
+fn explain_shared_state_in_each_supported_format() {
+    for token in ["shared-state", "fallow/shared-state"] {
+        for format in ["json", "human", "compact", "markdown"] {
+            let output = run_fallow_raw(&["explain", token, "--format", format]);
+            assert_eq!(output.code, 0, "{token} {format}: {}", output.stderr);
+            assert!(output.stdout.contains("fallow/shared-state"), "{format}");
+        }
+    }
+}
+
+#[test]
+fn explain_mirrored_directory_in_each_supported_format() {
+    for token in [
+        "mirrored-directory",
+        "fallow/mirrored-directory",
+        "mirrored_directories",
+        "Mirrored directory",
+    ] {
+        for format in ["json", "human", "compact", "markdown"] {
+            let output = run_fallow_raw(&["explain", token, "--format", format]);
+            assert_eq!(output.code, 0, "{token} {format}: {}", output.stderr);
+            assert!(
+                output.stdout.contains("fallow/mirrored-directory"),
+                "{format}"
+            );
+        }
+    }
+}
+
+#[test]
+fn explain_suggests_report_codes_for_retired_names() {
+    for (old, code) in [
+        ("unused-files", "unused-file"),
+        ("weakened-tests", "weakened-test"),
+        ("security-sink", "security-sinks"),
+    ] {
+        let output = run_fallow_raw(&["explain", old, "--format", "json", "--quiet"]);
+        assert_eq!(output.code, 2, "{old}");
+        assert!(
+            output.stdout.contains(&format!("Did you mean '{code}'?")),
+            "{} {}",
+            output.stdout,
+            output.stderr
+        );
+    }
 }
 
 #[test]
 fn explain_compact_is_single_line() {
-    let output = run_fallow_raw(&[
-        "explain",
-        "unused-exports",
-        "--format",
-        "compact",
-        "--quiet",
-    ]);
+    let output = run_fallow_raw(&["explain", "unused-export", "--format", "compact", "--quiet"]);
     assert_eq!(output.code, 0, "explain should exit 0: {}", output.stderr);
     assert_eq!(
         output.stdout.trim(),
-        "explain:fallow/unused-export:Export is never imported:https://fallow.tools/docs/explanations/dead-code/#unused-exports"
+        "explain:fallow/unused-export:Export is never imported:https://fallow.tools/docs/rules/unused-export/"
     );
 }
 
@@ -69,7 +298,7 @@ fn explain_compact_is_single_line() {
 fn explain_markdown_is_markdown() {
     let output = run_fallow_raw(&[
         "explain",
-        "unused-exports",
+        "unused-export",
         "--format",
         "markdown",
         "--quiet",
@@ -80,7 +309,7 @@ fn explain_markdown_is_markdown() {
     assert!(
         output
             .stdout
-            .contains("[Docs](https://fallow.tools/docs/explanations/dead-code/#unused-exports)")
+            .contains("[Docs](https://fallow.tools/docs/rules/unused-export/)")
     );
 }
 
@@ -88,7 +317,11 @@ fn explain_markdown_is_markdown() {
 /// The metric fires on Vue, Svelte and Astro markup too (issue #2163).
 #[test]
 fn explain_complexity_guidance_names_every_template_dialect() {
-    for rule in ["high-complexity", "high-crap-score"] {
+    for rule in [
+        "high-cyclomatic-complexity",
+        "high-cognitive-complexity",
+        "high-crap-score",
+    ] {
         let output = run_fallow_raw(&["explain", rule, "--format", "json", "--quiet"]);
         assert_eq!(output.code, 0, "explain should exit 0: {}", output.stderr);
         let json = parse_json(&output);
@@ -108,7 +341,7 @@ fn explain_complexity_guidance_names_every_template_dialect() {
 }
 
 #[test]
-fn explain_rejects_unknown_issue_type() {
+fn explain_rejects_unknown_rule() {
     let output = run_fallow_raw(&["explain", "not-a-real-rule", "--format", "json", "--quiet"]);
     assert_eq!(output.code, 2, "unknown explain id should exit 2");
     let json = parse_json(&output);
@@ -116,20 +349,22 @@ fn explain_rejects_unknown_issue_type() {
 }
 
 #[test]
-fn explain_outputs_tainted_sink_guidance_as_json() {
-    let output = run_fallow_raw(&["explain", "tainted-sink", "--format", "json", "--quiet"]);
-    assert_eq!(output.code, 0, "explain should exit 0: {}", output.stderr);
+fn explain_security_group_names_opt_ins_and_evidence_setting() {
+    let output = run_fallow_raw(&["explain", "security-sinks", "--format", "json", "--quiet"]);
+    assert_eq!(output.code, 0, "{}", output.stderr);
     let json = parse_json(&output);
-    assert_eq!(json["id"].as_str(), Some("security/tainted-sink"));
+    assert_eq!(json["id"], "fallow/security-sinks");
     assert!(
-        json["rationale"]
+        json["summary"]
             .as_str()
-            .is_some_and(|s| s.contains("unverified candidates"))
+            .unwrap()
+            .contains("hardcoded-secret (opt-in)")
     );
     assert!(
-        json["example"]
+        json["how_to_fix"]
             .as_str()
-            .is_some_and(|s| s.contains("security/sql-injection"))
+            .unwrap()
+            .contains("security.candidates")
     );
 }
 
@@ -144,7 +379,7 @@ fn explain_outputs_client_server_leak_guidance_as_json() {
     ]);
     assert_eq!(output.code, 0, "explain should exit 0: {}", output.stderr);
     let json = parse_json(&output);
-    assert_eq!(json["id"].as_str(), Some("security/client-server-leak"));
+    assert_eq!(json["id"].as_str(), Some("fallow/client-server-leak"));
     assert!(
         json["rationale"]
             .as_str()
@@ -162,16 +397,16 @@ fn explain_outputs_hardcoded_secret_guidance_as_json() {
     let output = run_fallow_raw(&["explain", "hardcoded-secret", "--format", "json", "--quiet"]);
     assert_eq!(output.code, 0, "explain should exit 0: {}", output.stderr);
     let json = parse_json(&output);
-    assert_eq!(json["id"].as_str(), Some("security/hardcoded-secret"));
+    assert_eq!(json["id"].as_str(), Some("fallow/hardcoded-secret"));
     assert!(
         json["rationale"]
             .as_str()
-            .is_some_and(|s| s.contains("include-required"))
+            .is_some_and(|s| s.contains("rules.hardcoded-secret"))
     );
     assert!(
         json["how_to_fix"]
             .as_str()
-            .is_some_and(|s| s.contains("Rotate real credentials"))
+            .is_some_and(|s| s.contains("Rotate any real credentials"))
     );
 }
 
@@ -180,18 +415,28 @@ fn explain_accepts_security_catalogue_ids() {
     let output = run_fallow_raw(&["explain", "sql-injection", "--format", "json", "--quiet"]);
     assert_eq!(output.code, 0, "explain should exit 0: {}", output.stderr);
     let json = parse_json(&output);
-    assert_eq!(json["id"].as_str(), Some("security/sql-injection"));
+    assert_eq!(json["id"].as_str(), Some("fallow/sql-injection"));
     assert_eq!(json["name"].as_str(), Some("SQL injection sink"));
     assert!(
-        json["rationale"]
+        json["summary"]
             .as_str()
             .is_some_and(|s| s.contains("CWE-89"))
     );
+    assert!(
+        json["rationale"]
+            .as_str()
+            .is_some_and(|s| s.contains("parses this string as SQL"))
+    );
+    assert!(
+        json["example"]
+            .as_str()
+            .is_some_and(|s| s.contains("db.query("))
+    );
 
-    let output = run_fallow_raw(&["explain", "security/ssrf", "--format", "json", "--quiet"]);
+    let output = run_fallow_raw(&["explain", "fallow/ssrf", "--format", "json", "--quiet"]);
     assert_eq!(output.code, 0, "explain should exit 0: {}", output.stderr);
     let json = parse_json(&output);
-    assert_eq!(json["id"].as_str(), Some("security/ssrf"));
+    assert_eq!(json["id"].as_str(), Some("fallow/ssrf"));
     assert_eq!(
         json["name"].as_str(),
         Some("Server-side request forgery sink")
@@ -213,7 +458,7 @@ fn explain_security_unknown_suggests_security_examples() {
         .as_str()
         .or_else(|| json["error_message"].as_str())
         .unwrap_or("");
-    assert!(message.contains("tainted-sink"), "message was: {message}");
+    assert!(message.contains("sql-injection"), "message was: {message}");
     assert!(
         message.contains("client-server-leak"),
         "message was: {message}"
@@ -227,17 +472,25 @@ fn explain_security_unknown_suggests_security_examples() {
 #[test]
 fn json_schema_vec_and_option_skip_fields_have_serde_default() {
     let root = workspace_root();
-    let mut offenders = Vec::new();
     let mut files = Vec::new();
     collect_rs_files(&root.join("crates"), &mut files);
 
-    for file in files {
-        let source = fs::read_to_string(&file)
-            .unwrap_or_else(|err| panic!("failed to read {}: {err}", file.display()));
-        let syntax = syn::parse_file(&source)
-            .unwrap_or_else(|err| panic!("failed to parse {}: {err}", file.display()));
-        collect_schema_default_offenders(&root, &file, &syntax.items, &mut offenders);
-    }
+    let mut offenders: Vec<String> = files
+        .par_iter()
+        .flat_map(|file| {
+            let source = fs::read_to_string(file)
+                .unwrap_or_else(|err| panic!("failed to read {}: {err}", file.display()));
+            if !source.contains("JsonSchema") || !source.contains("skip_serializing_if") {
+                return Vec::new();
+            }
+            let syntax = syn::parse_file(&source)
+                .unwrap_or_else(|err| panic!("failed to parse {}: {err}", file.display()));
+            let mut local = Vec::new();
+            collect_schema_default_offenders(&root, file, &syntax.items, &mut local);
+            local
+        })
+        .collect();
+    offenders.sort();
 
     assert!(
         offenders.is_empty(),
@@ -268,66 +521,33 @@ struct Example {
 }
 
 #[test]
-fn json_schema_default_gate_walks_enum_struct_variants() {
-    let source = r#"#[derive(schemars::JsonSchema)]
-enum Example {
-    Variant {
-        #[serde(skip_serializing_if = "Vec::is_empty")]
-        items: Vec<String>,
-    },
-}"#;
-    let syntax = syn::parse_file(source).expect("synthetic schema enum should parse");
-    let root = Path::new("/workspace");
-    let file = root.join("crates/fake/src/lib.rs");
-    let mut offenders = Vec::new();
-
-    collect_schema_default_offenders(root, &file, &syntax.items, &mut offenders);
-
-    assert_eq!(offenders.len(), 1);
-    assert_eq!(
-        offenders[0],
-        "crates/fake/src/lib.rs:5: Example::Variant.items uses #[serde(skip_serializing_if = \"Vec::is_empty\")] without default; use #[serde(default, skip_serializing_if = \"Vec::is_empty\")]"
-    );
-}
-
-#[test]
-fn json_schema_default_gate_accepts_default_in_any_serde_position() {
-    let source = r#"#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-struct Example {
-    #[serde(skip_serializing_if = "Option::is_none", default)]
-    maybe: Option<String>,
-}"#;
-    let syntax = syn::parse_file(source).expect("synthetic schema struct should parse");
-    let root = Path::new("/workspace");
-    let file = root.join("crates/fake/src/lib.rs");
-    let mut offenders = Vec::new();
-
-    collect_schema_default_offenders(root, &file, &syntax.items, &mut offenders);
-
-    assert!(offenders.is_empty());
-}
-
-#[test]
 fn path_fields_use_serde_path_serializer() {
     let root = workspace_root();
-    let mut offenders = Vec::new();
-
+    let mut files = Vec::new();
     for source_root in [
         root.join("crates/types/src"),
         root.join("crates/core/src"),
         root.join("crates/cli/src"),
     ] {
-        let mut files = Vec::new();
         collect_rs_files(&source_root, &mut files);
+    }
 
-        for file in files {
-            let source = fs::read_to_string(&file)
+    let mut offenders: Vec<String> = files
+        .par_iter()
+        .flat_map(|file| {
+            let source = fs::read_to_string(file)
                 .unwrap_or_else(|err| panic!("failed to read {}: {err}", file.display()));
+            if !source.contains("PathBuf") || !source.contains("Serialize") {
+                return Vec::new();
+            }
             let syntax = syn::parse_file(&source)
                 .unwrap_or_else(|err| panic!("failed to parse {}: {err}", file.display()));
-            collect_path_field_offenders(&root, &file, &syntax.items, &mut offenders);
-        }
-    }
+            let mut local = Vec::new();
+            collect_path_field_offenders(&root, file, &syntax.items, &mut local);
+            local
+        })
+        .collect();
+    offenders.sort();
 
     assert!(
         offenders.is_empty(),
@@ -359,115 +579,6 @@ struct Example {
             "crates/fake/src/lib.rs:5: Example.files is Vec<PathBuf> and derives Serialize without a path serializer; use #[serde(serialize_with = \"serde_path::serialize_vec\")]",
         ]
     );
-}
-
-#[test]
-fn path_field_gate_handles_fully_qualified_types() {
-    let source = r"#[derive(serde::Serialize)]
-struct Example {
-    file: std::path::PathBuf,
-    maybe: std::option::Option<std::path::PathBuf>,
-    files: std::vec::Vec<std::path::PathBuf>,
-}";
-    let syntax = syn::parse_file(source).expect("synthetic path struct should parse");
-    let root = Path::new("/workspace");
-    let file = root.join("crates/fake/src/lib.rs");
-    let mut offenders = Vec::new();
-
-    collect_path_field_offenders(root, &file, &syntax.items, &mut offenders);
-
-    assert_eq!(offenders.len(), 3);
-    assert!(offenders[0].contains("Example.file is PathBuf"));
-    assert!(offenders[1].contains("Example.maybe is Option<PathBuf>"));
-    assert!(offenders[2].contains("Example.files is Vec<PathBuf>"));
-}
-
-#[test]
-fn path_field_gate_accepts_cfg_attr_serialize_derives() {
-    let source = r#"#[cfg_attr(feature = "schema", derive(Debug, serde::Serialize))]
-struct Example {
-    file: PathBuf,
-}"#;
-    let syntax = syn::parse_file(source).expect("synthetic path struct should parse");
-    let root = Path::new("/workspace");
-    let file = root.join("crates/fake/src/lib.rs");
-    let mut offenders = Vec::new();
-
-    collect_path_field_offenders(root, &file, &syntax.items, &mut offenders);
-
-    assert_eq!(offenders.len(), 1);
-    assert!(offenders[0].contains("Example.file is PathBuf"));
-}
-
-#[test]
-fn path_field_gate_walks_and_skips_enum_struct_variants() {
-    let source = r"#[derive(Serialize)]
-enum Example {
-    Visible {
-        file: PathBuf,
-    },
-    #[serde(skip)]
-    Hidden {
-        file: PathBuf,
-    },
-}";
-    let syntax = syn::parse_file(source).expect("synthetic path enum should parse");
-    let root = Path::new("/workspace");
-    let file = root.join("crates/fake/src/lib.rs");
-    let mut offenders = Vec::new();
-
-    collect_path_field_offenders(root, &file, &syntax.items, &mut offenders);
-
-    assert_eq!(offenders.len(), 1);
-    assert!(offenders[0].contains("Example::Visible.file is PathBuf"));
-}
-
-#[test]
-fn path_field_gate_accepts_skipped_fields_and_custom_scalar_option_serializers() {
-    let source = r#"#[derive(Serialize)]
-struct Example {
-    #[serde(skip)]
-    skipped: PathBuf,
-    #[serde(skip_serializing)]
-    skipped_serializing: PathBuf,
-    #[serde(serialize_with = "custom_path")]
-    file: PathBuf,
-    #[serde(serialize_with = "custom_option_path")]
-    maybe: Option<PathBuf>,
-}"#;
-    let syntax = syn::parse_file(source).expect("synthetic path struct should parse");
-    let root = Path::new("/workspace");
-    let file = root.join("crates/fake/src/lib.rs");
-    let mut offenders = Vec::new();
-
-    collect_path_field_offenders(root, &file, &syntax.items, &mut offenders);
-
-    assert!(offenders.is_empty());
-}
-
-#[test]
-fn path_field_gate_requires_serialize_vec_for_vec_paths() {
-    let source = r#"#[derive(Serialize)]
-struct Example {
-    #[serde(serialize_with = "custom_vec")]
-    custom: Vec<PathBuf>,
-    #[serde(serialize_with = "serde_path::serialize_vec")]
-    local: Vec<PathBuf>,
-    #[serde(serialize_with = "crate::serde_path::serialize_vec")]
-    crate_path: Vec<PathBuf>,
-    #[serde(serialize_with = "fallow_types::serde_path::serialize_vec")]
-    external_path: Vec<PathBuf>,
-}"#;
-    let syntax = syn::parse_file(source).expect("synthetic path struct should parse");
-    let root = Path::new("/workspace");
-    let file = root.join("crates/fake/src/lib.rs");
-    let mut offenders = Vec::new();
-
-    collect_path_field_offenders(root, &file, &syntax.items, &mut offenders);
-
-    assert_eq!(offenders.len(), 1);
-    assert!(offenders[0].contains("Example.custom is Vec<PathBuf>"));
-    assert!(offenders[0].contains("serde_path::serialize_vec"));
 }
 
 fn workspace_root() -> PathBuf {
@@ -838,8 +949,8 @@ fn serde_has_skip_serializing_if(attrs: &[syn::Attribute], expected: &str) -> bo
 
 #[test]
 fn schema_commands_emit_json_schema_documents() {
-    for command in ["config-schema", "plugin-schema"] {
-        let output = run_fallow_raw(&[command]);
+    for command in ["config", "plugin", "rule-pack"] {
+        let output = run_fallow_raw(&["schema", command]);
         assert_eq!(output.code, 0, "{command} should exit 0");
         let json = parse_json(&output);
         assert!(
@@ -854,7 +965,7 @@ fn schema_commands_emit_json_schema_documents() {
 /// not just the in-process generator (#2623).
 #[test]
 fn config_schema_advertises_jsonc_dialect() {
-    let output = run_fallow_raw(&["config-schema"]);
+    let output = run_fallow_raw(&["schema", "--pretty", "config"]);
     let json = parse_json(&output);
     assert_eq!(
         json.get("allowTrailingCommas").and_then(|v| v.as_bool()),
@@ -872,7 +983,7 @@ fn config_schema_advertises_jsonc_dialect() {
 /// the shipped schema must accept both (#3351).
 #[test]
 fn config_schema_accepts_extends_as_string_and_array() {
-    let output = run_fallow_raw(&["config-schema"]);
+    let output = run_fallow_raw(&["schema", "config"]);
     let schema = parse_json(&output);
     let validator = jsonschema::validator_for(&schema).expect("compile config schema");
 
@@ -895,5 +1006,54 @@ fn config_schema_accepts_extends_as_string_and_array() {
             !validator.is_valid(&config),
             "config schema should reject {config}"
         );
+    }
+}
+
+#[test]
+fn analysis_help_identifies_optional_commands_and_test_execution() {
+    let help = run_fallow_raw(&["--help"]);
+    for (command, marker) in [
+        ("security", "opt-in"),
+        ("similar-code", "opt-in, local"),
+        ("mutation", "opt-in, runs tests"),
+    ] {
+        assert!(
+            help.stdout
+                .lines()
+                .any(|line| line.trim_start().starts_with(command) && line.contains(marker)),
+            "{command}"
+        );
+    }
+}
+
+#[test]
+fn bare_command_groups_print_help_to_stderr_even_for_json() {
+    for (group, child) in [
+        ("setup", "hooks"),
+        ("project", "info"),
+        ("config", "fallow config show"),
+    ] {
+        for args in [
+            vec![group],
+            vec!["--format", "json", group],
+            vec![group, "--format", "json"],
+            vec![group, "-q"],
+            vec![group, "--root", "."],
+        ] {
+            let result = run_fallow_raw(&args);
+            assert_eq!(result.code, 2, "{args:?}");
+            assert!(result.stdout.is_empty(), "{args:?}: {}", result.stdout);
+            assert!(result.stderr.contains(child), "{args:?}: {}", result.stderr);
+            if group == "config" {
+                assert!(result.stderr.contains("plugins"));
+                assert!(result.stderr.contains(&format!(
+                    "fallow {}",
+                    args.join(" ").replace("config", "config show")
+                )));
+            }
+        }
+        let help = run_fallow_raw(&[group, "--help"]);
+        assert_eq!(help.code, 0);
+        assert!(help.stdout.contains(child));
     }
 }

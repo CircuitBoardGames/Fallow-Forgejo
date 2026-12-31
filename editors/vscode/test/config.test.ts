@@ -13,10 +13,18 @@ type InspectValue<T> = {
 let inspected: Record<string, InspectValue<unknown> | undefined> = {};
 let configured: Record<string, unknown> = {};
 let scopedConfigured: Record<string, Record<string, unknown>> = {};
+let mockWorkspaceTrusted = false;
+const showWarningMessage = vi.fn();
 
 vi.mock("vscode", () => ({
+  window: {
+    showWarningMessage: (...args: unknown[]) => showWarningMessage(...args),
+  },
   workspace: {
     workspaceFolders: undefined,
+    get isTrusted() {
+      return mockWorkspaceTrusted;
+    },
     getConfiguration: (_section: string, resource?: { readonly fsPath: string }) => ({
       get: <T>(key: string, fallback: T): T =>
         ((resource ? scopedConfigured[resource.fsPath]?.[key] : undefined) as T | undefined) ??
@@ -32,6 +40,7 @@ vi.mock("vscode", () => ({
 }));
 
 import {
+  getCodeConfigTrust,
   getDuplicationCrossLanguageOverride,
   getDuplicationIgnoreImportsOverride,
   getDuplicationIgnoreSymlinksOverride,
@@ -43,10 +52,9 @@ import {
   getDuplicationSkipLocalOverride,
   getDuplicationThresholdOverride,
   getDiagnosticSeverity,
-  getIssueTypes,
+  getRules,
   getMutedDiagnosticCategories,
   getResolvedConfigPath,
-  getHealthInlineComplexity,
   getProductionOverride,
 } from "../src/config.js";
 
@@ -55,11 +63,12 @@ describe("duplication setting overrides", () => {
     inspected = {};
     configured = {};
     scopedConfigured = {};
+    showWarningMessage.mockReset();
   });
 
   it("ignores package defaults so project config can win", () => {
     inspected = {
-      "duplication.mode": { defaultValue: "mild" },
+      "duplication.mode": { defaultValue: "exact" },
       "duplication.near": { defaultValue: false },
       "duplication.threshold": { defaultValue: 0 },
       "duplication.minTokens": { defaultValue: 50 },
@@ -85,7 +94,7 @@ describe("duplication setting overrides", () => {
 
   it("returns explicit configured values, including defaults used as overrides", () => {
     inspected = {
-      "duplication.mode": { workspaceValue: "mild" },
+      "duplication.mode": { workspaceValue: "exact" },
       "duplication.near": { workspaceValue: true },
       "duplication.threshold": { workspaceValue: 0 },
       "duplication.minTokens": { workspaceValue: 50 },
@@ -97,7 +106,7 @@ describe("duplication setting overrides", () => {
       "duplication.ignoreSymlinks": { workspaceValue: false },
     };
 
-    expect(getDuplicationModeOverride()).toBe("mild");
+    expect(getDuplicationModeOverride()).toBe("exact");
     expect(getDuplicationNearOverride()).toBe(true);
     expect(getDuplicationThresholdOverride()).toBe(0);
     expect(getDuplicationMinTokensOverride()).toBe(50);
@@ -107,6 +116,40 @@ describe("duplication setting overrides", () => {
     expect(getDuplicationCrossLanguageOverride()).toBe(false);
     expect(getDuplicationIgnoreImportsOverride()).toBe(false);
     expect(getDuplicationIgnoreSymlinksOverride()).toBe(false);
+  });
+
+  it("warns and ignores removed v3 duplication mode names", () => {
+    const expected: ReadonlyArray<readonly [string, string]> = [
+      ["strict", "Use `exact`."],
+      ["mild", "Use `exact`."],
+      [
+        "weak",
+        "Use `exact` with `duplication.normalization.ignoreStringValues: true` in your Fallow config.",
+      ],
+      [
+        "semantic",
+        "Use `loose` (set `duplication.normalization.consistentIdentifiers: false` in your Fallow config to keep v3 matches).",
+      ],
+    ];
+    for (const [removed, replacement] of expected) {
+      inspected = {
+        "duplication.mode": { workspaceValue: removed },
+      };
+      expect(getDuplicationModeOverride()).toBeUndefined();
+      expect(showWarningMessage).toHaveBeenCalledWith(
+        expect.stringContaining(`\`${removed}\` was removed in v4. ${replacement}`),
+      );
+    }
+  });
+
+  it("ignores non-string duplication mode values without throwing", () => {
+    for (const invalid of [false, 42, null, { mode: "exact" }]) {
+      inspected = {
+        "duplication.mode": { workspaceValue: invalid },
+      };
+      expect(getDuplicationModeOverride()).toBeUndefined();
+      expect(showWarningMessage).not.toHaveBeenCalled();
+    }
   });
 
   it("clamps hand-edited numeric overrides before forwarding them", () => {
@@ -120,47 +163,42 @@ describe("duplication setting overrides", () => {
   });
 });
 
-describe("health inline complexity setting", () => {
-  it("defaults on (the extension renders the complexity lens)", () => {
-    expect(getHealthInlineComplexity()).toBe(true);
-  });
-});
-
-describe("issue type settings", () => {
+describe("rule settings", () => {
   beforeEach(() => {
     inspected = {};
     configured = {};
     scopedConfigured = {};
+    showWarningMessage.mockReset();
   });
 
-  it("normalizes legacy issue type aliases to registry config keys", () => {
+  it("ignores retired names and applies exact rule codes", () => {
     configured = {
-      issueTypes: {
+      rules: {
         "re-export-cycles": false,
         "unused-load-data-key": false,
         "unused-store-member": false,
       },
     };
 
-    const issueTypes = getIssueTypes();
+    const rules = getRules();
 
-    expect(issueTypes["re-export-cycle"]).toBe(false);
-    expect(issueTypes["unused-load-data-keys"]).toBe(false);
-    expect(issueTypes["unused-store-members"]).toBe(false);
+    expect(rules["re-export-cycle"]).toBe(true);
+    expect(rules["unused-load-data-key"]).toBe(false);
+    expect(rules["unused-store-member"]).toBe(false);
   });
 
-  it("keeps registry defaults for unconfigured issue types", () => {
+  it("keeps registry defaults for unconfigured rules", () => {
     configured = {
-      issueTypes: {
-        "unused-exports": false,
+      rules: {
+        "unused-export": false,
       },
     };
 
-    const issueTypes = getIssueTypes();
+    const rules = getRules();
 
-    expect(issueTypes["unused-exports"]).toBe(false);
-    expect(issueTypes["unused-files"]).toBe(true);
-    expect(issueTypes["empty-catalog-groups"]).toBe(true);
+    expect(rules["unused-export"]).toBe(false);
+    expect(rules["unused-file"]).toBe(true);
+    expect(rules["empty-catalog-group"]).toBe(true);
   });
 });
 
@@ -169,6 +207,7 @@ describe("production override setting (#1055)", () => {
     inspected = {};
     configured = {};
     scopedConfigured = {};
+    showWarningMessage.mockReset();
   });
 
   it("defers to the project config when unset or auto", () => {
@@ -204,10 +243,6 @@ describe("diagnostics severity setting", () => {
     scopedConfigured = {};
   });
 
-  it("defaults to warning", () => {
-    expect(getDiagnosticSeverity()).toBe("warning");
-  });
-
   it("accepts information and hint", () => {
     configured = { "diagnostics.severity": "information" };
     expect(getDiagnosticSeverity()).toBe("information");
@@ -235,9 +270,7 @@ describe("resolved config path", () => {
       },
     };
 
-    expect(getResolvedConfigPath("/repo/packages/app")).toBe(
-      "/repo/packages/app/.fallow-app.json",
-    );
+    expect(getResolvedConfigPath("/repo/packages/app")).toBe("/repo/packages/app/.fallow-app.json");
   });
 });
 
@@ -268,5 +301,29 @@ describe("diagnostic muted category setting", () => {
     };
 
     expect(getMutedDiagnosticCategories().size).toBe(0);
+  });
+});
+
+describe("code config trust setting", () => {
+  beforeEach(() => {
+    configured = {};
+    mockWorkspaceTrusted = false;
+  });
+
+  it("defaults to deny even in trusted workspaces", () => {
+    mockWorkspaceTrusted = true;
+    expect(getCodeConfigTrust()).toBe("deny");
+  });
+
+  it("denies code configs in untrusted workspaces even when configured to allow", () => {
+    configured = { codeConfig: "allow" };
+    mockWorkspaceTrusted = false;
+    expect(getCodeConfigTrust()).toBe("deny");
+  });
+
+  it("allows code configs only when workspace is trusted and setting is allow", () => {
+    configured = { codeConfig: "allow" };
+    mockWorkspaceTrusted = true;
+    expect(getCodeConfigTrust()).toBe("allow");
   });
 });

@@ -1,5 +1,6 @@
 //! Route load return-key harvesting.
 
+use crate::visitor::VisitorFlags;
 use oxc_ast::ast::{
     ArrowFunctionBody, BindingPattern, Declaration, Expression, FunctionBody, ObjectPropertyKind,
     TSType, TSTypeName,
@@ -38,7 +39,9 @@ impl ModuleInfoExtractor {
                 match load_terminal_return_expr(body) {
                     Ok(Some(returned)) => self.harvest_load_terminal(returned),
                     Ok(None) => {}
-                    Err(()) => self.has_unharvestable_load = true,
+                    Err(()) => {
+                        self.flags = self.flags.with(VisitorFlags::HAS_UNHARVESTABLE_LOAD);
+                    }
                 }
             }
             Declaration::VariableDeclaration(var) => {
@@ -89,27 +92,37 @@ impl ModuleInfoExtractor {
                     // `load = () => ({ ... })` single-expression body.
                     match extract_arrow_return_expr(arrow) {
                         Some(returned) => self.harvest_load_terminal(returned),
-                        None => self.has_unharvestable_load = true,
+                        None => {
+                            self.flags = self.flags.with(VisitorFlags::HAS_UNHARVESTABLE_LOAD);
+                        }
                     }
                     return;
                 };
                 match load_terminal_return_expr(body) {
                     Ok(Some(returned)) => self.harvest_load_terminal(returned),
                     Ok(None) => {}
-                    Err(()) => self.has_unharvestable_load = true,
+                    Err(()) => {
+                        self.flags = self.flags.with(VisitorFlags::HAS_UNHARVESTABLE_LOAD);
+                    }
                 }
             }
             Expression::FunctionExpression(func) => match func.body.as_ref() {
                 Some(body) => match load_terminal_return_expr(body) {
                     Ok(Some(returned)) => self.harvest_load_terminal(returned),
                     Ok(None) => {}
-                    Err(()) => self.has_unharvestable_load = true,
+                    Err(()) => {
+                        self.flags = self.flags.with(VisitorFlags::HAS_UNHARVESTABLE_LOAD);
+                    }
                 },
-                None => self.has_unharvestable_load = true,
+                None => {
+                    self.flags = self.flags.with(VisitorFlags::HAS_UNHARVESTABLE_LOAD);
+                }
             },
             // `export const load = wrappedLoad(...)` / a bare identifier: the
             // terminal object is not a direct literal here, so abstain.
-            _ => self.has_unharvestable_load = true,
+            _ => {
+                self.flags = self.flags.with(VisitorFlags::HAS_UNHARVESTABLE_LOAD);
+            }
         }
     }
 
@@ -117,7 +130,9 @@ impl ModuleInfoExtractor {
     fn harvest_load_terminal(&mut self, returned: &Expression<'_>) {
         match harvest_load_return_keys(returned) {
             Ok(keys) => self.load_return_keys.extend(keys),
-            Err(()) => self.has_unharvestable_load = true,
+            Err(()) => {
+                self.flags = self.flags.with(VisitorFlags::HAS_UNHARVESTABLE_LOAD);
+            }
         }
     }
 
@@ -159,7 +174,13 @@ fn ts_type_reference_base_name(ty: &TSType<'_>) -> Option<String> {
 fn harvest_load_return_keys(
     returned: &Expression<'_>,
 ) -> Result<Vec<fallow_types::extract::LoadReturnKey>, ()> {
-    let returned = unwrap_json_return_expr(unwrap_paren_expr(returned));
+    let returned = unwrap_paren_expr(returned);
+    if is_response_json_call(returned) {
+        // `Response.json(body)` builds an HTTP response. A client reads its body
+        // over HTTP, so no component read can credit its keys: abstain.
+        return Err(());
+    }
+    let returned = unwrap_json_return_expr(returned);
     let Expression::ObjectExpression(obj) = returned else {
         // A non-object terminal return (`return data`, `return makeData()`)
         // cannot be key-harvested: abstain.
@@ -172,7 +193,21 @@ fn harvest_load_return_keys(
             ObjectPropertyKind::SpreadProperty(_) => return Err(()),
             ObjectPropertyKind::ObjectProperty(prop) => {
                 // A computed key (`return { [k]: v }`) is unknowable: abstain.
-                if prop.computed {
+                if prop.key.is_computed() {
+                    return Err(());
+                }
+                let Some(name) = prop.key.static_name() else {
+                    return Err(());
+                };
+                let span = prop.key.span();
+                keys.push(fallow_types::extract::LoadReturnKey {
+                    name: name.text().into_owned(),
+                    span_start: span.start,
+                    span_end: span.end,
+                });
+            }
+            ObjectPropertyKind::MethodProperty(prop) => {
+                if prop.key.is_computed() {
                     return Err(());
                 }
                 let Some(name) = prop.key.static_name() else {
@@ -188,6 +223,17 @@ fn harvest_load_return_keys(
         }
     }
     Ok(keys)
+}
+
+fn is_response_json_call(returned: &Expression<'_>) -> bool {
+    let Expression::CallExpression(call) = returned else {
+        return false;
+    };
+    let Expression::StaticMemberExpression(member) = &call.callee else {
+        return false;
+    };
+    member.property.name == "json"
+        && matches!(&member.object, Expression::Identifier(object) if object.name == "Response")
 }
 
 fn unwrap_json_return_expr<'a>(returned: &'a Expression<'a>) -> &'a Expression<'a> {

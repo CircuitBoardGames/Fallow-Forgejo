@@ -4,7 +4,7 @@ use fallow_config::ResolvedConfig;
 use fallow_output::{ComplexityViolation, FileHealthScore, RefactoringTarget};
 
 use crate::baseline::HealthBaselineData;
-use crate::duplicates::DuplicationReport;
+use crate::duplication::DuplicationReport;
 
 use super::analysis_data::HealthAnalysisData;
 use super::findings_pipeline::save_health_baseline_if_requested;
@@ -23,12 +23,12 @@ pub(super) struct HealthRuntimeSectionsInput<'a> {
         &'a rustc_hash::FxHashMap<crate::discover::FileId, &'a std::path::PathBuf>,
     pub(super) ignore_set: &'a globset::GlobSet,
     pub(super) changed_files: Option<&'a rustc_hash::FxHashSet<std::path::PathBuf>>,
-    pub(super) ws_roots: Option<&'a [std::path::PathBuf]>,
+    pub(super) ws_roots: Option<&'a crate::workspace_scope::WorkspaceScope>,
     pub(super) diff_index: Option<&'a fallow_output::DiffIndex>,
     pub(super) loaded_baseline: Option<&'a HealthBaselineData>,
     pub(super) findings: &'a [ComplexityViolation],
     pub(super) analysis_data: HealthAnalysisData,
-    pub(super) pre_computed_duplication: Option<DuplicationReport>,
+    pub(super) pre_computed_duplication: Option<std::sync::Arc<DuplicationReport>>,
     pub(super) needs_file_scores: bool,
     /// Flag-resolved global CRAP ceiling (`HealthScope::max_crap`), the
     /// fallback for target factors on rows without their own effective ceiling.
@@ -52,8 +52,6 @@ pub(super) fn prepare_health_runtime_sections(
         HealthDerivedSectionInput {
             config: input.config,
             files: input.files,
-            modules: input.modules,
-            file_paths: input.file_paths,
             ignore_set: input.ignore_set,
             changed_files: input.changed_files,
             ws_roots: input.ws_roots,
@@ -106,12 +104,14 @@ fn prepare_health_vital_data_from_sections(
         file_paths: input.file_paths,
         score_output: input.analysis_data.score_output.as_ref(),
         file_scores_slice,
-        hotspots: derived_sections
-            .group_lists
-            .hotspots
-            .as_deref()
-            .unwrap_or(&derived_sections.hotspots),
-        dupes_report: derived_sections.dupes_report.as_ref(),
+        hotspots: derived_sections.hotspot_summary.as_ref().map(|_| {
+            derived_sections
+                .group_lists
+                .hotspots
+                .as_deref()
+                .unwrap_or(&derived_sections.hotspots)
+        }),
+        duplication_report: derived_sections.duplication_report.as_deref(),
         candidate_paths: &derived_sections.candidate_paths,
         total_files: input.files.len(),
         config: input.config,

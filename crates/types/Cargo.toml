@@ -5,14 +5,16 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
-documentation.workspace = true
+documentation = "https://fallow.tools/docs/"
 keywords.workspace = true
 categories.workspace = true
-description = "Shared types and serde paths for fallow codebase intelligence"
+description = "Shared types and serde paths for fallow"
 readme = "../../README.md"
 
 [dependencies]
+# Shared language-neutral report protocol and FNV-1a 64 fingerprinting
+fallow-report-protocol = { workspace = true }
+
 # Serialization
 serde = { workspace = true }
 
@@ -23,18 +25,15 @@ oxc_span = { workspace = true }
 bitcode = { workspace = true }
 
 # JSON Schema generation for the public JSON output contract.
-# Gated by the `schema` feature. fallow-config enables it for every build,
-# because the config schema embeds `SemanticAnalysisIdentity` through
-# `RegressionBaseline`, so in practice the derives always compile.
+# The config schema includes `SemanticAnalysisIdentity` through
+# `RegressionBaseline`, so `fallow-config/schema` enables these derives too.
 schemars = { workspace = true, optional = true }
 # `serde_json` carries the free-form rule-object payload on
 # `AddToConfigValue::RuleObject` in the `output` module. The module is no
 # longer feature-gated (typed action wrappers in `output_dead_code` use
-# `IssueAction` at runtime), so `serde_json` ships unconditionally.
+# `FindingAction` at runtime), so `serde_json` ships unconditionally.
 serde_json = { workspace = true }
 rustc-hash = { workspace = true }
-# Unique temp files for the atomic cache write in `atomic_file`.
-tempfile = { workspace = true }
 
 [features]
 # Adds `#[derive(schemars::JsonSchema)]` to result and extract types so the

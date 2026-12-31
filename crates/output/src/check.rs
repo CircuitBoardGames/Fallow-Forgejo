@@ -6,17 +6,17 @@ use fallow_types::envelope::{
     BaselineDeltas, BaselineMatch, CheckSummary, ElapsedMs, EntryPoints, Meta, RegressionResult,
     SchemaVersion, ToolVersion,
 };
-use fallow_types::output::{IssueAction, NextStep};
+use fallow_types::output::{FindingAction, NextStep};
 use fallow_types::output_health::{HealthFindingAction, HealthFindingActionType};
 use fallow_types::results::AnalysisResults;
 use fallow_types::workspace::WorkspaceDiagnostic;
 use serde::Serialize;
 
 use crate::HealthReport;
-use crate::root_envelopes::{attach_telemetry_meta, serialize_named_json_output};
+use crate::root_envelopes::{attach_telemetry_meta, render_model};
 
 /// Current schema version for the dead-code/check JSON envelope.
-pub const CHECK_SCHEMA_VERSION: u32 = 10;
+pub const CHECK_SCHEMA_VERSION: u32 = 1;
 
 /// Schema projection for the dead-code envelope's exact version.
 #[cfg(feature = "schema")]
@@ -49,7 +49,7 @@ pub struct ArchitectureSchemaVersion(u32);
 /// string off the wire.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CheckEnvelope {
-    /// `fallow dead-code`, and every embedded `check` section.
+    /// `fallow dead-code`, and every embedded `dead_code` section.
     #[default]
     DeadCode,
     /// `fallow architecture`.
@@ -98,15 +98,15 @@ impl CheckEnvelope {
     clippy::trivially_copy_pass_by_ref,
     reason = "serde `skip_serializing_if` passes the field by reference"
 )]
-const fn is_zero(count: &usize) -> bool {
+pub const fn is_zero(count: &usize) -> bool {
     *count == 0
 }
 
-/// Envelope emitted by `fallow dead-code --format json` (plus the `check`
+/// Envelope emitted by `fallow dead-code --format json` (plus the `dead_code`
 /// block inside the combined and audit envelopes).
 ///
 /// The body is the full `AnalysisResults` flattened into the envelope so
-/// every issue array (`unused_files`, `unused_exports`, ...) lives at the
+/// every finding array (`unused_files`, `unused_exports`, ...) lives at the
 /// top level, matching the existing wire shape. `entry_points` lifts the
 /// otherwise `#[serde(skip)]`'d `AnalysisResults::entry_point_summary` back
 /// into the JSON output. `summary` carries the per-category counts the
@@ -114,7 +114,8 @@ const fn is_zero(count: &usize) -> bool {
 #[derive(Debug, Clone, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[cfg_attr(feature = "schema", schemars(title = "fallow dead-code --format json"))]
-pub struct CheckOutput {
+#[cfg_attr(feature = "schema", schemars(rename = "CheckOutput"))]
+pub struct CheckOutput<R = AnalysisResults> {
     /// Dead-code output schema version; currently [`CHECK_SCHEMA_VERSION`].
     #[cfg_attr(feature = "schema", schemars(with = "CheckSchemaVersion"))]
     pub schema_version: SchemaVersion,
@@ -122,17 +123,23 @@ pub struct CheckOutput {
     pub version: ToolVersion,
     /// Wall-clock analysis duration in milliseconds.
     pub elapsed_ms: ElapsedMs,
-    /// Total findings across all issue arrays; excludes `next_steps`.
-    pub total_issues: usize,
+    /// Total findings across all finding arrays; excludes `next_steps`.
+    pub total_findings: usize,
     /// Entry-point totals per source, when the analysis recorded them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub entry_points: Option<EntryPoints>,
+    /// `true` when the dead-code analysis ran in production mode. The rules for
+    /// dev and optional dependencies are then off, so an empty list does not
+    /// mean that the run checked them. Serialized only when `true`: an absent
+    /// field means that the analysis did not run in production mode.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub production: bool,
     /// Per-category finding counts.
     pub summary: CheckSummary,
-    /// Full analysis results, flattened so each issue array sits at the
+    /// Full analysis results, flattened so each finding array sits at the
     /// envelope root.
     #[serde(flatten)]
-    pub results: AnalysisResults,
+    pub results: R,
     /// Count deltas against the matched baseline, in baseline runs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub baseline_deltas: Option<BaselineDeltas>,
@@ -161,15 +168,15 @@ pub struct CheckOutput {
     /// always emits it, with the command's default exit rule in it also when
     /// no flag armed a gate, so a CI integration reads the verdict instead of
     /// guessing from a process status it usually cannot see. A gate fails the
-    /// build when `status` is `fail` AND `enforced` is true. The typed
+    /// build when `status` is `fail` and `enforced` is true. The typed
     /// programmatic API runs no CLI gate and leaves it absent. See
     /// [`crate::GateOutcomes`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gate_outcomes: Option<crate::GateOutcomes>,
-    /// Every narrowing or shaping request this run RECEIVED, keyed by name,
+    /// Every narrowing or shaping request this run received, keyed by name,
     /// absent when it was asked for nothing. An entry whose `status` is not
     /// `applied` means the run could not do what it was asked and reported
-    /// something WIDER instead, so what follows is a valid report of a scope
+    /// something wider instead, so what follows is a valid report of a scope
     /// nobody requested. Honoured requests are published too, with
     /// `status: "applied"`, so an absent object means "nothing was asked for",
     /// never "nothing failed". See [`crate::RequestOutcomes`].
@@ -179,8 +186,9 @@ pub struct CheckOutput {
     /// baselines were selected, including runs with a global changed-since ref.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub package_baselines: Vec<crate::PackageBaselineStatus>,
-    /// `_meta` block with docs and rule definitions, when `--explain` was
-    /// passed.
+    /// `_meta` block. A `--format json` run of the CLI always sets
+    /// `telemetry.analysis_run_id`. With `--explain`, it also holds the docs
+    /// URL and the rule definitions.
     #[serde(rename = "_meta", default, skip_serializing_if = "Option::is_none")]
     pub meta: Option<Meta>,
     /// Non-fatal diagnostics about the project itself, from all three stages
@@ -206,7 +214,7 @@ pub struct CheckOutput {
     ///
     /// Analysis-stage and plugin-stage kinds therefore reach only the envelopes
     /// whose run includes a dead-code analyze pass, never a standalone
-    /// `fallow dupes --format json`. `path` is project-root-relative with
+    /// `fallow duplication --format json`. `path` is project-root-relative with
     /// forward slashes; the array is omitted when empty. The same list is
     /// repeated on each top-level command's envelope so single-command
     /// consumers see it without having to look at a separate top-level field.
@@ -223,7 +231,7 @@ pub struct CheckOutput {
     /// and withholds the removal while a caveat stands.
     ///
     /// `excluded-by-default-ignore` is the one source-discovery kind that
-    /// reports unseen files WITHOUT raising a caveat. It names a built-in
+    /// reports unseen files without raising a caveat. It names a built-in
     /// ignore pattern (`**/dist/**`, `**/build/**`, `**/coverage/**`, or one
     /// of the four minified-bundle globs) that removed candidate source files
     /// from the walk, which is designed behavior on generated output rather
@@ -235,22 +243,30 @@ pub struct CheckOutput {
     /// about.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub workspace_diagnostics: Vec<WorkspaceDiagnostic>,
+    /// Whether the analysis saw everything it needed, and what it did not
+    /// see. A view of `workspace_diagnostics`, `_meta.type_aware` and the
+    /// abstention flag. The JSON writers add it to a dead-code report root. It
+    /// is absent in an architecture report, in a section of a combined or
+    /// audit report, and in a `--summary` report. See
+    /// [`crate::AnalysisCoverage`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub analysis_coverage: Option<crate::AnalysisCoverage>,
     /// Read-only follow-up commands computed from this run's findings, emitted
     /// at the JSON root so an agent acting on the output is pointed at fallow's
     /// adjacent verification capabilities (trace, complexity breakdown, audit,
     /// workspace scoping). Each command is runnable as-is and never mutating;
     /// see [`NextStep`] for both contracts. Omitted when empty or when
-    /// `FALLOW_SUGGESTIONS=off`; does NOT contribute to `total_issues`.
+    /// `FALLOW_SUGGESTIONS=off`; does NOT contribute to `total_findings`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub next_steps: Vec<NextStep>,
 }
 
 /// Envelope emitted by `fallow dead-code --group-by ... --format json`.
 ///
-/// Issues are partitioned into resolver buckets (CODEOWNERS team, directory
+/// Findings are partitioned into resolver buckets (CODEOWNERS team, directory
 /// prefix, workspace package, or GitLab CODEOWNERS section) instead of flat
-/// arrays. Each bucket carries the same issue-array shape as the ungrouped
-/// `CheckOutput` body, plus per-group `key` / `owners` / `total_issues`.
+/// arrays. Each bucket carries the same finding-array shape as the ungrouped
+/// `CheckOutput` body, plus per-group `key` / `owners` / `total_findings`.
 #[derive(Debug, Clone, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[cfg_attr(
@@ -267,10 +283,16 @@ pub struct CheckGroupedOutput {
     pub version: ToolVersion,
     /// Wall-clock analysis duration in milliseconds.
     pub elapsed_ms: ElapsedMs,
-    /// Resolver the issues were grouped by.
+    /// Resolver the findings were grouped by.
     pub grouped_by: GroupByMode,
     /// Total findings across all groups.
-    pub total_issues: usize,
+    pub total_findings: usize,
+    /// `true` when the dead-code analysis ran in production mode. The rules for
+    /// dev and optional dependencies are then off, so an empty list does not
+    /// mean that the run checked them. Serialized only when `true`: an absent
+    /// field means that the analysis did not run in production mode.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub production: bool,
     /// One bucket per resolver key.
     pub groups: Vec<CheckGroupedEntry>,
     /// `true` when the `unused-load-data-key` detector abstained for the whole
@@ -280,12 +302,15 @@ pub struct CheckGroupedOutput {
     /// only when `true`, like the flat `CheckOutput` field.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unused_load_data_keys_global_abstain: bool,
-    /// Number of export and member findings that the run hid because their
-    /// file is an unused file. The count covers the whole run, so it is on
-    /// the root and not in a group. Serialized only when not zero, like the
-    /// flat `CheckOutput` field.
+    /// Number of export, member and namespace-escape findings that the run
+    /// hid because their file is an unused file. The count covers the whole
+    /// run, so it is on the root and not in a group. Serialized only when not
+    /// zero, like the flat `CheckOutput` field.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub cascade_hidden: usize,
+    /// Placement findings hidden by `--only-rules unused-deps` across all groups before baselines.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub misplaced_dependencies_hidden: Option<usize>,
     /// This run's view of the loaded baseline, present only in baseline runs.
     /// Carries the staleness counts, the advisory verdict and `gate_trips`, the
     /// same boolean `--fail-on-stale-baseline` exits on, so a CI integration
@@ -305,15 +330,15 @@ pub struct CheckGroupedOutput {
     /// always emits it, with the command's default exit rule in it also when
     /// no flag armed a gate, so a CI integration reads the verdict instead of
     /// guessing from a process status it usually cannot see. A gate fails the
-    /// build when `status` is `fail` AND `enforced` is true. The typed
+    /// build when `status` is `fail` and `enforced` is true. The typed
     /// programmatic API runs no CLI gate and leaves it absent. See
     /// [`crate::GateOutcomes`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gate_outcomes: Option<crate::GateOutcomes>,
-    /// Every narrowing or shaping request this run RECEIVED, keyed by name,
+    /// Every narrowing or shaping request this run received, keyed by name,
     /// absent when it was asked for nothing. An entry whose `status` is not
     /// `applied` means the run could not do what it was asked and reported
-    /// something WIDER instead, so what follows is a valid report of a scope
+    /// something wider instead, so what follows is a valid report of a scope
     /// nobody requested. Honoured requests are published too, with
     /// `status: "applied"`, so an absent object means "nothing was asked for",
     /// never "nothing failed". See [`crate::RequestOutcomes`].
@@ -322,14 +347,20 @@ pub struct CheckGroupedOutput {
     /// Applied package Git refs, omitted outside package-baseline runs.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub package_baselines: Vec<crate::PackageBaselineStatus>,
-    /// `_meta` block with docs and rule definitions, when `--explain` was
-    /// passed.
+    /// `_meta` block. A `--format json` run of the CLI always sets
+    /// `telemetry.analysis_run_id`. With `--explain`, it also holds the docs
+    /// URL and the rule definitions.
     #[serde(rename = "_meta", default, skip_serializing_if = "Option::is_none")]
     pub meta: Option<Meta>,
-    /// Diagnostics collected for the full analysis before issue grouping.
+    /// Diagnostics collected for the full analysis before finding grouping.
     /// See [`CheckOutput::workspace_diagnostics`] for the contract.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub workspace_diagnostics: Vec<WorkspaceDiagnostic>,
+    /// Whether the analysis saw everything it needed, for the full analysis
+    /// before finding grouping. See [`CheckOutput::analysis_coverage`] for the
+    /// contract.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub analysis_coverage: Option<crate::AnalysisCoverage>,
     /// Read-only follow-up commands computed from the full (ungrouped) findings.
     /// See [`CheckOutput::next_steps`] for the contract.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -348,13 +379,13 @@ pub struct CheckGroupedEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owners: Option<Vec<String>>,
     /// Findings in this group.
-    pub total_issues: usize,
+    pub total_findings: usize,
     /// Group-scoped analysis results, flattened like the ungrouped body.
     #[serde(flatten)]
     pub results: AnalysisResults,
 }
 
-/// Resolver mode label for grouped envelopes (dead-code, dupes, health).
+/// Resolver mode label for grouped envelopes (dead-code, duplication, health).
 ///
 /// `owner` groups by CODEOWNERS team, `directory` groups by top-level
 /// directory prefix, `package` groups by workspace package name, `section`
@@ -374,7 +405,7 @@ pub enum GroupByMode {
 }
 
 /// Inputs for building the dead-code JSON envelope.
-pub struct CheckOutputInput {
+pub struct CheckOutputInput<R = AnalysisResults> {
     /// Dead-code output schema version to report.
     pub schema_version: u32,
     /// Fallow CLI version to report.
@@ -382,7 +413,7 @@ pub struct CheckOutputInput {
     /// Wall-clock analysis duration; serialized as whole milliseconds.
     pub elapsed: Duration,
     /// Engine analysis results to embed.
-    pub results: AnalysisResults,
+    pub results: R,
     /// Whether duplicate-export findings are fixable via config edits, which
     /// flips their `config_fixable` action flag.
     pub config_fixable: bool,
@@ -398,18 +429,25 @@ pub struct CheckOutputInput {
 /// Build the typed dead-code JSON envelope from engine results.
 #[must_use]
 pub fn build_check_output(input: CheckOutputInput) -> CheckOutput {
-    let mut results = input.results;
-    apply_config_fixable_to_duplicate_exports(&mut results, input.config_fixable);
-    harmonize_multi_kind_suppress_line_actions(&mut results);
+    let mut input = input;
+    apply_config_fixable_to_duplicate_exports(&mut input.results, input.config_fixable);
+    harmonize_multi_kind_suppress_line_actions(&mut input.results);
+    check_envelope(input)
+}
+
+pub fn check_envelope<R: std::borrow::Borrow<AnalysisResults>>(
+    input: CheckOutputInput<R>,
+) -> CheckOutput<R> {
+    let results = input.results.borrow();
     let mut meta = input.meta;
     if let Some(meta) = meta.as_mut() {
-        crate::retain_reported_rules(meta, [&results]);
+        crate::retain_reported_rules(meta, [results]);
     }
     CheckOutput {
         schema_version: SchemaVersion(input.schema_version),
         version: ToolVersion(input.version),
         elapsed_ms: ElapsedMs(input.elapsed.as_millis() as u64),
-        total_issues: results.total_issues(),
+        total_findings: results.total_findings(),
         entry_points: results
             .entry_point_summary
             .as_ref()
@@ -421,8 +459,9 @@ pub fn build_check_output(input: CheckOutputInput) -> CheckOutput {
                     .map(|(key, value)| (key.replace(' ', "_"), *value))
                     .collect(),
             }),
-        summary: build_check_summary(&results),
-        results,
+        production: false,
+        summary: build_check_summary(results),
+        results: input.results,
         baseline_deltas: None,
         baseline: None,
         baseline_staleness: None,
@@ -433,7 +472,23 @@ pub fn build_check_output(input: CheckOutputInput) -> CheckOutput {
         package_baselines: Vec::new(),
         meta,
         workspace_diagnostics: input.workspace_diagnostics,
+        analysis_coverage: None,
         next_steps: input.next_steps,
+    }
+}
+
+impl<R: std::borrow::Borrow<AnalysisResults>> CheckOutput<R> {
+    /// Add the coverage view to a report root of `command`. Call it after the
+    /// metadata and the diagnostics are final. An architecture report has no
+    /// coverage view.
+    pub(crate) fn add_analysis_coverage(&mut self, command: CheckEnvelope) {
+        self.analysis_coverage = (command == CheckEnvelope::DeadCode).then(|| {
+            crate::AnalysisCoverage::derive(
+                &self.workspace_diagnostics,
+                self.meta.as_ref().and_then(|meta| meta.type_aware.as_ref()),
+                self.results.borrow().unused_load_data_keys_global_abstain,
+            )
+        });
     }
 }
 
@@ -442,7 +497,7 @@ fn serialize_check_family_json_output<T: Serialize>(
     kind: &'static str,
     analysis_run_id: Option<&str>,
 ) -> Result<serde_json::Value, serde_json::Error> {
-    let mut value = serialize_named_json_output(output, kind)?;
+    let mut value = render_model(output, kind)?;
     attach_telemetry_meta(&mut value, analysis_run_id);
     Ok(value)
 }
@@ -453,9 +508,10 @@ fn serialize_check_family_json_output<T: Serialize>(
 ///
 /// Returns a serde error when the dead-code output cannot be converted to JSON.
 pub fn serialize_check_json_output(
-    output: CheckOutput,
+    mut output: CheckOutput,
     analysis_run_id: Option<&str>,
 ) -> Result<serde_json::Value, serde_json::Error> {
+    output.add_analysis_coverage(CheckEnvelope::DeadCode);
     serialize_check_family_json_output(output, "dead-code", analysis_run_id)
 }
 
@@ -466,9 +522,17 @@ pub fn serialize_check_json_output(
 /// Returns a serde error when the grouped dead-code output cannot be converted
 /// to JSON.
 pub fn serialize_check_grouped_json_output(
-    output: CheckGroupedOutput,
+    mut output: CheckGroupedOutput,
     analysis_run_id: Option<&str>,
 ) -> Result<serde_json::Value, serde_json::Error> {
+    output.analysis_coverage = Some(crate::AnalysisCoverage::derive(
+        &output.workspace_diagnostics,
+        output
+            .meta
+            .as_ref()
+            .and_then(|meta| meta.type_aware.as_ref()),
+        output.unused_load_data_keys_global_abstain,
+    ));
     serialize_check_family_json_output(output, "dead-code-grouped", analysis_run_id)
 }
 
@@ -519,497 +583,99 @@ pub fn apply_config_fixable_to_duplicate_exports(
 
 type SuppressAnchor = (String, u32);
 
-macro_rules! visit_suppress_line_findings {
-    ($results:expr, $visit:expr) => {{
-        let results = $results;
-        for finding in &results.unused_exports {
-            $visit(&finding.export.path, finding.export.line, &finding.actions);
+// A stable sort keeps the visit order for suppression kinds of equal rank.
+macro_rules! suppression_families {
+    ($visit:ident) => {
+        $visit! {
+            unused_exports => export.path,
+            unused_types => export.path,
+            private_type_leaks => leak.path,
+            deprecated_exports_in_use => export.path,
+            unused_enum_members => member.path,
+            unused_class_members => member.path,
+            unused_store_members => member.path,
+            unused_namespace_members => member.path,
+            unused_protected_class_members => member.path,
+            namespace_escapes => escape.path,
+            test_only_exports => export.path,
+            unconsumed_workspace_exports => export.path,
+            unused_package_imports => import.path,
+            missing_package_targets => target.path,
+            low_signal_tests => test.path,
+            missing_unique_constraints => create.path,
+            unresolved_imports => import.path,
+            unused_dependencies => dep.path,
+            unused_dev_dependencies => dep.path,
+            unused_optional_dependencies => dep.path,
+            type_only_dependencies => dep.path,
+            test_only_dependencies => dep.path,
+            dev_dependencies_in_production => dep.path,
+            circular_dependencies => circular_dependencies,
+            package_cycles => package_cycles,
+            boundary_violations => violation.from_path,
+            boundary_coverage_violations => violation.path,
+            boundary_call_violations => violation.path,
+            policy_violations => violation.path,
+            unused_catalog_entries => entry.path,
+            empty_catalog_groups => group.path,
+            unresolved_catalog_references => reference.path,
+            unused_dependency_overrides => entry.path,
+            misconfigured_dependency_overrides => entry.path,
+            invalid_client_exports => export.path,
+            mixed_client_server_barrels => barrel.path,
+            misplaced_directives => directive_site.path,
+            unprovided_injects => inject.path,
+            writes_outside_transaction => write.path,
+            unrendered_components => component.path,
+            route_collisions => collision.path,
+            dynamic_segment_name_conflicts => conflict.path,
+            unused_component_props => prop.path,
+            absent_component_props => prop.path,
+            constant_parameters => parameter.path,
+            unused_return_keys => key.path,
+            unused_component_emits => emit.path,
+            unused_component_inputs => input.path,
+            unused_component_outputs => output.path,
+            unused_svelte_events => event.path,
+            unused_effect_layers => layer.path,
+            duplicate_export_aliases => alias.path,
+            unused_tagged_errors => error.path,
+            unproduced_catch_tags => catch_tag.path,
+            unused_server_actions => action.path,
+            unused_load_data_keys => key.path,
+            prop_drilling_chains => prop_drilling_chains,
+            thin_wrappers => wrapper.file,
+            duplicate_prop_shapes => shape.file,
         }
-        for finding in &results.unused_types {
-            $visit(&finding.export.path, finding.export.line, &finding.actions);
-        }
-        for finding in &results.private_type_leaks {
-            $visit(&finding.leak.path, finding.leak.line, &finding.actions);
-        }
-        for finding in &results.deprecated_exports_in_use {
-            $visit(&finding.export.path, finding.export.line, &finding.actions);
-        }
-        for finding in &results.unused_enum_members {
-            $visit(&finding.member.path, finding.member.line, &finding.actions);
-        }
-        for finding in &results.unused_class_members {
-            $visit(&finding.member.path, finding.member.line, &finding.actions);
-        }
-        for finding in &results.unused_store_members {
-            $visit(&finding.member.path, finding.member.line, &finding.actions);
-        }
-        for finding in &results.unused_namespace_members {
-            $visit(&finding.member.path, finding.member.line, &finding.actions);
-        }
-        for finding in &results.unresolved_imports {
-            $visit(&finding.import.path, finding.import.line, &finding.actions);
-        }
-        for finding in &results.unused_dependencies {
-            $visit(&finding.dep.path, finding.dep.line, &finding.actions);
-        }
-        for finding in &results.unused_dev_dependencies {
-            $visit(&finding.dep.path, finding.dep.line, &finding.actions);
-        }
-        for finding in &results.unused_optional_dependencies {
-            $visit(&finding.dep.path, finding.dep.line, &finding.actions);
-        }
-        for finding in &results.type_only_dependencies {
-            $visit(&finding.dep.path, finding.dep.line, &finding.actions);
-        }
-        for finding in &results.test_only_dependencies {
-            $visit(&finding.dep.path, finding.dep.line, &finding.actions);
-        }
-        for finding in &results.dev_dependencies_in_production {
-            $visit(&finding.dep.path, finding.dep.line, &finding.actions);
-        }
-        for finding in &results.circular_dependencies {
-            if let Some(path) = finding.cycle.files.first() {
-                $visit(path, finding.cycle.line, &finding.actions);
-            }
-        }
-        for finding in &results.package_cycles {
-            if let Some(edge) = finding.cycle.edges.first() {
-                $visit(&edge.path, edge.line, &finding.actions);
-            }
-        }
-        for finding in &results.boundary_violations {
-            $visit(
-                &finding.violation.from_path,
-                finding.violation.line,
-                &finding.actions,
-            );
-        }
-        for finding in &results.boundary_coverage_violations {
-            $visit(
-                &finding.violation.path,
-                finding.violation.line,
-                &finding.actions,
-            );
-        }
-        for finding in &results.boundary_call_violations {
-            $visit(
-                &finding.violation.path,
-                finding.violation.line,
-                &finding.actions,
-            );
-        }
-        for finding in &results.policy_violations {
-            $visit(
-                &finding.violation.path,
-                finding.violation.line,
-                &finding.actions,
-            );
-        }
-        for finding in &results.unused_catalog_entries {
-            $visit(&finding.entry.path, finding.entry.line, &finding.actions);
-        }
-        for finding in &results.empty_catalog_groups {
-            $visit(&finding.group.path, finding.group.line, &finding.actions);
-        }
-        for finding in &results.unresolved_catalog_references {
-            $visit(
-                &finding.reference.path,
-                finding.reference.line,
-                &finding.actions,
-            );
-        }
-        for finding in &results.unused_dependency_overrides {
-            $visit(&finding.entry.path, finding.entry.line, &finding.actions);
-        }
-        for finding in &results.misconfigured_dependency_overrides {
-            $visit(&finding.entry.path, finding.entry.line, &finding.actions);
-        }
-        for finding in &results.invalid_client_exports {
-            $visit(&finding.export.path, finding.export.line, &finding.actions);
-        }
-        for finding in &results.mixed_client_server_barrels {
-            $visit(&finding.barrel.path, finding.barrel.line, &finding.actions);
-        }
-        for finding in &results.misplaced_directives {
-            $visit(
-                &finding.directive_site.path,
-                finding.directive_site.line,
-                &finding.actions,
-            );
-        }
-        for finding in &results.unprovided_injects {
-            $visit(&finding.inject.path, finding.inject.line, &finding.actions);
-        }
-        for finding in &results.unrendered_components {
-            $visit(
-                &finding.component.path,
-                finding.component.line,
-                &finding.actions,
-            );
-        }
-        for finding in &results.route_collisions {
-            $visit(
-                &finding.collision.path,
-                finding.collision.line,
-                &finding.actions,
-            );
-        }
-        for finding in &results.dynamic_segment_name_conflicts {
-            $visit(
-                &finding.conflict.path,
-                finding.conflict.line,
-                &finding.actions,
-            );
-        }
-        for finding in &results.unused_component_props {
-            $visit(&finding.prop.path, finding.prop.line, &finding.actions);
-        }
-        for finding in &results.absent_component_props {
-            $visit(&finding.prop.path, finding.prop.line, &finding.actions);
-        }
-        for finding in &results.unused_component_emits {
-            $visit(&finding.emit.path, finding.emit.line, &finding.actions);
-        }
-        for finding in &results.unused_component_inputs {
-            $visit(&finding.input.path, finding.input.line, &finding.actions);
-        }
-        for finding in &results.unused_component_outputs {
-            $visit(&finding.output.path, finding.output.line, &finding.actions);
-        }
-        for finding in &results.unused_svelte_events {
-            $visit(&finding.event.path, finding.event.line, &finding.actions);
-        }
-        for finding in &results.unused_effect_layers {
-            $visit(&finding.layer.path, finding.layer.line, &finding.actions);
-        }
-        for finding in &results.duplicate_export_aliases {
-            $visit(&finding.alias.path, finding.alias.line, &finding.actions);
-        }
-        for finding in &results.unused_tagged_errors {
-            $visit(&finding.error.path, finding.error.line, &finding.actions);
-        }
-        for finding in &results.unproduced_catch_tags {
-            $visit(
-                &finding.catch_tag.path,
-                finding.catch_tag.line,
-                &finding.actions,
-            );
-        }
-        for finding in &results.unused_server_actions {
-            $visit(&finding.action.path, finding.action.line, &finding.actions);
-        }
-        for finding in &results.unused_load_data_keys {
-            $visit(&finding.key.path, finding.key.line, &finding.actions);
-        }
-        for finding in &results.prop_drilling_chains {
-            if let Some(hop) = finding.chain.hops.first() {
-                $visit(&hop.file, hop.line, &finding.actions);
-            }
-        }
-        for finding in &results.thin_wrappers {
-            $visit(
-                &finding.wrapper.file,
-                finding.wrapper.line,
-                &finding.actions,
-            );
-        }
-        for finding in &results.duplicate_prop_shapes {
-            $visit(&finding.shape.file, finding.shape.line, &finding.actions);
-        }
-    }};
+    };
 }
 
-macro_rules! visit_suppress_line_findings_mut {
-    ($results:expr, $visit:expr) => {{
-        let results = $results;
-        for finding in &mut results.unused_exports {
-            $visit(
-                &finding.export.path,
-                finding.export.line,
-                &mut finding.actions,
-            );
-        }
-        for finding in &mut results.unused_types {
-            $visit(
-                &finding.export.path,
-                finding.export.line,
-                &mut finding.actions,
-            );
-        }
-        for finding in &mut results.private_type_leaks {
-            $visit(&finding.leak.path, finding.leak.line, &mut finding.actions);
-        }
-        for finding in &mut results.deprecated_exports_in_use {
-            $visit(
-                &finding.export.path,
-                finding.export.line,
-                &mut finding.actions,
-            );
-        }
-        for finding in &mut results.unused_enum_members {
-            $visit(
-                &finding.member.path,
-                finding.member.line,
-                &mut finding.actions,
-            );
-        }
-        for finding in &mut results.unused_class_members {
-            $visit(
-                &finding.member.path,
-                finding.member.line,
-                &mut finding.actions,
-            );
-        }
-        for finding in &mut results.unused_store_members {
-            $visit(
-                &finding.member.path,
-                finding.member.line,
-                &mut finding.actions,
-            );
-        }
-        for finding in &mut results.unused_namespace_members {
-            $visit(
-                &finding.member.path,
-                finding.member.line,
-                &mut finding.actions,
-            );
-        }
-        for finding in &mut results.unresolved_imports {
-            $visit(
-                &finding.import.path,
-                finding.import.line,
-                &mut finding.actions,
-            );
-        }
-        for finding in &mut results.unused_dependencies {
-            $visit(&finding.dep.path, finding.dep.line, &mut finding.actions);
-        }
-        for finding in &mut results.unused_dev_dependencies {
-            $visit(&finding.dep.path, finding.dep.line, &mut finding.actions);
-        }
-        for finding in &mut results.unused_optional_dependencies {
-            $visit(&finding.dep.path, finding.dep.line, &mut finding.actions);
-        }
-        for finding in &mut results.type_only_dependencies {
-            $visit(&finding.dep.path, finding.dep.line, &mut finding.actions);
-        }
-        for finding in &mut results.test_only_dependencies {
-            $visit(&finding.dep.path, finding.dep.line, &mut finding.actions);
-        }
-        for finding in &mut results.dev_dependencies_in_production {
-            $visit(&finding.dep.path, finding.dep.line, &mut finding.actions);
-        }
-        for finding in &mut results.circular_dependencies {
-            if let Some(path) = finding.cycle.files.first() {
-                $visit(path, finding.cycle.line, &mut finding.actions);
-            }
-        }
-        for finding in &mut results.package_cycles {
-            if let Some(edge) = finding.cycle.edges.first() {
-                $visit(&edge.path, edge.line, &mut finding.actions);
-            }
-        }
-        for finding in &mut results.boundary_violations {
-            $visit(
-                &finding.violation.from_path,
-                finding.violation.line,
-                &mut finding.actions,
-            );
-        }
-        for finding in &mut results.boundary_coverage_violations {
-            $visit(
-                &finding.violation.path,
-                finding.violation.line,
-                &mut finding.actions,
-            );
-        }
-        for finding in &mut results.boundary_call_violations {
-            $visit(
-                &finding.violation.path,
-                finding.violation.line,
-                &mut finding.actions,
-            );
-        }
-        for finding in &mut results.policy_violations {
-            $visit(
-                &finding.violation.path,
-                finding.violation.line,
-                &mut finding.actions,
-            );
-        }
-        for finding in &mut results.unused_catalog_entries {
-            $visit(
-                &finding.entry.path,
-                finding.entry.line,
-                &mut finding.actions,
-            );
-        }
-        for finding in &mut results.empty_catalog_groups {
-            $visit(
-                &finding.group.path,
-                finding.group.line,
-                &mut finding.actions,
-            );
-        }
-        for finding in &mut results.unresolved_catalog_references {
-            $visit(
-                &finding.reference.path,
-                finding.reference.line,
-                &mut finding.actions,
-            );
-        }
-        for finding in &mut results.unused_dependency_overrides {
-            $visit(
-                &finding.entry.path,
-                finding.entry.line,
-                &mut finding.actions,
-            );
-        }
-        for finding in &mut results.misconfigured_dependency_overrides {
-            $visit(
-                &finding.entry.path,
-                finding.entry.line,
-                &mut finding.actions,
-            );
-        }
-        for finding in &mut results.invalid_client_exports {
-            $visit(
-                &finding.export.path,
-                finding.export.line,
-                &mut finding.actions,
-            );
-        }
-        for finding in &mut results.mixed_client_server_barrels {
-            $visit(
-                &finding.barrel.path,
-                finding.barrel.line,
-                &mut finding.actions,
-            );
-        }
-        for finding in &mut results.misplaced_directives {
-            $visit(
-                &finding.directive_site.path,
-                finding.directive_site.line,
-                &mut finding.actions,
-            );
-        }
-        for finding in &mut results.unprovided_injects {
-            $visit(
-                &finding.inject.path,
-                finding.inject.line,
-                &mut finding.actions,
-            );
-        }
-        for finding in &mut results.unrendered_components {
-            $visit(
-                &finding.component.path,
-                finding.component.line,
-                &mut finding.actions,
-            );
-        }
-        for finding in &mut results.route_collisions {
-            $visit(
-                &finding.collision.path,
-                finding.collision.line,
-                &mut finding.actions,
-            );
-        }
-        for finding in &mut results.dynamic_segment_name_conflicts {
-            $visit(
-                &finding.conflict.path,
-                finding.conflict.line,
-                &mut finding.actions,
-            );
-        }
-        for finding in &mut results.unused_component_props {
-            $visit(&finding.prop.path, finding.prop.line, &mut finding.actions);
-        }
-        for finding in &mut results.absent_component_props {
-            $visit(&finding.prop.path, finding.prop.line, &mut finding.actions);
-        }
-        for finding in &mut results.unused_component_emits {
-            $visit(&finding.emit.path, finding.emit.line, &mut finding.actions);
-        }
-        for finding in &mut results.unused_component_inputs {
-            $visit(
-                &finding.input.path,
-                finding.input.line,
-                &mut finding.actions,
-            );
-        }
-        for finding in &mut results.unused_component_outputs {
-            $visit(
-                &finding.output.path,
-                finding.output.line,
-                &mut finding.actions,
-            );
-        }
-        for finding in &mut results.unused_svelte_events {
-            $visit(
-                &finding.event.path,
-                finding.event.line,
-                &mut finding.actions,
-            );
-        }
-        for finding in &mut results.unused_effect_layers {
-            $visit(
-                &finding.layer.path,
-                finding.layer.line,
-                &mut finding.actions,
-            );
-        }
-        for finding in &mut results.duplicate_export_aliases {
-            $visit(
-                &finding.alias.path,
-                finding.alias.line,
-                &mut finding.actions,
-            );
-        }
-        for finding in &mut results.unused_tagged_errors {
-            $visit(
-                &finding.error.path,
-                finding.error.line,
-                &mut finding.actions,
-            );
-        }
-        for finding in &mut results.unproduced_catch_tags {
-            $visit(
-                &finding.catch_tag.path,
-                finding.catch_tag.line,
-                &mut finding.actions,
-            );
-        }
-        for finding in &mut results.unused_server_actions {
-            $visit(
-                &finding.action.path,
-                finding.action.line,
-                &mut finding.actions,
-            );
-        }
-        for finding in &mut results.unused_load_data_keys {
-            $visit(&finding.key.path, finding.key.line, &mut finding.actions);
-        }
-        for finding in &mut results.prop_drilling_chains {
-            if let Some(hop) = finding.chain.hops.first() {
-                $visit(&hop.file, hop.line, &mut finding.actions);
-            }
-        }
-        for finding in &mut results.thin_wrappers {
-            $visit(
-                &finding.wrapper.file,
-                finding.wrapper.line,
-                &mut finding.actions,
-            );
-        }
-        for finding in &mut results.duplicate_prop_shapes {
-            $visit(
-                &finding.shape.file,
-                finding.shape.line,
-                &mut finding.actions,
-            );
-        }
-    }};
+macro_rules! suppression_site {
+    ($row:ident, circular_dependencies) => {
+        $row.cycle
+            .files
+            .first()
+            .map(|file| (file.as_path(), $row.cycle.line))
+    };
+    ($row:ident, package_cycles) => {
+        $row.cycle
+            .edges
+            .first()
+            .map(|edge| (edge.path.as_path(), edge.line))
+    };
+    ($row:ident, prop_drilling_chains) => {
+        $row.chain
+            .hops
+            .first()
+            .map(|hop| (hop.file.as_path(), hop.line))
+    };
+    ($row:ident, $source:ident.$path:ident) => {
+        Some(($row.$source.$path.as_path(), $row.$source.line))
+    };
 }
+
+#[path = "check_json.rs"]
+mod check_json;
 
 /// Merge same-line suppress actions so multi-kind findings share one comment.
 ///
@@ -1024,6 +690,79 @@ pub fn harmonize_multi_kind_suppress_line_actions(results: &mut AnalysisResults)
         return;
     }
     rewrite_dead_code_suppress_line_actions(results, &anchors);
+}
+
+/// Harmonized `// fallow-ignore-next-line ...` comment maps computed on
+/// borrowed dead-code and health results without cloning either report.
+pub struct HarmonizedComments {
+    pub dead_code: rustc_hash::FxHashMap<(&'static str, usize), String>,
+    pub health_findings: rustc_hash::FxHashMap<usize, String>,
+    pub health_prop_drilling: rustc_hash::FxHashMap<usize, String>,
+}
+
+/// Compute multi-kind harmonized suppress-line comments for borrowed results.
+pub fn compute_harmonized_comments(
+    dead_code: Option<&AnalysisResults>,
+    health: Option<&HealthReport>,
+) -> HarmonizedComments {
+    let mut anchors: BTreeMap<SuppressAnchor, Vec<String>> = BTreeMap::new();
+    if let Some(results) = dead_code {
+        collect_dead_code_suppress_line_anchors(results, &mut anchors);
+    }
+    if let Some(report) = health {
+        collect_health_suppress_line_anchors(report, &mut anchors);
+    }
+    retain_multi_kind_anchors(&mut anchors);
+    let mut out = HarmonizedComments {
+        dead_code: rustc_hash::FxHashMap::default(),
+        health_findings: rustc_hash::FxHashMap::default(),
+        health_prop_drilling: rustc_hash::FxHashMap::default(),
+    };
+    if anchors.is_empty() {
+        return out;
+    }
+    if let Some(results) = dead_code {
+        macro_rules! index_comments {
+            ($($field:ident => $($site:ident).+),+ $(,)?) => {
+                $(
+                    for (index, row) in results.$field.iter().enumerate() {
+                        if let Some((path, line)) = suppression_site!(row, $($site).+)
+                            && let Some(kinds) = anchors.get(&suppress_anchor(path, line))
+                        {
+                            out.dead_code.insert(
+                                (stringify!($field), index),
+                                format!("// fallow-ignore-next-line {}", kinds.join(", ")),
+                            );
+                        }
+                    }
+                )+
+            };
+        }
+        suppression_families!(index_comments);
+    }
+    if let Some(report) = health {
+        for (index, finding) in report.findings.iter().enumerate() {
+            let anchor = suppress_anchor(&finding.violation.path, finding.violation.line);
+            if let Some(kinds) = anchors.get(&anchor) {
+                out.health_findings.insert(
+                    index,
+                    format!("// fallow-ignore-next-line {}", kinds.join(", ")),
+                );
+            }
+        }
+        for (index, finding) in report.prop_drilling_chains.iter().enumerate() {
+            if let Some(hop) = finding.chain.hops.first() {
+                let anchor = suppress_anchor(&hop.file, hop.line);
+                if let Some(kinds) = anchors.get(&anchor) {
+                    out.health_prop_drilling.insert(
+                        index,
+                        format!("// fallow-ignore-next-line {}", kinds.join(", ")),
+                    );
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Merge same-line suppress actions across dead-code and health sections.
@@ -1068,25 +807,39 @@ fn collect_dead_code_suppress_line_anchors(
     results: &AnalysisResults,
     anchors: &mut BTreeMap<SuppressAnchor, Vec<String>>,
 ) {
-    visit_suppress_line_findings!(results, |path: &Path, line, actions: &[IssueAction]| {
-        collect_action_kinds(path, line, actions, anchors);
-    });
+    macro_rules! collect {
+        ($($field:ident => $($site:ident).+),+ $(,)?) => {
+            $(
+                for row in &results.$field {
+                    if let Some((path, line)) = suppression_site!(row, $($site).+) {
+                        collect_action_kinds(path, line, &row.actions, anchors);
+                    }
+                }
+            )+
+        };
+    }
+    suppression_families!(collect);
 }
 
 fn rewrite_dead_code_suppress_line_actions(
     results: &mut AnalysisResults,
     anchors: &BTreeMap<SuppressAnchor, Vec<String>>,
 ) {
-    visit_suppress_line_findings_mut!(
-        results,
-        |path: &Path, line, actions: &mut Vec<IssueAction>| {
-            let anchor = suppress_anchor(path, line);
-            if let Some(kinds) = anchors.get(&anchor) {
-                let comment = format!("// fallow-ignore-next-line {}", kinds.join(", "));
-                rewrite_action_comments(actions, &comment);
-            }
-        }
-    );
+    macro_rules! rewrite {
+        ($($field:ident => $($site:ident).+),+ $(,)?) => {
+            $(
+                for row in &mut results.$field {
+                    if let Some((path, line)) = suppression_site!(row, $($site).+)
+                        && let Some(kinds) = anchors.get(&suppress_anchor(path, line))
+                    {
+                        let comment = format!("// fallow-ignore-next-line {}", kinds.join(", "));
+                        rewrite_action_comments(&mut row.actions, &comment);
+                    }
+                }
+            )+
+        };
+    }
+    suppression_families!(rewrite);
 }
 
 fn collect_health_suppress_line_anchors(
@@ -1094,6 +847,11 @@ fn collect_health_suppress_line_anchors(
     anchors: &mut BTreeMap<SuppressAnchor, Vec<String>>,
 ) {
     for finding in &report.findings {
+        // Sibling thresholds have separate suppress actions. Only combine
+        // them with other families already anchored at this location.
+        if !anchors.contains_key(&suppress_anchor(&finding.path, finding.line)) {
+            continue;
+        }
         collect_health_action_kinds(
             &finding.violation.path,
             finding.violation.line,
@@ -1133,7 +891,7 @@ fn rewrite_health_suppress_line_actions(
 fn collect_action_kinds(
     path: &Path,
     line: u32,
-    actions: &[IssueAction],
+    actions: &[FindingAction],
     anchors: &mut BTreeMap<SuppressAnchor, Vec<String>>,
 ) {
     for action in actions {
@@ -1166,9 +924,9 @@ fn collect_health_action_kinds(
     }
 }
 
-fn rewrite_action_comments(actions: &mut [IssueAction], comment: &str) {
+fn rewrite_action_comments(actions: &mut [FindingAction], comment: &str) {
     for action in actions {
-        if let IssueAction::SuppressLine(suppress) = action {
+        if let FindingAction::SuppressLine(suppress) = action {
             suppress.comment = comment.to_string();
         }
     }
@@ -1186,9 +944,9 @@ fn suppress_anchor(path: &Path, line: u32) -> SuppressAnchor {
     (path.display().to_string(), line)
 }
 
-fn suppress_line_comment(action: &IssueAction) -> Option<&str> {
+fn suppress_line_comment(action: &FindingAction) -> Option<&str> {
     match action {
-        IssueAction::SuppressLine(action) => Some(&action.comment),
+        FindingAction::SuppressLine(action) => Some(&action.comment),
         _ => None,
     }
 }
@@ -1202,13 +960,12 @@ fn health_suppress_line_comment(action: &HealthFindingAction) -> Option<&str> {
 fn parse_suppress_line_comment(comment: &str) -> Vec<String> {
     comment
         .strip_prefix("// fallow-ignore-next-line ")
-        .map(|rest| {
+        .map_or_default(|rest| {
             rest.split(|c: char| c == ',' || c.is_whitespace())
                 .filter(|token| !token.is_empty())
                 .map(str::to_string)
                 .collect()
         })
-        .unwrap_or_default()
 }
 
 fn sort_suppression_kinds(kinds: &mut [String]) {
@@ -1238,6 +995,8 @@ fn suppression_kind_rank(kind: &str) -> usize {
         "deprecated-export-in-use" => 18,
         "package-cycle" => 19,
         "unused-namespace-member" => 20,
+        "unused-protected-class-member" => 21,
+        "namespace-escape" => 22,
         _ => usize::MAX,
     }
 }
@@ -1246,7 +1005,7 @@ fn suppression_kind_rank(kind: &str) -> usize {
 #[must_use]
 pub fn build_check_summary(results: &AnalysisResults) -> CheckSummary {
     CheckSummary {
-        total_issues: results.total_issues(),
+        total_findings: results.total_findings(),
         prop_drilling_chains: results.enforced_prop_drilling_count(),
         thin_wrappers: results.enforced_thin_wrapper_count(),
         duplicate_prop_shapes: results.enforced_duplicate_prop_shape_count(),
@@ -1261,6 +1020,15 @@ pub fn build_check_summary(results: &AnalysisResults) -> CheckSummary {
         unused_enum_members: results.unused_enum_members.len(),
         unused_class_members: results.unused_class_members.len(),
         unused_namespace_members: results.unused_namespace_members.len(),
+        unused_protected_class_members: results.unused_protected_class_members.len(),
+        namespace_escapes: results.namespace_escapes.len(),
+        test_only_exports: results.test_only_exports.len(),
+        test_only_files: results.test_only_files.len(),
+        unconsumed_workspace_exports: results.unconsumed_workspace_exports.len(),
+        unused_package_imports: results.unused_package_imports.len(),
+        missing_package_targets: results.missing_package_targets.len(),
+        low_signal_tests: results.low_signal_tests.len(),
+        missing_unique_constraints: results.missing_unique_constraints.len(),
         unused_store_members: results.unused_store_members.len(),
         unresolved_imports: results.unresolved_imports.len(),
         unlisted_dependencies: results.unlisted_dependencies.len(),
@@ -1287,9 +1055,12 @@ pub fn build_check_summary(results: &AnalysisResults) -> CheckSummary {
         mixed_client_server_barrels: results.mixed_client_server_barrels.len(),
         misplaced_directives: results.misplaced_directives.len(),
         unprovided_injects: results.unprovided_injects.len(),
+        writes_outside_transaction: results.writes_outside_transaction.len(),
         unrendered_components: results.unrendered_components.len(),
         unused_component_props: results.unused_component_props.len(),
         absent_component_props: results.absent_component_props.len(),
+        constant_parameters: results.constant_parameters.len(),
+        unused_return_keys: results.unused_return_keys.len(),
         unused_component_emits: results.unused_component_emits.len(),
         unused_component_inputs: results.unused_component_inputs.len(),
         unused_component_outputs: results.unused_component_outputs.len(),
@@ -1315,7 +1086,7 @@ mod tests {
     use fallow_types::workspace::WorkspaceDiagnosticKind;
 
     #[test]
-    fn build_check_output_counts_issues_and_entry_points() {
+    fn build_check_output_counts_findings_and_entry_points() {
         let mut results = AnalysisResults::default();
         results
             .unused_files
@@ -1335,7 +1106,7 @@ mod tests {
         });
 
         assert_eq!(output.schema_version.0, 7);
-        assert_eq!(output.total_issues, 1);
+        assert_eq!(output.total_findings, 1);
         assert_eq!(output.summary.unused_files, 1);
         assert_eq!(output.elapsed_ms.0, 42);
     }
@@ -1437,6 +1208,7 @@ mod tests {
                     contributions: Vec::new(),
                     effective_thresholds: None,
                     threshold_source: None,
+                    override_comment_line: None,
                     max_file_lines: None,
                 },
                 vec![HealthFindingAction {
@@ -1621,10 +1393,12 @@ mod tests {
             version: ToolVersion("0.0.0".to_string()),
             elapsed_ms: ElapsedMs(1),
             grouped_by: GroupByMode::Directory,
-            total_issues: 0,
+            total_findings: 0,
+            production: false,
             groups: Vec::new(),
             unused_load_data_keys_global_abstain: false,
             cascade_hidden: 0,
+            misplaced_dependencies_hidden: None,
             meta: None,
             workspace_diagnostics: vec![WorkspaceDiagnostic::new(
                 root,
@@ -1633,6 +1407,7 @@ mod tests {
                     error: "permission denied".to_string(),
                 },
             )],
+            analysis_coverage: None,
             next_steps: Vec::new(),
         };
 
@@ -1640,6 +1415,7 @@ mod tests {
             .expect("grouped check output should serialize");
 
         assert_eq!(value["kind"], "dead-code-grouped");
+        assert_eq!(value["analysis_coverage"]["complete"], false);
         assert_eq!(value["_meta"]["telemetry"]["analysis_run_id"], "run-group");
         assert_eq!(
             value["workspace_diagnostics"][0]["path"],
@@ -1663,18 +1439,57 @@ mod tests {
             version: ToolVersion("0.0.0".to_string()),
             elapsed_ms: ElapsedMs(1),
             grouped_by: GroupByMode::Directory,
-            total_issues: 0,
+            total_findings: 0,
+            production: false,
             groups: Vec::new(),
             unused_load_data_keys_global_abstain: false,
             cascade_hidden: 0,
+            misplaced_dependencies_hidden: None,
             meta: None,
             workspace_diagnostics: Vec::new(),
+            analysis_coverage: None,
             next_steps: Vec::new(),
         };
         let grouped = serialize_architecture_grouped_json_output(output, None)
             .expect("grouped architecture output should serialize");
         assert_eq!(grouped["kind"], "architecture-grouped");
         assert_eq!(grouped["schema_version"], ARCHITECTURE_SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn the_coverage_view_adds_one_root_member_and_changes_no_other_byte() {
+        let root = std::path::Path::new("/project");
+        let output = || {
+            build_check_output(CheckOutputInput {
+                schema_version: CHECK_SCHEMA_VERSION,
+                version: "0.0.0".to_string(),
+                elapsed: Duration::from_millis(1),
+                results: AnalysisResults {
+                    unused_files: vec![UnusedFileFinding::with_actions(UnusedFile {
+                        path: root.join("src/dead.ts"),
+                    })],
+                    ..AnalysisResults::default()
+                },
+                config_fixable: false,
+                meta: None,
+                workspace_diagnostics: vec![WorkspaceDiagnostic::new(
+                    root,
+                    root.join("src/unreadable.ts"),
+                    WorkspaceDiagnosticKind::SourceReadFailure {
+                        error: "permission denied".to_string(),
+                    },
+                )],
+                next_steps: Vec::new(),
+            })
+        };
+        let without = render_model(output(), "dead-code").expect("report without the view");
+        let mut with = serialize_check_json_output(output(), None).expect("report with the view");
+        let view = with
+            .as_object_mut()
+            .and_then(|report| report.shift_remove("analysis_coverage"))
+            .expect("the report root has the view");
+        assert_eq!(view["complete"], false);
+        assert_eq!(with.to_string(), without.to_string());
     }
 
     #[test]
@@ -1712,40 +1527,9 @@ mod tests {
         );
     }
 
-    #[test]
-    fn source_read_failure_workspace_diagnostic_serializes_error_payload() {
-        let root = std::path::Path::new("/project");
-        let output = build_check_output(CheckOutputInput {
-            schema_version: 7,
-            version: "0.0.0".to_string(),
-            elapsed: Duration::from_millis(1),
-            results: AnalysisResults::default(),
-            config_fixable: false,
-            meta: None,
-            workspace_diagnostics: vec![WorkspaceDiagnostic::new(
-                root,
-                root.join("src/removed.ts"),
-                WorkspaceDiagnosticKind::SourceReadFailure {
-                    error: "No such file or directory".to_string(),
-                },
-            )],
-            next_steps: Vec::new(),
-        });
-
-        let value = serde_json::to_value(&output).expect("check output serializes");
-        let diagnostic = &value["workspace_diagnostics"][0];
-        assert_eq!(diagnostic["kind"], "source-read-failure");
-        assert_eq!(diagnostic["error"], "No such file or directory");
-        assert!(
-            diagnostic["message"]
-                .as_str()
-                .is_some_and(|message| message.contains("src/removed.ts"))
-        );
-    }
-
-    fn suppress_comment(actions: &[IssueAction]) -> Option<&str> {
+    fn suppress_comment(actions: &[FindingAction]) -> Option<&str> {
         actions.iter().find_map(|action| match action {
-            IssueAction::SuppressLine(action) => Some(action.comment.as_str()),
+            FindingAction::SuppressLine(action) => Some(action.comment.as_str()),
             _ => None,
         })
     }

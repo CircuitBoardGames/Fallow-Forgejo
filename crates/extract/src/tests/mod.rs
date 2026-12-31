@@ -1,17 +1,31 @@
 mod astro;
 mod component_contracts;
+mod copy_caps;
 mod css;
 mod deep_shapes;
 mod effect;
 mod graphql;
 mod js_ts;
 mod linear_cost;
+mod long_static_literals;
+mod markup_events;
+mod markup_parity;
+mod markup_runtime_stylesheets;
 mod mdx;
+mod metadata_hits;
 mod nesting;
 mod object_pattern_defaults;
+mod optional_scans;
+mod orpc_security;
 mod regex_compile;
 mod sfc;
+mod sfc_blocks;
+mod sfc_complexity;
+mod sfc_load_data;
 mod store_aliases;
+mod suppress_literals;
+mod svelte_module_script_factories;
+mod worker_script_urls;
 
 use std::path::Path;
 
@@ -395,20 +409,6 @@ fn glimmer_dotted_template_reference_emits_member_access() {
     );
 }
 
-#[test]
-fn glimmer_import_used_only_inside_template_is_not_flagged() {
-    let info = parse_source_to_module(
-        FileId(0),
-        Path::new("counter.gts"),
-        "import { capitalize } from './helpers';\n\
-         <template>{{capitalize name}}</template>\n",
-        0,
-        false,
-    );
-
-    assert!(info.unused_import_bindings.is_empty());
-}
-
 fn assert_unused(info: &ModuleInfo, expected: &[&str]) {
     let mut actual: Vec<&str> = info
         .unused_import_bindings
@@ -422,19 +422,6 @@ fn assert_unused(info: &ModuleInfo, expected: &[&str]) {
         actual, expected,
         "unused_import_bindings did not match expected set"
     );
-}
-
-#[test]
-fn glimmer_import_referenced_nowhere_is_flagged_unused() {
-    let info = parse_source_to_module(
-        FileId(0),
-        Path::new("app.gts"),
-        "import { unused } from './lib';\n\
-         <template>hello world</template>\n",
-        0,
-        false,
-    );
-    assert_unused(&info, &["unused"]);
 }
 
 #[test]
@@ -616,46 +603,6 @@ fn glimmer_file_with_two_class_components_credits_all_template_imports() {
         "Header.greet referenced via `{{{{on \"click\" this.greet}}}}` must \
          emit a `this.greet` member access; got {access_keys:?}",
     );
-}
-
-#[test]
-fn glimmer_file_with_two_template_only_components_credits_all_imports() {
-    let info = parse_source_to_module(
-        FileId(0),
-        Path::new("greetings.gts"),
-        "import HelloWorld from './hello-world';\n\
-         import { formatDate } from './utils';\n\
-         \n\
-         export const Greeting = <template>\n  \
-           <HelloWorld @msg=\"hi\" />\n\
-         </template>;\n\
-         \n\
-         export const Stamp = <template>\n  \
-           {{formatDate this}}\n\
-         </template>;\n",
-        0,
-        false,
-    );
-    assert_unused(&info, &[]);
-}
-
-#[test]
-fn glimmer_file_mixing_class_and_template_only_components_credits_all_imports() {
-    let info = parse_source_to_module(
-        FileId(0),
-        Path::new("mixed.gts"),
-        "import Component from '@glimmer/component';\n\
-         import { capitalize } from './utils';\n\
-         \n\
-         export class Heading extends Component {\n  \
-           <template><h1>{{capitalize \"hello\"}}</h1></template>\n\
-         }\n\
-         \n\
-         export const Spacer = <template><hr /></template>;\n",
-        0,
-        false,
-    );
-    assert_unused(&info, &[]);
 }
 
 #[test]

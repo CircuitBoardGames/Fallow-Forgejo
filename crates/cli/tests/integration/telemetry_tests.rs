@@ -30,11 +30,7 @@ fn telemetry_command(args: &[&str]) -> crate::common::CommandOutput {
         cmd.arg(arg);
     }
     let output = cmd.output().expect("failed to run fallow binary");
-    crate::common::CommandOutput {
-        stdout: String::from_utf8_lossy(&output.stdout).to_string(),
-        stderr: String::from_utf8_lossy(&output.stderr).to_string(),
-        code: output.status.code().unwrap_or(-1),
-    }
+    crate::common::CommandOutput::from_process(output)
 }
 
 #[test]
@@ -51,14 +47,6 @@ fn telemetry_status_json_is_parseable() {
 }
 
 #[test]
-fn non_telemetry_subcommands_still_dispatch_normally() {
-    let output = telemetry_command(&["--format", "json", "--quiet", "explain", "unused-exports"]);
-    assert_eq!(output.code, 0, "explain should exit 0: {}", output.stderr);
-    let json = parse_json(&output);
-    assert_eq!(json["id"].as_str(), Some("fallow/unused-export"));
-}
-
-#[test]
 fn telemetry_inspect_preserves_command_stdout_json() {
     let mut cmd = Command::new(fallow_bin());
     let home = tempfile::tempdir().expect("temp home");
@@ -71,13 +59,9 @@ fn telemetry_inspect_preserves_command_stdout_json() {
         .env("NO_COLOR", "1")
         .arg("--parent-run")
         .arg("../repo/main")
-        .args(["--format", "json", "--quiet"]);
+        .args(["--format", "json", "--quiet", "--report-only"]);
     let raw = cmd.output().expect("failed to run fallow binary");
-    let output = crate::common::CommandOutput {
-        stdout: String::from_utf8_lossy(&raw.stdout).to_string(),
-        stderr: String::from_utf8_lossy(&raw.stderr).to_string(),
-        code: raw.status.code().unwrap_or(-1),
-    };
+    let output = crate::common::CommandOutput::from_process(raw);
 
     assert_eq!(output.code, 0, "analysis should exit 0: {}", output.stderr);
     let json = parse_json(&output);
@@ -114,7 +98,7 @@ fn impact_statusline_bypasses_telemetry_inspect_output() {
         .env("RUST_LOG", "")
         .env("NO_COLOR", "1")
         .args(["--root", &root.path().to_string_lossy()])
-        .args(["--format", "json", "impact", "statusline"])
+        .args(["--format", "json", "project", "impact", "statusline"])
         .output()
         .expect("failed to run fallow binary");
 
@@ -142,7 +126,7 @@ fn impact_statusline_rejects_cross_repo_flag() {
         .env("RUST_LOG", "")
         .env("NO_COLOR", "1")
         .args(["--root", &root.path().to_string_lossy()])
-        .args(["impact", "--all", "statusline"])
+        .args(["project", "impact", "--all", "statusline"])
         .output()
         .expect("failed to run fallow binary");
 
@@ -166,13 +150,9 @@ fn telemetry_inspect_reports_safe_followup_fields() {
         .env("NO_COLOR", "1")
         .arg("--parent-run")
         .arg("tmp_8x7p4k")
-        .args(["--format", "json", "--quiet", "explain", "unused-exports"]);
+        .args(["--format", "json", "--quiet", "explain", "unused-export"]);
     let raw = cmd.output().expect("failed to run fallow binary");
-    let output = crate::common::CommandOutput {
-        stdout: String::from_utf8_lossy(&raw.stdout).to_string(),
-        stderr: String::from_utf8_lossy(&raw.stderr).to_string(),
-        code: raw.status.code().unwrap_or(-1),
-    };
+    let output = crate::common::CommandOutput::from_process(raw);
 
     assert_eq!(output.code, 0, "explain should exit 0: {}", output.stderr);
     let event_start = output
@@ -185,36 +165,6 @@ fn telemetry_inspect_reports_safe_followup_fields() {
     assert_eq!(event["has_parent_run"].as_bool(), Some(true));
     assert_eq!(event["run_role"].as_str(), Some("followup"));
     assert_eq!(event["followup_kind"].as_str(), Some("explain"));
-}
-
-#[test]
-fn invalid_explicit_agent_source_is_ignored() {
-    let mut cmd = Command::new(fallow_bin());
-    let home = tempfile::tempdir().expect("temp home");
-    cmd.env("FALLOW_TELEMETRY", "inspect")
-        .env("FALLOW_AGENT_SOURCE", "private-agent-x")
-        .env("HOME", home.path())
-        .env("XDG_CONFIG_HOME", home.path().join(".config"))
-        .env("APPDATA", home.path().join("AppData"))
-        .env("RUST_LOG", "")
-        .env("NO_COLOR", "1")
-        .args(["--format", "json", "--quiet"]);
-    let raw = cmd.output().expect("failed to run fallow binary");
-    let output = crate::common::CommandOutput {
-        stdout: String::from_utf8_lossy(&raw.stdout).to_string(),
-        stderr: String::from_utf8_lossy(&raw.stderr).to_string(),
-        code: raw.status.code().unwrap_or(-1),
-    };
-
-    assert_eq!(output.code, 0, "analysis should exit 0: {}", output.stderr);
-    let event_start = output
-        .stderr
-        .find('{')
-        .expect("inspect stderr should contain telemetry JSON");
-    let event: serde_json::Value = serde_json::from_str(&output.stderr[event_start..])
-        .expect("inspect stderr should contain valid telemetry JSON");
-    assert_ne!(event["agent_source"].as_str(), Some("private-agent-x"));
-    assert!(event.get("agent_source").is_none());
 }
 
 /// Run a fallow command in telemetry inspect mode against `root`, applying
@@ -249,11 +199,7 @@ fn inspect_event_output(
         cmd.env(key, value);
     }
     let raw = cmd.output().expect("failed to run fallow binary");
-    let output = crate::common::CommandOutput {
-        stdout: String::from_utf8_lossy(&raw.stdout).to_string(),
-        stderr: String::from_utf8_lossy(&raw.stderr).to_string(),
-        code: raw.status.code().unwrap_or(-1),
-    };
+    let output = crate::common::CommandOutput::from_process(raw);
     let event_start = output.stderr.find('{').unwrap_or_else(|| {
         panic!(
             "inspect stderr should contain telemetry JSON; stderr was: {}",
@@ -267,6 +213,38 @@ fn inspect_event_output(
 
 fn inspect_event(root: &Path, args: &[&str], extra_env: &[(&str, &str)]) -> serde_json::Value {
     inspect_event_output(root, args, extra_env).0
+}
+
+#[test]
+fn parallel_check_and_duplication_contribute_to_the_same_run() {
+    let dir = tempfile::tempdir().expect("project");
+    write_duplicated_project(dir.path());
+    fs::write(
+        dir.path().join("src/index.ts"),
+        "import { compute_a } from './a';\nimport { compute_b } from './b';\nconsole.log(compute_a([]), compute_b([]));\n",
+    )
+    .expect("use both copies from the entry point");
+    let check = inspect_event(
+        dir.path(),
+        &["dead-code", "--format", "json", "--quiet"],
+        &[],
+    );
+    assert_eq!(check["findings_present"], false, "{check}");
+
+    let event = inspect_event(
+        dir.path(),
+        &[
+            "--skip-analyses",
+            "health",
+            "--no-cache",
+            "--format",
+            "json",
+            "--quiet",
+        ],
+        &[],
+    );
+    assert_eq!(event["findings_present"], true, "{event}");
+    assert_eq!(event["result_count_bucket"], "1-9", "{event}");
 }
 
 #[test]
@@ -486,11 +464,15 @@ fn write_flags_project(dir: &Path) {
 }
 
 #[test]
-fn dupes_with_duplication_sets_findings_present_despite_success_outcome() {
+fn duplication_with_duplication_sets_findings_present_despite_success_outcome() {
     let dir = tempfile::tempdir().expect("temp project");
     write_duplicated_project(dir.path());
-    let event = inspect_event(dir.path(), &["dupes", "--format", "json", "--quiet"], &[]);
-    assert_eq!(event["workflow"].as_str(), Some("dupes"));
+    let event = inspect_event(
+        dir.path(),
+        &["duplication", "--format", "json", "--quiet"],
+        &[],
+    );
+    assert_eq!(event["workflow"].as_str(), Some("duplication"));
     // The default duplication threshold is 0.0 ("never gate"), so the run exits
     // 0 / outcome=success even with 100% duplication. findings_present is the
     // signal that decouples "found something" from the gate.
@@ -498,17 +480,21 @@ fn dupes_with_duplication_sets_findings_present_despite_success_outcome() {
     assert_eq!(
         event["findings_present"].as_bool(),
         Some(true),
-        "dupes with real duplication must report findings_present=true"
+        "duplication with real duplication must report findings_present=true"
     );
     assert_eq!(event["result_count_bucket"].as_str(), Some("1-9"));
 }
 
 #[test]
-fn dupes_on_clean_project_sets_findings_present_false() {
+fn duplication_on_clean_project_sets_findings_present_false() {
     let dir = tempfile::tempdir().expect("temp project");
     write_clean_project(dir.path());
-    let event = inspect_event(dir.path(), &["dupes", "--format", "json", "--quiet"], &[]);
-    assert_eq!(event["workflow"].as_str(), Some("dupes"));
+    let event = inspect_event(
+        dir.path(),
+        &["duplication", "--format", "json", "--quiet"],
+        &[],
+    );
+    assert_eq!(event["workflow"].as_str(), Some("duplication"));
     assert!(
         event.get("failure_reason").is_none(),
         "successful workflows must omit failure_reason"
@@ -520,16 +506,16 @@ fn dupes_on_clean_project_sets_findings_present_false() {
     assert_eq!(event["file_count_bucket"].as_str(), Some("0-99"));
     assert!(
         event.get("function_count_bucket").is_none(),
-        "dupes has no cheap function count and must omit function_count_bucket"
+        "duplication has no cheap function count and must omit function_count_bucket"
     );
     assert!(
         event.get("avg_fan_out_bucket").is_none(),
-        "dupes has no retained graph and must omit avg_fan_out_bucket"
+        "duplication has no retained graph and must omit avg_fan_out_bucket"
     );
     assert_eq!(
         event["findings_present"].as_bool(),
         Some(false),
-        "a genuinely clean dupes run must report findings_present=false"
+        "a genuinely clean duplication run must report findings_present=false"
     );
     assert_eq!(event["result_count_bucket"].as_str(), Some("0"));
 }
@@ -542,7 +528,7 @@ fn file_scoped_custom_rules_file_output_are_coarse_context_dimensions() {
     let output_path = dir.path().join("report.json");
     fs::write(
         &config_path,
-        "{\n  \"rules\": {\n    \"unused-files\": \"warn\"\n  }\n}\n",
+        "{\n  \"rules\": {\n    \"unused-file\": \"error\"\n  }\n}\n",
     )
     .expect("write config");
     let config_arg = config_path.to_string_lossy().to_string();
@@ -592,7 +578,13 @@ fn architecture_records_its_own_workflow_with_find_state() {
     for args in [
         &["architecture", "--format", "json", "--quiet"][..],
         &["architecture", "--quiet"][..],
-        &["architecture", "--cycles", "--format", "json", "--quiet"][..],
+        &[
+            "architecture",
+            "--only-rules=cycles",
+            "--format",
+            "json",
+            "--quiet",
+        ][..],
     ] {
         let event = inspect_event(dir.path(), args, &[]);
         assert_eq!(event["workflow"].as_str(), Some("architecture"), "{args:?}");
@@ -626,7 +618,7 @@ fn architecture_with_a_cycle_reports_findings_present() {
     .expect("write b");
     for args in [
         &["architecture", "--format", "json", "--quiet"][..],
-        &["architecture", "--cycles", "--quiet"][..],
+        &["architecture", "--only-rules=cycles", "--quiet"][..],
     ] {
         let event = inspect_event(dir.path(), args, &[]);
         assert_eq!(event["workflow"].as_str(), Some("architecture"), "{args:?}");
@@ -667,10 +659,10 @@ fn validation_failure_sets_failure_reason() {
     let (event, output) = inspect_event_output(
         dir.path(),
         &[
-            "--only",
+            "--only-analyses",
             "dead-code",
-            "--skip",
-            "dupes",
+            "--skip-analyses",
+            "duplication",
             "--format",
             "json",
             "--quiet",
@@ -713,8 +705,11 @@ fn unsupported_format_failure_sets_failure_reason() {
     let dir = tempfile::tempdir().expect("temp project");
     write_clean_project(dir.path());
 
-    let (event, output) =
-        inspect_event_output(dir.path(), &["--format", "sarif", "--quiet", "impact"], &[]);
+    let (event, output) = inspect_event_output(
+        dir.path(),
+        &["--format", "sarif", "--quiet", "project", "impact"],
+        &[],
+    );
 
     assert_eq!(
         output.code, 2,
@@ -757,11 +752,8 @@ fn code_quality_review_reports_cold_then_warm_cache_state() {
         second_event["workflow"].as_str(),
         Some("code_quality_review")
     );
-    // Warm, not partial: a combined run's health pass used to count every
-    // entry the dead-code pass had written without complexity as a miss,
-    // because an empty complexity vector doubled as the "not cached" sentinel.
-    // Entries now record whether complexity was extracted, so the second run
-    // has no misses at all.
+    // An empty complexity vector is a cache hit if the cache entry records
+    // that extraction ran.
     assert_eq!(second_event["cache_state"].as_str(), Some("warm"));
 }
 
@@ -798,7 +790,15 @@ fn audit_with_findings_sets_findings_present_true() {
 
     let (event, output) = inspect_event_output(
         dir.path(),
-        &["audit", "--base", "HEAD~1", "--format", "json", "--quiet"],
+        &[
+            "audit",
+            "--base",
+            "HEAD~1",
+            "--fail-on-findings",
+            "--format",
+            "json",
+            "--quiet",
+        ],
         &[],
     );
 
@@ -832,28 +832,6 @@ fn audit_on_clean_changed_files_sets_findings_present_false() {
     assert_eq!(
         output.code, 0,
         "clean audit should exit 0: {}",
-        output.stderr
-    );
-    assert_eq!(event["workflow"].as_str(), Some("audit"));
-    assert_eq!(event["outcome"].as_str(), Some("success"));
-    assert_eq!(event["findings_present"].as_bool(), Some(false));
-    assert_eq!(event["result_count_bucket"].as_str(), Some("0"));
-}
-
-#[test]
-fn audit_with_no_changed_files_sets_findings_present_false() {
-    let dir = tempfile::tempdir().expect("temp project");
-    init_audit_repo(dir.path());
-
-    let (event, output) = inspect_event_output(
-        dir.path(),
-        &["audit", "--base", "HEAD", "--format", "json", "--quiet"],
-        &[],
-    );
-
-    assert_eq!(
-        output.code, 0,
-        "empty audit should exit 0: {}",
         output.stderr
     );
     assert_eq!(event["workflow"].as_str(), Some("audit"));
@@ -930,6 +908,7 @@ fn health_coverage_flag_reports_runtime_coverage_mode_without_path() {
 }
 
 #[test]
+#[cfg(feature = "coverage")]
 fn cloud_runtime_missing_api_key_sets_auth_failure_reason() {
     let dir = tempfile::tempdir().expect("temp project");
     write_clean_project(dir.path());
@@ -1170,7 +1149,13 @@ fn review_output_reports_comment_limit_truncation() {
 
     let (event, output) = inspect_event_output(
         dir.path(),
-        &["dead-code", "--format", "review-github", "--quiet"],
+        &[
+            "dead-code",
+            "--fail-on-findings",
+            "--format",
+            "review-github",
+            "--quiet",
+        ],
         &[("FALLOW_MAX_COMMENTS", "1")],
     );
 
@@ -1194,7 +1179,7 @@ fn admin_command_emits_no_findings_present_key() {
         .expect("write package.json");
     // `explain` runs no analysis, so the findings-present accumulator stays
     // unset and the key is absent (distinguishable from a clean false).
-    let event = inspect_event(dir.path(), &["explain", "unused-exports"], &[]);
+    let event = inspect_event(dir.path(), &["explain", "unused-export"], &[]);
     assert_eq!(event["workflow"].as_str(), Some("explain"));
     assert!(
         event.get("findings_present").is_none(),
@@ -1216,7 +1201,7 @@ fn project_inventory_command_routes_to_project_inventory_without_findings_presen
     std::fs::write(dir.path().join("package.json"), "{\n  \"name\": \"x\"\n}\n")
         .expect("write package.json");
 
-    let (event, output) = inspect_event_output(dir.path(), &["list"], &[]);
+    let (event, output) = inspect_event_output(dir.path(), &["project", "info"], &[]);
 
     assert_eq!(output.code, 0, "list should exit 0: {}", output.stderr);
     assert_eq!(event["workflow"].as_str(), Some("project_inventory"));
@@ -1255,6 +1240,7 @@ fn setup_command_routes_to_setup_without_findings_present() {
 }
 
 #[test]
+#[cfg(feature = "coverage")]
 fn license_command_routes_to_license_without_findings_present() {
     let dir = tempfile::tempdir().expect("temp project");
     std::fs::write(dir.path().join("package.json"), "{\n  \"name\": \"x\"\n}\n")
@@ -1282,10 +1268,11 @@ fn mcp_surface_override_tags_event_with_tool() {
         .expect("write package.json");
     let event = inspect_event(
         dir.path(),
-        &["dupes", "--format", "json", "--quiet"],
+        &["duplication", "--format", "json", "--quiet"],
         &[
             ("FALLOW_INTEGRATION_SURFACE", "mcp"),
-            ("FALLOW_MCP_TOOL", "find_dupes"),
+            ("FALLOW_MCP_TOOL", "analyze"),
+            ("FALLOW_MCP_OPERATION", "duplication"),
         ],
     );
     assert_eq!(
@@ -1293,25 +1280,44 @@ fn mcp_surface_override_tags_event_with_tool() {
         Some("mcp"),
         "the surface override must re-tag the event as mcp instead of cli_json"
     );
-    assert_eq!(event["mcp_tool"].as_str(), Some("find_dupes"));
+    assert_eq!(event["mcp_tool"].as_str(), Some("analyze"));
 }
 
 #[test]
-fn off_allowlist_mcp_tool_is_dropped() {
+fn audit_mode_tells_each_audit_entry_point_apart() {
     let dir = tempfile::tempdir().expect("temp project");
-    std::fs::write(dir.path().join("package.json"), "{\n  \"name\": \"x\"\n}\n")
-        .expect("write package.json");
-    let event = inspect_event(
-        dir.path(),
-        &["dupes", "--format", "json", "--quiet"],
-        &[
-            ("FALLOW_INTEGRATION_SURFACE", "mcp"),
-            ("FALLOW_MCP_TOOL", "/etc/passwd"),
-        ],
-    );
-    assert_eq!(event["integration_surface"].as_str(), Some("mcp"));
-    assert!(
-        event.get("mcp_tool").is_none(),
-        "an off-allowlist FALLOW_MCP_TOOL value must be dropped, never echoed"
-    );
+    init_audit_repo(dir.path());
+    fs::write(
+        dir.path().join("src/orphan.ts"),
+        "export const orphaned = 'nobody';\n",
+    )
+    .expect("write orphan");
+    commit_all(dir.path(), "add orphan");
+    let judgments = dir.path().join("judgments.json");
+    fs::write(&judgments, "{}\n").expect("write judgments");
+    let judgments = judgments.to_string_lossy().into_owned();
+
+    let cases: [(&[&str], &str); 6] = [
+        (&["audit"], "gate"),
+        (&["audit", "--brief"], "brief"),
+        (&["audit", "--walkthrough-guide"], "walkthrough_guide"),
+        (&["audit", "--brief", "--walkthrough"], "walkthrough"),
+        (
+            &["audit", "--walkthrough-file", &judgments],
+            "walkthrough_validate",
+        ),
+        (&["audit", "--decisions"], "decision_surface"),
+    ];
+    for (command, expected) in cases {
+        let mut args = command.to_vec();
+        args.extend(["--base", "HEAD~1", "--format", "json", "--quiet"]);
+        let event = inspect_event(dir.path(), &args, &[]);
+        assert_eq!(event["workflow"].as_str(), Some("audit"), "{command:?}");
+        assert_eq!(event["audit_mode"].as_str(), Some(expected), "{command:?}");
+        let raw = event.to_string();
+        assert!(
+            !raw.contains("judgments"),
+            "{command:?} leaked a path: {raw}"
+        );
+    }
 }

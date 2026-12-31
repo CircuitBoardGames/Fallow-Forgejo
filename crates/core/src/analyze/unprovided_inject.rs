@@ -40,7 +40,7 @@ use crate::graph::{
 };
 use crate::resolve::ResolvedModule;
 use crate::results::UnprovidedInject;
-use crate::suppress::{IssueKind, SuppressionContext};
+use crate::suppress::{Rule, SuppressionContext};
 
 use super::members::{
     ExportKey, build_local_to_export_keys, export_key_with_origins, public_export_origin_keys,
@@ -85,7 +85,7 @@ pub fn find_unprovided_injects(input: UnprovidedInjectInput<'_>) -> Vec<Unprovid
         input.modules.iter().map(|m| (m.file_id, m)).collect();
     let path_by_id: FxHashMap<FileId, &std::path::Path> = input
         .graph
-        .modules
+        .modules()
         .iter()
         .map(|module| (module.file_id, module.path.as_path()))
         .collect();
@@ -121,7 +121,7 @@ fn unprovided_inject_active(input: UnprovidedInjectInput<'_>) -> bool {
     !input
         .modules
         .iter()
-        .any(|module| module.has_dynamic_provide)
+        .any(|module| module.has_dynamic_provide())
 }
 
 /// Pass 1: build the provided-key set liberally (over-crediting a provided key
@@ -136,14 +136,14 @@ fn build_provided_key_set(
             continue;
         };
         if module
-            .di_key_sites
+            .di_key_sites()
             .iter()
             .all(|site| site.role != DiRole::Provide)
         {
             continue;
         }
         let local_to_export_keys = build_local_to_export_keys(resolved);
-        for site in &module.di_key_sites {
+        for site in module.di_key_sites() {
             if site.role != DiRole::Provide {
                 continue;
             }
@@ -181,14 +181,14 @@ fn collect_unprovided_inject_findings(scan: &InjectScanContext<'_>) -> Vec<Unpro
             continue;
         };
         if module
-            .di_key_sites
+            .di_key_sites()
             .iter()
             .all(|site| site.role != DiRole::Inject)
         {
             continue;
         }
         let local_to_export_keys = build_local_to_export_keys(resolved);
-        for site in &module.di_key_sites {
+        for site in module.di_key_sites() {
             if site.role != DiRole::Inject {
                 continue;
             }
@@ -292,11 +292,11 @@ fn key_is_ambiguity_affected(scan: &InjectScanContext<'_>, key: &ExportKey) -> b
 fn inject_site_suppressed(scan: &InjectScanContext<'_>, file_id: FileId, line: u32) -> bool {
     scan.input
         .suppressions
-        .is_suppressed(file_id, line, IssueKind::UnprovidedInject)
+        .is_suppressed(file_id, line, Rule::UnprovidedInject)
         || scan
             .input
             .suppressions
-            .is_file_suppressed(file_id, IssueKind::UnprovidedInject)
+            .is_file_suppressed(file_id, Rule::UnprovidedInject)
 }
 
 fn build_unprovided_inject(
@@ -338,7 +338,7 @@ fn resolve_key(
     // Not an internal import nor a local export: either an external package
     // import (abstain) or a purely-local non-exported symbol.
     let imported_external = resolved.all_resolved_imports().any(|import| {
-        import.info.local_name == key_local && import.target.internal_file_id().is_none()
+        import.info.local_name() == key_local && import.target.internal_file_id().is_none()
     });
     if imported_external {
         return KeyResolution::External;
@@ -362,7 +362,7 @@ fn key_is_public_api(
     key: &ExportKey,
     public_export_origins: &FxHashSet<ExportKey>,
 ) -> bool {
-    let Some(module) = graph.modules.get(key.file_id.0 as usize) else {
+    let Some(module) = graph.module(key.file_id) else {
         return false;
     };
     if !module
@@ -384,7 +384,7 @@ fn is_known_injection_token(
 ) -> bool {
     modules_by_id.get(&key.file_id).is_some_and(|module| {
         module
-            .injection_tokens
+            .injection_tokens()
             .iter()
             .any(|(token_name, _interface)| *token_name == key.export_name)
     })

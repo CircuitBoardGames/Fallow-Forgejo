@@ -6,23 +6,68 @@
 //! Supports GitHub-native text, CodeClimate, SARIF, markdown, and GitHub/GitLab
 //! PR feedback formats. Dispatch is on the envelope's `kind` field, so any envelope
 //! produced by `--format json`
-//! (dead-code, architecture, dupes, health, audit, security, or the bare
+//! (dead-code, architecture, duplication, health, audit, security, or the bare
 //! combined run)
-//! renders byte-identically to the direct `--format` run. The `fallow fix`
-//! envelope carries no `kind`; it is detected by its top-level fields and
-//! rendered via [`EnvelopeKind::Fix`].
+//! renders byte-identically to the direct `--format` run, with one exception:
+//! the live PR comment of a combined run has its own layout, and this command
+//! renders the per-finding layout for it.
+//!
+//! `--mutation-report` and `--mutation-not-run` join the mutation evidence of
+//! the CI job to the render. Only this command has that join, so a render
+//! with one of these flags has no live equivalent. The join merges the
+//! `mutation-min-score` and `mutation-min-coverage` gates into the envelope
+//! first, so the status note and the gate rows name them. Then the survivor
+//! findings follow the analysis findings, after the shared diff filter. SARIF
+//! gets a separate run with every survivor, without the diff filter.
+
+#[path = "cli_report_scope.rs"]
+mod scope;
+pub use scope::scope_saved;
 
 use std::path::Path;
 use std::process::ExitCode;
 
-use fallow_config::{FallowConfig, OutputFormat};
+use fallow_config::OutputFormat;
+use fallow_engine::project_config::load_config_file;
 use fallow_output::{GroupByMode, PrDecisionConclusion};
+use serde::Deserialize;
 
-use crate::exit_codes::INVALID_INPUT;
-use crate::report::ci::pr_comment::Provider;
+use crate::cli_args::MutationNotRunArg;
+use crate::exit_codes::{EXIT_OK, INVALID_INPUT};
+use crate::report::ci::pr_comment::{MutationSurface, Provider};
 use crate::report::github_annotations::{self, EnvelopeKind};
 use crate::report::github_summary;
+use crate::report::mutation_evidence::MutationEvidence;
+use crate::runtime_support::ConfigFlags;
 use crate::telemetry;
+
+/// The mutation evidence that one `fallow report` call joins to the render.
+#[derive(Clone, Copy, Debug)]
+pub enum MutationInput<'a> {
+    /// `--mutation-report <PATH>`: a saved mutation report, or the error
+    /// envelope of a failed `fallow mutation` run.
+    Report(&'a Path),
+    /// `--mutation-not-run <REASON>`: why the CI job did not run mutation
+    /// testing.
+    NotRun(MutationNotRunArg),
+}
+
+/// The mutation flags of one `fallow report` call.
+#[derive(Clone, Copy, Debug)]
+pub struct MutationRequest<'a> {
+    /// The evidence to join.
+    pub input: MutationInput<'a>,
+    /// The `--root` as the user wrote it, for the inspect command of the
+    /// mutation section. `None` when the call has no `--root`.
+    pub root_flag: Option<&'a Path>,
+}
+
+/// The refusal of the mutation flags with a format that cannot show them.
+const MUTATION_FORMATS_ONLY: &str = "--mutation-report and --mutation-not-run apply to the pr-comment, review, github-summary, github-annotations, codeclimate and sarif formats only";
+
+/// The refusal of the mutation flags with a saved `fallow fix` envelope.
+const MUTATION_NOT_FOR_FIX: &str =
+    "--mutation-report and --mutation-not-run do not apply to a saved fallow fix envelope";
 
 /// Run `fallow report --from <file>` with the global `--format` and `--root`.
 /// `quiet` removes the stderr notes, as on the live run of the same format.
@@ -30,30 +75,43 @@ pub fn run_report(
     from: &Path,
     output: OutputFormat,
     root: &Path,
-    config_path: Option<&Path>,
+    report_config: ConfigFlags<'_>,
     quiet: bool,
+    mutation: Option<MutationRequest<'_>>,
 ) -> ExitCode {
-    if let Some(path) = config_path
-        && let Err(error) = FallowConfig::load(path)
+    if let Some(path) = report_config.path
+        && let Err(error) = load_config_file(root, Some(path), report_config.file_options())
     {
         return invalid_report_input(
-            &format!("failed to load report config {}: {error}", path.display()),
+            &format!(
+                "failed to load report config {}: {}",
+                path.display(),
+                error.message()
+            ),
             output,
             telemetry::FailureReason::Validation,
         );
     }
     let Some(target) = report_target(output) else {
         return invalid_report_input(
-            "fallow report supports --format github-annotations, github-summary, codeclimate, sarif, markdown, pr-comment-github, pr-comment-gitlab, review-github, or review-gitlab only",
+            "fallow report supports --format github-annotations, github-summary, codeclimate, sarif, markdown, pr-comment-github, pr-comment-gitlab, review-github, review-gitlab, or json with --changed-files",
             output,
             telemetry::FailureReason::UnsupportedFormat,
         );
     };
+    if mutation.is_some()
+        && let Err(error) = validate_mutation_target(target)
+    {
+        return invalid_report_input(error, output, telemetry::FailureReason::UnsupportedFormat);
+    }
     let envelope = match load_envelope(from, output) {
         Ok(envelope) => envelope,
         Err(code) => return code,
     };
-    let saved = match prepare_saved_envelope(envelope, output) {
+    if let Err(code) = validate_shared_state_report(&envelope, target, output) {
+        return code;
+    }
+    let mut saved = match prepare_saved_envelope(envelope, output) {
         Ok(saved) => saved,
         Err(code) => return code,
     };
@@ -61,13 +119,32 @@ pub fn run_report(
         Ok(kind) => kind,
         Err(code) => return code,
     };
+    if mutation.is_some()
+        && let Err(error) = validate_mutation_kind(kind)
+    {
+        return invalid_report_input(error, output, telemetry::FailureReason::UnsupportedFormat);
+    }
     if let Err(error) = validate_report_target(target, kind) {
         return invalid_report_input(&error, output, telemetry::FailureReason::UnsupportedFormat);
     }
-    if let Err(error) = validate_saved_report_envelope(kind, &saved.envelope) {
+    if let Err(error) = validate_saved_report_envelope(kind, &saved.envelope).and_then(|()| {
+        prepare_audit_brief_gate_outcomes(kind, &mut saved.envelope, saved.exit_code)
+    }) {
         return invalid_report_input(&error, output, telemetry::FailureReason::Validation);
     }
-    let resolver = match saved_group_resolver(saved.grouped_by, root, config_path, output) {
+    let mut evidence = match mutation
+        .map(|request| join_mutation_evidence(request, root, &mut saved.envelope, output))
+        .transpose()
+    {
+        Ok(evidence) => evidence,
+        Err(code) => return code,
+    };
+    let survivors = inline_survivors(evidence.as_mut(), target);
+    let mutation = evidence.as_ref().map(|evidence| MutationSurface {
+        view: evidence.view(),
+        survivors: &survivors,
+    });
+    let resolver = match saved_group_resolver(kind, saved.grouped_by, root, report_config, output) {
         Ok(resolver) => resolver,
         Err(code) => return code,
     };
@@ -76,7 +153,7 @@ pub fn run_report(
             kind,
             &saved.envelope,
             root,
-            config_path,
+            report_config,
         );
     }
     crate::report::config_pattern_text::print_stderr_notes(
@@ -84,44 +161,170 @@ pub fn run_report(
         output,
         quiet,
     );
+    print_saved_target(
+        target,
+        kind,
+        &SavedRender {
+            envelope: &saved.envelope,
+            root,
+            report_config,
+            resolver: resolver.as_ref(),
+            output,
+            quiet,
+            exit_code: saved.exit_code,
+            evidence: evidence.as_ref(),
+        },
+        mutation,
+    )
+}
+
+/// The survivor findings of the inline surfaces. They set the inline overflow
+/// of the view, so call this before a surface reads the view. SARIF reads the
+/// evidence itself and gets none.
+fn inline_survivors(
+    evidence: Option<&mut MutationEvidence>,
+    target: ReportTarget,
+) -> Vec<fallow_output::CodeClimateFinding> {
+    evidence
+        .filter(|_| !matches!(target, ReportTarget::Sarif))
+        .map_or_default(MutationEvidence::codeclimate_findings)
+}
+
+/// The parsed input of one saved render, shared by every target.
+struct SavedRender<'a> {
+    envelope: &'a serde_json::Value,
+    root: &'a Path,
+    report_config: ConfigFlags<'a>,
+    resolver: Option<&'a crate::report::OwnershipResolver>,
+    output: OutputFormat,
+    quiet: bool,
+    exit_code: Option<u8>,
+    /// The mutation evidence before the diff filter and the inline cap.
+    evidence: Option<&'a MutationEvidence>,
+}
+
+/// Print the saved envelope in the format of `target`, with the mutation
+/// evidence when the call has a mutation flag.
+fn print_saved_target(
+    target: ReportTarget,
+    kind: EnvelopeKind,
+    saved: &SavedRender<'_>,
+    mutation: Option<MutationSurface<'_>>,
+) -> ExitCode {
+    let SavedRender {
+        envelope,
+        root,
+        report_config,
+        resolver,
+        output,
+        quiet,
+        exit_code,
+        evidence,
+    } = *saved;
     match target {
         ReportTarget::GithubAnnotations => {
-            github_annotations::print_annotations(kind, &saved.envelope, root)
+            github_annotations::print_annotations_with_mutation(kind, envelope, root, mutation)
         }
-        ReportTarget::GithubSummary => github_summary::print_summary(kind, &saved.envelope, root),
-        ReportTarget::Markdown => {
-            render_saved_markdown(kind, &saved.envelope, root, resolver.as_ref(), output)
-        }
+        ReportTarget::GithubSummary => github_summary::print_summary_with_mutation(
+            kind,
+            envelope,
+            root,
+            mutation.map(|mutation| mutation.view),
+        ),
+        ReportTarget::Markdown => render_saved_markdown(kind, envelope, root, resolver, output),
         ReportTarget::CodeClimate => {
             crate::report::codeclimate::print_envelope_codeclimate_with_config(
                 kind,
-                &saved.envelope,
+                envelope,
                 root,
-                config_path,
-                resolver.as_ref(),
+                report_config,
+                resolver,
+                mutation.map_or(&[], |mutation| mutation.survivors),
             )
         }
         ReportTarget::Sarif => crate::report::sarif::print_envelope_sarif_with_config(
             kind,
-            &saved.envelope,
+            envelope,
             root,
-            config_path,
-            resolver.as_ref(),
+            report_config,
+            resolver,
             quiet,
+            evidence,
         ),
         ReportTarget::PrComment(provider) | ReportTarget::Review(provider) => {
             render_saved_ci_target(
                 target,
                 provider,
                 kind,
-                &saved.envelope,
+                envelope,
                 root,
-                config_path,
-                resolver.as_ref(),
+                report_config,
+                resolver,
                 output,
+                mutation,
+                exit_code.unwrap_or(EXIT_OK),
             )
         }
     }
+}
+
+/// Read the mutation evidence of `request` and merge its gate into
+/// `envelope`, so the status note and the gate rows name it. An input error
+/// exits 2 with `FALLOW_MUTATION_REPORT_INVALID`.
+fn join_mutation_evidence(
+    request: MutationRequest<'_>,
+    root: &Path,
+    envelope: &mut serde_json::Value,
+    output: OutputFormat,
+) -> Result<MutationEvidence, ExitCode> {
+    let evidence = load_mutation_evidence(request, root).map_err(|mut error| {
+        crate::run_facts::observe(|facts| {
+            facts.note_failure_reason(telemetry::FailureReason::Validation);
+        });
+        // `report` has no JSON format, so the human error line is the only
+        // place that can name the code, as the unreadable-report warning does.
+        if let Some(code) = &error.code {
+            error.message = format!("{code}: {}", error.message);
+        }
+        crate::error::emit_programmatic_error(&error, output, crate::error::requested_json_style())
+    })?;
+    evidence.merge_gate_outcomes(envelope);
+    Ok(evidence)
+}
+
+/// Read the mutation evidence of `request`. `root` is the resolved `--root`,
+/// which must be the root of the mutation run.
+fn load_mutation_evidence(
+    request: MutationRequest<'_>,
+    root: &Path,
+) -> Result<MutationEvidence, fallow_output::ProgrammaticError> {
+    let evidence = match request.input {
+        MutationInput::Report(path) => MutationEvidence::load(path, root)?,
+        MutationInput::NotRun(reason) => MutationEvidence::not_run(reason),
+    };
+    Ok(evidence.with_root_flag(request.root_flag))
+}
+
+/// Refuse the mutation flags for a format that has no mutation surface.
+const fn validate_mutation_target(target: ReportTarget) -> Result<(), &'static str> {
+    match target {
+        ReportTarget::Markdown => Err(MUTATION_FORMATS_ONLY),
+        ReportTarget::GithubAnnotations
+        | ReportTarget::GithubSummary
+        | ReportTarget::CodeClimate
+        | ReportTarget::Sarif
+        | ReportTarget::PrComment(_)
+        | ReportTarget::Review(_) => Ok(()),
+    }
+}
+
+/// Refuse the mutation flags for a saved `fallow fix` envelope, which has no
+/// findings to join them to.
+const fn validate_mutation_kind(kind: EnvelopeKind) -> Result<(), &'static str> {
+    if matches!(kind, EnvelopeKind::Fix) {
+        return Err(MUTATION_NOT_FOR_FIX);
+    }
+    Ok(())
 }
 
 /// Emit an invalid-input error of `fallow report` and note the failure reason.
@@ -179,13 +382,14 @@ fn validate_report_target(target: ReportTarget, kind: EnvelopeKind) -> Result<()
     {
         return Err(crate::report::saved_markdown_unsupported(kind));
     }
-    if matches!(target, ReportTarget::CodeClimate) && kind == EnvelopeKind::Security {
-        return Err(
-            "fallow security supports --format human, json, sarif, github-annotations, or github-summary only."
-                .to_owned(),
-        );
+    if matches!(target, ReportTarget::PrComment(_)) && matches!(kind, EnvelopeKind::Fix) {
+        return Err(format!(
+            "saved {} envelopes do not support --format {}",
+            command_label(kind),
+            report_target_label(target)
+        ));
     }
-    if matches!(target, ReportTarget::PrComment(_) | ReportTarget::Review(_))
+    if matches!(target, ReportTarget::Review(_))
         && matches!(kind, EnvelopeKind::Security | EnvelopeKind::Fix)
     {
         return Err(format!(
@@ -201,18 +405,46 @@ fn validate_saved_report_envelope(
     kind: EnvelopeKind,
     envelope: &serde_json::Value,
 ) -> Result<(), String> {
+    github_annotations::validate_saved_rules(kind, envelope)?;
     match kind {
         EnvelopeKind::Security => fallow_output::validate_saved_security_envelope(envelope),
-        EnvelopeKind::Fix => Ok(()),
+        EnvelopeKind::Fix if envelope["fixes"].is_array() && envelope["total_fixed"].is_u64() => {
+            Ok(())
+        }
+        EnvelopeKind::Fix => Err("invalid fix report".into()),
         EnvelopeKind::DeadCode
         | EnvelopeKind::Architecture
-        | EnvelopeKind::Dupes
+        | EnvelopeKind::Duplication
         | EnvelopeKind::Health
         | EnvelopeKind::Audit
         | EnvelopeKind::Combined => {
             crate::report::codeclimate::validate_saved_schema(kind, envelope)
         }
     }
+}
+
+/// Render the sticky comment of a live combined run from its JSON envelope,
+/// through the same path as `fallow report --from`, so the live comment and
+/// the saved render are the same bytes.
+pub fn render_live_combined_pr_comment(
+    provider: Provider,
+    envelope: &serde_json::Value,
+    root: &Path,
+    report_config: ConfigFlags<'_>,
+    output: OutputFormat,
+) -> ExitCode {
+    render_saved_ci_target(
+        ReportTarget::PrComment(provider),
+        provider,
+        EnvelopeKind::Combined,
+        envelope,
+        root,
+        report_config,
+        None,
+        output,
+        None,
+        EXIT_OK,
+    )
 }
 
 #[expect(
@@ -225,27 +457,12 @@ fn render_saved_ci_target(
     kind: EnvelopeKind,
     envelope: &serde_json::Value,
     root: &Path,
-    config_path: Option<&Path>,
+    report_config: ConfigFlags<'_>,
     resolver: Option<&crate::report::OwnershipResolver>,
     output: OutputFormat,
+    mutation: Option<MutationSurface<'_>>,
+    exit_code: u8,
 ) -> ExitCode {
-    let issues = match crate::report::codeclimate::envelope_codeclimate_issues_with_config(
-        kind,
-        envelope,
-        root,
-        config_path,
-        resolver,
-    ) {
-        Ok(issues) => issues,
-        Err(error) => {
-            return crate::emit_known_failure(
-                &error,
-                INVALID_INPUT,
-                output,
-                telemetry::FailureReason::Validation,
-            );
-        }
-    };
     let (conclusion, status_message) = match saved_ci_conclusion(kind, envelope) {
         Ok(value) => value,
         Err(error) => {
@@ -257,12 +474,10 @@ fn render_saved_ci_target(
             );
         }
     };
-    let command = command_label(kind);
     // The comment and the job summary render from one envelope, so a run whose
     // gate failed must not say "Quality gate passed" on the surface a reviewer
     // actually reads while the summary says it failed. The gate line is carried
-    // as the status note, which leaves the check-run `conclusion` alone: that
-    // is a documented non-blocker and moving it is a separate decision.
+    // as the status note. The check run never becomes a failure because of it.
     let status_message = saved_status_message(
         envelope,
         status_message,
@@ -273,44 +488,77 @@ fn render_saved_ci_target(
     );
     let status_message = status_message.as_deref();
     let config_patterns = crate::report::config_pattern_text::envelope_diagnostics(envelope);
+    if kind == EnvelopeKind::Security && matches!(target, ReportTarget::PrComment(_)) {
+        return crate::report::ci::pr_comment::print_security_pr_comment(
+            provider,
+            envelope,
+            crate::report::ci::pr_comment::PrCommentStatus {
+                message: status_message,
+                gates: &crate::report::gate_outcome_text::gate_rows(envelope),
+                config_patterns: &config_patterns,
+                audit_gate: None,
+                evidence: crate::report::ci::pr_comment::RunEvidence::of_run(false, exit_code),
+            },
+            mutation,
+        );
+    }
+    let findings = match crate::report::codeclimate::envelope_codeclimate_findings_with_config(
+        kind,
+        envelope,
+        root,
+        report_config,
+        resolver,
+    ) {
+        Ok(findings) => findings,
+        Err(error) => {
+            return crate::emit_known_failure(
+                &error,
+                INVALID_INPUT,
+                output,
+                telemetry::FailureReason::Validation,
+            );
+        }
+    };
+    let command = command_label(kind);
+    let audit_gate = (kind == EnvelopeKind::Audit)
+        .then(|| crate::report::ci::review::AuditGatePolicy::from_audit_envelope(envelope))
+        .flatten();
+    let gates = crate::report::gate_outcome_text::gate_rows(envelope);
     let review_notes = crate::report::ci::review::ReviewSummaryNotes {
         message: status_message,
         config_patterns: &config_patterns,
-        audit_gate: (kind == EnvelopeKind::Audit)
-            .then(|| crate::report::ci::review::AuditGatePolicy::from_audit_envelope(envelope))
-            .flatten(),
+        audit_gate,
+        gates: &gates,
+        exit_code,
     };
     match target {
         ReportTarget::PrComment(_) => {
-            crate::report::ci::pr_comment::print_pr_comment_from_codeclimate_issues(
+            crate::report::ci::pr_comment::print_pr_comment_with_mutation(
                 command,
                 provider,
-                &issues,
+                &findings,
                 conclusion,
                 crate::report::ci::pr_comment::PrCommentStatus {
                     message: status_message,
-                    gates: &crate::report::gate_outcome_text::gate_rows(envelope),
+                    gates: &gates,
                     config_patterns: &config_patterns,
+                    audit_gate,
+                    evidence: crate::report::ci::pr_comment::RunEvidence::of_run(
+                        kind == EnvelopeKind::Audit && envelope["changed_files_count"] == 0,
+                        exit_code,
+                    ),
                 },
+                mutation,
             )
         }
-        ReportTarget::Review(_) => match conclusion {
-            Some(conclusion) => {
-                crate::report::ci::review::print_review_envelope_from_codeclimate_issues_with_conclusion(
-                    command,
-                    provider,
-                    &issues,
-                    conclusion,
-                    review_notes,
-                )
-            }
-            None => crate::report::ci::review::print_review_envelope_from_codeclimate_issues(
-                command,
-                provider,
-                &issues,
-                review_notes,
-            ),
-        },
+        ReportTarget::Review(_) => crate::report::ci::review::print_review_envelope_with_mutation(
+            command,
+            provider,
+            &findings,
+            conclusion,
+            review_notes,
+            mutation,
+        ),
         _ => unreachable!("saved CI target dispatch only accepts comment and review targets"),
     }
 }
@@ -361,6 +609,31 @@ fn saved_status_message(
     ])
 }
 
+fn validate_shared_state_report(
+    envelope: &serde_json::Value,
+    target: ReportTarget,
+    output: OutputFormat,
+) -> Result<(), ExitCode> {
+    match fallow_output::shared_state::validate_saved(envelope) {
+        Ok(true) if !matches!(target, ReportTarget::Markdown) => {
+            return Err(invalid_report_input(
+                "saved shared-state inventory supports markdown output only",
+                output,
+                telemetry::FailureReason::UnsupportedFormat,
+            ));
+        }
+        Err(error) => {
+            return Err(invalid_report_input(
+                &error,
+                output,
+                telemetry::FailureReason::Validation,
+            ));
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod status_note_tests {
     use fallow_output::{
@@ -373,6 +646,7 @@ mod status_note_tests {
             baseline_entries: 8,
             matched_entries: 0,
             stale_entries: 8,
+            tightenable_entries: None,
             current_findings: 6,
             remaining_findings: None,
             change_scoped: false,
@@ -384,6 +658,7 @@ mod status_note_tests {
             saved_by: None,
             format: None,
             scope_reasons: BaselineScopeReasons::empty(),
+            source: None,
         }
     }
 
@@ -415,64 +690,6 @@ mod status_note_tests {
             ),
         );
         requests
-    }
-
-    /// The live path builds the note from typed gates and the saved path from
-    /// the parsed envelope. They must produce the same string, or
-    /// `report --from` stops being byte-identical to a direct render.
-    #[test]
-    fn the_live_and_saved_notes_agree() {
-        let gates = gates();
-        let envelope = serde_json::json!({ "gate_outcomes": gates });
-        assert_eq!(
-            super::saved_status_message(&envelope, None, None),
-            crate::report::ci_status_note(None, None, Some(&gates), None, None),
-        );
-        assert_eq!(
-            super::saved_status_message(&envelope, Some("Note."), None),
-            crate::report::ci_status_note(Some("Note."), None, Some(&gates), None, None),
-        );
-    }
-
-    /// The type-aware message, the baseline advisory and the gate verdict at
-    /// once, which is the note a type-aware-incomplete run with a rotted
-    /// baseline and an armed gate produces.
-    #[test]
-    fn the_live_and_saved_notes_agree_on_every_clause() {
-        let staleness = rotted_baseline();
-        let mut gates = GateOutcomes::new();
-        gates.insert(
-            GateName::StaleBaseline,
-            GateOutcome::new(GateStatus::Fail, true),
-        );
-        let envelope = serde_json::json!({
-            "baseline_staleness": staleness,
-            "gate_outcomes": gates
-        });
-        let advisory =
-            crate::report::baseline_advisory_text::advisory_line_for_staleness(Some(&staleness));
-
-        let saved = super::saved_status_message(&envelope, Some("Note."), None)
-            .expect("three clauses are present");
-
-        assert_eq!(
-            Some(saved.clone()),
-            crate::report::ci_status_note(
-                Some("Note."),
-                advisory.as_deref(),
-                Some(&gates),
-                None,
-                None
-            ),
-        );
-        assert!(
-            saved.starts_with("Note. **Baseline matched nothing.**"),
-            "{saved}"
-        );
-        assert!(
-            saved.ends_with("Gate outcomes: failed stale-baseline."),
-            "{saved}"
-        );
     }
 
     /// A grouped envelope rendered into a body that cannot carry groups says
@@ -525,7 +742,7 @@ mod status_note_tests {
             ),
         );
         assert!(
-            saved.starts_with("Note. Gate outcomes:"),
+            saved.starts_with("Note. Gates:"),
             "the type-aware message keeps its place ahead of the verdicts: {saved}"
         );
         assert!(
@@ -574,7 +791,7 @@ mod status_note_tests {
         let baseline = saved
             .find("**Baseline matched nothing.**")
             .expect("the baseline advisory");
-        let gate = saved.find("Gate outcomes:").expect("the gate inventory");
+        let gate = saved.find("Gates:").expect("the gate inventory");
         let request = saved
             .find("Request outcomes:")
             .expect("the request inventory");
@@ -604,6 +821,10 @@ fn saved_ci_conclusion(
     if type_aware
         .iter()
         .any(|meta| crate::report::ci::required_type_aware_incomplete(Some(meta)))
+        || envelope
+            .pointer("/gate_outcomes/type-aware-require/status")
+            .and_then(serde_json::Value::as_str)
+            == Some("fail")
     {
         return Ok((
             Some(PrDecisionConclusion::Failure),
@@ -634,7 +855,7 @@ const fn command_label(kind: EnvelopeKind) -> &'static str {
     match kind {
         EnvelopeKind::DeadCode => "dead-code",
         EnvelopeKind::Architecture => "architecture",
-        EnvelopeKind::Dupes => "dupes",
+        EnvelopeKind::Duplication => "duplication",
         EnvelopeKind::Health => "health",
         EnvelopeKind::Audit => "audit",
         EnvelopeKind::Combined => "combined",
@@ -661,25 +882,24 @@ const fn report_target_label(target: ReportTarget) -> &'static str {
 struct SavedEnvelope {
     envelope: serde_json::Value,
     grouped_by: Option<GroupByMode>,
+    /// The wire `exit_code` of the saved run, captured before
+    /// `wire::read_report` strips top-level wire metadata.
+    exit_code: Option<u8>,
 }
 
 pub const NORMALIZED_GROUPED_DEAD_CODE_MARKER: &str = "_fallow_report_normalized_grouped_dead_code";
 
 /// The grouped kinds that `fallow report --from` flattens before it renders:
-/// `(grouped kind, flat kind, current schema version)`.
+/// `(grouped kind, flat kind, analysis kind)`.
 ///
 /// Both members of the dead-code family write the same grouped body, so one
 /// flatten step serves both and keeps the flat kind of the row.
-const GROUPED_SAVED_KINDS: &[(&str, &str, u32)] = &[
-    (
-        "dead-code-grouped",
-        "dead-code",
-        fallow_output::CHECK_SCHEMA_VERSION,
-    ),
+const GROUPED_SAVED_KINDS: &[(&str, &str, EnvelopeKind)] = &[
+    ("dead-code-grouped", "dead-code", EnvelopeKind::DeadCode),
     (
         "architecture-grouped",
         "architecture",
-        fallow_output::ARCHITECTURE_SCHEMA_VERSION,
+        EnvelopeKind::Architecture,
     ),
 ];
 
@@ -697,7 +917,28 @@ fn prepare_saved_envelope(
     })
 }
 
+/// The `exit_code` of a saved run. Each current report has one. A report
+/// without `protocol_version` can omit it.
+fn saved_exit_code(envelope: &serde_json::Value) -> Result<Option<u8>, String> {
+    let Some(value) = envelope.get("exit_code") else {
+        return if envelope.get("protocol_version").is_some() {
+            Err("saved report is missing required field `exit_code`".to_owned())
+        } else {
+            Ok(None)
+        };
+    };
+    value
+        .as_u64()
+        .and_then(|code| u8::try_from(code).ok())
+        .map(Some)
+        .ok_or_else(|| {
+            format!("saved report field `exit_code` must be an integer from 0 to 255, got {value}")
+        })
+}
+
 fn normalize_saved_envelope(mut envelope: serde_json::Value) -> Result<SavedEnvelope, String> {
+    let exit_code = saved_exit_code(&envelope)?;
+    fallow_output::wire::read_report(&mut envelope)?;
     if let Some(root) = envelope.as_object_mut() {
         root.remove(NORMALIZED_GROUPED_DEAD_CODE_MARKER);
     }
@@ -717,15 +958,18 @@ fn normalize_saved_envelope(mut envelope: serde_json::Value) -> Result<SavedEnve
         .and_then(serde_json::Value::as_str)
         .and_then(parse_group_by_mode);
     let saved_kind = envelope.get("kind").and_then(serde_json::Value::as_str);
-    let Some(&(_, flat_kind, current_version)) = GROUPED_SAVED_KINDS
+    let Some(&(_, flat_kind, analysis_kind)) = GROUPED_SAVED_KINDS
         .iter()
         .find(|(grouped, _, _)| saved_kind == Some(*grouped))
     else {
         return Ok(SavedEnvelope {
             envelope,
             grouped_by,
+            exit_code,
         });
     };
+    let strict_schema =
+        !crate::report::codeclimate::saved_schema_is_legacy(analysis_kind, &envelope);
     let Some(root) = envelope.as_object_mut() else {
         return Err("saved grouped dead-code envelope must be an object".to_owned());
     };
@@ -738,11 +982,7 @@ fn normalize_saved_envelope(mut envelope: serde_json::Value) -> Result<SavedEnve
     let groups = groups_value.as_array_mut().ok_or_else(|| {
         "saved grouped dead-code envelope field `groups` must be an array".to_owned()
     })?;
-    let current_schema = root
-        .get("schema_version")
-        .and_then(serde_json::Value::as_u64)
-        == Some(u64::from(current_version));
-    if current_schema {
+    if strict_schema {
         validate_current_grouped_dead_code(root, groups)?;
     }
     root.remove("grouped_by");
@@ -760,7 +1000,7 @@ fn normalize_saved_envelope(mut envelope: serde_json::Value) -> Result<SavedEnve
             continue;
         };
         for (key, value) in group {
-            if matches!(key.as_str(), "key" | "owners" | "total_issues") {
+            if matches!(key.as_str(), "key" | "owners" | "total_findings") {
                 continue;
             }
             let Some(items) = value.as_array() else {
@@ -774,12 +1014,13 @@ fn normalize_saved_envelope(mut envelope: serde_json::Value) -> Result<SavedEnve
             }
         }
     }
-    if !current_schema {
+    if !strict_schema {
         normalize_historical_component_counts(&mut envelope)?;
     }
     Ok(SavedEnvelope {
         envelope,
         grouped_by: Some(grouped_by),
+        exit_code,
     })
 }
 
@@ -806,10 +1047,10 @@ fn validate_current_grouped_dead_code(
     groups: &mut [serde_json::Value],
 ) -> Result<(), String> {
     let root_total = root
-        .get("total_issues")
+        .get("total_findings")
         .and_then(serde_json::Value::as_u64)
         .ok_or_else(|| {
-            "saved grouped dead-code envelope is missing a non-negative integer `total_issues`"
+            "saved grouped dead-code envelope is missing a non-negative integer `total_findings`"
                 .to_owned()
         })?;
     let mut declared_grouped_total = 0_u64;
@@ -831,15 +1072,15 @@ fn validate_current_grouped_dead_code(
             ));
         }
         let declared_total = group_object
-            .get("total_issues")
+            .get("total_findings")
             .and_then(serde_json::Value::as_u64)
             .ok_or_else(|| {
                 format!(
-                    "saved grouped dead-code envelope group {index} is missing a non-negative integer `total_issues`"
+                    "saved grouped dead-code envelope group {index} is missing a non-negative integer `total_findings`"
                 )
             })?;
         let results =
-            serde_json::from_value::<fallow_types::results::AnalysisResults>(group.clone())
+            fallow_types::results::AnalysisResults::deserialize(group)
                 .map_err(|error| {
                     format!(
                         "saved grouped dead-code envelope group {index} is incompatible with this Fallow version: {error}"
@@ -876,13 +1117,13 @@ fn validate_current_grouped_dead_code(
         for group in groups {
             normalize_historical_component_counts(group)?;
         }
-        root.insert("total_issues".to_owned(), current_grouped_total.into());
+        root.insert("total_findings".to_owned(), current_grouped_total.into());
     }
     Ok(())
 }
 
 fn saved_component_totals(results: &fallow_types::results::AnalysisResults) -> (u64, u64, u64) {
-    let current = u64::try_from(results.total_issues()).unwrap_or(u64::MAX);
+    let current = u64::try_from(results.total_findings()).unwrap_or(u64::MAX);
     let shape_errors = u64::try_from(
         results.enforced_thin_wrapper_count() + results.enforced_duplicate_prop_shape_count(),
     )
@@ -911,14 +1152,12 @@ fn reject_current_component_counters(
 /// from totals. Positive summary counters distinguish the current policies.
 fn normalize_historical_component_counts(envelope: &mut serde_json::Value) -> Result<(), String> {
     let Some(declared) = envelope
-        .get("total_issues")
+        .get("total_findings")
         .and_then(serde_json::Value::as_u64)
     else {
         return Ok(());
     };
-    let Ok(results) =
-        serde_json::from_value::<fallow_types::results::AnalysisResults>(envelope.clone())
-    else {
+    let Ok(results) = fallow_types::results::AnalysisResults::deserialize(&*envelope) else {
         return Ok(());
     };
     let (current, previous, historical) = saved_component_totals(&results);
@@ -931,12 +1170,12 @@ fn normalize_historical_component_counts(envelope: &mut serde_json::Value) -> Re
         .and_then(serde_json::Value::as_object_mut)
     {
         if summary
-            .get("total_issues")
+            .get("total_findings")
             .is_some_and(|total| total.as_u64() != Some(declared))
         {
             return Err("saved dead-code summary has an inconsistent finding total".to_owned());
         }
-        summary.insert("total_issues".to_owned(), current.into());
+        summary.insert("total_findings".to_owned(), current.into());
         for (key, count) in [
             (
                 "prop_drilling_chains",
@@ -953,7 +1192,7 @@ fn normalize_historical_component_counts(envelope: &mut serde_json::Value) -> Re
             }
         }
     }
-    envelope["total_issues"] = current.into();
+    envelope["total_findings"] = current.into();
     Ok(())
 }
 
@@ -968,43 +1207,59 @@ fn parse_group_by_mode(value: &str) -> Option<GroupByMode> {
 }
 
 fn saved_group_resolver(
+    kind: EnvelopeKind,
     grouped_by: Option<GroupByMode>,
     root: &Path,
-    config_path: Option<&Path>,
+    report_config: ConfigFlags<'_>,
     output: OutputFormat,
 ) -> Result<Option<crate::report::OwnershipResolver>, ExitCode> {
-    let explicit = config_path.and_then(|path| FallowConfig::load(path).ok());
+    if kind == EnvelopeKind::Health
+        && matches!(
+            output,
+            OutputFormat::Markdown | OutputFormat::GithubAnnotations | OutputFormat::GithubSummary
+        )
+    {
+        return Ok(None);
+    }
+    if kind == EnvelopeKind::Combined && !matches!(output, OutputFormat::Markdown) {
+        return Ok(None);
+    }
+    let explicit = report_config.explicit(root);
     // The discovered config is loaded only when the explicit config gives no
     // CODEOWNERS path, as before. The explicit config, when it loads, is the
     // only source of `workspaces.patterns`.
     let discovered = explicit
         .as_ref()
         .is_none_or(|config| config.codeowners.is_none())
-        .then(|| {
-            FallowConfig::find_and_load(root)
-                .ok()
-                .flatten()
-                .map(|(config, _)| config)
-        })
+        .then(|| report_config.discovered(root))
         .flatten();
     let codeowners = explicit
         .as_ref()
-        .and_then(|config| config.codeowners.as_deref())
-        .or_else(|| {
-            discovered
-                .as_ref()
-                .and_then(|config| config.codeowners.as_deref())
+        .into_iter()
+        .chain(&discovered)
+        .find_map(|config| {
+            Some(crate::codeowners::CodeOwnersPath {
+                path: config.codeowners.as_deref()?,
+                base: config.config_base(root),
+            })
         });
     let workspace_patterns = explicit
         .as_ref()
         .or(discovered.as_ref())
         .and_then(|config| config.workspaces.as_ref())
         .map_or(&[][..], |workspaces| workspaces.patterns.as_slice());
+    let ignore_workspaces = explicit
+        .as_ref()
+        .or(discovered.as_ref())
+        .map_or_default(|config| {
+            fallow_config::IgnoreWorkspacesMatcher::compile(&config.ignore_workspaces)
+        });
     crate::runtime_support::build_ownership_resolver_for_mode(
         grouped_by,
         root,
         codeowners,
         workspace_patterns,
+        &ignore_workspaces,
         output,
     )
 }
@@ -1065,7 +1320,7 @@ fn load_envelope(from: &Path, output: OutputFormat) -> Result<serde_json::Value,
             .filter(|code| *code >= 2)
             .unwrap_or(2);
         let label = code.map_or_else(String::new, |code| format!(" [{code}]"));
-        let mut error = fallow_api::ProgrammaticError::new(
+        let mut error = fallow_output::ProgrammaticError::new(
             format!("saved Fallow run failed{label}: {message}"),
             exit_code,
         );
@@ -1075,7 +1330,9 @@ fn load_envelope(from: &Path, output: OutputFormat) -> Result<serde_json::Value,
         if let Some(help) = envelope.get("help").and_then(serde_json::Value::as_str) {
             error = error.with_help(help);
         }
-        telemetry::note_failure_reason(telemetry::FailureReason::Validation);
+        crate::run_facts::observe(|facts| {
+            facts.note_failure_reason(telemetry::FailureReason::Validation);
+        });
         return Err(crate::error::emit_programmatic_error(
             &error,
             output,
@@ -1106,13 +1363,6 @@ fn envelope_kind(
     output: OutputFormat,
 ) -> Result<EnvelopeKind, ExitCode> {
     let Some(kind) = envelope.get("kind").and_then(serde_json::Value::as_str) else {
-        // The `fallow fix --format json` envelope is the only kind-less document
-        // fallow emits (crates/output/src/fix.rs: no top-level `kind`). Resolve it
-        // by field detection so `report --from <fix-results.json>` renders the fix
-        // job summary natively; genuinely unrecognized documents keep erroring.
-        if is_fix_envelope(envelope) {
-            return Ok(EnvelopeKind::Fix);
-        }
         return Err(crate::emit_known_failure(
             &format!(
                 "{} is not a fallow results envelope (missing top-level `kind`); \
@@ -1128,7 +1378,7 @@ fn envelope_kind(
         crate::emit_known_failure(
             &format!(
                 "unsupported envelope kind `{kind}` in {}; fallow report renders dead-code, \
-                 architecture, dupes, health, audit, security, and combined envelopes",
+                 architecture, duplication, health, audit, audit-brief, security, fix, and combined envelopes",
                 from.display()
             ),
             INVALID_INPUT,
@@ -1138,34 +1388,144 @@ fn envelope_kind(
     })
 }
 
-/// Map the `--format json` root `kind` onto the renderer dispatch. The fix
-/// envelope has no `kind` field; it is resolved separately via
-/// [`is_fix_envelope`] field detection (see [`envelope_kind`]).
 fn parse_envelope_kind(kind: &str) -> Option<EnvelopeKind> {
     match kind {
         "dead-code" => Some(EnvelopeKind::DeadCode),
         "architecture" => Some(EnvelopeKind::Architecture),
-        "dupes" => Some(EnvelopeKind::Dupes),
+        "duplication" => Some(EnvelopeKind::Duplication),
         "health" => Some(EnvelopeKind::Health),
-        "audit" => Some(EnvelopeKind::Audit),
+        "audit" | "audit-brief" => Some(EnvelopeKind::Audit),
         "security" => Some(EnvelopeKind::Security),
         "combined" => Some(EnvelopeKind::Combined),
+        "fix" => Some(EnvelopeKind::Fix),
         _ => None,
     }
 }
 
-/// Recognize a kind-less `fallow fix --format json` envelope by its stable
-/// top-level keys. The fix root always carries both a `fixes` array and a
-/// numeric `total_fixed` (see `crates/output/src/fix.rs::FixJsonOutput`); no
-/// other fallow envelope is kind-less, so the two keys together are an
-/// unambiguous signal.
-fn is_fix_envelope(envelope: &serde_json::Value) -> bool {
-    envelope
-        .get("fixes")
-        .is_some_and(serde_json::Value::is_array)
-        && envelope
-            .get("total_fixed")
-            .is_some_and(serde_json::Value::is_number)
+/// Validate any caller-supplied `gate_outcomes` on a saved `audit-brief`
+/// envelope and synthesize in-memory gates when absent.
+fn prepare_audit_brief_gate_outcomes(
+    kind: EnvelopeKind,
+    envelope: &mut serde_json::Value,
+    saved_exit_code: Option<u8>,
+) -> Result<(), String> {
+    validate_audit_brief_gate_outcomes(kind, envelope, saved_exit_code)?;
+    synthesize_audit_brief_gate_outcomes(kind, envelope, saved_exit_code);
+    Ok(())
+}
+
+/// Reject caller-supplied `gate_outcomes` on a saved `audit-brief` envelope
+/// when it is malformed or contradicts the brief's `verdict` or `exit_code`.
+fn validate_audit_brief_gate_outcomes(
+    kind: EnvelopeKind,
+    envelope: &serde_json::Value,
+    saved_exit_code: Option<u8>,
+) -> Result<(), String> {
+    if kind != EnvelopeKind::Audit
+        || envelope.get("kind").and_then(serde_json::Value::as_str) != Some("audit-brief")
+    {
+        return Ok(());
+    }
+    let Some(gates_value) = envelope.get("gate_outcomes") else {
+        return Ok(());
+    };
+    let Some(gates) = gates_value.as_object() else {
+        return Err(
+            "saved audit-brief envelope field `gate_outcomes` must be an object".to_owned(),
+        );
+    };
+    let verdict = envelope.get("verdict").and_then(serde_json::Value::as_str);
+    if let Some(audit_verdict) = gates.get("audit-verdict") {
+        let status = audit_verdict
+            .get("status")
+            .and_then(serde_json::Value::as_str);
+        if status != verdict {
+            return Err(
+                "saved audit-brief envelope `gate_outcomes.audit-verdict.status` contradicts `verdict`"
+                    .to_owned(),
+            );
+        }
+    }
+    if saved_exit_code.is_some_and(|code| code != 0) {
+        let any_failed = gates.values().any(|entry| {
+            entry.get("status").and_then(serde_json::Value::as_str) == Some("fail")
+                && entry
+                    .get("enforced")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(true)
+        });
+        if !any_failed {
+            return Err(
+                "saved audit-brief envelope `gate_outcomes` contradicts non-zero `exit_code`"
+                    .to_owned(),
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Populate in-memory `gate_outcomes` for a saved `audit-brief` envelope so
+/// replayed GitHub summaries, annotations, and PR surfaces match live
+/// `audit --brief` output without altering the advisory brief JSON contract.
+fn synthesize_audit_brief_gate_outcomes(
+    kind: EnvelopeKind,
+    envelope: &mut serde_json::Value,
+    saved_exit_code: Option<u8>,
+) {
+    if kind != EnvelopeKind::Audit
+        || envelope.get("kind").and_then(serde_json::Value::as_str) != Some("audit-brief")
+        || envelope.get("gate_outcomes").is_some()
+    {
+        return;
+    }
+    let Some(verdict) = envelope.get("verdict").and_then(serde_json::Value::as_str) else {
+        return;
+    };
+    let status = match verdict {
+        "pass" => fallow_output::GateStatus::Pass,
+        "warn" => fallow_output::GateStatus::Warn,
+        "fail" => fallow_output::GateStatus::Fail,
+        _ => return,
+    };
+    let mut gates = fallow_output::GateOutcomes::new();
+    gates.insert(
+        fallow_output::GateName::AuditVerdict,
+        fallow_output::GateOutcome::new(status, true),
+    );
+    let mut type_aware_failed = false;
+    if let Ok(metas) = crate::report::ci::saved_type_aware_metadata(envelope) {
+        for meta in &metas {
+            if let Some(outcome) =
+                fallow_engine::programmatic::gates::type_aware_meta_outcome(Some(meta))
+            {
+                if outcome.fails_run() {
+                    type_aware_failed = true;
+                }
+                gates.insert(fallow_output::GateName::TypeAwareRequire, outcome);
+            }
+            if meta.queries.iter().any(|query| {
+                query.reason_code == Some(fallow_types::semantic::SemanticGapReason::Capacity)
+            }) {
+                gates.insert(
+                    fallow_output::GateName::TypeAwareFallback,
+                    fallow_output::GateOutcome::new(fallow_output::GateStatus::Skipped, false),
+                );
+            }
+        }
+    }
+    // Only an unmet `--type-aware-require` gives a brief this code. An
+    // incomplete run gives 2 and fails no gate.
+    let gate_failed =
+        crate::exit_codes::gate_failed_exit_code(fallow_output::GateName::TypeAwareRequire, true);
+    if !type_aware_failed && saved_exit_code == Some(gate_failed) {
+        gates.insert(
+            fallow_output::GateName::TypeAwareRequire,
+            fallow_output::GateOutcome::new(fallow_output::GateStatus::Fail, true),
+        );
+    }
+    if let (Some(root), Ok(value)) = (envelope.as_object_mut(), serde_json::to_value(gates)) {
+        root.insert("gate_outcomes".to_owned(), value);
+    }
 }
 
 #[cfg(test)]
@@ -1173,26 +1533,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parse_envelope_kind_covers_supported_kinds() {
-        assert_eq!(
-            parse_envelope_kind("dead-code"),
-            Some(EnvelopeKind::DeadCode)
-        );
-        assert_eq!(
-            parse_envelope_kind("architecture"),
-            Some(EnvelopeKind::Architecture)
-        );
-        assert_eq!(parse_envelope_kind("dupes"), Some(EnvelopeKind::Dupes));
-        assert_eq!(parse_envelope_kind("health"), Some(EnvelopeKind::Health));
-        assert_eq!(parse_envelope_kind("audit"), Some(EnvelopeKind::Audit));
-        assert_eq!(
-            parse_envelope_kind("security"),
-            Some(EnvelopeKind::Security)
-        );
-        assert_eq!(
-            parse_envelope_kind("combined"),
-            Some(EnvelopeKind::Combined)
-        );
+    fn only_a_gate_exit_code_adds_a_failed_gate_to_a_saved_brief() {
+        for (exit_code, failed) in [(0, false), (1, true), (2, false)] {
+            let mut envelope = serde_json::json!({ "kind": "audit-brief", "verdict": "pass" });
+            prepare_audit_brief_gate_outcomes(EnvelopeKind::Audit, &mut envelope, Some(exit_code))
+                .expect("a brief without gates is valid");
+            let status = &envelope["gate_outcomes"]["type-aware-require"]["status"];
+            assert_eq!(
+                status == "fail",
+                failed,
+                "exit code {exit_code}: {envelope}"
+            );
+        }
     }
 
     /// Every command that `fallow report --from` renders parses, and its grouped
@@ -1212,7 +1564,7 @@ mod tests {
                         let normalized = normalize_saved_envelope(serde_json::json!({
                             "kind": grouped,
                             "grouped_by": "directory",
-                            "total_issues": 0,
+                            "total_findings": 0,
                             "groups": [],
                         }))
                         .unwrap_or_else(|err| panic!("{grouped} does not normalize: {err}"));
@@ -1230,6 +1582,63 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn the_mutation_flags_apply_to_the_ci_formats_only() {
+        for output in [
+            OutputFormat::PrCommentGithub,
+            OutputFormat::PrCommentGitlab,
+            OutputFormat::ReviewGithub,
+            OutputFormat::ReviewGitlab,
+            OutputFormat::GithubSummary,
+            OutputFormat::GithubAnnotations,
+            OutputFormat::CodeClimate,
+            OutputFormat::Sarif,
+        ] {
+            let target = report_target(output).expect("a report target");
+            assert_eq!(validate_mutation_target(target), Ok(()), "{output:?}");
+        }
+        let target = report_target(OutputFormat::Markdown).expect("a report target");
+        assert_eq!(
+            validate_mutation_target(target),
+            Err(
+                "--mutation-report and --mutation-not-run apply to the pr-comment, review, github-summary, github-annotations, codeclimate and sarif formats only"
+            )
+        );
+    }
+
+    #[test]
+    fn the_mutation_flags_refuse_a_fix_envelope() {
+        assert!(validate_mutation_kind(EnvelopeKind::Fix).is_err());
+        for kind in [
+            EnvelopeKind::DeadCode,
+            EnvelopeKind::Architecture,
+            EnvelopeKind::Duplication,
+            EnvelopeKind::Health,
+            EnvelopeKind::Audit,
+            EnvelopeKind::Combined,
+            EnvelopeKind::Security,
+        ] {
+            assert_eq!(validate_mutation_kind(kind), Ok(()), "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn a_saved_exit_code_is_valid_or_refused() {
+        let protocol = fallow_output::wire::REPORT_PROTOCOL_VERSION;
+        let current = |code| serde_json::json!({"protocol_version": protocol, "exit_code": code});
+        assert_eq!(saved_exit_code(&current(serde_json::json!(1))), Ok(Some(1)));
+        for code in [
+            serde_json::json!(300),
+            serde_json::json!(-1),
+            serde_json::json!("1"),
+            serde_json::Value::Null,
+        ] {
+            assert!(saved_exit_code(&current(code.clone())).is_err(), "{code}");
+        }
+        assert!(saved_exit_code(&serde_json::json!({"protocol_version": protocol})).is_err());
+        assert_eq!(saved_exit_code(&serde_json::json!({})), Ok(None));
     }
 
     #[test]
@@ -1301,6 +1710,29 @@ mod tests {
         );
     }
 
+    /// A bare run with `--only-analyses health` writes its type-aware data only at
+    /// `_meta.health.type_aware`. A saved copy of it must keep the gate.
+    #[test]
+    fn saved_combined_health_only_type_aware_result_keeps_the_gate() {
+        let meta = fallow_types::envelope::TypeAwareMeta {
+            required_completeness: Some(
+                fallow_types::semantic::SemanticCompletenessRequirement::Complete,
+            ),
+            ..fallow_types::envelope::TypeAwareMeta::default()
+        };
+        let envelope = serde_json::json!({
+            "kind": "combined",
+            "_meta": { "health": { "type_aware": meta } }
+        });
+        let (conclusion, status) =
+            saved_ci_conclusion(EnvelopeKind::Combined, &envelope).expect("health type-aware gate");
+        assert_eq!(conclusion, Some(PrDecisionConclusion::Failure));
+        assert_eq!(
+            status,
+            Some(crate::report::ci::TYPE_AWARE_INCOMPLETE_MESSAGE)
+        );
+    }
+
     #[test]
     fn malformed_saved_type_aware_metadata_is_rejected() {
         let mut meta = serde_json::to_value(fallow_types::envelope::TypeAwareMeta::default())
@@ -1325,13 +1757,13 @@ mod tests {
         let archive = serde_json::json!({
             "kind": "audit",
             "dead_code": section,
-            "summary": {"dead_code_issues": 0, "dead_code_has_errors": false},
+            "summary": {"dead_code_findings": 0, "dead_code_has_errors": false},
             "attribution": {"dead_code_introduced": 0, "dead_code_inherited": 0},
             "verdict": "pass"
         });
         let normalized = normalize_saved_envelope(archive.clone()).unwrap().envelope;
-        assert_eq!(normalized["dead_code"]["total_issues"], 1);
-        assert_eq!(normalized["dead_code"]["summary"]["total_issues"], 1);
+        assert_eq!(normalized["dead_code"]["total_findings"], 1);
+        assert_eq!(normalized["dead_code"]["summary"]["total_findings"], 1);
         assert_eq!(
             normalized["dead_code"]["summary"]["prop_drilling_chains"],
             1
@@ -1363,7 +1795,7 @@ mod tests {
                 input.as_object_mut().unwrap().remove("schema_version");
             }
             let normalized = normalize_saved_envelope(input).unwrap().envelope;
-            assert_eq!(normalized["total_issues"], 1);
+            assert_eq!(normalized["total_findings"], 1);
             assert_eq!(
                 normalized["prop_drilling_chains"],
                 archive["groups"][0]["prop_drilling_chains"]
@@ -1376,11 +1808,11 @@ mod tests {
         let normalized = normalize_saved_envelope(serde_json::json!({
             "kind": "dead-code-grouped",
             "grouped_by": "owner",
-            "total_issues": 1,
+            "total_findings": 1,
             "groups": [{
                 "key": "@team",
                 "owners": ["@team"],
-                "total_issues": 1,
+                "total_findings": 1,
                 "unused_files": [{"path": "src/dead.ts", "actions": []}]
             }]
         }))
@@ -1405,10 +1837,10 @@ mod tests {
         let normalized = normalize_saved_envelope(serde_json::json!({
             "kind": "architecture-grouped",
             "grouped_by": "directory",
-            "total_issues": 1,
+            "total_findings": 1,
             "groups": [{
                 "key": "src",
-                "total_issues": 1,
+                "total_findings": 1,
                 "circular_dependencies": [{
                     "files": ["src/a.ts", "src/b.ts"],
                     "length": 2,
@@ -1433,14 +1865,14 @@ mod tests {
     fn malformed_current_grouped_architecture_fails_before_flattening() {
         let error = normalize_saved_envelope(serde_json::json!({
             "kind": "architecture-grouped",
-            "schema_version": fallow_output::ARCHITECTURE_SCHEMA_VERSION,
+            "schema_version": fallow_output::wire::render_version("architecture"),
             "version": env!("CARGO_PKG_VERSION"),
             "elapsed_ms": 0,
             "grouped_by": "owner",
-            "total_issues": 1,
+            "total_findings": 1,
             "groups": [{
                 "key": "@team",
-                "total_issues": 1,
+                "total_findings": 1,
                 "circular_dependencies": "invalid"
             }]
         }))
@@ -1453,14 +1885,14 @@ mod tests {
     fn malformed_current_grouped_dead_code_fails_before_flattening() {
         let error = normalize_saved_envelope(serde_json::json!({
             "kind": "dead-code-grouped",
-            "schema_version": fallow_output::CHECK_SCHEMA_VERSION,
+            "schema_version": fallow_output::wire::render_version("dead-code"),
             "version": env!("CARGO_PKG_VERSION"),
             "elapsed_ms": 0,
             "grouped_by": "owner",
-            "total_issues": 1,
+            "total_findings": 1,
             "groups": [{
                 "key": "@team",
-                "total_issues": 1,
+                "total_findings": 1,
                 "unused_files": [{"path": "src/dead.ts", "actions": []}],
                 "unused_exports": "invalid"
             }]
@@ -1468,35 +1900,5 @@ mod tests {
         .expect_err("malformed current group must fail closed");
 
         assert!(error.contains("group 0 is incompatible with this Fallow version"));
-    }
-
-    #[test]
-    fn is_fix_envelope_detects_kindless_fix_document() {
-        let fix = serde_json::json!({
-            "dry_run": false,
-            "total_fixed": 3,
-            "skipped": 0,
-            "fixes": [{ "type": "remove_export", "applied": true }],
-        });
-        assert!(is_fix_envelope(&fix));
-    }
-
-    #[test]
-    fn is_fix_envelope_rejects_other_kindless_documents() {
-        // A dead-code envelope stripped of its `kind` must NOT masquerade as
-        // fix: it has neither `fixes` nor `total_fixed`.
-        assert!(!is_fix_envelope(&serde_json::json!({
-            "total_issues": 4,
-            "unused_files": [{ "path": "src/a.ts" }],
-        })));
-        // `fixes` alone (no `total_fixed`) is not enough.
-        assert!(!is_fix_envelope(&serde_json::json!({ "fixes": [] })));
-        // `total_fixed` alone (no `fixes` array) is not enough.
-        assert!(!is_fix_envelope(&serde_json::json!({ "total_fixed": 0 })));
-        // A `fixes` value that is not an array is rejected.
-        assert!(!is_fix_envelope(&serde_json::json!({
-            "fixes": "nope",
-            "total_fixed": 0,
-        })));
     }
 }

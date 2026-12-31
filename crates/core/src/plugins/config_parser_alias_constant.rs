@@ -2,7 +2,7 @@
 
 use oxc_ast::ast::{Expression, ObjectPropertyKind};
 
-use super::alias_entry::object_alias_pair;
+use super::alias_entry::object_alias_pairs;
 use super::{
     MAX_ALIAS_RESOLVE_DEPTH, PathScope, alias_replacement_kinded, find_stable_binding_init,
     property_key_to_string,
@@ -11,35 +11,49 @@ use super::{
 /// Convert an alias object or `{ find, replacement }` array to alias tuples.
 ///
 /// Each tuple carries a `replacement_is_bare_string_literal` flag. See
-/// [`extract_config_aliases_kinded`](super::extract_config_aliases_kinded).
+/// [`super::ParsedConfigAst::aliases_kinded`].
 pub(super) fn expression_to_alias_pairs_kinded(
     expr: &Expression,
     scope: PathScope<'_>,
 ) -> Vec<(String, String, bool)> {
-    match expr {
-        Expression::ObjectExpression(obj) => obj
-            .properties
-            .iter()
-            .filter_map(|prop| {
-                let ObjectPropertyKind::ObjectProperty(prop) = prop else {
-                    return None;
-                };
-                let find = property_key_to_string(&prop.key)?;
-                let (replacement, is_bare) = alias_replacement_kinded(&prop.value, scope)?;
-                Some((find, replacement, is_bare))
-            })
-            .collect(),
-        Expression::ArrayExpression(arr) => arr
-            .elements
-            .iter()
-            .filter_map(|element| {
-                let Expression::ObjectExpression(obj) = element.as_expression()? else {
-                    return None;
-                };
-                object_alias_pair(obj, scope)
-            })
-            .collect(),
-        _ => Vec::new(),
+    let mut pairs = Vec::new();
+    collect_alias_pairs_kinded(expr, scope, 0, &mut pairs);
+    pairs
+}
+
+fn collect_alias_pairs_kinded(
+    expr: &Expression,
+    scope: PathScope<'_>,
+    depth: usize,
+    out: &mut Vec<(String, String, bool)>,
+) {
+    if depth >= MAX_ALIAS_RESOLVE_DEPTH {
+        return;
+    }
+    match expr.get_inner_expression() {
+        Expression::ObjectExpression(obj) => {
+            for prop in &obj.properties {
+                if let ObjectPropertyKind::ObjectProperty(prop) = prop
+                    && let Some(find) = property_key_to_string(&prop.key)
+                    && let Some((replacement, is_bare)) =
+                        alias_replacement_kinded(&prop.value, scope)
+                {
+                    out.push((find, replacement, is_bare));
+                }
+            }
+        }
+        Expression::ArrayExpression(arr) => {
+            for element in &arr.elements {
+                if let Some(Expression::ObjectExpression(obj)) = element.as_expression() {
+                    out.extend(object_alias_pairs(obj, scope));
+                }
+            }
+        }
+        Expression::ConditionalExpression(cond) => {
+            collect_alias_pairs_kinded(&cond.consequent, scope, depth + 1, out);
+            collect_alias_pairs_kinded(&cond.alternate, scope, depth + 1, out);
+        }
+        _ => {}
     }
 }
 
@@ -50,9 +64,7 @@ pub(super) fn expression_to_alias_pairs_kinded(
 /// [`MAX_ALIAS_RESOLVE_DEPTH`] hops. An array value gives no replacement, so
 /// that a constant that holds itself (`const A = [A]`) can not recurse.
 pub(super) fn constant_replacement(name: &str, scope: PathScope<'_>) -> Option<(String, bool)> {
-    let PathScope::Program(program) = scope else {
-        return None;
-    };
+    let program = scope.program()?;
     let mut name = name;
     for _ in 0..MAX_ALIAS_RESOLVE_DEPTH {
         let init = find_stable_binding_init(program, name, false)?;
@@ -68,11 +80,6 @@ pub(super) fn constant_replacement(name: &str, scope: PathScope<'_>) -> Option<(
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
-
-    use super::super::{
-        extract_config_aliases_kinded, extract_config_array_nested_aliases_kinded,
-        extract_default_export_array_aliases_kinded,
-    };
 
     fn ts_path() -> PathBuf {
         PathBuf::from("config.ts")
@@ -92,12 +99,10 @@ mod tests {
                 }
             };
         "#;
-        let aliases = extract_config_array_nested_aliases_kinded(
-            source,
-            &ts_path(),
-            &["test", "projects"],
-            &["resolve", "alias"],
-        );
+        let aliases =
+            crate::plugins::config_parser::ParsedConfigAst::with(source, &ts_path(), |ast| {
+                ast.array_nested_aliases_kinded(&["test", "projects"], &["resolve", "alias"])
+            });
         assert_eq!(
             aliases,
             vec![
@@ -137,7 +142,10 @@ mod tests {
                 }
             };
         "#;
-        let aliases = extract_config_aliases_kinded(source, &ts_path(), &["resolve", "alias"]);
+        let aliases =
+            crate::plugins::config_parser::ParsedConfigAst::with(source, &ts_path(), |ast| {
+                ast.aliases_kinded(&["resolve", "alias"])
+            });
         assert_eq!(
             aliases,
             vec![
@@ -169,7 +177,10 @@ mod tests {
             export const STUB = path.resolve(__dirname, "test/stubs/a.ts") as string;
             export default { resolve: { alias: { a: STUB } } };
         "#;
-        let aliases = extract_config_aliases_kinded(source, &ts_path(), &["resolve", "alias"]);
+        let aliases =
+            crate::plugins::config_parser::ParsedConfigAst::with(source, &ts_path(), |ast| {
+                ast.aliases_kinded(&["resolve", "alias"])
+            });
         assert_eq!(
             aliases,
             vec![("a".to_string(), "test/stubs/a.ts".to_string(), false)]
@@ -185,7 +196,10 @@ mod tests {
                 return { resolve: { alias: { a: STUB } } };
             });
         "#;
-        let aliases = extract_config_aliases_kinded(source, &ts_path(), &["resolve", "alias"]);
+        let aliases =
+            crate::plugins::config_parser::ParsedConfigAst::with(source, &ts_path(), |ast| {
+                ast.aliases_kinded(&["resolve", "alias"])
+            });
         assert!(aliases.is_empty(), "{aliases:?}");
     }
 
@@ -197,7 +211,9 @@ mod tests {
             export default [{ resolve: { alias: [{ find: "a", replacement: STUB }] } }];
         "#;
         let aliases =
-            extract_default_export_array_aliases_kinded(source, &ts_path(), &["resolve", "alias"]);
+            crate::plugins::config_parser::ParsedConfigAst::with(source, &ts_path(), |ast| {
+                ast.default_export_array_aliases_kinded(&["resolve", "alias"])
+            });
         assert_eq!(
             aliases,
             vec![("a".to_string(), "test/stubs/a.ts".to_string(), false)]
@@ -213,12 +229,10 @@ mod tests {
                 test: { projects: [{ resolve: { alias: { a: p("./test/stubs/a.ts") } } }] }
             };
         "#;
-        let aliases = extract_config_array_nested_aliases_kinded(
-            source,
-            &ts_path(),
-            &["test", "projects"],
-            &["resolve", "alias"],
-        );
+        let aliases =
+            crate::plugins::config_parser::ParsedConfigAst::with(source, &ts_path(), |ast| {
+                ast.array_nested_aliases_kinded(&["test", "projects"], &["resolve", "alias"])
+            });
         assert_eq!(
             aliases,
             vec![("a".to_string(), "./test/stubs/a.ts".to_string(), false)]
@@ -253,7 +267,10 @@ mod tests {
                 }
             };
         "#;
-        let aliases = extract_config_aliases_kinded(source, &ts_path(), &["resolve", "alias"]);
+        let aliases =
+            crate::plugins::config_parser::ParsedConfigAst::with(source, &ts_path(), |ast| {
+                ast.aliases_kinded(&["resolve", "alias"])
+            });
         assert!(aliases.is_empty(), "{aliases:?}");
     }
 }

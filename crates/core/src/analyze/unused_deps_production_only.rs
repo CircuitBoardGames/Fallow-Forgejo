@@ -2,13 +2,15 @@
 //! and the credit that a normal run gives to the `ignoreDependencies` entries
 //! that a `--production` run could need.
 
+use std::path::{Path, PathBuf};
+
 use rustc_hash::FxHashSet;
 
 use fallow_config::{PackageJson, ResolvedConfig};
 
 use super::{
-    RootImporters, TypeOnlyDependency, find_dep_line_in_json, production_exclude_globset,
-    read_pkg_json_content,
+    DEPENDENCIES, RootImporters, TypeOnlyDependency, dep_line, production_exclude_globset,
+    read_pkg_json_content, workspace_chain_installer,
 };
 use crate::discover::FileId;
 use crate::graph::ModuleGraph;
@@ -49,18 +51,39 @@ pub fn find_type_only_dependencies(
 
         let reported = total_count > 0 && type_only_count == total_count;
         if reported && !config.ignore_dependencies.suppresses(&dep) {
-            let line = root_pkg_content
-                .as_deref()
-                .map_or(1, |c| find_dep_line_in_json(c, &dep));
+            let line = dep_line(root_pkg_content.as_deref(), &dep, DEPENDENCIES);
+            let declared_and_imported_in = root_importers.nearer_manifest_roots(&dep);
             type_only_deps.push(TypeOnlyDependency {
                 package_name: dep,
                 path: root_pkg_path.clone(),
                 line,
+                declared_and_imported_in,
             });
         }
     }
 
     type_only_deps
+}
+
+impl RootImporters<'_> {
+    /// Roots of the workspaces whose own declaration serves an importer of
+    /// `package_name`, sorted and deduplicated.
+    fn nearer_manifest_roots(&self, package_name: &str) -> Vec<PathBuf> {
+        let mut roots: Vec<PathBuf> = self
+            .graph
+            .package_usage
+            .get(package_name)
+            .into_iter()
+            .flatten()
+            .filter_map(|id| {
+                workspace_chain_installer(&self.manifests, &self.ownership, package_name, *id)
+            })
+            .map(Path::to_path_buf)
+            .collect();
+        roots.sort();
+        roots.dedup();
+        roots
+    }
 }
 
 /// Credit the `ignoreDependencies` entries that a `--production` run could need.
@@ -83,7 +106,7 @@ pub fn credit_production_ignores(
     let ignore_deps = &config.ignore_dependencies;
     let unused_on = config.rules.unused_dependencies != fallow_config::Severity::Off;
     let type_only_on = config.rules.type_only_dependencies != fallow_config::Severity::Off;
-    if config.production || ignore_deps.is_empty() || !(unused_on || type_only_on) {
+    if !(unused_on || type_only_on) || config.production() || ignore_deps.is_empty() {
         return;
     }
     let Some(excluded_globs) = production_exclude_globset() else {
@@ -91,7 +114,7 @@ pub fn credit_production_ignores(
     };
 
     let in_production_run = |id: &FileId| {
-        graph.modules.get(id.0 as usize).is_some_and(|module| {
+        graph.module(*id).is_some_and(|module| {
             let relative = module
                 .path
                 .strip_prefix(&config.root)
@@ -121,7 +144,9 @@ pub fn credit_production_ignores(
     }
     // The type-only rule reads only the root manifest, and the unused rule reads
     // only the workspaces that the source walk reaches.
-    let walked = fallow_config::source_walked_workspaces(&config.root, workspaces);
+    let walked = super::super::workspace_index::source_walked_workspaces_for_graph(
+        config, workspaces, graph,
+    );
     for (index, manifest) in root_importers.manifests.iter().enumerate() {
         if !walked
             .iter()

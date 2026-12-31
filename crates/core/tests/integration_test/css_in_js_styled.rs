@@ -5,7 +5,7 @@
 //! are credited as used (no false `unused-dependency`). This test pins that
 //! coverage so a future refactor that accidentally credits a dead styled binding
 //! as used, or flags a CSS-in-JS library as unused, is caught. 3a adds NO new
-//! detection code and NO new `IssueKind`; this is a no-regression characterization.
+//! detection code and NO new `Rule`; this is a no-regression characterization.
 
 use super::common::{create_config, fixture_path};
 
@@ -13,7 +13,7 @@ use super::common::{create_config, fixture_path};
 fn dead_styled_bindings_report_as_unused_export_and_libs_are_credited() {
     let root = fixture_path("css-in-js-styled");
     let config = create_config(root);
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    let results = crate::run(&config).expect("analysis should succeed");
 
     let unused_export_names: Vec<&str> = results
         .unused_exports

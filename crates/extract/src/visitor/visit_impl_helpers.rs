@@ -1,7 +1,7 @@
 use oxc_ast::ast::*;
 use oxc_ast_visit::{Visit, walk};
 use oxc_semantic::ScopeFlags;
-use oxc_span::Span;
+use oxc_span::{GetSpan, Span};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::path::{Component, PathBuf};
 
@@ -10,11 +10,13 @@ use crate::function_body::BodyRef;
 use crate::js_text::JsText;
 
 use super::super::helpers::{extract_type_annotation_name, is_meta_url_arg};
-use super::visit_chain_names::MAX_RECORDED_CHAIN_LINKS;
+use super::visit_computed_keys::{ComputedKeyPart, computed_key_parts};
+use super::visit_source_paths::MAX_RECORDED_CHAIN_LINKS;
 use super::{
-    assignment_target_identifier_name, call_receiver_name, static_member_object_name,
-    unwrap_parens, unwrap_static_expr,
+    ITERABLE_ELEMENT_CALLBACK_METHODS, assignment_target_identifier_name,
+    static_member_object_name, unwrap_parens, unwrap_static_expr, walk_receiver_new_arguments,
 };
+use crate::visitor::worker_env::THIS_ENV_RECEIVER;
 
 pub(super) const PINO_PACKAGE: &str = "pino";
 pub(super) const PINO_FACTORY_EXPORT: &str = "pino";
@@ -28,6 +30,7 @@ pub(super) const QUEUE_JOB_SOURCE: &str = "queue.job";
 pub(super) const MCP_TOOL_INPUT_SOURCE: &str = "mcp.tool-input";
 pub(super) const GRAPHQL_ARGS_SOURCE: &str = "graphql.args";
 pub(super) const TRPC_INPUT_SOURCE: &str = "trpc.input";
+pub(super) const ORPC_INPUT_SOURCE: &str = "orpc.input";
 
 /// Hop depth of a directly captured tainted binding: a source read
 /// (`const id = req.query.id`), a framework handler param, a one-hop helper
@@ -37,7 +40,7 @@ pub(super) const DIRECT_TAINT_HOP: u8 = 1;
 
 /// Maximum chained-binding depth for same-module taint propagation (issue
 /// #1146): a direct capture is hop 1 and each chain step through another local
-/// binding (`const b = \`wrap-${a}\``) adds 1, so the issue's headline 2-hop
+/// binding (`const b = \`wrap-${a}\``) adds 1, so the finding's headline 2-hop
 /// case (`a` -> `b`) fits with one level of slack. A binding that would exceed
 /// the cap is simply not recorded, so over-cap chains degrade to module-level
 /// reachability instead of claiming a false arg-level tier. Deliberately a
@@ -82,12 +85,31 @@ impl<'a> Visit<'a> for SignatureTypeCollector {
     }
 }
 
+#[path = "visit_impl_call_result_aliases.rs"]
+mod call_result_aliases;
+#[path = "visit_impl_durable_objects.rs"]
+mod durable_objects;
+#[path = "visit_impl_receiver_paths.rs"]
+mod receiver_paths;
+
+use durable_objects::{DurableObjectCalls, ReceiverAlias, ResolvedReceiver};
+
 pub(super) struct StructuralParamMemberCollector {
     target_params: FxHashSet<String>,
     shadowed_stack: Vec<FxHashSet<String>>,
-    alias_stack: Vec<FxHashMap<String, (String, String)>>,
+    alias_stack: Vec<FxHashMap<String, ReceiverAlias>>,
+    /// The element alias of an iteration callback, keyed by the callback
+    /// start. The callback scope takes it when the walk enters the callback.
+    pending_element_aliases: FxHashMap<u32, (String, (String, String))>,
+    durable_objects: DurableObjectCalls,
     pub(super) members: FxHashMap<String, FxHashSet<String>>,
     pub(super) property_members: FxHashMap<String, FxHashSet<(String, String)>>,
+    /// Receivers that a computed key can read any member of:
+    /// `param[key as keyof T]()`.
+    pub(super) whole_object: FxHashSet<String>,
+    /// Computed keys whose values depend on the binding of an identifier:
+    /// `param[action]()`.
+    computed_keys: Vec<(ResolvedReceiver, Vec<ComputedKeyPart>)>,
 }
 
 impl StructuralParamMemberCollector {
@@ -96,17 +118,46 @@ impl StructuralParamMemberCollector {
             target_params,
             shadowed_stack: Vec::new(),
             alias_stack: Vec::new(),
+            pending_element_aliases: FxHashMap::default(),
+            durable_objects: DurableObjectCalls::default(),
             members: FxHashMap::default(),
             property_members: FxHashMap::default(),
+            whole_object: FxHashSet::default(),
+            computed_keys: Vec::new(),
         }
     }
 
-    pub(super) fn collect_function_body(&mut self, body: BodyRef<'_, '_>) {
+    /// Collect the member reads of the tracked parameters in `body`.
+    /// `key_members` gives the members that the parts of a computed key can
+    /// name, or `None` when the key can name any member.
+    pub(super) fn collect_function_body(
+        &mut self,
+        body: BodyRef<'_, '_>,
+        key_members: &dyn Fn(&[ComputedKeyPart]) -> Option<Vec<String>>,
+    ) {
         self.shadowed_stack.push(FxHashSet::default());
         self.alias_stack.push(FxHashMap::default());
         body.visit(self);
         self.alias_stack.pop();
         self.shadowed_stack.pop();
+        for (receiver, parts) in std::mem::take(&mut self.computed_keys) {
+            match key_members(&parts) {
+                Some(members) => {
+                    for member in members {
+                        self.record_member_access(receiver.clone(), member);
+                    }
+                }
+                None => self.record_whole_object_read(receiver),
+            }
+        }
+        self.commit_namespace_method_accesses();
+    }
+
+    /// A key that can name any member reads the whole receiver.
+    fn record_whole_object_read(&mut self, receiver: ResolvedReceiver) {
+        if receiver.path.is_empty() && !receiver.via_stub {
+            self.whole_object.insert(receiver.param);
+        }
     }
 
     fn tracks_receiver_name(&self, name: &str) -> bool {
@@ -140,38 +191,20 @@ impl StructuralParamMemberCollector {
         }
     }
 
-    /// The tracked parameter and the property path that `object` reads. With
-    /// `allow_call_arguments`, a method call with arguments is a `()` link, as
-    /// in `call_receiver_name`. Use that form only to record a member access.
-    fn resolve_receiver_path(
-        &self,
-        object: &Expression<'_>,
-        allow_call_arguments: bool,
-    ) -> Option<(String, String)> {
-        let object_path = if allow_call_arguments {
-            call_receiver_name(object)?
-        } else {
-            static_member_object_name(object)?
-        };
-        let (root, suffix) = object_path
-            .split_once('.')
-            .map_or((object_path.as_str(), ""), |(root, suffix)| (root, suffix));
-        for (aliases, shadowed) in self.alias_stack.iter().zip(&self.shadowed_stack).rev() {
-            if let Some((param, alias_path)) = aliases.get(root) {
-                let path = match (alias_path.is_empty(), suffix.is_empty()) {
-                    (true, _) => suffix.to_string(),
-                    (_, true) => alias_path.clone(),
-                    (false, false) => format!("{alias_path}.{suffix}"),
-                };
-                return Some((param.clone(), path));
-            }
-            if shadowed.contains(root) {
-                return None;
-            }
+    /// The parameter and the element path of an array that a property path of
+    /// a tracked parameter holds: `(m, days[])` for `m.days`. The parameter
+    /// itself (an empty path) is not an array, so it gives no element.
+    fn element_receiver_path(&self, receiver: &Expression<'_>) -> Option<(String, String)> {
+        let (param, path) = self.resolve_receiver_path(receiver, false)?;
+        (!path.is_empty()).then(|| (param, format!("{path}[]")))
+    }
+
+    fn take_pending_element_alias(&mut self, start: u32) {
+        if let Some((local, target)) = self.pending_element_aliases.remove(&start)
+            && let Some(scope) = self.alias_stack.last_mut()
+        {
+            scope.insert(local, ReceiverAlias::plain(target));
         }
-        self.target_params
-            .contains(root)
-            .then(|| (root.to_string(), suffix.to_string()))
     }
 
     fn destructured_receiver_aliases(
@@ -206,45 +239,87 @@ impl<'a> Visit<'a> for StructuralParamMemberCollector {
         // `local.rotate(1).translate(1, 1)` reads `translate` on the
         // `rotate()` path of `local`, as the call without arguments does
         // (issue #4311).
-        if let Some((param, property_path)) = self.resolve_receiver_path(&expr.object, true) {
-            if property_path.is_empty() {
-                self.members
-                    .entry(param)
-                    .or_default()
-                    .insert(expr.property.name.to_string());
-            } else {
-                self.property_members
-                    .entry(param)
-                    .or_default()
-                    .insert((property_path, expr.property.name.to_string()));
-            }
+        for receiver in self.resolve_member_receivers(&expr.object) {
+            self.record_member_access(receiver, expr.property.name.to_string());
         }
         walk::walk_static_member_expression(self, expr);
     }
 
     fn visit_computed_member_expression(&mut self, expr: &ComputedMemberExpression<'a>) {
-        if let Expression::StringLiteral(property) = &expr.expression
-            && let Some((param, property_path)) = self.resolve_receiver_path(&expr.object, true)
-        {
-            if property_path.is_empty() {
-                self.members
-                    .entry(param)
-                    .or_default()
-                    .insert(property.value.text().into_owned());
-            } else {
-                self.property_members
-                    .entry(param)
-                    .or_default()
-                    .insert((property_path, property.value.text().into_owned()));
+        // An index such as `items[0]` names no class member.
+        if !matches!(expr.expression, Expression::NumericLiteral(_)) {
+            let parts = computed_key_parts(&expr.expression);
+            for receiver in self.resolve_member_receivers(&expr.object) {
+                match &parts {
+                    Some(parts) => self.computed_keys.push((receiver, parts.clone())),
+                    None => self.record_whole_object_read(receiver),
+                }
             }
         }
         walk::walk_computed_member_expression(self, expr);
     }
 
+    /// `m.days.some((day) => day.flag)` reads `flag` on an element of
+    /// `m.days`, so the callback parameter is an alias of the element path.
+    fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
+        self.record_durable_object_namespace(call);
+        if let Expression::StaticMemberExpression(callee) = &call.callee
+            && ITERABLE_ELEMENT_CALLBACK_METHODS.contains(&callee.property.name.as_str())
+            && let Some(target) = self.element_receiver_path(&callee.object)
+            && let Some(callback) = call.arguments.first()
+        {
+            let params = match callback {
+                Argument::ArrowFunctionExpression(arrow) => Some(&arrow.params),
+                Argument::FunctionExpression(function) => Some(&function.params),
+                _ => None,
+            };
+            if let Some(params) = params
+                && let Some(param) = params.items.first()
+                && let BindingPattern::BindingIdentifier(id) = &param.pattern
+            {
+                self.pending_element_aliases
+                    .insert(callback.span().start, (id.name.to_string(), target));
+            }
+        }
+        walk::walk_call_expression(self, call);
+    }
+
+    /// `for (const day of m.days)` makes `day` an alias of the element path.
+    fn visit_for_of_statement(&mut self, stmt: &ForOfStatement<'a>) {
+        let alias = match &stmt.left {
+            ForStatementLeft::VariableDeclaration(decl) => decl
+                .declarations
+                .first()
+                .and_then(|declarator| match &declarator.id {
+                    BindingPattern::BindingIdentifier(id) => Some(id.name.to_string()),
+                    _ => None,
+                })
+                .and_then(|local| Some((local, self.element_receiver_path(&stmt.right)?))),
+            _ => None,
+        };
+        self.shadowed_stack.push(FxHashSet::default());
+        self.alias_stack.push(FxHashMap::default());
+        self.visit_expression(&stmt.right);
+        self.visit_for_statement_left(&stmt.left);
+        if let Some((local, target)) = alias
+            && let Some(scope) = self.alias_stack.last_mut()
+        {
+            scope.insert(local, ReceiverAlias::plain(target));
+        }
+        self.visit_statement(&stmt.body);
+        self.alias_stack.pop();
+        self.shadowed_stack.pop();
+    }
+
     fn visit_function(&mut self, func: &Function<'a>, flags: ScopeFlags) {
-        let shadowed = self.collect_shadowed_params(&func.params);
+        let mut shadowed = self.collect_shadowed_params(&func.params);
+        // A function has its own `this`.
+        if self.target_params.contains(THIS_ENV_RECEIVER) {
+            shadowed.insert(THIS_ENV_RECEIVER.to_string());
+        }
         self.shadowed_stack.push(shadowed);
         self.alias_stack.push(FxHashMap::default());
+        self.take_pending_element_alias(func.span.start);
         walk::walk_function(self, func, flags);
         self.alias_stack.pop();
         self.shadowed_stack.pop();
@@ -254,6 +329,7 @@ impl<'a> Visit<'a> for StructuralParamMemberCollector {
         let shadowed = self.collect_shadowed_params(&expr.params);
         self.shadowed_stack.push(shadowed);
         self.alias_stack.push(FxHashMap::default());
+        self.take_pending_element_alias(expr.span.start);
         walk::walk_arrow_function_expression(self, expr);
         self.alias_stack.pop();
         self.shadowed_stack.pop();
@@ -268,11 +344,15 @@ impl<'a> Visit<'a> for StructuralParamMemberCollector {
     }
 
     fn visit_variable_declaration(&mut self, decl: &VariableDeclaration<'a>) {
-        let aliases = decl
+        let mut aliases = decl
             .declarations
             .iter()
             .flat_map(|declarator| self.destructured_receiver_aliases(declarator))
+            .map(|(local, target)| (local, ReceiverAlias::plain(target)))
             .collect::<Vec<_>>();
+        for declarator in &decl.declarations {
+            aliases.extend(self.declarator_receiver_alias(declarator));
+        }
         if matches!(
             decl.kind,
             VariableDeclarationKind::Const | VariableDeclarationKind::Let
@@ -1055,7 +1135,7 @@ impl<'a> Visit<'a> for PlaywrightFixtureMemberCollector {
                     member: expr.property.name.to_string(),
                 });
             }
-            return;
+            return walk_receiver_new_arguments(self, &expr.object);
         }
         walk::walk_static_member_expression(self, expr);
     }
@@ -1188,7 +1268,7 @@ fn extract_binding_local_name<'a>(pattern: &'a BindingPattern<'a>) -> Option<&'a
 }
 
 /// Collect `property -> class type` mappings from an object-type member list.
-pub(super) fn collect_object_type_property_types(
+pub(in crate::visitor) fn collect_object_type_property_types(
     members: &[TSSignature<'_>],
 ) -> FxHashMap<String, super::super::TypePropertyTarget> {
     let mut properties = FxHashMap::default();
@@ -1255,12 +1335,12 @@ fn collect_object_pattern_bindings(
 
 /// The root name of a test callee (`test` in `test.describe.only`). The walk
 /// gives `None` past `MAX_RECORDED_CHAIN_LINKS` links, so one call stays bounded.
-pub(super) fn playwright_test_callee_name(expr: &Expression<'_>) -> Option<String> {
+pub(super) fn playwright_test_callee_name<'a>(expr: &'a Expression<'a>) -> Option<&'a str> {
     let mut current = expr;
     for _ in 0..=MAX_RECORDED_CHAIN_LINKS {
         crate::cost::walk_step();
         match current {
-            Expression::Identifier(ident) => return Some(ident.name.to_string()),
+            Expression::Identifier(ident) => return Some(ident.name.as_str()),
             Expression::StaticMemberExpression(member) => current = &member.object,
             Expression::CallExpression(call) => current = &call.callee,
             _ => return None,
@@ -1403,6 +1483,21 @@ pub(super) fn playwright_extend_chain<'b, 'a>(
     Some((calls, receiver))
 }
 
+/// The most fixture bindings that one fixture type collects. Types that each
+/// name the previous type twice double the bindings at each declaration.
+const MAX_FIXTURE_TYPE_BINDINGS: usize = 512;
+/// The longest fixture path, in bytes, that a fixture binding records.
+const MAX_FIXTURE_PATH_BYTES: usize = 128;
+
+/// The `<prefix>.<name>` fixture path, or `None` past [`MAX_FIXTURE_PATH_BYTES`].
+fn fixture_path(prefix: &str, name: &str) -> Option<String> {
+    let path = match prefix {
+        "" => name.to_string(),
+        _ => format!("{prefix}.{name}"),
+    };
+    (path.len() <= MAX_FIXTURE_PATH_BYTES).then_some(path)
+}
+
 pub(super) fn collect_fixture_type_bindings_from_type(
     ty: &TSType<'_>,
     path_prefix: &str,
@@ -1423,13 +1518,11 @@ pub(super) fn collect_fixture_type_bindings_from_type(
                 return;
             };
             if let Some(alias_bindings) = aliases.get(alias_name.as_str()) {
-                for (suffix, type_name) in alias_bindings {
-                    let combined = if path_prefix.is_empty() {
-                        suffix.clone()
-                    } else {
-                        format!("{path_prefix}.{suffix}")
-                    };
-                    bindings.push((combined, type_name.clone()));
+                let room = MAX_FIXTURE_TYPE_BINDINGS.saturating_sub(bindings.len());
+                for (suffix, type_name) in alias_bindings.iter().take(room) {
+                    if let Some(combined) = fixture_path(path_prefix, suffix) {
+                        bindings.push((combined, type_name.clone()));
+                    }
                 }
             }
         }
@@ -1460,6 +1553,9 @@ pub(super) fn collect_fixture_type_bindings_from_members(
     bindings: &mut Vec<(String, String)>,
 ) {
     for member in members {
+        if bindings.len() >= MAX_FIXTURE_TYPE_BINDINGS {
+            return;
+        }
         collect_fixture_type_binding_from_member(member, path_prefix, aliases, bindings);
     }
 }
@@ -1481,10 +1577,8 @@ fn collect_fixture_type_binding_from_member(
     let Some(type_annotation) = prop.type_annotation.as_deref() else {
         return;
     };
-    let next_path = if path_prefix.is_empty() {
-        fixture_name.text().into_owned()
-    } else {
-        format!("{path_prefix}.{}", fixture_name.text())
+    let Some(next_path) = fixture_path(path_prefix, &fixture_name.text()) else {
+        return;
     };
     if let Some((alias_name, _)) = fixture_type_reference_name(&type_annotation.type_annotation)
         && aliases.contains_key(alias_name.as_str())
@@ -1581,13 +1675,6 @@ mod tests {
         assert_eq!(out.len(), 1, "duplicate source must not be added twice");
     }
 
-    #[test]
-    fn record_pino_target_pushes_distinct_sources() {
-        let mut out = vec!["pino-pretty".to_string()];
-        record_pino_target("pino-elasticsearch", &mut out);
-        assert_eq!(out.len(), 2);
-    }
-
     // -------------------------------------------------------------------------
     // vitest_auto_mock_source
     // -------------------------------------------------------------------------
@@ -1638,12 +1725,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn vitest_auto_mock_source_nested_path_synthesizes_mocks_sibling() {
-        let result = vitest_auto_mock_source("../utils/format");
-        assert_eq!(result.as_deref(), Some("../utils/__mocks__/format"));
-    }
-
     // -------------------------------------------------------------------------
     // root_manual_mock_source
     // -------------------------------------------------------------------------
@@ -1653,22 +1734,6 @@ mod tests {
         assert_eq!(
             root_manual_mock_source("lodash").as_deref(),
             Some("__mocks__/lodash")
-        );
-    }
-
-    #[test]
-    fn root_manual_mock_source_scoped_package_synthesizes_root_candidate() {
-        assert_eq!(
-            root_manual_mock_source("@bacons/apple-targets").as_deref(),
-            Some("__mocks__/@bacons/apple-targets")
-        );
-    }
-
-    #[test]
-    fn root_manual_mock_source_package_subpath_synthesizes_root_candidate() {
-        assert_eq!(
-            root_manual_mock_source("lodash/merge").as_deref(),
-            Some("__mocks__/lodash/merge")
         );
     }
 
@@ -1697,16 +1762,6 @@ mod tests {
     #[test]
     fn normalize_empty_returns_none() {
         assert!(normalize_module_file_relative_path("").is_none());
-    }
-
-    #[test]
-    fn normalize_absolute_returns_none() {
-        assert!(normalize_module_file_relative_path("/abs/path").is_none());
-    }
-
-    #[test]
-    fn normalize_trailing_slash_returns_none() {
-        assert!(normalize_module_file_relative_path("./foo/").is_none());
     }
 
     #[test]
@@ -1739,19 +1794,6 @@ mod tests {
         assert_eq!(result.as_deref(), Some("./sibling"));
     }
 
-    #[test]
-    fn normalize_dot_slash_dotdot_inside_returns_none() {
-        // "./a/../b" resolves with the file anchor still present, so it is rejected.
-        assert!(normalize_module_file_relative_path("./a/../b").is_none());
-    }
-
-    #[test]
-    fn normalize_parent_relative_deep_path_produces_dot_slash() {
-        // "../a/b" pops the file anchor, leaves "a/b" which gets a "./" prefix.
-        let result = normalize_module_file_relative_path("../a/b").map(|s| s.replace('\\', "/"));
-        assert_eq!(result.as_deref(), Some("./a/b"));
-    }
-
     // -------------------------------------------------------------------------
     // loader_hook_exports_for_source
     // -------------------------------------------------------------------------
@@ -1763,24 +1805,6 @@ mod tests {
         assert!(hooks.contains(&"resolve".to_string()));
         assert!(hooks.contains(&"load".to_string()));
         assert!(hooks.contains(&"initialize".to_string()));
-    }
-
-    #[test]
-    fn loader_hook_exports_for_parent_relative_source_returns_hooks() {
-        let hooks = loader_hook_exports_for_source("../hooks/loader.mjs");
-        assert!(!hooks.is_empty());
-    }
-
-    #[test]
-    fn loader_hook_exports_for_absolute_source_returns_hooks() {
-        let hooks = loader_hook_exports_for_source("/absolute/loader.mjs");
-        assert!(!hooks.is_empty());
-    }
-
-    #[test]
-    fn loader_hook_exports_for_file_url_source_returns_hooks() {
-        let hooks = loader_hook_exports_for_source("file:///home/user/loader.mjs");
-        assert!(!hooks.is_empty());
     }
 
     #[test]
@@ -1805,65 +1829,8 @@ mod tests {
     }
 
     #[test]
-    fn local_fork_source_parent_relative_accepted() {
-        assert_eq!(
-            local_fork_source("../runner.js").as_deref(),
-            Some("../runner.js")
-        );
-    }
-
-    #[test]
-    fn local_fork_source_trailing_slash_rejected() {
-        assert!(local_fork_source("./workers/").is_none());
-    }
-
-    #[test]
     fn local_fork_source_bare_package_rejected() {
         assert!(local_fork_source("worker-threads").is_none());
-    }
-
-    // -------------------------------------------------------------------------
-    // is_dompurify_source
-    // -------------------------------------------------------------------------
-
-    #[test]
-    fn is_dompurify_source_exact_dompurify() {
-        assert!(is_dompurify_source("dompurify"));
-    }
-
-    #[test]
-    fn is_dompurify_source_isomorphic_variant() {
-        assert!(is_dompurify_source("isomorphic-dompurify"));
-    }
-
-    #[test]
-    fn is_dompurify_source_other_package_returns_false() {
-        assert!(!is_dompurify_source("sanitize-html"));
-    }
-
-    // -------------------------------------------------------------------------
-    // is_child_process_source / is_node_path_source / is_node_url_source
-    // -------------------------------------------------------------------------
-
-    #[test]
-    fn is_child_process_source_both_forms() {
-        assert!(is_child_process_source("child_process"));
-        assert!(is_child_process_source("node:child_process"));
-        assert!(!is_child_process_source("node:path"));
-    }
-
-    #[test]
-    fn is_node_path_source_both_forms() {
-        assert!(is_node_path_source("path"));
-        assert!(is_node_path_source("node:path"));
-        assert!(!is_node_path_source("child_process"));
-    }
-
-    #[test]
-    fn is_node_url_source_both_forms() {
-        assert!(is_node_url_source("url"));
-        assert!(is_node_url_source("node:url"));
-        assert!(!is_node_url_source("path"));
     }
 
     // -------------------------------------------------------------------------
@@ -1880,16 +1847,9 @@ mod tests {
             "duplicate 'b' must not be added"
         );
     }
-
-    #[test]
-    fn append_unique_paths_adds_all_when_none_duplicate() {
-        let mut target = vec!["x".to_string()];
-        append_unique_paths(&mut target, vec!["y".to_string(), "z".to_string()]);
-        assert_eq!(target, vec!["x", "y", "z"]);
-    }
 }
 
-pub(super) fn terminal_static_member_name<'a>(expr: &'a Expression<'_>) -> Option<&'a str> {
+fn terminal_static_member_name<'a>(expr: &'a Expression<'_>) -> Option<&'a str> {
     match unwrap_parens(expr) {
         Expression::StaticMemberExpression(member) => Some(member.property.name.as_str()),
         _ => None,

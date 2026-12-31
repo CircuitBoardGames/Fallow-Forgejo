@@ -16,10 +16,10 @@ const findCategory = (categories: ReadonlyArray<TestTreeItem>, label: string): T
   return category as TestTreeItem;
 };
 
-const firstIssue = (provider: DeadCodeTreeProvider, category: TestTreeItem): TestTreeItem => {
-  const issues = provider.getChildren(category as never) as TestTreeItem[];
-  expect(issues).toHaveLength(1);
-  return issues[0] as TestTreeItem;
+const firstFinding = (provider: DeadCodeTreeProvider, category: TestTreeItem): TestTreeItem => {
+  const findings = provider.getChildren(category as never) as TestTreeItem[];
+  expect(findings).toHaveLength(1);
+  return findings[0] as TestTreeItem;
 };
 
 const commandArgsOf = (item: TestTreeItem): OpenFileCommandArgs => {
@@ -47,11 +47,12 @@ describe("DeadCodeTreeProvider", () => {
 
     provider.update({
       ...emptyCheck(),
-      unused_files: [{ path: "unused.ts", actions: [] }],
+      unused_files: [{ path: "unused.ts", finding_id: "fixture-1", actions: [] }],
       unlisted_dependencies: [
         {
           package_name: "left-pad",
           imported_from: [{ path: "src/app.ts", line: 1, col: 0 }],
+          finding_id: "fixture-2",
           actions: [],
         },
       ],
@@ -62,6 +63,7 @@ describe("DeadCodeTreeProvider", () => {
           framework: "vue",
           line: 2,
           col: 1,
+          finding_id: "fixture-3",
           actions: [],
         },
       ],
@@ -72,6 +74,7 @@ describe("DeadCodeTreeProvider", () => {
           directive: "use client",
           line: 3,
           col: 0,
+          finding_id: "fixture-4",
           actions: [],
         },
       ],
@@ -82,6 +85,7 @@ describe("DeadCodeTreeProvider", () => {
           col: 0,
           client_origin: "src/components/button.tsx",
           server_origin: "src/components/data.ts",
+          finding_id: "fixture-5",
           actions: [],
         },
       ],
@@ -91,6 +95,7 @@ describe("DeadCodeTreeProvider", () => {
           path: "src/components/button.tsx",
           line: 5,
           col: 0,
+          finding_id: "fixture-6",
           actions: [],
         },
       ],
@@ -101,6 +106,7 @@ describe("DeadCodeTreeProvider", () => {
           line: 1,
           col: 0,
           specifier_col: 15,
+          finding_id: "fixture-7",
           actions: [],
         },
       ],
@@ -111,6 +117,7 @@ describe("DeadCodeTreeProvider", () => {
           conflicting_paths: ["src/app/about/page.tsx"],
           line: 1,
           col: 0,
+          finding_id: "fixture-8",
           actions: [],
         },
       ],
@@ -122,6 +129,7 @@ describe("DeadCodeTreeProvider", () => {
           conflicting_paths: ["src/app/shop/[slug]/page.tsx"],
           line: 1,
           col: 0,
+          finding_id: "fixture-9",
           actions: [],
         },
       ],
@@ -135,6 +143,7 @@ describe("DeadCodeTreeProvider", () => {
           kind: "banned-call",
           matched: "child_process.exec",
           severity: "error",
+          finding_id: "fixture-10",
           actions: [],
         },
         {
@@ -146,6 +155,7 @@ describe("DeadCodeTreeProvider", () => {
           kind: "banned-import",
           matched: "legacy",
           severity: "warn",
+          finding_id: "fixture-11",
           actions: [],
         },
       ],
@@ -156,6 +166,7 @@ describe("DeadCodeTreeProvider", () => {
           path: "package.json",
           line: 8,
           available_in_catalogs: [],
+          finding_id: "fixture-12",
           actions: [],
         },
       ],
@@ -167,6 +178,7 @@ describe("DeadCodeTreeProvider", () => {
           source: "pnpm-workspace.yaml",
           path: "package.json",
           line: 12,
+          finding_id: "fixture-13",
           actions: [],
         },
       ],
@@ -183,7 +195,7 @@ describe("DeadCodeTreeProvider", () => {
 
     provider.update({
       ...emptyCheck(),
-      unused_files: [{ path: "unused.ts", actions: [] }],
+      unused_files: [{ path: "unused.ts", finding_id: "fixture-14", actions: [] }],
       policy_violations: [
         {
           path: "src/legacy.ts",
@@ -194,6 +206,7 @@ describe("DeadCodeTreeProvider", () => {
           kind: "banned-import",
           matched: "legacy",
           severity: "warn",
+          finding_id: "fixture-15",
           actions: [],
         },
       ],
@@ -214,6 +227,7 @@ describe("DeadCodeTreeProvider", () => {
           line: 2,
           col: 9,
           span_start: 12,
+          finding_id: "fixture-16",
           actions: [],
         },
       ],
@@ -222,6 +236,7 @@ describe("DeadCodeTreeProvider", () => {
           package_name: "vitest",
           path: "package.json",
           line: 7,
+          finding_id: "fixture-17",
           actions: [],
         },
       ],
@@ -234,6 +249,7 @@ describe("DeadCodeTreeProvider", () => {
           import_specifier: "../db/client",
           line: 3,
           col: 4,
+          finding_id: "fixture-18",
           actions: [],
         },
       ],
@@ -244,25 +260,26 @@ describe("DeadCodeTreeProvider", () => {
           col: 2,
           origin: {
             type: "comment",
-            issue_kind: "unused-export",
+            finding_kind: "unused-export",
             is_file_level: false,
           },
+          finding_id: "fixture-19",
           actions: [],
         },
       ],
     });
 
     const categories = provider.getChildren() as TestTreeItem[];
-    const privateLeak = firstIssue(provider, findCategory(categories, "Private Type Leaks (1)"));
-    const testOnlyDep = firstIssue(
+    const privateLeak = firstFinding(provider, findCategory(categories, "Private Type Leaks (1)"));
+    const testOnlyDep = firstFinding(
       provider,
       findCategory(categories, "Test-Only Dependencies (1)"),
     );
-    const boundaryViolation = firstIssue(
+    const boundaryViolation = firstFinding(
       provider,
       findCategory(categories, "Boundary Violations (1)"),
     );
-    const staleSuppression = firstIssue(
+    const staleSuppression = firstFinding(
       provider,
       findCategory(categories, "Stale Suppressions (1)"),
     );
@@ -303,13 +320,14 @@ describe("DeadCodeTreeProvider", () => {
       unused_files: [
         {
           path: "src/app/[productId]/page.tsx",
+          finding_id: "fixture-20",
           actions: [],
         },
       ],
     });
 
     const categories = provider.getChildren() as TestTreeItem[];
-    const dynamicRoute = firstIssue(provider, findCategory(categories, "Unused Files (1)"));
+    const dynamicRoute = firstFinding(provider, findCategory(categories, "Unused Files (1)"));
     const args = commandArgsOf(dynamicRoute);
 
     expect(dynamicRoute.description).toBe("src/app/[productId]/page.tsx:1");
@@ -325,13 +343,14 @@ describe("DeadCodeTreeProvider", () => {
       unused_files: [
         {
           path: "src/app/%5BproductId%5D/page.tsx",
+          finding_id: "fixture-21",
           actions: [],
         },
       ],
     });
 
     const categories = provider.getChildren() as TestTreeItem[];
-    const dynamicRoute = firstIssue(provider, findCategory(categories, "Unused Files (1)"));
+    const dynamicRoute = firstFinding(provider, findCategory(categories, "Unused Files (1)"));
     const args = commandArgsOf(dynamicRoute);
 
     expect(dynamicRoute.description).toBe("src/app/[productId]/page.tsx:1");
@@ -350,6 +369,7 @@ describe("DeadCodeTreeProvider", () => {
           line: 1,
           col: 0,
           origin: { type: "jsdoc_tag", export_name: "Widget" },
+          finding_id: "fixture-22",
           actions: [],
         },
         {
@@ -358,9 +378,10 @@ describe("DeadCodeTreeProvider", () => {
           col: 0,
           origin: {
             type: "comment",
-            issue_kind: "unused-export",
+            finding_kind: "unused-export",
             is_file_level: true,
           },
+          finding_id: "fixture-23",
           actions: [],
         },
         {
@@ -368,6 +389,7 @@ describe("DeadCodeTreeProvider", () => {
           line: 3,
           col: 0,
           origin: { type: "comment", is_file_level: false },
+          finding_id: "fixture-24",
           actions: [],
         },
         {
@@ -375,19 +397,34 @@ describe("DeadCodeTreeProvider", () => {
           line: 4,
           col: 0,
           origin: { type: "comment", is_file_level: true },
+          finding_id: "fixture-25",
+          actions: [],
+        },
+        {
+          path: "e.ts",
+          line: 5,
+          col: 0,
+          origin: {
+            type: "comment",
+            finding_kind: "code-duplication",
+            is_file_level: false,
+            is_range: true,
+          },
+          finding_id: "fixture-26",
           actions: [],
         },
       ],
     });
 
     const categories = provider.getChildren() as TestTreeItem[];
-    const category = findCategory(categories, "Stale Suppressions (4)");
-    const issues = provider.getChildren(category as never) as TestTreeItem[];
-    expect(issues.map((i) => i.label)).toEqual([
+    const category = findCategory(categories, "Stale Suppressions (5)");
+    const findings = provider.getChildren(category as never) as TestTreeItem[];
+    expect(findings.map((i) => i.label)).toEqual([
       "@expected-unused Widget",
       "file unused-export",
       "line suppression",
       "file suppression",
+      "range code-duplication",
     ]);
   });
 
@@ -408,29 +445,105 @@ describe("DeadCodeTreeProvider", () => {
       length: 2,
       edges: [hop("a", "b", "packages/a/x.ts"), hop("b", "a", "packages/b/y.ts")],
       group_truncated,
+      finding_id: group_truncated ? "partial-cycle" : "full-cycle",
       actions: [],
     });
     provider.update({ ...emptyCheck(), package_cycles: [cycle(true), cycle(false)] });
 
     const categories = provider.getChildren() as TestTreeItem[];
     const category = findCategory(categories, "Package Cycles (2)");
-    const issues = provider.getChildren(category as never) as TestTreeItem[];
-    expect(issues.map((i) => i.label)).toEqual([
+    const findings = provider.getChildren(category as never) as TestTreeItem[];
+    expect(findings.map((i) => i.label)).toEqual([
       "a -> b -> a (this package group has more cycles than listed)",
       "a -> b -> a",
     ]);
   });
 
-  it("keeps a stable category id when the issue count changes", () => {
+  it("counts findings, not import sites, in a category label", () => {
+    // The label counted one per site, so the labels summed to more than the
+    // "found N findings" count and the status bar.
     const provider = new DeadCodeTreeProvider();
-    provider.update({ ...emptyCheck(), unused_files: [{ path: "a.ts", actions: [] }] });
+    const site = (path: string): { path: string; line: number; col: number } => ({
+      path,
+      line: 1,
+      col: 0,
+    });
+    provider.update({
+      ...emptyCheck(),
+      unlisted_dependencies: [
+        {
+          package_name: "left-pad",
+          imported_from: [site("src/a.ts"), site("src/b.ts"), site("src/c.ts")],
+          finding_id: "fixture-28",
+          actions: [],
+        },
+      ],
+      duplicate_exports: [
+        {
+          export_name: "Button",
+          locations: [site("src/a.ts"), site("src/b.ts")],
+          finding_id: "fixture-29",
+          actions: [],
+        },
+      ] as never,
+    });
+
+    const categories = provider.getChildren() as TestTreeItem[];
+    const unlisted = findCategory(categories, "Unlisted Dependencies (1)");
+    expect(provider.getChildren(unlisted as never)).toHaveLength(3);
+    findCategory(categories, "Duplicate Exports (1)");
+  });
+
+  it("marks the advisory categories that the total does not count", () => {
+    const provider = new DeadCodeTreeProvider();
+    provider.update({
+      ...emptyCheck(),
+      unused_files: [{ path: "a.ts", finding_id: "fixture-30", actions: [] }],
+      thin_wrappers: [
+        { component: "Wrapper", child_component: "Button", file: "src/w.tsx", line: 1 },
+      ],
+    } as never);
+    const categories = provider.getChildren() as TestTreeItem[];
+    expect(findCategory(categories, "Unused Files (1)").description).toBeUndefined();
+    const advisory = categories.find((item) => String(item.label).startsWith("Thin"));
+    expect(advisory?.description).toBe("advisory");
+  });
+
+  it("does not call a category advisory when its findings are at error severity", () => {
+    // `thin-wrapper: "error"` gates the CLI run and counts in the total.
+    const wrapper = (severity: string): Record<string, unknown> => ({
+      component: "Wrapper",
+      child_component: "Button",
+      file: "src/w.tsx",
+      line: 1,
+      effective_severity: severity,
+    });
+    const provider = new DeadCodeTreeProvider();
+    const thin = (): TestTreeItem | undefined =>
+      (provider.getChildren() as TestTreeItem[]).find((item) =>
+        String(item.label).startsWith("Thin"),
+      );
+
+    provider.update({ ...emptyCheck(), thin_wrappers: [wrapper("error")] } as never);
+    expect(thin()?.description).toBeUndefined();
+
+    provider.update({
+      ...emptyCheck(),
+      thin_wrappers: [wrapper("error"), wrapper("warn")],
+    } as never);
+    expect(thin()?.description).toBe("1 counted");
+  });
+
+  it("keeps a stable category id when the finding count changes", () => {
+    const provider = new DeadCodeTreeProvider();
+    provider.update({ ...emptyCheck(), unused_files: [{ path: "a.ts", finding_id: "fixture-31", actions: [] }] });
     const before = findCategory(provider.getChildren() as TestTreeItem[], "Unused Files (1)");
 
     provider.update({
       ...emptyCheck(),
       unused_files: [
-        { path: "a.ts", actions: [] },
-        { path: "b.ts", actions: [] },
+        { path: "a.ts", finding_id: "fixture-32", actions: [] },
+        { path: "b.ts", finding_id: "fixture-33", actions: [] },
       ],
     });
     const after = findCategory(provider.getChildren() as TestTreeItem[], "Unused Files (2)");

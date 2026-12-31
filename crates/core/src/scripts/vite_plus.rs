@@ -12,6 +12,7 @@ use fallow_extract::JsText;
 use oxc_ast::ast::{Expression, ObjectExpression};
 
 use super::{PackageSelector, RunLocation};
+use crate::discover::project_read::ProjectReader;
 use crate::plugins::config_parser;
 use crate::plugins::vite_plus::VITE_CONFIG_FILES;
 
@@ -42,16 +43,21 @@ const SUBCOMMAND_TOOLS: &[(&str, &str)] = &[
 const RUN_BOOLEAN_FLAGS: &[&str] = &[
     "-t",
     "--transitive",
+    "--fail-if-no-match",
+    "--ignore-depends-on",
     "--parallel",
     "--cache",
     "--no-cache",
+    "--dry-run",
+    "--json",
     "-v",
+    "-vv",
     "--verbose",
     "--last-details",
 ];
 
 /// Flags of `vp run` that take a value and select no package.
-const RUN_VALUE_FLAGS: &[&str] = &["--concurrency-limit"];
+const RUN_VALUE_FLAGS: &[&str] = &["--concurrency-limit", "--remote-cache", "--log"];
 
 /// Flags of `vp exec` and `vpx` that take a value and select no package.
 const EXEC_VALUE_FLAGS: &[&str] = &["-p", "--package"];
@@ -111,9 +117,12 @@ pub(super) fn skip_run_flags(tokens: &[&str], mut idx: usize, location: &mut Run
             _ if RUN_VALUE_FLAGS.contains(&token) => idx += 1,
             _ if RUN_BOOLEAN_FLAGS.contains(&token) => {}
             _ => {
-                if let Some(("--filter", value)) = token.split_once('=') {
+                if let Some(("-F" | "--filter", value)) = token.split_once('=') {
                     select_filter(location, Some(value));
-                } else if !token.starts_with("--concurrency-limit=") {
+                } else if !token
+                    .split_once('=')
+                    .is_some_and(|(flag, _)| RUN_VALUE_FLAGS.contains(&flag))
+                {
                     break;
                 }
             }
@@ -157,23 +166,32 @@ pub(super) fn exec_child_index(tokens: &[&str], idx: usize) -> Option<usize> {
     (next < tokens.len()).then_some(next)
 }
 
+/// Whether `source` can hold an object key `key`. A key matches as an
+/// identifier or a string literal, and its text holds `key` unless an escape
+/// spells it. Most Vite configs have no such key, so the parse is skipped.
+fn may_name_key(source: &str, key: &str) -> bool {
+    source.contains(key) || source.contains('\\')
+}
+
 /// The root `vite.config.*` of `dir` that Vite+ loads, with its source.
-fn read_vite_config(dir: &Path) -> Option<(std::path::PathBuf, String)> {
+fn read_vite_config(reader: &ProjectReader, dir: &Path) -> Option<(std::path::PathBuf, String)> {
     VITE_CONFIG_FILES.iter().find_map(|name| {
         let path = dir.join(name);
-        let source = std::fs::read_to_string(&path).ok()?;
+        let source = reader.read_file(&path)?;
         Some((path, source))
     })
 }
 
-/// The commands of the `staged` block of the Vite+ config in `dir`. A value
-/// is a command or an array of commands. A function value is skipped.
+/// The file name of the Vite+ config in `dir` and the commands of its `staged`
+/// block, read through `reader`, the reader of a scan of `dir`. A value is a
+/// command or an array of commands. A function value is skipped.
 #[must_use]
-pub fn staged_commands(dir: &Path) -> Vec<String> {
-    let Some((path, source)) = read_vite_config(dir) else {
-        return Vec::new();
-    };
-    config_parser::extract_from_source(&source, &path, |program| {
+pub(super) fn staged_commands(reader: &ProjectReader, dir: &Path) -> Option<(String, Vec<String>)> {
+    let (path, source) = read_vite_config(reader, dir)?;
+    if !may_name_key(&source, "staged") {
+        return None;
+    }
+    let commands = config_parser::extract_from_source(&source, &path, |program| {
         let config = config_parser::find_config_object(program)?;
         let staged = config_parser::property_object(config, "staged")?;
         Some(
@@ -184,8 +202,9 @@ pub fn staged_commands(dir: &Path) -> Vec<String> {
                 .flat_map(|property| command_values(&property.value))
                 .collect(),
         )
-    })
-    .unwrap_or_default()
+    })?;
+    let name = path.file_name()?.to_string_lossy().into_owned();
+    Some((name, commands))
 }
 
 /// The commands of the `run.tasks` block of the Vite+ config in `dir`, keyed
@@ -195,9 +214,12 @@ pub fn staged_commands(dir: &Path) -> Vec<String> {
 /// against the wrong directory. Such a task gives no command.
 #[must_use]
 pub fn task_commands(dir: &Path) -> Vec<(String, String)> {
-    let Some((path, source)) = read_vite_config(dir) else {
+    let Some((path, source)) = read_vite_config(&ProjectReader::new(dir), dir) else {
         return Vec::new();
     };
+    if !may_name_key(&source, "tasks") {
+        return Vec::new();
+    }
     config_parser::extract_from_source(&source, &path, |program| {
         let config = config_parser::find_config_object(program)?;
         let tasks = config_parser::property_object(config, "run")

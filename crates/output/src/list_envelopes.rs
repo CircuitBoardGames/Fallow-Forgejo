@@ -3,49 +3,68 @@
 use crate::root_envelopes::serialize_named_json_output;
 use serde::Serialize;
 
-/// Plain body emitted by `fallow list --format json` before an optional
-/// command-specific root envelope is attached.
+/// Sections selected by `fallow project info --format json`.
 #[derive(Debug, Clone, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "schema", schemars(rename = "ProjectInfoOutput"))]
 pub struct ListOutput<Boundaries, Diagnostic> {
     /// Active plugins; present for `--plugins`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(with = "Vec<ListPluginOutput>"))]
     pub plugins: Option<Vec<ListPluginOutput>>,
     /// Number of analyzable files; present for `--files`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(with = "usize"))]
     pub file_count: Option<usize>,
     /// Analyzable file paths relative to the root; present for `--files`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(with = "Vec<String>"))]
     pub files: Option<Vec<String>>,
     /// Number of entry points; present for `--entry-points`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(with = "usize"))]
     pub entry_point_count: Option<usize>,
     /// Detected entry points; present for `--entry-points`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(with = "Vec<ListEntryPointOutput>"))]
     pub entry_points: Option<Vec<ListEntryPointOutput>>,
-    /// Boundary listing; present for `--boundaries`.
+    /// Boundary listing when the selection includes boundaries.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(with = "Boundaries"))]
     pub boundaries: Option<Boundaries>,
     /// Startup import weight per runtime entry point; present for
     /// `--entry-weight`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(with = "crate::EntryWeightListing"))]
     pub entry_weight: Option<crate::EntryWeightListing>,
-    /// Number of workspace packages; present for `--workspaces`.
+    /// Advisory test selection for a diff; present for `--affected-tests`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(with = "crate::AffectedTestsListing"))]
+    pub affected_tests: Option<crate::AffectedTestsListing>,
+    /// The runtime imports that a GitHub Actions path filter misses; present
+    /// for `--workflow-paths`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(with = "crate::WorkflowPathsListing"))]
+    pub workflow_paths: Option<crate::WorkflowPathsListing>,
+    /// Number of workspace packages in the default report.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(with = "usize"))]
     pub workspace_count: Option<usize>,
-    /// Workspace packages; present for `--workspaces`.
+    /// Workspace packages in the default report.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(with = "Vec<WorkspaceInfo>"))]
     pub workspaces: Option<Vec<WorkspaceInfo>>,
-    /// Workspace-discovery diagnostics; present for `--workspaces`. Also
+    /// Workspace discovery diagnostics in the default report. Also
     /// carries the plugin stage's `plugin-config-unreadable` and
     /// `plugin-effect-not-modeled` entries when that stage ran (for
     /// `--plugins` or `--entry-points`) and recorded one, so it is present on
-    /// such a listing even without `--workspaces`.
+    /// such a listing even without the workspace section.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(with = "Vec<Diagnostic>"))]
     pub workspace_diagnostics: Option<Vec<Diagnostic>>,
 }
 
-/// One active plugin in `fallow list --plugins --format json`.
+/// One active plugin in `fallow project info --plugins --format json`.
 #[derive(Debug, Clone, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ListPluginOutput {
@@ -53,7 +72,7 @@ pub struct ListPluginOutput {
     pub name: String,
 }
 
-/// One entry point in `fallow list --entry-points --format json`.
+/// One entry point in `fallow project info --entry-points --format json`.
 #[derive(Debug, Clone, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ListEntryPointOutput {
@@ -64,10 +83,11 @@ pub struct ListEntryPointOutput {
     /// The package.json script key that runs the file, e.g. `build`, when
     /// `source` is `package.json script`. Absent for every other source.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(with = "String"))]
     pub script: Option<String>,
 }
 
-/// Envelope emitted by `fallow list --boundaries --format json`. Surfaces
+/// Envelope emitted by `fallow project boundaries --format json`. Surfaces
 /// the architecture boundary zones, rules, and the user's pre-expansion
 /// `autoDiscover` logical groups so consumers can render grouping intent that
 /// expansion would otherwise flatten out of `zones[]`.
@@ -75,19 +95,19 @@ pub struct ListEntryPointOutput {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[cfg_attr(
     feature = "schema",
-    schemars(title = "fallow list --boundaries --format json")
+    schemars(title = "fallow project boundaries --format json")
 )]
 pub struct ListBoundariesOutput<Status, Rule> {
     /// Boundary zones, rules, and pre-expansion logical groups.
     pub boundaries: BoundariesListing<Status, Rule>,
 }
 
-/// `fallow workspaces --format json` envelope.
+/// `fallow project workspaces --format json` envelope.
 #[derive(Debug, Clone, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[cfg_attr(
     feature = "schema",
-    schemars(title = "fallow workspaces --format json")
+    schemars(title = "fallow project workspaces --format json")
 )]
 pub struct WorkspacesOutput<Diagnostic> {
     /// Number of workspace package entries in `workspaces`.
@@ -103,7 +123,7 @@ pub struct WorkspacesOutput<Diagnostic> {
     pub workspace_diagnostics: Vec<Diagnostic>,
 }
 
-/// One workspace package emitted by `fallow workspaces --format json`.
+/// One workspace package emitted by `fallow project workspaces --format json`.
 #[derive(Debug, Clone, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct WorkspaceInfo {
@@ -147,8 +167,18 @@ pub struct BoundariesListZone {
     pub name: String,
     /// Glob patterns that classify files into the zone.
     pub patterns: Vec<String>,
+    /// Project-relative folder that `patterns` are relative to (`root` in the
+    /// boundary config), without a trailing slash. Omitted when the zone has
+    /// no root and the patterns are relative to the project root.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root: Option<String>,
     /// Number of analyzable files the zone matched.
     pub file_count: usize,
+    /// Globs of the public entry files of the zone (`publicFiles` in the
+    /// boundary config), after the `autoDiscover` expansion. Omitted when
+    /// empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub public_files: Vec<String>,
 }
 
 /// A boundary import rule, expanded to operate on concrete child zone
@@ -200,7 +230,7 @@ pub struct BoundariesListLogicalGroup<Status, Rule> {
     pub child_source_indices: Vec<usize>,
 }
 
-/// Serialize `fallow list --boundaries --format json`.
+/// Serialize `fallow project boundaries --format json`.
 ///
 /// # Errors
 ///
@@ -211,7 +241,7 @@ pub fn serialize_list_boundaries_json_output<T: Serialize>(
     serialize_named_json_output(output, "list-boundaries")
 }
 
-/// Serialize `fallow list --workspaces --format json`.
+/// Serialize `fallow project workspaces --format json`.
 ///
 /// # Errors
 ///

@@ -1,16 +1,16 @@
 //! Jest test runner plugin.
 //!
 //! Detects Jest projects and marks test files as entry points.
-//! Parses jest.config to extract setupFiles, testMatch, transform,
-//! reporters, testEnvironment, preset, globalSetup/Teardown, watchPlugins,
-//! resolver, snapshotSerializers, testRunner, and runner as referenced dependencies.
+//! Parses jest.config to extract setupFiles, testMatch, preset and
+//! globalSetup/Teardown. `jest_modules.rs` reads the options that name a
+//! module, such as transform, reporters and testEnvironment.
 //!
 //! Monorepo Jest configs that delegate test discovery to per-project
 //! configs via the `projects` field are followed in two shapes:
 //!
 //! 1. String paths / globs (`<rootDir>/packages/*` or
 //!    `<rootDir>/packages/*/jest.config.js`). Each match is resolved to a
-//!    concrete config file (`jest.config.{ts,js,mjs,cjs,json}` inside a
+//!    concrete config file (`jest.config.{ts,js,mjs,mts,cjs,cts,json}` inside a
 //!    matched directory, or the matched file itself) or a per-package
 //!    `package.json` carrying a top-level `"jest"` key. The resolved
 //!    config is parsed recursively.
@@ -26,11 +26,14 @@ use rustc_hash::FxHashSet;
 use super::config_parser;
 use super::{Plugin, PluginResult};
 
+#[path = "jest_module_name_mapper.rs"]
+mod module_name_mapper;
+#[path = "jest_modules.rs"]
+mod modules;
 #[path = "jest_preset.rs"]
 mod preset;
-
-/// Built-in Jest reporter names that should not be treated as dependencies.
-const BUILTIN_REPORTERS: &[&str] = &["default", "verbose", "summary"];
+#[path = "jest_test_match.rs"]
+mod test_match;
 
 /// The package Jest uses to load a TypeScript config file when the file names
 /// no other loader.
@@ -68,7 +71,9 @@ const JEST_CONFIG_FILENAMES: &[&str] = &[
     "jest.config.ts",
     "jest.config.js",
     "jest.config.mjs",
+    "jest.config.mts",
     "jest.config.cjs",
+    "jest.config.cts",
     "jest.config.json",
 ];
 
@@ -93,15 +98,15 @@ define_plugin!(
     enablers: &["jest"],
     entry_patterns: DEFAULT_TEST_ENTRY_PATTERNS,
     config_patterns: &[
-        "jest.config.{ts,js,mjs,cjs}",
+        "jest.config.{ts,js,mjs,cjs,mts,cts}",
         "jest.config.json",
-        "jest-*.config.{ts,js,mjs,cjs}",
-        "jest.*.config.{ts,js,mjs,cjs}",
+        "jest-*.config.{ts,js,mjs,cjs,mts,cts}",
+        "jest.*.config.{ts,js,mjs,cjs,mts,cts}",
     ],
     always_used: &[
-        "jest.config.{ts,js,mjs,cjs}",
-        "jest-*.config.{ts,js,mjs,cjs}",
-        "jest.*.config.{ts,js,mjs,cjs}",
+        "jest.config.{ts,js,mjs,cjs,mts,cts}",
+        "jest-*.config.{ts,js,mjs,cjs,mts,cts}",
+        "jest.*.config.{ts,js,mjs,cjs,mts,cts}",
         "jest.setup.{ts,js,tsx,jsx}",
     ],
     tooling_dependencies: &["jest", "jest-environment-jsdom", "ts-jest", "babel-jest"],
@@ -111,19 +116,43 @@ define_plugin!(
     ],
     package_json_config_key: "jest",
     script_config_binaries: &["jest"],
-    resolve_config(config_path, source, root) {
-        resolve_jest_config(config_path, source, root, root)
+    resolve_config(ast, root) {
+        resolve_jest_config(ast, root, root)
     },
-    resolve_config_in_project(config_path, source, root, project_root) {
-        resolve_jest_config(config_path, source, root, project_root)
+    resolve_package_json(_pkg, root) {
+        let project_root = crate::discover::project_read::config_project_root(root);
+        let mut result = PluginResult::default();
+        add_module_defaults(&mut result, root, &project_root, &[]);
+        result
+    },
+    resolve_config_in_project(ast, root, project_root) {
+        resolve_jest_config(ast, root, project_root)
     },
 );
+
+/// Jest 30 added module extensions to its default test selection. Package
+/// defaults are replaced when a config supplies its own test patterns.
+fn add_module_defaults(
+    result: &mut PluginResult,
+    root: &Path,
+    project_root: &Path,
+    extensions: &[String],
+) {
+    if !super::package_major::package_major_is_at_least("jest", root, project_root, 30) {
+        return;
+    }
+    for ext in ["mjs", "cjs", "mts", "cts"] {
+        if extensions.is_empty() || extensions.iter().any(|allowed| allowed == ext) {
+            result.push_entry_pattern(format!("**/{{test,spec,*.test,*.spec}}.{ext}"));
+            result.push_entry_pattern(format!("**/__tests__/**/*.{ext}"));
+        }
+    }
+}
 
 /// Resolve a Jest config. Every config file that a `projects` entry names
 /// must be inside `project_root`.
 fn resolve_jest_config(
-    config_path: &Path,
-    source: &str,
+    ast: &config_parser::ParsedConfigAst<'_, '_>,
     root: &Path,
     project_root: &Path,
 ) -> PluginResult {
@@ -133,15 +162,10 @@ fn resolve_jest_config(
         visited: FxHashSet::default(),
         preset_root_dir: None,
     };
-    extract_jest_config(config_path, source, root, &mut result, &mut walk, 0);
+    extract_jest_config(ast, root, &mut result, &mut walk, 0);
     // Every config states which files it runs, so the configs of one
     // project (unit, integration, e2e) add up instead of the last one
     // replacing the defaults for all of them.
-    if result.entry_patterns.is_empty() {
-        result.extend_entry_patterns(DEFAULT_TEST_ENTRY_PATTERNS.iter().copied());
-    } else {
-        result.push_entry_pattern(MOCK_ENTRY_PATTERN);
-    }
     result.replace_entry_patterns = true;
     result.accumulate_config_entry_patterns = true;
     result
@@ -187,80 +211,88 @@ fn ts_config_loader(config_path: &Path, source: &str) -> Option<String> {
 /// (`a` referencing `b` referencing `a`) terminate after one full pass
 /// across each file.
 fn extract_jest_config(
-    config_path: &Path,
-    source: &str,
+    ast: &config_parser::ParsedConfigAst<'_, '_>,
     root: &Path,
     result: &mut PluginResult,
     walk: &mut ProjectWalk<'_>,
     depth: usize,
 ) {
+    let source = ast.source;
+    let config_path = ast.path;
     let key = std::fs::canonicalize(config_path).unwrap_or_else(|_| config_path.to_path_buf());
     if !walk.visited.insert(key) {
         return;
     }
 
     let filename = config_path.file_name().and_then(|n| n.to_str());
-    let (parse_source, parse_path_buf) = if filename == Some(PACKAGE_JSON_FILENAME) {
-        let Some(jest_str) = extract_package_json_jest_value(source) else {
-            return;
-        };
-        (
-            config_parser::wrap_json_as_expression(&jest_str),
-            config_path.with_extension("js"),
-        )
-    } else if config_path.extension().is_some_and(|ext| ext == "json") {
-        (
-            config_parser::wrap_json_as_expression(source),
-            config_path.with_extension("js"),
-        )
-    } else {
-        (source.to_string(), config_path.to_path_buf())
-    };
-    let parse_path: &Path = &parse_path_buf;
-
     if let Some(loader) = ts_config_loader(config_path, source) {
         result.referenced_dependencies.push(loader);
     }
 
-    let imports = config_parser::extract_imports(&parse_source, parse_path);
-    for imp in &imports {
-        let dep = crate::resolve::extract_package_name(imp);
-        result.referenced_dependencies.push(dep);
+    let mut collect = |ast: &config_parser::ParsedConfigAst<'_, '_>| {
+        for imp in ast.imports() {
+            result
+                .referenced_dependencies
+                .push(crate::resolve::extract_package_name(&imp));
+        }
+        extract_jest_setup_files(
+            ast,
+            root,
+            walk.preset_root_dir.as_deref(),
+            walk.project_root,
+            result,
+        );
+        let root_dir = walk
+            .preset_root_dir
+            .clone()
+            .unwrap_or_else(|| jest_root_dir(ast, root));
+        let module_roots: Vec<PathBuf> = if walk.preset_root_dir.is_none() {
+            test_match::effective_roots(ast.path, &root_dir, root, walk.project_root)
+                .into_iter()
+                .collect()
+        } else {
+            vec![root_dir.clone()]
+        };
+        modules::credit_config_modules(ast, &root_dir, &module_roots, result);
+        preset::follow_relative_preset(ast, root, result, walk, depth);
+        if depth == 0 {
+            complete_test_patterns(result, ast, root, walk.project_root);
+        }
+        if depth < MAX_PROJECTS_DEPTH {
+            extract_jest_inline_projects(ast, root, result);
+            extract_jest_string_projects(ast, root, result, walk, depth);
+        }
+    };
+    if filename == Some(PACKAGE_JSON_FILENAME) {
+        if let Some(inline) = extract_package_json_jest_value(source) {
+            config_parser::ParsedConfigAst::with(&inline, config_path, collect);
+        }
+    } else {
+        collect(ast);
     }
-
-    extract_jest_setup_files(
-        &parse_source,
-        parse_path,
-        root,
-        walk.preset_root_dir.as_deref(),
-        result,
-    );
-    extract_jest_dependencies(&parse_source, parse_path, result);
-    preset::follow_relative_preset(&parse_source, parse_path, root, result, walk, depth);
-
-    if depth >= MAX_PROJECTS_DEPTH {
-        return;
-    }
-    extract_jest_inline_projects(&parse_source, parse_path, root, result);
-    extract_jest_string_projects(JestStringProjectsInput {
-        parse_source: &parse_source,
-        parse_path,
-        config_path,
-        root,
-        result,
-        walk,
-        depth,
-    });
 }
 
-struct JestStringProjectsInput<'a, 'b> {
-    parse_source: &'a str,
-    parse_path: &'a Path,
-    config_path: &'a Path,
-    root: &'a Path,
-    result: &'a mut PluginResult,
-    walk: &'a mut ProjectWalk<'b>,
-    depth: usize,
+/// Apply defaults after resolving the preset. In package.json, read the
+/// selection options from the embedded Jest object.
+fn complete_test_patterns(
+    result: &mut PluginResult,
+    ast: &config_parser::ParsedConfigAst<'_, '_>,
+    root: &Path,
+    project_root: &Path,
+) {
+    if result.entry_patterns.is_empty() {
+        result.extend_entry_patterns(DEFAULT_TEST_ENTRY_PATTERNS.iter().copied());
+        if ast.string_or_array(&["testRegex"]).is_empty() {
+            add_module_defaults(
+                result,
+                root,
+                project_root,
+                &ast.string_array(&["moduleFileExtensions"]),
+            );
+        }
+    } else {
+        result.push_entry_pattern(MOCK_ENTRY_PATTERN);
+    }
 }
 
 /// Resolve string-shaped `projects:` entries to concrete child configs, parse
@@ -268,26 +300,25 @@ struct JestStringProjectsInput<'a, 'b> {
 ///
 /// Child `replace_entry_patterns` / `testMatch` flags are intentionally not
 /// merged: Jest scopes those per-project. See the leak-guard test.
-fn extract_jest_string_projects(input: JestStringProjectsInput<'_, '_>) {
-    let JestStringProjectsInput {
-        parse_source,
-        parse_path,
-        config_path,
-        root,
-        result,
-        walk,
-        depth,
-    } = input;
-    let project_entries =
-        config_parser::extract_config_string_array(parse_source, parse_path, &["projects"]);
+fn extract_jest_string_projects(
+    ast: &config_parser::ParsedConfigAst<'_, '_>,
+    root: &Path,
+    result: &mut PluginResult,
+    walk: &mut ProjectWalk<'_>,
+    depth: usize,
+) {
+    let config_path = ast.path;
+    let project_entries = ast.string_array(&["projects"]);
     if project_entries.is_empty() {
         return;
     }
-    let root_dir = jest_root_dir(parse_source, parse_path, root);
+    let root_dir = jest_root_dir(ast, root);
     for entry in &project_entries {
         let configs = expand_project_entry(entry, &root_dir, config_path, root, walk.project_root);
         for child_config in configs {
-            let Ok(child_source) = std::fs::read_to_string(&child_config) else {
+            let Some(child_source) =
+                crate::discover::project_read::read_project_file(walk.project_root, &child_config)
+            else {
                 continue;
             };
             let child_root = child_config
@@ -295,14 +326,9 @@ fn extract_jest_string_projects(input: JestStringProjectsInput<'_, '_>) {
                 .map_or_else(|| root.to_path_buf(), Path::to_path_buf);
 
             let mut child_result = PluginResult::default();
-            extract_jest_config(
-                &child_config,
-                &child_source,
-                &child_root,
-                &mut child_result,
-                walk,
-                depth + 1,
-            );
+            config_parser::ParsedConfigAst::with(&child_source, &child_config, |ast| {
+                extract_jest_config(ast, &child_root, &mut child_result, walk, depth + 1);
+            });
             result
                 .referenced_dependencies
                 .extend(child_result.referenced_dependencies);
@@ -323,95 +349,24 @@ fn extract_package_json_jest_value(source: &str) -> Option<String> {
     serde_json::to_string(jest_val).ok()
 }
 
-/// Credit referenced dependencies and setup files for inline
-/// `ProjectConfig` objects in a `projects: [...]` array, e.g.
+/// Credit the modules and setup files of the inline `ProjectConfig` objects
+/// in a `projects: [...]` array, such as
 /// `projects: [{ preset: "ts-jest", runner: "jest-runner-eslint" }]`.
 ///
-/// Each field follows the same rules as the top-level extraction
-/// (`extract_jest_setup_files` / `extract_jest_dependencies`): built-in
-/// runners / environments are filtered, relative-path resolvers are
-/// dropped, and the existing `BUILTIN_REPORTERS` list applies. `transform`
-/// (an object whose values are package names) is intentionally not
-/// followed when it appears inline, because the existing
-/// `extract_config_shallow_strings` helper only walks the top level.
-///
-/// All field reads route through
-/// `extract_config_array_nested_string_or_array`, which inspects
-/// only object elements of the array (string elements like
-/// `"<rootDir>/packages/*"` are skipped here and handled separately by
-/// the string-path expansion path).
+/// Each field follows the rules of the top-level config. The path expansion
+/// step handles strings such as `"<rootDir>/packages/*"`.
 fn extract_jest_inline_projects(
-    parse_source: &str,
-    parse_path: &Path,
+    ast: &config_parser::ParsedConfigAst<'_, '_>,
     root: &Path,
     result: &mut PluginResult,
 ) {
-    let read = |key: &str| -> Vec<String> {
-        config_parser::extract_config_array_nested_string_or_array(
-            parse_source,
-            parse_path,
-            &["projects"],
-            &[key],
-        )
-    };
-
-    credit_inline_project_runner_fields(&read, result);
-    credit_inline_project_setup_files(parse_source, parse_path, root, result);
-    credit_inline_project_plugin_fields(&read, result);
-}
-
-/// Credit preset / resolver / testRunner / runner / testEnvironment fields of
-/// an inline `ProjectConfig`, applying the same built-in filtering as the
-/// top-level extraction.
-fn credit_inline_project_runner_fields(
-    read: &impl Fn(&str) -> Vec<String>,
-    result: &mut PluginResult,
-) {
-    for value in read("preset") {
+    for value in ast.array_nested_string_or_array(&["projects"], &["preset"]) {
         result
             .referenced_dependencies
             .push(crate::resolve::extract_package_name(&value));
     }
-
-    for value in read("resolver") {
-        if value.starts_with('.') || value.starts_with('/') {
-            continue;
-        }
-        result
-            .referenced_dependencies
-            .push(crate::resolve::extract_package_name(&value));
-    }
-
-    for value in read("testRunner") {
-        if !matches!(
-            value.as_str(),
-            "jest-jasmine2" | "jest-circus" | "jest-circus/runner"
-        ) {
-            result
-                .referenced_dependencies
-                .push(crate::resolve::extract_package_name(&value));
-        }
-    }
-
-    for value in read("runner") {
-        if value != "jest-runner" {
-            result
-                .referenced_dependencies
-                .push(crate::resolve::extract_package_name(&value));
-        }
-    }
-
-    for value in read("testEnvironment") {
-        super::credit_environment_optional_peers(&value, result);
-        // The bare built-in names resolve inside jest and name no package; every
-        // other value, including the fully qualified `jest-environment-jsdom`,
-        // is a package the project has to declare.
-        if !matches!(value.as_str(), "node" | "jsdom") {
-            result
-                .referenced_dependencies
-                .push(crate::resolve::extract_package_name(&value));
-        }
-    }
+    credit_inline_project_setup_files(ast, root, result);
+    modules::credit_inline_project_modules(ast, jest_config_dir(ast.path, root), result);
 }
 
 /// Keys of an inline `ProjectConfig` that name setup entry points.
@@ -429,20 +384,15 @@ const INLINE_PROJECT_SETUP_KEYS: [&str; 4] = [
 /// ([`inline_project_root_dir`]). Other paths keep the project-root behavior
 /// of the top-level extraction.
 fn credit_inline_project_setup_files(
-    parse_source: &str,
-    parse_path: &Path,
+    ast: &config_parser::ParsedConfigAst<'_, '_>,
     root: &Path,
     result: &mut PluginResult,
 ) {
+    let parse_path = ast.path;
     let mut keys = vec!["rootDir"];
     keys.extend(INLINE_PROJECT_SETUP_KEYS);
     let config_dir = jest_config_dir(parse_path, root);
-    for fields in config_parser::extract_config_array_object_fields(
-        parse_source,
-        parse_path,
-        &["projects"],
-        &keys,
-    ) {
+    for fields in ast.array_object_fields(&["projects"], &keys) {
         let Some((root_dir_values, setup_values)) = fields.split_first() else {
             continue;
         };
@@ -475,34 +425,9 @@ fn inline_project_root_dir(raw: Option<&String>, config_dir: &Path) -> PathBuf {
     )
 }
 
-/// Credit snapshotSerializers / watchPlugins / reporters package fields of an
-/// inline `ProjectConfig`, filtering built-in reporters.
-fn credit_inline_project_plugin_fields(
-    read: &impl Fn(&str) -> Vec<String>,
-    result: &mut PluginResult,
-) {
-    for value in read("snapshotSerializers") {
-        result
-            .referenced_dependencies
-            .push(crate::resolve::extract_package_name(&value));
-    }
-    for value in read("watchPlugins") {
-        result
-            .referenced_dependencies
-            .push(crate::resolve::extract_package_name(&value));
-    }
-    for value in read("reporters") {
-        if !BUILTIN_REPORTERS.contains(&value.as_str()) {
-            result
-                .referenced_dependencies
-                .push(crate::resolve::extract_package_name(&value));
-        }
-    }
-}
-
 /// Resolve a `projects:` entry to one or more concrete Jest config files.
 ///
-/// Accepts directories (probed for any `jest.config.{ts,js,mjs,cjs,json}`,
+/// Accepts directories (probed for any `jest.config.{ts,js,mjs,mts,cjs,cts,json}`,
 /// then `package.json` with a `"jest"` key), direct config file paths,
 /// and glob patterns of either form.
 ///
@@ -537,11 +462,13 @@ fn expand_project_entry(
         if !config_parser::is_inside_root(&matched, project_root) {
             continue;
         }
-        if matched.is_dir() {
+        if crate::discover::project_read::is_probed_dir_if_cached(&matched) {
             if let Some(found) = probe_directory_for_jest_config(&matched, project_root) {
                 configs.push(found);
             }
-        } else if matched.is_file() && is_recognised_config_path(&matched) {
+        } else if crate::discover::project_read::is_probed_file_if_cached(&matched)
+            && is_recognised_config_path(&matched, project_root)
+        {
             configs.push(matched);
         }
     }
@@ -549,20 +476,22 @@ fn expand_project_entry(
 }
 
 /// Probe a matched directory for a recognised Jest config in resolution
-/// order: dedicated `jest.config.{ts,js,mjs,cjs,json}` first, then
+/// order: dedicated `jest.config.{ts,js,mjs,mts,cjs,cts,json}` first, then
 /// `package.json` carrying a top-level `"jest"` key. A candidate that is a
 /// symlink to a file outside `project_root` is skipped.
 fn probe_directory_for_jest_config(dir: &Path, project_root: &Path) -> Option<PathBuf> {
     for filename in JEST_CONFIG_FILENAMES {
         let candidate = dir.join(filename);
-        if candidate.is_file() && config_parser::is_inside_root(&candidate, project_root) {
+        if crate::discover::project_read::is_probed_file_if_cached(&candidate)
+            && config_parser::is_inside_root(&candidate, project_root)
+        {
             return Some(candidate);
         }
     }
     let pkg = dir.join(PACKAGE_JSON_FILENAME);
-    if pkg.is_file()
+    if crate::discover::project_read::is_probed_file_if_cached(&pkg)
         && config_parser::is_inside_root(&pkg, project_root)
-        && package_json_has_jest_key(&pkg)
+        && package_json_has_jest_key(&pkg, project_root)
     {
         return Some(pkg);
     }
@@ -571,9 +500,10 @@ fn probe_directory_for_jest_config(dir: &Path, project_root: &Path) -> Option<Pa
 
 /// True when `package.json` exists and has a top-level `"jest"` object.
 /// Reading + parsing the file is cheap relative to the cost of recursing
-/// into a synthesised config that turns out to be empty.
-fn package_json_has_jest_key(path: &Path) -> bool {
-    let Ok(raw) = std::fs::read_to_string(path) else {
+/// into a synthesised config that turns out to be empty. The read is a
+/// project read in the read scope of `project_root`.
+fn package_json_has_jest_key(path: &Path, project_root: &Path) -> bool {
+    let Some(raw) = crate::discover::project_read::read_project_file(project_root, path) else {
         return false;
     };
     let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&raw) else {
@@ -584,14 +514,14 @@ fn package_json_has_jest_key(path: &Path) -> bool {
 
 /// True when `path`'s filename is a recognised Jest config (dedicated
 /// config file or `package.json` whose `"jest"` key holds an object).
-fn is_recognised_config_path(path: &Path) -> bool {
+fn is_recognised_config_path(path: &Path, project_root: &Path) -> bool {
     let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
         return false;
     };
     if JEST_CONFIG_FILENAMES.contains(&name) {
         return true;
     }
-    name == PACKAGE_JSON_FILENAME && package_json_has_jest_key(path)
+    name == PACKAGE_JSON_FILENAME && package_json_has_jest_key(path, project_root)
 }
 
 /// Split a `projects` entry into the directory that it resolves against and
@@ -618,9 +548,10 @@ fn resolve_project_pattern<'a>(
 /// `rootDir` option against the config directory, and uses the config
 /// directory when the option is absent. A config path without a directory
 /// falls back to `root`.
-fn jest_root_dir(parse_source: &str, parse_path: &Path, root: &Path) -> PathBuf {
+fn jest_root_dir(ast: &config_parser::ParsedConfigAst<'_, '_>, root: &Path) -> PathBuf {
+    let parse_path = ast.path;
     let config_dir = jest_config_dir(parse_path, root);
-    config_parser::extract_config_string(parse_source, parse_path, &["rootDir"]).map_or_else(
+    ast.string(&["rootDir"]).map_or_else(
         || config_dir.to_path_buf(),
         |dir| config_parser::lexical_normalize(&config_dir.join(dir)),
     )
@@ -649,7 +580,9 @@ fn resolve_setup_path(entry: &str, root_dir: &Path, root: &Path) -> PathBuf {
 /// the package is credited.
 fn push_setup_entry(entry: &str, root_dir: &Path, root: &Path, result: &mut PluginResult) {
     let path = resolve_setup_path(entry, root_dir, root);
-    if config_parser::is_package_specifier(entry) && !path.exists() {
+    if config_parser::is_package_specifier(entry)
+        && !crate::discover::project_read::probed_exists_if_cached(&path)
+    {
         result
             .referenced_dependencies
             .push(crate::resolve::extract_package_name(entry));
@@ -657,34 +590,53 @@ fn push_setup_entry(entry: &str, root_dir: &Path, root: &Path, result: &mut Plug
     result.setup_files.push(path);
 }
 
-/// The `moduleNameMapper` targets that name one file under `<rootDir>`.
-///
-/// Jest resolves a target without the `<rootDir>` token from the directory
-/// of each importing file, so only the token form names a known file. A target
-/// with a `$1` capture group names many files, and a bare target names a
-/// package.
-fn module_name_mapper_files(parse_source: &str, parse_path: &Path) -> Vec<String> {
-    let mut targets = config_parser::extract_config_property_strings(
-        parse_source,
-        parse_path,
-        "moduleNameMapper",
-    );
-    targets.retain(|target| target.starts_with("<rootDir>") && !target.contains('$'));
-    targets
+fn push_setup_entry_for_roots(
+    entry: &str,
+    root_dir: &Path,
+    effective_roots: &[PathBuf],
+    root: &Path,
+    result: &mut PluginResult,
+) {
+    if entry.contains("<rootDir>") {
+        for dir in effective_roots {
+            push_setup_entry(entry, dir, root, result);
+        }
+    } else {
+        push_setup_entry(entry, root_dir, root, result);
+    }
+}
+
+fn push_mapper_target_for_roots(
+    target: &str,
+    root_dir: &Path,
+    effective_roots: &[PathBuf],
+    root: &Path,
+    result: &mut PluginResult,
+) {
+    if target.contains("<rootDir>") {
+        for dir in effective_roots {
+            result
+                .setup_files
+                .push(resolve_setup_path(target, dir, root));
+        }
+    } else {
+        result
+            .setup_files
+            .push(resolve_setup_path(target, root_dir, root));
+    }
 }
 
 /// Extract setup files from Jest config (setupFiles, setupFilesAfterEnv, globalSetup, globalTeardown).
 /// `preset_root_dir` is the root directory of the config that names a preset
 /// file, when the config is that preset.
 fn extract_jest_setup_files(
-    parse_source: &str,
-    parse_path: &Path,
+    ast: &config_parser::ParsedConfigAst<'_, '_>,
     root: &Path,
     preset_root_dir: Option<&Path>,
+    project_root: &Path,
     result: &mut PluginResult,
 ) {
-    if let Some(preset) =
-        config_parser::extract_config_string(parse_source, parse_path, &["preset"])
+    if let Some(preset) = ast.string(&["preset"])
         && !preset::is_relative_preset(&preset)
     {
         result
@@ -692,50 +644,160 @@ fn extract_jest_setup_files(
             .push(crate::resolve::extract_package_name(&preset));
     }
 
-    let root_dir = preset_root_dir.map_or_else(
-        || jest_root_dir(parse_source, parse_path, root),
-        Path::to_path_buf,
-    );
-    for key in &["setupFiles", "setupFilesAfterEnv"] {
-        let files = config_parser::extract_config_string_array(parse_source, parse_path, &[key]);
-        for f in &files {
-            push_setup_entry(f, &root_dir, root, result);
-        }
+    let root_dir = preset_root_dir.map_or_else(|| jest_root_dir(ast, root), Path::to_path_buf);
+    let setup_arrays: Vec<Vec<String>> = ["setupFiles", "setupFilesAfterEnv"]
+        .iter()
+        .map(|key| ast.string_array(&[key]))
+        .collect();
+    let global_hooks: Vec<String> = ["globalSetup", "globalTeardown"]
+        .iter()
+        .filter_map(|key| ast.string(&[key]))
+        .collect();
+    let mapper = module_name_mapper::targets(ast);
+
+    let needs_script_roots = preset_root_dir.is_none()
+        && setup_arrays
+            .iter()
+            .flatten()
+            .chain(global_hooks.iter())
+            .chain(mapper.files.iter())
+            .any(|path| path.contains("<rootDir>"));
+    let effective_roots: Vec<PathBuf> = if needs_script_roots {
+        test_match::effective_roots(ast.path, &root_dir, root, project_root)
+            .into_iter()
+            .collect()
+    } else {
+        vec![root_dir.clone()]
+    };
+
+    for path in setup_arrays.iter().flatten().chain(global_hooks.iter()) {
+        push_setup_entry_for_roots(path, &root_dir, &effective_roots, root, result);
     }
 
-    for key in &["globalSetup", "globalTeardown"] {
-        if let Some(path) = config_parser::extract_config_string(parse_source, parse_path, &[key]) {
-            push_setup_entry(&path, &root_dir, root, result);
-        }
+    for target in mapper.files {
+        push_mapper_target_for_roots(&target, &root_dir, &effective_roots, root, result);
     }
+    result.referenced_dependencies.extend(mapper.packages);
 
-    for target in module_name_mapper_files(parse_source, parse_path) {
-        result
-            .setup_files
-            .push(resolve_setup_path(&target, &root_dir, root));
-    }
-
-    let test_match =
-        config_parser::extract_config_string_array(parse_source, parse_path, &["testMatch"]);
+    let test_match = ast.string_array(&["testMatch"]);
     if !test_match.is_empty() {
-        result.replace_entry_patterns = true;
+        result.entry_patterns.extend(test_match::rules(
+            &test_match,
+            ast.path,
+            &root_dir,
+            root,
+            project_root,
+        ));
     }
-    result.extend_entry_patterns(test_match);
 
-    if result.entry_patterns.is_empty()
-        && let Some(regex) =
-            config_parser::extract_config_string(parse_source, parse_path, &["testRegex"])
-        && let Some(glob) = test_regex_to_glob(&regex).or_else(|| literal_suffix_glob(&regex))
-    {
-        result.push_entry_pattern(glob);
+    if result.entry_patterns.is_empty() {
+        add_test_regex_entries(&ast.string_or_array(&["testRegex"]), result);
     }
+}
+
+fn add_test_regex_entries(expressions: &[String], result: &mut PluginResult) {
+    let mut needs_defaults = false;
+    for regex in expressions {
+        if let Some(glob) = test_regex_to_glob(regex).or_else(|| literal_suffix_glob(regex)) {
+            result.push_entry_pattern(glob);
+        } else {
+            needs_defaults = true;
+        }
+    }
+    // An unsupported alternative must not lose the default tests just
+    // because another expression in the array translated successfully.
+    if needs_defaults && !result.entry_patterns.is_empty() {
+        result.extend_entry_patterns(
+            DEFAULT_TEST_ENTRY_PATTERNS
+                .iter()
+                .copied()
+                .filter(|p| *p != MOCK_ENTRY_PATTERN),
+        );
+    }
+}
+
+/// Glob prefix for a Jest `testRegex` directory fragment.
+///
+/// Jest matches `testRegex` against full file paths without anchoring at the
+/// project root. A leading `/` requires a path separator before the directory
+/// (`**/`), while an unanchored directory such as `test/` also matches a
+/// directory suffix such as `unit-test/` (`**/*`).
+fn regex_directory_anchor(raw_dir: &str) -> (&'static str, &str) {
+    let had_leading_slash = raw_dir.starts_with('/');
+    let directory = raw_dir.trim_start_matches('/');
+    let anchor = if directory.is_empty() {
+        ""
+    } else if had_leading_slash {
+        "**/"
+    } else {
+        "**/*"
+    };
+    (anchor, directory)
+}
+
+/// Structured conversion for `testRegex` patterns with a known test/spec
+/// filename and extension, such as `\.test\.m?js$`, `test.mts$`, or
+/// `src/.*\.(test|spec)\.(jsx?|tsx?)$`. The optional directory group before
+/// `.*` adds no constraint because `.*` spans slashes.
+fn structured_test_glob(regex: &str, literal_prefix: &str) -> Option<String> {
+    let (raw_dir, pattern) = regex.split_at(literal_prefix.rfind('/').map_or(0, |index| index + 1));
+    let (dir_anchor, directory) = regex_directory_anchor(raw_dir);
+    let (wildcard, tail) = if let Some(tail) = pattern
+        .strip_prefix("(.*?/)?.*")
+        .or_else(|| pattern.strip_prefix(".*"))
+    {
+        ("**/*", tail)
+    } else if directory.is_empty() {
+        ("**/*", pattern)
+    } else {
+        ("", pattern)
+    };
+    let (name, extension) = tail.strip_suffix('$')?.rsplit_once('.')?;
+    let (extension, is_module_ext) = match extension {
+        "m?ts" => ("{ts,mts}", true),
+        "m?js" => ("{js,mjs}", true),
+        "c?ts" => ("{ts,cts}", true),
+        "c?js" => ("{js,cjs}", true),
+        "mts" | "mjs" | "cts" | "cjs" => (extension, true),
+        "ts" | "tsx" | "js" | "jsx" => (extension, false),
+        "tsx?" | "(ts|tsx)" | "(tsx|ts)" => ("{ts,tsx}", false),
+        "jsx?" | "(js|jsx)" | "(jsx|js)" => ("{js,jsx}", false),
+        "[jt]sx?" | "[tj]sx?" | "(jsx?|tsx?)" | "(tsx?|jsx?)" | "(js|jsx|ts|tsx)"
+        | "(ts|tsx|js|jsx)" => ("{ts,tsx,js,jsx}", false),
+        "(js|ts)" | "(ts|js)" => ("{js,ts}", false),
+        _ => return None,
+    };
+    if directory.is_empty() && !is_module_ext {
+        return None;
+    }
+    let (name, separator) = name
+        .strip_suffix('\\')
+        .map_or((name, "?"), |stem| (stem, "."));
+    let (name, dot) = name
+        .strip_prefix(r"\.")
+        .map_or((name, ""), |stem| (stem, "."));
+    let name = match name {
+        "(test|spec)" | "(spec|test)" => "{test,spec}",
+        "test" | "spec" => name,
+        _ => return None,
+    };
+    Some(format!(
+        "{dir_anchor}{directory}{wildcard}{dot}{name}{separator}{extension}"
+    ))
 }
 
 /// Best-effort conversion of a Jest `testRegex` to a glob pattern.
 ///
+/// Jest matches `testRegex` against full file paths without anchoring at the
+/// project root. A leading `/` is stripped and mapped to `**/`, while an
+/// unanchored directory prefix is mapped to `**/*`. Returns `None` when the
+/// filename or extension pattern is not understood, so callers fall back to
+/// Jest's default test patterns.
+///
 /// Handles common patterns like:
-/// - `"src/.*\\.test\\.ts$"` → `"src/**/*.test.ts"`
-/// - `".*\\.(test|spec)\\.tsx?$"` → stays as defaults (no fixed prefix)
+/// - `"src/.*\\.test\\.ts$"` -> `"**/*src/**/*.test.ts"`
+/// - `"/__tests__/.*\\.test\\.ts$"` -> `"**/__tests__/**/*.test.ts"`
+/// - `".*\\.(test|spec)\\.tsx?$"` -> `None` (stays as defaults)
 fn test_regex_to_glob(regex: &str) -> Option<String> {
     let meta_chars = ['.', '*', '+', '?', '(', '[', '|', '^', '$', '{', '\\'];
     let prefix_end = regex
@@ -743,41 +805,23 @@ fn test_regex_to_glob(regex: &str) -> Option<String> {
         .unwrap_or(regex.len());
     let prefix = &regex[..prefix_end];
 
-    if prefix.is_empty() || !prefix.contains('/') || !prefix.ends_with('/') {
+    if let Some(glob) = structured_test_glob(regex, prefix) {
+        return Some(glob);
+    }
+
+    let (dir_anchor, dir_prefix) = regex_directory_anchor(prefix);
+    if dir_prefix.is_empty() || !dir_prefix.ends_with('/') {
         return None;
     }
 
-    if let Some(glob) = literal_suffix_glob(&regex[prefix_end..]) {
-        return Some(format!("{prefix}{glob}"));
-    }
-
-    let ext = if regex.contains("tsx?") {
-        "{ts,tsx}"
-    } else if regex.contains("jsx?") {
-        "{js,jsx}"
-    } else if regex.contains("\\.ts") {
-        "ts"
-    } else if regex.contains("\\.js") {
-        "js"
-    } else {
-        "{ts,tsx,js,jsx}"
-    };
-
-    let name_pattern = if regex.contains("(test|spec)") || regex.contains("(spec|test)") {
-        "*.{test,spec}"
-    } else if regex.contains("\\.spec\\.") {
-        "*.spec"
-    } else {
-        "*.test"
-    };
-
-    Some(format!("{prefix}**/{name_pattern}.{ext}"))
+    let glob = literal_suffix_glob(&regex[prefix_end..])?;
+    Some(format!("{dir_anchor}{dir_prefix}{glob}"))
 }
 
 /// Glob for a `testRegex` that is only a literal file suffix such as
-/// `\\.integration-spec\\.ts$`, which maps to `**/*.integration-spec.ts`. Returns `None` for a suffix that the default
-/// `.test` and `.spec` entry patterns already match, and for any regex with
-/// other metacharacters.
+/// `\\.integration-spec\\.ts$` or `.*\\.spec\\.ts$`, mapping to
+/// `**/*.integration-spec.ts` or `**/*.spec.ts`. Returns `None` when the
+/// suffix contains other regex metacharacters.
 fn literal_suffix_glob(regex: &str) -> Option<String> {
     let tail = regex
         .strip_prefix(".*")
@@ -793,137 +837,12 @@ fn literal_suffix_glob(regex: &str) -> Option<String> {
     if segments.len() < 2 || !segments.iter().all(literal) {
         return None;
     }
-    if matches!(segments[segments.len() - 2], "test" | "spec") {
-        return None;
-    }
     Some(format!("**/*.{}", segments.join(".")))
-}
-
-/// Extract referenced dependencies from Jest config (transform, reporters, environment, etc.).
-fn extract_jest_dependencies(parse_source: &str, parse_path: &Path, result: &mut PluginResult) {
-    extract_jest_array_dependencies(parse_source, parse_path, result);
-    extract_jest_scalar_dependencies(parse_source, parse_path, result);
-}
-
-/// Credit dependencies from Jest's array/object config fields (transform,
-/// reporters, watchPlugins, snapshotSerializers).
-fn extract_jest_array_dependencies(
-    parse_source: &str,
-    parse_path: &Path,
-    result: &mut PluginResult,
-) {
-    let transform_values =
-        config_parser::extract_config_shallow_strings(parse_source, parse_path, "transform");
-    for val in &transform_values {
-        result
-            .referenced_dependencies
-            .push(crate::resolve::extract_package_name(val));
-    }
-
-    let reporters =
-        config_parser::extract_config_shallow_strings(parse_source, parse_path, "reporters");
-    for reporter in &reporters {
-        if !BUILTIN_REPORTERS.contains(&reporter.as_str()) {
-            result
-                .referenced_dependencies
-                .push(crate::resolve::extract_package_name(reporter));
-        }
-    }
-
-    let watch_plugins =
-        config_parser::extract_config_shallow_strings(parse_source, parse_path, "watchPlugins");
-    for plugin in &watch_plugins {
-        result
-            .referenced_dependencies
-            .push(crate::resolve::extract_package_name(plugin));
-    }
-
-    let serializers = config_parser::extract_config_string_array(
-        parse_source,
-        parse_path,
-        &["snapshotSerializers"],
-    );
-    for s in &serializers {
-        result
-            .referenced_dependencies
-            .push(crate::resolve::extract_package_name(s));
-    }
-}
-
-/// Credit dependencies from Jest's scalar config fields (testEnvironment,
-/// resolver, testRunner, runner), applying built-in filtering.
-fn extract_jest_scalar_dependencies(
-    parse_source: &str,
-    parse_path: &Path,
-    result: &mut PluginResult,
-) {
-    if let Some(env) =
-        config_parser::extract_config_string(parse_source, parse_path, &["testEnvironment"])
-    {
-        super::credit_environment_optional_peers(&env, result);
-        // The bare built-in names resolve inside jest and name no package. Every
-        // other value is a package the project declares, and the unprefixed form
-        // additionally resolves through jest's `jest-environment-` shorthand.
-        if !matches!(env.as_str(), "node" | "jsdom") {
-            result.referenced_dependencies.push(format!(
-                "jest-environment-{}",
-                super::canonical_test_environment(&env)
-            ));
-            result.referenced_dependencies.push(env);
-        }
-    }
-
-    if let Some(resolver) =
-        config_parser::extract_config_string(parse_source, parse_path, &["resolver"])
-        && !resolver.starts_with('.')
-        && !resolver.starts_with('/')
-    {
-        result
-            .referenced_dependencies
-            .push(crate::resolve::extract_package_name(&resolver));
-    }
-
-    if let Some(runner) =
-        config_parser::extract_config_string(parse_source, parse_path, &["testRunner"])
-        && !matches!(
-            runner.as_str(),
-            "jest-jasmine2" | "jest-circus" | "jest-circus/runner"
-        )
-    {
-        result
-            .referenced_dependencies
-            .push(crate::resolve::extract_package_name(&runner));
-    }
-
-    if let Some(runner) =
-        config_parser::extract_config_string(parse_source, parse_path, &["runner"])
-        && runner != "jest-runner"
-    {
-        result
-            .referenced_dependencies
-            .push(crate::resolve::extract_package_name(&runner));
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn resolve_config_preset() {
-        let source = r#"module.exports = { preset: "ts-jest" };"#;
-        let plugin = JestPlugin;
-        let result = plugin.resolve_config(
-            std::path::Path::new("jest.config.js"),
-            source,
-            std::path::Path::new("/project"),
-        );
-        assert!(
-            result
-                .referenced_dependencies
-                .contains(&"ts-jest".to_string())
-        );
-    }
 
     /// A project root that is absolute on every platform. `/project` has no
     /// drive letter, so it is not absolute on Windows, and the plugin then
@@ -946,7 +865,7 @@ mod tests {
             };
         "#;
         let root = absolute_project_root();
-        let result = JestPlugin.resolve_config(&root.join("config/jest.config.js"), source, &root);
+        let result = JestPlugin.resolve_fixture(&root.join("config/jest.config.js"), source, &root);
         assert_eq!(
             result.setup_files,
             vec![root.join("mocks/inquirer.js"), root.join("mocks/prompts")]
@@ -965,8 +884,11 @@ mod tests {
             };
         "#;
         let root = absolute_project_root();
-        let result =
-            JestPlugin.resolve_config(&root.join("src/packages/pkg/jest.config.js"), source, &root);
+        let result = JestPlugin.resolve_fixture(
+            &root.join("src/packages/pkg/jest.config.js"),
+            source,
+            &root,
+        );
         assert!(
             result
                 .setup_files
@@ -1008,7 +930,7 @@ mod tests {
         "#;
         let root = absolute_project_root();
         let result =
-            JestPlugin.resolve_config(&root.join("apps/web/jest.config.js"), source, &root);
+            JestPlugin.resolve_fixture(&root.join("apps/web/jest.config.js"), source, &root);
         let mut setup_files = result.setup_files;
         setup_files.sort();
         assert_eq!(
@@ -1042,25 +964,14 @@ mod tests {
 
         let default_source = r#"module.exports = { projects: ["<rootDir>/packages/*"] };"#;
         let default_path = root.join("apps/web/jest.config.js");
-        let result = JestPlugin.resolve_config(&default_path, default_source, root);
+        let result = JestPlugin.resolve_fixture(&default_path, default_source, root);
         assert_eq!(result.referenced_dependencies, ["preset-config-dir"]);
 
         let option_source =
             r#"module.exports = { rootDir: "../..", projects: ["<rootDir>/packages/*"] };"#;
         let option_path = root.join("apps/other/jest.config.js");
-        let result = JestPlugin.resolve_config(&option_path, option_source, root);
+        let result = JestPlugin.resolve_fixture(&option_path, option_source, root);
         assert_eq!(result.referenced_dependencies, ["preset-root-dir-option"]);
-    }
-
-    #[test]
-    fn resolve_config_root_dir_token_defaults_to_the_config_directory() {
-        let source = r#"
-            module.exports = { setupFiles: ["<rootDir>/setup.ts"] };
-        "#;
-        let root = absolute_project_root();
-        let result =
-            JestPlugin.resolve_config(&root.join("packages/a/jest.config.js"), source, &root);
-        assert_eq!(result.setup_files, vec![root.join("packages/a/setup.ts")]);
     }
 
     #[test]
@@ -1072,7 +983,7 @@ mod tests {
             };
         "#;
         let plugin = JestPlugin;
-        let result = plugin.resolve_config(
+        let result = plugin.resolve_fixture(
             std::path::Path::new("jest.config.js"),
             source,
             std::path::Path::new("/project"),
@@ -1098,7 +1009,7 @@ mod tests {
             };
         "#;
         let plugin = JestPlugin;
-        let result = plugin.resolve_config(
+        let result = plugin.resolve_fixture(
             std::path::Path::new("jest.config.js"),
             source,
             std::path::Path::new("/project"),
@@ -1111,7 +1022,7 @@ mod tests {
     fn resolve_config_resolver() {
         let source = r#"module.exports = { resolver: "jest-resolver-enhanced" };"#;
         let plugin = JestPlugin;
-        let result = plugin.resolve_config(
+        let result = plugin.resolve_fixture(
             std::path::Path::new("jest.config.js"),
             source,
             std::path::Path::new("/project"),
@@ -1127,7 +1038,7 @@ mod tests {
     fn resolve_config_resolver_relative_not_added() {
         let source = r#"module.exports = { resolver: "./custom-resolver.js" };"#;
         let plugin = JestPlugin;
-        let result = plugin.resolve_config(
+        let result = plugin.resolve_fixture(
             std::path::Path::new("jest.config.js"),
             source,
             std::path::Path::new("/project"),
@@ -1148,7 +1059,7 @@ mod tests {
             };
         "#;
         let plugin = JestPlugin;
-        let result = plugin.resolve_config(
+        let result = plugin.resolve_fixture(
             std::path::Path::new("jest.config.js"),
             source,
             std::path::Path::new("/project"),
@@ -1164,7 +1075,7 @@ mod tests {
     fn resolve_config_test_runner_builtin() {
         let source = r#"module.exports = { testRunner: "jest-circus/runner" };"#;
         let plugin = JestPlugin;
-        let result = plugin.resolve_config(
+        let result = plugin.resolve_fixture(
             std::path::Path::new("jest.config.js"),
             source,
             std::path::Path::new("/project"),
@@ -1181,7 +1092,7 @@ mod tests {
     fn resolve_config_custom_runner() {
         let source = r#"module.exports = { runner: "jest-runner-eslint" };"#;
         let plugin = JestPlugin;
-        let result = plugin.resolve_config(
+        let result = plugin.resolve_fixture(
             std::path::Path::new("jest.config.js"),
             source,
             std::path::Path::new("/project"),
@@ -1197,7 +1108,7 @@ mod tests {
     fn resolve_config_json() {
         let source = r#"{"preset": "ts-jest", "testEnvironment": "jsdom"}"#;
         let plugin = JestPlugin;
-        let result = plugin.resolve_config(
+        let result = plugin.resolve_fixture(
             std::path::Path::new("jest.config.json"),
             source,
             std::path::Path::new("/project"),
@@ -1210,11 +1121,15 @@ mod tests {
     }
 
     #[test]
-    fn test_regex_with_directory_prefix() {
-        assert_eq!(
-            test_regex_to_glob(r"src/.*\.test\.ts$"),
-            Some("src/**/*.test.ts".to_string())
+    fn mixed_test_regex_array_keeps_defaults_for_an_untranslated_expression() {
+        let mut result = PluginResult::default();
+        add_test_regex_entries(
+            &[r".*\.test\.mjs$".into(), r".*\.(test|spec)\.tsx?$".into()],
+            &mut result,
         );
+        assert!(super::super::entry_rules_match(&result, "index.test.mjs"));
+        assert!(super::super::entry_rules_match(&result, "index.spec.tsx"));
+        assert!(!super::super::entry_rules_match(&result, "helper.mjs"));
     }
 
     #[test]
@@ -1222,7 +1137,7 @@ mod tests {
         assert_eq!(
             test_regex_to_glob(r".*\.test\.ts$"),
             None,
-            "regex without directory prefix should return None (same as defaults)"
+            "a plain suffix without a directory goes to literal_suffix_glob"
         );
     }
 
@@ -1242,7 +1157,7 @@ mod tests {
     fn test_regex_with_prefix_keeps_the_literal_suffix() {
         assert_eq!(
             test_regex_to_glob(r"test/integration/secure/.*\.integration-spec\.ts$"),
-            Some("test/integration/secure/**/*.integration-spec.ts".to_string())
+            Some("**/*test/integration/secure/**/*.integration-spec.ts".to_string())
         );
     }
 
@@ -1252,38 +1167,137 @@ mod tests {
     }
 
     #[test]
-    fn test_regex_literal_suffix_covered_by_defaults_stays_default() {
-        assert_eq!(literal_suffix_glob(r".*\.spec\.ts$"), None);
+    fn test_regex_literal_suffix_keeps_the_extension() {
+        assert_eq!(
+            literal_suffix_glob(r".*\.spec\.ts$").as_deref(),
+            Some("**/*.spec.ts")
+        );
         assert_eq!(literal_suffix_glob(r".*\.(test|spec)\.tsx?$"), None);
     }
 
     #[test]
-    fn named_jest_config_variants_are_config_files() {
-        let plugin = JestPlugin;
-        let matches = |name: &str| {
-            plugin.config_patterns().iter().any(|pattern| {
-                globset::Glob::new(pattern).is_ok_and(|glob| glob.compile_matcher().is_match(name))
-            })
-        };
-        assert!(matches("jest-integration.config.ts"));
-        assert!(matches("jest.e2e.config.js"));
-        assert!(matches("jest.config.ts"));
-        assert!(!matches("jest-setup.ts"));
+    fn test_regex_fixed_module_name_stays_in_its_directory() {
+        assert_eq!(
+            test_regex_to_glob(r"unit/(test|spec)\.mts$").as_deref(),
+            Some("**/*unit/{test,spec}.mts")
+        );
+        assert_eq!(
+            test_regex_to_glob(r"unit/test\.cts$").as_deref(),
+            Some("**/*unit/test.cts")
+        );
+        assert_eq!(
+            test_regex_to_glob(r"src/(test|spec)\.ts$").as_deref(),
+            Some("**/*src/{test,spec}.ts")
+        );
+    }
+
+    #[test]
+    fn test_regex_unanchored_directories_and_unknown_filename_patterns() {
+        assert_eq!(
+            test_regex_to_glob(r"/__tests__/.*\.test\.ts$").as_deref(),
+            Some("**/__tests__/**/*.test.ts")
+        );
+        assert_eq!(
+            test_regex_to_glob(r"__tests__/.*\.test\.ts$").as_deref(),
+            Some("**/*__tests__/**/*.test.ts")
+        );
+        assert_eq!(
+            test_regex_to_glob(r"/test/.*\.test.m?ts$").as_deref(),
+            Some("**/test/**/*.test?{ts,mts}")
+        );
+        assert_eq!(
+            test_regex_to_glob(r"src/.*\.(test|spec)\.(jsx?|tsx?)$").as_deref(),
+            Some("**/*src/**/*.{test,spec}.{ts,tsx,js,jsx}")
+        );
+        assert_eq!(
+            test_regex_to_glob(r"src/.*\.(test|spec)\.tsx$").as_deref(),
+            Some("**/*src/**/*.{test,spec}.tsx")
+        );
+        assert_eq!(
+            test_regex_to_glob(r"src/.*\.(test|spec)\.jsx$").as_deref(),
+            Some("**/*src/**/*.{test,spec}.jsx")
+        );
+        assert_eq!(
+            test_regex_to_glob(r"src/.*\.test\.ts$|lib/.*\.test\.ts$"),
+            None
+        );
+        assert_eq!(test_regex_to_glob(r"__tests__/.*\.ts$"), None);
+        assert_eq!(test_regex_to_glob(r"/__tests__/.*\.ts$"), None);
+    }
+
+    #[test]
+    fn test_regex_array_handles_exact_extensions_alternation_and_suffix_dirs() {
+        let mut mixed_ext = PluginResult::default();
+        add_test_regex_entries(
+            &[r"src/.*\.(test|spec)\.(jsx?|tsx?)$".into()],
+            &mut mixed_ext,
+        );
+        assert!(super::super::entry_rules_match(&mixed_ext, "src/a.test.js"));
+        assert!(super::super::entry_rules_match(
+            &mixed_ext,
+            "src/a.spec.jsx"
+        ));
+        assert!(super::super::entry_rules_match(&mixed_ext, "src/a.test.ts"));
+        assert!(super::super::entry_rules_match(
+            &mixed_ext,
+            "src/a.spec.tsx"
+        ));
+
+        let mut tsx_only = PluginResult::default();
+        add_test_regex_entries(&[r"src/.*\.(test|spec)\.tsx$".into()], &mut tsx_only);
+        assert!(super::super::entry_rules_match(&tsx_only, "src/a.test.tsx"));
+        assert!(!super::super::entry_rules_match(&tsx_only, "src/a.test.ts"));
+
+        let mut jsx_only = PluginResult::default();
+        add_test_regex_entries(&[r"src/.*\.(test|spec)\.jsx$".into()], &mut jsx_only);
+        assert!(super::super::entry_rules_match(&jsx_only, "src/a.spec.jsx"));
+        assert!(!super::super::entry_rules_match(&jsx_only, "src/a.spec.js"));
+
+        let mut top_level_alt = PluginResult::default();
+        add_test_regex_entries(
+            &[
+                r"src/.*\.test\.ts$|lib/.*\.test\.ts$".into(),
+                r"test/.*\.test\.ts$".into(),
+            ],
+            &mut top_level_alt,
+        );
+        assert!(super::super::entry_rules_match(
+            &top_level_alt,
+            "lib/a.test.ts"
+        ));
+        assert!(super::super::entry_rules_match(
+            &top_level_alt,
+            "unit-test/a.test.ts"
+        ));
+    }
+
+    #[test]
+    fn test_regex_array_with_unrecognised_filename_pattern_keeps_defaults() {
+        let mut result = PluginResult::default();
+        add_test_regex_entries(
+            &[r"__tests__/.*\.ts$".into(), r"test/.*\.test.m?ts$".into()],
+            &mut result,
+        );
+        assert!(super::super::entry_rules_match(
+            &result,
+            "__tests__/plain.ts"
+        ));
+        assert!(super::super::entry_rules_match(
+            &result,
+            "src/__tests__/nested.ts"
+        ));
+        assert!(super::super::entry_rules_match(
+            &result,
+            "test/prepare.test.mts"
+        ));
+        assert!(!super::super::entry_rules_match(&result, "src/helper.ts"));
     }
 
     #[test]
     fn test_regex_tsx_extension() {
         assert_eq!(
             test_regex_to_glob(r"src/.*\.test\.tsx?$"),
-            Some("src/**/*.test.{ts,tsx}".to_string())
-        );
-    }
-
-    #[test]
-    fn test_regex_spec_pattern() {
-        assert_eq!(
-            test_regex_to_glob(r"src/.*\.spec\.ts$"),
-            Some("src/**/*.spec.ts".to_string())
+            Some("**/*src/**/*.test.{ts,tsx}".to_string())
         );
     }
 
@@ -1291,7 +1305,7 @@ mod tests {
     fn test_regex_test_or_spec() {
         assert_eq!(
             test_regex_to_glob(r"src/.*(test|spec)\.ts$"),
-            Some("src/**/*.{test,spec}.ts".to_string())
+            Some("**/*src/**/*{test,spec}.ts".to_string())
         );
     }
 
@@ -1300,7 +1314,7 @@ mod tests {
         let source =
             r#"{"testRegex": "src/.*\\.test\\.ts$", "transform": {"^.+\\.tsx?$": "ts-jest"}}"#;
         let plugin = JestPlugin;
-        let result = plugin.resolve_config(
+        let result = plugin.resolve_fixture(
             std::path::Path::new("jest.config.json"),
             source,
             std::path::Path::new("/project"),
@@ -1311,7 +1325,7 @@ mod tests {
         );
         assert_eq!(
             result.entry_patterns,
-            vec!["src/**/*.test.ts", MOCK_ENTRY_PATTERN]
+            vec!["**/*src/**/*.test.ts", MOCK_ENTRY_PATTERN]
         );
     }
 
@@ -1319,7 +1333,7 @@ mod tests {
     fn resolve_config_literal_suffix_test_regex_is_an_entry_pattern() {
         let source = r#"{"testRegex": ".*\\.integration-spec\\.ts$"}"#;
         let plugin = JestPlugin;
-        let result = plugin.resolve_config(
+        let result = plugin.resolve_fixture(
             std::path::Path::new("jest-integration.config.json"),
             source,
             std::path::Path::new("/project"),
@@ -1335,7 +1349,7 @@ mod tests {
     #[test]
     fn resolve_config_without_test_settings_contributes_the_defaults() {
         let plugin = JestPlugin;
-        let result = plugin.resolve_config(
+        let result = plugin.resolve_fixture(
             std::path::Path::new("jest.config.json"),
             r#"{"transform": {}}"#,
             std::path::Path::new("/project"),
@@ -1349,7 +1363,7 @@ mod tests {
     fn resolve_config_json_transform_object_values() {
         let source = r#"{"transform": {"^.+\\.tsx?$": "ts-jest"}}"#;
         let plugin = JestPlugin;
-        let result = plugin.resolve_config(
+        let result = plugin.resolve_fixture(
             std::path::Path::new("jest.config.json"),
             source,
             std::path::Path::new("/project"),
@@ -1390,7 +1404,7 @@ mod tests {
         fs::write(&parent_path, parent_source).unwrap();
 
         let plugin = JestPlugin;
-        let result = plugin.resolve_config(&parent_path, parent_source, root);
+        let result = plugin.resolve_fixture(&parent_path, parent_source, root);
 
         assert!(
             result
@@ -1429,7 +1443,7 @@ mod tests {
         fs::write(&parent_path, parent_source).unwrap();
 
         let plugin = JestPlugin;
-        let result = plugin.resolve_config(&parent_path, parent_source, root);
+        let result = plugin.resolve_fixture(&parent_path, parent_source, root);
 
         assert!(
             result
@@ -1456,7 +1470,7 @@ mod tests {
         fs::write(&parent_path, parent_source).unwrap();
 
         let plugin = JestPlugin;
-        let result = plugin.resolve_config(&parent_path, parent_source, root);
+        let result = plugin.resolve_fixture(&parent_path, parent_source, root);
 
         assert!(
             result
@@ -1499,7 +1513,7 @@ mod tests {
 
         let plugin = JestPlugin;
         let source_a = std::fs::read_to_string(&a_path).unwrap();
-        let result = plugin.resolve_config(&a_path, &source_a, root);
+        let result = plugin.resolve_fixture(&a_path, &source_a, root);
 
         assert!(
             result
@@ -1535,7 +1549,7 @@ mod tests {
         fs::write(&parent_path, parent_source).unwrap();
 
         let plugin = JestPlugin;
-        let result = plugin.resolve_config(&parent_path, parent_source, root);
+        let result = plugin.resolve_fixture(&parent_path, parent_source, root);
 
         assert_eq!(
             result.entry_patterns, DEFAULT_TEST_ENTRY_PATTERNS,
@@ -1566,7 +1580,7 @@ mod tests {
         let source =
             r#"module.exports = { projects: [{ displayName: "foo" }, "<rootDir>/packages/a"] };"#;
         let plugin = JestPlugin;
-        let result = plugin.resolve_config(
+        let result = plugin.resolve_fixture(
             std::path::Path::new("jest.config.js"),
             source,
             std::path::Path::new("/tmp/fallow-jest-projects-nonexistent-zzz"),
@@ -1601,7 +1615,7 @@ mod tests {
             };
         "#;
         let plugin = JestPlugin;
-        let result = plugin.resolve_config(
+        let result = plugin.resolve_fixture(
             std::path::Path::new("jest.config.js"),
             source,
             std::path::Path::new("/project"),
@@ -1660,7 +1674,7 @@ mod tests {
             };
         "#;
         let plugin = JestPlugin;
-        let result = plugin.resolve_config(
+        let result = plugin.resolve_fixture(
             std::path::Path::new("jest.config.js"),
             source,
             std::path::Path::new("/project"),
@@ -1698,7 +1712,7 @@ mod tests {
         fs::write(&parent_path, parent_source).unwrap();
 
         let plugin = JestPlugin;
-        let result = plugin.resolve_config(&parent_path, parent_source, root);
+        let result = plugin.resolve_fixture(&parent_path, parent_source, root);
 
         assert!(
             result
@@ -1726,7 +1740,7 @@ mod tests {
         fs::write(&parent_path, parent_source).unwrap();
 
         let plugin = JestPlugin;
-        let result = plugin.resolve_config(&parent_path, parent_source, root);
+        let result = plugin.resolve_fixture(&parent_path, parent_source, root);
 
         assert!(
             result
@@ -1738,21 +1752,6 @@ mod tests {
             1,
             "no extra deps should be credited from a package.json with no jest key, got: {:?}",
             result.referenced_dependencies,
-        );
-    }
-
-    #[test]
-    fn typescript_config_credits_ts_node_as_the_default_loader() {
-        assert_eq!(
-            ts_config_loader(Path::new("/project/jest.config.ts"), "export default {};"),
-            Some("ts-node".to_string())
-        );
-        assert_eq!(
-            ts_config_loader(
-                Path::new("/project/jest.config.cts"),
-                "module.exports = {};"
-            ),
-            Some("ts-node".to_string())
         );
     }
 
@@ -1785,7 +1784,7 @@ mod tests {
 
     #[test]
     fn resolve_config_credits_the_typescript_config_loader() {
-        let result = JestPlugin.resolve_config(
+        let result = JestPlugin.resolve_fixture(
             Path::new("/project/jest.config.ts"),
             "export default { testEnvironment: 'node' };",
             Path::new("/project"),
@@ -1833,7 +1832,7 @@ mod tests {
         let parent_path = root.join("jest.config.js");
         std::fs::write(&parent_path, &parent_source).unwrap();
 
-        let result = JestPlugin.resolve_config(&parent_path, &parent_source, &root);
+        let result = JestPlugin.resolve_fixture(&parent_path, &parent_source, &root);
 
         for preset in ["outside-preset", "outside-pkg"] {
             assert!(
@@ -1860,7 +1859,7 @@ mod tests {
         let parent_path = root.join("jest.config.js");
         std::fs::write(&parent_path, parent_source).unwrap();
 
-        let result = JestPlugin.resolve_config(&parent_path, parent_source, &root);
+        let result = JestPlugin.resolve_fixture(&parent_path, parent_source, &root);
 
         assert!(
             !result
@@ -1884,7 +1883,7 @@ mod tests {
         let parent_path = root.join("config/jest.config.js");
         std::fs::write(&parent_path, parent_source).unwrap();
 
-        let result = JestPlugin.resolve_config(&parent_path, parent_source, root);
+        let result = JestPlugin.resolve_fixture(&parent_path, parent_source, root);
 
         assert!(
             result
@@ -1909,7 +1908,7 @@ mod tests {
         let parent_path = web.join("jest.config.js");
         std::fs::write(&parent_path, parent_source).unwrap();
 
-        let result = JestPlugin.resolve_config_in_project(&parent_path, parent_source, &web, root);
+        let result = JestPlugin.resolve_project_fixture(&parent_path, parent_source, &web, root);
 
         assert!(
             result
@@ -1931,7 +1930,7 @@ mod tests {
         let parent_path = root.join("jest.config.js");
         std::fs::write(&parent_path, parent_source).unwrap();
 
-        let result = JestPlugin.resolve_config(&parent_path, parent_source, root);
+        let result = JestPlugin.resolve_fixture(&parent_path, parent_source, root);
 
         assert!(
             result
@@ -1953,7 +1952,7 @@ mod tests {
         let parent_path = root.join("jest.config.js");
         std::fs::write(&parent_path, parent_source).unwrap();
 
-        let result = JestPlugin.resolve_config(&parent_path, parent_source, &root);
+        let result = JestPlugin.resolve_fixture(&parent_path, parent_source, &root);
 
         assert!(
             result
@@ -1962,5 +1961,15 @@ mod tests {
             "got: {:?}",
             result.referenced_dependencies,
         );
+    }
+
+    /// A `package.json` that links to a device has no `jest` key.
+    #[test]
+    #[cfg(unix)]
+    fn a_package_json_that_links_to_a_device_has_no_jest_key() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let manifest = dir.path().join("package.json");
+        std::os::unix::fs::symlink("/dev/zero", &manifest).expect("link");
+        assert!(!package_json_has_jest_key(&manifest, dir.path()));
     }
 }

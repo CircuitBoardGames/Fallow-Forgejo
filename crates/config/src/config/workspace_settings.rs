@@ -11,11 +11,12 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
-use globset::GlobMatcher;
+use crate::PathMatcher;
 use rustc_hash::FxHashSet;
 
 use super::dependency_ignore::IgnoreDependencyMatcher;
-use super::glob_validation::compile_path_glob;
+use super::glob_validation::{compile_path_glob, try_compile_matcher};
+use super::plugin_entry_filter::{IgnoredPluginEntry, PluginEntryFilter};
 use crate::workspace::{WorkspaceInfo, WorkspaceSettings};
 
 /// How a settings key selects workspace roots.
@@ -25,7 +26,7 @@ enum Selector {
     Exact(String),
     /// A glob over project-root-relative workspace roots.
     Glob {
-        matcher: GlobMatcher,
+        matcher: PathMatcher,
         /// Path segments without glob characters. A glob with more literal
         /// segments is more specific.
         literal_segments: usize,
@@ -46,7 +47,7 @@ impl Selector {
         if !normalized.contains(['*', '?', '[', '{']) {
             return Some(Self::Exact(normalized));
         }
-        let matcher = compile_path_glob(&normalized).ok()?.compile_matcher();
+        let matcher = try_compile_matcher(&compile_path_glob(&normalized).ok()?).ok()?;
         let literal_segments = normalized
             .split('/')
             .filter(|segment| !segment.contains(['*', '?', '[', '{']))
@@ -79,7 +80,7 @@ impl Selector {
 }
 
 /// Use `/` as the separator and drop a leading `./` and a trailing `/`, so a
-/// key compares with a root as `fallow list --workspaces` prints it.
+/// key compares with a root as `fallow project workspaces` prints it.
 fn normalize_root(path: &str) -> String {
     let path = path.trim().replace('\\', "/");
     let path = path.trim_start_matches("./").trim_end_matches('/');
@@ -96,6 +97,8 @@ struct SettingsKey {
     selector: Option<Selector>,
     ignore_dependencies: IgnoreDependencyMatcher,
     include_entry_exports: Option<bool>,
+    /// The `ignorePluginEntries` items, as written.
+    ignore_plugin_entries: Vec<String>,
 }
 
 /// The effective settings of one discovered workspace.
@@ -107,10 +110,12 @@ struct BoundWorkspace {
     include_entry_exports: Option<bool>,
 }
 
-/// Discovered workspaces with at least one selecting key, deepest root first.
+/// The discovered workspaces of one pass. `owners` gives the position in
+/// `workspaces` of the deepest workspace that holds a path.
 #[derive(Debug, Default)]
 struct BoundWorkspaces {
     workspaces: Vec<BoundWorkspace>,
+    owners: crate::WorkspaceOwners,
 }
 
 /// Compiled `workspaces.settings`.
@@ -148,6 +153,7 @@ impl ResolvedWorkspaceSettings {
                 selector: Selector::new(key),
                 ignore_dependencies: IgnoreDependencyMatcher::compile(&value.ignore_dependencies),
                 include_entry_exports: value.include_entry_exports,
+                ignore_plugin_entries: value.ignore_plugin_entries.clone(),
             })
             .collect();
         Self {
@@ -204,9 +210,6 @@ impl ResolvedWorkspaceSettings {
                 .filter(|(_, key)| key.selector.as_ref().is_some_and(|s| s.selects(&relative)))
                 .map(|(index, _)| index)
                 .collect();
-            if keys.is_empty() {
-                continue;
-            }
             for &index in &keys {
                 selected[index] = true;
             }
@@ -227,14 +230,19 @@ impl ResolvedWorkspaceSettings {
             } else if !was_selected {
                 warn_once(&format!(
                     "workspaces.settings key '{}' selects no workspace; its settings have no \
-                     effect. Use a root as `fallow list --workspaces` prints it.",
+                     effect. Use a root as `fallow project workspaces` prints it.",
                     key.key
                 ));
             }
         }
-        bound.sort_by_key(|workspace| std::cmp::Reverse(workspace.root.components().count()));
+        let owners = crate::WorkspaceOwners::from_roots(
+            bound.iter().map(|workspace| workspace.root.as_path()),
+        );
         if let Ok(mut slot) = self.bound.write() {
-            *slot = Arc::new(BoundWorkspaces { workspaces: bound });
+            *slot = Arc::new(BoundWorkspaces {
+                workspaces: bound,
+                owners,
+            });
         }
     }
 
@@ -288,10 +296,11 @@ impl ResolvedWorkspaceSettings {
         if self.keys.is_empty() {
             return global;
         }
-        self.bound()
-            .workspaces
-            .iter()
-            .find(|workspace| path.starts_with(&workspace.root))
+        let bound = self.bound();
+        bound
+            .owners
+            .owner_of(path)
+            .and_then(|index| bound.workspaces.get(index))
             .and_then(|workspace| workspace.include_entry_exports)
             .unwrap_or(global)
     }
@@ -306,9 +315,9 @@ impl ResolvedWorkspaceSettings {
         }
         let bound = self.bound();
         let Some(workspace) = bound
-            .workspaces
-            .iter()
-            .find(|workspace| path.starts_with(&workspace.root))
+            .owners
+            .owner_of(path)
+            .and_then(|index| bound.workspaces.get(index))
         else {
             return false;
         };
@@ -319,6 +328,64 @@ impl ResolvedWorkspaceSettings {
                 .suppresses(package_name);
         }
         suppressed
+    }
+
+    /// The `ignorePluginEntries` filter for the workspaces of one pass, or
+    /// `None` when no key that selects a workspace sets the field.
+    ///
+    /// The filter does not read the binding of [`Self::bind`], because plugin
+    /// entry discovery runs before the dead-code pass binds the keys.
+    #[must_use]
+    pub fn plugin_entry_filter(
+        &self,
+        root: &Path,
+        workspaces: &[WorkspaceInfo],
+    ) -> Option<PluginEntryFilter> {
+        if self
+            .keys
+            .iter()
+            .all(|key| key.ignore_plugin_entries.is_empty())
+        {
+            return None;
+        }
+        let mut items = Vec::new();
+        let mut first_item = Vec::with_capacity(self.keys.len());
+        for key in self.keys.iter() {
+            first_item.push(items.len());
+            items.extend(
+                key.ignore_plugin_entries
+                    .iter()
+                    .map(|name| IgnoredPluginEntry {
+                        key: key.key.clone(),
+                        name: name.clone(),
+                    }),
+            );
+        }
+        let bound = workspaces
+            .iter()
+            .filter_map(|workspace| {
+                let relative = workspace
+                    .root
+                    .strip_prefix(root)
+                    .ok()?
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                if relative.is_empty() {
+                    return None;
+                }
+                let indices: Vec<usize> = self
+                    .keys
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, key)| key.selector.as_ref().is_some_and(|s| s.selects(&relative)))
+                    .flat_map(|(index, key)| {
+                        first_item[index]..first_item[index] + key.ignore_plugin_entries.len()
+                    })
+                    .collect();
+                Some((workspace.root.clone(), indices))
+            })
+            .collect();
+        PluginEntryFilter::new(items, bound)
     }
 
     /// Forget the hits of an earlier analysis pass.
@@ -340,7 +407,34 @@ impl super::ResolvedConfig {
     }
 }
 
-fn warn_once(message: &str) {
+/// Validate the keys and the glob lists of `workspaces.settings`.
+pub(super) fn validate_settings_globs(
+    settings: &BTreeMap<String, WorkspaceSettings>,
+    errors: &mut Vec<super::glob_validation::GlobValidationError>,
+) {
+    use super::glob_validation::{
+        validate_user_dependency_globs, validate_user_globs, validate_user_plain_globs,
+    };
+    for (key, value) in settings {
+        validate_user_globs(
+            std::slice::from_ref(key),
+            "workspaces.settings (key)",
+            errors,
+        );
+        validate_user_dependency_globs(
+            &value.ignore_dependencies,
+            "workspaces.settings[].ignoreDependencies",
+            errors,
+        );
+        validate_user_plain_globs(
+            &value.ignore_plugin_entries,
+            "workspaces.settings[].ignorePluginEntries",
+            errors,
+        );
+    }
+}
+
+pub(super) fn warn_once(message: &str) {
     static WARNED: OnceLock<Mutex<FxHashSet<String>>> = OnceLock::new();
     let warned = WARNED.get_or_init(|| Mutex::new(FxHashSet::default()));
     if warned
@@ -365,6 +459,7 @@ mod tests {
                     WorkspaceSettings {
                         ignore_dependencies: deps.iter().map(|d| (*d).to_string()).collect(),
                         include_entry_exports: *include,
+                        ignore_plugin_entries: Vec::new(),
                     },
                 )
             })
@@ -381,6 +476,23 @@ mod tests {
                 is_internal_dependency: false,
             })
             .collect()
+    }
+
+    /// A key with escaped braces passes validation on Unix. The `\\` to `/`
+    /// fold turns the escapes into nested brace groups, whose matcher does not
+    /// compile. The key then selects no workspace. Validation on Windows reads
+    /// `\\` as a separator and refuses the key, so the selector never builds.
+    #[test]
+    fn a_key_whose_matcher_does_not_compile_selects_nothing() {
+        let key = format!("a{}b*{}", "\\{".repeat(126), "\\}".repeat(126));
+        let validated =
+            crate::glob_validation::compile_user_glob(&key, "workspaces.settings (key)").is_ok();
+        assert_eq!(validated, !cfg!(windows));
+        if validated {
+            assert!(Selector::new(&key).is_none());
+            let s = settings(&[(key.as_str(), &["lodash"], None)]);
+            assert!(!s.suppresses_dependency_at(Path::new("/p/a/index.ts"), "lodash"));
+        }
     }
 
     #[test]
@@ -433,6 +545,30 @@ mod tests {
         assert!(!s.include_entry_exports_for(nested, false));
         assert!(!s.suppresses_dependency_at(nested, "expo-a"));
         assert!(s.include_entry_exports_for(Path::new("/p/apps/mobile/index.ts"), false));
+    }
+
+    #[test]
+    fn a_nested_workspace_that_no_key_selects_uses_the_global_values() {
+        let root = Path::new("/p");
+        let layout = workspaces(root, &["packages/app", "packages/app/plugin"]);
+        let nested = Path::new("/p/packages/app/plugin/src/a.ts");
+        let parent = Path::new("/p/packages/app/src/a.ts");
+
+        let s = settings(&[("packages/*", &["lodash"], Some(true))]);
+        s.bind(root, &layout);
+        assert!(!s.include_entry_exports_for(nested, false));
+        assert!(!s.suppresses_dependency_at(nested, "lodash"));
+        assert!(s.include_entry_exports_for(parent, false));
+        assert!(s.suppresses_dependency_at(parent, "lodash"));
+
+        let both = settings(&[
+            ("packages/*", &["lodash"], Some(true)),
+            ("packages/app/plugin", &["react"], Some(false)),
+        ]);
+        both.bind(root, &layout);
+        assert!(!both.include_entry_exports_for(nested, true));
+        assert!(both.suppresses_dependency_at(nested, "react"));
+        assert!(!both.suppresses_dependency_at(nested, "lodash"));
     }
 
     #[test]
@@ -520,11 +656,11 @@ mod tests {
     }
 
     #[test]
-    fn workspaces_keeps_the_packages_alias_and_parses_settings_from_toml() {
+    fn workspaces_parses_patterns_and_settings_from_toml() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
             dir.path().join("fallow.toml"),
-            "supportEntry = [\"scripts/*.ts\"]\n\n[workspaces]\npackages = [\"libs/*\"]\n\n\
+            "supportEntry = [\"scripts/*.ts\"]\n\n[workspaces]\npatterns = [\"libs/*\"]\n\n\
              [workspaces.settings.\"packages/*\"]\nincludeEntryExports = true\n\
              ignoreDependencies = [\"lodash\"]\n",
         )

@@ -1,0 +1,43 @@
+---
+source: crates/cli/tests/integration/report_mutation_tests.rs
+expression: body
+---
+## Fallow codebase report
+
+> [!WARNING]
+> **2 findings** found
+
+| Category | Count |
+|----------|------:|
+| [Unused files](https://fallow.tools/docs/rules/unused-file/) | 1 |
+| [Unused exports](https://fallow.tools/docs/rules/unused-export/) | 1 |
+
+---
+
+<details><summary><strong>Unused files (1)</strong></summary>
+
+Files not reachable from any entry point.
+
+| File |
+|------|
+| `src/unused.ts` |
+
+</details>
+
+<details><summary><strong>Unused exports (1)</strong></summary>
+
+Exported symbols with no known consumers.
+
+| File | Line | Export |
+|------|-----:|--------|
+| `src/age.ts` | 5 | `isSenior` |
+
+</details>
+
+
+> [!TIP]
+> Run `fallow fix --dry-run` to preview safe auto-fixes.
+> Intentionally public? Add [`/** @public */`](https://fallow.tools/docs/configuration/suppression/) above exports to preserve them.
+> Add [`// fallow-ignore-next-line`](https://fallow.tools/docs/configuration/suppression/) above a line to suppress a specific finding.
+
+Gates: failed error-severity-findings (1 at or above error).

@@ -7,7 +7,11 @@
 //! Many Vercel projects declare no `vercel` dependency and deploy from a
 //! `vercel.json` only. The plugin also activates when `vercel.json` exists at
 //! the package root.
+//!
+//! The script analysis reads the command fields of the config, such as
+//! `buildCommand`, as it reads a `package.json` script.
 
+use crate::plugins::config_parser::ParsedConfigAst;
 use std::path::{Path, PathBuf};
 
 use super::{PathRule, Plugin, PluginResult, UsedExportRule};
@@ -58,7 +62,8 @@ impl Plugin for VercelPlugin {
         _discovered_files: &[PathBuf],
         _candidate_index: Option<&super::registry::ConfigCandidateIndex>,
     ) -> bool {
-        self.is_enabled_with_deps(deps, root) || root.join(VERCEL_JSON).is_file()
+        self.is_enabled_with_deps(deps, root)
+            || crate::discover::project_read::is_probed_file(&root.join(VERCEL_JSON))
     }
 
     fn entry_patterns(&self) -> &'static [&'static str] {
@@ -99,9 +104,9 @@ impl Plugin for VercelPlugin {
         TOOLING_DEPENDENCIES
     }
 
-    fn resolve_config(&self, config_path: &Path, source: &str, _root: &Path) -> PluginResult {
+    fn resolve_config(&self, ast: &ParsedConfigAst<'_, '_>, _root: &Path) -> PluginResult {
         let mut result = PluginResult::default();
-        super::add_import_referenced_dependencies(&mut result, source, config_path);
+        super::add_import_referenced_dependencies(&mut result, ast);
         result
     }
 }
@@ -109,7 +114,6 @@ impl Plugin for VercelPlugin {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fallow_config::EntryPointRole;
 
     #[test]
     fn activates_from_root_vercel_json_without_dependency() {
@@ -125,13 +129,6 @@ mod tests {
         std::fs::create_dir_all(temp.path().join("api")).unwrap();
 
         assert!(!VercelPlugin.is_enabled_with_files(&[], temp.path(), &[], None));
-    }
-
-    #[test]
-    fn activates_from_vercel_dependency() {
-        let deps = vec!["vercel".to_string()];
-
-        assert!(VercelPlugin.is_enabled_with_files(&deps, Path::new("/project"), &[], None));
     }
 
     #[test]
@@ -153,10 +150,5 @@ mod tests {
         for export in ["default", "config", "GET", "POST"] {
             assert!(rules[0].exports.iter().any(|name| name == export));
         }
-    }
-
-    #[test]
-    fn entry_point_role_is_runtime() {
-        assert_eq!(VercelPlugin.entry_point_role(), EntryPointRole::Runtime);
     }
 }

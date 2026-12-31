@@ -6,7 +6,7 @@ use fallow_types::results::BoundaryCallViolation;
 
 use crate::discover::FileId;
 use crate::graph::{ModuleGraph, ModuleNode};
-use crate::suppress::{IssueKind, SuppressionContext};
+use crate::suppress::{Rule, SuppressionContext};
 
 use super::security::CalleePattern;
 use super::{LineOffsetsMap, byte_offset_to_line_col};
@@ -15,9 +15,11 @@ use super::{LineOffsetsMap, byte_offset_to_line_col};
 /// `boundaries.calls.forbidden`.
 ///
 /// A callee use is a call or a `new` expression. Each one is matched against
-/// the zone's patterns twice: on the written path (`cp.exec`, `console.log`)
-/// and on an import-resolved canonical path (`child_process.exec` for `import { exec } from "node:child_process"`
-/// or a namespace/default import of the package). Canonicalization only uses
+/// the zone's patterns on the written path (`cp.exec`, `console.log`), on the
+/// path with leading `globalThis.` prefixes stripped (`Math.random` for
+/// `globalThis.Math.random`), and on an import-resolved canonical path
+/// (`child_process.exec` for `import { exec } from "node:child_process"` or a
+/// namespace/default import of the package). Canonicalization only uses
 /// real import provenance from bare specifiers; relative sources are skipped
 /// because zone-to-zone calls are the import rules' job. Unzoned files are
 /// unrestricted, consistent with the import rules; `coverage.requireAllFiles`
@@ -40,7 +42,7 @@ pub fn find_boundary_call_violations(
     let mut zone_file_counts = boundary_call_zone_file_counts(&patterns_by_zone);
 
     let mut violations = Vec::new();
-    for node in &graph.modules {
+    for node in graph.modules() {
         let Some((zone, patterns, module)) = boundary_call_scan_target(
             node,
             config,
@@ -60,7 +62,7 @@ pub fn find_boundary_call_violations(
         ));
     }
 
-    warn_empty_boundary_call_zones(&zone_file_counts);
+    warn_empty_boundary_call_zones(config, &zone_file_counts);
     violations
 }
 
@@ -118,21 +120,24 @@ fn boundary_call_violations_for_module(
     suppressions: &SuppressionContext<'_>,
     line_offsets_by_file: &LineOffsetsMap<'_>,
 ) -> Vec<BoundaryCallViolation> {
-    if suppressions.is_file_suppressed(node.file_id, IssueKind::BoundaryViolation) {
+    if suppressions.is_file_suppressed(node.file_id, Rule::BoundaryCallViolation) {
         return Vec::new();
     }
 
     let mut violations = Vec::new();
     for callee_use in &module.callee_uses {
-        let Some(pattern) = first_matching_pattern(patterns, &callee_use.callee_path, module)
-        else {
+        let Some(pattern) = first_matching_pattern(
+            patterns,
+            fallow_security::WrittenCallee::of_callee_use(callee_use),
+            module,
+        ) else {
             continue;
         };
         let callee = display_callee(callee_use);
         for &span_start in &callee_use.span_starts {
             let (line, col) =
                 byte_offset_to_line_col(line_offsets_by_file, node.file_id, span_start);
-            if suppressions.is_suppressed(node.file_id, line, IssueKind::BoundaryViolation) {
+            if suppressions.is_suppressed(node.file_id, line, Rule::BoundaryCallViolation) {
                 continue;
             }
             violations.push(BoundaryCallViolation {
@@ -148,15 +153,26 @@ fn boundary_call_violations_for_module(
     violations
 }
 
-fn warn_empty_boundary_call_zones(zone_file_counts: &FxHashMap<&str, usize>) {
+fn warn_empty_boundary_call_zones(
+    config: &ResolvedConfig,
+    zone_file_counts: &FxHashMap<&str, usize>,
+) {
     for (zone, count) in zone_file_counts {
-        if *count == 0 {
-            tracing::warn!(
-                "boundaries.calls.forbidden references zone '{zone}', but no analyzed file \
-                 classified into that zone; forbidden-call rules only apply to files matched \
-                 by a zone's patterns"
-            );
+        if *count != 0 {
+            continue;
         }
+        if config.production() && config.boundaries.production_excluded_zones.contains(zone) {
+            tracing::debug!(
+                "boundaries.calls.forbidden references zone '{zone}', which matched 0 files \
+                 because production mode excludes its files"
+            );
+            continue;
+        }
+        tracing::warn!(
+            "boundaries.calls.forbidden references zone '{zone}', but no analyzed file \
+             classified into that zone; forbidden-call rules only apply to files matched \
+             by a zone's patterns"
+        );
     }
 }
 
@@ -172,17 +188,33 @@ pub(super) fn display_callee(callee_use: &CalleeUse) -> String {
     }
 }
 
-/// First pattern (in config order) matching the written callee path or its
-/// import-resolved canonical form.
-fn first_matching_pattern<'p>(
+/// First pattern (in config order) matching the written callee path, the path
+/// with leading `globalThis.` prefixes stripped (when `globalThis` is not a
+/// value import in `module`), or its import-resolved canonical form.
+pub(super) fn first_matching_pattern<'p, 'c>(
     patterns: &'p [CalleePattern],
-    callee_path: &str,
+    callee: impl Into<fallow_security::WrittenCallee<'c>>,
     module: &ModuleInfo,
 ) -> Option<&'p CalleePattern> {
+    let callee = callee.into();
+    let callee_path = callee.path();
     if let Some(pattern) = patterns.iter().find(|p| p.matches(callee_path)) {
         return Some(pattern);
     }
-    let canonical = canonical_callee_path(module, callee_path)?;
+    let mut stripped = callee_path;
+    while let Some(next) = stripped.strip_prefix("globalThis.") {
+        stripped = next;
+    }
+    if stripped != callee_path
+        && !module
+            .imports
+            .iter()
+            .any(|import| !import.is_type_only && import.local_name() == "globalThis")
+        && let Some(pattern) = patterns.iter().find(|p| p.matches(stripped))
+    {
+        return Some(pattern);
+    }
+    let canonical = canonical_callee_path(module, callee)?;
     patterns.iter().find(|p| p.matches(&canonical))
 }
 
@@ -198,8 +230,18 @@ fn first_matching_pattern<'p>(
 /// Relative, root-relative, and `#`-alias sources return `None` (project
 /// internals are governed by the import rules), as do type-only imports
 /// (their binding cannot be a runtime callee) and unmatched leading segments
-/// (globals like `console` match on the written path instead).
-pub(super) fn canonical_callee_path(module: &ModuleInfo, callee_path: &str) -> Option<String> {
+/// (globals like `console` match on the written path instead). A callee whose
+/// root resolves to a local binding with the name of an import returns `None`,
+/// because the call does not use the import.
+pub(super) fn canonical_callee_path<'c>(
+    module: &ModuleInfo,
+    callee: impl Into<fallow_security::WrittenCallee<'c>>,
+) -> Option<String> {
+    let callee = callee.into();
+    if callee.root_local() {
+        return None;
+    }
+    let callee_path = callee.path();
     let (head, rest) = match callee_path.split_once('.') {
         Some((head, rest)) => (head, Some(rest)),
         None => (callee_path, None),
@@ -208,7 +250,7 @@ pub(super) fn canonical_callee_path(module: &ModuleInfo, callee_path: &str) -> O
     let import = module
         .imports
         .iter()
-        .find(|import| import.local_name == head)?;
+        .find(|import| import.local_name() == head)?;
     if import.is_type_only {
         return None;
     }
@@ -218,7 +260,7 @@ pub(super) fn canonical_callee_path(module: &ModuleInfo, callee_path: &str) -> O
     }
     let source = source.strip_prefix("node:").unwrap_or(source);
 
-    match &import.imported_name {
+    match import.imported_name() {
         ImportedName::Named(imported) => Some(match rest {
             Some(rest) => format!("{source}.{imported}.{rest}"),
             None => format!("{source}.{imported}"),

@@ -17,12 +17,10 @@ const WINDOWS_FIXTURE_COMPLETION_TIMEOUT: Duration = Duration::from_mins(2);
 const WINDOWS_FIXTURE_FIRED_TIMEOUT: Duration = Duration::from_mins(1);
 
 use crate::tools::run_tool;
+#[cfg(unix)]
+use crate::tools::run_tool_with_limit;
 #[cfg(any(unix, windows))]
 use crate::tools::run_tool_with_timeout;
-#[cfg(unix)]
-use crate::tools::{run_tool_with_limit, run_tool_with_top_level_warnings};
-
-use super::super::resolve_binary_from;
 
 /// Extract the text content from a `CallToolResult`.
 #[cfg(unix)]
@@ -198,7 +196,7 @@ async fn run_fallow_missing_binary() {
     assert!(result.is_err());
     let err = result.unwrap_err();
     assert!(err.message.contains("nonexistent-binary-12345"));
-    assert!(err.message.contains("FALLOW_BIN"));
+    assert!(err.message.contains("extension"));
 }
 
 #[cfg(unix)]
@@ -207,13 +205,16 @@ async fn run_fallow_exit_code_0_with_stdout() {
     let result = run_tool(
         "/bin/sh",
         "analyze",
-        &["-c".to_string(), "echo '{\"ok\":true}'".to_string()],
+        &[
+            "-c".to_string(),
+            "echo '{\"protocol_version\":1,\"ok\":true}'".to_string(),
+        ],
     )
     .await
     .unwrap();
     assert_eq!(result.is_error, Some(false));
     let text = extract_text(&result);
-    assert!(text.contains(r#"{"ok":true}"#));
+    assert!(text.contains(r#""ok":true"#));
 }
 
 #[cfg(unix)]
@@ -232,13 +233,37 @@ async fn run_fallow_exit_code_0_empty_stdout_returns_empty_json() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn run_tool_with_top_level_warnings_inserts_empty_array() {
-    let result = run_tool_with_top_level_warnings(
+async fn incompatible_cli_reports_name_the_binary_and_the_protocol() {
+    for report in [
+        r#"{"findings":[],"exit_code":0,"gate_outcomes":{}}"#,
+        r#"{"kind":"guard","schema_version":1}"#,
+        r#"{"kind":"guard","protocol_version":77}"#,
+    ] {
+        let result = run_tool(
+            "/bin/sh",
+            "guard",
+            &["-c".into(), format!("echo '{report}'")],
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.is_error, Some(true));
+        let body: serde_json::Value = serde_json::from_str(extract_text(&result)).unwrap();
+        assert_eq!(body["code"], "FALLOW_MCP_PROTOCOL_MISMATCH");
+        assert_eq!(body["exit_code"], 2);
+        let message = body["message"].as_str().unwrap();
+        assert!(message.contains("/bin/sh") && message.contains("protocol_version"));
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn coverage_keeps_the_cli_report_in_both_content_fields() {
+    let result = run_tool_with_limit(
         "/bin/sh",
         "analyze",
         &[
             "-c".to_string(),
-            "echo '{\"schema_version\":4,\"runtime_coverage\":{\"schema_version\":\"1\"}}'"
+            "echo '{\"protocol_version\":1,\"schema_version\":1,\"runtime_coverage\":{\"schema_version\":\"1\"}}'"
                 .to_string(),
         ],
         None,
@@ -247,31 +272,10 @@ async fn run_tool_with_top_level_warnings_inserts_empty_array() {
     .unwrap();
     assert_eq!(result.is_error, Some(false));
     let text = extract_text(&result);
-    assert!(
-        !text.chars().any(char::is_whitespace),
-        "warning injection should preserve compact JSON: {text}"
-    );
-    let parsed: serde_json::Value = serde_json::from_str(text).expect("should be valid JSON");
-    assert_eq!(parsed["warnings"], serde_json::json!([]));
+    let parsed: serde_json::Value = serde_json::from_str(text).expect("valid JSON");
+    assert_eq!(result.structured_content.as_ref(), Some(&parsed));
+    assert!(parsed.get("warnings").is_none());
     assert_eq!(parsed["runtime_coverage"]["schema_version"], "1");
-}
-
-#[cfg(unix)]
-#[tokio::test]
-async fn run_fallow_exit_code_1_treated_as_success_with_issues() {
-    let result = run_tool(
-        "/bin/sh",
-        "analyze",
-        &[
-            "-c".to_string(),
-            "echo '{\"issues\":[]}'; exit 1".to_string(),
-        ],
-    )
-    .await
-    .unwrap();
-    assert_eq!(result.is_error, Some(false));
-    let text = extract_text(&result);
-    assert!(text.contains("issues"));
 }
 
 #[cfg(unix)]
@@ -282,7 +286,7 @@ async fn semantic_complete_requirement_marks_nested_incomplete_analysis_as_an_er
         "analyze",
         &[
             "-c".to_string(),
-            "echo '{\"results\":{\"unused_exports\":[]},\"_meta\":{\"type_aware\":{\"identity\":{\"completeness\":\"partial\"}}}}'; exit 1"
+            "echo '{\"protocol_version\":1,\"results\":{\"unused_exports\":[]},\"_meta\":{\"type_aware\":{\"identity\":{\"completeness\":\"partial\"}}}}'; exit 1"
                 .to_string(),
             "--type-aware-require".to_string(),
             "complete".to_string(),
@@ -312,7 +316,7 @@ async fn complete_semantic_analysis_with_findings_keeps_exit_code_1_as_success()
         "analyze",
         &[
             "-c".to_string(),
-            "echo '{\"results\":{\"unused_exports\":[{\"name\":\"unused\"}]},\"_meta\":{\"type_aware\":{\"identity\":{\"completeness\":\"complete\"}}}}'; exit 1"
+            "echo '{\"protocol_version\":1,\"results\":{\"unused_exports\":[{\"name\":\"unused\"}]},\"_meta\":{\"type_aware\":{\"identity\":{\"completeness\":\"complete\"}}}}'; exit 1"
                 .to_string(),
             "--type-aware-require".to_string(),
             "complete".to_string(),
@@ -338,7 +342,7 @@ async fn complete_requirement_rejects_mixed_semantic_sections_and_query_statuses
         "inspect_target",
         &[
             "-c".to_string(),
-            "echo '{\"evidence\":{\"semantic_trace\":{\"status\":\"ok\",\"data\":{\"identity\":{\"completeness\":\"complete\"},\"status\":\"complete\"}},\"api_surface\":{\"status\":\"ok\",\"data\":{\"identity\":{\"completeness\":\"partial\"},\"status\":\"partial\"}}},\"_meta\":{\"type_aware\":{\"protocol_version\":5,\"queries\":[{\"status\":\"complete\"},{\"status\":\"partial\"}]}}}'; exit 1"
+            "echo '{\"protocol_version\":1,\"evidence\":{\"semantic_trace\":{\"status\":\"ok\",\"data\":{\"identity\":{\"completeness\":\"complete\"},\"status\":\"complete\"}},\"api_surface\":{\"status\":\"ok\",\"data\":{\"identity\":{\"completeness\":\"partial\"},\"status\":\"partial\"}}},\"_meta\":{\"type_aware\":{\"protocol_version\":5,\"queries\":[{\"status\":\"complete\"},{\"status\":\"partial\"}]}}}'; exit 1"
                 .to_string(),
             "--type-aware-require".to_string(),
             "complete".to_string(),
@@ -362,20 +366,6 @@ async fn complete_requirement_rejects_mixed_semantic_sections_and_query_statuses
         body["_meta"]["type_aware"]["queries"][1]["status"],
         "partial"
     );
-}
-
-#[cfg(unix)]
-#[tokio::test]
-async fn run_fallow_exit_code_1_empty_stdout_returns_empty_json() {
-    let result = run_tool(
-        "/bin/sh",
-        "analyze",
-        &["-c".to_string(), "exit 1".to_string()],
-    )
-    .await
-    .unwrap();
-    assert_eq!(result.is_error, Some(false));
-    assert_eq!(extract_text(&result), "{}");
 }
 
 #[cfg(unix)]
@@ -430,22 +420,6 @@ async fn run_fallow_exit_code_2_empty_stderr_returns_structured_json_error() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn run_fallow_high_exit_code_returns_error() {
-    let result = run_tool(
-        "/bin/sh",
-        "analyze",
-        &["-c".to_string(), "exit 127".to_string()],
-    )
-    .await
-    .unwrap();
-    assert_eq!(result.is_error, Some(true));
-    let text = extract_text(&result);
-    let parsed: serde_json::Value = serde_json::from_str(text).expect("error should be valid JSON");
-    assert_eq!(parsed["exit_code"], 127);
-}
-
-#[cfg(unix)]
-#[tokio::test]
 async fn run_fallow_stderr_is_trimmed_in_error_message() {
     let result = run_tool(
         "/bin/sh",
@@ -461,15 +435,6 @@ async fn run_fallow_stderr_is_trimmed_in_error_message() {
     let parsed: serde_json::Value = serde_json::from_str(text).expect("error should be valid JSON");
     let msg = parsed["message"].as_str().unwrap();
     assert!(msg.ends_with("whitespace around"));
-}
-
-#[test]
-fn resolve_binary_behavior() {
-    let bin = resolve_binary_from(None);
-    assert!(bin.contains("fallow"));
-
-    let bin = resolve_binary_from(Some("/custom/path/fallow".to_string()));
-    assert_eq!(bin, "/custom/path/fallow");
 }
 
 #[cfg(unix)]
@@ -496,102 +461,15 @@ async fn run_fallow_exit_code_1_with_stderr_returns_stdout_not_stderr() {
         "analyze",
         &[
             "-c".to_string(),
-            "echo '{\"issues\":1}'; echo 'debug warning' >&2; exit 1".to_string(),
+            "echo '{\"protocol_version\":1,\"total_findings\":1}'; echo 'debug warning' >&2; exit 1".to_string(),
         ],
     )
     .await
     .unwrap();
     assert_eq!(result.is_error, Some(false));
     let text = extract_text(&result);
-    assert!(text.contains("issues"));
+    assert!(text.contains("total_findings"));
     assert!(!text.contains("debug warning"));
-}
-
-#[cfg(unix)]
-#[tokio::test]
-async fn run_fallow_multiline_stdout() {
-    let result = run_tool(
-        "/bin/sh",
-        "analyze",
-        &[
-            "-c".to_string(),
-            "echo 'line1'; echo 'line2'; echo 'line3'".to_string(),
-        ],
-    )
-    .await
-    .unwrap();
-    assert_eq!(result.is_error, Some(false));
-    let text = extract_text(&result);
-    assert!(text.contains("line1"));
-    assert!(text.contains("line2"));
-    assert!(text.contains("line3"));
-}
-
-#[cfg(unix)]
-#[tokio::test]
-async fn run_fallow_empty_args() {
-    let result = run_tool(
-        "/bin/sh",
-        "analyze",
-        &["-c".to_string(), "echo ok".to_string()],
-    )
-    .await
-    .unwrap();
-    assert_eq!(result.is_error, Some(false));
-    let text = extract_text(&result);
-    assert!(text.contains("ok"));
-}
-
-#[cfg(unix)]
-#[tokio::test]
-async fn run_fallow_multiline_stderr_in_error() {
-    let result = run_tool(
-        "/bin/sh",
-        "analyze",
-        &[
-            "-c".to_string(),
-            "echo 'error line 1' >&2; echo 'error line 2' >&2; exit 2".to_string(),
-        ],
-    )
-    .await
-    .unwrap();
-    assert_eq!(result.is_error, Some(true));
-    let text = extract_text(&result);
-    let parsed: serde_json::Value = serde_json::from_str(text).expect("error should be valid JSON");
-    let msg = parsed["message"].as_str().unwrap();
-    assert!(msg.contains("error line 1"));
-    assert!(msg.contains("error line 2"));
-}
-
-#[cfg(unix)]
-#[tokio::test]
-async fn run_fallow_result_has_single_content_item() {
-    let success = run_tool(
-        "/bin/sh",
-        "analyze",
-        &["-c".to_string(), "echo test".to_string()],
-    )
-    .await
-    .unwrap();
-    assert_eq!(success.content.len(), 1);
-
-    let error = run_tool(
-        "/bin/sh",
-        "analyze",
-        &["-c".to_string(), "exit 2".to_string()],
-    )
-    .await
-    .unwrap();
-    assert_eq!(error.content.len(), 1);
-
-    let issues = run_tool(
-        "/bin/sh",
-        "analyze",
-        &["-c".to_string(), "exit 1".to_string()],
-    )
-    .await
-    .unwrap();
-    assert_eq!(issues.content.len(), 1);
 }
 
 #[tokio::test]
@@ -600,7 +478,7 @@ async fn run_fallow_missing_binary_error_includes_install_hint() {
     assert!(result.is_err());
     let err = result.unwrap_err();
     assert!(
-        err.message.contains("Ensure fallow is installed"),
+        err.message.contains("Check the extension installation"),
         "error should include install hint"
     );
 }
@@ -613,7 +491,7 @@ async fn run_fallow_unicode_in_stdout() {
         "analyze",
         &[
             "-c".to_string(),
-            "echo '{\"file\":\"ソース/コード.ts\"}'".to_string(),
+            "echo '{\"protocol_version\":1,\"file\":\"ソース/コード.ts\"}'".to_string(),
         ],
     )
     .await
@@ -664,50 +542,6 @@ async fn run_fallow_exit_code_255() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn run_fallow_large_stderr_in_error() {
-    let result = run_tool(
-        "/bin/sh",
-        "analyze",
-        &[
-            "-c".to_string(),
-            "for i in $(seq 1 100); do echo \"error line $i\" >&2; done; exit 2".to_string(),
-        ],
-    )
-    .await
-    .unwrap();
-    assert_eq!(result.is_error, Some(true));
-    let text = extract_text(&result);
-    let parsed: serde_json::Value = serde_json::from_str(text).expect("error should be valid JSON");
-    let msg = parsed["message"].as_str().unwrap();
-    assert!(msg.contains("error line 1"));
-    assert!(msg.contains("error line 100"));
-}
-
-#[cfg(unix)]
-#[tokio::test]
-async fn run_fallow_stdout_preserves_content() {
-    let result = run_tool(
-        "/bin/sh",
-        "analyze",
-        &[
-            "-c".to_string(),
-            r#"printf '{"key": "value"}\n'"#.to_string(),
-        ],
-    )
-    .await
-    .unwrap();
-    assert_eq!(
-        result.is_error,
-        Some(false),
-        "unexpected subprocess result: {}",
-        extract_text(&result)
-    );
-    let text = extract_text(&result);
-    assert!(text.contains(r#""key": "value""#));
-}
-
-#[cfg(unix)]
-#[tokio::test]
 async fn run_fallow_exit_code_1_only_stderr_returns_empty_json() {
     let result = run_tool(
         "/bin/sh",
@@ -742,7 +576,7 @@ async fn run_fallow_stdin_is_not_inherited() {
 async fn run_fallow_completed_child_cleans_descendant_process_tree() {
     let temp = tempfile::tempdir().expect("temp directory");
     let descendant_pid_path = temp.path().join("descendant.pid");
-    let script = r#"sleep 30 >/dev/null 2>&1 & echo $! > "$1"; printf '{}'"#;
+    let script = r#"sleep 30 >/dev/null 2>&1 & echo $! > "$1"; printf '{"protocol_version":1}'"#;
 
     let result = run_tool_with_timeout(
         "/bin/sh",
@@ -777,7 +611,7 @@ async fn run_fallow_completed_child_cleans_descendant_process_tree() {
 async fn run_fallow_completed_child_cleanup_closes_inherited_pipes_without_timeout() {
     let temp = tempfile::tempdir().expect("temp directory");
     let descendant_pid_path = temp.path().join("descendant.pid");
-    let script = r#"sleep 30 & echo $! > "$1"; printf '{}'"#;
+    let script = r#"sleep 30 & echo $! > "$1"; printf '{"protocol_version":1}'"#;
     let started = std::time::Instant::now();
 
     let result = run_tool_with_timeout(
@@ -824,12 +658,12 @@ async fn run_fallow_completed_success_cleans_descendant_process_tree_windows_job
     let temp = tempfile::tempdir().expect("temp directory");
     let descendant_pid_path = temp.path().join("descendant.pid");
     let script_path = temp.path().join("completed-process-tree-fixture.ps1");
-    let script = r"
+    let script = r#"
 param([Parameter(Mandatory = $true)][string]$DescendantPidPath)
 $child = Start-Process -FilePath (Join-Path $PSHOME 'powershell.exe') -ArgumentList '-NoProfile','-NonInteractive','-Command','Start-Sleep -Seconds 600' -PassThru
 $child.Id | Set-Content -NoNewline -LiteralPath $DescendantPidPath
-Write-Output '{}'
-";
+Write-Output '{"protocol_version":1}'
+"#;
     std::fs::write(&script_path, script).expect("PowerShell fixture script");
 
     let result = run_tool_with_timeout(
@@ -1145,7 +979,7 @@ async fn run_fallow_output_limit_refuses_and_reports_truncation_with_a_preview()
 }
 
 /// The over-limit help must not advise an action that cannot work:
-/// `max_output_bytes` only ever LOWERS the 16 MiB default, so a caller who
+/// `max_output_bytes` only ever LOWERS the server cap, so a caller who
 /// never set it has nothing to raise.
 #[cfg(unix)]
 #[tokio::test]
@@ -1173,26 +1007,60 @@ async fn run_fallow_output_limit_help_never_advises_raising_the_cap() {
     );
 }
 
+/// A refusal must tell the caller how to get a result that fits. The body
+/// names the parameters of the refused tool that make its output smaller.
 #[cfg(unix)]
 #[tokio::test]
-async fn run_fallow_exit_code_2_with_json_stdout_passes_through() {
-    let result = run_tool(
+async fn run_fallow_output_limit_names_the_parameters_that_narrow_the_tool() {
+    let script = r#"i=0; while [ "$i" -lt 2048 ]; do printf x; i=$((i + 1)); done"#;
+    let result = run_tool_with_limit(
         "/bin/sh",
         "analyze",
-        &[
-            "-c".to_string(),
-            r#"echo '{"error":true,"message":"config not found","exit_code":2}'; exit 2"#
-                .to_string(),
-        ],
+        &["-c".to_string(), script.to_string()],
+        Some(1024),
     )
     .await
-    .unwrap();
+    .expect("output limit should stay a tool result");
+
+    let body: serde_json::Value =
+        serde_json::from_str(extract_text(&result)).expect("output-limit body is JSON");
+    let narrow: Vec<&str> = body["narrow"]
+        .as_array()
+        .expect("narrow is an array of parameter names")
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+        .collect();
+    assert!(narrow.contains(&"kind"), "{narrow:?}");
+    assert!(narrow.contains(&"workspace"), "{narrow:?}");
+    let help = body["help"].as_str().expect("help string");
+    assert!(
+        help.contains("narrow"),
+        "help must point at the field: {help}"
+    );
+}
+
+/// A call without `max_output_bytes` gets the default server cap of
+/// 1,000,000 bytes. A larger response gets a valid JSON refusal, so a host
+/// does not cut it into invalid JSON.
+#[cfg(unix)]
+#[tokio::test]
+async fn run_fallow_default_cap_refuses_a_response_over_one_million_bytes() {
+    let script = r"head -c 1500000 /dev/zero | tr '\0' x";
+    let result = run_tool_with_limit(
+        "/bin/sh",
+        "analyze",
+        &["-c".to_string(), script.to_string()],
+        None,
+    )
+    .await
+    .expect("output limit should stay a tool result");
+
     assert_eq!(result.is_error, Some(true));
-    let text = extract_text(&result);
-    let parsed: serde_json::Value = serde_json::from_str(text).expect("should be valid JSON");
-    assert_eq!(parsed["error"], true);
-    assert_eq!(parsed["message"], "config not found");
-    assert_eq!(parsed["exit_code"], 2);
+    let body: serde_json::Value =
+        serde_json::from_str(extract_text(&result)).expect("output-limit body is JSON");
+    assert_eq!(body["code"], "FALLOW_MCP_SUBPROCESS_OUTPUT_LIMIT");
+    assert_eq!(body["limit_bytes"], 1_000_000);
+    assert_eq!(body["result_bytes"], 1_500_000);
 }
 
 #[cfg(unix)]

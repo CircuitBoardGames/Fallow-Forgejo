@@ -57,7 +57,7 @@ fn assert_bundle_boundary_modules_are_traversed(
 fn react_router_route_config_root_and_route_exports_are_covered() {
     let root = fixture_path("react-router-conventions");
     let config = create_config(root.clone());
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    let results = crate::run(&config).expect("analysis should succeed");
     assert_bundle_boundary_modules_are_traversed(&root, &results);
 
     let unused_files = collect_unused_files(&root, &results);
@@ -99,7 +99,7 @@ fn react_router_route_config_root_and_route_exports_are_covered() {
 fn react_router_generated_route_type_imports_are_not_unresolved() {
     let root = fixture_path("react-router-conventions");
     let config = create_config(root.clone());
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    let results = crate::run(&config).expect("analysis should succeed");
     let unresolved = collect_unresolved_imports(&root, &results);
 
     assert!(
@@ -120,7 +120,7 @@ fn react_router_generated_route_type_imports_are_not_unresolved() {
 fn remix_root_and_client_data_exports_are_covered() {
     let root = fixture_path("remix-conventions");
     let config = create_config(root.clone());
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    let results = crate::run(&config).expect("analysis should succeed");
     assert_bundle_boundary_modules_are_traversed(&root, &results);
 
     let unused_exports = collect_unused_exports(&root, &results);
@@ -156,7 +156,7 @@ fn remix_root_and_client_data_exports_are_covered() {
 fn remix_generated_route_type_imports_are_not_unresolved() {
     let root = fixture_path("remix-conventions");
     let config = create_config(root.clone());
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    let results = crate::run(&config).expect("analysis should succeed");
     let unresolved = collect_unresolved_imports(&root, &results);
 
     assert!(
@@ -171,7 +171,7 @@ fn remix_generated_route_type_imports_are_not_unresolved() {
 fn react_router_route_config_discovers_modules_outside_routes_dir() {
     let root = fixture_path("react-router-config-routes");
     let config = create_config(root.clone());
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    let results = crate::run(&config).expect("analysis should succeed");
 
     let unused_files = collect_unused_files(&root, &results);
     for expected_used_file in [
@@ -221,10 +221,38 @@ fn react_router_route_config_discovers_modules_outside_routes_dir() {
 }
 
 #[test]
+fn react_router_route_config_follows_imported_route_arrays() {
+    let root = fixture_path("react-router-split-route-config");
+    let config = create_config(root.clone());
+    let results = crate::run(&config).expect("analysis should succeed");
+
+    let unused_files = collect_unused_files(&root, &results);
+    for expected_used_file in [
+        "app/direct.tsx",
+        "app/marketing/home.tsx",
+        "app/marketing/about.tsx",
+        "app/account/layout.tsx",
+        "app/account/login.tsx",
+        "app/admin/page.tsx",
+        "app/sections/page.tsx",
+        "app/(app)/items/[id]/page.tsx",
+    ] {
+        assert!(
+            !unused_files.iter().any(|path| path == expected_used_file),
+            "{expected_used_file} should be treated as framework-used, unused files: {unused_files:?}"
+        );
+    }
+    assert!(
+        unused_files.iter().any(|path| path == "app/not-routed.tsx"),
+        "plain file outside the route config should stay unused, unused files: {unused_files:?}"
+    );
+}
+
+#[test]
 fn react_router_custom_app_directory_keeps_src_routes_alive() {
     let root = fixture_path("react-router-src-app");
     let config = create_config(root.clone());
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    let results = crate::run(&config).expect("analysis should succeed");
 
     let unused_files = collect_unused_files(&root, &results);
     for expected_used_file in [
@@ -273,7 +301,7 @@ fn react_router_custom_app_directory_keeps_src_routes_alive() {
 fn react_router_flat_routes_custom_root_is_framework_used() {
     let root = fixture_path("react-router-flat-routes-root");
     let config = create_config(root.clone());
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    let results = crate::run(&config).expect("analysis should succeed");
 
     let unused_files = collect_unused_files(&root, &results);
     assert!(
@@ -316,7 +344,7 @@ fn collect_unused_dependency_names(results: &fallow_core::results::AnalysisResul
 fn react_router_default_entry_server_credits_isbot() {
     let root = fixture_path("react-router-default-entry-server");
     let config = create_config(root);
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    let results = crate::run(&config).expect("analysis should succeed");
 
     let unused_deps = collect_unused_dependency_names(&results);
     assert!(
@@ -329,11 +357,117 @@ fn react_router_default_entry_server_credits_isbot() {
 fn react_router_authored_entry_server_does_not_credit_isbot() {
     let root = fixture_path("react-router-authored-entry-server");
     let config = create_config(root);
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    let results = crate::run(&config).expect("analysis should succeed");
 
     let unused_deps = collect_unused_dependency_names(&results);
     assert!(
         unused_deps.iter().any(|name| name == "isbot"),
         "an authored server entry without an isbot import leaves isbot unused: {unused_deps:?}"
+    );
+}
+
+fn collect_unused_exports_with_entry_exports(fixture: &str) -> Vec<(String, String)> {
+    let root = fixture_path(fixture);
+    let mut config = create_config(root.clone());
+    config.runtime = config
+        .runtime
+        .with(fallow_config::ResolvedConfigFlags::INCLUDE_ENTRY_EXPORTS);
+    let results = crate::run(&config).expect("analysis should succeed");
+    collect_unused_exports(&root, &results)
+}
+
+#[test]
+fn react_router_entry_server_exports_are_framework_used() {
+    let unused = collect_unused_exports_with_entry_exports("react-router-entry-server-exports");
+
+    for export in [
+        "default",
+        "streamTimeout",
+        "handleError",
+        "handleDataRequest",
+        "instrumentations",
+        "unstable_instrumentations",
+    ] {
+        assert!(
+            !has_unused_export(&unused, "app/entry.server.tsx", export),
+            "React Router reads `{export}` from entry.server, found: {unused:?}"
+        );
+    }
+    assert!(
+        has_unused_export(&unused, "app/entry.server.tsx", "strayServerHelper"),
+        "a non-convention entry.server export stays reported, found: {unused:?}"
+    );
+}
+
+#[test]
+fn remix_entry_server_exports_are_framework_used() {
+    let unused = collect_unused_exports_with_entry_exports("remix-entry-server-exports");
+
+    for export in [
+        "default",
+        "streamTimeout",
+        "handleError",
+        "handleDataRequest",
+    ] {
+        assert!(
+            !has_unused_export(&unused, "app/entry.server.tsx", export),
+            "Remix reads `{export}` from entry.server, found: {unused:?}"
+        );
+    }
+    assert!(
+        has_unused_export(&unused, "app/entry.server.tsx", "strayServerHelper"),
+        "a non-convention entry.server export stays reported, found: {unused:?}"
+    );
+}
+
+/// React Router writes a `+types` directory beside each route module, so a
+/// nested route can import the types of a parent layout route with
+/// `../+types/layout`.
+#[test]
+fn react_router_parent_route_type_imports_are_not_unresolved() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let root = dir.path().canonicalize().expect("canonical temp dir");
+    let write = |relative: &str, content: &str| {
+        let path = root.join(relative);
+        std::fs::create_dir_all(path.parent().expect("file has a parent")).expect("parent dir");
+        std::fs::write(path, content).expect("write file");
+    };
+    write(
+        "package.json",
+        r#"{ "name": "parent-route-types", "devDependencies": { "@react-router/dev": "^7.0.0" } }"#,
+    );
+    write(
+        "app/routes.ts",
+        "export default [{ path: \"/settings\", file: \"settings/layout.tsx\" }];\n",
+    );
+    write(
+        "app/settings/layout.tsx",
+        "export default function Layout() { return null; }\n",
+    );
+    write(
+        "app/settings/[tab]/page.tsx",
+        r#"import type { Route } from "../+types/layout";
+import type { Missing } from "../+types-missing/layout";
+import { runtimeValue } from "../+types/runtime";
+export default function Page(props: Route.ComponentProps & Missing) {
+  return runtimeValue(props);
+}
+"#,
+    );
+
+    let config = create_config(root.clone());
+    let results = crate::run(&config).expect("analysis should succeed");
+    let mut unresolved: Vec<String> = collect_unresolved_imports(&root, &results)
+        .into_iter()
+        .filter(|(path, _)| path == "app/settings/[tab]/page.tsx")
+        .map(|(_, spec)| spec)
+        .collect();
+    unresolved.sort();
+
+    assert_eq!(
+        unresolved,
+        vec!["../+types-missing/layout", "../+types/runtime"],
+        "only the type-only import of the generated parent route types is \
+         silenced; a runtime import and another directory stay reported"
     );
 }

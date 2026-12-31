@@ -1,10 +1,7 @@
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
 
-use fallow_config::{DetectionMode, DuplicatesConfig};
+use fallow_config::{DetectionMode, DuplicationInputs};
 use serde::Deserialize;
-
-use crate::path_utils::canonicalize_for_lsp;
 
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -25,7 +22,8 @@ pub struct LspTypeAwareOptions {
 pub struct LspInitializationOptions {
     pub config_path: Option<String>,
     pub allow_remote_extends: bool,
-    pub issue_types: Option<BTreeMap<String, bool>>,
+    pub code_config: Option<fallow_config::CodeConfigTrust>,
+    pub rules: Option<BTreeMap<String, bool>>,
     pub muted_categories: Option<Vec<String>>,
     pub changed_since: Option<String>,
     /// `false` ignores `workspaces.changedSince`, as `--no-package-baselines`
@@ -38,6 +36,9 @@ pub struct LspInitializationOptions {
     /// Parse the project at `initialized`, before the first open, without a
     /// publish. Off by default.
     pub prewarm: bool,
+    /// Publish nothing while the workspace has no fallow config file and no
+    /// `configPath`. Off by default.
+    pub require_config_file: bool,
 }
 
 #[must_use]
@@ -55,13 +56,17 @@ pub fn parse_initialization_options(opts: Option<&serde_json::Value>) -> LspInit
             .get("allowRemoteExtends")
             .and_then(serde_json::Value::as_bool)
             .unwrap_or(false),
-        issue_types: obj.get("issueTypes").and_then(|value| {
-            let issue_types = value
+        code_config: obj
+            .get("codeConfig")
+            .and_then(serde_json::Value::as_str)
+            .and_then(fallow_config::parse_code_config_trust_value),
+        rules: obj.get("rules").and_then(|value| {
+            let rules = value
                 .as_object()?
                 .iter()
                 .filter_map(|(key, value)| value.as_bool().map(|enabled| (key.clone(), enabled)))
                 .collect::<BTreeMap<_, _>>();
-            (!issue_types.is_empty()).then_some(issue_types)
+            (!rules.is_empty()).then_some(rules)
         }),
         muted_categories: obj.get("mutedCategories").and_then(|value| {
             let categories = value
@@ -98,33 +103,11 @@ pub fn parse_initialization_options(opts: Option<&serde_json::Value>) -> LspInit
             .get("prewarm")
             .and_then(serde_json::Value::as_bool)
             .unwrap_or(false),
+        require_config_file: obj
+            .get("requireConfigFile")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false),
     }
-}
-
-fn resolve_config_path(raw: Option<&str>, root: Option<&Path>) -> Option<PathBuf> {
-    let raw = raw?.trim();
-    if raw.is_empty() {
-        return None;
-    }
-
-    let path = PathBuf::from(raw);
-    let path = if path.is_absolute() {
-        path
-    } else if let Some(root) = root {
-        root.join(path)
-    } else {
-        path
-    };
-
-    Some(canonicalize_for_lsp(&path))
-}
-
-pub fn initialization_config_path(
-    opts: &serde_json::Value,
-    root: Option<&Path>,
-) -> Option<PathBuf> {
-    let parsed = parse_initialization_options(Some(opts));
-    resolve_config_path(parsed.config_path.as_deref(), root)
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
@@ -143,28 +126,66 @@ pub struct LspDuplicationOptions {
 }
 
 impl LspDuplicationOptions {
-    pub fn merge_with(&self, config: &DuplicatesConfig) -> DuplicatesConfig {
-        DuplicatesConfig {
-            enabled: config.enabled,
-            mode: self.mode.unwrap_or(config.mode),
-            near: self.near.unwrap_or(config.near),
-            min_tokens: self.min_tokens.unwrap_or(config.min_tokens),
-            min_lines: self.min_lines.unwrap_or(config.min_lines),
-            min_occurrences: self
-                .min_occurrences
-                .filter(|min| *min >= 2)
-                .unwrap_or(config.min_occurrences),
-            threshold: self.threshold.unwrap_or(config.threshold),
-            ignore: config.ignore.clone(),
-            ignored_clones: config.ignored_clones.clone(),
-            ignore_defaults: config.ignore_defaults,
-            skip_local: self.skip_local.unwrap_or(config.skip_local),
-            ignore_symlinks: self.ignore_symlinks.unwrap_or(config.ignore_symlinks),
-            cross_language: self.cross_language.unwrap_or(config.cross_language),
-            ignore_imports: self.ignore_imports.unwrap_or(config.ignore_imports),
-            normalization: config.normalization.clone(),
-            min_corpus_size_for_shingle_filter: config.min_corpus_size_for_shingle_filter,
-            min_corpus_size_for_token_cache: config.min_corpus_size_for_token_cache,
+    /// The duplication inputs of the editor. A `minOccurrences` below 2 or a
+    /// `minTokens` of 0 is not an input, so the config value stays.
+    pub fn inputs(&self) -> DuplicationInputs {
+        DuplicationInputs {
+            mode: self.mode,
+            near: self.near,
+            min_tokens: self.min_tokens.filter(|min| *min >= 1),
+            min_lines: self.min_lines,
+            min_occurrences: self.min_occurrences.filter(|min| *min >= 2),
+            threshold: self.threshold,
+            skip_local: self.skip_local,
+            cross_language: self.cross_language,
+            ignore_imports: self.ignore_imports,
+            ignore_symlinks: self.ignore_symlinks,
+            test_profile: None,
         }
+    }
+}
+
+/// The initialization options that the client sends but that do not parse,
+/// by name. The server then runs without them, so it names each one in a
+/// warning.
+#[must_use]
+pub fn invalid_initialization_options(opts: Option<&serde_json::Value>) -> Vec<&'static str> {
+    let Some(obj) = opts.and_then(serde_json::Value::as_object) else {
+        return Vec::new();
+    };
+    let invalid = |name: &'static str, parses: fn(serde_json::Value) -> bool| {
+        obj.get(name)
+            .filter(|value| !value.is_null() && !parses((*value).clone()))
+            .map(|_| name)
+    };
+    [
+        invalid("duplication", |value| {
+            serde_json::from_value::<LspDuplicationOptions>(value).is_ok()
+        }),
+        invalid("typeAware", |value| {
+            serde_json::from_value::<LspTypeAwareOptions>(value).is_ok()
+        }),
+    ]
+    .into_iter()
+    .flatten()
+    .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_option_that_does_not_parse_is_named() {
+        let opts = serde_json::json!({
+            "duplication": { "near": "yes" },
+            "typeAware": { "enabled": true, "projects": [] },
+        });
+        assert_eq!(
+            invalid_initialization_options(Some(&opts)),
+            vec!["duplication"]
+        );
+        let valid = serde_json::json!({ "duplication": { "near": false }, "typeAware": null });
+        assert!(invalid_initialization_options(Some(&valid)).is_empty());
     }
 }

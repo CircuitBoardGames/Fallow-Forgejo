@@ -1,9 +1,7 @@
-#![allow(
-    clippy::print_stderr,
-    reason = "human stderr notes for snapshots and trends are preserved from the health pipeline"
-)]
+use std::path::Path;
 
-use fallow_config::ResolvedConfig;
+use crate::health::HealthExecutionFlags;
+use fallow_config::{ResolvedConfig, WorkspaceDiagnosticKind};
 use fallow_output::{FileHealthScore, HealthScore, HotspotEntry, HotspotSummary};
 
 use crate::vital_signs;
@@ -12,9 +10,10 @@ use super::actions::active_health_coverage_model;
 use super::filters::filter_large_functions_by_diff;
 use super::large_functions::{LargeFunctionInput, collect_large_functions};
 use super::scoring;
+use super::subset_filter::SubsetFilter;
 use super::{
-    HealthError, HealthExecutionOptions, SubsetFilter, VitalSignsAndCountsInput,
-    apply_duplication_metrics, compute_vital_signs_and_counts,
+    HealthError, HealthExecutionOptions, VitalSignsAndCountsInput, apply_duplication_metrics,
+    compute_vital_signs_and_counts,
 };
 
 pub struct HealthVitalData {
@@ -37,14 +36,14 @@ pub struct HealthVitalDataInput<'a> {
         &'a rustc_hash::FxHashMap<crate::discover::FileId, &'a std::path::PathBuf>,
     pub(crate) score_output: Option<&'a scoring::FileScoreOutput>,
     pub(crate) file_scores_slice: &'a [FileHealthScore],
-    pub(crate) hotspots: &'a [HotspotEntry],
-    pub(crate) dupes_report: Option<&'a crate::duplicates::DuplicationReport>,
+    pub(crate) hotspots: Option<&'a [HotspotEntry]>,
+    pub(crate) duplication_report: Option<&'a crate::duplication::DuplicationReport>,
     pub(crate) candidate_paths: &'a rustc_hash::FxHashSet<std::path::PathBuf>,
     pub(crate) total_files: usize,
     pub(crate) config: &'a ResolvedConfig,
     pub(crate) ignore_set: &'a globset::GlobSet,
     pub(crate) changed_files: Option<&'a rustc_hash::FxHashSet<std::path::PathBuf>>,
-    pub(crate) ws_roots: Option<&'a [std::path::PathBuf]>,
+    pub(crate) ws_roots: Option<&'a crate::workspace_scope::WorkspaceScope>,
     pub(crate) diff_index: Option<&'a fallow_output::DiffIndex>,
     pub(crate) needs_file_scores: bool,
     /// Run-wide override resolver from `prepare_health_core_sections`, reused
@@ -106,7 +105,7 @@ fn apply_render_fan_in_metrics(
         .iter()
         .filter(|c| c.distinct_parents > 0)
         .collect();
-    top.sort_by(|a, b| {
+    fallow_types::sort_rows(&mut top, |a, b| {
         b.distinct_parents
             .cmp(&a.distinct_parents)
             .then_with(|| b.render_sites.cmp(&a.render_sites))
@@ -142,7 +141,6 @@ fn compute_scoped_vital_signs(
         file_paths: input.file_paths,
         needs_file_scores: input.needs_file_scores,
         file_scores_slice: input.file_scores_slice,
-        needs_hotspots: input.opts.hotspots || input.opts.targets,
         hotspots: input.hotspots,
         total_files: total_files_scoped,
         subset: project_subset,
@@ -192,7 +190,7 @@ pub(super) struct HealthSnapshotSaveInput<'a> {
 
 /// Whether the run asked for a trend, through `--trend` or `--trend-from`.
 const fn trend_requested(opts: &HealthExecutionOptions<'_>) -> bool {
-    opts.trend || opts.trend_from.is_some()
+    opts.flags.contains(HealthExecutionFlags::TREND) || opts.trend_from.is_some()
 }
 
 pub fn prepare_health_vital_data(
@@ -209,7 +207,7 @@ pub fn prepare_health_vital_data(
 
     let health_score = compute_health_score_metrics(
         input.opts,
-        input.dupes_report,
+        input.duplication_report,
         &mut vital_signs,
         &mut counts,
         total_files_scoped,
@@ -225,7 +223,7 @@ pub fn prepare_health_vital_data(
         diff_index: input.diff_index,
         threshold_resolver: input.threshold_resolver,
     });
-    let trend_baseline = load_health_trend_baseline(input.opts)?;
+    let trend_baseline = load_health_trend_baseline(input.opts, input.config)?;
     let health_trend = trend_baseline.as_ref().map(|baseline| {
         vital_signs::compute_trend_against(
             &baseline.snapshot,
@@ -248,17 +246,18 @@ pub fn prepare_health_vital_data(
 
 fn compute_health_score_metrics(
     opts: &HealthExecutionOptions<'_>,
-    dupes_report: Option<&crate::duplicates::DuplicationReport>,
+    duplication_report: Option<&crate::duplication::DuplicationReport>,
     vital_signs: &mut fallow_output::VitalSigns,
     counts: &mut fallow_output::VitalSignsCounts,
     total_files_scoped: usize,
 ) -> Option<HealthScore> {
-    if opts.score
-        && let Some(report) = dupes_report
+    if opts.flags.contains(HealthExecutionFlags::SCORE)
+        && let Some(report) = duplication_report
     {
-        apply_duplication_metrics(vital_signs, counts, report);
+        apply_duplication_metrics(vital_signs, counts, &report.stats);
     }
-    opts.score
+    opts.flags
+        .contains(HealthExecutionFlags::SCORE)
         .then(|| vital_signs::compute_health_score(vital_signs, total_files_scoped))
 }
 
@@ -270,7 +269,7 @@ struct FilteredLargeFunctionInput<'a> {
     config: &'a ResolvedConfig,
     ignore_set: &'a globset::GlobSet,
     changed_files: Option<&'a rustc_hash::FxHashSet<std::path::PathBuf>>,
-    ws_roots: Option<&'a [std::path::PathBuf]>,
+    ws_roots: Option<&'a crate::workspace_scope::WorkspaceScope>,
     diff_index: Option<&'a fallow_output::DiffIndex>,
     threshold_resolver: &'a super::threshold_overrides::ThresholdOverrideResolver,
 }
@@ -326,8 +325,8 @@ fn save_snapshot(input: SnapshotInput<'_>) -> Result<(), HealthError> {
     };
     match vital_signs::save_snapshot(&snapshot, input.opts.root, explicit) {
         Ok(saved_path) => {
-            if !input.opts.quiet {
-                eprintln!("Saved vital signs snapshot to {}", saved_path.display());
+            if !input.opts.flags.contains(HealthExecutionFlags::QUIET) {
+                errln!("Saved vital signs snapshot to {}", saved_path.display());
             }
             Ok(())
         }
@@ -340,21 +339,33 @@ fn save_snapshot(input: SnapshotInput<'_>) -> Result<(), HealthError> {
 /// The project trend and the group trend both compare against the result.
 fn load_health_trend_baseline(
     opts: &HealthExecutionOptions<'_>,
+    config: &ResolvedConfig,
 ) -> Result<Option<vital_signs::TrendBaseline>, HealthError> {
     if !trend_requested(opts) {
         return Ok(None);
     }
-    if opts.changed_since.is_some() && !opts.quiet {
-        eprintln!(
+    if opts.changed_since.is_some() && !opts.flags.contains(HealthExecutionFlags::QUIET) {
+        errln!(
             "warning: --trend comparison may be inaccurate with --changed-since; \
              snapshots are typically from full-project runs"
         );
     }
-    let baseline = vital_signs::load_trend_baseline(opts.root, opts.trend_from)
+    // The diagnostic shows a thinner trend to a consumer that never sees the
+    // stderr warning (issue #2689).
+    let record_unreadable = |path: &Path, error: &str| {
+        super::diagnostics::record_health_diagnostic(
+            config,
+            Some(path),
+            WorkspaceDiagnosticKind::TrendSnapshotUnreadable {
+                error: error.to_owned(),
+            },
+        );
+    };
+    let baseline = vital_signs::load_trend_baseline(opts.root, opts.trend_from, &record_unreadable)
         .map_err(|message| HealthError::message(message, 2))?;
     let Some(baseline) = baseline else {
-        if !opts.quiet {
-            eprintln!(
+        if !opts.flags.contains(HealthExecutionFlags::QUIET) {
+            errln!(
                 "No snapshots found. Run `fallow health --save-snapshot` to save a \
                  baseline, then use --trend on subsequent runs to track progress."
             );
@@ -368,11 +379,42 @@ fn load_health_trend_baseline(
     if !incompatible.is_empty() {
         return Err(HealthError::message(
             format!(
-                "health trend snapshot has an incompatible analysis identity ({}); regenerate it with `fallow health --save-snapshot --type-aware` using the same semantic options",
-                incompatible.join(", ")
+                "health trend snapshot has an incompatible analysis identity ({}).{} {}",
+                incompatible.join(", "),
+                fallow_types::semantic::incompatible_identity_advice(&incompatible),
+                trend_snapshot_repair(opts),
             ),
             2,
         ));
     }
     Ok(Some(baseline))
+}
+
+fn trend_snapshot_repair(opts: &HealthExecutionOptions<'_>) -> String {
+    use crate::shell_quote::shell_quote;
+    use crate::write_guard::{WriteScope, shared_dirs};
+    use fallow_types::semantic::SemanticAnalysisMode;
+
+    let mode = match opts.analysis_identity.mode {
+        SemanticAnalysisMode::Syntactic => "--no-type-aware",
+        SemanticAnalysisMode::TypeAware => "--type-aware",
+    };
+    let root = shell_quote(&opts.root.to_string_lossy());
+    let health = format!("fallow health --root {root} {mode}");
+    let mut save = format!("{health} --save-snapshot");
+    if let Some(path) = opts.trend_from {
+        let allowed = std::env::current_dir().is_ok_and(|cwd| {
+            WriteScope::new(opts.root, &cwd, shared_dirs())
+                .is_ok_and(|scope| scope.check("--save-snapshot", path, &cwd).is_none())
+        });
+        if !allowed {
+            return format!(
+                "Save a snapshot in the project with `{save}`. Then compare with `{health} --trend`. Use the same analysis options for both commands."
+            );
+        }
+        let path = path.to_string_lossy();
+        save.push(if path.starts_with('-') { '=' } else { ' ' });
+        save.push_str(&shell_quote(&path));
+    }
+    format!("Regenerate the snapshot with `{save}` using the same analysis options.")
 }

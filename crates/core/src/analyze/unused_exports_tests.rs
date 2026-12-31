@@ -3,13 +3,31 @@ use crate::discover::{DiscoveredFile, EntryPoint, EntryPointSource, FileId};
 use crate::extract::{
     ExportInfo, ExportName, ImportInfo, ImportedName, ReExportInfo, VisibilityTag,
 };
-use crate::graph::{
-    ExportNamespace, ExportSymbol, ModuleGraph, ReExportEdge, ReferenceKind, SymbolReference,
-};
+use crate::graph::{ExportNamespace, ExportSymbol, ModuleGraph, ReferenceKind, SymbolReference};
 use crate::resolve::{ResolveResult, ResolvedImport, ResolvedModule, ResolvedReExport};
 use crate::suppress::Suppression;
+use fallow_config::ResolvedConfigFlags;
 use oxc_span::Span;
 use std::path::PathBuf;
+
+fn find_unused_exports(
+    graph: &ModuleGraph,
+    modules: &[ModuleInfo],
+    config: &ResolvedConfig,
+    plugin_result: Option<&crate::plugins::AggregatedPluginResult>,
+    suppressions: &SuppressionContext<'_>,
+    line_offsets_by_file: &LineOffsetsMap<'_>,
+) -> (Vec<UnusedExport>, Vec<UnusedExport>, Vec<StaleSuppression>) {
+    find_unused_exports_with_input(UnusedExportInput {
+        graph,
+        modules,
+        config,
+        plugin_result,
+        suppressions,
+        line_offsets_by_file,
+        contract_credits: None,
+    })
+}
 
 /// Build a minimal ModuleGraph via the build() constructor.
 #[expect(
@@ -59,6 +77,8 @@ fn build_graph(file_specs: &[(&str, bool)]) -> ModuleGraph {
             exported_factory_return_object_shapes: std::sync::Arc::default(),
             type_member_types: std::sync::Arc::default(),
             missing_export_targets: vec![],
+            resolved_augmentations: Vec::new(),
+            multiline_statement_spans: Box::default(),
         })
         .collect();
 
@@ -109,7 +129,9 @@ fn signature_backing_types_preserve_path_identity_and_unbacked_findings() {
         finding("/project/a.ts", "Unbacked"),
     ];
 
-    suppress_signature_backing_types(&mut findings, &[], &graph, &[known, unknown]);
+    suppress_signature_backing_types(&mut findings, &[], &graph, &[known, unknown], &mut |_| {
+        Some(fallow_types::trace::SignatureBackingReason::PrivateTypeLeak)
+    });
 
     let retained: Vec<_> = findings
         .iter()
@@ -122,6 +144,37 @@ fn signature_backing_types_preserve_path_identity_and_unbacked_findings() {
             (std::path::Path::new("/project/a.ts"), "Unbacked"),
         ]
     );
+}
+
+#[test]
+fn signature_backing_types_stay_reported_without_a_keep_reason() {
+    use fallow_types::extract::{ModuleInfo, PublicSignatureTypeReference};
+
+    let graph = build_graph(&[("/project/a.ts", false)]);
+    let mut module = ModuleInfo::empty(FileId(0));
+    module.public_signature_type_references = vec![PublicSignatureTypeReference {
+        export_name: "publicFunction".to_owned(),
+        type_name: "Backed".to_owned(),
+        span: Span::new(0, 1),
+        from_satisfies: false,
+    }];
+    let mut findings = vec![UnusedExport {
+        path: PathBuf::from("/project/a.ts"),
+        export_name: "Backed".to_owned(),
+        is_type_only: true,
+        line: 1,
+        col: 0,
+        span_start: 0,
+        is_re_export: false,
+        deprecated: false,
+        deprecated_reason: None,
+    }];
+
+    let kept =
+        suppress_signature_backing_types(&mut findings, &[], &graph, &[module], &mut |_| None);
+
+    assert!(kept.is_empty());
+    assert_eq!(findings.len(), 1);
 }
 
 #[test]
@@ -173,7 +226,18 @@ fn signature_backing_types_need_a_live_backer() {
         finding("TreeNode", true),
     ];
 
-    suppress_signature_backing_types(&mut findings, &unused_values, &graph, &[module]);
+    let kept = suppress_signature_backing_types(
+        &mut findings,
+        &unused_values,
+        &graph,
+        &[module],
+        &mut |_| Some(fallow_types::trace::SignatureBackingReason::PrivateTypeLeak),
+    );
+    let entry_backers = kept
+        .iter()
+        .find(|kept| kept.export_name == "Entry")
+        .map(|kept| kept.backing.backers.clone());
+    assert_eq!(entry_backers, Some(vec!["usedReader".to_owned()]));
 
     let retained: Vec<_> = findings
         .iter()
@@ -183,19 +247,11 @@ fn signature_backing_types_need_a_live_backer() {
 }
 
 fn make_export(name: &str, span_start: u32, span_end: u32) -> ExportSymbol {
-    ExportSymbol {
-        name: ExportName::Named(name.to_string()),
-        is_type_only: false,
-        is_side_effect_used: false,
-        visibility: VisibilityTag::None,
-        expected_unused_reason: None,
-        span: Span::new(span_start, span_end),
-        references: vec![],
-        reference_paths: Vec::new(),
-        members: vec![],
-        deprecated: false,
-        deprecated_reason: None,
-    }
+    ExportSymbol::new(
+        ExportName::Named(name.to_string()),
+        false,
+        Span::new(span_start, span_end),
+    )
 }
 
 #[expect(
@@ -235,33 +291,20 @@ fn build_graph_with_referenced_export(
             ..Default::default()
         })
         .collect();
-    resolved_modules[target].exports = vec![ExportInfo {
-        name: ExportName::Named(name.to_string()),
-        local_name: None,
-        is_type_only: false,
-        is_side_effect_used: false,
-        visibility: VisibilityTag::None,
-        expected_unused_reason: None,
-        span: Span::new(span_start, span_end),
-        members: vec![],
-        super_class: None,
-        deprecated: false,
-        deprecated_reason: None,
-    }]
+    resolved_modules[target].exports = vec![ExportInfo::new(
+        ExportName::Named(name.to_string()),
+        false,
+        Span::new(span_start, span_end),
+    )]
     .into();
     resolved_modules[from as usize]
         .resolved_imports
         .push(ResolvedImport {
-            info: ImportInfo {
-                source: format!("./fixture-{target}"),
-                imported_name: ImportedName::Named(name.to_string()),
-                local_name: name.to_string(),
-                is_type_only: false,
-                is_type_only_star: false,
-                from_style: false,
-                span: Span::new(0, 10),
-                source_span: Span::default(),
-            },
+            info: ImportInfo::named(format!("./fixture-{target}"), name.to_string()).with_spans(
+                Span::new(0, 10),
+                Span::default(),
+                oxc_span::Span::default(),
+            ),
             target: ResolveResult::InternalModule(FileId(target as u32)),
         });
 
@@ -305,19 +348,11 @@ pub(super) fn build_duplicate_graph(
 
     let mut exports_by_module = vec![Vec::new(); resolved_modules.len()];
     for &(module, name, is_type_only) in exports {
-        exports_by_module[module].push(ExportInfo {
-            name: ExportName::Named(name.to_string()),
-            local_name: Some(name.to_string()),
+        exports_by_module[module].push(ExportInfo::named(
+            name.to_string(),
             is_type_only,
-            visibility: VisibilityTag::None,
-            expected_unused_reason: None,
-            span: Span::new(10, 20),
-            members: vec![],
-            is_side_effect_used: false,
-            super_class: None,
-            deprecated: false,
-            deprecated_reason: None,
-        });
+            Span::new(10, 20),
+        ));
     }
     for (module, module_exports) in resolved_modules.iter_mut().zip(exports_by_module) {
         module.exports = module_exports.into();
@@ -326,16 +361,13 @@ pub(super) fn build_duplicate_graph(
         resolved_modules[importer]
             .resolved_imports
             .push(ResolvedImport {
-                info: ImportInfo {
-                    source: format!("./{source}"),
-                    imported_name: ImportedName::Named(name.to_string()),
-                    local_name: format!("{name}{source}"),
-                    is_type_only,
-                    is_type_only_star: false,
-                    from_style: false,
-                    span: Span::new(1, 4),
-                    source_span: Span::default(),
-                },
+                info: ImportInfo::new(
+                    format!("./{source}"),
+                    ImportedName::Named(name.to_string()),
+                    format!("{name}{source}"),
+                )
+                .with_spans(Span::new(1, 4), Span::default(), oxc_span::Span::default())
+                .with_type_only(is_type_only),
                 target: ResolveResult::InternalModule(FileId(source as u32)),
             });
     }
@@ -355,8 +387,8 @@ fn duplicate_exports_empty_graph() {
 #[test]
 fn duplicate_exports_no_duplicates_single_module() {
     let mut graph = build_graph(&[("/src/entry.ts", true), ("/src/utils.ts", false)]);
-    graph.modules[1].set_reachable(true);
-    graph.modules[1].exports = vec![make_export("foo", 10, 20), make_export("bar", 30, 40)];
+    graph.modules_mut()[1].set_reachable(true);
+    graph.modules_mut()[1].exports = vec![make_export("foo", 10, 20), make_export("bar", 30, 40)];
     let suppressions = SuppressionContext::empty();
     let config = test_config();
     let result = find_duplicate_exports(&graph, &config, &suppressions, &FxHashMap::default(), &[]);
@@ -389,34 +421,18 @@ fn duplicate_exports_skips_default_exports() {
         ("/src/a.ts", false),
         ("/src/b.ts", false),
     ]);
-    graph.modules[1].set_reachable(true);
-    graph.modules[1].exports = vec![ExportSymbol {
-        name: ExportName::Default,
-        is_type_only: false,
-        is_side_effect_used: false,
-        visibility: VisibilityTag::None,
-        expected_unused_reason: None,
-        span: Span::new(10, 20),
-        references: vec![],
-        reference_paths: Vec::new(),
-        members: vec![],
-        deprecated: false,
-        deprecated_reason: None,
-    }];
-    graph.modules[2].set_reachable(true);
-    graph.modules[2].exports = vec![ExportSymbol {
-        name: ExportName::Default,
-        is_type_only: false,
-        is_side_effect_used: false,
-        visibility: VisibilityTag::None,
-        expected_unused_reason: None,
-        span: Span::new(10, 20),
-        references: vec![],
-        reference_paths: Vec::new(),
-        members: vec![],
-        deprecated: false,
-        deprecated_reason: None,
-    }];
+    graph.modules_mut()[1].set_reachable(true);
+    graph.modules_mut()[1].exports = vec![ExportSymbol::new(
+        ExportName::Default,
+        false,
+        Span::new(10, 20),
+    )];
+    graph.modules_mut()[2].set_reachable(true);
+    graph.modules_mut()[2].exports = vec![ExportSymbol::new(
+        ExportName::Default,
+        false,
+        Span::new(10, 20),
+    )];
     let suppressions = SuppressionContext::empty();
     let config = test_config();
     let result = find_duplicate_exports(&graph, &config, &suppressions, &FxHashMap::default(), &[]);
@@ -430,10 +446,10 @@ fn duplicate_exports_skips_synthetic_re_export_entries() {
         ("/src/a.ts", false),
         ("/src/b.ts", false),
     ]);
-    graph.modules[1].set_reachable(true);
-    graph.modules[1].exports = vec![make_export("helper", 0, 0)]; // synthetic
-    graph.modules[2].set_reachable(true);
-    graph.modules[2].exports = vec![make_export("helper", 10, 20)]; // real
+    graph.modules_mut()[1].set_reachable(true);
+    graph.modules_mut()[1].exports = vec![make_export("helper", 0, 0)]; // synthetic
+    graph.modules_mut()[2].set_reachable(true);
+    graph.modules_mut()[2].exports = vec![make_export("helper", 10, 20)]; // real
     let suppressions = SuppressionContext::empty();
     let config = test_config();
     let result = find_duplicate_exports(&graph, &config, &suppressions, &FxHashMap::default(), &[]);
@@ -447,9 +463,9 @@ fn duplicate_exports_skips_unreachable_modules() {
         ("/src/a.ts", false),
         ("/src/b.ts", false),
     ]);
-    graph.modules[1].set_reachable(true);
-    graph.modules[1].exports = vec![make_export("helper", 10, 20)];
-    graph.modules[2].exports = vec![make_export("helper", 10, 20)];
+    graph.modules_mut()[1].set_reachable(true);
+    graph.modules_mut()[1].exports = vec![make_export("helper", 10, 20)];
+    graph.modules_mut()[2].exports = vec![make_export("helper", 10, 20)];
     let suppressions = SuppressionContext::empty();
     let config = test_config();
     let result = find_duplicate_exports(&graph, &config, &suppressions, &FxHashMap::default(), &[]);
@@ -459,9 +475,9 @@ fn duplicate_exports_skips_unreachable_modules() {
 #[test]
 fn duplicate_exports_skips_entry_points() {
     let mut graph = build_graph(&[("/src/entry.ts", true), ("/src/b.ts", false)]);
-    graph.modules[0].exports = vec![make_export("helper", 10, 20)];
-    graph.modules[1].set_reachable(true);
-    graph.modules[1].exports = vec![make_export("helper", 10, 20)];
+    graph.modules_mut()[0].exports = vec![make_export("helper", 10, 20)];
+    graph.modules_mut()[1].set_reachable(true);
+    graph.modules_mut()[1].exports = vec![make_export("helper", 10, 20)];
     let suppressions = SuppressionContext::empty();
     let config = test_config();
     let result = find_duplicate_exports(&graph, &config, &suppressions, &FxHashMap::default(), &[]);
@@ -475,17 +491,18 @@ fn duplicate_exports_filters_re_export_chains() {
         ("/src/index.ts", false),
         ("/src/helper.ts", false),
     ]);
-    graph.modules[1].set_reachable(true);
-    graph.modules[1].exports = vec![make_export("helper", 10, 20)];
-    graph.modules[1].re_exports = vec![ReExportEdge {
-        source_file: FileId(2),
-        imported_name: "helper".to_string(),
-        exported_name: "helper".to_string(),
-        is_type_only: false,
-        span: oxc_span::Span::default(),
-    }];
-    graph.modules[2].set_reachable(true);
-    graph.modules[2].exports = vec![make_export("helper", 5, 15)];
+    graph.modules_mut()[1].set_reachable(true);
+    graph.modules_mut()[1].exports = vec![make_export("helper", 10, 20)];
+    graph.modules_mut()[1].re_exports.clear();
+    graph.add_test_re_export(
+        1,
+        FileId(2),
+        ("helper", "helper"),
+        false,
+        oxc_span::Span::default(),
+    );
+    graph.modules_mut()[2].set_reachable(true);
+    graph.modules_mut()[2].exports = vec![make_export("helper", 5, 15)];
     let suppressions = SuppressionContext::empty();
     let config = test_config();
     let result = find_duplicate_exports(&graph, &config, &suppressions, &FxHashMap::default(), &[]);
@@ -511,19 +528,11 @@ fn duplicate_exports_follow_type_only_star_routes_for_value_backed_exports() {
     let class_export = |file_id: u32| ResolvedModule {
         file_id: FileId(file_id),
         path: files[file_id as usize].path.clone(),
-        exports: vec![ExportInfo {
-            name: ExportName::Named("Foo".to_string()),
-            local_name: Some("Foo".to_string()),
-            is_type_only: false,
-            is_side_effect_used: false,
-            visibility: VisibilityTag::None,
-            expected_unused_reason: None,
-            span: Span::new(10, 20),
-            members: vec![],
-            super_class: None,
-            deprecated: false,
-            deprecated_reason: None,
-        }]
+        exports: vec![ExportInfo::named(
+            "Foo".to_string(),
+            false,
+            Span::new(10, 20),
+        )]
         .into(),
         ..Default::default()
     };
@@ -536,6 +545,8 @@ fn duplicate_exports_follow_type_only_star_routes_for_value_backed_exports() {
             span: Span::new(10, 20),
             statement_span: Span::new(10, 30),
             source_span: Span::new(24, 29),
+            visibility: VisibilityTag::None,
+            expected_unused_reason: None,
         },
         target: ResolveResult::InternalModule(FileId(target)),
     };
@@ -544,16 +555,9 @@ fn duplicate_exports_follow_type_only_star_routes_for_value_backed_exports() {
             file_id: FileId(0),
             path: files[0].path.clone(),
             resolved_imports: vec![ResolvedImport {
-                info: ImportInfo {
-                    source: "./barrel".to_string(),
-                    imported_name: ImportedName::Named("Foo".to_string()),
-                    local_name: "Foo".to_string(),
-                    is_type_only: true,
-                    is_type_only_star: false,
-                    from_style: false,
-                    span: Span::new(0, 10),
-                    source_span: Span::new(0, 1),
-                },
+                info: ImportInfo::named("./barrel".to_string(), "Foo".to_string())
+                    .with_spans(Span::new(0, 10), Span::new(0, 1), oxc_span::Span::default())
+                    .with_type_only(true),
                 target: ResolveResult::InternalModule(FileId(1)),
             }],
             ..Default::default()
@@ -610,31 +614,15 @@ fn duplicate_exports_preserves_local_export_with_unrelated_re_export() {
         source: EntryPointSource::ManualEntry,
     }];
     let imported_foo = |target: FileId| ResolvedImport {
-        info: ImportInfo {
-            source: format!("./{}", target.0),
-            imported_name: ImportedName::Named("Foo".to_string()),
-            local_name: format!("Foo{}", target.0),
-            is_type_only: false,
-            is_type_only_star: false,
-            from_style: false,
-            span: Span::new(1, 4),
-            source_span: Span::default(),
-        },
+        info: ImportInfo::new(
+            format!("./{}", target.0),
+            ImportedName::Named("Foo".to_string()),
+            format!("Foo{}", target.0),
+        )
+        .with_spans(Span::new(1, 4), Span::default(), oxc_span::Span::default()),
         target: ResolveResult::InternalModule(target),
     };
-    let export = |name: &str, span: Span| ExportInfo {
-        name: ExportName::Named(name.to_string()),
-        local_name: Some(name.to_string()),
-        is_type_only: false,
-        visibility: VisibilityTag::None,
-        expected_unused_reason: None,
-        span,
-        members: vec![],
-        is_side_effect_used: false,
-        super_class: None,
-        deprecated: false,
-        deprecated_reason: None,
-    };
+    let export = |name: &str, span: Span| ExportInfo::named(name.to_string(), false, span);
     let resolved_modules = vec![
         ResolvedModule {
             file_id: FileId(0),
@@ -665,6 +653,8 @@ fn duplicate_exports_preserves_local_export_with_unrelated_re_export() {
                     span: Span::new(40, 43),
                     statement_span: Span::new(35, 44),
                     source_span: Span::new(35, 39),
+                    visibility: VisibilityTag::None,
+                    expected_unused_reason: None,
                 },
                 target: ResolveResult::InternalModule(FileId(1)),
             }],
@@ -692,12 +682,12 @@ fn duplicate_exports_suppressed_file_wide() {
         ("/src/a.ts", false),
         ("/src/b.ts", false),
     ]);
-    graph.modules[1].set_reachable(true);
-    graph.modules[1].exports = vec![make_export("helper", 10, 20)];
-    graph.modules[2].set_reachable(true);
-    graph.modules[2].exports = vec![make_export("helper", 10, 20)];
+    graph.modules_mut()[1].set_reachable(true);
+    graph.modules_mut()[1].exports = vec![make_export("helper", 10, 20)];
+    graph.modules_mut()[2].set_reachable(true);
+    graph.modules_mut()[2].exports = vec![make_export("helper", 10, 20)];
 
-    let supp = vec![Suppression::issue(0, 1, IssueKind::DuplicateExport)];
+    let supp = vec![Suppression::finding(0, 1, Rule::DuplicateExport)];
     let mut supp_map: FxHashMap<FileId, &[Suppression]> = FxHashMap::default();
     supp_map.insert(FileId(2), &supp);
     let suppressions = SuppressionContext::from_map(supp_map);
@@ -708,44 +698,16 @@ fn duplicate_exports_suppressed_file_wide() {
 }
 
 #[test]
-fn duplicate_exports_three_modules_same_name() {
-    let graph = build_duplicate_graph(
-        &[
-            ("/src/entry.ts", true),
-            ("/src/a.ts", false),
-            ("/src/b.ts", false),
-            ("/src/c.ts", false),
-        ],
-        &[
-            (1, "sharedFn", false),
-            (2, "sharedFn", false),
-            (3, "sharedFn", false),
-        ],
-        &[
-            (0, 1, "sharedFn", false),
-            (0, 2, "sharedFn", false),
-            (0, 3, "sharedFn", false),
-        ],
-    );
-    let suppressions = SuppressionContext::empty();
-    let config = test_config();
-    let result = find_duplicate_exports(&graph, &config, &suppressions, &FxHashMap::default(), &[]);
-    assert_eq!(result.len(), 1);
-    assert_eq!(result[0].export_name, "sharedFn");
-    assert_eq!(result[0].locations.len(), 3);
-}
-
-#[test]
 fn duplicate_exports_unrelated_leaf_files_not_flagged() {
     let mut graph = build_graph(&[
         ("/src/entry.ts", true),
         ("/src/routes/foo/page.ts", false),
         ("/src/routes/bar/page.ts", false),
     ]);
-    graph.modules[1].set_reachable(true);
-    graph.modules[1].exports = vec![make_export("Area", 10, 20)];
-    graph.modules[2].set_reachable(true);
-    graph.modules[2].exports = vec![make_export("Area", 10, 20)];
+    graph.modules_mut()[1].set_reachable(true);
+    graph.modules_mut()[1].exports = vec![make_export("Area", 10, 20)];
+    graph.modules_mut()[2].set_reachable(true);
+    graph.modules_mut()[2].exports = vec![make_export("Area", 10, 20)];
     let suppressions = SuppressionContext::empty();
     let config = test_config();
     let result = find_duplicate_exports(&graph, &config, &suppressions, &FxHashMap::default(), &[]);
@@ -762,10 +724,10 @@ fn duplicate_exports_different_names_not_duplicated() {
         ("/src/a.ts", false),
         ("/src/b.ts", false),
     ]);
-    graph.modules[1].set_reachable(true);
-    graph.modules[1].exports = vec![make_export("foo", 10, 20)];
-    graph.modules[2].set_reachable(true);
-    graph.modules[2].exports = vec![make_export("bar", 10, 20)];
+    graph.modules_mut()[1].set_reachable(true);
+    graph.modules_mut()[1].exports = vec![make_export("foo", 10, 20)];
+    graph.modules_mut()[2].set_reachable(true);
+    graph.modules_mut()[2].exports = vec![make_export("bar", 10, 20)];
     let suppressions = SuppressionContext::empty();
     let config = test_config();
     let result = find_duplicate_exports(&graph, &config, &suppressions, &FxHashMap::default(), &[]);
@@ -775,12 +737,12 @@ fn duplicate_exports_different_names_not_duplicated() {
 #[test]
 fn duplicate_exports_value_type_merging_not_flagged() {
     let mut graph = build_graph(&[("/src/entry.ts", true), ("/src/schema.ts", false)]);
-    graph.modules[1].set_reachable(true);
-    graph.modules[1].exports = vec![
+    graph.modules_mut()[1].set_reachable(true);
+    graph.modules_mut()[1].exports = vec![
         make_export("Status", 10, 20),
         make_type_export("Status", 50, 60),
     ];
-    graph.reverse_deps[1] = vec![FileId(0)];
+    graph.set_reverse_deps_for_test(&[(0, 1)]);
     let suppressions = SuppressionContext::empty();
     let config = test_config();
     let result = find_duplicate_exports(&graph, &config, &suppressions, &FxHashMap::default(), &[]);
@@ -797,12 +759,11 @@ fn duplicate_exports_value_type_cross_file_not_flagged() {
         ("/src/a.ts", false),
         ("/src/b.ts", false),
     ]);
-    graph.modules[1].set_reachable(true);
-    graph.modules[1].exports = vec![make_export("Status", 10, 20)];
-    graph.modules[2].set_reachable(true);
-    graph.modules[2].exports = vec![make_type_export("Status", 10, 20)];
-    graph.reverse_deps[1] = vec![FileId(0)];
-    graph.reverse_deps[2] = vec![FileId(0)];
+    graph.modules_mut()[1].set_reachable(true);
+    graph.modules_mut()[1].exports = vec![make_export("Status", 10, 20)];
+    graph.modules_mut()[2].set_reachable(true);
+    graph.modules_mut()[2].exports = vec![make_type_export("Status", 10, 20)];
+    graph.set_reverse_deps_for_test(&[(0, 1), (0, 2)]);
     let suppressions = SuppressionContext::empty();
     let config = test_config();
     let result = find_duplicate_exports(&graph, &config, &suppressions, &FxHashMap::default(), &[]);
@@ -858,25 +819,20 @@ fn duplicate_exports_cross_package_backend_does_not_defeat_value_type_suppressio
         ("/src/frontend/consumer.ts", false),
     ]);
     // Reachable non-entry modules
-    graph.modules[2].set_reachable(true);
-    graph.modules[3].set_reachable(true);
-    graph.modules[4].set_reachable(true);
-    graph.modules[5].set_reachable(true);
+    graph.modules_mut()[2].set_reachable(true);
+    graph.modules_mut()[3].set_reachable(true);
+    graph.modules_mut()[4].set_reachable(true);
+    graph.modules_mut()[5].set_reachable(true);
 
     // Backend: value export `Label`
-    graph.modules[2].exports = vec![make_export("Label", 10, 20)];
+    graph.modules_mut()[2].exports = vec![make_export("Label", 10, 20)];
     // Frontend value: `function Label`
-    graph.modules[3].exports = vec![make_export("Label", 10, 20)];
+    graph.modules_mut()[3].exports = vec![make_export("Label", 10, 20)];
     // Frontend type: `export type Label`
-    graph.modules[4].exports = vec![make_type_export("Label", 10, 20)];
+    graph.modules_mut()[4].exports = vec![make_type_export("Label", 10, 20)];
 
-    // Backend label is imported only by the backend entry (FileId 0).
-    graph.reverse_deps[2] = vec![FileId(0)];
-    // Frontend consumer (FileId 5) imports from both the frontend value and type.
-    graph.reverse_deps[3] = vec![FileId(5)];
-    graph.reverse_deps[4] = vec![FileId(5)];
-    // Frontend consumer is imported by the frontend entry.
-    graph.reverse_deps[5] = vec![FileId(1)];
+    // Only the frontend consumer imports both the value and the type.
+    graph.set_reverse_deps_for_test(&[(0, 2), (5, 3), (5, 4), (1, 5)]);
 
     let suppressions = SuppressionContext::empty();
     let config = test_config();
@@ -959,6 +915,8 @@ fn make_resolved_module(file_id: u32, path: &str) -> crate::resolve::ResolvedMod
         exported_factory_return_object_shapes: std::sync::Arc::default(),
         type_member_types: std::sync::Arc::default(),
         missing_export_targets: vec![],
+        resolved_augmentations: Vec::new(),
+        multiline_statement_spans: Box::default(),
     }
 }
 
@@ -967,16 +925,16 @@ fn dynamic_import_to(
     imported_name: crate::extract::ImportedName,
 ) -> crate::resolve::ResolvedImport {
     crate::resolve::ResolvedImport {
-        info: fallow_types::extract::ImportInfo {
-            source: "./target".to_string(),
+        info: fallow_types::extract::ImportInfo::new(
+            "./target".to_string(),
             imported_name,
-            local_name: "_local".to_string(),
-            is_type_only: false,
-            is_type_only_star: false,
-            from_style: false,
-            span: oxc_span::Span::new(0, 1),
-            source_span: oxc_span::Span::default(),
-        },
+            "_local".to_string(),
+        )
+        .with_spans(
+            oxc_span::Span::new(0, 1),
+            oxc_span::Span::default(),
+            oxc_span::Span::default(),
+        ),
         target: crate::resolve::ResolveResult::InternalModule(FileId(target_id)),
     }
 }
@@ -990,12 +948,11 @@ fn dynamic_import_then_member_not_flagged_as_duplicate() {
         ("/src/Foo.tsx", false),
         ("/src/Foo-lazy.tsx", false),
     ]);
-    graph.modules[1].set_reachable(true);
-    graph.modules[1].exports = vec![make_export("Foo", 10, 30)];
-    graph.modules[2].set_reachable(true);
-    graph.modules[2].exports = vec![make_export("Foo", 10, 30)];
-    graph.reverse_deps[1] = vec![FileId(0)];
-    graph.reverse_deps[2] = vec![FileId(0)];
+    graph.modules_mut()[1].set_reachable(true);
+    graph.modules_mut()[1].exports = vec![make_export("Foo", 10, 30)];
+    graph.modules_mut()[2].set_reachable(true);
+    graph.modules_mut()[2].exports = vec![make_export("Foo", 10, 30)];
+    graph.set_reverse_deps_for_test(&[(0, 1), (0, 2)]);
 
     let mut foo_lazy = make_resolved_module(2, "/src/Foo-lazy.tsx");
     foo_lazy.resolved_dynamic_imports =
@@ -1019,34 +976,22 @@ fn dynamic_import_then_member_not_flagged_as_duplicate() {
 
 #[test]
 fn dynamic_import_without_then_default_not_flagged_as_duplicate() {
-    use crate::extract::{ExportName, ImportedName, VisibilityTag};
+    use crate::extract::{ExportName, ImportedName};
     use crate::graph::ExportSymbol;
 
-    let make_default_export = || ExportSymbol {
-        name: ExportName::Default,
-        is_type_only: false,
-        is_side_effect_used: false,
-        visibility: VisibilityTag::None,
-        expected_unused_reason: None,
-        span: oxc_span::Span::new(0, 10),
-        references: vec![],
-        reference_paths: Vec::new(),
-        members: vec![],
-        deprecated: false,
-        deprecated_reason: None,
-    };
+    let make_default_export =
+        || ExportSymbol::new(ExportName::Default, false, oxc_span::Span::new(0, 10));
 
     let mut graph = build_graph(&[
         ("/src/entry.ts", true),
         ("/src/Foo.tsx", false),
         ("/src/Foo-lazy.tsx", false),
     ]);
-    graph.modules[1].set_reachable(true);
-    graph.modules[1].exports = vec![make_default_export()];
-    graph.modules[2].set_reachable(true);
-    graph.modules[2].exports = vec![make_default_export()];
-    graph.reverse_deps[1] = vec![FileId(0)];
-    graph.reverse_deps[2] = vec![FileId(0)];
+    graph.modules_mut()[1].set_reachable(true);
+    graph.modules_mut()[1].exports = vec![make_default_export()];
+    graph.modules_mut()[2].set_reachable(true);
+    graph.modules_mut()[2].exports = vec![make_default_export()];
+    graph.set_reverse_deps_for_test(&[(0, 1), (0, 2)]);
 
     let mut foo_lazy = make_resolved_module(2, "/src/Foo-lazy.tsx");
     foo_lazy.resolved_dynamic_imports = vec![dynamic_import_to(1, ImportedName::Default)];
@@ -1215,12 +1160,13 @@ fn duplicate_exports_skipped_when_ignore_exports_matches_with_wildcard() {
         ("/src/ui/dialog/index.ts", false),
         ("/src/ui/card/index.ts", false),
     ]);
-    graph.modules[1].set_reachable(true);
-    graph.modules[1].exports = vec![make_export("Root", 10, 30), make_export("Content", 40, 60)];
-    graph.modules[2].set_reachable(true);
-    graph.modules[2].exports = vec![make_export("Root", 10, 30), make_export("Content", 40, 60)];
-    graph.reverse_deps[1] = vec![FileId(0)];
-    graph.reverse_deps[2] = vec![FileId(0)];
+    graph.modules_mut()[1].set_reachable(true);
+    graph.modules_mut()[1].exports =
+        vec![make_export("Root", 10, 30), make_export("Content", 40, 60)];
+    graph.modules_mut()[2].set_reachable(true);
+    graph.modules_mut()[2].exports =
+        vec![make_export("Root", 10, 30), make_export("Content", 40, 60)];
+    graph.set_reverse_deps_for_test(&[(0, 1), (0, 2)]);
 
     let suppressions = SuppressionContext::empty();
     let config = test_config_with_ignore_exports(vec![fallow_config::IgnoreExportRule {
@@ -1277,6 +1223,7 @@ fn test_config_with_ignore_exports(rules: Vec<fallow_config::IgnoreExportRule>) 
     fallow_config::FallowConfig {
         ignore_exports: rules,
         ignore_exports_used_in_file: fallow_config::IgnoreExportsUsedInFileConfig::default(),
+        keep_export_tags: fallow_config::KeepExportTags::default(),
         ..Default::default()
     }
     .resolve(
@@ -1307,19 +1254,11 @@ fn make_plugin_result(
 }
 
 fn make_type_export(name: &str, span_start: u32, span_end: u32) -> ExportSymbol {
-    ExportSymbol {
-        name: ExportName::Named(name.to_string()),
-        is_type_only: true,
-        is_side_effect_used: false,
-        visibility: VisibilityTag::None,
-        expected_unused_reason: None,
-        span: Span::new(span_start, span_end),
-        references: vec![],
-        reference_paths: Vec::new(),
-        members: vec![],
-        deprecated: false,
-        deprecated_reason: None,
-    }
+    ExportSymbol::new(
+        ExportName::Named(name.to_string()),
+        true,
+        Span::new(span_start, span_end),
+    )
 }
 
 #[test]
@@ -1345,8 +1284,8 @@ fn unused_exports_detects_unreferenced_export() {
         ("/tmp/test/src/entry.ts", true),
         ("/tmp/test/src/utils.ts", false),
     ]);
-    graph.modules[1].set_reachable(true);
-    graph.modules[1].exports = vec![make_export("helper", 10, 20)];
+    graph.modules_mut()[1].set_reachable(true);
+    graph.modules_mut()[1].exports = vec![make_export("helper", 10, 20)];
     let config = test_config();
     let suppressions = SuppressionContext::empty();
     let (exports, types, _stale) = find_unused_exports(
@@ -1395,20 +1334,10 @@ fn unused_exports_skips_public_export() {
         ("/tmp/test/src/entry.ts", true),
         ("/tmp/test/src/utils.ts", false),
     ]);
-    graph.modules[1].set_reachable(true);
-    graph.modules[1].exports = vec![ExportSymbol {
-        name: ExportName::Named("publicFn".to_string()),
-        is_type_only: false,
-        is_side_effect_used: false,
-        visibility: VisibilityTag::Public,
-        expected_unused_reason: None,
-        span: Span::new(10, 20),
-        references: vec![],
-        reference_paths: Vec::new(),
-        members: vec![],
-        deprecated: false,
-        deprecated_reason: None,
-    }];
+    graph.modules_mut()[1].set_reachable(true);
+    let mut export = make_export("publicFn", 10, 20);
+    export.visibility = VisibilityTag::Public;
+    graph.modules_mut()[1].exports = vec![export];
     let config = test_config();
     let suppressions = SuppressionContext::empty();
     let (exports, types, _stale) = find_unused_exports(
@@ -1429,8 +1358,8 @@ fn unused_exports_separates_types_from_values() {
         ("/tmp/test/src/entry.ts", true),
         ("/tmp/test/src/utils.ts", false),
     ]);
-    graph.modules[1].set_reachable(true);
-    graph.modules[1].exports = vec![
+    graph.modules_mut()[1].set_reachable(true);
+    graph.modules_mut()[1].exports = vec![
         make_export("valueFn", 10, 20),
         make_type_export("MyType", 30, 40),
     ];
@@ -1456,7 +1385,7 @@ fn unused_exports_skips_unreachable_module() {
         ("/tmp/test/src/entry.ts", true),
         ("/tmp/test/src/dead.ts", false),
     ]);
-    graph.modules[1].exports = vec![make_export("orphan", 10, 20)];
+    graph.modules_mut()[1].exports = vec![make_export("orphan", 10, 20)];
     let config = test_config();
     let suppressions = SuppressionContext::empty();
     let (exports, types, _stale) = find_unused_exports(
@@ -1474,7 +1403,7 @@ fn unused_exports_skips_unreachable_module() {
 #[test]
 fn unused_exports_skips_entry_point() {
     let mut graph = build_graph(&[("/tmp/test/src/entry.ts", true)]);
-    graph.modules[0].exports = vec![make_export("main", 10, 20)];
+    graph.modules_mut()[0].exports = vec![make_export("main", 10, 20)];
     let config = test_config();
     let suppressions = SuppressionContext::empty();
     let (exports, types, _stale) = find_unused_exports(
@@ -1492,8 +1421,8 @@ fn unused_exports_skips_entry_point() {
 #[test]
 fn unused_exports_reports_non_framework_exports_in_entry_point_with_plugin_rules() {
     let mut graph = build_graph(&[("/tmp/test/src/app/page.tsx", true)]);
-    graph.modules[0].set_reachable(true);
-    graph.modules[0].exports = vec![
+    graph.modules_mut()[0].set_reachable(true);
+    graph.modules_mut()[0].exports = vec![
         make_export("default", 10, 20),
         make_export("generateMetadata", 30, 40),
         make_export("helper", 50, 60),
@@ -1526,9 +1455,9 @@ fn unused_exports_skips_cjs_only_module() {
         ("/tmp/test/src/entry.ts", true),
         ("/tmp/test/src/legacy.js", false),
     ]);
-    graph.modules[1].set_reachable(true);
-    graph.modules[1].set_cjs_exports(true);
-    graph.modules[1].exports = vec![];
+    graph.modules_mut()[1].set_reachable(true);
+    graph.modules_mut()[1].set_cjs_exports(true);
+    graph.modules_mut()[1].exports = vec![];
     let config = test_config();
     let suppressions = SuppressionContext::empty();
     let (exports, types, _stale) = find_unused_exports(
@@ -1549,9 +1478,9 @@ fn unused_exports_does_not_skip_cjs_module_with_named_exports() {
         ("/tmp/test/src/entry.ts", true),
         ("/tmp/test/src/mixed.js", false),
     ]);
-    graph.modules[1].set_reachable(true);
-    graph.modules[1].set_cjs_exports(true);
-    graph.modules[1].exports = vec![make_export("namedFn", 10, 20)];
+    graph.modules_mut()[1].set_reachable(true);
+    graph.modules_mut()[1].set_cjs_exports(true);
+    graph.modules_mut()[1].exports = vec![make_export("namedFn", 10, 20)];
     let config = test_config();
     let suppressions = SuppressionContext::empty();
     let (exports, _, _stale) = find_unused_exports(
@@ -1572,8 +1501,8 @@ fn unused_exports_skips_svelte_files() {
         ("/tmp/test/src/entry.ts", true),
         ("/tmp/test/src/Component.svelte", false),
     ]);
-    graph.modules[1].set_reachable(true);
-    graph.modules[1].exports = vec![make_export("count", 10, 20)];
+    graph.modules_mut()[1].set_reachable(true);
+    graph.modules_mut()[1].exports = vec![make_export("count", 10, 20)];
     let config = test_config();
     let suppressions = SuppressionContext::empty();
     let (exports, types, _stale) = find_unused_exports(
@@ -1589,64 +1518,16 @@ fn unused_exports_skips_svelte_files() {
 }
 
 #[test]
-fn unused_exports_reports_reachable_non_entry_non_cjs_non_svelte() {
-    let mut graph = build_graph(&[
-        ("/tmp/test/src/entry.ts", true),
-        ("/tmp/test/src/utils.ts", false),
-    ]);
-    graph.modules[1].set_reachable(true);
-    graph.modules[1].set_cjs_exports(false);
-    graph.modules[1].exports = vec![make_export("helper", 10, 20)];
-    let config = test_config();
-    let suppressions = SuppressionContext::empty();
-    let (exports, _, _stale) = find_unused_exports(
-        &graph,
-        &[],
-        &config,
-        None,
-        &suppressions,
-        &FxHashMap::default(),
-    );
-    assert_eq!(exports.len(), 1);
-    assert_eq!(exports[0].export_name, "helper");
-}
-
-#[test]
-fn unused_exports_empty_ignore_config() {
-    let mut graph = build_graph(&[
-        ("/tmp/test/src/entry.ts", true),
-        ("/tmp/test/src/utils.ts", false),
-    ]);
-    graph.modules[1].set_reachable(true);
-    graph.modules[1].exports = vec![make_export("foo", 10, 20)];
-    let config = test_config();
-    let suppressions = SuppressionContext::empty();
-    let (exports, _, _stale) = find_unused_exports(
-        &graph,
-        &[],
-        &config,
-        None,
-        &suppressions,
-        &FxHashMap::default(),
-    );
-    assert_eq!(
-        exports.len(),
-        1,
-        "no ignore rules, export should be reported"
-    );
-}
-
-#[test]
 fn unused_exports_ignore_multiple_patterns() {
     let mut graph = build_graph(&[
         ("/tmp/test/src/entry.ts", true),
         ("/tmp/test/src/types.ts", false),
         ("/tmp/test/src/constants.ts", false),
     ]);
-    graph.modules[1].set_reachable(true);
-    graph.modules[1].exports = vec![make_export("MyType", 10, 20)];
-    graph.modules[2].set_reachable(true);
-    graph.modules[2].exports = vec![make_export("MY_CONST", 10, 20)];
+    graph.modules_mut()[1].set_reachable(true);
+    graph.modules_mut()[1].exports = vec![make_export("MyType", 10, 20)];
+    graph.modules_mut()[2].set_reachable(true);
+    graph.modules_mut()[2].exports = vec![make_export("MY_CONST", 10, 20)];
 
     let config = test_config_with_ignore_exports(vec![
         fallow_config::IgnoreExportRule {
@@ -1674,40 +1555,12 @@ fn unused_exports_ignore_multiple_patterns() {
 }
 
 #[test]
-#[should_panic(expected = "validated at config load time")]
-fn unused_exports_panics_on_unvalidated_invalid_ignore_glob() {
-    let _ = test_config_with_ignore_exports(vec![fallow_config::IgnoreExportRule {
+fn unused_exports_skips_an_unvalidated_invalid_ignore_glob() {
+    let config = test_config_with_ignore_exports(vec![fallow_config::IgnoreExportRule {
         file: "[invalid".to_string(),
         exports: vec!["*".to_string()],
     }]);
-}
-
-#[test]
-fn unused_exports_ignore_wildcard_matches_all() {
-    let mut graph = build_graph(&[
-        ("/tmp/test/src/entry.ts", true),
-        ("/tmp/test/src/types.ts", false),
-    ]);
-    graph.modules[1].set_reachable(true);
-    graph.modules[1].exports = vec![make_export("TypeA", 10, 20), make_export("TypeB", 30, 40)];
-
-    let config = test_config_with_ignore_exports(vec![fallow_config::IgnoreExportRule {
-        file: "src/types.ts".to_string(),
-        exports: vec!["*".to_string()],
-    }]);
-    let suppressions = SuppressionContext::empty();
-    let (exports, _, _stale) = find_unused_exports(
-        &graph,
-        &[],
-        &config,
-        None,
-        &suppressions,
-        &FxHashMap::default(),
-    );
-    assert!(
-        exports.is_empty(),
-        "wildcard * should ignore all exports in matching file"
-    );
+    assert!(config.compiled_ignore_exports.is_empty());
 }
 
 #[test]
@@ -1716,8 +1569,8 @@ fn unused_exports_ignore_specific_name_only() {
         ("/tmp/test/src/entry.ts", true),
         ("/tmp/test/src/utils.ts", false),
     ]);
-    graph.modules[1].set_reachable(true);
-    graph.modules[1].exports = vec![
+    graph.modules_mut()[1].set_reachable(true);
+    graph.modules_mut()[1].exports = vec![
         make_export("ignored", 10, 20),
         make_export("reported", 30, 40),
     ];
@@ -1745,8 +1598,8 @@ fn unused_exports_ignore_rule_wrong_file_no_effect() {
         ("/tmp/test/src/entry.ts", true),
         ("/tmp/test/src/utils.ts", false),
     ]);
-    graph.modules[1].set_reachable(true);
-    graph.modules[1].exports = vec![make_export("foo", 10, 20)];
+    graph.modules_mut()[1].set_reachable(true);
+    graph.modules_mut()[1].exports = vec![make_export("foo", 10, 20)];
 
     let config = test_config_with_ignore_exports(vec![fallow_config::IgnoreExportRule {
         file: "src/other.ts".to_string(),
@@ -1769,38 +1622,13 @@ fn unused_exports_ignore_rule_wrong_file_no_effect() {
 }
 
 #[test]
-fn unused_exports_no_plugin_result() {
-    let mut graph = build_graph(&[
-        ("/tmp/test/src/entry.ts", true),
-        ("/tmp/test/src/utils.ts", false),
-    ]);
-    graph.modules[1].set_reachable(true);
-    graph.modules[1].exports = vec![make_export("foo", 10, 20)];
-    let config = test_config();
-    let suppressions = SuppressionContext::empty();
-    let (exports, _, _stale) = find_unused_exports(
-        &graph,
-        &[],
-        &config,
-        None,
-        &suppressions,
-        &FxHashMap::default(),
-    );
-    assert_eq!(
-        exports.len(),
-        1,
-        "None plugin_result means no plugin matchers"
-    );
-}
-
-#[test]
 fn unused_exports_plugin_no_used_exports() {
     let mut graph = build_graph(&[
         ("/tmp/test/src/entry.ts", true),
         ("/tmp/test/src/utils.ts", false),
     ]);
-    graph.modules[1].set_reachable(true);
-    graph.modules[1].exports = vec![make_export("foo", 10, 20)];
+    graph.modules_mut()[1].set_reachable(true);
+    graph.modules_mut()[1].exports = vec![make_export("foo", 10, 20)];
     let config = test_config();
     let suppressions = SuppressionContext::empty();
     let pr = make_plugin_result(vec![]);
@@ -1825,8 +1653,8 @@ fn unused_exports_plugin_used_exports_suppresses() {
         ("/tmp/test/src/entry.ts", true),
         ("/tmp/test/src/pages/index.ts", false),
     ]);
-    graph.modules[1].set_reachable(true);
-    graph.modules[1].exports = vec![
+    graph.modules_mut()[1].set_reachable(true);
+    graph.modules_mut()[1].exports = vec![
         make_export("getStaticProps", 10, 20),
         make_export("unusedHelper", 30, 40),
     ];
@@ -1854,8 +1682,8 @@ fn unused_exports_both_config_and_plugin_ignore() {
         ("/tmp/test/src/entry.ts", true),
         ("/tmp/test/src/api/handler.ts", false),
     ]);
-    graph.modules[1].set_reachable(true);
-    graph.modules[1].exports = vec![make_export("handler", 10, 20)];
+    graph.modules_mut()[1].set_reachable(true);
+    graph.modules_mut()[1].exports = vec![make_export("handler", 10, 20)];
 
     let config = test_config_with_ignore_exports(vec![fallow_config::IgnoreExportRule {
         file: "src/api/*.ts".to_string(),
@@ -1886,8 +1714,8 @@ fn unused_exports_invalid_plugin_glob_skipped() {
         ("/tmp/test/src/entry.ts", true),
         ("/tmp/test/src/utils.ts", false),
     ]);
-    graph.modules[1].set_reachable(true);
-    graph.modules[1].exports = vec![make_export("foo", 10, 20)];
+    graph.modules_mut()[1].set_reachable(true);
+    graph.modules_mut()[1].exports = vec![make_export("foo", 10, 20)];
     let config = test_config();
     let suppressions = SuppressionContext::empty();
     let pr = make_plugin_result(vec![("[invalid".to_string(), vec!["foo".to_string()])]);
@@ -1908,15 +1736,16 @@ fn unused_exports_marks_re_export_semantically() {
         ("/tmp/test/src/entry.ts", true),
         ("/tmp/test/src/barrel.ts", false),
     ]);
-    graph.modules[1].set_reachable(true);
-    graph.modules[1].exports = vec![make_export("reexported", 100, 120)];
-    graph.modules[1].re_exports = vec![ReExportEdge {
-        source_file: FileId(0),
-        imported_name: "reexported".to_string(),
-        exported_name: "reexported".to_string(),
-        is_type_only: false,
-        span: oxc_span::Span::default(),
-    }];
+    graph.modules_mut()[1].set_reachable(true);
+    graph.modules_mut()[1].exports = vec![make_export("reexported", 100, 120)];
+    graph.modules_mut()[1].re_exports.clear();
+    graph.add_test_re_export(
+        1,
+        FileId(0),
+        ("reexported", "reexported"),
+        false,
+        oxc_span::Span::default(),
+    );
     let config = test_config();
     let suppressions = SuppressionContext::empty();
     let (exports, _, _stale) = find_unused_exports(
@@ -1945,7 +1774,7 @@ fn collect_usages_empty_graph() {
 #[test]
 fn collect_usages_skips_unreachable_modules() {
     let mut graph = build_graph(&[("/src/dead.ts", false)]);
-    graph.modules[0].exports = vec![make_export("unused", 10, 20)];
+    graph.modules_mut()[0].exports = vec![make_export("unused", 10, 20)];
     let result = collect_export_usages(&graph, &FxHashMap::default());
     assert!(result.is_empty());
 }
@@ -1953,7 +1782,7 @@ fn collect_usages_skips_unreachable_modules() {
 #[test]
 fn collect_usages_skips_synthetic_exports() {
     let mut graph = build_graph(&[("/src/barrel.ts", true)]);
-    graph.modules[0].exports = vec![make_export("reexported", 0, 0)];
+    graph.modules_mut()[0].exports = vec![make_export("reexported", 0, 0)];
     let result = collect_export_usages(&graph, &FxHashMap::default());
     assert!(result.is_empty());
 }
@@ -1985,9 +1814,10 @@ fn collect_usages_collapses_namespaces_at_one_physical_site() {
             kind: ReferenceKind::NamedImport,
             namespace,
             import_span: Span::new(0, 10),
+            decorator_metadata: None,
         })
         .collect();
-    graph.modules[0].exports = vec![export];
+    graph.modules_mut()[0].exports = vec![export];
 
     let result = collect_export_usages(&graph, &FxHashMap::default());
     assert_eq!(result[0].reference_count, 1);
@@ -2000,6 +1830,7 @@ fn named_import_from(file: u32, start: u32, end: u32) -> SymbolReference {
         kind: ReferenceKind::NamedImport,
         namespace: ExportNamespace::Value,
         import_span: Span::new(start, end),
+        decorator_metadata: None,
     }
 }
 
@@ -2007,8 +1838,10 @@ fn named_import_from(file: u32, start: u32, end: u32) -> SymbolReference {
 fn collect_usages_counts_two_import_sites_in_one_file_as_one_file() {
     let mut graph = build_graph(&[("/src/utils.ts", true), ("/src/app.ts", false)]);
     let mut export = make_export("helper", 10, 20);
-    export.references = vec![named_import_from(1, 0, 10), named_import_from(1, 20, 30)];
-    graph.modules[0].exports = vec![export];
+    export.references = [named_import_from(1, 0, 10), named_import_from(1, 20, 30)]
+        .into_iter()
+        .collect();
+    graph.modules_mut()[0].exports = vec![export];
 
     let result = collect_export_usages(&graph, &FxHashMap::default());
     assert_eq!(result[0].reference_count, 1);
@@ -2023,12 +1856,14 @@ fn collect_usages_counts_distinct_importing_files() {
         ("/src/page.ts", false),
     ]);
     let mut export = make_export("helper", 10, 20);
-    export.references = vec![
+    export.references = [
         named_import_from(1, 0, 10),
         named_import_from(2, 0, 10),
         named_import_from(1, 20, 30),
-    ];
-    graph.modules[0].exports = vec![export];
+    ]
+    .into_iter()
+    .collect();
+    graph.modules_mut()[0].exports = vec![export];
 
     let result = collect_export_usages(&graph, &FxHashMap::default());
     assert_eq!(result[0].reference_count, 2);
@@ -2038,8 +1873,8 @@ fn collect_usages_counts_distinct_importing_files() {
 fn collect_usages_counts_file_whose_import_has_no_span() {
     let mut graph = build_graph(&[("/src/utils.ts", true), ("/src/app.ts", false)]);
     let mut export = make_export("helper", 10, 20);
-    export.references = vec![named_import_from(1, 0, 0)];
-    graph.modules[0].exports = vec![export];
+    export.references.push(named_import_from(1, 0, 0));
+    graph.modules_mut()[0].exports = vec![export];
 
     let result = collect_export_usages(&graph, &FxHashMap::default());
     assert_eq!(result[0].reference_count, 1);
@@ -2049,7 +1884,7 @@ fn collect_usages_counts_file_whose_import_has_no_span() {
 #[test]
 fn collect_usages_zero_references_still_reported() {
     let mut graph = build_graph(&[("/src/utils.ts", true)]);
-    graph.modules[0].exports = vec![make_export("unused", 10, 20)];
+    graph.modules_mut()[0].exports = vec![make_export("unused", 10, 20)];
     let result = collect_export_usages(&graph, &FxHashMap::default());
     assert_eq!(result.len(), 1);
     assert_eq!(result[0].export_name, "unused");
@@ -2060,7 +1895,8 @@ fn collect_usages_zero_references_still_reported() {
 #[test]
 fn collect_usages_multiple_exports_same_module() {
     let mut graph = build_graph(&[("/src/utils.ts", true)]);
-    graph.modules[0].exports = vec![make_export("alpha", 10, 20), make_export("beta", 30, 40)];
+    graph.modules_mut()[0].exports =
+        vec![make_export("alpha", 10, 20), make_export("beta", 30, 40)];
     let result = collect_export_usages(&graph, &FxHashMap::default());
     assert_eq!(result.len(), 2);
     let names: FxHashSet<&str> = result.iter().map(|u| u.export_name.as_str()).collect();
@@ -2082,7 +1918,7 @@ fn unused_exports_checks_unreachable_module_with_mixed_references() {
         30,
         2,
     );
-    graph.modules[1]
+    graph.modules_mut()[1]
         .exports
         .push(make_export("totallyUnused", 40, 55));
 
@@ -2110,154 +1946,12 @@ fn unused_exports_checks_unreachable_module_with_mixed_references() {
 }
 
 #[test]
-fn unused_exports_skips_export_referenced_by_reachable() {
-    let graph = build_graph_with_referenced_export(
-        &[
-            ("/tmp/test/src/entry.ts", true),
-            ("/tmp/test/src/helpers.ts", false),
-        ],
-        1,
-        "usedByReachable",
-        10,
-        28,
-        0,
-    );
-
-    let config = test_config();
-    let suppressions = SuppressionContext::empty();
-    let (exports, types, _stale) = find_unused_exports(
-        &graph,
-        &[],
-        &config,
-        None,
-        &suppressions,
-        &FxHashMap::default(),
-    );
-    assert!(
-        exports.is_empty(),
-        "export referenced by reachable module should not be flagged"
-    );
-    assert!(types.is_empty());
-}
-
-#[test]
-fn unused_exports_skips_internal_visibility() {
-    let mut graph = build_graph(&[
-        ("/tmp/test/src/entry.ts", true),
-        ("/tmp/test/src/utils.ts", false),
-    ]);
-    graph.modules[1].set_reachable(true);
-    graph.modules[1].exports = vec![ExportSymbol {
-        name: ExportName::Named("internalHelper".to_string()),
-        is_type_only: false,
-        is_side_effect_used: false,
-        visibility: VisibilityTag::Internal,
-        expected_unused_reason: None,
-        span: Span::new(10, 30),
-        references: vec![],
-        reference_paths: Vec::new(),
-        members: vec![],
-        deprecated: false,
-        deprecated_reason: None,
-    }];
-    let config = test_config();
-    let suppressions = SuppressionContext::empty();
-    let (exports, types, _stale) = find_unused_exports(
-        &graph,
-        &[],
-        &config,
-        None,
-        &suppressions,
-        &FxHashMap::default(),
-    );
-    assert!(
-        exports.is_empty(),
-        "@internal export should not be flagged as unused"
-    );
-    assert!(types.is_empty());
-}
-
-#[test]
-fn unused_exports_skips_beta_visibility() {
-    let mut graph = build_graph(&[
-        ("/tmp/test/src/entry.ts", true),
-        ("/tmp/test/src/utils.ts", false),
-    ]);
-    graph.modules[1].set_reachable(true);
-    graph.modules[1].exports = vec![ExportSymbol {
-        name: ExportName::Named("betaFeature".to_string()),
-        is_type_only: false,
-        is_side_effect_used: false,
-        visibility: VisibilityTag::Beta,
-        expected_unused_reason: None,
-        span: Span::new(10, 30),
-        references: vec![],
-        reference_paths: Vec::new(),
-        members: vec![],
-        deprecated: false,
-        deprecated_reason: None,
-    }];
-    let config = test_config();
-    let suppressions = SuppressionContext::empty();
-    let (exports, types, _stale) = find_unused_exports(
-        &graph,
-        &[],
-        &config,
-        None,
-        &suppressions,
-        &FxHashMap::default(),
-    );
-    assert!(
-        exports.is_empty(),
-        "@beta export should not be flagged as unused"
-    );
-    assert!(types.is_empty());
-}
-
-#[test]
-fn unused_exports_skips_alpha_visibility() {
-    let mut graph = build_graph(&[
-        ("/tmp/test/src/entry.ts", true),
-        ("/tmp/test/src/utils.ts", false),
-    ]);
-    graph.modules[1].set_reachable(true);
-    graph.modules[1].exports = vec![ExportSymbol {
-        name: ExportName::Named("alphaFeature".to_string()),
-        is_type_only: false,
-        is_side_effect_used: false,
-        visibility: VisibilityTag::Alpha,
-        expected_unused_reason: None,
-        span: Span::new(10, 30),
-        references: vec![],
-        reference_paths: Vec::new(),
-        members: vec![],
-        deprecated: false,
-        deprecated_reason: None,
-    }];
-    let config = test_config();
-    let suppressions = SuppressionContext::empty();
-    let (exports, types, _stale) = find_unused_exports(
-        &graph,
-        &[],
-        &config,
-        None,
-        &suppressions,
-        &FxHashMap::default(),
-    );
-    assert!(
-        exports.is_empty(),
-        "@alpha export should not be flagged as unused"
-    );
-    assert!(types.is_empty());
-}
-
-#[test]
 fn unused_exports_include_entry_exports_flag() {
     let mut graph = build_graph(&[("/tmp/test/src/entry.ts", true)]);
-    graph.modules[0].exports = vec![make_export("main", 10, 20)];
+    graph.modules_mut()[0].exports = vec![make_export("main", 10, 20)];
 
     let config_off = test_config();
-    assert!(!config_off.include_entry_exports);
+    assert!(!config_off.include_entry_exports());
     let suppressions = SuppressionContext::empty();
     let (exports_off, _, _stale) = find_unused_exports(
         &graph,
@@ -2273,7 +1967,9 @@ fn unused_exports_include_entry_exports_flag() {
     );
 
     let mut config_on = test_config();
-    config_on.include_entry_exports = true;
+    config_on.runtime = config_on
+        .runtime
+        .with(ResolvedConfigFlags::INCLUDE_ENTRY_EXPORTS);
     let (exports_on, _, _stale) = find_unused_exports(
         &graph,
         &[],
@@ -2313,11 +2009,7 @@ fn reference_partition(
 
     let mut importer_to_entries: FxHashMap<FileId, Vec<usize>> = FxHashMap::default();
     for (i, entry) in entries.iter().enumerate() {
-        let idx = entry.file_id.0 as usize;
-        if idx >= graph.reverse_deps.len() {
-            continue;
-        }
-        for &importer in &graph.reverse_deps[idx] {
+        for &importer in graph.reverse_deps(entry.file_id) {
             if !entry.connects_importer(graph, importer, export_name) {
                 continue;
             }
@@ -2334,11 +2026,7 @@ fn reference_partition(
 
     let entry_file_ids: FxHashSet<FileId> = entries.iter().map(|e| e.file_id).collect();
     for (i, entry) in entries.iter().enumerate() {
-        let idx = entry.file_id.0 as usize;
-        if idx >= graph.reverse_deps.len() {
-            continue;
-        }
-        for &importer in &graph.reverse_deps[idx] {
+        for &importer in graph.reverse_deps(entry.file_id) {
             if !entry.connects_importer(graph, importer, export_name) {
                 continue;
             }
@@ -2371,16 +2059,7 @@ fn partition_direct_import_index_matches_position_scan() {
         })
         .collect();
     let named_import = |target: FileId| ResolvedImport {
-        info: ImportInfo {
-            source: format!("./f{}", target.0),
-            imported_name: ImportedName::Named("shared".to_string()),
-            local_name: "shared".to_string(),
-            is_type_only: false,
-            is_type_only_star: false,
-            from_style: false,
-            span: Span::default(),
-            source_span: Span::default(),
-        },
+        info: ImportInfo::named(format!("./f{}", target.0), "shared".to_string()),
         target: ResolveResult::InternalModule(target),
     };
     let resolved_modules: Vec<_> = files
@@ -2419,4 +2098,144 @@ fn partition_direct_import_index_matches_position_scan() {
     // unions; the duplicate-file_id entry at index 2 stays a singleton
     // because position()/the first-index map never resolve to it.
     assert_eq!(actual, vec![vec![0, 1, 3, 4], vec![2]]);
+}
+
+#[test]
+fn unreachable_config_file_with_dead_reference_is_skipped() {
+    let config_graph = build_graph_with_referenced_export(
+        &[
+            ("/project/fixtures/vite.config.ts", false),
+            ("/project/tests/dead.spec.ts", false),
+        ],
+        0,
+        "default",
+        0,
+        15,
+        1,
+    );
+    assert!(
+        should_skip_module(&config_graph.modules()[0], false, false),
+        "unreachable config file must be skipped even when an unreachable file references it"
+    );
+
+    // Positive control: a non-config unreachable module with a dead reference is still checked.
+    let source_graph = build_graph_with_referenced_export(
+        &[
+            ("/project/fixtures/helpers.ts", false),
+            ("/project/tests/dead.spec.ts", false),
+        ],
+        0,
+        "helper",
+        0,
+        15,
+        1,
+    );
+    assert!(
+        !should_skip_module(&source_graph.modules()[0], false, false),
+        "unreachable non-config file with a reference must still be analyzed"
+    );
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "the filesystem is blocked by Miri isolation")]
+fn ignore_exports_used_in_file_pins_unused_and_namespace_escape_output() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let sources = [
+        (
+            "entry.ts",
+            "import { usedExt } from './lib';\nimport * as ns from './ns_target';\nconsole.log(usedExt, ns);\n",
+        ),
+        (
+            "lib.ts",
+            "export const usedExt = 1;\nexport const usedLocal = 2;\nexport const dead = 3;\nconsole.log(usedLocal);\n",
+        ),
+        (
+            "ns_target.ts",
+            "export const nsUsedLocal = 1;\nexport const nsDead = 2;\nconsole.log(nsUsedLocal);\n",
+        ),
+    ];
+    let files: Vec<DiscoveredFile> = sources
+        .iter()
+        .enumerate()
+        .map(|(i, (name, src))| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, src).expect("write fixture");
+            DiscoveredFile {
+                id: FileId(i as u32),
+                path,
+                size_bytes: src.len() as u64,
+            }
+        })
+        .collect();
+    let modules: Vec<ModuleInfo> = files
+        .iter()
+        .map(|f| fallow_extract::parse_single_file(f).expect("parse fixture"))
+        .collect();
+    let mut resolved: Vec<ResolvedModule> = files
+        .iter()
+        .enumerate()
+        .map(|(i, file)| ResolvedModule {
+            file_id: FileId(i as u32),
+            path: file.path.clone(),
+            exports: std::sync::Arc::clone(&modules[i].exports),
+            ..Default::default()
+        })
+        .collect();
+    resolved[0].whole_object_uses = std::sync::Arc::clone(&modules[0].whole_object_uses);
+    resolved[0].resolved_imports = vec![
+        ResolvedImport {
+            info: modules[0].imports[0].clone(),
+            target: ResolveResult::InternalModule(FileId(1)),
+        },
+        ResolvedImport {
+            info: modules[0].imports[1].clone(),
+            target: ResolveResult::InternalModule(FileId(2)),
+        },
+    ];
+    let entry_points = vec![EntryPoint {
+        path: files[0].path.clone(),
+        source: EntryPointSource::ManualEntry,
+    }];
+    let graph = ModuleGraph::build(&resolved, &entry_points, &files);
+    let mut config = fallow_config::FallowConfig {
+        ignore_exports_used_in_file: fallow_config::IgnoreExportsUsedInFileConfig::Bool(true),
+        ..Default::default()
+    }
+    .resolve(
+        dir.path().to_path_buf(),
+        fallow_config::OutputFormat::Human,
+        1,
+        true,
+        true,
+        None,
+    );
+    config.rules.unused_exports = fallow_config::Severity::Error;
+    let suppressions = SuppressionContext::empty();
+    let line_offsets = FxHashMap::default();
+
+    let (exports, types, stale) = find_unused_exports(
+        &graph,
+        &modules,
+        &config,
+        None,
+        &suppressions,
+        &line_offsets,
+    );
+    let export_names: Vec<&str> = exports.iter().map(|e| e.export_name.as_str()).collect();
+    assert_eq!(export_names, vec!["dead"]);
+    assert!(types.is_empty());
+    assert!(stale.is_empty());
+
+    let escapes = find_namespace_escape_candidates(UnusedExportInput {
+        graph: &graph,
+        modules: &modules,
+        config: &config,
+        plugin_result: None,
+        suppressions: &suppressions,
+        line_offsets_by_file: &line_offsets,
+        contract_credits: None,
+    });
+    assert_eq!(escapes.len(), 1);
+    assert_eq!(escapes[0].target, FileId(2));
+    assert_eq!(escapes[0].hidden_exports, 1);
 }

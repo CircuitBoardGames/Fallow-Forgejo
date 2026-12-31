@@ -9,20 +9,32 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
-use colored::Colorize as _;
-use fallow_api::mutation::split_control_run_failure;
+use crate::mutation_authored_saved::printable;
+use crate::report::colorize::Colorize as _;
+use fallow_mutation_runner::mutation::split_control_run_failure;
+use fallow_output::mutation_headline::{MutationHeadline, headline};
 use fallow_output::{
-    DUPLICATE_TEST_IDS_CODE, MutantResult, MutantStatus, MutationCompletionStatus,
-    MutationInspectOutput, MutationInspectStatus, MutationKillMatrix, MutationKillMatrixStatus,
-    MutationKillMatrixTargetStatus, MutationPlanDisposition, MutationPlanOutput, MutationReport,
-    MutationResumeOutput, MutationScopeKind, MutationScopeOutput, MutationSkippedFile,
-    MutationStaleReason, MutationTargetOnlyKill, MutationTestKillRow, MutationTypecheckOutput,
-    SKIPPED_TESTS_CODE, TestReachClass,
+    DUPLICATE_TEST_IDS_CODE, MutantEquivalenceHint, MutantResult, MutantStatus, MutantTestReach,
+    MutationCacheOutput, MutationCompletionStatus, MutationInspectOutput, MutationInspectStatus,
+    MutationKillMatrix, MutationKillMatrixStatus, MutationKillMatrixTargetMode,
+    MutationKillMatrixTargetStatus, MutationPlanDisposition, MutationPlanOutput,
+    MutationReachSelectionMode, MutationReachSelectionOutput, MutationReachSelectionSource,
+    MutationReplayCall, MutationReplayOutcome, MutationReplayOutput, MutationReplaySide,
+    MutationReplayVerdict, MutationReport, MutationResumeOutput, MutationScopeKind,
+    MutationScopeOutput, MutationSkippedFile, MutationStaleReason, MutationTargetOnlyKill,
+    MutationTestKillRow, MutationTypecheckOutput, MutationUnmatchedPath, SKIPPED_TESTS_CODE,
+    TestReachClass,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use crate::report::{HumanStatus, Level, build_section_header, format_path, human_status_line};
+use crate::report::{Level, build_section_header, format_path};
 
+/// The `reason` of an unmatched path that does not exist.
+const UNMATCHED_NOT_FOUND: &str = "not-found";
+/// The `reason` of an unmatched path that the ignore globs exclude.
+const UNMATCHED_IGNORED: &str = "ignored";
+/// The `reason` of an unmatched path that `mutation.ignore` excludes.
+const UNMATCHED_MUTATION_IGNORED: &str = "mutation-ignored";
 /// The longest code fragment that a survivor line shows.
 const MAX_FRAGMENT_CHARS: usize = 60;
 /// The marker of a cut at the start or the end of a fragment.
@@ -71,11 +83,16 @@ pub type CodeLookup = FxHashMap<String, CodeExcerpt>;
 pub struct RunReportOptions<'a> {
     /// The minimum score in percent, from the flag or the config.
     pub min_score: Option<f64>,
+    /// The minimum mutant coverage in percent, from the flag or the config.
+    pub min_coverage: Option<f64>,
     /// The reproduced code of the survivors and the unreached mutants.
     pub code: Option<&'a CodeLookup>,
     /// The global flags that `inspect` needs to find the saved report, for
     /// example ` --root packages/app`. `None` when the run saved no report.
     pub inspect_flags: Option<&'a str>,
+    /// The flag or config key that set the worker count. `None` when the
+    /// run used the default count.
+    pub concurrency_source: Option<&'static str>,
 }
 
 /// Picks the noun form for `count`.
@@ -143,11 +160,38 @@ fn first_line(text: &str) -> Option<&str> {
     text.lines().map(str::trim).find(|line| !line.is_empty())
 }
 
-fn percent(score: Option<f64>) -> String {
-    score.map_or_else(
-        || "n/a".to_owned(),
-        |score| format!("{:.1}%", score * 100.0),
-    )
+/// Formats a fraction as a percentage, increasing precision beyond one decimal
+/// when rounding would flip or collapse its ordering against `minimum`.
+fn percent_against(fraction: Option<f64>, minimum: Option<f64>) -> String {
+    let Some(fraction) = fraction else {
+        return "n/a".to_owned();
+    };
+    let pct = fraction * 100.0;
+    let default = format!("{pct:.1}%");
+    let Some(min) = minimum else {
+        return default;
+    };
+    let Some(actual) = pct.partial_cmp(&min) else {
+        return default;
+    };
+    let preserves = |text: &str| {
+        text.strip_suffix('%')
+            .and_then(|s| s.parse::<f64>().ok())
+            .is_some_and(|shown| shown.partial_cmp(&min) == Some(actual))
+    };
+    if preserves(&default) {
+        return default;
+    }
+    for decimals in 2..=15 {
+        let formatted = format!("{pct:.decimals$}");
+        let trimmed = formatted.trim_end_matches('0').trim_end_matches('.');
+        let trimmed = if trimmed == "-0" { "0" } else { trimmed };
+        let candidate = format!("{trimmed}%");
+        if preserves(&candidate) {
+            return candidate;
+        }
+    }
+    format!("{pct}%")
 }
 
 /// Collapses each whitespace run to one space. A run at an edge stays one
@@ -267,32 +311,89 @@ fn completion_text(report: &MutationReport) -> String {
 }
 
 /// The score line: the score over the executed mutants and the main counts
-/// always, the rare counts only when they are not zero.
-fn summary_line(report: &MutationReport) -> String {
+/// always, the rare counts only when they are not zero. The target-first mode
+/// of `--kill-matrix-for` has no score, so its line starts at the counts.
+fn summary_line(report: &MutationReport, min_score: Option<f64>) -> String {
     let counts = &report.summary.counts;
-    let mut line = format!(
-        "Score {}  killed {}  survived {}  timeout {}",
-        percent(report.summary.score),
-        counts.killed,
-        counts.survived,
-        counts.timeout
+    let mut line =
+        if report.kill_matrix.target_mode == Some(MutationKillMatrixTargetMode::TargetFirst) {
+            String::new()
+        } else {
+            format!(
+                "Score {}  ",
+                percent_against(report.summary.score, min_score)
+            )
+        };
+    let _ = write!(
+        line,
+        "killed {}  survived {}  timeout {}",
+        counts.killed, counts.survived, counts.timeout
     );
+    if let Some(points) = clock_points(report) {
+        let _ = write!(
+            line,
+            " ({} by the clock, {points:.1} points of the score)",
+            report.summary.clock_timeouts
+        );
+    }
     for (label, count) in [
+        ("crash", report.summary.crashes),
+        (
+            "unreliable",
+            counts.flaky.saturating_add(counts.runtime_error),
+        ),
         ("pending", counts.pending),
         ("equivalent", counts.equivalent),
+        ("ignored static", report.summary.ignored_static),
         ("runtime error", counts.runtime_error),
         ("flaky", counts.flaky),
         ("compile error", counts.compile_error),
+        ("not killed by target", counts.not_killed_by_target),
     ] {
         if count > 0 {
             let _ = write!(line, "  {label} {count}");
-        }
-        if label == "pending" && report.summary.sampled_out > 0 {
-            let _ = write!(line, "  sampled out {}", report.summary.sampled_out);
+            if label == "pending" && report.summary.sampled_out > 0 {
+                let _ = write!(line, " ({} sampled out)", report.summary.sampled_out);
+            }
+            if label == "pending" && report.summary.mutant_time_capped > 0 {
+                let _ = write!(
+                    line,
+                    " ({} over the mutant time cap)",
+                    report.summary.mutant_time_capped
+                );
+            }
+            if label == "pending" && report.summary.unchecked_kills > 0 {
+                let _ = write!(
+                    line,
+                    " ({} with a kill that had no check)",
+                    report.summary.unchecked_kills
+                );
+            }
+            if label == "pending" && report.summary.no_passing_test > 0 {
+                let _ = write!(
+                    line,
+                    " ({} whose tests no longer pass without the mutant)",
+                    report.summary.no_passing_test
+                );
+            }
         }
     }
     let _ = write!(line, "  {}", completion_text(report));
     line
+}
+
+/// The score points that the clock timeouts give: the score falls by this
+/// much when each of them is a survivor. `None` with no clock timeout and in
+/// a mode with no score.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "mutant counts are far below 2^52"
+)]
+fn clock_points(report: &MutationReport) -> Option<f64> {
+    let counts = &report.summary.counts;
+    let scored = counts.killed + counts.timeout + counts.survived;
+    (report.summary.clock_timeouts > 0 && report.summary.score.is_some() && scored > 0)
+        .then(|| report.summary.clock_timeouts as f64 * 100.0 / scored as f64)
 }
 
 fn mutant_head(mutant: &MutantResult) -> String {
@@ -303,6 +404,16 @@ fn mutant_head(mutant: &MutantResult) -> String {
     }
     let _ = write!(head, "  {}", location.operator);
     head
+}
+
+fn operator_tier(mutant: &MutantResult) -> fallow_mutation::OperatorTier {
+    if mutant.location.in_logger_call {
+        return fallow_mutation::OperatorTier::LoggerNoise;
+    }
+    fallow_mutation::Operator::from_name(&mutant.location.operator).map_or(
+        fallow_mutation::OperatorTier::Behavioral,
+        fallow_mutation::Operator::priority_tier,
+    )
 }
 
 /// The `limit` best-ranked mutants with `status`, grouped by file. Files
@@ -317,11 +428,12 @@ fn grouped(
     let mut selected: Vec<&MutantResult> = report
         .mutants
         .iter()
-        .filter(|mutant| mutant.status == status)
+        .filter(|mutant| mutant.status == status && !fallow_output::is_reverted_change(mutant))
         .collect();
     selected.sort_by(|a, b| {
-        (rank(a), &a.location.file, a.location.line).cmp(&(
+        (rank(a), operator_tier(a), &a.location.file, a.location.line).cmp(&(
             rank(b),
+            operator_tier(b),
             &b.location.file,
             b.location.line,
         ))
@@ -337,11 +449,20 @@ fn grouped(
     let mut groups: Vec<(&str, Vec<&MutantResult>)> = files
         .into_iter()
         .map(|(file, mut mutants)| {
-            mutants.sort_by_key(|mutant| (rank(mutant), mutant.location.line));
+            mutants
+                .sort_by_key(|mutant| (rank(mutant), operator_tier(mutant), mutant.location.line));
             (file, mutants)
         })
         .collect();
-    groups.sort_by_key(|(file, mutants)| (mutants.first().map_or(u32::MAX, |m| rank(m)), *file));
+    groups.sort_by_key(|(file, mutants)| {
+        (
+            mutants.first().map_or(
+                (u32::MAX, fallow_mutation::OperatorTier::LoggerNoise),
+                |m| (rank(m), operator_tier(m)),
+            ),
+            *file,
+        )
+    });
     groups
 }
 
@@ -357,8 +478,48 @@ fn covered_by_line(tests: &[String]) -> Option<String> {
     })
 }
 
+/// The number of test files that the note under a static survivor names.
+const MAX_EXPORT_TEST_FILES_SHOWN: usize = 3;
+
+/// The note under a `survived` static mutant with a test reach: the test
+/// files that name its export, at most `limit`. Each test that loads the
+/// module covers such a mutant, so these files show where an assertion
+/// belongs. A `mocked-only` note says that a mock is on the import path.
+/// `None` for a reach without an export.
+pub fn export_test_files_note(reach: &MutantTestReach, limit: usize) -> Option<String> {
+    let export = reach.export_name.as_deref()?;
+    if reach.tests.is_empty() {
+        return Some(if reach.reach == TestReachClass::Transitive {
+            format!("no test file names `{export}`: tests reach it only through other modules")
+        } else {
+            format!("no test file names `{export}`")
+        });
+    }
+    let shown: Vec<&str> = reach.tests.iter().take(limit).map(String::as_str).collect();
+    let label = if reach.reach == TestReachClass::MockedOnly {
+        format!("test files that name `{export}` through a mocked module")
+    } else {
+        format!("test files that name `{export}`")
+    };
+    let mut note = format!("{label}: {}", shown.join(", "));
+    let hidden = reach.tests.len().saturating_sub(limit);
+    if hidden > 0 {
+        let _ = write!(note, ", +{hidden} more");
+    }
+    Some(note)
+}
+
 /// The note under a survivor with an `equivalence_hint`.
-pub const EQUIVALENCE_HINT_TEXT: &str = "hint: the type of the receiver excludes null and undefined. If no runtime value can be nullish, the mutant is equivalent; record it in a verdict file.";
+pub const fn equivalence_hint_text(hint: MutantEquivalenceHint) -> &'static str {
+    match hint {
+        MutantEquivalenceHint::TypeNonNullish => {
+            "hint: the type of the receiver excludes null and undefined. If no runtime value can be nullish, the mutant is equivalent; record it in a verdict file."
+        }
+        MutantEquivalenceHint::ConstantParameter => {
+            "hint: each visible call passes the same literal for the parameter that this test reads, so the test always has this value. If no caller outside the project exists, the mutant is equivalent; record it in a verdict file."
+        }
+    }
+}
 
 fn render_survivors(out: &mut String, report: &MutationReport, code: Option<&CodeLookup>) {
     let groups = grouped(report, MutantStatus::Survived, MAX_SURVIVORS_SHOWN);
@@ -389,11 +550,18 @@ fn render_survivors(out: &mut String, report: &MutationReport, code: Option<&Cod
                 "      {}",
                 format!("id {}", mutant.location.mutant_id).dimmed()
             );
+            if let Some(note) = mutant
+                .test_reach
+                .as_ref()
+                .and_then(|reach| export_test_files_note(reach, MAX_EXPORT_TEST_FILES_SHOWN))
+            {
+                let _ = writeln!(out, "      {}", note.dimmed());
+            }
             if let Some(line) = covered_by_line(&mutant.covering_tests) {
                 let _ = writeln!(out, "      {}", line.dimmed());
             }
-            if mutant.equivalence_hint.is_some() {
-                let _ = writeln!(out, "      {}", EQUIVALENCE_HINT_TEXT.dimmed());
+            if let Some(hint) = mutant.equivalence_hint {
+                let _ = writeln!(out, "      {}", equivalence_hint_text(hint).dimmed());
             }
         }
     }
@@ -408,11 +576,9 @@ fn render_survivors(out: &mut String, report: &MutationReport, code: Option<&Cod
 /// full list is in the JSON report.
 fn render_no_coverage(out: &mut String, report: &MutationReport) {
     let mut files: BTreeMap<&str, Vec<&MutantResult>> = BTreeMap::new();
-    for mutant in report
-        .mutants
-        .iter()
-        .filter(|mutant| mutant.status == MutantStatus::NoCoverage)
-    {
+    for mutant in report.mutants.iter().filter(|mutant| {
+        mutant.status == MutantStatus::NoCoverage && !fallow_output::is_reverted_change(mutant)
+    }) {
         files
             .entry(mutant.location.file.as_str())
             .or_default()
@@ -516,6 +682,27 @@ fn write_skipped_files(out: &mut String, skipped: &[MutationSkippedFile]) {
     }
 }
 
+/// Writes one line for each path of a `paths` scope that selects no file.
+/// Returns true when it wrote a line.
+fn write_unmatched_paths(out: &mut String, unmatched: &[MutationUnmatchedPath]) -> bool {
+    for entry in unmatched {
+        let reason = match entry.reason.as_str() {
+            UNMATCHED_NOT_FOUND => "the path does not exist",
+            UNMATCHED_IGNORED => "ignorePatterns or a built-in ignore excludes it",
+            UNMATCHED_MUTATION_IGNORED => "mutation.ignore excludes it",
+            _ => {
+                "it selects only test files, declaration files or files that fallow does not analyze"
+            }
+        };
+        let _ = writeln!(
+            out,
+            "Unmatched path: {} ({reason})",
+            format_path(&entry.path)
+        );
+    }
+    !unmatched.is_empty()
+}
+
 fn render_footer_lines(out: &mut String, report: &MutationReport) {
     let mut footer = String::new();
     let pruned = prune_counts(
@@ -611,9 +798,16 @@ fn render_footer_lines(out: &mut String, report: &MutationReport) {
     }
 }
 
+const NO_TESTS_LINE: &str = "No tests: Fallow found no test files, so no mutant can be killed.";
+
+/// The settings that select the test files of a run or a plan.
+const NO_TESTS_HINT: &str = "  hint: name the test runner in `mutation.runner`. If it is set, name the test files in a package.json script or in the config of the runner.";
+
 /// The lines under the score line: the coverage, the empty states, the
-/// minimum score and the runner facts.
-fn render_status_lines(out: &mut String, report: &MutationReport, min_score: Option<f64>) {
+/// minimums and the runner facts.
+fn render_status_lines(out: &mut String, report: &MutationReport, options: &RunReportOptions<'_>) {
+    let min_coverage = options.min_coverage;
+    let concurrency_source = options.concurrency_source;
     let counts = &report.summary.counts;
     if let Some(coverage) = report.summary.coverage
         && !report.no_test_files
@@ -621,45 +815,40 @@ fn render_status_lines(out: &mut String, report: &MutationReport, min_score: Opt
         let _ = writeln!(
             out,
             "Coverage {}  no coverage {}",
-            percent(Some(coverage)),
+            percent_against(Some(coverage), min_coverage),
             counts.no_coverage
         );
     }
-    if report.no_test_files && counts.no_coverage > 0 {
+    // An unmatched path explains an empty scope better than a missing test.
+    let explained = write_unmatched_paths(out, &report.unmatched_path_reasons) && counts.total == 0;
+    if explained {
+        // The unmatched lines are the status.
+    } else if report.no_test_files && counts.no_coverage > 0 {
         let _ = writeln!(
             out,
-            "No tests: the project has no test files, so the {} {} no coverage.",
+            "No tests: Fallow found no test files, so the {} {} no coverage.\n{NO_TESTS_HINT}",
             counts.no_coverage,
             plural(counts.no_coverage, "mutant has", "mutants have")
         );
     } else if report.no_test_files {
-        out.push_str("No tests: the project has no test files, so no mutant can be killed.\n");
-    } else if counts.total == 0 {
+        let _ = writeln!(out, "{NO_TESTS_LINE}\n{NO_TESTS_HINT}");
+    } else if counts.total == 0
+        && report
+            .reverted_changes
+            .as_ref()
+            .is_none_or(|section| section.changes.is_empty())
+    {
         out.push_str(&no_data_line(&report.scope));
+    } else if counts.total > 0
+        && report.kill_matrix.target_mode != Some(MutationKillMatrixTargetMode::TargetFirst)
+    {
+        let result = headline(counts, &report.summary);
+        // The survivor section has its own heading and count.
+        if !matches!(result, MutationHeadline::Survivors { .. }) {
+            let _ = writeln!(out, "{}", result.text(counts));
+        }
     }
-    if let Some(min_score) = min_score {
-        let line = match report.summary.score {
-            Some(score) if score * 100.0 < min_score => human_status_line(
-                HumanStatus::Failure,
-                format!("Minimum score {min_score}%: missed"),
-            )
-            .red()
-            .bold()
-            .to_string(),
-            Some(_) => {
-                human_status_line(HumanStatus::Ok, format!("Minimum score {min_score}%: met"))
-                    .green()
-                    .to_string()
-            }
-            None => human_status_line(
-                HumanStatus::Inactive,
-                format!("Minimum score {min_score}%: not measured"),
-            )
-            .dimmed()
-            .to_string(),
-        };
-        let _ = writeln!(out, "{line}");
-    }
+    minimums::write_minimums(out, report, options);
     let typecheck_not_run = report.runner.as_ref().is_some_and(|runner| {
         runner
             .notes
@@ -678,18 +867,303 @@ fn render_status_lines(out: &mut String, report: &MutationReport, min_score: Opt
         });
     }
     if let Some(typecheck) = &report.typecheck {
-        let _ = writeln!(out, "{}", typecheck_line(typecheck));
+        for line in typecheck_lines(typecheck) {
+            let _ = writeln!(out, "{line}");
+        }
     }
-    if let Some(cache) = report.cache.as_ref().filter(|cache| cache.hits > 0) {
+    render_run_facts(out, report, concurrency_source);
+}
+
+/// The lines about the workers, the cache, the resume and the retry scope of
+/// a run.
+fn render_run_facts(out: &mut String, report: &MutationReport, concurrency_source: Option<&str>) {
+    if let Some(audit) = &report.reach_audit {
+        let files = audit.test_files.len();
+        let edges = audit.unplanned_edges.len();
         let _ = writeln!(
             out,
-            "Cache: {} {} from an earlier run. Pass --no-cache to run each mutant.",
-            cache.hits,
-            plural(cache.hits, "result came", "results came")
+            "Reach audit  {files} test {}  {edges} unplanned {}",
+            plural(files, "file", "files"),
+            plural(edges, "path", "paths")
         );
+    }
+    if let Some(runner) = &report.runner {
+        let workers = plural(runner.concurrency, "runner process", "runner processes");
+        let _ = match concurrency_source {
+            Some(source) => writeln!(
+                out,
+                "Workers: {} {workers} (the limit comes from {source}).",
+                runner.concurrency
+            ),
+            None => writeln!(
+                out,
+                "Workers: {} {workers}. Pass --concurrency to change the limit.",
+                runner.concurrency
+            ),
+        };
+    }
+    if let Some(line) = watchdog_line(report) {
+        out.push_str(&line);
+    }
+    if let Some(cache) = report.cache.as_ref() {
+        let _ = cache_line(out, cache);
+        if let Some(line) = cache.reach_selection.as_ref().and_then(reach_line) {
+            let _ = writeln!(out, "{line}");
+        }
+        if let Some(test_run) = &cache.test_run {
+            let _ = writeln!(out, "{}", crate::mutation_test_run::human_line(test_run));
+        }
     }
     if let Some(resume) = &report.resume {
         let _ = writeln!(out, "{}", resume_line(resume));
+    }
+    if report.retry_scope.is_some() {
+        out.push_str(NARROW_RETRY_NOTE);
+    }
+    if report.summary.ignored_static > 0 {
+        let count = report.summary.ignored_static;
+        let noun = plural(count, "mutant", "mutants");
+        let _ = writeln!(
+            out,
+            "Ignored static: {count} {noun} in module-level code did not run (--ignore-static); excluded from the score."
+        );
+    }
+}
+
+/// The line of a run with `timeout` mutants that the watchdog stopped in
+/// each run, also in the retry with the doubled or measured window. High
+/// host load can cause that as well as a hang (issue #5561). No line when
+/// there is none.
+fn watchdog_line(report: &MutationReport) -> Option<String> {
+    let count = report
+        .mutants
+        .iter()
+        .filter(|mutant| {
+            mutant.status == MutantStatus::Timeout
+                && !mutant.attempts.is_empty()
+                && mutant.attempts.iter().all(|attempt| attempt.watchdog)
+        })
+        .count();
+    let parallel = report
+        .runner
+        .as_ref()
+        .is_some_and(|runner| runner.concurrency > 1);
+    (count > 0).then(|| {
+        format!(
+            "Watchdog: {count} {} no result before the watchdog in each run. High host load can cause this. Run again {} to confirm {}.\n",
+            plural(count, "timeout got", "timeouts got"),
+            if parallel {
+                "with a lower --concurrency"
+            } else {
+                "on a host with less load"
+            },
+            if count == 1 { "it" } else { "them" }
+        )
+    })
+}
+
+/// The note of a run that confirmed each survivor with the tests of its
+/// first run only (`--retry-scope covering`).
+const NARROW_RETRY_NOTE: &str = "Retry scope: covering. Each survivor ran again with its first-run tests only, so a test that reads a value that an earlier test cached can still detect it. Pass --retry-scope file to confirm.\n";
+
+/// The line of a run that used the cache: the results and the dry-run test
+/// files that came from an earlier run. No line when nothing came from it.
+fn cache_line(out: &mut String, cache: &MutationCacheOutput) -> std::fmt::Result {
+    let results = (cache.hits > 0)
+        .then(|| format!("{} {}", cache.hits, plural(cache.hits, "result", "results")));
+    let dry_files = cache.dry_run_hits + cache.dry_run_misses;
+    let dry_runs = (cache.dry_run_hits > 0).then(|| {
+        format!(
+            "the dry run of {} of {dry_files} {}",
+            cache.dry_run_hits,
+            plural(dry_files, "test file", "test files")
+        )
+    });
+    let parts: Vec<String> = results.into_iter().chain(dry_runs).collect();
+    if parts.is_empty() {
+        return Ok(());
+    }
+    let opt_out = if cache.dry_run_hits > 0 {
+        "Pass --no-cache to run each mutant and dry-run each test file."
+    } else {
+        "Pass --no-cache to run each mutant."
+    };
+    writeln!(
+        out,
+        "Cache: {} came from an earlier run. {opt_out}",
+        parts.join(" and ")
+    )
+}
+
+/// The plain words of each reason that keeps a test file in the dry run. The
+/// order breaks a tie of the largest reason in the report line.
+const KEPT_REASON_TEXTS: [(&str, &str); 13] = [
+    ("no-record", "no record yet"),
+    ("environment", "changed environment"),
+    ("runner-config-changed", "changed runner config"),
+    ("new-reach-file", "test now loads a new file"),
+    ("unknown-loaded-file", "loaded file not in the record"),
+    (
+        "changed-file-without-probes",
+        "changed JSON, component or unparsed file",
+    ),
+    ("changed-skeleton", "changed top-level code or imports"),
+    (
+        "changed-entered-function",
+        "changed function that the file ran",
+    ),
+    (
+        "changed-binding",
+        "changed export or name that the test reads",
+    ),
+    ("mutant-in-loaded-code", "mutant in top-level module code"),
+    (
+        "loads-mutated-declarator",
+        "kept as the covering test of a mutated variable",
+    ),
+    (
+        "mutant-in-entered-function",
+        "mutant in a function that the file ran",
+    ),
+    (
+        "mutant-in-file-without-probes",
+        "mutant in a JSON, component or unparsed file",
+    ),
+];
+
+/// The position of a kept reason in the order of the report. An unknown
+/// reason comes after each known one.
+fn kept_reason_rank(reason: &str) -> usize {
+    fallow_output::MUTATION_KEEP_REASONS
+        .iter()
+        .position(|code| *code == reason)
+        .unwrap_or(fallow_output::MUTATION_KEEP_REASONS.len())
+}
+
+/// The plain words of a kept reason. An unknown reason prints its code.
+fn kept_reason_text(reason: &str) -> &str {
+    KEPT_REASON_TEXTS
+        .iter()
+        .find(|(code, _)| *code == reason)
+        .map_or(reason, |(_, text)| text)
+}
+
+/// The line of a run with reach selection. No line when the dry run had no
+/// test file to select from. No line in the default mode when the runner
+/// workers share modules: the user asked for nothing, and a later run of the
+/// project adds no probes.
+fn reach_line(reach: &MutationReachSelectionOutput) -> Option<String> {
+    let default_shares_modules = reach.source == MutationReachSelectionSource::Default
+        && reach.disabled.as_deref() == Some("runner-shares-modules");
+    let selected_from_none = reach.disabled.is_none()
+        && reach.mode == MutationReachSelectionMode::On
+        && reach.dropped == 0
+        && reach.kept.is_empty();
+    (!default_shares_modules && !selected_from_none).then(|| reach_text(reach))
+}
+
+/// The line of an `on` run that left out no test file: why it kept each one.
+fn kept_all_text(reach: &MutationReachSelectionOutput, total: usize) -> String {
+    let files = plural(total, "test file", "test files");
+    if reach.kept.keys().all(|reason| reason == "no-record") {
+        return if reach.recorded > 0 {
+            format!(
+                "Reach selection: no record yet. This run wrote the record of {} {} for the next run.",
+                reach.recorded,
+                plural(reach.recorded, "test file", "test files")
+            )
+        } else {
+            format!("Reach selection: no record yet for {total} {files}.")
+        };
+    }
+    let Some((reason, count)) = reach.kept.iter().min_by(|left, right| {
+        right
+            .1
+            .cmp(left.1)
+            .then_with(|| kept_reason_rank(left.0).cmp(&kept_reason_rank(right.0)))
+            .then_with(|| left.0.cmp(right.0))
+    }) else {
+        return format!("Reach selection: kept all {total} {files}.");
+    };
+    let scope = if total == 1 {
+        "the 1 test file".to_owned()
+    } else {
+        format!("all {total} {files}")
+    };
+    let other = total - count;
+    let rest = if other > 0 {
+        format!(", and {other} for other reasons")
+    } else {
+        String::new()
+    };
+    format!(
+        "Reach selection: kept {scope} ({}: {count}{rest}).{}",
+        kept_reason_text(reason),
+        top_cause_text(reach)
+    )
+}
+
+/// The first entry of `kept_by`, after a space, or nothing when the report
+/// has no entry. For example `Top cause: changed-binding: src/m.ts x via
+/// src/lazy.ts (249 test files).`
+fn top_cause_text(reach: &MutationReachSelectionOutput) -> String {
+    let Some(top) = reach.kept_by.first() else {
+        return String::new();
+    };
+    let mut text = format!(" Top cause: {}: {}", top.reason, top.file);
+    if let Some(name) = &top.name {
+        let _ = write!(text, " {name}");
+    }
+    if let Some(mutant_id) = &top.mutant_id {
+        let _ = write!(text, " mutant {mutant_id}");
+    }
+    if let Some(via) = &top.via {
+        let _ = write!(text, " via {via}");
+    }
+    if let Some(rule) = &top.rule {
+        let _ = write!(text, " by rule {rule}");
+    }
+    let _ = write!(
+        text,
+        " ({} {}). Pass --format json to see each cause in kept_by.",
+        top.count,
+        plural(top.count, "test file", "test files")
+    );
+    text
+}
+
+fn reach_text(reach: &MutationReachSelectionOutput) -> String {
+    if let Some(reason) = &reach.disabled {
+        let why = match reason.as_str() {
+            "kill-matrix-targets" => "a kill matrix target needs the dry run of its file",
+            "runner-shares-modules" => {
+                "the test workers keep the modules of one test file for the next one"
+            }
+            other => other,
+        };
+        return format!("Reach selection: off for this run, because {why}.");
+    }
+    let total = reach.dropped + reach.kept.values().sum::<usize>();
+    let files = plural(total, "test file", "test files");
+    match reach.mode {
+        MutationReachSelectionMode::On if reach.dropped == 0 => kept_all_text(reach, total),
+        MutationReachSelectionMode::On => format!(
+            "Reach selection: left out the dry run of {} of {total} {files}. Pass --reach-selection check to verify, or off to dry-run each test file.",
+            reach.dropped
+        ),
+        MutationReachSelectionMode::Check => match reach.violations.first() {
+            None => format!(
+                "Reach selection check: no dropped test file covers a mutant ({} of {total} {files} dropped).",
+                reach.dropped
+            ),
+            Some(first) => format!(
+                "Reach selection check: {} {}, for example {} covers mutant {}.",
+                reach.violations.len(),
+                plural(reach.violations.len(), "wrong drop", "wrong drops"),
+                first.test_file,
+                first.mutant_id
+            ),
+        },
     }
 }
 
@@ -715,8 +1189,51 @@ fn resume_line(resume: &MutationResumeOutput) -> String {
     line
 }
 
-/// The line of the survivor type check (`--typecheck`).
-fn typecheck_line(typecheck: &MutationTypecheckOutput) -> String {
+/// The lines of the type check. With `--typecheck=all`, a hint can come from
+/// the check before the tests or after them, so the hints have their own
+/// line. The line of the survivor check is then absent when each survivor has
+/// a result from before its tests.
+fn typecheck_lines(typecheck: &MutationTypecheckOutput) -> Vec<String> {
+    let hints = (typecheck.hinted > 0).then(|| {
+        format!(
+            "{} {} an equivalence hint",
+            typecheck.hinted,
+            plural(typecheck.hinted, "has", "have")
+        )
+    });
+    let Some(precheck) = precheck_line(typecheck) else {
+        return vec![survivor_check_line(typecheck, hints.as_deref())];
+    };
+    let mut lines = vec![precheck];
+    if typecheck.survivors > 0 || !typecheck.completed {
+        lines.push(survivor_check_line(typecheck, None));
+    }
+    if typecheck.hinted > 0 {
+        lines.push(format!(
+            "Type check hints: {} {} an equivalence hint",
+            typecheck.hinted,
+            plural(typecheck.hinted, "survivor has", "survivors have")
+        ));
+    }
+    lines
+}
+
+/// The line of the type check before the tests (`--typecheck=all`).
+fn precheck_line(typecheck: &MutationTypecheckOutput) -> Option<String> {
+    let checked = typecheck.prechecked?;
+    let errors = typecheck.compile_errors_before_tests.unwrap_or(0);
+    let mut line = format!(
+        "Type check before the tests: {checked} checked, {errors} {} not type-check and ran no test",
+        plural(errors, "does", "do")
+    );
+    if let Some(unchecked) = typecheck.unchecked_before_tests.filter(|count| *count > 0) {
+        let _ = write!(line, ", {unchecked} not checked");
+    }
+    Some(line)
+}
+
+/// The line of the type check after the tests, with the text of the `hints`.
+fn survivor_check_line(typecheck: &MutationTypecheckOutput, hints: Option<&str>) -> String {
     if !typecheck.completed {
         return format!(
             "Survivor type check: failed, so the {} {} keep the status survived",
@@ -730,13 +1247,8 @@ fn typecheck_line(typecheck: &MutationTypecheckOutput) -> String {
         typecheck.compile_errors,
         plural(typecheck.compile_errors, "does", "do")
     );
-    if typecheck.hinted > 0 {
-        let _ = write!(
-            line,
-            ", {} {} an equivalence hint",
-            typecheck.hinted,
-            plural(typecheck.hinted, "has", "have")
-        );
+    if let Some(hints) = hints {
+        let _ = write!(line, ", {hints}");
     }
     if !typecheck.skipped.is_empty() {
         let reasons: Vec<String> = typecheck
@@ -805,6 +1317,24 @@ fn render_kill_id_list(out: &mut String, label: &str, ids: &[String], one: &str,
             more_line_in(hidden, one, many, "the saved JSON report")
         );
     }
+}
+
+/// The baseline failures that make one target incomplete, at most
+/// [`MAX_MATRIX_IDS_SHOWN`] of them.
+fn render_target_baseline_failures(out: &mut String, failures: &[String]) {
+    if failures.is_empty() {
+        return;
+    }
+    let mut shown: Vec<String> = failures
+        .iter()
+        .take(MAX_MATRIX_IDS_SHOWN)
+        .map(|id| shorten(id, MAX_TEST_NAME_CHARS))
+        .collect();
+    let hidden = failures.len().saturating_sub(MAX_MATRIX_IDS_SHOWN);
+    if hidden > 0 {
+        shown.push(format!("+{hidden} more"));
+    }
+    let _ = writeln!(out, "    Baseline failures: {}", shown.join(", "));
 }
 
 fn render_subsuming_tests(out: &mut String, tests: &[String]) {
@@ -917,6 +1447,9 @@ fn render_kill_matrix(out: &mut String, matrix: &MutationKillMatrix) {
         "\nTest kill evidence: {}",
         kill_matrix_status(matrix.status)
     );
+    if matrix.target_mode == Some(MutationKillMatrixTargetMode::TargetFirst) {
+        out.push_str("  Target-first: a mutant that no target kills ran no other test. Pass --kill-matrix-full for the status of each mutant.\n");
+    }
     for target in matrix.targets.iter().flatten() {
         let _ = write!(
             out,
@@ -934,6 +1467,7 @@ fn render_kill_matrix(out: &mut String, matrix: &MutationKillMatrix) {
             let _ = write!(out, " ({})", target.reasons.join(", "));
         }
         out.push('\n');
+        render_target_baseline_failures(out, &target.baseline_failures);
     }
     for reason in &matrix.reasons {
         let _ = writeln!(out, "  {reason}: {}", kill_matrix_reason(reason));
@@ -991,18 +1525,21 @@ fn render_kill_matrix(out: &mut String, matrix: &MutationKillMatrix) {
     render_test_kill_rows(out, "Observed test kills", &other_rows);
 }
 
+#[path = "mutation_human_header.rs"]
+mod header;
+#[path = "mutation_human_minimums.rs"]
+mod minimums;
+
 /// Renders the human report of a run.
 pub fn render_run(report: &MutationReport, options: &RunReportOptions<'_>) -> String {
-    let tested = report.summary.counts.executed();
-    let mut out = if report.runner.is_some() || tested > 0 {
-        String::from("Mutation testing (ran the project tests)\n")
-    } else {
-        String::from("Mutation testing (no test ran)\n")
-    };
+    let mut out = String::from(header::run_header(report));
     let _ = writeln!(out, "Scope: {}", scope_line(&report.scope));
-    let _ = writeln!(out, "{}", summary_line(report));
-    render_status_lines(&mut out, report, options.min_score);
+    let _ = writeln!(out, "{}", summary_line(report, options.min_score));
+    render_status_lines(&mut out, report, options);
     render_survivors(&mut out, report, options.code);
+    if let Some(section) = &report.reverted_changes {
+        crate::mutation_human_revert::render_reverted_changes(&mut out, section);
+    }
     if !report.no_test_files {
         render_no_coverage(&mut out, report);
     }
@@ -1012,7 +1549,10 @@ pub fn render_run(report: &MutationReport, options: &RunReportOptions<'_>) -> St
         && let Some(first) = report
             .mutants
             .iter()
-            .filter(|mutant| mutant.status == MutantStatus::Survived)
+            .filter(|mutant| {
+                mutant.status == MutantStatus::Survived
+                    && !fallow_output::is_reverted_change(mutant)
+            })
             .min_by_key(|mutant| mutant.location.rank.unwrap_or(u32::MAX))
     {
         let _ = writeln!(
@@ -1024,6 +1564,26 @@ pub fn render_run(report: &MutationReport, options: &RunReportOptions<'_>) -> St
     out
 }
 
+/// Writes the runner line of a plan whose runner a run refuses. A plan with
+/// a supported runner, or with a runtime runner that the plan does not
+/// check, gets no line. A plan with no test file or no mutant gets no line
+/// either, because its run starts no runner.
+fn write_unsupported_runner(out: &mut String, plan: &MutationPlanOutput) {
+    let runner = &plan.runner;
+    if runner.supported != Some(false) || plan.no_test_files || plan.counts.total == 0 {
+        return;
+    }
+    if let Some(message) = &runner.message {
+        let _ = writeln!(
+            out,
+            "Runner: {message}. A run stops before the first mutant."
+        );
+    }
+    if let Some(help) = &runner.help {
+        let _ = writeln!(out, "  hint: {help}");
+    }
+}
+
 /// Renders the human output of `--plan`.
 pub fn render_plan(plan: &MutationPlanOutput) -> String {
     let counts = &plan.counts;
@@ -1032,7 +1592,8 @@ pub fn render_plan(plan: &MutationPlanOutput) -> String {
     let pruned = counts.pruned_dead_code
         + counts.pruned_generated
         + counts.pruned_side_effect_sink
-        + counts.pruned_framework_config;
+        + counts.pruned_framework_config
+        + counts.pruned_build_tool_only;
     let sampled = if counts.sampled_out > 0 {
         format!(" ({} sampled out)", counts.sampled_out)
     } else {
@@ -1054,11 +1615,16 @@ pub fn render_plan(plan: &MutationPlanOutput) -> String {
             "test files reach"
         )
     );
-    if plan.no_test_files {
-        out.push_str("No tests: the project has no test files, so no mutant can be killed.\n");
+    let explained =
+        write_unmatched_paths(&mut out, &plan.unmatched_path_reasons) && counts.total == 0;
+    if explained {
+        // The unmatched lines are the status.
+    } else if plan.no_test_files {
+        let _ = writeln!(out, "{NO_TESTS_LINE}\n{NO_TESTS_HINT}");
     } else if counts.total == 0 {
         out.push_str(&no_data_line(&plan.scope));
     }
+    write_unsupported_runner(&mut out, plan);
     let pruned_by_reason = prune_counts(
         plan.mutants
             .iter()
@@ -1113,15 +1679,25 @@ pub fn render_plan(plan: &MutationPlanOutput) -> String {
             let _ = writeln!(out, "{}", more_line(hidden, "mutant", "mutants"));
         }
     }
+    if let Some(skipped) = &plan.skipped {
+        crate::mutation_human_skipped::write_skipped(&mut out, skipped);
+    }
     out
 }
 
 const fn stale_text(reason: MutationStaleReason) -> &'static str {
     match reason {
+        MutationStaleReason::IdEpochMismatch => "the report uses a different mutant ID epoch",
         MutationStaleReason::FileMissing => "the file is missing",
         MutationStaleReason::NoDigest => "the report has no digest for the file",
         MutationStaleReason::SourceChanged => "the file changed after the report",
         MutationStaleReason::MutantNotReproduced => "the current file does not give this mutant",
+        MutationStaleReason::PatchMissing => {
+            "the report holds no text of an authored edit. Pass the authored mutants document of the run with --mutants <file>"
+        }
+        MutationStaleReason::PatchChanged => {
+            "the document entry is not the patch of the report. Pass the authored mutants document of the run"
+        }
     }
 }
 
@@ -1141,6 +1717,21 @@ fn write_diff_lines(out: &mut String, marker: char, first_line: u32, text: &str)
         };
         let _ = writeln!(out, "{row}");
     }
+}
+
+fn write_authored_header(out: &mut String, authored: &fallow_output::MutationAuthoredRef) {
+    let mode = if authored.mode == Some(fallow_output::AuthoredMutantMode::Overlay) {
+        " (whole file)"
+    } else {
+        ""
+    };
+    let _ = writeln!(
+        out,
+        "Authored `{}` by {}{mode}: {}",
+        printable(&authored.id),
+        printable(&authored.author),
+        printable(&authored.intent)
+    );
 }
 
 /// Renders the human output of `inspect`.
@@ -1171,10 +1762,19 @@ pub fn render_inspect(packet: &MutationInspectOutput) -> String {
         let _ = write!(out, "  (report: {status})");
     }
     out.push('\n');
+    if let Some(authored) = &packet.authored {
+        write_authored_header(&mut out, authored);
+    }
     match (&packet.code, packet.stale_reason) {
         (Some(code), _) => {
             write_diff_lines(&mut out, '-', location.line, &code.original_lines);
             write_diff_lines(&mut out, '+', location.line, &code.mutated_lines);
+        }
+        (
+            None,
+            Some(reason @ (MutationStaleReason::PatchMissing | MutationStaleReason::PatchChanged)),
+        ) => {
+            let _ = writeln!(out, "No code: {}.", stale_text(reason));
         }
         (None, Some(reason)) => {
             let _ = writeln!(
@@ -1184,6 +1784,14 @@ pub fn render_inspect(packet: &MutationInspectOutput) -> String {
             );
         }
         (None, None) => {}
+    }
+    if packet.report_status == Some(MutantStatus::Survived)
+        && let Some(note) = packet
+            .test_reach
+            .as_ref()
+            .and_then(|reach| export_test_files_note(reach, MAX_INSPECT_ITEMS_SHOWN))
+    {
+        let _ = writeln!(out, "\n{note}");
     }
     if !packet.covering_tests.is_empty() {
         let tests = &packet.covering_tests;
@@ -1214,6 +1822,15 @@ pub fn render_inspect(packet: &MutationInspectOutput) -> String {
             let _ = writeln!(out, "{}", more_line(hidden, "file", "files"));
         }
     }
+    write_killing_tests(&mut out, packet);
+    if let Some(replay) = &packet.replay {
+        write_replay(&mut out, replay);
+    }
+    out
+}
+
+/// The killing tests of an inspect packet, or the first killer.
+fn write_killing_tests(out: &mut String, packet: &MutationInspectOutput) {
     if packet.kill_matrix_complete || !packet.killing_tests.is_empty() {
         let title = if packet.kill_matrix_complete {
             "Killing tests (complete matrix)"
@@ -1244,5 +1861,94 @@ pub fn render_inspect(packet: &MutationInspectOutput) -> String {
     } else if let Some(killed_by) = &packet.killed_by {
         let _ = writeln!(out, "\nKilled by: {killed_by}");
     }
-    out
 }
+
+/// The widest text of one replay column.
+const MAX_REPLAY_TEXT_CHARS: usize = 40;
+
+fn replay_cell(call: &MutationReplayCall) -> String {
+    let text = match call.outcome {
+        MutationReplayOutcome::Returned => call.text.clone(),
+        MutationReplayOutcome::Threw => format!("threw {}", call.text),
+        MutationReplayOutcome::TimedOut => "timed out".to_owned(),
+        MutationReplayOutcome::NotCallable => "not a function".to_owned(),
+    };
+    shorten(&text, MAX_REPLAY_TEXT_CHARS)
+}
+
+fn replay_verdict_line(replay: &MutationReplayOutput) -> String {
+    let reason = replay.reason.as_deref().unwrap_or_default();
+    match replay.verdict {
+        MutationReplayVerdict::Witness => format!(
+            "{}: each side gave the same result on each call, and the sides differ. A test with this input can kill the mutant.",
+            "Witness".green().bold()
+        ),
+        MutationReplayVerdict::NoWitnessFound => {
+            let mut chars = reason.chars();
+            let detail = chars.next().map_or_else(
+                || "No witness found".to_owned(),
+                |first| first.to_uppercase().chain(chars).collect(),
+            );
+            format!("{detail}. Another input can still show a difference.")
+        }
+        MutationReplayVerdict::Unstable => format!(
+            "{}: {reason}. A difference that does not repeat is not a witness.",
+            "Unstable".yellow().bold()
+        ),
+        MutationReplayVerdict::Timeout => format!("{}: {reason}.", "Timeout".yellow().bold()),
+        MutationReplayVerdict::NotCallable => format!("Not callable: {reason}."),
+        MutationReplayVerdict::NotReplayable => format!("Not replayable: {reason}."),
+    }
+}
+
+/// The replay section: the call, the results of each side side by side, the
+/// verdict and the fixed values of the replay.
+fn write_replay(out: &mut String, replay: &MutationReplayOutput) {
+    let args: Vec<String> = replay.input.args.iter().map(ToString::to_string).collect();
+    let call = format!(
+        "{}({})",
+        replay.export.as_deref().unwrap_or("?"),
+        args.join(", ")
+    );
+    let _ = write!(out, "\nReplay  {}", shorten(&call, MAX_TEST_NAME_CHARS));
+    if let Some(id) = &replay.input.input_id {
+        let _ = write!(
+            out,
+            "  recorded input {id} ({} of the recorded inputs ran)",
+            replay.inputs_checked
+        );
+    }
+    out.push('\n');
+    if !replay.calls.is_empty() {
+        let cells = |side: MutationReplaySide| -> Vec<String> {
+            replay
+                .calls
+                .iter()
+                .filter(|call| call.side == side)
+                .map(replay_cell)
+                .collect()
+        };
+        let original = cells(MutationReplaySide::Original);
+        let mutant = cells(MutationReplaySide::Mutant);
+        let width = original
+            .iter()
+            .map(|cell| cell.chars().count())
+            .chain(std::iter::once("original".len()))
+            .max()
+            .unwrap_or(0);
+        let _ = writeln!(out, "  call  {:<width$}  mutant", "original");
+        for (index, (left, right)) in original.iter().zip(&mutant).enumerate() {
+            let _ = writeln!(out, "  {:<4}  {left:<width$}  {right}", index + 1);
+        }
+    }
+    let _ = writeln!(out, "{}", replay_verdict_line(replay));
+    let _ = writeln!(
+        out,
+        "Replay contract {}: the clock starts at {} ms and moves 1 ms at each read, Math.random seed {}, a new worker for each call, {} ms call limit.",
+        replay.contract_version, replay.clock_ms, replay.seed, replay.call_timeout_ms
+    );
+}
+
+#[cfg(test)]
+#[path = "mutation_human_tests.rs"]
+mod reason_order_tests;

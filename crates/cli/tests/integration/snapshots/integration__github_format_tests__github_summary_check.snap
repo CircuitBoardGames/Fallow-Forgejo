@@ -1,25 +1,26 @@
 ---
 source: crates/cli/tests/integration/github_format_tests.rs
+assertion_line: 958
 expression: rendered
 ---
-# Fallow Analysis
+## Fallow codebase report
 
 > [!WARNING]
-> **12 issues** found · 321ms
+> **12 findings** found
 
 | Category | Count |
 |----------|------:|
-| [Unused files](https://fallow.tools/docs/explanations/dead-code/#unused-files) | 2 |
-| [Unused exports](https://fallow.tools/docs/explanations/dead-code/#unused-exports) | 2 |
-| [Unused dependencies](https://fallow.tools/docs/explanations/dead-code/#unused-dependencies) | 2 |
-| [Unlisted dependencies](https://fallow.tools/docs/explanations/dead-code/#unlisted-dependencies) | 1 |
-| [Duplicate exports](https://fallow.tools/docs/explanations/dead-code/#duplicate-exports) | 1 |
-| [Circular dependencies](https://fallow.tools/docs/explanations/dead-code/#circular-dependencies) | 1 |
-| [Re-export cycles](https://fallow.tools/docs/explanations/dead-code/#re-export-cycles) | 1 |
-| [Boundary violations](https://fallow.tools/docs/explanations/dead-code/#boundary-violations) | 1 |
-| [Policy violations](https://fallow.tools/docs/explanations/dead-code/#policy-violations) | 2 |
-| [Stale suppressions](https://fallow.tools/docs/explanations/dead-code/#stale-suppressions) | 3 |
-| [Unresolved catalog references](https://fallow.tools/docs/explanations/dead-code/#unresolved-catalog-references) | 1 |
+| [Unused files](https://fallow.tools/docs/rules/unused-file/) | 2 |
+| [Unused exports](https://fallow.tools/docs/rules/unused-export/) | 2 |
+| [Unused dependencies](https://fallow.tools/docs/rules/unused-dependency/) | 2 |
+| [Unlisted dependencies](https://fallow.tools/docs/rules/unlisted-dependency/) | 1 |
+| [Duplicate exports](https://fallow.tools/docs/rules/duplicate-export/) | 1 |
+| [Circular dependencies](https://fallow.tools/docs/rules/circular-dependency/) | 1 |
+| [Re-export cycles](https://fallow.tools/docs/rules/re-export-cycle/) | 1 |
+| [Boundary violations](https://fallow.tools/docs/rules/boundary-violation/) | 1 |
+| [Policy violations](https://fallow.tools/docs/rules/policy-violation/) | 2 |
+| [Stale suppressions](https://fallow.tools/docs/rules/stale-suppression/) | 3 |
+| [Unresolved catalog references](https://fallow.tools/docs/rules/unresolved-catalog-reference/) | 1 |
 
 ---
 
@@ -108,7 +109,7 @@ Imports that cross defined architecture zone boundaries.
 
 <details><summary><strong>Policy violations (2)</strong></summary>
 
-Banned calls, imports, and catalogue-derived effects matched by configured rule packs.
+Banned dependencies, calls, imports, exports, and catalogue-derived effects matched by `bannedDependencies` or configured rule packs.
 
 | File | Matched | Rule | Severity |
 |------|---------|------|----------|
@@ -119,7 +120,7 @@ Banned calls, imports, and catalogue-derived effects matched by configured rule 
 
 <details><summary><strong>Stale suppressions (3)</strong></summary>
 
-Suppression comments or JSDoc tags that no longer match any active issue.
+Suppression comments or JSDoc tags that no longer match any active finding.
 
 | File | Line | Description |
 |------|-----:|-------------|

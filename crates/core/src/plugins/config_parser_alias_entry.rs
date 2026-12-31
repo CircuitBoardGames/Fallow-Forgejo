@@ -3,7 +3,8 @@
 //! Vite and Rollup accept a string or a regular expression as `find`. The
 //! resolver keeps aliases as `(prefix, replacement)` pairs, so only three regex
 //! shapes map to it:
-//! - An anchored literal, such as `/^node:module$/`. The key is the literal.
+//! - An anchored literal, such as `/^node:module$/`. The key is the literal with
+//!   a trailing `$`, the exact marker of webpack.
 //! - An anchored prefix with one trailing capture, such as `/^@\/(.*)$/`, when
 //!   the replacement ends with `/$1`. The key is the prefix and the replacement
 //!   loses the `/$1` suffix.
@@ -12,14 +13,19 @@
 //!
 //! Every other regex gives no alias.
 //!
-//! Limit: the resolver matches every key as a prefix. Thus an exact key such as
-//! `lodash` from `/^lodash$/` also matches `lodash/fp`, which Vite does not
-//! alias. A capture key also matches `<prefix>` without a rest.
+//! The resolver matches every key as a prefix, so `alias_replacement` decides how
+//! an exact key is applied. A capture key also matches `<prefix>` without a
+//! rest, which Vite does not alias.
 
-use oxc_ast::ast::{Expression, ObjectExpression, RegExpFlags, RegExpLiteral, TemplateLiteral};
+use oxc_ast::ast::{
+    ArrayExpressionElement, BinaryOperator, Expression, ObjectExpression, Program, RegExpFlags,
+    RegExpLiteral, TemplateLiteral,
+};
 
 use super::{
-    PathScope, alias_replacement_kinded, expression_to_string, find_property, path_string_in,
+    MAX_ALIAS_RESOLVE_DEPTH, PathScope, alias_replacement_kinded, expression_to_string,
+    find_property, find_variable_init_expression, get_nested_expression, is_dirname_anchor,
+    is_dirname_constant, is_package_specifier, path_string_in, read_each_config,
 };
 
 /// The capture group text that matches the rest of the specifier.
@@ -40,32 +46,150 @@ enum RegexAliasKey {
     SlashPrefix(String),
 }
 
-/// Build the `(find, replacement, is_bare)` tuple of one alias array entry.
+/// Build the `(find, replacement, is_bare)` tuples of one alias array entry,
+/// reading both branches when `replacement` is a conditional expression.
 ///
 /// A string `find` is the alias key as written. A regular expression `find`
 /// maps to a key only when the prefix alias model can express it; see
 /// [`regex_alias_pair`].
-pub(super) fn object_alias_pair(
+pub(super) fn object_alias_pairs(
     obj: &ObjectExpression<'_>,
     scope: PathScope<'_>,
-) -> Option<(String, String, bool)> {
+) -> Vec<(String, String, bool)> {
+    let Some(find) = find_property(obj, "find").map(|prop| &prop.value) else {
+        return Vec::new();
+    };
+    let Some(replacement_expr) = find_property(obj, "replacement").map(|prop| &prop.value) else {
+        return Vec::new();
+    };
+    let mut replacements = Vec::new();
+    collect_entry_replacements(replacement_expr, scope, 0, &mut replacements);
+    replacements
+        .into_iter()
+        .filter_map(|(replacement, is_bare)| match find.without_parentheses() {
+            Expression::RegExpLiteral(regex) => regex_alias_pair(regex, &replacement)
+                .map(|(key, replacement)| (key, replacement, is_bare)),
+            other => expression_to_string(other).map(|key| (key, replacement, is_bare)),
+        })
+        .collect()
+}
+
+fn collect_entry_replacements(
+    expr: &Expression<'_>,
+    scope: PathScope<'_>,
+    depth: usize,
+    out: &mut Vec<(String, bool)>,
+) {
+    if depth >= MAX_ALIAS_RESOLVE_DEPTH {
+        return;
+    }
+    match expr.get_inner_expression() {
+        Expression::ConditionalExpression(cond) => {
+            collect_entry_replacements(&cond.consequent, scope, depth + 1, out);
+            collect_entry_replacements(&cond.alternate, scope, depth + 1, out);
+        }
+        _ => {
+            if let Some(pair) = alias_replacement_kinded(expr, scope) {
+                out.push(pair);
+            }
+        }
+    }
+}
+
+impl super::ParsedConfigAst<'_, '_> {
+    /// Extract the packages that alias entries with a regular expression `find`
+    /// name as their replacement, such as `identity-obj-proxy` in
+    /// `{ find: /\.css$/, replacement: 'identity-obj-proxy' }`.
+    ///
+    /// The prefix alias model can not express most of these entries, but Vite
+    /// still loads the replacement package. The walk follows array spreads and
+    /// local bindings. It does not read imported alias modules.
+    #[must_use]
+    pub(crate) fn regex_alias_packages(&self, prop_path: &[&str]) -> Vec<String> {
+        self.read(|program| {
+            read_each_config(program, |obj| {
+                let expr = get_nested_expression(obj, prop_path)?;
+                let mut packages = Vec::new();
+                regex_alias_packages(program, expr, 0, &mut packages);
+                (!packages.is_empty()).then_some(packages)
+            })
+        })
+        .unwrap_or_default()
+    }
+}
+
+fn regex_alias_packages(
+    program: &Program<'_>,
+    expr: &Expression<'_>,
+    depth: usize,
+    packages: &mut Vec<String>,
+) {
+    if depth >= MAX_ALIAS_RESOLVE_DEPTH {
+        return;
+    }
+    match expr.get_inner_expression() {
+        Expression::ArrayExpression(arr) => {
+            for element in &arr.elements {
+                match element {
+                    ArrayExpressionElement::SpreadElement(spread) => {
+                        regex_alias_packages(program, &spread.argument, depth + 1, packages);
+                    }
+                    _ => {
+                        if let Some(Expression::ObjectExpression(obj)) = element.as_expression()
+                            && let Some(package) =
+                                regex_find_package(obj, PathScope::Program(program))
+                        {
+                            packages.push(package);
+                        }
+                    }
+                }
+            }
+        }
+        Expression::Identifier(id) => {
+            if let Some(init) = find_variable_init_expression(program, id.name.as_str()) {
+                regex_alias_packages(program, init, depth + 1, packages);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The package that one `{ find, replacement }` entry names, when `find` is a
+/// regular expression and `replacement` is a bare package string. A `$`
+/// reference in the package name gives no package, because the capture
+/// decides the name.
+fn regex_find_package(obj: &ObjectExpression<'_>, scope: PathScope<'_>) -> Option<String> {
     let find = &find_property(obj, "find")?.value;
+    if !matches!(find.without_parentheses(), Expression::RegExpLiteral(_)) {
+        return None;
+    }
     let (replacement, is_bare) = find_property(obj, "replacement")
         .and_then(|prop| alias_replacement_kinded(&prop.value, scope))?;
-    match find.without_parentheses() {
-        Expression::RegExpLiteral(regex) => regex_alias_pair(regex, &replacement)
-            .map(|(key, replacement)| (key, replacement, is_bare)),
-        other => expression_to_string(other).map(|key| (key, replacement, is_bare)),
+    if !is_bare || !is_package_specifier(&replacement) {
+        return None;
     }
+    let package = crate::resolve::extract_package_name(&replacement);
+    (!package.contains('$')).then_some(package)
 }
 
 /// Evaluate an alias replacement path. A template literal that starts with a
 /// path call, such as `${path.resolve(__dirname, 'src')}/$1`, is read too,
 /// because regex aliases use it to append a capture reference to a directory.
+/// A concatenation, such as `path.resolve(__dirname, 'src') + '/'`, is read the
+/// same way.
 pub(super) fn path_value(expr: &Expression<'_>, scope: PathScope<'_>) -> Option<String> {
     match expr {
         Expression::TemplateLiteral(template) if !template.expressions.is_empty() => {
             path_template_string(template, scope)
+        }
+        Expression::BinaryExpression(binary) if binary.operator == BinaryOperator::Addition => {
+            let left = if is_dirname_anchor(&binary.left) {
+                ".".to_owned()
+            } else {
+                path_value(&binary.left, scope)?
+            };
+            let right = path_value(&binary.right, scope)?;
+            Some(format!("{left}{right}"))
         }
         _ => path_string_in(expr, scope),
     }
@@ -117,7 +241,7 @@ fn regex_alias_pair(regex: &RegExpLiteral<'_>, replacement: &str) -> Option<(Str
 /// `/src/libb`, which the prefix model can not express.
 fn alias_pair_for_key(key: RegexAliasKey, replacement: &str) -> Option<(String, String)> {
     let (key, replacement) = match key {
-        RegexAliasKey::Exact(key) => (key, replacement),
+        RegexAliasKey::Exact(key) => (format!("{key}$"), replacement),
         RegexAliasKey::Prefix(key) => (key, replacement.strip_suffix(CAPTURE_SUFFIX)?),
         RegexAliasKey::SlashPrefix(key) => {
             replacement.strip_suffix('/')?;
@@ -173,6 +297,25 @@ fn unescape_literal(fragment: &str) -> Option<String> {
         }
     }
     Some(literal)
+}
+
+/// Whether an alias value is the directory of the config: `__dirname` or
+/// another anchor, alone or as the only argument of `resolve` or `join`.
+pub(super) fn names_config_directory(expr: &Expression, scope: PathScope<'_>) -> bool {
+    let is_anchor = |expr: &Expression| is_dirname_anchor(expr) || is_dirname_constant(expr, scope);
+    if is_anchor(expr) {
+        return true;
+    }
+    let Expression::CallExpression(call) = expr else {
+        return false;
+    };
+    let callee = match &call.callee {
+        Expression::Identifier(id) => id.name.as_str(),
+        Expression::StaticMemberExpression(member) => member.property.name.as_str(),
+        _ => return false,
+    };
+    matches!(callee, "resolve" | "join")
+        && matches!(call.arguments.as_slice(), [only] if only.as_expression().is_some_and(is_anchor))
 }
 
 #[cfg(test)]

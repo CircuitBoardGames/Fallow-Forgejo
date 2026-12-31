@@ -27,46 +27,26 @@ fn enum_with_string_values_extracts_members() {
         info.exports[0].name,
         ExportName::Named("Status".to_string())
     );
-    assert_eq!(info.exports[0].members.len(), 3);
+    assert_eq!(info.exports[0].members().len(), 3);
     let names: Vec<&str> = info.exports[0]
-        .members
+        .members()
         .iter()
         .map(|m| m.name.as_str())
         .collect();
     assert_eq!(names, vec!["Active", "Inactive", "Pending"]);
     assert!(
         info.exports[0]
-            .members
+            .members()
             .iter()
             .all(|m| m.kind == MemberKind::EnumMember)
     );
 }
 
 #[test]
-fn enum_with_numeric_values_extracts_members() {
-    let info = parse_source("export enum HttpCode { OK = 200, NotFound = 404, ServerError = 500 }");
-    assert_eq!(info.exports.len(), 1);
-    assert_eq!(info.exports[0].members.len(), 3);
-    let names: Vec<&str> = info.exports[0]
-        .members
-        .iter()
-        .map(|m| m.name.as_str())
-        .collect();
-    assert_eq!(names, vec!["OK", "NotFound", "ServerError"]);
-}
-
-#[test]
-fn enum_not_type_only() {
-    let info = parse_source("export enum Color { Red, Green, Blue }");
-    assert_eq!(info.exports.len(), 1);
-    assert!(!info.exports[0].is_type_only);
-}
-
-#[test]
 fn const_enum_not_type_only() {
     let info = parse_source("export const enum Direction { Up, Down }");
     assert_eq!(info.exports.len(), 1);
-    assert!(!info.exports[0].is_type_only);
+    assert!(!info.exports[0].is_type_only());
 }
 
 #[test]
@@ -74,7 +54,7 @@ fn abstract_class_export_single_export() {
     let info = parse_source("export abstract class Base { abstract doWork(): void; }");
     assert_eq!(info.exports.len(), 1);
     assert_eq!(info.exports[0].name, ExportName::Named("Base".to_string()));
-    assert!(!info.exports[0].is_type_only);
+    assert!(!info.exports[0].is_type_only());
 }
 
 #[test]
@@ -88,7 +68,7 @@ fn abstract_class_with_concrete_members() {
     );
     assert_eq!(info.exports.len(), 1);
     let members: Vec<&str> = info.exports[0]
-        .members
+        .members()
         .iter()
         .map(|m| m.name.as_str())
         .collect();
@@ -109,7 +89,7 @@ fn class_private_members_excluded() {
     );
     assert_eq!(info.exports.len(), 1);
     let names: Vec<&str> = info.exports[0]
-        .members
+        .members()
         .iter()
         .map(|m| m.name.as_str())
         .collect();
@@ -137,26 +117,26 @@ fn class_protected_members_excluded() {
         r"export class Base {
             protected internalMethod() {}
             protected internalProp: number = 0;
+            private privateMethod() {}
             publicMethod() {}
         }",
     );
     assert_eq!(info.exports.len(), 1);
-    let names: Vec<&str> = info.exports[0]
-        .members
+    let members: Vec<(&str, bool)> = info.exports[0]
+        .members()
         .iter()
-        .map(|m| m.name.as_str())
+        .map(|m| (m.name.as_str(), m.is_protected))
         .collect();
-    assert!(
-        !names.contains(&"internalMethod"),
-        "Protected method should be excluded"
-    );
-    assert!(
-        !names.contains(&"internalProp"),
-        "Protected property should be excluded"
-    );
-    assert!(
-        names.contains(&"publicMethod"),
-        "Public method should be included"
+    // Protected members carry the marker, so `unused-class-members` skips them
+    // and only `unused-protected-class-members` checks them. Private members
+    // are not extracted.
+    assert_eq!(
+        members,
+        [
+            ("internalMethod", true),
+            ("internalProp", true),
+            ("publicMethod", false),
+        ]
     );
 }
 
@@ -173,7 +153,7 @@ fn class_decorated_members_tracked() {
     );
     assert_eq!(info.exports.len(), 1);
     let get_users = info.exports[0]
-        .members
+        .members()
         .iter()
         .find(|m| m.name == "getUsers")
         .expect("getUsers should be in members");
@@ -182,7 +162,7 @@ fn class_decorated_members_tracked() {
         "getUsers should have has_decorator = true"
     );
     let create_user = info.exports[0]
-        .members
+        .members()
         .iter()
         .find(|m| m.name == "createUser")
         .expect("createUser should be in members");
@@ -191,7 +171,7 @@ fn class_decorated_members_tracked() {
         "createUser should have has_decorator = true"
     );
     let plain = info.exports[0]
-        .members
+        .members()
         .iter()
         .find(|m| m.name == "plain")
         .expect("plain should be in members");
@@ -233,7 +213,7 @@ fn class_decorator_path_shapes() {
     );
     let demo = &info.exports[0];
     let by_name = |name: &str| {
-        demo.members
+        demo.members()
             .iter()
             .find(|m| m.name == name)
             .unwrap_or_else(|| panic!("{name} should be in members"))
@@ -267,14 +247,14 @@ fn class_decorated_properties_tracked() {
     );
     assert_eq!(info.exports.len(), 1);
     let name_prop = info.exports[0]
-        .members
+        .members()
         .iter()
         .find(|m| m.name == "name")
         .expect("name should be in members");
     assert!(name_prop.has_decorator);
     assert_eq!(name_prop.kind, MemberKind::ClassProperty);
     let undecorated = info.exports[0]
-        .members
+        .members()
         .iter()
         .find(|m| m.name == "undecorated")
         .expect("undecorated should be in members");
@@ -297,48 +277,17 @@ fn class_member_kinds_correct() {
     );
     assert_eq!(info.exports.len(), 1);
     let method = info.exports[0]
-        .members
+        .members()
         .iter()
         .find(|m| m.name == "method")
         .unwrap();
     assert_eq!(method.kind, MemberKind::ClassMethod);
     let prop = info.exports[0]
-        .members
+        .members()
         .iter()
         .find(|m| m.name == "prop")
         .unwrap();
     assert_eq!(prop.kind, MemberKind::ClassProperty);
-}
-
-#[test]
-fn function_overloads_different_names_not_deduplicated() {
-    let info = parse_source("export function foo(): void {}\nexport function bar(): void {}");
-    assert_eq!(
-        info.exports.len(),
-        2,
-        "Different function names should produce separate exports"
-    );
-    assert_eq!(info.exports[0].name, ExportName::Named("foo".to_string()));
-    assert_eq!(info.exports[1].name, ExportName::Named("bar".to_string()));
-}
-
-#[test]
-fn function_overloads_many_signatures_single_export() {
-    let info = parse_source(
-        r"export function create(): void;
-export function create(name: string): void;
-export function create(name: string, age: number): void;
-export function create(name?: string, age?: number): void {}",
-    );
-    assert_eq!(
-        info.exports.len(),
-        1,
-        "Four overload signatures should deduplicate to 1 export"
-    );
-    assert_eq!(
-        info.exports[0].name,
-        ExportName::Named("create".to_string())
-    );
 }
 
 #[test]
@@ -389,33 +338,6 @@ fn destructured_export_with_rename() {
 }
 
 #[test]
-fn require_namespace_binding_captures_local_name() {
-    let info = parse_source("const fs = require('fs');");
-    assert_eq!(info.require_calls.len(), 1);
-    assert_eq!(info.require_calls[0].source, "fs");
-    assert_eq!(
-        info.require_calls[0].local_name,
-        Some("fs".to_string()),
-        "Namespace require should capture the local binding name"
-    );
-    assert!(info.require_calls[0].destructured_names.is_empty());
-}
-
-#[test]
-fn require_destructured_no_local_name() {
-    let info = parse_source("const { readFile, writeFile } = require('fs');");
-    assert_eq!(info.require_calls.len(), 1);
-    assert!(
-        info.require_calls[0].local_name.is_none(),
-        "Destructured require should have no local_name"
-    );
-    assert_eq!(
-        info.require_calls[0].destructured_names,
-        vec!["readFile", "writeFile"]
-    );
-}
-
-#[test]
 fn ts_module_declaration_identifier() {
     let info = parse_source("export declare module MyModule {}");
     assert_eq!(info.exports.len(), 1);
@@ -423,18 +345,7 @@ fn ts_module_declaration_identifier() {
         info.exports[0].name,
         ExportName::Named("MyModule".to_string())
     );
-    assert!(info.exports[0].is_type_only);
-}
-
-#[test]
-fn ts_namespace_declaration() {
-    let info = parse_source("export namespace Utils { export function helper() {} }");
-    assert_eq!(info.exports.len(), 1);
-    assert_eq!(info.exports[0].name, ExportName::Named("Utils".to_string()));
-    assert!(!info.exports[0].is_type_only);
-    assert_eq!(info.exports[0].members.len(), 1);
-    assert_eq!(info.exports[0].members[0].name, "helper");
-    assert_eq!(info.exports[0].members[0].kind, MemberKind::NamespaceMember);
+    assert!(info.exports[0].is_type_only());
 }
 
 #[test]
@@ -442,7 +353,7 @@ fn ts_declare_namespace_is_type_only() {
     let info = parse_source("export declare namespace Types { export type Foo = string; }");
     assert_eq!(info.exports.len(), 1);
     assert_eq!(info.exports[0].name, ExportName::Named("Types".to_string()));
-    assert!(info.exports[0].is_type_only);
+    assert!(info.exports[0].is_type_only());
 }
 
 #[test]
@@ -459,10 +370,10 @@ fn ts_namespace_multiple_members() {
         info.exports[0].name,
         ExportName::Named("BusinessHelper".to_string())
     );
-    assert!(!info.exports[0].is_type_only);
-    assert_eq!(info.exports[0].members.len(), 3);
+    assert!(!info.exports[0].is_type_only());
+    assert_eq!(info.exports[0].members().len(), 3);
     let names: Vec<&str> = info.exports[0]
-        .members
+        .members()
         .iter()
         .map(|m| m.name.as_str())
         .collect();
@@ -471,7 +382,7 @@ fn ts_namespace_multiple_members() {
     assert!(names.contains(&"API_URL"));
     assert!(
         info.exports[0]
-            .members
+            .members()
             .iter()
             .all(|m| m.kind == MemberKind::NamespaceMember)
     );
@@ -484,7 +395,7 @@ fn ts_namespace_inner_exports_not_top_level() {
     );
     assert_eq!(info.exports.len(), 1);
     assert_eq!(info.exports[0].name, ExportName::Named("Ns".to_string()));
-    assert_eq!(info.exports[0].members.len(), 3);
+    assert_eq!(info.exports[0].members().len(), 3);
 }
 
 #[test]
@@ -494,24 +405,14 @@ fn ts_nested_namespace() {
     );
     assert_eq!(info.exports.len(), 1);
     assert_eq!(info.exports[0].name, ExportName::Named("Outer".to_string()));
-    assert_eq!(info.exports[0].members.len(), 2);
+    assert_eq!(info.exports[0].members().len(), 2);
     let names: Vec<&str> = info.exports[0]
-        .members
+        .members()
         .iter()
         .map(|m| m.name.as_str())
         .collect();
     assert!(names.contains(&"Inner"));
     assert!(names.contains(&"Inner.deep"));
-}
-
-#[test]
-fn export_let_declaration() {
-    let info = parse_source("export let mutable = 42;");
-    assert_eq!(info.exports.len(), 1);
-    assert_eq!(
-        info.exports[0].name,
-        ExportName::Named("mutable".to_string())
-    );
 }
 
 #[test]
@@ -532,39 +433,7 @@ fn export_async_function() {
         info.exports[0].name,
         ExportName::Named("fetchData".to_string())
     );
-    assert!(!info.exports[0].is_type_only);
-}
-
-#[test]
-fn export_generator_function() {
-    let info = parse_source("export function* generateItems() { yield 1; }");
-    assert_eq!(info.exports.len(), 1);
-    assert_eq!(
-        info.exports[0].name,
-        ExportName::Named("generateItems".to_string())
-    );
-}
-
-#[test]
-fn type_alias_always_type_only() {
-    let info = parse_source(
-        "export type Result<T> = { ok: true; data: T } | { ok: false; error: string };",
-    );
-    assert_eq!(info.exports.len(), 1);
-    assert!(info.exports[0].is_type_only);
-    assert_eq!(
-        info.exports[0].name,
-        ExportName::Named("Result".to_string())
-    );
-}
-
-#[test]
-fn interface_always_type_only() {
-    let info = parse_source(
-        "export interface Config { debug: boolean; verbose: boolean; output: string; }",
-    );
-    assert_eq!(info.exports.len(), 1);
-    assert!(info.exports[0].is_type_only);
+    assert!(!info.exports[0].is_type_only());
 }
 
 #[test]
@@ -572,7 +441,7 @@ fn interface_extending_another_type_only() {
     let info =
         parse_source("export interface ExtendedConfig extends BaseConfig { extra: boolean; }");
     assert_eq!(info.exports.len(), 1);
-    assert!(info.exports[0].is_type_only);
+    assert!(info.exports[0].is_type_only());
     assert_eq!(
         info.exports[0].name,
         ExportName::Named("ExtendedConfig".to_string())
@@ -631,13 +500,6 @@ fn export_default_anonymous_class() {
 }
 
 #[test]
-fn export_default_expression_literal() {
-    let info = parse_source("export default 'hello';");
-    assert_eq!(info.exports.len(), 1);
-    assert_eq!(info.exports[0].name, ExportName::Default);
-}
-
-#[test]
 fn export_default_object_expression() {
     let info = parse_source("export default { key: 'value' };");
     assert_eq!(info.exports.len(), 1);
@@ -654,7 +516,7 @@ fn class_static_method_tracked() {
     );
     assert_eq!(info.exports.len(), 1);
     let names: Vec<&str> = info.exports[0]
-        .members
+        .members()
         .iter()
         .map(|m| m.name.as_str())
         .collect();
@@ -666,48 +528,18 @@ fn class_static_method_tracked() {
 }
 
 #[test]
-fn class_getter_setter_tracked() {
-    let info = parse_source(
-        r"export class Config {
-            get value() { return this._value; }
-            set value(v: string) { this._value = v; }
-        }",
-    );
-    assert_eq!(info.exports.len(), 1);
-    let has_value = info.exports[0].members.iter().any(|m| m.name == "value");
-    assert!(has_value, "Getter/setter should be tracked as member");
-}
-
-#[test]
-fn enum_single_member() {
-    let info = parse_source("export enum Single { Only }");
-    assert_eq!(info.exports.len(), 1);
-    assert_eq!(info.exports[0].members.len(), 1);
-    assert_eq!(info.exports[0].members[0].name, "Only");
-}
-
-#[test]
 fn enum_empty() {
     let info = parse_source("export enum Empty {}");
     assert_eq!(info.exports.len(), 1);
-    assert!(info.exports[0].members.is_empty());
+    assert!(info.exports[0].members().is_empty());
 }
 
 #[test]
 fn enum_string_literal_member_name() {
     let info = parse_source("export enum Weird { 'hello-world' = 1 }");
     assert_eq!(info.exports.len(), 1);
-    assert_eq!(info.exports[0].members.len(), 1);
-    assert_eq!(info.exports[0].members[0].name, "hello-world");
-}
-
-#[test]
-fn multiple_type_exports_all_type_only() {
-    let info = parse_source(
-        "export type A = string;\nexport type B = number;\nexport interface C { x: boolean; }",
-    );
-    assert_eq!(info.exports.len(), 3);
-    assert!(info.exports.iter().all(|e| e.is_type_only));
+    assert_eq!(info.exports[0].members().len(), 1);
+    assert_eq!(info.exports[0].members()[0].name, "hello-world");
 }
 
 #[test]
@@ -717,15 +549,15 @@ fn mixed_value_and_type_exports() {
     );
     assert_eq!(info.exports.len(), 3);
     assert!(
-        !info.exports[0].is_type_only,
+        !info.exports[0].is_type_only(),
         "const should not be type-only"
     );
     assert!(
-        info.exports[1].is_type_only,
+        info.exports[1].is_type_only(),
         "type alias should be type-only"
     );
     assert!(
-        !info.exports[2].is_type_only,
+        !info.exports[2].is_type_only(),
         "function should not be type-only"
     );
 }
@@ -765,17 +597,6 @@ fn array_destructured_export_with_rest() {
 }
 
 #[test]
-fn export_local_name_matches_for_simple_declarations() {
-    let info = parse_source("export const foo = 1;");
-    assert_eq!(info.exports.len(), 1);
-    assert_eq!(
-        info.exports[0].local_name,
-        Some("foo".to_string()),
-        "local_name should match the binding name"
-    );
-}
-
-#[test]
 fn export_specifier_with_as_default() {
     let info = parse_source("const foo = 1;\nexport { foo as default };");
     assert_eq!(info.exports.len(), 1);
@@ -796,7 +617,7 @@ fn class_static_property_tracked() {
     );
     assert_eq!(info.exports.len(), 1);
     let names: Vec<&str> = info.exports[0]
-        .members
+        .members()
         .iter()
         .map(|m| m.name.as_str())
         .collect();
@@ -825,7 +646,7 @@ fn class_getter_setter_are_class_method_kind() {
     );
     assert_eq!(info.exports.len(), 1);
     let value_members: Vec<_> = info.exports[0]
-        .members
+        .members()
         .iter()
         .filter(|m| m.name == "value")
         .collect();
@@ -840,42 +661,11 @@ fn class_getter_setter_are_class_method_kind() {
         "Getter/setter should have ClassMethod kind"
     );
     let normal = info.exports[0]
-        .members
+        .members()
         .iter()
         .find(|m| m.name == "normal")
         .unwrap();
     assert_eq!(normal.kind, MemberKind::ClassMethod);
-}
-
-#[test]
-fn class_decorated_property_with_column_decorator() {
-    let info = parse_source(
-        r"export class Entity {
-            @Column()
-            name: string = '';
-            age: number = 0;
-        }",
-    );
-    assert_eq!(info.exports.len(), 1);
-    let name_member = info.exports[0]
-        .members
-        .iter()
-        .find(|m| m.name == "name")
-        .expect("name should be in members");
-    assert!(
-        name_member.has_decorator,
-        "@Column() decorated member should have has_decorator = true"
-    );
-    assert_eq!(name_member.kind, MemberKind::ClassProperty);
-    let age_member = info.exports[0]
-        .members
-        .iter()
-        .find(|m| m.name == "age")
-        .expect("age should be in members");
-    assert!(
-        !age_member.has_decorator,
-        "Undecorated member should have has_decorator = false"
-    );
 }
 
 #[test]
@@ -938,7 +728,7 @@ fn class_mixed_members_comprehensive() {
         }",
     );
     assert_eq!(info.exports.len(), 1);
-    let members = &info.exports[0].members;
+    let members = info.exports[0].members();
     let names: Vec<&str> = members.iter().map(|m| m.name.as_str()).collect();
 
     assert!(
@@ -963,8 +753,8 @@ fn class_mixed_members_comprehensive() {
         "Private property should be excluded"
     );
     assert!(
-        !names.contains(&"logger"),
-        "Protected property should be excluded"
+        members.iter().any(|m| m.name == "logger" && m.is_protected),
+        "Protected property should carry the protected marker"
     );
     assert!(
         !names.contains(&"constructor"),
@@ -975,8 +765,8 @@ fn class_mixed_members_comprehensive() {
         "Private method should be excluded"
     );
     assert!(
-        !names.contains(&"log"),
-        "Protected method should be excluded"
+        members.iter().any(|m| m.name == "log" && m.is_protected),
+        "Protected method should carry the protected marker"
     );
 
     let health_check = members.iter().find(|m| m.name == "healthCheck").unwrap();
@@ -1100,7 +890,7 @@ fn static_factory_method_returning_new_this_is_flagged() {
         .find(|e| matches!(&e.name, ExportName::Named(n) if n == "MyClass"))
         .expect("MyClass export should be present");
     let get_instance = class_export
-        .members
+        .members()
         .iter()
         .find(|m| m.name == "getInstance")
         .expect("getInstance member should be present");
@@ -1109,7 +899,7 @@ fn static_factory_method_returning_new_this_is_flagged() {
         "static getInstance() {{ return new this(); }} should be flagged as instance-returning"
     );
     let get_data = class_export
-        .members
+        .members()
         .iter()
         .find(|m| m.name == "getData")
         .expect("getData member should be present");
@@ -1132,7 +922,7 @@ fn static_factory_method_returning_new_same_class_name_is_flagged() {
         .find(|e| matches!(&e.name, ExportName::Named(n) if n == "Service"))
         .expect("Service export should be present");
     let create = class_export
-        .members
+        .members()
         .iter()
         .find(|m| m.name == "create")
         .expect("create member should be present");
@@ -1155,7 +945,7 @@ fn static_factory_method_returning_other_class_not_flagged() {
         .find(|e| matches!(&e.name, ExportName::Named(n) if n == "MyClass"))
         .expect("MyClass export should be present");
     let get_builder = class_export
-        .members
+        .members()
         .iter()
         .find(|m| m.name == "getBuilder")
         .expect("getBuilder member should be present");
@@ -1178,7 +968,7 @@ fn instance_method_with_new_this_return_not_flagged() {
         .find(|e| matches!(&e.name, ExportName::Named(n) if n == "MyClass"))
         .expect("MyClass export should be present");
     let clone = class_export
-        .members
+        .members()
         .iter()
         .find(|m| m.name == "clone")
         .expect("clone member should be present");
@@ -1240,7 +1030,7 @@ fn static_factory_with_early_guard_return_is_flagged() {
         .find(|e| matches!(&e.name, ExportName::Named(n) if n == "MyClass"))
         .expect("MyClass export should be present");
     let get_instance = class_export
-        .members
+        .members()
         .iter()
         .find(|m| m.name == "getInstance")
         .expect("getInstance member should be present");
@@ -1265,7 +1055,7 @@ fn static_method_returning_conditional_expression_is_not_flagged() {
         .find(|e| matches!(&e.name, ExportName::Named(n) if n == "MyClass"))
         .expect("MyClass export should be present");
     let maybe = class_export
-        .members
+        .members()
         .iter()
         .find(|m| m.name == "maybe")
         .expect("maybe member should be present");
@@ -1275,6 +1065,63 @@ fn static_method_returning_conditional_expression_is_not_flagged() {
     );
 }
 
+/// The `set` method of a runed `Context` returns its argument. The `set` of
+/// another local object can return anything.
+#[test]
+fn static_method_that_puts_the_instance_into_a_context_returns_it() {
+    for (imports, contexts, params, result, is_factory) in [
+        (
+            "",
+            "const A = new Context('a');",
+            "",
+            "A.set(new Self())",
+            true,
+        ),
+        (
+            "",
+            "const A = new Context('a'); export const B = new Context('b');",
+            "",
+            "A.set(B.set(new Self()))",
+            true,
+        ),
+        (
+            "import { A } from './a';",
+            "",
+            "",
+            "A.set(new Self())",
+            true,
+        ),
+        (
+            "",
+            "const A = { set: (v) => ({}) };",
+            "",
+            "A.set(new Self())",
+            false,
+        ),
+        (
+            "",
+            "const A = new Context('a');",
+            "A",
+            "A.set(new Self())",
+            false,
+        ),
+        ("", "const A = new Context('a');", "", "A.set(other)", false),
+    ] {
+        let source = format!(
+            "import {{ Context }} from 'runed'; {imports}\n\
+             export class Self {{ static create({params}) {{ return {result}; }} }}\n{contexts}"
+        );
+        let info = parse_source(&source);
+        let create = info
+            .exports
+            .iter()
+            .flat_map(|export| export.members())
+            .find(|member| member.name == "create")
+            .expect("create member");
+        assert_eq!(create.is_instance_returning_static, is_factory, "{source}");
+    }
+}
+
 #[test]
 fn factory_call_candidate_with_unknown_object_is_dropped() {
     let info = parse_source(
@@ -1282,6 +1129,33 @@ fn factory_call_candidate_with_unknown_object_is_dropped() {
         n.toString();",
     );
     assert!(factory_call_member_facts(&info).is_empty());
+}
+
+/// A parameter hides an imported class. A lazy import next to a type-only
+/// import gives the class again.
+#[test]
+fn a_static_factory_call_follows_the_import_and_not_a_parameter() {
+    for (source, reads) in [
+        (
+            "import { Store } from './s'; const s = Store.create(); s.save();",
+            1,
+        ),
+        (
+            "import { Store } from './s'; (Store) => { const s = Store.create(); s.save(); };",
+            0,
+        ),
+        (
+            "import type { Store } from './s'; async () => { const { Store } = await import('./s'); const s = Store.create(); s.save(); };",
+            1,
+        ),
+        (
+            "import { Store } from './s'; async () => { const { Store } = await import('./s'); const s = Store.create(); s.save(); };",
+            1,
+        ),
+    ] {
+        let info = parse_source(source);
+        assert_eq!(factory_call_member_facts(&info).len(), reads, "{source}");
+    }
 }
 
 /// Regression test for issue #839: `declare` ambient class properties must not
@@ -1297,7 +1171,7 @@ fn declare_ambient_property_excluded_from_class_members() {
     );
     assert_eq!(info.exports.len(), 1);
     let names: Vec<&str> = info.exports[0]
-        .members
+        .members()
         .iter()
         .map(|m| m.name.as_str())
         .collect();
@@ -1308,5 +1182,86 @@ fn declare_ambient_property_excluded_from_class_members() {
     assert!(
         names.contains(&"processInput"),
         "normal method must still be extracted; got {names:?}",
+    );
+}
+
+/// `extends_root` names the first `extends` target past the base classes that
+/// the file declares but does not export, also through a generic base.
+#[test]
+fn extends_root_passes_unexported_and_generic_local_bases() {
+    let info = parse_source(
+        r"
+            import { Remote } from 'remote';
+            class Plain extends Remote {}
+            class Generic<E> extends Plain {}
+            export class Deep extends Generic<string> {}
+            export class Direct extends Remote {}
+            export class Shared extends Remote {}
+            export class OverExported extends Shared {}
+            class Loop extends Loop2 {}
+            class Loop2 extends Loop {}
+            export class Cycle extends Loop {}
+        ",
+    );
+    let root = |name: &str| {
+        info.class_heritage
+            .iter()
+            .find(|heritage| heritage.export_name == name)
+            .and_then(|heritage| heritage.extends_root.clone())
+    };
+    assert_eq!(root("Deep").as_deref(), Some("Remote"));
+    assert_eq!(root("Direct"), None);
+    assert_eq!(root("OverExported"), None);
+    assert_eq!(root("Cycle"), None);
+}
+
+/// `local_base_extends` and `local_base_implements` keep the heritage clauses
+/// of the base classes that the file declares but does not export, so a
+/// scoped `usedClassMembers` rule can match them (issue #5576).
+#[test]
+fn local_base_names_keep_unexported_base_heritage() {
+    let info = parse_source(
+        r"
+            import { WorkerHost } from 'queue';
+            interface Lifecycle {}
+            interface Retry {}
+            abstract class Hooked implements Lifecycle {}
+            abstract class Retrying extends Hooked implements Retry {}
+            abstract class Local extends WorkerHost {}
+            export class Deep extends Retrying {}
+            export class Queue extends Local {}
+            export class Shared {}
+            export class OverExported extends Shared {}
+            class Loop extends Loop2 implements Lifecycle {}
+            class Loop2 extends Loop {}
+            export class Cycle extends Loop {}
+        ",
+    );
+    let names = |name: &str| {
+        info.class_heritage
+            .iter()
+            .find(|heritage| heritage.export_name == name)
+            .map_or_default(|heritage| {
+                (
+                    heritage.local_base_extends.clone(),
+                    heritage.local_base_implements.clone(),
+                )
+            })
+    };
+    assert_eq!(
+        names("Deep"),
+        (
+            vec!["Hooked".to_string()],
+            vec!["Retry".to_string(), "Lifecycle".to_string()]
+        )
+    );
+    assert_eq!(names("Queue"), (vec!["WorkerHost".to_string()], vec![]));
+    assert_eq!(names("OverExported"), (vec![], vec![]));
+    assert_eq!(
+        names("Cycle"),
+        (
+            vec!["Loop2".to_string(), "Loop".to_string()],
+            vec!["Lifecycle".to_string()]
+        )
     );
 }

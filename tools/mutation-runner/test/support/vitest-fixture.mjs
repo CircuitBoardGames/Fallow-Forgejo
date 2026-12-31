@@ -20,7 +20,7 @@ const MUTATION_LIB = fileURLToPath(
 
 /** The Vitest majors that the suite runs against, and their npm package names. */
 export const VITEST_MAJORS = [
-  { packageName: "vitest", version: "5.0.5" },
+  { packageName: "vitest", version: "5.1.2" },
   { packageName: "vitest4", version: "4.1.12" },
 ];
 
@@ -79,6 +79,16 @@ export function drain(limit: number): number {
     count += step;
   }
   return count;
+}
+
+export function wallSpin(): number {
+  if (__fallow_m_a("m15")) {
+    const error = new Error("Test timed out in 200ms: the mutant run still evaluated instrumented code after the loop budget");
+    error.name = "FallowMutationWallLoopTimeout";
+    throw error;
+  }
+  __fallow_m_c("m15");
+  return 1;
 }
 
 export const READY = (__fallow_m_a("m7") ? ((() => { throw new Error("load failure"); })()) : (__fallow_m_c("m7"), (true)));
@@ -147,6 +157,7 @@ export function double(value: number): number {
 
 export function stays(): number {
   if ((__fallow_m_a("m41") ? (true) : (__fallow_m_c("m41"), (false)))) process.kill(process.pid, "SIGKILL");
+  if (__fallow_m_a("m42")) process.exit(1);
   return 1;
 }
 `;

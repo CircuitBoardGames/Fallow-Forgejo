@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "LSP server for fallow codebase intelligence (diagnostics, code actions, hover, code lens)"
+description = "LSP server for fallow (editor diagnostics, code actions, hover, and code lens for TypeScript and JavaScript)"
 publish = false
 
 [lib]
@@ -15,28 +15,37 @@ path = "src/lib.rs"
 name = "fallow-lsp"
 path = "src/main.rs"
 
+[features]
+testing = ["fallow-engine/testing"]
+
 [dependencies]
+fallow-output = { workspace = true }
+fallow-engine = { workspace = true, default-features = true, features = ["release-signatures"] }
 dunce = { workspace = true }
-fallow-api = { workspace = true }
+fallow-type-aware = { workspace = true }
 fallow-config = { workspace = true }
 fallow-types = { workspace = true }
 ls-types = { workspace = true }
+memchr = { workspace = true }
 oxc_syntax = { workspace = true }
+tower = { version = "0.5", default-features = false }
 tower-lsp-server = { workspace = true }
 serde = { workspace = true }
 tokio = { workspace = true }
 serde_json = { workspace = true }
 tracing-subscriber = { workspace = true }
 rustc-hash = { workspace = true }
-
-[target.'cfg(target_env = "musl")'.dependencies]
 mimalloc = { workspace = true }
 
 [dev-dependencies]
+# The parity harness of the resolved run and the test counters.
+fallow-engine = { workspace = true, features = ["testing"] }
 proptest = { workspace = true }
 # The runtime stack probe drives the global Rayon pool that analysis uses.
 rayon = { workspace = true }
 tempfile = { workspace = true }
+# The stderr filter tests ask the filter about tracing levels.
+tracing = { workspace = true }
 # `io-util` (duplex pipes, BufReader, AsyncRead/WriteExt) is test-only: the
 # `Server::serve` integration test drives the LSP over framed duplex streams.
 # The production bin keeps the slimmer workspace tokio feature set.

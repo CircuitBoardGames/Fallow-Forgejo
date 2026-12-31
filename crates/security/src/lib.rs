@@ -11,23 +11,37 @@
 //! vulnerabilities: fallow is deterministic and syntactic, never taint-proof.
 //! Matchers default to non-literal arguments. A row can opt into narrowly
 //! captured literal or context predicates when the literal itself is the signal.
+//!
+//! User documentation is on [`fallow security`](https://fallow.tools/docs/cli/security/).
 
 use fallow_config::EffectKind;
-use fallow_types::extract::{SinkArgKind, SinkLiteralValue, SinkObjectProperty, SinkShape};
+use fallow_types::extract::{SinkArgKind, SinkLiteralValue, SinkShape};
 use rustc_hash::FxHashSet;
 
+mod call_forms;
+mod callee_index;
 mod identity;
+mod predicates;
 mod provenance;
 mod rules;
+mod sensitive_names;
 mod severity;
+mod stable_id;
 
-pub use identity::{security_rule_id, stamp_security_finding_ids};
-pub use provenance::{ProvenanceBindings, import_source_matches};
+pub use call_forms::{ArgumentSelector, CallForms};
+pub use identity::stamp_security_finding_ids;
+pub use provenance::{AliasedCallee, ProvenanceBindings, WrittenCallee, import_source_matches};
 pub use rules::{
-    enable_security_rules, resolve_security_finding_severity, retain_enabled_security_findings,
+    DEFAULT_SECURITY_CATEGORIES, enable_security_rules, enabled_security_rules,
+    report_security_finding, resolve_security_finding_severity, retain_enabled_security_findings,
     security_rules_can_error,
 };
+pub use sensitive_names::is_sensitive_name;
 pub use severity::{derive_security_severity, security_catalogue_title};
+pub use stable_id::{
+    STABLE_SECURITY_GROUP_ID_SCHEME, STABLE_SECURITY_ID_SCHEME, client_server_leak_cause_hop,
+    security_rule_id,
+};
 
 pub const HARDCODED_SECRET_CATEGORY_ID: &str = "hardcoded-secret";
 const HARDCODED_SECRET_CATEGORY_TITLE: &str = "Hardcoded secret candidate";
@@ -72,6 +86,10 @@ struct RawSource {
 }
 
 #[derive(serde::Deserialize)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Each field maps to a configuration key"
+)]
 struct RawMatcher {
     id: String,
     cwe: u32,
@@ -80,12 +98,18 @@ struct RawMatcher {
     /// Kebab-case shape string, validated into [`SinkShape`].
     sink_shape: String,
     callee_patterns: Vec<String>,
-    arg_index: u32,
-    /// Optional variadic gate: when `true`, the row also matches every
-    /// argument after `arg_index`. Lets `path.join` / `path.resolve` inspect
-    /// each path segment, not only the first one (issue #3712).
     #[serde(default)]
-    variadic: bool,
+    excluded_callee_patterns: Vec<String>,
+    arg_index: u32,
+    /// `call`, `new`, or both. Unset means the form of `sink_shape`.
+    #[serde(default)]
+    forms: Option<Vec<String>>,
+    /// `index` (default), `variadic` or `any-non-literal`; see [`ArgumentSelector`].
+    #[serde(default)]
+    arguments: Option<String>,
+    /// Whether a call of a member of `this` itself (`this.m(x)`) matches the row.
+    #[serde(default)]
+    this_receiver: bool,
     evidence_template: String,
     #[serde(default)]
     import_provenance: Option<String>,
@@ -127,6 +151,16 @@ struct RawMatcher {
     /// incomplete object shapes.
     #[serde(default)]
     object_missing: Option<Vec<String>>,
+    /// Optional call options that must be able to hold a value other than
+    /// `false`. The row matches unless the extractor proved that each listed
+    /// option is absent or `false`.
+    #[serde(default)]
+    options_may_enable: Option<Vec<String>>,
+    /// Optional call options that must be proven on. The row matches only
+    /// when the extractor read a complete options object literal in which a
+    /// listed option is `true` or a non-empty string.
+    #[serde(default)]
+    options_enabled: Option<Vec<String>>,
     /// Optional context-name keywords for zero-arg sinks like `Math.random()`.
     #[serde(default)]
     context_keywords: Option<Vec<String>>,
@@ -241,37 +275,36 @@ impl CalleePattern {
         if self.suffix_segments.is_empty() || (self.leading_wildcard && self.trailing_wildcard) {
             return false;
         }
-        let candidate: Vec<&str> = callee_path.split('.').collect();
+        // The policy and security detectors call this for each call site and
+        // row, so the segments are compared in place, without a vector.
+        let candidate_len = callee_path.bytes().filter(|&byte| byte == b'.').count() + 1;
         if self.leading_wildcard {
             // A leading `*.` requires at least one object segment before the
             // suffix, so the candidate must have strictly more segments than
             // the suffix (`*.innerHTML` matches `el.innerHTML`, not `innerHTML`).
-            if self.suffix_segments.len() >= candidate.len() {
-                return false;
-            }
-            let tail = &candidate[candidate.len() - self.suffix_segments.len()..];
-            self.suffix_segments
-                .iter()
-                .zip(tail)
-                .all(|(pat, seg)| pat == seg)
+            self.suffix_segments.len() < candidate_len
+                && self
+                    .suffix_segments
+                    .iter()
+                    .rev()
+                    .zip(callee_path.rsplit('.'))
+                    .all(|(pat, seg)| pat == seg)
         } else if self.trailing_wildcard {
             // A trailing `.*` requires at least one member segment after the
             // prefix (`child_process.*` matches `child_process.exec`, not the
             // bare `child_process`).
-            if self.suffix_segments.len() >= candidate.len() {
-                return false;
-            }
-            let head = &candidate[..self.suffix_segments.len()];
-            self.suffix_segments
-                .iter()
-                .zip(head)
-                .all(|(pat, seg)| pat == seg)
-        } else {
-            self.suffix_segments.len() == candidate.len()
+            self.suffix_segments.len() < candidate_len
                 && self
                     .suffix_segments
                     .iter()
-                    .zip(&candidate)
+                    .zip(callee_path.split('.'))
+                    .all(|(pat, seg)| pat == seg)
+        } else {
+            self.suffix_segments.len() == candidate_len
+                && self
+                    .suffix_segments
+                    .iter()
+                    .zip(callee_path.split('.'))
                     .all(|(pat, seg)| pat == seg)
         }
     }
@@ -320,6 +353,8 @@ fn parse_callee_pattern(raw: &str) -> Option<CalleePattern> {
     })
 }
 
+pub use call_forms::MatcherFlags;
+
 /// A parsed, validated matcher with the sink shape resolved to the typed enum
 /// and callee patterns pre-segmented for O(1)-ish matching.
 #[derive(Debug, Clone)]
@@ -330,10 +365,12 @@ pub struct Matcher {
     pub effect: EffectKind,
     pub sink_shape: SinkShape,
     pub callee_patterns: Vec<CalleePattern>,
+    pub excluded_callee_patterns: Vec<CalleePattern>,
     pub arg_index: u32,
-    /// Whether the row also matches every argument after `arg_index`. A
-    /// variadic row reports at most one candidate per call.
-    pub variadic: bool,
+    pub forms: CallForms,
+    /// A row that reads several positions reports one candidate per call.
+    pub arguments: ArgumentSelector,
+    pub flags: MatcherFlags,
     pub evidence_template: String,
     pub import_provenance: Option<String>,
     /// Framework enabler package gate (issue #861). `None` = global row.
@@ -343,23 +380,13 @@ pub struct Matcher {
     /// Resolved allowlist of admitted argument shapes. `None` admits any
     /// non-literal shape; `Some` requires the captured `arg_kind` to be listed.
     pub arg_kinds: Option<Vec<SinkArgKind>>,
-    /// Whether this matcher only fires when the sink argument traces to a
-    /// configured untrusted source binding.
-    pub requires_source: bool,
     /// When non-empty, narrows `requires_source` to these catalogue source ids
     /// (issue #890): the matched source's id must be one of these. Empty admits
     /// any matched source.
     pub requires_source_kinds: Vec<String>,
-    /// Whether this matcher fires only when the sink argument traces to an
-    /// untrusted source, or the sink module or every direct importer reads
-    /// untrusted input.
-    pub requires_module_source: bool,
     /// Source kinds that neither back this row nor satisfy
     /// `requires_module_source`.
     pub ignored_source_kinds: Vec<String>,
-    /// Whether a deployment-secret source can back this row without naming
-    /// its kind in `requires_source_kinds`.
-    pub secret_sources: bool,
     /// String-literal values admitted by this row.
     pub literal_values: Vec<String>,
     /// String fragments admitted by this row.
@@ -372,6 +399,12 @@ pub struct Matcher {
     pub object_missing_or_false: Vec<String>,
     /// Object keys whose absence makes the row match.
     pub object_missing: Vec<String>,
+    /// Call options that make the row match when they can hold a value other
+    /// than `false`.
+    pub options_may_enable: Vec<String>,
+    /// Call options of which one must be proven `true` or a non-empty string
+    /// for the row to match.
+    pub options_enabled: Vec<String>,
     /// Context-name keywords admitted by this row.
     pub context_keywords: Vec<String>,
 }
@@ -444,23 +477,10 @@ impl SourceMatcher {
 pub struct Catalogue {
     matchers: Vec<Matcher>,
     sources: Vec<SourceMatcher>,
+    callee_index: callee_index::CalleeIndex,
 }
 
 impl Matcher {
-    /// The first callee pattern that matches the given path, if any. The first
-    /// match wins, matching the deterministic declaration order.
-    #[must_use]
-    pub fn first_matching_pattern(&self, callee_path: &str) -> Option<&CalleePattern> {
-        self.callee_patterns.iter().find(|p| p.matches(callee_path))
-    }
-
-    /// Whether a captured argument position is admitted by this matcher. A
-    /// variadic row admits `arg_index` and every later position.
-    #[must_use]
-    pub fn admits_arg_index(&self, arg_index: u32) -> bool {
-        arg_index == self.arg_index || (self.variadic && arg_index > self.arg_index)
-    }
-
     /// Whether a captured argument shape is admitted by this matcher. `None`
     /// `arg_kinds` admits any shape; `Some` requires the kind to be listed.
     #[must_use]
@@ -486,90 +506,6 @@ impl Matcher {
                     .iter()
                     .any(|kind| matches!(kind, SinkArgKind::Literal | SinkArgKind::NoArg))
             })
-    }
-
-    /// Whether captured literal metadata satisfies this row's literal gates.
-    #[must_use]
-    pub fn literal_value_satisfied(&self, literal: Option<&SinkLiteralValue>) -> bool {
-        if self.literal_values.is_empty()
-            && self.literal_contains.is_empty()
-            && self.literal_integers.is_empty()
-        {
-            return true;
-        }
-        let string_satisfied = (self.literal_values.is_empty() && self.literal_contains.is_empty())
-            || match literal {
-                Some(SinkLiteralValue::String(value)) => {
-                    let lower = value.to_ascii_lowercase();
-                    (self.literal_values.is_empty()
-                        || self
-                            .literal_values
-                            .iter()
-                            .any(|expected| lower == expected.to_ascii_lowercase()))
-                        && (self.literal_contains.is_empty()
-                            || self
-                                .literal_contains
-                                .iter()
-                                .any(|needle| lower.contains(&needle.to_ascii_lowercase())))
-                }
-                _ => false,
-            };
-        let integer_satisfied = self.literal_integers.is_empty()
-            || match literal {
-                Some(SinkLiteralValue::Integer(value)) => self.literal_integers.contains(value),
-                _ => false,
-            };
-        string_satisfied && integer_satisfied
-    }
-
-    /// Whether captured object-literal metadata satisfies this row's object
-    /// property gates.
-    #[must_use]
-    pub fn object_properties_satisfied(&self, properties: &[SinkObjectProperty]) -> bool {
-        if self.object_properties.is_empty() && self.object_missing_or_false.is_empty() {
-            return true;
-        }
-        for predicate in &self.object_properties {
-            let Some(property) = properties.iter().find(|p| p.key == predicate.key) else {
-                return false;
-            };
-            if !predicate.value.matches(&property.value) {
-                return false;
-            }
-        }
-        if self.object_missing_or_false.is_empty() {
-            return true;
-        }
-        self.object_missing_or_false.iter().any(|key| {
-            properties
-                .iter()
-                .find(|p| p.key == *key)
-                .is_none_or(|property| matches!(property.value, SinkLiteralValue::Boolean(false)))
-        })
-    }
-
-    /// Whether missing-key predicates are satisfied by complete static object
-    /// key metadata.
-    #[must_use]
-    pub fn object_missing_satisfied(&self, keys: &[String], keys_complete: bool) -> bool {
-        if self.object_missing.is_empty() {
-            return true;
-        }
-        keys_complete && self.object_missing.iter().any(|key| !keys.contains(key))
-    }
-
-    /// Whether captured context names satisfy this row's context keyword gate.
-    #[must_use]
-    pub fn context_satisfied(&self, context_names: &[String]) -> bool {
-        if self.context_keywords.is_empty() {
-            return true;
-        }
-        context_names.iter().any(|name| {
-            let lower = name.to_ascii_lowercase();
-            self.context_keywords
-                .iter()
-                .any(|keyword| lower.contains(&keyword.to_ascii_lowercase()))
-        })
     }
 
     /// Whether this matcher's framework enabler is satisfied by the project's
@@ -668,43 +604,30 @@ fn catalogue_title(id: &str) -> Option<&'static str> {
     catalogue().title_for(id)
 }
 
-/// The catalogue id of the secret-to-network exfil category (CWE-201). Like
-/// [`HARDCODED_SECRET_CATEGORY_ID`], it is include-required: it runs only when
-/// listed in `security.categories.include`.
+/// The network check requires a positive severity on its own code.
 const SECRET_TO_NETWORK_CATEGORY_ID: &str = "secret-to-network";
 
-/// Whether a `security.categories` id is include-required, i.e. it stays off
-/// even when no include list is set and fires only when named in
-/// `categories.include`. Both the standalone hardcoded-secret detector and the
-/// secret-to-network catalogue category are include-required.
+/// A group severity alone cannot enable these checks.
 #[must_use]
 fn is_include_required_category(id: &str) -> bool {
     id == HARDCODED_SECRET_CATEGORY_ID || id == SECRET_TO_NETWORK_CATEGORY_ID
 }
 
-/// A user-facing security candidate category, valid in `security.categories`
-/// `include` / `exclude`.
+/// Catalogue metadata for a security rule.
 #[derive(Debug, Clone)]
 pub struct SecurityCategory {
-    /// The category id used in `security.categories.include` / `exclude`.
+    /// The code accepted by `rules` and `security.candidates`.
     pub id: String,
     /// Human-readable title.
     pub title: String,
     /// The CWE number, when the category maps to one (`None` for the
     /// entropy-based hardcoded-secret detector).
     pub cwe: Option<u32>,
-    /// Whether the category runs only when explicitly named in
-    /// `categories.include`.
+    /// Whether the rule needs an explicit positive severity on its code.
     pub include_required: bool,
 }
 
-/// Every security candidate category an agent can name in
-/// `security.categories.include` / `exclude`, deduped by id and sorted.
-///
-/// This is the canonical, machine-readable vocabulary for the `security`
-/// config surface: the embedded catalogue's distinct sink categories plus the
-/// standalone hardcoded-secret detector. Because the catalogue is
-/// `include_str!`-embedded, the set is deterministic per build.
+/// Sorted rule metadata for graph checks, catalogue sinks and secret literals.
 #[must_use]
 pub fn security_categories() -> Vec<SecurityCategory> {
     let mut seen = FxHashSet::default();
@@ -719,13 +642,25 @@ pub fn security_categories() -> Vec<SecurityCategory> {
             });
         }
     }
-    if seen.insert(HARDCODED_SECRET_CATEGORY_ID.to_owned()) {
-        out.push(SecurityCategory {
-            id: HARDCODED_SECRET_CATEGORY_ID.to_owned(),
-            title: HARDCODED_SECRET_CATEGORY_TITLE.to_owned(),
-            cwe: None,
-            include_required: true,
-        });
+    for (id, title) in [
+        (
+            HARDCODED_SECRET_CATEGORY_ID,
+            HARDCODED_SECRET_CATEGORY_TITLE,
+        ),
+        ("client-server-leak", "Client code may read a server secret"),
+        (
+            "server-only-import",
+            "Client code imports a server-only module",
+        ),
+    ] {
+        if seen.insert(id.to_owned()) {
+            out.push(SecurityCategory {
+                id: id.to_owned(),
+                title: title.to_owned(),
+                cwe: None,
+                include_required: is_include_required_category(id),
+            });
+        }
     }
     out.sort_by(|a, b| a.id.cmp(&b.id));
     out
@@ -820,7 +755,12 @@ fn parse_catalogue(src: &str) -> Result<Catalogue, String> {
 
     let sources = parse_source_catalogue(raw.source)?;
 
-    Ok(Catalogue { matchers, sources })
+    let callee_index = callee_index::CalleeIndex::build(&matchers);
+    Ok(Catalogue {
+        matchers,
+        sources,
+        callee_index,
+    })
 }
 
 /// Validate one raw matcher entry and convert it to a `Matcher`. Validates a
@@ -828,33 +768,44 @@ fn parse_catalogue(src: &str) -> Result<Catalogue, String> {
 /// arg_kinds / evidence_template, and a non-empty enabler when present.
 fn parse_matcher_entry(entry: RawMatcher) -> Result<Matcher, String> {
     let (sink_shape, callee_patterns) = validate_matcher_core(&entry)?;
+    let excluded_callee_patterns =
+        call_forms::parse_excluded_callee_patterns(&entry.id, &entry.excluded_callee_patterns)?;
+    let forms = call_forms::parse_call_forms(&entry.id, sink_shape, entry.forms.as_deref())?;
+    let arguments = call_forms::parse_argument_selector(&entry, sink_shape)?;
     let arg_kinds = parse_matcher_arg_kinds(&entry.id, entry.arg_kinds.as_deref())?;
     let enabler = validate_matcher_enabler(&entry.id, entry.enabler)?;
     let object_properties = parse_object_property_predicates(&entry.id, entry.object_properties)?;
-    Ok(Matcher {
+    call_forms::check_matcher(Matcher {
         id: entry.id,
         cwe: entry.cwe,
         title: entry.title,
         effect: entry.effect,
         sink_shape,
         callee_patterns,
+        excluded_callee_patterns,
         arg_index: entry.arg_index,
-        variadic: entry.variadic,
+        forms,
+        arguments,
+        flags: fallow_types::flag_set!(MatcherFlags {
+            THIS_RECEIVER: entry.this_receiver,
+            REQUIRES_SOURCE: entry.requires_source,
+            REQUIRES_MODULE_SOURCE: entry.requires_module_source,
+            SECRET_SOURCES: entry.secret_sources,
+        }),
         evidence_template: entry.evidence_template,
         import_provenance: entry.import_provenance,
         enabler,
         arg_kinds,
-        requires_source: entry.requires_source,
         requires_source_kinds: entry.requires_source_kinds,
-        requires_module_source: entry.requires_module_source,
         ignored_source_kinds: entry.ignored_source_kinds,
-        secret_sources: entry.secret_sources,
         literal_values: entry.literal_values.unwrap_or_default(),
         literal_contains: entry.literal_contains.unwrap_or_default(),
         literal_integers: entry.literal_integers.unwrap_or_default(),
         object_properties,
         object_missing_or_false: entry.object_missing_or_false.unwrap_or_default(),
         object_missing: entry.object_missing.unwrap_or_default(),
+        options_may_enable: entry.options_may_enable.unwrap_or_default(),
+        options_enabled: entry.options_enabled.unwrap_or_default(),
         context_keywords: entry.context_keywords.unwrap_or_default(),
     })
 }
@@ -1030,6 +981,7 @@ pub fn catalogue() -> &'static Catalogue {
 )]
 mod tests {
     use super::*;
+    use fallow_types::extract::SinkObjectProperty;
     use rustc_hash::FxHashSet;
 
     /// Source lookup through the production method, with no extra request
@@ -1119,6 +1071,7 @@ mod tests {
         let mut seen = FxHashSet::default();
         for m in &raw.matcher {
             let pats = m.callee_patterns.join("|");
+            let excluded = m.excluded_callee_patterns.join("|");
             // Uniqueness includes the enabler: framework-scoped rows (#861) may
             // legitimately share id + shape + patterns and differ only by their
             // framework gate (e.g. one `route-send-file` row per framework).
@@ -1155,12 +1108,20 @@ mod tests {
                 .object_missing
                 .as_ref()
                 .map_or_else(String::new, |keys| keys.join("|"));
+            let options_may_enable = m
+                .options_may_enable
+                .as_ref()
+                .map_or_else(String::new, |keys| keys.join("|"));
+            let options_enabled = m
+                .options_enabled
+                .as_ref()
+                .map_or_else(String::new, |keys| keys.join("|"));
             let context_keywords = m
                 .context_keywords
                 .as_ref()
                 .map_or_else(String::new, |keywords| keywords.join("|"));
             let key = format!(
-                "{}::{}::{pats}::{enabler}::{import_provenance}::{}::{arg_kinds}::{literal_values}::{literal_contains}::{literal_integers}::{object_properties}::{object_missing_or_false}::{object_missing}::{context_keywords}",
+                "{}::{}::{pats}::{excluded}::{enabler}::{import_provenance}::{}::{arg_kinds}::{literal_values}::{literal_contains}::{literal_integers}::{object_properties}::{object_missing_or_false}::{object_missing}::{options_may_enable}::{options_enabled}::{context_keywords}",
                 m.id, m.sink_shape, m.requires_source
             );
             assert!(seen.insert(key.clone()), "duplicate matcher row: {key}");
@@ -1174,7 +1135,7 @@ mod tests {
             .iter()
             .find(|m| m.id == "path-traversal" && m.first_matching_pattern("path.join").is_some())
             .expect("path.join row exists");
-        assert!(row.variadic, "path.join must inspect every segment (#3712)");
+        assert_eq!(row.arguments, ArgumentSelector::Variadic, "#3712");
         assert!(row.admits_arg_index(0));
         assert!(row.admits_arg_index(3));
 
@@ -1392,6 +1353,83 @@ evidence_template = "   "
         assert!(!dotted.matches("my_child_process.exec"));
     }
 
+    /// The segment match on a collected segment vector, as a reference for
+    /// [`CalleePattern::matches`].
+    fn matches_by_segment_vector(pattern: &CalleePattern, callee_path: &str) -> bool {
+        if pattern.suffix_segments.is_empty()
+            || (pattern.leading_wildcard && pattern.trailing_wildcard)
+        {
+            return false;
+        }
+        let candidate: Vec<&str> = callee_path.split('.').collect();
+        let suffix = &pattern.suffix_segments;
+        if pattern.leading_wildcard {
+            suffix.len() < candidate.len()
+                && suffix
+                    .iter()
+                    .zip(&candidate[candidate.len() - suffix.len()..])
+                    .all(|(pat, seg)| pat == seg)
+        } else if pattern.trailing_wildcard {
+            suffix.len() < candidate.len()
+                && suffix
+                    .iter()
+                    .zip(&candidate[..suffix.len()])
+                    .all(|(pat, seg)| pat == seg)
+        } else {
+            suffix.len() == candidate.len()
+                && suffix.iter().zip(&candidate).all(|(pat, seg)| pat == seg)
+        }
+    }
+
+    #[test]
+    fn segment_match_agrees_with_a_segment_vector() {
+        let mut patterns: Vec<CalleePattern> = catalogue()
+            .matchers()
+            .iter()
+            .flat_map(|matcher| matcher.callee_patterns.iter().cloned())
+            .collect();
+        patterns.extend(
+            [
+                "child_process.*",
+                "a.b.*",
+                "*.a.b",
+                "*",
+                "*.*",
+                "a..b",
+                ".a",
+                "a.",
+            ]
+            .into_iter()
+            .filter_map(parse_callee_pattern),
+        );
+        let mut paths: Vec<String> = ["", ".", "..", "a", "a.", ".a", "a..b", "a.b", "a.b.c"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        for pattern in &patterns {
+            let raw = pattern.raw();
+            for path in [
+                raw.replace('*', "x"),
+                format!("x.{}", raw.replace('*', "y")),
+                format!("{}.z", raw.replace('*', "y")),
+                raw.replace("*.", ""),
+                raw.replace(".*", ""),
+            ] {
+                paths.push(path);
+            }
+        }
+        for pattern in &patterns {
+            for path in &paths {
+                assert_eq!(
+                    pattern.matches(path),
+                    matches_by_segment_vector(pattern, path),
+                    "pattern {} on path {path:?}",
+                    pattern.raw()
+                );
+            }
+        }
+    }
+
     #[test]
     fn every_jsx_attr_row_is_followed_through_jsx_spread() {
         let missing: Vec<&str> = catalogue()
@@ -1508,7 +1546,9 @@ evidence_template = "   "
             .find(|m| m.id == "mass-assignment")
             .expect("mass-assignment row present");
         assert!(
-            mass_assignment.requires_source,
+            mass_assignment
+                .flags
+                .contains(MatcherFlags::REQUIRES_SOURCE),
             "mass-assignment should only fire for source-backed arguments"
         );
     }
@@ -1904,6 +1944,17 @@ receiver_allowlist = ["req", "  "]
         assert_eq!(
             source_for(cat, "trpc.input", &trpc_deps),
             Some(("trpc-procedure-input", "tRPC procedure input"))
+        );
+
+        assert!(
+            source_for(cat, "orpc.input", &trpc_deps).is_none(),
+            "oRPC procedure input requires a matching package"
+        );
+        let mut orpc_deps = FxHashSet::default();
+        orpc_deps.insert("@orpc/server".to_string());
+        assert_eq!(
+            source_for(cat, "orpc.input", &orpc_deps),
+            Some(("orpc-procedure-input", "oRPC procedure input"))
         );
     }
 

@@ -1,16 +1,19 @@
 use std::process::ExitCode;
 
-use fallow_output::CodeClimateIssue;
+use fallow_output::CodeClimateFinding;
+use serde::Deserialize;
 
 use super::diff_filter::DiffIndex;
-use crate::exit_codes::exit_invalid_input;
+use super::pr_comment::{heading_conclusion, review_conclusion};
+use crate::exit_codes::{EXIT_INVALID_INPUT, exit_invalid_input, run_incomplete};
 use crate::report::emit_json;
-use fallow_output::PrDecisionConclusion;
 use fallow_output::{
-    AuditReviewGate, CiIssue, CiProvider as Provider, ReviewCheckConclusion, ReviewEnvelopeOutput,
-    ReviewEnvelopeRenderInput, ReviewEnvelopeTruncation, ReviewGitlabDiffRefs as GitlabDiffRefs,
-    ReviewId, issues_from_codeclimate_issues,
+    AuditReviewGate, CiFinding, CiProvider as Provider, ReviewCheckConclusion,
+    ReviewEnvelopeOutput, ReviewEnvelopeRenderInput, ReviewEnvelopeTruncation,
+    ReviewGitlabDiffRefs as GitlabDiffRefs, ReviewId, findings_from_codeclimate_findings,
 };
+use fallow_output::{MutationCiView, MutationHeading, render_mutation_section};
+use fallow_output::{PrDecisionConclusion, PrDecisionGate};
 
 /// The text a review summary body carries beside its inline-comment line.
 ///
@@ -30,14 +33,27 @@ pub struct ReviewSummaryNotes<'a> {
     /// The gate policy of an audit run. The inline comments use it to say
     /// when the gate does not count a finding. `None` outside an audit.
     pub audit_gate: Option<AuditGatePolicy>,
+    /// The gate rows of the run. A failed enforced gate sets
+    /// `meta.check_conclusion` to `failure`, also without a finding.
+    pub gates: &'a [PrDecisionGate],
+    /// The exit code of the run that the envelope states. The envelope has no
+    /// `gate_outcomes`, so its serializer cannot compute this value.
+    pub exit_code: u8,
 }
 
-impl<'a> From<super::pr_comment::PrCommentStatus<'a>> for ReviewSummaryNotes<'a> {
-    fn from(status: super::pr_comment::PrCommentStatus<'a>) -> Self {
+impl<'a> ReviewSummaryNotes<'a> {
+    /// The notes that the review shares with the sticky comment, for a run
+    /// with `exit_code`.
+    pub(crate) const fn from_comment_status(
+        status: super::pr_comment::PrCommentStatus<'a>,
+        exit_code: u8,
+    ) -> Self {
         Self {
             message: status.message,
             config_patterns: status.config_patterns,
-            audit_gate: None,
+            audit_gate: status.audit_gate,
+            gates: status.gates,
+            exit_code,
         }
     }
 }
@@ -56,15 +72,15 @@ impl AuditGatePolicy {
     /// Read the policy from the `attribution` object of a saved audit
     /// envelope. `None` when the envelope has no gate mode.
     #[must_use]
-    pub fn from_audit_envelope(envelope: &serde_json::Value) -> Option<Self> {
+    pub(crate) fn from_audit_envelope(envelope: &serde_json::Value) -> Option<Self> {
         let attribution = envelope.get("attribution")?;
         let gate: fallow_config::AuditGate =
-            serde_json::from_value(attribution.get("gate")?.clone()).ok()?;
+            Deserialize::deserialize(attribution.get("gate")?).ok()?;
         // An audit JSON from a release before `--worsened` has no
         // `worsened` field. Those releases used the `warn` behavior.
         let worsened = attribution
             .get("worsened")
-            .and_then(|value| serde_json::from_value(value.clone()).ok())
+            .and_then(|value| Deserialize::deserialize(value).ok())
             .unwrap_or_default();
         Some(Self {
             new_only: matches!(gate, fallow_config::AuditGate::NewOnly),
@@ -92,13 +108,13 @@ impl AuditGatePolicy {
     }
 }
 
-/// Write the gate effect of the run into the audit facts of each issue.
-fn apply_audit_gate(issues: &mut [CiIssue], policy: Option<AuditGatePolicy>) {
+/// Write the gate effect of the run into the audit facts of each finding.
+pub(super) fn apply_audit_gate(findings: &mut [CiFinding], policy: Option<AuditGatePolicy>) {
     let Some(policy) = policy else {
         return;
     };
-    for issue in issues {
-        if let Some(context) = issue.audit.as_mut() {
+    for finding in findings {
+        if let Some(context) = finding.audit.as_mut() {
             context.gate = Some(policy.gate(*context));
         }
     }
@@ -108,12 +124,12 @@ fn apply_audit_gate(issues: &mut [CiIssue], policy: Option<AuditGatePolicy>) {
 pub fn render_review_envelope(
     command: &str,
     provider: Provider,
-    issues: &[CiIssue],
+    findings: &[CiFinding],
 ) -> ReviewEnvelopeOutput {
     render_review_envelope_with_diff(
         command,
         provider,
-        issues,
+        findings,
         super::diff_filter::shared_diff_index(),
         None,
         None,
@@ -133,11 +149,34 @@ pub fn render_review_envelope(
 fn render_review_envelope_with_diff(
     command: &str,
     provider: Provider,
-    issues: &[CiIssue],
+    findings: &[CiFinding],
     diff_index: Option<&DiffIndex>,
     review_id: Option<&ReviewId>,
     conclusion: Option<ReviewCheckConclusion>,
     notes: ReviewSummaryNotes<'_>,
+) -> ReviewEnvelopeOutput {
+    render_review_envelope_with_mutation(
+        command, provider, findings, diff_index, review_id, conclusion, notes, None,
+    )
+}
+
+/// [`render_review_envelope_with_diff`] with the mutation evidence of a saved
+/// render: the summary gets the mutation line and the mutation section before
+/// the config-pattern section.
+#[must_use]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the private render seam keeps test-injected diff and optional gate state explicit"
+)]
+fn render_review_envelope_with_mutation(
+    command: &str,
+    provider: Provider,
+    findings: &[CiFinding],
+    diff_index: Option<&DiffIndex>,
+    review_id: Option<&ReviewId>,
+    conclusion: Option<ReviewCheckConclusion>,
+    notes: ReviewSummaryNotes<'_>,
+    mutation: Option<&MutationCiView>,
 ) -> ReviewEnvelopeOutput {
     let max = std::env::var("FALLOW_MAX_COMMENTS")
         .ok()
@@ -147,14 +186,18 @@ fn render_review_envelope_with_diff(
         .then(gitlab_diff_refs_from_env)
         .flatten();
     let include_guidance = review_guidance_enabled();
-    let config_section =
-        crate::report::config_pattern_text::markdown_section(notes.config_patterns);
+    let trailing_section = super::pr_comment::compose_trailing_section(
+        mutation
+            .filter(|view| !fallow_output::mutation_scope_was_empty(view))
+            .map(|view| render_mutation_section(view, MutationHeading::Review)),
+        crate::report::config_pattern_text::markdown_section(notes.config_patterns),
+    );
     let status_message = notes.message;
 
     let input = ReviewEnvelopeRenderInput {
         command,
         provider,
-        issues,
+        findings,
         diff_index,
         path_prefix: crate::report::github::report_prefix(),
         max_comments: max,
@@ -162,7 +205,8 @@ fn render_review_envelope_with_diff(
         include_guidance,
         suggestion_block: &super::suggestion::suggestion_block,
         guidance_block: &review_guidance_block,
-        trailing_section: config_section.as_deref(),
+        docs_url_for_rule: &super::pr_comment::docs_url_for_rule,
+        trailing_section: trailing_section.as_deref(),
     };
     let rendered = match (review_id, conclusion) {
         (Some(review_id), Some(conclusion)) => {
@@ -187,82 +231,117 @@ fn render_review_envelope_with_diff(
     rendered.envelope
 }
 
+/// The analysis findings and the survivor findings in one list for the
+/// review. The renderer groups adjacent findings on one line into one
+/// comment, so the merged list is sorted by location. Without survivors, the
+/// list stays as it is.
+fn merge_survivor_findings(
+    mut findings: Vec<CiFinding>,
+    survivors: Vec<CiFinding>,
+) -> Vec<CiFinding> {
+    if survivors.is_empty() {
+        return findings;
+    }
+    findings.extend(survivors);
+    fallow_types::sort_rows(&mut findings, |a, b| {
+        (&a.path, a.line, &a.fingerprint).cmp(&(&b.path, b.line, &b.fingerprint))
+    });
+    findings
+}
+
 /// Record telemetry for body-size or comment-count truncation of the review.
 fn note_review_truncation(truncation: ReviewEnvelopeTruncation) {
     if truncation.body {
-        crate::telemetry::note_report_truncation(
-            true,
-            crate::telemetry::TruncationReason::SizeLimit,
-        );
+        crate::run_facts::observe(|facts| {
+            facts.note_report_truncation(true, crate::telemetry::TruncationReason::SizeLimit);
+        });
     } else if truncation.comment_limit {
-        crate::telemetry::note_report_truncation(
-            true,
-            crate::telemetry::TruncationReason::CommentLimit,
-        );
+        crate::run_facts::observe(|facts| {
+            facts.note_report_truncation(true, crate::telemetry::TruncationReason::CommentLimit);
+        });
     } else {
-        crate::telemetry::note_report_truncation(
-            false,
-            crate::telemetry::TruncationReason::Unknown,
-        );
+        crate::run_facts::observe(|facts| {
+            facts.note_report_truncation(false, crate::telemetry::TruncationReason::Unknown);
+        });
     }
 }
 
-#[must_use]
-pub(crate) fn print_review_envelope_from_codeclimate_issues(
+pub(crate) fn print_review_envelope_from_codeclimate_findings(
     command: &str,
     provider: Provider,
-    codeclimate: &[CodeClimateIssue],
+    codeclimate: &[CodeClimateFinding],
     notes: ReviewSummaryNotes<'_>,
 ) -> ExitCode {
-    let mut issues =
-        super::diff_filter::filter_issues_from_env(issues_from_codeclimate_issues(codeclimate));
-    apply_audit_gate(&mut issues, notes.audit_gate);
-    print_review_envelope_from_ci_issues(command, provider, &issues, None, notes)
+    print_review_envelope_with_mutation(command, provider, codeclimate, None, notes, None)
 }
 
-#[must_use]
-pub(crate) fn print_review_envelope_from_codeclimate_issues_with_conclusion(
+pub(crate) fn print_review_envelope_from_codeclimate_findings_with_conclusion(
     command: &str,
     provider: Provider,
-    codeclimate: &[CodeClimateIssue],
+    codeclimate: &[CodeClimateFinding],
     conclusion: PrDecisionConclusion,
     notes: ReviewSummaryNotes<'_>,
 ) -> ExitCode {
-    let mut issues =
-        super::diff_filter::filter_issues_from_env(issues_from_codeclimate_issues(codeclimate));
-    apply_audit_gate(&mut issues, notes.audit_gate);
-    print_review_envelope_from_ci_issues(
+    print_review_envelope_with_mutation(
         command,
         provider,
-        &issues,
-        Some(review_conclusion(conclusion)),
+        codeclimate,
+        Some(conclusion),
         notes,
+        None,
     )
 }
 
-#[must_use]
-fn print_review_envelope_from_ci_issues(
+/// Print the review envelope of the analysis findings and, for a saved
+/// render with mutation evidence, the survivor findings on the diff.
+pub(crate) fn print_review_envelope_with_mutation(
     command: &str,
     provider: Provider,
-    issues: &[CiIssue],
+    codeclimate: &[CodeClimateFinding],
+    conclusion: Option<PrDecisionConclusion>,
+    notes: ReviewSummaryNotes<'_>,
+    mutation: Option<super::pr_comment::MutationSurface<'_>>,
+) -> ExitCode {
+    let on_diff = |findings: &[CodeClimateFinding]| {
+        super::diff_filter::filter_findings_from_env(findings_from_codeclimate_findings(findings))
+    };
+    let survivors = mutation.map_or_else(Vec::new, |mutation| on_diff(mutation.survivors));
+    let mut findings = merge_survivor_findings(on_diff(codeclimate), survivors);
+    apply_audit_gate(&mut findings, notes.audit_gate);
+    print_review_envelope_from_ci_findings(
+        command,
+        provider,
+        &findings,
+        heading_conclusion(conclusion, notes.gates).map(review_conclusion),
+        notes,
+        mutation.map(|mutation| mutation.view),
+    )
+}
+
+fn print_review_envelope_from_ci_findings(
+    command: &str,
+    provider: Provider,
+    findings: &[CiFinding],
     conclusion: Option<ReviewCheckConclusion>,
     notes: ReviewSummaryNotes<'_>,
+    mutation: Option<&MutationCiView>,
 ) -> ExitCode {
     let review_id = match review_id_from_env() {
         Ok(review_id) => review_id,
         Err(error) => {
-            eprintln!("Error: {error}");
+            errln!("Error: {error}");
             return exit_invalid_input();
         }
     };
-    let envelope = render_review_envelope_with_diff(
+    let envelope = render_review_envelope_with_mutation(
         command,
         provider,
-        issues,
+        findings,
         super::diff_filter::shared_diff_index(),
         review_id.as_ref(),
         conclusion,
         notes,
+        mutation,
     );
     let analysis_run_id = crate::output_runtime::telemetry_analysis_run_id();
     let value = match review_id.as_ref() {
@@ -277,27 +356,20 @@ fn print_review_envelope_from_ci_issues(
         )
         .map_err(|error| error.to_string()),
     };
-    let value = match value {
+    let mut value = match value {
         Ok(value) => value,
         Err(error) => {
-            eprintln!("Error: failed to serialize review envelope: {error}");
+            errln!("Error: failed to serialize review envelope: {error}");
             return exit_invalid_input();
         }
     };
-    emit_json(&value, "review envelope")
-}
-
-/// Translate a gate conclusion into the review/check vocabulary. Shared with
-/// the sticky comment renderer so both surfaces phrase one gate outcome the
-/// same way.
-pub(crate) const fn review_conclusion(conclusion: PrDecisionConclusion) -> ReviewCheckConclusion {
-    match conclusion {
-        PrDecisionConclusion::Success => ReviewCheckConclusion::Success,
-        PrDecisionConclusion::Failure => ReviewCheckConclusion::Failure,
-        PrDecisionConclusion::Neutral | PrDecisionConclusion::Skipped => {
-            ReviewCheckConclusion::Neutral
-        }
+    value["exit_code"] = if run_incomplete() {
+        EXIT_INVALID_INPUT
+    } else {
+        notes.exit_code
     }
+    .into();
+    emit_json(&value, "review envelope")
 }
 
 fn review_id_from_env() -> Result<Option<ReviewId>, String> {
@@ -339,8 +411,8 @@ fn env_truthy(value: &str) -> bool {
     )
 }
 
-fn review_guidance_block(issue: &CiIssue) -> Option<String> {
-    let rule = crate::explain::rule_by_id(&issue.rule_id)?;
+fn review_guidance_block(finding: &CiFinding) -> Option<String> {
+    let rule = crate::explain::rule_by_id(&finding.rule_id)?;
     let guide = crate::explain::rule_guide(rule);
     let docs_url = crate::explain::rule_docs_url(rule);
 
@@ -353,7 +425,7 @@ fn review_guidance_block(issue: &CiIssue) -> Option<String> {
 #[cfg(test)]
 fn render_merged_comment(
     provider: Provider,
-    group: &[&CiIssue],
+    group: &[&CiFinding],
     gitlab_diff_refs: Option<&GitlabDiffRefs>,
     diff_index: Option<&DiffIndex>,
     include_guidance: bool,
@@ -367,22 +439,23 @@ fn render_merged_comment(
         include_guidance,
         suggestion_block: &super::suggestion::suggestion_block,
         guidance_block: &review_guidance_block,
+        docs_url_for_rule: &super::pr_comment::docs_url_for_rule,
     })
 }
 
 #[cfg(test)]
 fn group_by_path_line(
-    issues: &[CiIssue],
+    findings: &[CiFinding],
     max_groups: usize,
-) -> fallow_output::GroupedReviewIssues<'_> {
-    fallow_output::group_review_issues_by_path_line(issues, max_groups)
+) -> fallow_output::GroupedReviewFindings<'_> {
+    fallow_output::group_review_findings_by_path_line(findings, max_groups)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fallow_output::{MARKER_PREFIX_V3, MARKER_SUFFIX_V3, MAX_COMMENT_BODY_BYTES};
-    use fallow_output::{MARKER_REGEX_V3, ReviewComment};
+    use fallow_output::{MARKER_PREFIX_V4, MARKER_SUFFIX_V4, MAX_COMMENT_BODY_BYTES};
+    use fallow_output::{MARKER_REGEX_V4, ReviewComment};
     use serde_json::Value;
 
     fn to_value(envelope: &ReviewEnvelopeOutput) -> Value {
@@ -393,8 +466,8 @@ mod tests {
         serde_json::to_value(comment).expect("ReviewComment serializes infallibly")
     }
 
-    fn issue(rule: &str, sev: &str, path: &str, line: u64, fp: &str) -> CiIssue {
-        CiIssue {
+    fn finding(rule: &str, sev: &str, path: &str, line: u64, fp: &str) -> CiFinding {
+        CiFinding {
             rule_id: rule.into(),
             description: "desc".into(),
             severity: sev.into(),
@@ -403,36 +476,13 @@ mod tests {
             end_line: None,
             other_locations: Vec::new(),
             fingerprint: fp.into(),
-            legacy_fingerprint: None,
-            audit: None,
-        }
-    }
-
-    fn issue_with_desc(
-        rule: &str,
-        desc: impl Into<String>,
-        sev: &str,
-        path: &str,
-        line: u64,
-        fp: &str,
-    ) -> CiIssue {
-        CiIssue {
-            rule_id: rule.into(),
-            description: desc.into(),
-            severity: sev.into(),
-            path: path.into(),
-            line,
-            end_line: None,
-            other_locations: Vec::new(),
-            fingerprint: fp.into(),
-            legacy_fingerprint: None,
             audit: None,
         }
     }
 
     #[test]
     fn scoped_renderer_uses_typed_meta_and_exact_markers() {
-        let issue = issue(
+        let finding = finding(
             "fallow/unused-file",
             "minor",
             "src/a.ts",
@@ -443,7 +493,7 @@ mod tests {
         let envelope = render_review_envelope_with_diff(
             "check",
             Provider::Github,
-            &[issue],
+            &[finding],
             None,
             Some(&review_id),
             None,
@@ -471,14 +521,18 @@ mod tests {
 
     #[test]
     fn github_review_envelope_matches_api_shape() {
-        let issues = vec![issue(
+        let findings = vec![finding(
             "fallow/unused-file",
             "minor",
             "src/a.ts",
             1,
             "abc1234567890def",
         )];
-        let envelope = to_value(&render_review_envelope("check", Provider::Github, &issues));
+        let envelope = to_value(&render_review_envelope(
+            "check",
+            Provider::Github,
+            &findings,
+        ));
         assert_eq!(envelope["event"], "COMMENT");
         assert_eq!(envelope["meta"]["schema"], "fallow-review-envelope/v3");
         assert_eq!(envelope["comments"][0]["path"], "src/a.ts");
@@ -486,13 +540,13 @@ mod tests {
             envelope["comments"][0]["body"]
                 .as_str()
                 .unwrap()
-                .contains("fallow-fingerprint:v3:")
+                .contains("fallow-fingerprint:v4:")
         );
     }
 
     #[test]
     fn review_summary_body_points_at_the_inline_comments() {
-        let issues = vec![issue(
+        let findings = vec![finding(
             "fallow/unused-file",
             "major",
             "src/a.ts",
@@ -502,7 +556,7 @@ mod tests {
         let envelope = to_value(&render_review_envelope(
             "combined",
             Provider::Github,
-            &issues,
+            &findings,
         ));
         let body = envelope["body"].as_str().expect("body is string");
 
@@ -541,6 +595,8 @@ mod tests {
                 message: Some("Baseline advisory."),
                 config_patterns: &diagnostics,
                 audit_gate: None,
+                gates: &[],
+                exit_code: 0,
             },
         ));
         let body = envelope["body"].as_str().expect("body is string");
@@ -557,12 +613,142 @@ mod tests {
         assert_eq!(envelope["summary"]["body"], envelope["body"]);
     }
 
+    fn mutation_view() -> fallow_output::MutationCiView {
+        fallow_output::MutationCiView {
+            scope: Some(fallow_output::MutationScopeKind::Changed),
+            counts: fallow_output::MutationStatusCounts {
+                total: 16,
+                killed: 10,
+                survived: 6,
+                ..fallow_output::MutationStatusCounts::default()
+            },
+            score: Some(0.625),
+            ..fallow_output::MutationCiView::new(fallow_output::MutationCiState::Ran)
+        }
+    }
+
+    #[test]
+    fn review_summary_states_the_mutation_section_once_before_the_markers() {
+        let root = std::path::Path::new("/project");
+        let diagnostics = [fallow_config::WorkspaceDiagnostic::new(
+            root,
+            root.to_path_buf(),
+            fallow_config::WorkspaceDiagnosticKind::IgnoreDependenciesGlobUnmatched {
+                pattern: "@typo/*".to_owned(),
+            },
+        )];
+        let findings = vec![
+            finding("fallow/unused-file", "minor", "src/a.ts", 1, "aaa"),
+            finding(
+                fallow_output::MUTATION_SURVIVED_RULE,
+                "minor",
+                "src/age.ts",
+                14,
+                "bbb",
+            ),
+        ];
+        let view = mutation_view();
+        let envelope = to_value(&render_review_envelope_with_mutation(
+            "dead-code",
+            Provider::Github,
+            &findings,
+            None,
+            None,
+            None,
+            ReviewSummaryNotes {
+                message: None,
+                config_patterns: &diagnostics,
+                audit_gate: None,
+                gates: &[],
+                exit_code: 0,
+            },
+            Some(&view),
+        ));
+        let body = envelope["body"].as_str().expect("body is string");
+        assert!(
+            !body.contains("Mutation testing: score"),
+            "the section states the result once: {body}"
+        );
+        let line = body.find("inline comment").expect("inline comment line");
+        let section = body.find("#### Mutation testing").expect("section");
+        let patterns = body
+            .find("## Unmatched config patterns")
+            .expect("config pattern section");
+        let marker = body.find("<!-- fallow-review -->").expect("marker");
+        assert!(
+            line < section && section < patterns && patterns < marker,
+            "{body}"
+        );
+        assert_eq!(envelope["comments"].as_array().map(Vec::len), Some(2));
+    }
+
+    #[test]
+    fn survivors_join_the_findings_in_location_order() {
+        let analysis = vec![
+            finding("fallow/unused-file", "minor", "src/b.ts", 5, "bbb"),
+            finding("fallow/unused-file", "minor", "src/a.ts", 1, "aaa"),
+        ];
+        let unchanged = merge_survivor_findings(analysis.clone(), Vec::new());
+        assert_eq!(
+            unchanged, analysis,
+            "no survivor keeps the analysis order as it is"
+        );
+
+        let survivor = finding(
+            fallow_output::MUTATION_SURVIVED_RULE,
+            "minor",
+            "src/a.ts",
+            3,
+            "ccc",
+        );
+        let merged = merge_survivor_findings(analysis, vec![survivor]);
+        let locations: Vec<(&str, u64)> = merged
+            .iter()
+            .map(|finding| (finding.path.as_str(), finding.line))
+            .collect();
+        assert_eq!(
+            locations,
+            [("src/a.ts", 1), ("src/a.ts", 3), ("src/b.ts", 5)]
+        );
+    }
+
+    #[test]
+    fn a_review_without_mutation_evidence_is_the_plain_render() {
+        let findings = vec![finding(
+            "fallow/unused-file",
+            "minor",
+            "src/a.ts",
+            1,
+            "abc1234567890def",
+        )];
+        let plain = render_review_envelope_with_diff(
+            "check",
+            Provider::Github,
+            &findings,
+            None,
+            None,
+            None,
+            ReviewSummaryNotes::default(),
+        );
+        let with_none = render_review_envelope_with_mutation(
+            "check",
+            Provider::Github,
+            &findings,
+            None,
+            None,
+            None,
+            ReviewSummaryNotes::default(),
+            None,
+        );
+        assert_eq!(to_value(&plain), to_value(&with_none));
+    }
+
     #[test]
     fn github_comments_target_current_state_side() {
-        let issue = issue("fallow/unused-file", "minor", "src/a.ts", 1, "abc");
+        let finding = finding("fallow/unused-file", "minor", "src/a.ts", 1, "abc");
         let comment = comment_to_value(&render_merged_comment(
             Provider::Github,
-            &[&issue],
+            &[&finding],
             None,
             None,
             false,
@@ -571,11 +757,11 @@ mod tests {
     }
 
     #[test]
-    fn labels_major_issues_as_errors() {
-        let issue = issue("fallow/unused-file", "major", "src/a.ts", 1, "abc");
+    fn labels_major_findings_as_errors() {
+        let finding = finding("fallow/unused-file", "major", "src/a.ts", 1, "abc");
         let comment = comment_to_value(&render_merged_comment(
             Provider::Github,
-            &[&issue],
+            &[&finding],
             None,
             None,
             false,
@@ -583,25 +769,31 @@ mod tests {
         assert!(comment["body"].as_str().unwrap().starts_with("**error**"));
     }
 
-    fn audit_issue(
+    fn audit_finding(
         attribution: fallow_output::AuditFindingAttribution,
         gate_exemption: Option<fallow_output::AuditGateExemption>,
-    ) -> CiIssue {
-        let mut issue = issue("fallow/high-complexity", "major", "src/a.ts", 1, "abc");
-        issue.audit = Some(fallow_output::AuditReviewContext {
+    ) -> CiFinding {
+        let mut finding = finding(
+            "fallow/high-cyclomatic-complexity",
+            "major",
+            "src/a.ts",
+            1,
+            "abc",
+        );
+        finding.audit = Some(fallow_output::AuditReviewContext {
             attribution,
             gate_exemption,
             gate: None,
         });
-        issue
+        finding
     }
 
-    fn audit_comment_body(issue: &CiIssue, policy: Option<AuditGatePolicy>) -> String {
-        let mut issues = vec![issue.clone()];
-        apply_audit_gate(&mut issues, policy);
+    fn audit_comment_body(finding: &CiFinding, policy: Option<AuditGatePolicy>) -> String {
+        let mut findings = vec![finding.clone()];
+        apply_audit_gate(&mut findings, policy);
         let comment = comment_to_value(&render_merged_comment(
             Provider::Github,
-            &[&issues[0]],
+            &[&findings[0]],
             None,
             None,
             false,
@@ -624,37 +816,37 @@ mod tests {
                 A::Introduced,
                 None,
                 new_only(AuditWorsened::Warn),
-                "**error** · introduced `",
+                "**error** (introduced) ",
             ),
             (
                 A::Inherited,
                 None,
                 new_only(AuditWorsened::Warn),
-                "**error** · inherited · not gated (`--gate new-only`) `",
+                "**error** (inherited, not gated: `--gate new-only`) ",
             ),
             (
                 A::Worsened,
                 None,
                 new_only(AuditWorsened::Error),
-                "**error** · worsened `",
+                "**error** (worsened) ",
             ),
             (
                 A::Worsened,
                 None,
                 new_only(AuditWorsened::Warn),
-                "**error** · worsened · not gated (`--worsened warn`) `",
+                "**error** (worsened, not gated: `--worsened warn`) ",
             ),
             (
                 A::Worsened,
                 None,
                 new_only(AuditWorsened::Off),
-                "**error** · worsened · not gated (`--worsened off`) `",
+                "**error** (worsened, not gated: `--worsened off`) ",
             ),
             (
                 A::Introduced,
                 Some(AuditGateExemption::TestFile),
                 new_only(AuditWorsened::Warn),
-                "**error** · introduced · not gated (test file) `",
+                "**error** (introduced, not gated: test file) ",
             ),
             (
                 A::Inherited,
@@ -663,12 +855,12 @@ mod tests {
                     new_only: false,
                     worsened: AuditWorsened::Warn,
                 }),
-                "**error** · inherited `",
+                "**error** (inherited) ",
             ),
-            (A::Inherited, None, None, "**error** · inherited `"),
+            (A::Inherited, None, None, "**error** (inherited) "),
         ];
         for (attribution, exemption, policy, expected) in cases {
-            let body = audit_comment_body(&audit_issue(attribution, exemption), policy);
+            let body = audit_comment_body(&audit_finding(attribution, exemption), policy);
             assert!(body.starts_with(expected), "{expected} != {body}");
         }
     }
@@ -708,7 +900,7 @@ mod tests {
 
     #[test]
     fn gitlab_comment_accepts_diff_refs() {
-        let issue = issue("fallow/unused-file", "minor", "src/a.ts", 1, "abc");
+        let finding = finding("fallow/unused-file", "minor", "src/a.ts", 1, "abc");
         let refs = GitlabDiffRefs {
             base_sha: "base".into(),
             start_sha: "start".into(),
@@ -716,7 +908,7 @@ mod tests {
         };
         let comment = comment_to_value(&render_merged_comment(
             Provider::Gitlab,
-            &[&issue],
+            &[&finding],
             Some(&refs),
             None,
             false,
@@ -739,8 +931,8 @@ mod tests {
 
     #[test]
     fn guidance_disabled_omits_details_block() {
-        let issue = issue(
-            "fallow/high-complexity",
+        let finding = finding(
+            "fallow/high-cyclomatic-complexity",
             "major",
             "src/a.ts",
             10,
@@ -748,7 +940,7 @@ mod tests {
         );
         let comment = comment_to_value(&render_merged_comment(
             Provider::Github,
-            &[&issue],
+            &[&finding],
             None,
             None,
             false,
@@ -760,8 +952,8 @@ mod tests {
 
     #[test]
     fn guidance_enabled_appends_rule_guide_details() {
-        let issue = issue(
-            "fallow/high-complexity",
+        let finding = finding(
+            "fallow/high-cyclomatic-complexity",
             "major",
             "src/a.ts",
             10,
@@ -769,7 +961,7 @@ mod tests {
         );
         let comment = comment_to_value(&render_merged_comment(
             Provider::Github,
-            &[&issue],
+            &[&finding],
             None,
             None,
             true,
@@ -779,15 +971,21 @@ mod tests {
         assert!(body.contains("For function findings"));
         assert!(body.contains("[Read the rule docs]("));
         assert!(
-            body.find("</details>").unwrap() < body.find("fallow-fingerprint:v3:").unwrap(),
+            body.find("</details>").unwrap() < body.find("fallow-fingerprint:v4:").unwrap(),
             "guidance should render before the marker"
         );
     }
 
     #[test]
     fn guidance_attaches_to_each_merged_finding() {
-        let complexity = issue("fallow/high-complexity", "major", "src/foo.ts", 42, "fp_a");
-        let duplication = issue("fallow/code-duplication", "minor", "src/foo.ts", 42, "fp_b");
+        let complexity = finding(
+            "fallow/high-cyclomatic-complexity",
+            "major",
+            "src/foo.ts",
+            42,
+            "fp_a",
+        );
+        let duplication = finding("fallow/code-duplication", "minor", "src/foo.ts", 42, "fp_b");
         let comment = comment_to_value(&render_merged_comment(
             Provider::Github,
             &[&complexity, &duplication],
@@ -807,10 +1005,14 @@ mod tests {
 
     #[test]
     fn envelope_emits_marker_regex_field_at_root() {
-        let issues = vec![issue("fallow/unused-file", "minor", "src/a.ts", 1, "abc")];
-        let env = to_value(&render_review_envelope("check", Provider::Github, &issues));
+        let findings = vec![finding("fallow/unused-file", "minor", "src/a.ts", 1, "abc")];
+        let env = to_value(&render_review_envelope(
+            "check",
+            Provider::Github,
+            &findings,
+        ));
         let regex = env["marker_regex"].as_str().expect("marker_regex present");
-        assert_eq!(regex, MARKER_REGEX_V3);
+        assert_eq!(regex, MARKER_REGEX_V4);
         assert!(regex.contains("[0-9a-f]{16}"));
         assert!(regex.starts_with('^'));
         assert!(regex.ends_with("\\s*$"));
@@ -824,14 +1026,18 @@ mod tests {
 
     #[test]
     fn envelope_emits_summary_block_with_fingerprint() {
-        let issues = vec![issue("fallow/unused-file", "minor", "src/a.ts", 1, "abc")];
-        let env = to_value(&render_review_envelope("check", Provider::Github, &issues));
+        let findings = vec![finding("fallow/unused-file", "minor", "src/a.ts", 1, "abc")];
+        let env = to_value(&render_review_envelope(
+            "check",
+            Provider::Github,
+            &findings,
+        ));
         assert_eq!(env["summary"]["body"], env["body"]);
         let summary_fp = env["summary"]["fingerprint"].as_str().expect("fingerprint");
         assert_eq!(summary_fp.len(), 16);
         assert!(summary_fp.chars().all(|c| c.is_ascii_hexdigit()));
         let body_str = env["body"].as_str().unwrap();
-        let marker_line = format!("{MARKER_PREFIX_V3}{summary_fp}{MARKER_SUFFIX_V3}");
+        let marker_line = format!("{MARKER_PREFIX_V4}{summary_fp}{MARKER_SUFFIX_V4}");
         assert!(
             body_str.contains(&marker_line),
             "body must carry summary marker:\nbody={body_str}\nmarker={marker_line}"
@@ -840,8 +1046,8 @@ mod tests {
 
     #[test]
     fn same_line_findings_merge_into_one_comment_with_composite_fingerprint() {
-        let a = issue("fallow/unused-export", "minor", "src/foo.ts", 42, "fp_a");
-        let b = issue("fallow/duplicate-export", "minor", "src/foo.ts", 42, "fp_b");
+        let a = finding("fallow/unused-export", "minor", "src/foo.ts", 42, "fp_a");
+        let b = finding("fallow/duplicate-export", "minor", "src/foo.ts", 42, "fp_b");
         let env = to_value(&render_review_envelope("check", Provider::Github, &[a, b]));
         assert_eq!(
             env["comments"].as_array().unwrap().len(),
@@ -859,7 +1065,7 @@ mod tests {
         assert!(body.contains("fallow/unused-export"));
         assert!(body.contains("fallow/duplicate-export"));
         assert_eq!(
-            body.matches("fallow-fingerprint:v3:").count(),
+            body.matches("fallow-fingerprint:v4:").count(),
             1,
             "merged body must carry exactly one fingerprint marker"
         );
@@ -871,23 +1077,23 @@ mod tests {
 
     #[test]
     fn group_by_path_line_respects_max_groups_without_splitting_same_line_findings() {
-        let a = issue("fallow/unused-export", "minor", "src/foo.ts", 42, "fp_a");
-        let b = issue("fallow/duplicate-export", "minor", "src/foo.ts", 42, "fp_b");
-        let c = issue("fallow/unused-type", "minor", "src/z.ts", 7, "fp_c");
-        let issues = vec![a, b, c];
+        let a = finding("fallow/unused-export", "minor", "src/foo.ts", 42, "fp_a");
+        let b = finding("fallow/duplicate-export", "minor", "src/foo.ts", 42, "fp_b");
+        let c = finding("fallow/unused-type", "minor", "src/z.ts", 7, "fp_c");
+        let findings = vec![a, b, c];
 
-        let max_zero = group_by_path_line(&issues, 0);
+        let max_zero = group_by_path_line(&findings, 0);
         assert!(max_zero.groups.is_empty());
         assert!(max_zero.truncated);
 
-        let max_one = group_by_path_line(&issues, 1);
+        let max_one = group_by_path_line(&findings, 1);
         assert_eq!(max_one.groups.len(), 1);
         assert!(max_one.truncated);
         assert_eq!(max_one.groups[0].len(), 2);
         assert_eq!(max_one.groups[0][0].path, "src/foo.ts");
         assert_eq!(max_one.groups[0][0].line, 42);
 
-        let max_two = group_by_path_line(&issues, 2);
+        let max_two = group_by_path_line(&findings, 2);
         assert_eq!(max_two.groups.len(), 2);
         assert!(!max_two.truncated);
         assert_eq!(max_two.groups[0].len(), 2);
@@ -895,7 +1101,7 @@ mod tests {
         assert_eq!(
             max_two.groups[0]
                 .iter()
-                .map(|issue| issue.fingerprint.as_str())
+                .map(|finding| finding.fingerprint.as_str())
                 .collect::<Vec<_>>(),
             ["fp_a", "fp_b"]
         );
@@ -903,14 +1109,18 @@ mod tests {
 
     #[test]
     fn single_finding_keeps_v1_fingerprint_shape() {
-        let issues = vec![issue(
+        let findings = vec![finding(
             "fallow/unused-file",
             "minor",
             "src/a.ts",
             1,
             "abc1234567890def",
         )];
-        let env = to_value(&render_review_envelope("check", Provider::Github, &issues));
+        let env = to_value(&render_review_envelope(
+            "check",
+            Provider::Github,
+            &findings,
+        ));
         let comment = &env["comments"][0];
         assert_eq!(comment["fingerprint"], "abc1234567890def");
         assert!(
@@ -925,9 +1135,9 @@ mod tests {
 
     #[test]
     fn composite_fingerprint_shifts_when_constituents_change() {
-        let a = issue("fallow/unused-export", "minor", "src/foo.ts", 42, "fp_a");
-        let b = issue("fallow/duplicate-export", "minor", "src/foo.ts", 42, "fp_b");
-        let c = issue("fallow/unused-type", "minor", "src/foo.ts", 42, "fp_c");
+        let a = finding("fallow/unused-export", "minor", "src/foo.ts", 42, "fp_a");
+        let b = finding("fallow/duplicate-export", "minor", "src/foo.ts", 42, "fp_b");
+        let c = finding("fallow/unused-type", "minor", "src/foo.ts", 42, "fp_c");
         let run1 = to_value(&render_review_envelope(
             "check",
             Provider::Github,
@@ -955,11 +1165,11 @@ rename to src/new.ts
  still
 ";
         let diff_index = DiffIndex::from_unified_diff(rename_diff);
-        let issue = issue("fallow/unused-export", "minor", "src/new.ts", 2, "abc");
+        let finding = finding("fallow/unused-export", "minor", "src/new.ts", 2, "abc");
         let envelope = to_value(&render_review_envelope_with_diff(
             "check",
             Provider::Gitlab,
-            &[issue],
+            &[finding],
             Some(&diff_index),
             None,
             None,
@@ -972,11 +1182,11 @@ rename to src/new.ts
 
     #[test]
     fn gitlab_old_path_falls_back_to_new_path_without_rename() {
-        let issue = issue("fallow/unused-export", "minor", "src/edit.ts", 5, "abc");
+        let finding = finding("fallow/unused-export", "minor", "src/edit.ts", 5, "abc");
         let envelope = to_value(&render_review_envelope_with_diff(
             "check",
             Provider::Gitlab,
-            &[issue],
+            &[finding],
             None,
             None,
             None,
@@ -990,7 +1200,7 @@ rename to src/new.ts
     #[test]
     fn oversized_body_truncates_at_char_boundary_and_preserves_marker() {
         let huge_desc = "x".repeat(MAX_COMMENT_BODY_BYTES * 2);
-        let issue = CiIssue {
+        let finding = CiFinding {
             rule_id: "fallow/unused-export".into(),
             description: huge_desc,
             severity: "minor".into(),
@@ -999,12 +1209,11 @@ rename to src/new.ts
             end_line: None,
             other_locations: Vec::new(),
             fingerprint: "abc1234567890def".into(),
-            legacy_fingerprint: None,
             audit: None,
         };
         let comment = comment_to_value(&render_merged_comment(
             Provider::Github,
-            &[&issue],
+            &[&finding],
             None,
             None,
             false,
@@ -1016,7 +1225,7 @@ rename to src/new.ts
             body.len()
         );
         assert!(
-            body.contains("fallow-fingerprint:v3:"),
+            body.contains("fallow-fingerprint:v4:"),
             "marker must be preserved under truncation"
         );
         assert!(body.contains("<!-- fallow-truncated -->"));
@@ -1026,33 +1235,9 @@ rename to src/new.ts
     }
 
     #[test]
-    fn oversized_guidance_body_truncates_and_preserves_marker() {
-        let issue = issue_with_desc(
-            "fallow/high-complexity",
-            "x".repeat(MAX_COMMENT_BODY_BYTES * 2),
-            "major",
-            "src/a.ts",
-            1,
-            "abc1234567890def",
-        );
-        let comment = comment_to_value(&render_merged_comment(
-            Provider::Github,
-            &[&issue],
-            None,
-            None,
-            true,
-        ));
-        let body = comment["body"].as_str().unwrap();
-        assert!(body.len() <= MAX_COMMENT_BODY_BYTES);
-        assert!(body.contains("<!-- fallow-truncated -->"));
-        assert!(body.contains("fallow-fingerprint:v3:"));
-        assert_eq!(comment["truncated"], true);
-    }
-
-    #[test]
     fn multibyte_body_truncates_at_char_boundary() {
         let huge_desc = "あ".repeat(MAX_COMMENT_BODY_BYTES);
-        let issue = CiIssue {
+        let finding = CiFinding {
             rule_id: "fallow/unused-export".into(),
             description: huge_desc,
             severity: "minor".into(),
@@ -1061,12 +1246,11 @@ rename to src/new.ts
             end_line: None,
             other_locations: Vec::new(),
             fingerprint: "abc1234567890def".into(),
-            legacy_fingerprint: None,
             audit: None,
         };
         let comment = comment_to_value(&render_merged_comment(
             Provider::Github,
-            &[&issue],
+            &[&finding],
             None,
             None,
             false,

@@ -12,19 +12,19 @@
 //!
 //! See issue #1640.
 
-use super::config_parser;
+use super::config_modules::{credit_module, reachable_dependencies, read_data_config};
 use super::{Plugin, PluginResult};
 
 const ENABLERS: &[&str] = &["commit-and-tag-version", "standard-version"];
 
-const CONFIG_PATTERNS: &[&str] = &[".versionrc", ".versionrc.{json,js,cjs}"];
+const CONFIG_PATTERNS: &[&str] = &[".versionrc", ".versionrc.{json,js,cjs,mjs}"];
 
-const ALWAYS_USED: &[&str] = &[".versionrc", ".versionrc.{json,js,cjs}"];
+const ALWAYS_USED: &[&str] = &[".versionrc", ".versionrc.{json,js,cjs,mjs}"];
 
 const TOOLING_DEPENDENCIES: &[&str] = &["commit-and-tag-version", "standard-version"];
 
 /// Array fields whose object entries carry version-bump file references.
-const FILE_ARRAYS: &[&str] = &["bumpFiles", "packageFiles"];
+const FILE_ARRAYS: &[&str] = &["bumpFiles", "bump-files", "packageFiles", "package-files"];
 
 /// Object keys inside a bump entry that point at a local file path. `updater`
 /// is the custom JS updater module; `filename` is the file whose version is
@@ -38,7 +38,8 @@ define_plugin! {
     always_used: ALWAYS_USED,
     tooling_dependencies: TOOLING_DEPENDENCIES,
     package_json_config_key: "commit-and-tag-version",
-    resolve_config(config_path, source, root) {
+    resolve_config(ast, root) {
+        let config_path = ast.path;
         let mut result = PluginResult::default();
 
         let config_dir = config_path
@@ -49,7 +50,7 @@ define_plugin! {
         for array in FILE_ARRAYS {
             for key in FILE_KEYS {
                 for file in
-                    config_parser::extract_config_array_object_strings(source, config_path, &[array], key)
+                    ast.array_object_strings(&[array], key)
                 {
                     let trimmed = file.trim_start_matches("./");
                     if trimmed.is_empty() {
@@ -59,9 +60,43 @@ define_plugin! {
                 }
             }
         }
+        // A preset is a name, or an object with the name and the options.
+        let preset = read_data_config(ast, |ast| {
+            ast.string(&["preset"])
+                .or_else(|| ast.string(&["preset", "name"]))
+        });
+        if let Some(preset) = preset {
+            let declared = reachable_dependencies(ast, root);
+            credit_module(&mut result, config_dir, &preset_module(&preset, &declared));
+        }
 
         result
     }
+}
+
+/// The module of a `preset` value. The preset loader first adds the
+/// `conventional-changelog-` prefix to a short name, also after a scope. It then
+/// tries the name as written.
+fn preset_module(preset: &str, declared: &[String]) -> String {
+    const PREFIX: &str = "conventional-changelog-";
+    if super::module_request::is_local_module_specifier(preset)
+        || preset.starts_with("@conventional-changelog/")
+    {
+        return preset.to_owned();
+    }
+    let (scope, name) = match preset.split_once('/') {
+        Some((scope, name)) if scope.starts_with('@') => (format!("{scope}/"), name),
+        _ => (String::new(), preset),
+    };
+    if name.starts_with(PREFIX) {
+        return preset.to_owned();
+    }
+    let prefixed = format!("{scope}{PREFIX}{name}");
+    let is_declared = |package: &str| declared.iter().any(|name| name == package);
+    if !is_declared(&prefixed) && is_declared(preset) {
+        return preset.to_owned();
+    }
+    prefixed
 }
 
 #[cfg(test)]
@@ -87,7 +122,7 @@ mod tests {
     fn resolve(config_path: &str, source: &str) -> Vec<PathBuf> {
         let plugin = CommitAndTagVersionPlugin;
         plugin
-            .resolve_config(&abs(config_path), source, &abs("/project"))
+            .resolve_fixture(&abs(config_path), source, &abs("/project"))
             .setup_files
     }
 

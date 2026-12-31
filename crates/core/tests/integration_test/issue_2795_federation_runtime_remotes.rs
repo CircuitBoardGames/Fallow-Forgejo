@@ -38,7 +38,7 @@ fn analyze(files: &[(&str, &str)]) -> Outcome {
         write(&root.join(path), contents);
     }
     let config = create_config(root.to_path_buf());
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    let results = crate::run(&config).expect("analysis should succeed");
     let unlisted = results
         .unlisted_dependencies
         .iter()
@@ -47,8 +47,7 @@ fn analyze(files: &[(&str, &str)]) -> Outcome {
                 .dep
                 .imported_from
                 .first()
-                .map(|site| site.path.to_string_lossy().replace('\\', "/"))
-                .unwrap_or_default();
+                .map_or_default(|site| site.path.to_string_lossy().replace('\\', "/"));
             let package = site
                 .rsplit_once("/src/")
                 .map_or("", |(before, _)| before)
@@ -59,15 +58,14 @@ fn analyze(files: &[(&str, &str)]) -> Outcome {
             format!("{package}:{}", finding.dep.package_name)
         })
         .collect();
-    let unreadable = fallow_config::workspace_diagnostics_for(&config.root)
+    let unreadable = fallow_config::workspace_diagnostics_for(&config)
         .into_iter()
         .filter_map(|diagnostic| match diagnostic.kind {
             WorkspaceDiagnosticKind::PluginConfigUnreadable { key, reason, .. } => Some((
                 diagnostic
                     .path
                     .file_name()
-                    .map(|name| name.to_string_lossy().into_owned())
-                    .unwrap_or_default(),
+                    .map_or_default(|name| name.to_string_lossy().into_owned()),
                 key,
                 reason,
             )),
@@ -220,4 +218,46 @@ fn a_call_with_a_dynamic_argument_is_recorded() {
             ),
         ]
     );
+}
+
+/// A scratch analysis records no diagnostic in the run registry. The
+/// scratch flag is per thread, so the code that records the runtime-call
+/// diagnostic must stay on the calling thread, also when the analysis runs
+/// other work beside it.
+#[test]
+fn a_scratch_analysis_keeps_the_runtime_call_diagnostic_out_of_the_registry() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let root = dir.path();
+    let host = package("host");
+    for (path, contents) in [
+        ("package.json", ROOT_PACKAGE),
+        ("packages/host/package.json", host.as_str()),
+        (
+            "packages/host/src/index.ts",
+            "import { registerRemotes } from '@module-federation/runtime';\nregisterRemotes(remotes);\n",
+        ),
+    ] {
+        write(&root.join(path), contents);
+    }
+    let config = create_config(root.to_path_buf());
+    std::thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                fallow_types::diagnostic_scope::with_scratch_diagnostics(|| {
+                    crate::run(&config).expect("analysis should succeed")
+                })
+            })
+            .join()
+            .expect("analysis thread");
+    });
+    let unreadable: Vec<_> = fallow_config::workspace_diagnostics_for(&config)
+        .into_iter()
+        .filter(|diagnostic| {
+            matches!(
+                diagnostic.kind,
+                WorkspaceDiagnosticKind::PluginConfigUnreadable { .. }
+            )
+        })
+        .collect();
+    assert!(unreadable.is_empty(), "got {unreadable:?}");
 }

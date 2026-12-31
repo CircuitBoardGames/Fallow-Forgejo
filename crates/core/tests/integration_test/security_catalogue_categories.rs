@@ -11,7 +11,6 @@
 //! Findings are CANDIDATES for downstream agent verification, NOT verified
 //! vulnerabilities.
 
-use fallow_config::Severity;
 use fallow_core::results::{AnalysisResults, SecurityFinding, SecurityFindingKind};
 use fallow_types::extract::SecurityUrlShape;
 
@@ -20,9 +19,9 @@ use super::common::{create_config_with_rules, fixture_path};
 fn analyze_with_security_sink(fixture: &str) -> AnalysisResults {
     let root = fixture_path(fixture);
     let config = create_config_with_rules(root, |rules| {
-        rules.security_sink = Severity::Warn;
+        super::common::enable_security_group(rules, "security-sinks");
     });
-    fallow_core::analyze(&config).expect("analysis should succeed")
+    crate::run(&config).expect("analysis should succeed")
 }
 
 /// Find a tainted-sink candidate anchored on a path suffix and assert it carries
@@ -418,6 +417,35 @@ fn sql_injection_literal_does_not_fire() {
 }
 
 #[test]
+fn sql_injection_constant_fragment_does_not_fire() {
+    let results = analyze_with_security_sink("security-sql-injection");
+    assert!(
+        !anchored_on(&results, "src/constant-fragment.ts"),
+        "a raw fragment that a local const, a literal conditional or an equality guard fixes must not be flagged"
+    );
+}
+
+#[test]
+fn sql_injection_value_outside_the_equality_guard_still_fires() {
+    let results = analyze_with_security_sink("security-sql-injection");
+    assert_eq!(
+        anchored_count(&results, "src/guard-escape.ts"),
+        5,
+        "a write in the guard, the else branch, an inequality guard, a closure and a loop head must each fire"
+    );
+}
+
+#[test]
+fn sql_injection_writes_outside_the_guard_still_fire() {
+    let results = analyze_with_security_sink("security-sql-injection");
+    assert_eq!(
+        anchored_count(&results, "src/guard-escape-review.ts"),
+        4,
+        "a nested var, a wrapped write, a closure write and a write in the test must each fire"
+    );
+}
+
+#[test]
 fn sql_injection_parameterized_template_and_object_do_not_fire() {
     // A bare parameterized `sql`${x}`` tagged template binds safely (no bare-sql
     // matcher row), and the object-form `.execute({ sql, args })` is the
@@ -533,11 +561,20 @@ fn ssrf_url_authority_boundaries_are_classified() {
         ("fixedQuery", SecurityUrlShape::FixedOriginDynamicPath),
         ("fixedFragment", SecurityUrlShape::FixedOriginDynamicPath),
         ("cookedPath", SecurityUrlShape::FixedOriginDynamicPath),
-        ("completeOrigin", SecurityUrlShape::FixedOriginDynamicPath),
         ("pathBackslash", SecurityUrlShape::FixedOriginDynamicPath),
-        ("completeRoot", SecurityUrlShape::FixedOriginDynamicPath),
     ];
     assert_authority_boundary_shapes(&results, "ssrf", &cases);
+    let constant_lines: Vec<u32> = results
+        .security_findings
+        .iter()
+        .filter(|finding| finding.path.ends_with("src/authority-boundaries.ts"))
+        .map(|finding| finding.line)
+        .filter(|line| matches!(line, 32 | 34))
+        .collect();
+    assert!(
+        constant_lines.is_empty(),
+        "a concatenation of constants only (`ORIGIN + \"\"`, `\"/\" + \"\"`) must not be reported: {constant_lines:?}"
+    );
     assert!(
         !anchored_on(&results, "src/static-values.ts"),
         "fully known const and template URLs must remain omitted"
@@ -551,11 +588,36 @@ fn open_redirect_url_authority_boundaries_are_classified() {
         ("hostSuffix", SecurityUrlShape::DynamicOrigin),
         ("rootSlash", SecurityUrlShape::DynamicOrigin),
         ("fixedPath", SecurityUrlShape::FixedOriginDynamicPath),
-        ("relativePath", SecurityUrlShape::FixedOriginDynamicPath),
         ("assignedHost", SecurityUrlShape::DynamicOrigin),
         ("assignedPath", SecurityUrlShape::FixedOriginDynamicPath),
     ];
     assert_authority_boundary_shapes(&results, "open-redirect", &cases);
+}
+
+/// A target that starts with `/` and one more literal character other than
+/// `/` or `\` stays on the current origin, so it is not an open redirect
+/// (issue #5398). `rootSlash` keeps its finding, because a dynamic first
+/// segment can start with `/` and make the target protocol-relative.
+#[test]
+fn open_redirect_literal_same_origin_path_does_not_fire() {
+    let results = analyze_with_security_sink("security-open-redirect");
+    let lines: Vec<u32> = results
+        .security_findings
+        .iter()
+        .filter(|finding| {
+            finding.path.ends_with("src/authority-boundaries.ts")
+                && finding.category.as_deref() == Some("open-redirect")
+        })
+        .map(|finding| finding.line)
+        .collect();
+    assert!(
+        !lines.contains(&7),
+        "relativePath `/path/${{input}}` must not be reported: {lines:?}"
+    );
+    assert!(
+        lines.contains(&5),
+        "rootSlash must stay reported: {lines:?}"
+    );
 }
 
 fn assert_authority_boundary_shapes(
@@ -671,6 +733,21 @@ fn path_traversal_trusted_module_relative_base_does_not_fire() {
         module_root.is_empty(),
         "module-relative paths from trusted bases and literal segments must not be flagged: {module_root:?}"
     );
+}
+
+#[test]
+fn path_traversal_function_scope_trusted_const_does_not_fire() {
+    let results = analyze_with_security_sink("security-path-traversal");
+    assert!(
+        !anchored_on(&results, "src/local-const-root.ts"),
+        "a function-scope const that holds a trusted path must not be flagged"
+    );
+}
+
+#[test]
+fn path_traversal_inner_binding_hides_the_trusted_const() {
+    let results = analyze_with_security_sink("security-path-traversal");
+    assert_candidate(&results, "src/local-const-shadow.ts", "path-traversal", 22);
 }
 
 #[test]
@@ -887,6 +964,265 @@ fn unsafe_deserialization_literal_does_not_fire() {
     );
 }
 
+#[test]
+fn unsafe_deserialization_js_yaml_v4_default_and_safe_schemas_do_not_fire() {
+    let tmp = tempfile::tempdir().expect("create tempdir");
+    let root = tmp.path();
+    std::fs::write(
+        root.join("package.json"),
+        r#"{"name":"root","private":true,"workspaces":["packages/*"],"main":"packages/app/src/index.ts"}"#,
+    )
+    .expect("write root pkg");
+    std::fs::create_dir_all(root.join("packages/app/src")).expect("create workspace dir");
+    std::fs::write(
+        root.join("packages/app/package.json"),
+        r#"{"name":"app","version":"0.0.0","dependencies":{"js-yaml":"4.3.1"}}"#,
+    )
+    .expect("write workspace pkg");
+    std::fs::write(
+        root.join("packages/app/src/index.ts"),
+        r#"import yaml, { load, loadAll, DEFAULT_SCHEMA, JSON_SCHEMA } from "js-yaml";
+
+export function parseAll(input: string, opts: Record<string, unknown>): unknown[] {
+  return [
+    yaml.load(input),
+    yaml.loadAll(input),
+    yaml.loadAll(input, (doc) => doc),
+    yaml.load(input, { json: true }),
+    yaml.load(input, { schema: yaml.DEFAULT_SCHEMA }),
+    load(input, { schema: DEFAULT_SCHEMA }),
+    loadAll(input, undefined, { schema: JSON_SCHEMA }),
+    yaml.load(input, opts),
+  ];
+}
+"#,
+    )
+    .expect("write index.ts");
+
+    let config = create_config_with_rules(root.to_path_buf(), |rules| {
+        super::common::enable_security_group(rules, "security-sinks");
+    });
+    let results = crate::run(&config).expect("analysis should succeed");
+    assert_eq!(
+        category_count(&results, "unsafe-deserialization"),
+        0,
+        "js-yaml 4 load/loadAll without explicit unsafe schema must not fire: {:?}",
+        results.security_findings
+    );
+}
+
+#[test]
+fn unsafe_deserialization_js_yaml_v4_custom_schema_still_fires() {
+    let tmp = tempfile::tempdir().expect("create tempdir");
+    let root = tmp.path();
+    std::fs::write(
+        root.join("package.json"),
+        r#"{"name":"yaml-v4-custom","private":true,"main":"src/index.ts","dependencies":{"js-yaml":"^4.1.0"}}"#,
+    )
+    .expect("write pkg");
+    std::fs::create_dir_all(root.join("src")).expect("create src");
+    std::fs::write(
+        root.join("src/index.ts"),
+        r#"import * as yaml from "js-yaml";
+import * as jsyaml from "js-yaml";
+import { Type, Schema } from "js-yaml";
+
+const customType = new Type("!custom", { kind: "scalar" });
+const customSchema = yaml.DEFAULT_SCHEMA.extend([customType]);
+
+export function parseUnsafe(input: string, cb: (doc: unknown) => void): unknown[] {
+  return [
+    yaml.load(input, { schema: customSchema }),
+    yaml.load(input, { schema: yaml.DEFAULT_SCHEMA.extend([new Schema([customType])]) }),
+    jsyaml.load(input, { schema: customSchema }),
+    yaml.loadAll(input, { schema: customSchema }),
+    jsyaml.loadAll(input, cb, { schema: customSchema }),
+  ];
+}
+"#,
+    )
+    .expect("write index.ts");
+
+    let config = create_config_with_rules(root.to_path_buf(), |rules| {
+        super::common::enable_security_group(rules, "security-sinks");
+    });
+    let results = crate::run(&config).expect("analysis should succeed");
+    assert_eq!(
+        category_count(&results, "unsafe-deserialization"),
+        5,
+        "all 5 js-yaml v4 custom-schema calls must fire: {:?}",
+        results.security_findings
+    );
+}
+
+#[test]
+fn unsafe_deserialization_js_yaml_v3_and_safe_schema_behavior() {
+    let tmp = tempfile::tempdir().expect("create tempdir");
+    let root = tmp.path();
+    std::fs::write(
+        root.join("package.json"),
+        r#"{"name":"yaml-v3","private":true,"main":"src/index.ts","dependencies":{"js-yaml":"^3.14.1"}}"#,
+    )
+    .expect("write pkg");
+    std::fs::create_dir_all(root.join("src")).expect("create src");
+    std::fs::write(
+        root.join("src/index.ts"),
+        r#"import yaml from "js-yaml";
+
+export function parseV3(input: string): unknown[] {
+  return [
+    yaml.load(input),
+    yaml.load(input, { schema: yaml.DEFAULT_SCHEMA }),
+    yaml.load(input, { schema: yaml.SAFE_SCHEMA }),
+  ];
+}
+"#,
+    )
+    .expect("write index.ts");
+
+    let config = create_config_with_rules(root.to_path_buf(), |rules| {
+        super::common::enable_security_group(rules, "security-sinks");
+    });
+    let results = crate::run(&config).expect("analysis should succeed");
+    let lines: Vec<u32> = results
+        .security_findings
+        .iter()
+        .filter(|f| f.category.as_deref() == Some("unsafe-deserialization"))
+        .map(|f| f.line)
+        .collect();
+    assert_eq!(
+        lines,
+        vec![5, 6],
+        "v3 default and explicit DEFAULT_SCHEMA fire, while SAFE_SCHEMA does not: {lines:?}"
+    );
+}
+
+#[test]
+fn unsafe_deserialization_js_yaml_pnpm_catalog_v4_does_not_fire() {
+    let tmp = tempfile::tempdir().expect("create tempdir");
+    let root = tmp.path();
+    std::fs::write(
+        root.join("pnpm-workspace.yaml"),
+        "packages:\n  - packages/*\ncatalog:\n  js-yaml: ^4.3.2\n",
+    )
+    .expect("write pnpm-workspace.yaml");
+    std::fs::write(
+        root.join("package.json"),
+        r#"{"name":"root","private":true,"main":"packages/app/src/index.ts"}"#,
+    )
+    .expect("write root pkg");
+    std::fs::create_dir_all(root.join("packages/app/src")).expect("create workspace src");
+    std::fs::write(
+        root.join("packages/app/package.json"),
+        r#"{"name":"app","version":"0.0.0","dependencies":{"js-yaml":"catalog:"}}"#,
+    )
+    .expect("write app pkg");
+    std::fs::write(
+        root.join("packages/app/src/index.ts"),
+        r#"import yaml from "js-yaml";
+
+export function parseCatalog(input: string): unknown {
+  return yaml.load(input);
+}
+"#,
+    )
+    .expect("write index.ts");
+
+    let config = create_config_with_rules(root.to_path_buf(), |rules| {
+        super::common::enable_security_group(rules, "security-sinks");
+    });
+    let results = crate::run(&config).expect("analysis should succeed");
+    assert_eq!(
+        category_count(&results, "unsafe-deserialization"),
+        0,
+        "pnpm catalog js-yaml ^4.3.2 load() must not fire: {:?}",
+        results.security_findings
+    );
+}
+
+#[test]
+fn unsafe_deserialization_js_yaml_resolved_node_modules_v4_does_not_fire() {
+    let tmp = tempfile::tempdir().expect("create tempdir");
+    let root = tmp.path();
+    std::fs::write(
+        root.join("package.json"),
+        r#"{"name":"yaml-node-modules","private":true,"main":"src/index.ts","dependencies":{"js-yaml":"*"}}"#,
+    )
+    .expect("write pkg");
+    std::fs::create_dir_all(root.join("node_modules/js-yaml")).expect("create node_modules");
+    std::fs::write(
+        root.join("node_modules/js-yaml/package.json"),
+        r#"{"name":"js-yaml","version":"4.3.2"}"#,
+    )
+    .expect("write installed pkg");
+    std::fs::create_dir_all(root.join("src")).expect("create src");
+    std::fs::write(
+        root.join("src/index.ts"),
+        r#"import yaml from "js-yaml";
+
+export function parseResolved(input: string): unknown {
+  return yaml.load(input);
+}
+"#,
+    )
+    .expect("write index.ts");
+
+    let config = create_config_with_rules(root.to_path_buf(), |rules| {
+        super::common::enable_security_group(rules, "security-sinks");
+    });
+    let results = crate::run(&config).expect("analysis should succeed");
+    assert_eq!(
+        category_count(&results, "unsafe-deserialization"),
+        0,
+        "resolved node_modules js-yaml 4.3.2 load() must not fire: {:?}",
+        results.security_findings
+    );
+}
+
+#[test]
+fn unsafe_deserialization_js_yaml_v3_workspace_under_v4_root_still_fires() {
+    let tmp = tempfile::tempdir().expect("create tempdir");
+    let root = tmp.path();
+    std::fs::write(
+        root.join("package.json"),
+        r#"{"name":"root","private":true,"workspaces":["packages/*"],"main":"packages/legacy/src/index.ts","dependencies":{"js-yaml":"^4.3.2"}}"#,
+    )
+    .expect("write root pkg");
+    std::fs::create_dir_all(root.join("node_modules/js-yaml")).expect("create root node_modules");
+    std::fs::write(
+        root.join("node_modules/js-yaml/package.json"),
+        r#"{"name":"js-yaml","version":"4.3.2"}"#,
+    )
+    .expect("write root installed js-yaml");
+    std::fs::create_dir_all(root.join("packages/legacy/src")).expect("create legacy dir");
+    std::fs::write(
+        root.join("packages/legacy/package.json"),
+        r#"{"name":"legacy","version":"0.0.0","dependencies":{"js-yaml":"^3.14.1"}}"#,
+    )
+    .expect("write legacy pkg");
+    std::fs::write(
+        root.join("packages/legacy/src/index.ts"),
+        r#"import yaml from "js-yaml";
+
+export function parseLegacy(input: string): unknown {
+  return yaml.load(input);
+}
+"#,
+    )
+    .expect("write legacy index.ts");
+
+    let config = create_config_with_rules(root.to_path_buf(), |rules| {
+        super::common::enable_security_group(rules, "security-sinks");
+    });
+    let results = crate::run(&config).expect("analysis should succeed");
+    assert_eq!(
+        category_count(&results, "unsafe-deserialization"),
+        1,
+        "workspace declaring js-yaml ^3.14.1 under a v4 root must still fire: {:?}",
+        results.security_findings
+    );
+}
+
 // ── prototype-pollution (CWE-1321), ungated (broad tier) ─────────────────────
 
 #[test]
@@ -1068,8 +1404,9 @@ fn issue_882_catalogue_sinks_fire() {
 
 /// A raw SQL method on a query-builder call chain (`db("t").whereRaw(x)`),
 /// on a call result (`getPrisma().$queryRawUnsafe(x)`) or on a `this` field
-/// (`this.prisma.$queryRawUnsafe(x)`) gives a candidate. A literal argument
-/// and a non-raw method on the same chain give none.
+/// (`this.prisma.$queryRawUnsafe(x)`) gives a candidate. A concatenated
+/// query on the same chain (`db("t").execute("select " + x)`) gives a
+/// candidate too. A literal argument and a method that is not a sink give none.
 #[test]
 fn issue_4225_raw_sql_on_call_chain_receiver_fires() {
     const FILE: &str = "src/raw-sql-call-chain.ts";
@@ -1098,7 +1435,7 @@ fn issue_4225_raw_sql_on_call_chain_receiver_fires() {
             .count();
         assert_eq!(candidates, expected, "unexpected candidate count: {line}");
     }
-    assert_eq!(anchored_count(&results, FILE), 6);
+    assert_eq!(anchored_count(&results, FILE), 7);
 }
 
 #[test]
@@ -1401,7 +1738,7 @@ fn llm_call_injection_langchain_invoke_does_not_fire() {
 
 // ── catalogue gaps: callee variants of existing categories ───────────────────
 
-const CATALOGUE_GAP_SINKS: [(&str, &str, u32); 28] = [
+const CATALOGUE_GAP_SINKS: [(&str, &str, u32); 36] = [
     ("src/esm-default-exec.ts", "command-injection", 78),
     ("src/esm-namespace-exec.ts", "command-injection", 78),
     ("src/esm-default-vm.ts", "code-injection", 94),
@@ -1423,6 +1760,14 @@ const CATALOGUE_GAP_SINKS: [(&str, &str, u32); 28] = [
         732,
     ),
     ("src/exec-file.ts", "command-injection", 78),
+    ("src/spawn-request.ts", "command-injection", 78),
+    ("src/spawn-shell.ts", "command-injection", 78),
+    ("src/spawn-shell-duplicate.js", "command-injection", 78),
+    ("src/spawn-options-variable.ts", "command-injection", 78),
+    ("src/spawn-shell-args.ts", "command-injection", 78),
+    ("src/exec-file-shell-args.ts", "command-injection", 78),
+    ("src/exec-file-sync-shell-args.ts", "command-injection", 78),
+    ("src/spawn-shell-cmd-args.ts", "command-injection", 78),
     ("src/shelljs.ts", "command-injection", 78),
     ("src/ssti-handlebars.ts", "ssti", 1336),
     ("src/ssti-lodash.ts", "ssti", 1336),
@@ -1490,6 +1835,26 @@ fn catalogue_gap_lookalikes_do_not_fire() {
             "execFile of a computed binary without untrusted input is not a candidate",
         ),
         (
+            "src/spawn-tooling-bin.ts",
+            "spawn of a repository binary without a shell is not a candidate",
+        ),
+        (
+            "src/spawn-tooling-env.ts",
+            "spawnSync of a configured CLI path without a shell is not a candidate",
+        ),
+        (
+            "src/spawn-shell-false.ts",
+            "spawn with shell: false of a computed binary is not a candidate",
+        ),
+        (
+            "src/spawn-args-no-shell.ts",
+            "an untrusted argument without a shell is not a candidate",
+        ),
+        (
+            "src/exec-file-shell-options-only.ts",
+            "an options object in the argument position does not reach the shell",
+        ),
+        (
             "src/exec-local-shadow.ts",
             "a parameter that hides the exec import is not a shell call",
         ),
@@ -1504,4 +1869,43 @@ fn catalogue_gap_lookalikes_do_not_fire() {
     ] {
         assert!(!anchored_on(&results, suffix), "{suffix}: {reason}");
     }
+}
+
+#[test]
+fn open_redirect_same_origin_path_guard_does_not_fire() {
+    let results = analyze_with_security_sink("security-open-redirect");
+    assert!(
+        !anchored_on(&results, "src/same-origin-guard.ts"),
+        "a path that a same-origin guard checked must not be flagged"
+    );
+}
+
+#[test]
+fn open_redirect_origin_only_guard_still_fires() {
+    let results = analyze_with_security_sink("security-open-redirect");
+    assert_candidate(
+        &results,
+        "src/same-origin-guard-origin-only.ts",
+        "open-redirect",
+        601,
+    );
+}
+
+// ── secret-pii-log: identifier and metadata logs (issues #5400, #6310) ──────────────────────
+
+#[test]
+fn secret_pii_log_skips_identifier_only_values() {
+    let results = analyze_with_security_sink("security-secret-pii-log-identifiers-5400");
+    let mut lines: Vec<u32> = results
+        .security_findings
+        .iter()
+        .filter(|finding| finding.category.as_deref() == Some("secret-pii-log"))
+        .map(|finding| finding.line)
+        .collect();
+    lines.sort_unstable();
+    assert_eq!(
+        lines,
+        vec![66, 70, 74, 78, 83, 88, 92, 96, 100, 129, 134, 138, 142],
+        "only the logs of a non-identifier field or of the whole input fire"
+    );
 }

@@ -5,9 +5,10 @@ paths:
 
 # Core constraints
 
-- Read `crates/core/AGENTS.md`, `docs/development/repo-map.md`, and the
-  relevant implementation reference.
-- Keep detection conservative and deterministic.
-- Keep project discovery and analysis free of user-project code execution.
+- Follow `crates/core/AGENTS.md`. Search `docs/development/repo-map.md` and
+  the matching reference under `docs/reference/` for the section that you
+  change.
+- Keep project discovery and analysis in `fallow-core` free of user-project
+  code execution. Opt-in code config evaluation runs in `fallow-code-mode` via
+  `fallow-engine`, never inside `fallow-core`.
 - Preserve workspace, suppression, baseline, cache, and output parity.
-- Add focused fixtures and real-project evidence for behavior changes.

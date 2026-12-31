@@ -4,8 +4,9 @@ mod architecture;
 mod audit;
 #[cfg(test)]
 mod base_root_fixture;
+mod call_counts;
+mod call_telemetry;
 mod cancellation;
-mod check_changed;
 mod check_runtime_coverage;
 mod cloud_reads;
 mod cloud_runtime_context;
@@ -13,43 +14,47 @@ mod code_mode;
 #[cfg(test)]
 mod coverage_fixture;
 mod decision_surface;
-mod dupes;
+mod duplication;
+mod embedded;
 mod explain;
 mod fallback_policy;
+mod feedback;
 mod fix;
+mod fix_confirm;
 mod flags;
-mod gate_verdicts;
+
 mod guard;
 mod health;
 mod impact;
 mod inspect_target;
 mod list_boundaries;
 mod mutation;
-mod project_info;
-mod recommend;
+mod narrow;
 #[cfg(test)]
-mod route_parity;
+mod param_mapping_tests;
+mod project_info;
+mod query;
+mod run_inputs;
 mod rust;
 mod security;
 mod semantic;
+#[cfg(test)]
+mod shared_settings;
 mod similar_code;
 mod suppressions;
+mod telemetry_consent;
 mod trace;
 
-pub use analyze::{build_analyze_args, run_analyze};
-pub use architecture::{build_architecture_args, run_architecture};
-pub use audit::{build_audit_args, run_audit};
+pub use analyze::{analyze_runs_type_aware, run_analyze};
+pub use architecture::run_architecture;
+pub use audit::run_audit;
+pub use audit::run_brief;
+pub use call_telemetry::track_call;
+pub use cancellation::ANALYSIS_CONCURRENCY;
 pub use cancellation::request_cancellation;
+pub use cancellation::with_call_concurrency;
 pub use cancellation::with_request_cancellation;
-pub use check_changed::{build_check_changed_args, run_check_changed};
-#[cfg(test)]
-pub use check_runtime_coverage::build_get_token_blast_radius_args;
-pub use check_runtime_coverage::{
-    build_check_runtime_coverage_args, build_get_blast_radius_args,
-    build_get_cleanup_candidates_args, build_get_hot_paths_args, build_get_importance_args,
-    run_check_runtime_coverage, run_get_blast_radius, run_get_cleanup_candidates,
-    run_get_hot_paths, run_get_importance, run_get_token_blast_radius,
-};
+pub use check_runtime_coverage::run_check_runtime_coverage;
 #[cfg(test)]
 pub use cloud_reads::{
     build_get_cloud_deployment_changes_args, build_get_cloud_review_packet_args,
@@ -60,46 +65,53 @@ pub use cloud_runtime_context::build_get_cloud_runtime_context_args;
 pub use cloud_runtime_context::run_get_cloud_runtime_context;
 #[cfg(test)]
 pub use code_mode::code_mode_subprocess_aliases;
+#[cfg(test)]
 pub use code_mode::execute_code_mode;
-pub use decision_surface::run_decision_surface;
-pub use dupes::{build_find_dupes_args, run_find_dupes};
-pub use explain::{build_explain_args, run_explain};
-#[cfg(test)]
-pub use fix::{build_fix_apply_args, build_fix_preview_args};
-pub use fix::{run_fix_apply, run_fix_preview};
-pub use flags::{build_feature_flags_args, run_feature_flags};
-#[cfg(test)]
-pub use guard::build_guard_args;
-pub use guard::run_guard;
-pub use health::{build_health_args, run_health};
-#[cfg(test)]
-pub use impact::build_impact_all_args;
-pub use impact::{
-    build_impact_args, build_impact_closure_args, run_impact, run_impact_all, run_impact_closure,
+pub use code_mode::run_combined_tool;
+pub use code_mode::{
+    CODE_MODE_WORKER_FLAG, CodeModeRun, CodeModeWorker, run_code_mode_isolated_limited,
+    run_code_mode_worker,
 };
+pub use decision_surface::run_decision_surface;
+pub use duplication::run_find_duplication;
+pub use explain::run_explain;
+pub use fallback_policy::{bundled_provider_invocation, run_bundled_provider};
+pub use feedback::{
+    FeedbackConfirmContext, PendingFeedbackConfirmations, run_submit_feedback_confirmed,
+};
+#[cfg(test)]
+pub use fix::run_fix_apply;
+
+pub use fix::{run_fix_apply_confirmed, run_fix_preview};
+#[cfg(test)]
+pub use fix_confirm::CONFIRM_INPUT_KEY;
+pub use fix_confirm::CONFIRM_TIMEOUT;
+pub use fix_confirm::confirm_route;
+pub use flags::run_feature_flags;
+pub use guard::run_guard;
+pub use health::run_health;
+pub use impact::run_impact_closure;
 pub use inspect_target::inspect_target;
-pub use list_boundaries::{build_list_boundaries_args, run_list_boundaries};
+pub use list_boundaries::run_list_boundaries;
 pub use mutation::{run_mutation_inspect, run_mutation_plan, run_mutation_tasks};
-pub use project_info::{build_project_info_args, run_project_info};
-pub use recommend::run_recommend;
+pub use project_info::run_project_info;
+pub use query::run_graph_query;
+#[cfg(all(test, unix))]
+pub use rust::contract as cargo_contract;
 pub use rust::{
-    analyze_call, architecture_call, dupes_call, health_call, mutation_inspect_call,
+    analyze_call, architecture_call, duplication_call, health_call, mutation_inspect_call,
     mutation_plan_call, resolve_cargo_fallow, run_rust_call, rust_manifest, unsupported_tool_body,
     with_mixed_root_warning,
 };
-pub use security::{build_security_candidates_args, run_security_candidates};
+pub use security::run_security_candidates;
 pub use semantic::{run_symbol_impact, run_symbol_trace};
-#[cfg(test)]
-pub use similar_code::{
-    build_find_similar_code_args, build_inspect_similar_code_args, parse_candidate_snapshot,
-};
 pub use similar_code::{run_find_similar_code, run_inspect_similar_code};
-#[cfg(test)]
-pub use suppressions::build_list_suppressions_args;
 pub use suppressions::run_list_suppressions;
+#[cfg(feature = "testing")]
+pub use telemetry_consent::install_test_idle_timing as install_test_telemetry_consent_idle_timing;
+pub use telemetry_consent::offer_after_call as offer_telemetry_consent;
 pub use trace::{
-    build_trace_clone_args, build_trace_dependency_args, build_trace_export_args,
-    build_trace_file_args, run_trace_clone_tool, run_trace_dependency_tool, run_trace_error_tool,
+    run_trace_chain_tool, run_trace_clone_tool, run_trace_dependency_tool, run_trace_error_tool,
     run_trace_export_tool, run_trace_file_tool, run_trace_import_path_tool,
 };
 
@@ -107,19 +119,30 @@ use std::io;
 use std::process::{ExitStatus, Stdio};
 use std::time::Duration;
 
-pub use fallow_types::issue_meta::MCP_ISSUE_TYPE_FLAGS as ISSUE_TYPE_FLAGS;
 use rmcp::ErrorData as McpError;
 use rmcp::model::{CallToolResult, ContentBlock};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
 
 use fallow_process::{
-    ProcessTree, cleanup_tokio_child, configure_tokio_command, spawn_tokio_retrying_busy_executable,
+    ChildCleanup, ProcessTree, cleanup_tokio_child, configure_tokio_command,
+    spawn_tokio_retrying_busy_executable,
 };
 
 /// Default subprocess timeout in seconds.
 const DEFAULT_TIMEOUT_SECS: u64 = 120;
-const DEFAULT_MAX_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
+/// Default response cap of one tool call. It is the default result cap of
+/// Code Mode too, so both surfaces refuse at the same size. The cap does not
+/// make a response fit a context window: 1,000,000 bytes of JSON is more than
+/// 200,000 tokens. A host applies its own limit below the cap, and saves or
+/// cuts a large result. Over the cap, the caller gets a valid refusal that
+/// names the parameters that narrow the call.
+const DEFAULT_MAX_OUTPUT_BYTES: usize = 1_000_000;
+/// The highest server cap that [`MAX_OUTPUT_BYTES_ENV`] can set. The server
+/// keeps the retained bytes in memory, so the cap also bounds memory.
+const MAX_OUTPUT_BYTES_CEILING: usize = 16 * 1024 * 1024;
+/// Environment variable that sets the server cap for every tool call.
+const MAX_OUTPUT_BYTES_ENV: &str = "FALLOW_MCP_MAX_OUTPUT_BYTES";
 const PIPE_READ_CHUNK_BYTES: usize = 8 * 1024;
 
 /// Push a `--flag VALUE` pair onto `args` only when `value` is `Some(s)` and
@@ -129,35 +152,6 @@ fn push_str_flag(args: &mut Vec<String>, flag: &str, value: Option<&str>) {
         && !s.is_empty()
     {
         args.extend([flag.to_string(), s.to_string()]);
-    }
-}
-
-fn push_type_aware(
-    args: &mut Vec<String>,
-    enabled: Option<bool>,
-    projects: Option<&[String]>,
-    require: Option<crate::params::TypeAwareRequireParam>,
-) {
-    let requested = enabled == Some(true)
-        || projects.is_some_and(|items| !items.is_empty())
-        || require.is_some();
-    if requested {
-        args.push("--type-aware".to_string());
-    } else if enabled == Some(false) {
-        // `false` keeps the run syntactic also when the config turns
-        // type-aware analysis on, as on the typed route.
-        args.push("--no-type-aware".to_string());
-    }
-    if let Some(projects) = projects {
-        for project in projects.iter().filter(|project| !project.is_empty()) {
-            args.extend(["--type-aware-project".to_string(), project.clone()]);
-        }
-    }
-    if let Some(require) = require {
-        args.extend([
-            "--type-aware-require".to_string(),
-            require.as_cli().to_string(),
-        ]);
     }
 }
 
@@ -186,15 +180,9 @@ fn push_global(
     }
 }
 
-/// Push production mode and workspace scope flags.
-fn push_scope(args: &mut Vec<String>, production: Option<bool>, workspace: Option<&str>) {
-    push_production(args, production);
-    push_str_flag(args, "--workspace", workspace);
-}
-
 /// Push the production choice of a call. `false` is an explicit opt-out, as
 /// `production_override: Some(false)` is on the typed route, so it overrides
-/// a config that turns production mode on. `None` leaves it to the config.
+/// a config that turns production mode on. `None` leaves the environment and config in effect.
 fn push_production(args: &mut Vec<String>, production: Option<bool>) {
     match production {
         Some(true) => args.push("--production".to_string()),
@@ -203,47 +191,32 @@ fn push_production(args: &mut Vec<String>, production: Option<bool>) {
     }
 }
 
-/// Push baseline comparison flags.
-fn push_baseline(args: &mut Vec<String>, baseline: Option<&str>, save_baseline: Option<&str>) {
-    push_str_flag(args, "--baseline", baseline);
-    push_str_flag(args, "--save-baseline", save_baseline);
-}
-
-/// Push regression comparison flags.
-fn push_regression(
-    args: &mut Vec<String>,
-    fail: Option<bool>,
-    tolerance: Option<&str>,
-    baseline: Option<&str>,
-    save: Option<&str>,
-) {
-    if fail == Some(true) {
-        args.push("--fail-on-regression".to_string());
-    }
-    push_str_flag(args, "--tolerance", tolerance);
-    push_str_flag(args, "--regression-baseline", baseline);
-    push_str_flag(args, "--save-regression-baseline", save);
-}
-
-/// Valid detection modes for the `find_dupes` tool.
-pub const VALID_DUPES_MODES: &[&str] = &["strict", "mild", "weak", "semantic"];
+/// Detection modes for `analyze` with `kind = duplication`.
+pub const VALID_DUPLICATION_MODES: &[&str] = &["exact", "structural", "loose"];
 
 /// Map the `mode` parameter to a duplication mode. An absent or empty value
 /// keeps the configured default.
 fn duplication_mode_from_param(
     mode: Option<&str>,
-) -> Result<Option<fallow_api::DuplicationMode>, String> {
-    use fallow_api::DuplicationMode;
+) -> Result<Option<fallow_config::DetectionMode>, String> {
+    use fallow_config::DetectionMode as DuplicationMode;
     match mode {
         None | Some("") => Ok(None),
-        Some("strict") => Ok(Some(DuplicationMode::Strict)),
-        Some("mild") => Ok(Some(DuplicationMode::Mild)),
-        Some("weak") => Ok(Some(DuplicationMode::Weak)),
-        Some("semantic") => Ok(Some(DuplicationMode::Semantic)),
-        Some(mode) => Err(validation_error_body(format!(
-            "Invalid mode '{mode}'. Valid values: {}",
-            VALID_DUPES_MODES.join(", ")
-        ))),
+        Some("exact") => Ok(Some(DuplicationMode::Exact)),
+        Some("structural") => Ok(Some(DuplicationMode::Structural)),
+        Some("loose") => Ok(Some(DuplicationMode::Loose)),
+        Some(mode) => {
+            if let Some(replacement) = fallow_config::removed_v3_mode_replacement(mode) {
+                Err(validation_error_body(format!(
+                    "mode '{mode}' was removed in v4. Use {replacement}."
+                )))
+            } else {
+                Err(validation_error_body(format!(
+                    "Invalid mode '{mode}'. Valid values: {}",
+                    VALID_DUPLICATION_MODES.join(", ")
+                )))
+            }
+        }
     }
 }
 
@@ -257,6 +230,46 @@ fn min_occurrences_from_param(value: Option<u32>) -> Result<Option<usize>, Strin
     }
 }
 
+fn min_tokens_from_param(value: Option<u32>) -> Result<Option<usize>, String> {
+    let value = value.map(|value| value as usize);
+    if let Some(tokens) = value {
+        fallow_config::validate_min_tokens(tokens)
+            .map_err(|reason| validation_error_body(format!("min_tokens {reason}")))?;
+    }
+    Ok(value)
+}
+
+fn duplication_threshold_from_param(value: Option<f64>) -> Result<Option<f64>, String> {
+    fallow_engine::programmatic::validate_duplication_threshold(value)
+        .map_err(|err| validation_error_body(err.message))
+}
+
+fn test_duplication_profile_from_param(
+    value: Option<&str>,
+) -> Result<Option<fallow_config::TestDuplicationProfile>, String> {
+    api_runtime::non_empty_string(value)
+        .map(|raw| {
+            raw.parse::<fallow_config::TestDuplicationProfile>()
+                .map_err(validation_error_body)
+        })
+        .transpose()
+}
+
+fn max_crap_from_param(value: Option<f64>) -> Result<Option<f64>, String> {
+    value
+        .map(fallow_engine::resolved_run::validate_max_crap)
+        .transpose()
+        .map_err(|reason| validation_error_body(format!("Invalid max_crap: {reason}")))
+}
+
+fn since_from_param(value: Option<&str>) -> Result<Option<String>, String> {
+    let value = api_runtime::non_empty_string(value);
+    if let Some(since) = &value {
+        fallow_engine::churn::parse_since(since).map_err(validation_error_body)?;
+    }
+    Ok(value)
+}
+
 /// Reject an empty or whitespace-only required string. The error is the plain
 /// message; the caller picks the response body.
 fn require_non_empty(field: &str, value: &str) -> Result<(), String> {
@@ -265,12 +278,6 @@ fn require_non_empty(field: &str, value: &str) -> Result<(), String> {
     }
     Ok(())
 }
-
-/// Valid gate values for the `audit` tool.
-pub const VALID_AUDIT_GATES: &[&str] = &["new-only", "all"];
-
-/// Valid `worsened` values for the `audit` tool.
-pub const VALID_AUDIT_WORSENED: &[&str] = &["warn", "error", "off"];
 
 /// Build a structured validation error body matching the shape `run_tool` emits
 /// for CLI-level errors.
@@ -309,10 +316,33 @@ fn timeout_duration_from(value: Option<&str>, default_secs: u64) -> Duration {
 }
 
 /// Read the subprocess timeout from `FALLOW_TIMEOUT_SECS` or use the supplied
-/// tool-specific default.
+/// tool-specific default. A call that runs as an MCP task has
+/// [`crate::tasks::TASK_DEFAULT_TIMEOUT_SECS`] as its default, the same
+/// deadline that sets the `ttlMs` of the task.
 fn timeout_duration_with_default(default_secs: u64) -> Duration {
     let configured = std::env::var("FALLOW_TIMEOUT_SECS").ok();
-    timeout_duration_from(configured.as_deref(), default_secs)
+    let in_task = crate::tasks::current_task().is_some();
+    timeout_duration_from(
+        configured.as_deref(),
+        call_default_secs(default_secs, in_task),
+    )
+}
+
+const fn call_default_secs(default_secs: u64, in_task: bool) -> u64 {
+    if in_task {
+        crate::tasks::TASK_DEFAULT_TIMEOUT_SECS
+    } else {
+        default_secs
+    }
+}
+
+/// The deadline of a tool call that runs as an MCP task.
+pub fn task_timeout() -> Duration {
+    let configured = std::env::var("FALLOW_TIMEOUT_SECS").ok();
+    timeout_duration_from(
+        configured.as_deref(),
+        crate::tasks::TASK_DEFAULT_TIMEOUT_SECS,
+    )
 }
 
 fn timeout_duration() -> Duration {
@@ -324,6 +354,7 @@ fn timeout_duration() -> Duration {
 /// specific tool, instead of looking like any other `cli_json` run. The CLI
 /// only reads these when telemetry is enabled; they carry no paths or
 /// identifiers, and the tool name is allowlist-validated CLI-side.
+#[cfg(test)]
 pub async fn run_tool(
     binary: &str,
     tool: &'static str,
@@ -332,15 +363,36 @@ pub async fn run_tool(
     run_tool_with_limit(binary, tool, args, None).await
 }
 
-/// Resolve one call's response cap. A request may only lower the default:
-/// the 16 MiB ceiling is what keeps a runaway subprocess from filling the
-/// caller's context, so it is a bound, not a suggestion.
-fn output_limit(requested: Option<usize>) -> usize {
-    requested
+/// Parse the server cap from the value of [`MAX_OUTPUT_BYTES_ENV`]. A value
+/// that is not a positive integer gives the default. A value over the ceiling
+/// gives the ceiling.
+fn server_output_limit_from(value: Option<&str>) -> usize {
+    value
+        .and_then(|value| value.trim().parse::<usize>().ok())
         .filter(|bytes| *bytes > 0)
         .map_or(DEFAULT_MAX_OUTPUT_BYTES, |bytes| {
-            bytes.min(DEFAULT_MAX_OUTPUT_BYTES)
+            bytes.min(MAX_OUTPUT_BYTES_CEILING)
         })
+}
+
+/// The server cap for every tool call: [`MAX_OUTPUT_BYTES_ENV`] or the
+/// default.
+fn server_output_limit() -> usize {
+    let configured = std::env::var(MAX_OUTPUT_BYTES_ENV).ok();
+    server_output_limit_from(configured.as_deref())
+}
+
+/// Resolve one call's response cap. A request may only lower the server cap.
+/// The server cap keeps a large response out of the caller's context, so it
+/// is a bound, not a suggestion.
+fn output_limit_within(requested: Option<usize>, server_limit: usize) -> usize {
+    requested
+        .filter(|bytes| *bytes > 0)
+        .map_or(server_limit, |bytes| bytes.min(server_limit))
+}
+
+fn output_limit(requested: Option<usize>) -> usize {
+    output_limit_within(requested, server_output_limit())
 }
 
 /// Execute one named MCP tool with a caller-supplied response cap.
@@ -350,10 +402,22 @@ pub async fn run_tool_with_limit(
     args: &[String],
     max_output_bytes: Option<usize>,
 ) -> Result<CallToolResult, McpError> {
-    spawn_fallow(
-        binary,
-        args,
-        None,
+    #[cfg(test)]
+    if !matches!(
+        args.first().map(String::as_str),
+        Some("feedback" | "coverage")
+    ) {
+        return run_tool_with_timeout(binary, tool, args, timeout_duration(), max_output_bytes)
+            .await;
+    }
+    let command = match fallback_policy::prepare(binary, args).await {
+        Ok(command) => command,
+        Err(error) => return Ok(CallToolResult::error(vec![ContentBlock::text(error)])),
+    };
+    run_child(
+        command,
+        false,
+        ChildOutputMode::Standard,
         timeout_duration(),
         output_limit(max_output_bytes),
         tool,
@@ -362,6 +426,7 @@ pub async fn run_tool_with_limit(
 }
 
 /// Execute one named MCP tool with a tool-specific bounded timeout.
+#[cfg(test)]
 pub async fn run_tool_with_timeout(
     binary: &str,
     tool: &'static str,
@@ -369,10 +434,12 @@ pub async fn run_tool_with_timeout(
     timeout: Duration,
     max_output_bytes: Option<usize>,
 ) -> Result<CallToolResult, McpError> {
-    spawn_fallow(
-        binary,
-        args,
-        None,
+    let mut command = Command::new(binary);
+    command.args(args);
+    run_child(
+        command,
+        type_aware_complete_required(args),
+        ChildOutputMode::Standard,
         timeout,
         output_limit(max_output_bytes),
         tool,
@@ -380,51 +447,84 @@ pub async fn run_tool_with_timeout(
     .await
 }
 
-/// Execute one named MCP tool with bounded stdin and a tool-specific timeout.
-pub async fn run_tool_with_stdin_timeout(
-    binary: &str,
-    tool: &'static str,
-    args: &[String],
-    stdin: Vec<u8>,
-    timeout: Duration,
-    max_output_bytes: Option<usize>,
-) -> Result<CallToolResult, McpError> {
-    spawn_fallow(
-        binary,
-        args,
-        Some(stdin),
-        timeout,
-        output_limit(max_output_bytes),
-        tool,
-    )
-    .await
+/// How [`run_child`] validates completed subprocess stdout.
+#[derive(Clone, Copy)]
+enum ChildOutputMode {
+    /// Standard extension output (JSON report, raw JSON packet, or plain text).
+    Standard,
+    /// `cargo-fallow` output: exit 0 and exit 1 must carry a valid Cargo JSON report object.
+    CargoJsonReport,
 }
 
-async fn spawn_fallow(
-    binary: &str,
-    args: &[String],
-    stdin_input: Option<Vec<u8>>,
+/// Presentation options belong to one request, including concurrent Code Mode calls.
+#[derive(Clone, Copy)]
+pub struct Presentation {
+    report_only: bool,
+    summary: bool,
+}
+
+impl Presentation {
+    pub(crate) fn from_args(args: &crate::routes::Arguments) -> Self {
+        Self {
+            report_only: args.get("report_only").is_some_and(|value| value == true),
+            summary: args.get("summary").is_some_and(|value| value == true),
+        }
+    }
+
+    fn apply(self, value: &mut serde_json::Value) {
+        if self.report_only {
+            apply_report_only(value);
+        }
+        if self.summary {
+            fallow_output::wire::retain_summary(value);
+        }
+    }
+}
+
+tokio::task_local! {pub(crate) static PRESENTATION: Presentation;}
+
+/// The process flag is global. Apply the request flag only to its own report.
+fn apply_report_only(value: &mut serde_json::Value) {
+    if let Some(gates) = value
+        .get_mut("gate_outcomes")
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        for gate in gates.values_mut() {
+            if gate.get("enforced").is_some() {
+                gate["enforced"] = false.into();
+            }
+        }
+        if matches!(value["exit_code"].as_u64(), Some(1 | 8)) {
+            value["exit_code"] = 0.into();
+        }
+    }
+}
+
+async fn run_child(
+    mut command: Command,
+    type_aware_complete_required: bool,
+    output_mode: ChildOutputMode,
     timeout: Duration,
     max_output_bytes: usize,
     tool: &'static str,
 ) -> Result<CallToolResult, McpError> {
-    let type_aware_complete_required = type_aware_complete_required(args);
-    let mut command = Command::new(binary);
+    let (tool, operation) = call_telemetry::ROUTE
+        .try_with(|route| *route)
+        .unwrap_or((tool, ""));
+    let path = command
+        .as_std()
+        .get_program()
+        .to_string_lossy()
+        .into_owned();
+    let binary = path.as_str();
     command
-        .args(args)
-        .stdin(if stdin_input.is_some() {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        })
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    // Re-tag the spawned CLI's telemetry event as the MCP surface + tool.
-    // The CLI inherits this process's env, so the existing telemetry path
-    // emits a single, correctly-attributed event (no second emit here).
     command
         .env("FALLOW_INTEGRATION_SURFACE", "mcp")
-        .env("FALLOW_MCP_TOOL", tool);
+        .env("FALLOW_MCP_TOOL", tool)
+        .env("FALLOW_MCP_OPERATION", operation);
     configure_tokio_command(&mut command);
 
     let mut child = spawn_tokio_retrying_busy_executable(&mut command)
@@ -457,38 +557,22 @@ async fn spawn_fallow(
             &cleanup.errors,
         ));
     };
-    let stdin_task = if let Some(input) = stdin_input {
-        let Some(mut stdin) = child.stdin.take() else {
-            let cleanup = cleanup_tokio_child(Some(&process_tree), &mut child).await;
-            return Err(subprocess_error_with_cleanup(
-                binary,
-                io::Error::other("stdin pipe unavailable"),
-                &cleanup.errors,
-            ));
-        };
-        Some(tokio::spawn(async move {
-            stdin.write_all(&input).await?;
-            stdin.shutdown().await
-        }))
-    } else {
-        None
-    };
     let stdout_task = tokio::spawn(drain_pipe(stdout, max_output_bytes));
     let stderr_task = tokio::spawn(drain_pipe(stderr, max_output_bytes));
     let process = RunningFallowProcess {
         child,
-        process_tree,
-        stdin_task,
+        process_tree: OwnedProcessTree::new(process_tree),
         stdout_task,
         stderr_task,
         exit_one_is_error: type_aware_complete_required,
+        output_mode,
     };
     let stop = ProcessStop {
         deadline: tokio::time::Instant::now() + timeout,
         timeout,
         request: cancellation::request_cancellation(),
     };
-    complete_fallow_process(binary, process, &stop, max_output_bytes).await
+    complete_fallow_process(binary, process, &stop, max_output_bytes, tool).await
 }
 
 /// The two ends of a subprocess call: its response deadline and the
@@ -528,13 +612,45 @@ impl ProcessStop {
     }
 }
 
+/// The process tree of a running call. It ends the tree when the call
+/// future is dropped before its cleanup ran. The server drops the future of
+/// each call that still runs when the client disconnects, or when a task
+/// outlives its time to live. The child runs in its own process group, so
+/// without this guard the CLI keeps running after the server is gone.
+struct OwnedProcessTree {
+    tree: ProcessTree,
+    armed: bool,
+}
+
+impl OwnedProcessTree {
+    const fn new(tree: ProcessTree) -> Self {
+        Self { tree, armed: true }
+    }
+
+    /// End and reap the child. After the reap, a kill of the process group
+    /// could reach a group that reused the id, so the drop no longer kills.
+    async fn cleanup(&mut self, child: &mut tokio::process::Child) -> ChildCleanup {
+        let cleanup = cleanup_tokio_child(Some(&self.tree), child).await;
+        self.armed = false;
+        cleanup
+    }
+}
+
+impl Drop for OwnedProcessTree {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = self.tree.terminate();
+        }
+    }
+}
+
 struct RunningFallowProcess {
     child: tokio::process::Child,
-    process_tree: ProcessTree,
-    stdin_task: Option<tokio::task::JoinHandle<io::Result<()>>>,
+    process_tree: OwnedProcessTree,
     stdout_task: tokio::task::JoinHandle<io::Result<CapturedPipe>>,
     stderr_task: tokio::task::JoinHandle<io::Result<CapturedPipe>>,
     exit_one_is_error: bool,
+    output_mode: ChildOutputMode,
 }
 
 async fn complete_fallow_process(
@@ -542,25 +658,26 @@ async fn complete_fallow_process(
     process: RunningFallowProcess,
     stop: &ProcessStop,
     max_output_bytes: usize,
+    tool: &str,
 ) -> Result<CallToolResult, McpError> {
     let RunningFallowProcess {
         mut child,
-        process_tree,
-        mut stdin_task,
+        mut process_tree,
         mut stdout_task,
         mut stderr_task,
         exit_one_is_error,
+        output_mode,
     } = process;
 
     #[cfg(unix)]
     let (status, cleanup_errors) = match stop
-        .wait(process_tree.wait_for_exit_without_reaping())
+        .wait(process_tree.tree.wait_for_exit_without_reaping())
         .await
     {
         Waited::Done(Ok(())) => {
-            let cleanup = cleanup_tokio_child(Some(&process_tree), &mut child).await;
+            let cleanup = process_tree.cleanup(&mut child).await;
             let Some(status) = cleanup.status else {
-                abort_process_tasks(stdin_task.as_ref(), &stdout_task, &stderr_task);
+                abort_process_tasks(&stdout_task, &stderr_task);
                 return Err(subprocess_error_with_cleanup(
                     binary,
                     io::Error::other("completed subprocess status unavailable"),
@@ -570,8 +687,8 @@ async fn complete_fallow_process(
             (status, cleanup.errors)
         }
         Waited::Done(Err(error)) => {
-            let cleanup = cleanup_tokio_child(Some(&process_tree), &mut child).await;
-            abort_process_tasks(stdin_task.as_ref(), &stdout_task, &stderr_task);
+            let cleanup = process_tree.cleanup(&mut child).await;
+            abort_process_tasks(&stdout_task, &stderr_task);
             return Err(subprocess_error_with_cleanup(
                 binary,
                 error,
@@ -579,8 +696,8 @@ async fn complete_fallow_process(
             ));
         }
         stopped @ (Waited::TimedOut | Waited::Cancelled) => {
-            let cleanup = cleanup_tokio_child(Some(&process_tree), &mut child).await;
-            abort_process_tasks(stdin_task.as_ref(), &stdout_task, &stderr_task);
+            let cleanup = process_tree.cleanup(&mut child).await;
+            abort_process_tasks(&stdout_task, &stderr_task);
             return Ok(stop.stopped_result(matches!(stopped, Waited::Cancelled), &cleanup.errors));
         }
     };
@@ -588,12 +705,12 @@ async fn complete_fallow_process(
     #[cfg(not(unix))]
     let (status, cleanup_errors) = match stop.wait(child.wait()).await {
         Waited::Done(Ok(status)) => {
-            let cleanup = cleanup_tokio_child(Some(&process_tree), &mut child).await;
+            let cleanup = process_tree.cleanup(&mut child).await;
             (status, cleanup.errors)
         }
         Waited::Done(Err(error)) => {
-            let cleanup = cleanup_tokio_child(Some(&process_tree), &mut child).await;
-            abort_process_tasks(stdin_task.as_ref(), &stdout_task, &stderr_task);
+            let cleanup = process_tree.cleanup(&mut child).await;
+            abort_process_tasks(&stdout_task, &stderr_task);
             return Err(subprocess_error_with_cleanup(
                 binary,
                 error,
@@ -601,16 +718,13 @@ async fn complete_fallow_process(
             ));
         }
         stopped @ (Waited::TimedOut | Waited::Cancelled) => {
-            let cleanup = cleanup_tokio_child(Some(&process_tree), &mut child).await;
-            abort_process_tasks(stdin_task.as_ref(), &stdout_task, &stderr_task);
+            let cleanup = process_tree.cleanup(&mut child).await;
+            abort_process_tasks(&stdout_task, &stderr_task);
             return Ok(stop.stopped_result(matches!(stopped, Waited::Cancelled), &cleanup.errors));
         }
     };
 
     let drain_output = async {
-        if let Some(stdin_task) = stdin_task.as_mut() {
-            stdin_task.await.map_err(io::Error::other)??;
-        }
         let stdout = (&mut stdout_task).await.map_err(io::Error::other)??;
         let stderr = (&mut stderr_task).await.map_err(io::Error::other)??;
         Ok::<_, io::Error>((stdout, stderr))
@@ -618,7 +732,7 @@ async fn complete_fallow_process(
     let (stdout, stderr) = match stop.wait(drain_output).await {
         Waited::Done(Ok(output)) => output,
         Waited::Done(Err(error)) => {
-            abort_process_tasks(stdin_task.as_ref(), &stdout_task, &stderr_task);
+            abort_process_tasks(&stdout_task, &stderr_task);
             return Err(subprocess_error_with_cleanup(
                 binary,
                 error,
@@ -626,7 +740,7 @@ async fn complete_fallow_process(
             ));
         }
         stopped @ (Waited::TimedOut | Waited::Cancelled) => {
-            abort_process_tasks(stdin_task.as_ref(), &stdout_task, &stderr_task);
+            abort_process_tasks(&stdout_task, &stderr_task);
             return Ok(stop.stopped_result(matches!(stopped, Waited::Cancelled), &cleanup_errors));
         }
     };
@@ -634,15 +748,17 @@ async fn complete_fallow_process(
         return Ok(cleanup_failure_result(&cleanup_errors));
     }
 
-    let output = CapturedOutput {
-        status,
-        stdout,
-        stderr,
-    };
     Ok(captured_output_result(
-        &output,
+        binary,
+        &CapturedOutput {
+            status,
+            stdout,
+            stderr,
+        },
         max_output_bytes,
         exit_one_is_error,
+        output_mode,
+        tool,
     ))
 }
 
@@ -658,39 +774,81 @@ fn cleanup_failure_result(cleanup_errors: &[String]) -> CallToolResult {
     CallToolResult::error(vec![ContentBlock::text(error_json.to_string())])
 }
 
-/// Translate one completed CLI run into the tool result.
-///
-/// `stderr` stays dropped on the paths that have a JSON envelope, and that is
-/// deliberate: `--quiet` removes most of what the CLI would have printed
-/// there anyway, and everything a gate says on stderr is also in the envelope.
-/// What the envelope does not do on its own is tell an agent to look, so both
-/// envelope-carrying paths run through
-/// [`gate_verdicts::annotate_gate_verdicts`] first. The exit code keeps its
-/// existing meaning: exit 1 is still a success carrying findings, exit 2 and
-/// above are still errors.
+/// Check the version before the caller can use a report from another binary.
+fn check_protocol(binary: &str, stdout: &str) -> Result<(), String> {
+    use fallow_output::wire::REPORT_PROTOCOL_VERSION;
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(stdout) else {
+        return Ok(());
+    };
+    if value["protocol_version"] == REPORT_PROTOCOL_VERSION {
+        return Ok(());
+    }
+    // Cloud packets and feedback can contain raw JSON. Only Fallow reports
+    // carry the protocol header. Check any explicit version, even on raw data.
+    if value.get("protocol_version").is_none()
+        && ![
+            "kind",
+            "schema_version",
+            "fixes",
+            "findings",
+            "gate_outcomes",
+        ]
+        .iter()
+        .any(|field| value.get(*field).is_some())
+        && (value.get("exit_code").is_none() || value["error"] == true)
+    {
+        return Ok(());
+    }
+    let path = rust::locate(binary, fallow_process::HostPaths::from_env().search_path);
+    let binary = path
+        .as_deref()
+        .and_then(std::path::Path::to_str)
+        .unwrap_or(binary);
+    let actual = value
+        .get("protocol_version")
+        .map_or_else(|| "missing".into(), ToString::to_string);
+    Err(typed_validation_error_body(
+        format!(
+            "Binary '{binary}' returned protocol_version {actual}. Expected {REPORT_PROTOCOL_VERSION}."
+        ),
+        "FALLOW_MCP_PROTOCOL_MISMATCH",
+        "Install the extension for this version of Fallow.",
+        "protocol_version",
+    ))
+}
+
 fn captured_output_result(
+    binary: &str,
     output: &CapturedOutput,
     max_output_bytes: usize,
     exit_one_is_error: bool,
+    output_mode: ChildOutputMode,
+    tool: &str,
 ) -> CallToolResult {
     if output.stdout.exceeded || output.stderr.exceeded {
-        return output_limit_result(output, max_output_bytes);
+        return output_limit_result(output, max_output_bytes, tool);
     }
 
     let stdout = String::from_utf8_lossy(&output.stdout.bytes);
     let stderr = String::from_utf8_lossy(&output.stderr.bytes);
 
+    if let Err(error) = fallback_policy::check_version(binary, &stderr) {
+        return CallToolResult::error(vec![ContentBlock::text(error)]);
+    }
     let exit_code = if output.status.success() {
         0
     } else {
         output.status.code().unwrap_or(-1)
     };
-    gate_verdicts::annotate_gate_verdicts(cli_exit_result(
-        exit_code,
-        &stdout,
-        &stderr,
-        exit_one_is_error,
-    ))
+    if let Err(error) = check_protocol(binary, &stdout) {
+        return CallToolResult::error(vec![ContentBlock::text(error)]);
+    }
+    if matches!(output_mode, ChildOutputMode::CargoJsonReport)
+        && let Err(error) = rust::validate_cargo_stdout(binary, exit_code, &stdout, &stderr)
+    {
+        return CallToolResult::error(vec![ContentBlock::text(error)]);
+    }
+    cli_exit_result(exit_code, &stdout, &stderr, exit_one_is_error)
 }
 
 struct CapturedOutput {
@@ -737,13 +895,9 @@ async fn drain_pipe(
 }
 
 fn abort_process_tasks(
-    stdin_task: Option<&tokio::task::JoinHandle<io::Result<()>>>,
     stdout_task: &tokio::task::JoinHandle<io::Result<CapturedPipe>>,
     stderr_task: &tokio::task::JoinHandle<io::Result<CapturedPipe>>,
 ) {
-    if let Some(stdin_task) = stdin_task {
-        stdin_task.abort();
-    }
     stdout_task.abort();
     stderr_task.abort();
 }
@@ -751,9 +905,7 @@ fn abort_process_tasks(
 fn subprocess_error(binary: &str, error: impl std::fmt::Display) -> McpError {
     McpError::internal_error(
         format!(
-            "Failed to execute fallow binary '{binary}': {error}. \
-             Ensure fallow is installed and available in PATH, \
-             or set the FALLOW_BIN environment variable."
+            "Failed to execute extension '{binary}': {error}. Check the extension installation."
         ),
         None,
     )
@@ -773,6 +925,74 @@ fn subprocess_error_with_cleanup(
     )
 }
 
+/// Static documentation keys stripped from `_meta` on MCP responses.
+/// MCP callers read rule and field documentation through `explain` and
+/// `fallow://` resources instead of repeating it on every tool call.
+/// `feature_flags` is an optional documentation-only object (`FeatureFlagsMetaDetails`)
+/// whose `docs` key is required when the object is present, so it is omitted as a unit.
+const STATIC_MCP_META_KEYS: &[&str] = &[
+    "docs",
+    "field_definitions",
+    "metrics",
+    "rules",
+    "feature_flags",
+];
+
+/// Sub-report keys that can carry their own static documentation block inside
+/// a parent `_meta` object alongside runtime fields such as `type_aware`.
+const NESTED_MCP_META_SECTIONS: &[&str] = &[
+    "dead_code",
+    "duplication",
+    "health",
+    "architecture",
+    "security",
+];
+
+/// Strip static documentation keys from `_meta` objects on an MCP report while
+/// keeping runtime metadata such as `_meta.type_aware` and `_meta.telemetry`.
+///
+/// Walks the report root and nested sub-reports (for example `dead_code`,
+/// `duplication`, `health`, `architecture`, `security`, and `evidence.*.data`).
+/// Removes `_meta` when stripping leaves the object empty.
+pub fn strip_static_mcp_meta(value: &mut serde_json::Value) {
+    let Some(obj) = value.as_object_mut() else {
+        return;
+    };
+    if let Some(meta) = obj
+        .get_mut("_meta")
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        strip_static_meta_object(meta);
+        if meta.is_empty() {
+            obj.remove("_meta");
+        }
+    }
+    for (key, child) in obj.iter_mut() {
+        if key != "_meta" {
+            strip_static_mcp_meta(child);
+        }
+    }
+}
+
+fn strip_static_meta_object(meta: &mut serde_json::Map<String, serde_json::Value>) {
+    for key in STATIC_MCP_META_KEYS {
+        meta.remove(*key);
+    }
+    for section in NESTED_MCP_META_SECTIONS {
+        if let Some(nested) = meta
+            .get_mut(*section)
+            .and_then(serde_json::Value::as_object_mut)
+        {
+            for key in STATIC_MCP_META_KEYS {
+                nested.remove(*key);
+            }
+            if nested.is_empty() {
+                meta.remove(*section);
+            }
+        }
+    }
+}
+
 /// Translate one CLI exit into the MCP result envelope through [`cli_exit_body`].
 fn cli_exit_result(
     exit_code: i32,
@@ -781,7 +1001,21 @@ fn cli_exit_result(
     type_aware_complete_required: bool,
 ) -> CallToolResult {
     match cli_exit_body(exit_code, stdout, stderr, type_aware_complete_required) {
-        Ok(text) => CallToolResult::success(vec![ContentBlock::text(text)]),
+        Ok(text) => {
+            if let Ok(mut value) = serde_json::from_str::<serde_json::Value>(&text) {
+                if value.is_object() {
+                    strip_static_mcp_meta(&mut value);
+                    let mut result =
+                        CallToolResult::success(vec![ContentBlock::text(value.to_string())]);
+                    result.structured_content = Some(value);
+                    return result;
+                }
+                let mut result = CallToolResult::success(vec![ContentBlock::text(text)]);
+                result.structured_content = Some(value);
+                return result;
+            }
+            CallToolResult::success(vec![ContentBlock::text(text)])
+        }
         Err(text) => CallToolResult::error(vec![ContentBlock::text(text)]),
     }
 }
@@ -1023,7 +1257,11 @@ const OUTPUT_PREVIEW_BYTES: usize = 256;
 /// result-refusal field names so an agent parses one shape on both surfaces.
 /// Code Mode refuses the same class of response with `isError: true` too, so
 /// the two surfaces now answer that question the same way.
-fn output_limit_result(output: &CapturedOutput, max_output_bytes: usize) -> CallToolResult {
+fn output_limit_result(
+    output: &CapturedOutput,
+    max_output_bytes: usize,
+    tool: &str,
+) -> CallToolResult {
     let (stream, pipe) = if output.stdout.exceeded {
         ("stdout", &output.stdout)
     } else {
@@ -1031,6 +1269,7 @@ fn output_limit_result(output: &CapturedOutput, max_output_bytes: usize) -> Call
     };
     over_limit_result(
         &OverLimit {
+            tool,
             stream,
             context: "subprocess",
             captured: &String::from_utf8_lossy(&pipe.bytes),
@@ -1042,6 +1281,8 @@ fn output_limit_result(output: &CapturedOutput, max_output_bytes: usize) -> Call
 
 /// One response that went over the output cap.
 struct OverLimit<'a> {
+    /// The MCP tool that the caller called.
+    tool: &'a str,
     /// What produced the bytes: `stdout` or `stderr` of the CLI, or `result`
     /// for a typed-route envelope.
     stream: &'a str,
@@ -1053,33 +1294,75 @@ struct OverLimit<'a> {
     total: usize,
 }
 
-/// The recovery hint for an over-limit refusal. Only the CLI route takes
-/// `max_output_bytes`, so the typed-route hint does not name that parameter.
-fn over_limit_help(context: &str) -> &'static str {
-    if context == "subprocess" {
-        "Narrow the requested analysis (filters, a workspace scope, a smaller issue-type set). \
-         max_output_bytes only LOWERS the 16 MiB default, so raising it for this call cannot help."
+fn tool_accepts_max_output_bytes(public_tool: &str, kind: &str) -> bool {
+    (public_tool, kind) == ("trace", "symbol-chain")
+        || matches!(
+            public_tool,
+            "inspect"
+                | "security"
+                | "similar_code"
+                | "fix_preview"
+                | "fix_apply"
+                | "guard"
+                | "coverage"
+                | "project"
+                | "code_execute"
+        )
+}
+
+/// The recovery hint for an over-limit refusal on either the CLI route or the
+/// typed route.
+fn over_limit_help(
+    context: &str,
+    public_tool: &str,
+    kind: &str,
+    max_output_bytes: usize,
+    has_narrow: bool,
+) -> String {
+    let narrow = if has_narrow {
+        "Call again with the parameters in `narrow` to request less output."
     } else {
-        "Narrow the requested analysis (filters, a workspace scope, a smaller issue-type set). \
-         The typed route has a fixed 16 MiB cap and no max_output_bytes parameter."
-    }
+        "Narrow the requested analysis (filters, a workspace scope, a smaller rule set)."
+    };
+    let server_cap = server_output_limit();
+    let accepts_cap = context == "subprocess" || tool_accepts_max_output_bytes(public_tool, kind);
+    let cap = if !accepts_cap {
+        format!("{public_tool} does not accept max_output_bytes.")
+    } else if max_output_bytes < server_cap {
+        format!(
+            "max_output_bytes only LOWERS the server cap ({server_cap} bytes); \
+             omit it or pass up to {server_cap} bytes."
+        )
+    } else {
+        "max_output_bytes only LOWERS the server cap, so raising it for this call cannot help."
+            .to_string()
+    };
+    format!(
+        "{narrow} {cap} The server operator sets the server cap with {MAX_OUTPUT_BYTES_ENV} \
+         (default {DEFAULT_MAX_OUTPUT_BYTES} bytes, at most {MAX_OUTPUT_BYTES_CEILING} bytes)."
+    )
 }
 
 /// The over-limit refusal body, shared by the CLI route and the typed route
 /// so an agent parses one shape and one `code` on both.
 fn over_limit_result(over: &OverLimit<'_>, max_output_bytes: usize) -> CallToolResult {
     let OverLimit {
+        tool,
         stream,
         context,
         captured,
         total,
     } = *over;
+    let (public, kind) = call_telemetry::ROUTE
+        .try_with(|route| *route)
+        .unwrap_or((tool, ""));
+    let narrow = narrow::narrow_params(public, kind);
     let source = if context == "subprocess" {
         "fallow subprocess"
     } else {
         "fallow typed"
     };
-    let body = serde_json::json!({
+    let mut body = serde_json::json!({
         "error": true,
         "ok": false,
         "exit_code": 2,
@@ -1096,47 +1379,108 @@ fn over_limit_result(over: &OverLimit<'_>, max_output_bytes: usize) -> CallToolR
         "message": format!(
             "{source} {stream} produced {total} bytes, over the {max_output_bytes}-byte cap"
         ),
-        "help": over_limit_help(context),
+        "help": over_limit_help(context, public, kind, max_output_bytes, narrow.is_some()),
     });
+    if let (Some(params), Some(fields)) = (narrow, body.as_object_mut()) {
+        fields.insert("narrow".to_string(), serde_json::json!(params));
+    }
     CallToolResult::error(vec![ContentBlock::text(body.to_string())])
 }
 
-/// Execute one named MCP tool and make sure a successful JSON response has a
-/// top-level `warnings` array, for the runtime context tools.
-pub async fn run_tool_with_top_level_warnings(
-    binary: &str,
-    tool: &'static str,
-    args: &[String],
-    max_output_bytes: Option<usize>,
-) -> Result<CallToolResult, McpError> {
-    Ok(ensure_top_level_warnings(
-        run_tool_with_limit(binary, tool, args, max_output_bytes).await?,
-    ))
-}
+#[cfg(test)]
+pub use narrow::all_narrow_params;
 
-fn ensure_top_level_warnings(result: CallToolResult) -> CallToolResult {
-    if result.is_error == Some(true) {
-        return result;
+#[cfg(test)]
+mod output_limit_tests {
+    use super::*;
+
+    #[test]
+    fn server_cap_defaults_to_one_megabyte() {
+        assert_eq!(server_output_limit_from(None), 1_000_000);
     }
 
-    let Some(content) = result.content.first() else {
-        return result;
-    };
-    let ContentBlock::Text(text) = content else {
-        return result;
-    };
-    let Ok(mut value) = serde_json::from_str::<serde_json::Value>(&text.text) else {
-        return result;
-    };
-    let Some(map) = value.as_object_mut() else {
-        return result;
-    };
+    #[test]
+    fn server_cap_reads_a_positive_byte_count() {
+        assert_eq!(server_output_limit_from(Some("4000000")), 4_000_000);
+        assert_eq!(server_output_limit_from(Some(" 2048 ")), 2048);
+    }
 
-    map.entry("warnings".to_string())
-        .or_insert_with(|| serde_json::Value::Array(Vec::new()));
+    #[test]
+    fn server_cap_ignores_a_value_that_is_not_a_positive_byte_count() {
+        for value in ["", "0", "-1", "1MB", "x"] {
+            assert_eq!(
+                server_output_limit_from(Some(value)),
+                DEFAULT_MAX_OUTPUT_BYTES,
+                "{value:?}"
+            );
+        }
+    }
 
-    let text = serde_json::to_string(&value).unwrap_or_else(|_| text.text.clone());
-    CallToolResult::success(vec![ContentBlock::text(text)])
+    #[test]
+    fn server_cap_stays_at_or_below_the_ceiling() {
+        assert_eq!(
+            server_output_limit_from(Some("999999999999")),
+            16 * 1024 * 1024
+        );
+    }
+
+    #[test]
+    fn call_cap_only_lowers_the_server_cap() {
+        assert_eq!(output_limit_within(None, 4_000_000), 4_000_000);
+        assert_eq!(output_limit_within(Some(0), 4_000_000), 4_000_000);
+        assert_eq!(output_limit_within(Some(1024), 4_000_000), 1024);
+        assert_eq!(output_limit_within(Some(8_000_000), 4_000_000), 4_000_000);
+    }
+
+    #[tokio::test]
+    async fn combined_over_limit_suggests_only_valid_combined_narrow_params() {
+        let result = call_telemetry::ROUTE
+            .scope(("analyze", "combined"), async {
+                over_limit_result(
+                    &OverLimit {
+                        tool: "analyze",
+                        stream: "result",
+                        context: "typed",
+                        captured: "x",
+                        total: 2_000_000,
+                    },
+                    1024,
+                )
+            })
+            .await;
+        let body: serde_json::Value =
+            serde_json::from_str(&result.content[0].as_text().expect("text").text)
+                .expect("json body");
+        let narrow: Vec<&str> = body["narrow"]
+            .as_array()
+            .expect("narrow array")
+            .iter()
+            .map(|v| v.as_str().expect("param name"))
+            .collect();
+        assert!(narrow.contains(&"summary"), "{narrow:?}");
+        assert!(narrow.contains(&"only_analyses"), "{narrow:?}");
+        assert!(!narrow.contains(&"files"), "{narrow:?}");
+        assert!(!narrow.contains(&"top"), "{narrow:?}");
+
+        let group = crate::routes::group("analyze").expect("analyze group");
+        for param in narrow {
+            let mut args = serde_json::Map::new();
+            args.insert("kind".into(), serde_json::json!("combined"));
+            let sample = match param {
+                "summary" => serde_json::json!(true),
+                "only_analyses" => serde_json::json!(["dead-code"]),
+                "kind" => serde_json::json!("dead-code"),
+                "workspace" => serde_json::json!("web"),
+                "changed_since" => serde_json::json!("HEAD"),
+                other => panic!("unexpected narrow param for combined: {other}"),
+            };
+            args.insert(param.into(), sample);
+            assert!(
+                group.validate_detailed(&args).is_ok(),
+                "combined rejected suggested narrow param '{param}'"
+            );
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1234,6 +1578,17 @@ mod completeness_tests {
     }
 
     #[test]
+    fn a_task_call_gets_the_task_default() {
+        let task_default = crate::tasks::TASK_DEFAULT_TIMEOUT_SECS;
+        assert_eq!(
+            call_default_secs(DEFAULT_TIMEOUT_SECS, false),
+            DEFAULT_TIMEOUT_SECS
+        );
+        assert_eq!(call_default_secs(DEFAULT_TIMEOUT_SECS, true), task_default);
+        assert_eq!(call_default_secs(15 * 60, true), task_default);
+    }
+
+    #[test]
     fn tool_timeout_defaults_remain_distinct_and_share_the_env_override_parser() {
         assert_eq!(
             timeout_duration_from(None, DEFAULT_TIMEOUT_SECS),
@@ -1251,5 +1606,123 @@ mod completeness_tests {
             timeout_duration_from(Some("invalid"), 15 * 60),
             Duration::from_mins(15)
         );
+    }
+
+    #[test]
+    fn strip_static_mcp_meta_drops_static_doc_keys_and_empty_meta() {
+        let mut report = serde_json::json!({
+            "kind": "dead-code",
+            "findings": [],
+            "_meta": {
+                "docs": "https://docs.fallow.cloud/rules",
+                "field_definitions": { "actions[]": "per finding" },
+                "metrics": { "unused_files": "count" },
+                "rules": { "unused-file": { "summary": "unused" } }
+            }
+        });
+
+        strip_static_mcp_meta(&mut report);
+
+        assert!(report.get("_meta").is_none(), "{report}");
+        assert_eq!(report["kind"], "dead-code");
+    }
+
+    #[test]
+    fn strip_static_mcp_meta_preserves_runtime_meta_at_root_and_nested_reports() {
+        let mut report = serde_json::json!({
+            "kind": "inspect",
+            "_meta": {
+                "docs": "static",
+                "field_definitions": { "a": "b" },
+                "metrics": { "m": "n" },
+                "rules": { "r": "s" },
+                "type_aware": {
+                    "identity": { "completeness": "complete" },
+                    "selected_tsconfigs": ["tsconfig.json"],
+                    "warnings": [],
+                    "phase_timings_ms": { "project_setup": 10 }
+                },
+                "telemetry": { "analysis_run_id": "run_1" }
+            },
+            "dead_code": {
+                "_meta": {
+                    "docs": "nested-static",
+                    "rules": { "unused-export": {} }
+                }
+            },
+            "evidence": {
+                "dead_code": {
+                    "data": {
+                        "_meta": {
+                            "docs": "evidence-static",
+                            "field_definitions": { "x": "y" },
+                            "type_aware": {
+                                "identity": { "completeness": "complete" }
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        strip_static_mcp_meta(&mut report);
+
+        let root_meta = report["_meta"].as_object().expect("root _meta kept");
+        for key in STATIC_MCP_META_KEYS {
+            assert!(!root_meta.contains_key(*key), "root _meta still has {key}");
+        }
+        assert_eq!(
+            root_meta["type_aware"]["identity"]["completeness"],
+            "complete"
+        );
+        assert_eq!(root_meta["telemetry"]["analysis_run_id"], "run_1");
+        assert!(
+            report["dead_code"].get("_meta").is_none(),
+            "empty nested _meta is removed"
+        );
+        let evidence_meta = report["evidence"]["dead_code"]["data"]["_meta"]
+            .as_object()
+            .expect("evidence _meta kept for type_aware");
+        assert!(!evidence_meta.contains_key("docs"));
+        assert!(!evidence_meta.contains_key("field_definitions"));
+        assert_eq!(
+            evidence_meta["type_aware"]["identity"]["completeness"],
+            "complete"
+        );
+    }
+
+    #[test]
+    fn cli_exit_result_strips_static_meta_and_keeps_type_aware() {
+        let output = serde_json::json!({
+            "kind": "dead-code",
+            "_meta": {
+                "docs": "static",
+                "rules": { "unused-file": {} },
+                "type_aware": {
+                    "required_completeness": "best-effort",
+                    "identity": { "completeness": "complete" }
+                }
+            }
+        })
+        .to_string();
+
+        let result = cli_exit_result(0, &output, "", false);
+
+        assert_eq!(result.is_error, Some(false));
+        let structured = result
+            .structured_content
+            .as_ref()
+            .expect("structured_content");
+        assert!(structured["_meta"].get("docs").is_none());
+        assert!(structured["_meta"].get("rules").is_none());
+        assert_eq!(
+            structured["_meta"]["type_aware"]["identity"]["completeness"],
+            "complete"
+        );
+        let Some(ContentBlock::Text(body)) = result.content.first() else {
+            panic!("expected text content");
+        };
+        let parsed: serde_json::Value = serde_json::from_str(&body.text).unwrap();
+        assert_eq!(&parsed, structured);
     }
 }

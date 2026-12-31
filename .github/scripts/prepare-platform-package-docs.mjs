@@ -38,7 +38,7 @@ export const platformLabel = (pkg) => {
   if (os === "darwin") {
     return `${osLabel} ${cpuLabel} (${cpu === "arm64" ? "Apple Silicon" : "Intel"})`;
   }
-  // The CLI platform manifests have no `libc` field, so the name suffix decides.
+  // The `libc` field decides. The name suffix covers a manifest without it.
   const libc =
     pkg.libc?.[0] ??
     (pkg.name.endsWith("-musl") ? "musl" : pkg.name.endsWith("-gnu") ? "glibc" : undefined);
@@ -69,23 +69,23 @@ export const packageGroup = (name) => {
 const GROUPS = {
   cli: {
     what: (label) =>
-      `the ${label} binaries of the [\`fallow\`](https://www.npmjs.com/package/fallow) CLI`,
+      `the ${label} binaries of the [\`fallow\`](https://npmx.dev/package/fallow) CLI`,
     parent: "fallow",
     install: "npm install --save-dev fallow",
     verification:
-      "Before the first run, the `fallow` package checks the Ed25519 signature (`fallow.sig`) and the SHA-256 digest (`fallowDigests` in `package.json`) of the binary. When a check fails, `fallow` does not run the binary.",
+      "Before the first run, the `fallow` package checks the Ed25519 signature (`fallow.sig`), the ML-DSA-65 signature (`fallow.mldsa65.sig`) and the SHA-256 digest (`fallowDigests` in `package.json`) of the binary. When a check fails, `fallow` does not run the binary.",
   },
   "similar-code": {
     what: (label) =>
-      `the ${label} binary of [\`fallow-similar-code\`](https://www.npmjs.com/package/fallow-similar-code), the local embedding sidecar for fallow similar-code analysis`,
+      `the ${label} binary of [\`fallow-similar-code\`](https://npmx.dev/package/fallow-similar-code), the local embedding sidecar for fallow similar-code analysis`,
     parent: "fallow-similar-code",
     install: "npm install --save-dev fallow fallow-similar-code",
     verification:
-      "Before the first run, `fallow-similar-code` checks the Ed25519 signature (`fallow-similar-code.sig`) and the SHA-256 digest (`fallowDigests` in `package.json`) of the binary. When a check fails, it does not run the binary.",
+      "Before the first run, `fallow-similar-code` checks the Ed25519 signature (`fallow-similar-code.sig`), the ML-DSA-65 signature (`fallow-similar-code.mldsa65.sig`) and the SHA-256 digest (`fallowDigests` in `package.json`) of the binary. When a check fails, it does not run the binary.",
   },
   napi: {
     what: (label) =>
-      `the ${label} native addon of [\`@fallow-cli/fallow-node\`](https://www.npmjs.com/package/@fallow-cli/fallow-node), the Node.js bindings for fallow`,
+      `the ${label} native addon of [\`@fallow-cli/fallow-node\`](https://npmx.dev/package/@fallow-cli/fallow-node), the Node.js bindings for fallow`,
     parent: "@fallow-cli/fallow-node",
     install: "npm install @fallow-cli/fallow-node",
     verification: null,
@@ -102,7 +102,7 @@ export const renderReadme = (pkg) => {
   const lines = [
     `# ${pkg.name}`,
     "",
-    `This package contains ${group.what(label)}. Fallow is codebase intelligence for TypeScript and JavaScript: unused code, duplication, circular dependencies, complexity and architecture checks.`,
+    `This package contains ${group.what(label)}. Fallow keeps TypeScript and JavaScript codebases clean: dead code, duplication, architecture rules, import cycles, complexity, styling drift, and PR gates.`,
     "",
     "## Install",
     "",

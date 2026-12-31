@@ -15,21 +15,43 @@ const SETUP_HARD_EXIT_GRACE_MS = 1000;
 const SETUP_TIMEOUT_EXIT_CODE = 124;
 const SETUP_TIMEOUT_MESSAGE =
   "local model setup timed out; check DNS, proxy, and network connectivity before retrying";
-const SIGNAL_EXIT_CODES = new Map([
+const SIGNAL_EXIT_CODES = [
   ["SIGINT", 130],
   ["SIGTERM", 143],
-]);
+];
 
-const resolvePlatformPackage = () => {
-  if (process.platform !== "linux") {
-    return getPlatformPackage(process.platform, process.arch);
-  }
+const detectLibc = () => {
   try {
-    const { familySync } = require("detect-libc");
-    return getPlatformPackage(process.platform, process.arch, familySync());
+    return require("detect-libc").familySync();
   } catch {
-    return getPlatformPackage(process.platform, process.arch, "musl");
+    return null;
   }
+};
+
+const isInstalled = (packageName, resolve) => {
+  try {
+    resolve(`${packageName}/package.json`);
+    return true;
+  } catch {
+    return false;
+  }
+};
+
+// npm installs a Linux platform package only for the libc that it detects at
+// install time. The musl binaries are statically linked and also run on glibc,
+// so a glibc host accepts an installed musl package. A glibc binary does not
+// run on musl, so there is no fallback in that direction. An unknown libc
+// selects musl.
+const resolvePlatformPackage = ({
+  platform = process.platform,
+  arch = process.arch,
+  libc = platform === "linux" ? detectLibc() : undefined,
+  resolve = require.resolve,
+} = {}) => {
+  const primary = getPlatformPackage(platform, arch, libc);
+  if (!primary?.endsWith("-gnu") || isInstalled(primary, resolve)) return primary;
+  const musl = primary.replace(/-gnu$/, "-musl");
+  return isInstalled(musl, resolve) ? musl : primary;
 };
 
 const resolveBinaryArtifact = (
@@ -100,7 +122,7 @@ const superviseSetup = async (
   });
   let forceTimer;
   let hardExitTimer;
-  let forwardedSignal;
+  let forwardedExit;
   let timedOut = false;
   let resolveHardExit;
   const hardExit = new Promise((resolve) => {
@@ -122,11 +144,11 @@ const superviseSetup = async (
   };
 
   const signalHandlers = new Map();
-  for (const signal of SIGNAL_EXIT_CODES.keys()) {
+  for (const [signal, status] of SIGNAL_EXIT_CODES) {
     const handler = () => {
       if (child.exitCode !== null || child.signalCode !== null) return;
-      forwardedSignal ??= signal;
-      terminate(signal, SIGNAL_EXIT_CODES.get(forwardedSignal) ?? 1);
+      forwardedExit ??= { signal, status, timedOut: false };
+      terminate(signal, forwardedExit.status);
     };
     signalHandlers.set(signal, handler);
     process.on(signal, handler);
@@ -143,14 +165,7 @@ const superviseSetup = async (
     if (timedOut) {
       return { status: SETUP_TIMEOUT_EXIT_CODE, signal: null, timedOut: true };
     }
-    if (forwardedSignal) {
-      return {
-        status: SIGNAL_EXIT_CODES.get(forwardedSignal) ?? 1,
-        signal: forwardedSignal,
-        timedOut: false,
-      };
-    }
-    return { status: status ?? 1, signal, timedOut: false };
+    return forwardedExit ?? { status: status ?? 1, signal, timedOut: false };
   } finally {
     clearTimeout(timeout);
     if (forceTimer) clearTimeout(forceTimer);

@@ -38,7 +38,7 @@ use crate::discover::FileId;
 use crate::graph::ModuleGraph;
 use crate::resolve::{InlineLoaderRequest, ResolvedModule, ResolvedReExport};
 use crate::results::MixedClientServerBarrel;
-use crate::suppress::{IssueKind, SuppressionContext};
+use crate::suppress::{Rule, SuppressionContext};
 
 use super::server_only::is_server_only_module;
 use super::{LineOffsetsMap, byte_offset_to_line_col};
@@ -61,7 +61,7 @@ const USE_CLIENT: &str = "use client";
 /// client origin and the first server-only origin (by re-export source order).
 /// Type-only re-export entries are skipped (erased at build, no directive
 /// context). Suppression routes through [`SuppressionContext`] with
-/// [`IssueKind::MixedClientServerBarrel`].
+/// [`Rule::MixedClientServerBarrel`].
 #[must_use]
 pub fn find_mixed_client_server_barrels(
     graph: &ModuleGraph,
@@ -78,7 +78,7 @@ pub fn find_mixed_client_server_barrels(
     let modules_by_id: FxHashMap<FileId, &ModuleInfo> =
         modules.iter().map(|m| (m.file_id, m)).collect();
     let path_by_id: FxHashMap<FileId, &std::path::Path> = graph
-        .modules
+        .modules()
         .iter()
         .map(|module| (module.file_id, module.path.as_path()))
         .collect();
@@ -118,7 +118,7 @@ fn mixed_barrel_finding(
     // Anchor at the earlier of the two offending re-exports.
     let anchor_span = client.span_start.min(server.span_start);
     let (line, col) = byte_offset_to_line_col(line_offsets_by_file, barrel_id, anchor_span);
-    if suppressions.is_suppressed(barrel_id, line, IssueKind::MixedClientServerBarrel) {
+    if suppressions.is_suppressed(barrel_id, line, Rule::MixedClientServerBarrel) {
         return None;
     }
 
@@ -181,7 +181,7 @@ fn classify_re_export_origin<'a>(
     }
 
     let span_start = re.info.span.start;
-    if client.is_none() && origin.directives.iter().any(|d| d == USE_CLIENT) {
+    if client.is_none() && origin.directives().iter().any(|d| d == USE_CLIENT) {
         *client = Some(OffendingOrigin {
             source: re.info.source.as_str(),
             span_start,

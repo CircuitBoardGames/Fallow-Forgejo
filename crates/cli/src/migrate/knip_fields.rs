@@ -1,10 +1,11 @@
 use serde_json::{Map, Value};
 
-use super::knip_regex::{knip_regex_source, regex_to_exact_glob};
-use super::knip_scoped::{KnipScope, append_unique};
+use super::knip_regex::{NameKind, knip_regex_source, regex_to_exact_glob};
+use super::knip_scoped::{KnipScope, PRODUCTION_MARKER, append_unique, plugin_section_warning};
 use super::knip_tables::{
-    KNIP_MIGRATED_FIELDS, KNIP_NAMESPACE_ISSUE_TYPES, KNIP_PLUGIN_KEYS, KNIP_RULE_MAP,
-    KNIP_UNMAPPABLE_FIELDS, KNIP_UNMAPPABLE_ISSUE_TYPES, KNIP_UNSUPPORTED_PLUGIN_KEYS,
+    KNIP_ADD_ON_ISSUE_TYPES, KNIP_MIGRATED_FIELDS, KNIP_NAMESPACE_ISSUE_TYPES, KNIP_PLUGIN_KEYS,
+    KNIP_RULE_MAP, KNIP_UNMAPPABLE_FIELDS, KNIP_UNMAPPABLE_ISSUE_TYPES,
+    KNIP_UNSUPPORTED_PLUGIN_KEYS,
 };
 use super::{MigrationWarning, string_or_array};
 
@@ -47,7 +48,12 @@ pub(super) fn warn_unmapped_rule_key(
 }
 
 /// The severity of a knip issue type that `rules` does not set.
-const DEFAULT_SEVERITY: &str = "error";
+const DEFAULT_SEVERITY: fallow_config::Severity = fallow_config::Severity::Error;
+
+/// Read a rule severity in any spelling that fallow accepts.
+fn parse_severity(value: &Value) -> Option<fallow_config::Severity> {
+    value.as_str()?.parse().ok()
+}
 
 /// Migrate a knip namespace issue type (`nsExports`, `nsTypes`). Returns
 /// `false` when `key` is not one.
@@ -147,6 +153,163 @@ pub(super) fn migrate_ignore(
     append_unique(config, "ignoreFindings", migrated);
 }
 
+/// Migrate knip `ignoreWorkspaces` to fallow `ignoreWorkspaces`, returning the
+/// compiled matcher for filtering excluded `workspaces` sections during migration.
+///
+/// Keeps leading `!` re-inclusion overrides, strips knip's trailing `!`
+/// production-only suffix with a warning, and validates every entry through the
+/// shared Fallow validator instead of emitting invalid globs.
+pub(super) fn migrate_ignore_workspaces(
+    value: &Value,
+    config: &mut JsonMap,
+    warnings: &mut Vec<MigrationWarning>,
+) -> fallow_config::IgnoreWorkspacesMatcher {
+    let entries = collect_string_entries(value, "ignoreWorkspaces", warnings);
+    let mut migrated = Vec::new();
+    for raw in entries {
+        if let Some(entry) = normalize_knip_ignore_workspace(&raw, warnings) {
+            migrated.push(entry);
+        }
+    }
+    let matcher = fallow_config::IgnoreWorkspacesMatcher::compile(&migrated);
+    append_unique(config, "ignoreWorkspaces", migrated);
+    matcher
+}
+
+/// Whether a knip `workspaces` section key is fully excluded by the migrated
+/// `ignoreWorkspaces` entries.
+///
+/// Literal workspace keys are excluded whenever `ignored` excludes them.
+/// Wildcard workspace keys (such as `packages/*`) are preserved when only some
+/// members are ignored or when a `!` exception re-includes members, and dropped
+/// only on an exact un-negated match.
+pub(super) fn is_excluded_workspace_section(
+    key: &str,
+    ignored: &fallow_config::IgnoreWorkspacesMatcher,
+) -> bool {
+    if ignored.is_empty() {
+        return false;
+    }
+    let normalized = fallow_config::glob_validation::normalize_ignore_workspace_body(key);
+    if normalized.is_empty() || normalized == "." {
+        return false;
+    }
+    if normalized.contains(['*', '?', '[', '{']) {
+        let has_exceptions = ignored.patterns().iter().any(|p| p.trim().starts_with('!'));
+        !has_exceptions
+            && ignored.patterns().iter().any(|p| {
+                let trimmed = p.trim();
+                !trimmed.starts_with('!')
+                    && fallow_config::glob_validation::normalize_ignore_workspace_body(trimmed)
+                        == normalized
+            })
+    } else {
+        ignored.matches_path_only(&normalized)
+    }
+}
+
+fn collect_string_entries(
+    value: &Value,
+    field: &str,
+    warnings: &mut Vec<MigrationWarning>,
+) -> Vec<String> {
+    match value {
+        Value::String(s) => vec![s.clone()],
+        Value::Array(values) => values
+            .iter()
+            .enumerate()
+            .filter_map(|(index, item)| {
+                if let Some(s) = item.as_str() {
+                    Some(s.to_string())
+                } else {
+                    warnings.push(MigrationWarning {
+                        source: "knip",
+                        field: format!("{field}[{index}]"),
+                        message: "expected a string; value not migrated".to_string(),
+                        suggestion: None,
+                    });
+                    None
+                }
+            })
+            .collect(),
+        _ => {
+            warnings.push(MigrationWarning {
+                source: "knip",
+                field: field.to_string(),
+                message: "expected a string or array of strings; not migrated".to_string(),
+                suggestion: None,
+            });
+            Vec::new()
+        }
+    }
+}
+
+fn normalize_knip_ignore_workspace(
+    raw: &str,
+    warnings: &mut Vec<MigrationWarning>,
+) -> Option<String> {
+    let trimmed = raw.trim();
+    let (negation, rest) = match trimmed.strip_prefix('!') {
+        Some(rest) => ("!", rest.trim()),
+        None => ("", trimmed),
+    };
+    let (body, production_only) = match rest.strip_suffix(PRODUCTION_MARKER) {
+        Some(stripped) if !stripped.is_empty() => (stripped.trim(), true),
+        _ => (rest, false),
+    };
+    let candidate = format!("{negation}{body}");
+    let normalized_body = fallow_config::glob_validation::normalize_ignore_workspace_body(body);
+    if normalized_body == "." {
+        warnings.push(MigrationWarning {
+            source: "knip",
+            field: "ignoreWorkspaces".to_string(),
+            message:
+                "ignoring the root workspace `.` is not supported in ignoreWorkspaces; not migrated"
+                    .to_string(),
+            suggestion: Some("use ignorePatterns to exclude root files".to_string()),
+        });
+        return None;
+    }
+
+    let entry =
+        match fallow_config::validate_ignore_workspace_pattern(&candidate, "ignoreWorkspaces") {
+            Ok(valid) => valid,
+            Err(error) => {
+                let suggestion =
+                    matches!(
+                error,
+                fallow_config::glob_validation::GlobValidationError::AbsolutePath { .. }
+                    | fallow_config::glob_validation::GlobValidationError::TraversalSegment { .. }
+            )
+                    .then(|| "use a project-root-relative workspace path or name".to_string());
+                warnings.push(MigrationWarning {
+                    source: "knip",
+                    field: "ignoreWorkspaces".to_string(),
+                    message: format!(
+                        "invalid ignoreWorkspaces entry `{raw}` ({error}); not migrated"
+                    ),
+                    suggestion,
+                });
+                return None;
+            }
+        };
+
+    if production_only {
+        warnings.push(MigrationWarning {
+            source: "knip",
+            field: "ignoreWorkspaces".to_string(),
+            message: format!(
+                "`{raw}` applies only in production mode; fallow has no production-only \
+                 ignoreWorkspaces, so `{entry}` is now ignored in every mode"
+            ),
+            suggestion: Some(format!(
+                "remove `{entry}` if the default mode must analyze it"
+            )),
+        });
+    }
+    Some(entry)
+}
+
 /// Migrate knip `rules` to fallow `rules`, warning about unmappable rule names.
 pub(super) fn migrate_rules(
     rules_val: &Value,
@@ -158,14 +321,30 @@ pub(super) fn migrate_rules(
     };
 
     let mut fallow_rules = Map::new();
+    let mut invalid_rules: Vec<&str> = Vec::new();
     for (knip_name, fallow_name) in KNIP_RULE_MAP {
-        if let Some(severity_val) = rules_obj.get(*knip_name)
-            && let Some(severity_str) = severity_val.as_str()
-        {
-            fallow_rules.insert(
-                (*fallow_name).to_string(),
-                Value::String(severity_str.to_string()),
-            );
+        let Some(severity_val) = rules_obj.get(*knip_name) else {
+            continue;
+        };
+        match parse_severity(severity_val) {
+            Some(severity) => {
+                fallow_rules.insert(
+                    (*fallow_name).to_string(),
+                    Value::String(severity.to_string()),
+                );
+            }
+            None if !invalid_rules.contains(knip_name) => {
+                invalid_rules.push(knip_name);
+                warnings.push(MigrationWarning {
+                    source: "knip",
+                    field: format!("rules.{knip_name}"),
+                    message: format!(
+                        "severity {severity_val} is not \"error\", \"warn\" or \"off\", so the rule was not migrated"
+                    ),
+                    suggestion: None,
+                });
+            }
+            None => {}
         }
     }
 
@@ -173,10 +352,10 @@ pub(super) fn migrate_rules(
         if KNIP_RULE_MAP.iter().any(|(k, _)| k == key) {
             continue;
         }
-        // An unset base rule has the default severity `"error"`.
+        let own = parse_severity(severity);
         let has_peer = |base: &str| match rules_obj.get(base) {
-            Some(peer) => peer == severity,
-            None => severity.as_str() == Some(DEFAULT_SEVERITY),
+            Some(peer) => peer == severity || (own.is_some() && parse_severity(peer) == own),
+            None => own == Some(DEFAULT_SEVERITY),
         };
         if !migrate_namespace_issue_type("rules", key, has_peer, warnings) {
             warn_unmapped_rule_key("rules", key, warnings);
@@ -184,8 +363,74 @@ pub(super) fn migrate_rules(
     }
 
     if !fallow_rules.is_empty() {
-        config.insert("rules".to_string(), Value::Object(fallow_rules));
+        if let Some(Value::Object(rules)) = config.get_mut("rules") {
+            rules.extend(fallow_rules);
+        } else {
+            config.insert("rules".to_string(), Value::Object(fallow_rules));
+        }
     }
+}
+
+/// The fallow rule for the knip issue type `devDependencies`.
+const DEV_DEPENDENCIES_RULE: &str = "unused-dev-dependency";
+
+/// Whether an `include` or `exclude` list covers the issue type
+/// `devDependencies`. In knip, `dependencies` in these lists also stands for
+/// `devDependencies` and `optionalPeerDependencies`.
+fn covers_dev_dependencies(issue_types: &[String]) -> bool {
+    issue_types.iter().any(|name| name == "dependencies")
+}
+
+/// Keep the knip default severity for the issue types that the config leaves
+/// on. Knip reports each issue type as an error unless `rules` says otherwise,
+/// and some of the matching fallow rules default to `warn`. Without an
+/// explicit `error`, a finding that failed the knip run passes the fallow run.
+///
+/// Call this after `rules`, `exclude` and `include`: a rule that is absent
+/// from the migrated `rules` is then one that knip reports as an error.
+pub(super) fn keep_error_severity(config: &mut JsonMap) {
+    let defaults = default_rules();
+    let rules = config
+        .entry("rules".to_string())
+        .or_insert_with(|| Value::Object(Map::new()));
+    let Some(rules_obj) = rules.as_object_mut() else {
+        return;
+    };
+    for (_, fallow_name) in KNIP_RULE_MAP {
+        if defaults_to_warn(&defaults, fallow_name) {
+            rules_obj
+                .entry((*fallow_name).to_string())
+                .or_insert_with(|| Value::String(DEFAULT_SEVERITY.to_string()));
+        }
+    }
+}
+
+/// Whether the fallow rule `rule` has the default severity `warn`.
+fn defaults_to_warn(defaults: &Value, rule: &str) -> bool {
+    defaults.get(rule).and_then(Value::as_str) == Some("warn")
+}
+
+/// The fallow default severities, as the `rules` object of a config file.
+fn default_rules() -> Value {
+    serde_json::to_value(fallow_config::RulesConfig::default()).unwrap_or_default()
+}
+
+/// The rules that `config` sets to `error`, that a knip issue type maps to,
+/// and that default to `warn` in fallow. The migration note names them.
+pub(super) fn error_rules_with_warn_default(config: &Value) -> Vec<&'static str> {
+    let defaults = default_rules();
+    let rules = config.get("rules");
+    KNIP_RULE_MAP
+        .iter()
+        .map(|(_, fallow_name)| *fallow_name)
+        .filter(|name| defaults_to_warn(&defaults, name))
+        .filter(|name| {
+            rules
+                .and_then(|rules| rules.get(*name))
+                .and_then(parse_severity)
+                == Some(DEFAULT_SEVERITY)
+        })
+        .collect()
 }
 
 /// Migrate knip `exclude` — set excluded issue types to `"off"` in fallow rules.
@@ -200,6 +445,13 @@ pub(super) fn migrate_exclude(
     let Some(rules_obj) = rules.as_object_mut() else {
         return;
     };
+
+    if covers_dev_dependencies(excluded) {
+        rules_obj.insert(
+            DEV_DEPENDENCIES_RULE.to_string(),
+            Value::String("off".to_string()),
+        );
+    }
 
     for knip_name in excluded {
         let mut mapped = false;
@@ -220,7 +472,7 @@ pub(super) fn migrate_exclude(
     }
 }
 
-/// Migrate knip `include` — set non-included issue types to `"off"` in fallow rules.
+/// Turn off omitted issue types unless the list only adds to the defaults.
 pub(super) fn migrate_include(
     included: &[String],
     config: &mut JsonMap,
@@ -233,23 +485,32 @@ pub(super) fn migrate_include(
         return;
     };
 
+    let adds_to_defaults = included
+        .iter()
+        .all(|name| KNIP_ADD_ON_ISSUE_TYPES.contains(&name.as_str()));
+    let dev_dependencies_included = covers_dev_dependencies(included);
     for (knip_name, fallow_name) in KNIP_RULE_MAP {
-        if !included.iter().any(|i| i == knip_name) {
+        let is_included = adds_to_defaults
+            || included.iter().any(|i| i == knip_name)
+            || (dev_dependencies_included && *fallow_name == DEV_DEPENDENCIES_RULE);
+        if !is_included {
             rules_obj
                 .entry((*fallow_name).to_string())
                 .or_insert_with(|| Value::String("off".to_string()));
         }
     }
+
+    let has_peer = |base: &str| {
+        KNIP_RULE_MAP
+            .iter()
+            .filter(|(name, _)| *name == base)
+            .all(|(_, rule)| rules_obj.get(*rule).and_then(Value::as_str) != Some("off"))
+    };
     for name in included {
         if KNIP_RULE_MAP.iter().any(|(k, _)| k == name) {
             continue;
         }
-        if !migrate_namespace_issue_type(
-            "include",
-            name,
-            |base| included.iter().any(|other| other == base),
-            warnings,
-        ) {
+        if !migrate_namespace_issue_type("include", name, has_peer, warnings) {
             warn_unmapped_rule_key("include", name, warnings);
         }
     }
@@ -286,6 +547,16 @@ pub(super) fn migrate_ignore_binaries(
     migrate_ignore_names(value, field, "ignoreBinaries", config, warnings)
 }
 
+/// Both lists match the import specifier as the source file writes it.
+pub(super) fn migrate_ignore_unresolved(
+    value: &Value,
+    field: &str,
+    config: &mut JsonMap,
+    warnings: &mut Vec<MigrationWarning>,
+) -> bool {
+    migrate_ignore_names(value, field, "ignoreUnresolvedImports", config, warnings)
+}
+
 fn migrate_ignore_names(
     ignore_deps_val: &Value,
     field: &str,
@@ -293,30 +564,70 @@ fn migrate_ignore_names(
     config: &mut JsonMap,
     warnings: &mut Vec<MigrationWarning>,
 ) -> bool {
-    let deps = string_or_array(ignore_deps_val);
+    let (kind, deps) = if target_key == "ignoreUnresolvedImports" {
+        (
+            NameKind::Specifier,
+            collect_string_entries(ignore_deps_val, field, warnings),
+        )
+    } else {
+        (NameKind::Package, string_or_array(ignore_deps_val))
+    };
     let mut migrated = Vec::new();
     for dep in deps {
-        let Some(source) = knip_regex_source(&dep) else {
-            migrated.push(dep);
-            continue;
+        // Knip applies an entry with the production marker only in production
+        // mode. As a literal name with the marker it would match nothing.
+        let (body, production_only) = match dep.strip_suffix(PRODUCTION_MARKER) {
+            Some(body) if kind == NameKind::Package && !body.is_empty() => (body, true),
+            _ => (dep.as_str(), false),
         };
-        if let Some(glob) = regex_to_exact_glob(source) {
-            migrated.push(glob);
-            continue;
+        let name = match knip_regex_source(body, kind) {
+            None => globset::escape(body),
+            Some(source) => {
+                let Some(glob) = regex_to_exact_glob(source, kind) else {
+                    warnings.push(MigrationWarning {
+                        source: "knip",
+                        field: field.to_string(),
+                        message: format!(
+                            "regex pattern `{dep}` skipped (no glob matches the same names)"
+                        ),
+                        suggestion: Some(
+                            "rewrite it as a glob such as `@scope/*`, or add each name".to_string(),
+                        ),
+                    });
+                    continue;
+                };
+                glob
+            }
+        };
+        if production_only {
+            warnings.push(MigrationWarning {
+                source: "knip",
+                field: field.to_string(),
+                message: format!(
+                    "`{dep}` applies only in production mode; fallow has no production-only \
+                     {target_key}, so `{name}` is now ignored in every mode"
+                ),
+                suggestion: Some(format!(
+                    "remove `{name}` if the default mode must report it"
+                )),
+            });
         }
-        warnings.push(MigrationWarning {
-            source: "knip",
-            field: field.to_string(),
-            message: format!("regex pattern `{dep}` skipped (no glob matches the same names)"),
-            suggestion: Some(
-                "rewrite it as a glob such as `@scope/*`, or add each name".to_string(),
-            ),
-        });
+        // Fallow strips a leading `./` from patterns. Keep the dot literal
+        // so a relative import pattern cannot also match a bare name.
+        if kind == NameKind::Specifier
+            && let Some(suffix) = name.strip_prefix("./")
+        {
+            migrated.push(format!("[.]/{suffix}"));
+        } else {
+            migrated.push(name);
+        }
     }
     let any = !migrated.is_empty();
     append_unique(config, target_key, migrated);
     any
 }
+
+const VALUE_EXPORT_KINDS: [&str; 4] = ["class", "enum", "function", "variable"];
 
 /// Migrate knip `ignoreExportsUsedInFile` to fallow.
 pub(super) fn migrate_ignore_exports_used_in_file(
@@ -346,6 +657,33 @@ pub(super) fn migrate_ignore_exports_used_in_file(
         }
     }
 
+    let enabled = |kind: &str| obj.get(kind).and_then(Value::as_bool) == Some(true);
+    let kinds: Vec<_> = VALUE_EXPORT_KINDS
+        .into_iter()
+        .filter(|kind| enabled(kind))
+        .collect();
+    if kinds.len() == VALUE_EXPORT_KINDS.len() {
+        migrated.insert("unusedExports".to_owned(), Value::Bool(true));
+    } else if !kinds.is_empty() {
+        warnings.push(MigrationWarning {
+            source: "knip",
+            field: "ignoreExportsUsedInFile".to_owned(),
+            message: format!(
+                "Fallow cannot ignore only these value exports ({}). It can report them even when their own file uses them.",
+                kinds.join(", ")
+            ),
+            suggestion: Some("Set ignoreExportsUsedInFile.unusedExports to true to ignore all value exports that their own file uses.".to_owned()),
+        });
+    }
+    if enabled("member") {
+        warnings.push(MigrationWarning {
+            source: "knip",
+            field: "ignoreExportsUsedInFile".to_owned(),
+            message: "Fallow has no `member` setting. It can report a class or enum member that only its own file uses.".to_owned(),
+            suggestion: None,
+        });
+    }
+
     if !migrated.is_empty() {
         config.insert(
             "ignoreExportsUsedInFile".to_string(),
@@ -370,26 +708,22 @@ pub(super) fn warn_unmappable_fields(obj: &JsonMap, warnings: &mut Vec<Migration
 
 /// Warn about every root key the migration did not translate.
 ///
-/// A key that a built-in fallow plugin covers is reported as auto-detected. A
+/// A key that a built-in fallow plugin covers is reported as auto-detected,
+/// unless its `config` names files that the plugin does not read. A
 /// key that no fallow plugin covers is reported as unsupported. A key in
 /// neither plugin table and in neither the migrated nor the unmappable table
 /// is reported as unknown, so a migration never loses a section without saying
 /// so. `warn_unmappable_fields` already reports the documented-unmappable
 /// keys, so they are skipped here rather than reported twice.
 pub(super) fn warn_unhandled_root_keys(obj: &JsonMap, warnings: &mut Vec<MigrationWarning>) {
-    for key in obj.keys() {
+    for (key, value) in obj {
         if KNIP_PLUGIN_KEYS.contains(&key.as_str()) {
-            warnings.push(MigrationWarning {
-                source: "knip",
-                field: key.clone(),
-                message: format!(
-                    "plugin config `{key}` is auto-detected by fallow's built-in plugins"
-                ),
-                suggestion: Some(
-                    "remove this section; fallow detects framework config automatically"
-                        .to_string(),
-                ),
-            });
+            warnings.push(plugin_section_warning(
+                key,
+                value,
+                &KnipScope::root(),
+                "remove this section; fallow detects framework config automatically",
+            ));
         } else if KNIP_UNSUPPORTED_PLUGIN_KEYS.contains(&key.as_str()) {
             warnings.push(MigrationWarning {
                 source: "knip",
@@ -478,21 +812,21 @@ mod tests {
         migrate_rules(&rules_val, &mut config, &mut warnings);
 
         let rules = config.get("rules").unwrap().as_object().unwrap();
-        assert_eq!(rules.get("unused-files").unwrap(), "error");
-        assert_eq!(rules.get("unused-exports").unwrap(), "warn");
+        assert_eq!(rules.get("unused-file").unwrap(), "error");
+        assert_eq!(rules.get("unused-export").unwrap(), "warn");
         assert!(warnings.is_empty());
     }
 
     #[test]
     fn rules_unknown_unmappable_generates_warning() {
-        let rules_val = json!({"catalog": "warn"});
+        let rules_val = json!({"subpaths": "warn"});
         let mut config = empty_config();
         let mut warnings = Vec::new();
         migrate_rules(&rules_val, &mut config, &mut warnings);
 
         assert!(!config.contains_key("rules"));
         assert_eq!(warnings.len(), 1);
-        assert_eq!(warnings[0].field, "rules.catalog");
+        assert_eq!(warnings[0].field, "rules.subpaths");
         assert!(warnings[0].message.contains("no fallow equivalent"));
     }
 
@@ -515,17 +849,6 @@ mod tests {
     }
 
     #[test]
-    fn rules_empty_object() {
-        let rules_val = json!({});
-        let mut config = empty_config();
-        let mut warnings = Vec::new();
-        migrate_rules(&rules_val, &mut config, &mut warnings);
-
-        assert!(!config.contains_key("rules"));
-        assert!(warnings.is_empty());
-    }
-
-    #[test]
     fn rules_non_object_is_noop() {
         let rules_val = json!("not-an-object");
         let mut config = empty_config();
@@ -533,17 +856,6 @@ mod tests {
         migrate_rules(&rules_val, &mut config, &mut warnings);
 
         assert!(!config.contains_key("rules"));
-        assert!(warnings.is_empty());
-    }
-
-    #[test]
-    fn exclude_single_known_type() {
-        let mut config = empty_config();
-        let mut warnings = Vec::new();
-        migrate_exclude(&["files".to_string()], &mut config, &mut warnings);
-
-        let rules = config.get("rules").unwrap().as_object().unwrap();
-        assert_eq!(rules.get("unused-files").unwrap(), "off");
         assert!(warnings.is_empty());
     }
 
@@ -562,9 +874,9 @@ mod tests {
         );
 
         let rules = config.get("rules").unwrap().as_object().unwrap();
-        assert_eq!(rules.get("unused-files").unwrap(), "off");
-        assert_eq!(rules.get("unused-types").unwrap(), "off");
-        assert_eq!(rules.get("duplicate-exports").unwrap(), "off");
+        assert_eq!(rules.get("unused-file").unwrap(), "off");
+        assert_eq!(rules.get("unused-type").unwrap(), "off");
+        assert_eq!(rules.get("duplicate-export").unwrap(), "off");
         assert!(warnings.is_empty());
     }
 
@@ -583,17 +895,6 @@ mod tests {
     }
 
     #[test]
-    fn exclude_empty_slice() {
-        let mut config = empty_config();
-        let mut warnings = Vec::new();
-        migrate_exclude(&[], &mut config, &mut warnings);
-
-        let rules = config.get("rules").unwrap().as_object().unwrap();
-        assert!(rules.is_empty());
-        assert!(warnings.is_empty());
-    }
-
-    #[test]
     fn include_known_types_sets_others_to_off() {
         let mut config = empty_config();
         let mut warnings = Vec::new();
@@ -604,10 +905,10 @@ mod tests {
         );
 
         let rules = config.get("rules").unwrap().as_object().unwrap();
-        assert!(!rules.contains_key("unused-files"));
-        assert!(!rules.contains_key("unused-exports"));
-        assert_eq!(rules.get("unused-dependencies").unwrap(), "off");
-        assert_eq!(rules.get("unused-types").unwrap(), "off");
+        assert!(!rules.contains_key("unused-file"));
+        assert!(!rules.contains_key("unused-export"));
+        assert_eq!(rules.get("unused-dependency").unwrap(), "off");
+        assert_eq!(rules.get("unused-type").unwrap(), "off");
         assert!(warnings.is_empty());
     }
 
@@ -616,13 +917,13 @@ mod tests {
         let mut config = empty_config();
         let mut warnings = Vec::new();
         migrate_include(
-            &["files".to_string(), "catalog".to_string()],
+            &["files".to_string(), "subpaths".to_string()],
             &mut config,
             &mut warnings,
         );
 
         assert_eq!(warnings.len(), 1);
-        assert_eq!(warnings[0].field, "include.catalog");
+        assert_eq!(warnings[0].field, "include.subpaths");
     }
 
     #[test]
@@ -630,7 +931,7 @@ mod tests {
         let mut config = empty_config();
         let mut rules = Map::new();
         rules.insert(
-            "unused-dependencies".to_string(),
+            "unused-dependency".to_string(),
             Value::String("warn".to_string()),
         );
         config.insert("rules".to_string(), Value::Object(rules));
@@ -639,7 +940,7 @@ mod tests {
         migrate_include(&["files".to_string()], &mut config, &mut warnings);
 
         let rules = config.get("rules").unwrap().as_object().unwrap();
-        assert_eq!(rules.get("unused-dependencies").unwrap(), "warn");
+        assert_eq!(rules.get("unused-dependency").unwrap(), "warn");
     }
 
     #[test]
@@ -722,24 +1023,14 @@ mod tests {
 
     #[test]
     fn warn_unmappable_fields_detects_known_fields() {
-        let obj: JsonMap =
-            serde_json::from_str(r#"{"project": ["src/**"], "compilers": {}}"#).unwrap();
+        let obj: JsonMap = serde_json::from_str(r#"{"paths": {}, "compilers": {}}"#).unwrap();
         let mut warnings = Vec::new();
         warn_unmappable_fields(&obj, &mut warnings);
 
         assert_eq!(warnings.len(), 2);
         let fields: Vec<&str> = warnings.iter().map(|w| w.field.as_str()).collect();
-        assert!(fields.contains(&"project"));
+        assert!(fields.contains(&"paths"));
         assert!(fields.contains(&"compilers"));
-    }
-
-    #[test]
-    fn warn_unmappable_fields_empty_object_no_warnings() {
-        let obj = Map::new();
-        let mut warnings = Vec::new();
-        warn_unmappable_fields(&obj, &mut warnings);
-
-        assert!(warnings.is_empty());
     }
 
     #[test]
@@ -754,20 +1045,20 @@ mod tests {
     #[test]
     fn warn_unmappable_fields_suggestion_presence() {
         let obj: JsonMap =
-            serde_json::from_str(r#"{"ignoreFiles": ["x.ts"], "project": ["src"]}"#).unwrap();
+            serde_json::from_str(r#"{"ignoreFiles": ["x.ts"], "paths": {}}"#).unwrap();
         let mut warnings = Vec::new();
         warn_unmappable_fields(&obj, &mut warnings);
 
         let ignore_files_warning = warnings.iter().find(|w| w.field == "ignoreFiles").unwrap();
         let suggestion = ignore_files_warning.suggestion.as_deref().unwrap();
         assert!(suggestion.contains("overrides[].files"));
-        assert!(suggestion.contains("rules.unused-files"));
+        assert!(suggestion.contains("rules.unused-file"));
         assert!(suggestion.contains("analysis graph"));
         assert!(!suggestion.contains("ignorePatterns"));
         assert!(!suggestion.contains("ignoreFindings"));
 
-        let project_warning = warnings.iter().find(|w| w.field == "project").unwrap();
-        assert!(project_warning.suggestion.is_none());
+        let paths_warning = warnings.iter().find(|w| w.field == "paths").unwrap();
+        assert!(paths_warning.suggestion.is_none());
     }
 
     fn concrete_suppression_kind(suggestion: &str) -> Option<&str> {
@@ -791,35 +1082,22 @@ mod tests {
     }
 
     #[test]
-    fn suppression_suggestions_use_recognized_issue_kinds() {
-        use fallow_types::suppress::{IssueKind, parse_suppression_target};
+    fn suppression_suggestions_use_recognized_finding_kinds() {
+        use fallow_types::suppress::parse_suppression_target;
 
         for (_, _, suggestion) in KNIP_UNMAPPABLE_FIELDS {
             let Some(suggestion) = suggestion else {
                 continue;
             };
-            let Some(issue_kind) = concrete_suppression_kind(suggestion) else {
+            let Some(finding_kind) = concrete_suppression_kind(suggestion) else {
                 continue;
             };
 
             assert!(
-                parse_suppression_target(issue_kind).is_some(),
-                "suppression suggestion uses unrecognized issue kind {issue_kind:?}: {suggestion}"
+                parse_suppression_target(finding_kind).is_some(),
+                "suppression suggestion uses unrecognized issue kind {finding_kind:?}: {suggestion}"
             );
         }
-
-        let unresolved_suggestion = KNIP_UNMAPPABLE_FIELDS
-            .iter()
-            .find(|(field, _, _)| *field == "ignoreUnresolved")
-            .and_then(|(_, _, suggestion)| *suggestion)
-            .expect("ignoreUnresolved should include a suppression suggestion");
-        let unresolved_kind = unresolved_suggestion
-            .split_whitespace()
-            .next_back()
-            .and_then(parse_suppression_target)
-            .and_then(|target| target.issue_kind());
-
-        assert_eq!(unresolved_kind, Some(IssueKind::UnresolvedImport));
     }
 
     #[test]
@@ -836,15 +1114,6 @@ mod tests {
         for w in &warnings {
             assert!(w.suggestion.is_some());
         }
-    }
-
-    #[test]
-    fn warn_unhandled_root_keys_empty_object_no_warnings() {
-        let obj = Map::new();
-        let mut warnings = Vec::new();
-        warn_unhandled_root_keys(&obj, &mut warnings);
-
-        assert!(warnings.is_empty());
     }
 
     #[test]

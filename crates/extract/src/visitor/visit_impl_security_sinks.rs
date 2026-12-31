@@ -1,24 +1,35 @@
 use oxc_ast::ast::*;
 use oxc_span::{GetSpan, Span};
 use rustc_hash::{FxHashMap, FxHashSet};
-use std::borrow::Cow;
 
 use fallow_types::extract::{
-    SecurityControlSite, SinkArgKind, SinkLiteralValue, SinkShape, SinkSite,
+    SecurityControlSite, SinkArgKind, SinkCallOptions, SinkLiteralValue, SinkShape, SinkSite,
     SkippedSecurityCalleeExpressionKind, SkippedSecurityCalleeReason, SkippedSecurityCalleeSite,
 };
 use fallow_types::security_sinks::{JSX_SPREAD_SINK_PROPS, node_binding_module};
 
 use super::super::ModuleInfoExtractor;
 use super::visit_security_controls::security_control_kind_for_callee;
-use super::visit_source_paths::join_member_path;
+use super::visit_sink_value_reads::{is_log_method_call, reads_only_identifier_values};
+use super::visit_source_paths::{for_each_chain_operand, join_member_path};
 use super::{
-    classify_arg_kind, classify_url_shape, flatten_member_path, is_non_literal_arg,
-    is_static_write_head_headers, is_token_like_security_name, object_key_metadata,
-    object_literal_properties, should_capture_hardcoded_secret_literal, sink_literal_value,
-    static_string_literal_value, unwrap_parens, unwrap_static_expr,
+    classify_arg_kind, classify_url_shape, is_non_literal_arg, is_static_write_head_headers,
+    is_token_like_security_name, object_key_metadata, object_literal_properties,
+    should_capture_hardcoded_secret_literal, sink_literal_value, static_string_literal_value,
+    unwrap_parens, unwrap_static_expr,
 };
 use crate::js_text::JsText;
+use crate::template_usage::StaticSinkValue;
+use canonical_call::{CallArgKind, CallForm, CanonicalCall, ReceiverPath};
+
+#[path = "visit_impl_security_callee_roots.rs"]
+pub mod callee_roots;
+#[path = "canonical_call.rs"]
+pub(super) mod canonical_call;
+#[path = "visit_impl_security_local_callees.rs"]
+mod local_callees;
+#[path = "visit_impl_security_sinks_yaml.rs"]
+mod yaml_sinks;
 
 struct ArgSinkSiteInput<'site, 'ast> {
     callee_path: &'site str,
@@ -46,6 +57,10 @@ struct PushSinkArgInput<'site, 'ast> {
     span: Span,
 }
 
+/// Opaque parameter sink bindings collected before pushing a function scope.
+#[derive(Default)]
+pub(in crate::visitor) struct ParameterSinkBindings(FxHashMap<String, SinkBinding>);
+
 /// What a local binding holds, when that value changes the meaning of a sink.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum SinkBinding {
@@ -60,6 +75,24 @@ enum SinkBinding {
     NodeModuleMember(String),
     /// A `<script>` element (`document.createElement("script")`).
     ScriptElement,
+    /// A shallow-safe function or scalar callback that shadows a library sink.
+    InertFunction {
+        used_globals: local_callees::InertGlobals,
+        from_type_annotation: bool,
+    },
+    /// An object literal, valued by its inert inline methods.
+    InertMethods(local_callees::InertMethodMap),
+    /// A local class, valued by its inert instance and static methods.
+    InertClass {
+        instance_methods: Option<local_callees::InertMethodMap>,
+        static_methods: Option<local_callees::InertMethodMap>,
+    },
+    /// A receiver bound to an instance of a local class with inert methods.
+    InertClassInstance {
+        class_name: String,
+        methods: local_callees::InertMethodMap,
+        from_type_annotation: bool,
+    },
 }
 
 /// Properties of a `<script>` element whose value the browser loads or runs
@@ -68,26 +101,6 @@ const SCRIPT_ELEMENT_CODE_PROPERTIES: &[&str] = &["src", "text", "textContent", 
 
 /// Callee root that names a proven `<script>` element in a sink path.
 const SCRIPT_ELEMENT_ROOT: &str = "HTMLScriptElement";
-
-/// Methods that parse their argument as markup. A call of one of these
-/// methods on an object that the static path cannot flatten
-/// (`document.createRange().createContextualFragment(x)`) still resolves
-/// through [`ModuleInfoExtractor::sink_object_path`].
-const OBJECT_ROOTED_HTML_METHODS: &[&str] = &["createContextualFragment", "insertAdjacentHTML"];
-
-/// Raw SQL methods of a query builder or a database client. A knex builder
-/// chain starts with a call (`db("t").whereRaw(x)`), and a Prisma client often
-/// comes from a call (`getPrisma()`) or a class field (`this.prisma`). A call
-/// of one of these methods also resolves through
-/// [`ModuleInfoExtractor::sink_object_path`], and the matching `*.` rows of
-/// the `sql-injection` matcher then match the path.
-const OBJECT_ROOTED_RAW_SQL_METHODS: &[&str] = &[
-    "whereRaw",
-    "havingRaw",
-    "orderByRaw",
-    "$queryRawUnsafe",
-    "$executeRawUnsafe",
-];
 
 /// Per-module local bindings that re-expose a sink under another name.
 #[derive(Default)]
@@ -106,6 +119,14 @@ pub(in crate::visitor) struct SinkAliasState {
     /// JSX sink props of locals bound to an object literal, keyed by the local
     /// name. A JSX spread of the local (`<div {...props} />`) emits them.
     jsx_spread_object_sinks: FxHashMap<String, Vec<SinkSite>>,
+    /// Sink sites of calls of inert local callees, dropped after the walk
+    /// when the module never compromises the callee or its globals.
+    inert_callee_sinks: Vec<local_callees::InertCalleeSinks>,
+    /// Module-scope non-generic type aliases of pure scalar function types.
+    pure_scalar_fn_type_aliases: FxHashSet<String>,
+    /// The identifier root of each call that captured a sink, for the scope
+    /// check of the semantic pass.
+    callee_roots: Vec<callee_roots::SinkCalleeRoot>,
 }
 
 /// Flatten an `Identifier` or `StaticMemberExpression` callee to a dotted path.
@@ -437,6 +458,89 @@ fn is_metadata_service_literal(value: &str) -> bool {
     value.contains("169.254.169.254") || value.contains("metadata.google.internal")
 }
 
+/// Whether the callee takes `(command, args?, options?)`: `spawn`, `execFile`
+/// or a sync form. `execFile` can also take a trailing callback.
+fn is_spawn_callee(callee_path: &str) -> bool {
+    let name = callee_path.rsplit('.').next().unwrap_or(callee_path);
+    matches!(name, "spawn" | "spawnSync" | "execFile" | "execFileSync")
+}
+
+/// Whether the second argument of a `spawn` or `execFile` call gets the call
+/// options, so that the shell-argument rows can read it. An object literal in
+/// that position is the options object itself, not an argument array. A `spawn`
+/// call with a non-literal command already matches the command row whenever
+/// the options can enable a shell, so its argument array gets no options and
+/// the call gives one candidate.
+fn argument_array_gets_options(callee_path: &str, arguments: &[Argument<'_>]) -> bool {
+    if !is_spawn_callee(callee_path) {
+        return false;
+    }
+    let Some(second) = arguments.get(1).and_then(Argument::as_expression) else {
+        return false;
+    };
+    if matches!(unwrap_static_expr(second), Expression::ObjectExpression(_)) {
+        return false;
+    }
+    let name = callee_path.rsplit('.').next().unwrap_or(callee_path);
+    if !matches!(name, "spawn" | "spawnSync") {
+        return true;
+    }
+    arguments
+        .first()
+        .and_then(Argument::as_expression)
+        .is_some_and(|command| match unwrap_static_expr(command) {
+            Expression::StringLiteral(_) => true,
+            Expression::TemplateLiteral(tpl) => tpl.expressions.is_empty(),
+            _ => false,
+        })
+}
+
+/// The options object of a `spawn(command, args?, options?)` or an
+/// `execFile(file, args?, options?, callback?)` call. An object
+/// literal in the second position is the options object. A second argument
+/// that is not an array or an object literal can be either, so the options
+/// stay unknown when no third argument follows it. An options object with a
+/// duplicate key also stays unknown: the last property wins at runtime, and a
+/// non-literal value of a later duplicate leaves no literal property to read.
+fn spawn_call_options(arguments: &[Argument<'_>]) -> SinkCallOptions {
+    let known = |expr: Option<&Expression<'_>>| match expr {
+        None => yaml_sinks::empty_complete_call_options(),
+        Some(expr) => yaml_sinks::object_call_options(expr),
+    };
+    let Some(second) = arguments.get(1) else {
+        return known(None);
+    };
+    let Some(second) = second.as_expression() else {
+        return yaml_sinks::unknown_call_options();
+    };
+    if matches!(unwrap_static_expr(second), Expression::ObjectExpression(_)) {
+        return known(Some(second));
+    }
+    match arguments.get(2) {
+        Some(third) => third
+            .as_expression()
+            .map_or_else(yaml_sinks::unknown_call_options, |third| known(Some(third))),
+        None if matches!(unwrap_static_expr(second), Expression::ArrayExpression(_)) => known(None),
+        None => yaml_sinks::unknown_call_options(),
+    }
+}
+
+/// Whether an object literal names one static key in more than one property.
+fn has_duplicate_static_key(expr: &Expression<'_>) -> bool {
+    let Expression::ObjectExpression(obj) = unwrap_static_expr(expr) else {
+        return false;
+    };
+    let mut seen = FxHashSet::default();
+    obj.properties.iter().any(|prop| {
+        let ObjectPropertyKind::ObjectProperty(prop) = prop else {
+            return false;
+        };
+        prop.key
+            .static_name()
+            .is_some_and(|key| !seen.insert(key.text().into_owned()))
+    })
+}
+
 fn should_capture_missing_jwt_verify_options(
     callee_path: &str,
     sink_shape: SinkShape,
@@ -460,19 +564,13 @@ fn collect_arg_idents(expr: &Expression<'_>) -> Vec<String> {
     out
 }
 
-fn collect_arg_source_paths(expr: &Expression<'_>) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
-    collect_source_paths_into(expr, &mut out);
-    out
-}
-
 /// The arg-0 URL of a call as a static string literal, for the `secret-to-network`
 /// destination signal (#890). `Some(literal)` when the destination is a plain
 /// string literal or a no-substitution template (almost always intended auth);
 /// `None` when it is dynamic (an interpolated URL, an env-configured base, a
 /// variable) or absent. A dynamic destination is the higher-signal exfil case.
-fn call_url_arg_literal(expr: &CallExpression<'_>) -> Option<String> {
-    match expr.arguments.first()?.as_expression()? {
+fn call_url_arg_literal(arguments: &[Argument<'_>]) -> Option<String> {
+    match arguments.first()?.as_expression()? {
         Expression::StringLiteral(lit) => Some(lit.value.text().into_owned()),
         Expression::TemplateLiteral(tpl) if tpl.expressions.is_empty() => {
             tpl.quasis.first().map(|q| q.value.raw.to_string())
@@ -484,134 +582,6 @@ fn call_url_arg_literal(expr: &CallExpression<'_>) -> Option<String> {
 fn push_ident(name: &str, out: &mut Vec<String>) {
     if !out.iter().any(|n| n == name) {
         out.push(name.to_string());
-    }
-}
-
-fn push_source_path(path: String, out: &mut Vec<String>) {
-    if !out.iter().any(|existing| existing == &path) {
-        out.push(path);
-    }
-}
-
-fn push_member_source_paths(path: &str, out: &mut Vec<String>) {
-    // A public env var is build-inlined, not a secret source; record neither the
-    // full path nor the `process.env` / `import.meta.env` object prefix (#890).
-    if fallow_types::extract::is_public_env_path(path) {
-        return;
-    }
-    push_source_path(path.to_string(), out);
-    if let Some((object, _)) = path.rsplit_once('.') {
-        push_source_path(object.to_string(), out);
-    }
-}
-
-/// Collect secret source paths from a `StaticMemberExpression`: flatten the
-/// member path and push it (and its source prefixes), then recurse into the
-/// object. #890: a public env read (`process.env.NEXT_PUBLIC_*`) contributes no
-/// secret source, and returns before recursing so the bare `process.env` /
-/// `import.meta.env` object is not re-pushed as a source and defeat the
-/// exclusion.
-fn collect_static_member_source_path(
-    expr: &Expression<'_>,
-    member: &StaticMemberExpression<'_>,
-    out: &mut Vec<String>,
-) {
-    if let Some(path) = flatten_member_path(expr) {
-        if fallow_types::extract::is_public_env_path(&path) {
-            return;
-        }
-        push_member_source_paths(&path, out);
-    }
-    collect_source_paths_into(&member.object, out);
-}
-
-fn collect_source_paths_into(expr: &Expression<'_>, out: &mut Vec<String>) {
-    match expr {
-        Expression::ParenthesizedExpression(paren) => {
-            collect_source_paths_into(&paren.expression, out);
-        }
-        Expression::TSAsExpression(ts_as) => {
-            collect_source_paths_into(&ts_as.expression, out);
-        }
-        Expression::TSSatisfiesExpression(ts_sat) => {
-            collect_source_paths_into(&ts_sat.expression, out);
-        }
-        Expression::TSNonNullExpression(ts_non_null) => {
-            collect_source_paths_into(&ts_non_null.expression, out);
-        }
-        Expression::StaticMemberExpression(member) => {
-            collect_static_member_source_path(expr, member, out);
-        }
-        Expression::ComputedMemberExpression(member) => {
-            collect_source_paths_into(&member.object, out);
-            collect_source_paths_into(&member.expression, out);
-        }
-        Expression::BinaryExpression(bin) => collect_binary_source_paths(bin, out),
-        Expression::LogicalExpression(logical) => collect_logical_source_paths(logical, out),
-        Expression::ConditionalExpression(cond) => collect_conditional_source_paths(cond, out),
-        Expression::SequenceExpression(seq) => collect_sequence_source_paths(seq, out),
-        Expression::TemplateLiteral(tpl) => collect_template_source_paths(tpl, out),
-        Expression::AwaitExpression(await_expr) => {
-            collect_source_paths_into(&await_expr.argument, out);
-        }
-        Expression::UnaryExpression(unary) => collect_source_paths_into(&unary.argument, out),
-        Expression::CallExpression(call) => collect_call_source_paths(call, out),
-        Expression::ObjectExpression(obj) => collect_object_source_paths(obj, out),
-        Expression::ArrayExpression(array) => collect_array_source_paths(array, out),
-        _ => {}
-    }
-}
-
-fn collect_binary_source_paths(bin: &BinaryExpression<'_>, out: &mut Vec<String>) {
-    collect_source_paths_into(&bin.left, out);
-    collect_source_paths_into(&bin.right, out);
-}
-
-fn collect_logical_source_paths(logical: &LogicalExpression<'_>, out: &mut Vec<String>) {
-    collect_source_paths_into(&logical.left, out);
-    collect_source_paths_into(&logical.right, out);
-}
-
-fn collect_conditional_source_paths(cond: &ConditionalExpression<'_>, out: &mut Vec<String>) {
-    collect_source_paths_into(&cond.test, out);
-    collect_source_paths_into(&cond.consequent, out);
-    collect_source_paths_into(&cond.alternate, out);
-}
-
-fn collect_sequence_source_paths(seq: &SequenceExpression<'_>, out: &mut Vec<String>) {
-    for expr in &seq.expressions {
-        collect_source_paths_into(expr, out);
-    }
-}
-
-fn collect_template_source_paths(tpl: &TemplateLiteral<'_>, out: &mut Vec<String>) {
-    for expr in &tpl.expressions {
-        collect_source_paths_into(expr, out);
-    }
-}
-
-fn collect_call_source_paths(call: &CallExpression<'_>, out: &mut Vec<String>) {
-    collect_source_paths_into(&call.callee, out);
-    for arg in &call.arguments {
-        if let Some(arg_expr) = arg.as_expression() {
-            collect_source_paths_into(arg_expr, out);
-        }
-    }
-}
-
-fn collect_object_source_paths(obj: &ObjectExpression<'_>, out: &mut Vec<String>) {
-    for prop in &obj.properties {
-        if let ObjectPropertyKind::ObjectProperty(prop) = prop {
-            collect_source_paths_into(&prop.value, out);
-        }
-    }
-}
-
-fn collect_array_source_paths(array: &ArrayExpression<'_>, out: &mut Vec<String>) {
-    for element in &array.elements {
-        if let Some(element_expr) = element.as_expression() {
-            collect_source_paths_into(element_expr, out);
-        }
     }
 }
 
@@ -643,6 +613,11 @@ fn collect_idents_into(expr: &Expression<'_>, out: &mut Vec<String>) {
         Expression::CallExpression(call) => collect_call_idents(call, out),
         Expression::ObjectExpression(obj) => collect_object_idents(obj, out),
         Expression::ArrayExpression(array) => collect_array_idents(array, out),
+        Expression::ChainExpression(chain) => {
+            for_each_chain_operand(chain, |operand| {
+                collect_idents_into(operand, out);
+            });
+        }
         _ => {}
     }
 }
@@ -690,12 +665,19 @@ fn collect_object_idents(obj: &ObjectExpression<'_>, out: &mut Vec<String>) {
             ObjectPropertyKind::ObjectProperty(prop) => {
                 // A computed key carries data too: `{ [name]: value }` writes a
                 // header or field whose name comes from `name`.
-                if prop.computed
+                if prop.key.is_computed()
                     && let Some(key) = prop.key.as_expression()
                 {
                     collect_idents_into(key, out);
                 }
                 collect_idents_into(&prop.value, out);
+            }
+            ObjectPropertyKind::MethodProperty(prop) => {
+                if prop.key.is_computed()
+                    && let Some(key) = prop.key.as_expression()
+                {
+                    collect_idents_into(key, out);
+                }
             }
             ObjectPropertyKind::SpreadProperty(spread) => {
                 collect_idents_into(&spread.argument, out);
@@ -725,18 +707,23 @@ impl ModuleInfoExtractor {
             callee_path: "RegExp.redos".to_string(),
             arg_index: 0,
             arg_is_non_literal: true,
-            arg_kind: classify_arg_kind(input_expr),
+            arg_kind: classify_arg_kind(input_expr, &|root, props| {
+                self.is_allowed_optional_source_read(root, props)
+            }),
             arg_literal: None,
             regex_pattern: Some(pattern),
             object_properties: Vec::new(),
             object_property_keys: Vec::new(),
             object_property_keys_complete: false,
             arg_idents: collect_arg_idents(input_expr),
-            arg_source_paths: collect_arg_source_paths(input_expr),
+            arg_source_paths: self.collect_arg_source_paths_with_params(input_expr),
+            arg_reads_only_identifiers: false,
             span_start: expr.span.start,
             span_end: expr.span.end,
             url_arg_literal: None,
             url_shape: None,
+            call_options: None,
+            callee_root_local: false,
         });
     }
 
@@ -753,6 +740,12 @@ impl ModuleInfoExtractor {
     }
 
     pub(super) fn capture_security_call_sites(&mut self, expr: &CallExpression<'_>) {
+        if self
+            .flags
+            .contains(crate::visitor::VisitorFlags::SKIP_SECURITY)
+        {
+            return;
+        }
         self.capture_redos_regex_sink(expr);
         self.capture_declarative_validation_control(expr);
         self.capture_call_sink(expr);
@@ -795,12 +788,16 @@ impl ModuleInfoExtractor {
             url_arg_literal,
             span,
         } = input;
-        let arg_literal = self.static_sink_literal_value(arg_expr);
-        // A path built only from trusted module-relative bases and literal
-        // segments is treated like a literal (issue #3711).
-        let arg_is_non_literal = arg_literal.is_none()
+        let arg_value = self.static_sink_value(arg_expr);
+        // A static string too long to keep has no literal text, but it is
+        // not a dynamic argument.
+        let arg_is_static = arg_value.is_some();
+        let arg_literal = arg_value.and_then(StaticSinkValue::known);
+        // A value built only from literals, constants and trusted path bases
+        // is treated like a literal (issues #3711 and #5399).
+        let arg_is_non_literal = !arg_is_static
             && is_non_literal_arg(arg_expr)
-            && !self.is_trusted_static_path_expr(arg_expr);
+            && self.fixed_value_trust(arg_expr).is_none();
         if arg_is_non_literal
             && should_skip_clamped_resource_amplification_arg(
                 callee_path,
@@ -856,7 +853,9 @@ impl ModuleInfoExtractor {
             arg_index,
             arg_is_non_literal,
             arg_kind: if arg_is_non_literal {
-                classify_arg_kind(arg_expr)
+                classify_arg_kind(arg_expr, &|root, props| {
+                    self.is_allowed_optional_source_read(root, props)
+                })
             } else {
                 SinkArgKind::Literal
             },
@@ -870,10 +869,15 @@ impl ModuleInfoExtractor {
                 Vec::new()
             },
             arg_source_paths: if arg_is_non_literal {
-                collect_arg_source_paths(arg_expr)
+                self.collect_arg_source_paths_with_params(arg_expr)
             } else {
                 Vec::new()
             },
+            arg_reads_only_identifiers: arg_is_non_literal
+                && is_log_method_call(callee_path)
+                && reads_only_identifier_values(arg_expr, &|root, props| {
+                    self.is_allowed_optional_source_read(root, props)
+                }),
             regex_pattern: None,
             span_start: span.start,
             span_end: span.end,
@@ -883,33 +887,32 @@ impl ModuleInfoExtractor {
             } else {
                 None
             },
+            call_options: None,
+            callee_root_local: false,
         }
     }
 
     fn capture_call_sink(&mut self, expr: &CallExpression<'_>) {
-        let Some(callee_path) = self.call_sink_callee_path(&expr.callee) else {
+        let Some(call) =
+            self.canonical_call(&expr.callee, &expr.arguments, CallForm::Call, expr.span)
+        else {
             self.record_unresolved_call_sink(expr);
             return;
         };
-        self.capture_security_control_call(&callee_path, expr.span);
-        let sink_shape = if callee_path.contains('.') {
-            SinkShape::MemberCall
-        } else {
-            SinkShape::Call
-        };
-        self.capture_call_sink_args(expr, &callee_path, sink_shape);
-        self.capture_function_body_after_spread(
-            &callee_path,
-            sink_shape,
-            &expr.arguments,
-            expr.span,
-        );
-        self.capture_set_attribute_sink(expr, &callee_path);
-        if should_capture_missing_jwt_verify_options(&callee_path, sink_shape, expr.arguments.len())
-        {
+        // A `this.m(x)` call is no security control: the method is the code
+        // of the enclosing class or of its base.
+        if !call.receiver.is_own_member() {
+            self.capture_security_control_call(&call.path, expr.span);
+        }
+        let inert_match = self.inert_local_callee(&call.receiver, &expr.arguments);
+        let sinks_before = self.security_sinks.len();
+        let sink_shape = call.sink_shape();
+        self.capture_canonical_call_args(&call);
+        self.capture_set_attribute_sink(expr, &call.path);
+        if should_capture_missing_jwt_verify_options(&call.path, sink_shape, expr.arguments.len()) {
             self.security_sinks.push(SinkSite {
                 sink_shape,
-                callee_path,
+                callee_path: call.path.clone(),
                 arg_index: 2,
                 arg_is_non_literal: false,
                 arg_kind: SinkArgKind::Object,
@@ -919,12 +922,19 @@ impl ModuleInfoExtractor {
                 object_property_keys_complete: true,
                 arg_idents: Vec::new(),
                 arg_source_paths: Vec::new(),
+                arg_reads_only_identifiers: false,
                 regex_pattern: None,
                 span_start: expr.span.start,
                 span_end: expr.span.end,
                 url_arg_literal: None,
                 url_shape: None,
+                call_options: None,
+                callee_root_local: false,
             });
+        }
+        self.record_sink_callee_root(&expr.callee, expr.span, sinks_before);
+        if let Some(matched) = inert_match {
+            self.defer_inert_callee_sinks(matched, sinks_before);
         }
     }
 
@@ -940,44 +950,75 @@ impl ModuleInfoExtractor {
         self.record_skipped_security_callee(&expr.callee, reason);
     }
 
-    fn capture_call_sink_args(
-        &mut self,
-        expr: &CallExpression<'_>,
-        callee_path: &str,
-        sink_shape: SinkShape,
-    ) {
+    /// Capture one sink site per admitted argument of a call or a `new`
+    /// expression, and the Function constructor body after a spread.
+    fn capture_canonical_call_args(&mut self, call: &CanonicalCall<'_, '_>) {
+        let callee_path = call.path.as_str();
+        let sink_shape = call.sink_shape();
         // The arg-0 URL literal is captured once per call so secret-to-network
         // findings can carry a destination-host signal on the arg-1 sink.
-        let url_arg_literal = call_url_arg_literal(expr);
-        for (index, arg) in expr.arguments.iter().enumerate() {
-            let Some(arg_expr) = arg.as_expression() else {
+        let url_arg_literal = match call.form {
+            CallForm::Call => call_url_arg_literal(call.arguments),
+            CallForm::New => None,
+        };
+        let mut call_options = if call.form == CallForm::Call {
+            if is_spawn_callee(callee_path) {
+                Some(Box::new(spawn_call_options(call.arguments)))
+            } else {
+                yaml_sinks::yaml_load_call_options_for_callee(callee_path, call.arguments)
+            }
+        } else {
+            None
+        };
+        let args_get_options =
+            call_options.is_some() && argument_array_gets_options(callee_path, call.arguments);
+        for arg in call.args() {
+            if arg.kind == CallArgKind::Spread {
                 continue;
-            };
-            let Ok(arg_index) = u32::try_from(index) else {
-                continue;
-            };
+            }
+            let (arg_index, arg_expr) = (arg.index, arg.expr);
             if callee_path.ends_with(".writeHead")
                 && matches!(arg_index, 1 | 2)
                 && is_static_write_head_headers(arg_expr)
             {
                 continue;
             }
+            let pushed_before = self.security_sinks.len();
             self.push_security_sink_arg(PushSinkArgInput {
                 callee_path,
                 sink_shape,
                 arg_index,
                 arg_expr,
                 url_arg_literal: url_arg_literal.clone(),
-                span: expr.span,
+                span: call.span,
             });
+            // The command and the argument array both get the options: with
+            // `shell: true`, the shell also parses each argument.
+            let gets_options = arg_index == 0 || (arg_index == 1 && args_get_options);
+            if gets_options && let Some(site) = self.security_sinks.get_mut(pushed_before) {
+                site.call_options = if arg_index == 0 {
+                    call_options.clone()
+                } else {
+                    call_options.take()
+                };
+            }
         }
+        self.capture_function_body_after_spread(callee_path, sink_shape, call.arguments, call.span);
     }
 
-    /// Capture constructor-call sink sites. This is intentionally separate from
-    /// call capture because oxc represents `new Function("...")` as a
-    /// `NewExpression`, not a `CallExpression`.
+    /// Capture constructor-call sink sites. oxc represents `new F(x)` as a
+    /// `NewExpression`, so the visitor calls this hook apart from the call
+    /// hook. Both read the same [`CanonicalCall`].
     pub(super) fn capture_new_expression_sink(&mut self, expr: &NewExpression<'_>) {
-        let Some(callee_path) = self.security_callee_path(&expr.callee) else {
+        if self
+            .flags
+            .contains(crate::visitor::VisitorFlags::SKIP_SECURITY)
+        {
+            return;
+        }
+        let Some(call) =
+            self.canonical_call(&expr.callee, &expr.arguments, CallForm::New, expr.span)
+        else {
             if contains_computed_member(&expr.callee) {
                 self.record_skipped_security_callee(
                     &expr.callee,
@@ -986,28 +1027,9 @@ impl ModuleInfoExtractor {
             }
             return;
         };
-        for (index, arg) in expr.arguments.iter().enumerate() {
-            let Some(arg_expr) = arg.as_expression() else {
-                continue;
-            };
-            let Ok(arg_index) = u32::try_from(index) else {
-                continue;
-            };
-            self.push_security_sink_arg(PushSinkArgInput {
-                callee_path: &callee_path,
-                sink_shape: SinkShape::NewExpression,
-                arg_index,
-                arg_expr,
-                url_arg_literal: None,
-                span: expr.span,
-            });
-        }
-        self.capture_function_body_after_spread(
-            &callee_path,
-            SinkShape::NewExpression,
-            &expr.arguments,
-            expr.span,
-        );
+        let sinks_before = self.security_sinks.len();
+        self.capture_canonical_call_args(&call);
+        self.record_sink_callee_root(&expr.callee, expr.span, sinks_before);
     }
 
     /// The Function constructor takes its code as the last argument. When a
@@ -1051,6 +1073,12 @@ impl ModuleInfoExtractor {
         expr: &Expression<'_>,
         span: Span,
     ) {
+        if self
+            .flags
+            .contains(crate::visitor::VisitorFlags::SKIP_SECURITY)
+        {
+            return;
+        }
         if !is_token_like_security_name(context_name)
             || !super::expression_contains_math_random_call(expr)
         {
@@ -1068,11 +1096,14 @@ impl ModuleInfoExtractor {
             object_property_keys_complete: false,
             arg_idents: vec![context_name.to_string()],
             arg_source_paths: Vec::new(),
+            arg_reads_only_identifiers: false,
             regex_pattern: None,
             span_start: span.start,
             span_end: span.end,
             url_arg_literal: None,
             url_shape: None,
+            call_options: None,
+            callee_root_local: false,
         });
     }
 
@@ -1082,6 +1113,12 @@ impl ModuleInfoExtractor {
         expr: &Expression<'_>,
         span: Span,
     ) {
+        if self
+            .flags
+            .contains(crate::visitor::VisitorFlags::SKIP_SECURITY)
+        {
+            return;
+        }
         let Some(value) = static_string_literal_value(expr) else {
             return;
         };
@@ -1101,10 +1138,13 @@ impl ModuleInfoExtractor {
             object_property_keys_complete: false,
             arg_idents: vec![context_name.to_string()],
             arg_source_paths: Vec::new(),
+            arg_reads_only_identifiers: false,
             span_start: span.start,
             span_end: span.end,
             url_arg_literal: None,
             url_shape: None,
+            call_options: None,
+            callee_root_local: false,
         });
     }
 
@@ -1114,6 +1154,12 @@ impl ModuleInfoExtractor {
     /// security signal. A target whose object cannot be flattened increments
     /// the blind-spot counter.
     pub(super) fn capture_member_assign_sink(&mut self, expr: &AssignmentExpression<'_>) {
+        if self
+            .flags
+            .contains(crate::visitor::VisitorFlags::SKIP_SECURITY)
+        {
+            return;
+        }
         let callee_path = match &expr.left {
             AssignmentTarget::StaticMemberExpression(member) => self
                 .script_element_assign_path(&member.object, member.property.name.as_str())
@@ -1128,8 +1174,9 @@ impl ModuleInfoExtractor {
         let Some(callee_path) = callee_path else {
             return;
         };
-        let arg_literal = self.static_sink_literal_value(&expr.right);
-        let arg_is_non_literal = arg_literal.is_none() && is_non_literal_arg(&expr.right);
+        let arg_value = self.static_sink_value(&expr.right);
+        let arg_is_non_literal = arg_value.is_none() && is_non_literal_arg(&expr.right);
+        let arg_literal = arg_value.and_then(StaticSinkValue::known);
         if !should_capture_member_assign_sink(
             &callee_path,
             arg_literal.as_ref(),
@@ -1167,10 +1214,7 @@ impl ModuleInfoExtractor {
         object: &Expression<'_>,
         property: &str,
     ) -> Option<String> {
-        let object_path = self
-            .static_callee_path(object)
-            .or_else(|| self.sink_object_path(object));
-        let Some(object_path) = object_path else {
+        let Some(object_path) = self.receiver_path(object).map(|receiver| receiver.path) else {
             self.record_skipped_security_callee(
                 object,
                 SkippedSecurityCalleeReason::UnsupportedAssignmentObject,
@@ -1213,7 +1257,7 @@ impl ModuleInfoExtractor {
 
     /// Resolve a callee to the dotted path the catalogue matches.
     ///
-    /// On top of [`Self::static_callee_path`], this maps a global-object prefix
+    /// On top of the static receiver path of [`Self::receiver_path`], this maps a global-object prefix
     /// on a code-executing global (`window.eval`) and a local alias of one
     /// (`const e = eval; e(code)`) to the bare global. A binding of a Node.js
     /// built-in module in
@@ -1225,7 +1269,15 @@ impl ModuleInfoExtractor {
     /// `import { promises as fsp } from "node:fs"`). `node:fs.promises.<member>`
     /// becomes `node:fs.<member>`, the path of an `fs/promises` import.
     fn security_callee_path(&self, expr: &Expression<'_>) -> Option<String> {
-        let path = normalize_global_code_exec_path(self.static_callee_path(expr)?);
+        let receiver = self.receiver_path(expr)?;
+        receiver
+            .is_static()
+            .then(|| self.resolve_static_callee_path(receiver.path))
+    }
+
+    /// Resolve a static callee path (see [`Self::security_callee_path`]).
+    fn resolve_static_callee_path(&self, path: String) -> String {
+        let path = normalize_global_code_exec_path(path);
         let (root, rest) = match path.split_once('.') {
             Some((root, rest)) => (root, Some(rest)),
             None => (path.as_str(), None),
@@ -1246,7 +1298,7 @@ impl ModuleInfoExtractor {
             }
             _ => None,
         };
-        Some(resolved.unwrap_or(path))
+        resolved.unwrap_or(path)
     }
 
     /// The sink binding that the innermost binding of `name` holds. A
@@ -1270,13 +1322,30 @@ impl ModuleInfoExtractor {
     /// Open the alias frames that match a new `nested_declaration_stack`
     /// frame: the `require` aliases and the code-exec aliases.
     pub(super) fn push_scoped_alias_frames(&mut self) {
-        self.scoped_require_aliases.push(FxHashSet::default());
-        self.sink_aliases.scoped_bindings.push(FxHashMap::default());
+        self.push_scoped_alias_frames_with_sink_bindings(ParameterSinkBindings::default());
+    }
+
+    pub(super) fn push_scoped_alias_frames_with_sink_bindings(
+        &mut self,
+        bindings: ParameterSinkBindings,
+    ) {
+        self.scoped_require_aliases.push(FxHashMap::default());
+        if !self
+            .flags
+            .contains(crate::visitor::VisitorFlags::SKIP_SECURITY)
+        {
+            self.sink_aliases.scoped_bindings.push(bindings.0);
+        }
     }
 
     pub(super) fn pop_scoped_alias_frames(&mut self) {
         self.scoped_require_aliases.pop();
-        self.sink_aliases.scoped_bindings.pop();
+        if !self
+            .flags
+            .contains(crate::visitor::VisitorFlags::SKIP_SECURITY)
+        {
+            self.sink_aliases.scoped_bindings.pop();
+        }
     }
 
     /// Open the scope of a `catch` clause that binds `names`.
@@ -1293,129 +1362,23 @@ impl ModuleInfoExtractor {
             .any(|names| names.contains(name))
     }
 
+    /// The count of enclosing catch clauses.
+    pub(in crate::visitor) fn catch_scope_depth(&self) -> usize {
+        self.sink_aliases.catch_param_names.len()
+    }
+
+    /// Whether a catch clause inside the first `depth` enclosing ones binds
+    /// `name`.
+    pub(in crate::visitor) fn is_catch_param_name_since(&self, depth: usize, name: &str) -> bool {
+        self.sink_aliases
+            .catch_param_names
+            .get(depth..)
+            .is_some_and(|scopes| scopes.iter().any(|names| names.contains(name)))
+    }
+
     pub(super) fn pop_catch_clause_scope(&mut self) {
         self.pop_direct_object_binding_scope();
         self.sink_aliases.catch_param_names.pop();
-    }
-
-    /// Flatten a callee or assignment object to a dotted path.
-    ///
-    /// Accepts identifiers, static members, computed members whose key folds to
-    /// a constant string (`win["ev" + "al"]`), and the indirect-call sequence
-    /// `(0, eval)` whose leading expressions are literals. Anything else is
-    /// `None`, and the caller records a blind spot.
-    fn static_callee_path(&self, expr: &Expression<'_>) -> Option<String> {
-        let mut properties: Vec<Cow<'_, str>> = Vec::new();
-        let mut expr = expr;
-        let root = loop {
-            crate::cost::walk_step();
-            match unwrap_parens(expr) {
-                Expression::Identifier(ident) => break ident.name.as_str(),
-                Expression::StaticMemberExpression(member) => {
-                    properties.push(Cow::Borrowed(member.property.name.as_str()));
-                    expr = &member.object;
-                }
-                Expression::ComputedMemberExpression(member) => {
-                    properties.push(Cow::Owned(self.static_property_key(&member.expression)?));
-                    expr = &member.object;
-                }
-                Expression::SequenceExpression(seq) if properties.is_empty() => {
-                    let (last, leading) = seq.expressions.split_last()?;
-                    if !leading
-                        .iter()
-                        .all(|item| sink_literal_value(item).is_some())
-                    {
-                        return None;
-                    }
-                    expr = last;
-                }
-                _ => return None,
-            }
-        };
-        Some(join_member_path(root, &properties))
-    }
-
-    /// Flatten the object of a member sink to a dotted path when
-    /// [`Self::static_callee_path`] cannot: a `this` root, TypeScript
-    /// wrappers (`el!`, `el as T`), optional chains (`a?.b`) and calls, which
-    /// keep a `()` suffix (`document.createRange()`). Only member-assign
-    /// objects, [`OBJECT_ROOTED_HTML_METHODS`] and
-    /// [`OBJECT_ROOTED_RAW_SQL_METHODS`] use this path, so call rows with
-    /// broad patterns do not see these roots.
-    fn sink_object_path(&self, expr: &Expression<'_>) -> Option<String> {
-        let mut segments: Vec<String> = Vec::new();
-        let mut calls = 0_usize;
-        let mut expr = expr;
-        loop {
-            crate::cost::walk_step();
-            let (segment, next): (Cow<'_, str>, Option<&Expression<'_>>) =
-                match unwrap_static_expr(expr) {
-                    Expression::Identifier(ident) => (Cow::Borrowed(ident.name.as_str()), None),
-                    Expression::ThisExpression(_) => (Cow::Borrowed("this"), None),
-                    Expression::StaticMemberExpression(member) => (
-                        Cow::Borrowed(member.property.name.as_str()),
-                        Some(&member.object),
-                    ),
-                    Expression::ComputedMemberExpression(member) => (
-                        Cow::Owned(self.static_property_key(&member.expression)?),
-                        Some(&member.object),
-                    ),
-                    Expression::CallExpression(call) => {
-                        calls += 1;
-                        expr = &call.callee;
-                        continue;
-                    }
-                    Expression::ChainExpression(chain) => match &chain.expression {
-                        ChainElement::StaticMemberExpression(member) => (
-                            Cow::Borrowed(member.property.name.as_str()),
-                            Some(&member.object),
-                        ),
-                        ChainElement::ComputedMemberExpression(member) => (
-                            Cow::Owned(self.static_property_key(&member.expression)?),
-                            Some(&member.object),
-                        ),
-                        ChainElement::CallExpression(call) => {
-                            calls += 1;
-                            expr = &call.callee;
-                            continue;
-                        }
-                        ChainElement::TSNonNullExpression(non_null) => {
-                            expr = &non_null.expression;
-                            continue;
-                        }
-                        ChainElement::PrivateFieldExpression(_) => return None,
-                    },
-                    _ => return None,
-                };
-            let mut segment = segment.into_owned();
-            for _ in 0..calls {
-                segment.push_str("()");
-            }
-            calls = 0;
-            segments.push(segment);
-            match next {
-                Some(object) => expr = object,
-                None => break,
-            }
-        }
-        segments.reverse();
-        Some(segments.join("."))
-    }
-
-    /// The callee path of a call sink. A method in
-    /// [`OBJECT_ROOTED_HTML_METHODS`] or [`OBJECT_ROOTED_RAW_SQL_METHODS`]
-    /// also resolves on an object that only [`Self::sink_object_path`] can
-    /// flatten.
-    fn call_sink_callee_path(&self, callee: &Expression<'_>) -> Option<String> {
-        self.security_callee_path(callee).or_else(|| {
-            let method = super::visit_helpers::terminal_static_member_name(callee)?;
-            if !OBJECT_ROOTED_HTML_METHODS.contains(&method)
-                && !OBJECT_ROOTED_RAW_SQL_METHODS.contains(&method)
-            {
-                return None;
-            }
-            self.sink_object_path(callee)
-        })
     }
 
     /// A computed property key that folds to a constant identifier-like string.
@@ -1450,6 +1413,12 @@ impl ModuleInfoExtractor {
     }
 
     pub(super) fn record_sink_alias_bindings(&mut self, name: &str, init: &Expression<'_>) {
+        if self
+            .flags
+            .contains(crate::visitor::VisitorFlags::SKIP_SECURITY)
+        {
+            return;
+        }
         let binding = self.sink_binding_of_value(name, init);
         if let Some(bindings) = self.declaration_sink_bindings(name) {
             set_sink_binding(bindings, name, binding);
@@ -1464,7 +1433,21 @@ impl ModuleInfoExtractor {
         pattern: &ObjectPattern<'_>,
         init: &Expression<'_>,
     ) {
-        let module = self.node_binding_module_of_require(init);
+        if self
+            .flags
+            .contains(crate::visitor::VisitorFlags::SKIP_SECURITY)
+        {
+            return;
+        }
+        let module = self.node_binding_module_of_require(init).or_else(|| {
+            let Expression::Identifier(ident) = unwrap_static_expr(init) else {
+                return None;
+            };
+            match self.sink_binding(ident.name.as_str()) {
+                Some(SinkBinding::NodeModule(module)) => Some(module.clone()),
+                _ => None,
+            }
+        });
         for property in &pattern.properties {
             let BindingPattern::BindingIdentifier(local) = &property.value else {
                 continue;
@@ -1485,6 +1468,12 @@ impl ModuleInfoExtractor {
     /// Record a named ES import of a Node.js built-in module
     /// (`import { runInContext as run } from "node:vm"`).
     pub(super) fn record_import_sink_binding(&mut self, source: &str, imported: &str, local: &str) {
+        if self
+            .flags
+            .contains(crate::visitor::VisitorFlags::SKIP_SECURITY)
+        {
+            return;
+        }
         if let Some(module) = node_binding_module(source) {
             self.sink_aliases.bindings.insert(
                 local.to_string(),
@@ -1508,6 +1497,12 @@ impl ModuleInfoExtractor {
         local: &str,
         is_type_only: bool,
     ) {
+        if self
+            .flags
+            .contains(crate::visitor::VisitorFlags::SKIP_SECURITY)
+        {
+            return;
+        }
         self.record_dompurify_import_binding(source, local, is_type_only);
         if is_type_only {
             return;
@@ -1528,7 +1523,11 @@ impl ModuleInfoExtractor {
     /// frame that declares the name, or at module scope for an undeclared
     /// name.
     pub(super) fn record_sink_assignment_binding(&mut self, name: &str, value: &Expression<'_>) {
-        if self.namespace_depth > 0 {
+        if self
+            .flags
+            .contains(crate::visitor::VisitorFlags::SKIP_SECURITY)
+            || self.namespace_depth > 0
+        {
             return;
         }
         let binding = self.sink_binding_of_value(name, value);
@@ -1571,10 +1570,17 @@ impl ModuleInfoExtractor {
 
     /// The sink binding that a value gives to `name`: an alias of a
     /// code-executing global or of a Node.js module binding, a `require()` of
-    /// a module in [`NODE_BINDING_MODULES`](fallow_types::security_sinks::NODE_BINDING_MODULES), or a new `<script>` element.
+    /// a module in [`NODE_BINDING_MODULES`](fallow_types::security_sinks::NODE_BINDING_MODULES), a new `<script>` element, or an
+    /// inert local function or object.
     fn sink_binding_of_value(&self, name: &str, value: &Expression<'_>) -> Option<SinkBinding> {
         if is_create_script_element_call(value) {
             return Some(SinkBinding::ScriptElement);
+        }
+        if let Some(binding) = local_callees::inert_value_binding(value) {
+            return Some(binding);
+        }
+        if let Some(binding) = self.inert_new_class_binding(value) {
+            return Some(binding);
         }
         if let Some(module) = self.node_binding_module_of_require(value) {
             return Some(SinkBinding::NodeModule(module));
@@ -1669,7 +1675,9 @@ impl ModuleInfoExtractor {
             arg_index: 0,
             arg_is_non_literal,
             arg_kind: if arg_is_non_literal {
-                classify_arg_kind(&expr.right)
+                classify_arg_kind(&expr.right, &|root, props| {
+                    self.is_allowed_optional_source_read(root, props)
+                })
             } else {
                 SinkArgKind::Literal
             },
@@ -1683,10 +1691,11 @@ impl ModuleInfoExtractor {
                 Vec::new()
             },
             arg_source_paths: if arg_is_non_literal {
-                collect_arg_source_paths(&expr.right)
+                self.collect_arg_source_paths_with_params(&expr.right)
             } else {
                 Vec::new()
             },
+            arg_reads_only_identifiers: false,
             regex_pattern: None,
             span_start: expr.span.start,
             span_end: expr.span.end,
@@ -1696,24 +1705,33 @@ impl ModuleInfoExtractor {
             } else {
                 None
             },
+            call_options: None,
+            callee_root_local: false,
         });
     }
 
     /// Capture a tagged-template sink site (e.g. ``sql`...${x}...` ``). Only
     /// templates with at least one substitution are captured.
     pub(super) fn capture_tagged_template_sink(&mut self, expr: &TaggedTemplateExpression<'_>) {
+        if self
+            .flags
+            .contains(crate::visitor::VisitorFlags::SKIP_SECURITY)
+        {
+            return;
+        }
         if expr.quasi.expressions.is_empty() {
             return;
         }
-        let Some(callee_path) = flatten_callee_path(&expr.tag) else {
+        let Some(callee_path) = self.receiver_path(&expr.tag).map(|receiver| receiver.path) else {
             return;
         };
         let mut arg_idents: Vec<String> = Vec::new();
         let mut arg_source_paths: Vec<String> = Vec::new();
         for substitution in &expr.quasi.expressions {
             collect_idents_into(substitution, &mut arg_idents);
-            collect_source_paths_into(substitution, &mut arg_source_paths);
+            self.collect_source_paths_with_params_into(substitution, &mut arg_source_paths);
         }
+        self.apply_param_object_sources(&mut arg_source_paths);
         self.security_sinks.push(SinkSite {
             sink_shape: SinkShape::TaggedTemplate,
             callee_path,
@@ -1728,11 +1746,14 @@ impl ModuleInfoExtractor {
             object_property_keys_complete: false,
             arg_idents,
             arg_source_paths,
+            arg_reads_only_identifiers: false,
             regex_pattern: None,
             span_start: expr.span.start,
             span_end: expr.span.end,
             url_arg_literal: None,
             url_shape: None,
+            call_options: None,
+            callee_root_local: false,
         });
     }
 
@@ -1741,6 +1762,12 @@ impl ModuleInfoExtractor {
     /// value are captured; the empty `{}` form yields no expression and is
     /// skipped without an explicit arm.
     pub(super) fn capture_jsx_attr_sink(&mut self, attr: &JSXAttribute<'_>) {
+        if self
+            .flags
+            .contains(crate::visitor::VisitorFlags::SKIP_SECURITY)
+        {
+            return;
+        }
         let JSXAttributeName::Identifier(name) = &attr.name else {
             return;
         };
@@ -1759,6 +1786,12 @@ impl ModuleInfoExtractor {
     /// (`<div {...{ dangerouslySetInnerHTML: x }} />`) or a local bound to one
     /// (`<div {...props} />`). The spread is the same as writing the props.
     pub(super) fn capture_jsx_spread_sink(&mut self, spread: &JSXSpreadAttribute<'_>) {
+        if self
+            .flags
+            .contains(crate::visitor::VisitorFlags::SKIP_SECURITY)
+        {
+            return;
+        }
         match unwrap_parens(&spread.argument) {
             Expression::ObjectExpression(obj) => {
                 for prop in &obj.properties {
@@ -1833,18 +1866,23 @@ impl ModuleInfoExtractor {
             callee_path: name.to_string(),
             arg_index: 0,
             arg_is_non_literal: true,
-            arg_kind: classify_arg_kind(value_expr),
+            arg_kind: classify_arg_kind(value_expr, &|root, props| {
+                self.is_allowed_optional_source_read(root, props)
+            }),
             arg_literal: None,
             object_properties: object_literal_properties(value_expr),
             object_property_keys: object_keys.keys,
             object_property_keys_complete: object_keys.complete,
             arg_idents: collect_arg_idents(value_expr),
-            arg_source_paths: collect_arg_source_paths(value_expr),
+            arg_source_paths: self.collect_arg_source_paths_with_params(value_expr),
+            arg_reads_only_identifiers: false,
             regex_pattern: None,
             span_start: span.start,
             span_end: span.end,
             url_arg_literal: None,
             url_shape: None,
+            call_options: None,
+            callee_root_local: false,
         })
     }
 }

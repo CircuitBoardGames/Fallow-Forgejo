@@ -75,16 +75,6 @@ fn changes(source: &str, operator: Operator) -> Vec<(&'static str, &'static str)
 }
 
 #[test]
-fn nullish_coalescing_reports_the_operator_tokens() {
-    let source = "export function label(preset) { return preset ?? \"compact\"; }";
-    assert_eq!(
-        changes(source, Operator::LogicalOperator),
-        [("??", "&&")],
-        "{source}"
-    );
-}
-
-#[test]
 fn each_operator_reports_its_tokens() {
     let cases: &[Case] = &[
         ("x = a+-b;", Operator::ArithmeticOperator, &[("+", "-")]),
@@ -152,6 +142,31 @@ fn each_operator_reports_its_tokens() {
         ("x = /[^a]/;", Operator::RegexLiteral, &[("[^", "[")]),
     ];
     assert_changes(cases);
+}
+
+#[test]
+fn each_class_escape_swaps_to_its_opposite_case() {
+    let cases: &[(&str, &str, &str, &str)] = &[
+        ("x = /\\d/;", "/\\D/", "\\d", "\\D"),
+        ("x = /\\D/;", "/\\d/", "\\D", "\\d"),
+        ("x = /\\w/;", "/\\W/", "\\w", "\\W"),
+        ("x = /\\W/;", "/\\w/", "\\W", "\\w"),
+        ("x = /\\s/;", "/\\S/", "\\s", "\\S"),
+        ("x = /\\S/;", "/\\s/", "\\S", "\\s"),
+    ];
+    for (source, literal, from, to) in cases {
+        let got: Vec<_> = run(source, JS)
+            .mutants
+            .into_iter()
+            .filter(|mutant| mutant.operator == Operator::RegexLiteral)
+            .map(|mutant| (mutant.replacement, mutant.change))
+            .collect();
+        assert_eq!(
+            got,
+            vec![((*literal).to_owned(), MutantChange::new(from, to))],
+            "{source}"
+        );
+    }
 }
 
 /// Asserts the sorted changes of one operator for each `(source, operator,

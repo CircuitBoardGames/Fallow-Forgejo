@@ -5,29 +5,42 @@ Use this reference when editing `.github/workflows/release.yml` or
 release commit while the version tag is still absent. The workflow never
 creates, moves, or publishes Git tags or GitHub Releases.
 
+`@fallow-cli/instrument` has a separate workflow. See
+[Instrument package workflow](#instrument-package-workflow).
+
 ## Job boundaries
 
 | Job | Responsibility | Credentials |
 |---|---|---|
-| `release-context` | Bind the dispatch to `main`, the release version, and an absent tag | Read only |
-| `pgo-profile` | Build an instrumented binary, train the PGO profile on pinned public fixtures, and upload only the profile | Read only |
+| `release-approval` | Hold the one maintainer review of the run in the `release-approval` environment. Every job in `release` or `windows-signing` needs it | None |
+| `release-context` | Bind the dispatch to `main`, the release version, and an absent tag. Read the release channel from the tag for all later jobs | Read only |
+| `pgo-plan` | Select the PGO mode: reuse the profiles of the release pull request run, train, or off | Read only, plus `actions: read` |
+| `pgo-profile` | Build an instrumented binary, train the PGO profile on pinned public fixtures, and upload only the profile. In `reuse` mode, copy the profile from the `pgo-staged-profiles` artifact of this run | Read only |
 | `build` | Build unsigned binaries, archives, and NAPI addons | Read only |
 | `authenticode` | Add an Authenticode signature to the Windows executables and NAPI addons, then replace their build artifacts | Artifact Signing OIDC in `windows-signing` |
 | `sign` | Sign downloaded raw binaries and stage npm binary payloads on fresh runners | Artifact signing only |
+| `type-aware-bundle` | Build one type-aware bundle per Node platform from the lockfile-pinned TypeScript tarballs, check their integrity, and start the linux-x64 bundle once | Read only |
+| `type-aware-bundle-sign` | Sign the downloaded type-aware bundles on a fresh runner | Artifact signing only |
 | `validate` | Reusable release validation, including the similar-code sidecar dependency audit | Read only |
 | `musl-smoke` | Run the exact unsigned musl binaries in a digest-pinned Alpine container on x64 and arm64 | Read only |
-| `release-verified` | Join build, signing, validation, `similar-code-conformance`, and `musl-smoke` | None |
+| `release-verified` | Join build, signing, validation, `similar-code-conformance`, `musl-smoke`, and `type-aware-bundle-sign` | None |
 | `release-assets` | Flatten and store the complete GitHub asset bundle, including all VSIX targets | Read only |
-| `release-ready` | Join publication jobs and prove the tag is still absent | Read only |
-| `publish-crates` | Publish prevalidated crates in dependency order | crates.io OIDC |
+| `release-ready` | Require the exact result of each publication job for the release channel, and prove the tag is still absent | Read only |
+| `publish-crates` | Publish prevalidated crates in dependency order. Skipped for a release candidate | crates.io OIDC |
 | `npm-prep` | Install, assemble, and pack npm artifacts | Read only |
-| `npm-publish` | Publish downloaded tarballs and stage the `fallow` root | npm OIDC, stage-only for `fallow` |
-| `npm-root-approved` | Wait until the maintainer-approved `fallow` root is public with the staged bytes, for both VSIX publishers and `release-ready` | Read only |
+| `npm-publish` | Check the dist-tag, publish downloaded tarballs and stage the `fallow` root | npm OIDC, stage-only for `fallow` |
+| `npm-root-approved` | Wait until the maintainer-approved `fallow` root is public with the staged bytes, for both VSIX publishers, `mcp-registry-publish`, and `release-ready` | Read only |
+| `npm-candidate-tags` | Only for a release candidate: require on each npm package that `next` is the release candidate and that `latest` did not move | Read only |
+| `mcp-registry-publish` | Publish `server.json` to the MCP Registry with the pinned `mcp-publisher` | MCP Registry GitHub OIDC |
 | `vscode-prep` | Build seven VSIX targets plus their inventory and checksums | Read only |
 | `vscode-host-smoke` | Run the exact prepared x64 target VSIX on Linux, Windows, and macOS with matching release binaries | Read only |
 | `vscode-publish-marketplace` | Check the approved `fallow` root again, then publish the closed VSIX set to Visual Studio Marketplace | VSCE PAT or Marketplace OIDC |
 | `vscode-publish-open-vsx` | Check the approved `fallow` root again, then publish the closed VSIX set to Open VSX | OVSX PAT or Open VSX OIDC |
 | `vscode-public-verify` | Verify exact public target payloads from both registries | Read only |
+
+The release channel is `stable` or `rc`. Both VSIX publishers,
+`vscode-public-verify`, `mcp-registry-publish` and `publish-crates` run only for
+`stable`. See "Release candidates" in `release-procedure.md`.
 
 Preparation jobs may execute dependency code because they have no publication
 credentials. Publication jobs must remain small. They must not install
@@ -76,7 +89,7 @@ real publication require separate owner actions.
 ## Windows Authenticode signing
 
 Windows Smart App Control and SmartScreen block an unsigned executable that
-has no reputation. They do not know the Ed25519 signature that `sign` adds. The
+has no reputation. They do not know the Ed25519 and ML-DSA-65 signatures that `sign` adds. The
 `authenticode` job signs every Fallow Windows file with Azure Artifact Signing:
 the CLI, multicall, LSP, MCP and similar-code executables, and the NAPI addon.
 The certificate subject is `Fallow B.V.`. The job never signs third-party
@@ -114,7 +127,7 @@ timestamped signature with `O=Fallow B.V.` on every file. It then rebuilds the
 archive from the signed files and uploads all three artifacts again under their
 build names. `sign`, `npm-prep`, `vscode-prep` and `release-assets` therefore
 read only signed Windows files. Authenticode changes the file bytes, so it must
-come before the Ed25519 signature and before every checksum.
+come before the Ed25519 and ML-DSA-65 signatures and before every checksum.
 
 ## Marketplace Entra federation
 
@@ -134,8 +147,9 @@ object IDs and service-principal object IDs are not that profile ID. Configure
 the app's federation issuer as `https://token.actions.githubusercontent.com`,
 subject as `repo:fallow-rs/fallow:environment:release`, and audience as
 `api://AzureADTokenExchange`. The default subject identifies the repository and
-environment, not the workflow filename, so keep environment review, main-only
-branch policy and disabled administrator bypass. No project, organization
+environment, not the workflow filename, so keep the `release-approval` review
+of each job in the environment, the main-only branch policy and disabled
+administrator bypass. No project, organization
 connection, Azure resource role or subscription ID is part of this workflow.
 
 The manual-only `verify-marketplace-identity.yml` workflow provides the profile
@@ -219,15 +233,40 @@ and [federated app credentials](https://learn.microsoft.com/en-us/entra/workload
 
 ## Invariants
 
-- Run every credential-bearing job in the `release` environment: `sign`
-  (binary signing key), `publish-crates`, `npm-publish`, and both VSIX
-  publisher jobs. Its deployment branch policy admits `main` only. The ref
+- Approve each run that uses a credential environment with one review of the
+  `release-approval` environment. That environment has a required reviewer,
+  admits `main` only, and holds no secret or variable. The `release` and
+  `windows-signing` environments have no required reviewer. Thus every job
+  in them must need the `release-approval` job of its workflow, in
+  `release.yml`, `release-instrument.yml`, `signing-migration.yml` and
+  `verify-marketplace-identity.yml`. A policy test checks this for each workflow file. The approval job has
+  `permissions: {}`, uses no action and runs no repository code.
+  The build and training jobs do not need it, so they run while the review
+  is pending. A rejected review fails the approval job, and no credential job
+  starts. The npm stage approval with 2FA stays a second, separate gate
+  before the `fallow` root is public.
+- A run that started before the approval job existed has no approval job.
+  GitHub reruns such a run for 30 days with its original workflow file, so
+  its credential jobs then start without a review. Remove the reviewers of
+  `release` and `windows-signing` only when no run of `release.yml`,
+  `signing-migration.yml` or `verify-marketplace-identity.yml` waits or runs.
+  A later rerun of an older run runs the reviewed `main` code of a version
+  that is already public. crates.io, npm and the MCP Registry refuse a
+  version that exists, and the VSIX publishers skip a duplicate.
+- A workflow file on `main` that names `release` or `windows-signing` in a
+  job without the approval job gets the credentials without a review. Only a
+  reviewed pull request can add such a file, and the policy test fails it.
+  The main-only branch policy stops a copy of a workflow on another ref.
+- Run every credential-bearing job in the `release` environment: `sign` and
+  `type-aware-bundle-sign` (binary signing keys), `publish-crates`, `npm-publish`, both VSIX
+  publisher jobs, and `mcp-registry-publish`. Its deployment branch policy admits `main` only. The ref
   check in `release-context` is part of the workflow file, so it stops a
   mistaken dispatch but not an edited copy of the workflow on another ref; the
   environment is enforced by GitHub outside the file.
 - Keep required publication secrets in the protected `release` environment.
-  Rotation can move `VSCE_PAT`, `OVSX_PAT`, or
-  `ED25519_BINARY_SIGNING_PRIVATE_KEY` when its value is entered again.
+  Rotation can move `VSCE_PAT`, `OVSX_PAT`,
+  `ED25519_BINARY_SIGNING_PRIVATE_KEY` or `MLDSA65_BINARY_SIGNING_PRIVATE_KEY`
+  when its value is entered again.
   The existing signing key can also move through a reviewed, one-time
   ciphertext-only transfer without changing the key or its consumers.
   Independently verify a signature made with the protected environment copy
@@ -246,11 +285,53 @@ and [federated app credentials](https://learn.microsoft.com/en-us/entra/workload
   environment subject.
 - Keep `pgo-profile` outside the `release` environment and without
   credentials. It installs the dependencies of public fixtures with
-  `--ignore-scripts`. It uploads only the merged `.profdata` file, as the
-  `pgo-profile-<target>` artifact. The instrumented binary never leaves the job. The
-  artifact name must not start with `fallow-`, because `release-assets`
-  downloads that pattern as release assets. The `build` job fails when a
+  `--ignore-scripts`. It uploads the merged `.profdata` file as the
+  `pgo-profile-<target>` artifact. A cross-compiled leg (`train_os`) uploads
+  its instrumented binary as `pgo-instrumented-<target>` for one day instead.
+  Only `pgo-profile-cross`, which has the same permissions and no
+  credentials, downloads it. No other job may name or match that artifact,
+  and `scripts/workflow-policy.test.mjs` checks this. No artifact name of
+  these jobs may start with `fallow-`, `npm-` or `unsigned-binaries-`,
+  because later jobs download those patterns as release content. The `build` job fails when a
   release binary contains the LLVM profiler runtime.
+- Keep `.github/actions/pgo-train` free of credentials. A composite action
+  cannot read secrets, and the action gets no token input. `release.yml` and
+  `pgo-release-profile.yml` both train with it, so the two workflows produce
+  the same profile for the same tree.
+- Keep `pgo-release-profile.yml` without credentials: top-level
+  `permissions: {}`, `contents: read` per job, no environment, no OIDC, and
+  no secrets. It runs for a pull request event, not `pull_request_target`, so
+  it never gets a write token. Its jobs run only for a `chore/release-v*`
+  branch of this repository: a fork pull request with the same branch name
+  does not train. It checks out the head commit of the pull request and
+  never saves a cache, so it cannot change a cache that the release restores.
+- Read an artifact of another run only in `pgo-plan`, and only the
+  `pgo-profile-<target>` artifacts of the run that it selected. No
+  `download-artifact` step reads another run. `scripts/workflow-policy.test.mjs`
+  checks this. The read is safe for these reasons:
+  - A profile only steers the optimization of code that the release commit
+    holds. It adds no code and no dependency.
+  - The producing run had no credentials, so a compromised fixture could not
+    write anywhere but its own artifacts.
+  - `pgo-plan` accepts only the first attempt of a run on
+    `chore/release-<tag>` of this repository whose head commit has the Git
+    tree of the release commit. So the run trained the same sources,
+    scripts, and workflow steps as a `train` mode release would.
+  - `pgo-plan` requires exactly one artifact per target name, with the
+    `workflow_run.id` of that run. It downloads each artifact by its
+    immutable ID and checks the `sha256` digest that GitHub stores. A rerun
+    or a later upload cannot change the content that the release uses.
+  - The `build` job keeps its profile match check. A profile for other
+    sources fails the leg.
+
+  A person with write access can push a branch with that name, but that
+  person can also change the release commit itself. The job token of
+  `pgo-plan` gets `actions: read` for the REST download. That scope reads
+  workflow runs and artifacts only, and gives no write access. `pgo-plan`
+  uploads the checked profiles as `pgo-staged-profiles` of the release run.
+  The `pgo-profile` legs read only that artifact, by the ID that `pgo-plan`
+  gives, and need no `actions: read`. The name `pgo-staged-profiles` must not
+  match a download pattern of a later job.
 - Keep `build` outside the `release` environment, with no signing credential.
   Upload raw binary data only as `unsigned-binaries-<platform>`, separately from
   the existing release archives and NAPI addons. Each `sign` matrix runner is
@@ -262,6 +343,52 @@ and [federated app credentials](https://learn.microsoft.com/en-us/entra/workload
   release artifact names and npm multicall payload names. Every consumer of
   signed binaries must wait for `sign`, including npm preparation and
   similar-code conformance.
+- Sign every release artifact twice. `sign-binary.mjs` writes the Ed25519
+  signature `<file>.sig` with `ED25519_BINARY_SIGNING_PRIVATE_KEY`.
+  `sign-binary-mldsa.mjs` writes the pure ML-DSA-65 (FIPS 204) signature
+  `<file>.mldsa65.sig` with `MLDSA65_BINARY_SIGNING_PRIVATE_KEY`, a PKCS#8 PEM
+  key from `openssl genpkey -algorithm ML-DSA-65`. The signing step checks
+  each signature with `verify-binary.mjs` and `verify-binary-mldsa.mjs`
+  before the upload. The ML-DSA-65 secret and the
+  `MLDSA65_BINARY_SIGNING_PUBLIC_KEY` variable (base64 SPKI DER) exist only in
+  the `release` environment. A missing secret or variable fails the step.
+  Every job that copies, uploads, stages, packs or publishes a `.sig` file
+  also carries its `.mldsa65.sig` sibling. `verify-pack-contents.mjs` refuses
+  a platform tarball whose binary lacks either signature.
+- Keep the parity check before each signing step. `scripts/signing-key-parity.mjs
+  --release-env` asserts that both public key variables equal the committed
+  keys. It also asserts that every verifier holds the same ML-DSA-65 key and
+  that `SECURITY.md` documents the key fingerprint. `similar-code-conformance`
+  runs outside the `release` environment, so it checks the provider with the
+  committed ML-DSA-65 key that `--print-mldsa65-spki` prints.
+- Keep one verification policy in every verifier. A present `.mldsa65.sig`
+  must verify together with the Ed25519 signature. A missing one is refused
+  whenever the verifier knows the artifact version (and unconditionally in the
+  Zed extension). Only the GitHub Action accepts a missing `.mldsa65.sig`, and
+  only for an exact pin of 3.53.0 or older in its `version` input or in the
+  project `package.json`. The repository sets that pin, not the artifact. A
+  workflow that checks out pull request code lets the pull request author set
+  the `package.json` pin. Such a run can then install a release from before
+  3.54.0 with the Ed25519 signature alone. No verifier skips a
+  present ML-DSA-65 signature because of the runtime. The VS Code
+  extension bundles `@noble/post-quantum`. The npm wrappers and the Action
+  use `node:crypto` when it supports ML-DSA-65, and otherwise the committed
+  bundle `npm/<package>/scripts/vendor/ml-dsa65.bundle.js`.
+  `scripts/bundle-mldsa-verifier.mjs` builds that bundle from the pinned
+  `@noble/post-quantum`, and the `npm Package` CI job fails when it is stale.
+- Keep `type-aware-bundle` outside the `release` environment, with no
+  credential. It downloads only the npm tarballs that
+  `tools/type-aware-sidecar/package-lock.json` pins, rejects a tarball whose
+  integrity differs, and never runs package code or installs dependencies.
+  It uploads the bundles as `unsigned-type-aware-bundles`, a name that does
+  not start with `fallow-`. `type-aware-bundle-sign` follows the `sign` rules:
+  a fresh runner, an exact inventory check before the key is exposed, only
+  Node builtins and the committed signing scripts, and the key only on the
+  signing step. It uploads the bundles and their `.sig` and `.mldsa65.sig`
+  files as `fallow-type-aware-bundles`, so `release-assets` attaches them to
+  the GitHub release. `fallow setup type-aware setup` checks both signatures with the
+  release keys that the binary holds. It adds no credential and never contacts the npm
+  registry.
 - Keep `musl-smoke` outside the `release` environment, with `contents: read`
   only and no secrets. It executes the downloaded `unsigned-binaries-<platform>`
   artifact, so it must never receive a credential. It runs the binaries in an
@@ -276,13 +403,34 @@ and [federated app credentials](https://learn.microsoft.com/en-us/entra/workload
   dedicated lockfiles. Invoke them with `npx --no-install --prefix` so execution
   cannot fetch a missing CLI. Review lockfile changes before release.
 - Stage the `fallow` npm root, never publish it from the workflow. `fallow` pins
-  its platform packages and `fallow-type-aware` to the exact release version,
-  so those reach users only through a new root. The `fallow` trusted publisher
+  its platform packages to the exact release version, so those reach users
+  only through a new root. A project installs `fallow-type-aware` itself, and
+  the launcher accepts it only at the exact version of the approved root. The `fallow` trusted publisher
   grants stage publish only, and npm refuses a direct publish over OIDC with
   HTTP 403. The maintainer approves the stage with npm 2FA before the signed
   tag, after comparing `npm stage download` with the `20-cli-root` tarball in
   the `npm-tarballs` artifact of the same run. The published version keeps the
   workflow provenance attestation.
+- Read the release channel only from `scripts/release-channel.mjs`.
+  `release-context` runs it on the tag, and the other jobs read its outputs.
+  A job that a channel skips compares the channel with `==`, so an empty
+  channel skips the publication and does not start it.
+- Never let a release candidate move `latest` on npm. `npm-publish` passes
+  `--tag next` in every publish and stage command of a release candidate. A
+  stable release passes no `--tag`, so npm keeps its own check that refuses a
+  lower `latest`. `scripts/npm-release-tags.mjs` fails before the first publish
+  when the dist-tag does not fit the version, when a tarball sets its own
+  dist-tag, or when a package has no stable `latest`. It compares `latest`
+  with the recorded version after the direct publishes and before the stage,
+  and `npm-candidate-tags` does this again after the approval.
+- Check out only `scripts/npm-release-tags.mjs` and
+  `scripts/release-channel.mjs` in `npm-publish`, at the dispatch SHA and with
+  no persisted credentials. Both use only Node modules and read only public
+  registry data.
+- Keep the skip table in `scripts/release-channel.mjs` equal to the job
+  conditions in `release.yml`. `release-ready` always runs and fails on a
+  result that the channel does not expect. A skipped publication job fails a
+  stable release, and a publication job that ran fails a release candidate.
 - Make exactly one `npm stage publish` call per staged name per run and never
   probe with a direct publish. Every attempt, including a refused one, signs
   and logs a provenance statement before the registry answers.
@@ -308,9 +456,8 @@ and [federated app credentials](https://learn.microsoft.com/en-us/entra/workload
   sha256 to equal that digest. Its wait is bounded below GitHub's job limit and
   names its recovery: approve, then rerun the failed jobs of the same run.
 - Both VSIX publishers and `release-ready` need `npm-root-approved`. Thus a
-  publisher holds no runner while the approval is pending. Because a publisher
-  starts after the approval, the `release` environment asks for a second
-  review at that time. When `npm-publish` fails, the publishers do not start.
+  publisher holds no runner while the approval is pending. When
+  `npm-publish` fails, the publishers do not start.
 - Each VSIX publisher checks the public bytes again before any upload. Its
   first steps use no credential. They download the `npm-tarballs` artifact and
   record the sha256 of the `20-cli-root` tarball, the file that `npm-publish`
@@ -349,6 +496,26 @@ and [federated app credentials](https://learn.microsoft.com/en-us/entra/workload
   Log at most one warning per pass naming the failed targets, emit the error
   annotation once per target that never landed and only after the last pass,
   and do not branch on registry error text.
+- Publish `server.json` to the MCP Registry only in `mcp-registry-publish`.
+  The registry reads the public npm package of the version and requires its
+  `mcpName` to match `server.json`, so the job needs `npm-root-approved`.
+  It checks out only `server.json` and installs no dependencies. It
+  downloads an exact `mcp-publisher` release and checks its sha256 before
+  extraction. Change `MCP_PUBLISHER_VERSION` and `MCP_PUBLISHER_SHA256`
+  together, from the `registry_<version>_checksums.txt` file of that release.
+- Log in to the MCP Registry with `mcp-publisher login github-oidc` only.
+  The job has `id-token: write` and no secret. The registry grants
+  `io.github.fallow-rs/*` to an OIDC token from any repository of the
+  `fallow-rs` owner. It does not check the workflow or the environment.
+  Thus the `release` environment protects this workflow, but not the
+  namespace against another repository of the owner.
+- Keep the MCP Registry publication safe to rerun. The registry refuses a
+  version that exists. The job reads the version entry before the login.
+  An entry with the `fallow` npm package at the release version is success.
+  After a failed publish, the job reads the entry again, so a parallel
+  publish of the same version also passes. Every other answer fails the job.
+- Gate `release-ready` on `mcp-registry-publish`, so a failed publication
+  stops the signed tag until a rerun lists the version.
 - Gate `release-ready` directly on `vscode-public-verify`. The verifier has no
   registry credentials. It waits for the exact version and target tuples with
   bounded retries, downloads each exact registry asset, and compares its
@@ -376,8 +543,8 @@ and [federated app credentials](https://learn.microsoft.com/en-us/entra/workload
   permission, and `administration` is not a grantable workflow token scope, so
   declaring it makes the workflow unparseable while `contents: read` gets HTTP
   403 from the endpoint.
-- Dispatch the release workflow from `main` with the strict semantic-version
-  tag. Reject a mismatched version or existing remote tag before expensive work
+- Dispatch the release workflow from `main` with a tag `vMAJOR.MINOR.PATCH` or
+  `vMAJOR.MINOR.PATCH-rc.N`. Reject a mismatched version or existing remote tag before expensive work
   starts, then reconfirm tag absence before staging the final asset bundle.
 - Flatten the complete binary inventory into the `release-assets` Actions
   artifact. Reject an empty inventory or duplicate asset name.
@@ -389,11 +556,14 @@ and [federated app credentials](https://learn.microsoft.com/en-us/entra/workload
   `release-assets` bundle. GitHub CLI creates a draft, uploads every asset, and
   publishes only after upload, so release immutability is applied to a complete
   release.
-- Do not generate release notes. Require a `vMAJOR.MINOR.PATCH: ` title prefix
+- Do not generate release notes. Require the tag and `: ` as the title prefix,
   with a non-empty summary, a non-empty body, the exact repository comparison
   URL, and the complete asset inventory before creating the tag. The published
   release is immutable, so these are pre-publication gates and the maintainer
   flow owns them; the workflow cannot check a release that does not exist yet.
+- Mark the GitHub Release of a release candidate as a prerelease and not as the
+  latest release. `release-published.yml` fails when the mark does not fit the
+  tag. A release candidate moves no rolling tag and no Dockerfile pin.
 - Push rolling Action tags and refresh Dockerfile binary pins from the
   maintainer release workflow after published assets exist, not from the
   credential-bearing GitHub workflow.
@@ -420,3 +590,32 @@ a verification step changes, treat those runbooks as companions that must be
 resynchronized in the same pass. A runbook left on the previous order does not
 fail loudly: it can push a tag that no longer triggers anything and publish an
 immutable release with no assets.
+
+## Instrument package workflow
+
+`release-instrument.yml` publishes `@fallow-cli/instrument` and its eight
+platform packages. It has only a `workflow_dispatch` trigger. A run with
+`publish: false` skips the three jobs that need an approval, a credential or
+write access.
+
+| Job | Responsibility | Credentials |
+|---|---|---|
+| `release-approval` | Hold the maintainer review of a run that publishes | None |
+| `context` | Check the version input and select the dist-tag. Bind a run that publishes to `main` | Read only |
+| `validate` | Run the Rust tests and the dependency policy | Read only |
+| `build` | Build one addon for each of the eight targets | Read only |
+| `pack` | Pack the nine tarballs and record their integrity | Read only |
+| `smoke` | Install the packed files in an empty project and test them on each platform | Read only |
+| `publish` | Check the names, version and bytes of the tarballs, then publish them with the root package last | npm OIDC in `release` |
+| `tag` | Create `instrument-v<version>` on the commit of the run. It never moves a tag | `contents: write` |
+
+- The `publish` job runs two scripts of the repository and installs no
+  dependency. It is the only job with `id-token: write`.
+- Each npm trusted publisher names `release-instrument.yml` and the `release`
+  environment. No other workflow can publish these nine packages, and this
+  workflow can publish no other package.
+- The `tag` job is separate, so the job with the npm identity cannot write to
+  the repository. The tag starts no workflow.
+- The Windows addons have no Authenticode signature.
+- `verify-release-ci.mjs` ignores runs of this workflow, so a failed run does
+  not block a Fallow release.

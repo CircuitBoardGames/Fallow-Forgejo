@@ -1,5 +1,3 @@
-import { createInterface } from "node:readline";
-
 import { RUNNERS, SESSION_TOKEN_ENV } from "./generated-protocol.mjs";
 import {
   CompanionError,
@@ -7,6 +5,7 @@ import {
   expectRequest,
   isPlainObject,
   parseRequestLine,
+  readLines,
   response,
 } from "./protocol.mjs";
 
@@ -69,7 +68,7 @@ const loadAdapter = async (runner) => {
 const withDeadline = (promise, milliseconds) =>
   Promise.race([promise, new Promise((resolve) => setTimeout(resolve, milliseconds).unref())]);
 
-const createSession = () => {
+const createSession = (send) => {
   let adapter = null;
 
   const requireAdapter = () => {
@@ -103,11 +102,64 @@ const createSession = () => {
 
   const handlers = {
     init,
-    dry_run: async (request) =>
-      response(request.id, "dry_run_result", await requireAdapter().dryRun(request)),
+    dry_run: async (request) => {
+      let pendingProgress = Promise.resolve();
+      const reportProgress = (progress) => {
+        const message = response(request.id, "dry_run_progress", progress);
+        pendingProgress = pendingProgress.then(() => send(message));
+        return pendingProgress;
+      };
+      let result;
+      try {
+        result = await requireAdapter().dryRun(request, { reportProgress });
+      } finally {
+        await pendingProgress;
+      }
+      return response(request.id, "dry_run_result", result);
+    },
+    adopt: async (request) => {
+      const current = requireAdapter();
+      expectRequest(
+        typeof current.adopt === "function",
+        "the runner has no adopt capability; ready.capabilities.adopt is false",
+      );
+      return response(request.id, "adopted", await current.adopt(request));
+    },
+    check_workers: async (request) => {
+      const current = requireAdapter();
+      expectRequest(
+        typeof current.checkWorkers === "function",
+        "the runner has no worker_check capability; ready.capabilities.worker_check is false",
+      );
+      return response(request.id, "workers_checked", await current.checkWorkers(request));
+    },
     run: async (request) => response(request.id, "run_result", await requireAdapter().run(request)),
     reload: async (request) =>
       response(request.id, "reloaded", await requireAdapter().reload(request)),
+    record: async (request) => {
+      const current = requireAdapter();
+      expectRequest(
+        typeof current.record === "function",
+        "the runner has no record capability; ready.capabilities.record is false",
+      );
+      return response(request.id, "record_result", await current.record(request));
+    },
+    list_unselected: async (request) => {
+      const current = requireAdapter();
+      expectRequest(
+        typeof current.listUnselected === "function",
+        "this runner cannot list the test files of unselected projects",
+      );
+      return response(request.id, "unselected_listed", await current.listUnselected(request));
+    },
+    replay: async (request) => {
+      const current = requireAdapter();
+      expectRequest(
+        typeof current.replay === "function",
+        "the runner has no replay capability; ready.capabilities.replay is false",
+      );
+      return response(request.id, "replay_result", await current.replay(request));
+    },
   };
 
   const close = async () => {
@@ -129,7 +181,7 @@ const main = () => {
     process.exit(EXIT_NO_SESSION_TOKEN);
   }
   const send = createSender(token);
-  const session = createSession();
+  const session = createSession(send);
   let queue = Promise.resolve();
   let stopping = false;
 
@@ -159,9 +211,8 @@ const main = () => {
     }
   };
 
-  const input = createInterface({ input: process.stdin, crlfDelay: Infinity });
   let shutdownReceived = false;
-  input.on("line", (line) => {
+  readLines(process.stdin, (line) => {
     const parsed = parseRequestLine(line);
     if (parsed.ok && parsed.request.type === "shutdown") shutdownReceived = true;
     queue = queue.then(() => handleParsed(parsed));
@@ -171,7 +222,7 @@ const main = () => {
   // the companion ends its runner workers and itself at once. After
   // `shutdown`, a request that does not end gets the same treatment after
   // the grace period.
-  input.on("close", () => {
+  process.stdin.on("end", () => {
     if (!shutdownReceived) abandon();
     setTimeout(abandon, 2 * SHUTDOWN_GRACE_MS).unref();
     queue = queue.then(stop);

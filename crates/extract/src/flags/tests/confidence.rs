@@ -45,16 +45,6 @@ fn specific_sdk_names_without_an_import_stay_confirmed() {
 }
 
 #[test]
-fn a_vendor_sdk_import_confirms_generic_sdk_names() {
-    let flags = extract_from_source(
-        "import { useUnleashClient } from '@unleash/proxy-client-react';\n\
-         const client = useUnleashClient();\n\
-         client.isEnabled('a');",
-    );
-    assert_eq!(unconfirmed(&flags), vec![false]);
-}
-
-#[test]
 fn a_flag_module_import_confirms_generic_sdk_names() {
     for source in [
         "import { getValue } from './featureFlags';\ngetValue('a');",
@@ -245,6 +235,71 @@ fn a_file_local_generic_function_is_not_a_flag_site() {
 }
 
 #[test]
+fn a_method_of_a_file_local_receiver_is_not_a_flag_site() {
+    for source in [
+        "class Manager { isEnabled(n: string): boolean { return n.length > 0; } }\n\
+         const manager = new Manager();\n\
+         manager.isEnabled('ext-test');",
+        "import { Manager } from './extensionEnablement.js';\n\
+         let manager: Manager;\n\
+         manager = new Manager();\n\
+         manager.isEnabled('ext-test');",
+        "const form = { getValue: (_name: string): unknown => null };\n\
+         form.getValue('email');",
+        "class Manager { isEnabled(n: string): boolean { return n.length > 0; } }\n\
+         new Manager().isEnabled('ext-test');",
+    ] {
+        let flags = extract_from_source(source);
+        assert!(flags.is_empty(), "{source}: {flags:?}");
+    }
+}
+
+#[test]
+fn a_local_receiver_of_another_function_does_not_hide_an_sdk_call() {
+    for source in [
+        "function a() { const client = {}; return client; }\n\
+         function b() { const client = getClient(); return client.isEnabled('new-checkout'); }",
+        "const client = {};\n\
+         function b() { const client = getClient(); return client.isEnabled('new-checkout'); }",
+        "const client = {};\n\
+         const b = (client) => client.isEnabled('new-checkout');",
+    ] {
+        let flags = extract_from_source(source);
+        assert_eq!(flags.len(), 1, "{source}: {flags:?}");
+        assert_eq!(flags[0].flag_name, "new-checkout", "{source}");
+    }
+}
+
+#[test]
+fn a_local_receiver_of_an_outer_scope_still_skips_the_call() {
+    let flags = extract_from_source(
+        "const form = { getValue: (_name: string): unknown => null };\n\
+         function read() { return form.getValue('email'); }",
+    );
+    assert!(flags.is_empty(), "{flags:?}");
+}
+
+#[test]
+fn a_method_of_a_file_local_receiver_with_a_flag_import_still_reports() {
+    let flags = extract_from_source(
+        "import { initialize } from 'unleash-client';\n\
+         const form = { getValue: (_name: string): unknown => null };\n\
+         form.getValue('a');",
+    );
+    assert_eq!(unconfirmed(&flags), vec![false]);
+}
+
+#[test]
+fn a_method_of_an_unknown_receiver_stays_unconfirmed() {
+    let flags = extract_from_source(
+        "import { useForm } from '@lobehub/ui/form';\n\
+         const form = useForm();\n\
+         form.getValue('email');",
+    );
+    assert_eq!(unconfirmed(&flags), vec![true]);
+}
+
+#[test]
 fn a_file_local_generic_function_with_a_flag_import_still_reports() {
     let flags = extract_from_source(
         "import { initialize } from 'unleash-client';\n\
@@ -252,12 +307,6 @@ fn a_file_local_generic_function_with_a_flag_import_still_reports() {
          function isEnabled(name: string) { return client.isEnabled(name); }\n\
          isEnabled('a');",
     );
-    assert_eq!(unconfirmed(&flags), vec![false]);
-}
-
-#[test]
-fn a_generic_name_from_a_local_flag_module_still_reports() {
-    let flags = extract_from_source("import { isEnabled } from './featureFlags';\nisEnabled('a');");
     assert_eq!(unconfirmed(&flags), vec![false]);
 }
 

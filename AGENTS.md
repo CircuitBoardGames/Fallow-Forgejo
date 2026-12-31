@@ -12,9 +12,10 @@ repeatable workflows belong under `.agents/skills/`.
 
 ## Start here
 
-1. Read [`docs/README.md`](docs/README.md) for the maintained documentation map.
-2. Use [`docs/development/task-context-map.md`](docs/development/task-context-map.md)
+1. Use [`docs/development/task-context-map.md`](docs/development/task-context-map.md)
    to load only the references required for the task.
+2. Use [`docs/README.md`](docs/README.md) when the task context map has no row
+   for the task.
 3. Load the matching workflow from `.agents/skills/<name>/SKILL.md`.
 4. Follow nested `AGENTS.md` files when working in a scoped subsystem.
 
@@ -41,6 +42,26 @@ Run an objective from the maintainer through the full lifecycle in one pass.
 Do not stop after `implement`, and do not wait for a prompt to ship or sweep.
 Use `panel-review` only when the change has design or user-facing decisions.
 
+### Size of a change
+
+Some steps apply to every change: a branch, a pull request, the hooks, the
+gates, green CI on the merged commit, a merge, and a clean tree. They protect
+`main` and other sessions. The plan file, `panel-review`, and the reviewer
+pass catch contract and design errors. A small change does not have these
+risks, so it skips those three steps. A small change is one of these:
+
+- a docs-only change;
+- a config-only change;
+- a mechanical change in one file, for example a rename or a typo fix.
+
+A change to runtime behavior, a public contract, a CI workflow, a skill, or
+more than one crate is not small. Say in the report which steps a small
+change skipped.
+
+A small change has no plan file, so its final report lists each pull request
+and each issue of the objective. `review` and `sweep` read the plan file when
+it exists, else that list in the session report.
+
 An objective is done only when all of these are true:
 
 - every pull request of the objective is merged to `main`, and the CI of the
@@ -49,8 +70,8 @@ An objective is done only when all of these are true:
   repository;
 - every needed follow-up that the work found is fixed, or has a GitHub issue
   that the final report links (for a repository outside `fallow-rs`, a draft
-  issue in the final report). An improvement idea with no known need goes
-  under "Possible follow-ups" in the PR body, not in an issue;
+  issue in the final report). Drop speculative ideas and minor nits with no
+  known need instead of recording them;
 - the touched branches and worktrees are clean.
 
 A note in `.plans/`, in `/tmp`, or in the chat report does not track a
@@ -61,13 +82,20 @@ maintainer, a maintainer step that a documented procedure requires (for
 example the npm approval of a release), and an open decision for the
 maintainer, reported with a recommended answer.
 
+Ask each open decision as a multiple-choice question with the question tool
+of the client (`AskUserQuestion` in Claude Code). Give 2 to 4 options, each
+with one line about its effect. Put the recommended option first and mark it
+as recommended. Ask all open decisions in one round. When the client has no
+question tool, write each question with lettered options.
+
 Use the corresponding tracked skills under `.agents/skills/`. Codex consumes
 that canonical tree directly. Claude adapters under `.claude/skills/` are
 generated and must pass `npm run check:agent-adapters`.
 
 Before editing, check the current branch and worktree. Other agents may be
-working in the same checkout. Re-read files immediately before editing, keep
-changes narrowly scoped, and never revert unrelated work.
+working in the same checkout. When an edit fails or a file looks different,
+another session changed it: read it again and keep that change. Keep changes
+narrowly scoped, and never revert unrelated work.
 
 ## Architecture
 
@@ -82,29 +110,25 @@ ownership and high-value paths. Important invariants:
 
 - Fallow performs syntactic analysis with Oxc, without the TypeScript compiler.
 - Use `FxHashMap` and `FxHashSet` instead of the standard hash collections.
+  They hash faster, and `.clippy.toml` rejects the standard types.
 - Re-export chains and workspaces are first-class graph concerns.
 - JSON, SARIF, CodeClimate, LSP, MCP, and editor output are public contracts.
 - LSP and MCP should remain thin integration layers over shared analysis.
 
-## Agent-facing CLI contract
+## Running fallow in this repository
 
-- Use `--format json` and parse JSON for machine-readable output.
-- Use `--quiet` to suppress progress output.
-- Use issue filters to keep output and context bounded.
-- Run `fallow fix --dry-run --format json --quiet` before any mutation.
-- In a non-interactive process, apply an approved fix with `fix --yes`.
-- Use `actions` arrays and `auto_fixable` instead of inventing fix behavior.
-- Treat output paths as project-root-relative.
-- Do not run the interactive `watch` command in agent workflows.
-- Use `--explain` when metric interpretation is needed.
-- Resolve current flags and commands from `fallow --help` and
-  `fallow <command> --help`, not from copied flag catalogues.
-
-Exit codes are `0` when no enforced gate failed, `1` when an enforced gate
-failed (findings, not a tool failure), and `2` for invalid input or execution
-errors. Bare `fallow` in a machine format exits 0 on findings unless you pass
-`--fail-on-issues`. To gate, pass that flag or read `gate_outcomes`. Some
-runtime workflows define additional documented exit codes.
+- Run the local build (`cargo run --bin fallow --`), not an installed `fallow`.
+  The Claude Bash guard hook refuses an installed binary on this checkout. It
+  permits a saved build that you run by its path.
+- Pass `--format json --quiet` and read flags from `fallow <command> --help`.
+- In every format, a failed analysis gate exits 1 (`security --gate` exits 8).
+  Use `--report-only` to keep findings and verdicts without enforcing gates.
+  An incomplete required comparison exits 2 even when a report is available.
+- Apply a fix only after a `fix --dry-run` preview and an approval of that
+  preview. In a non-interactive process, pass the saved JSON preview to
+  `fix --plan <FILE>`.
+- The released skill `npm/fallow/skills/fallow/SKILL.md` holds the full agent
+  CLI contract: fix previews, exit codes, and `gate_outcomes`.
 
 ## Validation
 
@@ -124,6 +148,12 @@ Any bug fix needs:
 1. a minimal reproduction that fails without the fix,
 2. validation against a real user project or public fixture,
 3. the relevant full suite.
+
+Proof of a fix is not automatically a permanent CI test. Commit a new test
+only when it clears the keep bar in
+[`docs/development/quality-gates.md`](docs/development/quality-gates.md#test-evidence).
+Zero new tests is valid when ephemeral proof covers a narrow fix and existing
+tests keep coverage intact.
 
 If a step cannot be run, state that explicitly instead of presenting partial
 evidence as complete.

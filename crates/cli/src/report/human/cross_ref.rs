@@ -1,7 +1,7 @@
 use crate::report::sink::outln;
 use std::path::Path;
 
-use colored::Colorize;
+use crate::report::colorize::Colorize;
 use fallow_config::OutputFormat;
 
 use super::plural;
@@ -26,13 +26,13 @@ pub(in crate::report) fn print_cross_reference_findings(
     }
 
     for line in build_cross_reference_lines(cross_ref, root) {
-        outln!("{line}");
+        outln!("{}", super::report_line(&line));
     }
 
     let total = cross_ref.total();
     let files = cross_ref.clones_in_unused_files;
     let exports = cross_ref.clones_with_unused_exports;
-    eprintln!(
+    errln!(
         "  {} combined finding{}: {} in unused file{}, {} overlapping unused export{}",
         total,
         plural(total),
@@ -97,7 +97,7 @@ mod tests {
     use super::super::plain;
     use super::*;
     use fallow_engine::cross_reference::{CombinedFinding, CrossReferenceResult, DeadCodeKind};
-    use fallow_types::duplicates::CloneInstance;
+    use fallow_types::duplication::CloneInstance;
     use std::path::PathBuf;
 
     #[test]
@@ -113,6 +113,8 @@ mod tests {
                     start_col: 0,
                     end_col: 0,
                     fragment: String::new(),
+                    added: None,
+                    token_end: None,
                 },
                 dead_code_kind: DeadCodeKind::UnusedFile,
                 group_index: 0,
@@ -140,6 +142,8 @@ mod tests {
                     start_col: 0,
                     end_col: 0,
                     fragment: String::new(),
+                    added: None,
+                    token_end: None,
                 },
                 dead_code_kind: DeadCodeKind::UnusedExport {
                     export_name: "processData".to_string(),
@@ -167,6 +171,8 @@ mod tests {
                     start_col: 0,
                     end_col: 0,
                     fragment: String::new(),
+                    added: None,
+                    token_end: None,
                 },
                 dead_code_kind: DeadCodeKind::UnusedType {
                     type_name: "OldConfig".to_string(),

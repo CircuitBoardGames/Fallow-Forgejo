@@ -11,7 +11,20 @@ use oxc_ast::ast::{
 };
 use oxc_ast_visit::Visit;
 
-use crate::collect::callee_without_wrappers;
+/// The callee without parentheses and TypeScript expression wrappers, at any
+/// depth. Type stripping keeps the reference, so `(o?.m as any)()` calls `m`
+/// with `this` set to `o`, the same as `(o?.m)()`.
+pub fn callee_without_wrappers<'e, 'a>(callee: &'e Expression<'a>) -> &'e Expression<'a> {
+    match callee {
+        Expression::ParenthesizedExpression(inner) => callee_without_wrappers(&inner.expression),
+        Expression::TSAsExpression(inner) => callee_without_wrappers(&inner.expression),
+        Expression::TSSatisfiesExpression(inner) => callee_without_wrappers(&inner.expression),
+        Expression::TSNonNullExpression(inner) => callee_without_wrappers(&inner.expression),
+        Expression::TSTypeAssertion(inner) => callee_without_wrappers(&inner.expression),
+        Expression::TSInstantiationExpression(inner) => callee_without_wrappers(&inner.expression),
+        _ => callee,
+    }
+}
 
 /// Which logging roots of a file are the globals. A file that declares or
 /// imports a binding named `console` or `debug` anywhere can call a function
@@ -125,7 +138,7 @@ fn is_logging_branch(statement: &Statement<'_>, globals: LoggingGlobals) -> bool
     }
 }
 
-fn is_pure_argument(argument: &Argument<'_>) -> bool {
+pub fn is_pure_argument(argument: &Argument<'_>) -> bool {
     argument
         .as_expression()
         .is_some_and(|expression| is_pure(expression))
@@ -134,7 +147,7 @@ fn is_pure_argument(argument: &Argument<'_>) -> bool {
 /// An expression without a call, a construction, an assignment, an update,
 /// a `delete`, an `await`, a `yield` or a function. Reads, literals and
 /// operators are pure.
-fn is_pure(expression: &Expression<'_>) -> bool {
+pub fn is_pure(expression: &Expression<'_>) -> bool {
     match expression {
         Expression::Identifier(_)
         | Expression::ThisExpression(_)
@@ -149,6 +162,7 @@ fn is_pure(expression: &Expression<'_>) -> bool {
         Expression::TSSatisfiesExpression(inner) => is_pure(&inner.expression),
         Expression::TSNonNullExpression(inner) => is_pure(&inner.expression),
         Expression::TSTypeAssertion(inner) => is_pure(&inner.expression),
+        Expression::TSInstantiationExpression(inner) => is_pure(&inner.expression),
         Expression::UnaryExpression(unary) => {
             unary.operator != UnaryOperator::Delete && is_pure(&unary.argument)
         }

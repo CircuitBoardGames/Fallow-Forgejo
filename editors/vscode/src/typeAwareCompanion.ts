@@ -11,7 +11,7 @@ const PROJECT_COMPANION_SOURCE = "npm-wrapper";
 const COMPANION_PACKAGE = "fallow-type-aware";
 const COMPANION_FILE = "fallow-type-aware.mjs";
 
-export interface TypeAwareCommand {
+interface TypeAwareCommand {
   readonly binary: string;
   readonly script: string | null;
 }
@@ -104,26 +104,52 @@ const projectTypeAwareCompanion = (
   return existsSync(companion) ? companion : null;
 };
 
-export interface TypeAwareEnvironmentOptions {
+interface TypeAwareEnvironmentOptions {
   readonly bundled?: string | null;
   readonly env?: NodeJS.ProcessEnv;
   readonly platform?: NodeJS.Platform;
   readonly execPath?: string;
 }
 
+const RUN_EXTERNAL_CODE_ENV = "FALLOW_TYPE_AWARE_RUN_EXTERNAL_CODE";
+
+/**
+ * Whether `env` sets `FALLOW_TYPE_AWARE_RUN_EXTERNAL_CODE` under any letter
+ * case (Windows environment keys are case-insensitive).
+ */
+export const hasRunExternalCodeEnv = (env: NodeJS.ProcessEnv = process.env): boolean =>
+  Object.entries(env).some(
+    ([key, value]) => key.toUpperCase() === RUN_EXTERNAL_CODE_ENV && Boolean(value?.trim()),
+  );
+
 /**
  * The full environment for a Fallow child process: the extension host
  * environment plus the type-aware companion entries. An executable LSP server
  * gets these options as they are, with no merge, so it needs the full set.
+ *
+ * Strips `FALLOW_TYPE_AWARE_RUN_EXTERNAL_CODE` (case-insensitively for Windows)
+ * unless `workspaceTrusted` is `true`, so an untrusted workspace in Restricted
+ * Mode cannot execute its own TypeScript content mappers.
  */
 export const fallowChildEnvironment = (
   fallowBinary: string,
   workspaceRoot: string | null,
   env: NodeJS.ProcessEnv = process.env,
-): NodeJS.ProcessEnv => ({
-  ...env,
-  ...typeAwareEnvironment(fallowBinary, workspaceRoot, { env }),
-});
+  workspaceTrusted = false,
+): NodeJS.ProcessEnv => {
+  const childEnv: NodeJS.ProcessEnv = {
+    ...env,
+    ...typeAwareEnvironment(fallowBinary, workspaceRoot, { env }),
+  };
+  if (!workspaceTrusted) {
+    for (const key of Object.keys(childEnv)) {
+      if (key.toUpperCase() === RUN_EXTERNAL_CODE_ENV) {
+        delete childEnv[key];
+      }
+    }
+  }
+  return childEnv;
+};
 
 /**
  * Environment entries that point a Fallow child process at its type-aware

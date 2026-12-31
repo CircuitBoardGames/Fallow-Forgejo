@@ -83,7 +83,7 @@ pub struct CloneSiblingEvidence {
     pub start_line: usize,
     /// 1-based end line of the sibling clone.
     pub end_line: usize,
-    /// Stable duplicate-group handle, matching `dupes --trace dup:<id>`.
+    /// Stable duplicate-group handle, matching `duplication --trace dup:<id>`.
     pub fingerprint: String,
 }
 
@@ -105,11 +105,9 @@ pub struct CloneSiblingEvidence {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct HealthFindingAction {
-    /// Action type identifier. A single finding's `actions` array can carry
-    /// MULTIPLE entries of different types: e.g., a finding that exceeded
-    /// both cyclomatic and CRAP at `coverage_tier`: partial will get BOTH
-    /// `increase-coverage` AND `refactor-function`, plus `suppress-line`.
-    /// Consumers that select a single action should treat the FIRST
+    /// Action type identifier. A finding can offer several actions.
+    /// Each threshold has its own finding and suppression comment.
+    /// Consumers that select a single action should treat the first
     /// non-`suppress-{line,file}` action as primary. `add-tests` is emitted
     /// when CRAP triggered the finding, the function has no test coverage
     /// (`coverage_tier`: none), and full coverage can bring CRAP below
@@ -130,7 +128,7 @@ pub struct HealthFindingAction {
     /// `suppress-line` for
     /// synthetic Angular `<template>` findings on `.html` files, because
     /// line-suppression comments cannot be expressed in HTML; the `comment`
-    /// field carries `<!-- fallow-ignore-file complexity -->` and
+    /// field names the affected rule in a file-level HTML comment and
     /// `placement` is `top-of-template`.
     #[serde(rename = "type")]
     pub kind: HealthFindingActionType,
@@ -147,8 +145,8 @@ pub struct HealthFindingAction {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
     /// The inline comment to insert (e.g.,
-    /// `// fallow-ignore-next-line complexity` or
-    /// `<!-- fallow-ignore-file complexity -->`). Present on
+    /// `// fallow-ignore-next-line high-cyclomatic-complexity` or
+    /// `<!-- fallow-ignore-file high-cognitive-complexity -->`). Present on
     /// `suppress-line` and `suppress-file` action variants.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub comment: Option<String>,
@@ -176,20 +174,19 @@ pub struct HealthFindingAction {
 }
 
 /// Discriminant for [`HealthFindingAction::kind`]. Mirrors the action types
-/// emitted by `build_health_finding_actions`. A single finding's `actions`
-/// array may carry multiple entries of different types: a finding that
-/// exceeded both cyclomatic and CRAP at `coverage_tier: partial` will get
-/// BOTH `increase-coverage` AND `refactor-function`, plus the trailing
-/// `suppress-line`.
+/// emitted by `build_health_finding_actions`. A finding can offer more
+/// than one action, such as adding tests and suppressing the finding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "kebab-case")]
 pub enum HealthFindingActionType {
-    /// Refactor the function to reduce complexity. Emitted when
+    /// Refactor the function so that it is easier to read. The text names
+    /// readability as the goal and warns against a helper that only moves
+    /// code out of the function. Emitted when
     /// cyclomatic/cognitive triggered the finding, when full coverage
     /// still cannot bring CRAP below `max_crap_threshold`, or as a
     /// secondary action when cyclomatic is within the configured
-    /// `health.crapRefactorBand` of the cyclomatic threshold AND cognitive
+    /// `health.crapRefactorBand` of the cyclomatic threshold and cognitive
     /// is at or above the cognitive floor.
     RefactorFunction,
     /// Add tests for a CRAP-triggered finding whose coverage tier is
@@ -202,13 +199,13 @@ pub enum HealthFindingActionType {
     /// Suppress for the whole file. Used for synthetic Angular `<template>`
     /// findings on `.html` files where a line suppression cannot be
     /// expressed (an HTML comment at the top of the template), and for
-    /// file-length findings (`// fallow-ignore-file complexity` at the top of
+    /// file-length findings (`// fallow-ignore-file long-file` at the top of
     /// the file).
     SuppressFile,
     /// Suppress with a next-line comment above the reported line: the
-    /// inline `// fallow-ignore-next-line complexity` form above a function
+    /// inline `// fallow-ignore-next-line high-cyclomatic-complexity` form above a function
     /// or Angular decorator, or the markup
-    /// `<!-- fallow-ignore-next-line complexity -->` form for synthetic
+    /// `<!-- fallow-ignore-next-line high-cyclomatic-complexity -->` form for synthetic
     /// `<template>` findings in `.svelte`, `.vue`, and `.astro` files.
     SuppressLine,
     /// Split a file that exceeds `health.maxFileLines` into smaller modules.
@@ -297,7 +294,7 @@ pub enum HotspotActionHeuristic {
 /// declaration site), so a per-line placement hint would have no
 /// referent. Consumers that want the placement metadata should follow
 /// the target's `evidence.complex_functions` back to the matching
-/// `ComplexityViolation` and read placement from THAT action instead.
+/// `ComplexityViolation` and read placement from that action instead.
 ///
 /// [`RefactoringTarget`]: ../../fallow-output/src/health_targets.rs
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -341,7 +338,7 @@ pub enum RefactoringTargetActionType {
 /// `build_untested_file_actions` emits a two-entry array on every
 /// untested-file item: an `add-tests` primary action (scaffold tests for
 /// the runtime file) and a `suppress-file` action
-/// (`// fallow-ignore-file coverage-gaps`). Both variants share the same
+/// (`// fallow-ignore-file untested-file`). Both variants share the same
 /// struct shape; the field that is populated (`note` for `add-tests`,
 /// `comment` for `suppress-file`) depends on the `kind`.
 ///
@@ -362,7 +359,7 @@ pub struct UntestedFileAction {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
     /// The file-level comment to insert. Present on `suppress-file`
-    /// (`// fallow-ignore-file coverage-gaps`). Absent on `add-tests`.
+    /// (`// fallow-ignore-file untested-file`). Absent on `add-tests`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub comment: Option<String>,
 }
@@ -386,7 +383,7 @@ pub enum UntestedFileActionType {
 /// `build_untested_export_actions` emits a two-entry array on every
 /// untested-export item: an `add-test-import` primary action (import the
 /// export from a test-reachable module) and a `suppress-file` action
-/// (`// fallow-ignore-file coverage-gaps`). The export-specific variant
+/// (`// fallow-ignore-file untested-export`). The export-specific variant
 /// `add-test-import` reflects that a test-reachable reference chain, not
 /// just any test coverage, is what closes the gap.
 ///
@@ -408,7 +405,7 @@ pub struct UntestedExportAction {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
     /// The file-level comment to insert. Present on `suppress-file`
-    /// (`// fallow-ignore-file coverage-gaps`). Absent on
+    /// (`// fallow-ignore-file untested-export`). Absent on
     /// `add-test-import`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub comment: Option<String>,
@@ -424,5 +421,43 @@ pub enum UntestedExportActionType {
     AddTestImport,
     /// Suppress coverage-gap reporting for the export's file with a
     /// file-level comment.
+    SuppressFile,
+}
+
+/// Suggested action attached to a mocked-seam coverage-gap entry.
+///
+/// Each entry has two actions: an `add-integration-test` primary action and
+/// a `suppress-file` action (`// fallow-ignore-file coverage-gaps` in the
+/// importer). The `note` field is set on `add-integration-test`, and the
+/// `comment` field is set on `suppress-file`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct MockedSeamAction {
+    /// Action type identifier.
+    #[serde(rename = "type")]
+    pub kind: MockedSeamActionType,
+    /// Whether `fallow fix` can apply this action. Both variants are manual.
+    pub auto_fixable: bool,
+    /// Human-readable description of the action.
+    pub description: String,
+    /// Why no test runs the import with the real module. Present on
+    /// `add-integration-test`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    /// The file-level comment to insert in the importer. Present on
+    /// `suppress-file`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comment: Option<String>,
+}
+
+/// Discriminant for [`MockedSeamAction::kind`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "kebab-case")]
+pub enum MockedSeamActionType {
+    /// Add a test that runs the importer with the real mocked module.
+    AddIntegrationTest,
+    /// Suppress coverage-gap reporting for the importer with a file-level
+    /// comment.
     SuppressFile,
 }

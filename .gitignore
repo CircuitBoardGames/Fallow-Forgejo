@@ -20,6 +20,7 @@ node_modules/
 !tests/fixtures/peer-chain-through-root-peer/node_modules/
 !tests/fixtures/peer-chain-through-required-peer/node_modules/
 !tests/fixtures/peer-chain-through-unlisted-peer/node_modules/
+!tests/fixtures/derived-run-parity/node_modules/
 !tests/fixtures/peer-chain-through-workspace-peer/node_modules/
 !tests/fixtures/runtime-peer-classification/node_modules/
 !tests/fixtures/runtime-peer-workspace-classification/packages/app/node_modules/
@@ -41,8 +42,8 @@ node_modules/
 
 # Coverage reports
 coverage/
-# But allow the CLI's `fallow coverage` subcommand module
-!crates/cli/src/coverage/
+# But allow the runner's `fallow coverage` subcommand module
+!crates/coverage-runner/src/coverage/
 # And allow the v8-coverage normalizer crate
 !crates/v8-coverage/
 
@@ -111,7 +112,11 @@ editors/vscode/LICENSE
 !.claude/agents/
 
 # Codex
-.codex/
+# Local Codex config stays out of Git. The generated custom agents are tracked.
+**/.codex/
+!/.codex/
+/.codex/*
+!/.codex/agents/
 AGENTS.md
 !/AGENTS.md
 !crates/cli/AGENTS.md
@@ -124,7 +129,9 @@ AGENTS.md
 
 # In-flight feature plans written by /fallow-implement and re-read by /panel-review,
 # the implementation phase, and /fallow-review. Transient; promoted concepts go to decisions/.
-.plans/
+# No trailing slash: maintainer worktrees link .plans to a shared folder, and a
+# pattern with a slash does not match a symlink.
+.plans
 # Stray undotted variant: research/plan scratch docs belong in the gitignored
 # .plans/, never committed. Ignored so `git add -A` cannot sweep one in again.
 plans/

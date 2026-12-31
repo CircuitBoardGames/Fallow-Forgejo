@@ -2,16 +2,7 @@ use super::helpers::*;
 
 fn unresolved_import(specifier: &str) -> ResolvedImport {
     ResolvedImport {
-        info: ImportInfo {
-            source: specifier.to_string(),
-            imported_name: ImportedName::Named("value".to_string()),
-            local_name: "value".to_string(),
-            is_type_only: false,
-            is_type_only_star: false,
-            from_style: false,
-            span: oxc_span::Span::default(),
-            source_span: oxc_span::Span::default(),
-        },
+        info: ImportInfo::named(specifier.to_string(), "value".to_string()),
         target: ResolveResult::Unresolvable(specifier.to_string()),
     }
 }
@@ -24,16 +15,11 @@ fn unresolved_import_detected() {
         exports: vec![].into(),
         re_exports: vec![],
         resolved_imports: vec![ResolvedImport {
-            info: ImportInfo {
-                source: "./missing-file".to_string(),
-                imported_name: ImportedName::Named("foo".to_string()),
-                local_name: "foo".to_string(),
-                is_type_only: false,
-                is_type_only_star: false,
-                from_style: false,
-                span: oxc_span::Span::new(0, 30),
-                source_span: oxc_span::Span::default(),
-            },
+            info: ImportInfo::named("./missing-file".to_string(), "foo".to_string()).with_spans(
+                oxc_span::Span::new(0, 30),
+                oxc_span::Span::default(),
+                oxc_span::Span::default(),
+            ),
             target: ResolveResult::Unresolvable("./missing-file".to_string()),
         }],
         resolved_dynamic_imports: vec![],
@@ -51,6 +37,8 @@ fn unresolved_import_detected() {
         exported_factory_return_object_shapes: std::sync::Arc::default(),
         type_member_types: std::sync::Arc::default(),
         missing_export_targets: vec![],
+        resolved_augmentations: Vec::new(),
+        multiline_statement_spans: Box::default(),
     }];
 
     let config = test_config(PathBuf::from("/project"));
@@ -61,6 +49,7 @@ fn unresolved_import_detected() {
         &resolved_modules,
         &config,
         &suppressions,
+        &[],
         &[],
         &[],
         &[],
@@ -100,15 +89,18 @@ fn ignore_unresolved_imports_filters_raw_specifier_globs() {
         exported_factory_return_object_shapes: std::sync::Arc::default(),
         type_member_types: std::sync::Arc::default(),
         missing_export_targets: vec![],
+        resolved_augmentations: Vec::new(),
+        multiline_statement_spans: Box::default(),
     }];
 
     let mut config = test_config(PathBuf::from("/project"));
     config.ignore_unresolved_imports = ["@example/icons", "@example/icons/**", "../generated/**"]
         .into_iter()
         .map(|pattern| {
-            globset::Glob::new(pattern)
-                .expect("test glob should compile")
-                .compile_matcher()
+            fallow_config::try_compile_matcher(
+                &globset::Glob::new(pattern).expect("test glob should compile"),
+            )
+            .expect("test glob compiles")
         })
         .collect();
     let suppressions = SuppressionContext::empty();
@@ -118,6 +110,7 @@ fn ignore_unresolved_imports_filters_raw_specifier_globs() {
         &resolved_modules,
         &config,
         &suppressions,
+        &[],
         &[],
         &[],
         &[],
@@ -162,6 +155,8 @@ fn ignore_unresolved_imports_matches_leading_dot_slash_specifiers() {
         exported_factory_return_object_shapes: std::sync::Arc::default(),
         type_member_types: std::sync::Arc::default(),
         missing_export_targets: vec![],
+        resolved_augmentations: Vec::new(),
+        multiline_statement_spans: Box::default(),
     }];
 
     // Resolve through the real config pipeline so the leading "./" strip
@@ -191,6 +186,7 @@ fn ignore_unresolved_imports_matches_leading_dot_slash_specifiers() {
         &[],
         &[],
         &[],
+        &[],
         &line_offsets,
     );
     let specifiers: Vec<&str> = unresolved
@@ -216,6 +212,8 @@ fn multi_binding_re_export_reports_one_unresolved_finding_per_specifier() {
             span: oxc_span::Span::new(span_start, span_start + 1),
             statement_span: oxc_span::Span::new(0, 0),
             source_span: oxc_span::Span::new(0, 0),
+            visibility: fallow_types::extract::VisibilityTag::None,
+            expected_unused_reason: None,
         },
         target: ResolveResult::Unresolvable("./missing.js".to_string()),
     };
@@ -241,6 +239,8 @@ fn multi_binding_re_export_reports_one_unresolved_finding_per_specifier() {
         exported_factory_return_object_shapes: std::sync::Arc::default(),
         type_member_types: std::sync::Arc::default(),
         missing_export_targets: vec![],
+        resolved_augmentations: Vec::new(),
+        multiline_statement_spans: Box::default(),
     }];
 
     let config = test_config(PathBuf::from("/project"));
@@ -251,6 +251,7 @@ fn multi_binding_re_export_reports_one_unresolved_finding_per_specifier() {
         &resolved_modules,
         &config,
         &suppressions,
+        &[],
         &[],
         &[],
         &[],
@@ -292,6 +293,8 @@ fn multi_line_re_export(imported: &str, span_start: u32) -> ResolvedReExport {
             span: oxc_span::Span::new(span_start, span_start + 5),
             statement_span: oxc_span::Span::new(0, 62),
             source_span: oxc_span::Span::new(47, 61),
+            visibility: fallow_types::extract::VisibilityTag::None,
+            expected_unused_reason: None,
         },
         target: ResolveResult::Unresolvable("./missing.js".to_string()),
     }
@@ -325,6 +328,7 @@ fn multi_line_re_export_anchors_on_the_specifier_line() {
         &[],
         &[],
         &[],
+        &[],
         &line_offsets,
     );
 
@@ -344,11 +348,7 @@ fn one_suppression_above_the_statement_covers_the_multi_line_re_export() {
     let config = test_config(PathBuf::from("/project"));
     // `// fallow-ignore-next-line unresolved-import` above the statement
     // targets the statement's first line, four lines above the anchor.
-    let supps = vec![Suppression::issue(
-        1,
-        0,
-        suppress::IssueKind::UnresolvedImport,
-    )];
+    let supps = vec![Suppression::finding(1, 0, suppress::Rule::UnresolvedImport)];
     let mut supp_map: FxHashMap<FileId, &[Suppression]> = FxHashMap::default();
     supp_map.insert(FileId(0), &supps);
     let suppressions = SuppressionContext::from_map(supp_map);
@@ -359,6 +359,7 @@ fn one_suppression_above_the_statement_covers_the_multi_line_re_export() {
         &resolved_modules,
         &config,
         &suppressions,
+        &[],
         &[],
         &[],
         &[],
@@ -385,16 +386,14 @@ fn suppressed_anchor_statement_retires_the_specifier_for_the_module() {
             span: oxc_span::Span::new(72, 76),
             statement_span: oxc_span::Span::new(63, 100),
             source_span: oxc_span::Span::new(84, 98),
+            visibility: fallow_types::extract::VisibilityTag::None,
+            expected_unused_reason: None,
         },
         target: ResolveResult::Unresolvable("./missing.js".to_string()),
     });
     let resolved_modules = vec![module];
     let config = test_config(PathBuf::from("/project"));
-    let supps = vec![Suppression::issue(
-        1,
-        0,
-        suppress::IssueKind::UnresolvedImport,
-    )];
+    let supps = vec![Suppression::finding(1, 0, suppress::Rule::UnresolvedImport)];
     let mut supp_map: FxHashMap<FileId, &[Suppression]> = FxHashMap::default();
     supp_map.insert(FileId(0), &supps);
     let suppressions = SuppressionContext::from_map(supp_map);
@@ -406,6 +405,7 @@ fn suppressed_anchor_statement_retires_the_specifier_for_the_module() {
         &resolved_modules,
         &config,
         &suppressions,
+        &[],
         &[],
         &[],
         &[],
@@ -434,6 +434,8 @@ fn single_line_re_export_keeps_the_statement_line_anchor() {
                 span: oxc_span::Span::new(9, 10),
                 statement_span: oxc_span::Span::new(0, 34),
                 source_span: oxc_span::Span::new(19, 33),
+                visibility: fallow_types::extract::VisibilityTag::None,
+                expected_unused_reason: None,
             },
             target: ResolveResult::Unresolvable("./missing.js".to_string()),
         }],
@@ -449,6 +451,7 @@ fn single_line_re_export_keeps_the_statement_line_anchor() {
         &resolved_modules,
         &config,
         &suppressions,
+        &[],
         &[],
         &[],
         &[],
@@ -476,16 +479,16 @@ fn unresolved_dynamic_import_detected_with_real_location() {
         re_exports: vec![],
         resolved_imports: vec![],
         resolved_dynamic_imports: vec![ResolvedImport {
-            info: ImportInfo {
-                source: "./missing-dynamic".to_string(),
-                imported_name: ImportedName::SideEffect,
-                local_name: String::new(),
-                is_type_only: false,
-                is_type_only_star: false,
-                from_style: false,
-                span: oxc_span::Span::new(14, 41),
-                source_span: oxc_span::Span::default(),
-            },
+            info: ImportInfo::new(
+                "./missing-dynamic".to_string(),
+                ImportedName::SideEffect,
+                String::new(),
+            )
+            .with_spans(
+                oxc_span::Span::new(14, 41),
+                oxc_span::Span::default(),
+                oxc_span::Span::default(),
+            ),
             target: ResolveResult::Unresolvable("./missing-dynamic".to_string()),
         }],
         resolved_dynamic_patterns: vec![],
@@ -502,6 +505,8 @@ fn unresolved_dynamic_import_detected_with_real_location() {
         exported_factory_return_object_shapes: std::sync::Arc::default(),
         type_member_types: std::sync::Arc::default(),
         missing_export_targets: vec![],
+        resolved_augmentations: Vec::new(),
+        multiline_statement_spans: Box::default(),
     }];
 
     let config = test_config(PathBuf::from("/project"));
@@ -514,6 +519,7 @@ fn unresolved_dynamic_import_detected_with_real_location() {
         &resolved_modules,
         &config,
         &suppressions,
+        &[],
         &[],
         &[],
         &[],
@@ -544,16 +550,7 @@ fn unresolved_platform_builtins_not_reported() {
         .iter()
         .enumerate()
         .map(|(index, spec)| ResolvedImport {
-            info: ImportInfo {
-                source: (*spec).to_string(),
-                imported_name: ImportedName::Named(format!("import_{index}")),
-                local_name: format!("import_{index}"),
-                is_type_only: false,
-                is_type_only_star: false,
-                from_style: false,
-                span: oxc_span::Span::default(),
-                source_span: oxc_span::Span::default(),
-            },
+            info: ImportInfo::named((*spec).to_string(), format!("import_{index}")),
             target: ResolveResult::Unresolvable((*spec).to_string()),
         })
         .collect();
@@ -579,6 +576,8 @@ fn unresolved_platform_builtins_not_reported() {
         exported_factory_return_object_shapes: std::sync::Arc::default(),
         type_member_types: std::sync::Arc::default(),
         missing_export_targets: vec![],
+        resolved_augmentations: Vec::new(),
+        multiline_statement_spans: Box::default(),
     }];
 
     let config = test_config(PathBuf::from("/project"));
@@ -589,6 +588,7 @@ fn unresolved_platform_builtins_not_reported() {
         &resolved_modules,
         &config,
         &suppressions,
+        &[],
         &[],
         &[],
         &[],
@@ -613,16 +613,12 @@ fn unresolved_virtual_module_not_reported() {
         exports: vec![].into(),
         re_exports: vec![],
         resolved_imports: vec![ResolvedImport {
-            info: ImportInfo {
-                source: "virtual:generated-pages".to_string(),
-                imported_name: ImportedName::Named("pages".to_string()),
-                local_name: "pages".to_string(),
-                is_type_only: false,
-                is_type_only_star: false,
-                from_style: false,
-                span: oxc_span::Span::new(0, 40),
-                source_span: oxc_span::Span::default(),
-            },
+            info: ImportInfo::named("virtual:generated-pages".to_string(), "pages".to_string())
+                .with_spans(
+                    oxc_span::Span::new(0, 40),
+                    oxc_span::Span::default(),
+                    oxc_span::Span::default(),
+                ),
             target: ResolveResult::Unresolvable("virtual:generated-pages".to_string()),
         }],
         resolved_dynamic_imports: vec![],
@@ -640,6 +636,8 @@ fn unresolved_virtual_module_not_reported() {
         exported_factory_return_object_shapes: std::sync::Arc::default(),
         type_member_types: std::sync::Arc::default(),
         missing_export_targets: vec![],
+        resolved_augmentations: Vec::new(),
+        multiline_statement_spans: Box::default(),
     }];
 
     let config = test_config(PathBuf::from("/project"));
@@ -650,6 +648,7 @@ fn unresolved_virtual_module_not_reported() {
         &resolved_modules,
         &config,
         &suppressions,
+        &[],
         &[],
         &[],
         &[],
@@ -670,16 +669,11 @@ fn unresolved_import_with_virtual_prefix_not_reported() {
         exports: vec![].into(),
         re_exports: vec![],
         resolved_imports: vec![ResolvedImport {
-            info: ImportInfo {
-                source: "#imports".to_string(),
-                imported_name: ImportedName::Named("useRouter".to_string()),
-                local_name: "useRouter".to_string(),
-                is_type_only: false,
-                is_type_only_star: false,
-                from_style: false,
-                span: oxc_span::Span::new(0, 25),
-                source_span: oxc_span::Span::default(),
-            },
+            info: ImportInfo::named("#imports".to_string(), "useRouter".to_string()).with_spans(
+                oxc_span::Span::new(0, 25),
+                oxc_span::Span::default(),
+                oxc_span::Span::default(),
+            ),
             target: ResolveResult::Unresolvable("#imports".to_string()),
         }],
         resolved_dynamic_imports: vec![],
@@ -697,6 +691,8 @@ fn unresolved_import_with_virtual_prefix_not_reported() {
         exported_factory_return_object_shapes: std::sync::Arc::default(),
         type_member_types: std::sync::Arc::default(),
         missing_export_targets: vec![],
+        resolved_augmentations: Vec::new(),
+        multiline_statement_spans: Box::default(),
     }];
 
     let config = test_config(PathBuf::from("/project"));
@@ -708,6 +704,7 @@ fn unresolved_import_with_virtual_prefix_not_reported() {
         &config,
         &suppressions,
         &["#"], // Nuxt-style virtual prefix
+        &[],
         &[],
         &[],
         &line_offsets,
@@ -733,16 +730,16 @@ fn unresolved_tanstack_start_virtual_imports_not_reported() {
         .into_iter()
         .enumerate()
         .map(|(index, spec)| ResolvedImport {
-            info: ImportInfo {
-                source: spec.to_string(),
-                imported_name: ImportedName::Named("default".to_string()),
-                local_name: format!("virtual_{index}"),
-                is_type_only: false,
-                is_type_only_star: false,
-                from_style: false,
-                span: oxc_span::Span::new(0, 15),
-                source_span: oxc_span::Span::default(),
-            },
+            info: ImportInfo::new(
+                spec.to_string(),
+                ImportedName::Named("default".to_string()),
+                format!("virtual_{index}"),
+            )
+            .with_spans(
+                oxc_span::Span::new(0, 15),
+                oxc_span::Span::default(),
+                oxc_span::Span::default(),
+            ),
             target: ResolveResult::Unresolvable(spec.to_string()),
         })
         .collect(),
@@ -761,6 +758,8 @@ fn unresolved_tanstack_start_virtual_imports_not_reported() {
         exported_factory_return_object_shapes: std::sync::Arc::default(),
         type_member_types: std::sync::Arc::default(),
         missing_export_targets: vec![],
+        resolved_augmentations: Vec::new(),
+        multiline_statement_spans: Box::default(),
     }];
 
     let config = test_config(PathBuf::from("/project"));
@@ -775,6 +774,7 @@ fn unresolved_tanstack_start_virtual_imports_not_reported() {
             "tanstack-start-manifest:",
             "tanstack-start-injected-head-scripts:",
         ],
+        &[],
         &[],
         &[],
         &line_offsets,
@@ -795,42 +795,33 @@ fn unresolved_import_suppressed_by_generated_import_pattern() {
         re_exports: vec![],
         resolved_imports: vec![
             ResolvedImport {
-                info: ImportInfo {
-                    source: "./$types".to_string(),
-                    imported_name: ImportedName::Named("PageLoad".to_string()),
-                    local_name: "PageLoad".to_string(),
-                    is_type_only: true,
-                    is_type_only_star: false,
-                    from_style: false,
-                    span: oxc_span::Span::new(0, 40),
-                    source_span: oxc_span::Span::default(),
-                },
+                info: ImportInfo::named("./$types".to_string(), "PageLoad".to_string())
+                    .with_spans(
+                        oxc_span::Span::new(0, 40),
+                        oxc_span::Span::default(),
+                        oxc_span::Span::default(),
+                    )
+                    .with_type_only(true),
                 target: ResolveResult::Unresolvable("./$types".to_string()),
             },
             ResolvedImport {
-                info: ImportInfo {
-                    source: "./$types.js".to_string(),
-                    imported_name: ImportedName::Named("PageLoad".to_string()),
-                    local_name: "PageLoad".to_string(),
-                    is_type_only: true,
-                    is_type_only_star: false,
-                    from_style: false,
-                    span: oxc_span::Span::new(50, 90),
-                    source_span: oxc_span::Span::default(),
-                },
+                info: ImportInfo::named("./$types.js".to_string(), "PageLoad".to_string())
+                    .with_spans(
+                        oxc_span::Span::new(50, 90),
+                        oxc_span::Span::default(),
+                        oxc_span::Span::default(),
+                    )
+                    .with_type_only(true),
                 target: ResolveResult::Unresolvable("./$types.js".to_string()),
             },
             ResolvedImport {
-                info: ImportInfo {
-                    source: "./$types.ts".to_string(),
-                    imported_name: ImportedName::Named("PageLoad".to_string()),
-                    local_name: "PageLoad".to_string(),
-                    is_type_only: true,
-                    is_type_only_star: false,
-                    from_style: false,
-                    span: oxc_span::Span::new(100, 140),
-                    source_span: oxc_span::Span::default(),
-                },
+                info: ImportInfo::named("./$types.ts".to_string(), "PageLoad".to_string())
+                    .with_spans(
+                        oxc_span::Span::new(100, 140),
+                        oxc_span::Span::default(),
+                        oxc_span::Span::default(),
+                    )
+                    .with_type_only(true),
                 target: ResolveResult::Unresolvable("./$types.ts".to_string()),
             },
         ],
@@ -849,6 +840,8 @@ fn unresolved_import_suppressed_by_generated_import_pattern() {
         exported_factory_return_object_shapes: std::sync::Arc::default(),
         type_member_types: std::sync::Arc::default(),
         missing_export_targets: vec![],
+        resolved_augmentations: Vec::new(),
+        multiline_statement_spans: Box::default(),
     }];
 
     let config = test_config(PathBuf::from("/project"));
@@ -861,6 +854,7 @@ fn unresolved_import_suppressed_by_generated_import_pattern() {
         &suppressions,
         &[],
         &["/$types"], // SvelteKit-style generated import
+        &[],
         &[],
         &line_offsets,
     );
@@ -880,42 +874,32 @@ fn unresolved_import_suppressed_by_generated_type_import_prefix() {
         re_exports: vec![],
         resolved_imports: vec![
             ResolvedImport {
-                info: ImportInfo {
-                    source: "./+types/root".to_string(),
-                    imported_name: ImportedName::Named("Route".to_string()),
-                    local_name: "Route".to_string(),
-                    is_type_only: true,
-                    is_type_only_star: false,
-                    from_style: false,
-                    span: oxc_span::Span::new(0, 45),
-                    source_span: oxc_span::Span::default(),
-                },
+                info: ImportInfo::named("./+types/root".to_string(), "Route".to_string())
+                    .with_spans(
+                        oxc_span::Span::new(0, 45),
+                        oxc_span::Span::default(),
+                        oxc_span::Span::default(),
+                    )
+                    .with_type_only(true),
                 target: ResolveResult::Unresolvable("./+types/root".to_string()),
             },
             ResolvedImport {
-                info: ImportInfo {
-                    source: "./+types/runtime".to_string(),
-                    imported_name: ImportedName::Named("runtimeValue".to_string()),
-                    local_name: "runtimeValue".to_string(),
-                    is_type_only: false,
-                    is_type_only_star: false,
-                    from_style: false,
-                    span: oxc_span::Span::new(50, 100),
-                    source_span: oxc_span::Span::default(),
-                },
+                info: ImportInfo::named("./+types/runtime".to_string(), "runtimeValue".to_string())
+                    .with_spans(
+                        oxc_span::Span::new(50, 100),
+                        oxc_span::Span::default(),
+                        oxc_span::Span::default(),
+                    ),
                 target: ResolveResult::Unresolvable("./+types/runtime".to_string()),
             },
             ResolvedImport {
-                info: ImportInfo {
-                    source: "./not-types/root".to_string(),
-                    imported_name: ImportedName::Named("Other".to_string()),
-                    local_name: "Other".to_string(),
-                    is_type_only: true,
-                    is_type_only_star: false,
-                    from_style: false,
-                    span: oxc_span::Span::new(105, 150),
-                    source_span: oxc_span::Span::default(),
-                },
+                info: ImportInfo::named("./not-types/root".to_string(), "Other".to_string())
+                    .with_spans(
+                        oxc_span::Span::new(105, 150),
+                        oxc_span::Span::default(),
+                        oxc_span::Span::default(),
+                    )
+                    .with_type_only(true),
                 target: ResolveResult::Unresolvable("./not-types/root".to_string()),
             },
         ],
@@ -934,6 +918,8 @@ fn unresolved_import_suppressed_by_generated_type_import_prefix() {
         exported_factory_return_object_shapes: std::sync::Arc::default(),
         type_member_types: std::sync::Arc::default(),
         missing_export_targets: vec![],
+        resolved_augmentations: Vec::new(),
+        multiline_statement_spans: Box::default(),
     }];
 
     let config = test_config(PathBuf::from("/project"));
@@ -947,6 +933,7 @@ fn unresolved_import_suppressed_by_generated_type_import_prefix() {
         &[],
         &[],
         &["./+types/"],
+        &[],
         &line_offsets,
     );
 
@@ -970,16 +957,13 @@ fn generated_type_import_prefix_is_plugin_gated() {
         exports: vec![].into(),
         re_exports: vec![],
         resolved_imports: vec![ResolvedImport {
-            info: ImportInfo {
-                source: "./+types/root".to_string(),
-                imported_name: ImportedName::Named("Route".to_string()),
-                local_name: "Route".to_string(),
-                is_type_only: true,
-                is_type_only_star: false,
-                from_style: false,
-                span: oxc_span::Span::new(0, 45),
-                source_span: oxc_span::Span::default(),
-            },
+            info: ImportInfo::named("./+types/root".to_string(), "Route".to_string())
+                .with_spans(
+                    oxc_span::Span::new(0, 45),
+                    oxc_span::Span::default(),
+                    oxc_span::Span::default(),
+                )
+                .with_type_only(true),
             target: ResolveResult::Unresolvable("./+types/root".to_string()),
         }],
         resolved_dynamic_imports: vec![],
@@ -997,6 +981,8 @@ fn generated_type_import_prefix_is_plugin_gated() {
         exported_factory_return_object_shapes: std::sync::Arc::default(),
         type_member_types: std::sync::Arc::default(),
         missing_export_targets: vec![],
+        resolved_augmentations: Vec::new(),
+        multiline_statement_spans: Box::default(),
     }];
 
     let config = test_config(PathBuf::from("/project"));
@@ -1007,6 +993,7 @@ fn generated_type_import_prefix_is_plugin_gated() {
         &resolved_modules,
         &config,
         &suppressions,
+        &[],
         &[],
         &[],
         &[],
@@ -1025,16 +1012,11 @@ fn unresolved_import_suppressed_by_inline_comment() {
         exports: vec![].into(),
         re_exports: vec![],
         resolved_imports: vec![ResolvedImport {
-            info: ImportInfo {
-                source: "./broken".to_string(),
-                imported_name: ImportedName::Named("thing".to_string()),
-                local_name: "thing".to_string(),
-                is_type_only: false,
-                is_type_only_star: false,
-                from_style: false,
-                span: oxc_span::Span::new(0, 20),
-                source_span: oxc_span::Span::default(),
-            },
+            info: ImportInfo::named("./broken".to_string(), "thing".to_string()).with_spans(
+                oxc_span::Span::new(0, 20),
+                oxc_span::Span::default(),
+                oxc_span::Span::default(),
+            ),
             target: ResolveResult::Unresolvable("./broken".to_string()),
         }],
         resolved_dynamic_imports: vec![],
@@ -1052,14 +1034,12 @@ fn unresolved_import_suppressed_by_inline_comment() {
         exported_factory_return_object_shapes: std::sync::Arc::default(),
         type_member_types: std::sync::Arc::default(),
         missing_export_targets: vec![],
+        resolved_augmentations: Vec::new(),
+        multiline_statement_spans: Box::default(),
     }];
 
     let config = test_config(PathBuf::from("/project"));
-    let supps = vec![Suppression::issue(
-        1,
-        0,
-        suppress::IssueKind::UnresolvedImport,
-    )];
+    let supps = vec![Suppression::finding(1, 0, suppress::Rule::UnresolvedImport)];
     let mut supp_map: FxHashMap<FileId, &[Suppression]> = FxHashMap::default();
     supp_map.insert(FileId(0), &supps);
     let suppressions = SuppressionContext::from_map(supp_map);
@@ -1069,6 +1049,7 @@ fn unresolved_import_suppressed_by_inline_comment() {
         &resolved_modules,
         &config,
         &suppressions,
+        &[],
         &[],
         &[],
         &[],
@@ -1090,16 +1071,16 @@ fn unresolved_dynamic_import_suppressed_by_inline_comment() {
         re_exports: vec![],
         resolved_imports: vec![],
         resolved_dynamic_imports: vec![ResolvedImport {
-            info: ImportInfo {
-                source: "./broken-dynamic".to_string(),
-                imported_name: ImportedName::SideEffect,
-                local_name: String::new(),
-                is_type_only: false,
-                is_type_only_star: false,
-                from_style: false,
-                span: oxc_span::Span::new(14, 40),
-                source_span: oxc_span::Span::default(),
-            },
+            info: ImportInfo::new(
+                "./broken-dynamic".to_string(),
+                ImportedName::SideEffect,
+                String::new(),
+            )
+            .with_spans(
+                oxc_span::Span::new(14, 40),
+                oxc_span::Span::default(),
+                oxc_span::Span::default(),
+            ),
             target: ResolveResult::Unresolvable("./broken-dynamic".to_string()),
         }],
         resolved_dynamic_patterns: vec![],
@@ -1116,14 +1097,12 @@ fn unresolved_dynamic_import_suppressed_by_inline_comment() {
         exported_factory_return_object_shapes: std::sync::Arc::default(),
         type_member_types: std::sync::Arc::default(),
         missing_export_targets: vec![],
+        resolved_augmentations: Vec::new(),
+        multiline_statement_spans: Box::default(),
     }];
 
     let config = test_config(PathBuf::from("/project"));
-    let supps = vec![Suppression::issue(
-        2,
-        1,
-        suppress::IssueKind::UnresolvedImport,
-    )];
+    let supps = vec![Suppression::finding(2, 1, suppress::Rule::UnresolvedImport)];
     let mut supp_map: FxHashMap<FileId, &[Suppression]> = FxHashMap::default();
     supp_map.insert(FileId(0), &supps);
     let suppressions = SuppressionContext::from_map(supp_map);
@@ -1135,6 +1114,7 @@ fn unresolved_dynamic_import_suppressed_by_inline_comment() {
         &resolved_modules,
         &config,
         &suppressions,
+        &[],
         &[],
         &[],
         &[],
@@ -1155,16 +1135,11 @@ fn unresolved_import_file_level_suppression() {
         exports: vec![].into(),
         re_exports: vec![],
         resolved_imports: vec![ResolvedImport {
-            info: ImportInfo {
-                source: "./nonexistent".to_string(),
-                imported_name: ImportedName::Named("x".to_string()),
-                local_name: "x".to_string(),
-                is_type_only: false,
-                is_type_only_star: false,
-                from_style: false,
-                span: oxc_span::Span::new(0, 25),
-                source_span: oxc_span::Span::default(),
-            },
+            info: ImportInfo::named("./nonexistent".to_string(), "x".to_string()).with_spans(
+                oxc_span::Span::new(0, 25),
+                oxc_span::Span::default(),
+                oxc_span::Span::default(),
+            ),
             target: ResolveResult::Unresolvable("./nonexistent".to_string()),
         }],
         resolved_dynamic_imports: vec![],
@@ -1182,14 +1157,12 @@ fn unresolved_import_file_level_suppression() {
         exported_factory_return_object_shapes: std::sync::Arc::default(),
         type_member_types: std::sync::Arc::default(),
         missing_export_targets: vec![],
+        resolved_augmentations: Vec::new(),
+        multiline_statement_spans: Box::default(),
     }];
 
     let config = test_config(PathBuf::from("/project"));
-    let supps = vec![Suppression::issue(
-        0,
-        1,
-        suppress::IssueKind::UnresolvedImport,
-    )];
+    let supps = vec![Suppression::finding(0, 1, suppress::Rule::UnresolvedImport)];
     let mut supp_map: FxHashMap<FileId, &[Suppression]> = FxHashMap::default();
     supp_map.insert(FileId(0), &supps);
     let suppressions = SuppressionContext::from_map(supp_map);
@@ -1199,6 +1172,7 @@ fn unresolved_import_file_level_suppression() {
         &resolved_modules,
         &config,
         &suppressions,
+        &[],
         &[],
         &[],
         &[],
@@ -1220,29 +1194,19 @@ fn resolved_import_not_reported_as_unresolved() {
         re_exports: vec![],
         resolved_imports: vec![
             ResolvedImport {
-                info: ImportInfo {
-                    source: "react".to_string(),
-                    imported_name: ImportedName::Named("useState".to_string()),
-                    local_name: "useState".to_string(),
-                    is_type_only: false,
-                    is_type_only_star: false,
-                    from_style: false,
-                    span: oxc_span::Span::new(0, 20),
-                    source_span: oxc_span::Span::default(),
-                },
+                info: ImportInfo::named("react".to_string(), "useState".to_string()).with_spans(
+                    oxc_span::Span::new(0, 20),
+                    oxc_span::Span::default(),
+                    oxc_span::Span::default(),
+                ),
                 target: ResolveResult::NpmPackage("react".to_string()),
             },
             ResolvedImport {
-                info: ImportInfo {
-                    source: "./utils".to_string(),
-                    imported_name: ImportedName::Named("helper".to_string()),
-                    local_name: "helper".to_string(),
-                    is_type_only: false,
-                    is_type_only_star: false,
-                    from_style: false,
-                    span: oxc_span::Span::new(25, 50),
-                    source_span: oxc_span::Span::default(),
-                },
+                info: ImportInfo::named("./utils".to_string(), "helper".to_string()).with_spans(
+                    oxc_span::Span::new(25, 50),
+                    oxc_span::Span::default(),
+                    oxc_span::Span::default(),
+                ),
                 target: ResolveResult::InternalModule(FileId(1)),
             },
         ],
@@ -1261,6 +1225,8 @@ fn resolved_import_not_reported_as_unresolved() {
         exported_factory_return_object_shapes: std::sync::Arc::default(),
         type_member_types: std::sync::Arc::default(),
         missing_export_targets: vec![],
+        resolved_augmentations: Vec::new(),
+        multiline_statement_spans: Box::default(),
     }];
 
     let config = test_config(PathBuf::from("/project"));
@@ -1271,6 +1237,7 @@ fn resolved_import_not_reported_as_unresolved() {
         &resolved_modules,
         &config,
         &suppressions,
+        &[],
         &[],
         &[],
         &[],
@@ -1297,6 +1264,7 @@ fn no_resolved_modules_produces_no_unresolved() {
         &[],
         &[],
         &[],
+        &[],
         &line_offsets,
     );
 
@@ -1314,16 +1282,11 @@ fn unresolved_import_not_suppressed_by_wrong_kind() {
         exports: vec![].into(),
         re_exports: vec![],
         resolved_imports: vec![ResolvedImport {
-            info: ImportInfo {
-                source: "./broken".to_string(),
-                imported_name: ImportedName::Named("thing".to_string()),
-                local_name: "thing".to_string(),
-                is_type_only: false,
-                is_type_only_star: false,
-                from_style: false,
-                span: oxc_span::Span::new(0, 20),
-                source_span: oxc_span::Span::default(),
-            },
+            info: ImportInfo::named("./broken".to_string(), "thing".to_string()).with_spans(
+                oxc_span::Span::new(0, 20),
+                oxc_span::Span::default(),
+                oxc_span::Span::default(),
+            ),
             target: ResolveResult::Unresolvable("./broken".to_string()),
         }],
         resolved_dynamic_imports: vec![],
@@ -1341,10 +1304,12 @@ fn unresolved_import_not_suppressed_by_wrong_kind() {
         exported_factory_return_object_shapes: std::sync::Arc::default(),
         type_member_types: std::sync::Arc::default(),
         missing_export_targets: vec![],
+        resolved_augmentations: Vec::new(),
+        multiline_statement_spans: Box::default(),
     }];
 
     let config = test_config(PathBuf::from("/project"));
-    let supps = vec![Suppression::issue(1, 0, suppress::IssueKind::UnusedExport)];
+    let supps = vec![Suppression::finding(1, 0, suppress::Rule::UnusedExport)];
     let mut supp_map: FxHashMap<FileId, &[Suppression]> = FxHashMap::default();
     supp_map.insert(FileId(0), &supps);
     let suppressions = SuppressionContext::from_map(supp_map);
@@ -1357,6 +1322,7 @@ fn unresolved_import_not_suppressed_by_wrong_kind() {
         &[],
         &[],
         &[],
+        &[],
         &line_offsets,
     );
 
@@ -1364,6 +1330,45 @@ fn unresolved_import_not_suppressed_by_wrong_kind() {
         unresolved.len(),
         1,
         "suppression with wrong issue kind should not suppress unresolved import"
+    );
+}
+
+/// A checked alias points at a known directory, so a missing target under it
+/// reports although the Nuxt `#` virtual prefix matches. A workspace alias
+/// counts only for the files of its workspace.
+#[test]
+fn checked_alias_prefix_overrides_virtual_prefix_in_its_scope() {
+    let root = PathBuf::from("/project");
+    let spec = "#layers/base/lib/missing";
+    let resolved_modules = vec![
+        module_with_unresolved(root.join("apps/web/pages/index.vue"), &[spec, "#imports"]),
+        module_with_unresolved(root.join("apps/admin/pages/index.vue"), &[spec]),
+    ];
+    let checked = [crate::plugins::CheckedAliasPrefix {
+        scope: "apps/web".to_string(),
+        prefix: "#layers/base/".to_string(),
+    }];
+    let config = test_config(root.clone());
+    let suppressions = SuppressionContext::empty();
+    let line_offsets: LineOffsetsMap<'_> = FxHashMap::default();
+
+    let unresolved: Vec<(PathBuf, String)> = find_unresolved_imports(
+        &resolved_modules,
+        &config,
+        &suppressions,
+        &["#"],
+        &[],
+        &[],
+        &checked,
+        &line_offsets,
+    )
+    .into_iter()
+    .map(|import| (import.path, import.specifier))
+    .collect();
+
+    assert_eq!(
+        unresolved,
+        vec![(root.join("apps/web/pages/index.vue"), spec.to_string())]
     );
 }
 
@@ -1392,6 +1397,8 @@ fn module_with_unresolved(path: PathBuf, specifiers: &[&str]) -> ResolvedModule 
         exported_factory_return_object_shapes: std::sync::Arc::default(),
         type_member_types: std::sync::Arc::default(),
         missing_export_targets: vec![],
+        resolved_augmentations: Vec::new(),
+        multiline_statement_spans: Box::default(),
     }
 }
 
@@ -1409,6 +1416,7 @@ fn unresolved_specifiers(root: &Path, importer: &str, specifiers: &[&str]) -> Ve
         &resolved_modules,
         &config,
         &suppressions,
+        &[],
         &[],
         &[],
         &[],
@@ -1505,4 +1513,128 @@ fn gitignore_rules_do_not_apply_without_a_git_repository() {
     let unresolved = unresolved_specifiers(&root, "src/index.ts", &["../dist/out.js"]);
 
     assert_eq!(unresolved, vec!["../dist/out.js"]);
+}
+
+/// A generator writes `keys.generated.ts`, and the ignore rule names that
+/// file. The import leaves out the extension, as the resolver allows.
+#[test]
+fn extensionless_import_of_a_gitignored_generated_file_is_not_unresolved() {
+    let (_dir, root) = git_project();
+    write_file(&root.join(".gitignore"), "src/keys.generated.ts\n");
+
+    let unresolved = unresolved_specifiers(
+        &root,
+        "src/index.ts",
+        &["./keys.generated", "./keys.missing"],
+    );
+
+    assert_eq!(unresolved, vec!["./keys.missing"]);
+}
+
+/// An ignored directory index (`./generated` for `generated/index.ts`) and a
+/// `.js` specifier of an ignored `.ts` file name the same generated files.
+#[test]
+fn index_and_js_specifiers_of_gitignored_generated_files_are_not_unresolved() {
+    let (_dir, root) = git_project();
+    write_file(
+        &root.join(".gitignore"),
+        "src/client/index.ts\nsrc/*.gen.ts\n",
+    );
+
+    let unresolved = unresolved_specifiers(
+        &root,
+        "src/index.ts",
+        &["./client", "./api.gen.js", "./api.gen.css"],
+    );
+
+    assert_eq!(unresolved, vec!["./api.gen.css"]);
+}
+
+/// A rule that ignores every file with an extension, or every index file,
+/// does not name the file of one import. A typo stays reported.
+#[test]
+fn broad_extension_or_index_rules_do_not_hide_a_missing_import() {
+    let (_dir, root) = git_project();
+    write_file(
+        &root.join(".gitignore"),
+        "*.js\n*.d.ts\nindex.ts\nsrc/*.mjs\n",
+    );
+
+    let unresolved = unresolved_specifiers(&root, "src/index.ts", &["./typo-helper", "./nodir"]);
+
+    assert_eq!(unresolved, vec!["./typo-helper", "./nodir"]);
+}
+
+#[test]
+fn provided_dependency_rules_suppress_unresolved_imports_for_matching_files_only() {
+    let resolved_modules = vec![
+        ResolvedModule {
+            file_id: FileId(0),
+            path: PathBuf::from("/project/apps/storybook/.storybook/manager.ts"),
+            resolved_imports: vec![
+                unresolved_import("storybook/manager-api"),
+                unresolved_import("storybook/theming"),
+                unresolved_import("./missing-theme"),
+            ],
+            ..Default::default()
+        },
+        ResolvedModule {
+            file_id: FileId(1),
+            path: PathBuf::from("/project/src/app.ts"),
+            resolved_imports: vec![
+                unresolved_import("storybook/manager-api"),
+                unresolved_import("./missing-app-helper"),
+            ],
+            ..Default::default()
+        },
+    ];
+
+    let config = test_config(PathBuf::from("/project"));
+    let suppressions = SuppressionContext::empty();
+    let line_offsets: LineOffsetsMap<'_> = FxHashMap::default();
+    let provided = vec![ProvidedDependencyRule::new(
+        "**/.storybook/**",
+        std::iter::empty::<&str>(),
+        ["storybook/"],
+    )];
+
+    let unresolved = find_unresolved_imports_with_provided_deps(
+        &resolved_modules,
+        &config,
+        &suppressions,
+        &[],
+        &[],
+        &[],
+        &[],
+        &provided,
+        &line_offsets,
+    );
+
+    let pairs: Vec<(String, String)> = unresolved
+        .into_iter()
+        .map(|u| {
+            let rel = u
+                .path
+                .strip_prefix("/project")
+                .unwrap_or(&u.path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            (rel, u.specifier)
+        })
+        .collect();
+
+    assert_eq!(
+        pairs,
+        vec![
+            (
+                "apps/storybook/.storybook/manager.ts".to_string(),
+                "./missing-theme".to_string()
+            ),
+            (
+                "src/app.ts".to_string(),
+                "storybook/manager-api".to_string()
+            ),
+            ("src/app.ts".to_string(), "./missing-app-helper".to_string()),
+        ]
+    );
 }

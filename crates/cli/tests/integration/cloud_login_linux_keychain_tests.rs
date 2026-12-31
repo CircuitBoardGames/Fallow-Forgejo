@@ -25,14 +25,7 @@ use crate::inspect_cloud_tests::{
 
 /// The key that the mock device flow issues in [`DEVICE_TOKEN`].
 const ISSUED_KEY: &str = "fallow_read_k1_fromlogin";
-const LOGIN: &[&str] = &[
-    "cloud",
-    "login",
-    "--machine-name",
-    "ci-box",
-    "--format",
-    "json",
-];
+const LOGIN: &[&str] = &["cloud", "login", "--machine-name", "ci-box"];
 const LOGOUT: &[&str] = &["cloud", "logout", "--format", "json"];
 
 /// Use the automatic store. `with_dbus` keeps the D-Bus session of the test
@@ -88,7 +81,11 @@ fn cloud_login_without_a_dbus_session_stores_the_key_in_a_0600_file() {
 
     let login = run_with(LOGIN, dir.path(), &env, automatic_store(false));
     assert_eq!(login.code, 0, "stderr={}", login.stderr);
-    assert_eq!(parse_json(&login)["store"], "credentials_file");
+    assert!(
+        login.stderr.contains("in the credentials file"),
+        "{}",
+        login.stderr
+    );
 
     let config = home.path().join(".config").join("fallow");
     let credentials = config.join("credentials");
@@ -131,7 +128,11 @@ fn cloud_login_with_a_secret_service_stores_the_key_in_the_keyring() {
 
     let login = run_with(LOGIN, dir.path(), &env, automatic_store(true));
     assert_eq!(login.code, 0, "stderr={}", login.stderr);
-    assert_eq!(parse_json(&login)["store"], "keychain");
+    assert!(
+        login.stderr.contains("in the OS keychain"),
+        "{}",
+        login.stderr
+    );
     assert_eq!(
         secret_service_key(&endpoint).as_deref(),
         Some(ISSUED_KEY),
@@ -153,5 +154,86 @@ fn cloud_login_with_a_secret_service_stores_the_key_in_the_keyring() {
         secret_service_key(&endpoint),
         None,
         "logout clears the keyring"
+    );
+}
+
+/// Run `cloud logout` with a fake `secret-tool` whose body is `script`, a
+/// D-Bus address, and a credentials file that holds a key for the endpoint.
+/// Returns the output and the text of the credentials file after the logout.
+fn logout_with_fake_keyring(script: &str) -> (CommandOutput, String) {
+    let (dir, home) = project();
+    let bin = home.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let fake = bin.join("secret-tool");
+    fallow_engine::stub_executable::write_stub_executable(&fake, &format!("#!/bin/sh\n{script}\n"));
+    let endpoint = "http://127.0.0.1:9";
+    let config = home.path().join(".config").join("fallow");
+    std::fs::create_dir_all(&config).unwrap();
+    let credentials = config.join("credentials");
+    std::fs::write(
+        &credentials,
+        serde_json::json!({ "version": 1, "keys": { endpoint: ISSUED_KEY } }).to_string(),
+    )
+    .unwrap();
+    let env = Env {
+        api_url: Some(endpoint),
+        api_key: None,
+        home: home.path(),
+    };
+    let path = std::env::join_paths(
+        std::iter::once(bin).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
+    let logout = run_with(LOGOUT, dir.path(), &env, |command: &mut Command| {
+        command
+            .env_remove("FALLOW_CREDENTIAL_STORE")
+            .env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent")
+            .env("PATH", &path);
+    });
+    let left = std::fs::read_to_string(&credentials).unwrap_or_default();
+    drop((dir, home));
+    (logout, left)
+}
+
+#[test]
+fn cloud_logout_reports_a_keychain_that_keeps_the_key() {
+    let (logout, left) = logout_with_fake_keyring(&format!(
+        "if [ \"$1\" = lookup ]; then echo {ISSUED_KEY}; exit 0; fi\nexit 1"
+    ));
+
+    assert_eq!(
+        logout.code, 2,
+        "stdout={} stderr={}",
+        logout.stdout, logout.stderr
+    );
+    let error = parse_json(&logout);
+    assert_eq!(error["error"], true);
+    let message = error["message"].as_str().unwrap();
+    assert!(message.contains("logout is incomplete"), "{message}");
+    assert!(
+        message.contains("removed the key from the credentials file"),
+        "{message}"
+    );
+    assert!(
+        !left.contains(ISSUED_KEY),
+        "the file entry is removed: {left}"
+    );
+}
+
+#[test]
+fn cloud_logout_without_a_secret_service_uses_only_the_file() {
+    let (logout, left) = logout_with_fake_keyring("exit 1");
+
+    assert_eq!(
+        logout.code, 0,
+        "stdout={} stderr={}",
+        logout.stdout, logout.stderr
+    );
+    let removed = parse_json(&logout);
+    assert_eq!(removed["removed_from_keychain"], false);
+    assert_eq!(removed["removed_from_credentials_file"], true);
+    assert!(
+        !left.contains(ISSUED_KEY),
+        "the file entry is removed: {left}"
     );
 }

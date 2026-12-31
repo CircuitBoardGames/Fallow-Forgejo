@@ -1,6 +1,6 @@
 # @fallow-cli/linux-arm64-gnu
 
-This package contains the Linux ARM64 (glibc) binaries of the [`fallow`](https://www.npmjs.com/package/fallow) CLI. Fallow is codebase intelligence for TypeScript and JavaScript: unused code, duplication, circular dependencies, complexity and architecture checks.
+This package contains the Linux ARM64 (glibc) binaries of the [`fallow`](https://npmx.dev/package/fallow) CLI. Fallow keeps TypeScript and JavaScript codebases clean: dead code, duplication, architecture rules, import cycles, complexity, styling drift, and PR gates.
 
 ## Install
 
@@ -12,7 +12,7 @@ npm install --save-dev fallow
 
 ## Verification
 
-Before the first run, the `fallow` package checks the Ed25519 signature (`fallow.sig`) and the SHA-256 digest (`fallowDigests` in `package.json`) of the binary. When a check fails, `fallow` does not run the binary.
+Before the first run, the `fallow` package checks the Ed25519 signature (`fallow.sig`), the ML-DSA-65 signature (`fallow.mldsa65.sig`) and the SHA-256 digest (`fallowDigests` in `package.json`) of the binary. When a check fails, `fallow` does not run the binary.
 
 ## Links
 

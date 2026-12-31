@@ -11,6 +11,7 @@
 //! that the visitor gives today never changes.
 
 use oxc_ast::ast::*;
+use oxc_span::GetSpan;
 
 use crate::js_text::JsText;
 
@@ -19,6 +20,14 @@ use crate::js_text::JsText;
 /// [`CUT_LITERAL_SUFFIX`].
 const MAX_CONTEXT_LITERAL_CHARS: usize = 40;
 
+/// Maximum number of bytes of the callee in a context name.
+///
+/// Real callees are short (`router.get`, `test.describe.only`). Each function
+/// argument of the call holds a copy of the name, so a long callee times many
+/// arguments costs their product. A longer dotted callee falls back to its
+/// last property, and a callee that is still too long gives no name.
+const MAX_CALLEE_LABEL_BYTES: usize = 128;
+
 /// Suffix of a string literal that a context name cut.
 const CUT_LITERAL_SUFFIX: &str = "...";
 
@@ -26,11 +35,31 @@ const CUT_LITERAL_SUFFIX: &str = "...";
 /// `Effect.fn("span")(function* () {...})`.
 const SPAN_NAMED_CONSTRUCTOR: &str = "fn";
 
+/// A context name and how far it reaches.
+pub struct ContextName {
+    pub name: String,
+    pub reach: NameReach,
+}
+
+/// Which functions a context name can name.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum NameReach {
+    /// A name from a string literal or a template literal without
+    /// substitutions. It also reaches an anonymous generator through a call
+    /// argument, and it replaces the name that a returned generator takes
+    /// from its enclosing function.
+    Calls,
+    /// A name from a template literal with substitutions. It reaches only a
+    /// function argument that would otherwise get a placeholder, so a name
+    /// that the visitor gave before this name existed never changes.
+    DirectFunctions,
+}
+
 /// Name for the first argument of `<x>.fn("span")(fn)` or `fn("span")(fn)`.
 ///
 /// Effect uses the string as the name of the function in traces, so the
 /// complexity unit uses it too. Returns `None` for any other call shape.
-pub fn span_name(call: &CallExpression<'_>) -> Option<String> {
+pub fn span_name(call: &CallExpression<'_>, source: &str) -> Option<ContextName> {
     let Expression::CallExpression(constructor) = call.callee.without_parentheses() else {
         return None;
     };
@@ -47,29 +76,38 @@ pub fn span_name(call: &CallExpression<'_>) -> Option<String> {
     constructor
         .arguments
         .first()
-        .and_then(argument_literal)
-        .map(|literal| cut_literal(&literal))
+        .and_then(|argument| argument_literal(argument, source))
+        .map(|(literal, reach)| ContextName {
+            name: cut_literal(&literal),
+            reach,
+        })
 }
 
 /// Name for the function arguments after a string-literal first argument:
 /// `router.get("/users", (req) => ...)` gives `router.get("/users")`.
 ///
-/// Returns `None` when the first argument is not a string literal or when the
-/// callee has no readable name (a call result, a computed member).
-pub fn string_keyed_call_name(call: &CallExpression<'_>) -> Option<String> {
+/// Returns `None` when the first argument is not a string or template literal,
+/// or when the callee has no readable name (a call result, a computed member).
+pub fn string_keyed_call_name(call: &CallExpression<'_>, source: &str) -> Option<ContextName> {
     // Most calls with a string first argument (`require("x")`, `t("key")`)
     // hold no function, so check the shape before any allocation.
     if !call.arguments.iter().skip(1).any(can_hold_named_function) {
         return None;
     }
-    let literal = call.arguments.first().and_then(argument_literal)?;
+    let (literal, reach) = call
+        .arguments
+        .first()
+        .and_then(|argument| argument_literal(argument, source))?;
     let callee = callee_label(&call.callee)?;
     // A backslash and a double quote in the literal get a backslash, so the
     // quoted literal in the name stays one token.
     let quoted = cut_literal(&literal)
         .replace('\\', "\\\\")
         .replace('"', "\\\"");
-    Some(format!("{callee}(\"{quoted}\")"))
+    Some(ContextName {
+        name: format!("{callee}(\"{quoted}\")"),
+        reach,
+    })
 }
 
 /// Whether an argument is a function, or a call that can hold an anonymous
@@ -123,29 +161,94 @@ fn has_generator_argument(call: &CallExpression<'_>) -> bool {
     call.arguments.iter().any(is_anonymous_generator)
 }
 
-/// The value of a string literal or of a template literal without
-/// substitutions. A character that breaks a one-line name becomes a space.
-fn argument_literal(argument: &Argument<'_>) -> Option<String> {
-    let raw = match argument {
-        Argument::StringLiteral(literal) => literal.value.text(),
-        Argument::TemplateLiteral(template) if template.expressions.is_empty() => template
-            .quasis
-            .first()
-            .and_then(|quasi| quasi.value.cooked)
-            .map(JsText::text)?,
-        _ => return None,
-    };
-    Some(
-        raw.chars()
-            .map(|c| if breaks_one_line_name(c) { ' ' } else { c })
-            .collect(),
-    )
+/// The value of a string literal or of a template literal. A substitution of
+/// a template literal keeps its source text, so `` `case ${mode}` `` gives
+/// `case ${mode}`. A character that breaks a one-line name becomes a space.
+///
+/// `source` is the text that the AST spans index.
+fn argument_literal(argument: &Argument<'_>, source: &str) -> Option<(String, NameReach)> {
+    match argument {
+        Argument::StringLiteral(literal) => {
+            let mut text = LiteralText::default();
+            text.push(&literal.value.text());
+            Some((text.0, NameReach::Calls))
+        }
+        Argument::TemplateLiteral(template) => {
+            let reach = if template.expressions.is_empty() {
+                NameReach::Calls
+            } else {
+                NameReach::DirectFunctions
+            };
+            Some((template_text(template, source)?, reach))
+        }
+        _ => None,
+    }
 }
 
-/// A control character breaks the line. A `|` or a backtick breaks a
-/// Markdown table cell or a code span in the CI summaries.
+/// The cooked text of each quasi, with the source of each substitution
+/// between `${` and `}`. A run of whitespace in a substitution becomes one
+/// space, so a substitution on many lines gives a one-line name.
+fn template_text(template: &TemplateLiteral<'_>, source: &str) -> Option<String> {
+    let mut text = LiteralText::default();
+    for (index, quasi) in template.quasis.iter().enumerate() {
+        text.push(&quasi.value.cooked.map(JsText::text)?);
+        let Some(expression) = template.expressions.get(index) else {
+            break;
+        };
+        let span = expression.span();
+        let code = source.get(span.start as usize..span.end as usize)?;
+        text.push("${");
+        text.push_collapsed(code);
+        text.push("}");
+        if text.is_full() {
+            break;
+        }
+    }
+    Some(text.0)
+}
+
+/// Text of a context literal. It keeps one character more than
+/// [`MAX_CONTEXT_LITERAL_CHARS`], so that [`cut_literal`] sees that the
+/// literal is too long, and it stops there: a longer copy is waste.
+#[derive(Default)]
+struct LiteralText(String);
+
+impl LiteralText {
+    const LIMIT: usize = MAX_CONTEXT_LITERAL_CHARS + 1;
+
+    fn is_full(&self) -> bool {
+        self.0.chars().count() >= Self::LIMIT
+    }
+
+    fn push(&mut self, part: &str) {
+        let room = Self::LIMIT.saturating_sub(self.0.chars().count());
+        self.0.extend(
+            part.chars()
+                .take(room)
+                .map(|c| if breaks_one_line_name(c) { ' ' } else { c }),
+        );
+    }
+
+    /// Push `code` with each run of whitespace as one space and no
+    /// whitespace at the start or the end.
+    fn push_collapsed(&mut self, code: &str) {
+        for (index, word) in code.split_whitespace().enumerate() {
+            if self.is_full() {
+                return;
+            }
+            if index > 0 {
+                self.push(" ");
+            }
+            self.push(word);
+        }
+    }
+}
+
+/// A control character or a Unicode line or paragraph separator breaks the
+/// line. A `|` or a backtick breaks a Markdown table cell or a code span in
+/// the CI summaries.
 fn breaks_one_line_name(c: char) -> bool {
-    c.is_control() || c == '|' || c == '`'
+    c.is_control() || matches!(c, '\u{2028}' | '\u{2029}' | '|' | '`')
 }
 
 fn cut_literal(literal: &str) -> String {
@@ -158,27 +261,50 @@ fn cut_literal(literal: &str) -> String {
 
 /// Readable callee: a dotted path when every segment is an identifier
 /// (`Command.make`), else the last property (`handle` in `a.b().handle`).
+/// A label longer than [`MAX_CALLEE_LABEL_BYTES`] is not used.
 fn callee_label(callee: &Expression<'_>) -> Option<String> {
     match callee.without_parentheses() {
-        Expression::Identifier(ident) => Some(ident.name.to_string()),
+        Expression::Identifier(ident) => fits_callee_label(ident.name.as_str()),
         Expression::StaticMemberExpression(member) => {
-            Some(dotted_path(&member.object).map_or_else(
-                || member.property.name.to_string(),
-                |object| format!("{object}.{}", member.property.name),
-            ))
+            let property = member.property.name.as_str();
+            match dotted_path(&member.object, property.len() + 1) {
+                Some(object) => Some(format!("{object}.{property}")),
+                None => fits_callee_label(property),
+            }
         }
         _ => None,
     }
 }
 
-fn dotted_path(expr: &Expression<'_>) -> Option<String> {
-    match expr.without_parentheses() {
-        Expression::Identifier(ident) => Some(ident.name.to_string()),
-        Expression::StaticMemberExpression(member) => {
-            dotted_path(&member.object).map(|object| format!("{object}.{}", member.property.name))
+fn fits_callee_label(name: &str) -> Option<String> {
+    (name.len() <= MAX_CALLEE_LABEL_BYTES).then(|| name.to_string())
+}
+
+/// The dotted path of `expr` when every segment is an identifier and the path
+/// plus `reserved` bytes fits in [`MAX_CALLEE_LABEL_BYTES`].
+fn dotted_path(mut expr: &Expression<'_>, reserved: usize) -> Option<String> {
+    let mut names = Vec::new();
+    let mut bytes = reserved;
+    loop {
+        let (name, next) = match expr.without_parentheses() {
+            Expression::Identifier(ident) => (ident.name.as_str(), None),
+            Expression::StaticMemberExpression(member) => {
+                (member.property.name.as_str(), Some(&member.object))
+            }
+            _ => return None,
+        };
+        bytes += name.len() + usize::from(next.is_some());
+        if bytes > MAX_CALLEE_LABEL_BYTES {
+            return None;
         }
-        _ => None,
+        names.push(name);
+        match next {
+            Some(object) => expr = object,
+            None => break,
+        }
     }
+    names.reverse();
+    Some(names.join("."))
 }
 
 #[cfg(all(test, not(miri)))]
@@ -198,9 +324,12 @@ mod tests {
         read(&stmt.expression)
     }
 
-    fn call_name(source: &str, name: fn(&CallExpression<'_>) -> Option<String>) -> Option<String> {
+    fn call_name(
+        source: &str,
+        name: fn(&CallExpression<'_>, &str) -> Option<ContextName>,
+    ) -> Option<String> {
         with_expression(source, |expr| match expr {
-            Expression::CallExpression(call) => name(call),
+            Expression::CallExpression(call) => name(call, source).map(|name| name.name),
             _ => panic!("expected a call in {source}"),
         })
     }
@@ -253,6 +382,17 @@ mod tests {
     }
 
     #[test]
+    fn string_keyed_call_name_cuts_a_long_callee_to_its_last_property() {
+        let long_callee = format!("a{}.handle(\"x\", () => 1)", ".segment".repeat(40));
+        assert_eq!(
+            call_name(&long_callee, string_keyed_call_name),
+            Some("handle(\"x\")".to_owned())
+        );
+        let long_name = format!("{}(\"x\", () => 1)", "f".repeat(MAX_CALLEE_LABEL_BYTES + 1));
+        assert_eq!(call_name(&long_name, string_keyed_call_name), None);
+    }
+
+    #[test]
     fn string_keyed_call_name_needs_a_literal_first_argument() {
         assert_eq!(
             call_name(
@@ -262,12 +402,46 @@ mod tests {
             None
         );
         assert_eq!(
-            call_name("on(`a${b}`, () => 1)", string_keyed_call_name),
-            None
-        );
-        assert_eq!(
             call_name("f()(\"a\", () => 1)", string_keyed_call_name),
             None
+        );
+    }
+
+    #[test]
+    fn template_literals_keep_the_source_of_each_substitution() {
+        assert_eq!(
+            call_name(
+                "test(`scenario A ${mode}`, () => 1)",
+                string_keyed_call_name
+            ),
+            Some("test(\"scenario A ${mode}\")".to_owned())
+        );
+        assert_eq!(
+            call_name("it(`${a.b} then ${f(x)}`, () => 1)", string_keyed_call_name),
+            Some("it(\"${a.b} then ${f(x)}\")".to_owned())
+        );
+        assert_eq!(
+            call_name("Effect.fn(`Users.${op}`)(function* () {})", span_name),
+            Some("Users.${op}".to_owned())
+        );
+    }
+
+    #[test]
+    fn unicode_line_separators_become_spaces() {
+        assert_eq!(
+            call_name(
+                "it(`a\u{2028}b\u{2029}${c}`, () => 1)",
+                string_keyed_call_name
+            ),
+            Some("it(\"a b ${c}\")".to_owned())
+        );
+    }
+
+    #[test]
+    fn template_substitutions_on_many_lines_stay_on_one_line() {
+        assert_eq!(
+            call_name("it(`a ${x &&\n    y} c`, () => 1)", string_keyed_call_name),
+            Some("it(\"a ${x && y} c\")".to_owned())
         );
     }
 

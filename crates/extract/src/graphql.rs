@@ -45,18 +45,19 @@ pub fn extract_graphql_imports(source: &str) -> Vec<ImportInfo> {
             continue;
         }
 
-        imports.push(ImportInfo {
-            source: import_source.to_string(),
-            imported_name: ImportedName::SideEffect,
-            local_name: String::new(),
-            is_type_only: false,
-            is_type_only_star: false,
-            from_style: false,
-            span: cap
-                .get(0)
-                .map_or_else(Span::default, |m| span_from_usize(m.start(), m.end())),
-            source_span: span_from_usize(source_match.start(), source_match.end()),
-        });
+        imports.push(
+            ImportInfo::new(
+                import_source.to_string(),
+                ImportedName::SideEffect,
+                String::new(),
+            )
+            .with_spans(
+                cap.get(0)
+                    .map_or_else(Span::default, |m| span_from_usize(m.start(), m.end())),
+                span_from_usize(source_match.start(), source_match.end()),
+                oxc_span::Span::default(),
+            ),
+        );
     }
 
     imports.sort_unstable_by(|a, b| {
@@ -70,12 +71,13 @@ pub fn extract_graphql_imports(source: &str) -> Vec<ImportInfo> {
 
 pub fn parse_graphql_to_module(file_id: FileId, source: &str, content_hash: u64) -> ModuleInfo {
     let parsed_suppressions = crate::suppress::parse_suppressions_from_source(source);
+    let (suppressions, suppression_extras) = parsed_suppressions.into_module_parts();
     ModuleInfo {
+        suppression_extras,
         imports: extract_graphql_imports(source),
         content_hash,
-        suppressions: parsed_suppressions.suppressions,
-        unknown_suppression_kinds: parsed_suppressions.unknown_kinds,
-        line_offsets: fallow_types::extract::compute_line_offsets(source),
+        suppressions,
+        line_offsets: fallow_types::extract::compute_line_offsets(source).into(),
         ..ModuleInfo::empty(file_id)
     }
 }
@@ -110,7 +112,7 @@ mod tests {
         assert!(
             imports
                 .iter()
-                .all(|import| matches!(import.imported_name, ImportedName::SideEffect))
+                .all(|import| matches!(import.imported_name(), ImportedName::SideEffect))
         );
     }
 
@@ -126,6 +128,6 @@ mod tests {
         assert_eq!(info.content_hash, 42);
         assert_eq!(info.imports.len(), 1);
         assert_eq!(info.imports[0].source, "./content.graphql");
-        assert_eq!(info.line_offsets, vec![0, 28, 59]);
+        assert_eq!(&*info.line_offsets, &[0, 28, 59]);
     }
 }

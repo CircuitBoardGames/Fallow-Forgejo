@@ -1,6 +1,7 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use colored::Colorize;
+use crate::report::colorize::Colorize;
+use fallow_types::output_dead_code::{ReachabilityCaveat, caveat_labels};
 use fallow_types::semantic::{
     SemanticCompleteness, SemanticNamespace, SemanticSymbolImpact, SemanticSymbolTrace,
 };
@@ -40,7 +41,7 @@ pub(in crate::report) fn print_dependency_usage_trace_human(trace: &DependencyTr
         lines.extend(build_dependency_usage_human_lines(usage, quiet));
     }
     for line in lines {
-        crate::report::sink::outln!("{line}");
+        crate::report::sink::outln!("{}", super::report_line(&line));
     }
 }
 
@@ -50,7 +51,44 @@ pub(in crate::report) fn print_clone_trace_human(trace: &CloneTrace, root: &Path
 
 fn print_lines(lines: &[String]) {
     for line in lines {
-        eprintln!("{line}");
+        errln!("{}", super::report_line(line));
+    }
+}
+
+pub fn print_trace_caveat(caveats: &[ReachabilityCaveat], sources: &[PathBuf]) {
+    if let Some(line) = trace_caveat_line(caveats, sources) {
+        crate::report::sink::textln!("{line}");
+    }
+}
+
+fn trace_caveat_line(caveats: &[ReachabilityCaveat], sources: &[PathBuf]) -> Option<String> {
+    let labels = caveat_labels(caveats)?;
+    let paths = sources
+        .iter()
+        .map(|path| path.to_string_lossy().replace('\\', "/"))
+        .collect::<Vec<_>>();
+    Some(format_trace_caveat(&labels, &paths))
+}
+
+pub fn format_trace_caveat(labels: &str, paths: &[impl std::borrow::Borrow<str>]) -> String {
+    let mut line = format!("  Caveat: {labels}");
+    if !paths.is_empty() {
+        line.push_str(". Not fully read: ");
+        line.push_str(&paths.join(", "));
+        if paths.len() >= fallow_types::trace::UnreadSources::SAMPLE_LIMIT {
+            line.push_str(". Other paths can be missing.");
+        }
+    }
+    line
+}
+
+fn usage_label(used: bool, caveats: &[ReachabilityCaveat]) -> colored::ColoredString {
+    if used {
+        "USED".green().bold()
+    } else if caveats.is_empty() {
+        "UNUSED".red().bold()
+    } else {
+        "NO USE FOUND".yellow().bold()
     }
 }
 
@@ -59,10 +97,8 @@ fn build_export_trace_human_lines(trace: &ExportTrace) -> Vec<String> {
     lines.push(String::new());
     let status_icon = if trace.star_export_ambiguity.is_some() {
         "AMBIGUOUS".yellow().bold()
-    } else if trace.is_used {
-        "USED".green().bold()
     } else {
-        "UNUSED".red().bold()
+        usage_label(trace.is_used, &trace.reachability_caveats)
     };
     lines.push(format!(
         "  {status_icon} {} in {}",
@@ -84,6 +120,10 @@ fn build_export_trace_human_lines(trace: &ExportTrace) -> Vec<String> {
     lines.push(format!("  File: {reachable}{entry}"));
     lines.push(format!("  Namespace: {}", namespace_name(trace.namespace)));
     lines.push(format!("  Reason: {}", trace.reason));
+    lines.extend(trace_caveat_line(
+        &trace.reachability_caveats,
+        &trace.unread_sources,
+    ));
     for credit in &trace.plugin_credits {
         lines.push(format!(
             "  Plugin credit: {} {}",
@@ -165,7 +205,7 @@ fn push_direct_references(lines: &mut Vec<String>, refs: &[ExportReference]) {
 
 /// A short suffix that tells the reader a name search does not find the
 /// consumer, or finds it only under another name. Empty for `found`.
-pub(in crate::report) fn search_hint(
+fn search_hint(
     visibility: Option<fallow_types::trace::SearchVisibility>,
     search_as: Option<&str>,
 ) -> String {
@@ -213,11 +253,7 @@ fn build_class_member_trace_human_lines(trace: &ClassMemberTrace) -> Vec<String>
     ));
     lines.push(String::new());
 
-    let owner_status = if trace.owner_is_used {
-        "USED".green().bold()
-    } else {
-        "UNUSED".red().bold()
-    };
+    let owner_status = usage_label(trace.owner_is_used, &trace.reachability_caveats);
     let reachable = if trace.owner_file_reachable {
         "reachable".green()
     } else {
@@ -237,6 +273,10 @@ fn build_class_member_trace_human_lines(trace: &ClassMemberTrace) -> Vec<String>
         namespace_name(trace.owner_namespace)
     ));
     lines.push(format!("  Reason: {}", trace.reason));
+    lines.extend(trace_caveat_line(
+        &trace.reachability_caveats,
+        &trace.unread_sources,
+    ));
 
     push_direct_references(&mut lines, &trace.owner_direct_references);
     push_re_export_chains(&mut lines, &trace.owner_re_export_chains);
@@ -417,6 +457,10 @@ fn build_file_trace_human_lines(trace: &FileTrace) -> Vec<String> {
         "  {reachable} {}{entry}",
         trace.file.display().to_string().bold()
     ));
+    lines.extend(trace_caveat_line(
+        &trace.reachability_caveats,
+        &trace.unread_sources,
+    ));
     push_trace_sources(&mut lines, &trace.sources);
 
     push_file_trace_exports(&mut lines, trace);
@@ -442,8 +486,10 @@ fn push_file_trace_exports(lines: &mut Vec<String>, trace: &FileTrace) {
             format!("used by the {} plugin", credit.plugin)
                 .green()
                 .to_string()
-        } else {
+        } else if trace.reachability_caveats.is_empty() {
             "unused".red().to_string()
+        } else {
+            "no use found".yellow().to_string()
         };
         let type_tag = if export.is_type_only {
             " (type)".dimmed().to_string()
@@ -667,15 +713,15 @@ fn push_usage_site_lines(lines: &mut Vec<String>, page: &UsageSitePage) {
 fn build_dependency_trace_human_lines(trace: &DependencyTrace) -> Vec<String> {
     let mut lines = Vec::new();
     lines.push(String::new());
-    let status = if trace.is_used {
-        "USED".green().bold()
-    } else {
-        "UNUSED".red().bold()
-    };
+    let status = usage_label(trace.is_used, &trace.reachability_caveats);
     lines.push(format!(
         "  {status} {} ({} import(s))",
         trace.package_name.bold(),
         trace.import_count
+    ));
+    lines.extend(trace_caveat_line(
+        &trace.reachability_caveats,
+        &trace.unread_sources,
     ));
     if !trace.sources.is_empty() {
         push_trace_sources(&mut lines, &trace.sources);
@@ -720,6 +766,16 @@ fn build_dependency_trace_human_lines(trace: &DependencyTrace) -> Vec<String> {
         lines.push(String::new());
         lines.push(format!("  {}", describe_tooling_credit(credit).dimmed()));
     }
+    for plugin in &trace.tooling_without_evidence {
+        lines.push(String::new());
+        lines.push(format!(
+            "  {}",
+            format!(
+                "Listed as tooling by the {plugin} plugin, but the project shows no use of the tool. Add a config file of the plugin, or a package.json script, CI workflow or git hook that runs one of its packages."
+            )
+            .dimmed()
+        ));
+    }
     if !trace.unused_in.is_empty() {
         lines.push(String::new());
         lines.push("  Reported unused in:".to_string());
@@ -729,6 +785,18 @@ fn build_dependency_trace_human_lines(trace: &DependencyTrace) -> Vec<String> {
         lines.push(format!(
             "  {}",
             "Each manifest is checked on its own. An import credits the nearest manifest that installs the package."
+                .dimmed()
+        ));
+    }
+    if !trace.type_only_in.is_empty() {
+        lines.push(String::new());
+        lines.push("  Reported type-only in:".to_string());
+        for path in &trace.type_only_in {
+            lines.push(format!("    {} {}", "->".dimmed(), path.display()));
+        }
+        lines.push(format!(
+            "  {}",
+            "Each manifest is checked on its own. A runtime import in a workspace that installs the package does not count for these manifests."
                 .dimmed()
         ));
     }
@@ -745,6 +813,14 @@ fn describe_tooling_credit(credit: &fallow_types::trace::ToolingCredit) -> Strin
         ),
         ("plugin-reference", _, Some(reference)) => format!(
             "Credited as tooling of the {plugin} plugin: a package.json script, CI config or git hook runs {reference}."
+        ),
+        ("plugin-dependency", Some(manifest), _) => format!(
+            "Credited as tooling of the {plugin} plugin: {} lists it in dependencies.",
+            manifest.display()
+        ),
+        ("implicit-dependency", Some(manifest), _) => format!(
+            "Credited as an implicit dependency: {} lists it, and the check never reports an implicit dependency in dependencies or optionalDependencies.",
+            manifest.display()
         ),
         ("ambient-types", _, _) => "Credited as a type package that declares globals.".to_string(),
         ("types-target", _, Some(target)) => {
@@ -766,7 +842,54 @@ fn describe_tooling_credit(credit: &fallow_types::trace::ToolingCredit) -> Strin
             "Credited as an own peer: {} lists it in peerDependencies and devDependencies.",
             manifest.display()
         ),
+        ("virtual-module-import", Some(file), Some(specifier)) => format!(
+            "Credited as the package behind the {plugin} virtual module {specifier}, which {} imports.",
+            file.display()
+        ),
+        ("jsx-runtime", Some(config), Some(file)) => format!(
+            "Credited as the automatic JSX runtime of {file}, selected by the {plugin} plugin in {}.",
+            config.display()
+        ),
+        ("component-runtime", _, Some(file)) => {
+            format!("Credited as the framework runtime that the compiled code of {file} imports.")
+        }
+        ("config-reference", config, reference) => describe_config_reference(
+            credit.plugin.as_deref(),
+            config.as_deref(),
+            reference.as_deref(),
+        ),
+        ("platform-binary", Some(manifest), _) => format!(
+            "Credited as a platform binary: {} lists it in optionalDependencies, and the package manager installs only the binary for the host.",
+            manifest.display()
+        ),
+        ("workspace-link", _, _) => {
+            "Credited as a workspace link: the root package.json link: or file: entry is the only declaration of the workspace.".to_string()
+        }
+        ("iconify-icons", _, _) => {
+            "Credited as an Iconify icon set that a source file uses by icon name.".to_string()
+        }
+        ("inline-loader", _, _) => {
+            "Credited as a loader that an inline loader request in an import names.".to_string()
+        }
         (reason, _, _) => format!("Credited as tooling ({reason})."),
+    }
+}
+
+fn describe_config_reference(
+    plugin: Option<&str>,
+    config: Option<&Path>,
+    reference: Option<&str>,
+) -> String {
+    let by = plugin.map_or_else(String::new, |plugin| format!(" of the {plugin} plugin"));
+    let source = config.map_or_else(
+        || format!("a config{by}"),
+        |config| format!("{}{by}", config.display()),
+    );
+    match reference {
+        Some(needed) => {
+            format!("Credited because {source} needs {needed}, and this package also provides it.")
+        }
+        None => format!("Credited because {source} names it."),
     }
 }
 
@@ -805,7 +928,7 @@ fn build_clone_trace_human_lines(trace: &CloneTrace, root: &Path) -> Vec<String>
     lines.push(format!(
         "  {} {}",
         "Docs:".dimmed(),
-        super::dupes::DOCS_DUPLICATION.dimmed()
+        super::duplication::DOCS_DUPLICATION.dimmed()
     ));
     lines.push(String::new());
     lines
@@ -822,8 +945,7 @@ fn push_clone_group_lines(
 ) {
     let similarity = group
         .similarity
-        .map(|value| format!(", {:.0}% similar", value * 100.0))
-        .unwrap_or_default();
+        .map_or_default(|value| format!(", {:.0}% similar", value * 100.0));
     lines.push(String::new());
     lines.push(format!(
         "  {}  {} ({} lines, {} tokens, {} instance{}, spread {}{})",
@@ -879,7 +1001,7 @@ mod tests {
         ClassMemberTrace, CloneTrace, DependencyTrace, ExportReference, ExportTrace, FileTrace,
         ReExportChain, TracedCloneGroup, TracedExport, TracedReExport,
     };
-    use fallow_types::duplicates::{CloneInstance, RefactoringKind, RefactoringSuggestion};
+    use fallow_types::duplication::{CloneInstance, RefactoringKind, RefactoringSuggestion};
     use fallow_types::trace::NamespacedExportReferences;
 
     use super::*;
@@ -924,6 +1046,8 @@ mod tests {
         semantic: Option<SemanticSymbolTrace>,
     ) -> fallow_types::trace::ExportTrace {
         ExportTrace {
+            reachability_caveats: Vec::new(),
+            unread_sources: Vec::new(),
             file: PathBuf::from("src/impl.ts"),
             export_name: "helper".to_string(),
             namespace: fallow_types::semantic::SemanticNamespace::Type,
@@ -938,6 +1062,8 @@ mod tests {
             star_export_ambiguity: None,
             re_export_chains: Vec::new(),
             plugin_credits: Vec::new(),
+            kept_by_tag: None,
+            kept_by_signature: None,
             reason: "Used by 1 file(s)".to_string(),
             semantic,
         }
@@ -1009,6 +1135,8 @@ mod tests {
 
     fn type_lane_credited_member_trace(semantic: Option<SemanticSymbolTrace>) -> ClassMemberTrace {
         ClassMemberTrace {
+            reachability_caveats: Vec::new(),
+            unread_sources: Vec::new(),
             file: PathBuf::from("src/impl.ts"),
             member_name: "run".to_string(),
             member_kind: "class-method".to_string(),
@@ -1065,6 +1193,8 @@ mod tests {
     #[test]
     fn export_trace_renders_reachability_references_and_barrels() {
         let mut trace = ExportTrace {
+            reachability_caveats: Vec::new(),
+            unread_sources: Vec::new(),
             file: PathBuf::from("src/lib.ts"),
             export_name: "formatUser".to_string(),
             namespace: fallow_types::semantic::SemanticNamespace::Value,
@@ -1090,6 +1220,8 @@ mod tests {
                 reference_count: 2,
             }],
             plugin_credits: Vec::new(),
+            kept_by_tag: None,
+            kept_by_signature: None,
             reason: "referenced from reachable code".to_string(),
             semantic: None,
         };
@@ -1123,6 +1255,8 @@ mod tests {
         lane_reference.search_visibility = Some(fallow_types::trace::SearchVisibility::Renamed);
         lane_reference.search_as = Some("UserFormat".to_string());
         let trace = ExportTrace {
+            reachability_caveats: Vec::new(),
+            unread_sources: Vec::new(),
             file: PathBuf::from("src/lib.ts"),
             export_name: "formatUser".to_string(),
             namespace: fallow_types::semantic::SemanticNamespace::Value,
@@ -1141,6 +1275,8 @@ mod tests {
             star_export_ambiguity: None,
             re_export_chains: Vec::new(),
             plugin_credits: Vec::new(),
+            kept_by_tag: None,
+            kept_by_signature: None,
             reason: "referenced from reachable code".to_string(),
             semantic: None,
         };
@@ -1179,6 +1315,8 @@ mod tests {
     #[test]
     fn class_member_trace_renders_owner_status_references_and_barrels() {
         let trace = ClassMemberTrace {
+            reachability_caveats: Vec::new(),
+            unread_sources: Vec::new(),
             file: PathBuf::from("src/controller.ts"),
             member_name: "createEstimate".to_string(),
             member_kind: "class-method".to_string(),
@@ -1233,8 +1371,7 @@ mod tests {
             imports_from: Vec::new(),
             imported_by: Vec::new(),
             re_exports: Vec::new(),
-            entry_script: None,
-            sources: Vec::new(),
+            ..FileTrace::default()
         };
 
         let rendered = plain(&build_file_trace_human_lines(&trace));
@@ -1262,8 +1399,7 @@ mod tests {
                 imported_name: "Account".to_string(),
                 exported_name: "Account".to_string(),
             }],
-            entry_script: None,
-            sources: Vec::new(),
+            ..FileTrace::default()
         };
 
         let rendered = plain(&build_file_trace_human_lines(&trace));
@@ -1291,8 +1427,10 @@ mod tests {
             peer_of: Vec::new(),
             sources: Vec::new(),
             tooling_credit: None,
+            tooling_without_evidence: Vec::new(),
             unused_in: Vec::new(),
-            usage: None,
+            type_only_in: Vec::new(),
+            ..DependencyTrace::default()
         };
 
         let rendered = plain(&build_dependency_trace_human_lines(&trace));
@@ -1318,8 +1456,10 @@ mod tests {
             peer_of: vec!["host".to_string()],
             sources: Vec::new(),
             tooling_credit: None,
+            tooling_without_evidence: Vec::new(),
             unused_in: Vec::new(),
-            usage: None,
+            type_only_in: Vec::new(),
+            ..DependencyTrace::default()
         };
 
         let rendered = plain(&build_dependency_trace_human_lines(&trace));
@@ -1328,6 +1468,85 @@ mod tests {
         assert!(rendered.contains("Peer dependency of:"));
         assert!(rendered.contains("-> host"));
         assert!(!rendered.contains("Imported by:"));
+    }
+
+    #[test]
+    fn dependency_trace_explains_a_virtual_module_import_credit() {
+        let mut trace = DependencyTrace {
+            package_name: "@sveltejs/kit".to_string(),
+            imported_by: Vec::new(),
+            type_only_imported_by: Vec::new(),
+            used_in_scripts: false,
+            is_used: false,
+            import_count: 0,
+            peer_of: Vec::new(),
+            sources: Vec::new(),
+            tooling_credit: None,
+            tooling_without_evidence: Vec::new(),
+            unused_in: Vec::new(),
+            type_only_in: Vec::new(),
+            ..DependencyTrace::default()
+        };
+        trace.apply_tooling_credit(Some(fallow_types::trace::ToolingCredit {
+            reason: "virtual-module-import".to_string(),
+            plugin: Some("sveltekit".to_string()),
+            config: Some(PathBuf::from("src/routes/+page.svelte")),
+            reference: Some("$app/state".to_string()),
+        }));
+
+        let rendered = plain(&build_dependency_trace_human_lines(&trace));
+
+        assert!(rendered.contains(
+            "Credited as the package behind the sveltekit virtual module $app/state, which src/routes/+page.svelte imports."
+        ));
+    }
+
+    #[test]
+    fn dependency_trace_explains_an_automatic_jsx_runtime_credit() {
+        let mut trace = DependencyTrace {
+            package_name: "react".to_string(),
+            imported_by: Vec::new(),
+            type_only_imported_by: Vec::new(),
+            used_in_scripts: false,
+            is_used: false,
+            import_count: 0,
+            peer_of: Vec::new(),
+            sources: Vec::new(),
+            tooling_credit: None,
+            tooling_without_evidence: Vec::new(),
+            unused_in: Vec::new(),
+            type_only_in: Vec::new(),
+            ..DependencyTrace::default()
+        };
+        trace.apply_tooling_credit(Some(fallow_types::trace::ToolingCredit {
+            reason: "jsx-runtime".to_string(),
+            plugin: Some("typescript".to_string()),
+            config: Some(PathBuf::from("tsconfig.json")),
+            reference: Some("src/Button.tsx".to_string()),
+        }));
+
+        let rendered = plain(&build_dependency_trace_human_lines(&trace));
+
+        assert!(
+            rendered.contains(
+                "Credited as the automatic JSX runtime of src/Button.tsx, selected by the typescript plugin in tsconfig.json."
+            ),
+            "{rendered}"
+        );
+    }
+
+    #[test]
+    fn a_component_runtime_credit_names_the_component_file() {
+        let credit = fallow_types::trace::ToolingCredit {
+            reason: "component-runtime".to_string(),
+            plugin: None,
+            config: None,
+            reference: Some("src/App.vue".to_string()),
+        };
+        assert_eq!(
+            describe_tooling_credit(&credit),
+            "Credited as the framework runtime that the compiled code of src/App.vue imports."
+        );
     }
 
     #[test]
@@ -1342,8 +1561,10 @@ mod tests {
             peer_of: Vec::new(),
             sources: Vec::new(),
             tooling_credit: None,
+            tooling_without_evidence: Vec::new(),
             unused_in: Vec::new(),
-            usage: None,
+            type_only_in: Vec::new(),
+            ..DependencyTrace::default()
         };
         trace.apply_tooling_credit(Some(fallow_types::trace::ToolingCredit {
             reason: "plugin-reference".to_string(),
@@ -1369,8 +1590,10 @@ mod tests {
             peer_of: Vec::new(),
             sources: Vec::new(),
             tooling_credit: None,
+            tooling_without_evidence: Vec::new(),
             unused_in: Vec::new(),
-            usage: None,
+            type_only_in: Vec::new(),
+            ..DependencyTrace::default()
         };
         config_trace.apply_tooling_credit(Some(fallow_types::trace::ToolingCredit {
             reason: "plugin-config".to_string(),
@@ -1391,8 +1614,10 @@ mod tests {
             peer_of: Vec::new(),
             sources: Vec::new(),
             tooling_credit: None,
+            tooling_without_evidence: Vec::new(),
             unused_in: Vec::new(),
-            usage: None,
+            type_only_in: Vec::new(),
+            ..DependencyTrace::default()
         };
         types_trace.apply_tooling_credit(Some(fallow_types::trace::ToolingCredit {
             reason: "types-target".to_string(),
@@ -1415,8 +1640,10 @@ mod tests {
             peer_of: Vec::new(),
             sources: Vec::new(),
             tooling_credit: None,
+            tooling_without_evidence: Vec::new(),
             unused_in: Vec::new(),
-            usage: None,
+            type_only_in: Vec::new(),
+            ..DependencyTrace::default()
         };
         cli_trace.apply_tooling_credit(Some(fallow_types::trace::ToolingCredit {
             reason: "known-tooling-config".to_string(),
@@ -1448,14 +1675,40 @@ mod tests {
                 key: "remotes".to_string(),
             }],
             tooling_credit: None,
+            tooling_without_evidence: Vec::new(),
             unused_in: Vec::new(),
-            usage: None,
+            type_only_in: Vec::new(),
+            ..DependencyTrace::default()
         };
 
         let rendered = plain(&build_dependency_trace_human_lines(&trace));
 
         assert!(rendered.contains("Source: Module Federation `remotes` in webpack.config.js"));
         assert!(rendered.contains("A remote container provides this name at runtime"));
+    }
+
+    #[test]
+    fn a_type_only_trace_names_the_flagged_manifest() {
+        let trace = DependencyTrace {
+            package_name: "zod".to_string(),
+            imported_by: vec![PathBuf::from("packages/types/src/index.ts")],
+            type_only_imported_by: vec![PathBuf::from("packages/types/src/index.ts")],
+            used_in_scripts: false,
+            is_used: true,
+            import_count: 1,
+            peer_of: Vec::new(),
+            sources: Vec::new(),
+            tooling_credit: None,
+            tooling_without_evidence: Vec::new(),
+            unused_in: Vec::new(),
+            type_only_in: vec![PathBuf::from("package.json")],
+            ..DependencyTrace::default()
+        };
+
+        let rendered = plain(&build_dependency_trace_human_lines(&trace));
+
+        assert!(rendered.contains("Reported type-only in:\n    -> package.json"));
+        assert!(rendered.contains("does not count for these manifests"));
     }
 
     #[test]
@@ -1514,6 +1767,8 @@ mod tests {
             start_col: 0,
             end_col: 10,
             fragment: fragment.to_string(),
+            added: None,
+            token_end: None,
         }
     }
 }

@@ -924,3 +924,129 @@ fn a_page_boundary_keeps_sites_that_differ_only_in_member_or_local_name() {
         .collect();
     assert_eq!(members, ["dispatch", "getState"]);
 }
+
+#[test]
+fn local_loader_helper_dynamic_import_is_counted_once_and_paginates() {
+    let project = Project::new(&[(
+        "src/loader.ts",
+        "const load = () => import('pkg');\n\
+         const loadSub = () => import('pkg/sub');\n\
+         export async function run() {\n\
+           const { a } = await load();\n\
+           const { b } = await load();\n\
+           const { c } = await loadSub();\n\
+           return [a, b, c];\n\
+         }\n",
+    )]);
+    let usage = project.usage(&counts_only()).unwrap();
+    assert_eq!(usage.unresolved.dynamic_import, 2, "{usage:#?}");
+
+    let mut lines = Vec::new();
+    let mut cursor = None;
+    loop {
+        let query =
+            DependencyUsageQuery::new(Vec::new(), Some(SitePageRequest { limit: 1, cursor }), None)
+                .unwrap();
+        let current = project.usage(&query).unwrap().sites.unwrap();
+        assert_eq!(current.total, 2, "{current:#?}");
+        assert_eq!(current.items.len(), 1, "{current:#?}");
+        assert_eq!(current.items[0].kind, UsageSiteKind::DynamicImport);
+        lines.push(current.items[0].line);
+        match current.next_cursor {
+            Some(next) => cursor = Some(next),
+            None => break,
+        }
+    }
+    assert_eq!(lines, vec![1, 2]);
+}
+
+#[test]
+fn dynamic_import_dedup_keeps_empty_spans_and_distinct_sources() {
+    use fallow_types::extract::DynamicImportInfo;
+    use oxc_span::Span;
+
+    let dynamic = |source: &str, span: Span, names: &[&str]| DynamicImportInfo {
+        source: source.to_owned(),
+        span,
+        destructured_names: names.iter().map(|&n| n.to_owned()).collect(),
+        destructured_locals: Vec::new(),
+        local_name: None,
+        is_speculative: false,
+        value_escapes: false,
+    };
+
+    let root = Path::new(ROOT);
+    let path = root.join("src/loader.ts");
+    let mut module = ModuleInfo::empty(FileId(0));
+    module.line_offsets = vec![0].into();
+    module.dynamic_imports = vec![
+        dynamic("pkg", Span::new(0, 0), &["a"]),
+        dynamic("pkg", Span::new(0, 0), &["b"]),
+        dynamic("pkg/a", Span::new(10, 30), &["x"]),
+        dynamic("pkg/b", Span::new(10, 30), &["y"]),
+        dynamic("pkg", Span::new(40, 60), &["c"]),
+        dynamic("pkg", Span::new(40, 60), &["d"]),
+    ];
+
+    let resolved = vec![ResolvedModule {
+        file_id: FileId(0),
+        path: path.clone(),
+        ..Default::default()
+    }];
+    let discovered = vec![DiscoveredFile {
+        id: FileId(0),
+        path: path.clone(),
+        size_bytes: 100,
+    }];
+    let entry_points = vec![EntryPoint {
+        path,
+        source: EntryPointSource::PackageJsonMain,
+    }];
+    let graph = ModuleGraph::build(&resolved, &entry_points, &discovered);
+
+    let query = DependencyUsageQuery::new(
+        Vec::new(),
+        Some(SitePageRequest {
+            limit: 50,
+            cursor: None,
+        }),
+        None,
+    )
+    .unwrap();
+    let modules = [module];
+    let usage = dependency_usage(&graph, &modules, root, PACKAGE, &[], &query).unwrap();
+    assert_eq!(usage.unresolved.dynamic_import, 5, "{usage:#?}");
+    let unpaginated = usage.sites.unwrap();
+    assert_eq!(unpaginated.total, 5);
+
+    // Paginating with limit=1 must yield every row without skipping sites that
+    // share equal `(file, line, col, kind, ...)` cursor keys.
+    let mut collected = Vec::new();
+    let mut cursor: Option<String> = None;
+    for _ in 0..10 {
+        let page_query = DependencyUsageQuery::new(
+            Vec::new(),
+            Some(SitePageRequest {
+                limit: 1,
+                cursor: cursor.clone(),
+            }),
+            None,
+        )
+        .unwrap();
+        let page = dependency_usage(&graph, &modules, root, PACKAGE, &[], &page_query)
+            .unwrap()
+            .sites
+            .unwrap();
+        assert_eq!(page.total, 5);
+        collected.extend(page.items);
+        cursor = page.next_cursor;
+        if cursor.is_none() {
+            break;
+        }
+    }
+    assert!(cursor.is_none(), "pagination should terminate");
+    assert_eq!(
+        collected, unpaginated.items,
+        "concatenated limit=1 pages must equal the unpaginated result"
+    );
+}

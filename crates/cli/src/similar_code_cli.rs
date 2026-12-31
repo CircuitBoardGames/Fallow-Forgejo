@@ -6,20 +6,22 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::Subcommand;
-use fallow_api::{
-    AnalysisOptions, SimilarCodeCandidateSnapshot, SimilarCodeInspectOptions, SimilarCodeOptions,
-    inspect_similar_code, parse_similar_code_candidate_snapshot, review_similar_code,
-    run_similar_code, select_similar_code_candidate_snapshot,
-};
 use fallow_config::OutputFormat;
+use fallow_engine::programmatic::AnalysisOptions;
+use fallow_engine::programmatic::SimilarCodeOptions;
 use fallow_output::{
     SimilarCodeCacheClearOutput, SimilarCodeCacheClearSchemaVersion, SimilarCodeCompletionStatus,
     SimilarCodeDiagnosticDomain, SimilarCodeDomainOutcome, SimilarCodeInspectOutput,
     SimilarCodeOutput, SimilarCodeReviewOutput, SimilarCodeReviewedCandidate,
-    SimilarCodeStatusOutput, SimilarCodeStatusSchemaVersion, SimilarCodeVerdictMatch,
+    SimilarCodeRuntimeCheck, SimilarCodeRuntimeCheckStatus, SimilarCodeStatusOutput,
+    SimilarCodeStatusSchemaVersion, SimilarCodeVerdictMatch,
     serialize_similar_code_cache_clear_json_output, serialize_similar_code_inspect_json_output,
     serialize_similar_code_json_output, serialize_similar_code_review_json_output,
     serialize_similar_code_status_json_output,
+};
+use fallow_similar::{
+    MAX_CANDIDATE_INPUT_BYTES, SimilarCodeInspectInput, inspect_similar_code_input,
+    read_bounded_candidate_file, review_similar_code, similar_code_with_preloaded_diff,
 };
 use fallow_types::envelope::ToolVersion;
 
@@ -27,27 +29,25 @@ use crate::error::emit_error_with_style;
 use crate::exit_codes::{ErrorExitCode, INVALID_INPUT, RESOURCE_UNAVAILABLE};
 use crate::json_style::JsonStyle;
 
-const MAX_CANDIDATE_INPUT_BYTES: u64 = 16 * 1024 * 1024;
-
 #[derive(Subcommand)]
 pub enum SimilarCodeSubcommand {
-    /// Show exact companion and pinned-model readiness without reading project source.
+    /// Check whether similar-code discovery and the pinned local model are ready without reading project source.
     Status,
     /// Download and verify the pinned local model after explicit confirmation.
     Setup {
-        /// Confirm this is local setup for the first-party pinned model.
+        /// Confirm local setup of the pinned model.
         #[arg(long, required = true)]
         local: bool,
-        /// Confirm non-interactively. Required when stdin is not a terminal.
+        /// Confirm without prompting. Required if stdin is not a terminal.
         #[arg(long)]
         yes: bool,
     },
-    /// Reproduce and inspect one unverified candidate with bounded source evidence.
+    /// Inspect an unverified candidate with source excerpts for both functions.
     Inspect {
-        /// Snapshot-stable candidate identity from `fallow similar-code`.
+        /// Candidate ID from `fallow similar-code`.
         #[arg(value_name = "CANDIDATE_ID")]
         candidate_id: String,
-        /// Raw discovery JSON containing the selected candidate.
+        /// JSON output file from `fallow similar-code --format json` containing the candidate.
         #[arg(
             long,
             value_name = "PATH",
@@ -55,23 +55,26 @@ pub enum SimilarCodeSubcommand {
             conflicts_with = "candidate_snapshot_stdin"
         )]
         candidates: Option<PathBuf>,
-        /// Internal filesystem-free handoff used by the standalone MCP tool.
+        /// Internal stdin handoff used by the MCP tool.
         #[arg(long, hide = true)]
         candidate_snapshot_stdin: bool,
     },
-    /// Join candidate JSON with a separate human or agent verdict document.
+    /// Combine candidate JSON with a human or coding-agent verdict file.
     Review {
-        /// Raw `fallow similar-code --format json` document.
+        /// JSON output file from `fallow similar-code --format json`.
         #[arg(long, value_name = "PATH")]
         candidates: PathBuf,
-        /// Versioned verdict JSON document.
+        /// Verdict JSON file to match against the candidates.
         #[arg(long, value_name = "PATH")]
         verdicts: PathBuf,
-        /// Fail closed unless every candidate receives a safely matched verdict.
+        /// Exit with an error if any candidate has no matching verdict.
         #[arg(long)]
         require_verdict_for_each_candidate: bool,
+        /// Call both functions of each verdict with `behaviorally_equivalent: true` on their recorded inputs and report a contradiction. Runs project code and needs a `fallow mutation --record-args values` run.
+        #[arg(long)]
+        check_runtime: bool,
     },
-    /// Manage the user-local, project-namespaced vector cache. Model artifacts are unaffected.
+    /// Manage the per-project vector cache without touching downloaded model files.
     Cache {
         #[command(subcommand)]
         subcommand: SimilarCodeCacheSubcommand,
@@ -80,26 +83,34 @@ pub enum SimilarCodeSubcommand {
 
 #[derive(Subcommand)]
 pub enum SimilarCodeCacheSubcommand {
-    /// Remove cached vectors after explicit confirmation.
+    /// Delete cached vectors for this project (requires `--yes`).
     Clear {
-        /// Confirm deletion of derived vectors.
+        /// Confirm deleting the cached vectors.
         #[arg(long)]
         yes: bool,
     },
 }
 
+fallow_types::flag_set! {
+    /// Flags for [`SimilarCodeCliInput`].
+    pub(crate) struct SimilarCodeCliInputFlags {
+        ALLOW_REMOTE_EXTENDS,
+        NO_CACHE,
+        EXPLAIN,
+        QUIET,
+    }
+}
+
 pub struct SimilarCodeCliInput<'a> {
     pub(crate) root: &'a Path,
     pub(crate) config_path: Option<&'a Path>,
-    pub(crate) allow_remote_extends: bool,
-    pub(crate) no_cache: bool,
+    pub(crate) flags: SimilarCodeCliInputFlags,
     pub(crate) threads: usize,
     pub(crate) changed_since: Option<&'a str>,
     pub(crate) diff_file: Option<&'a Path>,
+    pub(crate) diff_index: Option<&'a fallow_output::DiffIndex>,
     pub(crate) workspace: Option<&'a [String]>,
     pub(crate) changed_workspaces: Option<&'a str>,
-    pub(crate) explain: bool,
-    pub(crate) quiet: bool,
     pub(crate) output: OutputFormat,
     pub(crate) json_style: JsonStyle,
     pub(crate) threshold: Option<f64>,
@@ -111,9 +122,11 @@ pub struct SimilarCodeCliInput<'a> {
     /// (the full corpus is still compared). `None` means whole-project scope.
     pub(crate) scope: Option<crate::scope_path::ScopePath>,
     pub(crate) subcommand: Option<SimilarCodeSubcommand>,
+    /// The host of the run. `Some` makes the run resolve as the CLI.
+    pub(crate) host: Option<fallow_config::HostInputs>,
 }
 
-pub fn run(input: SimilarCodeCliInput<'_>) -> ExitCode {
+pub fn run(mut input: SimilarCodeCliInput<'_>) -> ExitCode {
     if !matches!(input.output, OutputFormat::Human | OutputFormat::Json) {
         return failure(
             "`fallow similar-code` supports only human and json output; it is advisory and has no SARIF or CI gate",
@@ -122,32 +135,32 @@ pub fn run(input: SimilarCodeCliInput<'_>) -> ExitCode {
             input.json_style,
         );
     }
+    if input.subcommand.is_none() {
+        match validate_and_normalize_cli_files(input.root, &input.files) {
+            Ok(normalized_files) => input.files = normalized_files,
+            Err(error) => return programmatic_failure(&error, input.output, input.json_style),
+        }
+    }
     let similar_code_options = options(&input);
     match input.subcommand {
         Some(SimilarCodeSubcommand::Status) => run_status(input.output, input.json_style),
-        Some(SimilarCodeSubcommand::Setup { local: _, yes }) => {
-            run_setup(yes, input.output, input.json_style)
-        }
+        Some(SimilarCodeSubcommand::Setup { local: _, yes }) => run_setup(
+            yes,
+            input.flags.contains(SimilarCodeCliInputFlags::QUIET),
+            input.output,
+            input.json_style,
+        ),
         Some(SimilarCodeSubcommand::Inspect {
             candidate_id,
             candidates,
             candidate_snapshot_stdin,
         }) => {
-            let snapshot = match load_inspect_snapshot(
+            match inspect_candidate(
+                similar_code_options.analysis,
                 &candidate_id,
                 candidates.as_deref(),
                 candidate_snapshot_stdin,
             ) {
-                Ok(snapshot) => snapshot,
-                Err(error) => {
-                    return programmatic_failure(&error, input.output, input.json_style);
-                }
-            };
-            let options = SimilarCodeInspectOptions {
-                analysis: similar_code_options.analysis,
-                snapshot,
-            };
-            match inspect_similar_code(&options) {
                 Ok(output) => emit_inspect(output, input.output, input.json_style),
                 Err(error) => programmatic_failure(&error, input.output, input.json_style),
             }
@@ -156,10 +169,12 @@ pub fn run(input: SimilarCodeCliInput<'_>) -> ExitCode {
             candidates,
             verdicts,
             require_verdict_for_each_candidate,
+            check_runtime,
         }) => run_review(
             &candidates,
             &verdicts,
             require_verdict_for_each_candidate,
+            check_runtime.then_some(&similar_code_options.analysis),
             input.output,
             input.json_style,
         ),
@@ -167,48 +182,61 @@ pub fn run(input: SimilarCodeCliInput<'_>) -> ExitCode {
             SimilarCodeCacheSubcommand::Clear { yes } => run_cache_clear(
                 input.root,
                 input.config_path,
-                input.allow_remote_extends,
+                input
+                    .flags
+                    .contains(SimilarCodeCliInputFlags::ALLOW_REMOTE_EXTENDS),
                 yes,
                 input.output,
                 input.json_style,
             ),
         },
         None => {
-            if !input.quiet {
-                if input.no_cache {
-                    eprintln!(
+            if !input.flags.contains(SimilarCodeCliInputFlags::QUIET) {
+                if input.flags.contains(SimilarCodeCliInputFlags::NO_CACHE) {
+                    errln!(
                         "fallow: similar-code inference runs locally and offline. This uncached run may take minutes."
                     );
                 } else {
-                    eprintln!(
+                    errln!(
                         "fallow: similar-code inference runs locally and offline. The first run may take minutes; subsequent runs reuse the user-local project cache."
                     );
                 }
             }
-            match run_similar_code(&similar_code_options) {
-                Ok(output) => emit_discovery(
-                    filter_discovery_to_scope(output, &input),
-                    input.output,
-                    input.json_style,
-                ),
+            let directory = input
+                .scope
+                .as_ref()
+                .filter(|scope| scope.is_dir)
+                .map(|scope| scope_relative_to_root(scope, input.root))
+                // The project root is the full scope.
+                .filter(|directory| !directory.as_os_str().is_empty());
+            match similar_code_with_preloaded_diff(
+                &similar_code_options,
+                input.diff_index,
+                directory.as_deref(),
+            ) {
+                Ok(output) => emit_discovery(output, input.output, input.json_style),
                 Err(error) => programmatic_failure(&error, input.output, input.json_style),
             }
         }
     }
 }
 
-fn load_inspect_snapshot(
+fn inspect_candidate(
+    analysis: AnalysisOptions,
     candidate_id: &str,
     candidates: Option<&Path>,
     candidate_snapshot_stdin: bool,
-) -> Result<SimilarCodeCandidateSnapshot, fallow_api::ProgrammaticError> {
+) -> Result<SimilarCodeInspectOutput, fallow_output::ProgrammaticError> {
     if let Some(path) = candidates {
-        let bytes = read_bounded_candidate_file(path)?;
-        return select_similar_code_candidate_snapshot(&bytes, candidate_id);
+        return inspect_similar_code_input(
+            analysis,
+            candidate_id,
+            SimilarCodeInspectInput::Candidates(path),
+        );
     }
     if !candidate_snapshot_stdin {
         return Err(
-            fallow_api::ProgrammaticError::new("inspect requires --candidates", 2)
+            fallow_output::ProgrammaticError::new("inspect requires --candidates", 2)
                 .with_code("FALLOW_SIMILAR_CODE_CANDIDATE_INPUT_INVALID")
                 .with_context("similarCode.candidates"),
         );
@@ -218,50 +246,21 @@ fn load_inspect_snapshot(
         .take(MAX_CANDIDATE_INPUT_BYTES + 1)
         .read_to_end(&mut snapshot_json)
         .map_err(|error| {
-            fallow_api::ProgrammaticError::new(
+            fallow_output::ProgrammaticError::new(
                 format!("failed to read candidate snapshot from stdin: {error}"),
                 2,
             )
             .with_code("FALLOW_SIMILAR_CODE_CANDIDATE_INPUT_INVALID")
             .with_context("similarCode.candidates")
         })?;
-    parse_similar_code_candidate_snapshot(&snapshot_json, candidate_id)
+    inspect_similar_code_input(
+        analysis,
+        candidate_id,
+        SimilarCodeInspectInput::Snapshot(&snapshot_json),
+    )
 }
 
-fn read_bounded_candidate_file(path: &Path) -> Result<Vec<u8>, fallow_api::ProgrammaticError> {
-    let file = std::fs::File::open(path).map_err(|error| {
-        candidate_file_error(format!("failed to read {}: {error}", path.display()))
-    })?;
-    let metadata = file.metadata().map_err(|error| {
-        candidate_file_error(format!("failed to inspect {}: {error}", path.display()))
-    })?;
-    if metadata.len() > MAX_CANDIDATE_INPUT_BYTES {
-        return Err(candidate_file_error(
-            "similar-code candidate input exceeded the 16 MiB limit",
-        ));
-    }
-
-    let mut bytes = Vec::new();
-    file.take(MAX_CANDIDATE_INPUT_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|error| {
-            candidate_file_error(format!("failed to read {}: {error}", path.display()))
-        })?;
-    if bytes.len() as u64 > MAX_CANDIDATE_INPUT_BYTES {
-        return Err(candidate_file_error(
-            "similar-code candidate input exceeded the 16 MiB limit",
-        ));
-    }
-    Ok(bytes)
-}
-
-fn candidate_file_error(message: impl Into<String>) -> fallow_api::ProgrammaticError {
-    fallow_api::ProgrammaticError::new(message, 2)
-        .with_code("FALLOW_SIMILAR_CODE_CANDIDATE_INPUT_INVALID")
-        .with_context("similarCode.candidates")
-}
-
-fn read_bounded_verdict_file(path: &Path) -> Result<Vec<u8>, fallow_api::ProgrammaticError> {
+fn read_bounded_verdict_file(path: &Path) -> Result<Vec<u8>, fallow_output::ProgrammaticError> {
     let file = std::fs::File::open(path).map_err(|error| {
         review_file_error(format!(
             "failed to read similar-code verdict input {}: {error}",
@@ -297,31 +296,32 @@ fn read_bounded_verdict_file(path: &Path) -> Result<Vec<u8>, fallow_api::Program
     Ok(bytes)
 }
 
-fn review_file_error(message: impl Into<String>) -> fallow_api::ProgrammaticError {
-    fallow_api::ProgrammaticError::new(message, 2)
+fn review_file_error(message: impl Into<String>) -> fallow_output::ProgrammaticError {
+    fallow_output::ProgrammaticError::new(message, 2)
         .with_code("FALLOW_SIMILAR_CODE_REVIEW_INVALID")
         .with_context("similarCode.review")
 }
 
 fn options(input: &SimilarCodeCliInput<'_>) -> SimilarCodeOptions {
     let mut files = input.files.clone();
-    if let Some(scope) = input.scope.as_ref().filter(|scope| !scope.is_dir)
-        && let Ok(relative) = scope.absolute.strip_prefix(input.root)
-    {
-        files.push(relative.to_path_buf());
+    if let Some(scope) = input.scope.as_ref().filter(|scope| !scope.is_dir) {
+        files.push(scope_relative_to_root(scope, input.root));
     }
     SimilarCodeOptions {
         analysis: AnalysisOptions {
             root: Some(input.root.to_path_buf()),
             config_path: input.config_path.map(Path::to_path_buf),
-            allow_remote_extends: input.allow_remote_extends,
-            no_cache: input.no_cache,
+            allow_remote_extends: input
+                .flags
+                .contains(SimilarCodeCliInputFlags::ALLOW_REMOTE_EXTENDS),
+            no_cache: input.flags.contains(SimilarCodeCliInputFlags::NO_CACHE),
             threads: Some(input.threads),
             diff_file: input.diff_file.map(Path::to_path_buf),
             changed_since: input.changed_since.map(str::to_owned),
             workspace: input.workspace.map(<[String]>::to_vec),
             changed_workspaces: input.changed_workspaces.map(str::to_owned),
-            explain: input.explain,
+            explain: input.flags.contains(SimilarCodeCliInputFlags::EXPLAIN),
+            host: input.host.clone(),
             ..AnalysisOptions::default()
         },
         threshold: input.threshold,
@@ -332,38 +332,26 @@ fn options(input: &SimilarCodeCliInput<'_>) -> SimilarCodeOptions {
     }
 }
 
-/// Retain only discovery candidates touching a directory scope.
-///
-/// File scopes narrow inference through `files` in [`options`] instead, so
-/// they never reach this filter. The full corpus is still compared; only
-/// reported pairs are narrowed, mirroring every other positional scope.
-fn filter_discovery_to_scope(
-    mut output: SimilarCodeOutput,
-    input: &SimilarCodeCliInput<'_>,
-) -> SimilarCodeOutput {
-    let Some(scope) = input.scope.as_ref().filter(|scope| scope.is_dir) else {
-        return output;
-    };
-    output
-        .candidates
-        .retain(|candidate| candidate_touches_scope(candidate, input.root, &scope.absolute));
-    output
-}
-
-/// True when either side of a candidate lives inside the scope. Candidate
-/// paths are root-relative; the scope is a canonical absolute path.
-fn candidate_touches_scope(
-    candidate: &fallow_output::SimilarCodeCandidate,
-    root: &std::path::Path,
-    scope: &std::path::Path,
-) -> bool {
-    [&candidate.left.path, &candidate.right.path]
-        .iter()
-        .any(|relative| crate::scope_path::scope_covers(scope, &root.join(relative)))
+/// The scope target relative to the project root. A scope that was given
+/// through another spelling of the root starts with the canonical root.
+fn scope_relative_to_root(scope: &crate::scope_path::ScopePath, root: &Path) -> PathBuf {
+    let absolute = &scope.absolute;
+    absolute
+        .strip_prefix(dunce::simplified(root))
+        .map(Path::to_path_buf)
+        .or_else(|error| {
+            dunce::canonicalize(root)
+                .ok()
+                .and_then(|root| absolute.strip_prefix(root).ok().map(Path::to_path_buf))
+                .ok_or(error)
+        })
+        // An absolute path matches no root-relative source, so the scope
+        // stays closed.
+        .unwrap_or_else(|_| absolute.clone())
 }
 
 fn run_status(output: OutputFormat, json_style: JsonStyle) -> ExitCode {
-    match fallow_api::similar_code::status() {
+    match fallow_similar::similar_code::status() {
         Ok(status) => {
             if matches!(output, OutputFormat::Json) {
                 return emit_status_json(status_output(status), json_style);
@@ -386,9 +374,110 @@ fn run_status(output: OutputFormat, json_style: JsonStyle) -> ExitCode {
     }
 }
 
-fn run_setup(yes: bool, output: OutputFormat, json_style: JsonStyle) -> ExitCode {
-    let download_bytes = fallow_api::similar_code::model_download_bytes();
-    let (model, revision, dimensions, license) = fallow_api::similar_code::provider_identity();
+fn normalize_cli_file_path(raw: &Path) -> Result<PathBuf, fallow_output::ProgrammaticError> {
+    if raw.as_os_str().is_empty() {
+        return Err(invalid_file_error("--file path must not be empty"));
+    }
+    let slash_normalized = raw.to_string_lossy().replace('\\', "/");
+    let candidate = Path::new(&slash_normalized);
+    if fallow_types::path_util::is_absolute_path_any_platform(candidate) || candidate.is_absolute()
+    {
+        return Err(invalid_file_error(
+            "`file` paths must be project-root-relative and must not contain `..`",
+        ));
+    }
+    let mut normalized = PathBuf::new();
+    for component in candidate.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::Normal(part) => normalized.push(part),
+            std::path::Component::ParentDir
+            | std::path::Component::RootDir
+            | std::path::Component::Prefix(_) => {
+                return Err(invalid_file_error(
+                    "`file` paths must be project-root-relative and must not contain `..`",
+                ));
+            }
+        }
+    }
+    if normalized.as_os_str().is_empty() {
+        return Err(invalid_file_error(format!(
+            "--file path is a directory, expected a file: {}",
+            raw.display()
+        )));
+    }
+    Ok(normalized)
+}
+
+fn validate_and_normalize_cli_files(
+    root: &Path,
+    files: &[PathBuf],
+) -> Result<Vec<PathBuf>, fallow_output::ProgrammaticError> {
+    if files.is_empty() {
+        return Ok(Vec::new());
+    }
+    let canonical_root = dunce::canonicalize(root).map_err(|error| {
+        invalid_file_error(format!(
+            "failed to resolve project root {}: {error}",
+            root.display()
+        ))
+    })?;
+    let mut normalized_files = Vec::with_capacity(files.len());
+    for raw in files {
+        let normalized = normalize_cli_file_path(raw)?;
+        let resolved = root.join(&normalized);
+        let metadata = std::fs::metadata(&resolved).map_err(|error| {
+            if error.kind() == std::io::ErrorKind::NotFound {
+                invalid_file_error(format!("--file path does not exist: {}", raw.display()))
+            } else {
+                invalid_file_error(format!(
+                    "--file path cannot be read: {} ({error})",
+                    raw.display()
+                ))
+            }
+        })?;
+        if metadata.is_dir() {
+            return Err(invalid_file_error(format!(
+                "--file path is a directory, expected a file: {}",
+                raw.display()
+            )));
+        }
+        if !metadata.is_file() {
+            return Err(invalid_file_error(format!(
+                "--file path is not a regular file: {}",
+                raw.display()
+            )));
+        }
+        let canonical = dunce::canonicalize(&resolved).map_err(|error| {
+            invalid_file_error(format!(
+                "--file path cannot be resolved: {} ({error})",
+                raw.display()
+            ))
+        })?;
+        if !canonical.starts_with(&canonical_root) {
+            return Err(invalid_file_error(format!(
+                "--file path resolves outside the project root: {}",
+                raw.display()
+            )));
+        }
+        normalized_files.push(normalized);
+    }
+    Ok(normalized_files)
+}
+
+fn invalid_file_error(message: impl Into<String>) -> fallow_output::ProgrammaticError {
+    fallow_output::ProgrammaticError::new(message, INVALID_INPUT.get())
+        .with_code("FALLOW_INVALID_SIMILAR_CODE_FILE")
+        .with_context("similarCode.files")
+}
+
+const fn should_emit_setup_progress(output: OutputFormat, quiet: bool) -> bool {
+    !quiet && !matches!(output, OutputFormat::Json)
+}
+
+fn run_setup(yes: bool, quiet: bool, output: OutputFormat, json_style: JsonStyle) -> ExitCode {
+    let download_bytes = fallow_similar::similar_code::model_download_bytes();
+    let (model, revision, dimensions, license) = fallow_similar::similar_code::provider_identity();
     if !yes {
         if !std::io::stdin().is_terminal() {
             return failure(
@@ -398,13 +487,13 @@ fn run_setup(yes: bool, output: OutputFormat, json_style: JsonStyle) -> ExitCode
                 json_style,
             );
         }
-        eprintln!("Fallow will download and verify a local model:");
-        eprintln!("  Model: {model} @ {revision}");
-        eprintln!("  License: {license}");
-        eprintln!("  Dimensions: {dimensions}");
-        eprintln!("  Download: {} MiB", download_bytes / (1024 * 1024));
-        eprintln!("  Source analysis remains local and offline after setup.");
-        eprint!("Type `yes` to continue: ");
+        errln!("Fallow will download and verify a local model:");
+        errln!("  Model: {model} @ {revision}");
+        errln!("  License: {license}");
+        errln!("  Dimensions: {dimensions}");
+        errln!("  Download: {} MiB", download_bytes / (1024 * 1024));
+        errln!("  Source analysis remains local and offline after setup.");
+        errprint!("Type `yes` to continue: ");
         let _ = std::io::stderr().flush();
         let mut confirmation = String::new();
         if std::io::stdin().read_line(&mut confirmation).is_err() || confirmation.trim() != "yes" {
@@ -416,12 +505,10 @@ fn run_setup(yes: bool, output: OutputFormat, json_style: JsonStyle) -> ExitCode
             );
         }
     }
-    if !matches!(output, OutputFormat::Json) {
-        eprintln!(
-            "Downloading and verifying pinned model artifacts. This may take several minutes."
-        );
+    if should_emit_setup_progress(output, quiet) {
+        errln!("Downloading and verifying pinned model artifacts. This may take several minutes.");
     }
-    match fallow_api::similar_code::setup_local() {
+    match fallow_similar::similar_code::setup_local() {
         Ok(status) => {
             if matches!(output, OutputFormat::Json) {
                 return emit_status_json(status_output(status), json_style);
@@ -440,6 +527,7 @@ fn run_review(
     candidates: &Path,
     verdicts: &Path,
     require_all: bool,
+    runtime_check: Option<&AnalysisOptions>,
     output: OutputFormat,
     json_style: JsonStyle,
 ) -> ExitCode {
@@ -465,7 +553,23 @@ fn run_review(
             );
         }
     };
-    match review_similar_code(&candidate_json, &verdict_json, require_all) {
+    #[cfg(not(feature = "mutation"))]
+    if runtime_check.is_some() {
+        return crate::error::emit_input_error_with_style(
+            "--check-runtime requires a build with --features mutation",
+            output,
+            json_style,
+        );
+    }
+    let reviewed = review_similar_code(&candidate_json, &verdict_json, require_all);
+    #[cfg(feature = "mutation")]
+    let reviewed = reviewed.map(|mut review| {
+        if let Some(analysis) = runtime_check {
+            fallow_mutation_runner::check_similar_code_review_runtime(&mut review, analysis);
+        }
+        review
+    });
+    match reviewed {
         Ok(review) => emit_review(review, output, json_style),
         Err(error) => failure(
             &error.message,
@@ -492,7 +596,8 @@ fn run_cache_clear(
             json_style,
         );
     }
-    match fallow_api::similar_code::clear_project_cache(root, config_path, allow_remote_extends) {
+    match fallow_similar::similar_code::clear_project_cache(root, config_path, allow_remote_extends)
+    {
         Ok(removed) => {
             if matches!(output, OutputFormat::Json) {
                 let result = SimilarCodeCacheClearOutput {
@@ -502,7 +607,7 @@ fn run_cache_clear(
                     model_removed: false,
                 };
                 match serialize_similar_code_cache_clear_json_output(result) {
-                    Ok(value) => emit_json(&value, json_style),
+                    Ok(value) => emit_json(value, json_style),
                     Err(error) => failure(
                         &format!("failed to serialize similar-code cache output: {error}"),
                         INVALID_INPUT,
@@ -522,12 +627,12 @@ fn run_cache_clear(
                 ExitCode::SUCCESS
             }
         }
-        Err(error) => failure(&error, INVALID_INPUT, output, json_style),
+        Err(error) => programmatic_failure(&error, output, json_style),
     }
 }
 
 fn status_output(
-    status: fallow_api::similar_code::SimilarCodeProviderStatus,
+    status: fallow_similar::similar_code::SimilarCodeProviderStatus,
 ) -> SimilarCodeStatusOutput {
     SimilarCodeStatusOutput {
         schema_version: SimilarCodeStatusSchemaVersion::V1,
@@ -552,7 +657,7 @@ fn status_output(
 
 fn emit_status_json(output: SimilarCodeStatusOutput, style: JsonStyle) -> ExitCode {
     match serialize_similar_code_status_json_output(output) {
-        Ok(value) => emit_json(&value, style),
+        Ok(value) => emit_json(value, style),
         Err(error) => failure(
             &format!("failed to serialize similar-code status output: {error}"),
             INVALID_INPUT,
@@ -563,10 +668,10 @@ fn emit_status_json(output: SimilarCodeStatusOutput, style: JsonStyle) -> ExitCo
 }
 
 fn emit_discovery(output: SimilarCodeOutput, format: OutputFormat, style: JsonStyle) -> ExitCode {
-    crate::telemetry::note_result_count(output.candidates.len());
+    crate::run_facts::observe(|facts| facts.note_result_count(output.candidates.len()));
     if matches!(format, OutputFormat::Json) {
         return match serialize_similar_code_json_output(output) {
-            Ok(value) => emit_json(&value, style),
+            Ok(value) => emit_json(value, style),
             Err(error) => failure(
                 &format!("failed to serialize similar-code output: {error}"),
                 INVALID_INPUT,
@@ -590,25 +695,25 @@ fn emit_discovery(output: SimilarCodeOutput, format: OutputFormat, style: JsonSt
     }
     for candidate in &output.candidates {
         crate::report::sink::outln!("");
-        crate::report::sink::outln!(
+        crate::report::sink::textln!(
             "{}  score {:.4}  {:?}",
             candidate.candidate_id,
             candidate.similarity,
             candidate.similarity_band
         );
-        crate::report::sink::outln!(
+        crate::report::sink::textln!(
             "  {}:{}  {}",
             candidate.left.path,
             candidate.left.start_line,
             candidate.left.name
         );
-        crate::report::sink::outln!(
+        crate::report::sink::textln!(
             "  {}:{}  {}",
             candidate.right.path,
             candidate.right.start_line,
             candidate.right.name
         );
-        crate::report::sink::outln!("  Inspect: {}", inspect_command(&candidate.candidate_id));
+        crate::report::sink::textln!("  Inspect: {}", inspect_command(&candidate.candidate_id));
     }
     crate::report::sink::outln!("");
     if output.completion.status == SimilarCodeCompletionStatus::Complete {
@@ -630,7 +735,7 @@ fn emit_discovery(output: SimilarCodeOutput, format: OutputFormat, style: JsonSt
         .iter()
         .filter(|diagnostic| diagnostic.domain == SimilarCodeDiagnosticDomain::Cache)
     {
-        crate::report::sink::outln!("Cache advisory: {}", diagnostic.message);
+        crate::report::sink::textln!("Cache advisory: {}", diagnostic.message);
     }
     ExitCode::SUCCESS
 }
@@ -679,10 +784,10 @@ fn emit_inspect(
     format: OutputFormat,
     style: JsonStyle,
 ) -> ExitCode {
-    crate::telemetry::note_result_count(1);
+    crate::run_facts::observe(|facts| facts.note_result_count(1));
     if matches!(format, OutputFormat::Json) {
         return match serialize_similar_code_inspect_json_output(output) {
-            Ok(value) => emit_json(&value, style),
+            Ok(value) => emit_json(value, style),
             Err(error) => failure(
                 &format!("failed to serialize similar-code inspect output: {error}"),
                 INVALID_INPUT,
@@ -692,28 +797,34 @@ fn emit_inspect(
         };
     }
     crate::report::sink::outln!("Similar-code inspection (still unverified)");
-    crate::report::sink::outln!(
+    crate::report::sink::textln!(
         "{}  score {:.4}",
         output.candidate.candidate_id,
         output.candidate.similarity
     );
-    crate::report::sink::outln!(
-        "\n{}:{}  {}",
+    crate::report::sink::outln!();
+    crate::report::sink::textln!(
+        "{}:{}  {}",
         output.candidate.left.path,
         output.candidate.left.start_line,
         output.candidate.left.name
     );
     if let Some(source) = output.packet.left.source_window {
-        crate::report::sink::outln!("{source}");
+        for line in source.lines() {
+            crate::report::sink::textln!("{line}");
+        }
     }
-    crate::report::sink::outln!(
-        "\n{}:{}  {}",
+    crate::report::sink::outln!();
+    crate::report::sink::textln!(
+        "{}:{}  {}",
         output.candidate.right.path,
         output.candidate.right.start_line,
         output.candidate.right.name
     );
     if let Some(source) = output.packet.right.source_window {
-        crate::report::sink::outln!("{source}");
+        for line in source.lines() {
+            crate::report::sink::textln!("{line}");
+        }
     }
     crate::report::sink::outln!(
         "\nDecide candidate_worthy, behaviorally_equivalent, and refactor_safe separately."
@@ -726,10 +837,10 @@ fn emit_review(
     format: OutputFormat,
     style: JsonStyle,
 ) -> ExitCode {
-    crate::telemetry::note_result_count(output.candidates.len());
+    crate::run_facts::observe(|facts| facts.note_result_count(output.candidates.len()));
     if matches!(format, OutputFormat::Json) {
         return match serialize_similar_code_review_json_output(output) {
-            Ok(value) => emit_json(&value, style),
+            Ok(value) => emit_json(value, style),
             Err(error) => failure(
                 &format!("failed to serialize similar-code review output: {error}"),
                 INVALID_INPUT,
@@ -739,7 +850,7 @@ fn emit_review(
         };
     }
     for line in render_human_review(&output).lines() {
-        crate::report::sink::outln!("{line}");
+        crate::report::sink::textln!("{line}");
     }
     ExitCode::SUCCESS
 }
@@ -802,12 +913,16 @@ fn render_reviewed_candidate(rendered: &mut String, reviewed: &SimilarCodeReview
     let _ = writeln!(
         rendered,
         "\n{}:{} {}",
-        candidate.left.path, candidate.left.start_line, candidate.left.name
+        fallow_output::display_text(&candidate.left.path),
+        candidate.left.start_line,
+        fallow_output::display_text(&candidate.left.name)
     );
     let _ = writeln!(
         rendered,
         "  <-> {}:{} {}",
-        candidate.right.path, candidate.right.start_line, candidate.right.name
+        fallow_output::display_text(&candidate.right.path),
+        candidate.right.start_line,
+        fallow_output::display_text(&candidate.right.name)
     );
     let _ = writeln!(
         rendered,
@@ -830,7 +945,58 @@ fn render_reviewed_candidate(rendered: &mut String, reviewed: &SimilarCodeReview
         judgment_label(refactor_safe)
     );
     let _ = writeln!(rendered, "  Outcome: {}", outcome_label(reviewed.outcome));
-    let _ = writeln!(rendered, "  Rationale: {rationale}");
+    let _ = writeln!(
+        rendered,
+        "  Rationale: {}",
+        fallow_output::display_text(rationale)
+    );
+    if let Some(check) = &reviewed.runtime_check {
+        render_runtime_check(rendered, check);
+    }
+}
+
+fn render_runtime_check(rendered: &mut String, check: &SimilarCodeRuntimeCheck) {
+    let status = match check.status {
+        SimilarCodeRuntimeCheckStatus::Contradicted => "contradicted",
+        SimilarCodeRuntimeCheckStatus::NoContradictionFound => "no contradiction found",
+        SimilarCodeRuntimeCheckStatus::Unstable => "unstable",
+        SimilarCodeRuntimeCheckStatus::Timeout => "timeout",
+        SimilarCodeRuntimeCheckStatus::NotChecked => "not checked",
+    };
+    // The reason of `no-contradiction-found` starts with the status and
+    // holds the counts, so it replaces the status line.
+    if let (SimilarCodeRuntimeCheckStatus::NoContradictionFound, Some(reason)) =
+        (check.status, &check.reason)
+    {
+        let _ = writeln!(
+            rendered,
+            "  Runtime check: {}",
+            fallow_output::display_text(reason)
+        );
+        return;
+    }
+    let _ = writeln!(rendered, "  Runtime check: {status}");
+    if let (Some(input_id), Some(left), Some(right)) = (&check.input_id, &check.left, &check.right)
+    {
+        let _ = writeln!(
+            rendered,
+            "    Input {}",
+            fallow_output::display_text(input_id)
+        );
+        let _ = writeln!(
+            rendered,
+            "    Left:  {}",
+            fallow_output::display_text(&left.text)
+        );
+        let _ = writeln!(
+            rendered,
+            "    Right: {}",
+            fallow_output::display_text(&right.text)
+        );
+    }
+    if let Some(reason) = &check.reason {
+        let _ = writeln!(rendered, "    {}", fallow_output::display_text(reason));
+    }
 }
 
 const fn judgment_label(value: Option<bool>) -> &'static str {
@@ -860,8 +1026,8 @@ const fn outcome_label(value: SimilarCodeDomainOutcome) -> &'static str {
     }
 }
 
-fn emit_json(value: &serde_json::Value, style: JsonStyle) -> ExitCode {
-    match style.serialize(&value) {
+fn emit_json(value: serde_json::Value, style: JsonStyle) -> ExitCode {
+    match style.serialize_report(value) {
         Ok(json) => {
             crate::report::sink::outln!("{json}");
             ExitCode::SUCCESS
@@ -882,7 +1048,7 @@ fn failure(message: &str, code: ErrorExitCode, output: OutputFormat, style: Json
 /// Emit a similar-code API failure with its stable code and remediation hint
 /// intact, instead of collapsing the three fields into one message string.
 fn programmatic_failure(
-    error: &fallow_api::ProgrammaticError,
+    error: &fallow_output::ProgrammaticError,
     output: OutputFormat,
     style: JsonStyle,
 ) -> ExitCode {
@@ -891,17 +1057,49 @@ fn programmatic_failure(
 
 #[cfg(test)]
 mod tests {
+    use crate::similar_code_cli::SimilarCodeCliInputFlags;
     use fallow_output::{
-        SimilarCodeDomainOutcome, SimilarCodeEnrichmentAvailability, SimilarCodeEnrichmentState,
-        SimilarCodeLocation, SimilarCodeReviewedCandidate, SimilarCodeSimilarityBand,
-        SimilarCodeVerdict, SimilarCodeVerdictMatch, SimilarCodeVerificationStatus,
+        MutationReplayOutcome, SimilarCodeDomainOutcome, SimilarCodeEnrichmentAvailability,
+        SimilarCodeEnrichmentState, SimilarCodeLocation, SimilarCodeReviewedCandidate,
+        SimilarCodeRuntimeCheck, SimilarCodeRuntimeCheckStatus, SimilarCodeRuntimeSide,
+        SimilarCodeSimilarityBand, SimilarCodeVerdict, SimilarCodeVerdictMatch,
+        SimilarCodeVerificationStatus,
     };
 
     use super::{
-        MAX_CANDIDATE_INPUT_BYTES, candidate_touches_scope, inspect_command,
-        read_bounded_candidate_file, read_bounded_verdict_file, render_posix_argument,
-        render_powershell_argument, render_reviewed_candidate, review_summary,
+        MAX_CANDIDATE_INPUT_BYTES, inspect_command, read_bounded_candidate_file,
+        read_bounded_verdict_file, render_posix_argument, render_powershell_argument,
+        render_reviewed_candidate, review_summary, scope_relative_to_root,
     };
+
+    #[test]
+    fn similar_code_cli_resolves_as_cli_surface() {
+        let input = super::SimilarCodeCliInput {
+            root: std::path::Path::new("/repo"),
+            config_path: None,
+            flags: SimilarCodeCliInputFlags::NO_CACHE.with(SimilarCodeCliInputFlags::QUIET),
+            threads: 1,
+            changed_since: None,
+            diff_file: None,
+            diff_index: None,
+            workspace: None,
+            changed_workspaces: None,
+            output: fallow_config::OutputFormat::Json,
+            json_style: crate::json_style::JsonStyle::default(),
+            threshold: None,
+            min_lines: None,
+            top: None,
+            files: Vec::new(),
+            scope: None,
+            subcommand: None,
+            host: Some(crate::run_inputs::cli_host(None)),
+        };
+        let surface = super::options(&input)
+            .analysis
+            .host
+            .map(|host| host.surface);
+        assert_eq!(surface, Some(fallow_config::Surface::Cli));
+    }
 
     fn reviewed_candidate(
         verdict: Option<SimilarCodeVerdict>,
@@ -942,6 +1140,7 @@ mod tests {
             verdict,
             verdict_match,
             outcome,
+            runtime_check: None,
         }
     }
 
@@ -1086,6 +1285,74 @@ mod tests {
     }
 
     #[test]
+    fn human_review_block_shows_the_runtime_check_with_both_results_of_a_contradiction() {
+        let mut reviewed = reviewed_candidate(
+            None,
+            SimilarCodeVerdictMatch::CandidateId,
+            SimilarCodeDomainOutcome::SameResponsibility,
+        );
+        let side = |text: &str| SimilarCodeRuntimeSide {
+            outcome: MutationReplayOutcome::Returned,
+            text: text.to_owned(),
+        };
+        reviewed.runtime_check = Some(SimilarCodeRuntimeCheck {
+            status: SimilarCodeRuntimeCheckStatus::Contradicted,
+            inputs_checked: 1,
+            input_id: Some("a1b2c3d4e5f6".to_owned()),
+            left: Some(side("-2")),
+            right: Some(side("-3")),
+            reason: None,
+        });
+        let mut output = String::new();
+        render_reviewed_candidate(&mut output, &reviewed);
+        assert!(
+            output.ends_with(
+                "  Runtime check: contradicted\n    Input a1b2c3d4e5f6\n    Left:  -2\n    Right: -3\n"
+            ),
+            "{output}"
+        );
+
+        reviewed.runtime_check = Some(SimilarCodeRuntimeCheck {
+            status: SimilarCodeRuntimeCheckStatus::NoContradictionFound,
+            inputs_checked: 2,
+            input_id: None,
+            left: None,
+            right: None,
+            reason: Some(
+                "no contradiction found (2 recorded inputs, 4 calls of each function)".to_owned(),
+            ),
+        });
+        let mut output = String::new();
+        render_reviewed_candidate(&mut output, &reviewed);
+        assert!(
+            output.ends_with(
+                "  Runtime check: no contradiction found (2 recorded inputs, 4 calls of each function)\n"
+            ),
+            "{output}"
+        );
+
+        reviewed.runtime_check = Some(SimilarCodeRuntimeCheck {
+            status: SimilarCodeRuntimeCheckStatus::Contradicted,
+            inputs_checked: 1,
+            input_id: Some("a1\n::error::id".to_owned()),
+            left: Some(side("x\n::error::left")),
+            right: Some(side("y\n::error::right")),
+            reason: Some("r\n::error::reason".to_owned()),
+        });
+        let mut output = String::new();
+        render_reviewed_candidate(&mut output, &reviewed);
+        for line in output.lines() {
+            assert!(
+                !line.trim_start().starts_with("::error::"),
+                "embedded newline escaped onto its own line: {output}"
+            );
+        }
+        assert!(output.contains(r"Left:  x\n::error::left"), "{output}");
+        assert!(output.contains(r"Right: y\n::error::right"), "{output}");
+        assert!(output.contains(r"    r\n::error::reason"), "{output}");
+    }
+
+    #[test]
     fn review_summary_pluralizes_and_reports_source_completion() {
         assert_eq!(
             review_summary(1, 1, fallow_output::SimilarCodeCompletionStatus::Complete),
@@ -1098,32 +1365,134 @@ mod tests {
     }
 
     #[test]
-    fn scope_matches_candidates_touching_either_side() {
-        let reviewed = reviewed_candidate(
-            None,
-            SimilarCodeVerdictMatch::CandidateId,
-            SimilarCodeDomainOutcome::NeedsHumanReview,
+    fn a_scope_is_relative_to_each_spelling_of_the_root() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let canonical = dunce::canonicalize(dir.path()).expect("canonical root");
+        let scope = |absolute| crate::scope_path::ScopePath {
+            absolute,
+            is_dir: true,
+        };
+        for absolute in [dir.path().join("src/api"), canonical.join("src/api")] {
+            assert_eq!(
+                scope_relative_to_root(&scope(absolute), dir.path()),
+                std::path::Path::new("src/api")
+            );
+        }
+        std::fs::create_dir_all(canonical.join("src/api")).expect("api folder");
+        std::fs::create_dir_all(canonical.join("src/lib")).expect("lib folder");
+        for (path, expected) in [("src/api/../lib", "src/lib"), ("src/..", "")] {
+            let resolved =
+                crate::scope_path::resolve_scope_path(dir.path(), std::path::Path::new(path))
+                    .expect("scope resolves");
+            assert_eq!(
+                scope_relative_to_root(&resolved, dir.path()),
+                std::path::Path::new(expected)
+            );
+        }
+        let outside = canonical.with_file_name("outside");
+        assert_eq!(
+            scope_relative_to_root(&scope(outside.clone()), dir.path()),
+            outside,
+            "a scope outside the root matches no source"
         );
-        let root = std::path::Path::new("/project");
-        assert!(candidate_touches_scope(
-            &reviewed.candidate,
-            root,
-            &root.join("src")
+    }
+
+    #[test]
+    fn validate_cli_files_normalizes_separators_and_rejects_invalid_or_escaped_paths() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let project = dir.path().join("project");
+        std::fs::create_dir_all(project.join("src")).expect("src dir");
+        std::fs::write(project.join("src/a.ts"), "export const a = 1;\n").expect("src/a.ts");
+
+        let normalized = super::validate_and_normalize_cli_files(
+            &project,
+            &[
+                std::path::PathBuf::from("src/a.ts"),
+                std::path::PathBuf::from("./src/a.ts"),
+                std::path::PathBuf::from(r"src\a.ts"),
+            ],
+        )
+        .expect("normalized existing files must pass");
+        assert_eq!(
+            normalized,
+            vec![
+                std::path::PathBuf::from("src/a.ts"),
+                std::path::PathBuf::from("src/a.ts"),
+                std::path::PathBuf::from("src/a.ts"),
+            ]
+        );
+
+        let missing = super::validate_and_normalize_cli_files(
+            &project,
+            &[std::path::PathBuf::from("src/nope.ts")],
+        )
+        .expect_err("missing file must fail");
+        assert_eq!(
+            missing.code.as_deref(),
+            Some("FALLOW_INVALID_SIMILAR_CODE_FILE")
+        );
+        assert_eq!(missing.exit_code, 2);
+        assert!(
+            missing.message.contains("does not exist"),
+            "{}",
+            missing.message
+        );
+
+        let directory =
+            super::validate_and_normalize_cli_files(&project, &[std::path::PathBuf::from("src")])
+                .expect_err("directory must fail");
+        assert_eq!(
+            directory.code.as_deref(),
+            Some("FALLOW_INVALID_SIMILAR_CODE_FILE")
+        );
+        assert_eq!(directory.exit_code, 2);
+        assert!(
+            directory.message.contains("directory"),
+            "{}",
+            directory.message
+        );
+
+        #[cfg(unix)]
+        {
+            let outside = dir.path().join("outside.ts");
+            std::fs::write(&outside, "export const secret = 1;\n").expect("outside file");
+            let link = project.join("escaped.ts");
+            std::os::unix::fs::symlink(&outside, &link).expect("symlink");
+            let escaped = super::validate_and_normalize_cli_files(
+                &project,
+                &[std::path::PathBuf::from("escaped.ts")],
+            )
+            .expect_err("symlink targeting outside root must fail");
+            assert_eq!(
+                escaped.code.as_deref(),
+                Some("FALLOW_INVALID_SIMILAR_CODE_FILE")
+            );
+            assert_eq!(escaped.exit_code, 2);
+            assert!(
+                escaped.message.contains("outside the project root"),
+                "{}",
+                escaped.message
+            );
+        }
+    }
+
+    #[test]
+    fn setup_progress_is_suppressed_for_quiet_or_json() {
+        assert!(super::should_emit_setup_progress(
+            fallow_config::OutputFormat::Human,
+            false
         ));
-        assert!(candidate_touches_scope(
-            &reviewed.candidate,
-            root,
-            &root.join("src/left.ts")
+        assert!(!super::should_emit_setup_progress(
+            fallow_config::OutputFormat::Human,
+            true
         ));
-        assert!(!candidate_touches_scope(
-            &reviewed.candidate,
-            root,
-            &root.join("other")
+        assert!(!super::should_emit_setup_progress(
+            fallow_config::OutputFormat::Json,
+            false
         ));
-        assert!(!candidate_touches_scope(
-            &reviewed.candidate,
-            root,
-            &root.join("src-extra")
+        assert!(!super::should_emit_setup_progress(
+            fallow_config::OutputFormat::Json,
+            true
         ));
     }
 }

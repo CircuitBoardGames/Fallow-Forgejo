@@ -2,7 +2,8 @@
 //!
 //! A diff-risk finding is a fact about the change itself: the diff weakened a
 //! test, added a suppression, added a test-only branch, edited one copy of a
-//! clone group, or added a dependency. `fallow audit` computes these from the
+//! clone group, added a dependency, or added a migration that drops a mapped
+//! column. `fallow audit` computes these from the
 //! base and head text of the changed files, so every finding is introduced by
 //! the change. The actions offer only suppression, never a fix.
 
@@ -14,7 +15,7 @@ use serde::{Deserialize, Serialize};
 #[serde(rename_all = "kebab-case")]
 pub enum DiffRiskRule {
     /// The diff weakened tests. The `kind` field tells how.
-    WeakenedTests,
+    WeakenedTest,
     /// The diff added a lint, type-check, coverage or Fallow suppression.
     AddedSuppression,
     /// The diff added a test-environment branch to a non-test source file.
@@ -23,16 +24,20 @@ pub enum DiffRiskRule {
     DivergedCloneSibling,
     /// The diff added a dependency to a `package.json`.
     AddedDependency,
+    /// The diff added a SQL migration that drops or renames a column or a
+    /// table that the ORM schema of the merge base maps.
+    DroppedMappedColumn,
 }
 
 impl DiffRiskRule {
     /// Every rule, in output order.
-    pub const ALL: [Self; 5] = [
-        Self::WeakenedTests,
+    pub const ALL: [Self; 6] = [
+        Self::WeakenedTest,
         Self::AddedSuppression,
         Self::TestOnlyBranch,
         Self::DivergedCloneSibling,
         Self::AddedDependency,
+        Self::DroppedMappedColumn,
     ];
 
     /// The stable rule code. It is also the `rules` config key and the
@@ -40,11 +45,12 @@ impl DiffRiskRule {
     #[must_use]
     pub const fn code(self) -> &'static str {
         match self {
-            Self::WeakenedTests => "weakened-tests",
+            Self::WeakenedTest => "weakened-test",
             Self::AddedSuppression => "added-suppression",
             Self::TestOnlyBranch => "test-only-branch",
             Self::DivergedCloneSibling => "diverged-clone-sibling",
             Self::AddedDependency => "added-dependency",
+            Self::DroppedMappedColumn => "dropped-mapped-column",
         }
     }
 
@@ -58,22 +64,25 @@ impl DiffRiskRule {
     #[must_use]
     pub const fn description(self) -> &'static str {
         match self {
-            Self::WeakenedTests => "The change weakens tests or a coverage threshold",
+            Self::WeakenedTest => "The change weakens tests or a coverage threshold",
             Self::AddedSuppression => "The change adds a suppression comment",
             Self::TestOnlyBranch => "The change adds a test-environment branch to source code",
             Self::DivergedCloneSibling => {
                 "The change edits one copy of duplicated code but not its siblings"
             }
             Self::AddedDependency => "The change adds a dependency",
+            Self::DroppedMappedColumn => {
+                "The change drops or renames a column or a table that the base schema still maps"
+            }
         }
     }
 }
 
-/// How a `weakened-tests` finding weakened the tests.
+/// How a `weakened-test` finding weakened the tests.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "kebab-case")]
-pub enum WeakenedTestsKind {
+pub enum WeakenedTestKind {
     /// A new skip or focus marker (`it.skip`, `xit`, `it.only`).
     SkipOnly,
     /// Fewer test cases across the changed test files.
@@ -82,9 +91,16 @@ pub enum WeakenedTestsKind {
     AssertionDrop,
     /// A coverage threshold that the change made less strict.
     CoverageThreshold,
+    /// A rule severity in a Fallow config that the change made less strict.
+    RuleSeverity,
+    /// A new or broader entry in a Fallow config key that removes files or
+    /// findings from the analysis, or makes code count as used, such as
+    /// `ignorePatterns`, `entry` or `ignoreDependencies`. A removed `!`
+    /// exception also has this kind. The evidence names the key.
+    IgnorePattern,
 }
 
-impl WeakenedTestsKind {
+impl WeakenedTestKind {
     /// The stable wire value, the same as the serialized form.
     #[must_use]
     pub const fn code(self) -> &'static str {
@@ -93,6 +109,8 @@ impl WeakenedTestsKind {
             Self::RemovedTests => "removed-tests",
             Self::AssertionDrop => "assertion-drop",
             Self::CoverageThreshold => "coverage-threshold",
+            Self::RuleSeverity => "rule-severity",
+            Self::IgnorePattern => "ignore-pattern",
         }
     }
 }
@@ -139,8 +157,9 @@ pub enum DiffRiskActionType {
     SuppressLine,
     /// Put the `comment` at the top of the file.
     SuppressFile,
-    /// The file cannot hold a comment. Set the rule to `off` for this path in
-    /// an `overrides` entry of the Fallow config.
+    /// The file cannot hold a comment, or a comment has a side effect. For `added-dependency`, approve the
+    /// package in `audit.approvedDependencies`; for other rules, set the rule
+    /// to `off` for this path in an `overrides` entry of the Fallow config.
     SuppressInConfig,
 }
 
@@ -166,10 +185,12 @@ pub struct DiffRiskAction {
 pub struct DiffRiskFinding {
     /// The rule that owns the finding.
     pub rule: DiffRiskRule,
-    /// How the tests were weakened. Present only on `weakened-tests`.
+    /// How the tests were weakened. Present only on `weakened-test`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub kind: Option<WeakenedTestsKind>,
-    /// Root-relative path of the changed file, with forward slashes.
+    pub kind: Option<WeakenedTestKind>,
+    /// Root-relative path of the changed file, with forward slashes. A
+    /// finding on a Fallow config file in a parent directory of the root has
+    /// a path that starts with `../`.
     pub path: String,
     /// 1-based head line. Absent when the finding is about the whole file,
     /// for example removed tests or a deleted file.
@@ -205,8 +226,7 @@ pub struct DiffRiskSuppression {
     pub kinds: Vec<String>,
     /// The human-authored reason after `--`, or `null` when absent.
     pub reason: Option<String>,
-    /// `true` when the comment names `security-sink` or
-    /// `security-client-server-leak` and has no reason. An advisory signal
+    /// `true` when the comment names a security rule or group and has no reason. An advisory signal
     /// only: it does not change the severity of the finding.
     pub security_without_reason: bool,
 }
@@ -217,6 +237,134 @@ pub struct DiffRiskSuppression {
 pub struct DiffRiskReport {
     /// Findings, ordered by path, line, rule and kind.
     pub findings: Vec<DiffRiskFinding>,
+    /// Changes of the gate settings and seals in the config chain. They are
+    /// not findings: the audit JSON carries them in the top-level
+    /// `policy_changes` array, not in this section.
+    #[serde(skip)]
+    pub policy_changes: Vec<PolicyChange>,
+    /// The signal of a config change that ends a proof producer rule. It is
+    /// not a finding: the weakening gate and the review brief report it.
+    #[serde(skip)]
+    pub lost_proof_rule: Option<crate::WeakeningSignal>,
+    /// The unique constraints that the change removes from the Prisma or
+    /// Drizzle schema. They are not findings: the weakening gate and the
+    /// review brief report them.
+    #[serde(skip)]
+    pub removed_uniques: Vec<crate::WeakeningSignal>,
+}
+
+/// A JSON value of any type.
+#[cfg(feature = "schema")]
+fn any_json_value(_generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    schemars::json_schema!({
+        "type": ["null", "boolean", "number", "string", "array", "object"]
+    })
+}
+
+/// How a change of a gate setting, a seal or a policy affects the gates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "kebab-case")]
+pub enum PolicyChangeClassification {
+    /// The head value checks less than the base value, for example a kind
+    /// removed from `audit.failOnWeakening`. A policy record of this class
+    /// has a `witness`. Gives a `policy-relaxed` weakening signal.
+    Relaxed,
+    /// The value changed and checks at least as much as before. For a
+    /// policy key, no file of the head shows a loss.
+    Edited,
+    /// Fallow cannot compare the values: a config source that Fallow cannot
+    /// read, such as an `npm:` extends target, can set one of them, or the
+    /// base config does not resolve.
+    Unknown,
+}
+
+impl PolicyChangeClassification {
+    /// The stable wire value, the same as the serialized form.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Relaxed => "relaxed",
+            Self::Edited => "edited",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// One change of a gate setting, of the seal of a config source, or of a
+/// policy between the base and the head config chain.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct PolicyChange {
+    /// `audit.failOnWeakening`, `audit.gate`, `audit.failOnFindings`,
+    /// `sealed`, `boundaries`, `bannedDependencies`, `rulePacks`, `rules` or
+    /// `overrides`.
+    pub key: String,
+    /// The base config file that sets the value, relative to the analysis
+    /// root with forward slashes. A file in a parent directory of the root
+    /// starts with `../`. `null` when no readable source sets the value.
+    pub base_path: Option<String>,
+    /// The head config file that sets the value, in the same form as
+    /// `base_path`.
+    pub head_path: Option<String>,
+    /// The base value as the config file spells it. `null` when no source
+    /// sets the value, or when `base_known` is `false`.
+    #[cfg_attr(feature = "schema", schemars(schema_with = "any_json_value"))]
+    pub before: serde_json::Value,
+    /// The head value as the config file spells it. `null` when no source
+    /// sets the value, or when `head_known` is `false`.
+    #[cfg_attr(feature = "schema", schemars(schema_with = "any_json_value"))]
+    pub after: serde_json::Value,
+    /// `false` when Fallow cannot read the base value.
+    pub base_known: bool,
+    /// `false` when Fallow cannot read the head value.
+    pub head_known: bool,
+    /// How the change affects the gates.
+    pub classification: PolicyChangeClassification,
+    /// The change in short form, for example
+    /// `audit.failOnWeakening: - test-weakened, + suppression-added`.
+    pub evidence: String,
+    /// For a `relaxed` policy record: the first site of the head files that
+    /// the base policy reports and that the head policy allows or reports at
+    /// a lower severity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub witness: Option<PolicyWitness>,
+}
+
+/// A site of the head files that shows a loss of a policy finding.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct PolicyWitness {
+    /// `boundary-violation` or `policy-violation`.
+    pub rule: String,
+    /// The file of the site, relative to the analysis root with forward
+    /// slashes.
+    pub path: String,
+    /// The 1-based line of the site.
+    pub line: u32,
+    /// The 0-based column of the site.
+    pub col: u32,
+    /// The import, the call or the dependency at the site.
+    pub detail: String,
+    /// The severity of the finding under the base policy: `error` or `warn`.
+    pub base_severity: String,
+    /// The severity of the finding under the head policy. `null` when the
+    /// head policy allows the site.
+    pub head_severity: Option<String>,
+    /// The number of sites that show a loss for this record.
+    pub sites: u32,
+}
+
+impl From<Vec<DiffRiskFinding>> for DiffRiskReport {
+    /// A report of these findings, with no policy change.
+    fn from(findings: Vec<DiffRiskFinding>) -> Self {
+        Self {
+            findings,
+            policy_changes: Vec::new(),
+            lost_proof_rule: None,
+            removed_uniques: Vec::new(),
+        }
+    }
 }
 
 impl DiffRiskReport {
@@ -242,10 +390,12 @@ mod tests {
     #[test]
     fn codes_match_the_serialized_values() {
         for kind in [
-            WeakenedTestsKind::SkipOnly,
-            WeakenedTestsKind::RemovedTests,
-            WeakenedTestsKind::AssertionDrop,
-            WeakenedTestsKind::CoverageThreshold,
+            WeakenedTestKind::SkipOnly,
+            WeakenedTestKind::RemovedTests,
+            WeakenedTestKind::AssertionDrop,
+            WeakenedTestKind::CoverageThreshold,
+            WeakenedTestKind::RuleSeverity,
+            WeakenedTestKind::IgnorePattern,
         ] {
             assert_eq!(serde_json::json!(kind), kind.code());
         }
@@ -257,8 +407,8 @@ mod tests {
     #[test]
     fn finding_serializes_with_kebab_case_and_skips_empty_fields() {
         let finding = DiffRiskFinding {
-            rule: DiffRiskRule::WeakenedTests,
-            kind: Some(WeakenedTestsKind::SkipOnly),
+            rule: DiffRiskRule::WeakenedTest,
+            kind: Some(WeakenedTestKind::SkipOnly),
             path: "src/a.test.ts".to_owned(),
             line: Some(3),
             message: "m".to_owned(),
@@ -270,12 +420,12 @@ mod tests {
                 kind: DiffRiskActionType::SuppressLine,
                 auto_fixable: false,
                 description: "d".to_owned(),
-                comment: Some("// fallow-ignore-next-line weakened-tests".to_owned()),
+                comment: Some("// fallow-ignore-next-line weakened-test".to_owned()),
             }],
             suppression: None,
         };
         let value = serde_json::to_value(&finding).expect("serialize");
-        assert_eq!(value["rule"], "weakened-tests");
+        assert_eq!(value["rule"], "weakened-test");
         assert_eq!(value["kind"], "skip-only");
         assert_eq!(value["severity"], "warn");
         assert_eq!(value["actions"][0]["type"], "suppress-line");

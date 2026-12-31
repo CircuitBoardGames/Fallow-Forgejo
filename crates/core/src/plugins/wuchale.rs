@@ -4,7 +4,6 @@
 //! point at a custom JavaScript config module through a static `configFile`
 //! option passed to `@wuchale/vite-plugin`.
 
-use std::fs;
 use std::path::Path;
 
 use fallow_extract::JsText;
@@ -13,7 +12,6 @@ use oxc_ast::ast::{
     VariableDeclaration,
 };
 use oxc_ast_visit::{Visit, walk};
-use oxc_span::SourceType;
 
 use super::{Plugin, PluginResult, config_parser};
 
@@ -44,7 +42,7 @@ impl Plugin for WuchalePlugin {
         ENABLERS
             .iter()
             .any(|enabler| deps.iter().any(|dep| dep == enabler))
-            || root.join("wuchale.config.js").is_file()
+            || crate::discover::project_read::is_probed_file(&root.join("wuchale.config.js"))
     }
 
     fn config_patterns(&self) -> &'static [&'static str] {
@@ -59,11 +57,17 @@ impl Plugin for WuchalePlugin {
         TOOLING_DEPENDENCIES
     }
 
-    fn resolve_config(&self, config_path: &Path, source: &str, root: &Path) -> PluginResult {
+    fn resolve_config(
+        &self,
+        ast: &config_parser::ParsedConfigAst<'_, '_>,
+        root: &Path,
+    ) -> PluginResult {
+        let config_path = ast.path;
+
         let mut result = PluginResult::default();
 
         if is_wuchale_config(config_path) {
-            credit_config_imports(&mut result, source, config_path);
+            credit_config_imports(&mut result, ast);
             return result;
         }
 
@@ -71,11 +75,15 @@ impl Plugin for WuchalePlugin {
             return result;
         }
 
-        for custom_config in extract_vite_custom_config_files(source, config_path, root) {
+        for custom_config in extract_vite_custom_config_files(ast, root) {
             result.always_used_files.push(custom_config.clone());
             let custom_path = root.join(&custom_config);
-            if let Ok(custom_source) = fs::read_to_string(&custom_path) {
-                credit_config_imports(&mut result, &custom_source, &custom_path);
+            if let Some(custom_source) =
+                crate::discover::project_read::read_project_file(root, &custom_path)
+            {
+                config_parser::ParsedConfigAst::with(&custom_source, &custom_path, |ast| {
+                    credit_config_imports(&mut result, ast);
+                });
             }
         }
 
@@ -98,9 +106,9 @@ fn is_vite_config(path: &Path) -> bool {
     )
 }
 
-fn credit_config_imports(result: &mut PluginResult, source: &str, config_path: &Path) {
-    let mut specifiers = config_parser::extract_imports_and_requires(source, config_path);
-    for require in extract_require_sources(source, config_path) {
+fn credit_config_imports(result: &mut PluginResult, ast: &config_parser::ParsedConfigAst<'_, '_>) {
+    let mut specifiers = ast.imports_and_requires();
+    for require in extract_require_sources(ast) {
         push_unique(&mut specifiers, require);
     }
 
@@ -113,11 +121,10 @@ fn credit_config_imports(result: &mut PluginResult, source: &str, config_path: &
     }
 }
 
-fn extract_require_sources(source: &str, config_path: &Path) -> Vec<String> {
-    let source_type = SourceType::from_path(config_path).unwrap_or_default();
-    fallow_extract::parse_bounded_or_default(source, source_type, |parsed| {
+fn extract_require_sources(ast: &config_parser::ParsedConfigAst<'_, '_>) -> Vec<String> {
+    ast.literal().map_or_default(|program| {
         let mut collector = RequireSourceCollector::default();
-        collector.visit_program(&parsed.program);
+        collector.visit_program(program);
         collector.sources
     })
 }
@@ -141,9 +148,12 @@ fn is_package_specifier(specifier: &str) -> bool {
     !specifier.starts_with('.') && !specifier.starts_with('/') && !specifier.is_empty()
 }
 
-fn extract_vite_custom_config_files(source: &str, config_path: &Path, root: &Path) -> Vec<String> {
-    let source_type = SourceType::from_path(config_path).unwrap_or_default();
-    fallow_extract::parse_bounded_or_default(source, source_type, |parsed| {
+fn extract_vite_custom_config_files(
+    ast: &config_parser::ParsedConfigAst<'_, '_>,
+    root: &Path,
+) -> Vec<String> {
+    let config_path = ast.path;
+    ast.literal().map_or_default(|program| {
         let mut collector = WuchaleVitePluginCollector {
             callable_names: Vec::new(),
             namespaces: Vec::new(),
@@ -151,7 +161,7 @@ fn extract_vite_custom_config_files(source: &str, config_path: &Path, root: &Pat
             config_path,
             root,
         };
-        collector.visit_program(&parsed.program);
+        collector.visit_program(program);
         collector.custom_config_files
     })
 }
@@ -301,6 +311,41 @@ fn push_unique(items: &mut Vec<String>, value: String) {
 mod tests {
     use super::*;
 
+    /// A custom config file that links out of the project is not read.
+    #[test]
+    #[cfg(unix)]
+    fn a_custom_config_that_links_out_of_the_project_is_not_read() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let root = dir.path().join("project");
+        let outside = dir.path().join("elsewhere");
+        std::fs::create_dir_all(&root).expect("create root");
+        std::fs::create_dir_all(&outside).expect("create outside");
+        std::fs::write(
+            outside.join("custom.js"),
+            "import \"@acme/outside-adapter\";\nexport default {};\n",
+        )
+        .expect("write");
+        std::os::unix::fs::symlink(outside.join("custom.js"), root.join("custom.config.js"))
+            .expect("link");
+        let source = r#"
+            import { defineConfig } from "vite";
+            import { wuchale } from "@wuchale/vite-plugin";
+            export default defineConfig({
+                plugins: [wuchale({ configFile: "./custom.config.js" })],
+            });
+        "#;
+        let result = WuchalePlugin.resolve_fixture(&root.join("vite.config.ts"), source, &root);
+        assert_eq!(
+            result.always_used_files,
+            vec!["custom.config.js".to_string()]
+        );
+        assert!(
+            !result
+                .referenced_dependencies
+                .contains(&"@acme/outside-adapter".to_string())
+        );
+    }
+
     #[test]
     fn always_used_includes_documented_js_config_only() {
         let plugin = WuchalePlugin;
@@ -313,15 +358,20 @@ mod tests {
 
     #[test]
     fn activates_from_documented_js_config_file() {
+        let _scope = crate::discover::project_read::ListingScope::open();
         let tmp = tempfile::tempdir().expect("temp dir");
         let plugin = WuchalePlugin;
         let deps = Vec::new();
 
         assert!(!plugin.is_enabled_with_deps(&deps, tmp.path()));
 
-        std::fs::write(tmp.path().join("wuchale.config.js"), "export default {};\n")
-            .expect("wuchale config");
-        assert!(plugin.is_enabled_with_deps(&deps, tmp.path()));
+        let config_dir = tempfile::tempdir().expect("config dir");
+        std::fs::write(
+            config_dir.path().join("wuchale.config.js"),
+            "export default {};\n",
+        )
+        .expect("wuchale config");
+        assert!(plugin.is_enabled_with_deps(&deps, config_dir.path()));
     }
 
     #[test]
@@ -333,7 +383,7 @@ mod tests {
             export default defineConfig({ adapters: { main: svelte(), custom: custom() } });
         "#;
         let plugin = WuchalePlugin;
-        let result = plugin.resolve_config(
+        let result = plugin.resolve_fixture(
             Path::new("wuchale.config.js"),
             source,
             Path::new("/project"),
@@ -358,7 +408,7 @@ mod tests {
             });
         "#;
         let plugin = WuchalePlugin;
-        let result = plugin.resolve_config(
+        let result = plugin.resolve_fixture(
             Path::new("/project/apps/web/vite.config.ts"),
             source,
             Path::new("/project"),
@@ -379,7 +429,7 @@ mod tests {
             };
         "#;
         let plugin = WuchalePlugin;
-        let result = plugin.resolve_config(
+        let result = plugin.resolve_fixture(
             Path::new("/project/vite.config.js"),
             source,
             Path::new("/project"),
@@ -398,7 +448,7 @@ mod tests {
             export default { plugins: [wuchale({ configFile: process.env.WUCHALE_CONFIG })] };
         "#;
         let plugin = WuchalePlugin;
-        let result = plugin.resolve_config(
+        let result = plugin.resolve_fixture(
             Path::new("/project/vite.config.js"),
             source,
             Path::new("/project"),
@@ -414,7 +464,7 @@ mod tests {
             export default { plugins: [wuchale({ configFile: "./wuchale.config.ts" })] };
         "#;
         let plugin = WuchalePlugin;
-        let result = plugin.resolve_config(
+        let result = plugin.resolve_fixture(
             Path::new("/project/vite.config.js"),
             source,
             Path::new("/project"),

@@ -5,13 +5,20 @@
 //! Without an electron-vite config, every file under `src/main` and
 //! `src/preload` is an entry. With an electron-vite config, the plugin reads the
 //! entries that electron-vite builds: the declared `build.rollupOptions.input`
-//! or `build.lib.entry`, else the electron-vite default `src/<section>/index`.
+//! (`build.rolldownOptions.input` with Vite 8) or `build.lib.entry`, else the
+//! electron-vite default `src/<section>/index`.
 //! A renderer section without an input gets the default `src/renderer/index.html`.
+//!
+//! In a Forge config, the plugin reads the `entry` and `config` paths that the
+//! Forge `VitePlugin` builds. See [`forge`].
 
-use oxc_ast::ast::{Expression, ObjectExpression, ObjectPropertyKind};
+use oxc_ast::ast::{Expression, ObjectExpression};
 
 use super::config_parser;
 use super::{Plugin, PluginResult};
+
+#[path = "electron_forge.rs"]
+mod forge;
 
 const ENABLERS: &[&str] = &[
     "electron",
@@ -29,14 +36,17 @@ const ENTRY_PATTERNS: &[&str] = &[
 const ALWAYS_USED: &[&str] = &[
     // electron-builder reads these names without `--config`; it skips `.mjs`.
     "electron-builder.{yml,yaml,json,json5,toml,js,cjs,ts}",
-    "forge.config.{ts,js,cjs}",
-    "electron.vite.config.{ts,js,mjs}",
+    "forge.config.{ts,js,cjs,mjs,mts,cts}",
+    "electron.vite.config.{ts,js,mjs,cjs,mts,cts}",
 ];
 
-const CONFIG_PATTERNS: &[&str] = &["electron.vite.config.{ts,js,mjs}"];
+const CONFIG_PATTERNS: &[&str] = &[
+    "electron.vite.config.{ts,js,mjs,cjs,mts,cts}",
+    "forge.config.{ts,js,cjs,mjs,mts,cts}",
+];
 
 const CONFIG_FILE_EXPORTS: &[(&str, &[&str])] = &[
-    ("forge.config.{ts,js,cjs}", &["default"]),
+    ("forge.config.{ts,js,cjs,mjs,mts,cts}", &["default"]),
     ("electron-builder.{js,cjs,ts}", &["default"]),
 ];
 
@@ -49,7 +59,7 @@ const TOOLING_DEPENDENCIES: &[&str] = &[
 ];
 
 /// electron-vite top-level sections. Each is a Vite config with its own
-/// `build.rollupOptions.input`.
+/// bundler `input`.
 const VITE_SECTIONS: &[&str] = &["main", "preload", "renderer"];
 
 /// electron-vite sections that build Node entries. electron-vite gives each a
@@ -63,6 +73,7 @@ const RENDERER_DEFAULT_ENTRY: &str = "src/renderer/index.html";
 /// Property paths inside a section that declare the section entries.
 const SECTION_ENTRY_PATHS: &[&[&str]] = &[
     &["build", "rollupOptions", "input"],
+    &["build", "rolldownOptions", "input"],
     &["build", "lib", "entry"],
 ];
 
@@ -82,10 +93,9 @@ enum SectionEntries {
 /// Classify the entry declaration of each Node section, or `None` when the
 /// config has no statically readable config object.
 fn classify_node_sections(
-    source: &str,
-    config_path: &std::path::Path,
+    ast: &config_parser::ParsedConfigAst<'_, '_>,
 ) -> Option<Vec<(&'static str, SectionEntries)>> {
-    config_parser::extract_from_source(source, config_path, |program| {
+    ast.read(|program| {
         let config = config_parser::find_config_object(program)?;
         Some(
             NODE_SECTIONS
@@ -97,10 +107,9 @@ fn classify_node_sections(
 }
 
 fn classify_renderer_section(
-    source: &str,
-    config_path: &std::path::Path,
+    ast: &config_parser::ParsedConfigAst<'_, '_>,
 ) -> Option<SectionEntries> {
-    config_parser::extract_from_source(source, config_path, |program| {
+    ast.read(|program| {
         config_parser::find_config_object(program)
             .map(|config| classify_section_object(config, "renderer"))
     })
@@ -108,7 +117,7 @@ fn classify_renderer_section(
 
 fn classify_section_object(config: &ObjectExpression<'_>, section: &str) -> SectionEntries {
     let Some(section_expr) = config_parser::property_expr(config, section) else {
-        return if has_spread(config) {
+        return if config_parser::has_spread(config) {
             SectionEntries::Unknown
         } else {
             SectionEntries::Absent
@@ -161,17 +170,11 @@ fn classify_entry_path(section: &ObjectExpression<'_>, path: &[&str]) -> Section
 /// A property that the object literal does not name. A spread element can
 /// still supply it.
 fn missing_property(obj: &ObjectExpression<'_>) -> SectionEntries {
-    if has_spread(obj) {
+    if config_parser::has_spread(obj) {
         SectionEntries::Unknown
     } else {
         SectionEntries::Default
     }
-}
-
-fn has_spread(obj: &ObjectExpression<'_>) -> bool {
-    obj.properties
-        .iter()
-        .any(|prop| matches!(prop, ObjectPropertyKind::SpreadProperty(_)))
 }
 
 fn is_undefined(expr: &Expression<'_>) -> bool {
@@ -200,18 +203,18 @@ fn push_config_entries(
 /// for the section when its declaration cannot be read.
 fn push_node_section_entries(
     result: &mut PluginResult,
-    source: &str,
-    config_path: &std::path::Path,
+    ast: &config_parser::ParsedConfigAst<'_, '_>,
     root: &std::path::Path,
     section: &str,
     kind: &SectionEntries,
 ) {
+    let config_path = ast.path;
     let declared = SECTION_ENTRY_PATHS
         .iter()
         .flat_map(|path| {
             let mut full = vec![section];
             full.extend_from_slice(path);
-            config_parser::extract_config_string_or_array(source, config_path, &full)
+            ast.string_or_array(&full)
         })
         .collect::<Vec<_>>();
     if push_config_entries(result, declared, config_path, root) {
@@ -229,6 +232,43 @@ fn push_node_section_entries(
     push_config_entries(result, vec![fallback], config_path, root);
 }
 
+fn is_forge_config(config_path: &std::path::Path) -> bool {
+    config_path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.starts_with("forge.config."))
+}
+
+/// Mark the entries and Vite configs that the Forge `VitePlugin` builds as
+/// used. The plugin loads the default export of each Vite config, and it
+/// needs `vite` installed.
+fn resolve_forge_config(
+    ast: &config_parser::ParsedConfigAst<'_, '_>,
+    root: &std::path::Path,
+) -> PluginResult {
+    let config_path = ast.path;
+    let mut result = PluginResult::default();
+    let forge = forge::read_forge_vite(ast);
+    for entry in forge.entries {
+        if let Some(normalized) = config_parser::normalize_config_path(&entry, config_path, root) {
+            result.push_entry_pattern(globset::escape(&normalized));
+        }
+    }
+    for vite_config in forge.vite_configs {
+        if let Some(normalized) =
+            config_parser::normalize_config_path(&vite_config, config_path, root)
+        {
+            let pattern = globset::escape(&normalized);
+            result.push_entry_pattern(pattern.clone());
+            result.push_entry_export_credit(pattern, ["default"]);
+        }
+    }
+    if forge.names_plugin {
+        result.referenced_dependencies.push("vite".to_string());
+    }
+    result
+}
+
 define_plugin! {
     struct ElectronPlugin => "electron",
     enablers: ENABLERS,
@@ -237,47 +277,68 @@ define_plugin! {
     config_file_exports: CONFIG_FILE_EXPORTS,
     always_used: ALWAYS_USED,
     tooling_dependencies: TOOLING_DEPENDENCIES,
-    resolve_config(config_path, source, root) {
-        let mut result = PluginResult::default();
+    resolve_config(ast, root) {
+        let config_path = ast.path;
 
-        // A config with a main or preload section names the Node entries that
-        // electron-vite builds, so they replace the broad static globs. A config
-        // that cannot be read, or that has neither section, keeps the globs.
-        let node_sections = classify_node_sections(source, config_path).filter(|sections| {
-            sections.iter().any(|(_, kind)| *kind != SectionEntries::Absent)
-        });
-        if let Some(node_sections) = &node_sections {
-            result.replace_entry_patterns = true;
-            for (section, kind) in node_sections {
-                push_node_section_entries(&mut result, source, config_path, root, section, kind);
+        if is_forge_config(config_path) {
+            return resolve_forge_config(ast, root);
+        }
+        ast.query(|ast| {
+            let mut result = PluginResult::default();
+
+            // A config with a main or preload section names the Node entries that
+            // electron-vite builds, so they replace the broad static globs. A config
+            // that cannot be read, or that has neither section, keeps the globs.
+            let node_sections = classify_node_sections(ast).filter(|sections| {
+                sections
+                    .iter()
+                    .any(|(_, kind)| *kind != SectionEntries::Absent)
+            });
+            if let Some(node_sections) = &node_sections {
+                result.replace_entry_patterns = true;
+                for (section, kind) in node_sections {
+                    push_node_section_entries(&mut result, ast, root, section, kind);
+                }
             }
-        }
 
-        let input_sections: &[&str] = if node_sections.is_some() { &["renderer"] } else { VITE_SECTIONS };
-        for &section in input_sections {
-            let inputs = config_parser::extract_config_string_or_array(
-                source,
-                config_path,
-                &[section, "build", "rollupOptions", "input"],
-            );
-            push_config_entries(&mut result, inputs, config_path, root);
-        }
-        if classify_renderer_section(source, config_path) == Some(SectionEntries::Default) {
-            push_config_entries(
-                &mut result,
-                vec![RENDERER_DEFAULT_ENTRY.to_string()],
-                config_path,
-                root,
-            );
-        }
+            for section in VITE_SECTIONS {
+                super::style_load_paths::add_style_load_paths(&mut result, ast, root, &[section]);
+            }
 
-        result.referenced_dependencies.extend(super::react_compiler::extract_dependencies(
-            source,
-            config_path,
-            &[&["main", "plugins"], &["preload", "plugins"], &["renderer", "plugins"]],
-        ));
+            let input_sections: &[&str] = if node_sections.is_some() {
+                &["renderer"]
+            } else {
+                VITE_SECTIONS
+            };
+            for &section in input_sections {
+                for options_key in super::vite::BUNDLER_OPTIONS_KEYS {
+                    let inputs = ast.string_or_array(&[section, "build", options_key, "input"]);
+                    push_config_entries(&mut result, inputs, config_path, root);
+                }
+            }
+            if classify_renderer_section(ast) == Some(SectionEntries::Default) {
+                push_config_entries(
+                    &mut result,
+                    vec![RENDERER_DEFAULT_ENTRY.to_string()],
+                    config_path,
+                    root,
+                );
+            }
 
-        result
+            result
+                .referenced_dependencies
+                .extend(super::react_compiler::dependencies(
+                    ast,
+                    &[
+                        &["main", "plugins"],
+                        &["preload", "plugins"],
+                        &["renderer", "plugins"],
+                    ],
+                ));
+
+            result
+        })
+        .unwrap_or_default()
     },
 }
 
@@ -317,7 +378,7 @@ mod tests {
                 },
             });
         "#;
-        let result = ElectronPlugin.resolve_config(&config_path(), source, Path::new("/project"));
+        let result = ElectronPlugin.resolve_fixture(&config_path(), source, Path::new("/project"));
         let entries = entry_strings(&result);
         assert!(entries.contains(&"src/renderer/index.html".to_string()));
         assert!(entries.contains(&"src/renderer/settings/index.html".to_string()));
@@ -343,24 +404,11 @@ mod tests {
                 },
             };
         "#;
-        let result = ElectronPlugin.resolve_config(&config_path(), source, Path::new("/project"));
+        let result = ElectronPlugin.resolve_fixture(&config_path(), source, Path::new("/project"));
         let entries = entry_strings(&result);
         assert!(entries.contains(&"src/main/index.ts".to_string()));
         assert!(entries.contains(&"src/preload/index.ts".to_string()));
         assert!(entries.contains(&"src/preload/worker.ts".to_string()));
-    }
-
-    #[test]
-    fn resolve_config_plain_string_input_form() {
-        let source = r#"
-            export default {
-                renderer: {
-                    build: { rollupOptions: { input: { index: "src/renderer/index.html" } } },
-                },
-            };
-        "#;
-        let result = ElectronPlugin.resolve_config(&config_path(), source, Path::new("/project"));
-        assert!(entry_strings(&result).contains(&"src/renderer/index.html".to_string()));
     }
 
     #[test]
@@ -377,7 +425,7 @@ mod tests {
                 },
             };
         "#;
-        let result = ElectronPlugin.resolve_config(
+        let result = ElectronPlugin.resolve_fixture(
             Path::new("/project/apps/desktop/electron.vite.config.ts"),
             source,
             Path::new("/project"),
@@ -385,26 +433,6 @@ mod tests {
         assert_eq!(
             entry_strings(&result),
             vec!["apps/desktop/src/renderer/index.html".to_string()]
-        );
-    }
-
-    #[test]
-    fn resolve_config_empty_config_yields_no_entries() {
-        assert!(
-            ElectronPlugin
-                .resolve_config(&config_path(), "", Path::new("/project"))
-                .entry_patterns
-                .is_empty()
-        );
-    }
-
-    #[test]
-    fn resolve_config_renderer_without_input_uses_electron_vite_default_entry() {
-        let source = r"export default { renderer: { build: {} } };";
-        let result = ElectronPlugin.resolve_config(&config_path(), source, Path::new("/project"));
-        assert_eq!(
-            entry_strings(&result),
-            vec![RENDERER_DEFAULT_ENTRY.to_string()]
         );
     }
 
@@ -424,7 +452,7 @@ mod tests {
                 },
             });
         "#;
-        let result = ElectronPlugin.resolve_config(&config_path(), source, Path::new("/project"));
+        let result = ElectronPlugin.resolve_fixture(&config_path(), source, Path::new("/project"));
         assert!(result.replace_entry_patterns);
         assert_eq!(
             entry_strings(&result),
@@ -439,7 +467,7 @@ mod tests {
     #[test]
     fn resolve_config_renderer_default_entry_keeps_monorepo_prefix() {
         let source = "export default { renderer: {} };";
-        let result = ElectronPlugin.resolve_config(
+        let result = ElectronPlugin.resolve_fixture(
             Path::new("/project/apps/desktop/electron.vite.config.ts"),
             source,
             Path::new("/project"),
@@ -457,7 +485,7 @@ mod tests {
             "import shared from './shared';\nexport default { renderer: { ...shared } };",
         ] {
             let result =
-                ElectronPlugin.resolve_config(&config_path(), source, Path::new("/project"));
+                ElectronPlugin.resolve_fixture(&config_path(), source, Path::new("/project"));
             assert!(result.entry_patterns.is_empty(), "source: {source}");
         }
     }
@@ -476,7 +504,7 @@ mod tests {
                 },
             })
         ";
-        let result = ElectronPlugin.resolve_config(&config_path(), source, Path::new("/project"));
+        let result = ElectronPlugin.resolve_fixture(&config_path(), source, Path::new("/project"));
         assert!(
             result
                 .referenced_dependencies
@@ -500,7 +528,7 @@ mod tests {
                 renderer: { plugins: [babel({ presets: [reactCompilerPreset()] })] },
             })
         ";
-        let result = ElectronPlugin.resolve_config(&config_path(), source, Path::new("/project"));
+        let result = ElectronPlugin.resolve_fixture(&config_path(), source, Path::new("/project"));
         assert!(
             !result
                 .referenced_dependencies
@@ -515,7 +543,7 @@ mod tests {
     #[test]
     fn resolve_config_empty_node_sections_use_electron_vite_default_entries() {
         let source = "export default { main: {}, preload: {} };";
-        let result = ElectronPlugin.resolve_config(&config_path(), source, Path::new("/project"));
+        let result = ElectronPlugin.resolve_fixture(&config_path(), source, Path::new("/project"));
         assert!(result.replace_entry_patterns);
         assert_eq!(
             entry_strings(&result),
@@ -532,7 +560,7 @@ mod tests {
                 preload: { build: { rollupOptions: { input: ["src/preload/bridge.ts"] } } },
             };
         "#;
-        let result = ElectronPlugin.resolve_config(&config_path(), source, Path::new("/project"));
+        let result = ElectronPlugin.resolve_fixture(&config_path(), source, Path::new("/project"));
         assert!(result.replace_entry_patterns);
         assert_eq!(
             entry_strings(&result),
@@ -546,7 +574,7 @@ mod tests {
     #[test]
     fn resolve_config_default_entries_keep_monorepo_prefix() {
         let source = "export default { main: { build: {} } };";
-        let result = ElectronPlugin.resolve_config(
+        let result = ElectronPlugin.resolve_fixture(
             Path::new("/project/apps/desktop/electron.vite.config.ts"),
             source,
             Path::new("/project"),
@@ -565,7 +593,7 @@ mod tests {
             "export default { main: { build: { rollupOptions: { input: inputs } } } };",
         ] {
             let result =
-                ElectronPlugin.resolve_config(&config_path(), source, Path::new("/project"));
+                ElectronPlugin.resolve_fixture(&config_path(), source, Path::new("/project"));
             assert_eq!(
                 entry_strings(&result),
                 vec![MAIN_BROAD.to_string()],
@@ -581,7 +609,7 @@ mod tests {
             const shared = { build: {} };
             export default { ...base, preload: { ...shared } };
         "#;
-        let result = ElectronPlugin.resolve_config(&config_path(), source, Path::new("/project"));
+        let result = ElectronPlugin.resolve_fixture(&config_path(), source, Path::new("/project"));
         assert!(result.replace_entry_patterns);
         assert_eq!(
             entry_strings(&result),
@@ -592,7 +620,7 @@ mod tests {
     #[test]
     fn resolve_config_without_node_sections_keeps_static_entries() {
         let source = r#"export default { renderer: { build: { rollupOptions: { input: "src/renderer/index.html" } } } };"#;
-        let result = ElectronPlugin.resolve_config(&config_path(), source, Path::new("/project"));
+        let result = ElectronPlugin.resolve_fixture(&config_path(), source, Path::new("/project"));
         assert!(!result.replace_entry_patterns);
         assert_eq!(
             entry_strings(&result),
@@ -600,10 +628,167 @@ mod tests {
         );
     }
 
+    fn forge_config_path() -> std::path::PathBuf {
+        std::path::PathBuf::from("/project/forge.config.ts")
+    }
+
+    #[test]
+    fn forge_vite_plugin_names_entries_and_vite_configs() {
+        let source = r#"
+            import { VitePlugin } from "@electron-forge/plugin-vite";
+            export default {
+                plugins: [
+                    new VitePlugin({
+                        build: [{ entry: "src/main.ts", config: "vite.main.config.ts" }],
+                        renderer: [{ name: "main_window", config: "vite.renderer.config.ts" }],
+                    }),
+                ],
+            };
+        "#;
+        let result =
+            ElectronPlugin.resolve_fixture(&forge_config_path(), source, Path::new("/project"));
+        assert!(!result.replace_entry_patterns);
+        assert_eq!(
+            entry_strings(&result),
+            vec![
+                "src/main.ts".to_string(),
+                "vite.main.config.ts".to_string(),
+                "vite.renderer.config.ts".to_string(),
+            ]
+        );
+        let credits: Vec<(String, Vec<String>)> = result
+            .entry_export_credits
+            .iter()
+            .map(|rule| (rule.path.pattern.clone(), rule.exports.clone()))
+            .collect();
+        assert_eq!(
+            credits,
+            vec![
+                (
+                    "vite.main.config.ts".to_string(),
+                    vec!["default".to_string()]
+                ),
+                (
+                    "vite.renderer.config.ts".to_string(),
+                    vec!["default".to_string()]
+                ),
+            ]
+        );
+        assert_eq!(result.referenced_dependencies, vec!["vite".to_string()]);
+    }
+
+    #[test]
+    fn forge_vite_plugin_reads_require_namespace_and_object_forms() {
+        for source in [
+            r#"
+                const { VitePlugin: Vite } = require("@electron-forge/plugin-vite");
+                const config = { plugins: [new Vite({ build: [{ entry: "src/main.ts", config: "vite.main.config.ts" }] })] };
+                module.exports = config;
+            "#,
+            r#"
+                import * as forgeVite from "@electron-forge/plugin-vite";
+                export default { plugins: [new forgeVite.VitePlugin({ build: [{ entry: "src/main.ts", config: "vite.main.config.ts" }] })] };
+            "#,
+            r#"
+                module.exports = {
+                    plugins: [{
+                        name: "@electron-forge/plugin-vite",
+                        config: { build: [{ entry: "src/main.ts", config: "vite.main.config.ts" }] },
+                    }],
+                };
+            "#,
+        ] {
+            let result =
+                ElectronPlugin.resolve_fixture(&forge_config_path(), source, Path::new("/project"));
+            assert_eq!(
+                entry_strings(&result),
+                vec!["src/main.ts".to_string(), "vite.main.config.ts".to_string()],
+                "source: {source}"
+            );
+            assert_eq!(
+                result.referenced_dependencies,
+                vec!["vite".to_string()],
+                "source: {source}"
+            );
+        }
+    }
+
+    #[test]
+    fn forge_config_ignores_an_unrelated_vite_plugin_class() {
+        let source = r#"
+            class VitePlugin { constructor(options) { this.options = options; } }
+            export default { plugins: [new VitePlugin({ build: [{ entry: "src/main.ts", config: "vite.main.config.ts" }] })] };
+        "#;
+        let result =
+            ElectronPlugin.resolve_fixture(&forge_config_path(), source, Path::new("/project"));
+        assert!(result.entry_patterns.is_empty());
+        assert!(result.referenced_dependencies.is_empty());
+    }
+
+    #[test]
+    fn forge_vite_paths_keep_monorepo_prefix() {
+        let source = r#"
+            import { VitePlugin } from "@electron-forge/plugin-vite";
+            export default { plugins: [new VitePlugin({ renderer: [{ name: "w", config: "./vite.renderer.config.mts" }] })] };
+        "#;
+        let result = ElectronPlugin.resolve_fixture(
+            Path::new("/project/apps/desktop/forge.config.ts"),
+            source,
+            Path::new("/project"),
+        );
+        assert_eq!(
+            entry_strings(&result),
+            vec!["apps/desktop/vite.renderer.config.mts".to_string()]
+        );
+    }
+
     #[test]
     fn resolve_config_without_config_object_keeps_static_entries() {
         let source = "export default makeConfig();";
-        let result = ElectronPlugin.resolve_config(&config_path(), source, Path::new("/project"));
+        let result = ElectronPlugin.resolve_fixture(&config_path(), source, Path::new("/project"));
         assert!(result.entry_patterns.is_empty());
+    }
+
+    /// Vite 8 names the bundler options `rolldownOptions` (issue #5385).
+    #[test]
+    fn resolve_config_reads_rolldown_options_input_of_each_section() {
+        let source = r#"
+            import { resolve } from "node:path";
+            export default {
+                main: { build: { rolldownOptions: { input: "electron/main.ts" } } },
+                preload: { build: { rolldownOptions: { input: ["electron/bridge.ts"] } } },
+                renderer: {
+                    build: {
+                        rolldownOptions: {
+                            input: { index: resolve(__dirname, "ui/index.html") },
+                        },
+                    },
+                },
+            };
+        "#;
+        let result = ElectronPlugin.resolve_fixture(&config_path(), source, Path::new("/project"));
+        let mut entries = entry_strings(&result);
+        entries.sort();
+        assert_eq!(
+            entries,
+            ["electron/bridge.ts", "electron/main.ts", "ui/index.html"],
+            "each section should have its declared input and no default entry"
+        );
+        assert!(result.replace_entry_patterns);
+    }
+
+    #[test]
+    fn resolve_config_rolldown_options_without_input_keeps_the_default_entry() {
+        let source = r#"
+            export default {
+                main: { build: { rolldownOptions: { output: { format: "es" } } } },
+            };
+        "#;
+        let result = ElectronPlugin.resolve_fixture(&config_path(), source, Path::new("/project"));
+        assert_eq!(
+            entry_strings(&result),
+            ["src/main/{index,main}.{js,ts,mjs,cjs}"],
+            "a section without an input should keep the electron-vite default entry"
+        );
     }
 }

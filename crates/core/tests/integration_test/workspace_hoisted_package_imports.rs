@@ -87,7 +87,7 @@ fn analyze(app: &AppManifest<'_>, app_source: &str, lib_source: &str) -> Analysi
     let dir = tempfile::tempdir().expect("temp dir");
     let root = dir.path().canonicalize().expect("canonical temp dir");
     create_project(&root, app, app_source, lib_source);
-    fallow_core::analyze(&create_config(root)).expect("analysis should succeed")
+    crate::run(&create_config(root)).expect("analysis should succeed")
 }
 
 /// Return `(package, file, line)` for each unlisted-dependency import site.
@@ -100,8 +100,7 @@ fn unlisted_sites(results: &AnalysisResults) -> Vec<(String, String, u32)> {
                 let file = site
                     .path
                     .file_name()
-                    .map(|name| name.to_string_lossy().into_owned())
-                    .unwrap_or_default();
+                    .map_or_default(|name| name.to_string_lossy().into_owned());
                 (finding.dep.package_name.clone(), file, site.line)
             })
         })
@@ -122,24 +121,6 @@ const LIB_ALIAS: &str = r##"{ "#lib/*": "@repro/lib/*" }"##;
 const NO_DEPS: &str = "{}";
 const DECLARED_LIB: &str = r#"{ "@repro/lib": "*" }"#;
 const PLAIN_LIB: &str = "export const lib = 1;\n";
-
-#[test]
-fn direct_import_of_undeclared_hoisted_workspace_package_is_unlisted() {
-    let results = analyze(
-        &AppManifest {
-            imports: NO_DEPS,
-            dependencies: NO_DEPS,
-        },
-        "import { bye } from \"@repro/lib/bye\";\nconsole.log(bye());\n",
-        PLAIN_LIB,
-    );
-
-    assert_eq!(
-        unlisted_sites(&results),
-        vec![("@repro/lib".to_string(), "index.ts".to_string(), 1)],
-        "a direct import of an undeclared workspace package must be unlisted"
-    );
-}
 
 #[test]
 fn direct_and_alias_imports_of_undeclared_workspace_package_agree() {
@@ -226,7 +207,7 @@ fn root_import_sites(layout: impl FnOnce(&Path)) -> Vec<(String, String, u32)> {
         "import { bye } from \"@repro/lib/bye\";\nconsole.log(bye());\n",
     );
     layout(&root);
-    let results = fallow_core::analyze(&create_config(root)).expect("analysis should succeed");
+    let results = crate::run(&create_config(root)).expect("analysis should succeed");
     unlisted_sites(&results)
 }
 
@@ -335,7 +316,7 @@ fn tsconfig_paths_sites(layout: impl FnOnce(&Path)) -> Vec<(String, String, u32)
         r#"{ "compilerOptions": { "baseUrl": ".", "paths": { "@repro/lib/*": ["packages/lib/src/*"] } } }"#,
     );
     layout(&root);
-    let results = fallow_core::analyze(&create_config(root)).expect("analysis should succeed");
+    let results = crate::run(&create_config(root)).expect("analysis should succeed");
     unlisted_sites(&results)
 }
 

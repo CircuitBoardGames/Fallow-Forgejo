@@ -5,10 +5,11 @@
 //! at build time, so those package names must be credited even when app source
 //! never imports them.
 
+use crate::plugins::config_parser::ParsedConfigAst;
 use std::path::Path;
 
 use super::config_parser::is_package_specifier;
-use super::{Plugin, PluginResult, config_parser};
+use super::{Plugin, PluginResult};
 
 const ENABLERS: &[&str] = &["wxt", "@wxt-dev/"];
 const CONFIG_FILES: &[&str] = &[
@@ -79,12 +80,12 @@ impl Plugin for WxtPlugin {
         TOOLING_DEPENDENCIES
     }
 
-    fn resolve_config(&self, config_path: &Path, source: &str, _root: &Path) -> PluginResult {
-        let mut referenced_dependencies: Vec<String> =
-            config_parser::extract_config_string_or_array(source, config_path, &["modules"])
-                .into_iter()
-                .filter_map(|specifier| package_name_for_specifier(&specifier))
-                .collect();
+    fn resolve_config(&self, ast: &ParsedConfigAst<'_, '_>, _root: &Path) -> PluginResult {
+        let mut referenced_dependencies: Vec<String> = ast
+            .string_or_array(&["modules"])
+            .into_iter()
+            .filter_map(|specifier| package_name_for_specifier(&specifier))
+            .collect();
         referenced_dependencies.sort();
         referenced_dependencies.dedup();
 
@@ -98,7 +99,7 @@ impl Plugin for WxtPlugin {
 fn has_wxt_config(root: &Path) -> bool {
     CONFIG_FILES
         .iter()
-        .any(|config| root.join(config).is_file())
+        .any(|config| crate::discover::project_read::is_probed_file(&root.join(config)))
 }
 
 fn package_name_for_specifier(specifier: &str) -> Option<String> {
@@ -112,6 +113,7 @@ mod tests {
 
     #[test]
     fn activates_from_wxt_dependency_scoped_dependency_or_config_file() {
+        let _scope = crate::discover::project_read::ListingScope::open();
         let plugin = WxtPlugin;
         let tmp = tempfile::tempdir().expect("temp dir");
 
@@ -121,9 +123,13 @@ mod tests {
         assert!(!plugin.is_enabled_with_deps(&["@wxt-devish/module".to_string()], tmp.path()));
         assert!(!plugin.is_enabled_with_deps(&[], tmp.path()));
 
-        std::fs::write(tmp.path().join("wxt.config.ts"), "export default {};\n")
-            .expect("wxt config");
-        assert!(plugin.is_enabled_with_deps(&[], tmp.path()));
+        let config_dir = tempfile::tempdir().expect("config dir");
+        std::fs::write(
+            config_dir.path().join("wxt.config.ts"),
+            "export default {};\n",
+        )
+        .expect("wxt config");
+        assert!(plugin.is_enabled_with_deps(&[], config_dir.path()));
     }
 
     #[test]
@@ -176,7 +182,7 @@ mod tests {
             });
         ";
 
-        let result = plugin.resolve_config(Path::new("wxt.config.ts"), source, Path::new("/repo"));
+        let result = plugin.resolve_fixture(Path::new("wxt.config.ts"), source, Path::new("/repo"));
 
         assert_eq!(
             result.referenced_dependencies,
@@ -196,7 +202,7 @@ mod tests {
             export default defineConfig({ modules: [moduleName] });
         ";
 
-        let result = plugin.resolve_config(Path::new("wxt.config.ts"), source, Path::new("/repo"));
+        let result = plugin.resolve_fixture(Path::new("wxt.config.ts"), source, Path::new("/repo"));
 
         assert!(result.referenced_dependencies.is_empty());
     }

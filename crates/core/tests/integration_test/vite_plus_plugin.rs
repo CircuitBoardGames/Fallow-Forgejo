@@ -32,7 +32,7 @@ fn unused_files(
 fn vite_plus_config_blocks_credit_dependencies_and_entries() {
     let root = fixture_path("vite-plus-config");
     let config = create_config(root.clone());
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    let results = crate::run(&config).expect("analysis should succeed");
 
     let unused_deps = unused_dev_dependencies(&results);
     for credited in [
@@ -97,7 +97,7 @@ fn vite_plus_config_blocks_credit_dependencies_and_entries() {
 fn vite_plus_dependency_enables_vitest_test_and_bench_entries() {
     let root = fixture_path("vite-plus-enabler");
     let config = create_config(root.clone());
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    let results = crate::run(&config).expect("analysis should succeed");
 
     let files = unused_files(&results, &root);
     assert!(
@@ -115,11 +115,118 @@ fn vite_plus_dependency_enables_vitest_test_and_bench_entries() {
 fn plain_vite_config_pack_block_is_not_read() {
     let root = fixture_path("vite-plus-plain-vite");
     let config = create_config(root.clone());
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    let results = crate::run(&config).expect("analysis should succeed");
 
     let files = unused_files(&results, &root);
     assert!(
         files.iter().any(|file| file == "src/pack-only.ts"),
         "a plain Vite project has no Vite+ pack entries, got {files:?}"
+    );
+}
+
+/// `pack.entry` can be a conditional expression: the build picks one branch
+/// from the environment at run time. Each branch names entry files, so each
+/// file of each branch is an entry point.
+#[test]
+fn vite_plus_conditional_pack_entry_reads_each_branch() {
+    let root = fixture_path("vite-plus-conditional-entry");
+    let config = create_config(root.clone());
+    let results = crate::run(&config).expect("analysis should succeed");
+
+    assert_eq!(
+        unused_files(&results, &root),
+        ["src/orphan.ts"],
+        "the files of each branch of the conditional `pack.entry` are entry points"
+    );
+}
+
+#[test]
+fn vite_plus_lazy_plugins_and_remote_cache_flags_credit_dependencies_and_scripts() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    std::fs::create_dir_all(root.join("src")).expect("create src");
+    std::fs::create_dir_all(root.join("scripts")).expect("create scripts");
+
+    std::fs::write(
+        root.join("package.json"),
+        r#"{
+            "name": "vite-plus-lazy-test",
+            "private": true,
+            "scripts": {
+                "ci": "vp run --remote-cache read-write --log grouped gen",
+                "gen": "tsx scripts/gen.ts"
+            },
+            "devDependencies": {
+                "@rolldown/plugin-babel": "0.1.0",
+                "@vitejs/plugin-react": "6.0.0",
+                "babel-plugin-custom": "1.0.0",
+                "babel-plugin-react-compiler": "1.0.0",
+                "tsx": "4.0.0",
+                "unused-control": "1.0.0",
+                "vite-plus": "1.9.0"
+            }
+        }"#,
+    )
+    .expect("write package.json");
+    std::fs::write(
+        root.join("vite.config.ts"),
+        r"
+        import { defineConfig, lazyPlugins } from 'vite-plus';
+
+        export default defineConfig({
+            plugins: lazyPlugins(async () => {
+                const [{ default: react, reactCompilerPreset }, { default: babel }] =
+                    await Promise.all([
+                        import('@vitejs/plugin-react'),
+                        import('@rolldown/plugin-babel'),
+                    ]);
+                return [
+                    react({
+                        babel: {
+                            plugins: ['babel-plugin-custom'],
+                        },
+                    }),
+                    babel({
+                        presets: [reactCompilerPreset()],
+                    }),
+                ];
+            }),
+        });
+        ",
+    )
+    .expect("write vite.config.ts");
+    std::fs::write(
+        root.join("index.html"),
+        "<script type=\"module\" src=\"/src/main.ts\"></script>\n",
+    )
+    .expect("write index.html");
+    std::fs::write(root.join("src/main.ts"), "export const ok = true;\n").expect("write main.ts");
+    std::fs::write(root.join("scripts/gen.ts"), "console.log('gen');\n").expect("write gen.ts");
+
+    let config = create_config(root.to_path_buf());
+    let results = crate::run(&config).expect("analysis should succeed");
+
+    let unused_deps = unused_dev_dependencies(&results);
+    for credited in [
+        "@rolldown/plugin-babel",
+        "@vitejs/plugin-react",
+        "babel-plugin-custom",
+        "babel-plugin-react-compiler",
+        "tsx",
+        "vite-plus",
+    ] {
+        assert!(
+            !unused_deps.iter().any(|dep| dep == credited),
+            "{credited} must be credited, got {unused_deps:?}"
+        );
+    }
+    assert!(
+        unused_deps.iter().any(|dep| dep == "unused-control"),
+        "control dependency must stay unused, got {unused_deps:?}"
+    );
+    let files = unused_files(&results, root);
+    assert!(
+        !files.iter().any(|file| file == "scripts/gen.ts"),
+        "scripts/gen.ts must be reached through `vp run --remote-cache`, got {files:?}"
     );
 }

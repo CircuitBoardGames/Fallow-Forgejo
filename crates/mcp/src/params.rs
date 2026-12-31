@@ -7,23 +7,47 @@ use std::borrow::Cow;
 use schemars::{JsonSchema, Schema, SchemaGenerator};
 use serde::{Deserialize, Serialize};
 
+#[derive(Default, Deserialize, Serialize)]
+pub struct FindingsParams {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub findings_gate: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fail_on_findings: Option<bool>,
+}
+
+impl FindingsParams {
+    pub fn apply(&self, gates: &mut fallow_engine::programmatic::GateOptions) {
+        gates.findings_gate = self.findings_gate.unwrap_or(true);
+        gates.fail_on_findings = self.fail_on_findings.unwrap_or(false);
+    }
+}
+
 /// Privacy mode for author emails emitted by `--ownership`.
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Serialize, JsonSchema, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum EmailModeParam {
     Raw,
     Handle,
     Anonymized,
-    Hash,
 }
 
-impl EmailModeParam {
-    pub const fn as_cli(self) -> &'static str {
-        match self {
-            Self::Raw => "raw",
-            Self::Handle => "handle",
-            Self::Anonymized => "anonymized",
-            Self::Hash => "hash",
+impl<'de> Deserialize<'de> for EmailModeParam {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let value = String::deserialize(deserializer)?;
+        match value.as_str() {
+            "raw" => Ok(Self::Raw),
+            "handle" => Ok(Self::Handle),
+            "anonymized" => Ok(Self::Anonymized),
+            "hash" => Err(serde::de::Error::custom(
+                "ownership_email_mode \"hash\" was removed in v4. Use \"anonymized\".",
+            )),
+            other => Err(serde::de::Error::unknown_variant(
+                other,
+                &["raw", "handle", "anonymized"],
+            )),
         }
     }
 }
@@ -33,17 +57,7 @@ impl EmailModeParam {
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum BaselineModeParam {
-    Count,
     Identity,
-}
-
-impl BaselineModeParam {
-    pub const fn as_cli(self) -> &'static str {
-        match self {
-            Self::Count => "count",
-            Self::Identity => "identity",
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
@@ -53,17 +67,17 @@ pub enum TypeAwareRequireParam {
     Complete,
 }
 
-impl TypeAwareRequireParam {
-    pub const fn as_cli(self) -> &'static str {
-        match self {
-            Self::BestEffort => "best-effort",
-            Self::Complete => "complete",
-        }
-    }
-}
-
 #[derive(Default, Deserialize, Serialize, JsonSchema)]
 pub struct AnalyzeParams {
+    #[serde(flatten)]
+    #[schemars(skip)]
+    pub findings: FindingsParams,
+    /// Scope findings to files changed since this git ref.
+    pub changed_since: Option<String>,
+    /// Report only these rule codes or groups.
+    pub only_rules: Option<Vec<String>>,
+    /// Exclude these rule codes or groups.
+    pub skip_rules: Option<Vec<String>>,
     /// Project root; defaults to the working directory.
     pub root: Option<String>,
 
@@ -86,55 +100,36 @@ pub struct AnalyzeParams {
     /// Workspace packages to analyze: name or repo-relative path, comma-separated list, globs, `!` negation.
     pub workspace: Option<String>,
 
-    /// Issue types to include, for example `["unused-exports", "unused-files"]`;
-    /// empty or omitted means all registered issue types.
-    pub issue_types: Option<Vec<String>>,
-
-    /// Analyze only architecture boundary violations.
-    pub boundary_violations: Option<bool>,
-
-    /// Compare results against a saved baseline file. Only new issues (not in
+    /// Compare results against a saved baseline file. Only new findings (not in
     /// the baseline) are reported. The response carries `baseline_staleness`:
     /// read `gate_trips` to see whether the baseline has entries that match
-    /// nothing any more (re-save it with `save_baseline`), and read
+    /// nothing any more, and read
     /// `change_scoped` first, because a run narrowed to part of the project can
     /// report `matched_entries: 0` on a perfectly healthy baseline.
     /// `scope_reasons` names the channels that narrowed it.
-    /// `unrecognised_format: true` means the file is not this command's baseline.
-    /// It suppressed nothing, so use another path and do not re-save.
-    /// `saved_by` then names the command that wrote it, when fallow knows it.
+    /// An incompatible file or a missing analysis section fails the comparison.
     pub baseline: Option<String>,
 
-    /// Save current results as a baseline file for future comparisons. The path
-    /// must resolve inside the project root, its Git work tree, the CI workspace or a temp directory.
-    /// A relative path resolves against the working directory of the MCP
-    /// server, not against `root`, so pass an absolute path.
-    pub save_baseline: Option<String>,
+    /// Ignore the `baselines` config section, which hides findings by
+    /// default, and report every finding. Not with `baseline`.
+    pub no_baseline: Option<bool>,
 
-    /// Fail if the issue count increased beyond `tolerance` compared to a
+    /// Fail if the finding count increased beyond `tolerance` compared to a
     /// regression baseline.
     pub fail_on_regression: Option<bool>,
 
-    /// Allowed issue count increase before a regression is flagged. Defaults to "0".
+    /// Allowed finding count increase before a regression is flagged. Defaults to "0".
     pub tolerance: Option<String>,
 
     /// Path to the regression baseline file.
     pub regression_baseline: Option<String>,
-
-    /// Save the current issue counts as a regression baseline file at this
-    /// path. An empty or absent value writes nothing: this tool cannot write the
-    /// counts into the fallow config. The path must resolve inside the project
-    /// root, its Git work tree, the CI workspace or a temp directory.
-    /// A relative path resolves against the working directory of the MCP
-    /// server, not against `root`, so pass an absolute path.
-    pub save_regression_baseline: Option<String>,
 
     /// Group findings by CODEOWNERS ownership, directory, workspace package, or
     /// GitLab CODEOWNERS section. Values: "owner", "directory", "package", "section".
     pub group_by: Option<String>,
 
     /// Scope analysis to these project-relative files instead of the whole project.
-    pub file: Option<Vec<String>>,
+    pub files: Option<Vec<String>>,
 
     /// Report only these `finding_id` values. The response adds
     /// `finding_id_query`; a missing id is resolved only when `conclusive` is true.
@@ -143,19 +138,19 @@ pub struct AnalyzeParams {
     /// Report unused exports in entry files instead of auto-marking them as used.
     pub include_entry_exports: Option<bool>,
 
-    /// Keep the unused exports, types, class members and enum members of
-    /// unused files. By default the report hides them and counts them in
-    /// `cascade_hidden`. Passed through to the CLI's `--show-cascade` flag.
+    /// Keep unused exports, types, members, and namespace escapes of unused
+    /// files (hidden by default in `cascade_hidden`; CLI `--show-cascade`).
     pub show_cascade: Option<bool>,
 
     /// Disable the incremental parse cache.
     pub no_cache: Option<bool>,
 
-    /// Parser thread count; defaults to CPU cores.
+    /// Parser thread count (1 to 256); defaults to CPU cores.
+    #[schemars(range(min = 1, max = 256))]
     pub threads: Option<usize>,
 
     /// Refine project-wide public API findings with TypeScript symbol identity.
-    /// `false` keeps the run syntactic, also when the config turns type-aware analysis on. `type_aware_projects` or `type_aware_require` turns it on and wins over `false`.
+    /// `false` keeps the run syntactic, also when the config turns type-aware analysis on. Set `type_aware` to true or enable analysis in the environment or config before supplying `type_aware_projects` or `type_aware_require`.
     pub type_aware: Option<bool>,
 
     /// Explicit tsconfig paths for type-aware analysis.
@@ -167,6 +162,23 @@ pub struct AnalyzeParams {
 
 #[derive(Default, Deserialize, JsonSchema)]
 pub struct CombinedParams {
+    /// Enable TypeScript semantic analysis.
+    /// `false` keeps the run syntactic, also when the config turns type-aware analysis on. Set `type_aware` to true or enable analysis in the environment or config before supplying `type_aware_projects` or `type_aware_require`.
+    pub type_aware: Option<bool>,
+
+    /// Explicit tsconfig paths for type-aware analysis.
+    pub type_aware_projects: Option<Vec<String>>,
+
+    /// Whether incomplete semantic evidence is advisory or gating.
+    pub type_aware_require: Option<TypeAwareRequireParam>,
+
+    #[serde(flatten)]
+    #[schemars(skip)]
+    pub findings: FindingsParams,
+    /// Run only the listed analyses in combined mode.
+    pub only_analyses: Option<Vec<String>>,
+    /// Omit the listed analyses in combined mode.
+    pub skip_analyses: Option<Vec<String>>,
     /// Project root; defaults to the working directory.
     pub root: Option<String>,
 
@@ -191,51 +203,53 @@ pub struct CombinedParams {
     /// Report unused exports in entry files instead of auto-marking them as used.
     pub include_entry_exports: Option<bool>,
 
-    /// Keep the unused exports, types, class members and enum members of
-    /// unused files. By default the report hides them and counts them in
-    /// `cascade_hidden`. Passed through to the CLI's `--show-cascade` flag.
+    /// Keep unused exports, types, members, and namespace escapes of unused
+    /// files (hidden by default in `cascade_hidden`; CLI `--show-cascade`).
     pub show_cascade: Option<bool>,
+
+    /// Ignore the `baselines` config section, which hides findings by
+    /// default, and report every finding.
+    pub no_baseline: Option<bool>,
 
     /// Disable the incremental parse cache.
     pub no_cache: Option<bool>,
 
-    /// Parser thread count; defaults to CPU cores.
+    /// Parser thread count (1 to 256); defaults to CPU cores.
+    #[schemars(range(min = 1, max = 256))]
     pub threads: Option<usize>,
 
-    /// Duplicate-detection mode for the dupes section: "strict", "mild",
-    /// "weak", or "semantic". Defaults to the project config, or "mild" if unset.
-    pub dupes_mode: Option<String>,
+    /// Duplication mode. Use "exact" (default), "structural" or "loose".
+    pub duplication_mode: Option<String>,
 
-    /// Enable function-scoped near-miss clone detection in the dupes section.
-    pub dupes_near: Option<bool>,
+    /// Report near matches separately. They do not affect duplication statistics.
+    pub duplication_near: Option<bool>,
 
-    /// Override the minimum token count for clones in the dupes section.
-    pub dupes_min_tokens: Option<u32>,
+    /// Override the minimum token count for clones in the duplication section.
+    pub duplication_min_tokens: Option<u32>,
 
-    /// Override the minimum line count for clones in the dupes section.
-    pub dupes_min_lines: Option<u32>,
+    /// Override the minimum line count for clones in the duplication section.
+    pub duplication_min_lines: Option<u32>,
 
-    /// Override the minimum clone occurrences in the dupes section (must be >= 2).
+    /// Override the minimum clone occurrences in the duplication section (must be >= 2).
     #[schemars(range(min = 2))]
-    pub dupes_min_occurrences: Option<u32>,
+    pub duplication_min_occurrences: Option<u32>,
 
-    /// Fail if duplication exceeds this percentage in the dupes section (0 = no limit).
-    pub dupes_threshold: Option<f64>,
+    /// Fail if duplication exceeds this percentage in the duplication section. Zero permits no duplication.
+    #[schemars(range(min = 0.0, max = 100.0))]
+    pub duplication_threshold: Option<f64>,
 
-    /// Only report cross-directory duplicates in the dupes section.
-    pub dupes_skip_local: Option<bool>,
+    /// Report only the clone groups with instances in two or more directories in the duplication section.
+    pub duplication_skip_local: Option<bool>,
 
-    /// Omit clone instances whose path is a symlink or lies under a symlinked
-    /// directory in the dupes section. Defaults to the project config; set
-    /// `false` to report them even when the config sets `ignoreSymlinks`.
-    pub dupes_ignore_symlinks: Option<bool>,
+    /// Skip symlinked files and directories by default. Set false to include them.
+    pub duplication_ignore_symlinks: Option<bool>,
 
-    /// Enable cross-language duplicate detection in the dupes section.
-    pub dupes_cross_language: Option<bool>,
+    /// Enable cross-language duplicate detection in the duplication section.
+    pub duplication_cross_language: Option<bool>,
 
-    /// Exclude import declarations from clone detection. Defaults to the
+    /// Exclude imports, re-exports and top-level static `require` bindings from clone detection. Defaults to the
     /// project config.
-    pub dupes_ignore_imports: Option<bool>,
+    pub duplication_ignore_imports: Option<bool>,
 
     /// Include only complexity findings in the health section.
     pub complexity: Option<bool>,
@@ -277,6 +291,9 @@ pub struct CombinedParams {
 
 #[derive(Default, Deserialize, Serialize, JsonSchema)]
 pub struct ArchitectureParams {
+    #[serde(flatten)]
+    #[schemars(skip)]
+    pub findings: FindingsParams,
     /// Project root; defaults to the working directory.
     pub root: Option<String>,
 
@@ -294,114 +311,53 @@ pub struct ArchitectureParams {
     /// Workspace packages to analyze: name or repo-relative path, comma-separated list, globs, `!` negation.
     pub workspace: Option<String>,
 
-    /// Report only findings in files changed since this git ref.
+    /// Scope the findings to the files changed since this git ref.
     pub changed_since: Option<String>,
 
-    /// Only import cycles.
-    pub cycles: Option<bool>,
+    /// Include these architecture rule codes or groups.
+    pub only_rules: Option<Vec<String>>,
 
-    /// Only boundary violations, coverage and forbidden calls.
-    pub boundaries: Option<bool>,
-
-    /// Only rule-pack policy violations.
-    pub policy: Option<bool>,
+    /// Exclude these architecture rule codes or groups.
+    pub skip_rules: Option<Vec<String>>,
 
     /// Saved dead-code baseline file; only new findings are reported.
     pub baseline: Option<String>,
+
+    /// Ignore the `baselines` config section, which hides findings by
+    /// default, and report every finding. Not with `baseline`.
+    pub no_baseline: Option<bool>,
 
     /// "owner", "directory", "package", or "section".
     pub group_by: Option<String>,
 
     /// Project-relative files to scope the report to.
-    pub file: Option<Vec<String>>,
+    pub files: Option<Vec<String>>,
 
     /// Disable the incremental parse cache.
     pub no_cache: Option<bool>,
 
-    /// Parser thread count; defaults to CPU cores.
+    /// Parser thread count (1 to 256); defaults to CPU cores.
+    #[schemars(range(min = 1, max = 256))]
     pub threads: Option<usize>,
 }
 
-#[derive(Deserialize, JsonSchema)]
-pub struct CheckChangedParams {
-    /// Project root; defaults to the working directory.
-    pub root: Option<String>,
-
-    /// Git ref to compare against (e.g. "main", "HEAD~5"). Only files changed
-    /// since this ref are analyzed. Required.
-    pub since: String,
-
-    /// Path to a fallow config file.
-    pub config: Option<String>,
-
-    /// Allow trusted HTTPS config `extends` for this request. Defaults to false
-    /// and never grants process-global trust.
-    pub allow_remote_extends: Option<bool>,
-
-    /// Production mode: exclude test, story, and dev files, only start/build
-    /// scripts, and report type-only dependencies.
-    pub production: Option<bool>,
-
-    /// Workspace packages to analyze: name or repo-relative path, comma-separated list, globs, `!` negation.
-    pub workspace: Option<String>,
-
-    /// Compare results against a saved baseline file. Only new issues (not in
-    /// the baseline) are reported. The response carries `baseline_staleness`:
-    /// read `gate_trips` to see whether the baseline has entries that match
-    /// nothing any more (re-save it with `save_baseline`), and read
-    /// `change_scoped` first, because a run narrowed to part of the project can
-    /// report `matched_entries: 0` on a perfectly healthy baseline.
-    /// `scope_reasons` names the channels that narrowed it.
-    /// `unrecognised_format: true` means the file is not this command's baseline.
-    /// It suppressed nothing, so use another path and do not re-save.
-    /// `saved_by` then names the command that wrote it, when fallow knows it.
-    pub baseline: Option<String>,
-
-    /// Save current results as a baseline file for future comparisons. The path
-    /// must resolve inside the project root, its Git work tree, the CI workspace or a temp directory.
-    /// A relative path resolves against the working directory of the MCP
-    /// server, not against `root`, so pass an absolute path.
-    pub save_baseline: Option<String>,
-
-    /// Fail if the issue count increased beyond `tolerance` compared to a
-    /// regression baseline.
-    pub fail_on_regression: Option<bool>,
-
-    /// Allowed issue count increase before a regression is flagged. Defaults to "0".
-    pub tolerance: Option<String>,
-
-    /// Path to the regression baseline file.
-    pub regression_baseline: Option<String>,
-
-    /// Save the current issue counts as a regression baseline file at this
-    /// path. An empty or absent value writes nothing: this tool cannot write the
-    /// counts into the fallow config. The path must resolve inside the project
-    /// root, its Git work tree, the CI workspace or a temp directory.
-    /// A relative path resolves against the working directory of the MCP
-    /// server, not against `root`, so pass an absolute path.
-    pub save_regression_baseline: Option<String>,
-
-    /// Report unused exports in entry files instead of auto-marking them as used.
-    pub include_entry_exports: Option<bool>,
-
-    /// Keep the unused exports, types, class members and enum members of
-    /// unused files. By default the report hides them and counts them in
-    /// `cascade_hidden`. Passed through to the CLI's `--show-cascade` flag.
-    pub show_cascade: Option<bool>,
-
-    /// Disable the incremental parse cache.
-    pub no_cache: Option<bool>,
-
-    /// Parser thread count; defaults to CPU cores.
-    pub threads: Option<usize>,
-}
-
-/// Parameters for the `security_candidates` tool.
+/// Parameters for the `security` tool.
 ///
 /// Security analysis can exceed the default MCP subprocess timeout on large
 /// repos. Raise `FALLOW_TIMEOUT_SECS` in the server environment when needed.
 #[derive(Default, Deserialize, JsonSchema)]
 pub struct SecurityCandidatesParams {
+    #[serde(flatten)]
+    #[schemars(skip)]
+    pub findings: FindingsParams,
+    /// Report only these rule codes or groups.
+    pub only_rules: Option<Vec<String>>,
+    /// Exclude these rule codes or groups.
+    pub skip_rules: Option<Vec<String>>,
+    /// Include unverified matches from all enabled security categories for review.
+    pub candidates: Option<bool>,
+    /// Return counts without individual findings, as with CLI `--summary`.
+    pub summary: Option<bool>,
     /// Project root; defaults to the working directory.
     pub root: Option<String>,
 
@@ -421,7 +377,7 @@ pub struct SecurityCandidatesParams {
     /// Scope candidates to just-edited files for the agent edit loop. Each path
     /// is passed to `fallow security --file` and matches finding anchors or
     /// trace hops.
-    pub paths: Option<Vec<String>>,
+    pub files: Option<Vec<String>>,
 
     /// Scope candidates to workspaces touched since this git ref. Mutually
     /// exclusive with `workspace`.
@@ -438,11 +394,12 @@ pub struct SecurityCandidatesParams {
     /// Disable the incremental parse cache.
     pub no_cache: Option<bool>,
 
-    /// Parser thread count; defaults to CPU cores.
+    /// Parser thread count (1 to 256); defaults to CPU cores.
+    #[schemars(range(min = 1, max = 256))]
     pub threads: Option<usize>,
 
-    /// Byte cap for this call's response. Lowers the 16 MiB default; over it
-    /// the call is REFUSED (`isError`, `exit_code: 2`) with only a preview.
+    /// Byte cap for this call's response. Lowers the server cap (default
+    /// 1000000); over it the call is REFUSED (`isError`, `exit_code: 2`).
     pub max_output_bytes: Option<usize>,
 }
 
@@ -473,26 +430,30 @@ pub struct FindSimilarCodeParams {
     pub changed_workspaces: Option<String>,
 
     /// Report candidate pairs touching one of these project-relative files.
-    pub paths: Option<Vec<String>>,
+    pub files: Option<Vec<String>>,
 
     /// Minimum cosine similarity from zero through one. This is not a
     /// probability or verification verdict.
+    #[schemars(range(min = 0.0, max = 1.0))]
     pub threshold: Option<f64>,
 
     /// Minimum extracted source lines per function.
+    #[schemars(range(min = 1))]
     pub min_lines: Option<usize>,
 
     /// Cap returned candidates after bounded full-corpus comparison.
+    #[schemars(range(min = 1))]
     pub top: Option<usize>,
 
     /// Disable the incremental parse cache.
     pub no_cache: Option<bool>,
 
-    /// Parser thread count; defaults to CPU cores.
+    /// Parser thread count (1 to 256); defaults to CPU cores.
+    #[schemars(range(min = 1, max = 256))]
     pub threads: Option<usize>,
 
-    /// Byte cap for this call's response. Lowers the 16 MiB default; over it
-    /// the call is REFUSED (`isError`, `exit_code: 2`) with only a preview.
+    /// Byte cap for this call's response. Lowers the server cap (default
+    /// 1000000); over it the call is REFUSED (`isError`, `exit_code: 2`).
     pub max_output_bytes: Option<usize>,
 }
 
@@ -500,7 +461,7 @@ pub struct FindSimilarCodeParams {
 /// bounded source-grounded evidence packet.
 #[derive(Deserialize, JsonSchema)]
 pub struct InspectSimilarCodeParams {
-    /// Snapshot-stable candidate identity returned by `find_similar_code`.
+    /// Candidate ID from `similar_code` with `kind = find`.
     pub candidate_id: String,
 
     /// Bounded exact-candidate snapshot object selected from the original
@@ -527,13 +488,21 @@ pub struct InspectSimilarCodeParams {
     /// and never grants process-global trust.
     pub allow_remote_extends: Option<bool>,
 
-    /// Byte cap for this call's response. Lowers the 16 MiB default; over it
-    /// the call is REFUSED (`isError`, `exit_code: 2`) with only a preview.
+    /// Byte cap for this call's response. Lowers the server cap (default
+    /// 1000000); over it the call is REFUSED (`isError`, `exit_code: 2`).
     pub max_output_bytes: Option<usize>,
 }
 
 #[derive(Default, Deserialize, Serialize, JsonSchema)]
-pub struct FindDupesParams {
+pub struct FindDuplicationParams {
+    /// Select duplication rules or groups. An empty list selects no findings.
+    pub only_rules: Option<Vec<String>>,
+    /// Exclude duplication rules or groups. Do not combine with only_rules.
+    pub skip_rules: Option<Vec<String>>,
+
+    #[serde(flatten)]
+    #[schemars(skip)]
+    pub findings: FindingsParams,
     /// Project root; defaults to the working directory.
     pub root: Option<String>,
 
@@ -552,11 +521,11 @@ pub struct FindDupesParams {
     /// or save a whole-project baseline.
     pub no_package_baselines: Option<bool>,
 
-    /// Detection mode: "strict", "mild", "weak", or "semantic". Defaults to
-    /// the project config, or "mild" if unset.
+    /// Detection mode. Use "exact" (default), "structural" or "loose".
+    /// Cargo-only workspaces support "exact" and "loose".
     pub mode: Option<String>,
 
-    /// Detect function-scoped near-miss clones in addition to exact clones.
+    /// Report near matches separately. They do not affect duplication statistics.
     pub near: Option<bool>,
 
     /// Minimum token count for a clone. Defaults to the project config, or 50 if unset.
@@ -571,29 +540,29 @@ pub struct FindDupesParams {
     #[schemars(range(min = 2))]
     pub min_occurrences: Option<u32>,
 
-    /// Fail if duplication exceeds this percentage (0 = no limit). Defaults
-    /// to the project config, or 0 if unset.
+    /// Fail if duplication exceeds this percentage. Defaults to the project
+    /// config. Zero permits no duplication. The gate is off if unset.
+    #[schemars(range(min = 0.0, max = 100.0))]
     pub threshold: Option<f64>,
 
-    /// Only report cross-directory duplicates.
+    /// Report only the clone groups with instances in two or more directories.
     pub skip_local: Option<bool>,
 
-    /// Omit clone instances whose path is a symlink or lies under a symlinked
-    /// directory. Defaults to the project config; set `false` to report them
-    /// even when the config sets `ignoreSymlinks`.
+    /// Skip symlinked files and directories by default. Set false to include them.
     pub ignore_symlinks: Option<bool>,
 
     /// Enable cross-language detection (strips TypeScript type annotations for TS/JS matching).
     pub cross_language: Option<bool>,
 
-    /// Exclude import declarations from clone detection. Defaults to `true`
-    /// (sorted import blocks are a formatting artifact, not copy-paste); set
-    /// `false` to count them again.
+    /// Exclude imports, re-exports, and static `require` bindings (default from config). Set `false` to include them.
     pub ignore_imports: Option<bool>,
 
-    /// Show a per-pattern breakdown for default duplicate ignores. `dupes`
+    /// Test-only clone profile: "standard" or "report-only".
+    pub test_profile: Option<String>,
+
+    /// Show a per-pattern breakdown for default duplicate ignores. `duplication`
     /// prints only that breakdown; the built-in discovery ignores are reported
-    /// by `check`, `dead-code`, `audit` and the default run.
+    /// by `dead-code`, `audit` and the default run.
     /// Human-format only (human/markdown CLI output); MCP JSON responses suppress the note.
     pub explain_skipped: Option<bool>,
 
@@ -613,25 +582,22 @@ pub struct FindDupesParams {
     /// Compare results against a saved baseline file. Only new clone groups
     /// (not in the baseline) are reported. The response carries
     /// `baseline_staleness`: read `gate_trips` to see whether the baseline has
-    /// entries that match nothing any more (re-save it with `save_baseline`),
+    /// entries that match nothing any more,
     /// and read `change_scoped` first, because a run narrowed to part of the
     /// project can report `matched_entries: 0` on a healthy baseline.
     /// `scope_reasons` names the channels that narrowed it.
-    /// `unrecognised_format: true` means the file is not this command's baseline.
-    /// It suppressed nothing, so use another path and do not re-save.
-    /// `saved_by` then names the command that wrote it, when fallow knows it.
+    /// An incompatible file or a missing analysis section fails the comparison.
     pub baseline: Option<String>,
 
-    /// Save current results as a baseline file for future comparisons. The path
-    /// must resolve inside the project root, its Git work tree, the CI workspace or a temp directory.
-    /// A relative path resolves against the working directory of the MCP
-    /// server, not against `root`, so pass an absolute path.
-    pub save_baseline: Option<String>,
+    /// Ignore the `baselines` config section, which hides findings by
+    /// default, and report every finding. Not with `baseline`.
+    pub no_baseline: Option<bool>,
 
     /// Disable the incremental parse cache.
     pub no_cache: Option<bool>,
 
-    /// Parser thread count; defaults to CPU cores.
+    /// Parser thread count (1 to 256); defaults to CPU cores.
+    #[schemars(range(min = 1, max = 256))]
     pub threads: Option<usize>,
 
     /// Git ref to compare against when limiting duplication to changed files.
@@ -642,7 +608,34 @@ pub struct FindDupesParams {
     pub group_by: Option<String>,
 }
 
-#[derive(Default, Deserialize, JsonSchema)]
+/// Parameters for `feedback`.
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+pub struct SubmitFeedbackParams {
+    /// Short note; the first line is the issue title.
+    pub message: String,
+    /// bug, false-positive, false-negative, friction (default), feature or docs.
+    pub r#type: Option<String>,
+    /// blocked, worked-around or minor.
+    pub impact: Option<String>,
+    /// The task you tried to do.
+    pub task: Option<String>,
+    /// The fallow command you ran.
+    pub command: Option<String>,
+    /// Expected result.
+    pub expected: Option<String>,
+    /// Actual result.
+    pub actual: Option<String>,
+    /// Agent name, such as claude-code.
+    pub agent: Option<String>,
+    /// Create the issue. Only after the user approves the preview.
+    pub submit: Option<bool>,
+    /// The preview's feedback.digest; required with submit.
+    pub confirm: Option<String>,
+    /// Leave out the fallow version and the OS.
+    pub no_diagnostics: Option<bool>,
+}
+
+#[derive(Clone, Default, Deserialize, JsonSchema)]
 pub struct FixParams {
     /// Project root; defaults to the working directory.
     pub root: Option<String>,
@@ -674,12 +667,22 @@ pub struct FixParams {
     /// Disable the incremental parse cache.
     pub no_cache: Option<bool>,
 
-    /// Parser thread count; defaults to CPU cores.
+    /// Parser thread count (1 to 256); defaults to CPU cores.
+    #[schemars(range(min = 1, max = 256))]
     pub threads: Option<usize>,
 
-    /// Byte cap for this call's response. Lowers the 16 MiB default; over it
-    /// the call is REFUSED (`isError`, `exit_code: 2`) with only a preview.
+    /// Byte cap for this call's response. Lowers the server cap (default
+    /// 1000000); over it the call is REFUSED (`isError`, `exit_code: 2`).
     pub max_output_bytes: Option<usize>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ProjectSection {
+    EntryPoints,
+    Files,
+    Plugins,
+    Boundaries,
 }
 
 #[derive(Default, Deserialize, JsonSchema)]
@@ -694,31 +697,27 @@ pub struct ProjectInfoParams {
     /// and never grants process-global trust.
     pub allow_remote_extends: Option<bool>,
 
-    /// Include entry-point patterns in the response.
-    pub entry_points: Option<bool>,
+    /// Override production mode for this listing. Omit to use the server environment and config.
+    pub production: Option<bool>,
 
-    /// Include discovered source files in the response.
-    pub files: Option<bool>,
-
-    /// Include active framework plugins in the response.
-    pub plugins: Option<bool>,
-
-    /// Include discovered architecture boundary zones in the response.
-    pub boundaries: Option<bool>,
+    /// Select entry_points, files, plugins or boundaries. Omit for the default report.
+    #[serde(default)]
+    pub sections: Vec<ProjectSection>,
 
     /// Disable the incremental parse cache.
     pub no_cache: Option<bool>,
 
-    /// Parser thread count; defaults to CPU cores.
+    /// Parser thread count (1 to 256); defaults to CPU cores.
+    #[schemars(range(min = 1, max = 256))]
     pub threads: Option<usize>,
 }
 
-/// Parameters for the `inspect_target` tool.
+/// Parameters for `inspect` with kind `target`.
 ///
 /// The tool composes several existing read-only analyses into one evidence
 /// bundle. Large repositories can exceed the default MCP subprocess timeout;
 /// raise `FALLOW_TIMEOUT_SECS` in the server environment when needed.
-#[derive(Deserialize, JsonSchema)]
+#[derive(Clone, Deserialize, JsonSchema)]
 pub struct InspectTargetParams {
     /// The file or exported symbol to inspect. See the tool description for
     /// the two addressing shapes.
@@ -745,11 +744,12 @@ pub struct InspectTargetParams {
     /// Disable the incremental parse cache.
     pub no_cache: Option<bool>,
 
-    /// Parser thread count; defaults to CPU cores.
+    /// Parser thread count (1 to 256); defaults to CPU cores.
+    #[schemars(range(min = 1, max = 256))]
     pub threads: Option<usize>,
 
-    /// Include project-wide TypeScript semantic evidence for symbol targets.
-    /// `false` keeps the run syntactic, also when the config turns type-aware analysis on. `type_aware_projects` or `type_aware_require` turns it on and wins over `false`.
+    /// Include TypeScript semantic evidence for file and symbol targets.
+    /// `false` keeps the run syntactic, also when the config turns type-aware analysis on. Set `type_aware` to true or enable analysis in the environment or config before supplying `type_aware_projects` or `type_aware_require`.
     pub type_aware: Option<bool>,
 
     /// Explicit tsconfig paths for type-aware analysis.
@@ -758,20 +758,20 @@ pub struct InspectTargetParams {
     /// Whether incomplete semantic evidence is advisory or gating.
     pub type_aware_require: Option<TypeAwareRequireParam>,
 
-    /// OPT-IN (default off): attach target-level git churn evidence. Missing
+    /// Opt-in (default off): attach target-level git churn evidence. Missing
     /// git history is returned as an explicit unavailable evidence section.
     pub include_churn: Option<bool>,
 
-    /// OPT-IN (default off): also attach the best-effort symbol-level call chain
+    /// Opt-in (default off): also attach the best-effort symbol-level call chain
     /// (`fallow trace`) as the `symbol_chain` evidence section. Only
-    /// meaningful for a SYMBOL target. Best-effort, syntactic (ADR-001), and
-    /// EXPLICITLY OFF the ranked path: resolved-vs-unresolved callees are
+    /// meaningful for a symbol target. Best-effort and syntactic, and kept
+    /// off the ranked path: resolved-vs-unresolved callees are
     /// reported honestly, the chain is never folded into the ranked brief and is
     /// never a focus-map / ranking input.
     pub symbol_chain: Option<bool>,
 
-    /// OPT-IN (default off): attach the Fallow Cloud `cloud` evidence section
-    /// for a FILE target: production data per local function. The CLI reads
+    /// Opt-in (default off): attach the Fallow Cloud `cloud` evidence section
+    /// for a file target: production data per local function. The CLI reads
     /// the key: `FALLOW_API_KEY` in the server environment, else the key that
     /// `fallow cloud login` stored. The section `status` is `ok`, `no_key`,
     /// `plan_required`, `unavailable` or `untracked`. A status other than `ok`
@@ -788,12 +788,12 @@ pub struct InspectTargetParams {
     /// about 1 KB, one line per item, and no JSON.
     pub format: Option<InspectFormatParam>,
 
-    /// Byte cap for this call's response. Lowers the 16 MiB default; over it
-    /// the call is REFUSED (`isError`, `exit_code: 2`) with only a preview.
+    /// Byte cap for this call's response. Lowers the server cap (default
+    /// 1000000); over it the call is REFUSED (`isError`, `exit_code: 2`).
     pub max_output_bytes: Option<usize>,
 }
 
-/// Response format of the `inspect_target` tool.
+/// Response format of `inspect` with kind `target`.
 #[derive(Clone, Copy, Debug, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum InspectFormatParam {
@@ -801,16 +801,6 @@ pub enum InspectFormatParam {
     Json,
     /// The plain text of `fallow inspect --format compact`.
     Compact,
-}
-
-impl InspectFormatParam {
-    /// The value of the CLI `--format` flag.
-    pub const fn as_cli(self) -> &'static str {
-        match self {
-            Self::Json => "json",
-            Self::Compact => "compact",
-        }
-    }
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -826,12 +816,12 @@ pub struct GuardParams {
     /// and never grants process-global trust.
     pub allow_remote_extends: Option<bool>,
 
-    /// Byte cap for this call's response. Lowers the 16 MiB default; over it
-    /// the call is REFUSED (`isError`, `exit_code: 2`) with only a preview.
+    /// Byte cap for this call's response. Lowers the server cap (default
+    /// 1000000); over it the call is REFUSED (`isError`, `exit_code: 2`).
     pub max_output_bytes: Option<usize>,
 }
 
-#[derive(Deserialize, JsonSchema)]
+#[derive(Clone, Deserialize, JsonSchema)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum InspectTarget {
     File {
@@ -870,14 +860,28 @@ pub struct TraceExportParams {
     /// scripts, and report type-only dependencies.
     pub production: Option<bool>,
 
-    /// Workspace packages to analyze: name or repo-relative path, comma-separated list, globs, `!` negation.
-    pub workspace: Option<String>,
-
     /// Disable the incremental parse cache.
     pub no_cache: Option<bool>,
 
-    /// Parser thread count; defaults to CPU cores.
+    /// Parser thread count (1 to 256); defaults to CPU cores.
+    #[schemars(range(min = 1, max = 256))]
     pub threads: Option<usize>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct TraceChainParams {
+    #[serde(flatten)]
+    pub target: TraceExportParams,
+    /// Include importers of the symbol. By default, trace both directions.
+    pub callers: Option<bool>,
+    /// Include module imports and unresolved calls.
+    pub callees: Option<bool>,
+    /// Maximum depth in each direction. The default is two.
+    pub depth: Option<u32>,
+    /// Maximum resolved callee hops. The default is 50. Zero returns all hops.
+    pub limit: Option<u16>,
+    /// Lower the response byte limit for this call.
+    pub max_output_bytes: Option<usize>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -909,11 +913,12 @@ pub struct SemanticSymbolParams {
     /// Disable the incremental parse cache.
     pub no_cache: Option<bool>,
 
-    /// Parser thread count; defaults to CPU cores.
+    /// Parser thread count (1 to 256); defaults to CPU cores.
+    #[schemars(range(min = 1, max = 256))]
     pub threads: Option<usize>,
 
-    /// Byte cap for this call's response. Lowers the 16 MiB default; over it
-    /// the call is REFUSED (`isError`, `exit_code: 2`) with only a preview.
+    /// Byte cap for this call's response. Lowers the server cap (default
+    /// 1000000); over it the call is REFUSED (`isError`, `exit_code: 2`).
     pub max_output_bytes: Option<usize>,
 }
 
@@ -973,11 +978,11 @@ pub struct SemanticImpactParams {
     /// Disable the incremental parse cache.
     pub no_cache: Option<bool>,
 
-    /// Parser thread count; defaults to CPU cores.
+    /// Parser thread count (1 to 256); defaults to CPU cores.
     pub threads: Option<usize>,
 
-    /// Byte cap for this call's response. Lowers the 16 MiB default; over it
-    /// the call is REFUSED (`isError`, `exit_code: 2`) with only a preview.
+    /// Byte cap for this call's response. Lowers the server cap (default
+    /// 1000000); over it the call is REFUSED (`isError`, `exit_code: 2`).
     pub max_output_bytes: Option<usize>,
 }
 
@@ -1014,8 +1019,11 @@ struct SemanticImpactParamsSchema {
     type_aware_require: Option<TypeAwareRequireParam>,
     /// Disable the incremental parse cache.
     no_cache: Option<bool>,
-    /// Parser thread count; defaults to CPU cores.
+    /// Parser thread count (1 to 256); defaults to CPU cores.
+    #[schemars(range(min = 1, max = 256))]
     threads: Option<usize>,
+    /// Lower the response size limit for this call.
+    max_output_bytes: Option<usize>,
 }
 
 impl JsonSchema for SemanticImpactParams {
@@ -1067,13 +1075,11 @@ pub struct TraceFileParams {
     /// scripts, and report type-only dependencies.
     pub production: Option<bool>,
 
-    /// Workspace packages to analyze: name or repo-relative path, comma-separated list, globs, `!` negation.
-    pub workspace: Option<String>,
-
     /// Disable the incremental parse cache.
     pub no_cache: Option<bool>,
 
-    /// Parser thread count; defaults to CPU cores.
+    /// Parser thread count (1 to 256); defaults to CPU cores.
+    #[schemars(range(min = 1, max = 256))]
     pub threads: Option<usize>,
 }
 
@@ -1101,13 +1107,11 @@ pub struct TraceImportPathParams {
     /// scripts, and report type-only dependencies.
     pub production: Option<bool>,
 
-    /// Workspace packages to analyze: name or repo-relative path, comma-separated list, globs, `!` negation.
-    pub workspace: Option<String>,
-
     /// Disable the incremental parse cache.
     pub no_cache: Option<bool>,
 
-    /// Parser thread count; defaults to CPU cores.
+    /// Parser thread count (1 to 256); defaults to CPU cores.
+    #[schemars(range(min = 1, max = 256))]
     pub threads: Option<usize>,
 }
 
@@ -1134,13 +1138,11 @@ pub struct TraceErrorParams {
     /// scripts, and report type-only dependencies.
     pub production: Option<bool>,
 
-    /// Workspace packages to analyze: name or repo-relative path, comma-separated list, globs, `!` negation.
-    pub workspace: Option<String>,
-
     /// Disable the incremental parse cache.
     pub no_cache: Option<bool>,
 
-    /// Parser thread count; defaults to CPU cores.
+    /// Parser thread count (1 to 256); defaults to CPU cores.
+    #[schemars(range(min = 1, max = 256))]
     pub threads: Option<usize>,
 }
 
@@ -1148,7 +1150,7 @@ pub struct TraceErrorParams {
 pub struct ImpactClosureParams {
     /// Project-relative path to the file whose impact closure to trace.
     #[schemars(length(min = 1))]
-    pub path: String,
+    pub file: String,
 
     /// Project root; defaults to the working directory.
     pub root: Option<String>,
@@ -1164,17 +1166,54 @@ pub struct ImpactClosureParams {
     /// scripts, and report type-only dependencies.
     pub production: Option<bool>,
 
-    /// Workspace packages to analyze: name or repo-relative path, comma-separated list, globs, `!` negation.
-    pub workspace: Option<String>,
-
     /// Disable the incremental parse cache.
     pub no_cache: Option<bool>,
 
-    /// Parser thread count; defaults to CPU cores.
+    /// Parser thread count (1 to 256); defaults to CPU cores.
+    #[schemars(range(min = 1, max = 256))]
     pub threads: Option<usize>,
 
-    /// Byte cap for this call's response. Lowers the 16 MiB default; over it
-    /// the call is REFUSED (`isError`, `exit_code: 2`) with only a preview.
+    /// Byte cap for this call's response. Lowers the server cap (default
+    /// 1000000); over it the call is REFUSED (`isError`, `exit_code: 2`).
+    pub max_output_bytes: Option<usize>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GraphQueryParamItem {
+    /// Query op.
+    pub op: String,
+
+    /// Filter object.
+    #[serde(default)]
+    pub params: serde_json::Value,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct GraphQueryParams {
+    /// 1 to 32 graph or fact queries.
+    pub queries: Vec<GraphQueryParamItem>,
+
+    /// Project root; defaults to cwd.
+    pub root: Option<String>,
+
+    /// Path to a fallow config file.
+    pub config: Option<String>,
+
+    /// Allow HTTPS config `extends` for this request.
+    pub allow_remote_extends: Option<bool>,
+
+    /// Production mode: exclude tests, dev files, and dev scripts.
+    pub production: Option<bool>,
+
+    /// Disable incremental parse cache.
+    pub no_cache: Option<bool>,
+
+    /// Parser threads (1 to 256).
+    #[schemars(range(min = 1, max = 256))]
+    pub threads: Option<usize>,
+
+    /// Response byte cap (lowers the server cap).
     pub max_output_bytes: Option<usize>,
 }
 
@@ -1198,13 +1237,11 @@ pub struct TraceDependencyParams {
     /// scripts, and report type-only dependencies.
     pub production: Option<bool>,
 
-    /// Workspace packages to analyze: name or repo-relative path, comma-separated list, globs, `!` negation.
-    pub workspace: Option<String>,
-
     /// Disable the incremental parse cache.
     pub no_cache: Option<bool>,
 
-    /// Parser thread count; defaults to CPU cores.
+    /// Parser thread count (1 to 256); defaults to CPU cores.
+    #[schemars(range(min = 1, max = 256))]
     pub threads: Option<usize>,
 
     /// Add the per-name `usage` counts.
@@ -1238,10 +1275,11 @@ pub struct TraceCloneParams {
     /// Line number of the clone instance within `file`. Used with `file` to
     /// address by source location; omit when using `fingerprint`.
     #[serde(default)]
+    #[schemars(range(min = 1))]
     pub line: Option<usize>,
 
-    /// Stable clone-group identity (`dup:<id>`) from a `find_dupes`
-    /// `clone_groups[].fingerprint`. Alternative to addressing by `file` plus `line`.
+    /// Use `clone_groups[].fingerprint` from `analyze` with `kind = duplication`
+    /// to identify a clone group without a file and line.
     #[serde(default)]
     pub fingerprint: Option<String>,
 
@@ -1255,11 +1293,7 @@ pub struct TraceCloneParams {
     /// and never grants process-global trust.
     pub allow_remote_extends: Option<bool>,
 
-    /// Workspace packages to analyze: name or repo-relative path, comma-separated list, globs, `!` negation.
-    pub workspace: Option<String>,
-
-    /// Detection mode: "strict", "mild", "weak", or "semantic". Defaults to
-    /// the project config, or "mild" if unset.
+    /// Detection mode. Use "exact" (default), "structural" or "loose".
     pub mode: Option<String>,
 
     /// Detect function-scoped near-miss clones before resolving the trace.
@@ -1276,30 +1310,30 @@ pub struct TraceCloneParams {
     #[schemars(range(min = 2))]
     pub min_occurrences: Option<u32>,
 
-    /// Fail if duplication exceeds this percentage (0 = no limit). Defaults
-    /// to the project config, or 0 if unset.
+    /// Fail if duplication exceeds this percentage. Defaults to the project
+    /// config. Zero permits no duplication. The gate is off if unset.
+    #[schemars(range(min = 0.0, max = 100.0))]
     pub threshold: Option<f64>,
 
-    /// Only report cross-directory duplicates.
+    /// Report only the clone groups with instances in two or more directories.
     pub skip_local: Option<bool>,
 
-    /// Omit clone instances whose path is a symlink or lies under a symlinked
-    /// directory. Defaults to the project config; set `false` to report them
-    /// even when the config sets `ignoreSymlinks`.
+    /// Skip symlinked files and directories by default. Set false to include them.
     pub ignore_symlinks: Option<bool>,
 
     /// Enable cross-language detection (strips TypeScript type annotations for TS/JS matching).
     pub cross_language: Option<bool>,
 
-    /// Exclude import declarations from clone detection. Defaults to `true`
-    /// (sorted import blocks are a formatting artifact, not copy-paste); set
-    /// `false` to count them again.
+    /// Exclude imports, re-exports and top-level static `require` bindings from clone detection. Defaults to the
+    /// project config, which excludes them when unset (sorted import blocks are
+    /// a formatting artifact, not copy-paste). Set `false` to count them again.
     pub ignore_imports: Option<bool>,
 
     /// Disable the incremental parse cache.
     pub no_cache: Option<bool>,
 
-    /// Parser thread count; defaults to CPU cores.
+    /// Parser thread count (1 to 256); defaults to CPU cores.
+    #[schemars(range(min = 1, max = 256))]
     pub threads: Option<usize>,
 }
 #[path = "params_health.rs"]
@@ -1310,8 +1344,8 @@ pub use health_params::*;
 mod mutation_params;
 pub use mutation_params::*;
 
-/// Parameters for `check_runtime_coverage`, the focused runtime-coverage
-/// entry point. A thin wrapper around `fallow health --runtime-coverage
+/// Parameters for `coverage` with a local kind such as `summary`, the focused
+/// runtime-coverage entry point. A thin wrapper around `fallow health --runtime-coverage
 /// <path>` with a narrow surface area so agents can pick the right tool
 /// by name and pass exactly the knobs that apply to runtime coverage. A
 /// single local capture is free and runs without a license; continuous or
@@ -1363,7 +1397,8 @@ pub struct CheckRuntimeCoverageParams {
     /// Disable the incremental parse cache.
     pub no_cache: Option<bool>,
 
-    /// Parser thread count; defaults to CPU cores.
+    /// Parser thread count (1 to 256); defaults to CPU cores.
+    #[schemars(range(min = 1, max = 256))]
     pub threads: Option<usize>,
 
     /// Maximum CRAP score threshold (default 30.0). Functions meeting or
@@ -1372,8 +1407,8 @@ pub struct CheckRuntimeCoverageParams {
     /// inputs, making this flag especially useful on this tool.
     pub max_crap: Option<f64>,
 
-    /// Show only the top N runtime findings, hot paths, file scores, and
-    /// refactoring targets. Passed through to the CLI's `--top` flag.
+    /// Show only the top N runtime findings, hot paths, file scores, large
+    /// functions, and refactoring targets. Passed through to the CLI's `--top` flag.
     pub top: Option<usize>,
 
     /// Group health findings by CODEOWNERS ownership, directory, workspace
@@ -1382,13 +1417,13 @@ pub struct CheckRuntimeCoverageParams {
     /// to each group. Passed through to the CLI's `--group-by` flag.
     pub group_by: Option<String>,
 
-    /// Byte cap for this call's response. Lowers the 16 MiB default; over it
-    /// the call is REFUSED (`isError`, `exit_code: 2`) with only a preview.
+    /// Byte cap for this call's response. Lowers the server cap (default
+    /// 1000000); over it the call is REFUSED (`isError`, `exit_code: 2`).
     pub max_output_bytes: Option<usize>,
 }
 
-/// Parameters for `get_cloud_runtime_context`, the cloud-backed sibling of
-/// `check_runtime_coverage`. There is no `coverage` path because the runtime
+/// Parameters for `coverage` with kind `cloud-context`, the cloud-backed sibling
+/// of the local kinds. There is no `coverage` path because the runtime
 /// facts come from Fallow Cloud, and no API-key field because the key does not
 /// cross the wire on every call. The CLI reads `FALLOW_API_KEY` in the server
 /// environment, else the key that `fallow cloud login` stored.
@@ -1403,9 +1438,12 @@ pub struct CloudRuntimeContextParams {
 
     /// Runtime observation window in days, 1 to 90. Inherits the CLI default
     /// (30) when omitted.
+    #[schemars(range(min = 1, max = 90))]
     pub period_days: Option<u16>,
 
-    /// Runtime environment filter, for example `production`.
+    /// Not supported: the CLI refuses it with exit code 2. Fallow Cloud stores
+    /// no environment label, and the read covers every origin except test and
+    /// ci.
     pub environment: Option<String>,
 
     /// Commit SHA filter for the runtime facts the cloud returns.
@@ -1435,15 +1473,16 @@ pub struct CloudRuntimeContextParams {
     /// Disable the incremental parse cache.
     pub no_cache: Option<bool>,
 
-    /// Parser thread count; defaults to CPU cores.
+    /// Parser thread count (1 to 256); defaults to CPU cores.
+    #[schemars(range(min = 1, max = 256))]
     pub threads: Option<usize>,
 
-    /// Byte cap for this call's response. Lowers the 16 MiB default; over it
-    /// the call is REFUSED (`isError`, `exit_code: 2`) with only a preview.
+    /// Byte cap for this call's response. Lowers the server cap (default
+    /// 1000000); over it the call is REFUSED (`isError`, `exit_code: 2`).
     pub max_output_bytes: Option<usize>,
 }
 
-/// One function target of `get_cloud_review_packet`.
+/// One function target of `coverage` with kind `cloud-review-packet`.
 #[derive(Default, Deserialize, JsonSchema)]
 pub struct CloudFunctionTarget {
     /// Repo-relative file.
@@ -1456,7 +1495,7 @@ pub struct CloudFunctionTarget {
     pub line: Option<u32>,
 }
 
-/// Parameters for `get_cloud_review_packet`. The API key comes from
+/// Parameters for `coverage` with kind `cloud-review-packet`. The API key comes from
 /// `FALLOW_API_KEY` in the server environment, else from `fallow cloud login`.
 #[derive(Default, Deserialize, JsonSchema)]
 pub struct CloudReviewPacketParams {
@@ -1470,6 +1509,7 @@ pub struct CloudReviewPacketParams {
     pub functions: Option<Vec<CloudFunctionTarget>>,
 
     /// Window in days, 1 to 90.
+    #[schemars(range(min = 1, max = 90))]
     pub period_days: Option<u16>,
 
     /// Project disambiguator.
@@ -1484,12 +1524,12 @@ pub struct CloudReviewPacketParams {
     /// Project root; defaults to the working directory.
     pub root: Option<String>,
 
-    /// Byte cap for this call's response. Lowers the 16 MiB default; over it
-    /// the call is REFUSED (`isError`, `exit_code: 2`) with only a preview.
+    /// Byte cap for this call's response. Lowers the server cap (default
+    /// 1000000); over it the call is REFUSED (`isError`, `exit_code: 2`).
     pub max_output_bytes: Option<usize>,
 }
 
-/// Parameters for `get_cloud_deployment_changes`. The API key comes from
+/// Parameters for `coverage` with kind `cloud-deployment-changes`. The API key comes from
 /// `FALLOW_API_KEY` in the server environment, else from `fallow cloud login`.
 #[derive(Default, Deserialize, JsonSchema)]
 pub struct CloudDeploymentChangesParams {
@@ -1506,6 +1546,7 @@ pub struct CloudDeploymentChangesParams {
     pub change: Option<String>,
 
     /// Page size, 1 to 200.
+    #[schemars(range(min = 1, max = 200))]
     pub limit: Option<u16>,
 
     /// `meta.cursor` of the previous page.
@@ -1514,13 +1555,16 @@ pub struct CloudDeploymentChangesParams {
     /// Project root; defaults to the working directory.
     pub root: Option<String>,
 
-    /// Byte cap for this call's response. Lowers the 16 MiB default; over it
-    /// the call is REFUSED (`isError`, `exit_code: 2`) with only a preview.
+    /// Byte cap for this call's response. Lowers the server cap (default
+    /// 1000000); over it the call is REFUSED (`isError`, `exit_code: 2`).
     pub max_output_bytes: Option<usize>,
 }
 
 #[derive(Default, Deserialize, JsonSchema)]
 pub struct AuditParams {
+    #[serde(flatten)]
+    #[schemars(skip)]
+    pub findings: FindingsParams,
     /// Project root; defaults to the working directory.
     pub root: Option<String>,
 
@@ -1547,20 +1591,15 @@ pub struct AuditParams {
     pub production_health: Option<bool>,
 
     /// Run only the duplication sub-analysis in production mode.
-    pub production_dupes: Option<bool>,
+    pub production_duplication: Option<bool>,
 
-    /// Run only these audit sub-analyses, with the values of bare `fallow
-    /// --only`: `dead-code`, `architecture`, `dupes`, `health`. Replaces the
-    /// `audit.deadCode`, `audit.health` and `audit.dupes` config selection.
-    /// Cannot be combined with `skip`.
-    pub only: Option<Vec<String>>,
+    /// Run these checks instead of the configured set. Use dead-code,
+    /// architecture, duplication or health. Do not combine with skip_analyses.
+    pub only_analyses: Option<Vec<String>>,
 
-    /// Skip these audit sub-analyses, with the values of `only`. A skipped
-    /// sub-analysis leaves the verdict; the response omits its block and sets
-    /// `summary.dead_code_skipped`, `complexity_skipped` or
-    /// `duplication_skipped`. A baseline for a skipped sub-analysis is an
-    /// error.
-    pub skip: Option<Vec<String>>,
+    /// Omit these checks from the report and the verdict. Do not supply a
+    /// baseline for a check that this list omits.
+    pub skip_analyses: Option<Vec<String>>,
 
     /// Set `false` to skip styling analytics in audit. Unset or `true` uses
     /// `audit.css` from the config, which defaults to enabled.
@@ -1579,11 +1618,12 @@ pub struct AuditParams {
     /// Disable the incremental parse cache.
     pub no_cache: Option<bool>,
 
-    /// Parser thread count; defaults to CPU cores.
+    /// Parser thread count (1 to 256); defaults to CPU cores.
+    #[schemars(range(min = 1, max = 256))]
     pub threads: Option<usize>,
 
     /// Refine both audit sides with TypeScript symbol identity before attribution.
-    /// `false` keeps the run syntactic, also when the config turns type-aware analysis on. `type_aware_projects` or `type_aware_require` turns it on and wins over `false`.
+    /// `false` keeps the run syntactic, also when the config turns type-aware analysis on. Set `type_aware` to true or enable analysis in the environment or config before supplying `type_aware_projects` or `type_aware_require`.
     pub type_aware: Option<bool>,
 
     /// Explicit tsconfig paths for type-aware analysis.
@@ -1597,7 +1637,7 @@ pub struct AuditParams {
     /// "package", "section". `section` attaches an `owners: string[]` array
     /// to each group in the JSON output. Passed through to the CLI's
     /// `--group-by` flag; propagates to all three sub-analyses (dead-code,
-    /// dupes, health) that audit runs.
+    /// duplication, health) that audit runs.
     pub group_by: Option<String>,
 
     /// Which findings affect the audit verdict. Values: "new-only" or "all".
@@ -1610,8 +1650,13 @@ pub struct AuditParams {
     /// `audit.worsened`.
     pub worsened: Option<String>,
 
+    /// `true` gates complexity findings in test files like findings in other
+    /// files; `false` keeps them out of the gate. Unset uses
+    /// `audit.gateTestFiles`.
+    pub gate_test_files: Option<bool>,
+
     /// Path to a dead-code baseline file (produced by `fallow dead-code
-    /// --save-baseline`). When set, dead-code issues present in the
+    /// --save-baseline`). When set, dead-code findings present in the
     /// baseline are excluded from the audit verdict. Passed through to
     /// the CLI's `--dead-code-baseline` flag.
     pub dead_code_baseline: Option<String>,
@@ -1622,17 +1667,19 @@ pub struct AuditParams {
     /// the CLI's `--health-baseline` flag.
     pub health_baseline: Option<String>,
 
-    /// How `health_baseline` matches complexity findings: "count" (per file
-    /// and category, the CLI default) or "identity" (per function identity,
-    /// strict; requires a baseline saved with `--baseline-mode identity`).
-    /// Passed through to the CLI's `--baseline-mode` flag.
+    /// Match health findings by function identity.
     pub health_baseline_mode: Option<BaselineModeParam>,
 
-    /// Path to a duplication baseline file (produced by `fallow dupes
+    /// Path to a duplication baseline file (produced by `fallow duplication
     /// --save-baseline`). When set, clone groups present in the baseline
     /// are excluded from the audit verdict. Passed through to the CLI's
-    /// `--dupes-baseline` flag.
-    pub dupes_baseline: Option<String>,
+    /// `--duplication-baseline` flag.
+    pub duplication_baseline: Option<String>,
+
+    /// Ignore the `baselines` config keys, which hide
+    /// findings by default, and count every finding. Not with a baseline
+    /// parameter.
+    pub no_baseline: Option<bool>,
 
     /// Show per-pattern counts for skipped files: the default duplicates
     /// ignores, and the built-in discovery ignores that removed source files
@@ -1642,7 +1689,7 @@ pub struct AuditParams {
 
     /// Maximum CRAP score threshold (default 30.0). Functions meeting or
     /// exceeding this score cause audit to fail. Pair with `coverage` on
-    /// `check_health` for accurate per-function CRAP; without Istanbul data
+    /// this call for accurate per-function CRAP; without Istanbul data
     /// fallow estimates coverage from the module graph. Passed through to
     /// the CLI's `--max-crap` flag.
     pub max_crap: Option<f64>,
@@ -1651,17 +1698,13 @@ pub struct AuditParams {
     /// (a `NODE_V8_COVERAGE` directory or one V8 JSON file) for accurate
     /// per-function CRAP scores in audit's health sub-analysis.
     /// When omitted, `FALLOW_COVERAGE` and then the `health.coverage` config
-    /// field apply, on the typed route and on the CLI fallback alike (where
-    /// the value is forwarded as `--coverage`), with the same precedence as
-    /// `fallow audit --coverage`.
+    /// field apply in that order, as in `fallow audit --coverage`.
     pub coverage: Option<String>,
 
     /// Absolute prefix to strip from coverage data paths before CRAP matching.
     /// Use when coverage was generated in a different checkout root in CI or Docker.
     /// When omitted, `FALLOW_COVERAGE_ROOT` and then the `health.coverageRoot`
-    /// config field apply, on the typed route and on the CLI fallback alike
-    /// (where the value is forwarded as `--coverage-root`), with the same
-    /// precedence as `fallow audit --coverage-root`.
+    /// config field apply in that order, as in `fallow audit --coverage-root`.
     pub coverage_root: Option<String>,
 
     /// Report unused exports in entry files instead of auto-marking them as
@@ -1672,16 +1715,15 @@ pub struct AuditParams {
     /// `--include-entry-exports` flag.
     pub include_entry_exports: Option<bool>,
 
-    /// Keep the unused exports, types, class members and enum members of
-    /// unused files. By default the report hides them and counts them in
-    /// `cascade_hidden`. Passed through to the CLI's `--show-cascade` flag.
+    /// Keep unused exports, types, members, and namespace escapes of unused
+    /// files (hidden by default in `cascade_hidden`; CLI `--show-cascade`).
     pub show_cascade: Option<bool>,
 
     /// Runtime coverage input (V8 directory, V8 JSON, or Istanbul coverage
     /// map JSON). When set, audit adds runtime-coverage findings to the same
     /// call: agents get the `hot-path-touched` verdict next to dead-code and
-    /// complexity in one MCP call, without a second `check_runtime_coverage`
-    /// step. The verdict is informational. A single local capture is free.
+    /// complexity in one MCP call, without a second call of the
+    /// `coverage` tool. The verdict is informational. A single local capture is free.
     /// Continuous or multi-capture monitoring needs a license. Passed
     /// through to the CLI's `--runtime-coverage` flag.
     pub runtime_coverage: Option<String>,
@@ -1694,12 +1736,12 @@ pub struct AuditParams {
 
 #[derive(Default, Deserialize, JsonSchema)]
 pub struct ExplainParams {
-    /// Issue type or rule id to explain, for example "unused-export",
-    /// "fallow/unused-dependency", "high-complexity", or "code-duplication".
-    pub issue_type: String,
+    /// Rule or rule id to explain, for example "unused-export",
+    /// "fallow/unused-dependency", "high-cyclomatic-complexity", or "code-duplication".
+    pub rule: String,
 }
 
-/// Parameters for `list_boundaries`.
+/// Parameters for `project` with kind `boundaries`.
 #[derive(Debug, Default, serde::Deserialize, schemars::JsonSchema)]
 pub struct ListBoundariesParams {
     /// Project root; defaults to the working directory.
@@ -1712,56 +1754,21 @@ pub struct ListBoundariesParams {
     /// and never grants process-global trust.
     pub allow_remote_extends: Option<bool>,
 
+    /// Override production mode for this listing. Omit to use the server environment and config.
+    pub production: Option<bool>,
+
     /// Disable the incremental parse cache.
     pub no_cache: Option<bool>,
 
-    /// Parser thread count; defaults to CPU cores.
+    /// Parser thread count (1 to 256); defaults to CPU cores.
+    #[schemars(range(min = 1, max = 256))]
     pub threads: Option<usize>,
-}
-
-/// Parameters for the `recommend` config-recommendation tool.
-#[derive(Debug, Default, Deserialize, JsonSchema)]
-pub struct RecommendParams {
-    /// Project root for framework, workspace, and tooling detection; defaults to the working directory.
-    pub root: Option<String>,
-
-    /// Byte cap for this call's response. Lowers the 16 MiB default; over it
-    /// the call is REFUSED (`isError`, `exit_code: 2`) with only a preview.
-    pub max_output_bytes: Option<usize>,
-}
-
-/// Parameters for the `impact` value-report tool.
-#[derive(Debug, Default, Deserialize, JsonSchema)]
-pub struct ImpactParams {
-    /// Project root whose local value history to read (stored outside the repo); defaults to the working directory.
-    pub root: Option<String>,
-
-    /// Byte cap for this call's response. Lowers the 16 MiB default; over it
-    /// the call is REFUSED (`isError`, `exit_code: 2`) with only a preview.
-    pub max_output_bytes: Option<usize>,
-}
-
-/// Parameters for the `impact_all` cross-repo value-report tool.
-#[derive(Debug, Default, Deserialize, JsonSchema)]
-pub struct ImpactAllParams {
-    /// Row ordering: `recent` (default, most recently recorded project first),
-    /// `resolved` (most findings resolved first), `contained` (most commits
-    /// contained first), or `name` (alphabetical by project label).
-    pub sort: Option<String>,
-
-    /// Cap the number of project rows returned. Grand totals still reflect
-    /// every tracked project, including any beyond the cap. Omit for all rows.
-    pub limit: Option<usize>,
-
-    /// Byte cap for this call's response. Lowers the 16 MiB default; over it
-    /// the call is REFUSED (`isError`, `exit_code: 2`) with only a preview.
-    pub max_output_bytes: Option<usize>,
 }
 
 #[derive(Deserialize, JsonSchema)]
 pub struct CodeExecuteParams {
-    /// JavaScript function expression or function body. The function receives
-    /// `{ fallow, root }` and must return a JSON-serializable value.
+    /// JavaScript function expression or function body (1 to 20000 UTF-8 bytes).
+    /// The function receives `{ fallow, root }` and must return a JSON-serializable value.
     #[schemars(length(min = 1, max = 20000))]
     pub code: String,
 
@@ -1775,13 +1782,17 @@ pub struct CodeExecuteParams {
     pub timeout_ms: Option<u64>,
 
     /// Maximum total bytes of fallow JSON output that sandbox host calls may
-    /// read. Defaults to 1000000 and is capped at 4000000.
+    /// read. Defaults to 1000000, or `FALLOW_MCP_MAX_OUTPUT_BYTES` when set
+    /// (clamped to 1024..=4000000, which also caps per-call values).
     #[schemars(range(min = 1024, max = 4_000_000))]
     pub max_output_bytes: Option<usize>,
 }
 
 #[derive(Default, Deserialize, JsonSchema)]
 pub struct FeatureFlagsParams {
+    #[serde(flatten)]
+    #[schemars(skip)]
+    pub findings: FindingsParams,
     /// Project root; defaults to the working directory.
     pub root: Option<String>,
 
@@ -1804,7 +1815,8 @@ pub struct FeatureFlagsParams {
     /// Disable the incremental parse cache.
     pub no_cache: Option<bool>,
 
-    /// Parser thread count; defaults to CPU cores.
+    /// Parser thread count (1 to 256); defaults to CPU cores.
+    #[schemars(range(min = 1, max = 256))]
     pub threads: Option<usize>,
 
     /// Add the `retirement` block: one row per flag with reasons, git age and evidence.
@@ -1817,8 +1829,8 @@ pub struct FeatureFlagsParams {
     pub flag_age: Option<String>,
 }
 
-/// Parameters for the `list_suppressions` governance inventory tool. Wraps
-/// `fallow suppressions --format json`, returning the `suppression-inventory`
+/// Parameters for `project` with kind `suppressions`, the governance inventory. Wraps
+/// `fallow project suppressions --format json`, returning the `suppression-inventory`
 /// envelope verbatim. `--changed-workspaces` is deliberately not forwarded in
 /// v1 (niche; `workspace` plus `changed_since` cover the agent use cases).
 #[derive(Default, Deserialize, JsonSchema)]
@@ -1845,16 +1857,17 @@ pub struct ListSuppressionsParams {
 
     /// Only list suppressions in these files. Relative paths resolve against the
     /// project root; forwarded as a repeated `--file` flag.
-    pub file: Option<Vec<String>>,
+    pub files: Option<Vec<String>>,
 
     /// Disable the incremental parse cache.
     pub no_cache: Option<bool>,
 
-    /// Parser thread count; defaults to CPU cores.
+    /// Parser thread count (1 to 256); defaults to CPU cores.
+    #[schemars(range(min = 1, max = 256))]
     pub threads: Option<usize>,
 
-    /// Byte cap for this call's response. Lowers the 16 MiB default; over it
-    /// the call is REFUSED (`isError`, `exit_code: 2`) with only a preview.
+    /// Byte cap for this call's response. Lowers the server cap (default
+    /// 1000000); over it the call is REFUSED (`isError`, `exit_code: 2`).
     pub max_output_bytes: Option<usize>,
 }
 
@@ -1887,36 +1900,27 @@ pub struct DecisionSurfaceParams {
     /// Disable the incremental parse cache.
     pub no_cache: Option<bool>,
 
-    /// Parser thread count; defaults to CPU cores.
+    /// Parser thread count (1 to 256); defaults to CPU cores.
+    #[schemars(range(min = 1, max = 256))]
     pub threads: Option<usize>,
 }
 
-/// Parameters for `get_token_blast_radius`, a thin wrapper around
-/// `fallow health --css --format json` that steers agents to the
-/// `css_analytics.token_consumers` reverse index (Tailwind v4 `@theme` tokens
-/// plus CSS-in-JS `defineVars` / `createTheme`-family token definitions). Narrow
-/// surface: only root/config plus the global cache knobs apply. `token_consumers`
-/// abstains on partial scope, so `workspace` / `changed_since` are intentionally
-/// omitted (they would only ever return empty).
-#[derive(Default, Deserialize, JsonSchema)]
-pub struct GetTokenBlastRadiusParams {
-    /// Project root; defaults to the working directory.
-    pub root: Option<String>,
+#[derive(Deserialize, JsonSchema)]
+pub struct FixApplyParams {
+    pub plan: serde_json::Value,
+    #[serde(flatten)]
+    pub options: FixParams,
+}
 
-    /// Path to a fallow config file.
-    pub config: Option<String>,
-
-    /// Allow trusted HTTPS config `extends` for this request. Defaults to false
-    /// and never grants process-global trust.
-    pub allow_remote_extends: Option<bool>,
-
-    /// Disable the incremental parse cache.
-    pub no_cache: Option<bool>,
-
-    /// Parser thread count; defaults to CPU cores.
-    pub threads: Option<usize>,
-
-    /// Byte cap for this call's response. Lowers the 16 MiB default; over it
-    /// the call is REFUSED (`isError`, `exit_code: 2`) with only a preview.
-    pub max_output_bytes: Option<usize>,
+/// Reject removed parameters before deserialization can ignore them.
+pub fn removed_parameter_entry(
+    args: &serde_json::Map<String, serde_json::Value>,
+) -> Option<(&'static str, &'static str)> {
+    if args.contains_key("issue_types") {
+        return Some(("issue_types", "Use only_rules instead of issue_types"));
+    }
+    if args.contains_key("issue_type") {
+        return Some(("issue_type", "Use rule instead of issue_type"));
+    }
+    None
 }

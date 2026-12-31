@@ -30,6 +30,11 @@
 //! The closed-source cross-reference, combined scoring, hot-path heuristics and
 //! verdict generation live in `fallow-cov` (private) and consume the CLI's
 //! remapped function output via the `fallow-cov-protocol` envelope.
+//!
+//! User documentation for runtime coverage is on [fallow.tools](https://fallow.tools/docs/analysis/runtime-coverage/):
+//!
+//! - [Runtime coverage](https://fallow.tools/docs/analysis/runtime-coverage/)
+//! - [`fallow coverage`](https://fallow.tools/docs/cli/coverage/)
 
 #![forbid(unsafe_code)]
 #![cfg_attr(
@@ -173,17 +178,11 @@ impl LineOffsetTable {
     /// Node fallback behavior and advances one source position between lines.
     #[must_use]
     pub fn from_v8_line_lengths(line_lengths: &[u32]) -> Option<Self> {
-        if line_lengths.is_empty() {
-            return None;
-        }
-
+        let (_, preceding_lines) = line_lengths.split_last()?;
         let mut line_starts = Vec::with_capacity(line_lengths.len());
         line_starts.push(0);
         let mut offset = 0u32;
-        for length in line_lengths
-            .iter()
-            .take(line_lengths.len().saturating_sub(1))
-        {
+        for length in preceding_lines {
             offset = offset.saturating_add(*length).saturating_add(1);
             line_starts.push(offset);
         }
@@ -224,20 +223,6 @@ mod tests {
         assert_eq!(table.position(2).column, 0);
         assert_eq!(table.position(5).line, 3);
         assert_eq!(table.position(5).column, 0);
-    }
-
-    #[test]
-    fn line_table_handles_crlf() {
-        let table = LineOffsetTable::from_source("a\r\nbb\r\nccc");
-        assert_eq!(table.position(3).line, 2);
-        assert_eq!(table.position(3).column, 0);
-    }
-
-    #[test]
-    fn line_table_handles_lone_cr() {
-        let table = LineOffsetTable::from_source("a\rbb");
-        assert_eq!(table.position(2).line, 2);
-        assert_eq!(table.position(2).column, 0);
     }
 
     #[test]

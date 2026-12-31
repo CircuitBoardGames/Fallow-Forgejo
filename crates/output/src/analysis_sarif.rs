@@ -5,26 +5,99 @@ use std::path::Path;
 use crate::{
     CoverageIntelligenceRecommendation, CoverageIntelligenceReport, CoverageIntelligenceVerdict,
     ExceededThreshold, FindingSeverity, HealthReport, RuntimeCoverageReport,
-    RuntimeCoverageVerdict, SarifDocumentInput, SarifSourceSnippetCache as SourceSnippetCache,
-    StylingFindingSeverity, build_sarif_document,
-    build_sarif_result_with_snippet as sarif_result_with_snippet, normalize_uri,
+    RuntimeCoverageVerdict, SarifDocument, SarifDocumentInput, SarifFindingInput,
+    SarifRelatedLocation, SarifResultSink, SarifSourceSnippetCache as SourceSnippetCache,
+    StylingFindingSeverity, build_sarif_document, json_paths::encode_sarif_uri, normalize_uri,
+    sarif::append_sarif_runs_with_category,
 };
-use fallow_types::duplicates::{CloneGroup, DuplicationReport};
+use fallow_types::duplication::{CloneGroup, DuplicationReport};
 use fallow_types::output_dead_code::EffectiveSeverity;
 
 type SarifRuleBuilder<'a> = dyn Fn(&str, &str, &str) -> serde_json::Value + 'a;
 
-/// Build SARIF output from duplication analysis results.
+/// Build the SARIF tree of [`duplication_sarif_document`].
 #[must_use]
 pub fn build_duplication_sarif(
     report: &DuplicationReport,
     root: &Path,
     rule_builder: &SarifRuleBuilder<'_>,
 ) -> serde_json::Value {
-    build_duplication_sarif_with_group(report, root, rule_builder, |_| None)
+    duplication_sarif_document(report, root, rule_builder).to_value()
 }
 
-/// Build grouped SARIF output from duplication analysis results.
+/// A SARIF document with one result per clone instance.
+#[must_use]
+pub fn duplication_sarif_document<'a>(
+    report: &'a DuplicationReport,
+    root: &'a Path,
+    rule_builder: &SarifRuleBuilder<'_>,
+) -> SarifDocument<'a> {
+    duplication_sarif_document_with_group(report, root, rule_builder, None, |_| None)
+}
+
+/// The input of the duplication run of a multi-run SARIF document.
+#[derive(Clone, Copy)]
+pub struct DuplicationSarifInput<'a> {
+    /// The duplication report whose clone instances become results.
+    pub report: &'a DuplicationReport,
+    /// The project root that result URIs are relative to.
+    pub root: &'a Path,
+    /// The builder of the `fallow/code-duplication` rule definition.
+    pub rule_builder: &'a SarifRuleBuilder<'a>,
+    /// The audit grade of each clone group, in report order. `None` outside
+    /// `fallow audit`: each result is then a `warning`.
+    pub audit: Option<&'a [crate::CloneGroupSarifGrade]>,
+}
+
+/// Append the duplication run to the runs of a multi-run SARIF document.
+///
+/// The bare command, `fallow audit` and `fallow report --from` merge several
+/// analyses into one document. Their duplication run has the shape of
+/// `fallow duplication --format sarif`: one result per clone instance, with a file
+/// location, and a declared `fallow/code-duplication` rule. A run without an
+/// `automationDetails.id` gets `category`. A report with no clone groups and
+/// no stale `code-duplication` marker adds no run.
+///
+/// With `audit`, the level of each result follows the audit grade of its
+/// group, and each result gives the other instances of its group as
+/// `relatedLocations`.
+pub fn extend_sarif_runs_with_duplication(
+    runs: &mut Vec<serde_json::Value>,
+    input: DuplicationSarifInput<'_>,
+    category: &str,
+) {
+    if let Some(document) = duplication_run_sarif_document(input) {
+        append_sarif_runs_with_category(runs, document.to_value(), category);
+    }
+}
+
+/// The duplication run of a multi-run SARIF document, as described for
+/// [`extend_sarif_runs_with_duplication`]. `None` when the report adds no run.
+#[must_use]
+pub fn duplication_run_sarif_document(
+    input: DuplicationSarifInput<'_>,
+) -> Option<SarifDocument<'_>> {
+    if input.report.clone_groups.is_empty()
+        && input.report.stale_suppressions.is_empty()
+        && input.report.range_marker_problems.is_empty()
+    {
+        return None;
+    }
+    // A grade list of another length does not belong to this report, so no
+    // group takes a grade of another group.
+    let audit = input
+        .audit
+        .filter(|grades| grades.len() == input.report.clone_groups.len());
+    Some(duplication_sarif_document_with_group(
+        input.report,
+        input.root,
+        input.rule_builder,
+        audit,
+        |_| None,
+    ))
+}
+
+/// Build the SARIF tree of [`grouped_duplication_sarif_document`].
 #[must_use]
 pub fn build_grouped_duplication_sarif(
     report: &DuplicationReport,
@@ -32,70 +105,245 @@ pub fn build_grouped_duplication_sarif(
     rule_builder: &SarifRuleBuilder<'_>,
     group_for_clone: impl Fn(&CloneGroup) -> String,
 ) -> serde_json::Value {
-    build_duplication_sarif_with_group(report, root, rule_builder, |group| {
+    grouped_duplication_sarif_document(report, root, rule_builder, group_for_clone).to_value()
+}
+
+/// [`duplication_sarif_document`] with a `group` property on each clone result.
+#[must_use]
+pub fn grouped_duplication_sarif_document<'a>(
+    report: &'a DuplicationReport,
+    root: &'a Path,
+    rule_builder: &SarifRuleBuilder<'_>,
+    group_for_clone: impl Fn(&CloneGroup) -> String + 'a,
+) -> SarifDocument<'a> {
+    duplication_sarif_document_with_group(report, root, rule_builder, None, move |group| {
         Some(group_for_clone(group))
     })
 }
 
+fn duplication_sarif_document_with_group<'a>(
+    report: &'a DuplicationReport,
+    root: &'a Path,
+    rule_builder: &SarifRuleBuilder<'_>,
+    audit: Option<&'a [crate::CloneGroupSarifGrade]>,
+    group_for_clone: impl Fn(&CloneGroup) -> Option<String> + 'a,
+) -> SarifDocument<'a> {
+    let input = SarifDocumentInput {
+        rules: duplication_sarif_rules(report, rule_builder, audit),
+        tool_version: env!("CARGO_PKG_VERSION"),
+    };
+    build_sarif_document(input, move |sarif_results| {
+        let snippets = &mut SourceSnippetCache::with_root(root);
+        for (index, group) in report.clone_groups.iter().enumerate() {
+            let clone = CloneResults {
+                group,
+                number: index + 1,
+                grade: audit.and_then(|grades| grades.get(index)),
+                owner: group_for_clone(group),
+            };
+            push_clone_group_results(sarif_results, &clone, root, snippets);
+        }
+        push_range_marker_results(sarif_results, report, root, snippets);
+        push_stale_marker_results(sarif_results, report, root, snippets);
+    })
+}
+
+/// The rules of a duplication run. The default level of each rule is the
+/// highest level of its results.
+fn duplication_sarif_rules(
+    report: &DuplicationReport,
+    rule_builder: &SarifRuleBuilder<'_>,
+    audit: Option<&[crate::CloneGroupSarifGrade]>,
+) -> Vec<serde_json::Value> {
+    let clone_levels = report
+        .clone_groups
+        .iter()
+        .enumerate()
+        .flat_map(|(index, group)| {
+            let grade = audit.and_then(|grades| grades.get(index));
+            (0..group.instances.len()).map(move |position| clone_level(group, grade, position))
+        });
+    let mut rules = vec![rule_builder(
+        "fallow/code-duplication",
+        "Duplicated code block",
+        highest_level(clone_levels),
+    )];
+    if !report.range_marker_problems.is_empty() {
+        let levels = report
+            .range_marker_problems
+            .iter()
+            .map(|marker| severity_level(marker.effective_severity));
+        rules.push(rule_builder(
+            fallow_types::rules::Rule::InvalidSuppressionMarker.report_id(),
+            "Invalid suppression marker",
+            highest_level(levels),
+        ));
+    }
+    if !report.stale_suppressions.is_empty() {
+        let levels = report
+            .stale_suppressions
+            .iter()
+            .map(|stale| severity_level(stale.effective_severity));
+        rules.push(rule_builder(
+            "fallow/stale-suppression",
+            "Stale suppression",
+            highest_level(levels),
+        ));
+    }
+    rules
+}
+
+fn highest_level(mut levels: impl Iterator<Item = &'static str>) -> &'static str {
+    if levels.any(|level| level == "error") {
+        "error"
+    } else {
+        "warning"
+    }
+}
+
+const fn severity_level(severity: Option<EffectiveSeverity>) -> &'static str {
+    match severity {
+        Some(EffectiveSeverity::Error) => "error",
+        Some(EffectiveSeverity::Warn) | None => "warning",
+    }
+}
+
+/// The level of one clone instance: its audit grade, else the group severity.
+fn clone_level(
+    group: &CloneGroup,
+    grade: Option<&crate::CloneGroupSarifGrade>,
+    position: usize,
+) -> &'static str {
+    grade
+        .and_then(|grade| grade.levels.get(position).copied())
+        .unwrap_or_else(|| severity_level(group.effective_severity))
+}
+
+/// One clone group with the facts that its results share.
+struct CloneResults<'a> {
+    group: &'a CloneGroup,
+    /// The 1-based number of the group in the report.
+    number: usize,
+    grade: Option<&'a crate::CloneGroupSarifGrade>,
+    owner: Option<String>,
+}
+
+/// One result per instance of a clone group.
 #[expect(
     clippy::cast_possible_truncation,
     reason = "line and column values are bounded by source size"
 )]
-fn build_duplication_sarif_with_group(
-    report: &DuplicationReport,
+fn push_clone_group_results(
+    sarif_results: &mut SarifResultSink<'_>,
+    clone: &CloneResults<'_>,
     root: &Path,
-    rule_builder: &SarifRuleBuilder<'_>,
-    group_for_clone: impl Fn(&CloneGroup) -> Option<String>,
-) -> serde_json::Value {
-    let mut sarif_results = Vec::new();
-    let mut snippets = SourceSnippetCache::with_root(root);
-
-    for (i, group) in report.clone_groups.iter().enumerate() {
-        let group_value = group_for_clone(group);
-        for instance in &group.instances {
-            let uri = relative_uri(&instance.file, root);
-            let source_snippet = snippets.line(&instance.file, instance.start_line as u32);
-            let mut result = sarif_result_with_snippet(
-                "fallow/code-duplication",
-                "warning",
-                &format!(
-                    "Code clone group {} ({} lines, {} instances)",
-                    i + 1,
-                    group.line_count,
-                    group.instances.len()
-                ),
-                &uri,
-                Some((instance.start_line as u32, (instance.start_col + 1) as u32)),
-                source_snippet.as_deref(),
-            );
-            if let Some(group) = &group_value {
-                set_sarif_result_property(&mut result, "group", group.clone());
-            }
-            sarif_results.push(result);
+    snippets: &mut SourceSnippetCache,
+) {
+    let CloneResults {
+        group,
+        number,
+        grade,
+        ref owner,
+    } = *clone;
+    let message = format!(
+        "Code clone group {number} ({} lines, {} instances)",
+        group.line_count,
+        group.instances.len()
+    );
+    for (position, instance) in group.instances.iter().enumerate() {
+        let uri = relative_uri(&instance.file, root);
+        let start_line = instance.start_line as u32;
+        let mut result = SarifFindingInput::new(
+            "fallow/code-duplication",
+            clone_level(group, grade, position),
+            &message,
+            &uri,
+            Some((start_line, (instance.start_col + 1) as u32)),
+            snippets.line_text(&instance.file, start_line),
+        );
+        result.set_property("location", group.location.as_str());
+        if let Some(owner) = owner {
+            result.set_property("group", owner.as_str());
         }
+        if let Some(grade) = grade {
+            let related = clone_related_locations(group, position, root);
+            result.related_locations = (!related.is_empty()).then_some(related);
+            crate::clone_sarif_grade::set_audit_clone_properties(&mut result, grade, position);
+        }
+        sarif_results.push(result);
     }
-
-    let rules = vec![rule_builder(
-        "fallow/code-duplication",
-        "Duplicated code block",
-        "warning",
-    )];
-    sarif_document(&sarif_results, &rules)
 }
 
-/// Build SARIF output from a health report.
+/// One result per invalid range marker.
+fn push_range_marker_results(
+    sarif_results: &mut SarifResultSink<'_>,
+    report: &DuplicationReport,
+    root: &Path,
+    snippets: &mut SourceSnippetCache,
+) {
+    for marker in &report.range_marker_problems {
+        let line = marker.problem.line;
+        let message = marker.problem.description();
+        let uri = relative_uri(&marker.path, root);
+        let mut result = SarifFindingInput::new(
+            fallow_types::rules::Rule::InvalidSuppressionMarker.report_id(),
+            severity_level(marker.effective_severity),
+            &message,
+            &uri,
+            Some((line, 1)),
+            snippets.line_text(&marker.path, line),
+        );
+        if let Some(introduced) = marker.introduced {
+            result.set_property("introduced", introduced);
+        }
+        sarif_results.push(result);
+    }
+}
+
+/// One result per stale `code-duplication` marker.
+fn push_stale_marker_results(
+    sarif_results: &mut SarifResultSink<'_>,
+    report: &DuplicationReport,
+    root: &Path,
+    snippets: &mut SourceSnippetCache,
+) {
+    for stale in &report.stale_suppressions {
+        sarif_results.push(SarifFindingInput::new(
+            "fallow/stale-suppression",
+            severity_level(stale.effective_severity),
+            &stale.display_message(),
+            &relative_uri(&stale.path, root),
+            Some((stale.line, stale.col + 1)),
+            snippets.line_text(&stale.path, stale.line),
+        ));
+    }
+}
+
+/// Build the SARIF tree of [`health_sarif_document`].
 #[must_use]
 pub fn build_health_sarif(
     report: &HealthReport,
     root: &Path,
     rule_builder: &SarifRuleBuilder<'_>,
 ) -> serde_json::Value {
-    let mut sarif_results = Vec::new();
-    let mut snippets = SourceSnippetCache::with_root(root);
+    health_sarif_document(report, root, rule_builder).to_value()
+}
 
-    append_health_sarif_results(report, root, &mut sarif_results, &mut snippets);
-    let health_rules = health_sarif_rules(rule_builder, report);
-    sarif_document(&sarif_results, &health_rules)
+/// A SARIF document with the results of a health report.
+#[must_use]
+pub fn health_sarif_document<'a>(
+    report: &'a HealthReport,
+    root: &'a Path,
+    rule_builder: &SarifRuleBuilder<'_>,
+) -> SarifDocument<'a> {
+    let input = SarifDocumentInput {
+        rules: health_sarif_rules(rule_builder, report),
+        tool_version: env!("CARGO_PKG_VERSION"),
+    };
+    build_sarif_document(input, move |sarif_results| {
+        let snippets = &mut SourceSnippetCache::with_root(root);
+        append_health_sarif_results(report, root, sarif_results, snippets);
+    })
 }
 
 /// Add a SARIF result property by resolving each result URI through a caller.
@@ -126,7 +374,11 @@ pub fn annotate_sarif_results(
     }
 }
 
-fn set_sarif_result_property(result: &mut serde_json::Value, key: &str, value: String) {
+fn set_sarif_result_property(
+    result: &mut serde_json::Value,
+    key: &str,
+    value: impl Into<serde_json::Value>,
+) {
     let Some(result) = result.as_object_mut() else {
         return;
     };
@@ -136,16 +388,32 @@ fn set_sarif_result_property(result: &mut serde_json::Value, key: &str, value: S
     let Some(props) = props.as_object_mut() else {
         return;
     };
-    props.insert(key.to_string(), serde_json::Value::String(value));
+    props.insert(key.to_string(), value.into());
 }
 
 fn append_health_sarif_results(
     report: &HealthReport,
     root: &Path,
-    sarif_results: &mut Vec<serde_json::Value>,
+    sarif_results: &mut SarifResultSink<'_>,
     snippets: &mut SourceSnippetCache,
 ) {
     append_complexity_sarif_results(sarif_results, report, root, snippets);
+    for finding in &report.threshold_findings {
+        let message = finding.description();
+        let uri = relative_uri(&finding.path, root);
+        let mut result = SarifFindingInput::new(
+            fallow_types::rules::Rule::InvalidThresholdOverride.report_id(),
+            if finding.blocks() { "error" } else { "warning" },
+            &message,
+            &uri,
+            Some((finding.line, 1)),
+            snippets.line_text(&finding.path, finding.line),
+        );
+        if let Some(introduced) = finding.introduced {
+            result.set_property("introduced", introduced);
+        }
+        sarif_results.push(result);
+    }
 
     if let Some(ref production) = report.runtime_coverage {
         append_runtime_coverage_sarif_results(sarif_results, production, root, snippets);
@@ -155,15 +423,16 @@ fn append_health_sarif_results(
     }
 
     append_refactoring_target_sarif_results(sarif_results, report, root);
+    append_shallow_directory_sarif_results(sarif_results, report);
     append_coverage_gap_sarif_results(sarif_results, report, root, snippets);
     append_styling_sarif_results(sarif_results, report, root);
 }
 
 /// SARIF results for the styling-domain findings (css-token-drift, ...). Uses the
-/// finding's kebab `code` as the SARIF rule id via the shared issue_meta contract,
+/// finding's kebab `code` as the SARIF rule id via the shared finding_meta contract,
 /// so every styling family surfaces uniformly. Advisory (`warning` level).
 fn append_styling_sarif_results(
-    sarif_results: &mut Vec<serde_json::Value>,
+    sarif_results: &mut SarifResultSink<'_>,
     report: &HealthReport,
     root: &Path,
 ) {
@@ -221,6 +490,17 @@ fn health_sarif_rules(
     report: &HealthReport,
 ) -> Vec<serde_json::Value> {
     let mut rules = health_complexity_sarif_rules(rule_builder);
+    if !report.threshold_findings.is_empty() {
+        let blocking = report
+            .threshold_findings
+            .iter()
+            .any(crate::InvalidThresholdOverrideFinding::blocks);
+        rules.push(rule_builder(
+            fallow_types::rules::Rule::InvalidThresholdOverride.report_id(),
+            "Invalid threshold override",
+            if blocking { "error" } else { "warning" },
+        ));
+    }
     rules.extend(health_runtime_sarif_rules(rule_builder));
     rules.extend(health_coverage_intelligence_sarif_rules(rule_builder));
     rules.extend(health_styling_sarif_rules(rule_builder, report));
@@ -257,11 +537,6 @@ fn health_complexity_sarif_rules(rule_builder: &SarifRuleBuilder<'_>) -> Vec<ser
             "note",
         ),
         rule_builder(
-            "fallow/high-complexity",
-            "Function exceeds both complexity thresholds",
-            "note",
-        ),
-        rule_builder(
             "fallow/high-crap-score",
             "Function has a high CRAP score (high complexity combined with low coverage)",
             "warning",
@@ -275,6 +550,11 @@ fn health_complexity_sarif_rules(rule_builder: &SarifRuleBuilder<'_>) -> Vec<ser
             "fallow/refactoring-target",
             "File identified as a high-priority refactoring candidate",
             "warning",
+        ),
+        rule_builder(
+            "fallow/shallow-directory",
+            "Directory shows as many interface items as it hides",
+            "note",
         ),
     ]
 }
@@ -347,7 +627,7 @@ fn health_coverage_intelligence_sarif_rules(
 }
 
 fn append_complexity_sarif_results(
-    sarif_results: &mut Vec<serde_json::Value>,
+    sarif_results: &mut SarifResultSink<'_>,
     report: &HealthReport,
     root: &Path,
     snippets: &mut SourceSnippetCache,
@@ -356,14 +636,14 @@ fn append_complexity_sarif_results(
         let uri = relative_uri(&finding.path, root);
         let (rule_id, message) = health_complexity_sarif_message(finding, report);
         let level = complexity_sarif_level(finding);
-        let source_snippet = snippets.line(&finding.path, finding.line);
-        let mut result = sarif_result_with_snippet(
+        let source_snippet = snippets.line_text(&finding.path, finding.line);
+        let mut result = SarifFindingInput::new(
             rule_id,
             level,
             &message,
             &uri,
             Some((finding.line, finding.col + 1)),
-            source_snippet.as_deref(),
+            source_snippet,
         );
         set_audit_attribution_properties(&mut result, finding);
         sarif_results.push(result);
@@ -374,36 +654,31 @@ fn append_complexity_sarif_results(
 /// exemption of a complexity finding in the result property bag. The message
 /// and the fingerprints do not change.
 fn set_audit_attribution_properties(
-    result: &mut serde_json::Value,
+    result: &mut SarifFindingInput<'_>,
     finding: &crate::HealthFinding,
 ) {
     if finding.attribution.is_none() && finding.gate_exemption.is_none() {
         return;
     }
-    let Some(object) = result.as_object_mut() else {
-        return;
-    };
-    let props = object
-        .entry("properties")
-        .or_insert_with(|| serde_json::json!({}));
-    let Some(props) = props.as_object_mut() else {
-        return;
-    };
     if let Some(attribution) = finding.attribution {
-        props.insert(
-            "attribution".to_string(),
+        result.set_property(
+            "attribution",
             serde_json::to_value(attribution).unwrap_or(serde_json::Value::Null),
         );
     }
     if let Some(exemption) = finding.gate_exemption {
-        props.insert(
-            "gate_exemption".to_string(),
-            serde_json::Value::String(exemption.token().to_string()),
-        );
+        result.set_property("gate_exemption", exemption.token());
+    }
+    if let Some(budget) = finding.audit_budget
+        && let Ok(serde_json::Value::Object(fields)) = serde_json::to_value(budget)
+    {
+        for (key, value) in fields {
+            result.set_property(&key, value);
+        }
     }
     if !finding.worsened_metrics.is_empty() {
-        props.insert(
-            "worsened_metrics".to_string(),
+        result.set_property(
+            "worsened_metrics",
             serde_json::to_value(&finding.worsened_metrics).unwrap_or(serde_json::Value::Null),
         );
     }
@@ -437,7 +712,7 @@ fn health_complexity_sarif_message(
 ) -> (&'static str, String) {
     let thresholds = finding.resolved_thresholds(&report.summary);
     match finding.exceeded {
-        ExceededThreshold::Cyclomatic => (
+        ExceededThreshold::Cyclomatic | ExceededThreshold::Both => (
             "fallow/high-cyclomatic-complexity",
             format!(
                 "'{}' has cyclomatic complexity {} (threshold: {})",
@@ -451,26 +726,16 @@ fn health_complexity_sarif_message(
                 finding.name, finding.cognitive, thresholds.max_cognitive,
             ),
         ),
-        ExceededThreshold::Both => (
-            "fallow/high-complexity",
-            format!(
-                "'{}' has cyclomatic complexity {} (threshold: {}) and cognitive complexity {} (threshold: {})",
-                finding.name,
-                finding.cyclomatic,
-                thresholds.max_cyclomatic,
-                finding.cognitive,
-                thresholds.max_cognitive,
-            ),
-        ),
         ExceededThreshold::Crap
         | ExceededThreshold::CyclomaticCrap
         | ExceededThreshold::CognitiveCrap
         | ExceededThreshold::All => {
             let crap = finding.crap.unwrap_or(0.0);
-            let coverage = finding
-                .coverage_pct
-                .map(|pct| format!(", coverage {pct:.0}%"))
-                .unwrap_or_default();
+            let coverage = match finding.coverage_pct {
+                Some(pct) => format!(", coverage {pct:.0}%"),
+                None if finding.crap_is_estimated() => ", estimated coverage".to_string(),
+                None => String::new(),
+            };
             (
                 "fallow/high-crap-score",
                 format!(
@@ -491,7 +756,7 @@ fn health_complexity_sarif_message(
 }
 
 fn append_refactoring_target_sarif_results(
-    sarif_results: &mut Vec<serde_json::Value>,
+    sarif_results: &mut SarifResultSink<'_>,
     report: &HealthReport,
     root: &Path,
 ) {
@@ -516,8 +781,37 @@ fn append_refactoring_target_sarif_results(
     }
 }
 
+/// One `note` per shallow directory, on its anchor file. The paths of the
+/// section are already relative to the root.
+fn append_shallow_directory_sarif_results(
+    sarif_results: &mut SarifResultSink<'_>,
+    report: &HealthReport,
+) {
+    let Some(ref section) = report.shallow_directories else {
+        return;
+    };
+    for dir in &section.directories {
+        let message = format!(
+            "{} is shallow: files outside it use {} interface items, and it hides {}",
+            normalize_uri(&dir.path.display().to_string()),
+            dir.shown_count,
+            dir.hidden_count,
+        );
+        let directory = normalize_uri(&dir.path.display().to_string());
+        let uri = encode_sarif_uri(&dir.anchor_file.display().to_string());
+        // The fingerprint reads the directory, not the anchor file, so a new
+        // first file of the directory keeps the alert identity.
+        let fingerprint =
+            crate::codeclimate_fingerprint_hash(&["fallow/shallow-directory", &directory]);
+        sarif_results.push(SarifFindingInput {
+            fingerprint: Some(fingerprint),
+            ..sarif_result("fallow/shallow-directory", "note", &message, &uri, None)
+        });
+    }
+}
+
 fn append_coverage_gap_sarif_results(
-    sarif_results: &mut Vec<serde_json::Value>,
+    sarif_results: &mut SarifResultSink<'_>,
     report: &HealthReport,
     root: &Path,
     snippets: &mut SourceSnippetCache,
@@ -551,20 +845,20 @@ fn append_coverage_gap_sarif_results(
             "Export '{}' is runtime-reachable but never referenced by test-reachable modules",
             item.export.export_name
         );
-        let source_snippet = snippets.line(&item.export.path, item.export.line);
-        sarif_results.push(sarif_result_with_snippet(
+        let source_snippet = snippets.line_text(&item.export.path, item.export.line);
+        sarif_results.push(SarifFindingInput::new(
             "fallow/untested-export",
             "warning",
             &message,
             &uri,
             Some((item.export.line, item.export.col + 1)),
-            source_snippet.as_deref(),
+            source_snippet,
         ));
     }
 }
 
 fn append_runtime_coverage_sarif_results(
-    sarif_results: &mut Vec<serde_json::Value>,
+    sarif_results: &mut SarifResultSink<'_>,
     production: &RuntimeCoverageReport,
     root: &Path,
     snippets: &mut SourceSnippetCache,
@@ -596,20 +890,20 @@ fn append_runtime_coverage_sarif_results(
             finding.verdict.human_label(),
             invocations_hint,
         );
-        let source_snippet = snippets.line(&finding.path, finding.line);
-        sarif_results.push(sarif_result_with_snippet(
+        let source_snippet = snippets.line_text(&finding.path, finding.line);
+        sarif_results.push(SarifFindingInput::new(
             rule_id,
             level,
             &message,
             &uri,
             Some((finding.line, 1)),
-            source_snippet.as_deref(),
+            source_snippet,
         ));
     }
 }
 
 fn append_coverage_intelligence_sarif_results(
-    sarif_results: &mut Vec<serde_json::Value>,
+    sarif_results: &mut SarifResultSink<'_>,
     intelligence: &CoverageIntelligenceReport,
     root: &Path,
     snippets: &mut SourceSnippetCache,
@@ -632,23 +926,23 @@ fn append_coverage_intelligence_sarif_results(
             "'{}' coverage intelligence verdict: {} ({}, signals: {})",
             identity, finding.verdict, finding.recommendation, signals,
         );
-        let source_snippet = snippets.line(&finding.path, finding.line);
-        let mut result = sarif_result_with_snippet(
+        let source_snippet = snippets.line_text(&finding.path, finding.line);
+        let mut result = SarifFindingInput::new(
             rule_id,
             level,
             &message,
             &uri,
             Some((finding.line, 1)),
-            source_snippet.as_deref(),
+            source_snippet,
         );
-        result["properties"] = serde_json::json!({
+        result.properties = Some(serde_json::json!({
             "coverage_intelligence_id": &finding.id,
             "verdict": finding.verdict,
             "recommendation": finding.recommendation,
             "confidence": finding.confidence,
             "signals": &finding.signals,
             "related_ids": &finding.related_ids,
-        });
+        }));
         sarif_results.push(result);
     }
 }
@@ -672,29 +966,47 @@ fn coverage_intelligence_rule_id(
     }
 }
 
-fn sarif_document(
-    sarif_results: &[serde_json::Value],
-    sarif_rules: &[serde_json::Value],
-) -> serde_json::Value {
-    build_sarif_document(SarifDocumentInput {
-        results: sarif_results,
-        rules: sarif_rules,
-        tool_version: env!("CARGO_PKG_VERSION"),
-    })
+const fn sarif_result<'a>(
+    rule_id: &'a str,
+    level: &'a str,
+    message: &'a str,
+    uri: &'a str,
+    region: Option<(u32, u32)>,
+) -> SarifFindingInput<'a> {
+    SarifFindingInput::new(rule_id, level, message, uri, region, None)
 }
 
-fn sarif_result(
-    rule_id: &str,
-    level: &str,
-    message: &str,
-    uri: &str,
-    region: Option<(u32, u32)>,
-) -> serde_json::Value {
-    sarif_result_with_snippet(rule_id, level, message, uri, region, None)
+/// The other instances of a clone group as SARIF `relatedLocations`. The
+/// `id` of each entry is the index of the instance in the group.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "line and column values are bounded by source size"
+)]
+fn clone_related_locations(
+    group: &CloneGroup,
+    own: usize,
+    root: &Path,
+) -> Vec<SarifRelatedLocation<'static>> {
+    group
+        .instances
+        .iter()
+        .enumerate()
+        .filter(|(position, _)| *position != own)
+        .map(|(position, instance)| {
+            let uri = relative_uri(&instance.file, root);
+            SarifRelatedLocation {
+                id: position,
+                message: format!("Copy at {uri}:{}", instance.start_line).into(),
+                uri,
+                start_line: instance.start_line as u32,
+                start_column: Some((instance.start_col + 1) as u32),
+            }
+        })
+        .collect()
 }
 
 fn relative_uri(path: &Path, root: &Path) -> String {
-    normalize_uri(
+    encode_sarif_uri(
         &path
             .strip_prefix(root)
             .unwrap_or(path)
@@ -708,7 +1020,7 @@ mod tests {
     use std::path::PathBuf;
 
     use crate::{SarifRuleInput, build_sarif_rule};
-    use fallow_types::duplicates::{CloneGroup, CloneInstance, DuplicationStats};
+    use fallow_types::duplication::{CloneGroup, CloneInstance, DuplicationStats};
 
     use super::*;
 
@@ -735,14 +1047,21 @@ mod tests {
                     start_col: 0,
                     end_col: 1,
                     fragment: "copy();".to_string(),
+                    added: None,
+                    token_end: None,
                 }],
                 token_count: 10,
                 line_count: 4,
                 similarity: None,
+                ..Default::default()
             }],
+            near_clone_groups: Vec::new(),
             clone_families: Vec::new(),
             mirrored_directories: Vec::new(),
+            range_marker_problems: Vec::new(),
+            stale_suppressions: Vec::new(),
             stats: DuplicationStats::default(),
+            test_harness_profile: None,
         };
 
         let sarif = build_grouped_duplication_sarif(&report, &root, &rule, |_| "src".to_string());
@@ -753,6 +1072,146 @@ mod tests {
                 ["uri"],
             "src/a.ts"
         );
+    }
+
+    #[test]
+    fn duplication_run_of_a_multi_run_document_has_the_duplication_shape() {
+        let root = PathBuf::from("/repo");
+        let instance = |file: &str| CloneInstance {
+            is_symlink: false,
+            file: root.join(file),
+            start_line: 2,
+            end_line: 5,
+            start_col: 0,
+            end_col: 1,
+            fragment: "copy();".to_string(),
+            added: None,
+            token_end: None,
+        };
+        let report = DuplicationReport {
+            clone_groups: vec![CloneGroup {
+                instances: vec![instance("src/a.ts"), instance("src/b.ts")],
+                token_count: 10,
+                line_count: 4,
+                similarity: None,
+                ..Default::default()
+            }],
+            ..DuplicationReport::default()
+        };
+        let input = DuplicationSarifInput {
+            report: &report,
+            root: &root,
+            rule_builder: &rule,
+            audit: None,
+        };
+
+        let mut runs = Vec::new();
+        extend_sarif_runs_with_duplication(&mut runs, input, "fallow/test/duplication/");
+
+        let duplication = build_duplication_sarif(&report, &root, &rule);
+        let mut expected = duplication["runs"][0].clone();
+        expected["automationDetails"] = serde_json::json!({ "id": "fallow/test/duplication/" });
+        assert_eq!(runs, vec![expected]);
+    }
+
+    fn two_copy_report(root: &std::path::Path) -> DuplicationReport {
+        let instance = |file: &str| CloneInstance {
+            is_symlink: false,
+            file: root.join(file),
+            start_line: 2,
+            end_line: 5,
+            start_col: 0,
+            end_col: 1,
+            fragment: "copy();".to_string(),
+            added: None,
+            token_end: None,
+        };
+        DuplicationReport {
+            clone_groups: vec![CloneGroup {
+                instances: vec![instance("src/a.ts"), instance("src/b.ts")],
+                token_count: 10,
+                line_count: 4,
+                similarity: None,
+                ..Default::default()
+            }],
+            ..DuplicationReport::default()
+        }
+    }
+
+    fn audit_duplication_run(
+        report: &DuplicationReport,
+        root: &std::path::Path,
+        grades: &[crate::CloneGroupSarifGrade],
+    ) -> serde_json::Value {
+        let mut runs = Vec::new();
+        extend_sarif_runs_with_duplication(
+            &mut runs,
+            DuplicationSarifInput {
+                report,
+                root,
+                rule_builder: &rule,
+                audit: Some(grades),
+            },
+            "fallow/test/duplication/",
+        );
+        runs.remove(0)
+    }
+
+    #[test]
+    fn audit_grade_sets_levels_and_links_the_other_copies() {
+        let root = PathBuf::from("/repo");
+        let report = two_copy_report(&root);
+        let grades = vec![crate::CloneGroupSarifGrade {
+            introduced: Some(true),
+            added: vec![Some(false), Some(true)],
+            levels: vec!["note", "error"],
+        }];
+        let run = audit_duplication_run(&report, &root, &grades);
+        let results = &run["results"];
+        assert_eq!(results[0]["level"], "note");
+        assert_eq!(results[1]["level"], "error");
+        assert_eq!(results[1]["properties"]["added"], true);
+        assert_eq!(results[1]["properties"]["introduced"], true);
+        assert_eq!(
+            results[1]["relatedLocations"][0]["physicalLocation"]["artifactLocation"]["uri"],
+            "src/a.ts"
+        );
+        assert_eq!(results[1]["relatedLocations"][0]["id"], 0);
+    }
+
+    #[test]
+    fn audit_grades_of_another_report_are_ignored() {
+        let root = PathBuf::from("/repo");
+        let report = two_copy_report(&root);
+        let grade = crate::CloneGroupSarifGrade {
+            introduced: Some(true),
+            added: vec![Some(false), Some(true)],
+            levels: vec!["note", "error"],
+        };
+        let run = audit_duplication_run(&report, &root, &[grade.clone(), grade]);
+        for index in 0..2 {
+            let result = &run["results"][index];
+            assert_eq!(result["level"], "warning", "result: {result}");
+            assert!(result.get("relatedLocations").is_none(), "result: {result}");
+        }
+    }
+
+    #[test]
+    fn duplication_run_is_skipped_without_clone_groups() {
+        let root = PathBuf::from("/repo");
+        let report = DuplicationReport::default();
+        let mut runs = Vec::new();
+        extend_sarif_runs_with_duplication(
+            &mut runs,
+            DuplicationSarifInput {
+                report: &report,
+                root: &root,
+                rule_builder: &rule,
+                audit: None,
+            },
+            "fallow/test/duplication/",
+        );
+        assert!(runs.is_empty());
     }
 
     fn sarif_message_violation(
@@ -786,6 +1245,7 @@ mod tests {
             contributions: Vec::new(),
             effective_thresholds: effective,
             threshold_source: effective.map(|_| crate::ThresholdSource::Override),
+            override_comment_line: None,
             max_file_lines: None,
         }
     }
@@ -828,5 +1288,59 @@ mod tests {
         );
         assert_eq!(crap_rule, "fallow/high-crap-score");
         assert!(crap_message.contains("threshold: 500.0"), "{crap_message}");
+    }
+
+    #[test]
+    fn sarif_crap_message_marks_estimated_coverage() {
+        let report = HealthReport::default();
+        let mut finding = sarif_message_violation(ExceededThreshold::Crap, None);
+        finding.coverage_source = Some(crate::CoverageSource::Estimated);
+        let (_, estimated) = health_complexity_sarif_message(&finding, &report);
+        assert!(
+            estimated.ends_with("cyclomatic 25, estimated coverage)"),
+            "{estimated}"
+        );
+
+        finding.coverage_source = Some(crate::CoverageSource::Istanbul);
+        finding.coverage_pct = Some(40.0);
+        let (_, measured) = health_complexity_sarif_message(&finding, &report);
+        assert!(
+            measured.ends_with("cyclomatic 25, coverage 40%)"),
+            "{measured}"
+        );
+    }
+
+    fn shallow_report(anchor: &str) -> HealthReport {
+        HealthReport {
+            shallow_directories: Some(crate::ShallowDirectoriesReport {
+                min_interface: 8,
+                total: 1,
+                directories: vec![crate::ShallowDirectoryFinding {
+                    path: PathBuf::from("src/utils"),
+                    anchor_file: PathBuf::from(anchor),
+                    shown_count: 9,
+                    shown_files: 2,
+                    hidden_count: 1,
+                    items: Vec::new(),
+                    more_items: 0,
+                    actions: Vec::new(),
+                }],
+            }),
+            ..HealthReport::default()
+        }
+    }
+
+    #[test]
+    fn a_new_anchor_file_keeps_the_shallow_directory_fingerprint() {
+        let fingerprint = |anchor: &str| {
+            let sarif = build_health_sarif(&shallow_report(anchor), Path::new("/project"), &rule);
+            let results = &sarif["runs"][0]["results"];
+            assert_eq!(
+                results[0]["locations"][0]["physicalLocation"]["artifactLocation"]["uri"],
+                anchor
+            );
+            results[0]["partialFingerprints"][crate::SARIF_FINGERPRINT_KEY].clone()
+        };
+        assert_eq!(fingerprint("src/utils/a.ts"), fingerprint("src/utils/0.ts"));
     }
 }

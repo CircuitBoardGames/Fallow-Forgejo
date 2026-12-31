@@ -20,8 +20,13 @@
 //!   expands: `watchee -f './src/**/*'` gives no entry point.
 //!
 //! The built-in test runners of the runtimes (`node --test`, `bun test`,
-//! `deno test`) and `borp` keep all their file arguments. The formatters and
-//! linters of `file_target_tools` and the task runners have their own rules.
+//! `deno test`) and `borp` keep all their file arguments. The `email`
+//! binary of React Email reads the templates of its `--dir` folder. The
+//! formatters and linters of `file_target_tools` and the task runners have
+//! their own rules.
+
+#[path = "react_email.rs"]
+pub(super) mod react_email;
 
 use super::{
     borp, file_target_tool_loaded_files, is_file_target_tool, looks_like_file_path, node_test,
@@ -94,6 +99,9 @@ const SCRIPT_EXTENSIONS: &[&str] = &[
 
 /// The characters that make an argument a glob.
 const GLOB_CHARS: &[char] = &['*', '?', '{'];
+
+/// The shells. A shell runs a script file, but it cannot run a directory.
+const SHELLS: &[&str] = &["sh", "bash", "zsh", "dash"];
 
 /// Every [`ScriptRuntime`].
 const SCRIPT_RUNTIMES: &[ScriptRuntime] = &[
@@ -188,12 +196,22 @@ const SCRIPT_RUNTIMES: &[ScriptRuntime] = &[
         inline_code_flags: &[],
     },
     ScriptRuntime {
-        names: &["sh", "bash", "zsh", "dash"],
+        names: SHELLS,
         subcommands: &[],
         value_flags: &["-c", "-o", "+o"],
         loading_flags: &[],
         inline_code_flags: &[],
     },
+];
+
+/// Shell utilities and file tools that only read, search, copy, move, delete,
+/// or change files. They run no
+/// file argument, so none of their arguments is an entry point
+/// (`cp ./README.md ./deno/lib`). `find` and `xargs` are absent: they can run
+/// another program.
+const FILE_UTILITIES: &[&str] = &[
+    "awk", "cat", "chmod", "chown", "cp", "echo", "grep", "head", "ln", "ls", "mkdir", "mv",
+    "rimraf", "rm", "rmdir", "sed", "sleep", "sort", "tail", "tee", "touch", "uniq", "wc",
 ];
 
 /// Programs that run, load, bundle, or compile every file argument that they
@@ -304,11 +322,17 @@ pub fn argument_entries<'a>(binary: &str, args: &[&'a str]) -> ArgumentEntries<'
     if is_file_target_tool(name) {
         return ArgumentEntries::Loaded(file_target_tool_loaded_files(name, args));
     }
+    if react_email::is_react_email(name) {
+        return ArgumentEntries::Loaded(react_email::template_globs(args));
+    }
     if let Some(runtime) = script_runtime(name) {
         return runtime_entry_args(name, runtime, args);
     }
     // An executable script file runs itself. Its arguments are data.
     if is_executable_script(binary) {
+        return ArgumentEntries::Listed(Vec::new());
+    }
+    if FILE_UTILITIES.contains(&name) {
         return ArgumentEntries::Listed(Vec::new());
     }
     // A program that fallow does not know can run a known program.
@@ -335,6 +359,39 @@ fn wrapped_program(args: &[&str]) -> Option<usize> {
         after_flag = token.starts_with('-') && token != "--" && !token.contains('=');
     }
     None
+}
+
+/// Return `true` when the file arguments of `binary` are modules that a
+/// script runtime runs (`node scripts/build`, `tsx -r ./setup.ts app.ts`),
+/// and not paths or filters that a file runner reads. `args` are the tokens
+/// after the binary.
+///
+/// A module argument resolves like Node resolves it: the exact file, a JS or
+/// TS extension, then the index file of a directory. A path argument never
+/// names the index file of a directory (issue #5370).
+#[must_use]
+pub fn runs_modules(binary: &str, args: &[&str]) -> bool {
+    matches!(argument_entries(binary, args), ArgumentEntries::Listed(_))
+        && listed_runs_modules(binary, args)
+}
+
+/// [`runs_modules`] for a command whose [`argument_entries`] are
+/// [`ArgumentEntries::Listed`]. A caller that already has those entries
+/// uses this function, so the arguments are not classified a second time.
+#[must_use]
+pub fn listed_runs_modules(binary: &str, args: &[&str]) -> bool {
+    let name = tool_name(binary);
+    if script_runtime(name).is_some() {
+        return !SHELLS.contains(&name);
+    }
+    // An executable script runs itself, and a file utility runs nothing.
+    if is_executable_script(binary) || FILE_UTILITIES.contains(&name) {
+        return false;
+    }
+    // Another program can run a known program (`time node x.js`). The
+    // entries of the outer command are the entries of that program, so they
+    // are also listed.
+    wrapped_program(args).is_some_and(|idx| listed_runs_modules(args[idx], &args[idx + 1..]))
 }
 
 /// Return `true` when `binary` runs or loads every file argument that it
@@ -376,7 +433,10 @@ fn is_executable_script(binary: &str) -> bool {
 /// Whether `token` names a program that has its own rules.
 fn is_known_program(token: &str) -> bool {
     let name = tool_name(token);
-    takes_file_arguments(name) || is_file_target_tool(name) || script_runtime(name).is_some()
+    takes_file_arguments(name)
+        || is_file_target_tool(name)
+        || script_runtime(name).is_some()
+        || react_email::is_react_email(name)
 }
 
 /// Return the file arguments of `binary` that become entry points.
@@ -385,26 +445,36 @@ fn is_known_program(token: &str) -> bool {
 /// arguments that the caller found. When `binary` is itself a file that a
 /// command wrapper runs (`varlock run -- ./worker.js`), that file stays an
 /// entry point.
-pub(super) fn entry_file_args(binary: &str, args: &[&str], file_args: Vec<String>) -> Vec<String> {
+///
+/// The `bool` is [`runs_modules`] for `binary` and `args`.
+pub(super) fn entry_file_args(
+    binary: &str,
+    args: &[&str],
+    file_args: Vec<String>,
+) -> (Vec<String>, bool) {
     let executable = file_args.first().filter(|file| file.as_str() == binary);
     let mut entries: Vec<String> = executable.cloned().into_iter().collect();
     match argument_entries(binary, args) {
-        ArgumentEntries::All => return file_args,
+        ArgumentEntries::All => return (file_args, false),
         ArgumentEntries::Literal => {
-            return file_args
+            let files = file_args
                 .into_iter()
                 .filter(|file| !is_glob(file))
                 .collect();
+            return (files, false);
         }
-        ArgumentEntries::Listed(listed) => entries.extend(
-            listed
-                .into_iter()
-                .filter(|token| looks_like_file_path(token))
-                .map(str::to_string),
-        ),
+        ArgumentEntries::Listed(listed) => {
+            entries.extend(
+                listed
+                    .into_iter()
+                    .filter(|token| looks_like_file_path(token))
+                    .map(str::to_string),
+            );
+            return (entries, listed_runs_modules(binary, args));
+        }
         ArgumentEntries::Loaded(loaded) => entries.extend(loaded),
     }
-    entries
+    (entries, false)
 }
 
 /// Return the script that `runtime` runs and the modules that its flags
@@ -450,6 +520,45 @@ fn runtime_entry_args<'a>(
         idx += 1;
     }
     ArgumentEntries::Listed(entries)
+}
+
+/// Return the code values of the inline code flags of `binary`
+/// (`node -e <code>`, `node --eval=<code>`). `args` are the tokens after
+/// the binary. A flag after the script goes to the script, so the walk
+/// stops at the script.
+pub(super) fn inline_code_values<'a>(binary: &str, args: &[&'a str]) -> Vec<&'a str> {
+    let Some(runtime) = script_runtime(tool_name(binary)) else {
+        return Vec::new();
+    };
+    let mut values = Vec::new();
+    let mut idx = 0;
+    while let Some(&token) = args.get(idx) {
+        if runtime.inline_code_flags.contains(&token) {
+            values.extend(args.get(idx + 1).copied());
+            idx += 2;
+            continue;
+        }
+        if let Some((flag, value)) = token.split_once('=')
+            && runtime.inline_code_flags.contains(&flag)
+        {
+            values.push(value);
+            idx += 1;
+            continue;
+        }
+        if let Some((width, _)) = loading_flag(runtime, token, args.get(idx + 1).copied()) {
+            idx += width;
+            continue;
+        }
+        if let Some(width) = flag_width(runtime, token) {
+            idx += width;
+            continue;
+        }
+        if is_script_candidate(token) {
+            break;
+        }
+        idx += 1;
+    }
+    values
 }
 
 /// Return `Some` when `token` is a loading flag of `runtime`: the number of
@@ -515,11 +624,43 @@ fn flag_width(runtime: &ScriptRuntime, token: &str) -> Option<usize> {
 mod tests {
     use super::super::parse_script;
 
+    /// A command wrapper also records the arguments of its child command, so
+    /// the repeated files count once, as in the script analysis.
     fn entries(script: &str) -> Vec<String> {
-        parse_script(script)
+        let mut files: Vec<String> = parse_script(script)
             .into_iter()
             .flat_map(|cmd| cmd.file_args)
-            .collect()
+            .collect();
+        super::super::retain_first_seen(&mut files);
+        files
+    }
+
+    #[test]
+    fn only_a_script_runtime_runs_its_arguments_as_modules() {
+        let runs = |script: &str| {
+            let tokens: Vec<&str> = script.split_whitespace().collect();
+            super::runs_modules(tokens[0], &tokens[1..])
+        };
+        for script in [
+            "node scripts/build",
+            "tsx -r ./setup.ts scripts/build",
+            "deno run scripts/build",
+            "time node scripts/build",
+            "infisical run -- tsx scripts/build",
+        ] {
+            assert!(runs(script), "`{script}` runs a module");
+        }
+        for script in [
+            "vitest run src/lib/",
+            "node --test test/",
+            "bun build ./src",
+            "bash scripts/deploy",
+            "./scripts/run.js node data/",
+            "cp src/lib dist/",
+            "my-codegen src/lib",
+        ] {
+            assert!(!runs(script), "`{script}` runs no module");
+        }
     }
 
     #[test]
@@ -611,6 +752,38 @@ mod tests {
     }
 
     #[test]
+    fn windows_switches_preserve_file_arguments_and_child_paths() {
+        for (script, expected) in [
+            (
+                r"start /D .\release\%npm_package_version%\win-unpacked STMng.exe",
+                &[][..],
+            ),
+            (
+                r#"CMD.exe /Q /S /E:ON /C start "Test App" /b /Wait /D./release /HIGH tools/app.js"#,
+                &["tools/app.js"],
+            ),
+            (
+                "xcopy ./assets/logo.svg out /I /S /EXCLUDE:list.txt",
+                &["./assets/logo.svg"],
+            ),
+            (
+                "robocopy ./src ./out /MIR /XD node_modules /MT:8",
+                &["./src", "./out"],
+            ),
+            (r#"start "assets/logo.svg""#, &["assets/logo.svg"]),
+            ("start /B /Data/tool.js", &["/Data/tool.js"]),
+            ("start /B node /D", &["/D"]),
+            ("cmd /C /X", &["/X"]),
+            (
+                "tool /X /WAIT /usr/bin/test.js",
+                &["/X", "/WAIT", "/usr/bin/test.js"],
+            ),
+        ] {
+            assert_eq!(entries(script), expected, "{script}");
+        }
+    }
+
+    #[test]
     fn unknown_program_keeps_literal_files_and_option_values() {
         for (script, expected) in [
             (
@@ -648,7 +821,7 @@ mod tests {
                 "serverless invoke local -f fn -p app/event.js --runtime node",
                 &["app/event.js"],
             ),
-            ("cp app/worker.js dist/node", &["app/worker.js"]),
+            ("my-copy app/worker.js dist/node", &["app/worker.js"]),
             (
                 "foo --target node app/x.js app/y.js",
                 &["app/x.js", "app/y.js"],

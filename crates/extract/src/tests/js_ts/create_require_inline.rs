@@ -16,7 +16,7 @@ fn loads(source: &str) -> Vec<String> {
 }
 
 fn package_references(source: &str) -> Vec<String> {
-    parse_source(source).package_path_references.to_vec()
+    parse_source(source).package_path_references().to_vec()
 }
 
 fn relative_references(source: &str) -> Vec<String> {
@@ -36,6 +36,7 @@ fn inline_call_loads_each_this_file_base() {
     for base in [
         "import.meta.url",
         "import.meta.filename",
+        "import.meta.path",
         "__filename",
         "fileURLToPath(import.meta.url)",
         "url.fileURLToPath(import.meta.url)",
@@ -276,6 +277,8 @@ fn another_base_records_nothing() {
         "const req = createRequire('/other/base');\nreq('sax');\nreq.resolve('sax');",
         "createRequire(import.meta.url, 'extra')('sax');",
         "createRequire(fileURLToPath(other))('sax');",
+        "createRequire(fileURLToPath(import.meta.filename))('sax');",
+        "createRequire(fileURLToPath(import.meta.path))('sax');",
     ] {
         let source = with_import(body);
         assert!(loads(&source).is_empty(), "load in {body}");

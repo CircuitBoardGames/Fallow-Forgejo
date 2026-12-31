@@ -23,6 +23,25 @@ pub(super) fn scan_bracket_section(source: &str, start: usize) -> Option<(&str, 
     scan_delimited_section(source, start, DelimitedSectionSpec::single(b'[', b']'))
 }
 
+/// Find the key after an each pattern. Comments may contain parentheses.
+pub(super) fn each_key_start(source: &str, mut index: usize) -> Option<usize> {
+    let bytes = source.as_bytes();
+    let mut state = DelimitedScanState::default();
+    while let Some(&byte) = bytes.get(index) {
+        if let Some(next) = state
+            .consume_context(bytes, index, byte)
+            .or_else(|| state.start_comment(bytes, index, byte))
+        {
+            index = next;
+        } else if byte == b'(' {
+            return Some(index);
+        } else {
+            index += 1;
+        }
+    }
+    None
+}
+
 /// Scan a parenthesized section `(...)` starting at the `(` at `start`, returning
 /// the inner text and the index just past the closing `)`. Quote- and
 /// nesting-aware, so a `)` inside a string or a nested `(...)` does not close
@@ -78,13 +97,13 @@ fn scan_delimited_section(
 
         match byte {
             b'\'' => {
-                state.in_single = true;
+                state = DelimitedScanState::Quote(b'\'');
             }
             b'"' => {
-                state.in_double = true;
+                state = DelimitedScanState::Quote(b'"');
             }
             b'`' => {
-                state.in_backtick = true;
+                state = DelimitedScanState::Quote(b'`');
             }
             b if b == spec.open_byte => nested_delimiters += 1,
             b if b == spec.close_byte => {
@@ -109,88 +128,42 @@ fn scan_delimited_section(
 }
 
 #[derive(Default)]
-struct DelimitedScanState {
-    in_single: bool,
-    in_double: bool,
-    in_backtick: bool,
-    escape: bool,
-    line_comment: bool,
-    block_comment: bool,
+enum DelimitedScanState {
+    #[default]
+    Code,
+    Quote(u8),
+    Escape(u8),
+    LineComment,
+    BlockComment,
 }
 
 impl DelimitedScanState {
     fn consume_context(&mut self, bytes: &[u8], index: usize, byte: u8) -> Option<usize> {
-        if self.line_comment {
-            if byte == b'\n' {
-                self.line_comment = false;
+        match *self {
+            Self::Code => return None,
+            Self::LineComment if byte == b'\n' => *self = Self::Code,
+            Self::BlockComment if byte == b'*' && bytes.get(index + 1) == Some(&b'/') => {
+                *self = Self::Code;
+                return Some(index + 2);
             }
-            return Some(index + 1);
+            Self::Escape(quote) => *self = Self::Quote(quote),
+            Self::Quote(quote) if byte == b'\\' => *self = Self::Escape(quote),
+            Self::Quote(quote) if byte == quote => *self = Self::Code,
+            _ => {}
         }
-        if self.block_comment {
-            return Some(self.consume_block_comment(bytes, index, byte));
-        }
-        if self.escape {
-            self.escape = false;
-            return Some(index + 1);
-        }
-        if self.in_single {
-            return Some(self.consume_single_quote(index, byte));
-        }
-        if self.in_double {
-            return Some(self.consume_double_quote(index, byte));
-        }
-        if self.in_backtick {
-            return Some(self.consume_backtick(index, byte));
-        }
-        None
+        Some(index + 1)
     }
 
     fn start_comment(&mut self, bytes: &[u8], index: usize, byte: u8) -> Option<usize> {
-        if byte == b'/' && bytes.get(index + 1) == Some(&b'/') {
-            self.line_comment = true;
-            return Some(index + 2);
+        if byte != b'/' {
+            return None;
         }
-        if byte == b'/' && bytes.get(index + 1) == Some(&b'*') {
-            self.block_comment = true;
-            return Some(index + 2);
-        }
-        None
-    }
-
-    fn consume_block_comment(&mut self, bytes: &[u8], index: usize, byte: u8) -> usize {
-        if byte == b'*' && bytes.get(index + 1) == Some(&b'/') {
-            self.block_comment = false;
-            index + 2
-        } else {
-            index + 1
-        }
-    }
-
-    fn consume_single_quote(&mut self, index: usize, byte: u8) -> usize {
-        if byte == b'\\' {
-            self.escape = true;
-        } else if byte == b'\'' {
-            self.in_single = false;
-        }
-        index + 1
-    }
-
-    fn consume_double_quote(&mut self, index: usize, byte: u8) -> usize {
-        if byte == b'\\' {
-            self.escape = true;
-        } else if byte == b'"' {
-            self.in_double = false;
-        }
-        index + 1
-    }
-
-    fn consume_backtick(&mut self, index: usize, byte: u8) -> usize {
-        if byte == b'\\' {
-            self.escape = true;
-        } else if byte == b'`' {
-            self.in_backtick = false;
-        }
-        index + 1
+        *self = match bytes.get(index + 1)? {
+            b'/' => Self::LineComment,
+            b'*' => Self::BlockComment,
+            _ => return None,
+        };
+        Some(index + 2)
     }
 }
 

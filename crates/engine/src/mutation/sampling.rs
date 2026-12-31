@@ -5,13 +5,20 @@ use std::collections::BTreeMap;
 use fallow_mutation::Operator;
 use sha2::{Digest, Sha256};
 
-use super::MutantDisposition;
-use super::plan::RankEntry;
+use super::{MutantDisposition, PlannedMutant};
+
+/// A mutant with the facts that only the ranking reads.
+pub(super) struct RankEntry {
+    /// True when the span of the mutant is on an added line of the diff.
+    pub(super) in_diff: bool,
+    pub(super) planned: PlannedMutant,
+}
 
 /// The rank of an operator when a line keeps only some of its mutants. Lower
 /// ranks stay. Relational, condition, arithmetic and logical mutants change
 /// behavior that tests usually check. Literal and structural mutants come
-/// after them.
+/// after them. The opt-in operators come last: they make more mutants that
+/// are equivalent or that any test kills.
 const fn productivity(operator: Operator) -> u8 {
     match operator {
         Operator::RelationalOperator => 0,
@@ -27,6 +34,19 @@ const fn productivity(operator: Operator) -> u8 {
         Operator::StringLiteral => 10,
         Operator::RegexLiteral => 11,
         Operator::RemovedChainLink => 12,
+        Operator::MethodExpression => 13,
+        Operator::CallExpression => 14,
+        Operator::ThrowStatement => 15,
+        Operator::SwitchCase => 16,
+        Operator::NullishFallback => 17,
+        Operator::RegexAssertion => 18,
+        Operator::RegexConstructor => 19,
+        Operator::ArrayLiteral => 20,
+        Operator::ObjectLiteral => 21,
+        Operator::BlockStatement => 22,
+        // Never sampled: see `sample_per_line`.
+        Operator::RevertedChange => 23,
+        Operator::Authored => 24,
     }
 }
 
@@ -48,7 +68,9 @@ fn id_hash(id: &str) -> u64 {
 pub(super) fn sample_per_line(mutants: &mut [RankEntry], per_line: usize) {
     let mut lines: BTreeMap<(String, u32), Vec<usize>> = BTreeMap::new();
     for (index, entry) in mutants.iter().enumerate() {
-        if entry.planned.disposition == MutantDisposition::Planned {
+        if entry.planned.disposition == MutantDisposition::Planned
+            && entry.planned.mutant.operator.policy() == fallow_mutation::MutantPolicy::Standard
+        {
             lines
                 .entry((entry.planned.file.clone(), entry.planned.mutant.line))
                 .or_default()
@@ -62,6 +84,7 @@ pub(super) fn sample_per_line(mutants: &mut [RankEntry], per_line: usize) {
         indices.sort_by_cached_key(|&index| {
             let mutant = &mutants[index].planned.mutant;
             (
+                mutant.in_logger_call,
                 productivity(mutant.operator),
                 id_hash(mutant.id.as_str()),
                 mutant.id.clone(),
@@ -77,8 +100,9 @@ pub(super) fn sample_per_line(mutants: &mut [RankEntry], per_line: usize) {
 mod tests {
     use fallow_mutation::MutationOptions;
 
+    use super::super::PlannedMutant;
     use super::super::layout::Layout;
-    use super::super::{PlannedMutant, plan::RankEntry};
+    use super::RankEntry;
     use super::*;
 
     /// One line with an arithmetic, a relational and a logical mutant, plus
@@ -87,9 +111,13 @@ mod tests {
         "export const f = (a: number, b: number): boolean => a + b > 3 && a < b;\n";
 
     fn entries(source: &str) -> Vec<RankEntry> {
+        entries_with(source, &MutationOptions::default())
+    }
+
+    fn entries_with(source: &str, options: &MutationOptions) -> Vec<RankEntry> {
         let layout = Layout::from_path("src/line.ts").expect("a TypeScript path");
         layout
-            .instrument(source, "src/line.ts", &MutationOptions::default())
+            .instrument(source, "src/line.ts", options)
             .expect("the source parses")
             .mutants
             .into_iter()
@@ -102,6 +130,8 @@ mod tests {
                     disposition: MutantDisposition::Planned,
                     function: None,
                     test_reach: None,
+                    constant_parameter: false,
+                    in_diff: true,
                 },
             })
             .collect()
@@ -115,6 +145,46 @@ mod tests {
             .collect();
         ids.sort();
         ids
+    }
+
+    /// A one-line function whose base body differs, with an arithmetic and a
+    /// `reverted-change` mutant on the line.
+    fn revert_entries() -> Vec<RankEntry> {
+        let options = MutationOptions {
+            operators: vec![Operator::ArithmeticOperator, Operator::RevertedChange],
+            base_source: Some(std::sync::Arc::from(
+                "export const f = (a: number): number => a * 2;\n",
+            )),
+            ..MutationOptions::default()
+        };
+        entries_with("export const f = (a: number): number => a + 1;\n", &options)
+    }
+
+    #[test]
+    fn a_reverted_change_mutant_takes_no_place_of_a_scored_mutant() {
+        let mut planned = revert_entries();
+        let operators: Vec<Operator> = planned
+            .iter()
+            .map(|entry| entry.planned.mutant.operator)
+            .collect();
+        assert_eq!(
+            operators,
+            vec![Operator::RevertedChange, Operator::ArithmeticOperator]
+        );
+        sample_per_line(&mut planned, 1);
+        assert!(
+            planned
+                .iter()
+                .all(|entry| entry.planned.disposition == MutantDisposition::Planned),
+            "the scored mutant keeps its place and the revert is never sampled out"
+        );
+        super::super::plan::rank(&mut planned, Some(1));
+        assert!(
+            planned
+                .iter()
+                .all(|entry| entry.planned.disposition == MutantDisposition::Planned),
+            "the revert does not count toward the mutant limit"
+        );
     }
 
     #[test]
@@ -173,5 +243,22 @@ mod tests {
             .collect();
         lines.sort_unstable();
         assert_eq!(lines, [1, 2]);
+    }
+
+    #[test]
+    fn sampling_keeps_non_logger_string_ahead_of_logger_string_on_one_line() {
+        let mut planned = entries(
+            "export const f = (logger: any) => { logger.debug(\"noise\"); return \"real\"; };\n",
+        );
+        // Restrict to the two StringLiteral mutants on line 1 to test the tie-break.
+        planned.retain(|entry| entry.planned.mutant.operator == Operator::StringLiteral);
+        assert_eq!(planned.len(), 2);
+        sample_per_line(&mut planned, 1);
+        let kept: Vec<&str> = planned
+            .iter()
+            .filter(|entry| entry.planned.disposition == MutantDisposition::Planned)
+            .map(|entry| entry.planned.mutant.original.as_str())
+            .collect();
+        assert_eq!(kept, ["\"real\""]);
     }
 }

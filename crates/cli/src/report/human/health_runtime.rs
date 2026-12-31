@@ -1,9 +1,9 @@
 use std::path::Path;
 
-use colored::Colorize;
+use crate::report::colorize::Colorize;
 
-use super::{MAX_FLAT_ITEMS, format_path, health::format_window, thousands};
-use crate::health::optimization_target::MIN_COGNITIVE_COST;
+use super::{MAX_FLAT_ITEMS, format_path, thousands};
+use crate::health::MIN_COGNITIVE_COST;
 use crate::report::format_display_path;
 
 pub(super) fn render_runtime_coverage(
@@ -50,13 +50,14 @@ fn render_runtime_summary(
         "Runtime coverage:".cyan().bold(),
         verdict
     ));
+    let total = thousands(production.summary.total_functions().unwrap_or_default());
     lines.push(format!(
-        "  {} tracked, {} hit, {} unhit, {} untracked ({:.1}% covered)",
+        "  {} tracked, {} hit, {} unhit, {} untracked ({})",
         thousands(production.summary.functions_tracked.unwrap_or_default()),
         thousands(production.summary.functions_hit),
         thousands(production.summary.functions_unhit.unwrap_or_default()),
         thousands(production.summary.functions_untracked),
-        production.summary.coverage_percent.unwrap_or_default(),
+        production.summary.coverage_qualifier(&total),
     ));
     if production.summary.trace_count > 0 || production.summary.period_days > 0 {
         lines.push(format!(
@@ -175,17 +176,11 @@ fn render_capture_quality_warning(
     if !quality.lazy_parse_warning {
         return;
     }
-    let instances = quality.instances_observed;
-    let instance_label = if instances == 1 {
-        "instance"
-    } else {
-        "instances"
-    };
-    let window = format_window(quality.window_seconds);
+    let source = capture_source(quality);
     lines.push(format!(
         "  {}",
         format!(
-            "note: short capture ({window} from {instances} {instance_label}); {:.1}% of functions untracked, lazy-parsed scripts may not appear.",
+            "note: short capture ({source}); {:.1}% of functions untracked, lazy-parsed scripts may not appear.",
             quality.untracked_ratio_percent,
         )
         .yellow()
@@ -206,16 +201,7 @@ fn render_upgrade_prompt(
     if !quality.lazy_parse_warning {
         return;
     }
-    let window = format_window(quality.window_seconds);
-    let instances = quality.instances_observed;
-    let instance_label = if instances == 1 {
-        "instance"
-    } else {
-        "instances"
-    };
-    lines.push(format!(
-        "  captured {window} from {instances} {instance_label}."
-    ));
+    lines.push(format!("  captured {}.", capture_source(quality)));
     lines.push(
         "  continuous monitoring over 30 days evaluates more paths and surfaces additional candidates the local capture missed."
             .to_owned(),
@@ -225,11 +211,43 @@ fn render_upgrade_prompt(
     );
 }
 
+/// The capture window and, when the source counts them, the instances:
+/// `6 h from 2 instances`, or `6 h` without an instance count.
+fn capture_source(quality: &fallow_output::RuntimeCoverageCaptureQuality) -> String {
+    let window = format_window(quality.window_seconds);
+    match quality.instances_observed {
+        Some(1) => format!("{window} from 1 instance"),
+        Some(instances) => format!("{window} from {instances} instances"),
+        None => window,
+    }
+}
+
+/// Format `seconds` as a human-readable window label like "12 min" or "6 h".
+///
+/// Used by both the terminal and markdown renderers so a multi-day window
+/// consistently reads as "N d" in both surfaces instead of diverging to
+/// "N h" in one of them.
+fn format_window(seconds: u64) -> String {
+    if seconds < 60 {
+        return format!("{seconds} s");
+    }
+    let minutes = seconds / 60;
+    if minutes < 120 {
+        return format!("{minutes} min");
+    }
+    let hours = minutes / 60;
+    if hours < 48 {
+        format!("{hours} h")
+    } else {
+        format!("{} d", hours / 24)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use fallow_output::{RuntimeCoverageCostBasis, RuntimeCoverageOptimizationTarget};
 
-    use super::{invocations_label, optimization_cost_suffix};
+    use super::{format_window, invocations_label, optimization_cost_suffix};
 
     fn target(
         cost_score: u64,
@@ -285,5 +303,14 @@ mod tests {
         assert_eq!(invocations_label(Some(0)), "0 invocations");
         assert_eq!(invocations_label(Some(1)), "1 invocation");
         assert_eq!(invocations_label(Some(2)), "2 invocations");
+    }
+
+    #[test]
+    fn format_window_labels() {
+        assert_eq!(format_window(30), "30 s");
+        assert_eq!(format_window(60), "1 min");
+        assert_eq!(format_window(720), "12 min");
+        assert_eq!(format_window(3600 * 3), "3 h");
+        assert_eq!(format_window(3600 * 24 * 3), "3 d");
     }
 }

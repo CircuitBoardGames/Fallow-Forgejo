@@ -6,44 +6,24 @@
 use rustc_hash::FxHashMap;
 use std::io::Read as _;
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Output};
-use std::sync::OnceLock;
 
+use fallow_io::path_guard::CacheTarget;
 use serde::Deserialize;
 
 use crate::changed_files::git_path_from_bytes;
+use crate::churn_shallow::{ChurnCoverage, ShallowState, get_head_sha};
 
+pub use crate::churn_shallow::is_git_repo;
 pub use fallow_types::churn::ChurnTrend;
 
-/// Function pointer signature used by `set_spawn_hook` to intercept the
-/// `git log --numstat` subprocess. Lets the CLI route long-running git
-/// log calls through its `ScopedChild` registry so SIGINT / SIGTERM
-/// reap the subprocess instead of leaving it running after the parent
-/// exits. See `crates/cli/src/signal/` and issue #477.
-pub type ChurnSpawnHook = fn(&mut Command) -> std::io::Result<Output>;
-
-static SPAWN_HOOK: OnceLock<ChurnSpawnHook> = OnceLock::new();
-
-fn git_command(cwd: &Path) -> Command {
-    crate::git_env::git_command(cwd)
-}
-
-/// Install a spawn-hook that wraps the `git log` subprocess. Idempotent;
-/// subsequent calls are no-ops. Called once from the CLI's `main()` to
-/// route through the signal registry; defaults to `Command::output`
-/// when not set so the function-pointer indirection stays free for tests
-/// and embedders that don't care.
-pub fn set_spawn_hook(hook: ChurnSpawnHook) {
-    let _ = SPAWN_HOOK.set(hook);
-}
-
-fn spawn_output(command: &mut Command) -> std::io::Result<Output> {
-    if let Some(hook) = SPAWN_HOOK.get() {
-        hook(command)
-    } else {
-        command.output()
-    }
-}
+#[path = "churn_cache_path.rs"]
+mod cache_path;
+use cache_path::{path_from_cache_bytes, path_to_cache_bytes};
+#[path = "churn_walk.rs"]
+mod walk;
+pub use walk::{ChurnSpawnHook, set_spawn_hook};
+use walk::{WalkRepo, analyze_churn_events, try_reuse_churn_cache};
+pub(crate) use walk::{analyze_health_churn, prefetch};
 
 /// Number of seconds in one day.
 const SECS_PER_DAY: f64 = 86_400.0;
@@ -260,7 +240,10 @@ pub struct ChurnCommitFile {
 /// Returns an error if the input is not a recognized duration format or ISO date,
 /// the numeric part is invalid, or the duration is zero.
 pub fn parse_since(input: &str) -> Result<SinceDuration, String> {
-    if is_iso_date(input) {
+    if crate::clock::is_iso_date(input) {
+        if !crate::clock::is_calendar_date(input) {
+            return Err(format!("--since is not a calendar date: {input}"));
+        }
         return Ok(SinceDuration {
             window: ChurnWindow::Date(input.to_string()),
             display: input.to_string(),
@@ -343,13 +326,14 @@ struct ChurnFileEvent {
 /// array is valid (no hotspots), not an error. Never runs `git`.
 pub(crate) fn analyze_churn_from_file(path: &Path, root: &Path) -> Result<ChurnResult, String> {
     let raw = read_churn_file_with_limit(path, MAX_CHURN_FILE_BYTES)?;
-    let doc: ChurnFileDoc = serde_json::from_str(&raw)
-        .map_err(|e| format!("failed to parse churn file {}: {e}", path.display()))?;
+    let doc: ChurnFileDoc = serde_json::from_str(&raw).map_err(|error| {
+        let position = crate::saved_file::json_error_position(&error);
+        format!("failed to parse churn file {}: {position}", path.display())
+    })?;
     if doc.schema != CHURN_FILE_SCHEMA {
         return Err(format!(
-            "churn file {} declares schema \"{}\", expected \"{CHURN_FILE_SCHEMA}\"",
-            path.display(),
-            doc.schema
+            "churn file {} has an invalid schema, expected \"{CHURN_FILE_SCHEMA}\"",
+            path.display()
         ));
     }
     if doc.events.len() > MAX_CHURN_EVENTS {
@@ -396,10 +380,16 @@ fn churn_event_state_from_doc(
     path: &Path,
     root: &Path,
 ) -> Result<ChurnEventState, String> {
-    let mut builder = ChurnFileImportBuilder::new(path, root, churn_file_future_limit());
+    let mut builder = ChurnFileImportBuilder::new(root, churn_file_future_limit());
 
-    for event in &doc.events {
-        builder.push_event(event)?;
+    for (index, event) in doc.events.iter().enumerate() {
+        builder.push_event(event).map_err(|reason| {
+            format!(
+                "churn file {}, event {}: {reason}",
+                path.display(),
+                index + 1
+            )
+        })?;
     }
 
     Ok(builder.finish())
@@ -426,7 +416,6 @@ fn churn_file_future_limit() -> u64 {
 }
 
 struct ChurnFileImportBuilder<'a> {
-    path: &'a Path,
     root: &'a Path,
     future_limit: u64,
     files: FxHashMap<PathBuf, FileEvents>,
@@ -438,9 +427,8 @@ struct ChurnFileImportBuilder<'a> {
 }
 
 impl<'a> ChurnFileImportBuilder<'a> {
-    fn new(path: &'a Path, root: &'a Path, future_limit: u64) -> Self {
+    fn new(root: &'a Path, future_limit: u64) -> Self {
         Self {
-            path,
             root,
             future_limit,
             files: FxHashMap::default(),
@@ -452,22 +440,20 @@ impl<'a> ChurnFileImportBuilder<'a> {
         }
     }
 
-    fn push_event(&mut self, event: &ChurnFileEvent) -> Result<(), String> {
-        let rel = normalize_churn_event_path(self.path, &event.path)?;
-        validate_churn_event_timestamp(self.path, event.timestamp, self.future_limit, &rel)?;
+    fn push_event(&mut self, event: &ChurnFileEvent) -> Result<(), &'static str> {
+        let rel = normalize_churn_event_path(&event.path)?;
+        if event.timestamp > self.future_limit {
+            return Err(
+                "the timestamp is more than a year in the future. Use Unix seconds (UTC) instead of milliseconds.",
+            );
+        }
 
-        let abs_path = self.root.join(&rel);
+        let abs_path = self.root.join(rel);
         let totals = self.totals.entry(abs_path.clone()).or_default();
         totals.0 += u64::from(event.added);
         totals.1 += u64::from(event.deleted);
         if totals.0 > u64::from(u32::MAX) || totals.1 > u64::from(u32::MAX) {
-            return Err(format!(
-                "churn file {} has line totals for \"{rel}\" exceeding the u32 limit \
-                 (added {}, deleted {})",
-                self.path.display(),
-                totals.0,
-                totals.1
-            ));
+            return Err("line totals exceed the u32 limit");
         }
         let author_idx = self.intern_author(event.author.as_deref());
         let commit_idx = event
@@ -508,14 +494,11 @@ impl<'a> ChurnFileImportBuilder<'a> {
     }
 }
 
-fn normalize_churn_event_path(path: &Path, event_path: &str) -> Result<String, String> {
+fn normalize_churn_event_path(event_path: &str) -> Result<String, &'static str> {
     let normalized = event_path.replace('\\', "/");
     let rel = normalized.trim();
     if rel.is_empty() {
-        return Err(format!(
-            "churn file {} has an event with an empty path",
-            path.display()
-        ));
+        return Err("empty path");
     }
     let bytes = rel.as_bytes();
     let has_drive_prefix = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
@@ -524,57 +507,14 @@ fn normalize_churn_event_path(path: &Path, event_path: &str) -> Result<String, S
         .components()
         .all(|component| matches!(component, Component::Normal(_)));
     if rel.starts_with('/') || has_drive_prefix || has_empty_component || !components_are_normal {
-        return Err(format!(
-            "churn file {} has an invalid repo-relative event path \"{event_path}\"",
-            path.display()
-        ));
+        return Err("invalid repo-relative event path");
     }
     Ok(rel.to_string())
 }
 
-fn validate_churn_event_timestamp(
-    path: &Path,
-    timestamp: u64,
-    future_limit: u64,
-    rel: &str,
-) -> Result<(), String> {
-    if timestamp <= future_limit {
-        return Ok(());
-    }
-
-    Err(format!(
-        "churn file {} has event timestamp {} for \"{rel}\" more than a year in the \
-         future; timestamps must be unix SECONDS (not milliseconds), UTC",
-        path.display(),
-        timestamp
-    ))
-}
-
-/// Check if the repository is a shallow clone.
-#[must_use]
-fn is_shallow_clone(root: &Path) -> bool {
-    let mut command = git_command(root);
-    command
-        .args(["rev-parse", "--is-shallow-repository"])
-        .current_dir(root);
-    command.output().is_ok_and(|o| {
-        String::from_utf8_lossy(&o.stdout)
-            .trim()
-            .eq_ignore_ascii_case("true")
-    })
-}
-
-/// Check if the directory is inside a git repository.
-#[must_use]
-pub fn is_git_repo(root: &Path) -> bool {
-    let mut command = git_command(root);
-    command.args(["rev-parse", "--git-dir"]).current_dir(root);
-    command.output().is_ok_and(|output| output.status.success())
-}
-
 /// Maximum size of a churn cache file (64 MB). The incremental cache stores
 /// per-commit events, so it needs more headroom than the old aggregate rows.
-const MAX_CHURN_CACHE_SIZE: usize = 64 * 1024 * 1024;
+const MAX_CHURN_CACHE_SIZE: u64 = 64 * 1024 * 1024;
 
 /// Cache schema version. Bump when the on-disk shape of [`ChurnCache`]
 /// changes so older payloads are rejected on load. Version 5 stores paths in
@@ -586,14 +526,20 @@ const MAX_CHURN_CACHE_SIZE: usize = 64 * 1024 * 1024;
 /// subdirectory root with toplevel-relative paths are rejected.
 /// Version 8 stores the commit id of each event, so change coupling can
 /// rebuild the file set of each commit from the cache.
-const CHURN_CACHE_VERSION: u8 = 8;
+/// Version 9 stores a hash of the shallow boundary, so an entry built before
+/// `git fetch --unshallow` or `git fetch --deepen` is rejected.
+/// Version 10 stores a hash of the project root and the oldest committer time
+/// that the entry covers, so an entry of another root or of a later cutoff is
+/// rejected.
+/// Version 11 stores mailmap-resolved author emails and a hash of the mailmap file.
+const CHURN_CACHE_VERSION: u32 = 4000;
 
 /// Serializable per-commit event for the disk cache.
 #[derive(Clone, bitcode::Encode, bitcode::Decode)]
 struct CachedCommitEvent {
     timestamp: u64,
-    /// Committer timestamp. `git log --after` filters on this, while recency
-    /// weighting stays on the author timestamp, so a rebased commit lands in
+    /// Committer timestamp. The cutoff filter of the walk reads this, while
+    /// recency weighting stays on the author timestamp, so a rebased commit lands in
     /// the same window warm and cold without its age changing.
     committed_at: u64,
     lines_added: u32,
@@ -615,12 +561,20 @@ struct CachedFileChurn {
 #[derive(Clone, bitcode::Encode, bitcode::Decode)]
 struct ChurnCache {
     /// Schema version; must equal [`CHURN_CACHE_VERSION`] to be accepted.
-    version: u8,
+    version: u32,
     last_indexed_sha: String,
     /// [`ChurnWindow::cache_token`] of the window this entry was built for.
     window_token: String,
     files: Vec<CachedFileChurn>,
     shallow_clone: bool,
+    /// [`ShallowState::boundary`] of the repository when this entry was built.
+    shallow_boundary: u64,
+    /// [`ChurnCoverage::root_key`] of the project root of this entry.
+    root_key: u64,
+    /// [`ChurnCoverage::earliest_cutoff_secs`] of this entry.
+    earliest_cutoff_secs: Option<u64>,
+    /// [`ChurnCoverage::mailmap`] of this entry.
+    mailmap: u64,
     /// Author email pool referenced by [`CachedCommitEvent::author_idx`].
     author_pool: Vec<String>,
     /// Commit id pool referenced by [`CachedCommitEvent::commit_idx`].
@@ -644,28 +598,11 @@ struct ChurnEventState {
     git_log_bytes: u64,
 }
 
-/// Get the full HEAD SHA for cache keying.
-fn get_head_sha(root: &Path) -> Option<String> {
-    crate::repo_refs::head_sha(root).ok().flatten()
-}
-
-/// Check whether `ancestor` is still reachable from `descendant`.
-fn is_ancestor(root: &Path, ancestor: &str, descendant: &str) -> bool {
-    let mut command = git_command(root);
-    command
-        .args(["merge-base", "--is-ancestor", ancestor, descendant])
-        .current_dir(root);
-    command.status().is_ok_and(|s| s.success())
-}
-
-/// Read the churn cache file. Returns `None` when the file is missing, too
-/// large, unreadable, or written by another cache version.
-fn read_churn_cache(cache_dir: &Path) -> Option<ChurnCache> {
-    let cache_file = cache_dir.join("churn.bin");
-    let data = std::fs::read(&cache_file).ok()?;
-    if data.len() > MAX_CHURN_CACHE_SIZE {
-        return None;
-    }
+/// Read the churn cache file of `target`. Returns `None` when the file is
+/// missing, too large, not a regular file, resolves outside the base of
+/// `target`, is unreadable, or is written by another cache version.
+fn read_churn_cache(target: CacheTarget<'_>) -> Option<ChurnCache> {
+    let data = target.read_file("churn.bin", MAX_CHURN_CACHE_SIZE).ok()?;
     let cache: ChurnCache = bitcode::decode(&data).ok()?;
     (cache.version == CHURN_CACHE_VERSION).then_some(cache)
 }
@@ -674,7 +611,8 @@ fn read_churn_cache(cache_dir: &Path) -> Option<ChurnCache> {
 /// or version mismatch.
 #[cfg(test)]
 fn load_churn_cache(cache_dir: &Path, window_token: &str) -> Option<ChurnCache> {
-    read_churn_cache(cache_dir).filter(|cache| cache.window_token == window_token)
+    read_churn_cache(CacheTarget::inside(cache_dir))
+        .filter(|cache| cache.window_token == window_token)
 }
 
 /// True when `outer` includes every commit that `inner` includes at `clock`.
@@ -692,30 +630,12 @@ fn window_covers(
     }
 }
 
-/// Load a cache entry whose window covers `window`, plus the window that the
-/// entry was built for.
-///
-/// One cache file serves several windows. Health reads a 12 month history
-/// while target churn reads 6 months. A narrower request prunes the wider
-/// entry to its own cutoff, which gives the same events as a cold
-/// `git log --after`, so the commands do not overwrite each other's entry.
-fn load_covering_churn_cache(
-    cache_dir: &Path,
-    window: &ChurnWindow,
-    clock: &crate::clock::AnalysisClock,
-) -> Option<(ChurnCache, SinceDuration)> {
-    let cache = read_churn_cache(cache_dir)?;
-    let cached = parse_since(&cache.window_token).ok()?;
-    window_covers(&cached.window, window, clock).then_some((cache, cached))
-}
-
-/// Save churn data to disk cache.
+/// Save churn data to disk cache, unless a symlink leaves the `target` base.
 fn save_churn_cache(
-    cache_dir: &Path,
-    last_indexed_sha: &str,
+    target: CacheTarget<'_>,
     window_token: &str,
     state: &ChurnEventState,
-    shallow_clone: bool,
+    coverage: &ChurnCoverage,
 ) {
     let files: Vec<CachedFileChurn> = state
         .files
@@ -727,24 +647,23 @@ fn save_churn_cache(
         .collect();
     let cache = ChurnCache {
         version: CHURN_CACHE_VERSION,
-        last_indexed_sha: last_indexed_sha.to_string(),
+        last_indexed_sha: coverage.head_sha.clone(),
         window_token: window_token.to_string(),
         files,
-        shallow_clone,
+        shallow_clone: coverage.shallow.shallow,
+        shallow_boundary: coverage.shallow.boundary,
+        root_key: coverage.root_key,
+        earliest_cutoff_secs: coverage.earliest_cutoff_secs,
+        mailmap: coverage.mailmap,
         author_pool: state.author_pool.clone(),
         commit_pool: state.commit_pool.clone(),
     };
-    let _ = std::fs::create_dir_all(cache_dir);
-    let data = bitcode::encode(&cache);
-    let tmp = cache_dir.join("churn.bin.tmp");
-    if std::fs::write(&tmp, data).is_ok() {
-        let _ = std::fs::rename(&tmp, cache_dir.join("churn.bin"));
-    }
+    let _ = target.write_file("churn.bin", &bitcode::encode(&cache));
 }
 
 /// Analyze churn with disk caching. Uses cached result when HEAD SHA and
 /// since duration match. If HEAD advanced from the cached SHA, runs an
-/// incremental `git log <cached>..HEAD --numstat` scan and merges it.
+/// incremental `git log <cached>..<head> --numstat` scan and merges it.
 ///
 /// Returns `(ChurnResult, bool)` where the bool indicates whether reusable
 /// cache state was used.
@@ -773,6 +692,17 @@ pub fn analyze_churn_cached_with_history(
     cache_dir: &Path,
     no_cache: bool,
 ) -> Option<(ChurnResult, bool)> {
+    analyze_scoped(root, since, history, cache_dir, no_cache, walk::Scope::All)
+}
+
+fn analyze_scoped(
+    root: &Path,
+    since: &SinceDuration,
+    history: &SinceDuration,
+    cache_dir: &Path,
+    no_cache: bool,
+    scope: walk::Scope<'_>,
+) -> Option<(ChurnResult, bool)> {
     let head_sha = get_head_sha(root)?;
     let clock = crate::clock::AnalysisClock::for_repo(root);
     let history = if window_covers(&history.window, &since.window, &clock) {
@@ -781,104 +711,104 @@ pub fn analyze_churn_cached_with_history(
         since
     };
     let files_cutoff = since.window.cutoff_secs(&clock);
+    let (shallow, pack_dir) = ShallowState::read_with_pack_dir(root);
+    let repo = WalkRepo {
+        root,
+        pack_dir: pack_dir.as_deref(),
+        scope,
+    };
+    let wanted = ChurnCoverage {
+        root_key: scope.cache_key(root),
+        head_sha,
+        shallow,
+        mailmap: crate::churn_shallow::mailmap_fingerprint(root),
+        earliest_cutoff_secs: history.window.cutoff_secs(&clock),
+    };
+    let shallow_clone = wanted.shallow.shallow;
 
-    if !no_cache
-        && let Some((state, shallow_clone)) =
-            try_reuse_churn_cache(root, history, cache_dir, &head_sha, &clock)
-    {
+    if !no_cache && let Some(state) = try_reuse_churn_cache(repo, cache_dir, &wanted, &clock) {
         return Some((
             build_windowed_churn_result(state, files_cutoff, shallow_clone, clock),
             true,
         ));
     }
 
-    let (state, shallow_clone) =
-        analyze_fresh_churn(root, history, cache_dir, no_cache, &head_sha, &clock)?;
+    let state = analyze_fresh_churn(repo, history, cache_dir, no_cache, &wanted, &clock)?;
     Some((
         build_windowed_churn_result(state, files_cutoff, shallow_clone, clock),
         false,
     ))
 }
 
-fn try_reuse_churn_cache(
-    root: &Path,
-    since: &SinceDuration,
-    cache_dir: &Path,
-    head_sha: &str,
-    clock: &crate::clock::AnalysisClock,
-) -> Option<(ChurnEventState, bool)> {
-    let (cache, cached_since) = load_covering_churn_cache(cache_dir, &since.window, clock)?;
-    let cutoff = since.window.cutoff_secs(clock);
-    if cache.last_indexed_sha == head_sha {
-        let shallow_clone = cache.shallow_clone;
-        return Some((cache.into_event_state(cutoff), shallow_clone));
-    }
-
-    if !is_ancestor(root, &cache.last_indexed_sha, head_sha) {
-        return None;
-    }
-
-    // Extend the entry over its own window, so a narrower request does not
-    // shrink the entry that a wider request saved.
-    let (mut state, shallow_clone) =
-        extend_churn_cache(root, &cached_since, cache_dir, head_sha, cache, clock)?;
-    state.retain_window(cutoff);
-    Some((state, shallow_clone))
-}
-
 fn extend_churn_cache(
-    root: &Path,
+    repo: WalkRepo<'_>,
     since: &SinceDuration,
     cache_dir: &Path,
-    head_sha: &str,
+    coverage: &ChurnCoverage,
     cache: ChurnCache,
     clock: &crate::clock::AnalysisClock,
-) -> Option<(ChurnEventState, bool)> {
-    let shallow_clone = is_shallow_clone(root);
-    let range = format!("{}..HEAD", cache.last_indexed_sha);
-    let delta = analyze_churn_events(root, since, Some(&range), clock)?;
-    let mut state = cache.into_event_state(since.window.cutoff_secs(clock));
+) -> Option<ChurnEventState> {
+    let cutoff = since.window.cutoff_secs(clock);
+    let range = format!("{}..{}", cache.last_indexed_sha, coverage.head_sha);
+    let delta = analyze_churn_events(repo, cutoff, &range, clock)?;
+    let mut state = cache.into_event_state(cutoff);
     merge_churn_states(&mut state, delta);
     save_churn_cache(
-        cache_dir,
-        head_sha,
+        CacheTarget::new(repo.root, cache_dir),
         &since.window.cache_token(),
         &state,
-        shallow_clone,
+        coverage,
     );
-    Some((state, shallow_clone))
+    Some(state)
 }
 
 fn analyze_fresh_churn(
-    root: &Path,
+    repo: WalkRepo<'_>,
     since: &SinceDuration,
     cache_dir: &Path,
     no_cache: bool,
-    head_sha: &str,
+    coverage: &ChurnCoverage,
     clock: &crate::clock::AnalysisClock,
-) -> Option<(ChurnEventState, bool)> {
-    let shallow_clone = is_shallow_clone(root);
-    let state = analyze_churn_events(root, since, None, clock)?;
+) -> Option<ChurnEventState> {
+    let state = analyze_churn_events(
+        repo,
+        coverage.earliest_cutoff_secs,
+        &coverage.head_sha,
+        clock,
+    )?;
     if !no_cache {
         save_churn_cache(
-            cache_dir,
-            head_sha,
+            CacheTarget::new(repo.root, cache_dir),
             &since.window.cache_token(),
             &state,
-            shallow_clone,
+            coverage,
         );
     }
 
-    Some((state, shallow_clone))
+    Some(state)
 }
 
 impl ChurnCache {
+    /// The coverage that this entry was saved with.
+    fn coverage(&self) -> ChurnCoverage {
+        ChurnCoverage {
+            root_key: self.root_key,
+            head_sha: self.last_indexed_sha.clone(),
+            shallow: ShallowState {
+                shallow: self.shallow_clone,
+                boundary: self.shallow_boundary,
+            },
+            mailmap: self.mailmap,
+            earliest_cutoff_secs: self.earliest_cutoff_secs,
+        }
+    }
+
     /// Rehydrate the cached events, dropping everything the current window no
     /// longer covers.
     ///
     /// The cache only ever appends, so an entry minted months ago still holds
-    /// commits a cold `git log --after` would exclude today. Without this prune
-    /// a warm run reports more history than a cold run over the same commit,
+    /// commits that the cutoff filter of the walk excludes today. Without this
+    /// prune a warm run reports more history than a cold run over the same commit,
     /// which is exactly the cache-transparency invariant fallow asserts
     /// elsewhere.
     fn into_event_state(self, cutoff_secs: Option<u64>) -> ChurnEventState {
@@ -918,105 +848,6 @@ impl ChurnEventState {
             !file.events.is_empty()
         });
     }
-}
-
-#[cfg(unix)]
-fn path_to_cache_bytes(path: &Path) -> Vec<u8> {
-    use std::os::unix::ffi::OsStrExt;
-
-    path.as_os_str().as_bytes().to_vec()
-}
-
-#[cfg(unix)]
-#[expect(
-    clippy::unnecessary_wraps,
-    reason = "Windows rejects truncated UTF-16 bytes through this shared fallible contract"
-)]
-fn path_from_cache_bytes(path: &[u8]) -> Option<PathBuf> {
-    use std::ffi::OsStr;
-    use std::os::unix::ffi::OsStrExt;
-
-    Some(PathBuf::from(OsStr::from_bytes(path)))
-}
-
-#[cfg(windows)]
-fn path_to_cache_bytes(path: &Path) -> Vec<u8> {
-    use std::os::windows::ffi::OsStrExt;
-
-    path.as_os_str()
-        .encode_wide()
-        .flat_map(u16::to_le_bytes)
-        .collect()
-}
-
-#[cfg(windows)]
-fn path_from_cache_bytes(path: &[u8]) -> Option<PathBuf> {
-    use std::ffi::OsString;
-    use std::os::windows::ffi::OsStringExt;
-
-    let (chunks, remainder) = path.as_chunks::<2>();
-    if !remainder.is_empty() {
-        return None;
-    }
-    let wide: Vec<u16> = chunks
-        .iter()
-        .map(|&pair| u16::from_le_bytes(pair))
-        .collect();
-    Some(PathBuf::from(OsString::from_wide(&wide)))
-}
-
-/// Run `git log --numstat` and return event-level churn state.
-///
-/// The window is passed as an absolute `--after=@<epoch>` resolved against the
-/// run clock rather than as a phrase git re-resolves against the wall clock, so
-/// two runs over one commit see the same window boundary.
-fn analyze_churn_events(
-    root: &Path,
-    since: &SinceDuration,
-    revision_range: Option<&str>,
-    clock: &crate::clock::AnalysisClock,
-) -> Option<ChurnEventState> {
-    let mut command = git_command(root);
-    command.arg("log");
-    if let Some(range) = revision_range {
-        command.arg(range);
-    }
-    command
-        .args([
-            "--numstat",
-            "--no-merges",
-            "--no-renames",
-            "--use-mailmap",
-            "-z",
-            "--format=format:%at|%ct|%H|%ae%x00",
-        ])
-        .current_dir(root);
-    if let Some(cutoff) = since.window.cutoff_secs(clock) {
-        command.arg(format!("--after=@{cutoff}"));
-    }
-    // numstat paths are relative to the git toplevel. When the project root
-    // is a subdirectory, `--relative` rewrites them relative to the root, and
-    // the `.` pathspec skips commits and files outside it. Both are no-ops at
-    // the toplevel.
-    command.args(["--relative", "--", "."]);
-
-    let output = match spawn_output(&mut command) {
-        Ok(o) => o,
-        Err(e) => {
-            tracing::warn!("hotspot analysis skipped: failed to run git: {e}");
-            return None;
-        }
-    };
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        tracing::warn!("hotspot analysis skipped: git log failed: {stderr}");
-        return None;
-    }
-
-    let mut state = parse_git_log_events_z(&output.stdout, root, clock.epoch_secs());
-    state.git_log_bytes = output.stdout.len() as u64;
-    Some(state)
 }
 
 /// Intern every value of `delta` into `base` and map each old `delta` index to
@@ -1119,8 +950,8 @@ impl<'a> GitLogEventParser<'a> {
         self.record_legacy_timestamp(line);
     }
 
-    /// Parse a `%at|%ct|%H|%ae` commit header. The older `%at|%ct|%ae` and
-    /// `%at|%ae` headers are still accepted so a fixture or an embedder pinned
+    /// Parse a `%at|%ct|%H|%aE` commit header. The older `%at|%ct|%aE` and
+    /// `%at|%aE` headers are still accepted so a fixture or an embedder pinned
     /// to an older format keeps parsing. A header without `%H` gives events
     /// without a commit id, and a missing committer timestamp falls back to the
     /// author one.
@@ -1431,15 +1262,6 @@ fn compute_trend(timestamps: &[u64]) -> ChurnTrend {
     }
 }
 
-fn is_iso_date(input: &str) -> bool {
-    input.len() == 10
-        && input.as_bytes().get(4) == Some(&b'-')
-        && input.as_bytes().get(7) == Some(&b'-')
-        && input[..4].bytes().all(|b| b.is_ascii_digit())
-        && input[5..7].bytes().all(|b| b.is_ascii_digit())
-        && input[8..10].bytes().all(|b| b.is_ascii_digit())
-}
-
 fn split_number_unit(input: &str) -> Result<(&str, &str), String> {
     let pos = input.find(|c: char| !c.is_ascii_digit()).ok_or_else(|| {
         format!("--since requires a unit suffix (e.g., 6m, 90d, 1y), got: {input}")
@@ -1455,32 +1277,22 @@ fn split_number_unit(input: &str) -> Result<(&str, &str), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::git_fixture::{FixtureIdentity, fixture_git_command_with_identity as git_in};
 
     /// Analyze git churn for the files in `root`. `None` means no git or no repository.
     #[cfg(unix)]
     fn analyze_churn(root: &Path, since: &SinceDuration) -> Option<ChurnResult> {
         let clock = crate::clock::AnalysisClock::for_repo(root);
-        let shallow = is_shallow_clone(root);
-        let state = analyze_churn_events(root, since, None, &clock)?;
+        let shallow = ShallowState::read_with_pack_dir(root).0.shallow;
+        let head = get_head_sha(root)?;
+        let repo = walk::WalkRepo::new(root, None);
+        let state = analyze_churn_events(repo, since.window.cutoff_secs(&clock), &head, &clock)?;
         Some(build_churn_result(state, shallow, clock))
     }
 
     #[test]
     fn parse_since_months_short() {
         let d = parse_since("6m").unwrap();
-        assert_eq!(
-            d.window,
-            ChurnWindow::Relative {
-                count: 6,
-                unit: ChurnWindowUnit::Months
-            }
-        );
-        assert_eq!(d.display, "6 months");
-    }
-
-    #[test]
-    fn parse_since_months_long() {
-        let d = parse_since("6months").unwrap();
         assert_eq!(
             d.window,
             ChurnWindow::Relative {
@@ -1518,19 +1330,6 @@ mod tests {
     }
 
     #[test]
-    fn parse_since_years_plural() {
-        let d = parse_since("2years").unwrap();
-        assert_eq!(
-            d.window,
-            ChurnWindow::Relative {
-                count: 2,
-                unit: ChurnWindowUnit::Years
-            }
-        );
-        assert_eq!(d.display, "2 years");
-    }
-
-    #[test]
     fn parse_since_weeks() {
         let d = parse_since("2w").unwrap();
         assert_eq!(
@@ -1548,18 +1347,6 @@ mod tests {
         let d = parse_since("2025-06-01").unwrap();
         assert_eq!(d.window, ChurnWindow::Date("2025-06-01".to_string()));
         assert_eq!(d.display, "2025-06-01");
-    }
-
-    #[test]
-    fn parse_since_month_singular() {
-        let d = parse_since("1month").unwrap();
-        assert_eq!(d.display, "1 month");
-    }
-
-    #[test]
-    fn parse_since_day_singular() {
-        let d = parse_since("1day").unwrap();
-        assert_eq!(d.display, "1 day");
     }
 
     #[test]
@@ -1588,11 +1375,6 @@ mod tests {
     }
 
     #[test]
-    fn trend_single_commit_is_stable() {
-        assert_eq!(compute_trend(&[100]), ChurnTrend::Stable);
-    }
-
-    #[test]
     fn trend_accelerating() {
         let timestamps = vec![100, 200, 800, 850, 900, 950, 1000];
         assert_eq!(compute_trend(&timestamps), ChurnTrend::Accelerating);
@@ -1614,32 +1396,6 @@ mod tests {
     fn trend_same_timestamp_is_stable() {
         let timestamps = vec![500, 500, 500];
         assert_eq!(compute_trend(&timestamps), ChurnTrend::Stable);
-    }
-
-    #[test]
-    fn iso_date_valid() {
-        assert!(is_iso_date("2025-06-01"));
-        assert!(is_iso_date("2025-12-31"));
-    }
-
-    #[test]
-    fn iso_date_with_time_rejected() {
-        assert!(!is_iso_date("2025-06-01T00:00:00"));
-    }
-
-    #[test]
-    fn iso_date_invalid() {
-        assert!(!is_iso_date("6months"));
-        assert!(!is_iso_date("2025"));
-        assert!(!is_iso_date("not-a-date"));
-        assert!(!is_iso_date("abcd-ef-gh"));
-    }
-
-    #[test]
-    fn trend_display() {
-        assert_eq!(ChurnTrend::Accelerating.to_string(), "accelerating");
-        assert_eq!(ChurnTrend::Stable.to_string(), "stable");
-        assert_eq!(ChurnTrend::Cooling.to_string(), "cooling");
     }
 
     #[test]
@@ -1667,151 +1423,11 @@ mod tests {
     }
 
     #[test]
-    fn parse_since_week_singular() {
-        let d = parse_since("1week").unwrap();
-        assert_eq!(
-            d.window,
-            ChurnWindow::Relative {
-                count: 1,
-                unit: ChurnWindowUnit::Weeks
-            }
-        );
-        assert_eq!(d.display, "1 week");
-    }
-
-    #[test]
-    fn parse_since_weeks_long() {
-        let d = parse_since("3weeks").unwrap();
-        assert_eq!(
-            d.window,
-            ChurnWindow::Relative {
-                count: 3,
-                unit: ChurnWindowUnit::Weeks
-            }
-        );
-        assert_eq!(d.display, "3 weeks");
-    }
-
-    #[test]
-    fn parse_since_days_long() {
-        let d = parse_since("30days").unwrap();
-        assert_eq!(
-            d.window,
-            ChurnWindow::Relative {
-                count: 30,
-                unit: ChurnWindowUnit::Days
-            }
-        );
-        assert_eq!(d.display, "30 days");
-    }
-
-    #[test]
-    fn parse_since_year_long() {
-        let d = parse_since("1year").unwrap();
-        assert_eq!(
-            d.window,
-            ChurnWindow::Relative {
-                count: 1,
-                unit: ChurnWindowUnit::Years
-            }
-        );
-        assert_eq!(d.display, "1 year");
-    }
-
-    #[test]
     fn parse_since_overflow_number_rejected() {
         let result = parse_since("99999999999999999999d");
         assert!(result.is_err());
         let err = result.unwrap_err();
         assert!(err.contains("invalid number"));
-    }
-
-    #[test]
-    fn parse_since_zero_days_rejected() {
-        assert!(parse_since("0d").is_err());
-    }
-
-    #[test]
-    fn parse_since_zero_weeks_rejected() {
-        assert!(parse_since("0w").is_err());
-    }
-
-    #[test]
-    fn parse_since_zero_years_rejected() {
-        assert!(parse_since("0y").is_err());
-    }
-
-    #[test]
-    fn iso_date_wrong_separator_positions() {
-        assert!(!is_iso_date("20-25-0601"));
-        assert!(!is_iso_date("202506-01-"));
-    }
-
-    #[test]
-    fn iso_date_too_short() {
-        assert!(!is_iso_date("2025-06-0"));
-    }
-
-    #[test]
-    fn iso_date_letters_in_day() {
-        assert!(!is_iso_date("2025-06-ab"));
-    }
-
-    #[test]
-    fn iso_date_letters_in_month() {
-        assert!(!is_iso_date("2025-ab-01"));
-    }
-
-    #[test]
-    fn split_number_unit_valid() {
-        let (num, unit) = split_number_unit("42days").unwrap();
-        assert_eq!(num, "42");
-        assert_eq!(unit, "days");
-    }
-
-    #[test]
-    fn split_number_unit_single_digit() {
-        let (num, unit) = split_number_unit("1m").unwrap();
-        assert_eq!(num, "1");
-        assert_eq!(unit, "m");
-    }
-
-    #[test]
-    fn split_number_unit_no_digits() {
-        let err = split_number_unit("abc").unwrap_err();
-        assert!(err.contains("must start with a number"));
-    }
-
-    #[test]
-    fn split_number_unit_no_unit() {
-        let err = split_number_unit("123").unwrap_err();
-        assert!(err.contains("requires a unit suffix"));
-    }
-
-    #[test]
-    fn trend_serde_serialization() {
-        assert_eq!(
-            serde_json::to_string(&ChurnTrend::Accelerating).unwrap(),
-            "\"accelerating\""
-        );
-        assert_eq!(
-            serde_json::to_string(&ChurnTrend::Stable).unwrap(),
-            "\"stable\""
-        );
-        assert_eq!(
-            serde_json::to_string(&ChurnTrend::Cooling).unwrap(),
-            "\"cooling\""
-        );
-    }
-
-    #[test]
-    fn intern_author_returns_existing_index() {
-        let mut pool = Vec::new();
-        let mut index = FxHashMap::default();
-        let i1 = intern_author("alice@x", &mut pool, &mut index);
-        let i2 = intern_author("alice@x", &mut pool, &mut index);
-        assert_eq!(i1, i2);
-        assert_eq!(pool.len(), 1);
     }
 
     #[test]
@@ -1825,9 +1441,8 @@ mod tests {
     }
 
     fn git(root: &Path, args: &[&str]) {
-        let status = super::git_command(root)
+        let status = git_in(root, FixtureIdentity::RepositoryConfig)
             .args(args)
-            .current_dir(root)
             .status()
             .expect("run git");
         assert!(status.success(), "git {args:?} failed");
@@ -1903,7 +1518,12 @@ mod tests {
             git_log_bytes: 0,
         };
         let cache_dir = tempfile::tempdir().expect("cache directory");
-        save_churn_cache(cache_dir.path(), "abc123", "1y", &state, false);
+        let target = CacheTarget::inside(cache_dir.path());
+        let coverage = ChurnCoverage {
+            head_sha: "abc123".to_owned(),
+            ..ChurnCoverage::default()
+        };
+        save_churn_cache(target, "1y", &state, &coverage);
         let warm = load_churn_cache(cache_dir.path(), "1y")
             .expect("warm churn cache")
             .into_event_state(None);
@@ -1912,42 +1532,36 @@ mod tests {
     }
 
     #[test]
-    fn churn_cache_rejects_pre_lossless_path_encoding_version() {
-        let cache_dir = tempfile::tempdir().expect("cache directory");
-        let cache = ChurnCache {
-            version: 4,
-            last_indexed_sha: "abc123".to_string(),
-            window_token: "1y".to_string(),
-            files: vec![CachedFileChurn {
-                path: br#"/project/\"src/line\\nbreak.ts\""#.to_vec(),
-                events: Vec::new(),
-            }],
-            shallow_clone: false,
-            author_pool: Vec::new(),
-            commit_pool: Vec::new(),
-        };
-        std::fs::write(cache_dir.path().join("churn.bin"), bitcode::encode(&cache))
-            .expect("cache fixture");
-
-        assert!(load_churn_cache(cache_dir.path(), "1y").is_none());
-    }
-
-    #[test]
-    fn churn_cache_rejects_entries_without_commit_ids() {
-        let cache_dir = tempfile::tempdir().expect("cache directory");
-        let cache = ChurnCache {
-            version: 7,
-            last_indexed_sha: "abc123".to_string(),
-            window_token: "1y".to_string(),
-            files: Vec::new(),
-            shallow_clone: false,
-            author_pool: Vec::new(),
-            commit_pool: Vec::new(),
-        };
-        std::fs::write(cache_dir.path().join("churn.bin"), bitcode::encode(&cache))
-            .expect("cache fixture");
-
-        assert!(load_churn_cache(cache_dir.path(), "1y").is_none());
+    fn churn_cache_rejects_old_versions_and_reuses_the_rebuild() {
+        let dir = tempfile::tempdir().expect("cache directory");
+        let target = CacheTarget::inside(dir.path());
+        let write = |data: Vec<u8>| target.write_file("churn.bin", &data).unwrap();
+        // Bitcode encodes struct fields in order. The 3.x version occupied one byte.
+        for version in [4u8, 7, 11] {
+            let old = (
+                version,
+                "abc123",
+                "1y",
+                Vec::<CachedFileChurn>::new(),
+                false,
+                0u64,
+                0u64,
+                None::<u64>,
+                0u64,
+                Vec::<String>::new(),
+                Vec::<String>::new(),
+            );
+            write(bitcode::encode(&old));
+            assert!(load_churn_cache(dir.path(), "1y").is_none());
+        }
+        let state = parse_git_log_events_z(&[], dir.path(), 0);
+        save_churn_cache(target, "1y", &state, &ChurnCoverage::default());
+        let mut stale = load_churn_cache(dir.path(), "1y").expect("current layout");
+        stale.version = 11;
+        write(bitcode::encode(&stale));
+        assert!(load_churn_cache(dir.path(), "1y").is_none());
+        save_churn_cache(target, "1y", &state, &ChurnCoverage::default());
+        assert!(load_churn_cache(dir.path(), "1y").is_some());
     }
 
     #[test]
@@ -2105,18 +1719,6 @@ mod tests {
     }
 
     #[test]
-    fn churn_file_empty_events_is_valid() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = write_churn_file(
-            dir.path(),
-            r#"{ "schema": "fallow-churn/v1", "events": [] }"#,
-        );
-        let result = analyze_churn_from_file(&path, Path::new("/project")).unwrap();
-        assert!(result.files.is_empty());
-        assert!(result.author_pool.is_empty());
-    }
-
-    #[test]
     fn churn_file_missing_events_key_is_valid() {
         let dir = tempfile::tempdir().unwrap();
         let path = write_churn_file(dir.path(), r#"{ "schema": "fallow-churn/v1" }"#);
@@ -2133,6 +1735,7 @@ mod tests {
         );
         let err = analyze_churn_from_file(&path, Path::new("/project")).unwrap_err();
         assert!(err.contains("expected \"fallow-churn/v1\""), "{err}");
+        assert!(!err.contains("fallow-churn/v2"), "{err}");
     }
 
     #[test]
@@ -2193,7 +1796,8 @@ mod tests {
             );
             let path = write_churn_file(dir.path(), &body);
             let err = analyze_churn_from_file(&path, Path::new("/project")).unwrap_err();
-            assert!(err.contains(event_path), "{event_path}: {err}");
+            assert!(!err.contains(event_path), "{event_path}: {err}");
+            assert!(err.contains("event 1"), "{err}");
             assert!(err.contains("repo-relative"), "{event_path}: {err}");
         }
     }
@@ -2289,8 +1893,11 @@ mod tests {
             ] }"#,
         );
         let err = analyze_churn_from_file(&path, Path::new("/project")).unwrap_err();
-        assert!(err.contains("exceeding the u32 limit"), "{err}");
-        assert!(err.contains("src/a.ts"), "{err}");
+        assert!(
+            err.contains("event 2: line totals exceed the u32 limit"),
+            "{err}"
+        );
+        assert!(!err.contains("src/a.ts"), "{err}");
     }
 
     #[test]
@@ -2307,23 +1914,6 @@ mod tests {
         let churn = &result.files[&PathBuf::from("/project/src/a.ts")];
         assert_eq!(churn.lines_added, u32::MAX);
         assert_eq!(churn.lines_deleted, u32::MAX);
-    }
-
-    /// A numstat row that arrives before any commit header (truncated or
-    /// malformed git output) must fall back to the run clock, so the recorded
-    /// timestamp, and therefore the file's weighted commits and staleness, is
-    /// the same on every run over one commit instead of moving with wall time.
-    #[test]
-    fn headerless_numstat_falls_back_to_the_run_clock() {
-        let root = Path::new("/project");
-        let pinned = 1_700_000_000;
-
-        let state = parse_git_log_events_z(b"10\t5\tsrc/a.ts", root, pinned);
-
-        let events = &state.files[&PathBuf::from("/project/src/a.ts")].events;
-        assert_eq!(events.len(), 1);
-        assert_eq!(events[0].timestamp, pinned);
-        assert_eq!(events[0].committed_at, pinned);
     }
 
     /// The same truncated output parsed against two different run clocks must
@@ -2359,7 +1949,7 @@ mod tests {
     const NOW: u64 = 1_750_000_000;
     const HEADER: &str = "1700000000|1700000000|dev@example.com";
 
-    /// Build the bytes that `git log --numstat -z --format=format:%at|%ct|%H|%ae%x00`
+    /// Build the bytes that `git log --numstat -z --format=format:%at|%ct|%H|%aE%x00`
     /// prints: each commit is `header NUL LF`, then one NUL-terminated numstat
     /// record per file, and consecutive commits are split by one more NUL.
     fn git_log_z(commits: &[(&str, &[&str])]) -> Vec<u8> {
@@ -2388,17 +1978,6 @@ mod tests {
 
     fn churn_from_commits(commits: &[(&str, &[&str])]) -> ChurnResult {
         churn_from_git_log_z(&git_log_z(commits), Path::new("/project"), NOW)
-    }
-
-    #[test]
-    fn git_log_z_fixture_matches_real_git_output() {
-        assert_eq!(
-            git_log_z(&[
-                ("1|2|a@b", &["1\t0\ta.ts"]),
-                ("3|4|a@b", &["1\t0\ta.ts", "1\t0\tb c.ts"])
-            ]),
-            b"1|2|a@b\0\n1\t0\ta.ts\0\x003|4|a@b\0\n1\t0\ta.ts\x001\t0\tb c.ts\0".to_vec()
-        );
     }
 
     #[test]

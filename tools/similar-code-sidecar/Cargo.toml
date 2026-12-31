@@ -2,7 +2,7 @@
 
 [package]
 name = "fallow-similar-code-sidecar"
-version = "3.41.0"
+version = "4.2.0"
 edition = "2024"
 rust-version = "1.92"
 license = "MIT"
@@ -20,14 +20,15 @@ candle-nn = "=0.11.1"
 candle-transformers = "=0.11.1"
 clap = { version = "=4.6.6", features = ["derive"] }
 serde = { version = "=1.0.228", features = ["derive"] }
-serde_json = "=1.0.151"
+serde_json = "=1.0.157"
 sha2 = "=0.11.0"
 tokenizers = { version = "=0.23.2", default-features = false, features = ["fancy-regex"] }
-ureq = { version = "=3.4.0", default-features = false, features = ["rustls"] }
+rustls = { version = "=0.23.46", default-features = false, features = ["aws-lc-rs", "prefer-post-quantum", "std", "tls12"] }
+ureq = { version = "=3.4.0", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
 
 # macOS builds run the matrix products through the Accelerate framework. The
 # vectors change only in the last digits, so a change here needs a bump of
-# embedding_semantics_version in crates/api/similar-code-protocol.json.
+# embedding_semantics_version in crates/similar/similar-code-protocol.json.
 [target.'cfg(target_os = "macos")'.dependencies]
 candle = { package = "candle-core", version = "=0.11.1", features = ["accelerate"] }
 
@@ -35,7 +36,7 @@ candle = { package = "candle-core", version = "=0.11.1", features = ["accelerate
 tempfile = "=3.27.0"
 
 [build-dependencies]
-serde_json = "=1.0.151"
+serde_json = "=1.0.157"
 
 [lints.clippy]
 all = { level = "warn", priority = -1 }
@@ -49,3 +50,9 @@ todo = "warn"
 unsafe_code = "warn"
 unsafe_op_in_unsafe_fn = "warn"
 unused_unsafe = "warn"
+
+# This crate is its own workspace, so the release profile of the root manifest
+# does not apply. Stripped, the Linux provider stays under the release size
+# ceiling in audit-allowlist.json.
+[profile.release]
+strip = "symbols"

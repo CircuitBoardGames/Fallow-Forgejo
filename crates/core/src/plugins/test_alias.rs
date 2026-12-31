@@ -7,16 +7,16 @@ use std::path::Path;
 
 use super::PluginResult;
 use super::alias_replacement::{
-    alias_target_is_source_file, credit_unrouted_replacement, is_bare_package_specifier,
+    alias_target_is_source_file, credit_exact_package_alias, credit_package_alias,
+    credit_unrouted_replacement, is_bare_package_specifier, split_exact_key,
 };
 use super::config_parser;
 
 /// Apply one alias entry to the plugin result.
 ///
-/// Path aliases feed `path_aliases`, source-file targets seed setup files, and
+/// Path aliases feed `path_aliases`, source-file targets seed `test_alias_files`, and
 /// bare-package aliases are credited as referenced dependencies. Bare-string
-/// package-to-package aliases are special-cased so they credit both packages
-/// without emitting a path alias.
+/// package-to-package aliases are special-cased so they credit both packages.
 pub(super) fn process_test_alias(
     result: &mut PluginResult,
     find: &str,
@@ -25,92 +25,126 @@ pub(super) fn process_test_alias(
     config_path: &Path,
     root: &Path,
 ) {
-    let find_is_pkg = is_bare_package_specifier(find);
+    let (key, _) = split_exact_key(find);
+    let find_is_pkg = is_bare_package_specifier(key);
 
     if find_is_pkg && replacement_is_bare_string_literal && is_bare_package_specifier(replacement) {
+        if !credit_package_alias(result, find, replacement, config_path, root) {
+            result
+                .referenced_dependencies
+                .push(crate::resolve::extract_package_name(replacement));
+        }
         result
             .referenced_dependencies
-            .push(crate::resolve::extract_package_name(replacement));
-        result
-            .referenced_dependencies
-            .push(crate::resolve::extract_package_name(find));
+            .push(crate::resolve::extract_package_name(key));
         return;
     }
 
-    let Some(normalized) = config_parser::normalize_config_path(replacement, config_path, root)
+    let Some(normalized) = config_parser::normalize_alias_target(replacement, config_path, root)
+        .or_else(|| config_parser::parent_relative_config_path(replacement, config_path, root))
     else {
         return;
     };
 
-    result
-        .path_aliases
-        .push((find.to_owned(), normalized.clone()));
-    credit_unrouted_replacement(result, find, &normalized, config_path, root);
+    if !credit_exact_package_alias(result, find, &normalized, config_path, root) {
+        result
+            .path_aliases
+            .push((find.to_owned(), normalized.clone()));
+        credit_unrouted_replacement(result, key, &normalized, config_path, root);
+    }
     if alias_target_is_source_file(&normalized) {
-        result.setup_files.push(root.join(&normalized));
+        result
+            .test_alias_files
+            .push(config_parser::lexical_normalize(&root.join(&normalized)));
     }
     if find_is_pkg {
         result
             .referenced_dependencies
-            .push(crate::resolve::extract_package_name(find));
+            .push(crate::resolve::extract_package_name(key));
     }
 
     tracing::debug!(find, target = %normalized, "test alias extracted");
 }
 
+/// Credit the packages that regex alias entries at `prop_path` name as their
+/// replacement.
+pub(super) fn credit_regex_alias_packages(
+    result: &mut PluginResult,
+    ast: &config_parser::ParsedConfigAst<'_, '_>,
+    prop_path: &[&str],
+) {
+    result
+        .referenced_dependencies
+        .extend(ast.regex_alias_packages(prop_path));
+}
+
 /// Extract and apply the Vitest test-block aliases shared by the Vitest and Vite plugins.
 pub(super) fn apply_test_block_aliases(
     result: &mut PluginResult,
-    source: &str,
-    config_path: &Path,
+    ast: &config_parser::ParsedConfigAst<'_, '_>,
     root: &Path,
 ) {
+    let config_path = ast.path;
+    if !ast.source.contains("alias") {
+        return;
+    }
+    for (find, replacement, is_bare) in ast.aliases_kinded(&["test", "alias"]) {
+        process_test_alias(result, &find, &replacement, is_bare, config_path, root);
+    }
+    credit_regex_alias_packages(result, ast, &["test", "alias"]);
+    if !ast.source.contains("projects") {
+        return;
+    }
     for (find, replacement, is_bare) in
-        config_parser::extract_config_aliases_kinded(source, config_path, &["test", "alias"])
+        ast.array_nested_aliases_kinded(&["test", "projects"], &["test", "alias"])
     {
         process_test_alias(result, &find, &replacement, is_bare, config_path, root);
     }
-    for (find, replacement, is_bare) in config_parser::extract_config_array_nested_aliases_kinded(
-        source,
-        config_path,
-        &["test", "projects"],
-        &["test", "alias"],
-    ) {
-        process_test_alias(result, &find, &replacement, is_bare, config_path, root);
-    }
-    for (find, replacement, is_bare) in config_parser::extract_config_array_nested_aliases_kinded(
-        source,
-        config_path,
-        &["test", "projects"],
-        &["resolve", "alias"],
-    ) {
+    for (find, replacement, is_bare) in
+        ast.array_nested_aliases_kinded(&["test", "projects"], &["resolve", "alias"])
+    {
         process_test_alias(result, &find, &replacement, is_bare, config_path, root);
     }
 }
 
 /// Extract and apply aliases from a `vitest.workspace.{ts,js}` array file.
-pub(super) fn apply_workspace_array_aliases(
+#[cfg(test)]
+fn apply_workspace_array_aliases(
     result: &mut PluginResult,
     source: &str,
     config_path: &Path,
     root: &Path,
 ) {
+    config_parser::ParsedConfigAst::with(source, config_path, |ast| {
+        ast.query(|ast| {
+            apply_workspace_aliases(result, ast, root);
+        })
+    });
+}
+
+pub(super) fn apply_workspace_aliases(
+    result: &mut PluginResult,
+    ast: &config_parser::ParsedConfigAst<'_, '_>,
+    root: &Path,
+) {
+    let config_path = ast.path;
+    if !ast.source.contains("alias") {
+        return;
+    }
     for alias_path in [["test", "alias"], ["resolve", "alias"]] {
-        for (find, replacement, is_bare) in
-            config_parser::extract_default_export_array_aliases_kinded(
-                source,
-                config_path,
-                &alias_path,
-            )
-        {
+        for (find, replacement, is_bare) in ast.default_export_array_aliases_kinded(&alias_path) {
             process_test_alias(result, &find, &replacement, is_bare, config_path, root);
         }
     }
 }
 
 /// Emit a debug line when a Vitest/Vite config is not statically reachable.
-pub(super) fn debug_unreachable_config(source: &str, config_path: &Path) {
-    if config_parser::config_default_export_unreachable(source, config_path) {
+pub(super) fn debug_unreachable_config(ast: &config_parser::ParsedConfigAst<'_, '_>) {
+    let config_path = ast.path;
+    if !tracing::enabled!(tracing::Level::DEBUG) {
+        return;
+    }
+    if ast.default_export_unreachable() {
         tracing::debug!(
             config = %config_path.display(),
             "test/resolve aliases not extracted: config default export is not a statically \
@@ -237,13 +271,12 @@ mod tests {
     }
 
     #[test]
-    fn package_to_package_credits_both_no_path_alias() {
+    fn package_to_package_credits_both_and_maps_the_import() {
         let mut result = PluginResult::default();
         process_test_alias(&mut result, "lodash-es", "lodash", true, &cfg(), &root());
-        assert!(
-            result.path_aliases.is_empty(),
-            "package-to-package must emit no path alias: {:?}",
-            result.path_aliases
+        assert_eq!(
+            result.path_aliases,
+            [("lodash-es".to_string(), "npm:lodash".to_string())]
         );
         assert!(
             result
@@ -293,10 +326,10 @@ mod tests {
                 }
             };
         "#;
-        let aliases = config_parser::extract_config_aliases_kinded(
+        let aliases = config_parser::ParsedConfigAst::with(
             source,
             std::path::Path::new("/project/vitest.config.ts"),
-            &["resolve", "alias"],
+            |ast| ast.aliases_kinded(&["resolve", "alias"]),
         );
         let is_bare = |key: &str| {
             aliases

@@ -108,7 +108,7 @@ fn extends_subpath_credits_the_files_of_an_unlinked_workspace_config_package() {
     );
 
     let config = create_config(root.to_path_buf());
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    let results = crate::run(&config).expect("analysis should succeed");
 
     let unused = unused_file_paths(&results, root);
     assert!(
@@ -172,7 +172,7 @@ fn relative_jest_preset_is_read_as_jest_config() {
     );
 
     let config = create_config(root.to_path_buf());
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    let results = crate::run(&config).expect("analysis should succeed");
 
     let unused_files = unused_file_paths(&results, root);
     assert!(
@@ -253,7 +253,7 @@ fn every_condition_target_of_a_package_imports_entry_is_used() {
     write(root, "src/unused.ts", "export const x = 1\n");
 
     let config = create_config(root.to_path_buf());
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    let results = crate::run(&config).expect("analysis should succeed");
 
     let unused_files = unused_file_paths(&results, root);
     for path in ["src/validate.browser.ts", "src/validate.worker.ts"] {
@@ -324,7 +324,7 @@ fn a_re_export_of_a_package_imports_entry_uses_every_condition_target() {
     );
 
     let config = create_config(root.to_path_buf());
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    let results = crate::run(&config).expect("analysis should succeed");
 
     let unused_files = unused_file_paths(&results, root);
     assert!(
@@ -349,4 +349,254 @@ fn a_re_export_of_a_package_imports_entry_uses_every_condition_target() {
         !duplicates.iter().any(|name| name == "validate"),
         "condition targets of one re-exported entry are not duplicate exports: {duplicates:?}"
     );
+}
+
+#[test]
+fn capacitor_sync_respects_each_platform_plugin_list() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(
+        root,
+        "package.json",
+        r#"{"name":"app","dependencies":{
+        "@capacitor/core":"*", "@capacitor/ios":"*", "@capacitor/android":"*",
+        "automatic":"*", "excluded":"*", "unrelated":"*", "cordova-plugin-x":"*"
+    }}"#,
+    );
+    write(root, "index.js", "console.log(1)");
+    write(
+        root,
+        "capacitor.config.json",
+        r#"{"ios":{"includePlugins":[]}}"#,
+    );
+    write(
+        root,
+        "node_modules/automatic/package.json",
+        r#"{"capacitor":{"android":{"src":"android"}}}"#,
+    );
+    write(root, "node_modules/cordova-plugin-x/package.json", "{}");
+    write(
+        root,
+        "node_modules/cordova-plugin-x/plugin.xml",
+        r#"<plugin id="cordova-plugin-x"><platform name="android"/></plugin>"#,
+    );
+    write(
+        root,
+        "node_modules/excluded/package.json",
+        r#"{"capacitor":{"ios":{"src":"ios"}}}"#,
+    );
+    write(
+        root,
+        "node_modules/unrelated/package.json",
+        r#"{"capacitor":{}}"#,
+    );
+    let mut names = unused_dependency_names(&crate::run(&create_config(root.to_owned())).unwrap());
+    names.sort();
+    assert_eq!(names, ["excluded", "unrelated"]);
+}
+
+#[test]
+fn netlify_credits_only_packages_of_build_plugins() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(root, "index.js", "console.log(1)");
+    write(
+        root,
+        "package.json",
+        r#"{"name":"site","devDependencies":{
+        "@netlify/plugin-a":"*", "netlify-plugin-b":"*", "unrelated":"*", "local":"*"
+    }}"#,
+    );
+    write(
+        root,
+        "netlify.toml",
+        r#"
+        [[plugins]]
+        package = "@netlify/plugin-a"
+        [plugins.inputs]
+        package = "unrelated"
+        [[plugins]]
+        package = "./local"
+        [[context.production.plugins]]
+        package = "netlify-plugin-b"
+        [context.production.plugins.inputs]
+        package = "unrelated"
+    "#,
+    );
+    let mut names = unused_dependency_names(&crate::run(&create_config(root.to_owned())).unwrap());
+    names.sort();
+    assert_eq!(names, ["local", "unrelated"]);
+}
+
+#[test]
+fn jest_test_match_uses_the_command_root_and_grouped_patterns() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let root = dir.path();
+    write(
+        root,
+        "package.json",
+        r#"{"name":"app","devDependencies":{"jest":"*"},"scripts":{"test":"jest --config='jest.config.js' --rootDir='client'"}}"#,
+    );
+    write(
+        root,
+        "jest.config.js",
+        r#"module.exports = {
+        rootDir: "server",
+        testMatch: ["<rootDir>/**/?(*.)+(spec|test).[jt]s?(x)", "**/cases/*.(js|ts)|**/__tests__/*.(js|ts)"]
+    };"#,
+    );
+    for path in [
+        "client/test.js",
+        "client/a.spec.tsx",
+        "client/cases/example.js",
+        "client/__tests__/example.ts",
+        "client/a.testing.js",
+        "client/helper.ts",
+        "server/a.test.js",
+    ] {
+        write(root, path, "export const value = 1;");
+    }
+    let results = crate::run(&create_config(root.to_path_buf())).expect("analysis");
+    let mut unused = unused_file_paths(&results, root);
+    unused.sort();
+    assert_eq!(
+        unused,
+        [
+            "client/a.testing.js",
+            "client/helper.ts",
+            "server/a.test.js"
+        ]
+    );
+}
+
+#[test]
+fn jest_module_tests_follow_the_version_and_explicit_selection() {
+    for (version, config, selects_modules) in [
+        ("29.7.0", None, false),
+        ("30.2.0", None, true),
+        ("^30.0.0", Some("{}"), true),
+        ("30.2.0", Some(r"{ testRegex: '\\.test\\.js$' }"), false),
+        ("30.2.0", Some("{ moduleFileExtensions: ['js'] }"), false),
+        ("30.2.0", Some("{ testMatch: ['**/*.test.js'] }"), false),
+    ] {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let root = dir.path();
+        write(
+            root,
+            "package.json",
+            &format!(r#"{{"name":"app","devDependencies":{{"jest":"{version}"}}}}"#),
+        );
+        if let Some(config) = config {
+            write(
+                root,
+                "jest.config.cjs",
+                &format!("module.exports = {config};"),
+            );
+        }
+        let modules = ["a.test.mts", "b.spec.cjs", "c.test.mjs", "__tests__/d.cts"];
+        for file in modules.into_iter().chain(["e.test.js", "helper.mts"]) {
+            write(root, file, "export const example = 1;");
+        }
+        let result = crate::run(&create_config(root.to_path_buf())).expect("analysis");
+        let mut unused = unused_file_paths(&result, root);
+        unused.sort();
+        let mut expected = vec!["helper.mts"];
+        if !selects_modules {
+            expected.extend(modules);
+        }
+        expected.sort_unstable();
+        assert_eq!(unused, expected, "Jest {version}, config {config:?}");
+    }
+}
+
+#[test]
+fn jest_test_regex_selects_module_tests_only_in_the_configured_paths() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let root = dir.path();
+    write(
+        root,
+        "package.json",
+        r#"{"name":"app","devDependencies":{"jest":"30.5.2"}}"#,
+    );
+    write(
+        root,
+        "jest.config.cjs",
+        r#"module.exports = {
+        testRegex: ["test/.*\\.test.m?ts$", "unit/(.*?/)?.*test.mts$", ".*\\.(spec|test)\\.m?js$"]
+    };"#,
+    );
+    for path in [
+        "test/prepare.test.mts",
+        "test/nested/plain.test.ts",
+        "unit/api/object.test.mts",
+        "unit/direct.test.mts",
+        "lib/index.test.mjs",
+        "lib/index.spec.js",
+        "lib/other.test.mts",
+        "test/helper.mts",
+        "test/wrong.test.cts",
+    ] {
+        write(root, path, "export const value = 1;");
+    }
+    let result = crate::run(&create_config(root.to_path_buf())).expect("analysis");
+    let mut unused = unused_file_paths(&result, root);
+    unused.sort();
+    assert_eq!(
+        unused,
+        [
+            "lib/other.test.mts",
+            "test/helper.mts",
+            "test/wrong.test.cts"
+        ]
+    );
+}
+
+#[test]
+fn jest_test_regex_handles_unanchored_directories_leading_slashes_and_root_dir() {
+    for (config, files, expected_unused) in [
+        (
+            r#"{ testRegex: "/__tests__/.*\\.test\\.ts$" }"#,
+            vec![
+                "__tests__/root.test.ts",
+                "src/__tests__/nested.test.ts",
+                "src/helper.ts",
+            ],
+            vec!["src/helper.ts"],
+        ),
+        (
+            r#"{ rootDir: "src", testRegex: ["__tests__/.*\\.test\\.ts$"] }"#,
+            vec!["src/__tests__/a.test.ts", "src/helper.ts"],
+            vec!["src/helper.ts"],
+        ),
+        (
+            r#"{ testRegex: ["__tests__/.*\\.ts$", "test/.*\\.test.m?ts$"] }"#,
+            vec![
+                "__tests__/plain.ts",
+                "src/__tests__/nested.ts",
+                "test/prepare.test.mts",
+                "src/helper.ts",
+            ],
+            vec!["src/helper.ts"],
+        ),
+    ] {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let root = dir.path();
+        write(
+            root,
+            "package.json",
+            r#"{"name":"app","devDependencies":{"jest":"30.5.2"}}"#,
+        );
+        write(
+            root,
+            "jest.config.cjs",
+            &format!("module.exports = {config};"),
+        );
+        for path in files {
+            write(root, path, "export const value = 1;");
+        }
+        let result = crate::run(&create_config(root.to_path_buf())).expect("analysis");
+        let mut unused = unused_file_paths(&result, root);
+        unused.sort();
+        assert_eq!(unused, expected_unused, "config: {config}");
+    }
 }

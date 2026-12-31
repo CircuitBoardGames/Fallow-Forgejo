@@ -9,6 +9,7 @@
 //! Reviewer-private; never gates.
 
 use fallow_types::extract::FileBranching;
+use fallow_types::sort_rows;
 use rustc_hash::FxHashMap;
 use serde::Serialize;
 
@@ -68,11 +69,9 @@ pub enum CognitiveAttribution {
 
 /// The cognitive figure and what drove it.
 ///
-/// `previous` and `current` exclude prop-count and hook-density increments.
-/// Both are cognitive-only, and prop count records an excess over a floor, so
-/// it is superlinear in a split and would move this number with branching and
-/// nesting both flat. This therefore does not match the cognitive score the
-/// complexity findings report.
+/// `previous` and `current` sum pure control-flow cognitive contributions
+/// across the compared files. Legacy `prop-count` and `hook-density`
+/// contributions are ignored if present on older units.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct BranchingCognitive {
@@ -398,13 +397,13 @@ impl BranchingReport {
         let nesting_weight_delta =
             i64::from(surviving_head.nesting) - i64::from(surviving_base.nesting);
 
-        split_in_place.sort_by(|a, b| {
+        sort_rows(&mut split_in_place, |a, b| {
             (b.functions_after - b.functions_before)
                 .cmp(&(a.functions_after - a.functions_before))
                 .then_with(|| a.path.cmp(&b.path))
         });
 
-        deltas.sort_by(|a, b| {
+        sort_rows(&mut deltas, |a, b| {
             b.branch_points_delta
                 .abs()
                 .cmp(&a.branch_points_delta.abs())

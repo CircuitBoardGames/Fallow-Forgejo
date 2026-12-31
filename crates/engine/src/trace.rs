@@ -5,11 +5,17 @@ use std::path::Path;
 use fallow_types::trace::PeerClosureSeeds;
 use rustc_hash::FxHashSet;
 
-use crate::duplicates::DuplicationReport;
+use crate::duplication::DuplicationReport;
 use crate::module_graph::RetainedModuleGraph;
 
+#[path = "trace_export_reason.rs"]
+mod trace_export_reason;
+#[path = "trace_export_references.rs"]
+mod trace_export_references;
 #[path = "trace_impl.rs"]
 pub(crate) mod trace_impl;
+#[path = "trace_semantic_credit.rs"]
+mod trace_semantic_credit;
 #[path = "trace_usage_impl.rs"]
 mod trace_usage_impl;
 
@@ -48,6 +54,16 @@ pub fn reconcile_semantic_trace_reachability(
         target_reachable,
         trace,
     );
+}
+
+/// Credit an export whose only use is a checker-backed read in a reachable
+/// file. Call after [`reconcile_semantic_trace_reachability`].
+pub fn credit_semantic_export_use(
+    graph: &RetainedModuleGraph,
+    root: &Path,
+    trace: &mut ExportTrace,
+) {
+    trace_semantic_credit::credit_semantic_export_use(graph.as_graph(), root, trace);
 }
 
 /// Resolve the source identity for an exact semantic export query.
@@ -115,11 +131,7 @@ pub fn trace_file(graph: &RetainedModuleGraph, root: &Path, file_path: &str) -> 
 /// `package.json` that they match does not turn on an optional peer, as in the
 /// unused-dependency check.
 #[must_use]
-#[expect(
-    clippy::implicit_hasher,
-    reason = "fallow standardizes on FxHashSet across the workspace"
-)]
-pub fn trace_dependency(
+pub(crate) fn trace_dependency(
     graph: &RetainedModuleGraph,
     root: &Path,
     workspace_roots: &[&Path],
@@ -184,6 +196,8 @@ pub fn build_dependency_trace(
     trace.sources = inputs.provenance.dependency_sources(package_name);
     trace.apply_tooling_credit(inputs.provenance.tooling_credit(package_name));
     trace.apply_unused_declarations(inputs.results, inputs.root);
+    trace.apply_provenance(inputs.provenance);
+    trace.apply_uncredited_tooling(inputs.provenance.uncredited_tooling(package_name));
     trace
 }
 
@@ -289,7 +303,7 @@ pub fn trace_impact_closure_without_search(
 /// # Errors
 ///
 /// Returns the endpoint that did not resolve to exactly one module in the graph.
-pub fn trace_import_path(
+pub(crate) fn trace_import_path(
     graph: &RetainedModuleGraph,
     root: &Path,
     from_path: &str,
@@ -305,7 +319,7 @@ pub fn trace_import_path(
 /// # Errors
 ///
 /// Returns the endpoint that did not resolve to exactly one module in the graph.
-pub fn trace_eager_import_path(
+pub(crate) fn trace_eager_import_path(
     graph: &RetainedModuleGraph,
     root: &Path,
     from_path: &str,
@@ -333,11 +347,15 @@ pub fn trace_import_path_with_session(
         .graph
         .as_ref()
         .ok_or_else(|| crate::EngineError::new("trace --path requires a retained module graph"))?;
-    Ok(trace_impl::trace_import_path(
+    let mut trace = trace_impl::trace_import_path(
         graph.as_graph(),
         session.root(),
         from_path,
         to_path,
         eager_only,
-    ))
+    );
+    if let Ok(path) = &mut trace {
+        path.apply_provenance(&output.trace_provenance);
+    }
+    Ok(trace)
 }

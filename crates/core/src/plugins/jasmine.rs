@@ -62,13 +62,19 @@ impl Plugin for JasminePlugin {
         SCRIPT_CONFIG_BINARIES
     }
 
-    fn resolve_config(&self, config_path: &Path, source: &str, root: &Path) -> PluginResult {
+    fn config_base(&self) -> super::registry::ConfigBase {
+        super::registry::ConfigBase::WorkingDirectory
+    }
+
+    fn resolve_config(
+        &self,
+        ast: &config_parser::ParsedConfigAst<'_, '_>,
+        root: &Path,
+    ) -> PluginResult {
         let mut result = PluginResult::default();
-        let spec_dir = config_parser::extract_config_string(source, config_path, &["spec_dir"])
-            .unwrap_or_default();
-        let spec_files =
-            config_parser::extract_config_string_array(source, config_path, &["spec_files"]);
-        let helpers = config_parser::extract_config_string_array(source, config_path, &["helpers"]);
+        let spec_dir = ast.string(&["spec_dir"]).unwrap_or_default();
+        let spec_files = ast.string_array(&["spec_files"]);
+        let helpers = ast.string_array(&["helpers"]);
 
         let mut includes = Vec::new();
         let mut excludes = Vec::new();
@@ -95,13 +101,8 @@ impl Plugin for JasminePlugin {
 
         // Jasmine resolves `requires` and `loader` from the working directory,
         // not from the config file.
-        let mut modules =
-            config_parser::extract_config_string_or_array(source, config_path, &["requires"]);
-        modules.extend(config_parser::extract_config_string(
-            source,
-            config_path,
-            &["loader"],
-        ));
+        let mut modules = ast.string_or_array(&["requires"]);
+        modules.extend(ast.string(&["loader"]));
         for module in modules {
             if config_parser::is_package_specifier(&module) {
                 result
@@ -137,7 +138,7 @@ mod tests {
     use super::*;
 
     fn resolve(path: &str, source: &str) -> PluginResult {
-        JasminePlugin.resolve_config(Path::new(path), source, Path::new("/project"))
+        JasminePlugin.resolve_fixture(Path::new(path), source, Path::new("/project"))
     }
 
     fn rule<'a>(result: &'a PluginResult, pattern: &str) -> &'a PathRule {
@@ -235,14 +236,5 @@ mod tests {
         );
         rule(&result, DEFAULT_SPEC_FILES);
         rule(&result, "spec/helpers/**/*.js");
-    }
-
-    #[test]
-    fn plugin_marks_test_entries() {
-        assert_eq!(
-            JasminePlugin.entry_point_role(),
-            fallow_config::EntryPointRole::Test
-        );
-        assert_eq!(JasminePlugin.script_config_binaries(), ["jasmine"]);
     }
 }

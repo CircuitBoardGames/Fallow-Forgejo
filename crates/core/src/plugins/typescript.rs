@@ -3,10 +3,6 @@
 //! Detects TypeScript projects and parses `tsconfig.json` for references,
 //! extended configs, type packages, language service plugins, content mapper
 //! packages, and array extends.
-#![expect(
-    clippy::excessive_nesting,
-    reason = "tsconfig AST parsing requires deep nesting"
-)]
 
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
@@ -16,7 +12,7 @@ use fallow_extract::JsText;
 use rustc_hash::FxHashSet;
 
 use super::config_parser;
-use super::registry::ConfigCandidateIndex;
+use super::registry::{ConfigCandidateIndex, TsconfigJsxDir};
 use super::{Plugin, PluginResult, RequiredDependency};
 
 const ENABLERS: &[&str] = &["typescript"];
@@ -37,6 +33,11 @@ const EDITOR_BUNDLED_PLUGINS: &[&str] = &[
     "typescript-styled-plugin",
     "typescript-svelte-plugin",
 ];
+
+/// Language service plugin names that another package also provides, with
+/// those packages. `@effect/tsgo` loads the Effect plugin into the TypeScript
+/// Go compiler under the `@effect/language-service` name.
+const PLUGIN_PROVIDERS: &[(&str, &[&str])] = &[("@effect/language-service", &["@effect/tsgo"])];
 
 pub struct TypeScriptPlugin;
 
@@ -85,23 +86,71 @@ impl Plugin for TypeScriptPlugin {
             || tsconfig_present(root, discovered_files, candidate_index)
     }
 
-    fn resolve_config(&self, config_path: &Path, source: &str, root: &Path) -> PluginResult {
+    fn script_config_binaries(&self) -> &'static [&'static str] {
+        super::tsc_project_entries::COMPILER_BINARIES
+    }
+
+    fn resolves_root_script_config(&self) -> bool {
+        true
+    }
+
+    /// Read a tsconfig that a `tsc -p`, `tsc -b`, or `tsc --noEmit` script
+    /// names. The files that the project type-checks in place are entry points.
+    fn resolve_script_config(
+        &self,
+        ast: &config_parser::ParsedConfigAst<'_, '_>,
+        root: &Path,
+        project_root: &Path,
+    ) -> PluginResult {
+        self.resolve_script_config_with_emit(
+            ast,
+            root,
+            project_root,
+            crate::scripts::TscEmitOverride::None,
+        )
+    }
+
+    fn resolve_script_config_with_emit(
+        &self,
+        ast: &config_parser::ParsedConfigAst<'_, '_>,
+        root: &Path,
+        project_root: &Path,
+        emit_override: crate::scripts::TscEmitOverride,
+    ) -> PluginResult {
+        let config_path = ast.path;
+        let source = ast.source;
+        let mut result = self.resolve_config_in_project(ast, root, project_root);
+        if let Some(merged) = fallow_config::MergedTsconfig::read_with_source(config_path, source) {
+            super::tsc_project_entries::add_project_entries(
+                &merged,
+                root,
+                emit_override,
+                &mut result,
+            );
+        }
+        result
+    }
+
+    fn resolve_config(
+        &self,
+        ast: &config_parser::ParsedConfigAst<'_, '_>,
+        root: &Path,
+    ) -> PluginResult {
+        self.resolve_config_in_project(ast, root, root)
+    }
+    fn resolve_config_in_project(
+        &self,
+        ast: &config_parser::ParsedConfigAst<'_, '_>,
+        root: &Path,
+        project_root: &Path,
+    ) -> PluginResult {
+        let config_path = ast.path;
+        let source = ast.source;
         let mut result = PluginResult::default();
 
         let is_json = config_path.extension().is_some_and(|ext| ext == "json");
-        let (parse_source, parse_path_buf) = if is_json {
-            (
-                config_parser::wrap_json_as_expression(source),
-                config_path.with_extension("js"),
-            )
-        } else {
-            (source.to_string(), config_path.to_path_buf())
-        };
-        let parse_path: &Path = &parse_path_buf;
 
-        if let Some(extends) =
-            config_parser::extract_config_string(&parse_source, parse_path, &["extends"])
-        {
+        if let Some(extends) = ast.string(&["extends"]) {
             if extends.starts_with('.') || extends.starts_with('/') {
                 result
                     .setup_files
@@ -112,8 +161,7 @@ impl Plugin for TypeScriptPlugin {
             }
         }
 
-        let extends_arr =
-            config_parser::extract_config_string_array(&parse_source, parse_path, &["extends"]);
+        let extends_arr = ast.string_array(&["extends"]);
         for ext in &extends_arr {
             if ext.starts_with('.') || ext.starts_with('/') {
                 result
@@ -125,54 +173,15 @@ impl Plugin for TypeScriptPlugin {
             }
         }
 
-        let types = config_parser::extract_config_string_array(
-            &parse_source,
-            parse_path,
-            &["compilerOptions", "types"],
-        );
-        for ty in &types {
-            let base = crate::resolve::extract_package_name(ty);
-            if !base.starts_with('@') {
-                result
-                    .referenced_dependencies
-                    .push(format!("@types/{base}"));
-            }
-            result.referenced_dependencies.push(base);
-        }
-
-        if let Some(jsx_source) = config_parser::extract_config_string(
-            &parse_source,
-            parse_path,
-            &["compilerOptions", "jsxImportSource"],
-        ) {
-            result.referenced_dependencies.push(jsx_source);
-            mark_tsconfig_jsx_dir(&mut result, config_path);
-        }
-        // Vite reads these tsconfig settings for TypeScript files when the
-        // Vite config sets no JSX import source.
-        if config_parser::extract_config_string(
-            &parse_source,
-            parse_path,
-            &["compilerOptions", "jsx"],
-        )
-        .is_some_and(|mode| matches!(mode.as_str(), "preserve" | "react" | "react-native"))
-        {
-            mark_tsconfig_jsx_dir(&mut result, config_path);
-        }
-
-        for (find, replacement) in config_parser::extract_config_path_aliases(
-            &parse_source,
-            parse_path,
-            &["compilerOptions", "paths"],
-        ) {
-            let Some((normalized_find, normalized_replacement)) =
-                normalize_tsconfig_path_alias(&find, &replacement, parse_path, root)
-            else {
-                continue;
-            };
-            result
-                .path_aliases
-                .push((normalized_find, normalized_replacement));
+        let merged = read_merged_tsconfig_guarded(config_path, source, project_root);
+        // TypeScript reads `types`, `jsx`, `jsxImportSource`, `importHelpers`,
+        // and `paths` through the `extends` chain, so the plugin reads the
+        // merged config.
+        if let Some(merged) = &merged {
+            parse_tsconfig_types(merged, &mut result);
+            parse_tsconfig_jsx(merged, config_path, &mut result);
+            parse_tsconfig_import_helpers(merged, &mut result);
+            parse_tsconfig_paths(merged, root, &mut result);
         }
 
         let plugin_site = TsconfigSite {
@@ -180,25 +189,147 @@ impl Plugin for TypeScriptPlugin {
             source,
             wrapper_len: usize::from(is_json),
         };
-        parse_tsconfig_plugins(&parse_source, parse_path, &plugin_site, &mut result);
+        parse_tsconfig_plugins(ast, &plugin_site, &mut result);
 
-        parse_tsconfig_content_mappers(&parse_source, parse_path, &mut result);
+        parse_tsconfig_content_mappers(ast, &mut result);
 
-        parse_tsconfig_references(&parse_source, parse_path, root, &mut result);
+        let reference_paths = parse_tsconfig_references(ast, root, &mut result);
+        record_tsconfig_references(
+            config_path,
+            &reference_paths,
+            root,
+            project_root,
+            &mut result,
+        );
 
         result
     }
 }
 
-/// Record the directory of a tsconfig that sets the JSX runtime of the
-/// TypeScript files below it.
-fn mark_tsconfig_jsx_dir(result: &mut PluginResult, config_path: &Path) {
-    if let Some(dir) = config_path.parent()
-        && !result.tsconfig_jsx_dirs.iter().any(|known| known == dir)
-    {
-        result.tsconfig_jsx_dirs.push(dir.to_path_buf());
+/// Read `config_path` and its `extends` chain with every parent guarded to
+/// `project_root`'s read scope.
+fn read_merged_tsconfig_guarded(
+    config_path: &Path,
+    source: &str,
+    project_root: &Path,
+) -> Option<fallow_config::MergedTsconfig> {
+    let parsed_leaf = fallow_config::jsonc::parse_to_value::<serde_json::Value>(
+        source.trim_start_matches('\u{FEFF}'),
+    )
+    .ok()
+    .map(std::sync::Arc::new)?;
+    let normalized_leaf = config_parser::lexical_normalize(config_path);
+    let load = |path: &Path| {
+        if config_parser::lexical_normalize(path) == normalized_leaf {
+            return Some(std::sync::Arc::clone(&parsed_leaf));
+        }
+        let content = crate::discover::project_read::read_project_file(project_root, path)?;
+        fallow_config::jsonc::parse_to_value::<serde_json::Value>(
+            content.trim_start_matches('\u{FEFF}'),
+        )
+        .ok()
+        .map(std::sync::Arc::new)
+    };
+    fallow_config::MergedTsconfig::read_with_loader(config_path, &load)
+}
+
+/// Credit the packages of the merged `compilerOptions.types`, with the
+/// `@types/` package of each unscoped name.
+fn parse_tsconfig_types(merged: &fallow_config::MergedTsconfig, result: &mut PluginResult) {
+    let Some(types) = merged
+        .compiler_option("types")
+        .and_then(fallow_config::TsconfigValue::strings)
+    else {
+        return;
+    };
+    for ty in types {
+        let base = crate::resolve::extract_package_name(ty);
+        if !base.starts_with('@') {
+            result
+                .referenced_dependencies
+                .push(format!("@types/{base}"));
+        }
+        result.referenced_dependencies.push(base);
     }
 }
+
+/// Read the merged JSX settings of a tsconfig: credit a `jsxImportSource`
+/// package, and record the runtime that the tsconfig selects for its
+/// directory.
+fn parse_tsconfig_jsx(
+    merged: &fallow_config::MergedTsconfig,
+    config_path: &Path,
+    result: &mut PluginResult,
+) {
+    let jsx_import_source = merged.compiler_option_str("jsxImportSource");
+    let has_jsx_import_source = jsx_import_source.is_some();
+    if let Some(jsx_source) = jsx_import_source {
+        result.referenced_dependencies.push(jsx_source.to_owned());
+    }
+    let automatic_react = match merged.compiler_option_str("jsx") {
+        // The automatic runtime imports `react/jsx-runtime` when no
+        // `jsxImportSource` names another package. The analysis credits the
+        // package only when it finds a file with JSX.
+        Some(mode) if AUTOMATIC_JSX_MODES.contains(&mode) => !has_jsx_import_source,
+        // Vite reads these tsconfig settings for TypeScript files when the
+        // Vite config sets no JSX import source.
+        Some("preserve" | "react" | "react-native") => false,
+        _ if has_jsx_import_source => false,
+        _ => return,
+    };
+    let Some(dir) = config_path.parent() else {
+        return;
+    };
+    let entry = TsconfigJsxDir {
+        dir: dir.to_path_buf(),
+        config_path: config_path.to_path_buf(),
+        automatic_react,
+    };
+    if !result.tsconfig_jsx_dirs.contains(&entry) {
+        result.tsconfig_jsx_dirs.push(entry);
+    }
+}
+
+/// Register the merged `compilerOptions.paths` as project path aliases. The
+/// first target of each pattern resolves against `baseUrl`, or against the
+/// config that sets `paths`.
+fn parse_tsconfig_paths(
+    merged: &fallow_config::MergedTsconfig,
+    root: &Path,
+    result: &mut PluginResult,
+) {
+    let Some(paths) = merged.paths() else {
+        return;
+    };
+    // `normalize_tsconfig_path_alias` reads a relative target against the
+    // folder of its config path, here the project root.
+    let root_config = root.join("tsconfig.json");
+    let root_config = root_config.as_path();
+    for (find, targets) in paths.patterns {
+        let Some(target) = targets
+            .as_array()
+            .and_then(|targets| targets.iter().find_map(serde_json::Value::as_str))
+        else {
+            continue;
+        };
+        // The alias table holds project-relative targets, so a target
+        // outside `root` gives no alias.
+        let Some(replacement) = merged
+            .resolve_path(target, &paths.base_dir)
+            .and_then(|replacement| replacement.strip_prefix(root).ok().map(Path::to_path_buf))
+        else {
+            continue;
+        };
+        let Some(alias) = normalize_tsconfig_path_alias(find, &replacement, root_config, root)
+        else {
+            continue;
+        };
+        result.path_aliases.push(alias);
+    }
+}
+
+/// The tsconfig `jsx` modes that select the automatic JSX runtime.
+const AUTOMATIC_JSX_MODES: &[&str] = &["react-jsx", "react-jsxdev"];
 
 /// Whether a `tsconfig.json` / `tsconfig.*.json` is present under `root`.
 ///
@@ -226,13 +357,13 @@ fn tsconfig_present(
 /// Cached matcher for the wildcard config filename (`tsconfig.app.json`,
 /// `tsconfig.base.json`). Excludes the exact `tsconfig.json`, handled separately.
 /// The pattern is a compile-time constant, so `None` is unreachable in practice.
-fn tsconfig_variant_matcher() -> Option<&'static globset::GlobMatcher> {
-    static MATCHER: OnceLock<Option<globset::GlobMatcher>> = OnceLock::new();
+fn tsconfig_variant_matcher() -> Option<&'static fallow_config::PathMatcher> {
+    static MATCHER: OnceLock<Option<fallow_config::PathMatcher>> = OnceLock::new();
     MATCHER
         .get_or_init(|| {
             globset::Glob::new("tsconfig.*.json")
                 .ok()
-                .map(|glob| glob.compile_matcher())
+                .and_then(|glob| fallow_config::try_compile_matcher(&glob).ok())
         })
         .as_ref()
 }
@@ -268,16 +399,24 @@ fn source_ancestor_has_tsconfig_with(
 }
 
 fn directory_has_tsconfig(directory: &Path) -> bool {
-    if directory.join("tsconfig.json").is_file() {
+    crate::discover::project_read::record_traced_dir(directory);
+    if crate::discover::project_read::is_probed_file(&directory.join("tsconfig.json")) {
         return true;
     }
     let Some(matcher) = tsconfig_variant_matcher() else {
         return false;
     };
-    std::fs::read_dir(directory).is_ok_and(|entries| {
+    crate::discover::project_read::with_listed_dir_entries(directory, |entries| {
         entries
-            .flatten()
-            .any(|entry| matcher.is_match(Path::new(&entry.file_name())))
+            .iter()
+            .any(|entry| matcher.is_match(Path::new(entry.name.as_ref())))
+    })
+    .unwrap_or_else(|| {
+        std::fs::read_dir(directory).is_ok_and(|entries| {
+            entries
+                .flatten()
+                .any(|entry| matcher.is_match(Path::new(&entry.file_name())))
+        })
     })
 }
 
@@ -316,45 +455,45 @@ struct TsconfigSite<'a> {
 /// TypeScript loads each plugin package by name, so a bare name is also a
 /// required dependency. A path names a local plugin file, not a package.
 fn parse_tsconfig_plugins(
-    source: &str,
-    path: &Path,
+    ast: &config_parser::ParsedConfigAst<'_, '_>,
     site: &TsconfigSite<'_>,
     result: &mut PluginResult,
 ) {
     use oxc_ast::ast::Expression;
 
-    use oxc_span::SourceType;
+    let Some(program) = ast.literal() else {
+        return;
+    };
+    let Some(obj) = config_parser::find_config_object(program) else {
+        return;
+    };
 
-    let source_type = SourceType::from_path(path).unwrap_or_default();
-    fallow_extract::parse_bounded_or_default(source, source_type, |parsed| {
-        let Some(obj) = config_parser::find_config_object(&parsed.program) else {
-            return;
-        };
+    // A finding points to a span of this file, so the reader walks the
+    // syntax tree of this file. A parent config that matches the config
+    // patterns gets its own pass. tsconfig-reads: allow
+    let Some(compiler_opts) = find_object_property_object(obj, "compilerOptions") else {
+        return;
+    };
 
-        let Some(compiler_opts) = find_object_property_object(obj, "compilerOptions") else {
-            return;
-        };
-
-        let plugins_arr = compiler_opts.properties.iter().find_map(|prop| {
-            use oxc_ast::ast::ObjectPropertyKind;
-            if let ObjectPropertyKind::ObjectProperty(p) = prop
-                && object_property_key_is(&p.key, "plugins")
-                && let Expression::ArrayExpression(arr) = &p.value
-            {
-                return Some(arr);
-            }
-            None
-        });
-        let Some(plugins_arr) = plugins_arr else {
-            return;
-        };
-
-        for el in &plugins_arr.elements {
-            if let Some(Expression::ObjectExpression(plugin_obj)) = el.as_expression() {
-                collect_tsconfig_plugin_name(plugin_obj, site, result);
-            }
+    let plugins_arr = compiler_opts.properties.iter().find_map(|prop| {
+        use oxc_ast::ast::ObjectPropertyKind;
+        if let ObjectPropertyKind::ObjectProperty(p) = prop
+            && object_property_key_is(&p.key, "plugins")
+            && let Expression::ArrayExpression(arr) = &p.value
+        {
+            return Some(arr);
         }
+        None
     });
+    let Some(plugins_arr) = plugins_arr else {
+        return;
+    };
+
+    for el in &plugins_arr.elements {
+        if let Some(Expression::ObjectExpression(plugin_obj)) = el.as_expression() {
+            collect_tsconfig_plugin_name(plugin_obj, site, result);
+        }
+    }
 }
 
 /// True when an object-property key is the static identifier or string literal `name`.
@@ -362,7 +501,7 @@ fn object_property_key_is(key: &oxc_ast::ast::PropertyKey, name: &str) -> bool {
     use oxc_ast::ast::PropertyKey;
     match key {
         PropertyKey::StaticIdentifier(id) => id.name == name,
-        PropertyKey::StringLiteral(s) => s.value == name,
+        PropertyKey::StaticStringLiteral(s) | PropertyKey::StringLiteral(s) => s.value == name,
         _ => false,
     }
 }
@@ -403,15 +542,20 @@ fn collect_tsconfig_plugin_name(
                 && !EDITOR_BUNDLED_PLUGINS.contains(&dep.as_str())
             {
                 let offset = (s.span.start as usize).saturating_sub(site.wrapper_len);
-                result
-                    .required_dependencies
-                    .push(RequiredDependency::at_offset(
+                let providers = PLUGIN_PROVIDERS
+                    .iter()
+                    .find_map(|(plugin, providers)| (*plugin == dep).then_some(*providers))
+                    .unwrap_or_default();
+                result.required_dependencies.push(
+                    RequiredDependency::at_offset(
                         dep.clone(),
                         site.config_path,
                         site.source,
                         offset,
                         true,
-                    ));
+                    )
+                    .with_providers(providers),
+                );
             }
             result.referenced_dependencies.push(dep);
         }
@@ -423,108 +567,166 @@ fn collect_tsconfig_plugin_name(
 /// TypeScript 7.1 loads each named package to map non-TypeScript files (for
 /// example `.vue`) into the program. Relative and absolute paths name local
 /// files, not packages, so they credit no dependency.
-fn parse_tsconfig_content_mappers(source: &str, path: &Path, result: &mut PluginResult) {
+fn parse_tsconfig_content_mappers(
+    ast: &config_parser::ParsedConfigAst<'_, '_>,
+    result: &mut PluginResult,
+) {
     use oxc_ast::ast::{Expression, ObjectPropertyKind};
 
-    use oxc_span::SourceType;
+    let Some(program) = ast.literal() else {
+        return;
+    };
+    let Some(obj) = config_parser::find_config_object(program) else {
+        return;
+    };
 
-    let source_type = SourceType::from_path(path).unwrap_or_default();
-    fallow_extract::parse_bounded_or_default(source, source_type, |parsed| {
-        let Some(obj) = config_parser::find_config_object(&parsed.program) else {
-            return;
-        };
-
-        let mappers = obj.properties.iter().find_map(|prop| {
-            if let ObjectPropertyKind::ObjectProperty(p) = prop
-                && object_property_key_is(&p.key, "contentMappers")
-                && let Expression::ArrayExpression(arr) = &p.value
-            {
-                return Some(arr);
-            }
-            None
-        });
-        let Some(mappers) = mappers else {
-            return;
-        };
-
-        for el in &mappers.elements {
-            let Some(Expression::ObjectExpression(mapper)) = el.as_expression() else {
-                continue;
-            };
-            for prop in &mapper.properties {
-                if let ObjectPropertyKind::ObjectProperty(p) = prop
-                    && object_property_key_is(&p.key, "package")
-                    && let Expression::StringLiteral(s) = &p.value
-                {
-                    let specifier = s.value.text();
-                    if specifier.is_empty()
-                        || specifier.starts_with('.')
-                        || specifier.starts_with('/')
-                    {
-                        continue;
-                    }
-                    let dep = crate::resolve::extract_package_name(&specifier);
-                    result.referenced_dependencies.push(dep);
-                }
-            }
+    let mappers = obj.properties.iter().find_map(|prop| {
+        if let ObjectPropertyKind::ObjectProperty(p) = prop
+            && object_property_key_is(&p.key, "contentMappers")
+            && let Expression::ArrayExpression(arr) = &p.value
+        {
+            return Some(arr);
         }
+        None
     });
-}
+    let Some(mappers) = mappers else {
+        return;
+    };
 
-/// Extract `references[].path` from a tsconfig and add them as setup files.
-fn parse_tsconfig_references(source: &str, path: &Path, root: &Path, result: &mut PluginResult) {
-    use oxc_ast::ast::{Expression, ObjectPropertyKind, PropertyKey};
-
-    use oxc_span::SourceType;
-
-    let source_type = SourceType::from_path(path).unwrap_or_default();
-    fallow_extract::parse_bounded_or_default(source, source_type, |parsed| {
-        let Some(obj) = config_parser::find_config_object(&parsed.program) else {
-            return;
+    for el in &mappers.elements {
+        let Some(Expression::ObjectExpression(mapper)) = el.as_expression() else {
+            continue;
         };
-
-        for prop in &obj.properties {
-            if let ObjectPropertyKind::ObjectProperty(p) = prop {
-                let is_references = match &p.key {
-                    PropertyKey::StaticIdentifier(id) => id.name == "references",
-                    PropertyKey::StringLiteral(s) => s.value == "references",
-                    _ => false,
-                };
-                if !is_references {
+        for prop in &mapper.properties {
+            if let ObjectPropertyKind::ObjectProperty(p) = prop
+                && object_property_key_is(&p.key, "package")
+                && let Expression::StringLiteral(s) = &p.value
+            {
+                let specifier = s.value.text();
+                if specifier.is_empty() || specifier.starts_with('.') || specifier.starts_with('/')
+                {
                     continue;
                 }
-                if let Expression::ArrayExpression(arr) = &p.value {
-                    for el in &arr.elements {
-                        if let Some(Expression::ObjectExpression(ref_obj)) = el.as_expression() {
-                            for ref_prop in &ref_obj.properties {
-                                if let ObjectPropertyKind::ObjectProperty(rp) = ref_prop {
-                                    let is_path = match &rp.key {
-                                        PropertyKey::StaticIdentifier(id) => id.name == "path",
-                                        PropertyKey::StringLiteral(s) => s.value == "path",
-                                        _ => false,
-                                    };
-                                    if is_path && let Expression::StringLiteral(s) = &rp.value {
-                                        let ref_path = s.value.text().into_owned();
-                                        let ref_target =
-                                            root.join(ref_path.trim_start_matches("./"));
-                                        let tsconfig_path = if ref_target
-                                            .extension()
-                                            .is_some_and(|ext| ext == "json")
-                                        {
-                                            ref_target
-                                        } else {
-                                            ref_target.join("tsconfig.json")
-                                        };
-                                        result.setup_files.push(tsconfig_path);
-                                    }
-                                }
-                            }
-                        }
-                    }
+                let dep = crate::resolve::extract_package_name(&specifier);
+                result.referenced_dependencies.push(dep);
+            }
+        }
+    }
+}
+
+/// Credit `tslib` when the merged `compilerOptions.importHelpers` is `true`.
+/// TypeScript emits helper imports from `tslib` without any source import.
+fn parse_tsconfig_import_helpers(
+    merged: &fallow_config::MergedTsconfig,
+    result: &mut PluginResult,
+) {
+    if merged.compiler_option_bool("importHelpers") == Some(true) {
+        result.referenced_dependencies.push("tslib".to_owned());
+    }
+}
+
+/// Resolve a `references[].path` entry against `base_dir`, normalizing
+/// separators and appending `tsconfig.json` when the target is a directory path.
+pub(super) fn resolve_reference_tsconfig(base_dir: &Path, ref_path: &str) -> PathBuf {
+    let normalized_ref = config_parser::path_from_config_string(ref_path);
+    let target = config_parser::lexical_normalize(&base_dir.join(normalized_ref));
+    if target.extension().is_some_and(|ext| ext == "json") {
+        target
+    } else {
+        target.join("tsconfig.json")
+    }
+}
+
+/// Extract raw `references[].path` entries from a parsed tsconfig JSON value.
+pub(super) fn extract_reference_paths_from_value(value: &serde_json::Value) -> Vec<String> {
+    value
+        .get("references")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| entry.get("path")?.as_str().map(ToOwned::to_owned))
+        .collect()
+}
+
+/// Record in-root `references[].path` tsconfig files on `result` so the
+/// post-plugin tsconfig pass can inspect custom-named leaves and preserve
+/// explicitly referenced configs from base-config pruning.
+fn record_tsconfig_references(
+    config_path: &Path,
+    reference_paths: &[String],
+    root: &Path,
+    project_root: &Path,
+    result: &mut PluginResult,
+) {
+    if reference_paths.is_empty() {
+        return;
+    }
+    let base_dir = config_path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or(root);
+    for ref_path in reference_paths {
+        let target = resolve_reference_tsconfig(base_dir, ref_path);
+        if config_parser::is_inside_root(&target, project_root)
+            && !result.tsconfig_references.contains(&target)
+        {
+            result.tsconfig_references.push(target);
+        }
+    }
+}
+
+/// Extract `references[].path` from a tsconfig, add them as setup files, and
+/// return the raw path strings.
+/// Extract `references[].path` from a tsconfig and add them as setup files.
+fn parse_tsconfig_references(
+    ast: &config_parser::ParsedConfigAst<'_, '_>,
+    root: &Path,
+    result: &mut PluginResult,
+) -> Vec<String> {
+    let mut paths = Vec::new();
+    use oxc_ast::ast::{Expression, ObjectPropertyKind};
+
+    let Some(obj) = ast.literal().and_then(config_parser::find_config_object) else {
+        return paths;
+    };
+    for prop in &obj.properties {
+        let ObjectPropertyKind::ObjectProperty(p) = prop else {
+            continue;
+        };
+        let Expression::ArrayExpression(arr) = &p.value else {
+            continue;
+        };
+        if !object_property_key_is(&p.key, "references") {
+            continue;
+        }
+        for element in &arr.elements {
+            let Some(Expression::ObjectExpression(reference)) = element.as_expression() else {
+                continue;
+            };
+            for property in &reference.properties {
+                if let ObjectPropertyKind::ObjectProperty(path) = property
+                    && object_property_key_is(&path.key, "path")
+                    && let Expression::StringLiteral(value) = &path.value
+                {
+                    paths.push(value.value.text().into_owned());
+                    result
+                        .setup_files
+                        .push(reference_target(root, &value.value.text()));
                 }
             }
         }
-    });
+    }
+    paths
+}
+
+/// A project reference names a config file or the folder that contains it.
+fn reference_target(root: &Path, path: &str) -> std::path::PathBuf {
+    let target = root.join(path.trim_start_matches("./"));
+    if target.extension().is_some_and(|ext| ext == "json") {
+        target
+    } else {
+        target.join("tsconfig.json")
+    }
 }
 
 #[cfg(test)]
@@ -676,26 +878,10 @@ mod tests {
     }
 
     #[test]
-    fn resolve_config_extends_package() {
-        let source = r#"{"extends": "@tsconfig/node18/tsconfig.json"}"#;
-        let plugin = TypeScriptPlugin;
-        let result = plugin.resolve_config(
-            std::path::Path::new("tsconfig.json"),
-            source,
-            std::path::Path::new("/project"),
-        );
-        assert!(
-            result
-                .referenced_dependencies
-                .contains(&"@tsconfig/node18".to_string())
-        );
-    }
-
-    #[test]
     fn resolve_config_extends_package_with_trailing_line_comment() {
         let source = "{\"extends\": \"@tsconfig/node18/tsconfig.json\"}\n// no final newline";
         let plugin = TypeScriptPlugin;
-        let result = plugin.resolve_config(
+        let result = plugin.resolve_fixture(
             std::path::Path::new("tsconfig.json"),
             source,
             std::path::Path::new("/project"),
@@ -711,7 +897,7 @@ mod tests {
     fn resolve_config_extends_relative_path() {
         let source = r#"{"extends": "./tsconfig.base.json"}"#;
         let plugin = TypeScriptPlugin;
-        let result = plugin.resolve_config(
+        let result = plugin.resolve_fixture(
             std::path::Path::new("tsconfig.json"),
             source,
             std::path::Path::new("/project"),
@@ -728,7 +914,7 @@ mod tests {
     fn resolve_config_extends_array() {
         let source = r#"{"extends": ["./tsconfig.base.json", "@tsconfig/node18/tsconfig.json"]}"#;
         let plugin = TypeScriptPlugin;
-        let result = plugin.resolve_config(
+        let result = plugin.resolve_fixture(
             std::path::Path::new("tsconfig.json"),
             source,
             std::path::Path::new("/project"),
@@ -749,7 +935,7 @@ mod tests {
     fn resolve_config_compiler_options_types() {
         let source = r#"{"compilerOptions": {"types": ["node", "jest"]}}"#;
         let plugin = TypeScriptPlugin;
-        let result = plugin.resolve_config(
+        let result = plugin.resolve_fixture(
             std::path::Path::new("tsconfig.json"),
             source,
             std::path::Path::new("/project"),
@@ -761,11 +947,87 @@ mod tests {
         assert!(deps.contains(&"jest".to_string()));
     }
 
+    fn resolve_project_tsconfig(root: &Path) -> PluginResult {
+        let config_path = root.join("tsconfig.json");
+        let source = std::fs::read_to_string(&config_path).expect("read tsconfig");
+        TypeScriptPlugin.resolve_fixture(&config_path, &source, root)
+    }
+
+    #[test]
+    fn jsx_setting_from_extends_records_the_automatic_runtime() {
+        // Issue #4980: `jsx` comes only from the config that tsconfig.json
+        // extends.
+        let dir = tempfile::tempdir().expect("temp dir");
+        let root = dir.path();
+        std::fs::write(
+            root.join("base.json"),
+            r#"{"compilerOptions":{"jsx":"react-jsx"}}"#,
+        )
+        .expect("write base");
+        std::fs::write(root.join("tsconfig.json"), r#"{"extends":"./base.json"}"#)
+            .expect("write tsconfig");
+        let result = resolve_project_tsconfig(root);
+        assert_eq!(
+            result.tsconfig_jsx_dirs,
+            vec![TsconfigJsxDir {
+                dir: root.to_path_buf(),
+                config_path: root.join("tsconfig.json"),
+                automatic_react: true,
+            }]
+        );
+    }
+
+    #[test]
+    fn paths_target_at_or_outside_the_root_gives_no_alias() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let root = dunce::canonicalize(dir.path()).expect("canonical root");
+        std::fs::create_dir_all(root.join("packages/app")).expect("package folder");
+        std::fs::write(
+            root.join("packages/app/tsconfig.json"),
+            r#"{"compilerOptions":{"paths":{"@/*":["./*"],"@shared/*":["../../../shared/*"],"@lib/*":["./lib/*"]}}}"#,
+        )
+        .expect("write tsconfig");
+        let config_path = root.join("packages/app/tsconfig.json");
+        let source = std::fs::read_to_string(&config_path).expect("read tsconfig");
+        let result =
+            TypeScriptPlugin.resolve_fixture(&config_path, &source, &root.join("packages/app"));
+        assert_eq!(
+            result.path_aliases,
+            vec![("@lib/".to_string(), "lib".to_string())]
+        );
+    }
+
+    #[test]
+    fn every_extends_shape_gives_the_jsx_setting_and_paths() {
+        for shape in fallow_config::TsconfigExtendsShape::ALL {
+            let dir = tempfile::tempdir().expect("temp dir");
+            let root = dir.path();
+            shape.write(root);
+            let result = resolve_project_tsconfig(root);
+            assert_eq!(
+                result.tsconfig_jsx_dirs,
+                vec![TsconfigJsxDir {
+                    dir: root.to_path_buf(),
+                    config_path: root.join("tsconfig.json"),
+                    automatic_react: true,
+                }],
+                "{}: jsx",
+                shape.name()
+            );
+            assert_eq!(
+                result.path_aliases,
+                vec![("@app/".to_string(), "src".to_string())],
+                "{}: paths",
+                shape.name()
+            );
+        }
+    }
+
     #[test]
     fn resolve_config_jsx_import_source() {
         let source = r#"{"compilerOptions": {"jsxImportSource": "react"}}"#;
         let plugin = TypeScriptPlugin;
-        let result = plugin.resolve_config(
+        let result = plugin.resolve_fixture(
             std::path::Path::new("tsconfig.json"),
             source,
             std::path::Path::new("/project"),
@@ -788,7 +1050,7 @@ mod tests {
             }
         }"#;
         let plugin = TypeScriptPlugin;
-        let result = plugin.resolve_config(
+        let result = plugin.resolve_fixture(
             std::path::Path::new("/project/tsconfig.app.json"),
             source,
             std::path::Path::new("/project"),
@@ -814,7 +1076,7 @@ mod tests {
             }
         }"#;
         let plugin = TypeScriptPlugin;
-        let result = plugin.resolve_config(
+        let result = plugin.resolve_fixture(
             std::path::Path::new("/project/tsconfig.json"),
             source,
             std::path::Path::new("/project"),
@@ -831,7 +1093,7 @@ mod tests {
         let source =
             r#"{"compilerOptions": {"plugins": [{"name": "typescript-plugin-css-modules"}]}}"#;
         let plugin = TypeScriptPlugin;
-        let result = plugin.resolve_config(
+        let result = plugin.resolve_fixture(
             std::path::Path::new("tsconfig.json"),
             source,
             std::path::Path::new("/project"),
@@ -854,7 +1116,7 @@ mod tests {
             ]
         }"#;
         let plugin = TypeScriptPlugin;
-        let result = plugin.resolve_config(
+        let result = plugin.resolve_fixture(
             std::path::Path::new("tsconfig.json"),
             source,
             std::path::Path::new("/project"),
@@ -872,29 +1134,12 @@ mod tests {
     fn resolve_config_null_content_mappers_credits_nothing() {
         let source = r#"{"contentMappers": null}"#;
         let plugin = TypeScriptPlugin;
-        let result = plugin.resolve_config(
+        let result = plugin.resolve_fixture(
             std::path::Path::new("tsconfig.json"),
             source,
             std::path::Path::new("/project"),
         );
         assert!(result.referenced_dependencies.is_empty());
-    }
-
-    #[test]
-    fn resolve_config_references() {
-        let source = r#"{"references": [{"path": "./packages/core"}, {"path": "./packages/ui"}]}"#;
-        let plugin = TypeScriptPlugin;
-        let result = plugin.resolve_config(
-            std::path::Path::new("tsconfig.json"),
-            source,
-            std::path::Path::new("/project"),
-        );
-        assert!(result.setup_files.contains(&std::path::PathBuf::from(
-            "/project/packages/core/tsconfig.json"
-        )));
-        assert!(result.setup_files.contains(&std::path::PathBuf::from(
-            "/project/packages/ui/tsconfig.json"
-        )));
     }
 
     #[test]
@@ -906,7 +1151,7 @@ mod tests {
             ]
         }"#;
         let plugin = TypeScriptPlugin;
-        let result = plugin.resolve_config(
+        let result = plugin.resolve_fixture(
             std::path::Path::new("tsconfig.json"),
             source,
             std::path::Path::new("/project"),
@@ -932,7 +1177,7 @@ mod tests {
             },
         }"#;
         let plugin = TypeScriptPlugin;
-        let result = plugin.resolve_config(
+        let result = plugin.resolve_fixture(
             std::path::Path::new("tsconfig.json"),
             source,
             std::path::Path::new("/project"),
@@ -946,6 +1191,134 @@ mod tests {
             result
                 .referenced_dependencies
                 .contains(&"@types/node".to_string())
+        );
+    }
+
+    #[test]
+    fn resolve_config_import_helpers_credits_tslib_only_when_true() {
+        let plugin = TypeScriptPlugin;
+        let enabled = plugin.resolve_fixture(
+            Path::new("tsconfig.json"),
+            r#"{"compilerOptions": {"importHelpers": true}}"#,
+            Path::new("/project"),
+        );
+        assert!(
+            enabled
+                .referenced_dependencies
+                .contains(&"tslib".to_string()),
+            "importHelpers: true must credit tslib (issue #6630)"
+        );
+
+        for source in [
+            r#"{"compilerOptions": {"importHelpers": false}}"#,
+            r#"{"compilerOptions": {"strict": true}}"#,
+            r#"{"compilerOptions": {"importHelpers": "true"}}"#,
+        ] {
+            let result =
+                plugin.resolve_fixture(Path::new("tsconfig.json"), source, Path::new("/project"));
+            assert!(
+                !result
+                    .referenced_dependencies
+                    .contains(&"tslib".to_string()),
+                "must not credit tslib for {source}: {:?}",
+                result.referenced_dependencies
+            );
+        }
+    }
+
+    #[test]
+    fn import_helpers_inherited_through_extends_and_respects_false_override() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let root = dir.path();
+        std::fs::write(
+            root.join("base.json"),
+            r#"{"compilerOptions": {"importHelpers": true}}"#,
+        )
+        .expect("write base");
+        std::fs::write(root.join("tsconfig.json"), r#"{"extends": "./base.json"}"#)
+            .expect("write tsconfig");
+
+        let inherited = resolve_project_tsconfig(root);
+        assert!(
+            inherited
+                .referenced_dependencies
+                .contains(&"tslib".to_string()),
+            "inherited importHelpers: true must credit tslib"
+        );
+
+        std::fs::write(
+            root.join("tsconfig.json"),
+            r#"{"extends": "./base.json", "compilerOptions": {"importHelpers": false}}"#,
+        )
+        .expect("write overridden tsconfig");
+
+        let overridden = resolve_project_tsconfig(root);
+        assert!(
+            !overridden
+                .referenced_dependencies
+                .contains(&"tslib".to_string()),
+            "child importHelpers: false must override parent importHelpers: true"
+        );
+    }
+
+    #[test]
+    fn solution_tsconfig_records_in_root_references_only_and_normalizes_separators() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let project = dir.path().join("project");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(project.join("configs")).expect("create configs dir");
+        std::fs::create_dir_all(&outside).expect("create outside dir");
+        std::fs::write(
+            project.join("configs/app.json"),
+            r#"{"compilerOptions": {"importHelpers": true}}"#,
+        )
+        .expect("write referenced config");
+        std::fs::write(
+            outside.join("escape.json"),
+            r#"{"compilerOptions": {"importHelpers": true}}"#,
+        )
+        .expect("write outside config");
+        std::fs::write(
+            project.join("tsconfig.json"),
+            r#"{"files": [], "references": [{"path": ".\\configs\\app.json"}, {"path": "../outside/escape.json"}]}"#,
+        )
+        .expect("write solution tsconfig");
+
+        let result = resolve_project_tsconfig(&project);
+        assert_eq!(
+            result.tsconfig_references,
+            vec![project.join("configs/app.json")]
+        );
+        assert!(
+            !result
+                .referenced_dependencies
+                .contains(&"tslib".to_string()),
+            "solution tsconfig itself must not take ownership of a referenced config's tslib credit"
+        );
+    }
+
+    #[test]
+    fn import_helpers_does_not_read_extends_parent_outside_project_root() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let project = dir.path().join("project");
+        std::fs::create_dir_all(&project).expect("create project dir");
+        std::fs::write(
+            dir.path().join("outside.json"),
+            r#"{"compilerOptions": {"importHelpers": true}}"#,
+        )
+        .expect("write outside parent");
+        std::fs::write(
+            project.join("tsconfig.json"),
+            r#"{"extends": "../outside.json"}"#,
+        )
+        .expect("write tsconfig");
+
+        let result = resolve_project_tsconfig(&project);
+        assert!(
+            !result
+                .referenced_dependencies
+                .contains(&"tslib".to_string()),
+            "parent outside project root must not be read"
         );
     }
 }

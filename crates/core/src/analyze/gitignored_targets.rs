@@ -31,8 +31,10 @@ const DIR_IGNORE_FILES: [&str; 2] = [".gitignore", ".ignore"];
 pub(super) struct GitignoredTargets<'a> {
     root: &'a Path,
     repo_root: OnceCell<Option<PathBuf>>,
-    dir_matchers: FxHashMap<PathBuf, Gitignore>,
-    exclude: Option<Gitignore>,
+    /// Cached per-directory ignore matcher. `None` means the directory does not
+    /// exist on disk or has no `.gitignore`/`.ignore` rules.
+    dir_matchers: FxHashMap<PathBuf, Option<Gitignore>>,
+    exclude: OnceCell<Option<Gitignore>>,
 }
 
 impl<'a> GitignoredTargets<'a> {
@@ -41,7 +43,7 @@ impl<'a> GitignoredTargets<'a> {
             root,
             repo_root: OnceCell::new(),
             dir_matchers: FxHashMap::default(),
-            exclude: None,
+            exclude: OnceCell::new(),
         }
     }
 
@@ -68,40 +70,86 @@ impl<'a> GitignoredTargets<'a> {
         !paths.is_empty() && paths.iter().all(|path| self.ignores_missing_path(path))
     }
 
-    /// Return `true` when `target` does not exist and an ignore rule of the
-    /// repository ignores it or one of its parent directories.
-    fn ignores_missing_path(&mut self, target: &Path) -> bool {
-        if target.exists() {
-            return false;
-        }
+    /// Return `true` when the exact `target` path does not exist on disk and
+    /// an ignore rule of the repository ignores `target` or one of its parent
+    /// directories. Unlike [`Self::ignores_missing_paths`], this does not probe
+    /// sibling extension candidates, so a partly built output directory (for
+    /// example `dist/foo.d.ts` present while `dist/foo.js` is absent) still
+    /// treats the missing `dist/foo.js` as gitignored.
+    pub(super) fn is_gitignored_path(&mut self, target: &Path) -> bool {
         let Some(repo_root) = self.repo_root() else {
             return false;
         };
-        if target == repo_root || !target.starts_with(&repo_root) {
+        if !target.starts_with(&repo_root) || target.exists() {
+            return false;
+        }
+        self.matches_ignore_rule(target, &repo_root)
+    }
+
+    /// Return `true` when `target`, or a file that the resolver tries for
+    /// it, is a missing path that an ignore rule of the repository ignores.
+    ///
+    /// An import usually leaves out the extension (`./keys.generated` for
+    /// `keys.generated.ts`), names a directory index, or names the `.js`
+    /// output of a `.ts` file. The ignore rule names the file on disk, so
+    /// each of these file names is tested too. When one of them exists, a
+    /// missing generated file does not explain the unresolved import.
+    ///
+    /// A rule such as `*.js` or `index.js` ignores a file name that fallow
+    /// built for any import, so it would hide a typo. A tried file name counts
+    /// only when the rule does not also ignore the same file name built from
+    /// another import name.
+    fn ignores_missing_path(&mut self, target: &Path) -> bool {
+        let Some(repo_root) = self.repo_root() else {
+            return false;
+        };
+        if !target.starts_with(&repo_root) {
+            return false;
+        }
+        let candidates = module_file_candidates(target);
+        // Check cached ignore matchers before statting candidate paths on disk.
+        // Most unresolved imports are not gitignored, so this avoids probing
+        // all candidate extensions when no rule matches.
+        let ignored_by_rule = candidates.iter().any(|candidate| {
+            self.matches_ignore_rule(&candidate.path, &repo_root)
+                && candidate
+                    .name_probe
+                    .as_deref()
+                    .is_none_or(|probe| !self.matches_ignore_rule(probe, &repo_root))
+        });
+        if !ignored_by_rule {
+            return false;
+        }
+        !candidates.iter().any(|candidate| candidate.path.exists())
+    }
+
+    /// Return `true` when an ignore rule of the repository ignores `target`
+    /// or one of its parent directories.
+    fn matches_ignore_rule(&mut self, target: &Path, repo_root: &Path) -> bool {
+        if target == repo_root || fallow_types::strip_path_prefix(target, repo_root).is_none() {
             return false;
         }
 
         // The deepest directory decides first, because a nested ignore file
         // overrides the rules of its parent directories.
         for dir in target.ancestors().skip(1) {
-            if !dir.starts_with(&repo_root) {
+            if fallow_types::strip_path_prefix(dir, repo_root).is_none() {
                 break;
             }
-            if !dir.is_dir() {
+            let Some(matcher) = self.dir_matcher(dir, repo_root) else {
                 continue;
-            }
-            match self
-                .dir_matcher(dir)
-                .matched_path_or_any_parents(target, false)
-            {
+            };
+            match matcher.matched_path_or_any_parents(target, false) {
                 Match::Ignore(_) => return true,
                 Match::Whitelist(_) => return false,
                 Match::None => {}
             }
         }
-        self.exclude_matcher(&repo_root)
-            .matched_path_or_any_parents(target, false)
-            .is_ignore()
+        self.exclude_matcher(repo_root).is_some_and(|matcher| {
+            matcher
+                .matched_path_or_any_parents(target, false)
+                .is_ignore()
+        })
     }
 
     fn repo_root(&self) -> Option<PathBuf> {
@@ -115,30 +163,146 @@ impl<'a> GitignoredTargets<'a> {
             .clone()
     }
 
-    fn dir_matcher(&mut self, dir: &Path) -> &Gitignore {
-        self.dir_matchers
-            .entry(dir.to_path_buf())
-            .or_insert_with(|| {
-                build_matcher(dir, DIR_IGNORE_FILES.iter().map(|name| dir.join(name)))
-            })
+    fn dir_matcher(&mut self, dir: &Path, repo_root: &Path) -> Option<&Gitignore> {
+        if !self.dir_matchers.contains_key(dir) {
+            let matcher = if dir.is_dir() {
+                build_matcher(
+                    dir,
+                    repo_root,
+                    DIR_IGNORE_FILES.iter().map(|name| dir.join(name)),
+                )
+            } else {
+                None
+            };
+            self.dir_matchers.insert(dir.to_path_buf(), matcher);
+        }
+        self.dir_matchers.get(dir).and_then(Option::as_ref)
     }
 
-    fn exclude_matcher(&mut self, repo_root: &Path) -> &Gitignore {
-        self.exclude.get_or_insert_with(|| {
-            build_matcher(
-                repo_root,
-                std::iter::once(repo_root.join(".git").join("info").join("exclude")),
-            )
-        })
+    fn exclude_matcher(&self, repo_root: &Path) -> Option<&Gitignore> {
+        self.exclude
+            .get_or_init(|| {
+                build_matcher(
+                    repo_root,
+                    repo_root,
+                    std::iter::once(repo_root.join(".git").join("info").join("exclude")),
+                )
+            })
+            .as_ref()
     }
+}
+
+/// The module extensions that the resolver appends to a specifier.
+const MODULE_EXTENSIONS: [&str; 9] = ["ts", "tsx", "d.ts", "mts", "cts", "js", "jsx", "mjs", "cjs"];
+
+/// The source extensions that a TypeScript import of an output extension
+/// names, for example `./api.js` for `api.ts`.
+const OUTPUT_TO_SOURCE_EXTENSIONS: [(&str, &[&str]); 4] = [
+    ("js", &["ts", "tsx", "d.ts"]),
+    ("jsx", &["tsx"]),
+    ("mjs", &["mts", "d.mts"]),
+    ("cjs", &["cts", "d.cts"]),
+];
+
+/// A file name that no import uses. It takes the place of the import name in
+/// the name probe of a candidate.
+const NAME_PROBE: &str = "fallow-name-probe";
+
+/// A file that the resolver tries for the missing target of an import.
+struct Candidate {
+    path: PathBuf,
+    /// The same file name built from [`NAME_PROBE`] in place of the import
+    /// name. `None` for the target itself, which fallow does not build.
+    name_probe: Option<PathBuf>,
+}
+
+/// `target` itself, then the files that the resolver tries for it: each
+/// module extension appended, each directory index, and the source files of
+/// an output extension.
+fn module_file_candidates(target: &Path) -> Vec<Candidate> {
+    let mut candidates = vec![Candidate {
+        path: target.to_path_buf(),
+        name_probe: None,
+    }];
+    let Some(name) = target.file_name().and_then(|name| name.to_str()) else {
+        return candidates;
+    };
+    let probe_target = target.with_file_name(NAME_PROBE);
+    for extension in MODULE_EXTENSIONS {
+        candidates.push(Candidate {
+            path: target.with_file_name(format!("{name}.{extension}")),
+            name_probe: Some(probe_target.with_file_name(format!("{NAME_PROBE}.{extension}"))),
+        });
+    }
+    for extension in MODULE_EXTENSIONS {
+        let index = format!("index.{extension}");
+        candidates.push(Candidate {
+            path: target.join(&index),
+            name_probe: Some(probe_target.join(&index)),
+        });
+    }
+    if let Some((stem, extension)) = name.rsplit_once('.')
+        && let Some((_, sources)) = OUTPUT_TO_SOURCE_EXTENSIONS
+            .iter()
+            .find(|(output, _)| *output == extension)
+    {
+        for source in *sources {
+            candidates.push(Candidate {
+                path: target.with_file_name(format!("{stem}.{source}")),
+                name_probe: Some(probe_target.with_file_name(format!("{NAME_PROBE}.{source}"))),
+            });
+        }
+    }
+    candidates
 }
 
 /// Build one matcher rooted at `dir` from the ignore files that exist. A line
 /// that does not parse is skipped, so the other lines of the file still apply.
-fn build_matcher(dir: &Path, files: impl Iterator<Item = PathBuf>) -> Gitignore {
+/// A file that is not a regular file, a link out of `repo_root`, or a file
+/// that is too large is not read.
+fn build_matcher(
+    dir: &Path,
+    repo_root: &Path,
+    files: impl Iterator<Item = PathBuf>,
+) -> Option<Gitignore> {
     let mut builder = GitignoreBuilder::new(dir);
-    for file in files.filter(|file| file.is_file()) {
+    let mut added = false;
+    for file in files.filter(|file| fallow_config::readable_ignore_file(file, repo_root)) {
         let _partial_error = builder.add(file);
+        added = true;
     }
-    builder.build().unwrap_or_else(|_| Gitignore::empty())
+    if !added {
+        return None;
+    }
+    let matcher = builder.build().ok()?;
+    (!matcher.is_empty()).then_some(matcher)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rules_of_a_gitignore_that_links_out_of_the_repository_do_not_apply() {
+        let outside = tempfile::tempdir().expect("outside directory");
+        std::fs::write(outside.path().join("rules"), "generated/\n").expect("rules");
+        let directory = tempfile::tempdir().expect("repository");
+        let root = directory.path();
+        std::fs::create_dir_all(root.join(".git")).expect("git directory");
+        std::fs::create_dir_all(root.join("src")).expect("src directory");
+        std::fs::write(root.join("src/index.ts"), "").expect("importer");
+        std::os::unix::fs::symlink(outside.path().join("rules"), root.join("src/.gitignore"))
+            .expect("link out of the repository");
+        let importer = root.join("src/index.ts");
+
+        assert!(
+            !GitignoredTargets::new(root).ignores_missing_target(&importer, "./generated/client")
+        );
+
+        std::fs::remove_file(root.join("src/.gitignore")).expect("remove link");
+        std::fs::write(root.join("src/.gitignore"), "generated/\n").expect("regular rules");
+        assert!(
+            GitignoredTargets::new(root).ignores_missing_target(&importer, "./generated/client")
+        );
+    }
 }

@@ -4,6 +4,7 @@
 //! detector adds a reason and its evidence to a row. The report is advisory:
 //! every action is `auto_fixable: false`, and nothing here removes code.
 
+use fallow_types::sort_rows;
 use std::path::{Path, PathBuf};
 
 use fallow_config::WorkspaceInfo;
@@ -168,17 +169,18 @@ pub(crate) fn aggregate_flags(
     in_scope: &dyn Fn(&Path) -> bool,
 ) -> Vec<RetirementFlag> {
     let mut groups: FxHashMap<FlagKey, Vec<RetirementSiteInput>> = FxHashMap::default();
+    let owners = fallow_config::WorkspaceOwners::new(workspaces);
     for site in sites {
         let key = FlagKey {
             kind: site.kind,
             sdk_name: site.sdk_name.clone(),
             flag_name: site.flag_name.clone(),
-            workspace: workspace_of(&site.path, root, workspaces),
+            workspace: workspace_of(&site.path, root, workspaces, &owners),
         };
         groups.entry(key).or_default().push(site);
     }
     for inputs in groups.values_mut() {
-        inputs.sort_by(|a, b| {
+        sort_rows(inputs, |a, b| {
             a.path
                 .cmp(&b.path)
                 .then(a.line.cmp(&b.line))
@@ -204,7 +206,7 @@ pub(crate) fn aggregate_flags(
             Some(build_row(key, &sites, all, root))
         })
         .collect();
-    rows.sort_by(compare_identity);
+    sort_rows(&mut rows, compare_identity);
     rows
 }
 
@@ -454,7 +456,7 @@ pub(crate) fn finish_report(
     for row in &mut rows {
         row.reasons
             .sort_by_key(|reason| RetirementReason::ALL.iter().position(|r| r == reason));
-        row.evidence.sort_by(|a, b| {
+        sort_rows(&mut row.evidence, |a, b| {
             reason_rank(a.reason)
                 .cmp(&reason_rank(b.reason))
                 .then(a.path.cmp(&b.path))
@@ -470,7 +472,7 @@ pub(crate) fn finish_report(
     }
     let summary = summarize(&rows);
     rows.retain(|row| passes_filters(row, options));
-    rows.sort_by(|a, b| compare_for_sort(a, b, options.sort));
+    sort_rows(&mut rows, |a, b| compare_for_sort(a, b, options.sort));
     if let Some(top) = options.top {
         rows.truncate(top);
     }
@@ -519,7 +521,7 @@ pub(crate) fn max_age_gate(
         .iter()
         .filter(|row| row.age_days.is_some_and(|age| age > max_days))
         .collect();
-    old.sort_by(|a, b| compare_for_sort(a, b, RetirementSort::Age));
+    sort_rows(&mut old, |a, b| compare_for_sort(a, b, RetirementSort::Age));
     let exceeded = !old.is_empty();
     FlagAgeGate {
         status: if exceeded {
@@ -608,15 +610,20 @@ fn compare_identity(a: &RetirementFlag, b: &RetirementFlag) -> std::cmp::Orderin
 
 /// Root-relative workspace path of the deepest workspace that holds `path`,
 /// or `None` for a file outside every workspace or a project without them.
-fn workspace_of(path: &Path, root: &Path, workspaces: &[WorkspaceInfo]) -> Option<String> {
-    workspaces
-        .iter()
-        .filter(|ws| path.starts_with(&ws.root) && ws.root != root)
-        .max_by_key(|ws| ws.root.components().count())
+fn workspace_of(
+    path: &Path,
+    root: &Path,
+    workspaces: &[WorkspaceInfo],
+    owners: &fallow_config::WorkspaceOwners,
+) -> Option<String> {
+    owners
+        .owner_of(path)
+        .and_then(|index| workspaces.get(index))
+        .filter(|ws| ws.root != root)
         .map(|ws| relative(&ws.root, root))
 }
 
-fn relative(path: &Path, root: &Path) -> String {
+pub(crate) fn relative(path: &Path, root: &Path) -> String {
     path.strip_prefix(root)
         .unwrap_or(path)
         .to_string_lossy()

@@ -1,8 +1,9 @@
+use crate::audit::AuditAnalysisSelection;
+use crate::audit::AuditAnalysisSelectionFlags;
 use crate::check::CheckResult;
-use crate::dupes::DupesResult;
+use crate::combined::CombinedFlags;
+use crate::duplication::DuplicationResult;
 use crate::health::HealthResult;
-
-use fallow_engine::repo_refs::short_head_sha;
 
 use super::CombinedOptions;
 
@@ -10,43 +11,57 @@ pub(super) fn record_combined_cache_state(
     opts: &CombinedOptions<'_>,
     check_result: Option<&CheckResult>,
 ) {
-    if opts.no_cache {
-        crate::telemetry::note_cache_state_unknown();
+    if opts.flags.contains(CombinedFlags::NO_CACHE) {
+        crate::run_facts::observe(|facts| facts.note_cache_state_unknown());
         return;
     }
 
     let Some(timings) = check_result.and_then(|check| check.timings.as_ref()) else {
-        crate::telemetry::note_cache_state_unknown();
+        crate::run_facts::observe(|facts| facts.note_cache_state_unknown());
         return;
     };
 
-    crate::telemetry::note_cache_state(timings.cache_hits, timings.cache_misses);
+    crate::run_facts::observe(|facts| {
+        facts.note_cache_state(timings.cache_hits, timings.cache_misses);
+    });
 }
 
 /// Whether this combined invocation is a true WHOLE-PROJECT run, the only shape
 /// allowed to write the Impact project track. Every narrowing that would make
 /// the counts not a stable whole-project denominator disqualifies it:
-/// - not all three analyses ran, or the dead-code section is narrowed
-///   (`--only` / `--skip`): a partial count is not a whole-project total;
+/// - the selection of analyses is not full by
+///   [`AuditAnalysisSelection::records_impact`], the rule that `fallow audit`
+///   also uses. `duplication_off_in_config` is true when
+///   `duplication.enabled: false` is in the config, whatever `--only-analyses` and
+///   `--skip-analyses` select;
 /// - any scope narrowing (`--changed-since` / `--workspace` /
 ///   `--changed-workspaces`): a subset count;
 /// - a process-wide diff filter is active (`--diff-file` / `--diff-stdin`,
 ///   read from the shared cache, NOT a `CombinedOptions` field): diff-scoped;
 /// - production mode (global or per-analysis): a different finding denominator
 ///   that must not interleave with default-mode records.
-fn is_whole_project_run(opts: &CombinedOptions<'_>) -> bool {
-    let all_analyses = opts.run_check
-        && opts.run_dupes
-        && opts.run_health
-        && opts.architecture == crate::check::ArchitectureSelection::All;
+pub(super) fn is_whole_project_run(
+    opts: &CombinedOptions<'_>,
+    duplication_off_in_config: bool,
+) -> bool {
+    let all_analyses = AuditAnalysisSelection {
+        flags: fallow_types::flag_set!(AuditAnalysisSelectionFlags {
+            DEAD_CODE: opts.flags.contains(CombinedFlags::RUN_CHECK),
+            HEALTH: opts.flags.contains(CombinedFlags::RUN_HEALTH),
+            DUPLICATION: opts.flags.contains(CombinedFlags::RUN_DUPLICATION),
+            DUPLICATION_OFF_IN_CONFIG: duplication_off_in_config,
+        }),
+        architecture: opts.architecture,
+    }
+    .records_impact();
     let no_scope_narrowing = opts.changed_since.is_none()
         && opts.workspace.is_none()
         && opts.changed_workspaces.is_none();
     let no_diff_filter = crate::report::ci::diff_filter::shared_diff_index().is_none();
-    let no_production = !opts.production
+    let no_production = !opts.flags.contains(CombinedFlags::PRODUCTION)
         && opts.production_dead_code != Some(true)
         && opts.production_health != Some(true)
-        && opts.production_dupes != Some(true);
+        && opts.production_duplication != Some(true);
     all_analyses && no_scope_narrowing && no_diff_filter && no_production
 }
 
@@ -59,25 +74,29 @@ fn is_whole_project_run(opts: &CombinedOptions<'_>) -> bool {
 pub(super) fn record_combined_impact(
     opts: &CombinedOptions<'_>,
     check_result: Option<&CheckResult>,
-    dupes_result: Option<&DupesResult>,
+    duplication_result: Option<&DuplicationResult>,
     health_result: Option<&HealthResult>,
 ) -> Result<(), String> {
-    if !is_whole_project_run(opts) {
-        return Ok(());
-    }
-    let (Some(check), Some(dupes), Some(health)) = (check_result, dupes_result, health_result)
-    else {
+    let (Some(check), Some(health)) = (check_result, health_result) else {
         return Ok(());
     };
+    let duplication_off_in_config = !check.config.duplication.runs_by_default();
+    if !is_whole_project_run(opts, duplication_off_in_config) {
+        return Ok(());
+    }
+    if duplication_result.is_none() && !duplication_off_in_config {
+        return Ok(());
+    }
+    let duplication_report = duplication_result.map(|duplication| duplication.report.as_ref());
 
-    let dead_code = check.results.total_issues();
+    let dead_code = check.results.total_findings();
     let complexity = health.report.findings.len();
-    let duplication = dupes.report.clone_groups.len();
+    let duplication = duplication_report.map_or(0, |report| report.clone_groups.len());
     let counts = crate::impact::ImpactCounts::from_combined(dead_code, complexity, duplication);
 
     let mut findings = crate::impact::collect_dead_code_findings(&check.results);
     findings.extend(crate::impact::collect_complexity_findings(&health.report));
-    let clones = crate::impact::collect_clone_findings(&dupes.report);
+    let clones = duplication_report.map(crate::impact::collect_clone_findings);
     let suppressions = check.results.active_suppressions.as_slice();
 
     let attribution = crate::impact::AttributionInput {
@@ -96,7 +115,7 @@ pub(super) fn record_combined_impact(
     crate::impact::record_combined_run(
         opts.root,
         counts,
-        short_head_sha(opts.root).as_deref(),
+        super::report_probes::short_head(opts.root).as_deref(),
         env!("CARGO_PKG_VERSION"),
         &crate::vital_signs::chrono_timestamp(),
         Some(&attribution),

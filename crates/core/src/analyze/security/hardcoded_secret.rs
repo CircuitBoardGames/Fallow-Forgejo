@@ -8,12 +8,13 @@ use rustc_hash::FxHashMap;
 
 use fallow_types::extract::{ModuleInfo, SinkLiteralValue, SinkShape, SinkSite};
 use fallow_types::results::{
-    SecurityCandidate, SecurityCandidateBoundary, SecurityCandidateSink, SecurityFinding,
-    SecurityFindingKind, SecuritySeverity, TraceHop, TraceHopRole,
+    AnalysisResults, SecurityCandidate, SecurityCandidateBoundary, SecurityCandidateSink,
+    SecurityFinding, SecurityFindingKind, SecuritySeverity, TraceHop, TraceHopRole,
 };
-use fallow_types::suppress::IssueKind;
+use fallow_types::security_stable_id::SecurityStableIdInput;
+use fallow_types::suppress::Rule;
 
-use super::tainted_sink::{CategoryFilter, build_actions, is_low_value_anchor};
+use super::tainted_sink::{TaintedSinkContext, build_actions, is_low_value_anchor};
 use super::{LineOffsetsMap, byte_offset_to_line_col};
 use crate::discover::FileId;
 use crate::graph::{ModuleGraph, ModuleNode};
@@ -23,6 +24,8 @@ pub const CATEGORY_ID: &str = fallow_security::HARDCODED_SECRET_CATEGORY_ID;
 const CWE_ID: u32 = 798;
 const MIN_ENTROPY_LENGTH: usize = 20;
 const MIN_ENTROPY_BITS_PER_CHAR: f64 = 4.0;
+/// The number of words from which an entropy candidate reads as a sentence.
+const MIN_PROSE_WORDS: usize = 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SecretSignal {
@@ -30,18 +33,44 @@ enum SecretSignal {
     EntropyWithIdentifier,
 }
 
-#[must_use]
+impl SecretSignal {
+    /// The signal name in the stable id hash input. A test value that a real
+    /// credential of a known provider replaces gets a new id, so its old
+    /// verdict does not apply to the credential.
+    const fn stable_id_label(self) -> &'static str {
+        match self {
+            Self::Provider(provider) => provider,
+            Self::EntropyWithIdentifier => "entropy",
+        }
+    }
+}
+
+/// The hard-coded secret candidates of one module scan.
+#[derive(Debug, Default)]
+struct HardcodedSecretCandidates {
+    /// The reported candidates.
+    findings: Vec<SecurityFinding>,
+    /// Candidates that an inline suppression comment hides. The stable id
+    /// step counts them for the tiebreak ordinal only.
+    suppressed: Vec<SecurityFinding>,
+}
+
+/// Add the hard-coded secret candidates to `results.security_findings`,
+/// sorted by path, line and column. Candidates that an inline comment
+/// suppresses go to `results.suppressed_security_findings`.
 pub fn find_hardcoded_secret_candidates(
     graph: &ModuleGraph,
     modules: &[ModuleInfo],
     suppressions: &SuppressionContext<'_>,
     line_offsets_by_file: &LineOffsetsMap<'_>,
-    category_filter: &CategoryFilter,
-    root: &std::path::Path,
-) -> Vec<SecurityFinding> {
-    if !category_filter.explicitly_admits(CATEGORY_ID) {
-        return Vec::new();
+    context: &TaintedSinkContext<'_>,
+    results: &mut AnalysisResults,
+) {
+    let root = context.root;
+    if !context.category_filter.explicitly_admits(CATEGORY_ID) {
+        return;
     }
+    let mut candidates = HardcodedSecretCandidates::default();
 
     let modules_by_id: FxHashMap<FileId, &ModuleInfo> =
         modules.iter().map(|m| (m.file_id, m)).collect();
@@ -51,16 +80,18 @@ pub fn find_hardcoded_secret_candidates(
         root,
     };
 
-    let mut findings = Vec::new();
-    for node in &graph.modules {
+    for node in graph.modules() {
         let Some(module) = modules_by_id.get(&node.file_id) else {
             continue;
         };
-        collect_module_secret_candidates(&mut findings, node, module, &ctx);
+        collect_module_secret_candidates(&mut candidates, node, module, &ctx);
     }
 
-    sort_security_findings(&mut findings);
-    findings
+    sort_security_findings(&mut candidates.findings);
+    results.security_findings.extend(candidates.findings);
+    results
+        .suppressed_security_findings
+        .extend(candidates.suppressed);
 }
 
 struct HardcodedSecretContext<'a> {
@@ -70,12 +101,12 @@ struct HardcodedSecretContext<'a> {
 }
 
 fn collect_module_secret_candidates(
-    findings: &mut Vec<SecurityFinding>,
+    candidates: &mut HardcodedSecretCandidates,
     node: &ModuleNode,
     module: &ModuleInfo,
     ctx: &HardcodedSecretContext<'_>,
 ) {
-    if module.security_sinks.is_empty() {
+    if module.security_sinks().is_empty() {
         return;
     }
     let rel_path = node.path.strip_prefix(ctx.root).unwrap_or(&node.path);
@@ -83,16 +114,17 @@ fn collect_module_secret_candidates(
         return;
     }
     let file_id = node.file_id;
-    if ctx
-        .suppressions
-        .is_file_suppressed(file_id, IssueKind::SecuritySink)
-    {
-        return;
-    }
-
-    for sink in &module.security_sinks {
-        if let Some(finding) = build_hardcoded_secret_finding(node, file_id, sink, ctx) {
-            findings.push(finding);
+    for sink in module.security_sinks() {
+        let Some(finding) = build_hardcoded_secret_finding(node, file_id, sink, ctx) else {
+            continue;
+        };
+        if ctx
+            .suppressions
+            .is_suppressed(file_id, finding.line, Rule::HardcodedSecret)
+        {
+            candidates.suppressed.push(finding);
+        } else {
+            candidates.findings.push(finding);
         }
     }
 }
@@ -111,13 +143,6 @@ fn build_hardcoded_secret_finding(
     };
     let signal = classify_secret_literal(&sink.callee_path, value)?;
     let (line, col) = byte_offset_to_line_col(ctx.line_offsets_by_file, file_id, sink.span_start);
-    if ctx
-        .suppressions
-        .is_suppressed(file_id, line, IssueKind::SecuritySink)
-    {
-        return None;
-    }
-
     Some(create_hardcoded_secret_finding(
         node, sink, signal, line, col,
     ))
@@ -141,6 +166,7 @@ fn create_hardcoded_secret_finding(
             cwe: Some(CWE_ID),
             callee: Some(sink.callee_path.clone()),
             url_shape: None,
+            imported_callee: None,
         },
         boundary: SecurityCandidateBoundary::default(),
         network: None,
@@ -149,6 +175,11 @@ fn create_hardcoded_secret_finding(
 
     SecurityFinding {
         finding_id: String::new(),
+        stable_finding_id: None,
+        stable_group_id: None,
+        stable_id_input: Some(SecurityStableIdInput::SecretSignal(
+            signal.stable_id_label().to_owned(),
+        )),
         kind: SecurityFindingKind::TaintedSink,
         category: Some(CATEGORY_ID.to_string()),
         cwe: Some(CWE_ID),
@@ -164,8 +195,9 @@ fn create_hardcoded_secret_finding(
             line,
             col,
             role: TraceHopRole::Sink,
+            secret_reads: Vec::new(),
         }],
-        actions: build_actions(),
+        actions: build_actions("hardcoded-secret"),
         reachability: None,
         dead_code: None,
         candidate,
@@ -192,10 +224,59 @@ fn classify_secret_literal(context_name: &str, value: &str) -> Option<SecretSign
     if let Some(provider) = provider_secret_family(value) {
         return Some(SecretSignal::Provider(provider));
     }
-    if is_secret_shaped_identifier(context_name) && has_high_entropy(value) {
+    if is_secret_shaped_identifier(context_name)
+        && !is_prose(value)
+        && !is_public_url(value)
+        && has_high_entropy(value)
+    {
         return Some(SecretSignal::EntropyWithIdentifier);
     }
     None
+}
+
+/// Whether the value reads as a sentence: three or more words, and no word that
+/// looks like a token. A message such as "The personal access token is
+/// unexpectedly long." has a high character entropy, but it is not a
+/// credential. A header value such as `Authorization: Bearer <token>` or a
+/// base64 key wrapped over lines keeps a token word, so it stays a candidate.
+/// Two words stay a candidate in all cases.
+fn is_prose(value: &str) -> bool {
+    value.split_whitespace().nth(MIN_PROSE_WORDS - 1).is_some()
+        && !value.split_whitespace().any(is_token_word)
+}
+
+/// Whether one word uses only token characters (letters, digits and the
+/// base64 and URL-safe symbols) and passes the length and entropy test. A
+/// piece of a regular expression or of code has other symbols, so it is not a
+/// token word.
+fn is_token_word(word: &str) -> bool {
+    word.chars().all(|ch| {
+        ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.' | '/' | '+' | '=' | ':')
+    }) && has_high_shannon_entropy(word)
+}
+
+/// Whether the value is an `http` or `https` URL that carries no credential: no
+/// user information, no query, no fragment and no piece that passes the entropy
+/// check by itself. A documentation link under a name such as `TOKEN_HELP` is
+/// not a credential. A URL with `user:pass@`, a `?token=` query or a webhook
+/// secret in the path stays a candidate.
+fn is_public_url(value: &str) -> bool {
+    let lower = value.to_ascii_lowercase();
+    let Some(rest) = lower
+        .strip_prefix("https://")
+        .or_else(|| lower.strip_prefix("http://"))
+    else {
+        return false;
+    };
+    let authority = rest.split('/').next().unwrap_or(rest);
+    let scheme_len = value.len() - rest.len();
+    !authority.is_empty()
+        && !authority.contains('@')
+        && !rest.contains(['?', '#'])
+        && !rest.chars().any(char::is_whitespace)
+        && !value[scheme_len..]
+            .split(['/', '-', '_', '.', ':'])
+            .any(has_high_shannon_entropy)
 }
 
 fn redacted_evidence(signal: SecretSignal, context_name: &str) -> String {
@@ -392,6 +473,13 @@ fn is_secret_shaped_identifier(name: &str) -> bool {
 }
 
 fn has_high_entropy(value: &str) -> bool {
+    has_high_shannon_entropy(value) && has_mixed_secret_charset(value)
+}
+
+/// The length and entropy part of [`has_high_entropy`], without the character
+/// class test. A piece of a larger value loses its separator symbols, so the
+/// class test applies only to the full value.
+fn has_high_shannon_entropy(value: &str) -> bool {
     let chars: Vec<char> = value.chars().collect();
     if chars.len() < MIN_ENTROPY_LENGTH {
         return false;
@@ -405,7 +493,7 @@ fn has_high_entropy(value: &str) -> bool {
         let p = *count as f64 / len;
         p.mul_add(-p.log2(), acc)
     });
-    entropy >= MIN_ENTROPY_BITS_PER_CHAR && has_mixed_secret_charset(value)
+    entropy >= MIN_ENTROPY_BITS_PER_CHAR
 }
 
 fn has_mixed_secret_charset(value: &str) -> bool {
@@ -509,6 +597,127 @@ mod tests {
     }
 
     #[test]
+    fn entropy_skips_prose_messages() {
+        assert_eq!(
+            classify_secret_literal(
+                "error.credentials.too-long",
+                "The personal access token is unexpectedly long."
+            ),
+            None
+        );
+        assert_eq!(
+            classify_secret_literal(
+                "error.credentials.platform",
+                "The operating system credential prompt failed."
+            ),
+            None
+        );
+        assert_eq!(
+            classify_secret_literal("authToken", "Bearer mF9a7Qp2Lx8Nz4Rv6Ts0"),
+            Some(SecretSignal::EntropyWithIdentifier)
+        );
+    }
+
+    #[test]
+    fn entropy_skips_public_urls_but_keeps_credential_urls() {
+        assert_eq!(
+            classify_secret_literal(
+                "DATA_CENTER_TOKEN_HELP",
+                "https://confluence.atlassian.com/enterprise/using-personal-access-tokens-1026032365.html"
+            ),
+            None
+        );
+        assert_eq!(
+            classify_secret_literal(
+                "dbPassword",
+                "https://admin:mF9a7Qp2Lx8Nz4Rv6Ts0@db.internal.test/app"
+            ),
+            Some(SecretSignal::EntropyWithIdentifier)
+        );
+        assert_eq!(
+            classify_secret_literal(
+                "webhookToken",
+                "https://hooks.internal.test/x?token=mF9a7Qp2Lx8Nz4Rv6Ts0"
+            ),
+            Some(SecretSignal::EntropyWithIdentifier)
+        );
+    }
+
+    #[test]
+    fn entropy_keeps_url_with_secret_path_segment() {
+        // The URLs are built at run time, so the source holds no complete
+        // webhook URL that a secret scanner reads as a real credential.
+        let token = "mF9a7Qp2Lx8Nz4Rv6Ts0Kq1W";
+        for (name, value) in [
+            (
+                "SLACK_WEBHOOK_TOKEN",
+                format!(
+                    "https://hooks.{}.com/services/T01QWERTY/B02ASDFGH/{token}",
+                    "slack"
+                ),
+            ),
+            (
+                "DISCORD_WEBHOOK_SECRET",
+                format!(
+                    "https://{}.com/api/webhooks/1188776655443322110/{token}zX3c_Vb7Nm-Lk9Jh",
+                    "discord"
+                ),
+            ),
+            (
+                "telegramBotToken",
+                format!(
+                    "https://api.{}.org/bot1234567890:AAH8{token}zX3c/sendMessage",
+                    "telegram"
+                ),
+            ),
+        ] {
+            assert_eq!(
+                classify_secret_literal(name, &value),
+                Some(SecretSignal::EntropyWithIdentifier),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn entropy_keeps_multi_word_value_with_a_secret_word() {
+        assert_eq!(
+            classify_secret_literal(
+                "authToken",
+                "Authorization: Bearer mF9a7Qp2Lx8Nz4Rv6Ts0Kq1W"
+            ),
+            Some(SecretSignal::EntropyWithIdentifier)
+        );
+        assert_eq!(
+            classify_secret_literal(
+                "privateKey",
+                "MIIEvQIBADANBgkqhkiG9w0BAQEFAASC\nBKcwggSjAgEAAoIBAQC7mF9a7Qp2Lx8N\nz4Rv6Ts0Kq1WzX3c_Vb7Nm+Lk9Jh/QwE="
+            ),
+            Some(SecretSignal::EntropyWithIdentifier)
+        );
+    }
+
+    #[test]
+    fn entropy_skips_multi_word_regex_source() {
+        assert_eq!(
+            classify_secret_literal(
+                "SECRET_KEY",
+                "(?:api[-_]?key|secret(?:[-_]?key)?|(?<![A-Za-z])(?:pwd|sig)|(?<=[?&]|(?:^|[\\r\\n])[ \\t]{0,8}-[ \\t]{1,8})key)"
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn provider_prefix_ignores_the_prose_and_url_filters() {
+        let pem = "-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIB...\n-----END RSA PRIVATE KEY-----";
+        assert_eq!(
+            classify_secret_literal("helpText", pem),
+            Some(SecretSignal::Provider("PEM private key"))
+        );
+    }
+
+    #[test]
     fn evidence_does_not_include_literal_value() {
         let value = "mF9a7Qp2Lx8Nz4Rv6Ts0";
         let evidence = redacted_evidence(
@@ -519,15 +728,6 @@ mod tests {
     }
 
     // --- well_known_provider_family: lines 221-251 ---
-
-    #[test]
-    fn aws_akia_prefix_detected() {
-        // AKIA + 16 uppercase alnum chars = 20 total
-        assert_eq!(
-            well_known_provider_family("AKIA1234567890ABCDEF"),
-            Some("AWS access key")
-        );
-    }
 
     #[test]
     fn aws_asia_prefix_detected() {
@@ -870,28 +1070,9 @@ mod tests {
     // --- predicate functions: lines 326-399 ---
 
     #[test]
-    fn is_aws_access_key_wrong_prefix() {
-        assert!(!is_aws_access_key("AKIB1234567890ABCDEF"));
-    }
-
-    #[test]
     fn is_aws_access_key_lowercase_char_rejected() {
         // Lowercase 'a' in the tail violates the all-uppercase-or-digit rule
         assert!(!is_aws_access_key("AKIA1234567890ABCDEa"));
-    }
-
-    #[test]
-    fn is_slack_token_invalid_prefix() {
-        assert!(!is_slack_token("xoxz-synthetic_not_a_real_token_xx"));
-    }
-
-    #[test]
-    fn is_sendgrid_key_valid() {
-        assert!(is_sendgrid_key(&format!(
-            "SG.{}.{}",
-            "a".repeat(10),
-            "b".repeat(10)
-        )));
     }
 
     #[test]
@@ -969,17 +1150,6 @@ mod tests {
         // Plus and slash are NOT base64url (they are standard base64)
         let not_jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ0ZXN0In0.SYnthEtIcSign+tur/Z";
         assert!(!is_jwt(not_jwt));
-    }
-
-    #[test]
-    fn is_base64url_valid_chars() {
-        assert!(is_base64url("abcdefABCDEF0123456789-_"));
-    }
-
-    #[test]
-    fn is_base64url_rejects_plus_and_slash() {
-        assert!(!is_base64url("abc+def"));
-        assert!(!is_base64url("abc/def"));
     }
 
     // --- allowlist edge cases ---

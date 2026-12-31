@@ -1,6 +1,6 @@
 //! Tokio runtime for the stdio server.
 
-use fallow_api::{WORKER_STACK_SIZE, register_thread_stack};
+use fallow_engine::thread_pool::{WORKER_STACK_SIZE, register_thread_stack};
 
 /// Tokio worker threads of the stdio server.
 const SERVER_WORKER_THREADS: usize = 2;
@@ -13,21 +13,8 @@ const SERVER_WORKER_THREADS: usize = 2;
 /// an analysis worker. Each Tokio thread registers that stack, so a bounded
 /// parse of an ordinary file stays on the blocking thread.
 pub fn build_server_runtime() -> std::io::Result<tokio::runtime::Runtime> {
-    if !fallow_api::configure_global_analysis_pool(0) {
-        // The server still runs, and a small project still parses on the
-        // sized blocking thread. A large project can overflow the default
-        // pool, so say why.
-        #[expect(
-            clippy::print_stderr,
-            reason = "the tracing subscriber starts after the runtime"
-        )]
-        {
-            eprintln!(
-                "fallow-lsp: could not build the analysis thread pool; \
-                 parallel analysis keeps the default 2 MiB stack"
-            );
-        }
-    }
+    fallow_engine::thread_pool::try_init_rayon_pool(0)
+        .map_err(|err| std::io::Error::other(err.to_string()))?;
     tokio::runtime::Builder::new_multi_thread()
         // The workers only move protocol messages and timers. Analysis runs
         // on the blocking threads and the Rayon pool, so two workers are
@@ -49,10 +36,7 @@ mod tests {
     const STACK_PROBE_TEST: &str =
         "runtime::tests::server_runtime_survives_deep_analysis_stack_probe";
 
-    // A stack overflow aborts the process, so the probe re-runs this test
-    // binary as a child. The child drops RUST_MIN_STACK (pinned to 16 MiB in
-    // .cargo/config.toml), because the shipped server does not get it and
-    // default-sized Tokio and Rayon threads inherit it.
+    // A stack overflow aborts the process. Run the probe in a child test binary.
     #[test]
     fn server_runtime_survives_deep_analysis_stack_probe() {
         if std::env::var_os(STACK_PROBE_ENV).is_some() {
@@ -66,7 +50,6 @@ mod tests {
             .arg(STACK_PROBE_TEST)
             .arg("--nocapture")
             .env(STACK_PROBE_ENV, "1")
-            .env_remove("RUST_MIN_STACK")
             .output()
             .expect("stack probe child should start");
 

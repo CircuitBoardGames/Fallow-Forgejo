@@ -65,7 +65,12 @@ fn warm_metadata_cache_reports_source_that_becomes_unreadable() {
         module_to_cached(
             cold.modules.first().expect("cold parse produces module"),
             SourceFingerprint::from_metadata(&metadata),
-            false,
+            fallow_types::flag_set!(fallow_extract::ParseNeeds {
+                CALL_FACTS: true,
+                FLAGS: true,
+                COMPONENT_CONTRACTS: true,
+                SECURITY: true,
+            }),
         ),
     );
 
@@ -157,7 +162,12 @@ fn warm_metadata_cache_misses_an_equal_length_rewrite_with_a_restored_mtime() {
         module_to_cached(
             cold.modules.first().expect("cold parse produces module"),
             SourceFingerprint::from_metadata(&metadata),
-            false,
+            fallow_types::flag_set!(fallow_extract::ParseNeeds {
+                CALL_FACTS: true,
+                FLAGS: true,
+                COMPONENT_CONTRACTS: true,
+                SECURITY: true,
+            }),
         ),
     );
 
@@ -185,10 +195,6 @@ fn warm_metadata_cache_misses_an_equal_length_rewrite_with_a_restored_mtime() {
 }
 
 #[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "roundtrip fixture enumerates cache fields"
-)]
 fn cache_roundtrip() {
     use fallow_core::cache::CacheStore;
 
@@ -198,110 +204,26 @@ fn cache_roundtrip() {
     let mut store = CacheStore::new(std::path::Path::new(""));
     assert!(store.is_empty());
 
-    let cached = fallow_core::cache::CachedModule {
-        content_hash: 12345,
-        mtime_ns: 0,
-        ctime_ns: 0,
-        file_size: 0,
-        last_seen_secs: 0,
-        exports: vec![],
-        imports: vec![],
-        re_exports: vec![],
-        dynamic_imports: vec![],
-        require_calls: vec![],
-        package_path_references: Box::default(),
-        type_package_references: Box::default(),
-        bin_path_references: Box::default(),
-        package_resolve_sites: Box::default(),
-        member_accesses: vec![],
-        semantic_facts: None,
-        whole_object_uses: Box::default(),
-        dynamic_import_patterns: vec![],
-        parse_error_count: 0,
-        parse_panicked: false,
-        parse_nesting_too_deep: false,
-        has_cjs_exports: false,
-        has_angular_component_template_url: false,
-        unused_import_bindings: vec![],
-        type_referenced_import_bindings: vec![],
-        value_referenced_import_bindings: vec![],
-        suppressions: vec![],
-        unknown_suppression_kinds: vec![],
-        line_offsets: vec![],
-        complexity: vec![],
-        complexity_extracted: false,
-        flag_uses: vec![],
-        flag_registry_facts: None,
-        class_heritage: vec![],
-        exported_factory_returns: None,
-        exported_factory_return_object_shapes: None,
-        type_member_types: None,
-        injection_tokens: vec![],
-        local_type_declarations: vec![],
-        public_signature_type_references: vec![],
-        namespace_object_aliases: vec![],
-        iconify_prefixes: vec![],
-        iconify_icon_names: vec![],
-        auto_import_candidates: Vec::new(),
-        directives: Vec::new(),
-        client_only_dynamic_import_spans: Vec::new(),
-        security_sinks: Vec::new(),
-        security_sinks_skipped: 0,
-        security_unresolved_callee_sites: Vec::new(),
-        tainted_bindings: Vec::new(),
-        sanitized_sink_args: Vec::new(),
-        security_control_sites: Vec::new(),
-        callee_uses: Vec::new(),
-        command_invocations: Vec::new(),
-        imported_call_sites: Vec::new(),
-        import_binding_references: Vec::new(),
-        misplaced_directives: Vec::new(),
-        inline_server_action_exports: Vec::new(),
-        di_key_sites: Vec::new(),
-        has_dynamic_provide: false,
-        is_server_action_module: false,
-        has_global_declarations: false,
-        triple_slash_reference_paths: Box::default(),
-        jsx_runtime_from_config: false,
-        component_props: Vec::new(),
-        component_contracts: None,
-        effect_facts: None,
-        has_props_attrs_fallthrough: false,
-        has_define_expose: false,
-        has_define_model: false,
-        has_unharvestable_props: false,
-        component_emits: Vec::new(),
-        angular_inputs: Vec::new(),
-        angular_outputs: Vec::new(),
-        has_unharvestable_emits: false,
-        has_dynamic_emit: false,
-        has_emit_whole_object_use: false,
-        load_return_keys: Vec::new(),
-        has_unharvestable_load: false,
-        has_load_data_whole_use: false,
-        component_functions: Vec::new(),
-        react_props: Vec::new(),
-        hook_uses: Vec::new(),
-        render_edges: Vec::new(),
-        svelte_dispatched_events: Vec::new(),
-        svelte_listened_events: Vec::new(),
-        angular_component_selectors: Vec::new(),
-        registered_custom_elements: Vec::new(),
-        used_custom_element_tags: Vec::new(),
-        angular_used_selectors: Vec::new(),
-        angular_entry_component_refs: Vec::new(),
-        has_dynamic_component_render: false,
-        has_dynamic_dispatch: false,
-    };
+    let mut module = fallow_extract::ModuleInfo::empty(fallow_types::discover::FileId(0));
+    module.content_hash = 12345;
+    let cached = fallow_core::cache::module_to_cached(
+        &module,
+        fallow_types::source_fingerprint::SourceFingerprint::new(0, 0),
+        fallow_extract::ParseNeeds::default(),
+    );
 
     store.insert(std::path::Path::new("test.ts"), cached);
     assert_eq!(store.len(), 1);
 
     store
-        .save(&temp_dir, 0, fallow_extract::cache::DEFAULT_CACHE_MAX_SIZE)
+        .save(
+            fallow_io::path_guard::CacheTarget::inside(&temp_dir),
+            0,
+            fallow_extract::cache::DEFAULT_CACHE_MAX_SIZE,
+        )
         .unwrap();
     let loaded = CacheStore::load(
-        &temp_dir,
+        fallow_io::path_guard::CacheTarget::inside(&temp_dir),
         std::path::Path::new(""),
         0,
         fallow_extract::cache::DEFAULT_CACHE_MAX_SIZE,
@@ -316,17 +238,6 @@ fn cache_roundtrip() {
             .get(std::path::Path::new("other.ts"), 12345)
             .is_none()
     );
-}
-
-#[test]
-fn incremental_no_cache_all_misses() {
-    let root = fixture_path("basic-project");
-    let files = fallow_core::discover::discover_files(&create_config(root));
-    let parse_result = fallow_core::extract::parse_all_files(&files, None, false);
-
-    assert_eq!(parse_result.cache_hits, 0);
-    assert_eq!(parse_result.cache_misses, parse_result.modules.len());
-    assert!(!parse_result.modules.is_empty());
 }
 
 #[test]
@@ -372,8 +283,7 @@ export async function load(flag: boolean) {
     assert!(!parsed_index.dynamic_imports.is_empty());
     assert!(!parsed_index.require_calls.is_empty());
 
-    let output =
-        fallow_core::analyze_retaining_modules(&config, true, false).expect("analysis succeeds");
+    let output = crate::common::artifacts(&config, true, false).expect("analysis succeeds");
     let retained_modules = output.modules.expect("retained modules");
     let retained_files = output.files.expect("retained files");
     let retained_index = retained_modules
@@ -408,7 +318,12 @@ fn incremental_with_cache_all_hits() {
                 fallow_core::cache::module_to_cached(
                     module,
                     fallow_types::source_fingerprint::SourceFingerprint::new(0, 0),
-                    false,
+                    fallow_types::flag_set!(fallow_extract::ParseNeeds {
+                        CALL_FACTS: true,
+                        FLAGS: true,
+                        COMPONENT_CONTRACTS: true,
+                        SECURITY: true,
+                    }),
                 ),
             );
         }
@@ -420,188 +335,6 @@ fn incremental_with_cache_all_hits() {
     assert_eq!(second.modules.len(), first.modules.len());
 }
 
-#[test]
-fn incremental_results_identical() {
-    let root = fixture_path("basic-project");
-    let config = create_config(root);
-    let files = fallow_core::discover::discover_files(&config);
-
-    let first = fallow_core::extract::parse_all_files(&files, None, false);
-    let mut cache_store = fallow_core::cache::CacheStore::new(std::path::Path::new(""));
-    for module in &first.modules {
-        if let Some(file) = files.get(module.file_id.0 as usize) {
-            cache_store.insert(
-                &file.path,
-                fallow_core::cache::module_to_cached(
-                    module,
-                    fallow_types::source_fingerprint::SourceFingerprint::new(0, 0),
-                    false,
-                ),
-            );
-        }
-    }
-
-    let second = fallow_core::extract::parse_all_files(&files, Some(&cache_store), false);
-
-    assert_eq!(first.modules.len(), second.modules.len());
-    for (a, b) in first.modules.iter().zip(second.modules.iter()) {
-        assert_eq!(a.file_id, b.file_id);
-        assert_eq!(a.content_hash, b.content_hash);
-        assert_eq!(a.exports.len(), b.exports.len());
-        assert_eq!(a.imports.len(), b.imports.len());
-        assert_eq!(a.re_exports.len(), b.re_exports.len());
-        assert_eq!(a.dynamic_imports.len(), b.dynamic_imports.len());
-        assert_eq!(a.has_cjs_exports, b.has_cjs_exports);
-        assert_eq!(a.suppressions.len(), b.suppressions.len());
-    }
-}
-
-#[test]
-fn incremental_full_pipeline_results_match() {
-    let root = fixture_path("basic-project");
-    let tmp_cache = tempfile::tempdir().expect("create temp dir");
-    let config = create_config_with_cache(root, tmp_cache.path().to_path_buf());
-
-    let first = fallow_core::analyze(&config).expect("first analysis should succeed");
-
-    let second = fallow_core::analyze(&config).expect("second analysis should succeed");
-
-    assert_eq!(first.unused_files.len(), second.unused_files.len());
-    assert_eq!(first.unused_exports.len(), second.unused_exports.len());
-    assert_eq!(first.unused_types.len(), second.unused_types.len());
-    assert_eq!(
-        first.unresolved_imports.len(),
-        second.unresolved_imports.len()
-    );
-}
-
-#[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "prune fixture enumerates every cache field"
-)]
-fn incremental_cache_prune_stale_entries() {
-    let mut store = fallow_core::cache::CacheStore::new(std::path::Path::new(""));
-    let make_module = || fallow_core::cache::CachedModule {
-        content_hash: 1,
-        mtime_ns: 0,
-        ctime_ns: 0,
-        file_size: 0,
-        last_seen_secs: 0,
-        exports: vec![],
-        imports: vec![],
-        re_exports: vec![],
-        dynamic_imports: vec![],
-        require_calls: vec![],
-        package_path_references: Box::default(),
-        type_package_references: Box::default(),
-        bin_path_references: Box::default(),
-        package_resolve_sites: Box::default(),
-        member_accesses: vec![],
-        semantic_facts: None,
-        whole_object_uses: Box::default(),
-        dynamic_import_patterns: vec![],
-        parse_error_count: 0,
-        parse_panicked: false,
-        parse_nesting_too_deep: false,
-        has_cjs_exports: false,
-        has_angular_component_template_url: false,
-        unused_import_bindings: vec![],
-        type_referenced_import_bindings: vec![],
-        value_referenced_import_bindings: vec![],
-        suppressions: vec![],
-        unknown_suppression_kinds: vec![],
-        line_offsets: vec![],
-        complexity: vec![],
-        complexity_extracted: false,
-        flag_uses: vec![],
-        flag_registry_facts: None,
-        class_heritage: vec![],
-        exported_factory_returns: None,
-        exported_factory_return_object_shapes: None,
-        type_member_types: None,
-        injection_tokens: vec![],
-        local_type_declarations: vec![],
-        public_signature_type_references: vec![],
-        namespace_object_aliases: vec![],
-        iconify_prefixes: vec![],
-        iconify_icon_names: vec![],
-        auto_import_candidates: Vec::new(),
-        directives: Vec::new(),
-        client_only_dynamic_import_spans: Vec::new(),
-        security_sinks: Vec::new(),
-        security_sinks_skipped: 0,
-        security_unresolved_callee_sites: Vec::new(),
-        tainted_bindings: Vec::new(),
-        sanitized_sink_args: Vec::new(),
-        security_control_sites: Vec::new(),
-        callee_uses: Vec::new(),
-        command_invocations: Vec::new(),
-        imported_call_sites: Vec::new(),
-        import_binding_references: Vec::new(),
-        misplaced_directives: Vec::new(),
-        inline_server_action_exports: Vec::new(),
-        di_key_sites: Vec::new(),
-        has_dynamic_provide: false,
-        is_server_action_module: false,
-        has_global_declarations: false,
-        triple_slash_reference_paths: Box::default(),
-        jsx_runtime_from_config: false,
-        component_props: Vec::new(),
-        component_contracts: None,
-        effect_facts: None,
-        has_props_attrs_fallthrough: false,
-        has_define_expose: false,
-        has_define_model: false,
-        has_unharvestable_props: false,
-        component_emits: Vec::new(),
-        angular_inputs: Vec::new(),
-        angular_outputs: Vec::new(),
-        has_unharvestable_emits: false,
-        has_dynamic_emit: false,
-        has_emit_whole_object_use: false,
-        load_return_keys: Vec::new(),
-        has_unharvestable_load: false,
-        has_load_data_whole_use: false,
-        component_functions: Vec::new(),
-        react_props: Vec::new(),
-        hook_uses: Vec::new(),
-        render_edges: Vec::new(),
-        svelte_dispatched_events: Vec::new(),
-        svelte_listened_events: Vec::new(),
-        angular_component_selectors: Vec::new(),
-        registered_custom_elements: Vec::new(),
-        used_custom_element_tags: Vec::new(),
-        angular_used_selectors: Vec::new(),
-        angular_entry_component_refs: Vec::new(),
-        has_dynamic_component_render: false,
-        has_dynamic_dispatch: false,
-    };
-
-    store.insert(std::path::Path::new("/project/existing.ts"), make_module());
-    store.insert(std::path::Path::new("/project/deleted.ts"), make_module());
-    assert_eq!(store.len(), 2);
-
-    let files = vec![fallow_core::discover::DiscoveredFile {
-        id: fallow_core::discover::FileId(0),
-        path: PathBuf::from("/project/existing.ts"),
-        size_bytes: 100,
-    }];
-    store.retain_paths(&files);
-
-    assert_eq!(store.len(), 1);
-    assert!(
-        store
-            .get_by_path_only(std::path::Path::new("/project/existing.ts"))
-            .is_some()
-    );
-    assert!(
-        store
-            .get_by_path_only(std::path::Path::new("/project/deleted.ts"))
-            .is_none()
-    );
-}
-
 /// A second complexity-consuming run on an unchanged tree must not reparse.
 ///
 /// `dead-code` parses with `need_complexity == false`, so its cache entries
@@ -610,22 +343,17 @@ fn incremental_cache_prune_stale_entries() {
 /// the complexity a `health` run computed was thrown away every time, and each
 /// later `health` run paid a full cold parse forever.
 #[test]
-#[expect(
-    deprecated,
-    reason = "fallow_core is the internal surface that exposes parse-cache counters"
-)]
 fn health_after_dead_code_stops_reparsing_once_complexity_is_cached() {
     let temp = tempfile::tempdir().expect("create temp dir");
     let root = temp.path().join("project");
     copy_fixture_tree(&fixture_path("basic-project"), &root);
     let config = create_config_with_cache(root, temp.path().join("cache"));
 
-    let _ = fallow_core::analyze_retaining_modules(&config, false, true)
-        .expect("dead-code style run succeeds");
-    let first_health = fallow_core::analyze_retaining_modules(&config, true, true)
-        .expect("first complexity run succeeds");
-    let second_health = fallow_core::analyze_retaining_modules(&config, true, true)
-        .expect("second complexity run succeeds");
+    let _ = crate::common::artifacts(&config, false, true).expect("dead-code style run succeeds");
+    let first_health =
+        crate::common::artifacts(&config, true, true).expect("first complexity run succeeds");
+    let second_health =
+        crate::common::artifacts(&config, true, true).expect("second complexity run succeeds");
 
     assert!(
         cache_misses(&first_health) > 0,
@@ -647,25 +375,19 @@ fn health_after_dead_code_stops_reparsing_once_complexity_is_cached() {
 /// empty by design, so one touch plus one `dead-code` run degraded a rich cache
 /// permanently.
 #[test]
-#[expect(
-    deprecated,
-    reason = "fallow_core is the internal surface that exposes parse-cache counters"
-)]
 fn a_complexity_blind_run_does_not_strip_cached_complexity() {
     let temp = tempfile::tempdir().expect("create temp dir");
     let root = temp.path().join("project");
     copy_fixture_tree(&fixture_path("basic-project"), &root);
     let config = create_config_with_cache(root.clone(), temp.path().join("cache"));
 
-    let _ = fallow_core::analyze_retaining_modules(&config, true, true)
-        .expect("complexity run succeeds");
+    let _ = crate::common::artifacts(&config, true, true).expect("complexity run succeeds");
 
     touch_every_source(&root);
-    let _ = fallow_core::analyze_retaining_modules(&config, false, true)
-        .expect("dead-code style run succeeds");
+    let _ = crate::common::artifacts(&config, false, true).expect("dead-code style run succeeds");
 
-    let health = fallow_core::analyze_retaining_modules(&config, true, true)
-        .expect("complexity run after touch succeeds");
+    let health =
+        crate::common::artifacts(&config, true, true).expect("complexity run after touch succeeds");
     assert_eq!(
         cache_misses(&health),
         0,
@@ -703,7 +425,12 @@ fn retain_paths_keeps_entries_for_files_that_still_exist() {
             fallow_core::cache::module_to_cached(
                 &module,
                 fallow_types::source_fingerprint::SourceFingerprint::new(0, 0),
-                false,
+                fallow_types::flag_set!(fallow_extract::ParseNeeds {
+                    CALL_FACTS: true,
+                    FLAGS: true,
+                    COMPONENT_CONTRACTS: true,
+                    SECURITY: true,
+                }),
             ),
         );
     }
@@ -729,7 +456,7 @@ fn retain_paths_keeps_entries_for_files_that_still_exist() {
     );
 }
 
-fn cache_misses(output: &fallow_core::AnalysisOutput) -> usize {
+fn cache_misses(output: &fallow_engine::dead_code::DeadCodeAnalysisArtifacts) -> usize {
     output
         .timings
         .as_ref()

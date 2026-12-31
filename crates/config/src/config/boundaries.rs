@@ -3,8 +3,7 @@
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-use super::glob_validation::compile_path_glob;
-use schemars::JsonSchema;
+use super::glob_validation::{compile_config_matcher, literal_dir_glob};
 use serde::{Deserialize, Serialize};
 
 #[expect(
@@ -80,6 +79,13 @@ pub enum ZoneValidationError {
     RedundantRootPrefix(RedundantRootPrefix),
     /// A forbidden-call entry carries an unusable callee pattern.
     InvalidForbiddenCallee(InvalidForbiddenCallee),
+    /// The `deep-modules` preset found none of its module root candidates.
+    /// Holds the project-relative candidate folders, in the order they were
+    /// tried.
+    PresetModuleRootMissing(Vec<String>),
+    /// `presetPublicFiles` is set, but the preset does not define public
+    /// entry files. Holds the preset name, or `None` without a preset.
+    PresetPublicFilesUnsupported(Option<String>),
 }
 
 impl fmt::Display for ZoneValidationError {
@@ -104,6 +110,23 @@ impl fmt::Display for ZoneValidationError {
                 "boundaries.calls.forbidden[{}].callee: pattern '{}' {}",
                 err.rule_index, err.pattern, err.reason,
             ),
+            Self::PresetModuleRootMissing(candidates) => write!(
+                f,
+                "boundaries.preset: the deep-modules preset needs a module folder, but none of {} exists. Create one, or replace the preset zone 'modules' with a zone that names your module folder.",
+                candidates
+                    .iter()
+                    .map(|dir| format!("'{dir}'"))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            ),
+            Self::PresetPublicFilesUnsupported(preset) => write!(
+                f,
+                "boundaries.presetPublicFiles: {}. Remove presetPublicFiles, use the bulletproof or feature-sliced preset, or set publicFiles on a zone.",
+                preset.as_deref().map_or_else(
+                    || "no preset is set".to_owned(),
+                    |name| format!("the {name} preset has no public entry files"),
+                ),
+            ),
             Self::RedundantRootPrefix(err) => write!(
                 f,
                 "FALLOW-BOUNDARY-ROOT-REDUNDANT-PREFIX: zone '{}': pattern '{}' starts with the zone root '{}'. Patterns are now resolved relative to root; remove the redundant prefix from the pattern.",
@@ -116,17 +139,50 @@ impl fmt::Display for ZoneValidationError {
 impl std::error::Error for ZoneValidationError {}
 
 /// Built-in architecture presets.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "kebab-case")]
 pub enum BoundaryPreset {
-    /// Layered architecture.
+    /// Classic layered architecture.
     Layered,
-    /// Hexagonal / ports-and-adapters.
+    /// Hexagonal (ports-and-adapters) architecture.
     Hexagonal,
     /// Feature-Sliced Design.
     FeatureSliced,
     /// Bulletproof React.
     Bulletproof,
+    /// One zone per module folder, with imports from other zones restricted to
+    /// each module's index file.
+    DeepModules,
+}
+
+/// The index file globs that the `deep-modules` preset and `presetPublicFiles`
+/// use as public entry files. An explicit extension list, so that a file such
+/// as `index.internal.ts` stays internal.
+const INDEX_FILE_GLOB: &str = "index.{ts,tsx,mts,cts,js,jsx,mjs,cjs}";
+
+/// The folders under the source root that the `deep-modules` preset tries as
+/// its module root, in order.
+pub const DEEP_MODULES_ROOT_CANDIDATES: [&str; 2] = ["modules", "features"];
+
+/// The `deep-modules` zones that many projects leave empty: the loose files
+/// under the module root, the rest of the source root, and the out-of-tree
+/// tests.
+const DEEP_MODULES_OPTIONAL_ZONES: [&str; 3] = ["modules", "app", "tests"];
+
+/// The `deep-modules` zones that go after the user zones.
+const DEEP_MODULES_TRAILING_ZONES: [&str; 2] = ["app", "tests"];
+
+/// The project facts that shape a preset expansion.
+#[derive(Debug, Clone, Copy)]
+pub struct PresetLayout<'a> {
+    /// The source root, for example `src`.
+    pub source_root: &'a str,
+    /// The module root of the `deep-modules` preset, for example
+    /// `src/modules`.
+    pub module_root: &'a str,
+    /// Whether `presetPublicFiles` is set.
+    pub public_files: bool,
 }
 
 impl BoundaryPreset {
@@ -142,6 +198,7 @@ impl BoundaryPreset {
             Self::Hexagonal,
             Self::FeatureSliced,
             Self::Bulletproof,
+            Self::DeepModules,
         ]
     }
 
@@ -153,6 +210,7 @@ impl BoundaryPreset {
             Self::Hexagonal => "hexagonal",
             Self::FeatureSliced => "feature-sliced",
             Self::Bulletproof => "bulletproof",
+            Self::DeepModules => "deep-modules",
         }
     }
 
@@ -176,26 +234,53 @@ impl BoundaryPreset {
                 "Bulletproof React: app and features depend on shared and server; \
                  features stay isolated from each other."
             }
+            Self::DeepModules => {
+                "Deep modules: each folder under src/modules (or src/features) is a zone; \
+                 other zones and out-of-tree tests import a module only through its index file."
+            }
         }
+    }
+
+    /// Whether the preset zone goes after the user zones. A catch-all zone,
+    /// such as the `app` zone of `deep-modules` (`src/**`), would otherwise
+    /// take each file of a user zone, because the first matching zone wins.
+    #[must_use]
+    pub fn is_trailing_zone(&self, zone_name: &str) -> bool {
+        *self == Self::DeepModules && DEEP_MODULES_TRAILING_ZONES.contains(&zone_name)
+    }
+
+    /// Whether `presetPublicFiles` applies to this preset.
+    #[must_use]
+    pub const fn supports_public_files(&self) -> bool {
+        matches!(
+            self,
+            Self::FeatureSliced | Self::Bulletproof | Self::DeepModules
+        )
     }
 
     /// Expand the preset into default zones and rules.
     #[must_use]
-    pub fn default_config(&self, source_root: &str) -> (Vec<BoundaryZone>, Vec<BoundaryRule>) {
+    pub fn default_config(
+        &self,
+        layout: PresetLayout<'_>,
+    ) -> (Vec<BoundaryZone>, Vec<BoundaryRule>) {
+        let source_root = layout.source_root;
         match self {
             Self::Layered => Self::layered_config(source_root),
             Self::Hexagonal => Self::hexagonal_config(source_root),
-            Self::FeatureSliced => Self::feature_sliced_config(source_root),
-            Self::Bulletproof => Self::bulletproof_config(source_root),
+            Self::FeatureSliced => Self::feature_sliced_config(source_root, layout.public_files),
+            Self::Bulletproof => Self::bulletproof_config(source_root, layout.public_files),
+            Self::DeepModules => Self::deep_modules_config(source_root, layout.module_root),
         }
     }
 
     fn zone(name: &str, source_root: &str) -> BoundaryZone {
         BoundaryZone {
             name: name.to_owned(),
-            patterns: vec![format!("{source_root}/{name}/**")],
+            patterns: vec![literal_dir_glob(source_root, &format!("{name}/**"))],
             auto_discover: vec![],
             root: None,
+            public_files: vec![],
         }
     }
 
@@ -237,11 +322,20 @@ impl BoundaryPreset {
         (zones, rules)
     }
 
-    fn feature_sliced_config(source_root: &str) -> (Vec<BoundaryZone>, Vec<BoundaryRule>) {
+    fn feature_sliced_config(
+        source_root: &str,
+        public_files: bool,
+    ) -> (Vec<BoundaryZone>, Vec<BoundaryRule>) {
         let layer_names = ["app", "pages", "widgets", "features", "entities", "shared"];
         let zones = layer_names
             .iter()
-            .map(|name| Self::zone(name, source_root))
+            .map(|name| {
+                let mut zone = Self::zone(name, source_root);
+                if public_files {
+                    zone.public_files = Self::feature_sliced_public_files(name, source_root);
+                }
+                zone
+            })
             .collect();
         let rules = layer_names
             .iter()
@@ -254,14 +348,41 @@ impl BoundaryPreset {
         (zones, rules)
     }
 
-    fn bulletproof_config(source_root: &str) -> (Vec<BoundaryZone>, Vec<BoundaryRule>) {
+    /// The public API of each slice of a sliced layer: the slice index file,
+    /// and for `entities` also the `@x` cross-import files. `app` has no
+    /// slices, and `shared` segments are imported directly.
+    fn feature_sliced_public_files(layer: &str, source_root: &str) -> Vec<String> {
+        match layer {
+            "pages" | "widgets" | "features" => {
+                vec![literal_dir_glob(
+                    source_root,
+                    &format!("{layer}/*/{INDEX_FILE_GLOB}"),
+                )]
+            }
+            "entities" => vec![
+                literal_dir_glob(source_root, &format!("{layer}/*/{INDEX_FILE_GLOB}")),
+                literal_dir_glob(source_root, &format!("{layer}/*/@x/*")),
+            ],
+            _ => Vec::new(),
+        }
+    }
+
+    fn bulletproof_config(
+        source_root: &str,
+        public_files: bool,
+    ) -> (Vec<BoundaryZone>, Vec<BoundaryRule>) {
         let zones = vec![
             Self::zone("app", source_root),
             BoundaryZone {
                 name: "features".to_owned(),
-                patterns: vec![format!("{source_root}/features/**")],
+                patterns: vec![literal_dir_glob(source_root, "features/**")],
                 auto_discover: vec![format!("{source_root}/features")],
-                root: None,
+                public_files: if public_files {
+                    vec![INDEX_FILE_GLOB.to_owned()]
+                } else {
+                    Vec::new()
+                },
+                ..BoundaryZone::default()
             },
             BoundaryZone {
                 name: "shared".to_owned(),
@@ -278,10 +399,9 @@ impl BoundaryPreset {
                     "i18n",
                 ]
                 .iter()
-                .map(|dir| format!("{source_root}/{dir}/**"))
+                .map(|dir| literal_dir_glob(source_root, &format!("{dir}/**")))
                 .collect(),
-                auto_discover: vec![],
-                root: None,
+                ..BoundaryZone::default()
             },
             Self::zone("server", source_root),
         ];
@@ -293,39 +413,95 @@ impl BoundaryPreset {
         ];
         (zones, rules)
     }
+
+    /// One zone for each module folder, with its index file as the public
+    /// entry. The first matching zone wins, so the order matters:
+    ///
+    /// - `modules/<name>`: the discovered module folders. A test next to the
+    ///   module code is in the module zone and may import internal files.
+    /// - `modules`: the loose files directly under the module root, without
+    ///   public files.
+    /// - the user zones, which [`BoundaryConfig::expand`] puts here.
+    /// - `app`: the rest of the source root, so an entry file such as
+    ///   `src/main.ts` cannot bypass the index files.
+    /// - `tests`: the out-of-tree test folders. A test there must import a
+    ///   module through its index file.
+    ///
+    /// No zone has a rule. A zone without a rule may import each zone, but it
+    /// must still use the public files of other zones.
+    fn deep_modules_config(
+        source_root: &str,
+        module_root: &str,
+    ) -> (Vec<BoundaryZone>, Vec<BoundaryRule>) {
+        let zones = vec![
+            BoundaryZone {
+                name: "modules".to_owned(),
+                patterns: vec![literal_dir_glob(module_root, "**")],
+                auto_discover: vec![module_root.to_owned()],
+                public_files: vec![INDEX_FILE_GLOB.to_owned()],
+                ..BoundaryZone::default()
+            },
+            BoundaryZone {
+                name: "app".to_owned(),
+                patterns: vec![literal_dir_glob(source_root, "**")],
+                ..BoundaryZone::default()
+            },
+            BoundaryZone {
+                name: "tests".to_owned(),
+                patterns: ["test/**", "tests/**", "e2e/**"]
+                    .iter()
+                    .map(|pattern| (*pattern).to_owned())
+                    .collect(),
+                ..BoundaryZone::default()
+            },
+        ];
+        (zones, Vec::new())
+    }
 }
 
 /// Architecture boundary configuration.
-#[derive(Debug, Default, Clone, Deserialize, Serialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Default, Clone, Deserialize, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct BoundaryConfig {
-    /// Optional built-in preset.
+    /// Optional built-in architecture preset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preset: Option<BoundaryPreset>,
+    /// Set each zone's index file as its public entry file (`publicFiles`) for
+    /// the `bulletproof` and `feature-sliced` presets (default: `false`).
+    ///
+    /// If `true`, other zones must import a feature or slice through its index
+    /// file. The `deep-modules` preset always enforces this. Older fallow
+    /// versions reject this key as unknown, so pair it with `minimumVersion`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub preset_public_files: bool,
     /// Zone definitions.
     #[serde(default)]
     pub zones: Vec<BoundaryZone>,
-    /// Zone import rules.
+    /// Import rules between zones.
     #[serde(default)]
     pub rules: Vec<BoundaryRule>,
-    /// Optional policy for files that match no zone.
+    /// Policy for source files that match no zone.
     #[serde(default, skip_serializing_if = "BoundaryCoverageConfig::is_default")]
     pub coverage: BoundaryCoverageConfig,
-    /// Optional forbidden-call policy for zoned files.
+    /// Forbidden-call policy for files assigned to a zone.
     #[serde(default, skip_serializing_if = "BoundaryCallsConfig::is_default")]
     pub calls: BoundaryCallsConfig,
 }
 
 /// Boundary zone coverage policy.
-#[derive(Debug, Default, Clone, Deserialize, Serialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Default, Clone, Deserialize, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct BoundaryCoverageConfig {
-    /// Report every analyzed source file that does not match any boundary
-    /// zone, also a file that no entry point reaches.
+    /// Report every analyzed source file that matches no boundary zone,
+    /// including unused files not reachable from any entry point (default:
+    /// `false`).
     #[serde(default, skip_serializing_if = "is_false")]
     pub require_all_files: bool,
-    /// Glob patterns for files that may remain unmatched by any zone.
-    /// A single `*` stays within one path segment; use `**` to match across directories.
+    /// Glob patterns for files allowed to remain outside all zones. A single
+    /// `*` matches within one path segment; use `**` to match across
+    /// directories.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub allow_unmatched: Vec<String>,
 }
@@ -336,10 +512,11 @@ impl BoundaryCoverageConfig {
     }
 }
 
-/// Boundary forbidden-call policy. Applies only to files classified into a
-/// zone; unzoned files are unrestricted, matching the import rules.
-#[derive(Debug, Default, Clone, Deserialize, Serialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
+/// Forbidden-call policy for zoned files. Applies only to files in a zone;
+/// unzoned files are unrestricted, matching import rules.
+#[derive(Debug, Default, Clone, Deserialize, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct BoundaryCallsConfig {
     /// Callee patterns that files in a zone may not call.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -358,22 +535,26 @@ impl BoundaryCallsConfig {
     }
 }
 
-/// One forbidden-call entry: files in zone `from` may not call callees
-/// matching `callee`.
-#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
+/// Forbidden-call rule banning matching callees inside a zone.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct ForbiddenCallRule {
     /// Zone whose files may not make matching calls.
     pub from: String,
-    /// Forbidden callee pattern(s). A pattern matches `Date()` and `new Date()`. Matching is
-    /// segment-aware, not substring: `child_process.*` matches `child_process.exec` (and named
-    /// imports from `child_process` / `node:child_process`), `fetch` matches only `fetch`,
-    /// and a leading `*.` suffix-matches any object (`*.innerHTML`).
+    /// One or more forbidden callee patterns. Each pattern matches both direct
+    /// calls (`Date()`) and constructor calls (`new Date()`).
+    ///
+    /// Matching is segment-aware, not substring-based: `child_process.*`
+    /// matches `child_process.exec` (including named imports from
+    /// `child_process` or `node:child_process`), `fetch` matches only `fetch`,
+    /// and a leading `*.` matches that member on any object (`*.innerHTML`).
     pub callee: ForbiddenCallee,
 }
 
-/// One callee pattern or a list of patterns for a single `from` zone.
-#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+/// Single callee pattern or list of patterns for a `from` zone.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(untagged)]
 pub enum ForbiddenCallee {
     /// A single callee pattern.
@@ -394,43 +575,58 @@ impl ForbiddenCallee {
     }
 }
 
-/// A zone grouping files by directory pattern.
-#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
+/// Boundary zone that groups files by path pattern.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct BoundaryZone {
     /// Zone name.
     pub name: String,
-    /// Membership patterns.
-    /// A single `*` stays within one path segment; use `**` to match across directories.
+    /// Glob patterns for files belonging to this zone. A single `*` matches
+    /// within one path segment; use `**` to match across directories.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub patterns: Vec<String>,
-    /// Directories whose children become zones.
+    /// Directories whose direct child directories become separate zones.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub auto_discover: Vec<String>,
-    /// Optional subtree scope.
+    /// Optional directory prefix scoping this zone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub root: Option<String>,
+    /// Glob patterns for this zone's public entry files.
+    ///
+    /// If non-empty, files in other zones may only import files in this zone
+    /// that match one of these globs. Patterns use the same base directory as
+    /// `patterns`. On an `autoDiscover` zone, each glob resolves relative to
+    /// each discovered child directory.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub public_files: Vec<String>,
 }
 
-/// An import rule between zones.
-#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
+/// Import rule between boundary zones.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct BoundaryRule {
     /// Source zone.
     pub from: String,
     /// Allowed target zones.
     #[serde(default)]
     pub allow: Vec<String>,
-    /// Allowed type-only targets.
+    /// Target zones allowed for type-only imports.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub allow_type_only: Vec<String>,
 }
+
+pub use super::zone_matcher::ZoneMatcher;
 
 /// Resolved boundary config with pre-compiled glob matchers.
 #[derive(Debug, Clone, Default)]
 pub struct ResolvedBoundaryConfig {
     /// Compiled zones.
     pub zones: Vec<ResolvedZone>,
+    /// Single-pass glob-set index built from `zones`, when resolved.
+    #[doc(hidden)]
+    pub zone_matcher: Option<ZoneMatcher>,
     /// Compiled rules.
     pub rules: Vec<ResolvedBoundaryRule>,
     /// Captured logical groups.
@@ -441,6 +637,13 @@ pub struct ResolvedBoundaryConfig {
     /// Patterns stay raw strings; the analysis layer parses them into its
     /// segment-aware matcher.
     pub calls_forbidden_by_zone: rustc_hash::FxHashMap<String, Vec<String>>,
+    /// Zones that a preset adds for files that a project may not have, such
+    /// as the `tests` zone of `deep-modules`. A run does not warn when such
+    /// a zone matches no file.
+    pub optional_zones: Vec<String>,
+    /// Zones that hold a file which production mode excluded, as recorded by
+    /// source discovery.
+    pub production_excluded_zones: super::ProductionExcludedZones,
 }
 
 /// Resolved boundary zone coverage policy.
@@ -450,11 +653,12 @@ pub struct ResolvedBoundaryCoverageConfig {
     /// zone, also a file that no entry point reaches.
     pub require_all_files: bool,
     /// Compiled allow-list matchers for unmatched files.
-    pub allow_unmatched: Vec<globset::GlobMatcher>,
+    pub allow_unmatched: Vec<crate::PathMatcher>,
 }
 
 /// A user-declared zone that fanned out via `autoDiscover`.
-#[derive(Debug, Clone, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub struct LogicalGroup {
     /// Parent zone name.
@@ -485,7 +689,8 @@ pub struct LogicalGroup {
 }
 
 /// Discovery outcome for a [`LogicalGroup`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum LogicalGroupStatus {
     /// Children were discovered.
@@ -497,7 +702,8 @@ pub enum LogicalGroupStatus {
 }
 
 /// Pre-expansion rule preserved on a [`LogicalGroup`].
-#[derive(Debug, Clone, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct AuthoredRule {
     /// Authored `allow` list.
     pub allow: Vec<String>,
@@ -514,9 +720,25 @@ pub struct ResolvedZone {
     /// Authored membership patterns.
     pub patterns: Vec<String>,
     /// Compiled matchers.
-    pub matchers: Vec<globset::GlobMatcher>,
+    pub matchers: Vec<crate::PathMatcher>,
     /// Normalized subtree scope.
     pub root: Option<String>,
+    /// Authored public entry globs, after the `autoDiscover` expansion.
+    pub public_files: Vec<String>,
+    /// Compiled public entry matchers.
+    pub public_file_matchers: Vec<crate::PathMatcher>,
+}
+
+impl ResolvedZone {
+    /// The candidate for a project-relative path, scoped to the zone root.
+    /// `None` when the path is outside the root.
+    fn candidate<'p>(&self, relative_path: &'p str) -> Option<std::borrow::Cow<'p, [u8]>> {
+        let scoped = match self.root.as_deref() {
+            Some(root) if !root.is_empty() => relative_path.strip_prefix(root)?,
+            _ => relative_path,
+        };
+        Some(crate::normalize_match_path(std::path::Path::new(scoped)))
+    }
 }
 
 /// A resolved boundary rule.
@@ -540,32 +762,46 @@ impl BoundaryConfig {
             && self.calls.is_empty()
     }
 
-    /// Expand the preset into explicit zones and rules.
+    /// Expand the preset into explicit zones and rules. The `deep-modules`
+    /// preset uses `<source_root>/modules` as its module root.
     pub fn expand(&mut self, source_root: &str) {
+        let module_root = format!("{source_root}/{}", DEEP_MODULES_ROOT_CANDIDATES[0]);
+        self.expand_with_module_root(source_root, &module_root);
+    }
+
+    /// Expand the preset into explicit zones and rules, with the given module
+    /// root for the `deep-modules` preset.
+    pub fn expand_with_module_root(&mut self, source_root: &str, module_root: &str) {
         let Some(preset) = self.preset.take() else {
             return;
         };
 
-        let (preset_zones, preset_rules) = preset.default_config(source_root);
+        let (preset_zones, preset_rules) = preset.default_config(PresetLayout {
+            source_root,
+            module_root,
+            public_files: self.preset_public_files,
+        });
 
         let user_zone_names: rustc_hash::FxHashSet<&str> =
             self.zones.iter().map(|z| z.name.as_str()).collect();
 
-        let mut merged_zones: Vec<BoundaryZone> = preset_zones
-            .into_iter()
-            .filter(|pz| {
-                if user_zone_names.contains(pz.name.as_str()) {
-                    tracing::info!(
-                        "boundary preset: user zone '{}' replaces preset zone",
-                        pz.name
-                    );
-                    false
-                } else {
-                    true
-                }
-            })
-            .collect();
+        let (mut merged_zones, mut trailing_zones): (Vec<BoundaryZone>, Vec<BoundaryZone>) =
+            preset_zones
+                .into_iter()
+                .filter(|pz| {
+                    if user_zone_names.contains(pz.name.as_str()) {
+                        tracing::info!(
+                            "boundary preset: user zone '{}' replaces preset zone",
+                            pz.name
+                        );
+                        false
+                    } else {
+                        true
+                    }
+                })
+                .partition(|pz| !preset.is_trailing_zone(&pz.name));
         merged_zones.append(&mut self.zones);
+        merged_zones.append(&mut trailing_zones);
         self.zones = merged_zones;
 
         let user_rule_sources: rustc_hash::FxHashSet<&str> =
@@ -596,19 +832,18 @@ impl BoundaryConfig {
     #[must_use]
     pub fn auto_discover_dirs(&self, project_root: &Path) -> Vec<PathBuf> {
         let mut expanded = self.clone();
-        super::resolution::expand_boundary_preset(&mut expanded, project_root);
+        expand_boundary_preset(&mut expanded, project_root);
         let mut dirs: Vec<PathBuf> = expanded
             .zones
             .iter()
             .flat_map(|zone| {
-                let zone_root = zone
-                    .root
-                    .as_deref()
-                    .map(normalize_zone_root)
-                    .unwrap_or_default();
+                let zone_root = zone.root.as_deref().map_or_default(normalize_zone_root);
                 zone.auto_discover.iter().filter_map(move |raw_dir| {
                     let dir = normalize_auto_discover_dir(raw_dir)?;
                     let relative = join_relative_path(&zone_root, &dir);
+                    if relative.starts_with('/') {
+                        return None;
+                    }
                     Some(if relative.is_empty() {
                         project_root.to_path_buf()
                     } else {
@@ -617,9 +852,52 @@ impl BoundaryConfig {
                 })
             })
             .collect();
+        if self.preset == Some(BoundaryPreset::DeepModules) {
+            // The module root is the first candidate that exists, so a new
+            // candidate folder can change the zones.
+            let source_root = preset_source_root(project_root);
+            dirs.extend(
+                DEEP_MODULES_ROOT_CANDIDATES
+                    .iter()
+                    .map(|dir| project_root.join(&source_root).join(dir)),
+            );
+        }
         dirs.sort();
         dirs.dedup();
         dirs
+    }
+
+    /// Validate the preset settings that depend on the project layout: the
+    /// module root of the `deep-modules` preset and the use of
+    /// `presetPublicFiles`.
+    #[must_use]
+    pub fn validate_preset(&self, project_root: &Path) -> Vec<ZoneValidationError> {
+        let mut errors = Vec::new();
+        if self.preset_public_files
+            && !self
+                .preset
+                .as_ref()
+                .is_some_and(BoundaryPreset::supports_public_files)
+        {
+            errors.push(ZoneValidationError::PresetPublicFilesUnsupported(
+                self.preset.as_ref().map(|preset| preset.name().to_owned()),
+            ));
+        }
+        // A user zone named `modules` replaces the preset zone, so the
+        // preset needs no module folder of its own.
+        let replaces_modules = self.zones.iter().any(|zone| zone.name == "modules");
+        if self.preset == Some(BoundaryPreset::DeepModules) && !replaces_modules {
+            let source_root = preset_source_root(project_root);
+            if deep_modules_root(project_root, &source_root).is_none() {
+                errors.push(ZoneValidationError::PresetModuleRootMissing(
+                    DEEP_MODULES_ROOT_CANDIDATES
+                        .iter()
+                        .map(|dir| format!("{source_root}/{dir}"))
+                        .collect(),
+                ));
+            }
+        }
+        errors
     }
 
     /// Expand `autoDiscover` zones into concrete child zones.
@@ -647,10 +925,15 @@ impl BoundaryConfig {
                 &mut expanded_zones,
             );
             if !expansion.expanded_names.is_empty() {
-                group_expansions
+                // A zone declared more than once adds its children again.
+                let names = group_expansions
                     .entry(expansion.group_name.clone())
-                    .or_default()
-                    .extend(expansion.expanded_names);
+                    .or_default();
+                for name in expansion.expanded_names {
+                    if !names.contains(&name) {
+                        names.push(name);
+                    }
+                }
             }
             merge_logical_group_draft(&mut group_drafts, expansion.draft);
         }
@@ -668,6 +951,61 @@ impl BoundaryConfig {
         self.rules = expand_rules_for_groups(original_rules, &group_expansions);
         logical_groups
     }
+}
+
+/// The source root of a preset: the tsconfig `rootDir` when it is a folder
+/// inside the project, else `src`.
+fn preset_source_root(root: &Path) -> String {
+    crate::workspace::parse_tsconfig_root_dir(root)
+        .filter(|r| r != "." && !r.starts_with("..") && !Path::new(r).is_absolute())
+        .unwrap_or_else(|| "src".to_owned())
+}
+
+/// The module root of the `deep-modules` preset: the first candidate folder
+/// under the source root that exists.
+/// A candidate folder with at least one child folder wins over an empty one,
+/// so an empty `src/modules` does not hide the modules in `src/features`.
+fn deep_modules_root(root: &Path, source_root: &str) -> Option<String> {
+    let candidates: Vec<String> = DEEP_MODULES_ROOT_CANDIDATES
+        .iter()
+        .map(|dir| format!("{source_root}/{dir}"))
+        .filter(|dir| root.join(dir).is_dir())
+        .collect();
+    let has_child_dir = |dir: &String| {
+        std::fs::read_dir(root.join(dir)).is_ok_and(|entries| {
+            entries
+                .filter_map(Result::ok)
+                .any(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        })
+    };
+    candidates
+        .iter()
+        .find(|dir| has_child_dir(dir))
+        .or_else(|| candidates.first())
+        .cloned()
+}
+
+/// Expand the boundary preset in place, with the tsconfig `rootDir` as the
+/// source root. Does nothing without a preset.
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "the parent module is glob re-exported from lib.rs, so `pub` would leak this helper into the public API; pub(crate) is the minimal widening for the rule-pack validator"
+)]
+pub(crate) fn expand_boundary_preset(boundaries: &mut BoundaryConfig, root: &Path) {
+    let Some(preset) = boundaries.preset.as_ref() else {
+        return;
+    };
+    let source_root = preset_source_root(root);
+    if source_root != "src" {
+        tracing::info!("boundary preset: using rootDir '{source_root}' from tsconfig.json");
+    }
+    let module_root = if *preset == BoundaryPreset::DeepModules {
+        deep_modules_root(root, &source_root)
+    } else {
+        None
+    }
+    .unwrap_or_else(|| format!("{source_root}/{}", DEEP_MODULES_ROOT_CANDIDATES[0]));
+    boundaries.expand_with_module_root(&source_root, &module_root);
 }
 
 struct AutoDiscoverExpansion {
@@ -742,6 +1080,9 @@ fn merge_fallback_auto_discover_zone(
         return None;
     }
     zone.auto_discover.clear();
+    // The public globs are relative to each discovered folder, so they do
+    // not apply to the files that only the parent patterns match.
+    zone.public_files.clear();
     merge_zone_by_name(expanded_zones, zone.clone());
     Some(group_name.to_owned())
 }
@@ -839,15 +1180,45 @@ fn authored_rules_for_logical_groups<'a>(
 }
 
 /// Merge a discovered zone into `zones[]` by name.
-fn merge_zone_by_name(expanded_zones: &mut Vec<BoundaryZone>, zone: BoundaryZone) {
-    if let Some(existing) = expanded_zones.iter_mut().find(|z| z.name == zone.name) {
-        for pattern in zone.patterns {
-            if !existing.patterns.contains(&pattern) {
-                existing.patterns.push(pattern);
-            }
-        }
-    } else {
+///
+/// Patterns and `publicFiles` globs are relative to the zone root. When the
+/// two zones have different roots, both move their roots into their globs
+/// first, so the merged zone keeps the files under each root.
+fn merge_zone_by_name(expanded_zones: &mut Vec<BoundaryZone>, mut zone: BoundaryZone) {
+    let Some(existing) = expanded_zones.iter_mut().find(|z| z.name == zone.name) else {
         expanded_zones.push(zone);
+        return;
+    };
+    if effective_zone_root(existing) != effective_zone_root(&zone) {
+        fold_root_into_globs(existing);
+        fold_root_into_globs(&mut zone);
+    }
+    for glob in zone.public_files {
+        if !existing.public_files.contains(&glob) {
+            existing.public_files.push(glob);
+        }
+    }
+    for pattern in zone.patterns {
+        if !existing.patterns.contains(&pattern) {
+            existing.patterns.push(pattern);
+        }
+    }
+}
+
+/// The normalized root of a zone; no root is the empty root.
+fn effective_zone_root(zone: &BoundaryZone) -> String {
+    zone.root.as_deref().map_or_default(normalize_zone_root)
+}
+
+/// Prefix each glob of the zone with its literal root and clear the root.
+fn fold_root_into_globs(zone: &mut BoundaryZone) {
+    let root = effective_zone_root(zone);
+    zone.root = None;
+    if root.is_empty() {
+        return;
+    }
+    for glob in zone.patterns.iter_mut().chain(zone.public_files.iter_mut()) {
+        *glob = literal_dir_glob(&root, glob.trim_start_matches("./"));
     }
 }
 
@@ -858,7 +1229,9 @@ fn expand_rules_for_groups(
 ) -> Vec<BoundaryRule> {
     let mut generated_rules = Vec::new();
     let mut explicit_rules = Vec::new();
-    for rule in original_rules {
+    for mut rule in original_rules {
+        rule.allow = dedupe_preserving_order(rule.allow);
+        rule.allow_type_only = dedupe_preserving_order(rule.allow_type_only);
         let allow = expand_rule_allow(&rule.allow, group_expansions);
         let allow_type_only = expand_rule_allow(&rule.allow_type_only, group_expansions);
 
@@ -905,7 +1278,7 @@ fn expand_rules_for_groups(
 }
 
 impl BoundaryConfig {
-    /// Validate that patterns do not repeat the zone root.
+    /// Validate that patterns and `publicFiles` globs do not repeat the zone root.
     #[must_use]
     pub fn validate_root_prefixes(&self) -> Vec<RedundantRootPrefix> {
         let mut errors = Vec::new();
@@ -917,7 +1290,7 @@ impl BoundaryConfig {
             if normalized.is_empty() {
                 continue;
             }
-            for pattern in &zone.patterns {
+            for pattern in zone.patterns.iter().chain(&zone.public_files) {
                 let normalized_pattern = pattern.replace('\\', "/");
                 let stripped = normalized_pattern
                     .strip_prefix("./")
@@ -1044,20 +1417,37 @@ impl BoundaryConfig {
             })
             .collect();
 
+        let zones = self.resolve_zones();
+        let zone_matcher = ZoneMatcher::compile(&zones);
+
         ResolvedBoundaryConfig {
-            zones: self.resolve_zones(),
+            zones,
+            zone_matcher,
             rules,
             logical_groups: Vec::new(),
             coverage: self.resolve_coverage(),
             calls_forbidden_by_zone: self.resolve_calls_forbidden_by_zone(),
+            optional_zones: Vec::new(),
+            production_excluded_zones: super::ProductionExcludedZones::default(),
         }
     }
 
+    /// The zones of the preset that may match no file, before the preset
+    /// expansion. A zone that the user declares with the same name replaces
+    /// the preset zone, so it is not optional.
+    #[must_use]
+    pub fn optional_preset_zones(&self) -> Vec<String> {
+        if self.preset != Some(BoundaryPreset::DeepModules) {
+            return Vec::new();
+        }
+        DEEP_MODULES_OPTIONAL_ZONES
+            .iter()
+            .filter(|name| !self.zones.iter().any(|zone| zone.name == **name))
+            .map(|name| (*name).to_owned())
+            .collect()
+    }
+
     /// Compile each zone's membership patterns into glob matchers.
-    #[expect(
-        clippy::expect_used,
-        reason = "boundary glob patterns are validated before config resolution"
-    )]
     fn resolve_zones(&self) -> Vec<ResolvedZone> {
         self.zones
             .iter()
@@ -1065,10 +1455,15 @@ impl BoundaryConfig {
                 let matchers = zone
                     .patterns
                     .iter()
-                    .map(|pattern| {
-                        compile_path_glob(pattern)
-                            .expect("boundaries.zones[].patterns was validated at config load time")
-                            .compile_matcher()
+                    .filter_map(|pattern| {
+                        compile_config_matcher(pattern, "boundaries.zones[].patterns")
+                    })
+                    .collect();
+                let public_file_matchers = zone
+                    .public_files
+                    .iter()
+                    .filter_map(|pattern| {
+                        compile_config_matcher(pattern, "boundaries.zones[].publicFiles")
                     })
                     .collect();
                 let root = zone.root.as_deref().map(normalize_zone_root);
@@ -1077,16 +1472,14 @@ impl BoundaryConfig {
                     patterns: zone.patterns.clone(),
                     matchers,
                     root,
+                    public_files: zone.public_files.clone(),
+                    public_file_matchers,
                 }
             })
             .collect()
     }
 
     /// Compile the coverage `allowUnmatched` patterns into glob matchers.
-    #[expect(
-        clippy::expect_used,
-        reason = "boundary glob patterns are validated before config resolution"
-    )]
     fn resolve_coverage(&self) -> ResolvedBoundaryCoverageConfig {
         ResolvedBoundaryCoverageConfig {
             require_all_files: self.coverage.require_all_files,
@@ -1094,12 +1487,8 @@ impl BoundaryConfig {
                 .coverage
                 .allow_unmatched
                 .iter()
-                .map(|pattern| {
-                    compile_path_glob(pattern)
-                        .expect(
-                            "boundaries.coverage.allowUnmatched was validated at config load time",
-                        )
-                        .compile_matcher()
+                .filter_map(|pattern| {
+                    compile_config_matcher(pattern, "boundaries.coverage.allowUnmatched")
                 })
                 .collect(),
         }
@@ -1176,12 +1565,15 @@ fn normalize_auto_discover_dir(raw: &str) -> Option<String> {
     let with_slashes = raw.replace('\\', "/");
     let trimmed = with_slashes.trim_start_matches("./").trim_end_matches('/');
     if trimmed.starts_with('/') || trimmed.split('/').any(|part| part == "..") {
-        None
-    } else if trimmed == "." {
-        Some(String::new())
-    } else {
-        Some(trimmed.to_owned())
+        return None;
     }
+    // `src/./d` and `src//d` name the folder of `src/d`, so they give the
+    // same child patterns.
+    let segments: Vec<&str> = trimmed
+        .split('/')
+        .filter(|part| !part.is_empty() && *part != ".")
+        .collect();
+    Some(segments.join("/"))
 }
 
 fn join_relative_path(prefix: &str, suffix: &str) -> String {
@@ -1231,6 +1623,8 @@ const fn merge_status(existing: LogicalGroupStatus, new: LogicalGroupStatus) -> 
 #[derive(Default)]
 struct ChildZoneAccumulator {
     zones_by_name: rustc_hash::FxHashMap<String, BoundaryZone>,
+    /// The normalized autoDiscover folders that the zone read already.
+    read_dirs: rustc_hash::FxHashSet<String>,
     first_source_index: rustc_hash::FxHashMap<String, usize>,
 }
 
@@ -1245,15 +1639,15 @@ impl ChildZoneAccumulator {
         source_index: usize,
     ) {
         let zone_name = format!("{}/{}", zone.name, child_name);
-        let child_pattern = format!("{}/**", join_relative_path(discover_dir, child_name));
+        let child_dir = join_relative_path(discover_dir, child_name);
+        let child_pattern = literal_dir_glob(&child_dir, "**");
         let entry = self
             .zones_by_name
             .entry(zone_name.clone())
             .or_insert_with(|| BoundaryZone {
                 name: zone_name.clone(),
-                patterns: vec![],
-                auto_discover: vec![],
                 root: zone.root.clone(),
+                ..BoundaryZone::default()
             });
         if !entry
             .patterns
@@ -1261,6 +1655,12 @@ impl ChildZoneAccumulator {
             .any(|pattern| pattern == &child_pattern)
         {
             entry.patterns.push(child_pattern);
+        }
+        for glob in &zone.public_files {
+            let child_glob = literal_dir_glob(&child_dir, glob.trim_start_matches("./"));
+            if !entry.public_files.contains(&child_glob) {
+                entry.public_files.push(child_glob);
+            }
         }
         self.first_source_index
             .entry(zone_name)
@@ -1287,6 +1687,9 @@ fn discover_child_zones_in_dir(
         );
         return false;
     };
+    if !accumulator.read_dirs.insert(discover_dir.clone()) {
+        return true;
+    }
 
     let fs_relative = join_relative_path(normalized_root, &discover_dir);
     let absolute_dir = if fs_relative.is_empty() {
@@ -1294,7 +1697,17 @@ fn discover_child_zones_in_dir(
     } else {
         project_root.join(&fs_relative)
     };
-    let Ok(entries) = std::fs::read_dir(&absolute_dir) else {
+    // A zone root such as `.//home` normalizes to an absolute path, and a
+    // linked directory can resolve outside the root. Both get the same
+    // warning as a directory that does not exist.
+    let inside = !fs_relative.starts_with('/')
+        && fallow_io::read_guard::is_inside_root(project_root, &absolute_dir);
+    let entries = if inside {
+        std::fs::read_dir(&absolute_dir).ok()
+    } else {
+        None
+    };
+    let Some(entries) = entries else {
         tracing::warn!(
             "boundary zone '{}' autoDiscover path '{}' did not resolve to a readable directory",
             zone.name,
@@ -1321,11 +1734,7 @@ fn discover_child_zones_in_dir(
 
 fn discover_child_zones(project_root: &Path, zone: &BoundaryZone) -> DiscoveryOutcome {
     let mut accumulator = ChildZoneAccumulator::default();
-    let normalized_root = zone
-        .root
-        .as_deref()
-        .map(normalize_zone_root)
-        .unwrap_or_default();
+    let normalized_root = zone.root.as_deref().map_or_default(normalize_zone_root);
     let mut had_invalid_path = false;
 
     for (source_index, raw_dir) in zone.auto_discover.iter().enumerate() {
@@ -1342,7 +1751,7 @@ fn discover_child_zones(project_root: &Path, zone: &BoundaryZone) -> DiscoveryOu
     }
 
     let mut zones: Vec<_> = accumulator.zones_by_name.into_values().collect();
-    zones.sort_by(|a, b| a.name.cmp(&b.name));
+    fallow_types::sort_rows(&mut zones, |a, b| a.name.cmp(&b.name));
     let source_indices: Vec<usize> = zones
         .iter()
         .map(|z| {
@@ -1445,17 +1854,20 @@ impl ResolvedBoundaryConfig {
     /// Classify a project-relative path into a zone.
     #[must_use]
     pub fn classify_zone(&self, relative_path: &str) -> Option<&str> {
+        if let Some(matcher) = &self.zone_matcher {
+            return matcher.classify(&self.zones, relative_path);
+        }
         // A candidate normalizes its path once. Unscoped zones share one
         // candidate, so a path is not normalized again for every glob.
-        let unscoped = globset::Candidate::new(relative_path);
+        let unscoped = crate::normalize_match_path(std::path::Path::new(relative_path));
         for zone in &self.zones {
             let scoped;
             let candidate = match zone.root.as_deref() {
                 Some(root) if !root.is_empty() => {
-                    let Some(stripped) = relative_path.strip_prefix(root) else {
+                    let Some(stripped) = zone.candidate(relative_path) else {
                         continue;
                     };
-                    scoped = globset::Candidate::new(stripped);
+                    scoped = stripped;
                     &scoped
                 }
                 _ => &unscoped,
@@ -1463,7 +1875,7 @@ impl ResolvedBoundaryConfig {
             if zone
                 .matchers
                 .iter()
-                .any(|m| m.is_match_candidate(candidate))
+                .any(|m| m.is_match_normalized(candidate))
             {
                 return Some(&zone.name);
             }
@@ -1495,6 +1907,31 @@ impl ResolvedBoundaryConfig {
         }
     }
 
+    /// Whether the zone named `zone_name` declares public entry files
+    /// (`publicFiles`). Other zones may then import only those files.
+    #[must_use]
+    pub fn has_public_files(&self, zone_name: &str) -> bool {
+        self.zones
+            .iter()
+            .any(|zone| zone.name == zone_name && !zone.public_file_matchers.is_empty())
+    }
+
+    /// Whether the project-relative path matches a `publicFiles` glob of the
+    /// zone named `zone_name`. The caller checks that the file is in the zone.
+    #[must_use]
+    pub fn is_public_file(&self, zone_name: &str, relative_path: &str) -> bool {
+        self.zones
+            .iter()
+            .filter(|zone| zone.name == zone_name)
+            .any(|zone| {
+                zone.candidate(relative_path).is_some_and(|candidate| {
+                    zone.public_file_matchers
+                        .iter()
+                        .any(|m| m.is_match_normalized(&candidate))
+                })
+            })
+    }
+
     /// Check whether a type-only import is allowed.
     #[must_use]
     pub fn is_type_only_allowed(&self, from_zone: &str, to_zone: &str) -> bool {
@@ -1506,2118 +1943,17 @@ impl ResolvedBoundaryConfig {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn empty_config() {
-        let config = BoundaryConfig::default();
-        assert!(config.is_empty());
-        assert!(config.validate_zone_references().is_empty());
-    }
-
-    #[test]
-    fn deserialize_json() {
-        let json = r#"{
-            "zones": [
-                { "name": "ui", "patterns": ["src/components/**", "src/pages/**"] },
-                { "name": "db", "patterns": ["src/db/**"] },
-                { "name": "shared", "patterns": ["src/shared/**"] }
-            ],
-            "rules": [
-                { "from": "ui", "allow": ["shared"] },
-                { "from": "db", "allow": ["shared"] }
-            ]
-        }"#;
-        let config: BoundaryConfig = serde_json::from_str(json).unwrap();
-        assert_eq!(config.zones.len(), 3);
-        assert_eq!(config.rules.len(), 2);
-        assert_eq!(config.zones[0].name, "ui");
-        assert_eq!(
-            config.zones[0].patterns,
-            vec!["src/components/**", "src/pages/**"]
-        );
-        assert_eq!(config.rules[0].from, "ui");
-        assert_eq!(config.rules[0].allow, vec!["shared"]);
-    }
-
-    #[test]
-    fn deserialize_boundary_coverage() {
-        let json = r#"{
-            "coverage": {
-                "requireAllFiles": true,
-                "allowUnmatched": ["src/generated/**"]
-            }
-        }"#;
-        let config: BoundaryConfig = serde_json::from_str(json).unwrap();
-
-        assert!(config.coverage.require_all_files);
-        assert_eq!(config.coverage.allow_unmatched, vec!["src/generated/**"]);
-        assert!(!config.is_empty());
-    }
-
-    #[test]
-    fn deserialize_toml() {
-        let toml_str = r#"
-[[zones]]
-name = "ui"
-patterns = ["src/components/**"]
-
-[[zones]]
-name = "db"
-patterns = ["src/db/**"]
-
-[[rules]]
-from = "ui"
-allow = ["db"]
-"#;
-        let config: BoundaryConfig = toml::from_str(toml_str).unwrap();
-        assert_eq!(config.zones.len(), 2);
-        assert_eq!(config.rules.len(), 1);
-    }
-
-    #[test]
-    fn deserialize_boundary_calls_single_and_array() {
-        let json = r#"{
-            "zones": [{ "name": "domain", "patterns": ["src/domain/**"] }],
-            "calls": {
-                "forbidden": [
-                    { "from": "domain", "callee": "child_process.*" },
-                    { "from": "domain", "callee": ["console.*", "process.exit"] }
-                ]
-            }
-        }"#;
-        let config: BoundaryConfig = serde_json::from_str(json).unwrap();
-
-        assert_eq!(config.calls.forbidden.len(), 2);
-        assert_eq!(
-            config.calls.forbidden[0].callee.iter().collect::<Vec<_>>(),
-            vec!["child_process.*"]
-        );
-        assert_eq!(
-            config.calls.forbidden[1].callee.iter().collect::<Vec<_>>(),
-            vec!["console.*", "process.exit"]
-        );
-        assert!(!config.is_empty());
-        assert!(config.validate_zone_references().is_empty());
-        assert!(config.validate_call_rules().is_empty());
-    }
-
-    #[test]
-    fn deserialize_boundary_calls_toml() {
-        let toml_str = r#"
-[[zones]]
-name = "domain"
-patterns = ["src/domain/**"]
-
-[[calls.forbidden]]
-from = "domain"
-callee = "child_process.*"
-
-[[calls.forbidden]]
-from = "domain"
-callee = ["console.*"]
-"#;
-        let config: BoundaryConfig = toml::from_str(toml_str).unwrap();
-        assert_eq!(config.calls.forbidden.len(), 2);
-        assert_eq!(
-            config.calls.forbidden[0].callee.iter().collect::<Vec<_>>(),
-            vec!["child_process.*"]
-        );
-        assert_eq!(
-            config.calls.forbidden[1].callee.iter().collect::<Vec<_>>(),
-            vec!["console.*"]
-        );
-    }
-
-    #[test]
-    fn validate_zone_references_calls_from_unknown() {
-        let json = r#"{
-            "zones": [{ "name": "domain", "patterns": ["src/domain/**"] }],
-            "calls": { "forbidden": [{ "from": "nonexistent", "callee": "console.*" }] }
-        }"#;
-        let config: BoundaryConfig = serde_json::from_str(json).unwrap();
-        let errors = config.validate_zone_references();
-        assert_eq!(errors.len(), 1);
-        assert_eq!(errors[0].kind, ZoneReferenceKind::CallsFrom);
-        assert_eq!(errors[0].zone_name, "nonexistent");
-        let rendered = ZoneValidationError::UnknownZoneReference(errors[0].clone()).to_string();
-        assert!(
-            rendered.contains("boundaries.calls.forbidden[0].from"),
-            "unexpected rendering: {rendered}"
-        );
-    }
-
-    #[test]
-    fn validate_call_rules_rejects_inert_patterns() {
-        let json = r#"{
-            "zones": [{ "name": "domain", "patterns": ["src/domain/**"] }],
-            "calls": {
-                "forbidden": [
-                    { "from": "domain", "callee": "*" },
-                    { "from": "domain", "callee": "  " },
-                    { "from": "domain", "callee": "foo..bar" },
-                    { "from": "domain", "callee": [] }
-                ]
-            }
-        }"#;
-        let config: BoundaryConfig = serde_json::from_str(json).unwrap();
-        let errors = config.validate_call_rules();
-        assert_eq!(errors.len(), 4);
-        assert!(errors[0].reason.contains("matches nothing"));
-        assert!(errors[1].reason.contains("must not be empty"));
-        assert!(errors[2].reason.contains("empty path segment"));
-        assert!(errors[3].reason.contains("at least one callee pattern"));
-    }
-
-    #[test]
-    fn validate_call_rules_rejects_misplaced_wildcards() {
-        let json = r#"{
-            "zones": [{ "name": "domain", "patterns": ["src/domain/**"] }],
-            "calls": {
-                "forbidden": [
-                    { "from": "domain", "callee": "a.*.b" },
-                    { "from": "domain", "callee": "*.query.*" },
-                    { "from": "domain", "callee": "con*ole.log" },
-                    { "from": "domain", "callee": ["console.*", "*.innerHTML", "child_process.exec"] }
-                ]
-            }
-        }"#;
-        let config: BoundaryConfig = serde_json::from_str(json).unwrap();
-        let errors = config.validate_call_rules();
-        assert_eq!(errors.len(), 3);
-        assert!(errors[0].reason.contains("not both and not mid-path"));
-        assert!(errors[1].reason.contains("not both and not mid-path"));
-        assert!(errors[2].reason.contains("not globs"));
-    }
-
-    #[test]
-    fn resolve_groups_calls_by_zone() {
-        let json = r#"{
-            "zones": [
-                { "name": "domain", "patterns": ["src/domain/**"] },
-                { "name": "ui", "patterns": ["src/ui/**"] }
-            ],
-            "calls": {
-                "forbidden": [
-                    { "from": "domain", "callee": "child_process.*" },
-                    { "from": "domain", "callee": ["console.*"] },
-                    { "from": "ui", "callee": "process.exit" }
-                ]
-            }
-        }"#;
-        let config: BoundaryConfig = serde_json::from_str(json).unwrap();
-        let resolved = config.resolve();
-        assert_eq!(
-            resolved.calls_forbidden_by_zone.get("domain"),
-            Some(&vec![
-                "child_process.*".to_string(),
-                "console.*".to_string()
-            ])
-        );
-        assert_eq!(
-            resolved.calls_forbidden_by_zone.get("ui"),
-            Some(&vec!["process.exit".to_string()])
-        );
-        assert!(!resolved.is_empty());
-    }
-
-    #[test]
-    fn auto_discover_expands_child_zones_and_parent_rules() {
-        let temp = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(temp.path().join("src/features/auth")).unwrap();
-        std::fs::create_dir_all(temp.path().join("src/features/billing")).unwrap();
-
-        let mut config = BoundaryConfig {
-            coverage: BoundaryCoverageConfig::default(),
-            calls: BoundaryCallsConfig::default(),
-            preset: None,
-            zones: vec![
-                BoundaryZone {
-                    name: "app".to_string(),
-                    patterns: vec!["src/app/**".to_string()],
-                    auto_discover: vec![],
-                    root: None,
-                },
-                BoundaryZone {
-                    name: "features".to_string(),
-                    patterns: vec![],
-                    auto_discover: vec!["src/features".to_string()],
-                    root: None,
-                },
-            ],
-            rules: vec![
-                BoundaryRule {
-                    from: "app".to_string(),
-                    allow: vec!["features".to_string()],
-                    allow_type_only: vec![],
-                },
-                BoundaryRule {
-                    from: "features".to_string(),
-                    allow: vec![],
-                    allow_type_only: vec![],
-                },
-            ],
-        };
-
-        config.expand_auto_discover(temp.path());
-
-        let zone_names: Vec<_> = config.zones.iter().map(|zone| zone.name.as_str()).collect();
-        assert_eq!(zone_names, vec!["app", "features/auth", "features/billing"]);
-        assert_eq!(
-            config.zones[1].patterns,
-            vec!["src/features/auth/**".to_string()]
-        );
-        assert_eq!(
-            config.zones[2].patterns,
-            vec!["src/features/billing/**".to_string()]
-        );
-        let app_rule = config
-            .rules
-            .iter()
-            .find(|rule| rule.from == "app")
-            .expect("app rule should be preserved");
-        assert_eq!(
-            app_rule.allow,
-            vec!["features/auth".to_string(), "features/billing".to_string()]
-        );
-        assert!(
-            config
-                .rules
-                .iter()
-                .any(|rule| rule.from == "features/auth" && rule.allow.is_empty())
-        );
-        assert!(
-            config
-                .rules
-                .iter()
-                .any(|rule| rule.from == "features/billing" && rule.allow.is_empty())
-        );
-        assert!(config.validate_zone_references().is_empty());
-    }
-
-    #[test]
-    fn auto_discover_parent_fallback_allows_children_without_relaxing_child_rules() {
-        let temp = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(temp.path().join("src/features/auth")).unwrap();
-        std::fs::create_dir_all(temp.path().join("src/features/billing")).unwrap();
-
-        let mut config = BoundaryConfig {
-            coverage: BoundaryCoverageConfig::default(),
-            calls: BoundaryCallsConfig::default(),
-            preset: None,
-            zones: vec![
-                BoundaryZone {
-                    name: "app".to_string(),
-                    patterns: vec!["src/app/**".to_string()],
-                    auto_discover: vec![],
-                    root: None,
-                },
-                BoundaryZone {
-                    name: "features".to_string(),
-                    patterns: vec!["src/features/**".to_string()],
-                    auto_discover: vec!["src/features".to_string()],
-                    root: None,
-                },
-                BoundaryZone {
-                    name: "shared".to_string(),
-                    patterns: vec!["src/shared/**".to_string()],
-                    auto_discover: vec![],
-                    root: None,
-                },
-            ],
-            rules: vec![
-                BoundaryRule {
-                    from: "app".to_string(),
-                    allow: vec!["features".to_string(), "shared".to_string()],
-                    allow_type_only: vec![],
-                },
-                BoundaryRule {
-                    from: "features".to_string(),
-                    allow: vec!["shared".to_string()],
-                    allow_type_only: vec![],
-                },
-            ],
-        };
-
-        config.expand_auto_discover(temp.path());
-
-        let zone_names: Vec<_> = config.zones.iter().map(|zone| zone.name.as_str()).collect();
-        assert_eq!(
-            zone_names,
-            vec![
-                "app",
-                "features/auth",
-                "features/billing",
-                "features",
-                "shared"
-            ]
-        );
-
-        let app_rule = config
-            .rules
-            .iter()
-            .find(|rule| rule.from == "app")
-            .expect("app rule should be preserved");
-        assert_eq!(
-            app_rule.allow,
-            vec![
-                "features/auth".to_string(),
-                "features/billing".to_string(),
-                "features".to_string(),
-                "shared".to_string()
-            ]
-        );
-
-        let parent_rule = config
-            .rules
-            .iter()
-            .find(|rule| rule.from == "features")
-            .expect("parent fallback rule should be preserved");
-        assert_eq!(
-            parent_rule.allow,
-            vec![
-                "shared".to_string(),
-                "features/auth".to_string(),
-                "features/billing".to_string()
-            ]
-        );
-
-        let auth_rule = config
-            .rules
-            .iter()
-            .find(|rule| rule.from == "features/auth")
-            .expect("auth child rule should be generated");
-        assert_eq!(auth_rule.allow, vec!["shared".to_string()]);
-
-        let billing_rule = config
-            .rules
-            .iter()
-            .find(|rule| rule.from == "features/billing")
-            .expect("billing child rule should be generated");
-        assert_eq!(billing_rule.allow, vec!["shared".to_string()]);
-        assert!(config.validate_zone_references().is_empty());
-    }
-
-    #[test]
-    fn auto_discover_explicit_child_rule_wins_over_generated_parent_rule() {
-        let temp = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(temp.path().join("src/features/auth")).unwrap();
-        std::fs::create_dir_all(temp.path().join("src/features/billing")).unwrap();
-
-        for explicit_child_first in [true, false] {
-            let explicit_child_rule = BoundaryRule {
-                from: "features/auth".to_string(),
-                allow: vec!["shared".to_string(), "features/billing".to_string()],
-                allow_type_only: vec![],
-            };
-            let parent_rule = BoundaryRule {
-                from: "features".to_string(),
-                allow: vec!["shared".to_string()],
-                allow_type_only: vec![],
-            };
-            let rules = if explicit_child_first {
-                vec![explicit_child_rule, parent_rule]
-            } else {
-                vec![parent_rule, explicit_child_rule]
-            };
-
-            let mut config = BoundaryConfig {
-                coverage: BoundaryCoverageConfig::default(),
-                calls: BoundaryCallsConfig::default(),
-                preset: None,
-                zones: vec![
-                    BoundaryZone {
-                        name: "features".to_string(),
-                        patterns: vec![],
-                        auto_discover: vec!["src/features".to_string()],
-                        root: None,
-                    },
-                    BoundaryZone {
-                        name: "shared".to_string(),
-                        patterns: vec!["src/shared/**".to_string()],
-                        auto_discover: vec![],
-                        root: None,
-                    },
-                ],
-                rules,
-            };
-
-            config.expand_auto_discover(temp.path());
-
-            let auth_rule = config
-                .rules
-                .iter()
-                .find(|rule| rule.from == "features/auth")
-                .expect("explicit child rule should remain");
-            assert_eq!(
-                auth_rule.allow,
-                vec!["shared".to_string(), "features/billing".to_string()],
-                "explicit child rule should win regardless of rule order"
-            );
-
-            let billing_rule = config
-                .rules
-                .iter()
-                .find(|rule| rule.from == "features/billing")
-                .expect("parent rule should still generate sibling child rule");
-            assert_eq!(billing_rule.allow, vec!["shared".to_string()]);
-            assert!(config.validate_zone_references().is_empty());
-        }
-    }
-
-    #[test]
-    fn logical_groups_returned_for_simple_auto_discover_zone() {
-        let temp = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(temp.path().join("src/features/auth")).unwrap();
-        std::fs::create_dir_all(temp.path().join("src/features/billing")).unwrap();
-
-        let mut config = BoundaryConfig {
-            coverage: BoundaryCoverageConfig::default(),
-            calls: BoundaryCallsConfig::default(),
-            preset: None,
-            zones: vec![
-                BoundaryZone {
-                    name: "app".to_string(),
-                    patterns: vec!["src/app/**".to_string()],
-                    auto_discover: vec![],
-                    root: None,
-                },
-                BoundaryZone {
-                    name: "features".to_string(),
-                    patterns: vec![],
-                    auto_discover: vec!["src/features".to_string()],
-                    root: None,
-                },
-            ],
-            rules: vec![BoundaryRule {
-                from: "features".to_string(),
-                allow: vec!["app".to_string()],
-                allow_type_only: vec![],
-            }],
-        };
-
-        let groups = config.expand_auto_discover(temp.path());
-        assert_eq!(groups.len(), 1);
-        let g = &groups[0];
-        assert_eq!(g.name, "features");
-        assert_eq!(g.children, vec!["features/auth", "features/billing"]);
-        assert_eq!(g.auto_discover, vec!["src/features"]);
-        assert_eq!(g.source_zone_index, 1);
-        assert_eq!(g.status, LogicalGroupStatus::Ok);
-        assert!(g.fallback_zone.is_none());
-        let rule = g
-            .authored_rule
-            .as_ref()
-            .expect("authored rule preserved verbatim");
-        assert_eq!(rule.allow, vec!["app"]);
-        assert!(rule.allow_type_only.is_empty());
-    }
-
-    #[test]
-    fn logical_groups_preserve_verbatim_auto_discover_strings() {
-        let temp = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(temp.path().join("src/features/auth")).unwrap();
-
-        let mut config = BoundaryConfig {
-            coverage: BoundaryCoverageConfig::default(),
-            calls: BoundaryCallsConfig::default(),
-            preset: None,
-            zones: vec![BoundaryZone {
-                name: "features".to_string(),
-                patterns: vec![],
-                auto_discover: vec!["./src/features/".to_string()],
-                root: None,
-            }],
-            rules: vec![],
-        };
-
-        let groups = config.expand_auto_discover(temp.path());
-        assert_eq!(groups.len(), 1);
-        assert_eq!(groups[0].auto_discover, vec!["./src/features/"]);
-        assert_eq!(groups[0].children, vec!["features/auth"]);
-    }
-
-    #[test]
-    fn logical_groups_bulletproof_keeps_fallback_zone_cross_reference() {
-        let temp = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(temp.path().join("src/features/auth")).unwrap();
-
-        let mut config = BoundaryConfig {
-            coverage: BoundaryCoverageConfig::default(),
-            calls: BoundaryCallsConfig::default(),
-            preset: None,
-            zones: vec![BoundaryZone {
-                name: "features".to_string(),
-                patterns: vec!["src/features/**".to_string()],
-                auto_discover: vec!["src/features".to_string()],
-                root: None,
-            }],
-            rules: vec![],
-        };
-
-        let groups = config.expand_auto_discover(temp.path());
-        assert_eq!(groups.len(), 1);
-        assert_eq!(groups[0].fallback_zone.as_deref(), Some("features"));
-        assert!(config.zones.iter().any(|z| z.name == "features"));
-    }
-
-    #[test]
-    fn logical_groups_status_empty_when_no_child_dirs() {
-        let temp = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(temp.path().join("src/features")).unwrap();
-        let mut config = BoundaryConfig {
-            coverage: BoundaryCoverageConfig::default(),
-            calls: BoundaryCallsConfig::default(),
-            preset: None,
-            zones: vec![BoundaryZone {
-                name: "features".to_string(),
-                patterns: vec![],
-                auto_discover: vec!["src/features".to_string()],
-                root: None,
-            }],
-            rules: vec![],
-        };
-
-        let groups = config.expand_auto_discover(temp.path());
-        assert_eq!(groups.len(), 1);
-        assert_eq!(groups[0].status, LogicalGroupStatus::Empty);
-        assert!(groups[0].children.is_empty());
-    }
-
-    #[test]
-    fn logical_groups_status_invalid_path_when_dir_missing() {
-        let temp = tempfile::tempdir().unwrap();
-        let mut config = BoundaryConfig {
-            coverage: BoundaryCoverageConfig::default(),
-            calls: BoundaryCallsConfig::default(),
-            preset: None,
-            zones: vec![BoundaryZone {
-                name: "features".to_string(),
-                patterns: vec![],
-                auto_discover: vec!["src/features".to_string()],
-                root: None,
-            }],
-            rules: vec![],
-        };
-
-        let groups = config.expand_auto_discover(temp.path());
-        assert_eq!(groups.len(), 1);
-        assert_eq!(groups[0].status, LogicalGroupStatus::InvalidPath);
-        assert!(groups[0].children.is_empty());
-    }
-
-    #[test]
-    fn logical_groups_status_ok_wins_over_invalid_when_mixed() {
-        let temp = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(temp.path().join("src/features/auth")).unwrap();
-        let mut config = BoundaryConfig {
-            coverage: BoundaryCoverageConfig::default(),
-            calls: BoundaryCallsConfig::default(),
-            preset: None,
-            zones: vec![BoundaryZone {
-                name: "features".to_string(),
-                patterns: vec![],
-                auto_discover: vec!["src/features".to_string(), "src/modules".to_string()],
-                root: None,
-            }],
-            rules: vec![],
-        };
-
-        let groups = config.expand_auto_discover(temp.path());
-        assert_eq!(groups.len(), 1);
-        assert_eq!(groups[0].status, LogicalGroupStatus::Ok);
-        assert_eq!(groups[0].children, vec!["features/auth"]);
-    }
-
-    #[test]
-    fn logical_groups_preserve_declaration_order() {
-        let temp = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(temp.path().join("src/zeta/a")).unwrap();
-        std::fs::create_dir_all(temp.path().join("src/alpha/a")).unwrap();
-        std::fs::create_dir_all(temp.path().join("src/mid/a")).unwrap();
-
-        let mut config = BoundaryConfig {
-            coverage: BoundaryCoverageConfig::default(),
-            calls: BoundaryCallsConfig::default(),
-            preset: None,
-            zones: vec![
-                BoundaryZone {
-                    name: "zeta".to_string(),
-                    patterns: vec![],
-                    auto_discover: vec!["src/zeta".to_string()],
-                    root: None,
-                },
-                BoundaryZone {
-                    name: "alpha".to_string(),
-                    patterns: vec![],
-                    auto_discover: vec!["src/alpha".to_string()],
-                    root: None,
-                },
-                BoundaryZone {
-                    name: "mid".to_string(),
-                    patterns: vec![],
-                    auto_discover: vec!["src/mid".to_string()],
-                    root: None,
-                },
-            ],
-            rules: vec![],
-        };
-
-        let groups = config.expand_auto_discover(temp.path());
-        let names: Vec<&str> = groups.iter().map(|g| g.name.as_str()).collect();
-        assert_eq!(names, vec!["zeta", "alpha", "mid"]);
-    }
-
-    #[test]
-    fn logical_groups_merged_from_records_duplicate_indices() {
-        let temp = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(temp.path().join("src/features/auth")).unwrap();
-        std::fs::create_dir_all(temp.path().join("src/extra/billing")).unwrap();
-
-        let mut config = BoundaryConfig {
-            coverage: BoundaryCoverageConfig::default(),
-            calls: BoundaryCallsConfig::default(),
-            preset: None,
-            zones: vec![
-                BoundaryZone {
-                    name: "features".to_string(),
-                    patterns: vec![],
-                    auto_discover: vec!["src/features".to_string()],
-                    root: None,
-                },
-                BoundaryZone {
-                    name: "other".to_string(),
-                    patterns: vec!["src/other/**".to_string()],
-                    auto_discover: vec![],
-                    root: None,
-                },
-                BoundaryZone {
-                    name: "features".to_string(),
-                    patterns: vec![],
-                    auto_discover: vec!["src/extra".to_string()],
-                    root: None,
-                },
-            ],
-            rules: vec![],
-        };
-        let groups = config.expand_auto_discover(temp.path());
-        assert_eq!(groups.len(), 1);
-        assert_eq!(groups[0].merged_from.as_deref(), Some(&[0_usize, 2][..]));
-        assert_eq!(groups[0].source_zone_index, 0);
-    }
-
-    #[test]
-    fn logical_groups_merged_from_none_on_single_declaration() {
-        let temp = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(temp.path().join("src/features/auth")).unwrap();
-
-        let mut config = BoundaryConfig {
-            coverage: BoundaryCoverageConfig::default(),
-            calls: BoundaryCallsConfig::default(),
-            preset: None,
-            zones: vec![BoundaryZone {
-                name: "features".to_string(),
-                patterns: vec![],
-                auto_discover: vec!["src/features".to_string()],
-                root: None,
-            }],
-            rules: vec![],
-        };
-        let groups = config.expand_auto_discover(temp.path());
-        assert!(groups[0].merged_from.is_none());
-    }
-
-    #[test]
-    fn logical_groups_echo_original_zone_root() {
-        let temp = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(temp.path().join("packages/app/src/features/auth")).unwrap();
-
-        let mut config = BoundaryConfig {
-            coverage: BoundaryCoverageConfig::default(),
-            calls: BoundaryCallsConfig::default(),
-            preset: None,
-            zones: vec![BoundaryZone {
-                name: "features".to_string(),
-                patterns: vec![],
-                auto_discover: vec!["src/features".to_string()],
-                root: Some("packages/app/".to_string()),
-            }],
-            rules: vec![],
-        };
-        let groups = config.expand_auto_discover(temp.path());
-        assert_eq!(
-            groups[0].original_zone_root.as_deref(),
-            Some("packages/app/")
-        );
-    }
-
-    #[test]
-    fn logical_groups_original_zone_root_none_when_unset() {
-        let temp = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(temp.path().join("src/features/auth")).unwrap();
-
-        let mut config = BoundaryConfig {
-            coverage: BoundaryCoverageConfig::default(),
-            calls: BoundaryCallsConfig::default(),
-            preset: None,
-            zones: vec![BoundaryZone {
-                name: "features".to_string(),
-                patterns: vec![],
-                auto_discover: vec!["src/features".to_string()],
-                root: None,
-            }],
-            rules: vec![],
-        };
-        let groups = config.expand_auto_discover(temp.path());
-        assert!(groups[0].original_zone_root.is_none());
-    }
-
-    #[test]
-    fn logical_groups_child_source_indices_populated_for_multi_path() {
-        let temp = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(temp.path().join("src/features/auth")).unwrap();
-        std::fs::create_dir_all(temp.path().join("src/modules/billing")).unwrap();
-
-        let mut config = BoundaryConfig {
-            coverage: BoundaryCoverageConfig::default(),
-            calls: BoundaryCallsConfig::default(),
-            preset: None,
-            zones: vec![BoundaryZone {
-                name: "features".to_string(),
-                patterns: vec![],
-                auto_discover: vec!["src/features".to_string(), "src/modules".to_string()],
-                root: None,
-            }],
-            rules: vec![],
-        };
-        let groups = config.expand_auto_discover(temp.path());
-        assert_eq!(
-            groups[0].children,
-            vec!["features/auth", "features/billing"]
-        );
-        assert_eq!(groups[0].child_source_indices, vec![0, 1]);
-    }
-
-    #[test]
-    fn logical_groups_child_source_indices_empty_for_single_path() {
-        let temp = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(temp.path().join("src/features/auth")).unwrap();
-        std::fs::create_dir_all(temp.path().join("src/features/billing")).unwrap();
-
-        let mut config = BoundaryConfig {
-            coverage: BoundaryCoverageConfig::default(),
-            calls: BoundaryCallsConfig::default(),
-            preset: None,
-            zones: vec![BoundaryZone {
-                name: "features".to_string(),
-                patterns: vec![],
-                auto_discover: vec!["src/features".to_string()],
-                root: None,
-            }],
-            rules: vec![],
-        };
-        let groups = config.expand_auto_discover(temp.path());
-        assert!(groups[0].child_source_indices.is_empty());
-    }
-
-    #[test]
-    fn logical_groups_child_source_indices_after_duplicate_merge_shifted() {
-        let temp = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(temp.path().join("src/features/auth")).unwrap();
-        std::fs::create_dir_all(temp.path().join("src/extra/billing")).unwrap();
-
-        let mut config = BoundaryConfig {
-            coverage: BoundaryCoverageConfig::default(),
-            calls: BoundaryCallsConfig::default(),
-            preset: None,
-            zones: vec![
-                BoundaryZone {
-                    name: "features".to_string(),
-                    patterns: vec![],
-                    auto_discover: vec!["src/features".to_string()],
-                    root: None,
-                },
-                BoundaryZone {
-                    name: "features".to_string(),
-                    patterns: vec![],
-                    auto_discover: vec!["src/extra".to_string()],
-                    root: None,
-                },
-            ],
-            rules: vec![],
-        };
-        let groups = config.expand_auto_discover(temp.path());
-        assert_eq!(groups.len(), 1);
-        assert_eq!(groups[0].auto_discover, vec!["src/features", "src/extra"]);
-        let auth_idx = groups[0]
-            .children
-            .iter()
-            .position(|c| c == "features/auth")
-            .unwrap();
-        let billing_idx = groups[0]
-            .children
-            .iter()
-            .position(|c| c == "features/billing")
-            .unwrap();
-        assert_eq!(groups[0].child_source_indices[auth_idx], 0);
-        assert_eq!(groups[0].child_source_indices[billing_idx], 1);
-    }
-
-    #[test]
-    fn logical_groups_merge_duplicate_parent_zone_declarations() {
-        let temp = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(temp.path().join("src/features/auth")).unwrap();
-        std::fs::create_dir_all(temp.path().join("src/extra/billing")).unwrap();
-
-        let mut config = BoundaryConfig {
-            coverage: BoundaryCoverageConfig::default(),
-            calls: BoundaryCallsConfig::default(),
-            preset: None,
-            zones: vec![
-                BoundaryZone {
-                    name: "features".to_string(),
-                    patterns: vec![],
-                    auto_discover: vec!["src/features".to_string()],
-                    root: None,
-                },
-                BoundaryZone {
-                    name: "features".to_string(),
-                    patterns: vec![],
-                    auto_discover: vec!["src/extra".to_string()],
-                    root: None,
-                },
-            ],
-            rules: vec![],
-        };
-
-        let groups = config.expand_auto_discover(temp.path());
-        assert_eq!(groups.len(), 1);
-        assert_eq!(groups[0].name, "features");
-        assert_eq!(groups[0].auto_discover, vec!["src/features", "src/extra"]);
-        assert!(groups[0].children.iter().any(|c| c == "features/auth"));
-        assert!(groups[0].children.iter().any(|c| c == "features/billing"));
-        assert_eq!(groups[0].source_zone_index, 0);
-    }
-
-    #[test]
-    fn logical_groups_duplicate_identical_declarations_no_double_count() {
-        let temp = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(temp.path().join("src/features/auth")).unwrap();
-        std::fs::create_dir_all(temp.path().join("src/features/billing")).unwrap();
-
-        let mut config = BoundaryConfig {
-            coverage: BoundaryCoverageConfig::default(),
-            calls: BoundaryCallsConfig::default(),
-            preset: None,
-            zones: vec![
-                BoundaryZone {
-                    name: "features".to_string(),
-                    patterns: vec![],
-                    auto_discover: vec!["src/features".to_string()],
-                    root: None,
-                },
-                BoundaryZone {
-                    name: "features".to_string(),
-                    patterns: vec![],
-                    auto_discover: vec!["src/features".to_string()],
-                    root: None,
-                },
-            ],
-            rules: vec![],
-        };
-
-        let groups = config.expand_auto_discover(temp.path());
-        assert_eq!(groups.len(), 1);
-        let zone_names: Vec<&str> = config.zones.iter().map(|z| z.name.as_str()).collect();
-        assert_eq!(zone_names, vec!["features/auth", "features/billing"]);
-        assert_eq!(
-            groups[0].children,
-            vec!["features/auth", "features/billing"]
-        );
-        assert_eq!(
-            groups[0].auto_discover,
-            vec!["src/features", "src/features"]
-        );
-        assert_eq!(groups[0].merged_from.as_deref(), Some(&[0_usize, 1][..]));
-    }
-
-    #[test]
-    fn logical_groups_empty_when_no_auto_discover_present() {
-        let temp = tempfile::tempdir().unwrap();
-        let mut config = BoundaryConfig {
-            coverage: BoundaryCoverageConfig::default(),
-            calls: BoundaryCallsConfig::default(),
-            preset: None,
-            zones: vec![BoundaryZone {
-                name: "ui".to_string(),
-                patterns: vec!["src/components/**".to_string()],
-                auto_discover: vec![],
-                root: None,
-            }],
-            rules: vec![],
-        };
-        let groups = config.expand_auto_discover(temp.path());
-        assert!(groups.is_empty());
-    }
-
-    #[test]
-    fn logical_groups_propagate_through_resolve() {
-        let temp = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(temp.path().join("src/features/auth")).unwrap();
-
-        let mut config = BoundaryConfig {
-            coverage: BoundaryCoverageConfig::default(),
-            calls: BoundaryCallsConfig::default(),
-            preset: None,
-            zones: vec![BoundaryZone {
-                name: "features".to_string(),
-                patterns: vec![],
-                auto_discover: vec!["src/features".to_string()],
-                root: None,
-            }],
-            rules: vec![],
-        };
-        let groups = config.expand_auto_discover(temp.path());
-        let mut resolved = config.resolve();
-        resolved.logical_groups = groups;
-        assert_eq!(resolved.logical_groups.len(), 1);
-        assert_eq!(resolved.logical_groups[0].name, "features");
-        assert_eq!(resolved.logical_groups[0].children, vec!["features/auth"]);
-    }
-
-    #[test]
-    fn validate_zone_references_valid() {
-        let config = BoundaryConfig {
-            coverage: BoundaryCoverageConfig::default(),
-            calls: BoundaryCallsConfig::default(),
-            preset: None,
-            zones: vec![
-                BoundaryZone {
-                    name: "ui".to_string(),
-                    patterns: vec![],
-                    auto_discover: vec![],
-                    root: None,
-                },
-                BoundaryZone {
-                    name: "db".to_string(),
-                    patterns: vec![],
-                    auto_discover: vec![],
-                    root: None,
-                },
-            ],
-            rules: vec![BoundaryRule {
-                from: "ui".to_string(),
-                allow: vec!["db".to_string()],
-                allow_type_only: vec![],
-            }],
-        };
-        assert!(config.validate_zone_references().is_empty());
-    }
-
-    #[test]
-    fn validate_zone_references_invalid_from() {
-        let config = BoundaryConfig {
-            coverage: BoundaryCoverageConfig::default(),
-            calls: BoundaryCallsConfig::default(),
-            preset: None,
-            zones: vec![BoundaryZone {
-                name: "ui".to_string(),
-                patterns: vec![],
-                auto_discover: vec![],
-                root: None,
-            }],
-            rules: vec![BoundaryRule {
-                from: "nonexistent".to_string(),
-                allow: vec!["ui".to_string()],
-                allow_type_only: vec![],
-            }],
-        };
-        let errors = config.validate_zone_references();
-        assert_eq!(errors.len(), 1);
-        assert_eq!(errors[0].zone_name, "nonexistent");
-        assert_eq!(errors[0].kind, ZoneReferenceKind::From);
-        assert_eq!(errors[0].rule_index, 0);
-    }
-
-    #[test]
-    fn validate_zone_references_invalid_allow() {
-        let config = BoundaryConfig {
-            coverage: BoundaryCoverageConfig::default(),
-            calls: BoundaryCallsConfig::default(),
-            preset: None,
-            zones: vec![BoundaryZone {
-                name: "ui".to_string(),
-                patterns: vec![],
-                auto_discover: vec![],
-                root: None,
-            }],
-            rules: vec![BoundaryRule {
-                from: "ui".to_string(),
-                allow: vec!["nonexistent".to_string()],
-                allow_type_only: vec![],
-            }],
-        };
-        let errors = config.validate_zone_references();
-        assert_eq!(errors.len(), 1);
-        assert_eq!(errors[0].zone_name, "nonexistent");
-        assert_eq!(errors[0].kind, ZoneReferenceKind::Allow);
-    }
-
-    #[test]
-    fn validate_zone_references_invalid_allow_type_only() {
-        let config = BoundaryConfig {
-            coverage: BoundaryCoverageConfig::default(),
-            calls: BoundaryCallsConfig::default(),
-            preset: None,
-            zones: vec![BoundaryZone {
-                name: "ui".to_string(),
-                patterns: vec![],
-                auto_discover: vec![],
-                root: None,
-            }],
-            rules: vec![BoundaryRule {
-                from: "ui".to_string(),
-                allow: vec![],
-                allow_type_only: vec!["nonexistent_type_zone".to_string()],
-            }],
-        };
-        let errors = config.validate_zone_references();
-        assert_eq!(errors.len(), 1, "got: {errors:?}");
-        assert_eq!(errors[0].zone_name, "nonexistent_type_zone");
-        assert_eq!(errors[0].kind, ZoneReferenceKind::AllowTypeOnly);
-    }
-
-    #[test]
-    fn resolve_and_classify() {
-        let config = BoundaryConfig {
-            coverage: BoundaryCoverageConfig::default(),
-            calls: BoundaryCallsConfig::default(),
-            preset: None,
-            zones: vec![
-                BoundaryZone {
-                    name: "ui".to_string(),
-                    patterns: vec!["src/components/**".to_string()],
-                    auto_discover: vec![],
-                    root: None,
-                },
-                BoundaryZone {
-                    name: "db".to_string(),
-                    patterns: vec!["src/db/**".to_string()],
-                    auto_discover: vec![],
-                    root: None,
-                },
-            ],
-            rules: vec![],
-        };
-        let resolved = config.resolve();
-        assert_eq!(
-            resolved.classify_zone("src/components/Button.tsx"),
-            Some("ui")
-        );
-        assert_eq!(resolved.classify_zone("src/db/queries.ts"), Some("db"));
-        assert_eq!(resolved.classify_zone("src/utils/helpers.ts"), None);
-    }
-
-    #[test]
-    fn first_match_wins() {
-        let config = BoundaryConfig {
-            coverage: BoundaryCoverageConfig::default(),
-            calls: BoundaryCallsConfig::default(),
-            preset: None,
-            zones: vec![
-                BoundaryZone {
-                    name: "specific".to_string(),
-                    patterns: vec!["src/shared/db-utils/**".to_string()],
-                    auto_discover: vec![],
-                    root: None,
-                },
-                BoundaryZone {
-                    name: "shared".to_string(),
-                    patterns: vec!["src/shared/**".to_string()],
-                    auto_discover: vec![],
-                    root: None,
-                },
-            ],
-            rules: vec![],
-        };
-        let resolved = config.resolve();
-        assert_eq!(
-            resolved.classify_zone("src/shared/db-utils/pool.ts"),
-            Some("specific")
-        );
-        assert_eq!(
-            resolved.classify_zone("src/shared/helpers.ts"),
-            Some("shared")
-        );
-    }
-
-    #[test]
-    fn self_import_always_allowed() {
-        let config = BoundaryConfig {
-            coverage: BoundaryCoverageConfig::default(),
-            calls: BoundaryCallsConfig::default(),
-            preset: None,
-            zones: vec![BoundaryZone {
-                name: "ui".to_string(),
-                patterns: vec![],
-                auto_discover: vec![],
-                root: None,
-            }],
-            rules: vec![BoundaryRule {
-                from: "ui".to_string(),
-                allow: vec![],
-                allow_type_only: vec![],
-            }],
-        };
-        let resolved = config.resolve();
-        assert!(resolved.is_import_allowed("ui", "ui"));
-    }
-
-    #[test]
-    fn unrestricted_zone_allows_all() {
-        let config = BoundaryConfig {
-            coverage: BoundaryCoverageConfig::default(),
-            calls: BoundaryCallsConfig::default(),
-            preset: None,
-            zones: vec![
-                BoundaryZone {
-                    name: "shared".to_string(),
-                    patterns: vec![],
-                    auto_discover: vec![],
-                    root: None,
-                },
-                BoundaryZone {
-                    name: "db".to_string(),
-                    patterns: vec![],
-                    auto_discover: vec![],
-                    root: None,
-                },
-            ],
-            rules: vec![],
-        };
-        let resolved = config.resolve();
-        assert!(resolved.is_import_allowed("shared", "db"));
-    }
-
-    #[test]
-    fn restricted_zone_blocks_unlisted() {
-        let config = BoundaryConfig {
-            coverage: BoundaryCoverageConfig::default(),
-            calls: BoundaryCallsConfig::default(),
-            preset: None,
-            zones: vec![
-                BoundaryZone {
-                    name: "ui".to_string(),
-                    patterns: vec![],
-                    auto_discover: vec![],
-                    root: None,
-                },
-                BoundaryZone {
-                    name: "db".to_string(),
-                    patterns: vec![],
-                    auto_discover: vec![],
-                    root: None,
-                },
-                BoundaryZone {
-                    name: "shared".to_string(),
-                    patterns: vec![],
-                    auto_discover: vec![],
-                    root: None,
-                },
-            ],
-            rules: vec![BoundaryRule {
-                from: "ui".to_string(),
-                allow: vec!["shared".to_string()],
-                allow_type_only: vec![],
-            }],
-        };
-        let resolved = config.resolve();
-        assert!(resolved.is_import_allowed("ui", "shared"));
-        assert!(!resolved.is_import_allowed("ui", "db"));
-    }
-
-    #[test]
-    fn empty_allow_blocks_all_except_self() {
-        let config = BoundaryConfig {
-            coverage: BoundaryCoverageConfig::default(),
-            calls: BoundaryCallsConfig::default(),
-            preset: None,
-            zones: vec![
-                BoundaryZone {
-                    name: "isolated".to_string(),
-                    patterns: vec![],
-                    auto_discover: vec![],
-                    root: None,
-                },
-                BoundaryZone {
-                    name: "other".to_string(),
-                    patterns: vec![],
-                    auto_discover: vec![],
-                    root: None,
-                },
-            ],
-            rules: vec![BoundaryRule {
-                from: "isolated".to_string(),
-                allow: vec![],
-                allow_type_only: vec![],
-            }],
-        };
-        let resolved = config.resolve();
-        assert!(resolved.is_import_allowed("isolated", "isolated"));
-        assert!(!resolved.is_import_allowed("isolated", "other"));
-    }
-
-    #[test]
-    fn zone_root_filters_classification_to_subtree() {
-        let config = BoundaryConfig {
-            coverage: BoundaryCoverageConfig::default(),
-            calls: BoundaryCallsConfig::default(),
-            preset: None,
-            zones: vec![
-                BoundaryZone {
-                    name: "ui".to_string(),
-                    patterns: vec!["src/**".to_string()],
-                    auto_discover: vec![],
-                    root: Some("packages/app/".to_string()),
-                },
-                BoundaryZone {
-                    name: "domain".to_string(),
-                    patterns: vec!["src/**".to_string()],
-                    auto_discover: vec![],
-                    root: Some("packages/core/".to_string()),
-                },
-            ],
-            rules: vec![],
-        };
-        let resolved = config.resolve();
-        assert_eq!(
-            resolved.classify_zone("packages/app/src/login.tsx"),
-            Some("ui")
-        );
-        assert_eq!(
-            resolved.classify_zone("packages/core/src/order.ts"),
-            Some("domain")
-        );
-        assert_eq!(resolved.classify_zone("src/login.tsx"), None);
-        assert_eq!(resolved.classify_zone("packages/utils/src/x.ts"), None);
-    }
-
-    /// `root` matching is case-sensitive.
-    #[test]
-    fn zone_root_is_case_sensitive() {
-        let config = BoundaryConfig {
-            coverage: BoundaryCoverageConfig::default(),
-            calls: BoundaryCallsConfig::default(),
-            preset: None,
-            zones: vec![BoundaryZone {
-                name: "ui".to_string(),
-                patterns: vec!["src/**".to_string()],
-                auto_discover: vec![],
-                root: Some("packages/app/".to_string()),
-            }],
-            rules: vec![],
-        };
-        let resolved = config.resolve();
-        assert_eq!(
-            resolved.classify_zone("packages/app/src/login.tsx"),
-            Some("ui"),
-            "exact-case path classifies"
-        );
-        assert_eq!(
-            resolved.classify_zone("packages/App/src/login.tsx"),
-            None,
-            "case-different path does not classify (root is case-sensitive)"
-        );
-        assert_eq!(
-            resolved.classify_zone("Packages/app/src/login.tsx"),
-            None,
-            "case-different prefix does not classify"
-        );
-    }
-
-    #[test]
-    fn zone_root_normalizes_trailing_slash_and_dot_prefix() {
-        let config = BoundaryConfig {
-            coverage: BoundaryCoverageConfig::default(),
-            calls: BoundaryCallsConfig::default(),
-            preset: None,
-            zones: vec![
-                BoundaryZone {
-                    name: "no-slash".to_string(),
-                    patterns: vec!["src/**".to_string()],
-                    auto_discover: vec![],
-                    root: Some("packages/app".to_string()),
-                },
-                BoundaryZone {
-                    name: "dot-prefixed".to_string(),
-                    patterns: vec!["src/**".to_string()],
-                    auto_discover: vec![],
-                    root: Some("./packages/lib/".to_string()),
-                },
-            ],
-            rules: vec![],
-        };
-        let resolved = config.resolve();
-        assert_eq!(resolved.zones[0].root.as_deref(), Some("packages/app/"));
-        assert_eq!(resolved.zones[1].root.as_deref(), Some("packages/lib/"));
-        assert_eq!(
-            resolved.classify_zone("packages/app/src/x.ts"),
-            Some("no-slash")
-        );
-        assert_eq!(
-            resolved.classify_zone("packages/lib/src/x.ts"),
-            Some("dot-prefixed")
-        );
-    }
-
-    #[test]
-    fn validate_root_prefixes_flags_redundant_pattern() {
-        let config = BoundaryConfig {
-            coverage: BoundaryCoverageConfig::default(),
-            calls: BoundaryCallsConfig::default(),
-            preset: None,
-            zones: vec![BoundaryZone {
-                name: "ui".to_string(),
-                patterns: vec!["packages/app/src/**".to_string()],
-                auto_discover: vec![],
-                root: Some("packages/app/".to_string()),
-            }],
-            rules: vec![],
-        };
-        let errors = config.validate_root_prefixes();
-        assert_eq!(errors.len(), 1, "expected one redundant-prefix error");
-        assert_eq!(errors[0].zone_name, "ui");
-        assert_eq!(errors[0].pattern, "packages/app/src/**");
-        assert_eq!(errors[0].root, "packages/app/");
-        let rendered = ZoneValidationError::RedundantRootPrefix(errors[0].clone()).to_string();
-        assert!(
-            rendered.contains("FALLOW-BOUNDARY-ROOT-REDUNDANT-PREFIX"),
-            "Display should carry legacy tag: {rendered}"
-        );
-        assert!(
-            rendered.contains("zone 'ui'"),
-            "Display rendering: {rendered}"
-        );
-        assert!(
-            rendered.contains("packages/app/src/**"),
-            "Display rendering: {rendered}"
-        );
-    }
-
-    #[test]
-    fn validate_root_prefixes_handles_unnormalized_root() {
-        let config = BoundaryConfig {
-            coverage: BoundaryCoverageConfig::default(),
-            calls: BoundaryCallsConfig::default(),
-            preset: None,
-            zones: vec![BoundaryZone {
-                name: "ui".to_string(),
-                patterns: vec!["./packages/app/src/**".to_string()],
-                auto_discover: vec![],
-                root: Some("packages/app".to_string()),
-            }],
-            rules: vec![],
-        };
-        let errors = config.validate_root_prefixes();
-        assert_eq!(errors.len(), 1);
-    }
-
-    #[test]
-    fn validate_root_prefixes_empty_when_no_overlap() {
-        let config = BoundaryConfig {
-            coverage: BoundaryCoverageConfig::default(),
-            calls: BoundaryCallsConfig::default(),
-            preset: None,
-            zones: vec![BoundaryZone {
-                name: "ui".to_string(),
-                patterns: vec!["src/**".to_string()],
-                auto_discover: vec![],
-                root: Some("packages/app/".to_string()),
-            }],
-            rules: vec![],
-        };
-        assert!(config.validate_root_prefixes().is_empty());
-    }
-
-    #[test]
-    fn validate_root_prefixes_skips_zones_without_root() {
-        let json = r#"{
-            "zones": [{ "name": "ui", "patterns": ["src/**"] }],
-            "rules": []
-        }"#;
-        let config: BoundaryConfig = serde_json::from_str(json).unwrap();
-        assert!(config.validate_root_prefixes().is_empty());
-    }
-
-    /// Empty-normalized roots must be ignored.
-    #[test]
-    fn validate_root_prefixes_skips_empty_root() {
-        for raw_root in ["", ".", "./"] {
-            let config = BoundaryConfig {
-                coverage: BoundaryCoverageConfig::default(),
-                calls: BoundaryCallsConfig::default(),
-                preset: None,
-                zones: vec![BoundaryZone {
-                    name: "ui".to_string(),
-                    patterns: vec!["src/**".to_string(), "lib/**".to_string()],
-                    auto_discover: vec![],
-                    root: Some(raw_root.to_string()),
-                }],
-                rules: vec![],
-            };
-            let errors = config.validate_root_prefixes();
-            assert!(
-                errors.is_empty(),
-                "empty-normalized root {raw_root:?} produced spurious errors: {errors:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn deserialize_zone_with_root() {
-        let json = r#"{
-            "zones": [
-                { "name": "ui", "patterns": ["src/**"], "root": "packages/app/" }
-            ],
-            "rules": []
-        }"#;
-        let config: BoundaryConfig = serde_json::from_str(json).unwrap();
-        assert_eq!(config.zones[0].root.as_deref(), Some("packages/app/"));
-    }
-
-    #[test]
-    fn deserialize_preset_json() {
-        let json = r#"{ "preset": "layered" }"#;
-        let config: BoundaryConfig = serde_json::from_str(json).unwrap();
-        assert_eq!(config.preset, Some(BoundaryPreset::Layered));
-        assert!(config.zones.is_empty());
-    }
-
-    #[test]
-    fn deserialize_preset_hexagonal_json() {
-        let json = r#"{ "preset": "hexagonal" }"#;
-        let config: BoundaryConfig = serde_json::from_str(json).unwrap();
-        assert_eq!(config.preset, Some(BoundaryPreset::Hexagonal));
-    }
-
-    #[test]
-    fn deserialize_preset_feature_sliced_json() {
-        let json = r#"{ "preset": "feature-sliced" }"#;
-        let config: BoundaryConfig = serde_json::from_str(json).unwrap();
-        assert_eq!(config.preset, Some(BoundaryPreset::FeatureSliced));
-    }
-
-    #[test]
-    fn deserialize_preset_toml() {
-        let toml_str = r#"preset = "layered""#;
-        let config: BoundaryConfig = toml::from_str(toml_str).unwrap();
-        assert_eq!(config.preset, Some(BoundaryPreset::Layered));
-    }
-
-    #[test]
-    fn deserialize_invalid_preset_rejected() {
-        let json = r#"{ "preset": "invalid_preset" }"#;
-        let result: Result<BoundaryConfig, _> = serde_json::from_str(json);
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn preset_absent_by_default() {
-        let config = BoundaryConfig::default();
-        assert!(config.preset.is_none());
-        assert!(config.is_empty());
-    }
-
-    #[test]
-    fn preset_makes_config_non_empty() {
-        let config = BoundaryConfig {
-            coverage: BoundaryCoverageConfig::default(),
-            calls: BoundaryCallsConfig::default(),
-            preset: Some(BoundaryPreset::Layered),
-            zones: vec![],
-            rules: vec![],
-        };
-        assert!(!config.is_empty());
-    }
-
-    #[test]
-    fn expand_layered_produces_four_zones() {
-        let mut config = BoundaryConfig {
-            coverage: BoundaryCoverageConfig::default(),
-            calls: BoundaryCallsConfig::default(),
-            preset: Some(BoundaryPreset::Layered),
-            zones: vec![],
-            rules: vec![],
-        };
-        config.expand("src");
-        assert_eq!(config.zones.len(), 4);
-        assert_eq!(config.rules.len(), 4);
-        assert!(config.preset.is_none(), "preset cleared after expand");
-        assert_eq!(config.zones[0].name, "presentation");
-        assert_eq!(config.zones[0].patterns, vec!["src/presentation/**"]);
-    }
-
-    #[test]
-    fn expand_layered_rules_correct() {
-        let mut config = BoundaryConfig {
-            coverage: BoundaryCoverageConfig::default(),
-            calls: BoundaryCallsConfig::default(),
-            preset: Some(BoundaryPreset::Layered),
-            zones: vec![],
-            rules: vec![],
-        };
-        config.expand("src");
-        let pres_rule = config
-            .rules
-            .iter()
-            .find(|r| r.from == "presentation")
-            .unwrap();
-        assert_eq!(pres_rule.allow, vec!["application"]);
-        let app_rule = config
-            .rules
-            .iter()
-            .find(|r| r.from == "application")
-            .unwrap();
-        assert_eq!(app_rule.allow, vec!["domain"]);
-        let dom_rule = config.rules.iter().find(|r| r.from == "domain").unwrap();
-        assert!(dom_rule.allow.is_empty());
-        let infra_rule = config
-            .rules
-            .iter()
-            .find(|r| r.from == "infrastructure")
-            .unwrap();
-        assert_eq!(infra_rule.allow, vec!["domain", "application"]);
-    }
-
-    #[test]
-    fn expand_hexagonal_produces_three_zones() {
-        let mut config = BoundaryConfig {
-            coverage: BoundaryCoverageConfig::default(),
-            calls: BoundaryCallsConfig::default(),
-            preset: Some(BoundaryPreset::Hexagonal),
-            zones: vec![],
-            rules: vec![],
-        };
-        config.expand("src");
-        assert_eq!(config.zones.len(), 3);
-        assert_eq!(config.rules.len(), 3);
-        assert_eq!(config.zones[0].name, "adapters");
-        assert_eq!(config.zones[1].name, "ports");
-        assert_eq!(config.zones[2].name, "domain");
-    }
-
-    #[test]
-    fn expand_feature_sliced_produces_six_zones() {
-        let mut config = BoundaryConfig {
-            coverage: BoundaryCoverageConfig::default(),
-            calls: BoundaryCallsConfig::default(),
-            preset: Some(BoundaryPreset::FeatureSliced),
-            zones: vec![],
-            rules: vec![],
-        };
-        config.expand("src");
-        assert_eq!(config.zones.len(), 6);
-        assert_eq!(config.rules.len(), 6);
-        let app_rule = config.rules.iter().find(|r| r.from == "app").unwrap();
-        assert_eq!(
-            app_rule.allow,
-            vec!["pages", "widgets", "features", "entities", "shared"]
-        );
-        let shared_rule = config.rules.iter().find(|r| r.from == "shared").unwrap();
-        assert!(shared_rule.allow.is_empty());
-        let ent_rule = config.rules.iter().find(|r| r.from == "entities").unwrap();
-        assert_eq!(ent_rule.allow, vec!["shared"]);
-    }
-
-    #[test]
-    fn expand_bulletproof_produces_four_zones() {
-        let mut config = BoundaryConfig {
-            coverage: BoundaryCoverageConfig::default(),
-            calls: BoundaryCallsConfig::default(),
-            preset: Some(BoundaryPreset::Bulletproof),
-            zones: vec![],
-            rules: vec![],
-        };
-        config.expand("src");
-        assert_eq!(config.zones.len(), 4);
-        assert_eq!(config.rules.len(), 4);
-        assert_eq!(config.zones[0].name, "app");
-        assert_eq!(config.zones[1].name, "features");
-        assert_eq!(config.zones[2].name, "shared");
-        assert_eq!(config.zones[3].name, "server");
-        assert!(config.zones[2].patterns.len() > 1);
-        assert!(
-            config.zones[2]
-                .patterns
-                .contains(&"src/components/**".to_string())
-        );
-        assert!(
-            config.zones[2]
-                .patterns
-                .contains(&"src/hooks/**".to_string())
-        );
-        assert!(config.zones[2].patterns.contains(&"src/lib/**".to_string()));
-        assert!(
-            config.zones[2]
-                .patterns
-                .contains(&"src/providers/**".to_string())
-        );
-    }
-
-    #[test]
-    fn expand_bulletproof_rules_correct() {
-        let mut config = BoundaryConfig {
-            coverage: BoundaryCoverageConfig::default(),
-            calls: BoundaryCallsConfig::default(),
-            preset: Some(BoundaryPreset::Bulletproof),
-            zones: vec![],
-            rules: vec![],
-        };
-        config.expand("src");
-        let app_rule = config.rules.iter().find(|r| r.from == "app").unwrap();
-        assert_eq!(app_rule.allow, vec!["features", "shared", "server"]);
-        let feat_rule = config.rules.iter().find(|r| r.from == "features").unwrap();
-        assert_eq!(feat_rule.allow, vec!["shared", "server"]);
-        let srv_rule = config.rules.iter().find(|r| r.from == "server").unwrap();
-        assert_eq!(srv_rule.allow, vec!["shared"]);
-        let shared_rule = config.rules.iter().find(|r| r.from == "shared").unwrap();
-        assert!(shared_rule.allow.is_empty());
-    }
-
-    #[test]
-    fn expand_bulletproof_then_resolve_classifies() {
-        let mut config = BoundaryConfig {
-            coverage: BoundaryCoverageConfig::default(),
-            calls: BoundaryCallsConfig::default(),
-            preset: Some(BoundaryPreset::Bulletproof),
-            zones: vec![],
-            rules: vec![],
-        };
-        config.expand("src");
-        let resolved = config.resolve();
-        assert_eq!(
-            resolved.classify_zone("src/app/dashboard/page.tsx"),
-            Some("app")
-        );
-        assert_eq!(
-            resolved.classify_zone("src/features/auth/hooks/useAuth.ts"),
-            Some("features"),
-            "without expand_auto_discover, src/features/... falls back to the parent zone"
-        );
-        assert_eq!(
-            resolved.classify_zone("src/components/Button/Button.tsx"),
-            Some("shared")
-        );
-        assert_eq!(
-            resolved.classify_zone("src/hooks/useFormatters.ts"),
-            Some("shared")
-        );
-        assert_eq!(
-            resolved.classify_zone("src/server/db/schema/users.ts"),
-            Some("server")
-        );
-        assert!(resolved.is_import_allowed("features", "shared"));
-        assert!(resolved.is_import_allowed("features", "server"));
-        assert!(!resolved.is_import_allowed("features", "app"));
-        assert!(!resolved.is_import_allowed("shared", "features"));
-        assert!(!resolved.is_import_allowed("server", "features"));
-    }
-
-    /// Bulletproof barrels should not violate child boundaries.
-    #[test]
-    fn bulletproof_features_barrel_can_import_children() {
-        let temp = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(temp.path().join("src/features/auth")).unwrap();
-        std::fs::create_dir_all(temp.path().join("src/features/billing")).unwrap();
-
-        let mut config = BoundaryConfig {
-            coverage: BoundaryCoverageConfig::default(),
-            calls: BoundaryCallsConfig::default(),
-            preset: Some(BoundaryPreset::Bulletproof),
-            zones: vec![],
-            rules: vec![],
-        };
-        config.expand("src");
-        config.expand_auto_discover(temp.path());
-        let resolved = config.resolve();
-
-        assert_eq!(
-            resolved.classify_zone("src/features/index.ts"),
-            Some("features"),
-            "src/features/index.ts barrel should classify as the parent features zone"
-        );
-        assert_eq!(
-            resolved.classify_zone("src/features/auth/login.ts"),
-            Some("features/auth")
-        );
-        assert_eq!(
-            resolved.classify_zone("src/features/billing/invoice.ts"),
-            Some("features/billing")
-        );
-        assert!(resolved.is_import_allowed("features", "features/auth"));
-        assert!(resolved.is_import_allowed("features", "features/billing"));
-        assert!(!resolved.is_import_allowed("features/auth", "features/billing"));
-    }
-
-    #[test]
-    fn expand_uses_custom_source_root() {
-        let mut config = BoundaryConfig {
-            coverage: BoundaryCoverageConfig::default(),
-            calls: BoundaryCallsConfig::default(),
-            preset: Some(BoundaryPreset::Hexagonal),
-            zones: vec![],
-            rules: vec![],
-        };
-        config.expand("lib");
-        assert_eq!(config.zones[0].patterns, vec!["lib/adapters/**"]);
-        assert_eq!(config.zones[2].patterns, vec!["lib/domain/**"]);
-    }
-
-    #[test]
-    fn user_zone_replaces_preset_zone() {
-        let mut config = BoundaryConfig {
-            coverage: BoundaryCoverageConfig::default(),
-            calls: BoundaryCallsConfig::default(),
-            preset: Some(BoundaryPreset::Hexagonal),
-            zones: vec![BoundaryZone {
-                name: "domain".to_string(),
-                patterns: vec!["src/core/**".to_string()],
-                auto_discover: vec![],
-                root: None,
-            }],
-            rules: vec![],
-        };
-        config.expand("src");
-        assert_eq!(config.zones.len(), 3);
-        let domain = config.zones.iter().find(|z| z.name == "domain").unwrap();
-        assert_eq!(domain.patterns, vec!["src/core/**"]);
-    }
-
-    #[test]
-    fn user_zone_adds_to_preset() {
-        let mut config = BoundaryConfig {
-            coverage: BoundaryCoverageConfig::default(),
-            calls: BoundaryCallsConfig::default(),
-            preset: Some(BoundaryPreset::Hexagonal),
-            zones: vec![BoundaryZone {
-                name: "shared".to_string(),
-                patterns: vec!["src/shared/**".to_string()],
-                auto_discover: vec![],
-                root: None,
-            }],
-            rules: vec![],
-        };
-        config.expand("src");
-        assert_eq!(config.zones.len(), 4);
-        assert!(config.zones.iter().any(|z| z.name == "shared"));
-    }
-
-    #[test]
-    fn user_rule_replaces_preset_rule() {
-        let mut config = BoundaryConfig {
-            coverage: BoundaryCoverageConfig::default(),
-            calls: BoundaryCallsConfig::default(),
-            preset: Some(BoundaryPreset::Hexagonal),
-            zones: vec![],
-            rules: vec![BoundaryRule {
-                from: "adapters".to_string(),
-                allow: vec!["ports".to_string(), "domain".to_string()],
-                allow_type_only: vec![],
-            }],
-        };
-        config.expand("src");
-        let adapter_rule = config.rules.iter().find(|r| r.from == "adapters").unwrap();
-        assert_eq!(adapter_rule.allow, vec!["ports", "domain"]);
-        assert_eq!(
-            config.rules.iter().filter(|r| r.from == "adapters").count(),
-            1
-        );
-    }
-
-    #[test]
-    fn expand_without_preset_is_noop() {
-        let mut config = BoundaryConfig {
-            coverage: BoundaryCoverageConfig::default(),
-            calls: BoundaryCallsConfig::default(),
-            preset: None,
-            zones: vec![BoundaryZone {
-                name: "ui".to_string(),
-                patterns: vec!["src/ui/**".to_string()],
-                auto_discover: vec![],
-                root: None,
-            }],
-            rules: vec![],
-        };
-        config.expand("src");
-        assert_eq!(config.zones.len(), 1);
-        assert_eq!(config.zones[0].name, "ui");
-    }
-
-    #[test]
-    fn expand_then_validate_succeeds() {
-        let mut config = BoundaryConfig {
-            coverage: BoundaryCoverageConfig::default(),
-            calls: BoundaryCallsConfig::default(),
-            preset: Some(BoundaryPreset::Layered),
-            zones: vec![],
-            rules: vec![],
-        };
-        config.expand("src");
-        assert!(config.validate_zone_references().is_empty());
-    }
-
-    #[test]
-    fn expand_then_resolve_classifies() {
-        let mut config = BoundaryConfig {
-            coverage: BoundaryCoverageConfig::default(),
-            calls: BoundaryCallsConfig::default(),
-            preset: Some(BoundaryPreset::Hexagonal),
-            zones: vec![],
-            rules: vec![],
-        };
-        config.expand("src");
-        let resolved = config.resolve();
-        assert_eq!(
-            resolved.classify_zone("src/adapters/http/handler.ts"),
-            Some("adapters")
-        );
-        assert_eq!(resolved.classify_zone("src/domain/user.ts"), Some("domain"));
-        assert!(!resolved.is_import_allowed("adapters", "domain"));
-        assert!(resolved.is_import_allowed("adapters", "ports"));
-    }
-
-    #[test]
-    fn resolved_boundary_config_empty() {
-        let resolved = ResolvedBoundaryConfig::default();
-        assert!(resolved.is_empty());
-    }
-
-    #[test]
-    fn resolved_boundary_config_with_zones_not_empty() {
-        let config = BoundaryConfig {
-            coverage: BoundaryCoverageConfig::default(),
-            calls: BoundaryCallsConfig::default(),
-            preset: None,
-            zones: vec![BoundaryZone {
-                name: "ui".to_string(),
-                patterns: vec!["src/ui/**".to_string()],
-                auto_discover: vec![],
-                root: None,
-            }],
-            rules: vec![],
-        };
-        let resolved = config.resolve();
-        assert!(!resolved.is_empty());
-    }
-
-    #[test]
-    fn resolved_boundary_config_with_only_logical_groups_not_empty() {
-        let resolved = ResolvedBoundaryConfig {
-            zones: vec![],
-            rules: vec![],
-            logical_groups: vec![LogicalGroup {
-                name: "features".to_string(),
-                children: vec![],
-                auto_discover: vec!["src/features".to_string()],
-                authored_rule: None,
-                fallback_zone: None,
-                source_zone_index: 0,
-                status: LogicalGroupStatus::Empty,
-                merged_from: None,
-                original_zone_root: None,
-                child_source_indices: vec![],
-            }],
-            coverage: ResolvedBoundaryCoverageConfig::default(),
-            calls_forbidden_by_zone: rustc_hash::FxHashMap::default(),
-        };
-        assert!(!resolved.is_empty());
-    }
-
-    #[test]
-    fn boundary_config_with_only_rules_is_empty() {
-        let config = BoundaryConfig {
-            coverage: BoundaryCoverageConfig::default(),
-            calls: BoundaryCallsConfig::default(),
-            preset: None,
-            zones: vec![],
-            rules: vec![BoundaryRule {
-                from: "ui".to_string(),
-                allow: vec!["db".to_string()],
-                allow_type_only: vec![],
-            }],
-        };
-        assert!(config.is_empty());
-    }
-
-    #[test]
-    fn boundary_config_with_zones_not_empty() {
-        let config = BoundaryConfig {
-            coverage: BoundaryCoverageConfig::default(),
-            calls: BoundaryCallsConfig::default(),
-            preset: None,
-            zones: vec![BoundaryZone {
-                name: "ui".to_string(),
-                patterns: vec![],
-                auto_discover: vec![],
-                root: None,
-            }],
-            rules: vec![],
-        };
-        assert!(!config.is_empty());
-    }
-
-    #[test]
-    fn zone_with_multiple_patterns_matches_any() {
-        let config = BoundaryConfig {
-            coverage: BoundaryCoverageConfig::default(),
-            calls: BoundaryCallsConfig::default(),
-            preset: None,
-            zones: vec![BoundaryZone {
-                name: "ui".to_string(),
-                patterns: vec![
-                    "src/components/**".to_string(),
-                    "src/pages/**".to_string(),
-                    "src/views/**".to_string(),
-                ],
-                auto_discover: vec![],
-                root: None,
-            }],
-            rules: vec![],
-        };
-        let resolved = config.resolve();
-        assert_eq!(
-            resolved.classify_zone("src/components/Button.tsx"),
-            Some("ui")
-        );
-        assert_eq!(resolved.classify_zone("src/pages/Home.tsx"), Some("ui"));
-        assert_eq!(
-            resolved.classify_zone("src/views/Dashboard.tsx"),
-            Some("ui")
-        );
-        assert_eq!(resolved.classify_zone("src/utils/helpers.ts"), None);
-    }
-
-    #[test]
-    fn validate_zone_references_multiple_errors() {
-        let config = BoundaryConfig {
-            coverage: BoundaryCoverageConfig::default(),
-            calls: BoundaryCallsConfig::default(),
-            preset: None,
-            zones: vec![BoundaryZone {
-                name: "ui".to_string(),
-                patterns: vec![],
-                auto_discover: vec![],
-                root: None,
-            }],
-            rules: vec![
-                BoundaryRule {
-                    from: "nonexistent_from".to_string(),
-                    allow: vec!["nonexistent_allow".to_string()],
-                    allow_type_only: vec![],
-                },
-                BoundaryRule {
-                    from: "ui".to_string(),
-                    allow: vec!["also_nonexistent".to_string()],
-                    allow_type_only: vec![],
-                },
-            ],
-        };
-        let errors = config.validate_zone_references();
-        assert_eq!(errors.len(), 3);
-    }
-
-    #[test]
-    fn expand_feature_sliced_with_custom_root() {
-        let mut config = BoundaryConfig {
-            coverage: BoundaryCoverageConfig::default(),
-            calls: BoundaryCallsConfig::default(),
-            preset: Some(BoundaryPreset::FeatureSliced),
-            zones: vec![],
-            rules: vec![],
-        };
-        config.expand("lib");
-        assert_eq!(config.zones[0].patterns, vec!["lib/app/**"]);
-        assert_eq!(config.zones[5].patterns, vec!["lib/shared/**"]);
-    }
-
-    #[test]
-    fn zone_not_in_rules_is_unrestricted() {
-        let config = BoundaryConfig {
-            coverage: BoundaryCoverageConfig::default(),
-            calls: BoundaryCallsConfig::default(),
-            preset: None,
-            zones: vec![
-                BoundaryZone {
-                    name: "a".to_string(),
-                    patterns: vec![],
-                    auto_discover: vec![],
-                    root: None,
-                },
-                BoundaryZone {
-                    name: "b".to_string(),
-                    patterns: vec![],
-                    auto_discover: vec![],
-                    root: None,
-                },
-                BoundaryZone {
-                    name: "c".to_string(),
-                    patterns: vec![],
-                    auto_discover: vec![],
-                    root: None,
-                },
-            ],
-            rules: vec![BoundaryRule {
-                from: "a".to_string(),
-                allow: vec!["b".to_string()],
-                allow_type_only: vec![],
-            }],
-        };
-        let resolved = config.resolve();
-        assert!(resolved.is_import_allowed("a", "b"));
-        assert!(!resolved.is_import_allowed("a", "c"));
-        assert!(resolved.is_import_allowed("b", "a"));
-        assert!(resolved.is_import_allowed("b", "c"));
-        assert!(resolved.is_import_allowed("c", "a"));
-    }
-
-    #[test]
-    fn boundary_preset_json_roundtrip() {
-        let presets = [
-            BoundaryPreset::Layered,
-            BoundaryPreset::Hexagonal,
-            BoundaryPreset::FeatureSliced,
-            BoundaryPreset::Bulletproof,
-        ];
-        for preset in presets {
-            let json = serde_json::to_string(&preset).unwrap();
-            let restored: BoundaryPreset = serde_json::from_str(&json).unwrap();
-            assert_eq!(restored, preset);
-        }
-    }
-
-    #[test]
-    fn deserialize_preset_bulletproof_json() {
-        let json = r#"{ "preset": "bulletproof" }"#;
-        let config: BoundaryConfig = serde_json::from_str(json).unwrap();
-        assert_eq!(config.preset, Some(BoundaryPreset::Bulletproof));
-    }
-
-    #[test]
-    #[should_panic(expected = "validated at config load time")]
-    fn resolve_panics_on_unvalidated_invalid_zone_glob() {
-        let config = BoundaryConfig {
-            coverage: BoundaryCoverageConfig::default(),
-            calls: BoundaryCallsConfig::default(),
-            preset: None,
-            zones: vec![BoundaryZone {
-                name: "broken".to_string(),
-                patterns: vec!["[invalid".to_string()],
-                auto_discover: vec![],
-                root: None,
-            }],
-            rules: vec![],
-        };
-        let _ = config.resolve();
-    }
-}
+#[path = "boundaries_tests.rs"]
+mod tests;
+
+#[cfg(test)]
+#[path = "boundaries_read_tests.rs"]
+mod read_tests;
+
+#[cfg(test)]
+#[path = "boundaries_preset_tests.rs"]
+mod preset_tests;
+
+#[cfg(test)]
+#[path = "boundaries_budget_tests.rs"]
+mod budget_tests;

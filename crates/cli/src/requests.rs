@@ -37,6 +37,8 @@ use rustc_hash::FxHashSet;
 /// original value, which is the same value they would have computed.
 static CHANGED_SINCE_OUTCOME: OnceLock<RequestOutcome> = OnceLock::new();
 
+pub use fallow_output::exit_code::{incomplete_comparison, run_incomplete, unwritten_report_file};
+
 /// The changed files of an applied `--changed-since` request, normalized the
 /// way the result filter normalizes them, so the scope count and the filter
 /// agree on which file is "changed".
@@ -55,7 +57,7 @@ static CHANGED_SINCE_ANALYZED: Mutex<Option<FxHashSet<PathBuf>>> = Mutex::new(No
 
 /// The `workspaces.changedSince` map as the run's first analysis resolved it.
 ///
-/// `check` and `dupes` of a combined run resolve the same map against the
+/// `check` and `duplication` of a combined run resolve the same map against the
 /// same workspaces, so they share one resolution: Git resolves each mapped
 /// ref once per run, and both sections publish the same outcome.
 static PACKAGE_BASELINES: PackageBaselineCache = PackageBaselineCache::new();
@@ -72,10 +74,16 @@ pub fn package_baseline_cache() -> &'static PackageBaselineCache {
 /// The same sentence travels on the envelope as the `package-baselines`
 /// request outcome.
 pub fn warn_if_package_baselines_stood_down(scope: &ChangeScope) {
+    if scope
+        .request_outcome()
+        .is_some_and(|entry| entry.status == RequestStatus::NotApplied)
+    {
+        incomplete_comparison();
+    }
     if let Some(message) = scope.stand_down_message()
         && PACKAGE_BASELINES_WARNED.set(()).is_ok()
     {
-        eprintln!("Warning: {message}");
+        errln!("Warning: {message}");
     }
 }
 
@@ -88,29 +96,60 @@ pub fn warn_if_package_baselines_stood_down(scope: &ChangeScope) {
 /// fact past a `--quiet --format json` invocation, which is how both shipped
 /// CI integrations run fallow.
 pub fn resolve_changed_since(root: &Path, git_ref: &str) -> Option<FxHashSet<PathBuf>> {
-    match fallow_engine::changed_files::changed_files(root, git_ref) {
+    record_changed_since_result(
+        git_ref,
+        fallow_engine::changed_files::changed_files(root, git_ref),
+    )
+}
+
+/// Record the outcome of an already-executed `changed_files` lookup and emit
+/// the fallback warning on error.
+pub fn record_changed_since_result(
+    git_ref: &str,
+    result: Result<FxHashSet<PathBuf>, fallow_engine::changed_files::ChangedFilesError>,
+) -> Option<FxHashSet<PathBuf>> {
+    match result {
         Ok(files) => {
-            record_changed_since(RequestOutcome::applied(RequestName::ChangedSince, git_ref));
-            let _ = CHANGED_SINCE_FILES.set(
-                files
-                    .iter()
-                    .map(|path| dunce::simplified(path).to_path_buf())
-                    .collect(),
-            );
+            record_changed_since_applied(git_ref, &files);
             Some(files)
         }
         Err(err) => {
-            let message = err.changed_since_message(git_ref);
-            eprintln!("Warning: {message}");
-            record_changed_since(RequestOutcome::not_applied(
-                RequestName::ChangedSince,
-                git_ref,
-                err.reason(),
-                message,
-            ));
+            incomplete_comparison();
+            record_changed_since_failure_in(&CHANGED_SINCE_OUTCOME, git_ref, &err, |message| {
+                errln!("Warning: {message}");
+            });
             None
         }
     }
+}
+
+fn record_changed_since_failure_in(
+    slot: &OnceLock<RequestOutcome>,
+    git_ref: &str,
+    err: &fallow_engine::changed_files::ChangedFilesError,
+    emit_warning: impl FnOnce(&str),
+) {
+    let message = err.changed_since_message(git_ref);
+    let outcome = RequestOutcome::not_applied(
+        RequestName::ChangedSince,
+        git_ref,
+        err.reason(),
+        message.clone(),
+    );
+    if slot.set(outcome).is_ok() {
+        emit_warning(&message);
+    }
+}
+
+/// Record a `--changed-since` request whose file set the caller already resolved.
+pub fn record_changed_since_applied(git_ref: &str, files: &FxHashSet<PathBuf>) {
+    record_changed_since(RequestOutcome::applied(RequestName::ChangedSince, git_ref));
+    let _ = CHANGED_SINCE_FILES.set(
+        files
+            .iter()
+            .map(|path| dunce::simplified(path).to_path_buf())
+            .collect(),
+    );
 }
 
 fn record_changed_since(outcome: RequestOutcome) {
@@ -177,9 +216,9 @@ pub fn record_sarif_file_applied(path: &Path) {
 /// Record a `--sarif-file` document that was not written, with the reason token
 /// and the sentence the CLI also printed.
 ///
-/// The exit code does not move: the primary report is complete and the run
-/// still exits on its findings, so this is the only channel that says the
-/// secondary artefact is missing (issue #2690).
+/// The entry does not set the exit code. The writer calls
+/// [`unwritten_report_file`] for each failure except a reader that closed its
+/// pipe.
 pub fn record_sarif_file_failure(path: &Path, reason: &str, message: String) {
     let _ = SARIF_FILE_OUTCOME.set(RequestOutcome::not_applied(
         RequestName::SarifFile,
@@ -204,7 +243,7 @@ pub fn record_group_filter(grouping: &fallow_output::HealthGrouping, quiet: bool
     };
     if !quiet {
         for pattern in &grouping.unmatched_filters {
-            eprintln!(
+            errln!(
                 "Warning: --group pattern '{pattern}' matched no {mode} group.",
                 mode = grouping.mode
             );
@@ -258,4 +297,28 @@ pub fn request_outcomes() -> Option<RequestOutcomes> {
         GROUP_FILTER_OUTCOME.get().cloned(),
     );
     requests.into_option()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fallow_engine::changed_files::ChangedFilesError;
+
+    #[test]
+    fn repeated_changed_since_failure_warns_only_once() {
+        let slot = OnceLock::new();
+        let err = ChangedFilesError::InvalidRef("unknown revision".to_owned());
+        let mut warnings = Vec::new();
+
+        for _ in 0..3 {
+            record_changed_since_failure_in(&slot, "unknown-ref", &err, |message| {
+                warnings.push(message.to_owned());
+            });
+        }
+
+        assert_eq!(warnings.len(), 1);
+        let outcome = slot.get().expect("first failure is recorded");
+        assert_eq!(outcome.status, RequestStatus::NotApplied);
+        assert_eq!(outcome.requested, "unknown-ref");
+    }
 }

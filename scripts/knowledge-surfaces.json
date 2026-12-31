@@ -86,6 +86,10 @@
         "section": "development"
       },
       {
+        "path": "docs/development/ci-placement.md",
+        "section": "development"
+      },
+      {
         "path": "docs/development/review-routing.md",
         "section": "development"
       },
@@ -102,7 +106,15 @@
         "section": "development"
       },
       {
+        "path": "docs/development/issue-status.md",
+        "section": "development"
+      },
+      {
         "path": "docs/development/drift-contract.md",
+        "section": "development"
+      },
+      {
+        "path": "docs/development/output-assembly.md",
         "section": "development"
       },
       {
@@ -186,12 +198,20 @@
         "section": "implementation-reference"
       },
       {
+        "path": "docs/rule-precision.md",
+        "section": "verification"
+      },
+      {
         "path": "docs/security-agent-verification.md",
         "section": "verification"
       },
       {
         "path": "docs/security-corpus.md",
         "section": "verification"
+      },
+      {
+        "path": "docs/shared-state-inventory.md",
+        "section": "architecture"
       },
       {
         "path": "docs/similar-code-analysis.md",

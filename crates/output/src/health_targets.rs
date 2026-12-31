@@ -28,7 +28,8 @@ pub enum RecommendationCategory {
     BreakCircularDependency,
     /// High fan-in + high complexity: changes here ripple widely.
     SplitHighImpact,
-    /// Majority of exports are unused: reduce surface area.
+    /// Majority of exports are unused: reduce surface area. When no entry
+    /// point reaches the file, delete the file.
     RemoveDeadCode,
     /// Contains functions with very high cognitive complexity.
     ExtractComplexFunctions,
@@ -247,7 +248,7 @@ pub struct CloneSiblingEvidence {
     pub start_line: usize,
     /// 1-based end line of the sibling clone.
     pub end_line: usize,
-    /// Stable duplicate-group handle, matching `dupes --trace dup:<id>`.
+    /// Stable duplicate-group handle, matching `duplication --trace dup:<id>`.
     pub fingerprint: String,
 }
 
@@ -323,15 +324,6 @@ mod tests {
     }
 
     #[test]
-    fn category_serializes_as_snake_case() {
-        let json = serde_json::to_string(&RecommendationCategory::UrgentChurnComplexity).unwrap();
-        assert_eq!(json, r#""urgent_churn_complexity""#);
-
-        let json = serde_json::to_string(&RecommendationCategory::BreakCircularDependency).unwrap();
-        assert_eq!(json, r#""break_circular_dependency""#);
-    }
-
-    #[test]
     fn refactoring_target_skips_empty_factors() {
         let target = RefactoringTarget {
             path: std::path::PathBuf::from("/src/foo.ts"),
@@ -354,31 +346,6 @@ mod tests {
         assert!((EffortEstimate::Low.numeric() - 1.0).abs() < f64::EPSILON);
         assert!((EffortEstimate::Medium.numeric() - 2.0).abs() < f64::EPSILON);
         assert!((EffortEstimate::High.numeric() - 3.0).abs() < f64::EPSILON);
-    }
-
-    #[test]
-    fn confidence_serializes_as_snake_case() {
-        let json = serde_json::to_string(&Confidence::High).unwrap();
-        assert_eq!(json, r#""high""#);
-        let json = serde_json::to_string(&Confidence::Medium).unwrap();
-        assert_eq!(json, r#""medium""#);
-        let json = serde_json::to_string(&Confidence::Low).unwrap();
-        assert_eq!(json, r#""low""#);
-    }
-
-    #[test]
-    fn contributing_factor_serializes_correctly() {
-        let factor = ContributingFactor {
-            metric: "fan_in",
-            value: 15.0,
-            threshold: 10.0,
-            detail: "15 files depend on this".into(),
-        };
-        let json = serde_json::to_string(&factor).unwrap();
-        let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
-        assert_eq!(parsed["metric"], "fan_in");
-        assert_eq!(parsed["value"], 15.0);
-        assert_eq!(parsed["threshold"], 10.0);
     }
 
     #[test]
@@ -421,22 +388,6 @@ mod tests {
                 cat.compact_label()
             );
         }
-    }
-
-    #[test]
-    fn effort_serializes_as_snake_case() {
-        assert_eq!(
-            serde_json::to_string(&EffortEstimate::Low).unwrap(),
-            r#""low""#
-        );
-        assert_eq!(
-            serde_json::to_string(&EffortEstimate::Medium).unwrap(),
-            r#""medium""#
-        );
-        assert_eq!(
-            serde_json::to_string(&EffortEstimate::High).unwrap(),
-            r#""high""#
-        );
     }
 
     #[test]

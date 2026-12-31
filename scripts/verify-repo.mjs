@@ -5,6 +5,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import path from "node:path";
 
 import { assertLocalResolution } from "./assert-local-resolution.mjs";
+import { MAIN_REFS, runGate } from "./lib/gate-pass.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -12,6 +13,8 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 // example a fork clone with another remote name, skips the steps that need it.
 const BASE_REF = "origin/main";
 
+// A gate with `recordsPass` is the same command as a Rust step of the pre-push
+// hook. Its pass on a clean commit lets the next push of that tree skip the step.
 const FAST_COMMANDS = [
   {
     label: "Knowledge architecture",
@@ -31,6 +34,13 @@ const FAST_COMMANDS = [
     requiresRef: BASE_REF,
   },
   {
+    // `--base` compares only commits. The pre-commit hook runs this rule on
+    // the staged files, so this step fails before the commit, not after it.
+    label: "Staged file growth",
+    command: "cargo",
+    args: ["fallow", "size", "--staged", "--fail-on-growth", "--quiet"],
+  },
+  {
     // CI runs the same rule in the "Changelog fragments" step. Entries go to
     // changelog.d/, never to the [Unreleased] section of CHANGELOG.md.
     label: "Changelog fragments",
@@ -42,11 +52,13 @@ const FAST_COMMANDS = [
     label: "Rust formatting",
     command: "cargo",
     args: ["fmt", "--all", "--", "--check"],
+    recordsPass: true,
   },
   {
     label: "Rust linting",
     command: "cargo",
     args: ["clippy", "--workspace", "--all-targets", "--", "-D", "warnings"],
+    recordsPass: true,
   },
   {
     // The workspace run leaves out the feature-gated CLI targets, such as
@@ -81,17 +93,12 @@ const FAST_COMMANDS = [
     args: ["run", "generate:contracts:check"],
   },
   {
-    // The same command as the "Rust Structure" CI job.
+    // The same command as the "Rust Structure" CI job. The script passes
+    // without a check when cargo-fallow is missing, and that is a failure here.
     label: "Rust structure",
-    command: "cargo",
-    args: [
-      "fallow",
-      "check",
-      "--baseline",
-      "cargo-fallow-baseline.json",
-      "--fail-on-issues",
-      "--quiet",
-    ],
+    command: "sh",
+    args: ["scripts/hook-cargo-fallow.sh", ...MAIN_REFS],
+    recordsPass: true,
   },
   {
     label: "Emitted version drift",
@@ -125,6 +132,21 @@ const FAST_COMMANDS = [
     command: "npm",
     args: ["run", "check:miri-fs-tests"],
   },
+  {
+    // A direct read of HOME, PATH or the XDG folders in production code
+    // makes a unit test depend on the machine. HostPaths is the one reader.
+    label: "Host path reads",
+    command: "npm",
+    args: ["run", "check:host-reads"],
+  },
+  {
+    // A direct read of the tsconfig `compilerOptions` key sees one file and
+    // misses the settings of its `extends` chain. MergedTsconfig is the one
+    // reader.
+    label: "Tsconfig option reads",
+    command: "npm",
+    args: ["run", "check:tsconfig-reads"],
+  },
 ];
 
 const FULL_ONLY_COMMANDS = [
@@ -149,9 +171,30 @@ const FULL_ONLY_COMMANDS = [
     args: ["--prefix", "npm/fallow-similar-code", "test"],
   },
   {
+    label: "Build extensions for the MCP tests",
+    command: "cargo",
+    args: [
+      "build",
+      "--locked",
+      "--workspace",
+      "--bin",
+      "fallow-connect",
+      "--bin",
+      "fallow-coverage",
+    ],
+  },
+  {
     label: "Workspace tests",
     command: "cargo",
     args: ["test", "--workspace", "--lib", "--bins", "--tests", "--examples"],
+  },
+  {
+    // The CI job "Fallow Self Analysis" runs the branch binary on the VS Code
+    // extension and the npm wrapper. A detection change that reports more
+    // fails that job and no other gate.
+    label: "Self analysis dogfood",
+    command: "npm",
+    args: ["run", "check:self-analysis"],
   },
   {
     label: "Coverage producer conformance",
@@ -166,7 +209,7 @@ const FULL_ONLY_COMMANDS = [
   {
     label: "Duplication accuracy floor",
     command: "npm",
-    args: ["run", "check:dupes-accuracy"],
+    args: ["run", "check:duplication-accuracy"],
   },
   {
     label: "Benchmark compilation",
@@ -196,6 +239,7 @@ const ROOT_INSTALL = "pnpm install";
 // Local installs that the gates need. The preflight checks all of them before
 // the first gate, so one run names every missing or stale install.
 const FAST_INSTALLS = [
+  { dependency: "js-yaml", resolveFrom: "package.json", installCommand: ROOT_INSTALL },
   { dependency: "oxlint", resolveFrom: "package.json", installCommand: ROOT_INSTALL },
   { dependency: "oxfmt", resolveFrom: "package.json", installCommand: ROOT_INSTALL },
   {
@@ -326,7 +370,13 @@ CI-only gates not simulated by this local command:
 ${ciOnlyGateList()}
 `;
 
-const defaultRunCommand = ({ command, args, env = {} }) => {
+const defaultRunCommand = ({ command, args, env = {}, recordsPass = false }) => {
+  if (recordsPass) {
+    const context = { root: ROOT, env: process.env };
+    const { status, checked } = runGate([command, ...args], context, { reuse: false });
+    if (status === 0 && !checked) console.error("The command did not run its check.");
+    return checked ? status : status || 1;
+  }
   const result = spawnSync(command, args, {
     cwd: ROOT,
     env: { ...process.env, ...env },

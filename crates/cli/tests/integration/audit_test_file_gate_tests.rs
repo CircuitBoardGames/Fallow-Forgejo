@@ -18,7 +18,7 @@ use std::path::Path;
 use serde_json::Value;
 use tempfile::TempDir;
 
-use crate::common::{commit_all, git, parse_json, run_fallow_raw};
+use crate::common::{commit_all, git, parse_analysis, run_fallow_raw};
 
 const TEST_FILE: &str = "src/__tests__/app.test.js";
 const SPEC_FILE: &str = "src/app.spec.js";
@@ -38,6 +38,11 @@ fn hotspot(name: &str, branches: usize) -> String {
 /// A repository with a small `src/index.js` on the base commit, and a `head`
 /// branch checked out on top of it.
 fn fixture() -> TempDir {
+    fixture_with_audit_config("{}")
+}
+
+/// [`fixture`] with `audit_config` as the `audit` section of the config.
+fn fixture_with_audit_config(audit_config: &str) -> TempDir {
     let tmp = TempDir::new().expect("failed to create temp dir");
     let dir = tmp.path();
     fs::create_dir_all(dir.join("src/__tests__")).unwrap();
@@ -48,7 +53,9 @@ fn fixture() -> TempDir {
     .unwrap();
     fs::write(
         dir.join(".fallowrc.json"),
-        r#"{"entry": ["src/**/*.js"], "health": {"maxCyclomatic": 15, "maxCognitive": 15, "maxCrap": 999999999, "maxUnitSize": 999999}}"#,
+        format!(
+            r#"{{"entry": ["src/**/*.js"], "rules": {{"high-cyclomatic-complexity": "error", "high-cognitive-complexity": "error"}}, "health": {{"maxCyclomatic": 15, "maxCognitive": 15, "maxCrap": 999999999, "maxUnitSize": 999999}}, "audit": {audit_config}}}"#
+        ),
     )
     .unwrap();
     fs::write(dir.join(PRODUCTION_FILE), "export const value = 1;\n").unwrap();
@@ -64,10 +71,20 @@ fn write(dir: &Path, path: &str, source: &str) {
 }
 
 fn run_audit(dir: &Path, gate: &str, format: &str) -> crate::common::CommandOutput {
-    run_fallow_raw(&[
+    run_audit_with(dir, gate, format, &[])
+}
+
+fn run_audit_with(
+    dir: &Path,
+    gate: &str,
+    format: &str,
+    extra: &[&str],
+) -> crate::common::CommandOutput {
+    let root = dir.to_str().unwrap();
+    let mut args = vec![
         "audit",
         "--root",
-        dir.to_str().unwrap(),
+        root,
         "--base",
         "main",
         "--gate",
@@ -77,7 +94,9 @@ fn run_audit(dir: &Path, gate: &str, format: &str) -> crate::common::CommandOutp
         "--quiet",
         "--no-cache",
         "--no-css",
-    ])
+    ];
+    args.extend_from_slice(extra);
+    run_fallow_raw(&args)
 }
 
 fn audit_json(dir: &Path, gate: &str) -> (i32, Value) {
@@ -88,7 +107,7 @@ fn audit_json(dir: &Path, gate: &str) -> (i32, Value) {
         output.stdout,
         output.stderr
     );
-    (output.code, parse_json(&output))
+    (output.code, parse_analysis(&output))
 }
 
 fn finding<'a>(json: &'a Value, path: &str) -> &'a Value {
@@ -116,7 +135,7 @@ fn new_test_file_finding_is_reported_but_does_not_gate() {
 
     assert_eq!(code, 0, "{json:#}");
     assert_eq!(json["verdict"], "warn", "{json:#}");
-    assert_eq!(json["attribution"]["complexity_introduced"], 2, "{json:#}");
+    assert_eq!(json["attribution"]["complexity_introduced"], 4, "{json:#}");
     for path in [TEST_FILE, SPEC_FILE] {
         let item = finding(&json, path);
         assert_eq!(item["introduced"], true, "{item:#}");
@@ -155,6 +174,69 @@ fn gate_all_does_not_gate_test_file_findings() {
     assert_eq!(finding(&json, TEST_FILE)["gate_exemption"], "test-file");
 }
 
+/// `--ci` and `--fail-on-findings` fail the verdict on a counted `warn`
+/// finding. A finding with a `gate_exemption` does not count.
+#[test]
+fn fail_on_findings_keeps_the_exemption_of_a_test_file() {
+    let tmp = fixture();
+    write(tmp.path(), TEST_FILE, &hotspot("testHotspot", 20));
+    commit_all(tmp.path(), "head");
+
+    for gate in ["new-only", "all"] {
+        for flag in ["--fail-on-findings", "--ci"] {
+            let output = run_audit_with(tmp.path(), gate, "human", &[flag]);
+            assert_eq!(
+                output.code, 0,
+                "{gate} {flag}: {}{}",
+                output.stdout, output.stderr
+            );
+        }
+        let output = run_audit_with(tmp.path(), gate, "json", &["--fail-on-findings"]);
+        assert_eq!(output.code, 0, "{}", output.stdout);
+        let json = parse_analysis(&output);
+        assert_eq!(json["verdict"], "warn", "{json:#}");
+        assert_eq!(finding(&json, TEST_FILE)["gate_exemption"], "test-file");
+
+        let gated = run_audit_with(
+            tmp.path(),
+            gate,
+            "json",
+            &["--fail-on-findings", "--gate-test-files"],
+        );
+        assert_eq!(gated.code, 1, "{}", gated.stdout);
+    }
+}
+
+/// The exemption covers only the finding in the test file.
+#[test]
+fn fail_on_findings_still_counts_a_warn_finding_in_production_code() {
+    let tmp = TempDir::new().expect("failed to create temp dir");
+    let dir = tmp.path();
+    fs::create_dir_all(dir.join("src/__tests__")).unwrap();
+    write(
+        dir,
+        "package.json",
+        r#"{"name": "audit-warn", "private": true}"#,
+    );
+    write(
+        dir,
+        ".fallowrc.json",
+        r#"{"entry": ["src/**/*.js"], "health": {"maxCyclomatic": 15, "maxCognitive": 15, "maxCrap": 999999999, "maxUnitSize": 999999}}"#,
+    );
+    write(dir, PRODUCTION_FILE, "export const value = 1;\n");
+    git(dir, &["init", "-b", "main"]);
+    git(dir, &["config", "core.autocrlf", "false"]);
+    commit_all(dir, "baseline");
+    git(dir, &["checkout", "-b", "head"]);
+    write(dir, TEST_FILE, &hotspot("testHotspot", 20));
+    write(dir, PRODUCTION_FILE, &hotspot("hotspot", 20));
+    commit_all(dir, "head");
+
+    assert_eq!(run_audit(dir, "new-only", "json").code, 0);
+    let output = run_audit_with(dir, "new-only", "json", &["--fail-on-findings"]);
+    assert_eq!(output.code, 1, "{}", output.stdout);
+}
+
 #[test]
 fn health_still_reports_test_file_findings_at_rule_severity() {
     let tmp = fixture();
@@ -172,7 +254,7 @@ fn health_still_reports_test_file_findings_at_rule_severity() {
         "--no-cache",
     ]);
     assert_eq!(output.code, 1, "stdout: {}", output.stdout);
-    let json = parse_json(&output);
+    let json = parse_analysis(&output);
     let item = finding(&json, TEST_FILE);
     assert_eq!(item["effective_severity"], "error", "{item:#}");
     assert!(item.get("gate_exemption").is_none(), "{item:#}");
@@ -214,6 +296,10 @@ fn every_output_format_marks_the_test_file_finding() {
         "{}",
         compact.stdout
     );
+    assert_eq!(compact.stdout.matches("gate-exemption:").count(), 1);
+    let row = format!("| `{TEST_FILE}:1` | `testHotspot` | warn only: test file |");
+    assert_eq!(markdown.stdout.matches(&row).count(), 1);
+    assert_eq!(text.matches("(test file: warn only").count(), 1);
 
     let sarif = run_audit(tmp.path(), "new-only", "sarif");
     let sarif: Value = serde_json::from_str(&sarif.stdout).expect("sarif json");
@@ -232,5 +318,69 @@ fn every_output_format_marks_the_test_file_finding() {
     assert_eq!(
         result["properties"]["gate_exemption"], "test-file",
         "{result:#}"
+    );
+}
+
+#[test]
+fn gate_test_files_config_gates_an_introduced_test_file_finding() {
+    let tmp = fixture_with_audit_config(r#"{"gateTestFiles": true}"#);
+    write(tmp.path(), TEST_FILE, &hotspot("testHotspot", 20));
+    commit_all(tmp.path(), "head");
+
+    let (code, json) = audit_json(tmp.path(), "new-only");
+
+    assert_eq!(code, 1, "{json:#}");
+    assert_eq!(json["verdict"], "fail", "{json:#}");
+    let item = finding(&json, TEST_FILE);
+    assert_eq!(item["introduced"], true, "{item:#}");
+    assert_eq!(item["effective_severity"], "error", "{item:#}");
+    assert!(item.get("gate_exemption").is_none(), "{item:#}");
+}
+
+#[test]
+fn gate_test_files_config_keeps_an_inherited_test_file_finding_ungated() {
+    let tmp = fixture_with_audit_config(r#"{"gateTestFiles": true}"#);
+    git(tmp.path(), &["checkout", "main"]);
+    write(tmp.path(), TEST_FILE, &hotspot("testHotspot", 20));
+    commit_all(tmp.path(), "base hotspot");
+    git(tmp.path(), &["checkout", "head"]);
+    git(tmp.path(), &["reset", "--hard", "main"]);
+    let mut source = hotspot("testHotspot", 20);
+    source.push_str("export const other = 1;\n");
+    write(tmp.path(), TEST_FILE, &source);
+    commit_all(tmp.path(), "head");
+
+    let (code, json) = audit_json(tmp.path(), "new-only");
+
+    assert_eq!(code, 0, "{json:#}");
+    assert_eq!(json["verdict"], "pass", "{json:#}");
+    let item = finding(&json, TEST_FILE);
+    assert_eq!(item["introduced"], false, "{item:#}");
+    assert!(item.get("gate_exemption").is_none(), "{item:#}");
+}
+
+#[test]
+fn gate_test_files_flags_override_the_config() {
+    let tmp = fixture();
+    write(tmp.path(), TEST_FILE, &hotspot("testHotspot", 20));
+    commit_all(tmp.path(), "head");
+    let gated = run_audit_with(tmp.path(), "new-only", "json", &["--gate-test-files"]);
+    assert_eq!(gated.code, 1, "stdout: {}", gated.stdout);
+    assert!(
+        finding(&parse_analysis(&gated), TEST_FILE)
+            .get("gate_exemption")
+            .is_none()
+    );
+
+    let tmp = fixture_with_audit_config(r#"{"gateTestFiles": true}"#);
+    write(tmp.path(), TEST_FILE, &hotspot("testHotspot", 20));
+    commit_all(tmp.path(), "head");
+    let exempt = run_audit_with(tmp.path(), "new-only", "json", &["--no-gate-test-files"]);
+    assert_eq!(exempt.code, 0, "stdout: {}", exempt.stdout);
+    let json = parse_analysis(&exempt);
+    assert_eq!(
+        finding(&json, TEST_FILE)["gate_exemption"],
+        "test-file",
+        "{json:#}"
     );
 }

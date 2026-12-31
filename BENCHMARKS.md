@@ -27,7 +27,7 @@ Synthetic projects use deterministic seeding (Mulberry32, seed `42 + fileCount`)
 
 Full pipeline: file discovery → parallel Oxc parsing → import resolution → module graph construction → re-export chain propagation → dead code detection.
 
-### Dupes (code duplication)
+### Duplication (code duplication)
 
 Full pipeline: file discovery → tokenization → normalization → suffix array construction → LCP computation → clone extraction → family grouping.
 
@@ -83,7 +83,7 @@ cd benchmarks
 
 # Generate synthetic fixtures (required once)
 npm run generate           # check fixtures (tiny → xlarge)
-npm run generate:dupes     # dupes fixtures (tiny → xlarge)
+npm run generate:duplication     # duplication fixtures (tiny → xlarge)
 npm run generate:circular  # circular dep fixtures (tiny → xlarge)
 
 # Download real-world projects (required once)
@@ -93,7 +93,7 @@ npm run download-fixtures  # preact, fastify, zod, vue-core, svelte, query, vite
 npm run bench              # dead code (all fixtures)
 npm run bench:synthetic    # synthetic only
 npm run bench:real-world   # real-world only
-npm run bench:dupes        # duplication (all fixtures)
+npm run bench:duplication        # duplication (all fixtures)
 npm run bench:circular     # circular dependencies (all fixtures)
 
 # Customize runs
@@ -153,7 +153,7 @@ Environment: Apple M5 (10 cores), 32 GB RAM, macOS 26.4, Node v22.22.1, rustc 1.
 | vue/core | 522 | 138ms | 71.7 MB |
 | zod | 174 | 47ms | 39.1 MB |
 
-### Duplication: `fallow dupes`
+### Duplication: `fallow duplication`
 
 | Project | Files | Time | Peak RSS |
 |---------|------:|-----:|---------:|
@@ -168,7 +168,9 @@ Environment: Apple M5 (10 cores), 32 GB RAM, macOS 26.4, Node v22.22.1, rustc 1.
 | vue/core | 522 | 109ms | 149.1 MB |
 | zod | 174 | 54ms | 62.5 MB |
 
-### Circular dependencies: `fallow dead-code --circular-deps`
+### Circular dependencies
+
+Use `fallow architecture --only-rules cycles` in v4. The table counts only circular dependencies.
 
 The time covers the full pipeline: discovery, parsing, graph building, and cycle detection.
 
@@ -187,6 +189,4 @@ The time covers the full pipeline: discovery, parsing, graph building, and cycle
 
 ## CI Integration
 
-The `.github/workflows/bench.yml` workflow runs the Rust benchmarks under CodSpeed on pushes to main and on pull requests with the `ci:perf` label. CodSpeed keeps the history and compares a pull request with its base. The workflow measures only the Rust benchmarks, not the end-to-end benchmarks above.
-
-`.github/workflows/bench-cli-instructions.yml` runs the release CLI under CodSpeed CPU simulation on pinned public projects. See [docs/benchmarking.md](docs/benchmarking.md) for details.
+The `.github/workflows/bench.yml` workflow runs every CodSpeed benchmark: the Rust benchmarks and the release CLI on pinned public projects under CPU simulation, and the same projects and the type-aware companion under walltime on a dedicated bare-metal runner. It measures `main` each night and the release commit on push, and a pull request with the `ci:perf` label. CodSpeed keeps the history and compares a pull request with the latest measured `main` commit. See [docs/benchmarking.md](docs/benchmarking.md#when-codspeed-runs) for details.

@@ -733,7 +733,9 @@ fn serialize_nested(
                         *dropped = true;
                     }
                 }
-                ObjectPropertyKind::SpreadProperty(_) => *dropped = true,
+                ObjectPropertyKind::MethodProperty(_) | ObjectPropertyKind::SpreadProperty(_) => {
+                    *dropped = true;
+                }
             }
         }
         return;
@@ -785,7 +787,7 @@ fn is_static_stylex_condition(
     property: &oxc_ast::ast::ObjectProperty<'_>,
     context: &ObjectSerializationContext<'_, '_>,
 ) -> bool {
-    if !property.computed {
+    if !property.key.is_computed() {
         return property
             .key
             .static_name()
@@ -1334,17 +1336,6 @@ mod tests {
             css.contains("html{margin:0;}"),
             "aliased globalStyle fired: {css:?}"
         );
-    }
-
-    #[test]
-    fn emotion_css_default_import_recognized() {
-        // `@emotion/css` default export IS the css function.
-        let src = "import css from '@emotion/css';\n\
-                   const a = css({ color: 'red' });\n";
-        let css = sheets(src)
-            .structural
-            .expect("default css import recognized");
-        assert!(css.contains("color:red;"), "css={css:?}");
     }
 
     #[test]

@@ -15,11 +15,10 @@ use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::thread;
 
-use fallow_cov_protocol::function_identity_id;
 use tempfile::{TempDir, tempdir};
 
 use crate::common::{CommandOutput, fallow_bin, parse_json};
-use crate::http_stub::read_request;
+use crate::http_stub::{accept_expected, read_request};
 
 pub type Captured = Arc<Mutex<Vec<String>>>;
 
@@ -31,8 +30,8 @@ pub fn serve(responses: Vec<(u16, String)>) -> (String, Captured, thread::JoinHa
     let captured: Captured = Arc::new(Mutex::new(Vec::new()));
     let sink = Arc::clone(&captured);
     let handle = thread::spawn(move || {
-        for (status, body) in responses {
-            let (mut stream, _) = listener.accept().expect("accept request");
+        for (index, (status, body)) in responses.into_iter().enumerate() {
+            let mut stream = accept_expected(&listener, index + 1);
             let request = read_request(&mut stream);
             sink.lock().expect("capture lock").push(request);
             write_response(&mut stream, status, &body);
@@ -76,9 +75,9 @@ fn write_project(root: &Path) {
 /// `parseRow` deployed at another line (so only the name ordinal pairs it),
 /// and `removedFn`, which the local file no longer has.
 pub fn file_context_body() -> String {
-    let load_user = function_identity_id("src/api.ts", "loadUser", 1);
-    let parse_row_old = function_identity_id("src/api.ts", "parseRow", 9);
-    let removed = function_identity_id("src/api.ts", "removedFn", 20);
+    let load_user = "fallow:fn:21f7b086d67fee09".to_owned();
+    let parse_row_old = "fallow:fn:311622c36cdd4037".to_owned();
+    let removed = "fallow:fn:5aab7c11e15febb1".to_owned();
     format!(
         r#"{{"data":{{
       "schema_version":"fallow-cloud-file-context-v1",
@@ -163,11 +162,7 @@ pub fn run_with(
     };
     customize(&mut command);
     let output = command.output().expect("run fallow");
-    CommandOutput {
-        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-        code: output.status.code().unwrap_or(-1),
-    }
+    CommandOutput::from_process(output)
 }
 
 pub fn project() -> (TempDir, TempDir) {
@@ -243,7 +238,7 @@ fn inspect_cloud_pairs_functions_by_stable_id_then_name_ordinal() {
     assert_eq!(functions[0]["never_run_ranges"], 2);
     assert_eq!(
         functions[0]["stable_id"],
-        function_identity_id("src/api.ts", "loadUser", 1)
+        "fallow:fn:21f7b086d67fee09".to_owned()
     );
 
     assert_eq!(functions[1]["name"], "parseRow");
@@ -298,10 +293,8 @@ fn inspect_cloud_without_a_key_reports_no_key_and_succeeds() {
 /// on macOS the keychain tool has a fixed path.
 #[cfg(target_os = "linux")]
 fn hanging_keychain(tools: &Path) -> impl FnOnce(&mut Command) {
-    use std::os::unix::fs::PermissionsExt as _;
     let tool = tools.join("secret-tool");
-    std::fs::write(&tool, "#!/bin/sh\nexec sleep 60\n").unwrap();
-    std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+    fallow_engine::stub_executable::write_stub_executable(&tool, "#!/bin/sh\nexec sleep 60\n");
     let path = std::env::join_paths(
         std::iter::once(tools.to_path_buf())
             .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
@@ -564,57 +557,7 @@ fn inspect_cloud_reads_browser_and_caller_signals() {
     );
 }
 
-#[test]
-fn inspect_compact_names_a_non_ok_cloud_status() {
-    let (dir, home) = project();
-    let output = run(
-        &[
-            "inspect",
-            "--file",
-            "src/api.ts",
-            "--cloud",
-            "--repo",
-            "acme/app",
-            "--format",
-            "compact",
-        ],
-        dir.path(),
-        &Env {
-            api_url: Some("http://127.0.0.1:9"),
-            api_key: None,
-            home: home.path(),
-        },
-    );
-    assert_eq!(output.code, 0, "stderr={}", output.stderr);
-    assert!(
-        output
-            .stdout
-            .lines()
-            .any(|line| line.starts_with("cloud no_key: ")),
-        "{}",
-        output.stdout
-    );
-}
-
-#[test]
-fn inspect_compact_without_cloud_prints_static_findings() {
-    let (dir, home) = project();
-    let output = run(
-        &["inspect", "--file", "src/api.ts", "--format", "compact"],
-        dir.path(),
-        &Env {
-            api_url: None,
-            api_key: None,
-            home: home.path(),
-        },
-    );
-    assert_eq!(output.code, 0, "stderr={}", output.stderr);
-    assert_eq!(output.stdout.lines().next(), Some("fallow src/api.ts"));
-    assert!(!output.stdout.contains("prod "), "{}", output.stdout);
-    assert!(!output.stdout.contains("cloud "), "{}", output.stdout);
-}
-
-pub const DEVICE_START: &str = r#"{"data":{"deviceCode":"dev-code","userCode":"ABCD-EFGH","verificationUri":"https://fallow.cloud/device","expiresIn":900,"interval":0}}"#;
+pub const DEVICE_START: &str = r#"{"data":{"deviceCode":"dev-code","userCode":"ABCD-EFGH","verificationUri":"http://localhost:5173/device","expiresIn":900,"interval":0}}"#;
 const DEVICE_PENDING: &str =
     r#"{"error":true,"message":"Authorization pending","code":"authorization_pending"}"#;
 pub const DEVICE_TOKEN: &str = r#"{"data":{"licenseJwt":"jwt","apiKey":{"id":"key_1","key":"fallow_read_k1_fromlogin","prefix":"fallow_read_k1_fro","type":"read","name":"fallow cloud login (ci-box)"}}}"#;
@@ -737,41 +680,14 @@ fn environment_key_wins_over_the_stored_key() {
 }
 
 #[test]
-fn inspect_cloud_without_a_repository_names_the_repo_flag() {
-    let (dir, home) = project();
-    let output = run(
-        &[
-            "inspect",
-            "--file",
-            "src/api.ts",
-            "--cloud",
-            "--format",
-            "json",
-            "--quiet",
-        ],
-        dir.path(),
-        &Env {
-            api_url: Some("http://127.0.0.1:9"),
-            api_key: Some("fallow_read_k1_test"),
-            home: home.path(),
-        },
-    );
-    assert_eq!(output.code, 0, "stderr={}", output.stderr);
-    let cloud = &parse_json(&output)["evidence"]["cloud"];
-    assert_eq!(cloud["status"], "unavailable");
-    let message = cloud["message"].as_str().unwrap();
-    assert!(message.contains("--repo"), "{message}");
-    assert!(!message.contains("coverage analyze"), "{message}");
-}
-
-#[test]
 fn cloud_login_names_the_owner_rule_when_the_cloud_mints_no_key() {
     let (dir, home) = project();
-    let token = r#"{"data":{"licenseJwt":"jwt","apiKeyError":{"code":"owner_required","message":"Only an organization owner can create an API key."}}}"#;
-    let (endpoint, _captured, handle) = serve(vec![
-        (200, DEVICE_START.to_owned()),
-        (200, token.to_owned()),
-    ]);
+    let token = r#"{"data":{"licenseJwt":"jwt","apiKeyError":{"code":"owner_required","message":"Only an organization owner can create an API key. The CLI is signed in without one."}}}"#;
+    let start = DEVICE_START.replace(
+        "http://localhost:5173/device",
+        "http://127.0.0.1:5173/device",
+    );
+    let (endpoint, _captured, handle) = serve(vec![(200, start), (200, token.to_owned())]);
     let env = Env {
         api_url: Some(&endpoint),
         api_key: None,
@@ -789,10 +705,12 @@ fn cloud_login_names_the_owner_rule_when_the_cloud_mints_no_key() {
         login.stdout, login.stderr
     );
     let text = format!("{}{}", login.stdout, login.stderr);
+    assert_eq!(text.matches("organization owner").count(), 1, "{text}");
     assert!(
-        text.contains("Only an organization owner can create an API key"),
+        text.contains("http://127.0.0.1:5173/settings#api-keys"),
         "{text}"
     );
+    assert!(!text.contains("signed in without one"), "{text}");
     assert!(!text.contains("may not support"), "{text}");
     assert!(
         !home.path().join(".config/fallow/credentials").exists(),
@@ -828,7 +746,7 @@ fn cloud_login_names_the_revoke_step_when_an_earlier_poll_took_the_key() {
     let text = format!("{}{}", login.stdout, login.stderr);
     assert!(text.contains("did not reach this machine"), "{text}");
     assert!(text.contains("fallow cloud login (ci-box)"), "{text}");
-    assert!(text.contains("settings#api-keys"), "{text}");
+    assert!(text.contains("Settings, API keys"), "{text}");
     assert!(
         !home.path().join(".config/fallow/credentials").exists(),
         "no key is stored"

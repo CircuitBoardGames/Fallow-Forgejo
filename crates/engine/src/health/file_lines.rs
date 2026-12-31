@@ -20,8 +20,9 @@ pub(super) struct FileLinesInput<'a> {
     pub(super) config_root: &'a std::path::Path,
     pub(super) ignore_set: &'a globset::GlobSet,
     pub(super) changed_files: Option<&'a rustc_hash::FxHashSet<std::path::PathBuf>>,
-    pub(super) ws_roots: Option<&'a [std::path::PathBuf]>,
+    pub(super) ws_roots: Option<&'a crate::workspace_scope::WorkspaceScope>,
     pub(super) threshold_resolver: &'a ThresholdOverrideResolver,
+    pub(super) source_overrides: Option<&'a rustc_hash::FxHashMap<std::path::PathBuf, String>>,
 }
 
 /// Append a file-length finding for each file over its ceiling.
@@ -47,19 +48,17 @@ pub(super) fn append_file_lines_findings(
             || input
                 .changed_files
                 .is_some_and(|changed| !changed.contains(path))
-            || input
-                .ws_roots
-                .is_some_and(|roots| !roots.iter().any(|root| path.starts_with(root)))
+            || input.ws_roots.is_some_and(|roots| !roots.contains(path))
         {
             continue;
         }
         let (max_file_lines, matches) = resolver.resolve_max_file_lines(relative);
         let line_count = physical_line_count(module, size_of(input.files, module.file_id), || {
-            file_starts_with_bom(path)
+            file_starts_with_bom(path, input.source_overrides)
         });
         let suppressed = crate::suppress::is_file_suppressed(
             &module.suppressions,
-            crate::suppress::IssueKind::Complexity,
+            crate::suppress::Rule::LongFile,
         );
         if !matches.is_empty() {
             let (applied, _) = resolver.resolve(relative, fallow_output::FILE_LINES_FINDING_NAME);
@@ -94,7 +93,13 @@ pub(super) fn append_file_lines_findings(
     }
 }
 
-fn file_starts_with_bom(path: &std::path::Path) -> bool {
+fn file_starts_with_bom(
+    path: &std::path::Path,
+    source_overrides: Option<&rustc_hash::FxHashMap<std::path::PathBuf, String>>,
+) -> bool {
+    if let Some(source) = source_overrides.and_then(|map| map.get(path)) {
+        return source.starts_with('\u{FEFF}');
+    }
     use std::io::Read as _;
     let mut head = [0_u8; 3];
     std::fs::File::open(path)
@@ -152,7 +157,7 @@ mod tests {
 
     fn module_with(source: &str) -> crate::source::ModuleInfo {
         crate::source::ModuleInfo {
-            line_offsets: fallow_types::extract::compute_line_offsets(source),
+            line_offsets: fallow_types::extract::compute_line_offsets(source).into(),
             ..crate::source::ModuleInfo::empty(FileId(0))
         }
     }

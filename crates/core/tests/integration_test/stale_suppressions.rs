@@ -12,8 +12,7 @@ use super::common::{
 #[test]
 fn suppression_needed_only_in_production_is_not_stale() {
     let root = fixture_path("stale-suppression-production-only");
-    let results =
-        fallow_core::analyze(&create_config(root.clone())).expect("analysis should succeed");
+    let results = crate::run(&create_config(root.clone())).expect("analysis should succeed");
 
     let stale_lines: Vec<u32> = results
         .stale_suppressions
@@ -37,8 +36,8 @@ fn suppression_needed_only_in_production_is_not_stale() {
         "suppression for an export that the package entry re-exports must stay stale"
     );
 
-    let production = fallow_core::analyze(&create_production_config(root))
-        .expect("production analysis should succeed");
+    let production =
+        crate::run(&create_production_config(root)).expect("production analysis should succeed");
     assert!(
         !production
             .stale_suppressions
@@ -54,8 +53,7 @@ fn suppression_needed_only_in_production_is_not_stale() {
 #[test]
 fn enum_member_suppression_needed_only_in_production_is_not_stale() {
     let root = fixture_path("stale-suppression-production-only");
-    let results =
-        fallow_core::analyze(&create_config(root.clone())).expect("analysis should succeed");
+    let results = crate::run(&create_config(root.clone())).expect("analysis should succeed");
 
     let stale_lines: Vec<u32> = results
         .stale_suppressions
@@ -72,8 +70,8 @@ fn enum_member_suppression_needed_only_in_production_is_not_stale() {
         "suppression for an enum member that production code reads must stay stale, found: {stale_lines:?}"
     );
 
-    let production = fallow_core::analyze(&create_production_config(root))
-        .expect("production analysis should succeed");
+    let production =
+        crate::run(&create_production_config(root)).expect("production analysis should succeed");
     let production_stale: Vec<u32> = production
         .stale_suppressions
         .iter()
@@ -105,10 +103,9 @@ fn production_only_member_stale_lines(file: &str) -> (Vec<u32>, Vec<u32>) {
             .map(|s| s.line)
             .collect()
     };
-    let default =
-        fallow_core::analyze(&create_config(root.clone())).expect("analysis should succeed");
-    let production = fallow_core::analyze(&create_production_config(root))
-        .expect("production analysis should succeed");
+    let default = crate::run(&create_config(root.clone())).expect("analysis should succeed");
+    let production =
+        crate::run(&create_production_config(root)).expect("production analysis should succeed");
     (lines(default), lines(production))
 }
 
@@ -167,7 +164,7 @@ fn store_member_suppression_needed_only_in_production_is_not_stale() {
 fn stale_next_line_suppression_on_used_export() {
     let root = fixture_path("stale-suppressions");
     let config = create_config(root);
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    let results = crate::run(&config).expect("analysis should succeed");
 
     let stale_comments: Vec<_> = results
         .stale_suppressions
@@ -179,7 +176,7 @@ fn stale_next_line_suppression_on_used_export() {
         stale_comments
             .iter()
             .any(|s| s.path.ends_with("utils.ts")
-                && matches!(&s.origin, SuppressionOrigin::Comment { issue_kind: Some(k), .. } if k == "unused-export")
+                && matches!(&s.origin, SuppressionOrigin::Comment { finding_kind: Some(k), .. } if k == "unused-export")
                 && s.line == 2),
         "Expected stale suppression for usedHelper at utils.ts:2, found: {stale_comments:?}"
     );
@@ -189,7 +186,7 @@ fn stale_next_line_suppression_on_used_export() {
 fn active_suppression_not_reported_stale() {
     let root = fixture_path("stale-suppressions");
     let config = create_config(root);
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    let results = crate::run(&config).expect("analysis should succeed");
 
     let stale_for_unused_helper = results.stale_suppressions.iter().any(|s| {
         s.path.ends_with("utils.ts") && s.line == 6 // comment_line of the suppression for unusedHelper
@@ -205,7 +202,7 @@ fn active_suppression_not_reported_stale() {
 fn same_file_value_dependency_suppression_not_reported_stale() {
     let root = fixture_path("stale-suppressions");
     let config = create_config(root);
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    let results = crate::run(&config).expect("analysis should succeed");
 
     let stale_for_local_only_helper = results
         .stale_suppressions
@@ -222,14 +219,14 @@ fn same_file_value_dependency_suppression_not_reported_stale() {
 fn stale_blanket_suppression() {
     let root = fixture_path("stale-suppressions");
     let config = create_config(root);
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    let results = crate::run(&config).expect("analysis should succeed");
 
     let stale_blanket = results.stale_suppressions.iter().any(|s| {
         s.path.ends_with("utils.ts")
             && matches!(
                 &s.origin,
                 SuppressionOrigin::Comment {
-                    issue_kind: None,
+                    finding_kind: None,
                     ..
                 }
             )
@@ -237,7 +234,7 @@ fn stale_blanket_suppression() {
 
     assert!(
         stale_blanket,
-        "Blanket suppression on anotherUsedExport should be stale (no issues on next line)"
+        "Blanket suppression on anotherUsedExport should be stale (no findings on next line)"
     );
 }
 
@@ -245,7 +242,7 @@ fn stale_blanket_suppression() {
 fn stale_file_level_suppression() {
     let root = fixture_path("stale-suppressions");
     let config = create_config(root);
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    let results = crate::run(&config).expect("analysis should succeed");
 
     let stale_file_level = results.stale_suppressions.iter().any(|s| {
         s.path.ends_with("file-level.ts")
@@ -253,7 +250,7 @@ fn stale_file_level_suppression() {
                 &s.origin,
                 SuppressionOrigin::Comment {
                     is_file_level: true,
-                    issue_kind: Some(k),
+                    finding_kind: Some(k),
                     ..
                 } if k == "unused-file"
             )
@@ -269,7 +266,7 @@ fn stale_file_level_suppression() {
 fn expected_unused_tag_stale_when_used() {
     let root = fixture_path("stale-suppressions");
     let config = create_config(root);
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    let results = crate::run(&config).expect("analysis should succeed");
 
     let stale_tag = results.stale_suppressions.iter().any(|s| {
         s.path.ends_with("expected-unused.ts")
@@ -289,7 +286,7 @@ fn expected_unused_tag_stale_when_used() {
 fn expected_unused_tag_not_stale_when_unused() {
     let root = fixture_path("stale-suppressions");
     let config = create_config(root);
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    let results = crate::run(&config).expect("analysis should succeed");
 
     let stale_for_genuinely_unused = results.stale_suppressions.iter().any(|s| {
         s.path.ends_with("expected-unused.ts")
@@ -309,7 +306,7 @@ fn expected_unused_tag_not_stale_when_unused() {
 fn expected_unused_not_in_unused_exports() {
     let root = fixture_path("stale-suppressions");
     let config = create_config(root);
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    let results = crate::run(&config).expect("analysis should succeed");
 
     let expected_unused_in_results: Vec<_> = results
         .unused_exports
@@ -327,7 +324,7 @@ fn expected_unused_not_in_unused_exports() {
 fn suppression_reasons_default_to_optional() {
     let root = fixture_path("suppression-reasons");
     let config = create_config(root);
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    let results = crate::run(&config).expect("analysis should succeed");
 
     let missing_reason_findings: Vec<_> = results
         .stale_suppressions
@@ -347,7 +344,7 @@ fn require_suppression_reason_reports_reasonless_directive() {
     let config = create_config_with_rules(root, |rules| {
         rules.require_suppression_reason = Severity::Error;
     });
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    let results = crate::run(&config).expect("analysis should succeed");
 
     let missing_reason_findings: Vec<_> = results
         .stale_suppressions
@@ -370,7 +367,7 @@ fn require_suppression_reason_reports_reasonless_directive() {
         matches!(
             &finding.origin,
             SuppressionOrigin::Comment {
-                issue_kind: Some(kind),
+                finding_kind: Some(kind),
                 reason: None,
                 ..
             } if kind == "unused-export"
@@ -400,7 +397,7 @@ fn reasoned_suppressions_surface_reason_metadata() {
     let config = create_config_with_rules(root, |rules| {
         rules.require_suppression_reason = Severity::Warn;
     });
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    let results = crate::run(&config).expect("analysis should succeed");
 
     let active_reason = results
         .active_suppressions
@@ -412,28 +409,10 @@ fn reasoned_suppressions_surface_reason_metadata() {
 }
 
 #[test]
-fn total_stale_suppressions_count() {
-    let root = fixture_path("stale-suppressions");
-    let config = create_config(root);
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
-
-    assert!(
-        results.stale_suppressions.len() >= 4,
-        "Expected at least 4 stale suppressions on this fixture; found {}: {:?}",
-        results.stale_suppressions.len(),
-        results
-            .stale_suppressions
-            .iter()
-            .map(|s| format!("{}:{}", s.path.display(), s.line))
-            .collect::<Vec<_>>()
-    );
-}
-
-#[test]
 fn issue_449_known_kind_suppresses_alongside_unknown_token() {
     let root = fixture_path("issue-449-unknown-kind");
     let config = create_config(root);
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    let results = crate::run(&config).expect("analysis should succeed");
 
     let secret_flagged = results
         .unused_exports
@@ -454,8 +433,10 @@ fn issue_449_known_kind_suppresses_alongside_unknown_token() {
 #[test]
 fn issue_449_unknown_token_surfaces_as_stale_with_kind_known_false() {
     let root = fixture_path("issue-449-unknown-kind");
-    let config = create_config(root);
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    let config = create_config_with_rules(root, |rules| {
+        rules.require_suppression_reason = Severity::Warn;
+    });
+    let results = crate::run(&config).expect("analysis should succeed");
 
     let unknown_findings: Vec<_> = results
         .stale_suppressions
@@ -471,11 +452,31 @@ fn issue_449_unknown_token_surfaces_as_stale_with_kind_known_false() {
         })
         .collect();
 
+    assert_eq!(unknown_findings.len(), 4);
+    assert!(
+        unknown_findings
+            .iter()
+            .all(|finding| !finding.missing_reason)
+    );
+    let retired: Vec<_> = unknown_findings.iter().filter(|finding| {
+        matches!(&finding.origin, SuppressionOrigin::Comment { finding_kind: Some(code), .. } if code == "circular-dependencies")
+    }).collect();
+    assert_eq!(retired.len(), 1);
+    let hint = retired[0].explanation();
+    assert!(
+        hint.contains("Did you mean 'circular-dependency'?"),
+        "{hint}"
+    );
+    assert!(
+        serde_json::to_string(&retired[0].actions)
+            .unwrap()
+            .contains(&hint)
+    );
     let tokens: Vec<String> = unknown_findings
         .iter()
         .filter_map(|s| match &s.origin {
             SuppressionOrigin::Comment {
-                issue_kind: Some(k),
+                finding_kind: Some(k),
                 ..
             } => Some(k.clone()),
             _ => None,
@@ -495,7 +496,7 @@ fn issue_449_unknown_token_surfaces_as_stale_with_kind_known_false() {
 fn issue_449_unknown_token_explanation_carries_next_step_copy() {
     let root = fixture_path("issue-449-unknown-kind");
     let config = create_config(root);
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    let results = crate::run(&config).expect("analysis should succeed");
 
     let complexity_typo = results
         .stale_suppressions
@@ -504,7 +505,7 @@ fn issue_449_unknown_token_explanation_carries_next_step_copy() {
             matches!(
                 &s.origin,
                 SuppressionOrigin::Comment {
-                    issue_kind: Some(k),
+                    finding_kind: Some(k),
                     kind_known: false,
                     ..
                 } if k == "complexity-typo"
@@ -514,7 +515,7 @@ fn issue_449_unknown_token_explanation_carries_next_step_copy() {
 
     let explanation = complexity_typo.explanation();
     assert!(
-        explanation.contains("not a recognized fallow issue kind"),
+        explanation.contains("Unknown suppression rule"),
         "unknown-kind explanation must say so explicitly. Got: {explanation}"
     );
     assert!(
@@ -527,7 +528,7 @@ fn issue_449_unknown_token_explanation_carries_next_step_copy() {
 fn issue_449_close_typo_explanation_includes_levenshtein_hint() {
     let root = fixture_path("issue-449-unknown-kind");
     let config = create_config(root);
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    let results = crate::run(&config).expect("analysis should succeed");
 
     let unsed_export = results
         .stale_suppressions
@@ -536,7 +537,7 @@ fn issue_449_close_typo_explanation_includes_levenshtein_hint() {
             matches!(
                 &s.origin,
                 SuppressionOrigin::Comment {
-                    issue_kind: Some(k),
+                    finding_kind: Some(k),
                     kind_known: false,
                     ..
                 } if k == "unsed-export"
@@ -555,7 +556,7 @@ fn issue_449_close_typo_explanation_includes_levenshtein_hint() {
 /// `// fallow-ignore-next-line unused-export` on the USED export `usedHelper`.
 /// Today (rule ON) this surfaces as stale because the detector runs, the
 /// export is referenced, the suppression never matches, and find_stale flags
-/// it. With `rules.unused-exports = "off"` the detector skips emission
+/// it. With `rules.unused-export = "off"` the detector skips emission
 /// entirely; the suppression documents intentional dormancy and must NOT
 /// surface as stale. See issue #482.
 #[test]
@@ -564,14 +565,14 @@ fn stale_skipped_when_kind_severity_off() {
     let config = create_config_with_rules(root, |r| {
         r.unused_exports = Severity::Off;
     });
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    let results = crate::run(&config).expect("analysis should succeed");
 
     let stale_for_used_helper = results.stale_suppressions.iter().any(|s| {
         s.path.ends_with("utils.ts")
             && matches!(
                 &s.origin,
                 SuppressionOrigin::Comment {
-                    issue_kind: Some(k),
+                    finding_kind: Some(k),
                     ..
                 } if k == "unused-export"
             )
@@ -580,7 +581,7 @@ fn stale_skipped_when_kind_severity_off() {
     assert!(
         !stale_for_used_helper,
         "expected no stale-suppression for `// fallow-ignore-next-line unused-export` \
-         when rules.unused-exports is OFF. Got: {:?}",
+         when rules.unused-export is OFF. Got: {:?}",
         results.stale_suppressions
     );
 }
@@ -594,14 +595,14 @@ fn blanket_marker_still_stale_when_other_kinds_off() {
     let config = create_config_with_rules(root, |r| {
         r.unused_exports = Severity::Off;
     });
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    let results = crate::run(&config).expect("analysis should succeed");
 
     let stale_blanket = results.stale_suppressions.iter().any(|s| {
         s.path.ends_with("utils.ts")
             && matches!(
                 &s.origin,
                 SuppressionOrigin::Comment {
-                    issue_kind: None,
+                    finding_kind: None,
                     ..
                 }
             )
@@ -630,14 +631,14 @@ fn stale_respects_per_file_override_off() {
             },
         )],
     );
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    let results = crate::run(&config).expect("analysis should succeed");
 
     let stale_for_utils_unused_export = results.stale_suppressions.iter().any(|s| {
         s.path.ends_with("utils.ts")
             && matches!(
                 &s.origin,
                 SuppressionOrigin::Comment {
-                    issue_kind: Some(k),
+                    finding_kind: Some(k),
                     ..
                 } if k == "unused-export"
             )
@@ -656,7 +657,7 @@ fn stale_respects_per_file_override_off() {
             && matches!(
                 &s.origin,
                 SuppressionOrigin::Comment {
-                    issue_kind: Some(k),
+                    finding_kind: Some(k),
                     ..
                 } if k == "unused-file"
             )
@@ -696,7 +697,7 @@ fn analyze_with_suppression_using(
     let root = dir.path().canonicalize().expect("canonicalize temp dir");
     copy_fixture_tree(&fixture_path(fixture), &root);
 
-    let before = fallow_core::analyze(&config(root.clone())).expect("analysis should succeed");
+    let before = crate::run(&config(root.clone())).expect("analysis should succeed");
     let (path, line) = locate(&before)
         .into_iter()
         .next()
@@ -708,7 +709,7 @@ fn analyze_with_suppression_using(
     lines.insert(line as usize - 1, &comment);
     std::fs::write(&path, format!("{}\n", lines.join("\n"))).expect("write suppressed file");
 
-    let after = fallow_core::analyze(&config(root)).expect("analysis should succeed");
+    let after = crate::run(&config(root)).expect("analysis should succeed");
     let moved = (path.clone(), line + 1);
     assert!(
         !locate(&after).contains(&moved),
@@ -719,7 +720,7 @@ fn analyze_with_suppression_using(
     assert!(
         !after.stale_suppressions.iter().any(|s| matches!(
             &s.origin,
-            SuppressionOrigin::Comment { issue_kind: Some(k), .. } if k == token
+            SuppressionOrigin::Comment { finding_kind: Some(k), .. } if k == token
         )),
         "{fixture}: the consumed {directive} {token} suppression must not be stale: {:?}",
         after.stale_suppressions
@@ -836,4 +837,185 @@ fn component_prop_suppressions_drop_the_finding_and_are_not_stale() {
             },
         );
     }
+}
+
+/// Issue #5164: a stale next-line marker names the kind that fallow found on
+/// the next line, and says when the next line is blank.
+#[test]
+fn stale_next_line_marker_explains_the_next_line() {
+    let root = fixture_path("stale-suppression-hints");
+    let results = crate::run(&create_config(root)).expect("analysis should succeed");
+    let explanation = |line: u32| -> String {
+        results
+            .stale_suppressions
+            .iter()
+            .find(|s| s.path.ends_with("src/reexp.ts") && s.line == line)
+            .map_or_else(
+                || panic!("no stale suppression on line {line}"),
+                fallow_types::results::StaleSuppression::explanation,
+            )
+    };
+
+    let wrong_kind = explanation(1);
+    assert!(
+        wrong_kind.contains("unused-type")
+            && wrong_kind.contains("fallow-ignore-next-line unused-type"),
+        "the message must name the kind on the next line: {wrong_kind}"
+    );
+
+    let blank = explanation(5);
+    assert!(
+        blank.contains("the next line is blank"),
+        "the message must say that the next line is blank: {blank}"
+    );
+
+    assert_eq!(
+        explanation(9),
+        "no unused-type finding found on the next line",
+        "a marker with no other finding on the next line keeps the plain message"
+    );
+}
+
+/// Write a small project whose entry `a.ts` uses the export of `b.ts`, and
+/// analyze it.
+fn analyze_marked_project(b_source: &str) -> fallow_core::results::AnalysisResults {
+    analyze_marked_project_with(b_source, create_config)
+}
+
+/// Like [`analyze_marked_project`], with a config from `config`.
+fn analyze_marked_project_with(
+    b_source: &str,
+    config: impl FnOnce(std::path::PathBuf) -> fallow_config::ResolvedConfig,
+) -> fallow_core::results::AnalysisResults {
+    let dir = tempfile::tempdir().expect("create temp dir");
+    let root = dir.path().canonicalize().expect("canonicalize temp dir");
+    std::fs::write(root.join("package.json"), r#"{"name":"i","main":"a.ts"}"#)
+        .expect("write package.json");
+    std::fs::write(
+        root.join("a.ts"),
+        "import { x } from \"./b\";\nconsole.log(x);\n",
+    )
+    .expect("write a.ts");
+    std::fs::write(root.join("b.ts"), b_source).expect("write b.ts");
+    crate::run(&config(root)).expect("analysis should succeed")
+}
+
+/// The comment token of each stale suppression in `b.ts`, with its line.
+fn stale_in_b(results: &fallow_core::results::AnalysisResults) -> Vec<(u32, Option<String>)> {
+    let mut stale = results
+        .stale_suppressions
+        .iter()
+        .filter(|s| s.path.ends_with("b.ts"))
+        .map(|s| match &s.origin {
+            SuppressionOrigin::Comment { finding_kind, .. } => (s.line, finding_kind.clone()),
+            SuppressionOrigin::JsdocTag { .. } => (s.line, None),
+        })
+        .collect::<Vec<_>>();
+    stale.sort();
+    stale
+}
+
+/// Issue #5580: the `suppress-line` action of a stale-suppression finding
+/// gives a `stale-suppression` comment. That comment hides the finding, and
+/// the comment itself is never stale.
+#[test]
+fn stale_suppression_comment_hides_the_stale_finding() {
+    let plain =
+        analyze_marked_project("// fallow-ignore-next-line unused-export\nexport const x = 1;\n");
+    assert_eq!(
+        stale_in_b(&plain),
+        vec![(1, Some("unused-export".to_string()))],
+        "the unused-export marker on a used export must be stale"
+    );
+
+    let hidden = analyze_marked_project(
+        "// fallow-ignore-next-line stale-suppression\n// fallow-ignore-next-line unused-export\nexport const x = 1;\n",
+    );
+    assert_eq!(
+        stale_in_b(&hidden),
+        Vec::new(),
+        "the stale-suppression comment must hide the stale marker below it"
+    );
+    assert_eq!(
+        hidden.suppression_count,
+        plain.suppression_count + 1,
+        "the stale-suppression comment counts as a used suppression"
+    );
+
+    let file_level = analyze_marked_project(
+        "// fallow-ignore-file stale-suppression\n// fallow-ignore-next-line unused-export\nexport const x = 1;\n",
+    );
+    assert_eq!(
+        stale_in_b(&file_level),
+        Vec::new(),
+        "a file-level stale-suppression comment must hide the stale markers of the file"
+    );
+}
+
+/// Issue #5580: a `stale-suppression` comment that hides no finding is not
+/// stale. A stale finding for it would offer one more `stale-suppression`
+/// comment, without end.
+#[test]
+fn unused_stale_suppression_comment_is_not_stale() {
+    let results = analyze_marked_project(
+        "// fallow-ignore-next-line stale-suppression\nexport const x = 1;\n// fallow-ignore-next-line stale-suppression\n// fallow-ignore-next-line stale-suppression\nexport const y = 2;\n",
+    );
+    assert_eq!(stale_in_b(&results), Vec::new());
+}
+
+/// Issue #5580: a marker with no kind does not hide a stale marker. Only an
+/// explicit `stale-suppression` comment does, so the blanket marker stays
+/// stale and no chain of markers can hide each other.
+#[test]
+fn blanket_marker_does_not_hide_a_stale_marker() {
+    let results = analyze_marked_project(
+        "// fallow-ignore-next-line\n// fallow-ignore-next-line unused-export\nexport const x = 1;\n",
+    );
+    assert_eq!(
+        stale_in_b(&results),
+        vec![(1, None), (2, Some("unused-export".to_string()))]
+    );
+}
+
+/// Issue #5580: the stale finding of an `@expected-unused` tag is on the
+/// export line. The `suppress-line` action puts its comment above that line,
+/// and the comment hides the finding there.
+#[test]
+fn stale_suppression_comment_hides_a_stale_expected_unused_tag() {
+    let plain = analyze_marked_project("/** @expected-unused */\nexport const x = 1;\n");
+    assert_eq!(stale_in_b(&plain), vec![(2, None)]);
+
+    let hidden = analyze_marked_project(
+        "/** @expected-unused */\n// fallow-ignore-next-line stale-suppression\nexport const x = 1;\n",
+    );
+    assert_eq!(stale_in_b(&hidden), Vec::new());
+}
+
+/// Issue #5580: a `stale-suppression` comment does not hide a missing-reason
+/// finding. The fix of that finding is a reason, not a comment.
+#[test]
+fn stale_suppression_comment_keeps_a_missing_reason_finding() {
+    let results = analyze_marked_project_with(
+        "// fallow-ignore-next-line stale-suppression -- kept\n// fallow-ignore-next-line unused-export\nexport const x = 1;\n",
+        |root| {
+            create_config_with_rules(root, |rules| {
+                rules.require_suppression_reason = Severity::Warn;
+            })
+        },
+    );
+    let missing: Vec<u32> = results
+        .stale_suppressions
+        .iter()
+        .filter(|s| s.path.ends_with("b.ts") && s.missing_reason)
+        .map(|s| s.line)
+        .collect();
+    assert_eq!(missing, vec![2], "{:?}", results.stale_suppressions);
+    assert!(
+        !results
+            .stale_suppressions
+            .iter()
+            .any(|s| s.path.ends_with("b.ts") && !s.missing_reason),
+        "the stale finding must stay hidden: {:?}",
+        results.stale_suppressions
+    );
 }

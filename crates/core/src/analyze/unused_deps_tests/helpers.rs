@@ -2,15 +2,14 @@ pub(super) use std::path::{Path, PathBuf};
 
 pub(super) use rustc_hash::{FxHashMap, FxHashSet};
 
-#[expect(unused_imports, reason = "shared re-export for sibling test modules")]
 pub(super) use fallow_config::{
-    BoundaryConfig, FallowConfig, OutputFormat, PackageJson, ResolvedConfig, WorkspaceInfo,
+    FallowConfig, OutputFormat, PackageJson, ResolvedConfig, WorkspaceInfo,
 };
 pub(super) use fallow_types::discover::{DiscoveredFile, EntryPoint, EntryPointSource, FileId};
 pub(super) use fallow_types::extract::{ImportInfo, ImportedName, ReExportInfo};
 
 pub(super) use crate::graph::ModuleGraph;
-pub(super) use crate::plugins::AggregatedPluginResult;
+pub(super) use crate::plugins::{AggregatedPluginResult, ProvidedDependencyRule};
 pub(super) use crate::resolve::{ResolveResult, ResolvedImport, ResolvedModule, ResolvedReExport};
 pub(super) use crate::results::*;
 pub(super) use crate::suppress::{self, Suppression, SuppressionContext};
@@ -18,9 +17,90 @@ pub(super) use crate::suppress::{self, Suppression, SuppressionContext};
 pub(super) use super::super::{
     DepCategoryConfig, LineOffsetsMap, SharedDepSets, UnlistedDependencyInput,
     collect_unused_for_category, find_dev_dependencies_in_production, find_test_only_dependencies,
-    find_type_only_dependencies, find_unresolved_imports, find_unused_dependencies,
-    workspace_dependency_map,
+    find_type_only_dependencies, workspace_dependency_map,
 };
+
+pub(super) fn find_unused_dependencies(
+    graph: &ModuleGraph,
+    pkg: &PackageJson,
+    config: &ResolvedConfig,
+    plugin_result: Option<&AggregatedPluginResult>,
+    workspaces: &[WorkspaceInfo],
+) -> (
+    Vec<UnusedDependency>,
+    Vec<UnusedDependency>,
+    Vec<UnusedDependency>,
+) {
+    let outcome = super::super::find_unused_dependencies_with_peers(
+        graph,
+        pkg,
+        config,
+        plugin_result,
+        workspaces,
+    );
+    (outcome.prod, outcome.dev, outcome.optional)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "test helper; thin wrapper passing empty provided_dependencies for existing tests"
+)]
+pub(super) fn find_unresolved_imports(
+    resolved_modules: &[ResolvedModule],
+    config: &ResolvedConfig,
+    suppressions: &SuppressionContext<'_>,
+    virtual_prefixes: &[&str],
+    generated_patterns: &[&str],
+    generated_type_prefixes: &[&str],
+    checked_alias_prefixes: &[crate::plugins::CheckedAliasPrefix],
+    line_offsets_by_file: &LineOffsetsMap<'_>,
+) -> Vec<UnresolvedImport> {
+    super::super::find_unresolved_imports(&super::super::UnresolvedImportInput {
+        resolved_modules,
+        config,
+        suppressions,
+        virtual_prefixes,
+        generated_patterns,
+        generated_type_prefixes,
+        checked_alias_prefixes,
+        provided_dependencies: &[],
+        line_offsets_by_file,
+        declared_deps: &FxHashSet::default(),
+        report: true,
+    })
+    .findings
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "test helper; thin wrapper mirroring find_unresolved_imports with provided_dependencies"
+)]
+pub(super) fn find_unresolved_imports_with_provided_deps(
+    resolved_modules: &[ResolvedModule],
+    config: &ResolvedConfig,
+    suppressions: &SuppressionContext<'_>,
+    virtual_prefixes: &[&str],
+    generated_patterns: &[&str],
+    generated_type_prefixes: &[&str],
+    checked_alias_prefixes: &[crate::plugins::CheckedAliasPrefix],
+    provided_dependencies: &[ProvidedDependencyRule],
+    line_offsets_by_file: &LineOffsetsMap<'_>,
+) -> Vec<UnresolvedImport> {
+    super::super::find_unresolved_imports(&super::super::UnresolvedImportInput {
+        resolved_modules,
+        config,
+        suppressions,
+        virtual_prefixes,
+        generated_patterns,
+        generated_type_prefixes,
+        checked_alias_prefixes,
+        provided_dependencies,
+        line_offsets_by_file,
+        declared_deps: &FxHashSet::default(),
+        report: true,
+    })
+    .findings
+}
 
 #[expect(
     clippy::too_many_arguments,
@@ -121,16 +201,17 @@ pub(super) fn build_graph_with_npm_import_sources(
         .iter()
         .enumerate()
         .map(|(i, (source, package_name, is_type_only))| ResolvedImport {
-            info: ImportInfo {
-                source: source.to_string(),
-                imported_name: ImportedName::Named("default".to_string()),
-                local_name: format!("import_{i}"),
-                is_type_only: *is_type_only,
-                is_type_only_star: false,
-                from_style: false,
-                span: oxc_span::Span::new((i * 20) as u32, (i * 20 + 15) as u32),
-                source_span: oxc_span::Span::default(),
-            },
+            info: ImportInfo::new(
+                source.to_string(),
+                ImportedName::Named("default".to_string()),
+                format!("import_{i}"),
+            )
+            .with_spans(
+                oxc_span::Span::new((i * 20) as u32, (i * 20 + 15) as u32),
+                oxc_span::Span::default(),
+                oxc_span::Span::default(),
+            )
+            .with_type_only(*is_type_only),
             target: ResolveResult::NpmPackage(package_name.to_string()),
         })
         .collect();
@@ -156,6 +237,8 @@ pub(super) fn build_graph_with_npm_import_sources(
         exported_factory_return_object_shapes: std::sync::Arc::default(),
         type_member_types: std::sync::Arc::default(),
         missing_export_targets: vec![],
+        resolved_augmentations: Vec::new(),
+        multiline_statement_spans: Box::default(),
     }];
 
     let graph = ModuleGraph::build(&resolved_modules, &entry_points, &files);

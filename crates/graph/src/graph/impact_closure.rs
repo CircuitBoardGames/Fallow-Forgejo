@@ -3,7 +3,7 @@
 //!
 //! The differentiator a diff tool cannot do: a diff is changed lines, but the
 //! real risk is the transitive set of code those lines affect, most of which is
-//! NOT in the diff. This walks [`ModuleGraph::reverse_deps`] (which already folds
+//! NOT in the diff. This walks [`ModuleGraph::reverse_deps()`] (which already folds
 //! re-export chains in, because a `export {x} from './changed'` is a real graph
 //! edge barrel->changed) and partitions the reached files into
 //! `{ in_diff, affected_not_shown }`, then reports the coordination gap: a changed
@@ -114,10 +114,7 @@ impl ModuleGraph {
         let mut stack: Vec<FileId> = seed.ones().map(|i| FileId(i as u32)).collect();
 
         while let Some(current) = stack.pop() {
-            let Some(importers) = self.reverse_deps.get(current.0 as usize) else {
-                continue;
-            };
-            for &importer in importers {
+            for &importer in self.reverse_deps(current) {
                 let idx = importer.0 as usize;
                 if idx >= capacity || visited.contains(idx) {
                     continue;
@@ -273,7 +270,7 @@ mod tests {
     use super::*;
     use crate::resolve::{ResolveResult, ResolvedImport, ResolvedModule};
     use fallow_types::discover::{DiscoveredFile, EntryPoint, EntryPointSource};
-    use fallow_types::extract::{ExportInfo, ExportName, ImportInfo, ImportedName, VisibilityTag};
+    use fallow_types::extract::{ExportInfo, ImportInfo, VisibilityTag};
     use std::path::PathBuf;
 
     fn file(id: u32, path: &str) -> DiscoveredFile {
@@ -286,34 +283,17 @@ mod tests {
 
     fn named_import(source: &str, name: &str, target: FileId) -> ResolvedImport {
         ResolvedImport {
-            info: ImportInfo {
-                source: source.to_string(),
-                imported_name: ImportedName::Named(name.to_string()),
-                local_name: name.to_string(),
-                is_type_only: false,
-                is_type_only_star: false,
-                from_style: false,
-                span: oxc_span::Span::new(0, 10),
-                source_span: oxc_span::Span::default(),
-            },
+            info: ImportInfo::named(source.to_string(), name.to_string()).with_spans(
+                oxc_span::Span::new(0, 10),
+                oxc_span::Span::default(),
+                oxc_span::Span::default(),
+            ),
             target: ResolveResult::InternalModule(target),
         }
     }
 
     fn named_export(name: &str) -> ExportInfo {
-        ExportInfo {
-            name: ExportName::Named(name.to_string()),
-            local_name: Some(name.to_string()),
-            is_type_only: false,
-            visibility: VisibilityTag::None,
-            expected_unused_reason: None,
-            span: oxc_span::Span::new(0, 20),
-            members: vec![],
-            is_side_effect_used: false,
-            super_class: None,
-            deprecated: false,
-            deprecated_reason: None,
-        }
+        ExportInfo::named(name.to_string(), false, oxc_span::Span::new(0, 20))
     }
 
     /// Plain reverse-dep chain: core (0) <- mid (1) <- app (2).
@@ -386,6 +366,8 @@ mod tests {
                         span: oxc_span::Span::new(0, 10),
                         statement_span: oxc_span::Span::new(0, 0),
                         source_span: oxc_span::Span::new(0, 0),
+                        visibility: VisibilityTag::None,
+                        expected_unused_reason: None,
                     },
                     target: ResolveResult::InternalModule(FileId(0)),
                 }],
@@ -575,8 +557,7 @@ mod tests {
     #[test]
     fn closure_partitions_cyclic_graph_with_repeated_and_invalid_seeds() {
         let mut graph = build_reverse_dep_graph();
-        graph.reverse_deps[2].push(FileId(0));
-        graph.reverse_deps[1].push(FileId(u32::MAX));
+        graph.set_reverse_deps_for_test(&[(1, 0), (2, 1), (0, 2), (u32::MAX, 1)]);
 
         let closure = graph.impact_closure(&[FileId(1), FileId(u32::MAX), FileId(0), FileId(1)]);
 

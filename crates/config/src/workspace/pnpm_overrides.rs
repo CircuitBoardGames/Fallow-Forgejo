@@ -12,6 +12,17 @@
 //!   "react>react-dom": ^17
 //! ```
 //!
+//! ```yaml
+//! # pnpm-workspace.yaml (pnpm 12.24.0+, grouped form)
+//! overrides:
+//!   rules:
+//!     axios: ^1.6.0
+//!   unused: warn
+//! ```
+//!
+//! In the grouped form, the entries are in `overrides.rules` and `unused` is
+//! a setting. pnpm uses this form only when `rules` holds a mapping.
+//!
 //! ```json
 //! // package.json (legacy form, still supported)
 //! { "pnpm": { "overrides": { "axios": "^1.6.0" } } }
@@ -20,8 +31,8 @@
 //! For the unused-dependency-override and misconfigured-dependency-override
 //! detectors we need both the structured map of entries and the 1-based line
 //! number of each entry in the source so findings can point users to the exact
-//! line. The internal `yaml` module and `serde_json` give us the structural
-//! parse; a second targeted scan over the raw source recovers the line numbers.
+//! line. The `pnpm_workspace` module parses the YAML form and gives the line
+//! of each key. The `package.json` form uses a line scan.
 //!
 //! The detector treats the following key shapes as valid pnpm syntax:
 //! - `axios` (bare package)
@@ -30,6 +41,14 @@
 //! - `react>react-dom` (parent matcher; override `react-dom` only inside `react`'s subtree)
 //! - `react@1>zoo` (parent matcher with version selector on the parent)
 //! - `@scope/parent>@scope/child` (scoped packages on both sides)
+//! - `canvg:optional`, `foo@^1:prod`, `react>react-dom:peer` (pnpm 12: a
+//!   `:prod`, `:optional` or `:peer` suffix restricts the target to one
+//!   dependency group; a suffix on the parent is invalid)
+//! - `@babel/*`, `@mui/*>react` (pnpm 12: a `*` wildcard in a name)
+//!
+//! pnpm rejects a key with more than one parent, a range that contains `:`,
+//! and a name that npm does not accept for an old package. Such a key does
+//! not parse here either.
 //!
 //! Special values that are valid pnpm syntax and must NOT be flagged as
 //! misconfigured: `-` (removal), `$ref` (self-reference to a workspace dep),
@@ -37,7 +56,7 @@
 
 use std::path::Path;
 
-use super::pnpm_catalog::{parse_key, strip_inline_comment};
+use super::pnpm_workspace::{KeyLocation, PnpmWorkspaceDoc};
 
 /// Where an override entry was declared.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -70,8 +89,12 @@ pub struct PnpmOverrideEntry {
     /// The right-hand side of the entry (the version pnpm should force).
     /// `None` when the value is missing or unparsable.
     pub raw_value: Option<String>,
-    /// 1-based line number of the entry within the source file.
+    /// 1-based line of the key, for reports. It is 1 when the position is
+    /// not known.
     pub line: u32,
+    /// Where the key of the entry is in the source. A fix can edit the
+    /// entry by line only when this is [`KeyLocation::Block`].
+    pub location: KeyLocation,
 }
 
 /// Parsed structure of an override key.
@@ -87,6 +110,41 @@ pub struct ParsedOverrideKey {
     /// Optional version selector on the target (e.g. `@types/react@<18` has
     /// `target_version_selector = Some("<18")`).
     pub target_version_selector: Option<String>,
+    /// The dependency group that a pnpm 12 `:prod`, `:optional` or `:peer`
+    /// suffix restricts the target to. `None` for an untyped key.
+    pub target_dependency_group: Option<OverrideDependencyGroup>,
+}
+
+/// The dependency group of a pnpm 12 override pseudo-selector.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OverrideDependencyGroup {
+    /// `:prod`, the `dependencies` map.
+    Prod,
+    /// `:optional`, the `optionalDependencies` map.
+    Optional,
+    /// `:peer`, the `peerDependencies` map.
+    Peer,
+}
+
+const DEPENDENCY_GROUP_SUFFIXES: [(&str, OverrideDependencyGroup); 3] = [
+    (":prod", OverrideDependencyGroup::Prod),
+    (":optional", OverrideDependencyGroup::Optional),
+    (":peer", OverrideDependencyGroup::Peer),
+];
+
+/// Split a trailing dependency-group pseudo-selector off a selector segment.
+/// pnpm keeps the suffix when the rest is empty or ends with `@`, because
+/// the text after `@` is a version range.
+fn strip_dependency_group(segment: &str) -> (&str, Option<OverrideDependencyGroup>) {
+    DEPENDENCY_GROUP_SUFFIXES
+        .iter()
+        .find_map(|(suffix, group)| {
+            segment
+                .strip_suffix(suffix)
+                .filter(|rest| !rest.is_empty() && !rest.ends_with('@'))
+                .map(|rest| (rest, Some(*group)))
+        })
+        .unwrap_or((segment, None))
 }
 
 /// Parse the `overrides:` section of `pnpm-workspace.yaml`. Returns an empty
@@ -95,35 +153,9 @@ pub struct ParsedOverrideKey {
 /// so callers can surface a workspace diagnostic instead of silently dropping
 /// every entry.
 pub fn parse_pnpm_workspace_overrides(source: &str) -> Result<PnpmOverrideData, String> {
-    let document = crate::yaml::parse(source).map_err(|error| error.to_string())?;
-    let Some(mapping) = document.root().as_mapping() else {
-        return Ok(PnpmOverrideData::default());
-    };
-    let Some(overrides_value) = mapping.get("overrides") else {
-        return Ok(PnpmOverrideData::default());
-    };
-    let Some(overrides_map) = overrides_value.as_mapping() else {
-        return Ok(PnpmOverrideData::default());
-    };
-
-    let line_index = build_yaml_line_index(source);
-    let entries = overrides_map
-        .iter()
-        .filter_map(|(k, v)| {
-            let raw_key = k.as_str()?.to_string();
-            let raw_value = v.scalar_text().map(str::to_string);
-            let line = line_index.line_for(&raw_key)?;
-            let parsed_key = parse_override_key(&raw_key);
-            Some(PnpmOverrideEntry {
-                raw_key,
-                parsed_key,
-                raw_value,
-                line,
-            })
-        })
-        .collect();
-
-    Ok(PnpmOverrideData { entries })
+    PnpmWorkspaceDoc::parse(source)
+        .map(PnpmWorkspaceDoc::into_overrides)
+        .map_err(|error| error.to_string())
 }
 
 /// Parse the `pnpm.overrides` section of a root `package.json`. Returns an
@@ -158,6 +190,7 @@ pub fn parse_pnpm_package_json_overrides(source: &str) -> PnpmOverrideData {
                 parsed_key,
                 raw_value,
                 line,
+                location: KeyLocation::Unknown,
             })
         })
         .collect();
@@ -166,8 +199,9 @@ pub fn parse_pnpm_package_json_overrides(source: &str) -> PnpmOverrideData {
 }
 
 /// Parse an override key into `parent`, `target`, and optional version
-/// selectors. Returns `None` when the key cannot be split into a recognised
-/// shape (empty key, parent or target missing).
+/// selectors. Returns `None` for a key that pnpm rejects: an empty part,
+/// more than one parent, a dependency-group suffix on the parent, a range
+/// with `:`, or an invalid package name.
 #[must_use]
 pub fn parse_override_key(key: &str) -> Option<ParsedOverrideKey> {
     let trimmed = key.trim();
@@ -175,29 +209,25 @@ pub fn parse_override_key(key: &str) -> Option<ParsedOverrideKey> {
         return None;
     }
 
-    let delimiter = trimmed
-        .as_bytes()
-        .iter()
-        .enumerate()
-        .skip(1)
-        .find_map(|(index, byte)| {
-            (*byte == b'>' && !matches!(trimmed.as_bytes()[index - 1], b' ' | b'|' | b'@'))
-                .then_some(index)
-        });
-    let (parent_part, target_part) = if let Some(idx) = delimiter {
-        (Some(trimmed[..idx].trim()), trimmed[idx + 1..].trim())
-    } else {
-        (None, trimmed)
+    let (parent_part, target_part) = match parent_delimiter(trimmed) {
+        Some(idx) => (Some(trimmed[..idx].trim()), trimmed[idx + 1..].trim()),
+        None => (None, trimmed),
     };
+    if parent_delimiter(target_part).is_some() {
+        return None;
+    }
 
-    let (target_package, target_version_selector) = split_pkg_and_selector(target_part)?;
+    let (target_part, target_dependency_group) = strip_dependency_group(target_part);
+    let (target_package, target_version_selector) = split_selector_segment(target_part)?;
 
     let (parent_package, parent_version_selector) = match parent_part {
-        Some(parent) if !parent.is_empty() => {
-            let (pkg, selector) = split_pkg_and_selector(parent)?;
+        Some(parent) => {
+            if strip_dependency_group(parent).1.is_some() {
+                return None;
+            }
+            let (pkg, selector) = split_selector_segment(parent)?;
             (Some(pkg), selector)
         }
-        Some(_) => return None,
         None => (None, None),
     };
 
@@ -206,7 +236,62 @@ pub fn parse_override_key(key: &str) -> Option<ParsedOverrideKey> {
         parent_version_selector,
         target_package,
         target_version_selector,
+        target_dependency_group,
     })
+}
+
+/// The index of the `>` that separates the parent from the target: the
+/// first `>` after a byte that is not ` `, `|` or `@`. A `>` after one of
+/// these bytes belongs to a version range, as in `parent@>=1>child`.
+fn parent_delimiter(selector: &str) -> Option<usize> {
+    let bytes = selector.as_bytes();
+    (1..bytes.len())
+        .find(|&index| bytes[index] == b'>' && !matches!(bytes[index - 1], b' ' | b'|' | b'@'))
+}
+
+/// Split one side of an override key and check it as pnpm does: the
+/// package name must be valid and the range must not contain `:`.
+fn split_selector_segment(segment: &str) -> Option<(String, Option<String>)> {
+    let (package, selector) = split_pkg_and_selector(segment)?;
+    if !is_valid_override_package_name(&package)
+        || selector.as_deref().is_some_and(|range| range.contains(':'))
+    {
+        return None;
+    }
+    Some((package, selector))
+}
+
+/// Whether npm accepts `name` for an old package, which is the check pnpm
+/// applies to the names of an override key. A `*` is valid, so pnpm 12 can
+/// read it as a wildcard.
+fn is_valid_override_package_name(name: &str) -> bool {
+    let url_friendly = |part: &str| {
+        part.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric()
+                || matches!(
+                    byte,
+                    b'-' | b'_' | b'.' | b'!' | b'~' | b'*' | b'\'' | b'(' | b')'
+                )
+        })
+    };
+    if name.starts_with(['.', '-', '_'])
+        || name.eq_ignore_ascii_case("node_modules")
+        || name.eq_ignore_ascii_case("favicon.ico")
+    {
+        return false;
+    }
+    if url_friendly(name) {
+        return true;
+    }
+    name.strip_prefix('@')
+        .and_then(|rest| rest.split_once('/'))
+        .is_some_and(|(scope, package)| {
+            !scope.is_empty()
+                && !package.is_empty()
+                && !package.starts_with('.')
+                && url_friendly(scope)
+                && url_friendly(package)
+        })
 }
 
 /// Split a `pkg@selector` segment into `(package_name, Option<selector>)`.
@@ -298,35 +383,6 @@ impl YamlLineIndex {
             .find(|(k, _)| k == key)
             .map(|(_, line)| *line)
     }
-}
-
-/// Walk the raw YAML source to map each `overrides:` entry key to its 1-based
-/// line number. Mirrors the catalog parser's section-aware scanner.
-fn build_yaml_line_index(source: &str) -> YamlLineIndex {
-    let mut entries = Vec::new();
-    let mut in_overrides = false;
-
-    for (idx, raw_line) in source.lines().enumerate() {
-        let line_no = u32::try_from(idx).unwrap_or(u32::MAX).saturating_add(1);
-        let trimmed = strip_inline_comment(raw_line);
-        let trimmed_left = trimmed.trim_start();
-        let indent = trimmed.len() - trimmed_left.len();
-
-        if trimmed_left.is_empty() {
-            continue;
-        }
-
-        if indent == 0 {
-            in_overrides = trimmed_left.starts_with("overrides:");
-            continue;
-        }
-
-        if in_overrides && let Some(key) = parse_key(trimmed_left) {
-            entries.push((key, line_no));
-        }
-    }
-
-    YamlLineIndex { entries }
 }
 
 /// Walk a raw `package.json` source string to map each `pnpm.overrides` entry
@@ -462,25 +518,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parse_bare_target() {
-        let parsed = parse_override_key("axios").unwrap();
-        assert_eq!(parsed.target_package, "axios");
-        assert!(parsed.parent_package.is_none());
-        assert!(parsed.target_version_selector.is_none());
-    }
-
-    #[test]
     fn parse_scoped_target() {
         let parsed = parse_override_key("@types/react").unwrap();
         assert_eq!(parsed.target_package, "@types/react");
         assert!(parsed.target_version_selector.is_none());
-    }
-
-    #[test]
-    fn parse_target_with_version_selector() {
-        let parsed = parse_override_key("@types/react@<18").unwrap();
-        assert_eq!(parsed.target_package, "@types/react");
-        assert_eq!(parsed.target_version_selector.as_deref(), Some("<18"));
     }
 
     #[test]

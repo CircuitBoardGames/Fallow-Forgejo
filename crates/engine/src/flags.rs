@@ -9,7 +9,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use crate::flag_registry::RegistryIndex;
 use crate::flag_retirement::{RetirementFacts, RetirementSiteInput};
 use crate::session::AnalysisSession;
-use crate::suppress::{IssueKind, is_file_suppressed, is_suppressed};
+use crate::suppress::{Rule, is_file_suppressed, is_suppressed};
 use fallow_types::flag_retirement::{FlagSiteRole, RetirementFlagKind};
 
 /// Typed result from running feature flag analysis.
@@ -32,6 +32,7 @@ pub struct FeatureFlagsAnalysis {
 pub fn analyze_feature_flags_with_session(
     session: &AnalysisSession,
 ) -> crate::EngineResult<FeatureFlagsAnalysis> {
+    debug_assert_reads_flags(session);
     let modules = session.shared_parsed_modules_cancellable(false, "the feature-flag scan")?;
     let flags = collect_flags_for_modules(session, &modules)?;
     Ok(FeatureFlagsAnalysis {
@@ -52,6 +53,7 @@ pub fn analyze_feature_flags_with_session(
 pub fn analyze_feature_flags_for_retirement(
     session: &AnalysisSession,
 ) -> crate::EngineResult<(FeatureFlagsAnalysis, RetirementFacts)> {
+    debug_assert_reads_flags(session);
     let modules = session.shared_parsed_modules_cancellable(false, "the feature-flag scan")?;
     let (flags, dead_code) = collect_flags_and_dead_code(session, &modules)?;
     let facts = collect_retirement_facts(session, &modules, &flags, dead_code.as_ref());
@@ -151,7 +153,7 @@ fn collect_unread_definitions(
         ) else {
             continue;
         };
-        if is_file_suppressed(&module.suppressions, IssueKind::FeatureFlag)
+        if is_file_suppressed(&module.suppressions, Rule::FeatureFlag)
             || unreachable.contains(path.as_path())
         {
             continue;
@@ -196,7 +198,7 @@ fn collect_unread_registry_members(
         let member = &finding.member;
         if member.path != path
             || member.parent_name != registry.export_name
-            || is_suppressed(&module.suppressions, member.line, IssueKind::FeatureFlag)
+            || is_suppressed(&module.suppressions, member.line, Rule::FeatureFlag)
         {
             continue;
         }
@@ -236,7 +238,7 @@ fn collect_constant_sites(sites: &mut Vec<RetirementSiteInput>, module: &ModuleI
         return;
     };
     if registry_facts.constants.is_empty()
-        || is_file_suppressed(&module.suppressions, IssueKind::FeatureFlag)
+        || is_file_suppressed(&module.suppressions, Rule::FeatureFlag)
     {
         return;
     }
@@ -254,13 +256,13 @@ fn collect_constant_sites(sites: &mut Vec<RetirementSiteInput>, module: &ModuleI
         unread: None,
     };
     for constant in &registry_facts.constants {
-        if is_suppressed(&module.suppressions, constant.line, IssueKind::FeatureFlag) {
+        if is_suppressed(&module.suppressions, constant.line, Rule::FeatureFlag) {
             continue;
         }
         let reads: Vec<RetirementSiteInput> = constant
             .reads
             .iter()
-            .filter(|read| !is_suppressed(&module.suppressions, read.line, IssueKind::FeatureFlag))
+            .filter(|read| !is_suppressed(&module.suppressions, read.line, Rule::FeatureFlag))
             .map(|read| RetirementSiteInput {
                 facts: read.facts,
                 ..site(&constant.name, read.line, read.col)
@@ -288,6 +290,7 @@ pub fn analyze_feature_flags_with_session_and_results(
     session: &AnalysisSession,
     results: &AnalysisResults,
 ) -> FeatureFlagsAnalysis {
+    debug_assert_reads_flags(session);
     let modules = session.shared_parsed_modules(false);
     let mut flags = collect_flags_from_modules(session, &modules);
     correlate_with_dead_code(&mut flags, results);
@@ -295,6 +298,16 @@ pub fn analyze_feature_flags_with_session_and_results(
         flags,
         files_scanned: session.files().len(),
     }
+}
+
+/// The parse collects the flag facts only for a session whose config sets
+/// `feature_flags_requested`. A caller that forgets it gets an empty report,
+/// so a debug build stops at the first such caller.
+fn debug_assert_reads_flags(session: &AnalysisSession) {
+    debug_assert!(
+        session.config().reads_feature_flags(),
+        "a feature flag report needs `feature_flags_requested` before the session parses"
+    );
 }
 
 /// Built-in environment variable prefixes treated as feature flags.
@@ -382,18 +395,14 @@ impl<'r> ExportLineIndex<'r> {
     /// Names of the exports in `path` on lines `start..=end`, in the order of
     /// the findings.
     fn names_in(&self, path: &Path, start: u32, end: u32) -> Vec<String> {
-        let mut matches: Vec<(usize, &str)> = self
-            .by_path
-            .get(path)
-            .map(|entries| {
-                let first = entries.partition_point(|&(line, _, _)| line < start);
-                entries[first..]
-                    .iter()
-                    .take_while(|&&(line, _, _)| line <= end)
-                    .map(|&(_, position, name)| (position, name))
-                    .collect()
-            })
-            .unwrap_or_default();
+        let mut matches: Vec<(usize, &str)> = self.by_path.get(path).map_or_default(|entries| {
+            let first = entries.partition_point(|&(line, _, _)| line < start);
+            entries[first..]
+                .iter()
+                .take_while(|&&(line, _, _)| line <= end)
+                .map(|&(_, position, name)| (position, name))
+                .collect()
+        });
         matches.sort_unstable_by_key(|&(position, _)| position);
         matches
             .into_iter()
@@ -425,10 +434,9 @@ fn collect_flags_from_modules(
 }
 
 fn collect_builtin_flags(flags: &mut Vec<FeatureFlag>, module: &ModuleInfo, path: &Path) {
-    let file_suppressed = is_file_suppressed(&module.suppressions, IssueKind::FeatureFlag);
+    let file_suppressed = is_file_suppressed(&module.suppressions, Rule::FeatureFlag);
     for flag_use in &module.flag_uses {
-        if file_suppressed
-            || is_suppressed(&module.suppressions, flag_use.line, IssueKind::FeatureFlag)
+        if file_suppressed || is_suppressed(&module.suppressions, flag_use.line, Rule::FeatureFlag)
         {
             continue;
         }
@@ -446,15 +454,11 @@ fn collect_registry_flags(
     let Some(facts) = module.flag_registry_facts.as_ref() else {
         return;
     };
-    if facts.reads.is_empty() || is_file_suppressed(&module.suppressions, IssueKind::FeatureFlag) {
+    if facts.reads.is_empty() || is_file_suppressed(&module.suppressions, Rule::FeatureFlag) {
         return;
     }
     for read in &facts.reads {
-        if is_suppressed(
-            &module.suppressions,
-            read.flag_use.line,
-            IssueKind::FeatureFlag,
-        ) {
+        if is_suppressed(&module.suppressions, read.flag_use.line, Rule::FeatureFlag) {
             continue;
         }
         let Some(key) = index.resolve(module, path, read) else {
@@ -509,6 +513,14 @@ fn flag_use_to_feature_flag(flag_use: &FlagUse, module: &ModuleInfo, path: &Path
 mod tests {
     use super::*;
 
+    fn flag_session(root: &Path) -> crate::EngineResult<AnalysisSession> {
+        AnalysisSession::load_with_config(root, None, |config| {
+            config.runtime = config
+                .runtime
+                .with(fallow_config::ResolvedConfigFlags::FEATURE_FLAGS_REQUESTED);
+        })
+    }
+
     #[test]
     fn session_runner_uses_session_discovery_instead_of_rediscovering() {
         let project = tempfile::tempdir().expect("temp dir");
@@ -525,7 +537,7 @@ mod tests {
         )
         .expect("initial source");
 
-        let session = AnalysisSession::load(root, None).expect("session loads");
+        let session = flag_session(root).expect("session loads");
 
         std::fs::write(
             root.join("src/late.ts"),
@@ -565,7 +577,7 @@ mod tests {
             std::fs::create_dir_all(path.parent().expect("parent")).expect("dirs");
             std::fs::write(path, source).expect("source");
         }
-        let session = AnalysisSession::load(root, None).expect("session loads");
+        let session = flag_session(root).expect("session loads");
         let mut flags = analyze_feature_flags_with_session(&session)
             .expect("flag scan")
             .flags;
@@ -589,7 +601,7 @@ mod tests {
              export const b = (): number => (process.env.FEATURE_DIFF ? 1 : 2);\n",
         )
         .expect("source");
-        let session = AnalysisSession::load(root, None).expect("session loads");
+        let session = flag_session(root).expect("session loads");
         let (analysis, facts) = analyze_feature_flags_for_retirement(&session).expect("flag scan");
         let plain = analyze_feature_flags_with_session(&session).expect("plain scan");
         assert_eq!(
@@ -646,7 +658,7 @@ mod tests {
              ];\n",
         )
         .expect("index");
-        let session = AnalysisSession::load(root, None).expect("session loads");
+        let session = flag_session(root).expect("session loads");
         let (analysis, facts) = analyze_feature_flags_for_retirement(&session).expect("flag scan");
         let sites = facts.sites_for(&analysis.flags);
         let mut unread: Vec<(&str, FlagSiteRole)> = sites
@@ -700,7 +712,7 @@ mod tests {
             "import { orphan } from './flags';\nexport const run = () => orphan();\n",
         )
         .expect("middleware");
-        let session = AnalysisSession::load(root, None).expect("session loads");
+        let session = flag_session(root).expect("session loads");
         let (analysis, facts) = analyze_feature_flags_for_retirement(&session).expect("flag scan");
         let sites = facts.sites_for(&analysis.flags);
         assert!(
@@ -728,7 +740,7 @@ mod tests {
              export const b = (): number => (FEATURE_HIDDEN ? 1 : 2);\n",
         )
         .expect("source");
-        let session = AnalysisSession::load(root, None).expect("session loads");
+        let session = flag_session(root).expect("session loads");
         let (analysis, facts) = analyze_feature_flags_for_retirement(&session).expect("flag scan");
         assert!(
             analysis.flags.is_empty(),

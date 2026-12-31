@@ -1,9 +1,9 @@
 //! The machine-readable view of a loaded baseline's staleness.
 //!
 //! One shape for every command that accepts `--baseline`, so a consumer reads
-//! the same member names whether the envelope came from `dead-code`, `dupes` or
-//! `health`. Carried as `baseline_staleness` at the dead-code and duplication
-//! roots and inside `summary` on health, absent whenever no baseline was loaded.
+//! the same member names whether the envelope came from `dead-code`, `duplication` or
+//! `health`. Carried as `baseline_staleness` at the root of each report, absent
+//! whenever no baseline was loaded. Combined and audit reports key it by section.
 //!
 //! Every member is a projection of the run's
 //! `fallow_engine::baseline::BaselineStaleness`, so nothing here restates a rule
@@ -17,13 +17,13 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 /// One channel that narrows a run, or that differs between a run and a saved
 /// baseline.
 ///
-/// Serialized as kebab-case inside `scope_reasons` and published as an OPEN
+/// Serialized as kebab-case inside `scope_reasons` and published as an open
 /// set, the same tolerate-unknown contract `gate_outcomes` keys carry: a name
 /// this build does not emit means "some narrowing", not an error.
 ///
 /// Which names a command can emit differs per command, because the three
 /// narrowing predicates see different state. `dead-code` reads the flags
-/// themselves and can name every channel. `dupes` and `health` see an already
+/// themselves and can name every channel. `duplication` and `health` see an already
 /// resolved changed-file set and report `changed-files`, because at that point
 /// the flag that produced it is gone. `health` reports `workspace` for both
 /// `--workspace` and `--changed-workspaces` for the same reason. A consumer
@@ -48,18 +48,18 @@ pub enum ScopeReason {
     Workspace,
     /// `--changed-workspaces`.
     ChangedWorkspaces,
-    /// `--scope`.
+    /// Positional `[PATH]`.
     Scope,
     /// One or more `--file`.
     File,
-    /// An active issue-type filter such as `--unused-exports`, which drops
+    /// An active rule filter such as `--only-rules unused-export`, which drops
     /// whole baseline categories before the comparison.
-    IssueTypeFilter,
+    RuleFilter,
     /// Production mode, from the flag or the resolved project config. It drops
     /// test, story and dev files at discovery.
     Production,
     /// `--include-entry-exports` or the `includeEntryExports` config key. It
-    /// changes which exports `unused-exports` reports, so the run judges a
+    /// changes which exports `unused-export` reports, so the run judges a
     /// different export surface than a run without it.
     IncludeEntryExports,
 }
@@ -75,7 +75,7 @@ impl ScopeReason {
         Self::ChangedWorkspaces,
         Self::Scope,
         Self::File,
-        Self::IssueTypeFilter,
+        Self::RuleFilter,
         Self::Production,
         Self::IncludeEntryExports,
     ];
@@ -93,7 +93,7 @@ impl ScopeReason {
             Self::ChangedWorkspaces => "changed-workspaces",
             Self::Scope => "scope",
             Self::File => "file",
-            Self::IssueTypeFilter => "issue-type-filter",
+            Self::RuleFilter => "rule-filter",
             Self::Production => "production",
             Self::IncludeEntryExports => "include-entry-exports",
         }
@@ -102,7 +102,7 @@ impl ScopeReason {
     /// Whether repeating the run without this channel judges the same project.
     ///
     /// A channel the caller added for one run, a diff, a base ref, a path or an
-    /// issue-type filter, is removable: dropping it widens the run to the whole
+    /// rule filter, is removable: dropping it widens the run to the whole
     /// project, which is exactly what judging a whole-project baseline needs.
     /// Production mode and workspace scoping are the caller's own statement
     /// about what the project is, and they resolve from the project config and
@@ -124,7 +124,7 @@ impl ScopeReason {
             | Self::ChangedFiles
             | Self::Scope
             | Self::File
-            | Self::IssueTypeFilter => true,
+            | Self::RuleFilter => true,
             Self::Workspace
             | Self::ChangedWorkspaces
             | Self::Production
@@ -346,6 +346,22 @@ pub enum BaselineStalenessAdvisory {
     Partial,
 }
 
+/// Where the path of a loaded baseline came from.
+///
+/// Serialized as snake_case in `baseline_staleness.source`. The value set is
+/// open: a later release can add a source.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum BaselineSource {
+    /// A baseline flag, for example `--baseline` or `--health-baseline`.
+    Flag,
+    /// A key of the `baselines` config section.
+    Config,
+    /// An `audit.*Baseline` config key. Only `fallow audit` reads these keys.
+    AuditConfig,
+}
+
 /// One run's machine-readable view of a loaded baseline.
 ///
 /// `stale` and `gate_trips` answer different questions and legitimately
@@ -363,10 +379,14 @@ pub enum BaselineStalenessAdvisory {
 /// `matched_entries: 0` while the baseline is perfectly healthy, so both `stale`
 /// and `gate_trips` are false there by construction. The remedy for a tripped
 /// gate is always the same: remove the stale entries with
-/// `fallow baselines prune`, or re-save the baseline in the same mode with
+/// `fallow config baselines prune`, or re-save the baseline in the same mode with
 /// `--save-baseline`.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "The JSON format defines separate fields for these values"
+)]
 pub struct BaselineStaleness {
     /// Entries carried by the loaded baseline file. On health these are the
     /// complexity and CRAP finding entries; runtime-coverage suppressions and
@@ -379,6 +399,14 @@ pub struct BaselineStaleness {
     /// Entries that matched no current finding on this run:
     /// `baseline_entries - matched_entries`.
     pub stale_entries: usize,
+    /// Health only: matched entries whose saved severity bucket is higher than
+    /// the current finding it covered, so `fallow config baselines prune` can tighten
+    /// the slot down to a lower severity.
+    ///
+    /// `dead-code` and `duplication` do not emit it. An envelope from a fallow
+    /// version before this member does not carry it either.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tightenable_entries: Option<usize>,
     /// Findings this run produced before the baseline filtered them. Zero means
     /// there was nothing to compare, either because the project is clean or
     /// because the scope was empty, which is why `stale` stays false there even
@@ -391,18 +419,18 @@ pub struct BaselineStaleness {
     /// complexity findings (for example `--score`) still reports it, so a
     /// reader can tell the new functions from the accepted ones.
     ///
-    /// `dead-code` and `dupes` do not emit it. An envelope from a fallow
+    /// `dead-code` and `duplication` do not emit it. An envelope from a fallow
     /// version before this member does not carry it either.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remaining_findings: Option<usize>,
     /// True when this run cannot judge the loaded baseline, because its scope
     /// differs from the scope the file records. `scope_reasons` names each
     /// channel that differs, so on `dead-code` production can appear when only
-    /// the file used production mode. On `dupes` and `health` this is true when
+    /// the file used production mode. On `duplication` and `health` this is true when
     /// the run analyzed only part of the project, and production mode always
     /// counts. The channels differ per command and include a diff, a base ref,
-    /// `--changed-since`, `--workspace`, `--changed-workspaces`, `--scope`,
-    /// `--file`, an issue-type filter, and production mode. Both `stale` and
+    /// `--changed-since`, `--workspace`, `--changed-workspaces`, a
+    /// positional `[PATH]`, `--file`, a rule filter, and production mode. Both `stale` and
     /// `gate_trips` are false whenever this is true.
     pub change_scoped: bool,
     /// True exactly when the advisory stderr warning fired: not change-scoped,
@@ -414,51 +442,34 @@ pub struct BaselineStaleness {
     /// distinction the stderr warning makes instead of inferring it from the
     /// counts. `none` whenever `stale` is false.
     pub warning: BaselineStalenessAdvisory,
-    /// True exactly when `unrecognised_format` is true, or
-    /// `!change_scoped && baseline_entries > 0 && matched_entries < baseline_entries`.
+    /// True when the run can judge the file and
+    /// `!change_scoped && baseline_entries > 0 && (matched_entries < baseline_entries || tightenable_entries.unwrap_or(0) > 0)`.
     /// That is the rule `--fail-on-stale-baseline` applies. Deliberately
-    /// stricter than `stale`: any unmatched entry counts, and so does a file
-    /// this command could not read as its own, which protects nothing at all.
-    /// The second half is suppressed by `change_scoped` and the first is not:
-    /// which command wrote a file does not depend on how much of the project
-    /// the run looked at.
+    /// stricter than `stale`: any unmatched or tightenable entry counts. In a
+    /// saved v3 report this is also true when `unrecognised_format` is true.
     ///
-    /// It describes the baseline, not the run's exit code: `health
-    /// --report-only` is an explicit request never to fail, so that run exits 0
-    /// and says so on stderr while still reporting `gate_trips: true` here, and
-    /// `fallow audit` never judges a baseline at all, so its
-    /// `gate_outcomes["stale-baseline"]` stands down beside a section that
-    /// reports `true`.
+    /// A type-aware run that is less complete than the run that saved the file
+    /// cannot judge the file, so the value is false.
+    ///
+    /// A report can show `gate_trips: true` even with `--report-only`.
+    /// A change-scoped audit cannot check a whole-project baseline.
+    /// If the caller requires that check, the command exits 2.
     pub gate_trips: bool,
     /// Entries that matched only by following a file move. Only `health` can
-    /// follow one, in its identity baseline mode; `dead-code` and `dupes` match
+    /// follow one, in its identity baseline mode; `dead-code` and `duplication` match
     /// entries by fingerprint and never classify one as moved, so they report
     /// `0`. Always `0` in health's count mode too.
     pub moved_entries: usize,
-    /// True when the loaded file is not a baseline of the command that read it:
-    /// it names another command in its top-level `kind`, or it names none and
-    /// carries no key this command's own format writes. Read this, not
-    /// `baseline_entries == 0`, before telling anyone their baseline is the
-    /// wrong file: a baseline saved from a project that had nothing to record
-    /// is legitimately empty and is not a mistake.
-    ///
-    /// Present only when true, so an envelope from a run that loaded its own
-    /// baseline is unchanged. All three commands set it, including `dead-code`,
-    /// which classifies the file before its required fields could reject it.
-    /// A file with no `kind` is the reading a baseline saved before that member
-    /// existed gets, which is why the keys remain the fallback.
+    /// Only in a saved v3 report: true when the loaded file was not a baseline
+    /// of the command that read it, so the file suppressed nothing. A v4 run
+    /// exits 2 for such a file and never writes this field.
+    /// `fallow report --from` still reads it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unrecognised_format: bool,
-    /// The command that saved the loaded file, when `unrecognised_format` is
-    /// true and the file names a writer this version knows: `dead-code`,
-    /// `dupes` or `health`, the token the file carries in its top-level `kind`.
-    ///
-    /// Absent, never null, for this command's own baseline, for a file that
-    /// names no writer (an empty file, or a baseline saved before `kind`
-    /// existed) and for a `kind` token this version does not know. The value
-    /// set is OPEN: a later release can add a writer, so treat an unknown value
-    /// as "another command". The CLI computes it once per loaded baseline and
-    /// uses the same value for its stderr note.
+    /// Only in a saved v3 report: the command that saved the loaded file, when
+    /// `unrecognised_format` is true and the file names a known command. A v4
+    /// run never writes this field. `fallow report --from` still reads it.
+    /// Treat an unknown value as "another command".
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -466,12 +477,8 @@ pub struct BaselineStaleness {
     )]
     #[cfg_attr(feature = "schema", schemars(with = "String"))]
     pub saved_by: Option<crate::static_str::StaticStr>,
-    /// `legacy` when the loaded baseline uses an old key form. For dead-code,
-    /// the file has no `identity`, so some entries hold a line. For `dupes`,
-    /// some entries use the clone key that older versions shared between
-    /// unrelated groups whose code did not parse on its own. The run still
-    /// applies the file. `--save-baseline` rewrites it with current keys.
-    /// Absent for a current baseline and on `health`. The value set is OPEN.
+    /// Only in a saved v3 report: `legacy` when the loaded baseline used an old
+    /// key form. A v4 run exits 2 for such a file and never writes this field.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -484,17 +491,17 @@ pub struct BaselineStaleness {
     /// from one function, so the boolean and the array cannot disagree.
     ///
     /// On `dead-code`, `production` and `include-entry-exports` appear only when
-    /// the run and the file differ on that channel, and `issue-type-filter`
+    /// the run and the file differ on that channel, and `rule-filter`
     /// appears only when the file holds a category that the run does not report.
     ///
     /// Read it to decide whether the narrowing is removable: a run narrowed
     /// only by `diff`, `changed-since`, `changed-files`, `scope`, `file` or
-    /// `issue-type-filter` can be repeated unscoped to judge the baseline,
+    /// `rule-filter` can be repeated unscoped to judge the baseline,
     /// while `production`, `workspace` and `changed-workspaces` are the
     /// caller's own choice about what to analyze and an unscoped repeat would
     /// contradict it.
     ///
-    /// The name set is OPEN and the names a command can emit differ per
+    /// The name set is open and the names a command can emit differ per
     /// command; see [`ScopeReason`].
     #[serde(default, skip_serializing_if = "BaselineScopeReasons::is_empty")]
     #[cfg_attr(
@@ -502,6 +509,12 @@ pub struct BaselineStaleness {
         schemars(with = "std::collections::BTreeSet<ScopeReason>")
     )]
     pub scope_reasons: BaselineScopeReasons,
+    /// Where the path of the loaded baseline came from: `flag`, `config`
+    /// (the `baselines` section) or `audit_config` (an `audit.*Baseline`
+    /// key). Absent when the caller does not know the source, for example on
+    /// an envelope from an earlier fallow version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<BaselineSource>,
 }
 
 #[cfg(test)]
@@ -513,6 +526,7 @@ mod tests {
             baseline_entries: 8,
             matched_entries: 0,
             stale_entries: 8,
+            tightenable_entries: None,
             current_findings: 0,
             remaining_findings: None,
             change_scoped: !scope_reasons.is_empty(),
@@ -524,36 +538,22 @@ mod tests {
             saved_by: None,
             format: None,
             scope_reasons,
+            source: None,
         }
-    }
-
-    #[test]
-    fn reasons_serialize_as_a_kebab_case_array() {
-        let value = serde_json::to_value(staleness(
-            BaselineScopeReasons::empty()
-                .with(ScopeReason::Production)
-                .with(ScopeReason::ChangedSince),
-        ))
-        .expect("staleness serializes");
-
-        assert_eq!(
-            value.get("scope_reasons"),
-            Some(&serde_json::json!(["changed-since", "production"]))
-        );
     }
 
     #[test]
     fn reasons_serialize_in_declaration_order_whatever_the_insertion_order() {
         let forwards = BaselineScopeReasons::empty()
             .with(ScopeReason::Diff)
-            .with(ScopeReason::IssueTypeFilter)
+            .with(ScopeReason::RuleFilter)
             .with(ScopeReason::Production);
         let backwards = BaselineScopeReasons::empty()
             .with(ScopeReason::Production)
-            .with(ScopeReason::IssueTypeFilter)
+            .with(ScopeReason::RuleFilter)
             .with(ScopeReason::Diff);
 
-        let expected = serde_json::json!(["diff", "issue-type-filter", "production"]);
+        let expected = serde_json::json!(["diff", "rule-filter", "production"]);
         assert_eq!(
             serde_json::to_value(forwards).expect("reasons serialize"),
             expected
@@ -610,7 +610,7 @@ mod tests {
             ScopeReason::ChangedWorkspaces,
             ScopeReason::Scope,
             ScopeReason::File,
-            ScopeReason::IssueTypeFilter,
+            ScopeReason::RuleFilter,
             ScopeReason::Production,
         ] {
             let reasons = BaselineScopeReasons::empty().with(reason);
@@ -640,7 +640,7 @@ mod tests {
                 "changed-files",
                 "scope",
                 "file",
-                "issue-type-filter"
+                "rule-filter"
             ]
         );
     }

@@ -11,6 +11,7 @@ use super::*;
 /// `ignoreFindings`, which is the failure mode issue #2017 describes.
 pub(super) fn classify_ignore_findings_fields(results: &AnalysisResults) {
     let AnalysisResults {
+        shared_state: _,
         // Hideable: counted source-owned dead-code families.
         unused_files: _unused_files,
         unused_exports: _unused_exports,
@@ -20,6 +21,12 @@ pub(super) fn classify_ignore_findings_fields(results: &AnalysisResults) {
         unused_enum_members: _unused_enum_members,
         unused_class_members: _unused_class_members,
         unused_namespace_members: _unused_namespace_members,
+        unused_protected_class_members: _unused_protected_class_members,
+        namespace_escapes: _namespace_escapes,
+        test_only_exports: _test_only_exports,
+        test_only_files: _test_only_files,
+        low_signal_tests: _low_signal_tests,
+        missing_unique_constraints: _missing_unique_constraints,
         unused_store_members: _unused_store_members,
         unresolved_imports: _unresolved_imports,
         unlisted_dependencies: _unlisted_dependencies,
@@ -30,9 +37,12 @@ pub(super) fn classify_ignore_findings_fields(results: &AnalysisResults) {
         re_export_cycles: _re_export_cycles,
         package_cycles: _package_cycles,
         unprovided_injects: _unprovided_injects,
+        writes_outside_transaction: _writes_outside_transaction,
         unrendered_components: _unrendered_components,
         unused_component_props: _unused_component_props,
         absent_component_props: _absent_component_props,
+        constant_parameters: _constant_parameters,
+        unused_return_keys: _unused_return_keys,
         unused_component_emits: _unused_component_emits,
         unused_component_inputs: _unused_component_inputs,
         unused_component_outputs: _unused_component_outputs,
@@ -48,6 +58,9 @@ pub(super) fn classify_ignore_findings_fields(results: &AnalysisResults) {
         duplicate_prop_shapes: _duplicate_prop_shapes,
         // Always visible: manifest-owned package and catalog findings.
         unused_dependencies: _unused_dependencies,
+        unconsumed_workspace_exports: _unconsumed_workspace_exports,
+        unused_package_imports: _unused_package_imports,
+        missing_package_targets: _missing_package_targets,
         unused_dev_dependencies: _unused_dev_dependencies,
         unused_optional_dependencies: _unused_optional_dependencies,
         type_only_dependencies: _type_only_dependencies,
@@ -74,22 +87,33 @@ pub(super) fn classify_ignore_findings_fields(results: &AnalysisResults) {
         // path glob must never silence a leak candidate or turn an unresolved
         // blind spot into a clean bill.
         security_findings: _security_findings,
+        suppressed_security_findings: _suppressed_security_findings,
         security_unresolved_edge_files: _security_unresolved_edge_files,
         security_unresolved_callee_sites: _security_unresolved_callee_sites,
         security_unresolved_callee_diagnostics: _security_unresolved_callee_diagnostics,
         // Not findings: counters, metadata, and descriptive carriers.
         unused_load_data_keys_global_abstain: _unused_load_data_keys_global_abstain,
         cascade_hidden: _cascade_hidden,
+        misplaced_dependencies_hidden: _,
         cascade: _cascade,
         suppression_count: _suppression_count,
         unused_component_props_exempted: _unused_component_props_exempted,
         active_suppressions: _active_suppressions,
         feature_flags: _feature_flags,
         export_usages: _export_usages,
+        signature_backed_types: _signature_backed_types,
+        analysis_dependency_credits: _analysis_dependency_credits,
+        unresolved_import_facts: _unresolved_import_facts,
+        unread_sources: _,
         entry_point_summary: _entry_point_summary,
         render_fan_in: _render_fan_in,
         react_component_intel: _react_component_intel,
+        generated_files: _,
         semantic_reachable_files: _semantic_reachable_files,
+        semantic_test_side_files: _semantic_test_side_files,
         semantic_framework_contracts: _semantic_framework_contracts,
+        constant_parameter_candidates: _,
+        suppressed_semantic_groups: _,
+        has_flow_parse_degradation: _,
     } = results;
 }

@@ -1,15 +1,66 @@
-import { sync } from "./backend.mjs";
+import { SyntaxKind, ast, sync } from "./backend.mjs";
 
 import {
   declarationName,
   declarationNamespaces,
   declarationsForSymbol,
+  isDeclaration,
   stableDeclarationKey,
 } from "./semantic-identity.mjs";
+import { qualifierExpression } from "./shorthand-references.mjs";
 
+const { isTypeQueryNode } = ast;
 const { SymbolFlags } = sync;
 
 export const targetName = (declaration) => declarationName(declaration) ?? "default";
+
+const entriesByName = (entries) => {
+  const byName = new Map();
+  for (const entry of entries) {
+    const names = new Set([entry.query.symbol.localName, entry.query.symbol.exportedName]);
+    for (const name of names) {
+      const named = byName.get(name) ?? [];
+      named.push(entry);
+      byName.set(name, named);
+    }
+  }
+  return byName;
+};
+
+export const symbolUseBatchState = (resolvedQueries, evidenceLimit, scopeFileIdentities) => {
+  const classMemberEntries = resolvedQueries.filter(({ query }) =>
+    ["class_method", "class_property"].includes(query.symbol.declarationKind),
+  );
+  return {
+    evidenceByQuery: new Map(resolvedQueries.map(({ query }) => [query.id, []])),
+    totalByQuery: new Map(resolvedQueries.map(({ query }) => [query.id, 0])),
+    directFilesByQuery: new Map(resolvedQueries.map(({ query }) => [query.id, new Set()])),
+    aliasHopTotalByQuery: new Map(resolvedQueries.map(({ query }) => [query.id, 0])),
+    contractRelationsByQuery: new Map(resolvedQueries.map(({ query }) => [query.id, []])),
+    uncertaintiesByQuery: new Map(resolvedQueries.map(({ query }) => [query.id, new Set()])),
+    outOfScopeUncertaintiesByQuery: new Map(
+      resolvedQueries.map(({ query }) => [query.id, new Set()]),
+    ),
+    declarationLocationsByQuery: new Map(resolvedQueries.map(({ query }) => [query.id, new Set()])),
+    directTargetKeysByQuery: new Map(resolvedQueries.map(({ query }) => [query.id, new Set()])),
+    targetsByKey: new Map(),
+    targetNames: new Set(),
+    aliasEntriesByProject: new Map(),
+    exportEntriesByModule: new Map(),
+    exportEntriesByProject: new Map(),
+    exportedNames: new Set(),
+    candidateNames: new Set(),
+    classMemberEntries,
+    classMemberEntriesByName: entriesByName(classMemberEntries),
+    classMemberEntrySetsByProject: new Map(),
+    projectsWithUnknownDynamicAccess: new Set(),
+    projectsWithOutOfScopeUnknownDynamicAccess: new Set(),
+    structuralAccessSites: [],
+    skippedSharedFilesByProject: new Map(),
+    scopeFileIdentities,
+    evidenceLimit,
+  };
+};
 
 // A target key contains the declaration name. The name check skips the key
 // and its file identity for every declaration that cannot match.
@@ -69,6 +120,65 @@ export const matchingAliasEntries = (project, symbol, namespace, state) => {
   return byNamespace.get(namespace);
 };
 
-export const recordSymbolUncertainty = (state, entry, reasonCode) => {
-  state.uncertaintiesByQuery.get(entry.query.id).add(reasonCode);
+const OUT_OF_SCOPE_EDIT_BLOCKER = new Map([
+  ["dynamic-behavior", "out-of-scope-dynamic-behavior"],
+  ["dynamic-member-access", "out-of-scope-dynamic-member-access"],
+  ["virtual-dispatch", "out-of-scope-virtual-dispatch"],
+]);
+
+export const isFileInScope = (state, fileIdentity) =>
+  state.scopeFileIdentities === null || state.scopeFileIdentities.has(fileIdentity);
+
+export const recordSymbolUncertainty = (state, entry, reasonCode, inScope = true) => {
+  const target = inScope ? state.uncertaintiesByQuery : state.outOfScopeUncertaintiesByQuery;
+  target.get(entry.query.id).add(reasonCode);
+};
+
+export const mergeOutOfScopeEditBlockers = (
+  declaredEditBlockers,
+  uncertainties,
+  outOfScopeUncertainties,
+  compareText,
+) => {
+  const blockers = new Set(declaredEditBlockers);
+  for (const reasonCode of outOfScopeUncertainties) {
+    if (uncertainties.has(reasonCode)) continue;
+    const blocker = OUT_OF_SCOPE_EDIT_BLOCKER.get(reasonCode);
+    if (blocker) blockers.add(blocker);
+  }
+  return [...blockers].toSorted(compareText);
+};
+
+export const isSuperAccess = (node) => qualifierExpression(node)?.kind === SyntaxKind.SuperKeyword;
+
+export const isInTypeQuery = (node) => {
+  let current = node.parent;
+  while (current) {
+    if (isTypeQueryNode(current)) return true;
+    if (isDeclaration(current)) return false;
+    current = current.parent;
+  }
+  return false;
+};
+
+export const matchesDirectTarget = (project, symbols, namespace, state, entry) => {
+  const directKeys = state.directTargetKeysByQuery.get(entry.query.id);
+  for (const symbol of symbols) {
+    let current = symbol;
+    const seen = new Set();
+    while (current && !seen.has(current)) {
+      seen.add(current);
+      for (const declaration of declarationsForSymbol(project, current)) {
+        if (directKeys.has(stableDeclarationKey(declaration, namespace))) return true;
+        for (const declaredNamespace of declarationNamespaces(declaration)) {
+          if (directKeys.has(stableDeclarationKey(declaration, declaredNamespace))) return true;
+        }
+      }
+      if ((current.flags & SymbolFlags.Alias) === 0) break;
+      const aliased = project.checker.getAliasedSymbol(current);
+      if (project.checker.isUnknownSymbol(aliased) || aliased === current) break;
+      current = aliased;
+    }
+  }
+  return false;
 };

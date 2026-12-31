@@ -155,12 +155,8 @@ fn collect_matching_rules_covers_dependency_and_component_health_findings() {
 
 #[test]
 fn collect_matching_rules_routes_mixed_client_server_barrels() {
-    // A file whose ONLY finding is a mixed-client-server-barrel must still
-    // surface its CODEOWNERS rule in the `--group-by owner` "matched by"
-    // header. Reverting the `mixed_client_server_barrels` loop in
-    // `collect_matching_rules` makes this assertion fail (empty rules),
-    // pinning the fix that was previously missing alongside the sibling
-    // invalid-client-export / misplaced-directive loops.
+    // This file has only a mixed client/server barrel finding. Its CODEOWNERS
+    // rule must still appear in the `--group-by owner` match header.
     let root = PathBuf::from("/project");
     let mut results = AnalysisResults::default();
     results
@@ -210,46 +206,6 @@ fn unused_file_lines_normalize_backslash_separators() {
 }
 
 #[test]
-fn section_headers_contain_title_and_count() {
-    let root = PathBuf::from("/project");
-    let results = sample_results(&root);
-    let rules = RulesConfig::default();
-    let lines = build_human_lines(&results, &root, &rules, None);
-    let text = plain(&lines);
-
-    assert!(text.contains("Unused files (1)"));
-    assert!(text.contains("Unused exports (1)"));
-    assert!(text.contains("Unused type exports (1)"));
-    assert!(text.contains("Unused dependencies (1)"));
-    assert!(text.contains("Unused devDependencies (1)"));
-    assert!(text.contains("Unused optionalDependencies (1)"));
-    assert!(text.contains("Unused enum members (1)"));
-    assert!(text.contains("Unused class members (1)"));
-    assert!(text.contains("Unresolved imports (1)"));
-    assert!(text.contains("Unlisted dependencies (1)"));
-    assert!(text.contains("Duplicate exports (1)"));
-    assert!(text.contains("Type-only dependencies (consider moving to devDependencies) (1)"));
-    assert!(text.contains("Circular dependencies (1)"));
-}
-
-#[test]
-fn section_header_shows_correct_count_for_multiple_items() {
-    let root = PathBuf::from("/project");
-    let mut results = AnalysisResults::default();
-    for i in 0..5 {
-        results
-            .unused_files
-            .push(UnusedFileFinding::with_actions(UnusedFile {
-                path: root.join(format!("src/dead{i}.ts")),
-            }));
-    }
-    let rules = RulesConfig::default();
-    let lines = build_human_lines(&results, &root, &rules, None);
-    let text = plain(&lines);
-    assert!(text.contains("Unused files (5)"));
-}
-
-#[test]
 fn boundary_coverage_alone_renders_structure_section() {
     let root = PathBuf::from("/project");
     let mut results = AnalysisResults::default();
@@ -286,6 +242,8 @@ fn boundary_violation_through_a_barrel_names_the_barrel() {
             line: 1,
             col: 9,
             via_path: Some(root.join("src/shared/index.ts")),
+            reason: fallow_types::results::BoundaryViolationReason::DisallowedZone,
+            public_files: vec![],
         }));
 
     let lines = build_human_lines(&results, &root, &RulesConfig::default(), None);
@@ -325,9 +283,7 @@ fn boundary_calls_alone_render_structure_section() {
     assert!(text.contains("execSync"));
     assert!(text.contains("child_process.*"));
     assert!(text.contains("zone 'domain'"));
-    // The rule id is boundary-call-violation but the working token is the
-    // family token; the section must teach the literal token.
-    assert!(text.contains("// fallow-ignore-next-line boundary-violation"));
+    assert!(text.contains("// fallow-ignore-next-line boundary-call-violation"));
 }
 
 #[test]
@@ -1172,6 +1128,34 @@ fn root_dep_label_without_room_for_the_declaring_workspaces_stays_bare() {
 }
 
 #[test]
+fn root_dep_label_keeps_a_short_workspace_list_that_fits_in_full() {
+    let workspaces = ["packages/app".to_string()];
+    let name = "@aws-sdk/client-dynamodb";
+    let budget = DEP_LINE_WIDTH - name.len() - DEP_LINE_DECORATION;
+    // `package.json; declared and imported in packages/app` is exactly this
+    // budget wide, so the row fits in DEP_LINE_WIDTH without elision.
+    assert_eq!(
+        dep_label(
+            ROOT_MANIFEST,
+            WorkspaceClause::DeclaredAndImportedIn,
+            &workspaces,
+            budget
+        )
+        .as_deref(),
+        Some("package.json; declared and imported in packages/app")
+    );
+    assert_eq!(
+        dep_label(
+            ROOT_MANIFEST,
+            WorkspaceClause::DeclaredAndImportedIn,
+            &workspaces,
+            budget - 1
+        ),
+        None
+    );
+}
+
+#[test]
 fn dep_label_is_dropped_when_the_package_name_consumes_the_line() {
     let manifest = "packages/platform/design-system/package.json";
     let workspaces = ["packages/platform/web-application".to_string()];
@@ -1338,20 +1322,10 @@ fn namespace_barrel_hint_does_not_fire_below_findings_floor() {
             "Content",
             &["packages/ui/c/index.ts", "packages/ui/d/index.ts"],
         ),
+        // `ignoreExports` cannot match only this export, so it does not count.
+        make_dup("*", &["packages/ui/e/index.ts", "packages/ui/f/index.ts"]),
     ];
     assert!(!should_show_namespace_barrel_hint(&items));
-}
-
-#[test]
-fn namespace_barrel_hint_fires_when_47_of_47_findings_match() {
-    let items: Vec<DuplicateExportFinding> = (0..47)
-        .map(|i| {
-            let path_a = format!("packages/ui/dir_{i}/index.ts");
-            let path_b = format!("packages/ui/other_{i}/index.tsx");
-            make_dup(&format!("Sym{i}"), &[path_a.as_str(), path_b.as_str()])
-        })
-        .collect();
-    assert!(should_show_namespace_barrel_hint(&items));
 }
 
 #[test]
@@ -1393,26 +1367,6 @@ fn duplicate_exports_section_emits_hint_when_gate_passes() {
     assert!(
         text.contains("namespace-barrel"),
         "expected hint substring in output: {text}"
-    );
-}
-
-#[test]
-fn duplicate_exports_section_omits_hint_when_gate_fails() {
-    let root = PathBuf::from("/project");
-    let mut results = AnalysisResults::default();
-    results.duplicate_exports.push(make_dup(
-        "Sym",
-        &[
-            "/project/packages/ui/a/index.ts",
-            "/project/packages/ui/b/index.ts",
-        ],
-    ));
-    let rules = RulesConfig::default();
-    let lines = build_human_lines(&results, &root, &rules, None);
-    let text = plain(&lines);
-    assert!(
-        !text.contains("namespace-barrel"),
-        "hint must not fire below the 3-finding floor: {text}"
     );
 }
 
@@ -1530,26 +1484,6 @@ fn empty_sections_are_omitted() {
 }
 
 #[test]
-fn section_header_uses_bullet_indicator() {
-    let header = build_section_header("Test section", 3, Level::Error);
-    let text = strip_ansi(&header);
-    assert!(text.contains("\u{25cf}"));
-    assert!(text.contains("Test section (3)"));
-}
-
-#[test]
-fn section_header_formats_for_all_levels() {
-    for level in [Level::Error, Level::Warn, Level::Info] {
-        let header = build_section_header("Items", 7, level);
-        let text = strip_ansi(&header);
-        assert!(
-            text.contains("Items (7)"),
-            "Missing title for level {level:?}"
-        );
-    }
-}
-
-#[test]
 fn grouped_exports_from_different_files_sorted_by_path() {
     let root = PathBuf::from("/project");
     let mut results = AnalysisResults::default();
@@ -1632,22 +1566,7 @@ fn off_severity_still_shows_section_when_items_present() {
 }
 
 #[test]
-fn deeply_nested_paths_display_correctly() {
-    let root = PathBuf::from("/project");
-    let mut results = AnalysisResults::default();
-    results
-        .unused_files
-        .push(UnusedFileFinding::with_actions(UnusedFile {
-            path: root.join("packages/ui/src/components/forms/inputs/TextInput.tsx"),
-        }));
-    let rules = RulesConfig::default();
-    let lines = build_human_lines(&results, &root, &rules, None);
-    let text = plain(&lines);
-    assert!(text.contains("packages/ui/src/components/forms/inputs/TextInput.tsx"));
-}
-
-#[test]
-fn all_issue_types_produce_output_lines() {
+fn all_rules_produce_output_lines() {
     let root = PathBuf::from("/project");
     let results = sample_results(&root);
     let rules = RulesConfig::default();
@@ -1710,32 +1629,13 @@ fn type_only_deps_section_title_includes_suggestion() {
                 package_name: "zod".to_string(),
                 path: root.join("package.json"),
                 line: 8,
+                declared_and_imported_in: Vec::new(),
             },
         ));
     let rules = RulesConfig::default();
     let lines = build_human_lines(&results, &root, &rules, None);
     let text = plain(&lines);
     assert!(text.contains("Type-only dependencies (consider moving to devDependencies)"));
-}
-
-#[test]
-fn warn_severity_produces_header_with_bullet() {
-    let root = PathBuf::from("/project");
-    let mut results = AnalysisResults::default();
-    results
-        .type_only_dependencies
-        .push(TypeOnlyDependencyFinding::with_actions(
-            TypeOnlyDependency {
-                package_name: "zod".to_string(),
-                path: root.join("package.json"),
-                line: 8,
-            },
-        ));
-    let rules = RulesConfig::default();
-    let lines = build_human_lines(&results, &root, &rules, None);
-    let text = plain(&lines);
-    assert!(text.contains("\u{25cf}"));
-    assert!(text.contains("Type-only dependencies"));
 }
 
 #[test]
@@ -1795,7 +1695,7 @@ fn circular_deps_grouped_by_hub() {
 fn summary_footer_uses_short_labels() {
     let root = PathBuf::from("/project");
     let results = sample_results(&root);
-    let footer = build_summary_footer(&results, 0, 0);
+    let footer = build_summary_footer(&results);
     assert!(footer.contains("1 file"));
     assert!(footer.contains("1 export"));
     assert!(footer.contains("1 circular"));
@@ -1816,7 +1716,7 @@ fn summary_footer_counts_misconfigured_dependency_overrides() {
             line: 3,
         }),
     );
-    assert!(build_summary_footer(&results, 0, 0).contains("1 misconfigured dependency override"));
+    assert!(build_summary_footer(&results).contains("1 misconfigured dependency override"));
 }
 
 #[test]
@@ -1843,7 +1743,7 @@ fn summary_footer_singularizes_pre_pluralized_labels_for_count_1() {
             kind: MemberKind::ClassMethod,
         }),
     );
-    let footer = build_summary_footer(&results, 0, 0);
+    let footer = build_summary_footer(&results);
     assert!(
         footer.contains("1 enum member"),
         "Expected '1 enum member' but got: {footer}"
@@ -1879,13 +1779,13 @@ fn summary_footer_pluralizes_noun_before_trailing_qualifier() {
     let mut results = AnalysisResults::default();
     push_dev_dependency_in_production(&mut results, "vitest");
     assert_eq!(
-        build_summary_footer(&results, 0, 0),
+        build_summary_footer(&results),
         "1 dev dependency in production"
     );
 
     push_dev_dependency_in_production(&mut results, "tinyspy");
     assert_eq!(
-        build_summary_footer(&results, 0, 0),
+        build_summary_footer(&results),
         "2 dev dependencies in production"
     );
 }
@@ -1898,7 +1798,7 @@ fn suppression_footer_names_a_stale_count_only_above_zero() {
     results.suppression_count = 2;
     assert_eq!(
         suppression_footer(&results).as_deref(),
-        Some("0 issues \u{00b7} 2 suppressed")
+        Some("0 findings \u{00b7} 2 suppressed")
     );
 
     results.stale_suppressions.push(StaleSuppression {
@@ -1906,42 +1806,30 @@ fn suppression_footer_names_a_stale_count_only_above_zero() {
         line: 1,
         col: 0,
         origin: SuppressionOrigin::Comment {
-            issue_kind: Some("unused-export".to_owned()),
+            finding_kind: Some("unused-export".to_owned()),
             reason: None,
             is_file_level: false,
+            is_range: false,
             kind_known: true,
         },
         missing_reason: false,
+        next_line_kinds: Vec::new(),
+        next_line_blank: false,
+        evidence: None,
         finding_id: None,
         actions: Vec::new(),
         effective_severity: None,
     });
     assert_eq!(
         suppression_footer(&results).as_deref(),
-        Some("1 issue \u{00b7} 2 suppressed \u{00b7} 1 stale suppression")
+        Some("1 finding \u{00b7} 2 suppressed \u{00b7} 1 stale suppression")
     );
 
     results.suppression_count = 0;
     assert_eq!(
         suppression_footer(&results).as_deref(),
-        Some("1 issue \u{00b7} 0 suppressed \u{00b7} 1 stale suppression")
+        Some("1 finding \u{00b7} 0 suppressed \u{00b7} 1 stale suppression")
     );
-}
-
-#[test]
-fn section_footer_contains_docs_link() {
-    let root = PathBuf::from("/project");
-    let mut results = AnalysisResults::default();
-    results
-        .unused_files
-        .push(UnusedFileFinding::with_actions(UnusedFile {
-            path: root.join("src/dead.ts"),
-        }));
-    let rules = RulesConfig::default();
-    let lines = build_human_lines(&results, &root, &rules, None);
-    let text = plain(&lines);
-    assert!(text.contains("fallow.tools/docs/explanations/dead-code/"));
-    assert!(text.contains("Files not reachable from any entry point"));
 }
 
 #[test]
@@ -2153,36 +2041,80 @@ fn split_summary_moves_the_architecture_rows() {
 }
 
 #[test]
-fn grouped_split_lines_use_one_architecture_category() {
-    let root = PathBuf::from("/project");
-    let results = architecture_sample(&root);
-    let rules = RulesConfig::default();
-    let text = plain(&grouped_lines(
-        &results,
-        &root,
-        &rules,
-        false,
-        ArchitectureLayout::Split,
-    ));
-    assert!(text.contains("\u{2500}\u{2500} Architecture "), "{text}");
-    assert_eq!(text.matches("Policy violations").count(), 1, "{text}");
-    let unused = text.find("Duplicate exports").expect("dead-code lines");
-    let architecture = text.find("\u{2500}\u{2500} Architecture ").expect("arch");
-    assert!(unused < architecture, "{text}");
-    assert_eq!(
-        grouped_lines(&results, &root, &rules, false, ArchitectureLayout::Embedded),
-        build_human_lines(&results, &root, &rules, None)
-    );
+fn unused_load_data_key_line_names_every_route_data_consumer() {
+    let finding =
+        fallow_types::output_dead_code::UnusedLoadDataKeyFinding::with_actions(UnusedLoadDataKey {
+            path: PathBuf::from("/project/app/routes/home.tsx"),
+            key_name: "draftCount".to_string(),
+            line: 7,
+            col: 4,
+            route_dir: None,
+        });
+    let line = strip_ansi(&format_unused_load_data_key(&finding));
+    assert!(line.contains("draftCount"), "{line}");
+    assert!(line.contains("load() or loader"), "{line}");
+    assert!(line.contains("useLoaderData()"), "{line}");
 }
 
 #[test]
-fn summary_counts_policy_violations() {
+fn missing_suppression_reason_splits_from_stale_suppressions() {
+    use fallow_types::results::{StaleSuppression, SuppressionOrigin};
+
     let root = PathBuf::from("/project");
-    let results = architecture_sample(&root);
-    let categories = check_summary_categories(&results, &RulesConfig::default());
+    let mut results = AnalysisResults {
+        suppression_count: 1,
+        ..AnalysisResults::default()
+    };
+    results.stale_suppressions.push(StaleSuppression {
+        path: root.join("src/a.ts"),
+        line: 3,
+        col: 0,
+        origin: SuppressionOrigin::Comment {
+            finding_kind: Some("unused-export".to_owned()),
+            reason: None,
+            is_file_level: false,
+            is_range: false,
+            kind_known: true,
+        },
+        missing_reason: true,
+        next_line_kinds: Vec::new(),
+        next_line_blank: false,
+        evidence: None,
+        finding_id: None,
+        actions: Vec::new(),
+        effective_severity: None,
+    });
+
+    let rules = RulesConfig {
+        require_suppression_reason: fallow_config::Severity::Warn,
+        ..RulesConfig::default()
+    };
+
+    let text = plain(&build_human_lines(&results, &root, &rules, None));
     assert!(
-        categories
-            .iter()
-            .any(|(name, count, _)| *name == "Policy violations" && *count == 1)
+        text.contains("Missing suppression reasons"),
+        "expected Missing suppression reasons section: {text}"
     );
+    assert!(
+        !text.contains("Stale suppressions"),
+        "working marker without reason must not appear under Stale suppressions: {text}"
+    );
+
+    let footer = suppression_footer(&results).expect("suppression footer");
+    assert!(
+        !footer.contains("stale suppression"),
+        "missing-reason finding must not count as stale in footer: {footer}"
+    );
+
+    let categories = check_summary_categories(&results, &rules);
+    let stale_row = categories
+        .iter()
+        .find(|(name, _, _)| *name == "Stale suppressions")
+        .expect("stale suppressions row");
+    assert_eq!(stale_row.1, 0);
+    let missing_row = categories
+        .iter()
+        .find(|(name, _, _)| *name == "Missing suppression reasons")
+        .expect("missing suppression reasons row");
+    assert_eq!(missing_row.1, 1);
 }

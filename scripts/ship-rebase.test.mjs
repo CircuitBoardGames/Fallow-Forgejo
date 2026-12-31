@@ -5,13 +5,7 @@ import { delimiter, join, resolve } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
-import {
-  changelogProblems,
-  duplicateSubsections,
-  keepBothSides,
-  movedEntries,
-  takeBaseCacheVersions,
-} from "./ship-rebase.mjs";
+import { takeBaseCacheVersions } from "./ship-rebase.mjs";
 import {
   diffHunks,
   ownHunkProblems,
@@ -22,22 +16,6 @@ import {
 import { createShipRepo } from "./ship-test-repo.mjs";
 
 const SCRIPT = fileURLToPath(new URL("./ship-rebase.mjs", import.meta.url));
-
-const changelog = (...entries) =>
-  [
-    "# Changelog",
-    "",
-    "## [Unreleased]",
-    "",
-    "### Added",
-    "",
-    ...entries,
-    "",
-    "## [1.0.0]",
-    "",
-    "- First release.",
-    "",
-  ].join("\n");
 
 const cacheSource = (version) => `pub const GRAPH_CACHE_VERSION: u32 = ${version};\n`;
 const schemaSource = (version) => `pub const CHECK_SCHEMA_VERSION: u32 = ${version};\n`;
@@ -97,98 +75,9 @@ const callerState = (repo) => ({
   rebase: rebaseInProgressIn(repo, repo.work),
 });
 
-test("a CHANGELOG conflict keeps the entries of both sides", (t) => {
-  const repo = forkRepo(t, {
-    base: { "CHANGELOG.md": changelog(), "src/lib.rs": cacheSource(1) },
-    onMain: (r) => r.commit("feat: main change", { "CHANGELOG.md": changelog("- Main entry.") }),
-    onBranch: (r) =>
-      r.commit("feat: branch change", {
-        "CHANGELOG.md": changelog("- Branch entry."),
-        "src/lib.rs": cacheSource(2),
-      }),
-  });
-
-  const result = shipRebase(repo);
-
-  assert.equal(result.status, 0, result.output);
-  const tip = newTipOf(result);
-  assert.equal(
-    fileAt(repo, tip, "CHANGELOG.md"),
-    changelog("- Main entry.", "- Branch entry.").trimEnd(),
-  );
-  assert.match(result.output, /Resolved conflicts at 1 stops of the rebase\./u);
-  assert.match(result.output, /CHANGELOG check: the rebase kept the lines of the branch/u);
-  assert.match(result.output, /the new entries of the branch are in the first release section/u);
-  assert.match(result.output, /src\/lib\.rs: GRAPH_CACHE_VERSION 1 -> 2/u);
-  assert.equal(repo.git("rev-parse", `${tip}^`), repo.git("rev-parse", "origin/main"));
-});
-
-test("a conflict outside CHANGELOG.md stops the rebase", (t) => {
-  const repo = forkRepo(t, {
-    base: { "CHANGELOG.md": changelog(), "src/value.txt": "base\n" },
-    onMain: (r) => r.commit("fix: main value", { "src/value.txt": "main\n" }),
-    onBranch: (r) => r.commit("fix: branch value", { "src/value.txt": "branch\n" }),
-  });
-
-  const result = shipRebase(repo);
-
-  assert.equal(result.status, 1, result.output);
-  assert.match(
-    result.output,
-    /STOP: feat: Conflicts outside CHANGELOG\.md, generated files and cache versions: src\/value\.txt/u,
-  );
-  const kept = keptWorktreeOf(result);
-  assert.match(readFileSync(join(kept, "src/value.txt"), "utf8"), /^<{7} /mu);
-  assert.equal(rebaseInProgressIn(repo, kept), true);
-});
-
-test("the CHANGELOG check finds a superseded entry that a keep-both resolution kept", (t) => {
-  const repo = forkRepo(t, {
-    base: { "CHANGELOG.md": changelog() },
-    onMain: (r) => r.commit("feat: main change", { "CHANGELOG.md": changelog("- Main entry.") }),
-    onBranch: (r) => {
-      r.commit("feat: first draft", { "CHANGELOG.md": changelog("- Draft entry.") });
-      r.commit("docs: final entry", { "CHANGELOG.md": changelog("- Final entry.") });
-    },
-  });
-
-  const result = shipRebase(repo, "--push");
-
-  assert.equal(result.status, 1, result.output);
-  assert.match(
-    result.output,
-    /Lines that the rebase added and the branch did not add:\n\s+- Draft entry\./u,
-  );
-  assert.doesNotMatch(result.output, /Pushed/u);
-  assert.notEqual(repo.git("rev-parse", "origin/feat"), newTipOf(result));
-});
-
-test("the CHANGELOG check finds a subsection that the resolution added two times", (t) => {
-  const withSections = (sections) => changelog().replace("## [1.0.0]", `${sections}\n\n## [1.0.0]`);
-  const repo = forkRepo(t, {
-    base: { "CHANGELOG.md": changelog() },
-    onMain: (r) =>
-      r.commit("fix: main fix", { "CHANGELOG.md": withSections("### Fixed\n\n- Main fix.") }),
-    onBranch: (r) =>
-      r.commit("fix: branch fix", {
-        "CHANGELOG.md": withSections(
-          "### Changed\n\n- Branch change.\n\n### Fixed\n\n- Branch fix.",
-        ),
-      }),
-  });
-
-  const result = shipRebase(repo);
-
-  assert.equal(result.status, 1, result.output);
-  assert.match(
-    result.output,
-    /Subsections that occur two times in the first release section:\n\s+### Fixed/u,
-  );
-});
-
 test("a cache bump that the base already made gets the base value + 1", (t) => {
   const repo = forkRepo(t, {
-    base: { "CHANGELOG.md": changelog(), "src/lib.rs": cacheSource(1) },
+    base: { "src/lib.rs": cacheSource(1) },
     onMain: (r) => r.commit("fix: main cache change", { "src/lib.rs": cacheSource(2) }),
     onBranch: (r) =>
       r.commit("fix: branch cache change", {
@@ -216,15 +105,15 @@ test("a cache bump that the base already made gets the base value + 1", (t) => {
 
 test("a conflict between two cache bumps takes the base value + 1", (t) => {
   const repo = forkRepo(t, {
-    base: { "CHANGELOG.md": changelog(), "src/lib.rs": cacheSource(1) },
+    base: { "src/lib.rs": cacheSource(1) },
     onMain: (r) => {
       r.commit("fix: first main cache change", { "src/lib.rs": cacheSource(2) });
       r.commit("fix: second main cache change", { "src/lib.rs": cacheSource(3) });
     },
     onBranch: (r) =>
       r.commit("fix: branch cache change", {
-        "CHANGELOG.md": changelog("- Branch entry."),
         "src/lib.rs": cacheSource(2),
+        "src/other.txt": "other\n",
       }),
   });
 
@@ -233,6 +122,7 @@ test("a conflict between two cache bumps takes the base value + 1", (t) => {
   assert.equal(result.status, 0, result.output);
   assert.equal(fileAt(repo, newTipOf(result), "src/lib.rs"), cacheSource(4).trimEnd());
   assert.match(result.output, /GRAPH_CACHE_VERSION 3 -> 4/u);
+  assert.match(result.output, /Resolved conflicts at 1 stops of the rebase\./u);
 });
 
 test("takeBaseCacheVersions keeps the base side of pure cache version blocks only", () => {
@@ -246,9 +136,94 @@ test("takeBaseCacheVersions keeps the base side of pure cache version blocks onl
   assert.equal(takeBaseCacheVersions(cacheSource(1)), null, "no conflict block");
 });
 
+// Stand-ins for `pnpm` and `npm`. Each call appends its arguments to
+// `calls.log`. `npm run generate:contracts` writes `output` to
+// docs/output-schema.json, or exits with 1 when `output` is null. Then it
+// runs the shell line `extra`.
+const generatorStubs = (repo, output, extra = "") => {
+  const bin = join(repo.root, "generator-bin");
+  const calls = join(repo.root, "calls.log");
+  mkdirSync(bin);
+  writeFileSync(join(bin, "pnpm"), `#!/bin/sh\necho "pnpm $*" >> '${calls}'\n`);
+  const generate =
+    output === null
+      ? "echo 'generator error' >&2; exit 1"
+      : `printf '%s\\n' '${output}' > docs/output-schema.json`;
+  writeFileSync(
+    join(bin, "npm"),
+    `#!/bin/sh\necho "npm $*" >> '${calls}'\n${generate}\n${extra}\n`,
+  );
+  chmodSync(join(bin, "pnpm"), 0o755);
+  chmodSync(join(bin, "npm"), 0o755);
+  return {
+    env: { PATH: `${bin}${delimiter}${process.env.PATH}` },
+    calls: () => (existsSync(calls) ? readFileSync(calls, "utf8") : ""),
+  };
+};
+
+const shipRebaseWith = (repo, stubs, ...args) =>
+  repo.runNode(SCRIPT, ["--branch", "feat", ...args], stubs.env);
+
+const REGENERATE_CALLS =
+  "pnpm install --frozen-lockfile\npnpm --dir editors/vscode install --frozen-lockfile\nnpm run generate:contracts\n";
+
+// Both sides change a different line of a generated file, so the merge and
+// the rebase have no conflict. The text merge of two generated outputs is
+// not the output of the merged source.
+const bothChangedGeneratedRepo = (t) =>
+  forkRepo(t, {
+    base: { "docs/output-schema.json": "a\nb\nc\nd\ne\n" },
+    onMain: (r) =>
+      r.commit("feat: main schema", { "docs/output-schema.json": "a\nb\nc\nd\nmain\n" }),
+    onBranch: (r) =>
+      r.commit("feat: branch schema", {
+        "docs/output-schema.json": "branch\nb\nc\nd\ne\n",
+        "src/other.txt": "other\n",
+      }),
+  });
+
+test("--if-needed --push regenerates a generated file that both sides change", (t) => {
+  const repo = bothChangedGeneratedRepo(t);
+  const stubs = generatorStubs(repo, '{"v":"regenerated"}');
+
+  const result = shipRebaseWith(repo, stubs, "--if-needed", "--push");
+
+  assert.equal(result.status, 0, result.output);
+  assert.match(result.output, /Generated files that the branch and the base both change/u);
+  assert.equal(stubs.calls(), REGENERATE_CALLS);
+  repo.git("fetch", "--quiet", "origin");
+  assert.equal(fileAt(repo, "origin/feat", "docs/output-schema.json"), '{"v":"regenerated"}');
+  assert.equal(fileAt(repo, "origin/feat", "src/other.txt"), "other");
+  assert.equal(
+    repo.git("log", "-1", "--format=%s", "origin/feat"),
+    "chore: regenerate the contract files after the rebase",
+  );
+  assert.match(result.output, new RegExp(`--head ${repo.git("rev-parse", "origin/feat")}\\n`, "u"));
+});
+
+test("a failed regeneration stops the push and keeps the worktree", (t) => {
+  const repo = bothChangedGeneratedRepo(t);
+  const stubs = generatorStubs(repo, null);
+  const oldTip = repo.git("rev-parse", "origin/feat");
+
+  const result = shipRebaseWith(repo, stubs, "--if-needed", "--push");
+
+  assert.equal(result.status, 1, result.output);
+  assert.match(result.output, /Regeneration failed: npm run generate:contracts \(exit 1\)/u);
+  assert.match(result.output, /generator error/u);
+  assert.doesNotMatch(result.output, /Pushed/u);
+  repo.git("fetch", "--quiet", "origin");
+  assert.equal(repo.git("rev-parse", "origin/feat"), oldTip);
+  const kept = keptWorktreeOf(result);
+  assert.equal(
+    readFileSync(join(kept, "docs/output-schema.json"), "utf8"),
+    "branch\nb\nc\nd\nmain\n",
+  );
+});
+
 test("a conflict in a generated file takes the base side and asks for a regeneration", (t) => {
   const repo = forkRepo(t, {
-    base: { "CHANGELOG.md": changelog(), "docs/output-schema.json": '{"v":1}\n' },
+    base: { "docs/output-schema.json": '{"v":1}\n' },
     onMain: (r) => r.commit("feat: main schema", { "docs/output-schema.json": '{"v":2}\n' }),
     onBranch: (r) =>
       r.commit("feat: branch schema", {
@@ -256,8 +231,9 @@ test("a conflict in a generated file takes the base side and asks for a regenera
         "src/other.txt": "other\n",
       }),
   });
+  const stubs = generatorStubs(repo, '{"v":"regenerated"}');
 
-  const result = shipRebase(repo, "--push");
+  const result = shipRebaseWith(repo, stubs, "--push");
 
   assert.equal(result.status, 1, result.output);
   assert.match(
@@ -265,59 +241,81 @@ test("a conflict in a generated file takes the base side and asks for a regenera
     /Generated files that took the base side and need a regeneration:\n\s+docs\/output-schema\.json/u,
   );
   assert.match(result.output, /npm run generate:contracts/u);
+  assert.equal(stubs.calls(), "");
   const kept = keptWorktreeOf(result);
   assert.equal(readFileSync(join(kept, "docs/output-schema.json"), "utf8"), '{"v":2}\n');
   assert.equal(readFileSync(join(kept, "src/other.txt"), "utf8"), "other\n");
-  assert.notEqual(repo.git("rev-parse", "origin/feat"), repo.git("-C", kept, "rev-parse", "HEAD"));
   assert.doesNotMatch(result.output, /Pushed/u);
 });
 
-test("a conflict with other lines next to a cache version stops the rebase", (t) => {
-  const repo = forkRepo(t, {
-    base: { "CHANGELOG.md": changelog(), "src/lib.rs": cacheSource(1) },
-    onMain: (r) =>
-      r.commit("fix: main cache change", { "src/lib.rs": `${cacheSource(2)}const A: u8 = 1;\n` }),
-    onBranch: (r) =>
-      r.commit("fix: branch cache change", { "src/lib.rs": `${cacheSource(2)}const A: u8 = 2;\n` }),
-  });
+test("a regeneration that changes a file outside the generated files stops the push", (t) => {
+  const repo = bothChangedGeneratedRepo(t);
+  const stubs = generatorStubs(repo, '{"v":"regenerated"}', "echo changed > src/other.txt");
+  const oldTip = repo.git("rev-parse", "origin/feat");
 
-  const result = shipRebase(repo);
+  const result = shipRebaseWith(repo, stubs, "--if-needed", "--push");
 
   assert.equal(result.status, 1, result.output);
-  assert.match(result.output, /cache versions: src\/lib\.rs/u);
+  assert.match(
+    result.output,
+    /Regeneration changed files that are not generated files:\n\s+src\/other\.txt/u,
+  );
+  repo.git("fetch", "--quiet", "origin");
+  assert.equal(repo.git("rev-parse", "origin/feat"), oldTip);
 });
 
-test("the cache version check reads constants of every unsigned integer type", (t) => {
-  const source = (version) =>
-    `pub(super) const AUDIT_BASE_SNAPSHOT_CACHE_VERSION: u8 = ${version};\n`;
+test("the script does not regenerate for a branch of another repository", (t) => {
+  const repo = bothChangedGeneratedRepo(t);
+  const stubs = generatorStubs(repo, '{"v":"regenerated"}');
+  const fork = join(repo.root, "origin.git");
+
+  const result = shipRebaseWith(repo, stubs, "--head-remote", fork, "--push");
+
+  assert.equal(result.status, 1, result.output);
+  assert.match(
+    result.output,
+    /The branch comes from .*origin\.git, so the script does not run its code\./u,
+  );
+  assert.equal(stubs.calls(), "");
+  assert.doesNotMatch(result.output, /Pushed/u);
+});
+
+test("a generated file conflict with a lost version bump does not regenerate", (t) => {
   const repo = forkRepo(t, {
-    base: { "CHANGELOG.md": changelog(), "src/audit.rs": source(1) },
-    onMain: (r) => r.commit("fix: main cache change", { "src/audit.rs": source(2) }),
+    base: { "docs/output-schema.json": '{"v":1}\n', "src/check.rs": schemaSource(1) },
+    onMain: (r) =>
+      r.commit("feat: main schema", {
+        "docs/output-schema.json": '{"v":2}\n',
+        "src/check.rs": schemaSource(2),
+      }),
     onBranch: (r) =>
-      r.commit("fix: branch cache change", {
-        "src/audit.rs": source(2),
-        "src/other.txt": "other\n",
+      r.commit("feat: branch schema", {
+        "docs/output-schema.json": '{"v":3}\n',
+        "src/check.rs": schemaSource(2),
       }),
   });
+  const stubs = generatorStubs(repo, '{"v":"regenerated"}');
 
-  const result = shipRebase(repo);
+  const result = shipRebaseWith(repo, stubs, "--push");
 
-  assert.equal(result.status, 0, result.output);
-  assert.equal(fileAt(repo, newTipOf(result), "src/audit.rs"), source(3).trimEnd());
+  assert.equal(result.status, 1, result.output);
+  assert.match(result.output, /Generated files that took the base side/u);
+  assert.match(result.output, /Version changes that the rebase lost/u);
+  assert.match(result.output, /Fix the other problems first\./u);
+  assert.equal(stubs.calls(), "");
+  assert.doesNotMatch(result.output, /Pushed/u);
 });
 
-// `feat` adds an entry, `main` adds another entry, and then `feat` merges
-// `main`. `inMerge` changes the work tree before the merge commit.
+// `feat` and `main` each change a file, and then `feat` merges `main`.
+// `inMerge` changes the work tree before the merge commit.
 const mergedRepo = (t, inMerge) => {
   const repo = forkRepo(t, {
-    base: { "CHANGELOG.md": changelog(), "src/b.txt": "b\n" },
-    onMain: (r) => r.commit("feat: main change", { "CHANGELOG.md": changelog("- Main entry.") }),
-    onBranch: (r) =>
-      r.commit("feat: branch change", { "CHANGELOG.md": changelog("- Branch entry.") }),
+    base: { "src/b.txt": "b\n" },
+    onMain: (r) => r.commit("feat: main change", { "src/main.txt": "main\n" }),
+    onBranch: (r) => r.commit("feat: branch change", { "src/branch.txt": "branch\n" }),
   });
   repo.git("switch", "--quiet", "feat");
-  assert.throws(() => repo.git("merge", "--quiet", "--no-edit", "main"));
-  repo.write("CHANGELOG.md", changelog("- Main entry.", "- Branch entry."));
+  repo.git("merge", "--quiet", "--no-ff", "--no-commit", "main");
   inMerge(repo);
   repo.git("add", "--all");
   repo.git("commit", "--quiet", "--no-edit");
@@ -348,7 +346,7 @@ test("the tree check finds a change that the branch made in a merge commit", (t)
 // `onBranch` adds more commits after the two value commits.
 const skippedCommitRepo = (t, onBranch) =>
   forkRepo(t, {
-    base: { "CHANGELOG.md": changelog(), "src/value.txt": "1\n" },
+    base: { "src/value.txt": "1\n" },
     onMain: (r) => r.commit("fix: value 2 on main", { "src/value.txt": "2\n" }),
     onBranch: (r) => {
       r.commit("fix: value 2", { "src/value.txt": "2\n" });
@@ -387,203 +385,6 @@ test("the tree check fails a path where the merge conflicts on a branch with a m
   );
 });
 
-test("a branch with a clean merge commit passes the tree check", (t) => {
-  const repo = mergedRepo(t, () => {});
-
-  const result = shipRebase(repo);
-
-  assert.equal(result.status, 0, result.output);
-  assert.equal(
-    fileAt(repo, newTipOf(result), "CHANGELOG.md"),
-    changelog("- Main entry.", "- Branch entry.").trimEnd(),
-  );
-});
-
-test("the CHANGELOG check finds an entry that the branch changed in a merge commit", (t) => {
-  const repo = mergedRepo(t, (r) =>
-    r.write("CHANGELOG.md", changelog("- Main entry.", "- Branch entry, reworded.")),
-  );
-
-  const result = shipRebase(repo);
-
-  assert.equal(result.status, 1, result.output);
-  assert.match(
-    result.output,
-    /Lines that the branch added and the rebase lost:\n\s+- Branch entry, reworded\./u,
-  );
-  assert.match(
-    result.output,
-    /Lines that the rebase added and the branch did not add:\n\s+- Branch entry\./u,
-  );
-});
-
-test("the CHANGELOG check finds an entry that the branch replaced and the resolution kept", (t) => {
-  const repo = forkRepo(t, {
-    base: { "CHANGELOG.md": changelog("- Old entry.") },
-    onMain: (r) =>
-      r.commit("feat: main change", {
-        "CHANGELOG.md": changelog("- Main entry.", "- Old entry."),
-      }),
-    onBranch: (r) => r.commit("docs: new entry", { "CHANGELOG.md": changelog("- New entry.") }),
-  });
-
-  const result = shipRebase(repo);
-
-  assert.equal(result.status, 1, result.output);
-  assert.match(
-    result.output,
-    /Lines that the branch removed and the rebase kept:\n\s+- Old entry\./u,
-  );
-});
-
-// A release on `main` puts a version heading under `## [Unreleased]`, so
-// the entries above it move into the released version.
-const release = (text) => text.replace("## [Unreleased]\n\n", "## [Unreleased]\n\n## [1.1.0]\n\n");
-
-const MOVED =
-  /Entries of the branch that moved out of the first release section:\n\s+- Branch entry\./u;
-const MOVE_BY_HAND =
-  /The temporary worktree \S+ holds the rebased branch\. To fix it, work in that worktree:\n\s+1\. Move these entries to the first release section of CHANGELOG\.md and commit the change\./u;
-
-test("the script stops when a clean rebase moves a branch entry into a release", (t) => {
-  const repo = forkRepo(t, {
-    base: { "CHANGELOG.md": changelog("- Old entry.") },
-    onMain: (r) =>
-      r.commit("chore: release 1.1.0", { "CHANGELOG.md": release(changelog("- Old entry.")) }),
-    onBranch: (r) =>
-      r.commit("feat: branch change", {
-        "CHANGELOG.md": changelog("- Old entry.", "- Branch entry."),
-      }),
-  });
-
-  const oldTip = repo.git("rev-parse", "origin/feat");
-
-  const result = shipRebase(repo, "--push");
-
-  assert.equal(result.status, 1, result.output);
-  assert.match(result.output, /Resolved conflicts at 0 stops of the rebase\./u);
-  assert.match(result.output, MOVED);
-  assert.match(result.output, MOVE_BY_HAND);
-  assert.equal(
-    repo.git("-C", keptWorktreeOf(result), "log", "-1", "--format=%s"),
-    "feat: branch change",
-  );
-  repo.git("fetch", "--quiet", "origin");
-  assert.equal(repo.git("rev-parse", "origin/feat"), oldTip);
-});
-
-test("the printed recovery steps for a moved entry lead to a passing run", (t) => {
-  const repo = forkRepo(t, {
-    base: { "CHANGELOG.md": changelog("- Old entry.") },
-    onMain: (r) =>
-      r.commit("chore: release 1.1.0", { "CHANGELOG.md": release(changelog("- Old entry.")) }),
-    onBranch: (r) =>
-      r.commit("feat: branch change", {
-        "CHANGELOG.md": changelog("- Old entry.", "- Branch entry."),
-      }),
-  });
-  const oldTip = repo.git("rev-parse", "origin/feat");
-
-  const failed = shipRebase(repo, "--push");
-
-  assert.equal(failed.status, 1, failed.output);
-  const rebasedTip = newTipOf(failed);
-  const kept = keptWorktreeOf(failed);
-  assert.equal(repo.git("-C", kept, "rev-parse", "HEAD"), rebasedTip);
-  assert.match(failed.output, new RegExp(`git -C ${kept} diff ${rebasedTip} HEAD`, "u"));
-  const push = failed.output.match(/^\s*git -C (\S+) (push \S+ \S+ \S+)$/mu);
-  assert.notEqual(push, null, failed.output);
-  assert.equal(push[1], kept);
-  assert.equal(
-    push[2],
-    `push --force-with-lease=refs/heads/feat:${oldTip} origin HEAD:refs/heads/feat`,
-  );
-  const fixed = fileAt(repo, rebasedTip, "CHANGELOG.md")
-    .replace("- Branch entry.\n", "")
-    .replace("## [Unreleased]\n\n", "## [Unreleased]\n\n### Added\n\n- Branch entry.\n\n");
-  writeFileSync(join(kept, "CHANGELOG.md"), `${fixed}\n`);
-  repo.git("-C", kept, "commit", "--quiet", "-am", "docs: move the branch entry back");
-  const fixedTip = repo.git("-C", kept, "rev-parse", "HEAD");
-  repo.git("-C", kept, ...push[2].split(" "));
-  const remove = failed.output.match(/^\s*git -C (\S+) (worktree remove --force \S+)$/mu);
-  assert.notEqual(remove, null, failed.output);
-  repo.git("-C", remove[1], ...remove[2].split(" "));
-
-  const rerun = shipRebase(repo, "--push");
-
-  assert.equal(rerun.status, 0, rerun.output);
-  assert.match(rerun.output, /The branch is already on origin\/main\. Nothing to push\./u);
-  repo.git("fetch", "--quiet", "origin");
-  assert.equal(repo.git("rev-parse", "origin/feat"), fixedTip);
-  assert.deepEqual(worktreePaths(repo), [repo.work]);
-});
-
-const OTHER_PROBLEMS_FIRST =
-  /Fix the other problems first\. After a push of the result, the next run cannot find them, because it compares the pushed result with itself\./u;
-
-// A moved entry is not the only problem, so a push of HEAD would hide the
-// other problem from the next run. The script must not print the push.
-const assertNoRecoverySteps = (result) => {
-  assert.equal(result.status, 1, result.output);
-  assert.match(result.output, MOVED);
-  assert.match(result.output, OTHER_PROBLEMS_FIRST);
-  assert.doesNotMatch(result.output, MOVE_BY_HAND);
-  assert.doesNotMatch(result.output, /push --force-with-lease/u);
-  assert.doesNotMatch(result.output, /Run the script again/u);
-};
-
-test("a moved entry with a lost version bump prints no push command", (t) => {
-  const repo = forkRepo(t, {
-    base: { "CHANGELOG.md": changelog("- Old entry."), "src/check.rs": schemaSource(1) },
-    onMain: (r) =>
-      r.commit("chore: release 1.1.0", {
-        "CHANGELOG.md": release(changelog("- Old entry.")),
-        "src/check.rs": schemaSource(2),
-      }),
-    onBranch: (r) =>
-      r.commit("feat: branch change", {
-        "CHANGELOG.md": changelog("- Old entry.", "- Branch entry."),
-        "src/check.rs": schemaSource(2),
-      }),
-  });
-
-  const result = shipRebase(repo, "--push");
-
-  assertNoRecoverySteps(result);
-  assert.match(
-    result.output,
-    /Version changes that the rebase lost:\n\s+src\/check\.rs: CHECK_SCHEMA_VERSION 1 -> 2/u,
-  );
-});
-
-test("a moved entry with a tree check difference prints no push command", (t) => {
-  const repo = forkRepo(t, {
-    base: { "CHANGELOG.md": changelog("- Old entry."), "src/b.txt": "b\n" },
-    onMain: (r) =>
-      r.commit("chore: release 1.1.0", { "CHANGELOG.md": release(changelog("- Old entry.")) }),
-    onBranch: (r) => {
-      r.commit("feat: branch change", {
-        "CHANGELOG.md": changelog("- Old entry.", "- Branch entry."),
-      });
-      r.git("switch", "--quiet", "-c", "side", "HEAD^");
-      r.commit("feat: side change", { "src/side.txt": "side\n" });
-      r.git("switch", "--quiet", "feat");
-      r.git("merge", "--quiet", "--no-ff", "--no-commit", "side");
-      r.write("src/b.txt", "b edited in the merge\n");
-      r.git("add", "--all");
-      r.git("commit", "--quiet", "--no-edit");
-    },
-  });
-
-  const result = shipRebase(repo, "--push");
-
-  assertNoRecoverySteps(result);
-  assert.match(
-    result.output,
-    /Paths where the rebase result differs from a merge of the branch into origin\/main:\n\s+src\/b\.txt/u,
-  );
-});
-
 test("shellCommand quotes each argument that the shell would read", () => {
   const args = ["push", "--force-with-lease=refs/heads/a$b;c:1f", "origin", "HEAD:refs/heads/it's"];
   const command = shellCommand(args);
@@ -596,85 +397,9 @@ test("shellCommand quotes each argument that the shell would read", () => {
   assert.deepEqual(echoed.trimEnd().split("\n"), args);
 });
 
-test("the script stops when a keep-both resolution puts a branch entry in a release", (t) => {
-  const withTop = (top) => changelog().replace("## [Unreleased]\n\n", `## [Unreleased]\n\n${top}`);
-  const repo = forkRepo(t, {
-    base: { "CHANGELOG.md": changelog() },
-    onMain: (r) => r.commit("chore: release 1.1.0", { "CHANGELOG.md": release(changelog()) }),
-    onBranch: (r) =>
-      r.commit("fix: branch fix", { "CHANGELOG.md": withTop("### Fixed\n\n- Branch entry.\n\n") }),
-  });
-
-  const result = shipRebase(repo);
-
-  assert.equal(result.status, 1, result.output);
-  assert.match(result.output, /Resolved conflicts at 1 stops of the rebase\./u);
-  assert.match(result.output, MOVED);
-  assert.match(result.output, MOVE_BY_HAND);
-});
-
-test("movedEntries compares the entries that the branch adds to the first section", () => {
-  const text = (unreleased, released = []) =>
-    [
-      "# Changelog",
-      "",
-      "## [Unreleased]",
-      "",
-      ...unreleased,
-      "",
-      "## [1.1.0]",
-      "",
-      ...released,
-      "",
-    ].join("\n");
-  const oldTipText = text(["- Same.", "- Branch."], ["- Old release note."]);
-  const added = ["- Branch.", "- Old release note.", "- Same."];
-
-  assert.deepEqual(
-    movedEntries({
-      added,
-      oldTipText,
-      baseText: text(["- Same."]),
-      newTipText: text(["- Same.", "- Same.", "- Branch."], ["- Old release note."]),
-    }),
-    [],
-  );
-  assert.deepEqual(
-    movedEntries({
-      added,
-      oldTipText,
-      baseText: text(["- Same."]),
-      newTipText: text(["- Same.", "- Branch."], ["- Same.", "- Old release note."]),
-    }),
-    ["- Same."],
-  );
-  assert.deepEqual(
-    movedEntries({
-      added,
-      oldTipText,
-      baseText: text([]),
-      newTipText: text([], ["- Same.", "- Branch.", "- Old release note."]),
-    }),
-    ["- Same.", "- Branch."],
-  );
-});
-
-test("changelogProblems reports each kind of line difference", () => {
-  const before = { added: ["- Added.", "- Lost."], removed: ["- Replaced."] };
-  const after = { added: ["- Added.", "- Extra."], removed: ["- Base line."] };
-
-  assert.deepEqual(changelogProblems(before, after), [
-    "Lines that the branch added and the rebase lost:\n    - Lost.",
-    "Lines that the rebase added and the branch did not add:\n    - Extra.",
-    "Base lines that the rebase removed:\n    - Base line.",
-    "Lines that the branch removed and the rebase kept:\n    - Replaced.",
-  ]);
-  assert.deepEqual(changelogProblems(before, before), []);
-});
-
 test("the rebase ignores a recorded rerere resolution", (t) => {
   const repo = forkRepo(t, {
-    base: { "CHANGELOG.md": changelog(), "src/value.txt": "base\n" },
+    base: { "src/value.txt": "base\n" },
     onMain: (r) => r.commit("fix: main value", { "src/value.txt": "main\n" }),
     onBranch: (r) =>
       r.commit("fix: branch value", {
@@ -706,12 +431,7 @@ test("the rebase ignores a recorded rerere resolution", (t) => {
 });
 
 test("--push updates the branch with a lease on the old tip", (t) => {
-  const repo = forkRepo(t, {
-    base: { "CHANGELOG.md": changelog() },
-    onMain: (r) => r.commit("feat: main change", { "CHANGELOG.md": changelog("- Main entry.") }),
-    onBranch: (r) =>
-      r.commit("feat: branch change", { "CHANGELOG.md": changelog("- Branch entry.") }),
-  });
+  const repo = divergedRepo(t);
 
   const result = shipRebase(repo, "--push");
 
@@ -731,33 +451,8 @@ test("--push updates the branch with a lease on the old tip", (t) => {
   );
 });
 
-test("--pr --push prints a wait command with the pull request number", (t) => {
-  const repo = forkRepo(t, {
-    base: { "CHANGELOG.md": changelog() },
-    onMain: (r) => r.commit("feat: main change", { "CHANGELOG.md": changelog("- Main entry.") }),
-    onBranch: (r) =>
-      r.commit("feat: branch change", { "CHANGELOG.md": changelog("- Branch entry.") }),
-  });
-
-  const result = repo.runNode(SCRIPT, ["--pr", "12", "--push"], sameRepoGh(repo));
-
-  assert.equal(result.status, 0, result.output);
-  assert.match(
-    result.output,
-    new RegExp(
-      `\\n  node scripts/ship-wait-checks\\.mjs --pr 12 --head ${newTipOf(result)}\\n`,
-      "u",
-    ),
-  );
-});
-
 test("--push fails when the remote branch moved after the fetch", (t) => {
-  const repo = forkRepo(t, {
-    base: { "CHANGELOG.md": changelog() },
-    onMain: (r) => r.commit("feat: main change", { "CHANGELOG.md": changelog("- Main entry.") }),
-    onBranch: (r) =>
-      r.commit("feat: branch change", { "CHANGELOG.md": changelog("- Branch entry.") }),
-  });
+  const repo = divergedRepo(t);
   // Someone else pushes to `feat` between the fetch and the push of the
   // script. The script adds a worktree at the fetched tip after the fetch,
   // so a post-checkout hook that runs one time moves the remote branch.
@@ -791,31 +486,17 @@ test("--push fails when the remote branch moved after the fetch", (t) => {
   assert.match(result.output, new RegExp(`git -C ${kept} push --force-with-lease=`, "u"));
 });
 
-// A branch that conflicts only in CHANGELOG.md.
-const changelogConflictRepo = (t) =>
+// `main` and `feat` each change another file, so the rebase has no conflict.
+const divergedRepo = (t) =>
   forkRepo(t, {
-    base: { "CHANGELOG.md": changelog() },
-    onMain: (r) => r.commit("feat: main change", { "CHANGELOG.md": changelog("- Main entry.") }),
-    onBranch: (r) =>
-      r.commit("feat: branch change", { "CHANGELOG.md": changelog("- Branch entry.") }),
+    base: { "src/base.txt": "base\n" },
+    onMain: (r) => r.commit("feat: main change", { "src/main.txt": "main\n" }),
+    onBranch: (r) => r.commit("feat: branch change", { "src/branch.txt": "branch\n" }),
   });
-
-test("a passing run keeps the caller checkout and removes its worktree", (t) => {
-  const repo = changelogConflictRepo(t);
-  const before = callerState(repo);
-
-  const result = shipRebase(repo);
-
-  assert.equal(result.status, 0, result.output);
-  assert.deepEqual(callerState(repo), before);
-  assert.equal(before.branch, "main");
-  assert.deepEqual(worktreePaths(repo), [repo.work]);
-  assert.doesNotMatch(result.output, /HEAD is detached/u);
-});
 
 test("a conflict stop keeps the caller checkout and leaves the rebase in a kept worktree", (t) => {
   const repo = forkRepo(t, {
-    base: { "CHANGELOG.md": changelog(), "src/value.txt": "base\n" },
+    base: { "src/value.txt": "base\n" },
     onMain: (r) => r.commit("fix: main value", { "src/value.txt": "main\n" }),
     onBranch: (r) => r.commit("fix: branch value", { "src/value.txt": "branch\n" }),
   });
@@ -836,7 +517,7 @@ test("a conflict stop keeps the caller checkout and leaves the rebase in a kept 
 
 test("a failed check keeps the caller checkout and the rebased HEAD in a kept worktree", (t) => {
   const repo = forkRepo(t, {
-    base: { "CHANGELOG.md": changelog(), "src/check.rs": schemaSource(1) },
+    base: { "src/check.rs": schemaSource(1) },
     onMain: (r) => r.commit("feat: main schema change", { "src/check.rs": schemaSource(2) }),
     onBranch: (r) =>
       r.commit("feat: branch schema change", {
@@ -859,12 +540,12 @@ test("a failed check keeps the caller checkout and the rebased HEAD in a kept wo
 });
 
 test("the run does not touch an unrelated branch with uncommitted changes", (t) => {
-  const repo = changelogConflictRepo(t);
+  const repo = divergedRepo(t);
   repo.git("switch", "--quiet", "-c", "unrelated");
   repo.commit("chore: unrelated work", { "src/notes.txt": "notes\n" });
   repo.write("src/notes.txt", "edited notes\n");
-  repo.write("CHANGELOG.md", "staged edit\n");
-  repo.git("add", "CHANGELOG.md");
+  repo.write("src/staged.txt", "staged edit\n");
+  repo.git("add", "src/staged.txt");
   repo.write("src/draft.txt", "untracked\n");
   const before = callerState(repo);
 
@@ -873,14 +554,14 @@ test("the run does not touch an unrelated branch with uncommitted changes", (t) 
   assert.equal(result.status, 0, result.output);
   assert.deepEqual(callerState(repo), before);
   assert.equal(readFileSync(join(repo.work, "src/notes.txt"), "utf8"), "edited notes\n");
-  assert.equal(repo.git("diff", "--cached", "--name-only"), "CHANGELOG.md");
+  assert.equal(repo.git("diff", "--cached", "--name-only"), "src/staged.txt");
   repo.git("fetch", "--quiet", "origin");
   assert.equal(repo.git("rev-parse", "origin/feat"), newTipOf(result));
   assert.deepEqual(worktreePaths(repo), [repo.work]);
 });
 
 test("--push runs the pre-push hook of a relative core.hooksPath", (t) => {
-  const repo = changelogConflictRepo(t);
+  const repo = divergedRepo(t);
   const log = join(repo.root, "pre-push.log");
   mkdirSync(join(repo.work, "hooks"));
   mkdirSync(join(repo.work, "target"));
@@ -909,12 +590,12 @@ test("the rebase is linear when rebase.rebaseMerges is set", (t) => {
 
 test("the rebase moves no local branch when rebase.updateRefs is set", (t) => {
   const repo = forkRepo(t, {
-    base: { "CHANGELOG.md": changelog() },
-    onMain: (r) => r.commit("feat: main change", { "CHANGELOG.md": changelog("- Main entry.") }),
+    base: { "src/base.txt": "base\n" },
+    onMain: (r) => r.commit("feat: main change", { "src/main.txt": "main\n" }),
     onBranch: (r) => {
       r.commit("feat: first change", { "src/a.txt": "a\n" });
       r.git("branch", "part");
-      r.commit("feat: branch change", { "CHANGELOG.md": changelog("- Branch entry.") });
+      r.commit("feat: branch change", { "src/branch.txt": "branch\n" });
     },
   });
   const part = repo.git("rev-parse", "part");
@@ -927,12 +608,7 @@ test("the rebase moves no local branch when rebase.updateRefs is set", (t) => {
 });
 
 test("the script ignores an inherited GIT_DIR and GIT_WORK_TREE", (t) => {
-  const repo = forkRepo(t, {
-    base: { "CHANGELOG.md": changelog() },
-    onMain: (r) => r.commit("feat: main change", { "CHANGELOG.md": changelog("- Main entry.") }),
-    onBranch: (r) =>
-      r.commit("feat: branch change", { "CHANGELOG.md": changelog("- Branch entry.") }),
-  });
+  const repo = divergedRepo(t);
   const other = createShipRepo("ship-rebase-other-");
   t.after(other.cleanup);
   other.commit("chore: other", { "README.md": "other\n" });
@@ -947,35 +623,103 @@ test("the script ignores an inherited GIT_DIR and GIT_WORK_TREE", (t) => {
   assert.equal(other.git("log", "--format=%s"), "chore: other");
 });
 
-// A `gh` stand-in that prints the view of a pull request from a fork.
-/** A `gh` stub for a pull request whose branch `feat` is in `origin`. */
-const sameRepoGh = (repo) => {
+// A `gh` stand-in that prints `view` as the view of every pull request.
+const pullRequestGh = (repo, view) => {
   const bin = join(repo.root, "bin");
   mkdirSync(bin);
-  writeFileSync(
-    join(bin, "gh"),
-    `#!/bin/sh\necho '{"headRefName":"feat","isCrossRepository":false,"maintainerCanModify":false,"headRepository":{"name":"fallow"},"headRepositoryOwner":{"login":"fallow-rs"}}'\n`,
-  );
+  writeFileSync(join(bin, "gh"), `#!/bin/sh\necho '${JSON.stringify(view)}'\n`);
   chmodSync(join(bin, "gh"), 0o755);
   return { PATH: `${bin}${delimiter}${process.env.PATH}` };
 };
 
-const forkGh = (repo) => {
-  const bin = join(repo.root, "bin");
-  mkdirSync(bin);
-  writeFileSync(
-    join(bin, "gh"),
-    `#!/bin/sh\necho '{"headRefName":"feat","isCrossRepository":true,"maintainerCanModify":false,"headRepository":{"name":"fallow"},"headRepositoryOwner":{"login":"someone"}}'\n`,
-  );
-  chmodSync(join(bin, "gh"), 0o755);
-  return { PATH: `${bin}${delimiter}${process.env.PATH}` };
+// A `gh` stand-in that prints the view of a pull request from a fork.
+const forkGh = (repo) =>
+  pullRequestGh(repo, {
+    headRefName: "feat",
+    baseRefName: "main",
+    isCrossRepository: true,
+    maintainerCanModify: false,
+    headRepository: { name: "fallow" },
+    headRepositoryOwner: { login: "someone" },
+  });
+
+/**
+ * `next` forks from `main` and has a commit that `main` does not have.
+ * `feat` forks from `next`. Then `main` and `next` each get one more commit.
+ */
+const nextBaseRepo = (t) => {
+  const repo = createShipRepo("ship-rebase-next-");
+  t.after(repo.cleanup);
+  repo.commit("chore: start", { "src/base.txt": "base\n" });
+  repo.git("push", "--quiet", "origin", "main");
+  repo.git("switch", "--quiet", "-c", "next");
+  repo.commit("feat: next change", { "src/next.txt": "next\n" });
+  repo.git("switch", "--quiet", "-c", "feat");
+  repo.commit("feat: branch change", { "src/branch.txt": "branch\n" });
+  repo.git("push", "--quiet", "origin", "feat");
+  repo.git("switch", "--quiet", "next");
+  repo.commit("feat: next later", { "src/later.txt": "later\n" });
+  repo.git("push", "--quiet", "origin", "next");
+  repo.git("switch", "--quiet", "main");
+  repo.commit("fix: main change", { "src/main.txt": "main\n" });
+  repo.git("push", "--quiet", "origin", "main");
+  return repo;
 };
+
+const nextPullRequestGh = (repo) =>
+  pullRequestGh(repo, {
+    headRefName: "feat",
+    baseRefName: "next",
+    isCrossRepository: false,
+    maintainerCanModify: true,
+  });
+
+test("--pr rebases onto the base branch of the pull request", (t) => {
+  const repo = nextBaseRepo(t);
+
+  const result = repo.runNode(SCRIPT, ["--pr", "12"], nextPullRequestGh(repo));
+
+  assert.equal(result.status, 0, result.output);
+  assert.match(result.output, /Rebased feat onto origin\/next/u);
+  const tip = newTipOf(result);
+  assert.equal(repo.git("rev-parse", `${tip}^`), repo.git("rev-parse", "origin/next"));
+  assert.equal(repo.git("log", "--format=%s", `origin/next..${tip}`), "feat: branch change");
+  const subjects = repo.git("log", "--format=%s", tip).split("\n");
+  assert.equal(subjects.filter((subject) => subject === "feat: next change").length, 1);
+  assert.equal(subjects.includes("fix: main change"), false);
+});
+
+test("--base wins over the base branch of the pull request", (t) => {
+  const repo = nextBaseRepo(t);
+
+  const result = repo.runNode(
+    SCRIPT,
+    ["--pr", "12", "--base", "origin/main"],
+    nextPullRequestGh(repo),
+  );
+
+  assert.equal(result.status, 0, result.output);
+  assert.match(result.output, /Rebased feat onto origin\/main: 2 commits/u);
+  assert.equal(
+    repo.git("log", "--format=%s", `origin/main..${newTipOf(result)}`),
+    "feat: branch change\nfeat: next change",
+  );
+});
+
+test("--if-needed with --pr compares the branch with the base branch of the pull request", (t) => {
+  const repo = nextBaseRepo(t);
+
+  const result = repo.runNode(SCRIPT, ["--pr", "12", "--if-needed"], nextPullRequestGh(repo));
+
+  assert.equal(result.status, 0, result.output);
+  assert.match(result.output, /No rebase needed: feat merges into origin\/next/u);
+});
 
 test("the script refuses a fork pull request without maintainer edits", (t) => {
   const repo = forkRepo(t, {
-    base: { "CHANGELOG.md": changelog() },
+    base: { "src/base.txt": "base\n" },
     onMain: () => {},
-    onBranch: (r) => r.commit("feat: branch change", { "CHANGELOG.md": changelog("- Entry.") }),
+    onBranch: (r) => r.commit("feat: branch change", { "src/branch.txt": "branch\n" }),
   });
 
   const result = repo.runNode(SCRIPT, ["--pr", "12"], forkGh(repo));
@@ -1002,7 +746,7 @@ const moveBranchToFork = (repo) => {
 };
 
 test("--head-remote rebases a fork branch and pushes it back to the fork", (t) => {
-  const repo = changelogConflictRepo(t);
+  const repo = divergedRepo(t);
   const fork = moveBranchToFork(repo);
 
   const result = shipRebase(repo, "--head-remote", fork, "--push");
@@ -1012,26 +756,6 @@ test("--head-remote rebases a fork branch and pushes it back to the fork", (t) =
   assert.equal(repo.git("--git-dir", fork, "rev-parse", "refs/heads/feat"), tip);
   assert.equal(repo.git("rev-parse", `${tip}^`), repo.git("rev-parse", "origin/main"));
   assert.equal(repo.git("ls-remote", "--heads", "origin", "feat"), "");
-});
-
-test("the version check finds a lost bump on a fork branch", (t) => {
-  const repo = forkRepo(t, {
-    base: { "CHANGELOG.md": changelog(), "src/check.rs": schemaSource(1) },
-    onMain: (r) => r.commit("feat: main schema change", { "src/check.rs": schemaSource(2) }),
-    onBranch: (r) => r.commit("feat: branch schema change", { "src/check.rs": schemaSource(2) }),
-  });
-  const fork = moveBranchToFork(repo);
-  const before = repo.git("--git-dir", fork, "rev-parse", "refs/heads/feat");
-
-  const result = shipRebase(repo, "--head-remote", fork, "--push");
-
-  assert.equal(result.status, 1, result.output);
-  assert.match(
-    result.output,
-    /Version changes that the rebase lost:\n\s+src\/check\.rs: CHECK_SCHEMA_VERSION 1 -> 2/u,
-  );
-  assert.equal(repo.git("--git-dir", fork, "rev-parse", "refs/heads/feat"), before);
-  assert.doesNotMatch(result.output, /push --force-with-lease/u);
 });
 
 test("pullRequestHead reads the remote of a fork that allows maintainer edits", () => {
@@ -1064,9 +788,9 @@ test("pullRequestHead reads the remote of a fork that allows maintainer edits", 
 
 test("a stopped rebase in the caller checkout stays as it is", (t) => {
   const repo = forkRepo(t, {
-    base: { "CHANGELOG.md": changelog() },
+    base: { "src/base.txt": "base\n" },
     onMain: (r) => r.commit("fix: main change", { "src/a.txt": "a\n" }),
-    onBranch: (r) => r.commit("feat: branch change", { "CHANGELOG.md": changelog("- Entry.") }),
+    onBranch: (r) => r.commit("feat: branch change", { "src/branch.txt": "branch\n" }),
   });
   // A failed `--exec` step stops the rebase with a clean work tree.
   repo.git("switch", "--quiet", "--detach", "origin/feat");
@@ -1082,7 +806,7 @@ test("a stopped rebase in the caller checkout stays as it is", (t) => {
 
 test("the version report names the file of a deleted constant", (t) => {
   const repo = forkRepo(t, {
-    base: { "CHANGELOG.md": changelog(), "src/old.rs": cacheSource(1) },
+    base: { "src/old.rs": cacheSource(1) },
     onMain: (r) => r.commit("fix: main change", { "src/a.txt": "a\n" }),
     onBranch: (r) => {
       r.git("rm", "--quiet", "src/old.rs");
@@ -1096,40 +820,6 @@ test("the version report names the file of a deleted constant", (t) => {
   assert.match(result.output, /\n\s+src\/old\.rs: GRAPH_CACHE_VERSION 1 -> \(removed\)/u);
 });
 
-test("the version check finds a schema version bump that the base already made", (t) => {
-  const source = (version) => `pub const CHECK_SCHEMA_VERSION: u32 = ${version};\n`;
-  const repo = forkRepo(t, {
-    base: { "CHANGELOG.md": changelog(), "src/check.rs": source(9) },
-    onMain: (r) => r.commit("feat: main schema change", { "src/check.rs": source(10) }),
-    onBranch: (r) => r.commit("feat: branch schema change", { "src/check.rs": source(10) }),
-  });
-
-  const result = shipRebase(repo);
-
-  assert.equal(result.status, 1, result.output);
-  assert.match(
-    result.output,
-    /Version changes that the rebase lost:\n\s+src\/check\.rs: CHECK_SCHEMA_VERSION 9 -> 10/u,
-  );
-});
-
-test("the version check reads a string schema version", (t) => {
-  const source = (version) => `const RUNTIME_COVERAGE_SCHEMA_VERSION: &str = "${version}";\n`;
-  const repo = forkRepo(t, {
-    base: { "CHANGELOG.md": changelog(), "src/analyze.rs": source("1") },
-    onMain: (r) => r.commit("feat: main schema change", { "src/analyze.rs": source("2") }),
-    onBranch: (r) => r.commit("feat: branch schema change", { "src/analyze.rs": source("2") }),
-  });
-
-  const result = shipRebase(repo);
-
-  assert.equal(result.status, 1, result.output);
-  assert.match(
-    result.output,
-    /Version changes that the rebase lost:\n\s+src\/analyze\.rs: RUNTIME_COVERAGE_SCHEMA_VERSION "1" -> "2"/u,
-  );
-});
-
 test("the script refuses both --pr and --branch", (t) => {
   const repo = createShipRepo("ship-rebase-args-");
   t.after(repo.cleanup);
@@ -1138,72 +828,6 @@ test("the script refuses both --pr and --branch", (t) => {
 
   assert.equal(result.status, 2);
   assert.match(result.output, /Give exactly one of --pr or --branch/u);
-});
-
-test("keepBothSides drops the base section of a diff3 conflict", () => {
-  const text = [
-    "before",
-    "<<<<<<< HEAD",
-    "ours",
-    "||||||| base",
-    "original",
-    "=======",
-    "theirs",
-    ">>>>>>> commit",
-    "after",
-    "",
-  ].join("\n");
-
-  assert.deepEqual(keepBothSides(text), { text: "before\nours\ntheirs\nafter\n", conflicts: 1 });
-});
-
-test("keepBothSides keeps a setext underline outside a conflict", () => {
-  const text = "Title\n=======\n\n<<<<<<< HEAD\na\n=======\nb\n>>>>>>> x\n";
-
-  assert.deepEqual(keepBothSides(text), { text: "Title\n=======\n\na\nb\n", conflicts: 1 });
-});
-
-test("keepBothSides rejects a conflict without an end marker", () => {
-  assert.throws(() => keepBothSides("<<<<<<< HEAD\na\n=======\nb\n"), /no end marker/u);
-});
-
-test("duplicateSubsections looks only at the first release section", () => {
-  const text =
-    "# Changelog\n\n## [Unreleased]\n\n### Added\n\n### Added\n\n## [1.0.0]\n\n### Fixed\n\n### Fixed\n";
-
-  assert.deepEqual(duplicateSubsections(text, "# Changelog\n"), ["### Added"]);
-});
-
-test("duplicateSubsections reports only a duplicate that the base does not have", () => {
-  const section = (...headings) => `# Changelog\n\n## [Unreleased]\n\n${headings.join("\n\n")}\n`;
-  const base = section("### Fixed", "### Added", "### Fixed");
-
-  assert.deepEqual(duplicateSubsections(base, base), []);
-  assert.deepEqual(
-    duplicateSubsections(section("### Fixed", "### Added", "### Fixed", "### Added"), base),
-    ["### Added"],
-  );
-  assert.deepEqual(duplicateSubsections(section("### Fixed", "### Fixed", "### Fixed"), base), [
-    "### Fixed",
-  ]);
-});
-
-test("the subsection check accepts a duplicate that the base already has", (t) => {
-  const withSections = (sections) => changelog().replace("## [1.0.0]", `${sections}\n\n## [1.0.0]`);
-  const baseSections =
-    "### Fixed\n\n- Old fix.\n\n### Changed\n\n- Old change.\n\n### Fixed\n\n- Other fix.";
-  const repo = forkRepo(t, {
-    base: { "CHANGELOG.md": withSections(baseSections) },
-    onMain: (r) => r.commit("chore: main change", { "src/a.txt": "a\n" }),
-    onBranch: (r) =>
-      r.commit("fix: branch fix", {
-        "CHANGELOG.md": withSections(`${baseSections}\n- Branch fix.`),
-      }),
-  });
-
-  const result = shipRebase(repo);
-
-  assert.equal(result.status, 0, result.output);
 });
 
 test("pushSshEnv keeps the push connection open unless the user set an SSH command", () => {
@@ -1241,18 +865,18 @@ const stackedRepo = (t, { base, onParent, onChild, onMain = () => {} }) => {
 
 test("--upstream rebases only the own commits of a stacked branch after a squash merge", (t) => {
   const { repo, parentTip } = stackedRepo(t, {
-    base: { "CHANGELOG.md": changelog(), "src/a.txt": "a\n", "src/b.txt": nineWith({}) },
+    base: { "src/a.txt": "a\n", "src/b.txt": nineWith({}) },
     onParent: (r) => {
       r.commit("feat: parent one", { "src/a.txt": "a1\n" });
       r.commit("feat: parent two", {
         "src/a.txt": "a2\n",
-        "CHANGELOG.md": changelog("- Parent entry."),
+        "src/notes.txt": "parent\n",
       });
     },
     onChild: (r) =>
       r.commit("feat: child", {
         "src/b.txt": nineWith({ 3: "three" }),
-        "CHANGELOG.md": changelog("- Parent entry.", "- Child entry."),
+        "src/notes.txt": "parent\nchild\n",
       }),
     // A change next to the hunk of the branch changes only its context.
     onMain: (r) => r.commit("fix: main", { "src/b.txt": nineWith({ 5: "five" }) }),
@@ -1268,10 +892,7 @@ test("--upstream rebases only the own commits of a stacked branch after a squash
   const tip = newTipOf(result);
   assert.equal(repo.git("rev-parse", `${tip}^`), repo.git("rev-parse", "origin/main"));
   assert.equal(fileAt(repo, tip, "src/b.txt"), nineWith({ 3: "three", 5: "five" }).trimEnd());
-  assert.equal(
-    fileAt(repo, tip, "CHANGELOG.md"),
-    changelog("- Parent entry.", "- Child entry.").trimEnd(),
-  );
+  assert.equal(fileAt(repo, tip, "src/notes.txt"), "parent\nchild");
   assert.match(result.output, /: 1 commits, new tip/u);
   assert.match(result.output, new RegExp(`a merge of the commits after ${parentTip} into`, "u"));
   assert.match(result.output, /Hunk check: the result has the same hunks/u);
@@ -1280,7 +901,7 @@ test("--upstream rebases only the own commits of a stacked branch after a squash
 test("--upstream sets a cache bump of a stacked branch to the base value + 1", (t) => {
   const source = (version, extra) => `${cacheSource(version)}\nfn a() {}\n\nfn b() {}\n${extra}`;
   const { repo, parentTip } = stackedRepo(t, {
-    base: { "CHANGELOG.md": changelog(), "src/lib.rs": source(1, "") },
+    base: { "src/lib.rs": source(1, "") },
     onParent: (r) => r.commit("feat: parent", { "src/lib.rs": source(2, "") }),
     onChild: (r) => r.commit("feat: child", { "src/lib.rs": source(3, "\nfn child_test() {}\n") }),
     onMain: (r) => r.commit("feat: other", { "src/lib.rs": source(5, "") }),
@@ -1299,7 +920,7 @@ test("--upstream sets a cache bump of a stacked branch to the base value + 1", (
 
 test("--upstream finds a hunk that the rebase of a stacked branch lost", (t) => {
   const { repo, parentTip } = stackedRepo(t, {
-    base: { "CHANGELOG.md": changelog(), "src/a.txt": "a\n", "src/c.txt": "c\n" },
+    base: { "src/a.txt": "a\n", "src/c.txt": "c\n" },
     onParent: (r) => r.commit("feat: parent", { "src/a.txt": "a1\n" }),
     onChild: (r) => {
       r.commit("feat: child", { "src/a.txt": "a2\n" });
@@ -1391,7 +1012,7 @@ test("diffHunks keys hunks by path and ignores their line numbers", () => {
 
 test("--upstream must be an ancestor of the branch", (t) => {
   const repo = forkRepo(t, {
-    base: { "CHANGELOG.md": changelog() },
+    base: { "src/base.txt": "base\n" },
     onMain: (r) => r.commit("fix: main", { "src/main.txt": "main\n" }),
     onBranch: (r) => r.commit("fix: branch", { "src/branch.txt": "branch\n" }),
   });
@@ -1404,7 +1025,7 @@ test("--upstream must be an ancestor of the branch", (t) => {
 
 test("--if-needed skips the rebase of a branch that merges without a conflict", (t) => {
   const repo = forkRepo(t, {
-    base: { "CHANGELOG.md": changelog(), "src/lib.rs": cacheSource(1) },
+    base: { "src/lib.rs": cacheSource(1) },
     onMain: (r) => r.commit("fix: main change", { "src/main.txt": "main\n" }),
     onBranch: (r) =>
       r.commit("fix: branch change", {
@@ -1426,7 +1047,7 @@ test("--if-needed skips the rebase of a branch that merges without a conflict", 
 
 test("--if-needed rebases when the merge loses a cache bump of the branch", (t) => {
   const repo = forkRepo(t, {
-    base: { "CHANGELOG.md": changelog(), "src/lib.rs": cacheSource(1) },
+    base: { "src/lib.rs": cacheSource(1) },
     onMain: (r) => r.commit("fix: main cache change", { "src/lib.rs": cacheSource(2) }),
     onBranch: (r) =>
       r.commit("fix: branch cache change", {
@@ -1443,32 +1064,23 @@ test("--if-needed rebases when the merge loses a cache bump of the branch", (t) 
   assert.equal(fileAt(repo, newTipOf(result), "src/lib.rs"), cacheSource(3).trimEnd());
 });
 
-test("--if-needed rebases a branch that conflicts or changes CHANGELOG.md", (t) => {
-  const conflict = forkRepo(t, {
-    base: { "CHANGELOG.md": changelog(), "src/value.txt": "base\n" },
+test("--if-needed rebases a branch that conflicts", (t) => {
+  const repo = forkRepo(t, {
+    base: { "src/value.txt": "base\n" },
     onMain: (r) => r.commit("fix: main value", { "src/value.txt": "main\n" }),
     onBranch: (r) => r.commit("fix: branch value", { "src/value.txt": "branch\n" }),
   });
-  const conflictResult = shipRebase(conflict, "--if-needed");
-  assert.equal(conflictResult.status, 1, conflictResult.output);
-  assert.match(conflictResult.output, /The merge into the base has a conflict/u);
-  assert.match(conflictResult.output, /STOP: feat: Conflicts outside CHANGELOG\.md/u);
 
-  const entry = forkRepo(t, {
-    base: { "CHANGELOG.md": changelog(), "src/value.txt": "base\n" },
-    onMain: (r) => r.commit("fix: main change", { "src/main.txt": "main\n" }),
-    onBranch: (r) =>
-      r.commit("feat: branch entry", { "CHANGELOG.md": changelog("- Branch entry.") }),
-  });
-  const entryResult = shipRebase(entry, "--if-needed");
-  assert.equal(entryResult.status, 0, entryResult.output);
-  assert.match(entryResult.output, /The branch changes CHANGELOG\.md\./u);
-  newTipOf(entryResult);
+  const result = shipRebase(repo, "--if-needed");
+
+  assert.equal(result.status, 1, result.output);
+  assert.match(result.output, /The merge into the base has a conflict/u);
+  assert.match(result.output, /STOP: feat: Conflicts outside generated files/u);
 });
 
 test("--if-needed finds an equal cache bump that a merge of main into the branch hides", (t) => {
   const repo = forkRepo(t, {
-    base: { "CHANGELOG.md": changelog(), "src/lib.rs": cacheSource(1) },
+    base: { "src/lib.rs": cacheSource(1) },
     onMain: (r) => r.commit("fix: main cache change", { "src/lib.rs": cacheSource(2) }),
     onBranch: (r) =>
       r.commit("fix: branch cache change", {

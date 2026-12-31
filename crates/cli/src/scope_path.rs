@@ -1,6 +1,6 @@
 //! The shared positional `PATH` scope resolver.
 //!
-//! `check`, `dupes`, `health`, `audit`, `security`, `fix`, `list`,
+//! `check`, `duplication`, `health`, `audit`, `security`, `fix`, `list`,
 //! `similar-code`, and bare combined mode all accept an optional positional
 //! `[PATH]`. The scope narrows reported findings to that file or directory;
 //! the full project graph is still built first, so cross-file facts (unused
@@ -8,12 +8,13 @@
 //! single resolution answer so a path accepted by one command behaves the
 //! same on every other.
 
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 /// A resolved positional scope: a path guaranteed inside the root.
 ///
 /// `absolute` keeps the root-joined spelling (simplified, not fully
-/// canonicalized) so prefix matching agrees with finding paths.
+/// canonicalized) so prefix matching agrees with finding paths. It has no
+/// `..` part below the root, because no finding path has one.
 #[derive(Debug, Clone)]
 pub struct ScopePath {
     /// Root-joined absolute path of the scope target.
@@ -49,7 +50,8 @@ impl ScopePath {
 /// The returned path keeps the root-joined spelling (not the fully
 /// canonicalized one) so prefix matching agrees with finding paths, which
 /// are built as `root.join(...)` throughout the pipeline. Canonicalization
-/// is used only for the inside-root check.
+/// is used for the inside-root check, and to resolve a path with a `..` part
+/// below the root.
 ///
 /// # Errors
 ///
@@ -68,7 +70,7 @@ pub fn resolve_scope_path(root: &Path, raw: &Path) -> Result<ScopePath, String> 
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let explicit_cwd_claim = matches!(
         raw.components().next(),
-        Some(std::path::Component::CurDir | std::path::Component::ParentDir)
+        Some(Component::CurDir | Component::ParentDir)
     );
     let candidates: Vec<PathBuf> = if raw.is_absolute() {
         vec![raw.to_path_buf()]
@@ -95,14 +97,14 @@ pub fn resolve_scope_path(root: &Path, raw: &Path) -> Result<ScopePath, String> 
             Ok(relative) => relative.to_path_buf(),
             Err(_) => PathBuf::new(),
         };
-        let absolute = if let Ok(lexical) = candidate.strip_prefix(root) {
-            dunce::simplified(&root.join(lexical)).to_path_buf()
-        } else {
-            dunce::simplified(&canonical_root.join(relative)).to_path_buf()
+        let absolute = match candidate.strip_prefix(root) {
+            Ok(lexical) if has_parent_part(lexical) => root.join(relative),
+            Ok(lexical) => root.join(lexical),
+            Err(_) => canonical_root.join(relative),
         };
         return Ok(ScopePath {
             is_dir: canonical.is_dir(),
-            absolute,
+            absolute: dunce::simplified(&absolute).to_path_buf(),
         });
     }
     if let Some(escaped) = outside {
@@ -125,6 +127,10 @@ pub fn resolve_scope_path(root: &Path, raw: &Path) -> Result<ScopePath, String> 
     ))
 }
 
+fn has_parent_part(path: &Path) -> bool {
+    path.components().any(|part| part == Component::ParentDir)
+}
+
 /// True when a finding path falls inside the scope: the finding is the scope
 /// target itself, or (for directory scopes) lives below it. Comparison is
 /// component-wise, so scope `/repo/src` never matches `/repo/src-extra`.
@@ -137,7 +143,7 @@ pub fn scope_covers(scope: &Path, path: &Path) -> bool {
 /// Resolve an optional positional `PATH` for a command dispatch.
 ///
 /// `None` (no positional) and a scope covering the whole project root both
-/// yield `Ok(None)`, so `fallow dupes .` behaves exactly like `fallow dupes`.
+/// yield `Ok(None)`, so `fallow duplication .` behaves exactly like `fallow duplication`.
 /// Anything unresolvable is an actionable exit-2 error, never a silent
 /// reinterpretation.
 pub fn resolve_command_scope(
@@ -184,9 +190,6 @@ mod tests {
     fn rejects_outside_root() {
         let root = fixture_root();
         let outside = root.parent().expect("root has a parent").to_path_buf();
-        if outside == root {
-            return;
-        }
         let err = resolve_scope_path(&root, &outside).unwrap_err();
         assert!(err.contains("outside the project root"), "{err}");
     }
@@ -217,6 +220,26 @@ mod tests {
             resolve_scope_path(root.path(), Path::new("Cargo.toml")).expect("root file wins");
         assert!(scope.absolute.starts_with(dunce::simplified(root.path())));
         assert!(!scope.absolute.starts_with(fixture_root()));
+    }
+
+    #[test]
+    fn a_parent_part_is_resolved_below_the_given_root_spelling() {
+        let dir = tempfile::tempdir().expect("temporary scope root");
+        let root = dir.path();
+        fs::create_dir_all(root.join("src/api")).expect("api folder");
+        fs::create_dir_all(root.join("src/lib")).expect("lib folder");
+        for (raw, expected) in [
+            ("src/api/../lib", root.join("src/lib")),
+            ("src/api/..", root.join("src")),
+            ("src/..", root.to_path_buf()),
+        ] {
+            for raw in [PathBuf::from(raw), root.join(raw)] {
+                let scope = resolve_scope_path(root, &raw).expect("scope resolves");
+                assert_eq!(scope.absolute, expected, "{}", raw.display());
+            }
+        }
+        let whole = resolve_scope_path(root, Path::new("src/..")).expect("root scope");
+        assert!(whole.covers_everything(root));
     }
 
     #[test]

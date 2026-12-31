@@ -1,7 +1,8 @@
 //! Trusted module-relative path expressions (issue #3711).
 //!
 //! A path that starts from the module location (`import.meta.url`,
-//! `import.meta.dirname`, `import.meta.filename`, `__dirname`, `__filename`)
+//! `import.meta.dirname`, `import.meta.dir`, `import.meta.filename`,
+//! `import.meta.path`, `__dirname`, `__filename`)
 //! or the process working directory (`process.cwd()`), and adds only literal
 //! segments, cannot carry caller input. Security sink capture treats such an
 //! argument like a literal, so it does not become a path-traversal candidate.
@@ -12,13 +13,12 @@
 
 use oxc_ast::ast::*;
 
-use fallow_types::extract::SinkLiteralValue;
-
 use super::super::super::ModuleInfoExtractor;
+use super::super::visit_constant_bindings::{LocalBinding, LocalConstValue};
 use super::unwrap_static_expr;
 
 /// `import.meta` properties that hold the module location.
-const TRUSTED_IMPORT_META_PROPERTIES: &[&str] = &["url", "dirname", "filename"];
+const TRUSTED_IMPORT_META_PROPERTIES: &[&str] = &["url", "dirname", "dir", "filename", "path"];
 
 /// CommonJS module-location globals.
 const TRUSTED_MODULE_GLOBALS: &[&str] = &["__dirname", "__filename"];
@@ -71,12 +71,21 @@ impl ModuleInfoExtractor {
         self.path_trust(expr) == PathTrust::TrustedBase
     }
 
+    /// Whether `expr` is built only from literals, constants and trusted path
+    /// bases, so it cannot carry caller input (issue #5399). Returns
+    /// `Some(true)` when the value starts from a trusted path base, and `None`
+    /// when the value is not fixed.
+    pub(in crate::visitor) fn fixed_value_trust(&self, expr: &Expression<'_>) -> Option<bool> {
+        match self.path_trust(expr) {
+            PathTrust::Untrusted => None,
+            PathTrust::LiteralOnly => Some(false),
+            PathTrust::TrustedBase => Some(true),
+        }
+    }
+
     fn path_trust(&self, expr: &Expression<'_>) -> PathTrust {
         crate::cost::walk_step();
-        if matches!(
-            self.static_sink_literal_value(expr),
-            Some(SinkLiteralValue::String(_))
-        ) {
+        if self.static_sink_value(expr).is_some() {
             return PathTrust::LiteralOnly;
         }
         match unwrap_static_expr(expr) {
@@ -91,6 +100,9 @@ impl ModuleInfoExtractor {
                 .fold(PathTrust::LiteralOnly, |trust, part| {
                     trust.and(self.path_trust(part))
                 }),
+            Expression::ConditionalExpression(conditional) => self
+                .path_trust(&conditional.consequent)
+                .and(self.path_trust(&conditional.alternate)),
             Expression::BinaryExpression(binary) if binary.operator == BinaryOperator::Addition => {
                 self.path_trust(&binary.left)
                     .and(self.path_trust(&binary.right))
@@ -100,8 +112,17 @@ impl ModuleInfoExtractor {
     }
 
     fn identifier_trust(&self, name: &str) -> PathTrust {
-        if self.nested_scope_shadows(name) {
-            return PathTrust::Untrusted;
+        match self.local_const_binding(name) {
+            LocalBinding::Local(Some(LocalConstValue::Fixed { trusted_base: true })) => {
+                return PathTrust::TrustedBase;
+            }
+            LocalBinding::Local(Some(LocalConstValue::Fixed {
+                trusted_base: false,
+            })) => {
+                return PathTrust::LiteralOnly;
+            }
+            LocalBinding::Local(_) => return PathTrust::Untrusted,
+            LocalBinding::NotLocal => {}
         }
         if self.module_trusted_path_bindings.contains(name)
             || (TRUSTED_MODULE_GLOBALS.contains(&name)
@@ -155,7 +176,7 @@ impl ModuleInfoExtractor {
         require_base(self.args_trust(&new_expr.arguments))
     }
 
-    fn is_process_cwd_call(&self, call: &CallExpression<'_>) -> bool {
+    pub(in crate::visitor) fn is_process_cwd_call(&self, call: &CallExpression<'_>) -> bool {
         let Expression::StaticMemberExpression(member) = unwrap_static_expr(&call.callee) else {
             return false;
         };

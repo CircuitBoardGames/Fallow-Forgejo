@@ -12,7 +12,7 @@
 //! followed up to [`MAX_SCRIPT_INDIRECTION_DEPTH`] levels, and a helper on the
 //! current path is not read again. One analysis reads at most
 //! [`MAX_HELPER_FILES`] helpers of at most [`MAX_HELPER_BYTES`] each, and reads
-//! each helper once.
+//! each helper once. The hooks of each package are an analysis of their own.
 //!
 //! The commands of a helper run in the directory of the caller. A `cd` to a
 //! literal relative directory or to the helper directory
@@ -28,8 +28,9 @@ use std::sync::{Arc, Mutex};
 use rustc_hash::FxHashMap;
 
 use super::{
-    MAX_SCRIPT_INDIRECTION_DEPTH, ScriptAnalysis, ScriptCommand, ScriptCommandContext,
-    accumulate_parsed_commands, could_be_file_path, parse_script_with_context, rebase_path, shell,
+    MAX_SCRIPT_INDIRECTION_DEPTH, ParsedScript, ScriptAnalysis, ScriptCommand,
+    ScriptCommandContext, accumulate_parsed_commands, bin_paths, could_be_file_path,
+    parse_script_with_context, rebase_path, shell,
 };
 
 /// Shells whose first file argument is a script file (`bash scripts/a.sh`).
@@ -48,6 +49,19 @@ const HELPER_DIR_FORMS: &[&str] = &[
     "$(dirname ${BASH_SOURCE[0]})",
     "${0%/*}",
 ];
+
+/// The forms of the repository root in a `cd` argument, with quotes removed.
+const REPOSITORY_ROOT_FORMS: &[&str] = &[
+    "$(git rev-parse --show-toplevel)",
+    ROOT_ANCHOR,
+    "${CI_PROJECT_DIR}",
+];
+
+/// The variable that the readers of command files write for the project root.
+pub(super) const ROOT_ANCHOR: &str = "$CI_PROJECT_DIR";
+
+/// The forms of the current directory in a `cd` argument, with quotes removed.
+const CURRENT_DIR_FORMS: &[&str] = &["$PWD", "${PWD}", "$(pwd)"];
 
 /// The most helper files that one analysis reads.
 const MAX_HELPER_FILES: usize = 256;
@@ -94,6 +108,11 @@ impl ShellHelperFiles {
         }
     }
 
+    /// The canonical project root, when it is known.
+    pub(super) fn project_root(&self) -> Option<&Path> {
+        self.project_root.as_deref()
+    }
+
     /// Count one helper analysis. `false` once the analysis budget is spent.
     fn take_expansion(&self) -> bool {
         self.expansions.fetch_add(1, Ordering::Relaxed) < MAX_HELPER_EXPANSIONS
@@ -117,44 +136,113 @@ impl ShellHelperFiles {
 }
 
 fn read_command_lines(path: &Path) -> Option<CommandLines> {
-    if std::fs::metadata(path).ok()?.len() > MAX_HELPER_BYTES {
+    let Ok(bytes) = fallow_io::read_guard::read_regular_up_to(path, MAX_HELPER_BYTES) else {
+        crate::discover::project_read::record_traced_missing(path);
         return None;
-    }
-    let bytes = std::fs::read(path).ok()?;
+    };
+    crate::discover::project_read::record_traced_file_bytes(path, &bytes);
     Some(script_file_commands(&String::from_utf8_lossy(&bytes)).into())
 }
 
-/// Analyze `command` into `result`, then read and analyze the project-local
-/// shell helpers that it runs.
-pub(super) fn accumulate_command_and_helpers(
-    command: &str,
+/// Analyze each of `commands` and the project-local shell helpers it runs
+/// into `result`. The commands share one [`HelperRoots`]. A command with more
+/// than one line is a shell script, except for a catalog that ignores each `cd`.
+pub(super) fn accumulate_commands<'a>(
+    commands: impl IntoIterator<Item = &'a String>,
     root: &Path,
     bin_map: &FxHashMap<String, String>,
     context: &ScriptCommandContext<'_>,
     result: &mut ScriptAnalysis,
 ) {
+    let roots = helper_roots(root, context);
+    for command in commands {
+        if is_script_text(command, context.scripts) {
+            accumulate_script_text(command, root, bin_map, context, roots.as_ref(), result);
+        } else {
+            accumulate_command_and_helpers(command, root, bin_map, context, roots.as_ref(), result);
+        }
+    }
+}
+
+/// Whether the analysis follows each `cd` of `text`: a text with more than one
+/// line, or one that enters a directory by its path from the project root.
+pub(super) fn is_script_text(text: &str, scripts: &super::ScriptCatalog) -> bool {
+    let enters_root = || text.contains("cd ") && text.contains(ROOT_ANCHOR);
+    !scripts.ignores_cd && (text.trim_end().contains('\n') || enters_root())
+}
+
+/// Analyze the lines of a shell script that a config file holds. One shell
+/// runs them, so a `cd` moves the lines after it.
+fn accumulate_script_text(
+    text: &str,
+    root: &Path,
+    bin_map: &FxHashMap<String, String>,
+    context: &ScriptCommandContext<'_>,
+    roots: Option<&HelperRoots>,
+    result: &mut ScriptAnalysis,
+) {
+    let lines = script_file_commands(text);
+    let Some(roots) = roots else {
+        for line in &lines {
+            accumulate_command_and_helpers(line, root, bin_map, context, None, result);
+        }
+        return;
+    };
+    let local_files = ShellHelperFiles::default();
+    let files = helper_files(context, &local_files);
+    let mut walk = HelperWalk::new(root, bin_map, context, files, roots);
+    // `$0` of the script is the name of the shell, so its directory is the
+    // directory of the script.
+    let script = roots.base.join("sh");
+    walk.accumulate_lines(&lines, &script, &roots.base, result);
+}
+
+/// The helper files that the analysis of `context` shares, or `local` when it
+/// has none.
+fn helper_files<'a>(
+    context: &ScriptCommandContext<'a>,
+    local: &'a ShellHelperFiles,
+) -> &'a ShellHelperFiles {
+    let project = || context.scripts.workspaces.as_deref();
+    context
+        .scripts
+        .expansion_budget
+        .helper_files()
+        .or_else(|| project().map(|workspaces| workspaces.shell_helpers()))
+        .unwrap_or(local)
+}
+
+/// Analyze `command` into `result`, then read and analyze the project-local
+/// shell helpers that it runs.
+fn accumulate_command_and_helpers(
+    command: &str,
+    root: &Path,
+    bin_map: &FxHashMap<String, String>,
+    context: &ScriptCommandContext<'_>,
+    roots: Option<&HelperRoots>,
+    result: &mut ScriptAnalysis,
+) {
     let parsed = parse_script_with_context(command, root, bin_map, context);
     let local_files = ShellHelperFiles::default();
-    let files = context
-        .scripts
-        .workspaces
-        .as_deref()
-        .map_or(&local_files, |workspaces| workspaces.shell_helpers());
-    let walk = HelperWalk::new(root, bin_map, context, files);
-    let helpers: Vec<PathBuf> = match &walk {
-        Some(walk) if !changes_directory(command) => parsed
-            .iter()
-            .filter_map(|cmd| walk.helper_file(cmd, &walk.base))
-            .collect(),
+    let files = helper_files(context, &local_files);
+    let walk = roots.map(|roots| HelperWalk::new(root, bin_map, context, files, roots));
+    let helpers: Vec<HelperCall> = match &walk {
+        Some(walk) if !changes_directory(command) => walk.helper_calls(&parsed, &walk.base),
         _ => Vec::new(),
     };
     accumulate_parsed_commands(command, root, bin_map, parsed, context.ignored, result);
     if let Some(mut walk) = walk {
-        let base = walk.base.clone();
-        for helper in helpers {
-            walk.accumulate_helper(&helper, &base, result);
+        for call in helpers {
+            walk.accumulate_helper(&call.helper, &call.cwd, result);
         }
     }
+}
+
+/// A shell helper that a command runs, and the directory in which it runs.
+/// Both paths are canonical.
+struct HelperCall {
+    helper: PathBuf,
+    cwd: PathBuf,
 }
 
 /// The state of the helper walk of one top-level command.
@@ -175,33 +263,51 @@ struct HelperWalk<'a, 'c> {
     visited: FxHashMap<(PathBuf, PathBuf), usize>,
 }
 
+/// The canonical project root and the canonical directory of the commands
+/// of one script analysis. The commands of one analysis share them, so the
+/// analysis resolves them once and not once for each command.
+struct HelperRoots {
+    project_root: PathBuf,
+    base: PathBuf,
+}
+
+/// The [`HelperRoots`] of the commands that `context` analyzes in `root`.
+/// `None` when the helper walk does not apply: the directory of the commands
+/// is unknown, or it does not resolve inside the project root.
+fn helper_roots(root: &Path, context: &ScriptCommandContext<'_>) -> Option<HelperRoots> {
+    let project_root = context
+        .scripts
+        .workspaces
+        .as_deref()
+        .and_then(|workspaces| workspaces.shell_helpers().project_root.clone())
+        .or_else(|| crate::discover::project_read::canonicalize_cached(root))?;
+    let dir = match &context.scripts.helper_base {
+        HelperBase::Package => context.scripts.base_dir.as_str(),
+        HelperBase::Directory(dir) => dir.as_str(),
+        HelperBase::Unknown => return None,
+    };
+    let base = canonical_inside(&project_root, &project_root.join(dir))?;
+    Some(HelperRoots { project_root, base })
+}
+
 impl<'a, 'c> HelperWalk<'a, 'c> {
     fn new(
         root: &'a Path,
         bin_map: &'a FxHashMap<String, String>,
         context: &'a ScriptCommandContext<'c>,
         files: &'a ShellHelperFiles,
-    ) -> Option<Self> {
-        let project_root = files
-            .project_root
-            .clone()
-            .or_else(|| root.canonicalize().ok())?;
-        let dir = match &context.scripts.helper_base {
-            HelperBase::Package => context.scripts.package_dir.as_str(),
-            HelperBase::Directory(dir) => dir.as_str(),
-            HelperBase::Unknown => return None,
-        };
-        let base = project_root.join(dir).canonicalize().ok()?;
-        Some(Self {
+        roots: &HelperRoots,
+    ) -> Self {
+        Self {
             root,
             bin_map,
             context,
             files,
-            project_root,
-            base,
+            project_root: roots.project_root.clone(),
+            base: roots.base.clone(),
             stack: Vec::new(),
             visited: FxHashMap::default(),
-        })
+        }
     }
 
     /// Analyze the commands of `helper`, which runs in `cwd`.
@@ -222,21 +328,42 @@ impl<'a, 'c> HelperWalk<'a, 'c> {
             return;
         };
         self.stack.push(helper.to_path_buf());
+        self.accumulate_lines(&lines, helper, cwd, result);
+        self.stack.pop();
+    }
+
+    /// Analyze the command lines of `script`, which starts in `cwd`.
+    fn accumulate_lines(
+        &mut self,
+        lines: &[String],
+        script: &Path,
+        cwd: &Path,
+        result: &mut ScriptAnalysis,
+    ) {
         let mut cwd = Some(cwd.to_path_buf());
-        for line in lines.iter() {
-            for segment in shell::split_shell_operators(line) {
-                let segment = segment.trim();
+        // The directory of the caller of each open subshell: a `cd` in a
+        // subshell does not move the commands after it.
+        let mut outer_dirs: Vec<Option<PathBuf>> = Vec::new();
+        let mut state = shell::ShellState::default();
+        for line in lines {
+            for segment in shell::split_shell_commands(line, &mut state) {
+                for _ in 0..segment.closed {
+                    if let Some(outer) = outer_dirs.pop() {
+                        cwd = outer;
+                    }
+                }
+                outer_dirs.extend(std::iter::repeat_n(cwd.clone(), segment.opened));
+                let segment = segment.text.trim();
                 if segment.is_empty() {
                     continue;
                 }
-                if let Some(change) = self.directory_change(cwd.as_deref(), helper, segment) {
+                if let Some(change) = self.directory_change(cwd.as_deref(), script, segment) {
                     cwd = change;
                     continue;
                 }
                 self.accumulate_segment(segment, cwd.as_deref(), result);
             }
         }
-        self.stack.pop();
     }
 
     /// Analyze one command segment of a helper that runs in `cwd`, or in an
@@ -247,7 +374,19 @@ impl<'a, 'c> HelperWalk<'a, 'c> {
         cwd: Option<&Path>,
         result: &mut ScriptAnalysis,
     ) {
-        let parsed = parse_script_with_context(segment, self.root, self.bin_map, self.context);
+        // The catalog holds the scripts of the base directory. In another
+        // directory, a called script can be a different one.
+        let in_other_dir = cwd != Some(self.base.as_path());
+        let other_scripts = in_other_dir.then(|| self.context.scripts.clone().without_cd());
+        let context = ScriptCommandContext {
+            scripts: other_scripts.as_ref().unwrap_or(self.context.scripts),
+            ..*self.context
+        };
+        let depth = cwd
+            .and_then(|cwd| cwd.strip_prefix(&self.project_root).ok())
+            .map_or(0, |dir| dir.components().count());
+        let segment = &*super::ci::rewrite_anchors(segment, depth, None);
+        let mut parsed = parse_script_with_context(segment, self.root, self.bin_map, &context);
         let known = cwd.and_then(|cwd| {
             let prefix = cwd.strip_prefix(&self.base).ok()?;
             Some((cwd, prefix.to_string_lossy().replace('\\', "/")))
@@ -265,24 +404,26 @@ impl<'a, 'c> HelperWalk<'a, 'c> {
             result.used_packages.extend(packages_only.used_packages);
             return;
         };
-        let helpers: Vec<PathBuf> = parsed
-            .iter()
-            .filter_map(|cmd| self.helper_file(cmd, cwd))
-            .collect();
-        let parsed = parsed
-            .into_iter()
-            .map(|mut cmd| {
-                if !prefix.is_empty() {
-                    cmd.map_paths(|paths| {
-                        paths
-                            .iter()
-                            .map(|path| rebase_path(&prefix, path))
-                            .collect()
-                    });
-                }
-                cmd
-            })
-            .collect();
+        let helpers = self.helper_calls(&parsed, cwd);
+        if !prefix.is_empty() {
+            for cmd in &mut parsed.commands {
+                cmd.map_paths(|paths| {
+                    paths
+                        .iter()
+                        .map(|path| rebase_path(&prefix, path))
+                        .collect()
+                });
+                cmd.map_bin_paths(|paths| {
+                    paths
+                        .iter()
+                        .map(|path| bin_paths::rebase_bin_path(&prefix, path))
+                        .collect()
+                });
+            }
+            for path in &mut parsed.extra_bin_paths {
+                *path = bin_paths::rebase_bin_path(&prefix, path);
+            }
+        }
         accumulate_parsed_commands(
             segment,
             self.root,
@@ -291,8 +432,8 @@ impl<'a, 'c> HelperWalk<'a, 'c> {
             self.context.ignored,
             result,
         );
-        for helper in helpers {
-            self.accumulate_helper(&helper, cwd, result);
+        for call in helpers {
+            self.accumulate_helper(&call.helper, &call.cwd, result);
         }
     }
 
@@ -314,8 +455,14 @@ impl<'a, 'c> HelperWalk<'a, 'c> {
                 .contains(&first.trim_start_matches('('))
                 .then_some(None);
         }
-        let target: String = segment["cd".len()..]
-            .trim()
+        // A redirection after the target (`cd app 2>/dev/null`) is not part
+        // of it.
+        let words: Vec<&str> = segment["cd".len()..].split_whitespace().collect();
+        let target_words = (0..words.len())
+            .find(|&idx| shell::redirection_tokens(&words[idx..]).is_some())
+            .unwrap_or(words.len());
+        let target: String = words[..target_words]
+            .join(" ")
             .chars()
             .filter(|ch| !matches!(ch, '"' | '\''))
             .collect();
@@ -323,14 +470,25 @@ impl<'a, 'c> HelperWalk<'a, 'c> {
     }
 
     /// The canonical directory that `cd <target>` enters from `cwd`, when it
-    /// is a literal relative directory or the helper directory.
+    /// is a literal relative directory, the helper directory or the
+    /// repository root.
     fn cd_target(&self, cwd: &Path, helper: &Path, target: &str) -> Option<PathBuf> {
-        let (start, rest) = match HELPER_DIR_FORMS
+        let after = |forms: &[&str]| {
+            let rest = forms.iter().find_map(|form| target.strip_prefix(form))?;
+            Some(rest.trim_start_matches('/'))
+        };
+        let (start, rest) = if let Some(rest) = after(HELPER_DIR_FORMS) {
+            (helper.parent()?, rest)
+        } else if let Some(rest) = after(REPOSITORY_ROOT_FORMS) {
+            (self.project_root.as_path(), rest)
+        } else if let Some(rest) = CURRENT_DIR_FORMS
             .iter()
             .find_map(|form| target.strip_prefix(form))
+            .filter(|rest| rest.is_empty() || rest.starts_with('/'))
         {
-            Some(rest) => (helper.parent()?, rest.trim_start_matches('/')),
-            None => (cwd, target),
+            (cwd, rest.trim_start_matches('/'))
+        } else {
+            (cwd, target)
         };
         if target.is_empty()
             || rest.starts_with(['-', '~', '/'])
@@ -338,30 +496,127 @@ impl<'a, 'c> HelperWalk<'a, 'c> {
         {
             return None;
         }
-        let dir = start.join(rest).canonicalize().ok()?;
-        (dir.is_dir() && dir.starts_with(&self.project_root)).then_some(dir)
+        let dir = canonical_inside(&self.project_root, &start.join(rest))?;
+        crate::discover::project_read::is_probed_dir(&dir).then_some(dir)
     }
 
-    /// Return the project-local shell helper that `cmd` runs from `cwd`, as
-    /// a canonical path.
-    fn helper_file(&self, cmd: &ScriptCommand, cwd: &Path) -> Option<PathBuf> {
+    /// The project-local shell helpers that the commands of `parsed` run. The
+    /// paths of the commands are relative to `base`.
+    fn helper_calls(&self, parsed: &ParsedScript, base: &Path) -> Vec<HelperCall> {
+        parsed
+            .commands
+            .iter()
+            .flat_map(|cmd| {
+                let files = cmd.file_args.len() / cmd.run_dirs.len().max(1);
+                let run_dirs = cmd.run_dirs.iter().enumerate();
+                run_dirs.map(move |(idx, dir)| (cmd, dir, cmd.file_args.get(idx * files)))
+            })
+            .filter_map(|(cmd, dir, first_file)| {
+                // The result paths are relative to the directory of the walk,
+                // so a run directory outside it has no file paths. Such a
+                // helper resolves in the directory of its caller.
+                let cwd = canonical_inside(&self.base, &base.join(dir))
+                    .unwrap_or_else(|| base.to_path_buf());
+                let helper = self.helper_file(cmd, first_file, base, &cwd)?;
+                Some(HelperCall { helper, cwd })
+            })
+            .collect()
+    }
+
+    /// Return the project-local shell helper that `cmd` runs in `cwd`, as a
+    /// canonical path. `first_file` is the first file argument for that
+    /// directory, relative to `base`. The command name is relative to `cwd`.
+    fn helper_file(
+        &self,
+        cmd: &ScriptCommand,
+        first_file: Option<&String>,
+        base: &Path,
+        cwd: &Path,
+    ) -> Option<PathBuf> {
         let (candidate, direct) = if SHELLS.contains(&cmd.binary.as_str()) {
-            (cmd.file_args.first()?.as_str(), false)
+            (base.join(first_file?), false)
         } else if cmd.binary.contains('/') && could_be_file_path(&cmd.binary) {
-            (cmd.binary.as_str(), true)
+            (cwd.join(&cmd.binary), true)
         } else {
             return None;
         };
-        let path = cwd.join(candidate).canonicalize().ok()?;
+        let path = canonical_inside(&self.project_root, &candidate)?;
         let in_dependency = path
             .strip_prefix(&self.project_root)
             .ok()?
             .components()
             .any(|part| part.as_os_str() == "node_modules");
-        if in_dependency || !path.is_file() {
+        if in_dependency || !crate::discover::project_read::is_probed_file(&path) {
             return None;
         }
         (!direct || is_shell_helper(&path)).then_some(path)
+    }
+}
+
+fn trace_outside_project_target(project_root: &Path, path: &Path) {
+    if !crate::discover::project_read::has_active_trace() {
+        return;
+    }
+    if !crate::discover::project_read::is_inside_scope(project_root, path) {
+        crate::discover::project_read::poison_active_traces(project_root);
+        return;
+    }
+    let scope_base = fallow_config::project_scope_base(project_root);
+    let Some(canonical) = crate::discover::project_read::canonicalize_cached(path) else {
+        crate::discover::project_read::record_traced_missing(path);
+        return;
+    };
+    if !canonical.starts_with(&scope_base) {
+        crate::discover::project_read::poison_active_traces(project_root);
+        return;
+    }
+    crate::discover::project_read::record_traced_canonical_path(path);
+    match canonical.symlink_metadata() {
+        Ok(meta) if meta.is_dir() => crate::discover::project_read::record_traced_dir(&canonical),
+        Ok(meta) if meta.is_file() => crate::discover::project_read::record_traced_file(&canonical),
+        _ => crate::discover::project_read::poison_active_traces(project_root),
+    }
+}
+
+/// The canonical form of `path` when it resolves inside the canonical
+/// `project_root`.
+///
+/// The step-by-step check applies to a path with a `..` step: each step
+/// must stay inside the root, so a path that leaves the root and comes back
+/// through `..` is refused, and the answer does not depend on entries
+/// outside the root. A path without a `..` step gets only the check of where
+/// it ends, which keeps the common case at one resolve. A link target that
+/// leaves the root and comes back, with no `..` in the path text, is thus
+/// checked only where it ends. No file outside the root is read in that
+/// case.
+fn canonical_inside(project_root: &Path, path: &Path) -> Option<PathBuf> {
+    // Most candidates of a command do not exist. One `lstat` call rules them
+    // out, where a resolve walks each component.
+    if path
+        .symlink_metadata()
+        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+    {
+        crate::discover::project_read::record_traced_missing(path);
+        return None;
+    }
+    crate::discover::project_read::record_traced_symlink_chain(project_root, path);
+    let steps_up = path
+        .components()
+        .any(|component| component == std::path::Component::ParentDir);
+    if steps_up && !fallow_io::read_guard::is_inside_canonical_root(project_root, path) {
+        trace_outside_project_target(project_root, path);
+        return None;
+    }
+    let Some(canonical) = crate::discover::project_read::canonicalize_cached(path) else {
+        crate::discover::project_read::record_traced_missing(path);
+        return None;
+    };
+    if canonical.starts_with(project_root) {
+        crate::discover::project_read::record_traced_canonical_path(path);
+        Some(canonical)
+    } else {
+        trace_outside_project_target(project_root, path);
+        None
     }
 }
 
@@ -373,9 +628,12 @@ fn is_shell_helper(path: &Path) -> bool {
         return true;
     }
     let mut head = Vec::new();
-    let read = std::fs::File::open(path)
-        .and_then(|file| file.take(SHEBANG_BYTES).read_to_end(&mut head))
+    let read = fallow_io::read_guard::open_regular_file(path)
+        .and_then(|(file, _)| file.take(SHEBANG_BYTES).read_to_end(&mut head))
         .is_ok();
+    if read {
+        crate::discover::project_read::record_traced_file(path);
+    }
     let head = String::from_utf8_lossy(&head);
     read && head.lines().next().is_some_and(|first| {
         first.starts_with("#!")
@@ -388,26 +646,61 @@ fn is_shell_helper(path: &Path) -> bool {
 }
 
 /// Whether a command segment of `command` changes the working directory.
+/// A change in a subshell (`(cd app)`) ends with the subshell, so it counts
+/// only when a command follows it in the same subshell (`(cd app && build)`).
 fn changes_directory(command: &str) -> bool {
-    shell::split_shell_operators(command)
+    let mut depth = 0usize;
+    // The depth of the outermost open subshell that changed its directory.
+    let mut changed_at: Option<usize> = None;
+    shell::split_shell_commands(command, &mut shell::ShellState::default())
         .into_iter()
         .any(|segment| {
-            segment
-                .split_whitespace()
-                .next()
-                .map(|word| word.trim_start_matches('('))
-                .is_some_and(|word| DIRECTORY_CHANGERS.contains(&word))
+            depth = depth.saturating_sub(segment.closed) + segment.opened;
+            if changed_at.is_some_and(|changed| depth < changed) {
+                changed_at = None;
+            }
+            let Some(first) = segment.text.split_whitespace().next() else {
+                return false;
+            };
+            if DIRECTORY_CHANGERS.contains(&first) {
+                if depth == 0 {
+                    return true;
+                }
+                changed_at = Some(changed_at.map_or(depth, |changed| changed.min(depth)));
+                return false;
+            }
+            changed_at.is_some()
         })
+}
+
+/// `line`, one line of shell text, without its comment.
+#[must_use]
+pub fn without_shell_comment(line: &str) -> &str {
+    &line[..ShellContext::default().read(line)]
 }
 
 /// Split a shell script into command lines. Comments, the shebang, blank
 /// lines, `.` sourcing lines and here-document bodies are skipped, and a line
-/// that ends with `\` continues on the next one.
-pub(super) fn script_file_commands(content: &str) -> Vec<String> {
+/// that ends with `\` continues on the next one. A quoted string that spans
+/// lines stays in one command, so its inner lines are not read as commands.
+#[must_use]
+pub fn script_file_commands(content: &str) -> Vec<String> {
+    let lines: Vec<&str> = content.lines().collect();
+    split_command_lines(&lines, true)
+}
+
+/// Split `lines` into commands. With `join_quotes`, a line that ends inside
+/// a quoted string continues on the next line. A line in an open `$(...)` or
+/// backtick body stays a command of its own. When a string stays open up to
+/// the end of the script, the quote is not a real multi-line string, so the
+/// lines from its command on are split again without this join.
+fn split_command_lines(lines: &[&str], join_quotes: bool) -> Vec<String> {
     let mut commands = Vec::new();
     let mut pending = String::new();
+    let mut pending_start = 0;
+    let mut context = ShellContext::default();
     let mut heredoc_end: Option<String> = None;
-    for line in content.lines() {
+    for (index, line) in lines.iter().enumerate() {
         let trimmed = line.trim();
         if let Some(end) = &heredoc_end {
             if trimmed == end {
@@ -415,29 +708,170 @@ pub(super) fn script_file_commands(content: &str) -> Vec<String> {
             }
             continue;
         }
-        if pending.is_empty()
-            && (trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(". "))
-        {
-            continue;
+        if pending.is_empty() {
+            let sources_only =
+                trimmed.starts_with(". ") && shell::split_shell_operators(trimmed).len() == 1;
+            if trimmed.is_empty() || trimmed.starts_with('#') || sources_only {
+                continue;
+            }
+            pending_start = index;
         }
-        if let Some(continued) = trimmed.strip_suffix('\\') {
-            pending.push_str(continued.trim_end());
+        let continued = trimmed.strip_suffix('\\');
+        let text = continued.unwrap_or(trimmed);
+        let end = context.read(text);
+        pending.push_str(text[..end].trim_end());
+        // A comment does not continue on the next line.
+        if continued.is_some() && end == text.len() {
             pending.push(' ');
             continue;
         }
-        pending.push_str(trimmed);
+        if join_quotes && context.in_string() {
+            pending.push(' ');
+            continue;
+        }
         heredoc_end = heredoc_delimiter(&pending);
         commands.push(std::mem::take(&mut pending));
     }
     if !pending.trim().is_empty() {
-        commands.push(pending);
+        if join_quotes && context.in_string() {
+            commands.extend(split_command_lines(&lines[pending_start..], false));
+        } else {
+            commands.push(pending);
+        }
     }
     commands
 }
 
+/// One open quoting or substitution context of a shell script.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Context {
+    /// `'...'`: no escapes, no substitutions.
+    Single,
+    /// `$'...'`: a `\` escapes the next byte.
+    AnsiC,
+    /// `"..."`: a `\` escapes the next byte, and `$(` opens a substitution.
+    Double,
+    /// `$(...)` with the number of plain `(` open in its body.
+    Substitution(usize),
+    /// `` `...` ``.
+    Backtick,
+}
+
+/// The open contexts at the end of the shell text read so far. The state
+/// carries from one line to the next, so the scan of a script is linear.
+#[derive(Default)]
+struct ShellContext {
+    open: Vec<Context>,
+}
+
+impl ShellContext {
+    /// Read one more line of shell text, and return where its comment starts,
+    /// or its length. A quote after a `\` or in a comment (`# don't`) does not
+    /// open a string.
+    fn read(&mut self, text: &str) -> usize {
+        let bytes = text.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            let byte = bytes[i];
+            match self.open.last().copied() {
+                Some(Context::Single) => {
+                    if byte == b'\'' {
+                        self.open.pop();
+                    }
+                }
+                Some(Context::AnsiC) => match byte {
+                    b'\\' => i += 1,
+                    b'\'' => {
+                        self.open.pop();
+                    }
+                    _ => {}
+                },
+                Some(Context::Double) => match byte {
+                    b'\\' => i += 1,
+                    b'"' => {
+                        self.open.pop();
+                    }
+                    b'`' => self.open.push(Context::Backtick),
+                    b'$' if bytes.get(i + 1) == Some(&b'(') => {
+                        self.open.push(Context::Substitution(0));
+                        i += 1;
+                    }
+                    _ => {}
+                },
+                code => {
+                    if byte == b'#' && starts_word(bytes, i) {
+                        return i;
+                    }
+                    self.read_code(bytes, &mut i, code);
+                }
+            }
+            i += 1;
+        }
+        bytes.len()
+    }
+
+    /// Read the byte at `i` outside a string: at the top level, in a
+    /// substitution body, or in a backtick body.
+    fn read_code(&mut self, bytes: &[u8], i: &mut usize, code: Option<Context>) {
+        match bytes[*i] {
+            b'\\' => *i += 1,
+            b'\'' => self.open.push(Context::Single),
+            b'"' => self.open.push(Context::Double),
+            b'`' if code == Some(Context::Backtick) => {
+                self.open.pop();
+            }
+            b'`' => self.open.push(Context::Backtick),
+            b'$' if bytes.get(*i + 1) == Some(&b'\'') => {
+                self.open.push(Context::AnsiC);
+                *i += 1;
+            }
+            b'$' if bytes.get(*i + 1) == Some(&b'(') => {
+                self.open.push(Context::Substitution(0));
+                *i += 1;
+            }
+            b'(' => {
+                if let Some(Context::Substitution(depth)) = self.open.last_mut() {
+                    *depth += 1;
+                }
+            }
+            b')' => match self.open.last_mut() {
+                Some(Context::Substitution(0)) => {
+                    self.open.pop();
+                }
+                Some(Context::Substitution(depth)) => *depth -= 1,
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+
+    /// Whether the text read so far ends inside a quoted string.
+    fn in_string(&self) -> bool {
+        matches!(
+            self.open.last(),
+            Some(Context::Single | Context::AnsiC | Context::Double)
+        )
+    }
+}
+
+/// Whether the byte at `i` starts a shell word, so a `#` there opens a
+/// comment. An escaped space (`Issue\ #1`) does not end the word before it.
+fn starts_word(bytes: &[u8], i: usize) -> bool {
+    let Some((&before, start)) = bytes[..i].split_last() else {
+        return true;
+    };
+    let escapes = start
+        .iter()
+        .rev()
+        .take_while(|&&byte| byte == b'\\')
+        .count();
+    escapes % 2 == 0 && (before.is_ascii_whitespace() || b";&|()".contains(&before))
+}
+
 /// The end word of a here-document that `line` opens (`cat <<'EOF'`). A
 /// `<<` in quotes or in arithmetic (`$((1 << 3))`) does not open one.
-fn heredoc_delimiter(line: &str) -> Option<String> {
+#[must_use]
+pub fn heredoc_delimiter(line: &str) -> Option<String> {
     let bytes = line.as_bytes();
     let (mut single, mut double, mut arithmetic) = (false, false, 0_usize);
     let mut i = 0;

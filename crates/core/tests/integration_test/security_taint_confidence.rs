@@ -1,7 +1,6 @@
 //! Integration tests for taint confidence tiering + trace anchoring (#1093) and
 //! the ORM-source receiver gate (#1092).
 
-use fallow_config::Severity;
 use fallow_core::results::{
     AnalysisResults, SecurityFinding, SecurityFindingKind, TaintConfidence, TraceHopRole,
 };
@@ -11,9 +10,9 @@ use super::common::{create_config_with_rules, fixture_path};
 fn analyze_fixture(name: &str) -> AnalysisResults {
     let root = fixture_path(name);
     let config = create_config_with_rules(root, |rules| {
-        rules.security_sink = Severity::Warn;
+        super::common::enable_security_group(rules, "security-sinks");
     });
-    fallow_core::analyze(&config).expect("analysis should succeed")
+    crate::run(&config).expect("analysis should succeed")
 }
 
 fn tainted_sinks(results: &AnalysisResults) -> Vec<&SecurityFinding> {

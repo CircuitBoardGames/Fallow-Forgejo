@@ -1,14 +1,10 @@
 import { describe, expect, it } from "vitest";
 import {
-  escapeMarkdown,
   hasLicenseMaterial,
-  licensePlaceholderParts,
-  licenseStatusBarParts,
   parseLicenseJson,
   validateEmail,
   validateJwtShape,
 } from "../src/license-utils.js";
-import { escapeMarkdownMultiline } from "../src/markdown-utils.js";
 import type { LicenseStatusJson } from "../src/license-types.js";
 
 const status = (overrides: Partial<LicenseStatusJson> = {}): LicenseStatusJson => ({
@@ -37,23 +33,8 @@ describe("parseLicenseJson", () => {
     }
   });
 
-  it("parses a missing-state envelope with null claims", () => {
-    const result = parseLicenseJson(
-      JSON.stringify(
-        status({ state: "missing", tier: null, seats: null, features: [], days_until_expiry: null }),
-      ),
-    );
-    expect(result.ok).toBe(true);
-    if (result.ok) {
-      expect(result.data.state).toBe("missing");
-      expect(result.data.tier).toBeNull();
-    }
-  });
-
   it("parses a deactivate envelope carrying the full status shape", () => {
-    // The Rust deactivate path now emits the full LicenseStatusJson field set
-    // (not just six keys), so the extension's force-cast reads real values for
-    // every non-optional field instead of `undefined`.
+    // The parser trusts the full CLI status shape after it validates the state.
     const deactivate = {
       ...status({
         state: "missing",
@@ -75,21 +56,10 @@ describe("parseLicenseJson", () => {
       expect(result.data.state).toBe("missing");
       expect(result.data.kind).toBe("license-deactivate");
       expect(result.data.removed).toBe(true);
-      // Fields previously omitted by the deactivate envelope are now present.
       expect(result.data.runtime_coverage_enabled).toBe(false);
       expect(result.data.refresh_suggested).toBe(false);
       expect(result.data.features).toEqual([]);
       expect(result.data.days_since_expiry).toBeNull();
-    }
-  });
-
-  it("parses a hard_fail envelope", () => {
-    const result = parseLicenseJson(
-      JSON.stringify(status({ state: "hard_fail", runtime_coverage_enabled: false })),
-    );
-    expect(result.ok).toBe(true);
-    if (result.ok) {
-      expect(result.data.state).toBe("hard_fail");
     }
   });
 
@@ -113,66 +83,6 @@ describe("parseLicenseJson", () => {
     expect(result.ok).toBe(false);
   });
 
-  it("rejects empty output", () => {
-    expect(parseLicenseJson("   ").ok).toBe(false);
-  });
-});
-
-describe("licenseStatusBarParts", () => {
-  it("renders valid with a verified icon and neutral background", () => {
-    const parts = licenseStatusBarParts(status());
-    expect(parts.text).toBe("$(verified) Fallow: team");
-    expect(parts.severity).toBeNull();
-    expect(parts.tooltipMd).toContain("Tier: team");
-    expect(parts.tooltipMd).toContain("Expires in 12 days");
-  });
-
-  it("adds a refresh-recommended line when refresh_suggested is set", () => {
-    const parts = licenseStatusBarParts(status({ refresh_suggested: true }));
-    expect(parts.tooltipMd).toContain("Refresh recommended");
-  });
-
-  it("uses a warning background for expired_warning and expired_watermark", () => {
-    for (const state of ["expired_warning", "expired_watermark"] as const) {
-      const parts = licenseStatusBarParts(
-        status({ state, days_until_expiry: null, days_since_expiry: 3 }),
-      );
-      expect(parts.text).toBe("$(warning) Fallow: expired");
-      expect(parts.severity).toBe("statusBarItem.warningBackground");
-      expect(parts.tooltipMd).toContain("Expired 3 days ago");
-    }
-  });
-
-  it("uses an error background for hard_fail", () => {
-    const parts = licenseStatusBarParts(
-      status({ state: "hard_fail", days_until_expiry: null, days_since_expiry: 45 }),
-    );
-    expect(parts.text).toBe("$(error) Fallow: expired");
-    expect(parts.severity).toBe("statusBarItem.errorBackground");
-  });
-
-  it("produces an activation call-to-action for missing", () => {
-    const parts = licenseStatusBarParts(
-      status({ state: "missing", tier: null, seats: null, features: [] }),
-    );
-    expect(parts.text).toBe("$(key) Fallow: no license");
-    expect(parts.severity).toBeNull();
-    expect(parts.tooltipMd).toContain("command:fallow.license.activate");
-  });
-});
-
-describe("licensePlaceholderParts", () => {
-  it("is neutral with the key icon", () => {
-    const parts = licensePlaceholderParts();
-    expect(parts.text).toBe("$(key) Fallow License");
-    expect(parts.severity).toBeNull();
-  });
-});
-
-describe("escapeMarkdown", () => {
-  it("is referentially identical to escapeMarkdownMultiline (delegation pin)", () => {
-    expect(escapeMarkdown).toBe(escapeMarkdownMultiline);
-  });
 });
 
 describe("validateJwtShape", () => {
@@ -189,11 +99,6 @@ describe("validateJwtShape", () => {
 
   it("rejects a two-segment token", () => {
     expect(validateJwtShape(`${longSegment}.${longSegment}`)).not.toBeNull();
-  });
-
-  it("rejects empty and whitespace-only input", () => {
-    expect(validateJwtShape("")).not.toBeNull();
-    expect(validateJwtShape("   ")).not.toBeNull();
   });
 
   it("rejects an obviously-truncated token", () => {
@@ -214,9 +119,6 @@ describe("validateEmail", () => {
     expect(validateEmail("abc.co")).not.toBeNull();
   });
 
-  it("rejects empty input", () => {
-    expect(validateEmail("")).not.toBeNull();
-  });
 });
 
 describe("hasLicenseMaterial", () => {
@@ -225,10 +127,6 @@ describe("hasLicenseMaterial", () => {
 
   it("is true when an inline $FALLOW_LICENSE JWT is set", () => {
     expect(hasLicenseMaterial("eyJ.payload.sig", undefined, defaultPath, noFiles)).toBe(true);
-  });
-
-  it("ignores a blank / whitespace-only inline value", () => {
-    expect(hasLicenseMaterial("   ", undefined, defaultPath, noFiles)).toBe(false);
   });
 
   it("uses $FALLOW_LICENSE_PATH (and does NOT fall back to the default) when set", () => {

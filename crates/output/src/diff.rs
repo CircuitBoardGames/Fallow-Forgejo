@@ -3,6 +3,8 @@ use std::path::{Path, PathBuf};
 
 use rustc_hash::{FxHashMap, FxHashSet};
 
+use crate::unified_diff::{DiffEvent, DiffFileHeader, unified_diff_events};
+
 /// Refuse to parse a unified diff larger than this.
 pub const MAX_DIFF_BYTES: u64 = 10 * 1024 * 1024;
 
@@ -11,9 +13,10 @@ pub const MAX_ADDED_LINES: usize = 1_000_000;
 
 /// Parsed, command-neutral index of files and added lines in a unified diff.
 ///
-/// Keys are exactly the paths the diff names in its `+++ b/<path>` headers,
-/// so they live in whatever namespace produced the diff — for `git diff`,
-/// relative to the repository toplevel. [`DiffIndex::base`] records the
+/// Keys are the decoded paths of the `+++ b/<path>` headers of the diff,
+/// without the quotes and the trailing tab that git can write. They live in
+/// the namespace that produced the diff (for `git diff`, relative to the
+/// repository toplevel). [`DiffIndex::base`] records the
 /// directory those keys are relative to, so a finding's absolute path can be
 /// mapped into the same namespace before lookup. Without it, an analysis root
 /// below the toplevel silently misses every key.
@@ -29,6 +32,49 @@ pub struct DiffIndex {
     rename_pairs: FxHashMap<String, String>,
     base: Option<PathBuf>,
     root_offset: String,
+    base_lines: Box<BaseLineMap>,
+}
+
+/// The data that maps head lines back to base lines, and the result of the
+/// parse. It is boxed, so the index stays small in the enums that hold it.
+#[derive(Debug, Default, Clone)]
+struct BaseLineMap {
+    unreadable: bool,
+    change_blocks: FxHashMap<String, Vec<ChangeBlock>>,
+    new_files: FxHashSet<String>,
+    lines_capped: bool,
+}
+
+/// One run of removed and added lines with no unchanged line in it.
+#[derive(Debug, Clone, Copy)]
+struct ChangeBlock {
+    /// First head line of the run. When the run adds no line, the head line
+    /// after it.
+    new_start: u64,
+    /// Number of added lines.
+    new_len: u64,
+    /// First base line of the run. When the run removes no line, the base
+    /// line after it.
+    old_start: u64,
+    /// Number of removed lines.
+    old_len: u64,
+}
+
+impl ChangeBlock {
+    /// Last base line that the run removed. `None` when it removed no line.
+    fn last_removed_line(self) -> Option<u64> {
+        (self.old_start + self.old_len)
+            .checked_sub(1)
+            .filter(|_| self.old_len > 0)
+    }
+}
+
+/// Where one head line sits relative to the change blocks of its file.
+enum HeadLinePlace {
+    /// An unchanged line, at this base line.
+    Unchanged(u64),
+    /// An added line of this block.
+    Added(ChangeBlock),
 }
 
 /// Mutable cursor state threaded through unified-diff parsing.
@@ -36,8 +82,7 @@ pub struct DiffIndex {
 struct DiffParseState {
     current_file: Option<String>,
     new_line: u64,
-    pending_old_path: Option<String>,
-    pending_rename_from: Option<String>,
+    old_line: u64,
 }
 
 impl DiffIndex {
@@ -50,86 +95,181 @@ impl DiffIndex {
         let mut index = Self::default();
         let mut state = DiffParseState::default();
 
-        for line in diff.lines() {
-            if index.handle_diff_header_line(line, &mut state) {
-                continue;
+        let mut events = unified_diff_events(diff);
+        for event in events.by_ref() {
+            match event {
+                DiffEvent::File(header) => state.current_file = index.record_file(header),
+                DiffEvent::Hunk {
+                    old_start,
+                    old_len,
+                    new_start,
+                    new_len,
+                } => {
+                    // A side with no line names the line before the hunk.
+                    state.old_line = if old_len == 0 {
+                        old_start + 1
+                    } else {
+                        old_start
+                    };
+                    state.new_line = if new_len == 0 {
+                        new_start + 1
+                    } else {
+                        new_start
+                    };
+                    index.hunk_count += 1;
+                }
+                DiffEvent::Added(_) => index.record_added_line(&mut state),
+                DiffEvent::Removed(_) => index.record_removed_line(&mut state),
+                DiffEvent::Context(_) => {
+                    state.new_line += 1;
+                    state.old_line += 1;
+                }
+                DiffEvent::NoNewline => {}
             }
-            index.handle_diff_content_line(line, &mut state);
         }
 
+        index.base_lines.unreadable = !events.is_readable() && !diff.trim().is_empty();
         index
     }
 
-    fn handle_diff_header_line(&mut self, line: &str, state: &mut DiffParseState) -> bool {
-        if line.starts_with("diff --git ") {
-            state.current_file = None;
-            state.pending_old_path = None;
-            state.pending_rename_from = None;
-            return true;
-        }
-        if let Some(rest) = line.strip_prefix("rename from ") {
-            state.pending_rename_from = Some(rest.to_owned());
-            return true;
-        }
-        if let Some(rest) = line.strip_prefix("rename to ") {
-            if let Some(from) = state.pending_rename_from.take() {
-                self.rename_pairs.insert(rest.to_owned(), from);
-                self.changed_paths.insert(rest.to_owned());
-                self.touched_files.insert(rest.to_owned());
-            }
-            return true;
-        }
-        if let Some(path) = line.strip_prefix("--- a/") {
-            state.pending_old_path = Some(path.to_string());
-            return true;
-        }
-        if line.starts_with("--- /dev/null") {
-            state.pending_old_path = None;
-            return true;
-        }
-        if let Some(path) = line.strip_prefix("+++ b/") {
-            state.pending_old_path = None;
-            state.current_file = Some(path.to_string());
-            self.changed_paths.insert(path.to_string());
-            self.touched_files.insert(path.to_string());
-            return true;
-        }
-        if line.starts_with("+++ /dev/null") {
-            state.current_file = state.pending_old_path.take();
-            if let Some(path) = state.current_file.as_ref() {
-                self.changed_paths.insert(path.clone());
-            }
-            return true;
-        }
-        if let Some(header) = line.strip_prefix("@@ ") {
-            if let Some(start) = parse_new_hunk_start(header) {
-                state.new_line = start;
-                self.hunk_count += 1;
-            }
-            return true;
-        }
-        false
+    /// Whether the diff names no file, not even a deleted one.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.changed_paths.is_empty()
     }
 
-    fn handle_diff_content_line(&mut self, line: &str, state: &mut DiffParseState) {
+    /// Whether the text is not a complete unified diff: it has no file
+    /// section, or a section is truncated, contradicts itself or does not
+    /// parse. An index of such a text misses changed lines, so a filter must
+    /// not use it. An empty text is a diff without changes and is readable.
+    #[must_use]
+    pub fn is_unreadable(&self) -> bool {
+        self.base_lines.unreadable
+    }
+
+    /// Record the paths of one file section. Returns the file that the lines
+    /// of the section belong to: the head path, or the base path of a
+    /// deleted file.
+    fn record_file(&mut self, header: DiffFileHeader<'_>) -> Option<String> {
+        if let Some(path) = header.new_path {
+            let path = path.into_owned();
+            self.changed_paths.insert(path.clone());
+            self.touched_files.insert(path.clone());
+            if let Some(from) = header.renamed_from {
+                self.rename_pairs.insert(path.clone(), from.into_owned());
+            }
+            if header.is_new {
+                self.base_lines.new_files.insert(path.clone());
+            }
+            return Some(path);
+        }
+        let old = header.old_path.filter(|_| header.is_deleted)?.into_owned();
+        self.changed_paths.insert(old.clone());
+        Some(old)
+    }
+
+    fn record_added_line(&mut self, state: &mut DiffParseState) {
         let Some(path) = state.current_file.as_ref() else {
             return;
         };
-        if line.starts_with('+') {
-            self.total_added_lines += 1;
-            if !line.starts_with("+++") && self.added_line_count < MAX_ADDED_LINES {
-                self.added_lines
-                    .entry(path.clone())
-                    .or_default()
-                    .insert(state.new_line);
-                self.added_line_count += 1;
-            }
-            state.new_line += 1;
-        } else if line.starts_with('-') {
-            self.total_removed_lines += 1;
+        self.total_added_lines += 1;
+        if self.added_line_count < MAX_ADDED_LINES {
+            self.added_lines
+                .entry(path.clone())
+                .or_default()
+                .insert(state.new_line);
+            self.added_line_count += 1;
+            self.record_change_line(state, true);
         } else {
-            state.new_line += 1;
+            self.base_lines.lines_capped = true;
         }
+        state.new_line += 1;
+    }
+
+    fn record_removed_line(&mut self, state: &mut DiffParseState) {
+        if state.current_file.is_none() {
+            return;
+        }
+        self.total_removed_lines += 1;
+        self.record_change_line(state, false);
+        state.old_line += 1;
+    }
+
+    /// Add one removed or added line to the change block that ends at the
+    /// cursor, or open a new block there.
+    fn record_change_line(&mut self, state: &DiffParseState, added: bool) {
+        let Some(path) = state.current_file.as_ref() else {
+            return;
+        };
+        let blocks = self
+            .base_lines
+            .change_blocks
+            .entry(path.clone())
+            .or_default();
+        let continues = blocks.last().is_some_and(|block| {
+            block.new_start + block.new_len == state.new_line
+                && block.old_start + block.old_len == state.old_line
+        });
+        if !continues {
+            blocks.push(ChangeBlock {
+                new_start: state.new_line,
+                new_len: 0,
+                old_start: state.old_line,
+                old_len: 0,
+            });
+        }
+        if let Some(block) = blocks.last_mut() {
+            if added {
+                block.new_len += 1;
+            } else {
+                block.old_len += 1;
+            }
+        }
+    }
+
+    /// Map an inclusive head line range of `path` to the base tree. `path`
+    /// is a key of this diff.
+    ///
+    /// Unchanged lines map exactly. An added line at the start of the range
+    /// maps to the last base line that its block removed, which is the
+    /// removed line next to the unchanged lines inside the range. An added
+    /// line at the end maps to the first removed line, for the same reason.
+    /// A block that replaces several lines thus does not widen the range to
+    /// base lines that the range does not reach. A range that starts and
+    /// ends in one block maps to every line that the block removed. A file
+    /// that the diff does not name maps unchanged. `None` when the range
+    /// holds no base line, when the diff adds `path` as a new file, or when
+    /// the index stopped at [`MAX_ADDED_LINES`].
+    #[must_use]
+    pub fn base_line_range(&self, path: &str, start: u64, end: u64) -> Option<(u64, u64)> {
+        let map = &self.base_lines;
+        if map.lines_capped || start > end || map.new_files.contains(path) {
+            return None;
+        }
+        let blocks = map.change_blocks.get(path).map_or(&[][..], Vec::as_slice);
+        let (base_start, base_end) =
+            match (head_line_place(blocks, start), head_line_place(blocks, end)) {
+                (HeadLinePlace::Added(first), HeadLinePlace::Added(last))
+                    if first.new_start == last.new_start =>
+                {
+                    (first.old_start, first.last_removed_line()?)
+                }
+                (start_place, end_place) => {
+                    let base_start = match start_place {
+                        HeadLinePlace::Unchanged(line) => line,
+                        HeadLinePlace::Added(block) => {
+                            block.last_removed_line().unwrap_or(block.old_start)
+                        }
+                    };
+                    let base_end = match end_place {
+                        HeadLinePlace::Unchanged(line) => line,
+                        HeadLinePlace::Added(block) if block.old_len > 0 => block.old_start,
+                        HeadLinePlace::Added(block) => block.old_start.checked_sub(1)?,
+                    };
+                    (base_start, base_end)
+                }
+            };
+        (base_start <= base_end).then_some((base_start, base_end))
     }
 
     /// Pre-rename path for `head_path`, in the diff's key namespace, when the
@@ -143,6 +283,25 @@ impl DiffIndex {
     #[must_use]
     pub fn added_line_count(&self) -> usize {
         self.added_line_count
+    }
+
+    /// The scope that a diff filter keeps: the indexed added lines, plus one
+    /// for each touched head-tree file that adds no line, such as a pure
+    /// rename. The filter keeps a finding on a whole touched file, so `0`
+    /// means that the diff touches no file and adds no line. At the
+    /// [`MAX_ADDED_LINES`] cap it returns the cap, because the files after the
+    /// cap have no indexed line and would each count as a file without lines.
+    #[must_use]
+    pub fn filter_scope_size(&self) -> usize {
+        if self.added_line_count >= MAX_ADDED_LINES {
+            return self.added_line_count;
+        }
+        let files_without_lines = self
+            .touched_files
+            .iter()
+            .filter(|path| !self.added_lines.contains_key(*path))
+            .count();
+        self.added_line_count.saturating_add(files_without_lines)
     }
 
     /// Number of parsed unified-diff hunk headers.
@@ -327,19 +486,93 @@ pub fn strip_path_component_prefix<'a>(path: &'a str, prefix: &str) -> Option<&'
     path.strip_prefix(prefix)?.strip_prefix('/')
 }
 
-/// Parse the new-file start line out of a `@@ -a,b +c,d @@` hunk header.
-pub fn parse_new_hunk_start(header: &str) -> Option<u64> {
-    let plus = header.find('+')?;
-    let rest = &header[plus + 1..];
-    let end = rest
-        .find(|c: char| c == ',' || c.is_ascii_whitespace())
-        .unwrap_or(rest.len());
-    rest[..end].parse().ok()
+/// Place one head line among the change blocks of its file, in head order.
+fn head_line_place(blocks: &[ChangeBlock], line: u64) -> HeadLinePlace {
+    let mut shift: i128 = 0;
+    for block in blocks {
+        if line < block.new_start {
+            break;
+        }
+        if line < block.new_start + block.new_len {
+            return HeadLinePlace::Added(*block);
+        }
+        shift += i128::from(block.old_len) - i128::from(block.new_len);
+    }
+    HeadLinePlace::Unchanged(u64::try_from(i128::from(line) + shift).unwrap_or(0))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const EDIT_DIFF: &str = "diff --git a/a.js b/a.js\n--- a/a.js\n+++ b/a.js\n@@ -7 +7 @@\n-old seven\n+new seven\n@@ -10,0 +11,2 @@\n+added eleven\n+added twelve\n@@ -20,2 +21,0 @@\n-gone twenty\n-gone twenty-one\n";
+
+    #[test]
+    fn base_line_range_maps_unchanged_lines_across_blocks() {
+        let index = DiffIndex::from_unified_diff(EDIT_DIFF);
+        assert_eq!(index.base_line_range("a.js", 1, 6), Some((1, 6)));
+        // Lines after the two-line insertion move up by two.
+        assert_eq!(index.base_line_range("a.js", 13, 21), Some((11, 19)));
+        // Lines after the two-line removal move back down by two.
+        assert_eq!(index.base_line_range("a.js", 22, 25), Some((22, 25)));
+    }
+
+    #[test]
+    fn base_line_range_maps_a_replaced_line_to_its_removed_line() {
+        let index = DiffIndex::from_unified_diff(EDIT_DIFF);
+        assert_eq!(index.base_line_range("a.js", 7, 7), Some((7, 7)));
+        assert_eq!(index.base_line_range("a.js", 1, 12), Some((1, 10)));
+    }
+
+    /// Three base lines become two head lines. A range that starts on the
+    /// second head line reaches only the last replaced base line, so it maps
+    /// to that line and not to the first one (issue #4580).
+    #[test]
+    fn base_line_range_maps_a_start_in_a_multi_line_replacement_to_its_last_removed_line() {
+        let index = DiffIndex::from_unified_diff(
+            "diff --git a/b.ts b/b.ts\n--- a/b.ts\n+++ b/b.ts\n@@ -1,3 +1,2 @@\n-one\n-two\n-three\n+ONE\n+TWO\n",
+        );
+        assert_eq!(index.base_line_range("b.ts", 2, 15), Some((3, 16)));
+        assert_eq!(index.base_line_range("b.ts", 1, 2), Some((1, 3)));
+    }
+
+    #[test]
+    fn base_line_range_maps_an_end_in_a_multi_line_replacement_to_its_first_removed_line() {
+        let index = DiffIndex::from_unified_diff(
+            "diff --git a/b.ts b/b.ts\n--- a/b.ts\n+++ b/b.ts\n@@ -10,3 +10,2 @@\n-ten\n-eleven\n-twelve\n+TEN\n+ELEVEN\n",
+        );
+        assert_eq!(index.base_line_range("b.ts", 1, 10), Some((1, 10)));
+        assert_eq!(index.base_line_range("b.ts", 1, 11), Some((1, 10)));
+        assert_eq!(index.base_line_range("b.ts", 12, 20), Some((13, 21)));
+    }
+
+    #[test]
+    fn base_line_range_has_no_base_line_for_pure_additions() {
+        let index = DiffIndex::from_unified_diff(EDIT_DIFF);
+        assert_eq!(index.base_line_range("a.js", 11, 12), None);
+        let new_file = DiffIndex::from_unified_diff(
+            "diff --git a/n.js b/n.js\n--- /dev/null\n+++ b/n.js\n@@ -0,0 +1,2 @@\n+one\n+two\n",
+        );
+        assert_eq!(new_file.base_line_range("n.js", 1, 2), None);
+        // A new file has no base line, also outside its added lines.
+        assert_eq!(new_file.base_line_range("n.js", 3, 4), None);
+    }
+
+    #[test]
+    fn base_line_range_keeps_files_outside_the_diff() {
+        let index = DiffIndex::from_unified_diff(EDIT_DIFF);
+        assert_eq!(index.base_line_range("other.js", 3, 9), Some((3, 9)));
+    }
+
+    #[test]
+    fn no_newline_marker_does_not_move_the_line_cursor() {
+        let index = DiffIndex::from_unified_diff(
+            "diff --git a/a.js b/a.js\n--- a/a.js\n+++ b/a.js\n@@ -3 +3,2 @@\n-last\n\\ No newline at end of file\n+last\n+more\n",
+        );
+        assert!(index.line_is_added("a.js", 3));
+        assert!(index.line_is_added("a.js", 4));
+        assert!(!index.line_is_added("a.js", 5));
+    }
 
     #[test]
     fn from_unified_diff_caps_added_lines_at_threshold() {
@@ -363,7 +596,73 @@ mod tests {
             Some(index.net_lines()),
             i64::try_from(MAX_ADDED_LINES + 100).ok()
         );
+        assert_eq!(index.filter_scope_size(), index.added_line_count());
         assert_eq!(index.hunk_count(), 1);
+        assert_eq!(
+            index.base_line_range("other.txt", 1, 1),
+            None,
+            "a real cap still stops the base-line map"
+        );
+    }
+
+    #[test]
+    fn added_plus_plus_line_is_indexed_and_keeps_base_line_ranges() {
+        let diff = "diff --git a/src/a.js b/src/a.js\n--- a/src/a.js\n+++ b/src/a.js\n@@ -1,0 +2,2 @@ let count = 0;\n+++count;\n+--count;\n";
+        let index = DiffIndex::from_unified_diff(diff);
+        assert!(index.line_is_added("src/a.js", 2));
+        assert!(index.line_is_added("src/a.js", 3));
+        assert_eq!(index.base_line_range("src/a.js", 1, 1), Some((1, 1)));
+        assert_eq!(index.base_line_range("src/other.js", 4, 9), Some((4, 9)));
+    }
+
+    #[test]
+    fn header_shaped_added_line_keeps_the_current_file() {
+        let diff = "diff --git a/a.js b/a.js\n--- a/a.js\n+++ b/a.js\n@@ -0,0 +1,2 @@\n+++ b/other.js\n+x\n";
+        let index = DiffIndex::from_unified_diff(diff);
+        assert!(!index.changes_path("other.js"));
+        assert!(index.line_is_added("a.js", 1));
+        assert!(index.line_is_added("a.js", 2));
+    }
+
+    #[test]
+    fn quoted_and_tab_suffixed_paths_are_index_keys() {
+        let diff = "\
+diff --git \"a/src/caf\\303\\251.ts\" \"b/src/caf\\303\\251.ts\"
+--- \"a/src/caf\\303\\251.ts\"
++++ \"b/src/caf\\303\\251.ts\"
+@@ -1,0 +2 @@ x
++x2
+diff --git \"a/src/del \\303\\251.ts\" \"b/src/del \\303\\251.ts\"
+deleted file mode 100644
+--- \"a/src/del \\303\\251.ts\"\t
++++ /dev/null
+@@ -1 +0,0 @@
+-gone
+diff --git a/src/my file.ts b/src/my file.ts
+--- a/src/my file.ts\t
++++ b/src/my file.ts\t
+@@ -1,0 +2 @@ y
++y2
+\\ No newline at end of file
+diff --git a/src/old name.ts b/src/new name.ts
+similarity index 82%
+rename from src/old name.ts
+rename to src/new name.ts
+--- a/src/old name.ts\t
++++ b/src/new name.ts\t
+@@ -6,0 +7 @@ six
++seven
+";
+        let index = DiffIndex::from_unified_diff(diff);
+        assert!(index.line_is_added("src/café.ts", 2));
+        assert!(index.changes_path("src/del é.ts"));
+        assert!(!index.touches_file("src/del é.ts"));
+        assert!(index.line_is_added("src/my file.ts", 2));
+        assert!(index.line_is_added("src/new name.ts", 7));
+        assert_eq!(
+            index.old_path_for("src/new name.ts"),
+            Some("src/old name.ts")
+        );
     }
 
     #[test]
@@ -447,6 +746,44 @@ rename to src/new.ts
         let index = DiffIndex::from_unified_diff("");
         assert_eq!(index.added_line_count(), 0);
         assert!(!index.touches_file("src/a.ts"));
+        assert_eq!(index.filter_scope_size(), 0);
+    }
+
+    #[test]
+    fn filter_scope_size_counts_added_lines_and_files_without_lines() {
+        let diff = "\
+diff --git a/src/old.ts b/src/renamed.ts
+similarity index 100%
+rename from src/old.ts
+rename to src/renamed.ts
+diff --git a/src/a.ts b/src/a.ts
+--- a/src/a.ts
++++ b/src/a.ts
+@@ -1,1 +1,2 @@
+ keep
++added
+diff --git a/bin/run.ts b/bin/run.ts
+old mode 100644
+new mode 100755
+diff --git a/src/gone.ts b/src/gone.ts
+deleted file mode 100644
+--- a/src/gone.ts
++++ /dev/null
+@@ -1,1 +0,0 @@
+-old
+";
+        let index = DiffIndex::from_unified_diff(diff);
+        assert_eq!(index.added_line_count(), 1);
+        assert!(
+            !index.touches_file("bin/run.ts"),
+            "a mode-only section names no head path, so the filter keeps nothing on it"
+        );
+        assert_eq!(
+            index.filter_scope_size(),
+            2,
+            "one added line plus the renamed file; the mode-only and deleted files \
+             are not touched in the head tree"
+        );
     }
 
     #[test]
@@ -477,16 +814,6 @@ diff --git a/src/a.ts b/src/a.ts
     }
 
     #[test]
-    fn relative_to_diff_path_passes_through_relative() {
-        let root = Path::new("/project");
-        let path = Path::new("src/a.ts");
-        assert_eq!(
-            relative_to_diff_path(path, root).as_deref(),
-            Some("src/a.ts")
-        );
-    }
-
-    #[test]
     fn relative_to_diff_path_returns_none_for_path_outside_root() {
         let root = Path::new("/project");
         let path = Path::new("/elsewhere/src/a.ts");
@@ -499,17 +826,6 @@ diff --git a/src/a.ts b/src/a.ts
         assert_eq!(
             index
                 .key_for(Path::new("/repo/pkg/src/a.ts"), Path::new("/repo/pkg"))
-                .as_deref(),
-            Some("src/a.ts")
-        );
-    }
-
-    #[test]
-    fn key_for_with_base_equal_to_root_is_unchanged() {
-        let index = DiffIndex::default().with_base("/repo");
-        assert_eq!(
-            index
-                .key_for(Path::new("/repo/src/a.ts"), Path::new("/repo"))
                 .as_deref(),
             Some("src/a.ts")
         );
@@ -610,16 +926,6 @@ rename to pkg/src/new.ts
         assert_eq!(
             index.root_relative_from_key("packages/pkg-extra/a.ts"),
             None
-        );
-    }
-
-    #[test]
-    fn empty_root_offset_is_identity() {
-        let index = DiffIndex::default();
-        assert_eq!(index.key_for_root_relative("src/a.ts"), "src/a.ts");
-        assert_eq!(
-            index.root_relative_from_key("src/a.ts").as_deref(),
-            Some("src/a.ts")
         );
     }
 

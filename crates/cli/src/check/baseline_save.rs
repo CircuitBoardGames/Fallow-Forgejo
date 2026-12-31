@@ -8,23 +8,31 @@ pub(super) fn save_baseline_file(
     baseline_path: &std::path::Path,
     io: &BaselineIo<'_>,
 ) -> Result<(), ExitCode> {
-    if let Some(refusal) = fallow_engine::baseline::refuse_baseline_kind_overwrite(
+    let mut file = fallow_engine::baseline::BaselineFile::for_update(
+        &io.config.root,
         baseline_path,
         fallow_engine::baseline::BaselineKind::DeadCode,
-    ) {
-        return Err(emit_input_error(&refusal, io.output));
-    }
-    let baseline_data = BaselineData::from_results_with_identity(
+    )
+    .map_err(|message| emit_input_error(&message, io.output))?;
+    let mut baseline_data = BaselineData::from_results_with_identity(
         results,
         &io.config.root,
         io.analysis_identity.clone(),
     )
     .with_scope_reasons(io.scope_reasons)
     .with_node_modules(fallow_config::node_modules_state(&io.config.root));
-    let mut json = serde_json::to_string_pretty(&baseline_data)
+    if io.command == "architecture"
+        && let Some(previous) = file.dead_code.take()
+    {
+        baseline_data
+            .preserve_other_categories(previous, |name| io.filters.reports_baseline_category(name))
+            .map_err(|message| emit_input_error(&message, io.output))?;
+    }
+    file.dead_code = Some(baseline_data);
+    let mut json = serde_json::to_string_pretty(&file)
         .map_err(|e| emit_input_error(&format!("failed to serialize baseline: {e}"), io.output))?;
     json.push('\n');
-    match fallow_engine::write_guard::write_file(
+    match fallow_engine::write_guard::replace_file(
         baseline_path,
         json.as_bytes(),
         fallow_engine::write_guard::WriteTarget::Path,
@@ -44,7 +52,7 @@ pub(super) fn save_baseline_file(
         }
     }
     if !io.quiet {
-        eprintln!("Baseline saved to {}", baseline_path.display());
+        errln!("Baseline saved to {}", baseline_path.display());
     }
     fallow_engine::baseline_location::warn_if_in_cache_dir(
         baseline_path,
@@ -58,7 +66,7 @@ pub(super) fn save_baseline_file(
         .scope_reasons
         .contains(fallow_output::ScopeReason::PackageBaselines)
     {
-        eprintln!(
+        errln!(
             "Warning: workspaces.changedSince narrowed this run, so the baseline {} holds only the \
              findings in changed files of the mapped packages. Save it with \
              --no-package-baselines to cover the whole project.",
@@ -66,4 +74,30 @@ pub(super) fn save_baseline_file(
         );
     }
     Ok(())
+}
+
+/// Refuse each baseline save of a run whose type-aware pass fell back to
+/// syntactic findings. A degraded pass has no analysis identity.
+pub(super) fn refuse_degraded_baseline_saves(
+    opts: &CheckOptions<'_>,
+    type_aware: Option<&fallow_type_aware::TypeAwareOutcome>,
+) -> Result<(), ExitCode> {
+    let Some(outcome) = type_aware.filter(|outcome| outcome.meta.identity.is_none()) else {
+        return Ok(());
+    };
+    let save_flag = if opts.save_baseline.is_some() {
+        "--save-baseline"
+    } else if !matches!(
+        opts.regression_opts.save_target,
+        regression::SaveRegressionTarget::None
+    ) {
+        "--save-regression-baseline"
+    } else {
+        return Ok(());
+    };
+    Err(crate::type_aware_degrade::refuse_degraded_baseline_save(
+        &outcome.meta,
+        save_flag,
+        opts.output,
+    ))
 }

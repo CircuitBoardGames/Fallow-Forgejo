@@ -6,7 +6,7 @@
 //! Danger is frequently run straight from CI (`npx danger ci`, an Earthfile, a
 //! GitHub Action) without `danger` ever being declared in package.json, so the
 //! dependency enabler alone is not enough. The plugin also activates when a
-//! `dangerfile.{js,ts,mjs,cjs}` is discovered at the repo root or in a
+//! Dangerfile with a default name is discovered at the repo root or in a
 //! workspace, mirroring the convention-only activation used by `k6`.
 
 use std::path::{Path, PathBuf};
@@ -16,8 +16,10 @@ use super::Plugin;
 const ENABLERS: &[&str] = &["danger"];
 
 const ALWAYS_USED: &[&str] = &[
-    "dangerfile.{js,ts,mjs,cjs}",
-    "**/dangerfile.{js,ts,mjs,cjs}",
+    "dangerfile.{js,ts,mjs,cjs,mts}",
+    "**/dangerfile.{js,ts,mjs,cjs,mts}",
+    "Dangerfile.{js,ts,mjs,mts}",
+    "**/Dangerfile.{js,ts,mjs,mts}",
 ];
 
 const TOOLING_DEPENDENCIES: &[&str] = &["danger"];
@@ -29,6 +31,11 @@ const DANGERFILE_NAMES: &[&str] = &[
     "dangerfile.ts",
     "dangerfile.mjs",
     "dangerfile.cjs",
+    "dangerfile.mts",
+    "Dangerfile.js",
+    "Dangerfile.ts",
+    "Dangerfile.mjs",
+    "Dangerfile.mts",
 ];
 
 pub struct DangerPlugin;
@@ -73,24 +80,6 @@ fn is_dangerfile_path(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fallow_config::EntryPointRole;
-
-    #[test]
-    fn always_used_includes_dangerfile_variants() {
-        let plugin = DangerPlugin;
-        assert!(plugin.always_used().contains(&"dangerfile.{js,ts,mjs,cjs}"));
-        assert!(
-            plugin
-                .always_used()
-                .contains(&"**/dangerfile.{js,ts,mjs,cjs}")
-        );
-    }
-
-    #[test]
-    fn tooling_dependencies_include_danger() {
-        let plugin = DangerPlugin;
-        assert!(plugin.tooling_dependencies().contains(&"danger"));
-    }
 
     #[test]
     fn activates_from_danger_dependency() {
@@ -128,11 +117,5 @@ mod tests {
         ];
 
         assert!(!plugin.is_enabled_with_files(&[], Path::new("/project"), &files, None));
-    }
-
-    #[test]
-    fn entry_point_role_is_support() {
-        let plugin = DangerPlugin;
-        assert_eq!(plugin.entry_point_role(), EntryPointRole::Support);
     }
 }

@@ -4,7 +4,8 @@ expression: "serde_json::to_string_pretty(&value).unwrap()"
 ---
 {
   "kind": "mutation-plan",
-  "schema_version": "1",
+  "protocol_version": 1,
+  "schema_version": 1,
   "version": "[version]",
   "elapsed_ms": 0,
   "scope": {
@@ -23,7 +24,7 @@ expression: "serde_json::to_string_pretty(&value).unwrap()"
   },
   "mutants": [
     {
-      "mutant_id": "97e6b4584975b297",
+      "mutant_id": "5318940897b9bf27",
       "file": "src/math.ts",
       "line": 2,
       "column": 10,
@@ -34,6 +35,10 @@ expression: "serde_json::to_string_pretty(&value).unwrap()"
       "operator": "return-value",
       "function": "add",
       "function_line": 1,
+      "function_span": [
+        7,
+        69
+      ],
       "change": {
         "from": "<expression>",
         "to": "undefined"
@@ -45,7 +50,7 @@ expression: "serde_json::to_string_pretty(&value).unwrap()"
       }
     },
     {
-      "mutant_id": "3fc446a8dd3213b8",
+      "mutant_id": "e8269f1e25591126",
       "file": "src/math.ts",
       "line": 2,
       "column": 12,
@@ -56,6 +61,10 @@ expression: "serde_json::to_string_pretty(&value).unwrap()"
       "operator": "arithmetic-operator",
       "function": "add",
       "function_line": 1,
+      "function_span": [
+        7,
+        69
+      ],
       "change": {
         "from": "+",
         "to": "-"
@@ -67,7 +76,7 @@ expression: "serde_json::to_string_pretty(&value).unwrap()"
       }
     },
     {
-      "mutant_id": "2738a05b79088e86",
+      "mutant_id": "06d0e4e3f2d6c8b4",
       "file": "src/math.ts",
       "line": 6,
       "column": 10,
@@ -78,6 +87,10 @@ expression: "serde_json::to_string_pretty(&value).unwrap()"
       "operator": "return-value",
       "function": "isPositive",
       "function_line": 5,
+      "function_span": [
+        78,
+        137
+      ],
       "change": {
         "from": "<expression>",
         "to": "undefined"
@@ -89,7 +102,7 @@ expression: "serde_json::to_string_pretty(&value).unwrap()"
       }
     },
     {
-      "mutant_id": "5421493beb3910ac",
+      "mutant_id": "912d118a627e948c",
       "file": "src/math.ts",
       "line": 6,
       "column": 10,
@@ -100,6 +113,10 @@ expression: "serde_json::to_string_pretty(&value).unwrap()"
       "operator": "relational-operator",
       "function": "isPositive",
       "function_line": 5,
+      "function_span": [
+        78,
+        137
+      ],
       "change": {
         "from": "<expression>",
         "to": "false"
@@ -111,7 +128,7 @@ expression: "serde_json::to_string_pretty(&value).unwrap()"
       }
     },
     {
-      "mutant_id": "6dc3c6f031114a55",
+      "mutant_id": "a762ca19e6c1e2c2",
       "file": "src/math.ts",
       "line": 6,
       "column": 12,
@@ -122,9 +139,13 @@ expression: "serde_json::to_string_pretty(&value).unwrap()"
       "operator": "relational-operator",
       "function": "isPositive",
       "function_line": 5,
+      "function_span": [
+        78,
+        137
+      ],
       "change": {
         "from": ">",
-        "to": ">="
+        "to": "!="
       },
       "disposition": "no_coverage",
       "test_reach": {
@@ -133,7 +154,7 @@ expression: "serde_json::to_string_pretty(&value).unwrap()"
       }
     },
     {
-      "mutant_id": "a95119edeb1e9ac4",
+      "mutant_id": "cb8b48f0c22aa503",
       "file": "src/math.ts",
       "line": 6,
       "column": 12,
@@ -144,9 +165,13 @@ expression: "serde_json::to_string_pretty(&value).unwrap()"
       "operator": "relational-operator",
       "function": "isPositive",
       "function_line": 5,
+      "function_span": [
+        78,
+        137
+      ],
       "change": {
         "from": ">",
-        "to": "!="
+        "to": ">="
       },
       "disposition": "no_coverage",
       "test_reach": {
@@ -160,5 +185,19 @@ expression: "serde_json::to_string_pretty(&value).unwrap()"
   "no_test_files": true,
   "framework_config_checked": true,
   "skipped_files": [],
-  "unmatched_paths": []
+  "unmatched_paths": [],
+  "runner": {
+    "name": "vitest",
+    "package": "vitest",
+    "installed_version": null,
+    "supported_range": ">=4.1.0 <6.0.0",
+    "supported": false,
+    "message": "vitest is not installed; the supported range is >=4.1.0 <6.0.0",
+    "help": "install vitest 4.1.0 or a later version below 6.0.0; a vitest 4.x release from 4.1.0 is in the range"
+  },
+  "exit_code": 0,
+  "type_aware": {
+    "enabled": false,
+    "version": null
+  }
 }

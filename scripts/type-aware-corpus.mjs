@@ -5,33 +5,42 @@ import {
   existsSync,
   lstatSync,
   mkdirSync,
-  mkdtempSync,
   readFileSync,
-  readdirSync,
   renameSync,
-  rmSync,
   statSync,
   unlinkSync,
   writeFileSync,
 } from "node:fs";
-import { spawn, spawnSync } from "node:child_process";
-import { tmpdir } from "node:os";
+import { spawnSync } from "node:child_process";
 import { basename, dirname, isAbsolute, relative, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import {
   checkerEvidenceRequest as createCheckerEvidenceRequest,
   digestSet,
+  fallowArgs,
   normalizedEvidenceResponseDigest,
   assertBackendIsolation,
+  DEFAULT_BACKEND,
   minimalEnvironment,
+  selectedBackend,
   requestDigest,
   runExactSidecarRequest as executeExactSidecarRequest,
+  writeProjectConfig,
 } from "./type-aware-corpus/runner.mjs";
+import {
+  spawnTimed,
+  splitTimeReport,
+  startUsageMonitor,
+} from "./type-aware-corpus/process-tree.mjs";
+import { contractDeclarationPath, resolveEvidencePath } from "./type-aware-corpus/locations.mjs";
 import {
   aggregatePhaseTimings,
   aggregateReasonCounts,
   blockedProjects,
+  declaredEntries as manifestDeclaredEntries,
+  ignoredPaths as manifestIgnoredPaths,
   percentile,
+  overheadClock,
   pairedOverheads,
   renderSummaryMarkdown,
   requirePublicationGo as assertPublicationGo,
@@ -40,6 +49,7 @@ import {
   summarizeAdjudicatedFeatureBuckets,
   typeAwareResolutionCounts,
   typeEvidenceCoverage,
+  zeroControlProjectsClean,
 } from "./type-aware-corpus/summary.mjs";
 import {
   validateCapabilitiesArtifactData as validateCapabilitiesData,
@@ -55,16 +65,31 @@ import {
   verifyLedgerData as verifyLedgerArtifact,
 } from "./type-aware-corpus/ledger.mjs";
 import {
+  COMMANDS,
+  corpusIdentity,
+  corpusUsage,
+  declaredEntryErrors,
   parseArgs as parseCorpusArgs,
+  selectProjects,
+  successMessage,
   validateManifest as validateCorpusManifest,
 } from "./type-aware-corpus/config.mjs";
+import { failDrift, fetchFixtures, releaseCheck } from "./type-aware-corpus/release-check.mjs";
+import { recordReviews, writeReviewPackets } from "./type-aware-corpus/review.mjs";
 import {
-  assertArtifactDirectoryInWorkspace,
+  corpusHome,
   DEPENDENCY_DIRECTORY_NAMES,
+  filesBelow,
   fixtureDependencyEnvironment,
+  nearestDependencyRoot,
+  publishDependencyEnvironment,
+  stageCorpusHome,
 } from "./type-aware-corpus/dependencies.mjs";
 import { WIRE_PROTOCOL_VERSION } from "../tools/type-aware-sidecar/src/generated-protocol.mjs";
 import { cargoFallowBin } from "./cargo-target.mjs";
+import { findCandidates, machineTypeAware } from "./type-aware-corpus/machine-output.mjs";
+import { comparePopulation, validatePopulationMetadata } from "./type-aware-corpus/population.mjs";
+import { runSolutionConfigCliSmoke } from "./type-aware-corpus/solution-smoke.mjs";
 
 export { summarizeAdjudicatedFeatureBuckets };
 
@@ -73,8 +98,9 @@ const REPO_ROOT = resolve(SCRIPT_DIR, "..");
 const DEFAULT_MANIFEST = resolve(REPO_ROOT, "benchmarks/type-aware-corpus.json");
 const DEFAULT_ADJUDICATION = resolve(REPO_ROOT, "benchmarks/type-aware-adjudication.json");
 const DEFAULT_OUT_DIR = resolve(REPO_ROOT, "target/type-aware-corpus");
+const TRACKED_EVIDENCE = resolve(REPO_ROOT, "benchmarks/type-aware-corpus-evidence.json");
 const DEFAULT_FALLOW_BIN = cargoFallowBin(REPO_ROOT, "release");
-const SUPPLEMENTAL_VITEST_ROOT = resolve(DEFAULT_OUT_DIR, "supplemental/vitest");
+const supplementalVitestRoot = (outDir) => resolve(corpusHome(outDir), "supplemental/vitest");
 const SUPPLEMENTAL_VITEST_REPO = "https://github.com/vitest-dev/vitest.git";
 const SUPPLEMENTAL_VITEST_COMMIT = "8fbfcb054a07410e03bd37e6682d15ef5b240ad8";
 const SUPPLEMENTAL_ARTIFACT = resolve(REPO_ROOT, "benchmarks/type-aware-supplemental-smoke.json");
@@ -101,7 +127,7 @@ const REQUIRED_FOCUSED_CASES = [
   "retains Astro template-only members without claiming a checker use",
   "retains Vue template-only members without claiming a checker use",
   "finds a class member used only from an explicitly opened consumer project",
-  "full CLI safely abstains for an explicit solution tsconfig",
+  "full CLI expands an explicit solution tsconfig and abstains when it has no leaf projects",
   "protocol v7 discovers public entry points from a nested package project",
   "protocol v7 includes a direct test consumer in targeted tests",
   "protocol v7 finds semantic consumers and tests across selected projects",
@@ -184,34 +210,9 @@ const loadManifest = (path) => validateManifest(readJson(path, "corpus manifest"
 
 const safeArtifactName = (value) => value.replaceAll(/[^A-Za-z0-9_.-]/g, "_");
 
-const parsePositiveInteger = (value, name) => {
-  const parsed = Number.parseInt(value, 10);
-  if (!Number.isSafeInteger(parsed) || parsed <= 0) fail(`${name} must be a positive integer`);
-  return parsed;
-};
-
-const readOptionValue = (argv, index, option) => {
-  const value = argv[index + 1];
-  if (!value) fail(`${option} requires a value`);
-  return value;
-};
-
 export const parseArgs = (argv) => {
-  const commands = new Set([
-    "prepare",
-    "discover",
-    "measure",
-    "focused",
-    "evidence",
-    "adjudicate",
-    "verify-ledger",
-    "summarize",
-    "verify-publication",
-    "supplemental",
-    "capabilities",
-  ]);
   return parseCorpusArgs(argv, {
-    commands,
+    commands: COMMANDS,
     defaults: () => ({
       discoveryRuns: DEFAULT_DISCOVERY_RUNS,
       fallowBin: DEFAULT_FALLOW_BIN,
@@ -223,46 +224,8 @@ export const parseArgs = (argv) => {
     }),
     fail,
     helpCommands: new Set([undefined, "--help", "-h"]),
-    parsePositiveInteger,
-    readOptionValue,
     resolve,
   });
-};
-
-const usage = () => `Usage: node scripts/type-aware-corpus.mjs <command> [options]
-
-Commands:
-  prepare        Materialize clean worktrees at the pinned public refs
-  discover       Run baseline and refined discovery for the pinned corpus
-  measure        Warm up, then alternate baseline/refined release runs
-  focused        Run the candidate-bearing semantic edge-case suite
-  evidence       Create or refresh the manual evidence ledger template
-  adjudicate     Apply the checked-in review decisions to the evidence ledger
-  verify-ledger  Require truth status and source evidence for every candidate
-  summarize      Verify the ledger and write compact gate metrics
-  verify-publication  Check tracked evidence and summary for generator drift
-  supplemental   Regenerate and verify the clean public Vitest smoke
-  capabilities   Prove all five semantic capabilities on Astro and Vitest
-
-Options:
-  --manifest PATH     Default: benchmarks/type-aware-corpus.json
-  --project ID        Select one project, repeatable
-  --fallow-bin PATH   Default: target/release/fallow
-  --sidecar-bin PATH  Required for discover, measure, focused, evidence, summarize, verify-publication, and supplemental
-  --out-dir PATH      Isolated artifact directory, required with --project
-  --discovery-runs N  Repeated normalized discovery runs, default: ${DEFAULT_DISCOVERY_RUNS}
-  --runs N            Measured pairs per project, default: ${DEFAULT_RUNS}
-  --warmups N         Warmup pairs per project, default: ${DEFAULT_WARMUPS}
-
-Canonical artifacts are written below target/type-aware-corpus. Corpus projects are read-only.`;
-
-const selectProjects = (manifest, selectedIds) => {
-  if (selectedIds.length === 0) return manifest.projects;
-  const selected = new Set(selectedIds);
-  for (const id of selected) {
-    if (!manifest.projects.some((project) => project.id === id)) fail(`unknown project: ${id}`);
-  }
-  return manifest.projects.filter((project) => selected.has(project.id));
 };
 
 export const validatePartialOutput = (options) => {
@@ -334,7 +297,8 @@ const sourceFixtureRoot = (project) => {
   return root;
 };
 
-const preparedFixtureRoot = (project, outDir) => resolve(outDir, "fixtures", project.id);
+const preparedFixtureRoot = (project, outDir) =>
+  resolve(corpusHome(outDir), "fixtures", project.id);
 
 const fixtureCommit = (project) =>
   git(
@@ -360,10 +324,12 @@ const validatePreparedFixture = (project, outDir) => {
   );
   if (dirty !== "") fail(`${project.id} prepared fixture has tracked modifications`);
   assertNoFixtureDependencyDirectories(root, project.id);
+  const entryErrors = declaredEntryErrors(project, root);
+  if (entryErrors.length > 0) fail(entryErrors.join("; "));
   return {
     root,
     commit: actualCommit,
-    dependencyEnvironment: fixtureDependencyEnvironment(root, project.id),
+    dependencyEnvironment: fixtureDependencyEnvironment(root, project.id, corpusHome(outDir)),
   };
 };
 
@@ -373,6 +339,9 @@ const prepareProject = (project, outDir) => {
   const commit = fixtureCommit(project);
   if (!existsSync(root)) {
     mkdirSync(dirname(root), { recursive: true });
+    // The system can clear the temporary directory of the corpus home. The
+    // prune drops the registration of such a removed worktree.
+    git(sourceRoot, ["worktree", "prune"], `${project.id} worktree prune`);
     git(
       sourceRoot,
       ["worktree", "add", "--detach", root, commit],
@@ -397,7 +366,7 @@ const prepareProject = (project, outDir) => {
 };
 
 const prepare = (projects, outDir) => {
-  assertArtifactDirectoryInWorkspace(outDir);
+  stageCorpusHome({ home: corpusHome(outDir) });
   const prepared = projects.map((project) => prepareProject(project, outDir));
   writeJson(resolve(outDir, "fixtures.json"), { schema_version: 1, projects: prepared });
   return prepared;
@@ -405,54 +374,10 @@ const prepare = (projects, outDir) => {
 
 const projectRoot = (project, outDir) => validatePreparedFixture(project, outDir).root;
 
-const processTreeIndexes = (rows) => {
-  const children = new Map();
-  const rssByPid = new Map();
-  rows.forEach(([pid, ppid, rss]) => {
-    rssByPid.set(pid, rss);
-    const siblings = arrayOrEmpty(children.get(ppid));
-    siblings.push(pid);
-    children.set(ppid, siblings);
-  });
-  return { children, rssByPid };
-};
-
-const processTreeRss = (rootPid, children, rssByPid) => {
-  const pending = [rootPid];
-  const seen = new Set();
-  let total = 0;
-  while (pending.length > 0) {
-    const pid = pending.pop();
-    if (seen.has(pid)) continue;
-    seen.add(pid);
-    total += integerOrFallback(rssByPid.get(pid), 0);
-    pending.push(...arrayOrEmpty(children.get(pid)));
-  }
-  return total;
-};
-
-const descendantsRssKb = (rootPid) => {
-  if (process.platform === "win32") return null;
-  const result = spawnSync("ps", ["-axo", "pid=,ppid=,rss="], {
-    encoding: "utf8",
-    maxBuffer: 8 * 1024 * 1024,
-  });
-  if (result.status !== 0) return null;
-  const rows = result.stdout
-    .trim()
-    .split("\n")
-    .map((line) => line.trim().split(/\s+/).map(Number))
-    .filter(
-      ([pid, ppid, rss]) => Number.isFinite(pid) && Number.isFinite(ppid) && Number.isFinite(rss),
-    );
-  const { children, rssByPid } = processTreeIndexes(rows);
-  return processTreeRss(rootPid, children, rssByPid);
-};
-
 export const runProcess = (binary, args, cwd, sidecarBin) =>
   new Promise((accept, reject) => {
     const started = process.hrtime.bigint();
-    const child = spawn(binary, args, {
+    const { child, kill } = spawnTimed(binary, args, {
       cwd,
       env: minimalEnvironment(sidecarBin),
       stdio: ["ignore", "pipe", "pipe"],
@@ -461,14 +386,13 @@ export const runProcess = (binary, args, cwd, sidecarBin) =>
     const stderr = [];
     let stdoutBytes = 0;
     let stderrBytes = 0;
-    let peakRssKb = 0;
     let killedForOutput = false;
     const collect = (chunks, chunk, stream) => {
       const nextBytes =
         stream === "stdout" ? stdoutBytes + chunk.length : stderrBytes + chunk.length;
       if (nextBytes > MAX_OUTPUT_BYTES) {
         killedForOutput = true;
-        child.kill("SIGKILL");
+        kill();
         return;
       }
       chunks.push(chunk);
@@ -478,39 +402,24 @@ export const runProcess = (binary, args, cwd, sidecarBin) =>
     child.stdout.on("data", (chunk) => collect(stdout, chunk, "stdout"));
     child.stderr.on("data", (chunk) => collect(stderr, chunk, "stderr"));
     child.on("error", reject);
-    const sampleProcessTreeRss = () => {
-      const rss = descendantsRssKb(child.pid);
-      if (rss !== null) peakRssKb = Math.max(peakRssKb, rss);
-    };
-    sampleProcessTreeRss();
-    const sampler = setInterval(sampleProcessTreeRss, PROCESS_TREE_RSS_SAMPLE_INTERVAL_MS);
+    const monitor = startUsageMonitor(child.pid, PROCESS_TREE_RSS_SAMPLE_INTERVAL_MS);
     child.on("close", (status, signal) => {
-      clearInterval(sampler);
-      const finalRss = descendantsRssKb(child.pid);
-      if (finalRss !== null) peakRssKb = Math.max(peakRssKb, finalRss);
+      const usage = monitor.stop();
       const wallMs = Number(process.hrtime.bigint() - started) / 1_000_000;
+      const timedStderr = splitTimeReport(Buffer.concat(stderr).toString("utf8"));
       if (killedForOutput) reject(new Error(`fallow output exceeded ${MAX_OUTPUT_BYTES} bytes`));
       else
         accept({
           status,
           signal,
           stdout: Buffer.concat(stdout).toString("utf8"),
-          stderr: Buffer.concat(stderr).toString("utf8"),
+          stderr: timedStderr.stderr,
           wall_ms: wallMs,
-          peak_process_tree_rss_kb: peakRssKb || null,
+          cpu_ms: timedStderr.cpuMs ?? usage.sampledCpuMs,
+          peak_process_tree_rss_kb: usage.peakRssKb,
         });
     });
   });
-
-const findCandidates = (output) => {
-  const candidates = [
-    output.unused_class_members,
-    Object(output.check).unused_class_members,
-    Object(output.results).unused_class_members,
-  ].find((value) => value !== undefined);
-  if (!Array.isArray(candidates)) fail("machine output has no unused_class_members array");
-  return candidates;
-};
 
 const candidateFields = (candidate) => {
   if (!isObject(candidate)) fail("unused class-member candidate must be an object");
@@ -548,7 +457,7 @@ export const candidateKey = (projectId, candidate) => {
   return `tac_${createHash("sha256").update(identity).digest("hex").slice(0, 20)}`;
 };
 
-const candidateSetDigest = (keys) =>
+export const candidateSetDigest = (keys) =>
   createHash("sha256")
     .update(`${[...keys].toSorted().join("\n")}\n`)
     .digest("hex");
@@ -565,44 +474,27 @@ const indexedCandidates = (projectId, output) => {
   return candidates;
 };
 
-const typeAwareMeta = (output) =>
-  [Object(output._meta).type_aware, Object(output.meta).type_aware, null].find(
-    (value) => value !== undefined,
-  );
+const machineCandidates = (projectId, output) => {
+  try {
+    return indexedCandidates(projectId, output);
+  } catch (error) {
+    fail(`${projectId} emitted an unexpected machine output: ${describeError(error)}`);
+  }
+};
 
-const parseMachineOutput = (stdout, projectId) => {
+const parseMachineOutput = (stdout, projectId, refined) => {
   let output;
   try {
     output = JSON.parse(stdout);
   } catch (error) {
-    fail(
-      `${projectId} emitted invalid JSON: ${error instanceof Error ? error.message : String(error)}`,
-    );
-  }
-  const validEnvelope = [isObject(output), [undefined, "dead-code"].includes(output.kind)].every(
-    Boolean,
-  );
-  if (!validEnvelope) {
-    fail(`${projectId} emitted an unexpected machine-output envelope`);
+    fail(`${projectId} emitted invalid JSON: ${describeError(error)}`);
   }
   return {
     output,
-    candidates: indexedCandidates(projectId, output),
-    typeAware: typeAwareMeta(output),
+    candidates: machineCandidates(projectId, output),
+    typeAware: machineTypeAware(projectId, output, refined),
   };
 };
-
-const fallowArgs = (root, refined) => [
-  "dead-code",
-  "--root",
-  root,
-  "--unused-class-members",
-  ...(refined ? ["--type-aware"] : []),
-  "--format",
-  "json",
-  "--quiet",
-  "--no-cache",
-];
 
 const machineErrorDetail = (result) => {
   let detail = result.stderr.trim();
@@ -625,24 +517,30 @@ const persistProcessResult = (rawPath, result, failureMessage) => {
 };
 
 const executeFallow = async ({ project, fallowBin, sidecarBin, refined, rawPath, outDir }) => {
-  const root = projectRoot(project, outDir);
-  const result = await runProcess(fallowBin, fallowArgs(root, refined), REPO_ROOT, sidecarBin);
+  const args = fallowArgs(
+    projectRoot(project, outDir),
+    refined,
+    writeProjectConfig(project, outDir),
+  );
+  const result = await runProcess(fallowBin, args, REPO_ROOT, sidecarBin);
   persistProcessResult(rawPath, result, (failedResult) => {
     const detail = machineErrorDetail(result);
     const mode = refined ? "refined" : "baseline";
     const outcome = firstDefined([failedResult.status, failedResult.signal]);
     return `${project.id} ${mode} run failed (${outcome}): ${detail.slice(0, 2_000)}`;
   });
-  const parsed = parseMachineOutput(result.stdout, project.id);
+  const parsed = parseMachineOutput(result.stdout, project.id, refined);
   return { ...result, ...parsed };
 };
 
-const validateCandidateExpectation = (project, count) => {
-  if ([project.candidate_expectation === "zero", count !== 0].every(Boolean)) {
-    fail(`${project.id} zero-candidate control emitted ${count} candidates`);
+const validateCandidateExpectation = (project, count, refinedCount = 0) => {
+  if (project.candidate_expectation === "zero" && (count !== 0 || refinedCount !== 0)) {
+    failDrift(
+      `${project.id} zero-candidate control emitted ${count} baseline and ${refinedCount} refined candidates`,
+    );
   }
   if ([project.candidate_expectation === "nonzero", count === 0].every(Boolean)) {
-    fail(`${project.id} accuracy-core project emitted no candidates`);
+    failDrift(`${project.id} accuracy-core project emitted no candidates`);
   }
 };
 
@@ -668,33 +566,9 @@ const indexCandidateDecisions = (projectId, metadata) => {
   return decisions;
 };
 
-export const compareCandidateSets = (projectId, baseline, refined, metadata) => {
-  const refinedKeys = new Set(refined.map((candidate) => candidate.key));
-  const baselineKeys = new Set(baseline.map((candidate) => candidate.key));
-  const decisions = indexCandidateDecisions(projectId, metadata);
-  const additions = [...refinedKeys].filter((key) => !baselineKeys.has(key));
-  if (additions.length > 0) {
-    fail(`${projectId} refined output added candidates: ${additions.join(", ")}`);
-  }
-  return baseline.map((candidate) => {
-    const decision = decisions.get(candidate.key);
-    if (!decision) fail(`${projectId} emitted no semantic decision for ${candidate.key}`);
-    const removesFinding = ["confirmed-used", "contract-preserved"].includes(decision.decision);
-    if (removesFinding === refinedKeys.has(candidate.key)) {
-      fail(
-        `${projectId} semantic decision ${decision.decision} disagrees with the refined finding set for ${candidate.key}`,
-      );
-    }
-    return {
-      ...candidate,
-      semantic_status: removesFinding ? decision.decision : "retained",
-      semantic_decision: decision.decision,
-      semantic_completeness: decision.status,
-      owning_projects: arrayOrEmpty(decision.owning_projects),
-      contract: decision.contract ?? null,
-    };
-  });
-};
+export const compareCandidateSets = (projectId, baseline, refined, metadata) =>
+  comparePopulation(projectId, baseline, refined, indexCandidateDecisions(projectId, metadata))
+    .candidates;
 
 const ensureRuntimeInputs = (options) => {
   ensureFile(options.fallowBin, "release fallow binary");
@@ -702,77 +576,7 @@ const ensureRuntimeInputs = (options) => {
   ensureFile(options.sidecarBin, "type-aware sidecar");
 };
 
-const corpusIdentity = (projects) =>
-  projects.map(({ id, repo, ref, role, candidate_expectation }) => ({
-    id,
-    repo,
-    ref,
-    role,
-    candidate_expectation,
-  }));
-
 const sha256File = (path) => createHash("sha256").update(readFileSync(path)).digest("hex");
-
-const dependencyTypeTreeHashes = new Map();
-
-const dependencyTypeTreeHash = (root) => {
-  const cached = dependencyTypeTreeHashes.get(root);
-  if (cached) return cached;
-  const dependencyRoot = resolve(root, "node_modules");
-  const paths = filesBelow(dependencyRoot).filter(
-    (path) =>
-      basename(path) === "package.json" ||
-      path.endsWith(".d.ts") ||
-      path.endsWith(".d.mts") ||
-      path.endsWith(".d.cts"),
-  );
-  const digest = createHash("sha256");
-  for (const path of paths) {
-    digest.update(relative(dependencyRoot, path).replaceAll("\\", "/"));
-    digest.update("\0");
-    digest.update(readFileSync(path));
-    digest.update("\0");
-  }
-  const hash = digest.digest("hex");
-  dependencyTypeTreeHashes.set(root, hash);
-  return hash;
-};
-
-const publishDependencyEnvironment = (environment) => {
-  if (environment.dependency_root === null) {
-    return {
-      dependency_installation: environment.dependency_installation,
-      path_base: "fallow-workspace-root",
-      dependency_root: null,
-      lockfile: null,
-      lockfile_sha256: null,
-      type_declaration_tree_sha256: null,
-    };
-  }
-  const lockfile = resolve(environment.dependency_root, "pnpm-lock.yaml");
-  return {
-    dependency_installation: environment.dependency_installation,
-    path_base: "fallow-workspace-root",
-    dependency_root: relative(REPO_ROOT, environment.dependency_root).replaceAll("\\", "/") || ".",
-    lockfile: relative(REPO_ROOT, lockfile).replaceAll("\\", "/"),
-    lockfile_sha256: sha256File(lockfile),
-    type_declaration_tree_sha256: dependencyTypeTreeHash(environment.dependency_root),
-  };
-};
-
-const filesBelow = (root) => {
-  if (!existsSync(root)) return [];
-  const files = [];
-  const visit = (directory) => {
-    for (const entry of readdirSync(directory, { withFileTypes: true })) {
-      const path = resolve(directory, entry.name);
-      if (entry.isDirectory()) visit(path);
-      else if (entry.isFile()) files.push(path);
-    }
-  };
-  visit(root);
-  return files.toSorted();
-};
 
 const sidecarArtifactHash = (sidecarBin) => {
   const root = dirname(sidecarBin);
@@ -939,21 +743,20 @@ const compactTypeAwareMetadata = (metadata) => {
 
 const discoverProject = async (project, options) => {
   const { baseline, refined } = await runDiscoveryIterations(project, options);
-  validateCandidateExpectation(project, baseline.candidates.length);
-  const candidates = compareCandidateSets(
+  validateCandidateExpectation(project, baseline.candidates.length, refined.candidates.length);
+  const decisions = indexCandidateDecisions(project.id, refined.typeAware);
+  const { candidates, promotions } = comparePopulation(
     project.id,
     baseline.candidates,
     refined.candidates,
-    refined.typeAware,
+    decisions,
   );
-  const metaCount = Object(refined.typeAware).candidate_count;
-  const mismatchedCount = [
-    Number.isSafeInteger(metaCount),
-    metaCount !== baseline.candidates.length,
-  ].every(Boolean);
-  if (mismatchedCount) {
-    fail(`${project.id} type-aware candidate_count does not match baseline output`);
-  }
+  const baselineCounts = validatePopulationMetadata(
+    project.id,
+    refined.typeAware,
+    decisions,
+    baseline.candidates,
+  );
   return {
     id: project.id,
     role: project.role,
@@ -967,6 +770,8 @@ const discoverProject = async (project, options) => {
       ({ semantic_status: status }) => status === "contract-preserved",
     ).length,
     type_aware: compactTypeAwareMetadata(refined.typeAware),
+    baseline_type_aware: baselineCounts,
+    semantic_only_promotions: promotions,
     candidates,
   };
 };
@@ -1007,6 +812,7 @@ const compactRun = (run, mode, iteration, warmup) => {
     warmup,
     mode,
     wall_ms: run.wall_ms,
+    cpu_ms: run.cpu_ms,
     peak_process_tree_rss_kb: run.peak_process_tree_rss_kb,
     candidate_count: run.candidates.length,
     refinement_ms: finiteOrNull(meta.elapsed_ms),
@@ -1051,6 +857,7 @@ const validateBaselineMeasurement = (project, run, state) => {
 
 const validateRefinedMeasurement = (project, run, state) => {
   if (!Array.isArray(state.baselineKeys)) return;
+  validateCandidateExpectation(project, state.baselineKeys.length, run.candidates.length);
   const unexpected = run.candidates.filter(({ key }) => !state.baselineKeys.includes(key));
   if (unexpected.length > 0) fail(`${project.id} refined run added unexpected candidates`);
   const normalized = normalizedRefinement(run);
@@ -1113,94 +920,6 @@ const measure = async (manifest, projects, options) => {
   return report;
 };
 
-const writeSolutionConfigFixture = (root) => {
-  writeFileSync(
-    resolve(root, "package.json"),
-    `${JSON.stringify({ type: "module", main: "src/index.ts" })}\n`,
-  );
-  writeFileSync(
-    resolve(root, "tsconfig.json"),
-    `${JSON.stringify({ files: [], references: [{ path: "packages/lib" }] })}\n`,
-  );
-  mkdirSync(resolve(root, "packages/lib/src"), { recursive: true });
-  mkdirSync(resolve(root, "src"), { recursive: true });
-  writeFileSync(
-    resolve(root, "packages/lib/tsconfig.json"),
-    `${JSON.stringify({ compilerOptions: { composite: true, strict: true }, include: ["src"] })}\n`,
-  );
-  writeFileSync(
-    resolve(root, "packages/lib/src/client.ts"),
-    "export class Client {\n  used(): void {}\n  execute(): void {}\n}\nnew Client().used();\n",
-  );
-  writeFileSync(
-    resolve(root, "src/index.ts"),
-    'import { Client } from "../packages/lib/src/client.js";\nnew Client().used();\n',
-  );
-};
-
-const validateSolutionConfigOutput = (output) => {
-  const metadata = Object(Object(output)._meta).type_aware;
-  const meta = Object(metadata);
-  const valid = [
-    arrayOrEmpty(output.unused_class_members).length === 1,
-    arrayOrEmpty(meta.selected_tsconfigs).length === 0,
-    arrayOrEmpty(meta.projects).length === 0,
-    meta.unresolved_count === 1,
-    meta.abstained_count === 0,
-    Object(meta.abstention_reasons).no_project === 1,
-    arrayOrEmpty(meta.candidate_decisions).some(
-      ({ decision, reason_code: reasonCode }) =>
-        decision === "retained-unresolved" && reasonCode === "no-project",
-    ),
-  ].every(Boolean);
-  if (!valid) {
-    fail(
-      `solution-tsconfig full CLI smoke did not fail closed with an unresolved no-project decision: ${JSON.stringify(
-        { findings: arrayOrEmpty(output.unused_class_members).length, metadata },
-      )}`,
-    );
-  }
-};
-
-const runSolutionConfigCliSmoke = (options) => {
-  ensureFile(options.fallowBin, "fallow binary");
-  const root = mkdtempSync(resolve(tmpdir(), "fallow-type-aware-solution-"));
-  try {
-    writeSolutionConfigFixture(root);
-    const result = spawnSync(
-      options.fallowBin,
-      [
-        "dead-code",
-        "--root",
-        root,
-        "--unused-class-members",
-        "--type-aware",
-        "--type-aware-project",
-        "tsconfig.json",
-        "--format",
-        "json",
-        "--quiet",
-        "--no-cache",
-      ],
-      {
-        cwd: root,
-        encoding: "utf8",
-        env: minimalEnvironment(options.sidecarBin),
-        maxBuffer: 16 * 1024 * 1024,
-      },
-    );
-    if (![0, 1].includes(result.status)) {
-      fail(
-        `solution-tsconfig full CLI smoke failed with exit ${result.status}: stdout=${result.stdout.trim()} stderr=${result.stderr.trim()}`,
-      );
-    }
-    const output = JSON.parse(result.stdout);
-    validateSolutionConfigOutput(output);
-  } finally {
-    rmSync(root, { recursive: true, force: true });
-  }
-};
-
 const focused = (options) => {
   if (!options.sidecarBin) fail("--sidecar-bin is required for focused verification");
   ensureFile(options.sidecarBin, "type-aware sidecar");
@@ -1218,8 +937,10 @@ const focused = (options) => {
   const completedCases = new Set(
     [...result.stdout.matchAll(/^# Subtest: (.+)$/gm)].map((match) => match[1]),
   );
-  runSolutionConfigCliSmoke(options);
-  completedCases.add("full CLI safely abstains for an explicit solution tsconfig");
+  runSolutionConfigCliSmoke(options, { ensureFile, fail });
+  completedCases.add(
+    "full CLI expands an explicit solution tsconfig and abstains when it has no leaf projects",
+  );
   const missingCases = REQUIRED_FOCUSED_CASES.filter((name) => !completedCases.has(name));
   if (missingCases.length > 0) {
     fail(`focused suite is missing required cases: ${missingCases.join(", ")}`);
@@ -1267,22 +988,16 @@ export const validateSupplementalArtifactData = (artifact, decisions, context) =
   });
 };
 
-const prepareSupplementalFixture = () => {
-  if (!existsSync(SUPPLEMENTAL_VITEST_ROOT)) {
-    mkdirSync(dirname(SUPPLEMENTAL_VITEST_ROOT), { recursive: true });
+const prepareSupplementalFixture = (vitestRoot) => {
+  if (!existsSync(vitestRoot)) {
+    mkdirSync(dirname(vitestRoot), { recursive: true });
     git(
       REPO_ROOT,
-      [
-        "clone",
-        "--filter=blob:none",
-        "--no-checkout",
-        SUPPLEMENTAL_VITEST_REPO,
-        SUPPLEMENTAL_VITEST_ROOT,
-      ],
+      ["clone", "--filter=blob:none", "--no-checkout", SUPPLEMENTAL_VITEST_REPO, vitestRoot],
       "supplemental Vitest clone",
     );
     git(
-      SUPPLEMENTAL_VITEST_ROOT,
+      vitestRoot,
       ["checkout", "--detach", SUPPLEMENTAL_VITEST_COMMIT],
       "supplemental Vitest checkout",
     );
@@ -1298,34 +1013,36 @@ const persistTrackedJson = (path, description, artifact, publicationMode, driftM
   if (JSON.stringify(tracked) !== JSON.stringify(artifact)) fail(driftMessage);
 };
 
-const validateSupplementalFixture = () => {
-  ensureFile(resolve(SUPPLEMENTAL_VITEST_ROOT, "package.json"), "supplemental Vitest fixture");
-  const commit = git(SUPPLEMENTAL_VITEST_ROOT, ["rev-parse", "HEAD"], "Vitest fixture HEAD");
+const validateSupplementalFixture = (outDir) => {
+  const vitestRoot = supplementalVitestRoot(outDir);
+  ensureFile(resolve(vitestRoot, "package.json"), "supplemental Vitest fixture");
+  const commit = git(vitestRoot, ["rev-parse", "HEAD"], "Vitest fixture HEAD");
   if (commit !== SUPPLEMENTAL_VITEST_COMMIT) {
     fail(`Vitest fixture is at ${commit}, expected ${SUPPLEMENTAL_VITEST_COMMIT}`);
   }
   const dirty = git(
-    SUPPLEMENTAL_VITEST_ROOT,
+    vitestRoot,
     ["status", "--porcelain", "--untracked-files=all"],
     "Vitest fixture status",
   );
   if (dirty !== "") fail("supplemental Vitest fixture has tracked modifications");
-  assertNoFixtureDependencyDirectories(SUPPLEMENTAL_VITEST_ROOT, "vitest");
+  assertNoFixtureDependencyDirectories(vitestRoot, "vitest");
   return {
     commit,
     dependencyEnvironment: publishDependencyEnvironment(
-      fixtureDependencyEnvironment(SUPPLEMENTAL_VITEST_ROOT, "vitest"),
+      fixtureDependencyEnvironment(vitestRoot, "vitest", corpusHome(outDir)),
     ),
   };
 };
 
 const runSupplementalMode = async (options, rawDir, iteration, mode) => {
+  const vitestRoot = supplementalVitestRoot(options.outDir);
   const refined = mode === "refined";
   const suffix = iteration === 0 ? "" : "-2";
   const rawPath = resolve(rawDir, `vitest-${mode}${suffix}.json`);
   const result = await runProcess(
     options.fallowBin,
-    fallowArgs(SUPPLEMENTAL_VITEST_ROOT, refined),
+    fallowArgs(vitestRoot, refined),
     REPO_ROOT,
     options.sidecarBin,
   );
@@ -1341,12 +1058,13 @@ const runSupplementalMode = async (options, rawDir, iteration, mode) => {
     iteration,
     rawPath,
     raw_sha256: sha256File(rawPath),
-    ...parseMachineOutput(result.stdout, "vitest"),
+    ...parseMachineOutput(result.stdout, "vitest", refined),
   };
 };
 
 const collectSupplementalRuns = async (options) => {
   const rawDir = resolve(DEFAULT_OUT_DIR, "supplemental");
+  mkdirSync(rawDir, { recursive: true });
   const runs = [];
   for (let iteration = 0; iteration < 2; iteration += 1) {
     for (const mode of runOrderForIteration(iteration)) {
@@ -1495,8 +1213,8 @@ const buildSupplementalArtifact = (context) => ({
 
 const supplemental = async (options, publicationMode = "write") => {
   ensureRuntimeInputs(options);
-  prepareSupplementalFixture();
-  const { commit, dependencyEnvironment } = validateSupplementalFixture();
+  prepareSupplementalFixture(supplementalVitestRoot(options.outDir));
+  const { commit, dependencyEnvironment } = validateSupplementalFixture(options.outDir);
   const runs = await collectSupplementalRuns(options);
   validateSupplementalDeterminism(runs);
   const baseline = initialSupplementalRun(runs, "baseline");
@@ -1536,18 +1254,19 @@ const supplemental = async (options, publicationMode = "write") => {
 
 const readDiscovery = (outDir) => readJson(resolve(outDir, "discovery.json"), "discovery artifact");
 
-const sourceLineEvidence = (root, candidate) => {
-  const sourcePath = resolve(root, candidate.path);
-  const relativeToRoot = relative(root, sourcePath);
-  if ([relativeToRoot.startsWith(`..${sep}`), relativeToRoot === ".."].some(Boolean)) {
-    fail(`${candidate.key} source path escapes its fixture`);
-  }
+const sourceLineEvidence = (root, candidate, dependencyRoot = null) => {
+  const path = dependencyRoot
+    ? contractDeclarationPath(root, dependencyRoot, candidate.path)
+    : candidate.path;
+  const sourcePath = path === null ? null : resolveEvidencePath(root, path, dependencyRoot);
+  if (sourcePath === null || (dependencyRoot && !existingFile(sourcePath)))
+    fail(`${candidate.key ?? candidate.path} source path is missing or escapes its fixture`);
   let excerpt = "";
   if (existingFile(sourcePath)) {
     const lines = readFileSync(sourcePath, "utf8").split(/\r?\n/);
     excerpt = (lines[Math.max(0, candidate.line - 1)] ?? "").trim();
   }
-  return { path: candidate.path, line: candidate.line, col: candidate.col, excerpt };
+  return { path, line: candidate.line, col: candidate.col, excerpt };
 };
 
 const sourceLocationEvidence = (root, location) => {
@@ -1778,6 +1497,7 @@ const refinementProofs = (manifest, options) => {
     sourceLineEvidence(astroRoot, astroCandidate),
     ...arrayOrEmpty(Object(Object(astroLedger).source_evidence).uses).slice(0, 2),
   ];
+  const vitestRoot = supplementalVitestRoot(options.outDir);
 
   const supplementalArtifact = validateSupplementalArtifactData(
     readJson(SUPPLEMENTAL_ARTIFACT, "tracked supplemental artifact"),
@@ -1787,17 +1507,19 @@ const refinementProofs = (manifest, options) => {
       sidecarSha256: sidecarArtifactHash(options.sidecarBin),
       sourceRoot: REPO_ROOT,
       dependencyEnvironment: publishDependencyEnvironment(
-        fixtureDependencyEnvironment(SUPPLEMENTAL_VITEST_ROOT, "vitest"),
+        fixtureDependencyEnvironment(vitestRoot, "vitest", corpusHome(options.outDir)),
       ),
     },
   );
   const baseline = parseMachineOutput(
     readFileSync(resolve(DEFAULT_OUT_DIR, "supplemental/vitest-baseline.json"), "utf8"),
     "vitest",
+    false,
   );
   const refined = parseMachineOutput(
     readFileSync(resolve(DEFAULT_OUT_DIR, "supplemental/vitest-refined.json"), "utf8"),
     "vitest",
+    true,
   );
   const reviewedKeys = new Set(supplementalArtifact.independent_review.reviewed_candidate_keys);
   const vitestCandidate = compareCandidateSets(
@@ -1821,7 +1543,7 @@ const refinementProofs = (manifest, options) => {
     vitest: compactRefinement(
       vitestCandidate,
       supplementalArtifact.result.confirmed_used,
-      [sourceLineEvidence(SUPPLEMENTAL_VITEST_ROOT, vitestCandidate)],
+      [sourceLineEvidence(vitestRoot, vitestCandidate)],
       true,
     ),
   };
@@ -1849,36 +1571,35 @@ export const validateCapabilitiesArtifactData = (artifact, context) => {
   });
 };
 
-const capabilityDependencyEnvironments = (roots) => {
+const capabilityDependencyEnvironments = (roots, home) => {
   const environments = {};
   roots.forEach(([id, root]) => {
     const dirty = git(root, ["status", "--porcelain", "--untracked-files=all"], `${id} status`);
     if (dirty !== "") fail(`${id} capability fixture has tracked modifications`);
     assertNoFixtureDependencyDirectories(root, id);
-    environments[id] = publishDependencyEnvironment(fixtureDependencyEnvironment(root, id));
+    environments[id] = publishDependencyEnvironment(fixtureDependencyEnvironment(root, id, home));
   });
   return environments;
 };
 
 const capabilities = async (manifest, options, publicationMode = "write") => {
   ensureRuntimeInputs(options);
-  prepareSupplementalFixture();
+  const vitestRoot = supplementalVitestRoot(options.outDir);
+  prepareSupplementalFixture(vitestRoot);
   const astroProject = manifest.projects.find(({ id }) => id === "astro");
   if (!astroProject) fail("capability proof requires the Astro corpus project");
   const astroRoot = projectRoot(astroProject, options.outDir);
-  validatePreparedFixture(astroProject, options.outDir);
-  const vitestCommit = git(
-    SUPPLEMENTAL_VITEST_ROOT,
-    ["rev-parse", "HEAD"],
-    "Vitest capability fixture HEAD",
-  );
+  const vitestCommit = git(vitestRoot, ["rev-parse", "HEAD"], "Vitest capability fixture HEAD");
   if (vitestCommit !== SUPPLEMENTAL_VITEST_COMMIT) {
     fail(`Vitest capability fixture is at ${vitestCommit}, expected ${SUPPLEMENTAL_VITEST_COMMIT}`);
   }
-  const dependencyEnvironments = capabilityDependencyEnvironments([
-    ["astro", astroRoot],
-    ["vitest", SUPPLEMENTAL_VITEST_ROOT],
-  ]);
+  const dependencyEnvironments = capabilityDependencyEnvironments(
+    [
+      ["astro", astroRoot],
+      ["vitest", vitestRoot],
+    ],
+    corpusHome(options.outDir),
+  );
 
   const astroInspect = await capabilityProcess(options, "astro-inspect", astroRoot, [
     "inspect",
@@ -1892,23 +1613,18 @@ const capabilities = async (manifest, options, publicationMode = "write") => {
     "--type-aware-project",
     "packages/telemetry/tsconfig.test.json",
   ]);
-  const vitestInspect = await capabilityProcess(
-    options,
-    "vitest-inspect",
-    SUPPLEMENTAL_VITEST_ROOT,
-    [
-      "inspect",
-      "--root",
-      SUPPLEMENTAL_VITEST_ROOT,
-      "--symbol",
-      "packages/vitest/src/public/config.ts:defineConfig",
-      "--type-aware",
-      "--type-aware-project",
-      "packages/vitest/tsconfig.json",
-      "--type-aware-project",
-      "test/tsconfig.json",
-    ],
-  );
+  const vitestInspect = await capabilityProcess(options, "vitest-inspect", vitestRoot, [
+    "inspect",
+    "--root",
+    vitestRoot,
+    "--symbol",
+    "packages/vitest/src/public/config.ts:defineConfig",
+    "--type-aware",
+    "--type-aware-project",
+    "packages/vitest/tsconfig.json",
+    "--type-aware-project",
+    "test/tsconfig.json",
+  ]);
   const astroCoupling = await capabilityProcess(options, "astro-coupling", astroRoot, [
     "health",
     "--root",
@@ -1918,20 +1634,15 @@ const capabilities = async (manifest, options, publicationMode = "write") => {
     "--type-aware-project",
     "packages/astro/tsconfig.build.json",
   ]);
-  const vitestCoupling = await capabilityProcess(
-    options,
-    "vitest-coupling",
-    SUPPLEMENTAL_VITEST_ROOT,
-    [
-      "health",
-      "--root",
-      SUPPLEMENTAL_VITEST_ROOT,
-      "--type-aware",
-      "--type-coupling",
-      "--type-aware-project",
-      "packages/vitest/tsconfig.json",
-    ],
-  );
+  const vitestCoupling = await capabilityProcess(options, "vitest-coupling", vitestRoot, [
+    "health",
+    "--root",
+    vitestRoot,
+    "--type-aware",
+    "--type-coupling",
+    "--type-aware-project",
+    "packages/vitest/tsconfig.json",
+  ]);
   const refinements = refinementProofs(manifest, options);
   const astroSemantic = semanticCapabilityProof(
     astroRoot,
@@ -1939,7 +1650,7 @@ const capabilities = async (manifest, options, publicationMode = "write") => {
     astroCoupling.output,
   );
   const vitestSemantic = semanticCapabilityProof(
-    SUPPLEMENTAL_VITEST_ROOT,
+    vitestRoot,
     vitestInspect.output,
     vitestCoupling.output,
   );
@@ -1987,7 +1698,7 @@ const capabilities = async (manifest, options, publicationMode = "write") => {
   validateCapabilitiesArtifactData(artifact, {
     fallowSha256: sha256File(options.fallowBin),
     sidecarSha256: sidecarArtifactHash(options.sidecarBin),
-    roots: { astro: astroRoot, vitest: SUPPLEMENTAL_VITEST_ROOT },
+    roots: { astro: astroRoot, vitest: vitestRoot },
     commits: {
       astro: artifact.repositories[0].commit,
       vitest: SUPPLEMENTAL_VITEST_COMMIT,
@@ -2107,7 +1818,11 @@ const evidenceLedgerEntry = (
         : {
             relation: candidate.contract.relation,
             optional: candidate.contract.optional,
-            declaration: sourceLineEvidence(root, candidate.contract.declaration),
+            declaration: sourceLineEvidence(
+              root,
+              candidate.contract.declaration,
+              nearestDependencyRoot(root),
+            ),
           },
     ...featureBuckets,
     truth: firstDefined([old.truth, "pending"]),
@@ -2253,10 +1968,13 @@ export const independentReviewErrors = (allEntries, reviews) => {
 
 const validateDecisionReferences = (decisions, entriesByKey) => {
   Object.keys(Object(decisions.known_unused)).forEach((key) => {
-    if (!entriesByKey.has(key)) fail(`adjudication references unknown unused candidate ${key}`);
+    if (!entriesByKey.has(key))
+      failDrift(`adjudication references unknown unused candidate ${key}`);
   });
   Object.keys(Object(decisions.feature_overrides)).forEach((key) => {
-    if (!entriesByKey.has(key)) fail(`adjudication references unknown feature candidate ${key}`);
+    if (!entriesByKey.has(key)) {
+      failDrift(`adjudication references unknown feature candidate ${key}`);
+    }
   });
 };
 
@@ -2318,7 +2036,7 @@ const adjudicate = (outDir) => {
   const entriesByKey = new Map(ledger.candidates.map((entry) => [entry.key, entry]));
   validateDecisionReferences(decisions, entriesByKey);
   const reviewErrors = independentReviewErrors(ledger.candidates, decisions.independent_reviews);
-  if (reviewErrors.length > 0) fail(reviewErrors.join("\n"));
+  if (reviewErrors.length > 0) failDrift(reviewErrors.join("\n"));
   ledger.candidates.forEach((entry) => adjudicateEntry(entry, decisions));
   ledger.adjudication = {
     decisions_sha256: sha256File(DEFAULT_ADJUDICATION),
@@ -2347,10 +2065,9 @@ export const verifyLedgerData = (discovery, ledger) => {
   });
 };
 
-const evidenceSourcePath = (entry, location, root, errors) => {
-  const sourcePath = resolve(root, location.path);
-  const relativeToRoot = relative(root, sourcePath);
-  if ([relativeToRoot.startsWith(`..${sep}`), relativeToRoot === ".."].some(Boolean)) {
+const evidenceSourcePath = (entry, location, root, errors, dependencyRoot) => {
+  const sourcePath = resolveEvidencePath(root, location.path, dependencyRoot);
+  if (sourcePath === null) {
     errors.push(`${entry.key}: evidence path escapes the prepared fixture`);
     return null;
   }
@@ -2372,9 +2089,9 @@ const verifyEvidenceExcerpt = (entry, location, sourcePath, errors) => {
   }
 };
 
-const verifyEvidenceLocation = (entry, location, root, errors) => {
+const verifyEvidenceLocation = (entry, location, root, errors, dependencyRoot = null) => {
   if (!evidenceLocationValid(location)) return;
-  const sourcePath = evidenceSourcePath(entry, location, root, errors);
+  const sourcePath = evidenceSourcePath(entry, location, root, errors, dependencyRoot);
   if (sourcePath === null) return;
   verifyEvidenceExcerpt(entry, location, sourcePath, errors);
 };
@@ -2386,14 +2103,19 @@ const verifyEntrySourceEvidence = (entry, projects, roots, errors) => {
     return;
   }
   const sourceEvidence = Object(entry.source_evidence);
-  const locations = [
-    sourceEvidence.declaration,
-    ...arrayOrEmpty(sourceEvidence.uses),
-    ...(entry.contract == null ? [] : [Object(entry.contract).declaration]),
-  ];
-  locations.forEach((location) =>
-    verifyEvidenceLocation(entry, location, roots.get(project.id), errors),
+  const root = roots.get(project.id);
+  [sourceEvidence.declaration, ...arrayOrEmpty(sourceEvidence.uses)].forEach((location) =>
+    verifyEvidenceLocation(entry, location, root, errors),
   );
+  if (entry.contract != null) {
+    verifyEvidenceLocation(
+      entry,
+      Object(entry.contract).declaration,
+      root,
+      errors,
+      nearestDependencyRoot(root),
+    );
+  }
 };
 
 const verifySourceEvidence = (manifest, ledger, outDir) => {
@@ -2520,7 +2242,7 @@ const publicationEvidence = (
 
 const persistPublicationEvidence = (summary, publicationArtifact, publicationMode) => {
   if (!summary.gate.go) return;
-  const evidencePath = resolve(REPO_ROOT, "benchmarks/type-aware-corpus-evidence.json");
+  const evidencePath = TRACKED_EVIDENCE;
   const summaryPath = resolve(REPO_ROOT, "benchmarks/type-aware-corpus-summary.md");
   const summaryMarkdown = renderSummaryMarkdown(summary);
   if (publicationMode === "write") {
@@ -2597,6 +2319,7 @@ const summarize = (manifest, options, publicationMode = "write") => {
   const baselineRuns = measuredRuns(measurements, "baseline");
   const refinedRuns = measuredRuns(measurements, "refined");
   const overheads = pairedOverheads(measurements.projects);
+  const wallOverheads = pairedOverheads(measurements.projects, "wall");
   const confirmedProjects = new Set(
     [...correctConfirmed, ...correctContracts].map(({ project_id }) => project_id),
   );
@@ -2609,15 +2332,17 @@ const summarize = (manifest, options, publicationMode = "write") => {
       sidecarSha256: discovery.provenance.sidecar.sha256,
       sourceRoot: REPO_ROOT,
       dependencyEnvironment: publishDependencyEnvironment(
-        fixtureDependencyEnvironment(SUPPLEMENTAL_VITEST_ROOT, "vitest"),
+        fixtureDependencyEnvironment(
+          supplementalVitestRoot(options.outDir),
+          "vitest",
+          corpusHome(options.outDir),
+        ),
       ),
     },
   );
   addSupplementalConfirmation(confirmedProjects, supplementalArtifact);
   const featureBucketValue = summarizeAdjudicatedFeatureBuckets(entries);
-  const zeroControlsClean = discovery.projects
-    .filter(({ role }) => role === "zero-control")
-    .every(({ baseline_candidate_count }) => baseline_candidate_count === 0);
+  const zeroControlsClean = zeroControlProjectsClean(discovery.projects);
   const confirmationPrecision = safeRatio(correctConfirmed.length, confirmed.length);
   const coverage = typeEvidenceCoverage(correctConfirmed.length, entries.length, {
     abstainedCount,
@@ -2649,14 +2374,13 @@ const summarize = (manifest, options, publicationMode = "write") => {
     incorrectConfirmedCount: incorrectConfirmed.length + incorrectContracts.length,
     independentSignoff,
     isObject,
-    marginalOverheadP95,
     platform: process.platform,
     refinedRssP95,
     thresholds,
     zeroControlsClean,
   });
   const summary = {
-    schema_version: 4,
+    schema_version: 6,
     gate: {
       go: Object.values(checks).every(Boolean),
       checks,
@@ -2687,13 +2411,15 @@ const summarize = (manifest, options, publicationMode = "write") => {
       adjudicated_truth_count: adjudicatedTruthCount,
       adjudicated_truth_coverage: adjudicatedTruthCoverage,
       adjudication_scope:
-        "Confirmed uses, required contracts, and reviewed declaration-only negatives; indeterminate candidates are excluded and corpus-wide recall is not claimed.",
+        "Baseline class members only: confirmed uses, required contracts, and reviewed declaration-only negatives. Semantic-only promotions and indeterminate candidates are excluded; corpus-wide recall is not claimed.",
       correct_unused_retention: correctUnusedRetention,
       abstained_count: abstainedCount,
       abstention,
       unresolved_count: unresolvedCount,
       unresolved: safeRatio(unresolvedCount, entries.length),
     },
+    ignored_paths: manifestIgnoredPaths(manifest.projects),
+    declared_entries: manifestDeclaredEntries(manifest.projects),
     value: {
       confirmed_repository_count: confirmedProjects.size,
       confirmed_repositories: [...confirmedProjects].toSorted(),
@@ -2721,8 +2447,13 @@ const summarize = (manifest, options, publicationMode = "write") => {
         ),
       },
       marginal_overhead_ms: {
+        clock: overheadClock(measurements.projects),
         median: percentile(overheads, 0.5),
         p95: marginalOverheadP95,
+      },
+      marginal_wall_overhead_ms: {
+        median: percentile(wallOverheads, 0.5),
+        p95: percentile(wallOverheads, 0.95),
       },
       process_tree_peak_rss_kb: {
         baseline_p95: percentile(
@@ -2764,6 +2495,48 @@ const verifyPublication = async (manifest, options) => {
   await capabilities(manifest, options, "verify");
 };
 
+const reviewPackets = (manifest, outDir) =>
+  writeReviewPackets({
+    ledger: readJson(resolve(outDir, "ledger.json"), "evidence ledger"),
+    decisions: readJson(DEFAULT_ADJUDICATION, "adjudication decisions"),
+    manifest,
+    rootFor: (project) => projectRoot(project, outDir),
+    dependencyRoot: corpusHome(outDir),
+    outDir,
+  });
+
+const writeRecordedReviews = (manifest, options) => {
+  if (!options.reviewsDir || options.projects.length > 0) {
+    fail("record-reviews requires --reviews DIR and the complete corpus, without --project");
+  }
+  const decisions = recordReviews({
+    ledger: readJson(resolve(options.outDir, "ledger.json"), "evidence ledger"),
+    decisions: readJson(DEFAULT_ADJUDICATION, "adjudication decisions"),
+    manifest,
+    reviewsDir: options.reviewsDir,
+    digests: { candidateSetDigest, independentReviewDigest },
+    reviewedOn: new Date().toISOString().slice(0, 10),
+    fail,
+  });
+  writeJson(DEFAULT_ADJUDICATION, decisions);
+};
+
+const runReleaseCheck = (manifest, options) => {
+  if (options.projects.length > 0)
+    fail("release-check runs the complete corpus, without --project");
+  const tracked = readJson(TRACKED_EVIDENCE, "tracked corpus evidence");
+  return releaseCheck({
+    phases: {
+      prepare: () => prepare(manifest.projects, options.outDir),
+      discover: () => discover(manifest, manifest.projects, options),
+      evidence: () => evidence(manifest, manifest.projects, options),
+      adjudicate: () => adjudicate(options.outDir),
+    },
+    trackedCandidateCount: tracked.summary.accuracy.candidate_count,
+    fail,
+  });
+};
+
 const executeCommand = async (manifest, projects, options) => {
   const handlers = {
     prepare: () => prepare(projects, options.outDir),
@@ -2777,32 +2550,48 @@ const executeCommand = async (manifest, projects, options) => {
     "verify-publication": () => verifyPublication(manifest, options),
     supplemental: () => supplemental(options),
     capabilities: () => capabilities(manifest, options),
+    "review-packets": () => reviewPackets(manifest, options.outDir),
+    "record-reviews": () => writeRecordedReviews(manifest, options),
+    "fetch-fixtures": () => fetchFixtures({ projects, repoRoot: REPO_ROOT, fail }),
+    "release-check": () => runReleaseCheck(manifest, options),
   };
   await handlers[options.command]();
-};
-
-const successMessage = (options) => {
-  const messages = {
-    "verify-ledger": "verify-ledger: evidence ledger is valid",
-    "verify-publication": "verify-publication: tracked evidence matches the generator",
-    supplemental: `supplemental: artifact written to ${SUPPLEMENTAL_ARTIFACT}`,
-    capabilities: `capabilities: artifact written to ${CAPABILITIES_ARTIFACT}`,
-  };
-  return messages[options.command] ?? `${options.command}: artifacts written to ${options.outDir}`;
 };
 
 export const main = async (argv = process.argv.slice(2)) => {
   const options = parseArgs(argv);
   if (options.command === "help") {
-    console.log(usage());
+    console.log(
+      corpusUsage({
+        defaultDiscoveryRuns: DEFAULT_DISCOVERY_RUNS,
+        defaultRuns: DEFAULT_RUNS,
+        defaultWarmups: DEFAULT_WARMUPS,
+      }),
+    );
     return 0;
   }
   const manifest = loadManifest(options.manifest);
-  const projects = selectProjects(manifest, options.projects);
+  const projects = selectProjects(manifest, options.projects, fail);
   validatePartialOutput(options);
   mkdirSync(options.outDir, { recursive: true });
+  if (options.sidecarBin !== null) {
+    ensureFile(options.sidecarBin, "type-aware sidecar");
+    // The pinned set holds only the default backend. A run with an
+    // experimental backend keeps the sidecar and its own backend install.
+    const staged = stageCorpusHome({
+      home: corpusHome(options.outDir),
+      sidecarBin: selectedBackend() === DEFAULT_BACKEND ? options.sidecarBin : null,
+    });
+    if (staged !== null) options.sidecarBin = staged;
+  }
   await executeCommand(manifest, projects, options);
-  console.log(successMessage(options));
+  console.log(
+    successMessage(options, {
+      adjudication: DEFAULT_ADJUDICATION,
+      capabilities: CAPABILITIES_ARTIFACT,
+      supplemental: SUPPLEMENTAL_ARTIFACT,
+    }),
+  );
   return 0;
 };
 

@@ -95,8 +95,8 @@ fn unused_type_names(results: &fallow_core::results::AnalysisResults) -> Vec<&st
 
 #[test]
 fn ambient_star_re_exports_credit_every_target_export() {
-    let results = fallow_core::analyze(&create_config(fixture_path(FIXTURE)))
-        .expect("analysis should succeed");
+    let results =
+        crate::run(&create_config(fixture_path(FIXTURE))).expect("analysis should succeed");
     let unused_exports = unused_export_pairs(&results);
     let unused_export_names: Vec<&str> = unused_exports.iter().map(|(_, n)| n.as_str()).collect();
     let unused_type_names = unused_type_names(&results);
@@ -104,8 +104,7 @@ fn ambient_star_re_exports_credit_every_target_export() {
     // `export * from './impl'` (entry-point ambient.d.ts), `export * as impl
     // from './ns-impl'` (ambient-ns.d.ts), and `export * from './shim-impl'`
     // (shim.ts, a reachable non-entry module) credit every named export of
-    // their target. The non-entry module is the case that previously credited
-    // nothing. `helperE` and `DeepMerged` only reach impl.ts through its own
+    // their target. `helperE` and `DeepMerged` only reach impl.ts through its own
     // `export *`; `subOne`, `SubPair`, `nested`, `nestedOne`, and
     // `subDeepOne` only through its `export * as sub` namespace and sub.ts's
     // own star and namespace chains; `shimSubOne` through shim-impl.ts's
@@ -169,8 +168,8 @@ fn ambient_star_re_exports_credit_every_target_export() {
 
 #[test]
 fn ambient_star_forms_follow_es_default_semantics() {
-    let results = fallow_core::analyze(&create_config(fixture_path(FIXTURE)))
-        .expect("analysis should succeed");
+    let results =
+        crate::run(&create_config(fixture_path(FIXTURE))).expect("analysis should succeed");
     let unused_default_files: Vec<String> = unused_export_pairs(&results)
         .into_iter()
         .filter(|(_, name)| name == "default")
@@ -207,12 +206,13 @@ fn ambient_star_forms_follow_es_default_semantics() {
 
 #[test]
 fn ambient_named_and_type_only_forms_keep_type_space_credit() {
-    let output = fallow_core::analyze_with_trace(&create_config(fixture_path(FIXTURE)))
+    let output = crate::common::trace(&create_config(fixture_path(FIXTURE)))
         .expect("analysis should succeed");
     let graph = output
         .graph
         .as_ref()
-        .expect("analyze_with_trace retains the graph");
+        .expect("analyze_with_trace retains the graph")
+        .graph_for_test();
     let unused_exports = unused_export_pairs(&output.results);
     let unused_type_names = unused_type_names(&output.results);
 
@@ -231,7 +231,7 @@ fn ambient_named_and_type_only_forms_keep_type_space_credit() {
         ("src/import-impl.ts", "ImportPair"),
         ("src/import-impl.ts", "JsdocPair"),
     ] {
-        let (type_slot, value_slot) = pair_slots(module_named(&graph.modules, path), name);
+        let (type_slot, value_slot) = pair_slots(module_named(graph.modules(), path), name);
         assert!(
             type_slot
                 .references_in(ExportNamespace::Type)
@@ -263,31 +263,32 @@ fn ambient_named_and_type_only_forms_keep_type_space_credit() {
 
 #[test]
 fn ambient_star_re_exports_leave_no_surface_on_the_declaring_file() {
-    let output = fallow_core::analyze_with_trace(&create_config(fixture_path(FIXTURE)))
+    let output = crate::common::trace(&create_config(fixture_path(FIXTURE)))
         .expect("analysis should succeed");
     let graph = output
         .graph
         .as_ref()
-        .expect("analyze_with_trace retains the graph");
+        .expect("analyze_with_trace retains the graph")
+        .graph_for_test();
 
-    let ambient = module_named(&graph.modules, "src/ambient.d.ts");
+    let ambient = module_named(graph.modules(), "src/ambient.d.ts");
     assert!(
         ambient.is_entry_point(),
         "the fixture must keep the declaring file an entry point (package.json `types`): \
          that is where the star surface used to launder target exports"
     );
-    let shim = module_named(&graph.modules, "src/shim.ts");
+    let shim = module_named(graph.modules(), "src/shim.ts");
     assert!(
         shim.is_reachable() && !shim.is_entry_point(),
         "the fixture must keep shim.ts a reachable non-entry module so the credit cannot \
          come from entry-point star propagation"
     );
     for path in ["src/ambient.d.ts", "src/ambient-ns.d.ts", "src/shim.ts"] {
-        let module = module_named(&graph.modules, path);
+        let module = module_named(graph.modules(), path);
         let re_exports: Vec<(&str, &str)> = module
             .re_exports
             .iter()
-            .map(|e| (e.imported_name.as_str(), e.exported_name.as_str()))
+            .map(|e| (e.imported_name(graph), e.exported_name(graph)))
             .collect();
         assert!(
             re_exports.is_empty(),
@@ -306,7 +307,7 @@ fn ambient_star_re_exports_leave_no_surface_on_the_declaring_file() {
         ("src/ns-impl.ts", &["helperC"][..]),
         ("src/shim-impl.ts", &["helperD"][..]),
     ] {
-        let module = module_named(&graph.modules, path);
+        let module = module_named(graph.modules(), path);
         for name in names {
             let kinds: Vec<ReferenceKind> = export_named(module, name)
                 .references
@@ -328,8 +329,8 @@ fn ambient_star_re_exports_leave_no_surface_on_the_declaring_file() {
 
     // The whole-module credit follows the target's own `export *` chain: the
     // graph propagates it from impl.ts (the barrel) to impl-deep.ts.
-    let impl_module = module_named(&graph.modules, "src/impl.ts");
-    let helper_e = export_named(module_named(&graph.modules, "src/impl-deep.ts"), "helperE");
+    let impl_module = module_named(graph.modules(), "src/impl.ts");
+    let helper_e = export_named(module_named(graph.modules(), "src/impl-deep.ts"), "helperE");
     assert!(
         helper_e
             .references
@@ -342,12 +343,13 @@ fn ambient_star_re_exports_leave_no_surface_on_the_declaring_file() {
 
 #[test]
 fn ambient_star_chain_covers_the_targets_namespace_re_exports() {
-    let output = fallow_core::analyze_with_trace(&create_config(fixture_path(FIXTURE)))
+    let output = crate::common::trace(&create_config(fixture_path(FIXTURE)))
         .expect("analysis should succeed");
     let graph = output
         .graph
         .as_ref()
-        .expect("analyze_with_trace retains the graph");
+        .expect("analyze_with_trace retains the graph")
+        .graph_for_test();
 
     let credited_from = |module: &ModuleNode, name: &str, from: &ModuleNode| {
         let export = export_named(module, name);
@@ -371,8 +373,8 @@ fn ambient_star_chain_covers_the_targets_namespace_re_exports() {
     // impl.ts `export * as sub from './sub'`: the ambient star reaches the
     // namespace object, so every export of sub.ts, `default` included, is
     // credited from impl.ts by the namespace re-export phase.
-    let impl_module = module_named(&graph.modules, "src/impl.ts");
-    let sub = module_named(&graph.modules, "src/sub.ts");
+    let impl_module = module_named(graph.modules(), "src/impl.ts");
+    let sub = module_named(graph.modules(), "src/sub.ts");
     for name in ["subOne", "nested", "default"] {
         credited_from(sub, name, impl_module);
     }
@@ -380,7 +382,7 @@ fn ambient_star_chain_covers_the_targets_namespace_re_exports() {
     // sub.ts's own `export *` source gets the star treatment (named exports,
     // never `default`) and its own `export * as nested` source the namespace
     // treatment, recursively.
-    let sub_deep = module_named(&graph.modules, "src/sub-deep.ts");
+    let sub_deep = module_named(graph.modules(), "src/sub-deep.ts");
     let sub_deep_one = export_named(sub_deep, "subDeepOne");
     assert!(
         sub_deep_one
@@ -394,15 +396,15 @@ fn ambient_star_chain_covers_the_targets_namespace_re_exports() {
         export_named(sub_deep, "default").references.is_empty(),
         "sub-deep.ts:default is not part of sub.ts's `export *` surface"
     );
-    let nested = module_named(&graph.modules, "src/sub-nested.ts");
+    let nested = module_named(graph.modules(), "src/sub-nested.ts");
     for name in ["nestedOne", "default"] {
         credited_from(nested, name, sub);
     }
 
     // The reachable non-entry shim follows the same rule for its target's
     // `export * as shimSub` namespace.
-    let shim_impl = module_named(&graph.modules, "src/shim-impl.ts");
-    let shim_sub = module_named(&graph.modules, "src/shim-sub.ts");
+    let shim_impl = module_named(graph.modules(), "src/shim-impl.ts");
+    let shim_sub = module_named(graph.modules(), "src/shim-sub.ts");
     for name in ["shimSubOne", "default"] {
         credited_from(shim_sub, name, shim_impl);
     }
@@ -410,12 +412,13 @@ fn ambient_star_chain_covers_the_targets_namespace_re_exports() {
 
 #[test]
 fn ambient_star_forms_credit_both_declarations_of_a_type_value_pair() {
-    let output = fallow_core::analyze_with_trace(&create_config(fixture_path(FIXTURE)))
+    let output = crate::common::trace(&create_config(fixture_path(FIXTURE)))
         .expect("analysis should succeed");
     let graph = output
         .graph
         .as_ref()
-        .expect("analyze_with_trace retains the graph");
+        .expect("analyze_with_trace retains the graph")
+        .graph_for_test();
 
     // Each pair has two export slots: the type declaration is credited in
     // the type namespace and the value declaration in the value namespace.
@@ -429,7 +432,7 @@ fn ambient_star_forms_credit_both_declarations_of_a_type_value_pair() {
         ("src/sub.ts", "SubPair", ReferenceKind::NamespaceImport),
         ("src/impl-deep.ts", "DeepMerged", ReferenceKind::ReExport),
     ] {
-        let (type_slot, value_slot) = pair_slots(module_named(&graph.modules, path), name);
+        let (type_slot, value_slot) = pair_slots(module_named(graph.modules(), path), name);
         for (export, namespace) in [
             (type_slot, ExportNamespace::Type),
             (value_slot, ExportNamespace::Value),
@@ -445,7 +448,7 @@ fn ambient_star_forms_credit_both_declarations_of_a_type_value_pair() {
 
     // `export * as impl` forwards the namespace object, so `impl.default`
     // credits the target's default export; plain `export *` never does.
-    let ns_default = export_named(module_named(&graph.modules, "src/ns-impl.ts"), "default");
+    let ns_default = export_named(module_named(graph.modules(), "src/ns-impl.ts"), "default");
     assert!(
         ns_default
             .references
@@ -455,7 +458,7 @@ fn ambient_star_forms_credit_both_declarations_of_a_type_value_pair() {
          member, found {:?}",
         reference_shapes(ns_default)
     );
-    let star_default = export_named(module_named(&graph.modules, "src/impl.ts"), "default");
+    let star_default = export_named(module_named(graph.modules(), "src/impl.ts"), "default");
     assert!(
         star_default.references.is_empty(),
         "impl.ts:default is not part of the `export *` surface and must carry no \
@@ -471,7 +474,7 @@ fn ambient_bare_specifier_re_exports_are_type_only_dependency_usage() {
     // deps.d.ts re-exports `Named` from `named-dep` and `*` from `star-dep`
     // inside a `declare module 'typed-shim'` body. Both are the only usages of
     // those production dependencies.
-    let production = fallow_core::analyze(&create_production_config(root.clone()))
+    let production = crate::run(&create_production_config(root.clone()))
         .expect("production analysis should succeed");
     let type_only_names: Vec<&str> = production
         .type_only_dependencies
@@ -497,7 +500,7 @@ fn ambient_bare_specifier_re_exports_are_type_only_dependency_usage() {
 
     // Outside production mode the finding is not emitted, and the package
     // usage still keeps the dependency out of the unused list.
-    let default = fallow_core::analyze(&create_config(root)).expect("analysis should succeed");
+    let default = crate::run(&create_config(root)).expect("analysis should succeed");
     assert!(
         default.type_only_dependencies.is_empty(),
         "type-only dependency findings are production-mode only: {:?}",

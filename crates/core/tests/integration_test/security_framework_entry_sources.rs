@@ -1,6 +1,5 @@
 //! Integration tests for framework entry-point sources (#879).
 
-use fallow_config::Severity;
 use fallow_core::results::{AnalysisResults, SecurityFinding, SecurityFindingKind};
 
 use super::common::{create_config_with_rules, fixture_path};
@@ -8,9 +7,9 @@ use super::common::{create_config_with_rules, fixture_path};
 fn analyze_fixture(name: &str) -> AnalysisResults {
     let root = fixture_path(name);
     let config = create_config_with_rules(root, |rules| {
-        rules.security_sink = Severity::Warn;
+        super::common::enable_security_group(rules, "security-sinks");
     });
-    fallow_core::analyze(&config).expect("analysis should succeed")
+    crate::run(&config).expect("analysis should succeed")
 }
 
 fn tainted_sink_at_line(results: &AnalysisResults, line: u32) -> &SecurityFinding {

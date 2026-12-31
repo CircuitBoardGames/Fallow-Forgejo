@@ -5,6 +5,10 @@ generated contracts, companion repositories, registry publication, and
 post-release verification. The policy tests under `scripts/` assert the
 invariants in this file.
 
+The steps below publish a stable release. A release candidate
+(`vX.Y.Z-rc.N`) uses the same steps with the differences in
+[Release candidates](#release-candidates).
+
 ## Preflight
 
 1. Read `docs/development/quality-gates.md`, the release row in
@@ -24,7 +28,10 @@ invariants in this file.
    [ "$enabled" = "true" ] || { echo "Release immutability is not enabled" >&2; exit 1; }
    ```
 
-   Require the `release` environment to admit `main` only, and check where each
+   Require the `release`, `windows-signing` and `release-approval`
+   environments to admit `main` only. Require a reviewer on
+   `release-approval`. The other two environments have no reviewer: every job
+   in them needs the `release-approval` job of its workflow. Check where each
    publication secret lives. GitHub's API never returns a secret value. A
    secret can be entered again at rotation. The existing signing key can also
    move through a reviewed, one-time ciphertext-only transfer. Require an
@@ -48,6 +55,16 @@ invariants in this file.
    signing_branches="$(gh api repos/fallow-rs/fallow/environments/windows-signing/deployment-branch-policies \
      --jq '[.branch_policies[].name] | join(",")')"
    [ "$signing_branches" = "main" ] || { echo "windows-signing environment admits: ${signing_branches:-nothing}" >&2; exit 1; }
+   approval_branches="$(gh api repos/fallow-rs/fallow/environments/release-approval/deployment-branch-policies \
+     --jq '[.branch_policies[] | "\(.name):\(.type)"] | join(",")')"
+   [ "$approval_branches" = "main:branch" ] || { echo "release-approval environment admits: ${approval_branches:-nothing}" >&2; exit 1; }
+   approval_reviewers="$(gh api repos/fallow-rs/fallow/environments/release-approval \
+     --jq '[.protection_rules[] | select(.type == "required_reviewers") | .reviewers[]] | length')"
+   [ "$approval_reviewers" -gt 0 ] || { echo "release-approval environment has no required reviewer" >&2; exit 1; }
+   approval_bypass="$(gh api repos/fallow-rs/fallow/environments/release-approval --jq '.can_admins_bypass')"
+   [ "$approval_bypass" = "false" ] || { echo "release-approval environment lets administrators bypass the review" >&2; exit 1; }
+   approval_values="$(gh secret list --repo fallow-rs/fallow --env release-approval --json name --jq '.[].name')$(gh variable list --repo fallow-rs/fallow --env release-approval --json name --jq '.[].name')"
+   [ -z "$approval_values" ] || { echo "release-approval environment holds a secret or variable: $approval_values" >&2; exit 1; }
    signing_vars="$(gh variable list --repo fallow-rs/fallow --env windows-signing --json name,value)"
    signing_mode="$(jq -r '.[] | select(.name == "WINDOWS_SIGNING_MODE") | .value' <<<"$signing_vars")"
    case "${signing_mode:-off}" in
@@ -78,7 +95,7 @@ invariants in this file.
      pat|oidc) ;;
      *) echo "Unsupported OVSX_AUTH_MODE: $ovsx_mode" >&2; exit 1 ;;
    esac
-   for name in VSCE_PAT OVSX_PAT ED25519_BINARY_SIGNING_PRIVATE_KEY; do
+   for name in VSCE_PAT OVSX_PAT ED25519_BINARY_SIGNING_PRIVATE_KEY MLDSA65_BINARY_SIGNING_PRIVATE_KEY; do
      required=1
      [ "$name" != VSCE_PAT ] || [ "$vsce_mode" = pat ] || required=0
      [ "$name" != OVSX_PAT ] || [ "$ovsx_mode" = pat ] || required=0
@@ -135,6 +152,13 @@ invariants in this file.
    dispatch then waits behind it and does not start. Thus, approve or cancel it
    before the publication dispatch.
 
+   Run `node scripts/check-release-crates.mjs`. Trusted publishing cannot
+   create a crate. For each name that the script reports, the maintainer
+   publishes a first version by hand. The maintainer then adds the trusted
+   publisher (`fallow-rs/fallow`, `release.yml`, environment `release`) and
+   requires trusted publishing. `release.yml` runs the same script before it
+   builds or publishes.
+
 4. Derive the semantic-version bump from every commit since the prior release
    unless the user supplied an explicit bump. Confirm a major bump before
    mutating versions unless the user explicitly requested it.
@@ -145,6 +169,9 @@ invariants in this file.
    test suite and the NAPI smoke test natively on Linux arm64 and Apple
    Silicon (`arm64-verify`). The release cross-compiles the Linux arm64
    binaries and never runs them, and no other job tests on Apple Silicon.
+   The Windows checks are five jobs: `Windows tests (1/3)` to
+   `Windows tests (3/3)`, `Windows NAPI package` and
+   `Windows lint and contracts`.
 
 ## Prepare
 
@@ -214,12 +241,13 @@ invariants in this file.
    `fallow-skills` synchronization to step 10: its source pin must already be
    on `origin/main`, so it cannot pin the unmerged release branch.
 
-   The pull request's `Public skills contract` job compares the published
-   companion with the pull request base, not the candidate release tree.
-   Keep that base contract synchronized before opening the release pull
-   request. Review and validate the candidate generated contract locally;
-   synchronize its merged content after the protected merge, then require
-   the main contract check to pass. Do not bypass either check.
+   Review and validate the candidate generated contract locally. Synchronize
+   its merged content after the protected merge. The `Public skills contract`
+   job of CI only warns about drift, on the pull request and on `main`. The
+   job with the same name in release validation fails on drift, in the
+   pre-flight and in `release.yml`. Do not bypass that check. The
+   `skills-companion-sync.yml` workflow opens the companion pull request
+   when its credential is set.
 
    Three version-bearing manifests sit outside the workspace bump.
    `scripts/sync-npm-versions.sh` rewrites each of them and is wired to no
@@ -243,11 +271,14 @@ invariants in this file.
    Version-string assertions do not catch the second case. Verify a touched
    lockfile with `cd crates/napi && rm -rf node_modules && npm ci`.
 
-   The tracked type-aware corpus evidence is tied to the workspace version.
-   Run `node --test scripts/type-aware-corpus-freshness.test.mjs` right after
-   the bump. A failure means the evidence is too old: regenerate the corpus
-   gate, or extend the waiver in `benchmarks/type-aware-corpus-freshness.json`
-   with its tracking issue.
+   The `Type-aware corpus evidence` job of release validation runs the
+   machine phases of the type-aware corpus. When its error ends with the
+   instruction to run the full gate, the analyzer output no longer matches
+   the reviewed evidence: regenerate the gate before the release. Any other
+   error is a setup or runtime failure of the job. The age of the tracked
+   evidence is not a gate. The full gate reports the runtime overhead of the
+   type-aware pass for information only, so a busy machine cannot block a
+   release.
 
    The comparative performance numbers are the one artifact a version bump
    cannot regenerate: `benchmarks/compare.mjs` is the only script that runs
@@ -278,6 +309,9 @@ invariants in this file.
    `chore: release vX.Y.Z`. The release workflow checks this subject: the
    push workflows exempt it from cancellation, and the CI gate needs its runs.
    Push only the release branch and open a ready pull request against `main`.
+   The pull request starts `pgo-release-profile.yml`, which trains the PGO
+   profiles before the release starts. See "Profile from the release pull
+   request" under "Profile-guided optimization".
    Require review and every required pull request check. Do not create the
    version tag yet. The local signed commit is preparation evidence; the
    protected squash merge below creates the actual release SHA.
@@ -315,7 +349,10 @@ invariants in this file.
     `main`. Capture the actual merged SHA, not the signed local commit or
     pull request head.
 
-    Synchronize `fallow-skills` against that merged tree with
+    Synchronize `fallow-skills` against that merged tree. When the release
+    commit changes the released skills and the `skills-companion-sync.yml`
+    workflow has its credential, the workflow opens the companion pull
+    request: review and merge it. Otherwise run
     `node scripts/sync-skills-companion.mjs --pin "$RELEASE_COMMIT"`.
     The helper reads committed content, checks that the pin is on
     `origin/main`, and prepares a companion commit only when released skill
@@ -324,11 +361,13 @@ invariants in this file.
     publish the prepared companion commit through its normal reviewed flow
     and require its validation. Its `source-lock.json` names the actual
     merged SHA, and its source-contract validator checks that exact checkout
-    as well as content. Fallow's `Public skills contract` check compares
-    content, so it must see the updated published companion before passing.
-    If an earlier main contract check failed during this synchronization,
-    rerun that failed check after the companion update. No failed check is
-    waived. Require all companion-repository checks from step 9 to pass.
+    as well as content. The `Public skills contract` job of release validation
+    compares content, so merge the companion update before you dispatch the
+    release workflow. In CI, the same check gives only a warning, so a
+    green CI run does not prove the synchronization. Before the dispatch, run
+    `node scripts/vendor-skills.mjs --check` on the release commit against an
+    updated `fallow-skills` checkout, and require exit code 0. Require all
+    companion-repository checks from step 9 to pass.
 
     Wait for all release-required workflows on the actual release SHA:
     `node scripts/verify-release-ci.mjs --sha "$RELEASE_COMMIT" --dispatch-missing`.
@@ -382,9 +421,15 @@ invariants in this file.
     ```
 
     Read back the dispatched run and require its `headSha` to equal
-    `$RELEASE_COMMIT` before approving any protected publication job. A
-    concurrent merge can race the final branch check; stop if the run points
-    elsewhere. Do not dispatch from a feature branch or substitute a local SHA.
+    `$RELEASE_COMMIT`. A concurrent merge can race the final branch check;
+    stop if the run points elsewhere. Do not dispatch from a feature branch
+    or substitute a local SHA.
+
+    Then approve the `release-approval` review of the run. This is the only
+    environment review of the release. It starts no job by itself, but every
+    signing and publication job needs it. The build jobs run while the review
+    waits, so approve it soon after the dispatch. Reject it when the run
+    points to another commit: no credential job then starts.
 
     The first job, `release-context`, has a CI gate. It runs
     `scripts/verify-release-ci.mjs` against the release commit, and nothing
@@ -419,10 +464,18 @@ invariants in this file.
       own, so a later merge cannot cancel its runs. When the release commit
       has another message, its runs can be cancelled. Re-run a cancelled run
       with `gh run rerun <id>`, or prepare the release again with the correct
-      commit message.
+      commit message. A re-run of an ordinary `CI` push run joins the shared
+      push group, so it replaces a newer `CI` run that waits in the queue.
     - A timeout: the runner queue was too long. Wait until the runs finish,
       then dispatch the release again. The runs of the release commit keep
       their state.
+    - A `Benchmarks` run that waits on a CodSpeed macro runner: the push run
+      of the release commit has walltime jobs, and these jobs wait when
+      CodSpeed has no free macro runner minutes or an outage. Start a plain
+      run with `gh workflow run bench.yml --ref main`. That run skips the
+      walltime jobs. The gate reads the newest run of each workflow, so the
+      new run replaces the waiting run. Then cancel the waiting run with
+      `gh run cancel <id>`.
 
     When you add a workflow that runs on push to `main`, or move a check from
     pull requests to `main`, update `REQUIRED_WORKFLOWS` in
@@ -435,9 +488,11 @@ invariants in this file.
     the exception: the workflow stages it and step 11 approves it. The VS Code release is
     published by separate Marketplace and Open VSX jobs. A credential-free
     public verifier checks every exact target before the final release gate.
+    A separate job publishes `server.json` to the MCP Registry after the
+    approved `fallow` root is public.
 11. The run pauses for the npm approval, and the maintainer approval is
-    what lets it continue. One review of the `release` environment starts
-    `Publish to npm` and `Publish Rust crates` together. Monitor the run until
+    what lets it continue. `Publish to npm` and `Publish Rust crates` start
+    together after the release checks pass. Monitor the run until
     the `Publish to npm` job has completed successfully; the crates publish in
     parallel. The job `Wait for the approved fallow root` is then running. It
     is the only job that waits for the npm approval. If `Publish to npm`
@@ -458,29 +513,64 @@ invariants in this file.
     VSIX publishers wait for that approval because the VS Code extension
     downloads its binary from the GitHub Release of its own version, and that
     release is created after the approval. Before approving, prove that the
-    staged bytes are the tarball this exact run built:
+    staged bytes are the tarball this exact run built. Two modes support
+    approval:
 
-    ```bash
-    STAGE_LIST="$(npm stage list fallow)"
-    test "$(grep -c '^id: ' <<<"$STAGE_LIST")" -eq 1
-    grep -qx "version: ${VERSION}" <<<"$STAGE_LIST"
-    STAGE_ID="$(sed -n 's/^id: //p' <<<"$STAGE_LIST")"
+    - **Approve on npmjs.com (preferred):** run `--verify-only` (no 2FA), then
+      approve the stage on
+      `https://www.npmjs.com/package/fallow?activeTab=versions`:
 
-    NPM_DIR="$(mktemp -d)"
-    STAGE_DIR="$(mktemp -d)"
-    gh run download "$RUN_ID" --name npm-tarballs --dir "$NPM_DIR"
-    (cd "$STAGE_DIR" && npm stage download "$STAGE_ID")
-    BUILT="$(shasum -a 256 < "$NPM_DIR/20-cli-root/fallow-${VERSION}.tgz")"
-    STAGED="$(shasum -a 256 < "$STAGE_DIR/fallow-${VERSION}-${STAGE_ID}.tgz")"
-    test "$BUILT" = "$STAGED"
+      ```bash
+      node scripts/approve-npm-stage.mjs --verify-only --version "$VERSION" \
+        --run "$RUN_ID" --commit "$RELEASE_COMMIT"
+      ```
 
-    npm stage approve "$STAGE_ID"   # interactive npm 2FA
-    test "$(npm view "fallow@${VERSION}" version)" = "$VERSION"
-    test "$(npm view "fallow@${VERSION}" dist.attestations.provenance.predicateType)" \
-      = "https://slsa.dev/provenance/v1"
-    ```
+      With an active npm CLI login, `--verify-only` runs steps 1 to 3 and
+      proves the staged bytes match the `npm-tarballs` artifact. Without an
+      active npm CLI login (`ENEEDAUTH` or `E401` from `npm whoami`), it skips
+      step 2 and the staged-bytes comparison, runs step 1, computes the built
+      tarball sha256 from `npm-tarballs`, waits up to `--wait-minutes` for all
+      pinned platform packages to become public, and prints a warning that the
+      staged tarball, its tag, and its actor were not verified (and that the
+      stage may not exist yet until `Publish to npm` finishes). Compare the
+      stage on `npmjs.com` against that sha256 before approving, or run
+      `npm login` and rerun to verify the staged bytes automatically.
 
-    A digest mismatch, a second stage, or a stage at another version means the
+    - **Approve in the terminal:** omit `--verify-only` to run steps 1 to 5,
+      including `npm stage approve` (npm asks for 2FA) and public provenance
+      verification:
+
+      ```bash
+      node scripts/approve-npm-stage.mjs --version "$VERSION" --run "$RUN_ID" \
+        --commit "$RELEASE_COMMIT"
+      ```
+
+    `$RUN_ID` is the run that the dispatch started. Terminal approval requires
+    an active `npm login` session (`npm whoami`). Start the script when the
+    `Publish to npm` job starts. When logged in, the script waits until npm
+    lists a stage of `fallow`, for 90 minutes at most. Then it does these
+    steps:
+
+    1. It requires that `$RUN_ID` is a `Release` dispatch on `main` with
+       `$RELEASE_COMMIT` and `$VERSION`.
+    2. It requires exactly one stage of `fallow`, at `$VERSION` and the
+       dist-tag of the release channel, staged by GitHub Actions. The dist-tag
+       is `latest` for a stable release and `next` for a release candidate.
+       npm fixes it at the stage, so the approval cannot change it. It waits while npm shows the
+       stage as `validating`, and it requires the status `staged`.
+    3. It downloads the `npm-tarballs` artifact of `$RUN_ID` and the staged
+       tarball, and requires equal sha256 digests. It waits up to 15 minutes
+       until each platform package that the root pins is public on npm.
+    4. It runs `npm stage approve` in the terminal. npm asks for 2FA.
+    5. It requires `fallow@$VERSION` on npm with SLSA provenance
+       (`https://slsa.dev/provenance/v1`). For a release candidate it also
+       requires that `latest` did not move.
+
+    The script stops before step 4 when a check fails, and it deletes its
+    downloads. It runs each npm command outside the repository, so a tool
+    version manager cannot select an npm without `npm stage`.
+
+    A digest mismatch, a second stage, or a stage at another version or tag means the
     stage did not come from this run: reject it with `npm stage reject` and
     investigate before anything else. A rejected version can be staged again, so
     recovery is a rerun of the `Publish to npm` job, which skips every package
@@ -488,8 +578,10 @@ invariants in this file.
 
     After the approval the wait job downloads the public tarball and requires
     its sha256 to equal the digest of the staged tarball. Then both VSIX
-    publishers become ready, and the `release` environment asks for a second
-    review. Approve it right after the npm approval. Each VSIX publisher checks
+    publishers and `Publish to the MCP Registry` start. The MCP Registry job
+    publishes `server.json` with GitHub OIDC. The registry requires the public
+    `fallow` package of the version, so this job cannot start earlier. A rerun
+    of the job passes at once when the registry already lists the version. Each VSIX publisher checks
     the public tarball against its own copy of the staged digest again. Only
     then does it upload; a public tarball with other bytes fails the run
     instead. The
@@ -501,20 +593,29 @@ invariants in this file.
     artifacts against the committed F32 Candle baseline before
     `release-verified`. Also require both `musl smoke`
     legs to pass before `release-verified` (see [musl smoke](#musl-smoke)),
+    and require `type-aware-bundle-sign` to pass before `release-verified`
+    (see [Type-aware bundles](#type-aware-bundles)),
     and require the `Publish VS Code Marketplace
     targets`, `Publish Open VSX targets`, `Verify public VS Code registry
-    targets`, and `Release ready for signed tag` jobs to pass. The
+    targets`, `Publish to the MCP Registry`, and `Release ready for signed
+    tag` jobs to pass. The
     public verifier requires the exact universal plus six platform tuples and
     normalized payloads from both registries, without accepting a universal
     fallback.
 
     Download the `release-assets` artifact from that exact run and confirm it
     is non-empty. Confirm it contains the seven target VSIX files,
-    `inventory.json`, and `SHA256SUMS`. Only then create and push the signed tag
+    `inventory.json`, `SHA256SUMS`, and the four
+    `fallow-type-aware-<platform>-<arch>.tar.gz` bundles with their `.sig`
+    and `.mldsa65.sig` files. Only then create and push the signed tag
     and create the immutable GitHub Release. Do this right after
     `release-ready` without other work in between: from the moment the VSIX is
     public until the GitHub Release exists, an extension that updates cannot
     fetch its binary.
+
+    The push of the tag starts the pre-push hook. Its `file-length` step needs
+    `target/debug/fallow`, or an installed `fallow` with the major version of
+    this release. Without one of them, the step prints a note and skips.
 
     ```bash
     ASSET_DIR="$(mktemp -d)"
@@ -535,11 +636,20 @@ invariants in this file.
     git verify-tag "$TAG"
     git push origin "$TAG"
 
+    # A release candidate is a prerelease and never the latest release.
+    CHANNEL="$(node scripts/release-channel.mjs outputs --tag "$TAG" | sed -n 's/^channel=//p')"
+    case "$CHANNEL" in
+      stable) CHANNEL_FLAGS=(--prerelease=false) ;;
+      rc) CHANNEL_FLAGS=(--prerelease --latest=false) ;;
+      *) echo "no release channel for ${TAG}" >&2; exit 1 ;;
+    esac
+
     gh release create "$TAG" "$ASSET_DIR"/* \
       --repo fallow-rs/fallow \
       --verify-tag \
       --title "$TITLE" \
-      --notes-file "$NOTES_FILE"
+      --notes-file "$NOTES_FILE" \
+      "${CHANNEL_FLAGS[@]}"
     ```
 
     GitHub CLI creates a draft internally, uploads every asset, and only then
@@ -547,8 +657,255 @@ invariants in this file.
     fails, repair and rerun it without burning a tag. If release creation fails
     after tag push, keep the signed tag, remove only an incomplete draft if one
     exists, and retry release creation. Never recreate or move the signed tag.
-    Update the rolling Action tags from maintainer credentials only after the
-    immutable release is published.
+
+    Then move the rolling Action tag with maintainer credentials. Do not do
+    this for a release candidate: the block stops when `TAG` is not a stable
+    release.
+
+    - The rolling tag is `v<major>` of the released version. For `v4.0.0` it
+      is `v4`. The first release of a major creates the tag.
+    - A tag of an older major never moves. `v1` and `v3` stay at `v3.59.1`.
+      At the next major, add `refs/tags/v4` to `OLDER_TAGS`.
+    - A branch `v4` can exist next to the tag `v4`. Each command names the
+      full ref, so that it never reads or writes the branch.
+
+    The block uses `TAG` and `RELEASE_COMMIT` of this release. It
+    stops before the push in these cases:
+
+    - the `release-published.yml` run of this tag and commit is not complete
+      and green;
+    - the commit of the current rolling tag is not an ancestor of
+      `RELEASE_COMMIT`, for example on a retry after a newer release.
+
+    ```bash
+    set -euo pipefail
+    CHANNEL="$(node scripts/release-channel.mjs outputs --tag "$TAG" | sed -n 's/^channel=//p')"
+    if [ "$CHANNEL" != stable ]; then
+      echo "only a stable release moves the rolling tag: ${TAG}" >&2
+      exit 1
+    fi
+    MAJOR_REF="refs/tags/${TAG%%.*}"
+    OLDER_TAGS=(refs/tags/v1 refs/tags/v2 refs/tags/v3)
+
+    PUBLISHED_RUN="$(gh run list --repo fallow-rs/fallow \
+      --workflow release-published.yml --event release \
+      --branch "$TAG" --commit "$RELEASE_COMMIT" \
+      --json status,conclusion --jq '.[0] | "\(.status) \(.conclusion)"')"
+    if [ "$PUBLISHED_RUN" != "completed success" ]; then
+      echo "release-published.yml is not green for ${TAG}: ${PUBLISHED_RUN}" >&2
+      exit 1
+    fi
+
+    RELEASE_OBJECT="$(git rev-parse --verify "refs/tags/${TAG}")"
+    OLDER_BEFORE="$(git ls-remote origin "${OLDER_TAGS[@]}")"
+    PREVIOUS_OBJECT="$(git ls-remote origin "$MAJOR_REF" | cut -f1)"
+
+    if [ -z "$PREVIOUS_OBJECT" ]; then
+      # The first release of a major. Without force, the push fails when the
+      # tag exists.
+      git push origin "refs/tags/${TAG}:${MAJOR_REF}"
+    elif [ "$PREVIOUS_OBJECT" != "$RELEASE_OBJECT" ]; then
+      git fetch --no-tags origin "$MAJOR_REF"
+      if ! git merge-base --is-ancestor "${PREVIOUS_OBJECT}^{commit}" "$RELEASE_COMMIT"; then
+        echo "${MAJOR_REF} is not older than ${TAG}; do not move it" >&2
+        exit 1
+      fi
+      # The lease rejects the push when the tag moved after the read above.
+      git push origin "refs/tags/${TAG}:${MAJOR_REF}" \
+        "--force-with-lease=${MAJOR_REF}:${PREVIOUS_OBJECT}"
+    fi
+
+    REMOTE_OBJECT="$(git ls-remote origin "$MAJOR_REF" | cut -f1)"
+    REMOTE_COMMIT="$(git ls-remote origin "${MAJOR_REF}^{}" | cut -f1)"
+    OLDER_AFTER="$(git ls-remote origin "${OLDER_TAGS[@]}")"
+    if [ "$REMOTE_OBJECT" != "$RELEASE_OBJECT" ] || [ "$REMOTE_COMMIT" != "$RELEASE_COMMIT" ]; then
+      echo "${MAJOR_REF} does not point to the signed tag ${TAG}" >&2
+      exit 1
+    fi
+    if [ "$OLDER_AFTER" != "$OLDER_BEFORE" ]; then
+      echo "a rolling tag of an older major changed" >&2
+      exit 1
+    fi
+    ```
+
+    When the block stops after the push, do not push again. First find who
+    changed the tag.
+
+## Release candidates
+
+A release candidate lets users test a release before it is final. It must
+reach only the users who ask for it. `scripts/release-channel.mjs` reads the
+channel from the tag, and every job and script reads it from there.
+
+| Surface | Stable `vX.Y.Z` | Release candidate `vX.Y.Z-rc.N` |
+|---|---|---|
+| npm, all 28 packages | dist-tag `latest` | dist-tag `next` |
+| GitHub Release | latest release | prerelease, not latest |
+| crates.io | published | skipped |
+| VS Code Marketplace and Open VSX | published | skipped |
+| MCP Registry | published | skipped |
+| Rolling tag `v<major>` | moved | not moved |
+| Docker pins, `crates/napi` catch-up, `RELEASED_TAG` | updated | not changed |
+| `fallow-skills` plugin release | updated | not changed |
+
+N starts at 1. All build, signing, smoke-test and validation jobs run for both
+channels, and `release-approval` and the npm 2FA approval stay the same.
+`release-ready` requires that each skipped job is `skipped` and that every
+other job passed. On a stable release, a skipped publication job fails it.
+
+Two checks keep `latest` in place. Before the first publish, `npm-publish`
+requires the dist-tag of the channel and records the current `latest` of each
+package. After the direct publishes, and again after the approval of the root,
+the run requires that `latest` did not move.
+
+### Prepare a release candidate
+
+Do steps 1 to 9 with `VERSION=X.Y.Z-rc.N` and the branch
+`chore/release-vX.Y.Z-rc.N`. These parts differ:
+
+1. Set the version with these commands. `OLD` is the version on `main`.
+   `cargo release version` cannot do this step, because it refuses a lower
+   version, and `X.Y.Z-rc.N` is lower than `X.Y.Z`.
+
+   ```bash
+   set -euo pipefail
+   export OLD=4.0.0 NEW=4.0.0-rc.1
+   perl -pi -e 's/"\Q$ENV{OLD}\E"/"$ENV{NEW}"/ if /^version = / || /^fallow-[a-z0-9-]+ = \{ version = /' \
+     Cargo.toml crates/*/Cargo.toml
+   # No Cargo requirement accepts both a published engine and a release
+   # candidate, so this entry has one form for each channel.
+   case "$NEW" in
+     *-rc.*) export ENGINE_REQ="$NEW" ;;
+     *) export ENGINE_REQ=">=3.58.0" ;;
+   esac
+   perl -pi -e 's/^(fallow-engine = \{ version = ")[^"]+/$1$ENV{ENGINE_REQ}/' \
+     crates/core/Cargo.toml
+   bash scripts/sync-npm-versions.sh --skip-napi "$OLD" "$NEW"
+   cargo update --workspace --offline
+   npm run generate:contracts
+   npm run generate:agent-adapters
+   ```
+
+2. Write the changelog section `## [X.Y.Z-rc.N] - YYYY-MM-DD`. When `main`
+   already has a `## [X.Y.Z]` section that is not published, delete that
+   heading and its link definition first. Its entries then belong to
+   `[Unreleased]`. Run `node scripts/changelog-fragments.mjs collect`, which
+   also merges repeated `###` headings. Then add the new heading below
+   `## [Unreleased]`.
+3. Set the compare link of `[X.Y.Z-rc.N]` to the release section directly below
+   it: the previous release candidate, or the previous stable release for
+   `rc.1`. Start `[Unreleased]` at `vX.Y.Z-rc.N`.
+4. Do not change the pinned versions in the README, the Docker files or
+   `RELEASED_TAG`.
+5. Tell the testers in the release notes how to install the release candidate.
+   No default selects it:
+
+   - npm: `npm install --save-dev fallow@next`, or the exact version. Install
+     `fallow-type-aware` at the same version.
+   - GitHub Action: `uses: fallow-rs/fallow@vX.Y.Z-rc.N` with
+     `version: X.Y.Z-rc.N`. The default range `^4` never selects a release
+     candidate, so the `version` input is necessary.
+   - GitLab: the template at the tag `vX.Y.Z-rc.N` with
+     `FALLOW_VERSION: "X.Y.Z-rc.N"`.
+   - VS Code: the VSIX file from the GitHub Release.
+
+### Publish a release candidate
+
+Do steps 10 to 13 with these differences:
+
+- The commit subject is `chore: release vX.Y.Z-rc.N`, and the dispatch input is
+  `tag=vX.Y.Z-rc.N`.
+- `PREVIOUS_TAG` is the tag in the compare link of the changelog section.
+- These jobs show as skipped: `Publish Rust crates`, `Publish VS Code
+  Marketplace targets`, `Publish Open VSX targets`, `Verify public VS Code
+  registry targets` and `Publish to the MCP Registry`. The job `Verify the npm
+  dist-tags of the release candidate` runs only for a release candidate.
+- Create the signed tag and the GitHub Release with the commands of step 11.
+  They add `--prerelease --latest=false`.
+- Do not move the rolling tag, and do not do the Docker and NAPI follow-ups of
+  step 13.
+
+When a check reports that `latest` moved, restore it at once with
+`npm dist-tag add <package>@<old version> latest` for each package that the
+error names. Then find the cause before the next run.
+
+### Go from a release candidate to the final release
+
+1. Create the branch `chore/release-vX.Y.Z` from `main`. Set `OLD` to the last
+   release candidate and `NEW` to `X.Y.Z`, and run the version commands above.
+2. Delete the heading and the link definition of each `## [X.Y.Z-rc.N]`
+   section, so that their entries join `[Unreleased]`. Run
+   `node scripts/changelog-fragments.mjs collect`, and add the heading
+   `## [X.Y.Z] - YYYY-MM-DD`. The final section holds every change since the
+   previous stable release. The release metadata check fails while a section of
+   a release candidate of this version remains.
+3. Set the compare link to `vPREVIOUS...vX.Y.Z`, where `vPREVIOUS` is the
+   previous stable release. Start `[Unreleased]` at `vX.Y.Z`.
+4. Do the full stable procedure. No result of the release candidate run counts
+   for the final release, because the release commit is another commit:
+
+   | Evidence | For the final release |
+   |---|---|
+   | PGO profiles | Run again. The version is part of each symbol name, and the release accepts only a profile of the same Git tree. The pull request of `chore/release-vX.Y.Z` starts the training. |
+   | Pre-flight release validation (step 5) | Run again on `main`, before the version change. The dependency audit in it reads the advisories of that day. |
+   | `validate` in `release.yml` | Runs again without an extra step. No input skips it. |
+   | CI on the release commit | Runs again. `release-context` waits for it. |
+   | `release-approval` and the npm 2FA approval | Give both again. |
+
+   To save time, dispatch the pre-flight validation as soon as the last change
+   for the final release is on `main`. Prepare the release notes while it runs.
+5. After the final release is public, remove `next` from each package, so that
+   `fallow@next` does not install the old release candidate. No workflow job
+   does this. Run this block with an npm login and 2FA. When it stops, run it
+   again: it skips a package that has no `next`.
+
+   ```bash
+   set -euo pipefail
+   awk '/expected_names=\(/{on=1; next} on && /\)/{exit} on{gsub(/[" ]/, ""); print}' \
+     .github/workflows/release.yml |
+     while read -r name; do
+       tags="$(npm dist-tag ls "$name" </dev/null)"
+       case $'\n'"$tags" in
+         *$'\n'"next: "*) npm dist-tag rm "$name" next </dev/tty ;;
+       esac
+     done
+   ```
+
+## Type-aware bundles
+
+`fallow setup type-aware setup` installs the type-aware companion for a binary that
+did not come from npm. It downloads
+`fallow-type-aware-<platform>-<arch>.tar.gz`, its `.sig` file and its
+`.mldsa65.sig` file from the GitHub release of its own version. The platforms are the Node platforms
+`darwin-arm64`, `darwin-x64`, `linux-arm64` and `linux-x64`.
+
+Two release jobs make the bundles:
+
+1. `type-aware-bundle` runs `node scripts/type-aware-bundle.mjs --out
+   unsigned-type-aware`. The script reads the `typescript` package and the
+   TypeScript platform packages from
+   `tools/type-aware-sidecar/package-lock.json`, downloads each tarball, and
+   stops when its integrity differs from the lockfile. It writes a
+   reproducible archive: sorted paths, zero times and owners, regular files
+   only. The launcher loads `platform-check.cjs` before the companion, so a
+   `node` of another platform or architecture than the bundle stops with a
+   clear message. The job then unpacks the linux-x64 bundle and checks that the
+   companion answers a `status` request with the release version.
+2. `type-aware-bundle-sign` signs each bundle with the Ed25519 and ML-DSA-65
+   binary signing keys, checks both signatures with the public keys, and
+   uploads the bundles as `fallow-type-aware-bundles`. `release-assets` takes them into the GitHub
+   asset bundle.
+
+To build a bundle on a local machine, run the script with one platform:
+
+```bash
+node scripts/type-aware-bundle.mjs --out /tmp/bundles --platform darwin-arm64
+```
+
+A local bundle has no release signature. A debug build with the
+`test-sidecar-key` feature accepts a bundle that the Ed25519 and ML-DSA-65
+keys of the public test seed `[0xAA; 32]` signed, so `fallow setup type-aware setup --yes --from <file>` can run
+end to end without a release.
 
 ## musl smoke
 
@@ -614,10 +971,22 @@ local image before you run the other platform.
 ## Profile-guided optimization
 
 `release.yml` builds the Rust release binaries with profile-guided
-optimization (PGO) on two targets: `x86_64-unknown-linux-gnu` and
-`aarch64-apple-darwin`. These binaries are `fallow`, `fallow-lsp`,
+optimization (PGO) on these targets: `x86_64-unknown-linux-gnu`,
+`aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-unknown-linux-musl`,
+`aarch64-unknown-linux-gnu`, and `x86_64-pc-windows-msvc`. These binaries are `fallow`, `fallow-lsp`,
 `fallow-mcp`, and the multicall binary that the npm packages ship. The other
-6 build legs, the similar-code provider, and the NAPI addon do not use PGO.
+build legs, the similar-code provider, and the NAPI addon do not use PGO.
+
+The `aarch64-unknown-linux-musl` leg cannot get a profile. Its build links
+with `cargo zigbuild`, and the zig linker rejects the profiler runtime of an
+instrumented build. A training build on an arm64 host links, but the host
+toolchain changes the crate hashes, so its profile does not match the
+release build. The profile of `aarch64-unknown-linux-gnu` matches only about
+41% of the functions of the musl build.
+
+The `aarch64-pc-windows-msvc` leg has no profile yet. On the `windows-11-arm`
+runner, `npm install` of the training fixtures reaches its timeout and
+`pnpm install` fails, so the training job cannot run.
 
 A profile applies only to a build with the same target, the same host
 toolchain, and the same resolved features. Cargo hashes these values into the
@@ -628,47 +997,190 @@ check or a binary comparison cannot find the problem.
 
 The release workflow does these steps:
 
-1. The `pgo-profile` job runs after `release-context`, with one leg for each
+1. The `pgo-plan` job runs after `release-context` and selects the mode:
+   `reuse`, `train`, or `off`. In `reuse` mode, each `pgo-profile` leg reads
+   the profile that `pgo-plan` staged from the release pull request run, and
+   steps 2 to 4 do not occur. See "Profile from the release pull request". The steps below
+   describe `train` mode.
+   The `pgo-profile` job runs after `pgo-plan`, with one leg for each
    PGO target. Each leg uses the runner and the container of its build leg.
+   The `aarch64-unknown-linux-gnu` build leg cross-compiles on an x64 runner,
+   so its training leg has `train_os`. That leg builds the instrumented
+   binary, uploads it as the `pgo-instrumented-<target>` artifact for one
+   day, and trains nothing. The `pgo-profile-cross` job downloads that binary
+   on the `train_os` runner and does steps 3 and 4 there.
+   The `x86_64-apple-darwin` leg builds on the arm64 runner of its build leg
+   and runs the instrumented binary through Rosetta. Both jobs run the steps
+   of the local composite action `.github/actions/pgo-train`. Its `stage`
+   input selects `build-and-train`, `build`, or `train`.
 2. The job builds an instrumented `fallow-multicall` and fetches the pinned
    training fixtures: preact, fastify, zod, vue-core, and svelte. An
-   `actions/cache` entry keyed on the runner OS and
+   `actions/cache` entry keyed on the runner OS, the runner architecture, and
    `benchmarks/download-fixtures.mjs` holds the fixtures. The instrumented
    build skips LTO through `-Clto=off` and `-Clinker-plugin-lto=no` in its
    rustflags. Do not move this switch into `profile.release.lto`: Cargo hashes
    the profile LTO value into the crate symbol names, and the profile then
-   matches almost no function.
-3. The job runs `scripts/pgo-train.sh`. The script runs `check`, `dupes`, and
-   `health` on each fixture, plus one short `lsp-server` session and one short
+   matches almost no function. The macOS legs link the instrumented binary
+   with `.github/actions/pgo-train/link-keep-unused.sh`, which runs `cc`
+   without `-dead_strip`. The Apple linker otherwise removes each unused
+   function together with its profile record. Crates with `opt-level = "z"`
+   have many unused functions, because rustc shares their generic functions
+   with the crates that use them. Do not use `-Clink-dead-code` for this: it
+   changes the functions that rustc generates.
+3. The job runs `scripts/pgo-train.sh`. The script runs `dead-code`, `duplication`,
+   and `health` on each fixture, plus one short `lsp-server` session and one short
    `mcp-server` session. It merges the raw profiles with the `llvm-profdata`
    of the `llvm-tools` component.
-4. The job uploads only the merged profile, as the `pgo-profile-<target>`
+4. The job uploads the merged profile as the `pgo-profile-<target>`
    artifact.
 5. The `build` legs with `pgo_profile: true` download their profile and write
    `target/pgo-profile/pgo.toml`. That file sets `target.<triple>.rustflags`
    to `-Cprofile-use` and `-Cllvm-args=-pgo-warn-missing-function`. The other
    legs write a `pgo.toml` file without flags.
-6. One cargo invocation builds `fallow-cli`, `fallow-lsp`, `fallow-mcp`, and
-   `fallow-multicall` with `--config target/pgo-profile/pgo.toml`. Cargo then
-   resolves the features once, and the shared crates get the same hashes as
-   in the `fallow-multicall` training build. The `aarch64-unknown-linux-musl`
-   leg keeps one build per package, all with `cargo zigbuild`, because every
-   binary compiles C on musl: the mimalloc allocator, plus QuickJS in MCP and
-   multicall.
+6. Two cargo builds make the four binaries, both with
+   `--config target/pgo-profile/pgo.toml`. The first build has only
+   `-p fallow-multicall`, the package set of the training build, so the
+   shared crates get the same hashes as in the training build. It also
+   compiles every lib crate of the other binaries. The second build has
+   `-p fallow-cli -p fallow-lsp -p fallow-mcp -p fallow-multicall`. Cargo
+   resolves the same features, so it only links the `fallow`, `fallow-lsp`,
+   and `fallow-mcp` binaries. The step fails when the second build compiles
+   any other crate. On macOS, the second build links one binary at a time
+   (`-j 1`). The `aarch64-unknown-linux-musl` leg also builds
+   `fallow-multicall` first and then links the remaining three binaries with
+   `-j 1` using `cargo zigbuild`, because every binary compiles C on musl
+   (the mimalloc allocator, plus QuickJS in MCP and multicall) and four
+   concurrent fat-LTO links exceed the runner memory limit.
 7. On the PGO legs, `.github/scripts/pgo-profile-match.mjs` counts the
-   warnings for functions without a profile record. The leg fails when that
-   count is more than 20% of the profile functions. A local
-   `aarch64-apple-darwin` build that matched had 4%. A build of `fallow-cli`
-   alone with the same profile had 51%.
+   warnings for functions without a profile record in the log of the first
+   build. The leg fails when that count is more than 1% of the profile
+   functions. Do not count the log of the second build: Cargo prints the
+   stored warnings of each fresh crate again. The `fallow`, `fallow-lsp`, and
+   `fallow-mcp` binaries link the crates of the first build, so the guard of
+   step 6 is the profile check for them. A build that matches has almost no
+   function without a record, on macOS because of the linker script of step 2.
 8. The `build` job fails when a release binary contains the LLVM profiler
    runtime.
 
 A failed `pgo-profile` job fails the release.
 
+### Profile from the release pull request
+
+Training takes up to an hour: the `x86_64-apple-darwin` leg took 59 minutes
+in v3.57.0. `pgo-release-profile.yml` takes this time off the release. It
+trains the same legs with the same steps (`.github/actions/pgo-train`) on the
+head commit of the release pull request. It runs only for a pull request
+from the `chore/release-v*` branch of this repository, or for a manual run on
+such a branch. It has no credentials and only reads the repository. A new
+push to the branch cancels the run of the previous head. The concurrency
+group uses the pull request number, so a fork pull request with the same
+branch name cannot cancel the run.
+
+A profile matches only a build of the same sources: Cargo hashes the crate
+version into each symbol name, so a profile from another version matches
+almost no function. Thus the release reuses a profile only when the run
+trained a commit with the same Git tree as the release commit. The tree of
+the release pull request head equals the tree of the squash merge when the
+branch contains the newest `main`. Branch protection does not require an
+up-to-date branch. When `main` moves, rebase the release branch before the
+merge, or the release trains its own profiles.
+
+`pgo-plan` runs `scripts/pgo-release-plan.mjs`. The script reads the runs of
+`pgo-release-profile.yml` on `chore/release-<tag>` and keeps a run only when
+all of these are true:
+
+- its event is `pull_request` or `workflow_dispatch`;
+- its head repository is this repository;
+- its head commit has the tree of the release commit;
+- its `run_attempt` is 1.
+
+A rerun keeps the artifacts of the earlier attempts in the artifact list of
+the run, so one artifact name can then point to two artifacts. A download
+by name takes the newest one. So the script refuses a rerun run. For each
+PGO target, the run must have exactly one `pgo-profile-<target>` artifact.
+That artifact must not be expired, and its `workflow_run.id` must be the ID
+of the run.
+
+The script then stages the profiles of the newest successful run that
+passes these checks:
+
+1. It downloads each artifact by its ID through the REST API
+   (`GET /repos/{repo}/actions/artifacts/{id}/zip`).
+2. It compares the archive with the `sha256` digest that GitHub stores for
+   the artifact.
+3. It extracts `fallow.profdata` and checks its size and CRC.
+4. It writes a non-empty `<stage-dir>/<target>/fallow.profdata` for every
+   target.
+
+`pgo-plan` then uploads the stage as the `pgo-staged-profiles` artifact of
+the release run. Only a complete stage and a successful upload give
+`mode=reuse`. When no run passes the checks and a kept run is still running,
+the script waits for it, for at most 75 minutes. In all other cases, and
+after an API, download, or upload error, `pgo-plan` gives `mode=train`. That
+mode is the training of the release itself. The `pgo` input `false` gives
+`mode=off`. The job summary names the mode, the reason, the source run, and
+the artifact ID of each target.
+
+In `reuse` mode, each `pgo-profile` leg runs on an Ubuntu runner. It
+downloads `pgo-staged-profiles` of this run by the artifact ID that
+`pgo-plan` gives. It does not read another run. It uploads the profile of its
+target as `pgo-profile-<target>`. The `build` job does not change: it reads
+the profile of this run, and the profile match check of step 7 still fails a
+profile that does not match. `pgo-profile-cross` does no work.
+
+To train when the pull request run is missing, failed, or expired, start a
+run on the release branch before the release dispatch:
+
+```bash
+gh workflow run pgo-release-profile.yml --ref "chore/release-v${VERSION}"
+```
+
+The artifacts stay for 7 days. A release after that time trains its own
+profiles.
+
+### macOS build time
+
+The macOS build legs run on the `macos-latest` runner: an M1 virtual machine
+with 3 CPUs and 7 GB of memory. The `x86_64-apple-darwin` leg cross-compiles
+on that runner. In v3.50.0, this leg took 164 of its 180 minutes (issue
+#5430). The cause was not the PGO training: that is a separate job of about
+16 minutes. The cause was one cargo invocation that linked the four
+fat-LTO binaries at the same time on 3 CPUs. The same step took from 43 to
+145 minutes across the releases of November 2026, with a cold cache each
+time, and the arm64 leg of the v3.50.0 run took 14 minutes.
+
+A probe repeated the v3.50.0 build of this leg with the v3.50.0 profile, two
+samples per variant, in one run:
+
+| Variant | Rust build |
+| --- | --- |
+| One invocation, four parallel links | 61 and 85 min |
+| `fallow-multicall` first, then the other three links with `-j 1` | 42 and 40 min |
+
+The runner did not swap in any sample. The second build compiled only the
+three binaries, so the profile match did not change.
+
+Decision: keep PGO on the macOS x64 leg (8.5% to 10.2% less CPU time) and
+build in two steps on every leg (with `-j 1` on the second link step on
+macOS and `aarch64-unknown-linux-musl`). The
+other options were worse:
+
+- A native Intel runner (`macos-15-intel`) needs a new training host,
+  because the host toolchain changes the crate hashes. It is also the last
+  Intel macOS image.
+- A higher time limit alone keeps the slow builds and gives a margin that
+  becomes smaller as the code grows.
+- PGO off for this leg loses the CPU gain and does not fix the parallel
+  links of the arm64 leg.
+
+The 180 minute limit stays. It covers a runner that is 3 times slower than
+the probe runners.
+
 ### Release without PGO
 
 Set the `pgo` input to `false` only when the training job blocks a release and
-the cause is not in the release commit:
+the cause is not in the release commit. The `pgo-plan` job then gives
+`mode=off` and reads no runs:
 
 ```bash
 gh workflow run release.yml --ref main \
@@ -691,8 +1203,12 @@ rustup component add llvm-tools
 node benchmarks/download-fixtures.mjs --only preact,fastify,zod,vue-core,svelte
 triple="$(rustc -vV | sed -n 's/^host: //p')"
 mkdir -p target/pgo
-printf "[target.%s]\nrustflags = ['-Cprofile-generate=%s', '-Clto=off', '-Clinker-plugin-lto=no']\n" \
- "$triple" "$PWD/target/pgo-raw" > target/pgo/generate.toml
+linker=""
+case "$triple" in
+  *-apple-darwin) linker=", '-Clinker=$PWD/.github/actions/pgo-train/link-keep-unused.sh'" ;;
+esac
+printf "[target.%s]\nrustflags = ['-Cprofile-generate=%s', '-Clto=off', '-Clinker-plugin-lto=no'%s]\n" \
+ "$triple" "$PWD/target/pgo-raw" "$linker" > target/pgo/generate.toml
 cargo build --release --locked --target "$triple" -p fallow-multicall \
  --target-dir target/pgo-instr --config target/pgo/generate.toml
 scripts/pgo-train.sh "target/pgo-instr/$triple/release/fallow-multicall" \
@@ -716,16 +1232,20 @@ query, vite, and astro, then run
 
 `pgo-validate.yml` runs on pull requests that change `scripts/pgo-train.sh`,
 `.github/scripts/pgo-compare.mjs`, `.github/scripts/pgo-profile-match.mjs`,
-`benchmarks/download-fixtures.mjs`, `.github/actions/setup-rust/**`,
+`.github/scripts/pgo-build-log.mjs`, `benchmarks/download-fixtures.mjs`,
+`.github/actions/setup-rust/**`, `.github/actions/pgo-train/**`,
 `.cargo/config.toml`, `release.yml`, `pgo-validate.yml`, `Cargo.toml`, or
 `rust-toolchain.toml`. It skips Dependabot Cargo branches, and it runs every
-Sunday on `main`. It trains one profile per PGO target
-with the same script, runners, and container as `release.yml`. It builds
+Sunday on `main`. It trains a profile for the Linux x64 gnu and macOS arm64
+targets through `.github/actions/pgo-train`, with the same inputs, runners,
+and container as `release.yml`. So a broken training action fails this gate
+before it fails a release. The
+other PGO targets need runners that run only in a release. It builds
 `fallow-multicall` with and without the profile on Linux x64 and macOS arm64,
 and compares the held-out fixtures query, vite, and astro with interleaved
 runs. The gate fails when these conditions occur:
 
-- More than 20% of the profile functions have no profile record in the PGO
+- More than 1% of the profile functions have no profile record in the PGO
   build.
 - The PGO geomean wall time on Linux x64 is not at least 5% lower than base.
 - A PGO binary is larger than its base binary.
@@ -754,32 +1274,252 @@ runs. The gate fails when these conditions occur:
   must never become a release asset.
 - Never apply a profile to a target, a host, or a package set that it was not
   trained on. It matches almost no function and gives no benefit. To add a
-  PGO target, add a leg to the `pgo-profile` job and to the `train` and
-  `compare` jobs of `pgo-validate.yml`, and set `pgo_profile: true` on its
-  build leg. A cross-compiled leg cannot run its instrumented binary on its
-  runner, so it needs a native runner.
-- Build the four Rust binaries in one cargo invocation. A build of one
-  package resolves other features and gives other crate hashes.
+  PGO target, add a leg to the `pgo-profile` job of `release.yml` and of
+  `pgo-release-profile.yml`, set `pgo_profile: true` on its build leg, add
+  the target to the `--targets` list of `pgo-plan`, and add the target to
+  `PGO_LEGS` in `scripts/workflow-policy.test.mjs`. A cross-compiled leg cannot run its
+  instrumented binary on its runner: give it `train_os` and a leg in
+  `pgo-profile-cross` of both workflows. Do not train on a native host instead, because the
+  host toolchain changes the crate hashes. `pgo-validate.yml` runs on pull
+  requests, so it covers only the Linux x64 and macOS arm64 targets.
+- A profile does not transfer to another target of the same OS. The Linux
+  x64 gnu profile matched only about 42% of the functions of the musl build
+  and made it no faster.
+- Do not train a cross-compiled leg under `qemu-user` in the bullseye
+  container. Bullseye has `qemu-user` only in the frozen security suite,
+  whose index points to removed packages. Use `train_os` and
+  `pgo-profile-cross` instead.
+- Thin LTO in the instrumented build gave the final binary less than 1% more
+  speed in two measurements, so the build keeps LTO off. `-Clto=thin` in
+  rustflags fails, because rustc accepts LTO only for the final crate. A
+  profile LTO value of `thin` changes the crate hashes.
+- Build the four Rust binaries as the build job does: first
+  `fallow-multicall` alone, then all four packages in one invocation. A
+  build of `fallow-cli`, `fallow-lsp`, or `fallow-mcp` alone resolves other
+  features and gives other crate hashes.
 - `absolute_path` in `scripts/pgo-train.sh` runs `cd` in a command
   substitution, where errexit does not apply. The script creates the output
   directory first and stops when the path does not resolve.
+- Do not name a raw profile only by the process ID (`%p`). Windows can give
+  a new process the ID of an earlier process. The later run then writes to
+  the file of the earlier run, and a check for a new file fails on a correct
+  run.
+  `scripts/pgo-train.sh` gives each run its own name prefix and checks that
+  each run wrote a profile with that prefix.
 
 ## Verify and close
 
-12. Query the GitHub Release and require a non-draft, non-prerelease release
-    marked immutable, with the expected title, a non-empty body, the exact
+12. Query the GitHub Release and require a non-draft release marked immutable,
+    with the prerelease mark only on a release candidate, with the expected title, a non-empty body, the exact
     comparison link, the signed tag at `RELEASE_COMMIT`, and uploaded assets.
     Publication also triggers `release-published.yml`, which asserts the same
     title, body, comparison link, and naming rules. Require that run green.
     Assets, tag and target are frozen at publication, but the title and body
     are not, so a failure there is repaired with `gh release edit --title` or
     `--notes-file` rather than by recreating anything.
-    Then verify every published crate, npm package, editor package, binary,
-    schema, documentation deployment, and companion contract from its real
-    public endpoint.
+    The same workflow runs the Action on a glibc Linux runner with binary
+    verification on, against the release that npm now serves as `latest`. A
+    failure of that job means that the Action is broken for users: repair it
+    with a patch release. After `action-smoke` passes on a stable release,
+    `sync-skills-release` opens or updates the `sync-fallow-release` pull
+    request in `fallow-rs/fallow-skills` with the new `fallowVersion`, rebuilt
+    `codex-app` bundle, and bumped plugin version. Merge that pull request to
+    update the Claude marketplace, Claude Plugin Directory, Codex marketplace,
+    and Grok Build (formerly Cursor) plugin and to publish the `fallow-skills` GitHub Release with
+    the OpenAI submission ZIP and Claude Desktop `.mcpb` extension.
+    Then verify every published crate, npm package, editor package, MCP
+    Registry entry, binary, schema, documentation deployment, and companion
+    contract from its real public endpoint.
 13. Complete the required post-publication NAPI, Docker, rolling-tag, issue,
     discussion, and companion-repository follow-ups. Require their resulting
     `main` workflows to finish green and every touched worktree to be clean.
 
 Do not report a release complete while any publication, public release-note,
 registry, companion, deployment, or post-release verification gate is pending.
+
+## Instrument package
+
+`@fallow-cli/instrument` in `tools/instrument` has its own version and its own
+workflow, `release-instrument.yml`. A Fallow release does not include it, and
+it has no GitHub Release. A release publishes nine npm packages with one
+version: the root package and eight platform packages with the native addon.
+
+The workflow accepts the version of `tools/instrument/package.json`, which
+gets the dist-tag `latest`. It also accepts a release candidate of that
+version, for example `0.1.0-rc.0`, which gets the dist-tag `next`. A release
+candidate needs no commit.
+
+`tools/instrument/scripts/pack.mjs` writes the version and the
+`optionalDependencies` into the tarballs. The tracked `package.json` keeps
+`private: true`, because the directory holds no addon and a direct
+`npm publish` would ship a broken package.
+
+### Dry run
+
+A run with `publish=false` needs no approval and no credential. It works on
+each branch. It builds the eight addons, packs the nine tarballs and runs the
+package tests against the tarballs on each platform. Use it before each release:
+
+```bash
+gh workflow run release-instrument.yml --repo fallow-rs/fallow --ref main \
+  -f version=0.1.0-rc.0 -f publish=false
+gh run list --repo fallow-rs/fallow --workflow release-instrument.yml --limit 3
+```
+
+### First publication
+
+npm accepts a trusted publisher only for a package that exists. So a
+maintainer publishes the release candidate from a terminal, and the workflow
+publishes the release. Use npm 11.15.0 or later, and an npm account that can
+publish to the `@fallow-cli` scope.
+
+| Step | Who can do it |
+|---|---|
+| 1. Dry run and download | A person or a script with write access to the repository. No npm credential |
+| 2. Publish the release candidate | An interactive login with 2FA. A granular access token with "Bypass 2FA" and write access to the scope also works. npm plans to remove direct publication with these tokens in January 2027 |
+| 3. Add the trusted publishers | Only an interactive login with 2FA. npm refuses a token that bypasses 2FA |
+| 4. Disallow tokens | An interactive login with 2FA. A token that bypasses 2FA is not verified for this step |
+| 5. Publish the release | A person who can approve `release-approval`. No npm credential |
+
+1. Start the dry run, require a green run, and download its tarballs. Use
+   `gh` 2.108.0 or later, because an older version can omit the URL of the run:
+
+   ```bash
+   run_url="$(gh workflow run release-instrument.yml --repo fallow-rs/fallow --ref main \
+     -f version=0.1.0-rc.0 -f publish=false)"
+   run_id="${run_url##*/}"
+   gh run view "$run_id" --repo fallow-rs/fallow --json url,headSha,displayTitle
+   gh run watch "$run_id" --repo fallow-rs/fallow --exit-status
+   gh run download "$run_id" --repo fallow-rs/fallow \
+     --name instrument-tarballs --dir /tmp/instrument-tarballs
+   ```
+
+2. Publish the nine tarballs from the root of an updated `main` checkout. The
+   script publishes the root package last. After a failure, run it again: it
+   skips each package that npm has with the same bytes.
+
+   ```bash
+   npm --version
+   npm login
+   node tools/instrument/scripts/publish.mjs \
+     --tarballs /tmp/instrument-tarballs --version 0.1.0-rc.0 --tag next
+   npm view @fallow-cli/instrument dist-tags
+   ```
+
+   Until step 5, `latest` can also name the release candidate.
+
+3. Add the trusted publisher to each package. npm asks for 2FA at the first
+   call. Select the option that skips 2FA for the next five minutes. A new
+   trusted publisher expires when no publication uses it within two days, so
+   do step 5 within two days.
+
+   ```bash
+   cd tools/instrument
+   packages="$(node -e 'import("./scripts/packages.mjs").then((m) => console.log(m.PACKAGES.join("\n")))')"
+   for name in $(echo "$packages"); do
+     npm trust github "$name" --repo fallow-rs/fallow --file release-instrument.yml \
+       --env release --allow-publish --yes
+     sleep 2
+   done
+   for name in $(echo "$packages"); do npm trust list "$name"; done
+   ```
+
+4. Require 2FA and disallow tokens for each package. A trusted publisher still
+   works with this setting. Use the shell of step 3:
+
+   ```bash
+   for name in $(echo "$packages"); do npm access set mfa=publish "$name"; done
+   ```
+
+5. Publish the release, then approve the `release-approval` review of the run:
+
+   ```bash
+   gh workflow run release-instrument.yml --repo fallow-rs/fallow --ref main \
+     -f version=0.1.0 -f publish=true
+   ```
+
+   The run publishes the packages and creates the tag `instrument-v0.1.0`.
+
+6. Check the public package in an empty directory:
+
+   ```bash
+   cd "$(mktemp -d)" && npm init -y >/dev/null
+   npm install @fallow-cli/instrument@0.1.0
+   npm audit signatures
+   node -e 'console.log(require("@fallow-cli/instrument").coreVersion())'
+   npm view @fallow-cli/instrument dist-tags
+   ```
+
+### Later releases
+
+1. Merge a pull request that sets the new version in
+   `tools/instrument/package.json`, `package-lock.json`, `Cargo.toml` and
+   `Cargo.lock`, and builds `index.js` again:
+
+   ```bash
+   cd tools/instrument
+   npm ci --ignore-scripts
+   npm version --no-git-tag-version <version>
+   # In Cargo.toml, set the same version in [workspace.package] and in the
+   # `fallow_wall_time` dependency.
+   npm run build:debug
+   npm test
+   ```
+
+2. Do step 5 and step 6 of the first publication with the new version.
+
+A new platform package needs a first publication of its own. Before step 2, do
+step 1 and step 2 of the first publication with a release candidate of the new
+version. That publishes the candidate of all packages. Then do the
+`npm trust github` and `npm access` loops of step 3 and step 4 for the new name
+only:
+
+```bash
+packages="@fallow-cli/instrument-<platform>"
+```
+
+When the run fails after a part of the packages is public, run the failed jobs
+again. The `publish` job skips each package that npm has with the same bytes.
+Do not start a new run for the same version: a new build can give other bytes,
+and the job refuses them. When the tarball artifact is older than its seven
+days of retention, release the next version.
+
+When only the `tag` job fails and a second attempt does not help, a maintainer
+creates the tag on the commit of the run:
+
+```bash
+git tag -s instrument-v0.1.0 <commit> -m "instrument-v0.1.0"
+git push origin instrument-v0.1.0
+```
+
+### New coverage core version
+
+The core is `oxc_coverage_instrument` from `fallow-rs/oxc-coverage`. One pull
+request moves these pins together, and Dependabot ignores each of them:
+
+- `oxc_coverage_instrument` and `oxc_coverage_transform` in
+  `tools/instrument/Cargo.toml`;
+- the `oxc-coverage-instrument` development dependency in
+  `tools/instrument/package.json`;
+- the `oxc_*` crates in `tools/instrument/Cargo.toml`, when the new core
+  depends on another Oxc version. All must have the version of the core.
+
+```bash
+cd tools/instrument
+npm ci --ignore-scripts
+# Set the versions in Cargo.toml before the next command.
+cargo update -p oxc_coverage_instrument -p oxc_coverage_transform
+cargo tree -i oxc_ast
+npm install --save-dev --save-exact --ignore-scripts oxc-coverage-instrument@<version>
+npm run build:debug
+npm test
+```
+
+`cargo tree` fails when the build has two versions of `oxc_ast`. Change each core
+version and the source tag in `README.md`. Set a new package version in the
+same pull request, run the dry run on its branch, and release after the merge.
+
+The parity test compares the package with `oxc-coverage-instrument`, also with
+`wallTime`. Version 0.24.0 is the last one with that option. In the pull
+request that moves past 0.24.0, remove the `wallTime` cases from the parity
+test. Keep the wall-time tests that do not need the other package.

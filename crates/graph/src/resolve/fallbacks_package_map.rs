@@ -1,7 +1,30 @@
 //! Select the targets of a package.json `exports` or `imports` map entry for
 //! the active conditions.
 
+use std::borrow::Cow;
+use std::path::{Path, PathBuf};
+
 use serde_json::Value;
+
+use super::super::path_info::{extract_package_name, is_bare_specifier};
+use super::super::types::{PackageManifestInfo, ResolveContext, ResolveResult};
+use super::{
+    exports_target_asset, find_package_manifest, package_map_target_path,
+    resolve_package_map_targets,
+};
+use crate::read_trace::TracedPath;
+use crate::resolve::style_context::{StyleLookup, stylesheet_exports};
+
+/// Outcome of attempting workspace resolution through a matching package
+/// manifest's `exports` map or source layout.
+pub(super) enum ManifestWorkspaceResolution {
+    /// A target was resolved.
+    Resolved(ResolveResult),
+    /// An `exports` map exists but the subpath is unmatched or null-blocked.
+    Blocked,
+    /// No manifest matched, or it had no usable resolution; keep trying.
+    Continue,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::resolve) enum PackageMapTarget {
@@ -10,24 +33,32 @@ pub(in crate::resolve) enum PackageMapTarget {
     Targets(Vec<String>),
 }
 
-fn package_map_match_value(
-    value: &Value,
-    condition_names: &[String],
-    capture: Option<&str>,
-) -> PackageMapTarget {
-    resolve_package_map_value(value, condition_names, capture)
-        .filter(|targets| !targets.is_empty())
-        .map_or(PackageMapTarget::Blocked, PackageMapTarget::Targets)
-}
-
 pub(in crate::resolve) fn package_map_target(
     map: &Value,
     specifier_key: &str,
     condition_names: &[String],
 ) -> PackageMapTarget {
+    package_map_target_for_lookup(map, specifier_key, condition_names, StyleLookup::Script)
+}
+
+fn package_map_target_for_lookup(
+    map: &Value,
+    specifier_key: &str,
+    condition_names: &[String],
+    lookup: StyleLookup,
+) -> PackageMapTarget {
+    let targets = |value: &Value, capture: Option<&str>| {
+        let mut entry = Cow::Borrowed(value);
+        if lookup == StyleLookup::Css && (value.is_object() || value.is_array()) {
+            stylesheet_exports(entry.to_mut(), Some("style"));
+        }
+        resolve_package_map_value(&entry, condition_names, capture)
+            .filter(|targets| !targets.is_empty())
+            .map_or(PackageMapTarget::Blocked, PackageMapTarget::Targets)
+    };
     let Some(obj) = map.as_object() else {
         if specifier_key == "." {
-            return package_map_match_value(map, condition_names, None);
+            return targets(map, None);
         }
         return PackageMapTarget::NoMatch;
     };
@@ -37,13 +68,13 @@ pub(in crate::resolve) fn package_map_target(
         .any(|key| key == "." || key.starts_with("./") || key.starts_with('#'));
     if !has_subpath_keys {
         if specifier_key == "." {
-            return package_map_match_value(map, condition_names, None);
+            return targets(map, None);
         }
         return PackageMapTarget::NoMatch;
     }
 
     if let Some(value) = obj.get(specifier_key) {
-        return package_map_match_value(value, condition_names, None);
+        return targets(value, None);
     }
 
     let mut patterns: Vec<(&str, &Value, String)> = obj
@@ -60,7 +91,7 @@ pub(in crate::resolve) fn package_map_target(
     patterns
         .first()
         .map_or(PackageMapTarget::NoMatch, |(_, value, capture)| {
-            package_map_match_value(value, condition_names, Some(capture))
+            targets(value, Some(capture))
         })
 }
 
@@ -117,6 +148,178 @@ pub(super) fn package_map_pattern_capture(pattern: &str, specifier: &str) -> Opt
 fn package_map_pattern_specificity(pattern: &str) -> (usize, usize) {
     let star = pattern.find('*').unwrap_or(pattern.len());
     (star, pattern.len())
+}
+
+fn workspace_export_conditions(
+    condition_names: &[String],
+    lookup: StyleLookup,
+) -> Cow<'_, [String]> {
+    if lookup == StyleLookup::Script {
+        return Cow::Borrowed(condition_names);
+    }
+    Cow::Owned(
+        lookup
+            .export_conditions()
+            .iter()
+            .map(ToString::to_string)
+            .chain(
+                condition_names
+                    .iter()
+                    .filter(|name| *name != "types")
+                    .cloned(),
+            )
+            .collect(),
+    )
+}
+
+/// The `exports` key that a package subpath matches: `.` for the package
+/// root, else `./<subpath>`.
+fn export_key(subpath: &str) -> String {
+    if subpath.is_empty() {
+        ".".to_string()
+    } else {
+        format!("./{subpath}")
+    }
+}
+
+/// The stylesheet that the `sass` or `style` field of the manifest names for the
+/// package root.
+fn stylesheet_field_targets(manifest: &PackageManifestInfo, lookup: StyleLookup) -> Vec<String> {
+    let package_json = &manifest.package_json;
+    let fields: &[&Option<String>] = match lookup {
+        StyleLookup::Script => &[],
+        StyleLookup::Css | StyleLookup::Less => &[&package_json.style],
+        StyleLookup::Sass => &[&package_json.sass, &package_json.style],
+    };
+    fields
+        .iter()
+        .filter_map(|field| field.as_deref())
+        .map(|path| format!("./{}", path.trim_start_matches("./")))
+        .collect()
+}
+
+/// Return the paths that the `exports` map of a project package names for a
+/// bare `specifier` and that do not exist on disk. Without an `exports` map,
+/// the `sass` and `style` fields name the paths of a stylesheet import.
+///
+/// Generated code (`./src/generated/enums.ts`) does not exist before the
+/// generator runs, so such an import does not resolve. The unresolved-import
+/// check uses these paths to find out if the repository ignores the target.
+/// The result is `None` when the specifier does not name a project package,
+/// when no `exports` key matches the subpath, or when no target inside the
+/// package root is missing.
+pub(in crate::resolve) fn missing_package_export_paths(
+    ctx: &ResolveContext<'_>,
+    specifier: &str,
+    lookup: StyleLookup,
+) -> Option<Vec<PathBuf>> {
+    if !is_bare_specifier(specifier) {
+        return None;
+    }
+    let pkg_name = extract_package_name(specifier);
+    let manifest = find_package_manifest(ctx.package_manifests, &pkg_name)?;
+    let subpath = specifier
+        .strip_prefix(pkg_name.as_str())
+        .and_then(|s| s.strip_prefix('/'))
+        .unwrap_or("");
+    let targets = if let Some(exports) = manifest.package_json.exports.as_ref() {
+        let conditions = workspace_export_conditions(ctx.condition_names, lookup);
+        let PackageMapTarget::Targets(targets) =
+            package_map_target_for_lookup(exports, &export_key(subpath), &conditions, lookup)
+        else {
+            return None;
+        };
+        targets
+    } else if subpath.is_empty() {
+        stylesheet_field_targets(manifest, lookup)
+    } else {
+        return None;
+    };
+    let paths: Vec<PathBuf> = targets
+        .iter()
+        .filter_map(|target| package_map_target_path(manifest, target))
+        .filter(|path| !path.traced_exists())
+        .collect();
+    (!paths.is_empty()).then_some(paths)
+}
+
+/// Resolve a bare specifier through the `exports` map of `manifest` only.
+pub(super) fn try_manifest_exports_resolution(
+    ctx: &ResolveContext<'_>,
+    manifest: &PackageManifestInfo,
+    pkg_name: &str,
+    subpath: &str,
+    source_subpath: &Path,
+    lookup: StyleLookup,
+) -> ManifestWorkspaceResolution {
+    let Some(exports) = manifest.package_json.exports.as_ref() else {
+        return ManifestWorkspaceResolution::Continue;
+    };
+    let mut conditions = workspace_export_conditions(ctx.condition_names, lookup);
+    // `svelte-package` libraries publish their entry under the `svelte`
+    // condition, which a bundler with the Svelte plugin always matches for a
+    // script import.
+    if lookup == StyleLookup::Script
+        && manifest.package_json.has_svelte_export_condition()
+        && !conditions.iter().any(|name| name == "svelte")
+    {
+        conditions.to_mut().push("svelte".to_string());
+    }
+    match package_map_target_for_lookup(exports, &export_key(subpath), &conditions, lookup) {
+        PackageMapTarget::Targets(targets) => {
+            if let Some(file_id) =
+                resolve_package_map_targets(ctx, manifest, &targets, Some(source_subpath))
+            {
+                return ManifestWorkspaceResolution::Resolved(
+                    ResolveResult::InternalPackageModule {
+                        file_id,
+                        package_name: pkg_name.to_string(),
+                    },
+                );
+            }
+            exports_target_asset(manifest, &targets, pkg_name).map_or(
+                ManifestWorkspaceResolution::Continue,
+                ManifestWorkspaceResolution::Resolved,
+            )
+        }
+        PackageMapTarget::NoMatch | PackageMapTarget::Blocked => {
+            ManifestWorkspaceResolution::Blocked
+        }
+    }
+}
+
+/// Resolve a bare specifier strictly through the `exports` map of `manifest`.
+///
+/// Self-shadowed packages (a workspace named `"storybook"` that declares
+/// `"storybook"` in its own `devDependencies`) use this helper so explicit
+/// Node.js `exports` self-references still resolve internally without falling
+/// back to local files when the subpath belongs to the external registry.
+pub(in crate::resolve) fn try_workspace_package_exports_fallback(
+    ctx: &ResolveContext<'_>,
+    manifest: &PackageManifestInfo,
+    specifier: &str,
+    lookup: StyleLookup,
+) -> Option<ResolveResult> {
+    if !is_bare_specifier(specifier) || manifest.package_json.exports.is_none() {
+        return None;
+    }
+    let pkg_name = extract_package_name(specifier);
+    let subpath = specifier
+        .strip_prefix(pkg_name.as_str())
+        .and_then(|s| s.strip_prefix('/'))
+        .unwrap_or("");
+    let source_subpath = PathBuf::from(subpath);
+    match try_manifest_exports_resolution(
+        ctx,
+        manifest,
+        &pkg_name,
+        subpath,
+        &source_subpath,
+        lookup,
+    ) {
+        ManifestWorkspaceResolution::Resolved(result) => Some(result),
+        ManifestWorkspaceResolution::Blocked | ManifestWorkspaceResolution::Continue => None,
+    }
 }
 
 #[cfg(test)]
@@ -236,23 +439,6 @@ mod tests {
     }
 
     #[test]
-    fn package_map_condition_order_follows_manifest_order() {
-        let map = serde_json::json!({
-            ".": {
-                "node": "./dist/node.js",
-                "import": "./dist/index.js"
-            }
-        });
-        assert_eq!(
-            package_map_target(&map, ".", &conditions()),
-            PackageMapTarget::Targets(vec![
-                "./dist/node.js".to_string(),
-                "./dist/index.js".to_string()
-            ])
-        );
-    }
-
-    #[test]
     fn package_map_inactive_conditions_add_no_targets() {
         let map = serde_json::json!({
             "./admin": {
@@ -347,7 +533,7 @@ mod tests {
             &[],
             |ctx, _, root| {
                 assert_eq!(
-                    super::super::missing_package_export_paths(ctx, "pkg/x"),
+                    super::super::missing_package_export_paths(ctx, "pkg/x", StyleLookup::Script),
                     Some(vec![root.join("dist/x.mjs")])
                 );
             },

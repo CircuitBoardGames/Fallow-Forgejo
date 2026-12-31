@@ -23,7 +23,10 @@
 //!   credits a template-handler emit such as `(click)="bar.emit(...)"` (Angular
 //!   templates emit outputs directly off the bare name, with no `this.` prefix);
 //! - the same template member evidence in the linked external `templateUrl`
-//!   `.html` module, reached via the `SideEffect` import edge.
+//!   `.html` module, reached via the `SideEffect` import edge;
+//! - any of the evidence above in a module that declares a subclass of the
+//!   component class, directly or through an intermediate class, in another
+//!   file.
 //!
 //! Whole-component ABSTAIN (skip ALL outputs for the component) when the
 //! component class declares an `extends` heritage clause: a base class in another
@@ -39,6 +42,7 @@ use crate::graph::{ModuleGraph, ModuleNode};
 use crate::results::UnusedComponentOutput;
 
 use super::predicates::component_name_for;
+use super::unused_component_input::angular_subclasses::AngularSubclassIndex;
 use super::{LineOffsetsMap, byte_offset_to_line_col};
 
 /// Find Angular component/directive outputs emitted nowhere in their own
@@ -56,26 +60,26 @@ pub fn find_unused_component_outputs(
 
     let modules_by_id: FxHashMap<FileId, &ModuleInfo> =
         modules.iter().map(|m| (m.file_id, m)).collect();
+    let subclasses = AngularSubclassIndex::build(graph, modules);
+    let ctx = OutputScanContext {
+        graph,
+        modules_by_id: &modules_by_id,
+        subclasses: &subclasses,
+        line_offsets_by_file,
+    };
 
     let mut findings = Vec::new();
-    for node in &graph.modules {
+    for node in graph.modules() {
         if !node.is_reachable() {
             continue;
         }
         let Some(module) = modules_by_id.get(&node.file_id) else {
             continue;
         };
-        collect_module_unused_component_outputs(
-            node,
-            module,
-            graph,
-            &modules_by_id,
-            line_offsets_by_file,
-            &mut findings,
-        );
+        collect_module_unused_component_outputs(&ctx, node, module, &mut findings);
     }
 
-    findings.sort_by(|a, b| {
+    fallow_types::sort_rows(&mut findings, |a, b| {
         a.path
             .cmp(&b.path)
             .then(a.line.cmp(&b.line))
@@ -84,33 +88,52 @@ pub fn find_unused_component_outputs(
     findings
 }
 
+struct OutputScanContext<'a> {
+    graph: &'a ModuleGraph,
+    modules_by_id: &'a FxHashMap<FileId, &'a ModuleInfo>,
+    subclasses: &'a AngularSubclassIndex,
+    line_offsets_by_file: &'a LineOffsetsMap<'a>,
+}
+
 fn collect_module_unused_component_outputs(
+    ctx: &OutputScanContext<'_>,
     node: &ModuleNode,
     module: &ModuleInfo,
-    graph: &ModuleGraph,
-    modules_by_id: &FxHashMap<FileId, &ModuleInfo>,
-    line_offsets_by_file: &LineOffsetsMap<'_>,
     findings: &mut Vec<UnusedComponentOutput>,
 ) {
-    if module.angular_outputs.is_empty() || component_abstains_outputs(module) {
+    if module.angular_outputs().is_empty() || component_abstains_outputs(module) {
         return;
     }
 
     // Linked external `templateUrl` module(s): a `(click)="bar.emit()"`
     // handler in the `.html` file emits the output too.
-    let external_templates = external_template_modules(graph, modules_by_id, node.file_id);
-    let template_emitted = template_emitted_outputs(module, &external_templates);
+    let external_templates = external_template_modules(ctx.graph, ctx.modules_by_id, node.file_id);
+    let mut template_emitted = template_emitted_outputs(module, &external_templates);
+    // A subclass in another file emits an inherited output through
+    // `this.bar.emit()` or its own template.
+    let mut emitting_modules: Vec<&ModuleInfo> = vec![module];
+    for descendant in ctx.subclasses.descendants(node.file_id) {
+        let Some(subclass) = ctx.modules_by_id.get(&descendant) else {
+            continue;
+        };
+        let subclass_templates =
+            external_template_modules(ctx.graph, ctx.modules_by_id, descendant);
+        template_emitted.extend(template_emitted_outputs(subclass, &subclass_templates));
+        emitting_modules.push(subclass);
+    }
 
     let component_name = component_name_for(&node.path);
-    for output in &module.angular_outputs {
-        if output_is_emitted(module, &output.name)
+    for output in module.angular_outputs() {
+        if emitting_modules
+            .iter()
+            .any(|emitter| output_is_emitted(emitter, &output.name))
             || template_emitted.contains(output.name.as_str())
             || super::unused_component_input::is_js_reserved_word(&output.name)
         {
             continue;
         }
         let (line, col) =
-            byte_offset_to_line_col(line_offsets_by_file, node.file_id, output.span_start);
+            byte_offset_to_line_col(ctx.line_offsets_by_file, node.file_id, output.span_start);
         findings.push(UnusedComponentOutput {
             path: node.path.clone(),
             component_name: component_name.clone(),
@@ -176,7 +199,7 @@ fn external_template_modules<'a>(
     let Some(component) = modules_by_id.get(&from) else {
         return Vec::new();
     };
-    if !component.has_angular_component_template_url {
+    if !component.has_angular_component_template_url() {
         return Vec::new();
     }
     let mut out = Vec::new();
@@ -200,7 +223,7 @@ fn external_template_modules<'a>(
 /// module. Conservative: any exported class with a `super_class`, or any
 /// `class_heritage` entry with a `super_class`, abstains the whole component.
 fn component_has_extends(module: &ModuleInfo) -> bool {
-    module.exports.iter().any(|e| e.super_class.is_some())
+    module.exports.iter().any(|e| e.super_class().is_some())
         || module
             .class_heritage
             .iter()
@@ -210,19 +233,23 @@ fn component_has_extends(module: &ModuleInfo) -> bool {
 #[cfg(test)]
 mod tests {
     use fallow_types::extract::{
-        AngularOutputMember, AngularTemplateMemberAccessFact, ClassHeritageInfo, MemberAccess,
-        SemanticFact,
+        AngularFacts, AngularOutputMember, AngularTemplateMemberAccessFact, ClassHeritageInfo,
+        MemberAccess, SemanticFact,
     };
     use rustc_hash::FxHashSet;
 
     use super::*;
     use crate::analyze::test_support::empty_module;
 
-    fn output(name: &str, span: u32) -> AngularOutputMember {
-        AngularOutputMember {
-            name: name.to_string(),
-            span_start: span,
+    fn facts_with_output(name: &str, span: u32) -> Option<Box<AngularFacts>> {
+        AngularFacts {
+            angular_outputs: vec![AngularOutputMember {
+                name: name.to_string(),
+                span_start: span,
+            }],
+            ..Default::default()
         }
+        .into_option()
     }
 
     fn access(object: &str, member: &str) -> MemberAccess {
@@ -241,7 +268,7 @@ mod tests {
     #[test]
     fn unemitted_output_is_not_emitted() {
         let component = ModuleInfo {
-            angular_outputs: vec![output("changed", 10)],
+            angular_facts: facts_with_output("changed", 10),
             ..empty_module()
         };
         assert!(
@@ -253,7 +280,7 @@ mod tests {
     #[test]
     fn emitted_output_is_credited() {
         let component = ModuleInfo {
-            angular_outputs: vec![output("changed", 10)],
+            angular_facts: facts_with_output("changed", 10),
             member_accesses: vec![access("this.changed", "emit")].into(),
             ..empty_module()
         };
@@ -266,7 +293,7 @@ mod tests {
     #[test]
     fn inline_template_emit_credits_output() {
         let component = ModuleInfo {
-            angular_outputs: vec![output("changed", 10)],
+            angular_facts: facts_with_output("changed", 10),
             semantic_facts: vec![tpl_fact("changed")].into(),
             ..empty_module()
         };
@@ -284,7 +311,7 @@ mod tests {
     #[test]
     fn typed_template_fact_credits_output() {
         let component = ModuleInfo {
-            angular_outputs: vec![output("changed", 10)],
+            angular_facts: facts_with_output("changed", 10),
             semantic_facts: vec![tpl_fact("changed")].into(),
             ..empty_module()
         };
@@ -298,7 +325,7 @@ mod tests {
     #[test]
     fn forwarded_output_value_read_is_credited() {
         let component = ModuleInfo {
-            angular_outputs: vec![output("changed", 10)],
+            angular_facts: facts_with_output("changed", 10),
             member_accesses: vec![access("this", "changed")].into(),
             ..empty_module()
         };
@@ -311,7 +338,7 @@ mod tests {
     #[test]
     fn extends_abstain_holds() {
         let component = ModuleInfo {
-            angular_outputs: vec![output("changed", 10)],
+            angular_facts: facts_with_output("changed", 10),
             class_heritage: vec![ClassHeritageInfo {
                 export_name: "Foo".to_string(),
                 super_class: Some("Base".to_string()),
@@ -321,6 +348,9 @@ mod tests {
                 super_class_type_args: Vec::new(),
                 generic_instance_bindings: Vec::new(),
                 binding_super_class: None,
+                extends_root: None,
+                local_base_extends: Vec::new(),
+                local_base_implements: Vec::new(),
             }],
             ..empty_module()
         };

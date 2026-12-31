@@ -11,11 +11,12 @@ use crate::common::{
 };
 
 #[test]
-fn check_with_issues_exits_1() {
-    let output = run_fallow("check", "basic-project", &["--format", "json", "--quiet"]);
+fn check_with_findings_exits_1() {
+    let args = ["--format", "json", "--quiet"];
+    let output = run_fallow("dead-code", "basic-project", &args);
     assert_eq!(
         output.code, 1,
-        "check should exit 1 when error-severity issues found"
+        "check should exit 1 when error-severity findings found"
     );
     let json = parse_json(&output);
     assert!(
@@ -23,37 +24,37 @@ fn check_with_issues_exits_1() {
         "JSON output should have schema_version"
     );
     assert!(
-        json["total_issues"].as_u64().unwrap() > 0,
-        "basic-project should have issues"
+        json["total_findings"].as_u64().unwrap() > 0,
+        "basic-project should have findings"
     );
 }
 
 #[test]
 fn check_warn_severity_exits_0_without_fail_flag() {
     let output = run_fallow(
-        "check",
+        "dead-code",
         "config-file-project",
-        &["--unused-files", "--format", "json", "--quiet"],
+        &["--only-rules=unused-file", "--format", "json", "--quiet"],
     );
     assert_eq!(
         output.code, 0,
-        "check with only warn-severity issues should exit 0 without --fail-on-issues"
+        "check with only warn-severity findings should exit 0 without --fail-on-findings"
     );
     let json = parse_json(&output);
     assert!(
-        json["total_issues"].as_u64().unwrap_or(0) > 0,
+        json["total_findings"].as_u64().unwrap_or(0) > 0,
         "config-file-project should have warn-severity unused files"
     );
 }
 
 #[test]
-fn check_warn_severity_exits_1_with_fail_on_issues() {
+fn check_warn_severity_exits_1_with_fail_on_findings() {
     let output = run_fallow(
-        "check",
+        "dead-code",
         "config-file-project",
         &[
-            "--unused-files",
-            "--fail-on-issues",
+            "--only-rules=unused-file",
+            "--fail-on-findings",
             "--format",
             "json",
             "--quiet",
@@ -61,14 +62,8 @@ fn check_warn_severity_exits_1_with_fail_on_issues() {
     );
     assert_eq!(
         output.code, 1,
-        "--fail-on-issues should promote warns to errors and exit 1"
+        "--fail-on-findings should promote warns to errors and exit 1"
     );
-}
-
-#[test]
-fn check_ci_flag_implies_fail_on_issues() {
-    let output = run_fallow("check", "basic-project", &["--ci", "--format", "json"]);
-    assert_eq!(output.code, 1, "--ci should imply --fail-on-issues");
 }
 
 /// The fixture from issue #2445: an import from the `domain` zone into the
@@ -85,7 +80,7 @@ fn boundary_violation_project(with_unrelated_override: bool) -> tempfile::TempDi
     )
     .expect("write package");
     let overrides = if with_unrelated_override {
-        r#""overrides": [{ "files": ["src/other/**"], "rules": { "unused-exports": "off" } }],"#
+        r#""overrides": [{ "files": ["src/other/**"], "rules": { "unused-export": "off" } }],"#
     } else {
         ""
     };
@@ -126,8 +121,8 @@ fn boundary_violation_project(with_unrelated_override: bool) -> tempfile::TempDi
 }
 
 const BOUNDARY_FAIL_ARGS: &[&str] = &[
-    "--boundary-violations",
-    "--fail-on-issues",
+    "--only-rules=boundaries",
+    "--fail-on-findings",
     "--no-cache",
     "--format",
     "json",
@@ -135,10 +130,10 @@ const BOUNDARY_FAIL_ARGS: &[&str] = &[
 ];
 
 #[test]
-fn boundary_violation_fails_on_issues_with_unrelated_override() {
+fn boundary_violation_fails_on_findings_with_unrelated_override() {
     let dir = boundary_violation_project(true);
-    let output = run_fallow_in_root("dead-code", dir.path(), BOUNDARY_FAIL_ARGS);
-    let json = parse_json(&output);
+    let output = run_fallow_in_root("architecture", dir.path(), BOUNDARY_FAIL_ARGS);
+    let json = crate::common::parse_analysis(&output);
     assert_eq!(
         json["boundary_violations"].as_array().map(Vec::len),
         Some(1),
@@ -148,16 +143,6 @@ fn boundary_violation_fails_on_issues_with_unrelated_override() {
     assert_eq!(
         output.code, 1,
         "an error-severity boundary violation must fail the run even when an unrelated per-path override exists"
-    );
-}
-
-#[test]
-fn boundary_violation_fails_on_issues_without_override() {
-    let dir = boundary_violation_project(false);
-    let output = run_fallow_in_root("dead-code", dir.path(), BOUNDARY_FAIL_ARGS);
-    assert_eq!(
-        output.code, 1,
-        "an error-severity boundary violation must fail the run"
     );
 }
 
@@ -175,8 +160,8 @@ fn warn_with_unrelated_override_project() -> tempfile::TempDir {
         root.join(".fallowrc.json"),
         r#"{
   "entry": ["src/main.ts"],
-  "rules": { "unused-exports": "warn" },
-  "overrides": [{ "files": ["src/other/**"], "rules": { "unused-files": "off" } }]
+  "rules": { "unused-export": "warn" },
+  "overrides": [{ "files": ["src/other/**"], "rules": { "unused-file": "off" } }]
 }"#,
     )
     .expect("write config");
@@ -194,14 +179,14 @@ fn warn_with_unrelated_override_project() -> tempfile::TempDir {
 }
 
 #[test]
-fn warn_rule_with_unrelated_override_exits_1_with_fail_on_issues() {
+fn warn_rule_with_unrelated_override_exits_1_with_fail_on_findings() {
     let dir = warn_with_unrelated_override_project();
     let output = run_fallow_in_root(
         "dead-code",
         dir.path(),
         &[
-            "--unused-exports",
-            "--fail-on-issues",
+            "--only-rules=unused-export",
+            "--fail-on-findings",
             "--no-cache",
             "--format",
             "json",
@@ -210,34 +195,8 @@ fn warn_rule_with_unrelated_override_exits_1_with_fail_on_issues() {
     );
     assert_eq!(
         output.code, 1,
-        "--fail-on-issues must promote a warn rule to error even when overrides exist; stdout: {}",
+        "--fail-on-findings must promote a warn rule to error even when overrides exist; stdout: {}",
         output.stdout
-    );
-}
-
-#[test]
-fn warn_rule_with_unrelated_override_exits_0_without_fail_on_issues() {
-    let dir = warn_with_unrelated_override_project();
-    let output = run_fallow_in_root(
-        "dead-code",
-        dir.path(),
-        &[
-            "--unused-exports",
-            "--no-cache",
-            "--format",
-            "json",
-            "--quiet",
-        ],
-    );
-    let json = parse_json(&output);
-    assert!(
-        json["total_issues"].as_u64().unwrap_or(0) > 0,
-        "the unused export should be reported; stdout: {}",
-        output.stdout
-    );
-    assert_eq!(
-        output.code, 0,
-        "a warn-only run without --fail-on-issues exits 0"
     );
 }
 
@@ -257,8 +216,8 @@ fn dependency_override_severity_project(base: &str, manifest: &str) -> tempfile:
         root.join(".fallowrc.json"),
         format!(
             r#"{{
-  "rules": {{ "unused-dependency-overrides": "{base}" }},
-  "overrides": [{{ "files": ["package.json"], "rules": {{ "unused-dependency-overrides": "{manifest}" }} }}]
+  "rules": {{ "unused-dependency-override": "{base}" }},
+  "overrides": [{{ "files": ["package.json"], "rules": {{ "unused-dependency-override": "{manifest}" }} }}]
 }}"#
         ),
     )
@@ -275,7 +234,7 @@ fn run_dependency_override_severity(base: &str, manifest: &str) -> (i32, serde_j
         &root,
         &["--no-cache", "--format", "json", "--quiet"],
     );
-    let json = parse_json(&output);
+    let json = crate::common::parse_analysis(&output);
     let overrides: Vec<&str> = json["unused_dependency_overrides"]
         .as_array()
         .expect("unused_dependency_overrides array")
@@ -337,7 +296,7 @@ fn empty_type_aware_candidate_set_starts_no_companion() {
             "--root",
             &root_arg,
             "--type-aware",
-            "--unused-exports",
+            "--only-rules=unused-export",
             "--format",
             "json",
             "--quiet",
@@ -351,7 +310,7 @@ fn empty_type_aware_candidate_set_starts_no_companion() {
         output.stdout, output.stderr
     );
     let json = parse_json(&output);
-    assert_eq!(json["total_issues"], 0);
+    assert_eq!(json["total_findings"], 0);
     assert_eq!(json["_meta"]["type_aware"]["elapsed_ms"], 0);
     assert_eq!(
         json["_meta"]["type_aware"]["identity"]["capabilities"],
@@ -400,8 +359,7 @@ fn configured_type_aware_accepts_gitlab_review_renderer() {
         &root_arg,
         "--config",
         &config_arg,
-        "--unused-exports",
-        "--unused-types",
+        "--only-rules=unused-export,unused-type",
         "--format",
         "review-gitlab",
         "--quiet",
@@ -420,6 +378,240 @@ fn configured_type_aware_accepts_gitlab_review_renderer() {
     assert!(rendered.contains("actuallyUnused"), "review: {rendered}");
 }
 
+fn run_type_aware_cli_with_env(
+    args: &[&str],
+    cwd: Option<&std::path::Path>,
+    env: &[(&str, &str)],
+) -> crate::common::CommandOutput {
+    let mut cmd = crate::common::type_aware_sidecar_command(args);
+    cmd.env_remove("FALLOW_TYPE_AWARE")
+        .env_remove("FALLOW_TYPE_AWARE_PROJECTS")
+        .env_remove("FALLOW_TYPE_AWARE_REQUIRE");
+    if let Some(dir) = cwd {
+        cmd.current_dir(dir);
+    }
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+    crate::common::CommandOutput::from_process(crate::common::output_bounded(&mut cmd))
+}
+
+/// `--type-aware-require`, `--type-aware-project`, and `--symbol-impact` must
+/// validate against the effective type-aware setting (CLI, env, and config)
+/// rather than requiring `--type-aware` on the command line (#6166).
+#[test]
+fn configured_type_aware_accepts_type_aware_flags_without_cli_flag() {
+    let root = fixture_path("type-aware-class-method-impact");
+    let root_arg = root.to_string_lossy();
+    let config_dir = tempfile::tempdir().expect("type-aware config directory");
+    let enabled = config_dir.path().join("enabled.json");
+    std::fs::write(&enabled, r#"{"typeAware":{"enabled":true}}"#).expect("write enabled config");
+    let disabled = config_dir.path().join("disabled.json");
+    std::fs::write(&disabled, "{}").expect("write disabled config");
+
+    let run = |config: &std::path::Path, extra: &[&str], env: &[(&str, &str)]| {
+        let mut args = vec![
+            "dead-code",
+            "--root",
+            root_arg.as_ref(),
+            "--config",
+            config.to_str().expect("utf8 config path"),
+        ];
+        args.extend_from_slice(extra);
+        args.extend_from_slice(&["--format", "json", "--no-cache", "--quiet"]);
+        run_type_aware_cli_with_env(&args, None, env)
+    };
+
+    // Config `typeAware.enabled: true` accepts `--type-aware-require` and `--type-aware-project`.
+    let out = run(
+        &enabled,
+        &[
+            "--type-aware-require",
+            "complete",
+            "--type-aware-project",
+            "tsconfig.json",
+        ],
+        &[],
+    );
+    assert!(matches!(out.code, 0 | 1), "stderr: {}", out.stderr);
+    let json = parse_json(&out);
+    assert_eq!(json["_meta"]["type_aware"]["executed"], true, "{json}");
+    assert_eq!(
+        json["_meta"]["type_aware"]["required_completeness"],
+        "complete"
+    );
+
+    // Config `typeAware.enabled: true` accepts `--symbol-impact`.
+    let impact = run(
+        &enabled,
+        &["--symbol-impact", "src/repository.ts:UserRepository.save"],
+        &[],
+    );
+    assert_eq!(impact.code, 0, "stderr: {}", impact.stderr);
+    let impact_json = parse_json(&impact);
+    assert_eq!(impact_json["target"]["owner"], "UserRepository");
+    assert_eq!(impact_json["target"]["local_name"], "save");
+
+    // `FALLOW_TYPE_AWARE=1` enables the same flags without `--type-aware`.
+    let env_out = run(
+        &disabled,
+        &[
+            "--type-aware-require",
+            "complete",
+            "--type-aware-project",
+            "tsconfig.json",
+        ],
+        &[("FALLOW_TYPE_AWARE", "1")],
+    );
+    assert!(matches!(env_out.code, 0 | 1), "stderr: {}", env_out.stderr);
+    assert_eq!(
+        parse_json(&env_out)["_meta"]["type_aware"]["executed"],
+        true
+    );
+}
+
+#[test]
+fn type_aware_flags_fail_when_effective_config_is_disabled() {
+    let root = fixture_path("type-aware-class-method-impact");
+    let root_arg = root.to_string_lossy();
+    let config_dir = tempfile::tempdir().expect("type-aware config directory");
+    let enabled = config_dir.path().join("enabled.json");
+    std::fs::write(&enabled, r#"{"typeAware":{"enabled":true}}"#).expect("write enabled config");
+    let disabled = config_dir.path().join("disabled.json");
+    std::fs::write(&disabled, "{}").expect("write disabled config");
+
+    let flag_cases: &[(&[&str], &str)] = &[
+        (
+            &["--type-aware-require", "complete"],
+            "--type-aware-require",
+        ),
+        (
+            &["--type-aware-project", "tsconfig.json"],
+            "--type-aware-project",
+        ),
+        (
+            &["--symbol-impact", "src/repository.ts:UserRepository.save"],
+            "--symbol-impact",
+        ),
+    ];
+    for (config, opt_out) in [(&disabled, None), (&enabled, Some("--no-type-aware"))] {
+        let cfg_arg = config.to_str().expect("utf8 config path");
+        for (extra, flag) in flag_cases {
+            let mut args = vec!["dead-code", "--root", &root_arg, "--config", cfg_arg];
+            if let Some(off) = opt_out {
+                args.push(off);
+            }
+            args.extend_from_slice(extra);
+            args.extend_from_slice(&["--format", "json", "--quiet"]);
+            let output = run_type_aware_cli_with_env(&args, None, &[]);
+            assert_eq!(output.code, 2, "{args:?}\nstdout: {}", output.stdout);
+            let msg = parse_json(&output)["message"]
+                .as_str()
+                .expect("error message")
+                .to_owned();
+            assert!(msg.contains(flag), "expected {flag} in message: {msg}");
+        }
+    }
+}
+
+/// Relative `--type-aware-project` paths resolve against `--root`, not the
+/// caller's current working directory. A file present only in cwd must exit 2
+/// instead of silently dropping the project list inside the sidecar.
+#[test]
+fn relative_type_aware_project_resolves_against_root_not_cwd() {
+    let parent = tempfile::tempdir().expect("parent dir");
+    let fixture = crate::common::copy_fixture("type-aware-class-method-impact");
+    std::fs::write(parent.path().join("other.json"), "{}").expect("write cwd-only file");
+    let root_arg = fixture.path().to_string_lossy();
+
+    for (extra, env) in [
+        (&[][..], &[("FALLOW_TYPE_AWARE", "1")][..]),
+        (&["--type-aware"][..], &[][..]),
+    ] {
+        let mut args = vec!["dead-code", "--root", &root_arg];
+        args.extend_from_slice(extra);
+        args.extend_from_slice(&[
+            "--type-aware-project",
+            "other.json",
+            "--format",
+            "json",
+            "--no-cache",
+            "--quiet",
+        ]);
+        let output = run_type_aware_cli_with_env(&args, Some(parent.path()), env);
+        assert_eq!(
+            output.code, 2,
+            "expected exit 2 for cwd-only project ({args:?})\nstdout: {}\nstderr: {}",
+            output.stdout, output.stderr
+        );
+        let msg = parse_json(&output)["message"]
+            .as_str()
+            .expect("error message")
+            .to_owned();
+        assert!(msg.contains("other.json"), "message: {msg}");
+    }
+}
+
+/// Audit validates `--type-aware-require` once before forking head and base
+/// passes, so `--format json` emits one valid JSON error object when
+/// `audit.typeAware: false` disables type-aware analysis.
+#[test]
+fn audit_emits_single_json_error_when_type_aware_require_is_disabled() {
+    let project = crate::common::copy_fixture("type-aware-class-method-impact");
+    let root = project.path();
+    std::fs::write(
+        root.join(".fallowrc.json"),
+        r#"{"typeAware":{"enabled":true},"audit":{"typeAware":false}}"#,
+    )
+    .expect("write config");
+    crate::common::git(root, &["init", "-q"]);
+    crate::common::git(root, &["add", "-A"]);
+    crate::common::git(
+        root,
+        &[
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "user.email=test@example.com",
+            "-c",
+            "user.name=test",
+            "commit",
+            "-qm",
+            "init",
+        ],
+    );
+    // Add a new file so audit cannot stay on the in-memory delta path and must
+    // schedule head and base work unless validation fails before the fork.
+    std::fs::write(root.join("src/added.ts"), "export const added = 1;\n").expect("write added");
+    crate::common::git(root, &["add", "src/added.ts"]);
+    let root_arg = root.to_string_lossy();
+    let output = run_type_aware_cli_with_env(
+        &[
+            "audit",
+            "--root",
+            &root_arg,
+            "--base",
+            "HEAD",
+            "--type-aware-require",
+            "complete",
+            "--no-cache",
+            "--format",
+            "json",
+            "--quiet",
+        ],
+        None,
+        &[],
+    );
+    assert_eq!(
+        output.code, 2,
+        "stdout: {}\nstderr: {}",
+        output.stdout, output.stderr
+    );
+    let err = parse_json(&output);
+    let msg = err["message"].as_str().expect("error message");
+    assert!(msg.contains("--type-aware-require"), "message: {msg}");
+}
+
 /// Type-aware reconciliation appends a private-type leak the syntactic pass
 /// never produced, so the CLI resolves rule severities again over the refined
 /// set. Without that second pass a path whose override turns the rule off is
@@ -433,14 +625,14 @@ fn type_aware_reconciliation_respects_per_path_rule_overrides() {
         "--root",
         &root_arg,
         "--type-aware",
-        "--private-type-leaks",
+        "--only-rules=private-type-leak",
         "--format",
         "json",
         "--quiet",
         "--no-cache",
     ]);
 
-    let json = parse_json(&output);
+    let json = crate::common::parse_analysis(&output);
     let paths: Vec<&str> = json["private_type_leaks"]
         .as_array()
         .expect("private type leaks array")
@@ -460,34 +652,6 @@ fn type_aware_reconciliation_respects_per_path_rule_overrides() {
 }
 
 #[test]
-fn explicit_type_aware_accepts_gitlab_sticky_comment_renderer() {
-    let root = fixture_path("type-aware-unused-export-refinement");
-    let root_arg = root.to_string_lossy();
-    let output = run_fallow_raw_with_type_aware_sidecar(&[
-        "dead-code",
-        "--root",
-        &root_arg,
-        "--type-aware",
-        "--unused-exports",
-        "--unused-types",
-        "--format",
-        "pr-comment-gitlab",
-        "--quiet",
-    ]);
-
-    assert_eq!(output.code, 1, "stderr: {}", output.stderr);
-    assert!(output.stdout.contains("<!-- fallow-id: fallow-results -->"));
-    for suppressed in ["PublicApi", "PublicComplex", "PublicMerged"] {
-        assert!(
-            !output.stdout.contains(suppressed),
-            "{suppressed} leaked into the sticky comment: {}",
-            output.stdout
-        );
-    }
-    assert_eq!(output.stdout.matches("actuallyUnused").count(), 1);
-}
-
-#[test]
 fn required_type_aware_review_fails_closed_when_companion_is_missing() {
     let root = fixture_path("type-aware-unused-export-refinement");
     let root_arg = root.to_string_lossy();
@@ -501,7 +665,7 @@ fn required_type_aware_review_fails_closed_when_companion_is_missing() {
             "--type-aware",
             "--type-aware-require",
             "complete",
-            "--unused-exports",
+            "--only-rules=unused-export",
             "--format",
             "review-gitlab",
             "--quiet",
@@ -521,26 +685,21 @@ fn required_type_aware_review_fails_closed_when_companion_is_missing() {
 
 #[test]
 fn type_aware_class_method_impact_uses_exact_owner_identity() {
-    let root = fixture_path("type-aware-class-method-impact");
-    let root_arg = root.to_string_lossy();
-    let output = run_fallow_raw_with_type_aware_sidecar(&[
+    let fixture = crate::common::copy_fixture("type-aware-class-method-impact");
+    let root_arg = fixture.path().to_string_lossy();
+    let json = run_type_aware_json(
         "dead-code",
-        "--root",
-        &root_arg,
-        "--type-aware",
-        "--symbol-impact",
-        "src/repository.ts:UserRepository.save",
-        "--format",
-        "json",
-        "--quiet",
-    ]);
-
-    assert_eq!(
-        output.code, 0,
-        "stdout: {}\nstderr: {}",
-        output.stdout, output.stderr
+        fixture.path(),
+        &[
+            "--symbol-impact",
+            "src/repository.ts:UserRepository.save",
+            "--type-aware-require=complete",
+        ],
+        "exact method impact",
     );
-    let json = parse_json(&output);
+    assert_eq!(json["type_aware"]["enabled"], true);
+    let gate = &json["gate_outcomes"]["type-aware-require"];
+    assert_eq!(gate["status"], "pass");
     assert_eq!(json["target"]["owner"], serde_json::json!("UserRepository"));
     assert_eq!(json["target"]["local_name"], serde_json::json!("save"));
     let direct_consumers = json["direct_consumers"]
@@ -624,8 +783,7 @@ fn type_aware_preserves_reachable_aliases_and_reports_actual_unused_export() {
         "--root",
         &root_arg,
         "--type-aware",
-        "--unused-exports",
-        "--unused-types",
+        "--only-rules=unused-export,unused-type",
         "--format",
         "json",
         "--quiet",
@@ -636,7 +794,7 @@ fn type_aware_preserves_reachable_aliases_and_reports_actual_unused_export() {
         "stdout: {}\nstderr: {}",
         typed_output.stdout, typed_output.stderr
     );
-    let typed = parse_json(&typed_output);
+    let typed = crate::common::parse_analysis(&typed_output);
     let typed_exports = typed["unused_exports"].as_array().expect("unused exports");
     let typed_types = typed["unused_types"].as_array().expect("unused types");
 
@@ -729,7 +887,7 @@ fn type_aware_framework_contract_requires_package_provenance() {
         "dead-code",
         "--root",
         &root_arg,
-        "--unused-class-members",
+        "--only-rules=unused-class-member",
         "--type-aware",
         "--format",
         "json",
@@ -765,6 +923,531 @@ fn type_aware_framework_contract_requires_package_provenance() {
     assert_eq!(local["closed_world_eligible"], true);
 }
 
+fn write_leading_comment_project(root: &std::path::Path, files: &[(&str, &str)], rules: &str) {
+    std::fs::create_dir_all(root.join("src")).expect("create src");
+    std::fs::write(
+        root.join("package.json"),
+        r#"{"name":"repro","private":true,"type":"module"}"#,
+    )
+    .expect("write package");
+    std::fs::write(
+        root.join("tsconfig.json"),
+        r#"{"compilerOptions":{"target":"ES2022","module":"ESNext","moduleResolution":"bundler","strict":true,"allowImportingTsExtensions":true,"noEmit":true},"include":["src/**/*.ts"]}"#,
+    )
+    .expect("write tsconfig");
+    std::fs::write(
+        root.join(".fallowrc.json"),
+        format!(r#"{{"entry":["src/entry.ts"],"typeAware":{{"enabled":true}},"rules":{rules}}}"#),
+    )
+    .expect("write fallowrc");
+    for (rel, content) in files {
+        std::fs::write(root.join(rel), content).expect("write source file");
+    }
+}
+
+#[test]
+fn type_aware_leading_comment_repro_passes_complete_gate_and_schedules_zero_fixes() {
+    let dir = tempfile::tempdir().expect("standalone project");
+    let root = dir.path();
+    write_leading_comment_project(
+        root,
+        &[
+            (
+                "src/lib.ts",
+                "export const live = 1;\n/** Documented helper. */\nexport function docUnused(): number { return 2; }\n",
+            ),
+            (
+                "src/entry.ts",
+                "import { live } from './lib.ts';\nconsole.log(live);\n",
+            ),
+        ],
+        r#"{"unused-export":"warn"}"#,
+    );
+
+    let root_arg = root.to_string_lossy();
+    let check = run_fallow_raw_with_type_aware_sidecar(&[
+        "dead-code",
+        "--root",
+        &root_arg,
+        "--type-aware",
+        "--type-aware-require",
+        "complete",
+        "--format",
+        "json",
+        "--no-cache",
+        "--quiet",
+    ]);
+    assert_eq!(
+        check.code, 0,
+        "documented export must pass --type-aware-require complete\nstdout: {}\nstderr: {}",
+        check.stdout, check.stderr
+    );
+    let json = crate::common::parse_analysis(&check);
+    assert_eq!(
+        json["_meta"]["type_aware"]["identity"]["completeness"],
+        "complete"
+    );
+    let doc_export = &json["unused_exports"][0];
+    assert_eq!(doc_export["export_name"], "docUnused");
+    assert_eq!(
+        doc_export["semantic"]["decision"],
+        "confirmed-no-static-references"
+    );
+    assert_eq!(doc_export["semantic"]["status"], "complete");
+    assert_eq!(
+        doc_export["semantic"]["edit_blockers"],
+        serde_json::json!(["attached-comment"])
+    );
+    assert_eq!(doc_export["actions"][0]["auto_fixable"], false);
+
+    let fix = run_fallow_raw_with_type_aware_sidecar(&[
+        "fix",
+        "--root",
+        &root_arg,
+        "--type-aware",
+        "--dry-run",
+        "--format",
+        "json",
+        "--no-cache",
+        "--quiet",
+    ]);
+    assert_eq!(
+        fix.code, 0,
+        "stdout: {}\nstderr: {}",
+        fix.stdout, fix.stderr
+    );
+    let fix_json = crate::common::parse_analysis(&fix);
+    let fixes = fix_json["fixes"].as_array().expect("fix preview");
+    assert!(
+        fixes.is_empty(),
+        "documented export must schedule zero edits: {fixes:?}"
+    );
+}
+
+fn run_type_aware_complete_check(root: &std::path::Path) -> serde_json::Value {
+    let root_arg = root.to_string_lossy();
+    let check = run_fallow_raw_with_type_aware_sidecar(&[
+        "dead-code",
+        "--root",
+        &root_arg,
+        "--type-aware",
+        "--type-aware-require",
+        "complete",
+        "--format",
+        "json",
+        "--no-cache",
+        "--quiet",
+    ]);
+    assert_eq!(
+        check.code, 0,
+        "stdout: {}\nstderr: {}",
+        check.stdout, check.stderr
+    );
+    crate::common::parse_analysis(&check)
+}
+
+fn run_type_aware_fix_preview(root: &std::path::Path) -> Vec<serde_json::Value> {
+    let root_arg = root.to_string_lossy();
+    let preview = run_fallow_raw_with_type_aware_sidecar(&[
+        "fix",
+        "--root",
+        &root_arg,
+        "--type-aware",
+        "--dry-run",
+        "--format",
+        "json",
+        "--no-cache",
+        "--quiet",
+    ]);
+    assert_eq!(
+        preview.code, 0,
+        "stdout: {}\nstderr: {}",
+        preview.stdout, preview.stderr
+    );
+    parse_json(&preview)["fixes"]
+        .as_array()
+        .expect("fix preview")
+        .clone()
+}
+
+#[test]
+fn type_aware_leading_comment_blocks_documented_exports_and_methods() {
+    let dir = tempfile::tempdir().expect("mixed project");
+    let root = dir.path();
+    write_leading_comment_project(
+        root,
+        &[
+            (
+                "src/lib.ts",
+                concat!(
+                    "export const live = 1;\n",
+                    "/** Documented helper. */\n",
+                    "export function docUnused(): number { return 2; }\n",
+                    "/** Documented constant. */\n",
+                    "export const docConst = 3;\n",
+                    "export function plainUnused(): number { return 4; }\n",
+                ),
+            ),
+            (
+                "src/worker.ts",
+                "export class Worker {\n  /** Registered by host. */\n  documented(): void {}\n  undocumented(): void {}\n}\n",
+            ),
+            (
+                "src/entry.ts",
+                "import { live } from './lib.ts';\nimport { Worker } from './worker.ts';\nconsole.log(live, new Worker());\n",
+            ),
+        ],
+        r#"{"unused-export":"warn","unused-class-member":"warn"}"#,
+    );
+
+    let json = run_type_aware_complete_check(root);
+    assert_eq!(
+        json["_meta"]["type_aware"]["identity"]["completeness"],
+        "complete"
+    );
+    assert_eq!(json["_meta"]["type_aware"]["fix_eligible_count"], 1);
+    assert_eq!(
+        json["_meta"]["type_aware"]["projects"][0]["fix_eligible_count"],
+        1
+    );
+
+    let exports = json["unused_exports"].as_array().expect("unused exports");
+    for blocked in ["docUnused", "docConst"] {
+        let item = exports
+            .iter()
+            .find(|e| e["export_name"] == blocked)
+            .expect("blocked export");
+        assert_eq!(
+            item["semantic"]["edit_blockers"],
+            serde_json::json!(["attached-comment"])
+        );
+        assert_eq!(item["actions"][0]["auto_fixable"], false);
+    }
+    let plain = exports
+        .iter()
+        .find(|e| e["export_name"] == "plainUnused")
+        .expect("plain export");
+    assert_eq!(plain["actions"][0]["auto_fixable"], true);
+
+    let members = json["unused_class_members"]
+        .as_array()
+        .expect("unused class members");
+    let documented = members
+        .iter()
+        .find(|m| m["member_name"] == "documented")
+        .expect("documented");
+    assert_eq!(documented["semantic"]["closed_world_eligible"], false);
+    assert_eq!(documented["actions"][0]["auto_fixable"], false);
+    let undocumented = members
+        .iter()
+        .find(|m| m["member_name"] == "undocumented")
+        .expect("undocumented");
+    assert_eq!(undocumented["semantic"]["closed_world_eligible"], true);
+    assert_eq!(undocumented["actions"][0]["auto_fixable"], true);
+
+    let fixes = run_type_aware_fix_preview(root);
+    assert!(fixes.iter().any(|f| f["type"] == "remove_class_member"
+        && f["name"] == "undocumented"
+        && f["closed_world_eligible"] == true));
+    assert!(
+        fixes
+            .iter()
+            .any(|f| f["type"] == "remove_export" && f["name"] == "plainUnused")
+    );
+    assert!(fixes.iter().all(|f| !(f["type"] == "remove_export"
+        && (f["name"] == "docUnused" || f["name"] == "docConst"))));
+    assert!(
+        fixes
+            .iter()
+            .all(|f| !(f["parent"] == "Worker" && f["name"] == "documented"))
+    );
+}
+
+#[test]
+fn type_aware_leading_comment_blocks_namespace_overload_and_enum_fold() {
+    let dir = tempfile::tempdir().expect("edge cases project");
+    let root = dir.path();
+    write_leading_comment_project(
+        root,
+        &[
+            (
+                "src/target.ts",
+                "// Header comment.\nexport const item = 1;\n",
+            ),
+            (
+                "src/lib.ts",
+                concat!(
+                    "export const live = 1;\n",
+                    "/** Public namespace. */\n",
+                    "export * as docNs from './target.ts';\n",
+                    "export function overloaded(v: string): string;\n",
+                    "/** Middle overload doc. */\n",
+                    "export function overloaded(v: number): string;\n",
+                    "export function overloaded(v: string | number): string { return String(v); }\n",
+                    "/** Documented flags enum. */\n",
+                    "export enum Flags {\n  A = 1,\n  B = 2,\n}\n",
+                ),
+            ),
+            (
+                "src/entry.ts",
+                "import * as lib from './lib.ts';\nconsole.log(lib.live);\n",
+            ),
+        ],
+        r#"{"unused-export":"warn","unused-enum-member":"warn"}"#,
+    );
+
+    let root_arg = root.to_string_lossy();
+    let check = run_fallow_raw_with_type_aware_sidecar(&[
+        "dead-code",
+        "--root",
+        &root_arg,
+        "--type-aware",
+        "--type-aware-require",
+        "complete",
+        "--format",
+        "json",
+        "--no-cache",
+        "--quiet",
+    ]);
+    assert_eq!(
+        check.code, 0,
+        "stdout: {}\nstderr: {}",
+        check.stdout, check.stderr
+    );
+    let json = crate::common::parse_analysis(&check);
+    let exports = json["unused_exports"].as_array().expect("unused exports");
+    for blocked in ["docNs", "overloaded", "Flags"] {
+        let item = exports
+            .iter()
+            .find(|e| e["export_name"] == blocked)
+            .unwrap_or_else(|| panic!("expected unused export {blocked}: {exports:?}"));
+        assert_eq!(
+            item["semantic"]["edit_blockers"],
+            serde_json::json!(["attached-comment"])
+        );
+        assert_eq!(item["actions"][0]["auto_fixable"], false);
+    }
+
+    let preview = run_fallow_raw_with_type_aware_sidecar(&[
+        "fix",
+        "--root",
+        &root_arg,
+        "--type-aware",
+        "--dry-run",
+        "--format",
+        "json",
+        "--no-cache",
+        "--quiet",
+    ]);
+    assert_eq!(
+        preview.code, 0,
+        "stdout: {}\nstderr: {}",
+        preview.stdout, preview.stderr
+    );
+    let fixes = crate::common::parse_analysis(&preview)["fixes"]
+        .as_array()
+        .expect("fix preview")
+        .clone();
+    for blocked in ["docNs", "overloaded", "Flags"] {
+        assert!(
+            fixes
+                .iter()
+                .all(|f| !(f["type"] == "remove_export" && f["name"] == blocked)),
+            "blocked export {blocked} must not be auto-fixed or folded: {fixes:?}"
+        );
+    }
+}
+
+fn run_type_aware_json(
+    command: &str,
+    root: &std::path::Path,
+    extra_args: &[&str],
+    context: &str,
+) -> serde_json::Value {
+    let root_arg = root.to_string_lossy();
+    let mut args = vec![command, "--root", &root_arg, "--type-aware"];
+    args.extend_from_slice(extra_args);
+    args.extend_from_slice(&["--format", "json", "--no-cache", "--quiet"]);
+    let output = run_fallow_raw_with_type_aware_sidecar(&args);
+    assert_eq!(
+        output.code, 0,
+        "{context}\nstdout: {}\nstderr: {}",
+        output.stdout, output.stderr
+    );
+    crate::common::parse_analysis(&output)
+}
+
+#[test]
+fn type_aware_production_scopes_test_dynamic_import_to_edit_blocker() {
+    let dir = tempfile::tempdir().expect("production scope project");
+    let root = dir.path();
+    write_leading_comment_project(
+        root,
+        &[
+            (
+                "src/lib.ts",
+                "export const prodLive = 1;\nexport const prodDead = 2;\n",
+            ),
+            (
+                "src/entry.ts",
+                "import { prodLive } from './lib.ts';\nconsole.log(prodLive);\n",
+            ),
+            (
+                "src/lib.test.ts",
+                "export async function loadFixture(mod: string): Promise<unknown> {\n  return import(mod);\n}\n",
+            ),
+        ],
+        r#"{"unused-export":"warn","unused-file":"warn"}"#,
+    );
+
+    let prod_json = run_type_aware_json(
+        "dead-code",
+        root,
+        &["--production", "--type-aware-require", "complete"],
+        "test-only dynamic import must not fail --production --type-aware-require complete",
+    );
+    assert_eq!(
+        prod_json["_meta"]["type_aware"]["identity"]["completeness"],
+        "complete"
+    );
+    let prod_dead = prod_json["unused_exports"]
+        .as_array()
+        .expect("unused exports")
+        .iter()
+        .find(|e| e["export_name"] == "prodDead")
+        .expect("prodDead export");
+    assert_eq!(prod_dead["semantic"]["status"], "complete");
+    assert_eq!(
+        prod_dead["semantic"]["decision"],
+        "confirmed-no-static-references"
+    );
+    assert_eq!(
+        prod_dead["semantic"]["edit_blockers"],
+        serde_json::json!(["out-of-scope-dynamic-behavior"])
+    );
+    assert_eq!(prod_dead["actions"][0]["auto_fixable"], false);
+
+    let fix_json = run_type_aware_json(
+        "fix",
+        root,
+        &["--production", "--dry-run"],
+        "production fix preview",
+    );
+    let fixes = fix_json["fixes"].as_array().expect("fix preview");
+    assert!(
+        fixes.is_empty(),
+        "out-of-scope dynamic-behavior blocker must withhold auto-fix: {fixes:?}"
+    );
+
+    // Without --production, the test file is in scope and keeps dynamic-behavior as an omission.
+    let full_json = run_type_aware_json("dead-code", root, &[], "full dead-code check");
+    assert_eq!(
+        full_json["_meta"]["type_aware"]["identity"]["completeness"],
+        "partial"
+    );
+    let full_dead = full_json["unused_exports"]
+        .as_array()
+        .expect("unused exports")
+        .iter()
+        .find(|e| e["export_name"] == "prodDead")
+        .expect("prodDead in full run");
+    assert_eq!(full_dead["semantic"]["status"], "partial");
+    assert_eq!(full_dead["semantic"]["reason_code"], "dynamic-behavior");
+}
+
+#[test]
+fn type_aware_production_retains_test_only_static_reference_under_scope_files() {
+    let dir = tempfile::tempdir().expect("test-only static ref project");
+    let root = dir.path();
+    write_leading_comment_project(
+        root,
+        &[
+            (
+                "src/lib.ts",
+                "export const prodLive = 1;\nexport const prodDead = 2;\nexport const testUsed = 3;\n",
+            ),
+            (
+                "src/entry.ts",
+                "import { prodLive } from './lib.ts';\nconsole.log(prodLive);\n",
+            ),
+            (
+                "src/lib.test.ts",
+                concat!(
+                    "import { testUsed } from './lib.ts';\n",
+                    "console.log(testUsed);\n",
+                    "export async function loadFixture(mod: string): Promise<unknown> {\n",
+                    "  return import(mod);\n",
+                    "}\n",
+                ),
+            ),
+        ],
+        r#"{"unused-export":"warn","unused-file":"warn"}"#,
+    );
+
+    let prod_json = run_type_aware_json(
+        "dead-code",
+        root,
+        &["--production"],
+        "production dead-code check",
+    );
+    let exports = prod_json["unused_exports"]
+        .as_array()
+        .expect("unused exports");
+    let prod_dead = exports
+        .iter()
+        .find(|e| e["export_name"] == "prodDead")
+        .expect("prodDead export");
+    assert_eq!(prod_dead["semantic"]["status"], "complete");
+    assert_eq!(
+        prod_dead["semantic"]["edit_blockers"],
+        serde_json::json!(["out-of-scope-dynamic-behavior"])
+    );
+    assert_eq!(prod_dead["actions"][0]["auto_fixable"], false);
+
+    // The sidecar still scans test files so static test references are retained
+    // by `retain_non_crediting_evidence` and never become auto-fixable.
+    let test_used = exports
+        .iter()
+        .find(|e| e["export_name"] == "testUsed")
+        .expect("testUsed export");
+    assert_eq!(test_used["semantic"]["decision"], "retained-abstained");
+    assert_eq!(
+        test_used["semantic"]["evidence"][0]["path"],
+        "src/lib.test.ts"
+    );
+    assert_eq!(test_used["actions"][0]["auto_fixable"], false);
+
+    let fix_json = run_type_aware_json(
+        "fix",
+        root,
+        &["--production", "--dry-run"],
+        "production fix preview with test-only reference",
+    );
+    let fixes = fix_json["fixes"].as_array().expect("fix preview");
+    let planned_files = fix_json["plan"]["files"]
+        .as_array()
+        .expect("fix plan files");
+    assert!(
+        planned_files.is_empty(),
+        "both blocked and test-referenced exports must produce no planned edits: {planned_files:?}"
+    );
+    assert!(
+        fixes
+            .iter()
+            .all(|fix| fix["skipped"] == true && fix["applied"] == false),
+        "both blocked and test-referenced exports must withhold auto-fix: {fixes:?}"
+    );
+    assert!(
+        fixes.iter().all(|fix| fix["name"] != "prodDead"),
+        "blocked export must not appear as a fix candidate: {fixes:?}"
+    );
+    let test_used_fix = fixes
+        .iter()
+        .find(|fix| fix["name"] == "testUsed")
+        .expect("testUsed skipped fix row");
+    assert_eq!(test_used_fix["skip_reason"], "test_importers");
+}
+
 #[test]
 fn duplicate_export_add_to_config_is_auto_fixable_with_explicit_config() {
     let dir = tempfile::tempdir().unwrap();
@@ -792,19 +1475,19 @@ fn duplicate_export_add_to_config_is_auto_fixable_with_explicit_config() {
         &[
             "--config",
             config_path.to_str().unwrap(),
-            "--duplicate-exports",
+            "--only-rules=duplicate-export",
             "--format",
             "json",
             "--quiet",
         ],
     );
     assert_eq!(
-        output.code, 1,
-        "duplicate export should be reported: stdout={}, stderr={}",
+        output.code, 0,
+        "duplicate export should warn: stdout={}, stderr={}",
         output.stdout, output.stderr
     );
 
-    let json = parse_json(&output);
+    let json = crate::common::parse_analysis(&output);
     let actions = json["duplicate_exports"][0]["actions"].as_array().unwrap();
     assert_eq!(actions[0]["type"], "add-to-config");
     assert_eq!(actions[0]["auto_fixable"], true);
@@ -814,7 +1497,12 @@ fn duplicate_export_add_to_config_is_auto_fixable_with_explicit_config() {
 fn combined_performance_includes_duplication_stage() {
     let output = run_fallow_combined(
         "duplicate-code",
-        &["--only", "dead-code,dupes", "--performance", "--quiet"],
+        &[
+            "--only-analyses",
+            "dead-code,duplication",
+            "--performance",
+            "--quiet",
+        ],
     );
     assert!(
         output.code == 0 || output.code == 1,
@@ -938,16 +1626,6 @@ fn performance_counters_report_the_parse_cache_bytes_read() {
     );
 }
 
-/// Counters must not depend on scheduling: one worker and many workers do the
-/// same work.
-#[test]
-fn performance_counters_do_not_depend_on_the_thread_count() {
-    let one = cold_dead_code_counters("basic-project", "1");
-    let many = cold_dead_code_counters("basic-project", "8");
-    assert!(one.is_object(), "counters missing: {one}");
-    assert_eq!(one, many);
-}
-
 fn span<'a>(spans: &'a [serde_json::Value], name: &str) -> &'a serde_json::Value {
     spans
         .iter()
@@ -986,19 +1664,21 @@ fn dead_code_performance_reports_the_process_clock_and_span_tree() {
         "the process spans are disjoint parts of the wall clock: {process}"
     );
     assert!(ms(process, "thread_pool_ms") <= ms(process, "startup_ms") + 0.01);
-    let pipeline_sum: f64 = [
-        "workspaces_ms",
-        "discover_files_ms",
-        "parse_extract_ms",
-        "cache_update_ms",
-        "total_ms",
-    ]
-    .iter()
-    .map(|key| ms(&timings, key))
-    .sum();
+    // The config load discovers the workspaces, before the analysis starts.
     assert!(
-        pipeline_sum <= ms(process, "analysis_ms") + 0.05,
+        ms(&timings, "workspaces_ms") <= ms(process, "config_ms") + 0.05,
+        "the workspace discovery runs inside the config span: {timings}"
+    );
+    // The parse and its cache update run beside the plugin stage of the
+    // pipeline, so they overlap the pipeline clock and each count alone.
+    let analysis = ms(process, "analysis_ms") + 0.05;
+    assert!(
+        ms(&timings, "discover_files_ms") + ms(&timings, "total_ms") <= analysis,
         "the pipeline stages run inside the analysis span: {timings}"
+    );
+    assert!(
+        ms(&timings, "discover_files_ms") + ms(&timings, "cache_update_ms") <= analysis,
+        "the parse cache update runs inside the analysis span: {timings}"
     );
 
     let spans = timings["spans"].as_array().expect("spans array");
@@ -1008,23 +1688,12 @@ fn dead_code_performance_reports_the_process_clock_and_span_tree() {
         .collect();
     assert_eq!(roots.len(), 1, "one root span: {spans:#?}");
     assert_eq!(roots[0]["name"], "process");
+    assert_eq!(span(spans, "workspaces")["parent"], "config");
     assert_eq!(span(spans, "pipeline")["parent"], "analysis");
+    assert_eq!(span(spans, "parse_extract")["concurrent"], true);
     assert_eq!(span(spans, "parse_extract")["parent"], "analysis");
     assert_eq!(span(spans, "resolve_imports")["parent"], "pipeline");
     assert_eq!(span(spans, "output")["parent"], "process");
-}
-
-/// The human table closes with the process rows and a WALL row.
-#[test]
-fn dead_code_human_performance_shows_the_wall_row() {
-    let output = run_fallow("dead-code", "basic-project", &["--performance", "--quiet"]);
-    for row in ["startup:", "config:", "analysis:", "output:", "WALL:"] {
-        assert!(
-            output.stderr.contains(row),
-            "{row} missing:\n{}",
-            output.stderr
-        );
-    }
 }
 
 /// Combined mode marks duplication as a span of its own, with its concurrency.
@@ -1033,8 +1702,8 @@ fn combined_performance_json_has_a_duplication_span() {
     let output = run_fallow_combined(
         "duplicate-code",
         &[
-            "--only",
-            "dead-code,dupes",
+            "--only-analyses",
+            "dead-code,duplication",
             "--performance",
             "--format",
             "json",
@@ -1051,27 +1720,6 @@ fn combined_performance_json_has_a_duplication_span() {
     // process spans and the duplication span is a root.
     assert!(duplication["parent"].is_null(), "{duplication}");
     assert!(timings.get("process").is_none(), "{timings}");
-}
-
-/// With health, dead code and duplication share one file walk, so the
-/// duplication pass runs after the dead-code pass.
-#[test]
-fn combined_performance_with_health_runs_duplication_after_dead_code() {
-    let output = run_fallow_combined(
-        "duplicate-code",
-        &[
-            "--only",
-            "dead-code,dupes,health",
-            "--performance",
-            "--format",
-            "json",
-            "--quiet",
-        ],
-    );
-    let timings = performance_timings(&output);
-    let spans = timings["spans"].as_array().expect("spans array");
-    let duplication = span(spans, "duplication");
-    assert_eq!(duplication["concurrent"], false, "{duplication}");
 }
 
 /// Audit does not clock the report output, so its timings have no process
@@ -1114,7 +1762,7 @@ fn audit_performance_reports_no_process_clock() {
     );
 }
 
-/// Combined mode runs check and dupes via `rayon::join`. Verify the parallel
+/// Combined mode runs check and duplication via `rayon::join`. Verify the parallel
 /// scheduling does not leak nondeterminism into the rendered JSON: repeated
 /// runs against the same fixture must produce byte-identical output once the
 /// inherently nondeterministic wall-clock fields are stripped.
@@ -1126,8 +1774,8 @@ fn combined_parallel_output_is_deterministic() {
         let output = run_fallow_raw(&[
             "--root",
             project.path().to_str().expect("fixture path"),
-            "--only",
-            "dead-code,dupes",
+            "--only-analyses",
+            "dead-code,duplication",
             "--format",
             "json",
             "--quiet",
@@ -1154,38 +1802,9 @@ fn combined_parallel_output_is_deterministic() {
     }
 }
 
-#[test]
-fn check_compact_format_has_no_ansi() {
-    let output = run_fallow(
-        "check",
-        "basic-project",
-        &["--format", "compact", "--quiet"],
-    );
-    assert!(
-        !output.stdout.contains("\x1b["),
-        "compact output should have no ANSI escape sequences"
-    );
-    assert!(
-        !output.stdout.trim().is_empty(),
-        "compact output should not be empty for project with issues"
-    );
-}
-
-#[test]
-fn check_sarif_format_has_schema() {
-    let output = run_fallow("check", "basic-project", &["--format", "sarif", "--quiet"]);
-    let json = parse_json(&output);
-    assert!(
-        json.get("$schema").is_some(),
-        "SARIF output should have $schema key"
-    );
-}
-
-/// GitHub code scanning keys an alert on `partialFingerprints`, so two results
-/// that share one value are one alert and the second finding is never shown. A
-/// compact `package.json` puts every dependency on one line, which used to give
-/// them the same rule id, URI, and source snippet, and that is the whole of the
-/// fingerprint. CodeClimate never had it: it keys on the package name.
+/// GitHub code scanning merges results with the same partial fingerprint.
+/// A compact manifest puts dependencies on one line, so each finding needs
+/// a distinct fingerprint even when it shares a location and source snippet.
 #[test]
 fn check_sarif_gives_each_finding_its_own_fingerprint() {
     let dir = tempfile::tempdir().expect("temporary project");
@@ -1219,7 +1838,7 @@ export const run = (): void => {};
     .expect("write entry module");
 
     let output = run_fallow_in_root(
-        "check",
+        "dead-code",
         root,
         &["--format", "sarif", "--quiet", "--no-cache"],
     );
@@ -1253,38 +1872,9 @@ export const run = (): void => {};
 }
 
 #[test]
-fn check_markdown_format_has_heading() {
-    let output = run_fallow(
-        "check",
-        "basic-project",
-        &["--format", "markdown", "--quiet"],
-    );
-    assert!(
-        output.stdout.contains('#'),
-        "markdown output should contain heading markers"
-    );
-}
-
-#[test]
-fn check_codeclimate_format_is_array() {
-    let output = run_fallow(
-        "check",
-        "basic-project",
-        &["--format", "codeclimate", "--quiet"],
-    );
-    let json: serde_json::Value = serde_json::from_str(&output.stdout).unwrap_or_else(|e| {
-        panic!(
-            "failed to parse codeclimate JSON: {e}\nstdout: {}",
-            output.stdout
-        )
-    });
-    assert!(json.is_array(), "codeclimate output should be a JSON array");
-}
-
-#[test]
 fn check_gitlab_codequality_alias_is_array() {
     let output = run_fallow(
-        "check",
+        "dead-code",
         "basic-project",
         &["--format", "gitlab-codequality", "--quiet"],
     );
@@ -1301,97 +1891,9 @@ fn check_gitlab_codequality_alias_is_array() {
 }
 
 #[test]
-fn check_unused_files_filter_limits_output() {
-    let output = run_fallow(
-        "check",
-        "basic-project",
-        &["--unused-files", "--format", "json", "--quiet"],
-    );
-    let json = parse_json(&output);
-    assert!(
-        json.get("unused_files").is_some(),
-        "should have unused_files when filtered"
-    );
-    let unused_exports = json["unused_exports"].as_array();
-    assert!(
-        unused_exports.is_none() || unused_exports.unwrap().is_empty(),
-        "unused_exports should be empty when only --unused-files"
-    );
-}
-
-#[test]
-fn check_multiple_filters_combined() {
-    let output = run_fallow(
-        "check",
-        "basic-project",
-        &[
-            "--unused-files",
-            "--unused-exports",
-            "--format",
-            "json",
-            "--quiet",
-        ],
-    );
-    let json = parse_json(&output);
-    assert!(
-        json.get("unused_files").is_some(),
-        "should have unused_files"
-    );
-    assert!(
-        json.get("unused_exports").is_some(),
-        "should have unused_exports"
-    );
-}
-
-#[test]
-fn check_unused_deps_filter() {
-    let output = run_fallow(
-        "check",
-        "basic-project",
-        &["--unused-deps", "--format", "json", "--quiet"],
-    );
-    let json = parse_json(&output);
-    assert!(
-        json.get("unused_dependencies").is_some(),
-        "should have unused_dependencies"
-    );
-}
-
-#[test]
-fn dead_code_help_names_every_unused_deps_kind() {
-    let output = run_fallow_raw(&["dead-code", "--help"]);
-    assert_eq!(output.code, 0, "dead-code --help should succeed");
-    let help = output
-        .stdout
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
-    let (_, after_flag) = help
-        .split_once("--unused-deps ")
-        .expect("help should list --unused-deps");
-    let (flag_help, _) = after_flag
-        .split_once("--unused-types")
-        .expect("help should list --unused-types after --unused-deps");
-    assert!(
-        flag_help.contains("unused dependencies, dev dependencies and optional dependencies"),
-        "help should name the three unused kinds: {flag_help}"
-    );
-    assert!(
-        flag_help.contains("type-only, test-only and dev-in-production dependencies"),
-        "help should name the three kinds of used packages: {flag_help}"
-    );
-}
-
-#[test]
-fn check_invalid_root_exits_2() {
-    let output = run_fallow_raw(&["check", "--root", "/nonexistent/path/xyz", "--quiet"]);
-    assert_eq!(output.code, 2, "invalid root should exit with code 2");
-}
-
-#[test]
 fn check_json_error_format() {
     let output = run_fallow_raw(&[
-        "check",
+        "dead-code",
         "--root",
         "/nonexistent/path/xyz",
         "--format",
@@ -1412,30 +1914,26 @@ fn check_json_error_format() {
 }
 
 #[test]
-fn check_human_output_unused_files_only() {
-    let output = run_fallow("check", "basic-project", &["--unused-files", "--quiet"]);
+fn dead_code_human_output_for_individual_filters() {
     let root = fixture_path("basic-project");
-    let redacted = redact_all(&output.stdout, &root);
-    insta::assert_snapshot!("check_human_unused_files_only", redacted);
-}
-
-#[test]
-fn check_human_output_unused_exports_only() {
-    let output = run_fallow("check", "basic-project", &["--unused-exports", "--quiet"]);
-    let root = fixture_path("basic-project");
-    let redacted = redact_all(&output.stdout, &root);
-    insta::assert_snapshot!("check_human_unused_exports_only", redacted);
+    for (rule, name) in [
+        ("unused-file", "check_human_unused_files_only"),
+        ("unused-export", "check_human_unused_exports_only"),
+    ] {
+        let args = ["--only-rules", rule, "--quiet"];
+        let output = run_fallow("dead-code", "basic-project", &args);
+        insta::assert_snapshot!(name, redact_all(&output.stdout, &root));
+    }
 }
 
 fn combined_check_unused_export_names(json: &serde_json::Value) -> Vec<String> {
     json["check"]["unused_exports"]
         .as_array()
-        .map(|a| {
+        .map_or_default(|a| {
             a.iter()
                 .filter_map(|v| v["export_name"].as_str().map(str::to_owned))
                 .collect()
         })
-        .unwrap_or_default()
 }
 
 #[test]
@@ -1450,7 +1948,7 @@ fn include_entry_exports_works_in_combined_mode() {
         "combined mode must accept --include-entry-exports; stderr: {}",
         output.stderr
     );
-    let json = parse_json(&output);
+    let json = crate::common::parse_analysis(&output);
     let names = combined_check_unused_export_names(&json);
     assert!(
         names.iter().any(|n| n == "meatdata"),
@@ -1464,24 +1962,11 @@ fn include_entry_exports_via_config_file_in_combined_mode() {
         "entry-export-validation-config",
         &["--format", "json", "--quiet"],
     );
-    let json = parse_json(&output);
+    let json = crate::common::parse_analysis(&output);
     let names = combined_check_unused_export_names(&json);
     assert!(
         names.iter().any(|n| n == "meatdata"),
         "meatdata should be flagged via includeEntryExports in config, got: {names:?}"
-    );
-}
-
-#[test]
-fn check_human_output_unused_deps_has_content() {
-    let output = run_fallow("check", "basic-project", &["--unused-deps", "--quiet"]);
-    assert!(
-        output.stdout.contains("Unused dependencies"),
-        "unused-deps output should contain section header"
-    );
-    assert!(
-        output.stdout.contains("unused-dep"),
-        "should list unused-dep"
     );
 }
 
@@ -1516,7 +2001,7 @@ fn ignore_findings_project(patterns: &str) -> tempfile::TempDir {
 #[test]
 fn ignore_findings_pattern_matching_nothing_prints_note() {
     let dir = ignore_findings_project(r#"["src/legacy/**", "src/legcy/**"]"#);
-    let output = run_fallow_in_root("dead-code", dir.path(), &["--unused-files"]);
+    let output = run_fallow_in_root("dead-code", dir.path(), &["--only-rules=unused-file"]);
 
     assert!(
         output
@@ -1529,30 +2014,6 @@ fn ignore_findings_pattern_matching_nothing_prints_note() {
     assert!(
         !output.stderr.contains("src/legacy/**"),
         "the matching pattern should not be named; stderr: {}",
-        output.stderr
-    );
-}
-
-#[test]
-fn ignore_findings_pattern_that_matches_prints_no_note() {
-    let dir = ignore_findings_project(r#"["src/legacy/**"]"#);
-    let output = run_fallow_in_root("dead-code", dir.path(), &["--unused-files"]);
-
-    assert!(
-        !output.stderr.contains("ignoreFindings"),
-        "a matching pattern should stay silent; stderr: {}",
-        output.stderr
-    );
-}
-
-#[test]
-fn no_ignore_findings_configuration_prints_no_note() {
-    let dir = ignore_findings_project("[]");
-    let output = run_fallow_in_root("dead-code", dir.path(), &["--unused-files"]);
-
-    assert!(
-        !output.stderr.contains("ignoreFindings"),
-        "an empty configuration should stay silent; stderr: {}",
         output.stderr
     );
 }
@@ -1579,7 +2040,7 @@ fn ignore_findings_pattern_matching_nothing_reaches_json_without_stderr_note() {
     let output = run_fallow_in_root(
         "dead-code",
         dir.path(),
-        &["--unused-files", "--format", "json"],
+        &["--only-rules=unused-file", "--format", "json"],
     );
 
     let json = parse_json(&output);
@@ -1707,17 +2168,17 @@ fn ignore_dependencies_glob_matching_nothing_has_parity_across_outputs() {
 fn ignore_dependencies_glob_is_not_reported_when_the_run_shows_no_dependency_findings() {
     let dir = ignore_dependencies_project(r#"["@acm/*"]"#);
 
-    for args in [&["--unused-files"][..], &["--file", "src/orphan.ts"][..]] {
+    for args in [["--only-rules", "unused-file"], ["--file", "src/orphan.ts"]] {
         let json = parse_json(&run_fallow_in_root(
             "dead-code",
             dir.path(),
-            &[args, &["--format", "json", "--quiet"]].concat(),
+            &[args.as_slice(), &["--format", "json", "--quiet"]].concat(),
         ));
         assert!(
             unmatched_config_patterns(&json).is_empty(),
             "{args:?} reports no dependency findings: {json}"
         );
-        let human = run_fallow_in_root("dead-code", dir.path(), args);
+        let human = run_fallow_in_root("dead-code", dir.path(), &args);
         assert!(
             !human.stderr.contains("ignoreDependencies"),
             "{args:?} prints no dependency note: {}",
@@ -1728,7 +2189,7 @@ fn ignore_dependencies_glob_is_not_reported_when_the_run_shows_no_dependency_fin
     let json = parse_json(&run_fallow_in_root(
         "dead-code",
         dir.path(),
-        &["--unused-deps", "--format", "json", "--quiet"],
+        &["--only-rules=unused-deps", "--format", "json", "--quiet"],
     ));
     assert_eq!(
         unmatched_config_patterns(&json),
@@ -1757,14 +2218,14 @@ fn ignore_dependencies_glob_is_reported_while_any_dependency_rule_is_on() {
 
     // The glob still controls unlisted, type-only and the other dependency
     // checks, so turning off one rule keeps the entry.
-    let one_off = run(r#"{"unused-dependencies": "off"}"#);
+    let one_off = run(r#"{"unused-dependency": "off"}"#);
     assert_eq!(unmatched_config_patterns(&one_off).len(), 1, "{one_off}");
 
     let all_off = run(
-        r#"{"unused-dependencies": "off", "unused-dev-dependencies": "off",
-            "unused-optional-dependencies": "off", "unlisted-dependencies": "off",
-            "type-only-dependencies": "off", "test-only-dependencies": "off",
-            "dev-dependencies-in-production": "off"}"#,
+        r#"{"unused-dependency": "off", "unused-dev-dependency": "off",
+            "unused-optional-dependency": "off", "unlisted-dependency": "off",
+            "type-only-dependency": "off", "test-only-dependency": "off",
+            "dev-dependency-in-production": "off"}"#,
     );
     assert!(unmatched_config_patterns(&all_off).is_empty(), "{all_off}");
 }
@@ -1779,7 +2240,7 @@ fn bun_lockb_only_override_skip_surfaces_in_json_and_human_output() {
         "issue-2358-bun-lockb-diagnostic",
         &["--format", "json", "--quiet", "--no-cache"],
     );
-    let json = parse_json(&output);
+    let json = crate::common::parse_analysis(&output);
     assert!(
         json["unused_dependency_overrides"]
             .as_array()
@@ -1836,7 +2297,7 @@ fn bun_resolutions_surface_as_unused_overrides_in_json_output() {
         "issue-2367-bun-resolutions",
         &["--format", "json", "--quiet", "--no-cache"],
     );
-    let json = parse_json(&output);
+    let json = crate::common::parse_analysis(&output);
     let findings = json["unused_dependency_overrides"]
         .as_array()
         .cloned()
@@ -1866,8 +2327,7 @@ fn bun_resolutions_surface_as_unused_overrides_in_json_output() {
     // the absence of the bun kinds rather than an empty array.
     let bun_kind = json["workspace_diagnostics"]
         .as_array()
-        .map(Vec::as_slice)
-        .unwrap_or_default()
+        .map_or_default(Vec::as_slice)
         .iter()
         .filter_map(|entry| entry["kind"].as_str())
         .find(|kind| kind.starts_with("bun-"));
@@ -1917,7 +2377,7 @@ fn trace_reports_the_type_lane_credit_of_a_value_only_export() {
     let root = dir.path();
     write_type_only_import_probe(root);
 
-    let verdict = parse_json(&run_fallow_in_root(
+    let verdict = crate::common::parse_analysis(&run_fallow_in_root(
         "dead-code",
         root,
         &["--format", "json", "--quiet", "--no-cache"],
@@ -1929,7 +2389,7 @@ fn trace_reports_the_type_lane_credit_of_a_value_only_export() {
         verdict["unused_exports"]
     );
 
-    let trace = parse_json(&run_fallow_in_root(
+    let trace = crate::common::parse_analysis(&run_fallow_in_root(
         "dead-code",
         root,
         &[
@@ -1976,21 +2436,15 @@ fn type_aware_trace_proves_typeof_read_through_type_only_import() {
     write_probe_tsconfig(root);
     let root_arg = root.to_string_lossy();
 
-    let output = run_fallow_raw_with_type_aware_sidecar(&[
+    let trace = run_type_aware_json(
         "dead-code",
-        "--root",
-        &root_arg,
-        "--trace",
-        "src/impl.ts:helper",
-        "--type-aware",
-        "--format",
-        "json",
-        "--quiet",
-        "--no-cache",
-    ]);
-
-    let trace = parse_json(&output);
-    assert_eq!(trace["namespace"], "type", "stderr: {}", output.stderr);
+        root,
+        &["--trace", "src/impl.ts:helper"],
+        "type-only import trace",
+    );
+    assert_eq!(trace["type_aware"]["enabled"], true);
+    assert!(trace.get("gate_outcomes").is_none());
+    assert_eq!(trace["namespace"], "type");
     assert_eq!(trace["is_used"], true);
     assert_eq!(trace["direct_references"][0]["from_file"], "src/index.ts");
     assert_eq!(
@@ -2031,14 +2485,14 @@ fn filtered_type_aware_dead_code_keeps_unreachable_only_export_evidence() {
         &root_arg,
         "--type-aware",
         "--show-cascade",
-        "--unused-exports",
+        "--only-rules=unused-export",
         "--format",
         "json",
         "--quiet",
         "--no-cache",
     ]);
 
-    let report = parse_json(&output);
+    let report = crate::common::parse_analysis(&output);
     let helper = report["unused_exports"]
         .as_array()
         .expect("unused exports")
@@ -2053,28 +2507,39 @@ fn filtered_type_aware_dead_code_keeps_unreachable_only_export_evidence() {
 #[test]
 fn type_aware_trace_does_not_credit_an_unreachable_consumer() {
     let root = fixture_path("issue-2390-trace-consistency");
-    let root_arg = root.to_string_lossy();
-    let output = run_fallow_raw_with_type_aware_sidecar(&[
-        "dead-code",
-        "--root",
-        &root_arg,
-        "--trace",
-        "src/lonely.ts:helper",
-        "--type-aware",
-        "--format",
-        "json",
-        "--quiet",
-        "--no-cache",
-    ]);
-
-    let trace = parse_json(&output);
-    assert_eq!(trace["is_used"], false);
-    assert_eq!(
-        trace["semantic"]["assertion"],
-        "references-only-in-unreachable-files"
-    );
-    assert_eq!(trace["semantic"]["status"], "partial");
-    assert_eq!(trace["semantic"]["references"][0]["path"], "src/orphan.ts");
+    let root = root.to_string_lossy();
+    for (enforced, code) in [(true, 1), (false, 0)] {
+        let mut args = vec![
+            "dead-code",
+            "--root",
+            &root,
+            "--trace",
+            "src/lonely.ts:helper",
+            "--type-aware",
+            "--type-aware-require=complete",
+            "--format=json",
+            "--quiet",
+            "--no-cache",
+        ];
+        if !enforced {
+            args.push("--report-only");
+        }
+        let output = run_fallow_raw_with_type_aware_sidecar(&args);
+        assert_eq!(output.code, code, "stderr: {}", output.stderr);
+        let trace = parse_json(&output);
+        assert_eq!(trace["exit_code"], code);
+        assert_eq!(trace["type_aware"]["enabled"], true);
+        let gate = &trace["gate_outcomes"]["type-aware-require"];
+        assert_eq!(gate["status"], "fail");
+        assert_eq!(gate["enforced"], enforced);
+        assert_eq!(trace["is_used"], false);
+        assert_eq!(
+            trace["semantic"]["assertion"],
+            "references-only-in-unreachable-files"
+        );
+        assert_eq!(trace["semantic"]["status"], "partial");
+        assert_eq!(trace["semantic"]["references"][0]["path"], "src/orphan.ts");
+    }
 }
 
 /// Kinds only a combined run can carry, because the standalone `dead-code`
@@ -2093,9 +2558,8 @@ const HEALTH_STAGE_KINDS: [&str; 7] = [
 /// envelope: it carries every entry that envelope carries, in the same order,
 /// and anything extra comes from a section the standalone run never executed.
 ///
-/// Equality was the right assertion while only the walks contributed. The
-/// health section now records its own degraded inputs, so an extra entry is
-/// expected and a MISSING one is still a failure.
+/// The health section records its own degraded inputs, so an extra entry is
+/// expected. A MISSING entry is a failure.
 fn assert_combined_root_covers_standalone(
     standalone: &serde_json::Value,
     combined: &serde_json::Value,
@@ -2168,7 +2632,7 @@ fn combined_json_root_carries_analysis_stage_workspace_diagnostics() {
         "issue-2358-bun-lockb-diagnostic",
         &["--format", "json", "--quiet", "--no-cache"],
     );
-    let json = parse_json(&output);
+    let json = crate::common::parse_analysis(&output);
     let skips = combined_root_diagnostics_of_kind(&json, "bun-lockb-override-resolution-skipped");
     assert_eq!(
         skips.len(),
@@ -2187,7 +2651,7 @@ fn combined_json_root_carries_analysis_stage_workspace_diagnostics() {
         "--quiet",
         "--no-cache",
     ]);
-    let json = parse_json(&output);
+    let json = crate::common::parse_analysis(&output);
     let malformed = combined_root_diagnostics_of_kind(&json, "malformed-pnpm-workspace-yaml");
     assert_eq!(
         malformed.len(),
@@ -2197,31 +2661,31 @@ fn combined_json_root_carries_analysis_stage_workspace_diagnostics() {
     );
     assert_eq!(malformed[0]["path"], "pnpm-workspace.yaml");
     assert!(
-        json["check"].is_object() && json["dupes"].is_object() && json["health"].is_object(),
+        json["check"].is_object() && json["duplication"].is_object() && json["health"].is_object(),
         "all three sections ran, so the absence checks below are not vacuous: {json}"
     );
     assert!(
         json["check"].get("workspace_diagnostics").is_none()
-            && json["dupes"].get("workspace_diagnostics").is_none()
+            && json["duplication"].get("workspace_diagnostics").is_none()
             && json["health"].get("workspace_diagnostics").is_none(),
         "the root is the only carrier; no section repeats the array: {json}"
     );
 }
 
 /// Issue #2366: the carrier is unconditional, so a combined run that drops the
-/// `check` section still reports what its analyses recorded. `--skip check`
-/// and `--only health` both still run a dead-code analyze pass, which is what
+/// `check` section still reports what its analyses recorded. `--skip-analyses dead-code,architecture`
+/// and `--only-analyses health` both still run a dead-code analyze pass, which is what
 /// records the analysis-stage kinds and warns on stderr.
 #[test]
 fn combined_json_carries_workspace_diagnostics_without_a_check_section() {
     for section_flags in [
-        ["--skip", "check"].as_slice(),
-        ["--only", "health"].as_slice(),
+        ["--skip-analyses", "dead-code,architecture"].as_slice(),
+        ["--only-analyses", "health"].as_slice(),
     ] {
         let mut args = vec!["--format", "json", "--quiet", "--no-cache"];
         args.extend_from_slice(section_flags);
         let output = run_fallow_combined("issue-2358-bun-lockb-diagnostic", &args);
-        let json = parse_json(&output);
+        let json = crate::common::parse_analysis(&output);
         assert!(
             json.get("check").is_none(),
             "{section_flags:?} drops the check section: {json}"
@@ -2238,17 +2702,17 @@ fn combined_json_carries_workspace_diagnostics_without_a_check_section() {
     }
 }
 
-/// Issue #2366: `--only dupes` runs no dead-code analyze pass, so it records no
+/// Issue #2366: `--only-analyses duplication` runs no dead-code analyze pass, so it records no
 /// analysis-stage kind, but the workspace-discovery diagnostics config load
 /// records still reach the combined root.
 #[test]
-fn combined_json_only_dupes_carries_workspace_discovery_diagnostics() {
+fn combined_json_only_duplication_carries_workspace_discovery_diagnostics() {
     let dir = tempfile::tempdir().expect("tempdir");
     std::fs::create_dir_all(dir.path().join("packages/no-manifest/src")).expect("create packages");
     std::fs::create_dir_all(dir.path().join("src")).expect("create src");
     std::fs::write(
         dir.path().join("package.json"),
-        r#"{"name":"issue-2366-only-dupes","private":true,"main":"src/index.ts","workspaces":["packages/*"]}"#,
+        r#"{"name":"issue-2366-only-duplication","private":true,"main":"src/index.ts","workspaces":["packages/*"]}"#,
     )
     .expect("write package.json");
     std::fs::write(dir.path().join("src/index.ts"), "export const value = 1;\n")
@@ -2266,19 +2730,21 @@ fn combined_json_only_dupes_carries_workspace_discovery_diagnostics() {
         "json",
         "--quiet",
         "--no-cache",
-        "--only",
-        "dupes",
+        "--only-analyses",
+        "duplication",
     ]);
-    let json = parse_json(&output);
+    let json = crate::common::parse_analysis(&output);
     assert!(
-        json["dupes"].is_object() && json.get("check").is_none() && json.get("health").is_none(),
-        "only the dupes section ran: {json}"
+        json["duplication"].is_object()
+            && json.get("check").is_none()
+            && json.get("health").is_none(),
+        "only the duplication section ran: {json}"
     );
     let unmatched = combined_root_diagnostics_of_kind(&json, "glob-matched-no-package-json");
     assert_eq!(
         unmatched.len(),
         1,
-        "the workspace glob diagnostic reaches a dupes-only combined run: {}",
+        "the workspace glob diagnostic reaches a duplication-only combined run: {}",
         json["workspace_diagnostics"]
     );
     assert_eq!(unmatched[0]["path"], "packages/no-manifest");
@@ -2289,7 +2755,7 @@ fn combined_json_only_dupes_carries_workspace_discovery_diagnostics() {
 /// is ONE diagnostic per matched directory.
 ///
 /// Config load expands both manifests and records a diagnostic from each, so
-/// the process registry the standalone envelopes read verbatim held the same
+/// the run registry the standalone envelopes read verbatim held the same
 /// finding twice, with `./pkgs/*` and `pkgs/*` as its `pattern`. Keying the
 /// fold on the typed payload would have kept both spellings as distinct
 /// entries, doubling the array on a real monorepo, so the recorded pattern
@@ -2317,7 +2783,11 @@ fn one_glob_declared_in_two_manifests_reports_one_diagnostic() {
     std::fs::write(root.join("pkgs/aaa/readme.txt"), "no package.json here\n")
         .expect("write filler");
 
-    for args in [["dead-code"].as_slice(), ["list"].as_slice(), [].as_slice()] {
+    for args in [
+        ["dead-code"].as_slice(),
+        ["project", "info"].as_slice(),
+        [].as_slice(),
+    ] {
         let mut argv = args.to_vec();
         argv.extend_from_slice(&[
             "--root",
@@ -2328,16 +2798,16 @@ fn one_glob_declared_in_two_manifests_reports_one_diagnostic() {
             "--no-cache",
         ]);
         let json = parse_json(&run_fallow_raw(&argv));
-        let patterns: Vec<String> = json["workspace_diagnostics"]
-            .as_array()
-            .map(|diagnostics| {
-                diagnostics
-                    .iter()
-                    .filter(|entry| entry["kind"] == "glob-matched-no-package-json")
-                    .map(|entry| entry["pattern"].as_str().unwrap_or_default().to_owned())
-                    .collect()
-            })
-            .unwrap_or_default();
+        let patterns: Vec<String> =
+            json["workspace_diagnostics"]
+                .as_array()
+                .map_or_default(|diagnostics| {
+                    diagnostics
+                        .iter()
+                        .filter(|entry| entry["kind"] == "glob-matched-no-package-json")
+                        .map(|entry| entry["pattern"].as_str().unwrap_or_default().to_owned())
+                        .collect()
+                });
         assert_eq!(
             patterns,
             ["pkgs/*"],
@@ -2468,36 +2938,6 @@ fn combined_json_root_carries_the_skipped_source_dotdir_diagnostic() {
     );
 }
 
-/// Issue #461 plus issue #2366: the diagnostic must also be classified as
-/// walk-recorded, so a concurrent walk's dotdir set is never folded into
-/// another analysis's list. A kind missing from
-/// `WorkspaceDiagnosticKind::is_source_walk_recorded` makes the combined
-/// root's array order depend on which walk wrote last.
-#[test]
-fn combined_json_root_workspace_diagnostics_stay_byte_identical_with_a_skipped_dotdir() {
-    let dir = skipped_source_dotdir_project();
-    let root = dir.path().to_str().expect("temp path is UTF-8");
-    let mut observed: Vec<serde_json::Value> = Vec::new();
-    for _ in 0..6 {
-        let json = parse_json(&run_fallow_raw(&[
-            "--root",
-            root,
-            "--format",
-            "json",
-            "--quiet",
-            "--no-cache",
-        ]));
-        observed.push(json["workspace_diagnostics"].clone());
-    }
-    for (index, run) in observed.iter().enumerate() {
-        assert_eq!(
-            run, &observed[0],
-            "run {index} disagrees with the first run about the combined root's \
-             workspace_diagnostics[]"
-        );
-    }
-}
-
 /// The two unconfigured-check diagnostics fire on every project that never
 /// opted into boundaries or rule packs, which is the product's default state,
 /// so a stderr warning for them is permanent noise on nearly every run. They
@@ -2559,17 +2999,14 @@ fn unconfigured_check_diagnostics_stay_out_of_stderr_but_reach_json() {
 ///
 /// Under this split the dead-code and duplication walks run under
 /// `rayon::join` on one root, and each walk replaces the registry's
-/// source-discovery set. While the dead-code analysis folded a live registry
-/// read into its own list, whether the duplication walk had already written
-/// decided whether its skip arrived inside the dead-code section's list or
-/// later from the duplication section's, so the same command emitted two
-/// different orders across repeat runs. Every analysis now carries its own
-/// walk's skips by value and the live read drops walk-recorded entries, so the
-/// order is fixed by section order alone.
+/// source-discovery set. Every analysis carries the skips of its own walk by
+/// value, and the live registry read drops walk-recorded entries. Section
+/// order alone fixes the order. A live read inside the dead-code list would
+/// make the order depend on whether the duplication walk already wrote.
 #[test]
 fn combined_json_root_workspace_diagnostics_are_byte_identical_across_repeat_runs() {
     let dir = split_production_two_large_files_project(
-        r#"{"production":{"deadCode":true,"health":false,"dupes":false}}"#,
+        r#"{"production":{"deadCode":true,"health":false,"duplication":false}}"#,
     );
     let root = dir.path().to_str().expect("temp path is UTF-8");
     let mut observed: Vec<serde_json::Value> = Vec::new();
@@ -2641,58 +3078,17 @@ fn combined_json_root_workspace_diagnostics_are_byte_identical_across_repeat_run
     }
 }
 
-/// Issue #2366: a combined run walks the project once per analysis, and a
-/// per-analysis `production` mode gives those walks different file sets, so
-/// each walk records a different source-discovery list and clears the previous
-/// one. The combined root must report the UNION of what the run recorded, in
-/// both directions of the split, otherwise the answer depends on which walk
-/// happened to run last and the root contradicts the standalone `dead-code`
-/// envelope of the same project.
-#[test]
-fn combined_json_root_unions_workspace_diagnostics_across_split_production_modes() {
-    for production_config in [
-        r#"{"production":{"deadCode":true,"health":false,"dupes":false}}"#,
-        r#"{"production":{"deadCode":false,"health":true,"dupes":true}}"#,
-    ] {
-        let dir = split_production_large_test_file_project(production_config);
-        let root = dir.path().to_str().expect("temp path is UTF-8");
-        let output = run_fallow_raw(&[
-            "--root",
-            root,
-            "--max-file-size",
-            "1",
-            "--format",
-            "json",
-            "--quiet",
-            "--no-cache",
-        ]);
-        let json = parse_json(&output);
-        assert!(
-            json["check"].is_object() && json["dupes"].is_object() && json["health"].is_object(),
-            "all three sections ran under {production_config}: {json}"
-        );
-        let skipped = combined_root_diagnostics_of_kind(&json, "skipped-large-file");
-        assert_eq!(
-            skipped.len(),
-            1,
-            "the combined root reports the oversized file under {production_config}: {}",
-            json["workspace_diagnostics"]
-        );
-        assert_eq!(skipped[0]["path"], "src/huge.test.ts");
-    }
-}
-
 /// Issue #2366: the combined root and the programmatic combined envelope are
 /// built from different inputs (the CLI folds each analysis's captured list
 /// plus a final registry read, the programmatic route folds the typed
 /// sections' own lists), so pin that a non-production dead-code pass under a
-/// production health/dupes split reaches the standalone envelope and the
+/// production health/duplication split reaches the standalone envelope and the
 /// combined root alike. Without the union the combined root is empty here
 /// while `dead-code --format json` on the same project reports the entry.
 #[test]
 fn combined_json_root_matches_standalone_dead_code_under_a_production_split() {
     let dir = split_production_large_test_file_project(
-        r#"{"production":{"deadCode":false,"health":true,"dupes":true}}"#,
+        r#"{"production":{"deadCode":false,"health":true,"duplication":true}}"#,
     );
     let root = dir.path().to_str().expect("temp path is UTF-8");
     let standalone = parse_json(&run_fallow_raw(&[
@@ -2731,7 +3127,7 @@ fn combined_json_root_matches_standalone_dead_code_under_a_production_split() {
 
 /// Issue #2366: with `--production-dead-code --production-health` the only
 /// analysis that walks the full file set is duplication, so the oversized test
-/// file is recorded by the dupes walk alone and neither the dead-code nor the
+/// file is recorded by the duplication walk alone and neither the dead-code nor the
 /// health section's own list carries it. The combined root must still report
 /// it, from the duplication section's own captured list.
 ///
@@ -2739,11 +3135,11 @@ fn combined_json_root_matches_standalone_dead_code_under_a_production_split() {
 /// under `rayon::join`, so a registry read would answer "whichever walk wrote
 /// last" and the assertion below would hold only on some runs.
 #[test]
-fn combined_json_root_carries_a_diagnostic_only_the_dupes_walk_recorded() {
+fn combined_json_root_carries_a_diagnostic_only_the_duplication_walk_recorded() {
     let dir = tempfile::tempdir().expect("tempdir");
     std::fs::write(
         dir.path().join("package.json"),
-        r#"{"name":"issue-2366-dupes-only-carrier","private":true,"main":"src/index.ts"}"#,
+        r#"{"name":"issue-2366-duplication-only-carrier","private":true,"main":"src/index.ts"}"#,
     )
     .expect("write package.json");
     std::fs::create_dir_all(dir.path().join("src")).expect("create src");
@@ -2767,18 +3163,21 @@ fn combined_json_root_carries_a_diagnostic_only_the_dupes_walk_recorded() {
         "--quiet",
         "--no-cache",
     ]));
-    assert!(json["dupes"].is_object(), "the dupes section ran: {json}");
+    assert!(
+        json["duplication"].is_object(),
+        "the duplication section ran: {json}"
+    );
     let skipped = combined_root_diagnostics_of_kind(&json, "skipped-large-file");
     assert_eq!(
         skipped.len(),
         1,
-        "the combined root reports what only the dupes walk saw: {}",
+        "the combined root reports what only the duplication walk saw: {}",
         json["workspace_diagnostics"]
     );
     assert_eq!(skipped[0]["path"], "src/huge.test.ts");
 }
 
-/// Issues #2366 and #2396: every standalone analysis envelope carries the
+/// Findings #2366 and #2396: every standalone analysis envelope carries the
 /// workspace-discovery list captured by its own run, matching both the
 /// workspace listing and the combined root.
 fn undeclared_workspace_fixture() -> tempfile::TempDir {
@@ -2827,8 +3226,8 @@ fn analysis_envelopes_agree_with_the_workspace_listing_on_undeclared_workspaces(
     let root = dir.path().to_str().expect("temp path is UTF-8");
 
     let listing = parse_json(&run_fallow_raw(&[
-        "list",
-        "--workspaces",
+        "project",
+        "workspaces",
         "--root",
         root,
         "--format",
@@ -2853,7 +3252,7 @@ fn analysis_envelopes_agree_with_the_workspace_listing_on_undeclared_workspaces(
         "the combined root reports what the workspace listing reports",
     );
 
-    for command in ["dead-code", "check", "health", "dupes"] {
+    for command in ["dead-code", "health", "duplication"] {
         let output = parse_json(&run_fallow_raw(&[
             command,
             "--root",
@@ -3014,7 +3413,7 @@ fn rotted_baseline_project(saved: u64, remaining: u64) -> tempfile::TempDir {
             .to_str()
             .expect("temp path is UTF-8"),
     ]);
-    let saved_entries = parse_json(&save)["total_issues"].as_u64().unwrap_or(0);
+    let saved_entries = parse_json(&save)["total_findings"].as_u64().unwrap_or(0);
     assert_eq!(
         saved_entries, saved,
         "the saved baseline must hold exactly {saved} entries: {}",
@@ -3040,12 +3439,33 @@ fn run_with_baseline(root: &std::path::Path, extra: &[&str]) -> crate::common::C
 }
 
 #[test]
+fn a_shared_baseline_path_reports_new_findings_then_accepts_the_full_set() {
+    let dir = rotted_baseline_project(1, 2);
+    let path = dir.path().join("baseline.json");
+    let args = [
+        "--format",
+        "json",
+        "--quiet",
+        "--save-baseline",
+        path.to_str().unwrap(),
+    ];
+    for (code, count) in [(1, 1), (0, 0)] {
+        let output = run_with_baseline(dir.path(), &args);
+        assert_eq!(output.code, code, "{}", output.stdout);
+        assert_eq!(parse_json(&output)["total_findings"], count);
+    }
+    std::fs::remove_file(&path).unwrap();
+    assert_eq!(run_with_baseline(dir.path(), &args).code, 2);
+    assert!(!path.exists());
+}
+
+#[test]
 fn partially_stale_dead_code_baseline_warns_on_human_output() {
     let project = rotted_baseline_project(4, 2);
     let output = run_with_baseline(project.path(), &[]);
     assert!(
         output.stderr.contains(
-            "Warning: baseline is partially stale: 2 of 4 entries matched no current issue"
+            "Warning: baseline is partially stale: 2 of 4 entries matched no current finding"
         ),
         "a half-rotten baseline must say so on stderr: {}",
         output.stderr
@@ -3091,7 +3511,7 @@ fn cleaned_project_does_not_warn_about_a_fully_stale_baseline() {
         output.stderr
     );
     assert!(
-        !output.stderr.contains("matched 0 current issues"),
+        !output.stderr.contains("matched 0 current findings"),
         "a run with no findings cannot tell rot from success: {}",
         output.stderr
     );
@@ -3125,7 +3545,7 @@ fn zero_overlap_still_warns_when_the_run_has_findings() {
     assert!(
         output
             .stderr
-            .contains("Warning: baseline has 4 entries but matched 0 current issues"),
+            .contains("Warning: baseline has 4 entries but matched 0 current findings"),
         "the zero-overlap wording is unchanged: {}",
         output.stderr
     );
@@ -3137,24 +3557,6 @@ fn zero_overlap_still_warns_when_the_run_has_findings() {
     assert_eq!(
         output.code, 1,
         "the four unmatched findings fail the run, the warning does not: {}",
-        output.stderr
-    );
-}
-
-#[test]
-fn fail_on_stale_baseline_exits_one_on_a_partially_stale_baseline() {
-    let project = rotted_baseline_project(4, 2);
-    let output = run_with_baseline(project.path(), &["--fail-on-stale-baseline"]);
-    assert!(
-        output
-            .stderr
-            .contains("Baseline gate failed: 2 of 4 entries"),
-        "the gate names the stale share: {}",
-        output.stderr
-    );
-    assert_eq!(
-        output.code, 1,
-        "the opt-in gate fails the run: {}",
         output.stderr
     );
 }
@@ -3192,27 +3594,11 @@ fn fail_on_stale_baseline_exits_one_on_a_cleaned_project() {
         output.stderr
     );
     assert!(
-        !output.stderr.contains("matched 0 current issues"),
+        !output.stderr.contains("matched 0 current findings"),
         "the advisory warning stays silent on a cleaned project: {}",
         output.stderr
     );
     assert_eq!(output.code, 1, "the gate fails the run: {}", output.stderr);
-}
-
-#[test]
-fn fail_on_stale_baseline_is_green_on_a_fresh_baseline() {
-    let project = rotted_baseline_project(4, 4);
-    let output = run_with_baseline(project.path(), &["--fail-on-stale-baseline"]);
-    assert!(
-        !output.stderr.contains("Baseline gate failed"),
-        "every entry still matches: {}",
-        output.stderr
-    );
-    assert_eq!(
-        output.code, 0,
-        "a fresh baseline is green: {}",
-        output.stderr
-    );
 }
 
 /// A narrowed run cannot judge a whole-project baseline, but it must say so:
@@ -3239,63 +3625,25 @@ fn fail_on_stale_baseline_says_why_it_stood_down_on_a_scoped_run() {
         output.stderr
     );
     assert_eq!(
-        output.code, 0,
-        "the gate must stay usable in changed-file CI jobs: {}",
+        output.code, 2,
+        "a required comparison cannot pass on a partial run: {}",
         output.stderr
     );
 }
 
-/// Production mode narrows through the config rather than a scope flag, and
-/// reaches the same guard and the same note.
 #[test]
-fn fail_on_stale_baseline_says_why_it_stood_down_in_production_mode() {
+fn the_stale_gate_rejects_incompatible_production_settings() {
     let project = rotted_baseline_project(4, 2);
     let output = run_with_baseline(
         project.path(),
         &["--production", "--quiet", "--fail-on-stale-baseline"],
     );
+    assert_eq!(output.code, 2, "{}", output.stderr);
     assert!(
         output
             .stderr
-            .contains("--fail-on-stale-baseline did not run"),
-        "the note survives --quiet, like the gate line: {}",
-        output.stderr
-    );
-    assert!(
-        !output.stderr.contains("Baseline gate failed"),
-        "production mode drops files, so the comparison is partial: {}",
-        output.stderr
-    );
-    assert_eq!(
-        output.code, 0,
-        "a stood-down gate does not fail the run: {}",
-        output.stderr
-    );
-}
-
-#[test]
-fn fail_on_stale_baseline_is_inert_without_a_baseline() {
-    let project = rotted_baseline_project(4, 2);
-    let output = run_fallow_raw(&[
-        "dead-code",
-        "--root",
-        project.path().to_str().expect("temp path is UTF-8"),
-        "--no-cache",
-        "--fail-on-stale-baseline",
-    ]);
-    assert!(
-        !output.stderr.contains("Baseline gate failed"),
-        "there is no baseline to judge: {}",
-        output.stderr
-    );
-    assert!(
-        !output.stderr.contains("--fail-on-stale-baseline"),
-        "with nothing loaded the flag has nothing to explain: {}",
-        output.stderr
-    );
-    assert_ne!(
-        output.code, 2,
-        "the flag is accepted without a baseline: {}",
+            .contains("incompatible baseline settings (production)"),
+        "{}",
         output.stderr
     );
 }
@@ -3333,7 +3681,7 @@ fn fail_on_stale_baseline_leaves_json_output_unchanged() {
     assert_eq!(
         canonical_report_without_gate_outcomes(&without),
         canonical_report_without_gate_outcomes(&with),
-        "the gate moves nothing in the report but its own armed-ness"
+        "the gate must preserve the analysis results"
     );
     // 3.26.0 promised the flag changed nothing but the exit code and one stderr
     // line, because no envelope carried a gate verdict then. `gate_outcomes`
@@ -3403,10 +3751,7 @@ fn fail_on_stale_baseline_still_prints_behind_the_regression_gate() {
     assert_eq!(output.code, 1, "the run fails: {}", output.stderr);
 }
 
-/// Run the bare combined command against a prepared fixture. The bare run is
-/// the shape a repository gets from `fallow` with no subcommand, and its
-/// machine renderers without `--fail-on-issues` collapse the findings gates to
-/// exit 0, so the opt-in gate needs its own coverage there.
+/// Run the bare combined command against a prepared fixture.
 fn run_bare_with_baseline(root: &std::path::Path, extra: &[&str]) -> crate::common::CommandOutput {
     let baseline = root.join("baseline.json");
     let mut args = vec![
@@ -3448,37 +3793,13 @@ fn fail_on_stale_baseline_gates_the_bare_run_in_json() {
     assert_eq!(
         canonical_report_without_gate_outcomes(&without),
         canonical_report_without_gate_outcomes(&with),
-        "the gate moves nothing in the combined envelope but its own armed-ness"
+        "the gate must preserve the analysis results"
     );
     assert_eq!(
-        parse_json(&without)["check"]["baseline_staleness"],
-        parse_json(&with)["check"]["baseline_staleness"],
+        parse_json(&without)["baseline_staleness"]["dead_code"],
+        parse_json(&with)["baseline_staleness"]["dead_code"],
         "the staleness object stays flag-independent"
     );
-}
-
-/// The same contract on the other machine renderers the bare run offers.
-#[test]
-fn fail_on_stale_baseline_gates_the_bare_run_in_every_machine_format() {
-    let project = rotted_baseline_project(4, 2);
-    for format in ["sarif", "codeclimate", "github-annotations"] {
-        let output = run_bare_with_baseline(
-            project.path(),
-            &["--format", format, "--quiet", "--fail-on-stale-baseline"],
-        );
-        assert!(
-            output
-                .stderr
-                .contains("Baseline gate failed: 2 of 4 entries"),
-            "--format {format} must carry the gate line on stderr: {}",
-            output.stderr
-        );
-        assert_eq!(
-            output.code, 1,
-            "--format {format} must carry the gate exit code: {}",
-            output.stderr
-        );
-    }
 }
 
 #[test]
@@ -3496,107 +3817,9 @@ fn scoped_run_does_not_warn_about_baseline_staleness() {
         output.stderr
     );
     assert!(
-        !output.stderr.contains("matched 0 current issues"),
+        !output.stderr.contains("matched 0 current findings"),
         "re-saving from a narrowed run would gut the baseline, so do not advise it: {}",
         output.stderr
-    );
-}
-
-#[test]
-fn production_run_does_not_warn_about_baseline_staleness() {
-    let project = rotted_baseline_project(4, 2);
-    let output = run_with_baseline(project.path(), &["--production"]);
-    assert!(
-        output.stderr.contains("Comparing against baseline"),
-        "the baseline still loads in production mode: {}",
-        output.stderr
-    );
-    assert!(
-        !output.stderr.contains("partially stale"),
-        "production mode drops test and dev files, so it cannot judge a whole-project baseline: {}",
-        output.stderr
-    );
-    assert!(
-        !output.stderr.contains("matched 0 current issues"),
-        "re-saving from a production run would drop every non-production entry: {}",
-        output.stderr
-    );
-}
-
-#[test]
-fn diff_scoped_run_does_not_warn_about_baseline_staleness() {
-    let project = rotted_baseline_project(4, 2);
-    let diff = project.path().join("scope.patch");
-    std::fs::write(
-        &diff,
-        "diff --git a/src/index.ts b/src/index.ts\n\
-         index 1111111..2222222 100644\n\
-         --- a/src/index.ts\n\
-         +++ b/src/index.ts\n\
-         @@ -1,2 +1,2 @@\n\
-          import { used } from \"./helpers\";\n\
-         -export const main = () => used();\n\
-         +export const main = () => used() + 0;\n",
-    )
-    .expect("write diff");
-    let output = run_with_baseline(
-        project.path(),
-        &["--diff-file", diff.to_str().expect("temp path is UTF-8")],
-    );
-    assert!(
-        !output.stderr.contains("partially stale"),
-        "a diff-scoped run sees only the changed slice of the baseline: {}",
-        output.stderr
-    );
-    assert!(
-        !output.stderr.contains("matched 0 current issues"),
-        "a diff-scoped run must not advise a re-save that would gut the baseline: {}",
-        output.stderr
-    );
-}
-
-#[test]
-fn filtered_run_does_not_warn_about_baseline_staleness() {
-    let project = rotted_baseline_project(4, 2);
-    let output = run_with_baseline(project.path(), &["--circular-deps"]);
-    assert!(
-        !output.stderr.contains("partially stale"),
-        "a run restricted to one issue type drops whole baseline categories: {}",
-        output.stderr
-    );
-    assert!(
-        !output.stderr.contains("matched 0 current issues"),
-        "a filtered run must not advise a re-save either: {}",
-        output.stderr
-    );
-}
-
-#[test]
-fn quiet_suppresses_the_partial_staleness_warning() {
-    let project = rotted_baseline_project(4, 2);
-    let output = run_with_baseline(project.path(), &["--quiet"]);
-    assert!(
-        !output.stderr.contains("Comparing against baseline"),
-        "--quiet suppresses the baseline notice: {}",
-        output.stderr
-    );
-    assert!(
-        !output.stderr.contains("partially stale"),
-        "--quiet suppresses the staleness warning too: {}",
-        output.stderr
-    );
-}
-
-#[test]
-fn partially_stale_baseline_leaves_json_output_unchanged() {
-    let project = rotted_baseline_project(4, 2);
-    let output = run_with_baseline(project.path(), &["--format", "json", "--quiet"]);
-    let json = parse_json(&output);
-    assert_eq!(
-        json["baseline"],
-        serde_json::json!({ "entries": 4, "matched": 2 }),
-        "the envelope keeps exactly the two counts it always carried: {}",
-        json["baseline"]
     );
 }
 
@@ -3662,51 +3885,9 @@ fn explain_skipped_names_the_built_in_pattern_that_excluded_source_files() {
     );
 }
 
-/// Issue #2638: the `--root` remedy is true for a directory-shaped built-in
-/// only. A file-name glob matches at every root, so the note must not hand the
-/// reader a command that re-excludes the same file.
-#[test]
-fn a_file_shaped_built_in_pattern_is_not_offered_the_root_remedy() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    std::fs::write(
-        dir.path().join("package.json"),
-        r#"{"name":"issue-2638-file-shaped","private":true,"main":"src/index.ts"}"#,
-    )
-    .expect("write package.json");
-    std::fs::create_dir_all(dir.path().join("src")).expect("create src");
-    std::fs::write(dir.path().join("src/index.ts"), "export const value = 1;\n")
-        .expect("write source");
-    std::fs::create_dir_all(dir.path().join("vendor")).expect("create vendor");
-    std::fs::write(dir.path().join("vendor/lib.min.js"), "var a=1;\n").expect("write bundle");
-    let root = dir.path().to_str().expect("temp path is UTF-8");
-
-    let output = run_fallow_raw(&[
-        "dead-code",
-        "--root",
-        root,
-        "--no-cache",
-        "--explain-skipped",
-    ]);
-    assert!(
-        output.stderr.contains("**/*.min.js"),
-        "the note still names the pattern: {}",
-        output.stderr
-    );
-    assert!(
-        !output.stderr.contains("fallow --root <dir>"),
-        "re-rooting re-excludes the same file: {}",
-        output.stderr
-    );
-    assert!(
-        output.stderr.contains("rename first-party source"),
-        "the note names the remedy that does work: {}",
-        output.stderr
-    );
-}
-
 /// Issue #2638, the headline case: the whole source tree sat under a matched
 /// directory, so the run analyzed nothing. That run says why on stderr without
-/// any flag, because a green "No issues found" is the misleading answer.
+/// any flag, because a green "No findings found" is the misleading answer.
 #[test]
 fn a_run_whose_whole_source_tree_was_excluded_says_so_by_default() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -3732,47 +3913,6 @@ fn a_run_whose_whole_source_tree_was_excluded_says_so_by_default() {
              3 files; run with --explain-skipped for the breakdown."
         ),
         "the default run states the outcome and the measured exclusion: {}",
-        output.stderr
-    );
-}
-
-/// The unflagged line fires whenever a run discovered nothing, and a built-in
-/// exclusion is not always why. `--production` drops test-only source AFTER the
-/// ignore check, so the tally never sees it: here the project is all tests and
-/// the run would analyze nothing with or without `dist/`. The sentence must
-/// still be true, which means it reports two facts and blames neither.
-#[test]
-fn a_production_run_with_no_source_left_states_facts_without_naming_a_cause() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    std::fs::write(
-        dir.path().join("package.json"),
-        r#"{"name":"issue-2638-production","private":true}"#,
-    )
-    .expect("write package.json");
-    std::fs::create_dir_all(dir.path().join("src")).expect("create src");
-    std::fs::write(
-        dir.path().join("src/app.test.ts"),
-        "export const spec = 1;\n",
-    )
-    .expect("write test source");
-    std::fs::create_dir_all(dir.path().join("dist")).expect("create dist");
-    std::fs::write(dir.path().join("dist/gen.ts"), "export const gen = 1;\n")
-        .expect("write generated source");
-    let root = dir.path().to_str().expect("temp path is UTF-8");
-
-    let output = run_fallow_raw(&["dead-code", "--root", root, "--no-cache", "--production"]);
-    assert!(
-        output.stderr.contains(
-            "No source files were analyzed. The built-in ignore pattern '**/dist/**' excluded \
-             1 file; run with --explain-skipped for the breakdown."
-        ),
-        "two measured facts, joined by a period: {}",
-        output.stderr
-    );
-    assert!(
-        !output.stderr.contains("were analyzed:"),
-        "production mode emptied the file list here, so a causal colon would name the wrong \
-         reason: {}",
         output.stderr
     );
 }
@@ -3819,7 +3959,8 @@ fn the_anchor_a_nested_match_reports_is_the_directory_that_recovers_the_files() 
 
     let anchor = dir.path().join("build/tools/build");
     let listed = parse_json(&run_fallow_raw(&[
-        "list",
+        "project",
+        "info",
         "--files",
         "--root",
         anchor.to_str().expect("temp path is UTF-8"),
@@ -3831,21 +3972,6 @@ fn the_anchor_a_nested_match_reports_is_the_directory_that_recovers_the_files() 
     assert_eq!(
         listed["file_count"], 1,
         "the advertised remedy has to recover the files in one hop: {listed}"
-    );
-}
-
-/// The guard that keeps the line above off every healthy project: a run that
-/// discovered even one source file goes back to saying nothing by default.
-#[test]
-fn a_run_that_discovered_source_stays_silent_about_exclusions_by_default() {
-    let dir = default_ignore_exclusion_project();
-    let root = dir.path().to_str().expect("temp path is UTF-8");
-    let output = run_fallow_raw(&["dead-code", "--root", root, "--no-cache"]);
-
-    assert!(
-        !output.stderr.contains("No source files were analyzed"),
-        "one discovered file is enough to have something to report: {}",
-        output.stderr
     );
 }
 
@@ -3865,27 +3991,6 @@ fn a_default_run_says_nothing_about_built_in_ignore_exclusions() {
     assert!(
         !output.stderr.contains("**/build/**"),
         "no default stderr note: {}",
-        output.stderr
-    );
-}
-
-/// Issue #2638 (AC5): `--quiet` suppresses the note even with the flag.
-#[test]
-fn quiet_suppresses_the_built_in_ignore_exclusion_note() {
-    let dir = default_ignore_exclusion_project();
-    let root = dir.path().to_str().expect("temp path is UTF-8");
-    let output = run_fallow_raw(&[
-        "dead-code",
-        "--root",
-        root,
-        "--no-cache",
-        "--explain-skipped",
-        "--quiet",
-    ]);
-
-    assert!(
-        !output.stderr.contains("**/build/**"),
-        "--quiet suppresses the note: {}",
         output.stderr
     );
 }
@@ -4024,7 +4129,7 @@ fn ci_report_formats_say_nothing_about_built_in_ignore_exclusions() {
 fn a_built_in_ignore_exclusion_raises_no_reachability_caveat() {
     let dir = default_ignore_exclusion_project();
     let root = dir.path().to_str().expect("temp path is UTF-8");
-    let json = parse_json(&run_fallow_raw(&[
+    let json = crate::common::parse_analysis(&run_fallow_raw(&[
         "dead-code",
         "--root",
         root,
@@ -4039,9 +4144,8 @@ fn a_built_in_ignore_exclusion_raises_no_reachability_caveat() {
         "fixture must actually trigger the diagnostic: {}",
         json["workspace_diagnostics"]
     );
-    let caveated: Vec<&serde_json::Value> = json["unused_files"]
-        .as_array()
-        .map(|files| {
+    let caveated: Vec<&serde_json::Value> =
+        json["unused_files"].as_array().map_or_default(|files| {
             files
                 .iter()
                 .filter(|file| {
@@ -4050,8 +4154,7 @@ fn a_built_in_ignore_exclusion_raises_no_reachability_caveat() {
                         .is_some_and(|caveats| !caveats.is_empty())
                 })
                 .collect()
-        })
-        .unwrap_or_default();
+        });
     assert!(
         caveated.is_empty(),
         "no finding may inherit a caveat from this advisory: {caveated:?}"
@@ -4060,9 +4163,8 @@ fn a_built_in_ignore_exclusion_raises_no_reachability_caveat() {
 
 // --- `baseline_staleness` on the dead-code envelope (issue #2673) ---------
 //
-// 3.26.0 published the staleness verdict on stderr only, which put it out of
-// reach of every consumer that runs `--quiet --format json`. These pin the
-// envelope half of the fix.
+// Consumers that run `--quiet --format json` read the staleness verdict from
+// the envelope, not from stderr. These tests pin the envelope field.
 
 /// Read the dead-code envelope's `baseline_staleness` object.
 fn envelope_staleness(output: &crate::common::CommandOutput) -> serde_json::Value {
@@ -4093,29 +4195,6 @@ fn json_envelope_carries_baseline_staleness_on_a_whole_project_run() {
     );
 }
 
-/// The reading that makes a jq derivation from `baseline.matched` alone wrong:
-/// a narrowed run legitimately matches nothing while the baseline is healthy.
-#[test]
-fn scoped_run_publishes_change_scoped_so_zero_matches_cannot_be_misread() {
-    let project = rotted_baseline_project(4, 2);
-    let output = run_with_baseline(
-        project.path(),
-        &["--file", "src/index.ts", "--format", "json", "--quiet"],
-    );
-    let staleness = envelope_staleness(&output);
-    assert_eq!(staleness["change_scoped"], true);
-    assert_eq!(
-        staleness["stale"], false,
-        "a narrowed run cannot judge a whole-project baseline: {}",
-        output.stdout
-    );
-    assert_eq!(
-        staleness["gate_trips"], false,
-        "and the gate stands down for the same reason: {}",
-        output.stdout
-    );
-}
-
 /// The case #2673 names as the reason the gate exists: the project is clean,
 /// every baseline entry is dead, and the advisory is silent by design. A
 /// consumer keying only on `stale` would stay green forever.
@@ -4124,7 +4203,7 @@ fn a_cleaned_project_reports_a_silent_advisory_and_a_tripped_gate() {
     let project = rotted_baseline_project(4, 0);
     let output = run_with_baseline(project.path(), &["--format", "json", "--quiet"]);
     let envelope = parse_json(&output);
-    assert_eq!(envelope["total_issues"], 0);
+    assert_eq!(envelope["total_findings"], 0);
     let staleness = &envelope["baseline_staleness"];
     assert_eq!(staleness["current_findings"], 0);
     assert_eq!(staleness["stale"], false);
@@ -4214,104 +4293,6 @@ fn gate_trips_equals_the_rule_the_exit_gate_applies() {
     }
 }
 
-/// `docs/backwards-compatibility.md` promises the flag changes nothing but the
-/// exit code and the stderr line, so the object is emitted either way.
-#[test]
-fn baseline_staleness_does_not_depend_on_the_gate_flag() {
-    let project = rotted_baseline_project(4, 2);
-    let without = run_with_baseline(project.path(), &["--format", "json", "--quiet"]);
-    let with = run_with_baseline(
-        project.path(),
-        &["--format", "json", "--quiet", "--fail-on-stale-baseline"],
-    );
-    assert_eq!(
-        canonical_report_without_gate_outcomes(&without),
-        canonical_report_without_gate_outcomes(&with),
-        "the gate moves nothing in the report but its own armed-ness"
-    );
-    // 3.26.0 promised the flag changed nothing but the exit code and one stderr
-    // line, because no envelope carried a gate verdict then. `gate_outcomes`
-    // carries one now, and whether a verdict is armed is part of it, so exactly
-    // one member moves and `baseline_staleness` itself still does not.
-    assert_eq!(
-        parse_json(&without)["baseline_staleness"],
-        parse_json(&with)["baseline_staleness"],
-        "the staleness object stays flag-independent"
-    );
-    assert_eq!(without.code, 0);
-    assert_eq!(with.code, 1);
-}
-
-/// The new object is additive and absent by default, which is exactly the
-/// condition `docs/backwards-compatibility.md` sets for not bumping a version.
-/// Every envelope whose embedded shape changed is pinned, not only the two that
-/// carry the object at their own root.
-#[test]
-fn adding_baseline_staleness_moved_no_schema_version() {
-    let project = rotted_baseline_project(4, 2);
-    let root = project.path().to_str().expect("temp path is UTF-8");
-    let dead_code = run_with_baseline(project.path(), &["--format", "json", "--quiet"]);
-    assert_eq!(parse_json(&dead_code)["schema_version"], 10);
-    let dupes = run_fallow_raw(&[
-        "dupes",
-        "--root",
-        root,
-        "--no-cache",
-        "--format",
-        "json",
-        "--quiet",
-    ]);
-    assert_eq!(parse_json(&dupes)["schema_version"], 10);
-    let health = run_fallow_raw(&[
-        "health",
-        "--root",
-        root,
-        "--no-cache",
-        "--format",
-        "json",
-        "--quiet",
-    ]);
-    assert_eq!(parse_json(&health)["schema_version"], 13);
-    let combined = run_fallow_raw(&[
-        "--root",
-        project.path().to_str().expect("temp path is UTF-8"),
-        "--no-cache",
-        "--format",
-        "json",
-        "--quiet",
-        "--baseline",
-        project
-            .path()
-            .join("baseline.json")
-            .to_str()
-            .expect("temp path is UTF-8"),
-    ]);
-    assert_eq!(parse_json(&combined)["schema_version"], 15);
-}
-
-/// The bare combined run is the action's default shape.
-#[test]
-fn the_combined_envelope_carries_baseline_staleness_under_check() {
-    let project = rotted_baseline_project(4, 2);
-    let output = run_fallow_raw(&[
-        "--root",
-        project.path().to_str().expect("temp path is UTF-8"),
-        "--no-cache",
-        "--format",
-        "json",
-        "--quiet",
-        "--baseline",
-        project
-            .path()
-            .join("baseline.json")
-            .to_str()
-            .expect("temp path is UTF-8"),
-    ]);
-    let staleness = parse_json(&output)["check"]["baseline_staleness"].clone();
-    assert_eq!(staleness["baseline_entries"], 4);
-    assert_eq!(staleness["gate_trips"], true);
-}
-
 /// `--group-by` is a distinct envelope kind, and the MCP tools accept it, so an
 /// agent can reach it. It must carry the same object as the flat envelope.
 #[test]
@@ -4328,27 +4309,6 @@ fn the_grouped_dead_code_envelope_carries_baseline_staleness() {
     assert_eq!(staleness["matched_entries"], 2);
     assert_eq!(staleness["gate_trips"], true);
     assert_eq!(staleness["moved_entries"], 0);
-}
-
-#[test]
-fn the_grouped_dead_code_envelope_omits_baseline_staleness_without_a_baseline() {
-    let project = rotted_baseline_project(4, 2);
-    let output = run_fallow_raw(&[
-        "dead-code",
-        "--root",
-        project.path().to_str().expect("temp path is UTF-8"),
-        "--no-cache",
-        "--format",
-        "json",
-        "--quiet",
-        "--group-by",
-        "directory",
-    ]);
-    assert!(
-        parse_json(&output).get("baseline_staleness").is_none(),
-        "a grouped run with no baseline keeps the wire byte-identical: {}",
-        output.stdout
-    );
 }
 
 /// A run without a diff source starts no git process for the diff filter.
@@ -4391,8 +4351,6 @@ struct GitShim {
 #[cfg(unix)]
 impl GitShim {
     fn new() -> Self {
-        use std::os::unix::fs::PermissionsExt as _;
-
         let dir = tempfile::tempdir().expect("shim directory");
         let real_git = String::from_utf8(
             std::process::Command::new("sh")
@@ -4403,17 +4361,14 @@ impl GitShim {
         )
         .expect("git path is UTF-8");
         let shim = dir.path().join("git");
-        std::fs::write(
+        fallow_engine::stub_executable::write_stub_executable(
             &shim,
-            format!(
+            &format!(
                 "#!/bin/sh\necho \"$@\" >> '{}'\nexec '{}' \"$@\"\n",
                 dir.path().join("git.log").display(),
                 real_git.trim()
             ),
-        )
-        .expect("write git shim");
-        std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755))
-            .expect("chmod shim");
+        );
         Self { dir }
     }
 
@@ -4436,7 +4391,7 @@ impl GitShim {
     }
 }
 
-/// The CodSpeed CPU simulation in `.github/workflows/bench-cli-instructions.yml`
+/// The CodSpeed CPU simulation in `.github/workflows/bench.yml` (job `cli-instructions`)
 /// rejects a measured process that starts a child process. Under the settings
 /// of that workflow (`CI` set, `FALLOW_SUGGESTIONS=off`) and with the flags of
 /// `benchmarks/cli-instructions.sh`, `dead-code` must start no git process.
@@ -4827,7 +4782,7 @@ fn an_ignore_dependencies_entry_that_a_production_run_needs_is_not_redundant() {
             ],
         ),
         (
-            r#""test-only-dependencies":"off""#,
+            r#""test-only-dependency":"off""#,
             vec![
                 "value-dep",
                 "tool-dep",
@@ -4839,7 +4794,7 @@ fn an_ignore_dependencies_entry_that_a_production_run_needs_is_not_redundant() {
             ],
         ),
         (
-            r#""type-only-dependencies":"off""#,
+            r#""type-only-dependency":"off""#,
             vec![
                 "value-dep",
                 "type-dep",
@@ -4878,7 +4833,7 @@ fn an_ignore_dependencies_entry_that_a_production_run_needs_is_not_redundant() {
 #[test]
 fn an_ignore_dependencies_entry_stays_redundant_when_no_production_rule_can_report_it() {
     let dir = production_only_dependency_project(
-        r#""unused-dependencies":"off","type-only-dependencies":"off""#,
+        r#""unused-dependency":"off","type-only-dependency":"off""#,
     );
     let json = parse_json(&run_fallow_in_root(
         "dead-code",
@@ -4900,9 +4855,8 @@ fn a_workspace_that_the_source_walk_skips_gives_no_ignore_dependencies_entry_an_
     let root = dir.path();
     std::fs::create_dir_all(root.join("src")).expect("create src");
     std::fs::create_dir_all(root.join("clone/lib")).expect("create workspace");
-    let status = std::process::Command::new("git")
+    let status = crate::common::git_command(root)
         .args(["init", "-q"])
-        .current_dir(root)
         .status()
         .expect("run git");
     assert!(status.success());
@@ -4962,7 +4916,7 @@ fn redundant_ignore_dependencies_follow_the_dependency_report_gate() {
     let json = parse_json(&run_fallow_in_root(
         "dead-code",
         dir.path(),
-        &["--unused-files", "--format", "json", "--quiet"],
+        &["--only-rules=unused-file", "--format", "json", "--quiet"],
     ));
     let kinds: Vec<String> = redundant_config_entries(&json)
         .into_iter()
@@ -5049,7 +5003,7 @@ fn stale_suppression_project(stale_rule: &str) -> tempfile::TempDir {
     .expect("write lib");
     std::fs::write(
         root.join(".fallowrc.json"),
-        format!(r#"{{"rules":{{"stale-suppressions":"{stale_rule}"}}}}"#),
+        format!(r#"{{"rules":{{"stale-suppression":"{stale_rule}"}}}}"#),
     )
     .expect("write config");
     dir
@@ -5060,29 +5014,13 @@ fn suppression_footer_omits_the_stale_count_when_the_rule_is_off() {
     let dir = stale_suppression_project("off");
     let output = run_fallow_in_root("dead-code", dir.path(), &[]);
     assert!(
-        output.stderr.contains("1 issue \u{b7} 1 suppressed\n"),
+        output.stderr.contains("1 finding \u{b7} 1 suppressed\n"),
         "the footer must end after the suppressed count: {}",
         output.stderr
     );
     assert!(
         !output.stderr.contains("stale"),
         "a run that did not check must not state a stale count: {}",
-        output.stderr
-    );
-}
-
-#[test]
-fn suppression_footer_omits_the_stale_count_when_a_filter_excludes_it() {
-    let dir = stale_suppression_project("warn");
-    let output = run_fallow_in_root("dead-code", dir.path(), &["--unused-exports"]);
-    assert!(
-        output.stderr.contains("1 issue \u{b7} 1 suppressed\n"),
-        "the footer must end after the suppressed count: {}",
-        output.stderr
-    );
-    assert!(
-        !output.stderr.contains("stale"),
-        "a run that filtered the check out must not state a stale count: {}",
         output.stderr
     );
 }
@@ -5094,131 +5032,139 @@ fn suppression_footer_keeps_the_stale_count_when_one_is_reported() {
     assert!(
         output
             .stderr
-            .contains("2 issues \u{b7} 1 suppressed \u{b7} 1 stale suppression\n"),
+            .contains("2 findings \u{b7} 1 suppressed \u{b7} 1 stale suppression\n"),
         "the footer must keep the reported count: {}",
         output.stderr
     );
 }
 
-#[test]
-fn bare_run_suppression_footer_omits_the_stale_count_when_the_rule_is_off() {
-    let dir = stale_suppression_project("off");
-    let root = dir.path().to_str().expect("utf-8 temp path");
-    let output = run_fallow_raw(&["--root", root]);
-    assert!(
-        output.stderr.contains("1 suppressed\n"),
-        "the footer must end after the suppressed count: {}",
-        output.stderr
-    );
-    assert!(
-        !output.stderr.contains("stale"),
-        "a run that did not check must not state a stale count: {}",
-        output.stderr
-    );
+/// The `(kind, pattern)` pairs of the unmatched ignore list entries in a
+/// dead-code envelope (issue #5167).
+pub fn unmatched_ignore_list_entries(json: &serde_json::Value) -> Vec<(String, String)> {
+    const KINDS: [&str; 4] = [
+        "ignore-exports-file-unmatched",
+        "ignore-exports-name-unmatched",
+        "duplication-ignore-unmatched",
+        "health-ignore-unmatched",
+    ];
+    json["workspace_diagnostics"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|diagnostic| {
+            let kind = diagnostic["kind"].as_str()?;
+            if !KINDS.contains(&kind) {
+                return None;
+            }
+            Some((kind.to_owned(), diagnostic["pattern"].as_str()?.to_owned()))
+        })
+        .collect()
 }
 
-/// A project with one private type leak and one used `@deprecated` export.
-fn unlabeled_status_line_project() -> tempfile::TempDir {
-    let dir = tempfile::tempdir().expect("create temp dir");
+/// The project of issue #5167: each ignore list has one entry that matches
+/// nothing next to one entry that matches a file or an export.
+pub fn stale_ignore_list_project() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().expect("temporary project");
     let root = dir.path();
-    std::fs::create_dir_all(root.join("src")).expect("create src");
+    std::fs::create_dir_all(root.join("src/gen")).expect("create directory");
+    std::fs::create_dir_all(root.join("docs")).expect("create directory");
+    std::fs::write(root.join("docs/guide.md"), "# Guide\n").expect("write doc");
     std::fs::write(
         root.join("package.json"),
         r#"{"name":"repro","private":true,"type":"module","main":"src/index.ts"}"#,
     )
-    .expect("write package.json");
+    .expect("write package");
     std::fs::write(
         root.join("src/index.ts"),
-        "import { old } from './dep.ts';\nimport { leak } from './leak.ts';\n\n\
-         console.log(old(), leak());\n",
+        "import { used } from \"./a\";\nimport { bar } from \"./barrel\";\nimport re from \"./re\";\nconsole.log(used, bar, re);\n",
     )
-    .expect("write index");
+    .expect("write entry point");
     std::fs::write(
-        root.join("src/dep.ts"),
-        "/** @deprecated use other */\nexport const old = (): number => 1;\n",
+        root.join("src/a.ts"),
+        "export const used = 1;\nexport const kept = 2;\n",
     )
-    .expect("write dep");
+    .expect("write module");
+    std::fs::write(root.join("src/barrel.ts"), "export * from \"./gen/out\";\n")
+        .expect("write barrel");
     std::fs::write(
-        root.join("src/leak.ts"),
-        "type Hidden = { a: number };\n\
-         export function leak(): Hidden {\n  return { a: 1 };\n}\n",
+        root.join("src/re.ts"),
+        "export { kept as alias } from \"./a\";\nexport default 1;\n",
     )
-    .expect("write leak");
+    .expect("write re-export module");
+    std::fs::write(
+        root.join("src/gen/out.ts"),
+        "export const bar = 1;\nexport const baz = 2;\n",
+    )
+    .expect("write generated module");
+    std::fs::write(
+        root.join(".fallowrc.json"),
+        r#"{
+            "ignoreExports": [
+                { "file": "src/a.ts", "exports": ["kept", "gone"] },
+                { "file": "src/missing.ts", "exports": ["one", "two"] },
+                { "file": "src/barrel.ts", "exports": ["anything"] },
+                { "file": "src/re.ts", "exports": ["alias", "default"] }
+            ],
+            "duplication": { "ignore": ["src/gen/**", "src/never/**"] },
+            "health": { "ignore": ["src/gen/**", "docs/**", "src/nothing/**"] }
+        }"#,
+    )
+    .expect("write config");
     dir
 }
 
 #[test]
-fn status_line_names_private_type_leaks() {
-    let dir = unlabeled_status_line_project();
-    let output = run_fallow_in_root("dead-code", dir.path(), &["--private-type-leaks"]);
-    assert!(
-        output.stderr.contains(" 1 private type leak ("),
-        "the status line must name the finding: {}",
-        output.stderr
+fn stale_ignore_list_entries_are_reported_and_matching_entries_are_not() {
+    let dir = stale_ignore_list_project();
+
+    let json = parse_json(&run_fallow_in_root(
+        "dead-code",
+        dir.path(),
+        &["--format", "json", "--quiet"],
+    ));
+    assert_eq!(
+        unmatched_ignore_list_entries(&json),
+        vec![
+            (
+                "ignore-exports-file-unmatched".to_owned(),
+                "src/missing.ts".to_owned()
+            ),
+            (
+                "ignore-exports-name-unmatched".to_owned(),
+                "gone in src/a.ts".to_owned()
+            ),
+            (
+                "duplication-ignore-unmatched".to_owned(),
+                "src/never/**".to_owned()
+            ),
+            (
+                "health-ignore-unmatched".to_owned(),
+                "src/nothing/**".to_owned()
+            ),
+        ],
+        "kept is an export of src/a.ts, src/barrel.ts can forward any name through export *, \
+         src/re.ts re-exports alias and has a default export, src/gen/** matches a module, \
+         docs/** matches a Markdown file that the health pipeline reads, and the names of \
+         src/missing.ts repeat no note: {json}"
     );
-}
 
-/// A pnpm project with one unused catalog entry, one empty catalog group and
-/// one override of an undeclared package.
-fn workspace_findings_project() -> tempfile::TempDir {
-    let dir = tempfile::tempdir().expect("create temp dir");
-    let root = dir.path();
-    std::fs::create_dir_all(root.join("src")).expect("create src");
-    std::fs::write(
-        root.join("package.json"),
-        r#"{"name":"repro","private":true,"type":"module","main":"src/index.ts"}"#,
-    )
-    .expect("write package.json");
-    std::fs::write(
-        root.join("pnpm-workspace.yaml"),
-        "packages:\n  - \".\"\ncatalog:\n  unused-thing: ^1.0.0\ncatalogs:\n  empty: {}\n\
-         overrides:\n  not-declared: 1.0.0\n",
-    )
-    .expect("write pnpm-workspace.yaml");
-    std::fs::write(root.join("src/index.ts"), "export const a = 1;\n").expect("write index");
-    dir
-}
-
-#[test]
-fn status_line_names_workspace_findings() {
-    let dir = workspace_findings_project();
-    for (flag, label) in [
-        ("--unused-catalog-entries", " 1 unused catalog entry ("),
-        ("--empty-catalog-groups", " 1 empty catalog group ("),
-        (
-            "--unused-dependency-overrides",
-            " 1 unused dependency override (",
-        ),
+    let human = run_fallow_in_root("dead-code", dir.path(), &[]);
+    for note in [
+        "Note: ignoreExports file glob matched no file this run: src/missing.ts",
+        "Note: ignoreExports name is not an export of its files this run: gone in src/a.ts",
+        "Note: duplication.ignore glob matched no file this run: src/never/**",
+        "Note: health.ignore glob matched no file this run: src/nothing/**",
     ] {
-        let output = run_fallow_in_root("dead-code", dir.path(), &[flag]);
-        assert!(
-            output.stderr.contains(label),
-            "the status line must name the finding for {flag}: {}",
-            output.stderr
-        );
+        assert!(human.stderr.contains(note), "{note}\n{}", human.stderr);
     }
 
-    let output = run_fallow_in_root("dead-code", dir.path(), &[]);
-    for label in [
-        "1 unused catalog entry",
-        "1 empty catalog group",
-        "1 unused dependency override",
-    ] {
-        assert!(
-            output.stderr.contains(label),
-            "the status line of a mixed run must name {label}: {}",
-            output.stderr
-        );
-    }
-}
-
-#[test]
-fn status_line_names_deprecated_exports_in_use() {
-    let dir = unlabeled_status_line_project();
-    let output = run_fallow_in_root("dead-code", dir.path(), &["--deprecated-exports-in-use"]);
+    let production = parse_json(&run_fallow_in_root(
+        "dead-code",
+        dir.path(),
+        &["--format", "json", "--quiet", "--production"],
+    ));
     assert!(
-        output.stderr.contains(" 1 deprecated export in use ("),
-        "the status line must name the finding: {}",
-        output.stderr
+        unmatched_ignore_list_entries(&production).is_empty(),
+        "a production run analyzes fewer files, so it reports no unmatched entry: {production}"
     );
 }

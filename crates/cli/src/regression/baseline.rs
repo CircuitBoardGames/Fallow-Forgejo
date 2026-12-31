@@ -2,15 +2,18 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use fallow_config::OutputFormat;
+use fallow_engine::programmatic::gates::CountScope;
 use fallow_types::results::AnalysisResults;
 
 use super::counts::{
-    CheckCounts, DupesCounts, FlagsCounts, REGRESSION_SCHEMA_VERSION, RegressionBaseline,
+    CheckCounts, DuplicationCounts, FlagsCounts, REGRESSION_SCHEMA_VERSION, RegressionBaseline,
 };
 use super::outcome::RegressionOutcome;
+use super::recovery::{BaselineCommand, RegressionArgs};
 use super::tolerance::Tolerance;
 
 use crate::error::emit_input_error;
+use crate::state_file::{Existing, load_existing};
 
 /// Number of seconds in one day.
 const SECS_PER_DAY: u64 = 86_400;
@@ -20,8 +23,6 @@ const SECS_PER_DAY: u64 = 86_400;
 pub enum SaveRegressionTarget<'a> {
     /// Don't save.
     None,
-    /// Save into the config file (.fallowrc.json / .fallowrc.jsonc / fallow.toml / .fallow.toml).
-    Config,
     /// Save to an explicit file path.
     File(&'a Path),
 }
@@ -29,9 +30,10 @@ pub enum SaveRegressionTarget<'a> {
 /// Options for regression detection.
 #[derive(Clone, Copy)]
 pub struct RegressionOpts<'a> {
+    pub args: RegressionArgs<'a>,
     pub fail_on_regression: bool,
     pub tolerance: Tolerance,
-    /// Explicit regression baseline file path (overrides config).
+    /// Explicit regression baseline file path.
     pub regression_baseline_file: Option<&'a Path>,
     /// Where to save the regression baseline.
     pub save_target: SaveRegressionTarget<'a>,
@@ -61,42 +63,47 @@ fn save_regression_baseline(
     path: &Path,
     root: &Path,
     check_counts: Option<&CheckCounts>,
-    dupes_counts: Option<&DupesCounts>,
+    duplication_counts: Option<&DuplicationCounts>,
     output: OutputFormat,
 ) -> Result<(), ExitCode> {
     save_regression_baseline_with_identity(
         path,
         root,
-        check_counts,
-        dupes_counts,
+        check_counts.map(|counts| (counts.clone(), &[][..])),
+        duplication_counts,
         output,
         &fallow_types::semantic::SemanticAnalysisIdentity::syntactic(),
     )
 }
 
 /// Save counts with the compatibility identity of the producing analysis.
+///
+/// # Errors
+///
+/// Returns exit code 2 when the file exists and the read fails, and when the
+/// write fails.
 pub fn save_regression_baseline_with_identity(
     path: &Path,
     root: &Path,
-    check_counts: Option<&CheckCounts>,
-    dupes_counts: Option<&DupesCounts>,
+    check: Option<(CheckCounts, &[String])>,
+    duplication_counts: Option<&DuplicationCounts>,
     output: OutputFormat,
     analysis_identity: &fallow_types::semantic::SemanticAnalysisIdentity,
 ) -> Result<(), ExitCode> {
-    // `list --entry-weight` and `flags --retirement` write their blocks into
-    // the same file, so a save of the issue counts keeps them.
-    let existing = read_existing_baseline(path);
-    let (entry_weight, flags) = existing
-        .map(|existing| (existing.entry_weight, existing.flags))
-        .unwrap_or_default();
+    // `project info --entry-weight` and `flags --retirement` write their blocks into
+    // the same file, so a save of the finding counts keeps them.
+    let existing = existing_baseline_for_replace(path, output)?;
+    let (entry_weight, flags) =
+        existing.map_or_default(|existing| (existing.entry_weight, existing.flags));
     let baseline = RegressionBaseline {
         schema_version: REGRESSION_SCHEMA_VERSION,
         fallow_version: env!("CARGO_PKG_VERSION").to_string(),
         timestamp: chrono_now(),
         git_sha: current_git_sha(root),
         analysis_identity: analysis_identity.clone(),
-        check: check_counts.cloned(),
-        dupes: dupes_counts.cloned(),
+        count_settings: check.as_ref().map(|(_, settings)| settings.to_vec()),
+        dead_code: check.map(|(counts, _)| counts),
+        duplication: duplication_counts.cloned(),
         entry_weight,
         flags,
     };
@@ -105,13 +112,19 @@ pub fn save_regression_baseline_with_identity(
 
 /// Save the flag counts of `fallow flags --retirement` into a regression
 /// baseline file. The other blocks that the file already holds stay.
+///
+/// # Errors
+///
+/// Returns exit code 2 when the file exists and this build cannot read or
+/// parse it, and when the write fails.
 pub fn save_flags_regression_baseline(
     path: &Path,
     root: &Path,
     flags_counts: &FlagsCounts,
     output: OutputFormat,
+    args: RegressionArgs<'_>,
 ) -> Result<(), ExitCode> {
-    let existing = read_existing_baseline(path);
+    let existing = existing_baseline_for_merge(path, output, BaselineCommand::Flags(args))?;
     let baseline = RegressionBaseline {
         schema_version: REGRESSION_SCHEMA_VERSION,
         fallow_version: env!("CARGO_PKG_VERSION").to_string(),
@@ -121,23 +134,114 @@ pub fn save_flags_regression_baseline(
             fallow_types::semantic::SemanticAnalysisIdentity::syntactic,
             |existing| existing.analysis_identity.clone(),
         ),
-        check: existing
+        count_settings: existing
             .as_ref()
-            .and_then(|existing| existing.check.clone()),
-        dupes: existing
+            .and_then(|saved| saved.count_settings.clone()),
+        dead_code: existing
             .as_ref()
-            .and_then(|existing| existing.dupes.clone()),
+            .and_then(|existing| existing.dead_code.clone()),
+        duplication: existing
+            .as_ref()
+            .and_then(|existing| existing.duplication.clone()),
         entry_weight: existing.and_then(|existing| existing.entry_weight),
         flags: Some(flags_counts.clone()),
     };
     write_regression_baseline(path, root, &baseline, output)
 }
 
-/// Read the regression baseline file that a save replaces, when it exists.
-pub(super) fn read_existing_baseline(path: &Path) -> Option<RegressionBaseline> {
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|content| serde_json::from_str::<RegressionBaseline>(&content).ok())
+use fallow_engine::programmatic::gates::baseline::removed_regression_key;
+
+/// Parse a baseline with the version rule of the loader.
+fn parse_existing_baseline(content: &str) -> Result<RegressionBaseline, String> {
+    let baseline: RegressionBaseline = serde_json::from_str(content).map_err(|e| e.to_string())?;
+    if !is_supported_schema_version(baseline.schema_version) {
+        return Err(format!(
+            "schema_version {} is not supported by this fallow build (it reads {REGRESSION_SCHEMA_VERSION})",
+            baseline.schema_version
+        ));
+    }
+    Ok(baseline)
+}
+
+/// The baseline that a partial save merges into. `None` when no file
+/// exists.
+///
+/// # Errors
+///
+/// Returns exit code 2 when the file exists and this build cannot read or
+/// parse it. The file stays unchanged.
+pub(super) fn existing_baseline_for_merge(
+    path: &Path,
+    output: OutputFormat,
+    command: BaselineCommand<'_>,
+) -> Result<Option<RegressionBaseline>, ExitCode> {
+    match load_existing(path, |content| {
+        if let Some(hint) = removed_regression_key(content) {
+            return Err(hint.to_owned());
+        }
+        parse_existing_baseline(content)
+    }) {
+        Existing::Absent => Ok(None),
+        Existing::Loaded(baseline) => Ok(Some(baseline)),
+        Existing::Unreadable(err) => Err(unreadable_baseline_error(path, &err, output)),
+        Existing::Invalid(reason) => Err(emit_input_error(
+            &format!(
+                "regression baseline '{}' is not usable: {reason}.\n\
+                 The file is unchanged. Upgrade fallow to read it. {}",
+                path.display(),
+                command.regenerate(path)
+            ),
+            output,
+        )),
+    }
+}
+
+/// The baseline that a full save of the finding counts replaces. `None`
+/// when no file exists, and when the file does not parse. The second
+/// case prints a warning, because the save then drops the other blocks.
+///
+/// # Errors
+///
+/// Returns exit code 2 when the file exists and the read fails. The file
+/// stays unchanged.
+fn existing_baseline_for_replace(
+    path: &Path,
+    output: OutputFormat,
+) -> Result<Option<RegressionBaseline>, ExitCode> {
+    match load_existing(path, |content| {
+        if fallow_engine::baseline::BaselineFile::parse(content).is_ok() {
+            return Ok(Err(
+                "This file holds finding identities. Use another path for regression counts.",
+            ));
+        }
+        if let Some(hint) = removed_regression_key(content) {
+            return Ok(Err(hint));
+        }
+        parse_existing_baseline(content).map(Ok)
+    }) {
+        Existing::Absent => Ok(None),
+        Existing::Loaded(Ok(baseline)) => Ok(Some(baseline)),
+        Existing::Loaded(Err(hint)) => Err(emit_input_error(hint, output)),
+        Existing::Unreadable(err) => Err(unreadable_baseline_error(path, &err, output)),
+        Existing::Invalid(reason) => {
+            errln!(
+                "Warning: replaced regression baseline '{}', which was not usable ({reason}). \
+                 Entry weights and flag counts of the old file were not kept.",
+                path.display()
+            );
+            Ok(None)
+        }
+    }
+}
+
+fn unreadable_baseline_error(path: &Path, err: &std::io::Error, output: OutputFormat) -> ExitCode {
+    emit_input_error(
+        &format!(
+            "failed to read regression baseline '{}': {err}.\nThe file is unchanged.",
+            path.display()
+        ),
+        output,
+    )
 }
 
 /// Serialize and write a regression baseline file.
@@ -153,15 +257,15 @@ pub(super) fn write_regression_baseline(
             output,
         )
     })?;
-    fallow_engine::write_guard::write_file(
+    fallow_engine::write_guard::replace_file(
         path,
         json.as_bytes(),
         fallow_engine::write_guard::WriteTarget::Path,
     )
     .map_err(|e| emit_input_error(&format!("failed to save regression baseline: {e}"), output))?;
-    eprintln!("Regression baseline saved to {}", path.display());
+    errln!("Regression baseline saved to {}", path.display());
     if is_likely_gitignored(path, root) {
-        eprintln!(
+        errln!(
             "Warning: '{}' may be gitignored. Commit this file so CI can compare against it.",
             path.display()
         );
@@ -169,373 +273,32 @@ pub(super) fn write_regression_baseline(
     Ok(())
 }
 
-/// Save config-embedded counts with their analysis compatibility identity.
-#[cfg(test)]
-fn save_baseline_to_config(
-    config_path: &Path,
-    counts: &CheckCounts,
-    output: OutputFormat,
-) -> Result<(), ExitCode> {
-    save_baseline_to_config_with_identity(
-        config_path,
-        counts,
-        output,
-        &fallow_types::semantic::SemanticAnalysisIdentity::syntactic(),
-    )
-}
-
-pub fn save_baseline_to_config_with_identity(
-    config_path: &Path,
-    counts: &CheckCounts,
-    output: OutputFormat,
-    analysis_identity: &fallow_types::semantic::SemanticAnalysisIdentity,
-) -> Result<(), ExitCode> {
-    let content = match std::fs::read_to_string(config_path) {
-        Ok(c) => c,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            let is_toml = config_path.extension().is_some_and(|ext| ext == "toml");
-            if is_toml {
-                String::new()
-            } else {
-                "{}".to_string()
-            }
-        }
-        Err(e) => {
-            return Err(emit_input_error(
-                &format!(
-                    "failed to read config file '{}': {e}",
-                    config_path.display()
-                ),
-                output,
-            ));
-        }
-    };
-
-    let mut baseline = counts.to_config_baseline();
-    baseline.analysis_identity = analysis_identity.clone();
-    let is_toml = config_path.extension().is_some_and(|ext| ext == "toml");
-
-    let updated = if is_toml {
-        Ok(update_toml_regression(&content, &baseline))
-    } else {
-        update_json_regression(&content, &baseline)
-    }
-    .map_err(|e| {
-        emit_input_error(
-            &format!(
-                "failed to update config file '{}': {e}",
-                config_path.display()
-            ),
-            output,
-        )
-    })?;
-
-    fallow_engine::write_guard::write_file(
-        config_path,
-        updated.as_bytes(),
-        fallow_engine::write_guard::WriteTarget::DiscoveredConfig,
-    )
-    .map_err(|e| {
-        emit_input_error(
-            &format!(
-                "failed to write config file '{}': {e}",
-                config_path.display()
-            ),
-            output,
-        )
-    })?;
-
-    eprintln!(
-        "Regression baseline saved to {} (regression.baseline section)",
-        config_path.display()
-    );
-    Ok(())
-}
-
-/// Update a JSONC config file with regression baseline, preserving comments.
-/// Find a JSON key in content, skipping `//` line comments and `/* */` block comments.
-/// Returns the byte offset of the opening `"` of the key.
-fn find_json_key(content: &str, key: &str) -> Option<usize> {
-    let needle = format!("\"{key}\"");
-    let mut search_from = 0;
-    while let Some(pos) = content[search_from..].find(&needle) {
-        let abs_pos = search_from + pos;
-        let line_start = content[..abs_pos].rfind('\n').map_or(0, |i| i + 1);
-        let line_prefix = content[line_start..abs_pos].trim_start();
-        if line_prefix.starts_with("//") {
-            search_from = abs_pos + needle.len();
-            continue;
-        }
-        let before = &content[..abs_pos];
-        let last_open = before.rfind("/*");
-        let last_close = before.rfind("*/");
-        if let Some(open_pos) = last_open
-            && last_close.is_none_or(|close_pos| close_pos < open_pos)
-        {
-            search_from = abs_pos + needle.len();
-            continue;
-        }
-        return Some(abs_pos);
-    }
-    None
-}
-
-/// Replace an existing `"regression": { ... }` object whose key starts at
-/// `key_start`. Returns `Ok(None)` when the key is not followed by an object
-/// (caller falls back to append), `Err` on an unmatched brace.
-fn replace_json_regression_object(
-    content: &str,
-    key_start: usize,
-    regression_block: &str,
-) -> Result<Option<String>, String> {
-    let after_key = &content[key_start..];
-    let Some(brace_start) = after_key.find('{') else {
-        return Ok(None);
-    };
-    let abs_brace = key_start + brace_start;
-    let mut depth = 0;
-    let mut end = abs_brace;
-    let mut found_close = false;
-    for (i, ch) in content[abs_brace..].char_indices() {
-        match ch {
-            '{' => depth += 1,
-            '}' => {
-                depth -= 1;
-                if depth == 0 {
-                    end = abs_brace + i + 1;
-                    found_close = true;
-                    break;
-                }
-            }
-            _ => {}
-        }
-    }
-    if !found_close {
-        return Err("malformed JSON: unmatched brace in regression object".to_string());
-    }
-    let mut result = String::new();
-    result.push_str(&content[..key_start]);
-    result.push_str(&regression_block[2..]); // skip leading two spaces: reuse original indent
-    result.push_str(&content[end..]);
-    Ok(Some(result))
-}
-
-fn update_json_regression(
-    content: &str,
-    baseline: &fallow_config::RegressionBaseline,
-) -> Result<String, String> {
-    let baseline_json =
-        serde_json::to_string_pretty(baseline).map_err(|e| format!("serialization error: {e}"))?;
-
-    let indented: String = baseline_json
-        .lines()
-        .enumerate()
-        .map(|(i, line)| {
-            if i == 0 {
-                format!("    {line}")
-            } else {
-                format!("\n    {line}")
-            }
-        })
-        .collect();
-
-    let regression_block = format!("  \"regression\": {{\n    \"baseline\": {indented}\n  }}");
-
-    if let Some(start) = find_json_key(content, "regression")
-        && let Some(replaced) = replace_json_regression_object(content, start, &regression_block)?
-    {
-        return Ok(replaced);
-    }
-
-    if let Some(last_brace) = content.rfind('}') {
-        let before_brace = content[..last_brace].trim_end();
-        let needs_comma = !before_brace.ends_with('{') && !before_brace.ends_with(',');
-
-        let mut result = String::new();
-        result.push_str(before_brace);
-        if needs_comma {
-            result.push(',');
-        }
-        result.push('\n');
-        result.push_str(&regression_block);
-        result.push('\n');
-        result.push_str(&content[last_brace..]);
-        Ok(result)
-    } else {
-        Err("config file has no closing brace".to_string())
-    }
-}
-
-/// Update a TOML config file with regression baseline.
-fn update_toml_regression(content: &str, baseline: &fallow_config::RegressionBaseline) -> String {
-    let section = render_toml_regression_section(baseline);
-    splice_toml_regression_section(content, &section)
-}
-
-/// Render the `[regression.baseline]` TOML section body from the baseline.
-fn render_toml_regression_section(baseline: &fallow_config::RegressionBaseline) -> String {
-    let mut section = String::from("[regression.baseline]\n");
-    render_toml_core_baseline_fields(&mut section, baseline);
-    render_toml_unused_dependency_baseline_fields(&mut section, baseline);
-    render_toml_member_baseline_fields(&mut section, baseline);
-    render_toml_import_dependency_baseline_fields(&mut section, baseline);
-    render_toml_graph_baseline_fields(&mut section, baseline);
-    render_toml_usage_dependency_baseline_fields(&mut section, baseline);
-    section
-}
-
-fn render_toml_core_baseline_fields(
-    section: &mut String,
-    baseline: &fallow_config::RegressionBaseline,
-) {
-    use std::fmt::Write;
-    let _ = writeln!(section, "totalIssues = {}", baseline.total_issues);
-    let _ = writeln!(section, "unusedFiles = {}", baseline.unused_files);
-    let _ = writeln!(section, "unusedExports = {}", baseline.unused_exports);
-    let _ = writeln!(section, "unusedTypes = {}", baseline.unused_types);
-}
-
-fn render_toml_unused_dependency_baseline_fields(
-    section: &mut String,
-    baseline: &fallow_config::RegressionBaseline,
-) {
-    use std::fmt::Write;
-    let _ = writeln!(
-        section,
-        "unusedDependencies = {}",
-        baseline.unused_dependencies
-    );
-    let _ = writeln!(
-        section,
-        "unusedDevDependencies = {}",
-        baseline.unused_dev_dependencies
-    );
-    let _ = writeln!(
-        section,
-        "unusedOptionalDependencies = {}",
-        baseline.unused_optional_dependencies
-    );
-}
-
-fn render_toml_member_baseline_fields(
-    section: &mut String,
-    baseline: &fallow_config::RegressionBaseline,
-) {
-    use std::fmt::Write;
-    let _ = writeln!(
-        section,
-        "unusedEnumMembers = {}",
-        baseline.unused_enum_members
-    );
-    let _ = writeln!(
-        section,
-        "unusedClassMembers = {}",
-        baseline.unused_class_members
-    );
-}
-
-fn render_toml_import_dependency_baseline_fields(
-    section: &mut String,
-    baseline: &fallow_config::RegressionBaseline,
-) {
-    use std::fmt::Write;
-    let _ = writeln!(
-        section,
-        "unresolvedImports = {}",
-        baseline.unresolved_imports
-    );
-    let _ = writeln!(
-        section,
-        "unlistedDependencies = {}",
-        baseline.unlisted_dependencies
-    );
-    let _ = writeln!(section, "unlistedBinaries = {}", baseline.unlisted_binaries);
-}
-
-fn render_toml_graph_baseline_fields(
-    section: &mut String,
-    baseline: &fallow_config::RegressionBaseline,
-) {
-    use std::fmt::Write;
-    let _ = writeln!(section, "duplicateExports = {}", baseline.duplicate_exports);
-    let _ = writeln!(
-        section,
-        "circularDependencies = {}",
-        baseline.circular_dependencies
-    );
-}
-
-fn render_toml_usage_dependency_baseline_fields(
-    section: &mut String,
-    baseline: &fallow_config::RegressionBaseline,
-) {
-    use std::fmt::Write;
-    let _ = writeln!(
-        section,
-        "typeOnlyDependencies = {}",
-        baseline.type_only_dependencies
-    );
-    let _ = writeln!(
-        section,
-        "testOnlyDependencies = {}",
-        baseline.test_only_dependencies
-    );
-    let _ = writeln!(
-        section,
-        "devDependenciesInProduction = {}",
-        baseline.dev_dependencies_in_production
-    );
-}
-
-/// Replace an existing `[regression.baseline]` section in `content`, or append
-/// the rendered `section` when none is present.
-fn splice_toml_regression_section(content: &str, section: &str) -> String {
-    if let Some(start) = content.find("[regression.baseline]") {
-        let after = &content[start + "[regression.baseline]".len()..];
-        let end_offset = after.find("\n[").map_or(content.len(), |i| {
-            start + "[regression.baseline]".len() + i + 1
-        });
-
-        let mut result = String::new();
-        result.push_str(&content[..start]);
-        result.push_str(section);
-        if end_offset < content.len() {
-            result.push_str(&content[end_offset..]);
-        }
-        result
-    } else {
-        let mut result = content.to_string();
-        if !result.ends_with('\n') {
-            result.push('\n');
-        }
-        result.push('\n');
-        result.push_str(section);
-        result
-    }
-}
-
-/// Build the human-readable schema-version mismatch message. Factored out so
-/// tests can assert on the wording without capturing stderr.
+/// Explain the incompatible regression file version.
 fn format_schema_mismatch_error(
     path: &Path,
     expected: u32,
     actual: u32,
     writer_version: &str,
-    command: &str,
+    command: BaselineCommand<'_>,
 ) -> String {
     let path_display = path.display();
+    let recovery = if matches!(actual, 1 | 2) {
+        command.migrate(path)
+    } else {
+        command.regenerate(path)
+    };
     if actual == 0 {
         format!(
             "regression baseline '{path_display}' appears to predate schema versioning \
              (schema_version is 0; this fallow build expects {expected}).\n\
              The baseline was written by fallow {writer_version}.\n\
-             Regenerate it by running: fallow {command} --save-regression-baseline {path_display}"
+             {recovery}"
         )
     } else {
         format!(
             "regression baseline '{path_display}' has schema_version {actual} but this fallow build expects {expected}.\n\
              The baseline was written by fallow {writer_version}.\n\
-             Regenerate it by running: fallow {command} --save-regression-baseline {path_display}"
+             {recovery}"
         )
     }
 }
@@ -543,89 +306,58 @@ fn format_schema_mismatch_error(
 /// Build the message for a baseline missing `schema_version` entirely. Pre-versioning
 /// baselines (hand-edited or written by a very old fallow) hit this path; the raw
 /// serde error ("missing field `schema_version`") is unhelpful to a CI user.
-fn format_missing_schema_version_error(path: &Path, command: &str) -> String {
+fn format_missing_schema_version_error(path: &Path, command: BaselineCommand<'_>) -> String {
     let path_display = path.display();
+    let recovery = command.regenerate(path);
     let expected = REGRESSION_SCHEMA_VERSION;
     format!(
         "regression baseline '{path_display}' is missing the schema_version field; \
          this fallow build expects schema_version {expected}.\n\
          The baseline likely predates schema versioning or was hand-edited.\n\
-         Regenerate it by running: fallow {command} --save-regression-baseline {path_display}"
+         {recovery}"
     )
 }
 
-/// Load a regression baseline from disk.
-///
-/// Validates that `schema_version` matches `REGRESSION_SCHEMA_VERSION`. Mismatches
-/// (including baselines missing the field entirely) fail loud with an actionable
-/// regenerate hint rather than silently loading default-zero fields, which would
-/// mask real regressions.
-///
-/// # Errors
-///
-/// Returns an error if the file does not exist, cannot be read, contains invalid
-/// JSON, or has a `schema_version` that does not match the current build's
-/// `REGRESSION_SCHEMA_VERSION`.
-pub fn load_regression_baseline(
-    path: &Path,
-    output: OutputFormat,
-) -> Result<RegressionBaseline, ExitCode> {
-    load_regression_baseline_for(path, output, "dead-code")
+/// The schema versions that this build reads.
+const fn is_supported_schema_version(version: u32) -> bool {
+    version == REGRESSION_SCHEMA_VERSION
 }
 
-/// Load a regression baseline from disk for `command`, the subcommand that
-/// runs. The regenerate hints name that command.
-///
-/// # Errors
-///
-/// The same errors as [`load_regression_baseline`].
-pub fn load_regression_baseline_for(
+/// Load the counts from a file with a supported schema version.
+pub(super) fn load_regression_baseline_for(
     path: &Path,
     output: OutputFormat,
-    command: &str,
+    command: BaselineCommand<'_>,
 ) -> Result<RegressionBaseline, ExitCode> {
-    let content = std::fs::read_to_string(path).map_err(|e| {
-        if e.kind() == std::io::ErrorKind::NotFound {
-            emit_input_error(
-                &format!(
-                    "no regression baseline found at '{}'.\n\
-                     Run with --save-regression-baseline on your main branch to create one.",
-                    path.display()
-                ),
-                output,
-            )
-        } else {
-            emit_input_error(
-                &format!(
-                    "failed to read regression baseline '{}': {e}",
-                    path.display()
-                ),
-                output,
-            )
-        }
-    })?;
-    let baseline: RegressionBaseline = serde_json::from_str(&content).map_err(|e| {
-        let message = if e.to_string().contains("missing field `schema_version`") {
-            format_missing_schema_version_error(path, command)
-        } else {
-            format!(
-                "failed to parse regression baseline '{}': {e}",
+    use fallow_engine::programmatic::gates::baseline::{self, LoadError};
+    baseline::load(command.root_flag(), path).map_err(|error| {
+        let message = match error {
+            LoadError::Read(error) if error.is_not_found() => format!(
+                "no regression baseline found at '{}'.\n{}",
+                path.display(),
+                command.save_hint("Create it on your main branch with", Some(path))
+            ),
+            LoadError::Read(error) => format!(
+                "failed to read regression baseline '{}': {error}",
                 path.display()
-            )
+            ),
+            LoadError::RemovedKey(hint) => hint.to_owned(),
+            LoadError::MissingVersion => format_missing_schema_version_error(path, command),
+            LoadError::Parse(position) => format!(
+                "failed to parse regression baseline '{}': {position}.\n{}",
+                path.display(),
+                command.regenerate(path)
+            ),
+            LoadError::Version(version, writer) => format_schema_mismatch_error(
+                path,
+                REGRESSION_SCHEMA_VERSION,
+                version,
+                &writer,
+                command,
+            ),
         };
         emit_input_error(&message, output)
-    })?;
-    if !matches!(baseline.schema_version, 1 | REGRESSION_SCHEMA_VERSION) {
-        let message = format_schema_mismatch_error(
-            path,
-            REGRESSION_SCHEMA_VERSION,
-            baseline.schema_version,
-            &baseline.fallow_version,
-            command,
-        );
-        return Err(emit_input_error(&message, output));
-    }
-    Ok(baseline)
+    })
 }
 
 /// Compare counts only when the stored and live semantic identities match.
@@ -640,7 +372,8 @@ fn compare_check_regression(
         opts,
         config_baseline,
         &fallow_types::semantic::SemanticAnalysisIdentity::syntactic(),
-        "dead-code",
+        Some("dead-code"),
+        &CountScope::from(fallow_engine::programmatic::ArchitectureSelection::All),
     )
 }
 
@@ -649,104 +382,118 @@ pub fn compare_check_regression_with_identity(
     opts: &RegressionOpts<'_>,
     config_baseline: Option<&fallow_config::RegressionBaseline>,
     analysis_identity: &fallow_types::semantic::SemanticAnalysisIdentity,
-    command: &str,
+    command: Option<&str>,
+    scope: &CountScope,
 ) -> Result<Option<RegressionOutcome>, ExitCode> {
     if !opts.fail_on_regression {
         return Ok(None);
     }
 
     if opts.scoped {
-        let reason = "--changed-since or --workspace is active; regression check skipped \
-                      (counts not comparable to full-project baseline)";
+        crate::requests::incomplete_comparison();
+        let reason = fallow_engine::programmatic::gates::SCOPED_REGRESSION;
         if !opts.quiet {
-            eprintln!("Warning: {reason}");
+            errln!("Error: {reason}");
         }
         return Ok(Some(RegressionOutcome::Skipped { reason }));
     }
 
-    let baseline_counts: CheckCounts = if let Some(baseline_path) = opts.regression_baseline_file {
+    let command = BaselineCommand::Check {
+        name: command,
+        mode: if opts.args.syntactic_fallback {
+            fallow_types::semantic::SemanticAnalysisMode::TypeAware
+        } else {
+            analysis_identity.mode
+        },
+        args: opts.args,
+    };
+    let (baseline_counts, settings) = if let Some(baseline_path) = opts.regression_baseline_file {
         let baseline = load_regression_baseline_for(baseline_path, opts.output, command)?;
         ensure_regression_identity(
             &baseline.analysis_identity,
             analysis_identity,
-            baseline_path,
+            Some(baseline_path),
             opts.output,
             command,
         )?;
-        let Some(counts) = baseline.check else {
+        let Some(counts) = baseline.dead_code else {
             return Err(emit_input_error(
                 &format!(
-                    "regression baseline '{}' has no check data",
-                    baseline_path.display()
+                    "regression baseline '{}' has no dead_code data. {}",
+                    baseline_path.display(),
+                    command.save_hint("Save the counts with", Some(baseline_path))
                 ),
                 opts.output,
             ));
         };
-        counts
+        if baseline.count_settings.is_none() && !opts.quiet {
+            errln!(
+                "Note: the regression baseline has no count_settings. Fallow cannot verify that the count settings match."
+            );
+        }
+        (counts, baseline.count_settings)
     } else if let Some(config_baseline) = config_baseline {
         ensure_regression_identity(
             &config_baseline.analysis_identity,
             analysis_identity,
-            Path::new("project config"),
+            None,
             opts.output,
             command,
         )?;
-        CheckCounts::from_config_baseline(config_baseline)
+        (CheckCounts::from_config_baseline(config_baseline), None)
     } else {
         return Err(emit_input_error(
-            "no regression baseline found.\n\
-             Either add a `regression.baseline` section to your config file\n\
-             (run with --save-regression-baseline to generate it),\n\
-             or provide an explicit file via --regression-baseline <PATH>.",
+            &format!(
+                "no regression baseline found.\n\
+             {}\nOr provide an explicit file via --regression-baseline <PATH>.",
+                command.save_hint(
+                    &format!(
+                        "{} Save a baseline file with",
+                        fallow_types::MIGRATE_V4_HINT
+                    ),
+                    Some(Path::new("regression.json"))
+                )
+            ),
             opts.output,
         ));
     };
 
-    let current_total = results.total_issues();
-    let baseline_total = baseline_counts.total_issues;
-
-    if opts.tolerance.exceeded(baseline_total, current_total) {
-        let current_counts = CheckCounts::from_results(results);
-        let type_deltas = baseline_counts.deltas(&current_counts);
-        Ok(Some(RegressionOutcome::Exceeded {
-            baseline_total,
-            current_total,
-            tolerance: opts.tolerance,
-            type_deltas,
-        }))
-    } else {
-        Ok(Some(RegressionOutcome::Pass {
-            baseline_total,
-            current_total,
-        }))
-    }
+    scope
+        .compare(
+            results,
+            baseline_counts,
+            settings.as_deref(),
+            opts.tolerance,
+            opts.regression_baseline_file.is_none(),
+        )
+        .map(Some)
+        .map_err(|message| {
+            let hint = command.save_hint("Save the counts with", opts.regression_baseline_file);
+            emit_input_error(&format!("{message} {hint}"), opts.output)
+        })
 }
 
 fn ensure_regression_identity(
     stored: &fallow_types::semantic::SemanticAnalysisIdentity,
     current: &fallow_types::semantic::SemanticAnalysisIdentity,
-    path: &Path,
+    file: Option<&Path>,
     output: OutputFormat,
-    command: &str,
+    command: BaselineCommand<'_>,
 ) -> Result<(), ExitCode> {
     let incompatible = stored.incompatible_fields(current);
     if incompatible.is_empty() {
         return Ok(());
     }
-    let type_aware_flag = if matches!(
-        current.mode,
-        fallow_types::semantic::SemanticAnalysisMode::TypeAware
-    ) {
-        " --type-aware"
-    } else {
-        ""
-    };
+    let source = file.map_or_else(
+        || "in the project config".to_owned(),
+        |path| format!("'{}'", path.display()),
+    );
     Err(emit_input_error(
         &format!(
-            "regression baseline '{}' has an incompatible analysis identity in: {}. Regenerate it with: fallow {command}{type_aware_flag} --save-regression-baseline {}",
-            path.display(),
+            "regression baseline {source} has an incompatible analysis identity in: {}.{} {}",
             incompatible.join(", "),
-            path.display(),
+            fallow_types::semantic::incompatible_identity_advice(&incompatible),
+            command.save_hint("Regenerate it with", file),
         ),
         output,
     ))
@@ -754,7 +501,11 @@ fn ensure_regression_identity(
 
 /// ISO 8601 UTC timestamp without external dependencies.
 pub(super) fn chrono_now() -> String {
-    let duration = std::time::SystemTime::now()
+    timestamp(std::time::SystemTime::now())
+}
+
+pub(super) fn timestamp(time: std::time::SystemTime) -> String {
+    let duration = time
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default();
     let secs = duration.as_secs();
@@ -783,113 +534,53 @@ mod tests {
     use fallow_types::results::*;
     use std::path::PathBuf;
 
-    fn sample_baseline() -> fallow_config::RegressionBaseline {
-        fallow_config::RegressionBaseline {
-            total_issues: 5,
-            unused_files: 2,
-            ..Default::default()
+    fn check_command(name: &str) -> BaselineCommand<'_> {
+        BaselineCommand::Check {
+            name: Some(name),
+            mode: fallow_types::semantic::SemanticAnalysisMode::Syntactic,
+            args: RegressionArgs::default(),
         }
     }
 
-    #[test]
-    fn json_insert_into_empty_object() {
-        let result = update_json_regression("{}", &sample_baseline()).unwrap();
-        assert!(result.contains("\"regression\""));
-        assert!(result.contains("\"totalIssues\": 5"));
-        serde_json::from_str::<serde_json::Value>(&result).unwrap();
+    fn load_regression_baseline(
+        path: &Path,
+        output: OutputFormat,
+    ) -> Result<RegressionBaseline, ExitCode> {
+        load_regression_baseline_for(path, output, check_command("dead-code"))
     }
 
+    /// A run that reads the baseline while another run saves it, or a save
+    /// that an interrupt stops, must never leave a reader with a cut file.
+    /// The save puts a complete new file in place, so a reader that opened
+    /// the old file still reads all of it.
+    #[cfg(unix)]
     #[test]
-    fn json_insert_into_existing_config() {
-        let config = r#"{
-  "entry": ["src/main.ts"],
-  "production": true
-}"#;
-        let result = update_json_regression(config, &sample_baseline()).unwrap();
-        assert!(result.contains("\"regression\""));
-        assert!(result.contains("\"entry\""));
-        serde_json::from_str::<serde_json::Value>(&result).unwrap();
-    }
+    fn baseline_save_keeps_the_old_file_whole_for_an_open_reader() {
+        use std::io::Read as _;
 
-    #[test]
-    fn json_replace_existing_regression() {
-        let config = r#"{
-  "entry": ["src/main.ts"],
-  "regression": {
-    "baseline": {
-      "totalIssues": 99
-    }
-  }
-}"#;
-        let result = update_json_regression(config, &sample_baseline()).unwrap();
-        assert!(!result.contains("99"));
-        assert!(result.contains("\"totalIssues\": 5"));
-        serde_json::from_str::<serde_json::Value>(&result).unwrap();
-    }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("regression-baseline.json");
+        std::fs::write(&path, "old baseline\n").unwrap();
+        let mut reader = std::fs::File::open(&path).unwrap();
+        let baseline = RegressionBaseline {
+            schema_version: REGRESSION_SCHEMA_VERSION,
+            fallow_version: "test".to_owned(),
+            timestamp: chrono_now(),
+            git_sha: None,
+            analysis_identity: fallow_types::semantic::SemanticAnalysisIdentity::syntactic(),
+            count_settings: None,
+            dead_code: None,
+            duplication: None,
+            entry_weight: None,
+            flags: None,
+        };
 
-    #[test]
-    fn json_skips_regression_in_comment() {
-        let config = "{\n  // See \"regression\" docs\n  \"entry\": []\n}";
-        let result = update_json_regression(config, &sample_baseline()).unwrap();
-        assert!(result.contains("\"regression\":"));
-        assert!(result.contains("\"entry\""));
-    }
+        write_regression_baseline(&path, dir.path(), &baseline, OutputFormat::Human).unwrap();
 
-    #[test]
-    fn json_malformed_brace_returns_error() {
-        let config = r#"{ "regression": { "baseline": { "totalIssues": 1 }"#;
-        let result = update_json_regression(config, &sample_baseline());
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn toml_insert_into_empty() {
-        let result = update_toml_regression("", &sample_baseline());
-        assert!(result.contains("[regression.baseline]"));
-        assert!(result.contains("totalIssues = 5"));
-    }
-
-    #[test]
-    fn toml_insert_after_existing_content() {
-        let config = "[rules]\nunused-files = \"warn\"\n";
-        let result = update_toml_regression(config, &sample_baseline());
-        assert!(result.contains("[rules]"));
-        assert!(result.contains("[regression.baseline]"));
-        assert!(result.contains("totalIssues = 5"));
-    }
-
-    #[test]
-    fn toml_replace_existing_section() {
-        let config =
-            "[regression.baseline]\ntotalIssues = 99\n\n[rules]\nunused-files = \"warn\"\n";
-        let result = update_toml_regression(config, &sample_baseline());
-        assert!(!result.contains("99"));
-        assert!(result.contains("totalIssues = 5"));
-        assert!(result.contains("[rules]"));
-    }
-
-    #[test]
-    fn find_json_key_basic() {
-        assert_eq!(find_json_key(r#"{"foo": 1}"#, "foo"), Some(1));
-    }
-
-    #[test]
-    fn find_json_key_skips_comment() {
-        let content = "{\n  // \"foo\" is important\n  \"bar\": 1\n}";
-        assert_eq!(find_json_key(content, "foo"), None);
-        assert!(find_json_key(content, "bar").is_some());
-    }
-
-    #[test]
-    fn find_json_key_not_found() {
-        assert_eq!(find_json_key("{}", "missing"), None);
-    }
-
-    #[test]
-    fn find_json_key_skips_block_comment() {
-        let content = "{\n  /* \"foo\": old value */\n  \"foo\": 1\n}";
-        let pos = find_json_key(content, "foo").unwrap();
-        assert!(content[pos..].starts_with("\"foo\": 1"));
+        let mut seen = String::new();
+        reader.read_to_string(&mut seen).unwrap();
+        assert_eq!(seen, "old baseline\n");
+        assert!(load_regression_baseline(&path, OutputFormat::Human).is_ok());
     }
 
     #[test]
@@ -909,7 +600,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("regression-baseline.json");
         let counts = CheckCounts {
-            total_issues: 15,
+            total_findings: 15,
             unused_files: 3,
             unused_exports: 5,
             unused_types: 2,
@@ -919,11 +610,23 @@ mod tests {
             unused_enum_members: 1,
             unused_class_members: 0,
             unused_namespace_members: 0,
+            unused_protected_class_members: 0,
+            namespace_escapes: 0,
+            test_only_exports: 0,
+            test_only_files: 0,
+            unconsumed_workspace_exports: 0,
+            unused_package_imports: 0,
+            missing_package_targets: 0,
+            low_signal_tests: 0,
+            missing_unique_constraints: 0,
             unused_store_members: 0,
             unprovided_injects: 0,
+            writes_outside_transaction: 0,
             unrendered_components: 0,
             unused_component_props: 0,
             absent_component_props: 0,
+            constant_parameters: 0,
+            unused_return_keys: 0,
             unused_component_emits: 0,
             unused_component_inputs: 0,
             unused_component_outputs: 0,
@@ -948,8 +651,9 @@ mod tests {
             boundary_coverage_violations: 0,
             boundary_call_violations: 0,
             policy_violations: 0,
+            ..CheckCounts::default()
         };
-        let dupes = DupesCounts {
+        let duplication = DuplicationCounts {
             clone_groups: 4,
             duplication_percentage: 2.5,
         };
@@ -958,57 +662,38 @@ mod tests {
             &path,
             dir.path(),
             Some(&counts),
-            Some(&dupes),
+            Some(&duplication),
             OutputFormat::Human,
         )
         .unwrap();
         let loaded = load_regression_baseline(&path, OutputFormat::Human).unwrap();
 
         assert_eq!(loaded.schema_version, REGRESSION_SCHEMA_VERSION);
-        let check = loaded.check.unwrap();
-        assert_eq!(check.total_issues, 15);
+        let check = loaded.dead_code.unwrap();
+        assert_eq!(check.total_findings, 15);
         assert_eq!(check.unused_files, 3);
         assert_eq!(check.unused_exports, 5);
         assert_eq!(check.unused_types, 2);
         assert_eq!(check.unused_dependencies, 1);
         assert_eq!(check.unresolved_imports, 1);
         assert_eq!(check.duplicate_exports, 1);
-        let dupes = loaded.dupes.unwrap();
-        assert_eq!(dupes.clone_groups, 4);
-        assert!((dupes.duplication_percentage - 2.5).abs() < f64::EPSILON);
+        let duplication = loaded.duplication.unwrap();
+        assert_eq!(duplication.clone_groups, 4);
+        assert!((duplication.duplication_percentage - 2.5).abs() < f64::EPSILON);
     }
 
     #[test]
-    fn save_load_roundtrip_check_only() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("regression-baseline.json");
-        let counts = CheckCounts {
-            total_issues: 5,
-            unused_files: 5,
-            ..CheckCounts::from_config_baseline(&fallow_config::RegressionBaseline::default())
-        };
-
-        save_regression_baseline(&path, dir.path(), Some(&counts), None, OutputFormat::Human)
-            .unwrap();
-        let loaded = load_regression_baseline(&path, OutputFormat::Human).unwrap();
-
-        assert!(loaded.check.is_some());
-        assert!(loaded.dupes.is_none());
-        assert_eq!(loaded.check.unwrap().unused_files, 5);
-    }
-
-    #[test]
-    fn saving_issue_counts_keeps_the_saved_entry_weights() {
+    fn saving_finding_counts_keeps_the_saved_entry_weights() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("regression-baseline.json");
         std::fs::write(
             &path,
-            r#"{"schema_version":2,"fallow_version":"0.0.0","timestamp":"t",
+            r#"{"schema_version":3,"fallow_version":"0.0.0","timestamp":"t",
                "entry_weight":{"entries":[{"path":"src/main.ts","eager_bytes":10,"eager_modules":1}]}}"#,
         )
         .unwrap();
         let counts = CheckCounts {
-            total_issues: 1,
+            total_findings: 1,
             unused_files: 1,
             ..CheckCounts::from_config_baseline(&fallow_config::RegressionBaseline::default())
         };
@@ -1017,18 +702,18 @@ mod tests {
             .unwrap();
         let loaded = load_regression_baseline(&path, OutputFormat::Human).unwrap();
 
-        assert_eq!(loaded.check.unwrap().total_issues, 1);
+        assert_eq!(loaded.dead_code.unwrap().total_findings, 1);
         let entries = loaded.entry_weight.expect("entry weights kept").entries;
         assert_eq!(entries[0].path, "src/main.ts");
     }
 
     #[test]
-    fn saving_flag_counts_and_issue_counts_keeps_both_blocks() {
+    fn saving_flag_counts_and_finding_counts_keeps_both_blocks() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("regression-baseline.json");
         std::fs::write(
             &path,
-            r#"{"schema_version":2,"fallow_version":"0.0.0","timestamp":"t",
+            r#"{"schema_version":3,"fallow_version":"0.0.0","timestamp":"t",
                "entry_weight":{"entries":[{"path":"src/main.ts","eager_bytes":10,"eager_modules":1}]}}"#,
         )
         .unwrap();
@@ -1038,24 +723,183 @@ mod tests {
             by_reason: std::collections::BTreeMap::new(),
         };
         let counts = CheckCounts {
-            total_issues: 1,
+            total_findings: 1,
             unused_files: 1,
             ..CheckCounts::from_config_baseline(&fallow_config::RegressionBaseline::default())
         };
 
-        save_flags_regression_baseline(&path, dir.path(), &flags, OutputFormat::Human).unwrap();
+        save_flags_regression_baseline(
+            &path,
+            dir.path(),
+            &flags,
+            OutputFormat::Human,
+            RegressionArgs::default(),
+        )
+        .unwrap();
         save_regression_baseline(&path, dir.path(), Some(&counts), None, OutputFormat::Human)
             .unwrap();
         let loaded = load_regression_baseline(&path, OutputFormat::Human).unwrap();
 
-        assert_eq!(loaded.check.unwrap().total_issues, 1);
+        assert_eq!(loaded.dead_code.unwrap().total_findings, 1);
         assert_eq!(loaded.flags.expect("flag counts kept").distinct_flags, 2);
         assert!(loaded.entry_weight.is_some(), "entry weights kept");
 
-        save_flags_regression_baseline(&path, dir.path(), &flags, OutputFormat::Human).unwrap();
+        save_flags_regression_baseline(
+            &path,
+            dir.path(),
+            &flags,
+            OutputFormat::Human,
+            RegressionArgs::default(),
+        )
+        .unwrap();
         let loaded = load_regression_baseline(&path, OutputFormat::Human).unwrap();
-        assert_eq!(loaded.check.expect("issue counts kept").total_issues, 1);
+        assert_eq!(
+            loaded
+                .dead_code
+                .expect("finding counts kept")
+                .total_findings,
+            1
+        );
         assert!(loaded.entry_weight.is_some(), "entry weights kept");
+    }
+
+    const CONFLICT_SEED: &str = "<<<<<<< HEAD\n{\"schema_version\":2,\"fallow_version\":\"0.0.0\",\"timestamp\":\"t\",\"check\":{\"total_findings\":1}}\n=======\n{\"schema_version\":2,\"fallow_version\":\"0.0.0\",\"timestamp\":\"t\",\"check\":{\"total_findings\":2}}\n>>>>>>> feature\n";
+    const NEWER_SCHEMA_SEED: &str = r#"{"schema_version":4,"fallow_version":"9.0.0","timestamp":"t","dead_code":{"total_findings":4},"future_block":{"x":1}}"#;
+
+    fn sample_flags() -> FlagsCounts {
+        FlagsCounts {
+            total_flags: 3,
+            distinct_flags: 2,
+            by_reason: std::collections::BTreeMap::new(),
+        }
+    }
+
+    fn sample_check_counts() -> CheckCounts {
+        CheckCounts {
+            total_findings: 1,
+            unused_files: 1,
+            ..CheckCounts::from_config_baseline(&fallow_config::RegressionBaseline::default())
+        }
+    }
+
+    fn seed_baseline(dir: &Path, bytes: &[u8]) -> PathBuf {
+        let path = dir.join("regression-baseline.json");
+        std::fs::write(&path, bytes).unwrap();
+        path
+    }
+
+    #[test]
+    fn a_flags_save_keeps_a_baseline_with_conflict_markers() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = seed_baseline(dir.path(), CONFLICT_SEED.as_bytes());
+
+        let saved = save_flags_regression_baseline(
+            &path,
+            dir.path(),
+            &sample_flags(),
+            OutputFormat::Human,
+            RegressionArgs::default(),
+        );
+
+        assert!(
+            saved.is_err(),
+            "a partial save must stop on a file it cannot parse"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), CONFLICT_SEED.as_bytes());
+    }
+
+    #[test]
+    fn a_flags_save_keeps_a_baseline_of_a_newer_schema() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = seed_baseline(dir.path(), NEWER_SCHEMA_SEED.as_bytes());
+
+        let saved = save_flags_regression_baseline(
+            &path,
+            dir.path(),
+            &sample_flags(),
+            OutputFormat::Human,
+            RegressionArgs::default(),
+        );
+
+        assert!(saved.is_err(), "a partial save must stop on a newer schema");
+        assert_eq!(std::fs::read(&path).unwrap(), NEWER_SCHEMA_SEED.as_bytes());
+    }
+
+    #[test]
+    fn a_flags_save_merges_into_a_current_baseline() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = seed_baseline(
+            dir.path(),
+            br#"{"schema_version":3,"fallow_version":"0.0.0","timestamp":"t","dead_code":{"total_findings":7}}"#,
+        );
+
+        save_flags_regression_baseline(
+            &path,
+            dir.path(),
+            &sample_flags(),
+            OutputFormat::Human,
+            RegressionArgs::default(),
+        )
+        .unwrap();
+        let loaded = load_regression_baseline(&path, OutputFormat::Human).unwrap();
+
+        assert_eq!(loaded.schema_version, REGRESSION_SCHEMA_VERSION);
+        assert_eq!(
+            loaded
+                .dead_code
+                .expect("finding counts kept")
+                .total_findings,
+            7
+        );
+        assert!(loaded.flags.is_some());
+    }
+
+    #[test]
+    fn a_flags_save_creates_a_missing_baseline() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("regression-baseline.json");
+
+        save_flags_regression_baseline(
+            &path,
+            dir.path(),
+            &sample_flags(),
+            OutputFormat::Human,
+            RegressionArgs::default(),
+        )
+        .unwrap();
+        let loaded = load_regression_baseline(&path, OutputFormat::Human).unwrap();
+
+        assert!(loaded.flags.is_some());
+        assert!(loaded.dead_code.is_none());
+    }
+
+    #[test]
+    fn an_finding_count_save_replaces_a_baseline_that_does_not_parse() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = seed_baseline(dir.path(), CONFLICT_SEED.as_bytes());
+        let counts = sample_check_counts();
+
+        save_regression_baseline(&path, dir.path(), Some(&counts), None, OutputFormat::Human)
+            .unwrap();
+        let loaded = load_regression_baseline(&path, OutputFormat::Human).unwrap();
+
+        assert_eq!(
+            loaded.dead_code.expect("new finding counts").total_findings,
+            1
+        );
+    }
+
+    #[test]
+    fn an_finding_count_save_keeps_a_baseline_that_it_cannot_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = seed_baseline(dir.path(), &[0xff, 0xfe, 0xfd]);
+        let counts = sample_check_counts();
+
+        let saved =
+            save_regression_baseline(&path, dir.path(), Some(&counts), None, OutputFormat::Human);
+
+        assert!(saved.is_err(), "a save must stop on a file it cannot read");
+        assert_eq!(std::fs::read(&path).unwrap(), [0xff, 0xfe, 0xfd]);
     }
 
     #[test]
@@ -1063,7 +907,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("nested").join("dir").join("baseline.json");
         let counts = CheckCounts {
-            total_issues: 1,
+            total_findings: 1,
             unused_files: 1,
             ..CheckCounts::from_config_baseline(&fallow_config::RegressionBaseline::default())
         };
@@ -1091,154 +935,6 @@ mod tests {
         assert!(result.is_err());
     }
 
-    #[test]
-    fn save_baseline_to_json_config() {
-        let dir = tempfile::tempdir().unwrap();
-        let config_path = dir.path().join(".fallowrc.json");
-        std::fs::write(&config_path, r#"{"entry": ["src/main.ts"]}"#).unwrap();
-
-        let counts = CheckCounts {
-            total_issues: 7,
-            unused_files: 3,
-            unused_exports: 4,
-            ..CheckCounts::from_config_baseline(&fallow_config::RegressionBaseline::default())
-        };
-        save_baseline_to_config(&config_path, &counts, OutputFormat::Human).unwrap();
-
-        let content = std::fs::read_to_string(&config_path).unwrap();
-        assert!(content.contains("\"regression\""));
-        assert!(content.contains("\"totalIssues\": 7"));
-        serde_json::from_str::<serde_json::Value>(&content).unwrap();
-    }
-
-    #[test]
-    fn save_baseline_to_toml_config() {
-        let dir = tempfile::tempdir().unwrap();
-        let config_path = dir.path().join("fallow.toml");
-        std::fs::write(&config_path, "[rules]\nunused-files = \"warn\"\n").unwrap();
-
-        let counts = CheckCounts {
-            total_issues: 7,
-            unused_files: 3,
-            unused_exports: 4,
-            ..CheckCounts::from_config_baseline(&fallow_config::RegressionBaseline::default())
-        };
-        save_baseline_to_config(&config_path, &counts, OutputFormat::Human).unwrap();
-
-        let content = std::fs::read_to_string(&config_path).unwrap();
-        assert!(content.contains("[regression.baseline]"));
-        assert!(content.contains("totalIssues = 7"));
-        assert!(content.contains("[rules]"));
-    }
-
-    #[test]
-    fn save_baseline_to_nonexistent_json_config() {
-        let dir = tempfile::tempdir().unwrap();
-        let config_path = dir.path().join(".fallowrc.json");
-
-        let counts = CheckCounts {
-            total_issues: 1,
-            unused_files: 1,
-            ..CheckCounts::from_config_baseline(&fallow_config::RegressionBaseline::default())
-        };
-        save_baseline_to_config(&config_path, &counts, OutputFormat::Human).unwrap();
-
-        let content = std::fs::read_to_string(&config_path).unwrap();
-        assert!(content.contains("\"regression\""));
-        serde_json::from_str::<serde_json::Value>(&content).unwrap();
-    }
-
-    #[test]
-    fn save_baseline_to_nonexistent_toml_config() {
-        let dir = tempfile::tempdir().unwrap();
-        let config_path = dir.path().join("fallow.toml");
-
-        let counts = CheckCounts {
-            total_issues: 0,
-            ..CheckCounts::from_config_baseline(&fallow_config::RegressionBaseline::default())
-        };
-        save_baseline_to_config(&config_path, &counts, OutputFormat::Human).unwrap();
-
-        let content = std::fs::read_to_string(&config_path).unwrap();
-        assert!(content.contains("[regression.baseline]"));
-        assert!(content.contains("totalIssues = 0"));
-    }
-
-    #[test]
-    fn json_insert_with_trailing_comma() {
-        let config = r#"{
-  "entry": ["src/main.ts"],
-}"#;
-        let result = update_json_regression(config, &sample_baseline()).unwrap();
-        assert!(result.contains("\"regression\""));
-    }
-
-    #[test]
-    fn json_no_closing_brace_returns_error() {
-        let result = update_json_regression("", &sample_baseline());
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn json_nested_regression_object_replaced_correctly() {
-        let config = r#"{
-  "regression": {
-    "baseline": {
-      "totalIssues": 99,
-      "unusedFiles": 10
-    },
-    "tolerance": "5%"
-  },
-  "entry": ["src/main.ts"]
-}"#;
-        let result = update_json_regression(config, &sample_baseline()).unwrap();
-        assert!(!result.contains("99"));
-        assert!(result.contains("\"totalIssues\": 5"));
-        assert!(result.contains("\"entry\""));
-    }
-
-    #[test]
-    fn toml_content_without_trailing_newline() {
-        let config = "[rules]\nunused-files = \"warn\"";
-        let result = update_toml_regression(config, &sample_baseline());
-        assert!(result.contains("[regression.baseline]"));
-        assert!(result.contains("[rules]"));
-    }
-
-    #[test]
-    fn toml_replace_section_not_at_end() {
-        let config = "[regression.baseline]\ntotalIssues = 99\nunusedFiles = 10\n\n[rules]\nunused-files = \"warn\"\n";
-        let result = update_toml_regression(config, &sample_baseline());
-        assert!(!result.contains("99"));
-        assert!(result.contains("totalIssues = 5"));
-        assert!(result.contains("[rules]"));
-        assert!(result.contains("unused-files = \"warn\""));
-    }
-
-    #[test]
-    fn toml_replace_section_at_end() {
-        let config =
-            "[rules]\nunused-files = \"warn\"\n\n[regression.baseline]\ntotalIssues = 99\n";
-        let result = update_toml_regression(config, &sample_baseline());
-        assert!(!result.contains("99"));
-        assert!(result.contains("totalIssues = 5"));
-        assert!(result.contains("[rules]"));
-    }
-
-    #[test]
-    fn find_json_key_multiple_same_keys() {
-        let content = r#"{"foo": 1, "bar": {"foo": 2}}"#;
-        let pos = find_json_key(content, "foo").unwrap();
-        assert_eq!(pos, 1);
-    }
-
-    #[test]
-    fn find_json_key_in_nested_comment_then_real() {
-        let content = "{\n  // \"entry\": old\n  /* \"entry\": also old */\n  \"entry\": []\n}";
-        let pos = find_json_key(content, "entry").unwrap();
-        assert!(content[pos..].starts_with("\"entry\": []"));
-    }
-
     fn make_opts(
         fail: bool,
         tolerance: Tolerance,
@@ -1248,6 +944,7 @@ mod tests {
         RegressionOpts {
             fail_on_regression: fail,
             tolerance,
+            args: RegressionArgs::default(),
             regression_baseline_file: baseline_file,
             save_target: SaveRegressionTarget::None,
             scoped,
@@ -1261,7 +958,7 @@ mod tests {
         let results = AnalysisResults::default();
         let opts = make_opts(false, Tolerance::Absolute(0), false, None);
         let config_baseline = fallow_config::RegressionBaseline {
-            total_issues: 5,
+            total_findings: 5,
             ..Default::default()
         };
         let outcome = compare_check_regression(&results, &opts, Some(&config_baseline)).unwrap();
@@ -1270,35 +967,24 @@ mod tests {
 
     #[test]
     fn compare_returns_skipped_when_scoped() {
+        // A skipped comparison sets a process-wide flag that changes exit_code
+        // between JSON renders in parallel tests (https://github.com/fallow-rs/fallow/issues/6555).
+        if !crate::isolated_test::is_isolated_child(
+            "regression::baseline::tests::compare_returns_skipped_when_scoped",
+        ) {
+            return;
+        }
+
+        assert!(!crate::requests::run_incomplete());
         let results = AnalysisResults::default();
         let opts = make_opts(true, Tolerance::Absolute(0), true, None);
         let config_baseline = fallow_config::RegressionBaseline {
-            total_issues: 5,
+            total_findings: 5,
             ..Default::default()
         };
         let outcome = compare_check_regression(&results, &opts, Some(&config_baseline)).unwrap();
         assert!(matches!(outcome, Some(RegressionOutcome::Skipped { .. })));
-    }
-
-    #[test]
-    fn compare_pass_with_config_baseline() {
-        let results = AnalysisResults::default(); // 0 issues
-        let opts = make_opts(true, Tolerance::Absolute(0), false, None);
-        let config_baseline = fallow_config::RegressionBaseline {
-            total_issues: 0,
-            ..Default::default()
-        };
-        let outcome = compare_check_regression(&results, &opts, Some(&config_baseline)).unwrap();
-        match outcome {
-            Some(RegressionOutcome::Pass {
-                baseline_total,
-                current_total,
-            }) => {
-                assert_eq!(baseline_total, 0);
-                assert_eq!(current_total, 0);
-            }
-            other => panic!("expected Pass, got {other:?}"),
-        }
+        assert!(crate::requests::run_incomplete());
     }
 
     #[test]
@@ -1316,7 +1002,7 @@ mod tests {
             }));
         let opts = make_opts(true, Tolerance::Absolute(0), false, None);
         let config_baseline = fallow_config::RegressionBaseline {
-            total_issues: 0,
+            total_findings: 0,
             ..Default::default()
         };
         let outcome = compare_check_regression(&results, &opts, Some(&config_baseline)).unwrap();
@@ -1343,7 +1029,7 @@ mod tests {
             }));
         let opts = make_opts(true, Tolerance::Absolute(5), false, None);
         let config_baseline = fallow_config::RegressionBaseline {
-            total_issues: 0,
+            total_findings: 0,
             ..Default::default()
         };
         let outcome = compare_check_regression(&results, &opts, Some(&config_baseline)).unwrap();
@@ -1355,7 +1041,7 @@ mod tests {
         let results = AnalysisResults::default(); // 0 issues
         let opts = make_opts(true, Tolerance::Absolute(0), false, None);
         let config_baseline = fallow_config::RegressionBaseline {
-            total_issues: 10,
+            total_findings: 10,
             unused_files: 5,
             unused_exports: 5,
             ..Default::default()
@@ -1379,7 +1065,7 @@ mod tests {
         let baseline_path = dir.path().join("baseline.json");
 
         let counts = CheckCounts {
-            total_issues: 5,
+            total_findings: 5,
             unused_files: 5,
             ..CheckCounts::from_config_baseline(&fallow_config::RegressionBaseline::default())
         };
@@ -1407,7 +1093,7 @@ mod tests {
             &baseline_path,
             dir.path(),
             None,
-            Some(&DupesCounts {
+            Some(&DuplicationCounts {
                 clone_groups: 1,
                 duplication_percentage: 1.0,
             }),
@@ -1458,7 +1144,7 @@ mod tests {
 
         let opts = make_opts(true, Tolerance::Absolute(0), false, None);
         let config_baseline = fallow_config::RegressionBaseline {
-            total_issues: 0,
+            total_findings: 0,
             ..Default::default()
         };
         let outcome = compare_check_regression(&results, &opts, Some(&config_baseline)).unwrap();
@@ -1472,25 +1158,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn compare_with_percentage_tolerance() {
-        let mut results = AnalysisResults::default();
-        results
-            .unused_files
-            .push(UnusedFileFinding::with_actions(UnusedFile {
-                path: PathBuf::from("a.ts"),
-            }));
-
-        let opts = make_opts(true, Tolerance::Percentage(50.0), false, None);
-        let config_baseline = fallow_config::RegressionBaseline {
-            total_issues: 10,
-            unused_files: 10,
-            ..Default::default()
-        };
-        let outcome = compare_check_regression(&results, &opts, Some(&config_baseline)).unwrap();
-        assert!(matches!(outcome, Some(RegressionOutcome::Pass { .. })));
-    }
-
     fn write_baseline_with_schema_version(dir: &Path, version: u32) -> PathBuf {
         let path = dir.join("baseline.json");
         let body = format!(
@@ -1498,8 +1165,8 @@ mod tests {
   "schema_version": {version},
   "fallow_version": "3.0.0",
   "timestamp": "2026-05-21T00:00:00Z",
-  "check": {{
-    "total_issues": 0,
+  "dead_code": {{
+    "total_findings": 0,
     "unused_files": 0
   }}
 }}"#
@@ -1525,14 +1192,6 @@ mod tests {
     }
 
     #[test]
-    fn load_accepts_current_schema_version() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = write_baseline_with_schema_version(dir.path(), REGRESSION_SCHEMA_VERSION);
-        let loaded = load_regression_baseline(&path, OutputFormat::Human).unwrap();
-        assert_eq!(loaded.schema_version, REGRESSION_SCHEMA_VERSION);
-    }
-
-    #[test]
     fn load_rewrites_missing_schema_version_field_error() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("baseline.json");
@@ -1541,7 +1200,7 @@ mod tests {
             r#"{
   "fallow_version": "1.0.0",
   "timestamp": "2026-05-21T00:00:00Z",
-  "check": {}
+  "dead_code": {}
 }"#,
         )
         .unwrap();
@@ -1556,7 +1215,7 @@ mod tests {
             1,
             99,
             "3.0.0",
-            "dead-code",
+            check_command("dead-code"),
         );
         assert!(msg.contains("schema_version 99"));
         assert!(msg.contains("expects 1"));
@@ -1570,53 +1229,33 @@ mod tests {
 
     #[test]
     fn format_schema_mismatch_error_actual_zero_special_case() {
+        use clap::Parser as _;
+        let cli = crate::cli_args::Cli::try_parse_from(["fallow", "--config", "ci.json"]).unwrap();
         let msg = format_schema_mismatch_error(
             Path::new("/repo/.fallow-baseline.json"),
             1,
             0,
             "2.0.0",
-            "dead-code",
+            BaselineCommand::Check {
+                name: Some("dead-code"),
+                mode: fallow_types::semantic::SemanticAnalysisMode::TypeAware,
+                args: RegressionArgs::from(&cli),
+            },
         );
         assert!(msg.contains("predate"));
         assert!(msg.contains("fallow 2.0.0"));
         assert!(
-            msg.contains("fallow dead-code --save-regression-baseline /repo/.fallow-baseline.json")
+            msg.contains("fallow dead-code --type-aware --save-regression-baseline /repo/.fallow-baseline.json --config ci.json")
         );
     }
 
     #[test]
     fn format_missing_schema_version_error_includes_regenerate_command() {
-        let msg =
-            format_missing_schema_version_error(Path::new("/repo/baseline.json"), "dead-code");
+        let msg = format_missing_schema_version_error(
+            Path::new("/repo/baseline.json"),
+            check_command("dead-code"),
+        );
         assert!(msg.contains("missing the schema_version field"));
         assert!(msg.contains("fallow dead-code --save-regression-baseline /repo/baseline.json"));
-    }
-
-    #[test]
-    fn regenerate_hints_name_the_architecture_command() {
-        let path = Path::new("/repo/baseline.json");
-        let expected = "fallow architecture --save-regression-baseline /repo/baseline.json";
-        assert!(format_missing_schema_version_error(path, "architecture").contains(expected));
-        assert!(
-            format_schema_mismatch_error(path, 1, 0, "2.0.0", "architecture").contains(expected)
-        );
-        assert!(
-            format_schema_mismatch_error(path, 1, 99, "3.0.0", "architecture").contains(expected)
-        );
-    }
-
-    #[test]
-    fn save_load_preserves_schema_version() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("baseline.json");
-        let counts = CheckCounts {
-            total_issues: 1,
-            unused_files: 1,
-            ..CheckCounts::from_config_baseline(&fallow_config::RegressionBaseline::default())
-        };
-        save_regression_baseline(&path, dir.path(), Some(&counts), None, OutputFormat::Human)
-            .unwrap();
-        let loaded = load_regression_baseline(&path, OutputFormat::Human).unwrap();
-        assert_eq!(loaded.schema_version, REGRESSION_SCHEMA_VERSION);
     }
 }

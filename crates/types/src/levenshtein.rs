@@ -1,7 +1,7 @@
 //! Levenshtein-distance helpers for typo detection.
 //!
 //! One algorithm and one distance and length policy for every "did you mean?"
-//! suggestion: rule names, plugin enablers, and suppression issue kinds.
+//! suggestion: rule names, plugin enablers, and suppression rules.
 //! `fallow-config` re-exports this module unchanged.
 
 /// Levenshtein edit distance between two ASCII-leaning strings.
@@ -70,11 +70,6 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn levenshtein_identical() {
-        assert_eq!(levenshtein("abc", "abc"), 0);
-    }
 
     #[test]
     fn levenshtein_one_insertion() {

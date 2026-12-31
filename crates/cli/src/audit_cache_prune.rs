@@ -1,4 +1,4 @@
-//! `fallow audit-cache prune`: run the audit cache GC policy on demand and
+//! `fallow config cache prune`: run the audit cache GC policy on demand and
 //! report every considered entry.
 //!
 //! The decision logic is [`sweep_reusable_caches_with_report`], the same code
@@ -8,11 +8,15 @@
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use fallow_output::{AuditCachePruneEntry, AuditCachePruneOutput};
+
 use crate::base_worktree::{
-    CacheMaxAgeSource, ResolvedCacheMaxAge, SweepDecision, SweepEntry, SweepMode, SweepPass,
-    SweepScope, SweepSizes, log_sweep_entries, resolve_cache_max_age_with_source,
+    CacheLimitFlags, CacheLimitSource, ResolvedCacheLimits, ResolvedCacheMaxAge, SweepDecision,
+    SweepEntry, SweepMode, SweepPass, SweepReport, SweepScope, SweepSizes,
+    apply_reusable_cache_size_cap, log_sweep_entries, resolve_cache_limits,
     sweep_reusable_caches_with_report,
 };
+use crate::report::sink::outln;
 use crate::report::{format_bytes, plural};
 use crate::{emit_input_error, report};
 
@@ -21,19 +25,29 @@ pub struct AuditCachePruneOptions<'a> {
     pub config_path: Option<&'a PathBuf>,
     pub allow_remote_extends: bool,
     pub dry_run: bool,
-    pub max_age_days: Option<u32>,
+    pub limits: CacheLimitFlags,
     pub output: fallow_config::OutputFormat,
     pub json_style: crate::json_style::JsonStyle,
     pub quiet: bool,
 }
 
+impl From<crate::cli_args::AuditCachePruneLimitArgs> for CacheLimitFlags {
+    fn from(args: crate::cli_args::AuditCachePruneLimitArgs) -> Self {
+        Self {
+            max_age_days: args.max_age_days,
+            max_size_mb: args.max_size_mb,
+        }
+    }
+}
+
 pub fn run_audit_cache_prune(opts: &AuditCachePruneOptions<'_>) -> ExitCode {
-    let resolved = resolve_cache_max_age_with_source(
+    let limits = resolve_cache_limits(
         opts.root,
         opts.config_path,
         opts.allow_remote_extends,
-        opts.max_age_days,
+        opts.limits,
     );
+    let resolved = limits.age;
     let scan_root = std::env::temp_dir();
     if let Err(error) = std::fs::read_dir(&scan_root) {
         return emit_input_error(
@@ -49,18 +63,24 @@ pub fn run_audit_cache_prune(opts: &AuditCachePruneOptions<'_>) -> ExitCode {
     } else {
         SweepMode::Apply
     };
-    let mut report = sweep_reusable_caches_with_report(
-        opts.root,
-        resolved.max_age,
-        &scan_root,
-        mode,
-        SweepSizes::Measure,
-        SweepScope::All,
-    );
+    let cache_dir = project_cache_dir(opts);
+    let mut report = SweepReport::default();
+    for dir in fallow_engine::audit_snapshot_dir::audit_snapshot_scan_dirs() {
+        let part = sweep_reusable_caches_with_report(
+            opts.root,
+            resolved.max_age,
+            &dir,
+            mode,
+            SweepSizes::Measure,
+            SweepScope::All,
+        );
+        report.entries.extend(part.entries);
+    }
+    apply_reusable_cache_size_cap(opts.root, &mut report, limits.size.max_bytes, mode);
     report
         .entries
         .extend(crate::audit::sweep_base_snapshot_cache(
-            &project_cache_dir(opts),
+            fallow_io::path_guard::CacheTarget::new(opts.root, &cache_dir),
             resolved.max_age,
             mode,
             std::time::SystemTime::now(),
@@ -68,45 +88,47 @@ pub fn run_audit_cache_prune(opts: &AuditCachePruneOptions<'_>) -> ExitCode {
     report
         .entries
         .sort_by(|left, right| left.path.cmp(&right.path));
+    // Each scan also visits the Git-registered entries of the repository.
+    report
+        .entries
+        .dedup_by(|left, right| left.path == right.path);
     log_sweep_entries(&report, mode, resolved.max_age);
 
     let counts = PruneCounts::tally(&report.entries);
     if matches!(opts.output, fallow_config::OutputFormat::Json) {
         // `--quiet` never suppresses the JSON envelope (`emit_report_json`
-        // precedent shared with `audit-cache remove`).
-        return emit_prune_json(opts, &scan_root, &resolved, &report.entries, &counts);
+        // precedent shared with `config cache clear`).
+        return emit_prune_json(opts, &scan_root, &limits, &report.entries, &counts);
     }
     if !opts.quiet {
-        print_prune_human(opts, &scan_root, &resolved, &report.entries, &counts);
+        print_prune_human(opts, &scan_root, &limits, &report.entries, &counts);
     }
     ExitCode::SUCCESS
 }
 
 /// The project cache directory that holds the base-snapshot files, resolved
 /// like the analysis commands do: `FALLOW_CACHE_DIR`, then `cache.dir`, then
-/// `<root>/.fallow`. A relative path resolves from the root. A config that
-/// does not load gives the default, so prune never fails on a bad config.
+/// `<root>/.fallow`. A relative path resolves from the root, and a `cache.dir`
+/// outside the project is ignored. A config that does not load gives the
+/// default, so prune never fails on a bad config.
 fn project_cache_dir(opts: &AuditCachePruneOptions<'_>) -> PathBuf {
-    let configured = fallow_config::cache_dir_env_override().or_else(|| {
-        let load_options = fallow_config::ConfigLoadOptions {
-            allow_remote_extends: opts.allow_remote_extends,
-        };
-        let config = match opts.config_path {
-            Some(path) => fallow_config::FallowConfig::load_with_options(path, load_options).ok(),
-            None => {
-                fallow_config::FallowConfig::find_and_load_with_options(opts.root, load_options)
-                    .ok()
-                    .flatten()
-                    .map(|(config, _)| config)
-            }
-        };
-        config.and_then(|config| config.cache.dir)
-    });
-    match configured {
-        Some(dir) if dir.is_absolute() => dir,
-        Some(dir) => opts.root.join(dir),
-        None => opts.root.join(".fallow"),
+    if let Some(dir) = fallow_config::EnvSnapshot::capture().cache_dir() {
+        return opts.root.join(dir);
     }
+    let env = fallow_config::EnvSnapshot::capture();
+    let code_trust = crate::run_inputs::resolved_cli_code_config_trust(None, &env);
+    let options = fallow_engine::project_config::ConfigFileOptions::new(
+        opts.allow_remote_extends,
+        code_trust,
+        &env,
+    );
+    let configured = crate::runtime_support::loaded_config(
+        opts.root,
+        opts.config_path.map(PathBuf::as_path),
+        options,
+    )
+    .and_then(|config| config.cache.dir);
+    fallow_config::config_cache_dir(opts.root, configured)
 }
 
 /// Aggregate decision counts. `removed + kept + skipped + failed == found ==
@@ -173,68 +195,71 @@ impl PruneCounts {
 fn emit_prune_json(
     opts: &AuditCachePruneOptions<'_>,
     scan_root: &Path,
-    resolved: &ResolvedCacheMaxAge,
+    limits: &ResolvedCacheLimits,
     entries: &[SweepEntry],
     counts: &PruneCounts,
 ) -> ExitCode {
-    let entries_json: Vec<serde_json::Value> = entries
+    let entries = entries
         .iter()
-        .map(|entry| {
-            serde_json::json!({
-                "path": entry.path,
-                "pass": entry.pass.as_str(),
-                "disposition": entry.disposition.decision().as_str(),
-                "reason": entry.disposition.reason(),
-                "age_days": entry.age_days,
-                "size_bytes": entry.size_bytes,
-                "owner_root": entry.owner_root.as_deref().map(sanitize_owner_path),
-            })
+        .map(|entry| AuditCachePruneEntry {
+            path: entry.path.clone(),
+            pass: entry.pass,
+            disposition: entry.disposition.decision(),
+            reason: entry.disposition.reason(),
+            age_days: entry.age_days,
+            size_bytes: entry.size_bytes,
+            owner_root: entry.owner_root.as_deref().map(sanitize_owner_path),
         })
         .collect();
-    let value = serde_json::json!({
-        "kind": "audit-cache-prune",
-        "schema_version": 1,
-        "command": "audit-cache prune",
-        "root": opts.root,
-        "scan_root": scan_root,
-        "dry_run": opts.dry_run,
-        "max_age_days": resolved.days,
-        "max_age_source": resolved.source.as_str(),
-        "entries": entries_json,
-        "found": counts.found,
-        "removed": counts.removed,
-        "kept": counts.kept,
-        "skipped": counts.skipped,
-        "failed": counts.failed,
-        "deregistered": counts.deregistered,
-        "complete": counts.complete(),
-        "reclaimed_bytes": counts.reclaimed_bytes,
-    });
-    report::emit_report_json(&value, "audit cache prune", opts.json_style)
+    let value = AuditCachePruneOutput {
+        command: "cache prune",
+        root: opts.root.to_path_buf(),
+        scan_root: scan_root.to_path_buf(),
+        dry_run: opts.dry_run,
+        max_age_days: limits.age.days,
+        max_age_source: limits.age.source,
+        max_size_mb: limits.size.mb,
+        max_size_source: limits.size.source,
+        entries,
+        found: counts.found,
+        removed: counts.removed,
+        kept: counts.kept,
+        skipped: counts.skipped,
+        failed: counts.failed,
+        deregistered: counts.deregistered,
+        complete: counts.complete(),
+        reclaimed_bytes: counts.reclaimed_bytes,
+    };
+    report::emit_kind_json(
+        &value,
+        "audit-cache-prune",
+        opts.json_style,
+        crate::exit_codes::EXIT_OK,
+    )
 }
 
 fn print_prune_human(
     opts: &AuditCachePruneOptions<'_>,
     scan_root: &Path,
-    resolved: &ResolvedCacheMaxAge,
+    limits: &ResolvedCacheLimits,
     entries: &[SweepEntry],
     counts: &PruneCounts,
 ) {
     if entries.is_empty() {
-        println!(
+        outln!(
             "audit cache prune: no cache entries found in {}",
             scan_root.display()
         );
         return;
     }
-    println!("{}", header_line(scan_root, resolved));
+    outln!("{}", header_line(scan_root, limits));
     for entry in entries {
         // Lock-only leftovers can number in the thousands (issue #2169); they
         // collapse into one trailing count line instead of one row each.
         if matches!(entry.disposition.reason(), "lock-only" | "orphaned-lock") {
             continue;
         }
-        println!("{}", entry_row(entry, opts.dry_run));
+        outln!("{}", entry_row(entry, opts.dry_run));
     }
     if counts.lock_reclaimed > 0 {
         let verb = if opts.dry_run {
@@ -243,15 +268,15 @@ fn print_prune_human(
             "removed"
         };
         let s = plural(counts.lock_reclaimed);
-        println!(
-            "  {verb} {} lock sidecar{s} with no cache",
+        outln!(
+            "  {verb} {} lock file{s} with no cache",
             counts.lock_reclaimed,
         );
     }
     if counts.lock_only > 0 {
         let s = plural(counts.lock_only);
-        println!(
-            "  {} lock sidecar{s} with no cache remain (harmless)",
+        outln!(
+            "  {} lock file{s} with no cache remain (harmless)",
             counts.lock_only,
         );
     }
@@ -261,8 +286,8 @@ fn print_prune_human(
         } else {
             "entries"
         };
-        println!(
-            "  kept {} {plural_entries} owned by other live projects; run `fallow audit-cache remove --root <path> --yes` in a project to clear its own cache",
+        outln!(
+            "  kept {} {plural_entries} owned by other live projects; run `fallow config cache clear --root <path> --yes` in a project to clear its own cache",
             counts.owner_live,
         );
     }
@@ -273,7 +298,7 @@ fn print_prune_human(
             "deregistered"
         };
         let s = plural(counts.deregistered);
-        println!(
+        outln!(
             "  {verb} {} legacy git registration{s}; the cache stays warm on disk (not counted as reclaimed)",
             counts.deregistered,
         );
@@ -288,32 +313,50 @@ fn print_prune_human(
     let lock_entries = counts.lock_only + counts.lock_reclaimed;
     let found = counts.found - lock_entries;
     let plural_entries = if found == 1 { "entry" } else { "entries" };
-    println!(
+    outln!(
         "{verb} {} across {} of {found} {plural_entries}",
         format_bytes(counts.reclaimed_bytes),
         counts.removed - counts.lock_reclaimed,
     );
 }
 
-fn header_line(scan_root: &Path, resolved: &ResolvedCacheMaxAge) -> String {
+fn header_line(scan_root: &Path, limits: &ResolvedCacheLimits) -> String {
     let scan_root = scan_root.display();
+    let age = age_header(&limits.age);
+    let size = if limits.size.max_bytes.is_none() {
+        // With both limits off, only orphaned entries are reclaimed.
+        if limits.age.max_age.is_none() {
+            return format!(
+                "audit cache prune ({age}; size cap disabled; reclaiming orphaned entries only) in {scan_root}"
+            );
+        }
+        "size cap disabled".to_string()
+    } else {
+        format!(
+            "size cap {} MiB per repository from {}",
+            limits.size.mb,
+            limits.size.source.as_str()
+        )
+    };
+    format!("audit cache prune ({age}; {size}) in {scan_root}")
+}
+
+fn age_header(resolved: &ResolvedCacheMaxAge) -> String {
     if resolved.max_age.is_none() {
         // `git gc --prune=now` trains the opposite expectation for `0`, so the
-        // disabled case says exactly what still happens.
+        // disabled case names the setting that disabled it.
         let zero_source = match resolved.source {
-            CacheMaxAgeSource::Flag => "--max-age-days 0",
-            CacheMaxAgeSource::Env => "FALLOW_AUDIT_CACHE_MAX_AGE_DAYS=0",
+            CacheLimitSource::Flag => "--max-age-days 0",
+            CacheLimitSource::Env => "FALLOW_AUDIT_CACHE_MAX_AGE_DAYS=0",
             // The built-in default is 30, never 0.
-            CacheMaxAgeSource::Config | CacheMaxAgeSource::Default => "audit.cacheMaxAgeDays 0",
+            CacheLimitSource::Config | CacheLimitSource::Default => "audit.cacheMaxAgeDays 0",
         };
-        return format!(
-            "audit cache prune (age-based reclaim disabled by {zero_source}; reclaiming orphaned entries only) in {scan_root}"
-        );
+        return format!("age-based reclaim disabled by {zero_source}");
     }
     format!(
-        "audit cache prune (threshold {}d from {}) in {scan_root}",
+        "threshold {}d from {}",
         resolved.days,
-        resolved.source.as_str(),
+        resolved.source.as_str()
     )
 }
 
@@ -360,11 +403,16 @@ fn entry_row(entry: &SweepEntry, dry_run: bool) -> String {
                 segments.push("owner missing".to_string());
             }
         }
-        "orphaned-sidecars" => segments.push("orphaned sidecars".to_string()),
+        "orphaned-sidecars" => segments.push("orphaned marker files".to_string()),
         "legacy-registered" => segments.push("legacy git registration".to_string()),
         "over-capacity" => {
             push_age(&mut segments, entry);
-            segments.push("beyond the newest-snapshots cap".to_string());
+            let cap = if entry.pass == SweepPass::Snapshot {
+                "beyond the newest-snapshots cap"
+            } else {
+                "beyond the size cap"
+            };
+            segments.push(cap.to_string());
         }
         "legacy-deregistered" => {
             segments.push("legacy git registration; cache stays warm on disk".to_string());

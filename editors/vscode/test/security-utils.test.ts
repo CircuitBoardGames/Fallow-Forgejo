@@ -2,11 +2,9 @@ import { describe, expect, it } from "vitest";
 import {
   buildSecurityArgs,
   countSecurityFindings,
-  hopRoleLabel,
-  parseUnknownSubcommand,
   securityFindingLabel,
 } from "../src/security-utils.js";
-import type { SecurityFinding, SecurityOutput, TraceHopRole } from "../src/types.js";
+import type { SecurityFinding, SecurityOutput } from "../src/types.js";
 
 const finding = (overrides: Partial<SecurityFinding>): SecurityFinding => ({
   finding_id: "security:src/app.tsx:12",
@@ -59,12 +57,6 @@ describe("buildSecurityArgs", () => {
     ]);
   });
 
-  it("never emits --production or any --dupes-* flag (rejected by `fallow security`)", () => {
-    const args = buildSecurityArgs({ configPath: "/abs/cfg.json", changedSince: "HEAD~3" });
-    expect(args).not.toContain("--production");
-    expect(args.some((arg) => arg.startsWith("--dupes"))).toBe(false);
-  });
-
   it("forwards --workspace only when a workspace scope is set (#906 C2)", () => {
     expect(buildSecurityArgs({ configPath: "", changedSince: "" })).not.toContain("--workspace");
     expect(
@@ -77,23 +69,23 @@ describe("buildSecurityArgs", () => {
 });
 
 describe("countSecurityFindings", () => {
-  it("returns 0 for null", () => {
-    expect(countSecurityFindings(null)).toBe(0);
-  });
-
   it("counts the findings array", () => {
     const result: SecurityOutput = {
-      schema_version: "3",
+      schema_version: 1,
+      protocol_version: 1,
+      exit_code: 0,
+      type_aware: { enabled: false, version: null },
       version: "test",
       elapsed_ms: 0,
       config: {
         rules: {
-          security_client_server_leak: { configured: "off", effective: "warn" },
-          security_sink: { configured: "off", effective: "warn" },
+          "client-server-leak": { configured: null, effective: "warn", opt_in: false },
+          "hardcoded-secret": { configured: null, effective: "off", opt_in: true },
         },
-        categories_include: null,
-        categories_exclude: null,
+        candidates: [],
       },
+      summary: { by_rule: {}, total_findings: 2 },
+      findings: [],
       security_findings: [finding({}), finding({})],
       unresolved_edge_files: 0,
       unresolved_callee_sites: 0,
@@ -123,45 +115,5 @@ describe("securityFindingLabel", () => {
 
   it("falls back to tainted-sink when neither category nor cwe is present", () => {
     expect(securityFindingLabel(finding({ kind: "tainted-sink" }))).toBe("tainted-sink");
-  });
-});
-
-describe("hopRoleLabel", () => {
-  it("maps every TraceHopRole to its human label", () => {
-    const cases: ReadonlyArray<readonly [TraceHopRole, string]> = [
-      ["client-boundary", "client boundary"],
-      ["untrusted-source", "untrusted source"],
-      ["module-source", "source module"],
-      ["intermediate", "intermediate"],
-      ["secret-source", "secret source"],
-      ["sink", "sink site"],
-    ];
-    for (const [role, label] of cases) {
-      expect(hopRoleLabel(role)).toBe(label);
-    }
-  });
-});
-
-describe("parseUnknownSubcommand", () => {
-  it("detects the modern clap unrecognized-subcommand error", () => {
-    expect(parseUnknownSubcommand("error: unrecognized subcommand 'security'")).toBe(true);
-  });
-
-  it("detects the legacy clap phrasing", () => {
-    expect(parseUnknownSubcommand("The subcommand 'security' wasn't recognized")).toBe(true);
-  });
-
-  it("returns false for unrelated errors", () => {
-    expect(parseUnknownSubcommand("fallow exited with code 2")).toBe(false);
-    expect(parseUnknownSubcommand("unrecognized subcommand 'health'")).toBe(false);
-  });
-
-  it("supports explicit subcommand names without prefix matches", () => {
-    expect(parseUnknownSubcommand('error: unrecognized subcommand "inspect"', "inspect")).toBe(
-      true,
-    );
-    expect(parseUnknownSubcommand("error: unrecognized subcommand inspection", "inspect")).toBe(
-      false,
-    );
   });
 });

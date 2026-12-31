@@ -2,13 +2,14 @@
 
 use std::path::{Path, PathBuf};
 
-use fallow_config::ResolvedConfig;
+use fallow_config::{ResolvedConfig, Severity};
 use fallow_output::{
     ComplexityViolation, CoverageGaps, HotspotEntry, LargeFunctionEntry, RefactoringTarget,
 };
 use fallow_types::discover::DiscoveredFile;
 use rustc_hash::FxHashSet;
 
+use super::coverage_settings::coverage_gap_severity;
 use super::scoring;
 
 /// Drop complexity findings whose function body span does NOT overlap any
@@ -29,15 +30,41 @@ pub(super) fn filter_complexity_findings_by_diff(
     root: &Path,
 ) {
     findings.retain(|finding| {
-        let Some(rel) = diff_index.key_for(&finding.path, root) else {
-            return true;
-        };
-        diff_index.range_overlaps_added(
-            &rel,
-            u64::from(finding.line),
-            finding_body_end_line(finding.line, finding.line_count),
+        unit_overlaps_diff(
+            diff_index,
+            root,
+            (&finding.path, finding.line, finding.line_count),
         )
     });
+}
+
+/// Whether the diff adds a line in the body of a unit, given as its path,
+/// start line and line count. A path outside the diff root is kept.
+pub(super) fn unit_overlaps_diff(
+    diff_index: &fallow_output::DiffIndex,
+    root: &Path,
+    (path, line, line_count): (&Path, u32, u32),
+) -> bool {
+    let Some(rel) = diff_index.key_for(path, root) else {
+        return true;
+    };
+    diff_index.range_overlaps_added(
+        &rel,
+        u64::from(line),
+        finding_body_end_line(line, line_count),
+    )
+}
+
+/// Return true when `diff_index` touches `path` or cannot resolve a key for it.
+pub(super) fn diff_keeps_path(
+    diff_index: &fallow_output::DiffIndex,
+    path: &Path,
+    root: &Path,
+) -> bool {
+    match diff_index.key_for(path, root) {
+        Some(rel) => diff_index.touches_file(&rel),
+        None => true,
+    }
 }
 
 /// Drop hotspot entries whose file is not touched by the supplied diff.
@@ -46,10 +73,7 @@ pub(super) fn filter_hotspots_by_diff(
     diff_index: &fallow_output::DiffIndex,
     root: &Path,
 ) {
-    hotspots.retain(|hotspot| match diff_index.key_for(&hotspot.path, root) {
-        Some(rel) => diff_index.touches_file(&rel),
-        None => true,
-    });
+    hotspots.retain(|hotspot| diff_keeps_path(diff_index, &hotspot.path, root));
 }
 
 /// Drop refactoring targets whose file is not touched by the diff.
@@ -87,7 +111,7 @@ pub(super) fn collect_candidate_paths(
     files: &[DiscoveredFile],
     config: &ResolvedConfig,
     changed_files: Option<&FxHashSet<PathBuf>>,
-    ws_roots: Option<&[PathBuf]>,
+    ws_roots: Option<&crate::workspace_scope::WorkspaceScope>,
     ignore_set: &globset::GlobSet,
 ) -> FxHashSet<PathBuf> {
     let capacity = changed_files.map_or(files.len(), |changed| files.len().min(changed.len()));
@@ -118,7 +142,7 @@ fn path_in_health_scope(
     path: &Path,
     config: &ResolvedConfig,
     changed_files: Option<&FxHashSet<PathBuf>>,
-    ws_roots: Option<&[PathBuf]>,
+    ws_roots: Option<&crate::workspace_scope::WorkspaceScope>,
     ignore_set: &globset::GlobSet,
 ) -> bool {
     if let Some(changed) = changed_files
@@ -127,7 +151,7 @@ fn path_in_health_scope(
         return false;
     }
     if let Some(ws) = ws_roots
-        && !ws.iter().any(|root| path.starts_with(root))
+        && !ws.contains(path)
     {
         return false;
     }
@@ -145,23 +169,38 @@ pub(super) fn filter_coverage_gaps(
     runtime_paths: &mut Vec<PathBuf>,
     config: &ResolvedConfig,
     changed_files: Option<&FxHashSet<PathBuf>>,
-    ws_roots: Option<&[PathBuf]>,
+    ws_roots: Option<&crate::workspace_scope::WorkspaceScope>,
     ignore_set: &globset::GlobSet,
 ) {
-    runtime_paths
-        .retain(|path| path_in_health_scope(path, config, changed_files, ws_roots, ignore_set));
-    coverage_gaps.files.retain(|item| {
-        path_in_health_scope(&item.file.path, config, changed_files, ws_roots, ignore_set)
+    // An `off` override exempts the file as the file suppression comment
+    // does: the file also leaves the file coverage ratio.
+    let keep = |path: &Path, export| {
+        path_in_health_scope(path, config, changed_files, ws_roots, ignore_set)
+            && coverage_gap_severity(config, path, export) != Severity::Off
+    };
+    runtime_paths.retain(|path| keep(path, false));
+    let level = |path: &Path, export| {
+        use fallow_types::output_dead_code::EffectiveSeverity;
+        if !path_in_health_scope(path, config, changed_files, ws_roots, ignore_set) {
+            return None;
+        }
+        match coverage_gap_severity(config, path, export) {
+            Severity::Off => None,
+            Severity::Warn => Some(EffectiveSeverity::Warn),
+            Severity::Error => Some(EffectiveSeverity::Error),
+        }
+    };
+    coverage_gaps.files.retain_mut(|item| {
+        item.effective_severity = level(&item.file.path, false);
+        item.effective_severity.is_some()
     });
-    coverage_gaps.exports.retain(|item| {
-        path_in_health_scope(
-            &item.export.path,
-            config,
-            changed_files,
-            ws_roots,
-            ignore_set,
-        )
+    coverage_gaps.exports.retain_mut(|item| {
+        item.effective_severity = level(&item.export.path, true);
+        item.effective_severity.is_some()
     });
+    coverage_gaps
+        .mocked_seams
+        .retain(|item| keep(&item.seam.importer, false));
 
     runtime_paths.sort();
     runtime_paths.dedup();
@@ -174,6 +213,7 @@ pub(super) fn filter_coverage_gaps(
         covered_files,
         untested_files,
         coverage_gaps.exports.len(),
+        coverage_gaps.mocked_seams.len(),
     );
 }
 

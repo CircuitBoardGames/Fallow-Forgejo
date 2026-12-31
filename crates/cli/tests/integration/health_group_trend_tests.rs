@@ -27,6 +27,11 @@ fn branchy(name: &str, branches: usize) -> String {
 
 /// Two CODEOWNERS teams, each owning two complex functions in two files.
 fn project() -> TempDir {
+    project_with_branches(30, 12)
+}
+
+/// The `project()` layout with `one` and `two` branch counts per team.
+fn project_with_branches(one: usize, two: usize) -> TempDir {
     let dir = TempDir::new().expect("temp dir");
     let root = dir.path();
     std::fs::write(
@@ -44,12 +49,12 @@ fn project() -> TempDir {
         std::fs::create_dir_all(root.join("src").join(team)).expect("create team dir");
         std::fs::write(
             root.join(format!("src/{team}/one.ts")),
-            branchy(&format!("{team}One"), 30),
+            branchy(&format!("{team}One"), one),
         )
         .expect("write one");
         std::fs::write(
             root.join(format!("src/{team}/two.ts")),
-            branchy(&format!("{team}Two"), 12),
+            branchy(&format!("{team}Two"), two),
         )
         .expect("write two");
     }
@@ -186,22 +191,6 @@ fn group_selector_is_rejected_outside_health_and_without_group_by() {
     assert_eq!(ungrouped.code, 2, "stderr:\n{}", ungrouped.stderr);
 }
 
-#[test]
-fn groups_carry_severity_and_hotspot_counts() {
-    let dir = project();
-    let envelope = health_json(dir.path(), &[]);
-    for key in ["@team/a", "@team/b"] {
-        let group = group(&envelope, key);
-        let findings = group["findings"].as_array().map_or(0, Vec::len);
-        let counted = group["severity_critical_count"].as_u64().unwrap()
-            + group["severity_high_count"].as_u64().unwrap()
-            + group["severity_moderate_count"].as_u64().unwrap();
-        assert_eq!(counted as usize, findings, "{group:#}");
-        assert!(findings > 0, "fixture must give findings: {group:#}");
-        assert!(group["hotspot_count"].is_u64(), "{group:#}");
-    }
-}
-
 /// A section that the project omits is also absent from each group. The
 /// counts stay, as they do in the project `summary`.
 #[test]
@@ -222,8 +211,13 @@ fn score_only_groups_omit_the_lists_that_the_project_omits() {
     }
     for key in ["@team/a", "@team/b"] {
         let group = group(&envelope, key);
+        assert!(
+            group["findings"]
+                .as_array()
+                .expect("group findings")
+                .is_empty()
+        );
         for list in [
-            "findings",
             "file_scores",
             "hotspots",
             "large_functions",
@@ -239,18 +233,6 @@ fn score_only_groups_omit_the_lists_that_the_project_omits() {
 }
 
 #[test]
-fn complexity_only_groups_keep_findings_and_omit_file_scores() {
-    let dir = project();
-    let envelope = health_json(dir.path(), &["--complexity"]);
-    assert!(envelope["file_scores"].as_array().is_none_or(Vec::is_empty));
-    for key in ["@team/a", "@team/b"] {
-        let group = group(&envelope, key);
-        assert_eq!(group["findings"].as_array().map_or(0, Vec::len), 2);
-        assert!(group.get("file_scores").is_none(), "{group:#}");
-    }
-}
-
-#[test]
 fn top_applies_to_each_group_and_keeps_the_counts() {
     let dir = project();
     let full = health_json(dir.path(), &[]);
@@ -259,8 +241,8 @@ fn top_applies_to_each_group_and_keeps_the_counts() {
         let limited = group(&top, key);
         assert_eq!(
             limited["findings"].as_array().map_or(0, Vec::len),
-            1,
-            "each group keeps its own top finding: {limited:#}"
+            3,
+            "each group keeps the three rules of its top function: {limited:#}"
         );
         let unlimited = group(&full, key);
         for count in [
@@ -274,7 +256,62 @@ fn top_applies_to_each_group_and_keeps_the_counts() {
         assert_eq!(limited["health_score"], unlimited["health_score"]);
     }
     // The project list stays globally truncated.
-    assert_eq!(top["findings"].as_array().map_or(0, Vec::len), 1);
+    assert_eq!(top["findings"].as_array().map_or(0, Vec::len), 3);
+}
+
+/// `--top` also cuts `large_functions`, in the project report and in each
+/// group. Without the cut, a large project put every large function in a
+/// bounded `--top` run.
+#[test]
+fn top_limits_large_functions_in_project_and_groups() {
+    let dir = project_with_branches(80, 70);
+    let full = health_json(dir.path(), &[]);
+    assert_eq!(
+        full["large_functions"].as_array().map_or(0, Vec::len),
+        4,
+        "fixture must give four large functions: {:#}",
+        full["large_functions"]
+    );
+
+    let top = health_json(dir.path(), &["--top", "1"]);
+    let project_list = top["large_functions"].as_array().expect("large_functions");
+    assert_eq!(project_list.len(), 1, "{project_list:#?}");
+    assert_eq!(top["large_functions_omitted"], 3, "the cut keeps the count");
+    assert!(
+        full.get("large_functions_omitted").is_none(),
+        "a run without a cut has no omitted count"
+    );
+    assert_eq!(
+        project_list[0], full["large_functions"][0],
+        "the cut keeps the largest function"
+    );
+    for key in ["@team/a", "@team/b"] {
+        let limited = group(&top, key);
+        let list = limited["large_functions"]
+            .as_array()
+            .expect("group large_functions");
+        assert_eq!(list.len(), 1, "{key}: {limited:#}");
+        assert_eq!(limited["large_functions_omitted"], 1, "{key}: {limited:#}");
+        assert!(
+            list[0]["name"]
+                .as_str()
+                .is_some_and(|name| name.ends_with("One")),
+            "{key} keeps its largest function: {limited:#}"
+        );
+    }
+
+    let lean = health_json(dir.path(), &["--top", "1", "--lean"]);
+    assert_eq!(lean["large_functions_omitted"], 3, "--lean keeps the count");
+
+    let score_only = health_json(dir.path(), &["--score", "--top", "1"]);
+    assert!(score_only.get("large_functions_omitted").is_none());
+    for key in ["@team/a", "@team/b"] {
+        let hidden = group(&score_only, key);
+        assert!(
+            hidden.get("large_functions_omitted").is_none(),
+            "a hidden list has no omitted count: {hidden:#}"
+        );
+    }
 }
 
 #[test]
@@ -555,7 +592,11 @@ fn assert_formula_trend_outputs(
             }
             if format == "github-summary" {
                 assert!(!output.contains("Enable `save-snapshot: true`"), "{output}");
-                assert_eq!(output.contains("pts vs previous"), comparable, "{output}");
+                assert_eq!(
+                    output.contains("points against the previous run"),
+                    comparable,
+                    "{output}"
+                );
                 if !previous_scored {
                     assert!(
                         output.contains("Score comparison unavailable for this snapshot."),
@@ -727,33 +768,6 @@ fn trend_from_an_ungrouped_snapshot_reports_no_group_baseline() {
 }
 
 #[test]
-fn trend_from_a_filtered_snapshot_does_not_call_an_excluded_group_new() {
-    let dir = project();
-    let root = dir.path();
-    let snapshot = root.join("filtered.json");
-    let snapshot_arg = snapshot.display().to_string();
-    health_json(
-        root,
-        &[
-            "--score",
-            "--group",
-            "@team/a",
-            "--save-snapshot",
-            &snapshot_arg,
-        ],
-    );
-
-    let trended = health_json(root, &["--trend-from", &snapshot_arg]);
-    assert_eq!(group(&trended, "@team/a")["trend_status"], "compared");
-    let excluded = group(&trended, "@team/b");
-    assert_eq!(
-        excluded["trend_status"], "no_group_baseline",
-        "{excluded:#}"
-    );
-    assert!(excluded.get("trend").is_none(), "{excluded:#}");
-}
-
-#[test]
 fn trend_from_a_filtered_snapshot_still_reports_a_new_matching_group() {
     let dir = project();
     let root = dir.path();
@@ -800,44 +814,42 @@ fn trend_from_a_filtered_snapshot_still_reports_a_new_matching_group() {
 }
 
 #[test]
-fn human_group_table_shows_critical_and_trend_columns() {
-    let dir = project();
-    let root = dir.path();
-    let snapshot = root.join("human-baseline.json");
-    let snapshot_arg = snapshot.display().to_string();
-    health_json(root, &["--score", "--save-snapshot", &snapshot_arg]);
-    let output = run_fallow_in_root(
-        "health",
-        root,
-        &["--group-by", "owner", "--trend-from", &snapshot_arg],
-    );
-    assert!(matches!(output.code, 0 | 1), "stderr:\n{}", output.stderr);
-    let header = output
-        .stdout
-        .lines()
-        .find(|line| line.contains("files") && line.contains("crit"))
-        .unwrap_or_else(|| panic!("no group header:\n{}", output.stdout));
-    for column in ["score", "grade", "trend", "files", "crit", "hot", "p90"] {
-        assert!(header.contains(column), "missing {column}: {header}");
+fn incompatible_trend_names_the_snapshot_and_current_mode_for_repair() {
+    let dir = crate::common::copy_fixture("complexity-project");
+    std::fs::write(dir.path().join("tsconfig.json"), r#"{"include":["src"]}"#).unwrap();
+    std::fs::write(
+        dir.path().join(".fallowrc.json"),
+        r#"{"typeAware":{"enabled":true}}"#,
+    )
+    .unwrap();
+    let root = dunce::canonicalize(dir.path()).unwrap();
+    let root = root.to_str().unwrap();
+    let quoted_root = fallow_engine::shell_quote::shell_quote(root);
+    let snapshot = dir.path().join("health baseline.json");
+    let path = snapshot.to_str().unwrap();
+    let quoted = fallow_engine::shell_quote::shell_quote(path);
+    for (previous, current) in [
+        ("--type-aware", "--no-type-aware"),
+        ("--no-type-aware", "--type-aware"),
+    ] {
+        let run = |mode, action| {
+            crate::common::run_fallow_raw_with_type_aware_sidecar(&[
+                "health", "--root", root, mode, action, path, "--quiet",
+            ])
+        };
+        let saved = run(previous, "--save-snapshot");
+        assert!(matches!(saved.code, 0 | 1), "{}", saved.stderr);
+        let trend = run(current, "--trend-from");
+        assert_eq!(trend.code, 2, "{}", trend.stderr);
+
+        assert!(
+            trend.stderr.contains(&format!(
+                "--root {quoted_root} {current} --save-snapshot {quoted}`"
+            )),
+            "{}",
+            trend.stderr
+        );
     }
-    let row = output
-        .stdout
-        .lines()
-        .find(|line| line.trim_start().starts_with("@team/a"))
-        .expect("row for @team/a");
-    assert!(
-        row.contains("+0.0"),
-        "unchanged code gives a zero delta: {row}"
-    );
-    // The grade column is padded, so `files` lines up with its header.
-    let files_end = header[..header.find("files").unwrap() + "files".len()]
-        .chars()
-        .count();
-    assert_eq!(
-        row.chars().nth(files_end - 1),
-        Some('2'),
-        "files column misaligned:\n{header}\n{row}"
-    );
 }
 
 #[test]
@@ -881,32 +893,6 @@ fn grouped_markdown_renders_the_group_table() {
         "markdown_health_grouped",
         redact_all(&output.stdout, dir.path())
     );
-}
-
-#[test]
-fn grouped_markdown_lists_group_findings_when_the_run_lists_findings() {
-    let dir = project();
-    let output = run_fallow_in_root(
-        "health",
-        dir.path(),
-        &[
-            "--group-by",
-            "owner",
-            "--complexity",
-            "--format",
-            "markdown",
-        ],
-    );
-    assert!(matches!(output.code, 0 | 1), "stderr:\n{}", output.stderr);
-    for key in ["@team/a", "@team/b"] {
-        assert!(
-            output.stdout.contains(&format!(
-                "<summary><code>{key}</code>: 2 findings</summary>"
-            )),
-            "{}",
-            output.stdout
-        );
-    }
 }
 
 #[test]

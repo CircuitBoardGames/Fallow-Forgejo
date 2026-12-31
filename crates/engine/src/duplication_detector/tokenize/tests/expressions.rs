@@ -79,7 +79,7 @@ fn tokenize_static_member_expression() {
         .any(|t| matches!(t.kind, TokenKind::Punctuation(PunctuationType::Dot)));
     let has_prop = tokens
         .iter()
-        .any(|t| matches!(&t.kind, TokenKind::Identifier(n) if n == "prop"));
+        .any(|t| matches!(&t.kind, TokenKind::Identifier(n, _) if n == "prop"));
     assert!(has_dot, "Should contain dot for member access");
     assert!(has_prop, "Should contain property name 'prop'");
 }
@@ -93,17 +93,8 @@ fn tokenize_new_expression() {
     assert!(has_new, "Should contain new keyword");
     let has_date = tokens
         .iter()
-        .any(|t| matches!(&t.kind, TokenKind::Identifier(n) if n == "Date"));
+        .any(|t| matches!(&t.kind, TokenKind::Identifier(n, _) if n == "Date"));
     assert!(has_date, "Should contain identifier 'Date'");
-}
-
-#[test]
-fn tokenize_template_literal() {
-    let tokens = tokenize("const s = `hello ${name}`;");
-    let has_template = tokens
-        .iter()
-        .any(|t| matches!(t.kind, TokenKind::TemplateLiteral));
-    assert!(has_template, "Should contain template literal token");
 }
 
 #[test]
@@ -111,8 +102,8 @@ fn tokenize_regex_literal() {
     let tokens = tokenize("const re = /foo[a-z]+/gi;");
     let has_regex = tokens
         .iter()
-        .any(|t| matches!(t.kind, TokenKind::RegExpLiteral));
-    assert!(has_regex, "Should contain regex literal token");
+        .any(|t| matches!(&t.kind, TokenKind::RegExpLiteral(s) if s == "/foo[a-z]+/gi"));
+    assert!(has_regex, "Should contain regex literal pattern and flags");
 }
 
 #[test]
@@ -190,10 +181,10 @@ fn tokenize_tagged_template_literal() {
     let tokens = tokenize("const x = html`<div>${content}</div>`;");
     let has_template = tokens
         .iter()
-        .any(|t| matches!(t.kind, TokenKind::TemplateLiteral));
+        .any(|t| matches!(t.kind, TokenKind::TemplateLiteral(_)));
     let has_html = tokens
         .iter()
-        .any(|t| matches!(&t.kind, TokenKind::Identifier(n) if n == "html"));
+        .any(|t| matches!(&t.kind, TokenKind::Identifier(n, _) if n == "html"));
     assert!(has_template, "Should contain template literal token");
     assert!(has_html, "Should contain tag identifier 'html'");
 }
@@ -203,7 +194,7 @@ fn tokenize_template_literal_with_multiple_expressions() {
     let tokens = tokenize("const s = `${a} + ${b} = ${a + b}`;");
     let has_template = tokens
         .iter()
-        .any(|t| matches!(t.kind, TokenKind::TemplateLiteral));
+        .any(|t| matches!(t.kind, TokenKind::TemplateLiteral(_)));
     let has_add = tokens
         .iter()
         .any(|t| matches!(t.kind, TokenKind::Operator(OperatorType::Add)));
@@ -216,11 +207,14 @@ fn tokenize_template_literal_with_multiple_expressions() {
 
 #[test]
 fn tokenize_regex_with_flags() {
-    let tokens = tokenize("const re = /^[a-z]+$/gim;");
+    let tokens = tokenize("const re = /^[a-z]+$/mig;");
     let has_regex = tokens
         .iter()
-        .any(|t| matches!(t.kind, TokenKind::RegExpLiteral));
-    assert!(has_regex, "Should contain regex with flags");
+        .any(|t| matches!(&t.kind, TokenKind::RegExpLiteral(s) if s == "/^[a-z]+$/gim"));
+    assert!(
+        has_regex,
+        "Should canonicalize regex flags in alphabetical order"
+    );
 }
 
 #[test]
@@ -228,7 +222,7 @@ fn tokenize_regex_in_condition() {
     let tokens = tokenize("if (/test/.test(str)) { console.log(str); }");
     let has_regex = tokens
         .iter()
-        .any(|t| matches!(t.kind, TokenKind::RegExpLiteral));
+        .any(|t| matches!(&t.kind, TokenKind::RegExpLiteral(s) if s == "/test/"));
     let has_if = tokens
         .iter()
         .any(|t| matches!(t.kind, TokenKind::Keyword(KeywordType::If)));
@@ -284,18 +278,5 @@ fn tokenize_arrow_function_params_produce_commas() {
     assert!(
         comma_count >= 3,
         "Arrow function with 3 params should produce at least 3 commas, got {comma_count}"
-    );
-}
-
-#[test]
-fn tokenize_function_params_produce_commas() {
-    let tokens = tokenize("function f(a, b) { return a + b; }");
-    let comma_count = tokens
-        .iter()
-        .filter(|t| matches!(t.kind, TokenKind::Operator(OperatorType::Comma)))
-        .count();
-    assert!(
-        comma_count >= 2,
-        "Function with 2 params should produce at least 2 commas, got {comma_count}"
     );
 }

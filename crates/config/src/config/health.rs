@@ -1,6 +1,5 @@
 use std::path::PathBuf;
 
-use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 const fn default_max_cyclomatic() -> u16 {
@@ -44,6 +43,11 @@ const fn default_suggest_inline_suppression() -> bool {
     true
 }
 
+/// Default for `inline_threshold_overrides`: the comment form applies.
+const fn default_inline_threshold_overrides() -> bool {
+    true
+}
+
 /// Default bot/service-account author patterns filtered from ownership metrics.
 ///
 /// Matches common CI bot signatures and service-account naming conventions.
@@ -73,42 +77,43 @@ const fn default_email_mode() -> EmailMode {
     EmailMode::Handle
 }
 
-/// Privacy mode for author emails emitted in ownership output.
+/// Privacy mode for author emails in ownership output.
 ///
-/// Defaults to `handle` (local-part only, no domain) so SARIF and JSON
-/// artifacts do not leak raw email addresses into CI pipelines.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+/// Defaults to `handle` (local part only, without domain) so SARIF and JSON
+/// reports do not expose raw email addresses in CI logs or artifacts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "kebab-case")]
 pub enum EmailMode {
-    /// Show the raw email address as it appears in git history.
-    /// Use for public repositories where history is already exposed.
+    /// Show the raw email address from git history. Suitable for public
+    /// repositories where history is already public.
     Raw,
-    /// Show the local-part only (before the `@`). Mailmap-resolved where possible.
-    /// Default. Balances readability and privacy.
+    /// Show only the local part before `@`, resolved through `.mailmap` where
+    /// possible (default).
     Handle,
     /// Show a stable `xxh3:<16hex>` pseudonym derived from the raw email.
-    /// Non-cryptographic; suitable to keep raw emails out of CI artifacts
-    /// (SARIF, code-scanning uploads) but not as a security primitive:
-    /// a known list of org emails can be brute-forced into a rainbow table.
-    /// Use in regulated environments where even local-parts are sensitive.
+    ///
+    /// This hash is non-cryptographic. It keeps raw emails out of SARIF and
+    /// code-scanning uploads, but it is not a cryptographic anonymizer because
+    /// a known list of organization emails can be hashed and matched against
+    /// it. Use it in regulated environments where even local parts are
+    /// sensitive.
     Anonymized,
-    /// Legacy spelling for [`EmailMode::Anonymized`].
-    Hash,
 }
 
 /// Configuration for ownership analysis (`fallow health --hotspots --ownership`).
-#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct OwnershipConfig {
-    /// Glob patterns (matched against the author email local-part) that
-    /// identify bot or service-account commits to exclude from ownership
-    /// signals. Overrides the defaults entirely when set.
+    /// Glob patterns for bot and service-account commits to exclude from
+    /// ownership metrics. Each pattern matches either the email local part or
+    /// the full author value. Setting this replaces the built-in defaults.
     #[serde(default = "default_bot_patterns")]
     pub bot_patterns: Vec<String>,
 
-    /// Privacy mode for emitted author emails. Defaults to `handle`.
-    /// Override on the CLI via `--ownership-emails=raw|handle|anonymized`.
-    /// The legacy spelling `hash` is still accepted for compatibility.
+    /// Privacy mode for author emails in ownership output (default: `handle`).
+    /// Override on the CLI with `--ownership-emails=raw|handle|anonymized`.
     #[serde(default = "default_email_mode")]
     pub email_mode: EmailMode,
 }
@@ -124,30 +129,32 @@ impl Default for OwnershipConfig {
 
 /// Thresholds for change coupling (`change_coupling` in `fallow health`).
 ///
-/// The defaults are the Code Maat defaults. A pair of files is hidden coupling
-/// when each file has `minRevisions` commits, the pair shares
-/// `minSharedRevisions` commits, the coupling degree reaches `minDegree`, and
-/// no import or re-export chain connects the two files.
-#[derive(Debug, Clone, PartialEq, Deserialize, Serialize, JsonSchema)]
+/// Defaults match Code Maat. Two files count as hidden coupling if each file
+/// has at least `minRevisions` commits, both files change together in at least
+/// `minSharedRevisions` commits, their coupling degree is at least `minDegree`,
+/// and no import or re-export chain connects them.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct ChangeCouplingConfig {
-    /// Skip a commit that changes more analyzed files than this (default:
-    /// 30, from 2 to 1000). Bulk commits (renames, format passes) create
-    /// false pairs. The upper bound keeps the pair count of one commit small.
+    /// Skip commits that touch more analyzed files than this limit (default:
+    /// `30`, range `2` to `1000`). Excludes bulk commits such as renames or
+    /// formatting passes that create false pairs and keeps per-commit pair
+    /// counts bounded.
     #[serde(default = "default_coupling_max_files_per_commit")]
-    #[schemars(range(min = 2, max = 1000))]
+    #[cfg_attr(feature = "schema", schemars(range(min = 2, max = 1000)))]
     pub max_files_per_commit: usize,
-    /// Minimum commits for each file of a pair (default: 5).
+    /// Minimum number of commits for each file in a pair (default: `5`).
     #[serde(default = "default_coupling_min_revisions")]
     pub min_revisions: u32,
-    /// Minimum commits that change both files of a pair (default: 5).
+    /// Minimum number of commits that change both files in a pair (default:
+    /// `5`).
     #[serde(default = "default_coupling_min_shared_revisions")]
     pub min_shared_revisions: u32,
-    /// Minimum coupling degree, from 0 to 1 (default: 0.3). The degree is the
-    /// number of shared commits divided by the mean commit count of the two
-    /// files.
+    /// Minimum coupling degree between `0` and `1` (default: `0.3`), calculated
+    /// as shared commits divided by the mean commit count of the two files.
     #[serde(default = "default_coupling_min_degree")]
-    #[schemars(range(min = 0.0, max = 1.0))]
+    #[cfg_attr(feature = "schema", schemars(range(min = 0.0, max = 1.0)))]
     pub min_degree: f64,
 }
 
@@ -208,25 +215,101 @@ impl Default for ChangeCouplingConfig {
     }
 }
 
+/// Settings for shallow directory detection
+/// (`fallow health --shallow-directories`).
+///
+/// A directory is reported as shallow if external files use at least as many of
+/// its exported interface items as it keeps internal, and its external
+/// interface has at least `minInterface` items.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct ShallowDirectoriesConfig {
+    /// Minimum number of exported interface items used by files outside the
+    /// directory before it is reported as shallow (default: `8`, minimum: `1`).
+    #[serde(default = "default_shallow_min_interface")]
+    #[cfg_attr(feature = "schema", schemars(range(min = 1)))]
+    pub min_interface: u32,
+    /// Project-root-relative glob patterns for directories to exclude from
+    /// shallow directory detection (for example, `src/generated` or
+    /// `src/api/**`). Patterns match directory paths, not individual files.
+    #[serde(default)]
+    pub ignore: Vec<String>,
+}
+
+const fn default_shallow_min_interface() -> u32 {
+    8
+}
+
+impl Default for ShallowDirectoriesConfig {
+    fn default() -> Self {
+        Self {
+            min_interface: default_shallow_min_interface(),
+            ignore: Vec::new(),
+        }
+    }
+}
+
+impl ShallowDirectoriesConfig {
+    /// Validate the ranges that serde cannot express.
+    #[must_use]
+    pub fn errors(&self) -> Vec<String> {
+        if self.min_interface == 0 {
+            return vec![
+                "health.shallowDirectories.minInterface must be at least 1, found 0".to_string(),
+            ];
+        }
+        Vec::new()
+    }
+}
+
 /// How `fallow health` counts cyclomatic complexity for its gates.
 ///
-/// The policy changes the cyclomatic value that the `maxCyclomatic` gate reads
-/// and the cyclomatic value in every CRAP score. It does not change the health
-/// score, the complexity density, or the hotspot ranking: those keep the
-/// standard count so that grades stay comparable across projects.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+/// Applies to the `maxCyclomatic` gate and to CRAP scores. The health score,
+/// complexity density, and hotspot ranking always use the standard count so
+/// grades stay comparable across projects.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "kebab-case")]
 pub enum CyclomaticPolicy {
-    /// Count every decision point, `&&`, `||`, and `??` operator (`McCabe`).
+    /// Count every decision point, including `&&`, `||`, and `??` operators
+    /// (standard McCabe count).
     #[default]
     Standard,
-    /// Count a literal membership chain as one predicate. A chain such as
-    /// `kind === "a" || kind === "b" || kind === "c"` adds no cyclomatic
-    /// increments for its `||` operators. Only strict equality checks of one
-    /// identifier against string, number, bigint, boolean, or `null` literals
-    /// qualify. Member access, calls, mixed operators, and different operands
-    /// keep the standard count.
+    /// Count a literal membership chain as a single predicate.
+    ///
+    /// Chains like `kind === "a" || kind === "b" || kind === "c"` do not add
+    /// cyclomatic increments for their `||` operators. Only strict equality
+    /// checks comparing one identifier against string, number, bigint, boolean,
+    /// or `null` literals qualify. Member accesses, calls, mixed operators, and
+    /// comparisons on different operands use the standard count.
     LiteralMembership,
+}
+
+/// Which coverage evidence can raise a CRAP finding.
+///
+/// Applies when a coverage map is loaded (`--coverage`, `FALLOW_COVERAGE`,
+/// `health.coverage`, or an auto-detected file). Without a map, every CRAP
+/// score is a static estimate and this setting has no effect.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "kebab-case")]
+pub enum CrapCoverage {
+    /// A function that the coverage map does not match uses the static
+    /// estimate, and can raise a CRAP finding.
+    #[default]
+    Estimate,
+    /// Only a function that the coverage map matches can raise a CRAP
+    /// finding. The report lists the other functions in `crap_unmatched`.
+    Measured,
+}
+
+impl CrapCoverage {
+    /// Whether this is the default `estimate` setting.
+    #[must_use]
+    pub const fn is_estimate(&self) -> bool {
+        matches!(self, Self::Estimate)
+    }
 }
 
 impl CyclomaticPolicy {
@@ -238,135 +321,263 @@ impl CyclomaticPolicy {
 }
 
 /// Configuration for complexity health metrics (`fallow health`).
-#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct HealthConfig {
-    /// Maximum allowed cyclomatic complexity per function (default: 20).
-    /// Functions exceeding this threshold are reported. Governs findings
-    /// only; the health score's complexity penalties use fixed calibration
-    /// (use `health.ignore` to remove a file from the score).
+    /// Maximum cyclomatic complexity per function before it is reported
+    /// (default: `20`). Applies to findings only; the health score uses fixed
+    /// calibration (use `health.ignore` to exclude files from the score).
     #[serde(default = "default_max_cyclomatic")]
     pub max_cyclomatic: u16,
 
     /// How the cyclomatic gate counts complexity (default: `standard`).
-    /// `literal-membership` counts a chain of strict equality checks of one
-    /// identifier against primitive literals (`kind === "a" || kind === "b"`)
-    /// as one predicate. The policy applies to the `maxCyclomatic` gate and
-    /// to every CRAP score, so the `maxCrap` gate reads the same value.
-    /// Findings then report the standard value as `standard_cyclomatic`. The
-    /// health score, complexity density, and hotspots keep the standard
-    /// count. Older fallow versions reject this key as unknown, so pair it
-    /// with `minimumVersion`.
+    ///
+    /// Setting `literal-membership` counts a chain of strict equality checks
+    /// comparing one identifier against primitive literals (such as
+    /// `kind === "a" || kind === "b"`) as a single predicate. This policy
+    /// applies to `maxCyclomatic` and to CRAP scores (including `maxCrap`),
+    /// while findings still include the standard value as
+    /// `standard_cyclomatic`.
+    ///
+    /// The health score, complexity density, and hotspots always use the
+    /// standard count. Older fallow versions reject this key as unknown, so
+    /// pair it with `minimumVersion`.
     #[serde(default, skip_serializing_if = "CyclomaticPolicy::is_standard")]
     pub cyclomatic_policy: CyclomaticPolicy,
 
-    /// Maximum allowed cognitive complexity per function (default: 15).
-    /// Functions exceeding this threshold are reported. Governs findings
-    /// only, never the health score.
+    /// Maximum cognitive complexity per function before it is reported
+    /// (default: `15`). Applies to findings only, not the health score.
     #[serde(default = "default_max_cognitive")]
     pub max_cognitive: u16,
 
-    /// Maximum allowed CRAP (Change Risk Anti-Patterns) score per function
-    /// (default: 30.0). CRAP combines cyclomatic complexity with test
-    /// coverage: high complexity plus low coverage produces a high CRAP
-    /// score. Functions meeting or exceeding this threshold are reported.
-    /// Use `--coverage` with Istanbul data for accurate per-function CRAP;
-    /// otherwise fallow estimates coverage from the module graph. Governs
-    /// findings and the threshold-relative file-score signals
-    /// (`crap_above_threshold`, the `risk` triage tag, and the
-    /// `add_test_coverage` refactoring target); measured values such as
-    /// `crap_max` and the overall health score never move with it. Set to
-    /// `0` to disable CRAP enforcement entirely: no findings, nothing counts
-    /// above threshold, and file-score rows disclose baseline breaches as
-    /// exempt instead. The `complexity-crap` rule is different: it decides if
-    /// a finding fails the run, and `off` hides the findings but keeps the
-    /// file-score signals.
+    /// Maximum CRAP (Change Risk Anti-Patterns) score per function before it is
+    /// reported (default: `30.0`). CRAP combines cyclomatic complexity with
+    /// test coverage; functions at or above this threshold are reported. Use
+    /// `--coverage` with Istanbul or V8 data for exact per-function coverage;
+    /// otherwise fallow estimates coverage from the module graph.
+    ///
+    /// Controls findings and threshold-relative file signals
+    /// (`crap_above_threshold`, the `risk` triage tag, and `add_test_coverage`
+    /// refactoring targets). Measured values like `crap_max` and the overall
+    /// health score do not change with this threshold.
+    ///
+    /// Set to `0` to disable CRAP enforcement entirely: fallow emits no CRAP
+    /// findings, counts nothing above threshold, and marks baseline breaches in
+    /// file-score rows as exempt. By contrast, the `high-crap-score` rule
+    /// controls whether findings fail the run; setting that rule to `off` hides
+    /// findings while keeping file-score signals.
     #[serde(default = "default_max_crap")]
     pub max_crap: f64,
 
-    /// Band below `maxCyclomatic` where CRAP-only findings also receive a
-    /// secondary `refactor-function` action (default: 5). Set to `0` to only
-    /// suggest refactoring when cyclomatic already meets the configured
-    /// threshold.
+    /// Cyclomatic complexity margin below `maxCyclomatic` within which
+    /// CRAP-only findings also suggest a secondary `refactor-function` action
+    /// (default: `5`). Set to `0` to suggest refactoring only when cyclomatic
+    /// complexity already meets `maxCyclomatic`.
     #[serde(default = "default_crap_refactor_band")]
     pub crap_refactor_band: u16,
 
-    /// Maximum function length in lines of code before it is reported as an
-    /// oversized "large function" (default: 60). Raise it globally, or per file
-    /// via `thresholdOverrides[].maxUnitSize`, to relax the bar for generated or
-    /// test files (where a `describe()` block spans hundreds of lines) without
-    /// disabling complexity checks on those files. This filters the reported
-    /// large-functions list only; the descriptive unit-size profile and the
-    /// health score still reflect raw sizes against fixed calibration (the
-    /// `unit_size` penalty keeps its `>60` LOC very-high-risk edge so grades
-    /// stay comparable across projects; use `health.ignore` to remove a file
-    /// from the score entirely).
+    /// Maximum function length in lines of code before it is reported as a
+    /// large function (default: `60`).
+    ///
+    /// Raise this globally, or per file via `thresholdOverrides[].maxUnitSize`,
+    /// to relax the limit for generated or test files (where `describe()`
+    /// blocks can span hundreds of lines) without disabling complexity checks.
+    /// Filters the large-functions findings list only; the unit-size profile
+    /// and health score keep fixed calibration (the `unit_size` penalty keeps
+    /// its `>60` LOC threshold so grades stay comparable across projects). Use
+    /// `health.ignore` to exclude files from the health score.
     #[serde(default = "default_max_unit_size")]
     pub max_unit_size: u32,
 
-    /// Maximum file length in physical lines before the file is reported as a
-    /// complexity finding with `exceeded: "file_lines"` (default: `0`, off).
-    /// Every line counts, also blank lines and comment lines. A final newline
-    /// does not add a line. Set a limit such as `500` to enable the check, and
-    /// raise it per file via `thresholdOverrides[].maxFileLines`. The
-    /// `complexity-file-lines` rule decides if a finding fails the run. In
-    /// `fallow audit`, a long file that did not grow stays inherited. Older
-    /// fallow versions reject this key as unknown, so pair it with
-    /// `minimumVersion`.
+    /// Maximum physical line count per file before reporting a complexity
+    /// finding with `exceeded: "file_lines"` (default: `0`, disabled).
+    ///
+    /// Counts every line, including blank lines and comments; a trailing
+    /// newline does not add a line. Set a positive limit (such as `500`) to
+    /// enable the check, and override it per file with
+    /// `thresholdOverrides[].maxFileLines`. The `long-file` rule
+    /// controls whether findings fail the run. In `fallow audit`, an already
+    /// long file that did not grow stays inherited. Older fallow versions
+    /// reject this key as unknown, so pair it with `minimumVersion`.
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub max_file_lines: u32,
 
-    /// Path to Istanbul coverage data (coverage-final.json) or raw V8 coverage
-    /// (a `NODE_V8_COVERAGE` directory or one V8 JSON file) for accurate
-    /// per-function CRAP scores. Relative paths resolve against the project root. The CLI
-    /// `--coverage` flag and `FALLOW_COVERAGE` environment variable override
-    /// this value. Consulted by `fallow health`, bare `fallow`, `fallow audit`,
-    /// `fallow viz`, and the MCP `audit` / `check_health` tools.
+    /// Path to Istanbul coverage data (`coverage-final.json`) or raw V8
+    /// coverage (a `NODE_V8_COVERAGE` directory or single V8 JSON file) for
+    /// exact per-function CRAP scores.
+    ///
+    /// Relative paths resolve from the project root, and configured paths must
+    /// stay inside the project scope base (the git top level); pass
+    /// `--coverage` on the CLI for a file outside the project. Both
+    /// `--coverage` and `FALLOW_COVERAGE` override this setting. Read by
+    /// `fallow health`, bare `fallow`, `fallow audit`, `fallow viz`, and the
+    /// MCP `audit` and `analyze` tools.
     #[serde(default)]
     pub coverage: Option<PathBuf>,
 
-    /// Absolute prefix to strip from Istanbul file paths before CRAP matching.
-    /// Use when coverage was generated under a different checkout root in CI
-    /// or Docker. The CLI `--coverage-root` flag and `FALLOW_COVERAGE_ROOT`
-    /// environment variable override this value. Consulted by `fallow health`,
-    /// bare `fallow`, `fallow audit`, `fallow viz`, and the MCP `audit` /
-    /// `check_health` tools.
+    /// Absolute path prefix to strip from Istanbul or V8 coverage file paths
+    /// before matching them to project files for CRAP scoring.
+    ///
+    /// Use this when coverage was generated under a different checkout path in
+    /// CI or Docker. Both `--coverage-root` and `FALLOW_COVERAGE_ROOT` override
+    /// this setting. Read by `fallow health`, bare `fallow`, `fallow audit`,
+    /// `fallow viz`, and the MCP `audit` and `analyze` tools.
     #[serde(default)]
     pub coverage_root: Option<PathBuf>,
 
-    /// Glob patterns to exclude from complexity analysis.
-    /// A single `*` stays within one path segment; use `**` to match across directories.
+    /// Which coverage evidence can raise a CRAP finding when a coverage map
+    /// is loaded (default: `estimate`).
+    ///
+    /// With `measured`, a function that the coverage map does not match gets
+    /// no CRAP finding. Its cyclomatic and cognitive checks stay. The JSON
+    /// report lists each skipped function in `crap_unmatched`. Without a
+    /// coverage map, this setting has no effect and fallow prints a warning.
+    /// `--crap-coverage` overrides this setting. `fallow audit` ignores it.
+    /// Older fallow versions reject this key as unknown, so pair it with
+    /// `minimumVersion`.
+    #[serde(default, skip_serializing_if = "CrapCoverage::is_estimate")]
+    pub crap_coverage: CrapCoverage,
+
+    /// Fail `fallow health` when the coverage map does not match a function
+    /// whose estimated CRAP score reaches `maxCrap` (default: `false`).
+    ///
+    /// The run also fails when no coverage map is loaded. The
+    /// `--fail-on-unmatched-coverage` flag sets the same gate. `fallow audit`
+    /// ignores this setting. Older fallow versions reject this key as unknown,
+    /// so pair it with `minimumVersion`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fail_on_unmatched_coverage: bool,
+
+    /// Glob patterns for files to exclude from complexity analysis and the
+    /// health score. A single `*` matches within one path segment; use `**` to
+    /// match across directories.
     #[serde(default)]
     pub ignore: Vec<String>,
 
-    /// Per-file or per-function threshold overrides. These keep exceptional
-    /// functions visible as configured numeric ceilings instead of hiding them
-    /// behind binary suppressions.
+    /// Regular expressions for Tailwind arbitrary-value utilities to exclude
+    /// from token-drift findings and analytics, including CVA variants
+    /// (default: `[]`).
+    ///
+    /// Patterns match the normalized `prefix-[value]` token without variants,
+    /// leading negative signs, or suffix modifiers: both `-mt-[7px]` and
+    /// `mt-[7px]` match as `mt-[7px]`, and `bg-[#abc]/50` matches as
+    /// `bg-[#abc]`, so those spellings cannot be excluded separately. For
+    /// example, use `^icon-\[` to exclude Iconify tokens and their variants.
+    /// Invalid regexes fail config load.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tailwind_ignore_patterns: Vec<String>,
+
+    /// Per-file or per-function threshold overrides that raise numeric ceilings
+    /// for specific functions instead of hiding them with suppressions.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub threshold_overrides: Vec<HealthThresholdOverride>,
 
-    /// Ownership analysis configuration. Controls bot filtering and email
-    /// privacy mode for `--ownership` output.
+    /// Ownership analysis settings for bot filtering and email privacy in
+    /// `--ownership` output.
     #[serde(default)]
     pub ownership: OwnershipConfig,
 
-    /// Change coupling thresholds for the `change_coupling` section and the
-    /// hidden-coupling refactoring targets. Older fallow versions reject this
-    /// key as unknown, so pair it with `minimumVersion` set to the release
-    /// that added it.
+    /// Thresholds for the `change_coupling` section and hidden-coupling
+    /// refactoring targets. Older fallow versions reject this key as unknown,
+    /// so pair it with `minimumVersion`.
     #[serde(default)]
     pub change_coupling: ChangeCouplingConfig,
 
-    /// Whether health JSON output emits `suppress-line` action hints
-    /// alongside complexity findings (default: `true`). Set to `false` to
-    /// opt out across the project: useful for teams that manage suppressions
-    /// exclusively through `// fallow-ignore-*` comments authored by hand or
-    /// through the `fallow.suppress` LSP code action, but who do not want
-    /// CI-driven `suppress-line` action hints in their JSON output.
-    /// `--baseline` activates auto-omission regardless of this setting,
-    /// since baseline files are a separate suppression mechanism.
+    /// Settings for the shallow directories section
+    /// (`fallow health --shallow-directories`). Older fallow versions reject
+    /// this key as unknown, so pair it with `minimumVersion`.
+    #[serde(default)]
+    pub shallow_directories: ShallowDirectoriesConfig,
+
+    /// Include `suppress-line` action hints alongside complexity findings in
+    /// health JSON output (default: `true`).
+    ///
+    /// Set to `false` if your team manages suppressions through hand-authored
+    /// `// fallow-ignore-*` comments or the `fallow.suppress` LSP code action
+    /// and does not want CI JSON output to suggest inline suppressions.
+    /// Passing `--baseline` omits these hints regardless of this setting.
     #[serde(default = "default_suggest_inline_suppression")]
     pub suggest_inline_suppression: bool,
+
+    /// Apply `fallow-override-threshold-next-line` comments in source files
+    /// (default: `true`).
+    ///
+    /// These comments set health ceilings for the function on the next line,
+    /// for example
+    /// `// fallow-override-threshold-next-line maxCognitive=40 -- reason`. Set
+    /// to `false` to require all exceptions in `thresholdOverrides`; inline
+    /// override comments then have no effect and appear in the report as
+    /// `disabled`.
+    #[serde(default = "default_inline_threshold_overrides")]
+    pub inline_threshold_overrides: bool,
+
+    /// Fail `fallow health` when a `thresholdOverrides` entry is out of date
+    /// (default: `false`).
+    ///
+    /// `true` or `"no-match"` fails the run when an entry matches no analyzed
+    /// file or function. `"stale"` also fails the run when an entry changes
+    /// no result for a threshold dimension: on every unit that it matches, the
+    /// unit gives the same result with the global thresholds. The
+    /// `stale-threshold-override` entry of `gate_outcomes` reports the result.
+    /// A run that analyzes part of the project (`--changed-since`,
+    /// `--workspace`, a diff, or production mode) skips the gate. Inline
+    /// `fallow-override-threshold-next-line` comments are not checked. The
+    /// `--fail-on-stale-threshold-override` and
+    /// `--no-fail-on-stale-threshold-override` flags override this key. Older
+    /// fallow versions reject this key as unknown, so pair it with
+    /// `minimumVersion`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fail_on_stale_threshold_override: Option<FailOnStaleThresholdOverride>,
+}
+
+/// Value of `health.failOnStaleThresholdOverride`: `true` is the same as
+/// `"no-match"`, and `false` turns the gate off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(untagged)]
+pub enum FailOnStaleThresholdOverride {
+    /// `true` for the `no-match` level, `false` for no gate.
+    Enabled(bool),
+    /// The level of the gate.
+    Level(StaleThresholdOverrideLevel),
+}
+
+impl FailOnStaleThresholdOverride {
+    /// The level that this value arms, `None` when the gate is off.
+    #[must_use]
+    pub const fn level(self) -> Option<StaleThresholdOverrideLevel> {
+        match self {
+            Self::Enabled(true) => Some(StaleThresholdOverrideLevel::NoMatch),
+            Self::Enabled(false) => None,
+            Self::Level(level) => Some(level),
+        }
+    }
+}
+
+/// Which `thresholdOverrides` entries fail the `stale-threshold-override`
+/// gate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "kebab-case")]
+pub enum StaleThresholdOverrideLevel {
+    /// An entry that matches no analyzed file or function.
+    NoMatch,
+    /// An entry that matches no analyzed file or function, or that changes no
+    /// result for one of its threshold dimensions.
+    Stale,
+}
+
+impl StaleThresholdOverrideLevel {
+    /// The kebab-case spelling of this level, as the config and the CLI
+    /// write it.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::NoMatch => "no-match",
+            Self::Stale => "stale",
+        }
+    }
 }
 
 impl Default for HealthConfig {
@@ -381,28 +592,36 @@ impl Default for HealthConfig {
             max_file_lines: 0,
             coverage: None,
             coverage_root: None,
+            crap_coverage: CrapCoverage::Estimate,
+            fail_on_unmatched_coverage: false,
             ignore: vec![],
+            tailwind_ignore_patterns: vec![],
             threshold_overrides: vec![],
             ownership: OwnershipConfig::default(),
             change_coupling: ChangeCouplingConfig::default(),
+            shallow_directories: ShallowDirectoriesConfig::default(),
             suggest_inline_suppression: default_suggest_inline_suppression(),
+            inline_threshold_overrides: default_inline_threshold_overrides(),
+            fail_on_stale_threshold_override: None,
         }
     }
 }
 
 /// Per-file or per-function health threshold override.
-#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct HealthThresholdOverride {
-    /// Project-root-relative file globs this override applies to.
-    /// A single `*` stays within one path segment; use `**` to match across directories.
+    /// Project-root-relative file globs this override applies to. A single `*`
+    /// matches within one path segment; use `**` to match across directories.
     pub files: Vec<String>,
-    /// Exact emitted function names this override applies to. Empty means every
-    /// function in matching files. Synthetic units are matched by their emitted
-    /// name, so `"<template>"` and `"<snippet:NAME>"` are valid keys. The
-    /// synthetic `"<module>"` unit is not: it carries a file's module-scope
-    /// decision points into the aggregate metrics and never produces a finding,
-    /// so there is no ceiling for an override to move.
+    /// Exact reported function names this override applies to. Leave empty to
+    /// match every function in the matching files.
+    ///
+    /// Synthetic units match by their reported name, so `"<template>"` and
+    /// `"<snippet:NAME>"` are valid. `"<module>"` is not valid because
+    /// module-scope decision points feed only into aggregate file metrics and
+    /// never produce a function finding.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub functions: Vec<String>,
     /// Local cyclomatic complexity ceiling.
@@ -411,22 +630,21 @@ pub struct HealthThresholdOverride {
     /// Local cognitive complexity ceiling.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_cognitive: Option<u16>,
-    /// Local CRAP ceiling.
+    /// Local CRAP score ceiling.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_crap: Option<f64>,
-    /// Local unit-size ceiling: maximum function length in lines of code before
-    /// it is reported as an oversized "large function". Leave `functions` empty
-    /// to relax the bar for every function in the matching files (which covers
-    /// both the `describe()` wrapper and the individual `it()` blocks in a test
-    /// suite).
+    /// Local unit-size ceiling in lines of code before reporting a function as
+    /// a large function. Leave `functions` empty to relax the limit for every
+    /// function in the matching files, including both `describe()` wrappers and
+    /// `it()` blocks in test suites.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_unit_size: Option<u32>,
-    /// Local file-length ceiling in physical lines. `0` turns the file-length
-    /// check off for the matching files. The ceiling applies to whole files,
-    /// so an entry that sets it must leave `functions` empty.
+    /// Local file-length ceiling in physical lines. Set to `0` to disable the
+    /// file-length check for matching files. Applies to whole files, so
+    /// `functions` must be empty when this field is set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_file_lines: Option<u32>,
-    /// Human-readable rationale for the exception.
+    /// Human-readable reason for the override.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
 }
@@ -575,77 +793,6 @@ mod tests {
     }
 
     #[test]
-    fn health_config_json_partial_uses_defaults() {
-        let json = r#"{"maxCyclomatic": 10}"#;
-        let config: HealthConfig = serde_json::from_str(json).unwrap();
-        assert_eq!(config.max_cyclomatic, 10);
-        assert_eq!(config.max_cognitive, 15); // default
-        assert!((config.max_crap - 30.0).abs() < f64::EPSILON); // default
-        assert_eq!(config.crap_refactor_band, 5); // default
-        assert!(config.ignore.is_empty()); // default
-        assert!(config.threshold_overrides.is_empty()); // default
-    }
-
-    #[test]
-    fn health_config_json_only_max_crap() {
-        let json = r#"{"maxCrap": 15.5}"#;
-        let config: HealthConfig = serde_json::from_str(json).unwrap();
-        assert!((config.max_crap - 15.5).abs() < f64::EPSILON);
-        assert_eq!(config.max_cyclomatic, 20); // default
-        assert_eq!(config.cyclomatic_policy, CyclomaticPolicy::Standard);
-        assert_eq!(config.max_cognitive, 15); // default
-        assert_eq!(config.crap_refactor_band, 5); // default
-    }
-
-    #[test]
-    fn health_config_json_empty_object_uses_all_defaults() {
-        let config: HealthConfig = serde_json::from_str("{}").unwrap();
-        assert_eq!(config.max_cyclomatic, 20);
-        assert_eq!(config.max_cognitive, 15);
-        assert_eq!(config.crap_refactor_band, 5);
-        assert!(config.ignore.is_empty());
-        assert!(config.threshold_overrides.is_empty());
-    }
-
-    #[test]
-    fn health_config_json_only_ignore() {
-        let json = r#"{"ignore": ["test/**"]}"#;
-        let config: HealthConfig = serde_json::from_str(json).unwrap();
-        assert_eq!(config.max_cyclomatic, 20); // default
-        assert_eq!(config.max_cognitive, 15); // default
-        assert_eq!(config.ignore, vec!["test/**"]);
-        assert!(config.threshold_overrides.is_empty());
-    }
-
-    #[test]
-    fn health_config_toml_all_fields() {
-        let toml_str = r#"
-maxCyclomatic = 25
-maxCognitive = 20
-ignore = ["generated/**", "vendor/**"]
-
-[[thresholdOverrides]]
-files = ["src/auth.ts"]
-maxCognitive = 25
-"#;
-        let config: HealthConfig = toml::from_str(toml_str).unwrap();
-        assert_eq!(config.max_cyclomatic, 25);
-        assert_eq!(config.max_cognitive, 20);
-        assert_eq!(config.ignore, vec!["generated/**", "vendor/**"]);
-        assert_eq!(config.threshold_overrides.len(), 1);
-        assert_eq!(config.threshold_overrides[0].max_cognitive, Some(25));
-    }
-
-    #[test]
-    fn health_config_toml_defaults() {
-        let config: HealthConfig = toml::from_str("").unwrap();
-        assert_eq!(config.max_cyclomatic, 20);
-        assert_eq!(config.max_cognitive, 15);
-        assert!(config.ignore.is_empty());
-        assert!(config.threshold_overrides.is_empty());
-    }
-
-    #[test]
     fn health_config_json_roundtrip() {
         let config = HealthConfig {
             max_cyclomatic: 50,
@@ -656,6 +803,7 @@ maxCognitive = 25
             max_unit_size: 120,
             max_file_lines: 500,
             ignore: vec!["test/**".to_string()],
+            tailwind_ignore_patterns: Vec::new(),
             threshold_overrides: vec![HealthThresholdOverride {
                 files: vec!["src/auth.ts".to_string()],
                 functions: Vec::new(),
@@ -668,16 +816,25 @@ maxCognitive = 25
             }],
             coverage: None,
             coverage_root: None,
+            crap_coverage: CrapCoverage::Measured,
+            fail_on_unmatched_coverage: true,
             ownership: OwnershipConfig::default(),
             change_coupling: ChangeCouplingConfig {
                 min_degree: 0.4,
                 ..ChangeCouplingConfig::default()
             },
+            shallow_directories: ShallowDirectoriesConfig::default(),
             suggest_inline_suppression: false,
+            inline_threshold_overrides: false,
+            fail_on_stale_threshold_override: Some(FailOnStaleThresholdOverride::Level(
+                StaleThresholdOverrideLevel::Stale,
+            )),
         };
         let json = serde_json::to_string(&config).unwrap();
         let restored: HealthConfig = serde_json::from_str(&json).unwrap();
         assert_eq!(restored.max_cyclomatic, 50);
+        assert_eq!(restored.crap_coverage, CrapCoverage::Measured);
+        assert!(restored.fail_on_unmatched_coverage);
         assert_eq!(
             restored.cyclomatic_policy,
             CyclomaticPolicy::LiteralMembership
@@ -693,6 +850,46 @@ maxCognitive = 25
         assert_eq!(restored.threshold_overrides[0].max_cyclomatic, Some(30));
         assert_eq!(restored.threshold_overrides[0].max_crap, Some(45.0));
         assert!(!restored.suggest_inline_suppression);
+        assert!(!restored.inline_threshold_overrides);
+        assert!(HealthConfig::default().inline_threshold_overrides);
+        assert_eq!(
+            restored.fail_on_stale_threshold_override,
+            Some(FailOnStaleThresholdOverride::Level(
+                StaleThresholdOverrideLevel::Stale
+            ))
+        );
+    }
+
+    #[test]
+    fn fail_on_stale_threshold_override_values_arm_the_expected_level() {
+        let level = |json: &str| {
+            serde_json::from_str::<HealthConfig>(&format!(
+                r#"{{"failOnStaleThresholdOverride": {json}}}"#
+            ))
+            .map(|config| {
+                config
+                    .fail_on_stale_threshold_override
+                    .and_then(FailOnStaleThresholdOverride::level)
+            })
+        };
+        assert_eq!(
+            level("true").unwrap(),
+            Some(StaleThresholdOverrideLevel::NoMatch)
+        );
+        assert_eq!(level("false").unwrap(), None);
+        assert_eq!(
+            level(r#""no-match""#).unwrap(),
+            Some(StaleThresholdOverrideLevel::NoMatch)
+        );
+        assert_eq!(
+            level(r#""stale""#).unwrap(),
+            Some(StaleThresholdOverrideLevel::Stale)
+        );
+        assert!(level(r#""unused""#).is_err());
+        assert_eq!(
+            HealthConfig::default().fail_on_stale_threshold_override,
+            None
+        );
     }
 
     #[test]
@@ -781,56 +978,12 @@ maxCognitive = 25
     }
 
     #[test]
-    fn health_config_json_only_max_unit_size() {
-        let json = r#"{"maxUnitSize": 100}"#;
-        let config: HealthConfig = serde_json::from_str(json).unwrap();
-        assert_eq!(config.max_unit_size, 100);
-        assert_eq!(config.max_cyclomatic, 20); // default
-        assert!(config.threshold_overrides.is_empty());
-    }
-
-    #[test]
     fn health_config_threshold_override_rejects_unknown_keys() {
         let err = serde_json::from_str::<HealthConfig>(
             r#"{"thresholdOverrides":[{"files":["src/auth.ts"],"maxCogntive":25}]}"#,
         )
         .unwrap_err();
         assert!(err.to_string().contains("maxCogntive"));
-    }
-
-    #[test]
-    fn health_config_suggest_inline_suppression_default_true() {
-        let config = HealthConfig::default();
-        assert!(config.suggest_inline_suppression);
-    }
-
-    #[test]
-    fn health_config_suggest_inline_suppression_explicit_false() {
-        let json = r#"{"suggestInlineSuppression": false}"#;
-        let config: HealthConfig = serde_json::from_str(json).unwrap();
-        assert!(!config.suggest_inline_suppression);
-    }
-
-    #[test]
-    fn health_config_suggest_inline_suppression_omitted_uses_default() {
-        let config: HealthConfig = serde_json::from_str("{}").unwrap();
-        assert!(config.suggest_inline_suppression);
-    }
-
-    #[test]
-    fn health_config_zero_thresholds() {
-        let json = r#"{"maxCyclomatic": 0, "maxCognitive": 0}"#;
-        let config: HealthConfig = serde_json::from_str(json).unwrap();
-        assert_eq!(config.max_cyclomatic, 0);
-        assert_eq!(config.max_cognitive, 0);
-    }
-
-    #[test]
-    fn health_config_large_thresholds() {
-        let json = r#"{"maxCyclomatic": 65535, "maxCognitive": 65535}"#;
-        let config: HealthConfig = serde_json::from_str(json).unwrap();
-        assert_eq!(config.max_cyclomatic, u16::MAX);
-        assert_eq!(config.max_cognitive, u16::MAX);
     }
 
     #[test]
@@ -866,18 +1019,11 @@ maxCognitive = 25
             (EmailMode::Raw, "\"raw\""),
             (EmailMode::Handle, "\"handle\""),
             (EmailMode::Anonymized, "\"anonymized\""),
-            (EmailMode::Hash, "\"hash\""),
         ] {
             let s = serde_json::to_string(&mode).unwrap();
             assert_eq!(s, repr);
             let back: EmailMode = serde_json::from_str(repr).unwrap();
             assert_eq!(back, mode);
         }
-    }
-
-    #[test]
-    fn ownership_config_email_mode_accepts_legacy_hash_alias() {
-        let back: EmailMode = serde_json::from_str("\"hash\"").unwrap();
-        assert_eq!(back, EmailMode::Hash);
     }
 }

@@ -1,43 +1,19 @@
 use fallow_output::{FileHealthScore, HotspotEntry};
 
+use super::subset_filter::SubsetFilter;
 use crate::vital_signs;
 
 /// Apply duplication metrics to a vital-signs result.
 pub fn apply_duplication_metrics(
     vital_signs: &mut fallow_output::VitalSigns,
     counts: &mut fallow_output::VitalSignsCounts,
-    dupes_report: &crate::duplicates::DuplicationReport,
+    stats: &crate::duplication::DuplicationStats,
 ) {
-    let pct = dupes_report.stats.duplication_percentage;
+    let pct = stats.duplication_percentage;
     vital_signs.duplication_pct = Some((pct * 10.0).round() / 10.0);
-    counts.duplicated_lines = Some(dupes_report.stats.duplicated_lines);
+    counts.duplicated_lines = Some(stats.duplicated_lines);
     if let Some(ref mut vc) = vital_signs.counts {
-        vc.duplicated_lines = Some(dupes_report.stats.duplicated_lines);
-    }
-}
-
-/// Subset selector used when scoping `vital_signs`, `health_score`, and
-/// `analysis_counts` to a workspace package or a `--group-by` bucket.
-///
-/// `Full` skips filtering entirely (project-wide). `Paths` matches files whose
-/// absolute path is in the given set (exact match), which is what scoped
-/// project runs and `--group-by` use to keep every score input on the same
-/// filtered file set.
-pub enum SubsetFilter<'a> {
-    Full,
-    Paths(&'a rustc_hash::FxHashSet<std::path::PathBuf>),
-}
-
-impl SubsetFilter<'_> {
-    pub fn is_full(&self) -> bool {
-        matches!(self, Self::Full)
-    }
-
-    pub fn matches(&self, path: &std::path::Path) -> bool {
-        match self {
-            Self::Full => true,
-            Self::Paths(set) => set.contains(path),
-        }
+        vc.duplicated_lines = Some(stats.duplicated_lines);
     }
 }
 
@@ -56,8 +32,7 @@ pub struct VitalSignsAndCountsInput<'a> {
         &'a rustc_hash::FxHashMap<crate::discover::FileId, &'a std::path::PathBuf>,
     pub(crate) needs_file_scores: bool,
     pub(crate) file_scores_slice: &'a [FileHealthScore],
-    pub(crate) needs_hotspots: bool,
-    pub(crate) hotspots: &'a [HotspotEntry],
+    pub(crate) hotspots: Option<&'a [HotspotEntry]>,
     pub(crate) total_files: usize,
     pub(crate) subset: &'a SubsetFilter<'a>,
 }
@@ -96,11 +71,7 @@ pub fn compute_vital_signs_and_counts(
         } else {
             None
         },
-        hotspots: if input.needs_hotspots {
-            Some(input.hotspots)
-        } else {
-            None
-        },
+        hotspots: input.hotspots,
         total_files: input.total_files,
         analysis_counts,
     };

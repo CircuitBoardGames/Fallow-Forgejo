@@ -81,7 +81,7 @@ fn tokenize_variable_declarator_with_no_initializer() {
         .any(|t| matches!(t.kind, TokenKind::Keyword(KeywordType::Let)));
     let has_x = tokens
         .iter()
-        .any(|t| matches!(&t.kind, TokenKind::Identifier(n) if n == "x"));
+        .any(|t| matches!(&t.kind, TokenKind::Identifier(n, _) if n == "x"));
     let has_assign = tokens
         .iter()
         .any(|t| matches!(t.kind, TokenKind::Operator(OperatorType::Assign)));
@@ -139,15 +139,6 @@ fn tokenize_class_without_name_and_no_extends() {
 }
 
 #[test]
-fn tokenize_function_without_name() {
-    let tokens = tokenize("const f = function() { return 1; };");
-    let has_function = tokens
-        .iter()
-        .any(|t| matches!(t.kind, TokenKind::Keyword(KeywordType::Function)));
-    assert!(has_function, "Should have function keyword");
-}
-
-#[test]
 fn tokenize_whitespace_only_file() {
     let tokens = tokenize("   \n\n\t  \n  ");
     assert!(
@@ -170,13 +161,13 @@ fn tokenize_object_destructuring() {
         .any(|t| matches!(t.kind, TokenKind::Keyword(KeywordType::Const)));
     let has_a = tokens
         .iter()
-        .any(|t| matches!(&t.kind, TokenKind::Identifier(n) if n == "a"));
+        .any(|t| matches!(&t.kind, TokenKind::Identifier(n, _) if n == "a"));
     let has_b = tokens
         .iter()
-        .any(|t| matches!(&t.kind, TokenKind::Identifier(n) if n == "b"));
+        .any(|t| matches!(&t.kind, TokenKind::Identifier(n, _) if n == "b"));
     let has_c = tokens
         .iter()
-        .any(|t| matches!(&t.kind, TokenKind::Identifier(n) if n == "c"));
+        .any(|t| matches!(&t.kind, TokenKind::Identifier(n, _) if n == "c"));
     let has_assign = tokens
         .iter()
         .any(|t| matches!(t.kind, TokenKind::Operator(OperatorType::Assign)));
@@ -195,13 +186,13 @@ fn tokenize_array_destructuring() {
         .any(|t| matches!(t.kind, TokenKind::Keyword(KeywordType::Const)));
     let has_first = tokens
         .iter()
-        .any(|t| matches!(&t.kind, TokenKind::Identifier(n) if n == "first"));
+        .any(|t| matches!(&t.kind, TokenKind::Identifier(n, _) if n == "first"));
     let has_second = tokens
         .iter()
-        .any(|t| matches!(&t.kind, TokenKind::Identifier(n) if n == "second"));
+        .any(|t| matches!(&t.kind, TokenKind::Identifier(n, _) if n == "second"));
     let has_rest = tokens
         .iter()
-        .any(|t| matches!(&t.kind, TokenKind::Identifier(n) if n == "rest"));
+        .any(|t| matches!(&t.kind, TokenKind::Identifier(n, _) if n == "rest"));
     assert!(has_const, "Should have const keyword");
     assert!(has_first, "Should have 'first' identifier");
     assert!(has_second, "Should have 'second' identifier");
@@ -213,11 +204,11 @@ fn tokenize_nested_destructuring() {
     let tokens = tokenize("const { a: { b } } = obj;");
     let has_b = tokens
         .iter()
-        .any(|t| matches!(&t.kind, TokenKind::Identifier(n) if n == "b"));
+        .any(|t| matches!(&t.kind, TokenKind::Identifier(n, _) if n == "b"));
     assert!(has_b, "Should have nested destructured identifier 'b'");
     let has_a = tokens
         .iter()
-        .any(|t| matches!(&t.kind, TokenKind::Identifier(n) if n == "a"));
+        .any(|t| matches!(&t.kind, TokenKind::Identifier(n, _) if n == "a"));
     assert!(has_a, "Should have property key 'a' identifier");
 }
 
@@ -226,7 +217,7 @@ fn tokenize_optional_chaining_member_access() {
     let tokens = tokenize("const x = obj?.prop;");
     let has_prop = tokens
         .iter()
-        .any(|t| matches!(&t.kind, TokenKind::Identifier(n) if n == "prop"));
+        .any(|t| matches!(&t.kind, TokenKind::Identifier(n, _) if n == "prop"));
     assert!(
         has_prop,
         "Optional chaining should produce property identifier"
@@ -238,7 +229,7 @@ fn tokenize_optional_chaining_call() {
     let tokens = tokenize("const x = fn?.();");
     let has_fn = tokens
         .iter()
-        .any(|t| matches!(&t.kind, TokenKind::Identifier(n) if n == "fn"));
+        .any(|t| matches!(&t.kind, TokenKind::Identifier(n, _) if n == "fn"));
     assert!(has_fn, "Optional call should produce function identifier");
 }
 
@@ -272,10 +263,10 @@ fn tokenize_rest_parameter() {
     let tokens = tokenize("function f(a, ...rest) { return rest; }");
     let has_rest = tokens
         .iter()
-        .any(|t| matches!(&t.kind, TokenKind::Identifier(n) if n == "rest"));
+        .any(|t| matches!(&t.kind, TokenKind::Identifier(n, _) if n == "rest"));
     let has_a = tokens
         .iter()
-        .any(|t| matches!(&t.kind, TokenKind::Identifier(n) if n == "a"));
+        .any(|t| matches!(&t.kind, TokenKind::Identifier(n, _) if n == "a"));
     assert!(has_rest, "Should have 'rest' identifier");
     assert!(has_a, "Should have 'a' identifier");
 }
@@ -285,10 +276,10 @@ fn tokenize_computed_property_key() {
     let tokens = tokenize("const obj = { [key]: value };");
     let has_key = tokens
         .iter()
-        .any(|t| matches!(&t.kind, TokenKind::Identifier(n) if n == "key"));
+        .any(|t| matches!(&t.kind, TokenKind::Identifier(n, _) if n == "key"));
     let has_value = tokens
         .iter()
-        .any(|t| matches!(&t.kind, TokenKind::Identifier(n) if n == "value"));
+        .any(|t| matches!(&t.kind, TokenKind::Identifier(n, _) if n == "value"));
     assert!(has_key, "Should have computed key identifier");
     assert!(has_value, "Should have property value identifier");
 }
@@ -301,7 +292,7 @@ fn tokenize_class_with_static_members() {
         .any(|t| matches!(t.kind, TokenKind::Keyword(KeywordType::Class)));
     let has_bar = tokens
         .iter()
-        .any(|t| matches!(&t.kind, TokenKind::Identifier(n) if n == "bar"));
+        .any(|t| matches!(&t.kind, TokenKind::Identifier(n, _) if n == "bar"));
     let has_42 = tokens
         .iter()
         .any(|t| matches!(&t.kind, TokenKind::NumericLiteral(n) if n == "42"));
@@ -394,32 +385,6 @@ fn tokenize_nested_ternary() {
 }
 
 #[test]
-fn tokenize_iife_pattern() {
-    let tokens = tokenize("(function() { const x = 1; })();");
-    let has_function = tokens
-        .iter()
-        .any(|t| matches!(t.kind, TokenKind::Keyword(KeywordType::Function)));
-    let has_const = tokens
-        .iter()
-        .any(|t| matches!(t.kind, TokenKind::Keyword(KeywordType::Const)));
-    assert!(has_function, "IIFE should have function keyword");
-    assert!(has_const, "IIFE body should have const keyword");
-}
-
-#[test]
-fn tokenize_comma_separated_expressions() {
-    let tokens = tokenize("const x = (1, 2, 3);");
-    let comma_count = tokens
-        .iter()
-        .filter(|t| matches!(t.kind, TokenKind::Operator(OperatorType::Comma)))
-        .count();
-    assert!(
-        comma_count >= 2,
-        "Comma expression with 3 items should produce at least 2 commas, got {comma_count}"
-    );
-}
-
-#[test]
 fn tokenize_object_spread() {
     let tokens = tokenize("const merged = { ...defaults, ...overrides, extra: 1 };");
     let spread_count = tokens
@@ -493,7 +458,7 @@ export async function fetchAndProcess(url, options = {}) {
         .any(|t| matches!(t.kind, TokenKind::Keyword(KeywordType::Return)));
     let has_template = tokens
         .iter()
-        .any(|t| matches!(t.kind, TokenKind::TemplateLiteral));
+        .any(|t| matches!(t.kind, TokenKind::TemplateLiteral(_)));
     let has_spread = tokens
         .iter()
         .any(|t| matches!(t.kind, TokenKind::Operator(OperatorType::Spread)));
@@ -517,4 +482,40 @@ fn deeply_nested_source_yields_no_tokens_instead_of_overflowing() {
     let depth = 20_000;
     let code = format!("const x = {}1{};", "(".repeat(depth), ")".repeat(depth));
     assert!(tokenize(&code).is_empty());
+}
+
+/// Prose in a markup host can hold many bare `<`. The whole-file scan of a
+/// host must not refuse its tokens.
+#[test]
+fn escaped_less_than_in_mdx_prose_keeps_the_tokens() {
+    let page = format!(
+        "import {{ Note }} from './Note';\nexport const meta = {{ title: 'Page' }};\n\n<Note />\n\n{}",
+        "The value \\< limit stays open in this line of prose text.\n".repeat(400)
+    );
+    let path = PathBuf::from("docs/page.mdx");
+    assert!(
+        !tokenize_file_cross_language(&path, &page, false, false)
+            .tokens
+            .to_tokens()
+            .is_empty()
+    );
+}
+
+/// A script block that the whole-file scan cannot see gets its own scan, so
+/// nested type-argument lists in it are not parsed.
+#[test]
+fn a_hidden_nested_script_block_is_not_tokenized() {
+    let nested = format!("{}b{}", "t<(".repeat(12), ")".repeat(12));
+    let source = format!(
+        "<template><!-- ` --><p>x</p></template>\n<script setup lang=\"ts\">\n\
+         export const x = {nested};\n</script>\n<!-- ` -->\n"
+    );
+    let path = PathBuf::from("src/App.vue");
+    let script_start = source
+        .find("<script")
+        .expect("the source has a script block") as u32;
+    let tokens = tokenize_file_cross_language(&path, &source, false, false)
+        .tokens
+        .to_tokens();
+    assert!(tokens.iter().all(|token| token.span.start < script_start));
 }

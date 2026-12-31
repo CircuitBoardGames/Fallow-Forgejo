@@ -15,28 +15,49 @@ pub struct MutationPlanParams {
     /// and never grants process-global trust.
     pub allow_remote_extends: Option<bool>,
 
+    /// Exclude tests and development files from the JavaScript or TypeScript plan.
+    /// Set false to include them even when the environment or config enables production mode.
+    pub production: Option<bool>,
+
     /// Base ref for the default changed-code scope. Omitted: the base is
     /// detected as for `audit`.
     pub changed_since: Option<String>,
 
-    /// Plan every source file instead of the changed code.
+    /// Plan all source files (honors `mutation.include`/`ignore`).
     pub all: Option<bool>,
 
-    /// Plan only these files or directories, relative to the root.
+    /// Plan these root-relative files or directories (overrides `mutation.include`, honors `ignore`).
     pub paths: Option<Vec<String>>,
 
     /// Maximum number of mutants to plan; the rest are `pending`. A run fills
     /// the limit with covered mutants, so it can also run a `pending` one.
+    #[schemars(range(min = 1))]
     pub max_mutants: Option<usize>,
 
+    /// Keep at most this many mutants on each line; the rest are `pending`
+    /// with the reason `sampled-out`. Omitted: the `mutation.mutantsPerLine`
+    /// config key, else no limit.
+    #[schemars(range(min = 1))]
+    pub mutants_per_line: Option<usize>,
+
+    /// Plan every mutant of each function that holds a changed line. Omitted:
+    /// the `mutation.functionScope` config key, else the changed lines only.
+    pub function_scope: Option<bool>,
+
     /// Kebab-case operator names, for example `relational-operator`.
-    /// Omitted: the `mutation.operators` config key, else every operator.
+    /// Omitted: the `mutation.operators` config key, else the default set.
+    /// The opt-in operators, such as `block-statement`, run only when named.
     pub operators: Option<Vec<String>>,
+
+    /// Also list the mutants that a syntactic rule proves equivalent, as
+    /// `skipped`, with `counts.skipped_by_reason`. The plan leaves them out.
+    pub skipped: Option<bool>,
 
     /// Disable the incremental parse cache.
     pub no_cache: Option<bool>,
 
-    /// Parser thread count; defaults to CPU cores.
+    /// Parser thread count (1 to 256); defaults to CPU cores.
+    #[schemars(range(min = 1, max = 256))]
     pub threads: Option<usize>,
 
     /// The Cargo package of a Rust workspace with more than one package.
@@ -59,6 +80,12 @@ pub struct MutationInspectParams {
     /// project.
     #[schemars(length(min = 1))]
     pub report: Option<String>,
+
+    /// Path to the authored mutants document of the run (`--mutants`). The
+    /// report holds no text of an authored edit, so the code of an authored
+    /// mutant needs its entry. A relative path resolves as `report` does.
+    #[schemars(length(min = 1))]
+    pub mutants: Option<String>,
 
     /// Project root; defaults to the working directory.
     pub root: Option<String>,
@@ -86,6 +113,12 @@ pub struct MutationTasksParams {
     /// `fallow mutation` run saved in the Fallow cache of the project.
     #[schemars(length(min = 1))]
     pub report: Option<String>,
+
+    /// Path to the authored mutants document of the run (`--mutants`). The
+    /// report holds no text of an authored edit, so the code of an authored
+    /// mutant needs its entry. A relative path resolves as `report` does.
+    #[schemars(length(min = 1))]
+    pub mutants: Option<String>,
 
     /// Project root; defaults to the working directory.
     pub root: Option<String>,

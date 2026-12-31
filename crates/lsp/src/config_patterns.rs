@@ -1,7 +1,8 @@
 //! Config entries that had no effect, as diagnostics on the config file: the
 //! patterns that matched nothing (`ignoreFindings`, `ignoreDependencies`), the
-//! redundant entries (`entry`, `ignoreDependencies`, `ignorePatterns`) and the
-//! `overrides` rules that cannot change a result.
+//! redundant entries (`entry`, `ignoreDependencies`, `ignorePatterns`), the
+//! `overrides` rules that cannot change a result, and the `overrides[].files`
+//! globs that matched no file.
 //!
 //! The CLI reports these patterns in `workspace_diagnostics[]`. The editor
 //! marks the entry in the config file that declares it. A pattern whose entry
@@ -51,6 +52,9 @@ pub fn collect(
             let span = if let Some((setting, pattern)) = diagnostic.kind.unmatched_config_pattern()
             {
                 config_path.and_then(|path| FallowConfig::locate_list_entry(path, setting, pattern))
+            } else if let Some((pattern, files, _, _)) = diagnostic.kind.unmatched_override_glob() {
+                config_path
+                    .and_then(|path| FallowConfig::locate_override_glob(path, files, pattern))
             } else {
                 let (rule, files, _) = diagnostic.kind.ineffective_override()?;
                 config_path.and_then(|path| FallowConfig::locate_override_rule(path, rule, files))
@@ -70,7 +74,7 @@ pub fn collect(
 /// order mark. The editor buffer does not hold the mark, so the position
 /// counts from the end of the mark.
 fn pattern_location(span: ConfigEntrySpan) -> Option<PatternLocation> {
-    let content = std::fs::read_to_string(&span.path).ok()?;
+    let content = fallow_engine::project_text::read_regular_text(&span.path).ok()?;
     let mark_len = byte_order_mark_len(&content);
     let text = &content[mark_len..];
     Some(PatternLocation {
@@ -112,13 +116,18 @@ pub fn push_diagnostics(
         let Some(uri) = Uri::from_file_path(&location.path) else {
             continue;
         };
+        let is_code_error = pattern.code.starts_with("FALLOW_CODE_");
         let diagnostic = Diagnostic {
             range: location.range,
-            severity: Some(DiagnosticSeverity::INFORMATION),
+            severity: Some(if is_code_error {
+                DiagnosticSeverity::ERROR
+            } else {
+                DiagnosticSeverity::INFORMATION
+            }),
             source: Some("fallow".to_string()),
             code: Some(NumberOrString::String(pattern.code.to_string())),
             message: pattern.message.clone(),
-            tags: Some(vec![DiagnosticTag::UNNECESSARY]),
+            tags: (!is_code_error).then(|| vec![DiagnosticTag::UNNECESSARY]),
             ..Default::default()
         };
         let diagnostics = map.entry(uri).or_default();

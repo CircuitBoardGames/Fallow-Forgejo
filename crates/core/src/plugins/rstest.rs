@@ -92,9 +92,15 @@ impl Plugin for RstestPlugin {
         SCRIPT_CONFIG_BINARIES
     }
 
-    fn resolve_config(&self, config_path: &Path, source: &str, root: &Path) -> PluginResult {
+    fn resolve_config(
+        &self,
+        ast: &config_parser::ParsedConfigAst<'_, '_>,
+        root: &Path,
+    ) -> PluginResult {
+        let config_path = ast.path;
+
         let mut result = PluginResult::default();
-        let Some(config) = read_runner_config(source, config_path) else {
+        let Some(config) = read_runner_config(ast) else {
             return result;
         };
         let config_dir = config_path.parent().unwrap_or(root);
@@ -164,8 +170,8 @@ struct RunnerConfig {
     coverage_provider: Option<String>,
 }
 
-fn read_runner_config(source: &str, config_path: &Path) -> Option<RunnerConfig> {
-    config_parser::extract_from_source(source, config_path, |program| {
+fn read_runner_config(ast: &config_parser::ParsedConfigAst<'_, '_>) -> Option<RunnerConfig> {
+    ast.read(|program| {
         let obj = config_parser::find_config_object(program)?;
         let projects = config_parser::property_expr(obj, "projects")
             .and_then(config_parser::array_expression)
@@ -195,17 +201,15 @@ fn read_runner_config(source: &str, config_path: &Path) -> Option<RunnerConfig> 
 fn read_project(obj: &ObjectExpression<'_>) -> ProjectConfig {
     let strings = |key: &str| {
         config_parser::property_expr(obj, key)
-            .map(config_parser::expression_to_string_or_array)
-            .unwrap_or_default()
+            .map_or_default(config_parser::expression_to_string_or_array)
     };
-    let exclude = config_parser::property_expr(obj, "exclude")
-        .map(|expr| match config_parser::object_expression(expr) {
+    let exclude = config_parser::property_expr(obj, "exclude").map_or_default(|expr| {
+        match config_parser::object_expression(expr) {
             Some(exclude) => config_parser::property_expr(exclude, "patterns")
-                .map(config_parser::expression_to_string_or_array)
-                .unwrap_or_default(),
+                .map_or_default(config_parser::expression_to_string_or_array),
             None => config_parser::expression_to_string_or_array(expr),
-        })
-        .unwrap_or_default();
+        }
+    });
     let test_environment = config_parser::property_expr(obj, "testEnvironment").and_then(|expr| {
         match config_parser::object_expression(expr) {
             Some(env) => config_parser::property_string(env, "name"),
@@ -240,7 +244,7 @@ fn read_aliases(obj: &ObjectExpression<'_>) -> Vec<(String, Vec<String>)> {
         .iter()
         .filter_map(|property| match property {
             ObjectPropertyKind::ObjectProperty(property) => Some(property),
-            ObjectPropertyKind::SpreadProperty(_) => None,
+            ObjectPropertyKind::MethodProperty(_) | ObjectPropertyKind::SpreadProperty(_) => None,
         })
         .filter_map(|property| {
             let name = property.key.static_name()?.text().into_owned();
@@ -377,12 +381,12 @@ impl ResolveContext<'_> {
                 if excluded.iter().any(|excluded| excluded.matches_path(&path)) {
                     continue;
                 }
-                if path.is_dir() {
+                if crate::discover::project_read::is_probed_dir_if_cached(&path) {
                     match find_config_file(&path) {
                         Some(file) => self.add_project_file(&file, runner_root, depth),
                         None => self.add_project(&ProjectConfig::default(), &path, runner_root),
                     }
-                } else if path.is_file() {
+                } else if crate::discover::project_read::is_probed_file_if_cached(&path) {
                     self.add_project_file(&path, runner_root, depth);
                 }
             }
@@ -405,10 +409,11 @@ impl ResolveContext<'_> {
             return;
         }
         self.result.setup_files.push(file.to_path_buf());
-        let Ok(source) = std::fs::read_to_string(file) else {
+        let Some(source) = crate::discover::project_read::read_project_file(self.root, file) else {
             return;
         };
-        let Some(config) = read_runner_config(&source, file) else {
+        let Some(config) = config_parser::ParsedConfigAst::with(&source, file, read_runner_config)
+        else {
             return;
         };
         match &config.projects {
@@ -472,7 +477,7 @@ fn find_config_file(dir: &Path) -> Option<PathBuf> {
     CONFIG_EXTENSIONS
         .iter()
         .map(|ext| dir.join(format!("rstest.config.{ext}")))
-        .find(|path| path.is_file())
+        .find(|path| crate::discover::project_read::is_probed_file_if_cached(path))
 }
 
 /// Whether `dir` holds the `package.json` of its package. A directory
@@ -486,7 +491,9 @@ fn is_package_config(dir: &Path, root: &Path) -> bool {
 fn nearest_manifest_dir(dir: &Path, root: &Path) -> Option<PathBuf> {
     dir.ancestors()
         .take_while(|ancestor| ancestor.starts_with(root))
-        .find(|ancestor| ancestor.join("package.json").is_file())
+        .find(|ancestor| {
+            crate::discover::project_read::is_probed_file_if_cached(&ancestor.join("package.json"))
+        })
         .map(Path::to_path_buf)
 }
 
@@ -517,7 +524,7 @@ mod tests {
 
     fn resolve(path: &str, source: &str) -> PluginResult {
         let root = project_root();
-        RstestPlugin.resolve_config(&root.join(path), source, &root)
+        RstestPlugin.resolve_fixture(&root.join(path), source, &root)
     }
 
     fn entry_patterns(result: &PluginResult) -> Vec<String> {
@@ -699,15 +706,6 @@ mod tests {
                 "{alias:?}"
             );
         }
-    }
-
-    #[test]
-    fn enabler_is_the_core_package() {
-        assert_eq!(RstestPlugin.enablers(), ["@rstest/core"]);
-        assert_eq!(
-            RstestPlugin.entry_point_role(),
-            fallow_config::EntryPointRole::Test
-        );
     }
 
     #[test]

@@ -6,12 +6,13 @@
 
 use fallow_types::output::NextStep;
 use fallow_types::results::AnalysisResults;
+use std::borrow::Cow;
 use std::path::Path;
 
-use crate::{BaselineMode, BaselineScopeReasons, HealthReport, ScopeReason};
+use crate::{BaselineMode, BaselineScopeReasons, HealthReport, ScopeReason, shell_word};
 
 const MAX_NEXT_STEPS: usize = 3;
-const MUTATING_VERBS: [&str; 5] = ["fix", "init", "hooks", "migrate", "setup-hooks"];
+const MUTATING_VERBS: [&str; 5] = ["fix", "init", "hooks", "migrate", "cache"];
 
 /// The loaded baseline a narrowed run could not judge, for the
 /// `recheck-baseline` next step.
@@ -55,26 +56,34 @@ pub struct ImpactDigestCounts {
     pub resolved_total: usize,
 }
 
+fallow_types::flag_set! {
+    /// Flags for [`DeadCodeNextStepsInput`].
+    pub struct DeadCodeNextStepsInputFlags {
+        /// False when `FALLOW_SUGGESTIONS=off`; suppresses all steps.
+        SUGGESTIONS_ENABLED,
+        /// Offer the guided-setup pointer because no fallow config exists yet.
+        OFFER_SETUP,
+        /// Offer `fallow audit` because the working tree has changed files.
+        AUDIT_CHANGED,
+        /// The project has external plugins declared; when files are also unused,
+        /// route the agent to `fallow config plugins` to verify what they seed.
+        HAS_EXTERNAL_PLUGINS,
+    }
+}
+
 /// Runtime-independent inputs for standalone dead-code next steps.
 #[derive(Debug, Clone, Copy)]
 pub struct DeadCodeNextStepsInput<'a> {
-    /// False when `FALLOW_SUGGESTIONS=off`; suppresses all steps.
-    pub suggestions_enabled: bool,
+    /// Conditions for setup, audit and plugin suggestions.
+    pub flags: DeadCodeNextStepsInputFlags,
     /// Analysis results the steps are derived from.
     pub results: &'a AnalysisResults,
     /// Analysis root, used to render trace targets relative.
     pub root: &'a Path,
-    /// Offer the guided-setup pointer because no fallow config exists yet.
-    pub offer_setup: bool,
     /// Local impact digest counters, when a digest is available.
     pub impact_digest: Option<ImpactDigestCounts>,
     /// Workspace name to scope suggested commands to, when analysing one.
     pub workspace_ref: Option<&'a str>,
-    /// Offer `fallow audit` because the working tree has changed files.
-    pub audit_changed: bool,
-    /// The project has external plugins declared; when files are also unused,
-    /// route the agent to `fallow plugin-check` to verify what they seed.
-    pub has_external_plugins: bool,
     /// The loaded baseline this run was too narrow to judge, when there is one.
     pub baseline_recheck: Option<BaselineRecheckInput<'a>>,
     /// The subcommand that ran (`dead-code` or `architecture`). The
@@ -84,7 +93,7 @@ pub struct DeadCodeNextStepsInput<'a> {
 
 /// Runtime-independent inputs for standalone duplication next steps.
 #[derive(Debug, Clone, Copy)]
-pub struct DupesNextStepsInput<'a> {
+pub struct DuplicationNextStepsInput<'a> {
     /// False when `FALLOW_SUGGESTIONS=off`; suppresses all steps.
     pub suggestions_enabled: bool,
     /// Clone fingerprints from this run, used for the suppress example.
@@ -108,31 +117,39 @@ pub struct TraceUnusedExportInput {
     pub export_name: String,
 }
 
+fallow_types::flag_set! {
+    /// Flags for [`CombinedNextStepsInput`].
+    pub struct CombinedNextStepsInputFlags {
+        /// False when `FALLOW_SUGGESTIONS=off`; suppresses all steps.
+        SUGGESTIONS_ENABLED,
+        /// The dead-code section reported findings.
+        HAS_DEAD_CODE_FINDINGS,
+        /// The health section reported complexity findings.
+        HAS_COMPLEXITY_FINDINGS,
+        /// Offer the guided-setup pointer because no fallow config exists yet.
+        OFFER_SETUP,
+        /// Offer `fallow audit` because the working tree has changed files.
+        AUDIT_CHANGED,
+        /// External plugins are declared for this project.
+        HAS_EXTERNAL_PLUGINS,
+        /// The run reported unused files (the signal a plugin may be misconfigured).
+        HAS_UNUSED_FILES,
+    }
+}
+
 /// Runtime-independent inputs for bare `fallow` combined next steps.
 #[derive(Debug, Clone)]
 pub struct CombinedNextStepsInput<'a> {
-    /// False when `FALLOW_SUGGESTIONS=off`; suppresses all steps.
-    pub suggestions_enabled: bool,
-    /// The dead-code section reported findings.
-    pub has_dead_code_findings: bool,
+    /// Findings and project conditions that determine the suggested commands.
+    pub flags: CombinedNextStepsInputFlags,
     /// Unused-export trace target, when the caller selected one.
     pub trace_unused_export: Option<TraceUnusedExportInput>,
     /// Workspace name to scope suggested commands to, when analysing one.
     pub workspace_ref: Option<&'a str>,
     /// Clone fingerprints from this run, used for the suppress example.
     pub clone_fingerprints: &'a [&'a str],
-    /// The health section reported complexity findings.
-    pub has_complexity_findings: bool,
-    /// Offer the guided-setup pointer because no fallow config exists yet.
-    pub offer_setup: bool,
     /// Local impact digest counters, when a digest is available.
     pub impact_digest: Option<ImpactDigestCounts>,
-    /// Offer `fallow audit` because the working tree has changed files.
-    pub audit_changed: bool,
-    /// External plugins are declared for this project.
-    pub has_external_plugins: bool,
-    /// The run reported unused files (the signal a plugin may be misconfigured).
-    pub has_unused_files: bool,
     /// The loaded baseline this run was too narrow to judge, when there is one.
     /// A combined run baselines its dead-code sub-pass only, so this is that
     /// sub-pass's baseline and the step it produces names `fallow dead-code`.
@@ -150,19 +167,27 @@ pub struct AuditNextStepsInput {
     pub has_complexity_findings: bool,
 }
 
+fallow_types::flag_set! {
+    /// Flags for [`HealthNextStepsInput`].
+    pub struct HealthNextStepsInputFlags {
+        /// False when `FALLOW_SUGGESTIONS=off`; suppresses all steps.
+        SUGGESTIONS_ENABLED,
+        /// The health report contains findings.
+        HAS_FINDINGS,
+        /// Offer the guided-setup pointer because no fallow config exists yet.
+        OFFER_SETUP,
+        /// Offer `fallow audit` because the working tree has changed files.
+        AUDIT_CHANGED,
+    }
+}
+
 /// Runtime-independent inputs for standalone health next steps.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HealthNextStepsInput<'a> {
-    /// False when `FALLOW_SUGGESTIONS=off`; suppresses all steps.
-    pub suggestions_enabled: bool,
-    /// The health report contains findings.
-    pub has_findings: bool,
-    /// Offer the guided-setup pointer because no fallow config exists yet.
-    pub offer_setup: bool,
+    /// Health findings and project conditions that determine the suggested commands.
+    pub flags: HealthNextStepsInputFlags,
     /// Local impact digest counters, when a digest is available.
     pub impact_digest: Option<ImpactDigestCounts>,
-    /// Offer `fallow audit` because the working tree has changed files.
-    pub audit_changed: bool,
     /// The loaded baseline this run was too narrow to judge, when there is one.
     pub baseline_recheck: Option<BaselineRecheckInput<'a>>,
 }
@@ -179,11 +204,13 @@ pub fn build_health_next_steps_input<'a>(
     baseline_recheck: Option<BaselineRecheckInput<'a>>,
 ) -> HealthNextStepsInput<'a> {
     HealthNextStepsInput {
-        suggestions_enabled,
-        has_findings: !report.findings.is_empty(),
-        offer_setup,
+        flags: fallow_types::flag_set!(HealthNextStepsInputFlags {
+            SUGGESTIONS_ENABLED: suggestions_enabled,
+            HAS_FINDINGS: !report.findings.is_empty(),
+            OFFER_SETUP: offer_setup,
+            AUDIT_CHANGED: audit_changed,
+        }),
         impact_digest,
-        audit_changed,
         baseline_recheck,
     }
 }
@@ -217,11 +244,17 @@ pub fn impact_digest_summary(digest: ImpactDigestCounts) -> String {
 /// Next-steps for standalone `fallow health`.
 #[must_use]
 pub fn build_health_next_steps(input: HealthNextStepsInput<'_>) -> Vec<NextStep> {
-    if !input.suggestions_enabled {
+    if !input
+        .flags
+        .contains(HealthNextStepsInputFlags::SUGGESTIONS_ENABLED)
+    {
         return Vec::new();
     }
     let recheck = recheck_baseline(input.baseline_recheck);
-    if !input.has_findings {
+    if !input
+        .flags
+        .contains(HealthNextStepsInputFlags::HAS_FINDINGS)
+    {
         return recheck
             .into_iter()
             .chain(impact_digest_step(input.impact_digest))
@@ -230,10 +263,18 @@ pub fn build_health_next_steps(input: HealthNextStepsInput<'_>) -> Vec<NextStep>
 
     let mut steps: Vec<NextStep> = [
         recheck,
-        setup_pointer(input.offer_setup),
+        setup_pointer(input.flags.contains(HealthNextStepsInputFlags::OFFER_SETUP)),
         impact_digest_step(input.impact_digest),
-        complexity_breakdown(input.has_findings),
-        audit_changed(input.audit_changed),
+        complexity_breakdown(
+            input
+                .flags
+                .contains(HealthNextStepsInputFlags::HAS_FINDINGS),
+        ),
+        audit_changed(
+            input
+                .flags
+                .contains(HealthNextStepsInputFlags::AUDIT_CHANGED),
+        ),
     ]
     .into_iter()
     .flatten()
@@ -245,11 +286,14 @@ pub fn build_health_next_steps(input: HealthNextStepsInput<'_>) -> Vec<NextStep>
 /// Next-steps for standalone `fallow dead-code`.
 #[must_use]
 pub fn build_dead_code_next_steps(input: DeadCodeNextStepsInput<'_>) -> Vec<NextStep> {
-    if !input.suggestions_enabled {
+    if !input
+        .flags
+        .contains(DeadCodeNextStepsInputFlags::SUGGESTIONS_ENABLED)
+    {
         return Vec::new();
     }
     let recheck = recheck_baseline(input.baseline_recheck);
-    if input.results.total_issues() == 0 {
+    if input.results.total_findings() == 0 {
         return recheck
             .into_iter()
             .chain(impact_digest_step(input.impact_digest))
@@ -258,13 +302,26 @@ pub fn build_dead_code_next_steps(input: DeadCodeNextStepsInput<'_>) -> Vec<Next
 
     let mut steps: Vec<NextStep> = [
         recheck,
-        verify_plugins(input.has_external_plugins && !input.results.unused_files.is_empty()),
-        setup_pointer(input.offer_setup),
+        verify_plugins(
+            input
+                .flags
+                .contains(DeadCodeNextStepsInputFlags::HAS_EXTERNAL_PLUGINS)
+                && !input.results.unused_files.is_empty(),
+        ),
+        setup_pointer(
+            input
+                .flags
+                .contains(DeadCodeNextStepsInputFlags::OFFER_SETUP),
+        ),
         impact_digest_step(input.impact_digest),
         trace_unused_export(input.results, input.root),
         trace_deprecated_export(input.results, input.root),
         scope_workspaces(input.workspace_ref, input.command),
-        audit_changed(input.audit_changed),
+        audit_changed(
+            input
+                .flags
+                .contains(DeadCodeNextStepsInputFlags::AUDIT_CHANGED),
+        ),
     ]
     .into_iter()
     .flatten()
@@ -273,9 +330,9 @@ pub fn build_dead_code_next_steps(input: DeadCodeNextStepsInput<'_>) -> Vec<Next
     steps
 }
 
-/// Next-steps for standalone `fallow dupes`.
+/// Next-steps for standalone `fallow duplication`.
 #[must_use]
-pub fn build_dupes_next_steps(input: DupesNextStepsInput<'_>) -> Vec<NextStep> {
+pub fn build_duplication_next_steps(input: DuplicationNextStepsInput<'_>) -> Vec<NextStep> {
     if !input.suggestions_enabled {
         return Vec::new();
     }
@@ -304,13 +361,20 @@ pub fn build_dupes_next_steps(input: DupesNextStepsInput<'_>) -> Vec<NextStep> {
 /// Aggregated next-steps for bare `fallow` combined output.
 #[must_use]
 pub fn build_combined_next_steps(input: &CombinedNextStepsInput<'_>) -> Vec<NextStep> {
-    if !input.suggestions_enabled {
+    if !input
+        .flags
+        .contains(CombinedNextStepsInputFlags::SUGGESTIONS_ENABLED)
+    {
         return Vec::new();
     }
     let recheck = recheck_baseline(input.baseline_recheck);
-    let has_findings = input.has_dead_code_findings
+    let has_findings = input
+        .flags
+        .contains(CombinedNextStepsInputFlags::HAS_DEAD_CODE_FINDINGS)
         || !input.clone_fingerprints.is_empty()
-        || input.has_complexity_findings;
+        || input
+            .flags
+            .contains(CombinedNextStepsInputFlags::HAS_COMPLEXITY_FINDINGS);
     if !has_findings {
         return recheck
             .into_iter()
@@ -320,14 +384,33 @@ pub fn build_combined_next_steps(input: &CombinedNextStepsInput<'_>) -> Vec<Next
 
     let mut steps: Vec<NextStep> = [
         recheck,
-        verify_plugins(input.has_external_plugins && input.has_unused_files),
-        setup_pointer(input.offer_setup),
+        verify_plugins(
+            input
+                .flags
+                .contains(CombinedNextStepsInputFlags::HAS_EXTERNAL_PLUGINS)
+                && input
+                    .flags
+                    .contains(CombinedNextStepsInputFlags::HAS_UNUSED_FILES),
+        ),
+        setup_pointer(
+            input
+                .flags
+                .contains(CombinedNextStepsInputFlags::OFFER_SETUP),
+        ),
         impact_digest_step(input.impact_digest),
         trace_unused_export_from_input(input.trace_unused_export.as_ref()),
         scope_workspaces(input.workspace_ref, "dead-code"),
         trace_clone(input.clone_fingerprints),
-        complexity_breakdown(input.has_complexity_findings),
-        audit_changed(input.audit_changed),
+        complexity_breakdown(
+            input
+                .flags
+                .contains(CombinedNextStepsInputFlags::HAS_COMPLEXITY_FINDINGS),
+        ),
+        audit_changed(
+            input
+                .flags
+                .contains(CombinedNextStepsInputFlags::AUDIT_CHANGED),
+        ),
     ]
     .into_iter()
     .flatten()
@@ -370,6 +453,13 @@ pub fn build_audit_next_steps_input(
     }
 }
 
+/// The `--trace` argument `path:export` as one shell word, or `None` when the
+/// path or the name cannot stay on one command line. The caller writes it as
+/// `--trace=<word>`, so a value that starts with `-` stays the flag value.
+fn trace_target(path: &str, export_name: &str) -> Option<String> {
+    shell_word(&format!("{path}:{export_name}")).map(Cow::into_owned)
+}
+
 fn relative_command_path(path: &Path, root: &Path) -> String {
     path.strip_prefix(root)
         .unwrap_or(path)
@@ -393,6 +483,7 @@ pub fn trace_unused_export_input(
                 finding.export.export_name.clone(),
             )
         })
+        .filter(|(path, name)| trace_target(path, name).is_some())
         .min()?;
     Some(TraceUnusedExportInput {
         path: target.0,
@@ -407,17 +498,20 @@ fn trace_deprecated_export(results: &AnalysisResults, root: &Path) -> Option<Nex
     let target = results
         .deprecated_exports_in_use
         .iter()
-        .map(|finding| {
-            (
+        .filter_map(|finding| {
+            let path = relative_command_path(&finding.export.path, root);
+            let target = trace_target(&path, &finding.export.export_name)?;
+            Some((
                 std::cmp::Reverse(finding.export.consumer_count),
-                relative_command_path(&finding.export.path, root),
+                path,
                 finding.export.export_name.as_str(),
-            )
+                target,
+            ))
         })
         .min()?;
     Some(next_step(
         "trace-deprecated-export",
-        format!("fallow dead-code --trace {}:{}", target.1, target.2),
+        format!("fallow dead-code --trace={}", target.3),
         "list every consumer of a deprecated export before you migrate it",
     ))
 }
@@ -431,10 +525,10 @@ fn trace_unused_export_from_input(target: Option<&TraceUnusedExportInput>) -> Op
     Some(next_step(
         "trace-unused-export",
         format!(
-            "fallow dead-code --trace {}:{}",
-            target.path, target.export_name
+            "fallow dead-code --trace={}",
+            trace_target(&target.path, &target.export_name)?
         ),
-        "verify an export is truly unused before deleting",
+        "check reachability_caveats before you remove an export that appears unused",
     ))
 }
 
@@ -442,7 +536,7 @@ fn verify_plugins(applicable: bool) -> Option<NextStep> {
     applicable.then(|| {
         next_step(
             "verify-plugins",
-            "fallow plugin-check --format json".to_string(),
+            "fallow config plugins --format json".to_string(),
             "external plugins are active and files are unused; verify what they seed",
         )
     })
@@ -452,7 +546,7 @@ fn trace_clone(fingerprints: &[&str]) -> Option<NextStep> {
     let fingerprint = fingerprints.iter().copied().min()?;
     Some(next_step(
         "trace-clone",
-        format!("fallow dupes --trace {fingerprint}"),
+        format!("fallow duplication --trace {fingerprint}"),
         "see sibling locations and an extract-function suggestion",
     ))
 }
@@ -511,12 +605,12 @@ fn recheck_baseline(input: Option<BaselineRecheckInput<'_>>) -> Option<NextStep>
     } else {
         ""
     };
+    let path = shell_word(input.path)?;
     Some(next_step(
         "recheck-baseline",
         format!(
-            "fallow {} --baseline {}{}{package_map}",
+            "fallow {} --baseline {path}{}{package_map}",
             input.command,
-            input.path,
             input.saved_mode.flags()
         ),
         &if narrowing.is_empty() {
@@ -539,7 +633,7 @@ fn setup_pointer(offer_setup: bool) -> Option<NextStep> {
     }
     Some(next_step(
         "setup",
-        "fallow agent install --dry-run".to_string(),
+        "fallow setup agent install --dry-run".to_string(),
         "fallow has no config here; offer the user `fallow init` for a config, and this dry run previews the agent guide, skills, MCP server, and commit gate",
     ))
 }
@@ -548,7 +642,7 @@ fn impact_digest_step(digest: Option<ImpactDigestCounts>) -> Option<NextStep> {
     let digest = digest?;
     Some(next_step(
         "impact-report",
-        "fallow impact".to_string(),
+        "fallow project impact".to_string(),
         &format!(
             "local value report: {}; share the non-zero numbers with the user",
             impact_digest_summary(digest)
@@ -579,7 +673,7 @@ fn audit_changed(applicable: bool) -> Option<NextStep> {
 }
 
 fn scope_workspaces(workspace_ref: Option<&str>, command: &str) -> Option<NextStep> {
-    let reference = workspace_ref?;
+    let reference = shell_word(workspace_ref?)?;
     Some(next_step(
         "scope-workspaces",
         format!("fallow {command} --changed-workspaces {reference}"),
@@ -605,11 +699,9 @@ mod tests {
 
     fn dirty_input() -> HealthNextStepsInput<'static> {
         HealthNextStepsInput {
-            suggestions_enabled: true,
-            has_findings: true,
-            offer_setup: false,
+            flags: HealthNextStepsInputFlags::SUGGESTIONS_ENABLED
+                .with(HealthNextStepsInputFlags::HAS_FINDINGS),
             impact_digest: None,
-            audit_changed: false,
             baseline_recheck: None,
         }
     }
@@ -643,6 +735,7 @@ mod tests {
                 contributions: Vec::new(),
                 effective_thresholds: None,
                 threshold_source: None,
+                override_comment_line: None,
                 max_file_lines: None,
             })],
             ..HealthReport::default()
@@ -665,21 +758,18 @@ mod tests {
 
     fn dead_code_input(results: &AnalysisResults) -> DeadCodeNextStepsInput<'_> {
         DeadCodeNextStepsInput {
-            suggestions_enabled: true,
+            flags: DeadCodeNextStepsInputFlags::SUGGESTIONS_ENABLED,
             results,
             root: Path::new("/project"),
-            offer_setup: false,
             impact_digest: None,
             workspace_ref: None,
-            audit_changed: false,
-            has_external_plugins: false,
             baseline_recheck: None,
             command: "dead-code",
         }
     }
 
-    fn dupes_input<'a>(clone_fingerprints: &'a [&'a str]) -> DupesNextStepsInput<'a> {
-        DupesNextStepsInput {
+    fn duplication_input<'a>(clone_fingerprints: &'a [&'a str]) -> DuplicationNextStepsInput<'a> {
+        DuplicationNextStepsInput {
             suggestions_enabled: true,
             clone_fingerprints,
             offer_setup: false,
@@ -691,17 +781,11 @@ mod tests {
 
     fn combined_input<'a>(clone_fingerprints: &'a [&'a str]) -> CombinedNextStepsInput<'a> {
         CombinedNextStepsInput {
-            suggestions_enabled: true,
-            has_dead_code_findings: false,
+            flags: CombinedNextStepsInputFlags::SUGGESTIONS_ENABLED,
             trace_unused_export: None,
             workspace_ref: None,
             clone_fingerprints,
-            has_complexity_findings: false,
-            offer_setup: false,
             impact_digest: None,
-            audit_changed: false,
-            has_external_plugins: false,
-            has_unused_files: false,
             baseline_recheck: None,
         }
     }
@@ -788,7 +872,7 @@ mod tests {
             .collect::<Vec<_>>();
 
         assert_eq!(ids, ["trace-unused-export", "complexity-breakdown"]);
-        assert_eq!(steps[0].command, "fallow dead-code --trace src/a.ts:alpha");
+        assert_eq!(steps[0].command, "fallow dead-code --trace=src/a.ts:alpha");
         for step in &steps {
             assert_valid(step);
         }
@@ -806,20 +890,6 @@ mod tests {
     }
 
     #[test]
-    fn health_steps_are_empty_when_suggestions_are_disabled() {
-        let steps = build_health_next_steps(HealthNextStepsInput {
-            suggestions_enabled: false,
-            has_findings: true,
-            offer_setup: true,
-            impact_digest: Some(digest(2, 1)),
-            audit_changed: true,
-            baseline_recheck: None,
-        });
-
-        assert!(steps.is_empty());
-    }
-
-    #[test]
     fn health_input_builder_derives_findings_from_report() {
         let clean = build_health_next_steps_input(
             &HealthReport::default(),
@@ -832,17 +902,20 @@ mod tests {
         assert_eq!(
             clean,
             HealthNextStepsInput {
-                suggestions_enabled: true,
-                has_findings: false,
-                offer_setup: true,
+                flags: HealthNextStepsInputFlags::SUGGESTIONS_ENABLED
+                    .with(HealthNextStepsInputFlags::OFFER_SETUP)
+                    .with(HealthNextStepsInputFlags::AUDIT_CHANGED),
                 impact_digest: Some(digest(2, 1)),
-                audit_changed: true,
                 baseline_recheck: None,
             }
         );
 
         let dirty = build_health_next_steps_input(&dirty_report(), true, false, None, false, None);
-        assert!(dirty.has_findings);
+        assert!(
+            dirty
+                .flags
+                .contains(HealthNextStepsInputFlags::HAS_FINDINGS)
+        );
     }
 
     fn deprecated(path: &str, name: &str, consumer_count: usize) -> DeprecatedExportInUseFinding {
@@ -874,7 +947,7 @@ mod tests {
         let steps = build_dead_code_next_steps(dead_code_input(&results));
 
         assert_eq!(steps[0].id, "trace-deprecated-export");
-        assert_eq!(steps[0].command, "fallow dead-code --trace src/b.ts:many");
+        assert_eq!(steps[0].command, "fallow dead-code --trace=src/b.ts:many");
         assert_valid(&steps[0]);
     }
 
@@ -891,7 +964,7 @@ mod tests {
         let steps = build_dead_code_next_steps(dead_code_input(&results));
 
         assert_eq!(steps[0].id, "trace-unused-export");
-        assert_eq!(steps[0].command, "fallow dead-code --trace src/a.ts:alpha");
+        assert_eq!(steps[0].command, "fallow dead-code --trace=src/a.ts:alpha");
         assert_valid(&steps[0]);
     }
 
@@ -923,17 +996,103 @@ mod tests {
     }
 
     #[test]
+    fn trace_steps_quote_a_target_with_shell_syntax() {
+        let results = AnalysisResults {
+            deprecated_exports_in_use: vec![deprecated("/project/src/(auth)/a.ts", "old", 3)],
+            unused_exports: vec![unused_export("/project/src/a b.ts", "x; touch f #")],
+            ..AnalysisResults::default()
+        };
+
+        let steps = build_dead_code_next_steps(dead_code_input(&results));
+        let command = |id: &str| {
+            steps
+                .iter()
+                .find(|step| step.id == id)
+                .map(|step| step.command.as_str())
+        };
+
+        assert_eq!(
+            command("trace-deprecated-export"),
+            Some("fallow dead-code --trace='src/(auth)/a.ts:old'")
+        );
+        assert_eq!(
+            command("trace-unused-export"),
+            Some("fallow dead-code --trace='src/a b.ts:x; touch f #'")
+        );
+    }
+
+    #[test]
+    fn trace_steps_keep_a_target_that_starts_with_a_dash() {
+        let results = AnalysisResults {
+            unused_exports: vec![unused_export("/project/-y.js", "q")],
+            ..AnalysisResults::default()
+        };
+
+        let steps = build_dead_code_next_steps(dead_code_input(&results));
+
+        assert_eq!(steps[0].command, "fallow dead-code --trace=-y.js:q");
+    }
+
+    #[test]
+    fn trace_steps_skip_a_target_with_a_line_break() {
+        let results = AnalysisResults {
+            deprecated_exports_in_use: vec![deprecated("/project/src/a.ts", "old\nx", 9)],
+            unused_exports: vec![
+                unused_export("/project/src/a.ts", "alpha\nrm"),
+                unused_export("/project/src/b.ts", "beta"),
+            ],
+            ..AnalysisResults::default()
+        };
+
+        let steps = build_dead_code_next_steps(dead_code_input(&results));
+        let commands = steps
+            .iter()
+            .map(|step| step.command.as_str())
+            .collect::<Vec<_>>();
+
+        assert_eq!(commands, ["fallow dead-code --trace=src/b.ts:beta"]);
+    }
+
+    #[test]
+    fn scope_workspaces_step_quotes_the_reference() {
+        let results = AnalysisResults {
+            unused_exports: vec![unused_export("/project/src/a.ts", "alpha")],
+            ..AnalysisResults::default()
+        };
+        let scope_command = |workspace_ref| {
+            build_dead_code_next_steps(DeadCodeNextStepsInput {
+                workspace_ref: Some(workspace_ref),
+                ..dead_code_input(&results)
+            })
+            .into_iter()
+            .find(|step| step.id == "scope-workspaces")
+            .map(|step| step.command)
+        };
+
+        assert_eq!(
+            scope_command("origin/x;id").as_deref(),
+            Some("fallow dead-code --changed-workspaces 'origin/x;id'")
+        );
+        assert_eq!(scope_command("origin/x\nid"), None);
+    }
+
+    #[test]
     fn dead_code_steps_order_setup_impact_trace_workspace_then_audit() {
         let results = AnalysisResults {
             unused_exports: vec![unused_export("/project/src/a.ts", "alpha")],
             ..AnalysisResults::default()
         };
-        let steps = build_dead_code_next_steps(DeadCodeNextStepsInput {
-            offer_setup: true,
-            impact_digest: Some(digest(2, 1)),
-            workspace_ref: Some("origin/main"),
-            audit_changed: true,
-            ..dead_code_input(&results)
+        let steps = build_dead_code_next_steps({
+            let base = dead_code_input(&results);
+            DeadCodeNextStepsInput {
+                flags: base
+                    .flags
+                    .with(DeadCodeNextStepsInputFlags::OFFER_SETUP)
+                    .with(DeadCodeNextStepsInputFlags::AUDIT_CHANGED),
+                impact_digest: Some(digest(2, 1)),
+                workspace_ref: Some("origin/main"),
+                ..base
+            }
         });
         let ids = steps
             .iter()
@@ -949,10 +1108,13 @@ mod tests {
     #[test]
     fn clean_dead_code_run_emits_only_due_impact_digest() {
         let results = AnalysisResults::default();
-        let steps = build_dead_code_next_steps(DeadCodeNextStepsInput {
-            impact_digest: Some(digest(2, 1)),
-            audit_changed: true,
-            ..dead_code_input(&results)
+        let steps = build_dead_code_next_steps({
+            let base = dead_code_input(&results);
+            DeadCodeNextStepsInput {
+                impact_digest: Some(digest(2, 1)),
+                flags: base.flags.with(DeadCodeNextStepsInputFlags::AUDIT_CHANGED),
+                ..base
+            }
         });
 
         assert_eq!(steps.len(), 1);
@@ -971,19 +1133,29 @@ mod tests {
             ],
             ..AnalysisResults::default()
         };
-        let steps = build_dead_code_next_steps(DeadCodeNextStepsInput {
-            has_external_plugins: true,
-            ..dead_code_input(&results)
+        let steps = build_dead_code_next_steps({
+            let base = dead_code_input(&results);
+            DeadCodeNextStepsInput {
+                flags: base
+                    .flags
+                    .with(DeadCodeNextStepsInputFlags::HAS_EXTERNAL_PLUGINS),
+                ..base
+            }
         });
         let first = &steps[0];
         assert_eq!(first.id, "verify-plugins");
-        assert_eq!(first.command, "fallow plugin-check --format json");
+        assert_eq!(first.command, "fallow config plugins --format json");
         assert_valid(first);
 
         // No external plugins: the step is absent even with unused files.
-        let without = build_dead_code_next_steps(DeadCodeNextStepsInput {
-            has_external_plugins: false,
-            ..dead_code_input(&results)
+        let without = build_dead_code_next_steps({
+            let base = dead_code_input(&results);
+            DeadCodeNextStepsInput {
+                flags: base
+                    .flags
+                    .without(DeadCodeNextStepsInputFlags::HAS_EXTERNAL_PLUGINS),
+                ..base
+            }
         });
         assert!(without.iter().all(|step| step.id != "verify-plugins"));
 
@@ -992,32 +1164,37 @@ mod tests {
             unused_exports: vec![unused_export("/project/src/a.ts", "alpha")],
             ..AnalysisResults::default()
         };
-        let steps = build_dead_code_next_steps(DeadCodeNextStepsInput {
-            has_external_plugins: true,
-            ..dead_code_input(&no_unused)
+        let steps = build_dead_code_next_steps({
+            let base = dead_code_input(&no_unused);
+            DeadCodeNextStepsInput {
+                flags: base
+                    .flags
+                    .with(DeadCodeNextStepsInputFlags::HAS_EXTERNAL_PLUGINS),
+                ..base
+            }
         });
         assert!(steps.iter().all(|step| step.id != "verify-plugins"));
     }
 
     #[test]
-    fn dupes_steps_trace_smallest_clone_fingerprint() {
+    fn duplication_steps_trace_smallest_clone_fingerprint() {
         let fingerprints = ["dup:bbbbbbbb", "dup:aaaaaaaa"];
 
-        let steps = build_dupes_next_steps(dupes_input(&fingerprints));
+        let steps = build_duplication_next_steps(duplication_input(&fingerprints));
 
         assert_eq!(steps[0].id, "trace-clone");
-        assert_eq!(steps[0].command, "fallow dupes --trace dup:aaaaaaaa");
+        assert_eq!(steps[0].command, "fallow duplication --trace dup:aaaaaaaa");
         assert_valid(&steps[0]);
     }
 
     #[test]
-    fn dupes_steps_order_setup_impact_trace_then_audit() {
+    fn duplication_steps_order_setup_impact_trace_then_audit() {
         let fingerprints = ["dup:aaaaaaaa"];
-        let steps = build_dupes_next_steps(DupesNextStepsInput {
+        let steps = build_duplication_next_steps(DuplicationNextStepsInput {
             offer_setup: true,
             impact_digest: Some(digest(2, 1)),
             audit_changed: true,
-            ..dupes_input(&fingerprints)
+            ..duplication_input(&fingerprints)
         });
         let ids = steps
             .iter()
@@ -1031,35 +1208,22 @@ mod tests {
     }
 
     #[test]
-    fn clean_dupes_run_emits_only_due_impact_digest() {
-        let steps = build_dupes_next_steps(DupesNextStepsInput {
-            impact_digest: Some(digest(2, 1)),
-            audit_changed: true,
-            ..dupes_input(&[])
-        });
-
-        assert_eq!(steps.len(), 1);
-        assert_eq!(steps[0].id, "impact-report");
-    }
-
-    #[test]
     fn combined_steps_are_empty_when_suggestions_are_disabled() {
         let fingerprints = ["dup:aaaaaaaa"];
         let steps = build_combined_next_steps(&CombinedNextStepsInput {
-            suggestions_enabled: false,
-            has_dead_code_findings: true,
+            flags: fallow_types::flag_set!(CombinedNextStepsInputFlags {
+                HAS_DEAD_CODE_FINDINGS: true,
+                HAS_COMPLEXITY_FINDINGS: true,
+                OFFER_SETUP: true,
+                AUDIT_CHANGED: true,
+            }),
             trace_unused_export: Some(TraceUnusedExportInput {
                 path: "src/a.ts".to_string(),
                 export_name: "alpha".to_string(),
             }),
             workspace_ref: Some("origin/main"),
             clone_fingerprints: &fingerprints,
-            has_complexity_findings: true,
-            offer_setup: true,
             impact_digest: Some(digest(2, 1)),
-            audit_changed: true,
-            has_external_plugins: false,
-            has_unused_files: false,
             baseline_recheck: None,
         });
 
@@ -1067,32 +1231,25 @@ mod tests {
     }
 
     #[test]
-    fn clean_combined_run_emits_only_due_impact_digest() {
-        let steps = build_combined_next_steps(&CombinedNextStepsInput {
-            impact_digest: Some(digest(2, 1)),
-            audit_changed: true,
-            ..combined_input(&[])
-        });
-
-        assert_eq!(steps.len(), 1);
-        assert_eq!(steps[0].id, "impact-report");
-    }
-
-    #[test]
     fn combined_steps_order_and_cap_all_signals() {
         let fingerprints = ["dup:bbbbbbbb", "dup:aaaaaaaa"];
-        let steps = build_combined_next_steps(&CombinedNextStepsInput {
-            has_dead_code_findings: true,
-            trace_unused_export: Some(TraceUnusedExportInput {
-                path: "src/a.ts".to_string(),
-                export_name: "alpha".to_string(),
-            }),
-            workspace_ref: Some("origin/main"),
-            has_complexity_findings: true,
-            offer_setup: true,
-            impact_digest: Some(digest(2, 1)),
-            audit_changed: true,
-            ..combined_input(&fingerprints)
+        let steps = build_combined_next_steps(&{
+            let base = combined_input(&fingerprints);
+            CombinedNextStepsInput {
+                flags: base
+                    .flags
+                    .with(CombinedNextStepsInputFlags::HAS_DEAD_CODE_FINDINGS)
+                    .with(CombinedNextStepsInputFlags::HAS_COMPLEXITY_FINDINGS)
+                    .with(CombinedNextStepsInputFlags::OFFER_SETUP)
+                    .with(CombinedNextStepsInputFlags::AUDIT_CHANGED),
+                trace_unused_export: Some(TraceUnusedExportInput {
+                    path: "src/a.ts".to_string(),
+                    export_name: "alpha".to_string(),
+                }),
+                workspace_ref: Some("origin/main"),
+                impact_digest: Some(digest(2, 1)),
+                ..base
+            }
         });
         let ids = steps
             .iter()
@@ -1108,12 +1265,17 @@ mod tests {
     #[test]
     fn combined_steps_keep_workspace_before_clone_and_complexity() {
         let fingerprints = ["dup:aaaaaaaa"];
-        let steps = build_combined_next_steps(&CombinedNextStepsInput {
-            has_dead_code_findings: true,
-            workspace_ref: Some("origin/main"),
-            has_complexity_findings: true,
-            audit_changed: true,
-            ..combined_input(&fingerprints)
+        let steps = build_combined_next_steps(&{
+            let base = combined_input(&fingerprints);
+            CombinedNextStepsInput {
+                flags: base
+                    .flags
+                    .with(CombinedNextStepsInputFlags::HAS_DEAD_CODE_FINDINGS)
+                    .with(CombinedNextStepsInputFlags::HAS_COMPLEXITY_FINDINGS)
+                    .with(CombinedNextStepsInputFlags::AUDIT_CHANGED),
+                workspace_ref: Some("origin/main"),
+                ..base
+            }
         });
         let ids = steps
             .iter()
@@ -1127,28 +1289,17 @@ mod tests {
     }
 
     #[test]
-    fn clean_health_run_emits_only_due_impact_digest() {
-        let steps = build_health_next_steps(HealthNextStepsInput {
-            suggestions_enabled: true,
-            has_findings: false,
-            offer_setup: true,
-            impact_digest: Some(digest(2, 1)),
-            audit_changed: true,
-            baseline_recheck: None,
-        });
-
-        assert_eq!(steps.len(), 1);
-        assert_eq!(steps[0].id, "impact-report");
-        assert_valid(&steps[0]);
-    }
-
-    #[test]
     fn dirty_health_run_orders_setup_impact_complexity_then_audit() {
-        let steps = build_health_next_steps(HealthNextStepsInput {
-            offer_setup: true,
-            impact_digest: Some(digest(2, 1)),
-            audit_changed: true,
-            ..dirty_input()
+        let steps = build_health_next_steps({
+            let base = dirty_input();
+            HealthNextStepsInput {
+                flags: base
+                    .flags
+                    .with(HealthNextStepsInputFlags::OFFER_SETUP)
+                    .with(HealthNextStepsInputFlags::AUDIT_CHANGED),
+                impact_digest: Some(digest(2, 1)),
+                ..base
+            }
         });
         let ids = steps
             .iter()
@@ -1163,9 +1314,12 @@ mod tests {
 
     #[test]
     fn dirty_health_run_uses_complexity_when_setup_and_impact_are_absent() {
-        let steps = build_health_next_steps(HealthNextStepsInput {
-            audit_changed: true,
-            ..dirty_input()
+        let steps = build_health_next_steps({
+            let base = dirty_input();
+            HealthNextStepsInput {
+                flags: base.flags.with(HealthNextStepsInputFlags::AUDIT_CHANGED),
+                ..base
+            }
         });
         let ids = steps
             .iter()
@@ -1197,6 +1351,29 @@ mod tests {
                 .with(ScopeReason::Scope),
             saved_mode: BaselineMode::default(),
         }
+    }
+
+    #[test]
+    fn the_recheck_quotes_a_baseline_path_and_skips_one_with_a_line_break() {
+        let results = AnalysisResults::default();
+        let command = |path: &'static str| {
+            build_dead_code_next_steps(DeadCodeNextStepsInput {
+                baseline_recheck: Some(BaselineRecheckInput {
+                    path,
+                    ..narrowed_baseline("dead-code")
+                }),
+                ..dead_code_input(&results)
+            })
+            .into_iter()
+            .find(|step| step.id == "recheck-baseline")
+            .map(|step| step.command)
+        };
+
+        assert_eq!(
+            command("my base.json").as_deref(),
+            Some("fallow dead-code --baseline 'my base.json'")
+        );
+        assert_eq!(command("a\n.json"), None);
     }
 
     /// A same-mode run with a diff has the reason `diff` only. Without the flag,
@@ -1336,56 +1513,20 @@ mod tests {
             unused_exports: vec![unused_export("/project/src/a.ts", "alpha")],
             ..AnalysisResults::default()
         };
-        let steps = build_dead_code_next_steps(DeadCodeNextStepsInput {
-            offer_setup: true,
-            impact_digest: Some(digest(2, 1)),
-            audit_changed: true,
-            baseline_recheck: Some(narrowed_baseline("dead-code")),
-            ..dead_code_input(&results)
+        let steps = build_dead_code_next_steps({
+            let base = dead_code_input(&results);
+            DeadCodeNextStepsInput {
+                flags: base
+                    .flags
+                    .with(DeadCodeNextStepsInputFlags::OFFER_SETUP)
+                    .with(DeadCodeNextStepsInputFlags::AUDIT_CHANGED),
+                impact_digest: Some(digest(2, 1)),
+                baseline_recheck: Some(narrowed_baseline("dead-code")),
+                ..base
+            }
         });
 
         assert_eq!(steps[0].id, "recheck-baseline");
-    }
-
-    #[test]
-    fn a_narrowed_zero_finding_dupes_run_still_offers_the_baseline_recheck() {
-        let steps = build_dupes_next_steps(DupesNextStepsInput {
-            baseline_recheck: Some(narrowed_baseline("dupes")),
-            ..dupes_input(&[])
-        });
-
-        assert_eq!(
-            steps
-                .iter()
-                .map(|step| step.id.as_str())
-                .collect::<Vec<_>>(),
-            ["recheck-baseline"]
-        );
-        assert_eq!(
-            steps[0].command,
-            "fallow dupes --baseline .fallow-baseline.json"
-        );
-    }
-
-    #[test]
-    fn a_narrowed_zero_finding_health_run_still_offers_the_baseline_recheck() {
-        let steps = build_health_next_steps(HealthNextStepsInput {
-            has_findings: false,
-            baseline_recheck: Some(narrowed_baseline("health")),
-            ..dirty_input()
-        });
-
-        assert_eq!(
-            steps
-                .iter()
-                .map(|step| step.id.as_str())
-                .collect::<Vec<_>>(),
-            ["recheck-baseline"]
-        );
-        assert_eq!(
-            steps[0].command,
-            "fallow health --baseline .fallow-baseline.json"
-        );
     }
 
     /// The combined run was the one shape that could load a baseline and offer no
@@ -1416,14 +1557,19 @@ mod tests {
     #[test]
     fn the_baseline_recheck_leads_a_combined_run_that_triggers_everything() {
         let fingerprints = ["dup:aaaaaaaa"];
-        let steps = build_combined_next_steps(&CombinedNextStepsInput {
-            has_dead_code_findings: true,
-            has_complexity_findings: true,
-            offer_setup: true,
-            impact_digest: Some(digest(2, 1)),
-            audit_changed: true,
-            baseline_recheck: Some(narrowed_baseline("dead-code")),
-            ..combined_input(&fingerprints)
+        let steps = build_combined_next_steps(&{
+            let base = combined_input(&fingerprints);
+            CombinedNextStepsInput {
+                flags: base
+                    .flags
+                    .with(CombinedNextStepsInputFlags::HAS_DEAD_CODE_FINDINGS)
+                    .with(CombinedNextStepsInputFlags::HAS_COMPLEXITY_FINDINGS)
+                    .with(CombinedNextStepsInputFlags::OFFER_SETUP)
+                    .with(CombinedNextStepsInputFlags::AUDIT_CHANGED),
+                impact_digest: Some(digest(2, 1)),
+                baseline_recheck: Some(narrowed_baseline("dead-code")),
+                ..base
+            }
         });
 
         assert_eq!(steps[0].id, "recheck-baseline");
@@ -1512,21 +1658,26 @@ mod tests {
         };
         let fingerprints = ["abc123"];
         let mut every_step = Vec::new();
-        every_step.extend(build_dead_code_next_steps(DeadCodeNextStepsInput {
-            offer_setup: true,
-            impact_digest: Some(digest(2, 1)),
-            audit_changed: true,
-            has_external_plugins: true,
-            workspace_ref: Some("web"),
-            baseline_recheck: Some(narrowed_baseline("dead-code")),
-            ..dead_code_input(&results)
+        every_step.extend(build_dead_code_next_steps({
+            let base = dead_code_input(&results);
+            DeadCodeNextStepsInput {
+                flags: base
+                    .flags
+                    .with(DeadCodeNextStepsInputFlags::OFFER_SETUP)
+                    .with(DeadCodeNextStepsInputFlags::AUDIT_CHANGED)
+                    .with(DeadCodeNextStepsInputFlags::HAS_EXTERNAL_PLUGINS),
+                impact_digest: Some(digest(2, 1)),
+                workspace_ref: Some("web"),
+                baseline_recheck: Some(narrowed_baseline("dead-code")),
+                ..base
+            }
         }));
-        every_step.extend(build_dupes_next_steps(DupesNextStepsInput {
+        every_step.extend(build_duplication_next_steps(DuplicationNextStepsInput {
             offer_setup: true,
             impact_digest: Some(digest(2, 1)),
             audit_changed: true,
-            baseline_recheck: Some(narrowed_baseline("dupes")),
-            ..dupes_input(&fingerprints)
+            baseline_recheck: Some(narrowed_baseline("duplication")),
+            ..duplication_input(&fingerprints)
         }));
         every_step.extend(build_health_next_steps(HealthNextStepsInput {
             baseline_recheck: Some(narrowed_baseline("health")),

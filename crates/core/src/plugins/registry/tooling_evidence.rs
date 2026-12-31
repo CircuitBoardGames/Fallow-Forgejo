@@ -11,8 +11,12 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
+use dashmap::DashMap;
 use fallow_config::ExternalPluginDef;
-use rustc_hash::FxHashSet;
+use rayon::prelude::*;
+use rustc_hash::{FxBuildHasher, FxHashSet};
+
+type DirExistsCache = DashMap<PathBuf, bool, FxBuildHasher>;
 
 use super::helpers::{
     ConfigCandidateIndex, expand_brace_pattern, is_external_plugin_active, pattern_needs_filesystem,
@@ -49,68 +53,146 @@ pub(super) fn record_plugin_tooling(
     input: &ToolingEvidenceInput<'_>,
     result: &mut AggregatedPluginResult,
 ) {
+    result.plugin_tooling.extend(collect_plugin_tooling(input));
+}
+
+/// Collect the tooling dependencies of every active plugin in deterministic
+/// plugin-index order.
+///
+/// The root run probes `extra_roots` across many directories, so it evaluates
+/// plugins in parallel while `filter_map().collect()` preserves input order.
+pub(super) fn collect_plugin_tooling(
+    input: &ToolingEvidenceInput<'_>,
+) -> Vec<PluginToolingDependencies> {
     let Some(&package_root) = input.roots.first() else {
-        return;
+        return Vec::new();
     };
     let manifest = read_manifest(package_root);
+    let dir_exists = DirExistsCache::with_hasher(FxBuildHasher);
+    let parallel = !input.extra_roots.is_empty();
+    let trace = parallel.then(crate::trace_context::TraceContext::current);
 
-    for plugin in input.active {
-        let dependencies = plugin.tooling_dependencies();
-        if dependencies.is_empty() {
-            continue;
-        }
-        let mut config_keys = vec![plugin.name()];
-        if let Some(key) = plugin.package_json_config_key() {
-            config_keys.push(key);
-        }
-        let own_config =
-            manifest_config(manifest.as_ref(), package_root, &config_keys).or_else(|| {
-                find_own_file(
-                    plugin
-                        .config_patterns()
-                        .iter()
-                        .chain(plugin.always_used())
-                        .copied(),
-                    input,
-                )
-            });
-        result.plugin_tooling.push(PluginToolingDependencies {
-            plugin: plugin.name().to_string(),
-            dependencies: dependencies.iter().map(|dep| (*dep).to_string()).collect(),
-            references: reference_packages(
-                dependencies.iter().copied(),
-                plugin.enablers().iter().copied(),
-            ),
-            own_config,
-        });
-    }
+    let mut entries: Vec<PluginToolingDependencies> = if let Some(ref trace) = trace
+        && input.active.len() > 1
+    {
+        input
+            .active
+            .par_iter()
+            .filter_map(|plugin| {
+                trace.run(|| {
+                    builtin_tooling_entry(
+                        *plugin,
+                        manifest.as_ref(),
+                        package_root,
+                        input,
+                        &dir_exists,
+                    )
+                })
+            })
+            .collect()
+    } else {
+        input
+            .active
+            .iter()
+            .filter_map(|plugin| {
+                builtin_tooling_entry(*plugin, manifest.as_ref(), package_root, input, &dir_exists)
+            })
+            .collect()
+    };
 
-    for ext in input.external_plugins {
-        if ext.tooling_dependencies.is_empty()
-            || !is_external_plugin_active(ext, input.all_deps, package_root, input.discovered_files)
-        {
-            continue;
-        }
-        let own_config = manifest_config(manifest.as_ref(), package_root, &[ext.name.as_str()])
-            .or_else(|| {
-                find_own_file(
-                    ext.config_patterns
-                        .iter()
-                        .chain(&ext.always_used)
-                        .map(String::as_str),
-                    input,
-                )
-            });
-        result.plugin_tooling.push(PluginToolingDependencies {
-            plugin: ext.name.clone(),
-            dependencies: ext.tooling_dependencies.clone(),
-            references: reference_packages(
-                ext.tooling_dependencies.iter().map(String::as_str),
-                ext.enablers.iter().map(String::as_str),
-            ),
-            own_config,
-        });
+    let external_entries: Vec<PluginToolingDependencies> = if let Some(ref trace) = trace
+        && input.external_plugins.len() > 1
+    {
+        input
+            .external_plugins
+            .par_iter()
+            .filter_map(|ext| {
+                trace.run(|| {
+                    external_tooling_entry(ext, manifest.as_ref(), package_root, input, &dir_exists)
+                })
+            })
+            .collect()
+    } else {
+        input
+            .external_plugins
+            .iter()
+            .filter_map(|ext| {
+                external_tooling_entry(ext, manifest.as_ref(), package_root, input, &dir_exists)
+            })
+            .collect()
+    };
+    entries.extend(external_entries);
+    entries
+}
+
+fn builtin_tooling_entry(
+    plugin: &dyn Plugin,
+    manifest: Option<&serde_json::Value>,
+    package_root: &Path,
+    input: &ToolingEvidenceInput<'_>,
+    dir_exists: &DirExistsCache,
+) -> Option<PluginToolingDependencies> {
+    let dependencies = plugin.tooling_dependencies();
+    if dependencies.is_empty() {
+        return None;
     }
+    let mut config_keys = vec![plugin.name()];
+    if let Some(key) = plugin.package_json_config_key() {
+        config_keys.push(key);
+    }
+    let own_config = manifest_config(manifest, package_root, &config_keys).or_else(|| {
+        find_own_file(
+            plugin
+                .config_patterns()
+                .iter()
+                .chain(plugin.always_used())
+                .copied(),
+            input,
+            dir_exists,
+        )
+    });
+    Some(PluginToolingDependencies {
+        plugin: plugin.name().to_string(),
+        dependencies: dependencies.iter().map(|dep| (*dep).to_string()).collect(),
+        references: reference_packages(
+            dependencies.iter().copied(),
+            plugin.enablers().iter().copied(),
+        ),
+        own_config,
+    })
+}
+
+fn external_tooling_entry(
+    ext: &ExternalPluginDef,
+    manifest: Option<&serde_json::Value>,
+    package_root: &Path,
+    input: &ToolingEvidenceInput<'_>,
+    dir_exists: &DirExistsCache,
+) -> Option<PluginToolingDependencies> {
+    if ext.tooling_dependencies.is_empty()
+        || !is_external_plugin_active(ext, input.all_deps, package_root, input.discovered_files)
+    {
+        return None;
+    }
+    let own_config = manifest_config(manifest, package_root, &[ext.name.as_str()]).or_else(|| {
+        find_own_file(
+            ext.config_patterns
+                .iter()
+                .chain(&ext.always_used)
+                .map(String::as_str),
+            input,
+            dir_exists,
+        )
+    });
+    Some(PluginToolingDependencies {
+        plugin: ext.name.clone(),
+        dependencies: ext.tooling_dependencies.clone(),
+        references: reference_packages(
+            ext.tooling_dependencies.iter().map(String::as_str),
+            ext.enablers.iter().map(String::as_str),
+        ),
+        own_config,
+    })
 }
 
 /// The tooling dependencies plus the exact enablers. A prefix enabler such as
@@ -129,7 +211,8 @@ fn reference_packages<'a>(
 }
 
 fn read_manifest(root: &Path) -> Option<serde_json::Value> {
-    let content = std::fs::read_to_string(root.join("package.json")).ok()?;
+    let content =
+        crate::discover::project_read::read_project_file(root, &root.join("package.json"))?;
     serde_json::from_str(&content).ok()
 }
 
@@ -170,6 +253,7 @@ pub fn find_config_file<'a>(
 fn find_own_file<'a>(
     patterns: impl Iterator<Item = &'a str>,
     input: &ToolingEvidenceInput<'_>,
+    dir_exists: &DirExistsCache,
 ) -> Option<PathBuf> {
     let patterns: Vec<&str> = patterns.collect();
     find_file_in_roots(
@@ -177,7 +261,7 @@ fn find_own_file<'a>(
         input.roots,
         input.discovered_files,
     )
-    .or_else(|| find_file_in_extra_roots(&patterns, input))
+    .or_else(|| find_file_in_extra_roots(&patterns, input, dir_exists))
 }
 
 /// The first file under one of the `extra_roots` that one of the root-anchored
@@ -191,6 +275,7 @@ fn find_own_file<'a>(
 fn find_file_in_extra_roots(
     patterns: &[&str],
     input: &ToolingEvidenceInput<'_>,
+    dir_exists: &DirExistsCache,
 ) -> Option<PathBuf> {
     let probes: Vec<ExtraRootProbe> = patterns
         .iter()
@@ -201,28 +286,39 @@ fn find_file_in_extra_roots(
     if probes.is_empty() {
         return None;
     }
-    input
-        .extra_roots
-        .iter()
-        .filter(|root| !input.roots.contains(root))
-        .find_map(|root| {
-            let root_names = input
-                .candidate_index
-                .and_then(|index| index.names_in_dir(root));
-            probes
-                .iter()
-                .find_map(|probe| probe.find(root, root_names, input.candidate_index))
-        })
+    let probe_root = |root: &&Path| {
+        let root_names = input
+            .candidate_index
+            .and_then(|index| index.names_in_dir(root));
+        probes
+            .iter()
+            .find_map(|probe| probe.find(root, root_names, input.candidate_index, dir_exists))
+    };
+    if input.extra_roots.len() >= 16 {
+        input
+            .extra_roots
+            .par_iter()
+            .filter(|root| !input.roots.contains(root))
+            .find_map_first(probe_root)
+    } else {
+        input
+            .extra_roots
+            .iter()
+            .filter(|root| !input.roots.contains(root))
+            .find_map(probe_root)
+    }
 }
 
-/// The leading directory components of a glob pattern before the first glob
-/// component, such as `.hooks` for `.hooks/**/*`. `None` for a pattern without
-/// glob syntax, or with a glob in its first component.
-fn literal_glob_dir(pattern: &str) -> Option<PathBuf> {
-    if !has_glob_syntax(pattern) {
+/// The leading literal directory components of `pattern` before either the
+/// basename or the first glob component (such as `.storybook` for
+/// `.storybook/main.ts` or `.hooks` for `.hooks/**/*`). `None` when `pattern`
+/// has no leading literal directory component.
+fn literal_dir_prefix(pattern: &str) -> Option<PathBuf> {
+    if fallow_config::glob_validation::escapes_project_root(pattern) {
         return None;
     }
-    let literal: Vec<&str> = pattern
+    let (parent, _) = pattern.rsplit_once('/')?;
+    let literal: Vec<&str> = parent
         .split('/')
         .take_while(|component| !has_glob_syntax(component))
         .collect();
@@ -240,11 +336,11 @@ enum ExtraRootProbe {
     /// A file-name glob, read from the candidate index.
     IndexedGlob {
         dir: Option<PathBuf>,
-        matcher: globset::GlobMatcher,
+        matcher: fallow_config::PathMatcher,
     },
-    /// A pattern that only the filesystem can answer. `dir` is the literal
-    /// directory prefix of a glob pattern. One `is_dir` check on it skips a
-    /// root before the glob runs.
+    /// A pattern that only the filesystem can answer. `dir` is the leading
+    /// literal directory prefix of the pattern. One cached `is_dir` check on
+    /// it skips a root before probing files or expanding globs.
     Filesystem {
         pattern: String,
         dir: Option<PathBuf>,
@@ -257,7 +353,7 @@ impl ExtraRootProbe {
     /// fast path of plugin config discovery does not match either.
     fn new(pattern: String, has_index: bool) -> Option<Self> {
         if !has_index || pattern_needs_filesystem(&pattern) {
-            let dir = literal_glob_dir(&pattern);
+            let dir = literal_dir_prefix(&pattern);
             return Some(Self::Filesystem { pattern, dir });
         }
         let (dir, name) = match pattern.rsplit_once('/') {
@@ -274,7 +370,7 @@ impl ExtraRootProbe {
                 name: OsString::from(name),
             });
         }
-        let matcher = globset::Glob::new(name).ok()?.compile_matcher();
+        let matcher = fallow_config::try_compile_matcher(&globset::Glob::new(name).ok()?).ok()?;
         Some(Self::IndexedGlob { dir, matcher })
     }
 
@@ -283,6 +379,7 @@ impl ExtraRootProbe {
         root: &Path,
         root_names: Option<&FxHashSet<OsString>>,
         index: Option<&ConfigCandidateIndex>,
+        dir_exists: &DirExistsCache,
     ) -> Option<PathBuf> {
         match (self, index) {
             (Self::IndexedName { dir: None, name }, _) => {
@@ -314,10 +411,21 @@ impl ExtraRootProbe {
                 .into_iter()
                 .min(),
             (Self::Filesystem { pattern, dir }, _) => {
-                if dir.as_ref().is_some_and(|dir| !root.join(dir).is_dir()) {
-                    return None;
+                if let Some(dir) = dir {
+                    let target_dir = root.join(dir);
+                    let exists = if let Some(cached) = dir_exists.get(&target_dir) {
+                        *cached
+                    } else {
+                        let is_dir =
+                            crate::discover::project_read::is_probed_dir_if_cached(&target_dir);
+                        dir_exists.insert(target_dir, is_dir);
+                        is_dir
+                    };
+                    if !exists {
+                        return None;
+                    }
                 }
-                first_file_match(root, pattern)
+                first_expanded_file_match(root, pattern)
             }
             (Self::IndexedName { .. } | Self::IndexedGlob { .. }, None) => None,
         }
@@ -336,17 +444,13 @@ fn find_file_in_roots<'a>(
     roots: &[&Path],
     discovered_files: &[PathBuf],
 ) -> Option<PathBuf> {
-    let mut deep = globset::GlobSetBuilder::new();
-    let mut has_deep = false;
+    let mut deep: Vec<&str> = Vec::new();
     for pattern in patterns {
         if pattern.starts_with('!') {
             continue;
         }
         if pattern.starts_with("**") {
-            if let Ok(glob) = fallow_config::compile_path_glob(pattern) {
-                deep.add(glob);
-                has_deep = true;
-            }
+            deep.push(pattern);
             continue;
         }
         if let Some(found) = roots
@@ -356,38 +460,306 @@ fn find_file_in_roots<'a>(
             return Some(found);
         }
     }
-    if !has_deep {
+    if deep.is_empty() {
         return None;
     }
-    let deep = deep.build().ok()?;
-    discovered_files
-        .iter()
-        .find(|file| {
-            roots.iter().any(|root| {
-                file.strip_prefix(root)
-                    .is_ok_and(|relative| deep.is_match(relative))
+    with_deep_glob_set(&deep, |deep| {
+        discovered_files
+            .iter()
+            .find(|file| {
+                roots.iter().any(|root| {
+                    file.strip_prefix(root)
+                        .is_ok_and(|relative| deep.is_match(relative))
+                })
             })
+            .cloned()
+    })
+    .flatten()
+}
+
+/// Run `find` with the glob set of the `**` patterns `deep`. The patterns of
+/// a plugin are the same for each workspace package, so each thread compiles
+/// one list once. A pattern that does not compile is left out, and `None`
+/// means that the set does not build.
+fn with_deep_glob_set<T>(deep: &[&str], find: impl FnOnce(&globset::GlobSet) -> T) -> Option<T> {
+    // The length prefix keeps two different lists from giving one key.
+    let mut key = String::new();
+    for pattern in deep {
+        key.push_str(&pattern.len().to_string());
+        key.push(':');
+        key.push_str(pattern);
+    }
+    DEEP_GLOB_SETS
+        .try_with(|sets| {
+            let mut sets = sets.borrow_mut();
+            let set = sets.entry(key).or_insert_with(|| {
+                let mut builder = globset::GlobSetBuilder::new();
+                for pattern in deep {
+                    if let Ok(glob) = fallow_config::compile_path_glob(pattern) {
+                        builder.add(glob);
+                    }
+                }
+                builder.build().ok()
+            });
+            set.as_ref().map(find)
         })
-        .cloned()
+        .ok()
+        .flatten()
+}
+
+std::thread_local! {
+    /// The glob set of each list of `**` patterns that this thread compiled.
+    static DEEP_GLOB_SETS: std::cell::RefCell<rustc_hash::FxHashMap<String, Option<globset::GlobSet>>> =
+        std::cell::RefCell::default();
+}
+
+fn is_file_inside(root: &Path, path: &Path) -> bool {
+    crate::discover::project_read::is_project_file(root, path)
 }
 
 fn first_file_match(root: &Path, pattern: &str) -> Option<PathBuf> {
+    if listing_rules_out(root, pattern) {
+        return None;
+    }
+    probe_expansions(root, pattern)
+}
+
+/// Probe each `{a,b}` expansion of `pattern` under `root`.
+fn probe_expansions(root: &Path, pattern: &str) -> Option<PathBuf> {
     expand_brace_pattern(pattern)
         .into_iter()
-        .find_map(|expanded| {
-            if !has_glob_syntax(&expanded) {
-                let path = root.join(&expanded);
-                return path.is_file().then_some(path);
-            }
-            fallow_config::glob_validation::expand_disk_glob(root, &expanded)?
-                .filter_map(Result::ok)
-                .find(|path| path.is_file())
-        })
+        .find_map(|expanded| first_expanded_file_match(root, &expanded))
+}
+
+/// The widest listing that [`listing_rules_out`] scans. The scan compares each
+/// entry, so in a wider directory the probes cost less.
+const MAX_SCANNED_ENTRIES: usize = 512;
+
+/// Whether the cached listing of `root` shows that no expansion of `pattern`
+/// matches a file. Each expansion starts with the literal text before the
+/// first wildcard, brace or separator, so a match needs an entry with that
+/// prefix. One comparison replaces the probe of each expansion.
+///
+/// The prefix compares without ASCII case, and a name that is not ASCII gives
+/// no answer, as in [`crate::discover::project_read::is_listed_absent`].
+///
+/// The answer comes from the listing of the current epoch. A file or folder
+/// that appears during a run counts from the next run.
+fn listing_rules_out(root: &Path, pattern: &str) -> bool {
+    let end = pattern
+        .find(['{', '*', '?', '[', '/', '\\'])
+        .unwrap_or(pattern.len());
+    let prefix = &pattern.as_bytes()[..end];
+    // `.` and `..` name a directory that no listing holds.
+    if !prefix.is_ascii() || prefix.iter().all(|byte| *byte == b'.') {
+        return false;
+    }
+    crate::discover::project_read::with_listed_dir_entries(root, |entries| {
+        entries.len() <= MAX_SCANNED_ENTRIES
+            && entries.iter().all(|entry| {
+                entry.name.is_ascii()
+                    && !entry
+                        .name
+                        .as_bytes()
+                        .get(..prefix.len())
+                        .is_some_and(|start| start.eq_ignore_ascii_case(prefix))
+            })
+    })
+    .unwrap_or(false)
+}
+
+fn first_expanded_file_match(root: &Path, expanded: &str) -> Option<PathBuf> {
+    // A pattern that can lead above the root never matches.
+    if fallow_config::glob_validation::escapes_project_root(expanded) {
+        return None;
+    }
+    if !has_glob_syntax(expanded) {
+        let path = root.join(expanded);
+        return is_file_inside(root, &path).then_some(path);
+    }
+    // A match through a link that leaves the read scope is skipped.
+    crate::discover::project_read::expand_traced_disk_glob(root, expanded)?
+        .into_iter()
+        .find(|path| is_file_inside(root, path))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A glob match through a directory link that leaves the root is not a
+    /// match, and the result does not depend on the files in the target
+    /// directory.
+    #[test]
+    #[cfg(unix)]
+    fn a_glob_match_through_a_link_out_of_the_root_is_skipped() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let root = dir.path().join("project");
+        let outside = dir.path().join("elsewhere");
+        std::fs::create_dir_all(&root).expect("mkdir");
+        std::fs::create_dir_all(&outside).expect("mkdir");
+        std::fs::write(outside.join("found.json"), "{}").expect("write");
+        std::os::unix::fs::symlink(&outside, root.join("config")).expect("link");
+
+        assert_eq!(first_file_match(&root, "config/*.json"), None);
+        assert_eq!(first_file_match(&root, "config/found.json"), None);
+    }
+
+    /// A package root inside a Git work tree may link a shared config of the
+    /// work tree.
+    #[test]
+    #[cfg(unix)]
+    fn a_link_to_a_shared_config_of_the_work_tree_is_a_match() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let top = dir.path().join("repo");
+        let root = top.join("packages/app");
+        std::fs::create_dir_all(&root).expect("mkdir");
+        std::fs::create_dir(top.join(".git")).expect("mkdir");
+        std::fs::write(top.join("jest.base.js"), "").expect("write");
+        std::os::unix::fs::symlink("../../jest.base.js", root.join("jest.config.js"))
+            .expect("link");
+
+        assert_eq!(
+            first_file_match(&root, "jest.config.js"),
+            Some(root.join("jest.config.js"))
+        );
+        assert_eq!(
+            first_file_match(&root, "jest.config.*"),
+            Some(root.join("jest.config.js"))
+        );
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "tempdir is blocked by Miri isolation")]
+    fn a_brace_expansion_never_probes_outside_the_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("project");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(dir.path().join("outside.txt"), "").unwrap();
+        // Write every file before the first probe: a listing scope that a
+        // parallel test opens can cache the directory listing of `root`.
+        std::fs::write(root.join("inside.txt"), "").unwrap();
+        let absolute = dir.path().join("outside.txt");
+        assert_eq!(first_file_match(&root, "{..,x}/outside.txt"), None);
+        assert_eq!(
+            first_file_match(&root, &format!("{{{},x}}", absolute.display())),
+            None
+        );
+        assert_eq!(first_file_match(&root, "{..,x}/outside.*"), None);
+        assert_eq!(
+            first_file_match(&root, "{inside,x}.txt"),
+            Some(root.join("inside.txt"))
+        );
+    }
+
+    /// Compare the listing check with the probe of each expansion, with and
+    /// without an open listing scope. A wrong answer turns a plugin off
+    /// without a message.
+    fn assert_listing_agrees(root: &Path, patterns: &[&str]) {
+        let probed: Vec<_> = patterns
+            .iter()
+            .map(|pattern| probe_expansions(root, pattern))
+            .collect();
+        for (pattern, expected) in patterns.iter().zip(&probed) {
+            assert_eq!(&first_file_match(root, pattern), expected, "{pattern}");
+        }
+        let _scope = crate::discover::project_read::ListingScope::open();
+        for (pattern, expected) in patterns.iter().zip(&probed) {
+            assert_eq!(&first_file_match(root, pattern), expected, "{pattern}");
+        }
+    }
+
+    const PROBE_PATTERNS: &[&str] = &[
+        "postcss.config.{ts,js}",
+        ".postcssrc",
+        ".postcssrc.{json,yaml}",
+        "./tool.config.mts",
+        "{other,tool}.config.mts",
+        "*.config.mts",
+        "too?.config.mts",
+        "to[o]l.config.mts",
+        "config/{tool,x}.json",
+        "config\\tool.json",
+        "conf*/tool.json",
+        ".hidden/tool.json",
+        "dist/tool.json",
+        "linked.config.{ts,js}",
+        "broken.config.js",
+        "absent.config.{ts,js}",
+    ];
+
+    fn write_probe_project(root: &Path) {
+        for dir in ["config", ".hidden", "dist"] {
+            std::fs::create_dir(root.join(dir)).unwrap();
+            std::fs::write(root.join(dir).join("tool.json"), "").unwrap();
+        }
+        for file in ["PostCSS.config.js", ".postcssrc", "tool.config.mts"] {
+            std::fs::write(root.join(file), "").unwrap();
+        }
+        std::fs::write(root.join(".gitignore"), "dist\n").unwrap();
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "tempdir is blocked by Miri isolation")]
+    fn the_listing_check_agrees_with_the_probes() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(dir.path()).unwrap();
+        write_probe_project(&root);
+        #[cfg(unix)]
+        for (target, link) in [
+            ("tool.config.mts", "linked.config.ts"),
+            ("gone.js", "broken.config.js"),
+        ] {
+            std::os::unix::fs::symlink(target, root.join(link)).unwrap();
+        }
+        assert_listing_agrees(&root, PROBE_PATTERNS);
+        // No entry of `config` starts with a dot.
+        assert_listing_agrees(&root.join("config"), &["./tool.json"]);
+
+        let _scope = crate::discover::project_read::ListingScope::open();
+        let found = |pattern: &str| first_file_match(&root, pattern).is_some();
+        assert!(found("too?.config.mts") && found("to[o]l.config.mts"));
+        assert!(first_file_match(&root.join("config"), "./tool.json").is_some());
+        assert!(found(".postcssrc") && found(".hidden/tool.json") && found("dist/tool.json"));
+        assert_eq!(found("linked.config.{ts,js}"), cfg!(unix));
+        // The file system decides whether `PostCSS.config.js` has this name.
+        assert!(!listing_rules_out(&root, "postcss.config.{ts,js}"));
+        assert!(listing_rules_out(&root, "absent.config.{ts,js}"));
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "tempdir is blocked by Miri isolation")]
+    fn a_listing_that_cannot_answer_leaves_the_probes() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(dir.path()).unwrap();
+        write_probe_project(&root);
+        std::fs::write(root.join("\u{e9}t\u{e9}.ts"), "").unwrap();
+        assert_listing_agrees(&root, PROBE_PATTERNS);
+        {
+            let _scope = crate::discover::project_read::ListingScope::open();
+            assert!(!listing_rules_out(&root, "absent.config.{ts,js}"));
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let closed = root.join("config");
+            let set_mode = |mode| {
+                std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(mode)).unwrap();
+            };
+            // The owner can open a file by name, but cannot list the directory.
+            set_mode(0o300);
+            let unreadable = std::fs::read_dir(&closed).is_err();
+            let result = std::panic::catch_unwind(|| {
+                assert_listing_agrees(&closed, &["tool.json", "absent.json"]);
+                let _scope = crate::discover::project_read::ListingScope::open();
+                assert!(first_file_match(&closed, "tool.json").is_some());
+                assert!(!unreadable || !listing_rules_out(&closed, "absent.json"));
+            });
+            set_mode(0o700);
+            result.unwrap();
+        }
+    }
 
     #[test]
     fn manifest_config_key_counts_top_level_and_config_section() {
@@ -486,11 +858,15 @@ mod tests {
 
         // The index holds the file, so the probe does not read the disk.
         let input = extra_roots_input(&roots, &extra_roots, Some(&index));
+        let dir_exists = DirExistsCache::with_hasher(FxBuildHasher);
         assert_eq!(
-            find_own_file([".toolrc.{yaml,json}"].into_iter(), &input),
+            find_own_file([".toolrc.{yaml,json}"].into_iter(), &input, &dir_exists),
             Some(indexed)
         );
-        assert_eq!(find_own_file(["tool.config.js"].into_iter(), &input), None);
+        assert_eq!(
+            find_own_file(["tool.config.js"].into_iter(), &input, &dir_exists),
+            None
+        );
     }
 
     #[test]
@@ -504,8 +880,9 @@ mod tests {
         let extra_roots = [root, package.as_path()];
 
         let input = extra_roots_input(&roots, &extra_roots, None);
+        let dir_exists = DirExistsCache::with_hasher(FxBuildHasher);
         assert_eq!(
-            find_own_file([".toolrc.{yaml,json}"].into_iter(), &input),
+            find_own_file([".toolrc.{yaml,json}"].into_iter(), &input, &dir_exists),
             Some(package.join(".toolrc.json"))
         );
 
@@ -513,7 +890,7 @@ mod tests {
         let empty = ConfigCandidateIndex::build(std::iter::empty::<&Path>());
         let input = extra_roots_input(&roots, &extra_roots, Some(&empty));
         assert_eq!(
-            find_own_file([".toolrc.{yaml,json}"].into_iter(), &input),
+            find_own_file([".toolrc.{yaml,json}"].into_iter(), &input, &dir_exists),
             None
         );
     }
@@ -532,24 +909,32 @@ mod tests {
         // `.hooks` is a hidden directory that the walk does not enter, so the
         // probe reads the disk even when an index exists.
         let input = extra_roots_input(&roots, &extra_roots, Some(&empty));
+        let dir_exists = DirExistsCache::with_hasher(FxBuildHasher);
         assert_eq!(
-            find_own_file([".hooks/**/*"].into_iter(), &input),
+            find_own_file([".hooks/**/*"].into_iter(), &input, &dir_exists),
             Some(package.join(".hooks/inner/pre-commit"))
         );
-        assert_eq!(find_own_file([".other/**/*"].into_iter(), &input), None);
+        assert_eq!(
+            find_own_file([".other/**/*"].into_iter(), &input, &dir_exists),
+            None
+        );
     }
 
     #[test]
-    fn literal_glob_dir_keeps_the_components_before_the_first_glob() {
+    fn literal_dir_prefix_keeps_the_components_before_the_first_glob() {
         assert_eq!(
-            literal_glob_dir(".hooks/**/*"),
+            literal_dir_prefix(".hooks/**/*"),
             Some(PathBuf::from(".hooks"))
         );
         assert_eq!(
-            literal_glob_dir(".config/tool/*.json"),
+            literal_dir_prefix(".config/tool/*.json"),
             Some(PathBuf::from(".config/tool"))
         );
-        assert_eq!(literal_glob_dir("tool.config.*"), None);
-        assert_eq!(literal_glob_dir(".toolrc.json"), None);
+        assert_eq!(
+            literal_dir_prefix(".storybook/main.ts"),
+            Some(PathBuf::from(".storybook"))
+        );
+        assert_eq!(literal_dir_prefix("tool.config.*"), None);
+        assert_eq!(literal_dir_prefix(".toolrc.json"), None);
     }
 }

@@ -1,21 +1,24 @@
+use crate::check::CheckResultFlags;
+use crate::check::PrintCheckFlags;
+use crate::combined::CombinedFlags;
+use crate::duplication::{DuplicationRenderFlags, DuplicationResultFlags};
 use crate::exit_codes::INVALID_INPUT;
+use crate::health::HealthPrintFlags;
 use crate::report::sink::outln;
+use fallow_engine::duplication::EngineCloneMetadata;
+use fallow_engine::health::HealthGateFlags;
 use std::io::IsTerminal;
 use std::path::Path;
 use std::process::ExitCode;
 
-use colored::Colorize;
-use fallow_api::{CombinedCheckJsonSection, CombinedJsonOutputInput, DupesReportPayload};
+use crate::report::colorize::Colorize;
 use fallow_config::OutputFormat;
-use fallow_output::{
-    CiIssue, CodeClimateIssue, PR_DECISION_SCHEMA, PrCommentEnvelope, PrDecisionConclusion,
-    PrDecisionDetails, PrDecisionGate, PrDecisionSurface, PrSummaryArea, PrSummaryFinding,
-    PrSummaryInput, PrSummaryScope, PrSummaryStatus, codeclimate_issues_to_value,
-    issues_from_codeclimate_issues, render_pr_summary,
-};
+use fallow_output::CodeClimateFinding;
+use fallow_output::combined_output::{CombinedCheckJsonSection, CombinedJsonOutputInput};
+use fallow_output::duplication_output::DuplicationReportPayload;
 
 use crate::check::CheckResult;
-use crate::dupes::DupesResult;
+use crate::duplication::DuplicationResult;
 use crate::error::emit_input_error;
 use crate::health::HealthResult;
 use crate::regression;
@@ -26,158 +29,180 @@ use super::orientation::{
     is_non_production_path, print_entry_point_summary, print_orientation_header,
 };
 
-/// Build ownership resolver, dispatch to format-specific printer, and return
-/// the accumulated max exit code. Returns `Err(ExitCode)` for fatal output errors.
+/// Render the sections and return the gates that determine the exit code.
+/// A report error takes priority over any gate verdict.
 pub(super) fn print_combined_report(
     opts: &CombinedOptions<'_>,
     check_result: Option<&CheckResult>,
-    dupes_result: Option<&DupesResult>,
+    duplication_result: Option<&DuplicationResult>,
     health_result: Option<&HealthResult>,
     total_elapsed: std::time::Duration,
-) -> Result<u8, ExitCode> {
+) -> Result<Option<fallow_output::GateOutcomes>, ExitCode> {
     let config = check_result
         .map(|r| &r.config)
         .or_else(|| health_result.map(|r| &r.config))
-        .or_else(|| dupes_result.map(|r| &r.config));
-    let codeowners_cfg = config.and_then(|c| c.codeowners.as_deref());
+        .or_else(|| duplication_result.map(|r| &r.config));
+    let codeowners = config.and_then(crate::codeowners::CodeOwnersPath::of);
     let workspace_patterns = config.map_or(&[][..], |c| c.workspace_patterns.as_slice());
+    let empty_ignores = fallow_config::IgnoreWorkspacesMatcher::empty();
+    let ignore_workspaces = config.map_or(&empty_ignores, |c| &c.ignore_workspaces);
     let resolver = crate::build_ownership_resolver(
         opts.group_by,
         opts.root,
-        codeowners_cfg,
+        codeowners,
         workspace_patterns,
+        ignore_workspaces,
         opts.output,
     )?;
+    print_section_ignore_list_notes(opts, check_result, duplication_result, health_result);
+    record_unjudged_baselines(opts, check_result, duplication_result, health_result);
+    if let Some(sarif_path) = opts.sarif_file {
+        let sarif = build_combined_sarif(check_result, duplication_result, health_result);
+        report::sarif::write_sarif_document_to_file(
+            sarif_path,
+            opts.flags.contains(CombinedFlags::QUIET),
+            &sarif,
+        );
+    }
+    crate::json_file::write(|style| {
+        let sections = CombinedSections {
+            check: check_result,
+            duplication: duplication_result,
+            health: health_result,
+        };
+        print_combined_json(combined_json_input(opts, sections, total_elapsed), style)
+    });
 
-    if let Some(code) = print_machine_combined_report(
+    if print_machine_combined_report(
         opts,
         check_result,
-        dupes_result,
+        duplication_result,
         health_result,
         total_elapsed,
     )? {
-        let code = machine_combined_code_with_stale_baseline_gate(
+        print_machine_baseline_notes(opts, check_result, duplication_result, health_result);
+    } else {
+        print_human_sections(
             opts,
             check_result,
-            dupes_result,
+            duplication_result,
             health_result,
-            code,
-        );
-        return Ok(code.max(machine_combined_fail_on_issues_code(
-            opts,
-            check_result,
-            dupes_result,
-            health_result,
-        )));
+            resolver,
+        )?;
     }
-
-    Ok(print_human_sections(
-        opts,
+    Ok(combined_gate_outcomes(
         check_result,
-        dupes_result,
+        duplication_result,
         health_result,
-        resolver,
+        CombinedGateFlags {
+            fail_on_stale_baseline: opts.flags.contains(CombinedFlags::FAIL_ON_STALE_BASELINE),
+        },
     ))
 }
 
-/// Apply the opt-in stale-baseline gate to a machine-rendered combined run.
-///
-/// Without `--fail-on-issues`, the machine renderers collapse the findings
-/// gates to zero: the bare run exits 0 for issues in `--format json`, `sarif`,
-/// `codeclimate`, the GitHub formats and the comment and review formats.
-/// `--fail-on-stale-baseline` is opt-in, so it fails the run in every format:
-/// a CI job that asked for the gate and renders JSON, which is the documented
-/// machine-readable shape, would otherwise be green forever. The gate prints
-/// its line on stderr, so stdout is byte-identical with and without the flag.
-///
-/// The human path reaches the same gate through each section's own print
-/// function, so only one of the two evaluates it on any given run. Every
-/// sub-pass baseline is judged, and each tripped one prints its own line.
-fn machine_combined_code_with_stale_baseline_gate(
+/// Record each baseline that `--fail-on-stale-baseline` cannot judge in this
+/// run, before the first report renders.
+fn record_unjudged_baselines(
     opts: &CombinedOptions<'_>,
     check_result: Option<&CheckResult>,
-    dupes_result: Option<&DupesResult>,
+    duplication_result: Option<&DuplicationResult>,
     health_result: Option<&HealthResult>,
-    code: u8,
-) -> u8 {
-    let dead_code = crate::baseline_gate::gate_failed(
+) {
+    let enabled = opts.flags.contains(CombinedFlags::FAIL_ON_STALE_BASELINE);
+    for loaded in [
         check_result.and_then(|result| result.baseline_staleness.as_ref()),
-        opts.fail_on_stale_baseline,
-        fallow_engine::baseline::BaselineKind::DeadCode,
-    );
-    let dupes = crate::baseline_gate::gate_failed(
-        dupes_result.and_then(|result| result.baseline_staleness.as_ref()),
-        opts.fail_on_stale_baseline,
-        fallow_engine::baseline::BaselineKind::Dupes,
-    );
-    let health = health_result
-        .and_then(|result| result.report.summary.baseline_staleness.as_ref())
-        .is_some_and(|staleness| {
-            crate::baseline_gate::gate_failed_from_envelope(
-                staleness,
-                opts.health_baseline,
-                opts.fail_on_stale_baseline,
-                fallow_engine::baseline::BaselineKind::Health,
-            )
-        });
-    code.max(crate::exit_codes::gate_failed_exit_code(
-        fallow_output::GateName::StaleBaseline,
-        dead_code || dupes || health,
-    ))
+        duplication_result.and_then(|result| result.baseline_staleness.as_ref()),
+    ] {
+        crate::baseline_gate::record_unjudged(loaded, enabled);
+    }
+    if let Some(result) = health_result.filter(|_| opts.health_baseline.is_some()) {
+        crate::baseline_gate::record_unjudged_health(result, enabled);
+    }
 }
 
-/// Apply `--fail-on-issues` (or `--ci`) to a machine-rendered combined run.
-///
-/// Without the flag, the machine renderers exit 0 for findings. With it, the
-/// findings rules and the duplication threshold are enforced in
-/// `gate_outcomes`, and the exit code follows the entries that fail. The code
-/// reads the same object that `--format json` prints, so the published verdict
-/// and the process status cannot disagree.
-fn machine_combined_fail_on_issues_code(
+/// Print the notes that only the duplication or health section states, for
+/// example the `duplication.ignore` globs of a `--only-analyses duplication` run. The
+/// dead-code section prints its own notes, so an entry that it also states
+/// gets no second note.
+fn print_section_ignore_list_notes(
     opts: &CombinedOptions<'_>,
     check_result: Option<&CheckResult>,
-    dupes_result: Option<&DupesResult>,
+    duplication_result: Option<&DuplicationResult>,
     health_result: Option<&HealthResult>,
-) -> u8 {
-    if !opts.fail_on_issues {
-        return 0;
+) {
+    let quiet = opts.flags.contains(CombinedFlags::QUIET);
+    if quiet || report::config_pattern_text::section_document_carries(opts.output) {
+        return;
     }
-    crate::gates::fail_on_issues_exit_code(
-        combined_gate_outcomes(
-            check_result,
-            dupes_result,
-            health_result,
-            CombinedGateFlags {
-                fail_on_stale_baseline: opts.fail_on_stale_baseline,
-                fail_on_issues: true,
-            },
-        )
-        .as_ref(),
-    )
+    let duplication_diagnostics =
+        duplication_result.map_or(&[][..], |result| result.workspace_diagnostics.as_slice());
+    let health_diagnostics =
+        health_result.map_or(&[][..], |result| result.workspace_diagnostics.as_slice());
+    if duplication_diagnostics.is_empty() && health_diagnostics.is_empty() {
+        return;
+    }
+    let stated = check_result.map_or(&[][..], |check| check.workspace_diagnostics.as_slice());
+    let stated_keys: rustc_hash::FxHashSet<(&fallow_config::WorkspaceDiagnosticKind, &Path)> =
+        stated
+            .iter()
+            .map(|own| (&own.kind, own.path.as_path()))
+            .collect();
+    let sections: Vec<fallow_config::WorkspaceDiagnostic> = duplication_diagnostics
+        .iter()
+        .chain(health_diagnostics)
+        .filter(|diagnostic| !stated_keys.contains(&(&diagnostic.kind, diagnostic.path.as_path())))
+        .cloned()
+        .collect();
+    report::config_pattern_text::print_section_stderr_notes(&sections, opts.output, quiet);
+}
+
+/// Human section printers already emit these baseline diagnostics.
+fn print_machine_baseline_notes(
+    opts: &CombinedOptions<'_>,
+    check_result: Option<&CheckResult>,
+    duplication_result: Option<&DuplicationResult>,
+    health_result: Option<&HealthResult>,
+) {
+    crate::baseline_gate::gate_failed(
+        check_result.and_then(|result| result.baseline_staleness.as_ref()),
+        opts.flags.contains(CombinedFlags::FAIL_ON_STALE_BASELINE),
+        fallow_engine::baseline::BaselineKind::DeadCode,
+        opts.root,
+    );
+    crate::baseline_gate::gate_failed(
+        duplication_result.and_then(|result| result.baseline_staleness.as_ref()),
+        opts.flags.contains(CombinedFlags::FAIL_ON_STALE_BASELINE),
+        fallow_engine::baseline::BaselineKind::Duplication,
+        opts.root,
+    );
+    if let Some(result) = health_result {
+        crate::baseline_gate::health_gate_failed(
+            result,
+            opts.health_baseline,
+            opts.flags.contains(CombinedFlags::FAIL_ON_STALE_BASELINE),
+        );
+    }
 }
 
 fn print_machine_combined_report(
     opts: &CombinedOptions<'_>,
     check_result: Option<&CheckResult>,
-    dupes_result: Option<&DupesResult>,
+    duplication_result: Option<&DuplicationResult>,
     health_result: Option<&HealthResult>,
     total_elapsed: std::time::Duration,
-) -> Result<Option<u8>, ExitCode> {
+) -> Result<bool, ExitCode> {
     // A closure, so the config-file probe runs only for the formats that
     // serialize the envelope.
-    let json_input = || CombinedJsonPrintInput {
-        check_result,
-        dupes_result,
-        health_result,
-        root: opts.root,
-        elapsed: total_elapsed,
-        explain: opts.explain,
-        config_fixable: opts.config_path.is_some()
-            || fallow_config::FallowConfig::find_config_path(opts.root).is_some(),
-        gate_flags: CombinedGateFlags {
-            fail_on_stale_baseline: opts.fail_on_stale_baseline,
-            fail_on_issues: opts.fail_on_issues,
-        },
+    let json_input = || {
+        combined_json_input(
+            opts,
+            CombinedSections {
+                check: check_result,
+                duplication: duplication_result,
+                health: health_result,
+            },
+            total_elapsed,
+        )
     };
     if let Some(check) = check_result
         && combined_machine_format(opts.output)
@@ -185,7 +210,7 @@ fn print_machine_combined_report(
         report::config_pattern_text::print_stderr_notes(
             &check.workspace_diagnostics,
             opts.output,
-            opts.quiet,
+            opts.flags.contains(CombinedFlags::QUIET),
         );
     }
     match opts.output {
@@ -194,11 +219,11 @@ fn print_machine_combined_report(
             combined_machine_success(code)
         }
         OutputFormat::Sarif => {
-            let code = print_combined_sarif(check_result, dupes_result, health_result);
+            let code = print_combined_sarif(check_result, duplication_result, health_result);
             combined_machine_success(code)
         }
         OutputFormat::CodeClimate => {
-            let code = print_combined_codeclimate(check_result, dupes_result, health_result);
+            let code = print_combined_codeclimate(check_result, duplication_result, health_result);
             combined_machine_success(code)
         }
         OutputFormat::PrCommentGithub | OutputFormat::PrCommentGitlab => print_combined_pr_comment(
@@ -218,7 +243,7 @@ fn print_machine_combined_report(
             );
             combined_machine_success(code)
         }
-        _ => Ok(None),
+        _ => Ok(false),
     }
 }
 
@@ -264,11 +289,11 @@ fn print_combined_github_format(input: CombinedJsonPrintInput<'_>, summary: bool
     }
 }
 
-fn combined_machine_success(code: ExitCode) -> Result<Option<u8>, ExitCode> {
+fn combined_machine_success(code: ExitCode) -> Result<bool, ExitCode> {
     if code != ExitCode::SUCCESS {
         return Err(code);
     }
-    Ok(Some(0))
+    Ok(true)
 }
 
 fn combined_provider(github: bool) -> report::ci::pr_comment::Provider {
@@ -277,47 +302,6 @@ fn combined_provider(github: bool) -> report::ci::pr_comment::Provider {
     } else {
         report::ci::pr_comment::Provider::Gitlab
     }
-}
-
-fn print_combined_pr_comment(
-    opts: &CombinedOptions<'_>,
-    input: CombinedJsonPrintInput<'_>,
-    github: bool,
-) -> Result<Option<u8>, ExitCode> {
-    let CombinedJsonPrintInput {
-        check_result,
-        dupes_result,
-        health_result,
-        ..
-    } = input;
-    let status_note = combined_status_note(input, opts.output)?;
-    let envelope = build_combined_pr_summary(
-        opts.fail_on_issues,
-        check_result,
-        dupes_result,
-        health_result,
-        combined_provider(github),
-        status_note.as_deref(),
-    );
-    let mut decision = build_combined_pr_decision(
-        opts.fail_on_issues,
-        opts.fail_on_stale_baseline,
-        check_result,
-        dupes_result,
-        health_result,
-        &envelope,
-    );
-    // The Check Run summary carries the note too, as the saved render's does.
-    if let Some(note) = status_note.as_deref() {
-        decision.details.summary_markdown =
-            format!("{}\n\n> {note}", decision.details.summary_markdown);
-    }
-    let details = build_combined_pr_details(check_result, dupes_result, health_result);
-    report::ci::pr_comment::write_pr_comment_envelope_sidecar(&envelope);
-    report::ci::pr_comment::write_pr_decision_sidecar(&decision);
-    report::ci::pr_comment::write_pr_details_sidecar(&details);
-    outln!("{}", envelope.body());
-    combined_machine_success(ExitCode::SUCCESS)
 }
 
 /// The status note of the combined comment, read from the envelope that
@@ -346,288 +330,28 @@ fn combined_status_note(
     })
 }
 
-fn build_combined_pr_summary(
-    fail_on_issues: bool,
-    check_result: Option<&CheckResult>,
-    dupes_result: Option<&DupesResult>,
-    health_result: Option<&HealthResult>,
-    provider: report::ci::pr_comment::Provider,
-    status_note: Option<&str>,
-) -> PrCommentEnvelope {
-    let codeclimate = build_combined_codeclimate_issues(check_result, dupes_result, health_result);
-    let findings = combined_pr_summary_findings(&codeclimate);
-    let areas =
-        combined_pr_summary_areas(fail_on_issues, check_result, dupes_result, health_result);
-
-    render_pr_summary(&PrSummaryInput {
-        command: "combined",
-        provider,
-        marker_id: report::ci::pr_comment::sticky_marker_id(),
-        scope: PrSummaryScope::Project,
-        areas: &areas,
-        findings: &findings,
-        max_findings: report::ci::pr_comment::max_comments(),
-        details_url: None,
-        layout: report::ci::pr_comment::pr_comment_layout_from_env(),
-        status_note,
-        trailing_section: check_result
-            .and_then(|check| {
-                report::config_pattern_text::markdown_section(&check.workspace_diagnostics)
-            })
-            .as_deref(),
-    })
-}
-
-fn build_combined_pr_decision(
-    fail_on_issues: bool,
-    fail_on_stale_baseline: bool,
-    check_result: Option<&CheckResult>,
-    dupes_result: Option<&DupesResult>,
-    health_result: Option<&HealthResult>,
-    envelope: &PrCommentEnvelope,
-) -> PrDecisionSurface {
-    let codeclimate = build_combined_codeclimate_issues(check_result, dupes_result, health_result);
-    let issues = report::ci::diff_filter::filter_issues_for_summary(
-        issues_from_codeclimate_issues(&codeclimate),
-    );
-    let mut gates =
-        combined_pr_summary_areas(fail_on_issues, check_result, dupes_result, health_result)
-            .into_iter()
-            .map(pr_decision_gate_from_summary_area)
-            .collect::<Vec<_>>();
-    // Both derived from the per-area rows alone, and both before the gate rows
-    // join them: the check-run `conclusion` is a documented non-blocker, and a
-    // failing gate row appended first would silently turn every combined run
-    // that armed a gate into a merge blocker.
-    let conclusion = combined_decision_conclusion(&gates);
-    let summary_markdown = combined_decision_summary(conclusion, issues.len(), &gates);
-    gates.extend(report::gate_outcome_text::gate_rows_for_gates(
-        combined_gate_outcomes(
-            check_result,
-            dupes_result,
-            health_result,
-            CombinedGateFlags {
-                fail_on_stale_baseline,
-                fail_on_issues,
-            },
-        )
-        .as_ref(),
-    ));
-
-    PrDecisionSurface {
-        schema: PR_DECISION_SCHEMA.to_owned(),
-        title: "Fallow".to_owned(),
-        conclusion,
-        gates,
-        annotations: issues
-            .iter()
-            .take(report::ci::pr_comment::max_comments())
-            .map(report::ci::pr_comment::decision_annotation_from_issue)
-            .collect(),
-        details: PrDecisionDetails {
-            summary_markdown,
-            full_report_path: None,
-            details_url: envelope.details_url.clone(),
+fn print_combined_pr_comment(
+    opts: &CombinedOptions<'_>,
+    input: CombinedJsonPrintInput<'_>,
+    github: bool,
+) -> Result<bool, ExitCode> {
+    let envelope = build_combined_json_output(input)?;
+    combined_machine_success(crate::cli_report::render_live_combined_pr_comment(
+        combined_provider(github),
+        &envelope,
+        opts.root,
+        crate::runtime_support::ConfigFlags {
+            path: opts.config_path.as_deref(),
+            allow_remote_extends: opts.flags.contains(CombinedFlags::ALLOW_REMOTE_EXTENDS),
+            code_config: None,
         },
-    }
-}
-
-fn build_combined_pr_details(
-    check_result: Option<&CheckResult>,
-    dupes_result: Option<&DupesResult>,
-    health_result: Option<&HealthResult>,
-) -> fallow_output::PrDetailsArtifact {
-    let codeclimate = build_combined_codeclimate_issues(check_result, dupes_result, health_result);
-    let issues = report::ci::diff_filter::filter_issues_for_summary(
-        issues_from_codeclimate_issues(&codeclimate),
-    );
-    report::ci::pr_comment::build_pr_details_artifact("combined", &issues)
-}
-
-fn pr_decision_gate_from_summary_area(area: PrSummaryArea) -> PrDecisionGate {
-    PrDecisionGate {
-        id: area.name.to_ascii_lowercase().replace(' ', "-"),
-        label: area.name,
-        status: pr_decision_conclusion_from_summary_status(area.status),
-        observed: area.result,
-        threshold: area.threshold,
-        scope: "new code".to_owned(),
-    }
-}
-
-fn pr_decision_conclusion_from_summary_status(status: PrSummaryStatus) -> PrDecisionConclusion {
-    match status {
-        PrSummaryStatus::Fail => PrDecisionConclusion::Failure,
-        PrSummaryStatus::Warn | PrSummaryStatus::Info => PrDecisionConclusion::Neutral,
-        PrSummaryStatus::Pass => PrDecisionConclusion::Success,
-    }
-}
-
-fn combined_decision_conclusion(gates: &[PrDecisionGate]) -> PrDecisionConclusion {
-    if gates
-        .iter()
-        .any(|gate| gate.status == PrDecisionConclusion::Failure)
-    {
-        return PrDecisionConclusion::Failure;
-    }
-    if gates
-        .iter()
-        .any(|gate| gate.status == PrDecisionConclusion::Neutral)
-    {
-        return PrDecisionConclusion::Neutral;
-    }
-    PrDecisionConclusion::Success
-}
-
-fn combined_decision_summary(
-    conclusion: PrDecisionConclusion,
-    issue_count: usize,
-    gates: &[PrDecisionGate],
-) -> String {
-    if issue_count == 0
-        && gates
-            .iter()
-            .all(|gate| gate.status == PrDecisionConclusion::Success)
-    {
-        return "Fallow found no actionable PR findings.".to_owned();
-    }
-    let notable = gates
-        .iter()
-        .filter(|gate| gate.status != PrDecisionConclusion::Success)
-        .map(|gate| format!("{}: {}", gate.label, gate.observed))
-        .collect::<Vec<_>>()
-        .join("; ");
-    let findings = (issue_count > 0).then(|| count_label(issue_count, "finding", "findings"));
-    match conclusion {
-        PrDecisionConclusion::Failure => match findings {
-            Some(findings) => format!("Fallow quality gates failed with {findings}. {notable}"),
-            None => format!("Fallow quality gates failed. {notable}"),
-        },
-        PrDecisionConclusion::Neutral => match findings {
-            Some(findings) => format!("Fallow found {findings} for review. {notable}"),
-            None => format!("Fallow found gate warnings for review. {notable}"),
-        },
-        PrDecisionConclusion::Success | PrDecisionConclusion::Skipped => findings.map_or_else(
-            || "Fallow found no actionable PR findings.".to_owned(),
-            |findings| format!("Fallow found {findings}."),
-        ),
-    }
-}
-
-fn combined_pr_summary_findings(codeclimate: &[CodeClimateIssue]) -> Vec<PrSummaryFinding> {
-    let issues = report::ci::diff_filter::filter_issues_for_summary(
-        issues_from_codeclimate_issues(codeclimate),
-    );
-    issues.iter().map(pr_summary_finding_from_ci).collect()
-}
-
-fn pr_summary_finding_from_ci(issue: &CiIssue) -> PrSummaryFinding {
-    PrSummaryFinding {
-        severity: issue.severity.clone(),
-        rule_id: issue.rule_id.clone(),
-        location: format!("{}:{}", issue.path, issue.line),
-        description: issue.description.clone(),
-        fix: report::ci::suggestion::fix_intent(issue).map(str::to_owned),
-    }
-}
-
-fn combined_pr_summary_areas(
-    fail_on_issues: bool,
-    check_result: Option<&CheckResult>,
-    dupes_result: Option<&DupesResult>,
-    health_result: Option<&HealthResult>,
-) -> Vec<PrSummaryArea> {
-    let mut areas = Vec::new();
-    if let Some(result) = check_result {
-        areas.push(dead_code_pr_summary_area(result, fail_on_issues));
-    }
-    if let Some(result) = dupes_result {
-        areas.push(dupes_pr_summary_area(result, fail_on_issues));
-    }
-    if let Some(result) = health_result {
-        areas.push(health_pr_summary_area(result));
-    }
-    areas
-}
-
-fn dead_code_pr_summary_area(result: &CheckResult, fail_on_issues: bool) -> PrSummaryArea {
-    let count = result.results.total_issues();
-    PrSummaryArea {
-        name: "Dead code".to_owned(),
-        status: if count == 0 {
-            PrSummaryStatus::Pass
-        } else if fail_on_issues {
-            PrSummaryStatus::Fail
-        } else {
-            PrSummaryStatus::Warn
-        },
-        result: count_label(count, "issue", "issues"),
-        threshold: Some("configured rules".to_owned()),
-        details: result
-            .baseline_deltas
-            .as_ref()
-            .map(|deltas| baseline_delta_label(deltas.total_delta)),
-    }
-}
-
-fn dupes_pr_summary_area(result: &DupesResult, fail_on_issues: bool) -> PrSummaryArea {
-    let count = result.report.clone_groups.len();
-    let exceeds_threshold =
-        result.threshold > 0.0 && result.report.stats.duplication_percentage > result.threshold;
-    PrSummaryArea {
-        name: "Duplication".to_owned(),
-        status: if count == 0 {
-            PrSummaryStatus::Pass
-        } else if exceeds_threshold || fail_on_issues {
-            PrSummaryStatus::Fail
-        } else {
-            PrSummaryStatus::Warn
-        },
-        result: count_label(count, "clone group", "clone groups"),
-        threshold: dupes_threshold_label(result.threshold),
-        details: Some(format!(
-            "{:.1}% duplicated lines",
-            result.report.stats.duplication_percentage
-        )),
-    }
-}
-
-fn health_pr_summary_area(result: &HealthResult) -> PrSummaryArea {
-    let count = result.report.findings.len();
-    PrSummaryArea {
-        name: "Health".to_owned(),
-        status: if count == 0 {
-            PrSummaryStatus::Pass
-        } else if result.report.findings.iter().any(|f| f.blocks()) {
-            PrSummaryStatus::Fail
-        } else {
-            PrSummaryStatus::Warn
-        },
-        result: count_label(count, "finding", "findings"),
-        threshold: Some("configured complexity gates".to_owned()),
-        details: result
-            .report
-            .health_score
-            .as_ref()
-            .map(|score| format!("score {:.0} ({})", score.score.round(), score.grade)),
-    }
+        opts.output,
+    ))
 }
 
 fn count_label(count: usize, singular: &str, plural: &str) -> String {
     let noun = if count == 1 { singular } else { plural };
     format!("{count} {noun}")
-}
-
-fn baseline_delta_label(delta: i64) -> String {
-    match delta.cmp(&0) {
-        std::cmp::Ordering::Greater => format!("+{delta} since baseline"),
-        std::cmp::Ordering::Less => format!("{delta} since baseline"),
-        std::cmp::Ordering::Equal => "no baseline change".to_owned(),
-    }
-}
-
-fn dupes_threshold_label(threshold: f64) -> Option<String> {
-    (threshold > 0.0).then(|| format!("<= {threshold:.1}% duplicated lines"))
 }
 
 /// Render the combined review envelope. Its summary body carries the status
@@ -637,16 +361,19 @@ fn print_combined_review(
     opts: &CombinedOptions<'_>,
     input: CombinedJsonPrintInput<'_>,
     github: bool,
-) -> Result<Option<u8>, ExitCode> {
+) -> Result<bool, ExitCode> {
     let CombinedJsonPrintInput {
         check_result,
-        dupes_result,
+        duplication_result,
         health_result,
+        gate_flags,
         ..
     } = input;
+    let gates = combined_gate_outcomes(check_result, duplication_result, health_result, gate_flags);
     let status_note = combined_status_note(input, opts.output)?;
-    let issues = build_combined_codeclimate_issues(check_result, dupes_result, health_result);
-    let code = report::ci::review::print_review_envelope_from_codeclimate_issues(
+    let issues =
+        build_combined_codeclimate_findings(check_result, duplication_result, health_result);
+    let code = report::ci::review::print_review_envelope_from_codeclimate_findings(
         "combined",
         combined_provider(github),
         &issues,
@@ -655,6 +382,8 @@ fn print_combined_review(
             config_patterns: check_result
                 .map_or(&[], |check| check.workspace_diagnostics.as_slice()),
             audit_gate: None,
+            gates: &report::gate_outcome_text::gate_rows_for_gates(gates.as_ref()),
+            exit_code: fallow_engine::programmatic::gates::exit_code(gates.as_ref()),
         },
     );
     combined_machine_success(code)
@@ -664,12 +393,12 @@ fn print_combined_review(
 fn print_human_sections(
     opts: &CombinedOptions<'_>,
     check_result: Option<&CheckResult>,
-    dupes_result: Option<&DupesResult>,
+    duplication_result: Option<&DuplicationResult>,
     health_result: Option<&HealthResult>,
     resolver: Option<report::OwnershipResolver>,
-) -> u8 {
-    let mut max_exit: u8 = 0;
-    let show_headers = matches!(opts.output, OutputFormat::Human) && !opts.quiet;
+) -> Result<(), ExitCode> {
+    let show_headers =
+        matches!(opts.output, OutputFormat::Human) && !opts.flags.contains(CombinedFlags::QUIET);
 
     if show_headers {
         if let Some(result) = health_result {
@@ -679,54 +408,59 @@ fn print_human_sections(
         }
     }
 
-    // The stage's own list, never the process registry: a combined run walks
+    // The stage's own list, never the run registry: a combined run walks
     // once per analysis and a registry read answers "whichever walk wrote
     // last" (issue #2366).
     if let Some(result) = check_result {
         crate::discovery_note::print_all_source_excluded_warning(
             &result.workspace_diagnostics,
             result.discovered_file_count,
-            result.explain_skipped,
-            opts.quiet,
+            result.flags.contains(CheckResultFlags::EXPLAIN_SKIPPED),
+            opts.flags.contains(CombinedFlags::QUIET),
             opts.output,
         );
         crate::discovery_note::print_default_ignore_exclusion_note(
             opts.root,
             &result.workspace_diagnostics,
-            result.explain_skipped,
-            opts.quiet,
+            result.flags.contains(CheckResultFlags::EXPLAIN_SKIPPED),
+            opts.flags.contains(CombinedFlags::QUIET),
             opts.output,
         );
     }
 
-    let has_any_findings = check_result.is_some_and(|result| result.results.total_issues() > 0)
-        || dupes_result.is_some_and(|result| !result.report.clone_groups.is_empty())
+    let has_any_findings = check_result.is_some_and(|result| result.results.total_findings() > 0)
+        || duplication_result.is_some_and(|result| !result.report.clone_groups.is_empty())
         || health_result.is_some_and(|result| !result.report.findings.is_empty());
     print_combined_hints(
         opts,
         check_result,
-        dupes_result,
+        duplication_result,
         health_result,
         show_headers,
         has_any_findings,
     );
 
-    max_exit = max_exit.max(print_check_section(
-        opts,
-        check_result,
-        resolver,
-        show_headers,
-    ));
-    max_exit = max_exit.max(print_dupes_section(opts, dupes_result, show_headers));
-    max_exit = max_exit.max(print_health_section(opts, health_result, show_headers));
-
-    max_exit
+    let failed_parse_files =
+        combined_parse_error_outcome(check_result, duplication_result, health_result)
+            .map_or(0, |outcome| outcome.files.len());
+    // A section can return its standalone gate verdict. The combined
+    // envelope owns those gates, so propagate only errors from the printer.
+    for code in [
+        print_check_section(opts, check_result, resolver, show_headers),
+        print_duplication_section(opts, duplication_result, failed_parse_files, show_headers),
+        print_health_section(opts, health_result, show_headers),
+    ] {
+        if code != ExitCode::SUCCESS && code != crate::exit_codes::exit_gate_failed() {
+            return Err(code);
+        }
+    }
+    Ok(())
 }
 
 fn print_combined_hints(
     opts: &CombinedOptions<'_>,
     check_result: Option<&CheckResult>,
-    dupes_result: Option<&DupesResult>,
+    duplication_result: Option<&DuplicationResult>,
     health_result: Option<&HealthResult>,
     show_headers: bool,
     has_any_findings: bool,
@@ -739,25 +473,25 @@ fn print_combined_hints(
         return;
     }
 
-    println!(
+    outln!(
         "{}",
-        "Tip: run `fallow explain <issue label>`; spaces and hyphens both work, e.g. `fallow explain unused files`."
-            .dimmed()
+        "Tip: run `fallow explain <rule-code>`, for example `fallow explain unused-file`.".dimmed()
     );
-    println!();
+    outln!();
 
-    let dupes_payload = dupes_result.map(|result| DupesReportPayload::from_report(&result.report));
+    let duplication_payload = duplication_result
+        .map(|result| DuplicationReportPayload::<EngineCloneMetadata>::from_report(&result.report));
     if let Some(step) = crate::report::suggestions::top_combined_next_step(
         check_result.map(|result| &result.results),
-        dupes_payload.as_ref(),
+        duplication_payload.as_ref(),
         health_result.map(|result| &result.report),
         opts.root,
     ) {
-        println!(
+        outln!(
             "{}",
             format!("Next: {}  ({})", step.command, step.reason).dimmed()
         );
-        println!();
+        outln!();
     }
 }
 
@@ -766,32 +500,30 @@ fn print_check_section(
     check_result: Option<&CheckResult>,
     resolver: Option<report::OwnershipResolver>,
     show_headers: bool,
-) -> u8 {
+) -> ExitCode {
     let Some(result) = check_result else {
-        return 0;
+        return ExitCode::SUCCESS;
     };
-    // `--only architecture` reports no dead-code finding type, so the section
+    // `--only-analyses architecture` reports no dead-code finding type, so the section
     // has no "Dead Code" heading and starts at the "Architecture" category.
     let only_architecture = opts.architecture == crate::check::ArchitectureSelection::Only;
     if show_headers && !only_architecture {
-        eprintln!();
-        eprintln!("── Dead Code ──────────────────────────────────────");
+        errln!();
+        errln!("── Dead Code ──────────────────────────────────────");
     }
-    let code = crate::check::print_check_result(
+    crate::check::print_check_result(
         result,
         crate::check::PrintCheckOptions {
-            quiet: opts.quiet,
-            explain: opts.explain,
-            regression_json: false,
+            flags: fallow_types::flag_set!(PrintCheckFlags {
+                QUIET: opts.flags.contains(CombinedFlags::QUIET),
+                EXPLAIN: opts.flags.contains(CombinedFlags::EXPLAIN),
+                SUMMARY: opts.flags.contains(CombinedFlags::SUMMARY),
+                SUMMARY_HEADING: !show_headers,
+            }),
             group_by: resolver,
             top: None,
-            summary: opts.summary,
-            summary_heading: !show_headers,
-            show_explain_tip: false,
             type_aware_scope: Some("dead-code"),
             json_style: crate::json_style::JsonStyle::Compact,
-            fail_on_parse_error: false,
-            exit_reason: false,
             // The same "Architecture" category with and without `--quiet`.
             architecture_layout: if only_architecture {
                 report::ArchitectureLayout::Only
@@ -799,175 +531,104 @@ fn print_check_section(
                 report::ArchitectureLayout::Split
             },
         },
-    );
-    exit_code_to_u8(code)
+    )
 }
 
-fn print_dupes_section(
+fn print_duplication_section(
     opts: &CombinedOptions<'_>,
-    dupes_result: Option<&DupesResult>,
+    duplication_result: Option<&DuplicationResult>,
+    failed_parse_files: usize,
     show_headers: bool,
-) -> u8 {
-    let Some(result) = dupes_result else {
-        return 0;
+) -> ExitCode {
+    let Some(result) = duplication_result else {
+        return ExitCode::SUCCESS;
     };
     if show_headers {
-        eprintln!();
-        eprintln!("── Duplication ────────────────────────────────────");
+        errln!();
+        errln!("── Duplication ────────────────────────────────────");
     }
-    let code = crate::dupes::print_dupes_result(
+    crate::duplication::print_duplication_result(&crate::duplication::DuplicationRenderOptions {
         result,
-        opts.quiet,
-        opts.explain,
-        opts.summary,
-        !show_headers,
-        false,
-        opts.json_style,
-    );
-    exit_code_to_u8(code)
+        flags: fallow_types::flag_set!(DuplicationRenderFlags {
+            QUIET: opts.flags.contains(CombinedFlags::QUIET),
+            EXPLAIN: opts.flags.contains(CombinedFlags::EXPLAIN),
+            SUMMARY: opts.flags.contains(CombinedFlags::SUMMARY),
+            SUMMARY_HEADING: !show_headers,
+        }),
+        run_failed_parse_files: failed_parse_files,
+        json_style: opts.json_style,
+    })
 }
 
 fn print_health_section(
     opts: &CombinedOptions<'_>,
     health_result: Option<&HealthResult>,
     show_headers: bool,
-) -> u8 {
+) -> ExitCode {
     let Some(result) = health_result else {
-        return 0;
+        return ExitCode::SUCCESS;
     };
     if show_headers {
-        eprintln!();
-        eprintln!("── Complexity ─────────────────────────────────────");
+        errln!();
+        errln!("── Complexity ─────────────────────────────────────");
     }
     if let Some(ref timings) = result.timings {
         report::print_health_performance(timings, opts.output, opts.json_style);
     }
-    let code = crate::health::print_health_result(
+    crate::health::print_health_result(
         result,
         crate::health::HealthPrintOptions {
-            quiet: opts.quiet,
-            explain: opts.explain,
+            flags: fallow_types::flag_set!(HealthPrintFlags {
+                QUIET: opts.flags.contains(CombinedFlags::QUIET),
+                EXPLAIN: opts.flags.contains(CombinedFlags::EXPLAIN),
+                SUMMARY: opts.flags.contains(CombinedFlags::SUMMARY),
+                SUMMARY_HEADING: !show_headers,
+                SKIP_SCORE_AND_TREND: true,
+            }),
             gates: fallow_engine::health::HealthGateOptions {
-                fail_on_stale_baseline: opts.fail_on_stale_baseline,
+                flags: HealthGateFlags::empty()
+                    .with_value(HealthGateFlags::REPORT_ONLY, crate::gates::report_only())
+                    .with_value(
+                        HealthGateFlags::FAIL_ON_STALE_BASELINE,
+                        opts.flags.contains(CombinedFlags::FAIL_ON_STALE_BASELINE),
+                    ),
                 // The analysis already promoted `warn` findings, so the print
                 // has no use for the flag.
                 ..fallow_engine::health::HealthGateOptions::default()
             },
             baseline_path: opts.health_baseline,
-            summary: opts.summary,
-            summary_heading: !show_headers,
-            show_explain_tip: false,
             type_aware_scope: Some("health"),
-            skip_score_and_trend: true,
-            css_requested: false,
             json_style: opts.json_style,
-            exit_reason: false,
         },
-    );
-    exit_code_to_u8(code)
+    )
 }
 
-/// Print one exit-reason line for the whole bare run, after every gate of the
-/// run has set `code`.
-///
-/// The sections print no line of their own, so a run with a failed dead-code
-/// section and a failed health section gets one line that names both gates,
-/// in every output format.
+/// Print one exit reason for all failed sections.
 pub(super) fn print_combined_exit_reason(
     opts: &CombinedOptions<'_>,
     check_result: Option<&CheckResult>,
-    dupes_result: Option<&DupesResult>,
-    health_result: Option<&HealthResult>,
-    code: u8,
+    gates: &fallow_output::GateOutcomes,
 ) {
     let machine = combined_machine_format(opts.output);
-    if code == 0 {
-        if machine && !opts.fail_on_issues {
-            print_unenforced_gates_line(opts, check_result, dupes_result, health_result);
-        }
-        return;
-    }
-    let mut gates = combined_gate_outcomes(
+    let own_lines = combined_own_lines(
+        machine,
+        opts.flags.contains(CombinedFlags::QUIET),
         check_result,
-        dupes_result,
-        health_result,
-        CombinedGateFlags {
-            fail_on_stale_baseline: opts.fail_on_stale_baseline,
-            fail_on_issues: opts.fail_on_issues,
-        },
     );
-    if !machine && let Some(gates) = gates.as_mut() {
-        enforce_human_section_rules(gates);
-    }
-    let own_lines = combined_own_lines(machine, opts.quiet, check_result);
     crate::gates::print_exit_reason(&crate::gates::ExitReason {
-        gates: gates.as_ref(),
-        code,
-        fail_on_issues: opts.fail_on_issues,
-        quiet: opts.quiet,
+        gates: Some(gates),
+        code: fallow_output::exit_code::EXIT_GATE_FAILED,
+        fail_on_findings: opts.flags.contains(CombinedFlags::FAIL_ON_FINDINGS),
+        quiet: opts.flags.contains(CombinedFlags::QUIET),
         output: opts.output,
         own_lines: &own_lines,
     });
 }
 
-/// Print the line that names the failing findings gates a bare machine run
-/// exits 0 on. Printed also under `--quiet`, like the exit-reason line: an
-/// agent that runs `--format json --quiet` is the reader who sees only the
-/// exit code.
-fn print_unenforced_gates_line(
-    opts: &CombinedOptions<'_>,
-    check_result: Option<&CheckResult>,
-    dupes_result: Option<&DupesResult>,
-    health_result: Option<&HealthResult>,
-) {
-    let gates = combined_gate_outcomes(
-        check_result,
-        dupes_result,
-        health_result,
-        CombinedGateFlags {
-            fail_on_stale_baseline: opts.fail_on_stale_baseline,
-            fail_on_issues: false,
-        },
-    );
-    if let Some(line) = crate::report::gate_outcome_text::unenforced_gates_line(
-        gates.as_ref(),
-        opts.output.flag_label(),
-    ) {
-        eprintln!(
-            "{}",
-            crate::report::human_status_line(crate::report::HumanStatus::Warning, line)
-        );
-    }
-}
-
-/// The section prints of the human path fail the run on the findings rules
-/// and on the duplication threshold also without `--fail-on-issues`. The
-/// envelope of the machine path keeps `enforced: false` for them, so the
-/// exit-reason line of the human path marks them enforced here.
-fn enforce_human_section_rules(gates: &mut fallow_output::GateOutcomes) {
-    use fallow_output::GateName;
-    for name in [
-        GateName::ErrorSeverityFindings,
-        GateName::HealthFindings,
-        GateName::HealthCoverageGaps,
-        GateName::DuplicationThreshold,
-    ] {
-        if let Some(outcome) = gates.get(&name).cloned() {
-            gates.insert(
-                name,
-                fallow_output::GateOutcome {
-                    enforced: true,
-                    ..outcome
-                },
-            );
-        }
-    }
-}
-
 /// The gates of a bare run that already printed their own failure line.
 ///
 /// The regression outcome prints when the run is not quiet. On the human path,
-/// the dupes section prints the threshold line in every mode, and the
+/// the duplication section prints the threshold line in every mode, and the
 /// dead-code section prints the type-aware completeness line when the run is
 /// not quiet.
 fn combined_own_lines(
@@ -991,99 +652,173 @@ fn combined_own_lines(
 
 /// Handle regression outcome and print failure summary.
 pub(super) fn handle_regression_and_summary(
-    max_exit: &mut u8,
+    failed: bool,
     opts: &CombinedOptions<'_>,
     check_result: Option<&CheckResult>,
-    dupes_result: Option<&DupesResult>,
+    duplication_result: Option<&DuplicationResult>,
     health_result: Option<&HealthResult>,
 ) {
-    let quiet = opts.quiet;
-    if let Some(result) = check_result
-        && let Some(ref outcome) = result.regression
+    let quiet = opts.flags.contains(CombinedFlags::QUIET);
+    // The human dead-code section prints the regression verdict itself.
+    if !quiet
+        && combined_machine_format(opts.output)
+        && let Some(outcome) = check_result.and_then(|result| result.regression.as_ref())
     {
-        // The dead-code section of the human path already printed the outcome.
-        if !quiet && combined_machine_format(opts.output) {
-            regression::print_regression_outcome(outcome);
-        }
-        *max_exit = (*max_exit).max(crate::exit_codes::gate_failed_exit_code(
-            fallow_output::GateName::Regression,
-            outcome.is_failure(),
-        ));
+        regression::print_regression_outcome(outcome);
     }
 
-    if *max_exit > 0 && !quiet {
-        // `--only architecture` reports no dead-code finding type, so the
-        // failure line names the section after the architecture findings.
-        let check_section = if opts.architecture == crate::check::ArchitectureSelection::Only {
-            "architecture"
-        } else {
-            "dead-code"
-        };
+    if failed && !quiet {
+        let failed = failed_analyses(opts, check_result, duplication_result, health_result);
         print_failure_summary(
             opts.root,
-            check_section,
+            failed,
             check_result,
-            dupes_result,
+            duplication_result,
             health_result,
         );
+    }
+}
+
+/// The analyses of a bare run with a gate that fails the run.
+///
+/// A section with findings does not always fail the run: clone groups fail it
+/// at error severity or above the duplication threshold, and a
+/// health baseline can accept every complexity finding. The `Failed:` line
+/// names only the analyses that this function marks.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+struct FailedAnalyses {
+    dead_code: bool,
+    duplication: bool,
+    health: bool,
+}
+
+fn failed_analyses(
+    opts: &CombinedOptions<'_>,
+    check_result: Option<&CheckResult>,
+    duplication_result: Option<&DuplicationResult>,
+    health_result: Option<&HealthResult>,
+) -> FailedAnalyses {
+    let gates = combined_gate_outcomes(
+        check_result,
+        duplication_result,
+        health_result,
+        CombinedGateFlags {
+            fail_on_stale_baseline: opts.flags.contains(CombinedFlags::FAIL_ON_STALE_BASELINE),
+        },
+    );
+    gates
+        .as_ref()
+        .map_or_else(FailedAnalyses::default, failed_analyses_from_gates)
+}
+
+fn failed_analyses_from_gates(gates: &fallow_output::GateOutcomes) -> FailedAnalyses {
+    use fallow_output::GateName;
+    let fails = |names: &[GateName]| {
+        names.iter().any(|name| {
+            gates
+                .get(name)
+                .is_some_and(fallow_output::GateOutcome::fails_run)
+        })
+    };
+    FailedAnalyses {
+        dead_code: fails(&[GateName::ErrorSeverityFindings, GateName::Regression]),
+        duplication: fails(&[
+            GateName::DuplicationThreshold,
+            GateName::DuplicationFindings,
+        ]),
+        health: fails(&[GateName::HealthFindings, GateName::HealthCoverageGaps]),
     }
 }
 
 /// Print a summary line listing which analyses had failures.
 fn print_failure_summary(
     root: &Path,
-    check_section: &str,
+    failed: FailedAnalyses,
     check_result: Option<&CheckResult>,
-    dupes_result: Option<&DupesResult>,
+    duplication_result: Option<&DuplicationResult>,
     health_result: Option<&HealthResult>,
 ) {
-    let parts = failure_summary_parts(check_section, check_result, dupes_result, health_result);
+    let parts = failure_summary_parts(failed, check_result, duplication_result, health_result);
     if parts.is_empty() {
         return;
     }
 
-    let nudge = health_failure_nudge(root, health_result);
-    eprintln!("\nFailed: {}{nudge}", parts.join(", "));
+    let nudge = if failed.health {
+        health_failure_nudge(root, health_result)
+    } else {
+        String::new()
+    };
+    errln!("\nFailed: {}{nudge}", parts.join(", "));
     print_failure_followups(root);
 }
 
 fn failure_summary_parts(
-    check_section: &str,
+    failed: FailedAnalyses,
     check_result: Option<&CheckResult>,
-    dupes_result: Option<&DupesResult>,
+    duplication_result: Option<&DuplicationResult>,
     health_result: Option<&HealthResult>,
 ) -> Vec<String> {
     let mut parts = Vec::new();
-    if let Some(r) = check_result
-        && let Some(part) = check_failure_summary_part(r, check_section)
+    if failed.dead_code
+        && let Some(r) = check_result
     {
-        parts.push(part);
-    }
-    if let Some(r) = dupes_result {
-        let groups = r.report.clone_groups.len();
-        if groups > 0 {
-            parts.push(dupes_failure_label(groups));
+        let all = r.results.total_findings();
+        let architecture = report::architecture_finding_count(&r.results);
+        let dead = all - architecture;
+        let delta = r.baseline_deltas.as_ref().map(|d| d.total_delta);
+        for (section, issues) in [("dead-code", dead), ("architecture", architecture)] {
+            if issues > 0 {
+                // A shared baseline delta describes a section only when it owns all findings.
+                parts.push(check_failure_label(
+                    section,
+                    issues,
+                    delta.filter(|_| issues == all),
+                ));
+            }
         }
     }
-    if let Some(r) = health_result {
-        let above = r.report.summary.functions_above_threshold;
-        if above > 0 {
-            parts.push(format!("health ({above} above threshold)"));
+    if let Some(r) = duplication_result {
+        // A stale marker at `error` fails the shared error-severity gate.
+        let stale = if failed.dead_code {
+            crate::gates::error_severity_count(&r.report.stale_suppressions)
+        } else {
+            0
+        };
+        let groups = failed.duplication.then_some(r.report.clone_groups.len());
+        let invalid = if failed.dead_code {
+            r.report.marker_errors() - stale
+        } else {
+            0
+        };
+        if groups.is_some() || stale + invalid > 0 {
+            parts.push(duplication_failure_label(groups, stale, invalid));
         }
+    }
+    if failed.health
+        && let Some(r) = health_result
+    {
+        // The findings after the baseline, the same count the gate reads.
+        let blocking = fallow_engine::programmatic::gates::health::blocking_findings_count(r);
+        parts.push(if r.findings_gate.invalid_threshold_overrides > 0 {
+            check_failure_label("health", blocking, None)
+        } else {
+            health_failure_label(blocking)
+        });
     }
     parts
 }
 
-fn check_failure_summary_part(result: &CheckResult, section: &str) -> Option<String> {
-    let issues = result.results.total_issues();
-    if issues == 0 {
-        return None;
+/// `health (<n> above threshold)` for the `Failed:` line, or `health` when
+/// only the coverage-gap gate failed.
+fn health_failure_label(blocking: usize) -> String {
+    if blocking == 0 {
+        "health".to_string()
+    } else {
+        format!("health ({blocking} above threshold)")
     }
-    let total_delta = result.baseline_deltas.as_ref().map(|d| d.total_delta);
-    Some(check_failure_label(section, issues, total_delta))
 }
 
-/// `<section> (<n> issue[s][, <delta> since baseline])` for the `Failed:` line.
+/// `<section> (<n> finding[s][, <delta> since baseline])` for the `Failed:` line.
 fn check_failure_label(section: &str, issues: usize, total_delta: Option<i64>) -> String {
     let delta_suffix = total_delta.map_or_else(String::new, |delta| match delta.cmp(&0) {
         std::cmp::Ordering::Greater => format!(", +{delta} since baseline"),
@@ -1092,22 +827,37 @@ fn check_failure_label(section: &str, issues: usize, total_delta: Option<i64>) -
     });
     format!(
         "{section} ({}{delta_suffix})",
-        count_label(issues, "issue", "issues")
+        count_label(issues, "finding", "findings")
     )
 }
 
-/// `dupes (<n> clone group[s])` for the `Failed:` line.
-fn dupes_failure_label(groups: usize) -> String {
-    format!(
-        "dupes ({})",
-        count_label(groups, "clone group", "clone groups")
-    )
+/// `duplication (<n> clone group[s])` for the `Failed:` line.
+fn duplication_failure_label(groups: Option<usize>, stale: usize, invalid: usize) -> String {
+    let mut counts = Vec::new();
+    if let Some(groups) = groups {
+        counts.push(count_label(groups, "clone group", "clone groups"));
+    }
+    if stale > 0 {
+        counts.push(count_label(
+            stale,
+            "stale suppression",
+            "stale suppressions",
+        ));
+    }
+    if invalid > 0 {
+        counts.push(count_label(
+            invalid,
+            "invalid suppression marker",
+            "invalid suppression markers",
+        ));
+    }
+    format!("duplication ({})", counts.join(", "))
 }
 
 fn health_failure_nudge(root: &Path, health_result: Option<&HealthResult>) -> String {
     health_result
         .filter(|r| !r.report.targets.is_empty())
-        .map(|r| {
+        .map_or_default(|r| {
             if let Some(top) = r
                 .report
                 .targets
@@ -1120,7 +870,6 @@ fn health_failure_nudge(root: &Path, health_result: Option<&HealthResult>) -> St
                 String::new()
             }
         })
-        .unwrap_or_default()
 }
 
 fn print_failure_followups(root: &Path) {
@@ -1129,7 +878,7 @@ fn print_failure_followups(root: &Path) {
     // store) and only with non-zero numbers. Shares the caller's quiet
     // gate; CI and disabled suggestions suppress it inside the peek.
     if let Some(digest) = crate::report::suggestions::due_impact_digest(root) {
-        eprintln!(
+        errln!(
             "{}",
             crate::report::suggestions::impact_digest_line(digest).dimmed()
         );
@@ -1145,21 +894,55 @@ fn print_failure_followups(root: &Path) {
     if crate::report::suggestions::suggestions_enabled()
         && crate::report::suggestions::setup_pointer_applicable(root)
     {
-        eprintln!("{}", crate::report::suggestions::SETUP_HINT.dimmed());
+        errln!("{}", crate::report::suggestions::setup_hint().dimmed());
     }
 }
 
-/// Print combined JSON output wrapping check, dupes, and health results.
+/// Print combined JSON output wrapping check, duplication, and health results.
 #[derive(Clone, Copy)]
 struct CombinedJsonPrintInput<'a> {
+    run: &'a fallow_engine::resolved_run::ResolvedRun,
+    architecture: crate::check::ArchitectureSelection,
     check_result: Option<&'a CheckResult>,
-    dupes_result: Option<&'a DupesResult>,
+    duplication_result: Option<&'a DuplicationResult>,
     health_result: Option<&'a HealthResult>,
     root: &'a std::path::Path,
     elapsed: std::time::Duration,
     explain: bool,
+    grouped_by: Option<fallow_output::GroupByMode>,
     config_fixable: bool,
     gate_flags: CombinedGateFlags,
+}
+
+/// The analysis results of a bare run. `None` for an analysis that did not
+/// run.
+#[derive(Clone, Copy)]
+struct CombinedSections<'a> {
+    check: Option<&'a CheckResult>,
+    duplication: Option<&'a DuplicationResult>,
+    health: Option<&'a HealthResult>,
+}
+
+fn combined_json_input<'a>(
+    opts: &CombinedOptions<'a>,
+    sections: CombinedSections<'a>,
+    elapsed: std::time::Duration,
+) -> CombinedJsonPrintInput<'a> {
+    CombinedJsonPrintInput {
+        run: opts.run,
+        architecture: opts.architecture,
+        check_result: sections.check,
+        duplication_result: sections.duplication,
+        health_result: sections.health,
+        root: opts.root,
+        elapsed,
+        explain: opts.flags.contains(CombinedFlags::EXPLAIN),
+        grouped_by: opts.group_by.map(Into::into),
+        config_fixable: crate::fix::is_config_fixable(opts.root, opts.config_path.as_ref()),
+        gate_flags: CombinedGateFlags {
+            fail_on_stale_baseline: opts.flags.contains(CombinedFlags::FAIL_ON_STALE_BASELINE),
+        },
+    }
 }
 
 /// The flags of a bare `fallow` run that arm or enforce a gate in
@@ -1168,19 +951,109 @@ struct CombinedJsonPrintInput<'a> {
 struct CombinedGateFlags {
     /// `--fail-on-stale-baseline`.
     fail_on_stale_baseline: bool,
-    /// `--fail-on-issues` or `--ci`.
-    fail_on_issues: bool,
 }
 
 fn print_combined_json(
     input: CombinedJsonPrintInput<'_>,
     json_style: crate::json_style::JsonStyle,
 ) -> ExitCode {
+    if matches!(
+        json_style,
+        crate::json_style::JsonStyle::Compact | crate::json_style::JsonStyle::Pretty
+    ) {
+        let pretty = matches!(json_style, crate::json_style::JsonStyle::Pretty);
+        let duplication_fingerprints = input.duplication_result.map(|result| {
+            <EngineCloneMetadata as fallow_output::duplication_output::CloneMetadata>::fingerprints(
+                &result.report.clone_groups,
+            )
+        });
+        let fp_refs: Vec<&str> = duplication_fingerprints
+            .as_ref()
+            .map_or_default(|(_, ordered)| ordered.iter().map(String::as_str).collect());
+        let next_steps = crate::report::suggestions::build_combined_next_steps_with_fingerprints(
+            input.check_result.map(|result| &result.results),
+            &fp_refs,
+            input.health_result.map(|result| &result.report),
+            input.root,
+            crate::report::suggestions::setup_pointer_applicable(input.root),
+            crate::report::suggestions::due_impact_digest(input.root),
+        );
+        let workspace_diagnostics = combined_workspace_diagnostics(&input);
+        let duplication_baseline = input
+            .duplication_result
+            .and_then(|result| result.baseline_staleness.as_ref())
+            .map(|loaded| loaded.to_envelope(0));
+        let run_id = crate::output_runtime::telemetry_analysis_run_id();
+        let output_input = CombinedJsonOutputInput::<EngineCloneMetadata> {
+            grouped_by: input.grouped_by,
+            package_baselines: fallow_engine::change_scope::first_package_baselines([
+                input
+                    .check_result
+                    .map(|run| run.package_baselines.as_slice()),
+                input
+                    .duplication_result
+                    .map(|run| run.package_baselines.as_slice()),
+            ]),
+            gate_outcomes: combined_gate_outcomes(
+                input.check_result,
+                input.duplication_result,
+                input.health_result,
+                input.gate_flags,
+            ),
+            request_outcomes: crate::requests::request_outcomes(),
+            check: input.check_result.map(|result| CombinedCheckJsonSection {
+                results: &result.results,
+                root: &result.config.root,
+                elapsed: result.elapsed,
+                config_fixable: input.config_fixable,
+                extras: check_json_extras_for_combined(result),
+            }),
+            duplication: None,
+            health: input.health_result.map(|result| &result.report),
+            health_grouping: input
+                .health_result
+                .and_then(|result| result.grouping.as_ref()),
+            root: input.root,
+            elapsed: input.elapsed,
+            explain: input.explain,
+            type_aware: combined_check_type_aware_meta(input.check_result, input.health_result),
+            health_type_aware: input
+                .health_result
+                .and_then(|result| result.type_aware_meta.clone()),
+            workspace_diagnostics,
+            next_steps,
+            telemetry_analysis_run_id: run_id.as_deref(),
+            skipped: fallow_engine::programmatic::runtime::skipped_analyses(
+                input.run,
+                input.architecture,
+            ),
+        };
+        let duplication_report = input
+            .duplication_result
+            .map(|result| result.report.as_ref());
+        return match crate::report::sink::write_streamed_line(|writer| {
+            fallow_output::combined_output::write_combined_json_with_fingerprints(
+                writer,
+                output_input,
+                duplication_report,
+                duplication_baseline.as_ref(),
+                duplication_fingerprints.as_ref(),
+                pretty,
+            )
+        }) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => emit_input_error(
+                &format!("JSON serialization error: {e}"),
+                OutputFormat::Json,
+            ),
+        };
+    }
+
     let output = match build_combined_json_output(input) {
         Ok(output) => output,
         Err(code) => return code,
     };
-    emit_combined_json_output(&output, json_style)
+    emit_combined_json_output(output, json_style)
 }
 
 /// Union of what each analysis in the combined run recorded, deduplicated on
@@ -1195,54 +1068,67 @@ fn print_combined_json(
 /// between runs of the same command. Every section instead carries the list its
 /// own analysis observed, captured from that walk's return value, so the union
 /// is the same on every run and cannot import process-global history.
+///
+/// The union has `no-source-files-analyzed` only when each analysis has it. A
+/// duplication run that takes the files of the dead-code analysis does not
+/// count, because its own list has no entry for a file walk.
 fn combined_workspace_diagnostics(
     input: &CombinedJsonPrintInput<'_>,
 ) -> Vec<fallow_config::WorkspaceDiagnostic> {
-    [
+    let slices: [&[fallow_config::WorkspaceDiagnostic]; 3] = [
         input
             .check_result
-            .map(|result| result.workspace_diagnostics.clone()),
+            .map_or(&[][..], |result| result.workspace_diagnostics.as_slice()),
         input
             .health_result
-            .map(|result| result.workspace_diagnostics.clone()),
+            .map_or(&[][..], |result| result.workspace_diagnostics.as_slice()),
         input
-            .dupes_result
-            .map(|result| result.workspace_diagnostics.clone()),
-    ]
-    .into_iter()
-    .flatten()
-    .fold(
-        Vec::new(),
-        fallow_types::workspace::merge_workspace_diagnostics,
-    )
+            .duplication_result
+            .map_or(&[][..], |result| result.workspace_diagnostics.as_slice()),
+    ];
+    let [dead_code, health, duplication] = slices;
+    let walked = [
+        input.check_result.map(|_| dead_code),
+        input.health_result.map(|_| health),
+        input
+            .duplication_result
+            .filter(|result| !result.flags.contains(DuplicationResultFlags::REUSES_FILES))
+            .map(|_| duplication),
+    ];
+    let mut merged = fallow_types::workspace::merge_workspace_diagnostic_slices(&slices);
+    merged.retain(fallow_types::workspace::whole_run_diagnostics(
+        walked.into_iter().flatten(),
+    ));
+    merged
 }
 
 fn build_combined_json_output(
     input: CombinedJsonPrintInput<'_>,
 ) -> Result<serde_json::Value, ExitCode> {
-    let dupes_payload = input
-        .dupes_result
-        .map(|result| DupesReportPayload::from_report(&result.report));
+    let duplication_payload = input
+        .duplication_result
+        .map(|result| DuplicationReportPayload::<EngineCloneMetadata>::from_report(&result.report));
     let next_steps = combined_next_steps(
         input.check_result,
-        dupes_payload.as_ref(),
+        duplication_payload.as_ref(),
         input.health_result,
         input.root,
     );
     let workspace_diagnostics = combined_workspace_diagnostics(&input);
 
-    fallow_api::serialize_combined_json(CombinedJsonOutputInput {
-        package_baselines: fallow_api::first_package_baselines([
+    fallow_output::combined_output::combined_render_model(CombinedJsonOutputInput {
+        grouped_by: input.grouped_by,
+        package_baselines: fallow_engine::change_scope::first_package_baselines([
             input
                 .check_result
                 .map(|run| run.package_baselines.as_slice()),
             input
-                .dupes_result
+                .duplication_result
                 .map(|run| run.package_baselines.as_slice()),
         ]),
         gate_outcomes: combined_gate_outcomes(
             input.check_result,
-            input.dupes_result,
+            input.duplication_result,
             input.health_result,
             input.gate_flags,
         ),
@@ -1254,59 +1140,48 @@ fn build_combined_json_output(
             config_fixable: input.config_fixable,
             extras: check_json_extras_for_combined(result),
         }),
-        dupes: dupes_payload.as_ref(),
+        duplication: duplication_payload.as_ref(),
         health: input.health_result.map(|result| &result.report),
+        health_grouping: input
+            .health_result
+            .and_then(|result| result.grouping.as_ref()),
         root: input.root,
         elapsed: input.elapsed,
         explain: input.explain,
-        type_aware: input
-            .check_result
+        type_aware: combined_check_type_aware_meta(input.check_result, input.health_result),
+        health_type_aware: input
+            .health_result
             .and_then(|result| result.type_aware_meta.clone()),
         workspace_diagnostics,
         next_steps,
         telemetry_analysis_run_id: crate::output_runtime::telemetry_analysis_run_id().as_deref(),
+        skipped: fallow_engine::programmatic::runtime::skipped_analyses(
+            input.run,
+            input.architecture,
+        ),
     })
-    .map(|mut envelope| {
-        insert_dupes_baseline_staleness(&mut envelope, input.dupes_result);
-        envelope
+    .and_then(|mut envelope| {
+        if let Some(section) = envelope.get_mut("duplication") {
+            let baseline = input
+                .duplication_result
+                .and_then(|result| result.baseline_staleness.as_ref())
+                .map(|loaded| loaded.to_envelope(0));
+            fallow_output::wire::insert_baseline_staleness(section, baseline.as_ref())?;
+        }
+        Ok(envelope)
     })
     .map_err(|err| json_output_error(&err))
 }
 
-/// Publish the duplication sub-pass's view of its loaded baseline at the
-/// `dupes` section root, where the standalone `dupes` envelope carries the same
-/// key. The schema declares the key on `fallow_api::CombinedDupesSection`.
-///
-/// Inserted into the serialized value for the reason audit gives in
-/// `insert_duplication_baseline_staleness`: the section payload is flattened
-/// into the standalone envelope, which owns a `baseline_staleness` of its own.
-fn insert_dupes_baseline_staleness(
-    envelope: &mut serde_json::Value,
-    dupes_result: Option<&DupesResult>,
-) {
-    let Some(loaded) = dupes_result.and_then(|result| result.baseline_staleness.as_ref()) else {
-        return;
-    };
-    let Some(section) = envelope
-        .get_mut("dupes")
-        .and_then(serde_json::Value::as_object_mut)
-    else {
-        return;
-    };
-    if let Ok(staleness) = serde_json::to_value(loaded.to_envelope(0)) {
-        section.insert("baseline_staleness".into(), staleness);
-    }
-}
-
 fn combined_next_steps(
     check: Option<&CheckResult>,
-    dupes_payload: Option<&DupesReportPayload>,
+    duplication_payload: Option<&DuplicationReportPayload<EngineCloneMetadata>>,
     health: Option<&HealthResult>,
     root: &std::path::Path,
 ) -> Vec<fallow_types::output::NextStep> {
     crate::report::suggestions::build_combined_next_steps(
         check.map(|result| &result.results),
-        dupes_payload,
+        duplication_payload,
         health.map(|result| &result.report),
         root,
         crate::report::suggestions::setup_pointer_applicable(root),
@@ -1315,10 +1190,10 @@ fn combined_next_steps(
 }
 
 fn emit_combined_json_output(
-    output: &serde_json::Value,
+    output: serde_json::Value,
     json_style: crate::json_style::JsonStyle,
 ) -> ExitCode {
-    match json_style.serialize(output) {
+    match json_style.serialize_report(output) {
         Ok(json) => {
             outln!("{json}");
             ExitCode::SUCCESS
@@ -1356,18 +1231,53 @@ pub fn combined_type_aware_gate_failed(
         || health_result.is_some_and(crate::health::type_aware_completeness_incomplete)
 }
 
+/// Build `_meta.check.type_aware` for combined JSON and SARIF output without
+/// mutating `check.type_aware_meta`, so dead-code baselines keep their own
+/// semantic identity.
+///
+/// When `TypeCoupling` piggybacked on the dead-code batch, queries and timings
+/// are already present on `check.type_aware_meta`, so only `health_meta.identity`
+/// is merged into the run-level identity. When health ran a separate coupling
+/// batch, the full `health_meta` is merged.
+fn combined_check_type_aware_meta(
+    check_result: Option<&CheckResult>,
+    health_result: Option<&HealthResult>,
+) -> Option<fallow_types::envelope::TypeAwareMeta> {
+    let check = check_result?;
+    let mut meta = check.type_aware_meta.clone();
+    if let Some(health_meta) = health_result.and_then(|result| result.type_aware_meta.as_ref()) {
+        match meta.as_mut() {
+            Some(base) if base.type_coupling.is_none() => {
+                fallow_type_aware::merge_type_aware_meta(base, health_meta.clone());
+            }
+            Some(base) => {
+                fallow_type_aware::merge_semantic_identity(
+                    &mut base.identity,
+                    health_meta.identity.clone(),
+                );
+            }
+            None => meta = Some(health_meta.clone()),
+        }
+    }
+    meta
+}
+
 fn combined_identity_incomplete(
     check_result: Option<&CheckResult>,
     health_result: Option<&crate::health::HealthResult>,
 ) -> bool {
     combined_type_aware_requested(check_result, health_result)
-        && check_result
-            .and_then(|result| result.type_aware_meta.as_ref())
-            .or_else(|| health_result.and_then(|result| result.type_aware_meta.as_ref()))
-            .and_then(|meta| meta.identity.as_ref())
-            .is_some_and(|identity| {
+        && [
+            check_result.and_then(|result| result.type_aware_meta.as_ref()),
+            health_result.and_then(|result| result.type_aware_meta.as_ref()),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|meta| {
+            meta.identity.as_ref().is_some_and(|identity| {
                 identity.completeness != fallow_types::semantic::SemanticCompleteness::Complete
             })
+        })
 }
 
 /// The combined run's verdicts, merged into one root-level object.
@@ -1377,30 +1287,17 @@ fn combined_identity_incomplete(
 /// three and the `.check.regression` versus `.regression` split stops mattering
 /// for the verdict.
 ///
-/// Always present when any analysis ran. It carries the default exit rule of
-/// each section that ran: `error-severity-findings` for dead code and
-/// `health-findings` for health. Dupes has no default rule. With these rules
-/// in it, the `status` members say whether the human run of the same flags
-/// fails.
-///
-/// Without `--fail-on-issues`, `enforced` is not the standalone commands'
-/// answer. The combined machine renderers then collapse every gate to exit 0
-/// except the stale-baseline gate
-/// ([`machine_combined_code_with_stale_baseline_gate`]), the baseline-growth
-/// gate, the regression gate, the type-aware completeness gate and the
-/// parse-error gate. Every other gate here then publishes its verdict with
-/// `enforced: false` rather than claiming an exit it cannot produce. With
-/// `--fail-on-issues` (or `--ci`), the findings rules and the duplication
-/// threshold are enforced, and
-/// [`machine_combined_fail_on_issues_code`] exits on them in every format.
+/// Each section supplies its default gate. Dead code uses
+/// `error-severity-findings`, duplication uses `duplication-findings`,
+/// and health uses `health-findings`.
 ///
 /// Combined mode accepts none of the health gate flags (`--min-score`,
 /// `--min-severity`, `--threshold`), so the health sub-analysis arms only its
-/// default rule and, when the `coverage-gaps` rule is `error`, the coverage-gap
+/// default rule and, when the coverage rule is `error`, the coverage-gap
 /// gate.
 fn combined_gate_outcomes(
     check_result: Option<&CheckResult>,
-    dupes_result: Option<&DupesResult>,
+    duplication_result: Option<&DuplicationResult>,
     health_result: Option<&HealthResult>,
     flags: CombinedGateFlags,
 ) -> Option<fallow_output::GateOutcomes> {
@@ -1410,47 +1307,78 @@ fn combined_gate_outcomes(
             check_result
                 .and_then(|result| result.baseline_staleness.as_ref())
                 .map(|loaded| loaded.to_envelope(0)),
-            dupes_result
+            duplication_result
                 .and_then(|result| result.baseline_staleness.as_ref())
                 .map(|loaded| loaded.to_envelope(0)),
             health_result.and_then(|result| result.report.summary.baseline_staleness),
         ],
         fail_on_stale_baseline: flags.fail_on_stale_baseline,
         type_aware_failed: combined_type_aware_gate_outcome(check_result, health_result),
-        duplication: dupes_result
-            .map(|result| (result.threshold, result.report.stats.duplication_percentage)),
-        clone_groups: dupes_result.map(|result| result.report.stats.clone_groups),
-        error_findings: check_result.map(|result| {
-            crate::check::rules::count_error_severity_issues(
-                &result.results,
-                &crate::check::effective_check_rules(result),
-                Some(&result.config),
-                result.fail_on_issues,
-            )
+        type_aware_metas: check_result
+            .and_then(|result| result.type_aware_meta.as_ref())
+            .into_iter()
+            .chain(health_result.and_then(|result| result.type_aware_meta.as_ref()))
+            .collect(),
+        type_aware_sidecar_missing: check_result.is_some_and(|result| {
+            result
+                .config
+                .runtime
+                .contains(fallow_config::ResolvedConfigFlags::SEMANTIC_REFINABLE_CAPPED)
         }),
+        duplication: duplication_result.map(|result| result.clones),
+        error_findings: combined_error_findings(check_result, duplication_result),
         health_blocking_findings: health_result
-            .map(|result| result.report.findings.iter().filter(|f| f.blocks()).count()),
+            .map(|r| fallow_engine::programmatic::gates::health::blocking_findings_count(r)),
         health_coverage_gaps: health_result.and_then(|result| {
             result
                 .should_fail_on_coverage_gaps
-                .then_some(result.coverage_gaps_has_findings)
+                .then_some(result.coverage_gaps_has_error_findings)
         }),
-        parse_error: combined_parse_error_outcome(check_result, health_result),
-        fail_on_issues: flags.fail_on_issues,
+        parse_error: combined_parse_error_outcome(check_result, duplication_result, health_result),
     })
 }
 
-/// The combined run's `parse-error` gate over its dead-code and health
-/// sections, shared by the exit path and the `gate_outcomes` entry. `None`
+/// The findings at `error` severity: the dead-code findings plus the suppression
+/// markers of the duplication section. `None` when neither
+/// section can hold one.
+fn combined_error_findings(
+    check_result: Option<&CheckResult>,
+    duplication_result: Option<&DuplicationResult>,
+) -> Option<usize> {
+    let check = check_result.map(|result| {
+        crate::check::rules::count_error_severity_findings(
+            &result.results,
+            &crate::check::effective_check_rules(result),
+            Some(&result.config),
+            result.flags.contains(CheckResultFlags::FAIL_ON_FINDINGS),
+        )
+    });
+    let stale_markers = duplication_result
+        .map(|result| &result.report)
+        .filter(|r| !r.stale_suppressions.is_empty() || !r.range_marker_problems.is_empty())
+        .map(|report| report.marker_errors());
+    match (check, stale_markers) {
+        (None, None) => None,
+        (check, stale) => Some(check.unwrap_or(0) + stale.unwrap_or(0)),
+    }
+}
+
+/// The combined run's `parse-error` gate over its dead-code, duplication and
+/// health sections, shared by the exit path and the `gate_outcomes` entry. `None`
 /// unless the flag or the config key armed it. The combined run applies this
 /// gate in every output format, so the entry keeps `enforced: true`.
-pub fn combined_parse_error_outcome(
+fn combined_parse_error_outcome(
     check_result: Option<&CheckResult>,
+    duplication_result: Option<&DuplicationResult>,
     health_result: Option<&crate::health::HealthResult>,
 ) -> Option<fallow_output::GateOutcome> {
     let sections: Vec<_> = check_result
         .map(|result| (&result.config, result.workspace_diagnostics.as_slice()))
         .into_iter()
+        .chain(
+            duplication_result
+                .map(|result| (&result.config, result.workspace_diagnostics.as_slice())),
+        )
         .chain(
             health_result.map(|result| (&result.config, result.workspace_diagnostics.as_slice())),
         )
@@ -1470,18 +1398,33 @@ fn combined_type_aware_gate_outcome(
 }
 
 /// Whether the combined run asked for the type-aware completeness gate at all,
-/// read from the same config the exit path resolves it from.
+/// preferring the resolved section metadata over the raw project config.
 fn combined_type_aware_requested(
     check_result: Option<&CheckResult>,
     health_result: Option<&HealthResult>,
 ) -> bool {
+    let resolved = [
+        check_result
+            .and_then(|result| result.type_aware_meta.as_ref())
+            .and_then(|meta| meta.required_completeness),
+        health_result
+            .and_then(|result| result.type_aware_meta.as_ref())
+            .and_then(|meta| meta.required_completeness),
+    ];
+    if resolved.iter().any(Option::is_some) {
+        return resolved.contains(&Some(
+            fallow_types::semantic::SemanticCompletenessRequirement::Complete,
+        ));
+    }
     check_result
         .map(|result| result.config.type_aware.require)
         .or_else(|| health_result.map(|result| result.config.type_aware.require))
         == Some(fallow_config::TypeAwareRequire::Complete)
 }
 
-fn check_json_extras_for_combined(result: &CheckResult) -> fallow_api::CheckJsonExtraOutputs {
+fn check_json_extras_for_combined(
+    result: &CheckResult,
+) -> fallow_output::json_output::CheckJsonExtraOutputs {
     let baseline_deltas = result.baseline_deltas.as_ref().map(|deltas| {
         report::build_baseline_deltas_output(
             deltas.total_delta,
@@ -1491,15 +1434,18 @@ fn check_json_extras_for_combined(result: &CheckResult) -> fallow_api::CheckJson
                 .map(|(cat, delta)| (cat.as_str(), delta.current, delta.baseline, delta.delta)),
         )
     });
-    report::check_json_extras(
-        result.regression.as_ref(),
-        baseline_deltas,
-        result.baseline_matched,
-        result
-            .baseline_staleness
-            .as_ref()
-            .map(|loaded| loaded.to_envelope(0)),
-    )
+    fallow_output::json_output::CheckJsonExtraOutputs {
+        production: result.config.production(),
+        ..report::check_json_extras(
+            result.regression.as_ref(),
+            baseline_deltas,
+            result.baseline_matched,
+            result
+                .baseline_staleness
+                .as_ref()
+                .map(|loaded| loaded.to_envelope(0)),
+        )
+    }
 }
 
 fn json_output_error(error: &serde_json::Error) -> ExitCode {
@@ -1509,63 +1455,58 @@ fn json_output_error(error: &serde_json::Error) -> ExitCode {
     )
 }
 
-/// Print combined SARIF with multiple runs (one per analysis).
-fn print_combined_sarif(
-    check: Option<&CheckResult>,
-    dupes: Option<&DupesResult>,
-    health: Option<&HealthResult>,
-) -> ExitCode {
-    let mut all_runs = Vec::new();
+/// Build combined SARIF with one categorized run per completed analysis.
+fn build_combined_sarif<'a>(
+    check: Option<&'a CheckResult>,
+    duplication: Option<&'a DuplicationResult>,
+    health: Option<&'a HealthResult>,
+) -> fallow_output::SarifDocument<'a> {
+    let mut combined = fallow_output::SarifDocument::without_runs();
 
     if let Some(result) = check {
-        let mut sarif =
-            report::api_sarif_document(&result.results, &result.config.root, &result.config.rules);
-        report::sarif::annotate_type_aware_sarif(&mut sarif, result.type_aware_meta.as_ref());
-        report::sarif::annotate_config_pattern_sarif(&mut sarif, &result.workspace_diagnostics);
-        if let Some(runs) = sarif.get("runs").and_then(|r| r.as_array()) {
-            all_runs.extend(runs.iter().cloned());
-        }
+        let mut sarif = report::dead_code_sarif_document(
+            &result.results,
+            &result.config.root,
+            &result.config.rules,
+        );
+        let combined_meta = combined_check_type_aware_meta(Some(result), health);
+        report::sarif::annotate_type_aware_sarif(sarif.envelope_mut(), combined_meta.as_ref());
+        report::sarif::annotate_config_pattern_sarif(
+            sarif.envelope_mut(),
+            &result.workspace_diagnostics,
+        );
+        combined.append_runs(sarif, fallow_output::SARIF_CATEGORY_DEAD_CODE);
     }
 
-    if let Some(result) = dupes.filter(|r| !r.report.clone_groups.is_empty()) {
-        let run = serde_json::json!({
-            "tool": {
-                "driver": {
-                    "name": "fallow",
-                    "version": env!("CARGO_PKG_VERSION"),
-                    "informationUri": "https://github.com/fallow-rs/fallow",
-                }
-            },
-            "automationDetails": { "id": "fallow/dupes" },
-            "results": result.report.clone_groups.iter().enumerate().map(|(i, g)| {
-                serde_json::json!({
-                    "ruleId": "fallow/code-duplication",
-                    "level": "warning",
-                    "message": { "text": format!("Clone group {} ({} lines, {} instances)", i + 1, g.line_count, g.instances.len()) },
-                })
-            }).collect::<Vec<_>>()
+    if let Some(result) = duplication {
+        let input = report::api_duplication_sarif_input(&result.report, &result.config.root);
+        // Code scanning closes the alerts of a category only when an upload has
+        // a run for it, so a report without findings gives an empty run.
+        let sarif = fallow_output::duplication_run_sarif_document(input).unwrap_or_else(|| {
+            fallow_output::duplication_sarif_document(input.report, input.root, input.rule_builder)
         });
-        all_runs.push(run);
+        combined.append_runs(sarif, fallow_output::SARIF_CATEGORY_DUPLICATION);
     }
 
     if let Some(result) = health {
-        let sarif = report::api_health_sarif_document(&result.report, &result.config.root);
-        if let Some(runs) = sarif.get("runs").and_then(|r| r.as_array()) {
-            all_runs.extend(runs.iter().cloned());
-        }
+        combined.append_runs(
+            report::health_sarif_document(&result.report, &result.config.root),
+            fallow_output::SARIF_CATEGORY_HEALTH,
+        );
     }
 
-    let combined = serde_json::json!({
-        "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
-        "version": "2.1.0",
-        "runs": all_runs,
-    });
+    combined
+}
 
-    match serde_json::to_string_pretty(&combined) {
-        Ok(json) => {
-            outln!("{json}");
-            ExitCode::SUCCESS
-        }
+/// Print combined SARIF with multiple runs (one per analysis).
+fn print_combined_sarif(
+    check: Option<&CheckResult>,
+    duplication: Option<&DuplicationResult>,
+    health: Option<&HealthResult>,
+) -> ExitCode {
+    let combined = build_combined_sarif(check, duplication, health);
+    match report::write_pretty_report(&combined) {
+        Ok(()) => ExitCode::SUCCESS,
         Err(e) => emit_input_error(
             &format!("SARIF serialization error: {e}"),
             OutputFormat::Sarif,
@@ -1576,15 +1517,12 @@ fn print_combined_sarif(
 /// Print combined `CodeClimate` output merging all analyses into one JSON array.
 fn print_combined_codeclimate(
     check: Option<&CheckResult>,
-    dupes: Option<&DupesResult>,
+    duplication: Option<&DuplicationResult>,
     health: Option<&HealthResult>,
 ) -> ExitCode {
-    let value = build_combined_codeclimate(check, dupes, health);
-    match serde_json::to_string_pretty(&value) {
-        Ok(json) => {
-            outln!("{json}");
-            ExitCode::SUCCESS
-        }
+    let findings = build_combined_codeclimate(check, duplication, health);
+    match report::write_pretty_report(&findings) {
+        Ok(()) => ExitCode::SUCCESS,
         Err(e) => emit_input_error(
             &format!("CodeClimate serialization error: {e}"),
             OutputFormat::CodeClimate,
@@ -1594,72 +1532,67 @@ fn print_combined_codeclimate(
 
 fn build_combined_codeclimate(
     check: Option<&CheckResult>,
-    dupes: Option<&DupesResult>,
+    duplication: Option<&DuplicationResult>,
     health: Option<&HealthResult>,
-) -> serde_json::Value {
-    let mut all_issues = build_combined_codeclimate_issues(check, dupes, health);
-    // Rebase at the wire boundary only: the same issues feed the sticky summary,
+) -> Vec<CodeClimateFinding> {
+    let mut all_findings = build_combined_codeclimate_findings(check, duplication, health);
+    // Rebase at the wire boundary only: the same findings feed the sticky summary,
     // whose diff filter matches on analysis-root-relative paths.
-    crate::report::codeclimate::rebase_codeclimate_paths(&mut all_issues);
-    codeclimate_issues_to_value(&all_issues)
+    crate::report::codeclimate::rebase_codeclimate_paths(&mut all_findings);
+    all_findings
 }
 
 /// Analysis-root-relative CodeClimate issues for every enabled analysis.
 ///
 /// Deliberately un-rebased: the sticky summary filters these against the diff,
 /// and the presentation prefix belongs at the wire boundary.
-fn build_combined_codeclimate_issues(
+fn build_combined_codeclimate_findings(
     check: Option<&CheckResult>,
-    dupes: Option<&DupesResult>,
+    duplication: Option<&DuplicationResult>,
     health: Option<&HealthResult>,
-) -> Vec<CodeClimateIssue> {
-    let mut all_issues: Vec<CodeClimateIssue> = Vec::new();
+) -> Vec<CodeClimateFinding> {
+    let mut all_findings: Vec<CodeClimateFinding> = Vec::new();
     if let Some(result) = check {
-        all_issues.extend(fallow_api::build_codeclimate(
+        all_findings.extend(fallow_output::build_dead_code_codeclimate(
             &result.results,
             &result.config.root,
             &result.config.rules,
         ));
     }
 
-    if let Some(result) = dupes {
-        all_issues.extend(fallow_api::build_duplication_codeclimate(
-            &result.report,
-            &result.config.root,
-        ));
+    if let Some(result) = duplication {
+        all_findings.extend(
+            fallow_output::duplication_output::build_duplication_codeclimate::<EngineCloneMetadata>(
+                &result.report,
+                &result.config.root,
+            ),
+        );
     }
 
     if let Some(result) = health {
-        all_issues.extend(fallow_api::build_health_codeclimate(
+        all_findings.extend(fallow_output::build_health_codeclimate(
             &result.report,
             &result.config.root,
         ));
     }
 
-    all_issues
-}
-
-/// Convert an ExitCode to u8 for comparison.
-/// ExitCode doesn't implement Ord, so we use this workaround.
-pub(super) fn exit_code_to_u8(code: ExitCode) -> u8 {
-    u8::from(code != ExitCode::SUCCESS)
+    all_findings
 }
 
 #[cfg(test)]
 mod tests {
+    use crate::health::HealthPrintFlags;
     use std::process::ExitCode;
 
     use super::{
-        build_combined_codeclimate, build_combined_pr_summary, combined_decision_summary,
-        combined_machine_success, emit_combined_json_output, exit_code_to_u8,
+        build_combined_codeclimate, combined_machine_success, emit_combined_json_output,
         print_combined_codeclimate, print_combined_sarif,
     };
     use crate::exit_codes::{exit_gate_failed, exit_invalid_input};
-    use fallow_output::{PrDecisionConclusion, PrDecisionGate};
 
     #[test]
-    fn combined_machine_success_maps_success_to_zero_exit() {
-        assert_eq!(combined_machine_success(ExitCode::SUCCESS), Ok(Some(0)));
+    fn combined_machine_success_marks_the_report_as_rendered() {
+        assert_eq!(combined_machine_success(ExitCode::SUCCESS), Ok(true));
     }
 
     #[test]
@@ -1670,16 +1603,11 @@ mod tests {
     }
 
     #[test]
-    fn exit_code_to_u8_collapses_non_success_codes() {
-        assert_eq!(exit_code_to_u8(ExitCode::SUCCESS), 0);
-        assert_eq!(exit_code_to_u8(exit_gate_failed()), 1);
-        assert_eq!(exit_code_to_u8(exit_invalid_input()), 1);
-    }
-
-    #[test]
-    fn empty_combined_codeclimate_output_is_an_empty_issue_list() {
+    fn empty_combined_codeclimate_output_is_an_empty_finding_list() {
         assert_eq!(
-            build_combined_codeclimate(None, None, None),
+            fallow_output::codeclimate_findings_to_value(&build_combined_codeclimate(
+                None, None, None
+            )),
             serde_json::json!([])
         );
     }
@@ -1694,45 +1622,19 @@ mod tests {
     }
 
     #[test]
-    fn empty_combined_pr_summary_is_clean() {
-        let envelope = build_combined_pr_summary(
-            false,
-            None,
-            None,
-            None,
-            crate::report::ci::pr_comment::Provider::Github,
-            None,
-        );
-
-        assert!(envelope.is_clean);
-        assert!(envelope.body.contains("No review-visible findings"));
-    }
-
-    #[test]
-    fn combined_decision_summary_names_notable_gates() {
-        let gates = [PrDecisionGate {
-            id: "health".to_owned(),
-            label: "Health".to_owned(),
-            status: PrDecisionConclusion::Failure,
-            observed: "1 finding".to_owned(),
-            threshold: Some("configured complexity gates".to_owned()),
-            scope: "new code".to_owned(),
-        }];
-
-        let summary = combined_decision_summary(PrDecisionConclusion::Failure, 1, &gates);
-
-        assert!(summary.contains("quality gates failed"));
-        assert!(summary.contains("Health: 1 finding"));
-    }
-
-    #[test]
     fn insert_empty_optional_sections_leaves_combined_map_unchanged() {
-        let dupes = fallow_api::serialize_combined_dupes_json(None, std::path::Path::new("."))
-            .expect("empty dupes section should serialize");
-        let health = fallow_api::serialize_combined_health_json(None, std::path::Path::new("."))
-            .expect("empty health section should serialize");
+        let duplication = fallow_output::combined_output::serialize_combined_duplication_json::<
+            fallow_engine::duplication::EngineCloneMetadata,
+        >(None, std::path::Path::new("."))
+        .expect("empty duplication section should serialize");
+        let health = fallow_output::combined_output::serialize_combined_health_json(
+            None,
+            None,
+            std::path::Path::new("."),
+        )
+        .expect("empty health section should serialize");
 
-        assert!(dupes.is_none());
+        assert!(duplication.is_none());
         assert!(health.is_none());
     }
 
@@ -1740,8 +1642,9 @@ mod tests {
     /// policy and holds a partial query. The resolved config keeps the
     /// default `best-effort` policy, so the two sources disagree.
     fn health_result_with_incomplete_type_aware_meta() -> crate::health::HealthResult {
-        crate::health::HealthResult {
+        let analysis = fallow_engine::health::HealthAnalysisResult {
             branching_by_file: fallow_engine::health::BranchingByFile::default(),
+            split_facts_by_file: fallow_engine::health::SplitFactsByFile::default(),
             report: fallow_output::HealthReport::default(),
             grouping: None,
             group_resolver: None,
@@ -1768,14 +1671,23 @@ mod tests {
                     reason_code: None,
                     total_evidence_count: 0,
                     truncated: false,
+                    input_gaps: Vec::new(),
                     omissions: Vec::new(),
                     actions: Vec::new(),
                 }],
                 ..Default::default()
             }),
             coverage_gaps_has_findings: false,
+            coverage_gaps_has_error_findings: false,
             should_fail_on_coverage_gaps: false,
             changed_files_analyzed: None,
+            judged_threshold_overrides: None,
+            findings_gate: fallow_engine::health::HealthFindingsGate::default(),
+            unmeasured_score_points: 0.0,
+        };
+        crate::health::HealthResult {
+            analysis,
+            saved_baseline_mode: fallow_output::BaselineMode::default(),
         }
     }
 
@@ -1788,18 +1700,15 @@ mod tests {
         let section_code = crate::health::print_health_result(
             &health,
             crate::health::HealthPrintOptions {
-                quiet: true,
-                explain: false,
+                flags: fallow_types::flag_set!(HealthPrintFlags {
+                    QUIET: true,
+                    SUMMARY_HEADING: true,
+                    SKIP_SCORE_AND_TREND: true,
+                }),
                 gates: fallow_engine::health::HealthGateOptions::default(),
                 baseline_path: None,
-                summary: false,
-                summary_heading: true,
-                show_explain_tip: false,
                 type_aware_scope: Some("health"),
-                skip_score_and_trend: true,
-                css_requested: false,
                 json_style: crate::json_style::JsonStyle::Compact,
-                exit_reason: false,
             },
         );
         assert_eq!(section_code, exit_gate_failed());
@@ -1811,7 +1720,6 @@ mod tests {
             Some(&health),
             super::CombinedGateFlags {
                 fail_on_stale_baseline: false,
-                fail_on_issues: false,
             },
         );
         let entry = gates
@@ -1838,7 +1746,7 @@ mod tests {
         });
 
         assert_eq!(
-            emit_combined_json_output(&combined, crate::json_style::JsonStyle::Compact),
+            emit_combined_json_output(combined, crate::json_style::JsonStyle::Compact),
             ExitCode::SUCCESS
         );
     }
@@ -1848,30 +1756,80 @@ mod tests {
         use super::check_failure_label;
         assert_eq!(
             check_failure_label("dead-code", 1, None),
-            "dead-code (1 issue)"
+            "dead-code (1 finding)"
         );
         assert_eq!(
             check_failure_label("architecture", 3, None),
-            "architecture (3 issues)"
+            "architecture (3 findings)"
         );
         assert_eq!(
             check_failure_label("dead-code", 2, Some(1)),
-            "dead-code (2 issues, +1 since baseline)"
+            "dead-code (2 findings, +1 since baseline)"
         );
         assert_eq!(
             check_failure_label("dead-code", 1, Some(0)),
-            "dead-code (1 issue, \u{00b1}0 since baseline)"
+            "dead-code (1 finding, \u{00b1}0 since baseline)"
         );
         assert_eq!(
             check_failure_label("dead-code", 4, Some(-2)),
-            "dead-code (4 issues, -2 since baseline)"
+            "dead-code (4 findings, -2 since baseline)"
         );
     }
 
     #[test]
-    fn dupes_failure_label_counts_in_the_right_number() {
-        use super::dupes_failure_label;
-        assert_eq!(dupes_failure_label(1), "dupes (1 clone group)");
-        assert_eq!(dupes_failure_label(2), "dupes (2 clone groups)");
+    fn duplication_failure_label_counts_in_the_right_number() {
+        use super::duplication_failure_label;
+        assert_eq!(
+            duplication_failure_label(Some(1), 0, 0),
+            "duplication (1 clone group)"
+        );
+        assert_eq!(
+            duplication_failure_label(Some(2), 0, 0),
+            "duplication (2 clone groups)"
+        );
+        assert_eq!(
+            duplication_failure_label(None, 1, 0),
+            "duplication (1 stale suppression)"
+        );
+        assert_eq!(
+            duplication_failure_label(Some(2), 3, 0),
+            "duplication (2 clone groups, 3 stale suppressions)"
+        );
+    }
+
+    #[test]
+    fn health_failure_label_drops_the_count_when_only_coverage_gaps_fail() {
+        use super::health_failure_label;
+        assert_eq!(health_failure_label(3), "health (3 above threshold)");
+        assert_eq!(health_failure_label(0), "health");
+    }
+
+    /// Clone groups without a failed duplication gate, and health findings
+    /// that do not block, leave the analysis out of the `Failed:` line.
+    #[test]
+    fn failed_analyses_follow_the_failing_gates_only() {
+        use super::{FailedAnalyses, failed_analyses_from_gates};
+        use fallow_output::{GateName, GateOutcome, GateOutcomes, GateStatus};
+        let mut gates = GateOutcomes::new();
+        gates.insert(
+            GateName::ErrorSeverityFindings,
+            GateOutcome::new(GateStatus::Fail, true),
+        );
+        gates.insert(
+            GateName::DuplicationFindings,
+            GateOutcome::new(GateStatus::Fail, false),
+        );
+        gates.insert(
+            GateName::HealthFindings,
+            GateOutcome::new(GateStatus::Pass, true),
+        );
+        assert_eq!(
+            failed_analyses_from_gates(&gates),
+            FailedAnalyses {
+                dead_code: true,
+                duplication: false,
+                health: false,
+            }
+        );
     }
 }

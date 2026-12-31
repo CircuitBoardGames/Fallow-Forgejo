@@ -5,7 +5,8 @@ use std::fs::{FileTimes, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-use fallow_config::{DuplicatesConfig, FallowConfig, OutputFormat, ResolvedConfig};
+use fallow_config::{DuplicationConfig, FallowConfig, OutputFormat, ResolvedConfig};
+use fallow_engine::session::{AnalysisSession, SessionParseCounts};
 
 /// The first modification time that the clock gives. It is far in the past,
 /// so every timestamp looks settled to the caches. That is the hard case: a
@@ -24,7 +25,7 @@ pub struct Options {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Observation {
     pub analysis: serde_json::Value,
-    pub dupes: serde_json::Value,
+    pub duplication: serde_json::Value,
 }
 
 /// A project in a temporary directory.
@@ -125,14 +126,14 @@ impl Project {
         let raw = FallowConfig {
             production: self.options.production.into(),
             ignore_patterns: self.options.ignore_patterns.clone(),
-            duplicates: DuplicatesConfig {
+            duplication: DuplicationConfig {
                 min_tokens: 20,
                 min_lines: 3,
                 // The token cache turns on only above a corpus size. A
                 // template is small, so the threshold is zero to put the
-                // dupes cache under test.
+                // duplication cache under test.
                 min_corpus_size_for_token_cache: 0,
-                ..DuplicatesConfig::default()
+                ..DuplicationConfig::default()
             },
             ..FallowConfig::default()
         };
@@ -158,33 +159,47 @@ impl Project {
 
     /// Run each cached analysis with the persisted caches.
     pub fn observe_warm(&self) -> Observation {
-        self.observe(false)
+        self.observe(false).0
     }
 
     /// Run each analysis without a cache. This is the model of the warm run.
     pub fn observe_cold(&self) -> Observation {
-        self.observe(true)
+        self.observe(true).0
     }
 
-    #[expect(
-        deprecated,
-        reason = "the graph cache lives behind fallow_core::analyze, the path that the cache oracle must drive"
-    )]
-    fn observe(&self, no_cache: bool) -> Observation {
+    pub fn observe(&self, no_cache: bool) -> (Observation, SessionParseCounts) {
         let config = self.config(no_cache);
-        let analysis = fallow_core::analyze(&config).expect("analysis succeeds");
+        let session = AnalysisSession::from_resolved_config(config.clone()).unwrap();
+        let analysis = session
+            .analyze_dead_code()
+            .expect("analysis succeeds")
+            .results;
         let files = fallow_core::discover::discover_files(&config);
         let cache_dir = (!no_cache).then_some(config.cache_dir.as_path());
-        let dupes = fallow_engine::duplicates::find_duplicates_with_defaults(
+        let duplication = fallow_engine::duplication::find_duplication_with_defaults(
             &config.root,
             &files,
-            &config.duplicates,
+            &config.duplication,
             cache_dir,
         );
-        Observation {
+        let observation = Observation {
             analysis: serde_json::to_value(&analysis).expect("serialize analysis"),
-            dupes: serde_json::to_value(&dupes.report).expect("serialize dupes"),
-        }
+            duplication: serde_json::to_value(&duplication.report).expect("serialize duplication"),
+        };
+        (observation, session.parse_counts())
+    }
+
+    /// The count of resolved specifiers in one warm run. The graph cache is in
+    /// use when it is zero.
+    pub fn resolved_specifiers(&self) -> u64 {
+        AnalysisSession::from_resolved_config(self.config(false))
+            .expect("session")
+            .analyze_dead_code_with_artifacts(false, true)
+            .expect("analysis")
+            .timings
+            .expect("timings")
+            .counters
+            .resolve_specifier_calls
     }
 
     /// The bytes of the persisted graph cache, if a run wrote one.

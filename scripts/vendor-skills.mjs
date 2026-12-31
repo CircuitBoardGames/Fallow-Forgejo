@@ -6,9 +6,10 @@
  * repository.
  * Public consumer: `<fallow-skills>/fallow/skills/<name>/`.
  *
- * The public plugin strips unsupported `metadata` frontmatter from SKILL.md
- * and may add host interface files outside the source contract. References and
- * all remaining skill content stay byte-identical.
+ * The public plugin strips unsupported `metadata` frontmatter from SKILL.md,
+ * pins each download-and-run form of the fallow package (`npx fallow`) to the
+ * version of `npm/fallow/package.json`, and may add host interface files
+ * outside the source contract. All remaining skill content stays byte-identical.
  *
  * Usage:
  *   node scripts/vendor-skills.mjs
@@ -99,9 +100,86 @@ export const stripUnsupportedMetadata = (content) => {
   return lines.join("\n");
 };
 
-const sourceContent = (root, path) => {
+/**
+ * A download-and-run form of the fallow package without a version. `--no` and
+ * `--no-install` forms run an installed copy and download nothing.
+ */
+const LAUNCHER = /\b(npx(?: --yes| -y)?|pnpm dlx|bunx|yarn dlx) fallow(?![@\w./-])/gu;
+/** The same form with an exact version, as the published copy writes it. */
+const PINNED_LAUNCHER =
+  /\b(npx(?: --yes| -y)?|pnpm dlx|bunx|yarn dlx) fallow@\d+\.\d+\.\d+(?![\w.-])/gu;
+/** Ends a check that found drift. CI reads it, because a crash of Node.js also exits 1. */
+const DRIFT_RESULT = "vendor-skills: result: drift";
+const EXACT_VERSION = /^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)$/u;
+
+/**
+ * Pins each download-and-run form of the fallow package to `version`. The
+ * Claude plugin directory refuses a plugin whose skill text runs an unpinned
+ * package, because the downloaded code can change after review.
+ */
+export const pinLaunchers = (content, version) => {
+  if (!EXACT_VERSION.test(version)) {
+    throw new Error(`launcher pin needs an exact fallow version, got ${version}`);
+  }
+  return content.replace(LAUNCHER, `$1 fallow@${version}`);
+};
+
+/**
+ * The text with each pinned launcher written without its version. The check
+ * compares this form, so a release that raises the package version does not
+ * make the published copy drift. The sync then writes the new version.
+ */
+const unpinLaunchers = (content) => content.replace(PINNED_LAUNCHER, "$1 fallow");
+
+const hasUnpinnedLauncher = (content) => {
+  LAUNCHER.lastIndex = 0;
+  return LAUNCHER.test(content);
+};
+
+/** The version of the npm package that ships the skill in `root` (`npm/fallow/skills/<name>`). */
+const packageVersion = (root) => {
+  const manifest = join(root, "..", "..", "package.json");
+  if (!existsSync(manifest)) {
+    throw new Error(`skill text runs fallow through a launcher, but ${manifest} is missing`);
+  }
+  return JSON.parse(readFileSync(manifest, "utf8")).version;
+};
+
+/**
+ * The published fallow release declared in `<companion>/source-lock.json`, or
+ * null when the companion predates `fallowVersion`.
+ */
+export const companionFallowVersion = (companionRoot) => {
+  const lockPath = join(companionRoot, "source-lock.json");
+  if (!existsSync(lockPath)) {
+    return null;
+  }
+  const lock = JSON.parse(readFileSync(lockPath, "utf8"));
+  if (lock?.fallowVersion === undefined) {
+    return null;
+  }
+  if (typeof lock.fallowVersion !== "string" || !EXACT_VERSION.test(lock.fallowVersion)) {
+    throw new Error(
+      `${lockPath} has invalid fallowVersion ${JSON.stringify(lock.fallowVersion)}; expected MAJOR.MINOR.PATCH`,
+    );
+  }
+  return lock.fallowVersion;
+};
+
+/** The skill file as the published copy writes it. */
+const sourceContent = (root, path, fallowVersion) => {
   const content = readFileSync(join(root, path), "utf8");
-  return path === "SKILL.md" ? stripUnsupportedMetadata(content) : content;
+  const stripped = path === "SKILL.md" ? stripUnsupportedMetadata(content) : content;
+  return hasUnpinnedLauncher(stripped)
+    ? pinLaunchers(stripped, fallowVersion ?? packageVersion(root))
+    : stripped;
+};
+
+/** True when `published` is the source file with every launcher pinned to some exact version. */
+const matchesSource = (root, path, published) => {
+  const content = readFileSync(join(root, path), "utf8");
+  const stripped = path === "SKILL.md" ? stripUnsupportedMetadata(content) : content;
+  return !hasUnpinnedLauncher(published) && unpinLaunchers(published) === unpinLaunchers(stripped);
 };
 
 export const diffTrees = (canonical, published) => {
@@ -112,7 +190,7 @@ export const diffTrees = (canonical, published) => {
   const changed = [...canonicalFiles].filter(
     (path) =>
       publishedFiles.has(path) &&
-      sourceContent(canonical, path) !== readFileSync(join(published, path), "utf8"),
+      !matchesSource(canonical, path, readFileSync(join(published, path), "utf8")),
   );
   return { missing, extra, changed };
 };
@@ -162,12 +240,12 @@ export const runCheck = (canonical, published, { renderDiffs = true } = {}) => {
   return 1;
 };
 
-export const runVendor = (canonical, published) => {
+export const runVendor = (canonical, published, { fallowVersion } = {}) => {
   const drift = diffTrees(canonical, published);
   for (const path of [...drift.missing, ...drift.changed]) {
     const destination = join(published, path);
     mkdirSync(dirname(destination), { recursive: true });
-    writeFileSync(destination, sourceContent(canonical, path));
+    writeFileSync(destination, sourceContent(canonical, path, fallowVersion));
   }
   for (const path of drift.extra) {
     rmSync(join(published, path));
@@ -254,13 +332,21 @@ export const main = (argv = process.argv.slice(2)) => {
   if (action === "error") {
     throw new Error(`published fallow-skills contract not found at ${tree}`);
   }
-  const run = action === "check" ? runCheck : runVendor;
+  const fallowVersion = action === "vendor" ? companionFallowVersion(root) : null;
   // Run every skill, so one call reports all drift instead of the first one.
   const codes = releasedSkillPairs(REPO_ROOT, root).map(({ name, canonical, published }) => {
     console.log(`vendor-skills: ${name}`);
-    return run(canonical, published);
+    // A new skill has no published copy to compare, so its source needs its own check.
+    stripUnsupportedMetadata(readFileSync(join(canonical, "SKILL.md"), "utf8"));
+    return action === "check"
+      ? runCheck(canonical, published)
+      : runVendor(canonical, published, { fallowVersion: fallowVersion ?? undefined });
   });
-  return Math.max(0, ...codes);
+  const code = Math.max(0, ...codes);
+  if (check && code === 1) {
+    console.error(DRIFT_RESULT);
+  }
+  return code;
 };
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

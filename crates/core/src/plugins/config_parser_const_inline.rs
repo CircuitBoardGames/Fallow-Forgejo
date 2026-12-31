@@ -1,93 +1,87 @@
-//! Put the value of a same-file constant in the config positions that name it.
+//! Put the value of a same-file constant or function in the config positions
+//! that name it.
 //!
 //! A config often keeps a part of its value in a top-level constant:
 //! `const UNIT = { test: { setupFiles: [...] } }` and later
-//! `projects: [UNIT]`, or `setupFiles: SETUP`. The config walkers read
-//! literal objects, arrays and strings only. This pass replaces each such
-//! identifier in a property value or an array element with a copy of the
-//! constant's literal value, so that every walker reads it without change.
+//! `projects: [UNIT]`, or `setupFiles: SETUP`. A function can give the part
+//! too: `presets: makePresets()`. The config walkers read literal objects,
+//! arrays and strings only. This pass replaces each such identifier or call in
+//! a property value, an array element or an array spread with a copy of the
+//! literal value, so that every walker reads it without change.
 
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use oxc_allocator::{Allocator, CloneIn};
+use oxc_allocator::{Allocator, CloneIn, TakeIn};
 use oxc_ast::ast::*;
 use oxc_ast_visit::{Visit, VisitMut, walk, walk_mut};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::top_level_variable_declarations;
+#[path = "config_parser_changed_values.rs"]
+pub(super) mod changed_values;
+#[path = "config_parser_literals.rs"]
+pub(super) mod literals;
 #[path = "config_parser_value_changes.rs"]
 mod value_changes;
+use literals::{Literals, unwrap_boolean_filter};
 
 /// The maximum number of constants that one inlined value can pass through,
 /// as in `const A = {...}; const B = [A]; export default { x: B }`.
 const MAX_INLINE_NESTING: usize = 4;
 
-/// Replace each identifier in a property value or an array element that names
-/// a stable top-level constant with a literal value, and replace each object
-/// spread of such a constant with the properties of the constant.
+/// Config keys whose list replaces built-in defaults or removes files.
+/// A partial or conditional list (`.filter(Boolean)`, `push`/`unshift`, or a
+/// function call) stays un-inlined here so plugins keep their defaults and do
+/// not apply conditional excludes unconditionally.
+const REPLACE_INCLUDE_KEYS: &[&str] = &["include", "testMatch", "testRegex", "spec_files"];
+const EXCLUDE_KEYS: &[&str] = &["exclude", "testIgnore", "testPathIgnorePatterns", "ignore"];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum InlineScope {
+    Default,
+    /// Inside an additive object such as Vite `optimizeDeps`, where `include`
+    /// and `exclude` never replace test defaults.
+    AdditiveObject,
+    /// Inside a test-pattern include list that replaces runner defaults.
+    ReplaceInclude,
+    /// Inside an exclude list where conditional branches must not apply to all runs.
+    Exclude,
+}
+
+impl InlineScope {
+    pub(super) fn below(self, key: &str) -> Self {
+        match (self, key) {
+            (_, "optimizeDeps") | (Self::AdditiveObject, _) => Self::AdditiveObject,
+            (_, key) if REPLACE_INCLUDE_KEYS.contains(&key) => Self::ReplaceInclude,
+            (_, key) if EXCLUDE_KEYS.contains(&key) => Self::Exclude,
+            _ => Self::Default,
+        }
+    }
+
+    fn is_complete_list(self) -> bool {
+        matches!(self, Self::ReplaceInclude | Self::Exclude)
+    }
+}
+
+/// Replace each identifier and each call in a property value or an array
+/// element that [`Literals`] knows with the literal value, and replace each
+/// object spread and array spread of one with its properties or elements.
 ///
-/// A constant qualifies when one top-level `const` or `let` is the only
-/// binding of its name, no expression writes to it, and its value is an
-/// object, array or string literal.
-/// The copied AST nodes stay at or below `source_len`, and each node of the
-/// parsed source spans at least one byte, so the AST grows at most to two
-/// times its parsed size.
+/// The copied AST nodes stay at or below two times `source_len`, and each node
+/// of the parsed source spans at least one byte, so the AST grows at most to
+/// three times its parsed size.
 ///
 /// The pass also replaces an array element `defineProject(value)` with
-/// `value`, also when the program has no qualifying constant.
+/// `value`, and a spread of an array literal with its elements, also when
+/// the program has no known value.
 fn inline_value_constants<'a>(
     allocator: &'a Allocator,
     program: &mut Program<'a>,
     source_len: usize,
 ) {
-    let values = constant_values(allocator, program);
-    Inliner::new(allocator, &values, source_len).visit_program(program);
-}
-
-/// A copy of the literal value of each stable top-level constant, by name.
-pub(super) fn constant_values<'a>(
-    allocator: &'a Allocator,
-    program: &Program<'a>,
-) -> FxHashMap<String, Expression<'a>> {
-    let candidates: Vec<_> = top_level_variable_declarations(program)
-        .flat_map(|decl| &decl.declarations)
-        .filter_map(|declarator| {
-            let BindingPattern::BindingIdentifier(id) = &declarator.id else {
-                return None;
-            };
-            let value = declarator.init.as_ref().and_then(literal_value)?;
-            Some((id.name.as_str(), value))
-        })
-        .collect();
-    if candidates.is_empty() {
-        return FxHashMap::default();
-    }
-    let stable = stable_values(program, candidates.iter().copied(), true);
-    candidates
-        .into_iter()
-        .filter(|(name, _)| stable.contains(name))
-        .map(|(name, value)| (name.to_string(), value.clone_in(allocator)))
-        .collect()
-}
-
-/// The literal value of a constant initializer, through parentheses and type
-/// assertions.
-///
-/// The value can hold functions and writes. A copy of one adds a binding or a
-/// write only for a name that the source already binds or writes inside it, so
-/// a later stable-binding check of the same program gives the same answer.
-pub(super) fn literal_value<'e, 'a>(init: &'e Expression<'a>) -> Option<&'e Expression<'a>> {
-    match init {
-        Expression::ParenthesizedExpression(paren) => literal_value(&paren.expression),
-        Expression::TSAsExpression(ts_as) => literal_value(&ts_as.expression),
-        Expression::TSSatisfiesExpression(ts_sat) => literal_value(&ts_sat.expression),
-        Expression::StringLiteral(_)
-        | Expression::ObjectExpression(_)
-        | Expression::ArrayExpression(_) => Some(init),
-        Expression::TemplateLiteral(template) if template.expressions.is_empty() => Some(init),
-        _ => None,
-    }
+    let literals = Literals::of_program(allocator, program);
+    Inliner::new(allocator, &literals, source_len).visit_program(program);
 }
 
 /// Copies literal values into the positions that name them. Each copy charges
@@ -96,27 +90,43 @@ pub(super) fn literal_value<'e, 'a>(init: &'e Expression<'a>) -> Option<&'e Expr
 /// can be much smaller than the copy.
 pub(super) struct Inliner<'a, 'v> {
     allocator: &'a Allocator,
-    values: &'v FxHashMap<String, Expression<'a>>,
+    literals: &'v Literals<'a>,
     nesting: usize,
+    /// The number of enclosing copies that come from an array spread or a call.
+    list_copies: usize,
     budget: usize,
+    /// The budget of the copies for array spreads and calls. A list that
+    /// nothing uses then takes no budget from the names in the config.
+    list_budget: usize,
     /// The node count of each value or object that was copied, by address.
     /// The values do not change during a pass, so each count is computed once.
     node_counts: FxHashMap<usize, usize>,
+    /// Active property scope controlling partial-list and conditional-spread inlining.
+    scope: InlineScope,
 }
 
 impl<'a, 'v> Inliner<'a, 'v> {
-    pub(super) fn new(
-        allocator: &'a Allocator,
-        values: &'v FxHashMap<String, Expression<'a>>,
-        budget: usize,
-    ) -> Self {
+    pub(super) fn new(allocator: &'a Allocator, literals: &'v Literals<'a>, budget: usize) -> Self {
         Self {
             allocator,
-            values,
+            literals,
             nesting: 0,
+            list_copies: 0,
             budget,
+            list_budget: budget,
             node_counts: FxHashMap::default(),
+            scope: InlineScope::Default,
         }
+    }
+
+    fn charge(&mut self, count: usize) -> Option<()> {
+        let budget = if self.list_copies > 0 {
+            &mut self.list_budget
+        } else {
+            &mut self.budget
+        };
+        *budget = budget.checked_sub(count)?;
+        Some(())
     }
 
     /// Charge the node count of a value to the budget. Returns `None` when
@@ -128,8 +138,7 @@ impl<'a, 'v> Inliner<'a, 'v> {
             counter.visit_expression(value);
             counter.count
         });
-        self.budget = self.budget.checked_sub(count)?;
-        Some(())
+        self.charge(count)
     }
 
     /// Charge the node count of an object literal to the budget. Returns
@@ -141,8 +150,7 @@ impl<'a, 'v> Inliner<'a, 'v> {
             counter.visit_object_expression(object);
             counter.count
         });
-        self.budget = self.budget.checked_sub(count)?;
-        Some(())
+        self.charge(count)
     }
 
     /// Replace `expr` with a copy of the value it names, then inline inside it.
@@ -158,28 +166,47 @@ impl<'a, 'v> Inliner<'a, 'v> {
         self.nesting -= 1;
     }
 
-    /// A copy of the constant value that `expr` names, when the nesting and
-    /// size limits allow one more copy.
+    /// A copy of the literal that `expr` names, when the nesting and size
+    /// limits allow one more copy.
     fn copy_for(&mut self, expr: &Expression<'a>) -> Option<Expression<'a>> {
+        let value = self.literals.resolve(expr)?;
+        let from_call = usize::from(matches!(expr, Expression::CallExpression(_)));
+        self.list_copies += from_call;
+        let copy = self.copy_of(value);
+        self.list_copies -= from_call;
+        copy
+    }
+
+    /// A copy of a value for a list that is `copies` copies deep.
+    fn copy_for_list(
+        &mut self,
+        value: &'v Expression<'a>,
+        copies: usize,
+    ) -> Option<Expression<'a>> {
+        self.nesting += copies;
+        self.list_copies += 1;
+        let copy = self.copy_of(value);
+        self.list_copies -= 1;
+        self.nesting -= copies;
+        copy
+    }
+
+    fn copy_of(&mut self, value: &'v Expression<'a>) -> Option<Expression<'a>> {
         if self.nesting >= MAX_INLINE_NESTING {
             return None;
         }
-        let Expression::Identifier(id) = expr else {
-            return None;
-        };
-        let value = self.values.get(id.name.as_str())?;
         self.charge_value(value)?;
         Some(value.clone_in(self.allocator))
     }
 
-    /// The object literal that a spread argument names: a constant, or a static
-    /// member chain such as `common.resolve` whose root is a constant. The node
+    /// The object literal that a spread argument names: a constant, a call, or a
+    /// static member chain such as `common.resolve` with such a root. The node
     /// count of the object is charged to the budget.
     fn spread_source(&mut self, argument: &Expression<'a>) -> Option<&'v ObjectExpression<'a>> {
         if self.nesting >= MAX_INLINE_NESTING {
             return None;
         }
-        let object = static_object(self.values, argument, MAX_INLINE_NESTING)?;
+        let object = static_object(self.literals, argument, MAX_INLINE_NESTING)?;
         self.charge_object(object)?;
         Some(object)
     }
@@ -188,14 +215,17 @@ impl<'a, 'v> Inliner<'a, 'v> {
     /// properties. Returns, for each resulting property, whether it is a copy.
     /// Returns `None` when no spread resolves, and leaves `obj` unchanged.
     fn splice_spreads(&mut self, obj: &mut ObjectExpression<'a>) -> Option<Vec<bool>> {
-        let sources: Vec<_> = obj
-            .properties
-            .iter()
-            .map(|prop| match prop {
-                ObjectPropertyKind::SpreadProperty(spread) => self.spread_source(&spread.argument),
-                ObjectPropertyKind::ObjectProperty(_) => None,
-            })
-            .collect();
+        let sources: Vec<_> =
+            obj.properties
+                .iter()
+                .map(|prop| match prop {
+                    ObjectPropertyKind::SpreadProperty(spread) => self
+                        .spread_source(&spread.argument)
+                        .map(|object| (object, self.literals.can_be_undefined(&spread.argument))),
+                    ObjectPropertyKind::ObjectProperty(_)
+                    | ObjectPropertyKind::MethodProperty(_) => None,
+                })
+                .collect();
         if sources.iter().all(Option::is_none) {
             return None;
         }
@@ -204,19 +234,146 @@ impl<'a, 'v> Inliner<'a, 'v> {
             oxc_allocator::Vec::new_in(&self.allocator),
         );
         let mut copied = Vec::with_capacity(old.len());
+        // The static keys before the present property.
+        let mut keys: FxHashSet<String> = FxHashSet::default();
         for (prop, source) in old.into_iter().zip(sources) {
-            let Some(source) = source else {
+            let Some((source, can_be_undefined)) = source else {
+                keys.extend(static_key(&prop).map(str::to_string));
                 obj.properties.push(prop);
                 copied.push(false);
                 continue;
             };
+            let start = obj.properties.len();
             for source_prop in &source.properties {
+                // Some run of the config keeps the earlier value.
+                if can_be_undefined && static_key(source_prop).is_some_and(|key| keys.contains(key))
+                {
+                    continue;
+                }
                 obj.properties.push(source_prop.clone_in(self.allocator));
                 copied.push(true);
             }
+            let added = obj.properties[start..].iter().filter_map(static_key);
+            keys.extend(added.map(str::to_string));
         }
         drop_overridden_properties(obj, &mut copied);
         Some(copied)
+    }
+
+    /// Append the elements of the array that a spread holds to `out`, each with
+    /// the number of copies that it comes from. Returns the part of `argument`
+    /// that has no known array, which must stay a spread.
+    ///
+    /// A spread of `test ? [a] : [b]` gives `a, b`, and `test && [a]` gives
+    /// `a`: the walkers cannot know the test, and a config reaches each branch
+    /// in some run.
+    fn splice_spread(
+        &mut self,
+        mut argument: Expression<'a>,
+        copies: usize,
+        out: &mut Vec<(ArrayExpressionElement<'a>, usize)>,
+    ) -> Option<Expression<'a>> {
+        match self.scope {
+            InlineScope::Exclude => {
+                if self.literals.is_partial(&argument)
+                    || matches!(
+                        argument.get_inner_expression(),
+                        Expression::ConditionalExpression(_) | Expression::LogicalExpression(_)
+                    )
+                {
+                    return Some(argument);
+                }
+            }
+            InlineScope::ReplaceInclude => {
+                if self.literals.is_partial(&argument) {
+                    return Some(argument);
+                }
+            }
+            InlineScope::Default | InlineScope::AdditiveObject => {
+                unwrap_boolean_filter(self.allocator, &mut argument);
+            }
+        }
+        match argument.get_inner_expression_mut() {
+            Expression::ArrayExpression(array) => {
+                let elements = std::mem::replace(
+                    &mut array.elements,
+                    oxc_allocator::Vec::new_in(&self.allocator),
+                );
+                for element in elements {
+                    self.splice_element(element, copies, out);
+                }
+                None
+            }
+            Expression::ConditionalExpression(conditional) => {
+                let consequent = conditional.consequent.take_in(&self.allocator);
+                let alternate = conditional.alternate.take_in(&self.allocator);
+                match (
+                    self.splice_spread(consequent, copies, out),
+                    self.splice_spread(alternate, copies, out),
+                ) {
+                    (Some(consequent), Some(alternate)) => {
+                        conditional.consequent = consequent;
+                        conditional.alternate = alternate;
+                        Some(argument)
+                    }
+                    (rest, None) | (None, rest) => rest,
+                }
+            }
+            Expression::LogicalExpression(logical) => {
+                let right = logical.right.take_in(&self.allocator);
+                if logical.operator == LogicalOperator::And {
+                    return self.splice_spread(right, copies, out);
+                }
+                let left = logical.left.take_in(&self.allocator);
+                match (
+                    self.splice_spread(left, copies, out),
+                    self.splice_spread(right, copies, out),
+                ) {
+                    (Some(left), Some(right)) => {
+                        logical.left = left;
+                        logical.right = right;
+                        Some(argument)
+                    }
+                    (rest, None) | (None, rest) => rest,
+                }
+            }
+            name => {
+                let array = self.literals.resolve_array(name);
+                match array.and_then(|array| self.copy_for_list(array, copies)) {
+                    Some(copy) => self.splice_spread(copy, copies + 1, out),
+                    None => Some(argument),
+                }
+            }
+        }
+    }
+
+    fn splice_element(
+        &mut self,
+        mut element: ArrayExpressionElement<'a>,
+        copies: usize,
+        out: &mut Vec<(ArrayExpressionElement<'a>, usize)>,
+    ) {
+        if let ArrayExpressionElement::SpreadElement(spread) = &mut element {
+            let argument = spread.argument.take_in(&self.allocator);
+            let Some(rest) = self.splice_spread(argument, copies, out) else {
+                return;
+            };
+            spread.argument = rest;
+        } else if let Some(values) = element
+            .as_expression()
+            .filter(|expr| !self.scope.is_complete_list() || !self.literals.is_partial(expr))
+            .and_then(|expr| self.literals.alternatives(expr))
+            && let Some(Expression::ArrayExpression(values)) = self.copy_for_list(values, copies)
+        {
+            for value in values.unbox().elements {
+                if let ArrayExpressionElement::SpreadElement(value) = value {
+                    let value = ArrayExpressionElement::from(value.unbox().argument);
+                    self.splice_element(value, copies + 1, out);
+                }
+            }
+            return;
+        }
+        out.push((element, copies));
     }
 }
 
@@ -232,34 +389,38 @@ impl<'a> Visit<'a> for NodeCounter {
     }
 }
 
-/// The object literal that `expr` names through the constants in `values`:
-/// an identifier, or a static member chain whose root resolves. A member takes
-/// the last property with that key, and declines when a spread or a computed
-/// key follows it, because that one can override the key.
+/// The object literal that `expr` names through `literals`: an identifier, a
+/// call, or a static member chain whose root resolves. A member takes the last
+/// property with that key, and declines when a spread or a computed key follows
+/// it, because that one can override the key.
 fn static_object<'v, 'a>(
-    values: &'v FxHashMap<String, Expression<'a>>,
+    literals: &'v Literals<'a>,
     expr: &Expression<'a>,
     hops: usize,
 ) -> Option<&'v ObjectExpression<'a>> {
-    match static_value(values, expr, hops)?.get_inner_expression() {
+    match static_value(literals, expr, hops)?.get_inner_expression() {
         Expression::ObjectExpression(object) => Some(object),
         _ => None,
     }
 }
 
 fn static_value<'v, 'a>(
-    values: &'v FxHashMap<String, Expression<'a>>,
+    literals: &'v Literals<'a>,
     expr: &Expression<'a>,
     hops: usize,
 ) -> Option<&'v Expression<'a>> {
     let hops = hops.checked_sub(1)?;
     match expr.get_inner_expression() {
-        Expression::Identifier(id) => values.get(id.name.as_str()),
+        name @ (Expression::Identifier(_) | Expression::CallExpression(_)) => {
+            literals.resolve(name)
+        }
         Expression::StaticMemberExpression(member) => {
-            let object = static_object(values, &member.object, hops)?;
+            let object = static_object(literals, &member.object, hops)?;
             let value = last_static_property(object, member.property.name.as_str())?;
             match value.get_inner_expression() {
-                Expression::Identifier(_) => static_value(values, value, hops),
+                Expression::Identifier(_) | Expression::CallExpression(_) => {
+                    static_value(literals, value, hops)
+                }
                 _ => Some(value),
             }
         }
@@ -281,14 +442,15 @@ fn last_static_property<'v, 'a>(
         .iter()
         .any(|prop| match prop {
             ObjectPropertyKind::SpreadProperty(_) => true,
-            ObjectPropertyKind::ObjectProperty(prop) => prop.computed,
+            ObjectPropertyKind::ObjectProperty(prop) => prop.key.is_computed(),
+            ObjectPropertyKind::MethodProperty(prop) => prop.key.is_computed(),
         });
     if overridable {
         return None;
     }
     match &object.properties[index] {
         ObjectPropertyKind::ObjectProperty(prop) => Some(&prop.value),
-        ObjectPropertyKind::SpreadProperty(_) => None,
+        ObjectPropertyKind::MethodProperty(_) | ObjectPropertyKind::SpreadProperty(_) => None,
     }
 }
 
@@ -297,12 +459,9 @@ fn static_key<'p>(prop: &'p ObjectPropertyKind<'_>) -> Option<&'p str> {
     let ObjectPropertyKind::ObjectProperty(prop) = prop else {
         return None;
     };
-    if prop.computed || prop.kind != PropertyKind::Init {
-        return None;
-    }
     match &prop.key {
         PropertyKey::StaticIdentifier(id) => Some(id.name.as_str()),
-        PropertyKey::StringLiteral(literal) => literal.value.as_str(),
+        PropertyKey::StaticStringLiteral(literal) => literal.value.as_str(),
         _ => None,
     }
 }
@@ -334,8 +493,13 @@ fn drop_overridden_properties(obj: &mut ObjectExpression<'_>, copied: &mut Vec<b
 
 impl<'a> VisitMut<'a> for Inliner<'a, '_> {
     fn visit_object_expression(&mut self, obj: &mut ObjectExpression<'a>) {
+        let saved_scope = self.scope;
+        if self.scope.is_complete_list() {
+            self.scope = InlineScope::Default;
+        }
         let Some(copied) = self.splice_spreads(obj) else {
             walk_mut::walk_object_expression(self, obj);
+            self.scope = saved_scope;
             return;
         };
         for (prop, is_copy) in obj.properties.iter_mut().zip(copied) {
@@ -347,23 +511,92 @@ impl<'a> VisitMut<'a> for Inliner<'a, '_> {
                 self.visit_object_property_kind(prop);
             }
         }
+        self.scope = saved_scope;
+    }
+
+    fn visit_assignment_expression(&mut self, assign: &mut AssignmentExpression<'a>) {
+        let saved_scope = self.scope;
+        if let Some(member) = assign
+            .left
+            .as_simple_assignment_target()
+            .and_then(SimpleAssignmentTarget::as_member_expression)
+        {
+            self.scope = scope_for_member_chain(member);
+        }
+        walk_mut::walk_assignment_expression(self, assign);
+        self.scope = saved_scope;
     }
 
     fn visit_object_property(&mut self, prop: &mut ObjectProperty<'a>) {
-        let Some(value) = self.copy_for(&prop.value) else {
+        let key_name = prop.key.static_name();
+        let key_str = key_name.as_ref().and_then(|name| name.as_str());
+        let saved_scope = self.scope;
+        self.scope = key_str.map_or(InlineScope::Default, |key| self.scope.below(key));
+        if self.scope.is_complete_list() {
+            if !self.literals.is_partial(&prop.value)
+                && let Some(value) = self.copy_for(&prop.value)
+            {
+                prop.value = value;
+                prop.shorthand = false;
+                self.nesting += 1;
+                walk_mut::walk_object_property(self, prop);
+                self.nesting -= 1;
+                self.scope = saved_scope;
+                return;
+            }
             walk_mut::walk_object_property(self, prop);
+            self.scope = saved_scope;
             return;
-        };
-        prop.value = value;
-        prop.shorthand = false;
-        self.nesting += 1;
-        walk_mut::walk_object_property(self, prop);
-        self.nesting -= 1;
+        }
+        unwrap_boolean_filter(self.allocator, &mut prop.value);
+        if let Some(value) = self.copy_for(&prop.value) {
+            prop.value = value;
+            prop.shorthand = false;
+            self.nesting += 1;
+            walk_mut::walk_object_property(self, prop);
+            self.nesting -= 1;
+        } else {
+            walk_mut::walk_object_property(self, prop);
+        }
+        self.scope = saved_scope;
+    }
+
+    fn visit_array_expression(&mut self, array: &mut ArrayExpression<'a>) {
+        let has_list = array
+            .elements
+            .iter()
+            .any(|element| match element.as_expression() {
+                Some(expr) => self.literals.alternatives(expr).is_some(),
+                None => element.is_spread(),
+            });
+        if !has_list {
+            walk_mut::walk_array_expression(self, array);
+            return;
+        }
+        let old = std::mem::replace(
+            &mut array.elements,
+            oxc_allocator::Vec::new_in(&self.allocator),
+        );
+        let mut elements = Vec::with_capacity(old.len());
+        for element in old {
+            self.splice_element(element, 0, &mut elements);
+        }
+        for (mut element, copies) in elements {
+            self.nesting += copies;
+            self.list_copies += copies;
+            self.visit_array_expression_element(&mut element);
+            self.list_copies -= copies;
+            self.nesting -= copies;
+            array.elements.push(element);
+        }
     }
 
     fn visit_array_expression_element(&mut self, element: &mut ArrayExpressionElement<'a>) {
         unwrap_define_helper_call(element);
-        let copy = element.as_expression().and_then(|expr| self.copy_for(expr));
+        let copy = element
+            .as_expression()
+            .filter(|expr| !self.scope.is_complete_list() || !self.literals.is_partial(expr))
+            .and_then(|expr| self.copy_for(expr));
         let Some(value) = copy else {
             walk_mut::walk_array_expression_element(self, element);
             return;
@@ -373,6 +606,36 @@ impl<'a> VisitMut<'a> for Inliner<'a, '_> {
         walk_mut::walk_array_expression_element(self, element);
         self.nesting -= 1;
     }
+}
+
+/// Compute the [`InlineScope`] for the target of a member assignment such as
+/// `config.test.exclude = ...` or `config.optimizeDeps.include = ...`.
+fn scope_for_member_chain(member: &MemberExpression<'_>) -> InlineScope {
+    let mut keys = Vec::new();
+    if let Some(name) = member
+        .static_property_name()
+        .and_then(|n| n.as_str().map(str::to_owned))
+    {
+        keys.push(name);
+    }
+    let mut current = member.object().without_parentheses().get_inner_expression();
+    while let Some(inner) = match current {
+        Expression::ChainExpression(chain) => chain.expression.as_member_expression(),
+        other => other.as_member_expression(),
+    } {
+        if let Some(name) = inner
+            .static_property_name()
+            .and_then(|n| n.as_str().map(str::to_owned))
+        {
+            keys.push(name);
+        }
+        current = inner.object().without_parentheses().get_inner_expression();
+    }
+    let mut scope = InlineScope::Default;
+    for key in keys.iter().rev() {
+        scope = scope.below(key);
+    }
+    scope
 }
 
 /// Replace an array element `defineProject(value)` or `defineConfig(value)`
@@ -422,24 +685,9 @@ fn stable_bindings<'n>(
         .collect()
 }
 
-/// The subset of the named literal values that [`stable_bindings`] accepts
-/// with no mutating calls.
-pub(super) fn stable_values<'n, 'e, 'a: 'e>(
-    program: &Program<'_>,
-    candidates: impl IntoIterator<Item = (&'n str, &'e Expression<'a>)>,
-    require_top_level: bool,
-) -> FxHashSet<&'n str> {
-    stable_bindings(
-        program,
-        candidates.into_iter().map(|(name, _)| name),
-        false,
-        require_top_level,
-    )
-}
-
 /// The [`NameCount`] of each name, with the changes through aliases and
 /// through calls to local functions added as mutating calls.
-fn binding_counts<'n>(
+pub(super) fn binding_counts<'n>(
     program: &Program<'_>,
     names: impl IntoIterator<Item = &'n str>,
     require_top_level: bool,
@@ -461,16 +709,19 @@ fn binding_counts<'n>(
 
 /// The identity of one parsed program: its address, its source text and its
 /// number of statements.
-type ProgramKey = (usize, usize, usize, usize);
+pub(super) type ProgramKey = (usize, usize, usize, usize);
 
 thread_local! {
     /// The changed names of the last program that [`changed_names`] read.
-    /// [`with_inlined_program`] clears it each time the program changes.
+    /// [`inline_program`] clears it each time the program changes.
     static CHANGED_NAMES: RefCell<Option<(ProgramKey, Rc<FxHashSet<String>>)>> =
+        const { RefCell::new(None) };
+    /// The changed key chains of the last program that [`changed_chains`] read.
+    static CHANGED_CHAINS: RefCell<Option<(ProgramKey, Option<Rc<value_changes::ChangedChains>>)>> =
         const { RefCell::new(None) };
 }
 
-fn program_key(program: &Program<'_>) -> ProgramKey {
+pub(super) fn program_key(program: &Program<'_>) -> ProgramKey {
     (
         std::ptr::from_ref(program) as usize,
         program.source_text.as_ptr() as usize,
@@ -497,23 +748,42 @@ fn changed_names(program: &Program<'_>) -> Rc<FxHashSet<String>> {
     names
 }
 
-/// Run both inline passes on `program`, then `read` it. The cache of
-/// [`changed_names`] is cleared before and after each step, because each
-/// inline pass changes the program.
-pub(super) fn with_inlined_program<'a, R>(
+/// The key chains that the program changes, computed once for each state of the
+/// program. Returns `None` when the alias analysis hits its step or edge limit.
+fn changed_chains(program: &Program<'_>) -> Option<Rc<value_changes::ChangedChains>> {
+    let key = program_key(program);
+    if let Some(chains) = CHANGED_CHAINS.with_borrow(|cached| {
+        cached
+            .as_ref()
+            .filter(|(cached_key, _)| *cached_key == key)
+            .map(|(_, chains)| chains.as_ref().map(Rc::clone))
+    }) {
+        return chains;
+    }
+    let chains = value_changes::changed_chains(program).map(Rc::new);
+    CHANGED_CHAINS.set(Some((key, chains.as_ref().map(Rc::clone))));
+    chains
+}
+
+/// Drop the facts that are cached for one program. The cache keys include arena
+/// addresses, so call this before the arena is freed.
+pub(super) fn clear_program_caches() {
+    CHANGED_NAMES.set(None);
+    CHANGED_CHAINS.set(None);
+    super::path_values::clear_dirname_constants();
+}
+
+/// Each pass changes the program and invalidates the cached facts.
+pub(super) fn inline_program<'a>(
     allocator: &'a Allocator,
     program: &mut Program<'a>,
     source_len: usize,
-    read: impl FnOnce(&Program<'a>) -> R,
-) -> R {
-    CHANGED_NAMES.set(None);
+) {
+    clear_program_caches();
     inline_value_constants(allocator, program, source_len);
-    CHANGED_NAMES.set(None);
+    clear_program_caches();
     super::local_inline::inline_callback_locals(allocator, program, source_len);
-    CHANGED_NAMES.set(None);
-    let result = read(program);
-    CHANGED_NAMES.set(None);
-    result
+    clear_program_caches();
 }
 
 /// Whether a top-level `const` or `let` statement declares `name`. A `var` is
@@ -534,7 +804,7 @@ fn declares_top_level_const_or_let(program: &Program<'_>, name: &str) -> bool {
 /// number of those writes that assign a new value to the name itself, and the
 /// number of calls such as `name.push(...)` that change it.
 #[derive(Default)]
-struct NameCount {
+pub(super) struct NameCount {
     bindings: usize,
     writes: usize,
     rebinds: usize,
@@ -543,8 +813,28 @@ struct NameCount {
 
 impl NameCount {
     /// One binding, no writes, and no mutating calls unless they are allowed.
-    fn is_stable(&self, allow_mutating_calls: bool) -> bool {
+    pub(super) fn is_stable(&self, allow_mutating_calls: bool) -> bool {
         self.bindings == 1 && self.writes == 0 && (allow_mutating_calls || self.mutating_calls == 0)
+    }
+
+    /// One binding, no writes, and no mutating calls apart from `calls` known
+    /// ones. The alias analysis counts a changed name one more time.
+    fn is_changed_only_by(&self, calls: usize) -> bool {
+        self.bindings == 1 && self.writes == 0 && self.mutating_calls <= calls + 1
+    }
+
+    /// No writes and no mutating calls. The name can have more than one
+    /// binding, as an import and a parameter of the same name.
+    pub(super) fn is_unchanged(&self) -> bool {
+        self.writes == 0 && self.mutating_calls == 0
+    }
+
+    pub(super) fn bindings(&self) -> usize {
+        self.bindings
+    }
+
+    fn rebinds(&self) -> usize {
+        self.rebinds
     }
 }
 
@@ -690,16 +980,22 @@ fn mutated_receiver<'e>(call: &'e CallExpression<'_>) -> Option<&'e str> {
 /// The value that a call changes: the receiver of a mutating method, or the
 /// first argument of a mutator such as `Object.assign`.
 fn mutated_target<'e, 'a>(call: &'e CallExpression<'a>) -> Option<&'e Expression<'a>> {
-    let Expression::StaticMemberExpression(member) = call.callee.without_parentheses() else {
-        return None;
+    let (object, method) = match call.callee.without_parentheses() {
+        Expression::StaticMemberExpression(member) => {
+            (&member.object, member.property.name.as_str())
+        }
+        Expression::ComputedMemberExpression(member) => {
+            let Expression::StringLiteral(method) = member.expression.without_parentheses() else {
+                return None;
+            };
+            (&member.object, method.value.as_str()?)
+        }
+        _ => return None,
     };
-    if changes_first_argument(member) {
+    if changes_first_argument(object, method) {
         return call.arguments.first().and_then(Argument::as_expression);
     }
-    if !MUTATING_METHODS.contains(&member.property.name.as_str()) {
-        return None;
-    }
-    Some(&member.object)
+    MUTATING_METHODS.contains(&method).then_some(object)
 }
 
 /// Static methods that change the object in their first argument.
@@ -714,13 +1010,11 @@ const FIRST_ARGUMENT_MUTATORS: &[(&str, &str)] = &[
     ("Reflect", "setPrototypeOf"),
 ];
 
-fn changes_first_argument(member: &StaticMemberExpression<'_>) -> bool {
-    let Some(owner) = global_name(&member.object) else {
+fn changes_first_argument(object: &Expression<'_>, method: &str) -> bool {
+    let Some(owner) = global_name(object) else {
         return false;
     };
-    FIRST_ARGUMENT_MUTATORS
-        .iter()
-        .any(|(name, method)| owner == *name && member.property.name == *method)
+    FIRST_ARGUMENT_MUTATORS.contains(&(owner, method))
 }
 
 /// Objects that hold the globals, as in `globalThis.Object`.
@@ -766,10 +1060,7 @@ fn member_root<'e>(expr: &'e Expression<'_>) -> Option<&'e str> {
 mod tests {
     use std::path::Path;
 
-    use super::super::{
-        extract_config_array_nested_string_or_array, extract_config_string,
-        extract_config_string_or_array,
-    };
+    use super::super::ParsedConfigAst;
 
     fn ts_path() -> &'static Path {
         Path::new("config.ts")
@@ -777,6 +1068,33 @@ mod tests {
 
     fn js_path() -> &'static Path {
         Path::new("config.js")
+    }
+
+    #[test]
+    fn conditional_spread_keeps_the_branch_that_is_not_a_literal() {
+        let source = r##"
+            const a = [{ find: "@", replacement: "./src" }];
+            export default defineConfig({
+                resolve: {
+                    alias: [
+                        ...(process.env.CI ? a : [{ find: "#", replacement: "./test" }]),
+                        ...(process.env.CI ? [{ find: "~", replacement: "./lib" }] : a),
+                    ],
+                },
+            });
+        "##;
+        let mut got =
+            ParsedConfigAst::with(source, js_path(), |ast| ast.aliases(&["resolve", "alias"]));
+        got.sort();
+        got.dedup();
+        assert_eq!(
+            got,
+            vec![
+                ("#".to_string(), "./test".to_string()),
+                ("@".to_string(), "./src".to_string()),
+                ("~".to_string(), "./lib".to_string()),
+            ]
+        );
     }
 
     #[test]
@@ -789,14 +1107,16 @@ mod tests {
         ];
         for source in cases {
             assert_eq!(
-                extract_config_string_or_array(source, path, &["setupFiles"]),
+                crate::plugins::config_parser::ParsedConfigAst::with(source, path, |ast| ast
+                    .string_or_array(&["setupFiles"])),
                 vec!["./a.ts"],
                 "{source}"
             );
         }
         let source = r#"const OPTS = { files: ["./a.ts"] }; const f = OPTS.files; export default { x: OPTS };"#;
         assert_eq!(
-            extract_config_string_or_array(source, path, &["x", "files"]),
+            crate::plugins::config_parser::ParsedConfigAst::with(source, path, |ast| ast
+                .string_or_array(&["x", "files"])),
             vec!["./a.ts"]
         );
     }
@@ -811,7 +1131,9 @@ mod tests {
         ];
         for source in cases {
             assert!(
-                extract_config_string_or_array(source, path, &["x", "files"]).is_empty(),
+                crate::plugins::config_parser::ParsedConfigAst::with(source, path, |ast| ast
+                    .string_or_array(&["x", "files"]))
+                .is_empty(),
                 "{source}"
             );
         }
@@ -822,7 +1144,8 @@ mod tests {
         let path = Path::new("vitest.config.ts");
         let source = r#"const OPTS = { files: ["./a.ts"] }; let f = OPTS.files; f = []; export default { x: OPTS };"#;
         assert_eq!(
-            extract_config_string_or_array(source, path, &["x", "files"]),
+            crate::plugins::config_parser::ParsedConfigAst::with(source, path, |ast| ast
+                .string_or_array(&["x", "files"])),
             vec!["./a.ts"]
         );
     }
@@ -836,11 +1159,13 @@ mod tests {
             export default { items: [ITEM], single: SETUP };
         "#;
         assert_eq!(
-            extract_config_array_nested_string_or_array(source, ts_path(), &["items"], &["files"]),
+            crate::plugins::config_parser::ParsedConfigAst::with(source, ts_path(), |ast| ast
+                .array_nested_string_or_array(&["items"], &["files"])),
             vec!["./b.ts", "./a.ts"]
         );
         assert_eq!(
-            extract_config_string(source, ts_path(), &["single"]),
+            crate::plugins::config_parser::ParsedConfigAst::with(source, ts_path(), |ast| ast
+                .string(&["single"])),
             Some("./a.ts".to_string())
         );
     }
@@ -855,15 +1180,28 @@ mod tests {
             export default { a: WITH_FN, b: SHADOWED, c: SELF };
         "#;
         assert_eq!(
-            extract_config_string_or_array(source, js_path(), &["a", "files"]),
+            crate::plugins::config_parser::ParsedConfigAst::with(source, js_path(), |ast| ast
+                .string_or_array(&["a", "files"])),
             vec!["./a.ts"]
         );
-        assert!(extract_config_string_or_array(source, js_path(), &["b"]).is_empty());
-        assert!(extract_config_string_or_array(source, js_path(), &["c"]).is_empty());
+        assert!(
+            crate::plugins::config_parser::ParsedConfigAst::with(source, js_path(), |ast| ast
+                .string_or_array(&["b"]))
+            .is_empty()
+        );
+        assert!(
+            crate::plugins::config_parser::ParsedConfigAst::with(source, js_path(), |ast| ast
+                .string_or_array(&["c"]))
+            .is_empty()
+        );
     }
 
+    /// A mutated array is not inlined as a constant. The string reader still
+    /// follows the binding: it reads the literal values and the values that
+    /// `push`, `unshift` and `splice` add. A value that `splice` removes stays
+    /// in the list, so a file that the config can name is never missed.
     #[test]
-    fn constant_that_a_method_call_mutates_does_not_resolve() {
+    fn array_that_a_method_call_mutates_gives_its_listed_and_added_values() {
         let source = r#"
             const PUSHED = ["./a.ts"];
             PUSHED.push("./b.ts");
@@ -873,11 +1211,158 @@ mod tests {
             READ.map((file) => file);
             export default { a: PUSHED, b: ASSERTED, c: READ };
         "#;
-        assert!(extract_config_string_or_array(source, ts_path(), &["a"]).is_empty());
-        assert!(extract_config_string_or_array(source, ts_path(), &["b"]).is_empty());
         assert_eq!(
-            extract_config_string_or_array(source, ts_path(), &["c"]),
+            crate::plugins::config_parser::ParsedConfigAst::with(source, ts_path(), |ast| ast
+                .string_or_array(&["a"])),
+            vec!["./a.ts", "./b.ts"]
+        );
+        assert_eq!(
+            crate::plugins::config_parser::ParsedConfigAst::with(source, ts_path(), |ast| ast
+                .string_or_array(&["b"])),
+            vec!["./c.ts"]
+        );
+        assert_eq!(
+            crate::plugins::config_parser::ParsedConfigAst::with(source, ts_path(), |ast| ast
+                .string_or_array(&["c"])),
             vec!["./d.ts"]
         );
+    }
+
+    #[test]
+    fn partial_lists_do_not_inline_into_complete_list_keys() {
+        let source = r#"
+            const inc = ["src/**/*.test.js"];
+            if (process.env.SUITE) { inc.push("extra/**/*.test.js"); }
+            const all = [...inc];
+            const CHECKS = "checks/**/*.check.js";
+            function getInclude() { return ["src/**/*.test.js"]; }
+            const testIgnore = [];
+            if (!process.env.NIGHTLY) { testIgnore.push("**/nightly/**"); }
+            export default {
+                test: {
+                    include: ["src/**/*.test.js", process.env.E2E && "e2e/**/*.test.js"].filter(Boolean),
+                    testMatch: all,
+                    exclude: [...(process.env.Q ? inc : [])],
+                    testIgnore,
+                },
+                vitestConditional: {
+                    include: [...(process.env.Q ? inc : [])],
+                    exclude: [...(process.env.CI ? ["e2e/**"] : [])],
+                },
+                jest: {
+                    testMatch: ["src/**/*.test.js", CHECKS, path.join("x", "*.js")],
+                },
+                optimizeDeps: {
+                    include: inc,
+                },
+                presets: getInclude(),
+            };
+        "#;
+        for key in ["include", "testMatch", "exclude", "testIgnore"] {
+            assert!(
+                crate::plugins::config_parser::ParsedConfigAst::with(source, js_path(), |ast| ast
+                    .string_array(&["test", key]))
+                .is_empty(),
+                "expected {key} to stay un-inlined"
+            );
+        }
+        for key in ["include", "exclude"] {
+            assert!(
+                crate::plugins::config_parser::ParsedConfigAst::with(source, js_path(), |ast| ast
+                    .string_array(&["vitestConditional", key]))
+                .is_empty(),
+                "expected vitestConditional.{key} to stay un-inlined"
+            );
+        }
+        assert_eq!(
+            crate::plugins::config_parser::ParsedConfigAst::with(source, js_path(), |ast| ast
+                .string_array(&["jest", "testMatch"])),
+            vec!["src/**/*.test.js", "checks/**/*.check.js"]
+        );
+        assert_eq!(
+            crate::plugins::config_parser::ParsedConfigAst::with(source, js_path(), |ast| ast
+                .string_array(&["optimizeDeps", "include"])),
+            vec!["src/**/*.test.js", "extra/**/*.test.js"]
+        );
+        assert_eq!(
+            crate::plugins::config_parser::ParsedConfigAst::with(source, js_path(), |ast| ast
+                .string_array(&["presets"])),
+            vec!["src/**/*.test.js"]
+        );
+    }
+
+    #[test]
+    fn a_spread_of_a_call_that_can_be_undefined_keeps_the_earlier_key() {
+        const VALUE: &str = r#"{ setupFiles: ["over"], globalSetup: ["glob"] }"#;
+        const DEFAULT_CFG: &str =
+            r#"export default { test: { setupFiles: ["base"], ...over() } };"#;
+        for (prelude, config, expected_setup) in [
+            (
+                format!("function over() {{ if (ci) {{ return {VALUE}; }} }}"),
+                DEFAULT_CFG,
+                "base",
+            ),
+            (
+                format!("function over() {{ if (!ci) return; return {VALUE}; }}"),
+                DEFAULT_CFG,
+                "base",
+            ),
+            (
+                format!("function over() {{ switch (ci) {{ case 1: return {VALUE}; }} }}"),
+                DEFAULT_CFG,
+                "base",
+            ),
+            (
+                format!("function over() {{ try {{ return {VALUE}; }} catch {{}} }}"),
+                DEFAULT_CFG,
+                "base",
+            ),
+            (
+                format!(
+                    "function inner() {{ if (ci) return {VALUE}; }} function over() {{ return inner(); }}"
+                ),
+                DEFAULT_CFG,
+                "base",
+            ),
+            (
+                format!("function over() {{ if (ci) return {VALUE}; }} const held = over();"),
+                r#"export default { test: { setupFiles: ["base"], ...held } };"#,
+                "base",
+            ),
+            (
+                format!("function over() {{ if (ci) {{ return {VALUE}; }} }}"),
+                r#"export default { test: { ...over(), setupFiles: ["base"] } };"#,
+                "base",
+            ),
+            (
+                format!("function over() {{ return {VALUE}; }}"),
+                DEFAULT_CFG,
+                "over",
+            ),
+            (
+                format!("const over = () => ({VALUE});"),
+                DEFAULT_CFG,
+                "over",
+            ),
+            (
+                format!("function over() {{ if (ci) return {VALUE}; throw 1; }}"),
+                DEFAULT_CFG,
+                "over",
+            ),
+        ] {
+            let source = format!("{prelude}\n{config}");
+            assert_eq!(
+                crate::plugins::config_parser::ParsedConfigAst::with(&source, js_path(), |ast| ast
+                    .string_array(&["test", "setupFiles"])),
+                vec![expected_setup],
+                "setupFiles for: {source}"
+            );
+            assert_eq!(
+                crate::plugins::config_parser::ParsedConfigAst::with(&source, js_path(), |ast| ast
+                    .string_array(&["test", "globalSetup"])),
+                vec!["glob"],
+                "globalSetup for: {source}"
+            );
+        }
     }
 }

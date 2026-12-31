@@ -21,7 +21,7 @@ use std::collections::VecDeque;
 
 use fallow_types::discover::FileId;
 use fixedbitset::FixedBitSet;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::ModuleGraph;
 
@@ -73,6 +73,46 @@ impl ModuleGraph {
         self.shortest_import_path_over(from, to, true)
     }
 
+    /// One shortest eager import route from `entry` to every module of its
+    /// eager closure, as a tree: the hop that first reached each module, in
+    /// discovery order. The entry has no hop. A declaration file is never a
+    /// target, the same as in [`Self::entry_load_closure`], so the tree
+    /// covers exactly the eager closure.
+    ///
+    /// The search and its tie-break are those of
+    /// [`Self::shortest_eager_import_path`].
+    #[must_use]
+    pub fn eager_import_tree(&self, entry: FileId) -> Vec<ImportPathHop> {
+        let capacity = self.modules.len();
+        if entry.0 as usize >= capacity {
+            return Vec::new();
+        }
+        let mut visited = FixedBitSet::with_capacity(capacity);
+        visited.insert(entry.0 as usize);
+        let mut tree = Vec::new();
+        let mut queue: VecDeque<FileId> = VecDeque::new();
+        queue.push_back(entry);
+        while let Some(current) = queue.pop_front() {
+            for mut hop in self.ordered_outgoing_hops(current, true) {
+                let idx = hop.to.0 as usize;
+                if idx >= capacity
+                    || visited.contains(idx)
+                    || super::is_declaration_file_path(&self.modules[idx].path)
+                {
+                    continue;
+                }
+                visited.insert(idx);
+                if hop.import_span_start.is_none() {
+                    hop.import_span_start = self.modules[hop.from.0 as usize]
+                        .re_export_span_start(hop.to, hop.all_type_only);
+                }
+                tree.push(hop);
+                queue.push_back(hop.to);
+            }
+        }
+        tree
+    }
+
     fn shortest_import_path_over(
         &self,
         from: FileId,
@@ -82,8 +122,50 @@ impl ModuleGraph {
         if from == to {
             return Some(Vec::new());
         }
+        if to.0 as usize >= self.modules.len() {
+            return None;
+        }
+        self.shortest_import_path_until(from, eager_only, |file| file == to, |_| false)
+            .map(|(_, hops)| hops)
+    }
+
+    /// The shortest import path from `from` to the nearest module of
+    /// `targets`, with that module. The route never enters a module of
+    /// `blocked`, for example a module that a test replaces with a mock. The
+    /// search and its tie-break are those of [`Self::shortest_import_path`],
+    /// so among the nearest targets the one on the lexicographically smallest
+    /// `FileId` route wins. Returns `None` when no target is reachable from
+    /// `from`.
+    #[must_use]
+    pub fn shortest_import_path_to_any(
+        &self,
+        from: FileId,
+        targets: &FxHashSet<FileId>,
+        blocked: &FxHashSet<FileId>,
+    ) -> Option<(FileId, Vec<ImportPathHop>)> {
+        if from.0 as usize >= self.modules.len() {
+            return None;
+        }
+        self.shortest_import_path_until(
+            from,
+            false,
+            |file| targets.contains(&file),
+            |file| blocked.contains(&file),
+        )
+    }
+
+    fn shortest_import_path_until(
+        &self,
+        from: FileId,
+        eager_only: bool,
+        is_target: impl Fn(FileId) -> bool,
+        is_blocked: impl Fn(FileId) -> bool,
+    ) -> Option<(FileId, Vec<ImportPathHop>)> {
+        if is_target(from) {
+            return Some((from, Vec::new()));
+        }
         let capacity = self.modules.len();
-        if from.0 as usize >= capacity || to.0 as usize >= capacity {
+        if from.0 as usize >= capacity {
             return None;
         }
 
@@ -96,13 +178,13 @@ impl ModuleGraph {
         while let Some(current) = queue.pop_front() {
             for hop in self.ordered_outgoing_hops(current, eager_only) {
                 let idx = hop.to.0 as usize;
-                if idx >= capacity || visited.contains(idx) {
+                if idx >= capacity || visited.contains(idx) || is_blocked(hop.to) {
                     continue;
                 }
                 visited.insert(idx);
                 predecessor.insert(hop.to, hop);
-                if hop.to == to {
-                    return Some(rebuild_path(&predecessor, from, to));
+                if is_target(hop.to) {
+                    return Some((hop.to, rebuild_path(self, &predecessor, from, hop.to)));
                 }
                 queue.push_back(hop.to);
             }
@@ -133,11 +215,17 @@ impl ModuleGraph {
                         .find(|s| !s.is_type_only)
                         .or_else(|| symbols.first())
                 };
+                // An empty span has no source position: a re-export, whose
+                // span the route looks up later, or a pattern edge such as
+                // `import.meta.glob`, which has no binding.
+                let import_span_start = anchor
+                    .filter(|s| !s.import_span.is_empty())
+                    .map(|s| s.import_span.start);
                 Some(ImportPathHop {
                     from: file_id,
                     to: target,
                     all_type_only,
-                    import_span_start: anchor.map(|s| s.import_span.start),
+                    import_span_start,
                     dynamic: !all_type_only && eager.is_none(),
                 })
             })
@@ -150,6 +238,7 @@ impl ModuleGraph {
 
 /// Walk the predecessor chain back from `to` and return it in import order.
 fn rebuild_path(
+    graph: &ModuleGraph,
     predecessor: &FxHashMap<FileId, ImportPathHop>,
     from: FileId,
     to: FileId,
@@ -157,9 +246,15 @@ fn rebuild_path(
     let mut reversed = Vec::new();
     let mut cursor = to;
     while cursor != from {
-        let Some(&hop) = predecessor.get(&cursor) else {
+        let Some(mut hop) = predecessor.get(&cursor).copied() else {
             break;
         };
+        // Only the returned route needs source positions. Looking up every
+        // outgoing hop of a barrel would scan its re-exports for each target.
+        if hop.import_span_start.is_none() {
+            hop.import_span_start =
+                graph.modules[hop.from.0 as usize].re_export_span_start(hop.to, hop.all_type_only);
+        }
         reversed.push(hop);
         cursor = hop.from;
     }
@@ -172,7 +267,7 @@ mod tests {
     use super::*;
     use crate::resolve::{ResolveResult, ResolvedImport, ResolvedModule};
     use fallow_types::discover::{DiscoveredFile, EntryPoint, EntryPointSource};
-    use fallow_types::extract::{ExportInfo, ExportName, ImportInfo, ImportedName, VisibilityTag};
+    use fallow_types::extract::{ExportInfo, ImportInfo};
     use std::path::PathBuf;
 
     fn module_path(id: u32) -> PathBuf {
@@ -181,34 +276,19 @@ mod tests {
 
     fn import(target: u32, span_start: u32, type_only: bool) -> ResolvedImport {
         ResolvedImport {
-            info: ImportInfo {
-                source: format!("./m{target}"),
-                imported_name: ImportedName::Named("value".to_string()),
-                local_name: "value".to_string(),
-                is_type_only: type_only,
-                is_type_only_star: false,
-                from_style: false,
-                span: oxc_span::Span::new(span_start, span_start + 10),
-                source_span: oxc_span::Span::default(),
-            },
+            info: ImportInfo::named(format!("./m{target}"), "value".to_string())
+                .with_spans(
+                    oxc_span::Span::new(span_start, span_start + 10),
+                    oxc_span::Span::default(),
+                    oxc_span::Span::default(),
+                )
+                .with_type_only(type_only),
             target: ResolveResult::InternalModule(FileId(target)),
         }
     }
 
     fn value_export() -> ExportInfo {
-        ExportInfo {
-            name: ExportName::Named("value".to_string()),
-            local_name: Some("value".to_string()),
-            is_type_only: false,
-            visibility: VisibilityTag::None,
-            expected_unused_reason: None,
-            span: oxc_span::Span::new(0, 20),
-            members: vec![],
-            is_side_effect_used: false,
-            super_class: None,
-            deprecated: false,
-            deprecated_reason: None,
-        }
+        ExportInfo::named("value".to_string(), false, oxc_span::Span::new(0, 20))
     }
 
     /// Build a graph from `(source, targets)` pairs. Every edge carries one
@@ -241,7 +321,7 @@ mod tests {
                 let resolved_imports = edges
                     .iter()
                     .find(|(source, _)| *source == id)
-                    .map(|(source, targets)| {
+                    .map_or_default(|(source, targets)| {
                         targets
                             .iter()
                             .map(|&target| {
@@ -252,8 +332,7 @@ mod tests {
                                 )
                             })
                             .collect()
-                    })
-                    .unwrap_or_default();
+                    });
                 ResolvedModule {
                     file_id: FileId(id),
                     path: module_path(id),

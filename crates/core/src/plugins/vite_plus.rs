@@ -1,20 +1,25 @@
 //! Vite+ toolchain plugin.
 //!
 //! Vite+ (`vite-plus`) keeps the config of its tools in `vite.config.*`. The
+//! Vite plugin reads the Vite options, such as `build` and `resolve`. The
 //! Vitest plugin reads the `test` block. This plugin reads the `pack` block,
 //! which is a tsdown config, and the `lint` block, which is an Oxlint config.
 //! The `fmt` block holds formatter options only. The script layer reads the
 //! commands of the `staged` and `run.tasks` blocks.
 
+use crate::plugins::config_parser::ParsedConfigAst;
 use std::path::Path;
 
-use super::{Plugin, PluginResult, config_parser, oxlint};
+use super::{Plugin, PluginResult, oxlint};
 
 const ENABLERS: &[&str] = &["vite-plus"];
 
 const CONFIG_PATTERNS: &[&str] = &["**/vite.config.{ts,js,mts,mjs,cts,cjs}"];
 
-const ALWAYS_USED: &[&str] = &["vite.config.{ts,js,mts,mjs,cts,cjs}"];
+/// Every config that the root run reads is an entry point. A workspace package
+/// can keep its own config while only the root manifest lists `vite-plus`, and
+/// the local files that such a config imports must stay reachable.
+const ALWAYS_USED: &[&str] = CONFIG_PATTERNS;
 
 const TOOLING_DEPENDENCIES: &[&str] = &["vite-plus"];
 
@@ -50,7 +55,12 @@ impl Plugin for VitePlusPlugin {
         deps.iter().any(|dep| dep == VITE_PLUS_PACKAGE)
             || VITE_CONFIG_FILES.iter().any(|name| {
                 let path = root.join(name);
-                std::fs::read_to_string(&path).is_ok_and(|source| imports_vite_plus(&source, &path))
+                crate::discover::project_read::read_project_file(root, &path).is_some_and(
+                    |source| {
+                        source.contains(VITE_PLUS_PACKAGE)
+                            && ParsedConfigAst::with(&source, &path, imports_vite_plus)
+                    },
+                )
             })
     }
 
@@ -66,33 +76,26 @@ impl Plugin for VitePlusPlugin {
         TOOLING_DEPENDENCIES
     }
 
-    fn resolve_config(&self, config_path: &Path, source: &str, root: &Path) -> PluginResult {
+    fn resolve_config(&self, ast: &ParsedConfigAst<'_, '_>, root: &Path) -> PluginResult {
+        let config_path = ast.path;
+
         let mut result = PluginResult::default();
-        super::add_import_referenced_dependencies(&mut result, source, config_path);
+        super::add_import_referenced_dependencies(&mut result, ast);
 
         // `pack` is one tsdown config or an array of tsdown configs.
-        let mut entries =
-            config_parser::extract_config_string_or_array(source, config_path, &["pack", "entry"]);
-        entries.extend(config_parser::extract_config_array_nested_string_or_array(
-            source,
-            config_path,
-            &["pack"],
-            &["entry"],
-        ));
+        let mut entries = ast.string_or_array(&["pack", "entry"]);
+        entries.extend(ast.array_nested_string_or_array(&["pack"], &["entry"]));
         result.extend_config_dir_entry_patterns(entries, config_path, root);
 
-        oxlint::credit_oxlint_config(&mut result, source, config_path, root, &["lint"]);
+        oxlint::credit_oxlint_config(&mut result, ast, root, &["lint"]);
         result
     }
 }
 
-/// Whether a config source imports `vite-plus` or one of its subpaths. The
-/// text check skips the parse for a config that cannot match.
-fn imports_vite_plus(source: &str, path: &Path) -> bool {
-    source.contains(VITE_PLUS_PACKAGE)
-        && config_parser::extract_imports(source, path)
-            .iter()
-            .any(|specifier| crate::resolve::extract_package_name(specifier) == VITE_PLUS_PACKAGE)
+fn imports_vite_plus(ast: &ParsedConfigAst<'_, '_>) -> bool {
+    ast.imports()
+        .iter()
+        .any(|specifier| crate::resolve::extract_package_name(specifier) == VITE_PLUS_PACKAGE)
 }
 
 #[cfg(test)]
@@ -101,7 +104,7 @@ mod tests {
 
     fn resolve(source: &str) -> PluginResult {
         let root = std::env::temp_dir().join("vite-plus-plugin");
-        VitePlusPlugin.resolve_config(&root.join("vite.config.ts"), source, &root)
+        VitePlusPlugin.resolve_fixture(&root.join("vite.config.ts"), source, &root)
     }
 
     fn entries(result: &PluginResult) -> Vec<&str> {
@@ -195,24 +198,27 @@ mod tests {
 
     #[test]
     fn activation_by_dependency_or_root_config_import() {
+        let _scope = crate::discover::project_read::ListingScope::open();
         let temp = tempfile::tempdir().expect("tempdir");
         let root = temp.path();
         assert!(VitePlusPlugin.is_enabled_with_deps(&["vite-plus".to_string()], root));
         assert!(!VitePlusPlugin.is_enabled_with_deps(&["vite".to_string()], root));
 
+        let vite_config_dir = tempfile::tempdir().expect("vite config dir");
         std::fs::write(
-            root.join("vite.config.ts"),
+            vite_config_dir.path().join("vite.config.ts"),
             "import { defineConfig } from 'vite';\nexport default defineConfig({});\n",
         )
         .expect("write config");
-        assert!(!VitePlusPlugin.is_enabled_with_deps(&[], root));
+        assert!(!VitePlusPlugin.is_enabled_with_deps(&[], vite_config_dir.path()));
 
+        let vite_plus_config_dir = tempfile::tempdir().expect("vite-plus config dir");
         std::fs::write(
-            root.join("vite.config.ts"),
+            vite_plus_config_dir.path().join("vite.config.ts"),
             "import { defineConfig } from 'vite-plus';\nexport default defineConfig({});\n",
         )
         .expect("write config");
-        assert!(VitePlusPlugin.is_enabled_with_deps(&[], root));
+        assert!(VitePlusPlugin.is_enabled_with_deps(&[], vite_plus_config_dir.path()));
     }
 
     #[test]

@@ -4,12 +4,12 @@ use crate::root_envelopes::{attach_telemetry_meta, serialize_named_json_output};
 use fallow_types::envelope::Meta;
 use serde::{Deserialize, Serialize};
 
-/// Per-category issue counts captured at a recorded run.
+/// Per-category finding counts captured at a recorded run.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ImpactCounts {
     /// Sum of the category counts.
-    pub total_issues: usize,
+    pub total_findings: usize,
     /// Dead-code findings.
     pub dead_code: usize,
     /// Complexity findings.
@@ -19,11 +19,11 @@ pub struct ImpactCounts {
 }
 
 impl ImpactCounts {
-    /// Counts with `total_issues` derived as the sum of the categories.
+    /// Counts with `total_findings` derived as the sum of the categories.
     #[must_use]
     pub fn from_combined(dead_code: usize, complexity: usize, duplication: usize) -> Self {
         Self {
-            total_issues: dead_code + complexity + duplication,
+            total_findings: dead_code + complexity + duplication,
             dead_code,
             complexity,
             duplication,
@@ -63,7 +63,7 @@ impl GateRunCounts {
     }
 }
 
-/// A commit-gate containment event recorded by `fallow impact`.
+/// A commit-gate containment event recorded by `fallow project impact`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ContainmentEvent {
@@ -116,9 +116,9 @@ pub enum EnabledSource {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum ImpactTrendDirection {
-    /// Issue count went down.
+    /// Finding count went down.
     Improving,
-    /// Issue count went up.
+    /// Finding count went up.
     Declining,
     /// Within tolerance.
     Stable,
@@ -130,35 +130,27 @@ pub enum ImpactTrendDirection {
 pub struct TrendSummary {
     /// Trend direction between the two runs.
     pub direction: ImpactTrendDirection,
-    /// Signed delta in total issues, current minus previous.
+    /// Signed delta in total findings, current minus previous.
     pub total_delta: i64,
-    /// Total issues in the earlier run.
+    /// Total findings in the earlier run.
     pub previous_total: usize,
-    /// Total issues in the later run.
+    /// Total findings in the later run.
     pub current_total: usize,
 }
 
-/// Wire-version discriminator for [`ImpactReport`]. Independent from the global
-/// `SchemaVersion` (the impact report versions on its own cadence) and from the
-/// on-disk `STORE_SCHEMA_VERSION` (the persisted store shape versions
-/// separately). Serializes as a string `const` so JSON consumers can switch on
-/// it, matching the other independently-versioned envelopes (e.g.
-/// `CoverageAnalyzeSchemaVersion`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-pub enum ImpactReportSchemaVersion {
-    /// First release of the `fallow impact --format json` shape.
-    #[serde(rename = "1")]
-    V1,
-    /// Expands the required semantic omission reason-code enum.
-    #[serde(rename = "2")]
-    V2,
-}
+crate::wire::report_version!(ImpactReportSchemaVersion);
 
 /// The rendered impact report, derived purely from the store.
 #[derive(Debug, Clone, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[cfg_attr(feature = "schema", schemars(title = "fallow impact --format json"))]
+#[cfg_attr(
+    feature = "schema",
+    schemars(title = "fallow project impact --format json")
+)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "The JSON format defines separate fields for these values"
+)]
 pub struct ImpactReport {
     /// Output-shape version for this report, so JSON consumers have a
     /// forward-compat signal independent of the on-disk store version. Always
@@ -175,22 +167,23 @@ pub struct ImpactReport {
     pub enabled_source: EnabledSource,
     /// Number of recorded runs in the store.
     pub record_count: usize,
-    /// `_meta` block with docs and field definitions, when `--explain` was
-    /// passed.
+    /// `_meta` block. A `--format json` run of the CLI always sets
+    /// `telemetry.analysis_run_id`. With `--explain`, it also holds the docs
+    /// URL and the field definitions.
     #[serde(rename = "_meta", default, skip_serializing_if = "Option::is_none")]
     pub meta: Option<Meta>,
     /// Timestamp of the earliest recorded run; absent with no records.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub first_recorded: Option<String>,
     /// Git SHA of the most recent recorded run, so a consumer can tell which
-    /// commit the `surfacing` counts belong to. This is an ABBREVIATED SHA
+    /// commit the `surfacing` counts belong to. This is an abbreviated SHA
     /// (`git rev-parse --short`), so it is for display/correlation only and will
     /// not match a full 40-character SHA from `$GITHUB_SHA` or the git API
     /// without expansion. None when the latest run had no SHA (not a git repo)
     /// or there are no records yet.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub latest_git_sha: Option<String>,
-    /// Counts from the most recent recorded run. These are CHANGED-FILE scoped
+    /// Counts from the most recent recorded run. These are changed-file scoped
     /// (each record comes from a `fallow audit` run, whose default `new-only`
     /// gate counts only findings in the changed files of that run), NOT a
     /// whole-project total.
@@ -201,8 +194,8 @@ pub struct ImpactReport {
     /// records exist.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trend: Option<TrendSummary>,
-    /// Counts from the most recent whole-project `fallow` run. WHOLE-PROJECT
-    /// scope (not changed-file), so this is the current issue total across the
+    /// Counts from the most recent whole-project `fallow` run. Whole-project
+    /// scope (not changed-file), so this is the current finding total across the
     /// whole repo, context next to the actionable changed-file `surfacing`
     /// count. None until a full `fallow` run has been recorded. v1.6.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -245,19 +238,7 @@ pub struct ImpactReport {
     pub explicit_decision: bool,
 }
 
-/// Independent wire-version for the cross-repo report, on its own cadence (it
-/// versions separately from the per-project `ImpactReportSchemaVersion` and the
-/// on-disk `STORE_SCHEMA_VERSION`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-pub enum CrossRepoImpactSchemaVersion {
-    /// First release of the `fallow impact --all --format json` shape.
-    #[serde(rename = "1")]
-    V1,
-    /// Expands the required semantic omission reason-code enum in embedded reports.
-    #[serde(rename = "2")]
-    V2,
-}
+crate::wire::report_version!(CrossRepoImpactSchemaVersion);
 
 /// Grand totals across every tracked project (including repos whose directory no
 /// longer exists on disk: their past wins still count toward lifetime impact).
@@ -270,10 +251,10 @@ pub struct CrossRepoTotals {
     pub suppressed_total: usize,
     /// Lifetime commit-gate containment events across projects.
     pub containment_count: usize,
-    /// Sum of whole-project issue totals across projects that have a full-run
-    /// baseline, as of EACH project's last full `fallow` run (not a simultaneous
+    /// Sum of whole-project finding totals across projects that have a full-run
+    /// baseline, as of each project's last full `fallow` run (not a simultaneous
     /// snapshot).
-    pub project_wide_issues: usize,
+    pub project_wide_findings: usize,
     /// Projects that have recorded at least one full `fallow` run.
     pub projects_with_baseline: usize,
 }
@@ -283,7 +264,7 @@ pub struct CrossRepoTotals {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct CrossRepoProjectEntry {
     /// Stable, non-reversible project key (the store filename stem); the
-    /// cross-tool/cross-run JOIN key. NEVER a path.
+    /// cross-tool/cross-run join key. Never a path.
     pub project_key: String,
     /// Repo basename for display (never a full path). Absent on pre-v5 stores
     /// (the row falls back to the short key).
@@ -293,17 +274,17 @@ pub struct CrossRepoProjectEntry {
     /// whole-project), for the LAST RUN column and the default `recent` sort.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_recorded: Option<String>,
-    /// The full per-project report (identical shape to `fallow impact --format
+    /// The full per-project report (identical shape to `fallow project impact --format
     /// json`), reused verbatim so the per-project wire contract is the sub-shape.
     pub report: ImpactReport,
 }
 
-/// The cross-repo aggregate report, `fallow impact --all --format json`.
+/// The cross-repo aggregate report, `fallow project impact --all --format json`.
 #[derive(Debug, Clone, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[cfg_attr(
     feature = "schema",
-    schemars(title = "fallow impact --all --format json")
+    schemars(title = "fallow project impact --all --format json")
 )]
 pub struct CrossRepoImpactReport {
     /// Cross-repo output schema version; currently serialized as the string `"2"`.
@@ -322,7 +303,7 @@ pub struct CrossRepoImpactReport {
     pub projects: Vec<CrossRepoProjectEntry>,
 }
 
-/// Serialize the `fallow impact --format json` envelope.
+/// Serialize the `fallow project impact --format json` envelope.
 ///
 /// # Errors
 ///
@@ -336,7 +317,7 @@ pub fn serialize_impact_json_output(
     Ok(value)
 }
 
-/// Serialize the `fallow impact --all --format json` envelope.
+/// Serialize the `fallow project impact --all --format json` envelope.
 ///
 /// # Errors
 ///
@@ -350,13 +331,95 @@ pub fn serialize_cross_repo_impact_json_output(
     Ok(value)
 }
 
+crate::wire::report_version!(ImpactMutationSchemaVersion);
+
+/// Mutation subcommand executed under `fallow project impact`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "lowercase")]
+pub enum ImpactMutationAction {
+    /// Enabled Impact tracking for the current project.
+    Enable,
+    /// Disabled Impact tracking for the current project.
+    Disable,
+    /// Updated the user-global default for new projects.
+    Default,
+    /// Deleted stored Impact history.
+    Reset,
+}
+
+/// User-global Impact default setting (`on` or `off`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "lowercase")]
+pub enum ImpactDefaultState {
+    /// Record Impact in new projects by default.
+    On,
+    /// Require per-project opt-in for new projects.
+    Off,
+}
+
+/// Scope of a `fallow project impact reset` mutation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "lowercase")]
+pub enum ImpactResetScope {
+    /// Reset only the current project's Impact history.
+    Project,
+    /// Reset Impact history for every project.
+    All,
+}
+
+/// Result of `fallow project impact enable|disable|default|reset --format json`.
+#[derive(Debug, Clone, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[cfg_attr(
+    feature = "schema",
+    schemars(title = "fallow project impact enable|disable|default|reset --format json")
+)]
+pub struct ImpactMutationOutput {
+    /// Output-shape version for this mutation result; currently `1`.
+    pub schema_version: ImpactMutationSchemaVersion,
+    /// Mutation subcommand that ran.
+    pub action: ImpactMutationAction,
+    /// Effective enabled state after `enable`, `disable`, or `default`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    /// Whether the effective setting changed (`enable`, `disable`, `default`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changed: Option<bool>,
+    /// User-global default setting after `default` (`"on"` or `"off"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default: Option<ImpactDefaultState>,
+    /// Scope of `reset` (`"project"` or `"all"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<ImpactResetScope>,
+    /// Whether `reset` removed any stored Impact history.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub removed: Option<bool>,
+}
+
+/// Serialize the `fallow project impact enable|disable|default|reset --format json` envelope.
+///
+/// # Errors
+///
+/// Returns a serde error when the mutation result cannot be converted to JSON.
+pub fn serialize_impact_mutation_json_output(
+    output: ImpactMutationOutput,
+    analysis_run_id: Option<&str>,
+) -> Result<serde_json::Value, serde_json::Error> {
+    let mut value = serialize_named_json_output(output, "impact")?;
+    attach_telemetry_meta(&mut value, analysis_run_id);
+    Ok(value)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn impact_report() -> ImpactReport {
         ImpactReport {
-            schema_version: ImpactReportSchemaVersion::V2,
+            schema_version: ImpactReportSchemaVersion::V1,
             enabled: true,
             enabled_source: EnabledSource::Project,
             record_count: 0,
@@ -385,14 +448,14 @@ mod tests {
             .expect("impact report should serialize");
 
         assert_eq!(value["kind"], "impact");
-        assert_eq!(value["schema_version"], "2");
+        assert_eq!(value["schema_version"], 1);
         assert_eq!(value["_meta"]["telemetry"]["analysis_run_id"], "run-1");
     }
 
     #[test]
     fn cross_repo_impact_json_output_uses_named_root_contract() {
         let report = CrossRepoImpactReport {
-            schema_version: CrossRepoImpactSchemaVersion::V2,
+            schema_version: CrossRepoImpactSchemaVersion::V1,
             project_count: 1,
             tracked_count: 1,
             unreadable_count: 0,
@@ -409,8 +472,34 @@ mod tests {
             .expect("cross-repo impact report should serialize");
 
         assert_eq!(value["kind"], "impact-cross-repo");
-        assert_eq!(value["schema_version"], "2");
+        assert_eq!(value["schema_version"], 1);
         assert_eq!(value["project_count"], 1);
         assert_eq!(value["_meta"]["telemetry"]["analysis_run_id"], "run-2");
+    }
+
+    #[test]
+    fn impact_mutation_envelope_sets_kind_protocol_and_schema_version() {
+        let value = serialize_impact_mutation_json_output(
+            ImpactMutationOutput {
+                schema_version: ImpactMutationSchemaVersion::V1,
+                action: ImpactMutationAction::Enable,
+                enabled: Some(true),
+                changed: Some(true),
+                default: None,
+                scope: None,
+                removed: None,
+            },
+            None,
+        )
+        .expect("impact mutation output should serialize");
+        assert_eq!(value["kind"], "impact");
+        assert!(value["protocol_version"].is_u64());
+        assert_eq!(value["schema_version"], 1);
+        assert_eq!(value["action"], "enable");
+        assert_eq!(value["enabled"], true);
+        assert_eq!(value["changed"], true);
+        assert!(value.get("default").is_none());
+        assert!(value.get("scope").is_none());
+        assert!(value.get("removed").is_none());
     }
 }

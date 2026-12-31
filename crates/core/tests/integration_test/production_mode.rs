@@ -3,6 +3,7 @@ use fallow_config::{FallowConfig, OutputFormat, RulesConfig};
 
 fn create_production_config(root: std::path::PathBuf) -> fallow_config::ResolvedConfig {
     FallowConfig {
+        shared_state_allowlist: Vec::new(),
         type_aware: fallow_config::TypeAwareConfig::default(),
         schema: None,
         minimum_version: None,
@@ -10,6 +11,7 @@ fn create_production_config(root: std::path::PathBuf) -> fallow_config::Resolved
         entry: vec![],
         support_entry: vec![],
         ignore_patterns: vec![],
+        ignore_workspaces: vec![],
         ignore_findings: vec![],
         framework: vec![],
         workspaces: None,
@@ -21,12 +23,15 @@ fn create_production_config(root: std::path::PathBuf) -> fallow_config::Resolved
         ignore_catalog_references: vec![],
         ignore_dependency_overrides: vec![],
         ignore_exports_used_in_file: fallow_config::IgnoreExportsUsedInFileConfig::default(),
+        keep_export_tags: fallow_config::KeepExportTags::default(),
         used_class_members: vec![],
         ignore_decorators: vec![],
         unused_component_props: fallow_config::UnusedComponentPropsConfig::default(),
         circular_dependencies: fallow_config::CircularDependenciesConfig::default(),
         effect: fallow_config::EffectConfig::default(),
-        duplicates: fallow_config::DuplicatesConfig::default(),
+        test_only_exports: fallow_config::TestOnlyExportsConfig::default(),
+        low_signal_tests: fallow_config::LowSignalTestsConfig::default(),
+        duplication: fallow_config::DuplicationConfig::default(),
         similar_code: fallow_config::SimilarCodeConfig::default(),
         mutation: fallow_config::MutationConfig::default(),
         health: fallow_config::HealthConfig::default(),
@@ -35,11 +40,13 @@ fn create_production_config(root: std::path::PathBuf) -> fallow_config::Resolved
         production: true.into(),
         plugins: vec![],
         rule_packs: vec![],
+        banned_dependencies: fallow_config::BannedDependenciesConfig::default(),
         dynamically_loaded: vec![],
+        contract_consumers: vec![],
         markup_extensions: vec![],
         overrides: vec![],
-        regression: None,
         audit: fallow_config::AuditConfig::default(),
+        baselines: fallow_config::BaselinesConfig::default(),
         codeowners: None,
         public_packages: vec![],
         flags: fallow_config::FlagsConfig::default(),
@@ -50,8 +57,13 @@ fn create_production_config(root: std::path::PathBuf) -> fallow_config::Resolved
         include_entry_exports: false,
         show_cascade: false,
         auto_imports: false,
+        credit_merged_namespaces: false,
         fail_on_parse_error: false,
         cache: fallow_config::CacheConfig::default(),
+        paths: fallow_config::ConfigPaths::default(),
+        outside_keys: fallow_config::OutsideKeys::default(),
+        production_sources: fallow_config::ProductionSources::default(),
+        code: None,
     }
     .resolve(root, OutputFormat::Human, 4, true, true, None)
 }
@@ -60,7 +72,7 @@ fn create_production_config(root: std::path::PathBuf) -> fallow_config::Resolved
 fn production_mode_excludes_test_files() {
     let root = fixture_path("production-mode");
     let config = create_production_config(root);
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    let results = crate::run(&config).expect("analysis should succeed");
 
     let all_file_names: Vec<String> = results
         .unused_files
@@ -85,7 +97,7 @@ fn production_mode_excludes_test_files() {
 fn production_mode_disables_dev_dependency_checking() {
     let root = fixture_path("production-mode");
     let config = create_production_config(root);
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    let results = crate::run(&config).expect("analysis should succeed");
 
     assert!(
         results.unused_dev_dependencies.is_empty(),
@@ -102,7 +114,7 @@ fn production_mode_disables_dev_dependency_checking() {
 fn production_mode_still_detects_unused_exports() {
     let root = fixture_path("production-mode");
     let config = create_production_config(root);
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    let results = crate::run(&config).expect("analysis should succeed");
 
     let unused_export_names: Vec<&str> = results
         .unused_exports
@@ -120,7 +132,7 @@ fn production_mode_still_detects_unused_exports() {
 fn production_mode_does_not_exclude_nested_config_files() {
     let root = fixture_path("angular-production-config");
     let config = create_production_config(root);
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    let results = crate::run(&config).expect("analysis should succeed");
 
     let unused_file_names: Vec<String> = results
         .unused_files
@@ -149,7 +161,7 @@ fn production_mode_does_not_exclude_nested_config_files() {
 fn non_production_mode_includes_test_files() {
     let root = fixture_path("production-mode");
     let config = create_config(root);
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    let results = crate::run(&config).expect("analysis should succeed");
 
     let unused_file_names: Vec<String> = results
         .unused_files
@@ -174,7 +186,7 @@ fn non_production_mode_includes_test_files() {
 fn production_mode_still_parses_vite_config_aliases() {
     let root = fixture_path("vite-alias-project");
     let config = create_production_config(root);
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    let results = crate::run(&config).expect("analysis should succeed");
 
     let unresolved_specs: Vec<&str> = results
         .unresolved_imports
@@ -192,7 +204,7 @@ fn production_mode_still_parses_vite_config_aliases() {
 fn production_mode_resolves_solution_style_tsconfig_paths() {
     let root = fixture_path("vite-solution-tsconfig-paths");
     let config = create_production_config(root);
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    let results = crate::run(&config).expect("analysis should succeed");
 
     let unresolved_specs: Vec<&str> = results
         .unresolved_imports
@@ -238,7 +250,7 @@ fn analyze_project_honors_per_analysis_dead_code_production() {
     std::fs::write(root.join("src/utils.test.ts"), "export const dead = 1;\n").unwrap();
     std::fs::write(
         root.join(".fallowrc.json"),
-        r#"{"production":{"deadCode":true,"health":false,"dupes":false}}"#,
+        r#"{"production":{"deadCode":true,"health":false,"duplication":false}}"#,
     )
     .unwrap();
 
@@ -250,7 +262,7 @@ fn analyze_project_honors_per_analysis_dead_code_production() {
         .for_analysis(fallow_config::ProductionAnalysis::DeadCode)
         .into();
     let config = loaded.resolve(root.to_path_buf(), OutputFormat::Human, 4, true, true, None);
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    let results = crate::run(&config).expect("analysis should succeed");
 
     let unused_file_names: Vec<String> = results
         .unused_files
@@ -278,7 +290,7 @@ fn analyze_project_honors_per_analysis_dead_code_production() {
 fn production_mode_does_not_follow_indirection_into_filtered_scripts() {
     let root = fixture_path("production-script-indirection");
     let config = create_production_config(root);
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    let results = crate::run(&config).expect("analysis should succeed");
 
     let unused: Vec<&str> = results
         .unused_dependencies
@@ -305,7 +317,7 @@ fn production_mode_does_not_follow_indirection_into_filtered_scripts() {
 fn non_production_mode_follows_indirection_into_dev_scripts() {
     let root = fixture_path("production-script-indirection");
     let config = create_config(root);
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    let results = crate::run(&config).expect("analysis should succeed");
 
     let unused: Vec<&str> = results
         .unused_dependencies

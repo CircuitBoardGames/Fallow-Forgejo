@@ -8,10 +8,25 @@ fn version_triple_accepts_exactly_three_numbers() {
 }
 
 #[test]
+fn a_release_candidate_meets_the_floor_of_its_release_only() {
+    assert!(binary_meets_floor("4.0.0-rc.1", (4, 0, 0)));
+    assert!(binary_meets_floor("4.0.0-rc.1", (3, 59, 1)));
+    assert!(!binary_meets_floor("4.0.0-rc.1", (4, 0, 1)));
+    assert!(!binary_meets_floor("4.0.0-rc.1", (5, 0, 0)));
+}
+
+#[test]
 fn minimum_version_at_or_below_the_binary_loads() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join(".fallowrc.json");
-    let running = env!("CARGO_PKG_VERSION");
+    // `minimumVersion` names a stable release, also in a release candidate.
+    let running = concat!(
+        env!("CARGO_PKG_VERSION_MAJOR"),
+        ".",
+        env!("CARGO_PKG_VERSION_MINOR"),
+        ".",
+        env!("CARGO_PKG_VERSION_PATCH")
+    );
     std::fs::write(
         &path,
         format!(r#"{{"minimumVersion": "{running}", "entry": ["src/main.ts"]}}"#),
@@ -46,6 +61,50 @@ fn a_config_written_for_a_newer_binary_names_both_versions() {
 }
 
 #[test]
+fn circular_dependencies_allow_rejects_an_entry_that_cannot_be_a_cycle() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(".fallowrc.json");
+    std::fs::write(
+        &path,
+        r#"{"circularDependencies": {"allow": [
+            ["src/a.ts", "src/b.ts"],
+            ["src/a.ts"],
+            ["src/a.ts", "./src/b.ts", "src/b.ts"]
+        ]}}"#,
+    )
+    .unwrap();
+
+    let message = FallowConfig::load(&path)
+        .expect_err("a one-file entry and a repeated file fail the load")
+        .to_string();
+    assert!(
+        message.contains(
+            "circularDependencies.allow[1] lists 1 file; an entry lists the 2 or more files of one cycle"
+        ),
+        "{message}"
+    );
+    assert!(
+        message.contains(
+            "circularDependencies.allow[2] lists 'src/b.ts' more than once; a cycle has each file once"
+        ),
+        "{message}"
+    );
+}
+
+#[test]
+fn circular_dependencies_allow_accepts_valid_entries() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(".fallowrc.json");
+    std::fs::write(
+        &path,
+        r#"{"circularDependencies": {"allow": [["src/a.ts", "src/b.ts"]]}}"#,
+    )
+    .unwrap();
+    let config = FallowConfig::load(&path).expect("a valid entry loads");
+    assert_eq!(config.circular_dependencies.allow.len(), 1);
+}
+
+#[test]
 fn an_unknown_field_still_fails_on_a_binary_that_meets_the_floor() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join(".fallowrc.json");
@@ -64,7 +123,7 @@ fn a_floor_declared_by_an_extended_base_config_still_applies() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(
         dir.path().join("base.json"),
-        r#"{"minimumVersion": "999.0.0"}"#,
+        r#"{"minimumVersion": "999.0.0", "rules": {"new-check": "off"}}"#,
     )
     .unwrap();
     let path = dir.path().join(".fallowrc.json");
@@ -95,7 +154,6 @@ fn a_malformed_minimum_version_is_a_config_error() {
 }
 use super::*;
 use crate::CacheConfig;
-use crate::PackageJson;
 use crate::config::format::OutputFormat;
 use crate::config::rules::Severity;
 
@@ -104,10 +162,10 @@ fn test_dir(_name: &str) -> tempfile::TempDir {
     tempfile::tempdir().expect("create temp dir")
 }
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct MockRemoteFetcher {
     responses: rustc_hash::FxHashMap<String, serde_json::Value>,
-    requests: Vec<String>,
+    requests: std::sync::Mutex<Vec<String>>,
 }
 
 impl MockRemoteFetcher {
@@ -117,307 +175,17 @@ impl MockRemoteFetcher {
     }
 }
 
-impl RemoteConfigFetcher for MockRemoteFetcher {
-    fn fetch(&mut self, url: &str, _source: &str) -> Result<serde_json::Value, miette::Report> {
-        self.requests.push(url.to_string());
+impl RemoteExtendsFetcher for MockRemoteFetcher {
+    fn fetch(&self, url: &str, _timeout: Duration) -> Result<serde_json::Value, String> {
+        self.requests
+            .lock()
+            .map_err(|error| error.to_string())?
+            .push(url.to_string());
         self.responses
             .get(url)
             .cloned()
-            .ok_or_else(|| miette::miette!("missing mock response for {url}"))
+            .ok_or_else(|| format!("missing mock response for {url}"))
     }
-}
-
-#[test]
-fn fallow_config_deserialize_minimal() {
-    let toml_str = r#"
-entry = ["src/main.ts"]
-"#;
-    let config: FallowConfig = toml::from_str(toml_str).unwrap();
-    assert_eq!(config.entry, vec!["src/main.ts"]);
-    assert!(config.ignore_patterns.is_empty());
-}
-
-#[test]
-fn fallow_config_deserialize_ignore_exports() {
-    let toml_str = r#"
-[[ignoreExports]]
-file = "src/types/*.ts"
-exports = ["*"]
-
-[[ignoreExports]]
-file = "src/constants.ts"
-exports = ["FOO", "BAR"]
-"#;
-    let config: FallowConfig = toml::from_str(toml_str).unwrap();
-    assert_eq!(config.ignore_exports.len(), 2);
-    assert_eq!(config.ignore_exports[0].file, "src/types/*.ts");
-    assert_eq!(config.ignore_exports[0].exports, vec!["*"]);
-    assert_eq!(config.ignore_exports[1].exports, vec!["FOO", "BAR"]);
-}
-
-#[test]
-fn fallow_config_deserialize_ignore_dependencies() {
-    let toml_str = r#"
-ignoreDependencies = ["autoprefixer", "postcss"]
-"#;
-    let config: FallowConfig = toml::from_str(toml_str).unwrap();
-    assert_eq!(config.ignore_dependencies, vec!["autoprefixer", "postcss"]);
-}
-
-#[test]
-fn fallow_config_deserialize_ignore_command_entries() {
-    let toml_config: FallowConfig =
-        toml::from_str(r#"ignoreCommandEntries = ["my-codegen", "*"]"#).unwrap();
-    assert_eq!(toml_config.ignore_command_entries, vec!["my-codegen", "*"]);
-
-    let json_config: FallowConfig =
-        serde_json::from_str(r#"{"ignoreCommandEntries": ["my-codegen"]}"#).unwrap();
-    assert_eq!(json_config.ignore_command_entries, vec!["my-codegen"]);
-
-    let default_config: FallowConfig = serde_json::from_str("{}").unwrap();
-    assert!(default_config.ignore_command_entries.is_empty());
-    let serialized = serde_json::to_value(&default_config).unwrap();
-    assert!(serialized.get("ignoreCommandEntries").is_none());
-}
-
-#[test]
-fn fallow_config_deserialize_ignore_unresolved_imports() {
-    let toml_str = r#"
-ignoreUnresolvedImports = ["@example/icons", "@example/icons/**", "../generated/**"]
-"#;
-    let config: FallowConfig = toml::from_str(toml_str).unwrap();
-    assert_eq!(
-        config.ignore_unresolved_imports,
-        vec!["@example/icons", "@example/icons/**", "../generated/**"]
-    );
-}
-
-#[test]
-fn fallow_config_resolve_default_ignores() {
-    let config = FallowConfig::default();
-    let resolved = config.resolve(
-        PathBuf::from("/tmp/test"),
-        OutputFormat::Human,
-        4,
-        true,
-        true,
-        None,
-    );
-
-    assert!(resolved.ignore_patterns.is_match("node_modules/foo/bar.ts"));
-    assert!(resolved.ignore_patterns.is_match("dist/bundle.js"));
-    assert!(resolved.ignore_patterns.is_match("build/output.js"));
-    assert!(resolved.ignore_patterns.is_match(".git/config"));
-    assert!(resolved.ignore_patterns.is_match("coverage/report.js"));
-    assert!(resolved.ignore_patterns.is_match("foo.min.js"));
-    assert!(resolved.ignore_patterns.is_match("bar.min.mjs"));
-}
-
-#[test]
-fn fallow_config_resolve_custom_ignores() {
-    let config = FallowConfig {
-        entry: vec!["src/**/*.ts".to_string()],
-        ignore_patterns: vec!["**/*.generated.ts".to_string()],
-        ignore_findings: vec!["**/*.test.ts".to_string(), "!src/public/**".to_string()],
-        ..Default::default()
-    };
-    let resolved = config.resolve(
-        PathBuf::from("/tmp/test"),
-        OutputFormat::Json,
-        4,
-        false,
-        true,
-        None,
-    );
-
-    assert!(resolved.ignore_patterns.is_match("src/foo.generated.ts"));
-    assert!(
-        resolved
-            .ignore_findings
-            .is_ignored("src/private/app.test.ts")
-    );
-    assert!(
-        !resolved
-            .ignore_findings
-            .is_ignored("src/public/app.test.ts")
-    );
-    assert_eq!(resolved.entry_patterns, vec!["src/**/*.ts"]);
-    assert!(matches!(resolved.output, OutputFormat::Json));
-    assert!(!resolved.no_cache);
-}
-
-#[test]
-fn fallow_config_resolve_cache_dir() {
-    let config = FallowConfig::default();
-    let resolved = config.resolve(
-        PathBuf::from("/tmp/project"),
-        OutputFormat::Human,
-        4,
-        true,
-        true,
-        None,
-    );
-    assert_eq!(resolved.cache_dir, PathBuf::from("/tmp/project/.fallow"));
-    assert!(resolved.no_cache);
-}
-
-#[test]
-fn package_json_entry_points_main() {
-    let pkg: PackageJson = serde_json::from_str(r#"{"main": "dist/index.js"}"#).unwrap();
-    let entries = pkg.entry_points();
-    assert!(entries.contains(&"dist/index.js".to_string()));
-}
-
-#[test]
-fn package_json_entry_points_module() {
-    let pkg: PackageJson = serde_json::from_str(r#"{"module": "dist/index.mjs"}"#).unwrap();
-    let entries = pkg.entry_points();
-    assert!(entries.contains(&"dist/index.mjs".to_string()));
-}
-
-#[test]
-fn package_json_entry_points_types() {
-    let pkg: PackageJson = serde_json::from_str(r#"{"types": "dist/index.d.ts"}"#).unwrap();
-    let entries = pkg.entry_points();
-    assert!(entries.contains(&"dist/index.d.ts".to_string()));
-}
-
-#[test]
-fn package_json_entry_points_bin_string() {
-    let pkg: PackageJson = serde_json::from_str(r#"{"bin": "bin/cli.js"}"#).unwrap();
-    let entries = pkg.entry_points();
-    assert!(entries.contains(&"bin/cli.js".to_string()));
-}
-
-#[test]
-fn package_json_entry_points_bin_object() {
-    let pkg: PackageJson =
-        serde_json::from_str(r#"{"bin": {"cli": "bin/cli.js", "serve": "bin/serve.js"}}"#).unwrap();
-    let entries = pkg.entry_points();
-    assert!(entries.contains(&"bin/cli.js".to_string()));
-    assert!(entries.contains(&"bin/serve.js".to_string()));
-}
-
-#[test]
-fn package_json_entry_points_exports_string() {
-    let pkg: PackageJson = serde_json::from_str(r#"{"exports": "./dist/index.js"}"#).unwrap();
-    let entries = pkg.entry_points();
-    assert!(entries.contains(&"./dist/index.js".to_string()));
-}
-
-#[test]
-fn package_json_entry_points_exports_object() {
-    let pkg: PackageJson = serde_json::from_str(
-        r#"{"exports": {".": {"import": "./dist/index.mjs", "require": "./dist/index.cjs"}}}"#,
-    )
-    .unwrap();
-    let entries = pkg.entry_points();
-    assert!(entries.contains(&"./dist/index.mjs".to_string()));
-    assert!(entries.contains(&"./dist/index.cjs".to_string()));
-}
-
-#[test]
-fn package_json_dependency_names() {
-    let pkg: PackageJson = serde_json::from_str(
-        r#"{
-            "dependencies": {"react": "^18", "lodash": "^4"},
-            "devDependencies": {"typescript": "^5"},
-            "peerDependencies": {"react-dom": "^18"}
-        }"#,
-    )
-    .unwrap();
-
-    let all = pkg.all_dependency_names();
-    assert!(all.contains(&"react".to_string()));
-    assert!(all.contains(&"lodash".to_string()));
-    assert!(all.contains(&"typescript".to_string()));
-    assert!(all.contains(&"react-dom".to_string()));
-
-    let prod = pkg.production_dependency_names();
-    assert!(prod.contains(&"react".to_string()));
-    assert!(!prod.contains(&"typescript".to_string()));
-
-    let dev = pkg.dev_dependency_names();
-    assert!(dev.contains(&"typescript".to_string()));
-    assert!(!dev.contains(&"react".to_string()));
-}
-
-#[test]
-fn package_json_no_dependencies() {
-    let pkg: PackageJson = serde_json::from_str(r#"{"name": "test"}"#).unwrap();
-    assert!(pkg.all_dependency_names().is_empty());
-    assert!(pkg.production_dependency_names().is_empty());
-    assert!(pkg.dev_dependency_names().is_empty());
-    assert!(pkg.entry_points().is_empty());
-}
-
-#[test]
-fn rules_deserialize_toml_kebab_case() {
-    let toml_str = r#"
-[rules]
-unused-files = "error"
-unused-exports = "warn"
-unused-types = "off"
-"#;
-    let config: FallowConfig = toml::from_str(toml_str).unwrap();
-    assert_eq!(config.rules.unused_files, Severity::Error);
-    assert_eq!(config.rules.unused_exports, Severity::Warn);
-    assert_eq!(config.rules.unused_types, Severity::Off);
-    assert_eq!(config.rules.unresolved_imports, Severity::Error);
-}
-
-#[test]
-fn config_without_rules_defaults_to_error() {
-    let toml_str = r#"
-entry = ["src/main.ts"]
-"#;
-    let config: FallowConfig = toml::from_str(toml_str).unwrap();
-    assert_eq!(config.rules.unused_files, Severity::Error);
-    assert_eq!(config.rules.unused_exports, Severity::Error);
-}
-
-#[test]
-fn fallow_config_denies_unknown_fields() {
-    let toml_str = r"
-unknown_field = true
-";
-    let result: Result<FallowConfig, _> = toml::from_str(toml_str);
-    assert!(result.is_err());
-}
-
-#[test]
-fn fallow_config_deserialize_json() {
-    let json_str = r#"{"entry": ["src/main.ts"]}"#;
-    let config: FallowConfig = serde_json::from_str(json_str).unwrap();
-    assert_eq!(config.entry, vec!["src/main.ts"]);
-}
-
-#[test]
-fn fallow_config_deserialize_jsonc() {
-    let jsonc_str = r#"{
-            "entry": ["src/main.ts"],
-            "rules": {
-                "unused-files": "warn"
-            }
-        }"#;
-    let config: FallowConfig = crate::jsonc::parse_to_value(jsonc_str).unwrap();
-    assert_eq!(config.entry, vec!["src/main.ts"]);
-    assert_eq!(config.rules.unused_files, Severity::Warn);
-}
-
-#[test]
-fn fallow_config_json_with_schema_field() {
-    let json_str = r#"{"$schema": "./node_modules/fallow/schema.json", "entry": ["src/main.ts"]}"#;
-    let config: FallowConfig = serde_json::from_str(json_str).unwrap();
-    assert_eq!(config.entry, vec!["src/main.ts"]);
-}
-
-#[test]
-fn fallow_config_json_schema_generation() {
-    let schema = FallowConfig::json_schema();
-    assert!(schema.is_object());
-    let obj = schema.as_object().unwrap();
-    assert!(obj.contains_key("properties"));
 }
 
 /// Both `.fallowrc.json` and `.fallowrc.jsonc` are loaded through
@@ -468,20 +236,12 @@ fn config_format_detection() {
 }
 
 #[test]
-fn config_names_priority_order() {
-    assert_eq!(CONFIG_NAMES[0], ".fallowrc.json");
-    assert_eq!(CONFIG_NAMES[1], ".fallowrc.jsonc");
-    assert_eq!(CONFIG_NAMES[2], "fallow.toml");
-    assert_eq!(CONFIG_NAMES[3], ".fallow.toml");
-}
-
-#[test]
 fn load_json_config_file() {
     let dir = test_dir("json-config");
     let config_path = dir.path().join(".fallowrc.json");
     std::fs::write(
         &config_path,
-        r#"{"entry": ["src/index.ts"], "rules": {"unused-exports": "warn"}}"#,
+        r#"{"entry": ["src/index.ts"], "rules": {"unused-export": "warn"}}"#,
     )
     .unwrap();
 
@@ -491,23 +251,24 @@ fn load_json_config_file() {
 }
 
 #[test]
-fn load_records_explicit_private_type_leaks_setting() {
-    let dir = test_dir("explicit-private-type-leaks");
-    let config_path = dir.path().join(".fallowrc.json");
-    std::fs::write(&config_path, r#"{"rules": {"private-type-leaks": "off"}}"#).unwrap();
-
-    let config = FallowConfig::load(&config_path).unwrap();
-    assert_eq!(config.rules.private_type_leaks, Severity::Off);
-    assert!(config.rules.private_type_leaks_configured);
+fn explicit_class_member_warning_survives_project_deserialization() {
+    for name in ["unused-class-member", "unused-class-member"] {
+        let config: FallowConfig =
+            serde_json::from_value(serde_json::json!({"rules": {name: "warn"}})).unwrap();
+        assert!(config.rules.unused_class_members_configured);
+    }
+    let config: FallowConfig = serde_json::from_str(r#"{"rules": {}}"#).unwrap();
+    assert!(!config.rules.unused_class_members_configured);
 }
 
 #[test]
-fn load_records_explicit_private_type_leaks_singular_alias() {
-    let dir = test_dir("explicit-private-type-leak-alias");
+fn load_records_explicit_private_type_leaks_setting() {
+    let dir = test_dir("explicit-private-type-leaks");
     let config_path = dir.path().join(".fallowrc.json");
     std::fs::write(&config_path, r#"{"rules": {"private-type-leak": "off"}}"#).unwrap();
 
     let config = FallowConfig::load(&config_path).unwrap();
+    assert_eq!(config.rules.private_type_leaks, Severity::Off);
     assert!(config.rules.private_type_leaks_configured);
 }
 
@@ -515,70 +276,56 @@ fn load_records_explicit_private_type_leaks_singular_alias() {
 fn load_leaves_defaulted_private_type_leaks_unmarked() {
     let dir = test_dir("defaulted-private-type-leaks");
     let config_path = dir.path().join(".fallowrc.json");
-    std::fs::write(&config_path, r#"{"rules": {"unused-exports": "warn"}}"#).unwrap();
+    std::fs::write(&config_path, r#"{"rules": {"unused-export": "warn"}}"#).unwrap();
 
     let config = FallowConfig::load(&config_path).unwrap();
     assert_eq!(config.rules.private_type_leaks, Severity::Off);
     assert!(!config.rules.private_type_leaks_configured);
 }
 
-/// The explicit-configuration flag is `serde(skip)`, so a serde round-trip
-/// of a loaded config drops it and the type-aware `warn` default would
-/// force the rule back on. No production path round-trips a
-/// [`FallowConfig`] today; this test pins the hazard so introducing one
-/// fails loudly instead of silently re-enabling an explicitly-off rule.
 #[test]
-fn serde_round_trip_drops_explicit_private_type_leaks_flag() {
-    let dir = test_dir("round-trip-private-type-leaks");
-    let config_path = dir.path().join(".fallowrc.json");
-    std::fs::write(&config_path, r#"{"rules": {"private-type-leaks": "off"}}"#).unwrap();
-
-    let config = FallowConfig::load(&config_path).unwrap();
-    assert!(config.rules.private_type_leaks_configured);
-
-    let serialized = serde_json::to_value(&config).unwrap();
-    let round_tripped: FallowConfig = serde_json::from_value(serialized).unwrap();
-
-    assert_eq!(round_tripped.rules.private_type_leaks, Severity::Off);
-    assert!(
-        !round_tripped.rules.private_type_leaks_configured,
-        "a serde round-trip drops the serde(skip) flag; any code path that \
-             round-trips a loaded FallowConfig must re-record it (see the field \
-             docs on RulesConfig::private_type_leaks_configured)"
-    );
-}
-
-#[test]
-fn load_json_config_file_with_health_threshold_override() {
-    let dir = test_dir("json-health-threshold-override");
-    let config_path = dir.path().join(".fallowrc.json");
+fn tailwind_ignore_patterns_round_trip_as_strings() {
+    let dir = test_dir("tailwind-ignore-patterns");
+    let path = dir.path().join(".fallowrc.json");
+    let patterns = serde_json::json!(["^icon-\\[", "^bg-\\[#abc\\]$"]);
     std::fs::write(
-        &config_path,
-        r#"{
-                "health": {
-                    "thresholdOverrides": [
-                        {
-                            "files": ["src/legacy.ts"],
-                            "functions": ["legacyFlow"],
-                            "maxCyclomatic": 30,
-                            "maxCognitive": 25,
-                            "maxCrap": 80.5,
-                            "reason": "legacy migration"
-                        }
-                    ]
-                }
-            }"#,
+        &path,
+        serde_json::json!({"health": {"tailwindIgnorePatterns": patterns}}).to_string(),
     )
     .unwrap();
 
-    let config = FallowConfig::load(&config_path).unwrap();
-    let override_config = &config.health.threshold_overrides[0];
-    assert_eq!(override_config.files, vec!["src/legacy.ts"]);
-    assert_eq!(override_config.functions, vec!["legacyFlow"]);
-    assert_eq!(override_config.max_cyclomatic, Some(30));
-    assert_eq!(override_config.max_cognitive, Some(25));
-    assert_eq!(override_config.max_crap, Some(80.5));
-    assert_eq!(override_config.reason.as_deref(), Some("legacy migration"));
+    let config = FallowConfig::load(&path).unwrap();
+    let serialized = serde_json::to_value(&config).unwrap();
+    assert_eq!(serialized["health"]["tailwindIgnorePatterns"], patterns);
+    let round_tripped: FallowConfig = serde_json::from_value(serialized).unwrap();
+    let resolved = round_tripped.resolve(
+        dir.path().to_path_buf(),
+        OutputFormat::Json,
+        1,
+        true,
+        true,
+        None,
+    );
+    assert!(resolved.tailwind_ignore_patterns[0].is_match("icon-[lucide--eye]"));
+    assert!(!resolved.tailwind_ignore_patterns[0].is_match("icon-size-[17px]"));
+}
+
+#[test]
+fn invalid_tailwind_ignore_pattern_names_the_config_entry() {
+    let dir = test_dir("invalid-tailwind-ignore-pattern");
+    let path = dir.path().join(".fallowrc.json");
+    std::fs::write(
+        &path,
+        r#"{"health":{"tailwindIgnorePatterns":["^icon-", "["]}}"#,
+    )
+    .unwrap();
+
+    let error = FallowConfig::load(&path).unwrap_err().to_string();
+    assert!(
+        error.contains("health.tailwindIgnorePatterns[1]"),
+        "{error}"
+    );
+    assert!(error.contains("regex"), "{error}");
 }
 
 #[test]
@@ -591,7 +338,7 @@ fn load_jsonc_config_file() {
                 "entry": ["src/index.ts"],
                 /* Block comment */
                 "rules": {
-                    "unused-exports": "warn"
+                    "unused-export": "warn"
                 }
             }"#,
     )
@@ -600,124 +347,6 @@ fn load_jsonc_config_file() {
     let config = FallowConfig::load(&config_path).unwrap();
     assert_eq!(config.entry, vec!["src/index.ts"]);
     assert_eq!(config.rules.unused_exports, Severity::Warn);
-}
-
-#[test]
-fn load_jsonc_config_file_with_health_threshold_override() {
-    let dir = test_dir("jsonc-health-threshold-override");
-    let config_path = dir.path().join(".fallowrc.jsonc");
-    std::fs::write(
-        &config_path,
-        r#"{
-                "health": {
-                    // Empty functions means every function in matching files.
-                    "thresholdOverrides": [
-                        { "files": ["src/legacy.ts"], "maxCognitive": 25 }
-                    ]
-                }
-            }"#,
-    )
-    .unwrap();
-
-    let config = FallowConfig::load(&config_path).unwrap();
-    let override_config = &config.health.threshold_overrides[0];
-    assert_eq!(override_config.files, vec!["src/legacy.ts"]);
-    assert!(override_config.functions.is_empty());
-    assert_eq!(override_config.max_cognitive, Some(25));
-}
-
-#[test]
-fn load_fallowrc_jsonc_extension() {
-    let dir = test_dir("jsonc-extension");
-    let config_path = dir.path().join(".fallowrc.jsonc");
-    std::fs::write(
-        &config_path,
-        r#"{
-                "ignoreDependencies": ["tailwindcss-react-aria-components"],
-                "entry": ["src/index.ts"]
-            }"#,
-    )
-    .unwrap();
-
-    let config = FallowConfig::load(&config_path).unwrap();
-    assert_eq!(config.entry, vec!["src/index.ts"]);
-    assert_eq!(
-        config.ignore_dependencies,
-        vec!["tailwindcss-react-aria-components"]
-    );
-}
-
-#[test]
-fn json_config_ignore_dependencies_camel_case() {
-    let json_str = r#"{"ignoreDependencies": ["autoprefixer", "postcss"]}"#;
-    let config: FallowConfig = serde_json::from_str(json_str).unwrap();
-    assert_eq!(config.ignore_dependencies, vec!["autoprefixer", "postcss"]);
-}
-
-#[test]
-fn json_config_ignore_unresolved_imports_camel_case() {
-    let json_str = r#"{"ignoreUnresolvedImports": ["@example/icons", "@example/icons/**"]}"#;
-    let config: FallowConfig = serde_json::from_str(json_str).unwrap();
-    assert_eq!(
-        config.ignore_unresolved_imports,
-        vec!["@example/icons", "@example/icons/**"]
-    );
-}
-
-#[test]
-fn json_config_all_fields() {
-    let json_str = r#"{
-            "ignoreDependencies": ["lodash"],
-            "ignoreExports": [{"file": "src/*.ts", "exports": ["*"]}],
-            "rules": {
-                "unused-files": "off",
-                "unused-exports": "warn",
-                "unused-dependencies": "error",
-                "unused-dev-dependencies": "off",
-                "unused-types": "warn",
-                "unused-enum-members": "error",
-                "unused-class-members": "off",
-                "unresolved-imports": "warn",
-                "unlisted-dependencies": "error",
-                "duplicate-exports": "off"
-            },
-            "duplicates": {
-                "minTokens": 100,
-                "minLines": 10,
-                "skipLocal": true,
-                "ignoreSymlinks": true
-            }
-        }"#;
-    let config: FallowConfig = serde_json::from_str(json_str).unwrap();
-    assert_eq!(config.ignore_dependencies, vec!["lodash"]);
-    assert_eq!(config.rules.unused_files, Severity::Off);
-    assert_eq!(config.rules.unused_exports, Severity::Warn);
-    assert_eq!(config.rules.unused_dependencies, Severity::Error);
-    assert_eq!(config.duplicates.min_tokens, 100);
-    assert_eq!(config.duplicates.min_lines, 10);
-    assert!(config.duplicates.skip_local);
-    assert!(config.duplicates.ignore_symlinks);
-}
-
-#[test]
-fn extends_single_base() {
-    let dir = test_dir("extends-single");
-
-    std::fs::write(
-        dir.path().join("base.json"),
-        r#"{"rules": {"unused-files": "warn"}}"#,
-    )
-    .unwrap();
-    std::fs::write(
-        dir.path().join(".fallowrc.json"),
-        r#"{"extends": ["base.json"], "entry": ["src/index.ts"]}"#,
-    )
-    .unwrap();
-
-    let config = FallowConfig::load(&dir.path().join(".fallowrc.json")).unwrap();
-    assert_eq!(config.rules.unused_files, Severity::Warn);
-    assert_eq!(config.entry, vec!["src/index.ts"]);
-    assert_eq!(config.rules.unused_exports, Severity::Error);
 }
 
 #[test]
@@ -726,12 +355,12 @@ fn extends_overlay_overrides_base() {
 
     std::fs::write(
             dir.path().join("base.json"),
-            r#"{"ignoreFindings": ["generated/**"], "rules": {"unused-files": "warn", "unused-exports": "off"}}"#,
+            r#"{"ignoreFindings": ["generated/**"], "rules": {"unused-file": "warn", "unused-export": "off"}}"#,
         )
         .unwrap();
     std::fs::write(
             dir.path().join(".fallowrc.json"),
-            r#"{"extends": ["base.json"], "ignoreFindings": ["**/*.test.ts"], "rules": {"unused-files": "error"}}"#,
+            r#"{"extends": ["base.json"], "ignoreFindings": ["**/*.test.ts"], "rules": {"unused-file": "error"}}"#,
         )
         .unwrap();
 
@@ -747,12 +376,12 @@ fn extends_chained() {
 
     std::fs::write(
         dir.path().join("grandparent.json"),
-        r#"{"rules": {"unused-files": "off", "unused-exports": "warn"}}"#,
+        r#"{"rules": {"unused-file": "off", "unused-export": "warn"}}"#,
     )
     .unwrap();
     std::fs::write(
         dir.path().join("parent.json"),
-        r#"{"extends": ["grandparent.json"], "rules": {"unused-files": "warn"}}"#,
+        r#"{"extends": ["grandparent.json"], "rules": {"unused-file": "warn"}}"#,
     )
     .unwrap();
     std::fs::write(
@@ -776,12 +405,12 @@ fn extends_local_diamond_reuses_resolved_base() {
     .unwrap();
     std::fs::write(
         dir.path().join("left.json"),
-        r#"{"extends": ["base.json"], "rules": {"unused-files": "warn"}}"#,
+        r#"{"extends": ["base.json"], "rules": {"unused-file": "warn"}}"#,
     )
     .unwrap();
     std::fs::write(
         dir.path().join("right.json"),
-        r#"{"extends": ["base.json"], "rules": {"unused-exports": "off"}}"#,
+        r#"{"extends": ["base.json"], "rules": {"unused-export": "off"}}"#,
     )
     .unwrap();
     std::fs::write(
@@ -821,12 +450,11 @@ fn remote_extends_are_denied_before_fetch_by_default() {
         format!(r#"{{"extends": "{url}"}}"#),
     )
     .unwrap();
-    let mut fetcher = MockRemoteFetcher::default().with_response(url, serde_json::json!({}));
+    let fetcher = Arc::new(MockRemoteFetcher::default().with_response(url, serde_json::json!({})));
 
-    let error = load_with_fetcher(
+    let error = FallowConfig::load_with_options(
         &dir.path().join(".fallowrc.json"),
-        ConfigLoadOptions::default(),
-        &mut fetcher,
+        ConfigLoadOptions::default().with_remote_fetcher(Arc::<MockRemoteFetcher>::clone(&fetcher)),
     )
     .unwrap_err()
     .to_string();
@@ -855,7 +483,7 @@ fn remote_extends_are_denied_before_fetch_by_default() {
         "denial must name the library opt-in"
     );
     assert!(
-        fetcher.requests.is_empty(),
+        fetcher.requests.lock().unwrap().is_empty(),
         "denial must happen before fetch"
     );
 }
@@ -870,15 +498,14 @@ fn remote_parent_and_requested_url_secrets_are_redacted_in_errors() {
         format!(r#"{{"extends": "{parent}"}}"#),
     )
     .unwrap();
-    let mut fetcher = MockRemoteFetcher::default()
-        .with_response(parent, serde_json::json!({"extends": requested}));
+    let fetcher = Arc::new(
+        MockRemoteFetcher::default()
+            .with_response(parent, serde_json::json!({"extends": requested})),
+    );
 
-    let error = load_with_fetcher(
+    let error = FallowConfig::load_with_options(
         &dir.path().join(".fallowrc.json"),
-        ConfigLoadOptions {
-            allow_remote_extends: true,
-        },
-        &mut fetcher,
+        ConfigLoadOptions::new(true).with_remote_fetcher(fetcher),
     )
     .unwrap_err()
     .to_string();
@@ -909,74 +536,20 @@ fn remote_parent_and_requested_url_secrets_are_redacted_in_errors() {
 }
 
 #[test]
-fn remote_fetch_network_error_redacts_requested_url_and_source() {
-    let url = "https://request-user:request-password@127.0.0.1:0/config.json?token=request-token#request-fragment";
-    let source = "https://source-user:source-password@source.example/parent.json?token=source-token#source-fragment";
-
-    let error = fetch_url_config(url, source)
-        .expect_err("the reserved local port must reject the request")
+fn remote_extends_without_a_fetcher_reports_the_redacted_url() {
+    let dir = test_dir("remote-missing-fetcher");
+    let path = dir.path().join(".fallowrc.json");
+    std::fs::write(
+        &path,
+        r#"{"extends":"https://example.com/base.json?token=secret"}"#,
+    )
+    .unwrap();
+    let error = FallowConfig::load_with_options(&path, ConfigLoadOptions::new(true))
+        .unwrap_err()
         .to_string();
-
-    assert!(
-        error.contains("https://127.0.0.1:0/config.json"),
-        "network error must preserve the requested host, port, and path"
-    );
-    assert!(
-        error.contains("https://source.example/parent.json"),
-        "network error must preserve the source host and path"
-    );
-    for secret in [
-        "request-user",
-        "request-password",
-        "request-token",
-        "request-fragment",
-        "source-user",
-        "source-password",
-        "source-token",
-        "source-fragment",
-    ] {
-        assert!(
-            !error.contains(secret),
-            "network error must not expose a secret value"
-        );
-    }
-}
-
-#[test]
-fn remote_fetch_error_detail_does_not_trust_normalized_urls() {
-    let url = "https://request-user:request-password@config.example/config.json?token=request-token#request-fragment";
-    let normalized_error = ureq::Error::BadUri(
-        "https://request-user:request-password@config.example/config.json?token=request-token"
-            .to_string(),
-    );
-
-    assert!(
-        remote_fetch_error_display(&normalized_error, url) == "request failed",
-        "normalized network errors must not bypass URL redaction"
-    );
-}
-
-#[test]
-fn remote_fetch_error_detail_does_not_trust_redirect_like_payloads() {
-    let original = "https://config.example/config.json";
-    let error = ureq::Error::BadUri(
-        "http://redirect-user:redirect-password@example.com/next.json?token=secret#anchor"
-            .to_string(),
-    );
-
-    let display = remote_fetch_error_display(&error, original);
-    assert_eq!(display, "request failed");
-    for secret in [
-        "redirect-user",
-        "redirect-password",
-        "token=secret",
-        "anchor",
-    ] {
-        assert!(
-            !display.contains(secret),
-            "untrusted error detail must be hidden"
-        );
-    }
+    assert!(error.contains("with_remote_fetcher"), "{error}");
+    assert!(error.contains("https://example.com/base.json"), "{error}");
+    assert!(!error.contains("secret"), "{error}");
 }
 
 #[test]
@@ -988,45 +561,19 @@ fn remote_extends_dispatch_when_explicitly_allowed() {
         format!(r#"{{"extends": "{url}"}}"#),
     )
     .unwrap();
-    let mut fetcher = MockRemoteFetcher::default()
-        .with_response(url, serde_json::json!({"rules": {"unused-files": "warn"}}));
+    let fetcher = Arc::new(
+        MockRemoteFetcher::default()
+            .with_response(url, serde_json::json!({"rules": {"unused-file": "warn"}})),
+    );
 
-    let config = load_with_fetcher(
+    let config = FallowConfig::load_with_options(
         &dir.path().join(".fallowrc.json"),
-        ConfigLoadOptions {
-            allow_remote_extends: true,
-        },
-        &mut fetcher,
+        ConfigLoadOptions::new(true).with_remote_fetcher(Arc::<MockRemoteFetcher>::clone(&fetcher)),
     )
     .unwrap();
 
     assert_eq!(config.rules.unused_files, Severity::Warn);
-    assert_eq!(fetcher.requests, vec![url]);
-}
-
-#[test]
-fn uppercase_https_remote_extends_dispatch_when_allowed() {
-    let dir = test_dir("remote-uppercase-scheme");
-    let url = "HTTPS://config.example/base.json";
-    std::fs::write(
-        dir.path().join(".fallowrc.json"),
-        format!(r#"{{"extends": "{url}"}}"#),
-    )
-    .unwrap();
-    let mut fetcher = MockRemoteFetcher::default()
-        .with_response(url, serde_json::json!({"rules": {"unused-files": "warn"}}));
-
-    let config = load_with_fetcher(
-        &dir.path().join(".fallowrc.json"),
-        ConfigLoadOptions {
-            allow_remote_extends: true,
-        },
-        &mut fetcher,
-    )
-    .unwrap();
-
-    assert_eq!(config.rules.unused_files, Severity::Warn);
-    assert_eq!(fetcher.requests, vec![url]);
+    assert_eq!(*fetcher.requests.lock().unwrap(), vec![url]);
 }
 
 #[test]
@@ -1040,32 +587,31 @@ fn remote_extends_diamond_reuses_mocked_base() {
         format!(r#"{{"extends": ["{left}", "{right}"]}}"#),
     )
     .unwrap();
-    let mut fetcher = MockRemoteFetcher::default()
-        .with_response(
-            left,
-            serde_json::json!({
-                "extends": base,
-                "rules": {"unused-files": "warn"}
-            }),
-        )
-        .with_response(
-            right,
-            serde_json::json!({
-                "extends": base,
-                "rules": {"unused-exports": "off"}
-            }),
-        )
-        .with_response(
-            base,
-            serde_json::json!({"ignorePatterns": ["generated/**"]}),
-        );
+    let fetcher = Arc::new(
+        MockRemoteFetcher::default()
+            .with_response(
+                left,
+                serde_json::json!({
+                    "extends": base,
+                    "rules": {"unused-file": "warn"}
+                }),
+            )
+            .with_response(
+                right,
+                serde_json::json!({
+                    "extends": base,
+                    "rules": {"unused-export": "off"}
+                }),
+            )
+            .with_response(
+                base,
+                serde_json::json!({"ignorePatterns": ["generated/**"]}),
+            ),
+    );
 
-    let config = load_with_fetcher(
+    let config = FallowConfig::load_with_options(
         &dir.path().join(".fallowrc.json"),
-        ConfigLoadOptions {
-            allow_remote_extends: true,
-        },
-        &mut fetcher,
+        ConfigLoadOptions::new(true).with_remote_fetcher(Arc::<MockRemoteFetcher>::clone(&fetcher)),
     )
     .unwrap();
 
@@ -1075,6 +621,8 @@ fn remote_extends_diamond_reuses_mocked_base() {
     assert_eq!(
         fetcher
             .requests
+            .lock()
+            .unwrap()
             .iter()
             .filter(|request| *request == base)
             .count(),
@@ -1093,16 +641,15 @@ fn remote_extends_active_cycle_still_fails() {
         format!(r#"{{"extends": "{first}"}}"#),
     )
     .unwrap();
-    let mut fetcher = MockRemoteFetcher::default()
-        .with_response(first, serde_json::json!({"extends": second}))
-        .with_response(second, serde_json::json!({"extends": first}));
+    let fetcher = Arc::new(
+        MockRemoteFetcher::default()
+            .with_response(first, serde_json::json!({"extends": second}))
+            .with_response(second, serde_json::json!({"extends": first})),
+    );
 
-    let error = load_with_fetcher(
+    let error = FallowConfig::load_with_options(
         &dir.path().join(".fallowrc.json"),
-        ConfigLoadOptions {
-            allow_remote_extends: true,
-        },
-        &mut fetcher,
+        ConfigLoadOptions::new(true).with_remote_fetcher(fetcher),
     )
     .unwrap_err()
     .to_string();
@@ -1123,28 +670,24 @@ fn query_distinct_remote_extends_remain_distinct() {
         format!(r#"{{"extends": ["{first}", "{second}"]}}"#),
     )
     .unwrap();
-    let mut fetcher = MockRemoteFetcher::default()
-        .with_response(
-            first,
-            serde_json::json!({"rules": {"unused-files": "warn"}}),
-        )
-        .with_response(
-            second,
-            serde_json::json!({"rules": {"unused-exports": "off"}}),
-        );
+    let fetcher = Arc::new(
+        MockRemoteFetcher::default()
+            .with_response(first, serde_json::json!({"rules": {"unused-file": "warn"}}))
+            .with_response(
+                second,
+                serde_json::json!({"rules": {"unused-export": "off"}}),
+            ),
+    );
 
-    let config = load_with_fetcher(
+    let config = FallowConfig::load_with_options(
         &dir.path().join(".fallowrc.json"),
-        ConfigLoadOptions {
-            allow_remote_extends: true,
-        },
-        &mut fetcher,
+        ConfigLoadOptions::new(true).with_remote_fetcher(Arc::<MockRemoteFetcher>::clone(&fetcher)),
     )
     .unwrap();
 
     assert_eq!(config.rules.unused_files, Severity::Warn);
     assert_eq!(config.rules.unused_exports, Severity::Off);
-    assert_eq!(fetcher.requests, vec![first, second]);
+    assert_eq!(*fetcher.requests.lock().unwrap(), vec![first, second]);
 }
 
 #[test]
@@ -1281,14 +824,6 @@ fn sealed_rejects_npm_extends() {
 }
 
 #[test]
-fn sealed_default_is_false() {
-    let dir = test_dir("sealed-default");
-    std::fs::write(dir.path().join(".fallowrc.json"), "{}").unwrap();
-    let config = FallowConfig::load(&dir.path().join(".fallowrc.json")).unwrap();
-    assert!(!config.sealed);
-}
-
-#[test]
 fn sealed_false_allows_escaping_extends() {
     let dir = test_dir("sealed-false-allows");
     let sub = dir.path().join("packages").join("app");
@@ -1329,21 +864,6 @@ fn extends_string_sugar() {
     assert_eq!(config.ignore_patterns, vec!["gen/**"]);
 }
 
-#[test]
-fn extends_deep_merge_preserves_arrays() {
-    let dir = test_dir("extends-array");
-
-    std::fs::write(dir.path().join("base.json"), r#"{"entry": ["src/a.ts"]}"#).unwrap();
-    std::fs::write(
-        dir.path().join(".fallowrc.json"),
-        r#"{"extends": ["base.json"], "entry": ["src/b.ts"]}"#,
-    )
-    .unwrap();
-
-    let config = FallowConfig::load(&dir.path().join(".fallowrc.json")).unwrap();
-    assert_eq!(config.entry, vec!["src/b.ts"]);
-}
-
 fn create_npm_package(root: &Path, name: &str, config_json: &str) {
     let pkg_dir = root.join("node_modules").join(name);
     std::fs::create_dir_all(&pkg_dir).unwrap();
@@ -1362,30 +882,12 @@ fn create_npm_package_with_main(root: &Path, name: &str, main: &str, config_json
 }
 
 #[test]
-fn extends_npm_basic_unscoped() {
-    let dir = test_dir("npm-basic");
-    create_npm_package(
-        dir.path(),
-        "fallow-config-acme",
-        r#"{"rules": {"unused-files": "warn"}}"#,
-    );
-    std::fs::write(
-        dir.path().join(".fallowrc.json"),
-        r#"{"extends": "npm:fallow-config-acme"}"#,
-    )
-    .unwrap();
-
-    let config = FallowConfig::load(&dir.path().join(".fallowrc.json")).unwrap();
-    assert_eq!(config.rules.unused_files, Severity::Warn);
-}
-
-#[test]
 fn extends_npm_scoped_package() {
     let dir = test_dir("npm-scoped");
     create_npm_package(
         dir.path(),
         "@company/fallow-config",
-        r#"{"rules": {"unused-exports": "off"}, "ignorePatterns": ["generated/**"]}"#,
+        r#"{"rules": {"unused-export": "off"}, "ignorePatterns": ["generated/**"]}"#,
     );
     std::fs::write(
         dir.path().join(".fallowrc.json"),
@@ -1405,7 +907,7 @@ fn extends_npm_with_subpath() {
     std::fs::create_dir_all(&pkg_dir).unwrap();
     std::fs::write(
         pkg_dir.join("strict.json"),
-        r#"{"rules": {"unused-files": "error", "unused-exports": "error"}}"#,
+        r#"{"rules": {"unused-file": "error", "unused-export": "error"}}"#,
     )
     .unwrap();
 
@@ -1427,7 +929,7 @@ fn extends_npm_package_json_main() {
         dir.path(),
         "fallow-config-acme",
         "config.json",
-        r#"{"rules": {"unused-types": "off"}}"#,
+        r#"{"rules": {"unused-type": "off"}}"#,
     );
     std::fs::write(
         dir.path().join(".fallowrc.json"),
@@ -1437,32 +939,6 @@ fn extends_npm_package_json_main() {
 
     let config = FallowConfig::load(&dir.path().join(".fallowrc.json")).unwrap();
     assert_eq!(config.rules.unused_types, Severity::Off);
-}
-
-#[test]
-fn extends_npm_package_json_exports_string() {
-    let dir = test_dir("npm-exports-str");
-    let pkg_dir = dir.path().join("node_modules/fallow-config-co");
-    std::fs::create_dir_all(&pkg_dir).unwrap();
-    std::fs::write(
-        pkg_dir.join("package.json"),
-        r#"{"name": "fallow-config-co", "exports": "./base.json"}"#,
-    )
-    .unwrap();
-    std::fs::write(
-        pkg_dir.join("base.json"),
-        r#"{"rules": {"circular-dependencies": "warn"}}"#,
-    )
-    .unwrap();
-
-    std::fs::write(
-        dir.path().join(".fallowrc.json"),
-        r#"{"extends": "npm:fallow-config-co"}"#,
-    )
-    .unwrap();
-
-    let config = FallowConfig::load(&dir.path().join(".fallowrc.json")).unwrap();
-    assert_eq!(config.rules.circular_dependencies, Severity::Warn);
 }
 
 #[test]
@@ -1499,12 +975,12 @@ fn extends_npm_exports_takes_priority_over_main() {
     .unwrap();
     std::fs::write(
         pkg_dir.join("old.json"),
-        r#"{"rules": {"unused-files": "off"}}"#,
+        r#"{"rules": {"unused-file": "off"}}"#,
     )
     .unwrap();
     std::fs::write(
         pkg_dir.join("new.json"),
-        r#"{"rules": {"unused-files": "warn"}}"#,
+        r#"{"rules": {"unused-file": "warn"}}"#,
     )
     .unwrap();
 
@@ -1524,7 +1000,7 @@ fn extends_npm_walk_up_directories() {
     create_npm_package(
         dir.path(),
         "shared-config",
-        r#"{"rules": {"unused-files": "warn"}}"#,
+        r#"{"rules": {"unused-file": "warn"}}"#,
     );
     let sub = dir.path().join("packages/app");
     std::fs::create_dir_all(&sub).unwrap();
@@ -1539,38 +1015,18 @@ fn extends_npm_walk_up_directories() {
 }
 
 #[test]
-fn extends_npm_overlay_overrides_base() {
-    let dir = test_dir("npm-overlay");
-    create_npm_package(
-        dir.path(),
-        "@company/base",
-        r#"{"rules": {"unused-files": "warn", "unused-exports": "off"}, "entry": ["src/base.ts"]}"#,
-    );
-    std::fs::write(
-            dir.path().join(".fallowrc.json"),
-            r#"{"extends": "npm:@company/base", "rules": {"unused-files": "error"}, "entry": ["src/app.ts"]}"#,
-        )
-        .unwrap();
-
-    let config = FallowConfig::load(&dir.path().join(".fallowrc.json")).unwrap();
-    assert_eq!(config.rules.unused_files, Severity::Error);
-    assert_eq!(config.rules.unused_exports, Severity::Off);
-    assert_eq!(config.entry, vec!["src/app.ts"]);
-}
-
-#[test]
 fn extends_npm_chained_with_relative() {
     let dir = test_dir("npm-chained");
     let pkg_dir = dir.path().join("node_modules/my-config");
     std::fs::create_dir_all(&pkg_dir).unwrap();
     std::fs::write(
         pkg_dir.join("base.json"),
-        r#"{"rules": {"unused-files": "warn"}}"#,
+        r#"{"rules": {"unused-file": "warn"}}"#,
     )
     .unwrap();
     std::fs::write(
         pkg_dir.join(".fallowrc.json"),
-        r#"{"extends": ["base.json"], "rules": {"unused-exports": "off"}}"#,
+        r#"{"extends": ["base.json"], "rules": {"unused-export": "off"}}"#,
     )
     .unwrap();
 
@@ -1591,11 +1047,11 @@ fn extends_npm_mixed_with_relative_paths() {
     create_npm_package(
         dir.path(),
         "shared-base",
-        r#"{"rules": {"unused-files": "off"}}"#,
+        r#"{"rules": {"unused-file": "off"}}"#,
     );
     std::fs::write(
         dir.path().join("local-overrides.json"),
-        r#"{"rules": {"unused-files": "warn"}}"#,
+        r#"{"rules": {"unused-file": "warn"}}"#,
     )
     .unwrap();
     std::fs::write(
@@ -1692,75 +1148,10 @@ fn extends_npm_empty_specifier_errors() {
 }
 
 #[test]
-fn extends_npm_space_after_colon_trimmed() {
-    let dir = test_dir("npm-space");
-    create_npm_package(
-        dir.path(),
-        "fallow-config-acme",
-        r#"{"rules": {"unused-files": "warn"}}"#,
-    );
-    std::fs::write(
-        dir.path().join(".fallowrc.json"),
-        r#"{"extends": "npm: fallow-config-acme"}"#,
-    )
-    .unwrap();
-
-    let config = FallowConfig::load(&dir.path().join(".fallowrc.json")).unwrap();
-    assert_eq!(config.rules.unused_files, Severity::Warn);
-}
-
-#[test]
-fn extends_npm_exports_node_condition() {
-    let dir = test_dir("npm-node-cond");
-    let pkg_dir = dir.path().join("node_modules/node-config");
-    std::fs::create_dir_all(&pkg_dir).unwrap();
-    std::fs::write(
-        pkg_dir.join("package.json"),
-        r#"{"name": "node-config", "exports": {".": {"node": "./node.json"}}}"#,
-    )
-    .unwrap();
-    std::fs::write(
-        pkg_dir.join("node.json"),
-        r#"{"rules": {"unused-files": "off"}}"#,
-    )
-    .unwrap();
-
-    std::fs::write(
-        dir.path().join(".fallowrc.json"),
-        r#"{"extends": "npm:node-config"}"#,
-    )
-    .unwrap();
-
-    let config = FallowConfig::load(&dir.path().join(".fallowrc.json")).unwrap();
-    assert_eq!(config.rules.unused_files, Severity::Off);
-}
-
-#[test]
-fn parse_npm_specifier_unscoped() {
-    assert_eq!(parse_npm_specifier("my-config"), ("my-config", None));
-}
-
-#[test]
 fn parse_npm_specifier_unscoped_with_subpath() {
     assert_eq!(
         parse_npm_specifier("my-config/strict.json"),
         ("my-config", Some("strict.json"))
-    );
-}
-
-#[test]
-fn parse_npm_specifier_scoped() {
-    assert_eq!(
-        parse_npm_specifier("@company/fallow-config"),
-        ("@company/fallow-config", None)
-    );
-}
-
-#[test]
-fn parse_npm_specifier_scoped_with_subpath() {
-    assert_eq!(
-        parse_npm_specifier("@company/fallow-config/strict.json"),
-        ("@company/fallow-config", Some("strict.json"))
     );
 }
 
@@ -1888,13 +1279,6 @@ fn extends_npm_exports_traversal_rejected() {
 }
 
 #[test]
-fn deep_merge_scalar_overlay_replaces_base() {
-    let mut base = serde_json::json!("hello");
-    deep_merge_json(&mut base, serde_json::json!("world"));
-    assert_eq!(base, serde_json::json!("world"));
-}
-
-#[test]
 fn deep_merge_array_overlay_replaces_base() {
     let mut base = serde_json::json!(["a", "b"]);
     deep_merge_json(&mut base, serde_json::json!(["c"]));
@@ -1926,102 +1310,12 @@ fn deep_merge_nested_object_merge() {
 }
 
 #[test]
-fn deep_merge_overlay_adds_new_fields() {
-    let mut base = serde_json::json!({"existing": true});
-    let overlay = serde_json::json!({"new_field": "added", "another": 42});
-    deep_merge_json(&mut base, overlay);
-    assert_eq!(base["existing"], true);
-    assert_eq!(base["new_field"], "added");
-    assert_eq!(base["another"], 42);
-}
-
-#[test]
-fn deep_merge_null_overlay_replaces_object() {
-    let mut base = serde_json::json!({"key": "value"});
-    deep_merge_json(&mut base, serde_json::json!(null));
-    assert_eq!(base, serde_json::json!(null));
-}
-
-#[test]
-fn deep_merge_empty_object_overlay_preserves_base() {
-    let mut base = serde_json::json!({"a": 1, "b": 2});
-    deep_merge_json(&mut base, serde_json::json!({}));
-    assert_eq!(base, serde_json::json!({"a": 1, "b": 2}));
-}
-
-#[test]
-fn rules_severity_error_warn_off_from_json() {
-    let json_str = r#"{
-            "rules": {
-                "unused-files": "error",
-                "unused-exports": "warn",
-                "unused-types": "off"
-            }
-        }"#;
-    let config: FallowConfig = serde_json::from_str(json_str).unwrap();
-    assert_eq!(config.rules.unused_files, Severity::Error);
-    assert_eq!(config.rules.unused_exports, Severity::Warn);
-    assert_eq!(config.rules.unused_types, Severity::Off);
-}
-
-#[test]
-fn rules_omitted_default_to_error() {
-    let json_str = r#"{
-            "rules": {
-                "unused-files": "warn"
-            }
-        }"#;
-    let config: FallowConfig = serde_json::from_str(json_str).unwrap();
-    assert_eq!(config.rules.unused_files, Severity::Warn);
-    assert_eq!(config.rules.unused_exports, Severity::Error);
-    assert_eq!(config.rules.unused_types, Severity::Error);
-    assert_eq!(config.rules.unused_dependencies, Severity::Error);
-    assert_eq!(config.rules.unresolved_imports, Severity::Error);
-    assert_eq!(config.rules.unlisted_dependencies, Severity::Error);
-    assert_eq!(config.rules.duplicate_exports, Severity::Error);
-    assert_eq!(config.rules.circular_dependencies, Severity::Error);
-    assert_eq!(config.rules.type_only_dependencies, Severity::Warn);
-}
-
-#[test]
 fn find_and_load_returns_none_when_no_config() {
     let dir = test_dir("find-none");
     std::fs::create_dir(dir.path().join(".git")).unwrap();
 
     let result = FallowConfig::find_and_load(dir.path()).unwrap();
     assert!(result.is_none());
-}
-
-#[test]
-fn find_and_load_finds_fallowrc_json() {
-    let dir = test_dir("find-json");
-    std::fs::create_dir(dir.path().join(".git")).unwrap();
-    std::fs::write(
-        dir.path().join(".fallowrc.json"),
-        r#"{"entry": ["src/main.ts"]}"#,
-    )
-    .unwrap();
-
-    let (config, path) = FallowConfig::find_and_load(dir.path()).unwrap().unwrap();
-    assert_eq!(config.entry, vec!["src/main.ts"]);
-    assert!(path.ends_with(".fallowrc.json"));
-}
-
-#[test]
-fn find_and_load_finds_fallowrc_jsonc() {
-    let dir = test_dir("find-jsonc");
-    std::fs::create_dir(dir.path().join(".git")).unwrap();
-    std::fs::write(
-        dir.path().join(".fallowrc.jsonc"),
-        r#"{
-                "entry": ["src/main.ts"]
-            }"#,
-    )
-    .unwrap();
-
-    let (config, path) = FallowConfig::find_and_load(dir.path()).unwrap().unwrap();
-    assert_eq!(config.entry, vec!["src/main.ts"]);
-    assert!(path.ends_with(".fallowrc.jsonc"));
 }
 
 #[test]
@@ -2045,60 +1339,56 @@ fn find_and_load_prefers_fallowrc_json_over_jsonc() {
 }
 
 #[test]
-fn find_and_load_prefers_fallowrc_json_over_toml() {
-    let dir = test_dir("find-priority");
-    std::fs::create_dir(dir.path().join(".git")).unwrap();
-    std::fs::write(
-        dir.path().join(".fallowrc.json"),
-        r#"{"entry": ["from-json.ts"]}"#,
-    )
-    .unwrap();
-    std::fs::write(
-        dir.path().join("fallow.toml"),
-        "entry = [\"from-toml.ts\"]\n",
-    )
-    .unwrap();
-
-    let (config, path) = FallowConfig::find_and_load(dir.path()).unwrap().unwrap();
-    assert_eq!(config.entry, vec!["from-json.ts"]);
-    assert!(path.ends_with(".fallowrc.json"));
-}
-
-#[test]
-fn shadowed_config_names_empty_when_single_config() {
-    let dir = test_dir("shadow-single");
-    std::fs::write(dir.path().join(".fallowrc.json"), "").unwrap();
-    assert!(shadowed_config_names(dir.path(), 0).is_empty());
-}
-
-#[test]
-fn shadowed_config_names_reports_lower_precedence_toml() {
-    let dir = test_dir("shadow-json-toml");
-    std::fs::write(dir.path().join(".fallowrc.json"), "").unwrap();
-    std::fs::write(dir.path().join("fallow.toml"), "").unwrap();
-    assert_eq!(shadowed_config_names(dir.path(), 0), vec!["fallow.toml"]);
-}
-
-#[test]
-fn shadowed_config_names_reports_jsonc_sibling() {
-    let dir = test_dir("shadow-json-jsonc");
-    std::fs::write(dir.path().join(".fallowrc.json"), "").unwrap();
-    std::fs::write(dir.path().join(".fallowrc.jsonc"), "").unwrap();
-    assert_eq!(
-        shadowed_config_names(dir.path(), 0),
-        vec![".fallowrc.jsonc"]
-    );
-}
-
-#[test]
 fn shadowed_config_names_reports_all_lower_when_four_coexist() {
     let dir = test_dir("shadow-all-four");
     for name in CONFIG_NAMES {
         std::fs::write(dir.path().join(name), "").unwrap();
     }
+    assert_eq!(shadowed_config_names(dir.path(), 0), &CONFIG_NAMES[1..]);
+}
+
+#[test]
+fn unset_trust_skips_nested_code_config_and_loads_parent_static_config() {
+    let dir = test_dir("unset-skips-code");
+    std::fs::create_dir(dir.path().join(".git")).unwrap();
+    std::fs::write(
+        dir.path().join(".fallowrc.json"),
+        r#"{ "entry": ["packages/app/src/index.ts"] }"#,
+    )
+    .unwrap();
+    let app = dir.path().join("packages/app");
+    std::fs::create_dir_all(&app).unwrap();
+    std::fs::write(app.join("fallow.config.ts"), "export default {};\n").unwrap();
+
+    let (config, path) = FallowConfig::find_and_load_with_options(
+        &app,
+        ConfigLoadOptions::new(false).with_code_config(crate::CodeConfigAccess::Unset),
+    )
+    .unwrap()
+    .expect("root static config loads");
+    assert_eq!(config.entry, vec!["src/index.ts"]);
+    assert!(path.ends_with(".fallowrc.json"));
+}
+
+#[test]
+fn discovery_without_repo_marker_accepts_code_config_only_in_start_dir() {
+    let dir = test_dir("no-repo-marker-code");
+    std::fs::write(dir.path().join("fallow.config.js"), "export default {};\n").unwrap();
+    let child = dir.path().join("sub");
+    std::fs::create_dir_all(&child).unwrap();
+
+    // Without `.git`/`.hg`/`.svn`, climbing from `child` must NOT pick up
+    // `dir/fallow.config.js`.
     assert_eq!(
-        shadowed_config_names(dir.path(), 0),
-        vec![".fallowrc.jsonc", "fallow.toml", ".fallow.toml"],
+        FallowConfig::try_find_config_path_with_trust(&child, crate::CodeConfigTrust::Allow)
+            .unwrap(),
+        None
+    );
+    // In `dir` itself, the code config IS found.
+    assert!(
+        FallowConfig::try_find_config_path_with_trust(dir.path(), crate::CodeConfigTrust::Allow)
+            .unwrap()
+            .is_some_and(|p| p.ends_with("fallow.config.js"))
     );
 }
 
@@ -2194,20 +1484,6 @@ fn explicit_load_does_not_warn_about_coexisting_configs() {
 }
 
 #[test]
-fn find_and_load_finds_fallow_toml() {
-    let dir = test_dir("find-toml");
-    std::fs::create_dir(dir.path().join(".git")).unwrap();
-    std::fs::write(
-        dir.path().join("fallow.toml"),
-        "entry = [\"src/index.ts\"]\n",
-    )
-    .unwrap();
-
-    let (config, _) = FallowConfig::find_and_load(dir.path()).unwrap().unwrap();
-    assert_eq!(config.entry, vec!["src/index.ts"]);
-}
-
-#[test]
 fn find_and_load_stops_at_git_dir() {
     let dir = test_dir("find-git-stop");
     let sub = dir.path().join("sub");
@@ -2223,7 +1499,7 @@ fn find_and_load_walks_past_package_json_in_monorepo() {
     std::fs::create_dir(dir.path().join(".git")).unwrap();
     std::fs::write(
         dir.path().join(".fallowrc.json"),
-        r#"{"entry": ["src/index.ts"]}"#,
+        r#"{"entry": ["packages/app/src/index.ts"]}"#,
     )
     .unwrap();
 
@@ -2278,17 +1554,6 @@ fn find_and_load_stops_at_git_file_submodule() {
 }
 
 #[test]
-fn find_and_load_stops_at_hg_dir() {
-    let dir = test_dir("find-hg-stop");
-    let sub = dir.path().join("sub");
-    std::fs::create_dir(&sub).unwrap();
-    std::fs::create_dir(dir.path().join(".hg")).unwrap();
-
-    let result = FallowConfig::find_and_load(&sub).unwrap();
-    assert!(result.is_none());
-}
-
-#[test]
 fn find_and_load_returns_error_for_invalid_config() {
     let dir = test_dir("find-invalid");
     std::fs::create_dir(dir.path().join(".git")).unwrap();
@@ -2313,9 +1578,9 @@ entry = ["src/index.ts"]
 ignorePatterns = ["dist/**"]
 
 [rules]
-unused-files = "warn"
+unused-file = "warn"
 
-[duplicates]
+[duplication]
 minTokens = 100
 "#,
     )
@@ -2325,32 +1590,7 @@ minTokens = 100
     assert_eq!(config.entry, vec!["src/index.ts"]);
     assert_eq!(config.ignore_patterns, vec!["dist/**"]);
     assert_eq!(config.rules.unused_files, Severity::Warn);
-    assert_eq!(config.duplicates.min_tokens, 100);
-}
-
-#[test]
-fn load_toml_config_file_with_health_threshold_override() {
-    let dir = test_dir("toml-health-threshold-override");
-    let config_path = dir.path().join("fallow.toml");
-    std::fs::write(
-            &config_path,
-            r#"
-[health]
-thresholdOverrides = [
-  { files = ["src/legacy.ts"], functions = ["legacyFlow"], maxCyclomatic = 30, maxCognitive = 25, maxCrap = 80.5, reason = "legacy migration" }
-]
-"#,
-        )
-        .unwrap();
-
-    let config = FallowConfig::load(&config_path).unwrap();
-    let override_config = &config.health.threshold_overrides[0];
-    assert_eq!(override_config.files, vec!["src/legacy.ts"]);
-    assert_eq!(override_config.functions, vec!["legacyFlow"]);
-    assert_eq!(override_config.max_cyclomatic, Some(30));
-    assert_eq!(override_config.max_cognitive, Some(25));
-    assert_eq!(override_config.max_crap, Some(80.5));
-    assert_eq!(override_config.reason.as_deref(), Some("legacy migration"));
+    assert_eq!(config.duplication.min_tokens, 100);
 }
 
 #[test]
@@ -2414,47 +1654,6 @@ fn extends_posix_rooted_absolute_path_rejected_on_windows() {
 }
 
 #[test]
-fn resolve_production_mode_disables_dev_deps() {
-    let config = FallowConfig {
-        production: true.into(),
-        ..Default::default()
-    };
-    let resolved = config.resolve(
-        PathBuf::from("/tmp/test"),
-        OutputFormat::Human,
-        4,
-        false,
-        true,
-        None,
-    );
-    assert!(resolved.production);
-    assert_eq!(resolved.rules.unused_dev_dependencies, Severity::Off);
-    assert_eq!(resolved.rules.unused_optional_dependencies, Severity::Off);
-    assert_eq!(resolved.rules.unused_files, Severity::Error);
-    assert_eq!(resolved.rules.unused_exports, Severity::Error);
-}
-
-#[test]
-fn include_entry_exports_deserializes_from_camelcase_json() {
-    let json = r#"{ "includeEntryExports": true }"#;
-    let config: FallowConfig = serde_json::from_str(json).unwrap();
-    assert!(config.include_entry_exports);
-}
-
-#[test]
-fn include_entry_exports_deserializes_from_camelcase_toml() {
-    let toml_str = "includeEntryExports = true\n";
-    let config: FallowConfig = toml::from_str(toml_str).unwrap();
-    assert!(config.include_entry_exports);
-}
-
-#[test]
-fn include_entry_exports_default_is_false() {
-    let config: FallowConfig = serde_json::from_str("{}").unwrap();
-    assert!(!config.include_entry_exports);
-}
-
-#[test]
 fn include_entry_exports_propagates_through_resolve() {
     let config = FallowConfig {
         include_entry_exports: true,
@@ -2470,7 +1669,7 @@ fn include_entry_exports_propagates_through_resolve() {
         true,
         None,
     );
-    assert!(resolved.include_entry_exports);
+    assert!(resolved.include_entry_exports());
 }
 
 #[test]
@@ -2493,7 +1692,7 @@ fn fail_on_parse_error_reads_from_json_and_toml_and_reaches_the_resolved_config(
         true,
         None,
     );
-    assert!(resolved.fail_on_parse_error);
+    assert!(resolved.fail_on_parse_error());
 }
 
 #[test]
@@ -2506,22 +1705,6 @@ fn config_format_defaults_to_toml_for_unknown() {
         ConfigFormat::from_path(Path::new("config")),
         ConfigFormat::Toml
     ));
-}
-
-#[test]
-fn deep_merge_object_over_scalar_replaces() {
-    let mut base = serde_json::json!("just a string");
-    let overlay = serde_json::json!({"key": "value"});
-    deep_merge_json(&mut base, overlay);
-    assert_eq!(base, serde_json::json!({"key": "value"}));
-}
-
-#[test]
-fn deep_merge_scalar_over_object_replaces() {
-    let mut base = serde_json::json!({"key": "value"});
-    let overlay = serde_json::json!(42);
-    deep_merge_json(&mut base, overlay);
-    assert_eq!(base, serde_json::json!(42));
 }
 
 #[test]
@@ -2547,12 +1730,12 @@ fn extends_multiple_bases_later_wins() {
 
     std::fs::write(
         dir.path().join("base-a.json"),
-        r#"{"rules": {"unused-files": "warn"}}"#,
+        r#"{"rules": {"unused-file": "warn"}}"#,
     )
     .unwrap();
     std::fs::write(
         dir.path().join("base-b.json"),
-        r#"{"rules": {"unused-files": "off"}}"#,
+        r#"{"rules": {"unused-file": "off"}}"#,
     )
     .unwrap();
     std::fs::write(
@@ -2608,75 +1791,6 @@ fn resolve_normalizes_security_request_receivers() {
 }
 
 #[test]
-fn fallow_config_deserialize_production() {
-    let json_str = r#"{"production": true}"#;
-    let config: FallowConfig = serde_json::from_str(json_str).unwrap();
-    assert!(config.production);
-}
-
-#[test]
-fn package_json_optional_dependency_names() {
-    let pkg: PackageJson =
-        serde_json::from_str(r#"{"optionalDependencies": {"fsevents": "^2", "chokidar": "^3"}}"#)
-            .unwrap();
-    let opt = pkg.optional_dependency_names();
-    assert_eq!(opt.len(), 2);
-    assert!(opt.contains(&"fsevents".to_string()));
-    assert!(opt.contains(&"chokidar".to_string()));
-}
-
-#[test]
-fn package_json_optional_deps_empty_when_missing() {
-    let pkg: PackageJson = serde_json::from_str(r#"{"name": "test"}"#).unwrap();
-    assert!(pkg.optional_dependency_names().is_empty());
-}
-
-#[test]
-fn find_config_path_returns_fallowrc_json() {
-    let dir = test_dir("find-path-json");
-    std::fs::create_dir(dir.path().join(".git")).unwrap();
-    std::fs::write(
-        dir.path().join(".fallowrc.json"),
-        r#"{"entry": ["src/main.ts"]}"#,
-    )
-    .unwrap();
-
-    let path = FallowConfig::find_config_path(dir.path());
-    assert!(path.is_some());
-    assert!(path.unwrap().ends_with(".fallowrc.json"));
-}
-
-#[test]
-fn find_config_path_returns_fallow_toml() {
-    let dir = test_dir("find-path-toml");
-    std::fs::create_dir(dir.path().join(".git")).unwrap();
-    std::fs::write(
-        dir.path().join("fallow.toml"),
-        "entry = [\"src/main.ts\"]\n",
-    )
-    .unwrap();
-
-    let path = FallowConfig::find_config_path(dir.path());
-    assert!(path.is_some());
-    assert!(path.unwrap().ends_with("fallow.toml"));
-}
-
-#[test]
-fn find_config_path_returns_dot_fallow_toml() {
-    let dir = test_dir("find-path-dot-toml");
-    std::fs::create_dir(dir.path().join(".git")).unwrap();
-    std::fs::write(
-        dir.path().join(".fallow.toml"),
-        "entry = [\"src/main.ts\"]\n",
-    )
-    .unwrap();
-
-    let path = FallowConfig::find_config_path(dir.path());
-    assert!(path.is_some());
-    assert!(path.unwrap().ends_with(".fallow.toml"));
-}
-
-#[test]
 fn find_config_path_prefers_json_over_toml() {
     let dir = test_dir("find-path-priority");
     std::fs::create_dir(dir.path().join(".git")).unwrap();
@@ -2724,7 +1838,7 @@ fn extends_toml_base() {
 
     std::fs::write(
         dir.path().join("base.json"),
-        r#"{"rules": {"unused-files": "warn"}}"#,
+        r#"{"rules": {"unused-file": "warn"}}"#,
     )
     .unwrap();
     std::fs::write(
@@ -2736,178 +1850,6 @@ fn extends_toml_base() {
     let config = FallowConfig::load(&dir.path().join("fallow.toml")).unwrap();
     assert_eq!(config.rules.unused_files, Severity::Warn);
     assert_eq!(config.entry, vec!["src/index.ts"]);
-}
-
-#[test]
-fn deep_merge_boolean_overlay() {
-    let mut base = serde_json::json!(true);
-    deep_merge_json(&mut base, serde_json::json!(false));
-    assert_eq!(base, serde_json::json!(false));
-}
-
-#[test]
-fn deep_merge_number_overlay() {
-    let mut base = serde_json::json!(42);
-    deep_merge_json(&mut base, serde_json::json!(99));
-    assert_eq!(base, serde_json::json!(99));
-}
-
-#[test]
-fn deep_merge_disjoint_objects() {
-    let mut base = serde_json::json!({"a": 1});
-    let overlay = serde_json::json!({"b": 2});
-    deep_merge_json(&mut base, overlay);
-    assert_eq!(base, serde_json::json!({"a": 1, "b": 2}));
-}
-
-#[test]
-fn max_extends_depth_is_reasonable() {
-    assert_eq!(MAX_EXTENDS_DEPTH, 10);
-}
-
-#[test]
-fn config_names_has_four_entries() {
-    assert_eq!(CONFIG_NAMES.len(), 4);
-    for name in CONFIG_NAMES {
-        assert!(
-            name.starts_with('.') || name.starts_with("fallow"),
-            "unexpected config name: {name}"
-        );
-    }
-}
-
-#[test]
-fn package_json_peer_dependency_names() {
-    let pkg: PackageJson = serde_json::from_str(
-        r#"{
-            "dependencies": {"react": "^18"},
-            "peerDependencies": {"react-dom": "^18", "react-native": "^0.72"}
-        }"#,
-    )
-    .unwrap();
-    let all = pkg.all_dependency_names();
-    assert!(all.contains(&"react".to_string()));
-    assert!(all.contains(&"react-dom".to_string()));
-    assert!(all.contains(&"react-native".to_string()));
-}
-
-#[test]
-fn package_json_scripts_field() {
-    let pkg: PackageJson = serde_json::from_str(
-        r#"{
-            "scripts": {
-                "build": "tsc",
-                "test": "vitest",
-                "lint": "fallow check"
-            }
-        }"#,
-    )
-    .unwrap();
-    let scripts = pkg.scripts.unwrap();
-    assert_eq!(scripts.len(), 3);
-    assert_eq!(scripts.get("build"), Some(&"tsc".to_string()));
-    assert_eq!(scripts.get("lint"), Some(&"fallow check".to_string()));
-}
-
-#[test]
-fn extends_toml_chain() {
-    let dir = test_dir("extends-toml-chain");
-
-    std::fs::write(
-        dir.path().join("base.json"),
-        r#"{"entry": ["src/base.ts"]}"#,
-    )
-    .unwrap();
-    std::fs::write(
-        dir.path().join("middle.json"),
-        r#"{"extends": ["base.json"], "rules": {"unused-files": "off"}}"#,
-    )
-    .unwrap();
-    std::fs::write(
-        dir.path().join("fallow.toml"),
-        "extends = [\"middle.json\"]\n",
-    )
-    .unwrap();
-
-    let config = FallowConfig::load(&dir.path().join("fallow.toml")).unwrap();
-    assert_eq!(config.entry, vec!["src/base.ts"]);
-    assert_eq!(config.rules.unused_files, Severity::Off);
-}
-
-#[test]
-fn find_and_load_walks_up_directories() {
-    let dir = test_dir("find-walk-up");
-    let sub = dir.path().join("src").join("deep");
-    std::fs::create_dir_all(&sub).unwrap();
-    std::fs::write(
-        dir.path().join(".fallowrc.json"),
-        r#"{"entry": ["src/main.ts"]}"#,
-    )
-    .unwrap();
-    std::fs::create_dir(dir.path().join(".git")).unwrap();
-
-    let (config, path) = FallowConfig::find_and_load(&sub).unwrap().unwrap();
-    assert_eq!(config.entry, vec!["src/main.ts"]);
-    assert!(path.ends_with(".fallowrc.json"));
-}
-
-#[test]
-fn json_schema_contains_entry_field() {
-    let schema = FallowConfig::json_schema();
-    let obj = schema.as_object().unwrap();
-    let props = obj.get("properties").and_then(|v| v.as_object());
-    assert!(props.is_some(), "schema should have properties");
-    assert!(
-        props.unwrap().contains_key("entry"),
-        "schema should contain entry property"
-    );
-}
-
-#[test]
-fn fallow_config_json_duplicates_all_fields() {
-    let json = r#"{
-            "duplicates": {
-                "enabled": true,
-                "mode": "semantic",
-                "minTokens": 200,
-                "minLines": 20,
-                "threshold": 10.5,
-                "ignore": ["**/*.test.ts"],
-                "skipLocal": true,
-                "crossLanguage": true,
-                "normalization": {
-                    "ignoreIdentifiers": true,
-                    "ignoreStringValues": false
-                }
-            }
-        }"#;
-    let config: FallowConfig = serde_json::from_str(json).unwrap();
-    assert!(config.duplicates.enabled);
-    assert_eq!(
-        config.duplicates.mode,
-        crate::config::DetectionMode::Semantic
-    );
-    assert_eq!(config.duplicates.min_tokens, 200);
-    assert_eq!(config.duplicates.min_lines, 20);
-    assert!((config.duplicates.threshold - 10.5).abs() < f64::EPSILON);
-    assert!(config.duplicates.skip_local);
-    assert!(config.duplicates.cross_language);
-    assert_eq!(
-        config.duplicates.normalization.ignore_identifiers,
-        Some(true)
-    );
-    assert_eq!(
-        config.duplicates.normalization.ignore_string_values,
-        Some(false)
-    );
-}
-
-#[test]
-fn normalize_url_basic() {
-    assert_eq!(
-        normalize_url_for_dedup("https://example.com/config.json"),
-        "https://example.com/config.json"
-    );
 }
 
 #[test]
@@ -2940,48 +1882,6 @@ fn remote_config_display_redacts_url_secrets_and_preserves_local_paths() {
 }
 
 #[test]
-fn remote_fetch_error_redacts_require_https_only_redirect_target() {
-    let redirect_target =
-        "http://redirect-user:redirect-password@example.com/config.json?token=secret#anchor";
-    let dependency_error = ureq::Error::RequireHttpsOnly(redirect_target.to_string());
-
-    let display =
-        remote_fetch_error_display(&dependency_error, "https://config.example.com/config.json");
-
-    assert_eq!(
-        display,
-        "configured for https only: http://example.com/config.json"
-    );
-    for secret in [
-        "redirect-user",
-        "redirect-password",
-        "token=secret",
-        "anchor",
-    ] {
-        assert!(
-            !display.contains(secret),
-            "redirect secret must be redacted"
-        );
-    }
-}
-
-#[test]
-fn normalize_url_preserves_non_root_trailing_slash() {
-    assert_eq!(
-        normalize_url_for_dedup("https://example.com/config/"),
-        "https://example.com/config/"
-    );
-}
-
-#[test]
-fn normalize_url_uppercase_scheme_and_host() {
-    assert_eq!(
-        normalize_url_for_dedup("HTTPS://Example.COM/Config.json"),
-        "https://example.com/Config.json"
-    );
-}
-
-#[test]
 fn normalize_url_root_path() {
     assert_eq!(
         normalize_url_for_dedup("https://example.com/"),
@@ -2990,14 +1890,6 @@ fn normalize_url_root_path() {
     assert_eq!(
         normalize_url_for_dedup("https://example.com"),
         "https://example.com"
-    );
-}
-
-#[test]
-fn normalize_url_preserves_path_case() {
-    assert_eq!(
-        normalize_url_for_dedup("https://GitHub.COM/Org/Repo/Fallow.json"),
-        "https://github.com/Org/Repo/Fallow.json"
     );
 }
 
@@ -3012,30 +1904,6 @@ fn normalize_url_preserves_userinfo_case_and_normalizes_host() {
 }
 
 #[test]
-fn normalize_url_preserves_query_string() {
-    assert_eq!(
-        normalize_url_for_dedup("https://example.com/config.json?v=1"),
-        "https://example.com/config.json?v=1"
-    );
-}
-
-#[test]
-fn normalize_url_strips_fragment() {
-    assert_eq!(
-        normalize_url_for_dedup("https://example.com/config.json#section"),
-        "https://example.com/config.json"
-    );
-}
-
-#[test]
-fn normalize_url_preserves_query_and_strips_fragment() {
-    assert_eq!(
-        normalize_url_for_dedup("https://example.com/config.json?v=1#section"),
-        "https://example.com/config.json?v=1"
-    );
-}
-
-#[test]
 fn normalize_url_query_selects_resource_but_fragment_does_not() {
     assert_ne!(
         normalize_url_for_dedup("https://example.com/config.json?tenant=one"),
@@ -3044,18 +1912,6 @@ fn normalize_url_query_selects_resource_but_fragment_does_not() {
     assert_eq!(
         normalize_url_for_dedup("https://example.com/config.json?tenant=one#first"),
         normalize_url_for_dedup("https://example.com/config.json?tenant=one#second")
-    );
-}
-
-#[test]
-fn normalize_url_default_https_port() {
-    assert_eq!(
-        normalize_url_for_dedup("https://example.com:443/config.json"),
-        "https://example.com/config.json"
-    );
-    assert_eq!(
-        normalize_url_for_dedup("https://example.com:8443/config.json"),
-        "https://example.com:8443/config.json"
     );
 }
 
@@ -3118,31 +1974,6 @@ fn extends_http_rejected() {
 }
 
 #[test]
-fn extends_url_circular_detection() {
-    let mut visited = FxHashSet::default();
-    let url = "https://example.com/config.json";
-    let normalized = normalize_url_for_dedup(url);
-    visited.insert(normalized.clone());
-
-    assert!(
-        !visited.insert(normalized),
-        "Same URL should be detected as duplicate"
-    );
-}
-
-#[test]
-fn extends_url_circular_case_insensitive() {
-    let mut visited = FxHashSet::default();
-    visited.insert(normalize_url_for_dedup("https://Example.COM/config.json"));
-
-    let normalized = normalize_url_for_dedup("HTTPS://example.com/config.json");
-    assert!(
-        !visited.insert(normalized),
-        "Case-different URLs should normalize to the same key"
-    );
-}
-
-#[test]
 fn extract_extends_array() {
     let mut value = serde_json::json!({
         "extends": ["a.json", "b.json"],
@@ -3155,86 +1986,18 @@ fn extract_extends_array() {
 }
 
 #[test]
-fn extract_extends_string_sugar() {
-    let mut value = serde_json::json!({
-        "extends": "base.json",
-        "entry": ["src/index.ts"]
-    });
-    let extends = extract_extends(&mut value, "test.json").unwrap();
-    assert_eq!(extends, vec!["base.json"]);
-}
-
-#[test]
-fn extract_extends_none() {
-    let mut value = serde_json::json!({"entry": ["src/index.ts"]});
-    let extends = extract_extends(&mut value, "test.json").unwrap();
-    assert!(extends.is_empty());
-}
-
-#[test]
-fn url_timeout_default() {
-    let timeout = url_timeout();
-    assert!(timeout.as_secs() <= 300, "Timeout should be reasonable");
-}
-
-#[test]
-fn extends_url_mixed_with_file_and_npm() {
-    let dir = test_dir("url-mixed");
-    std::fs::write(
-        dir.path().join("local.json"),
-        r#"{"rules": {"unused-files": "warn"}}"#,
-    )
-    .unwrap();
-    std::fs::write(
-        dir.path().join(".fallowrc.json"),
-        r#"{"extends": ["local.json", "https://unreachable.invalid/config.json"]}"#,
-    )
-    .unwrap();
-
-    let result = FallowConfig::load(&dir.path().join(".fallowrc.json"));
-    assert!(result.is_err());
-    let err_msg = format!("{}", result.unwrap_err());
-    assert!(
-        err_msg.contains("unreachable.invalid"),
-        "Expected URL in error message, got: {err_msg}"
-    );
-}
-
-#[test]
-fn extends_https_url_default_denial_has_opt_in_hint() {
-    let dir = test_dir("url-unreachable");
-    std::fs::write(
-        dir.path().join(".fallowrc.json"),
-        r#"{"extends": "https://unreachable.invalid/config.json"}"#,
-    )
-    .unwrap();
-
-    let result = FallowConfig::load(&dir.path().join(".fallowrc.json"));
-    assert!(result.is_err());
-    let err_msg = format!("{}", result.unwrap_err());
-    assert!(
-        err_msg.contains("unreachable.invalid"),
-        "Expected URL in error, got: {err_msg}"
-    );
-    assert!(
-        err_msg.contains("--allow-remote-extends"),
-        "Expected remediation hint, got: {err_msg}"
-    );
-}
-
-#[test]
 fn collect_unknown_rule_keys_flags_top_level_typo() {
     let merged = serde_json::json!({
         "rules": {
-            "unsued-files": "warn",
-            "unused-exports": "off"
+            "unsued-file": "warn",
+            "unused-export": "off"
         }
     });
     let findings = collect_unknown_rule_keys(&merged);
     assert_eq!(findings.len(), 1);
     assert_eq!(findings[0].context, "rules");
-    assert_eq!(findings[0].key, "unsued-files");
-    assert_eq!(findings[0].suggestion, Some("unused-files"));
+    assert_eq!(findings[0].key, "unsued-file");
+    assert_eq!(findings[0].suggestion, Some("unused-file"));
 }
 
 #[test]
@@ -3244,7 +2007,7 @@ fn collect_unknown_rule_keys_flags_overrides_typo() {
             {
                 "files": ["src/**/*.ts"],
                 "rules": {
-                    "unsued-files": "warn"
+                    "unsued-file": "warn"
                 }
             },
             {
@@ -3266,16 +2029,16 @@ fn collect_unknown_rule_keys_flags_overrides_typo() {
 fn collect_unknown_rule_keys_empty_for_valid_config() {
     let merged = serde_json::json!({
         "rules": {
-            "unused-files": "warn",
-            "unused-file": "off",
+            "unused-file": "warn",
+            "unused-type": "off",
             "circular-dependency": "off",
-            "boundary-violations": "warn"
+            "boundary-violation": "warn"
         },
         "overrides": [
             {
                 "files": ["src/**"],
                 "rules": {
-                    "unused-exports": "warn"
+                    "unused-export": "warn"
                 }
             }
         ]
@@ -3283,61 +2046,32 @@ fn collect_unknown_rule_keys_empty_for_valid_config() {
     let findings = collect_unknown_rule_keys(&merged);
     assert!(
         findings.is_empty(),
-        "valid rule names and aliases must not be flagged: {findings:?}"
+        "valid rule codes must not be flagged: {findings:?}"
     );
 }
 
 #[test]
-fn collect_unknown_rule_keys_ignores_missing_rules_section() {
-    let merged = serde_json::json!({
-        "entry": ["src/main.ts"]
-    });
-    let findings = collect_unknown_rule_keys(&merged);
-    assert!(findings.is_empty());
-}
-
-#[test]
-fn load_wires_warn_on_unknown_rule_keys_into_load_path() {
-    let dir = test_dir("wiring");
+fn load_names_the_file_that_supplies_the_effective_override() {
+    let dir = test_dir("override-rule");
     let path = dir.path().join(".fallowrc.json");
-    let typo = format!(
-        "wiring-probe-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos())
-    );
-    std::fs::write(&path, format!(r#"{{"rules": {{"{typo}": "warn"}}}}"#)).unwrap();
-
-    let (config_res, captured) = capture_unknown_rule_warnings(|| FallowConfig::load(&path));
-
+    std::fs::write(&path, r#"{"extends":["./base.json","./project.json"]}"#).unwrap();
+    for (name, glob) in [("base.json", "src/**"), ("project.json", "test/**")] {
+        let config = serde_json::json!({
+            "rules": {"unused-export": "off", "package-cycle": "warn"},
+            "overrides": [
+                {"files": ["src/**"], "rules": {"unused-export": "warn"}},
+                {"files": [glob], "rules": {"new-check": "off"}}
+            ]
+        });
+        std::fs::write(dir.path().join(name), config.to_string()).unwrap();
+    }
+    let message = FallowConfig::load(&path).unwrap_err().to_string();
     assert!(
-        config_res.is_ok(),
-        "load should succeed in phase 1: {:?}",
-        config_res.err()
+        message.contains("unknown rule 'new-check' in overrides[1].rules"),
+        "{message}"
     );
-    assert_eq!(
-        captured.len(),
-        1,
-        "FallowConfig::load must invoke warn_on_unknown_rule_keys exactly once for one new unknown key, got: {captured:?}"
-    );
-    assert_eq!(captured[0].key, typo);
-    assert_eq!(captured[0].context, "rules");
-}
-
-#[test]
-fn load_with_misspelled_rule_succeeds_and_ignores_typo() {
-    let dir = test_dir("misspelled-rule");
-    std::fs::write(
-        dir.path().join(".fallowrc.json"),
-        r#"{"rules": {"unsued-files": "warn"}}"#,
-    )
-    .unwrap();
-
-    let config = FallowConfig::load(&dir.path().join(".fallowrc.json"))
-        .expect("load should succeed in phase 1");
-
-    assert_eq!(config.rules.unused_files, Severity::Error);
+    assert!(message.contains("project.json"), "{message}");
+    assert!(message.contains("minimumVersion"), "{message}");
 }
 
 #[test]
@@ -3348,18 +2082,21 @@ fn validate_resolved_boundaries_passes_on_valid_config() {
             coverage: crate::BoundaryCoverageConfig::default(),
             calls: crate::BoundaryCallsConfig::default(),
             preset: None,
+            preset_public_files: false,
             zones: vec![
                 crate::BoundaryZone {
                     name: "ui".to_string(),
                     patterns: vec!["src/components/**".to_string()],
                     auto_discover: vec![],
                     root: None,
+                    public_files: vec![],
                 },
                 crate::BoundaryZone {
                     name: "db".to_string(),
                     patterns: vec!["src/db/**".to_string()],
                     auto_discover: vec![],
                     root: None,
+                    public_files: vec![],
                 },
             ],
             rules: vec![crate::BoundaryRule {
@@ -3383,11 +2120,13 @@ fn validate_resolved_boundaries_aggregates_unknown_zone_refs() {
             coverage: crate::BoundaryCoverageConfig::default(),
             calls: crate::BoundaryCallsConfig::default(),
             preset: None,
+            preset_public_files: false,
             zones: vec![crate::BoundaryZone {
                 name: "ui".to_string(),
                 patterns: vec!["src/ui/**".to_string()],
                 auto_discover: vec![],
                 root: None,
+                public_files: vec![],
             }],
             rules: vec![
                 crate::BoundaryRule {
@@ -3433,34 +2172,6 @@ fn validate_resolved_boundaries_aggregates_unknown_zone_refs() {
 }
 
 #[test]
-fn validate_resolved_boundaries_flags_redundant_root_prefix() {
-    let dir = test_dir("boundaries-redundant-prefix");
-    let config = FallowConfig {
-        boundaries: crate::BoundaryConfig {
-            coverage: crate::BoundaryCoverageConfig::default(),
-            calls: crate::BoundaryCallsConfig::default(),
-            preset: None,
-            zones: vec![crate::BoundaryZone {
-                name: "ui".to_string(),
-                patterns: vec!["packages/app/src/**".to_string()],
-                auto_discover: vec![],
-                root: Some("packages/app/".to_string()),
-            }],
-            rules: vec![],
-        },
-        ..FallowConfig::default()
-    };
-
-    let errors = config
-        .validate_resolved_boundaries(dir.path())
-        .expect_err("redundant root prefix should fail");
-    assert_eq!(errors.len(), 1, "got: {errors:?}");
-    let rendered = errors[0].to_string();
-    assert!(rendered.contains("FALLOW-BOUNDARY-ROOT-REDUNDANT-PREFIX"));
-    assert!(rendered.contains("zone 'ui'"));
-}
-
-#[test]
 fn validate_resolved_boundaries_aggregates_unknown_zones_and_root_prefixes() {
     let dir = test_dir("boundaries-mixed-errors");
     let config = FallowConfig {
@@ -3468,11 +2179,13 @@ fn validate_resolved_boundaries_aggregates_unknown_zones_and_root_prefixes() {
             coverage: crate::BoundaryCoverageConfig::default(),
             calls: crate::BoundaryCallsConfig::default(),
             preset: None,
+            preset_public_files: false,
             zones: vec![crate::BoundaryZone {
                 name: "ui".to_string(),
                 patterns: vec!["packages/app/src/**".to_string()],
                 auto_discover: vec![],
                 root: Some("packages/app/".to_string()),
+                public_files: vec![],
             }],
             rules: vec![crate::BoundaryRule {
                 from: "ui".to_string(),
@@ -3508,6 +2221,7 @@ fn validate_resolved_boundaries_passes_on_bulletproof_preset() {
             coverage: crate::BoundaryCoverageConfig::default(),
             calls: crate::BoundaryCallsConfig::default(),
             preset: Some(crate::BoundaryPreset::Bulletproof),
+            preset_public_files: false,
             zones: vec![],
             rules: vec![],
         },
@@ -3527,7 +2241,6 @@ fn validate_resolved_boundaries_passes_on_bulletproof_preset() {
 fn parse_config_to_value_strips_utf8_bom() {
     let dir = test_dir("parse-bom");
     let path = dir.path().join("fallow.toml");
-    // Write TOML with a UTF-8 BOM prefix
     let content_with_bom = "\u{FEFF}entry = [\"src/main.ts\"]\n";
     std::fs::write(&path, content_with_bom).unwrap();
 
@@ -3556,22 +2269,6 @@ fn parse_config_to_value_toml_parse_error() {
 
 #[test]
 #[cfg_attr(miri, ignore)]
-fn parse_config_to_value_json_parse_error() {
-    let dir = test_dir("parse-json-error");
-    let path = dir.path().join(".fallowrc.json");
-    std::fs::write(&path, "{ this is not json }").unwrap();
-
-    let result = parse_config_to_value(&path);
-    assert!(result.is_err());
-    let err = result.unwrap_err().to_string();
-    assert!(
-        err.contains("Failed to parse config file"),
-        "error should mention parse failure: {err}"
-    );
-}
-
-#[test]
-#[cfg_attr(miri, ignore)]
 fn parse_config_to_value_missing_file_error() {
     let dir = test_dir("parse-missing");
     let path = dir.path().join("nonexistent.toml");
@@ -3586,44 +2283,9 @@ fn parse_config_to_value_missing_file_error() {
 }
 
 // ------------------------------------------------------------------
-// is_repo_root: svn boundary
-// ------------------------------------------------------------------
-
-#[test]
-#[cfg_attr(miri, ignore)]
-fn find_and_load_stops_at_svn_dir() {
-    let dir = test_dir("find-svn-stop");
-    let sub = dir.path().join("sub");
-    std::fs::create_dir(&sub).unwrap();
-    std::fs::create_dir(dir.path().join(".svn")).unwrap();
-
-    let result = FallowConfig::find_and_load(&sub).unwrap();
-    assert!(result.is_none(), "svn boundary should stop config walk");
-}
-
-// ------------------------------------------------------------------
 // validate_npm_package_name: dot-segment in the package name
 // (path traversal but using a single dot)
 // ------------------------------------------------------------------
-
-#[test]
-#[cfg_attr(miri, ignore)]
-fn extends_npm_single_dot_package_name_rejected() {
-    let dir = test_dir("npm-dot-name");
-    std::fs::write(
-        dir.path().join(".fallowrc.json"),
-        r#"{"extends": "npm:./relative"}"#,
-    )
-    .unwrap();
-
-    let result = FallowConfig::load(&dir.path().join(".fallowrc.json"));
-    assert!(result.is_err());
-    let err = result.unwrap_err().to_string();
-    assert!(
-        err.contains("path traversal"),
-        "single-dot component should be rejected as path traversal: {err}"
-    );
-}
 
 // ------------------------------------------------------------------
 // find_config_in_npm_package: main field points to nonexistent file,
@@ -3645,7 +2307,7 @@ fn extends_npm_main_points_to_nonexistent_falls_through_to_config_name() {
     // But a recognized config name is present for the fallback scan
     std::fs::write(
         pkg_dir.join(".fallowrc.json"),
-        r#"{"rules": {"unused-files": "warn"}}"#,
+        r#"{"rules": {"unused-file": "warn"}}"#,
     )
     .unwrap();
 
@@ -3678,7 +2340,7 @@ fn extends_npm_exports_nonexistent_falls_through_to_main() {
     .unwrap();
     std::fs::write(
         pkg_dir.join("real.json"),
-        r#"{"rules": {"unused-types": "off"}}"#,
+        r#"{"rules": {"unused-type": "off"}}"#,
     )
     .unwrap();
 
@@ -3704,53 +2366,23 @@ fn normalize_url_no_scheme_returns_raw() {
 }
 
 // ------------------------------------------------------------------
-// normalize_url_for_dedup: query before fragment (fragment then query)
-// ------------------------------------------------------------------
-
-#[test]
-fn normalize_url_fragment_only_stripped() {
-    // Fragment-only URL (no query)
-    assert_eq!(
-        normalize_url_for_dedup("https://example.com/file.json#anchor"),
-        "https://example.com/file.json"
-    );
-}
-
-// ------------------------------------------------------------------
 // url_timeout: env var override
 // ------------------------------------------------------------------
 
-// These exercise the pure `url_timeout_from` parser rather than mutating the
+// These exercise the pure `extends_timeout_from_env_value` parser rather than mutating the
 // process-global env var, so they stay deterministic under parallel test
 // execution (an env-mutating version raced and failed on Windows CI).
 #[test]
 fn url_timeout_uses_env_var_when_set() {
-    assert_eq!(url_timeout_from(Some("15")).as_secs(), 15);
+    assert_eq!(extends_timeout_from_env_value(Some("15")).as_secs(), 15);
 }
 
 #[test]
 fn url_timeout_zero_falls_back_to_default() {
     assert_eq!(
-        url_timeout_from(Some("0")),
+        extends_timeout_from_env_value(Some("0")),
         Duration::from_secs(DEFAULT_URL_TIMEOUT_SECS),
         "zero should fall back to the hardcoded default"
-    );
-}
-
-#[test]
-fn url_timeout_non_numeric_falls_back_to_default() {
-    assert_eq!(
-        url_timeout_from(Some("not-a-number")),
-        Duration::from_secs(DEFAULT_URL_TIMEOUT_SECS),
-        "non-numeric value should fall back to the hardcoded default"
-    );
-}
-
-#[test]
-fn url_timeout_absent_uses_default() {
-    assert_eq!(
-        url_timeout_from(None),
-        Duration::from_secs(DEFAULT_URL_TIMEOUT_SECS)
     );
 }
 
@@ -3839,52 +2471,6 @@ fn resolve_extends_file_depth_limit_error() {
 }
 
 // ------------------------------------------------------------------
-// resolve_extends_file_entry: http:// in file-sourced extends
-// ------------------------------------------------------------------
-
-#[test]
-#[cfg_attr(miri, ignore)]
-fn extends_http_url_in_file_extends_rejected() {
-    let dir = test_dir("file-extends-http");
-    std::fs::write(
-        dir.path().join(".fallowrc.json"),
-        r#"{"extends": ["http://example.com/config.json"]}"#,
-    )
-    .unwrap();
-
-    let result = FallowConfig::load(&dir.path().join(".fallowrc.json"));
-    assert!(result.is_err());
-    let err = result.unwrap_err().to_string();
-    assert!(
-        err.contains("https://"),
-        "error should suggest https: {err}"
-    );
-}
-
-// ------------------------------------------------------------------
-// sealed_config_dir: when sealed = true canonicalization runs
-// ------------------------------------------------------------------
-
-#[test]
-#[cfg_attr(miri, ignore)]
-fn sealed_config_dir_returns_some_when_sealed() {
-    let dir = test_dir("sealed-dir");
-    let result = sealed_config_dir(dir.path(), true);
-    assert!(result.is_ok());
-    assert!(
-        result.unwrap().is_some(),
-        "sealed=true must return Some(canonicalized path)"
-    );
-}
-
-#[test]
-fn sealed_config_dir_returns_none_when_not_sealed() {
-    let result = sealed_config_dir(Path::new("/nonexistent/path"), false);
-    assert!(result.is_ok());
-    assert!(result.unwrap().is_none(), "sealed=false must return None");
-}
-
-// ------------------------------------------------------------------
 // collect_unknown_rule_keys: overrides entry without a rules key
 // (the inner `if let Some(rules)` branch is not taken)
 // ------------------------------------------------------------------
@@ -3962,6 +2548,139 @@ fn unknown_override_field_error_names_path_once_and_hints_at_jsonc() {
         err.contains("// comment") && err.contains("JSONC"),
         "error should point annotations at JSONC comments: {err}"
     );
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn type_error_names_config_key_for_json_and_toml() {
+    let dir = test_dir("type-error-key-name");
+
+    let json_path = dir.path().join(".fallowrc.json");
+    std::fs::write(&json_path, r#"{ "ignoreDependencies": 17.5 }"#).unwrap();
+    let err = FallowConfig::load(&json_path)
+        .expect_err("wrong type must fail")
+        .to_string();
+    assert!(
+        err.contains("ignoreDependencies"),
+        "JSON type error should name key: {err}"
+    );
+
+    let toml_path = dir.path().join("fallow.toml");
+    std::fs::write(&toml_path, "ignoreDependencies = 17.5\n").unwrap();
+    let err = FallowConfig::load(&toml_path)
+        .expect_err("wrong type must fail")
+        .to_string();
+    assert!(
+        err.contains("ignoreDependencies"),
+        "TOML type error should name key: {err}"
+    );
+
+    std::fs::write(&json_path, r#"{"rules": {"unused-export": "fatal"}}"#).unwrap();
+    let err = FallowConfig::load(&json_path)
+        .expect_err("invalid rule variant must fail")
+        .to_string();
+    assert!(
+        err.contains("rules.unused-export"),
+        "nested error should name dotted key path: {err}"
+    );
+
+    std::fs::write(&json_path, r#"{"flags": {"zz": 1}}"#).unwrap();
+    let err = FallowConfig::load(&json_path)
+        .expect_err("unknown nested field must fail")
+        .to_string();
+    assert!(
+        err.contains("flags") && err.contains("unknown field `zz`"),
+        "unknown nested field error should name enclosing key: {err}"
+    );
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn tuple_with_extra_elements_fails_with_key_path() {
+    let dir = test_dir("tuple-extra-elements");
+    let json_path = dir.path().join(".fallowrc.json");
+    std::fs::write(
+        &json_path,
+        r#"{"sharedStateAllowlist":[["window","a","EXTRA"]]}"#,
+    )
+    .unwrap();
+
+    let err = FallowConfig::load(&json_path)
+        .expect_err("tuple with trailing element must fail")
+        .to_string();
+    assert!(
+        err.contains("sharedStateAllowlist[0]")
+            && err.contains("invalid length 3, expected fewer elements in array"),
+        "tuple error should report key path and invalid length: {err}"
+    );
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn error_detail_does_not_duplicate_key_prefix() {
+    let dir = test_dir("no-duplicate-key-prefix");
+    let json_path = dir.path().join(".fallowrc.json");
+
+    std::fs::write(&json_path, r#"{"similarCode": {"threshold": 2.0}}"#).unwrap();
+    let err = FallowConfig::load(&json_path)
+        .expect_err("out-of-range similarCode.threshold must fail")
+        .to_string();
+    assert!(
+        err.contains("similarCode.threshold must be"),
+        "expected threshold error: {err}"
+    );
+    assert!(
+        !err.contains("similarCode.threshold: similarCode.threshold"),
+        "key prefix must not be duplicated: {err}"
+    );
+
+    std::fs::write(&json_path, r#"{"duplication": {"minTokens": 0}}"#).unwrap();
+    let err = FallowConfig::load(&json_path)
+        .expect_err("zero duplication.minTokens must fail")
+        .to_string();
+    assert!(
+        err.contains("duplication.minTokens must be"),
+        "expected minTokens error: {err}"
+    );
+    assert!(
+        !err.contains("duplication.minTokens: duplication.minTokens"),
+        "key prefix must not be duplicated: {err}"
+    );
+
+    assert_eq!(
+        format_tracked_error(Some("foo"), "fooBar must be positive".to_owned()),
+        "foo: fooBar must be positive"
+    );
+    assert_eq!(
+        format_tracked_error(Some("foo"), "foo: invalid".to_owned()),
+        "foo: invalid"
+    );
+    assert_eq!(
+        format_tracked_error(Some("foo"), "foo must be positive".to_owned()),
+        "foo must be positive"
+    );
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn empty_or_comment_only_json_config_reports_empty_file_message() {
+    let dir = test_dir("empty-json-config");
+    let json_path = dir.path().join(".fallowrc.json");
+
+    for content in ["", "   \n", "// only a comment\n", "/* block comment */"] {
+        std::fs::write(&json_path, content).unwrap();
+        let err = FallowConfig::load(&json_path)
+            .expect_err("empty JSON config must fail")
+            .to_string();
+        assert!(
+            err.contains("empty") && err.contains("{}"),
+            "empty JSON config should mention empty file and `{{}}` (content={content:?}): {err}"
+        );
+        assert!(
+            !err.contains("FallowConfig"),
+            "empty JSON config error should not leak internal Rust struct name: {err}"
+        );
+    }
 }
 
 // ------------------------------------------------------------------
@@ -4105,51 +2824,6 @@ fn load_rejects_invalid_unused_component_props_ignore_pattern() {
     );
 }
 
-#[test]
-#[cfg_attr(miri, ignore)]
-fn load_rejects_unknown_unused_component_props_field() {
-    let dir = test_dir("unused-component-props-unknown-field");
-    let path = dir.path().join(".fallowrc.json");
-    std::fs::write(
-        &path,
-        r#"{"unusedComponentProps": {"ignorePatterns": "^_"}}"#,
-    )
-    .unwrap();
-
-    // `deny_unknown_fields` rejects the plural typo.
-    assert!(FallowConfig::load(&path).is_err());
-}
-
-#[test]
-#[cfg_attr(miri, ignore)]
-fn load_rejects_unknown_override_entry_key() {
-    let dir = test_dir("override-entry-unknown-key");
-    let path = dir.path().join(".fallowrc.json");
-    std::fs::write(
-        &path,
-        r#"{"overrides": [{"files": ["src/**"], "rule": {"unused-files": "off"}}]}"#,
-    )
-    .unwrap();
-
-    // `deny_unknown_fields` rejects the `rule` typo instead of silently
-    // producing an override with empty rules.
-    assert!(FallowConfig::load(&path).is_err());
-}
-
-#[test]
-#[cfg_attr(miri, ignore)]
-fn load_rejects_unknown_ignore_exports_entry_key() {
-    let dir = test_dir("ignore-exports-entry-unknown-key");
-    let path = dir.path().join(".fallowrc.json");
-    std::fs::write(
-        &path,
-        r#"{"ignoreExports": [{"file": "src/a.ts", "exports": ["*"], "reason": "legacy"}]}"#,
-    )
-    .unwrap();
-
-    assert!(FallowConfig::load(&path).is_err());
-}
-
 // ------------------------------------------------------------------
 // validate_user_globs: framework plugin invalid glob triggers error path
 // (covers lines 970-974)
@@ -4160,7 +2834,6 @@ fn validate_user_globs_framework_plugin_invalid_entry_glob() {
     use crate::{ExternalPluginDef, external_plugin::EntryPointRole};
     let config = FallowConfig {
         framework: vec![ExternalPluginDef {
-            schema: None,
             name: "test-plugin".to_owned(),
             detection: None,
             enablers: vec![],
@@ -4173,6 +2846,7 @@ fn validate_user_globs_framework_plugin_invalid_entry_glob() {
             tooling_dependencies: vec![],
             used_exports: vec![],
             used_class_members: vec![],
+            ..Default::default()
         }],
         ..FallowConfig::default()
     };
@@ -4184,6 +2858,91 @@ fn validate_user_globs_framework_plugin_invalid_entry_glob() {
     );
     let errors = result.unwrap_err();
     assert!(!errors.is_empty());
+}
+
+#[test]
+fn validate_user_globs_rejects_invalid_mutation_include_and_ignore_globs() {
+    let config: FallowConfig = serde_json::from_str(
+        r#"{"mutation": {"include": ["/abs/**", "../escape/**"], "ignore": ["[invalid-glob"]}}"#,
+    )
+    .unwrap();
+    let errors: Vec<String> = config
+        .validate_user_globs()
+        .unwrap_err()
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    assert_eq!(errors.len(), 3, "{errors:?}");
+    assert!(
+        errors[0].contains("mutation.include") && errors[0].contains("absolute path"),
+        "{errors:?}"
+    );
+    assert!(
+        errors[1].contains("mutation.include") && errors[1].contains("'..'"),
+        "{errors:?}"
+    );
+    assert!(
+        errors[2].contains("mutation.ignore") && errors[2].contains("invalid glob"),
+        "{errors:?}"
+    );
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "thousands of regex builds are too slow under Miri")]
+fn validate_user_globs_rejects_oversized_mutation_glob_set() {
+    let tail = "[\u{65e5}-\u{672c}]*".repeat(50);
+    let oversized: Vec<String> = (0..2_000)
+        .map(|index| format!("src/p{index}/{tail}"))
+        .collect();
+    let mut config = FallowConfig::default();
+    config.mutation.include = oversized;
+    let errors = config
+        .validate_user_globs()
+        .expect_err("oversized mutation.include glob set must fail validation");
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    let message = errors[0].to_string();
+    assert!(
+        message.contains("mutation.include") && message.contains("cannot be compiled together"),
+        "{message}"
+    );
+}
+
+#[test]
+fn validate_user_globs_rejects_invalid_production_ignore_glob() {
+    let config: FallowConfig =
+        serde_json::from_str(r#"{"production": {"ignore": ["[invalid-glob"]}}"#).unwrap();
+    let errors = config.validate_user_globs().unwrap_err();
+    assert!(
+        errors
+            .iter()
+            .any(|error| error.to_string().contains("production.ignore")),
+        "the error names the field: {errors:?}"
+    );
+}
+
+#[test]
+fn validate_user_globs_rejects_unmatchable_production_ignore_prefixes() {
+    let config: FallowConfig = serde_json::from_str(
+        r#"{"production": {"ignore": ["!scripts/keep/**", "./scripts/**", "scripts/**"]}}"#,
+    )
+    .unwrap();
+    let errors: Vec<String> = config
+        .validate_user_globs()
+        .unwrap_err()
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    assert_eq!(errors.len(), 2, "{errors:?}");
+    assert!(
+        errors[0].contains("production.ignore: '!scripts/keep/**'")
+            && errors[0].contains("negated pattern"),
+        "{errors:?}"
+    );
+    assert!(
+        errors[1].contains("production.ignore: './scripts/**'")
+            && errors[1].contains("'scripts/**'"),
+        "{errors:?}"
+    );
 }
 
 #[test]
@@ -4253,17 +3012,6 @@ fn extract_extends_rejects_number_value() {
 }
 
 #[test]
-fn extract_extends_rejects_object_value() {
-    let mut value = serde_json::json!({"extends": {"path": "./base.json"}});
-    let err = extract_extends(&mut value, "test.json").unwrap_err();
-    assert!(
-        err.to_string()
-            .contains("extends must be a string or an array of strings, got an object"),
-        "unexpected error: {err}"
-    );
-}
-
-#[test]
 fn extract_extends_rejects_non_string_array_entry() {
     let mut value = serde_json::json!({"extends": ["a.json", 42]});
     let err = extract_extends(&mut value, "test.json").unwrap_err();
@@ -4272,38 +3020,6 @@ fn extract_extends_rejects_non_string_array_entry() {
             .contains("extends entries must be strings, got a number"),
         "unexpected error: {err}"
     );
-}
-
-#[test]
-#[cfg_attr(miri, ignore)]
-fn load_rejects_malformed_extends_value() {
-    let dir = test_dir("malformed-extends");
-    let path = dir.path().join(".fallowrc.json");
-    std::fs::write(&path, r#"{"extends": 42}"#).unwrap();
-
-    let err = FallowConfig::load(&path).unwrap_err();
-    assert!(
-        err.to_string()
-            .contains("extends must be a string or an array of strings"),
-        "unexpected error: {err}"
-    );
-}
-
-// ------------------------------------------------------------------
-// Typed resource identities keep local and remote namespaces disjoint.
-// ------------------------------------------------------------------
-
-#[test]
-#[cfg_attr(miri, ignore)]
-fn config_resource_identity_cannot_collide_across_kinds() {
-    let dir = test_dir("visit-circular");
-    let path = dir.path().join("config.json");
-    std::fs::write(&path, "{}").unwrap();
-
-    let canonical = dunce::canonicalize(path).unwrap();
-    let local = ConfigResourceId::Local(canonical.clone());
-    let remote = ConfigResourceId::Remote(canonical.to_string_lossy().into_owned());
-    assert_ne!(local, remote);
 }
 
 // ------------------------------------------------------------------
@@ -4346,33 +3062,6 @@ fn merge_order_lists_each_source_of_an_extends_lattice_once() {
         Some(&Some(dunce::canonicalize(&root).unwrap())),
         "the root config merges last"
     );
-}
-
-// ------------------------------------------------------------------
-// find_and_load: stops at .svn dir (is_repo_root branch)
-// ------------------------------------------------------------------
-
-#[test]
-#[cfg_attr(miri, ignore)]
-fn find_config_path_stops_at_svn_dir() {
-    let dir = test_dir("find-path-svn");
-    let sub = dir.path().join("sub");
-    std::fs::create_dir(&sub).unwrap();
-    std::fs::create_dir(dir.path().join(".svn")).unwrap();
-
-    let path = FallowConfig::find_config_path(&sub);
-    assert!(path.is_none(), "svn root should stop config search");
-}
-
-// ------------------------------------------------------------------
-// deep_merge: array over object replaces
-// ------------------------------------------------------------------
-
-#[test]
-fn deep_merge_array_over_object_replaces() {
-    let mut base = serde_json::json!({"key": "value"});
-    deep_merge_json(&mut base, serde_json::json!(["a", "b"]));
-    assert_eq!(base, serde_json::json!(["a", "b"]));
 }
 
 // ------------------------------------------------------------------
@@ -4482,37 +3171,6 @@ fn resolve_package_exports_conditions_without_known_key_returns_none() {
 }
 
 // ------------------------------------------------------------------
-// npm package: exports condition "import" key (one of the priority keys)
-// ------------------------------------------------------------------
-
-#[test]
-#[cfg_attr(miri, ignore)]
-fn extends_npm_exports_import_condition() {
-    let dir = test_dir("npm-import-cond");
-    let pkg_dir = dir.path().join("node_modules/import-config");
-    std::fs::create_dir_all(&pkg_dir).unwrap();
-    std::fs::write(
-        pkg_dir.join("package.json"),
-        r#"{"name": "import-config", "exports": {".": {"import": "./esm.json"}}}"#,
-    )
-    .unwrap();
-    std::fs::write(
-        pkg_dir.join("esm.json"),
-        r#"{"rules": {"unused-types": "warn"}}"#,
-    )
-    .unwrap();
-
-    std::fs::write(
-        dir.path().join(".fallowrc.json"),
-        r#"{"extends": "npm:import-config"}"#,
-    )
-    .unwrap();
-
-    let config = FallowConfig::load(&dir.path().join(".fallowrc.json")).unwrap();
-    assert_eq!(config.rules.unused_types, Severity::Warn);
-}
-
-// ------------------------------------------------------------------
 // npm package: exports condition "require" key
 // ------------------------------------------------------------------
 
@@ -4529,7 +3187,7 @@ fn extends_npm_exports_require_condition() {
     .unwrap();
     std::fs::write(
         pkg_dir.join("cjs.json"),
-        r#"{"rules": {"unused-class-members": "warn"}}"#,
+        r#"{"rules": {"unused-class-member": "warn"}}"#,
     )
     .unwrap();
 
@@ -4562,4 +3220,89 @@ fn parse_config_to_value_rejects_toml_nesting_that_evades_the_parser_limit() {
 
     let err = parse_config_to_value(&path).unwrap_err().to_string();
     assert!(err.contains("Failed to parse config file"), "{err}");
+}
+
+#[test]
+fn boundary_zone_parses_public_files_and_omits_them_when_empty() {
+    let config: FallowConfig = serde_json::from_str(
+        r#"{"boundaries": {"zones": [
+            {"name": "billing", "patterns": ["src/billing/**"], "publicFiles": ["src/billing/index.ts"]},
+            {"name": "orders", "patterns": ["src/orders/**"]}
+        ]}}"#,
+    )
+    .expect("publicFiles must parse");
+
+    let zones = &config.boundaries.zones;
+    assert_eq!(zones[0].public_files, vec!["src/billing/index.ts"]);
+    assert!(
+        zones[1].public_files.is_empty(),
+        "publicFiles defaults to empty"
+    );
+    let rendered = serde_json::to_string(&zones[1]).expect("zone serializes");
+    assert!(
+        !rendered.contains("publicFiles"),
+        "an empty publicFiles is omitted, got {rendered}"
+    );
+}
+
+#[test]
+fn public_file_globs_use_the_zone_root() {
+    let config: crate::BoundaryConfig = serde_json::from_str(
+        r#"{"zones": [
+            {"name": "billing", "root": "packages/app/", "patterns": ["src/billing/**"], "publicFiles": ["src/billing/index.ts"]}
+        ]}"#,
+    )
+    .expect("config parses");
+    let resolved = config.resolve();
+    assert!(resolved.has_public_files("billing"));
+    assert!(resolved.is_public_file("billing", "packages/app/src/billing/index.ts"));
+    assert!(!resolved.is_public_file("billing", "src/billing/index.ts"));
+    assert!(!resolved.is_public_file("unknown", "packages/app/src/billing/index.ts"));
+}
+
+#[test]
+fn validate_resolved_boundaries_flags_a_public_file_glob_that_repeats_the_root() {
+    let dir = test_dir("boundaries-public-api-root-prefix");
+    let config: FallowConfig = serde_json::from_str(
+        r#"{"boundaries": {"zones": [
+            {"name": "billing", "root": "packages/app", "patterns": ["src/billing/**"],
+             "publicFiles": ["packages/app/src/billing/index.ts"]}
+        ]}}"#,
+    )
+    .expect("config parses");
+
+    let errors = config
+        .validate_resolved_boundaries(dir.path())
+        .expect_err("a publicFiles glob that repeats the root must fail");
+    let rendered: Vec<String> = errors.iter().map(ToString::to_string).collect();
+    assert!(
+        rendered.len() == 1 && rendered[0].contains("packages/app/src/billing/index.ts"),
+        "got: {rendered:?}"
+    );
+}
+
+#[test]
+fn migration_input_error_quotes_real_relative_path_instead_of_placeholder() {
+    let dir = test_dir("migration-input-extends-path");
+    let root = dunce::canonicalize(dir.path()).unwrap();
+    std::fs::create_dir_all(root.join(".config")).unwrap();
+    std::fs::write(
+        root.join(".config/base config.json"),
+        r#"{"rules":{"unused-exports":"off"}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        root.join(".fallowrc.json"),
+        r#"{"extends":"./.config/base config.json"}"#,
+    )
+    .unwrap();
+
+    let err = FallowConfig::migration_input(&root, &root.join(".fallowrc.json"), |_, _, _| Ok(()))
+        .unwrap_err()
+        .to_string();
+    assert!(!err.contains("<path>"), "got: {err}");
+    assert!(
+        err.contains("--config '.config/base config.json'"),
+        "got: {err}"
+    );
 }

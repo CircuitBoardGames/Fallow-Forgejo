@@ -1,5 +1,7 @@
 //! On-demand, bounded JS and TS function extraction for similar-code providers.
 
+use fallow_types::generated_file::is_generated_source;
+use fallow_types::similar_code::ExtractedSimilarCodeFunctionFlags;
 use std::collections::BTreeSet;
 use std::path::Path;
 
@@ -14,8 +16,8 @@ use oxc_ast::ast::{
     ArrowFunctionExpression, AssignmentExpression, AwaitExpression, CallExpression, Class,
     ClassElement, ComputedMemberExpression, Declaration, ExportDefaultDeclarationKind, Function,
     ImportExpression, JSXElement, JSXFragment, MethodDefinitionKind, NewExpression,
-    ObjectExpression, ObjectPropertyKind, PrivateFieldExpression, Program, PropertyKind, Statement,
-    StaticMemberExpression, TaggedTemplateExpression, ThrowStatement, UnaryExpression,
+    ObjectExpression, ObjectMethodKind, ObjectPropertyKind, PrivateFieldExpression, Program,
+    Statement, StaticMemberExpression, TaggedTemplateExpression, ThrowStatement, UnaryExpression,
     UpdateExpression, VariableDeclaration, YieldExpression,
 };
 use oxc_ast_visit::{Visit, walk};
@@ -31,10 +33,7 @@ use crate::js_text::JsText;
 #[derive(Debug, Clone, Copy)]
 struct ReviewMetadata {
     param_count: u32,
-    is_async: bool,
-    is_generator: bool,
-    has_await: bool,
-    has_throw: bool,
+    flags: ExtractedSimilarCodeFunctionFlags,
     side_effect_hint: SimilarCodeSideEffectHint,
 }
 
@@ -42,8 +41,11 @@ impl ReviewMetadata {
     fn for_function(function: &Function<'_>, syntax_reliable: bool) -> Self {
         Self::from_body(
             function.body.as_deref().map(BodyRef::Block),
-            function.params.items.len(),
-            function.params.rest.is_some(),
+            function
+                .params
+                .items
+                .len()
+                .saturating_add(usize::from(function.params.rest.is_some())),
             function.r#async,
             function.generator,
             syntax_reliable,
@@ -53,8 +55,11 @@ impl ReviewMetadata {
     fn for_arrow(arrow: &ArrowFunctionExpression<'_>, syntax_reliable: bool) -> Self {
         Self::from_body(
             Some(BodyRef::arrow(&arrow.body)),
-            arrow.params.items.len(),
-            arrow.params.rest.is_some(),
+            arrow
+                .params
+                .items
+                .len()
+                .saturating_add(usize::from(arrow.params.rest.is_some())),
             arrow.r#async,
             false,
             syntax_reliable,
@@ -63,8 +68,7 @@ impl ReviewMetadata {
 
     fn from_body(
         body: Option<BodyRef<'_, '_>>,
-        fixed_params: usize,
-        has_rest: bool,
+        param_count: usize,
         is_async: bool,
         is_generator: bool,
         syntax_reliable: bool,
@@ -73,7 +77,6 @@ impl ReviewMetadata {
         if let Some(body) = body {
             body.visit(&mut visitor);
         }
-        let param_count = fixed_params.saturating_add(usize::from(has_rest));
         let side_effect_hint = if !syntax_reliable {
             SimilarCodeSideEffectHint::Unknown
         } else if visitor.may_have_side_effects {
@@ -83,10 +86,12 @@ impl ReviewMetadata {
         };
         Self {
             param_count: u32::try_from(param_count).unwrap_or(u32::MAX),
-            is_async,
-            is_generator,
-            has_await: visitor.has_await,
-            has_throw: visitor.has_throw,
+            flags: fallow_types::flag_set!(ExtractedSimilarCodeFunctionFlags {
+                IS_ASYNC: is_async,
+                IS_GENERATOR: is_generator,
+                HAS_AWAIT: visitor.has_await,
+                HAS_THROW: visitor.has_throw,
+            }),
             side_effect_hint,
         }
     }
@@ -343,7 +348,7 @@ impl<'a> ExtractionBuilder<'a> {
                 self.record_skip(SimilarCodeExtractionSkipReason::DeclarationWithoutBody, 1);
                 continue;
             }
-            if method.kind != MethodDefinitionKind::Method || method.computed {
+            if method.kind != MethodDefinitionKind::Method || method.key.is_computed() {
                 self.record_skip(SimilarCodeExtractionSkipReason::UnsupportedFunctionForm, 1);
                 continue;
             }
@@ -362,22 +367,17 @@ impl<'a> ExtractionBuilder<'a> {
 
     fn collect_object_methods(&mut self, object: &ObjectExpression<'_>, binding_name: &str) {
         for property in &object.properties {
-            let ObjectPropertyKind::ObjectProperty(property) = property else {
+            let ObjectPropertyKind::MethodProperty(property) = property else {
                 continue;
             };
-            if !property.method {
-                continue;
-            }
-            let oxc_ast::ast::Expression::FunctionExpression(function) = &property.value else {
-                continue;
-            };
+            let function = &property.value;
             self.classified_spans
                 .insert((function.span.start, function.span.end));
             if function.body.is_none() {
                 self.record_skip(SimilarCodeExtractionSkipReason::DeclarationWithoutBody, 1);
                 continue;
             }
-            if property.kind != PropertyKind::Init || property.computed {
+            if property.kind != ObjectMethodKind::Method || property.key.is_computed() {
                 self.record_skip(SimilarCodeExtractionSkipReason::UnsupportedFunctionForm, 1);
                 continue;
             }
@@ -502,10 +502,7 @@ impl<'a> ExtractionBuilder<'a> {
             source_sha256,
             source: source.to_string(),
             param_count: metadata.param_count,
-            is_async: metadata.is_async,
-            is_generator: metadata.is_generator,
-            has_await: metadata.has_await,
-            has_throw: metadata.has_throw,
+            flags: metadata.flags,
             side_effect_hint: metadata.side_effect_hint,
         });
     }
@@ -631,27 +628,6 @@ fn is_declaration_file(file: &str) -> bool {
     file.ends_with(".d.ts") || file.ends_with(".d.mts") || file.ends_with(".d.cts")
 }
 
-fn is_generated_source(file: &str, source: &str) -> bool {
-    let lower_file = file.to_ascii_lowercase();
-    let generated_path = lower_file.split('/').any(|part| {
-        matches!(part, "generated" | "__generated__")
-            || part.contains(".generated.")
-            || part.contains(".gen.")
-    });
-    if generated_path {
-        return true;
-    }
-
-    let header = source
-        .chars()
-        .take(2_048)
-        .collect::<String>()
-        .to_ascii_lowercase();
-    header.contains("@generated")
-        || (header.contains("do not edit")
-            && (header.contains("code generated") || header.contains("automatically generated")))
-}
-
 fn utf8_line_col(source: &str, line_offsets: &[u32], byte_offset: u32) -> Option<(u32, u32)> {
     let line_index = match line_offsets.binary_search(&byte_offset) {
         Ok(index) => index,
@@ -694,6 +670,7 @@ fn build_result(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fallow_types::similar_code::ExtractedSimilarCodeFunctionFlags;
 
     fn extract(file: &str, source: &str) -> SimilarCodeExtraction {
         extract_similar_code_functions(
@@ -844,17 +821,34 @@ function wrapper() {
 
         let load = find("load");
         assert_eq!(load.param_count, 2);
-        assert!(load.is_async);
-        assert!(!load.is_generator);
-        assert!(load.has_await);
-        assert!(load.has_throw);
+        assert!(
+            load.flags
+                .contains(ExtractedSimilarCodeFunctionFlags::IS_ASYNC)
+        );
+        assert!(
+            !load
+                .flags
+                .contains(ExtractedSimilarCodeFunctionFlags::IS_GENERATOR)
+        );
+        assert!(
+            load.flags
+                .contains(ExtractedSimilarCodeFunctionFlags::HAS_AWAIT)
+        );
+        assert!(
+            load.flags
+                .contains(ExtractedSimilarCodeFunctionFlags::HAS_THROW)
+        );
         assert_eq!(
             load.side_effect_hint,
             SimilarCodeSideEffectHint::MayHaveSideEffects
         );
 
         let generate = find("generate");
-        assert!(generate.is_generator);
+        assert!(
+            generate
+                .flags
+                .contains(ExtractedSimilarCodeFunctionFlags::IS_GENERATOR)
+        );
         assert_eq!(
             generate.side_effect_hint,
             SimilarCodeSideEffectHint::MayHaveSideEffects
@@ -868,8 +862,16 @@ function wrapper() {
         );
 
         let wrapper = find("wrapper");
-        assert!(!wrapper.has_await);
-        assert!(!wrapper.has_throw);
+        assert!(
+            !wrapper
+                .flags
+                .contains(ExtractedSimilarCodeFunctionFlags::HAS_AWAIT)
+        );
+        assert!(
+            !wrapper
+                .flags
+                .contains(ExtractedSimilarCodeFunctionFlags::HAS_THROW)
+        );
         assert_eq!(
             wrapper.side_effect_hint,
             SimilarCodeSideEffectHint::PureLooking
@@ -912,6 +914,36 @@ function wrapper() {
                 reason: SimilarCodeExtractionSkipReason::DeclarationFile,
                 count: 1,
             }]
+        );
+    }
+
+    #[test]
+    fn do_not_edit_headers_mark_a_generated_source() {
+        let generated_headers = [
+            "// Code generated by make.mjs. DO NOT EDIT.",
+            "// AUTO-GENERATED by scripts/make.mjs, DO NOT EDIT",
+            "/* Autogenerated file. Do not edit. */",
+            "// This file is automatically generated. Do not edit.",
+        ];
+        for header in generated_headers {
+            let result = extract(
+                "src/data.ts",
+                &format!("{header}\nexport const call = () => 1;"),
+            );
+            assert_eq!(
+                skip_count(&result, SimilarCodeExtractionSkipReason::GeneratedSource),
+                1,
+                "{header}"
+            );
+        }
+
+        let written = extract(
+            "src/data.ts",
+            "// AUTO-GENERATED values are checked here\nexport const call = () => 1;",
+        );
+        assert_eq!(
+            skip_count(&written, SimilarCodeExtractionSkipReason::GeneratedSource),
+            0
         );
     }
 

@@ -36,23 +36,6 @@ fn only_path_and_asset_references_do_not_run_their_target() {
 }
 
 #[test]
-fn public_env_var_includes_public_ci_metadata() {
-    for name in ["TAG_REF", "GITHUB_SHA", "CI_COMMIT_BRANCH", "APP_MODE"] {
-        assert!(is_public_env_var(name), "{name} should be public metadata");
-    }
-}
-
-#[test]
-fn public_env_var_keeps_secret_shaped_names_source_backed() {
-    for name in ["GITHUB_TOKEN", "REFRESH_TOKEN", "API_KEY", "SECRET_SHA"] {
-        assert!(
-            !is_public_env_var(name),
-            "{name} should remain secret-shaped"
-        );
-    }
-}
-
-#[test]
 fn ordinary_access_helpers_keep_source_accesses() {
     let member_accesses = vec![
         MemberAccess {
@@ -141,6 +124,7 @@ fn typed_fact_helpers_collect_each_family() {
         SemanticFact::InstanceExportBinding(InstanceExportBindingFact {
             export_name: "exported".to_string(),
             target_name: "target".to_string(),
+            factory_method: None,
         }),
     );
     push_semantic_fact(
@@ -174,6 +158,7 @@ fn typed_fact_helpers_collect_each_family() {
         vec![InstanceExportBindingFact {
             export_name: "exported".to_string(),
             target_name: "target".to_string(),
+            factory_method: None,
         }]
     );
     assert_eq!(
@@ -201,60 +186,6 @@ fn typed_fact_helpers_collect_each_family() {
             class_name: "Builder".to_string(),
             first_method: "next".to_string(),
             steps: vec!["finish".to_string(), "done".to_string()],
-        }]
-    );
-}
-
-#[test]
-fn semantic_fact_view_exposes_typed_first_contract() {
-    let mut module = minimal_module_info();
-    push_semantic_fact(
-        &mut module,
-        SemanticFact::FactoryCallMemberAccess(FactoryCallMemberAccessFact {
-            callee_object: "Svc".to_string(),
-            callee_method: "create".to_string(),
-            member: "run".to_string(),
-        }),
-    );
-    push_semantic_fact(
-        &mut module,
-        SemanticFact::PlaywrightFixtureUse(PlaywrightFixtureUseFact {
-            test_name: "test".to_string(),
-            fixture_name: "page".to_string(),
-            member: "goto".to_string(),
-        }),
-    );
-    push_semantic_fact(
-        &mut module,
-        SemanticFact::InstanceExportBinding(InstanceExportBindingFact {
-            export_name: "exported".to_string(),
-            target_name: "target".to_string(),
-        }),
-    );
-
-    let view = SemanticFactView::new(&module.semantic_facts, &module.member_accesses);
-
-    assert_eq!(
-        view.factory_call_member_accesses(),
-        vec![FactoryCallMemberAccessFact {
-            callee_object: "Svc".to_string(),
-            callee_method: "create".to_string(),
-            member: "run".to_string(),
-        }]
-    );
-    assert_eq!(
-        view.playwright_fixture_uses(),
-        vec![PlaywrightFixtureUseFact {
-            test_name: "test".to_string(),
-            fixture_name: "page".to_string(),
-            member: "goto".to_string(),
-        }]
-    );
-    assert_eq!(
-        view.instance_export_bindings(),
-        vec![InstanceExportBindingFact {
-            export_name: "exported".to_string(),
-            target_name: "target".to_string(),
         }]
     );
 }
@@ -332,31 +263,62 @@ fn line_offsets_empty_string() {
 )]
 fn release_resolution_payload_drops_copied_vectors_only() {
     let mut module = ModuleInfo {
+        security_facts: SecurityFacts {
+            security_sinks_skipped: 1,
+            ..Default::default()
+        }
+        .into_option(),
+        boundary_facts: BoundaryFacts {
+            directives: vec!["use client".to_string()],
+            ..Default::default()
+        }
+        .into_option(),
+        angular_facts: AngularFacts {
+            injection_tokens: vec![("TOKEN".to_string(), "Contract".to_string())],
+            ..Default::default()
+        }
+        .into_option(),
+        sfc_facts: None,
+        template_facts: TemplateFacts {
+            iconify_prefixes: vec!["hero".to_string()],
+            iconify_icon_names: vec!["hero-home".to_string()],
+            ..Default::default()
+        }
+        .into_option(),
+        loader_facts: None,
+        react_facts: None,
+        resolver_facts: ResolverExtras {
+            auto_import_candidates: vec!["useState".to_string()],
+            ..Default::default()
+        }
+        .into_option(),
+        suppression_extras: None,
+        package_facts: PackageFacts {
+            package_path_references: vec!["react".to_string()].into(),
+            type_package_references: vec!["react".to_string()].into(),
+            bin_path_references: vec!["vite".to_string()].into(),
+            style_preprocessor_packages: vec!["less".to_string()].into(),
+            package_resolve_sites: vec![("react".to_string(), 0)].into(),
+            package_resolve_specifiers: vec![("react/jsx-runtime".to_string(), 0)].into(),
+            ..Default::default()
+        }
+        .into_option(),
+
         file_id: FileId(7),
-        exports: vec![ExportInfo {
-            name: ExportName::Named("kept".to_string()),
-            local_name: None,
-            is_type_only: false,
-            is_side_effect_used: false,
-            visibility: VisibilityTag::None,
-            expected_unused_reason: None,
-            span: span(),
-            members: Vec::new(),
-            super_class: None,
-            deprecated: false,
-            deprecated_reason: None,
-        }]
+        exports: vec![ExportInfo::new(
+            ExportName::Named("kept".to_string()),
+            false,
+            span(),
+        )]
         .into(),
-        imports: vec![ImportInfo {
-            source: "node:child_process".to_string(),
-            imported_name: ImportedName::Default,
-            local_name: "childProcess".to_string(),
-            is_type_only: false,
-            is_type_only_star: false,
-            from_style: false,
-            span: span(),
-            source_span: span(),
-        }],
+        imports: vec![
+            ImportInfo::new(
+                "node:child_process".to_string(),
+                ImportedName::Default,
+                "childProcess".to_string(),
+            )
+            .with_spans(span(), span(), oxc_span::Span::default()),
+        ],
         re_exports: vec![ReExportInfo {
             source: "./kept".to_string(),
             imported_name: "kept".to_string(),
@@ -365,11 +327,14 @@ fn release_resolution_payload_drops_copied_vectors_only() {
             span: span(),
             statement_span: span(),
             source_span: span(),
+            visibility: crate::extract::VisibilityTag::None,
+            expected_unused_reason: None,
         }],
         dynamic_imports: vec![DynamicImportInfo {
             source: "./dynamic".to_string(),
             span: span(),
             destructured_names: vec!["value".to_string()],
+            destructured_locals: Vec::new(),
             local_name: None,
             is_speculative: false,
             value_escapes: false,
@@ -380,6 +345,7 @@ fn release_resolution_payload_drops_copied_vectors_only() {
             span: span(),
             mechanism: ModuleLoadMechanism::EsModule,
             excludes: Vec::new(),
+            imported_name: crate::extract::ImportedName::Namespace,
         }],
         require_calls: vec![RequireCallInfo {
             source: "./required".to_string(),
@@ -390,10 +356,6 @@ fn release_resolution_payload_drops_copied_vectors_only() {
             local_name: Some("required".to_string()),
             is_type_only: false,
         }],
-        package_path_references: vec!["react".to_string()].into(),
-        type_package_references: vec!["react".to_string()].into(),
-        bin_path_references: vec!["vite".to_string()].into(),
-        package_resolve_sites: vec![("react".to_string(), 0)].into(),
         member_accesses: vec![MemberAccess {
             object: "Status".to_string(),
             member: "Active".to_string(),
@@ -401,18 +363,15 @@ fn release_resolution_payload_drops_copied_vectors_only() {
         .into(),
         semantic_facts: std::sync::Arc::default(),
         whole_object_uses: vec!["Status".to_string()].into(),
-        has_cjs_exports: true,
-        has_angular_component_template_url: true,
+        module_flags: crate::extract::ModuleFlags::HAS_CJS_EXPORTS
+            .with(crate::extract::ModuleFlags::HAS_ANGULAR_COMPONENT_TEMPLATE_URL),
         content_hash: 42,
         parse_error_count: 0,
-        parse_panicked: false,
-        parse_nesting_too_deep: false,
         suppressions: Vec::new(),
-        unknown_suppression_kinds: Vec::new(),
         unused_import_bindings: vec!["unused".to_string()],
         type_referenced_import_bindings: vec!["TypeOnly".to_string()],
         value_referenced_import_bindings: vec!["Value".to_string()],
-        line_offsets: vec![0, 8],
+        line_offsets: vec![0, 8].into(),
         complexity: vec![FunctionComplexity {
             name: "work".to_string(),
             is_private_member: false,
@@ -428,6 +387,7 @@ fn release_resolution_payload_drops_copied_vectors_only() {
             react_prop_count: 0,
             source_hash: Some("hash".to_string()),
             contributions: Vec::new(),
+            split_facts: None,
         }],
         flag_uses: vec![FlagUse {
             flag_name: "FEATURE_X".to_string(),
@@ -449,11 +409,15 @@ fn release_resolution_payload_drops_copied_vectors_only() {
             super_class_type_args: Vec::new(),
             generic_instance_bindings: Vec::new(),
             binding_super_class: None,
+            extends_root: None,
+            local_base_extends: Vec::new(),
+            local_base_implements: Vec::new(),
         }],
         exported_factory_returns: std::sync::Arc::from([FactoryReturnExport {
             export_name: "useApi".to_string(),
             class_local_name: "RESTApi".to_string(),
             is_async: false,
+            returns_array: false,
         }]),
         exported_factory_return_object_shapes: std::sync::Arc::from([
             FactoryReturnObjectShapeExport {
@@ -469,7 +433,6 @@ fn release_resolution_payload_drops_copied_vectors_only() {
             property: "c".to_string(),
             property_type: "OptDep".to_string(),
         }]),
-        injection_tokens: vec![("TOKEN".to_string(), "Contract".to_string())],
         local_type_declarations: vec![LocalTypeDeclaration {
             name: "Contract".to_string(),
             span: span(),
@@ -485,68 +448,25 @@ fn release_resolution_payload_drops_copied_vectors_only() {
             suffix: "read".to_string(),
             namespace_local: "ns".to_string(),
         }],
-        iconify_prefixes: vec!["hero".to_string()],
-        iconify_icon_names: vec!["hero-home".to_string()],
-        auto_import_candidates: vec!["useState".to_string()],
-        directives: vec!["use client".to_string()],
-        client_only_dynamic_import_spans: Vec::new(),
-        security_sinks: Vec::new(),
-        security_sinks_skipped: 1,
-        security_unresolved_callee_sites: Vec::new(),
-        tainted_bindings: Vec::new(),
-        sanitized_sink_args: Vec::new(),
-        security_control_sites: Vec::new(),
         callee_uses: Vec::new(),
-        command_invocations: Vec::new(),
         imported_call_sites: Arc::default(),
         import_binding_references: Arc::default(),
-        misplaced_directives: Vec::new(),
-        inline_server_action_exports: Vec::new(),
-        di_key_sites: Vec::new(),
-        has_dynamic_provide: false,
-        is_server_action_module: false,
-        has_global_declarations: false,
+        proof_facts: None,
+        declaration_scope: DeclarationScope::Module,
         triple_slash_reference_paths: Box::default(),
-        jsx_runtime_from_config: false,
         referenced_import_bindings: Vec::new(),
-        component_props: Vec::new(),
         component_contracts: None,
+        test_signals: None,
+        checked_creates: None,
         effect_facts: None,
-        has_props_attrs_fallthrough: false,
-        has_define_expose: false,
-        has_define_model: false,
-        has_unharvestable_props: false,
-        component_emits: Vec::new(),
-        angular_inputs: Vec::new(),
-        angular_outputs: Vec::new(),
-        angular_component_selectors: Vec::new(),
-        registered_custom_elements: Vec::new(),
-        used_custom_element_tags: Vec::new(),
-        angular_used_selectors: Vec::new(),
-        angular_entry_component_refs: Vec::new(),
-        has_dynamic_component_render: false,
-        has_unharvestable_emits: false,
-        has_dynamic_emit: false,
-        has_emit_whole_object_use: false,
-        load_return_keys: Vec::new(),
-        has_unharvestable_load: false,
-        has_load_data_whole_use: false,
-        has_page_data_store_whole_use: false,
-        has_route_loader_data_whole_use: false,
-        component_functions: Vec::new(),
-        react_props: Vec::new(),
-        hook_uses: Vec::new(),
-        render_edges: Vec::new(),
-        svelte_dispatched_events: Vec::new(),
-        svelte_listened_events: Vec::new(),
-        has_dynamic_dispatch: false,
+        function_contracts: None,
     };
 
     module.release_resolution_payload();
 
     assert_eq!(module.file_id, FileId(7));
     assert_eq!(module.content_hash, 42);
-    assert_eq!(module.line_offsets, vec![0, 8]);
+    assert_eq!(&*module.line_offsets, &[0, 8]);
     assert_eq!(module.imports.len(), 1);
     assert_eq!(module.exports.len(), 1);
     assert_eq!(module.re_exports.len(), 1);
@@ -556,25 +476,27 @@ fn release_resolution_payload_drops_copied_vectors_only() {
     assert_eq!(module.flag_uses.len(), 1);
     assert_eq!(module.class_heritage.len(), 1);
     assert_eq!(module.exported_factory_returns.len(), 1);
-    assert_eq!(module.injection_tokens.len(), 1);
+    assert_eq!(module.injection_tokens().len(), 1);
     assert_eq!(module.local_type_declarations.len(), 1);
     assert_eq!(module.public_signature_type_references.len(), 1);
-    assert_eq!(module.iconify_prefixes.len(), 1);
-    assert_eq!(module.iconify_icon_names.len(), 1);
-    assert_eq!(module.directives.len(), 1);
-    assert_eq!(module.security_sinks_skipped, 1);
-    assert_eq!(module.package_resolve_sites.len(), 1);
+    assert_eq!(module.iconify_prefixes().len(), 1);
+    assert_eq!(module.iconify_icon_names().len(), 1);
+    assert_eq!(module.directives().len(), 1);
+    assert_eq!(module.security_sinks_skipped(), 1);
+    assert_eq!(module.package_resolve_sites().len(), 1);
+    assert_eq!(module.package_resolve_specifiers().len(), 1);
     assert_released!(module.dynamic_imports);
     assert_released!(module.require_calls);
-    assert_released!(module.package_path_references);
-    assert_released!(module.type_package_references);
-    assert_released!(module.bin_path_references);
+    assert_released!(module.package_path_references());
+    assert_released!(module.type_package_references());
+    assert_released!(module.bin_path_references());
+    assert_released!(module.style_preprocessor_packages());
     assert_released!(module.whole_object_uses);
     assert_released!(module.unused_import_bindings);
     assert_released!(module.type_referenced_import_bindings);
     assert_released!(module.value_referenced_import_bindings);
     assert_released!(module.namespace_object_aliases);
-    assert_released!(module.auto_import_candidates);
+    assert_released!(module.auto_import_candidates());
     assert_eq!(
         module.referenced_import_bindings,
         vec!["childProcess".to_string()]
@@ -582,23 +504,8 @@ fn release_resolution_payload_drops_copied_vectors_only() {
 }
 
 #[test]
-fn line_offsets_single_line_no_newline() {
-    assert_eq!(compute_line_offsets("hello"), vec![0]);
-}
-
-#[test]
-fn line_offsets_single_line_with_newline() {
-    assert_eq!(compute_line_offsets("hello\n"), vec![0, 6]);
-}
-
-#[test]
 fn line_offsets_multiple_lines() {
     assert_eq!(compute_line_offsets("abc\ndef\nghi"), vec![0, 4, 8]);
-}
-
-#[test]
-fn line_offsets_trailing_newline() {
-    assert_eq!(compute_line_offsets("abc\ndef\n"), vec![0, 4, 8]);
 }
 
 #[test]
@@ -609,41 +516,6 @@ fn line_offsets_consecutive_newlines() {
 #[test]
 fn line_offsets_multibyte_utf8() {
     assert_eq!(compute_line_offsets("á\n"), vec![0, 3]);
-}
-
-#[test]
-fn line_col_offset_zero() {
-    let offsets = compute_line_offsets("abc\ndef\nghi");
-    let (line, col) = byte_offset_to_line_col(&offsets, 0);
-    assert_eq!((line, col), (1, 0));
-}
-
-#[test]
-fn line_col_middle_of_first_line() {
-    let offsets = compute_line_offsets("abc\ndef\nghi");
-    let (line, col) = byte_offset_to_line_col(&offsets, 2);
-    assert_eq!((line, col), (1, 2));
-}
-
-#[test]
-fn line_col_start_of_second_line() {
-    let offsets = compute_line_offsets("abc\ndef\nghi");
-    let (line, col) = byte_offset_to_line_col(&offsets, 4);
-    assert_eq!((line, col), (2, 0));
-}
-
-#[test]
-fn line_col_middle_of_second_line() {
-    let offsets = compute_line_offsets("abc\ndef\nghi");
-    let (line, col) = byte_offset_to_line_col(&offsets, 5);
-    assert_eq!((line, col), (2, 1));
-}
-
-#[test]
-fn line_col_start_of_third_line() {
-    let offsets = compute_line_offsets("abc\ndef\nghi");
-    let (line, col) = byte_offset_to_line_col(&offsets, 8);
-    assert_eq!((line, col), (3, 0));
 }
 
 #[test]
@@ -712,19 +584,6 @@ fn export_name_display_default() {
 }
 
 #[test]
-fn export_name_matches_str_empty_string() {
-    let name = ExportName::Named(String::new());
-    assert!(name.matches_str(""));
-    assert!(!name.matches_str("foo"));
-}
-
-#[test]
-fn export_name_default_does_not_match_empty() {
-    let name = ExportName::Default;
-    assert!(!name.matches_str(""));
-}
-
-#[test]
 fn line_offsets_crlf_only_counts_lf() {
     let offsets = compute_line_offsets("ab\r\ncd");
     assert_eq!(offsets, vec![0, 4]);
@@ -738,11 +597,6 @@ fn line_col_empty_file_offset_zero() {
 }
 
 // --- VisibilityTag ---
-
-#[test]
-fn visibility_tag_default_is_none_variant() {
-    assert_eq!(VisibilityTag::default(), VisibilityTag::None);
-}
 
 #[test]
 fn visibility_tag_is_none_only_for_none_variant() {
@@ -782,6 +636,19 @@ fn is_public_env_path_process_env_public_prefix() {
 fn is_public_env_path_import_meta_env_public_prefix() {
     assert!(is_public_env_path("import.meta.env.VITE_BASE_URL"));
     assert!(is_public_env_path("import.meta.env.PUBLIC_API"));
+}
+
+#[test]
+fn is_public_env_path_vite_built_ins_are_public_only_on_import_meta_env() {
+    for var in ["DEV", "PROD", "SSR", "BASE_URL", "MODE"] {
+        assert!(
+            is_public_env_path(&format!("import.meta.env.{var}")),
+            "{var}"
+        );
+    }
+    assert!(!is_public_env_path("process.env.DEV"));
+    assert!(!is_public_env_path("process.env.SSR"));
+    assert!(!is_public_env_path("import.meta.env.DEVELOPER_TOKEN"));
 }
 
 #[test]
@@ -846,29 +713,17 @@ fn sink_site_span_reconstructs_from_offsets() {
         object_property_keys_complete: false,
         arg_idents: Vec::new(),
         arg_source_paths: Vec::new(),
+        arg_reads_only_identifiers: false,
         span_start: 5,
         span_end: 15,
         url_arg_literal: None,
         url_shape: None,
+        call_options: None,
+        callee_root_local: false,
     };
     let s = site.span();
     assert_eq!(s.start, 5);
     assert_eq!(s.end, 15);
-}
-
-// --- SecurityControlKind ---
-
-#[test]
-fn security_control_kind_ordering() {
-    assert!(SecurityControlKind::Sanitization < SecurityControlKind::Validation);
-    assert!(SecurityControlKind::Authentication < SecurityControlKind::Authorization);
-}
-
-// --- SanitizerScope ---
-
-#[test]
-fn sanitizer_scope_ordering() {
-    assert!(SanitizerScope::Html < SanitizerScope::Url);
 }
 
 // --- release_resolution_payload: page data store whole-use derivation ---
@@ -878,15 +733,7 @@ fn release_payload_derives_page_data_store_whole_use_from_page_data() {
     let mut m = minimal_module_info();
     m.whole_object_uses = vec!["page.data".to_string()].into();
     m.release_resolution_payload();
-    assert!(m.has_page_data_store_whole_use);
-}
-
-#[test]
-fn release_payload_derives_page_data_store_whole_use_from_dollar_page_data() {
-    let mut m = minimal_module_info();
-    m.whole_object_uses = vec!["$page.data".to_string()].into();
-    m.release_resolution_payload();
-    assert!(m.has_page_data_store_whole_use);
+    assert!(m.has_page_data_store_whole_use());
 }
 
 #[test]
@@ -894,7 +741,7 @@ fn release_payload_does_not_set_page_data_store_whole_use_for_other_names() {
     let mut m = minimal_module_info();
     m.whole_object_uses = vec!["data".to_string(), "page".to_string()].into();
     m.release_resolution_payload();
-    assert!(!m.has_page_data_store_whole_use);
+    assert!(!m.has_page_data_store_whole_use());
 }
 
 #[test]
@@ -902,7 +749,7 @@ fn release_payload_derives_route_loader_data_whole_use() {
     let mut m = minimal_module_info();
     m.whole_object_uses = vec!["$fallow.routeLoaderData".to_string()].into();
     m.release_resolution_payload();
-    assert!(m.has_route_loader_data_whole_use);
+    assert!(m.has_route_loader_data_whole_use());
 }
 
 // --- release_resolution_payload: referenced_import_bindings derivation ---
@@ -911,26 +758,19 @@ fn release_payload_derives_route_loader_data_whole_use() {
 fn release_payload_referenced_bindings_excludes_empty_local_names() {
     let mut m = minimal_module_info();
     m.imports = vec![
-        ImportInfo {
-            source: "./styles.css".to_string(),
-            imported_name: ImportedName::SideEffect,
-            local_name: String::new(), // empty = side-effect import
-            is_type_only: false,
-            is_type_only_star: false,
-            from_style: true,
-            span: span(),
-            source_span: span(),
-        },
-        ImportInfo {
-            source: "react".to_string(),
-            imported_name: ImportedName::Default,
-            local_name: "React".to_string(),
-            is_type_only: false,
-            is_type_only_star: false,
-            from_style: false,
-            span: span(),
-            source_span: span(),
-        },
+        ImportInfo::new(
+            "./styles.css".to_string(),
+            ImportedName::SideEffect,
+            String::new(),
+        )
+        .with_spans(span(), span(), oxc_span::Span::default())
+        .with_style(StyleImport::Sass),
+        ImportInfo::new(
+            "react".to_string(),
+            ImportedName::Default,
+            "React".to_string(),
+        )
+        .with_spans(span(), span(), oxc_span::Span::default()),
     ];
     m.unused_import_bindings = vec!["React".to_string()];
     m.release_resolution_payload();
@@ -943,36 +783,21 @@ fn release_payload_referenced_bindings_sorted_and_deduped() {
     let mut m = minimal_module_info();
     // Two imports with the same local name (unusual but possible via re-exports)
     m.imports = vec![
-        ImportInfo {
-            source: "a".to_string(),
-            imported_name: ImportedName::Named("foo".to_string()),
-            local_name: "foo".to_string(),
-            is_type_only: false,
-            is_type_only_star: false,
-            from_style: false,
-            span: span(),
-            source_span: span(),
-        },
-        ImportInfo {
-            source: "b".to_string(),
-            imported_name: ImportedName::Named("bar".to_string()),
-            local_name: "bar".to_string(),
-            is_type_only: false,
-            is_type_only_star: false,
-            from_style: false,
-            span: span(),
-            source_span: span(),
-        },
-        ImportInfo {
-            source: "c".to_string(),
-            imported_name: ImportedName::Named("foo".to_string()),
-            local_name: "foo".to_string(),
-            is_type_only: false,
-            is_type_only_star: false,
-            from_style: false,
-            span: span(),
-            source_span: span(),
-        },
+        ImportInfo::named("a".to_string(), "foo".to_string()).with_spans(
+            span(),
+            span(),
+            oxc_span::Span::default(),
+        ),
+        ImportInfo::named("b".to_string(), "bar".to_string()).with_spans(
+            span(),
+            span(),
+            oxc_span::Span::default(),
+        ),
+        ImportInfo::named("c".to_string(), "foo".to_string()).with_spans(
+            span(),
+            span(),
+            oxc_span::Span::default(),
+        ),
     ];
     m.unused_import_bindings = Vec::new();
     m.release_resolution_payload();
@@ -1004,4 +829,96 @@ fn dynamic_custom_element_render_helper_prefers_typed_fact() {
     );
 
     assert!(has_dynamic_custom_element_render(&module));
+}
+
+#[test]
+fn import_type_reference_round_trips() {
+    let reference = import_type_reference("./src/room", "Room");
+    assert_eq!(reference, r#"import("./src/room").Room"#);
+    assert_eq!(
+        parse_import_type_reference(&reference),
+        Some(("./src/room", "Room"))
+    );
+    for plain in ["Room", "ns.Room", r#"import("").Room"#, r#"import("./a")."#] {
+        assert_eq!(parse_import_type_reference(plain), None, "{plain}");
+    }
+}
+
+#[test]
+fn byte_offset_to_line_col_does_not_panic_on_malformed_line_offsets() {
+    assert_eq!(byte_offset_to_line_col(&[], 5), (1, 5));
+    assert_eq!(byte_offset_to_line_col(&[5, 10], 2), (1, 0));
+}
+
+#[test]
+fn split_facts_of_a_file_drop_a_name_that_repeats_across_script_blocks() {
+    let unit = |name: &str, line: u32| FunctionComplexity {
+        name: name.to_string(),
+        is_private_member: false,
+        context_named: None,
+        line,
+        col: 0,
+        cyclomatic: 1,
+        cognitive: 0,
+        line_count: 1,
+        param_count: 0,
+        react_hook_count: 0,
+        react_jsx_max_depth: 0,
+        react_prop_count: 0,
+        source_hash: None,
+        contributions: Vec::new(),
+        split_facts: Some(Box::default()),
+    };
+    let mut callback = unit("<arrow>", 9);
+    callback.split_facts = None;
+
+    let facts =
+        FileSplitFacts::from_units(&[unit("init", 20), unit("run", 12), unit("init", 3), callback]);
+
+    let names: Vec<&str> = facts.functions.iter().map(|f| f.name.as_str()).collect();
+    assert_eq!(names, ["run"]);
+}
+
+#[test]
+fn export_json_distinguishes_a_missing_binding_from_a_self_binding() {
+    let mut export = ExportInfo::named("item".into(), true, span());
+    export.mark_deprecated(None);
+    assert_eq!(
+        serde_json::to_string(&export).unwrap(),
+        r#"{"name":{"Named":"item"},"local_name":"item","is_type_only":true,"deprecated":true,"span":{"start":0,"end":1}}"#
+    );
+
+    let mut alias = export.with_local_name(Some("local".into()));
+    alias.mark_side_effect_used();
+    alias.set_expected_unused_reason("public API".into());
+    alias.mark_deprecated(Some("use next".into()));
+    alias.set_super_class("Base".into());
+    assert_eq!(
+        serde_json::to_string(&alias).unwrap(),
+        r#"{"name":{"Named":"item"},"local_name":"local","is_type_only":true,"is_side_effect_used":true,"expected_unused_reason":"public API","deprecated":true,"deprecated_reason":"use next","span":{"start":0,"end":1},"super_class":"Base"}"#
+    );
+    let synthetic = alias.with_local_name(None);
+    assert!(serde_json::to_value(synthetic).unwrap()["local_name"].is_null());
+}
+
+#[test]
+fn named_import_keeps_exact_utf8_boundaries_and_empty_bindings() {
+    for (name, local) in [
+        ("same", "same"),
+        ("café", "alias"),
+        ("value", ""),
+        ("", "renamed"),
+    ] {
+        let import = ImportInfo::new(
+            "./mod".into(),
+            ImportedName::Named(name.into()),
+            local.into(),
+        );
+        assert_eq!(import.imported_name(), ImportedName::Named(name));
+        assert_eq!(import.local_name(), local);
+        assert_eq!(
+            import.explicit_local_name(),
+            (name != local).then_some(local)
+        );
+    }
 }

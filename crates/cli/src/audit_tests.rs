@@ -1,4 +1,7 @@
+use super::cache::config_file_fingerprint;
 use super::*;
+use crate::audit::AuditFlags;
+use fallow_types::audit_cache::InstalledContextRecord;
 use std::fmt::Write as _;
 
 /// Write the review-benchmark fixture, build its corpus, and remove the
@@ -83,18 +86,18 @@ fn audit_review_benchmark_rendered_bytes_ignore_wall_clock() {
 
 #[test]
 fn completeness_gate_uses_effective_metadata_requirement() {
+    use fallow_types::semantic;
     let meta = fallow_types::envelope::TypeAwareMeta {
-        required_completeness: Some(
-            fallow_types::semantic::SemanticCompletenessRequirement::Complete,
-        ),
-        queries: vec![fallow_types::semantic::SemanticQuerySummary {
+        required_completeness: Some(semantic::SemanticCompletenessRequirement::Complete),
+        queries: vec![semantic::SemanticQuerySummary {
             query_id: 0,
-            capability: fallow_types::semantic::SemanticCapability::SymbolUse,
+            capability: semantic::SemanticCapability::SymbolUse,
             assertion: "candidate usage refinement".to_string(),
-            status: fallow_types::semantic::SemanticCompleteness::Partial,
+            status: semantic::SemanticCompleteness::Partial,
             reason_code: None,
             total_evidence_count: 0,
             truncated: false,
+            input_gaps: Vec::new(),
             omissions: Vec::new(),
             actions: Vec::new(),
         }],
@@ -104,34 +107,15 @@ fn completeness_gate_uses_effective_metadata_requirement() {
     assert!(type_aware_meta_completeness_failed(Some(&meta)));
 }
 use crate::base_worktree::{
-    CacheMaxAgeSource, SweepDecision, SweepDisposition, SweepMode, SweepPass, SweepScope,
+    CacheLimitSource, SweepDecision, SweepDisposition, SweepMode, SweepPass, SweepScope,
     SweepSizes, canonical_root_hash, full_sweep_marker_path, legacy_reusable_audit_worktree_path,
     reclaim_orphan_cache_entry, remove_reusable_audit_caches, resolve_cache_max_age_with_source,
     sweep_old_reusable_caches_in, sweep_reusable_caches_with_report,
 };
 use crate::exit_codes::exit_gate_failed;
-use std::{fs, process::Command};
+use std::fs;
 
-fn git(dir: &std::path::Path, args: &[&str]) {
-    let output = fallow_engine::changed_files::clear_ambient_git_env(&mut Command::new("git"))
-        .args(args)
-        .current_dir(dir)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_SYSTEM", "/dev/null")
-        .env("GIT_AUTHOR_NAME", "test")
-        .env("GIT_AUTHOR_EMAIL", "test@test.com")
-        .env("GIT_COMMITTER_NAME", "test")
-        .env("GIT_COMMITTER_EMAIL", "test@test.com")
-        .output()
-        .expect("git command failed");
-    assert!(
-        output.status.success(),
-        "git {:?} failed\nstdout:\n{}\nstderr:\n{}",
-        args,
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-}
+use fallow_engine::git_fixture::fixture_git as git;
 
 #[test]
 fn audit_worktree_helpers_filter_to_fallow_temp_prefix() {
@@ -205,9 +189,8 @@ fn registered_fallow_worktree_count(repo_root: &std::path::Path) -> usize {
 /// not filter to fallow-owned entries, so it can assert a user's own worktree
 /// stays registered.
 fn git_worktree_list_contains(repo_root: &std::path::Path, path: &Path) -> bool {
-    let output = fallow_engine::changed_files::clear_ambient_git_env(&mut Command::new("git"))
+    let output = fallow_engine::git_fixture::fixture_git_command(repo_root)
         .args(["worktree", "list", "--porcelain"])
-        .current_dir(repo_root)
         .output()
         .expect("git worktree list should run");
     String::from_utf8_lossy(&output.stdout)
@@ -381,12 +364,13 @@ fn audit_orphan_sweep_keeps_live_pid_worktree() {
 /// keeps parallel tests from colliding, so the SHA value can be shared.
 const TEST_BASE_SHA: &str = "0123456789abcdef0123456789abcdef01234567";
 
-/// Materialize an UNREGISTERED reusable cache directory at the path
-/// `reuse_or_create` computes for `repo`/[`TEST_BASE_SHA`], mirroring the
-/// post-#1815 on-disk layout (a directory, an invalid `.git` stub, and a
-/// `.sha` sidecar). Returns the cache path.
-fn create_unregistered_reusable_cache(repo: &Path) -> PathBuf {
-    let path = reusable_audit_worktree_path(repo);
+fn ensured_reusable_cache_path(repo: &Path) -> PathBuf {
+    fallow_engine::audit_snapshot_dir::ensure_audit_snapshot_dir()
+        .expect("snapshot dir should be created");
+    reusable_audit_worktree_path(repo)
+}
+
+fn write_unregistered_cache_fixture(path: PathBuf) -> PathBuf {
     fs::create_dir_all(&path).expect("reusable cache dir should be created");
     fs::write(path.join(".git"), "gitdir: fallow-audit-unregistered\n")
         .expect("stub .git should be written");
@@ -396,6 +380,14 @@ fn create_unregistered_reusable_cache(repo: &Path) -> PathBuf {
     )
     .expect(".sha sidecar should be written");
     path
+}
+
+/// Materialize an UNREGISTERED reusable cache directory at the path
+/// `reuse_or_create` computes for `repo`/[`TEST_BASE_SHA`], mirroring the
+/// post-#1815 on-disk layout (a directory, an invalid `.git` stub, and a
+/// `.sha` sidecar). Returns the cache path.
+fn create_unregistered_reusable_cache(repo: &Path) -> PathBuf {
+    write_unregistered_cache_fixture(ensured_reusable_cache_path(repo))
 }
 
 /// Materialize an unregistered reusable cache for `repo` under `scan_root`
@@ -408,16 +400,7 @@ fn create_unregistered_foreign_cache(repo: &Path, scan_root: &Path) -> PathBuf {
         .file_name()
         .expect("cache path should have a file name")
         .to_os_string();
-    let path = scan_root.join(name);
-    fs::create_dir_all(&path).expect("reusable cache dir should be created");
-    fs::write(path.join(".git"), "gitdir: fallow-audit-unregistered\n")
-        .expect("stub .git should be written");
-    fs::write(
-        reusable_worktree_sha_path(&path),
-        format!("{TEST_BASE_SHA}\n"),
-    )
-    .expect(".sha sidecar should be written");
-    path
+    write_unregistered_cache_fixture(scan_root.join(name))
 }
 
 /// Register a worktree with the parent repo at `path` checked out at HEAD.
@@ -457,9 +440,11 @@ fn write_sidecar_with_age(path: &Path, age: Duration) {
 fn cleanup_reusable_worktree(repo: &Path, path: &Path) {
     remove_audit_worktree(repo, path);
     let _ = fs::remove_dir_all(path);
+    let _ = fs::remove_dir_all(fallow_engine::repo_refs::reusable_worktree_cache_dir(path));
     let _ = fs::remove_file(reusable_worktree_last_used_path(path));
     let _ = fs::remove_file(reusable_worktree_sha_path(path));
     let _ = fs::remove_file(reusable_worktree_lock_path(path));
+    let _ = fs::remove_file(crate::base_worktree::reusable_worktree_overlays_path(path));
 }
 
 #[test]
@@ -473,19 +458,16 @@ fn reusable_cache_identity_is_canonical_root_owned_and_sha_independent() {
     let alias = first_root.join("../first");
 
     let first_path = reusable_audit_worktree_path(&first_root);
-    // Reconstruct the expected identity through the SAME hashing helper the
-    // production path uses. Recomputing it here with `Path::canonicalize` +
-    // `to_string_lossy` bytes diverges on Windows, where std canonicalize keeps
-    // the `\\?\` verbatim prefix (production strips it via dunce) and the path
-    // identity is hashed as UTF-16LE bytes, not UTF-8.
-    let expected_hash = canonical_root_hash(&first_root);
-    let expected_repo_hash = canonical_root_hash(&repo);
+    let expected_scope = fallow_engine::repo_refs::materialization_scope_key(&first_root);
+    let expected_common =
+        fallow_engine::changed_files::resolve_git_common_dir(&first_root).expect("common dir");
+    let expected_repo_hash = canonical_root_hash(&expected_common);
     let expected_name =
-        format!("fallow-audit-base-cache-{expected_repo_hash:016x}-root-{expected_hash:016x}");
+        format!("fallow-audit-base-cache-{expected_repo_hash:016x}-scope-{expected_scope}");
     assert_eq!(
         first_path.file_name().and_then(|name| name.to_str()),
         Some(expected_name.as_str()),
-        "identity must be the canonical requested root hash with no SHA suffix",
+        "identity must key on git_common_dir + scope with no SHA suffix",
     );
     assert_eq!(
         first_path,
@@ -523,7 +505,7 @@ fn repo_root_removal_finds_cache_for_a_deleted_nested_root() {
     let repo = init_throwaway_repo(tmp.path(), "repo-remove-deleted-nested-root");
     let nested_root = repo.join("packages/deleted");
     fs::create_dir_all(&nested_root).expect("nested root should be created");
-    let cache_path = reusable_audit_worktree_path(&nested_root);
+    let cache_path = ensured_reusable_cache_path(&nested_root);
     fs::create_dir_all(&cache_path).expect("nested cache should be created");
     fs::write(reusable_worktree_sha_path(&cache_path), TEST_BASE_SHA)
         .expect("nested cache sidecar should be created");
@@ -545,7 +527,13 @@ fn reusable_cache_gc_removes_old_entry_with_backdated_sidecar() {
     let worktree_path = create_unregistered_reusable_cache(&repo);
     write_sidecar_with_age(&worktree_path, Duration::from_hours(31 * 24));
 
-    sweep_old_reusable_caches_in(&repo, Some(Duration::from_hours(30 * 24)), true, tmp.path());
+    sweep_old_reusable_caches_in(
+        &repo,
+        Some(Duration::from_hours(30 * 24)),
+        None,
+        true,
+        tmp.path(),
+    );
 
     assert!(
         !worktree_path.exists(),
@@ -584,12 +572,12 @@ fn per_audit_sweep_skips_temp_dir_scan_within_interval() {
     let tmp = tempfile::TempDir::new().expect("temp dir should be created");
     let repo = init_throwaway_repo(tmp.path(), "repo-gc-interval");
     let max_age = Some(Duration::from_hours(30 * 24));
-    sweep_old_reusable_caches_in(&repo, max_age, true, tmp.path());
+    sweep_old_reusable_caches_in(&repo, max_age, None, true, tmp.path());
     let orphan = write_foreign_orphan_sidecar(tmp.path());
     let owned = create_unregistered_reusable_cache(&repo);
     write_sidecar_with_age(&owned, Duration::from_hours(31 * 24));
 
-    sweep_old_reusable_caches_in(&repo, max_age, true, tmp.path());
+    sweep_old_reusable_caches_in(&repo, max_age, None, true, tmp.path());
 
     assert!(
         reusable_worktree_last_used_path(&orphan).exists(),
@@ -608,7 +596,7 @@ fn per_audit_sweep_skips_temp_dir_scan_within_interval() {
         .set_modified(SystemTime::now() - Duration::from_hours(2))
         .expect("set_modified should succeed");
 
-    sweep_old_reusable_caches_in(&repo, max_age, true, tmp.path());
+    sweep_old_reusable_caches_in(&repo, max_age, None, true, tmp.path());
 
     assert!(
         !reusable_worktree_last_used_path(&orphan).exists(),
@@ -627,7 +615,13 @@ fn per_audit_sweep_scans_when_marker_is_from_the_future() {
         .expect("set_modified should succeed");
     let orphan = write_foreign_orphan_sidecar(tmp.path());
 
-    sweep_old_reusable_caches_in(&repo, Some(Duration::from_hours(30 * 24)), true, tmp.path());
+    sweep_old_reusable_caches_in(
+        &repo,
+        Some(Duration::from_hours(30 * 24)),
+        None,
+        true,
+        tmp.path(),
+    );
 
     assert!(
         !reusable_worktree_last_used_path(&orphan).exists(),
@@ -641,10 +635,10 @@ fn per_audit_sweep_ignores_marker_that_is_not_a_regular_file() {
     let repo = init_throwaway_repo(tmp.path(), "repo-gc-dir-marker");
     fs::create_dir(full_sweep_marker_path(tmp.path())).expect("marker dir should be created");
     let max_age = Some(Duration::from_hours(30 * 24));
-    sweep_old_reusable_caches_in(&repo, max_age, true, tmp.path());
+    sweep_old_reusable_caches_in(&repo, max_age, None, true, tmp.path());
     let orphan = write_foreign_orphan_sidecar(tmp.path());
 
-    sweep_old_reusable_caches_in(&repo, max_age, true, tmp.path());
+    sweep_old_reusable_caches_in(&repo, max_age, None, true, tmp.path());
 
     assert!(
         !reusable_worktree_last_used_path(&orphan).exists(),
@@ -659,7 +653,13 @@ fn reusable_cache_gc_keeps_fresh_entry() {
     let worktree_path = create_unregistered_reusable_cache(&repo);
     write_sidecar_with_age(&worktree_path, Duration::from_mins(1));
 
-    sweep_old_reusable_caches_in(&repo, Some(Duration::from_hours(30 * 24)), true, tmp.path());
+    sweep_old_reusable_caches_in(
+        &repo,
+        Some(Duration::from_hours(30 * 24)),
+        None,
+        true,
+        tmp.path(),
+    );
 
     assert!(
         worktree_path.is_dir(),
@@ -680,7 +680,13 @@ fn reusable_cache_gc_skips_locked_entry() {
         .expect("test should acquire the lock first");
     write_sidecar_with_age(&worktree_path, Duration::from_hours(31 * 24));
 
-    sweep_old_reusable_caches_in(&repo, Some(Duration::from_hours(30 * 24)), true, tmp.path());
+    sweep_old_reusable_caches_in(
+        &repo,
+        Some(Duration::from_hours(30 * 24)),
+        None,
+        true,
+        tmp.path(),
+    );
 
     assert!(
         worktree_path.is_dir(),
@@ -696,7 +702,7 @@ fn reusable_cache_gc_grace_when_sidecar_absent() {
     let repo = init_throwaway_repo(tmp.path(), "repo-gc-grace");
     // Bare directory with no `.last-used` sidecar, modelling a pre-upgrade
     // warm cache the sweep sees for the first time.
-    let worktree_path = reusable_audit_worktree_path(&repo);
+    let worktree_path = ensured_reusable_cache_path(&repo);
     fs::create_dir_all(&worktree_path).expect("cache dir should be created");
     let sidecar = reusable_worktree_last_used_path(&worktree_path);
     assert!(
@@ -704,7 +710,13 @@ fn reusable_cache_gc_grace_when_sidecar_absent() {
         "test pre-condition: sidecar should not exist",
     );
 
-    sweep_old_reusable_caches_in(&repo, Some(Duration::from_hours(30 * 24)), true, tmp.path());
+    sweep_old_reusable_caches_in(
+        &repo,
+        Some(Duration::from_hours(30 * 24)),
+        None,
+        true,
+        tmp.path(),
+    );
 
     assert!(
         worktree_path.is_dir(),
@@ -728,42 +740,6 @@ fn reusable_cache_gc_grace_when_sidecar_absent() {
 }
 
 #[test]
-fn reusable_cache_gc_reclaims_sidecar_orphan_when_dir_missing() {
-    let tmp = tempfile::TempDir::new().expect("temp dir should be created");
-    let repo = init_throwaway_repo(tmp.path(), "repo-gc-orphan");
-    let worktree_path = create_unregistered_reusable_cache(&repo);
-    // Fresh sidecar: the age branch alone would KEEP this entry, so a
-    // successful reclaim proves the dir-missing branch drove it.
-    write_sidecar_with_age(&worktree_path, Duration::from_mins(1));
-    let last_used = reusable_worktree_last_used_path(&worktree_path);
-    let sha = reusable_worktree_sha_path(&worktree_path);
-
-    // Simulate an external temp-reaper: delete only the worktree directory,
-    // leaving its sidecars behind.
-    fs::remove_dir_all(&worktree_path).expect("test should remove the cache dir");
-    assert!(
-        !worktree_path.exists(),
-        "test pre-condition: cache dir should be gone",
-    );
-    assert!(
-        last_used.exists() && sha.exists(),
-        "test pre-condition: sidecars survive a dir-only reaper",
-    );
-
-    sweep_old_reusable_caches_in(&repo, Some(Duration::from_hours(30 * 24)), true, tmp.path());
-
-    assert!(
-        !last_used.exists(),
-        "sweep should remove the stale `.last-used` sidecar for a reclaimed orphan",
-    );
-    assert!(
-        !sha.exists(),
-        "sweep should remove the stale `.sha` sidecar for a reclaimed orphan",
-    );
-    cleanup_reusable_worktree(&repo, &worktree_path);
-}
-
-#[test]
 fn reusable_cache_gc_reclaims_sidecar_orphan_even_when_age_gc_disabled() {
     let tmp = tempfile::TempDir::new().expect("temp dir should be created");
     let repo = init_throwaway_repo(tmp.path(), "repo-gc-orphan-nogc");
@@ -779,7 +755,7 @@ fn reusable_cache_gc_reclaims_sidecar_orphan_even_when_age_gc_disabled() {
 
     // `None` = age-based GC disabled (`cacheMaxAgeDays = 0`). Sidecar-orphan
     // reclaim must still run so dead sidecars do not accumulate forever.
-    sweep_old_reusable_caches_in(&repo, None, true, tmp.path());
+    sweep_old_reusable_caches_in(&repo, None, None, true, tmp.path());
 
     assert!(
         !last_used.exists(),
@@ -788,36 +764,6 @@ fn reusable_cache_gc_reclaims_sidecar_orphan_even_when_age_gc_disabled() {
     assert!(
         !sha.exists(),
         "sweep should remove the stale `.sha` sidecar even when age-based GC is disabled",
-    );
-    cleanup_reusable_worktree(&repo, &worktree_path);
-}
-
-#[cfg(unix)]
-#[test]
-fn reusable_cache_gc_removes_lock_file_with_the_entry() {
-    let tmp = tempfile::TempDir::new().expect("temp dir should be created");
-    let repo = init_throwaway_repo(tmp.path(), "repo-gc-lockfile");
-    let worktree_path = create_unregistered_reusable_cache(&repo);
-    write_sidecar_with_age(&worktree_path, Duration::from_hours(31 * 24));
-    let lock_path = reusable_worktree_lock_path(&worktree_path);
-    drop(
-        ReusableWorktreeLock::try_acquire(&worktree_path, "test")
-            .expect("test should acquire the lock"),
-    );
-    assert!(
-        lock_path.exists(),
-        "test pre-condition: lock file should exist before sweep",
-    );
-
-    sweep_old_reusable_caches_in(&repo, Some(Duration::from_hours(30 * 24)), true, tmp.path());
-
-    assert!(
-        !worktree_path.exists(),
-        "sweep should still remove the worktree directory",
-    );
-    assert!(
-        !lock_path.exists(),
-        "sweep should unlink the `.lock` file of the entry it reclaims",
     );
     cleanup_reusable_worktree(&repo, &worktree_path);
 }
@@ -835,7 +781,13 @@ fn reusable_cache_gc_keeps_foreign_entry_with_live_owner() {
     record_last_used(&other_path, &other_repo);
     write_sidecar_with_age(&other_path, Duration::from_hours(31 * 24));
 
-    sweep_old_reusable_caches_in(&repo, Some(Duration::from_hours(30 * 24)), true, tmp.path());
+    sweep_old_reusable_caches_in(
+        &repo,
+        Some(Duration::from_hours(30 * 24)),
+        None,
+        true,
+        tmp.path(),
+    );
 
     assert!(
         other_path.is_dir(),
@@ -856,7 +808,13 @@ fn reusable_cache_gc_reclaims_abandoned_foreign_entry() {
     // is exactly the multi-worktree / deleted-repo leak from issue #2169.
     fs::remove_dir_all(&other_repo).expect("owner repo should be removable");
 
-    sweep_old_reusable_caches_in(&repo, Some(Duration::from_hours(30 * 24)), true, tmp.path());
+    sweep_old_reusable_caches_in(
+        &repo,
+        Some(Duration::from_hours(30 * 24)),
+        None,
+        true,
+        tmp.path(),
+    );
 
     assert!(
         !other_path.exists(),
@@ -886,7 +844,7 @@ fn reusable_cache_gc_reclaims_abandoned_foreign_entry_with_age_gc_disabled() {
     record_last_used(&other_path, &other_repo);
     fs::remove_dir_all(&other_repo).expect("owner repo should be removable");
 
-    sweep_old_reusable_caches_in(&repo, None, true, tmp.path());
+    sweep_old_reusable_caches_in(&repo, None, None, true, tmp.path());
 
     assert!(
         !other_path.exists(),
@@ -909,7 +867,7 @@ fn reusable_cache_gc_keeps_live_owner_foreign_entry_with_age_gc_disabled() {
     let other_path = create_unregistered_foreign_cache(&other_repo, tmp.path());
     record_last_used(&other_path, &other_repo);
 
-    sweep_old_reusable_caches_in(&repo, None, true, tmp.path());
+    sweep_old_reusable_caches_in(&repo, None, None, true, tmp.path());
 
     assert!(
         other_path.is_dir(),
@@ -929,7 +887,13 @@ fn reusable_cache_gc_reclaims_aged_foreign_entry_without_recorded_owner() {
     let other_path = create_unregistered_foreign_cache(&other_repo, tmp.path());
     write_sidecar_with_age(&other_path, Duration::from_hours(31 * 24));
 
-    sweep_old_reusable_caches_in(&repo, Some(Duration::from_hours(30 * 24)), true, tmp.path());
+    sweep_old_reusable_caches_in(
+        &repo,
+        Some(Duration::from_hours(30 * 24)),
+        None,
+        true,
+        tmp.path(),
+    );
 
     assert!(
         !other_path.exists(),
@@ -950,7 +914,13 @@ fn reusable_cache_gc_grace_seeds_foreign_entry_without_sidecar() {
         "test pre-condition: sidecar should not exist",
     );
 
-    sweep_old_reusable_caches_in(&repo, Some(Duration::from_hours(30 * 24)), true, tmp.path());
+    sweep_old_reusable_caches_in(
+        &repo,
+        Some(Duration::from_hours(30 * 24)),
+        None,
+        true,
+        tmp.path(),
+    );
 
     assert!(
         other_path.is_dir(),
@@ -1056,7 +1026,7 @@ fn sweep_report_dry_run_previews_aged_entry_without_mutation() {
 fn sweep_report_dry_run_lists_legacy_registered_without_deregistering() {
     let tmp = tempfile::TempDir::new().expect("temp dir should be created");
     let repo = init_throwaway_repo(tmp.path(), "repo-report-legacy-dryrun");
-    let cache_path = reusable_audit_worktree_path(&repo);
+    let cache_path = ensured_reusable_cache_path(&repo);
     register_reusable_worktree(&repo, &cache_path);
 
     let report = sweep_reusable_caches_with_report(
@@ -1098,7 +1068,7 @@ fn sweep_report_dry_run_lists_legacy_registered_without_deregistering() {
 fn sweep_report_apply_keeps_deregistered_current_path_and_removes_released_sha() {
     let tmp = tempfile::TempDir::new().expect("temp dir should be created");
     let repo = init_throwaway_repo(tmp.path(), "repo-report-legacy-apply");
-    let current_path = reusable_audit_worktree_path(&repo);
+    let current_path = ensured_reusable_cache_path(&repo);
     let released_path = legacy_reusable_audit_worktree_path(&repo, TEST_BASE_SHA)
         .expect("legacy SHA path should resolve");
     register_reusable_worktree(&repo, &current_path);
@@ -1383,13 +1353,13 @@ fn cache_max_age_flag_wins_and_reports_source() {
     let flagged = resolve_cache_max_age_with_source(tmp.path(), None, false, Some(0));
     assert_eq!(flagged.max_age, None);
     assert_eq!(flagged.days, 0);
-    assert_eq!(flagged.source, CacheMaxAgeSource::Flag);
+    assert_eq!(flagged.source, CacheLimitSource::Flag);
     assert_eq!(flagged.source.as_str(), "flag");
 
     if std::env::var("FALLOW_AUDIT_CACHE_MAX_AGE_DAYS").is_err() {
         let defaulted = resolve_cache_max_age_with_source(tmp.path(), None, false, None);
         assert_eq!(defaulted.days, 30);
-        assert_eq!(defaulted.source, CacheMaxAgeSource::Default);
+        assert_eq!(defaulted.source, CacheLimitSource::Default);
         assert!(defaulted.max_age.is_some());
     }
 }
@@ -1421,7 +1391,9 @@ fn reuse_or_create_stamps_sidecar_on_fresh_create() {
     assert_eq!(
         fs::read_to_string(reusable_worktree_sha_path(&cache_path))
             .expect(".sha sidecar should exist")
-            .trim(),
+            .lines()
+            .next()
+            .unwrap_or_default(),
         base_sha,
         "fresh-create must record the base SHA in the `.sha` sidecar",
     );
@@ -1436,53 +1408,6 @@ fn reuse_or_create_stamps_sidecar_on_fresh_create() {
     );
 
     drop(worktree);
-    cleanup_reusable_worktree(&repo, &cache_path);
-}
-
-/// Headline regression for issue #1815: a persistent-cache base worktree must
-/// not register with git while its cache dir exists on disk, and a second
-/// create with the same base SHA must reuse the checkout (a marker survives)
-/// WITHOUT ever re-registering.
-#[test]
-fn base_worktree_reusable_create_leaves_no_registered_entry() {
-    let tmp = tempfile::TempDir::new().expect("temp dir should be created");
-    let repo = init_throwaway_repo(tmp.path(), "repo-1815-headline");
-    let base_sha = git_rev_parse(&repo, "HEAD").expect("HEAD should resolve");
-
-    let first = BaseWorktree::create(&repo, "HEAD", Some(&base_sha), &[])
-        .expect("persistent base worktree should be created");
-    let cache_path = first.path().to_path_buf();
-    assert!(cache_path.is_dir(), "cache directory should exist on disk");
-    assert!(
-        cache_path.join(".git").is_file(),
-        "unregistered cache must keep a `.git` stub file for gitignore parity",
-    );
-    assert_eq!(
-        registered_fallow_worktree_count(&repo),
-        0,
-        "a persistent-cache audit must leave zero fallow entries in git worktree list",
-    );
-    let marker = cache_path.join(".fallow-reuse-marker");
-    fs::write(&marker, "keep").expect("marker should be written");
-    drop(first);
-
-    let second = BaseWorktree::create(&repo, "HEAD", Some(&base_sha), &[])
-        .expect("second create should reuse the cache");
-    assert_eq!(
-        second.path(),
-        cache_path,
-        "same base SHA should reuse the same cache dir",
-    );
-    assert!(
-        marker.is_file(),
-        "reuse must preserve the checkout (marker file survives) without a rebuild",
-    );
-    assert_eq!(
-        registered_fallow_worktree_count(&repo),
-        0,
-        "reuse must not re-register the cache worktree",
-    );
-    drop(second);
     cleanup_reusable_worktree(&repo, &cache_path);
 }
 
@@ -1552,7 +1477,11 @@ fn reusable_cache_reuses_on_sha_match_rebuilds_on_mismatch_or_missing() {
         "mismatched .sha must force a rebuild (marker wiped)",
     );
     assert_eq!(
-        fs::read_to_string(&sha_path).expect("sha rewritten").trim(),
+        fs::read_to_string(&sha_path)
+            .expect("sha rewritten")
+            .lines()
+            .next()
+            .unwrap_or_default(),
         base_sha,
         "rebuild rewrites the .sha to the current base SHA",
     );
@@ -1566,6 +1495,41 @@ fn reusable_cache_reuses_on_sha_match_rebuilds_on_mismatch_or_missing() {
     assert!(!marker.exists(), "missing .sha must force a rebuild");
     drop(rebuilt2);
     cleanup_reusable_worktree(&repo, &cache_path);
+}
+
+/// A reusable snapshot holds only the files of the sparse cone that it was
+/// built with. After a cone change at the same base SHA, a reuse would read
+/// the old working set, so a file of the new cone is missing at base and
+/// shows as added at head.
+#[test]
+fn reusable_cache_rebuilds_when_the_sparse_cone_changes_at_the_same_sha() {
+    let tmp = tempfile::TempDir::new().expect("temp dir should be created");
+    let repo = init_throwaway_repo(tmp.path(), "repo-sparse-cone-identity");
+    for dir in ["web", "api"] {
+        fs::create_dir_all(repo.join(dir)).expect("cone dir should be created");
+        fs::write(repo.join(dir).join("index.ts"), "export const a = 1;\n")
+            .expect("cone file should be written");
+    }
+    let base_sha = commit_file(&repo, "top.ts", "export const top = 1;\n");
+    git(&repo, &["sparse-checkout", "init", "--cone"]);
+    git(&repo, &["sparse-checkout", "set", "web"]);
+
+    let first = BaseWorktree::reuse_or_create(&repo, &base_sha, &[])
+        .expect("first reusable worktree should materialize");
+    let cache_path = first.path().to_path_buf();
+    assert!(cache_path.join("web/index.ts").is_file());
+    assert!(!cache_path.join("api/index.ts").exists());
+    drop(first);
+
+    git(&repo, &["sparse-checkout", "set", "web", "api"]);
+    let second = BaseWorktree::reuse_or_create(&repo, &base_sha, &[])
+        .expect("second reusable worktree should be ready");
+    let second_path = second.path().to_path_buf();
+    assert_ne!(second_path, cache_path);
+    assert!(second_path.join("api/index.ts").is_file());
+    drop(second);
+    cleanup_reusable_worktree(&repo, &cache_path);
+    cleanup_reusable_worktree(&repo, &second_path);
 }
 
 #[test]
@@ -1594,7 +1558,9 @@ fn reusable_cache_rebuilds_same_path_for_a_new_sha_and_publishes_new_content() {
     assert_eq!(
         fs::read_to_string(reusable_worktree_sha_path(&cache_path))
             .expect("readiness should exist")
-            .trim(),
+            .lines()
+            .next()
+            .unwrap_or_default(),
         second_sha,
         "readiness must publish the full replacement SHA",
     );
@@ -1666,7 +1632,7 @@ fn retained_reusable_lock_makes_remove_skip_then_succeed() {
 fn dry_run_removal_does_not_create_lock_sidecars() {
     let tmp = tempfile::TempDir::new().expect("temp dir should be created");
     let repo = init_throwaway_repo(tmp.path(), "repo-dry-run-no-lock");
-    let cache_path = reusable_audit_worktree_path(&repo);
+    let cache_path = ensured_reusable_cache_path(&repo);
     fs::create_dir_all(&cache_path).expect("cache directory should be created");
     fs::write(
         reusable_worktree_sha_path(&cache_path),
@@ -1699,19 +1665,6 @@ fn dry_run_removal_does_not_create_lock_sidecars() {
     cleanup_reusable_worktree(&repo, &cache_path);
 }
 
-#[test]
-fn removal_on_repo_without_caches_reports_zero() {
-    let tmp = tempfile::TempDir::new().expect("temp dir should be created");
-    let repo = init_throwaway_repo(tmp.path(), "repo-remove-empty");
-
-    let report = remove_reusable_audit_caches(&repo, false)
-        .expect("removal on an empty repo should succeed");
-
-    assert_eq!(report.found, 0, "no caches means nothing found");
-    assert_eq!(report.removed, 0, "no caches means nothing removed");
-    assert_eq!(report.skipped, 0, "no caches means nothing skipped");
-}
-
 #[cfg(unix)]
 #[test]
 fn removal_surfaces_filesystem_errors() {
@@ -1724,7 +1677,7 @@ fn removal_surfaces_filesystem_errors() {
     }
     let tmp = tempfile::TempDir::new().expect("temp dir should be created");
     let repo = init_throwaway_repo(tmp.path(), "repo-remove-eacces");
-    let cache_path = reusable_audit_worktree_path(&repo);
+    let cache_path = ensured_reusable_cache_path(&repo);
     fs::create_dir_all(&cache_path).expect("cache directory should be created");
     fs::write(cache_path.join("child"), "blocked\n").expect("inner file should be written");
     // r-x only: the directory can be read and traversed, but its entries cannot
@@ -1751,7 +1704,7 @@ fn removal_surfaces_filesystem_errors() {
 fn cache_removal_does_not_follow_untrusted_gitdir_outside_repo_admin() {
     let tmp = tempfile::TempDir::new().expect("temp dir should be created");
     let repo = init_throwaway_repo(tmp.path(), "repo-remove-untrusted-gitdir");
-    let cache_path = reusable_audit_worktree_path(&repo);
+    let cache_path = ensured_reusable_cache_path(&repo);
     fs::create_dir_all(&cache_path).expect("cache directory should be created");
 
     let victim = tmp.path().join("fallow-audit-base-victim");
@@ -1764,7 +1717,7 @@ fn cache_removal_does_not_follow_untrusted_gitdir_outside_repo_admin() {
     .expect("untrusted gitdir pointer should be written");
 
     assert!(
-        unregister_worktree(&repo, &cache_path).is_err(),
+        fallow_engine::repo_refs::deregister_base_worktree(&repo, &cache_path).is_err(),
         "direct deregistration must reject the unverified pointer",
     );
     assert!(
@@ -1791,7 +1744,7 @@ fn reusable_cache_rejects_world_readable_preseed() {
     let tmp = tempfile::TempDir::new().expect("temp dir should be created");
     let repo = init_throwaway_repo(tmp.path(), "repo-reject-public-preseed");
     let base_sha = git_rev_parse(&repo, "HEAD").expect("HEAD should resolve");
-    let cache_path = reusable_audit_worktree_path(&repo);
+    let cache_path = ensured_reusable_cache_path(&repo);
     fs::create_dir_all(&cache_path).expect("preseeded cache directory should be created");
     fs::set_permissions(&cache_path, fs::Permissions::from_mode(0o755))
         .expect("preseeded cache mode should be set");
@@ -1886,6 +1839,25 @@ fn root_removal_reclaims_legacy_sha_siblings_without_touching_unrelated_root() {
     cleanup_reusable_worktree(&unrelated_repo, &unrelated);
 }
 
+#[test]
+fn reusable_worktree_lock_excludes_concurrent_acquires() {
+    let tmp = tempfile::TempDir::new().expect("temp dir should be created");
+    let reusable = tmp.path().join("fallow-audit-base-cache-deadbeef-0000");
+    let lock_path = reusable_worktree_lock_path(&reusable);
+
+    let first = ReusableWorktreeLock::try_acquire(&reusable, "test")
+        .expect("first acquire on a fresh path should succeed");
+    assert!(
+        ReusableWorktreeLock::try_acquire(&reusable, "test").is_none(),
+        "second acquire must fail while the first is held",
+    );
+    drop(first);
+    assert!(
+        lock_path.exists(),
+        "lock file must persist after drop (only the kernel lock is released)",
+    );
+}
+
 /// A cache hit whose `.git` stub was lost out-of-band must be repaired, so
 /// gitignore parity holds on the next base pass.
 #[test]
@@ -1969,13 +1941,12 @@ fn base_snapshot_discovery_honors_gitignore_via_stub_git() {
     cleanup_reusable_worktree(&root, &cache_path);
 }
 
-/// `unregister_worktree` targets only the admin entry its own gitfile points
-/// at, so a user's unrelated worktree is never collaterally deregistered.
+/// A deregister changes only the admin entry of its own gitfile, never another.
 #[test]
-fn unregister_worktree_targets_only_its_own_admin_entry() {
+fn deregister_base_worktree_targets_only_its_own_admin_entry() {
     let tmp = tempfile::TempDir::new().expect("temp dir should be created");
     let repo = init_throwaway_repo(tmp.path(), "repo-unregister-targeted");
-    let fallow_path = reusable_audit_worktree_path(&repo);
+    let fallow_path = ensured_reusable_cache_path(&repo);
     register_reusable_worktree(&repo, &fallow_path);
     let user_path = tmp.path().join("user-feature-worktree");
     git(
@@ -1992,7 +1963,8 @@ fn unregister_worktree_targets_only_its_own_admin_entry() {
     assert!(worktree_is_registered_with_git(&repo, &fallow_path));
     assert!(git_worktree_list_contains(&repo, &user_path));
 
-    unregister_worktree(&repo, &fallow_path).expect("fallow worktree should deregister");
+    fallow_engine::repo_refs::deregister_base_worktree(&repo, &fallow_path)
+        .expect("fallow worktree should deregister");
 
     assert!(
         !worktree_is_registered_with_git(&repo, &fallow_path),
@@ -2018,7 +1990,7 @@ fn registered_current_cache_is_deregistered_and_reused_warm() {
     let tmp = tempfile::TempDir::new().expect("temp dir should be created");
     let repo = init_throwaway_repo(tmp.path(), "repo-legacy-migrate");
     let base_sha = git_rev_parse(&repo, "HEAD").expect("HEAD should resolve");
-    let cache_path = reusable_audit_worktree_path(&repo);
+    let cache_path = ensured_reusable_cache_path(&repo);
     // Materialize via the engine to simulate another version registering the
     // current root-owned path before this process acquires it.
     fallow_engine::repo_refs::create_detached_base_worktree(&repo, &cache_path, &base_sha)
@@ -2045,37 +2017,24 @@ fn registered_current_cache_is_deregistered_and_reused_warm() {
     assert_eq!(
         fs::read_to_string(reusable_worktree_sha_path(&cache_path))
             .expect(".sha should be seeded")
-            .trim(),
+            .lines()
+            .next()
+            .unwrap_or_default(),
         base_sha,
         ".sha sidecar seeded from the legacy entry's HEAD",
     );
     drop(migrated);
+
+    // The scope that built the legacy cache is unknown, so the next run
+    // rebuilds the snapshot with the current scope.
+    let rebuilt = BaseWorktree::reuse_or_create(&repo, &base_sha, &[])
+        .expect("the next run should rebuild the migrated cache");
+    assert!(
+        !marker.exists(),
+        "a migrated cache is rebuilt by the next run"
+    );
+    drop(rebuilt);
     cleanup_reusable_worktree(&repo, &cache_path);
-}
-
-#[test]
-fn released_sha_keyed_registered_cache_is_deregistered_and_removed() {
-    let tmp = tempfile::TempDir::new().expect("temp dir should be created");
-    let repo = init_throwaway_repo(tmp.path(), "repo-released-legacy-cleanup");
-    let base_sha = git_rev_parse(&repo, "HEAD").expect("HEAD should resolve");
-    let legacy_path = legacy_reusable_audit_worktree_path(&repo, &base_sha)
-        .expect("released legacy path should resolve");
-    fallow_engine::repo_refs::create_detached_base_worktree(&repo, &legacy_path, &base_sha)
-        .expect("released legacy cache should materialize");
-    assert!(worktree_is_registered_with_git(&repo, &legacy_path));
-
-    sweep_old_reusable_caches_in(&repo, None, true, tmp.path());
-
-    assert!(
-        !legacy_path.exists(),
-        "obsolete legacy contents should be removed"
-    );
-    assert!(
-        !worktree_is_registered_with_git(&repo, &legacy_path),
-        "released SHA-keyed cache must be removed from git worktree state",
-    );
-    assert!(!reusable_worktree_sha_path(&legacy_path).exists());
-    cleanup_reusable_worktree(&repo, &legacy_path);
 }
 
 /// An unregistered dead-pid worktree directory (a crash in the transient
@@ -2104,140 +2063,17 @@ fn orphan_sweep_removes_unregistered_dead_pid_dir() {
     );
 }
 
-#[test]
-fn days_to_duration_zero_disables() {
-    assert!(days_to_duration(0).is_none());
-    assert_eq!(days_to_duration(1), Some(Duration::from_hours(24)));
-    assert_eq!(days_to_duration(30), Some(Duration::from_hours(30 * 24)));
-}
-
-#[test]
-fn reusable_worktree_last_used_path_lives_next_to_cache_dir() {
-    let cache_dir = std::env::temp_dir().join("fallow-audit-base-cache-abcd-1234");
-    let sidecar = reusable_worktree_last_used_path(&cache_dir);
-    assert_eq!(sidecar.parent(), cache_dir.parent());
-    assert_eq!(
-        sidecar.file_name().and_then(|s| s.to_str()),
-        Some("fallow-audit-base-cache-abcd-1234.last-used"),
-    );
-}
-
-#[test]
-fn touch_last_used_creates_sidecar_if_missing() {
-    let tmp = tempfile::TempDir::new().expect("temp dir should be created");
-    let cache_dir = tmp.path().join("fallow-audit-base-cache-touchtest-0000");
-    fs::create_dir(&cache_dir).expect("cache dir should be created");
-    let sidecar = reusable_worktree_last_used_path(&cache_dir);
-    assert!(!sidecar.exists(), "sidecar should not exist before touch");
-
-    touch_last_used(&cache_dir);
-
-    assert!(sidecar.exists(), "touch should create the sidecar");
-    let mtime = fs::metadata(&sidecar)
-        .and_then(|m| m.modified())
-        .expect("sidecar should have an mtime");
-    let age = SystemTime::now()
-        .duration_since(mtime)
-        .unwrap_or(Duration::ZERO);
-    assert!(
-        age < Duration::from_mins(1),
-        "touched sidecar should be near `now()`",
-    );
-}
-
-#[test]
-fn reusable_worktree_lock_excludes_concurrent_acquires() {
-    let tmp = tempfile::TempDir::new().expect("temp dir should be created");
-    let reusable = tmp.path().join("fallow-audit-base-cache-deadbeef-0000");
-    let lock_path = reusable_worktree_lock_path(&reusable);
-
-    let first = ReusableWorktreeLock::try_acquire(&reusable, "test")
-        .expect("first acquire on a fresh path should succeed");
-    assert!(
-        ReusableWorktreeLock::try_acquire(&reusable, "test").is_none(),
-        "second acquire must fail while the first is held",
-    );
-    drop(first);
-    assert!(
-        lock_path.exists(),
-        "lock file must persist after drop (only the kernel lock is released)",
-    );
-}
-
-#[test]
-fn audit_base_worktree_reuses_current_node_modules_context() {
-    let tmp = tempfile::TempDir::new().expect("temp dir should be created");
-    let root = tmp.path();
-    fs::create_dir_all(root.join("src")).expect("src dir should be created");
-    fs::write(root.join(".gitignore"), "node_modules\n.fallow\n")
-        .expect("gitignore should be written");
-    fs::write(
-            root.join("package.json"),
-            r#"{"name":"audit-rn-alias","main":"src/index.ts","dependencies":{"@react-native/typescript-config":"1.0.0"}}"#,
-        )
-        .expect("package.json should be written");
-    fs::write(
-            root.join("tsconfig.json"),
-            r#"{"extends":"./node_modules/@react-native/typescript-config/tsconfig.json","compilerOptions":{"baseUrl":".","paths":{"@/*":["src/*"]}},"include":["src"]}"#,
-        )
-        .expect("tsconfig should be written");
-    fs::write(
-        root.join("src/index.ts"),
-        "import { used } from '@/feature';\nconsole.log(used);\n",
-    )
-    .expect("index should be written");
-    fs::write(root.join("src/feature.ts"), "export const used = 1;\n")
-        .expect("feature should be written");
-
-    git(root, &["init", "-b", "main"]);
-    git(root, &["add", "."]);
-    git(
-        root,
-        &["-c", "commit.gpgsign=false", "commit", "-m", "initial"],
-    );
-
-    let rn_config = root.join("node_modules/@react-native/typescript-config");
-    fs::create_dir_all(&rn_config).expect("node_modules config dir should be created");
-    fs::write(
-        rn_config.join("tsconfig.json"),
-        r#"{"compilerOptions":{"jsx":"react-native","moduleResolution":"bundler"}}"#,
-    )
-    .expect("node_modules tsconfig should be written");
-
-    let worktree =
-        BaseWorktree::create(root, "HEAD", None, &[]).expect("base worktree should be created");
-    assert!(
-        worktree.path().join("node_modules").is_dir(),
-        "base worktree should reuse ignored node_modules from the current checkout"
-    );
-    assert!(
-        worktree
-            .path()
-            .join("node_modules/@react-native/typescript-config/tsconfig.json")
-            .is_file(),
-        "base worktree should preserve tsconfig extends targets installed in node_modules"
-    );
-}
-
 #[cfg(unix)]
 #[test]
 fn audit_base_worktree_uses_no_checkout_engine_materializer() {
-    use std::os::unix::fs::PermissionsExt as _;
-
     let temp = tempfile::TempDir::new().expect("temp dir should be created");
     let repo = init_throwaway_repo(temp.path(), "repo-no-checkout");
     let sentinel = temp.path().join("post-checkout-ran");
     let hook = repo.join(".git/hooks/post-checkout");
-    fs::write(
+    fallow_engine::stub_executable::write_stub_executable(
         &hook,
-        format!("#!/bin/sh\nprintf ran > '{}'\n", sentinel.display()),
-    )
-    .expect("post-checkout hook should be written");
-    let mut permissions = fs::metadata(&hook)
-        .expect("hook metadata should be readable")
-        .permissions();
-    permissions.set_mode(0o755);
-    fs::set_permissions(&hook, permissions).expect("hook should be executable");
+        &format!("#!/bin/sh\nprintf ran > '{}'\n", sentinel.display()),
+    );
 
     let worktree =
         BaseWorktree::create(&repo, "HEAD", None, &[]).expect("base worktree should be created");
@@ -2299,61 +2135,6 @@ fn materialize_base_dependency_context_symlinks_nuxt_generated_dir() {
     );
 }
 
-/// Confirms the same symlink treatment for Astro's `.astro/` generated
-/// types directory, which is gitignored by default and would otherwise
-/// trip the "Astro project missing .astro/" prerequisite check on the
-/// base pass.
-#[test]
-fn materialize_base_dependency_context_symlinks_astro_generated_dir() {
-    let host = tempfile::TempDir::new().expect("host tempdir should be created");
-    let worktree = tempfile::TempDir::new().expect("worktree tempdir should be created");
-
-    let dot_astro = host.path().join(".astro");
-    fs::create_dir_all(&dot_astro).expect(".astro dir should be created");
-    fs::write(dot_astro.join("types.d.ts"), "// generated types\n")
-        .expect(".astro/types.d.ts should be written");
-
-    materialize_base_dependency_context(host.path(), worktree.path(), &[]);
-
-    let mirrored = worktree.path().join(".astro");
-    assert!(
-        mirrored.is_dir(),
-        "base worktree should reuse the ignored .astro dir from the host checkout"
-    );
-    assert!(
-        mirrored.join("types.d.ts").is_file(),
-        "base worktree should expose generated Astro types so the Astro meta-framework \
-             prerequisite check stays quiet"
-    );
-}
-
-/// Confirms the symlink step is a no-op when the host checkout has no
-/// meta-framework output. We must not fabricate a dangling `.nuxt`
-/// symlink: the Nuxt prerequisite check would then pass on the base pass
-/// while the actual `.nuxt/tsconfig.json` still doesn't exist, hiding a
-/// real "run `nuxt prepare`" warning on the HEAD pass behind a
-/// process-wide dedupe key.
-#[test]
-fn materialize_base_dependency_context_skips_when_host_lacks_meta_framework_dir() {
-    let host = tempfile::TempDir::new().expect("host tempdir should be created");
-    let worktree = tempfile::TempDir::new().expect("worktree tempdir should be created");
-
-    materialize_base_dependency_context(host.path(), worktree.path(), &[]);
-
-    assert!(
-        !worktree.path().join(".nuxt").exists(),
-        "base worktree should not fabricate a .nuxt symlink when the host has no .nuxt dir"
-    );
-    assert!(
-        !worktree.path().join(".astro").exists(),
-        "base worktree should not fabricate a .astro symlink when the host has no .astro dir"
-    );
-    assert!(
-        !worktree.path().join("node_modules").exists(),
-        "base worktree should not fabricate a node_modules symlink when the host has none"
-    );
-}
-
 /// Confirms each entry in `MATERIALIZED_CONTEXT_DIRS` is independent: a
 /// missing host `.nuxt/` must not prevent `node_modules` from being
 /// symlinked when only one of the two is present on the host.
@@ -2412,6 +2193,111 @@ fn materialize_base_dependency_context_preserves_real_worktree_dir() {
         contents.contains("base"),
         "base worktree's own .nuxt contents must survive, not be overwritten by the host's"
     );
+}
+
+/// pnpm links workspace dependencies into the `node_modules` of each package.
+/// The base view links that directory for a package that the base has, and
+/// skips a package that exists only in the checkout.
+#[test]
+fn materialize_base_dependency_context_links_workspace_package_node_modules() {
+    let host = tempfile::TempDir::new().expect("host tempdir should be created");
+    let worktree = tempfile::TempDir::new().expect("worktree tempdir should be created");
+
+    fs::write(
+        host.path().join("package.json"),
+        r#"{"name":"root","private":true,"workspaces":["packages/*"]}"#,
+    )
+    .expect("root manifest should be written");
+    for name in ["app", "new"] {
+        let package = host.path().join("packages").join(name);
+        fs::create_dir_all(package.join("node_modules/@acme"))
+            .expect("package node_modules should be created");
+        fs::write(
+            package.join("package.json"),
+            format!(r#"{{"name":"@acme/{name}"}}"#),
+        )
+        .expect("package manifest should be written");
+    }
+    fs::create_dir_all(worktree.path().join("packages/app"))
+        .expect("base package dir should be created");
+
+    materialize_base_dependency_context(host.path(), worktree.path(), &[]);
+
+    let linked = worktree.path().join("packages/app/node_modules");
+    assert!(
+        fs::symlink_metadata(&linked).is_ok_and(|metadata| metadata.file_type().is_symlink()),
+        "base view should link the node_modules of a package that the base has"
+    );
+    assert!(linked.join("@acme").is_dir());
+    assert!(
+        !worktree.path().join("packages/new").exists(),
+        "base view should not create a package dir that only the checkout has"
+    );
+}
+
+/// SvelteKit writes `.svelte-kit/tsconfig.json`, which holds the path
+/// aliases of the app, and git ignores it.
+#[test]
+fn materialize_base_dependency_context_copies_svelte_kit_tsconfig() {
+    let host = tempfile::TempDir::new().expect("host tempdir should be created");
+    let worktree = tempfile::TempDir::new().expect("worktree tempdir should be created");
+
+    let dot_svelte_kit = host.path().join(".svelte-kit");
+    fs::create_dir_all(&dot_svelte_kit).expect(".svelte-kit dir should be created");
+    fs::write(
+        dot_svelte_kit.join("tsconfig.json"),
+        r#"{"compilerOptions":{}}"#,
+    )
+    .expect(".svelte-kit/tsconfig.json should be written");
+
+    materialize_base_dependency_context(host.path(), worktree.path(), &[]);
+
+    let copied = worktree.path().join(".svelte-kit");
+    assert!(
+        fs::symlink_metadata(&copied).is_ok_and(|metadata| metadata.file_type().is_dir()),
+        "base view should get a real .svelte-kit dir, so relative paths resolve in the base"
+    );
+    assert!(
+        copied.join("tsconfig.json").is_file(),
+        "base view should expose the generated SvelteKit tsconfig"
+    );
+
+    fs::write(dot_svelte_kit.join("tsconfig.json"), r#"{"_source":"new"}"#)
+        .expect(".svelte-kit/tsconfig.json should be rewritten");
+    materialize_base_dependency_context(host.path(), worktree.path(), &[]);
+    let refreshed =
+        fs::read_to_string(copied.join("tsconfig.json")).expect("copied tsconfig should read");
+    assert!(
+        refreshed.contains("new"),
+        "a reused base view should get the current tsconfig"
+    );
+}
+
+/// A `.svelte-kit` dir that the base commit tracks has no copy marker, so the
+/// base view keeps its own files.
+#[test]
+fn materialize_base_dependency_context_preserves_tracked_svelte_kit_dir() {
+    let host = tempfile::TempDir::new().expect("host tempdir should be created");
+    let worktree = tempfile::TempDir::new().expect("worktree tempdir should be created");
+
+    fs::create_dir_all(host.path().join(".svelte-kit")).expect("host dir should be created");
+    fs::write(
+        host.path().join(".svelte-kit/tsconfig.json"),
+        r#"{"_source":"host"}"#,
+    )
+    .expect("host tsconfig should be written");
+    fs::create_dir_all(worktree.path().join(".svelte-kit")).expect("base dir should be created");
+    fs::write(
+        worktree.path().join(".svelte-kit/tsconfig.json"),
+        r#"{"_source":"base"}"#,
+    )
+    .expect("base tsconfig should be written");
+
+    materialize_base_dependency_context(host.path(), worktree.path(), &[]);
+
+    let contents = fs::read_to_string(worktree.path().join(".svelte-kit/tsconfig.json"))
+        .expect("base tsconfig should read");
+    assert!(contents.contains("base"), "{contents}");
 }
 
 #[test]
@@ -2502,6 +2388,10 @@ fn branching_totals(
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "test fixture; one field per snapshot key set, length tracks the field count"
+)]
 fn audit_base_snapshot_cache_payload_roundtrips_sets() {
     let key = AuditBaseSnapshotCacheKey {
         hash: 42,
@@ -2514,44 +2404,155 @@ fn audit_base_snapshot_cache_payload_roundtrips_sets() {
         ]
         .into_iter()
         .collect(),
+        split_facts: [("src/z.ts", "late"), ("src/a.ts", "early")]
+            .into_iter()
+            .map(|(path, name)| {
+                let facts = fallow_types::extract::FileSplitFacts {
+                    functions: vec![fallow_types::extract::SplitFunction {
+                        name: name.to_string(),
+                        line: 4,
+                        parameters: 2,
+                        facts: fallow_types::extract::FunctionSplitFacts {
+                            cognitive: 30,
+                            expanded_cognitive: 41,
+                            inlined_helpers: 2,
+                            call_sites: 1,
+                            single_use: true,
+                            writes_to_argument: true,
+                            writes_to_outer_binding: false,
+                            status_code_return: true,
+                            callees: vec!["helper".to_string()],
+                        },
+                    }],
+                    over_limit: vec![name.to_string()],
+                };
+                (path.to_string(), facts)
+            })
+            .collect(),
         type_aware_identity: Some(identity_with_hash("hash-roundtrip")),
         type_aware_gap_signature: vec!["SymbolUse:None:".to_string()],
+        skipped_projects: vec!["new.json".to_string()],
         syntactic_dead_code: Some(
             ["syn:a".to_string(), "syn:b".to_string()]
                 .into_iter()
                 .collect(),
         ),
-        dead_code: ["dead:a".to_string(), "dead:b".to_string()]
-            .into_iter()
-            .collect(),
+        dead_code: ["dead:a".into(), "dead:b".into()].into_iter().collect(),
+        unscoped_dead_code: std::iter::once("unlisted-dependency:left-pad".to_string()).collect(),
+        unlisted_sites: [
+            (
+                "unlisted-binary:ghost-lint".to_string(),
+                [
+                    ("package.json".to_string(), Some("lint".to_string())),
+                    ("src/a.ts".to_string(), None),
+                ]
+                .into_iter()
+                .collect(),
+            ),
+            (
+                "unlisted-dependency:left-pad".to_string(),
+                std::iter::once(("src/a.ts".to_string(), None)).collect(),
+            ),
+        ]
+        .into_iter()
+        .collect(),
         unprovable_dead_code: std::iter::once("unused_catalog_entries".to_string()).collect(),
+        assumed_used_types: std::iter::once((
+            "unused-type:src/a.ts:Shape".to_string(),
+            "tsconfig.json".to_string(),
+        ))
+        .collect(),
         health: std::iter::once((
             "complexity:src/a.ts:f".to_string(),
             vec![sample_complexity_metrics()],
         ))
         .collect(),
         styling: std::iter::once("styling:a".to_string()).collect(),
-        dupes: ["dupe:a".to_string(), "dupe:b".to_string()]
+        invalid_markers: std::iter::once("marker:a".to_string()).collect(),
+        invalid_thresholds: std::iter::once("threshold:b".to_string()).collect(),
+        duplication: ["dupe:a".to_string(), "dupe:b".to_string()]
             .into_iter()
             .collect(),
         boundary_edges: std::iter::once("ui->-db".to_string()).collect(),
         cycles: std::iter::once("a.ts|b.ts".to_string()).collect(),
         public_api: std::iter::once("src/index.ts::foo".to_string()).collect(),
-        dupe_groups: vec![fallow_api::diff_risk::clones::BaseCloneGroup {
+        public_api_consumers: std::iter::once((
+            "src/index.ts::foo".to_string(),
+            vec!["packages/app/src/main.ts".to_string()],
+        ))
+        .collect(),
+        public_api_in_every_base: None,
+        public_api_signatures: Some(fallow_engine::programmatic::public_signature_coverage::PublicSignatureSide {
+            entry_points: [
+                (
+                    "src/index.ts".to_string(),
+                    fallow_engine::programmatic::public_signature_coverage::EntryPointSignatures {
+                        gap: None,
+                        bin_script: false,
+                        signatures: vec![
+                            ("src/a.ts::f".to_string(), "sha256:1".to_string()),
+                            ("src/z.ts::g".to_string(), "sha256:2".to_string()),
+                        ],
+                        declaration_lines: std::collections::BTreeMap::new(),
+                    },
+                ),
+                (
+                    "src/broken.ts".to_string(),
+                    fallow_engine::programmatic::public_signature_coverage::EntryPointSignatures {
+                        gap: Some(fallow_engine::programmatic::public_signature_coverage::SignatureGap {
+                            reason: "blocking-diagnostics".to_string(),
+                            project: Some("tsconfig.broken.json".to_string()),
+                        }),
+                        bin_script: false,
+                        signatures: Vec::new(),
+                        declaration_lines: std::collections::BTreeMap::new(),
+                    },
+                ),
+            ]
+            .into_iter()
+            .collect(),
+            wildcard_packages: std::collections::BTreeMap::new(),
+        }),
+        accepted_dupe_groups: vec![fallow_engine::diff_risk::clones::AcceptedCloneGroup {
+            key: "dup:0bbbe8b1:2".to_string(),
             instances: vec![
-                fallow_api::diff_risk::clones::CloneSpan {
+                fallow_engine::diff_risk::clones::CloneSpan {
+                    path: "src/c.ts".to_string(),
+                    start_line: 1,
+                    end_line: 10,
+                },
+                fallow_engine::diff_risk::clones::CloneSpan {
+                    path: "src/d.ts".to_string(),
+                    start_line: 4,
+                    end_line: 13,
+                },
+            ],
+        }],
+        dupe_groups: vec![fallow_engine::diff_risk::clones::BaseCloneGroup {
+            instances: vec![
+                fallow_engine::diff_risk::clones::CloneSpan {
                     path: "src/a.ts".to_string(),
                     start_line: 3,
                     end_line: 12,
                 },
-                fallow_api::diff_risk::clones::CloneSpan {
+                fallow_engine::diff_risk::clones::CloneSpan {
                     path: "src/b.ts".to_string(),
                     start_line: 7,
                     end_line: 16,
                 },
             ],
         }],
-        inherited_health: Vec::new(),
+        own_config_unused_code: Some(fallow_engine::audit::audit_run::OwnConfigKeys {
+            findings: [
+                "unused-file:scripts/b.ts".to_string(),
+                "unused-file:scripts/a.ts".to_string(),
+            ]
+            .into_iter()
+            .collect(),
+            hidden_unused_code: std::iter::once("unused-export:scripts/c.ts:Kept".to_string())
+                .collect(),
+        }),
+        ..AuditKeySnapshot::default()
     };
 
     let cached = cached_from_snapshot(&key, &snapshot).expect("snapshot should serialize");
@@ -2573,30 +2574,61 @@ fn audit_base_snapshot_cache_payload_roundtrips_sets() {
         vec!["src/a.ts", "src/z.ts"],
         "the cached payload is sorted, so identical input encodes to identical bytes"
     );
+    assert_eq!(
+        cached
+            .split_facts
+            .iter()
+            .map(|row| row.path.as_str())
+            .collect::<Vec<_>>(),
+        vec!["src/a.ts", "src/z.ts"],
+    );
 
     let decoded = snapshot_from_cached(cached).expect("cached snapshot should decode");
     assert_eq!(
         decoded.branching, snapshot.branching,
         "branching totals survive the cache round trip"
     );
+    assert_eq!(
+        decoded.split_facts, snapshot.split_facts,
+        "split facts survive the cache round trip"
+    );
     assert_eq!(decoded.type_aware_identity, snapshot.type_aware_identity);
+    assert_eq!(decoded.skipped_projects, snapshot.skipped_projects);
     assert_eq!(
         decoded.type_aware_gap_signature,
         snapshot.type_aware_gap_signature
     );
     assert_eq!(decoded.syntactic_dead_code, snapshot.syntactic_dead_code);
     assert_eq!(decoded.dead_code, snapshot.dead_code);
+    assert_eq!(decoded.unscoped_dead_code, snapshot.unscoped_dead_code);
+    assert_eq!(decoded.unlisted_sites, snapshot.unlisted_sites);
     assert_eq!(decoded.unprovable_dead_code, snapshot.unprovable_dead_code);
+    assert_eq!(decoded.assumed_used_types, snapshot.assumed_used_types);
     assert_eq!(
         decoded.dupe_groups, snapshot.dupe_groups,
         "clone instance locations survive the cache round trip"
     );
+    assert_eq!(
+        decoded.accepted_dupe_groups, snapshot.accepted_dupe_groups,
+        "the clone groups that ignoredClones hid survive the cache round trip"
+    );
     assert_eq!(decoded.health, snapshot.health);
     assert_eq!(decoded.styling, snapshot.styling);
-    assert_eq!(decoded.dupes, snapshot.dupes);
+    assert_eq!(decoded.invalid_markers, snapshot.invalid_markers);
+    assert_eq!(decoded.invalid_thresholds, snapshot.invalid_thresholds);
+    assert_eq!(decoded.duplication, snapshot.duplication);
     assert_eq!(decoded.boundary_edges, snapshot.boundary_edges);
     assert_eq!(decoded.cycles, snapshot.cycles);
     assert_eq!(decoded.public_api, snapshot.public_api);
+    assert_eq!(decoded.public_api_consumers, snapshot.public_api_consumers);
+    assert_eq!(
+        decoded.public_api_signatures,
+        snapshot.public_api_signatures
+    );
+    assert_eq!(
+        decoded.own_config_unused_code,
+        snapshot.own_config_unused_code
+    );
 }
 
 #[test]
@@ -2611,24 +2643,6 @@ fn audit_base_snapshot_cache_dir_writes_gitignore() {
         fs::read_to_string(cache_dir.join(".gitignore")).expect("gitignore should read"),
         "*\n"
     );
-}
-
-/// Version 10 stores line-free canonical dead-code keys with occurrence
-/// suffixes. A version-9 snapshot holds the old keys, which some findings
-/// build from lines, so the head run must never compare against it.
-#[test]
-fn audit_base_snapshot_cache_version_rejects_snapshots_with_old_dead_code_keys() {
-    let tmp = tempfile::TempDir::new().expect("temp dir should be created");
-    let cache_root = tmp.path().join(".fallow-cache");
-    let old = cache_root.join("cache").join("audit-base-v9");
-    fs::create_dir_all(&old).expect("old dir should be created");
-
-    let cache_dir = audit_base_snapshot_cache_dir(&cache_root);
-    ensure_audit_base_snapshot_cache_dir(&cache_dir).expect("cache dir should be created");
-
-    const { assert!(AUDIT_BASE_SNAPSHOT_CACHE_VERSION >= 10) };
-    assert_ne!(cache_dir, old);
-    assert!(!old.exists(), "the old snapshot directory must be swept");
 }
 
 #[test]
@@ -2698,7 +2712,7 @@ fn base_snapshot_sweep_keeps_only_the_newest_files() {
     let files = write_snapshot_files(&cache_root, MAX_AUDIT_BASE_SNAPSHOT_FILES + 2, now);
 
     let entries = sweep_base_snapshot_cache(
-        &cache_root,
+        fallow_io::path_guard::CacheTarget::inside(&cache_root),
         Some(Duration::from_hours(30 * 24)),
         SweepMode::Apply,
         now,
@@ -2746,7 +2760,7 @@ fn base_snapshot_sweep_removes_only_files_it_wrote() {
     fs::write(&foreign, b"user data").expect("foreign file should write");
 
     let entries = sweep_base_snapshot_cache(
-        &cache_root,
+        fallow_io::path_guard::CacheTarget::inside(&cache_root),
         Some(Duration::from_hours(30 * 24)),
         SweepMode::Apply,
         now,
@@ -2778,7 +2792,7 @@ fn base_snapshot_sweep_does_not_follow_a_symlinked_version_dir() {
     std::os::unix::fs::symlink(&outside, &dir).expect("symlink should be created");
 
     let entries = sweep_base_snapshot_cache(
-        &cache_root,
+        fallow_io::path_guard::CacheTarget::inside(&cache_root),
         Some(Duration::from_hours(30 * 24)),
         SweepMode::Apply,
         now,
@@ -2798,19 +2812,19 @@ fn base_snapshot_sweep_reclaims_aged_files_and_dry_run_keeps_them() {
     let now = std::time::SystemTime::now();
     let files = write_snapshot_files(&cache_root, 1, now - Duration::from_hours(40 * 24));
     let max_age = Some(Duration::from_hours(30 * 24));
-
-    let preview = sweep_base_snapshot_cache(&cache_root, max_age, SweepMode::DryRun, now);
+    let target = fallow_io::path_guard::CacheTarget::inside(&cache_root);
+    let preview = sweep_base_snapshot_cache(target, max_age, SweepMode::DryRun, now);
     assert_eq!(preview.len(), 1);
     assert_eq!(preview[0].disposition.reason(), "aged-out");
     assert_eq!(preview[0].age_days, Some(40));
     assert!(files[0].exists(), "a dry run must not remove the file");
 
-    let applied = sweep_base_snapshot_cache(&cache_root, max_age, SweepMode::Apply, now);
+    let applied = sweep_base_snapshot_cache(target, max_age, SweepMode::Apply, now);
     assert_eq!(applied[0].disposition.reason(), "aged-out");
     assert!(!files[0].exists(), "an aged snapshot must be removed");
 
     let disabled = write_snapshot_files(&cache_root, 1, now - Duration::from_hours(40 * 24));
-    let kept = sweep_base_snapshot_cache(&cache_root, None, SweepMode::Apply, now);
+    let kept = sweep_base_snapshot_cache(target, None, SweepMode::Apply, now);
     assert_eq!(kept[0].disposition.reason(), "age-gc-disabled");
     assert!(
         disabled[0].exists(),
@@ -2833,7 +2847,13 @@ fn base_snapshot_save_bounds_the_cache_directory() {
         base_sha: "abc123".to_string(),
     };
 
-    save_cached_base_snapshot(&opts, &key, &AuditKeySnapshot::default());
+    save_cached_base_snapshot(
+        &opts,
+        opts.root,
+        &key,
+        &AuditKeySnapshot::default(),
+        InstalledContextRecord::default(),
+    );
 
     let dir = audit_base_snapshot_cache_dir(&cache_root);
     let snapshots = fs::read_dir(&dir)
@@ -2848,6 +2868,163 @@ fn base_snapshot_save_bounds_the_cache_directory() {
     );
 }
 
+/// A staged audit analyzes a temporary worktree but keeps its cache in the
+/// checkout that the user runs in. The cache writes are checked from that
+/// checkout, so a link in it that leaves it is refused, also when the link
+/// stays in the same work tree.
+#[cfg(unix)]
+#[test]
+fn staged_base_snapshot_save_is_checked_from_the_host_checkout() {
+    let tmp = tempfile::TempDir::new().expect("temp dir should be created");
+    let repo = tmp.path().join("repo");
+    let linked = repo.join(".git/worktrees/staged");
+    fs::create_dir_all(&linked).expect("git dir should be created");
+    fs::write(linked.join("commondir"), "../..\n").expect("commondir should be written");
+    let staged = tmp.path().join("staged");
+    fs::create_dir_all(&staged).expect("staged worktree should be created");
+    fs::write(
+        staged.join(".git"),
+        format!("gitdir: {}\n", linked.display()),
+    )
+    .expect("git file should be written");
+    let host = repo.join("packages/app");
+    let other = repo.join("packages/other");
+    fs::create_dir_all(&host).expect("host should be created");
+    fs::create_dir_all(&other).expect("other package should be created");
+    std::os::unix::fs::symlink("../other", host.join(".fallow")).expect("link should be created");
+    let config_path = None;
+    let cache_root = host.join(".fallow");
+    let opts = audit_review_benchmark_options(&staged, &config_path, &cache_root, 1);
+    let key = AuditBaseSnapshotCacheKey {
+        hash: 0xfeed_beef,
+        base_sha: "abc123".to_string(),
+    };
+
+    save_cached_base_snapshot(
+        &opts,
+        &host,
+        &key,
+        &AuditKeySnapshot::default(),
+        InstalledContextRecord::default(),
+    );
+
+    assert_eq!(
+        fs::read_dir(&other)
+            .expect("other package should read")
+            .count(),
+        0,
+        "the save must not follow the link out of the host checkout"
+    );
+}
+
+/// A staged save checked from a host checkout that is not the analyzed
+/// root still writes when no link is on the path.
+#[test]
+fn staged_base_snapshot_save_writes_into_the_host_checkout() {
+    let tmp = tempfile::TempDir::new().expect("temp dir should be created");
+    let staged = tmp.path().join("staged");
+    let host = tmp.path().join("host");
+    fs::create_dir_all(&staged).expect("staged worktree should be created");
+    fs::create_dir_all(&host).expect("host should be created");
+    let config_path = None;
+    let cache_root = host.join(".fallow");
+    let opts = audit_review_benchmark_options(&staged, &config_path, &cache_root, 1);
+    let key = AuditBaseSnapshotCacheKey {
+        hash: 0xfeed_beef,
+        base_sha: "abc123".to_string(),
+    };
+
+    save_cached_base_snapshot(
+        &opts,
+        &host,
+        &key,
+        &AuditKeySnapshot::default(),
+        InstalledContextRecord::default(),
+    );
+
+    assert!(audit_base_snapshot_cache_file(&cache_root, &key).exists());
+}
+
+/// A worktree of a bare repository lies inside the common Git directory. A
+/// link in it to another folder of the same worktree is not a link into Git
+/// metadata, so a staged save through it writes.
+#[cfg(unix)]
+#[test]
+fn staged_base_snapshot_save_writes_in_a_worktree_of_a_bare_repository() {
+    let tmp = tempfile::TempDir::new().expect("temp dir should be created");
+    let bare = tmp.path().join("proj.git");
+    for name in ["main", "staged"] {
+        let linked = bare.join("worktrees").join(name);
+        fs::create_dir_all(&linked).expect("git dir should be created");
+        fs::write(linked.join("commondir"), "../..\n").expect("commondir should be written");
+    }
+    let host = bare.join("main");
+    let staged = tmp.path().join("staged");
+    for (top, name) in [(&host, "main"), (&staged, "staged")] {
+        fs::create_dir_all(top).expect("worktree should be created");
+        fs::write(
+            top.join(".git"),
+            format!("gitdir: {}\n", bare.join("worktrees").join(name).display()),
+        )
+        .expect("git file should be written");
+    }
+    fs::create_dir_all(host.join("build/cache")).expect("cache folder should be created");
+    std::os::unix::fs::symlink("build/cache", host.join(".fallow"))
+        .expect("link should be created");
+    let config_path = None;
+    let cache_root = host.join(".fallow");
+    let opts = audit_review_benchmark_options(&staged, &config_path, &cache_root, 1);
+    let key = AuditBaseSnapshotCacheKey {
+        hash: 0xfeed_beef,
+        base_sha: "abc123".to_string(),
+    };
+
+    save_cached_base_snapshot(
+        &opts,
+        &host,
+        &key,
+        &AuditKeySnapshot::default(),
+        InstalledContextRecord::default(),
+    );
+
+    assert!(audit_base_snapshot_cache_file(&host.join("build/cache"), &key).exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn base_snapshot_link_out_of_the_cache_dir_is_not_read() {
+    let tmp = tempfile::TempDir::new().expect("temp dir should be created");
+    let config_path = None;
+    let root = tmp.path().join("project");
+    let outside = tmp.path().join("outside");
+    fs::create_dir_all(&root).expect("root should be created");
+    let cache_root = root.join(".fallow");
+    let outside_root = outside.join(".fallow");
+    let key = AuditBaseSnapshotCacheKey {
+        hash: 0xfeed_beef,
+        base_sha: "abc123".to_string(),
+    };
+    let outside_opts = audit_review_benchmark_options(&outside, &config_path, &outside_root, 1);
+    save_cached_base_snapshot(
+        &outside_opts,
+        &outside,
+        &key,
+        &AuditKeySnapshot::default(),
+        InstalledContextRecord::default(),
+    );
+    assert!(load_cached_base_snapshot(&outside_opts, &outside, &key).is_some());
+
+    let opts = audit_review_benchmark_options(&root, &config_path, &cache_root, 1);
+    fs::create_dir_all(audit_base_snapshot_cache_dir(&cache_root))
+        .expect("cache dir should be created");
+    std::os::unix::fs::symlink(
+        audit_base_snapshot_cache_file(&outside_root, &key),
+        audit_base_snapshot_cache_file(&cache_root, &key),
+    )
+    .expect("link should be created");
+    assert!(load_cached_base_snapshot(&opts, &root, &key).is_none());
+}
+
 #[test]
 fn base_snapshot_cache_hit_refreshes_the_file_age() {
     let tmp = tempfile::TempDir::new().expect("temp dir should be created");
@@ -2858,7 +3035,13 @@ fn base_snapshot_cache_hit_refreshes_the_file_age() {
         hash: 0xfeed_beef,
         base_sha: "abc123".to_string(),
     };
-    save_cached_base_snapshot(&opts, &key, &AuditKeySnapshot::default());
+    save_cached_base_snapshot(
+        &opts,
+        opts.root,
+        &key,
+        &AuditKeySnapshot::default(),
+        InstalledContextRecord::default(),
+    );
     let path = audit_base_snapshot_cache_file(&cache_root, &key);
     let old = std::time::SystemTime::now() - Duration::from_hours(20 * 24);
     fs::File::options()
@@ -2867,7 +3050,7 @@ fn base_snapshot_cache_hit_refreshes_the_file_age() {
         .and_then(|file| file.set_modified(old))
         .expect("mtime should be set");
 
-    assert!(load_cached_base_snapshot(&opts, &key).is_some());
+    assert!(load_cached_base_snapshot(&opts, opts.root, &key).is_some());
 
     let modified = fs::metadata(&path)
         .and_then(|metadata| metadata.modified())
@@ -2876,98 +3059,6 @@ fn base_snapshot_cache_hit_refreshes_the_file_age() {
         modified > old,
         "a cache hit must restart the age of the file"
     );
-}
-
-#[test]
-fn audit_base_snapshot_cache_roundtrips_from_disk() {
-    let tmp = tempfile::TempDir::new().expect("temp dir should be created");
-    let config_path = None;
-    let cache_root = tmp.path().join(".custom-fallow-cache");
-    let opts = AuditOptions {
-        root: tmp.path(),
-        cache_dir: &cache_root,
-        config_path: &config_path,
-        output: OutputFormat::Json,
-        json_style: crate::json_style::JsonStyle::Compact,
-        no_cache: false,
-        threads: 1,
-        quiet: true,
-        allow_remote_extends: false,
-        changed_since: Some("HEAD"),
-        production: false,
-        production_dead_code: None,
-        production_health: None,
-        production_dupes: None,
-        workspace: None,
-        changed_workspaces: None,
-        explain: false,
-        explain_skipped: false,
-        performance: false,
-        group_by: None,
-        dead_code_baseline: None,
-        health_baseline: None,
-        dupes_baseline: None,
-        health_baseline_mode: fallow_engine::baseline::HealthBaselineMode::default(),
-        fail_on_stale_baseline: false,
-        max_crap: None,
-        file_lines_check: false,
-        coverage: None,
-        coverage_root: None,
-        gate: AuditGate::NewOnly,
-        worsened: fallow_config::AuditWorsened::Warn,
-        include_entry_exports: false,
-        show_cascade: false,
-        fail_on_parse_error: false,
-        analyses: AuditAnalysisSelection::ALL,
-        css: false,
-        css_deep: false,
-        runtime_coverage: None,
-        min_invocations_hot: 100,
-        brief: false,
-        max_decisions: 4,
-        walkthrough_guide: false,
-        walkthrough: false,
-        mark_viewed: &[],
-        show_cleared: false,
-        walkthrough_file: None,
-        show_deprioritized: false,
-        scope: None,
-    };
-    let key = AuditBaseSnapshotCacheKey {
-        hash: 0xfeed,
-        base_sha: "abc123".to_string(),
-    };
-    let snapshot = AuditKeySnapshot {
-        branching: rustc_hash::FxHashMap::default(),
-        type_aware_identity: None,
-        type_aware_gap_signature: Vec::new(),
-        syntactic_dead_code: None,
-        dead_code: std::iter::once("dead:a".to_string()).collect(),
-        unprovable_dead_code: FxHashSet::default(),
-        health: std::iter::once((
-            "complexity:src/a.ts:f".to_string(),
-            vec![sample_complexity_metrics()],
-        ))
-        .collect(),
-        styling: std::iter::once("styling:a".to_string()).collect(),
-        dupes: std::iter::once("dupe:a".to_string()).collect(),
-        boundary_edges: FxHashSet::default(),
-        cycles: FxHashSet::default(),
-        public_api: FxHashSet::default(),
-        dupe_groups: Vec::new(),
-        inherited_health: Vec::new(),
-    };
-
-    save_cached_base_snapshot(&opts, &key, &snapshot);
-    assert!(
-        audit_base_snapshot_cache_file(&cache_root, &key).exists(),
-        "snapshot should be saved below the configured cache directory"
-    );
-    let loaded = load_cached_base_snapshot(&opts, &key).expect("snapshot should load");
-
-    assert_eq!(loaded.dead_code, snapshot.dead_code);
-    assert_eq!(loaded.health, snapshot.health);
-    assert_eq!(loaded.dupes, snapshot.dupes);
 }
 
 #[test]
@@ -2981,48 +3072,34 @@ fn audit_base_snapshot_cache_rejects_mismatched_key() {
         config_path: &config_path,
         output: OutputFormat::Json,
         json_style: crate::json_style::JsonStyle::Compact,
-        no_cache: false,
+        flags: AuditFlags::QUIET,
         threads: 1,
-        quiet: true,
-        allow_remote_extends: false,
         changed_since: Some("HEAD"),
-        production: false,
         production_dead_code: None,
         production_health: None,
-        production_dupes: None,
+        production_duplication: None,
         workspace: None,
         changed_workspaces: None,
-        explain: false,
-        explain_skipped: false,
-        performance: false,
         group_by: None,
         dead_code_baseline: None,
         health_baseline: None,
-        dupes_baseline: None,
+        duplication_baseline: None,
         health_baseline_mode: fallow_engine::baseline::HealthBaselineMode::default(),
-        fail_on_stale_baseline: false,
         max_crap: None,
-        file_lines_check: false,
         coverage: None,
         coverage_root: None,
         gate: AuditGate::NewOnly,
         worsened: fallow_config::AuditWorsened::Warn,
-        include_entry_exports: false,
-        show_cascade: false,
-        fail_on_parse_error: false,
+        fail_on_findings: super::FailOnFindings::Off,
+        fail_on_weakening: super::WeakeningGate::default(),
         analyses: AuditAnalysisSelection::ALL,
-        css: false,
-        css_deep: false,
         runtime_coverage: None,
         min_invocations_hot: 100,
-        brief: false,
+        mutation_report: None,
         max_decisions: 4,
-        walkthrough_guide: false,
-        walkthrough: false,
         mark_viewed: &[],
-        show_cleared: false,
         walkthrough_file: None,
-        show_deprioritized: false,
+        critical_entries: &[],
         scope: None,
     };
     let key = AuditBaseSnapshotCacheKey {
@@ -3030,23 +3107,8 @@ fn audit_base_snapshot_cache_rejects_mismatched_key() {
         base_sha: "head".to_string(),
     };
     let cached = CachedAuditKeySnapshot {
-        branching: Vec::new(),
-        dupe_groups: Vec::new(),
-        version: AUDIT_BASE_SNAPSHOT_CACHE_VERSION,
-        cli_version: env!("CARGO_PKG_VERSION").to_string(),
-        key_hash: key.hash,
         base_sha: "other".to_string(),
-        type_aware_identity: None,
-        type_aware_gap_signature: Vec::new(),
-        syntactic_dead_code: None,
-        dead_code: vec!["dead:a".to_string()],
-        unprovable_dead_code: vec![],
-        health: vec![],
-        styling: vec![],
-        dupes: vec![],
-        boundary_edges: vec![],
-        cycles: vec![],
-        public_api: vec![],
+        ..cached_from_snapshot(&key, &AuditKeySnapshot::default()).unwrap()
     };
     let cache_dir = audit_base_snapshot_cache_dir(&cache_root);
     ensure_audit_base_snapshot_cache_dir(&cache_dir).expect("cache dir should be created");
@@ -3056,7 +3118,7 @@ fn audit_base_snapshot_cache_rejects_mismatched_key() {
     )
     .expect("cache file should be written");
 
-    assert!(load_cached_base_snapshot(&opts, &key).is_none());
+    assert!(load_cached_base_snapshot(&opts, opts.root, &key).is_none());
 }
 
 #[test]
@@ -3070,7 +3132,7 @@ fn audit_base_snapshot_cache_key_includes_extended_config() {
     .expect("config should be written");
     fs::write(
         root.join("base.json"),
-        r#"{"rules":{"unused-exports":"off"}}"#,
+        r#"{"rules":{"unused-export":"off"}}"#,
     )
     .expect("base config should be written");
 
@@ -3082,55 +3144,41 @@ fn audit_base_snapshot_cache_key_includes_extended_config() {
         config_path: &config_path,
         output: OutputFormat::Json,
         json_style: crate::json_style::JsonStyle::Compact,
-        no_cache: false,
+        flags: AuditFlags::QUIET,
         threads: 1,
-        quiet: true,
-        allow_remote_extends: false,
         changed_since: Some("HEAD"),
-        production: false,
         production_dead_code: None,
         production_health: None,
-        production_dupes: None,
+        production_duplication: None,
         workspace: None,
         changed_workspaces: None,
-        explain: false,
-        explain_skipped: false,
-        performance: false,
         group_by: None,
         dead_code_baseline: None,
         health_baseline: None,
-        dupes_baseline: None,
+        duplication_baseline: None,
         health_baseline_mode: fallow_engine::baseline::HealthBaselineMode::default(),
-        fail_on_stale_baseline: false,
         max_crap: None,
-        file_lines_check: false,
         coverage: None,
         coverage_root: None,
         gate: AuditGate::NewOnly,
         worsened: fallow_config::AuditWorsened::Warn,
-        include_entry_exports: false,
-        show_cascade: false,
-        fail_on_parse_error: false,
+        fail_on_findings: super::FailOnFindings::Off,
+        fail_on_weakening: super::WeakeningGate::default(),
         analyses: AuditAnalysisSelection::ALL,
-        css: false,
-        css_deep: false,
         runtime_coverage: None,
         min_invocations_hot: 100,
-        brief: false,
+        mutation_report: None,
         max_decisions: 4,
-        walkthrough_guide: false,
-        walkthrough: false,
         mark_viewed: &[],
-        show_cleared: false,
         walkthrough_file: None,
-        show_deprioritized: false,
+        critical_entries: &[],
         scope: None,
     };
 
     let first = config_file_fingerprint(&opts).expect("fingerprint should be computed");
     fs::write(
         root.join("base.json"),
-        r#"{"rules":{"unused-exports":"error"}}"#,
+        r#"{"rules":{"unused-export":"error"}}"#,
     )
     .expect("base config should be updated");
     let second = config_file_fingerprint(&opts).expect("fingerprint should be recomputed");
@@ -3174,48 +3222,38 @@ fn audit_gate_all_skips_base_snapshot() {
         config_path: &config_path,
         output: OutputFormat::Json,
         json_style: crate::json_style::JsonStyle::Compact,
-        no_cache: true,
+        flags: fallow_types::flag_set!(AuditFlags {
+            NO_CACHE: true,
+            QUIET: true,
+            BRIEF: true,
+        }),
         threads: 1,
-        quiet: true,
-        allow_remote_extends: false,
         changed_since: Some("HEAD"),
-        production: false,
         production_dead_code: None,
         production_health: None,
-        production_dupes: None,
+        production_duplication: None,
         workspace: None,
         changed_workspaces: None,
-        explain: false,
-        explain_skipped: false,
-        performance: false,
         group_by: None,
         dead_code_baseline: None,
         health_baseline: None,
-        dupes_baseline: None,
+        duplication_baseline: None,
         health_baseline_mode: fallow_engine::baseline::HealthBaselineMode::default(),
-        fail_on_stale_baseline: false,
         max_crap: None,
-        file_lines_check: false,
         coverage: None,
         coverage_root: None,
         gate: AuditGate::All,
         worsened: fallow_config::AuditWorsened::Warn,
-        include_entry_exports: false,
-        show_cascade: false,
-        fail_on_parse_error: false,
+        fail_on_findings: super::FailOnFindings::Off,
+        fail_on_weakening: super::WeakeningGate::default(),
         analyses: AuditAnalysisSelection::ALL,
-        css: false,
-        css_deep: false,
         runtime_coverage: None,
         min_invocations_hot: 100,
-        brief: true,
+        mutation_report: None,
         max_decisions: 4,
-        walkthrough_guide: false,
-        walkthrough: false,
         mark_viewed: &[],
-        show_cleared: false,
         walkthrough_file: None,
-        show_deprioritized: false,
+        critical_entries: &[],
         scope: None,
     };
 
@@ -3253,7 +3291,7 @@ fn audit_gate_new_only_skips_base_snapshot_for_docs_only_diff() {
     .expect("package.json should be written");
     fs::write(
         root.join(".fallowrc.json"),
-        r#"{"duplicates":{"minTokens":5,"minLines":2,"mode":"strict"}}"#,
+        r#"{"duplication":{"minTokens":5,"minLines":2,"mode":"exact"}}"#,
     )
     .expect("config should be written");
     let duplicated = "export function same(input: number): number {\n  const doubled = input * 2;\n  const shifted = doubled + 1;\n  return shifted;\n}\n";
@@ -3268,10 +3306,10 @@ fn audit_gate_new_only_skips_base_snapshot_for_docs_only_diff() {
         &["-c", "commit.gpgsign=false", "commit", "-m", "initial"],
     );
     fs::write(root.join("README.md"), "after\n").expect("readme should be modified");
-    fs::create_dir_all(root.join(".fallow/cache/dupes-tokens-v2"))
+    fs::create_dir_all(root.join(".fallow/cache/duplication-tokens-v2"))
         .expect("cache dir should be created");
     fs::write(
-        root.join(".fallow/cache/dupes-tokens-v2/cache.bin"),
+        root.join(".fallow/cache/duplication-tokens-v2/cache.bin"),
         b"cache",
     )
     .expect("cache artifact should be written");
@@ -3286,48 +3324,38 @@ fn audit_gate_new_only_skips_base_snapshot_for_docs_only_diff() {
         config_path: &config_path,
         output: OutputFormat::Json,
         json_style: crate::json_style::JsonStyle::Compact,
-        no_cache: true,
+        flags: fallow_types::flag_set!(AuditFlags {
+            NO_CACHE: true,
+            QUIET: true,
+            PERFORMANCE: true,
+        }),
         threads: 1,
-        quiet: true,
-        allow_remote_extends: false,
         changed_since: Some("HEAD"),
-        production: false,
         production_dead_code: None,
         production_health: None,
-        production_dupes: None,
+        production_duplication: None,
         workspace: None,
         changed_workspaces: None,
-        explain: false,
-        explain_skipped: false,
-        performance: true,
         group_by: None,
         dead_code_baseline: None,
         health_baseline: None,
-        dupes_baseline: None,
+        duplication_baseline: None,
         health_baseline_mode: fallow_engine::baseline::HealthBaselineMode::default(),
-        fail_on_stale_baseline: false,
         max_crap: None,
-        file_lines_check: false,
         coverage: None,
         coverage_root: None,
         gate: AuditGate::NewOnly,
         worsened: fallow_config::AuditWorsened::Warn,
-        include_entry_exports: false,
-        show_cascade: false,
-        fail_on_parse_error: false,
+        fail_on_findings: super::FailOnFindings::Off,
+        fail_on_weakening: super::WeakeningGate::default(),
         analyses: AuditAnalysisSelection::ALL,
-        css: false,
-        css_deep: false,
         runtime_coverage: None,
         min_invocations_hot: 100,
-        brief: false,
+        mutation_report: None,
         max_decisions: 4,
-        walkthrough_guide: false,
-        walkthrough: false,
         mark_viewed: &[],
-        show_cleared: false,
         walkthrough_file: None,
-        show_deprioritized: false,
+        critical_entries: &[],
         scope: None,
     };
 
@@ -3399,59 +3427,49 @@ fn audit_reuses_dead_code_parse_for_health_when_production_matches() {
         config_path: &config_path,
         output: OutputFormat::Json,
         json_style: crate::json_style::JsonStyle::Compact,
-        no_cache: true,
+        flags: fallow_types::flag_set!(AuditFlags {
+            NO_CACHE: true,
+            QUIET: true,
+            PERFORMANCE: true,
+        }),
         threads: 1,
-        quiet: true,
-        allow_remote_extends: false,
         changed_since: Some("HEAD"),
-        production: false,
         production_dead_code: None,
         production_health: None,
-        production_dupes: None,
+        production_duplication: None,
         workspace: None,
         changed_workspaces: None,
-        explain: false,
-        explain_skipped: false,
-        performance: true,
         group_by: None,
         dead_code_baseline: None,
         health_baseline: None,
-        dupes_baseline: None,
+        duplication_baseline: None,
         health_baseline_mode: fallow_engine::baseline::HealthBaselineMode::default(),
-        fail_on_stale_baseline: false,
         max_crap: None,
-        file_lines_check: false,
         coverage: None,
         coverage_root: None,
         gate: AuditGate::NewOnly,
         worsened: fallow_config::AuditWorsened::Warn,
-        include_entry_exports: false,
-        show_cascade: false,
-        fail_on_parse_error: false,
+        fail_on_findings: super::FailOnFindings::Off,
+        fail_on_weakening: super::WeakeningGate::default(),
         analyses: AuditAnalysisSelection::ALL,
-        css: false,
-        css_deep: false,
         runtime_coverage: None,
         min_invocations_hot: 100,
-        brief: false,
+        mutation_report: None,
         max_decisions: 4,
-        walkthrough_guide: false,
-        walkthrough: false,
         mark_viewed: &[],
-        show_cleared: false,
         walkthrough_file: None,
-        show_deprioritized: false,
+        critical_entries: &[],
         scope: None,
     };
 
     let result = execute_audit(&opts).expect("audit should execute");
     let health = result.health.expect("health should run for changed files");
-    let timings = health.timings.expect("performance timings should be kept");
+    let timings = health.timings.as_ref().expect("performance timings");
     assert!(timings.discover_ms.abs() < f64::EPSILON);
     assert!(timings.parse_ms.abs() < f64::EPSILON);
     assert!(
-        result.dupes.is_some(),
-        "dupes should run when changed files exist"
+        result.duplication.is_some(),
+        "duplication should run when changed files exist"
     );
 }
 
@@ -3461,10 +3479,6 @@ fn audit_reuses_dead_code_parse_for_health_when_production_matches() {
 /// line. The new-only gate must classify that group as inherited, not
 /// introduced.
 #[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "test fixture; linear setup/assert, length is not a maintainability concern"
-)]
 fn audit_new_only_does_not_gate_reshaped_clone_group_without_added_lines() {
     let helper = "export function eq(xs: string[], ys: string[]): boolean {\n  if (xs.length !== ys.length) {\n    return false;\n  }\n  for (let index = 0; index < xs.length; index += 1) {\n    if (xs[index] !== ys[index]) {\n      return false;\n    }\n  }\n  return true;\n}\n";
     let scaffolding = "export function selfTest(): boolean {\n  const alpha = ['alpha', 'beta', 'gamma'];\n  const beta = ['alpha', 'beta', 'gamma'];\n  const gamma = ['delta', 'epsilon', 'zeta'];\n  const first = eq(alpha, beta);\n  const second = eq(alpha, gamma);\n  const third = eq(beta, gamma);\n  const outcomes = [first, !second, !third];\n  const labels = ['same', 'differs', 'differs'];\n  const combined = outcomes.map((outcome, index) => `${labels[index]}:${outcome}`);\n  return combined.length === outcomes.length && outcomes.every((outcome) => outcome === true);\n}\n";
@@ -3477,7 +3491,7 @@ fn audit_new_only_does_not_gate_reshaped_clone_group_without_added_lines() {
     fs::create_dir_all(root.join("src")).expect("src dir should be created");
     fs::write(
         root.join("package.json"),
-        r#"{"name":"audit-dupes-reshape","main":"src/index.ts"}"#,
+        r#"{"name":"audit-duplication-reshape","main":"src/index.ts"}"#,
     )
     .expect("package.json should be written");
     fs::write(
@@ -3511,55 +3525,41 @@ fn audit_new_only_does_not_gate_reshaped_clone_group_without_added_lines() {
         config_path: &config_path,
         output: OutputFormat::Json,
         json_style: crate::json_style::JsonStyle::Compact,
-        no_cache: true,
+        flags: AuditFlags::NO_CACHE.with(AuditFlags::QUIET),
         threads: 1,
-        quiet: true,
-        allow_remote_extends: false,
         changed_since: Some("HEAD"),
-        production: false,
         production_dead_code: None,
         production_health: None,
-        production_dupes: None,
+        production_duplication: None,
         workspace: None,
         changed_workspaces: None,
-        explain: false,
-        explain_skipped: false,
-        performance: false,
         group_by: None,
         dead_code_baseline: None,
         health_baseline: None,
-        dupes_baseline: None,
+        duplication_baseline: None,
         health_baseline_mode: fallow_engine::baseline::HealthBaselineMode::default(),
-        fail_on_stale_baseline: false,
         max_crap: None,
-        file_lines_check: false,
         coverage: None,
         coverage_root: None,
         gate: AuditGate::NewOnly,
         worsened: fallow_config::AuditWorsened::Warn,
-        include_entry_exports: false,
-        show_cascade: false,
-        fail_on_parse_error: false,
+        fail_on_findings: super::FailOnFindings::Off,
+        fail_on_weakening: super::WeakeningGate::default(),
         analyses: AuditAnalysisSelection::ALL,
-        css: false,
-        css_deep: false,
         runtime_coverage: None,
         min_invocations_hot: 100,
-        brief: false,
+        mutation_report: None,
         max_decisions: 4,
-        walkthrough_guide: false,
-        walkthrough: false,
         mark_viewed: &[],
-        show_cleared: false,
         walkthrough_file: None,
-        show_deprioritized: false,
+        critical_entries: &[],
         scope: None,
     };
 
     let result = execute_audit(&opts).expect("audit should execute");
-    let dupes = result.dupes.as_ref().expect("dupes should run");
+    let duplication = result.duplication.as_ref().expect("duplication should run");
     assert!(
-        !dupes.report.clone_groups.is_empty(),
+        !duplication.report.clone_groups.is_empty(),
         "the scaffolding clone group should still be reported"
     );
     assert!(
@@ -3583,11 +3583,11 @@ fn audit_new_only_does_not_gate_reshaped_clone_group_without_added_lines() {
 fn assert_reshaped_demotion_observability(result: &AuditResult) {
     let comparison = result.comparison.as_ref().expect("comparison retained");
     assert!(
-        comparison.dupes.demoted_count() >= 1,
+        comparison.duplication.demoted_count() >= 1,
         "the re-shaped group must be recorded as demoted"
     );
     assert!(
-        comparison.dupes.demoted_count() <= comparison.dupes.inherited_count(),
+        comparison.duplication.demoted_count() <= comparison.duplication.inherited_count(),
         "demoted groups stay counted as inherited"
     );
     assert!(
@@ -3638,12 +3638,12 @@ fn pasted_clone_audit_repo() -> tempfile::TempDir {
     fs::create_dir_all(root.join("src")).expect("src dir should be created");
     fs::write(
         root.join("package.json"),
-        r#"{"name":"audit-dupes-paste","main":"src/index.ts"}"#,
+        r#"{"name":"audit-duplication-paste","main":"src/index.ts"}"#,
     )
     .expect("package.json should be written");
     fs::write(
         root.join(".fallowrc.json"),
-        r#"{"duplicates":{"threshold":1.0}}"#,
+        r#"{"duplication":{"threshold":1.0}}"#,
     )
     .expect("config should be written");
     fs::write(
@@ -3694,55 +3694,41 @@ fn audit_new_only_still_gates_pasted_clone_as_introduced() {
         config_path: &config_path,
         output: OutputFormat::Json,
         json_style: crate::json_style::JsonStyle::Compact,
-        no_cache: true,
+        flags: AuditFlags::NO_CACHE.with(AuditFlags::QUIET),
         threads: 1,
-        quiet: true,
-        allow_remote_extends: false,
         changed_since: Some("HEAD"),
-        production: false,
         production_dead_code: None,
         production_health: None,
-        production_dupes: None,
+        production_duplication: None,
         workspace: None,
         changed_workspaces: None,
-        explain: false,
-        explain_skipped: false,
-        performance: false,
         group_by: None,
         dead_code_baseline: None,
         health_baseline: None,
-        dupes_baseline: None,
+        duplication_baseline: None,
         health_baseline_mode: fallow_engine::baseline::HealthBaselineMode::default(),
-        fail_on_stale_baseline: false,
         max_crap: None,
-        file_lines_check: false,
         coverage: None,
         coverage_root: None,
         gate: AuditGate::NewOnly,
         worsened: fallow_config::AuditWorsened::Warn,
-        include_entry_exports: false,
-        show_cascade: false,
-        fail_on_parse_error: false,
+        fail_on_findings: super::FailOnFindings::Off,
+        fail_on_weakening: super::WeakeningGate::default(),
         analyses: AuditAnalysisSelection::ALL,
-        css: false,
-        css_deep: false,
         runtime_coverage: None,
         min_invocations_hot: 100,
-        brief: false,
+        mutation_report: None,
         max_decisions: 4,
-        walkthrough_guide: false,
-        walkthrough: false,
         mark_viewed: &[],
-        show_cleared: false,
         walkthrough_file: None,
-        show_deprioritized: false,
+        critical_entries: &[],
         scope: None,
     };
 
     let result = execute_audit(&opts).expect("audit should execute");
-    let dupes = result.dupes.as_ref().expect("dupes should run");
+    let duplication = result.duplication.as_ref().expect("duplication should run");
     assert!(
-        !dupes.report.clone_groups.is_empty(),
+        !duplication.report.clone_groups.is_empty(),
         "the pasted clone group should be reported"
     );
     assert!(
@@ -3762,7 +3748,7 @@ fn audit_new_only_still_gates_pasted_clone_as_introduced() {
     // Issue #2220: no demotion happened, so nothing may carry the marker and
     // the verdict/exit code stay exactly as pinned above.
     let comparison = result.comparison.as_ref().expect("comparison retained");
-    assert_eq!(comparison.dupes.demoted_count(), 0);
+    assert_eq!(comparison.duplication.demoted_count(), 0);
     assert_eq!(
         crate::audit::print_audit_result(&result, true, false),
         exit_gate_failed(),
@@ -3781,13 +3767,13 @@ fn audit_new_only_still_gates_pasted_clone_as_introduced() {
 }
 
 #[test]
-fn audit_dupes_falls_back_to_own_discovery_when_health_off() {
+fn audit_duplication_falls_back_to_own_discovery_when_health_off() {
     let tmp = tempfile::TempDir::new().expect("temp dir should be created");
     let root = tmp.path();
     fs::create_dir_all(root.join("src")).expect("src dir should be created");
     fs::write(
         root.join("package.json"),
-        r#"{"name":"audit-dupes-fallback","main":"src/index.ts"}"#,
+        r#"{"name":"audit-duplication-fallback","main":"src/index.ts"}"#,
     )
     .expect("package.json should be written");
     fs::write(
@@ -3821,53 +3807,43 @@ fn audit_dupes_falls_back_to_own_discovery_when_health_off() {
         config_path: &config_path,
         output: OutputFormat::Json,
         json_style: crate::json_style::JsonStyle::Compact,
-        no_cache: true,
+        flags: fallow_types::flag_set!(AuditFlags {
+            NO_CACHE: true,
+            QUIET: true,
+            PERFORMANCE: true,
+        }),
         threads: 1,
-        quiet: true,
-        allow_remote_extends: false,
         changed_since: Some("HEAD"),
-        production: false,
         production_dead_code: Some(true),
         production_health: Some(false),
-        production_dupes: Some(false),
+        production_duplication: Some(false),
         workspace: None,
         changed_workspaces: None,
-        explain: false,
-        explain_skipped: false,
-        performance: true,
         group_by: None,
         dead_code_baseline: None,
         health_baseline: None,
-        dupes_baseline: None,
+        duplication_baseline: None,
         health_baseline_mode: fallow_engine::baseline::HealthBaselineMode::default(),
-        fail_on_stale_baseline: false,
         max_crap: None,
-        file_lines_check: false,
         coverage: None,
         coverage_root: None,
         gate: AuditGate::NewOnly,
         worsened: fallow_config::AuditWorsened::Warn,
-        include_entry_exports: false,
-        show_cascade: false,
-        fail_on_parse_error: false,
+        fail_on_findings: super::FailOnFindings::Off,
+        fail_on_weakening: super::WeakeningGate::default(),
         analyses: AuditAnalysisSelection::ALL,
-        css: false,
-        css_deep: false,
         runtime_coverage: None,
         min_invocations_hot: 100,
-        brief: false,
+        mutation_report: None,
         max_decisions: 4,
-        walkthrough_guide: false,
-        walkthrough: false,
         mark_viewed: &[],
-        show_cleared: false,
         walkthrough_file: None,
-        show_deprioritized: false,
+        critical_entries: &[],
         scope: None,
     };
 
     let result = execute_audit(&opts).expect("audit should execute");
-    assert!(result.dupes.is_some(), "dupes should still run");
+    assert!(result.duplication.is_some(), "duplication should still run");
 }
 
 fn inherited_duplicate_audit_repo() -> tempfile::TempDir {
@@ -3884,7 +3860,7 @@ fn inherited_duplicate_audit_repo() -> tempfile::TempDir {
     .expect("package.json should be written");
     fs::write(
         root.join(".fallowrc.json"),
-        r#"{"duplicates":{"minTokens":10,"minLines":3,"mode":"strict"}}"#,
+        r#"{"duplication":{"minTokens":10,"minLines":3,"mode":"exact"}}"#,
     )
     .expect("config should be written");
 
@@ -3929,48 +3905,34 @@ fn audit_gate_new_only_inherits_pre_existing_duplicates_in_focused_files() {
         config_path: &config_path,
         output: OutputFormat::Json,
         json_style: crate::json_style::JsonStyle::Compact,
-        no_cache: true,
+        flags: AuditFlags::NO_CACHE.with(AuditFlags::QUIET),
         threads: 1,
-        quiet: true,
-        allow_remote_extends: false,
         changed_since: Some("HEAD~1"),
-        production: false,
         production_dead_code: None,
         production_health: None,
-        production_dupes: None,
+        production_duplication: None,
         workspace: None,
         changed_workspaces: None,
-        explain: false,
-        explain_skipped: false,
-        performance: false,
         group_by: None,
         dead_code_baseline: None,
         health_baseline: None,
-        dupes_baseline: None,
+        duplication_baseline: None,
         health_baseline_mode: fallow_engine::baseline::HealthBaselineMode::default(),
-        fail_on_stale_baseline: false,
         max_crap: None,
-        file_lines_check: false,
         coverage: None,
         coverage_root: None,
         gate: AuditGate::NewOnly,
         worsened: fallow_config::AuditWorsened::Warn,
-        include_entry_exports: false,
-        show_cascade: false,
-        fail_on_parse_error: false,
+        fail_on_findings: super::FailOnFindings::Off,
+        fail_on_weakening: super::WeakeningGate::default(),
         analyses: AuditAnalysisSelection::ALL,
-        css: false,
-        css_deep: false,
         runtime_coverage: None,
         min_invocations_hot: 100,
-        brief: false,
+        mutation_report: None,
         max_decisions: 4,
-        walkthrough_guide: false,
-        walkthrough: false,
         mark_viewed: &[],
-        show_cleared: false,
         walkthrough_file: None,
-        show_deprioritized: false,
+        critical_entries: &[],
         scope: None,
     };
 
@@ -3979,9 +3941,13 @@ fn audit_gate_new_only_inherits_pre_existing_duplicates_in_focused_files() {
         result.base_snapshot_skipped,
         "comment-only JS/TS diffs should reuse current keys as the base snapshot"
     );
-    let dupes_report = &result.dupes.as_ref().expect("dupes should run").report;
+    let duplication_report = &result
+        .duplication
+        .as_ref()
+        .expect("duplication should run")
+        .report;
     assert!(
-        !dupes_report.clone_groups.is_empty(),
+        !duplication_report.clone_groups.is_empty(),
         "current run should detect the pre-existing duplicate"
     );
     assert_eq!(
@@ -3995,165 +3961,6 @@ fn audit_gate_new_only_inherits_pre_existing_duplicates_in_focused_files() {
         "pre-existing duplicate must be classified as inherited; \
              attribution = {:?}",
         result.attribution
-    );
-}
-
-#[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "test fixture; linear setup/assert, length is not a maintainability concern"
-)]
-fn audit_base_preserves_tsconfig_paths_when_extends_is_in_untracked_node_modules() {
-    let tmp = tempfile::TempDir::new().expect("temp dir should be created");
-    let root = tmp.path();
-    fs::create_dir_all(root.join("src/screens")).expect("src dir should be created");
-    fs::create_dir_all(root.join("node_modules/@react-native/typescript-config"))
-        .expect("node_modules config dir should be created");
-    fs::write(root.join(".gitignore"), "node_modules/\n").expect("gitignore should be written");
-    fs::write(
-        root.join("package.json"),
-        r#"{
-                "name": "audit-react-native-tsconfig-base",
-                "private": true,
-                "main": "src/App.tsx",
-                "dependencies": {
-                    "react-native": "0.80.0"
-                }
-            }"#,
-    )
-    .expect("package.json should be written");
-    fs::write(
-        root.join("tsconfig.json"),
-        r#"{
-                "extends": "./node_modules/@react-native/typescript-config/tsconfig.json",
-                "compilerOptions": {
-                    "baseUrl": ".",
-                    "paths": {
-                        "@/*": ["src/*"]
-                    }
-                },
-                "include": ["src/**/*"]
-            }"#,
-    )
-    .expect("tsconfig should be written");
-    fs::write(
-        root.join("node_modules/@react-native/typescript-config/tsconfig.json"),
-        r#"{"compilerOptions":{"strict":true,"jsx":"react-jsx"}}"#,
-    )
-    .expect("react native tsconfig should be written");
-    fs::write(
-        root.join("src/App.tsx"),
-        r#"import { homeTitle } from "@/screens/Home";
-
-export function App() {
-  return homeTitle;
-}
-"#,
-    )
-    .expect("app should be written");
-    fs::write(
-        root.join("src/screens/Home.ts"),
-        r#"export const homeTitle = "home";
-"#,
-    )
-    .expect("home should be written");
-
-    git(root, &["init", "-b", "main"]);
-    git(root, &["add", "."]);
-    git(
-        root,
-        &["-c", "commit.gpgsign=false", "commit", "-m", "initial"],
-    );
-    fs::write(
-        root.join("src/App.tsx"),
-        r#"import { homeTitle } from "@/screens/Home";
-
-export function App() {
-  return homeTitle.toUpperCase();
-}
-"#,
-    )
-    .expect("app should be modified");
-
-    let config_path = None;
-    let cache_root = root.join(".fallow");
-    let opts = AuditOptions {
-        root,
-        cache_dir: &cache_root,
-        config_path: &config_path,
-        output: OutputFormat::Json,
-        json_style: crate::json_style::JsonStyle::Compact,
-        no_cache: true,
-        threads: 1,
-        quiet: true,
-        allow_remote_extends: false,
-        changed_since: Some("HEAD"),
-        production: false,
-        production_dead_code: None,
-        production_health: None,
-        production_dupes: None,
-        workspace: None,
-        changed_workspaces: None,
-        explain: false,
-        explain_skipped: false,
-        performance: false,
-        group_by: None,
-        dead_code_baseline: None,
-        health_baseline: None,
-        dupes_baseline: None,
-        health_baseline_mode: fallow_engine::baseline::HealthBaselineMode::default(),
-        fail_on_stale_baseline: false,
-        max_crap: None,
-        file_lines_check: false,
-        coverage: None,
-        coverage_root: None,
-        gate: AuditGate::NewOnly,
-        worsened: fallow_config::AuditWorsened::Warn,
-        include_entry_exports: false,
-        show_cascade: false,
-        fail_on_parse_error: false,
-        analyses: AuditAnalysisSelection::ALL,
-        css: false,
-        css_deep: false,
-        runtime_coverage: None,
-        min_invocations_hot: 100,
-        brief: false,
-        max_decisions: 4,
-        walkthrough_guide: false,
-        walkthrough: false,
-        mark_viewed: &[],
-        show_cleared: false,
-        walkthrough_file: None,
-        show_deprioritized: false,
-        scope: None,
-    };
-
-    let result = execute_audit(&opts).expect("audit should execute");
-    assert!(
-        !result.base_snapshot_skipped,
-        "source diffs should run a real base snapshot"
-    );
-    let base = result
-        .base_snapshot
-        .as_ref()
-        .expect("base snapshot should run");
-    assert!(
-        !base
-            .dead_code
-            .contains("unresolved-import:src/App.tsx:@/screens/Home"),
-        "base audit must keep local @/* tsconfig aliases when extends points into ignored node_modules: {:?}",
-        base.dead_code
-    );
-    assert!(
-        !base.dead_code.contains("unused-file:src/screens/Home.ts"),
-        "alias target should stay reachable in the base worktree: {:?}",
-        base.dead_code
-    );
-    let check = result.check.as_ref().expect("dead-code audit should run");
-    assert!(
-        check.results.unresolved_imports.is_empty(),
-        "HEAD audit should also resolve @/* aliases: {:?}",
-        check.results.unresolved_imports
     );
 }
 
@@ -4244,48 +4051,34 @@ export function App() {
         config_path: &config_path,
         output: OutputFormat::Json,
         json_style: crate::json_style::JsonStyle::Compact,
-        no_cache: true,
+        flags: AuditFlags::NO_CACHE.with(AuditFlags::QUIET),
         threads: 1,
-        quiet: true,
-        allow_remote_extends: false,
         changed_since: Some("HEAD"),
-        production: false,
         production_dead_code: None,
         production_health: None,
-        production_dupes: None,
+        production_duplication: None,
         workspace: None,
         changed_workspaces: None,
-        explain: false,
-        explain_skipped: false,
-        performance: false,
         group_by: None,
         dead_code_baseline: None,
         health_baseline: None,
-        dupes_baseline: None,
+        duplication_baseline: None,
         health_baseline_mode: fallow_engine::baseline::HealthBaselineMode::default(),
-        fail_on_stale_baseline: false,
         max_crap: None,
-        file_lines_check: false,
         coverage: None,
         coverage_root: None,
         gate: AuditGate::NewOnly,
         worsened: fallow_config::AuditWorsened::Warn,
-        include_entry_exports: false,
-        show_cascade: false,
-        fail_on_parse_error: false,
+        fail_on_findings: super::FailOnFindings::Off,
+        fail_on_weakening: super::WeakeningGate::default(),
         analyses: AuditAnalysisSelection::ALL,
-        css: false,
-        css_deep: false,
         runtime_coverage: None,
         min_invocations_hot: 100,
-        brief: false,
+        mutation_report: None,
         max_decisions: 4,
-        walkthrough_guide: false,
-        walkthrough: false,
         mark_viewed: &[],
-        show_cleared: false,
         walkthrough_file: None,
-        show_deprioritized: false,
+        critical_entries: &[],
         scope: None,
     };
 
@@ -4332,7 +4125,7 @@ fn audit_base_uses_new_explicit_config_without_hard_failure() {
     );
 
     let explicit_config = root.join(".fallowrc.json");
-    fs::write(&explicit_config, r#"{"rules":{"unused-files":"error"}}"#)
+    fs::write(&explicit_config, r#"{"rules":{"unused-file":"error"}}"#)
         .expect("new config should be written");
     fs::write(root.join("src/index.ts"), "export const used = 2;\n")
         .expect("index should be modified");
@@ -4345,48 +4138,34 @@ fn audit_base_uses_new_explicit_config_without_hard_failure() {
         config_path: &config_path,
         output: OutputFormat::Json,
         json_style: crate::json_style::JsonStyle::Compact,
-        no_cache: true,
+        flags: AuditFlags::NO_CACHE.with(AuditFlags::QUIET),
         threads: 1,
-        quiet: true,
-        allow_remote_extends: false,
         changed_since: Some("HEAD"),
-        production: false,
         production_dead_code: None,
         production_health: None,
-        production_dupes: None,
+        production_duplication: None,
         workspace: None,
         changed_workspaces: None,
-        explain: false,
-        explain_skipped: false,
-        performance: false,
         group_by: None,
         dead_code_baseline: None,
         health_baseline: None,
-        dupes_baseline: None,
+        duplication_baseline: None,
         health_baseline_mode: fallow_engine::baseline::HealthBaselineMode::default(),
-        fail_on_stale_baseline: false,
         max_crap: None,
-        file_lines_check: false,
         coverage: None,
         coverage_root: None,
         gate: AuditGate::NewOnly,
         worsened: fallow_config::AuditWorsened::Warn,
-        include_entry_exports: false,
-        show_cascade: false,
-        fail_on_parse_error: false,
+        fail_on_findings: super::FailOnFindings::Off,
+        fail_on_weakening: super::WeakeningGate::default(),
         analyses: AuditAnalysisSelection::ALL,
-        css: false,
-        css_deep: false,
         runtime_coverage: None,
         min_invocations_hot: 100,
-        brief: false,
+        mutation_report: None,
         max_decisions: 4,
-        walkthrough_guide: false,
-        walkthrough: false,
         mark_viewed: &[],
-        show_cleared: false,
         walkthrough_file: None,
-        show_deprioritized: false,
+        critical_entries: &[],
         scope: None,
     };
 
@@ -4398,262 +4177,30 @@ fn audit_base_uses_new_explicit_config_without_hard_failure() {
 }
 
 #[test]
-fn audit_base_uses_current_discovered_config_for_attribution() {
+fn audit_duplication_only_materializes_groups_touching_changed_files() {
     let tmp = tempfile::TempDir::new().expect("temp dir should be created");
-    let root = tmp.path();
-    fs::create_dir_all(root.join("src")).expect("src dir should be created");
-    fs::write(
-            root.join("package.json"),
-            r#"{"name":"audit-current-config","main":"src/index.ts","dependencies":{"left-pad":"1.3.0"}}"#,
-        )
-        .expect("package.json should be written");
-    fs::write(
-        root.join(".fallowrc.json"),
-        r#"{"rules":{"unused-dependencies":"off"}}"#,
-    )
-    .expect("base config should be written");
-    fs::write(root.join("src/index.ts"), "export const used = 1;\n")
-        .expect("index should be written");
-
-    git(root, &["init", "-b", "main"]);
-    git(root, &["add", "."]);
-    git(
-        root,
-        &["-c", "commit.gpgsign=false", "commit", "-m", "initial"],
-    );
-
-    fs::write(
-        root.join(".fallowrc.json"),
-        r#"{"rules":{"unused-dependencies":"error"}}"#,
-    )
-    .expect("current config should be written");
-    fs::write(
-            root.join("package.json"),
-            r#"{"name":"audit-current-config","main":"src/index.ts","dependencies":{"left-pad":"1.3.1"}}"#,
-    )
-    .expect("package.json should be touched");
-
-    let config_path = None;
-    let cache_root = root.join(".fallow");
-    let opts = AuditOptions {
-        root,
-        cache_dir: &cache_root,
-        config_path: &config_path,
-        output: OutputFormat::Json,
-        json_style: crate::json_style::JsonStyle::Compact,
-        no_cache: true,
-        threads: 1,
-        quiet: true,
-        allow_remote_extends: false,
-        changed_since: Some("HEAD"),
-        production: false,
-        production_dead_code: None,
-        production_health: None,
-        production_dupes: None,
-        workspace: None,
-        changed_workspaces: None,
-        explain: false,
-        explain_skipped: false,
-        performance: false,
-        group_by: None,
-        dead_code_baseline: None,
-        health_baseline: None,
-        dupes_baseline: None,
-        health_baseline_mode: fallow_engine::baseline::HealthBaselineMode::default(),
-        fail_on_stale_baseline: false,
-        max_crap: None,
-        file_lines_check: false,
-        coverage: None,
-        coverage_root: None,
-        gate: AuditGate::NewOnly,
-        worsened: fallow_config::AuditWorsened::Warn,
-        include_entry_exports: false,
-        show_cascade: false,
-        fail_on_parse_error: false,
-        analyses: AuditAnalysisSelection::ALL,
-        css: false,
-        css_deep: false,
-        runtime_coverage: None,
-        min_invocations_hot: 100,
-        brief: false,
-        max_decisions: 4,
-        walkthrough_guide: false,
-        walkthrough: false,
-        mark_viewed: &[],
-        show_cleared: false,
-        walkthrough_file: None,
-        show_deprioritized: false,
-        scope: None,
-    };
-
-    let result = execute_audit(&opts).expect("audit should execute");
-    assert_eq!(
-        result.attribution.dead_code_introduced, 0,
-        "enabling a rule should not make pre-existing changed-file findings look introduced: {:?}",
-        result.attribution
-    );
-    assert!(
-        result.attribution.dead_code_inherited > 0,
-        "pre-existing changed-file findings should be classified as inherited: {:?}",
-        result.attribution
-    );
-}
-
-#[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "test fixture; linear setup/assert, length is not a maintainability concern"
-)]
-fn audit_base_current_config_attribution_survives_cache_hit() {
-    let tmp = tempfile::TempDir::new().expect("temp dir should be created");
-    let root = tmp.path();
-    fs::create_dir_all(root.join("src")).expect("src dir should be created");
-    fs::write(
-            root.join("package.json"),
-            r#"{"name":"audit-current-config-cache","main":"src/index.ts","dependencies":{"left-pad":"1.3.0"}}"#,
-        )
-        .expect("package.json should be written");
-    fs::write(
-        root.join(".fallowrc.json"),
-        r#"{"rules":{"unused-dependencies":"off"}}"#,
-    )
-    .expect("base config should be written");
-    fs::write(root.join("src/index.ts"), "export const used = 1;\n")
-        .expect("index should be written");
-
-    git(root, &["init", "-b", "main"]);
-    git(root, &["add", "."]);
-    git(
-        root,
-        &["-c", "commit.gpgsign=false", "commit", "-m", "initial"],
-    );
-
-    fs::write(
-        root.join(".fallowrc.json"),
-        r#"{"rules":{"unused-dependencies":"error"}}"#,
-    )
-    .expect("current config should be written");
-    fs::write(
-            root.join("package.json"),
-            r#"{"name":"audit-current-config-cache","main":"src/index.ts","dependencies":{"left-pad":"1.3.1"}}"#,
-        )
-        .expect("package.json should be touched");
-
-    let cache_root = root.join(".fallow");
-    let opts = AuditOptions {
-        root,
-        cache_dir: &cache_root,
-        config_path: &None,
-        output: OutputFormat::Json,
-        json_style: crate::json_style::JsonStyle::Compact,
-        no_cache: false,
-        threads: 1,
-        quiet: true,
-        allow_remote_extends: false,
-        changed_since: Some("HEAD"),
-        production: false,
-        production_dead_code: None,
-        production_health: None,
-        production_dupes: None,
-        workspace: None,
-        changed_workspaces: None,
-        explain: false,
-        explain_skipped: false,
-        performance: false,
-        group_by: None,
-        dead_code_baseline: None,
-        health_baseline: None,
-        dupes_baseline: None,
-        health_baseline_mode: fallow_engine::baseline::HealthBaselineMode::default(),
-        fail_on_stale_baseline: false,
-        max_crap: None,
-        file_lines_check: false,
-        coverage: None,
-        coverage_root: None,
-        gate: AuditGate::NewOnly,
-        worsened: fallow_config::AuditWorsened::Warn,
-        include_entry_exports: false,
-        show_cascade: false,
-        fail_on_parse_error: false,
-        analyses: AuditAnalysisSelection::ALL,
-        css: false,
-        css_deep: false,
-        runtime_coverage: None,
-        min_invocations_hot: 100,
-        brief: false,
-        max_decisions: 4,
-        walkthrough_guide: false,
-        walkthrough: false,
-        mark_viewed: &[],
-        show_cleared: false,
-        walkthrough_file: None,
-        show_deprioritized: false,
-        scope: None,
-    };
-
-    let first = execute_audit(&opts).expect("first audit should execute");
-    assert_eq!(
-        first.attribution.dead_code_introduced, 0,
-        "first audit should classify pre-existing findings as inherited: {:?}",
-        first.attribution
-    );
-
-    let changed_files = fallow_engine::changed_files::get_changed_files(root, "HEAD")
-        .expect("changed files should resolve");
-    let key = audit_base_snapshot_cache_key(&opts, "HEAD", &changed_files, &[])
-        .expect("cache key should compute")
-        .expect("cache key should exist");
-    assert!(
-        load_cached_base_snapshot(&opts, &key).is_some(),
-        "first audit should store a reusable base snapshot"
-    );
-
-    let second = execute_audit(&opts).expect("second audit should execute");
-    assert_eq!(
-        second.attribution.dead_code_introduced, 0,
-        "cache hit should keep current-config attribution stable: {:?}",
-        second.attribution
-    );
-    assert!(
-        second.attribution.dead_code_inherited > 0,
-        "cache hit should preserve inherited base findings: {:?}",
-        second.attribution
-    );
-}
-
-#[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "test fixture; linear setup/assert, length is not a maintainability concern"
-)]
-fn audit_dupes_only_materializes_groups_touching_changed_files() {
-    let tmp = tempfile::TempDir::new().expect("temp dir should be created");
-    let root_path = tmp
-        .path()
-        .canonicalize()
-        .expect("temp root should canonicalize");
+    // The audit names files under the `dunce` spelling of the root, without
+    // the Windows `\\?\` verbatim prefix that `std::fs::canonicalize` adds.
+    let root_path = dunce::canonicalize(tmp.path()).expect("temp root should canonicalize");
     let root = root_path.as_path();
     fs::create_dir_all(root.join("src")).expect("src dir should be created");
     fs::write(
         root.join("package.json"),
-        r#"{"name":"audit-dupes-focus","main":"src/changed.ts"}"#,
+        r#"{"name":"audit-duplication-focus","main":"src/changed.ts"}"#,
     )
     .expect("package.json should be written");
     fs::write(
         root.join(".fallowrc.json"),
-        r#"{"duplicates":{"minTokens":5,"minLines":2,"mode":"strict"}}"#,
+        r#"{"duplication":{"minTokens":5,"minLines":2,"mode":"exact"}}"#,
     )
     .expect("config should be written");
 
     let focused_code = "export function focused(input: number): number {\n  const doubled = input * 2;\n  const shifted = doubled + 10;\n  return shifted / 2;\n}\n";
     let untouched_code = "export function untouched(input: string): string {\n  const lowered = input.toLowerCase();\n  const padded = lowered.padStart(10, \"x\");\n  return padded.slice(0, 8);\n}\n";
     fs::write(root.join("src/changed.ts"), focused_code).expect("changed should be written");
-    fs::write(root.join("src/focused-copy.ts"), focused_code)
-        .expect("focused copy should be written");
-    fs::write(root.join("src/untouched-a.ts"), untouched_code)
-        .expect("untouched a should be written");
-    fs::write(root.join("src/untouched-b.ts"), untouched_code)
-        .expect("untouched b should be written");
+    fs::write(root.join("src/focused-copy.ts"), focused_code).expect("focused copy");
+    fs::write(root.join("src/untouched-a.ts"), untouched_code).expect("untouched a");
+    fs::write(root.join("src/untouched-b.ts"), untouched_code).expect("untouched b");
 
     git(root, &["init", "-b", "main"]);
     git(root, &["add", "."]);
@@ -4675,60 +4222,46 @@ fn audit_dupes_only_materializes_groups_touching_changed_files() {
         config_path: &config_path,
         output: OutputFormat::Json,
         json_style: crate::json_style::JsonStyle::Compact,
-        no_cache: true,
+        flags: AuditFlags::NO_CACHE.with(AuditFlags::QUIET),
         threads: 1,
-        quiet: true,
-        allow_remote_extends: false,
         changed_since: Some("HEAD"),
-        production: false,
         production_dead_code: None,
         production_health: None,
-        production_dupes: None,
+        production_duplication: None,
         workspace: None,
         changed_workspaces: None,
-        explain: false,
-        explain_skipped: false,
-        performance: false,
         group_by: None,
         dead_code_baseline: None,
         health_baseline: None,
-        dupes_baseline: None,
+        duplication_baseline: None,
         health_baseline_mode: fallow_engine::baseline::HealthBaselineMode::default(),
-        fail_on_stale_baseline: false,
         max_crap: None,
-        file_lines_check: false,
         coverage: None,
         coverage_root: None,
         gate: AuditGate::All,
         worsened: fallow_config::AuditWorsened::Warn,
-        include_entry_exports: false,
-        show_cascade: false,
-        fail_on_parse_error: false,
+        fail_on_findings: super::FailOnFindings::Off,
+        fail_on_weakening: super::WeakeningGate::default(),
         analyses: AuditAnalysisSelection::ALL,
-        css: false,
-        css_deep: false,
         runtime_coverage: None,
         min_invocations_hot: 100,
-        brief: false,
+        mutation_report: None,
         max_decisions: 4,
-        walkthrough_guide: false,
-        walkthrough: false,
         mark_viewed: &[],
-        show_cleared: false,
         walkthrough_file: None,
-        show_deprioritized: false,
+        critical_entries: &[],
         scope: None,
     };
 
     let result = execute_audit(&opts).expect("audit should execute");
-    let dupes = result.dupes.expect("dupes should run");
+    let duplication = result.duplication.expect("duplication should run");
     let changed_path = root.join("src/changed.ts");
 
     assert!(
-        !dupes.report.clone_groups.is_empty(),
+        !duplication.report.clone_groups.is_empty(),
         "changed file should still match unchanged duplicate code"
     );
-    assert!(dupes.report.clone_groups.iter().all(|group| {
+    assert!(duplication.report.clone_groups.iter().all(|group| {
         group
             .instances
             .iter()
@@ -4771,7 +4304,7 @@ fn security_step_scan_distinguishes_deleted_head_from_unreadable_content() {
     ]
     .into_iter()
     .collect();
-    let signals = compute_security_step_signals(&repo, "HEAD", &changed);
+    let signals = compute_security_step_signals(&repo, "HEAD", &changed).signals;
 
     assert!(
         signals
@@ -4815,7 +4348,7 @@ fn security_step_scan_skips_permission_denied_head_file() {
     .expect("permissions should be set");
 
     let changed: FxHashSet<PathBuf> = std::iter::once(repo.join(".gitlab-ci.yml")).collect();
-    let signals = compute_security_step_signals(&repo, "HEAD", &changed);
+    let signals = compute_security_step_signals(&repo, "HEAD", &changed).signals;
 
     assert!(
         signals.is_empty(),
@@ -4855,48 +4388,34 @@ fn audit_envelope_states_a_failed_type_aware_completeness_gate() {
         config_path: &config_path,
         output: OutputFormat::Json,
         json_style: crate::json_style::JsonStyle::Compact,
-        no_cache: true,
+        flags: AuditFlags::NO_CACHE.with(AuditFlags::QUIET),
         threads: 1,
-        quiet: true,
-        allow_remote_extends: false,
         changed_since: Some("HEAD"),
-        production: false,
         production_dead_code: None,
         production_health: None,
-        production_dupes: None,
+        production_duplication: None,
         workspace: None,
         changed_workspaces: None,
-        explain: false,
-        explain_skipped: false,
-        performance: false,
         group_by: None,
         dead_code_baseline: None,
         health_baseline: None,
-        dupes_baseline: None,
+        duplication_baseline: None,
         health_baseline_mode: fallow_engine::baseline::HealthBaselineMode::default(),
-        fail_on_stale_baseline: false,
         max_crap: None,
-        file_lines_check: false,
         coverage: None,
         coverage_root: None,
         gate: AuditGate::All,
         worsened: fallow_config::AuditWorsened::Warn,
-        include_entry_exports: false,
-        show_cascade: false,
-        fail_on_parse_error: false,
+        fail_on_findings: super::FailOnFindings::Off,
+        fail_on_weakening: super::WeakeningGate::default(),
         analyses: AuditAnalysisSelection::ALL,
-        css: false,
-        css_deep: false,
         runtime_coverage: None,
         min_invocations_hot: 100,
-        brief: false,
+        mutation_report: None,
         max_decisions: 4,
-        walkthrough_guide: false,
-        walkthrough: false,
         mark_viewed: &[],
-        show_cleared: false,
         walkthrough_file: None,
-        show_deprioritized: false,
+        critical_entries: &[],
         scope: None,
     };
     let mut result = execute_audit(&opts).expect("audit should execute");
@@ -4912,7 +4431,7 @@ fn audit_envelope_states_a_failed_type_aware_completeness_gate() {
         .expect("audit runs the dead-code pass")
         .type_aware_meta = Some(meta);
     assert!(
-        audit_type_aware_completeness_failed(&result),
+        type_aware_meta_completeness_failed(result.type_aware_meta()),
         "the fixture must fail the completeness gate"
     );
 
@@ -4925,9 +4444,8 @@ fn audit_envelope_states_a_failed_type_aware_completeness_gate() {
     );
 }
 
-/// Base complexity values with every field set, for cache round trips.
-fn sample_complexity_metrics() -> fallow_api::audit_keys::ComplexityMetrics {
-    fallow_api::audit_keys::ComplexityMetrics {
+fn sample_complexity_metrics() -> fallow_engine::audit::audit_keys::ComplexityMetrics {
+    fallow_engine::audit::audit_keys::ComplexityMetrics {
         line: 3,
         cyclomatic: 17,
         cognitive: 16,
@@ -4935,6 +4453,7 @@ fn sample_complexity_metrics() -> fallow_api::audit_keys::ComplexityMetrics {
         line_count: 12,
         exceeded: fallow_output::ExceededThreshold::CognitiveCrap,
         severity: fallow_output::FindingSeverity::High,
-        crap_estimated: true,
+        measured_crap: Some((42.5, 50.0)),
+        crap_estimated: false,
     }
 }

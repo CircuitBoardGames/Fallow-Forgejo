@@ -7,8 +7,8 @@ import type {
   vsdiag,
 } from "vscode-languageclient/node";
 import type { DiagnosticSeveritySetting } from "./types.js";
-import { DIAGNOSTIC_CATEGORIES, type DiagnosticCategory } from "./generated/issue-types.js";
-export { DIAGNOSTIC_CATEGORIES, type DiagnosticCategory };
+import { DIAGNOSTIC_CATEGORIES, type DiagnosticCategory } from "./generated/rules.js";
+export { DIAGNOSTIC_CATEGORIES };
 
 const STATE_KEY = "fallow.diagnosticFilter.v1";
 const FALLOW_SOURCE = "fallow";
@@ -118,7 +118,7 @@ export const diagnosticCode = (d: vscode.Diagnostic): string | null => {
   return null;
 };
 
-export const severityToDiagnosticSeverity = (
+const severityToDiagnosticSeverity = (
   severity: DiagnosticSeveritySetting,
 ): vscode.DiagnosticSeverity => {
   switch (severity) {

@@ -1,5 +1,6 @@
 //! Metro resolver settings that a Metro config declares.
 
+use crate::plugins::config_parser::ParsedConfigAst;
 use std::path::Path;
 
 use oxc_ast::ast::{
@@ -22,10 +23,10 @@ const SCOPE_SUFFIX: &str = "**/*";
 /// below the config folder. A computed key or a spread adds no name.
 pub(super) fn add_extra_node_modules(
     result: &mut PluginResult,
-    source: &str,
-    config_path: &Path,
+    ast: &ParsedConfigAst<'_, '_>,
     root: &Path,
 ) {
+    let config_path = ast.path;
     let Some(config_dir) = config_path
         .parent()
         .and_then(|dir| dir.strip_prefix(root).ok())
@@ -33,7 +34,7 @@ pub(super) fn add_extra_node_modules(
     else {
         return;
     };
-    let names = extra_node_modules_keys(source, config_path);
+    let names = extra_node_modules_keys(ast);
     if names.is_empty() {
         return;
     }
@@ -52,8 +53,8 @@ pub(super) fn add_extra_node_modules(
 
 /// The static keys of each object that the config assigns to
 /// `extraNodeModules`, as a property value or through a member assignment.
-fn extra_node_modules_keys(source: &str, config_path: &Path) -> Vec<String> {
-    config_parser::extract_from_source(source, config_path, |program| {
+fn extra_node_modules_keys(ast: &ParsedConfigAst<'_, '_>) -> Vec<String> {
+    ast.read(|program| {
         let mut collector = ExtraNodeModulesCollector::default();
         collector.visit_program(program);
         Some(collector.names)
@@ -81,7 +82,7 @@ impl ExtraNodeModulesCollector {
 
 impl<'a> Visit<'a> for ExtraNodeModulesCollector {
     fn visit_object_property(&mut self, property: &oxc_ast::ast::ObjectProperty<'a>) {
-        if !property.computed && is_extra_node_modules_key(&property.key) {
+        if !property.key.is_computed() && is_extra_node_modules_key(&property.key) {
             self.add_keys(&property.value);
         }
         walk::walk_object_property(self, property);
@@ -106,7 +107,7 @@ fn object_keys(object: &ObjectExpression<'_>) -> Vec<String> {
         .properties
         .iter()
         .filter_map(|property| match property {
-            ObjectPropertyKind::ObjectProperty(property) if !property.computed => {
+            ObjectPropertyKind::ObjectProperty(property) if !property.key.is_computed() => {
                 config_parser::property_key_to_string(&property.key)
             }
             _ => None,
@@ -119,7 +120,9 @@ mod tests {
     use super::*;
 
     fn keys(source: &str) -> Vec<String> {
-        extra_node_modules_keys(source, Path::new("metro.config.js"))
+        ParsedConfigAst::with(source, Path::new("metro.config.js"), |ast| {
+            extra_node_modules_keys(ast)
+        })
     }
 
     #[test]

@@ -1,8 +1,7 @@
 //! CLI-owned runtime state for root output serialization.
 
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-
-static TELEMETRY_ANALYSIS_RUN_ID: Mutex<Option<String>> = Mutex::new(None);
 
 /// The baseline this run loaded, recorded for the `recheck-baseline` next step.
 static LOADED_BASELINE: Mutex<Option<LoadedBaselineRecheck>> = Mutex::new(None);
@@ -12,6 +11,10 @@ static LOADED_BASELINE: Mutex<Option<LoadedBaselineRecheck>> = Mutex::new(None);
 /// the config loader records the patterns, like the loaded baseline.
 static WORKSPACE_PATTERNS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
+/// Whether workspace discovery for this run found at least one workspace package,
+/// keyed by the raw and canonicalized project root.
+static HAS_WORKSPACES: Mutex<Option<(PathBuf, PathBuf, bool)>> = Mutex::new(None);
+
 /// Record the `workspaces.patterns` of the config that this run loaded.
 pub fn set_workspace_patterns(patterns: &[String]) {
     if let Ok(mut current) = WORKSPACE_PATTERNS.lock() {
@@ -19,13 +22,32 @@ pub fn set_workspace_patterns(patterns: &[String]) {
     }
 }
 
+/// Record whether workspace discovery found any workspace packages for `root`.
+pub fn set_has_workspaces(root: &Path, has_workspaces: bool) {
+    let raw = root.to_path_buf();
+    let canonical = dunce::canonicalize(root).unwrap_or_else(|_| raw.clone());
+    if let Ok(mut current) = HAS_WORKSPACES.lock() {
+        *current = Some((raw, canonical, has_workspaces));
+    }
+}
+
+/// Whether workspace discovery found any workspace packages for `root`, when known.
+#[must_use]
+pub fn has_workspaces_for(root: &Path) -> Option<bool> {
+    HAS_WORKSPACES.lock().ok().and_then(|value| {
+        value
+            .as_ref()
+            .filter(|(raw, canonical, _)| raw == root || canonical == root)
+            .map(|(_, _, has)| *has)
+    })
+}
+
 /// The `workspaces.patterns` of the config that this run loaded.
 #[must_use]
 pub fn workspace_patterns() -> Vec<String> {
     WORKSPACE_PATTERNS
         .lock()
-        .map(|patterns| patterns.clone())
-        .unwrap_or_default()
+        .map_or_default(|patterns| patterns.clone())
 }
 
 /// What the `recheck-baseline` next step needs about the loaded baseline.
@@ -35,7 +57,7 @@ pub fn workspace_patterns() -> Vec<String> {
 /// receives the path the caller wrote, and the path is the only part a
 /// consumer cannot reconstruct from the envelope. One slot per process is
 /// honest because a standalone command loads at most one baseline; `command`
-/// is what keeps a `dupes` render from offering a `dead-code` path when a
+/// is what keeps a `duplication` render from offering a `dead-code` path when a
 /// single process ran both.
 #[derive(Clone, Debug)]
 pub struct LoadedBaselineRecheck {
@@ -68,6 +90,9 @@ pub fn reset_run_state() {
     if let Ok(mut current) = WORKSPACE_PATTERNS.lock() {
         current.clear();
     }
+    if let Ok(mut current) = HAS_WORKSPACES.lock() {
+        *current = None;
+    }
     crate::baseline_growth::reset();
 }
 
@@ -81,20 +106,7 @@ pub fn loaded_baseline_for(command: &str) -> Option<LoadedBaselineRecheck> {
         .filter(|loaded| loaded.command == command)
 }
 
-pub fn set_telemetry_analysis_run_id(run_id: Option<String>) {
-    if let Ok(mut current) = TELEMETRY_ANALYSIS_RUN_ID.lock() {
-        *current = run_id;
-    }
-}
-
-#[must_use]
-pub fn telemetry_analysis_run_id() -> Option<String> {
-    TELEMETRY_ANALYSIS_RUN_ID
-        .lock()
-        .ok()
-        .and_then(|id| id.clone())
-}
-
+pub use fallow_output::host::{set_telemetry_analysis_run_id, telemetry_analysis_run_id};
 #[cfg(test)]
 mod tests {
     use super::*;

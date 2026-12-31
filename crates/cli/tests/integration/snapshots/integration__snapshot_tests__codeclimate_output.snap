@@ -10,7 +10,7 @@ expression: json_str
     "categories": [
       "Bug Risk"
     ],
-    "severity": "major",
+    "severity": "minor",
     "fingerprint": "e3912cb6bb9b0212",
     "location": {
       "path": "src/dead.ts",
@@ -138,7 +138,7 @@ expression: json_str
     "categories": [
       "Bug Risk"
     ],
-    "severity": "major",
+    "severity": "minor",
     "fingerprint": "090d4d65832bf868",
     "location": {
       "path": "src/enums.ts",
@@ -154,7 +154,7 @@ expression: json_str
     "categories": [
       "Bug Risk"
     ],
-    "severity": "major",
+    "severity": "minor",
     "fingerprint": "25579ea7b6940453",
     "location": {
       "path": "src/service.ts",
@@ -181,12 +181,28 @@ expression: json_str
   },
   {
     "type": "issue",
+    "check_name": "fallow/write-outside-transaction",
+    "description": "`prisma.payment.create` runs outside the transaction from line 10; use `tx.payment.create`",
+    "categories": [
+      "Bug Risk"
+    ],
+    "severity": "minor",
+    "fingerprint": "99e894a469e2bad3",
+    "location": {
+      "path": "src/orders.ts",
+      "lines": {
+        "begin": 12
+      }
+    }
+  },
+  {
+    "type": "issue",
     "check_name": "fallow/unresolved-import",
     "description": "Import './missing-module' could not be resolved",
     "categories": [
       "Bug Risk"
     ],
-    "severity": "major",
+    "severity": "minor",
     "fingerprint": "231a7ed9e16a19a6",
     "location": {
       "path": "src/app.ts",
@@ -218,7 +234,7 @@ expression: json_str
     "categories": [
       "Bug Risk"
     ],
-    "severity": "major",
+    "severity": "minor",
     "fingerprint": "da73cab5c65b029d",
     "location": {
       "path": "src/config.ts",
@@ -234,7 +250,7 @@ expression: json_str
     "categories": [
       "Bug Risk"
     ],
-    "severity": "major",
+    "severity": "minor",
     "fingerprint": "cc6a09c8dc227321",
     "location": {
       "path": "src/types.ts",
@@ -273,7 +289,15 @@ expression: json_str
       "lines": {
         "begin": 1
       }
-    }
+    },
+    "other_locations": [
+      {
+        "path": "src/api/internal/index.ts",
+        "lines": {
+          "begin": 1
+        }
+      }
+    ]
   },
   {
     "type": "issue",
@@ -426,7 +450,7 @@ expression: json_str
     "categories": [
       "Bug Risk"
     ],
-    "severity": "major",
+    "severity": "minor",
     "fingerprint": "3b583c29be84724a",
     "location": {
       "path": "packages/app/package.json",
@@ -458,7 +482,7 @@ expression: json_str
     "categories": [
       "Bug Risk"
     ],
-    "severity": "major",
+    "severity": "minor",
     "fingerprint": "21be520b86ce0207",
     "location": {
       "path": "package.json",

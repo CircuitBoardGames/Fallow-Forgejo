@@ -9,7 +9,7 @@ use crate::core_backend;
 /// External-plugin dry-run primitives for the CLI's `plugin-check` command.
 pub use crate::core_backend::{
     CheckWarning, ManifestResult, RuleReport, WarningKind, check_manifest_entries,
-    is_external_plugin_active,
+    is_external_plugin_active, workspace_activation_dependencies,
 };
 
 /// Built-in plugin name roster.
@@ -24,6 +24,16 @@ pub mod registry {
     #[must_use]
     pub fn builtin_plugin_names() -> Vec<&'static str> {
         core_backend::builtin_plugin_names()
+    }
+
+    /// The config globs that the named built-in plugin reads by file name,
+    /// and the binaries whose `--config` / `-c` package script argument names
+    /// a config of the plugin. `None` when no built-in plugin has this name.
+    #[must_use]
+    pub fn builtin_config_lookup(
+        plugin_name: &str,
+    ) -> Option<(&'static [&'static str], &'static [&'static str])> {
+        core_backend::builtin_config_lookup(plugin_name)
     }
 }
 

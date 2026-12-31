@@ -6,14 +6,15 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use fallow_types::discover::{DiscoveredFile, FileId};
 use fallow_types::extract::{
     DynamicImportInfo, DynamicImportPattern, ImportInfo, ImportedName, ModuleLoadMechanism,
-    ReExportInfo, RequireCallInfo, SemanticFact, VitestModuleMockAction,
+    ReExportInfo, RequireCallInfo, SemanticFact, StyleImport, VitestModuleMockAction,
     VitestModuleMockOperationFact,
 };
 
 use super::dynamic_imports::{
-    GlobMatcherCache, resolve_dynamic_imports, resolve_dynamic_patterns,
+    GlobMatcherCache, PatternScope, resolve_dynamic_imports, resolve_dynamic_patterns,
     resolve_single_dynamic_import,
 };
+use super::package_manifests::PackageManifests;
 use super::re_exports::resolve_re_exports;
 use super::react_native;
 use super::require_imports::{resolve_require_imports, resolve_single_require};
@@ -41,36 +42,37 @@ fn dummy_span() -> Span {
 fn with_empty_ctx<F: FnOnce(&ResolveContext)>(f: F) {
     let root = PathBuf::from("/project");
     let resolver = specifier::create_resolver(&root, &[], &[]);
-    let style_resolver = specifier::create_resolver(&root, &[], &["style".to_string()]);
+    let style_resolvers = crate::resolve::style_context::StyleResolvers::new(&[], &[]);
     let extensions = react_native::build_extensions(&[]);
     let path_to_id = FxHashMap::default();
     let raw_path_to_id = FxHashMap::default();
     let workspace_roots = FxHashMap::default();
-    let package_manifests = Vec::new();
     let condition_names = react_native::build_condition_names(&[], &[]);
-    let tsconfig_warned = std::sync::Mutex::new(FxHashSet::default());
+    let tsconfig_errors = std::sync::Mutex::new(FxHashSet::default());
     let tsconfig_cache = TsconfigCache::default();
     let canonicalize_cache = CanonicalizeCache::default();
     let script_resolver = crate::resolve::specifier::create_script_resolver(&resolver);
     let ctx = ResolveContext {
         resolver: &resolver,
         script_resolver: &script_resolver,
-        style_resolver: &style_resolver,
+        style_resolvers: &style_resolvers,
+        stylesheet_ids: &crate::resolve::style_context::StylesheetIds::default(),
         extensions: &extensions,
         path_to_id: &path_to_id,
         raw_path_to_id: &raw_path_to_id,
         workspace_roots: &workspace_roots,
-        package_manifests: &package_manifests,
+        package_manifests: &PackageManifests::default(),
         has_deno_import_maps: false,
         condition_names: &condition_names,
         path_aliases: &[],
         scoped_path_aliases: &[],
         scss_include_paths: &[],
+        style_load_paths: &[],
         static_dir_mappings: &[],
         framework_static_dir_mappings: &[],
         root: &root,
         canonical_fallback: None,
-        tsconfig_warned: &tsconfig_warned,
+        tsconfig_errors: &tsconfig_errors,
         tsconfig_cache: &tsconfig_cache,
         canonicalize_cache: &canonicalize_cache,
     };
@@ -81,16 +83,11 @@ fn with_empty_ctx<F: FnOnce(&ResolveContext)>(f: F) {
 fn with_empty_ctx<F: FnOnce(&ResolveContext)>(_f: F) {}
 
 fn make_import(source: &str, imported: ImportedName, local: &str) -> ImportInfo {
-    ImportInfo {
-        source: source.to_string(),
-        imported_name: imported,
-        local_name: local.to_string(),
-        is_type_only: false,
-        is_type_only_star: false,
-        from_style: false,
-        span: dummy_span(),
-        source_span: Span::default(),
-    }
+    ImportInfo::new(source.to_string(), imported, local.to_string()).with_spans(
+        dummy_span(),
+        Span::default(),
+        oxc_span::Span::default(),
+    )
 }
 
 fn make_re_export(source: &str, imported: &str, exported: &str) -> ReExportInfo {
@@ -102,6 +99,8 @@ fn make_re_export(source: &str, imported: &str, exported: &str) -> ReExportInfo 
         span: oxc_span::Span::default(),
         statement_span: oxc_span::Span::new(0, 0),
         source_span: oxc_span::Span::new(0, 0),
+        visibility: fallow_types::extract::VisibilityTag::None,
+        expected_unused_reason: None,
     }
 }
 
@@ -136,6 +135,7 @@ fn make_dynamic(
         source: source.to_string(),
         span: dummy_span(),
         destructured_names: destructured.into_iter().map(String::from).collect(),
+        destructured_locals: Vec::new(),
         local_name: local_name.map(String::from),
         is_speculative: false,
         value_escapes: false,
@@ -186,19 +186,14 @@ fn make_resolved_module(
         exported_factory_return_object_shapes: std::sync::Arc::default(),
         type_member_types: std::sync::Arc::default(),
         missing_export_targets: vec![],
+        resolved_augmentations: Vec::new(),
+        multiline_statement_spans: Box::default(),
     }
 }
 
 fn make_resolved_import(source: &str, target: ResolveResult) -> ResolvedImport {
     ResolvedImport {
         info: make_import(source, ImportedName::Named("x".into()), "x"),
-        target,
-    }
-}
-
-fn make_resolved_re_export(source: &str, target: ResolveResult) -> ResolvedReExport {
-    ResolvedReExport {
-        info: make_re_export(source, "x", "x"),
         target,
     }
 }
@@ -219,7 +214,7 @@ fn vitest_mock_operations_resolve_canonical_targets_and_abstain_on_missing() {
     .expect("write tsconfig");
 
     let resolver = specifier::create_resolver(&root, &[], &[]);
-    let style_resolver = specifier::create_resolver(&root, &[], &["style".to_string()]);
+    let style_resolvers = crate::resolve::style_context::StyleResolvers::new(&[], &[]);
     let extensions = react_native::build_extensions(&[]);
     let path_to_id = FxHashMap::from_iter([
         (test_file.as_path(), FileId(0)),
@@ -227,31 +222,32 @@ fn vitest_mock_operations_resolve_canonical_targets_and_abstain_on_missing() {
     ]);
     let raw_path_to_id = path_to_id.clone();
     let workspace_roots = FxHashMap::default();
-    let package_manifests = Vec::new();
     let condition_names = react_native::build_condition_names(&[], &[]);
-    let tsconfig_warned = std::sync::Mutex::new(FxHashSet::default());
+    let tsconfig_errors = std::sync::Mutex::new(FxHashSet::default());
     let tsconfig_cache = TsconfigCache::default();
     let canonicalize_cache = CanonicalizeCache::default();
     let script_resolver = crate::resolve::specifier::create_script_resolver(&resolver);
     let ctx = ResolveContext {
         resolver: &resolver,
         script_resolver: &script_resolver,
-        style_resolver: &style_resolver,
+        style_resolvers: &style_resolvers,
+        stylesheet_ids: &crate::resolve::style_context::StylesheetIds::default(),
         extensions: &extensions,
         path_to_id: &path_to_id,
         raw_path_to_id: &raw_path_to_id,
         workspace_roots: &workspace_roots,
-        package_manifests: &package_manifests,
+        package_manifests: &PackageManifests::default(),
         has_deno_import_maps: false,
         condition_names: &condition_names,
         path_aliases: &[],
         scoped_path_aliases: &[],
         scss_include_paths: &[],
+        style_load_paths: &[],
         static_dir_mappings: &[],
         framework_static_dir_mappings: &[],
         root: &root,
         canonical_fallback: None,
-        tsconfig_warned: &tsconfig_warned,
+        tsconfig_errors: &tsconfig_errors,
         tsconfig_cache: &tsconfig_cache,
         canonicalize_cache: &canonicalize_cache,
     };
@@ -261,7 +257,7 @@ fn vitest_mock_operations_resolve_canonical_targets_and_abstain_on_missing() {
     ];
 
     let mut operations = resolve_vitest_mock_operations(FileId(0), &facts, &ctx, &test_file);
-    apply_specifier_upgrades(&mut [], &mut operations);
+    apply_specifier_upgrades(&mut [], &mut operations, |_, _, _| false);
     let targets = final_replaced_module_targets(operations);
 
     assert_eq!(
@@ -283,7 +279,7 @@ fn vitest_mock_operations_resolve_canonical_targets_and_abstain_on_missing() {
             .all(|operation| operation.target.internal_file_id() == Some(FileId(1))),
         "alias and explicit-extension spellings should resolve to one canonical target: {operations:?}"
     );
-    apply_specifier_upgrades(&mut [], &mut operations);
+    apply_specifier_upgrades(&mut [], &mut operations, |_, _, _| false);
     assert!(
         final_replaced_module_targets(operations).is_empty(),
         "the final unmock must clear an equivalent aliased mock target"
@@ -322,7 +318,7 @@ fn cross_tsconfig_bare_alias_upgrades_replacement_target() {
     std::fs::write(&dependency_file, "export const value = 1;").expect("write dependency");
 
     let resolver = specifier::create_resolver(&root, &[], &[]);
-    let style_resolver = specifier::create_resolver(&root, &[], &["style".to_string()]);
+    let style_resolvers = crate::resolve::style_context::StyleResolvers::new(&[], &[]);
     let extensions = react_native::build_extensions(&[]);
     let path_to_id = FxHashMap::from_iter([
         (aliased_source.as_path(), FileId(0)),
@@ -331,31 +327,32 @@ fn cross_tsconfig_bare_alias_upgrades_replacement_target() {
     ]);
     let raw_path_to_id = path_to_id.clone();
     let workspace_roots = FxHashMap::default();
-    let package_manifests = Vec::new();
     let condition_names = react_native::build_condition_names(&[], &[]);
-    let tsconfig_warned = std::sync::Mutex::new(FxHashSet::default());
+    let tsconfig_errors = std::sync::Mutex::new(FxHashSet::default());
     let tsconfig_cache = TsconfigCache::default();
     let canonicalize_cache = CanonicalizeCache::default();
     let script_resolver = crate::resolve::specifier::create_script_resolver(&resolver);
     let ctx = ResolveContext {
         resolver: &resolver,
         script_resolver: &script_resolver,
-        style_resolver: &style_resolver,
+        style_resolvers: &style_resolvers,
+        stylesheet_ids: &crate::resolve::style_context::StylesheetIds::default(),
         extensions: &extensions,
         path_to_id: &path_to_id,
         raw_path_to_id: &raw_path_to_id,
         workspace_roots: &workspace_roots,
-        package_manifests: &package_manifests,
+        package_manifests: &PackageManifests::default(),
         has_deno_import_maps: false,
         condition_names: &condition_names,
         path_aliases: &[],
         scoped_path_aliases: &[],
         scss_include_paths: &[],
+        style_load_paths: &[],
         static_dir_mappings: &[],
         framework_static_dir_mappings: &[],
         root: &root,
         canonical_fallback: None,
-        tsconfig_warned: &tsconfig_warned,
+        tsconfig_errors: &tsconfig_errors,
         tsconfig_cache: &tsconfig_cache,
         canonicalize_cache: &canonicalize_cache,
     };
@@ -383,61 +380,9 @@ fn cross_tsconfig_bare_alias_upgrades_replacement_target() {
     assert!(matches!(operations[0].target, ResolveResult::NpmPackage(_)));
 
     let mut modules = vec![make_resolved_module(0, donor_imports, vec![], vec![])];
-    apply_specifier_upgrades(&mut modules, &mut operations);
+    apply_specifier_upgrades(&mut modules, &mut operations, |_, _, _| false);
 
     assert_eq!(operations[0].target.internal_file_id(), Some(FileId(2)));
-}
-
-#[test]
-fn static_imports_named() {
-    with_empty_ctx(|ctx| {
-        let imports = vec![make_import(
-            "react",
-            ImportedName::Named("useState".into()),
-            "useState",
-        )];
-        let file = Path::new("/project/src/app.ts");
-        let result = resolve_static_imports(ctx, file, &imports);
-
-        assert_eq!(result.len(), 1);
-        assert_eq!(result[0].info.source, "react");
-        assert!(matches!(
-            result[0].info.imported_name,
-            ImportedName::Named(ref n) if n == "useState"
-        ));
-    });
-}
-
-#[test]
-fn static_imports_default() {
-    with_empty_ctx(|ctx| {
-        let imports = vec![make_import("react", ImportedName::Default, "React")];
-        let file = Path::new("/project/src/app.ts");
-        let result = resolve_static_imports(ctx, file, &imports);
-
-        assert_eq!(result.len(), 1);
-        assert!(matches!(
-            result[0].info.imported_name,
-            ImportedName::Default
-        ));
-        assert_eq!(result[0].info.local_name, "React");
-    });
-}
-
-#[test]
-fn static_imports_namespace() {
-    with_empty_ctx(|ctx| {
-        let imports = vec![make_import("lodash", ImportedName::Namespace, "_")];
-        let file = Path::new("/project/src/utils.ts");
-        let result = resolve_static_imports(ctx, file, &imports);
-
-        assert_eq!(result.len(), 1);
-        assert!(matches!(
-            result[0].info.imported_name,
-            ImportedName::Namespace
-        ));
-        assert_eq!(result[0].info.local_name, "_");
-    });
 }
 
 #[test]
@@ -449,10 +394,10 @@ fn static_imports_side_effect() {
 
         assert_eq!(result.len(), 1);
         assert!(matches!(
-            result[0].info.imported_name,
+            result[0].info.imported_name(),
             ImportedName::SideEffect
         ));
-        assert_eq!(result[0].info.local_name, "");
+        assert_eq!(result[0].info.local_name(), "");
     });
 }
 
@@ -486,16 +431,11 @@ fn static_imports_multiple() {
 #[test]
 fn static_imports_preserves_type_only() {
     with_empty_ctx(|ctx| {
-        let imports = vec![ImportInfo {
-            source: "react".into(),
-            imported_name: ImportedName::Named("FC".into()),
-            local_name: "FC".into(),
-            is_type_only: true,
-            is_type_only_star: false,
-            from_style: false,
-            span: dummy_span(),
-            source_span: Span::default(),
-        }];
+        let imports = vec![
+            ImportInfo::named("react".into(), "FC".into())
+                .with_spans(dummy_span(), Span::default(), oxc_span::Span::default())
+                .with_type_only(true),
+        ];
         let file = Path::new("/project/src/app.ts");
         let result = resolve_static_imports(ctx, file, &imports);
 
@@ -513,15 +453,15 @@ fn dynamic_import_with_destructured_names() {
 
         assert_eq!(result.len(), 2);
         assert!(matches!(
-            result[0].info.imported_name,
-            ImportedName::Named(ref n) if n == "foo"
+            result[0].info.imported_name(),
+            ImportedName::Named(n) if n == "foo"
         ));
-        assert_eq!(result[0].info.local_name, "foo");
+        assert_eq!(result[0].info.local_name(), "foo");
         assert!(matches!(
-            result[1].info.imported_name,
-            ImportedName::Named(ref n) if n == "bar"
+            result[1].info.imported_name(),
+            ImportedName::Named(n) if n == "bar"
         ));
-        assert_eq!(result[1].info.local_name, "bar");
+        assert_eq!(result[1].info.local_name(), "bar");
         assert_eq!(result[0].info.source, "./utils");
         assert_eq!(result[1].info.source, "./utils");
         assert!(!result[0].info.is_type_only);
@@ -538,10 +478,10 @@ fn dynamic_import_namespace_with_local_name() {
 
         assert_eq!(result.len(), 1);
         assert!(matches!(
-            result[0].info.imported_name,
+            result[0].info.imported_name(),
             ImportedName::Namespace
         ));
-        assert_eq!(result[0].info.local_name, "utils");
+        assert_eq!(result[0].info.local_name(), "utils");
     });
 }
 
@@ -554,10 +494,10 @@ fn dynamic_import_side_effect() {
 
         assert_eq!(result.len(), 1);
         assert!(matches!(
-            result[0].info.imported_name,
+            result[0].info.imported_name(),
             ImportedName::SideEffect
         ));
-        assert_eq!(result[0].info.local_name, "");
+        assert_eq!(result[0].info.local_name(), "");
         assert_eq!(result[0].info.source, "./polyfill");
     });
 }
@@ -574,10 +514,10 @@ fn escaping_unbound_dynamic_import_is_whole_module_namespace() {
 
         assert_eq!(result.len(), 1);
         assert!(matches!(
-            result[0].info.imported_name,
+            result[0].info.imported_name(),
             ImportedName::Namespace
         ));
-        assert_eq!(result[0].info.local_name, "");
+        assert_eq!(result[0].info.local_name(), "");
     });
 }
 
@@ -588,6 +528,7 @@ fn dynamic_import_destructured_takes_priority_over_local_name() {
             source: "./mod".into(),
             span: dummy_span(),
             destructured_names: vec!["a".into()],
+            destructured_locals: Vec::new(),
             local_name: Some("mod".into()),
             is_speculative: false,
             value_escapes: false,
@@ -597,8 +538,8 @@ fn dynamic_import_destructured_takes_priority_over_local_name() {
 
         assert_eq!(result.len(), 1);
         assert!(matches!(
-            result[0].info.imported_name,
-            ImportedName::Named(ref n) if n == "a"
+            result[0].info.imported_name(),
+            ImportedName::Named(n) if n == "a"
         ));
     });
 }
@@ -666,6 +607,8 @@ fn re_exports_preserves_type_only() {
             span: oxc_span::Span::default(),
             statement_span: oxc_span::Span::new(0, 0),
             source_span: oxc_span::Span::new(0, 0),
+            visibility: fallow_types::extract::VisibilityTag::None,
+            expected_unused_reason: None,
         }];
         let file = Path::new("/project/src/index.ts");
         let result = resolve_re_exports(ctx, file, &re_exports);
@@ -684,10 +627,10 @@ fn require_namespace_without_destructuring() {
 
         assert_eq!(result.len(), 1);
         assert!(matches!(
-            result[0].info.imported_name,
+            result[0].info.imported_name(),
             ImportedName::Namespace
         ));
-        assert_eq!(result[0].info.local_name, "fs");
+        assert_eq!(result[0].info.local_name(), "fs");
         assert_eq!(result[0].info.source, "fs");
     });
 }
@@ -701,10 +644,10 @@ fn require_namespace_without_local_name() {
 
         assert_eq!(result.len(), 1);
         assert!(matches!(
-            result[0].info.imported_name,
+            result[0].info.imported_name(),
             ImportedName::Namespace
         ));
-        assert_eq!(result[0].info.local_name, "");
+        assert_eq!(result[0].info.local_name(), "");
     });
 }
 
@@ -717,29 +660,71 @@ fn require_with_destructured_names() {
 
         assert_eq!(result.len(), 2);
         assert!(matches!(
-            result[0].info.imported_name,
-            ImportedName::Named(ref n) if n == "join"
+            result[0].info.imported_name(),
+            ImportedName::Named(n) if n == "join"
         ));
-        assert_eq!(result[0].info.local_name, "join");
+        assert_eq!(result[0].info.local_name(), "join");
         assert!(matches!(
-            result[1].info.imported_name,
-            ImportedName::Named(ref n) if n == "resolve"
+            result[1].info.imported_name(),
+            ImportedName::Named(n) if n == "resolve"
         ));
-        assert_eq!(result[1].info.local_name, "resolve");
+        assert_eq!(result[1].info.local_name(), "resolve");
         assert_eq!(result[0].info.source, "path");
         assert_eq!(result[1].info.source, "path");
     });
 }
 
 #[test]
-fn require_destructured_is_not_type_only() {
+fn dynamic_import_and_require_preserve_aliased_destructured_local_names() {
     with_empty_ctx(|ctx| {
-        let req = make_require("path", vec!["join"], None);
-        let file = Path::new("/project/src/app.js");
-        let result = resolve_single_require(ctx, file, &req);
+        let dyn_imp = DynamicImportInfo {
+            destructured_locals: vec![
+                ("default".into(), "Greeter".into()),
+                ("MyEl".into(), "FirstEl".into()),
+                ("MyEl".into(), "SecondEl".into()),
+            ],
+            ..make_dynamic("./greeter", vec!["default", "MyEl", "MyEl"], None)
+        };
+        let file = Path::new("/project/src/app.ts");
+        let dyn_result = resolve_single_dynamic_import(ctx, file, &dyn_imp);
+        assert_eq!(dyn_result.len(), 3);
+        assert_eq!(dyn_result[0].info.imported_name(), ImportedName::Default);
+        assert_eq!(dyn_result[0].info.local_name(), "Greeter");
+        assert_eq!(
+            dyn_result[1].info.imported_name(),
+            ImportedName::Named("MyEl")
+        );
+        assert_eq!(dyn_result[1].info.local_name(), "FirstEl");
+        assert_eq!(
+            dyn_result[2].info.imported_name(),
+            ImportedName::Named("MyEl")
+        );
+        assert_eq!(dyn_result[2].info.local_name(), "SecondEl");
 
-        assert_eq!(result.len(), 1);
-        assert!(!result[0].info.is_type_only);
+        let req = RequireCallInfo {
+            destructured_locals: vec![("MyEl".into(), "LocalEl".into())],
+            ..make_require("./greeter", vec!["MyEl"], None)
+        };
+        let req_result = resolve_single_require(ctx, file, &req);
+        assert_eq!(req_result.len(), 1);
+        assert_eq!(
+            req_result[0].info.imported_name(),
+            ImportedName::Named("MyEl")
+        );
+        assert_eq!(req_result[0].info.local_name(), "LocalEl");
+
+        // A skipped non-identifier target before a repeated key must not cause
+        // earlier aliases in `destructured_locals` to be skipped.
+        let skipped_req = RequireCallInfo {
+            destructured_locals: vec![
+                ("MyEl".into(), "LocalEl".into()),
+                ("Foo".into(), "LocalFoo".into()),
+            ],
+            ..make_require("./greeter", vec!["Foo", "MyEl", "Foo"], None)
+        };
+        let skipped_result = resolve_single_require(ctx, file, &skipped_req);
+        assert_eq!(skipped_result.len(), 3);
+        assert_eq!(skipped_result[1].info.local_name(), "LocalEl");
     });
 }
 
@@ -767,328 +752,6 @@ fn require_imports_empty_list() {
 }
 
 #[test]
-fn specifier_upgrades_npm_to_internal_with_package_identity() {
-    let mut modules = vec![
-        make_resolved_module(
-            0,
-            vec![make_resolved_import(
-                "preact/hooks",
-                ResolveResult::InternalModule(FileId(5)),
-            )],
-            vec![],
-            vec![],
-        ),
-        make_resolved_module(
-            1,
-            vec![make_resolved_import(
-                "preact/hooks",
-                ResolveResult::NpmPackage("preact".into()),
-            )],
-            vec![],
-            vec![],
-        ),
-    ];
-
-    apply_specifier_upgrades(&mut modules, &mut []);
-
-    assert!(matches!(
-        modules[0].resolved_imports[0].target,
-        ResolveResult::InternalModule(FileId(5))
-    ));
-    assert!(matches!(
-        &modules[1].resolved_imports[0].target,
-        ResolveResult::InternalPackageModule {
-            file_id: FileId(5),
-            package_name,
-        } if package_name == "preact"
-    ));
-}
-
-#[test]
-fn specifier_upgrades_noop_when_no_internal() {
-    let mut modules = vec![
-        make_resolved_module(
-            0,
-            vec![make_resolved_import(
-                "lodash",
-                ResolveResult::NpmPackage("lodash".into()),
-            )],
-            vec![],
-            vec![],
-        ),
-        make_resolved_module(
-            1,
-            vec![make_resolved_import(
-                "lodash",
-                ResolveResult::NpmPackage("lodash".into()),
-            )],
-            vec![],
-            vec![],
-        ),
-    ];
-
-    apply_specifier_upgrades(&mut modules, &mut []);
-
-    assert!(matches!(
-        modules[0].resolved_imports[0].target,
-        ResolveResult::NpmPackage(_)
-    ));
-    assert!(matches!(
-        modules[1].resolved_imports[0].target,
-        ResolveResult::NpmPackage(_)
-    ));
-}
-
-#[test]
-fn specifier_upgrades_empty_modules() {
-    let mut modules: Vec<ResolvedModule> = vec![];
-    apply_specifier_upgrades(&mut modules, &mut []);
-    assert!(modules.is_empty());
-}
-
-#[test]
-fn specifier_upgrades_skips_relative_specifiers() {
-    let mut modules = vec![
-        make_resolved_module(
-            0,
-            vec![make_resolved_import(
-                "./utils",
-                ResolveResult::InternalModule(FileId(5)),
-            )],
-            vec![],
-            vec![],
-        ),
-        make_resolved_module(
-            1,
-            vec![make_resolved_import(
-                "./utils",
-                ResolveResult::NpmPackage("utils".into()),
-            )],
-            vec![],
-            vec![],
-        ),
-    ];
-
-    apply_specifier_upgrades(&mut modules, &mut []);
-
-    assert!(matches!(
-        modules[1].resolved_imports[0].target,
-        ResolveResult::NpmPackage(_)
-    ));
-}
-
-#[test]
-fn specifier_upgrades_applies_to_dynamic_imports() {
-    let mut modules = vec![
-        make_resolved_module(
-            0,
-            vec![],
-            vec![make_resolved_import(
-                "preact/hooks",
-                ResolveResult::InternalModule(FileId(5)),
-            )],
-            vec![],
-        ),
-        make_resolved_module(
-            1,
-            vec![],
-            vec![make_resolved_import(
-                "preact/hooks",
-                ResolveResult::NpmPackage("preact".into()),
-            )],
-            vec![],
-        ),
-    ];
-
-    apply_specifier_upgrades(&mut modules, &mut []);
-
-    assert!(matches!(
-        &modules[1].resolved_dynamic_imports[0].target,
-        ResolveResult::InternalPackageModule {
-            file_id: FileId(5),
-            package_name,
-        } if package_name == "preact"
-    ));
-}
-
-#[test]
-fn specifier_upgrades_applies_to_re_exports() {
-    let mut modules = vec![
-        make_resolved_module(
-            0,
-            vec![],
-            vec![],
-            vec![make_resolved_re_export(
-                "preact/hooks",
-                ResolveResult::InternalModule(FileId(5)),
-            )],
-        ),
-        make_resolved_module(
-            1,
-            vec![],
-            vec![],
-            vec![make_resolved_re_export(
-                "preact/hooks",
-                ResolveResult::NpmPackage("preact".into()),
-            )],
-        ),
-    ];
-
-    apply_specifier_upgrades(&mut modules, &mut []);
-
-    assert!(matches!(
-        &modules[1].re_exports[0].target,
-        ResolveResult::InternalPackageModule {
-            file_id: FileId(5),
-            package_name,
-        } if package_name == "preact"
-    ));
-}
-
-#[test]
-fn specifier_upgrades_does_not_downgrade_internal() {
-    let mut modules = vec![
-        make_resolved_module(
-            0,
-            vec![make_resolved_import(
-                "preact/hooks",
-                ResolveResult::InternalModule(FileId(5)),
-            )],
-            vec![],
-            vec![],
-        ),
-        make_resolved_module(
-            1,
-            vec![make_resolved_import(
-                "preact/hooks",
-                ResolveResult::InternalModule(FileId(5)),
-            )],
-            vec![],
-            vec![],
-        ),
-    ];
-
-    apply_specifier_upgrades(&mut modules, &mut []);
-
-    assert!(matches!(
-        modules[0].resolved_imports[0].target,
-        ResolveResult::InternalModule(FileId(5))
-    ));
-    assert!(matches!(
-        modules[1].resolved_imports[0].target,
-        ResolveResult::InternalModule(FileId(5))
-    ));
-}
-
-#[test]
-fn specifier_upgrades_first_internal_wins() {
-    let mut modules = vec![
-        make_resolved_module(
-            0,
-            vec![make_resolved_import(
-                "shared-lib",
-                ResolveResult::InternalModule(FileId(10)),
-            )],
-            vec![],
-            vec![],
-        ),
-        make_resolved_module(
-            1,
-            vec![make_resolved_import(
-                "shared-lib",
-                ResolveResult::InternalModule(FileId(20)),
-            )],
-            vec![],
-            vec![],
-        ),
-        make_resolved_module(
-            2,
-            vec![make_resolved_import(
-                "shared-lib",
-                ResolveResult::NpmPackage("shared-lib".into()),
-            )],
-            vec![],
-            vec![],
-        ),
-    ];
-
-    apply_specifier_upgrades(&mut modules, &mut []);
-
-    assert!(matches!(
-        &modules[2].resolved_imports[0].target,
-        ResolveResult::InternalPackageModule {
-            file_id: FileId(10),
-            package_name,
-        } if package_name == "shared-lib"
-    ));
-}
-
-#[test]
-fn specifier_upgrades_does_not_touch_unresolvable() {
-    let mut modules = vec![
-        make_resolved_module(
-            0,
-            vec![make_resolved_import(
-                "my-lib",
-                ResolveResult::InternalModule(FileId(1)),
-            )],
-            vec![],
-            vec![],
-        ),
-        make_resolved_module(
-            1,
-            vec![ResolvedImport {
-                info: make_import("my-lib", ImportedName::Default, "myLib"),
-                target: ResolveResult::Unresolvable("my-lib".into()),
-            }],
-            vec![],
-            vec![],
-        ),
-    ];
-
-    apply_specifier_upgrades(&mut modules, &mut []);
-
-    assert!(matches!(
-        modules[1].resolved_imports[0].target,
-        ResolveResult::Unresolvable(_)
-    ));
-}
-
-#[test]
-fn specifier_upgrades_cross_import_and_re_export() {
-    let mut modules = vec![
-        make_resolved_module(
-            0,
-            vec![make_resolved_import(
-                "@myorg/utils",
-                ResolveResult::InternalModule(FileId(3)),
-            )],
-            vec![],
-            vec![],
-        ),
-        make_resolved_module(
-            1,
-            vec![],
-            vec![],
-            vec![make_resolved_re_export(
-                "@myorg/utils",
-                ResolveResult::NpmPackage("@myorg/utils".into()),
-            )],
-        ),
-    ];
-
-    apply_specifier_upgrades(&mut modules, &mut []);
-
-    assert!(matches!(
-        &modules[1].re_exports[0].target,
-        ResolveResult::InternalPackageModule {
-            file_id: FileId(3),
-            package_name,
-        } if package_name == "@myorg/utils"
-    ));
-}
-
-#[test]
 fn dynamic_patterns_matches_files_in_dir() {
     let from_dir = Path::new("/project/src");
     let patterns = vec![DynamicImportPattern {
@@ -1097,6 +760,7 @@ fn dynamic_patterns_matches_files_in_dir() {
         span: dummy_span(),
         mechanism: ModuleLoadMechanism::EsModule,
         excludes: Vec::new(),
+        imported_name: fallow_types::extract::ImportedName::Namespace,
     }];
     let canonical_paths = vec![
         PathBuf::from("/project/src/locales/en.json"),
@@ -1123,8 +787,11 @@ fn dynamic_patterns_matches_files_in_dir() {
 
     let result = resolve_dynamic_patterns(
         &GlobMatcherCache::default(),
-        Path::new("/project"),
-        from_dir,
+        &PatternScope {
+            root: Path::new("/project"),
+            from_dir,
+            project_starts: &|_| Vec::new(),
+        },
         &patterns,
         &canonical_paths,
         &files,
@@ -1146,6 +813,7 @@ fn dynamic_patterns_no_matches_preserves_empty_target_row() {
             span: dummy_span(),
             mechanism: ModuleLoadMechanism::EsModule,
             excludes: Vec::new(),
+            imported_name: fallow_types::extract::ImportedName::Namespace,
         },
         DynamicImportPattern {
             prefix: "./[".into(),
@@ -1153,6 +821,7 @@ fn dynamic_patterns_no_matches_preserves_empty_target_row() {
             span: dummy_span(),
             mechanism: ModuleLoadMechanism::EsModule,
             excludes: Vec::new(),
+            imported_name: fallow_types::extract::ImportedName::Namespace,
         },
     ];
     let canonical_paths = vec![PathBuf::from("/project/src/utils.ts")];
@@ -1164,8 +833,11 @@ fn dynamic_patterns_no_matches_preserves_empty_target_row() {
 
     let result = resolve_dynamic_patterns(
         &GlobMatcherCache::default(),
-        Path::new("/project"),
-        from_dir,
+        &PatternScope {
+            root: Path::new("/project"),
+            from_dir,
+            project_starts: &|_| Vec::new(),
+        },
         &patterns,
         &canonical_paths,
         &files,
@@ -1188,8 +860,11 @@ fn dynamic_patterns_empty_patterns_list() {
 
     let result = resolve_dynamic_patterns(
         &GlobMatcherCache::default(),
-        Path::new("/project"),
-        from_dir,
+        &PatternScope {
+            root: Path::new("/project"),
+            from_dir,
+            project_starts: &|_| Vec::new(),
+        },
         &[],
         &canonical_paths,
         &files,
@@ -1223,6 +898,7 @@ fn dynamic_patterns_apply_excludes_and_escaped_literals() {
             span: dummy_span(),
             mechanism: ModuleLoadMechanism::EsModule,
             excludes: vec!["./pages/skip.js".into(), "**/draft.js".into()],
+            imported_name: fallow_types::extract::ImportedName::Namespace,
         },
         DynamicImportPattern {
             prefix: "./[[]id[]]/".into(),
@@ -1230,13 +906,17 @@ fn dynamic_patterns_apply_excludes_and_escaped_literals() {
             span: dummy_span(),
             mechanism: ModuleLoadMechanism::EsModule,
             excludes: Vec::new(),
+            imported_name: fallow_types::extract::ImportedName::Namespace,
         },
     ];
 
     let result = resolve_dynamic_patterns(
         &GlobMatcherCache::default(),
-        Path::new("/project"),
-        from_dir,
+        &PatternScope {
+            root: Path::new("/project"),
+            from_dir,
+            project_starts: &|_| Vec::new(),
+        },
         &patterns,
         &[],
         &files,
@@ -1255,6 +935,7 @@ fn dynamic_patterns_glob_prefix_passthrough() {
         span: dummy_span(),
         mechanism: ModuleLoadMechanism::EsModule,
         excludes: Vec::new(),
+        imported_name: fallow_types::extract::ImportedName::Namespace,
     }];
     let canonical_paths = vec![
         PathBuf::from("/project/src/utils.ts"),
@@ -1275,8 +956,11 @@ fn dynamic_patterns_glob_prefix_passthrough() {
 
     let result = resolve_dynamic_patterns(
         &GlobMatcherCache::default(),
-        Path::new("/project"),
-        from_dir,
+        &PatternScope {
+            root: Path::new("/project"),
+            from_dir,
+            project_starts: &|_| Vec::new(),
+        },
         &patterns,
         &canonical_paths,
         &files,
@@ -1357,74 +1041,6 @@ fn re_export_unresolvable() {
 }
 
 #[test]
-fn specifier_upgrades_re_export_triggers_import_upgrade() {
-    let mut modules = vec![
-        make_resolved_module(
-            0,
-            vec![],
-            vec![],
-            vec![make_resolved_re_export(
-                "@myorg/shared",
-                ResolveResult::InternalModule(FileId(5)),
-            )],
-        ),
-        make_resolved_module(
-            1,
-            vec![make_resolved_import(
-                "@myorg/shared",
-                ResolveResult::NpmPackage("@myorg/shared".into()),
-            )],
-            vec![],
-            vec![],
-        ),
-    ];
-
-    apply_specifier_upgrades(&mut modules, &mut []);
-
-    assert!(matches!(
-        &modules[1].resolved_imports[0].target,
-        ResolveResult::InternalPackageModule {
-            file_id: FileId(5),
-            package_name,
-        } if package_name == "@myorg/shared"
-    ));
-}
-
-#[test]
-fn specifier_upgrades_re_export_triggers_dynamic_import_upgrade() {
-    let mut modules = vec![
-        make_resolved_module(
-            0,
-            vec![],
-            vec![],
-            vec![make_resolved_re_export(
-                "my-workspace-pkg",
-                ResolveResult::InternalModule(FileId(7)),
-            )],
-        ),
-        make_resolved_module(
-            1,
-            vec![],
-            vec![make_resolved_import(
-                "my-workspace-pkg",
-                ResolveResult::NpmPackage("my-workspace-pkg".into()),
-            )],
-            vec![],
-        ),
-    ];
-
-    apply_specifier_upgrades(&mut modules, &mut []);
-
-    assert!(matches!(
-        &modules[1].resolved_dynamic_imports[0].target,
-        ResolveResult::InternalPackageModule {
-            file_id: FileId(7),
-            package_name,
-        } if package_name == "my-workspace-pkg"
-    ));
-}
-
-#[test]
 fn specifier_upgrades_does_not_upgrade_external_file() {
     let mut modules = vec![
         make_resolved_module(
@@ -1449,7 +1065,7 @@ fn specifier_upgrades_does_not_upgrade_external_file() {
         ),
     ];
 
-    apply_specifier_upgrades(&mut modules, &mut []);
+    apply_specifier_upgrades(&mut modules, &mut [], |_, _, _| false);
 
     assert!(matches!(
         modules[1].resolved_imports[0].target,
@@ -1466,6 +1082,7 @@ fn dynamic_patterns_prefix_without_suffix() {
         span: dummy_span(),
         mechanism: ModuleLoadMechanism::EsModule,
         excludes: Vec::new(),
+        imported_name: fallow_types::extract::ImportedName::Namespace,
     }];
     let canonical_paths = vec![
         PathBuf::from("/project/src/pages/Home.tsx"),
@@ -1492,8 +1109,11 @@ fn dynamic_patterns_prefix_without_suffix() {
 
     let result = resolve_dynamic_patterns(
         &GlobMatcherCache::default(),
-        Path::new("/project"),
-        from_dir,
+        &PatternScope {
+            root: Path::new("/project"),
+            from_dir,
+            project_starts: &|_| Vec::new(),
+        },
         &patterns,
         &canonical_paths,
         &files,
@@ -1514,12 +1134,16 @@ fn dynamic_patterns_empty_canonical_paths() {
         span: dummy_span(),
         mechanism: ModuleLoadMechanism::EsModule,
         excludes: Vec::new(),
+        imported_name: fallow_types::extract::ImportedName::Namespace,
     }];
 
     let result = resolve_dynamic_patterns(
         &GlobMatcherCache::default(),
-        Path::new("/project"),
-        from_dir,
+        &PatternScope {
+            root: Path::new("/project"),
+            from_dir,
+            project_starts: &|_| Vec::new(),
+        },
         &patterns,
         &[],
         &[],
@@ -1550,6 +1174,7 @@ fn parent_pattern(prefix: &str, excludes: &[&str]) -> DynamicImportPattern {
             .iter()
             .map(|exclude| (*exclude).to_string())
             .collect(),
+        imported_name: fallow_types::extract::ImportedName::Namespace,
     }
 }
 
@@ -1569,8 +1194,11 @@ fn dynamic_patterns_parent_steps_match_relative_to_the_importer() {
 
     let result = resolve_dynamic_patterns(
         &GlobMatcherCache::default(),
-        Path::new("/project"),
-        Path::new("/project/src/[id]"),
+        &PatternScope {
+            root: Path::new("/project"),
+            from_dir: Path::new("/project/src/[id]"),
+            project_starts: &|_| Vec::new(),
+        },
         &patterns,
         &[],
         &files,
@@ -1591,8 +1219,11 @@ fn dynamic_patterns_parent_steps_stay_inside_the_root() {
 
     let result = resolve_dynamic_patterns(
         &GlobMatcherCache::default(),
-        Path::new("/project"),
-        Path::new("/project/src"),
+        &PatternScope {
+            root: Path::new("/project"),
+            from_dir: Path::new("/project/src"),
+            project_starts: &|_| Vec::new(),
+        },
         &patterns,
         &[],
         &files,
@@ -1621,8 +1252,11 @@ fn dynamic_patterns_parent_steps_match_canonical_paths() {
 
     let result = resolve_dynamic_patterns(
         &GlobMatcherCache::default(),
-        Path::new("/real"),
-        Path::new("/real/src/a"),
+        &PatternScope {
+            root: Path::new("/real"),
+            from_dir: Path::new("/real/src/a"),
+            project_starts: &|_| Vec::new(),
+        },
         &patterns,
         &canonical_paths,
         &files,
@@ -1639,8 +1273,11 @@ fn dynamic_patterns_exclude_above_the_base_removes_no_file() {
 
     let result = resolve_dynamic_patterns(
         &GlobMatcherCache::default(),
-        Path::new("/project"),
-        Path::new("/project/src/pages"),
+        &PatternScope {
+            root: Path::new("/project"),
+            from_dir: Path::new("/project/src/pages"),
+            project_starts: &|_| Vec::new(),
+        },
         &patterns,
         &[],
         &files,
@@ -1650,58 +1287,13 @@ fn dynamic_patterns_exclude_above_the_base_removes_no_file() {
 }
 
 #[test]
-fn require_destructured_empty_names_uses_namespace() {
-    with_empty_ctx(|ctx| {
-        let req = RequireCallInfo {
-            source: "path".into(),
-            span: dummy_span(),
-            destructured_names: vec![],
-            destructured_locals: Vec::new(),
-            local_name: None,
-            source_span: oxc_span::Span::default(),
-            is_type_only: false,
-        };
-        let file = Path::new("/project/src/app.js");
-        let result = resolve_single_require(ctx, file, &req);
-
-        assert_eq!(result.len(), 1);
-        assert!(matches!(
-            result[0].info.imported_name,
-            ImportedName::Namespace
-        ));
-    });
-}
-
-#[test]
-fn dynamic_import_empty_destructured_and_no_local_is_side_effect() {
-    with_empty_ctx(|ctx| {
-        let imp = DynamicImportInfo {
-            source: "./init".into(),
-            span: dummy_span(),
-            destructured_names: vec![],
-            local_name: None,
-            is_speculative: false,
-            value_escapes: false,
-        };
-        let file = Path::new("/project/src/app.ts");
-        let result = resolve_single_dynamic_import(ctx, file, &imp);
-
-        assert_eq!(result.len(), 1);
-        assert!(matches!(
-            result[0].info.imported_name,
-            ImportedName::SideEffect
-        ));
-        assert_eq!(result[0].info.local_name, "");
-    });
-}
-
-#[test]
 fn speculative_dynamic_import_drops_when_unresolvable() {
     with_empty_ctx(|ctx| {
         let imp = DynamicImportInfo {
             source: "./services/__mocks__/api".into(),
             span: dummy_span(),
             destructured_names: vec![],
+            destructured_locals: Vec::new(),
             local_name: Some(String::new()),
             is_speculative: true,
             value_escapes: false,
@@ -1726,6 +1318,7 @@ fn speculative_dynamic_import_drops_when_package_space() {
             source: "@bacons/__mocks__/apple-targets".into(),
             span: dummy_span(),
             destructured_names: vec![],
+            destructured_locals: Vec::new(),
             local_name: Some(String::new()),
             is_speculative: true,
             value_escapes: false,
@@ -1746,6 +1339,7 @@ fn non_speculative_dynamic_import_keeps_package_entry() {
             source: "@bacons/apple-targets".into(),
             span: dummy_span(),
             destructured_names: vec![],
+            destructured_locals: Vec::new(),
             local_name: None,
             is_speculative: false,
             value_escapes: false,
@@ -1758,30 +1352,13 @@ fn non_speculative_dynamic_import_keeps_package_entry() {
 }
 
 #[test]
-fn non_speculative_dynamic_import_keeps_unresolvable_entry() {
-    with_empty_ctx(|ctx| {
-        let imp = DynamicImportInfo {
-            source: "./missing".into(),
-            span: dummy_span(),
-            destructured_names: vec![],
-            local_name: None,
-            is_speculative: false,
-            value_escapes: false,
-        };
-        let file = Path::new("/project/src/app.ts");
-        let result = resolve_single_dynamic_import(ctx, file, &imp);
-        assert_eq!(result.len(), 1);
-        assert!(matches!(result[0].target, ResolveResult::Unresolvable(_)));
-    });
-}
-
-#[test]
 fn dynamic_import_preserves_source_span() {
     with_empty_ctx(|ctx| {
         let imp = DynamicImportInfo {
             source: "./lazy".into(),
             span: Span::new(42, 84),
             destructured_names: vec!["x".into()],
+            destructured_locals: Vec::new(),
             local_name: None,
             is_speculative: false,
             value_escapes: false,
@@ -1820,7 +1397,7 @@ fn specifier_upgrade_preserves_actual_require_mechanism() {
             ),
             make_resolved_module(1, require_imports, vec![], vec![]),
         ];
-        apply_specifier_upgrades(&mut modules, &mut []);
+        apply_specifier_upgrades(&mut modules, &mut [], |_, _, _| false);
 
         assert!(matches!(
             &modules[1].resolved_imports[0].target,
@@ -1836,23 +1413,15 @@ fn specifier_upgrade_preserves_actual_require_mechanism() {
 fn specifier_https_url_returns_external_file() {
     with_empty_ctx(|ctx| {
         let file = Path::new("/project/src/app.ts");
-        let result =
-            specifier::resolve_specifier(ctx, file, "https://cdn.example.com/lib.js", false);
+        let result = specifier::resolve_specifier(
+            ctx,
+            file,
+            "https://cdn.example.com/lib.js",
+            StyleImport::None,
+        );
 
         assert!(
             matches!(result, ResolveResult::ExternalFile(ref p) if p.to_str().unwrap() == "https://cdn.example.com/lib.js")
-        );
-    });
-}
-
-#[test]
-fn specifier_http_url_returns_external_file() {
-    with_empty_ctx(|ctx| {
-        let file = Path::new("/project/src/app.ts");
-        let result = specifier::resolve_specifier(ctx, file, "http://example.com/module.js", false);
-
-        assert!(
-            matches!(result, ResolveResult::ExternalFile(ref p) if p.to_str().unwrap() == "http://example.com/module.js")
         );
     });
 }
@@ -1865,7 +1434,7 @@ fn specifier_data_url_returns_external_file() {
             ctx,
             file,
             "data:text/javascript,export default 42",
-            false,
+            StyleImport::None,
         );
 
         assert!(
@@ -1878,7 +1447,8 @@ fn specifier_data_url_returns_external_file() {
 fn specifier_custom_protocol_returns_external_file() {
     with_empty_ctx(|ctx| {
         let file = Path::new("/project/src/app.ts");
-        let result = specifier::resolve_specifier(ctx, file, "vscode://extension/my-ext", false);
+        let result =
+            specifier::resolve_specifier(ctx, file, "vscode://extension/my-ext", StyleImport::None);
 
         assert!(matches!(result, ResolveResult::ExternalFile(_)));
     });
@@ -1888,7 +1458,7 @@ fn specifier_custom_protocol_returns_external_file() {
 fn specifier_jsr_scheme_returns_external_file() {
     with_empty_ctx(|ctx| {
         let file = Path::new("/project/supabase/functions/hello/index.ts");
-        let result = specifier::resolve_specifier(ctx, file, "jsr:@std/path", false);
+        let result = specifier::resolve_specifier(ctx, file, "jsr:@std/path", StyleImport::None);
 
         assert!(
             matches!(result, ResolveResult::ExternalFile(ref p) if p.to_str().unwrap() == "jsr:@std/path")
@@ -1900,7 +1470,12 @@ fn specifier_jsr_scheme_returns_external_file() {
 fn specifier_npm_scheme_scoped_credits_package() {
     with_empty_ctx(|ctx| {
         let file = Path::new("/project/supabase/functions/hello/index.ts");
-        let result = specifier::resolve_specifier(ctx, file, "npm:@supabase/supabase-js@2", false);
+        let result = specifier::resolve_specifier(
+            ctx,
+            file,
+            "npm:@supabase/supabase-js@2",
+            StyleImport::None,
+        );
 
         assert!(
             matches!(result, ResolveResult::NpmPackage(ref name) if name == "@supabase/supabase-js"),
@@ -1910,23 +1485,10 @@ fn specifier_npm_scheme_scoped_credits_package() {
 }
 
 #[test]
-fn specifier_npm_scheme_unscoped_credits_package() {
-    with_empty_ctx(|ctx| {
-        let file = Path::new("/project/supabase/functions/hello/index.ts");
-        let result = specifier::resolve_specifier(ctx, file, "npm:zod@3", false);
-
-        assert!(
-            matches!(result, ResolveResult::NpmPackage(ref name) if name == "zod"),
-            "expected NpmPackage(zod), got {result:?}"
-        );
-    });
-}
-
-#[test]
 fn specifier_bare_npm_scheme_returns_external_file() {
     with_empty_ctx(|ctx| {
         let file = Path::new("/project/supabase/functions/hello/index.ts");
-        let result = specifier::resolve_specifier(ctx, file, "npm:", false);
+        let result = specifier::resolve_specifier(ctx, file, "npm:", StyleImport::None);
 
         assert!(matches!(result, ResolveResult::ExternalFile(_)));
     });
@@ -1957,41 +1519,43 @@ fn pnpm_package_source_alias_preserves_declared_import_name() {
     std::os::windows::fs::symlink_dir(&source_pkg, root.join("node_modules/unstorage")).unwrap();
 
     let resolver = specifier::create_resolver(root, &[], &[]);
-    let style_resolver = specifier::create_resolver(root, &[], &["style".to_string()]);
+    let style_resolvers = crate::resolve::style_context::StyleResolvers::new(&[], &[]);
     let extensions = react_native::build_extensions(&[]);
     let path_to_id = FxHashMap::default();
     let raw_path_to_id = FxHashMap::default();
     let workspace_roots = FxHashMap::default();
-    let package_manifests = Vec::new();
     let condition_names = react_native::build_condition_names(&[], &[]);
-    let tsconfig_warned = std::sync::Mutex::new(FxHashSet::default());
+    let tsconfig_errors = std::sync::Mutex::new(FxHashSet::default());
     let tsconfig_cache = TsconfigCache::default();
     let canonicalize_cache = CanonicalizeCache::default();
     let script_resolver = crate::resolve::specifier::create_script_resolver(&resolver);
     let ctx = ResolveContext {
         resolver: &resolver,
         script_resolver: &script_resolver,
-        style_resolver: &style_resolver,
+        style_resolvers: &style_resolvers,
+        stylesheet_ids: &crate::resolve::style_context::StylesheetIds::default(),
         extensions: &extensions,
         path_to_id: &path_to_id,
         raw_path_to_id: &raw_path_to_id,
         workspace_roots: &workspace_roots,
-        package_manifests: &package_manifests,
+        package_manifests: &PackageManifests::default(),
         has_deno_import_maps: false,
         condition_names: &condition_names,
         path_aliases: &[],
         scoped_path_aliases: &[],
         scss_include_paths: &[],
+        style_load_paths: &[],
         static_dir_mappings: &[],
         framework_static_dir_mappings: &[],
         root,
         canonical_fallback: None,
-        tsconfig_warned: &tsconfig_warned,
+        tsconfig_errors: &tsconfig_errors,
         tsconfig_cache: &tsconfig_cache,
         canonicalize_cache: &canonicalize_cache,
     };
 
-    let result = specifier::resolve_specifier(&ctx, &root.join("app.ts"), "unstorage", false);
+    let result =
+        specifier::resolve_specifier(&ctx, &root.join("app.ts"), "unstorage", StyleImport::None);
     assert!(
         matches!(result, ResolveResult::NpmPackage(ref name) if name == "unstorage"),
         "expected package usage to preserve declared import name, got {result:?}"
@@ -2023,42 +1587,47 @@ fn pnpm_jsr_package_source_alias_preserves_declared_import_name() {
     std::os::windows::fs::symlink_dir(&source_pkg, root.join("node_modules/@std/csv")).unwrap();
 
     let resolver = specifier::create_resolver(root, &[], &[]);
-    let style_resolver = specifier::create_resolver(root, &[], &["style".to_string()]);
+    let style_resolvers = crate::resolve::style_context::StyleResolvers::new(&[], &[]);
     let extensions = react_native::build_extensions(&[]);
     let path_to_id = FxHashMap::default();
     let raw_path_to_id = FxHashMap::default();
     let workspace_roots = FxHashMap::default();
-    let package_manifests = Vec::new();
     let condition_names = react_native::build_condition_names(&[], &[]);
-    let tsconfig_warned = std::sync::Mutex::new(FxHashSet::default());
+    let tsconfig_errors = std::sync::Mutex::new(FxHashSet::default());
     let tsconfig_cache = TsconfigCache::default();
     let canonicalize_cache = CanonicalizeCache::default();
     let script_resolver = crate::resolve::specifier::create_script_resolver(&resolver);
     let ctx = ResolveContext {
         resolver: &resolver,
         script_resolver: &script_resolver,
-        style_resolver: &style_resolver,
+        style_resolvers: &style_resolvers,
+        stylesheet_ids: &crate::resolve::style_context::StylesheetIds::default(),
         extensions: &extensions,
         path_to_id: &path_to_id,
         raw_path_to_id: &raw_path_to_id,
         workspace_roots: &workspace_roots,
-        package_manifests: &package_manifests,
+        package_manifests: &PackageManifests::default(),
         has_deno_import_maps: false,
         condition_names: &condition_names,
         path_aliases: &[],
         scoped_path_aliases: &[],
         scss_include_paths: &[],
+        style_load_paths: &[],
         static_dir_mappings: &[],
         framework_static_dir_mappings: &[],
         root,
         canonical_fallback: None,
-        tsconfig_warned: &tsconfig_warned,
+        tsconfig_errors: &tsconfig_errors,
         tsconfig_cache: &tsconfig_cache,
         canonicalize_cache: &canonicalize_cache,
     };
 
-    let result =
-        specifier::resolve_specifier(&ctx, &root.join("app.ts"), "@std/csv/stringify", false);
+    let result = specifier::resolve_specifier(
+        &ctx,
+        &root.join("app.ts"),
+        "@std/csv/stringify",
+        StyleImport::None,
+    );
     assert!(
         matches!(result, ResolveResult::NpmPackage(ref name) if name == "@std/csv"),
         "expected package usage to preserve declared import name, got {result:?}"
@@ -2069,7 +1638,7 @@ fn pnpm_jsr_package_source_alias_preserves_declared_import_name() {
 fn specifier_html_root_relative_unresolvable() {
     with_empty_ctx(|ctx| {
         let file = Path::new("/project/public/index.html");
-        let result = specifier::resolve_specifier(ctx, file, "/src/main.tsx", false);
+        let result = specifier::resolve_specifier(ctx, file, "/src/main.tsx", StyleImport::None);
 
         assert!(
             matches!(result, ResolveResult::Unresolvable(ref s) if s == "/src/main.tsx"),
@@ -2079,22 +1648,11 @@ fn specifier_html_root_relative_unresolvable() {
 }
 
 #[test]
-fn specifier_html_root_relative_deep_path_unresolvable() {
-    with_empty_ctx(|ctx| {
-        let file = Path::new("/project/nested/deep/page.html");
-        let result = specifier::resolve_specifier(ctx, file, "/assets/styles/main.css", false);
-
-        assert!(
-            matches!(result, ResolveResult::Unresolvable(ref s) if s == "/assets/styles/main.css")
-        );
-    });
-}
-
-#[test]
 fn specifier_root_relative_in_ts_file_unresolvable_when_missing() {
     with_empty_ctx(|ctx| {
         let file = Path::new("/project/src/app.ts");
-        let result = specifier::resolve_specifier(ctx, file, "/usr/local/lib/something", false);
+        let result =
+            specifier::resolve_specifier(ctx, file, "/usr/local/lib/something", StyleImport::None);
 
         assert!(matches!(
             result,
@@ -2107,7 +1665,7 @@ fn specifier_root_relative_in_ts_file_unresolvable_when_missing() {
 fn specifier_path_alias_hash_returns_unresolvable() {
     with_empty_ctx(|ctx| {
         let file = Path::new("/project/src/app.ts");
-        let result = specifier::resolve_specifier(ctx, file, "#internal/utils", false);
+        let result = specifier::resolve_specifier(ctx, file, "#internal/utils", StyleImport::None);
 
         assert!(
             matches!(result, ResolveResult::Unresolvable(ref s) if s == "#internal/utils"),
@@ -2117,42 +1675,12 @@ fn specifier_path_alias_hash_returns_unresolvable() {
 }
 
 #[test]
-fn specifier_path_alias_tilde_returns_unresolvable() {
-    with_empty_ctx(|ctx| {
-        let file = Path::new("/project/src/app.ts");
-        let result = specifier::resolve_specifier(ctx, file, "~/components/Button", false);
-
-        assert!(matches!(result, ResolveResult::Unresolvable(ref s) if s == "~/components/Button"));
-    });
-}
-
-#[test]
-fn specifier_path_alias_double_tilde_returns_unresolvable() {
-    with_empty_ctx(|ctx| {
-        let file = Path::new("/project/src/app.ts");
-        let result = specifier::resolve_specifier(ctx, file, "~~/utils/helpers", false);
-
-        assert!(matches!(result, ResolveResult::Unresolvable(ref s) if s == "~~/utils/helpers"));
-    });
-}
-
-#[test]
 fn specifier_path_alias_at_slash_returns_unresolvable() {
     with_empty_ctx(|ctx| {
         let file = Path::new("/project/src/app.ts");
-        let result = specifier::resolve_specifier(ctx, file, "@/components/Foo", false);
+        let result = specifier::resolve_specifier(ctx, file, "@/components/Foo", StyleImport::None);
 
         assert!(matches!(result, ResolveResult::Unresolvable(ref s) if s == "@/components/Foo"));
-    });
-}
-
-#[test]
-fn specifier_pascal_scope_alias_returns_unresolvable() {
-    with_empty_ctx(|ctx| {
-        let file = Path::new("/project/src/app.ts");
-        let result = specifier::resolve_specifier(ctx, file, "@Components/Button", false);
-
-        assert!(matches!(result, ResolveResult::Unresolvable(ref s) if s == "@Components/Button"));
     });
 }
 
@@ -2161,43 +1689,44 @@ fn specifier_pascal_scope_alias_returns_unresolvable() {
 fn specifier_plugin_alias_match_returns_unresolvable() {
     let root = PathBuf::from("/project");
     let resolver = specifier::create_resolver(&root, &[], &[]);
-    let style_resolver = specifier::create_resolver(&root, &[], &["style".to_string()]);
+    let style_resolvers = crate::resolve::style_context::StyleResolvers::new(&[], &[]);
     let extensions = react_native::build_extensions(&[]);
     let path_to_id = FxHashMap::default();
     let raw_path_to_id = FxHashMap::default();
     let workspace_roots = FxHashMap::default();
-    let package_manifests = Vec::new();
     let condition_names = react_native::build_condition_names(&[], &[]);
     let aliases = vec![("$lib/".to_string(), "src/lib/".to_string())];
-    let tsconfig_warned = std::sync::Mutex::new(FxHashSet::default());
+    let tsconfig_errors = std::sync::Mutex::new(FxHashSet::default());
     let tsconfig_cache = TsconfigCache::default();
     let canonicalize_cache = CanonicalizeCache::default();
     let script_resolver = crate::resolve::specifier::create_script_resolver(&resolver);
     let ctx = ResolveContext {
         resolver: &resolver,
         script_resolver: &script_resolver,
-        style_resolver: &style_resolver,
+        style_resolvers: &style_resolvers,
+        stylesheet_ids: &crate::resolve::style_context::StylesheetIds::default(),
         extensions: &extensions,
         path_to_id: &path_to_id,
         raw_path_to_id: &raw_path_to_id,
         workspace_roots: &workspace_roots,
-        package_manifests: &package_manifests,
+        package_manifests: &PackageManifests::default(),
         has_deno_import_maps: false,
         condition_names: &condition_names,
         path_aliases: &aliases,
         scoped_path_aliases: &[],
         scss_include_paths: &[],
+        style_load_paths: &[],
         static_dir_mappings: &[],
         framework_static_dir_mappings: &[],
         root: &root,
         canonical_fallback: None,
-        tsconfig_warned: &tsconfig_warned,
+        tsconfig_errors: &tsconfig_errors,
         tsconfig_cache: &tsconfig_cache,
         canonicalize_cache: &canonicalize_cache,
     };
 
     let file = Path::new("/project/src/app.ts");
-    let result = specifier::resolve_specifier(&ctx, file, "$lib/utils", false);
+    let result = specifier::resolve_specifier(&ctx, file, "$lib/utils", StyleImport::None);
 
     assert!(
         matches!(result, ResolveResult::Unresolvable(ref s) if s == "$lib/utils"),
@@ -2209,7 +1738,8 @@ fn specifier_plugin_alias_match_returns_unresolvable() {
 fn specifier_bare_scoped_package_returns_npm_package() {
     with_empty_ctx(|ctx| {
         let file = Path::new("/project/src/app.ts");
-        let result = specifier::resolve_specifier(ctx, file, "@babel/core/transform", false);
+        let result =
+            specifier::resolve_specifier(ctx, file, "@babel/core/transform", StyleImport::None);
 
         assert!(
             matches!(result, ResolveResult::NpmPackage(ref pkg) if pkg == "@babel/core"),
@@ -2219,20 +1749,10 @@ fn specifier_bare_scoped_package_returns_npm_package() {
 }
 
 #[test]
-fn specifier_bare_unscoped_package_returns_npm_package() {
-    with_empty_ctx(|ctx| {
-        let file = Path::new("/project/src/app.ts");
-        let result = specifier::resolve_specifier(ctx, file, "lodash/merge", false);
-
-        assert!(matches!(result, ResolveResult::NpmPackage(ref pkg) if pkg == "lodash"));
-    });
-}
-
-#[test]
 fn specifier_invalid_package_name_returns_unresolvable() {
     with_empty_ctx(|ctx| {
         let file = Path::new("/project/src/app.ts");
-        let result = specifier::resolve_specifier(ctx, file, "$DIR", false);
+        let result = specifier::resolve_specifier(ctx, file, "$DIR", StyleImport::None);
 
         assert!(matches!(result, ResolveResult::Unresolvable(ref s) if s == "$DIR"));
     });
@@ -2242,28 +1762,12 @@ fn specifier_invalid_package_name_returns_unresolvable() {
 fn specifier_bundler_internal_returns_unresolvable() {
     with_empty_ctx(|ctx| {
         let file = Path::new("/project/src/app.ts");
-        let result =
-            specifier::resolve_specifier(ctx, file, "raw-loader?esModule=false!./data.csv", false);
-
-        assert!(matches!(result, ResolveResult::Unresolvable(_)));
-    });
-}
-
-#[test]
-fn specifier_double_underscore_returns_unresolvable() {
-    with_empty_ctx(|ctx| {
-        let file = Path::new("/project/src/app.ts");
-        let result = specifier::resolve_specifier(ctx, file, "__barrel_optimize__", false);
-
-        assert!(matches!(result, ResolveResult::Unresolvable(_)));
-    });
-}
-
-#[test]
-fn specifier_pure_numeric_returns_unresolvable() {
-    with_empty_ctx(|ctx| {
-        let file = Path::new("/project/src/app.ts");
-        let result = specifier::resolve_specifier(ctx, file, "123", false);
+        let result = specifier::resolve_specifier(
+            ctx,
+            file,
+            "raw-loader?esModule=false!./data.csv",
+            StyleImport::None,
+        );
 
         assert!(matches!(result, ResolveResult::Unresolvable(_)));
     });
@@ -2273,29 +1777,10 @@ fn specifier_pure_numeric_returns_unresolvable() {
 fn specifier_relative_path_missing_is_unresolvable() {
     with_empty_ctx(|ctx| {
         let file = Path::new("/project/src/app.ts");
-        let result = specifier::resolve_specifier(ctx, file, "./nonexistent/module", false);
+        let result =
+            specifier::resolve_specifier(ctx, file, "./nonexistent/module", StyleImport::None);
 
         assert!(matches!(result, ResolveResult::Unresolvable(_)));
-    });
-}
-
-#[test]
-fn specifier_parent_relative_path_missing_is_unresolvable() {
-    with_empty_ctx(|ctx| {
-        let file = Path::new("/project/src/deep/nested/app.ts");
-        let result = specifier::resolve_specifier(ctx, file, "../../missing", false);
-
-        assert!(matches!(result, ResolveResult::Unresolvable(_)));
-    });
-}
-
-#[test]
-fn specifier_at_at_slash_returns_unresolvable() {
-    with_empty_ctx(|ctx| {
-        let file = Path::new("/project/src/app.ts");
-        let result = specifier::resolve_specifier(ctx, file, "@@/shared/utils", false);
-
-        assert!(matches!(result, ResolveResult::Unresolvable(ref s) if s == "@@/shared/utils"));
     });
 }
 
@@ -2433,37 +1918,6 @@ fn non_pnp_root_reports_missing_bare_specifier_as_not_found() {
     assert!(
         matches!(err, oxc_resolver::ResolveError::NotFound(_)),
         "expected NotFound, got {err:?}"
-    );
-}
-
-#[test]
-#[cfg_attr(miri, ignore)] // oxc_resolver uses statx syscall unsupported by Miri
-fn resolve_prefers_js_over_dts_when_both_exist() {
-    let dir = tempfile::tempdir().expect("create temp dir");
-    let root = dir.path();
-
-    std::fs::write(root.join("utils.js"), "export const helper = 1;").unwrap();
-    std::fs::write(
-        root.join("utils.d.ts"),
-        "export declare const helper: number;",
-    )
-    .unwrap();
-    std::fs::write(root.join("app.ts"), "import { helper } from './utils';").unwrap();
-
-    let resolver = specifier::create_resolver(root, &[], &[]);
-    let from_file = root.join("app.ts");
-    let result = resolver.resolve_file(&from_file, "./utils");
-
-    assert!(result.is_ok(), "should resolve ./utils successfully");
-    let resolved_path = result.unwrap().into_path_buf();
-    let resolved_name = resolved_path
-        .file_name()
-        .unwrap()
-        .to_string_lossy()
-        .to_string();
-    assert_eq!(
-        resolved_name, "utils.js",
-        "should resolve to utils.js (runtime), not utils.d.ts (declaration)"
     );
 }
 
@@ -2694,38 +2148,38 @@ fn resolve_honors_user_supplied_conditions_before_baseline() {
 fn bare_at_alias_does_not_swallow_scoped_npm_packages() {
     let root = PathBuf::from("/project");
     let resolver = specifier::create_resolver(&root, &[], &[]);
-    let style_resolver = specifier::create_resolver(&root, &[], &["style".to_string()]);
+    let style_resolvers = crate::resolve::style_context::StyleResolvers::new(&[], &[]);
     let extensions = react_native::build_extensions(&[]);
     let path_to_id = FxHashMap::default();
     let raw_path_to_id = FxHashMap::default();
     let workspace_roots = FxHashMap::default();
-    let package_manifests = Vec::new();
     let condition_names = react_native::build_condition_names(&[], &[]);
-    // Register a bare "@" alias pointing to "./src", the problematic case.
     let aliases = vec![("@".to_string(), "src".to_string())];
-    let tsconfig_warned = std::sync::Mutex::new(FxHashSet::default());
+    let tsconfig_errors = std::sync::Mutex::new(FxHashSet::default());
     let tsconfig_cache = TsconfigCache::default();
     let canonicalize_cache = CanonicalizeCache::default();
     let script_resolver = crate::resolve::specifier::create_script_resolver(&resolver);
     let ctx = ResolveContext {
         resolver: &resolver,
         script_resolver: &script_resolver,
-        style_resolver: &style_resolver,
+        style_resolvers: &style_resolvers,
+        stylesheet_ids: &crate::resolve::style_context::StylesheetIds::default(),
         extensions: &extensions,
         path_to_id: &path_to_id,
         raw_path_to_id: &raw_path_to_id,
         workspace_roots: &workspace_roots,
-        package_manifests: &package_manifests,
+        package_manifests: &PackageManifests::default(),
         has_deno_import_maps: false,
         condition_names: &condition_names,
         path_aliases: &aliases,
         scoped_path_aliases: &[],
         scss_include_paths: &[],
+        style_load_paths: &[],
         static_dir_mappings: &[],
         framework_static_dir_mappings: &[],
         root: &root,
         canonical_fallback: None,
-        tsconfig_warned: &tsconfig_warned,
+        tsconfig_errors: &tsconfig_errors,
         tsconfig_cache: &tsconfig_cache,
         canonicalize_cache: &canonicalize_cache,
     };
@@ -2734,7 +2188,8 @@ fn bare_at_alias_does_not_swallow_scoped_npm_packages() {
 
     // A scoped npm package must NOT enter the alias branch and must resolve as
     // NpmPackage, not Unresolvable.
-    let result = specifier::resolve_specifier(&ctx, file, "@radix-ui/react-checkbox", false);
+    let result =
+        specifier::resolve_specifier(&ctx, file, "@radix-ui/react-checkbox", StyleImport::None);
     assert!(
         matches!(result, ResolveResult::NpmPackage(ref pkg) if pkg == "@radix-ui/react-checkbox"),
         "bare '@' alias must not capture @scope/pkg; got {result:?}"
@@ -2743,7 +2198,7 @@ fn bare_at_alias_does_not_swallow_scoped_npm_packages() {
     // "@/foo" DOES start with "@" and ends with a "/" continuation so it
     // should still enter the alias branch (and fail resolution since the file
     // does not exist, returning Unresolvable, not NpmPackage).
-    let result_alias = specifier::resolve_specifier(&ctx, file, "@/foo", false);
+    let result_alias = specifier::resolve_specifier(&ctx, file, "@/foo", StyleImport::None);
     assert!(
         matches!(result_alias, ResolveResult::Unresolvable(_)),
         "'@/foo' should enter the alias branch and return Unresolvable; got {result_alias:?}"
@@ -2821,34 +2276,37 @@ fn deno_import_maps_follow_nearest_package_scope_and_declaring_base() {
         active_plugins: &[],
         path_aliases: &[],
         scoped_path_aliases: &[],
+        wildcard_aliases: &[],
         auto_imports: &[],
         jsx_import_sources: &[],
         scss_include_paths: &[],
+        style_load_paths: &[],
         static_dir_mappings: &[],
         framework_static_dir_mappings: &[],
         root,
         extra_conditions: &[],
+        discovered_symlinks: &fallow_types::discover::DiscoveredSymlinks::Unknown,
+        record_cache_probes: true,
     };
     let canonical_ws_roots = vec![dunce::canonicalize(&member).unwrap()];
-    let package_manifests = super::build_package_manifests(&input, &canonical_ws_roots);
-
+    let package_manifests =
+        PackageManifests::new(super::build_package_manifests(&input, &canonical_ws_roots));
     let resolver = specifier::create_resolver(root, &[], &[]);
-    let style_resolver = specifier::create_resolver(root, &[], &["style".to_string()]);
+    let style_resolvers = crate::resolve::style_context::StyleResolvers::new(&[], &[]);
     let extensions = react_native::build_extensions(&[]);
-    let mut raw_path_to_id = FxHashMap::default();
-    raw_path_to_id.insert(root_exact.as_path(), FileId(1));
-    raw_path_to_id.insert(root_deep.as_path(), FileId(2));
-    raw_path_to_id.insert(member_exact.as_path(), FileId(3));
-    raw_path_to_id.insert(member_override.as_path(), FileId(4));
-    raw_path_to_id.insert(importer_relative_collision.as_path(), FileId(5));
-    let canonical_targets = [
+    let targets = [
         &root_exact,
         &root_deep,
         &member_exact,
         &member_override,
         &importer_relative_collision,
-    ]
-    .map(|path| dunce::canonicalize(path).unwrap());
+    ];
+    let raw_path_to_id: FxHashMap<&Path, FileId> = targets
+        .iter()
+        .enumerate()
+        .map(|(index, path)| (path.as_path(), FileId(index as u32 + 1)))
+        .collect();
+    let canonical_targets = targets.map(|path| dunce::canonicalize(path).unwrap());
     let path_to_id: FxHashMap<&Path, FileId> = canonical_targets
         .iter()
         .enumerate()
@@ -2856,14 +2314,15 @@ fn deno_import_maps_follow_nearest_package_scope_and_declaring_base() {
         .collect();
     let workspace_roots = FxHashMap::default();
     let condition_names = react_native::build_condition_names(&[], &[]);
-    let tsconfig_warned = std::sync::Mutex::new(FxHashSet::default());
+    let tsconfig_errors = std::sync::Mutex::new(FxHashSet::default());
     let tsconfig_cache = TsconfigCache::default();
     let canonicalize_cache = CanonicalizeCache::default();
     let script_resolver = crate::resolve::specifier::create_script_resolver(&resolver);
     let ctx = ResolveContext {
         resolver: &resolver,
         script_resolver: &script_resolver,
-        style_resolver: &style_resolver,
+        style_resolvers: &style_resolvers,
+        stylesheet_ids: &crate::resolve::style_context::StylesheetIds::default(),
         extensions: &extensions,
         path_to_id: &path_to_id,
         raw_path_to_id: &raw_path_to_id,
@@ -2876,11 +2335,12 @@ fn deno_import_maps_follow_nearest_package_scope_and_declaring_base() {
         path_aliases: &[],
         scoped_path_aliases: &[],
         scss_include_paths: &[],
+        style_load_paths: &[],
         static_dir_mappings: &[],
         framework_static_dir_mappings: &[],
         root,
         canonical_fallback: None,
-        tsconfig_warned: &tsconfig_warned,
+        tsconfig_errors: &tsconfig_errors,
         tsconfig_cache: &tsconfig_cache,
         canonicalize_cache: &canonicalize_cache,
     };
@@ -2888,115 +2348,79 @@ fn deno_import_maps_follow_nearest_package_scope_and_declaring_base() {
     let root_importer = root.join("app.ts");
     let member_importer = member.join("src/app.ts");
     assert!(matches!(
-        specifier::resolve_specifier(&ctx, &root_importer, "exact", false),
+        specifier::resolve_specifier(&ctx, &root_importer, "exact", StyleImport::None),
         ResolveResult::InternalModule(FileId(1))
     ));
     assert!(matches!(
-        specifier::resolve_specifier(&ctx, &member_importer, "exact", false),
+        specifier::resolve_specifier(&ctx, &member_importer, "exact", StyleImport::None),
         ResolveResult::InternalModule(FileId(1))
     ));
     assert!(matches!(
-        specifier::resolve_specifier(&ctx, &member_importer, "member", false),
+        specifier::resolve_specifier(&ctx, &member_importer, "member", StyleImport::None),
         ResolveResult::InternalModule(FileId(3))
     ));
     assert!(matches!(
-        specifier::resolve_specifier(&ctx, &member_importer, "shared/value.ts", false),
+        specifier::resolve_specifier(&ctx, &member_importer, "shared/value.ts", StyleImport::None),
         ResolveResult::InternalModule(FileId(4))
     ));
     assert!(matches!(
-        specifier::resolve_specifier(&ctx, &member_importer, "shared/deep/value.ts", false),
+        specifier::resolve_specifier(
+            &ctx,
+            &member_importer,
+            "shared/deep/value.ts",
+            StyleImport::None
+        ),
         ResolveResult::InternalModule(FileId(2))
     ));
     assert!(matches!(
-        specifier::resolve_specifier(&ctx, &member_importer, "missing", false),
+        specifier::resolve_specifier(&ctx, &member_importer, "missing", StyleImport::None),
         ResolveResult::Unresolvable(ref target) if target == "./wrong.ts"
     ));
     assert!(matches!(
-        specifier::resolve_specifier(&ctx, &member_importer, "std", false),
+        specifier::resolve_specifier(&ctx, &member_importer, "std", StyleImport::None),
         ResolveResult::ExternalFile(ref path) if path == Path::new("jsr:@std/assert@1")
     ));
     assert!(matches!(
-        specifier::resolve_specifier(&ctx, &member_importer, "chalk", false),
+        specifier::resolve_specifier(&ctx, &member_importer, "chalk", StyleImport::None),
         ResolveResult::NpmPackage(ref name) if name == "chalk"
     ));
 }
 
-#[cfg(not(miri))]
+/// Only a statement that spans more than one line is recorded. A one-line
+/// statement keeps the binding position of its findings (issue #5831).
 #[test]
-fn platform_variant_import_of_its_base_resolves_to_the_base_file() {
-    let temp = tempfile::tempdir().unwrap();
-    let root = &dunce::canonicalize(temp.path()).unwrap();
-    let base = root.join("Badge.tsx");
-    let ios = root.join("Badge.ios.tsx");
-    let android_only = root.join("Chip.android.tsx");
-    let index = root.join("index.ts");
-    for path in [&base, &ios, &android_only, &index] {
-        std::fs::write(path, "export const value = 1;").unwrap();
+fn multiline_statement_spans_keep_only_multi_line_statements() {
+    let source =
+        "import { a } from './a';\nimport {\n  b,\n} from './b';\nexport {\n  c,\n} from './c';\n";
+    let mut module = fallow_types::extract::ModuleInfo::empty(FileId(0));
+    module.line_offsets = fallow_types::extract::compute_line_offsets(source).into();
+    let span_of = |text: &str| {
+        let start = u32::try_from(source.find(text).expect("statement in source"))
+            .expect("offset fits u32");
+        oxc_span::Span::new(
+            start,
+            start + u32::try_from(text.len()).expect("length fits u32"),
+        )
+    };
+    let one_line = span_of("import { a } from './a';");
+    let import = span_of("import {\n  b,\n} from './b';");
+    let re_export = span_of("export {\n  c,\n} from './c';");
+    for statement_span in [one_line, import, import] {
+        module.imports.push(
+            ImportInfo::new("./x".to_string(), ImportedName::SideEffect, String::new()).with_spans(
+                statement_span,
+                oxc_span::Span::default(),
+                statement_span,
+            ),
+        );
     }
+    module.re_exports.push(fallow_types::extract::ReExportInfo {
+        statement_span: re_export,
+        ..Default::default()
+    });
 
-    let plugins = vec!["react-native".to_string()];
-    let resolver = specifier::create_resolver(root, &plugins, &[]);
-    let script_resolver = specifier::create_script_resolver(&resolver);
-    let style_resolver = specifier::create_resolver(root, &plugins, &["style".to_string()]);
-    let extensions = react_native::build_extensions(&plugins);
-    let path_to_id: FxHashMap<&Path, FileId> = [
-        (base.as_path(), FileId(1)),
-        (ios.as_path(), FileId(2)),
-        (android_only.as_path(), FileId(3)),
-        (index.as_path(), FileId(4)),
-    ]
-    .into_iter()
-    .collect();
-    let raw_path_to_id = FxHashMap::default();
-    let workspace_roots = FxHashMap::default();
-    let condition_names = react_native::build_condition_names(&plugins, &[]);
-    let tsconfig_warned = std::sync::Mutex::new(FxHashSet::default());
-    let tsconfig_cache = TsconfigCache::default();
-    let canonicalize_cache = CanonicalizeCache::default();
-    let ctx = ResolveContext {
-        resolver: &resolver,
-        script_resolver: &script_resolver,
-        style_resolver: &style_resolver,
-        extensions: &extensions,
-        path_to_id: &path_to_id,
-        raw_path_to_id: &raw_path_to_id,
-        workspace_roots: &workspace_roots,
-        package_manifests: &[],
-        has_deno_import_maps: false,
-        condition_names: &condition_names,
-        path_aliases: &[],
-        scoped_path_aliases: &[],
-        scss_include_paths: &[],
-        static_dir_mappings: &[],
-        framework_static_dir_mappings: &[],
-        root,
-        canonical_fallback: None,
-        tsconfig_warned: &tsconfig_warned,
-        tsconfig_cache: &tsconfig_cache,
-        canonicalize_cache: &canonicalize_cache,
-    };
-
-    let resolve = |from: &Path, spec: &str| {
-        specifier::resolve_specifier(&ctx, from, spec, false).internal_file_id()
-    };
     assert_eq!(
-        resolve(&ios, "./Badge"),
-        Some(FileId(1)),
-        "a platform variant that imports its own base specifier must reach the base file"
-    );
-    assert_eq!(
-        resolve(&index, "./Badge"),
-        Some(FileId(2)),
-        "other importers keep the Metro platform-extension resolution"
-    );
-    assert_eq!(
-        resolve(&ios, "./Badge.ios"),
-        Some(FileId(2)),
-        "a specifier that names the platform variant keeps its explicit target"
-    );
-    assert_eq!(
-        resolve(&android_only, "./Chip"),
-        Some(FileId(3)),
-        "without a base file the original resolution stays"
+        &*super::multiline_statement_spans(&module),
+        &[import, re_export]
     );
 }

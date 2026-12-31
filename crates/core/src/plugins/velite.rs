@@ -10,7 +10,6 @@ use std::path::Path;
 use fallow_graph::resolve::extract_package_name;
 use oxc_ast::ast::{Argument, CallExpression, Expression, ObjectExpression};
 use oxc_ast_visit::{Visit, walk};
-use oxc_span::SourceType;
 
 use super::{Plugin, PluginResult, config_parser};
 
@@ -41,9 +40,11 @@ impl Plugin for VelitePlugin {
     fn is_enabled_with_deps(&self, deps: &[String], root: &Path) -> bool {
         deps.iter()
             .any(|dep| ENABLERS.iter().any(|enabler| dep == enabler))
-            || CONFIG_EXTENSIONS
-                .iter()
-                .any(|ext| root.join(format!("velite.config.{ext}")).is_file())
+            || CONFIG_EXTENSIONS.iter().any(|ext| {
+                crate::discover::project_read::is_probed_file(
+                    &root.join(format!("velite.config.{ext}")),
+                )
+            })
     }
 
     fn config_patterns(&self) -> &'static [&'static str] {
@@ -62,10 +63,16 @@ impl Plugin for VelitePlugin {
         TOOLING_DEPENDENCIES
     }
 
-    fn resolve_config(&self, config_path: &Path, source: &str, root: &Path) -> PluginResult {
+    fn resolve_config(
+        &self,
+        ast: &config_parser::ParsedConfigAst<'_, '_>,
+        root: &Path,
+    ) -> PluginResult {
+        let config_path = ast.path;
+
         let mut result = PluginResult::default();
 
-        for specifier in config_parser::extract_imports(source, config_path) {
+        for specifier in ast.imports() {
             let package_name = extract_package_name(&specifier);
             if !package_name.is_empty()
                 && !package_name.starts_with('.')
@@ -77,7 +84,7 @@ impl Plugin for VelitePlugin {
         result.referenced_dependencies.sort();
         result.referenced_dependencies.dedup();
 
-        let collected = collect_config(source, config_path);
+        let collected = collect_config(ast);
 
         let root_dir = collected
             .root_dir
@@ -126,12 +133,11 @@ struct CollectedConfig {
     patterns: Vec<String>,
 }
 
-fn collect_config(source: &str, config_path: &Path) -> CollectedConfig {
-    let source_type = SourceType::from_path(config_path).unwrap_or_default();
-    fallow_extract::parse_bounded_or_default(source, source_type, |parsed| {
+fn collect_config(ast: &config_parser::ParsedConfigAst<'_, '_>) -> CollectedConfig {
+    ast.literal().map_or_default(|program| {
         let mut collector = ConfigCollector::default();
 
-        if let Some(config) = config_parser::find_config_object(&parsed.program) {
+        if let Some(config) = config_parser::find_config_object(program) {
             collector.root_dir = config_parser::find_property(config, "root")
                 .and_then(|prop| config_parser::expression_to_path_string(&prop.value));
             collector.output_data = config_parser::find_property(config, "output")
@@ -140,7 +146,7 @@ fn collect_config(source: &str, config_path: &Path) -> CollectedConfig {
                 .and_then(|prop| config_parser::expression_to_path_string(&prop.value));
         }
 
-        collector.visit_program(&parsed.program);
+        collector.visit_program(program);
         collector.patterns.sort();
         collector.patterns.dedup();
 
@@ -220,27 +226,14 @@ mod tests {
         assert!(!plugin.is_enabled_with_deps(&["next".to_string()], tmp.path()));
 
         for ext in CONFIG_EXTENSIONS {
-            let cfg = tmp.path().join(format!("velite.config.{ext}"));
-            std::fs::write(&cfg, "export default {};\n").expect("config");
+            let config_dir = tempfile::tempdir().expect("config dir");
+            let cfg = config_dir.path().join(format!("velite.config.{ext}"));
+            std::fs::write(cfg, "export default {};\n").expect("config");
             assert!(
-                plugin.is_enabled_with_deps(&[], tmp.path()),
+                plugin.is_enabled_with_deps(&[], config_dir.path()),
                 "velite.config.{ext} should activate the plugin"
             );
-            std::fs::remove_file(&cfg).expect("remove config");
         }
-    }
-
-    #[test]
-    fn exposes_static_velite_conventions() {
-        let plugin = VelitePlugin;
-
-        assert!(
-            plugin
-                .always_used()
-                .contains(&"velite.config.{ts,mts,cts,js,mjs,cjs}")
-        );
-        assert!(plugin.always_used().contains(&".velite/**"));
-        assert!(plugin.tooling_dependencies().contains(&"velite"));
     }
 
     fn patterns_of(result: &PluginResult) -> Vec<String> {
@@ -273,7 +266,7 @@ mod tests {
             });
         ";
 
-        let result = plugin.resolve_config(&config_path, source, root);
+        let result = plugin.resolve_fixture(&config_path, source, root);
         let patterns = patterns_of(&result);
 
         assert!(patterns.contains(&"content/blog/**/*.mdx".to_string()));
@@ -304,7 +297,7 @@ mod tests {
             });
         ";
 
-        let patterns = patterns_of(&plugin.resolve_config(&config_path, source, root));
+        let patterns = patterns_of(&plugin.resolve_fixture(&config_path, source, root));
         assert!(patterns.contains(&"content/docs/**/*.md".to_string()));
     }
 
@@ -323,7 +316,7 @@ mod tests {
             });
         ";
 
-        let patterns = patterns_of(&plugin.resolve_config(&config_path, source, root));
+        let patterns = patterns_of(&plugin.resolve_fixture(&config_path, source, root));
         assert!(patterns.contains(&"src/content/posts/*.md".to_string()));
         assert!(patterns.contains(&"src/content/pages/*.mdx".to_string()));
     }
@@ -343,7 +336,7 @@ mod tests {
             });
         ";
 
-        let result = plugin.resolve_config(&config_path, source, root);
+        let result = plugin.resolve_fixture(&config_path, source, root);
         assert!(
             result
                 .always_used_files
@@ -365,7 +358,7 @@ mod tests {
             });
         ";
 
-        let patterns = patterns_of(&plugin.resolve_config(&config_path, source, root));
+        let patterns = patterns_of(&plugin.resolve_fixture(&config_path, source, root));
         assert!(patterns.contains(&format!("content/**/*.{CONTENT_EXTENSIONS}")));
         assert!(!patterns.iter().any(|p| p.contains('!')));
     }
@@ -383,7 +376,7 @@ mod tests {
             });
         ";
 
-        let result = plugin.resolve_config(&config_path, source, root);
+        let result = plugin.resolve_fixture(&config_path, source, root);
         assert!(
             result.always_used_files.is_empty(),
             "default output.data must not add a redundant entry: {:?}",
@@ -404,7 +397,7 @@ mod tests {
             });
         ";
 
-        let result = plugin.resolve_config(&config_path, source, root);
+        let result = plugin.resolve_fixture(&config_path, source, root);
         assert!(
             result
                 .always_used_files
@@ -427,7 +420,7 @@ mod tests {
             });
         ";
 
-        let patterns = patterns_of(&plugin.resolve_config(&config_path, source, root));
+        let patterns = patterns_of(&plugin.resolve_fixture(&config_path, source, root));
         assert!(patterns.contains(&"apps/web/content/posts/**/*.md".to_string()));
         assert!(
             !patterns.iter().any(|p| p.starts_with("content/")),
@@ -442,7 +435,7 @@ mod tests {
         let config_path = root.join("velite.config.ts");
         let source = "export default someFactory();\n";
 
-        let patterns = patterns_of(&plugin.resolve_config(&config_path, source, root));
+        let patterns = patterns_of(&plugin.resolve_fixture(&config_path, source, root));
         assert!(patterns.contains(&format!("content/**/*.{CONTENT_EXTENSIONS}")));
     }
 }

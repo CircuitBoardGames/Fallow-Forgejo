@@ -3,6 +3,7 @@
 use std::fmt;
 
 use crate::root_envelopes::serialize_named_json_output;
+use crate::similar_code_runtime::{SimilarCodeRuntimeCheck, SimilarCodeRuntimeCheckParameters};
 use fallow_types::envelope::{ElapsedMs, ToolVersion};
 use serde::{Deserialize, Serialize};
 
@@ -17,50 +18,15 @@ pub const SIMILAR_CODE_STATUS_SCHEMA_VERSION: u32 = 1;
 /// Current vector-cache clear envelope schema version.
 pub const SIMILAR_CODE_CACHE_CLEAR_SCHEMA_VERSION: u32 = 1;
 
-/// Version singleton for raw similar-code output.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-pub enum SimilarCodeSchemaVersion {
-    /// Initial independent contract.
-    #[serde(rename = "1")]
-    V1,
-}
+crate::wire::report_version!(SimilarCodeSchemaVersion);
 
-/// Version singleton for a similar-code inspect packet.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-pub enum SimilarCodeInspectSchemaVersion {
-    /// Initial independent contract.
-    #[serde(rename = "1")]
-    V1,
-}
+crate::wire::report_version!(SimilarCodeInspectSchemaVersion);
 
-/// Version singleton for reviewed similar-code output.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-pub enum SimilarCodeReviewSchemaVersion {
-    /// Initial independent contract.
-    #[serde(rename = "1")]
-    V1,
-}
+crate::wire::report_version!(SimilarCodeReviewSchemaVersion);
 
-/// Version singleton for local-provider status output.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-pub enum SimilarCodeStatusSchemaVersion {
-    /// Initial independent status contract.
-    #[serde(rename = "1")]
-    V1,
-}
+crate::wire::report_version!(SimilarCodeStatusSchemaVersion);
 
-/// Version singleton for vector-cache clear output.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-pub enum SimilarCodeCacheClearSchemaVersion {
-    /// Initial independent cache-mutation contract.
-    #[serde(rename = "1")]
-    V1,
-}
+crate::wire::report_version!(SimilarCodeCacheClearSchemaVersion);
 
 /// Machine-readable readiness of the exact local companion and pinned model.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -71,6 +37,7 @@ pub struct SimilarCodeStatusOutput {
     /// Fallow version producing the status envelope.
     pub version: ToolVersion,
     /// Companion protocol version.
+    #[serde(rename = "companion_protocol_version")]
     pub protocol_version: u32,
     /// Embedding calculation semantics implemented by the companion.
     pub embedding_semantics_version: u32,
@@ -892,6 +859,10 @@ pub struct SimilarCodeReviewedCandidate {
     pub verdict_match: SimilarCodeVerdictMatch,
     /// Domain outcome. Unverified or ambiguous entries use `needs-human-review`.
     pub outcome: SimilarCodeDomainOutcome,
+    /// The runtime check of a verdict with `behaviorally_equivalent: true`.
+    /// Present only with `--check-runtime`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_check: Option<SimilarCodeRuntimeCheck>,
 }
 
 /// Digests that make the review join reproducible without exposing source.
@@ -918,6 +889,10 @@ pub struct SimilarCodeReviewOutput {
     pub generation: SimilarCodeGeneration,
     /// Input document provenance for this deterministic join.
     pub review: SimilarCodeReviewProvenance,
+    /// The fixed values of the runtime check. Present only with
+    /// `--check-runtime`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_check: Option<SimilarCodeRuntimeCheckParameters>,
     /// Raw candidates joined with verdicts in candidate order.
     pub candidates: Vec<SimilarCodeReviewedCandidate>,
     /// Typed completion and boundedness accounting.
@@ -934,6 +909,8 @@ struct SimilarCodeReviewOutputWire {
     elapsed_ms: u64,
     generation: SimilarCodeGeneration,
     review: SimilarCodeReviewProvenance,
+    #[serde(default)]
+    runtime_check: Option<SimilarCodeRuntimeCheckParameters>,
     candidates: Vec<SimilarCodeReviewedCandidate>,
     completion: SimilarCodeCompletion,
     diagnostics: Vec<SimilarCodeDiagnostic>,
@@ -951,6 +928,7 @@ impl<'de> Deserialize<'de> for SimilarCodeReviewOutput {
             elapsed_ms: ElapsedMs(wire.elapsed_ms),
             generation: wire.generation,
             review: wire.review,
+            runtime_check: wire.runtime_check,
             candidates: wire.candidates,
             completion: wire.completion,
             diagnostics: wire.diagnostics,
@@ -1043,7 +1021,7 @@ mod tests {
             .expect("similar-code output should serialize");
 
         assert_eq!(value["kind"], "similar-code");
-        assert_eq!(value["schema_version"], "1");
+        assert_eq!(value["schema_version"], 1);
         assert!(value.get("severity").is_none());
         assert!(value.get("gate").is_none());
         assert!(value.get("fixes").is_none());

@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { after, before, describe, test } from "node:test";
 
 import { startCompanion } from "./companion-process.mjs";
@@ -23,8 +25,60 @@ export const childRunnerSuite = ({
   runtime,
   runnerVersion,
   testFiles,
+  hasThreadClock = true,
   skip = false,
 }) => {
+  test(runner + " selects only the test with a NUL in its name", { skip }, async (t) => {
+    const project = createFixtureProject({ fixture });
+    t.after(project.cleanup);
+    const log = join(project.root, "ran.txt");
+    writeFileSync(
+      join(project.root, FILE),
+      [
+        'import { test } from "' + (runner === "bun-test" ? "bun" : "node") + ':test";',
+        'import { appendFileSync } from "node:fs";',
+        "const log = " + JSON.stringify(log) + ";",
+        'test("c\\u0001\\u001bd", () => appendFileSync(log, "control"));',
+        'test("a12", () => appendFileSync(log, "other"));',
+        'test("a\\u000012", () => appendFileSync(log, "selected:" + process.env.AGENT));',
+      ].join("\n"),
+    );
+    const companion = startCompanion({ runtime });
+    t.after(() => companion.stop());
+    const ready = await companion.request({
+      id: 1,
+      type: "init",
+      root: project.root,
+      runner,
+      config_path: null,
+      run_dir: project.runDir,
+      path_map: project.pathMap,
+      options: { env: { AGENT: "1" } },
+    });
+    assert.equal(ready.type, "ready", JSON.stringify(ready));
+    const dry = await companion.request({ id: 2, type: "dry_run", test_files: [FILE] });
+    assert.equal(dry.type, "dry_run_result", JSON.stringify(dry));
+    assert.equal(dry.tests[0].test_id, id("c\u0001\u001bd"));
+    assert.equal(dry.tests[2].test_id, id("a\u000012"));
+    assert.equal(readFileSync(log, "utf8"), "controlotherselected:1");
+    for (const [requestId, entry, marker] of [
+      [3, dry.tests[2], "selected:1"],
+      [4, dry.tests[0], "control"],
+    ]) {
+      writeFileSync(log, "");
+      const result = await companion.request({
+        id: requestId,
+        type: "run",
+        mutant_id: "m1",
+        test_ids: [entry.test_id],
+        timeout_ms: 10_000,
+        bail: false,
+      });
+      assert.equal(result.status, "survived", JSON.stringify(result));
+      assert.equal(readFileSync(log, "utf8"), marker);
+    }
+  });
+
   describe(`${runner} adapter`, { skip }, () => {
     let project;
     let companion;
@@ -32,7 +86,7 @@ export const childRunnerSuite = ({
     let dryRun;
     let nextId = 1;
 
-    const request = (message) => companion.request({ v: 1, id: nextId++, ...message });
+    const request = (message) => companion.request({ id: nextId++, ...message });
 
     const run = (mutantId, testIds, timeoutMs = 10_000) =>
       request({
@@ -53,7 +107,7 @@ export const childRunnerSuite = ({
         config_path: null,
         run_dir: project.runDir,
         path_map: project.pathMap,
-        options: { env: {} },
+        options: { env: { FALLOW_FIXTURE_REACH_PROBES: "1" } },
       });
       dryRun = await request({ type: "dry_run", test_files: [FILE] });
     });
@@ -73,7 +127,20 @@ export const childRunnerSuite = ({
       assert.equal(ready.capabilities.hot_switch, false);
       assert.equal(ready.capabilities.fresh_modules_per_run, true);
       assert.equal(ready.capabilities.batch_mutants, false);
+      // Only the node:test adapter answers a replay request.
+      assert.equal(ready.capabilities.replay === true, runner === "node-test");
       assert.deepEqual(ready.notes, []);
+    });
+
+    test("a runner without the replay capability refuses a replay request", async (t) => {
+      if (runner === "node-test") {
+        t.skip("node:test replays");
+        return;
+      }
+      const refused = await request({ type: "replay" });
+      assert.equal(refused.type, "error");
+      assert.equal(refused.error.code, "bad-request");
+      assert.match(refused.error.message, /replay capability/u);
     });
 
     test("the dry run reports every test with its suite path, status and line", () => {
@@ -126,6 +193,12 @@ export const childRunnerSuite = ({
       assert.deepEqual(dryRun.unloaded_paths, ["src/faults.ts", "src/unused.ts"]);
       assert.deepEqual(dryRun.unhandled_errors, []);
       assert.ok(dryRun.file_setup_ms[FILE] >= 0, JSON.stringify(dryRun.file_setup_ms));
+    });
+
+    test("setup and final cleanup probes belong only to the file that ran them", async () => {
+      const result = await request({ type: "dry_run", test_files: [FILE, FAULTS] });
+      assert.deepEqual(result.file_hits, { [FILE]: ["rsetup", "rtail"] });
+      assert.deepEqual(result.static_hits, ["m3", "m7"]);
     });
 
     test("a mutant that a test detects is killed", async () => {
@@ -219,11 +292,71 @@ export const childRunnerSuite = ({
       const started = performance.now();
       const result = await run("m5", [id("pauses", FAULTS)], 500);
       assert.equal(result.status, "timeout", JSON.stringify(result));
+      assert.equal(result.loop_timeout, undefined, "the test timeout is no loop timeout");
       assert.equal(result.killed_by, null);
       assert.deepEqual(result.tests.map(withoutMessage), [
         { test_id: id("pauses", FAULTS), status: "fail", failure_kind: "timeout" },
       ]);
       assert.ok(performance.now() - started < 10_000, "the run waited for the slow test");
+    });
+
+    test(
+      "an endless loop through the active mutant times out at loop_budget_ms",
+      { timeout: 20_000 },
+      async () => {
+        const started = performance.now();
+        const result = await request({
+          type: "run",
+          mutant_id: "m11",
+          test_ids: [id("spins", FAULTS)],
+          timeout_ms: 60_000,
+          loop_budget_ms: 200,
+          bail: true,
+        });
+        assert.equal(result.status, "timeout", JSON.stringify(result));
+        assert.equal(result.loop_timeout, hasThreadClock || undefined);
+        assert.equal(result.killed_by, null);
+        assert.deepEqual(result.tests.map(withoutMessage), [
+          { test_id: id("spins", FAULTS), status: "fail", failure_kind: "timeout" },
+        ]);
+        assert.ok(performance.now() - started < 10_000, "the run waited past the loop budget");
+        const control = await run(null, [id("spins", FAULTS)]);
+        assert.equal(control.status, "survived", JSON.stringify(control));
+      },
+    );
+
+    test(
+      "an endless loop through other instrumented code times out at loop_budget_ms",
+      { timeout: 20_000 },
+      async () => {
+        const result = await request({
+          type: "run",
+          mutant_id: "m13",
+          test_ids: [id("drains", FAULTS)],
+          timeout_ms: 60_000,
+          loop_budget_ms: 200,
+          bail: true,
+        });
+        assert.equal(result.status, "timeout", JSON.stringify(result));
+        assert.equal(result.loop_timeout, hasThreadClock || undefined);
+      },
+    );
+
+    test("a wall-clock loop timeout classifies as timeout without loop_timeout", async () => {
+      const result = await request({
+        type: "run",
+        mutant_id: "m15",
+        test_ids: [id("wall spins", FAULTS)],
+        timeout_ms: 10_000,
+        loop_budget_ms: 200,
+        bail: true,
+      });
+      assert.equal(result.status, "timeout", JSON.stringify(result));
+      assert.equal(result.loop_timeout, undefined);
+      assert.equal(result.killed_by, null);
+      assert.deepEqual(result.tests.map(withoutMessage), [
+        { test_id: id("wall spins", FAULTS), status: "fail", failure_kind: "timeout" },
+      ]);
     });
 
     test("a mutant that breaks the module load is killed, not a runtime error", async () => {

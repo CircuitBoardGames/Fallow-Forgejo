@@ -5,8 +5,9 @@
 //! package to a file in another package is an edge. Declared `package.json`
 //! dependencies are not edges. Type-only imports are edges too, because they
 //! can still force a build order; each hop reports whether it is type-only.
-//! Imports from test, spec, story, fixture and tooling config files are not
-//! edges, because those files are not part of the package build.
+//! Imports from test, spec, story, fixture, test-runner entry, and tooling
+//! config files are not edges, because those files are not part of the package
+//! build.
 //!
 //! A `// fallow-ignore-next-line package-cycle` comment removes one import
 //! or re-export statement from the package graph. Other statements in the
@@ -21,21 +22,21 @@
 //! package. The listing of one group of packages can stop early; each cycle
 //! in such a group has `group_truncated` set.
 
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use fallow_config::WorkspaceInfo;
-use fallow_types::extract::ImportedName;
 use fallow_types::output_dead_code::PackageCycleFinding;
 use fallow_types::results::{PackageCycle, PackageCycleEdge};
 
-use super::predicates::{is_config_file, is_test_or_spec_file};
+use super::predicates::{TestImporters, is_config_file};
 use super::{LineOffsetsMap, byte_offset_to_line_col};
 use crate::discover::FileId;
-use crate::graph::{ImportedSymbol, ModuleGraph};
+use crate::graph::{EdgeSymbols, ImportedNameRef, ModuleGraph};
 use crate::resolve::{ResolvedModule, ResolvedReExport};
-use crate::suppress::{IssueKind, SuppressionContext};
+use crate::suppress::{Rule, SuppressionContext};
 
 /// Maximum number of cycles reported for one strongly connected group of
 /// packages. Matches the file-level cycle cap.
@@ -101,6 +102,7 @@ pub fn find_package_cycles(
         graph,
         resolved_modules,
         &packages,
+        project_root,
         line_offsets_map,
         rule_off_for,
     );
@@ -132,7 +134,7 @@ pub fn find_package_cycles(
                 .map(|cycle| hops.package_cycle(cycle, listed.truncated, &packages, graph)),
         );
     }
-    findings.sort_by(|a, b| {
+    fallow_types::sort_rows(&mut findings, |a, b| {
         a.length
             .cmp(&b.length)
             .then_with(|| a.packages.cmp(&b.packages))
@@ -144,8 +146,8 @@ pub fn find_package_cycles(
 }
 
 fn is_import_suppressed(import: &CrossImport, suppressions: &SuppressionContext<'_>) -> bool {
-    suppressions.is_file_suppressed(import.file_id, IssueKind::PackageCycle)
-        || suppressions.is_suppressed(import.file_id, import.line, IssueKind::PackageCycle)
+    suppressions.is_file_suppressed(import.file_id, Rule::PackageCycle)
+        || suppressions.is_suppressed(import.file_id, import.line, Rule::PackageCycle)
 }
 
 /// Workspace packages ordered by the string order of their labels, with a
@@ -161,7 +163,7 @@ struct PackageIndex<'a> {
     /// Output label per node: the name, or `name (root)` when the name is
     /// not unique.
     labels: Vec<String>,
-    by_root: FxHashMap<&'a Path, usize>,
+    by_root: fallow_types::AncestorIndex<usize>,
 }
 
 impl<'a> PackageIndex<'a> {
@@ -196,7 +198,7 @@ impl<'a> PackageIndex<'a> {
         Self {
             ordered,
             labels,
-            by_root,
+            by_root: by_root.into_iter().collect(),
         }
     }
 
@@ -215,9 +217,7 @@ impl<'a> PackageIndex<'a> {
     /// The package that owns `path`: the workspace with the longest root
     /// prefix. Files outside every workspace have no package.
     fn package_of(&self, path: &Path) -> Option<usize> {
-        path.ancestors()
-            .skip(1)
-            .find_map(|ancestor| self.by_root.get(ancestor).copied())
+        self.by_root.nearest(path.parent()?).copied()
     }
 }
 
@@ -233,28 +233,34 @@ fn relative_root(root: &Path, project_root: &Path) -> String {
     }
 }
 
-/// Whether an import from `path` can force a build order between packages.
+/// Whether an import from `file_id` can force a build order between packages.
 ///
-/// Test, spec, story and fixture files and tooling config files are not part
-/// of the package build output, so their imports are not package edges. A
-/// package commonly imports a sibling package in its tests only; counting that
-/// import would report a cycle that no build sees. The match runs on the path
-/// relative to the package root, so a parent directory named `test` does not
-/// make every file a test file.
-fn is_build_source(path: &Path, package_root: &Path) -> bool {
-    let relative = path.strip_prefix(package_root).unwrap_or(path);
-    !is_test_or_spec_file(relative) && !is_config_file(relative)
+/// Test, spec, story, fixture, test-runner entry, and tooling config files are
+/// not part of the package build output, so their imports are not package
+/// edges. A package commonly imports a sibling package in its tests only;
+/// counting that import would report a cycle that no build sees. The path
+/// check runs relative to `package_root`, so a parent directory named `test`
+/// does not mark every file in the package as a test file.
+fn is_build_source(
+    file_id: FileId,
+    path: &Path,
+    package_root: &Path,
+    test_importers: &TestImporters<'_>,
+) -> bool {
+    !is_config_file(path) && !test_importers.contains_relative_to(file_id, package_root)
 }
 
 fn collect_cross_imports(
     graph: &ModuleGraph,
     resolved_modules: &[ResolvedModule],
     packages: &PackageIndex<'_>,
+    project_root: &Path,
     line_offsets_map: &LineOffsetsMap<'_>,
     rule_off_for: &dyn Fn(&Path) -> bool,
 ) -> Vec<CrossImport> {
+    let test_importers = TestImporters::new(graph, project_root);
     let module_packages: Vec<Option<usize>> = graph
-        .modules
+        .modules()
         .iter()
         .map(|module| packages.package_of(&module.path))
         .collect();
@@ -265,15 +271,13 @@ fn collect_cross_imports(
         .collect();
 
     let mut imports = Vec::new();
-    for (index, module) in graph.modules.iter().enumerate() {
+    for (index, module) in graph.modules().iter().enumerate() {
         let Some(from_pkg) = module_packages[index] else {
             continue;
         };
-        if !is_build_source(&module.path, packages.root(from_pkg)) {
-            continue;
-        }
-        // Resolve the per-file rule once, and only for a file that has a
-        // cross-package import.
+        // Resolve build-source status and per-file rule once, and only for a
+        // file that has a cross-package import.
+        let mut build_source: Option<bool> = None;
         let mut rule_off: Option<bool> = None;
         for (target, symbols) in graph.outgoing_edge_symbols(module.file_id) {
             let Some(to_pkg) = module_packages.get(target.0 as usize).copied().flatten() else {
@@ -281,6 +285,16 @@ fn collect_cross_imports(
             };
             if to_pkg == from_pkg {
                 continue;
+            }
+            if !*build_source.get_or_insert_with(|| {
+                is_build_source(
+                    module.file_id,
+                    &module.path,
+                    packages.root(from_pkg),
+                    &test_importers,
+                )
+            }) {
+                break;
             }
             if *rule_off.get_or_insert_with(|| rule_off_for(&module.path)) {
                 break;
@@ -333,7 +347,7 @@ struct EdgeStatement {
 /// matching re-export becomes one statement without a span.
 fn edge_statements(
     target: FileId,
-    symbols: &[ImportedSymbol],
+    symbols: EdgeSymbols<'_>,
     re_exports: &[ResolvedReExport],
 ) -> Vec<EdgeStatement> {
     let mut statements: Vec<EdgeStatement> = Vec::new();
@@ -353,7 +367,7 @@ fn edge_statements(
         let span = symbol.import_span;
         if span.end > span.start {
             add(Some(span.start), symbol.is_type_only);
-        } else if matches!(symbol.imported_name, ImportedName::SideEffect) {
+        } else if matches!(symbol.imported_name, ImportedNameRef::SideEffect) {
             unspanned_side_effects.push(symbol.is_type_only);
         } else {
             add(None, symbol.is_type_only);
@@ -404,7 +418,7 @@ impl HopTable {
         let sort_key = |import: &CrossImport| {
             (
                 import.type_only,
-                graph.modules[import.file_id.0 as usize].path.as_path(),
+                graph.modules()[import.file_id.0 as usize].path.as_path(),
                 import.line,
                 import.col,
             )
@@ -477,7 +491,7 @@ impl HopTable {
 }
 
 fn module_path(graph: &ModuleGraph, file_id: FileId) -> PathBuf {
-    graph.modules[file_id.0 as usize].path.clone()
+    graph.modules()[file_id.0 as usize].path.clone()
 }
 
 /// Strongly connected groups of packages with two or more members.
@@ -593,7 +607,9 @@ fn strongly_connected_packages<'a>(
 /// `limits.max_cycles` cycles or `limits.max_steps` steps. `truncated` is
 /// true when the group has more cycles than the list holds, or when the step
 /// limit stopped the search before it explored every path. The search finds
-/// one cycle more than the cap to tell a full list from a cut one.
+/// one cycle more than the cap to tell a full list from a cut one. When the
+/// step limit stops the search before it finds a cycle, the list holds one
+/// shortest cycle through the smallest member.
 fn enumerate_cycles(
     group: &[usize],
     successors: &[Vec<usize>],
@@ -623,7 +639,43 @@ fn enumerate_cycles(
     }
     let truncated = cycles.len() > limits.max_cycles || stopped;
     cycles.truncate(limits.max_cycles);
+    // A strongly connected group always has a cycle. When the budget ran out
+    // before the search found one, a shortest cycle through the smallest
+    // member still proves the group.
+    if cycles.is_empty()
+        && let Some(witness) = shortest_cycle_through_min(&members, successors)
+    {
+        cycles.push(witness);
+    }
     GroupCycles { cycles, truncated }
+}
+
+/// A shortest cycle through the smallest member, by a breadth-first search
+/// inside the group. The cycle starts at that member.
+fn shortest_cycle_through_min(
+    members: &FxHashSet<usize>,
+    successors: &[Vec<usize>],
+) -> Option<Vec<usize>> {
+    let start = members.iter().copied().min()?;
+    let mut parent: FxHashMap<usize, usize> = FxHashMap::default();
+    let mut queue = VecDeque::from([start]);
+    while let Some(node) = queue.pop_front() {
+        for &child in &successors[node] {
+            if child == start {
+                let mut cycle = vec![node];
+                while let Some(&previous) = parent.get(cycle.last()?) {
+                    cycle.push(previous);
+                }
+                cycle.reverse();
+                return Some(cycle);
+            }
+            if members.contains(&child) && !parent.contains_key(&child) {
+                parent.insert(child, node);
+                queue.push_back(child);
+            }
+        }
+    }
+    None
 }
 
 /// How one depth-limited search ended.
@@ -760,13 +812,123 @@ mod tests {
         assert!(listed.truncated);
     }
 
+    /// Layers of packages where each package imports every package of the
+    /// next layer, and the last leaf imports the first package. The only
+    /// cycle is longer than the step budget reaches, so the group keeps one
+    /// witness cycle.
+    #[test]
+    fn a_default_budget_on_a_deep_layered_group_keeps_one_witness_cycle() {
+        const LAYERS: usize = 9;
+        const WIDTH: usize = 9;
+        let count = LAYERS * WIDTH;
+        let mut edges: Vec<(usize, usize)> = Vec::new();
+        for layer in 0..LAYERS - 1 {
+            for from in 0..WIDTH {
+                for to in 0..WIDTH {
+                    edges.push((layer * WIDTH + from, (layer + 1) * WIDTH + to));
+                }
+            }
+        }
+        edges.push((count - 1, 0));
+        let succ = successors(&edges, count);
+        let group: Vec<usize> = (0..count)
+            .filter(|&node| node == 0 || node >= WIDTH)
+            .collect();
+
+        let listed = enumerate_cycles(&group, &succ, DEFAULT_LIMITS);
+
+        assert!(listed.truncated);
+        assert_eq!(listed.cycles.len(), 1, "{listed:?}");
+        let cycle = &listed.cycles[0];
+        assert_eq!(cycle.len(), LAYERS);
+        assert_eq!(cycle[0], 0, "a witness starts at its smallest member");
+        for (index, &from) in cycle.iter().enumerate() {
+            let to = cycle[(index + 1) % cycle.len()];
+            assert!(succ[from].contains(&to), "{from} -> {to} is not an edge");
+        }
+    }
+
     #[test]
     fn test_and_config_files_are_not_build_sources() {
+        use crate::discover::{DiscoveredFile, EntryPoint, EntryPointSource};
+
+        let project_root = Path::new("/work");
         let root = Path::new("/work/test/packages/a");
-        assert!(is_build_source(&root.join("src/index.ts"), root));
-        assert!(!is_build_source(&root.join("src/index.test.ts"), root));
-        assert!(!is_build_source(&root.join("__tests__/a.ts"), root));
-        assert!(!is_build_source(&root.join("vitest.config.ts"), root));
+        let paths = [
+            root.join("src/index.ts"),
+            root.join("src/index.test.ts"),
+            root.join("__tests__/a.ts"),
+            root.join("vitest.config.ts"),
+            root.join("vitest.unit.config.ts"),
+            root.join("src/sim.simtest.ts"),
+            root.join("src/runtime.simtest.ts"),
+            root.join("src/seed.simtest.ts"),
+        ];
+        let files: Vec<DiscoveredFile> = paths
+            .iter()
+            .enumerate()
+            .map(|(idx, path)| DiscoveredFile {
+                id: FileId(idx as u32),
+                path: path.clone(),
+                size_bytes: 10,
+            })
+            .collect();
+        let entry = |idx: usize, source: EntryPointSource| EntryPoint {
+            path: paths[idx].clone(),
+            source,
+        };
+        let all_entries = vec![
+            entry(0, EntryPointSource::PackageJsonMain),
+            entry(5, EntryPointSource::TestFile),
+            entry(6, EntryPointSource::ManualEntry),
+            entry(6, EntryPointSource::TestFile),
+            entry(
+                7,
+                EntryPointSource::PackageJsonScript {
+                    script: "seed".to_owned(),
+                },
+            ),
+            entry(7, EntryPointSource::TestFile),
+        ];
+        let runtime_entries = vec![
+            entry(0, EntryPointSource::PackageJsonMain),
+            entry(6, EntryPointSource::ManualEntry),
+        ];
+        let test_entries = vec![
+            entry(5, EntryPointSource::TestFile),
+            entry(6, EntryPointSource::TestFile),
+            entry(7, EntryPointSource::TestFile),
+        ];
+        let support_entries = vec![entry(
+            7,
+            EntryPointSource::PackageJsonScript {
+                script: "seed".to_owned(),
+            },
+        )];
+        let mut graph = ModuleGraph::build_with_reachability_roots_and_replacements(
+            &[],
+            &[],
+            &all_entries,
+            &runtime_entries,
+            &test_entries,
+            &files,
+        );
+        graph.set_support_entry_points(&support_entries);
+        let test_importers = TestImporters::new(&graph, project_root);
+        let check =
+            |idx: usize| is_build_source(FileId(idx as u32), &paths[idx], root, &test_importers);
+
+        assert!(
+            check(0),
+            "normal source under a test/ parent stays build source"
+        );
+        assert!(!check(1), "*.test.ts is excluded");
+        assert!(!check(2), "__tests__/ is excluded");
+        assert!(!check(3), "vitest.config.ts is excluded");
+        assert!(!check(4), "vitest.unit.config.ts is excluded");
+        assert!(!check(5), "test-runner-only entry is excluded");
+        assert!(check(6), "runtime-reachable test entry stays build source");
+        assert!(check(7), "support-reachable test entry stays build source");
     }
 
     #[test]

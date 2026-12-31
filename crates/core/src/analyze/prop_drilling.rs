@@ -136,23 +136,23 @@ pub fn find_prop_drilling_chains(
     // Build per-component state across every reachable JSX module.
     let mut states: FxHashMap<CompKey, CompState<'_>> = FxHashMap::default();
     let mut components_scanned = 0usize;
-    for node in &graph.modules {
+    for node in graph.modules() {
         if !node.is_reachable() || !is_react_file(&node.path) {
             continue;
         }
         let Some(module) = modules_by_id.get(&node.file_id) else {
             continue;
         };
-        if module.component_functions.is_empty() {
+        if module.component_functions().is_empty() {
             continue;
         }
-        components_scanned += module.component_functions.len();
+        components_scanned += module.component_functions().len();
         build_component_states(node.file_id, &node.path, module, &mut states);
     }
 
     // Resolve every render edge's child component name to a CompKey once, so the
     // chain walk is pure map lookups. The shared resolver builds
-    // `components_per_file` from graph.modules + component_functions (the same
+    // `components_per_file` from graph.modules() + component_functions (the same
     // set the `states` map's keys are derived from), so the migration off the
     // old states-based constructor is behavior-preserving.
     let resolver = ChildResolver::new(graph, &modules_by_id, &resolved_by_id);
@@ -174,7 +174,7 @@ fn build_component_states<'a>(
 ) {
     // Index render edges + abstain flags by parent component.
     let mut edges_by_parent: FxHashMap<&str, Vec<&RenderEdge>> = FxHashMap::default();
-    for edge in &module.render_edges {
+    for edge in module.render_edges() {
         edges_by_parent
             .entry(edge.parent_component.as_str())
             .or_default()
@@ -182,14 +182,14 @@ fn build_component_states<'a>(
     }
     // Index harvested props by component.
     let mut props_by_comp: FxHashMap<&str, Vec<&ComponentProp>> = FxHashMap::default();
-    for prop in &module.react_props {
+    for prop in module.react_props() {
         props_by_comp
             .entry(prop.component.as_str())
             .or_default()
             .push(prop);
     }
 
-    for func in &module.component_functions {
+    for func in module.component_functions() {
         let name = func.name.as_str();
         let edges = edges_by_parent.get(name).cloned().unwrap_or_default();
         let props = props_by_comp.get(name).cloned().unwrap_or_default();
@@ -364,7 +364,7 @@ fn walk_chains(
         }
     }
 
-    chains.sort_by(|a, b| {
+    fallow_types::sort_rows(&mut chains, |a, b| {
         let a_src = a.hops.first();
         let b_src = b.hops.first();
         a_src

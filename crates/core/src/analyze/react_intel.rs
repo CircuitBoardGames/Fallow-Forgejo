@@ -2,7 +2,7 @@
 //! sites, props, and hooks, surfaced as ambient editor context (an LSP code
 //! lens above each component plus per-prop hovers).
 //!
-//! NOT a rule, finding, IssueKind, severity, or `total_issues` input. It is the
+//! NOT a rule, finding, Rule, severity, or `total_findings` input. It is the
 //! component-level sibling of the descriptive [`compute_render_fan_in`] metric:
 //! both read the already-extracted React IR (`component_functions`,
 //! `react_props`, `hook_uses`, `render_edges`) and derive per-component context
@@ -89,14 +89,14 @@ pub fn compute_react_component_intel(
     };
 
     let mut intel = Vec::new();
-    for node in &graph.modules {
+    for node in graph.modules() {
         if !node.is_reachable() || !is_react_file(&node.path) {
             continue;
         }
         let Some(module) = modules_by_id.get(&node.file_id) else {
             continue;
         };
-        if module.component_functions.is_empty() {
+        if module.component_functions().is_empty() {
             continue;
         }
         collect_module_intel(node.file_id, node.path.as_path(), module, &ctx, &mut intel);
@@ -140,7 +140,7 @@ fn aggregate_render_edges(
     let mut per_component: FxHashMap<CompKey, RenderAccum> = FxHashMap::default();
     let mut prop_passes: FxHashMap<(CompKey, String), u32> = FxHashMap::default();
 
-    for node in &graph.modules {
+    for node in graph.modules() {
         if !node.is_reachable() || !is_react_file(&node.path) {
             continue;
         }
@@ -152,7 +152,7 @@ fn aggregate_render_edges(
         let Some(module) = modules_by_id.get(&node.file_id) else {
             continue;
         };
-        for edge in &module.render_edges {
+        for edge in module.render_edges() {
             let Some(child_key) = resolver.resolve(node.file_id, &edge.child_component_name) else {
                 // Spread-only / dynamic / member-expression child: undercount.
                 continue;
@@ -189,7 +189,7 @@ fn collect_module_intel(
     ctx: &ReactIntelContext<'_, '_>,
     intel: &mut Vec<ReactComponentIntel>,
 ) {
-    for component in &module.component_functions {
+    for component in module.component_functions() {
         let key = CompKey {
             file: file_id,
             name: component.name.clone(),
@@ -217,7 +217,7 @@ fn collect_module_intel(
             distinct_parents,
             prop_count: u16::try_from(
                 module
-                    .react_props
+                    .react_props()
                     .iter()
                     .filter(|p| p.component == component.name)
                     .count(),
@@ -236,7 +236,7 @@ fn collect_component_props(
     ctx: &ReactIntelContext<'_, '_>,
 ) -> Vec<ReactPropIntel> {
     module
-        .react_props
+        .react_props()
         .iter()
         .filter(|p| p.component == key.name)
         .map(|prop| {
@@ -323,7 +323,7 @@ fn build_drill_map(
 /// (empty `component`) is never attributed.
 fn summarize_hooks(component_name: &str, module: &ModuleInfo) -> ReactHookSummary {
     let mut summary = ReactHookSummary::default();
-    for hook in &module.hook_uses {
+    for hook in module.hook_uses() {
         if hook.component != component_name {
             continue;
         }
@@ -332,6 +332,7 @@ fn summarize_hooks(component_name: &str, module: &ModuleInfo) -> ReactHookSummar
             HookUseKind::UseEffect => summary.effect = summary.effect.saturating_add(1),
             HookUseKind::UseMemo => summary.memo = summary.memo.saturating_add(1),
             HookUseKind::UseCallback => summary.callback = summary.callback.saturating_add(1),
+            HookUseKind::Builtin => summary.builtin = summary.builtin.saturating_add(1),
             HookUseKind::Custom => summary.custom = summary.custom.saturating_add(1),
         }
     }

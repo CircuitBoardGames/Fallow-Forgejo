@@ -41,8 +41,8 @@ use std::path::Path;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use fallow_types::extract::{
-    AngularComponentSelector, ExportName, ImportedName, ModuleInfo,
-    has_dynamic_custom_element_render,
+    AngularComponentSelector, ExportInfo, ExportName, ImportedName, ModuleInfo,
+    RegisteredCustomElement, has_dynamic_custom_element_render, new_dynamic_import_member_spans,
 };
 
 use crate::discover::FileId;
@@ -52,7 +52,7 @@ use crate::graph::{
 };
 use crate::resolve::{ResolvedImport, ResolvedModule};
 use crate::results::UnrenderedComponent;
-use crate::suppress::{IssueKind, SuppressionContext};
+use crate::suppress::{Rule, SuppressionContext};
 
 use super::{LineOffsetsMap, byte_offset_to_line_col};
 
@@ -153,7 +153,7 @@ pub fn find_unrendered_components(
         suppressions,
     };
     let mut findings = Vec::new();
-    for module in &graph.modules {
+    for module in graph.modules() {
         let Some(framework) = sfc_framework(&module.path, vue, svelte, astro) else {
             continue;
         };
@@ -196,12 +196,13 @@ fn build_rendered_sfc_used_set(
 /// `unused-file` / `unused-import` owns it.
 fn build_barrel_reexported_sfcs(graph: &ModuleGraph) -> FxHashMap<FileId, FileId> {
     let mut reexported: FxHashMap<FileId, FileId> = FxHashMap::default();
-    for barrel in &graph.modules {
+    for barrel in graph.modules() {
         if !barrel.is_reachable() {
             continue;
         }
         for re in &barrel.re_exports {
-            if re.imported_name == "default" && is_sfc_extension(&graph_path(graph, re.source_file))
+            if re.imported_name(graph) == "default"
+                && is_sfc_extension(&graph_path(graph, re.source_file))
             {
                 reexported.entry(re.source_file).or_insert(barrel.file_id);
             }
@@ -251,13 +252,12 @@ fn evaluate_unrendered_sfc(
     // A component file has no explicit default-export statement; the finding
     // anchors at the file head (line 1), so honor both a line-1 inline
     // suppression and a file-level suppression.
-    if scan.suppressions.is_suppressed(
-        module.file_id,
-        COMPONENT_LINE,
-        IssueKind::UnrenderedComponent,
-    ) || scan
+    if scan
         .suppressions
-        .is_file_suppressed(module.file_id, IssueKind::UnrenderedComponent)
+        .is_suppressed(module.file_id, COMPONENT_LINE, Rule::UnrenderedComponent)
+        || scan
+            .suppressions
+            .is_file_suppressed(module.file_id, Rule::UnrenderedComponent)
     {
         return None;
     }
@@ -267,7 +267,7 @@ fn evaluate_unrendered_sfc(
     // `path`), so JSON consumers never see a machine-specific absolute path.
     let reachable_via = scan
         .graph
-        .modules
+        .modules()
         .get(barrel_id.0 as usize)
         .map(|b| b.path.clone());
     Some(UnrenderedComponent {
@@ -297,11 +297,11 @@ fn credit_static_import(
     let is_auto_import = import.target.is_synthetic_auto_import();
     let is_referenced = referenced
         .iter()
-        .any(|name| name == &import.info.local_name);
+        .any(|name| name == import.info.local_name());
     if !is_auto_import && !is_referenced {
         return;
     }
-    match &import.info.imported_name {
+    match import.info.imported_name() {
         ImportedName::Named(name) => credit_rendered_sfc_chain(graph, target, name, used),
         ImportedName::Default => credit_rendered_sfc_chain(graph, target, "default", used),
         ImportedName::SideEffect => {
@@ -379,10 +379,9 @@ fn sfc_default_origin(graph: &ModuleGraph, binding: EffectiveExportBinding) -> O
 
 fn graph_path(graph: &ModuleGraph, file_id: FileId) -> std::path::PathBuf {
     graph
-        .modules
+        .modules()
         .get(file_id.0 as usize)
-        .map(|m| m.path.clone())
-        .unwrap_or_default()
+        .map_or_default(|m| m.path.clone())
 }
 
 /// SFC bindings effectively exposed by a non-private package entry point.
@@ -507,11 +506,11 @@ pub fn find_unrendered_angular_components(
 /// imperative renders (`document.createElement` / `customElements.get`) credit the
 /// tag as rendered. Accepts the false-negative on internal-dead elements inside
 /// published packages (the panel's explicit trade-off).
-#[must_use]
 /// Inputs for the Lit unrendered custom-element pass. Bundled into a struct to
 /// stay within the unit-interfacing ceiling, mirroring [`AngularUnrenderedScan`].
 pub struct LitUnrenderedInput<'a> {
     pub graph: &'a ModuleGraph,
+    pub resolved_modules: &'a [ResolvedModule],
     pub modules: &'a [ModuleInfo],
     pub declared_deps: &'a FxHashSet<String>,
     pub public_api_entry_points: &'a FxHashSet<FileId>,
@@ -520,13 +519,12 @@ pub struct LitUnrenderedInput<'a> {
     pub root: &'a Path,
 }
 
+#[must_use]
 pub fn find_unrendered_lit_elements(input: &LitUnrenderedInput<'_>) -> Vec<UnrenderedComponent> {
     let graph = input.graph;
     let modules = input.modules;
     let declared_deps = input.declared_deps;
     let public_api_entry_points = input.public_api_entry_points;
-    let line_offsets_by_file = input.line_offsets_by_file;
-    let suppressions = input.suppressions;
     let root = input.root;
 
     if !has_lit_dependency(declared_deps) {
@@ -544,15 +542,19 @@ pub fn find_unrendered_lit_elements(input: &LitUnrenderedInput<'_>) -> Vec<Unren
     // consumer. Reuses the same sets as the SFC / Angular arms.
     let public_api = public_api_reexported_files(graph, public_api_entry_points);
 
+    // Built lazily on the first non-abstained element missing from `rendered_tags`,
+    // so published Lit libraries and template-only apps pay no scan cost.
+    let mut instantiation_index: Option<LitInstantiationIndex<'_>> = None;
+
     let mut findings = Vec::new();
-    for node in &graph.modules {
+    for node in graph.modules() {
         if !node.is_reachable() || node.is_entry_point() {
             continue;
         }
         let Some(module) = modules_by_id.get(&node.file_id).copied() else {
             continue;
         };
-        if module.registered_custom_elements.is_empty() {
+        if module.registered_custom_elements().is_empty() {
             continue;
         }
         if public_api.contains(&node.file_id) || public_api_entry_points.contains(&node.file_id) {
@@ -568,30 +570,402 @@ pub fn find_unrendered_lit_elements(input: &LitUnrenderedInput<'_>) -> Vec<Unren
         if is_tooling_rendered_anchor(rel) {
             continue;
         }
-        for reg in &module.registered_custom_elements {
-            if rendered_tags.contains(reg.tag.as_str()) {
-                continue;
-            }
-            let (line, col) =
-                byte_offset_to_line_col(line_offsets_by_file, node.file_id, reg.span_start);
-            if suppressions.is_suppressed(node.file_id, line, IssueKind::UnrenderedComponent)
-                || suppressions.is_file_suppressed(node.file_id, IssueKind::UnrenderedComponent)
-            {
-                continue;
-            }
-            findings.push(UnrenderedComponent {
-                path: node.path.clone(),
-                // Render the TAG: it is the user's mental model and the searchable
-                // artifact, not the file stem.
-                component_name: reg.tag.clone(),
-                framework: "lit".to_string(),
-                reachable_via: None,
-                line,
-                col,
-            });
+        findings.extend(collect_module_lit_findings(
+            input,
+            node,
+            module,
+            &rendered_tags,
+            &modules_by_id,
+            &mut instantiation_index,
+        ));
+    }
+    findings
+}
+
+fn collect_module_lit_findings<'a>(
+    input: &LitUnrenderedInput<'a>,
+    node: &ModuleNode,
+    module: &'a ModuleInfo,
+    rendered_tags: &FxHashSet<&str>,
+    modules_by_id: &FxHashMap<FileId, &'a ModuleInfo>,
+    instantiation_index: &mut Option<LitInstantiationIndex<'a>>,
+) -> Vec<UnrenderedComponent> {
+    let mut findings = Vec::new();
+    for reg in module.registered_custom_elements() {
+        if rendered_tags.contains(reg.tag.as_str()) {
+            continue;
+        }
+        let index = instantiation_index.get_or_insert_with(|| {
+            LitInstantiationIndex::build(input.graph, input.resolved_modules, modules_by_id)
+        });
+        if index.is_registered_element_instantiated(input.graph, node.file_id, reg, modules_by_id) {
+            continue;
+        }
+        if let Some(finding) =
+            build_lit_unrendered_finding(node, reg, input.line_offsets_by_file, input.suppressions)
+        {
+            findings.push(finding);
         }
     }
     findings
+}
+
+fn build_lit_unrendered_finding(
+    node: &ModuleNode,
+    reg: &RegisteredCustomElement,
+    line_offsets_by_file: &LineOffsetsMap<'_>,
+    suppressions: &SuppressionContext<'_>,
+) -> Option<UnrenderedComponent> {
+    let (line, col) = byte_offset_to_line_col(line_offsets_by_file, node.file_id, reg.span_start);
+    if suppressions.is_suppressed(node.file_id, line, Rule::UnrenderedComponent)
+        || suppressions.is_file_suppressed(node.file_id, Rule::UnrenderedComponent)
+    {
+        return None;
+    }
+    Some(UnrenderedComponent {
+        path: node.path.clone(),
+        // Render the TAG: it is the user's mental model and the searchable
+        // artifact, not the file stem.
+        component_name: reg.tag.clone(),
+        framework: "lit".to_string(),
+        reachable_via: None,
+        line,
+        col,
+    })
+}
+
+/// Canonical identity of a Lit custom-element class in its declaring module.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum InstantiatedLitClass<'a> {
+    /// A named class declaration inside its declaring file.
+    Local(FileId, &'a str),
+    /// An anonymous `export default class extends LitElement {}` inside its declaring file.
+    AnonymousDefault(FileId),
+}
+
+/// Lazy index of classes constructed with `new` in reachable modules, plus
+/// memoized export-binding resolution for cross-file `customElements.define`.
+struct LitInstantiationIndex<'a> {
+    resolved_by_id: FxHashMap<FileId, &'a ResolvedModule>,
+    instantiated: FxHashSet<InstantiatedLitClass<'a>>,
+    binding_cache: FxHashMap<EffectiveExportBinding, Option<InstantiatedLitClass<'a>>>,
+}
+
+impl<'a> LitInstantiationIndex<'a> {
+    fn build(
+        graph: &ModuleGraph,
+        resolved_modules: &'a [ResolvedModule],
+        modules_by_id: &FxHashMap<FileId, &'a ModuleInfo>,
+    ) -> Self {
+        let resolved_by_id: FxHashMap<FileId, &'a ResolvedModule> =
+            resolved_modules.iter().map(|m| (m.file_id, m)).collect();
+        let mut index = Self {
+            resolved_by_id,
+            instantiated: FxHashSet::default(),
+            binding_cache: FxHashMap::default(),
+        };
+        for resolved in resolved_modules {
+            if !graph
+                .module(resolved.file_id)
+                .is_some_and(ModuleNode::is_reachable)
+            {
+                continue;
+            }
+            let Some(module) = modules_by_id.get(&resolved.file_id).copied() else {
+                continue;
+            };
+            index.record_new_dynamic_import_members(graph, resolved, module, modules_by_id);
+            index.record_module_new_callees(graph, resolved, module, modules_by_id);
+        }
+        index
+    }
+
+    fn record_new_dynamic_import_members(
+        &mut self,
+        graph: &ModuleGraph,
+        resolved: &ResolvedModule,
+        module: &ModuleInfo,
+        modules_by_id: &FxHashMap<FileId, &'a ModuleInfo>,
+    ) {
+        let mut spans = new_dynamic_import_member_spans(module).peekable();
+        if spans.peek().is_none() {
+            return;
+        }
+        let span_set: FxHashSet<u32> = spans.collect();
+        for import in &resolved.resolved_dynamic_imports {
+            if !span_set.contains(&import.info.span.start) {
+                continue;
+            }
+            if let Some(binding) = resolve_import_value_binding(graph, import) {
+                self.insert_binding_class(graph, modules_by_id, binding);
+            }
+        }
+    }
+
+    fn record_module_new_callees(
+        &mut self,
+        graph: &ModuleGraph,
+        resolved: &'a ResolvedModule,
+        module: &'a ModuleInfo,
+        modules_by_id: &FxHashMap<FileId, &'a ModuleInfo>,
+    ) {
+        if !module.callee_uses.iter().any(|u| u.is_new) {
+            return;
+        }
+        let imports_by_local = index_active_value_imports(resolved);
+        for callee_use in module.callee_uses.iter().filter(|u| u.is_new) {
+            let callee_path = callee_use.callee_path.as_str();
+            if let Some((root, member_path)) = callee_path.split_once('.') {
+                self.record_member_new_callee(
+                    graph,
+                    &imports_by_local,
+                    root,
+                    member_path,
+                    modules_by_id,
+                );
+            } else {
+                self.record_ident_new_callee(
+                    graph,
+                    resolved.file_id,
+                    &imports_by_local,
+                    callee_path,
+                    modules_by_id,
+                );
+            }
+        }
+    }
+
+    fn record_member_new_callee(
+        &mut self,
+        graph: &ModuleGraph,
+        imports_by_local: &FxHashMap<&str, Vec<(&ResolvedImport, bool)>>,
+        root: &str,
+        member_path: &str,
+        modules_by_id: &FxHashMap<FileId, &'a ModuleInfo>,
+    ) {
+        let Some(entries) = imports_by_local.get(root) else {
+            return;
+        };
+        for &(import, _) in entries {
+            if let Some(binding) = resolve_member_path_value_binding(graph, import, member_path) {
+                self.insert_binding_class(graph, modules_by_id, binding);
+            }
+        }
+    }
+
+    fn record_ident_new_callee(
+        &mut self,
+        graph: &ModuleGraph,
+        file_id: FileId,
+        imports_by_local: &FxHashMap<&str, Vec<(&ResolvedImport, bool)>>,
+        callee_path: &'a str,
+        modules_by_id: &FxHashMap<FileId, &'a ModuleInfo>,
+    ) {
+        let mut matched_static_esm = false;
+        if let Some(entries) = imports_by_local.get(callee_path) {
+            for &(import, is_static_esm) in entries {
+                matched_static_esm |= is_static_esm;
+                if let Some(binding) = resolve_import_value_binding(graph, import) {
+                    self.insert_binding_class(graph, modules_by_id, binding);
+                }
+            }
+        }
+        // Only a top-level static ES import forbids a module-level local
+        // class with the same name; block-scoped `import()` / `require()`
+        // can legally coexist with a local custom-element class.
+        if !matched_static_esm {
+            self.instantiated
+                .insert(InstantiatedLitClass::Local(file_id, callee_path));
+        }
+    }
+
+    fn insert_binding_class(
+        &mut self,
+        graph: &ModuleGraph,
+        modules_by_id: &FxHashMap<FileId, &'a ModuleInfo>,
+        binding: EffectiveExportBinding,
+    ) {
+        if let Some(class) = self.binding_to_instantiated_class(graph, modules_by_id, binding) {
+            self.instantiated.insert(class);
+        }
+    }
+
+    fn binding_to_instantiated_class(
+        &mut self,
+        graph: &ModuleGraph,
+        modules_by_id: &FxHashMap<FileId, &'a ModuleInfo>,
+        binding: EffectiveExportBinding,
+    ) -> Option<InstantiatedLitClass<'a>> {
+        if let Some(&cached) = self.binding_cache.get(&binding) {
+            return cached;
+        }
+        let result = resolve_binding_to_instantiated_class(graph, modules_by_id, binding);
+        self.binding_cache.insert(binding, result);
+        result
+    }
+
+    fn is_registered_element_instantiated(
+        &mut self,
+        graph: &ModuleGraph,
+        file_id: FileId,
+        reg: &RegisteredCustomElement,
+        modules_by_id: &FxHashMap<FileId, &'a ModuleInfo>,
+    ) -> bool {
+        if reg.class_local_name.is_empty() {
+            return self
+                .instantiated
+                .contains(&InstantiatedLitClass::AnonymousDefault(file_id));
+        }
+        if self.instantiated.contains(&InstantiatedLitClass::Local(
+            file_id,
+            reg.class_local_name.as_str(),
+        )) {
+            return true;
+        }
+        let Some(resolved) = self.resolved_by_id.get(&file_id).copied() else {
+            return false;
+        };
+        let local_name = reg.class_local_name.as_str();
+        let matching_imports = resolved
+            .resolved_imports
+            .iter()
+            .filter(|import| {
+                !import.info.is_type_only
+                    && import.info.local_name() == local_name
+                    && !resolved.unused_import_bindings.contains(local_name)
+            })
+            .chain(resolved.resolved_dynamic_imports.iter().filter(|import| {
+                !import.info.is_type_only && import.info.local_name() == local_name
+            }));
+        for import in matching_imports {
+            if let Some(binding) = resolve_import_value_binding(graph, import)
+                && let Some(class) =
+                    self.binding_to_instantiated_class(graph, modules_by_id, binding)
+                && self.instantiated.contains(&class)
+            {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+/// Group a module's active non-type-only imports by local binding name, tagging
+/// whether each entry is a top-level static ES import (`true`) or a `require()`
+/// / dynamic `import()` (`false`).
+fn index_active_value_imports(
+    resolved: &ResolvedModule,
+) -> FxHashMap<&str, Vec<(&ResolvedImport, bool)>> {
+    let mut by_local: FxHashMap<&str, Vec<(&ResolvedImport, bool)>> = FxHashMap::default();
+    for import in &resolved.resolved_imports {
+        let local = import.info.local_name();
+        if import.info.is_type_only
+            || local.is_empty()
+            || resolved.unused_import_bindings.contains(local)
+        {
+            continue;
+        }
+        let is_static_esm = !import.target.is_commonjs_require();
+        by_local
+            .entry(local)
+            .or_default()
+            .push((import, is_static_esm));
+    }
+    for import in &resolved.resolved_dynamic_imports {
+        let local = import.info.local_name();
+        if import.info.is_type_only || local.is_empty() {
+            continue;
+        }
+        by_local.entry(local).or_default().push((import, false));
+    }
+    by_local
+}
+
+fn resolve_import_value_binding(
+    graph: &ModuleGraph,
+    import: &ResolvedImport,
+) -> Option<EffectiveExportBinding> {
+    let target = import.target.internal_file_id()?;
+    let name = match import.info.imported_name() {
+        ImportedName::Named(name) => name,
+        ImportedName::Default | ImportedName::Namespace => "default",
+        ImportedName::SideEffect => return None,
+    };
+    match graph.resolve_export(target, name, ExportNamespace::Value) {
+        EffectiveExportResolution::Unique(binding) => Some(binding),
+        EffectiveExportResolution::Missing | EffectiveExportResolution::Ambiguous => None,
+    }
+}
+
+fn resolve_member_path_value_binding(
+    graph: &ModuleGraph,
+    import: &ResolvedImport,
+    member_path: &str,
+) -> Option<EffectiveExportBinding> {
+    let target = import.target.internal_file_id()?;
+    let mut current_file = match import.info.imported_name() {
+        ImportedName::Namespace => target,
+        ImportedName::Named(name) => resolve_namespace_source(graph, target, name)?,
+        ImportedName::Default => resolve_namespace_source(graph, target, "default")?,
+        ImportedName::SideEffect => return None,
+    };
+
+    let mut segments = member_path.split('.').peekable();
+    while let Some(segment) = segments.next() {
+        let EffectiveExportResolution::Unique(binding) =
+            graph.resolve_export(current_file, segment, ExportNamespace::Value)
+        else {
+            return None;
+        };
+        if segments.peek().is_none() {
+            return Some(binding);
+        }
+        current_file = binding.namespace_source()?;
+    }
+    None
+}
+
+fn resolve_namespace_source(graph: &ModuleGraph, file_id: FileId, name: &str) -> Option<FileId> {
+    match graph.resolve_export(file_id, name, ExportNamespace::Value) {
+        EffectiveExportResolution::Unique(binding) => binding.namespace_source(),
+        EffectiveExportResolution::Missing | EffectiveExportResolution::Ambiguous => None,
+    }
+}
+
+fn resolve_binding_to_instantiated_class<'a>(
+    graph: &ModuleGraph,
+    modules_by_id: &FxHashMap<FileId, &'a ModuleInfo>,
+    binding: EffectiveExportBinding,
+) -> Option<InstantiatedLitClass<'a>> {
+    let origin_file = binding.origin_file();
+    let origin_module = modules_by_id.get(&origin_file).copied()?;
+    for export in origin_module.exports.iter() {
+        if export.is_type_only() {
+            continue;
+        }
+        let export_name = match &export.name {
+            ExportName::Named(name) => name.as_str(),
+            ExportName::Default => "default",
+        };
+        if matches!(
+            graph.resolve_export(origin_file, export_name, ExportNamespace::Value),
+            EffectiveExportResolution::Unique(resolved) if resolved == binding
+        ) {
+            return Some(match export_local_name(export) {
+                Some(local) => InstantiatedLitClass::Local(origin_file, local),
+                None => InstantiatedLitClass::AnonymousDefault(origin_file),
+            });
+        }
+    }
+    None
+}
+
+fn export_local_name(export: &ExportInfo) -> Option<&str> {
+    match (export.local_name(), &export.name) {
+        (Some(local), _) => Some(local),
+        (None, ExportName::Named(name)) => Some(name.as_str()),
+        (None, ExportName::Default) => None,
+    }
 }
 
 fn has_lit_dependency(declared_deps: &FxHashSet<String>) -> bool {
@@ -609,7 +983,7 @@ fn rendered_custom_element_tags(modules: &[ModuleInfo]) -> Option<FxHashSet<&str
         if has_dynamic_custom_element_render(module) {
             return None;
         }
-        for tag in &module.used_custom_element_tags {
+        for tag in module.used_custom_element_tags() {
             rendered_tags.insert(tag.as_str());
         }
     }
@@ -660,14 +1034,13 @@ fn collect_unrendered_angular_component_findings(
 ) -> Vec<UnrenderedComponent> {
     // Pass 2: emit.
     //
-    // Unlike the Vue/Svelte arm, an entry-point component is NOT skipped here: the
-    // Angular plugin blanket-marks every `src/app/**/*.component.ts` as an entry
-    // point (Angular's DI/module graph is not import-traceable), so skipping entry
-    // points would make the rule never fire. Render-equivalence is established by
-    // the selector-used / route / bootstrap / dynamic / public-API abstains
-    // instead. A component not reachable at all is left to `unused-file`.
+    // Unlike the Vue/Svelte arm, an entry-point component is NOT skipped here: a
+    // user `entry` glob can mark a component as an entry point without proving a
+    // template renders it. Render-equivalence is established by the
+    // selector-used / route / bootstrap / dynamic / public-API abstains instead.
+    // A component not reachable at all is left to `unused-file`.
     let mut findings = Vec::new();
-    for node in &scan.graph.modules {
+    for node in scan.graph.modules() {
         let Some(module) = angular_component_scan_target(
             node,
             scan.modules_by_id,
@@ -699,7 +1072,7 @@ fn angular_component_scan_target<'a>(
         return None;
     }
     let module = modules_by_id.get(&node.file_id).copied()?;
-    if module.angular_component_selectors.is_empty() {
+    if module.angular_component_selectors().is_empty() {
         return None;
     }
     if public_api.contains(&node.file_id) || public_api_entry_points.contains(&node.file_id) {
@@ -722,13 +1095,13 @@ fn build_angular_render_signals(modules: &[ModuleInfo]) -> Option<AngularRenderS
     let mut used_selectors: FxHashSet<String> = FxHashSet::default();
     let mut entry_classes: FxHashSet<&str> = FxHashSet::default();
     for module in modules {
-        for selector in &module.angular_used_selectors {
+        for selector in module.angular_used_selectors() {
             used_selectors.insert(selector.clone());
         }
-        for class_name in &module.angular_entry_component_refs {
+        for class_name in module.angular_entry_component_refs() {
             entry_classes.insert(class_name.as_str());
         }
-        if module.has_dynamic_component_render {
+        if module.has_dynamic_component_render() {
             return None;
         }
     }
@@ -762,7 +1135,7 @@ fn emit_angular_component_findings(
     // import, the dead case this rule catches), so a referenced NAMED export does
     // NOT suppress it; only the default-export signal does.
     let default_export_referenced = angular_default_export_referenced(node);
-    for component in &module.angular_component_selectors {
+    for component in module.angular_component_selectors() {
         if angular_component_render_abstains(component, signals, default_export_referenced) {
             continue;
         }
@@ -817,8 +1190,8 @@ fn angular_component_suppressed(
     file_id: FileId,
     line: u32,
 ) -> bool {
-    suppressions.is_suppressed(file_id, line, IssueKind::UnrenderedComponent)
-        || suppressions.is_file_suppressed(file_id, IssueKind::UnrenderedComponent)
+    suppressions.is_suppressed(file_id, line, Rule::UnrenderedComponent)
+        || suppressions.is_file_suppressed(file_id, Rule::UnrenderedComponent)
 }
 
 fn build_angular_unrendered_component(
@@ -882,16 +1255,11 @@ mod tests {
 
     fn import_widget(target: ResolveResult) -> ResolvedImport {
         ResolvedImport {
-            info: ImportInfo {
-                source: "virtual:auto-import:Widget".to_string(),
-                imported_name: ImportedName::Default,
-                local_name: "Widget".to_string(),
-                is_type_only: false,
-                is_type_only_star: false,
-                from_style: false,
-                span: Span::default(),
-                source_span: Span::default(),
-            },
+            info: ImportInfo::new(
+                "virtual:auto-import:Widget".to_string(),
+                ImportedName::Default,
+                "Widget".to_string(),
+            ),
             target,
         }
     }
@@ -906,6 +1274,8 @@ mod tests {
                 span: Span::default(),
                 statement_span: Span::new(0, 0),
                 source_span: Span::new(0, 0),
+                visibility: fallow_types::extract::VisibilityTag::None,
+                expected_unused_reason: None,
             },
             target: ResolveResult::InternalModule(FileId(1)),
         }

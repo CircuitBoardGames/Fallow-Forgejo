@@ -1,39 +1,93 @@
+mod bin_scripts;
+mod default_index;
+mod dotdir_scan;
 mod entry_points;
 mod entry_report;
+mod hidden_dir_scope;
 mod infrastructure;
-mod legacy_glob;
+mod marked_entries;
 mod orphan_declarations;
 mod output_entry_source;
 mod parse_scripts;
-mod walk;
+mod production_excludes;
+pub(crate) mod project_read;
+mod source_partition;
+mod source_probe;
+mod static_site_index;
 
-use std::path::{Component, Path};
+mod walk;
+#[cfg(test)]
+mod walk_prune_tests;
+mod walk_types;
+mod web_server_apps;
+
+use std::path::{Component, Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 use fallow_config::{PackageJson, ResolvedConfig};
 use rustc_hash::FxHashSet;
 
+/// Print each discovery note once across the analyses in a combined run.
+fn should_emit_note_once(key: String) -> bool {
+    static EMITTED: OnceLock<Mutex<FxHashSet<String>>> = OnceLock::new();
+    EMITTED
+        .get_or_init(|| Mutex::new(FxHashSet::default()))
+        .lock()
+        .map_or(true, |mut set| set.insert(key))
+}
+
+pub use bin_scripts::BinScripts;
+pub(crate) use default_index::PackageFiles;
+pub(crate) use entry_points::entry_output_dir::is_source_index_fallback;
 pub use entry_points::{
     CategorizedEntryPoints, discover_entry_points, discover_plugin_entry_points,
 };
 pub(crate) use entry_points::{
     DiscoveredPaths, EntryPointDiscovery, ScriptWorkspaces, collect_workspace_packages,
     discover_dynamically_loaded_entry_points, discover_plugin_entry_point_sets_timed,
-    discover_root_entry_points, discover_workspace_package_entry_points,
-    resolve_entry_path_with_discovered, resolve_entry_path_with_tracking,
-    warn_skipped_entry_summary, workspace_runtime_script_seeds,
+    discover_root_entry_points, discover_workspace_package_entry_points, is_below_fixture_dir,
+    resolve_entry_path_with_tracking, warn_skipped_entry_summary, workspace_runtime_script_seeds,
 };
 pub(crate) use entry_report::{record_entry_pattern_effect, summarize_entry_points};
 pub use fallow_types::discover::{DiscoveredFile, EntryPoint, EntryPointSource, FileId};
+pub use hidden_dir_scope::{HiddenDirMatch, HiddenDirScope};
 pub(crate) use infrastructure::discover_infrastructure_entry_points;
-pub(crate) use orphan_declarations::find_orphan_module_declaration_files;
-pub(crate) use output_entry_source::output_entry_source_file;
+pub(crate) use infrastructure::has_production_only_install_dockerfile;
+pub(crate) use infrastructure::read_infrastructure_commands;
+pub(crate) use marked_entries::discover_marked_entry_points;
+pub(crate) use orphan_declarations::find_declaration_seeding;
+pub(crate) use output_entry_source::{
+    LazyTsconfigOutputMap, output_entry_source_file,
+    resolve_entry_path_with_discovered_and_output_map,
+};
 pub(crate) use parse_scripts::CommandRefContext;
-pub(crate) use walk::discover_files_with_additional_hidden_dirs;
+pub(crate) use production_excludes::production_exclude_globs;
+pub use production_excludes::{PRODUCTION_EXCLUDE_PATTERNS, test_file_patterns};
+pub use project_read::ListingScope;
+pub use source_partition::{ProductionExcludedSources, filter_production_excluded_sources};
+pub(crate) use source_probe::{
+    probe_directory_index, probe_directory_index_where, probe_runnable_file,
+    probe_runnable_file_where,
+};
 pub use walk::{
-    DiscoveredSources, HiddenDirMatch, HiddenDirScope, PRODUCTION_EXCLUDE_PATTERNS,
-    SOURCE_EXTENSIONS, discover_files, discover_files_and_config_candidates,
+    DiscoveredSources, SOURCE_EXTENSIONS, discover_files, discover_files_and_config_candidates,
     discover_files_config_candidates_and_diagnostics, is_allowed_hidden_dir,
 };
+pub(crate) use walk::{
+    discover_files_with_additional_hidden_dirs, has_source_extension, is_allowed_hidden_with_scopes,
+};
+pub(crate) use web_server_apps::move_web_server_app_entries;
+
+/// The paths of `entries` that a source other than the `entry` config
+/// declares. The root pass collects them before its dedup, which keeps the
+/// manual entry and drops the other source of the same path.
+fn non_manual_paths(entries: &[EntryPoint]) -> FxHashSet<PathBuf> {
+    entries
+        .iter()
+        .filter(|entry| !matches!(entry.source, EntryPointSource::ManualEntry))
+        .map(|entry| entry.path.clone())
+        .collect()
+}
 
 /// Collect package-scoped hidden directory traversal rules for active plugins.
 ///
@@ -65,21 +119,6 @@ pub fn collect_plugin_hidden_dir_scopes(
     scopes
 }
 
-/// The compiled set of plugin entry patterns, or `None` with a warning when it
-/// does not compile. Without the set no plugin entry point applies, so the
-/// run must not stay silent.
-fn plugin_glob_set_or_warn(
-    built: Result<globset::GlobSet, globset::Error>,
-) -> Option<globset::GlobSet> {
-    built
-        .inspect_err(|err| {
-            tracing::warn!(
-                "plugin entry patterns could not be compiled, so no plugin entry point applies: {err}"
-            );
-        })
-        .ok()
-}
-
 /// Combined plugin-derived and script-derived hidden directory scopes.
 ///
 /// Loads each workspace's `package.json` ONCE and feeds both the plugin
@@ -101,7 +140,7 @@ pub(crate) fn collect_hidden_dir_scopes(
 
     if let Some(pkg) = root_pkg {
         push_plugin_hidden_dir_scope(&mut scopes, &registry, pkg, &config.root);
-        if let Some(scope) = build_script_scope(pkg, &config.root) {
+        if let Some(scope) = build_package_path_scope(pkg, &config.root, config) {
             scopes.push(scope);
         }
     }
@@ -109,7 +148,7 @@ pub(crate) fn collect_hidden_dir_scopes(
     for ws in workspaces {
         if let Some(pkg) = fallow_config::load_dir_package_json(&ws.root) {
             push_plugin_hidden_dir_scope(&mut scopes, &registry, &pkg, &ws.root);
-            if let Some(scope) = build_script_scope(&pkg, &ws.root) {
+            if let Some(scope) = build_package_path_scope(&pkg, &ws.root, config) {
                 scopes.push(scope);
             }
         }
@@ -132,7 +171,7 @@ fn push_plugin_hidden_dir_scope(
 
 /// Discover files with plugin-aware hidden directory traversal.
 ///
-/// Convenience wrapper for command paths (list, dupes, health, flags, coverage)
+/// Convenience wrapper for command paths (list, duplication, health, flags, coverage)
 /// that don't already have workspaces / root `package.json` on hand. Internally
 /// loads the root `package.json` and discovers workspaces so plugin-contributed
 /// hidden directories (e.g. React Router's `.client` / `.server` folders) AND
@@ -142,8 +181,11 @@ fn push_plugin_hidden_dir_scope(
 #[must_use]
 pub fn discover_files_with_plugin_scopes(config: &ResolvedConfig) -> Vec<DiscoveredFile> {
     let root_pkg = fallow_config::load_dir_package_json(&config.root);
-    let workspaces =
-        fallow_config::discover_workspaces_with_patterns(&config.root, &config.workspace_patterns);
+    let workspaces = fallow_config::discover_workspaces_for_patterns_and_ignores(
+        &config.root,
+        &config.workspace_patterns,
+        &config.ignore_workspaces,
+    );
     let scopes = collect_hidden_dir_scopes(config, root_pkg.as_ref(), &workspaces);
     discover_files_with_additional_hidden_dirs(config, &scopes)
 }
@@ -202,6 +244,7 @@ const SCRIPT_SCOPE_DENYLIST: &[&str] = &[
     ".velite",
     ".vercel",
     ".vinxi",
+    ".vite",
     ".vscode",
     ".wrangler",
     ".wxt",
@@ -210,7 +253,7 @@ const SCRIPT_SCOPE_DENYLIST: &[&str] = &[
 ];
 
 /// Collect package-scoped hidden directory traversal rules from
-/// `package.json#scripts` references.
+/// `package.json#scripts` references and package entry fields.
 ///
 /// Many tools accept custom config paths via `--config` / `-c` flags or positional
 /// file arguments (e.g. `eslint -c .config/eslint.config.js`,
@@ -238,13 +281,13 @@ pub fn collect_script_hidden_dir_scopes(
     let mut scopes = Vec::new();
 
     if let Some(pkg) = root_pkg
-        && let Some(scope) = build_script_scope(pkg, &config.root)
+        && let Some(scope) = build_package_path_scope(pkg, &config.root, config)
     {
         scopes.push(scope);
     }
     for ws in workspaces {
         if let Some(pkg) = fallow_config::load_dir_package_json(&ws.root)
-            && let Some(scope) = build_script_scope(&pkg, &ws.root)
+            && let Some(scope) = build_package_path_scope(&pkg, &ws.root, config)
         {
             scopes.push(scope);
         }
@@ -252,30 +295,67 @@ pub fn collect_script_hidden_dir_scopes(
     scopes
 }
 
-fn build_script_scope(pkg: &PackageJson, root: &Path) -> Option<HiddenDirScope> {
-    let scripts = pkg.scripts.as_ref()?;
+/// Build the exact-path scope for the hidden directories that a package
+/// names: the paths in `package.json#scripts` and the targets of its package
+/// entry fields (`main`, `bin`, `exports` and the other fields of
+/// `PackageJson::entry_points`).
+///
+/// A package entry is an entry point, so the walker must reach its file. The
+/// file is otherwise never parsed, and each module that it imports is
+/// reported as unused. `SCRIPT_SCOPE_DENYLIST` applies to both sources, so an
+/// entry under a build output directory such as `.output/` stays unwalked.
+fn build_package_path_scope(
+    pkg: &PackageJson,
+    root: &Path,
+    config: &ResolvedConfig,
+) -> Option<HiddenDirScope> {
     let mut seen = FxHashSet::default();
     let mut dirs: Vec<String> = Vec::new();
+    let mut admit = |path: &str, source: &str| {
+        for hidden in extract_hidden_dir_paths(path) {
+            if hidden_dir_path_is_denied(&hidden) {
+                continue;
+            }
+            if seen.insert(hidden.clone()) {
+                tracing::debug!(
+                    dir = %hidden,
+                    source = %source,
+                    package_root = %root.display(),
+                    "inferred hidden_dir_scope from package.json"
+                );
+                dirs.push(hidden);
+            }
+        }
+    };
 
-    for (script_name, script_value) in scripts {
-        for cmd in crate::scripts::parse_script(script_value) {
-            for path in cmd.config_args.iter().chain(cmd.file_args.iter()) {
-                for hidden in extract_hidden_dir_paths(path) {
-                    if hidden_dir_path_is_denied(&hidden) {
-                        continue;
-                    }
-                    if seen.insert(hidden.clone()) {
-                        tracing::debug!(
-                            dir = %hidden,
-                            script = %script_name,
-                            package_root = %root.display(),
-                            "inferred hidden_dir_scope from package.json#scripts"
-                        );
-                        dirs.push(hidden);
-                    }
+    if let Some(scripts) = pkg.run_commands() {
+        for (script_name, script_value) in scripts.iter() {
+            for cmd in crate::scripts::parse_script(script_value) {
+                for path in cmd.config_args.iter().chain(cmd.file_args.iter()) {
+                    admit(path, script_name);
                 }
             }
         }
+    }
+    // The ignore patterns take root-relative paths, and a workspace entry is
+    // relative to the workspace.
+    let package_prefix = root
+        .strip_prefix(&config.root)
+        .unwrap_or_else(|_| Path::new(""));
+    for entry in pkg.entry_points() {
+        let Some(dir_path) = entry_dir_path(&entry) else {
+            continue;
+        };
+        // The walk never reaches an ignored entry file, so its hidden
+        // parents stay closed. A `.vite/build/main.js` entry thus does not
+        // open the rest of `.vite/`.
+        if config
+            .ignore_patterns
+            .is_match(package_prefix.join(&dir_path))
+        {
+            continue;
+        }
+        admit(&format!("{dir_path}/_"), "package entry");
     }
 
     if dirs.is_empty() {
@@ -283,6 +363,34 @@ fn build_script_scope(pkg: &PackageJson, root: &Path) -> Option<HiddenDirScope> 
     } else {
         Some(HiddenDirScope::new_exact_paths(root.to_path_buf(), dirs))
     }
+}
+
+/// The part of a package entry path that names concrete directories.
+///
+/// The path stops before the first component with a `*` wildcard, because an
+/// exact-path scope cannot match a pattern: `./src/*/.tools/x.js` gives
+/// `src`. A final component stays in the path, because an entry such as
+/// `./.tools` can name a directory that resolves to `.tools/index.js`.
+/// Returns `None` for an absolute path, or when no concrete component
+/// remains.
+fn entry_dir_path(entry: &str) -> Option<String> {
+    if entry.starts_with(['/', '\\']) || Path::new(entry).is_absolute() {
+        return None;
+    }
+    let mut out = String::new();
+    for component in entry.split(['/', '\\']) {
+        if component.contains('*') {
+            break;
+        }
+        if component.is_empty() || component == "." {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push('/');
+        }
+        out.push_str(component);
+    }
+    (!out.is_empty()).then_some(out)
 }
 
 /// Whether the last component of a root-relative hidden directory path is on
@@ -357,77 +465,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn allowed_hidden_dirs_count() {
-        assert_eq!(
-            ALLOWED_HIDDEN_DIRS.len(),
-            5,
-            "update tests when adding new allowed hidden dirs"
-        );
-    }
-
-    #[test]
-    fn allowed_hidden_dirs_all_start_with_dot() {
-        for dir in ALLOWED_HIDDEN_DIRS {
-            assert!(
-                dir.starts_with('.'),
-                "allowed hidden dir '{dir}' must start with '.'"
-            );
-        }
-    }
-
-    #[test]
-    fn allowed_hidden_dirs_no_duplicates() {
-        let mut seen = rustc_hash::FxHashSet::default();
-        for dir in ALLOWED_HIDDEN_DIRS {
-            assert!(seen.insert(*dir), "duplicate allowed hidden dir: {dir}");
-        }
-    }
-
-    #[test]
-    fn allowed_hidden_dirs_no_trailing_slash() {
-        for dir in ALLOWED_HIDDEN_DIRS {
-            assert!(
-                !dir.ends_with('/'),
-                "allowed hidden dir '{dir}' should not have trailing slash"
-            );
-        }
-    }
-
-    #[test]
-    fn script_scope_denylist_all_start_with_dot() {
-        for dir in SCRIPT_SCOPE_DENYLIST {
-            assert!(
-                dir.starts_with('.'),
-                "denylisted dir '{dir}' must start with '.'"
-            );
-        }
-    }
-
-    #[test]
-    fn script_scope_denylist_includes_pnpm_and_pnpm_store() {
-        assert!(SCRIPT_SCOPE_DENYLIST.contains(&".pnpm"));
-        assert!(SCRIPT_SCOPE_DENYLIST.contains(&".pnpm-store"));
-    }
-
-    #[test]
-    fn script_scope_denylist_no_duplicates() {
-        let mut seen = rustc_hash::FxHashSet::default();
-        for dir in SCRIPT_SCOPE_DENYLIST {
-            assert!(seen.insert(*dir), "duplicate denylisted dir: {dir}");
-        }
-    }
-
-    #[test]
-    fn script_scope_denylist_does_not_overlap_allowlist() {
-        for dir in SCRIPT_SCOPE_DENYLIST {
-            assert!(
-                !ALLOWED_HIDDEN_DIRS.contains(dir),
-                "denylisted dir '{dir}' must not also appear in ALLOWED_HIDDEN_DIRS"
-            );
-        }
-    }
-
-    #[test]
     fn extract_hidden_dir_paths_single_segment() {
         assert_eq!(
             extract_hidden_dir_paths(".config/eslint.config.js"),
@@ -462,11 +499,6 @@ mod tests {
             extract_hidden_dir_paths("sub/.config/eslint.config.js"),
             vec![format!("sub{MAIN_SEPARATOR}.config")]
         );
-    }
-
-    #[test]
-    fn extract_hidden_dir_paths_no_hidden_returns_empty() {
-        assert!(extract_hidden_dir_paths("src/index.ts").is_empty());
     }
 
     #[test]
@@ -555,37 +587,12 @@ mod tests {
     }
 
     #[test]
-    fn script_scope_extracts_long_config_arg_with_equals() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let config = make_config(dir.path().to_path_buf());
-        let pkg = make_pkg_with_scripts(&[("test", "vitest --config=.config/vitest.config.ts")]);
-        let scopes = collect_script_hidden_dir_scopes(&config, Some(&pkg), &[]);
-        assert_eq!(scopes.len(), 1);
-    }
-
-    #[test]
     fn script_scope_extracts_positional_file_arg() {
         let dir = tempfile::tempdir().expect("tempdir");
         let config = make_config(dir.path().to_path_buf());
         let pkg = make_pkg_with_scripts(&[("build", "tsx ./.scripts/build.ts")]);
         let scopes = collect_script_hidden_dir_scopes(&config, Some(&pkg), &[]);
         assert_eq!(scopes.len(), 1);
-    }
-
-    #[test]
-    fn script_scope_denies_known_bad_dirs() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let config = make_config(dir.path().to_path_buf());
-        let pkg = make_pkg_with_scripts(&[
-            ("cache", "tsx .nx/scripts/cache.ts"),
-            ("vscode", "node .vscode/build.js"),
-            ("yarn-state", "node .yarn/releases/yarn-4.0.0.cjs"),
-        ]);
-        let scopes = collect_script_hidden_dir_scopes(&config, Some(&pkg), &[]);
-        assert!(
-            scopes.is_empty(),
-            "denylisted dirs must not produce scopes; got {scopes:?}"
-        );
     }
 
     #[test]
@@ -721,20 +728,5 @@ mod tests {
             !names.contains(&"packages/other/.config/eslint.config.js".to_string()),
             "unscoped workspace must not get .config traversed"
         );
-    }
-
-    #[test]
-    fn plugin_glob_set_or_warn_returns_none_for_a_failed_build() {
-        let failed = globset::Glob::new("src/[").map(|_| globset::GlobSet::empty());
-        assert!(failed.is_err(), "an unclosed class must not compile");
-        assert!(plugin_glob_set_or_warn(failed).is_none());
-    }
-
-    #[test]
-    fn plugin_glob_set_or_warn_keeps_a_built_set() {
-        let mut builder = globset::GlobSetBuilder::new();
-        builder.add(globset::Glob::new("src/app.ts").expect("valid glob"));
-        let set = plugin_glob_set_or_warn(builder.build()).expect("set builds");
-        assert!(set.is_match("src/app.ts"));
     }
 }

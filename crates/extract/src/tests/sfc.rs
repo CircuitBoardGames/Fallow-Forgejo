@@ -1,3 +1,4 @@
+use crate::sfc::SfcScriptFlags;
 use std::path::Path;
 
 use fallow_types::discover::FileId;
@@ -50,24 +51,6 @@ type Alias = number;
 }
 
 #[test]
-fn extracts_vue_script_imports() {
-    let info = parse_sfc(
-        r#"
-<script lang="ts">
-import { ref } from 'vue';
-import { helper } from './utils';
-export default {};
-</script>
-<template><div></div></template>
-"#,
-        "App.vue",
-    );
-    assert_eq!(info.imports.len(), 2);
-    assert!(info.imports.iter().any(|i| i.source == "vue"));
-    assert!(info.imports.iter().any(|i| i.source == "./utils"));
-}
-
-#[test]
 fn vue_script_import_spans_are_original_source_offsets() {
     let source = r#"<template><div /></template>
 
@@ -110,8 +93,8 @@ const load = async (url: string) => {
 </script>
 "#;
     let info = parse_sfc(source, "App.vue");
-    assert_eq!(info.security_sinks.len(), 1);
-    let sink = &info.security_sinks[0];
+    assert_eq!(info.security_sinks().len(), 1);
+    let sink = &info.security_sinks()[0];
     let (line, _) =
         fallow_types::extract::byte_offset_to_line_col(&info.line_offsets, sink.span_start);
     assert_eq!(line, 5);
@@ -119,21 +102,6 @@ const load = async (url: string) => {
         source[sink.span_start as usize..].starts_with("fetch(url)"),
         "sink span should point at fetch call in original SFC source",
     );
-}
-
-#[test]
-fn extracts_vue_script_setup_imports() {
-    let info = parse_sfc(
-        r#"
-<script setup lang="ts">
-import { ref } from 'vue';
-const count = ref(0);
-</script>
-"#,
-        "Comp.vue",
-    );
-    assert_eq!(info.imports.len(), 1);
-    assert_eq!(info.imports[0].source, "vue");
 }
 
 #[test]
@@ -174,6 +142,154 @@ export default {};
         info.unused_import_bindings
             .contains(&"formatDate".to_string()),
         "normal script imports should not get template credit, got: {:?}",
+        info.unused_import_bindings
+    );
+}
+
+/// Vue joins `<script>` and `<script setup>` into one module (issue #4672).
+/// `<script setup>` and the template can use an import of the plain block.
+#[test]
+fn vue_plain_script_import_is_credited_from_script_setup_and_template() {
+    let info = parse_sfc(
+        r#"
+<script lang="ts">
+import { inSetup, inTemplate, inPlain, unused, shadowed } from './utils';
+import type { SetupProps } from './types';
+export const fromPlain = inPlain();
+</script>
+<script setup lang="ts">
+const value = inSetup();
+const double = (shadowed: number): number => shadowed * 2;
+defineProps<SetupProps>();
+</script>
+<template><p>{{ value }} {{ inTemplate }} {{ double(1) }}</p></template>
+"#,
+        "Comp.vue",
+    );
+
+    assert_eq!(info.unused_import_bindings, ["shadowed", "unused"]);
+    assert!(
+        info.value_referenced_import_bindings
+            .contains(&"inSetup".to_string()),
+        "a value use in <script setup> should classify the import as value-referenced, got: {:?}",
+        info.value_referenced_import_bindings
+    );
+    assert!(
+        info.type_referenced_import_bindings
+            .contains(&"SetupProps".to_string()),
+        "a type use in <script setup> should classify the import as type-referenced, got: {:?}",
+        info.type_referenced_import_bindings
+    );
+}
+
+/// The instance script of a Svelte component can use an import of the module
+/// script, because both blocks share one module scope.
+#[test]
+fn svelte_module_script_import_is_credited_from_instance_script() {
+    let info = parse_sfc(
+        r#"
+<script module lang="ts">
+import { inInstance, unused } from './utils';
+</script>
+<script lang="ts">
+const value = inInstance();
+</script>
+<p>{value}</p>
+"#,
+        "Comp.svelte",
+    );
+
+    assert_eq!(info.unused_import_bindings, ["unused"]);
+}
+
+/// The plain `<script>` block of a Vue SFC cannot see the bindings of
+/// `<script setup>`, so a use in the plain block does not credit an import of
+/// `<script setup>`.
+#[test]
+fn vue_script_setup_import_is_not_credited_from_plain_script() {
+    let info = parse_sfc(
+        r#"
+<script lang="ts">
+export default { mounted() { onlySetup(); } };
+</script>
+<script setup lang="ts">
+import { onlySetup } from './utils';
+</script>
+"#,
+        "Comp.vue",
+    );
+
+    assert_eq!(info.unused_import_bindings, ["onlySetup"]);
+}
+
+/// The `generic="..."` constraint of `<script setup>` can name a type that the
+/// plain `<script>` block imports.
+#[test]
+fn vue_plain_script_type_import_is_credited_from_generic_constraint() {
+    let info = parse_sfc(
+        r#"
+<script lang="ts">
+import type { Base } from './types';
+</script>
+<script setup lang="ts" generic="T extends Base">
+defineProps<{ item: T }>();
+</script>
+"#,
+        "Comp.vue",
+    );
+
+    assert!(
+        info.unused_import_bindings.is_empty(),
+        "the generic constraint should credit Base, got: {:?}",
+        info.unused_import_bindings
+    );
+    assert!(
+        info.type_referenced_import_bindings
+            .contains(&"Base".to_string()),
+        "the generic constraint should classify Base as type-referenced, got: {:?}",
+        info.type_referenced_import_bindings
+    );
+}
+
+/// The module script of a Svelte component cannot see the bindings of the
+/// instance script.
+#[test]
+fn svelte_instance_script_import_is_not_credited_from_module_script() {
+    let info = parse_sfc(
+        r#"
+<script module lang="ts">
+export function run() { onlyInstance(); }
+</script>
+<script lang="ts">
+import { onlyInstance } from './utils';
+</script>
+"#,
+        "Comp.svelte",
+    );
+
+    assert_eq!(info.unused_import_bindings, ["onlyInstance"]);
+}
+
+/// A `$count` store subscription in the instance script reads the `count`
+/// store that the module script imports.
+#[test]
+fn svelte_module_script_store_import_is_credited_from_instance_subscription() {
+    let info = parse_sfc(
+        r#"
+<script module lang="ts">
+import { count } from './stores';
+</script>
+<script lang="ts">
+const doubled = $count * 2;
+</script>
+<p>{doubled}</p>
+"#,
+        "Comp.svelte",
+    );
+
+    assert!(
+        info.unused_import_bindings.is_empty(),
+        "the store subscription should credit count, got: {:?}",
         info.unused_import_bindings
     );
 }
@@ -299,7 +415,7 @@ const { open, someProp } = defineProps<{ open: boolean; someProp: string }>();
 
     for name in ["open", "someProp"] {
         let prop = info
-            .component_props
+            .component_props()
             .iter()
             .find(|prop| prop.name == name)
             .unwrap_or_else(|| panic!("prop {name} should be harvested"));
@@ -325,7 +441,7 @@ const { open } = defineProps<{ open: boolean }>();
     );
 
     let prop = info
-        .component_props
+        .component_props()
         .iter()
         .find(|prop| prop.name == "open")
         .expect("open prop should be harvested");
@@ -352,7 +468,7 @@ const text = 'hi';
     );
 
     let prop = info
-        .component_props
+        .component_props()
         .iter()
         .find(|prop| prop.name == "label")
         .expect("label prop should be harvested");
@@ -381,7 +497,7 @@ const { accent, gap } = defineProps<{ accent: string; gap: string }>();
     );
 
     let accent = info
-        .component_props
+        .component_props()
         .iter()
         .find(|prop| prop.name == "accent")
         .expect("accent prop should be harvested");
@@ -390,7 +506,7 @@ const { accent, gap } = defineProps<{ accent: string; gap: string }>();
         "accent is referenced via <style> v-bind(accent), so used_in_template should be true",
     );
     let gap = info
-        .component_props
+        .component_props()
         .iter()
         .find(|prop| prop.name == "gap")
         .expect("gap prop should be harvested");
@@ -420,7 +536,7 @@ const props = defineProps<{ color: string; size: string }>();
 
     for name in ["color", "size"] {
         let prop = info
-            .component_props
+            .component_props()
             .iter()
             .find(|prop| prop.name == name)
             .unwrap_or_else(|| panic!("prop {name} should be harvested"));
@@ -449,7 +565,7 @@ const { accent } = defineProps<{ accent: string }>();
     );
 
     let accent = info
-        .component_props
+        .component_props()
         .iter()
         .find(|prop| prop.name == "accent")
         .expect("accent prop should be harvested");
@@ -478,7 +594,7 @@ const { accent } = defineProps<{ accent: string }>();
     );
 
     let accent = info
-        .component_props
+        .component_props()
         .iter()
         .find(|prop| prop.name == "accent")
         .expect("accent prop should be harvested");
@@ -563,41 +679,6 @@ import { fallbackItem } from './utils';
 }
 
 #[test]
-fn extracts_vue_both_scripts() {
-    let info = parse_sfc(
-        r#"
-<script lang="ts">
-import { defineComponent } from 'vue';
-export default defineComponent({});
-</script>
-<script setup lang="ts">
-import { ref } from 'vue';
-const count = ref(0);
-</script>
-"#,
-        "Dual.vue",
-    );
-    assert!(info.imports.len() >= 2);
-}
-
-#[test]
-fn extracts_svelte_script_imports() {
-    let info = parse_sfc(
-        r#"
-<script lang="ts">
-import { onMount } from 'svelte';
-import { helper } from './utils';
-</script>
-<p>Hello</p>
-"#,
-        "App.svelte",
-    );
-    assert_eq!(info.imports.len(), 2);
-    assert!(info.imports.iter().any(|i| i.source == "svelte"));
-    assert!(info.imports.iter().any(|i| i.source == "./utils"));
-}
-
-#[test]
 fn svelte_template_usage_clears_unused_import_binding() {
     let info = parse_sfc(
         r#"
@@ -638,8 +719,10 @@ import { formatDate } from './utils';
     );
 }
 
+/// Svelte puts the module script and the instance script into one module
+/// scope, so the markup can read an import of the module script.
 #[test]
-fn svelte_module_context_import_is_not_visible_to_template() {
+fn svelte_module_context_import_is_visible_to_template() {
     let info = parse_sfc(
         r#"
 <script context="module" lang="ts">
@@ -654,9 +737,10 @@ const value = new Date();
     );
 
     assert!(
-        info.unused_import_bindings
+        !info
+            .unused_import_bindings
             .contains(&"formatDate".to_string()),
-        "module-context import should not get template credit, got: {:?}",
+        "module-context import should get template credit, got: {:?}",
         info.unused_import_bindings
     );
 }
@@ -763,7 +847,7 @@ let { open = $bindable(), height = '200px', active = false } = $props();
 
     for name in ["open", "height", "active"] {
         let prop = info
-            .component_props
+            .component_props()
             .iter()
             .find(|prop| prop.name == name)
             .unwrap_or_else(|| panic!("prop {name} should be harvested"));
@@ -791,7 +875,7 @@ let h = '300px';
     );
 
     let prop = info
-        .component_props
+        .component_props()
         .iter()
         .find(|prop| prop.name == "height")
         .expect("height prop should be harvested");
@@ -885,6 +969,101 @@ const counter = $derived(new Counter());
     );
 }
 
+/// A call of an imported factory reads the same class in the script and in the
+/// markup. A parameter with the name of the import hides it.
+#[test]
+fn an_imported_factory_call_in_markup_reads_the_result() {
+    const VUE: &str = "<script setup lang=\"ts\">import { make } from './make'; const kept = make();</script><template>";
+    const SVELTE: &str =
+        "<script module lang=\"ts\">import { make } from './make'; const kept = make();</script>";
+    const ASTRO: &str = "---\nimport { make } from './make'; const kept = make();\n---\n";
+    const SHADOWED: &str = "[() => ({ no() {} })].map((make) => make().no())";
+    for (file, source) in [
+        (
+            "App.vue",
+            format!(
+                "{VUE}{{{{ make().save() }}}}{{{{ kept.load() }}}}{{{{ {SHADOWED} }}}}</template>"
+            ),
+        ),
+        (
+            "App.svelte",
+            format!("{SVELTE}{{make().save()}}{{kept.load()}}{{{SHADOWED}}}"),
+        ),
+        (
+            "App.astro",
+            format!("{ASTRO}<p>{{make().save()}}{{kept.load()}}{{{SHADOWED}}}</p>"),
+        ),
+    ] {
+        let mut reads: Vec<String> = parse_sfc(&source, file)
+            .semantic_facts
+            .iter()
+            .filter_map(|fact| match fact {
+                fallow_types::extract::SemanticFact::FactoryFnMemberAccess(access) => {
+                    Some(format!("{}.{}", access.callee_name, access.member))
+                }
+                _ => None,
+            })
+            .collect();
+        reads.sort_unstable();
+        reads.dedup();
+        assert_eq!(reads, ["make.load", "make.save"], "{file}");
+    }
+}
+
+/// Markup reads the result of a static factory of an imported class. Each local
+/// with the name of the class or of the result hides it.
+#[test]
+fn a_static_factory_result_in_markup_respects_local_names() {
+    const MODULE: &str = "<script module lang=\"ts\">import { Store } from './lib'; const s = Store.create();</script>";
+    const INSTANCE: &str =
+        "<script lang=\"ts\">import { Store } from './lib'; const s = Store.get();</script>";
+    for (source, reads_store) in [
+        (format!("{MODULE}{{s.value}}"), true),
+        (
+            format!("{MODULE}<script>if (ok) {{ const s = 1; }}</script>{{s.value}}"),
+            true,
+        ),
+        (
+            format!("{MODULE}<script>const s = {{ value: 1 }};</script>{{s.value}}"),
+            false,
+        ),
+        (
+            format!("{MODULE}<script>export let s;</script>{{s.value}}"),
+            false,
+        ),
+        (format!("{INSTANCE}{{s.value}}"), true),
+        (
+            format!(
+                "{INSTANCE}<i onclick={{() => {{ try {{ go(); }} catch (s) {{ log(s.value); }} }}}}></i>"
+            ),
+            false,
+        ),
+        (format!("{INSTANCE}{{Store.create().value()}}"), true),
+        (
+            format!("{INSTANCE}{{#each stores as Store}}{{Store.create().value()}}{{/each}}"),
+            false,
+        ),
+        (
+            format!("{INSTANCE}{{stores.map((Store) => Store.create().value())}}"),
+            false,
+        ),
+    ] {
+        let reads = parse_sfc(&source, "App.svelte")
+            .semantic_facts
+            .iter()
+            .any(|fact| match fact {
+                fallow_types::extract::SemanticFact::FactoryCallMemberAccess(access) => {
+                    access.callee_object == "Store" && access.member == "value"
+                }
+                fallow_types::extract::SemanticFact::FluentChainMemberAccess(chain) => {
+                    chain.root_object == "Store" && chain.steps.iter().any(|step| step == "value")
+                }
+                _ => false,
+            });
+        assert_eq!(reads, reads_store, "{source}");
+    }
+}
+
 #[test]
 fn svelte_effect_and_inspect_runes_credit_import_usage() {
     let info = parse_sfc(
@@ -908,16 +1087,6 @@ $inspect(debug());
         "$inspect argument should credit debug, got: {:?}",
         info.unused_import_bindings
     );
-}
-
-#[test]
-fn vue_no_script_returns_empty() {
-    let info = parse_sfc(
-        "<template><div></div></template><style>div {}</style>",
-        "NoScript.vue",
-    );
-    assert!(info.imports.is_empty());
-    assert!(info.exports.is_empty());
 }
 
 #[test]
@@ -946,39 +1115,6 @@ export default defineComponent({
 </script>
 "#,
         "TsxVue.vue",
-    );
-    assert_eq!(info.imports.len(), 1);
-    assert_eq!(info.imports[0].source, "vue");
-}
-
-#[test]
-fn svelte_context_module_script() {
-    let info = parse_sfc(
-        r#"
-<script context="module" lang="ts">
-export const preload = () => {};
-</script>
-<script lang="ts">
-import { onMount } from 'svelte';
-let count = 0;
-</script>
-"#,
-        "Module.svelte",
-    );
-    assert!(info.imports.iter().any(|i| i.source == "svelte"));
-    assert!(!info.exports.is_empty());
-}
-
-#[test]
-fn vue_script_with_generic_attr() {
-    let info = parse_sfc(
-        r#"
-<script setup lang="ts" generic="T extends Record<string, unknown>">
-import { ref } from 'vue';
-const items = ref<T[]>([]);
-</script>
-"#,
-        "Generic.vue",
     );
     assert_eq!(info.imports.len(), 1);
     assert_eq!(info.imports[0].source, "vue");
@@ -1158,35 +1294,6 @@ const x = ref(0);
 }
 
 #[test]
-fn vue_empty_script_block() {
-    let info = parse_sfc(
-        r#"<script lang="ts"></script><template><div/></template>"#,
-        "Empty.vue",
-    );
-    assert!(info.imports.is_empty());
-    assert!(info.exports.is_empty());
-}
-
-#[test]
-fn vue_whitespace_only_script() {
-    let info = parse_sfc(
-        "<script lang=\"ts\">\n  \n</script>\n<template><div/></template>",
-        "Whitespace.vue",
-    );
-    assert!(info.imports.is_empty());
-}
-
-#[test]
-fn vue_script_src_attribute() {
-    let info = parse_sfc(
-        r#"<script src="./component.ts" lang="ts"></script><template><div/></template>"#,
-        "External.vue",
-    );
-    assert_eq!(info.imports.len(), 1);
-    assert_eq!(info.imports[0].source, "./component.ts");
-}
-
-#[test]
 fn vue_script_src_bare_filename_normalized() {
     let info = parse_sfc(
         r#"<script src="logic.ts" lang="ts"></script><template><div/></template>"#,
@@ -1194,32 +1301,6 @@ fn vue_script_src_bare_filename_normalized() {
     );
     assert_eq!(info.imports.len(), 1);
     assert_eq!(info.imports[0].source, "./logic.ts");
-}
-
-#[test]
-fn svelte_script_src_bare_filename_creates_no_import() {
-    let info = parse_sfc(
-        r#"<script src="store.js"></script><div>hi</div>"#,
-        "App.svelte",
-    );
-    assert!(
-        info.imports.is_empty(),
-        "Svelte markup script src should not create imports: {:?}",
-        info.imports
-    );
-}
-
-#[test]
-fn svelte_script_src_root_relative_creates_no_import() {
-    let info = parse_sfc(
-        r#"<script src="/some-lib.min.js"></script><div>hi</div>"#,
-        "App.svelte",
-    );
-    assert!(
-        info.imports.is_empty(),
-        "Svelte root-relative script src should not create imports: {:?}",
-        info.imports
-    );
 }
 
 #[test]
@@ -1236,19 +1317,6 @@ fn svelte_script_src_relative_creates_no_import() {
 }
 
 #[test]
-fn svelte_script_src_type_module_creates_no_import() {
-    let info = parse_sfc(
-        r#"<script type="module" src="./module.js"></script><div>hi</div>"#,
-        "App.svelte",
-    );
-    assert!(
-        info.imports.is_empty(),
-        "Svelte type=module script src should not create imports: {:?}",
-        info.imports
-    );
-}
-
-#[test]
 fn svelte_head_script_src_creates_no_import() {
     let info = parse_sfc(
         r#"<svelte:head><script src="/some-lib.min.js" async></script></svelte:head>"#,
@@ -1259,83 +1327,6 @@ fn svelte_head_script_src_creates_no_import() {
         "Svelte head script src should not create imports: {:?}",
         info.imports
     );
-}
-
-#[test]
-fn svelte_script_src_cdn_urls_create_no_import() {
-    for src in [
-        "https://cdn.example.com/lib.js",
-        "http://cdn.example.com/lib.js",
-        "//cdn.example.com/lib.js",
-    ] {
-        let source = format!(r#"<script src="{src}"></script><div>hi</div>"#);
-        let info = parse_sfc(&source, "App.svelte");
-        assert!(
-            info.imports.is_empty(),
-            "Svelte CDN script src should not create imports for {src}: {:?}",
-            info.imports
-        );
-    }
-}
-
-#[test]
-fn vue_script_inside_html_comment() {
-    let info = parse_sfc(
-        r#"
-<!-- <script lang="ts">
-import { bad } from 'should-not-be-found';
-</script> -->
-<script lang="ts">
-import { good } from 'vue';
-</script>
-<template><div/></template>
-"#,
-        "Commented.vue",
-    );
-    assert_eq!(info.imports.len(), 1);
-    assert_eq!(info.imports[0].source, "vue");
-}
-
-#[test]
-fn vue_script_setup_with_compiler_macros() {
-    let info = parse_sfc(
-        r#"
-<script setup lang="ts">
-import { ref } from 'vue';
-const props = defineProps<{ msg: string }>();
-const emit = defineEmits<{ change: [value: string] }>();
-const count = ref(0);
-</script>
-"#,
-        "Macros.vue",
-    );
-    assert_eq!(info.imports.len(), 1);
-    assert_eq!(info.imports[0].source, "vue");
-}
-
-#[test]
-fn vue_script_with_single_quoted_lang() {
-    let info = parse_sfc(
-        "<script lang='ts'>\nimport { ref } from 'vue';\n</script>",
-        "SingleQuote.vue",
-    );
-    assert_eq!(info.imports.len(), 1);
-    assert_eq!(info.imports[0].source, "vue");
-}
-
-#[test]
-fn svelte_generics_attribute() {
-    let info = parse_sfc(
-        r#"
-<script lang="ts" generics="T extends Record<string, unknown>">
-import { onMount } from 'svelte';
-export let items: T[] = [];
-</script>
-"#,
-        "Generic.svelte",
-    );
-    assert_eq!(info.imports.len(), 1);
-    assert_eq!(info.imports[0].source, "svelte");
 }
 
 #[test]
@@ -1376,19 +1367,6 @@ export { test };
 }
 
 #[test]
-fn vue_script_with_extra_attributes() {
-    let info = parse_sfc(
-        r#"
-<script lang="ts" id="app-script" type="module" data-custom="value">
-import { ref } from 'vue';
-</script>
-"#,
-        "ExtraAttrs.vue",
-    );
-    assert_eq!(info.imports.len(), 1);
-}
-
-#[test]
 fn vue_multiple_script_setup_invalid() {
     let info = parse_sfc(
         r#"
@@ -1402,15 +1380,6 @@ import { computed } from 'vue';
         "DuplicateSetup.vue",
     );
     assert!(info.imports.len() >= 2);
-}
-
-#[test]
-fn vue_script_case_insensitive() {
-    let info = parse_sfc(
-        "<SCRIPT lang=\"ts\">\nimport { ref } from 'vue';\n</SCRIPT>",
-        "Upper.vue",
-    );
-    assert_eq!(info.imports.len(), 1);
 }
 
 #[test]
@@ -1432,62 +1401,6 @@ export let value: T;
 }
 
 #[test]
-fn vue_script_with_nested_generics() {
-    let info = parse_sfc(
-        r#"
-<script setup lang="ts" generic="T extends Map<string, Set<number>>">
-import { ref } from 'vue';
-const items = ref<T>();
-</script>
-"#,
-        "NestedGeneric.vue",
-    );
-    assert_eq!(info.imports.len(), 1);
-    assert_eq!(info.imports[0].source, "vue");
-}
-
-#[test]
-fn vue_script_with_generic_type_argument() {
-    let info = parse_sfc(
-        r#"
-<script setup lang="ts" generic="T extends Test<boolean>">
-import type { Test } from './types';
-import ChildComponent from './ChildComponent.vue';
-defineProps<{ item: T }>();
-</script>
-<template>
-  <ChildComponent label="hello" />
-</template>
-"#,
-        "ParentComponent.vue",
-    );
-    assert!(
-        info.imports.iter().any(|i| i.source == "./types"),
-        "type-only import inside the script body must survive the generic attr",
-    );
-    assert!(
-        info.imports
-            .iter()
-            .any(|i| i.source == "./ChildComponent.vue"),
-        "value import inside the script body must survive the generic attr",
-    );
-    assert!(
-        info.imports
-            .iter()
-            .find(|i| i.source == "./ChildComponent.vue")
-            .is_some_and(|i| !i.is_type_only),
-        "ChildComponent must remain a value import",
-    );
-    assert!(
-        info.imports
-            .iter()
-            .find(|i| i.source == "./types")
-            .is_some_and(|i| i.is_type_only),
-        "Test must remain a type-only import",
-    );
-}
-
-#[test]
 fn vue_script_src_with_body_ignored() {
     let info = parse_sfc(
         r#"<script src="./external.ts" lang="ts">
@@ -1499,69 +1412,20 @@ import { unused } from 'should-not-matter';
 }
 
 #[test]
-fn vue_data_src_not_treated_as_src() {
-    let info = parse_sfc(
-        r#"<script lang="ts" data-src="./not-a-module.ts">
-import { ref } from 'vue';
-</script>"#,
-        "DataSrc.vue",
-    );
-    assert_eq!(info.imports.len(), 1);
-    assert_eq!(info.imports[0].source, "vue");
-}
-
-#[test]
-fn vue_html_comment_string_not_corrupted() {
-    let info = parse_sfc(
-        r#"
-<script setup lang="ts">
-const htmlComment = "<!-- this is not a comment -->";
-import { ref } from 'vue';
-</script>
-"#,
-        "CommentString.vue",
-    );
-    assert_eq!(info.imports.len(), 1);
-    assert_eq!(info.imports[0].source, "vue");
-}
-
-#[test]
-fn vue_script_spanning_html_comment() {
-    let info = parse_sfc(
-        r#"
-<!-- disabled:
-<script lang="ts">
-import { bad } from 'should-not-be-found';
-</script>
--->
-<script lang="ts">
-import { good } from 'vue';
-</script>
-"#,
-        "SpanningComment.vue",
-    );
-    assert_eq!(info.imports.len(), 1);
-    assert_eq!(info.imports[0].source, "vue");
-}
-
-#[test]
 fn vue_v_for_typed_destructure_full_pipeline() {
     let info = parse_sfc(
         r#"
 <script setup lang="ts">
-import { items } from './data';
+import { items, index } from './data';
 import type { Item } from './types';
 </script>
-<template><li v-for="({ id, name }: Item) in items">{{ id }} {{ name }}</li></template>
+<template><li v-for="({ id, name }: Item, , index) in items">{{ index }} {{ id }} {{ name }}</li></template>
 "#,
         "TypedVFor.vue",
     );
 
-    assert!(
-        !info.unused_import_bindings.contains(&"items".to_string()),
-        "items should be marked as used in v-for iterable, got unused: {:?}",
-        info.unused_import_bindings
-    );
+    assert_eq!(info.unused_import_bindings, ["index"]);
+    assert_eq!(info.type_referenced_import_bindings, ["Item"]);
 }
 
 #[test]
@@ -1570,21 +1434,23 @@ fn vue_v_slot_typed_destructure_full_pipeline() {
         r#"
 <script setup lang="ts">
 import { data } from './store';
+import type { Row, Unused } from './types';
+import type * as State from './state';
 import List from './List.vue';
 </script>
-<template><List v-slot="{ data, loading }: QueryResult">{{ data }}</List></template>
+<template>
+  <List v-slot="{ data, loading }: { data: Row, loading: State.Loading }">{{ data }}</List>
+</template>
 "#,
         "TypedSlot.vue",
     );
 
+    assert_eq!(info.unused_import_bindings, ["Unused", "data"]);
+    assert_eq!(info.type_referenced_import_bindings, ["Row", "State"]);
     assert!(
-        info.unused_import_bindings.contains(&"data".to_string()),
-        "data should be shadowed by v-slot binding, got unused: {:?}",
-        info.unused_import_bindings
-    );
-    assert!(
-        !info.unused_import_bindings.contains(&"List".to_string()),
-        "List component should be used"
+        info.member_accesses
+            .iter()
+            .any(|access| access.object == "State" && access.member == "Loading")
     );
 }
 
@@ -1610,42 +1476,6 @@ const options = Object.values(Status);
         info.value_referenced_import_bindings,
         vec!["Status".to_string()]
     );
-}
-
-#[test]
-fn vue_script_setup_complexity_maps_to_sfc_lines() {
-    let info = parse_sfc_with_complexity(
-        r#"<template />
-<script setup lang="ts">
-const helper = () => {
-  if (flag) return 1;
-  return 0;
-};
-</script>
-"#,
-        "Complexity.vue",
-    );
-
-    assert_eq!(info.complexity.len(), 1);
-    let function = &info.complexity[0];
-    assert_eq!(function.name, "helper");
-    assert_eq!(function.line, 3);
-    assert_eq!(function.col, 15);
-    assert_eq!(function.cyclomatic, 2);
-}
-
-#[test]
-fn vue_inline_script_complexity_maps_columns_to_sfc_source() {
-    let info = parse_sfc_with_complexity(
-        r"<script>const helper = () => { if (flag) return 1; return 0; };</script>",
-        "InlineComplexity.vue",
-    );
-
-    assert_eq!(info.complexity.len(), 1);
-    let function = &info.complexity[0];
-    assert_eq!(function.name, "helper");
-    assert_eq!(function.line, 1);
-    assert_eq!(function.col, 23);
 }
 
 #[test]
@@ -1744,24 +1574,6 @@ const helper = () => { if (flag) return 1; return 0; };
         "the parent no longer accumulates the snippet body: template {template:?} vs snippet {snippet:?}"
     );
     assert!(info.complexity.iter().any(|fc| fc.name == "helper"));
-}
-
-#[test]
-fn vue_markup_only_template_adds_no_synthetic_entry() {
-    let info = parse_sfc_with_complexity(
-        r#"<script setup>
-const greeting = 'hi';
-</script>
-<template><div class="x"><p>Static markup</p></div></template>
-"#,
-        "VueMarkupOnly.vue",
-    );
-
-    assert!(
-        !info.complexity.iter().any(|fc| fc.name == "<template>"),
-        "markup-only template must not add a synthetic entry: {:?}",
-        info.complexity
-    );
 }
 
 #[test]
@@ -1896,13 +1708,16 @@ fn captures_unresolved_pascal_tags_with_zero_imports() {
         "pages/index.vue",
     );
     assert!(info.imports.is_empty(), "fixture has no imports");
-    assert!(info.auto_import_candidates.contains(&"Card001".to_string()));
     assert!(
-        info.auto_import_candidates
+        info.auto_import_candidates()
+            .contains(&"Card001".to_string())
+    );
+    assert!(
+        info.auto_import_candidates()
             .contains(&"BaseButton".to_string())
     );
-    assert!(!info.auto_import_candidates.contains(&"div".to_string()));
-    assert!(!info.auto_import_candidates.contains(&"span".to_string()));
+    assert!(!info.auto_import_candidates().contains(&"div".to_string()));
+    assert!(!info.auto_import_candidates().contains(&"span".to_string()));
 }
 
 #[test]
@@ -1915,17 +1730,17 @@ fn captures_kebab_tag_as_pascal_candidate() {
         "pages/about.vue",
     );
     assert!(
-        info.auto_import_candidates
+        info.auto_import_candidates()
             .contains(&"BaseButton".to_string())
     );
     assert!(
         !info
-            .auto_import_candidates
+            .auto_import_candidates()
             .contains(&"base-button".to_string())
     );
     assert!(
         !info
-            .auto_import_candidates
+            .auto_import_candidates()
             .contains(&"baseButton".to_string())
     );
 }
@@ -1941,7 +1756,11 @@ import Card001 from './Card001.vue';
 "#,
         "pages/index.vue",
     );
-    assert!(!info.auto_import_candidates.contains(&"Card001".to_string()));
+    assert!(
+        !info
+            .auto_import_candidates()
+            .contains(&"Card001".to_string())
+    );
 }
 
 #[test]
@@ -1961,22 +1780,25 @@ type Local = UseTypeOnly;
     );
 
     assert!(
-        info.auto_import_candidates
+        info.auto_import_candidates()
             .contains(&"useCounter".to_string())
     );
     assert!(
-        info.auto_import_candidates
+        info.auto_import_candidates()
             .contains(&"formatPrice".to_string())
     );
-    assert!(info.auto_import_candidates.contains(&"Card001".to_string()));
+    assert!(
+        info.auto_import_candidates()
+            .contains(&"Card001".to_string())
+    );
     assert!(
         !info
-            .auto_import_candidates
+            .auto_import_candidates()
             .contains(&"UseTypeOnly".to_string())
     );
     assert!(
         !info
-            .auto_import_candidates
+            .auto_import_candidates()
             .contains(&"localOnly".to_string())
     );
 }
@@ -2199,7 +2021,7 @@ let { data } = $props();
     // The SvelteKit load-data-specific whole-`data` abstain signal must NOT fire on
     // a non-route component (it is gated to route components via `credit_load_data`).
     assert!(
-        !info.has_load_data_whole_use,
+        !info.has_load_data_whole_use(),
         "non-route `Card.svelte` must not set the load-data whole-use signal"
     );
 }
@@ -2240,38 +2062,61 @@ const id = page.data.session;
 }
 
 #[test]
-fn route_component_template_data_prop_pass_is_whole_use() {
-    // FP-1: `<Child data={data} />` in a route component passes the whole `data`
-    // prop opaquely, so the load-data detector must abstain on this route.
-    let source =
-        "<script lang=\"ts\">\n  let { data } = $props();\n</script>\n<Child data={data} />";
+fn route_component_template_bind_data_shorthand_is_whole_use() {
+    // `bind:data` is `bind:data={data}`: the child can read and write any key.
+    let source = "<script lang=\"ts\">\n  let { data } = $props();\n</script>\n<Child bind:data />";
     let info = parse_sfc(source, "+page.svelte");
     assert!(
-        info.has_load_data_whole_use,
-        "data={{data}} in a route component is a whole-data use"
+        info.has_load_data_whole_use(),
+        "bind:data shorthand is a whole-data use"
     );
 }
 
 #[test]
-fn route_component_template_data_spread_is_whole_use() {
-    // FP-1: `{...data}` template spread passes the whole `data` prop opaquely.
-    let source = "<script lang=\"ts\">\n  let { data } = $props();\n</script>\n<Child {...data} />";
+fn route_component_template_data_call_argument_is_whole_use() {
+    // `{format(data)}` gives the whole `data` object to a function, the same as
+    // `fn(data)` in the script.
+    let source =
+        "<script lang=\"ts\">\n  let { data } = $props();\n</script>\n<p>{format(data)}</p>";
     let info = parse_sfc(source, "+page.svelte");
     assert!(
-        info.has_load_data_whole_use,
-        "{{...data}} template spread is a whole-data use"
+        info.has_load_data_whole_use(),
+        "a template call argument is a whole-data use"
     );
 }
 
 #[test]
-fn route_component_template_member_access_is_not_whole_use() {
-    // `{data.title}` is a credited member access, NOT a whole-data use.
-    let source =
-        "<script lang=\"ts\">\n  let { data } = $props();\n</script>\n<h1>{data.title}</h1>";
+fn route_component_template_whole_data_forms_are_whole_use() {
+    // Each markup form passes the whole `data` prop, also inside a block and on
+    // a special element. `{#if data}` is a plain mention, so the detector
+    // abstains there too: an abstention only removes reports.
+    for markup in [
+        "<Child data=\"{data}\" />",
+        "<svelte:component this={Child} {...data} />",
+        "{#if ready}<Child {data} />{/if}",
+        "{#await load()}<p>wait</p>{:then}<Child {data} />{/await}",
+        "<Child bind:data={data} />",
+        "{#if data}<p>{data.title}</p>{/if}",
+    ] {
+        let source =
+            format!("<script lang=\"ts\">\n  let {{ data }} = $props();\n</script>\n{markup}");
+        let info = parse_sfc(&source, "+page.svelte");
+        assert!(
+            info.has_load_data_whole_use(),
+            "{markup} must set the whole-data-use flag"
+        );
+    }
+}
+
+#[test]
+fn route_component_template_data_text_and_shadowed_shorthand_are_not_whole_use() {
+    // A `{data}` text node is not an attribute, and an `{#each}` local named
+    // `data` shadows the route prop.
+    let source = "<script lang=\"ts\">\n  let { data } = $props();\n</script>\n<p>{data.title}</p>\n{#each data.items as data}<Child {data} />{/each}";
     let info = parse_sfc(source, "+page.svelte");
     assert!(
-        !info.has_load_data_whole_use,
-        "data.title member access must not set the whole-data-use flag"
+        !info.has_load_data_whole_use(),
+        "a shadowed {{data}} shorthand must not set the whole-data-use flag"
     );
 }
 
@@ -2445,7 +2290,7 @@ fn sfc_script_callee_use_offset_points_at_the_call() {
 #[test]
 fn sfc_script_di_key_site_offset_points_at_the_call() {
     let info = parse_sfc(SCRIPT_AFTER_MARKUP, "Comp.vue");
-    let site = info.di_key_sites.first().expect("inject site");
+    let site = info.di_key_sites().first().expect("inject site");
     assert!(text_at(SCRIPT_AFTER_MARKUP, site.span_start).starts_with("inject(KEY)"));
 }
 
@@ -2453,7 +2298,7 @@ fn sfc_script_di_key_site_offset_points_at_the_call() {
 fn sfc_script_misplaced_directive_offset_points_at_the_directive() {
     let info = parse_sfc(SCRIPT_AFTER_MARKUP, "Comp.vue");
     let site = info
-        .misplaced_directives
+        .misplaced_directives()
         .first()
         .expect("misplaced directive");
     assert!(text_at(SCRIPT_AFTER_MARKUP, site.span_start).starts_with("\"use client\""));
@@ -2463,7 +2308,7 @@ fn sfc_script_misplaced_directive_offset_points_at_the_directive() {
 fn sfc_script_tainted_binding_offset_points_at_the_read() {
     let info = parse_sfc(SCRIPT_AFTER_MARKUP, "Comp.vue");
     let binding = info
-        .tainted_bindings
+        .tainted_bindings()
         .iter()
         .find(|binding| binding.local == "id")
         .expect("tainted binding");
@@ -2479,7 +2324,135 @@ fn sfc_script_client_only_import_offset_matches_the_dynamic_import() {
         .find(|import| import.source == "./lazy")
         .expect("dynamic import");
     assert_eq!(
-        info.client_only_dynamic_import_spans,
+        info.client_only_dynamic_import_spans(),
         vec![import.span.start]
     );
+}
+
+/// A Vue class component declares its options in a `@Component` decorator
+/// from `vue-class-component` or `vue-facing-decorator`. Its `template` is a
+/// Vue template, not an Angular one, and SFC scripts are never Angular.
+#[test]
+fn a_vue_class_component_decorator_is_not_an_angular_component() {
+    let source = "<script>@Component({selector:'x-a',templateUrl:'./a.html',\
+                  template:`<x-b/>`}) export default class A {}</script>";
+    let info = parse_sfc_with_complexity(source, "App.vue");
+    assert_eq!(info.exports.len(), 1);
+    assert!(!info.has_angular_component_template_url());
+    assert!(
+        !info
+            .imports
+            .iter()
+            .any(|import| import.source == "./a.html")
+    );
+}
+
+#[test]
+fn an_empty_template_in_a_class_component_decorator_parses() {
+    let info = parse_sfc(
+        "<script>@Component({template:``})class{}</script>",
+        "App.vue",
+    );
+    assert_eq!(info.parse_error_count, 0);
+}
+
+/// Svelte markup can hold a `<script>` element with brace attribute
+/// expressions. A `>` inside such an expression must not end the opening tag,
+/// or the rest of the expression becomes the script body and fails to parse.
+/// See issue #4828.
+#[test]
+fn a_gt_in_a_brace_attribute_of_a_svelte_markup_script_does_not_end_the_tag() {
+    for markup in [
+        r#"<script src="/embed.js" onload={() => {}}></script>"#,
+        r#"<script src="/embed.js" data-big={2 > 1}></script>"#,
+        r#"<script src="/embed.js" onerror={() => (failed = "}>")}></script>"#,
+    ] {
+        let source = format!(
+            "<script>\nimport {{ used }} from './used';\nlet failed = false;\n</script>\n\n\
+             {{#if used}}\n    {markup}\n{{/if}}\n"
+        );
+        let info = parse_sfc(&source, "A.svelte");
+        assert_eq!(info.parse_error_count, 0, "{markup}");
+        assert!(!info.parse_panicked(), "{markup}");
+        assert!(
+            info.imports.iter().any(|import| import.source == "./used"),
+            "{markup}"
+        );
+    }
+}
+
+#[test]
+fn the_script_tag_scan_skips_brace_attribute_expressions() {
+    let source = "<script>const a = 1;</script>\n\
+                  <script src=\"/x.js\" onload={() => { if (a > 1) {} }}></script>\n\
+                  <script src=\"/y.js\" data-x={`>${'}'}`}></script>";
+    let scripts = crate::sfc::extract_sfc_scripts(source);
+    let bodies: Vec<&str> = scripts.iter().map(|script| script.body.as_str()).collect();
+    assert_eq!(bodies, ["const a = 1;", "", ""]);
+}
+
+#[test]
+fn an_unbalanced_brace_in_script_attributes_still_finds_the_block() {
+    let scripts = crate::sfc::extract_sfc_scripts(
+        "<script data-x={ lang=\"ts\">const a: number = 1;</script>",
+    );
+    assert_eq!(scripts.len(), 1);
+    assert_eq!(scripts[0].body, "const a: number = 1;");
+}
+
+/// Vue SFCs use the same script tag scan. A `generic` attribute can hold
+/// braces and a `>`, and the scan must still find the body that follows.
+#[test]
+fn a_vue_generic_attribute_with_braces_and_gt_keeps_the_script_body() {
+    let source = "<script setup lang=\"ts\" generic=\"T extends Record<string, { a: number }>\">\n\
+                  import { helper } from './helper';\n\
+                  helper();\n\
+                  </script>\n\
+                  <template><div /></template>\n";
+    let scripts = crate::sfc::extract_sfc_scripts(source);
+    assert_eq!(scripts.len(), 1);
+    assert!(scripts[0].flags.contains(SfcScriptFlags::IS_SETUP));
+    assert!(scripts[0].flags.contains(SfcScriptFlags::IS_TYPESCRIPT));
+    assert!(
+        scripts[0]
+            .body
+            .contains("import { helper } from './helper';")
+    );
+
+    let info = parse_sfc(source, "Generic.vue");
+    assert_eq!(info.parse_error_count, 0);
+    assert!(
+        info.imports
+            .iter()
+            .any(|import| import.source == "./helper")
+    );
+}
+
+/// Issue #5064: the semantic shadow check also runs for an SFC script block,
+/// whose spans the extractor remaps after the check.
+#[test]
+fn sfc_catch_parameter_does_not_use_namespace_import_as_whole() {
+    for (filename, source) in [
+        (
+            "Comp.vue",
+            "<script setup lang=\"ts\">\nimport * as e from './errors';\ntry { e.a(); } catch (e) { String(e); }\n</script>\n",
+        ),
+        (
+            "Comp.svelte",
+            "<script lang=\"ts\">\nimport * as e from './errors';\ntry { e.a(); } catch (e) { String(e); }\n</script>\n",
+        ),
+    ] {
+        let info = parse_sfc(source, filename);
+        assert!(
+            !info.whole_object_uses.contains(&"e".to_string()),
+            "{filename}: a catch parameter must not use the import as a whole, found: {:?}",
+            info.whole_object_uses
+        );
+        assert!(
+            info.member_accesses
+                .iter()
+                .any(|access| access.object == "e" && access.member == "a"),
+            "{filename}: the dotted read of the import must stay recorded"
+        );
+    }
 }

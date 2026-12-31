@@ -5,9 +5,9 @@
 //!
 //! - [`apply_effective_severities`] writes the severity onto each finding for
 //!   the CI formats (SARIF, CodeClimate, GitHub annotations);
-//! - `has_error_severity_issues` in `crates/engine/src/error_severity.rs`
+//! - `has_error_severity_findings` in `crates/engine/src/error_severity.rs`
 //!   decides the exit code, the combined verdict and the audit `all` gate;
-//! - the audit ledger in `crates/api/src/audit_keys.rs` decides the audit
+//! - the audit ledger in `crates/engine/src/audit/audit_keys.rs` decides the audit
 //!   `new-only` gate.
 //!
 //! The rules of the table:
@@ -34,26 +34,29 @@ use fallow_types::output_dead_code::{
     BoundaryViolationFinding, CircularDependencyFinding, DeprecatedExportInUseFinding,
     DevDependencyInProductionFinding, DuplicateExportAliasFinding, DuplicateExportFinding,
     DuplicatePropShapeFinding, DynamicSegmentNameConflictFinding, EffectiveSeverity,
-    EmptyCatalogGroupFinding, GatedFinding, InvalidClientExportFinding,
-    MisconfiguredDependencyOverrideFinding, MisplacedDirectiveFinding,
-    MixedClientServerBarrelFinding, PackageCycleFinding, PolicyViolationFinding,
-    PrivateTypeLeakFinding, PropDrillingChainFinding, ReExportCycleFinding, RouteCollisionFinding,
-    TestOnlyDependencyFinding, ThinWrapperFinding, TypeOnlyDependencyFinding,
-    UnlistedBinaryFinding, UnlistedDependencyFinding, UnprovidedInjectFinding,
-    UnrenderedComponentFinding, UnresolvedCatalogReferenceFinding, UnresolvedImportFinding,
-    UnusedCatalogEntryFinding, UnusedClassMemberFinding, UnusedComponentEmitFinding,
-    UnusedComponentInputFinding, UnusedComponentOutputFinding, UnusedComponentPropFinding,
-    UnusedDependencyFinding, UnusedDependencyOverrideFinding, UnusedDevDependencyFinding,
-    UnusedEnumMemberFinding, UnusedExportFinding, UnusedFileFinding, UnusedLoadDataKeyFinding,
-    UnusedNamespaceMemberFinding, UnusedOptionalDependencyFinding, UnusedServerActionFinding,
+    EmptyCatalogGroupFinding, GatedFinding, InvalidClientExportFinding, LowSignalTestFinding,
+    MisconfiguredDependencyOverrideFinding, MisplacedDirectiveFinding, MissingPackageTargetFinding,
+    MissingUniqueConstraintFinding, MixedClientServerBarrelFinding, NamespaceEscapeFinding,
+    PackageCycleFinding, PolicyViolationFinding, PrivateTypeLeakFinding, PropDrillingChainFinding,
+    ReExportCycleFinding, ReachabilityCaveat, RouteCollisionFinding, TestOnlyDependencyFinding,
+    TestOnlyExportFinding, TestOnlyFileFinding, ThinWrapperFinding, TypeOnlyDependencyFinding,
+    UnconsumedWorkspaceExportFinding, UnlistedBinaryFinding, UnlistedDependencyFinding,
+    UnprovidedInjectFinding, UnrenderedComponentFinding, UnresolvedCatalogReferenceFinding,
+    UnresolvedImportFinding, UnusedCatalogEntryFinding, UnusedClassMemberFinding,
+    UnusedComponentEmitFinding, UnusedComponentInputFinding, UnusedComponentOutputFinding,
+    UnusedComponentPropFinding, UnusedDependencyFinding, UnusedDependencyOverrideFinding,
+    UnusedDevDependencyFinding, UnusedEnumMemberFinding, UnusedExportFinding, UnusedFileFinding,
+    UnusedLoadDataKeyFinding, UnusedNamespaceMemberFinding, UnusedOptionalDependencyFinding,
+    UnusedPackageImportFinding, UnusedProtectedClassMemberFinding, UnusedServerActionFinding,
     UnusedStoreMemberFinding, UnusedSvelteEventFinding, UnusedTypeFinding,
+    WriteOutsideTransactionFinding,
 };
 use fallow_types::output_dead_code::{
     UnproducedCatchTagFinding, UnusedEffectLayerFinding, UnusedTaggedErrorFinding,
 };
+use fallow_types::results::ConstantParameterFinding;
+use fallow_types::results::UnusedReturnKeyFinding;
 use fallow_types::results::{AnalysisResults, PolicyViolationSeverity, StaleSuppression};
-
-use crate::error_severity::promote_warns_to_errors;
 
 fn gate(severity: Severity) -> Option<EffectiveSeverity> {
     match severity {
@@ -63,18 +66,42 @@ fn gate(severity: Severity) -> Option<EffectiveSeverity> {
     }
 }
 
+/// Cap `Error` to `Warn` when a finding carries an incomplete-source caveat
+/// from Flow syntax and warnings are not being promoted (`--fail-on-findings` / `--ci`).
+fn cap_severity_for_caveats(
+    severity: Severity,
+    caveats: &[ReachabilityCaveat],
+    source: &SeveritySource<'_>,
+) -> Severity {
+    if !source.cap_flow_caveats || source.promote_warns || severity != Severity::Error {
+        return severity;
+    }
+    let has_incomplete_source = caveats.iter().any(|caveat| {
+        matches!(
+            caveat,
+            ReachabilityCaveat::IncompleteFileAnalysis | ReachabilityCaveat::IncompleteImportGraph
+        )
+    });
+    if has_incomplete_source {
+        Severity::Warn
+    } else {
+        severity
+    }
+}
+
 /// The rules that give a finding its severity.
 #[derive(Clone, Copy)]
 pub struct SeveritySource<'a> {
     base: &'a RulesConfig,
     overrides: Option<&'a ResolvedConfig>,
     promote_warns: bool,
+    cap_flow_caveats: bool,
 }
 
 impl<'a> SeveritySource<'a> {
     /// The rules of `config`, with its `overrides` for file-scoped findings.
     #[must_use]
-    pub fn from_config(config: &'a ResolvedConfig) -> Self {
+    pub(crate) fn from_config(config: &'a ResolvedConfig) -> Self {
         Self::new(&config.rules, Some(config), false)
     }
 
@@ -92,16 +119,26 @@ impl<'a> SeveritySource<'a> {
             base,
             overrides: config.filter(|config| !config.overrides.is_empty()),
             promote_warns,
+            cap_flow_caveats: false,
         }
     }
 
-    fn for_path(&self, path: &Path, rule: fn(&RulesConfig) -> Severity) -> Severity {
+    /// Cap Flow-caveated `error` findings to `warn` when `enabled` is true and
+    /// `promote_warns` is false.
+    #[must_use]
+    pub(crate) const fn with_flow_caveat_cap(mut self, enabled: bool) -> Self {
+        self.cap_flow_caveats = enabled;
+        self
+    }
+
+    fn for_path(&self, path: &Path, rule: impl FnOnce(&RulesConfig) -> Severity) -> Severity {
         let Some(config) = self.overrides else {
             return rule(self.base);
         };
         let mut rules = config.resolve_rules_for_path(path);
         if self.promote_warns {
             promote_warns_to_errors(&mut rules);
+            config.apply_semantic_refinable_cap(&mut rules);
         }
         rule(&rules)
     }
@@ -151,44 +188,105 @@ macro_rules! file_scoped {
     };
 }
 
-macro_rules! project_level {
-    ($($finding:ty => $rule:ident;)+) => {
+macro_rules! file_scoped_caveated {
+    ($($finding:ty => $path:ident . $field:ident, $rule:ident;)+) => {
         $(
             impl RuleSeverity for $finding {
                 fn rule_severity(&self, source: &SeveritySource<'_>) -> Severity {
-                    source.project(|rules| rules.$rule)
+                    let severity = source.for_path(&self.$path.$field, |rules| rules.$rule);
+                    cap_severity_for_caveats(severity, &self.reachability_caveats, source)
                 }
 
                 fn uniform_severity(source: &SeveritySource<'_>) -> Option<Severity> {
-                    Some(source.project(|rules| rules.$rule))
+                    if !source.cap_flow_caveats || source.promote_warns {
+                        return source.uniform(|rules| rules.$rule);
+                    }
+                    match source.uniform(|rules| rules.$rule) {
+                        Some(Severity::Off) => Some(Severity::Off),
+                        _ => None,
+                    }
                 }
             }
+        )+
+    };
+}
+
+macro_rules! project_level {
+    ($($finding:ty => $rule:ident $(@ $caveated:ident)?;)+) => {
+        $(
+            project_level!(@impl $finding => $rule $(@ $caveated)?);
         )+
 
         /// The rule fields of this list, for the test that compares it with
         /// the `override-rule-ineffective` table of `fallow-config`.
         #[cfg(test)]
-        const PROJECT_LEVEL_RULE_FIELDS: &[&str] = &[$(stringify!($rule)),+];
+        fn project_level_codes() -> Vec<String> {
+            let rules = fallow_config::PartialRulesConfig {
+                $($rule: Some(Severity::Warn),)+
+                ..Default::default()
+            };
+            serde_json::to_value(rules).unwrap().as_object().unwrap().keys().cloned().collect()
+        }
     };
+    (@impl $finding:ty => $rule:ident @ caveated) => {
+        impl RuleSeverity for $finding {
+            fn rule_severity(&self, source: &SeveritySource<'_>) -> Severity {
+                let severity = source.project(|rules| rules.$rule);
+                cap_severity_for_caveats(severity, &self.reachability_caveats, source)
+            }
+
+            fn uniform_severity(source: &SeveritySource<'_>) -> Option<Severity> {
+                if !source.cap_flow_caveats || source.promote_warns {
+                    return Some(source.project(|rules| rules.$rule));
+                }
+                match source.project(|rules| rules.$rule) {
+                    Severity::Off => Some(Severity::Off),
+                    _ => None,
+                }
+            }
+        }
+    };
+    (@impl $finding:ty => $rule:ident) => {
+        impl RuleSeverity for $finding {
+            fn rule_severity(&self, source: &SeveritySource<'_>) -> Severity {
+                source.project(|rules| rules.$rule)
+            }
+
+            fn uniform_severity(source: &SeveritySource<'_>) -> Option<Severity> {
+                Some(source.project(|rules| rules.$rule))
+            }
+        }
+    };
+}
+
+file_scoped_caveated! {
+    UnusedFileFinding => file.path, unused_files;
+    UnusedExportFinding => export.path, unused_exports;
+    UnusedTypeFinding => export.path, unused_types;
+    UnusedEnumMemberFinding => member.path, unused_enum_members;
+    UnusedNamespaceMemberFinding => member.path, unused_namespace_members;
+    UnusedProtectedClassMemberFinding => member.path, unused_protected_class_members;
+    UnusedStoreMemberFinding => member.path, unused_store_members;
 }
 
 file_scoped! {
     ThinWrapperFinding => wrapper.file, thin_wrapper;
     DuplicatePropShapeFinding => shape.file, duplicate_prop_shape;
-    UnusedFileFinding => file.path, unused_files;
-    UnusedExportFinding => export.path, unused_exports;
-    UnusedTypeFinding => export.path, unused_types;
     PrivateTypeLeakFinding => leak.path, private_type_leaks;
     DeprecatedExportInUseFinding => export.path, deprecated_exports_in_use;
-    UnusedEnumMemberFinding => member.path, unused_enum_members;
-    UnusedClassMemberFinding => member.path, unused_class_members;
-    UnusedNamespaceMemberFinding => member.path, unused_namespace_members;
-    UnusedStoreMemberFinding => member.path, unused_store_members;
+    NamespaceEscapeFinding => escape.path, namespace_escapes;
+    TestOnlyExportFinding => export.path, test_only_exports;
+    TestOnlyFileFinding => file.path, test_only_files;
+    LowSignalTestFinding => test.path, low_signal_tests;
+    MissingUniqueConstraintFinding => create.path, missing_unique_constraints;
     UnprovidedInjectFinding => inject.path, unprovided_injects;
+    WriteOutsideTransactionFinding => write.path, writes_outside_transaction;
     UnresolvedImportFinding => import.path, unresolved_imports;
     UnrenderedComponentFinding => component.path, unrendered_components;
     UnusedComponentPropFinding => prop.path, unused_component_props;
     AbsentComponentPropFinding => prop.path, absent_component_props;
+    ConstantParameterFinding => parameter.path, constant_parameters;
+    UnusedReturnKeyFinding => key.path, unused_return_keys;
     UnusedComponentEmitFinding => emit.path, unused_component_emits;
     UnusedComponentInputFinding => input.path, unused_component_inputs;
     UnusedComponentOutputFinding => output.path, unused_component_outputs;
@@ -205,8 +303,8 @@ file_scoped! {
     RouteCollisionFinding => collision.path, route_collision;
     DynamicSegmentNameConflictFinding => conflict.path, dynamic_segment_name_conflict;
     BoundaryViolationFinding => violation.from_path, boundary_violation;
-    BoundaryCoverageViolationFinding => violation.path, boundary_violation;
-    BoundaryCallViolationFinding => violation.path, boundary_violation;
+    BoundaryCoverageViolationFinding => violation.path, boundary_coverage;
+    BoundaryCallViolationFinding => violation.path, boundary_call_violation;
     UnresolvedCatalogReferenceFinding => reference.path, unresolved_catalog_references;
     EmptyCatalogGroupFinding => group.path, empty_catalog_groups;
     UnusedDependencyOverrideFinding => entry.path, unused_dependency_overrides;
@@ -214,9 +312,12 @@ file_scoped! {
 }
 
 project_level! {
-    UnusedDependencyFinding => unused_dependencies;
-    UnusedDevDependencyFinding => unused_dev_dependencies;
-    UnusedOptionalDependencyFinding => unused_optional_dependencies;
+    UnusedDependencyFinding => unused_dependencies @ caveated;
+    UnconsumedWorkspaceExportFinding => unconsumed_workspace_exports;
+    UnusedPackageImportFinding => unused_package_imports;
+    MissingPackageTargetFinding => missing_package_targets;
+    UnusedDevDependencyFinding => unused_dev_dependencies @ caveated;
+    UnusedOptionalDependencyFinding => unused_optional_dependencies @ caveated;
     UnlistedDependencyFinding => unlisted_dependencies;
     UnlistedBinaryFinding => unlisted_binaries;
     DuplicateExportFinding => duplicate_exports;
@@ -225,6 +326,29 @@ project_level! {
     DevDependencyInProductionFinding => dev_dependencies_in_production;
     ReExportCycleFinding => re_export_cycle;
     UnusedCatalogEntryFinding => unused_catalog_entries;
+}
+
+impl RuleSeverity for UnusedClassMemberFinding {
+    fn rule_severity(&self, source: &SeveritySource<'_>) -> Severity {
+        use fallow_types::semantic::{SemanticCandidateDecisionKind, SemanticCompleteness};
+
+        let severity = source.for_path(&self.member.path, |rules| {
+            if rules.unused_class_members == Severity::Warn
+                && !rules.unused_class_members_configured
+                && self.reachability_caveats.is_empty()
+                && self.semantic.as_ref().is_some_and(|decision| {
+                    decision.status == SemanticCompleteness::Complete
+                        && decision.decision
+                            == SemanticCandidateDecisionKind::ConfirmedNoStaticReferences
+                })
+            {
+                Severity::Error
+            } else {
+                rules.unused_class_members
+            }
+        });
+        cap_severity_for_caveats(severity, &self.reachability_caveats, source)
+    }
 }
 
 impl RuleSeverity for CircularDependencyFinding {
@@ -310,7 +434,8 @@ impl<T: GatedFinding + RuleSeverity> GatedRuleFinding for T {}
 /// overwrites any earlier value, so a second call with the same config gives
 /// the same result.
 pub fn apply_effective_severities(results: &mut AnalysisResults, config: &ResolvedConfig) {
-    let source = SeveritySource::from_config(config);
+    let source = SeveritySource::from_config(config)
+        .with_flow_caveat_cap(results.has_flow_parse_degradation);
     for_each_gated_finding(results, &mut |finding| {
         let severity = finding.rule_severity(&source);
         finding.set_effective_severity(gate(severity));
@@ -329,10 +454,91 @@ pub fn apply_prop_drilling_severities(results: &mut AnalysisResults, config: &Re
 }
 
 /// Resolve source-owned component health severities without promoting warnings.
-fn apply_component_shape_severities(results: &mut AnalysisResults, config: &ResolvedConfig) {
+pub fn apply_component_shape_severities(results: &mut AnalysisResults, config: &ResolvedConfig) {
     let source = SeveritySource::from_config(config);
     retain_component_findings(&mut results.thin_wrappers, &source);
     retain_component_findings(&mut results.duplicate_prop_shapes, &source);
+}
+
+/// A single enabled copy keeps the whole group. Apply the same path rule
+/// to the duplication and audit verdicts.
+pub fn clone_group_severity(
+    config: &ResolvedConfig,
+    group: &crate::duplication::CloneGroup,
+    level: fn(&RulesConfig) -> Severity,
+) -> Severity {
+    let source = SeveritySource::from_config(config);
+    source.uniform(level).unwrap_or_else(|| {
+        group
+            .instances
+            .iter()
+            .map(|instance| source.for_path(&instance.file, level))
+            .max_by_key(|severity| severity_rank(*severity))
+            .unwrap_or_else(|| level(&config.rules))
+    })
+}
+
+/// Filter a copy of the detection output for a surface that reports
+/// `code-duplication`. Audit judges all groups with `introduced-clone-group`.
+pub fn apply_clone_severities(
+    report: &mut crate::duplication::DuplicationReport,
+    config: &ResolvedConfig,
+    command: fallow_config::CommandKind,
+) {
+    if command == fallow_config::CommandKind::Audit {
+        return;
+    }
+    let before = report.clone_groups.len();
+    let before_harness = report
+        .test_harness_profile
+        .as_ref()
+        .map_or(0, |profile| profile.clone_groups.len());
+    let resolve = |group: &mut crate::duplication::CloneGroup| {
+        let severity = clone_group_severity(config, group, |rules| rules.code_duplication);
+        group.effective_severity = gate(severity);
+        severity != Severity::Off
+    };
+    report.clone_groups.retain_mut(resolve);
+    report.near_clone_groups.retain_mut(resolve);
+    if let Some(profile) = &mut report.test_harness_profile {
+        profile.clone_groups.retain_mut(resolve);
+        profile.near_clone_groups.retain_mut(resolve);
+    }
+    let harness_changed = report
+        .test_harness_profile
+        .as_ref()
+        .is_some_and(|profile| profile.clone_groups.len() != before_harness);
+    if before != report.clone_groups.len() || harness_changed {
+        crate::duplication::refresh_scoped_report(report, &config.root);
+    }
+}
+
+/// Resolve marker severities for each file and remove disabled findings.
+///
+/// `promote_warns` raises `warn` to `error`, for `--fail-on-findings`.
+pub fn apply_duplication_marker_severities(
+    report: &mut fallow_types::duplication::DuplicationReport,
+    config: &ResolvedConfig,
+    promote_warns: bool,
+) {
+    let source = SeveritySource::from_config(config);
+    report.range_marker_problems.retain_mut(|finding| {
+        let severity = source.for_path(&finding.path, |rules| rules.invalid_suppression_marker);
+        finding.effective_severity = match gate(severity) {
+            Some(EffectiveSeverity::Warn) if promote_warns => Some(EffectiveSeverity::Error),
+            level => level,
+        };
+        finding.effective_severity.is_some()
+    });
+    let stale = &mut report.stale_suppressions;
+    retain_component_findings(stale, &source);
+    if promote_warns {
+        for finding in stale {
+            if finding.effective_severity() == Some(EffectiveSeverity::Warn) {
+                finding.set_effective_severity(Some(EffectiveSeverity::Error));
+            }
+        }
+    }
 }
 
 fn retain_component_findings<T: GatedRuleFinding>(
@@ -376,15 +582,32 @@ pub fn findings_without_severity(mut results: AnalysisResults) -> usize {
     missing
 }
 
-/// Raise every `warn` gate severity to `error`, for `--fail-on-issues`.
+/// Raise every `warn` gate severity to `error`, for `--fail-on-findings`.
 ///
 /// Counted warnings become errors in every CI format. Advisory component
-/// health signals retain their saved severity.
-pub fn promote_effective_warns(results: &mut AnalysisResults) {
+/// health signals retain their saved severity. When a missing type-aware
+/// sidecar capped the refinable rules of `config`, a finding of these kinds
+/// stays `warn`: the strict rules of [`strict_rules`]
+/// decide which findings are raised.
+pub fn promote_effective_warns(results: &mut AnalysisResults, config: &ResolvedConfig) {
+    let strict = config
+        .runtime
+        .contains(fallow_config::ResolvedConfigFlags::SEMANTIC_REFINABLE_CAPPED)
+        .then(|| strict_rules(config));
+    let capped = strict
+        .as_ref()
+        .map(|rules| SeveritySource::new(rules, Some(config), true));
     for_each_gated_finding(results, &mut |finding| {
-        if finding.effective_severity() == Some(EffectiveSeverity::Warn) {
-            finding.set_effective_severity(Some(EffectiveSeverity::Error));
+        if finding.effective_severity() != Some(EffectiveSeverity::Warn) {
+            return;
         }
+        if capped
+            .as_ref()
+            .is_some_and(|source| finding.rule_severity(source) != Severity::Error)
+        {
+            return;
+        }
+        finding.set_effective_severity(Some(EffectiveSeverity::Error));
     });
 }
 
@@ -491,6 +714,7 @@ fn for_each_gated_finding(
     f: &mut dyn FnMut(&mut dyn GatedRuleFinding),
 ) {
     let AnalysisResults {
+        shared_state: _,
         unused_files,
         unused_exports,
         unused_types,
@@ -502,6 +726,15 @@ fn for_each_gated_finding(
         unused_enum_members,
         unused_class_members,
         unused_namespace_members,
+        unused_protected_class_members,
+        namespace_escapes,
+        test_only_exports,
+        test_only_files,
+        unconsumed_workspace_exports,
+        unused_package_imports,
+        missing_package_targets,
+        low_signal_tests,
+        missing_unique_constraints,
         unused_store_members,
         unresolved_imports,
         unlisted_dependencies,
@@ -527,11 +760,14 @@ fn for_each_gated_finding(
         mixed_client_server_barrels,
         misplaced_directives,
         unprovided_injects,
+        writes_outside_transaction,
         unrendered_components,
         route_collisions,
         dynamic_segment_name_conflicts,
         unused_component_props,
         absent_component_props,
+        constant_parameters,
+        unused_return_keys,
         unused_component_emits,
         unused_component_inputs,
         unused_component_outputs,
@@ -550,19 +786,30 @@ fn for_each_gated_finding(
         // Not findings: counts, flags and metadata.
         unused_load_data_keys_global_abstain: _,
         cascade_hidden: _,
+        misplaced_dependencies_hidden: _,
         cascade: _,
         suppression_count: _,
         unused_component_props_exempted: _,
         active_suppressions: _,
         feature_flags: _,
         export_usages: _,
+        signature_backed_types: _,
+        analysis_dependency_credits: _,
+        unresolved_import_facts: _,
+        unread_sources: _,
         entry_point_summary: _,
         render_fan_in: _,
         react_component_intel: _,
+        generated_files: _,
         semantic_reachable_files: _,
+        semantic_test_side_files: _,
         semantic_framework_contracts: _,
+        constant_parameter_candidates: _,
+        suppressed_semantic_groups: _,
+        has_flow_parse_degradation: _,
         // Security findings belong to `fallow security` and its own gate.
         security_findings: _,
+        suppressed_security_findings: _,
         security_unresolved_edge_files: _,
         security_unresolved_callee_sites: _,
         security_unresolved_callee_diagnostics: _,
@@ -578,6 +825,15 @@ fn for_each_gated_finding(
     visit(unused_enum_members, f);
     visit(unused_class_members, f);
     visit(unused_namespace_members, f);
+    visit(unused_protected_class_members, f);
+    visit(namespace_escapes, f);
+    visit(test_only_exports, f);
+    visit(test_only_files, f);
+    visit(unconsumed_workspace_exports, f);
+    visit(unused_package_imports, f);
+    visit(missing_package_targets, f);
+    visit(low_signal_tests, f);
+    visit(missing_unique_constraints, f);
     visit(unused_store_members, f);
     visit(unresolved_imports, f);
     visit(unlisted_dependencies, f);
@@ -603,11 +859,14 @@ fn for_each_gated_finding(
     visit(mixed_client_server_barrels, f);
     visit(misplaced_directives, f);
     visit(unprovided_injects, f);
+    visit(writes_outside_transaction, f);
     visit(unrendered_components, f);
     visit(route_collisions, f);
     visit(dynamic_segment_name_conflicts, f);
     visit(unused_component_props, f);
     visit(absent_component_props, f);
+    visit(constant_parameters, f);
+    visit(unused_return_keys, f);
     visit(unused_component_emits, f);
     visit(unused_component_inputs, f);
     visit(unused_component_outputs, f);
@@ -630,6 +889,7 @@ fn for_each_gated_finding(
 )]
 fn tally_gated_findings(results: &AnalysisResults, tally: &mut SeverityTally<'_, '_>) {
     let AnalysisResults {
+        shared_state: _,
         unused_files,
         unused_exports,
         unused_types,
@@ -641,6 +901,15 @@ fn tally_gated_findings(results: &AnalysisResults, tally: &mut SeverityTally<'_,
         unused_enum_members,
         unused_class_members,
         unused_namespace_members,
+        unused_protected_class_members,
+        namespace_escapes,
+        test_only_exports,
+        test_only_files,
+        unconsumed_workspace_exports,
+        unused_package_imports,
+        missing_package_targets,
+        low_signal_tests,
+        missing_unique_constraints,
         unused_store_members,
         unresolved_imports,
         unlisted_dependencies,
@@ -666,11 +935,14 @@ fn tally_gated_findings(results: &AnalysisResults, tally: &mut SeverityTally<'_,
         mixed_client_server_barrels,
         misplaced_directives,
         unprovided_injects,
+        writes_outside_transaction,
         unrendered_components,
         route_collisions,
         dynamic_segment_name_conflicts,
         unused_component_props,
         absent_component_props,
+        constant_parameters,
+        unused_return_keys,
         unused_component_emits,
         unused_component_inputs,
         unused_component_outputs,
@@ -686,18 +958,29 @@ fn tally_gated_findings(results: &AnalysisResults, tally: &mut SeverityTally<'_,
         duplicate_prop_shapes: _,
         unused_load_data_keys_global_abstain: _,
         cascade_hidden: _,
+        misplaced_dependencies_hidden: _,
         cascade: _,
         suppression_count: _,
         unused_component_props_exempted: _,
         active_suppressions: _,
         feature_flags: _,
         export_usages: _,
+        signature_backed_types: _,
+        analysis_dependency_credits: _,
+        unresolved_import_facts: _,
+        unread_sources: _,
         entry_point_summary: _,
         render_fan_in: _,
         react_component_intel: _,
+        generated_files: _,
         semantic_reachable_files: _,
+        semantic_test_side_files: _,
         semantic_framework_contracts: _,
+        constant_parameter_candidates: _,
+        suppressed_semantic_groups: _,
+        has_flow_parse_degradation: _,
         security_findings: _,
+        suppressed_security_findings: _,
         security_unresolved_edge_files: _,
         security_unresolved_callee_sites: _,
         security_unresolved_callee_diagnostics: _,
@@ -713,6 +996,15 @@ fn tally_gated_findings(results: &AnalysisResults, tally: &mut SeverityTally<'_,
         || tally.add(unused_enum_members)
         || tally.add(unused_class_members)
         || tally.add(unused_namespace_members)
+        || tally.add(unused_protected_class_members)
+        || tally.add(namespace_escapes)
+        || tally.add(test_only_exports)
+        || tally.add(test_only_files)
+        || tally.add(unconsumed_workspace_exports)
+        || tally.add(unused_package_imports)
+        || tally.add(missing_package_targets)
+        || tally.add(low_signal_tests)
+        || tally.add(missing_unique_constraints)
         || tally.add(unused_store_members)
         || tally.add(unresolved_imports)
         || tally.add(unlisted_dependencies)
@@ -738,11 +1030,14 @@ fn tally_gated_findings(results: &AnalysisResults, tally: &mut SeverityTally<'_,
         || tally.add(mixed_client_server_barrels)
         || tally.add(misplaced_directives)
         || tally.add(unprovided_injects)
+        || tally.add(writes_outside_transaction)
         || tally.add(unrendered_components)
         || tally.add(route_collisions)
         || tally.add(dynamic_segment_name_conflicts)
         || tally.add(unused_component_props)
         || tally.add(absent_component_props)
+        || tally.add(constant_parameters)
+        || tally.add(unused_return_keys)
         || tally.add(unused_component_emits)
         || tally.add(unused_component_inputs)
         || tally.add(unused_component_outputs)
@@ -752,6 +1047,101 @@ fn tally_gated_findings(results: &AnalysisResults, tally: &mut SeverityTally<'_,
         || tally.add(unproduced_catch_tags)
         || tally.add(unused_server_actions)
         || tally.add(unused_load_data_keys);
+}
+
+/// The rules of `config` for a strict (`--fail-on-findings`) run.
+///
+/// Every `warn` rule is `error`, except a rule that a missing type-aware
+/// sidecar capped at `warn` (see
+/// [`ResolvedConfig::cap_semantic_refinable_rules`]).
+#[must_use]
+pub fn strict_rules(config: &ResolvedConfig) -> RulesConfig {
+    let mut rules = config.rules.clone();
+    promote_warns_to_errors(&mut rules);
+    config.apply_semantic_refinable_cap(&mut rules);
+    rules
+}
+
+/// Promote all `Warn` severities to `Error` for a single run.
+pub fn promote_warns_to_errors(rules: &mut RulesConfig) {
+    for rule in [
+        &mut rules.unused_files,
+        &mut rules.unused_exports,
+        &mut rules.unused_types,
+        &mut rules.private_type_leaks,
+        &mut rules.deprecated_exports_in_use,
+        &mut rules.unused_dependencies,
+        &mut rules.unused_dev_dependencies,
+        &mut rules.unused_optional_dependencies,
+        &mut rules.unused_enum_members,
+        &mut rules.unused_class_members,
+        &mut rules.unused_namespace_members,
+        &mut rules.unused_protected_class_members,
+        &mut rules.namespace_escapes,
+        &mut rules.test_only_exports,
+        &mut rules.test_only_files,
+        &mut rules.unconsumed_workspace_exports,
+        &mut rules.unused_package_imports,
+        &mut rules.missing_package_targets,
+        &mut rules.low_signal_tests,
+        &mut rules.missing_unique_constraints,
+        &mut rules.unused_store_members,
+        &mut rules.unprovided_injects,
+        &mut rules.unrendered_components,
+        &mut rules.unused_component_props,
+        &mut rules.absent_component_props,
+        &mut rules.constant_parameters,
+        &mut rules.unused_return_keys,
+        &mut rules.unused_component_emits,
+        &mut rules.unused_component_inputs,
+        &mut rules.unused_component_outputs,
+        &mut rules.unused_svelte_events,
+        &mut rules.unused_effect_layers,
+        &mut rules.unused_tagged_errors,
+        &mut rules.unproduced_catch_tags,
+        &mut rules.unused_server_actions,
+        &mut rules.unused_load_data_keys,
+        &mut rules.unresolved_imports,
+        &mut rules.unlisted_dependencies,
+        &mut rules.unlisted_binaries,
+        &mut rules.duplicate_exports,
+        &mut rules.duplicate_export_aliases,
+        &mut rules.type_only_dependencies,
+        &mut rules.test_only_dependencies,
+        &mut rules.dev_dependencies_in_production,
+        &mut rules.circular_dependencies,
+        &mut rules.re_export_cycle,
+        &mut rules.package_cycle,
+        &mut rules.boundary_coverage,
+        &mut rules.boundary_call_violation,
+        &mut rules.boundary_violation,
+        &mut rules.untested_file,
+        &mut rules.untested_export,
+        &mut rules.stale_suppressions,
+        &mut rules.code_duplication,
+        &mut rules.invalid_suppression_marker,
+        &mut rules.invalid_threshold_override,
+        &mut rules.require_suppression_reason,
+        &mut rules.unused_catalog_entries,
+        &mut rules.empty_catalog_groups,
+        &mut rules.unresolved_catalog_references,
+        &mut rules.unused_dependency_overrides,
+        &mut rules.misconfigured_dependency_overrides,
+        &mut rules.policy_violation,
+        &mut rules.invalid_client_export,
+        &mut rules.mixed_client_server_barrel,
+        &mut rules.misplaced_directive,
+        &mut rules.route_collision,
+        &mut rules.dynamic_segment_name_conflict,
+    ] {
+        promote_warn_to_error(rule);
+    }
+}
+
+fn promote_warn_to_error(rule: &mut Severity) {
+    if *rule == Severity::Warn {
+        *rule = Severity::Error;
+    }
 }
 
 #[cfg(test)]
@@ -786,19 +1176,19 @@ mod tests {
         config(
             r#"{
                 "rules": {
-                    "unused-exports": "error",
-                    "circular-dependencies": "error",
-                    "unused-dependencies": "error",
-                    "stale-suppressions": "warn",
-                    "require-suppression-reason": "error"
+                    "unused-export": "error",
+                    "circular-dependency": "error",
+                    "unused-dependency": "error",
+                    "stale-suppression": "warn",
+                    "missing-suppression-reason": "error"
                 },
                 "overrides": [{
                     "files": ["src/legacy/**", "package.json"],
                     "rules": {
-                        "unused-exports": "warn",
-                        "circular-dependencies": "warn",
-                        "unused-dependencies": "warn",
-                        "require-suppression-reason": "warn"
+                        "unused-export": "warn",
+                        "circular-dependency": "warn",
+                        "unused-dependency": "warn",
+                        "missing-suppression-reason": "warn"
                     }
                 }]
             }"#,
@@ -895,10 +1285,7 @@ mod tests {
         let parse = |key: &str| -> fallow_config::PartialRulesConfig {
             serde_json::from_value(json!({ key: "off" })).expect("rule key")
         };
-        let mut from_findings: Vec<String> = PROJECT_LEVEL_RULE_FIELDS
-            .iter()
-            .map(|field| field.replace('_', "-"))
-            .collect();
+        let mut from_findings = project_level_codes();
         for rule in &from_findings {
             assert_eq!(
                 fallow_config::project_level_override_rules(&parse(rule)),
@@ -908,6 +1295,7 @@ mod tests {
         }
         let mut from_table: Vec<String> = fallow_config::KNOWN_RULE_NAMES
             .iter()
+            .filter(|key| fallow_types::rules::rule_group(key).is_none())
             .flat_map(|key| fallow_config::project_level_override_rules(&parse(key)))
             .map(str::to_owned)
             .collect();
@@ -956,10 +1344,10 @@ mod tests {
     fn a_dependency_override_follows_the_override_for_its_file() {
         let config = config(
             r#"{
-                "rules": { "misconfigured-dependency-overrides": "error" },
+                "rules": { "misconfigured-dependency-override": "error" },
                 "overrides": [{
                     "files": ["pnpm-workspace.yaml"],
-                    "rules": { "misconfigured-dependency-overrides": "warn" }
+                    "rules": { "misconfigured-dependency-override": "warn" }
                 }]
             }"#,
         );
@@ -1022,13 +1410,13 @@ mod tests {
     }
 
     #[test]
-    fn fail_on_issues_promotion_raises_warn_and_keeps_error() {
+    fn fail_on_findings_promotion_raises_warn_and_keeps_error() {
         let mut results = AnalysisResults::default();
         results.unused_exports.push(export("src/app.ts"));
         results.unused_exports.push(export("src/legacy/old.ts"));
         apply_effective_severities(&mut results, &legacy_warn_config());
 
-        promote_effective_warns(&mut results);
+        promote_effective_warns(&mut results, &legacy_warn_config());
 
         assert!(
             results
@@ -1045,10 +1433,10 @@ mod tests {
     fn a_cycle_whose_files_all_resolve_to_off_gets_no_severity() {
         let config = config(
             r#"{
-                "rules": { "circular-dependencies": "error" },
+                "rules": { "circular-dependency": "error" },
                 "overrides": [{
                     "files": ["src/legacy/**"],
-                    "rules": { "circular-dependencies": "off" }
+                    "rules": { "circular-dependency": "off" }
                 }]
             }"#,
         );
@@ -1060,7 +1448,7 @@ mod tests {
         apply_effective_severities(&mut results, &config);
 
         assert_eq!(results.circular_dependencies[0].effective_severity, None);
-        assert!(!crate::error_severity::has_error_severity_issues(
+        assert!(!crate::error_severity::has_error_severity_findings(
             &results,
             &config.rules,
             Some(&config),
@@ -1076,15 +1464,15 @@ mod tests {
     #[test]
     fn the_collection_check_agrees_with_the_per_finding_check_without_overrides() {
         let configs = [
-            r#"{ "rules": { "unused-exports": "error", "circular-dependencies": "warn",
-                 "unused-dependencies": "off", "stale-suppressions": "warn",
-                 "require-suppression-reason": "warn" } }"#,
-            r#"{ "rules": { "unused-exports": "warn", "circular-dependencies": "error",
-                 "unused-dependencies": "error", "stale-suppressions": "warn",
-                 "require-suppression-reason": "error" } }"#,
-            r#"{ "rules": { "unused-exports": "off", "circular-dependencies": "off",
-                 "unused-dependencies": "warn", "stale-suppressions": "error",
-                 "require-suppression-reason": "off" } }"#,
+            r#"{ "rules": { "unused-export": "error", "circular-dependency": "warn",
+                 "unused-dependency": "off", "stale-suppression": "warn",
+                 "missing-suppression-reason": "warn" } }"#,
+            r#"{ "rules": { "unused-export": "warn", "circular-dependency": "error",
+                 "unused-dependency": "error", "stale-suppression": "warn",
+                 "missing-suppression-reason": "error" } }"#,
+            r#"{ "rules": { "unused-export": "off", "circular-dependency": "off",
+                 "unused-dependency": "warn", "stale-suppression": "error",
+                 "missing-suppression-reason": "off" } }"#,
         ];
         let mut results = AnalysisResults::default();
         results.unused_exports.push(export("src/app.ts"));
@@ -1163,7 +1551,7 @@ mod tests {
                 stamped_error |= finding.effective_severity() == Some(EffectiveSeverity::Error);
             });
             assert_eq!(
-                crate::error_severity::has_error_severity_issues(
+                crate::error_severity::has_error_severity_findings(
                     &results,
                     &config.rules,
                     Some(&config),

@@ -1,6 +1,7 @@
 //! Issue #601: the Vitest plugin parses `test.alias` so virtual-module and mock aliases stay visible.
 
 use super::common::create_config;
+use fallow_config::ResolvedConfigFlags;
 
 fn write(path: &std::path::Path, contents: &str) {
     if let Some(parent) = path.parent() {
@@ -72,7 +73,7 @@ fn aliased_mock_for_installed_package_credits_exports() {
     );
 
     let config = create_config(root.to_path_buf());
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    let results = crate::run(&config).expect("analysis should succeed");
 
     let unused_exports: Vec<&str> = results
         .unused_exports
@@ -150,7 +151,7 @@ fn virtual_module_alias_resolves_and_credits_mock() {
     );
 
     let config = create_config(root.to_path_buf());
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    let results = crate::run(&config).expect("analysis should succeed");
 
     let unresolved: Vec<&str> = results
         .unresolved_imports
@@ -236,7 +237,7 @@ fn test_alias_does_not_shadow_tsconfig_alias() {
     );
 
     let config = create_config(root.to_path_buf());
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    let results = crate::run(&config).expect("analysis should succeed");
 
     let unused_files: Vec<String> = results
         .unused_files
@@ -303,7 +304,7 @@ fn vite_config_embedded_test_alias_resolves_virtual_module() {
     );
 
     let config = create_config(root.to_path_buf());
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    let results = crate::run(&config).expect("analysis should succeed");
 
     let unresolved: Vec<&str> = results
         .unresolved_imports
@@ -384,7 +385,7 @@ fn vitest_config_resolve_alias_directory_and_project_mock() {
     );
 
     let config = create_config(root.to_path_buf());
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    let results = crate::run(&config).expect("analysis should succeed");
 
     let unused_files: Vec<String> = results
         .unused_files
@@ -461,7 +462,7 @@ fn vitest_workspace_array_file_aliases_resolve() {
     );
 
     let config = create_config(root.to_path_buf());
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    let results = crate::run(&config).expect("analysis should succeed");
 
     let unresolved: Vec<&str> = results
         .unresolved_imports
@@ -535,8 +536,10 @@ fn relative_alias_replacement_exports_are_used_with_include_entry_exports() {
     );
 
     let mut config = create_config(root.to_path_buf());
-    config.include_entry_exports = true;
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    config.runtime = config
+        .runtime
+        .with(ResolvedConfigFlags::INCLUDE_ENTRY_EXPORTS);
+    let results = crate::run(&config).expect("analysis should succeed");
 
     let unused: Vec<String> = results
         .unused_exports
@@ -623,8 +626,10 @@ fn installed_package_alias_mock_exports_are_used_with_include_entry_exports() {
     );
 
     let mut config = create_config(root.to_path_buf());
-    config.include_entry_exports = true;
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    config.runtime = config
+        .runtime
+        .with(ResolvedConfigFlags::INCLUDE_ENTRY_EXPORTS);
+    let results = crate::run(&config).expect("analysis should succeed");
 
     assert_eq!(
         unused_export_keys(&results, root),
@@ -669,8 +674,10 @@ fn missing_package_alias_mock_keeps_precise_export_tracking() {
     );
 
     let mut config = create_config(root.to_path_buf());
-    config.include_entry_exports = true;
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    config.runtime = config
+        .runtime
+        .with(ResolvedConfigFlags::INCLUDE_ENTRY_EXPORTS);
+    let results = crate::run(&config).expect("analysis should succeed");
 
     assert_eq!(
         unused_export_keys(&results, root),
@@ -732,8 +739,10 @@ fn vite_mode_config_relative_alias_replacement_exports_are_used() {
     );
 
     let mut config = create_config(root.to_path_buf());
-    config.include_entry_exports = true;
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    config.runtime = config
+        .runtime
+        .with(ResolvedConfigFlags::INCLUDE_ENTRY_EXPORTS);
+    let results = crate::run(&config).expect("analysis should succeed");
 
     assert_eq!(
         unused_export_keys(&results, root),
@@ -815,8 +824,10 @@ fn tsconfig_paths_alias_replacement_exports_are_used_with_include_entry_exports(
     );
 
     let mut config = create_config(root.to_path_buf());
-    config.include_entry_exports = true;
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    config.runtime = config
+        .runtime
+        .with(ResolvedConfigFlags::INCLUDE_ENTRY_EXPORTS);
+    let results = crate::run(&config).expect("analysis should succeed");
 
     assert_eq!(
         unused_export_keys(&results, root),
@@ -884,8 +895,10 @@ fn constant_alias_replacement_exports_are_used_with_include_entry_exports() {
     );
 
     let mut config = create_config(root.to_path_buf());
-    config.include_entry_exports = true;
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    config.runtime = config
+        .runtime
+        .with(ResolvedConfigFlags::INCLUDE_ENTRY_EXPORTS);
+    let results = crate::run(&config).expect("analysis should succeed");
 
     assert_eq!(
         unused_export_keys(&results, root),

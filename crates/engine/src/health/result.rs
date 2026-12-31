@@ -1,8 +1,9 @@
 //! Health result assembly helpers.
 
+use crate::health::HealthExecutionFlags;
 use std::time::Duration;
 
-use fallow_config::ResolvedConfig;
+use fallow_config::{PartialRulesConfig, ResolvedConfig, Severity};
 use fallow_output::{HealthGrouping, HealthReport, HealthTimings};
 use fallow_types::discover::DiscoveredFile;
 use fallow_types::workspace::WorkspaceDiagnostic;
@@ -11,7 +12,8 @@ use crate::results::HealthAnalysisResult;
 
 use super::HealthExecutionOptions;
 use super::css_analytics::{
-    HealthScanCtx, StylingAnalysisArtifacts, compute_css_analytics_report_with_artifacts,
+    CssAnalyticsReportInput, HealthDeltaMode, HealthScanCtx, StylingAnalysisArtifacts,
+    compute_css_analytics_report_with_delta,
 };
 use super::pipeline::HealthScope;
 
@@ -20,6 +22,10 @@ pub(super) struct HealthOutputParts {
     pub(super) grouping: Option<HealthGrouping>,
     pub(super) timings: Option<HealthTimings>,
     pub(super) coverage_gaps_has_findings: bool,
+    pub(super) coverage_gaps_has_error_findings: bool,
+    pub(super) judged_threshold_overrides: Option<Vec<fallow_output::ThresholdOverrideState>>,
+    pub(super) findings_gate: crate::results::HealthFindingsGate,
+    pub(super) unmeasured_score_points: f64,
 }
 
 struct HealthReportSideEffectsInput<'a> {
@@ -31,11 +37,13 @@ struct HealthReportSideEffectsInput<'a> {
     /// imports + member accesses without a resolved graph (Phase 3d).
     modules: &'a [fallow_types::extract::ModuleInfo],
     config: &'a ResolvedConfig,
+    workspaces: &'a [fallow_config::WorkspaceInfo],
     ignore_set: &'a globset::GlobSet,
     changed_files: Option<&'a rustc_hash::FxHashSet<std::path::PathBuf>>,
-    ws_roots: Option<&'a [std::path::PathBuf]>,
+    ws_roots: Option<&'a crate::workspace_scope::WorkspaceScope>,
     dead_code_results: Option<&'a fallow_types::results::AnalysisResults>,
     styling_artifacts: Option<&'a StylingAnalysisArtifacts>,
+    delta_mode: Option<HealthDeltaMode<'a>>,
 }
 
 pub(super) struct HealthFinalizeInput<'a, R> {
@@ -49,20 +57,27 @@ pub(super) struct HealthFinalizeInput<'a, R> {
     pub(super) should_fail_on_coverage_gaps: bool,
     pub(super) dead_code_results: Option<&'a fallow_types::results::AnalysisResults>,
     pub(super) styling_artifacts: Option<&'a StylingAnalysisArtifacts>,
+    pub(super) workspaces: &'a [fallow_config::WorkspaceInfo],
     pub(super) workspace_diagnostics: Vec<WorkspaceDiagnostic>,
+    pub(super) delta_mode: Option<HealthDeltaMode<'a>>,
 }
 
 struct HealthResultInput<R> {
     config: ResolvedConfig,
     report: HealthReport,
     branching_by_file: super::BranchingByFile,
+    split_facts_by_file: super::SplitFactsByFile,
     grouping: Option<HealthGrouping>,
     group_resolver: Option<R>,
     elapsed: Duration,
     timings: Option<HealthTimings>,
     coverage_gaps_has_findings: bool,
+    coverage_gaps_has_error_findings: bool,
     should_fail_on_coverage_gaps: bool,
     workspace_diagnostics: Vec<WorkspaceDiagnostic>,
+    judged_threshold_overrides: Option<Vec<fallow_output::ThresholdOverrideState>>,
+    findings_gate: crate::results::HealthFindingsGate,
+    unmeasured_score_points: f64,
 }
 
 pub(super) fn finalize_health_result<R>(
@@ -79,13 +94,19 @@ pub(super) fn finalize_health_result<R>(
         should_fail_on_coverage_gaps,
         dead_code_results,
         styling_artifacts,
+        workspaces,
         workspace_diagnostics,
+        delta_mode,
     } = input;
     let HealthOutputParts {
         mut report,
         grouping,
         timings,
         coverage_gaps_has_findings,
+        coverage_gaps_has_error_findings,
+        judged_threshold_overrides,
+        mut findings_gate,
+        unmeasured_score_points,
     } = output;
 
     // The caller captured `workspace_diagnostics` before the analysis started,
@@ -111,7 +132,7 @@ pub(super) fn finalize_health_result<R>(
     captured.retain(|diagnostic| !diagnostic.kind.is_health_stage());
     let workspace_diagnostics = fallow_types::workspace::merge_workspace_diagnostics(
         captured,
-        fallow_config::health_stage_workspace_diagnostics(&config.root),
+        fallow_config::health_stage_workspace_diagnostics(&config),
     );
 
     finalize_health_report_side_effects(&mut HealthReportSideEffectsInput {
@@ -120,66 +141,109 @@ pub(super) fn finalize_health_result<R>(
         files,
         modules,
         config: &config,
+        workspaces,
         ignore_set: &scope.ignore_set,
         changed_files: scope.changed_files.as_ref(),
-        ws_roots: scope.ws_roots.as_deref(),
+        ws_roots: scope.ws_roots.as_ref(),
         dead_code_results,
         styling_artifacts,
+        delta_mode,
     });
 
+    findings_gate.invalid_threshold_overrides = report
+        .threshold_findings
+        .iter()
+        .filter(|row| row.blocks())
+        .count();
+    if !opts.flags.contains(HealthExecutionFlags::COMPLEXITY) {
+        report.threshold_findings.clear();
+    } else if let Some(top) = opts.top {
+        report.threshold_findings.truncate(top);
+    }
+
+    let split_facts_by_file =
+        super::split_facts_by_file(files, modules, scope.changed_files.as_ref(), &report);
     build_health_result(HealthResultInput {
         config,
         report,
         branching_by_file: super::branching_by_file(files, modules),
+        split_facts_by_file,
         grouping,
         group_resolver: scope.group_resolver,
         elapsed,
         timings,
         coverage_gaps_has_findings,
+        coverage_gaps_has_error_findings,
         should_fail_on_coverage_gaps,
         workspace_diagnostics,
+        judged_threshold_overrides,
+        findings_gate,
+        unmeasured_score_points,
     })
 }
 
 fn finalize_health_report_side_effects(input: &mut HealthReportSideEffectsInput<'_>) {
-    if input.opts.css {
-        let scan_changed_files = if input.opts.css_deep {
-            None
-        } else {
-            input.changed_files
-        };
-        let output_changed_files = input.opts.css_deep.then_some(input.changed_files).flatten();
-        let computation = compute_css_analytics_report_with_artifacts(
-            input.files,
-            input.modules,
-            HealthScanCtx {
+    if input.opts.flags.contains(HealthExecutionFlags::CSS) {
+        let css_deep = input.opts.flags.contains(HealthExecutionFlags::CSS_DEEP);
+        let scan_changed_files = if css_deep { None } else { input.changed_files };
+        let output_changed_files = css_deep.then_some(input.changed_files).flatten();
+        let delta_mode = input.delta_mode.take();
+        let source_overrides = delta_mode.as_ref().and_then(HealthDeltaMode::base_sources);
+        let computation = compute_css_analytics_report_with_delta(CssAnalyticsReportInput {
+            files: input.files,
+            modules: input.modules,
+            ctx: HealthScanCtx {
                 config: input.config,
                 ignore_set: input.ignore_set,
                 changed_files: scan_changed_files,
                 output_changed_files,
                 ws_roots: input.ws_roots,
             },
-            input.styling_artifacts,
-        );
+            css_deep,
+            workspaces: Some(input.workspaces),
+            styling_artifacts: input.styling_artifacts,
+            delta_mode,
+        });
         input.report.styling_health = computation.as_ref().map(|computation| {
             super::styling_score::compute_styling_health_with_inputs(
                 &computation.report,
                 &computation.scoring_inputs,
             )
         });
-        input.report.css_analytics = computation.map(|computation| computation.report);
+        let (css_analytics, scoped_unused_definitions) = match computation {
+            Some(computation) => (
+                Some(computation.report),
+                Some(computation.scoped_unused_definitions),
+            ),
+            None => (None, None),
+        };
+        input.report.css_analytics = css_analytics;
         // Graduation (chunk 2): map the descriptive css candidates into first-class
         // styling findings, honoring inline suppression at production time. Styling
         // stays in its own domain (HealthReport), not the dead-code AnalysisResults.
-        input.report.styling_findings = build_styling_findings(
-            input.report.css_analytics.as_ref(),
-            input.modules,
-            input.files,
-            input.config,
-            input.opts.css_deep,
-            input.dead_code_results,
-        );
+        input.report.styling_findings = build_styling_findings(&StylingFindingsInput {
+            css: input.report.css_analytics.as_ref(),
+            scoped_unused_definitions: scoped_unused_definitions.as_ref(),
+            modules: input.modules,
+            files: input.files,
+            config: input.config,
+            include_cross_file_reachability: css_deep,
+            dead_code_results: input.dead_code_results,
+            source_overrides,
+        });
     }
+}
+
+struct StylingFindingsInput<'a> {
+    css: Option<&'a fallow_output::CssAnalyticsReport>,
+    scoped_unused_definitions:
+        Option<&'a rustc_hash::FxHashMap<String, Vec<fallow_extract::sfc_css::ScopedUnusedClass>>>,
+    modules: &'a [fallow_types::extract::ModuleInfo],
+    files: &'a [DiscoveredFile],
+    config: &'a ResolvedConfig,
+    include_cross_file_reachability: bool,
+    dead_code_results: Option<&'a fallow_types::results::AnalysisResults>,
+    source_overrides: Option<&'a rustc_hash::FxHashMap<std::path::PathBuf, String>>,
 }
 
 /// Graduate the descriptive css candidates into first-class `StylingFinding`s.
@@ -188,14 +252,17 @@ fn finalize_health_report_side_effects(input: &mut HealthReportSideEffectsInput<
 /// the module's parsed suppressions. First family: `css-token-drift` (Tailwind
 /// arbitrary values = hardcoded-instead-of-token). Default severity `warn` is
 /// applied downstream; the finding is verdict-neutral by default.
-fn build_styling_findings(
-    css: Option<&fallow_output::CssAnalyticsReport>,
-    modules: &[fallow_types::extract::ModuleInfo],
-    files: &[DiscoveredFile],
-    config: &ResolvedConfig,
-    include_cross_file_reachability: bool,
-    dead_code_results: Option<&fallow_types::results::AnalysisResults>,
-) -> Vec<fallow_output::StylingFinding> {
+fn build_styling_findings(input: &StylingFindingsInput<'_>) -> Vec<fallow_output::StylingFinding> {
+    let &StylingFindingsInput {
+        css,
+        scoped_unused_definitions,
+        modules,
+        files,
+        config,
+        include_cross_file_reachability,
+        dead_code_results,
+        source_overrides,
+    } = input;
     let Some(css) = css else {
         return Vec::new();
     };
@@ -203,9 +270,11 @@ fn build_styling_findings(
     let suppressions = StylingSuppressionIndex::new(modules, files, &config.root);
     let ctx = StylingFindingContext {
         css,
+        scoped_unused_definitions,
         config,
         include_cross_file_reachability,
         suppressions: &suppressions,
+        source_overrides,
     };
     let mut findings = Vec::new();
 
@@ -214,8 +283,53 @@ fn build_styling_findings(
     append_css_selector_complexity_findings(&mut findings, &ctx);
     append_css_dead_surface_findings(&mut findings, &ctx, dead_code_results);
     append_css_broken_reference_findings(&mut findings, &ctx);
+    apply_styling_rule_overrides(&mut findings, config);
 
     findings
+}
+
+/// The `overrides[].rules` field of the rule that owns a styling finding
+/// `code`.
+fn styling_override_rule(code: &str) -> Option<fn(&PartialRulesConfig) -> Option<Severity>> {
+    match code {
+        "css-token-drift" => Some(|rules| rules.css_token_drift),
+        "css-duplicate-block" => Some(|rules| rules.css_duplicate_block),
+        "css-selector-complexity" => Some(|rules| rules.css_selector_complexity),
+        "css-dead-surface" => Some(|rules| rules.css_dead_surface),
+        "css-broken-reference" => Some(|rules| rules.css_broken_reference),
+        _ => None,
+    }
+}
+
+/// Resolve `overrides[].rules` for the path of each styling finding. `off`
+/// removes the finding. `warn` and `error` set its `effective_severity`.
+///
+/// A duplicate block finding resolves for the path of the occurrence that it
+/// names, as the suppression comment does.
+///
+/// When the top-level rule is `off`, the finding builder adds no finding of
+/// the rule, so an override cannot raise one. Fallow reports such an
+/// override as `override-rule-ineffective` with the `base-rule-off` reason.
+fn apply_styling_rule_overrides(
+    findings: &mut Vec<fallow_output::StylingFinding>,
+    config: &ResolvedConfig,
+) {
+    if config.overrides.is_empty() {
+        return;
+    }
+    findings.retain_mut(|finding| {
+        let Some(rule) = styling_override_rule(&finding.code) else {
+            return true;
+        };
+        match config.override_severity_for_path(std::path::Path::new(&finding.path), rule) {
+            None => true,
+            Some(Severity::Off) => false,
+            Some(severity) => {
+                finding.effective_severity = styling_finding_severity(severity);
+                true
+            }
+        }
+    });
 }
 
 struct StylingSuppressionIndex<'a> {
@@ -244,7 +358,7 @@ impl<'a> StylingSuppressionIndex<'a> {
         Self { by_rel_path }
     }
 
-    fn contains(&self, path: &str, line: u32, kind: fallow_types::suppress::IssueKind) -> bool {
+    fn contains(&self, path: &str, line: u32, kind: fallow_types::suppress::Rule) -> bool {
         self.by_rel_path.get(path).is_some_and(|supps| {
             fallow_types::suppress::is_file_suppressed(supps, kind)
                 || fallow_types::suppress::is_suppressed(supps, line, kind)
@@ -254,18 +368,16 @@ impl<'a> StylingSuppressionIndex<'a> {
 
 struct StylingFindingContext<'a, 's> {
     css: &'a fallow_output::CssAnalyticsReport,
+    scoped_unused_definitions:
+        Option<&'a rustc_hash::FxHashMap<String, Vec<fallow_extract::sfc_css::ScopedUnusedClass>>>,
     config: &'a ResolvedConfig,
     include_cross_file_reachability: bool,
     suppressions: &'s StylingSuppressionIndex<'a>,
+    source_overrides: Option<&'a rustc_hash::FxHashMap<std::path::PathBuf, String>>,
 }
 
 impl StylingFindingContext<'_, '_> {
-    fn is_suppressed(
-        &self,
-        path: &str,
-        line: u32,
-        kind: fallow_types::suppress::IssueKind,
-    ) -> bool {
+    fn is_suppressed(&self, path: &str, line: u32, kind: fallow_types::suppress::Rule) -> bool {
         self.suppressions.contains(path, line, kind)
     }
 }
@@ -293,12 +405,15 @@ fn append_tailwind_arbitrary_value_findings(
         if ctx.is_suppressed(
             &candidate.path,
             candidate.line,
-            fallow_types::suppress::IssueKind::CssTokenDrift,
+            fallow_types::suppress::Rule::CssTokenDrift,
         ) {
             continue;
         }
         findings.push(fallow_output::StylingFinding {
-            internal: fallow_output::StylingFindingInternal::default(),
+            internal: fallow_output::StylingFindingInternal {
+                use_paths: candidate.use_paths.clone(),
+                ..fallow_output::StylingFindingInternal::default()
+            },
             code: "css-token-drift".to_string(),
             sub_kind: "tailwind-arbitrary-value".to_string(),
             path: candidate.path.clone(),
@@ -326,7 +441,7 @@ fn append_cva_variant_token_drift_findings(
         if ctx.is_suppressed(
             &candidate.path,
             candidate.line,
-            fallow_types::suppress::IssueKind::CssTokenDrift,
+            fallow_types::suppress::Rule::CssTokenDrift,
         ) {
             continue;
         }
@@ -365,7 +480,7 @@ fn append_raw_style_value_findings(
         if ctx.is_suppressed(
             &candidate.path,
             candidate.line,
-            fallow_types::suppress::IssueKind::CssTokenDrift,
+            fallow_types::suppress::Rule::CssTokenDrift,
         ) {
             continue;
         }
@@ -404,7 +519,7 @@ fn append_near_duplicate_theme_token_findings(
         if ctx.is_suppressed(
             &candidate.path,
             candidate.line,
-            fallow_types::suppress::IssueKind::CssTokenDrift,
+            fallow_types::suppress::Rule::CssTokenDrift,
         ) {
             continue;
         }
@@ -452,7 +567,7 @@ fn append_near_duplicate_css_in_js_token_findings(
         if ctx.is_suppressed(
             &candidate.path,
             candidate.line,
-            fallow_types::suppress::IssueKind::CssTokenDrift,
+            fallow_types::suppress::Rule::CssTokenDrift,
         ) {
             continue;
         }
@@ -516,7 +631,7 @@ fn append_duplicate_declaration_block_findings(
         if ctx.is_suppressed(
             &first.path,
             first.line,
-            fallow_types::suppress::IssueKind::CssDuplicateBlock,
+            fallow_types::suppress::Rule::CssDuplicateBlock,
         ) {
             continue;
         }
@@ -555,7 +670,7 @@ fn append_cva_duplicate_variant_block_findings(
         if ctx.is_suppressed(
             &first.path,
             first.line,
-            fallow_types::suppress::IssueKind::CssDuplicateBlock,
+            fallow_types::suppress::Rule::CssDuplicateBlock,
         ) {
             continue;
         }
@@ -607,12 +722,13 @@ fn append_selector_complexity_finding(
     if ctx.is_suppressed(
         &file.path,
         rule.line,
-        fallow_types::suppress::IssueKind::CssSelectorComplexity,
+        fallow_types::suppress::Rule::CssSelectorComplexity,
     ) {
         return;
     }
     let (sub_kind, value, reason) = selector_complexity_finding(rule);
-    let confidence_kind = selector_complexity_confidence_kind(ctx.config, &file.path, rule);
+    let confidence_kind =
+        selector_complexity_confidence_kind(ctx.config, &file.path, rule, ctx.source_overrides);
     let (confidence, agent_disposition, fix_hint) = if let Some(kind) = confidence_kind {
         (
             fallow_output::StylingFindingConfidence::Low,
@@ -629,8 +745,7 @@ fn append_selector_complexity_finding(
     findings.push(fallow_output::StylingFinding {
         internal: fallow_output::StylingFindingInternal {
             rule_selector: Some(rule.selector.clone()).filter(|selector| !selector.is_empty()),
-            group_paths: Vec::new(),
-            introduced: None,
+            ..fallow_output::StylingFindingInternal::default()
         },
         code: "css-selector-complexity".to_string(),
         sub_kind: sub_kind.to_string(),
@@ -666,28 +781,57 @@ fn append_scoped_unused_findings(
     ctx: &StylingFindingContext<'_, '_>,
 ) {
     for candidate in &ctx.css.scoped_unused {
-        if ctx.is_suppressed(
-            &candidate.path,
-            1,
-            fallow_types::suppress::IssueKind::CssDeadSurface,
-        ) {
-            continue;
-        }
+        let (line, classes): (u32, Vec<&str>) = if let Some(definitions) = ctx
+            .scoped_unused_definitions
+            .and_then(|map| map.get(&candidate.path))
+        {
+            let surviving: Vec<&fallow_extract::sfc_css::ScopedUnusedClass> = definitions
+                .iter()
+                .filter(|def| {
+                    !ctx.is_suppressed(
+                        &candidate.path,
+                        def.line.max(1),
+                        fallow_types::suppress::Rule::CssDeadSurface,
+                    )
+                })
+                .collect();
+            if surviving.is_empty() {
+                continue;
+            }
+            let first_line = surviving
+                .iter()
+                .map(|def| def.line.max(1))
+                .min()
+                .unwrap_or(1);
+            let mut names: Vec<&str> = surviving.iter().map(|def| def.name.as_str()).collect();
+            names.dedup();
+            (first_line, names)
+        } else {
+            let line = candidate.line.max(1);
+            if ctx.is_suppressed(
+                &candidate.path,
+                line,
+                fallow_types::suppress::Rule::CssDeadSurface,
+            ) {
+                continue;
+            }
+            (line, candidate.classes.iter().map(String::as_str).collect())
+        };
         findings.push(fallow_output::StylingFinding {
             internal: fallow_output::StylingFindingInternal::default(),
             code: "css-dead-surface".to_string(),
             sub_kind: "scoped-unused-class".to_string(),
             path: candidate.path.clone(),
-            line: 1,
+            line,
             value: format!(
                 "{} scoped {} unused: {}",
-                candidate.classes.len(),
-                if candidate.classes.len() == 1 {
+                classes.len(),
+                if classes.len() == 1 {
                     "class"
                 } else {
                     "classes"
                 },
-                candidate.classes.join(", ")
+                classes.join(", ")
             ),
             effective_severity: styling_finding_severity(ctx.config.rules.css_dead_surface),
             blast_radius: None,
@@ -726,7 +870,7 @@ fn append_unused_theme_token_findings(
         if ctx.is_suppressed(
             &candidate.path,
             candidate.line,
-            fallow_types::suppress::IssueKind::CssDeadSurface,
+            fallow_types::suppress::Rule::CssDeadSurface,
         ) {
             continue;
         }
@@ -759,7 +903,7 @@ fn append_unreferenced_css_class_findings(
         if ctx.is_suppressed(
             &candidate.path,
             candidate.line,
-            fallow_types::suppress::IssueKind::CssDeadSurface,
+            fallow_types::suppress::Rule::CssDeadSurface,
         ) {
             continue;
         }
@@ -792,7 +936,7 @@ fn append_unreferenced_keyframe_findings(
         if ctx.is_suppressed(
             &candidate.path,
             1,
-            fallow_types::suppress::IssueKind::CssDeadSurface,
+            fallow_types::suppress::Rule::CssDeadSurface,
         ) {
             continue;
         }
@@ -825,7 +969,7 @@ fn append_unused_font_face_findings(
         if ctx.is_suppressed(
             &candidate.path,
             1,
-            fallow_types::suppress::IssueKind::CssDeadSurface,
+            fallow_types::suppress::Rule::CssDeadSurface,
         ) {
             continue;
         }
@@ -858,7 +1002,7 @@ fn append_unused_at_rule_findings(
         if ctx.is_suppressed(
             &candidate.path,
             1,
-            fallow_types::suppress::IssueKind::CssDeadSurface,
+            fallow_types::suppress::Rule::CssDeadSurface,
         ) {
             continue;
         }
@@ -911,7 +1055,7 @@ fn append_unresolved_class_reference_findings(
         if ctx.is_suppressed(
             &candidate.path,
             candidate.line,
-            fallow_types::suppress::IssueKind::CssBrokenReference,
+            fallow_types::suppress::Rule::CssBrokenReference,
         ) {
             continue;
         }
@@ -941,10 +1085,11 @@ fn append_undefined_keyframe_findings(
     ctx: &StylingFindingContext<'_, '_>,
 ) {
     for candidate in &ctx.css.undefined_keyframes {
+        let line = candidate.line.max(1);
         if ctx.is_suppressed(
             &candidate.path,
-            1,
-            fallow_types::suppress::IssueKind::CssBrokenReference,
+            line,
+            fallow_types::suppress::Rule::CssBrokenReference,
         ) {
             continue;
         }
@@ -953,7 +1098,7 @@ fn append_undefined_keyframe_findings(
             code: "css-broken-reference".to_string(),
             sub_kind: "undefined-keyframes".to_string(),
             path: candidate.path.clone(),
-            line: 1,
+            line,
             value: candidate.name.clone(),
             effective_severity: styling_finding_severity(ctx.config.rules.css_broken_reference),
             blast_radius: None,
@@ -989,11 +1134,11 @@ fn append_dead_style_export_findings(
         if ctx.is_suppressed(
             &path,
             export.line,
-            fallow_types::suppress::IssueKind::CssDeadSurface,
+            fallow_types::suppress::Rule::CssDeadSurface,
         ) {
             continue;
         }
-        let Some(surface) = classify_dead_style_export(export) else {
+        let Some(surface) = classify_dead_style_export(export, ctx.source_overrides) else {
             continue;
         };
         findings.push(fallow_output::StylingFinding {
@@ -1030,10 +1175,23 @@ struct DeadStyleExportSurface {
     family: &'static str,
 }
 
+fn read_source_with_overrides<'a>(
+    path: &std::path::Path,
+    source_overrides: Option<&'a rustc_hash::FxHashMap<std::path::PathBuf, String>>,
+) -> Option<std::borrow::Cow<'a, str>> {
+    if let Some(text) = source_overrides.and_then(|map| map.get(path)) {
+        return Some(std::borrow::Cow::Borrowed(text.as_str()));
+    }
+    std::fs::read_to_string(path)
+        .ok()
+        .map(std::borrow::Cow::Owned)
+}
+
 fn classify_dead_style_export(
     export: &fallow_types::results::UnusedExport,
+    source_overrides: Option<&rustc_hash::FxHashMap<std::path::PathBuf, String>>,
 ) -> Option<DeadStyleExportSurface> {
-    let source = std::fs::read_to_string(&export.path).ok()?;
+    let source = read_source_with_overrides(&export.path, source_overrides)?;
     let window = source_window(&source, export.line, 5);
     if window.contains("styled.") || window.contains("styled(") {
         let family = if source.contains("@emotion/styled") {
@@ -1222,14 +1380,13 @@ fn selector_complexity_confidence_kind(
     config: &ResolvedConfig,
     path: &str,
     rule: &fallow_types::extract::CssRuleMetric,
+    source_overrides: Option<&rustc_hash::FxHashMap<std::path::PathBuf, String>>,
 ) -> Option<SelectorComplexityConfidenceKind> {
     if rule.important_count == 0 {
         return None;
     }
     let full_path = config.root.join(path);
-    let Ok(source) = std::fs::read_to_string(full_path) else {
-        return None;
-    };
+    let source = read_source_with_overrides(&full_path, source_overrides)?;
     let target_line = usize::try_from(rule.line).unwrap_or(usize::MAX);
     let start_line = target_line.saturating_sub(8).max(1);
     let end_line = target_line.saturating_add(4);
@@ -1288,19 +1445,25 @@ fn build_health_result<R>(input: HealthResultInput<R>) -> HealthAnalysisResult<R
         config,
         report,
         branching_by_file,
+        split_facts_by_file,
         grouping,
         group_resolver,
         elapsed,
         timings,
         coverage_gaps_has_findings,
+        coverage_gaps_has_error_findings,
         should_fail_on_coverage_gaps,
         workspace_diagnostics,
+        judged_threshold_overrides,
+        findings_gate,
+        unmeasured_score_points,
     } = input;
 
     HealthAnalysisResult {
         report,
         type_aware_meta: None,
         branching_by_file,
+        split_facts_by_file,
         grouping,
         group_resolver,
         config,
@@ -1308,7 +1471,122 @@ fn build_health_result<R>(input: HealthResultInput<R>) -> HealthAnalysisResult<R
         elapsed,
         timings,
         coverage_gaps_has_findings,
+        coverage_gaps_has_error_findings,
         should_fail_on_coverage_gaps,
         changed_files_analyzed: None,
+        judged_threshold_overrides,
+        findings_gate,
+        unmeasured_score_points,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use fallow_config::{ConfigOverride, FallowConfig, PartialRulesConfig};
+    use fallow_output::{StylingFinding, StylingFindingInternal, StylingFindingSeverity};
+
+    use super::apply_styling_rule_overrides;
+
+    const CODES: [&str; 5] = [
+        "css-token-drift",
+        "css-duplicate-block",
+        "css-selector-complexity",
+        "css-dead-surface",
+        "css-broken-reference",
+    ];
+
+    fn finding(code: &str, path: &str) -> StylingFinding {
+        StylingFinding {
+            internal: StylingFindingInternal::default(),
+            code: code.to_owned(),
+            sub_kind: String::new(),
+            path: path.to_owned(),
+            line: 1,
+            value: String::new(),
+            effective_severity: StylingFindingSeverity::Warn,
+            blast_radius: None,
+            confidence: None,
+            agent_disposition: None,
+            nearest_token: None,
+            fix_hint: None,
+            actions: Vec::new(),
+        }
+    }
+
+    fn config(code: &str, severity: &str) -> fallow_config::ResolvedConfig {
+        let rules: PartialRulesConfig =
+            serde_json::from_value(serde_json::json!({ code: severity })).expect("rule key");
+        FallowConfig {
+            overrides: vec![ConfigOverride {
+                files: vec!["src/**".to_owned()],
+                rules,
+            }],
+            ..FallowConfig::default()
+        }
+        .resolve(
+            "/project".into(),
+            fallow_config::OutputFormat::Json,
+            1,
+            true,
+            true,
+            None,
+        )
+    }
+
+    /// Each `css-*` rule resolves its own override for the path of the
+    /// finding, and leaves the other rules and paths as they are.
+    #[test]
+    fn each_css_rule_resolves_its_own_override() {
+        for code in CODES {
+            let other = CODES.iter().find(|other| **other != code).expect("other");
+            let findings = || {
+                vec![
+                    finding(code, "src/a.css"),
+                    finding(code, "lib/a.css"),
+                    finding(other, "src/a.css"),
+                ]
+            };
+            let severities = |findings: &[StylingFinding]| {
+                findings
+                    .iter()
+                    .map(|f| (f.code.clone(), f.path.clone(), f.effective_severity))
+                    .collect::<Vec<_>>()
+            };
+
+            let mut off = findings();
+            apply_styling_rule_overrides(&mut off, &config(code, "off"));
+            assert_eq!(
+                severities(&off),
+                severities(&findings()[1..]),
+                "{code}: off removes the matched finding only"
+            );
+
+            let mut raised = findings();
+            apply_styling_rule_overrides(&mut raised, &config(code, "error"));
+            let mut expected = findings();
+            expected[0].effective_severity = StylingFindingSeverity::Error;
+            assert_eq!(severities(&raised), severities(&expected), "{code}: error");
+
+            let mut lowered: Vec<StylingFinding> = findings()
+                .into_iter()
+                .map(|mut f| {
+                    f.effective_severity = StylingFindingSeverity::Error;
+                    f
+                })
+                .collect();
+            apply_styling_rule_overrides(&mut lowered, &config(code, "warn"));
+            assert_eq!(
+                lowered
+                    .iter()
+                    .map(|f| f.effective_severity)
+                    .collect::<Vec<_>>(),
+                [
+                    StylingFindingSeverity::Warn,
+                    StylingFindingSeverity::Error,
+                    StylingFindingSeverity::Error,
+                ],
+                "{code}: warn"
+            );
+        }
     }
 }

@@ -1,3 +1,4 @@
+use fallow_config::ResolvedConfigFlags;
 use std::fs;
 use std::path::Path;
 
@@ -11,8 +12,10 @@ fn waku_routes_are_entries_and_only_framework_exports_are_credited() {
     write_waku_app(root, "src");
 
     let mut config = create_config(root.to_path_buf());
-    config.include_entry_exports = true;
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    config.runtime = config
+        .runtime
+        .with(ResolvedConfigFlags::INCLUDE_ENTRY_EXPORTS);
+    let results = crate::run(&config).expect("analysis should succeed");
     let unused_files = unused_file_paths(&results, root);
     let unused_exports = unused_export_names(&results, root);
 
@@ -92,8 +95,10 @@ fn waku_src_dir_from_config_moves_the_route_root() {
     );
 
     let mut config = create_config(root.to_path_buf());
-    config.include_entry_exports = true;
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    config.runtime = config
+        .runtime
+        .with(ResolvedConfigFlags::INCLUDE_ENTRY_EXPORTS);
+    let results = crate::run(&config).expect("analysis should succeed");
     let unused_files = unused_file_paths(&results, root);
     let unused_exports = unused_export_names(&results, root);
 
@@ -135,7 +140,7 @@ fn waku_pages_need_the_waku_dependency() {
     );
 
     let config = create_config(root.to_path_buf());
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    let results = crate::run(&config).expect("analysis should succeed");
     let unused_files = unused_file_paths(&results, root);
 
     assert!(

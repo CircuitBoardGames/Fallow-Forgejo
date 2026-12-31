@@ -16,6 +16,7 @@ impl ModuleInfoExtractor {
         self.remap_handled_spans(&mut remap);
         self.remap_security_spans(&mut remap);
         self.remap_site_offsets(&mut remap);
+        self.remap_shared_state(&mut remap);
     }
 
     /// Remap the facts that store only the start offset of a site.
@@ -29,6 +30,9 @@ impl ModuleInfoExtractor {
         for reference in &mut self.import_binding_references {
             reference.span_start = remap_start(reference.span_start);
         }
+        super::proof_sites::remap_starts(&mut self.proof_facts, &mut remap_start);
+        super::proof_sites::remap_block_wrapper_starts(&mut self.proof_scan, &mut remap_start);
+        self.remap_contract_offsets(&mut remap_start);
         for start in self
             .callee_uses
             .iter_mut()
@@ -48,11 +52,52 @@ impl ModuleInfoExtractor {
         for start in &mut self.client_only_dynamic_import_spans {
             *start = remap_start(*start);
         }
+        for read in &mut self.env_reads {
+            read.span_start = remap_start(read.span_start);
+        }
         for binding in &mut self.tainted_bindings {
             // `0` means that the binding has no source read.
             if binding.source_span_start != 0 {
                 binding.source_span_start = remap_start(binding.source_span_start);
             }
+        }
+        for fact in &mut self.semantic_facts {
+            if let fallow_types::extract::SemanticFact::NewDynamicImportMember(span_start)
+            | fallow_types::extract::SemanticFact::AmbientValueExport(span_start)
+            | fallow_types::extract::SemanticFact::TypeOnlyNamespaceExport(span_start) = fact
+            {
+                *span_start = remap_start(*span_start);
+            }
+            if let fallow_types::extract::SemanticFact::OuterClientWrite(write) = fact {
+                write.span_start = remap_start(write.span_start);
+                write.transaction_start = remap_start(write.transaction_start);
+            }
+        }
+    }
+
+    fn remap_contract_offsets(&mut self, remap_start: &mut impl FnMut(u32) -> u32) {
+        for contract in &mut self.function_contracts.declarations {
+            contract.span_start = remap_start(contract.span_start);
+            for key in &mut contract.return_keys {
+                key.span_start = remap_start(key.span_start);
+            }
+            for param in &mut contract.params {
+                param.span_start = remap_start(param.span_start);
+                for key in &mut param.keys {
+                    key.span_start = remap_start(key.span_start);
+                }
+            }
+        }
+        for site in self
+            .function_contracts
+            .calls
+            .iter_mut()
+            .flat_map(|calls| calls.sites.iter_mut())
+        {
+            site.span_start = remap_start(site.span_start);
+        }
+        for escape in &mut self.function_contracts.escapes {
+            escape.span_start = remap_start(escape.span_start);
         }
     }
 
@@ -60,13 +105,14 @@ impl ModuleInfoExtractor {
     fn remap_graph_spans(&mut self, remap: &mut impl FnMut(Span) -> Span) {
         for export in &mut self.exports {
             export.span = remap(export.span);
-            for member in &mut export.members {
+            for member in export.members_mut() {
                 member.span = remap(member.span);
             }
         }
         for import in &mut self.imports {
             import.span = remap(import.span);
             import.source_span = remap(import.source_span);
+            import.statement_span = remap(import.statement_span);
         }
         for re_export in &mut self.re_exports {
             re_export.span = remap(re_export.span);
@@ -82,10 +128,23 @@ impl ModuleInfoExtractor {
         for (span, _) in &mut self.import_load_kind_marks {
             *span = remap(*span);
         }
+        for (span, _) in &mut self.new_url_context.worker_url_globals {
+            *span = remap(*span);
+        }
+        for fact in &mut self.semantic_facts {
+            if let fallow_types::extract::SemanticFact::WorkerScriptUrl(url) = fact {
+                let span = remap(Span::new(url.span_start, url.span_end));
+                url.span_start = span.start;
+                url.span_end = span.end;
+            }
+        }
         for require_call in &mut self.require_calls {
             require_call.span = remap(require_call.span);
         }
         for (_, span) in &mut self.package_resolve_sites {
+            *span = remap(*span);
+        }
+        for (_, span) in &mut self.package_resolve_specifiers {
             *span = remap(*span);
         }
     }

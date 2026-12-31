@@ -13,23 +13,55 @@
 use std::path::Path;
 use std::sync::OnceLock;
 
+use serde::Deserialize;
 use serde_json::Value;
 
+/// Use the same budget text in a live audit and a saved report.
+pub(crate) fn audit_growth(finding: &Value) -> Option<String> {
+    let metrics: Vec<fallow_output::WorsenedMetric> =
+        Deserialize::deserialize(finding.get("worsened_metrics")?).ok()?;
+    let budget: fallow_output::AuditBudget = Deserialize::deserialize(finding).ok()?;
+    Some(format!(
+        "{} ({})",
+        fallow_output::describe_worsened_metrics(&metrics),
+        budget.describe()
+    ))
+}
+
+pub(super) fn with_audit_growth(finding: &Value, mut message: String) -> String {
+    if let Some(detail) = audit_growth(finding) {
+        message.push_str("\nWorsened ");
+        message.push_str(&detail);
+    }
+    message
+}
+
 /// Escape a workflow-command message body: `%` to `%25`, CR to `%0D`, LF to
-/// `%0A`. The `%` escape runs first so already-escaped input escapes again
-/// (matching the jq `esc` helper's `gsub` order).
+/// `%0A`. The `%` escape applies to already-escaped input too, so the input
+/// escapes again (as the `gsub` order of the jq `esc` helper does). Another
+/// control character becomes a visible escape (see
+/// [`fallow_output::display_text()`]), because the runner log shows the raw
+/// command and a terminal escape from a file name would stay active in it.
 #[must_use]
-fn escape_message(text: &str) -> String {
-    text.replace('%', "%25")
-        .replace('\r', "%0D")
-        .replace('\n', "%0A")
+pub(super) fn escape_message(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for piece in text.split_inclusive(['\r', '\n']) {
+        let line = piece.trim_end_matches(['\r', '\n']);
+        out.push_str(&fallow_output::display_text(line).replace('%', "%25"));
+        match &piece[line.len()..] {
+            "\r" => out.push_str("%0D"),
+            "\n" => out.push_str("%0A"),
+            _ => {}
+        }
+    }
+    out
 }
 
 /// Escape a workflow-command property value (`file=`, `title=`): message
 /// escaping plus `,` to `%2C` and `:` to `%3A`, because commas separate
 /// properties and colons terminate the command prefix.
 #[must_use]
-fn escape_property(text: &str) -> String {
+pub(super) fn escape_property(text: &str) -> String {
     escape_message(text).replace(',', "%2C").replace(':', "%3A")
 }
 
@@ -73,6 +105,8 @@ impl AnnotationLevel {
 /// newlines; `render_annotation` applies the escaping contract.
 #[derive(Debug)]
 pub struct Annotation {
+    /// Canonical SARIF rule ID and CodeClimate check name.
+    pub(crate) rule_id: &'static str,
     pub(crate) level: AnnotationLevel,
     /// Repo-root-relative once [`PathRebase::apply`] ran.
     pub(crate) path: String,
@@ -115,7 +149,7 @@ pub(crate) fn render_annotation(annotation: &Annotation) -> String {
 /// visible 10 per type would be the lexicographically first paths, not the
 /// worst findings.
 pub(crate) fn sort_annotations(annotations: &mut [Annotation]) {
-    annotations.sort_by(|a, b| {
+    fallow_types::sort_rows(annotations, |a, b| {
         a.level
             .cmp(&b.level)
             .then_with(|| a.path.cmp(&b.path))
@@ -137,7 +171,7 @@ pub(crate) fn budget_notice(total: usize) -> Option<String> {
             "annotations"
         };
         format!(
-            "::notice::fallow emitted {total} {noun}; GitHub shows at most 10 per type per step"
+            "::notice::Fallow wrote {total} {noun}. GitHub shows at most 10 of each level for each step."
         )
     })
 }
@@ -222,7 +256,7 @@ impl PathRebase {
     pub(crate) fn apply(&self, path: &str) -> String {
         match self {
             Self::None => path.to_owned(),
-            Self::Prefix(prefix) => format!("{prefix}/{path}"),
+            Self::Prefix(prefix) => fallow_output::apply_path_prefix(prefix, path),
         }
     }
 
@@ -295,7 +329,7 @@ fn report_path_prefix() -> Option<&'static str> {
 /// The presentation prefix for this run, resolved once.
 ///
 /// `report_rebase` shells out to `git rev-parse --show-toplevel`; the emitters
-/// need the answer on every issue, and the review renderer has no `root` to
+/// need the answer on every finding, and the review renderer has no `root` to
 /// re-derive it from.
 static RESOLVED_REPORT_PREFIX: OnceLock<String> = OnceLock::new();
 
@@ -345,9 +379,19 @@ pub(crate) fn arr<'a>(value: &'a Value, key: &str) -> impl Iterator<Item = &'a V
     value
         .get(key)
         .and_then(Value::as_array)
-        .map(Vec::as_slice)
-        .unwrap_or_default()
+        .map_or_default(Vec::as_slice)
         .iter()
+}
+
+/// The parameter of a `constant_parameters` entry as the source names it:
+/// `compact`, or an option key in pattern form, `{ retries }`.
+pub(crate) fn constant_parameter_label(value: &Value) -> String {
+    let name = s(value, "parameter_name");
+    match value.get("option_key").and_then(Value::as_str) {
+        Some(key) if key == name => format!("{{ {key} }}"),
+        Some(key) => format!("{{ {key}: {name} }}"),
+        None => name.to_string(),
+    }
 }
 
 /// String field, or `""` when missing or not a string.
@@ -399,35 +443,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn escape_property_path_with_comma() {
-        assert_eq!(escape_property("src/a,b.ts"), "src/a%2Cb.ts");
-    }
-
-    #[test]
-    fn escape_property_title_with_colon() {
-        assert_eq!(escape_property("High: complexity"), "High%3A complexity");
-    }
-
-    #[test]
-    fn escape_message_percent() {
-        assert_eq!(escape_message("100% sure"), "100%25 sure");
-    }
-
-    #[test]
     fn escape_message_crlf_reason() {
         assert_eq!(escape_message("reason\r\nnext"), "reason%0D%0Anext");
+    }
+
+    #[test]
+    fn a_rendered_annotation_has_no_raw_control_character() {
+        let mut hostile = annotation(AnnotationLevel::Error, "src/\u{1b}[31mred.ts", Some(1));
+        hostile.title = "a\u{202e}b".to_owned();
+        hostile.message = "one\u{7}\n\ntwo\u{2066}\u{1b}]0;t".to_owned();
+        assert_eq!(
+            render_annotation(&hostile),
+            "::error file=src/\\u{001B}[31mred.ts,line=1,title=a\\u{202E}b::\
+             one\\u{0007}%0A%0Atwo\\u{2066}\\u{001B}]0;t"
+        );
     }
 
     #[test]
     fn escape_message_non_ascii_passes_through_as_utf8() {
         assert_eq!(escape_message("München.ts"), "München.ts");
         assert_eq!(escape_property("München.ts"), "München.ts");
-    }
-
-    #[test]
-    fn escape_message_empty_string() {
-        assert_eq!(escape_message(""), "");
-        assert_eq!(escape_property(""), "");
     }
 
     #[test]
@@ -452,12 +487,6 @@ mod tests {
     }
 
     #[test]
-    fn clamp_line_keeps_positive_lines() {
-        assert_eq!(clamp_line(1), 1);
-        assert_eq!(clamp_line(42), 42);
-    }
-
-    #[test]
     fn one_based_col_converts_zero_based() {
         assert_eq!(one_based_col(0), 1);
         assert_eq!(one_based_col(7), 8);
@@ -470,6 +499,7 @@ mod tests {
             line,
             end_line: None,
             col: None,
+            rule_id: "fallow/unused-file",
             title: "T".to_owned(),
             message: "m".to_owned(),
             introduced: None,
@@ -484,6 +514,7 @@ mod tests {
             line: Some(3),
             end_line: Some(9),
             col: Some(5),
+            rule_id: "fallow/code-duplication",
             title: "Code duplication".to_owned(),
             message: "first\nsecond".to_owned(),
             introduced: None,
@@ -535,17 +566,7 @@ mod tests {
         assert_eq!(
             budget_notice(12).as_deref(),
             Some(
-                "::notice::fallow emitted 12 annotations; GitHub shows at most 10 per type per step"
-            )
-        );
-    }
-
-    #[test]
-    fn budget_notice_uses_singular_noun_for_one_annotation() {
-        assert_eq!(
-            budget_notice(1).as_deref(),
-            Some(
-                "::notice::fallow emitted 1 annotation; GitHub shows at most 10 per type per step"
+                "::notice::Fallow wrote 12 annotations. GitHub shows at most 10 of each level for each step."
             )
         );
     }

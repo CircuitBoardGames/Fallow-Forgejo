@@ -4,11 +4,13 @@
  * `fallow schema` capability manifest (issues #1188 and #1189).
  *
  * Targets: `<target>/SKILL.md` and, when present,
- * `<target>/references/cli-reference.md` and `<target>/references/mcp.md`.
+ * `<target>/references/cli-reference.md` (the command index), every
+ * `<target>/references/cli/*.md` file (one per command or shared topic),
+ * `<target>/references/rules.md` and `<target>/references/mcp.md`.
  * SKILL.md sections:
  *
  *   <!-- generated:commands:start -->    ... <!-- generated:commands:end -->
- *   <!-- generated:issue-types:start --> ... <!-- generated:issue-types:end -->
+ *   <!-- generated:rules:start --> ... <!-- generated:rules:end -->
  *   <!-- generated:task-matrix:start --> ... <!-- generated:task-matrix:end -->
  *
  * references/mcp.md carries the `generated:mcp-tools:*` section (moved out of
@@ -17,7 +19,9 @@
  * catalogue the server lists under resources/list and
  * resources/templates/list). CLI reference sections use `generated:flags:*` markers for global
  * flags, bare `fallow` combined-mode flags, command-local flags, and the
- * dead-code issue filter table.
+ * dead-code finding filter table. The CLI reference is split over several files
+ * so that each file fits in one MCP response; a section lives in exactly one of
+ * them, and a section that two files carry fails the run.
  *
  * A target whose text contains NEITHER marker of a section has not adopted
  * that section and is skipped; a half-present marker pair still fails loudly.
@@ -25,9 +29,12 @@
  * Merge-splice contract:
  * - IDENTITY columns are always regenerated from the manifest (row set, ids,
  *   filter flags, fixable, suppress comments; kind/license/key-params on
- *   mcp-tools; name/MIME/template on mcp-resources).
+ *   mcp-tools; name/MIME/template on mcp-resources; Flag, Type, Default and
+ *   Description on flag tables). A flag Description is the long help of the
+ *   flag when it has one, else the short help, so the clap doc comment is the
+ *   one source of flag prose.
  * - CURATED columns (`Purpose` and `Key Flags` on commands, `Description` on
- *   issue-types, mcp-tools, and mcp-resources) are hand-owned: existing cells are preserved
+ *   rules, mcp-tools, and mcp-resources) are hand-owned: existing cells are preserved
  *   across regenerations, keyed by the row id in the first column. New rows
  *   seed the curated cell from the manifest; rows whose id left the manifest
  *   are dropped. Note the asymmetry: `Key params` on mcp-tools regenerates
@@ -74,7 +81,7 @@
  */
 
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
@@ -91,20 +98,20 @@ const SKILL_SECTION_IDS = ["task-matrix"];
 // advertised via live tool schemas, so it does not belong in the always-loaded
 // entry file. SKILL.md keeps only a short pointer section.
 const MCP_REFERENCE_SECTION_IDS = ["mcp-tools", "mcp-resources"];
-// commands and issue-types followed mcp-tools out for the same reason: both are
+// commands and rules followed mcp-tools out for the same reason: both are
 // row-per-entity catalogues an agent consults on demand, and both are already
 // reachable live (`fallow <command> --help`, `fallow schema`, `fallow explain
-// <issue-type>`, the `fallow://issue-types` resource). SKILL.md keeps the two
+// <rule>`, the `fallow://rules` resource). SKILL.md keeps the two
 // conventions an agent would otherwise invent, the dead-code filter flags and
 // the suppression comment form, plus a pointer to each catalogue.
-const ISSUE_TYPE_REFERENCE_SECTION_IDS = ["issue-types"];
+const RULE_REFERENCE_SECTION_IDS = ["rules"];
 const CLI_REFERENCE_SECTION_IDS = [
   "commands",
   "flags:global",
   "flags:fallow-combined",
   "flags:dead-code",
   "flags:dead-code-filters",
-  "flags:dupes",
+  "flags:duplication",
   "flags:fix",
   "flags:list",
   "flags:init",
@@ -120,43 +127,25 @@ const CLI_REFERENCE_SECTION_IDS = [
 const SECTION_IDS = [
   ...SKILL_SECTION_IDS,
   ...MCP_REFERENCE_SECTION_IDS,
-  ...ISSUE_TYPE_REFERENCE_SECTION_IDS,
+  ...RULE_REFERENCE_SECTION_IDS,
   ...CLI_REFERENCE_SECTION_IDS,
 ];
-
-/** Security family rows kept in the SKILL.md issue-types table; the ~47
- * per-CWE catalogue categories collapse under tainted-sink there. */
-const SECURITY_FAMILY_IDS = new Set(["tainted-sink", "client-server-leak", "hardcoded-secret"]);
 
 const MAX_SEEDED_KEY_FLAGS = 8;
 
 const COMBINED_MODE_FLAGS = [
-  "--only",
-  "--skip",
+  "--only-analyses",
+  "--skip-analyses",
   "--production",
   "--no-production",
   "--production-dead-code",
   "--production-health",
-  "--production-dupes",
-  "--dupes-mode",
-  "--dupes-threshold",
-  "--dupes-min-tokens",
-  "--dupes-min-lines",
-  "--dupes-min-occurrences",
-  "--dupes-skip-local",
-  "--dupes-cross-language",
-  "--dupes-ignore-imports",
-  "--score",
-  "--trend",
-  "--save-snapshot",
-  "--coverage",
-  "--coverage-root",
+  "--production-duplication",
 ];
 
 const CLI_REFERENCE_FLAG_SECTIONS = {
   "flags:dead-code": {
     command: "dead-code",
-    excludeIssueFilters: true,
     globalRefs: [
       "--format",
       "--quiet",
@@ -173,8 +162,8 @@ const CLI_REFERENCE_FLAG_SECTIONS = {
       "--include-entry-exports",
     ],
   },
-  "flags:dupes": {
-    command: "dupes",
+  "flags:duplication": {
+    command: "duplication",
     globalRefs: [
       "--format",
       "--quiet",
@@ -188,7 +177,7 @@ const CLI_REFERENCE_FLAG_SECTIONS = {
     ],
   },
   "flags:fix": { command: "fix", globalRefs: ["--format", "--quiet"] },
-  "flags:list": { command: "list", globalRefs: ["--format", "--quiet"] },
+  "flags:list": { command: "project info", globalRefs: ["--format", "--quiet"] },
   "flags:init": { command: "init", globalRefs: ["--root", "--config"] },
   "flags:migrate": { command: "migrate", globalRefs: ["--root", "--config"] },
   "flags:health": {
@@ -197,7 +186,6 @@ const CLI_REFERENCE_FLAG_SECTIONS = {
       "--format",
       "--quiet",
       "--changed-since",
-      "--churn-file",
       "--workspace",
       "--group-by",
       "--baseline",
@@ -227,7 +215,8 @@ const CLI_REFERENCE_FLAG_SECTIONS = {
     globalRefs: ["--format", "--quiet", "--root", "--config"],
   },
   "flags:decision-surface": {
-    command: "decision-surface",
+    command: "audit",
+    includedFlags: ["--decisions", "--max-decisions"],
     globalRefs: ["--changed-since", "--format", "--quiet", "--workspace", "--root", "--config"],
   },
   "flags:flags": {
@@ -246,7 +235,10 @@ const CLI_REFERENCE_FLAG_SECTIONS = {
       "--changed-workspaces",
     ],
   },
-  "flags:config": { command: "config", globalRefs: ["--format", "--quiet", "--config", "--root"] },
+  "flags:config": {
+    command: "config show",
+    globalRefs: ["--format", "--quiet", "--config", "--root"],
+  },
 };
 
 /** Collapse whitespace and escape unescaped pipes so a cell cannot break the table. */
@@ -341,6 +333,21 @@ const curatedCell = (existing, key, header, seed) => {
   return cell !== undefined && cell !== "" ? cell : escaped;
 };
 
+/** The flags that the manifest does not mark as deprecated. The tables list
+ * only the current form; the manifest `deprecated` field names the
+ * replacement of each deprecated flag. */
+const currentFlags = (flags) => flags.filter((flag) => !flag.deprecated);
+
+/** The Purpose seed of a command: the first sentence of its description, or
+ * the replacement when the manifest marks the command as deprecated. */
+const commandPurposeSeed = (command) => {
+  const replacement = command.deprecated?.replacement;
+  if (command.deprecated) {
+    return replacement ? `Deprecated: use ${code(replacement)}` : "Deprecated";
+  }
+  return firstSentence(command.description ?? "");
+};
+
 const renderCommandsSection = (schema, existing) => {
   const headers = ["Command", "Purpose", "Key Flags"];
   const commandNames = new Set(schema.commands.map((c) => c.name));
@@ -371,37 +378,29 @@ const renderCommandsSection = (schema, existing) => {
   // Bare `fallow` (combined mode) is not in schema.commands[]; synthesize it.
   pushCommand("fallow", firstSentence(schema.default_behavior), "");
   for (const command of schema.commands) {
-    const flagSeed = command.flags
+    const flagSeed = currentFlags(command.flags)
       .slice(0, MAX_SEEDED_KEY_FLAGS)
       .map((f) => code(f.name))
       .join(", ");
-    pushCommand(command.name, firstSentence(command.description ?? ""), flagSeed);
+    pushCommand(command.name, commandPurposeSeed(command), flagSeed);
   }
 
   return [
     renderTable(headers, rows),
     "",
-    "Run `fallow <command> --help` for the full flag list per command (see also references/cli-reference.md).",
+    "Run `fallow <command> --help` for the full flag list per command (see also the per-command files under references/cli/).",
   ].join("\n");
 };
 
-const issueTypeInTable = (issue) => {
-  if (issue.license === "freemium") {
-    return false;
-  }
-  if (issue.command === "security" && !SECURITY_FAMILY_IDS.has(issue.id)) {
-    return false;
-  }
-  return true;
-};
+const ruleInTable = (issue) => issue.license !== "freemium";
 
-const renderIssueTypesSection = (schema, existing) => {
+const renderRulesSection = (schema, existing) => {
   const headers = ["Type", "Filter flag", "Fixable", "Suppress comment", "Description"];
-  const rows = schema.issue_types.filter(issueTypeInTable).map((issue) => {
+  const rows = schema.rules.filter(ruleInTable).map((issue) => {
     const seed = issue.note ? `${issue.description}; ${issue.note}` : issue.description;
     return [
       code(issue.id),
-      codeOrDash(issue.filter_flag),
+      codeOrDash(issue.only_rules ? `--only-rules ${issue.only_rules}` : null),
       yesOrDash(issue.fixable),
       codeOrDash(issue.suppress_comment),
       curatedCell(existing, issue.id, "Description", seed),
@@ -411,7 +410,7 @@ const renderIssueTypesSection = (schema, existing) => {
   return [
     renderTable(headers, rows),
     "",
-    "Runtime-coverage verdicts and the full security sink catalogue are listed by `fallow schema` (`issue_types`).",
+    "Runtime-coverage verdicts and the full security sink catalogue are listed by `fallow schema` (`rules`).",
   ].join("\n");
 };
 
@@ -460,11 +459,9 @@ const renderTaskMatrixSection = (schema) => {
 
 const flagDisplaySeed = (flag) => (flag.short ? `${flag.short}, ${flag.name}` : flag.name);
 
-const flagDisplayCell = (existing, flag) => {
-  const key = flag.name;
-  const cell = existing.rows.get(key)?.get("Flag");
-  return cell !== undefined && cell !== "" ? cell : code(flagDisplaySeed(flag));
-};
+/** The Flag cell names exactly one flag, so the generated Description of the
+ * row always describes the flag that the row shows. */
+const flagDisplayCell = (flag) => code(flagDisplaySeed(flag));
 
 const flagTypeCell = (flag) => {
   const values = (flag.possible_values ?? []).filter(
@@ -486,18 +483,37 @@ const flagDefaultCell = (flag) => {
   return "-";
 };
 
-const flagRows = (flags, existing) =>
+/** The Description cell of a flag: the long help when the flag has one, else
+ * the short help. The cell joins the paragraphs on one line, so each paragraph
+ * before the last ends as a sentence. */
+const flagDescription = (flag) =>
+  String(flag.long_description ?? flag.description ?? "")
+    .split(/\n\s*\n/)
+    .map((paragraph) => paragraph.replace(/\s+/g, " ").trim())
+    .filter((paragraph) => paragraph !== "")
+    .map((paragraph, index, paragraphs) =>
+      index === paragraphs.length - 1 || /[.!?:]$/.test(paragraph) ? paragraph : `${paragraph}.`,
+    )
+    .join(" ");
+
+const flagRows = (flags) =>
   flags.map((flag) => [
-    flagDisplayCell(existing, flag),
+    flagDisplayCell(flag),
     flagTypeCell(flag),
     flagDefaultCell(flag),
-    curatedCell(existing, flag.name, "Description", flag.description ?? ""),
+    escapeCell(flagDescription(flag)),
   ]);
 
 const commandByName = (schema, name) => {
-  const command = schema.commands.find((candidate) => candidate.name === name);
+  const [parent, child] = name.split(" ");
+  const command = schema.commands.find((candidate) => candidate.name === parent);
   if (!command) {
     throw new Error(`schema is missing command '${name}'`);
+  }
+  if (child) {
+    const flags = command.subcommand_flags?.[child];
+    if (!flags) throw new Error(`schema is missing command '${name}'`);
+    return { name, flags };
   }
   return command;
 };
@@ -517,38 +533,21 @@ const flagByName = (schema, name) => {
 const flagRefs = (schema, names) =>
   names
     .map((name) => flagByName(schema, name).name)
-    .map((name) => `[${code(name)}](#global-flags)`)
+    .map((name) => `[${code(name)}](global-flags.md)`)
     .join(", ");
 
 const nonArgumentFlags = (flags) => flags.filter((flag) => flag.name.startsWith("--"));
 
-const deadCodeFilterFlags = (schema) =>
-  new Set(
-    schema.issue_types
-      .filter((issue) => issue.command === "dead-code" && issue.filter_flag)
-      .map((issue) => issue.filter_flag),
-  );
+const renderGlobalFlagsSection = (schema, _existing) =>
+  renderTable(["Flag", "Type", "Default", "Description"], flagRows(schema.global_flags ?? []));
 
-const renderGlobalFlagsSection = (schema, existing) =>
-  renderTable(
-    ["Flag", "Type", "Default", "Description"],
-    flagRows(schema.global_flags ?? [], existing),
-  );
-
-const renderCombinedFlagsSection = (schema, existing) => {
+const renderCombinedFlagsSection = (schema, _existing) => {
   const flags = COMBINED_MODE_FLAGS.map((name) => flagByName(schema, name));
   return [
-    renderTable(["Flag", "Type", "Default", "Description"], flagRows(flags, existing)),
+    renderTable(["Flag", "Type", "Default", "Description"], flagRows(flags)),
     "",
     "These are global flags with behavior specific to bare `fallow` combined mode.",
   ].join("\n");
-};
-
-const issueFilterSet = (schema, config) => {
-  if (!config.excludeIssueFilters) {
-    return new Set();
-  }
-  return deadCodeFilterFlags(schema);
 };
 
 const globalFlagNote = (schema, names) => {
@@ -565,12 +564,13 @@ const globalFlagNote = (schema, names) => {
 const renderCommandFlags = (schema, existing, sectionId) => {
   const config = CLI_REFERENCE_FLAG_SECTIONS[sectionId];
   const command = commandByName(schema, config.command);
-  const issueFilters = issueFilterSet(schema, config);
   const excludedFlags = new Set(config.excludedFlags ?? []);
-  const flags = nonArgumentFlags(command.flags ?? []).filter(
-    (flag) => !issueFilters.has(flag.name) && !excludedFlags.has(flag.name),
+  const flags = currentFlags(nonArgumentFlags(command.flags ?? [])).filter(
+    (flag) =>
+      !excludedFlags.has(flag.name) &&
+      (!config.includedFlags || config.includedFlags.includes(flag.name)),
   );
-  const table = renderTable(["Flag", "Type", "Default", "Description"], flagRows(flags, existing));
+  const table = renderTable(["Flag", "Type", "Default", "Description"], flagRows(flags));
   return `${table}${globalFlagNote(schema, config.globalRefs)}`;
 };
 
@@ -578,37 +578,18 @@ const renderCommandFlagsSection = (sectionId) => (schema, existing) =>
   renderCommandFlags(schema, existing, sectionId);
 
 const renderDeadCodeFiltersSection = (schema, existing) => {
-  const flagsByName = new Map(
-    nonArgumentFlags(commandByName(schema, "dead-code").flags ?? []).map((flag) => [
-      flag.name,
-      flag,
-    ]),
-  );
-  const grouped = new Map();
-  for (const issue of schema.issue_types.filter(
-    (candidate) => candidate.command === "dead-code" && candidate.filter_flag,
-  )) {
-    const list = grouped.get(issue.filter_flag) ?? [];
-    list.push(issue);
-    grouped.set(issue.filter_flag, list);
-  }
-  const flagOrder = [...flagsByName.keys()];
-  const rows = [...grouped]
-    .toSorted(([a], [b]) => flagOrder.indexOf(a) - flagOrder.indexOf(b))
-    .map(([filterFlag, issues]) => {
-      const flag = flagsByName.get(filterFlag) ?? { name: filterFlag };
-      const seed = [...new Set(issues.map((issue) => issue.description))].join("; ");
-      return [
-        flagDisplayCell(existing, flag),
-        curatedCell(existing, filterFlag, "Issue Type", seed),
-      ];
+  const rows = schema.rules
+    .filter((issue) => issue.command === "dead-code" && issue.only_rules)
+    .map((issue) => {
+      const name = issue.only_rules;
+      return [code(name), curatedCell(existing, name, "Description", issue.description)];
     });
-  return renderTable(["Flag", "Issue Type"], rows);
+  return renderTable(["Rule", "Description"], rows);
 };
 
 const RENDERERS = {
   commands: renderCommandsSection,
-  "issue-types": renderIssueTypesSection,
+  rules: renderRulesSection,
   "mcp-tools": renderMcpToolsSection,
   "mcp-resources": renderMcpResourcesSection,
   "task-matrix": renderTaskMatrixSection,
@@ -616,7 +597,7 @@ const RENDERERS = {
   "flags:fallow-combined": renderCombinedFlagsSection,
   "flags:dead-code": renderCommandFlagsSection("flags:dead-code"),
   "flags:dead-code-filters": renderDeadCodeFiltersSection,
-  "flags:dupes": renderCommandFlagsSection("flags:dupes"),
+  "flags:duplication": renderCommandFlagsSection("flags:duplication"),
   "flags:fix": renderCommandFlagsSection("flags:fix"),
   "flags:list": renderCommandFlagsSection("flags:list"),
   "flags:init": renderCommandFlagsSection("flags:init"),
@@ -878,11 +859,8 @@ export const regenerateCliReferenceMd = (text, schema, fileLabel = "references/c
 export const regenerateMcpReferenceMd = (text, schema, fileLabel = "references/mcp.md") =>
   regenerateSections(text, schema, fileLabel, MCP_REFERENCE_SECTION_IDS);
 
-export const regenerateIssueTypeReferenceMd = (
-  text,
-  schema,
-  fileLabel = "references/issue-types.md",
-) => regenerateSections(text, schema, fileLabel, ISSUE_TYPE_REFERENCE_SECTION_IDS);
+export const regenerateRuleReferenceMd = (text, schema, fileLabel = "references/rules.md") =>
+  regenerateSections(text, schema, fileLabel, RULE_REFERENCE_SECTION_IDS);
 
 const changedSections = (before, schema, fileLabel, sectionIds) =>
   sectionIds.filter(
@@ -921,7 +899,7 @@ export const loadSchema = ({ fallowBin, schemaPath, expectVersion }) => {
     throw new Error("pass --fallow <binary> or --schema <json file>");
   }
   const schema = JSON.parse(raw);
-  if (schema.manifest_version !== "1") {
+  if (schema.manifest_version !== "2") {
     throw new Error(`unsupported manifest_version: ${schema.manifest_version ?? "(absent)"}`);
   }
   if (expectVersion && schema.version !== expectVersion) {
@@ -1049,6 +1027,40 @@ const publishedKeyFlagCells = (file, text) => {
   return [{ file, rows }];
 };
 
+/** The CLI reference files of a target, relative to it: the command index
+ * `references/cli-reference.md` and each `references/cli/*.md` file, sorted. */
+export const cliReferenceFiles = (target) => {
+  const files = [];
+  if (existsSync(join(target, "references", "cli-reference.md"))) {
+    files.push("references/cli-reference.md");
+  }
+  const cliDir = join(target, "references", "cli");
+  if (existsSync(cliDir)) {
+    files.push(
+      ...readdirSync(cliDir)
+        .filter((name) => name.endsWith(".md"))
+        .toSorted()
+        .map((name) => `references/cli/${name}`),
+    );
+  }
+  return files;
+};
+
+/** Record the file that carries each CLI section; a second file with the same
+ * section would make two copies that drift apart, so it fails the run. */
+const claimCliSections = (text, file, owners) => {
+  for (const sectionId of CLI_REFERENCE_SECTION_IDS) {
+    if (sectionIsAbsent(text, sectionId)) {
+      continue;
+    }
+    const owner = owners.get(sectionId);
+    if (owner) {
+      throw new Error(`section ${sectionId} is in both ${owner} and ${file}`);
+    }
+    owners.set(sectionId, file);
+  }
+};
+
 const collectAdoptedSections = (text, sectionIds, adopted) => {
   for (const sectionId of sectionIds) {
     if (!sectionIsAbsent(text, sectionId)) {
@@ -1084,16 +1096,18 @@ export const main = (argv = process.argv.slice(2)) => {
       drifted += 1;
     }
 
-    const cliReferenceFile = join(target, "references", "cli-reference.md");
-    if (existsSync(cliReferenceFile)) {
+    const cliSectionOwners = new Map();
+    for (const relativeFile of cliReferenceFiles(target)) {
+      const cliReferenceFile = join(target, relativeFile);
       const cliBefore = readFileSync(cliReferenceFile, "utf8");
+      claimCliSections(cliBefore, cliReferenceFile, cliSectionOwners);
       collectAdoptedSections(cliBefore, CLI_REFERENCE_SECTION_IDS, adoptedSections);
       const cliAfter = regenerateCliReferenceMd(cliBefore, schema, cliReferenceFile);
       keyFlagCells.push(...publishedKeyFlagCells(cliReferenceFile, cliAfter));
       if (
         processFile({
           file: cliReferenceFile,
-          outputFile: join(outputTarget, "references", "cli-reference.md"),
+          outputFile: join(outputTarget, relativeFile),
           before: cliBefore,
           after: cliAfter,
           schema,
@@ -1105,23 +1119,19 @@ export const main = (argv = process.argv.slice(2)) => {
       }
     }
 
-    const issueTypeReferenceFile = join(target, "references", "issue-types.md");
-    if (existsSync(issueTypeReferenceFile)) {
-      const issueTypesBefore = readFileSync(issueTypeReferenceFile, "utf8");
-      collectAdoptedSections(issueTypesBefore, ISSUE_TYPE_REFERENCE_SECTION_IDS, adoptedSections);
-      const issueTypesAfter = regenerateIssueTypeReferenceMd(
-        issueTypesBefore,
-        schema,
-        issueTypeReferenceFile,
-      );
+    const ruleReferenceFile = join(target, "references", "rules.md");
+    if (existsSync(ruleReferenceFile)) {
+      const rulesBefore = readFileSync(ruleReferenceFile, "utf8");
+      collectAdoptedSections(rulesBefore, RULE_REFERENCE_SECTION_IDS, adoptedSections);
+      const rulesAfter = regenerateRuleReferenceMd(rulesBefore, schema, ruleReferenceFile);
       if (
         processFile({
-          file: issueTypeReferenceFile,
-          outputFile: join(outputTarget, "references", "issue-types.md"),
-          before: issueTypesBefore,
-          after: issueTypesAfter,
+          file: ruleReferenceFile,
+          outputFile: join(outputTarget, "references", "rules.md"),
+          before: rulesBefore,
+          after: rulesAfter,
           schema,
-          sectionIds: ISSUE_TYPE_REFERENCE_SECTION_IDS,
+          sectionIds: RULE_REFERENCE_SECTION_IDS,
           check: opts.check,
         })
       ) {

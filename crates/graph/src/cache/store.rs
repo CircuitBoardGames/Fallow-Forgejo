@@ -2,24 +2,28 @@
 //! previously-built [`ModuleGraph`].
 //!
 //! Mirrors the extraction cache store (`fallow_extract::cache::store`): the
-//! payload is postcard-encoded, written atomically via a uniquely named temp
-//! file plus best-effort fsync and rename, and a `.gitignore` is written alongside
-//! so `.fallow/` is never committed. Every IO error is swallowed (the graph
-//! cache is best-effort and must never fail analysis); a corrupt or
-//! version-mismatched file misses and the graph is rebuilt fresh, but the
+//! payload is postcard-encoded. The store writes it to a uniquely named temp
+//! file and renames that file into place, without fsync. It also writes a
+//! `.gitignore`, so `.fallow/` is never committed. Every IO error is
+//! swallowed (the graph cache is best-effort and must never fail analysis); a
+//! corrupt or version-mismatched file misses and the graph is rebuilt fresh, but the
 //! loader names WHY it missed through [`CacheRejection`] so the run can report
 //! a refusal instead of leaving it indistinguishable from a first run.
 
-use std::path::Path;
-
+use fallow_io::path_guard::CacheTarget;
 use fallow_types::cache_rejection::CacheRejection;
 use serde::{Deserialize, Serialize};
+use xxhash_rust::xxh3::xxh3_64;
 
 use super::{CachedResolvedProject, GRAPH_CACHE_VERSION, GraphCacheManifest};
 use crate::graph::ModuleGraph;
 
 /// Filename of the persisted graph cache inside the cache directory.
 pub const GRAPH_CACHE_FILE: &str = "graph-cache.bin";
+
+/// The size limit of the graph cache file. The graph of a large monorepo
+/// stays far below it, and a larger file is not read.
+const MAX_GRAPH_CACHE_SIZE: u64 = 1024 * 1024 * 1024;
 
 /// On-disk graph cache entry: a manifest plus the graph it validates.
 #[derive(Serialize, Deserialize)]
@@ -59,15 +63,20 @@ impl GraphCacheStore {
     ///
     /// A file that existed and was then refused logs at warn: the run paid the
     /// read and the decode and reused nothing. A missing file stays quiet.
-    pub fn load(cache_dir: &Path) -> Result<Self, CacheRejection> {
-        let cache_file = cache_dir.join(GRAPH_CACHE_FILE);
-        let data = std::fs::read(&cache_file).map_err(|error| {
-            if error.kind() == std::io::ErrorKind::NotFound {
-                return CacheRejection::Absent;
-            }
-            tracing::warn!("Cache file could not be read; check the path and permissions");
-            CacheRejection::Unreadable
-        })?;
+    ///
+    /// The read goes through [`CacheTarget::read_file`]: a file that resolves
+    /// outside the base of `target`, a file that is not a regular file, and a
+    /// file over 1 GiB are refused before a byte is read.
+    pub fn load(target: CacheTarget<'_>) -> Result<Self, CacheRejection> {
+        let data = target
+            .read_file(GRAPH_CACHE_FILE, MAX_GRAPH_CACHE_SIZE)
+            .map_err(|refusal| {
+                if refusal.is_not_found() {
+                    return CacheRejection::Absent;
+                }
+                tracing::warn!("Graph cache could not be read, rebuilding: {refusal}");
+                CacheRejection::Unreadable
+            })?;
         let payload = read_header(&data)?;
         let mut store: Self = match postcard::from_bytes(payload) {
             Ok(store) => store,
@@ -95,18 +104,22 @@ impl GraphCacheStore {
         Ok(store)
     }
 
-    /// Persist this graph cache to `cache_dir`, best-effort.
+    /// Persist this graph cache to the cache directory of `target`, best-effort.
     ///
     /// Creates the cache directory, writes a `.gitignore`, encodes the store
     /// with postcard, and writes `graph-cache.bin` atomically. Every IO error
     /// is logged at debug and swallowed; the graph cache must never fail the
     /// surrounding analysis run.
-    pub fn save(&self, cache_dir: &Path) {
-        if let Err(error) = std::fs::create_dir_all(cache_dir) {
-            tracing::debug!("Failed to create graph cache dir: {error}");
-            return;
+    ///
+    /// A symlink that leaves the base of `target` skips the save.
+    ///
+    /// Returns true when the cache file is written.
+    pub fn save(&self, target: CacheTarget<'_>) -> bool {
+        if let Err(error) = target.check(&target.dir().join(GRAPH_CACHE_FILE)) {
+            tracing::debug!("Skipped the graph cache save: {error}");
+            return false;
         }
-        if let Err(error) = write_cache_gitignore(cache_dir) {
+        if let Err(error) = target.write_gitignore() {
             tracing::debug!("Failed to write graph cache .gitignore: {error}");
             // Continue: a missing .gitignore does not invalidate the cache file.
         }
@@ -115,13 +128,31 @@ impl GraphCacheStore {
             Ok(bytes) => bytes,
             Err(error) => {
                 tracing::debug!("Failed to encode graph cache: {error}");
-                return;
+                return false;
             }
         };
 
-        let cache_file = cache_dir.join(GRAPH_CACHE_FILE);
-        if let Err(error) = atomic_write(&cache_file, &framed(self.version, &encoded)) {
+        if let Err(error) = target.write_file(GRAPH_CACHE_FILE, &framed(self.version, &encoded)) {
             tracing::debug!("Failed to write graph cache: {error}");
+            return false;
+        }
+        true
+    }
+
+    /// Remove the graph cache from the cache directory of `target`,
+    /// best-effort, for a run whose result must not be stored. Without this,
+    /// each later run reads and decodes an old file that it cannot use.
+    ///
+    /// A symlink that leaves the base of `target` skips the removal.
+    pub fn remove(target: CacheTarget<'_>) {
+        let path = target.dir().join(GRAPH_CACHE_FILE);
+        let result = target
+            .check(&path)
+            .and_then(|()| std::fs::remove_file(&path));
+        if let Err(error) = result
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::debug!("Failed to remove graph cache: {error}");
         }
     }
 }
@@ -134,9 +165,9 @@ impl GraphCacheStore {
 /// caches still report an ambiguous decode failure.
 const GRAPH_CACHE_MAGIC: [u8; 4] = *b"FLWG";
 
-/// Bytes the framing adds ahead of the payload: the magic plus a little-endian
-/// `u32` format version.
-const GRAPH_CACHE_HEADER_LEN: usize = GRAPH_CACHE_MAGIC.len() + 4;
+/// Bytes the framing adds ahead of the payload: the magic, a little-endian
+/// `u32` format version and a little-endian `u64` checksum of the payload.
+const GRAPH_CACHE_HEADER_LEN: usize = GRAPH_CACHE_MAGIC.len() + size_of::<u32>() + size_of::<u64>();
 
 /// Prepend the format header to an encoded payload.
 ///
@@ -146,6 +177,7 @@ fn framed(version: u32, payload: &[u8]) -> Vec<u8> {
     let mut framed = Vec::with_capacity(GRAPH_CACHE_HEADER_LEN + payload.len());
     framed.extend_from_slice(&GRAPH_CACHE_MAGIC);
     framed.extend_from_slice(&version.to_le_bytes());
+    framed.extend_from_slice(&xxh3_64(payload).to_le_bytes());
     framed.extend_from_slice(payload);
     framed
 }
@@ -157,20 +189,25 @@ fn framed(version: u32, payload: &[u8]) -> Vec<u8> {
 /// before framing wrote raw payloads, so a missing header cannot distinguish
 /// an older cache from foreign or damaged data. `Undecodable` keeps that
 /// uncertainty explicit and the next successful run replaces the blob.
+///
+/// A payload with one changed bit can still decode, into another edge or
+/// another flag. The checksum refuses such a payload.
 fn read_header(data: &[u8]) -> Result<&[u8], CacheRejection> {
-    let Some((header, payload)) = data.split_at_checked(GRAPH_CACHE_HEADER_LEN) else {
+    let too_short = || {
         tracing::warn!("Graph cache is too short to carry a format header, rebuilding");
-        return Err(CacheRejection::Undecodable);
+        CacheRejection::Undecodable
     };
-    let (declared_magic, declared_version) = header.split_at(GRAPH_CACHE_MAGIC.len());
-    if declared_magic != GRAPH_CACHE_MAGIC {
+    let (declared_magic, rest) = data
+        .split_first_chunk::<{ GRAPH_CACHE_MAGIC.len() }>()
+        .ok_or_else(too_short)?;
+    let (declared_version, rest) = rest
+        .split_first_chunk::<{ size_of::<u32>() }>()
+        .ok_or_else(too_short)?;
+    if *declared_magic != GRAPH_CACHE_MAGIC {
         tracing::warn!("Graph cache does not carry fallow's cache framing, rebuilding");
         return Err(CacheRejection::Undecodable);
     }
-    // The slice is exactly four bytes; the fallback only has to be a version
-    // this binary never writes, so an impossible header is refused rather than
-    // trusted.
-    let declared = declared_version.try_into().map_or(0, u32::from_le_bytes);
+    let declared = u32::from_le_bytes(*declared_version);
     if declared != GRAPH_CACHE_VERSION {
         tracing::warn!(
             cached_version = declared,
@@ -179,19 +216,15 @@ fn read_header(data: &[u8]) -> Result<&[u8], CacheRejection> {
         );
         return Err(CacheRejection::VersionMismatch);
     }
+    // Another version can have another header, so the checksum comes last.
+    let (declared_checksum, payload) = rest
+        .split_first_chunk::<{ size_of::<u64>() }>()
+        .ok_or_else(too_short)?;
+    if u64::from_le_bytes(*declared_checksum) != xxh3_64(payload) {
+        tracing::warn!("Graph cache is damaged: its checksum does not match, rebuilding");
+        return Err(CacheRejection::Undecodable);
+    }
     Ok(payload)
-}
-
-/// Write `.fallow/.gitignore` (`*\n`) so the cache directory is never committed.
-fn write_cache_gitignore(cache_dir: &Path) -> std::io::Result<()> {
-    std::fs::write(cache_dir.join(".gitignore"), "*\n")
-}
-
-/// Replace `cache_file` with `data` through a unique temp file. The extraction
-/// cache store uses the same helper, so concurrent fallow processes that share
-/// `.fallow/` never interleave a write to either cache.
-fn atomic_write(cache_file: &Path, data: &[u8]) -> std::io::Result<()> {
-    fallow_types::atomic_file::write_atomic(cache_file, data)
 }
 
 #[cfg(test)]
@@ -231,5 +264,26 @@ mod tests {
         let blob = framed(GRAPH_CACHE_VERSION, b"payload");
 
         assert_eq!(read_header(&blob), Ok(b"payload".as_slice()));
+    }
+
+    /// A clone can hold a `graph-cache.bin` link. The loader reads no file
+    /// that resolves outside the base of the cache directory.
+    #[cfg(unix)]
+    #[test]
+    #[cfg_attr(miri, ignore = "tempdir is blocked by Miri isolation")]
+    fn a_cache_file_link_out_of_the_cache_dir_is_not_read() {
+        let temp = tempfile::tempdir().expect("temp");
+        let dir = temp.path().join("cache");
+        let outside = temp.path().join("outside");
+        std::fs::create_dir_all(&dir).expect("cache dir");
+        std::fs::create_dir_all(&outside).expect("outside dir");
+        let file = outside.join(GRAPH_CACHE_FILE);
+        std::fs::write(&file, framed(GRAPH_CACHE_VERSION, b"data")).expect("file");
+        std::os::unix::fs::symlink(&file, dir.join(GRAPH_CACHE_FILE)).expect("link");
+
+        assert_eq!(
+            GraphCacheStore::load(CacheTarget::inside(&dir)).err(),
+            Some(CacheRejection::Unreadable)
+        );
     }
 }

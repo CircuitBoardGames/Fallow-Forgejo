@@ -1,8 +1,14 @@
 use std::path::{Path, PathBuf};
 
+use rustc_hash::FxHashSet;
+
 use super::deno_json::{dir_has_package_manifest, load_member_package_manifest};
 use super::diagnostics::{
     WorkspaceDiagnostic, WorkspaceDiagnosticKind, is_ignored_workspace_dir, is_skip_listed_dir,
+};
+use super::{
+    ManifestCache, WorkspaceInfo, WorkspaceIo, WorkspaceScan, negation::NegatedPatterns,
+    register_matched_workspace,
 };
 
 /// Parse `tsconfig.json` at the project root and extract workspace-candidate
@@ -57,7 +63,7 @@ pub(super) fn parse_tsconfig_references_with_diagnostics(
     diagnostics: &mut Vec<WorkspaceDiagnostic>,
 ) -> Vec<PathBuf> {
     let tsconfig_path = root.join("tsconfig.json");
-    let Ok(content) = std::fs::read_to_string(&tsconfig_path) else {
+    let Some(content) = read_root_tsconfig(root) else {
         return Vec::new();
     };
 
@@ -78,7 +84,12 @@ pub(super) fn parse_tsconfig_references_with_diagnostics(
         }
     };
 
-    for (parent_path, error) in super::tsconfig::malformed_extends_parents(&tsconfig_path, &value) {
+    // A parent outside the root is a normal `extends` target, but its syntax
+    // is not a problem of this project, so it gets no diagnostic.
+    for (parent_path, error) in super::tsconfig::malformed_extends_parents(&tsconfig_path, &value)
+        .into_iter()
+        .filter(|(parent_path, _)| fallow_io::read_guard::is_inside_root(root, parent_path))
+    {
         diagnostics.push(WorkspaceDiagnostic::new(
             root,
             parent_path,
@@ -90,6 +101,7 @@ pub(super) fn parse_tsconfig_references_with_diagnostics(
         return Vec::new();
     };
 
+    let canonical_root = dunce::canonicalize(root).ok();
     let mut results = Vec::new();
     for r in refs {
         let Some(raw_path) = r.get("path").and_then(|p| p.as_str()) else {
@@ -97,12 +109,23 @@ pub(super) fn parse_tsconfig_references_with_diagnostics(
         };
         let cleaned = raw_path.strip_prefix("./").unwrap_or(raw_path);
         let candidate = root.join(cleaned);
-        if candidate.is_dir() {
-            results.push(candidate);
+        // Each step must stay inside the root, so a reference that leaves
+        // the root and comes back through `..` gets the same answer whether
+        // the entry outside exists or not.
+        if fallow_io::read_guard::is_inside_root(root, &candidate) {
+            if candidate.is_dir() {
+                results.push(candidate);
+            }
             continue;
         }
-
-        if candidate.is_file() {
+        // Only a reference that stays inside the root, and names nothing
+        // there, is a missing directory of this project. A reference outside
+        // the root gets no diagnostic.
+        let missing_inside = canonical_root.as_deref().is_some_and(|canonical| {
+            crate::project_read::project_entry(canonical, Path::new(cleaned))
+                == crate::project_read::ProjectEntry::Missing
+        });
+        if !missing_inside {
             continue;
         }
 
@@ -124,34 +147,118 @@ pub(super) fn parse_tsconfig_references_with_diagnostics(
     results
 }
 
-/// Parse `tsconfig.json` at the project root and extract `compilerOptions.rootDir`.
+/// The content of the `tsconfig.json` at `root`. A file that is missing, a
+/// link that resolves outside `root`, a file that is not a regular file and
+/// a very large file give `None`. Each refusal except a missing file logs a
+/// warning that names the path only.
+fn read_root_tsconfig(root: &Path) -> Option<String> {
+    match fallow_io::read_guard::read_to_string_inside(
+        root,
+        Path::new("tsconfig.json"),
+        fallow_io::read_guard::DEFAULT_MAX_READ_BYTES,
+    ) {
+        Ok(content) => Some(content),
+        Err(refusal) if refusal.is_not_found() => None,
+        Err(refusal) => {
+            tracing::warn!("{refusal}");
+            None
+        }
+    }
+}
+
+/// Read `compilerOptions.rootDir` of the `tsconfig.json` at the project root,
+/// through its `extends` chain.
 ///
-/// Returns `None` if the file is missing, malformed, or has no `rootDir` set.
+/// A value that the root config sets is returned as written, without a
+/// leading `./` or a trailing `/`. An inherited value, and a value that
+/// starts with `${configDir}`, resolves against its config folder, and is
+/// returned relative to `root`, or as an absolute path when it is outside
+/// `root`.
+///
+/// Returns `None` if the file is missing, malformed, or no config of the
+/// chain sets `rootDir`.
 pub fn parse_tsconfig_root_dir(root: &Path) -> Option<String> {
-    let tsconfig_path = root.join("tsconfig.json");
-    let content = std::fs::read_to_string(&tsconfig_path).ok()?;
-    let content = content.trim_start_matches('\u{FEFF}');
-
-    let value: serde_json::Value = crate::jsonc::parse_to_value(content).ok()?;
-
-    value
-        .get("compilerOptions")
-        .and_then(|opts| opts.get("rootDir"))
-        .and_then(|v| v.as_str())
-        .map(|s| {
-            s.strip_prefix("./")
-                .unwrap_or(s)
+    let source = read_root_tsconfig(root)?;
+    let tsconfig = super::MergedTsconfig::read_with_source(&root.join("tsconfig.json"), &source)?;
+    let option = tsconfig.compiler_option("rootDir")?;
+    let value = option.as_str()?;
+    if option.origin() == tsconfig.config_dir() && !value.starts_with("${configDir}") {
+        return Some(
+            value
+                .strip_prefix("./")
+                .unwrap_or(value)
                 .trim_end_matches('/')
-                .to_owned()
-        })
+                .to_owned(),
+        );
+    }
+    let resolved = tsconfig.resolve_path(value, option.origin())?;
+    let Ok(relative) = resolved.strip_prefix(tsconfig.config_dir()) else {
+        return Some(resolved.to_string_lossy().into_owned());
+    };
+    if relative.as_os_str().is_empty() {
+        return Some(".".to_owned());
+    }
+    Some(relative.to_string_lossy().replace('\\', "/"))
+}
+
+/// Expand workspace glob patterns to discover workspace directories.
+///
+/// Handles positive/negated pattern splitting, glob matching, and package.json
+/// loading for each matched directory.
+pub(super) fn expand_patterns_to_workspaces(
+    scan: &WorkspaceScan<'_>,
+    patterns: &[String],
+    diagnostics: &mut Vec<WorkspaceDiagnostic>,
+    manifest_cache: &mut ManifestCache,
+) -> Vec<(WorkspaceInfo, Vec<String>)> {
+    let root = scan.root;
+    if patterns.is_empty() {
+        return Vec::new();
+    }
+
+    let mut workspaces = Vec::new();
+
+    let negated = NegatedPatterns::new(patterns.iter().map(String::as_str));
+
+    for pattern in patterns.iter().filter(|p| !p.starts_with('!')) {
+        let glob_pattern = if pattern.ends_with('/') {
+            format!("{pattern}*")
+        } else {
+            (*pattern).clone()
+        };
+
+        let first_new = diagnostics.len();
+        let matched_dirs =
+            expand_workspace_glob_with_diagnostics(scan, pattern, &glob_pattern, diagnostics);
+        // A folder that a `!` pattern excludes is excluded on purpose.
+        let new_diagnostics = diagnostics.split_off(first_new);
+        diagnostics.extend(
+            new_diagnostics
+                .into_iter()
+                .filter(|d| !negated.excludes(root, &d.path)),
+        );
+        let members: Vec<PathBuf> = matched_dirs
+            .into_iter()
+            .filter(|(dir, canonical_dir)| {
+                canonical_dir != scan.canonical_root && !negated.excludes(root, dir)
+            })
+            .map(|(dir, _)| dir)
+            .collect();
+        if matches!(scan.io, WorkspaceIo::Parallel) {
+            manifest_cache.prefetch(members.iter().map(PathBuf::as_path));
+        }
+        for dir in members {
+            register_matched_workspace(root, dir, &mut workspaces, diagnostics, manifest_cache);
+        }
+    }
+
+    workspaces
 }
 
 /// Expand a workspace glob pattern to matching directories.
 ///
 /// Returns `(original_path, canonical_path)` tuples so callers can skip redundant
-/// `canonicalize()` calls. Only directories containing a `package.json` are
-/// canonicalized; this avoids expensive syscalls on the many non-workspace
-/// directories that globs like `packages/*` or `**` can match.
+/// `canonicalize()` calls.
 ///
 /// `canonical_root` is pre-computed to avoid repeated `canonicalize()` syscalls.
 ///
@@ -166,11 +273,14 @@ fn expand_workspace_glob(
 ) -> Vec<(PathBuf, PathBuf)> {
     let mut diagnostics = Vec::new();
     expand_workspace_glob_with_diagnostics(
-        root,
+        &WorkspaceScan {
+            root,
+            canonical_root,
+            ignore_patterns: &crate::IgnorePatternSet::empty(),
+            io: WorkspaceIo::Parallel,
+        },
         pattern,
         pattern,
-        canonical_root,
-        &crate::IgnorePatternSet::empty(),
         &mut diagnostics,
     )
 }
@@ -179,8 +289,8 @@ fn expand_workspace_glob(
 /// back-compat wrapper above).
 ///
 /// Emits [`WorkspaceDiagnosticKind::GlobMatchedNoPackageJson`] when a glob match
-/// resolves to a directory that contains no `package.json`, with two filters
-/// applied first:
+/// a non-recursive glob resolves to a directory that contains no
+/// `package.json`, with two filters applied first:
 /// 1. The directory's leaf name is checked against [`is_skip_listed_dir`]
 ///    (build artifacts, tooling caches, hidden directories). pnpm/npm/yarn
 ///    silently filter the same set; fallow follows suit.
@@ -190,31 +300,42 @@ fn expand_workspace_glob(
 /// `raw_pattern` is the user-supplied glob (e.g. `packages/*`) and goes into the
 /// diagnostic's message; `expanded_pattern` is the normalized glob string used
 /// for matching (e.g. `packages/*` after trailing-slash expansion).
-pub(super) fn expand_workspace_glob_with_diagnostics(
-    root: &Path,
+fn expand_workspace_glob_with_diagnostics(
+    scan: &WorkspaceScan<'_>,
     raw_pattern: &str,
     expanded_pattern: &str,
-    canonical_root: &Path,
-    ignore_patterns: &crate::IgnorePatternSet,
     diagnostics: &mut Vec<WorkspaceDiagnostic>,
 ) -> Vec<(PathBuf, PathBuf)> {
+    let WorkspaceScan {
+        root,
+        canonical_root,
+        ignore_patterns,
+        io,
+    } = *scan;
     if expanded_pattern.contains("**") {
         return expand_recursive_workspace_pattern(
             root,
             raw_pattern,
             expanded_pattern,
             canonical_root,
-            ignore_patterns,
-            diagnostics,
         );
     }
 
     match crate::glob_validation::expand_disk_glob(root, expanded_pattern) {
         Some(paths) => {
+            use rayon::prelude::*;
+            // A glob such as `packages/*` can match hundreds of directories.
+            // Both probe modes keep the matches in glob order.
+            let paths: Vec<PathBuf> = paths.filter_map(Result::ok).collect();
+            let probe = |path| GlobbedDirProbe::new(path, canonical_root);
+            let probes: Vec<_> = match io {
+                WorkspaceIo::Parallel => paths.into_par_iter().map(probe).collect(),
+                WorkspaceIo::Serial => paths.into_iter().map(probe).collect(),
+            };
             let mut results = Vec::new();
-            for path in paths.filter_map(Result::ok) {
+            for probe in probes {
                 collect_globbed_workspace_dir(
-                    path,
+                    probe,
                     &mut GlobbedWorkspaceContext {
                         root,
                         raw_pattern,
@@ -234,6 +355,41 @@ pub(super) fn expand_workspace_glob_with_diagnostics(
     }
 }
 
+/// The file system facts of one non-recursive glob match.
+enum GlobbedDirProbe {
+    /// Not a directory, below `node_modules`, or not inside the project root.
+    Skipped,
+    /// A directory inside the project root, with its canonical path and
+    /// whether it holds a package manifest.
+    Member {
+        path: PathBuf,
+        canonical: PathBuf,
+        has_manifest: bool,
+    },
+}
+
+impl GlobbedDirProbe {
+    /// A match that does not resolve inside the project root is skipped
+    /// before a probe of its content.
+    fn new(path: PathBuf, canonical_root: &Path) -> Self {
+        if !path.is_dir() || path.components().any(|c| c.as_os_str() == "node_modules") {
+            return Self::Skipped;
+        }
+        let Some(canonical) = fallow_io::canonical_cache::canonicalize_dir(&path)
+            .ok()
+            .filter(|cp| cp.starts_with(canonical_root))
+        else {
+            return Self::Skipped;
+        };
+        let has_manifest = dir_has_package_manifest(&path);
+        Self::Member {
+            path,
+            canonical,
+            has_manifest,
+        }
+    }
+}
+
 struct GlobbedWorkspaceContext<'a, 'b> {
     root: &'a Path,
     raw_pattern: &'a str,
@@ -246,20 +402,24 @@ struct GlobbedWorkspaceContext<'a, 'b> {
 /// Process one non-recursive glob match: keep package directories, recover named
 /// packages under a bare grouping directory, or emit a no-package.json
 /// diagnostic. See issue #842 for the recovery path.
-fn collect_globbed_workspace_dir(path: PathBuf, ctx: &mut GlobbedWorkspaceContext<'_, '_>) {
-    if !path.is_dir() {
+///
+/// A match that does not resolve inside the project root is skipped before
+/// a probe of its content, so a match behind a link out of the project gives
+/// no diagnostic and no recovered package.
+fn collect_globbed_workspace_dir(
+    probe: GlobbedDirProbe,
+    ctx: &mut GlobbedWorkspaceContext<'_, '_>,
+) {
+    let GlobbedDirProbe::Member {
+        path,
+        canonical: cp,
+        has_manifest,
+    } = probe
+    else {
         return;
-    }
-    if path.components().any(|c| c.as_os_str() == "node_modules") {
-        return;
-    }
-    if dir_has_package_manifest(&path) {
-        if let Some(cp) = dunce::canonicalize(&path)
-            .ok()
-            .filter(|cp| cp.starts_with(ctx.canonical_root))
-        {
-            ctx.results.push((path, cp));
-        }
+    };
+    if has_manifest {
+        ctx.results.push((path, cp));
         return;
     }
     let recovered = recover_nested_packages(&path, ctx.canonical_root, ctx.ignore_patterns);
@@ -288,6 +448,22 @@ fn collect_globbed_workspace_dir(path: PathBuf, ctx: &mut GlobbedWorkspaceContex
     }
 }
 
+/// True when `entry` is a directory, or a symlink whose target is a directory.
+/// Checks `entry.file_type()` first so regular files need no `stat` call.
+pub(super) fn entry_is_dir(entry: &std::fs::DirEntry) -> bool {
+    match entry.file_type() {
+        Ok(ft) if ft.is_dir() => true,
+        Ok(ft) if ft.is_symlink() => entry.path().is_dir(),
+        Ok(_) => false,
+        Err(_) => entry.path().is_dir(),
+    }
+}
+
+/// True when `entry` is a non-skip-listed directory (or symlink to one).
+pub(super) fn entry_is_unskipped_dir(entry: &std::fs::DirEntry) -> bool {
+    !is_skip_listed_dir(&entry.file_name().to_string_lossy()) && entry_is_dir(entry)
+}
+
 /// Descend one level into a glob-matched directory that has no `package.json`
 /// of its own and recover any immediate child that is a real, named package.
 ///
@@ -296,7 +472,7 @@ fn collect_globbed_workspace_dir(path: PathBuf, ctx: &mut GlobbedWorkspaceContex
 /// grouping directory (`packages/themes`), which has no manifest, so the deeper
 /// real package (`packages/themes/my-theme`) is never discovered and every file
 /// beneath it is misattributed to the project root, producing false
-/// `unlisted-dependencies`. See issue #842.
+/// `unlisted-dependency`. See issue #842.
 ///
 /// Recovery is conservative to avoid sweeping in non-packages: children are
 /// skipped when their leaf name is in the conventional skip list (build output,
@@ -319,16 +495,13 @@ fn recover_nested_packages(
     };
     let mut recovered = Vec::new();
     for entry in entries.filter_map(Result::ok) {
-        let child = entry.path();
-        if !child.is_dir() {
-            continue;
-        }
         let leaf = entry.file_name();
         let leaf = leaf.to_string_lossy();
-        if leaf == "node_modules" || is_skip_listed_dir(&leaf) {
+        if leaf == "node_modules" || is_skip_listed_dir(&leaf) || !entry_is_dir(&entry) {
             continue;
         }
-        let Some(cp) = dunce::canonicalize(&child)
+        let child = entry.path();
+        let Some(cp) = fallow_io::canonical_cache::canonicalize_dir(&child)
             .ok()
             .filter(|cp| cp.starts_with(canonical_root))
         else {
@@ -373,13 +546,14 @@ fn maybe_emit_glob_no_pkg_diag(
 ) {
     let leaf = path
         .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
+        .map_or_default(|n| n.to_string_lossy().into_owned());
     if is_skip_listed_dir(&leaf) {
         return;
     }
-    let canonical_root = dunce::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
-    let canonical_path = dunce::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let canonical_root =
+        fallow_io::canonical_cache::canonicalize_dir(root).unwrap_or_else(|_| root.to_path_buf());
+    let canonical_path =
+        fallow_io::canonical_cache::canonicalize_dir(path).unwrap_or_else(|_| path.to_path_buf());
     let relative = canonical_path
         .strip_prefix(&canonical_root)
         .unwrap_or(canonical_path.as_path())
@@ -397,174 +571,254 @@ fn maybe_emit_glob_no_pkg_diag(
     diagnostics.push(diag);
 }
 
+/// The directory segments of `pattern` before its first segment that has a
+/// glob character. The recursive walk starts there.
+fn literal_dir_prefix(pattern: &str) -> &str {
+    let Some(meta) = pattern.find(['*', '?', '[', '{']) else {
+        return pattern;
+    };
+    pattern[..meta]
+        .rfind('/')
+        .map_or("", |slash| &pattern[..slash])
+}
+
 /// Expand a recursive workspace glob pattern (containing `**`) by walking the
 /// directory tree manually, pruning `node_modules` during traversal.
 ///
 /// This avoids the `glob` crate's O(n) expansion where n includes all files
 /// inside `node_modules/` (catastrophic with pnpm's deep symlink trees).
+///
+/// A matched directory without a package manifest gives no diagnostic. pnpm
+/// skips such a directory when it expands `**`, and with `packages/**` every
+/// source directory below a workspace matches.
 fn expand_recursive_workspace_pattern(
     root: &Path,
     raw_pattern: &str,
     expanded_pattern: &str,
     canonical_root: &Path,
-    ignore_patterns: &crate::IgnorePatternSet,
-    diagnostics: &mut Vec<WorkspaceDiagnostic>,
 ) -> Vec<(PathBuf, PathBuf)> {
-    let full_pattern = root.join(expanded_pattern).to_string_lossy().to_string();
-    let Ok(matcher) = glob::Pattern::new(&full_pattern) else {
+    let pattern = crate::glob_validation::normalize_path_pattern(expanded_pattern);
+    let Some(matcher) = crate::glob_validation::compile_path_glob(pattern)
+        .ok()
+        .and_then(|glob| crate::glob_validation::try_compile_matcher(&glob).ok())
+    else {
         tracing::warn!("invalid workspace glob pattern '{raw_pattern}'");
         return Vec::new();
     };
 
-    let base_dir = match expanded_pattern.find('*') {
-        Some(idx) => root.join(&expanded_pattern[..idx]),
-        None => root.join(expanded_pattern),
-    };
+    // pnpm reads `**` as zero or more folders, so `pkgs/**` also matches
+    // `pkgs` itself. The glob needs at least one folder for a trailing `**`,
+    // so the pattern without that segment matches the zero-folder case.
+    let zero_depth_matcher = pattern
+        .strip_suffix("/**")
+        .and_then(|prefix| crate::glob_validation::compile_path_glob(prefix).ok())
+        .and_then(|glob| crate::glob_validation::try_compile_matcher(&glob).ok());
+
+    let base_dir: PathBuf = root
+        .join(literal_dir_prefix(pattern))
+        .components()
+        .collect();
 
     let mut results = Vec::new();
-    walk_workspace_dirs(
-        raw_pattern,
-        &base_dir,
-        &mut WorkspaceDirWalkInput {
-            root,
-            matcher: &matcher,
-            canonical_root,
-            ignore_patterns,
-            results: &mut results,
-            diagnostics,
-        },
-    );
+    let mut input = WorkspaceDirWalkInput {
+        matcher: &matcher,
+        zero_depth_matcher: zero_depth_matcher.as_ref(),
+        root,
+        canonical_root,
+        results: &mut results,
+    };
+    if base_dir.is_dir() {
+        collect_matched_workspace_dir(&base_dir, &mut input);
+    }
+    if let Ok(canonical_base) = dunce::canonicalize(&base_dir)
+        && canonical_base.starts_with(canonical_root)
+    {
+        let mut walk = WorkspaceDirWalk {
+            canonical_base: &canonical_base,
+            visited: FxHashSet::from_iter([canonical_base.clone()]),
+        };
+        walk_workspace_dirs(&base_dir, &canonical_base, &mut walk, &mut input);
+    }
     results
 }
 
-/// Recursively walk directories, skipping `node_modules` and `.git`, collecting
-/// directories that match the glob pattern and contain a `package.json`.
-///
-/// Glob-matched directories without `package.json` are surfaced as
-/// `glob-matched-no-package-json` diagnostics unless they are in the
-/// conventional skip list or covered by `ignore_patterns`.
+/// Borrowed inputs of the recursive workspace directory walk.
 struct WorkspaceDirWalkInput<'a> {
+    matcher: &'a crate::PathMatcher,
+    zero_depth_matcher: Option<&'a crate::PathMatcher>,
     root: &'a Path,
-    matcher: &'a glob::Pattern,
     canonical_root: &'a Path,
-    ignore_patterns: &'a crate::IgnorePatternSet,
     results: &'a mut Vec<(PathBuf, PathBuf)>,
-    diagnostics: &'a mut Vec<WorkspaceDiagnostic>,
 }
 
-fn walk_workspace_dirs(raw_pattern: &str, dir: &Path, input: &mut WorkspaceDirWalkInput<'_>) {
+/// The folders that the recursive workspace walk has entered, by real path.
+struct WorkspaceDirWalk<'a> {
+    canonical_base: &'a Path,
+    visited: FxHashSet<PathBuf>,
+}
+
+/// Classify `entry` for recursive workspace traversal.
+/// Returns `Some(true)` for a symlink pointing to a directory, `Some(false)`
+/// for a real directory, and `None` for non-directories or unreadable entries.
+fn classify_workspace_dir_entry(entry: &std::fs::DirEntry, path: &Path) -> Option<bool> {
+    match entry.file_type() {
+        Ok(kind) if kind.is_dir() => Some(false),
+        Ok(kind) if kind.is_symlink() => path.is_dir().then_some(true),
+        Ok(_) => None,
+        Err(_) => match std::fs::symlink_metadata(path) {
+            Ok(meta) if meta.file_type().is_symlink() => path.is_dir().then_some(true),
+            Ok(meta) if meta.file_type().is_dir() => Some(false),
+            _ => None,
+        },
+    }
+}
+
+/// Recursively walk directories, skipping `node_modules` and `.git`, collecting
+/// directories that match the glob pattern and contain a package manifest.
+///
+/// `canonical_dir` is the real path of `dir`. The walk enters each real
+/// folder once. It does not enter a link whose target is outside the project
+/// root, inside the walked base folder (the walk reaches that target through
+/// its real path), or the base folder or a folder above it, so a link loop or
+/// a link out of the project does not take the walk with it.
+fn walk_workspace_dirs(
+    dir: &Path,
+    canonical_dir: &Path,
+    walk: &mut WorkspaceDirWalk<'_>,
+    input: &mut WorkspaceDirWalkInput<'_>,
+) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if !path.is_dir() {
-            continue;
-        }
+    // Sorted entries keep the first path to each real folder stable.
+    let mut entries: Vec<std::fs::DirEntry> = entries.flatten().collect();
+    entries.sort_by_key(std::fs::DirEntry::file_name);
+    for entry in entries {
         let name = entry.file_name();
         if name == "node_modules" || name == ".git" {
             continue;
         }
-        if input.matcher.matches_path(&path) {
-            if dir_has_package_manifest(&path) {
-                if let Ok(cp) = dunce::canonicalize(&path)
-                    && cp.starts_with(input.canonical_root)
+        let path = entry.path();
+        let Some(is_link) = classify_workspace_dir_entry(&entry, &path) else {
+            continue;
+        };
+        collect_matched_workspace_dir(&path, input);
+        let canonical_child = if is_link {
+            match fallow_io::canonical_cache::canonicalize_dir(&path) {
+                Ok(target)
+                    if target.starts_with(input.canonical_root)
+                        && !target.starts_with(walk.canonical_base)
+                        && !walk.canonical_base.starts_with(&target) =>
                 {
-                    input.results.push((path.clone(), cp));
+                    target
                 }
-            } else {
-                maybe_emit_glob_no_pkg_diag(
-                    input.root,
-                    raw_pattern,
-                    &path,
-                    input.ignore_patterns,
-                    input.diagnostics,
-                );
+                _ => continue,
             }
+        } else {
+            canonical_dir.join(&name)
+        };
+        if walk.visited.insert(canonical_child.clone()) {
+            walk_workspace_dirs(&path, &canonical_child, walk, input);
         }
-        walk_workspace_dirs(raw_pattern, &path, input);
     }
 }
 
-/// Parse pnpm-workspace.yaml to extract package patterns.
-pub(super) fn parse_pnpm_workspace_yaml(content: &str) -> Vec<String> {
-    let mut patterns = Vec::new();
-    let mut in_packages = false;
-
-    for line in content.lines() {
-        let trimmed = line.trim();
-        if trimmed == "packages:" {
-            in_packages = true;
-            continue;
-        }
-        if in_packages {
-            if trimmed.starts_with("- ") {
-                let value = trimmed
-                    .strip_prefix("- ")
-                    .unwrap_or(trimmed)
-                    .trim_matches('\'')
-                    .trim_matches('"');
-                patterns.push(value.to_string());
-            } else if !trimmed.is_empty() && !trimmed.starts_with('#') {
-                break; // New top-level key
-            }
-        }
+/// Collect `path` when the pattern matches it and it has a package manifest
+/// inside the project root.
+fn collect_matched_workspace_dir(path: &Path, input: &mut WorkspaceDirWalkInput<'_>) {
+    let Ok(relative) = path.strip_prefix(input.root) else {
+        return;
+    };
+    let relative = relative.to_string_lossy().replace('\\', "/");
+    if relative.is_empty() {
+        return;
     }
-
-    patterns
+    let matches = input.matcher.is_match(relative.as_str())
+        || input
+            .zero_depth_matcher
+            .is_some_and(|matcher| matcher.is_match(relative.as_str()));
+    if matches
+        && dir_has_package_manifest(path)
+        && let Ok(cp) = fallow_io::canonical_cache::canonicalize_dir(path)
+        && cp.starts_with(input.canonical_root)
+    {
+        input.results.push((path.to_path_buf(), cp));
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn reference_diagnostics(root: &Path) -> (Vec<PathBuf>, Vec<WorkspaceDiagnostic>) {
+        let mut diagnostics = Vec::new();
+        let refs = parse_tsconfig_references_with_diagnostics(
+            root,
+            &crate::IgnorePatternSet::empty(),
+            &mut diagnostics,
+        );
+        (refs, diagnostics)
+    }
+
+    #[cfg(unix)]
     #[test]
-    fn parse_pnpm_workspace_basic() {
-        let yaml = "packages:\n  - 'packages/*'\n  - 'apps/*'\n";
-        let patterns = parse_pnpm_workspace_yaml(yaml);
-        assert_eq!(patterns, vec!["packages/*", "apps/*"]);
+    #[cfg_attr(miri, ignore = "tempdir is blocked by Miri isolation")]
+    fn a_tsconfig_link_out_of_the_root_is_not_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("project");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(
+            dir.path().join("tsconfig.json"),
+            r#"{ "references": [{ "path": "./other-project-name" }] }"#,
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(dir.path().join("tsconfig.json"), root.join("tsconfig.json"))
+            .unwrap();
+
+        let (refs, diagnostics) = reference_diagnostics(&root);
+        assert!(refs.is_empty(), "{refs:?}");
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[cfg_attr(miri, ignore = "tempdir is blocked by Miri isolation")]
+    fn a_reference_with_a_dot_dot_after_a_link_gets_no_diagnostic() {
+        let dir = tempfile::tempdir().unwrap();
+        let outer = dunce::canonicalize(dir.path()).unwrap();
+        let root = outer.join("project");
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::os::unix::fs::symlink(&root, root.join("sub/home")).unwrap();
+        std::fs::write(
+            root.join("tsconfig.json"),
+            r#"{ "references": [{ "path": "./sub/home/../../missing-sibling" }] }"#,
+        )
+        .unwrap();
+
+        let (_, diagnostics) = reference_diagnostics(&root);
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
     }
 
     #[test]
-    fn parse_pnpm_workspace_double_quotes() {
-        let yaml = "packages:\n  - \"packages/*\"\n  - \"apps/*\"\n";
-        let patterns = parse_pnpm_workspace_yaml(yaml);
-        assert_eq!(patterns, vec!["packages/*", "apps/*"]);
-    }
+    #[cfg_attr(miri, ignore = "tempdir is blocked by Miri isolation")]
+    fn references_and_extends_outside_the_root_get_no_diagnostic() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("project");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(dir.path().join("base.json"), "{ not json").unwrap();
+        std::fs::write(
+            root.join("tsconfig.json"),
+            r#"{ "extends": "../base.json",
+                 "references": [{ "path": "../missing-sibling" }, { "path": "./missing-inside" }] }"#,
+        )
+        .unwrap();
 
-    #[test]
-    fn parse_pnpm_workspace_no_quotes() {
-        let yaml = "packages:\n  - packages/*\n  - apps/*\n";
-        let patterns = parse_pnpm_workspace_yaml(yaml);
-        assert_eq!(patterns, vec!["packages/*", "apps/*"]);
-    }
-
-    #[test]
-    fn parse_pnpm_workspace_empty() {
-        let yaml = "";
-        let patterns = parse_pnpm_workspace_yaml(yaml);
-        assert!(patterns.is_empty());
-    }
-
-    #[test]
-    fn parse_pnpm_workspace_no_packages_key() {
-        let yaml = "other:\n  - something\n";
-        let patterns = parse_pnpm_workspace_yaml(yaml);
-        assert!(patterns.is_empty());
-    }
-
-    #[test]
-    fn parse_pnpm_workspace_with_comments() {
-        let yaml = "packages:\n  # Comment\n  - 'packages/*'\n";
-        let patterns = parse_pnpm_workspace_yaml(yaml);
-        assert_eq!(patterns, vec!["packages/*"]);
-    }
-
-    #[test]
-    fn parse_pnpm_workspace_stops_at_next_key() {
-        let yaml = "packages:\n  - 'packages/*'\ncatalog:\n  react: ^18\n";
-        let patterns = parse_pnpm_workspace_yaml(yaml);
-        assert_eq!(patterns, vec!["packages/*"]);
+        let (_, diagnostics) = reference_diagnostics(&root);
+        assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+        assert!(
+            diagnostics[0].path.ends_with("missing-inside"),
+            "{diagnostics:?}"
+        );
     }
 
     #[test]
@@ -591,6 +845,25 @@ mod tests {
         assert!(refs.iter().any(|p| p.ends_with("packages/ui")));
 
         let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    /// Windows applies `..` by text before it opens a path, so the case
+    /// exists on Unix only.
+    #[test]
+    #[cfg(unix)]
+    fn tsconfig_reference_that_leaves_and_reenters_the_root_is_not_a_workspace() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("proj");
+        std::fs::create_dir_all(root.join("pkg")).unwrap();
+        std::fs::write(
+            root.join("tsconfig.json"),
+            r#"{ "references": [{ "path": "../other/../proj/pkg" }] }"#,
+        )
+        .unwrap();
+        let missing = parse_tsconfig_references(&root);
+        std::fs::create_dir_all(dir.path().join("other")).unwrap();
+        assert_eq!(parse_tsconfig_references(&root), missing);
+        assert!(missing.is_empty());
     }
 
     #[test]
@@ -632,67 +905,6 @@ mod tests {
         let refs = parse_tsconfig_references(&temp_dir);
         assert_eq!(refs.len(), 1);
         assert!(refs[0].ends_with("packages/core"));
-
-        let _ = std::fs::remove_dir_all(&temp_dir);
-    }
-
-    #[test]
-    fn tsconfig_references_skip_file_paths_silently() {
-        let temp_dir = std::env::temp_dir().join("fallow-test-tsconfig-file-refs");
-        let _ = std::fs::remove_dir_all(&temp_dir);
-        std::fs::create_dir_all(temp_dir.join("build")).unwrap();
-        std::fs::create_dir_all(temp_dir.join("dist/types")).unwrap();
-        std::fs::create_dir_all(temp_dir.join("packages/foo")).unwrap();
-
-        std::fs::write(
-            temp_dir.join("build/tsconfig.app.json"),
-            r#"{"compilerOptions": {}}"#,
-        )
-        .unwrap();
-        std::fs::write(
-            temp_dir.join("dist/types/index.d.json"),
-            r#"{"compilerOptions": {}}"#,
-        )
-        .unwrap();
-        std::fs::write(
-            temp_dir.join("packages/foo/tsconfig.lib.json"),
-            r#"{"compilerOptions": {}}"#,
-        )
-        .unwrap();
-        std::fs::write(
-            temp_dir.join("tsconfig.base.json"),
-            r#"{"compilerOptions": {}}"#,
-        )
-        .unwrap();
-
-        std::fs::write(
-            temp_dir.join("tsconfig.json"),
-            r#"{
-                "references": [
-                    {"path": "./build/tsconfig.app.json"},
-                    {"path": "./dist/types/index.d.json"},
-                    {"path": "./packages/foo/tsconfig.lib.json"},
-                    {"path": "./tsconfig.base.json"}
-                ]
-            }"#,
-        )
-        .unwrap();
-
-        let mut diagnostics = Vec::new();
-        let refs = parse_tsconfig_references_with_diagnostics(
-            &temp_dir,
-            &crate::IgnorePatternSet::empty(),
-            &mut diagnostics,
-        );
-
-        assert!(
-            refs.is_empty(),
-            "file references at any path should not be workspace candidates; got: {refs:?}"
-        );
-        assert!(
-            diagnostics.is_empty(),
-            "file references must not trigger TsconfigReferenceDirMissing; got: {diagnostics:?}"
-        );
 
         let _ = std::fs::remove_dir_all(&temp_dir);
     }
@@ -861,33 +1073,6 @@ mod tests {
     }
 
     #[test]
-    fn tsconfig_references_empty_array() {
-        let temp_dir = std::env::temp_dir().join("fallow-test-tsconfig-empty-refs");
-        let _ = std::fs::remove_dir_all(&temp_dir);
-        std::fs::create_dir_all(&temp_dir).unwrap();
-
-        std::fs::write(temp_dir.join("tsconfig.json"), r#"{"references": []}"#).unwrap();
-
-        let refs = parse_tsconfig_references(&temp_dir);
-        assert!(refs.is_empty());
-
-        let _ = std::fs::remove_dir_all(&temp_dir);
-    }
-
-    #[test]
-    fn parse_pnpm_workspace_malformed() {
-        let patterns = parse_pnpm_workspace_yaml(":::not yaml at all:::");
-        assert!(patterns.is_empty());
-    }
-
-    #[test]
-    fn parse_pnpm_workspace_packages_key_empty_list() {
-        let yaml = "packages:\nother:\n  - something\n";
-        let patterns = parse_pnpm_workspace_yaml(yaml);
-        assert!(patterns.is_empty());
-    }
-
-    #[test]
     fn expand_workspace_glob_exact_path() {
         let temp_dir = std::env::temp_dir().join("fallow-test-expand-exact");
         let _ = std::fs::remove_dir_all(&temp_dir);
@@ -972,22 +1157,6 @@ mod tests {
         .unwrap();
 
         assert_eq!(parse_tsconfig_root_dir(&temp_dir), Some("src".to_string()));
-        let _ = std::fs::remove_dir_all(&temp_dir);
-    }
-
-    #[test]
-    fn tsconfig_root_dir_lib() {
-        let temp_dir = std::env::temp_dir().join("fallow-test-tsconfig-rootdir-lib");
-        let _ = std::fs::remove_dir_all(&temp_dir);
-        std::fs::create_dir_all(&temp_dir).unwrap();
-
-        std::fs::write(
-            temp_dir.join("tsconfig.json"),
-            r#"{ "compilerOptions": { "rootDir": "lib/" } }"#,
-        )
-        .unwrap();
-
-        assert_eq!(parse_tsconfig_root_dir(&temp_dir), Some("lib".to_string()));
         let _ = std::fs::remove_dir_all(&temp_dir);
     }
 
@@ -1077,40 +1246,18 @@ mod tests {
     }
 
     #[test]
-    fn parse_pnpm_workspace_with_empty_lines_between_entries() {
-        let yaml = "packages:\n  - 'packages/*'\n\n  - 'apps/*'\n";
-        let patterns = parse_pnpm_workspace_yaml(yaml);
-        assert_eq!(patterns, vec!["packages/*", "apps/*"]);
-    }
-
-    #[test]
-    fn parse_pnpm_workspace_mixed_quotes() {
-        let yaml = "packages:\n  - 'single/*'\n  - \"double/*\"\n  - bare/*\n";
-        let patterns = parse_pnpm_workspace_yaml(yaml);
-        assert_eq!(patterns, vec!["single/*", "double/*", "bare/*"]);
-    }
-
-    #[test]
-    fn parse_pnpm_workspace_with_negation() {
-        let yaml = "packages:\n  - 'packages/*'\n  - '!packages/test-*'\n";
-        let patterns = parse_pnpm_workspace_yaml(yaml);
-        assert_eq!(patterns, vec!["packages/*", "!packages/test-*"]);
-    }
-
-    #[test]
-    fn tsconfig_root_dir_with_trailing_commas() {
-        let temp_dir = std::env::temp_dir().join("fallow-test-rootdir-trailing-comma");
-        let _ = std::fs::remove_dir_all(&temp_dir);
-        std::fs::create_dir_all(&temp_dir).unwrap();
-
+    fn tsconfig_root_dir_with_config_dir_token() {
+        let temp = tempfile::tempdir().expect("temporary folder");
         std::fs::write(
-            temp_dir.join("tsconfig.json"),
-            "{\n  \"compilerOptions\": {\n    \"rootDir\": \"app\",\n  },\n}",
+            temp.path().join("tsconfig.json"),
+            r#"{"compilerOptions":{"rootDir":"${configDir}/app"}}"#,
         )
         .unwrap();
 
-        assert_eq!(parse_tsconfig_root_dir(&temp_dir), Some("app".to_string()));
-        let _ = std::fs::remove_dir_all(&temp_dir);
+        assert_eq!(
+            parse_tsconfig_root_dir(temp.path()),
+            Some("app".to_string())
+        );
     }
 
     #[test]
@@ -1247,11 +1394,14 @@ mod tests {
         let ignore = crate::IgnorePatternSet::from(builder.build().unwrap());
         let mut diagnostics = Vec::new();
         let results = expand_workspace_glob_with_diagnostics(
-            &temp_dir,
+            &WorkspaceScan {
+                root: &temp_dir,
+                canonical_root: &canonical_root,
+                ignore_patterns: &ignore,
+                io: WorkspaceIo::Parallel,
+            },
             "packages/*",
             "packages/*",
-            &canonical_root,
-            &ignore,
             &mut diagnostics,
         );
         assert!(
@@ -1346,39 +1496,160 @@ mod tests {
         let _ = std::fs::remove_dir_all(&temp_dir);
     }
 
+    fn write_member(root: &Path, relative: &str) {
+        let dir = root.join(relative);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("package.json"), r#"{"name": "member"}"#).unwrap();
+    }
+
+    fn expanded_members(root: &Path, pattern: &str) -> Vec<String> {
+        let canonical_root = dunce::canonicalize(root).unwrap();
+        let mut paths: Vec<String> = expand_workspace_glob(root, pattern, &canonical_root)
+            .iter()
+            .map(|(path, _)| {
+                path.strip_prefix(root)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/")
+            })
+            .collect();
+        paths.sort();
+        paths
+    }
+
     #[test]
-    fn expand_recursive_glob_prunes_deeply_nested_node_modules() {
-        let temp_dir = std::env::temp_dir().join("fallow-test-expand-deep-prune");
-        let _ = std::fs::remove_dir_all(&temp_dir);
+    fn expand_recursive_glob_under_a_root_with_glob_characters() {
+        let base = tempfile::tempdir().unwrap();
+        let root = base.path().join("repo[old]");
+        write_member(&root, "packages/a");
 
-        std::fs::create_dir_all(temp_dir.join("packages/core")).unwrap();
-        std::fs::write(
-            temp_dir.join("packages/core/package.json"),
-            r#"{"name": "core"}"#,
-        )
-        .unwrap();
+        assert_eq!(expanded_members(&root, "packages/**"), ["packages/a"]);
+    }
 
-        let deep_nm = temp_dir.join("packages/core/node_modules/.pnpm/react@18/node_modules/react");
-        std::fs::create_dir_all(&deep_nm).unwrap();
-        std::fs::write(deep_nm.join("package.json"), r#"{"name": "react"}"#).unwrap();
+    #[test]
+    fn expand_recursive_glob_with_a_wildcard_directory_prefix() {
+        let base = tempfile::tempdir().unwrap();
+        let root = base.path();
+        write_member(root, "pkg-a");
+        write_member(root, "pkg-a/lib");
+        write_member(root, "other/lib");
 
-        let canonical_root = dunce::canonicalize(&temp_dir).unwrap();
-        let results = expand_workspace_glob(&temp_dir, "packages/**/*", &canonical_root);
+        assert_eq!(expanded_members(root, "pkg-*/**"), ["pkg-a", "pkg-a/lib"]);
+    }
+
+    #[test]
+    fn expand_recursive_glob_with_a_character_class() {
+        let base = tempfile::tempdir().unwrap();
+        let root = base.path();
+        write_member(root, "packages/a/x");
+        write_member(root, "packages/b/x");
+        write_member(root, "packages/c/x");
 
         assert_eq!(
-            results.len(),
-            1,
-            "should find exactly 1 workspace package, pruning deep node_modules"
+            expanded_members(root, "packages/[ab]/**"),
+            ["packages/a/x", "packages/b/x"]
         );
-        assert!(
-            results[0]
-                .0
-                .to_string_lossy()
-                .replace('\\', "/")
-                .ends_with("packages/core"),
-            "the single result should be packages/core"
-        );
+    }
 
-        let _ = std::fs::remove_dir_all(&temp_dir);
+    #[test]
+    fn expand_recursive_glob_matches_the_zero_depth_folder() {
+        let base = tempfile::tempdir().unwrap();
+        let root = base.path();
+        write_member(root, "packages");
+        write_member(root, "packages/a");
+
+        assert_eq!(
+            expanded_members(root, "packages/**"),
+            ["packages", "packages/a"]
+        );
+    }
+
+    #[test]
+    fn expand_recursive_glob_keeps_the_dot_slash_form() {
+        let base = tempfile::tempdir().unwrap();
+        let root = base.path();
+        write_member(root, "packages");
+        write_member(root, "packages/a");
+        write_member(root, "packages/a/b");
+
+        assert_eq!(
+            expanded_members(root, "./packages/**"),
+            expanded_members(root, "packages/**")
+        );
+        assert_eq!(expanded_members(root, "./packages/**").len(), 3);
+    }
+
+    /// A link to the base folder or a folder above it, a pair of links
+    /// between sibling folders, or a link to a folder outside the project
+    /// does not take the recursive walk into a loop, into an unmatched folder
+    /// such as `apps/`, or out of the project.
+    #[cfg(unix)]
+    #[test]
+    fn expand_recursive_glob_does_not_descend_through_an_ancestor_or_external_link() {
+        let base = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let root = base.path();
+        write_member(root, "packages/a");
+        write_member(outside.path(), "external");
+        std::os::unix::fs::symlink(root.join("packages"), root.join("packages/a/loop")).unwrap();
+        std::os::unix::fs::symlink(outside.path(), root.join("packages/outside")).unwrap();
+        write_member(root, "apps/web");
+        std::os::unix::fs::symlink(root, root.join("packages/a/up")).unwrap();
+        write_member(root, "packages/b");
+        std::os::unix::fs::symlink(root.join("packages/b"), root.join("packages/b-link")).unwrap();
+        std::os::unix::fs::symlink(root.join("packages/b"), root.join("packages/a/to-b")).unwrap();
+        std::os::unix::fs::symlink(root.join("packages/a"), root.join("packages/b/to-a")).unwrap();
+
+        assert_eq!(
+            expanded_members(root, "packages/**"),
+            [
+                "packages/a",
+                "packages/a/to-b",
+                "packages/b",
+                "packages/b-link",
+                "packages/b/to-a"
+            ]
+        );
+    }
+
+    /// A glob match behind a link out of the project gives no diagnostic
+    /// and no recovered package, so the output does not depend on what the
+    /// link target holds.
+    #[cfg(unix)]
+    #[test]
+    fn expand_workspace_glob_skips_a_match_behind_a_link_out_of_the_project() {
+        let base = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let root = base.path();
+        std::fs::create_dir_all(outside.path().join("bare")).unwrap();
+        write_member(outside.path(), "group/pkg");
+        std::fs::create_dir_all(root.join("vendor")).unwrap();
+        std::os::unix::fs::symlink(outside.path(), root.join("vendor/linked")).unwrap();
+
+        let canonical_root = dunce::canonicalize(root).unwrap();
+        for pattern in ["vendor/*", "vendor/linked/*"] {
+            let mut diagnostics = Vec::new();
+            let results = expand_workspace_glob_with_diagnostics(
+                &WorkspaceScan {
+                    root,
+                    canonical_root: &canonical_root,
+                    ignore_patterns: &crate::IgnorePatternSet::empty(),
+                    io: WorkspaceIo::Parallel,
+                },
+                pattern,
+                pattern,
+                &mut diagnostics,
+            );
+            assert!(results.is_empty(), "{pattern}: {results:?}");
+            assert!(diagnostics.is_empty(), "{pattern}: {diagnostics:?}");
+        }
+    }
+
+    #[test]
+    fn literal_dir_prefix_stops_before_the_first_glob_segment() {
+        assert_eq!(literal_dir_prefix("packages/**"), "packages");
+        assert_eq!(literal_dir_prefix("pkg-*/**"), "");
+        assert_eq!(literal_dir_prefix("a/b/[xy]/**"), "a/b");
+        assert_eq!(literal_dir_prefix("**"), "");
     }
 }

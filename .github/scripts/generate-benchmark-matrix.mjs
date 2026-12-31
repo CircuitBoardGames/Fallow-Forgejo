@@ -16,6 +16,7 @@ export const FAST_BENCHMARKS = [
       "crates/extract/",
       "crates/graph/",
       "crates/security/",
+      "crates/io/",
       "crates/types/",
     ],
   },
@@ -31,11 +32,11 @@ export const FAST_BENCHMARKS = [
     ],
   },
   {
-    label: "engine dupes detect",
-    cache_key: "engine-dupes-detect",
+    label: "engine duplication detect",
+    cache_key: "engine-duplication-detect",
     package: "fallow-engine",
-    bench: "dupes_detect",
-    paths: ["crates/engine/", "crates/extract/", "crates/types/"],
+    bench: "duplication_detect",
+    paths: ["crates/engine/", "crates/extract/", "crates/io/", "crates/types/"],
   },
   {
     label: "engine similar code",
@@ -50,11 +51,13 @@ export const FAST_BENCHMARKS = [
     package: "fallow-benchmarks",
     bench: "programmatic_stable",
     paths: [
-      "crates/api/",
+      "crates/type-aware/",
+      "crates/similar/",
       "crates/benchmarks/benches/programmatic_stable.rs",
+      "crates/lsp/src/editor/",
       "crates/cli/src/audit.rs",
       "crates/cli/src/audit_brief.rs",
-      "crates/cli/src/audit_decision_surface.rs",
+      "crates/cli/src/audit_decision_surface_run.rs",
       "crates/cli/src/audit_focus.rs",
       "crates/cli/src/audit_output.rs",
       "crates/cli/src/audit_review_deltas.rs",
@@ -62,10 +65,10 @@ export const FAST_BENCHMARKS = [
       "crates/cli/src/audit_walkthrough.rs",
       "crates/cli/src/audit_weakening.rs",
       "crates/cli/src/check/",
-      "crates/cli/src/coverage/analyze.rs",
-      "crates/cli/src/coverage/mod.rs",
+      "crates/coverage-runner/src/coverage/analyze.rs",
+      "crates/coverage-runner/src/coverage/mod.rs",
       "crates/cli/src/fix/",
-      "crates/cli/src/health/coverage.rs",
+      "crates/coverage-runner/src/health/coverage.rs",
       "crates/cli/src/health/mod.rs",
       "crates/cli/src/init.rs",
       "crates/cli/src/inspect.rs",
@@ -77,6 +80,7 @@ export const FAST_BENCHMARKS = [
       "crates/cli/src/rule_pack/",
       "crates/cli/src/security.rs",
       "crates/cli/src/viz/",
+      "crates/viz/",
       "crates/cli/src/watch.rs",
       "crates/config/",
       "crates/core/",
@@ -86,6 +90,7 @@ export const FAST_BENCHMARKS = [
       "crates/output/",
       "crates/report-protocol/",
       "crates/security/",
+      "crates/io/",
       "crates/types/",
     ],
   },
@@ -99,6 +104,7 @@ export const FAST_BENCHMARKS = [
       "crates/benchmarks/fixtures/",
       "crates/core/",
       "crates/extract/",
+      "crates/io/",
       "crates/types/",
     ],
   },
@@ -123,6 +129,7 @@ export const FAST_BENCHMARKS = [
       "crates/graph/",
       "crates/output/",
       "crates/report-protocol/",
+      "crates/io/",
       "crates/types/",
     ],
   },
@@ -131,7 +138,12 @@ export const FAST_BENCHMARKS = [
     cache_key: "component-cache",
     package: "fallow-benchmarks",
     bench: "component_cache",
-    paths: ["crates/benchmarks/benches/component_cache.rs", "crates/extract/", "crates/types/"],
+    paths: [
+      "crates/benchmarks/benches/component_cache.rs",
+      "crates/extract/",
+      "crates/io/",
+      "crates/types/",
+    ],
   },
   {
     label: "graph component",
@@ -142,6 +154,7 @@ export const FAST_BENCHMARKS = [
       "crates/benchmarks/benches/component_graph.rs",
       "crates/config/",
       "crates/graph/",
+      "crates/io/",
       "crates/types/",
     ],
   },
@@ -156,6 +169,7 @@ export const FAST_BENCHMARKS = [
       "crates/cli/src/report/",
       "crates/output/",
       "crates/report-protocol/",
+      "crates/io/",
       "crates/types/",
     ],
   },
@@ -165,7 +179,6 @@ export const FAST_BENCHMARKS = [
     package: "fallow-benchmarks",
     bench: "lsp_save_publish",
     paths: [
-      "crates/api/src/editor.rs",
       "crates/benchmarks/benches/lsp_save_publish.rs",
       "crates/config/",
       "crates/core/",
@@ -173,6 +186,24 @@ export const FAST_BENCHMARKS = [
       "crates/extract/",
       "crates/graph/",
       "crates/lsp/",
+      "crates/io/",
+      "crates/types/",
+    ],
+  },
+  {
+    label: "realistic monorepo",
+    cache_key: "realistic-monorepo",
+    package: "fallow-benchmarks",
+    bench: "realistic_monorepo",
+    paths: [
+      "crates/benchmarks/src/",
+      "crates/benchmarks/benches/realistic_monorepo.rs",
+      "crates/config/",
+      "crates/core/",
+      "crates/engine/",
+      "crates/extract/",
+      "crates/graph/",
+      "crates/io/",
       "crates/types/",
     ],
   },
@@ -238,7 +269,11 @@ export const changedFilesFromEnvironment = (env = process.env) => {
   }
 
   const eventName = env.GITHUB_EVENT_NAME ?? "";
-  if (eventName === "workflow_dispatch" || eventName === "merge_group") {
+  if (
+    eventName === "workflow_dispatch" ||
+    eventName === "merge_group" ||
+    eventName === "schedule"
+  ) {
     return null;
   }
 

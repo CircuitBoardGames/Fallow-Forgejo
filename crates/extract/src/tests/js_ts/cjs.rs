@@ -29,13 +29,12 @@ fn require_destructured_with_rest_returns_empty() {
 }
 
 #[test]
-fn require_destructured_computed_property_skipped() {
+fn require_destructured_computed_property_reads_the_whole_module() {
     let info = parse_source("const key = 'x';\nconst { [key]: val, b } = require('./mod');");
     assert_eq!(info.require_calls.len(), 1);
-    assert_eq!(
-        info.require_calls[0].destructured_names,
-        vec!["b"],
-        "Computed property should be skipped, only 'b' captured"
+    assert!(
+        info.require_calls[0].destructured_names.is_empty(),
+        "a computed key can select each export, so no list of names is complete"
     );
 }
 
@@ -59,26 +58,14 @@ fn dynamic_import_destructured_empty_object() {
 }
 
 #[test]
-fn dynamic_import_destructured_computed_property_skipped() {
+fn dynamic_import_destructured_computed_property_escapes() {
     let info =
         parse_source("async function f() { const { [key]: val, b } = await import('./mod'); }");
     assert_eq!(info.dynamic_imports.len(), 1);
-    assert_eq!(
-        info.dynamic_imports[0].destructured_names,
-        vec!["b"],
-        "Computed property should be skipped in dynamic import destructuring"
-    );
-}
-
-#[test]
-fn dynamic_import_destructured_aliased_properties() {
-    let info =
-        parse_source("async function f() { const { foo: f1, bar: b1 } = await import('./mod'); }");
-    assert_eq!(info.dynamic_imports.len(), 1);
-    assert_eq!(
-        info.dynamic_imports[0].destructured_names,
-        vec!["foo", "bar"],
-        "Aliased destructured names should use the key name"
+    assert!(info.dynamic_imports[0].destructured_names.is_empty());
+    assert!(
+        info.dynamic_imports[0].value_escapes,
+        "a computed key can select each export"
     );
 }
 
@@ -580,5 +567,106 @@ fn a_repeated_import_equals_name_reports_one_unused_import_binding() {
         1,
         "unused import bindings: {:?}",
         info.unused_import_bindings
+    );
+}
+
+fn named_exports(info: &fallow_types::extract::ModuleInfo) -> Vec<String> {
+    info.exports
+        .iter()
+        .filter_map(|export| match &export.name {
+            fallow_types::extract::ExportName::Named(name) => Some(name.clone()),
+            fallow_types::extract::ExportName::Default => None,
+        })
+        .collect()
+}
+
+#[test]
+fn local_exports_binding_is_not_a_cjs_export_object() {
+    let info = parse_source(
+        "export const used = () => {\n  const exports = {};\n  exports.named = 1;\n  exports['other'] = 2;\n  Object.defineProperty(exports, '__esModule', { value: true });\n  return exports;\n};\n",
+    );
+    assert_eq!(named_exports(&info), vec!["used"]);
+    assert!(!info.has_cjs_exports());
+}
+
+#[test]
+fn local_exports_binding_in_a_block_is_not_a_cjs_export_object() {
+    let info = parse_source(
+        "function f(x) {\n  let exports = {};\n  if (x) exports.__esModule = true;\n  return exports;\n}\nexport { f };\n",
+    );
+    assert_eq!(named_exports(&info), vec!["f"]);
+    assert!(!info.has_cjs_exports());
+}
+
+#[test]
+fn module_scope_lexical_exports_binding_is_not_a_cjs_export_object() {
+    let info = parse_source("const exports = {};\nexports.named = 1;\nexport default exports;\n");
+    assert!(named_exports(&info).is_empty());
+    assert!(!info.has_cjs_exports());
+}
+
+#[test]
+fn local_module_binding_is_not_the_cjs_module_object() {
+    let info = parse_source(
+        "export function f() {\n  const module = { exports: {} };\n  module.exports = { a: 1 };\n  module.exports.b = 2;\n  return module;\n}\n",
+    );
+    assert_eq!(named_exports(&info), vec!["f"]);
+    assert!(!info.has_cjs_exports());
+}
+
+#[test]
+fn exports_parameter_and_module_var_stay_cjs_export_objects() {
+    let info = parse_source(
+        "var exports = module.exports = {};\nexports.a = 1;\n(function (exports) {\n  exports.b = 2;\n})(exports);\nfunction g() {\n  const exports = {};\n  return exports;\n}\nexports.c = g;\nif (true) {\n  var exports = module.exports;\n  exports.d = 4;\n}\n",
+    );
+    let mut names = named_exports(&info);
+    names.sort();
+    assert_eq!(names, vec!["a", "b", "c", "d"]);
+    assert!(info.has_cjs_exports());
+}
+
+#[test]
+fn scope_resolution_keeps_real_cjs_exports() {
+    let info = parse_source(
+        "namespace N {\n  const exports: any = {};\n  exports.namespaceFake = 1;\n}\nexports.namespaceReal = 1;\n(function (exports) {\n  var exports;\n  exports.umdReal = 1;\n})(exports);\nfunction publish() {\n  const exports = {};\n  (function (exports) {\n    exports.factoryReal = 1;\n  })(module.exports);\n  return exports;\n}\npublish();\n",
+    );
+    let mut names = named_exports(&info);
+    names.sort();
+    assert_eq!(names, vec!["factoryReal", "namespaceReal", "umdReal"]);
+}
+
+#[test]
+fn scope_resolution_drops_writes_to_local_bindings() {
+    let info = parse_source(
+        "const write = () => { exports.orderFake = 1; };\nconst exports = {};\nwrite();\nfunction make() {\n  if (true) {\n    var inner = 1;\n  }\n  try {\n    throw {};\n  } catch (module) {\n    module.exports = { catchFake: 1 };\n  }\n  class A {\n    static {\n      var exports = {};\n      exports.staticFake = 1;\n    }\n  }\n  return inner;\n}\nexport { make };\n",
+    );
+    assert_eq!(named_exports(&info), vec!["make"]);
+    assert!(!info.has_cjs_exports());
+}
+
+#[test]
+fn hoisted_function_var_shadows_exports_after_its_block() {
+    let info = parse_source(
+        "export function make() {\n  if (true) {\n    var exports = {};\n  }\n  exports.varFake = 1;\n  return exports;\n}\n",
+    );
+    assert_eq!(named_exports(&info), vec!["make"]);
+}
+
+#[test]
+fn local_es_module_marker_keeps_the_static_object_map() {
+    let info = parse_source(
+        "module.exports = { kept: 1, spare: 2 };\nfunction f() {\n  const exports = {};\n  Object.defineProperty(exports, '__esModule', { value: true });\n  return exports;\n}\nf();\n",
+    );
+    assert!(
+        info.semantic_facts
+            .contains(&fallow_types::extract::SemanticFact::CjsSingleStaticObjectMap)
+    );
+    let info = parse_source(
+        "module.exports = { kept: 1, spare: 2 };\nObject.defineProperty(exports, '__esModule', { value: true });\n",
+    );
+    assert!(
+        !info
+            .semantic_facts
+            .contains(&fallow_types::extract::SemanticFact::CjsSingleStaticObjectMap)
     );
 }

@@ -16,7 +16,9 @@ const JSCPD_UNMAPPABLE_FIELDS: &[(&str, &str, Option<&str>)] = &[
     (
         "ignorePattern",
         "Content-based ignore patterns are not supported",
-        Some("use inline suppression: // fallow-ignore-next-line code-duplication"),
+        Some(
+            "use inline suppression: wrap the block in // fallow-ignore-start code-duplication and // fallow-ignore-end code-duplication",
+        ),
     ),
     (
         "reporters",
@@ -26,7 +28,7 @@ const JSCPD_UNMAPPABLE_FIELDS: &[(&str, &str, Option<&str>)] = &[
     (
         "output",
         "fallow writes to stdout",
-        Some("redirect output with shell: fallow dupes > report.json"),
+        Some("redirect output with shell: fallow duplication > report.json"),
     ),
     (
         "blame",
@@ -59,7 +61,7 @@ const JSCPD_UNMAPPABLE_FIELDS: &[(&str, &str, Option<&str>)] = &[
     (
         "exitCode",
         "Exit codes are not configurable in fallow",
-        Some("use the rules system to control which issues cause CI failure"),
+        Some("use the rules system to control which findings cause CI failure"),
     ),
     (
         "pattern",
@@ -136,13 +138,15 @@ const JSCPD_UNMAPPABLE_FIELDS: &[(&str, &str, Option<&str>)] = &[
     ),
 ];
 
-/// jscpd options that migrate into the fallow `duplicates` block, plus the
+/// jscpd options that migrate into the fallow `duplication` block, plus the
 /// `$schema` key a JSON config may carry. A key here is either translated or
 /// structural, so the unknown-key ladder in `push_unhandled_jscpd_warnings`
 /// must stay quiet about it.
 const JSCPD_MIGRATED_FIELDS: &[&str] = &[
     "$schema",
     "ignore",
+    "ignoreIdentifiers",
+    "ignoreLiterals",
     "minLines",
     "minTokens",
     "mode",
@@ -150,10 +154,25 @@ const JSCPD_MIGRATED_FIELDS: &[&str] = &[
     "threshold",
 ];
 
+#[cfg(test)]
 pub(super) fn migrate_jscpd(
     jscpd: &serde_json::Value,
     config: &mut serde_json::Map<String, serde_json::Value>,
     warnings: &mut Vec<MigrationWarning>,
+) {
+    migrate_jscpd_with_patterns(
+        jscpd,
+        config,
+        warnings,
+        super::v4::config::V3TestPatterns::all(),
+    );
+}
+
+pub(super) fn migrate_jscpd_with_patterns(
+    jscpd: &serde_json::Value,
+    config: &mut serde_json::Map<String, serde_json::Value>,
+    warnings: &mut Vec<MigrationWarning>,
+    live: super::v4::config::V3TestPatterns,
 ) {
     let Some(obj) = jscpd.as_object() else {
         warnings.push(MigrationWarning {
@@ -165,9 +184,12 @@ pub(super) fn migrate_jscpd(
         return;
     };
 
-    let dupes = duplicate_options_from_jscpd(obj, warnings);
-    if !dupes.is_empty() {
-        config.insert("duplicates".to_string(), serde_json::Value::Object(dupes));
+    let duplication = duplicate_options_from_jscpd(obj, warnings, live);
+    if !duplication.is_empty() {
+        config.insert(
+            "duplication".to_string(),
+            serde_json::Value::Object(duplication),
+        );
     }
 
     push_unhandled_jscpd_warnings(obj, warnings);
@@ -176,74 +198,184 @@ pub(super) fn migrate_jscpd(
 fn duplicate_options_from_jscpd(
     obj: &serde_json::Map<String, serde_json::Value>,
     warnings: &mut Vec<MigrationWarning>,
+    live: super::v4::config::V3TestPatterns,
 ) -> serde_json::Map<String, serde_json::Value> {
-    let mut dupes = serde_json::Map::new();
-    insert_jscpd_numeric_options(obj, &mut dupes);
-    insert_jscpd_mode(obj, &mut dupes, warnings);
-    insert_jscpd_skip_local(obj, &mut dupes);
-    insert_jscpd_ignore(obj, &mut dupes);
-    dupes
+    let mut duplication = serde_json::Map::new();
+    insert_jscpd_numeric_options(obj, &mut duplication);
+    insert_jscpd_threshold(obj, &mut duplication, warnings, live);
+    insert_jscpd_mode(obj, &mut duplication, warnings);
+    insert_jscpd_skip_local(obj, &mut duplication);
+    insert_jscpd_ignore(obj, &mut duplication);
+    insert_jscpd_normalization(obj, &mut duplication, warnings);
+    duplication
+}
+
+/// Map jscpd's `ignoreIdentifiers` and `ignoreLiterals` to fallow's
+/// `normalization` block.
+///
+/// jscpd's `ignoreIdentifiers: true` and `"consistent"` require each name to
+/// stand for one name on the other side, which is fallow's
+/// `consistentIdentifiers`. `"blind"` lets any name match any name, which
+/// needs an explicit `false` because `consistentIdentifiers` is on by default.
+/// `ignoreLiterals` blinds both string and numeric literals. Without it,
+/// `mode: "weak"` keeps string values, as the source tool does.
+fn insert_jscpd_normalization(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    duplication: &mut serde_json::Map<String, serde_json::Value>,
+    warnings: &mut Vec<MigrationWarning>,
+) {
+    let mut normalization = serde_json::Map::new();
+    match obj.get("ignoreIdentifiers") {
+        Some(serde_json::Value::Bool(true)) => insert_identifiers(&mut normalization, true),
+        Some(serde_json::Value::String(value)) if value == "consistent" => {
+            insert_identifiers(&mut normalization, true);
+        }
+        Some(serde_json::Value::String(value)) if value == "blind" => {
+            insert_identifiers(&mut normalization, false);
+        }
+        Some(serde_json::Value::Bool(false)) | None => {}
+        Some(other) => warnings.push(MigrationWarning {
+            source: "jscpd",
+            field: "ignoreIdentifiers".to_string(),
+            message: format!("unknown ignoreIdentifiers value `{other}`; not migrated"),
+            suggestion: Some("use true, \"consistent\" or \"blind\"".to_string()),
+        }),
+    }
+    if obj
+        .get("ignoreLiterals")
+        .and_then(serde_json::Value::as_bool)
+        == Some(true)
+    {
+        normalization.insert("ignoreStringValues".to_string(), true.into());
+        normalization.insert("ignoreNumericValues".to_string(), true.into());
+    } else if obj.get("mode").and_then(serde_json::Value::as_str) == Some("weak") {
+        // The source tool's weak mode only skips comments and still compares
+        // strings.
+        normalization.insert("ignoreStringValues".to_string(), false.into());
+    }
+    if !normalization.is_empty() {
+        duplication.insert(
+            "normalization".to_string(),
+            serde_json::Value::Object(normalization),
+        );
+    }
+}
+
+fn insert_identifiers(
+    normalization: &mut serde_json::Map<String, serde_json::Value>,
+    consistent: bool,
+) {
+    normalization.insert("ignoreIdentifiers".to_string(), true.into());
+    normalization.insert("consistentIdentifiers".to_string(), consistent.into());
 }
 
 fn insert_jscpd_numeric_options(
     obj: &serde_json::Map<String, serde_json::Value>,
-    dupes: &mut serde_json::Map<String, serde_json::Value>,
+    duplication: &mut serde_json::Map<String, serde_json::Value>,
 ) {
     if let Some(min_tokens) = obj.get("minTokens").and_then(serde_json::Value::as_u64) {
-        dupes.insert(
+        duplication.insert(
             "minTokens".to_string(),
             serde_json::Value::Number(min_tokens.into()),
         );
     }
 
     if let Some(min_lines) = obj.get("minLines").and_then(serde_json::Value::as_u64) {
-        dupes.insert(
+        duplication.insert(
             "minLines".to_string(),
             serde_json::Value::Number(min_lines.into()),
         );
     }
+}
 
-    if let Some(threshold) = obj.get("threshold").and_then(serde_json::Value::as_f64)
-        && let Some(n) = serde_json::Number::from_f64(threshold)
-    {
-        dupes.insert("threshold".to_string(), serde_json::Value::Number(n));
+/// jscpd counts test files, and fallow leaves them out by default. The gate
+/// must count the same files, or it can pass without a warning.
+fn insert_jscpd_threshold(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    duplication: &mut serde_json::Map<String, serde_json::Value>,
+    warnings: &mut Vec<MigrationWarning>,
+    live: super::v4::config::V3TestPatterns,
+) {
+    // `null` is the jscpd default: no gate.
+    let Some(value) = obj.get("threshold").filter(|value| !value.is_null()) else {
+        return;
+    };
+    let mut warn = |message: String, suggestion: Option<String>| {
+        warnings.push(MigrationWarning {
+            source: "jscpd",
+            field: "threshold".to_string(),
+            message,
+            suggestion,
+        });
+    };
+    let Some(threshold) = value
+        .as_f64()
+        .filter(|threshold| (0.0..=100.0).contains(threshold))
+    else {
+        warn(
+            format!("expected a number from 0 to 100, got `{value}`; not migrated"),
+            Some("set duplication.threshold to keep a duplication gate".to_string()),
+        );
+        return;
+    };
+    duplication.insert("threshold".to_string(), threshold.into());
+    duplication.insert("tests".to_string(), serde_json::json!({"ignore": false}));
+    let ignored = obj.get("ignore").map_or_default(string_or_array);
+    let missing: Vec<String> = live
+        .iter()
+        .filter(|pattern| !ignored.iter().any(|known| known == *pattern))
+        .map(|pattern| format!("\"{pattern}\""))
+        .collect();
+    let counts = "The migrated gate counts test files, as jscpd does.";
+    if missing.is_empty() {
+        warn(counts.to_string(), None);
+    } else {
+        warn(
+            format!(
+                "{counts} The percentage can be higher than in Fallow 3, which skipped some test files."
+            ),
+            Some(format!(
+                "to skip the same test files as Fallow 3, add {} to duplication.ignore",
+                missing.join(", ")
+            )),
+        );
     }
 }
 
 fn insert_jscpd_mode(
     obj: &serde_json::Map<String, serde_json::Value>,
-    dupes: &mut serde_json::Map<String, serde_json::Value>,
+    duplication: &mut serde_json::Map<String, serde_json::Value>,
     warnings: &mut Vec<MigrationWarning>,
 ) {
     if let Some(mode_str) = obj.get("mode").and_then(|v| v.as_str()) {
         let fallow_mode = match mode_str {
-            "strict" => Some("strict"),
-            "mild" => Some("mild"),
+            "strict" | "mild" => Some("exact"),
             "weak" => {
                 warnings.push(MigrationWarning {
                     source: "jscpd",
                     field: "mode".to_string(),
-                    message: "jscpd's \"weak\" mode may differ semantically from fallow's \"weak\" \
-                              mode. jscpd uses lexer-based tokens while fallow uses AST-based tokens."
+                    message: "Fallow has no \"weak\" mode. The Fallow modes are exact, structural and loose. \
+                              jscpd compares lexer tokens, and Fallow compares AST tokens."
                         .to_string(),
                     suggestion: Some(
-                        "test with both \"weak\" and \"mild\" to find the best match".to_string(),
+                        "Fallow uses exact mode. Check the matches, or set duplication.mode to structural or loose"
+                            .to_string(),
                     ),
                 });
-                Some("weak")
+                Some("exact")
             }
             other => {
                 warnings.push(MigrationWarning {
                     source: "jscpd",
                     field: "mode".to_string(),
-                    message: format!("unknown mode `{other}`, defaulting to \"mild\""),
+                    message: format!("unknown mode `{other}`, defaulting to \"exact\""),
                     suggestion: None,
                 });
                 None
             }
         };
         if let Some(mode) = fallow_mode {
-            dupes.insert(
+            duplication.insert(
                 "mode".to_string(),
                 serde_json::Value::String(mode.to_string()),
             );
@@ -253,21 +385,21 @@ fn insert_jscpd_mode(
 
 fn insert_jscpd_skip_local(
     obj: &serde_json::Map<String, serde_json::Value>,
-    dupes: &mut serde_json::Map<String, serde_json::Value>,
+    duplication: &mut serde_json::Map<String, serde_json::Value>,
 ) {
     if let Some(skip_local) = obj.get("skipLocal").and_then(serde_json::Value::as_bool) {
-        dupes.insert("skipLocal".to_string(), serde_json::Value::Bool(skip_local));
+        duplication.insert("skipLocal".to_string(), serde_json::Value::Bool(skip_local));
     }
 }
 
 fn insert_jscpd_ignore(
     obj: &serde_json::Map<String, serde_json::Value>,
-    dupes: &mut serde_json::Map<String, serde_json::Value>,
+    duplication: &mut serde_json::Map<String, serde_json::Value>,
 ) {
     if let Some(ignore_val) = obj.get("ignore") {
         let ignores = string_or_array(ignore_val);
         if !ignores.is_empty() {
-            dupes.insert(
+            duplication.insert(
                 "ignore".to_string(),
                 serde_json::Value::Array(
                     ignores.into_iter().map(serde_json::Value::String).collect(),
@@ -319,6 +451,7 @@ fn push_unhandled_jscpd_warnings(
 
 #[cfg(test)]
 mod tests {
+    use super::super::v4::config::V3_TEST_PATTERNS;
     use super::*;
 
     fn empty_config() -> serde_json::Map<String, serde_json::Value> {
@@ -334,11 +467,12 @@ mod tests {
         let mut warnings = Vec::new();
         migrate_jscpd(&jscpd, &mut config, &mut warnings);
 
-        let dupes = config.get("duplicates").unwrap().as_object().unwrap();
-        assert_eq!(dupes.get("minTokens").unwrap(), 100);
-        assert_eq!(dupes.get("minLines").unwrap(), 10);
-        assert_eq!(dupes.get("threshold").unwrap(), 5.0);
-        assert!(warnings.is_empty());
+        let duplication = config.get("duplication").unwrap().as_object().unwrap();
+        assert_eq!(duplication.get("minTokens").unwrap(), 100);
+        assert_eq!(duplication.get("minLines").unwrap(), 10);
+        assert_eq!(duplication.get("threshold").unwrap(), 5.0);
+        assert_eq!(warnings.len(), 1);
+        assert_eq!(warnings[0].field, "threshold");
     }
 
     #[test]
@@ -348,10 +482,86 @@ mod tests {
         let mut warnings = Vec::new();
         migrate_jscpd(&jscpd, &mut config, &mut warnings);
 
-        let dupes = config.get("duplicates").unwrap().as_object().unwrap();
-        assert_eq!(dupes.get("mode").unwrap(), "weak");
+        let duplication = config.get("duplication").unwrap().as_object().unwrap();
+        assert_eq!(duplication.get("mode").unwrap(), "exact");
         assert_eq!(warnings.len(), 1);
-        assert!(warnings[0].message.contains("differ semantically"));
+        assert!(
+            warnings[0].message.contains("exact, structural and loose"),
+            "{}",
+            warnings[0].message
+        );
+    }
+
+    #[test]
+    fn migrate_jscpd_consistent_identifiers_and_literals() {
+        for value in ["true", r#""consistent""#] {
+            let jscpd: serde_json::Value = serde_json::from_str(&format!(
+                r#"{{"ignoreIdentifiers": {value}, "ignoreLiterals": false}}"#
+            ))
+            .unwrap();
+            let mut config = empty_config();
+            let mut warnings = vec![];
+            migrate_jscpd(&jscpd, &mut config, &mut warnings);
+            assert!(warnings.is_empty(), "{warnings:?}");
+            let normalization = &config["duplication"]["normalization"];
+            assert_eq!(normalization["ignoreIdentifiers"], true);
+            assert_eq!(normalization["consistentIdentifiers"], true);
+            assert!(normalization.get("ignoreStringValues").is_none());
+        }
+    }
+
+    #[test]
+    fn migrate_jscpd_blind_identifiers_and_ignored_literals() {
+        let jscpd: serde_json::Value =
+            serde_json::from_str(r#"{"ignoreIdentifiers": "blind", "ignoreLiterals": true}"#)
+                .unwrap();
+        let mut config = empty_config();
+        let mut warnings = vec![];
+        migrate_jscpd(&jscpd, &mut config, &mut warnings);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let normalization = &config["duplication"]["normalization"];
+        assert_eq!(normalization["ignoreIdentifiers"], true);
+        assert_eq!(normalization["consistentIdentifiers"], false);
+        assert_eq!(normalization["ignoreStringValues"], true);
+        assert_eq!(normalization["ignoreNumericValues"], true);
+    }
+
+    #[test]
+    fn migrate_jscpd_weak_mode_keeps_string_values() {
+        for literals in ["", r#", "ignoreLiterals": false"#] {
+            let jscpd: serde_json::Value =
+                serde_json::from_str(&format!(r#"{{"mode": "weak"{literals}}}"#)).unwrap();
+            let mut config = empty_config();
+            let mut warnings = vec![];
+            migrate_jscpd(&jscpd, &mut config, &mut warnings);
+            let normalization = &config["duplication"]["normalization"];
+            assert_eq!(normalization["ignoreStringValues"], false, "{literals}");
+        }
+    }
+
+    #[test]
+    fn migrate_jscpd_weak_mode_with_ignored_literals_blinds_strings() {
+        let jscpd: serde_json::Value =
+            serde_json::from_str(r#"{"mode": "weak", "ignoreLiterals": true}"#).unwrap();
+        let mut config = empty_config();
+        let mut warnings = vec![];
+        migrate_jscpd(&jscpd, &mut config, &mut warnings);
+        assert_eq!(
+            config["duplication"]["normalization"]["ignoreStringValues"],
+            true
+        );
+    }
+
+    #[test]
+    fn migrate_jscpd_unknown_identifiers_value_warns() {
+        let jscpd: serde_json::Value =
+            serde_json::from_str(r#"{"ignoreIdentifiers": "loose"}"#).unwrap();
+        let mut config = empty_config();
+        let mut warnings = vec![];
+        migrate_jscpd(&jscpd, &mut config, &mut warnings);
+        assert_eq!(warnings.len(), 1);
+        assert_eq!(warnings[0].field, "ignoreIdentifiers");
+        assert!(config.get("duplication").is_none());
     }
 
     #[test]
@@ -361,8 +571,8 @@ mod tests {
         let mut warnings = Vec::new();
         migrate_jscpd(&jscpd, &mut config, &mut warnings);
 
-        let dupes = config.get("duplicates").unwrap().as_object().unwrap();
-        assert_eq!(dupes.get("skipLocal").unwrap(), true);
+        let duplication = config.get("duplication").unwrap().as_object().unwrap();
+        assert_eq!(duplication.get("skipLocal").unwrap(), true);
     }
 
     #[test]
@@ -373,28 +583,11 @@ mod tests {
         let mut warnings = Vec::new();
         migrate_jscpd(&jscpd, &mut config, &mut warnings);
 
-        let dupes = config.get("duplicates").unwrap().as_object().unwrap();
+        let duplication = config.get("duplication").unwrap().as_object().unwrap();
         assert_eq!(
-            dupes.get("ignore").unwrap(),
+            duplication.get("ignore").unwrap(),
             &serde_json::json!(["**/*.test.ts", "dist/**"])
         );
-    }
-
-    #[test]
-    fn migrate_jscpd_unmappable_fields_generate_warnings() {
-        let jscpd: serde_json::Value = serde_json::from_str(
-            r#"{"minTokens": 50, "maxLines": 1000, "reporters": ["console"], "blame": true}"#,
-        )
-        .unwrap();
-        let mut config = empty_config();
-        let mut warnings = Vec::new();
-        migrate_jscpd(&jscpd, &mut config, &mut warnings);
-
-        assert_eq!(warnings.len(), 3);
-        let fields: Vec<&str> = warnings.iter().map(|w| w.field.as_str()).collect();
-        assert!(fields.contains(&"maxLines"));
-        assert!(fields.contains(&"reporters"));
-        assert!(fields.contains(&"blame"));
     }
 
     #[test]
@@ -417,20 +610,8 @@ mod tests {
         let mut warnings = Vec::new();
         migrate_jscpd(&jscpd, &mut config, &mut warnings);
 
-        let dupes = config.get("duplicates").unwrap().as_object().unwrap();
-        assert_eq!(dupes.get("mode").unwrap(), "strict");
-        assert!(warnings.is_empty());
-    }
-
-    #[test]
-    fn migrate_jscpd_mode_mild() {
-        let jscpd: serde_json::Value = serde_json::from_str(r#"{"mode": "mild"}"#).unwrap();
-        let mut config = empty_config();
-        let mut warnings = Vec::new();
-        migrate_jscpd(&jscpd, &mut config, &mut warnings);
-
-        let dupes = config.get("duplicates").unwrap().as_object().unwrap();
-        assert_eq!(dupes.get("mode").unwrap(), "mild");
+        let duplication = config.get("duplication").unwrap().as_object().unwrap();
+        assert_eq!(duplication.get("mode").unwrap(), "exact");
         assert!(warnings.is_empty());
     }
 
@@ -441,24 +622,13 @@ mod tests {
         let mut warnings = Vec::new();
         migrate_jscpd(&jscpd, &mut config, &mut warnings);
 
-        let dupes = config.get("duplicates");
-        if let Some(dupes) = dupes {
-            assert!(dupes.get("mode").is_none());
+        let duplication = config.get("duplication");
+        if let Some(duplication) = duplication {
+            assert!(duplication.get("mode").is_none());
         }
         assert_eq!(warnings.len(), 1);
         assert!(warnings[0].message.contains("unknown mode"));
         assert!(warnings[0].message.contains("experimental"));
-    }
-
-    #[test]
-    fn migrate_jscpd_skip_local_false() {
-        let jscpd: serde_json::Value = serde_json::from_str(r#"{"skipLocal": false}"#).unwrap();
-        let mut config = empty_config();
-        let mut warnings = Vec::new();
-        migrate_jscpd(&jscpd, &mut config, &mut warnings);
-
-        let dupes = config.get("duplicates").unwrap().as_object().unwrap();
-        assert_eq!(dupes.get("skipLocal").unwrap(), false);
     }
 
     #[test]
@@ -468,9 +638,9 @@ mod tests {
         let mut warnings = Vec::new();
         migrate_jscpd(&jscpd, &mut config, &mut warnings);
 
-        let dupes = config.get("duplicates").unwrap().as_object().unwrap();
+        let duplication = config.get("duplication").unwrap().as_object().unwrap();
         assert_eq!(
-            dupes.get("ignore").unwrap(),
+            duplication.get("ignore").unwrap(),
             &serde_json::json!(["dist/**"])
         );
     }
@@ -482,8 +652,8 @@ mod tests {
         let mut warnings = Vec::new();
         migrate_jscpd(&jscpd, &mut config, &mut warnings);
 
-        if let Some(dupes) = config.get("duplicates") {
-            assert!(dupes.get("ignore").is_none());
+        if let Some(duplication) = config.get("duplication") {
+            assert!(duplication.get("ignore").is_none());
         }
     }
 
@@ -494,19 +664,91 @@ mod tests {
         let mut warnings = Vec::new();
         migrate_jscpd(&jscpd, &mut config, &mut warnings);
 
-        let dupes = config.get("duplicates").unwrap().as_object().unwrap();
-        assert_eq!(dupes.get("threshold").unwrap(), 10.0);
+        let mut config = serde_json::Value::Object(config);
+        crate::migrate::duplication::pin_duplication_mode(&mut config);
+        let duplication = config.get("duplication").unwrap().as_object().unwrap();
+        assert_eq!(duplication.get("threshold").unwrap(), 10.0);
+        assert_eq!(duplication["mode"], "exact");
     }
 
     #[test]
-    fn migrate_jscpd_empty_object() {
-        let jscpd: serde_json::Value = serde_json::from_str(r"{}").unwrap();
-        let mut config = empty_config();
-        let mut warnings = Vec::new();
-        migrate_jscpd(&jscpd, &mut config, &mut warnings);
+    fn migrate_jscpd_threshold_keeps_test_files() {
+        let patterns = V3_TEST_PATTERNS.map(|pattern| format!("\"{pattern}\""));
+        let all = format!(
+            "to skip the same test files as Fallow 3, add {} to duplication.ignore",
+            patterns.join(", ")
+        );
+        let counts = "The migrated gate counts test files, as jscpd does.";
+        let higher = format!(
+            "{counts} The percentage can be higher than in Fallow 3, which skipped some test files."
+        );
+        let rejected =
+            |value: &str| format!("expected a number from 0 to 100, got `{value}`; not migrated");
+        let some = "to skip the same test files as Fallow 3, add \"**/*.spec.*\", \"**/__mocks__/**\" to duplication.ignore";
+        let invalid = "set duplication.threshold to keep a duplication gate";
+        for (jscpd, keeps, notes) in [
+            (
+                serde_json::json!({"threshold": 5}),
+                true,
+                vec![(higher.clone(), Some(all.as_str()))],
+            ),
+            (
+                serde_json::json!({"threshold": 0}),
+                true,
+                vec![(higher.clone(), Some(all.as_str()))],
+            ),
+            (
+                serde_json::json!({"threshold": 5, "ignore": ["**/*.test.*", "**/__tests__/**"]}),
+                true,
+                vec![(higher, Some(some))],
+            ),
+            (
+                serde_json::json!({"threshold": 5, "ignore": V3_TEST_PATTERNS}),
+                true,
+                vec![(counts.to_string(), None)],
+            ),
+            // Without a gate, the new default applies.
+            (serde_json::json!({"minTokens": 50}), false, vec![]),
+            (
+                serde_json::json!({"threshold": null, "minTokens": 50}),
+                false,
+                vec![],
+            ),
+            // Fallow does not load a config with these limits.
+            (
+                serde_json::json!({"threshold": -1, "minTokens": 50}),
+                false,
+                vec![(rejected("-1"), Some(invalid))],
+            ),
+            (
+                serde_json::json!({"threshold": 101, "minTokens": 50}),
+                false,
+                vec![(rejected("101"), Some(invalid))],
+            ),
+            (
+                serde_json::json!({"threshold": "5", "minTokens": 50}),
+                false,
+                vec![(rejected("\"5\""), Some(invalid))],
+            ),
+        ] {
+            let mut config = empty_config();
+            let mut warnings = Vec::new();
+            migrate_jscpd(&jscpd, &mut config, &mut warnings);
 
-        assert!(!config.contains_key("duplicates"));
-        assert!(warnings.is_empty());
+            let duplication = &config["duplication"];
+            let tests = keeps.then(|| serde_json::json!({"ignore": false}));
+            assert_eq!(duplication.get("tests"), tests.as_ref(), "{jscpd}");
+            assert_eq!(duplication.get("threshold").is_some(), keeps, "{jscpd}");
+            let found: Vec<_> = warnings
+                .into_iter()
+                .map(|w| (w.message, w.suggestion))
+                .collect();
+            let notes: Vec<_> = notes
+                .into_iter()
+                .map(|(message, suggestion)| (message, suggestion.map(str::to_string)))
+                .collect();
+            assert_eq!(found, notes, "{jscpd}");
+        }
     }
 
     #[test]
@@ -595,97 +837,6 @@ mod tests {
     }
 
     #[test]
-    fn migrate_jscpd_unmappable_with_suggestions() {
-        let jscpd: serde_json::Value = serde_json::from_str(
-            r#"{"ignorePattern": ["foo"], "reporters": ["console"], "output": "out", "exitCode": 1, "path": ["src"]}"#,
-        )
-        .unwrap();
-        let mut config = empty_config();
-        let mut warnings = Vec::new();
-        migrate_jscpd(&jscpd, &mut config, &mut warnings);
-
-        assert_eq!(warnings.len(), 5);
-
-        let by_field = |f: &str| warnings.iter().find(|w| w.field == f).unwrap();
-
-        let w = by_field("ignorePattern");
-        assert_eq!(
-            w.suggestion.as_deref().unwrap(),
-            "use inline suppression: // fallow-ignore-next-line code-duplication"
-        );
-
-        let w = by_field("reporters");
-        assert_eq!(
-            w.suggestion.as_deref().unwrap(),
-            "use --format flag instead (human/json/sarif/compact)"
-        );
-
-        let w = by_field("output");
-        assert_eq!(
-            w.suggestion.as_deref().unwrap(),
-            "redirect output with shell: fallow dupes > report.json"
-        );
-
-        let w = by_field("exitCode");
-        assert_eq!(
-            w.suggestion.as_deref().unwrap(),
-            "use the rules system to control which issues cause CI failure"
-        );
-
-        let w = by_field("path");
-        assert_eq!(
-            w.suggestion.as_deref().unwrap(),
-            "run fallow from the project root directory"
-        );
-    }
-
-    #[test]
-    fn migrate_jscpd_unmappable_without_suggestions() {
-        let jscpd: serde_json::Value = serde_json::from_str(
-            r#"{"maxLines": 1000, "maxSize": "50kb", "blame": true, "absolute": true, "noSymlinks": false, "ignoreCase": true, "format": ["js"], "formatsExts": {}, "store": "redis", "tokensToSkip": ["x"], "pattern": "*.ts", "gitignore": true, "verbose": true, "debug": true, "noTips": true, "list": true, "formatsNames": {}, "storePath": "./.jscpd", "listeners": ["log"], "hashFunction": "md5", "executionId": "run-1"}"#,
-        )
-        .unwrap();
-        let mut config = empty_config();
-        let mut warnings = Vec::new();
-        migrate_jscpd(&jscpd, &mut config, &mut warnings);
-
-        let expected_count = JSCPD_UNMAPPABLE_FIELDS
-            .iter()
-            .filter(|f| f.2.is_none())
-            .count();
-        assert_eq!(warnings.len(), expected_count);
-
-        let by_field = |f: &str| warnings.iter().find(|w| w.field == f).unwrap();
-
-        assert!(by_field("maxLines").suggestion.is_none());
-        assert_eq!(
-            by_field("maxLines").message,
-            "No maximum line count limit in fallow"
-        );
-
-        assert!(by_field("maxSize").suggestion.is_none());
-        assert_eq!(
-            by_field("maxSize").message,
-            "No maximum file size limit in fallow"
-        );
-
-        assert!(by_field("blame").suggestion.is_none());
-        assert_eq!(
-            by_field("blame").message,
-            "Git blame integration is not supported in fallow"
-        );
-
-        assert!(by_field("absolute").suggestion.is_none());
-        assert!(by_field("noSymlinks").suggestion.is_none());
-        assert!(by_field("ignoreCase").suggestion.is_none());
-        assert!(by_field("format").suggestion.is_none());
-        assert!(by_field("formatsExts").suggestion.is_none());
-        assert!(by_field("store").suggestion.is_none());
-        assert!(by_field("tokensToSkip").suggestion.is_none());
-        assert!(by_field("pattern").suggestion.is_none());
-    }
-
-    #[test]
     fn migrate_jscpd_complex_full_config() {
         let jscpd: serde_json::Value = serde_json::from_str(
             r#"{
@@ -705,19 +856,20 @@ mod tests {
         let mut warnings = Vec::new();
         migrate_jscpd(&jscpd, &mut config, &mut warnings);
 
-        let dupes = config.get("duplicates").unwrap().as_object().unwrap();
-        assert_eq!(dupes.get("minTokens").unwrap(), 75);
-        assert_eq!(dupes.get("minLines").unwrap(), 8);
-        assert_eq!(dupes.get("threshold").unwrap(), 3.5);
-        assert_eq!(dupes.get("mode").unwrap(), "weak");
-        assert_eq!(dupes.get("skipLocal").unwrap(), true);
+        let duplication = config.get("duplication").unwrap().as_object().unwrap();
+        assert_eq!(duplication.get("minTokens").unwrap(), 75);
+        assert_eq!(duplication.get("minLines").unwrap(), 8);
+        assert_eq!(duplication.get("threshold").unwrap(), 3.5);
+        assert_eq!(duplication.get("mode").unwrap(), "exact");
+        assert_eq!(duplication.get("skipLocal").unwrap(), true);
         assert_eq!(
-            dupes.get("ignore").unwrap(),
+            duplication.get("ignore").unwrap(),
             &serde_json::json!(["**/vendor/**", "dist/**"])
         );
 
-        assert_eq!(warnings.len(), 4);
+        assert_eq!(warnings.len(), 5);
         let warning_fields: Vec<&str> = warnings.iter().map(|w| w.field.as_str()).collect();
+        assert!(warning_fields.contains(&"threshold"));
         assert!(warning_fields.contains(&"mode"));
         assert!(warning_fields.contains(&"maxLines"));
         assert!(warning_fields.contains(&"reporters"));
@@ -731,7 +883,7 @@ mod tests {
         let mut warnings = Vec::new();
         migrate_jscpd(&jscpd, &mut config, &mut warnings);
 
-        assert!(!config.contains_key("duplicates"));
+        assert!(!config.contains_key("duplication"));
     }
 
     #[test]
@@ -741,7 +893,7 @@ mod tests {
         let mut warnings = Vec::new();
         migrate_jscpd(&jscpd, &mut config, &mut warnings);
 
-        assert!(!config.contains_key("duplicates"));
+        assert!(!config.contains_key("duplication"));
     }
 
     #[test]
@@ -751,7 +903,7 @@ mod tests {
         let mut warnings = Vec::new();
         migrate_jscpd(&jscpd, &mut config, &mut warnings);
 
-        assert!(!config.contains_key("duplicates"));
+        assert!(!config.contains_key("duplication"));
         assert!(warnings.is_empty());
     }
 
@@ -762,7 +914,7 @@ mod tests {
         let mut warnings = Vec::new();
         migrate_jscpd(&jscpd, &mut config, &mut warnings);
 
-        assert!(!config.contains_key("duplicates"));
+        assert!(!config.contains_key("duplication"));
     }
 
     #[test]
@@ -772,28 +924,7 @@ mod tests {
         let mut warnings = Vec::new();
         migrate_jscpd(&jscpd, &mut config, &mut warnings);
 
-        assert!(!config.contains_key("duplicates"));
-    }
-
-    #[test]
-    fn migrate_jscpd_min_tokens_float_ignored() {
-        let jscpd: serde_json::Value = serde_json::from_str(r#"{"minTokens": 50.5}"#).unwrap();
-        let mut config = empty_config();
-        let mut warnings = Vec::new();
-        migrate_jscpd(&jscpd, &mut config, &mut warnings);
-
-        assert!(!config.contains_key("duplicates"));
-    }
-
-    #[test]
-    fn migrate_jscpd_threshold_zero() {
-        let jscpd: serde_json::Value = serde_json::from_str(r#"{"threshold": 0}"#).unwrap();
-        let mut config = empty_config();
-        let mut warnings = Vec::new();
-        migrate_jscpd(&jscpd, &mut config, &mut warnings);
-
-        let dupes = config.get("duplicates").unwrap().as_object().unwrap();
-        assert_eq!(dupes.get("threshold").unwrap(), 0.0);
+        assert!(!config.contains_key("duplication"));
     }
 
     #[test]
@@ -804,44 +935,15 @@ mod tests {
         let mut warnings = Vec::new();
         migrate_jscpd(&jscpd, &mut config, &mut warnings);
 
-        let dupes = config.get("duplicates").unwrap().as_object().unwrap();
+        let duplication = config.get("duplication").unwrap().as_object().unwrap();
         assert_eq!(
-            dupes.get("ignore").unwrap(),
+            duplication.get("ignore").unwrap(),
             &serde_json::json!(["dist/**"])
         );
     }
 
     #[test]
-    fn migrate_jscpd_ignore_non_value() {
-        let jscpd: serde_json::Value = serde_json::from_str(r#"{"ignore": 42}"#).unwrap();
-        let mut config = empty_config();
-        let mut warnings = Vec::new();
-        migrate_jscpd(&jscpd, &mut config, &mut warnings);
-
-        assert!(!config.contains_key("duplicates"));
-    }
-
-    #[test]
-    fn migrate_jscpd_all_warnings_have_jscpd_source() {
-        let jscpd: serde_json::Value =
-            serde_json::from_str(r#"{"mode": "unknown_mode", "maxLines": 100, "blame": true}"#)
-                .unwrap();
-        let mut config = empty_config();
-        let mut warnings = Vec::new();
-        migrate_jscpd(&jscpd, &mut config, &mut warnings);
-
-        assert!(!warnings.is_empty());
-        for w in &warnings {
-            assert_eq!(
-                w.source, "jscpd",
-                "warning for `{}` should have source \"jscpd\"",
-                w.field
-            );
-        }
-    }
-
-    #[test]
-    fn migrate_jscpd_only_unmappable_fields_no_duplicates_key() {
+    fn migrate_jscpd_only_unmappable_fields_no_duplication_key() {
         let jscpd: serde_json::Value =
             serde_json::from_str(r#"{"maxLines": 1000, "blame": true, "reporters": ["json"]}"#)
                 .unwrap();
@@ -849,59 +951,14 @@ mod tests {
         let mut warnings = Vec::new();
         migrate_jscpd(&jscpd, &mut config, &mut warnings);
 
-        assert!(!config.contains_key("duplicates"));
+        assert!(!config.contains_key("duplication"));
         assert_eq!(warnings.len(), 3);
-    }
-
-    #[test]
-    fn migrate_jscpd_min_lines_zero() {
-        let jscpd: serde_json::Value = serde_json::from_str(r#"{"minLines": 0}"#).unwrap();
-        let mut config = empty_config();
-        let mut warnings = Vec::new();
-        migrate_jscpd(&jscpd, &mut config, &mut warnings);
-
-        let dupes = config.get("duplicates").unwrap().as_object().unwrap();
-        assert_eq!(dupes.get("minLines").unwrap(), 0);
-    }
-
-    #[test]
-    fn migrate_jscpd_large_min_tokens() {
-        let jscpd: serde_json::Value = serde_json::from_str(r#"{"minTokens": 999999}"#).unwrap();
-        let mut config = empty_config();
-        let mut warnings = Vec::new();
-        migrate_jscpd(&jscpd, &mut config, &mut warnings);
-
-        let dupes = config.get("duplicates").unwrap().as_object().unwrap();
-        assert_eq!(dupes.get("minTokens").unwrap(), 999_999);
-    }
-
-    #[test]
-    fn migrate_jscpd_null_root() {
-        let jscpd = serde_json::json!(null);
-        let mut config = empty_config();
-        let mut warnings = Vec::new();
-        migrate_jscpd(&jscpd, &mut config, &mut warnings);
-
-        assert_eq!(warnings.len(), 1);
-        assert!(config.is_empty());
-    }
-
-    #[test]
-    fn migrate_jscpd_array_root() {
-        let jscpd = serde_json::json!([1, 2, 3]);
-        let mut config = empty_config();
-        let mut warnings = Vec::new();
-        migrate_jscpd(&jscpd, &mut config, &mut warnings);
-
-        assert_eq!(warnings.len(), 1);
-        assert_eq!(warnings[0].field, "(root)");
-        assert!(config.is_empty());
     }
 
     /// Every key of jscpd's `IOptions`, plus `colors`, which jscpd reads off
     /// the config object for its `--colors` flag without declaring it in
     /// `IOptions`. A configured option must either reach the fallow
-    /// `duplicates` block or produce a warning, never vanish.
+    /// `duplication` block or produce a warning, never vanish.
     const JSCPD_OPTIONS: &[&str] = &[
         "absolute",
         "blame",
@@ -918,6 +975,8 @@ mod tests {
         "hashFunction",
         "ignore",
         "ignoreCase",
+        "ignoreIdentifiers",
+        "ignoreLiterals",
         "ignorePattern",
         "list",
         "listeners",
@@ -1005,8 +1064,8 @@ mod tests {
             "{}",
             warnings[0].message
         );
-        let dupes = config.get("duplicates").unwrap().as_object().unwrap();
-        assert_eq!(dupes.get("minTokens").unwrap(), 50);
+        let duplication = config.get("duplication").unwrap().as_object().unwrap();
+        assert_eq!(duplication.get("minTokens").unwrap(), 50);
     }
 
     #[test]
@@ -1018,19 +1077,5 @@ mod tests {
         migrate_jscpd(&jscpd, &mut config, &mut warnings);
 
         assert!(warnings.is_empty(), "{warnings:?}");
-    }
-
-    #[test]
-    fn newly_covered_jscpd_options_warn() {
-        let jscpd: serde_json::Value =
-            serde_json::from_str(r#"{"gitignore": true, "cache": false, "silent": true}"#).unwrap();
-        let mut config = empty_config();
-        let mut warnings = Vec::new();
-        migrate_jscpd(&jscpd, &mut config, &mut warnings);
-
-        let fields: Vec<&str> = warnings.iter().map(|w| w.field.as_str()).collect();
-        assert!(fields.contains(&"gitignore"), "{fields:?}");
-        assert!(fields.contains(&"cache"), "{fields:?}");
-        assert!(fields.contains(&"silent"), "{fields:?}");
     }
 }

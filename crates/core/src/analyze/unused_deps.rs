@@ -3,46 +3,70 @@ use std::sync::OnceLock;
 
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use fallow_config::{IgnoreDependencyMatcher, PackageJson, ResolvedConfig};
+use fallow_config::{IgnoreDependencyMatcher, MarkdownSources, PackageJson, ResolvedConfig};
+use fallow_io::canonical_cache::{canonicalize_dir, canonicalize_with_meta};
 
 use crate::results::{
-    DependencyLocation, DevDependencyInProduction, ImportSite, TestOnlyDependency,
-    TypeOnlyDependency, UnlistedDependency, UnresolvedImport, UnusedDependency,
+    DependencyLocation, ImportSite, TestOnlyDependency, TypeOnlyDependency, UnlistedDependency,
+    UnusedDependency,
 };
-use crate::suppress::{IssueKind, SuppressionContext};
 use crate::{discover::FileId, extract::ModuleInfo, graph::ModuleGraph, resolve::ResolvedModule};
 
-use super::bundle_externalization::source_sets_packages_external;
-use super::gitignored_targets::GitignoredTargets;
-use super::package_json_utils::{find_dep_line_in_json, read_pkg_json_content};
+use super::package_json_utils::{DEPENDENCIES, dep_line, read_pkg_json_content, section_name};
 use super::predicates::{
-    is_builtin_module, is_config_file, is_implicit_dependency, is_path_alias, is_virtual_module,
+    TestImporters, is_builtin_module, is_config_file, is_implicit_dependency, is_path_alias,
 };
-use super::{LineOffsetsMap, byte_offset_to_line_col};
+use super::public_packages::stays_in_repository;
+use super::{LineOffsetsMap, byte_offset_to_line_col, walked_workspaces};
 
 use crate::plugins::{CompiledPathRule, ProvidedDependencyRule};
+use crate::resolve::has_custom_scheme;
 
+#[path = "unused_deps_bundled.rs"]
+mod bundled;
+#[path = "unused_deps_dev_in_prod.rs"]
+mod dev_in_prod;
+#[path = "unused_deps_manifest_references.rs"]
+mod manifest_references;
 #[path = "unused_deps_peer_closure.rs"]
 mod peer_closure;
+#[path = "unused_deps_platform.rs"]
+pub mod platform;
 #[path = "unused_deps_production_only.rs"]
 mod production_only;
 #[path = "unused_deps_required.rs"]
 mod required;
+#[path = "unused_deps_unresolved_facts.rs"]
+mod unresolved_facts;
+#[path = "unused_deps_unresolved_filters.rs"]
+mod unresolved_filters;
 #[path = "unused_deps_workspace_scope.rs"]
 mod workspace_scope;
-use peer_closure::{PeerDependencyResolver, PeerSeedInput, peer_closure_shared_seeds};
+use bundled::{
+    BundledWorkspacePackages, WorkspaceBundleMode, collect_bundled_workspace_usage,
+    collect_externalizing_workspaces, workspace_bundle_mode,
+};
+pub use dev_in_prod::find_dev_dependencies_in_production;
+use manifest_references::{
+    RootManifest, manifest_references, override_references, script_used_set,
+};
+use peer_closure::{
+    PeerDependencyResolver, PeerSeedInput, UnusedDependencyScanResult, closure_listed_names,
+    peer_closure_shared_seeds,
+};
 pub use peer_closure::{peer_closure_seeds, peer_dependency_hosts};
 pub use production_only::{credit_production_ignores, find_type_only_dependencies};
+pub use unresolved_facts::{UnresolvedImportInput, UnresolvedImports, find_unresolved_imports};
 use workspace_scope::{collect_unlisted_dependencies, drop_workspace_ignored};
 
 /// Return `true` if a virtual-module `prefix` from the active plugin set covers
 /// `spec`. Two shapes are recognised:
 ///
-/// - **Plain prefix match** (`@docusaurus/`, `@theme/`, `#imports`, `$app/`):
+/// - **Plain prefix match** (`@theme/`, `#imports`, `$app/`):
 ///   any specifier that `starts_with(prefix)` is covered. This handles the
 ///   common case where a plugin registers an entire namespace.
-/// - **Trailing-slash exact-bare match** (`ember/`): the bare specifier `ember`
-///   also matches (via the second branch's `strip_suffix('/')` shortcut),
+/// - **Trailing-slash exact-bare match** (`ember/`, `@docusaurus/Link/`): the
+///   bare `ember` also matches (via the `strip_suffix('/')` shortcut),
 ///   while real npm packages like `ember-cli` and `ember-data` deliberately
 ///   do not. A no-slash entry would prefix-match them and silence legitimate
 ///   missing-dep reports.
@@ -78,26 +102,9 @@ fn is_package_json_ignored_under(
     ignore_patterns.excludes(relative)
 }
 
-/// Per-category configuration for unused dependency detection.
-///
-/// Each dependency category (prod, dev, optional) has slightly different
-/// filter rules. This struct captures those differences so a single helper
-/// can handle all three categories.
-pub struct DepCategoryConfig {
-    /// Which `DependencyLocation` variant to tag results with.
-    pub location: DependencyLocation,
-    /// Whether to check `is_implicit_dependency` (prod + optional = true, dev = false).
-    pub check_implicit: bool,
-    /// Whether to check `is_known_tooling_dependency` (dev = true, others = false).
-    pub check_known_tooling: bool,
-    /// Whether to check `plugin_tooling` set (prod + dev = true, optional = false).
-    pub check_plugin_tooling: bool,
-    /// Whether a plugin tooling dependency needs evidence that the project
-    /// uses the plugin (dev = true): the plugin found its own config file, or
-    /// a script, CI workflow or git hook invokes its tool. When true, the
-    /// check reads `credited_plugin_tooling` instead of `plugin_tooling`.
-    pub plugin_tooling_needs_evidence: bool,
-}
+#[path = "dependency_category.rs"]
+mod dependency_category;
+pub use dependency_category::{DepCategoryConfig, DepCategoryConfigFlags};
 
 /// Shared sets used by `collect_unused_for_category` to filter dependencies.
 pub struct SharedDepSets<'a> {
@@ -129,31 +136,24 @@ struct WorkspaceOwnershipIndex {
 }
 
 impl WorkspaceOwnershipIndex {
-    fn new(graph: &ModuleGraph, workspace_roots: &[&Path]) -> Self {
+    fn new(graph: &ModuleGraph, roots: &[&Path], pages: &MarkdownSources) -> Self {
         use rayon::prelude::*;
 
-        let by_root: FxHashMap<&Path, usize> = workspace_roots
+        let by_root: fallow_types::AncestorIndex<usize> = roots
             .iter()
             .enumerate()
             .map(|(index, root)| (*root, index))
             .collect();
         let workspace_by_file = graph
-            .modules
+            .modules()
             .par_iter()
-            .map(|module| {
-                module
-                    .path
-                    .ancestors()
-                    .find_map(|ancestor| by_root.get(ancestor).copied())
-            })
+            .map(|m| by_root.nearest(pages.dependency_path(&m.path)).copied())
             .collect();
-        let ancestors_by_workspace = workspace_roots
+        let ancestors_by_workspace = roots
             .iter()
             .map(|root| {
-                root.ancestors()
-                    .skip(1)
-                    .filter_map(|ancestor| by_root.get(ancestor).copied())
-                    .collect()
+                root.parent()
+                    .map_or_default(|parent| by_root.containing(parent).copied().collect())
             })
             .collect();
 
@@ -197,6 +197,12 @@ struct WorkspaceManifest<'a> {
     /// never published, so consumers inline its source instead of installing it
     /// from a registry.
     is_private: bool,
+    /// Workspace stays in the repository and may use ancestor declarations.
+    stays_in_repository: bool,
+    /// Manifest omits `"name"`. An unnamed workspace cannot be published to a
+    /// registry, so direct source imports into it are bundled like a private
+    /// workspace.
+    is_unnamed: bool,
     /// Every declared dependency name, in any category. Used to follow edges to
     /// private siblings: a sibling's source reaches this workspace whether it is
     /// pulled in for the shipped build or only for the local one.
@@ -214,9 +220,8 @@ struct WorkspaceManifest<'a> {
     /// `devDependencies` are build-time needs of this workspace alone and are
     /// never inlined into a consumer, so they are deliberately excluded.
     shipped: FxHashSet<String>,
-    /// A package script bundles with every package external
-    /// (`bun build --packages=external`, `esbuild --packages=external`).
-    externalizes_packages: bool,
+    /// Build bundling signal from `package.json` scripts.
+    bundle_mode: WorkspaceBundleMode,
     /// The program file arguments that the package scripts run with a node
     /// runner outside test mode, as written, for example `build.mjs` in
     /// `node build.mjs`. These files and their import closure are the build
@@ -229,11 +234,11 @@ struct WorkspaceManifest<'a> {
 
 /// The program file arguments that the scripts of `pkg` run with a node
 /// runner outside test mode.
-fn script_program_args(pkg: &PackageJson) -> Vec<String> {
+fn script_program_args(pkg: &PackageJson, package_dir: &Path) -> Vec<String> {
     pkg.scripts
         .iter()
         .flat_map(|scripts| scripts.values())
-        .flat_map(|script| crate::scripts::script_program_files(script))
+        .flat_map(|script| crate::scripts::script_program_files(script, package_dir))
         .collect()
 }
 
@@ -243,7 +248,11 @@ fn script_file_paths(manifest: &WorkspaceManifest<'_>) -> FxHashSet<PathBuf> {
     manifest
         .script_programs
         .iter()
-        .map(|file| normalize_lexically(&resolve_script_file(&manifest.root.join(file))))
+        .map(|file| {
+            fallow_io::path_guard::lexically_normalized(&resolve_script_file(
+                &manifest.root.join(file),
+            ))
+        })
         .collect()
 }
 
@@ -275,23 +284,6 @@ fn resolve_script_file(base: &Path) -> PathBuf {
     with_extension
         .or_else(index)
         .unwrap_or_else(|| base.to_path_buf())
-}
-
-/// Remove `.` components and apply `..` components without a file system
-/// lookup, so `./build.mjs` and `scripts/../build.mjs` compare equal to the
-/// module path.
-fn normalize_lexically(path: &Path) -> PathBuf {
-    let mut normalized = PathBuf::new();
-    for component in path.components() {
-        match component {
-            std::path::Component::CurDir => {}
-            std::path::Component::ParentDir => {
-                normalized.pop();
-            }
-            other => normalized.push(other),
-        }
-    }
-    normalized
 }
 
 /// Names a workspace carries into anything that inlines its source.
@@ -326,6 +318,8 @@ fn read_workspace_manifests<'a>(
                 root: workspace.root.as_path(),
                 name: pkg.name.clone().unwrap_or_else(|| workspace.name.clone()),
                 is_private: pkg.private == Some(true),
+                stays_in_repository: stays_in_repository(&pkg, &workspace.root),
+                is_unnamed: pkg.name.is_none(),
                 declared: pkg.all_dependency_names().into_iter().collect(),
                 production: pkg.production_dependency_names(),
                 installed: pkg
@@ -335,12 +329,8 @@ fn read_workspace_manifests<'a>(
                     .chain(pkg.optional_dependency_names())
                     .collect(),
                 shipped: shipped_dependency_names(&pkg),
-                externalizes_packages: pkg.scripts.as_ref().is_some_and(|scripts| {
-                    scripts
-                        .values()
-                        .any(|script| crate::scripts::script_externalizes_packages(script))
-                }),
-                script_programs: script_program_args(&pkg),
+                bundle_mode: workspace_bundle_mode(&pkg),
+                script_programs: script_program_args(&pkg, &workspace.root),
                 runtime_hosts: crate::scripts::production_runtime_hosts(&pkg),
             })
         })
@@ -349,157 +339,6 @@ fn read_workspace_manifests<'a>(
 
 fn dependency_owning_workspace_roots<'a>(manifests: &[WorkspaceManifest<'a>]) -> Vec<&'a Path> {
     manifests.iter().map(|manifest| manifest.root).collect()
-}
-
-/// Reverse index: workspace root -> third-party packages that workspace inherits
-/// from the private siblings its build inlines.
-///
-/// A private, unpublished sibling is never installed from a registry, so a
-/// consumer that depends on it bundles its source. The package manager then has
-/// to resolve that sibling's own packages from the consumer's manifest, which is
-/// why hoisting them into the consumer is correct rather than dead weight. See
-/// discussion #2244.
-///
-/// The walk follows private siblings only, transitively, because a published
-/// package brings its own dependency tree and needs no hoisting. Crediting a
-/// published sibling's packages would suppress a genuine finding. Workspace
-/// graphs can be cyclic, so each walk carries a visited set.
-///
-/// A consumer in `externalizing` leaves every package out of its bundle, so it
-/// does not inline a sibling and gets no credit.
-fn collect_bundled_workspace_usage<'a>(
-    manifests: &[WorkspaceManifest<'a>],
-    workspace_used_packages: &FxHashMap<&'a Path, FxHashSet<&'a str>>,
-    externalizing: &FxHashSet<usize>,
-) -> FxHashMap<&'a Path, FxHashSet<&'a str>> {
-    let private_by_name: FxHashMap<&str, usize> = manifests
-        .iter()
-        .enumerate()
-        .filter(|(_, manifest)| manifest.is_private)
-        .map(|(index, manifest)| (manifest.name.as_str(), index))
-        .collect();
-    if private_by_name.is_empty() {
-        return FxHashMap::default();
-    }
-
-    use rayon::prelude::*;
-    manifests
-        .par_iter()
-        .enumerate()
-        .filter(|(index, _)| !externalizing.contains(index))
-        .map(|(index, consumer)| {
-            let bundled = bundled_packages_for(
-                index,
-                consumer,
-                manifests,
-                &private_by_name,
-                workspace_used_packages,
-            );
-            (consumer.root, bundled)
-        })
-        .filter(|(_, bundled)| !bundled.is_empty())
-        .collect()
-}
-
-/// Walk the private-sibling closure reachable from one consumer workspace and
-/// return the packages those siblings actually import.
-///
-/// A package is credited only when the sibling both imports it and declares it
-/// in a shipped category, so a sibling's own unused declaration cannot mask a
-/// finding in the consumer, and a sibling's `devDependencies` stay out.
-fn bundled_packages_for<'a>(
-    consumer_index: usize,
-    consumer: &WorkspaceManifest<'a>,
-    manifests: &[WorkspaceManifest<'a>],
-    private_by_name: &FxHashMap<&str, usize>,
-    workspace_used_packages: &FxHashMap<&'a Path, FxHashSet<&'a str>>,
-) -> FxHashSet<&'a str> {
-    let private_siblings = |manifest: &WorkspaceManifest<'a>| -> Vec<usize> {
-        manifest
-            .declared
-            .iter()
-            .filter_map(|dep| private_by_name.get(dep.as_str()).copied())
-            .collect()
-    };
-
-    let mut bundled: FxHashSet<&str> = FxHashSet::default();
-    let mut visited: FxHashSet<usize> = FxHashSet::default();
-    visited.insert(consumer_index);
-    let mut pending = private_siblings(consumer);
-
-    while let Some(index) = pending.pop() {
-        if !visited.insert(index) {
-            continue;
-        }
-        let sibling = &manifests[index];
-        if let Some(imported) = workspace_used_packages.get(&sibling.root) {
-            bundled.extend(
-                imported
-                    .iter()
-                    .copied()
-                    .filter(|package| sibling.shipped.contains(*package)),
-            );
-        }
-        pending.extend(private_siblings(sibling));
-    }
-
-    bundled
-}
-
-/// Indices of the workspaces whose build leaves every package external.
-///
-/// The signal is explicit: a package script that runs
-/// `bun build --packages=external` or `esbuild --packages=external`, or a build
-/// file that imports `esbuild` and sets `packages: 'external'`. A build file is
-/// a program file that a package script of the workspace runs with a node
-/// runner outside test mode and that does not look like a test, or a module of
-/// the same workspace that a build file imports (statically or dynamically). Other files, such as a test that calls esbuild, do
-/// not change how the workspace is built.
-/// Without a signal, a private sibling is assumed to be bundled.
-fn collect_externalizing_workspaces(
-    graph: &ModuleGraph,
-    manifests: &[WorkspaceManifest<'_>],
-    ownership: &WorkspaceOwnershipIndex,
-) -> FxHashSet<usize> {
-    let mut externalizing: FxHashSet<usize> = manifests
-        .iter()
-        .enumerate()
-        .filter(|(_, manifest)| manifest.externalizes_packages)
-        .map(|(index, _)| index)
-        .collect();
-    let Some(file_ids) = graph.package_usage.get("esbuild") else {
-        return externalizing;
-    };
-    let candidates: FxHashSet<usize> = file_ids
-        .iter()
-        .filter_map(|id| ownership.workspace_index_for_file(*id))
-        .filter(|index| !externalizing.contains(index))
-        .collect();
-    if candidates.is_empty() {
-        return externalizing;
-    }
-    let build_files = collect_build_files(graph, manifests, ownership, &candidates);
-    let mut checked: FxHashSet<FileId> = FxHashSet::default();
-    for id in file_ids {
-        let Some(index) = ownership.workspace_index_for_file(*id) else {
-            continue;
-        };
-        if externalizing.contains(&index) || !checked.insert(*id) {
-            continue;
-        }
-        if !build_files.contains(id) {
-            continue;
-        }
-        let Some(module) = graph.modules.get(id.0 as usize) else {
-            continue;
-        };
-        if std::fs::read_to_string(&module.path)
-            .is_ok_and(|source| source_sets_packages_external(&source, &module.path))
-        {
-            externalizing.insert(index);
-        }
-    }
-    externalizing
 }
 
 /// The build files of the `workspaces`: the program files that their package
@@ -524,13 +363,15 @@ fn collect_build_files(
         return FxHashSet::default();
     }
     let mut pending: Vec<FileId> = graph
-        .modules
+        .modules()
         .iter()
         .filter(|module| {
             ownership
                 .workspace_index_for_file(module.file_id)
                 .and_then(|index| script_files.get(&index))
-                .is_some_and(|files| files.contains(&normalize_lexically(&module.path)))
+                .is_some_and(|files| {
+                    files.contains(&fallow_io::path_guard::lexically_normalized(&module.path))
+                })
         })
         .map(|module| module.file_id)
         .collect();
@@ -630,8 +471,8 @@ fn ancestor_satisfying_import<'m, 'a>(
     if owner.installed.contains(package_name) {
         return None;
     }
-    let module = graph.modules.get(id.0 as usize)?;
-    if !accepts_ancestor_declaration(owner.is_private, module, config) {
+    let module = graph.module(id)?;
+    if !accepts_ancestor_declaration(owner.stays_in_repository, module, config) {
         return None;
     }
     ownership
@@ -739,8 +580,8 @@ impl<'a> RootImporters<'a> {
         workspaces: &'a [fallow_config::WorkspaceInfo],
     ) -> Self {
         let manifests = read_workspace_manifests(workspaces, config);
-        let ownership =
-            WorkspaceOwnershipIndex::new(graph, &dependency_owning_workspace_roots(&manifests));
+        let roots = dependency_owning_workspace_roots(&manifests);
+        let ownership = WorkspaceOwnershipIndex::new(graph, &roots, &config.markdown_sources);
         Self {
             graph,
             manifests,
@@ -795,7 +636,7 @@ impl<'a> RootImporters<'a> {
                 .extend(manifest.runtime_hosts.iter().map(String::as_str));
         }
         let mut peers = FxHashSet::default();
-        let mut resolver = PeerDependencyResolver::new();
+        let resolver = PeerDependencyResolver::new(&config.root);
         for (owner, seeds) in seeds_by_owner {
             let package_root = owner
                 .and_then(|index| self.manifests.get(index))
@@ -885,11 +726,20 @@ pub fn collect_unused_for_category(input: UnusedCategoryInput<'_>) -> Vec<Unused
         .into_iter()
         // Every declared name reaches the matcher, for the unmatched-glob check.
         .inspect(|dep| input.shared.ignore_deps.note_declared(dep))
-        .filter(|dep| !(input.is_used)(dep))
-        .filter(|dep| !input.shared.script_used.contains(dep.as_str()))
-        .filter(|dep| !input.category.check_implicit || !is_implicit_dependency(dep))
+        .filter(|dep| !(input.is_used)(dep) && !input.shared.script_used.contains(dep.as_str()))
         .filter(|dep| {
-            !input.category.check_known_tooling
+            !input
+                .category
+                .flags
+                .contains(DepCategoryConfigFlags::CHECK_IMPLICIT)
+                || !is_implicit_dependency(dep)
+        })
+        .filter(|dep| !platform::is_optional_platform_binary(&input.category.location, dep))
+        .filter(|dep| {
+            !input
+                .category
+                .flags
+                .contains(DepCategoryConfigFlags::CHECK_KNOWN_TOOLING)
                 || !is_credited_known_tooling(
                     dep,
                     input.shared,
@@ -899,26 +749,34 @@ pub fn collect_unused_for_category(input: UnusedCategoryInput<'_>) -> Vec<Unused
                 )
         })
         .filter(|dep| {
-            let tooling = if input.category.plugin_tooling_needs_evidence {
+            let tooling = if input
+                .category
+                .flags
+                .contains(DepCategoryConfigFlags::PLUGIN_TOOLING_NEEDS_EVIDENCE)
+            {
                 input.shared.credited_plugin_tooling
             } else {
                 input.shared.plugin_tooling
             };
-            !input.category.check_plugin_tooling || !tooling.contains(dep.as_str())
-        })
-        .filter(|dep| !input.shared.plugin_referenced.contains(dep.as_str()))
-        .filter(|dep| {
             !input
-                .shared
-                .package_plugin_referenced
-                .contains(dep.as_str())
+                .category
+                .flags
+                .contains(DepCategoryConfigFlags::CHECK_PLUGIN_TOOLING)
+                || !tooling.contains(dep.as_str())
+        })
+        .filter(|dep| {
+            let d = dep.as_str();
+            !input.shared.plugin_referenced.contains(d)
+                && !input.shared.package_plugin_referenced.contains(d)
         })
         // Last, so only an entry that hides a reported dependency gets credit.
         .filter(|dep| !input.shared.ignore_deps.suppresses(dep))
         .map(|dep| {
-            let line = input
-                .pkg_content
-                .map_or(1, |c| find_dep_line_in_json(c, &dep));
+            let line = dep_line(
+                input.pkg_content,
+                &dep,
+                section_name(&input.category.location),
+            );
             let used_in_workspaces = (input.used_in_workspaces)(&dep);
             UnusedDependency {
                 package_name: dep,
@@ -1043,30 +901,26 @@ fn used_in_other_workspaces(
 const fn prod_category() -> DepCategoryConfig {
     DepCategoryConfig {
         location: DependencyLocation::Dependencies,
-        check_implicit: true,
-        check_known_tooling: false,
-        check_plugin_tooling: true,
-        plugin_tooling_needs_evidence: false,
+        flags: DepCategoryConfigFlags::CHECK_IMPLICIT
+            .with(DepCategoryConfigFlags::CHECK_PLUGIN_TOOLING),
     }
 }
 
 const fn dev_category() -> DepCategoryConfig {
     DepCategoryConfig {
         location: DependencyLocation::DevDependencies,
-        check_implicit: false,
-        check_known_tooling: true,
-        check_plugin_tooling: true,
-        plugin_tooling_needs_evidence: true,
+        flags: fallow_types::flag_set!(DepCategoryConfigFlags {
+            CHECK_KNOWN_TOOLING: true,
+            CHECK_PLUGIN_TOOLING: true,
+            PLUGIN_TOOLING_NEEDS_EVIDENCE: true,
+        }),
     }
 }
 
 const fn optional_category() -> DepCategoryConfig {
     DepCategoryConfig {
         location: DependencyLocation::OptionalDependencies,
-        check_implicit: true,
-        check_known_tooling: false,
-        check_plugin_tooling: false,
-        plugin_tooling_needs_evidence: false,
+        flags: DepCategoryConfigFlags::CHECK_IMPLICIT,
     }
 }
 
@@ -1083,38 +937,10 @@ fn own_peer_dependency_names(pkg: &PackageJson) -> FxHashSet<&str> {
         .collect()
 }
 
-fn package_referenced_dependencies_by_path(
-    plugin_result: &crate::plugins::AggregatedPluginResult,
-) -> FxHashMap<PathBuf, FxHashSet<&str>> {
-    let mut by_path: FxHashMap<PathBuf, FxHashSet<&str>> = FxHashMap::default();
-    for (pkg_path, dep) in &plugin_result.package_referenced_dependencies {
-        by_path
-            .entry(pkg_path.clone())
-            .or_default()
-            .insert(dep.as_str());
-    }
-    by_path
-}
-
-fn plugin_referenced_set(
-    plugin_result: Option<&crate::plugins::AggregatedPluginResult>,
-) -> FxHashSet<&str> {
-    plugin_result
-        .map(|pr| {
-            pr.referenced_dependencies
-                .iter()
-                .map(String::as_str)
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
 fn plugin_tooling_set(
     plugin_result: Option<&crate::plugins::AggregatedPluginResult>,
 ) -> FxHashSet<&str> {
-    plugin_result
-        .map(|pr| pr.tooling_dependencies.iter().map(String::as_str).collect())
-        .unwrap_or_default()
+    plugin_result.map_or_default(|pr| pr.tooling_dependencies.iter().map(String::as_str).collect())
 }
 
 /// The plugin tooling sets for the unused-dependency check.
@@ -1163,60 +989,47 @@ fn credited_plugin_tooling(
         .collect()
 }
 
-fn script_used_set(
-    plugin_result: Option<&crate::plugins::AggregatedPluginResult>,
-) -> FxHashSet<&str> {
-    plugin_result
-        .map(|pr| pr.script_used_packages.iter().map(String::as_str).collect())
-        .unwrap_or_default()
-}
-
-/// Find dependencies in package.json that are never imported.
-///
-/// Checks both the root package.json and each workspace's package.json.
-/// For workspace deps, only files within that workspace are considered when
-/// determining whether a dependency is used (mirroring `find_unlisted_dependencies`).
-pub fn find_unused_dependencies(
+/// Find unused dependencies together with the manifest paths whose
+/// peer-dependency closure was incomplete due to missing installed manifests.
+pub(super) fn find_unused_dependencies_with_peers(
     graph: &ModuleGraph,
     pkg: &PackageJson,
     config: &ResolvedConfig,
     plugin_result: Option<&crate::plugins::AggregatedPluginResult>,
     workspaces: &[fallow_config::WorkspaceInfo],
-) -> (
-    Vec<UnusedDependency>,
-    Vec<UnusedDependency>,
-    Vec<UnusedDependency>,
-) {
+) -> UnusedDependencyScanResult {
     let root_declared = pkg.all_dependency_names();
-    let scan =
-        build_unused_dependency_scan(graph, config, plugin_result, workspaces, &root_declared);
+    let override_references = override_references(config, workspaces);
+    let scan = build_unused_dependency_scan(
+        graph,
+        config,
+        plugin_result,
+        workspaces,
+        RootManifest {
+            name: pkg.name.as_deref(),
+            declared: &root_declared,
+        },
+        &override_references,
+    );
     let shared = scan.root_shared(config);
-
     let linked_workspaces = fallow_config::link_only_workspace_dependencies(
         &config.root,
         &config.ignore_patterns,
         workspaces,
         &config.workspace_patterns,
     );
-    let (mut unused_deps, mut unused_dev_deps, mut unused_optional_deps) =
+    let (mut prod, mut dev, mut optional) =
         collect_root_unused_dependencies(pkg, config, &shared, &scan.usage, &linked_workspaces);
-    let root_flagged = root_flagged_dependencies(
-        &unused_deps,
-        &unused_dev_deps,
-        &unused_optional_deps,
-        &scan.usage.used_packages,
-    );
-
+    let root_flagged = root_flagged_dependencies(&prod, &dev, &optional, &scan.usage.used_packages);
     let inputs = scan.workspace_inputs(config, &root_flagged);
     append_workspace_unused_dependencies(
-        &fallow_config::source_walked_workspaces(&config.root, workspaces),
+        &walked_workspaces(config, workspaces, graph),
         &inputs,
-        &mut unused_deps,
-        &mut unused_dev_deps,
-        &mut unused_optional_deps,
+        &mut prod,
+        &mut dev,
+        &mut optional,
     );
-
-    (unused_deps, unused_dev_deps, unused_optional_deps)
+    UnusedDependencyScanResult::from_parts(prod, dev, optional, scan.usage.peer_resolver)
 }
 
 struct UnusedDependencyScan<'a> {
@@ -1265,6 +1078,7 @@ impl<'a> UnusedDependencyScan<'a> {
             package_workspace_usage: &self.usage.package_workspace_usage,
             root_flagged,
             closure_listed: &self.usage.closure_listed,
+            peer_resolver: &self.usage.peer_resolver,
         }
     }
 }
@@ -1274,14 +1088,11 @@ fn build_unused_dependency_scan<'a>(
     config: &'a ResolvedConfig,
     plugin_result: Option<&'a crate::plugins::AggregatedPluginResult>,
     workspaces: &'a [fallow_config::WorkspaceInfo],
-    root_declared: &'a [String],
+    root: RootManifest<'a>,
+    override_references: &'a [(PathBuf, Vec<String>)],
 ) -> UnusedDependencyScan<'a> {
-    let peer_extra_seeds = plugin_result
-        .map(peer_closure_shared_seeds)
-        .unwrap_or_default();
-    let package_referenced = plugin_result
-        .map(package_referenced_dependencies_by_path)
-        .unwrap_or_default();
+    let peer_extra_seeds = plugin_result.map_or_default(peer_closure_shared_seeds);
+    let package_referenced = manifest_references(plugin_result, override_references);
     let root_peer_seeds = PeerSeedInput {
         shared: &peer_extra_seeds,
         manifest: package_referenced.get(&config.root.join("package.json")),
@@ -1290,12 +1101,13 @@ fn build_unused_dependency_scan<'a>(
         graph,
         config,
         workspaces,
-        root_declared,
+        root.name,
+        root.declared,
         &root_peer_seeds,
     );
     UnusedDependencyScan {
-        plugin_referenced: plugin_referenced_set(plugin_result),
-        plugin_tooling: plugin_tooling_sets(plugin_result, root_declared),
+        plugin_referenced: required::plugin_referenced_set(plugin_result),
+        plugin_tooling: plugin_tooling_sets(plugin_result, root.declared),
         script_used: script_used_set(plugin_result),
         peer_extra_seeds,
         package_referenced,
@@ -1335,41 +1147,20 @@ struct DependencyUsageIndices<'a> {
     nearer_manifest_credit: FxHashMap<&'a str, Vec<PathBuf>>,
     package_workspace_usage: FxHashMap<String, Vec<PathBuf>>,
     workspace_used_packages: FxHashMap<&'a Path, FxHashSet<&'a str>>,
-    bundled_workspace_usage: FxHashMap<&'a Path, FxHashSet<&'a str>>,
+    bundled_workspace_usage: FxHashMap<&'a Path, BundledWorkspacePackages<'a>>,
     ancestor_credited_packages: FxHashMap<&'a Path, FxHashSet<&'a str>>,
     root_peer_used: FxHashMap<String, Vec<String>>,
     /// Names that turn on an optional peer, see [`closure_listed_names`].
     closure_listed: FxHashSet<String>,
+    /// The resolver of the root closure, shared with every workspace closure.
+    peer_resolver: PeerDependencyResolver,
 }
 
-/// Names that turn on an optional peer in a peer closure.
-///
-/// The project has one shared install. The root `package.json` or any
-/// workspace `package.json` that lists an optional peer turns it on for that
-/// install. Thus the root closure, every workspace closure and
-/// [`peer_dependency_hosts`] use the root names together with the names of
-/// every workspace manifest that `ignorePatterns` does not hide.
-///
-/// A manifest lists a name when it declares it in any dependency field, peers
-/// included. A package that declares the optional peer of a used package as
-/// its own peer expects the consumer to install it, so that peer counts as
-/// turned on.
-fn closure_listed_names<'a>(
-    root_declared: &'a [String],
-    workspace_declared: impl IntoIterator<Item = &'a String>,
-) -> FxHashSet<String> {
-    root_declared
-        .iter()
-        .chain(workspace_declared)
-        .cloned()
-        .collect()
-}
-
-/// Compute the package-usage indices used to decide whether a dependency is used.
 fn collect_dependency_usage_indices<'a>(
     graph: &'a ModuleGraph,
     config: &ResolvedConfig,
     workspaces: &'a [fallow_config::WorkspaceInfo],
+    root_name: Option<&str>,
     root_declared: &[String],
     root_peer_seeds: &PeerSeedInput<'_, 'a>,
 ) -> DependencyUsageIndices<'a> {
@@ -1381,18 +1172,27 @@ fn collect_dependency_usage_indices<'a>(
             .iter()
             .flat_map(|manifest| manifest.declared.iter()),
     );
-    let root_peer_used = PeerDependencyResolver::new().peer_dependency_closure(
+    let peer_resolver = PeerDependencyResolver::for_project(&config.root, root_name, workspaces);
+    let root_peer_used = peer_resolver.peer_dependency_closure_checked(
         &config.root,
-        used_packages.iter().copied().chain(root_peer_seeds.iter()),
+        &used_packages,
+        root_peer_seeds.iter(),
+        root_declared,
         &closure_listed,
     );
     let workspace_roots = dependency_owning_workspace_roots(&manifests);
-    let ownership = WorkspaceOwnershipIndex::new(graph, &workspace_roots);
+    let ownership = WorkspaceOwnershipIndex::new(graph, &workspace_roots, &config.markdown_sources);
     let workspace_used_packages =
         collect_workspace_used_packages(graph, &workspace_roots, &ownership);
     let externalizing = collect_externalizing_workspaces(graph, &manifests, &ownership);
-    let bundled_workspace_usage =
-        collect_bundled_workspace_usage(&manifests, &workspace_used_packages, &externalizing);
+    let bundled_workspace_usage = collect_bundled_workspace_usage(
+        graph,
+        config,
+        &manifests,
+        &ownership,
+        &workspace_used_packages,
+        &externalizing,
+    );
     let ancestor_credited_packages =
         collect_ancestor_credited_packages(graph, config, &manifests, &ownership);
     let root_credited_packages = collect_root_credited_packages(graph, &manifests, &ownership);
@@ -1411,6 +1211,7 @@ fn collect_dependency_usage_indices<'a>(
         used_packages,
         root_peer_used,
         closure_listed,
+        peer_resolver,
     }
 }
 
@@ -1529,11 +1330,12 @@ struct WorkspaceUnusedDependencyInputs<'a> {
     peer_extra_seeds: &'a FxHashSet<&'a str>,
     ignore_deps: &'a IgnoreDependencyMatcher,
     workspace_used_packages: &'a FxHashMap<&'a Path, FxHashSet<&'a str>>,
-    bundled_workspace_usage: &'a FxHashMap<&'a Path, FxHashSet<&'a str>>,
+    bundled_workspace_usage: &'a FxHashMap<&'a Path, BundledWorkspacePackages<'a>>,
     ancestor_credited_packages: &'a FxHashMap<&'a Path, FxHashSet<&'a str>>,
     package_workspace_usage: &'a FxHashMap<String, Vec<PathBuf>>,
     root_flagged: &'a FxHashSet<String>,
     closure_listed: &'a FxHashSet<String>,
+    peer_resolver: &'a PeerDependencyResolver,
 }
 
 fn collect_workspace_unused_dependencies<'a>(
@@ -1575,9 +1377,11 @@ fn collect_workspace_unused_dependencies<'a>(
         .flatten()
         .copied()
         .collect();
-    let ws_peer_used = PeerDependencyResolver::new().peer_dependency_closure(
+    let ws_peer_used = inputs.peer_resolver.peer_dependency_closure_checked(
         ws_root,
-        ws_used_packages.iter().copied().chain(ws_peer_seeds.iter()),
+        &ws_used_packages,
+        ws_peer_seeds.iter(),
+        &ws_pkg.all_dependency_names(),
         inputs.closure_listed,
     );
     let usage = workspace_dependency_usage(
@@ -1607,8 +1411,8 @@ fn read_workspace_package(
     if is_package_json_ignored(&ws_pkg_path, config) {
         return None;
     }
-    let ws_pkg_content = std::fs::read_to_string(&ws_pkg_path).ok()?;
-    let ws_pkg = serde_json::from_str::<PackageJson>(&ws_pkg_content).ok()?;
+    let ws_pkg_content = PackageJson::read_source(&ws_pkg_path).ok()?;
+    let ws_pkg = PackageJson::parse(&ws_pkg_content).ok()?;
     Some((ws_pkg_path, ws_pkg_content, ws_pkg))
 }
 
@@ -1616,8 +1420,9 @@ struct WorkspaceDependencyUsage<'a> {
     ws_root: &'a Path,
     ws_peer_used: FxHashMap<String, Vec<String>>,
     /// Packages this workspace inherits from the private siblings it bundles,
-    /// absent when the workspace bundles no private sibling.
-    bundled_used: Option<&'a FxHashSet<&'a str>>,
+    /// split into production and dev-only credit, absent when the workspace
+    /// bundles no private sibling.
+    bundled_used: Option<&'a BundledWorkspacePackages<'a>>,
     /// Packages that descendant workspace files import through this
     /// workspace's declaration, absent when there are none.
     ancestor_credited: Option<&'a FxHashSet<&'a str>>,
@@ -1631,7 +1436,7 @@ impl WorkspaceDependencyUsage<'_> {
             || self.ws_peer_used.contains_key(dep)
             || self
                 .bundled_used
-                .is_some_and(|bundled| bundled.contains(dep))
+                .is_some_and(|bundled| bundled.production.contains(dep))
             || self
                 .ancestor_credited
                 .is_some_and(|credited| credited.contains(dep))
@@ -1639,6 +1444,13 @@ impl WorkspaceDependencyUsage<'_> {
                 .package_workspace_usage
                 .get(dep)
                 .is_some_and(|roots| roots.iter().any(|root| root == self.ws_root))
+    }
+
+    fn is_dev_used_in_workspace(&self, dep: &str) -> bool {
+        self.is_used_in_workspace(dep)
+            || self
+                .bundled_used
+                .is_some_and(|bundled| bundled.dev_only.contains(dep))
     }
 
     fn used_in_other_workspaces(&self, dep: &str) -> Vec<PathBuf> {
@@ -1650,7 +1462,7 @@ fn workspace_dependency_usage<'a>(
     ws_root: &'a Path,
     ws_peer_used: FxHashMap<String, Vec<String>>,
     package_workspace_usage: &'a FxHashMap<String, Vec<PathBuf>>,
-    bundled_used: Option<&'a FxHashSet<&'a str>>,
+    bundled_used: Option<&'a BundledWorkspacePackages<'a>>,
     ancestor_credited: Option<&'a FxHashSet<&'a str>>,
     root_flagged: &'a FxHashSet<String>,
 ) -> WorkspaceDependencyUsage<'a> {
@@ -1678,7 +1490,7 @@ fn collect_workspace_unused_categories(
     let is_used_in_workspace = |dep: &str| usage.is_used_in_workspace(dep);
     let used_in_workspaces = |dep: &str| usage.used_in_other_workspaces(dep);
     let own_peers = own_peer_dependency_names(ws_pkg);
-    let is_dev_used = |dep: &str| own_peers.contains(dep) || is_used_in_workspace(dep);
+    let is_dev_used = |dep: &str| own_peers.contains(dep) || usage.is_dev_used_in_workspace(dep);
 
     let prod = collect_unused_for_category(UnusedCategoryInput {
         dep_names: ws_pkg.production_dependency_names(),
@@ -1743,38 +1555,36 @@ fn is_production_module(module: &crate::graph::ModuleNode, config: &ResolvedConf
     if !module.is_runtime_reachable() || is_config_file(&module.path) {
         return false;
     }
-    let relative = module
-        .path
-        .strip_prefix(&config.root)
-        .unwrap_or(&module.path);
+    let relative =
+        fallow_types::strip_path_prefix(&module.path, &config.root).unwrap_or(&module.path);
     !production_exclude_globset().is_some_and(|test_globs| test_globs.is_match(relative))
 }
 
 /// Return `true` when a workspace file may use a package that only an
 /// ancestor manifest declares (an ancestor workspace or the root).
 ///
-/// A private workspace is never published, so it always runs inside the
-/// monorepo where the ancestor's install is present. A file that is not
-/// production code (a test, config or build script) also runs only inside the
-/// monorepo. A production file of a publishable workspace must declare its
-/// packages itself, because consumers of the published package do not get the
-/// ancestor's dependency.
+/// A workspace that stays in the repository always runs where the ancestor
+/// install is present. A file that is not production code (a test, config or
+/// build script) also runs only inside the monorepo. A production file of a
+/// publishable workspace must declare its packages itself, because consumers
+/// of the published package do not get the ancestor's dependency.
 fn accepts_ancestor_declaration(
-    owner_is_private: bool,
+    owner_stays_in_repository: bool,
     module: &crate::graph::ModuleNode,
     config: &ResolvedConfig,
 ) -> bool {
-    owner_is_private || !is_production_module(module, config)
+    owner_stays_in_repository || !is_production_module(module, config)
 }
 
 /// Return `true` when every file that imports `dep` through the root
-/// declaration is a test/story or config file, and the dependency is not
-/// exclusively type-only imported.
+/// declaration is a test file (see [`TestImporters`]), and the
+/// dependency is not exclusively type-only imported.
+///
+/// Other config files (`astro.config.mjs`, `vite.config.ts`) configure the
+/// production build, so an import from such a file is production use.
 fn dependency_is_test_only(
     dep: &str,
-    graph: &ModuleGraph,
-    config: &ResolvedConfig,
-    test_globs: &globset::GlobSet,
+    test_importers: &TestImporters<'_>,
     root_importers: &RootImporters<'_>,
 ) -> bool {
     let file_ids = root_importers.of(dep);
@@ -1788,15 +1598,7 @@ fn dependency_is_test_only(
         return false;
     }
 
-    file_ids.iter().all(|id| {
-        graph.modules.get(id.0 as usize).is_some_and(|module| {
-            let relative = module
-                .path
-                .strip_prefix(&config.root)
-                .unwrap_or(&module.path);
-            test_globs.is_match(relative) || is_config_file(&module.path)
-        })
-    })
+    file_ids.iter().all(|id| test_importers.contains(*id))
 }
 
 /// Find production dependencies that are only imported by test/dev files.
@@ -1812,16 +1614,13 @@ pub fn find_test_only_dependencies(
     config: &ResolvedConfig,
     workspaces: &[fallow_config::WorkspaceInfo],
 ) -> Vec<TestOnlyDependency> {
-    let Some(test_globs) = production_exclude_globset() else {
-        return Vec::new();
-    };
-
     let root_pkg_path = config.root.join("package.json");
     let root_pkg_content = read_pkg_json_content(&root_pkg_path);
     let workspace_names: FxHashSet<&str> = workspaces.iter().map(|ws| ws.name.as_str()).collect();
     let ignore_deps = &config.ignore_dependencies;
     let root_importers = RootImporters::new(graph, config, workspaces);
     let production_peers = root_importers.production_peers(pkg, config);
+    let test_importers = TestImporters::new(graph, &config.root);
 
     let mut test_only_deps = Vec::new();
 
@@ -1833,11 +1632,9 @@ pub fn find_test_only_dependencies(
             continue;
         }
 
-        let test_only = dependency_is_test_only(&dep, graph, config, test_globs, &root_importers);
+        let test_only = dependency_is_test_only(&dep, &test_importers, &root_importers);
         if test_only && !ignore_deps.suppresses(&dep) {
-            let line = root_pkg_content
-                .as_deref()
-                .map_or(1, |c| find_dep_line_in_json(c, &dep));
+            let line = dep_line(root_pkg_content.as_deref(), &dep, DEPENDENCIES);
             test_only_deps.push(TestOnlyDependency {
                 package_name: dep,
                 path: root_pkg_path.clone(),
@@ -1901,127 +1698,12 @@ fn production_value_importers(
                 return None;
             }
             graph
-                .modules
+                .modules()
                 .get(id.0 as usize)
                 .filter(|module| is_production_module(module, config))
                 .map(|_| id)
         })
         .collect()
-}
-
-/// Whether the root manifest supplies a runtime value import.
-///
-/// Files owned by a workspace package are skipped: this rule reasons about the
-/// ROOT manifest only, and a workspace file's runtime resolution is governed by
-/// the workspace's own `package.json` (a package hoisted into root
-/// `devDependencies` but declared in the workspace's `dependencies` would
-/// otherwise be a false positive). Per-workspace detection is the shared
-/// follow-up with the sibling dependency-family detectors.
-///
-fn dependency_has_prod_value_import(
-    dep: &str,
-    graph: &ModuleGraph,
-    config: &ResolvedConfig,
-    workspaces: &[fallow_config::WorkspaceInfo],
-) -> bool {
-    production_value_importers(dep, graph, config)
-        .into_iter()
-        .any(|id| {
-            graph.modules.get(id.0 as usize).is_some_and(|module| {
-                !workspaces
-                    .iter()
-                    .any(|ws| module.path.starts_with(&ws.root))
-            })
-        })
-}
-
-/// Find `devDependencies` imported by production code with a runtime/value
-/// import.
-///
-/// The promote-side mirror of [`find_test_only_dependencies`]: where the
-/// test-only rule demotes a production dependency imported only from tests, this
-/// rule promotes a dev dependency imported at runtime from production code.
-/// A production-only install (`pnpm install --prod`) omits `devDependencies`, so
-/// such a package would break at runtime and belongs in `dependencies`.
-///
-/// A dev dependency is NOT flagged when its only production imports are
-/// type-only (types are erased at build time, mirroring the
-/// `type-only-dependency` import-kind analysis) or reads through a webpack
-/// asset loader (the bundle holds the file content), when it is also listed in
-/// `dependencies` / `peerDependencies` / `optionalDependencies` (runtime is
-/// provided by another manifest section), when it is a known tooling package
-/// (`@types/*`, `typescript`, ...), a workspace package, or config-ignored via
-/// `ignoreDependencies`.
-///
-/// This checks the root `package.json` against the project-wide import graph;
-/// per-workspace `package.json` parity is a shared follow-up with the sibling
-/// dependency-family detectors.
-pub fn find_dev_dependencies_in_production(
-    graph: &ModuleGraph,
-    pkg: &PackageJson,
-    config: &ResolvedConfig,
-    workspaces: &[fallow_config::WorkspaceInfo],
-    plugin_result: Option<&crate::plugins::AggregatedPluginResult>,
-) -> Vec<DevDependencyInProduction> {
-    if production_exclude_globset().is_none() {
-        return Vec::new();
-    }
-
-    let root_pkg_path = config.root.join("package.json");
-    let root_pkg_content = read_pkg_json_content(&root_pkg_path);
-    let workspace_names: FxHashSet<&str> = workspaces.iter().map(|ws| ws.name.as_str()).collect();
-    let ignore_deps = &config.ignore_dependencies;
-
-    // Packages resolvable at runtime through another manifest section: a
-    // devDependency that is also a prod/peer/optional dependency is legitimately
-    // value-imported in production, so it must not be flagged.
-    let prod_names = pkg.production_dependency_names();
-    let optional_names = pkg.optional_dependency_names();
-    let runtime_provided: FxHashSet<&str> = prod_names
-        .iter()
-        .chain(optional_names.iter())
-        .map(String::as_str)
-        .chain(own_peer_dependency_names(pkg))
-        .collect();
-
-    let plugin_tooling = plugin_tooling_set(plugin_result);
-    let mut findings = Vec::new();
-
-    for dep in pkg.dev_dependency_names() {
-        if workspace_names.contains(dep.as_str()) {
-            continue;
-        }
-        if runtime_provided.contains(dep.as_str()) {
-            continue;
-        }
-        // `@types/*`, `typescript`, `prettier`, ... are genuine dev tooling and
-        // are never promoted, matching the dev category of unused-dep detection.
-        if crate::plugins::is_known_tooling_dependency(&dep) {
-            continue;
-        }
-        // A framework's own packages are build-time tooling the same way, and
-        // the plugin that recognizes the framework already says which they are.
-        // Every sibling dependency rule reads that declaration; this one used
-        // to skip it, so a scaffold that keeps its framework in devDependencies
-        // was told to promote it.
-        if plugin_tooling.contains(dep.as_str()) {
-            continue;
-        }
-
-        let prod_import = dependency_has_prod_value_import(&dep, graph, config, workspaces);
-        if prod_import && !ignore_deps.suppresses(&dep) {
-            let line = root_pkg_content
-                .as_deref()
-                .map_or(1, |c| find_dep_line_in_json(c, &dep));
-            findings.push(DevDependencyInProduction {
-                package_name: dep,
-                path: root_pkg_path.clone(),
-                line,
-            });
-        }
-    }
-
-    findings
 }
 
 /// Check if a corresponding `@types/<package>` is listed in dependencies.
@@ -2169,8 +1851,8 @@ struct WorkspaceDependencies {
     /// Deno member the ambient names of the other Deno members.
     deps: FxHashSet<String>,
     /// Files of this package may use the declarations of ancestor manifests:
-    /// `"private": true`, or a nested manifest without a name or without any
-    /// dependency field.
+    /// a package that stays in the repository, or a nested manifest without a
+    /// name or dependency field.
     is_private: bool,
 }
 
@@ -2187,25 +1869,24 @@ fn workspace_dependency_map(
     let mut ws_dep_map = Vec::new();
     for ws in workspaces {
         let ws_pkg_path = ws.root.join("package.json");
-        if ws_pkg_path.is_file() && is_package_json_ignored(&ws_pkg_path, config) {
+        if is_package_json_ignored(&ws_pkg_path, config) && ws_pkg_path.is_file() {
             continue;
         }
 
-        let Ok(Some((_name, ws_pkg, _deps))) =
-            fallow_config::load_member_package_manifest(&ws.root)
+        let Ok(Some((_name, ws_pkg, _deps))) = fallow_config::probe_dir_manifest(&ws.root).manifest
         else {
             continue;
         };
 
         let mut ws_deps: FxHashSet<String> = ws_pkg.all_dependency_names().into_iter().collect();
         ws_deps.insert(ws.name.clone());
-        if fallow_config::dir_has_deno_json(&ws.root) {
+        if !ambient_workspace_names.is_empty() && fallow_config::dir_has_deno_json(&ws.root) {
             ws_deps.extend(ambient_workspace_names.iter().cloned());
         }
         ws_dep_map.push(WorkspaceDependencies {
             root: ws.root.clone(),
             deps: ws_deps,
-            is_private: ws_pkg.private == Some(true),
+            is_private: stays_in_repository(&ws_pkg, &ws.root),
         });
     }
     ws_dep_map
@@ -2221,10 +1902,9 @@ fn add_source_package_manifests(
 ) {
     let loaded: FxHashSet<PathBuf> = manifests.iter().map(|owner| owner.root.clone()).collect();
     let mut visited = FxHashSet::default();
-    let canonical_root = dunce::canonicalize(&config.root).unwrap_or_else(|_| config.root.clone());
-
-    for module in &graph.modules {
-        let source = normalize_lexically(&module.path);
+    let canonical_root = canonicalize_dir(&config.root).unwrap_or_else(|_| config.root.clone());
+    for module in graph.modules() {
+        let source = fallow_io::path_guard::lexically_normalized(&module.path);
         if !source.starts_with(&config.root) {
             continue;
         }
@@ -2245,13 +1925,13 @@ fn add_source_package_manifests(
             if is_package_json_ignored(&path, config) {
                 continue;
             }
-            let Ok(metadata) = std::fs::symlink_metadata(&path) else {
+            let Some(meta) = std::fs::symlink_metadata(&path)
+                .ok()
+                .filter(std::fs::Metadata::is_file)
+            else {
                 continue;
             };
-            if !metadata.is_file() {
-                continue;
-            }
-            let Ok(canonical) = dunce::canonicalize(&path) else {
+            let Ok(canonical) = canonicalize_with_meta(&path, &meta) else {
                 continue;
             };
             if !canonical.starts_with(&canonical_root) {
@@ -2307,7 +1987,7 @@ fn import_spans_by_file<'a>(
     // location, so it is an unlisted-dependency site like an import. The
     // package name stands in for the specifier.
     for module in modules {
-        for (package_name, span_start) in &module.package_resolve_sites {
+        for (package_name, span_start) in module.package_resolve_sites() {
             import_spans_by_file
                 .entry(module.file_id)
                 .or_default()
@@ -2332,12 +2012,10 @@ pub struct UnlistedDependencyInput<'a> {
 /// Find dependencies used in imports but not listed in package.json.
 pub fn find_unlisted_dependencies(input: UnlistedDependencyInput<'_>) -> Vec<UnlistedDependency> {
     let parts = build_unlisted_dependency_context_parts(&input);
-    let workspace_roots: Vec<&Path> = parts
-        .ws_dep_map
-        .iter()
-        .map(|ws| ws.root.as_path())
-        .collect();
-    let workspace_ownership = WorkspaceOwnershipIndex::new(input.graph, &workspace_roots);
+    let manifests = &parts.ws_dep_map;
+    let roots: Vec<_> = manifests.iter().map(|ws| ws.root.as_path()).collect();
+    let workspace_ownership =
+        WorkspaceOwnershipIndex::new(input.graph, &roots, &input.config.markdown_sources);
     let ctx = UnlistedDependencyContext {
         graph: input.graph,
         config: input.config,
@@ -2381,27 +2059,22 @@ struct UnlistedDependencyPluginParts<'a> {
 fn build_unlisted_dependency_plugin_parts(
     plugin_result: Option<&crate::plugins::AggregatedPluginResult>,
 ) -> UnlistedDependencyPluginParts<'_> {
-    let virtual_prefixes = plugin_result
-        .map(|pr| {
-            pr.virtual_module_prefixes
-                .iter()
-                .map(String::as_str)
-                .collect()
-        })
-        .unwrap_or_default();
+    let virtual_prefixes = plugin_result.map_or_default(|pr| {
+        pr.virtual_module_prefixes
+            .iter()
+            .map(String::as_str)
+            .collect()
+    });
 
-    let virtual_suffixes = plugin_result
-        .map(|pr| {
-            pr.virtual_package_suffixes
-                .iter()
-                .map(String::as_str)
-                .collect()
-        })
-        .unwrap_or_default();
+    let virtual_suffixes = plugin_result.map_or_default(|pr| {
+        pr.virtual_package_suffixes
+            .iter()
+            .map(String::as_str)
+            .collect()
+    });
 
     let plugin_tooling = plugin_result
-        .map(|pr| pr.tooling_dependencies.iter().map(String::as_str).collect())
-        .unwrap_or_default();
+        .map_or_default(|pr| pr.tooling_dependencies.iter().map(String::as_str).collect());
     let provided_dependency_rules: &[ProvidedDependencyRule] =
         plugin_result.map_or(&[], |pr| pr.provided_dependencies.as_slice());
     let compiled_provided_dependency_rules =
@@ -2476,7 +2149,7 @@ struct UnlistedDependencyContext<'a> {
 
 fn should_skip_unlisted_package(package_name: &str, ctx: &UnlistedDependencyContext<'_>) -> bool {
     ((package_name != "bun" && is_builtin_module(package_name)) || is_path_alias(package_name))
-        || is_virtual_module(package_name)
+        || has_custom_scheme(package_name)
         || (ctx.plugin_tooling.contains(package_name)
             && !package_has_file_scoped_provider(ctx.provided_dependency_rules, package_name))
         || ctx
@@ -2505,7 +2178,7 @@ fn collect_unlisted_import_site(
     id: FileId,
     ctx: &UnlistedDependencyContext<'_>,
 ) -> Option<ImportSite> {
-    let module = ctx.graph.modules.get(id.0 as usize)?;
+    let module = ctx.graph.module(id)?;
     if package_name == "bun"
         && package_imports_are_all_builtin(ctx.import_spans_by_file, id, package_name)
     {
@@ -2589,198 +2262,6 @@ fn manifest_chain_declares(
         .filter_map(|ancestor| ws_dep_map.get(*ancestor))
         .any(|ancestor| declares(&ancestor.deps))
         || declares(root_deps)
-}
-
-/// Plumbing for the per-spec skip checks in `find_unresolved_imports`.
-struct UnresolvedImportFilters<'a> {
-    config: &'a ResolvedConfig,
-    virtual_prefixes: &'a [&'a str],
-    generated_patterns: &'a [&'a str],
-    generated_type_prefixes: &'a [&'a str],
-}
-
-/// Return `true` when an unresolvable specifier should be silenced (builtin,
-/// virtual, generated artifact, type-only generated prefix, or config-ignored).
-fn unresolved_spec_is_silenced(
-    spec: &str,
-    is_type_only: bool,
-    filters: &UnresolvedImportFilters<'_>,
-) -> bool {
-    if is_builtin_module(spec) || is_virtual_module(spec) {
-        return true;
-    }
-    if filters
-        .virtual_prefixes
-        .iter()
-        .any(|prefix| matches_virtual_prefix(prefix, spec))
-    {
-        return true;
-    }
-    if !filters.generated_patterns.is_empty() {
-        let bare = spec
-            .strip_suffix(".js")
-            .or_else(|| spec.strip_suffix(".ts"))
-            .unwrap_or(spec);
-        if filters
-            .generated_patterns
-            .iter()
-            .any(|pat| bare.ends_with(pat))
-        {
-            return true;
-        }
-    }
-    if is_type_only
-        && filters
-            .generated_type_prefixes
-            .iter()
-            .any(|prefix| spec.starts_with(prefix))
-    {
-        return true;
-    }
-    // Config compilation strips a single leading "./" from
-    // ignoreUnresolvedImports globs (see #1385), so the specifier must be
-    // stripped the same way or exact-path entries like "./generated/x.js"
-    // never match. The raw form is still tried so wildcard patterns that
-    // count the "./" segment keep matching.
-    let normalized_spec = spec.strip_prefix("./").unwrap_or(spec);
-    filters
-        .config
-        .ignore_unresolved_imports
-        .iter()
-        .any(|matcher| matcher.is_match(spec) || matcher.is_match(normalized_spec))
-}
-
-/// Resolve the anchor `(line, col)` plus the specifier column for an edge.
-///
-/// The finding anchors on the source specifier (the string the user must
-/// edit) when the extractor recorded its span. A multi-line statement
-/// extracts one edge per binding line, so anchoring on the declaration span
-/// would point at an arbitrary binding instead of the specifier. When the
-/// specifier sits on the declaration line, the declaration column is kept so
-/// single-line reporting is unchanged.
-fn unresolved_import_location(
-    edge: &crate::resolve::ResolvedSourceEdge<'_>,
-    file_id: FileId,
-    line_offsets_by_file: &LineOffsetsMap<'_>,
-) -> (u32, u32, u32) {
-    let (line, col) = byte_offset_to_line_col(line_offsets_by_file, file_id, edge.span().start);
-
-    let source_span = edge.source_span();
-    if source_span.end > source_span.start {
-        let (specifier_line, specifier_col) =
-            byte_offset_to_line_col(line_offsets_by_file, file_id, source_span.start);
-        if specifier_line == line {
-            (line, col, specifier_col)
-        } else {
-            (specifier_line, specifier_col, specifier_col)
-        }
-    } else {
-        (line, col, col)
-    }
-}
-
-/// Check whether a suppression covers the statement that owns this edge.
-///
-/// The finding anchors on the specifier line, but a suppression comment
-/// above the statement targets the statement's first line, and pre-anchor
-/// suppressions may sit on any binding line in between. Probing every
-/// statement line keeps all three placements working and consumes the
-/// matched suppression so it is not reported stale.
-fn unresolved_import_suppressed(
-    suppressions: &SuppressionContext<'_>,
-    edge: &crate::resolve::ResolvedSourceEdge<'_>,
-    file_id: FileId,
-    anchor_line: u32,
-    line_offsets_by_file: &LineOffsetsMap<'_>,
-) -> bool {
-    let statement_span = edge.statement_span();
-    let statement_line = if statement_span.end > statement_span.start {
-        byte_offset_to_line_col(line_offsets_by_file, file_id, statement_span.start).0
-    } else {
-        byte_offset_to_line_col(line_offsets_by_file, file_id, edge.span().start).0
-    };
-
-    let first = statement_line.min(anchor_line);
-    let last = statement_line.max(anchor_line);
-    (first..=last)
-        .any(|line| suppressions.is_suppressed(file_id, line, IssueKind::UnresolvedImport))
-}
-
-/// Find imports that could not be resolved.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "each analysis input stays a separate borrowed argument"
-)]
-pub fn find_unresolved_imports(
-    resolved_modules: &[ResolvedModule],
-    config: &ResolvedConfig,
-    suppressions: &SuppressionContext<'_>,
-    virtual_prefixes: &[&str],
-    generated_patterns: &[&str],
-    generated_type_prefixes: &[&str],
-    line_offsets_by_file: &LineOffsetsMap<'_>,
-) -> Vec<UnresolvedImport> {
-    let filters = UnresolvedImportFilters {
-        config,
-        virtual_prefixes,
-        generated_patterns,
-        generated_type_prefixes,
-    };
-    let mut gitignored = GitignoredTargets::new(&config.root);
-    let mut unresolved = Vec::new();
-
-    for module in resolved_modules {
-        // A multi-binding re-export statement yields one edge per binding, all
-        // with the same unresolvable specifier. Report each specifier once per
-        // module, anchored on the first edge in source order. The dedup key is
-        // claimed before the suppression check so one suppression on the
-        // anchored statement retires the whole specifier instead of moving the
-        // finding to the next binding or statement.
-        let mut reported_specs: FxHashSet<String> = FxHashSet::default();
-        for edge in module.all_resolved_source_edges() {
-            let crate::resolve::ResolveResult::Unresolvable(spec) = edge.target() else {
-                continue;
-            };
-            if reported_specs.contains(spec.as_str()) {
-                continue;
-            }
-            if unresolved_spec_is_silenced(spec, edge.is_type_only(), &filters) {
-                continue;
-            }
-            if gitignored.ignores_missing_target(&module.path, spec) {
-                continue;
-            }
-            if module
-                .missing_export_targets
-                .iter()
-                .find(|target| target.specifier == *spec)
-                .is_some_and(|target| gitignored.ignores_missing_paths(&target.paths))
-            {
-                continue;
-            }
-            let (line, col, specifier_col) =
-                unresolved_import_location(&edge, module.file_id, line_offsets_by_file);
-            reported_specs.insert(spec.clone());
-            if unresolved_import_suppressed(
-                suppressions,
-                &edge,
-                module.file_id,
-                line,
-                line_offsets_by_file,
-            ) {
-                continue;
-            }
-            unresolved.push(UnresolvedImport {
-                path: module.path.clone(),
-                specifier: spec.clone(),
-                line,
-                col,
-                specifier_col,
-            });
-        }
-    }
-
-    unresolved
 }
 
 #[cfg(test)]

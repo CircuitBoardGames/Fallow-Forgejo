@@ -17,9 +17,6 @@
 //! index, with import specifiers, imported symbol names, and relative paths
 //! drawn from small fixed vocabularies so the same strings repeat across
 //! modules the way they do in a real project.
-//!
-//! `component_cache_store_save` includes an fsync through the atomic-write
-//! path, so its local wall-clock numbers are noisier than the other two cases.
 
 use std::path::{Path, PathBuf};
 
@@ -334,7 +331,15 @@ fn create_cache_fixture() -> CacheFixture {
             BASE_MTIME_NS + u64::try_from(index).expect("fixture index fits in u64"),
             u64::try_from(source.len()).expect("fixture source length fits in u64"),
         );
-        modules.push(module_to_cached(&module, fingerprint, false));
+        modules.push(module_to_cached(
+            &module,
+            fingerprint,
+            fallow_types::flag_set!(fallow_extract::ParseNeeds {
+                FLAGS: true,
+                COMPONENT_CONTRACTS: true,
+                SECURITY: true,
+            }),
+        ));
         paths.push(path);
     }
     CacheFixture {
@@ -364,11 +369,62 @@ fn assert_representative_size(cache_dir: &Path) {
     );
 }
 
+/// The seen stamp of every entry in the capped cases. One shared stamp makes
+/// the whole store the working set of the latest run, as after a full run.
+const SEEN_SECS: u64 = 1_700_000_000;
+
+/// A capped fixture: the store on disk, and the bytes of its `cache.bin`.
+fn saved_fixture() -> (CacheFixture, usize) {
+    let mut fixture = create_cache_fixture();
+    for module in &mut fixture.modules {
+        module.last_seen_secs = SEEN_SECS;
+    }
+    save_store(
+        &fixture,
+        &mut populated_store(&fixture),
+        DEFAULT_CACHE_MAX_SIZE,
+    );
+    assert_representative_size(fixture.dir.path());
+    let size = cache_file_len(fixture.dir.path());
+    (fixture, size)
+}
+
+fn cache_file_len(cache_dir: &Path) -> usize {
+    let len = std::fs::metadata(cache_dir.join("cache.bin"))
+        .expect("cache.bin metadata")
+        .len();
+    usize::try_from(len).expect("fixture cache length fits in usize")
+}
+
+fn save_store(fixture: &CacheFixture, store: &mut CacheStore, max_size_bytes: usize) {
+    store
+        .save(
+            fallow_io::path_guard::CacheTarget::inside(fixture.dir.path()),
+            CONFIG_HASH,
+            max_size_bytes,
+        )
+        .expect("fixture save");
+}
+
+fn load_store(fixture: &CacheFixture) -> CacheStore {
+    CacheStore::load(
+        fallow_io::path_guard::CacheTarget::inside(fixture.dir.path()),
+        fixture.dir.path(),
+        CONFIG_HASH,
+        DEFAULT_CACHE_MAX_SIZE,
+    )
+    .expect("warm cache loads")
+}
+
 fn component_cache_store_save(c: &mut Criterion) {
     let fixture = create_cache_fixture();
     let mut store = populated_store(&fixture);
     store
-        .save(fixture.dir.path(), CONFIG_HASH, DEFAULT_CACHE_MAX_SIZE)
+        .save(
+            fallow_io::path_guard::CacheTarget::inside(fixture.dir.path()),
+            CONFIG_HASH,
+            DEFAULT_CACHE_MAX_SIZE,
+        )
         .expect("fixture save");
     assert_representative_size(fixture.dir.path());
 
@@ -377,7 +433,13 @@ fn component_cache_store_save(c: &mut Criterion) {
     // and a ~2 MB store against the 256 MB default never gets close. Do not
     // "fix" this into `iter_batched`; the batched setup would hide the encode.
     c.bench_function("component_cache_store_save", |bencher| {
-        bencher.iter(|| store.save(fixture.dir.path(), CONFIG_HASH, DEFAULT_CACHE_MAX_SIZE));
+        bencher.iter(|| {
+            store.save(
+                fallow_io::path_guard::CacheTarget::inside(fixture.dir.path()),
+                CONFIG_HASH,
+                DEFAULT_CACHE_MAX_SIZE,
+            )
+        });
     });
 }
 
@@ -385,14 +447,18 @@ fn component_cache_store_load(c: &mut Criterion) {
     let fixture = create_cache_fixture();
     let mut store = populated_store(&fixture);
     store
-        .save(fixture.dir.path(), CONFIG_HASH, DEFAULT_CACHE_MAX_SIZE)
+        .save(
+            fallow_io::path_guard::CacheTarget::inside(fixture.dir.path()),
+            CONFIG_HASH,
+            DEFAULT_CACHE_MAX_SIZE,
+        )
         .expect("fixture save");
     assert_representative_size(fixture.dir.path());
 
     c.bench_function("component_cache_store_load", |bencher| {
         bencher.iter(|| {
             CacheStore::load(
-                fixture.dir.path(),
+                fallow_io::path_guard::CacheTarget::inside(fixture.dir.path()),
                 fixture.dir.path(),
                 CONFIG_HASH,
                 DEFAULT_CACHE_MAX_SIZE,
@@ -406,7 +472,11 @@ fn component_cache_cached_to_module(c: &mut Criterion) {
     let fixture = create_cache_fixture();
     let mut store = populated_store(&fixture);
     store
-        .save(fixture.dir.path(), CONFIG_HASH, DEFAULT_CACHE_MAX_SIZE)
+        .save(
+            fallow_io::path_guard::CacheTarget::inside(fixture.dir.path()),
+            CONFIG_HASH,
+            DEFAULT_CACHE_MAX_SIZE,
+        )
         .expect("fixture save");
     assert_representative_size(fixture.dir.path());
     let paths = &fixture.paths;
@@ -419,7 +489,7 @@ fn component_cache_cached_to_module(c: &mut Criterion) {
         bencher.iter_batched(
             || {
                 CacheStore::load(
-                    fixture.dir.path(),
+                    fallow_io::path_guard::CacheTarget::inside(fixture.dir.path()),
                     fixture.dir.path(),
                     CONFIG_HASH,
                     DEFAULT_CACHE_MAX_SIZE,
@@ -434,6 +504,7 @@ fn component_cache_cached_to_module(c: &mut Criterion) {
                         cached,
                         FileId(u32::try_from(index).expect("fixture index fits in u32")),
                         true,
+                        false,
                     ));
                 }
                 modules
@@ -443,9 +514,84 @@ fn component_cache_cached_to_module(c: &mut Criterion) {
     });
 }
 
+/// The save after a one-file edit: load, replace one entry, save.
+fn component_cache_save_one_dirty(c: &mut Criterion) {
+    let (fixture, _) = saved_fixture();
+    c.bench_function("component_cache_save_one_dirty", |bencher| {
+        bencher.iter_batched(
+            || {
+                let mut store = load_store(&fixture);
+                store.insert(&fixture.paths[0], fixture.modules[0].clone());
+                store
+            },
+            |mut store| {
+                save_store(&fixture, &mut store, DEFAULT_CACHE_MAX_SIZE);
+                store
+            },
+            BatchSize::LargeInput,
+        );
+    });
+}
+
+/// The same save with a file at about 90% of the cap. The file is over the
+/// 80% eviction trigger, but the working set fits, so no entry goes.
+fn component_cache_save_above_trigger(c: &mut Criterion) {
+    let (fixture, size) = saved_fixture();
+    let cap = size * 10 / 9;
+    c.bench_function("component_cache_save_above_trigger", |bencher| {
+        bencher.iter_batched(
+            || {
+                let mut store = load_store(&fixture);
+                store.insert(&fixture.paths[0], fixture.modules[0].clone());
+                store
+            },
+            |mut store| {
+                save_store(&fixture, &mut store, cap);
+                store
+            },
+            BatchSize::LargeInput,
+        );
+    });
+    assert_eq!(load_store(&fixture).len(), MODULE_COUNT);
+}
+
+/// The save of a warm run whose working set does not fit in the cap. Each run
+/// parses the evicted files again and adds them, and the save evicts them.
+fn component_cache_save_above_cap(c: &mut Criterion) {
+    let (fixture, size) = saved_fixture();
+    let cap = size * 9 / 10;
+    save_store(&fixture, &mut load_store(&fixture), cap);
+    let kept = load_store(&fixture);
+    let evicted: Vec<usize> = (0..MODULE_COUNT)
+        .filter(|index| kept.get_by_path_only(&fixture.paths[*index]).is_none())
+        .collect();
+    assert!(!evicted.is_empty(), "the cap must evict entries");
+
+    c.bench_function("component_cache_save_above_cap", |bencher| {
+        bencher.iter_batched(
+            || {
+                let mut store = load_store(&fixture);
+                for index in &evicted {
+                    store.insert(&fixture.paths[*index], fixture.modules[*index].clone());
+                }
+                store
+            },
+            |mut store| {
+                save_store(&fixture, &mut store, cap);
+                store
+            },
+            BatchSize::LargeInput,
+        );
+    });
+    assert_eq!(load_store(&fixture).len(), kept.len());
+}
+
 criterion_group!(
     benches,
     component_cache_store_save,
+    component_cache_save_one_dirty,
+    component_cache_save_above_trigger,
+    component_cache_save_above_cap,
     component_cache_store_load,
     component_cache_cached_to_module
 );

@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use crate::{ACTIONS_AUTO_FIXABLE_FIELD_DEFINITION, ACTIONS_FIELD_DEFINITION};
 
 /// Docs URL for the duplication command.
-pub const DUPES_DOCS: &str = "https://fallow.tools/docs/cli/dupes/";
+pub const DUPLICATION_DOCS: &str = "https://fallow.tools/docs/cli/duplication/";
 
 /// Docs URL for the runtime coverage setup command's agent-readable JSON.
 pub const COVERAGE_SETUP_DOCS: &str = "https://fallow.tools/docs/cli/coverage/#agent-readable-json";
@@ -59,7 +59,7 @@ pub fn security_meta<'a>(rules: impl IntoIterator<Item = SecurityRuleMeta<'a>>) 
                     MetaRule {
                         name: Some(rule.name.to_string()),
                         description: Some(rule.description.to_string()),
-                        docs: Some(crate::issue_contract::rule_docs_url(rule.docs_path)),
+                        docs: Some(crate::finding_contract::rule_docs_url(rule.docs_path)),
                     },
                 )
             })
@@ -68,25 +68,46 @@ pub fn security_meta<'a>(rules: impl IntoIterator<Item = SecurityRuleMeta<'a>>) 
     }
 }
 
-/// Build the `_meta` object for `fallow dupes --format json --explain`.
+/// Build the `_meta` object for `fallow duplication --format json --explain`.
 #[must_use]
-pub fn dupes_meta() -> Meta {
+pub fn duplication_meta() -> Meta {
     Meta {
-        docs: Some(DUPES_DOCS.to_string()),
-        field_definitions: action_field_definitions(),
-        metrics: dupes_metrics(),
+        docs: Some(DUPLICATION_DOCS.to_string()),
+        field_definitions: duplication_field_definitions(),
+        metrics: duplication_metrics(),
         ..Meta::default()
     }
 }
 
-fn dupes_metrics() -> BTreeMap<String, MetaMetric> {
-    dupes_size_metrics()
+fn duplication_field_definitions() -> BTreeMap<String, String> {
+    let mut definitions = action_field_definitions();
+    definitions.insert(
+        "clone_groups[].location".to_string(),
+        "Where the instances of the clone group are: `source` (no instance in a test file), `test` (every instance in a test file) or `mixed`. Built-in test patterns and `duplication.tests.patterns` define test files. `duplication.tests.minTokens` and `duplication.tests.minLines` set a separate minimum size for `test` groups.".to_string(),
+    );
+    definitions.insert(
+        "clone_groups[].drifted".to_string(),
+        "Whether the instances of the clone group have drifted in raw AST tokens (differing identifiers, literals, type annotations, or edits) rather than being token-identical copies. Drifted clones rank above exact clones. Omitted when false.".to_string(),
+    );
+    definitions.insert(
+        "clone_groups[].drift_score".to_string(),
+        "Divergence score in (0, 1] for drifted clone groups: higher values indicate greater divergence between copies. Omitted when not drifted.".to_string(),
+    );
+    definitions.insert(
+        "test_harness_profile".to_string(),
+        "Report-only, non-gating test-harness duplication summary and clone groups. Present only when `duplication.tests.profile` is `report-only` (or `--test-profile report-only`). Never fails `duplication.threshold`, `code-duplication`, or `--fail-on-findings` gates.".to_string(),
+    );
+    definitions
+}
+
+fn duplication_metrics() -> BTreeMap<String, MetaMetric> {
+    duplication_size_metrics()
         .into_iter()
-        .chain(dupes_triage_metrics())
+        .chain(duplication_triage_metrics())
         .collect()
 }
 
-fn dupes_size_metrics() -> [(String, MetaMetric); 6] {
+fn duplication_size_metrics() -> [(String, MetaMetric); 6] {
     [
         (
             "duplication_percentage".to_string(),
@@ -145,7 +166,7 @@ fn dupes_size_metrics() -> [(String, MetaMetric); 6] {
     ]
 }
 
-fn dupes_triage_metrics() -> [(String, MetaMetric); 5] {
+fn duplication_triage_metrics() -> [(String, MetaMetric); 6] {
     [
         (
             "clone_groups".to_string(),
@@ -160,16 +181,25 @@ fn dupes_triage_metrics() -> [(String, MetaMetric); 5] {
             "clone_groups_below_min_occurrences".to_string(),
             metric(
                 "Clone Groups Below minOccurrences",
-                "Number of clone groups detected but hidden by the `duplicates.minOccurrences` filter. Always 0 (or absent) when the filter is at its default of 2. Pre-filter group count = `clone_groups + clone_groups_below_min_occurrences`.",
+                "Number of clone groups detected but hidden by the `duplication.minOccurrences` filter. Always 0 (or absent) when the filter is at its default of 2. Pre-filter group count = `clone_groups + clone_groups_below_min_occurrences`.",
                 Some("[0, ∞)"),
                 "high values suggest noisy pair-only duplication; lower `minOccurrences` to inspect",
+            ),
+        ),
+        (
+            "clone_groups_below_test_minimum".to_string(),
+            metric(
+                "Clone Groups Below the Test Minimum",
+                "Number of `test` clone groups hidden by `duplication.tests.minTokens` or `duplication.tests.minLines`. Absent when nothing was hidden.",
+                Some("[0, ∞)"),
+                "nonzero values show small test-only duplication omitted from the report",
             ),
         ),
         (
             "clone_groups_ignored".to_string(),
             metric(
                 "Ignored Clone Groups",
-                "Number of clone groups hidden by `duplicates.ignoredClones` in this run.",
+                "Number of clone groups hidden by `duplication.ignoredClones` in this run.",
                 Some("[0, ∞)"),
                 "nonzero values show reviewed clone groups omitted from the report",
             ),
@@ -219,7 +249,7 @@ pub fn coverage_setup_meta() -> Value {
             "files_to_edit": "Compatibility copy of the primary member's files, with workspace prefixes when the primary member is not the root.",
             "snippets": "Compatibility copy of the primary member's snippets, with workspace prefixes when the primary member is not the root.",
             "dockerfile_snippet": "Environment snippet for file-system capture in containerized Node runtimes, or null when not applicable.",
-            "commands": "Package-manager commands needed to install the runtime beacon and sidecar packages.",
+            "commands": "Package-manager commands needed to install the runtime beacon and the runtime coverage add-on.",
             "next_steps": "Ordered setup workflow after applying the emitted snippets.",
             "warnings": "Actionable setup caveats discovered while building the recipe.",
             "cloud": "Fallow Cloud plan, present only with --cloud. With --cloud the snippets send coverage over HTTP with the deployed commit SHA and the production origin.",
@@ -264,19 +294,23 @@ pub fn coverage_analyze_meta() -> Value {
             "runtime_coverage": "Same RuntimeCoverageReport block emitted by `fallow health --runtime-coverage`.",
             "runtime_coverage.summary.data_source": "Which evidence source produced the report. local = on-disk artifact via --runtime-coverage <path>; cloud = explicit pull via --cloud / --runtime-coverage-cloud / FALLOW_RUNTIME_COVERAGE_SOURCE=cloud.",
             "runtime_coverage.summary.last_received_at": "ISO-8601 timestamp of the newest runtime payload included in the report. Null for local artifacts that do not carry receipt metadata.",
-            "runtime_coverage.summary.capture_quality": "Capture-window telemetry derived from the runtime evidence. lazy_parse_warning trips when more than 30% of tracked functions are V8-untracked, which usually indicates a short observation window.",
+            "runtime_coverage.summary.capture_quality": "Capture-window telemetry derived from the runtime evidence. untracked_ratio_percent is the untracked share of tracked plus untracked functions. lazy_parse_warning trips when that share is above 30% and V8 lazy parsing can explain it, which usually indicates a short observation window. instances_observed is omitted when the source has no instance count (cloud). lazy_parse_warning is false for a cloud capture whose provenance.coverage_source is istanbul, which instruments every function when the module loads.",
+            "runtime_coverage.summary.deployments_seen": "Deployments in the coverage window. For cloud: the deployment that the coverage state comes from, usually 1.",
+            "runtime_coverage.summary.deployments_in_period": "Cloud only: deployments with production runtime in the whole requested period. Omitted for local analysis and for an older cloud.",
+            "runtime_coverage.summary.confidence_cap": "Cloud only: confidence ceiling applied to cold-code verdicts when production evidence is still thin (max level plus reasons such as deployment_younger_than_6h or trace_count_below_minimum). Omitted when uncapped or in local analysis.",
+            "runtime_coverage.findings[].evidence.deployments_observed": "Deployments that observed the function. For cloud: the coverage window plus the earlier deployments in the cloud deployment history.",
             "runtime_coverage.findings[].id": "Per-finding SUPPRESSION key (fallow:prod:<hash>). Hashes file + function + the current line, so it changes when the function moves. Use it to suppress one finding at its current location.",
             "runtime_coverage.findings[].stable_id": "Cross-surface JOIN key (fallow:fn:<hash>) from fallow_cov_protocol::function_identity_id, hashing file + name + start_line. The same function shares ONE value across findings, hot paths, blast-radius, and importance entries (the per-finding id uses a per-surface salt and differs), and across V8/Istanbul/oxc producers (columns are excluded from the hash). Like id, it changes when the function's file, name, or start line changes: it is a cross-surface/cross-producer join key, NOT a line-move-immune one. Omitted from the JSON entirely (not emitted as null) when the producing surface or an un-migrated cloud supplied no FunctionIdentity. New baselines key on this when present to align with the cross-surface join key; the grace-window reader accepts the legacy id too.",
             "runtime_coverage._matching": "Function-identity fallback order when joining runtime evidence to local static analysis: (1) exact stable_id match (fallow:fn:<hash>) when both sides carry one; (2) exact (path, name, start_line); (3) fuzzy nearest candidate within a line tolerance. Baseline suppression accepts BOTH the stable_id and the legacy fallow:prod: id during the grace window, so baselines written before this version keep suppressing.",
             "runtime_coverage.findings[].evidence.static_status": "used = the function is reachable in the AST module graph; unused = it is dead by static analysis.",
-            "runtime_coverage.findings[].evidence.test_coverage": "covered = the local test suite hits the function; not_covered otherwise.",
+            "runtime_coverage.findings[].evidence.test_coverage": "Local: covered = the local test signal hits the function; not_covered otherwise. Cloud: covered = a test called the function; not_covered = a test tracked it with zero calls; unknown = no test evidence (the cloud sent no covered_by_test, or null).",
             "runtime_coverage.findings[].evidence.test_only_reference": "true = the function is unreachable in the production module graph but still referenced from a file production mode excludes (test, spec, story, fixture, benchmark), so it is not dead code and never earns safe_to_delete; false = both graphs were compared and no such reference exists. Omitted from the JSON entirely when the run applied no production filter or the producing surface carries no second reachability answer.",
             "runtime_coverage.findings[].evidence.v8_tracking": "tracked = V8 observed the function during the capture window; untracked otherwise.",
             "runtime_coverage.findings[].actions[].type": "Suggested follow-up identifier. delete-cold-code is emitted on safe_to_delete; review-runtime on review_required.",
-            "runtime_coverage.blast_radius[]": "First-class blast-radius entries with stable fallow:blast IDs, static caller count, traffic-weighted caller reach, optional cloud deploy touch count, and low/medium/high risk band.",
+            "runtime_coverage.blast_radius[]": "First-class blast-radius entries with stable fallow:blast IDs, static caller count, production traffic in the importer files (cloud mode; null when not measured), optional cloud deploy touch count, and a risk band from the importer count alone (low/medium/high, or unknown).",
             "runtime_coverage.importance[]": "First-class production-importance entries with stable fallow:importance IDs, invocations, cyclomatic complexity, owner count, 0-100 importance score, and templated reason. importance ranks the risk of a change; use hot_paths[].optimization_target to rank speed work.",
             "runtime_coverage.hot_paths[].optimization_target": "Speed-work inputs for a hot function: cost_score (invocations multiplied by the per-call cost, uncapped), cost_basis (inner_iterations when V8 block counts exist, else cognitive), cognitive, cyclomatic, line_count, and inner_iterations_per_call (peak block executions per call, block-coverage dumps only). Omitted when the hot path has no stable_id or no static counterpart. cognitive is a static proxy for the work per call, not a measurement.",
-            "runtime_coverage.warnings[].code": "Stable warning identifier. cloud_functions_unmatched flags entries dropped because no AST/static counterpart was found locally. optimization_target_unmatched counts hot paths without an optimization_target: the hot path has no stable_id, or no static function matches its stable_id."
+            "runtime_coverage.warnings[].code": "Stable warning identifier. cloud_functions_unmatched flags entries dropped because no AST/static counterpart was found locally. cloud_local_join_incomplete flags a join where under 80% of the cloud functions matched the local AST, so safe_to_delete is capped at review_required. cloud_delete_verdict_capped counts the findings that the cloud evidence keeps from safe_to_delete. cloud_confidence_cap_unrecognized flags a cloud confidence_cap that this version cannot read and applies as low. optimization_target_unmatched counts hot paths without an optimization_target: the hot path has no stable_id, or no static function matches its stable_id."
         },
         "enums": {
             "data_source": ["local", "cloud"],
@@ -284,14 +318,18 @@ pub fn coverage_analyze_meta() -> Value {
             "finding_verdict": ["safe_to_delete", "review_required", "coverage_unavailable", "low_traffic", "active", "unknown"],
             "static_status": ["used", "unused"],
             "test_only_reference": [true, false],
-            "test_coverage": ["covered", "not_covered"],
+            "test_coverage": ["covered", "not_covered", "unknown"],
             "v8_tracking": ["tracked", "untracked"],
             "action_type": ["delete-cold-code", "review-runtime"],
             "cost_basis": ["inner_iterations", "cognitive"]
         },
         "warnings": {
             "no_runtime_data": "Cloud returned an empty runtime window. Either the period is too narrow or no traces have been ingested yet.",
-            "cloud_functions_unmatched": "One or more cloud-side functions could not be matched against the local AST/static index and were dropped from findings. Common causes: stale runtime data after a rename/move, file path mismatch between deploy and repo, or analysis run on the wrong commit."
+            "cloud_functions_unmatched": "One or more cloud-side functions could not be matched against the local AST/static index and were dropped from findings. Common causes: stale runtime data after a rename/move, file path mismatch between deploy and repo, or analysis run on the wrong commit.",
+            "high_untracked_ratio": "More than 30% of the functions are untracked, so the coverage percent covers only the tracked functions and an untracked function has no runtime verdict. The warning names no cause: V8 lazy parsing explains untracked functions only for a V8 capture (see capture_quality.lazy_parse_warning).",
+            "cloud_local_join_incomplete": "Under 80% of the cloud runtime functions matched the local AST. The local static answer is then not complete enough for safe_to_delete, so each such finding is review_required with medium confidence. Run the analysis on the deployed commit, or check the path prefix of the runtime paths.",
+            "cloud_delete_verdict_capped": "One or more findings are review_required because the cloud evidence is not sufficient for safe_to_delete. The cloud says that its evidence is not actionable, or its confidence_cap is low or none. A cloud function near the finding can also report a call or an unknown state. The path or the name of the cloud function can also fit more than one local function. Run the analysis on the deployed commit, or check the path prefix of the runtime paths.",
+            "cloud_confidence_cap_unrecognized": "The cloud sent a confidence_cap that this fallow version cannot read. The cap applies as low, so no finding is safe_to_delete. Update fallow to apply the exact cap."
         }
     })
 }
@@ -310,6 +348,7 @@ fn action_field_definitions() -> BTreeMap<String, String> {
 }
 
 fn security_field_definitions() -> BTreeMap<String, String> {
+    let omitted = "Number of matches that Fallow omitted for lack of source evidence. Use `--candidates` to include them.";
     BTreeMap::from([
         (
             "version".to_string(),
@@ -325,7 +364,7 @@ fn security_field_definitions() -> BTreeMap<String, String> {
         ),
         (
             "config.rules.*.configured".to_string(),
-            "Severity from resolved config before the security command forced default-off rules on."
+            "Explicit level in the resolved config, or null when unset."
                 .to_string(),
         ),
         (
@@ -333,14 +372,12 @@ fn security_field_definitions() -> BTreeMap<String, String> {
             "Severity used for this security command run.".to_string(),
         ),
         (
-            "config.categories_include".to_string(),
-            "Configured security category include list. null means unset, [] means explicitly empty."
-                .to_string(),
+            "config.rules.*.opt_in".to_string(),
+            "Only a positive level on this specific code enables the rule.".to_string(),
         ),
         (
-            "config.categories_exclude".to_string(),
-            "Configured security category exclude list. null means unset, [] means explicitly empty."
-                .to_string(),
+            "config.candidates".to_string(),
+            "Enabled rules and groups that report matches without source evidence.".to_string(),
         ),
         (
             "security_findings[]".to_string(),
@@ -368,6 +405,8 @@ fn security_field_definitions() -> BTreeMap<String, String> {
             "summary.by_runtime_state".to_string(),
             "Fixed production-runtime coverage state counts for summary JSON.".to_string(),
         ),
+        ("matches_without_source_evidence".to_string(), omitted.to_string()),
+        ("summary.matches_without_source_evidence".to_string(), omitted.to_string()),
         (
             "unresolved_edge_files".to_string(),
             "Number of client files whose import cone contains dynamic edges the graph could not follow."
@@ -576,7 +615,7 @@ fn health_churn_and_target_metrics() -> [(String, MetaMetric); 10] {
         health_metric(
             "health_score",
             "Health Score",
-            "Project-level aggregate score computed from vital signs and issue signals.",
+            "Project-level aggregate score computed from vital signs and finding signals.",
             Some("[0, 100]"),
             "higher is better; missing metrics are not penalized",
         ),
@@ -835,10 +874,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn dupes_meta_uses_output_contract_shape() {
-        let meta = dupes_meta();
-        assert_eq!(meta.docs.as_deref(), Some(DUPES_DOCS));
+    fn duplication_meta_uses_output_contract_shape() {
+        let meta = duplication_meta();
+        assert_eq!(meta.docs.as_deref(), Some(DUPLICATION_DOCS));
         assert!(meta.field_definitions.contains_key("actions[]"));
+        assert!(
+            meta.field_definitions
+                .contains_key("clone_groups[].location")
+        );
         assert!(meta.metrics.contains_key("duplication_percentage"));
         assert!(
             meta.metrics
@@ -895,6 +938,12 @@ mod tests {
         }]);
         assert_eq!(meta.docs.as_deref(), Some(SECURITY_DOCS));
         assert!(meta.field_definitions.contains_key("security_findings[]"));
+        for field in [
+            "matches_without_source_evidence",
+            "summary.matches_without_source_evidence",
+        ] {
+            assert!(meta.field_definitions[field].contains("--candidates"));
+        }
         assert!(meta.metrics.is_empty());
         assert_eq!(
             meta.rules["security/example"].docs.as_deref(),

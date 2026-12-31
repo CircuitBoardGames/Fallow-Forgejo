@@ -160,13 +160,13 @@ impl<'a> Context<'a> {
     fn build(input: &'a EffectInput<'a>, facts: &'a [(FileId, &'a EffectFacts)]) -> Self {
         let paths = input
             .graph
-            .modules
+            .modules()
             .iter()
             .map(|module| (module.file_id, module.path.as_path()))
             .collect();
         let reachable = input
             .graph
-            .modules
+            .modules()
             .iter()
             .filter(|module| module.is_reachable())
             .map(|module| module.file_id)
@@ -222,19 +222,19 @@ impl<'a> Context<'a> {
             let Some(target) = import.target.internal_file_id() else {
                 continue;
             };
-            let local = import.info.local_name.as_str();
-            match &import.info.imported_name {
+            let local = import.info.local_name();
+            match import.info.imported_name() {
                 ImportedName::Named(name) => {
                     if type_locals.contains(local) {
-                        self.type_names.insert(name.clone());
+                        self.type_names.insert(name.to_owned());
                     }
                     if !value_locals.contains(local) {
                         continue;
                     }
-                    self.value_names.insert(name.clone());
+                    self.value_names.insert(name.to_owned());
                     if !has_facts {
-                        self.layer_roots.insert(name.clone());
-                        self.static_wildcards.insert(name.clone());
+                        self.layer_roots.insert(name.to_owned());
+                        self.static_wildcards.insert(name.to_owned());
                     }
                     // A namespace re-export (`export * as errors`) imported by
                     // name reads its members through this binding.
@@ -283,7 +283,7 @@ impl<'a> Context<'a> {
         }
         for module in self.input.modules {
             for export in module.exports.iter() {
-                let (ExportName::Named(name), Some(local)) = (&export.name, &export.local_name)
+                let (ExportName::Named(name), Some(local)) = (&export.name, export.local_name())
                 else {
                     continue;
                 };
@@ -291,7 +291,7 @@ impl<'a> Context<'a> {
                     self.aliases
                         .entry(name.clone())
                         .or_default()
-                        .push(local.clone());
+                        .push(local.to_owned());
                 }
             }
         }
@@ -370,7 +370,7 @@ impl EntryExports {
     fn build(graph: &ModuleGraph, public_api_entry_points: &FxHashSet<FileId>) -> Self {
         let mut exposed = Self::default();
         let mut queue: Vec<(FileId, Option<String>)> = graph
-            .modules
+            .modules()
             .iter()
             .filter(|module| module.is_entry_point())
             .map(|module| (module.file_id, None))
@@ -381,7 +381,7 @@ impl EntryExports {
             )
             .collect();
         let modules_by_id: FxHashMap<FileId, usize> = graph
-            .modules
+            .modules()
             .iter()
             .enumerate()
             .map(|(index, module)| (module.file_id, index))
@@ -403,19 +403,19 @@ impl EntryExports {
             let Some(&index) = modules_by_id.get(&file_id) else {
                 continue;
             };
-            for edge in &graph.modules[index].re_exports {
-                let star = edge.imported_name == "*";
+            for edge in &graph.modules()[index].re_exports {
+                let star = edge.imports_star();
                 match (&name, star) {
                     (None, true) => queue.push((edge.source_file, None)),
                     (None, false) => {
-                        queue.push((edge.source_file, Some(edge.imported_name.clone())));
+                        queue.push((edge.source_file, Some(edge.imported_name(graph).to_owned())));
                     }
-                    (Some(name), true) if edge.exported_name == *name => {
+                    (Some(name), true) if edge.exported_name(graph) == *name => {
                         queue.push((edge.source_file, None));
                     }
                     (Some(name), true) => queue.push((edge.source_file, Some(name.clone()))),
-                    (Some(name), false) if edge.exported_name == *name => {
-                        queue.push((edge.source_file, Some(edge.imported_name.clone())));
+                    (Some(name), false) if edge.exported_name(graph) == *name => {
+                        queue.push((edge.source_file, Some(edge.imported_name(graph).to_owned())));
                     }
                     (Some(_), false) => {}
                 }

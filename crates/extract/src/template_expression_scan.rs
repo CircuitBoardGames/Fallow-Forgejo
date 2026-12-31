@@ -40,7 +40,7 @@ use crate::{ImportInfo, MemberAccess};
 pub fn guarded_import_locals(imports: &[ImportInfo]) -> FxHashSet<&str> {
     imports
         .iter()
-        .map(|import| import.local_name.as_str())
+        .map(|import| import.local_name())
         .filter(|local| !local.is_empty())
         .collect()
 }
@@ -54,7 +54,7 @@ pub fn guarded_import_locals(imports: &[ImportInfo]) -> FxHashSet<&str> {
 pub fn narrowable_import_locals(imports: &[ImportInfo]) -> FxHashSet<&str> {
     imports
         .iter()
-        .filter(|import| match &import.imported_name {
+        .filter(|import| match import.imported_name() {
             crate::ImportedName::Namespace => true,
             crate::ImportedName::Default => is_css_module_source(&import.source),
             crate::ImportedName::Named(name) => {
@@ -62,7 +62,7 @@ pub fn narrowable_import_locals(imports: &[ImportInfo]) -> FxHashSet<&str> {
             }
             crate::ImportedName::SideEffect => false,
         })
-        .map(|import| import.local_name.as_str())
+        .map(|import| import.local_name())
         .filter(|local| !local.is_empty())
         .collect()
 }
@@ -89,13 +89,21 @@ pub fn recorded_member_pairs<'a>(
 }
 
 /// The import declaration spans in file coordinates, merged for
-/// [`pos_in_ranges`]: the local name inside its own declaration is not a
-/// mention.
+/// [`pos_in_ranges`]: a name inside the declaration, also in the specifier
+/// (`import * as page from './page'`), is not a mention.
 pub fn import_declaration_ranges(imports: &[ImportInfo]) -> Vec<(usize, usize)> {
     merge_ranges(
         imports
             .iter()
-            .map(|import| (import.span.start as usize, import.span.end as usize))
+            .map(|import| {
+                // A synthesized import has no statement of its own.
+                let span = if import.statement_span.is_empty() {
+                    import.span
+                } else {
+                    import.statement_span
+                };
+                (span.start as usize, span.end as usize)
+            })
             .collect(),
     )
 }
@@ -378,7 +386,7 @@ fn tag_position(bytes: &[u8], start: usize) -> TagPosition {
 /// matching code-span closer: a backtick run of exactly the same length, as
 /// CommonMark defines code spans. An unmatched run is literal text, so the
 /// scan resumes right after it instead of hiding the rest of the line.
-fn skip_inline_code_span(bytes: &[u8], open: usize) -> usize {
+pub fn skip_inline_code_span(bytes: &[u8], open: usize) -> usize {
     let run = backtick_run_len(bytes, open);
     let mut j = open + run;
     while j < bytes.len() {
@@ -555,15 +563,8 @@ mod tests {
     /// imports are not.
     #[test]
     fn narrowable_import_locals_cover_namespace_and_css_module_bindings() {
-        let import = |source: &str, imported_name: crate::ImportedName, local: &str| ImportInfo {
-            source: source.to_string(),
-            imported_name,
-            local_name: local.to_string(),
-            is_type_only: false,
-            is_type_only_star: false,
-            from_style: false,
-            span: oxc_span::Span::default(),
-            source_span: oxc_span::Span::default(),
+        let import = |source: &str, imported_name: crate::ImportedName, local: &str| {
+            ImportInfo::new(source.to_string(), imported_name, local.to_string())
         };
         let imports = [
             import("./ns", crate::ImportedName::Namespace, "NS"),

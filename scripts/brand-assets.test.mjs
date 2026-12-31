@@ -27,7 +27,7 @@ test("standalone brand icons reserve a twelve-and-a-half percent transparent saf
   assert.deepEqual(vscode, canonical);
 });
 
-const VIZ_BUNDLE = "crates/cli/viz-assets/viz.js";
+const VIZ_BUNDLE = "crates/viz/assets/viz.js";
 /** Share of the favicon side the mark must span inside its ink tile. */
 const MIN_FAVICON_FILL = 0.6;
 const CENTER_TOLERANCE = 1;
@@ -100,12 +100,12 @@ const assertCenteredSquareAround = (box, bounds, label) => {
 
 /** The value of a minified template constant, for example `Jp=\`...\``. */
 const bundleConstant = (bundle, name) =>
-  bundle.match(new RegExp(`[,;\\s]${name}=\`([^\`]+)\``, "u"))?.[1];
+  bundle.match(new RegExp(`[,;\\s]${name.replaceAll("$", "\\$")}=\`([^\`]+)\``, "u"))?.[1];
 
 test("the report favicon is a full ink tile with the mark centered on it", () => {
   const bundle = readFileSync(VIZ_BUNDLE, "utf8");
   const tile = bundle.match(
-    /viewBox="0 0 (\d+) \d+"><rect width="(\d+)" height="(\d+)"[^>]*\/><svg x="([\d.]+)" y="([\d.]+)" width="([\d.]+)" height="([\d.]+)" viewBox="\$\{(\w+)\}"><g transform="\$\{(\w+)\}"[^>]*><path d="\$\{(\w+)\}"/u,
+    /viewBox="0 0 (\d+) \d+"><rect width="(\d+)" height="(\d+)"[^>]*\/><svg x="([\d.]+)" y="([\d.]+)" width="([\d.]+)" height="([\d.]+)" viewBox="\$\{([\w$]+)\}"><g transform="\$\{([\w$]+)\}"[^>]*><path d="\$\{([\w$]+)\}"/u,
   );
   assert.ok(tile, "shipped bundle builds the favicon tile");
   const [

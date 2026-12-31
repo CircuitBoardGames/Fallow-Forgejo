@@ -16,11 +16,10 @@
 use std::io::Write;
 use std::net::{TcpListener, TcpStream};
 use std::process::Command;
-use std::sync::{Arc, Mutex};
 use std::thread;
 
 use crate::common::fallow_bin;
-use crate::http_stub::read_request;
+use crate::http_stub::{accept_before_deadline, read_request};
 
 struct MockResponse {
     status: u16,
@@ -32,52 +31,18 @@ struct MockResponse {
 fn serve(responses: Vec<MockResponse>) -> (String, thread::JoinHandle<Vec<String>>) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock server");
     let url = format!("http://{}", listener.local_addr().expect("local addr"));
-    let requests = Arc::new(Mutex::new(Vec::new()));
-    let handle = {
-        let requests = Arc::clone(&requests);
-        thread::spawn(move || {
-            for response in responses {
-                let Some(mut stream) = accept_before_deadline(&listener) else {
-                    break;
-                };
-                let request = read_request(&mut stream);
-                requests.lock().expect("request lock").push(request);
-                write_response(&mut stream, response.status, response.body);
-            }
-            Arc::try_unwrap(requests)
-                .expect("request refs released")
-                .into_inner()
-                .expect("request lock")
-        })
-    };
-    (url, handle)
-}
-
-/// Accept one connection, giving up after ten seconds.
-///
-/// A regression that stops retrying leaves the second request unmade, and the
-/// deadline turns that into a failed assertion on the captured requests
-/// instead of a hung test.
-fn accept_before_deadline(listener: &TcpListener) -> Option<TcpStream> {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    listener
-        .set_nonblocking(true)
-        .expect("non-blocking listener");
-    loop {
-        match listener.accept() {
-            Ok((stream, _)) => {
-                stream.set_nonblocking(false).expect("blocking stream");
-                return Some(stream);
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                if std::time::Instant::now() >= deadline {
-                    return None;
-                }
-                thread::sleep(std::time::Duration::from_millis(10));
-            }
-            Err(err) => panic!("accept request: {err}"),
+    let handle = thread::spawn(move || {
+        let mut requests = Vec::new();
+        for response in responses {
+            let Some(mut stream) = accept_before_deadline(&listener) else {
+                break;
+            };
+            requests.push(read_request(&mut stream));
+            write_response(&mut stream, response.status, response.body);
         }
-    }
+        requests
+    });
+    (url, handle)
 }
 
 fn write_response(stream: &mut TcpStream, status: u16, body: &str) {
@@ -159,6 +124,7 @@ fn refresh_without_a_license_or_an_api_key_names_the_api_key_route() {
         .output()
         .expect("run fallow license refresh");
 
+    assert_eq!(output.status.code(), Some(3), "a license is missing");
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
         stderr.contains("FALLOW_API_KEY"),
@@ -172,4 +138,81 @@ fn refresh_without_a_license_or_an_api_key_names_the_api_key_route() {
         !stderr.contains("--trial"),
         "the trial flow does not recover a paid license, got: {stderr}"
     );
+}
+
+#[test]
+fn refresh_with_a_key_and_an_unreachable_cloud_is_a_network_failure() {
+    let home = tempfile::tempdir().expect("temp home");
+
+    let output = refresh_command(home.path())
+        .env("FALLOW_API_URL", "http://127.0.0.1:1")
+        .env("FALLOW_API_KEY", "fallow_live_test")
+        .output()
+        .expect("run fallow license refresh");
+
+    assert_eq!(output.status.code(), Some(7));
+}
+
+/// A refused credential exits 3, as a missing or invalid license does.
+#[test]
+fn a_refused_credential_exits_3() {
+    let stale = r#"{"error":true,"message":"token stale","code":"token_stale"}"#;
+    let revoked = r#"{"error":true,"message":"revoked","code":"revoked"}"#;
+    for (jwt, key, responses, exit_code) in [
+        (None, Some("fallow_live_test"), &[(401, revoked)][..], 3),
+        (None, Some("fallow_live_test"), &[(403, revoked)], 3),
+        (None, Some("fallow_live_test"), &[(500, revoked)], 7),
+        (Some("a.stored.jwt"), None, &[(401, revoked)], 3),
+        (Some("a.stored.jwt"), None, &[(401, stale)], 3),
+        (
+            Some("a.stored.jwt"),
+            Some("fallow_live_test"),
+            &[(401, stale), (401, revoked)],
+            3,
+        ),
+    ] {
+        let home = tempfile::tempdir().expect("temp home");
+        let (endpoint, server) = serve(
+            responses
+                .iter()
+                .map(|&(status, body)| MockResponse { status, body })
+                .collect(),
+        );
+        let mut command = refresh_command(home.path());
+        command.env("FALLOW_API_URL", &endpoint);
+        if let Some(jwt) = jwt {
+            command.env("FALLOW_LICENSE", jwt);
+        }
+        if let Some(key) = key {
+            command.env("FALLOW_API_KEY", key);
+        }
+        let output = command.output().expect("run fallow license refresh");
+        let requests = server.join().expect("server joins");
+        assert_eq!(requests.len(), responses.len(), "{jwt:?} {responses:?}");
+        assert_eq!(
+            output.status.code(),
+            Some(exit_code),
+            "{jwt:?} {responses:?}"
+        );
+    }
+}
+
+#[test]
+fn a_key_that_the_cloud_repeats_is_not_printed() {
+    let home = tempfile::tempdir().expect("temp home");
+    let (endpoint, server) = serve(vec![MockResponse {
+        status: 401,
+        body: r#"{"error":true,"message":"key fallow\u005flive_test is revoked, fallow%5Flive%5Ftest","code":"revoked"}"#,
+    }]);
+
+    let output = refresh_command(home.path())
+        .env("FALLOW_API_URL", &endpoint)
+        .env("FALLOW_API_KEY", "fallow_live_test")
+        .output()
+        .expect("run fallow license refresh");
+    server.join().expect("server joins");
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("key *** is revoked, ***"), "{stderr}");
+    assert!(!stderr.contains("fallow_live_test"), "{stderr}");
 }

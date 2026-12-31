@@ -19,8 +19,8 @@ use super::common::fixture_path;
 
 const FIXTURE: &str = "issue-2358-bun-lockb-diagnostic";
 
-fn skip_diagnostics(root: &std::path::Path) -> Vec<WorkspaceDiagnostic> {
-    fallow_config::workspace_diagnostics_for(root)
+fn skip_diagnostics(config: &fallow_config::ResolvedConfig) -> Vec<WorkspaceDiagnostic> {
+    fallow_config::workspace_diagnostics_for(config)
         .into_iter()
         .filter(|diagnostic| {
             matches!(
@@ -37,14 +37,14 @@ fn bun_lockb_only_workspace_records_one_skip_diagnostic_at_root_manifest() {
     let config =
         FallowConfig::default().resolve(root.clone(), OutputFormat::Human, 4, true, true, None);
 
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    let results = crate::run(&config).expect("analysis should succeed");
     assert!(
         results.unused_dependency_overrides.is_empty(),
         "bun.lockb is unreadable, so the unused-override check must stay skipped; flagged: {:?}",
         results.unused_dependency_overrides
     );
 
-    let diagnostics = skip_diagnostics(&root);
+    let diagnostics = skip_diagnostics(&config);
     assert_eq!(
         diagnostics.len(),
         1,
@@ -75,9 +75,9 @@ fn bun_lockb_only_workspace_records_one_skip_diagnostic_at_root_manifest() {
 
     // Watch-mode and combined-mode reruns analyze the same root again; the
     // registry must keep a single entry.
-    let _ = fallow_core::analyze(&config).expect("second analysis should succeed");
+    let _ = crate::run(&config).expect("second analysis should succeed");
     assert_eq!(
-        skip_diagnostics(&root).len(),
+        skip_diagnostics(&config).len(),
         1,
         "a second analysis must not stack a duplicate diagnostic"
     );

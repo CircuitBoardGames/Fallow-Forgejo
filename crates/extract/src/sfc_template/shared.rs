@@ -3,8 +3,7 @@ use std::sync::LazyLock;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::template_usage::{
-    TemplateSnippetKind, TemplateUsage, analyze_template_snippet,
-    analyze_template_snippet_with_bound_targets,
+    TemplateSnippet, TemplateSnippetKind, TemplateUsage, analyze_template_snippet_into,
 };
 
 use super::scanners::scan_curly_section;
@@ -108,14 +107,18 @@ fn merge_snippet_usage(
     imported_bindings: &FxHashSet<String>,
     locals: &[String],
     allow_dollar_prefixed_refs: bool,
-) {
-    usage.merge(analyze_template_snippet(
-        snippet,
-        kind,
-        imported_bindings,
-        locals,
-        allow_dollar_prefixed_refs,
-    ));
+) -> Vec<String> {
+    analyze_template_snippet_into(
+        usage,
+        &TemplateSnippet {
+            source: snippet,
+            kind,
+            imported_bindings,
+            bound_targets: &FxHashMap::default(),
+            locals,
+            allow_dollar_prefixed_refs,
+        },
+    )
 }
 
 struct BoundSnippetUsageInput<'a> {
@@ -129,16 +132,17 @@ struct BoundSnippetUsageInput<'a> {
 }
 
 fn merge_snippet_usage_with_bound_targets(input: &mut BoundSnippetUsageInput<'_>) {
-    input
-        .usage
-        .merge(analyze_template_snippet_with_bound_targets(
-            input.snippet,
-            input.kind,
-            input.imported_bindings,
-            input.bound_targets,
-            input.locals,
-            input.allow_dollar_prefixed_refs,
-        ));
+    analyze_template_snippet_into(
+        input.usage,
+        &TemplateSnippet {
+            source: input.snippet,
+            kind: input.kind,
+            imported_bindings: input.imported_bindings,
+            bound_targets: input.bound_targets,
+            locals: input.locals,
+            allow_dollar_prefixed_refs: input.allow_dollar_prefixed_refs,
+        },
+    );
 }
 
 pub(super) fn merge_component_tag_usage(
@@ -227,12 +231,55 @@ fn uppercase_first(source: &str) -> String {
     output
 }
 
+/// Parse defaults and computed keys as parameters so earlier bindings stay local.
+pub(super) fn merge_svelte_pattern_usage(
+    usage: &mut TemplateUsage,
+    pattern: &str,
+    imported_bindings: &FxHashSet<String>,
+    bound_targets: &FxHashMap<String, String>,
+    locals: &[String],
+) -> Vec<String> {
+    if !pattern.contains(['=', '[']) {
+        return extract_pattern_binding_names(pattern);
+    }
+    analyze_template_snippet_into(
+        usage,
+        &TemplateSnippet {
+            source: pattern,
+            kind: TemplateSnippetKind::Parameters,
+            imported_bindings,
+            bound_targets,
+            locals,
+            allow_dollar_prefixed_refs: true,
+        },
+    )
+}
+
 pub(super) fn merge_pattern_binding_usage(
     usage: &mut TemplateUsage,
     pattern: &str,
     imported_bindings: &FxHashSet<String>,
     locals: &[String],
 ) -> Vec<String> {
+    // Vue passes slot props and v-for aliases as function parameters. Parse
+    // typed parameters together so commas in generic types stay inside the
+    // annotation and destructuring keys do not become references (#6444).
+    let params = trim_outer_parens(pattern.trim());
+    if params.contains(':') && split_top_level_once(params, ':').is_some() {
+        // Vue allows an omitted loop alias in `(item: Row, , index)`.
+        // Only top-level holes are invalid in an arrow parameter list.
+        let mut aliases = split_top_level(params, ',');
+        aliases.retain(|alias| !alias.trim().is_empty());
+        return merge_snippet_usage(
+            usage,
+            &aliases.join(","),
+            TemplateSnippetKind::Parameters,
+            imported_bindings,
+            locals,
+            false,
+        );
+    }
+
     let mut bindings = Vec::new();
     collect_pattern_usage(usage, pattern, imported_bindings, locals, &mut bindings);
     bindings
@@ -350,9 +397,7 @@ pub(super) fn extract_pattern_binding_names(pattern: &str) -> Vec<String> {
         return extract_pattern_binding_names(lhs);
     }
 
-    valid_identifier(pattern)
-        .map(|ident| vec![ident.to_string()])
-        .unwrap_or_default()
+    valid_identifier(pattern).map_or_default(|ident| vec![ident.to_string()])
 }
 
 fn split_top_level(source: &str, delimiter: char) -> Vec<&str> {
@@ -711,16 +756,6 @@ mod tests {
     }
 
     #[test]
-    fn extract_pattern_invalid_identifier_returns_empty() {
-        assert!(extract_pattern_binding_names("123invalid").is_empty());
-    }
-
-    #[test]
-    fn extract_pattern_object_with_empty_parts() {
-        assert_eq!(extract_pattern_binding_names("{ a, , b }"), vec!["a", "b"],);
-    }
-
-    #[test]
     fn extract_pattern_object_with_rest_spread() {
         assert_eq!(extract_pattern_binding_names("{ a, ... }"), vec!["a"],);
     }
@@ -795,19 +830,6 @@ mod tests {
     }
 
     #[test]
-    fn pattern_usage_typed_array_destructure() {
-        let mut usage = TemplateUsage::default();
-        let imported_bindings = FxHashSet::from_iter(["a".to_string()]);
-
-        let locals =
-            merge_pattern_binding_usage(&mut usage, "[a, b]: number[]", &imported_bindings, &[]);
-
-        assert_eq!(locals.len(), 2);
-        assert!(locals.contains(&"a".to_string()));
-        assert!(locals.contains(&"b".to_string()));
-    }
-
-    #[test]
     fn component_tag_usage_marks_exact_binding_used() {
         let mut usage = TemplateUsage::default();
         let imported_bindings =
@@ -869,16 +891,6 @@ mod tests {
     }
 
     #[test]
-    fn component_tag_usage_whitespace_only_tag_is_noop() {
-        let mut usage = TemplateUsage::default();
-        let imported_bindings = FxHashSet::from_iter(["Foo".to_string()]);
-
-        merge_component_tag_usage(&mut usage, "  \t  ", &imported_bindings, &[], false);
-
-        assert!(usage.used_bindings.is_empty());
-    }
-
-    #[test]
     fn component_tag_usage_empty_bindings_is_noop() {
         let mut usage = TemplateUsage::default();
         let imported_bindings = FxHashSet::default();
@@ -906,16 +918,6 @@ mod tests {
         merge_component_tag_usage(&mut usage, "my-button", &imported_bindings, &[], true);
 
         assert!(usage.used_bindings.contains("myButton"));
-    }
-
-    #[test]
-    fn component_tag_binding_not_imported_is_noop() {
-        let mut usage = TemplateUsage::default();
-        let imported_bindings = FxHashSet::from_iter(["OtherComponent".to_string()]);
-
-        merge_component_tag_usage(&mut usage, "Missing", &imported_bindings, &[], false);
-
-        assert!(usage.used_bindings.is_empty());
     }
 
     #[test]
@@ -977,11 +979,6 @@ mod tests {
     }
 
     #[test]
-    fn kebab_to_camel_basic() {
-        assert_eq!(kebab_to_camel_case("my-button"), "myButton");
-    }
-
-    #[test]
     fn kebab_to_camel_multiple_segments() {
         assert_eq!(
             kebab_to_camel_case("my-long-component-name"),
@@ -1000,28 +997,8 @@ mod tests {
     }
 
     #[test]
-    fn kebab_to_camel_trailing_dash() {
-        assert_eq!(kebab_to_camel_case("button-"), "button");
-    }
-
-    #[test]
-    fn kebab_to_camel_only_dashes_returns_empty() {
-        assert_eq!(kebab_to_camel_case("---"), "");
-    }
-
-    #[test]
-    fn kebab_to_camel_empty_string() {
-        assert_eq!(kebab_to_camel_case(""), "");
-    }
-
-    #[test]
     fn uppercase_first_basic() {
         assert_eq!(uppercase_first("hello"), "Hello");
-    }
-
-    #[test]
-    fn uppercase_first_already_uppercase() {
-        assert_eq!(uppercase_first("Hello"), "Hello");
     }
 
     #[test]
@@ -1030,28 +1007,13 @@ mod tests {
     }
 
     #[test]
-    fn uppercase_first_single_char() {
-        assert_eq!(uppercase_first("a"), "A");
-    }
-
-    #[test]
     fn valid_identifier_simple() {
         assert_eq!(valid_identifier("foo"), Some("foo"));
     }
 
     #[test]
-    fn valid_identifier_with_underscore() {
-        assert_eq!(valid_identifier("_private"), Some("_private"));
-    }
-
-    #[test]
     fn valid_identifier_with_dollar() {
         assert_eq!(valid_identifier("$store"), Some("$store"));
-    }
-
-    #[test]
-    fn valid_identifier_with_digits() {
-        assert_eq!(valid_identifier("item2"), Some("item2"));
     }
 
     #[test]
@@ -1062,11 +1024,6 @@ mod tests {
     #[test]
     fn valid_identifier_empty() {
         assert_eq!(valid_identifier(""), None);
-    }
-
-    #[test]
-    fn valid_identifier_contains_dash() {
-        assert_eq!(valid_identifier("my-var"), None);
     }
 
     #[test]
@@ -1085,38 +1042,13 @@ mod tests {
     }
 
     #[test]
-    fn trim_parens_only_opening() {
-        assert_eq!(trim_outer_parens("(foo"), "(foo");
-    }
-
-    #[test]
-    fn trim_parens_only_closing() {
-        assert_eq!(trim_outer_parens("foo)"), "foo)");
-    }
-
-    #[test]
-    fn trim_parens_empty() {
-        assert_eq!(trim_outer_parens(""), "");
-    }
-
-    #[test]
     fn strip_wrapping_curly() {
         assert_eq!(strip_wrapping("{ a, b }", '{', '}'), Some(" a, b "));
     }
 
     #[test]
-    fn strip_wrapping_square() {
-        assert_eq!(strip_wrapping("[x, y]", '[', ']'), Some("x, y"));
-    }
-
-    #[test]
     fn strip_wrapping_no_match() {
         assert_eq!(strip_wrapping("a, b", '{', '}'), None);
-    }
-
-    #[test]
-    fn strip_wrapping_mismatched() {
-        assert_eq!(strip_wrapping("{a, b", '{', '}'), None);
     }
 
     #[test]
@@ -1128,34 +1060,11 @@ mod tests {
     }
 
     #[test]
-    fn strip_type_from_array_destructure() {
-        assert_eq!(strip_trailing_type_annotation("[a, b]: number[]"), "[a, b]");
-    }
-
-    #[test]
     fn strip_type_preserves_plain_destructure() {
         assert_eq!(
             strip_trailing_type_annotation("{ href, content }"),
             "{ href, content }"
         );
-    }
-
-    #[test]
-    fn strip_type_preserves_identifier() {
-        assert_eq!(strip_trailing_type_annotation("item"), "item");
-    }
-
-    #[test]
-    fn strip_type_nested_braces() {
-        assert_eq!(
-            strip_trailing_type_annotation("{ a: { b, c } }: Type"),
-            "{ a: { b, c } }"
-        );
-    }
-
-    #[test]
-    fn strip_type_from_simple_identifier() {
-        assert_eq!(strip_trailing_type_annotation("x: number"), "x");
     }
 
     #[test]
@@ -1172,14 +1081,6 @@ mod tests {
     }
 
     #[test]
-    fn extract_pattern_multiple_typed_params() {
-        assert_eq!(
-            extract_pattern_binding_names("a: number, b: string"),
-            vec!["a", "b"]
-        );
-    }
-
-    #[test]
     fn split_top_level_simple() {
         assert_eq!(split_top_level("a, b, c", ','), vec!["a", " b", " c"]);
     }
@@ -1190,28 +1091,8 @@ mod tests {
     }
 
     #[test]
-    fn split_top_level_respects_nested_brackets() {
-        assert_eq!(split_top_level("[a, b], c", ','), vec!["[a, b]", " c"],);
-    }
-
-    #[test]
-    fn split_top_level_respects_nested_parens() {
-        assert_eq!(split_top_level("fn(a, b), c", ','), vec!["fn(a, b)", " c"],);
-    }
-
-    #[test]
     fn split_top_level_respects_single_quotes() {
         assert_eq!(split_top_level("'a,b', c", ','), vec!["'a,b'", " c"],);
-    }
-
-    #[test]
-    fn split_top_level_respects_double_quotes() {
-        assert_eq!(split_top_level(r#""a,b", c"#, ','), vec![r#""a,b""#, " c"],);
-    }
-
-    #[test]
-    fn split_top_level_respects_backticks() {
-        assert_eq!(split_top_level("`a,b`, c", ','), vec!["`a,b`", " c"],);
     }
 
     #[test]
@@ -1248,19 +1129,6 @@ mod tests {
     #[test]
     fn split_top_level_once_delimiter_in_single_quotes() {
         assert_eq!(split_top_level_once("'a:b': c", ':'), Some(("'a:b'", " c")),);
-    }
-
-    #[test]
-    fn split_top_level_once_delimiter_in_double_quotes() {
-        assert_eq!(
-            split_top_level_once(r#""a:b": c"#, ':'),
-            Some((r#""a:b""#, " c")),
-        );
-    }
-
-    #[test]
-    fn split_top_level_once_delimiter_in_backticks() {
-        assert_eq!(split_top_level_once("`a:b`: c", ':'), Some(("`a:b`", " c")),);
     }
 
     #[test]

@@ -1,8 +1,8 @@
 //! Literal commands of process-spawning calls, for the `unlisted-binaries`
 //! detector.
 //!
-//! The extractor records a call only when its callee is an import or a
-//! `require()` binding of a known process API, or the `Bun` global. A binding
+//! Calls can reach a known process API through an import, a `require()`
+//! binding, a direct forwarder, or the `Bun` global. A binding
 //! that a nested scope shadows is not a process API.
 
 use oxc_ast::ast::*;
@@ -16,7 +16,7 @@ use crate::visitor::ModuleInfoExtractor;
 
 /// The kind of process API that a local binding names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CommandApi {
+pub(super) enum CommandApi {
     /// The first argument names a program (`spawn`, `execFile`, `execa`).
     Program,
     /// The first argument is shell text (`exec`, `execSync`, `execaCommand`).
@@ -64,6 +64,8 @@ fn static_string(expr: &Expression<'_>) -> Option<(String, u32)> {
         }
         Expression::ParenthesizedExpression(paren) => static_string(&paren.expression),
         Expression::TSAsExpression(ts_as) => static_string(&ts_as.expression),
+        Expression::TSSatisfiesExpression(sat) => static_string(&sat.expression),
+        Expression::TSNonNullExpression(nn) => static_string(&nn.expression),
         _ => None,
     }
 }
@@ -78,9 +80,17 @@ fn template_head(tpl: &TemplateLiteral<'_>) -> Option<String> {
     Some(text)
 }
 
+/// The complete words of a text before a placeholder: `tsx src/${x}` gives
+/// `tsx `. `None` when the placeholder is a part of the first word.
+fn complete_words(mut head: String) -> Option<String> {
+    let end = head.trim_end_matches(|c: char| !c.is_whitespace()).len();
+    head.truncate(end);
+    (!head.trim().is_empty()).then_some(head)
+}
+
 impl ModuleInfoExtractor {
     /// The process API that a callee or a template tag names.
-    fn command_api_of(&self, callee: &Expression<'_>) -> Option<CommandApi> {
+    pub(super) fn command_api_of(&self, callee: &Expression<'_>) -> Option<CommandApi> {
         match callee {
             Expression::Identifier(ident) => self.bound_command_api(ident.name.as_str()),
             Expression::StaticMemberExpression(member) => {
@@ -90,10 +100,7 @@ impl ModuleInfoExtractor {
                 let property = member.property.name.as_str();
                 if object.name == BUN_GLOBAL
                     && !self.nested_scope_shadows(BUN_GLOBAL)
-                    && !self
-                        .imports
-                        .iter()
-                        .any(|import| import.local_name == BUN_GLOBAL)
+                    && !self.has_imported_local(BUN_GLOBAL)
                 {
                     return match property {
                         "spawn" | "spawnSync" => Some(CommandApi::BunSpawn),
@@ -114,14 +121,14 @@ impl ModuleInfoExtractor {
     /// The process API that the module-scope binding `name` names: an import
     /// or a `require()` of a process module that no nested scope shadows.
     fn bound_command_api(&self, name: &str) -> Option<CommandApi> {
-        if self.nested_scope_shadows(name) {
+        if !self.node_runtime_cache.has_command_api || self.nested_scope_shadows(name) {
             return None;
         }
-        let imported = self.imports.iter().find_map(|import| {
-            if import.local_name != name || import.is_type_only {
+        let imported = self.imports_for_local(name).find_map(|import| {
+            if import.is_type_only {
                 return None;
             }
-            match &import.imported_name {
+            match import.imported_name() {
                 ImportedName::Named(imported) => command_api_export(&import.source, imported),
                 ImportedName::Default | ImportedName::Namespace => {
                     is_child_process_source(&import.source)
@@ -146,21 +153,98 @@ impl ModuleInfoExtractor {
         })
     }
 
-    /// Record the literal command of a process-spawning call.
-    pub(super) fn try_record_command_call(&mut self, expr: &CallExpression<'_>) {
-        let Some(api) = self.command_api_of(&expr.callee) else {
+    /// A module-level const can forward a program and argument array unchanged.
+    /// Only accept a direct call with the same two parameters in the same order.
+    pub(in crate::visitor) fn record_program_forwarder(
+        &mut self,
+        decl: &VariableDeclaration<'_>,
+        declarator: &VariableDeclarator<'_>,
+        init: &Expression<'_>,
+    ) {
+        let Expression::ArrowFunctionExpression(arrow) = init else {
             return;
         };
+        if !self.is_module_scope()
+            || decl.kind != VariableDeclarationKind::Const
+            || arrow.params.rest.is_some()
+        {
+            return;
+        }
+        let BindingPattern::BindingIdentifier(binding) = &declarator.id else {
+            return;
+        };
+        let Some(Expression::CallExpression(call)) = arrow.body.as_expression() else {
+            return;
+        };
+        let Expression::Identifier(callee) = &call.callee else {
+            return;
+        };
+        if arrow.params.items.len() != 2 || call.arguments.len() != 2 {
+            return;
+        }
+        for (param, arg) in arrow.params.items.iter().zip(&call.arguments) {
+            let (BindingPattern::BindingIdentifier(id), Argument::Identifier(value)) =
+                (&param.pattern, arg)
+            else {
+                return;
+            };
+            if id.name != value.name || id.name == callee.name || param.initializer.is_some() {
+                return;
+            }
+        }
+        self.sync_node_runtime_binding_cache();
+        if self.bound_command_api(callee.name.as_str()) == Some(CommandApi::Program) {
+            self.node_runtime_cache
+                .program_forwarders
+                .push(binding.name.to_string());
+        }
+    }
+
+    fn program_name(&self, expr: &Expression<'_>) -> Option<(String, u32)> {
+        if let Expression::StaticMemberExpression(member) = expr
+            && member.property.name == "execPath"
+            && matches!(&member.object, Expression::Identifier(id) if id.name == "process")
+            && !self.has_imported_local("process")
+            && !self.module_value_names.contains("process")
+            && !self.local_binding_shadows("process")
+            && !self.shadowed_reads.module_vars.contains("process")
+        {
+            return Some(("node".to_string(), member.span.start));
+        }
+        static_string(expr)
+    }
+
+    /// Record the literal command of a process-spawning call.
+    pub(super) fn try_record_command_call(&mut self, expr: &CallExpression<'_>) {
         let Some(first) = expr.arguments.first().and_then(Argument::as_expression) else {
+            return;
+        };
+        let Some(api) = self.command_api_of(&expr.callee).or_else(|| {
+            if let Expression::Identifier(id) = &expr.callee
+                && self
+                    .node_runtime_cache
+                    .program_forwarders
+                    .iter()
+                    .any(|name| name == id.name.as_str())
+                && !self.local_binding_shadows(id.name.as_str())
+            {
+                return Some(CommandApi::Program);
+            }
+            None
+        }) else {
             return;
         };
         let invocation = match api {
             // `$("cmd", args)` of execa runs a program like `execa("cmd", args)`.
-            CommandApi::Program | CommandApi::Template => static_string(first)
-                .map(|(command, span_start)| program_invocation(command, span_start)),
+            CommandApi::Program | CommandApi::Template => {
+                let second = expr.arguments.get(1).and_then(Argument::as_expression);
+                self.program_name(first)
+                    .map(|(command, span_start)| program_invocation(command, second, span_start))
+            }
             CommandApi::Shell => {
                 static_string(first).map(|(command, span_start)| CommandInvocation {
                     command,
+                    args: Vec::new(),
                     shell: true,
                     span_start,
                 })
@@ -178,6 +262,7 @@ impl ModuleInfoExtractor {
         &mut self,
         expr: &TaggedTemplateExpression<'_>,
     ) {
+        self.sync_node_runtime_binding_cache();
         let tag_api = match &expr.tag {
             // `$({ cwd })`cmd`` configures the tag before the template runs.
             Expression::CallExpression(call) => self.command_api_of(&call.callee),
@@ -189,27 +274,74 @@ impl ModuleInfoExtractor {
         let Some(head) = template_head(&expr.quasi) else {
             return;
         };
-        // `` $`tool${suffix}` `` builds the program name at runtime, so a head
-        // that ends inside the first word names no binary.
-        let ends_inside_first_word =
-            !expr.quasi.expressions.is_empty() && !head.trim_start().contains(char::is_whitespace);
-        if head.trim().is_empty() || ends_inside_first_word {
+        // `` $`tool${suffix}` `` builds the program name at runtime, and
+        // `` $`tsx src/${x}` `` / `` $`node scripts/build${sfx}.js` `` end
+        // mid-word on an interpolated argument. Drop any trailing partial word
+        // before the first interpolation so only complete tokens are recorded.
+        let head = if expr.quasi.expressions.is_empty() {
+            Some(head).filter(|head| !head.trim().is_empty())
+        } else {
+            complete_words(head)
+        };
+        let Some(head) = head else {
             return;
-        }
+        };
         self.command_invocations.push(CommandInvocation {
             command: head,
+            args: Vec::new(),
             shell: true,
             span_start: expr.quasi.span.start,
         });
     }
 }
 
+/// Unwrap parenthesized and TypeScript type-assertion wrappers around an array
+/// expression (`['scripts/build.js'] as const`).
+fn unwrap_array_expression<'a>(expr: &'a Expression<'a>) -> Option<&'a ArrayExpression<'a>> {
+    match expr {
+        Expression::ArrayExpression(array) => Some(array),
+        Expression::ParenthesizedExpression(paren) => unwrap_array_expression(&paren.expression),
+        Expression::TSAsExpression(ts_as) => unwrap_array_expression(&ts_as.expression),
+        Expression::TSSatisfiesExpression(sat) => unwrap_array_expression(&sat.expression),
+        _ => None,
+    }
+}
+
+/// Collect leading static string literal elements from `elements`, stopping
+/// before the first spread or non-static expression so downstream flag parsing
+/// cannot associate a later argument with an earlier flag.
+fn static_string_prefix(elements: &[ArrayExpressionElement<'_>]) -> Vec<String> {
+    let mut out = Vec::new();
+    for element in elements {
+        let Some(expr) = element.as_expression() else {
+            break;
+        };
+        let Some((value, _)) = static_string(expr) else {
+            break;
+        };
+        out.push(value);
+    }
+    out
+}
+
 /// A program call. A program name with whitespace runs through a shell
 /// (`spawn("git status", { shell: true })`), so the shell parser reads it.
-fn program_invocation(command: String, span_start: u32) -> CommandInvocation {
+fn program_invocation(
+    command: String,
+    args_expr: Option<&Expression<'_>>,
+    span_start: u32,
+) -> CommandInvocation {
     let shell = command.trim().contains(char::is_whitespace);
+    let args = if shell {
+        Vec::new()
+    } else {
+        args_expr
+            .and_then(unwrap_array_expression)
+            .map_or_default(|array| static_string_prefix(&array.elements))
+    };
     CommandInvocation {
         command,
+        args,
         shell,
         span_start,
     }
@@ -226,17 +358,20 @@ fn bun_spawn_program(first: &Expression<'_>) -> Option<CommandInvocation> {
             if prop.key.static_name().is_none_or(|name| name != "cmd") {
                 return None;
             }
-            match &prop.value {
-                Expression::ArrayExpression(array) => Some(array),
-                _ => None,
-            }
+            unwrap_array_expression(&prop.value)
         })?,
-        _ => return None,
+        _ => unwrap_array_expression(first)?,
     };
     let element = array.elements.first()?.as_expression()?;
     let (command, span_start) = static_string(element)?;
+    let args = if array.elements.len() > 1 {
+        static_string_prefix(&array.elements[1..])
+    } else {
+        Vec::new()
+    };
     Some(CommandInvocation {
         command,
+        args,
         shell: false,
         span_start,
     })

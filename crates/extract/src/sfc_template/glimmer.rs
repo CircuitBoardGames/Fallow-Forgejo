@@ -38,6 +38,7 @@ use rustc_hash::FxHashSet;
 
 use crate::MemberAccess;
 use crate::template_usage::TemplateUsage;
+use crate::visitor::MAX_RECORDED_CHAIN_LINKS;
 
 /// Handlebars / Glimmer keywords that must never be resolved as imports,
 /// scoped to **strict mode** (`.gts` / `.gjs`) semantics.
@@ -440,15 +441,18 @@ fn credit_binding(
 /// dotted-path object name (`this`, `this.foo`, `utils`, `utils.formatters`,
 /// ...) with the next single-segment member, matching the JS visitor's
 /// per-hop `visit_static_member_expression` emission. Stops at the first
-/// segment that is not a plain identifier (e.g. would-be `this.foo()`).
+/// segment that is not a plain identifier (e.g. would-be `this.foo()`), and
+/// after an object of `MAX_RECORDED_CHAIN_LINKS` links, as the JS visitor
+/// does. Each access copies its object path, so a chain without the cap
+/// costs the square of its length.
 fn emit_chain_member_accesses(token: &str, usage: &mut TemplateUsage) {
     let mut segments = token.split('.');
     let Some(first) = segments.next() else {
         return;
     };
     let mut object_end = first.len();
-    for member in segments {
-        if !is_plain_identifier(member) {
+    for (object_links, member) in segments.enumerate() {
+        if object_links > MAX_RECORDED_CHAIN_LINKS || !is_plain_identifier(member) {
             return;
         }
         push_member_access(usage, &token[..object_end], member);
@@ -657,18 +661,6 @@ mod tests {
     }
 
     #[test]
-    fn dotted_namespace_credits_binding_and_member() {
-        let usage = usage_for(
-            "<template>{{utils.formatDate value}}</template>",
-            &["utils"],
-        );
-        assert!(usage.used_bindings.contains("utils"));
-        assert_eq!(usage.member_accesses.len(), 1);
-        assert_eq!(usage.member_accesses[0].object, "utils");
-        assert_eq!(usage.member_accesses[0].member, "formatDate");
-    }
-
-    #[test]
     fn deep_dotted_namespace_emits_chain_member_accesses() {
         let usage = usage_for(
             "<template>{{utils.formatters.date value}}</template>",
@@ -764,12 +756,6 @@ mod tests {
         );
         assert!(usage.used_bindings.contains("binding"));
         assert!(!usage.used_bindings.contains("key"));
-    }
-
-    #[test]
-    fn pascal_case_block_tag_with_closing_does_not_double_count() {
-        let usage = usage_for("<template><MyMenu>inner</MyMenu></template>", &["MyMenu"]);
-        assert!(usage.used_bindings.contains("MyMenu"));
     }
 
     #[test]

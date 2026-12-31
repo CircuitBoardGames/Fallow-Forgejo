@@ -1,0 +1,47 @@
+{
+  "files": {
+    ".fallowrc.json": "{\"ignorePatterns\":[\"**/*.test.ts\"],\"baselines\":{\"health\":\"state/health.json\",\"deadCode\":\"state/dead.json\",\"duplication\":\"state/clones.json\"},\"cache\":{\"dir\":\"state/cache\"}}\n",
+    "package.json": "{\"scripts\":{\"check\":\"fallow --root packages/app\"}}\n",
+    "packages/app/package.json": "{}\n"
+  },
+  "root": "packages/app",
+  "default": {
+    "exit": 0,
+    "output": {
+      "kind": "migrate-v4",
+      "protocol_version": 1,
+      "schema_version": 1,
+      "dry_run": true,
+      "changes": [],
+      "notes": [
+        "fallow 3.59 and later read the upgraded files. Earlier versions do not.",
+        "`../../.fallowrc.json` belongs to `../..`. This run does not change it. Run `fallow migrate v4` in that directory.",
+        "V4 lowers the default severity for duplicate-export, dynamic-segment-name-conflict, high-cognitive-complexity, high-crap-score, high-cyclomatic-complexity, long-file, misconfigured-dependency-override, route-collision, unresolved-catalog-reference, unresolved-import, unused-class-member, unused-enum-member, unused-file. These findings no longer fail gates by default. Set the severity to error or use --preserve-v3-defaults."
+      ],
+      "exit_code": 0,
+      "type_aware": {
+        "enabled": false,
+        "version": null
+      }
+    }
+  },
+  "preserve": {
+    "exit": 0,
+    "output": {
+      "kind": "migrate-v4",
+      "protocol_version": 1,
+      "schema_version": 1,
+      "dry_run": true,
+      "changes": [],
+      "notes": [
+        "fallow 3.59 and later read the upgraded files. Earlier versions do not.",
+        "`../../.fallowrc.json` belongs to `../..`. This run does not change it. Run `fallow migrate v4` in that directory."
+      ],
+      "exit_code": 0,
+      "type_aware": {
+        "enabled": false,
+        "version": null
+      }
+    }
+  }
+}

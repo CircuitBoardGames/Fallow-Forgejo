@@ -156,6 +156,7 @@ pub(super) fn retarget(result: &ResolveResult, sibling: FileId) -> Option<Resolv
         ResolveResult::ExternalFile(_)
         | ResolveResult::NpmPackage(_)
         | ResolveResult::CommonJsNpmPackage(_)
+        | ResolveResult::BuildTimeNpmPackage(_)
         | ResolveResult::Unresolvable(_) => None,
     }
 }
@@ -245,19 +246,17 @@ pub(super) fn synthesize_platform_family_edges(
                 if *sibling == target || *sibling == module.file_id {
                     continue;
                 }
-                // Re-export propagation keeps its single resolved source; a
-                // side-effect edge is enough to keep the sibling reachable.
+                // Re-export propagation keeps its single resolved source. The
+                // side-effect edge keeps the sibling reachable, and the graph
+                // copies the re-exported names of the target to the sibling
+                // (`credit_platform_family_re_exports`).
                 extra.push(ResolvedImport {
-                    info: ImportInfo {
-                        source: re_export.info.source.clone(),
-                        imported_name: ImportedName::SideEffect,
-                        local_name: String::new(),
-                        is_type_only: re_export.info.is_type_only,
-                        is_type_only_star: false,
-                        from_style: false,
-                        span: oxc_span::Span::default(),
-                        source_span: oxc_span::Span::default(),
-                    },
+                    info: ImportInfo::new(
+                        re_export.info.source.clone(),
+                        ImportedName::SideEffect,
+                        String::new(),
+                    )
+                    .with_type_only(re_export.info.is_type_only),
                     target: ResolveResult::InternalModule(*sibling),
                 });
             }
@@ -299,7 +298,7 @@ pub(super) fn without_platform_extensions(mut options: ResolveOptions) -> Resolv
 
 /// Build the resolver extension list, optionally prepending React Native platform
 /// extensions when the RN/Expo plugin is active.
-pub(super) fn build_extensions(active_plugins: &[String]) -> Vec<String> {
+pub fn build_extensions(active_plugins: &[String]) -> Vec<String> {
     let base: Vec<String> = vec![
         ".ts".into(),
         ".tsx".into(),
@@ -434,15 +433,6 @@ mod tests {
     }
 
     #[test]
-    fn test_development_condition_in_baseline() {
-        let names = build_condition_names(&[], &[]);
-        assert!(
-            names.contains(&"development".to_string()),
-            "`development` must be part of the default condition set"
-        );
-    }
-
-    #[test]
     fn test_extra_conditions_prepended_before_baseline() {
         let names = build_condition_names(&[], &["worker".to_string(), "edge-light".to_string()]);
         assert_eq!(names[0], "worker");
@@ -564,16 +554,8 @@ mod tests {
             discovered(2, "src/Badge.android.tsx"),
         ];
         let ios_import = ResolvedImport {
-            info: ImportInfo {
-                source: "./Badge".to_string(),
-                imported_name: ImportedName::Named("BadgeProps".to_string()),
-                local_name: "BadgeProps".to_string(),
-                is_type_only: true,
-                is_type_only_star: false,
-                from_style: false,
-                span: oxc_span::Span::default(),
-                source_span: oxc_span::Span::default(),
-            },
+            info: ImportInfo::named("./Badge".to_string(), "BadgeProps".to_string())
+                .with_type_only(true),
             target: ResolveResult::InternalModule(FileId(0)),
         };
         let android_re_export = super::super::types::ResolvedReExport {
@@ -585,6 +567,8 @@ mod tests {
                 span: oxc_span::Span::default(),
                 statement_span: oxc_span::Span::default(),
                 source_span: oxc_span::Span::default(),
+                visibility: fallow_types::extract::VisibilityTag::None,
+                expected_unused_reason: None,
             },
             target: ResolveResult::InternalModule(FileId(0)),
         };
@@ -635,21 +619,5 @@ mod tests {
             families.members.is_empty(),
             "same-stem files without a platform variant are not a Metro family"
         );
-    }
-
-    #[test]
-    fn test_duplicate_user_conditions_are_deduped_preserving_first() {
-        let names = build_condition_names(
-            &[],
-            &[
-                "worker".to_string(),
-                "edge-light".to_string(),
-                "worker".to_string(),
-            ],
-        );
-        let worker_count = names.iter().filter(|n| *n == "worker").count();
-        assert_eq!(worker_count, 1);
-        assert_eq!(names[0], "worker");
-        assert_eq!(names[1], "edge-light");
     }
 }

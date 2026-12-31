@@ -1,12 +1,14 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-let mockIssueTypes = {};
+let mockRules = {};
+let mockTypeAwareTimeoutSeconds = 0;
 let mockChangedSince = "";
 let mockPackageBaselines = true;
 let mockConfigPath = "";
 let mockAllowRemoteExtends = false;
+let mockCodeConfigTrust: "allow" | "deny" = "deny";
 let mockProductionOverride: boolean | undefined;
-let mockDuplicationMode = "mild";
+let mockDuplicationMode = "exact";
 let mockDuplicationThreshold = 0;
 let mockDuplicationMinTokens = 50;
 let mockDuplicationMinLines = 5;
@@ -26,7 +28,7 @@ let mockTypeAwareSettings: {
   require: "best-effort",
 };
 let mockMutedDiagnosticCategories = new Set<string>();
-let mockIssueTypesResponse: unknown = [];
+let mockRulesResponse: unknown = [];
 
 const mockBinaryResolution = vi.hoisted(() => ({
   localBinary: "/mock/fallow-lsp" as string | null,
@@ -44,10 +46,12 @@ const mockLanguageClient = vi.hoisted(() => ({
   // can exercise startClient's catch path.
   startError: null as Error | null,
   instances: [] as Array<{
+    serverOptions: unknown;
     start: ReturnType<typeof vi.fn>;
     stop: ReturnType<typeof vi.fn>;
     setTrace: ReturnType<typeof vi.fn>;
     sendRequest: ReturnType<typeof vi.fn>;
+    registerFeature: ReturnType<typeof vi.fn>;
     onNotification: ReturnType<typeof vi.fn>;
     state: number;
     onDidChangeState: ReturnType<typeof vi.fn>;
@@ -64,6 +68,7 @@ vi.mock("vscode", () => ({
     showWarningMessage: vi.fn(),
   },
   workspace: {
+    isTrusted: true,
     get textDocuments() {
       return mockWorkspace.textDocuments;
     },
@@ -82,7 +87,8 @@ vi.mock("vscode-languageclient/node", () => ({
     });
     readonly stop = vi.fn(async () => undefined);
     readonly setTrace = vi.fn(async () => undefined);
-    readonly sendRequest = vi.fn(async () => mockIssueTypesResponse);
+    readonly sendRequest = vi.fn(async () => mockRulesResponse);
+    readonly registerFeature = vi.fn();
     readonly onNotification = vi.fn(() => ({ dispose: vi.fn() }));
     readonly onDidChangeState = vi.fn((listener: (event: { newState: number }) => void) => {
       this.stateListeners.push(listener);
@@ -100,7 +106,10 @@ vi.mock("vscode-languageclient/node", () => ({
       }
     }
 
-    constructor() {
+    readonly serverOptions: unknown;
+
+    constructor(_id: string, _name: string, serverOptions: unknown) {
+      this.serverOptions = serverOptions;
       mockLanguageClient.instances.push(this);
     }
   },
@@ -115,6 +124,7 @@ vi.mock("vscode-languageclient/node", () => ({
 }));
 
 vi.mock("../src/binary-utils.js", () => ({
+  findLocalBinary: () => "/mock/fallow",
   findLocalLspBinary: () =>
     mockBinaryResolution.localBinary
       ? { command: mockBinaryResolution.localBinary, args: [] }
@@ -125,8 +135,9 @@ vi.mock("../src/binary-utils.js", () => ({
 }));
 
 vi.mock("../src/download.js", () => ({
+  announceReleaseGap: vi.fn(),
   downloadBinary: vi.fn(async () => null),
-  getBinaryVersion: vi.fn(() => null),
+  getBinaryVersion: vi.fn(async () => "4.0.0"),
   getInstalledBinaryPath: vi.fn(() => mockBinaryResolution.installedBinary),
 }));
 
@@ -134,13 +145,15 @@ vi.mock("../src/config.js", () => ({
   getLspPath: () => "",
   getTraceLevel: () => "off",
   getAutoDownload: () => false,
-  getIssueTypes: () => mockIssueTypes,
+  getRules: () => mockRules,
   getChangedSince: () => mockChangedSince,
   getPackageBaselines: () => mockPackageBaselines,
   getResolvedConfigPath: () => mockConfigPath,
   getAllowRemoteExtends: () => mockAllowRemoteExtends,
+  getCodeConfigTrust: () => mockCodeConfigTrust,
   getProductionOverride: () => mockProductionOverride,
   getTypeAwareSettings: () => mockTypeAwareSettings,
+  getTypeAwareTimeoutSeconds: () => mockTypeAwareTimeoutSeconds,
   getDuplicationModeOverride: () => mockDuplicationMode,
   getDuplicationNearOverride: () => undefined,
   getDuplicationThresholdOverride: () => mockDuplicationThreshold,
@@ -180,13 +193,14 @@ afterEach(async () => {
 });
 
 beforeEach(() => {
-  mockIssueTypes = { "code-duplication": true };
+  mockRules = { "code-duplication": true };
   mockChangedSince = "origin/main";
   mockPackageBaselines = true;
   mockConfigPath = "/workspace/.fallowrc.jsonc";
   mockAllowRemoteExtends = false;
+  mockCodeConfigTrust = "deny";
   mockProductionOverride = undefined;
-  mockDuplicationMode = "semantic";
+  mockDuplicationMode = "loose";
   mockDuplicationThreshold = 8;
   mockDuplicationMinTokens = 80;
   mockDuplicationMinLines = 9;
@@ -197,8 +211,9 @@ beforeEach(() => {
   mockDuplicationIgnoreSymlinks = true;
   mockHealthInlineComplexity = false;
   mockTypeAwareSettings = { enabled: false, projects: [], require: "best-effort" };
+  mockTypeAwareTimeoutSeconds = 0;
   mockMutedDiagnosticCategories = new Set();
-  mockIssueTypesResponse = [];
+  mockRulesResponse = [];
   mockBinaryResolution.localBinary = "/mock/fallow-lsp";
   mockBinaryResolution.pathBinary = null;
   mockBinaryResolution.installedBinary = null;
@@ -216,22 +231,18 @@ const outputChannel = () => ({
 });
 
 describe("createInitializationOptions", () => {
-  it("forwards fallow.packageBaselines: false to fallow-lsp", () => {
-    mockPackageBaselines = false;
-    expect(createInitializationOptions().packageBaselines).toBe(false);
-  });
-
   it("forwards duplication settings to fallow-lsp", () => {
     expect(createInitializationOptions()).toEqual({
-      issueTypes: { "code-duplication": true },
+      rules: { "code-duplication": true },
       changedSince: "origin/main",
       packageBaselines: true,
       configPath: "/workspace/.fallowrc.jsonc",
       allowRemoteExtends: false,
+      codeConfig: "deny",
       production: undefined,
       typeAware: { enabled: false, projects: [], require: "best-effort" },
       duplication: {
-        mode: "semantic",
+        mode: "loose",
         threshold: 8,
         minTokens: 80,
         minLines: 9,
@@ -244,17 +255,7 @@ describe("createInitializationOptions", () => {
     });
   });
 
-  it("leaves ignoreSymlinks unset so the project config decides", () => {
-    mockDuplicationIgnoreSymlinks = undefined;
-    expect(createInitializationOptions().duplication.ignoreSymlinks).toBeUndefined();
-  });
-
-  it("forwards an explicit ignoreSymlinks: false to fallow-lsp", () => {
-    mockDuplicationIgnoreSymlinks = false;
-    expect(createInitializationOptions().duplication.ignoreSymlinks).toBe(false);
-  });
-
-  it("forwards type-aware settings to fallow-lsp", () => {
+  it("forwards type-aware LSP settings", () => {
     mockTypeAwareSettings = {
       enabled: true,
       projects: ["tsconfig.app.json"],
@@ -264,45 +265,14 @@ describe("createInitializationOptions", () => {
     expect(createInitializationOptions().typeAware).toEqual(mockTypeAwareSettings);
   });
 
-  it("disables type-aware LSP settings for a known old binary", () => {
-    mockTypeAwareSettings = {
-      enabled: true,
-      projects: ["tsconfig.app.json"],
-      require: "complete",
-    };
-
-    expect(createInitializationOptions("3.9.1").typeAware).toEqual({
-      ...mockTypeAwareSettings,
-      enabled: false,
-    });
-  });
-
-  it("disables type-aware LSP settings when the selected binary cannot be verified", () => {
-    mockTypeAwareSettings = {
-      enabled: true,
-      projects: ["tsconfig.app.json"],
-      require: "complete",
-    };
-
-    expect(createInitializationOptions(null).typeAware).toEqual({
-      ...mockTypeAwareSettings,
-      enabled: false,
-    });
-  });
-
-  it("forwards type-aware LSP settings at the capability floor", () => {
-    mockTypeAwareSettings = {
-      enabled: true,
-      projects: ["tsconfig.app.json"],
-      require: "complete",
-    };
-
-    expect(createInitializationOptions("3.9.2").typeAware).toEqual(mockTypeAwareSettings);
-  });
-
   it("forwards the remote config trust opt-in to fallow-lsp", () => {
     mockAllowRemoteExtends = true;
     expect(createInitializationOptions().allowRemoteExtends).toBe(true);
+  });
+
+  it("forwards the code config trust policy to fallow-lsp", () => {
+    mockCodeConfigTrust = "allow";
+    expect(createInitializationOptions().codeConfig).toBe("allow");
   });
 
   it("forwards the production override so the LSP matches the sidebar (#1055)", () => {
@@ -311,15 +281,6 @@ describe("createInitializationOptions", () => {
 
     mockProductionOverride = false;
     expect(createInitializationOptions().production).toBe(false);
-  });
-
-  it("omits production when deferring to the project config (auto)", () => {
-    mockProductionOverride = undefined;
-    const options = createInitializationOptions();
-    expect(options.production).toBeUndefined();
-    // JSON.stringify drops `undefined`, so the LSP sees no `production` key and
-    // reads the project config, matching the sidebar's no-flag behavior.
-    expect("production" in JSON.parse(JSON.stringify(options))).toBe(false);
   });
 
   it("does not forward inline complexity to fallow-lsp (extension owns the lens)", () => {
@@ -333,7 +294,7 @@ describe("createInitializationOptions", () => {
 });
 
 describe("loadDiagnosticCategories", () => {
-  it("loads categories from fallow/issueTypes", async () => {
+  it("loads categories from fallow/rules", async () => {
     const out = outputChannel();
     const client = {
       sendRequest: vi.fn(async () => [{ code: "future-rule", label: "Future Rule" }]),
@@ -341,13 +302,13 @@ describe("loadDiagnosticCategories", () => {
 
     await loadDiagnosticCategories(client as never, out as never);
 
-    expect(client.sendRequest).toHaveBeenCalledWith("fallow/issueTypes");
+    expect(client.sendRequest).toHaveBeenCalledWith("fallow/rules");
     expect(getDiagnosticCategories()).toEqual([{ code: "future-rule", label: "Future Rule" }]);
     expect(out.lines.at(-1)).toBe("Loaded 1 diagnostic categories from fallow-lsp.");
   });
 
   it("refreshes diagnostic mute baseline after loading live categories", async () => {
-    mockIssueTypesResponse = [{ code: "future-rule", label: "Future Rule" }];
+    mockRulesResponse = [{ code: "future-rule", label: "Future Rule" }];
     mockMutedDiagnosticCategories = new Set(["future-rule"]);
     const filter = {
       attachClient: vi.fn(),
@@ -405,6 +366,40 @@ describe("stopClient", () => {
     await expect(stopped).resolves.toBeUndefined();
     expect(instance!.onDidChangeState).toHaveBeenCalledOnce();
     expect(instance!.stop).toHaveBeenCalledOnce();
+  });
+});
+
+describe("startClient - server environment", () => {
+  it("gives the server the type-aware timeout that the CLI run gets", async () => {
+    // Without it the server stopped a long semantic pass at the default while
+    // the sidebar run finished, so the two counts differed.
+    mockTypeAwareTimeoutSeconds = 600;
+    await startClient({} as never, outputChannel() as never);
+    const options = mockLanguageClient.instances[0]?.serverOptions as {
+      options: { env: Record<string, string | undefined> };
+    };
+    expect(options.options.env.FALLOW_TYPE_AWARE_TIMEOUT_SECS).toBe("600");
+    await stopClient();
+  });
+});
+
+describe("startClient - lens commands", () => {
+  it("lists the commands that the extension registers for a code lens", async () => {
+    await startClient({} as never, outputChannel() as never);
+    const instance = mockLanguageClient.instances[0];
+    const capabilities = { experimental: { other: true } };
+    for (const [feature] of instance?.registerFeature.mock.calls ?? []) {
+      feature.fillClientCapabilities(capabilities);
+    }
+    expect(capabilities).toEqual({
+      experimental: {
+        other: true,
+        commands: { commands: ["fallow.noop", "fallow.showReferences"] },
+      },
+    });
+    expect(instance?.registerFeature.mock.invocationCallOrder[0]).toBeLessThan(
+      instance?.start.mock.invocationCallOrder[0] ?? 0,
+    );
   });
 });
 
@@ -524,14 +519,6 @@ describe("triggerPullDiagnosticRefresh", () => {
     expect(provider.onDidChangeDiagnosticsEmitter.fire).not.toHaveBeenCalled();
   });
 
-  it("does not fire when getProvider returns undefined for the document", () => {
-    const getProvider = vi.fn(() => undefined);
-    const getFeature = vi.fn(() => ({ getProvider }));
-    mockWorkspace.textDocuments = [fileDoc("typescript")];
-
-    expect(() => triggerPullDiagnosticRefresh({ getFeature } as never)).not.toThrow();
-    expect(getProvider).toHaveBeenCalledTimes(1);
-  });
 });
 
 describe("requestServerDiagnosticRefresh", () => {

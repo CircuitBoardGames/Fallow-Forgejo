@@ -8,13 +8,14 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::resolve::ResolvedModule;
 use fallow_types::discover::FileId;
-use fallow_types::extract::{ImportedName, SemanticFact, VisibilityTag};
+use fallow_types::extract::{ImportedName, SemanticFact};
 
+use super::namespace_escapes::{NamespaceEscape, NamespaceEscapeReason};
 use super::types::{
     ExportSymbol, ReExportEdge, ReferenceKind, ReferencePathId, ReferencePathInterner,
     SymbolReference,
 };
-use super::{ExportNamespace, ImportedSymbol, ModuleNode};
+use super::{ExportNamespace, ImportedNameRef, ImportedSymbolRef, ModuleNode};
 
 use super::build::{ExportNameIndex, is_css_module_path};
 
@@ -54,6 +55,7 @@ pub(super) struct AttachContext<'a> {
     pub(super) entry_point_ids: &'a FxHashSet<FileId>,
     pub(super) export_index: &'a ExportNameIndex,
     pub(super) effective_exports: &'a super::effective_exports::EffectiveExportIndex,
+    pub(super) forward_only: &'a ForwardOnlyImportBindings<'a>,
     pub(super) dedup: &'a mut ReferenceDedup,
     /// Targets whose whole namespace object a consumer observed in this pass
     /// (issues #2357, #2372, #2373): every site that credits all exports of a
@@ -103,6 +105,7 @@ impl AttachContext<'_> {
             entry_point_ids: self.entry_point_ids,
             export_index: self.export_index,
             effective_exports: self.effective_exports,
+            forward_only: self.forward_only,
             dedup: self.dedup,
             whole_module_targets: self.whole_module_targets,
         }
@@ -114,6 +117,7 @@ pub(super) struct ReferenceSite {
     from_file: FileId,
     import_span: oxc_span::Span,
     path: Option<ReferencePathId>,
+    decorator_metadata: Option<super::MetadataEmit>,
 }
 
 impl ReferenceSite {
@@ -126,19 +130,21 @@ impl ReferenceSite {
             from_file,
             import_span,
             path,
+            decorator_metadata: None,
         }
     }
 
     fn from_symbol(
         source_id: FileId,
         target_id: FileId,
-        symbol: &ImportedSymbol,
+        symbol: &ImportedSymbolRef<'_>,
         reference_paths: &mut ReferencePathInterner,
     ) -> Self {
         Self {
             from_file: source_id,
             import_span: symbol.import_span,
             path: reference_paths.direct(target_id, symbol.mechanism),
+            decorator_metadata: symbol.decorator_metadata(),
         }
     }
 }
@@ -148,24 +154,117 @@ impl ReferenceSite {
 /// Returns `true` if the binding should be skipped (unused).
 fn is_unused_import_binding(
     sym_local_name: &str,
-    sym_imported_name: &ImportedName,
+    sym_imported_name: ImportedNameRef<'_>,
     source_mod: Option<&&ResolvedModule>,
 ) -> bool {
     !sym_local_name.is_empty()
-        && !matches!(sym_imported_name, ImportedName::SideEffect)
+        && !matches!(sym_imported_name, ImportedNameRef::SideEffect)
         && source_mod.is_some_and(|m| m.unused_import_bindings.contains(sym_local_name))
 }
 
+/// Per module, the import bindings that the module only re-exports with a
+/// local `export { x }` (`SemanticFact::ForwardOnlyImportBinding`).
+///
+/// The re-export edge carries the credit to the source export, so such an
+/// import must not add a reference of its own while nothing uses the
+/// re-export: nothing in the module reads the binding (issue #6694). The sets are built once per graph build,
+/// because every import symbol of a module asks.
+#[derive(Default)]
+pub(in crate::graph) struct ForwardOnlyImportBindings<'a> {
+    by_module: FxHashMap<FileId, FxHashSet<&'a str>>,
+    sites: FxHashMap<FileId, Vec<ForwardedImportSite<'a>>>,
+}
+
+/// The import statement of one forward-only binding.
+struct ForwardedImportSite<'a> {
+    target: FileId,
+    imported_name: ImportedName<&'a str>,
+    span: oxc_span::Span,
+}
+
+impl<'a> ForwardOnlyImportBindings<'a> {
+    pub(in crate::graph) fn build(module_by_id: &FxHashMap<FileId, &'a ResolvedModule>) -> Self {
+        let mut by_module: FxHashMap<FileId, FxHashSet<&'a str>> = FxHashMap::default();
+        let mut sites: FxHashMap<FileId, Vec<ForwardedImportSite<'a>>> = FxHashMap::default();
+        // A module without a re-export forwards nothing.
+        for (file_id, module) in module_by_id
+            .iter()
+            .filter(|(_, module)| !module.re_exports.is_empty())
+        {
+            let names: FxHashSet<&'a str> = module
+                .semantic_facts
+                .iter()
+                .filter_map(|fact| match fact {
+                    SemanticFact::ForwardOnlyImportBinding(binding) => {
+                        Some(binding.local_name.as_str())
+                    }
+                    _ => None,
+                })
+                .collect();
+            if names.is_empty() {
+                continue;
+            }
+            let module_sites: Vec<ForwardedImportSite<'a>> = module
+                .resolved_imports
+                .iter()
+                .filter(|import| names.contains(import.info.local_name()))
+                .filter_map(|import| {
+                    Some(ForwardedImportSite {
+                        target: import.target.internal_file_id()?,
+                        imported_name: import.info.imported_name(),
+                        span: import.info.span,
+                    })
+                })
+                .collect();
+            sites.insert(*file_id, module_sites);
+            by_module.insert(*file_id, names);
+        }
+        Self { by_module, sites }
+    }
+
+    pub(in crate::graph) fn contains(&self, file_id: FileId, local_name: &str) -> bool {
+        !local_name.is_empty()
+            && self
+                .by_module
+                .get(&file_id)
+                .is_some_and(|names| names.contains(local_name))
+    }
+
+    /// The import of `forwarder` that its re-export of `imported_name` from
+    /// `source` forwards: the span of the import and its reference kind.
+    pub(in crate::graph) fn forwarded_import(
+        &self,
+        forwarder: FileId,
+        source: FileId,
+        imported_name: &str,
+    ) -> Option<(oxc_span::Span, ReferenceKind)> {
+        self.sites.get(&forwarder)?.iter().find_map(|site| {
+            if site.target != source {
+                return None;
+            }
+            match site.imported_name {
+                ImportedName::Named(name) if name == imported_name => {
+                    Some((site.span, ReferenceKind::NamedImport))
+                }
+                ImportedName::Default if imported_name == "default" => {
+                    Some((site.span, ReferenceKind::DefaultImport))
+                }
+                _ => None,
+            }
+        })
+    }
+}
+
 fn ambient_star_observes_namespace_object(
-    sym: &ImportedSymbol,
+    sym: &ImportedSymbolRef<'_>,
     source_mod: Option<&&ResolvedModule>,
 ) -> bool {
     source_mod.is_some_and(|module| {
         module.resolved_imports.iter().any(|import| {
             import.info.span == sym.import_span
-                && import.info.local_name.is_empty()
+                && import.info.local_name().is_empty()
                 && import.info.is_type_only
-                && matches!(import.info.imported_name, ImportedName::Default)
+                && matches!(import.info.imported_name(), ImportedName::Default)
         })
     })
 }
@@ -189,15 +288,13 @@ fn default_import_has_whole_object_use(module: &ResolvedModule, local_name: &str
 
 /// Extract member access names for a given local variable from a resolved module.
 fn extract_accessed_members(source_mod: Option<&&ResolvedModule>, local_name: &str) -> Vec<String> {
-    source_mod
-        .map(|m| {
-            m.member_accesses
-                .iter()
-                .filter(|ma| ma.object == local_name)
-                .map(|ma| ma.member.clone())
-                .collect()
-        })
-        .unwrap_or_default()
+    source_mod.map_or_default(|m| {
+        m.member_accesses
+            .iter()
+            .filter(|ma| ma.object == local_name)
+            .map(|ma| ma.member.clone())
+            .collect()
+    })
 }
 
 /// Mark every export slot of the target, `default` included, as referenced
@@ -225,7 +322,7 @@ fn mark_exports_referenced_at_site(
 ) {
     for idx in 0..exports.len() {
         let name = match &exports[idx].name {
-            fallow_types::extract::ExportName::Named(name) => name.as_str(),
+            fallow_types::extract::ExportName::Named(name) => name,
             fallow_types::extract::ExportName::Default if include_default => "default",
             fallow_types::extract::ExportName::Default => continue,
         };
@@ -301,6 +398,9 @@ fn attach_reference(
                 kind,
                 namespace,
                 import_span: site.import_span,
+                decorator_metadata: site
+                    .decorator_metadata
+                    .filter(|_| namespace == ExportNamespace::Type),
             },
             site.path,
         );
@@ -357,7 +457,7 @@ pub(super) fn create_synthetic_exports_for_star_re_exports_at_site(
     found_members: &FxHashSet<String>,
     namespace: ExportNamespace,
 ) {
-    let has_star_re_exports = re_exports.iter().any(|re| re.exported_name == "*");
+    let has_star_re_exports = re_exports.iter().any(|re| re.exports_star());
     if !has_star_re_exports {
         return;
     }
@@ -376,31 +476,64 @@ pub(super) fn create_synthetic_exports_for_star_re_exports_at_site(
                         kind: ReferenceKind::NamespaceImport,
                         namespace,
                         import_span: site.import_span,
+                        decorator_metadata: None,
                     },
                     site.path,
                 );
             }
             continue;
         }
-        exports.push(ExportSymbol {
-            name: fallow_types::extract::ExportName::Named(member.clone()),
-            is_type_only: namespace == ExportNamespace::Type,
-            is_side_effect_used: false,
-            visibility: VisibilityTag::None,
-            expected_unused_reason: None,
-            span: oxc_span::Span::new(0, 0),
-            references: vec![SymbolReference {
+        let mut export = ExportSymbol::new(
+            fallow_types::extract::ExportName::Named(member.clone()),
+            namespace == ExportNamespace::Type,
+            oxc_span::Span::new(0, 0),
+        );
+        export.push_reference(
+            SymbolReference {
                 from_file: site.from_file,
                 kind: ReferenceKind::NamespaceImport,
                 namespace,
                 import_span: site.import_span,
-            }],
-            reference_paths: site.path.map(|path| vec![Some(path)]).unwrap_or_default(),
-            members: Vec::new(),
-            deprecated: false,
-            deprecated_reason: None,
-        });
+                decorator_metadata: None,
+            },
+            site.path,
+        );
+        exports.push(export);
     }
+}
+
+/// Add `default` to the members that the code reads when the module forwards
+/// its default as the module object: each read then goes through that default.
+fn with_forwarded_default(module: &ModuleNode, mut members: Vec<String>) -> Vec<String> {
+    if !members.is_empty() && module.forwards_default_as_module_object() {
+        members.push("default".to_string());
+    }
+    members
+}
+
+fn has_namespace_object_alias(module: &ResolvedModule, local_name: &str) -> bool {
+    module
+        .namespace_object_aliases
+        .iter()
+        .any(|alias| alias.namespace_local == local_name)
+}
+
+fn records_whole_object_use(module: &ResolvedModule, local_name: &str) -> bool {
+    module
+        .whole_object_uses
+        .iter()
+        .any(|name| name == local_name)
+}
+
+/// Whether the code reads `ns.default` of a CommonJS module. That value can be
+/// the module object, so the code can read each export through it.
+fn reads_cjs_module_object(
+    module: &ModuleNode,
+    read_members: &[String],
+    ctx: &AttachContext<'_>,
+) -> bool {
+    read_members.iter().any(|member| member == "default")
+        && ctx.effective_exports.defaults_to_module_object(module)
 }
 
 /// Handle namespace import narrowing for `import * as ns from './x'`.
@@ -415,17 +548,11 @@ fn narrow_namespace_references(
     ctx: &mut AttachContext<'_>,
 ) {
     let source_mod = ctx.module_by_id.get(&site.from_file);
-    let mut accessed_members = extract_accessed_members(source_mod, sym_local_name);
-    if !accessed_members.is_empty() && module.forwards_default_as_module_object() {
-        accessed_members.push("default".to_string());
-    }
+    let read_members = extract_accessed_members(source_mod, sym_local_name);
+    let accessed_members = with_forwarded_default(module, read_members.clone());
 
-    let is_whole_object = source_mod.is_some_and(|module| {
-        module
-            .whole_object_uses
-            .iter()
-            .any(|name| name == sym_local_name)
-    });
+    let is_whole_object = reads_cjs_module_object(module, &read_members, ctx)
+        || source_mod.is_some_and(|module| records_whole_object_use(module, sym_local_name));
 
     // `export { ns }` hands the namespace object itself to consumers the graph
     // cannot enumerate, on an entry point as much as on any other module: the
@@ -433,7 +560,7 @@ fn narrow_namespace_references(
     let is_re_exported = source_mod.is_some_and(|m| {
         m.exports
             .iter()
-            .any(|e| e.local_name.as_deref() == Some(sym_local_name))
+            .any(|e| e.local_name() == Some(sym_local_name))
     });
     let namespaces = if is_re_exported && namespaces.1 {
         (true, true)
@@ -459,16 +586,23 @@ fn narrow_namespace_references(
     // exported under its own name.
     let observes_whole_module = is_whole_object
         || (!is_entry_with_no_access && (accessed_members.is_empty() || is_re_exported));
-    let is_alias_source = || {
-        source_mod.is_some_and(|m| {
-            m.namespace_object_aliases
-                .iter()
-                .any(|alias| alias.namespace_local == sym_local_name)
-        })
-    };
+    let is_alias_source =
+        || source_mod.is_some_and(|m| has_namespace_object_alias(m, sym_local_name));
     if observes_whole_module && (is_whole_object || is_re_exported || !is_alias_source()) {
         ctx.observe_whole_namespace_object(module.file_id);
     }
+    record_namespace_escape(
+        module.file_id,
+        site,
+        sym_local_name,
+        EscapeShape {
+            gets_full_credit: observes_whole_module && (namespaces.0 || namespaces.1),
+            is_whole_object,
+            is_re_exported,
+        },
+        &read_members,
+        ctx,
+    );
 
     for (namespace, is_used) in [
         (ExportNamespace::Type, namespaces.0),
@@ -506,6 +640,47 @@ fn narrow_namespace_references(
     }
 }
 
+/// How a namespace binding that gets the full credit is used.
+#[derive(Clone, Copy)]
+struct EscapeShape {
+    /// The site credits every export in at least one namespace lane.
+    gets_full_credit: bool,
+    is_whole_object: bool,
+    is_re_exported: bool,
+}
+
+/// Record the namespace binding of `site` as an escape of `target`.
+///
+/// `read_members` holds the members that the code reads by name. The full
+/// credit does not hide them.
+fn record_namespace_escape(
+    target: FileId,
+    site: ReferenceSite,
+    local_name: &str,
+    shape: EscapeShape,
+    read_members: &[String],
+    ctx: &mut AttachContext<'_>,
+) {
+    if !shape.gets_full_credit {
+        return;
+    }
+    let reason = if shape.is_whole_object {
+        NamespaceEscapeReason::WholeObjectUse
+    } else if shape.is_re_exported {
+        NamespaceEscapeReason::ReExportedBinding
+    } else {
+        NamespaceEscapeReason::NoMemberRead
+    };
+    ctx.whole_module_targets.record_escape(NamespaceEscape {
+        consumer: site.from_file,
+        import_span: site.import_span,
+        local_name: local_name.to_string(),
+        target,
+        reason,
+        read_members: read_members.to_vec(),
+    });
+}
+
 /// Handle CSS Module default-import narrowing.
 ///
 /// `import styles from './Button.module.css'` — member accesses like `styles.primary`
@@ -520,10 +695,7 @@ fn narrow_css_module_references(
 ) {
     let source_mod = ctx.module_by_id.get(&site.from_file);
     let is_whole_object = source_mod.is_some_and(|module| {
-        module
-            .whole_object_uses
-            .iter()
-            .any(|name| name == sym_local_name)
+        records_whole_object_use(module, sym_local_name)
             || default_import_has_whole_object_use(module, sym_local_name)
     });
     let accessed_members = extract_accessed_members(source_mod, sym_local_name);
@@ -543,13 +715,74 @@ fn narrow_css_module_references(
     }
 }
 
+/// Whether the semantic pass saw the whole value of `local_name` leave the
+/// code that the analysis can follow.
+fn has_whole_value_escape(module: &ResolvedModule, local_name: &str) -> bool {
+    module.semantic_facts.iter().any(|fact| {
+        matches!(
+            fact,
+            SemanticFact::NamespaceMemberUse(member_use)
+                if member_use.whole
+                    && member_use.path.is_empty()
+                    && member_use.object == local_name
+        )
+    })
+}
+
+/// Credit the named exports behind a default import of a CommonJS module.
+///
+/// `import e from './e.cjs'` binds the module object, so `e.a` reads the
+/// export `a`. An import without a local name (`(await import('./e.cjs')).default`)
+/// and a binding that escapes can read each export.
+fn narrow_cjs_default_references(
+    module: &mut ModuleNode,
+    site: ReferenceSite,
+    sym_local_name: &str,
+    ctx: &mut AttachContext<'_>,
+) {
+    let source_mod = ctx.module_by_id.get(&site.from_file);
+    let accessed_members = extract_accessed_members(source_mod, sym_local_name);
+    let is_whole_object = sym_local_name.is_empty()
+        || accessed_members.is_empty()
+        || source_mod.is_some_and(|source| {
+            records_whole_object_use(source, sym_local_name)
+                || default_import_has_whole_object_use(source, sym_local_name)
+                || has_whole_value_escape(source, sym_local_name)
+        });
+    if is_whole_object {
+        ctx.observe_whole_namespace_object(module.file_id);
+    }
+    let mut mark = NamespaceMarkContext {
+        module_id: module.file_id,
+        site,
+        kind: ReferenceKind::DefaultImport,
+        namespace: ExportNamespace::Value,
+        effective_exports: ctx.effective_exports,
+        dedup: ctx.dedup,
+    };
+    if is_whole_object {
+        mark_all_exports_referenced_at_site(&mut module.exports, &mut mark);
+        return;
+    }
+    let found_members =
+        mark_member_exports_referenced_at_site(&mut module.exports, &accessed_members, &mut mark);
+    create_synthetic_exports_for_star_re_exports_at_site(
+        &mut module.exports,
+        &module.re_exports,
+        site,
+        &accessed_members,
+        &found_members,
+        ExportNamespace::Value,
+    );
+}
+
 /// Determine the `ReferenceKind` for an imported name.
-const fn reference_kind_for(imported_name: &ImportedName) -> ReferenceKind {
+const fn reference_kind_for(imported_name: ImportedNameRef<'_>) -> ReferenceKind {
     match imported_name {
-        ImportedName::Named(_) => ReferenceKind::NamedImport,
-        ImportedName::Default => ReferenceKind::DefaultImport,
-        ImportedName::Namespace => ReferenceKind::NamespaceImport,
-        ImportedName::SideEffect => ReferenceKind::SideEffectImport,
+        ImportedNameRef::Named(_) => ReferenceKind::NamedImport,
+        ImportedNameRef::Default => ReferenceKind::DefaultImport,
+        ImportedNameRef::Namespace => ReferenceKind::NamespaceImport,
+        ImportedNameRef::SideEffect => ReferenceKind::SideEffectImport,
     }
 }
 
@@ -574,8 +807,8 @@ fn import_binding_has_value_usage(source_mod: Option<&&ResolvedModule>, local_na
 fn attach_direct_export_references(
     target_module: &mut ModuleNode,
     site: ReferenceSite,
-    sym: &ImportedSymbol,
-    target_name: &ImportedName,
+    sym: &ImportedSymbolRef<'_>,
+    target_name: ImportedNameRef<'_>,
     ref_kind: ReferenceKind,
     ctx: AttachContext<'_>,
 ) {
@@ -606,9 +839,9 @@ fn attach_direct_export_references(
 
     let usage = desired_import_namespaces(sym, source_mod);
     let imported_name = match target_name {
-        ImportedName::Named(name) => name.as_str(),
-        ImportedName::Default => "default",
-        ImportedName::Namespace | ImportedName::SideEffect => return,
+        ImportedNameRef::Named(name) => name,
+        ImportedNameRef::Default => "default",
+        ImportedNameRef::Namespace | ImportedNameRef::SideEffect => return,
     };
     let (uses_type, uses_value) = resolved_import_namespaces(
         usage,
@@ -623,14 +856,21 @@ fn attach_direct_export_references(
         if !should_attach {
             continue;
         }
-        let super::EffectiveExportResolution::Unique(binding) =
+        let resolution = if sym.is_augmentation {
+            effective_exports.resolve_declared_type(target_module.file_id, imported_name)
+        } else {
             effective_exports.resolve(target_module.file_id, imported_name, namespace)
-        else {
+        };
+        let super::EffectiveExportResolution::Unique(binding) = resolution else {
             continue;
         };
         let indices: &[usize] =
             if binding.origin_file() != target_module.file_id || binding.origin_slot().is_none() {
                 matching_exports
+            } else if sym.is_augmentation {
+                // The augmentation merges into the type declarations only, not
+                // into a value of the same name in their declaration group.
+                &type_exports
             } else if namespace == ExportNamespace::Type
                 && !effective_exports
                     .declaration_group_slots(binding)
@@ -683,7 +923,7 @@ impl ImportNamespaceUse {
 /// `export type *` spelling (issue #2375) forwards the same names with every
 /// value meaning erased, so it stays in type space with the rest.
 fn desired_import_namespaces(
-    sym: &ImportedSymbol,
+    sym: &ImportedSymbolRef<'_>,
     source_mod: Option<&&ResolvedModule>,
 ) -> ImportNamespaceUse {
     if sym.is_type_only {
@@ -693,8 +933,8 @@ fn desired_import_namespaces(
             classified: true,
         };
     }
-    let uses_type = import_binding_has_type_usage(source_mod, &sym.local_name);
-    let uses_value = import_binding_has_value_usage(source_mod, &sym.local_name);
+    let uses_type = import_binding_has_type_usage(source_mod, sym.local_name);
+    let uses_value = import_binding_has_value_usage(source_mod, sym.local_name);
     if uses_type || uses_value {
         return ImportNamespaceUse {
             uses_type,
@@ -740,10 +980,10 @@ fn resolved_import_namespaces(
 /// (issue #3392). A name that the module exports itself resolves directly.
 fn reads_member_of_forwarded_default(
     target_module: &ModuleNode,
-    imported_name: &ImportedName,
+    imported_name: ImportedNameRef<'_>,
     ctx: &AttachContext<'_>,
 ) -> bool {
-    matches!(imported_name, ImportedName::Named(name) if name != "default")
+    matches!(imported_name, ImportedNameRef::Named(name) if name != "default")
         && target_module.forwards_default_as_module_object()
         && ctx.export_index.matches(imported_name).is_empty()
 }
@@ -754,20 +994,24 @@ fn reads_member_of_forwarded_default(
 pub(super) fn attach_symbol_reference(
     target_module: &mut ModuleNode,
     source_id: FileId,
-    sym: &ImportedSymbol,
+    sym: &ImportedSymbolRef<'_>,
     reference_paths: &mut ReferencePathInterner,
     mut ctx: AttachContext<'_>,
 ) {
-    let ref_kind = reference_kind_for(&sym.imported_name);
+    let ref_kind = reference_kind_for(sym.imported_name);
     let source_mod = ctx.module_by_id.get(&source_id);
 
-    if is_unused_import_binding(&sym.local_name, &sym.imported_name, source_mod) {
+    if is_unused_import_binding(sym.local_name, sym.imported_name, source_mod)
+        || ctx.forward_only.contains(source_id, sym.local_name)
+    {
         return;
     }
 
     let site = ReferenceSite::from_symbol(source_id, target_module.file_id, sym, reference_paths);
-    let is_default_import = matches!(sym.imported_name, ImportedName::Default)
-        || matches!(&sym.imported_name, ImportedName::Named(name) if name == "default");
+    let is_default_import = matches!(
+        sym.imported_name,
+        ImportedNameRef::Default | ImportedNameRef::Named("default")
+    );
     let narrows_default_object_map = is_default_import
         && !sym.local_name.is_empty()
         && ctx
@@ -779,23 +1023,23 @@ pub(super) fn attach_symbol_reference(
             target_module,
             site,
             sym,
-            &sym.imported_name,
+            sym.imported_name,
             ref_kind,
             ctx.reborrow(),
         );
     }
-    if reads_member_of_forwarded_default(target_module, &sym.imported_name, &ctx) {
+    if reads_member_of_forwarded_default(target_module, sym.imported_name, &ctx) {
         attach_direct_export_references(
             target_module,
             site,
             sym,
-            &ImportedName::Default,
+            ImportedNameRef::Default,
             ref_kind,
             ctx.reborrow(),
         );
     }
 
-    if matches!(sym.imported_name, ImportedName::Namespace) {
+    if matches!(sym.imported_name, ImportedNameRef::Namespace) {
         if sym.local_name.is_empty() {
             // A runtime whole-module edge (a dynamic-import pattern) hands the
             // consumer the module namespace object, `default` included. The
@@ -847,7 +1091,7 @@ pub(super) fn attach_symbol_reference(
             narrow_namespace_references(
                 target_module,
                 site,
-                &sym.local_name,
+                sym.local_name,
                 desired_import_namespaces(sym, source_mod).namespaces(),
                 &mut ctx,
             );
@@ -855,6 +1099,12 @@ pub(super) fn attach_symbol_reference(
     }
 
     if is_default_import
+        && ctx
+            .effective_exports
+            .defaults_to_module_object(target_module)
+    {
+        narrow_cjs_default_references(target_module, site, sym.local_name, &mut ctx);
+    } else if is_default_import
         && !sym.local_name.is_empty()
         && (is_css_module_path(&target_module.path) || narrows_default_object_map)
     {
@@ -862,1508 +1112,12 @@ pub(super) fn attach_symbol_reference(
             &mut target_module.exports,
             target_module.file_id,
             site,
-            &sym.local_name,
+            sym.local_name,
             &mut ctx,
         );
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::resolve::{ResolveResult, ResolvedImport, ResolvedModule};
-    use fallow_types::discover::{DiscoveredFile, FileId};
-    use fallow_types::extract::{
-        ExportInfo, ExportName, ImportInfo, ModuleLoadMechanism, VisibilityTag,
-    };
-
-    use super::super::ModuleGraph;
-    use super::super::effective_exports::EffectiveExportIndex;
-
-    const TARGET: FileId = FileId(9);
-
-    /// Build the effective export index for a target module that declares
-    /// `exports` in the same slot order.
-    fn target_export_index(exports: &[ExportSymbol]) -> EffectiveExportIndex {
-        let infos: Vec<ExportInfo> = exports
-            .iter()
-            .map(|export| ExportInfo {
-                name: export.name.clone(),
-                local_name: Some(export.name.to_string()),
-                is_type_only: export.is_type_only,
-                is_side_effect_used: false,
-                visibility: VisibilityTag::None,
-                expected_unused_reason: None,
-                span: export.span,
-                members: Vec::new(),
-                super_class: None,
-                deprecated: false,
-                deprecated_reason: None,
-            })
-            .collect();
-        EffectiveExportIndex::build(&[ResolvedModule {
-            file_id: TARGET,
-            exports: infos.into(),
-            ..Default::default()
-        }])
-    }
-
-    fn namespace_site(
-        source_id: FileId,
-        reference_paths: &mut ReferencePathInterner,
-    ) -> ReferenceSite {
-        ReferenceSite::exact(
-            source_id,
-            oxc_span::Span::new(0, 10),
-            reference_paths.direct(TARGET, ModuleLoadMechanism::EsModule),
-        )
-    }
-
-    /// Run the production whole-namespace marker for a value namespace import.
-    fn mark_all(
-        exports: &mut [ExportSymbol],
-        source_id: FileId,
-        reference_paths: &mut ReferencePathInterner,
-    ) {
-        let index = target_export_index(exports);
-        let mut dedup = ReferenceDedup::default();
-        let mut context = NamespaceMarkContext {
-            module_id: TARGET,
-            site: namespace_site(source_id, reference_paths),
-            kind: ReferenceKind::NamespaceImport,
-            namespace: ExportNamespace::Value,
-            effective_exports: &index,
-            dedup: &mut dedup,
-        };
-        mark_all_exports_referenced_at_site(exports, &mut context);
-    }
-
-    /// Run the production member marker for a value namespace import.
-    fn mark_members(
-        exports: &mut [ExportSymbol],
-        source_id: FileId,
-        accessed: &[String],
-        reference_paths: &mut ReferencePathInterner,
-    ) -> FxHashSet<String> {
-        let index = target_export_index(exports);
-        let mut dedup = ReferenceDedup::default();
-        let mut context = NamespaceMarkContext {
-            module_id: TARGET,
-            site: namespace_site(source_id, reference_paths),
-            kind: ReferenceKind::NamespaceImport,
-            namespace: ExportNamespace::Value,
-            effective_exports: &index,
-            dedup: &mut dedup,
-        };
-        mark_member_exports_referenced_at_site(exports, accessed, &mut context)
-    }
-
-    fn create_synthetic(
-        exports: &mut Vec<ExportSymbol>,
-        re_exports: &[ReExportEdge],
-        accessed: &[String],
-        found: &FxHashSet<String>,
-    ) {
-        create_synthetic_exports_for_star_re_exports_at_site(
-            exports,
-            re_exports,
-            ReferenceSite::exact(FileId(0), oxc_span::Span::new(0, 10), None),
-            accessed,
-            found,
-            ExportNamespace::Value,
-        );
-    }
-
-    #[test]
-    fn is_unused_binding_true() {
-        let resolved = ResolvedModule {
-            path: std::path::PathBuf::from("/project/entry.ts"),
-            unused_import_bindings: FxHashSet::from_iter(["unusedVar".to_string()]),
-            type_referenced_import_bindings: vec![],
-            value_referenced_import_bindings: vec![],
-            ..Default::default()
-        };
-        assert!(is_unused_import_binding(
-            "unusedVar",
-            &ImportedName::Named("x".to_string()),
-            Some(&&resolved),
-        ));
-    }
-
-    #[test]
-    fn is_unused_binding_false_when_used() {
-        let resolved = ResolvedModule {
-            path: std::path::PathBuf::from("/project/entry.ts"),
-            unused_import_bindings: FxHashSet::from_iter(["otherVar".to_string()]),
-            type_referenced_import_bindings: vec![],
-            value_referenced_import_bindings: vec![],
-            ..Default::default()
-        };
-        assert!(!is_unused_import_binding(
-            "usedVar",
-            &ImportedName::Named("x".to_string()),
-            Some(&&resolved),
-        ));
-    }
-
-    #[test]
-    fn is_unused_binding_false_for_side_effect() {
-        let resolved = ResolvedModule {
-            path: std::path::PathBuf::from("/project/entry.ts"),
-            unused_import_bindings: FxHashSet::from_iter(["x".to_string()]),
-            type_referenced_import_bindings: vec![],
-            value_referenced_import_bindings: vec![],
-            ..Default::default()
-        };
-        assert!(!is_unused_import_binding(
-            "x",
-            &ImportedName::SideEffect,
-            Some(&&resolved),
-        ));
-    }
-
-    #[test]
-    fn is_unused_binding_false_for_empty_local_name() {
-        let resolved = ResolvedModule {
-            path: std::path::PathBuf::from("/project/entry.ts"),
-            ..Default::default()
-        };
-        assert!(!is_unused_import_binding(
-            "",
-            &ImportedName::Named("x".to_string()),
-            Some(&&resolved),
-        ));
-    }
-
-    #[test]
-    fn is_unused_binding_false_for_no_source_module() {
-        assert!(!is_unused_import_binding(
-            "x",
-            &ImportedName::Named("x".to_string()),
-            None,
-        ));
-    }
-
-    #[test]
-    fn extract_accessed_members_found() {
-        let resolved = ResolvedModule {
-            path: std::path::PathBuf::from("/project/entry.ts"),
-            member_accesses: vec![
-                fallow_types::extract::MemberAccess {
-                    object: "ns".to_string(),
-                    member: "foo".to_string(),
-                },
-                fallow_types::extract::MemberAccess {
-                    object: "ns".to_string(),
-                    member: "bar".to_string(),
-                },
-                fallow_types::extract::MemberAccess {
-                    object: "other".to_string(),
-                    member: "baz".to_string(),
-                },
-            ]
-            .into(),
-            ..Default::default()
-        };
-        let members = extract_accessed_members(Some(&&resolved), "ns");
-        assert_eq!(members, vec!["foo".to_string(), "bar".to_string()]);
-    }
-
-    #[test]
-    fn extract_accessed_members_none_module() {
-        let members = extract_accessed_members(None, "ns");
-        assert!(members.is_empty());
-    }
-
-    #[test]
-    fn mark_all_exports_referenced_adds_refs() {
-        let mut reference_paths = ReferencePathInterner::default();
-        let mut exports = vec![
-            ExportSymbol {
-                name: ExportName::Named("a".to_string()),
-                is_type_only: false,
-                is_side_effect_used: false,
-                visibility: VisibilityTag::None,
-                expected_unused_reason: None,
-                span: oxc_span::Span::new(0, 5),
-                references: Vec::new(),
-                reference_paths: Vec::new(),
-                members: Vec::new(),
-                deprecated: false,
-                deprecated_reason: None,
-            },
-            ExportSymbol {
-                name: ExportName::Named("b".to_string()),
-                is_type_only: false,
-                is_side_effect_used: false,
-                visibility: VisibilityTag::None,
-                expected_unused_reason: None,
-                span: oxc_span::Span::new(10, 15),
-                references: Vec::new(),
-                reference_paths: Vec::new(),
-                members: Vec::new(),
-                deprecated: false,
-                deprecated_reason: None,
-            },
-        ];
-        mark_all(&mut exports, FileId(5), &mut reference_paths);
-        assert_eq!(exports[0].references.len(), 1);
-        assert_eq!(exports[0].references[0].from_file, FileId(5));
-        assert_eq!(exports[1].references.len(), 1);
-    }
-
-    #[test]
-    fn mark_all_exports_referenced_deduplicates() {
-        let mut reference_paths = ReferencePathInterner::default();
-        let mut exports = vec![ExportSymbol {
-            name: ExportName::Named("a".to_string()),
-            is_type_only: false,
-            is_side_effect_used: false,
-            visibility: VisibilityTag::None,
-            expected_unused_reason: None,
-            span: oxc_span::Span::new(0, 5),
-            references: vec![SymbolReference {
-                from_file: FileId(5),
-                kind: ReferenceKind::NamedImport,
-                namespace: ExportNamespace::Value,
-                import_span: oxc_span::Span::new(0, 10),
-            }],
-            reference_paths: vec![reference_paths.direct(TARGET, ModuleLoadMechanism::EsModule)],
-            members: Vec::new(),
-            deprecated: false,
-            deprecated_reason: None,
-        }];
-        mark_all(&mut exports, FileId(5), &mut reference_paths);
-        assert_eq!(exports[0].references.len(), 1);
-    }
-
-    #[test]
-    fn untracked_reference_sites_preserve_distinct_import_spans() {
-        let mut export = ExportSymbol {
-            name: ExportName::Named("a".to_string()),
-            is_type_only: false,
-            is_side_effect_used: false,
-            visibility: VisibilityTag::None,
-            expected_unused_reason: None,
-            span: oxc_span::Span::new(0, 5),
-            references: Vec::new(),
-            reference_paths: Vec::new(),
-            members: Vec::new(),
-            deprecated: false,
-            deprecated_reason: None,
-        };
-
-        let mut dedup = ReferenceDedup::default();
-        attach_reference(
-            &mut export,
-            (FileId(9), 0),
-            ReferenceSite::exact(FileId(5), oxc_span::Span::new(0, 10), None),
-            ReferenceKind::NamedImport,
-            ExportNamespace::Value,
-            &mut dedup,
-        );
-        attach_reference(
-            &mut export,
-            (FileId(9), 0),
-            ReferenceSite::exact(FileId(5), oxc_span::Span::new(20, 30), None),
-            ReferenceKind::NamespaceImport,
-            ExportNamespace::Value,
-            &mut dedup,
-        );
-
-        assert_eq!(export.references.len(), 2);
-        assert_eq!(export.references[0].kind, ReferenceKind::NamedImport);
-        assert_eq!(export.references[0].import_span, oxc_span::Span::new(0, 10));
-        assert_eq!(export.references[1].kind, ReferenceKind::NamespaceImport);
-        assert_eq!(
-            export.references[1].import_span,
-            oxc_span::Span::new(20, 30)
-        );
-    }
-
-    #[test]
-    fn attach_reference_dedup_matches_linear_scan_across_threshold() {
-        let mut export = ExportSymbol {
-            name: ExportName::Named("hot".to_string()),
-            is_type_only: false,
-            is_side_effect_used: false,
-            visibility: VisibilityTag::None,
-            expected_unused_reason: None,
-            span: oxc_span::Span::new(0, 5),
-            references: Vec::new(),
-            reference_paths: Vec::new(),
-            members: Vec::new(),
-            deprecated: false,
-            deprecated_reason: None,
-        };
-        let mut dedup = ReferenceDedup::default();
-        let total = u32::try_from(REFERENCE_DEDUP_THRESHOLD * 3).unwrap_or(u32::MAX);
-        for _ in 0..2 {
-            for consumer in 0..total {
-                attach_reference(
-                    &mut export,
-                    (FileId(9), 0),
-                    ReferenceSite::exact(FileId(consumer), oxc_span::Span::new(0, 10), None),
-                    ReferenceKind::NamedImport,
-                    ExportNamespace::Value,
-                    &mut dedup,
-                );
-            }
-        }
-
-        assert_eq!(export.references.len(), total as usize);
-        for (consumer, reference) in export.references.iter().enumerate() {
-            assert_eq!(reference.from_file.0 as usize, consumer);
-        }
-    }
-
-    #[test]
-    fn attach_reference_dedup_seeds_from_existing_references() {
-        let mut export = ExportSymbol {
-            name: ExportName::Named("hot".to_string()),
-            is_type_only: false,
-            is_side_effect_used: false,
-            visibility: VisibilityTag::None,
-            expected_unused_reason: None,
-            span: oxc_span::Span::new(0, 5),
-            references: (0..u32::try_from(REFERENCE_DEDUP_THRESHOLD).unwrap_or(u32::MAX))
-                .map(|consumer| SymbolReference {
-                    from_file: FileId(consumer),
-                    kind: ReferenceKind::NamedImport,
-                    namespace: ExportNamespace::Value,
-                    import_span: oxc_span::Span::new(0, 10),
-                })
-                .collect(),
-            reference_paths: Vec::new(),
-            members: Vec::new(),
-            deprecated: false,
-            deprecated_reason: None,
-        };
-
-        let mut dedup = ReferenceDedup::default();
-        attach_reference(
-            &mut export,
-            (FileId(9), 0),
-            ReferenceSite::exact(FileId(0), oxc_span::Span::new(0, 10), None),
-            ReferenceKind::NamedImport,
-            ExportNamespace::Value,
-            &mut dedup,
-        );
-        assert_eq!(export.references.len(), REFERENCE_DEDUP_THRESHOLD);
-
-        attach_reference(
-            &mut export,
-            (FileId(9), 0),
-            ReferenceSite::exact(FileId(999), oxc_span::Span::new(0, 10), None),
-            ReferenceKind::NamedImport,
-            ExportNamespace::Value,
-            &mut dedup,
-        );
-        assert_eq!(export.references.len(), REFERENCE_DEDUP_THRESHOLD + 1);
-    }
-
-    #[test]
-    fn mark_member_exports_referenced_only_accessed() {
-        let mut reference_paths = ReferencePathInterner::default();
-        let mut exports = vec![
-            ExportSymbol {
-                name: ExportName::Named("foo".to_string()),
-                is_type_only: false,
-                is_side_effect_used: false,
-                visibility: VisibilityTag::None,
-                expected_unused_reason: None,
-                span: oxc_span::Span::new(0, 5),
-                references: Vec::new(),
-                reference_paths: Vec::new(),
-                members: Vec::new(),
-                deprecated: false,
-                deprecated_reason: None,
-            },
-            ExportSymbol {
-                name: ExportName::Named("bar".to_string()),
-                is_type_only: false,
-                is_side_effect_used: false,
-                visibility: VisibilityTag::None,
-                expected_unused_reason: None,
-                span: oxc_span::Span::new(10, 15),
-                references: Vec::new(),
-                reference_paths: Vec::new(),
-                members: Vec::new(),
-                deprecated: false,
-                deprecated_reason: None,
-            },
-        ];
-        let accessed = vec!["foo".to_string()];
-        let found = mark_members(&mut exports, FileId(0), &accessed, &mut reference_paths);
-
-        assert_eq!(exports[0].references.len(), 1);
-        assert!(exports[1].references.is_empty());
-        assert!(found.contains("foo"));
-        assert!(!found.contains("bar"));
-    }
-
-    #[test]
-    fn create_synthetic_exports_with_star_re_export() {
-        let mut exports = vec![ExportSymbol {
-            name: ExportName::Named("existing".to_string()),
-            is_type_only: false,
-            is_side_effect_used: false,
-            visibility: VisibilityTag::None,
-            expected_unused_reason: None,
-            span: oxc_span::Span::new(0, 5),
-            references: Vec::new(),
-            reference_paths: Vec::new(),
-            members: Vec::new(),
-            deprecated: false,
-            deprecated_reason: None,
-        }];
-        let re_exports = vec![ReExportEdge {
-            source_file: FileId(2),
-            imported_name: "*".to_string(),
-            exported_name: "*".to_string(),
-            is_type_only: false,
-            span: oxc_span::Span::default(),
-        }];
-        let accessed = vec!["missing".to_string()];
-        let found = FxHashSet::default(); // nothing found among own exports
-
-        create_synthetic(&mut exports, &re_exports, &accessed, &found);
-
-        assert_eq!(exports.len(), 2);
-        assert_eq!(exports[1].name, ExportName::Named("missing".to_string()));
-        assert_eq!(exports[1].references.len(), 1);
-    }
-
-    #[test]
-    fn create_synthetic_exports_skips_already_found() {
-        let mut exports = Vec::new();
-        let re_exports = vec![ReExportEdge {
-            source_file: FileId(2),
-            imported_name: "*".to_string(),
-            exported_name: "*".to_string(),
-            is_type_only: false,
-            span: oxc_span::Span::default(),
-        }];
-        let accessed = vec!["already".to_string()];
-        let mut found = FxHashSet::default();
-        found.insert("already".to_string());
-
-        create_synthetic(&mut exports, &re_exports, &accessed, &found);
-
-        assert!(
-            exports.is_empty(),
-            "should not create synthetic for already-found members"
-        );
-    }
-
-    #[test]
-    fn create_synthetic_exports_no_star_re_exports() {
-        let mut exports = Vec::new();
-        let re_exports = vec![ReExportEdge {
-            source_file: FileId(2),
-            imported_name: "foo".to_string(),
-            exported_name: "foo".to_string(),
-            is_type_only: false,
-            span: oxc_span::Span::default(),
-        }];
-        let accessed = vec!["missing".to_string()];
-        let found = FxHashSet::default();
-
-        create_synthetic(&mut exports, &re_exports, &accessed, &found);
-
-        assert!(
-            exports.is_empty(),
-            "should not create synthetic without star re-exports"
-        );
-    }
-
-    #[test]
-    fn reference_kind_for_named() {
-        assert_eq!(
-            reference_kind_for(&ImportedName::Named("x".to_string())),
-            ReferenceKind::NamedImport,
-        );
-    }
-
-    #[test]
-    fn reference_kind_for_default() {
-        assert_eq!(
-            reference_kind_for(&ImportedName::Default),
-            ReferenceKind::DefaultImport,
-        );
-    }
-
-    #[test]
-    fn reference_kind_for_namespace() {
-        assert_eq!(
-            reference_kind_for(&ImportedName::Namespace),
-            ReferenceKind::NamespaceImport,
-        );
-    }
-
-    #[test]
-    fn reference_kind_for_side_effect() {
-        assert_eq!(
-            reference_kind_for(&ImportedName::SideEffect),
-            ReferenceKind::SideEffectImport,
-        );
-    }
-
-    #[test]
-    fn attach_ref_skips_unused_binding() {
-        let files = vec![
-            DiscoveredFile {
-                id: FileId(0),
-                path: std::path::PathBuf::from("/project/entry.ts"),
-                size_bytes: 100,
-            },
-            DiscoveredFile {
-                id: FileId(1),
-                path: std::path::PathBuf::from("/project/utils.ts"),
-                size_bytes: 50,
-            },
-        ];
-        let entry_points = vec![fallow_types::discover::EntryPoint {
-            path: std::path::PathBuf::from("/project/entry.ts"),
-            source: fallow_types::discover::EntryPointSource::PackageJsonMain,
-        }];
-        let resolved_modules = vec![
-            ResolvedModule {
-                file_id: FileId(0),
-                path: std::path::PathBuf::from("/project/entry.ts"),
-                resolved_imports: vec![ResolvedImport {
-                    info: fallow_types::extract::ImportInfo {
-                        source: "./utils".to_string(),
-                        imported_name: ImportedName::Named("foo".to_string()),
-                        local_name: "foo".to_string(),
-                        is_type_only: false,
-                        is_type_only_star: false,
-                        from_style: false,
-                        span: oxc_span::Span::new(0, 10),
-                        source_span: oxc_span::Span::default(),
-                    },
-                    target: ResolveResult::InternalModule(FileId(1)),
-                }],
-                unused_import_bindings: FxHashSet::from_iter(["foo".to_string()]),
-                type_referenced_import_bindings: vec![],
-                value_referenced_import_bindings: vec![],
-                ..Default::default()
-            },
-            ResolvedModule {
-                file_id: FileId(1),
-                path: std::path::PathBuf::from("/project/utils.ts"),
-                exports: vec![fallow_types::extract::ExportInfo {
-                    name: ExportName::Named("foo".to_string()),
-                    local_name: Some("foo".to_string()),
-                    is_type_only: false,
-                    visibility: VisibilityTag::None,
-                    expected_unused_reason: None,
-                    span: oxc_span::Span::new(0, 20),
-                    members: vec![],
-                    is_side_effect_used: false,
-                    super_class: None,
-                    deprecated: false,
-                    deprecated_reason: None,
-                }]
-                .into(),
-                ..Default::default()
-            },
-        ];
-        let graph = ModuleGraph::build(&resolved_modules, &entry_points, &files);
-        let foo_export = graph.modules[1]
-            .exports
-            .iter()
-            .find(|e| e.name.to_string() == "foo")
-            .unwrap();
-        assert!(
-            foo_export.references.is_empty(),
-            "unused binding should not create a reference"
-        );
-    }
-
-    #[test]
-    fn attach_ref_namespace_narrows_to_member_accesses() {
-        let files = vec![
-            DiscoveredFile {
-                id: FileId(0),
-                path: std::path::PathBuf::from("/project/entry.ts"),
-                size_bytes: 100,
-            },
-            DiscoveredFile {
-                id: FileId(1),
-                path: std::path::PathBuf::from("/project/utils.ts"),
-                size_bytes: 50,
-            },
-        ];
-        let entry_points = vec![fallow_types::discover::EntryPoint {
-            path: std::path::PathBuf::from("/project/entry.ts"),
-            source: fallow_types::discover::EntryPointSource::PackageJsonMain,
-        }];
-        let resolved_modules = vec![
-            ResolvedModule {
-                file_id: FileId(0),
-                path: std::path::PathBuf::from("/project/entry.ts"),
-                resolved_imports: vec![ResolvedImport {
-                    info: fallow_types::extract::ImportInfo {
-                        source: "./utils".to_string(),
-                        imported_name: ImportedName::Namespace,
-                        local_name: "utils".to_string(),
-                        is_type_only: false,
-                        is_type_only_star: false,
-                        from_style: false,
-                        span: oxc_span::Span::new(0, 10),
-                        source_span: oxc_span::Span::default(),
-                    },
-                    target: ResolveResult::InternalModule(FileId(1)),
-                }],
-                member_accesses: vec![fallow_types::extract::MemberAccess {
-                    object: "utils".to_string(),
-                    member: "foo".to_string(),
-                }]
-                .into(),
-                ..Default::default()
-            },
-            ResolvedModule {
-                file_id: FileId(1),
-                path: std::path::PathBuf::from("/project/utils.ts"),
-                exports: vec![
-                    fallow_types::extract::ExportInfo {
-                        name: ExportName::Named("foo".to_string()),
-                        local_name: Some("foo".to_string()),
-                        is_type_only: false,
-                        visibility: VisibilityTag::None,
-                        expected_unused_reason: None,
-                        span: oxc_span::Span::new(0, 20),
-                        members: vec![],
-                        is_side_effect_used: false,
-                        super_class: None,
-                        deprecated: false,
-                        deprecated_reason: None,
-                    },
-                    fallow_types::extract::ExportInfo {
-                        name: ExportName::Named("bar".to_string()),
-                        local_name: Some("bar".to_string()),
-                        is_type_only: false,
-                        visibility: VisibilityTag::None,
-                        expected_unused_reason: None,
-                        span: oxc_span::Span::new(25, 45),
-                        members: vec![],
-                        is_side_effect_used: false,
-                        super_class: None,
-                        deprecated: false,
-                        deprecated_reason: None,
-                    },
-                ]
-                .into(),
-                ..Default::default()
-            },
-        ];
-        let graph = ModuleGraph::build(&resolved_modules, &entry_points, &files);
-
-        let foo_export = graph.modules[1]
-            .exports
-            .iter()
-            .find(|e| e.name.to_string() == "foo")
-            .unwrap();
-        assert!(
-            !foo_export.references.is_empty(),
-            "foo should be referenced via namespace narrowing"
-        );
-
-        let bar_export = graph.modules[1]
-            .exports
-            .iter()
-            .find(|e| e.name.to_string() == "bar")
-            .unwrap();
-        assert!(
-            bar_export.references.is_empty(),
-            "bar should not be referenced when only foo is accessed"
-        );
-    }
-
-    #[test]
-    fn attach_ref_namespace_whole_object_marks_all() {
-        let files = vec![
-            DiscoveredFile {
-                id: FileId(0),
-                path: std::path::PathBuf::from("/project/entry.ts"),
-                size_bytes: 100,
-            },
-            DiscoveredFile {
-                id: FileId(1),
-                path: std::path::PathBuf::from("/project/utils.ts"),
-                size_bytes: 50,
-            },
-        ];
-        let entry_points = vec![fallow_types::discover::EntryPoint {
-            path: std::path::PathBuf::from("/project/entry.ts"),
-            source: fallow_types::discover::EntryPointSource::PackageJsonMain,
-        }];
-        let resolved_modules = vec![
-            ResolvedModule {
-                file_id: FileId(0),
-                path: std::path::PathBuf::from("/project/entry.ts"),
-                resolved_imports: vec![ResolvedImport {
-                    info: fallow_types::extract::ImportInfo {
-                        source: "./utils".to_string(),
-                        imported_name: ImportedName::Namespace,
-                        local_name: "utils".to_string(),
-                        is_type_only: false,
-                        is_type_only_star: false,
-                        from_style: false,
-                        span: oxc_span::Span::new(0, 10),
-                        source_span: oxc_span::Span::default(),
-                    },
-                    target: ResolveResult::InternalModule(FileId(1)),
-                }],
-                whole_object_uses: vec!["utils".to_string()].into(),
-                ..Default::default()
-            },
-            ResolvedModule {
-                file_id: FileId(1),
-                path: std::path::PathBuf::from("/project/utils.ts"),
-                exports: vec![
-                    fallow_types::extract::ExportInfo {
-                        name: ExportName::Named("foo".to_string()),
-                        local_name: Some("foo".to_string()),
-                        is_type_only: false,
-                        visibility: VisibilityTag::None,
-                        expected_unused_reason: None,
-                        span: oxc_span::Span::new(0, 20),
-                        members: vec![],
-                        is_side_effect_used: false,
-                        super_class: None,
-                        deprecated: false,
-                        deprecated_reason: None,
-                    },
-                    fallow_types::extract::ExportInfo {
-                        name: ExportName::Named("bar".to_string()),
-                        local_name: Some("bar".to_string()),
-                        is_type_only: false,
-                        visibility: VisibilityTag::None,
-                        expected_unused_reason: None,
-                        span: oxc_span::Span::new(25, 45),
-                        members: vec![],
-                        is_side_effect_used: false,
-                        super_class: None,
-                        deprecated: false,
-                        deprecated_reason: None,
-                    },
-                ]
-                .into(),
-                ..Default::default()
-            },
-        ];
-        let graph = ModuleGraph::build(&resolved_modules, &entry_points, &files);
-
-        for export in &graph.modules[1].exports {
-            assert!(
-                !export.references.is_empty(),
-                "{} should be referenced when namespace is used as whole object",
-                export.name
-            );
-        }
-    }
-
-    /// A type-only import with no local binding: the shape of a re-export
-    /// inside a `declare module '...'` body (issue #2357).
-    fn unbound_type_only_symbol(imported_name: ImportedName) -> ImportedSymbol {
-        ImportedSymbol {
-            imported_name,
-            local_name: String::new(),
-            import_span: oxc_span::Span::new(0, 10),
-            is_type_only: true,
-            is_type_only_star: false,
-            mechanism: ModuleLoadMechanism::EsModule,
-            load_kind: fallow_types::extract::ImportLoadKind::Static,
-        }
-    }
-
-    #[test]
-    fn desired_import_namespaces_credits_both_lanes_only_for_the_ambient_star() {
-        for imported_name in [ImportedName::Namespace, ImportedName::Default] {
-            let star = unbound_type_only_symbol(imported_name.clone());
-            assert_eq!(
-                desired_import_namespaces(&star, None).namespaces(),
-                (true, true),
-                "the ambient star surface ({imported_name:?}) forwards both meanings"
-            );
-        }
-
-        let named = unbound_type_only_symbol(ImportedName::Named("Foo".to_string()));
-        assert_eq!(
-            desired_import_namespaces(&named, None).namespaces(),
-            (true, false),
-            "an ambient named re-export or an `import()` type reference stays in type space"
-        );
-
-        let bound = ImportedSymbol {
-            local_name: "Foo".to_string(),
-            ..unbound_type_only_symbol(ImportedName::Named("Foo".to_string()))
-        };
-        assert_eq!(
-            desired_import_namespaces(&bound, None).namespaces(),
-            (true, false),
-            "`import type {{ Foo }}` restricts its binding to type space"
-        );
-
-        for imported_name in [ImportedName::Namespace, ImportedName::Default] {
-            let type_star = ImportedSymbol {
-                is_type_only_star: true,
-                ..unbound_type_only_symbol(imported_name.clone())
-            };
-            assert_eq!(
-                desired_import_namespaces(&type_star, None).namespaces(),
-                (true, false),
-                "`export type *` ({imported_name:?}) erases every value meaning (issue #2375)"
-            );
-        }
-    }
-
-    /// Target module for the ambient star tests: `Foo` is both an interface
-    /// and a const, `bar` is a plain value, and there is a default export.
-    fn type_value_pair_module(file_id: FileId) -> ResolvedModule {
-        let export = |name: ExportName, is_type_only: bool, start: u32| ExportInfo {
-            name,
-            local_name: Some("x".to_string()),
-            is_type_only,
-            visibility: VisibilityTag::None,
-            expected_unused_reason: None,
-            span: oxc_span::Span::new(start, start + 10),
-            members: vec![],
-            is_side_effect_used: false,
-            super_class: None,
-            deprecated: false,
-            deprecated_reason: None,
-        };
-        ResolvedModule {
-            file_id,
-            path: std::path::PathBuf::from("/project/impl.ts"),
-            exports: vec![
-                export(ExportName::Named("Foo".to_string()), true, 0),
-                export(ExportName::Named("Foo".to_string()), false, 20),
-                export(ExportName::Named("bar".to_string()), false, 40),
-                export(ExportName::Default, false, 60),
-            ]
-            .into(),
-            ..Default::default()
-        }
-    }
-
-    fn ambient_star_graph(imports: Vec<ImportInfo>) -> ModuleGraph {
-        let files = vec![
-            DiscoveredFile {
-                id: FileId(0),
-                path: std::path::PathBuf::from("/project/ambient.d.ts"),
-                size_bytes: 100,
-            },
-            DiscoveredFile {
-                id: FileId(1),
-                path: std::path::PathBuf::from("/project/impl.ts"),
-                size_bytes: 100,
-            },
-        ];
-        let resolved_modules = vec![
-            ResolvedModule {
-                file_id: FileId(0),
-                path: std::path::PathBuf::from("/project/ambient.d.ts"),
-                resolved_imports: imports
-                    .into_iter()
-                    .map(|info| ResolvedImport {
-                        info,
-                        target: ResolveResult::InternalModule(FileId(1)),
-                    })
-                    .collect(),
-                ..Default::default()
-            },
-            type_value_pair_module(FileId(1)),
-        ];
-        ModuleGraph::build(&resolved_modules, &[], &files)
-    }
-
-    fn ambient_import(imported_name: ImportedName) -> ImportInfo {
-        ImportInfo {
-            source: "./impl".to_string(),
-            imported_name,
-            local_name: String::new(),
-            is_type_only: true,
-            is_type_only_star: false,
-            from_style: false,
-            span: oxc_span::Span::new(0, 10),
-            source_span: oxc_span::Span::default(),
-        }
-    }
-
-    fn ambient_type_star_import(imported_name: ImportedName) -> ImportInfo {
-        ImportInfo {
-            is_type_only_star: true,
-            ..ambient_import(imported_name)
-        }
-    }
-
-    fn lanes_of(
-        graph: &ModuleGraph,
-        name: &str,
-        is_type_only: bool,
-    ) -> Vec<(ReferenceKind, ExportNamespace)> {
-        graph.modules[1]
-            .exports
-            .iter()
-            .find(|e| e.name.matches_str(name) && e.is_type_only == is_type_only)
-            .unwrap_or_else(|| panic!("impl.ts must export `{name}` (type-only: {is_type_only})"))
-            .references
-            .iter()
-            .map(|r| (r.kind, r.namespace))
-            .collect()
-    }
-
-    #[test]
-    fn attach_ref_ambient_star_credits_both_declarations_and_skips_default() {
-        // `declare module 'pkg' { export * from './impl' }`: the star surface
-        // forwards `Foo` in both meanings and never forwards `default`.
-        let graph = ambient_star_graph(vec![ambient_import(ImportedName::Namespace)]);
-
-        assert_eq!(
-            lanes_of(&graph, "Foo", true),
-            vec![(ReferenceKind::NamespaceImport, ExportNamespace::Type)],
-            "the interface half is credited in the type namespace"
-        );
-        assert_eq!(
-            lanes_of(&graph, "Foo", false),
-            vec![(ReferenceKind::NamespaceImport, ExportNamespace::Value)],
-            "the const half is credited in the value namespace"
-        );
-        let bar_lanes = lanes_of(&graph, "bar", false);
-        assert!(
-            bar_lanes.contains(&(ReferenceKind::NamespaceImport, ExportNamespace::Value)),
-            "a plain value export is credited in the value namespace, found {bar_lanes:?}"
-        );
-        assert!(
-            lanes_of(&graph, "default", false).is_empty(),
-            "ES `export *` never forwards `default`"
-        );
-    }
-
-    #[test]
-    fn attach_ref_ambient_namespace_star_credits_default_through_its_own_import() {
-        // `declare module 'pkg' { export * as ns from './impl' }` records the
-        // namespace object's `default` member as a separate type-only import.
-        let graph = ambient_star_graph(vec![
-            ambient_import(ImportedName::Namespace),
-            ambient_import(ImportedName::Default),
-        ]);
-
-        let default_lanes = lanes_of(&graph, "default", false);
-        assert!(
-            default_lanes.contains(&(ReferenceKind::DefaultImport, ExportNamespace::Value)),
-            "`ns.default` reaches the default export in value space, found {default_lanes:?}"
-        );
-        assert_eq!(
-            lanes_of(&graph, "Foo", false),
-            vec![(ReferenceKind::NamespaceImport, ExportNamespace::Value)],
-            "the named surface is unchanged by the extra default import"
-        );
-    }
-
-    #[test]
-    fn attach_ref_ambient_type_only_star_credits_the_star_surface_in_type_space_only() {
-        // Issue #2375: `declare module 'pkg' { export type * from './impl' }`
-        // forwards the same names as the plain star with every value meaning
-        // erased, so the const half of the `Foo` pair keeps reporting while
-        // the interface half is credited, and `default` stays unforwarded.
-        let graph = ambient_star_graph(vec![ambient_type_star_import(ImportedName::Namespace)]);
-
-        assert_eq!(
-            lanes_of(&graph, "Foo", true),
-            vec![(ReferenceKind::NamespaceImport, ExportNamespace::Type)],
-            "the interface half is credited in the type namespace"
-        );
-        assert!(
-            lanes_of(&graph, "Foo", false).is_empty(),
-            "the const half has a type declaration to shadow it, so it keeps reporting"
-        );
-        assert_eq!(
-            lanes_of(&graph, "bar", false),
-            vec![(ReferenceKind::NamespaceImport, ExportNamespace::Type)],
-            "a value-only export is still forwarded, reachable as `typeof bar`"
-        );
-        assert!(
-            lanes_of(&graph, "default", false).is_empty(),
-            "`export type *` forwards no `default`, exactly like the plain star"
-        );
-    }
-
-    #[test]
-    fn attach_ref_ambient_type_only_namespace_star_credits_default_in_type_space() {
-        // `export type * as ns` exposes the namespace object in type space,
-        // so `ns.default` reaches the target's default export there.
-        let graph = ambient_star_graph(vec![
-            ambient_type_star_import(ImportedName::Namespace),
-            ambient_type_star_import(ImportedName::Default),
-        ]);
-
-        assert_eq!(
-            lanes_of(&graph, "default", false),
-            vec![(ReferenceKind::DefaultImport, ExportNamespace::Type)],
-            "the default is credited in the type namespace and nowhere else"
-        );
-        assert!(
-            lanes_of(&graph, "Foo", false).is_empty(),
-            "the extra default import leaves the named surface in type space"
-        );
-    }
-
-    #[test]
-    fn attach_ref_unbound_named_type_only_import_credits_type_space_only() {
-        // `declare module 'pkg' { export { Foo } from './impl' }` (#2349) and
-        // `import('./impl').Foo` record an unbound type-only named import. It
-        // is not the star form, so it keeps its type-space credit: the
-        // interface half is referenced, the const half is not.
-        let graph =
-            ambient_star_graph(vec![ambient_import(ImportedName::Named("Foo".to_string()))]);
-
-        assert!(
-            lanes_of(&graph, "Foo", true)
-                .contains(&(ReferenceKind::NamedImport, ExportNamespace::Type)),
-            "the interface half is credited in the type namespace"
-        );
-        assert!(
-            !lanes_of(&graph, "Foo", false)
-                .contains(&(ReferenceKind::NamedImport, ExportNamespace::Value)),
-            "the const half must not be credited in the value namespace"
-        );
-    }
-
-    /// Issue #2355: the template completeness guard records a whole-object use
-    /// for any binding mention it could not classify. On an entry-point
-    /// consumer that must still mean mark-all: the zero-access branch (an entry
-    /// file whose namespace import has no recorded access credits nothing) is
-    /// reserved for the case with no whole-object use either.
-    #[test]
-    fn attach_ref_namespace_whole_object_on_entry_point_marks_all_not_nothing() {
-        fn build(whole_object: bool) -> ModuleGraph {
-            let files = vec![
-                DiscoveredFile {
-                    id: FileId(0),
-                    path: std::path::PathBuf::from("/project/entry.ts"),
-                    size_bytes: 100,
-                },
-                DiscoveredFile {
-                    id: FileId(1),
-                    path: std::path::PathBuf::from("/project/utils.ts"),
-                    size_bytes: 50,
-                },
-            ];
-            let entry_points = vec![fallow_types::discover::EntryPoint {
-                path: std::path::PathBuf::from("/project/entry.ts"),
-                source: fallow_types::discover::EntryPointSource::PackageJsonMain,
-            }];
-            let whole_object_uses: Vec<String> = if whole_object {
-                vec!["utils".to_string()]
-            } else {
-                vec![]
-            };
-            let resolved_modules = vec![
-                ResolvedModule {
-                    file_id: FileId(0),
-                    path: std::path::PathBuf::from("/project/entry.ts"),
-                    resolved_imports: vec![ResolvedImport {
-                        info: fallow_types::extract::ImportInfo {
-                            source: "./utils".to_string(),
-                            imported_name: ImportedName::Namespace,
-                            local_name: "utils".to_string(),
-                            is_type_only: false,
-                            is_type_only_star: false,
-                            from_style: false,
-                            span: oxc_span::Span::new(0, 10),
-                            source_span: oxc_span::Span::default(),
-                        },
-                        target: ResolveResult::InternalModule(FileId(1)),
-                    }],
-                    whole_object_uses: whole_object_uses.into(),
-                    ..Default::default()
-                },
-                ResolvedModule {
-                    file_id: FileId(1),
-                    path: std::path::PathBuf::from("/project/utils.ts"),
-                    exports: vec![
-                        fallow_types::extract::ExportInfo {
-                            name: ExportName::Named("foo".to_string()),
-                            local_name: Some("foo".to_string()),
-                            is_type_only: false,
-                            visibility: VisibilityTag::None,
-                            expected_unused_reason: None,
-                            span: oxc_span::Span::new(0, 20),
-                            members: vec![],
-                            is_side_effect_used: false,
-                            super_class: None,
-                            deprecated: false,
-                            deprecated_reason: None,
-                        },
-                        fallow_types::extract::ExportInfo {
-                            name: ExportName::Named("bar".to_string()),
-                            local_name: Some("bar".to_string()),
-                            is_type_only: false,
-                            visibility: VisibilityTag::None,
-                            expected_unused_reason: None,
-                            span: oxc_span::Span::new(25, 45),
-                            members: vec![],
-                            is_side_effect_used: false,
-                            super_class: None,
-                            deprecated: false,
-                            deprecated_reason: None,
-                        },
-                    ]
-                    .into(),
-                    ..Default::default()
-                },
-            ];
-            ModuleGraph::build(&resolved_modules, &entry_points, &files)
-        }
-
-        let graph = build(true);
-        assert!(
-            graph.entry_points.contains(&FileId(0)),
-            "the consumer must be an entry point for this test to mean anything"
-        );
-        for export in &graph.modules[1].exports {
-            assert!(
-                !export.references.is_empty(),
-                "{} should be referenced when an entry-point consumer uses the namespace whole",
-                export.name
-            );
-        }
-
-        let graph = build(false);
-        for export in &graph.modules[1].exports {
-            assert!(
-                export.references.is_empty(),
-                "{} should stay unreferenced when an entry-point consumer records no access",
-                export.name
-            );
-        }
-    }
-
-    #[test]
-    fn attach_ref_css_module_narrows_to_member_accesses() {
-        let files = vec![
-            DiscoveredFile {
-                id: FileId(0),
-                path: std::path::PathBuf::from("/project/entry.ts"),
-                size_bytes: 100,
-            },
-            DiscoveredFile {
-                id: FileId(1),
-                path: std::path::PathBuf::from("/project/Button.module.css"),
-                size_bytes: 50,
-            },
-        ];
-        let entry_points = vec![fallow_types::discover::EntryPoint {
-            path: std::path::PathBuf::from("/project/entry.ts"),
-            source: fallow_types::discover::EntryPointSource::PackageJsonMain,
-        }];
-        let resolved_modules = vec![
-            ResolvedModule {
-                file_id: FileId(0),
-                path: std::path::PathBuf::from("/project/entry.ts"),
-                resolved_imports: vec![ResolvedImport {
-                    info: fallow_types::extract::ImportInfo {
-                        source: "./Button.module.css".to_string(),
-                        imported_name: ImportedName::Default,
-                        local_name: "styles".to_string(),
-                        is_type_only: false,
-                        is_type_only_star: false,
-                        from_style: false,
-                        span: oxc_span::Span::new(0, 10),
-                        source_span: oxc_span::Span::default(),
-                    },
-                    target: ResolveResult::InternalModule(FileId(1)),
-                }],
-                member_accesses: vec![fallow_types::extract::MemberAccess {
-                    object: "styles".to_string(),
-                    member: "primary".to_string(),
-                }]
-                .into(),
-                ..Default::default()
-            },
-            ResolvedModule {
-                file_id: FileId(1),
-                path: std::path::PathBuf::from("/project/Button.module.css"),
-                exports: vec![
-                    fallow_types::extract::ExportInfo {
-                        name: ExportName::Named("primary".to_string()),
-                        local_name: Some("primary".to_string()),
-                        is_type_only: false,
-                        visibility: VisibilityTag::None,
-                        expected_unused_reason: None,
-                        span: oxc_span::Span::new(0, 20),
-                        members: vec![],
-                        is_side_effect_used: false,
-                        super_class: None,
-                        deprecated: false,
-                        deprecated_reason: None,
-                    },
-                    fallow_types::extract::ExportInfo {
-                        name: ExportName::Named("secondary".to_string()),
-                        local_name: Some("secondary".to_string()),
-                        is_type_only: false,
-                        visibility: VisibilityTag::None,
-                        expected_unused_reason: None,
-                        span: oxc_span::Span::new(25, 45),
-                        members: vec![],
-                        is_side_effect_used: false,
-                        super_class: None,
-                        deprecated: false,
-                        deprecated_reason: None,
-                    },
-                ]
-                .into(),
-                ..Default::default()
-            },
-        ];
-        let graph = ModuleGraph::build(&resolved_modules, &entry_points, &files);
-
-        let primary = graph.modules[1]
-            .exports
-            .iter()
-            .find(|e| e.name.to_string() == "primary")
-            .unwrap();
-        assert!(
-            !primary.references.is_empty(),
-            "primary should be referenced via CSS module narrowing"
-        );
-
-        let secondary = graph.modules[1]
-            .exports
-            .iter()
-            .find(|e| e.name.to_string() == "secondary")
-            .unwrap();
-        assert!(
-            secondary.references.is_empty(),
-            "secondary should not be referenced — only primary is accessed"
-        );
-    }
-
-    #[test]
-    fn attach_ref_default_import_creates_reference() {
-        let files = vec![
-            DiscoveredFile {
-                id: FileId(0),
-                path: std::path::PathBuf::from("/project/entry.ts"),
-                size_bytes: 100,
-            },
-            DiscoveredFile {
-                id: FileId(1),
-                path: std::path::PathBuf::from("/project/component.ts"),
-                size_bytes: 50,
-            },
-        ];
-        let entry_points = vec![fallow_types::discover::EntryPoint {
-            path: std::path::PathBuf::from("/project/entry.ts"),
-            source: fallow_types::discover::EntryPointSource::PackageJsonMain,
-        }];
-        let resolved_modules = vec![
-            ResolvedModule {
-                file_id: FileId(0),
-                path: std::path::PathBuf::from("/project/entry.ts"),
-                resolved_imports: vec![ResolvedImport {
-                    info: fallow_types::extract::ImportInfo {
-                        source: "./component".to_string(),
-                        imported_name: ImportedName::Default,
-                        local_name: "Component".to_string(),
-                        is_type_only: false,
-                        is_type_only_star: false,
-                        from_style: false,
-                        span: oxc_span::Span::new(0, 10),
-                        source_span: oxc_span::Span::default(),
-                    },
-                    target: ResolveResult::InternalModule(FileId(1)),
-                }],
-                ..Default::default()
-            },
-            ResolvedModule {
-                file_id: FileId(1),
-                path: std::path::PathBuf::from("/project/component.ts"),
-                exports: vec![fallow_types::extract::ExportInfo {
-                    name: ExportName::Default,
-                    local_name: Some("Component".to_string()),
-                    is_type_only: false,
-                    visibility: VisibilityTag::None,
-                    expected_unused_reason: None,
-                    span: oxc_span::Span::new(0, 20),
-                    members: vec![],
-                    is_side_effect_used: false,
-                    super_class: None,
-                    deprecated: false,
-                    deprecated_reason: None,
-                }]
-                .into(),
-                ..Default::default()
-            },
-        ];
-        let graph = ModuleGraph::build(&resolved_modules, &entry_points, &files);
-
-        let default_export = graph.modules[1]
-            .exports
-            .iter()
-            .find(|e| matches!(e.name, ExportName::Default))
-            .unwrap();
-        assert_eq!(default_export.references.len(), 1);
-        assert_eq!(
-            default_export.references[0].kind,
-            ReferenceKind::DefaultImport
-        );
-    }
-
-    #[test]
-    fn type_only_package_usage_tracked_through_build() {
-        let files = vec![DiscoveredFile {
-            id: FileId(0),
-            path: std::path::PathBuf::from("/project/entry.ts"),
-            size_bytes: 100,
-        }];
-        let entry_points = vec![fallow_types::discover::EntryPoint {
-            path: std::path::PathBuf::from("/project/entry.ts"),
-            source: fallow_types::discover::EntryPointSource::PackageJsonMain,
-        }];
-        let resolved_modules = vec![ResolvedModule {
-            file_id: FileId(0),
-            path: std::path::PathBuf::from("/project/entry.ts"),
-            resolved_imports: vec![ResolvedImport {
-                info: fallow_types::extract::ImportInfo {
-                    source: "react".to_string(),
-                    imported_name: ImportedName::Named("FC".to_string()),
-                    local_name: "FC".to_string(),
-                    is_type_only: true,
-                    is_type_only_star: false,
-                    from_style: false,
-                    span: oxc_span::Span::new(0, 10),
-                    source_span: oxc_span::Span::default(),
-                },
-                target: ResolveResult::NpmPackage("react".to_string()),
-            }],
-            ..Default::default()
-        }];
-        let graph = ModuleGraph::build(&resolved_modules, &entry_points, &files);
-
-        assert!(graph.package_usage.contains_key("react"));
-        assert!(graph.type_only_package_usage.contains_key("react"));
-    }
-
-    #[test]
-    fn mark_member_exports_referenced_default_export() {
-        let mut reference_paths = ReferencePathInterner::default();
-        let mut exports = vec![ExportSymbol {
-            name: ExportName::Default,
-            is_type_only: false,
-            is_side_effect_used: false,
-            visibility: VisibilityTag::None,
-            expected_unused_reason: None,
-            span: oxc_span::Span::new(0, 5),
-            references: Vec::new(),
-            reference_paths: Vec::new(),
-            members: Vec::new(),
-            deprecated: false,
-            deprecated_reason: None,
-        }];
-        let accessed = vec!["default".to_string()];
-        let found = mark_members(&mut exports, FileId(0), &accessed, &mut reference_paths);
-        assert_eq!(exports[0].references.len(), 1);
-        assert!(found.contains("default"));
-    }
-
-    #[test]
-    fn mark_member_exports_referenced_deduplicates() {
-        let mut reference_paths = ReferencePathInterner::default();
-        let mut exports = vec![ExportSymbol {
-            name: ExportName::Named("foo".to_string()),
-            is_type_only: false,
-            is_side_effect_used: false,
-            visibility: VisibilityTag::None,
-            expected_unused_reason: None,
-            span: oxc_span::Span::new(0, 5),
-            references: vec![SymbolReference {
-                from_file: FileId(0),
-                kind: ReferenceKind::NamedImport,
-                namespace: ExportNamespace::Value,
-                import_span: oxc_span::Span::new(0, 10),
-            }],
-            reference_paths: vec![reference_paths.direct(TARGET, ModuleLoadMechanism::EsModule)],
-            members: Vec::new(),
-            deprecated: false,
-            deprecated_reason: None,
-        }];
-        let accessed = vec!["foo".to_string()];
-        let found = mark_members(&mut exports, FileId(0), &accessed, &mut reference_paths);
-        assert_eq!(exports[0].references.len(), 1);
-        assert!(found.contains("foo"));
-    }
-
-    #[test]
-    fn mark_member_exports_referenced_skips_other_namespace_slot() {
-        let mut reference_paths = ReferencePathInterner::default();
-        let slot = |is_type_only: bool, start: u32| ExportSymbol {
-            name: ExportName::Named("foo".to_string()),
-            is_type_only,
-            is_side_effect_used: false,
-            visibility: VisibilityTag::None,
-            expected_unused_reason: None,
-            span: oxc_span::Span::new(start, start + 5),
-            references: Vec::new(),
-            reference_paths: Vec::new(),
-            members: Vec::new(),
-            deprecated: false,
-            deprecated_reason: None,
-        };
-        let mut exports = vec![slot(false, 0), slot(true, 10)];
-        let accessed = vec!["foo".to_string()];
-        let found = mark_members(&mut exports, FileId(0), &accessed, &mut reference_paths);
-
-        assert_eq!(exports[0].references.len(), 1);
-        assert!(
-            exports[1].references.is_empty(),
-            "a value member access must not credit the type-only slot of the same name"
-        );
-        assert!(found.contains("foo"));
-    }
-
-    #[test]
-    fn mark_member_exports_referenced_empty_accessed() {
-        let mut reference_paths = ReferencePathInterner::default();
-        let mut exports = vec![ExportSymbol {
-            name: ExportName::Named("foo".to_string()),
-            is_type_only: false,
-            is_side_effect_used: false,
-            visibility: VisibilityTag::None,
-            expected_unused_reason: None,
-            span: oxc_span::Span::new(0, 5),
-            references: Vec::new(),
-            reference_paths: Vec::new(),
-            members: Vec::new(),
-            deprecated: false,
-            deprecated_reason: None,
-        }];
-        let accessed: Vec<String> = vec![];
-        let found = mark_members(&mut exports, FileId(0), &accessed, &mut reference_paths);
-        assert!(exports[0].references.is_empty());
-        assert!(found.is_empty());
-    }
-
-    #[test]
-    fn create_synthetic_exports_skips_default_member() {
-        let mut exports = Vec::new();
-        let re_exports = vec![ReExportEdge {
-            source_file: FileId(2),
-            imported_name: "*".to_string(),
-            exported_name: "*".to_string(),
-            is_type_only: false,
-            span: oxc_span::Span::default(),
-        }];
-        let accessed = vec!["default".to_string()];
-        let found = FxHashSet::default();
-
-        create_synthetic(&mut exports, &re_exports, &accessed, &found);
-
-        assert!(exports.is_empty());
-    }
-}
+#[path = "narrowing_tests.rs"]
+mod tests;

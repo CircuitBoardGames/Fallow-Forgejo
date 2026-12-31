@@ -1,33 +1,46 @@
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
-import { join, relative, resolve } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { CompanionError, expectRequest, isPlainObject } from "../protocol.mjs";
 import { overlayErrorsPath } from "../runtime/child.mjs";
 import { LOOP_TIMEOUT_NAME, WALL_LOOP_TIMEOUT_NAME } from "../runtime/global.mjs";
+import { encodeOverlay } from "../runtime/overlay-payload.mjs";
+import { recordEntries } from "../runtime/records.mjs";
+import { SIDES } from "../runtime/replay.mjs";
 import { createWorkDir } from "./child-process.mjs";
 import { REUSED_POOLS, createReusedPool } from "./vitest-reuse.mjs";
 import {
   TEST_ID_SEPARATOR,
+  addRecords,
   attributeHits,
   buildOverlay,
   byCodeUnit,
   dryRunResult,
+  dryRunTimeout,
   errorDirectories,
   errorMessage,
   hasRun,
+  hasTimeoutLimit,
   isSupportedVersion,
   parseVersion,
   realPath,
+  replayEntry,
   runResult,
   testErrorText,
   toPosix,
   repeatedNameFlags,
   uniqueNames,
   unsupportedVersion,
+  validateAdopt,
+  validateCheckWorkers,
   validateDryRun,
   validateInit,
+  validateListUnselected,
+  validateRecord,
+  validateReplay,
   validateRun,
 } from "./common.mjs";
 
@@ -39,26 +52,105 @@ const OVERLAY_KEY = "fallowOverlay";
 const SUBPROCESS_PRELOAD_KEY = "fallowSubprocessPreload";
 const SUBPROCESS_PRELOAD = new URL("../runtime/node-subprocess-preload.mjs", import.meta.url);
 const SETUP_FILE = fileURLToPath(new URL("../runtime/vitest-setup.mjs", import.meta.url));
+const REPLAY_FILE = fileURLToPath(new URL("../runtime/vitest-replay.mjs", import.meta.url));
+const REPLAY_KEY = "fallowReplay";
+const RECORD_ARGS_KEY = "fallowRecordArgs";
+// The time of the module loads and of Vitest itself in a replay test, on top
+// of the call timeouts.
+const REPLAY_TEST_MARGIN_MS = 10_000;
 /** The companion directory, with the runtime files that a test worker loads. */
 const COMPANION_DIR = fileURLToPath(new URL("..", import.meta.url));
 const TIMEOUT_MESSAGE = /\b(?:Test|Hook) timed out in \d+ms/u;
 const OVERLAY_PLUGIN = "fallow-mutation-overlay";
+/** The name of the empty plugin of the Vitest instance that only lists test files. */
+const LIST_PLUGIN = "fallow-mutation-list";
 
 /** Keys a test module by its project, because two projects can include one file. */
 const moduleKey = (project, moduleId) => `${project.name}\0${moduleId}`;
 
-const resolvePackage = (projectRequire, root) => {
+/** The `package.json` fields of the root whose packages can bring the project its Vitest. */
+const ROOT_DEPENDENCY_FIELDS = ["dependencies", "devDependencies", "optionalDependencies"];
+/**
+ * The `package.json` fields of a listed package that make the package bring
+ * its own Vitest. A `devDependencies` entry does not count, because a
+ * workspace package can link its own Vitest that the project does not run. A
+ * `peerDependencies` entry does not count, because an unmet peer lets the
+ * lookup reach a Vitest that pnpm hoists into `node_modules/.pnpm/node_modules`.
+ */
+const BRINGS_VITEST_FIELDS = ["dependencies", "optionalDependencies"];
+
+const tryResolve = (resolver, specifier) => {
   try {
-    return projectRequire.resolve("vitest/package.json");
+    return resolver.resolve(specifier);
   } catch {
-    throw new CompanionError("runner-not-found", `vitest is not installed in ${root}`);
+    return undefined;
   }
+};
+
+const readManifest = (path) => {
+  try {
+    const manifest = JSON.parse(readFileSync(path, "utf8"));
+    return isPlainObject(manifest) ? manifest : undefined;
+  } catch {
+    return undefined;
+  }
+};
+
+/** The names that `manifest` lists in `fields`, in field order and without duplicates. */
+const dependencyNames = (manifest, fields) => [
+  ...new Set(
+    fields
+      .map((field) => manifest?.[field])
+      .filter(isPlainObject)
+      .flatMap(Object.keys),
+  ),
+];
+
+/**
+ * The `package.json` of the installed package `name`, by the Node lookup of
+ * `node_modules` directories. The lookup does not read the `exports` field,
+ * because a package can keep its `package.json` out of `exports`.
+ */
+const installedManifest = (projectRequire, name) =>
+  (projectRequire.resolve.paths(name) ?? [])
+    .map((dir) => join(dir, name, "package.json"))
+    .find(existsSync);
+
+/**
+ * The `require` that resolves the Vitest of the project. The project root
+ * comes first. Then each package that the root `package.json` lists and that
+ * declares `vitest` in `BRINGS_VITEST_FIELDS` can bring its own Vitest, as a
+ * toolchain such as Vite+ does. A strict package manager such as pnpm keeps
+ * that Vitest out of the root `node_modules`, next to the real directory of
+ * the package, so the lookup starts from the real path. A package that does
+ * not declare `vitest` is skipped: a lookup from it can reach an unrelated
+ * Vitest that pnpm hoists into `node_modules/.pnpm/node_modules`.
+ */
+const vitestRequire = (root) => {
+  const projectRequire = createRequire(join(root, "package.json"));
+  if (tryResolve(projectRequire, "vitest/package.json") !== undefined) return projectRequire;
+  const rootManifest = readManifest(join(root, "package.json"));
+  for (const name of dependencyNames(rootManifest, ROOT_DEPENDENCY_FIELDS)) {
+    const manifest = installedManifest(projectRequire, name);
+    if (manifest === undefined) continue;
+    const realManifest = realPath(manifest);
+    if (!dependencyNames(readManifest(realManifest), BRINGS_VITEST_FIELDS).includes(RUNNER_NAME)) {
+      continue;
+    }
+    const dependencyRequire = createRequire(realManifest);
+    if (tryResolve(dependencyRequire, "vitest/package.json") !== undefined) {
+      return dependencyRequire;
+    }
+  }
+  throw new CompanionError("runner-not-found", `vitest is not installed in ${root}`);
 };
 
 /** Loads `vitest/node` from the project, never from the companion. */
 const loadProjectVitest = async (root) => {
-  const projectRequire = createRequire(join(root, "package.json"));
-  const { version } = JSON.parse(readFileSync(resolvePackage(projectRequire, root), "utf8"));
+  const projectRequire = vitestRequire(root);
+  const { version } = JSON.parse(
+    readFileSync(projectRequire.resolve("vitest/package.json"), "utf8"),
+  );
   if (!isSupportedVersion(RUNNER_NAME, version)) {
     throw unsupportedVersion(RUNNER_NAME, `vitest ${version}`);
   }
@@ -84,21 +176,45 @@ const isComponent = (source) => COMPONENT_FILE.test(source);
 /** A request for a file on disk: no virtual module and no query. */
 const isPlainRequest = (id) => !id.startsWith("\0") && !id.includes("?");
 
-/** The overlay entry of a plain request for a component file, or undefined. */
-const componentEntry = (overlay, id) => {
-  if (!isPlainRequest(id)) return undefined;
-  const entry = overlay.get(realPath(id));
-  return entry !== undefined && isComponent(entry.source) ? entry : undefined;
+/** A request for the text (`?raw`) or the address (`?url`) of a file, as Vite matches it. */
+const SOURCE_QUERY = /[?&](?:raw|url)(?:&|$)/u;
+
+/**
+ * True for each request of a file that the overlay maps, also with a query:
+ * a component sub-request holds the code of the served component.
+ */
+const isMappedRequest = (overlay, id) =>
+  !id.startsWith("\0") && overlay.has(realPath(id.split("?", 1)[0]));
+
+/**
+ * The overlay entry that the plugin serves for a request, or undefined. A
+ * script file gets its copy also for a request with a query, except for its
+ * text or its address: Vite gives these from the file on disk. A component
+ * file gets its copy only for a plain request.
+ */
+const servedEntry = (overlay, id) => {
+  if (id.startsWith("\0") || SOURCE_QUERY.test(id)) return undefined;
+  const entry = overlay.get(realPath(id.split("?", 1)[0]));
+  if (entry === undefined) return undefined;
+  return !isComponent(entry.source) || isPlainRequest(id) ? entry : undefined;
 };
 
 /**
- * Serves the instrumented copy of each mapped file. A script file gets its
- * copy in the `transform` hook. A component file gets its copy in the `load`
- * hook, so the framework plugin compiles the instrumented component also when
- * its own `transform` hook runs first. A component request with a query (a
+ * Serves the instrumented copy of each mapped file in the `load` hook, as
+ * if the copy were the file on disk. Each `transform` hook of Vite, Vitest
+ * and the project then runs on the copy, as `vitest run` runs it on the
+ * original. For example, Vitest rewrites each `import.meta.env` read to the
+ * environment object that `vi.stubEnv` changes, and a framework plugin
+ * compiles the instrumented component. A component request with a query (a
  * style or a template block) is not served: the framework plugin makes it
- * from the component that it compiled. The `config` hook also
- * adds this plugin to each inline project definition. Vitest 4 gives the
+ * from the component that it compiled.
+ *
+ * A project plugin with `enforce: "pre"` can load a script file before this
+ * plugin, and Vite keeps the first `load` result. The `transform` hook then
+ * replaces the code of that file with the copy. The transforms that ran
+ * before this plugin do not apply to the copy in that case.
+ *
+ * The `config` hook adds this plugin to each inline project definition. Vitest 4 gives the
  * plugins of `createVitest` to the root project only. Vitest 5 does not give
  * them to an inline project with a `browser` block, also when browser mode
  * is off. Vite keeps one copy of a plugin that a project gets twice.
@@ -109,8 +225,63 @@ const componentEntry = (overlay, id) => {
  * Vite refuses a file outside `server.fs.allow`, and the companion directory
  * is outside the project when `FALLOW_CACHE_DIR` is outside it. Vitest adds
  * its own default entries to the list, so the workspace root stays allowed.
+ *
+ * The `config` hook also gives each inline project the transform cache
+ * options of the run (`cacheOptions`). Vitest 4 keeps the cache folder of an
+ * inline project that sets its own.
+ *
+ * The `configureVitest` hook keeps each request of a mapped file out of the
+ * persistent transform cache. A cached module skips the `load` hook, so the
+ * run would miss the loaded path of the file, and a cache entry of an
+ * earlier run directory would replace the copy. A Vitest version without the
+ * cache key hook stops the init, so that no run serves a cached copy.
+ *
+ * A file of `probeOnly` is the exception: its copy has only the entry probes
+ * of a reach selection, and the API reads no loaded path of it. Its cache
+ * key holds a hash of the copy, so an entry never stands for another copy.
+ * A run with reach selection serves a copy of each file that a test file
+ * reaches. Without the cache, each worker gets each of those copies
+ * transformed again and sent over IPC.
  */
-const overlayPlugin = (overlay, loaded) => {
+/**
+ * The capabilities of the adapter in `ready`. A test run of the project
+ * writes them with its dry-run facts, because they are a part of the
+ * dry-run key.
+ */
+const vitestCapabilities = (freshModulesPerRun) => ({
+  per_test_attribution: true,
+  test_filter: true,
+  hot_switch: true,
+  bail: true,
+  fresh_modules_per_run: freshModulesPerRun,
+  batch_mutants: false,
+  replay: true,
+  record: true,
+  adopt: true,
+  worker_check: freshModulesPerRun,
+});
+
+const overlayPlugin = (overlay, loaded, cacheOptions, probeOnly = new Set()) => {
+  const servedIds = new Set();
+  // The cache key part of the copy of each entry: a hash of its text. Vitest
+  // 4 calls the key hook of each project that has this plugin, and a copy
+  // does not change in its run directory, so each copy is hashed once.
+  const copyKeys = new Map();
+  const copyKey = (entry) => {
+    let key = copyKeys.get(entry.target);
+    if (key === undefined) {
+      key = createHash("sha256").update(readFileSync(entry.target)).digest("hex");
+      copyKeys.set(entry.target, key);
+    }
+    return key;
+  };
+  const serve = (entry) => {
+    loaded.add(entry.source);
+    return {
+      code: readFileSync(entry.target, "utf8"),
+      map: readSourceMap(`${entry.target}.map`),
+    };
+  };
   const plugin = {
     name: OVERLAY_PLUGIN,
     enforce: "pre",
@@ -119,27 +290,41 @@ const overlayPlugin = (overlay, loaded) => {
       if (Array.isArray(projects)) {
         config.test.projects = projects.map((project) =>
           isPlainObject(project)
-            ? { ...project, plugins: [...(project.plugins ?? []), plugin] }
+            ? {
+                ...project,
+                plugins: [...(project.plugins ?? []), plugin],
+                test: withCacheOptions(project.test, cacheOptions),
+              }
             : project,
         );
       }
       return { server: { fs: { allow: [COMPANION_DIR] } } };
     },
+    configureVitest(api) {
+      const define = api.defineCacheKeyGenerator ?? api.experimental_defineCacheKeyGenerator;
+      if (typeof define !== "function") {
+        throw new CompanionError(
+          "config-load-failed",
+          "this Vitest version cannot keep the mutated files out of its transform cache",
+        );
+      }
+      define(({ id }) => {
+        if (!isMappedRequest(overlay, id)) return undefined;
+        const entry = servedEntry(overlay, id);
+        return entry !== undefined && probeOnly.has(entry.source) ? copyKey(entry) : false;
+      });
+    },
     load(id) {
-      const entry = componentEntry(overlay, id);
+      const entry = servedEntry(overlay, id);
       if (entry === undefined) return null;
-      loaded.add(entry.source);
-      return readFileSync(entry.target, "utf8");
+      servedIds.add(id);
+      return serve(entry);
     },
     transform(_code, id) {
-      if (id.startsWith("\0")) return null;
-      const entry = overlay.get(realPath(id.split("?", 1)[0]));
+      if (servedIds.delete(id)) return null;
+      const entry = servedEntry(overlay, id);
       if (entry === undefined || isComponent(entry.source)) return null;
-      loaded.add(entry.source);
-      return {
-        code: readFileSync(entry.target, "utf8"),
-        map: readSourceMap(`${entry.target}.map`),
-      };
+      return serve(entry);
     },
   };
   return plugin;
@@ -182,26 +367,121 @@ const failureKind = (testCase) => {
   return errors.some((error) => error?.name === "AssertionError") ? "assertion" : "error";
 };
 
+/** The name prefix of each shared transform cache folder in the run directory. */
+const TRANSFORM_CACHE_PREFIX = "vitest-transforms-";
+
 /**
- * Turns off the persistent transform cache. Its key covers the original file
- * text, not the run-dir file, so a cached entry from an earlier run directory
- * would replace the overlay. Vitest 5 has the option at the top level and
- * turns it on by default. Vitest 4 has it under `experimental`.
+ * The files that Vitest reads for the lockfile hash of its transform cache,
+ * each with the patch folder whose time it adds. The list is the one of
+ * Vitest 4.1 and 5.
  */
-const moduleCacheOptions = (version) =>
-  parseVersion(version)[0] >= 5
-    ? { fsModuleCache: false }
-    : { experimental: { fsModuleCache: false } };
+const LOCKFILES = [
+  ["node_modules/.package-lock.json", "patches"],
+  ["node_modules/.yarn-state.yml", null],
+  [".pnp.cjs", ".yarn/patches"],
+  [".pnp.js", ".yarn/patches"],
+  ["node_modules/.yarn-integrity", "patches"],
+  ["node_modules/.pnpm/lock.yaml", null],
+  [".rush/temp/shrinkwrap-deps.json", null],
+  ["bun.lock", "patches"],
+  ["bun.lockb", "patches"],
+];
+
+const fileStat = (path) => {
+  try {
+    return statSync(path);
+  } catch {
+    return null;
+  }
+};
+
+/**
+ * A digest of each lockfile that Vitest can read from `root` and each folder
+ * above it, and of the Vitest version.
+ */
+const lockfileDigest = (root, version) => {
+  const digest = createHash("sha256").update(version);
+  for (let dir = root; ; dir = dirname(dir)) {
+    for (const [name, patches] of LOCKFILES) {
+      const path = join(dir, name);
+      if (!fileStat(path)?.isFile()) continue;
+      digest.update(`\0${path}\0`).update(readFileSync(path));
+      const patchDir = patches === null ? null : fileStat(join(dir, patches));
+      if (patchDir?.isDirectory()) digest.update(`\0${patchDir.mtimeMs}`);
+    }
+    if (dirname(dir) === dir) break;
+  }
+  return digest.digest("hex").slice(0, 16);
+};
+
+/**
+ * The options of the persistent transform cache of Vitest: on, in a folder
+ * of the run directory. The companions of a run, and later runs on the same
+ * run directory, then transform each module that the overlay does not serve
+ * one time, not one time in each companion.
+ *
+ * The key of a cache entry covers the original file text, not the run-dir
+ * copy that the overlay serves, and a cached module skips the `load` hook.
+ * So the overlay plugin keeps each served file out of the cache (see
+ * `overlayPlugin`). The run directory is named after the hash of its files,
+ * and fallow prunes it with the cache folders in it.
+ *
+ * Vitest clears its whole cache folder at start when the lockfile hash in the
+ * folder differs from the current one. A companion that clears a folder that
+ * another companion reads gives that companion a missing cache file. So the
+ * folder name holds a digest of each lockfile that Vitest can read: a changed
+ * lockfile gives a new, empty folder. Vitest 5 has the options at the top
+ * level, Vitest 4 under `experimental`.
+ */
+const moduleCacheOptions = (version, root, runDir) => {
+  const options = {
+    fsModuleCache: true,
+    fsModuleCachePath: join(
+      resolve(runDir),
+      `${TRANSFORM_CACHE_PREFIX}${lockfileDigest(resolve(root), version)}`,
+    ),
+  };
+  return parseVersion(version)[0] >= 5 ? options : { experimental: options };
+};
+
+/** The test config of an inline project with the cache `options` of the run. */
+const withCacheOptions = (test, options) => ({
+  ...test,
+  ...options,
+  experimental: { ...test?.experimental, ...options.experimental },
+});
 
 /** Gives the test-file path of `path` relative to the root, or null. */
 const relativeTestFile = (root, path) =>
   typeof path === "string" ? toPosix(relative(realPath(root), realPath(path))) : null;
 
+const HOST_ERRORS = new Set([
+  "WorkerError",
+  "WorkerExitedError",
+  "WorkerOutOfMemoryError",
+  "ERR_WORKER_OUT_OF_MEMORY",
+  "ERR_IPC_CHANNEL_CLOSED",
+  "ERR_WORKER_NOT_RUNNING",
+]);
+
+const classifyHostError = (error) => {
+  if (HOST_ERRORS.has(error?.name) || HOST_ERRORS.has(error?.code)) return true;
+  return /^(?:\[birpc\] (?:timeout on calling|rpc is closed)|\[vitest-pool(?:-runner)?\]|worker exited|channel (?:is )?closed|closed channel|worker out of memory|worker terminated due to reaching memory limit|(?:\[vitest\] )?rpc timeout.*worker)/iu.test(
+    errorMessage(error),
+  );
+};
+
+const runError = (error, file, origin) => ({
+  message: errorMessage(error),
+  file,
+  origin: classifyHostError(error) ? "host" : origin,
+});
+
 /** Lists the errors of a test module and of each suite in it. */
 const moduleErrors = (testModule, root) => {
   const file = relativeTestFile(root, testModule.moduleId);
   return [testModule, ...testModule.children.allSuites()].flatMap((owner) =>
-    owner.errors().map((error) => ({ message: errorMessage(error), file })),
+    owner.errors().map((error) => runError(error, file, "module")),
   );
 };
 
@@ -213,10 +493,9 @@ const moduleErrors = (testModule, root) => {
  */
 const runErrors = (result, root) => [
   ...result.testModules.flatMap((testModule) => moduleErrors(testModule, root)),
-  ...result.unhandledErrors.map((error) => ({
-    message: errorMessage(error),
-    file: relativeTestFile(root, error?.VITEST_TEST_PATH),
-  })),
+  ...result.unhandledErrors.map((error) =>
+    runError(error, relativeTestFile(root, error?.VITEST_TEST_PATH), "unhandled"),
+  ),
 ];
 
 const resolveConfigPath = (init) => {
@@ -229,6 +508,14 @@ const resolveConfigPath = (init) => {
 };
 
 /**
+ * Gives the `project` option of Vitest for the selected project names, as the
+ * Vitest `--project` flag does. Vitest then keeps only the matching projects,
+ * so an unselected project never needs the overlay.
+ */
+const projectFilter = (projects) =>
+  Array.isArray(projects) && projects.length > 0 ? { project: projects } : {};
+
+/**
  * Starts Vitest as the Vitest CLI does from the project root. The process
  * goes to the project root first, and the options do not set `root`. A
  * `root` option is a CLI override: it replaces the `root` and `test.root` of
@@ -238,24 +525,30 @@ const resolveConfigPath = (init) => {
  * sets none. The protocol paths stay relative to `init.root`, because the
  * adapter maps each path from its absolute module id.
  */
-const createVitestInstance = async ({ createVitest, version, init, plugin }) => {
+const createVitestInstance = async ({
+  createVitest,
+  init,
+  plugin,
+  cacheOptions,
+  reporter = {},
+}) => {
   const configPath = resolveConfigPath(init);
   process.chdir(init.root);
   try {
-    // Vitest 4 crashes on an empty reporter list, so one empty reporter
-    // object keeps the console quiet on both majors.
+    // Vitest 4 crashes on an empty reporter list, so one reporter object keeps
+    // the console quiet on both majors and forwards dry-run progress.
     return await createVitest(
       "test",
       {
         config: configPath,
         watch: false,
-        reporters: [{}],
+        reporters: [reporter],
         fileParallelism: false,
         maxWorkers: 1,
         bail: 0,
-        includeTaskLocation: true,
         coverage: { enabled: false },
-        ...moduleCacheOptions(version),
+        ...cacheOptions,
+        ...projectFilter(init.options?.projects),
       },
       { plugins: [plugin] },
       { stdout: process.stderr, stderr: process.stderr },
@@ -281,16 +574,14 @@ const provideActiveMutant = (vitest, mutantId, loopBudgetMs) => {
 };
 
 /**
- * Gives each project the overlay as a plain object, keyed by the real path
- * of each source file. The setup file serves it to a native `require`, which
- * the Vite overlay plugin never sees.
+ * Gives each project the overlay, keyed by the real path of each source
+ * file, as the payload of `overlay-payload.mjs`. The setup file serves it to
+ * a native `require`, which the Vite overlay plugin never sees.
  */
 const provideOverlay = (vitest, overlay) => {
-  const entries = Object.fromEntries(
-    [...overlay].map(([path, { source, target }]) => [path, { source, target }]),
-  );
+  const payload = encodeOverlay(overlay);
   for (const project of vitest.projects) {
-    project.provide(OVERLAY_KEY, entries);
+    project.provide(OVERLAY_KEY, payload);
   }
 };
 
@@ -381,23 +672,144 @@ const runnerNotes = (projects) =>
 
 /**
  * Sets the project options that each run of the companion needs: the setup
- * file of the runtime first, and no retry. A retry can turn a failed first
- * attempt into a pass. A mutant run then gives `survived` although a test
- * detected the mutant, and a dry run hides a flaky baseline test.
+ * file of the runtime first, no retry, and sequential setup files when a
+ * project declares user setup files. A retry can turn a failed first attempt
+ * into a pass. Sequential setup files guarantee that the companion installs
+ * the probe and coverage runtime before any user setup file executes.
  */
-const forceRunnerOptions = (vitest) => {
+const forceRunnerOptions = (vitest, majorVersion) => {
+  let hasUserSetup = false;
   for (const project of vitest.projects) {
-    project.config.setupFiles = [SETUP_FILE, ...project.config.setupFiles];
+    const userSetup = project.config.setupFiles.filter((file) => file !== SETUP_FILE);
+    project.config.setupFiles = [SETUP_FILE, ...userSetup];
     project.config.retry = 0;
+    if (userSetup.length > 0) {
+      hasUserSetup = true;
+      if (project.config.sequence?.setupFiles === "parallel") {
+        project.config.sequence.setupFiles = "list";
+      }
+    }
+  }
+  // Vitest 4.1 gives workers the root `sequence.setupFiles` option.
+  if (hasUserSetup && majorVersion < 5 && vitest.config.sequence?.setupFiles === "parallel") {
+    vitest.config.sequence.setupFiles = "list";
   }
 };
 
-/** True for a hook timeout that sets a limit. Vitest reads 0 as no limit. */
-const hasHookLimit = (value) => Number.isFinite(value) && value > 0;
+/** Compares two strings in code-unit order. */
+const compareText = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
+
+/**
+ * Deterministic specification order matching the static priority rules of
+ * Vitest's `BaseSequencer`: `sequence.groupOrder`, project name, isolation,
+ * then module id.
+ */
+const compareSpecifications = (a, b) =>
+  a.project.config.sequence.groupOrder - b.project.config.sequence.groupOrder ||
+  compareText(a.project.name, b.project.name) ||
+  Number(b.project.config.isolate === true) - Number(a.project.config.isolate === true) ||
+  compareText(a.moduleId, b.moduleId);
+
+/**
+ * Effective module isolation of a Vitest project. Vitest 4 keeps a separate
+ * `browser.isolate` flag when browser mode is enabled, so `isolate` can stay
+ * `true` while `browser.isolate` is `false`.
+ */
+const isProjectIsolated = (project) =>
+  project.config.browser?.enabled === true
+    ? project.config.isolate !== false && project.config.browser.isolate !== false
+    : project.config.isolate !== false;
+
+/**
+ * Built-in Vitest pools whose scheduler stops every worker at the end of
+ * `runTestSpecifications`, even when `isolate: false`. Browser mode, custom
+ * pools, and custom sequencers can keep worker state or failure-driven file
+ * ordering across runs, so `reload` still asks for a companion restart when
+ * any non-isolated project uses one of them.
+ */
+const FRESH_WORKER_ON_RUN_END_POOLS = new Set(["forks", "threads", "vmForks", "vmThreads"]);
+const RELOAD_SAFE_SEQUENCERS = new Set(["BaseSequencer", "RandomSequencer"]);
+
+const canInvalidateOnReload = (vitest) => {
+  const sequencerName = vitest.config.sequence?.sequencer?.name;
+  return (
+    RELOAD_SAFE_SEQUENCERS.has(sequencerName) &&
+    vitest.projects.every(
+      (project) =>
+        isProjectIsolated(project) ||
+        (project.config.browser?.enabled !== true &&
+          FRESH_WORKER_ON_RUN_END_POOLS.has(project.config.pool) &&
+          project.config.poolRunner == null),
+    )
+  );
+};
+
+/**
+ * Gives the test files of a shared run a fixed order, preserves the baseline
+ * order for non-isolated projects across reloads, and returns the switch of
+ * the shared order. The default sequencer of Vitest runs the files that failed
+ * in the last run first, then the slowest. In a shared worker, an earlier
+ * file can change the global state that a later file reads. A check round or
+ * a killed mutant that failed would then make the next run execute in another
+ * order, breaking later mutants or control runs in the same companion. A run
+ * with a new worker for each file keeps the default order: there the order
+ * changes no result, and a kill in the file that failed last ends the run
+ * early. When file shuffling is enabled (`shuffle: true` or
+ * `shuffle: { files: true }`), Vitest selects `RandomSequencer`, so checking
+ * `BaseSequencer` keeps random file order untouched while still preserving
+ * baseline file order for `shuffle: { files: false, tests: true }`.
+ */
+const fileOrderSwitch = async (vitest, allSpecifications, preserveBaseline) => {
+  const order = { fixed: false, requested: null };
+  const sequence = vitest.config.sequence;
+  const Sequencer = sequence?.sequencer;
+  if (!Sequencer || Sequencer.name !== "BaseSequencer") return order;
+  const defaultSort = Sequencer.prototype.sort;
+  let baselineRank = null;
+  if (preserveBaseline) {
+    // Capture the baseline order once before any mutant run updates Vitest's
+    // in-memory failure cache. Pre-sorting keeps ties deterministic when
+    // Vitest 4 has no stats cache populated yet.
+    const sorted = await defaultSort.call(
+      new Sequencer(vitest),
+      allSpecifications.toSorted(compareSpecifications),
+    );
+    baselineRank = new Map(
+      sorted.map((spec, index) => [moduleKey(spec.project, spec.moduleId), index]),
+    );
+  }
+  sequence.sequencer = class FixedOrderSequencer extends Sequencer {
+    async sort(files) {
+      if (order.requested !== null) {
+        return files.toSorted((a, b) => {
+          const rankA = order.requested.get(moduleKey(a.project, a.moduleId));
+          const rankB = order.requested.get(moduleKey(b.project, b.moduleId));
+          if (rankA !== undefined && rankB !== undefined && rankA !== rankB) return rankA - rankB;
+          if (rankA !== undefined && rankB === undefined) return -1;
+          if (rankA === undefined && rankB !== undefined) return 1;
+          return compareSpecifications(a, b);
+        });
+      }
+      if (order.fixed) return files.toSorted(compareSpecifications);
+      if (baselineRank !== null) {
+        return files.toSorted((a, b) => {
+          const rankA = baselineRank.get(moduleKey(a.project, a.moduleId));
+          const rankB = baselineRank.get(moduleKey(b.project, b.moduleId));
+          if (rankA !== undefined && rankB !== undefined && rankA !== rankB) return rankA - rankB;
+          if (rankA !== undefined && rankB === undefined) return -1;
+          if (rankA === undefined && rankB !== undefined) return 1;
+          return compareSpecifications(a, b);
+        });
+      }
+      return defaultSort.call(this, files);
+    }
+  };
+  return order;
+};
 
 /** Gives the hook timeout of a run: never shorter than `timeout_ms`, and no limit stays no limit. */
 const runHookTimeout = (projectHook, timeoutMs) =>
-  hasHookLimit(projectHook) ? Math.max(projectHook, timeoutMs ?? 0) : projectHook;
+  hasTimeoutLimit(projectHook) ? Math.max(projectHook, timeoutMs ?? 0) : projectHook;
 
 /**
  * Sets the test and hook timeouts of each project for one run. Vitest
@@ -408,9 +820,10 @@ const runHookTimeout = (projectHook, timeoutMs) =>
  * timeout when it is longer: `timeout_ms` comes from the test durations of
  * the dry run, which do not include a suite hook such as `beforeAll`. A
  * shorter hook timeout would report a slow hook as a kill. The API watchdog
- * stays the hard bound of a run. A dry run (`timeoutMs` null) uses the
- * project values. Vitest reads a hook timeout of 0 as no limit, so a project
- * hook timeout that is not a positive finite number stays as it is.
+ * stays the hard bound of a run. A dry run (`timeoutMs` null) runs the
+ * instrumented code, so it uses the project values times
+ * `DRY_RUN_TIMEOUT_FACTOR`. Vitest reads a timeout of 0 as no limit, so a
+ * project timeout that is not a positive finite number stays as it is.
  */
 const createTimeoutControl = (projects) => {
   const original = new Map(
@@ -421,7 +834,12 @@ const createTimeoutControl = (projects) => {
   );
   return (timeoutMs) => {
     for (const [project, values] of original) {
-      project.config.testTimeout = timeoutMs ?? values.test;
+      if (timeoutMs === null) {
+        project.config.testTimeout = dryRunTimeout(values.test);
+        project.config.hookTimeout = dryRunTimeout(values.hook);
+        continue;
+      }
+      project.config.testTimeout = timeoutMs;
       project.config.hookTimeout = runHookTimeout(values.hook, timeoutMs);
     }
   };
@@ -479,8 +897,8 @@ const createReuseControl = (projects, workers) => {
       for (const entry of entries) {
         const { project, reused: pool } = entry;
         if (reused) {
-          const { testTimeout, hookTimeout, bail } = project.config;
-          await pool.prepare(JSON.stringify([testTimeout, hookTimeout, bail]));
+          const { testTimeout, hookTimeout, bail, includeTaskLocation } = project.config;
+          await pool.prepare(JSON.stringify([testTimeout, hookTimeout, bail, includeTaskLocation]));
         }
         project.config.pool = reused ? pool.name : entry.pool;
         project.config.poolRunner = reused ? pool : entry.poolRunner;
@@ -498,50 +916,18 @@ const createReuseControl = (projects, workers) => {
 
 const DETECTED = new Set(["killed", "timeout"]);
 
-// The longest isolated dry run that still gets the check for shared runs.
-// The check repeats the dry run, and the API waits at most `--setup-timeout`
-// (2 minutes by default) for the first dry run of a companion.
-const SHARED_CHECK_MAX_DRY_RUN_MS = 45_000;
+// Check every test, even when its name changed or another failure decided
+// the verdict. A suite hook reports its timeout outside the tests.
+const hasTimeout = ({ testCases, body }) =>
+  testCases.some(
+    (testCase) => testCase.result().errors?.length > 0 && failureKind(testCase) === "timeout",
+  ) || body.unhandled_errors.some((error) => TIMEOUT_MESSAGE.test(error.message));
+
+/** The worker modes of a run request that share one worker for its files. */
+const SHARED_MODES = new Set(["shared", "reused"]);
 
 /** The start time of a test module in its worker, or infinity when unknown. */
 const startTime = (testModule) => testModule.task?.result?.startTime ?? Number.POSITIVE_INFINITY;
-
-/**
- * Gives the status of each test of a run, keyed by module, test name and
- * the position among the tests of the module with the same name.
- */
-const statusByTest = (result) => {
-  const statuses = new Map();
-  for (const testModule of result.testModules) {
-    const seen = new Map();
-    for (const testCase of testModule.children.allTests()) {
-      const name = `${moduleKey(testModule.project, testModule.moduleId)}\u0000${testCase.fullName}`;
-      const position = seen.get(name) ?? 0;
-      seen.set(name, position + 1);
-      statuses.set(`${name}\u0000${position}`, testStatus(testCase));
-    }
-  }
-  return statuses;
-};
-
-/** Gives the errors outside a test of a run as a set of file and message. */
-const errorSet = (result, root) =>
-  new Set(runErrors(result, root).map(({ file, message }) => `${file}\u0000${message}`));
-
-/**
- * True when a run in one shared worker gives each test the status of the
- * isolated run, with no extra error outside a test. A test that depends on a
- * fresh worker for each file (for example a global that another file sets)
- * makes the two runs differ.
- */
-const sameOutcome = (isolated, shared, root) => {
-  const left = statusByTest(isolated);
-  const right = statusByTest(shared);
-  if (left.size !== right.size) return false;
-  for (const [key, status] of left) if (right.get(key) !== status) return false;
-  const isolatedErrors = errorSet(isolated, root);
-  return [...errorSet(shared, root)].every((error) => isolatedErrors.has(error));
-};
 
 /**
  * Sets the fail-fast value of a run on the root config and on each project.
@@ -556,6 +942,29 @@ const setBail = (vitest, bail) => {
   for (const project of vitest.projects) {
     project.config.bail = value;
   }
+};
+
+/**
+ * Controls task location collection for each run. Dry runs always enable
+ * `includeTaskLocation` so test line numbers are reported. Mutant runs and
+ * worker checks restore each project's configured setting (defaulting to
+ * `false` when unset), so projects whose tests read `task.location` keep
+ * working while other projects avoid per-test stack-trace overhead.
+ */
+const createTaskLocationControl = (vitest) => {
+  const rootOriginal = vitest.config.includeTaskLocation === true;
+  const projectOriginal = new Map(
+    vitest.projects.map((project) => [
+      project,
+      (project.config.includeTaskLocation ?? vitest.config.includeTaskLocation) === true,
+    ]),
+  );
+  return (forDryRun) => {
+    vitest.config.includeTaskLocation = forDryRun ? true : rootOriginal;
+    for (const [project, original] of projectOriginal) {
+      project.config.includeTaskLocation = forDryRun ? true : original;
+    }
+  };
 };
 
 const groupByFile = (specifications, root) => {
@@ -592,11 +1001,28 @@ const selectSpecifications = (specifications, root, files) => {
     });
 };
 
+/** The smallest epoch time in milliseconds that a start time can have. */
+const EPOCH_FLOOR_MS = Date.UTC(2020, 0, 1);
+
 /**
- * Keeps the test modules of one run in the order of its specifications. The
- * Vitest state also keeps the test modules of earlier runs.
+ * True when `testModule` started at or after `at` (epoch milliseconds), or
+ * has no epoch start time. Vitest keeps the module of a file from its last
+ * run. A file that bail cancels before it starts keeps the results of that
+ * earlier run, for example a test timeout of a worker check, so these
+ * results are not evidence of this run. A start time that is not an epoch
+ * time cannot be compared with `at`, so the module counts.
  */
-const modulesOfRun = (testModules, specifications) => {
+const startedSince = (testModule, at) => {
+  const begun = testModule.task?.result?.startTime;
+  return typeof begun !== "number" || begun < EPOCH_FLOOR_MS || begun >= at;
+};
+
+/**
+ * Keeps the test modules of one run that started at or after `at`, in the
+ * order of its specifications. The Vitest state also keeps the test modules
+ * of earlier runs.
+ */
+const modulesOfRun = (testModules, specifications, at) => {
   const order = new Map(
     specifications.map((specification, index) => [
       moduleKey(specification.project, specification.moduleId),
@@ -605,7 +1031,7 @@ const modulesOfRun = (testModules, specifications) => {
   );
   const position = (testModule) => order.get(moduleKey(testModule.project, testModule.moduleId));
   return testModules
-    .filter((testModule) => position(testModule) !== undefined)
+    .filter((testModule) => position(testModule) !== undefined && startedSince(testModule, at))
     .toSorted((left, right) => position(left) - position(right));
 };
 
@@ -650,6 +1076,64 @@ const failureFields = (testCase, directories) => {
 const dryRunReport = (testCase, base, directories) => {
   const report = { ...base, status: testStatus(testCase) ?? "skip" };
   return report.status === "fail" ? { ...report, ...failureFields(testCase, directories) } : report;
+};
+
+const isProbe = (id) => id.startsWith("r");
+
+/**
+ * True when the setup file took each reach probe after the last test of the
+ * module, so that the module has each probe of its own run: the `aroundAll`
+ * hook of the setup file marked it, the hooks run in stack order, and the
+ * setup files run one after the other, so the hook of the setup file is the
+ * outer one. Vitest 4.1 gives the worker the order of the root config, and
+ * Vitest 5 the order of the project config, so both configs must agree.
+ */
+const ownsProbes = (testModule) => {
+  const configs = [testModule.project.config, testModule.project.vitest?.config];
+  return (
+    testModule.meta().fallowOwnProbes === true &&
+    configs.every((config) => {
+      const sequence = config?.sequence ?? {};
+      return sequence.hooks === "stack" && sequence.setupFiles !== "parallel";
+    })
+  );
+};
+
+/**
+ * True when Vitest runs user setup files in parallel with the companion setup
+ * file. A user setup file can then execute before the companion installs the
+ * probe runtime, so its module and call probes can be lost.
+ */
+const hasParallelUserSetupFiles = (testModule, majorVersion) => {
+  const configs =
+    majorVersion >= 5
+      ? [testModule.project.config]
+      : [testModule.project.vitest?.config, testModule.project.config];
+  return (
+    configs.some((config) => config?.sequence?.setupFiles === "parallel") &&
+    testModule.project.config.setupFiles.some((file) => file !== SETUP_FILE)
+  );
+};
+
+/**
+ * Moves the reach probes that fired outside each test of one dry-run module
+ * (module loads, hooks, cleanups) to the hits of one test of the module, so
+ * that the record of the file holds the probes of its own run, not the
+ * probes of each file of the dry-run share. When the module does not own
+ * each of its probes (see `ownsProbes`), or no test of it ran, the probes
+ * stay static hits of the share, which holds them for each file of the
+ * share. Gives the static hits that stay.
+ */
+const fileStaticProbes = (testModule, entries) => {
+  const statics = entries.flatMap((entry) => entry.staticHits);
+  const carrier = entries.find((entry) => hasRun(entry.report.status));
+  const tail = metaList(testModule.meta(), "fallowTailProbes");
+  if (carrier === undefined || !ownsProbes(testModule)) {
+    return [...statics, ...tail];
+  }
+  const probes = [...statics.filter(isProbe), ...tail];
+  if (probes.length > 0) carrier.hits = [...new Set([...carrier.hits, ...probes])];
+  return statics.filter((id) => !isProbe(id));
 };
 
 /** Reads each test of one dry-run module with its hits, its loaded paths and its report entry. */
@@ -701,12 +1185,26 @@ const runTestEntry = (testCase, testId, directories) => {
     : [{ test_id: testId, status }];
 };
 
-const collectRunTests = (testModules, testIdByTask, directories) =>
-  testModules.flatMap((testModule) =>
-    [...testModule.children.allTests()].flatMap((testCase) =>
-      runTestEntry(testCase, testIdByTask.get(testCase.id), directories),
-    ),
-  );
+const collectRunTests = (testModules, testIdByTask, directories, root, testIdPrefix) => {
+  let identityMismatch = false;
+  const tests = testModules.flatMap((testModule) => {
+    const testCases = [...testModule.children.allTests()];
+    const names = uniqueNames(testCases.map((testCase) => testCase.fullName));
+    const file = toPosix(relative(realPath(root), realPath(testModule.moduleId)));
+    const prefix = testIdPrefix(testModule.project);
+    return testCases.flatMap((testCase, index) => {
+      const adoptedId = testIdByTask.get(testCase.id);
+      if (adoptedId === undefined || !hasRun(testStatus(testCase))) return [];
+      const collectedId = `${prefix}${file}${TEST_ID_SEPARATOR}${names[index]}`;
+      if (collectedId !== adoptedId) {
+        identityMismatch = true;
+        return [];
+      }
+      return runTestEntry(testCase, adoptedId, directories);
+    });
+  });
+  return { tests, identityMismatch };
+};
 
 /**
  * Sets the variables that the Vitest CLI sets before it calls `createVitest`.
@@ -722,6 +1220,37 @@ const setVitestEnv = () => {
 };
 
 /**
+ * Vitest applies `VITEST_MAX_WORKERS` after the config options, so an
+ * inherited value replaces the `maxWorkers: 1` of the adapter. The mutation
+ * run starts one companion for each unit of `--concurrency`, and each
+ * companion must run one worker. The step comes after the `options.env`
+ * values, so no source of the variable can change the worker count.
+ */
+const WORKER_COUNT_ENV = "VITEST_MAX_WORKERS";
+
+const clearWorkerCountEnv = () => {
+  delete process.env[WORKER_COUNT_ENV];
+};
+
+/**
+ * The project that loads a replay file: a project in Node (not browser mode)
+ * whose root holds the file, the deepest root first. Without such a project,
+ * the first project in Node, else the first project.
+ */
+const holdsPath = (root, path) => {
+  const rel = relative(root, path);
+  return rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
+};
+
+const replayProject = (projects, path) => {
+  const inNode = projects.filter((project) => project.config.browser?.enabled !== true);
+  const holding = inNode
+    .filter((project) => holdsPath(project.config.root, path))
+    .toSorted((left, right) => right.config.root.length - left.config.root.length);
+  return holding[0] ?? inNode[0] ?? projects[0];
+};
+
+/**
  * Creates the Vitest adapter for an `init` request. It starts one Vitest
  * instance with no file parallelism and one worker, and keeps the project
  * `isolate` setting.
@@ -730,31 +1259,47 @@ const setVitestEnv = () => {
  * `loadAdapter` returns. The `ignoreExports` entry of the Fallow config
  * keeps it out of the unused-export and duplicate-export findings.
  */
-export const createAdapter = async (init) => {
+export const createAdapter = async (init, loadVitest = loadProjectVitest) => {
   validateInit(init);
   const root = resolve(init.root);
-  const { createVitest, version, workers } = await loadProjectVitest(root);
+  const { createVitest, version, workers } = await loadVitest(root);
+  const majorVersion = parseVersion(version)?.[0] ?? 5;
   const overlay = buildOverlay(root, init.run_dir, init.path_map);
   const directories = errorDirectories(root, init.run_dir);
   const loaded = new Set();
   setVitestEnv();
   Object.assign(process.env, init.options?.env ?? {});
+  clearWorkerCountEnv();
 
+  const cacheOptions = moduleCacheOptions(version, root, init.run_dir);
+  let onDryRunModuleEnd = null;
+  const reporter = {
+    onTestModuleEnd: (testModule) => onDryRunModuleEnd?.(testModule),
+  };
   const vitest = await createVitestInstance({
     createVitest,
-    version,
     init: { ...init, root },
-    plugin: overlayPlugin(overlay, loaded),
+    plugin: overlayPlugin(
+      overlay,
+      loaded,
+      cacheOptions,
+      new Set(init.options?.probe_only_files ?? []),
+    ),
+    cacheOptions,
+    reporter,
   });
   await assertOverlayInEachProject(vitest);
-  forceRunnerOptions(vitest);
+  forceRunnerOptions(vitest, majorVersion);
   provideOverlay(vitest, overlay);
   const workDir = createWorkDir("fallow-mutation-vitest-", overlay);
   provideSubprocessPreload(vitest, workDir.overlayPath);
-  const freshModulesPerRun = vitest.projects.every((project) => project.config.isolate !== false);
+  const freshModulesPerRun = vitest.projects.every(isProjectIsolated);
+  const reloadInvalidates = !freshModulesPerRun && canInvalidateOnReload(vitest);
   const setTimeouts = createTimeoutControl(vitest.projects);
+  const setTaskLocation = createTaskLocationControl(vitest);
 
   const allSpecifications = await vitest.globTestSpecifications();
+  const fileOrder = await fileOrderSwitch(vitest, allSpecifications, !freshModulesPerRun);
   const initFiles = selectSpecifications(allSpecifications, root, init.options?.test_files);
   const testIndex = new Map();
   // With more than one project, a test id names its project, so that a file
@@ -763,34 +1308,70 @@ export const createAdapter = async (init) => {
     vitest.projects.length > 1 ? `${project.name}${TEST_ID_SEPARATOR}` : "";
 
   const setShared = createIsolationControl(vitest.projects);
-  // Mutant and control runs share one worker for their test files only after
-  // a dry run proves that the tests give the same results that way.
-  let sharedRuns = false;
-  // Mutant runs keep one worker process only after a dry run proves that the
-  // tests give the same results in a reused process, also on a second load.
-  let reusedRuns = false;
+  // A run shares one worker for its test files, or also keeps the worker
+  // process, only when its request names that mode. The API sends the mode
+  // that a `check_workers` request proved for the same tests.
   const reuse = createReuseControl(vitest.projects, workers);
+  // The test modules of the last runs of the reused process, or null for a
+  // new process.
+  let processSet = null;
+  const recycle = async () => {
+    processSet = null;
+    await reuse.recycle();
+  };
+  const reload = async () => {
+    if (freshModulesPerRun) return { method: "noop" };
+    if (!reloadInvalidates) return { method: "restart_required" };
+    await recycle();
+    return { method: "invalidate" };
+  };
   const runSpecifications = async (
     specifications,
-    { mutantId, bail, timeoutMs = null, loopBudgetMs = null, shared = false, reuseProcess = null },
+    {
+      mutantId,
+      bail,
+      timeoutMs = null,
+      loopBudgetMs = null,
+      shared = false,
+      reusable = false,
+      reuseProcess = null,
+      recordArgs = false,
+      includeTaskLocation = false,
+    },
   ) => {
     provideActiveMutant(vitest, mutantId, loopBudgetMs);
+    for (const project of vitest.projects) project.provide(RECORD_ARGS_KEY, recordArgs);
     // A mutant run in a shared worker keeps the worker process for the next
-    // mutant run. Control and dry runs, and runs without bail, start a new
-    // one. The dry-run check passes `reuseProcess` to test the reused process.
-    const reused = reuseProcess ?? (reusedRuns && shared && bail && mutantId !== null);
+    // mutant run when its group allows it. Control and dry runs, and runs
+    // without bail, start a new one. A worker check passes `reuseProcess` to
+    // test the reused process.
+    const reused = reuseProcess ?? (reusable && shared && bail && mutantId !== null);
     setTimeouts(reused ? reusedTimeout(timeoutMs) : timeoutMs);
     setBail(vitest, bail);
+    setTaskLocation(includeTaskLocation);
     setShared(shared);
+    fileOrder.fixed = shared;
     await reuse.select(reused);
     // Vitest copies the pool of the project into a specification when it
     // creates it, so a caller can create them only after the pool is set.
     const specs = typeof specifications === "function" ? specifications() : specifications;
-    const result = await withOverlayCheck(workDir.overlayPath, () =>
-      vitest.runTestSpecifications(specs),
-    );
+    // Preserve the requested file order on overlay bail runs so the fastest
+    // covering test file runs first before slower files are loaded.
+    fileOrder.requested =
+      mutantId === null && bail && !shared
+        ? new Map(specs.map((spec, index) => [moduleKey(spec.project, spec.moduleId), index]))
+        : null;
+    const at = Date.now();
+    let result;
+    try {
+      result = await withOverlayCheck(workDir.overlayPath, () =>
+        vitest.runTestSpecifications(specs),
+      );
+    } finally {
+      fileOrder.requested = null;
+    }
     return {
-      testModules: modulesOfRun(result.testModules, specs),
+      testModules: modulesOfRun(result.testModules, specs, at),
       unhandledErrors: result.unhandledErrors ?? [],
     };
   };
@@ -815,110 +1396,124 @@ export const createAdapter = async (init) => {
         moduleId: testModule.moduleId,
         taskId: entry.taskId,
       });
-      for (const id of entry.staticHits) summary.staticHits.add(id);
       if (entry.repeated) summary.duplicates.add(entry.report.test_id);
-      summary.tests.push(entry.report);
+      // Vitest derives a task id from the file path, the project name and
+      // the position of the test in its file, so another companion of the
+      // run can select the same test by it.
+      const index =
+        entry.report.status === "pass"
+          ? { project: testModule.project.name, module: testModule.moduleId, task: entry.taskId }
+          : undefined;
+      summary.tests.push(index === undefined ? entry.report : { ...entry.report, index });
+    }
+    for (const id of fileStaticProbes(testModule, entries)) summary.staticHits.add(id);
+    const meta = testModule.meta();
+    for (const id of metaList(meta, "fallowChildStatics")) summary.staticHits.add(id);
+    for (const id of metaList(meta, "fallowTailStatics")) summary.staticHits.add(id);
+    for (const source of metaList(meta, "fallowChildLoaded")) loaded.add(source);
+    if (meta.fallowChildLost === true || hasParallelUserSetupFiles(testModule, majorVersion)) {
+      summary.incomplete.add(file);
     }
     Object.assign(summary.hits, Object.fromEntries(attributeHits(entries)));
     summary.setup[file] = (summary.setup[file] ?? 0) + moduleSetupMs(testModule, entries);
   };
 
-  /**
-   * Runs the dry-run files once more in one shared worker and compares the
-   * outcome with the isolated dry run. A failure of the shared run turns
-   * sharing off and keeps the dry run.
-   */
-  const sharesLikeIsolated = async (specifications, isolated) => {
-    try {
-      const shared = await runSpecifications(specifications, {
-        mutantId: null,
-        bail: false,
-        shared: true,
-      });
-      return sameOutcome(isolated, shared, root);
-    } catch {
-      return false;
-    }
-  };
-
-  /**
-   * Decides how later runs use worker processes, from the outcome of the
-   * isolated dry run. The dry-run files run again in one reused process: the
-   * first round shares one worker for all files in a fresh process, and the
-   * second round loads each module a second time in the same process, which
-   * shows a module that fails when it loads again. A first round that
-   * differs falls back to the plain shared check. The rounds run without
-   * bail, so they get the status of each test. Mutant runs use bail, so they
-   * start a new process.
-   */
-  const workerModes = async (specifications, isolated) => {
-    if (!reuse.available) {
-      return { shared: await sharesLikeIsolated(specifications, isolated), reused: false };
-    }
-    const again = () =>
-      specifications.map((specification) =>
-        specification.project.createSpecification(specification.moduleId),
-      );
-    const round = async () => {
-      try {
-        const reused = await runSpecifications(again, {
-          mutantId: null,
-          bail: false,
-          shared: true,
-          reuseProcess: true,
-        });
-        return sameOutcome(isolated, reused, root);
-      } catch {
-        return false;
-      }
-    };
-    try {
-      if (!(await round())) {
-        await reuse.recycle();
-        return { shared: await sharesLikeIsolated(specifications, isolated), reused: false };
-      }
-      return { shared: true, reused: await round() };
-    } finally {
-      await reuse.recycle();
-    }
-  };
-
-  const dryRun = async (request) => {
+  const dryRun = async (request, { reportProgress } = {}) => {
     validateDryRun(request);
     const selected = dryRunSelection(request.test_files);
     const started = performance.now();
     const specifications = selected.map(([, specification]) => specification);
-    const result = await runSpecifications(specifications, { mutantId: null, bail: false });
-    const checked =
-      freshModulesPerRun &&
-      specifications.length > 1 &&
-      performance.now() - started <= SHARED_CHECK_MAX_DRY_RUN_MS;
-    const modes = checked
-      ? await workerModes(specifications, result)
-      : { shared: false, reused: false };
-    sharedRuns = modes.shared;
-    reusedRuns = modes.reused;
     const fileByModule = new Map(
       selected.map(([file, spec]) => [moduleKey(spec.project, spec.moduleId), file]),
     );
+    const reported = new Set();
+    const total = fileByModule.size;
+    onDryRunModuleEnd = (testModule) => {
+      const key = moduleKey(testModule.project, testModule.moduleId);
+      const file = fileByModule.get(key);
+      if (file === undefined || reported.has(key)) return;
+      reported.add(key);
+      return reportProgress?.({ file, completed: reported.size, total });
+    };
+    let result;
+    try {
+      result = await runSpecifications(specifications, {
+        mutantId: null,
+        bail: false,
+        includeTaskLocation: true,
+      });
+    } finally {
+      onDryRunModuleEnd = null;
+    }
     const summary = {
       tests: [],
       hits: {},
       staticHits: new Set(),
       duplicates: new Set(),
+      incomplete: new Set(),
       setup: {},
     };
     for (const testModule of result.testModules) {
       const file = fileByModule.get(moduleKey(testModule.project, testModule.moduleId));
       recordDryRunModule(testModule, file, summary);
     }
-    return dryRunResult({
+    const report = dryRunResult({
       started,
       summary,
       errors: runErrors(result, root),
       pathMap: init.path_map,
       loaded,
     });
+    if (summary.incomplete.size > 0) report.incomplete_files = [...summary.incomplete].toSorted();
+    return report;
+  };
+
+  /**
+   * Takes index entries of tests from the dry run of another companion of
+   * the run. A later run can then select these tests with no dry run in this
+   * companion.
+   */
+  const adopt = (request) => {
+    validateAdopt(request);
+    const projects = new Map(vitest.projects.map((project) => [project.name, project]));
+    for (const { test_id: testId, index } of request.tests) {
+      expectRequest(
+        typeof index.project === "string" &&
+          typeof index.module === "string" &&
+          typeof index.task === "string",
+        "a Vitest index entry needs the strings project, module and task",
+      );
+      const project = projects.get(index.project);
+      expectRequest(project !== undefined, `unknown Vitest project: ${index.project}`);
+      testIndex.set(testId, { project, moduleId: index.module, taskId: index.task });
+    }
+    return { tests: request.tests.length };
+  };
+
+  /**
+   * Runs the dry-run test files once more with the recorder on, and gives
+   * the recorded arguments. The test results of this pass count for
+   * nothing, so a test that the wraps change never changes a run.
+   */
+  const record = async (request) => {
+    validateRecord(request);
+    const started = performance.now();
+    const specifications = dryRunSelection(request.test_files).map(([, spec]) => spec);
+    const result = await runSpecifications(specifications, {
+      mutantId: null,
+      bail: false,
+      recordArgs: true,
+    });
+    const records = new Map();
+    for (const testModule of result.testModules) {
+      for (const testCase of testModule.children.allTests()) {
+        addRecords(records, testCase.meta().fallowArgs);
+      }
+    }
+    return {
+      recorded_args: recordEntries(records),
+      duration_ms: Math.round(performance.now() - started),
+    };
   };
 
   /** Groups the requested tests into one specification for each test module. */
@@ -942,25 +1537,47 @@ export const createAdapter = async (init) => {
 
   /** Builds the `run_result` body of one run of `requested`. */
   const describeRun = (request, requested, testIdByTask, result, started) => {
-    const firstFailure = result.testModules
-      .flatMap((testModule) => [...testModule.children.allTests()])
-      .find((testCase) => testIdByTask.has(testCase.id) && testStatus(testCase) === "fail");
+    const testCases = result.testModules.flatMap((testModule) => [
+      ...testModule.children.allTests(),
+    ]);
+    const firstFailure = testCases.find(
+      (testCase) => testIdByTask.has(testCase.id) && testStatus(testCase) === "fail",
+    );
+    const { tests, identityMismatch } = collectRunTests(
+      result.testModules,
+      testIdByTask,
+      directories,
+      root,
+      testIdPrefix,
+    );
     return {
+      testCases,
       firstFailure,
       body: runResult({
         mutantId: request.mutant_id,
-        tests: collectRunTests(result.testModules, testIdByTask, directories),
+        tests,
         errors: runErrors(result, root),
         requestedCount: requested.length,
         durationMs: performance.now() - started,
         // Only the thread CPU clock makes a loop timeout final. Host load can
         // use wall time, so a wall-clock loop timeout gets the normal retry.
         loopTimeout: firstFailure !== undefined && hasErrorNamed(firstFailure, [LOOP_TIMEOUT_NAME]),
+        runtimeError: identityMismatch,
       }),
     };
   };
 
-  const runRequested = async (request, requested, shared) => {
+  /**
+   * The worker mode of one run: `reused` when a mutant run keeps the worker
+   * process of the run before it, `shared` when its test files share one
+   * worker, else `isolated`.
+   */
+  const workerModeOf = (request, { shared, reusable }) => {
+    if (!shared) return "isolated";
+    return reusable && request.bail && request.mutant_id !== null ? "reused" : "shared";
+  };
+
+  const runRequested = async (request, requested, { shared, reusable }) => {
     let testIdByTask;
     const specifications = () => {
       const selected = specificationsFor(requested);
@@ -974,8 +1591,11 @@ export const createAdapter = async (init) => {
       timeoutMs: request.timeout_ms,
       loopBudgetMs: request.loop_budget_ms ?? null,
       shared,
+      reusable,
     });
-    return { result, ...describeRun(request, requested, testIdByTask, result, started) };
+    const described = describeRun(request, requested, testIdByTask, result, started);
+    const workerMode = workerModeOf(request, { shared, reusable });
+    return { result, ...described, body: { ...described.body, worker_mode: workerMode } };
   };
 
   /**
@@ -1014,48 +1634,238 @@ export const createAdapter = async (init) => {
     return tests.length > 0 ? tests : null;
   };
 
+  /** True when each requested test passed and the run has no error outside a test. */
+  const eachPassed = (result, requested, testIdByTask) => {
+    if (runErrors(result, root).length > 0) return false;
+    const passed = result.testModules
+      .flatMap((testModule) => [...testModule.children.allTests()])
+      .filter((testCase) => testIdByTask.has(testCase.id) && testStatus(testCase) === "pass");
+    return passed.length === requested.length;
+  };
+
+  /**
+   * Runs the requested tests with no active mutant in one shared worker and
+   * gives true when each test passes. With `reuseProcess`, the run uses the
+   * reused worker process. The first failure decides the round, so bail stops
+   * it: a second test that waits forever then does not add a test timeout.
+   */
+  const passesShared = async (requested, timeoutMs, reuseProcess) => {
+    try {
+      let testIdByTask;
+      const result = await runSpecifications(
+        () => {
+          const selected = specificationsFor(requested);
+          testIdByTask = selected.testIdByTask;
+          return selected.specifications;
+        },
+        { mutantId: null, bail: true, timeoutMs, shared: true, reuseProcess },
+      );
+      return eachPassed(result, requested, testIdByTask);
+    } catch {
+      return false;
+    }
+  };
+
+  /**
+   * Decides the worker mode of later runs of the requested tests. The API
+   * sends only tests that passed in the dry run. The first round runs them
+   * in one worker of a new reused process. The second round loads each
+   * module a second time in the same process, which shows a module that
+   * fails when it loads again. A first round that fails gets the plain
+   * shared check. The mode is `isolated` when no round passes.
+   */
+  const workerModeFor = async (requested, timeoutMs) => {
+    if (!freshModulesPerRun) return "isolated";
+    if (!reuse.available) {
+      return (await passesShared(requested, timeoutMs, false)) ? "shared" : "isolated";
+    }
+    await recycle();
+    if (await passesShared(requested, timeoutMs, true)) {
+      if (await passesShared(requested, timeoutMs, true)) {
+        processSet = moduleSetOf(requested);
+        return "reused";
+      }
+      await recycle();
+      return "shared";
+    }
+    await recycle();
+    return (await passesShared(requested, timeoutMs, false)) ? "shared" : "isolated";
+  };
+
+  const checkWorkers = async (request) => {
+    validateCheckWorkers(request);
+    const requested = [...new Set(request.test_ids)];
+    for (const testId of requested) {
+      expectRequest(testIndex.has(testId), `unknown test id (send dry_run first): ${testId}`);
+    }
+    const started = performance.now();
+    const workerMode = await workerModeFor(requested, request.timeout_ms);
+    return { worker_mode: workerMode, duration_ms: Math.round(performance.now() - started) };
+  };
+
+  /** A key of the test modules of the requested tests. */
+  const moduleSetOf = (requested) =>
+    [
+      ...new Set(
+        requested.map((testId) => {
+          const entry = testIndex.get(testId);
+          return entry === undefined ? testId : moduleKey(entry.project, entry.moduleId);
+        }),
+      ),
+    ]
+      .toSorted(byCodeUnit)
+      .join("\n");
+
   const run = async (request) => {
     validateRun(request);
     const requested = [...new Set(request.test_ids)];
-    const outcome = await runRequested(request, requested, sharedRuns);
-    // A reused worker whose tests added a global or changed the environment
-    // gets a new process, so that the next mutant starts clean.
-    const polluted = outcome.result.testModules.some((testModule) =>
-      [...testModule.children.allTests()].some((testCase) => testCase.meta().fallowPolluted),
-    );
-    if (polluted) await reuse.recycle();
-    if (!sharedRuns || !DETECTED.has(outcome.body.status)) return outcome.body;
+    const shared = freshModulesPerRun && SHARED_MODES.has(request.worker_mode);
+    const reusable = shared && request.worker_mode === "reused" && reuse.available;
+    const isolated = { shared: false, reusable: false };
+    const set = moduleSetOf(requested);
+    // A check proves the files of one set in a new process. The reused
+    // process can hold state of the runs of another set that no guard sees,
+    // for example a module that Node loaded itself. When the check proved a
+    // superset of this run, repeating the subset alone in the same reused
+    // process is also unproven.
+    const crossed =
+      reusable &&
+      processSet !== null &&
+      (processSet !== set || request.confirm_reused_kills === true);
+    const runs = [];
+    const execute = async (testIds, mode) => {
+      const result = await runRequested(request, testIds, mode);
+      runs.push({
+        worker_mode: result.body.worker_mode,
+        duration_ms: result.body.duration_ms,
+      });
+      return result;
+    };
+    const finish = (selected) => {
+      if (runs.length <= 1) return selected.body;
+      const totalMs = runs.reduce((sum, entry) => sum + entry.duration_ms, 0);
+      return { ...selected.body, duration_ms: totalMs, worker_runs: runs };
+    };
+    const outcome = await execute(requested, { shared, reusable });
+    const polluted = outcome.testCases.some((testCase) => testCase.meta().fallowPolluted);
+    // A timeout can leave a pending promise that the worker state check
+    // cannot see. Close the worker before confirmation or the next mutant.
+    if (polluted || (outcome.body.worker_mode === "reused" && hasTimeout(outcome))) {
+      await recycle();
+    } else if (reusable) processSet = set;
+    if (!shared || !DETECTED.has(outcome.body.status)) return finish(outcome);
     // A kill with no failing test (an error outside each test) can come from
     // a timer or a promise of an earlier run of a reused process.
-    if (reusedRuns && outcome.firstFailure === undefined) {
-      return (await runRequested(request, requested, false)).body;
+    if (reusable && outcome.firstFailure === undefined) {
+      return finish(await execute(requested, isolated));
     }
     // A mutant can leave state in a module that a later test file of the
     // shared worker reads, which an isolated run never shows. A kill in a
-    // later file, or in a worker with changed globals, must also kill in a
-    // fresh worker, or the run is repeated with each file in its own worker.
-    const later = laterDecidingTests(requested, outcome.result, outcome.firstFailure, polluted);
-    if (later === null) return outcome.body;
-    const alone = await runRequested(request, later, false);
-    if (DETECTED.has(alone.body.status)) return outcome.body;
-    return (await runRequested(request, requested, false)).body;
+    // later file, in a worker with changed globals, or in a process that ran
+    // another set or an unproven subset before, must also kill in a fresh
+    // worker, or the run is repeated with each file in its own worker.
+    const later = laterDecidingTests(
+      requested,
+      outcome.result,
+      outcome.firstFailure,
+      polluted || crossed,
+    );
+    if (later === null) return finish(outcome);
+    const alone = await execute(later, isolated);
+    if (DETECTED.has(alone.body.status)) return finish(outcome);
+    if (reusable) await recycle();
+    if (later.length === requested.length) return finish(alone);
+    return finish(await execute(requested, isolated));
+  };
+
+  /**
+   * Gives the files of the request that the selected projects do not list
+   * and that an unselected project lists. A second Vitest instance with no
+   * project filter lists the test files of each project. It runs no test,
+   * and it closes after the listing.
+   */
+  const listUnselected = async (request) => {
+    validateListUnselected(request);
+    const selected = new Set(initFiles.map(([file]) => file));
+    const candidates = [...new Set(request.test_files.map(toPosix))].filter(
+      (file) => !selected.has(file),
+    );
+    if (candidates.length === 0 || (init.options?.projects ?? []).length === 0) {
+      return { test_files: [] };
+    }
+    const unfiltered = await createVitestInstance({
+      createVitest,
+      init: { ...init, root, options: { ...init.options, projects: [] } },
+      plugin: { name: LIST_PLUGIN },
+      cacheOptions,
+    });
+    try {
+      const listed = groupByFile(await unfiltered.globTestSpecifications(), root);
+      return { test_files: candidates.filter((file) => listed.has(file)).toSorted(byCodeUnit) };
+    } finally {
+      await unfiltered.close();
+    }
+  };
+
+  /** Runs one replay call as the only test of a run, in a new worker. */
+  const replayCall = async (project, request, call) => {
+    const testTimeoutMs = request.call_timeout_ms + REPLAY_TEST_MARGIN_MS;
+    for (const each of vitest.projects) {
+      each.provide(REPLAY_KEY, { ...request, ...call, test_timeout_ms: testTimeoutMs });
+    }
+    const result = await runSpecifications(() => [project.createSpecification(REPLAY_FILE)], {
+      mutantId: null,
+      bail: false,
+      timeoutMs: testTimeoutMs,
+    });
+    const testCase = result.testModules.flatMap((testModule) => [
+      ...testModule.children.allTests(),
+    ])[0];
+    const replayed = testCase?.meta().fallowReplay;
+    if (isPlainObject(replayed)) return replayed;
+    const errors = [
+      ...runErrors(result, root).map((error) => error.message),
+      ...(testCase?.result().errors ?? []).map((error) => errorMessage(error)),
+    ];
+    throw new CompanionError(
+      "internal",
+      `the replay test gave no result${errors.length > 0 ? `: ${errors.join("; ")}` : ""}`,
+    );
+  };
+
+  /**
+   * Runs each call of the replay in its own run, so each call has a new
+   * worker: globals, the environment and leftover timers of one call never
+   * reach the next call or the other side.
+   */
+  const replay = async (request) => {
+    validateReplay(request);
+    const entry = replayEntry(overlay, request.file);
+    const project = replayProject(vitest.projects, entry.path);
+    const started = performance.now();
+    const calls = [];
+    for (let index = 1; index <= request.calls; index += 1) {
+      for (const side of SIDES) {
+        const call = await replayCall(project, request, { side, module_path: entry.path });
+        calls.push({ side, index, ...call });
+      }
+    }
+    return { calls, duration_ms: Math.round(performance.now() - started) };
   };
 
   return {
     runnerVersion: version,
     testFiles: [...new Set(initFiles.map(([file]) => file))],
-    capabilities: {
-      per_test_attribution: true,
-      test_filter: true,
-      hot_switch: true,
-      bail: true,
-      fresh_modules_per_run: freshModulesPerRun,
-      batch_mutants: false,
-    },
+    capabilities: vitestCapabilities(freshModulesPerRun),
     notes: runnerNotes(vitest.projects),
     dryRun,
+    adopt,
+    checkWorkers,
     run,
-    reload: async () => ({ method: freshModulesPerRun ? "noop" : "restart_required" }),
+    replay,
+    record,
+    listUnselected,
+    reload,
     close: async () => {
       try {
         await reuse.close();
@@ -1065,4 +1875,30 @@ export const createAdapter = async (init) => {
       }
     },
   };
+};
+
+/**
+ * The parts of the adapter that the Vitest plugin of a test run of the
+ * project uses (`test-run/vitest.mjs`), so that its facts come from the same
+ * code as a dry run.
+ */
+export const testRunParts = {
+  overlayPlugin,
+  readDryRunTests,
+  ownsProbes,
+  metaList,
+  moduleSetupMs,
+  moduleErrors,
+  relativeTestFile,
+  wasRetried,
+  isProjectIsolated,
+  vitestCapabilities,
+  SETUP_FILE,
+  SUBPROCESS_PRELOAD,
+  ACTIVE_MUTANT_KEY,
+  LOOP_BUDGET_KEY,
+  OVERLAY_KEY,
+  SUBPROCESS_PRELOAD_KEY,
+  FRESH_MODULES_KEY,
+  RECORD_ARGS_KEY,
 };

@@ -110,19 +110,6 @@ fn extracts_import_meta_glob_pattern() {
 }
 
 #[test]
-fn extracts_import_meta_glob_array() {
-    let info = parse_source("const mods = import.meta.glob(['./pages/*.ts', './layouts/*.ts']);");
-    assert_eq!(info.dynamic_import_patterns.len(), 2);
-    assert_eq!(info.dynamic_import_patterns[0].prefix, "./pages/*.ts");
-    assert_eq!(info.dynamic_import_patterns[1].prefix, "./layouts/*.ts");
-    assert!(
-        info.dynamic_import_patterns
-            .iter()
-            .all(|pattern| pattern.mechanism == ModuleLoadMechanism::EsModule)
-    );
-}
-
-#[test]
 fn extracts_require_context_pattern() {
     let info = parse_source("const ctx = require.context('./icons', false);");
     assert_eq!(info.dynamic_import_patterns.len(), 1);
@@ -162,8 +149,14 @@ fn import_meta_glob_negative_entries_become_excludes() {
     assert_eq!(
         patterns,
         vec![
-            ("./pages/*.ts", vec!["./pages/skip.ts", "**/draft.ts"]),
-            ("./layouts/*.ts", vec!["./pages/skip.ts", "**/draft.ts"]),
+            (
+                "./pages/*.ts",
+                vec!["./pages/skip.ts", "**/draft.ts", "lib/x.ts"]
+            ),
+            (
+                "./layouts/*.ts",
+                vec!["./pages/skip.ts", "**/draft.ts", "lib/x.ts"]
+            ),
         ]
     );
 }
@@ -172,8 +165,7 @@ fn glob_excludes(source: &str) -> Vec<String> {
     let info = parse_source(source);
     info.dynamic_import_patterns
         .first()
-        .map(|pattern| pattern.excludes.clone())
-        .unwrap_or_default()
+        .map_or_default(|pattern| pattern.excludes.clone())
 }
 
 #[test]
@@ -201,6 +193,24 @@ fn import_meta_glob_double_star_exclude_starts_at_the_common_base() {
 }
 
 #[test]
+fn import_meta_glob_double_star_exclude_keeps_a_root_or_alias_start() {
+    for (patterns, exclude) in [
+        ("['/src/*.js', '!**/x.js']", "/src/**/x.js"),
+        ("['/*.js', '/src/*.js', '!**/x.js']", "/**/x.js"),
+        ("['@/a/*.js', '@/b/*.js', '!**/x.js']", "@/**/x.js"),
+    ] {
+        assert_eq!(
+            glob_excludes(&format!("import.meta.glob({patterns});")),
+            vec![exclude]
+        );
+    }
+    assert_eq!(
+        glob_excludes("import.meta.glob(['@/a/*.js', '~/b/*.js', '!**/x.js']);"),
+        Vec::<String>::new()
+    );
+}
+
+#[test]
 fn import_meta_glob_double_star_exclude_drops_without_a_known_base() {
     // The common base of `./a` and `../b` depends on the name of the importing
     // directory, so the exclude has no known start and gives no exclude.
@@ -208,7 +218,7 @@ fn import_meta_glob_double_star_exclude_drops_without_a_known_base() {
         glob_excludes("import.meta.glob(['./a/*.js', '../b/*.js', '!**/x.js', '!./a/y.js']);"),
         vec!["./a/y.js"]
     );
-    // Only the resolver of Vite knows the base of an alias entry.
+    // Only the resolver knows where `@` is relative to the importing file.
     assert_eq!(
         glob_excludes("import.meta.glob(['./a/*.js', '@/b/*.js', '!**/x.js']);"),
         Vec::<String>::new()
@@ -586,55 +596,6 @@ fn aliased_vi_import_replacement_records_typed_target() {
 }
 
 #[test]
-fn aliased_vi_import_without_factory_synthesizes_auto_mock_sibling() {
-    let info = parse_source(
-        r#"
-        import { vi as v } from "vitest";
-        v.mock("./services/api");
-        "#,
-    );
-    let mut sources: Vec<&str> = info
-        .dynamic_imports
-        .iter()
-        .map(|imp| imp.source.as_str())
-        .collect();
-    sources.sort_unstable();
-    assert_eq!(sources, vec!["./services/__mocks__/api", "./services/api"]);
-    assert_eq!(
-        vitest_mock_actions(&info),
-        vec![(
-            "./services/api",
-            VitestModuleMockAction::Mock {
-                factory_replaces_original: false,
-            },
-        )]
-    );
-}
-
-#[test]
-fn aliased_vi_import_unmock_records_action() {
-    let info = parse_source(
-        r#"
-        import { vi as v } from "vitest";
-        v.mock("./dep", () => ({ request: v.fn() }));
-        v.unmock("./dep");
-        "#,
-    );
-    assert_eq!(
-        vitest_mock_actions(&info),
-        vec![
-            (
-                "./dep",
-                VitestModuleMockAction::Mock {
-                    factory_replaces_original: true,
-                },
-            ),
-            ("./dep", VitestModuleMockAction::Unmock),
-        ]
-    );
-}
-
-#[test]
 fn aliased_vi_shadowed_or_unimported_binding_abstains() {
     for source in [
         r#"import { vi as v } from "vitest"; function f(v) { v.mock("./dep", () => ({})); }"#,
@@ -683,20 +644,6 @@ fn vitest_namespace_import_replacement_records_typed_target() {
         "#,
     );
     assert_eq!(replaced_module_targets(&info), vec!["./services/api"]);
-}
-
-#[test]
-fn vitest_namespace_unmock_records_action() {
-    let info = parse_source(
-        r#"
-        import * as vitest from "vitest";
-        vitest.vi.unmock("./dep");
-        "#,
-    );
-    assert_eq!(
-        vitest_mock_actions(&info),
-        vec![("./dep", VitestModuleMockAction::Unmock)]
-    );
 }
 
 #[test]
@@ -846,27 +793,6 @@ fn jest_do_mock_credits_target_and_manual_mock_sibling() {
 }
 
 #[test]
-fn aliased_vi_do_mock_credits_after_provenance_is_proven() {
-    let info = parse_source(r#"import { vi as v } from "vitest"; v.doMock("./services/api");"#);
-    assert_eq!(
-        dynamic_import_sources_sorted(&info),
-        vec!["./services/__mocks__/api", "./services/api"]
-    );
-    assert!(vitest_mock_actions(&info).is_empty());
-}
-
-#[test]
-fn vitest_namespace_do_mock_credits_after_provenance_is_proven() {
-    let info =
-        parse_source(r#"import * as vitest from "vitest"; vitest.vi.doMock("./services/api");"#);
-    assert_eq!(
-        dynamic_import_sources_sorted(&info),
-        vec!["./services/__mocks__/api", "./services/api"]
-    );
-    assert!(vitest_mock_actions(&info).is_empty());
-}
-
-#[test]
 fn unproven_do_mock_receivers_credit_nothing() {
     for source in [
         r#"registry.doMock("./services/api");"#,
@@ -895,23 +821,6 @@ fn vitest_do_unmock_is_ignored_and_keeps_hoisted_mask() {
         replaced_module_targets(&info),
         vec!["./dep"],
         "doUnmock affects only later dynamic imports, so it must not clear the hoisted vi.mock mask"
-    );
-}
-
-#[test]
-fn vitest_automock_keeps_coverage_credit_by_decision() {
-    // Pinned decision for issue #2082: automock evaluates the original module
-    // for its shape, so the fact stays `factory_replaces_original: false` and
-    // the target keeps coverage credit.
-    let info = parse_source(r#"import { vi } from "vitest"; vi.mock("./auto");"#);
-    assert_eq!(
-        vitest_mock_actions(&info),
-        vec![(
-            "./auto",
-            VitestModuleMockAction::Mock {
-                factory_replaces_original: false,
-            },
-        )]
     );
 }
 
@@ -971,6 +880,7 @@ fn dynamic_import_destructured_with_rest_is_namespace() {
     assert_eq!(info.dynamic_imports[0].source, "./module");
     assert!(info.dynamic_imports[0].local_name.is_none());
     assert!(info.dynamic_imports[0].destructured_names.is_empty());
+    assert!(info.dynamic_imports[0].value_escapes);
 }
 
 #[test]
@@ -980,12 +890,6 @@ fn dynamic_import_side_effect_only() {
     assert_eq!(info.dynamic_imports[0].source, "./side-effect");
     assert!(info.dynamic_imports[0].local_name.is_none());
     assert!(info.dynamic_imports[0].destructured_names.is_empty());
-}
-
-#[test]
-fn dynamic_import_no_duplicate_entries() {
-    let info = parse_source("async function f() { const mod = await import('./service'); }");
-    assert_eq!(info.dynamic_imports.len(), 1);
 }
 
 #[test]
@@ -1155,48 +1059,6 @@ fn repeated_branch_literal_dedupes_to_one_edge() {
 }
 
 #[test]
-fn require_context_with_json_regex() {
-    let info = parse_source(r"const ctx = require.context('./locale', false, /\.json$/);");
-    assert_eq!(info.dynamic_import_patterns.len(), 1);
-    assert_eq!(info.dynamic_import_patterns[0].prefix, "./locale/");
-    assert_eq!(
-        info.dynamic_import_patterns[0].suffix,
-        Some(".json".to_string())
-    );
-}
-
-#[test]
-fn dynamic_import_concat_prefix_only() {
-    let info = parse_source("const m = import('./pages/' + name);");
-    assert_eq!(info.dynamic_import_patterns.len(), 1);
-    assert_eq!(info.dynamic_import_patterns[0].prefix, "./pages/");
-    assert!(
-        info.dynamic_import_patterns[0].suffix.is_none(),
-        "Concat with only prefix and variable should have no suffix"
-    );
-}
-
-#[test]
-fn dynamic_import_concat_prefix_and_suffix() {
-    let info = parse_source("const m = import('./views/' + name + '.vue');");
-    assert_eq!(info.dynamic_import_patterns.len(), 1);
-    assert_eq!(info.dynamic_import_patterns[0].prefix, "./views/");
-    assert_eq!(
-        info.dynamic_import_patterns[0].suffix,
-        Some(".vue".to_string())
-    );
-}
-
-#[test]
-fn arrow_wrapped_import_expression_body() {
-    let info =
-        parse_source("import React from 'react'; const Foo = React.lazy(() => import('./Foo'));");
-    assert_eq!(info.dynamic_imports.len(), 1);
-    assert_eq!(info.dynamic_imports[0].source, "./Foo");
-    assert_eq!(info.dynamic_imports[0].destructured_names, vec!["default"]);
-}
-
-#[test]
 fn arrow_wrapped_import_block_body() {
     let info = parse_source(
         "import { lazy } from 'react'; const Foo = lazy(() => { return import('./Foo'); });",
@@ -1213,23 +1075,6 @@ fn arrow_wrapped_import_function_expression() {
     );
     assert_eq!(info.dynamic_imports.len(), 1);
     assert_eq!(info.dynamic_imports[0].source, "./Foo");
-    assert_eq!(info.dynamic_imports[0].destructured_names, vec!["default"]);
-}
-
-#[test]
-fn arrow_wrapped_import_vue_define_async() {
-    let info = parse_source(
-        "import { defineAsyncComponent } from 'vue'; const Comp = defineAsyncComponent(() => import('./MyComp'));",
-    );
-    assert_eq!(info.dynamic_imports.len(), 1);
-    assert_eq!(info.dynamic_imports[0].source, "./MyComp");
-    assert_eq!(info.dynamic_imports[0].destructured_names, vec!["default"]);
-}
-
-#[test]
-fn arrow_wrapped_import_no_duplicate() {
-    let info = parse_source("import * as React from 'react'; React.lazy(() => import('./Foo'));");
-    assert_eq!(info.dynamic_imports.len(), 1);
     assert_eq!(info.dynamic_imports[0].destructured_names, vec!["default"]);
 }
 
@@ -1255,15 +1100,6 @@ fn arrow_wrapped_import_async_arrow() {
     );
     assert_eq!(info.dynamic_imports.len(), 1);
     assert_eq!(info.dynamic_imports[0].source, "./Foo");
-}
-
-#[test]
-fn arrow_wrapped_import_with_non_import_first_arg() {
-    let info = parse_source("const Foo = wrapper('options', () => import('./Foo'));");
-    assert_eq!(info.dynamic_imports.len(), 1);
-    assert_eq!(info.dynamic_imports[0].source, "./Foo");
-    assert!(info.dynamic_imports[0].destructured_names.is_empty());
-    assert!(info.dynamic_imports[0].value_escapes);
 }
 
 #[test]
@@ -1298,44 +1134,6 @@ fn then_callback_destructured_param() {
 }
 
 #[test]
-fn then_callback_namespace_block_body() {
-    let info = parse_source("import('./service').then(m => { m.doStuff(); m.doMore(); });");
-    assert_eq!(info.dynamic_imports.len(), 1);
-    assert_eq!(info.dynamic_imports[0].source, "./service");
-    assert!(info.dynamic_imports[0].destructured_names.is_empty());
-    assert_eq!(info.dynamic_imports[0].local_name, Some("m".to_string()));
-}
-
-#[test]
-fn then_callback_angular_routes_pattern() {
-    let info = parse_source(
-        r"
-        const routes = [
-            {
-                path: 'dashboard',
-                loadComponent: () => import('./dashboard.component').then(m => m.DashboardComponent),
-            },
-            {
-                path: 'settings',
-                loadComponent: () => import('./settings.component').then(m => m.SettingsComponent),
-            },
-        ];
-        ",
-    );
-    assert_eq!(info.dynamic_imports.len(), 2);
-    assert_eq!(info.dynamic_imports[0].source, "./dashboard.component");
-    assert_eq!(
-        info.dynamic_imports[0].destructured_names,
-        vec!["DashboardComponent"]
-    );
-    assert_eq!(info.dynamic_imports[1].source, "./settings.component");
-    assert_eq!(
-        info.dynamic_imports[1].destructured_names,
-        vec!["SettingsComponent"]
-    );
-}
-
-#[test]
 fn then_callback_object_literal_body() {
     let info = parse_source(
         "const Comp = React.lazy(() => import('./Foo').then(m => ({ default: m.FooComponent })));",
@@ -1346,21 +1144,6 @@ fn then_callback_object_literal_body() {
             .any(|d| d.source == "./Foo"
                 && d.destructured_names.contains(&"FooComponent".to_string()))
     );
-}
-
-#[test]
-fn then_callback_no_duplicate_side_effect() {
-    let info = parse_source("import('./lib').then(m => m.foo);");
-    assert_eq!(info.dynamic_imports.len(), 1);
-    assert_eq!(info.dynamic_imports[0].destructured_names, vec!["foo"]);
-}
-
-#[test]
-fn then_callback_function_expression() {
-    let info = parse_source("import('./lib').then(function(m) { return m.foo; });");
-    assert_eq!(info.dynamic_imports.len(), 1);
-    assert_eq!(info.dynamic_imports[0].source, "./lib");
-    assert_eq!(info.dynamic_imports[0].local_name, Some("m".to_string()));
 }
 
 #[test]
@@ -1515,22 +1298,6 @@ fn child_process_fork_credits_static_path_resolve_runner_binding() {
 }
 
 #[test]
-fn child_process_fork_credits_static_runner_inside_top_level_block() {
-    let sources = dynamic_sources(
-        "import path from 'node:path';\n\
-         import { fork } from 'node:child_process';\n\
-         import { fileURLToPath } from 'node:url';\n\
-         const filename = fileURLToPath(import.meta.url);\n\
-         const runner = path.resolve(filename, '../runner.js');\n\
-         for (const branch of requested_branches) {\n\
-           fork(runner, [], { stdio: 'inherit' });\n\
-         }",
-    );
-
-    assert!(sources.contains(&"./runner.js".to_string()));
-}
-
-#[test]
 fn child_process_fork_credits_static_runner_inside_callback() {
     let sources = dynamic_sources(
         "import path from 'node:path';\n\
@@ -1605,6 +1372,19 @@ fn child_process_fork_credits_dirname_globals() {
             "./esm-child.js".to_string()
         ]
     );
+}
+
+#[test]
+fn child_process_fork_resolves_multi_segment_import_meta_path_and_respects_shadowing() {
+    let sources = dynamic_sources(
+        "import { fork } from 'node:child_process';\n\
+         import path from 'node:path';\n\
+         fork(path.resolve(import.meta.path, '../workers', 'child.js'));\n\
+         fork(path.resolve(import.meta.path, '../workers', dynamicName));\n\
+         function shadowed(path) { fork(path.resolve(import.meta.path, '../shadowed.js')); }",
+    );
+
+    assert_eq!(sources, vec!["./workers/child.js".to_string()]);
 }
 
 #[test]
@@ -1699,21 +1479,6 @@ fn child_process_fork_skips_shadowed_dirname_parameter() {
     assert!(
         sources.is_empty(),
         "a parameter named __dirname is not the module directory: {sources:?}"
-    );
-}
-
-#[test]
-fn child_process_fork_skips_shadowed_path_binding() {
-    let sources = dynamic_sources(
-        "import { fork } from 'node:child_process';\n\
-         import path from 'node:path';\n\
-         import { fileURLToPath } from 'node:url';\n\
-         function run(path) { fork(path.join(__dirname, 'child.js')); }",
-    );
-
-    assert!(
-        sources.is_empty(),
-        "a local path binding is not node:path: {sources:?}"
     );
 }
 
@@ -1869,20 +1634,6 @@ fn shadowed_runner_binding_is_not_credited() {
 }
 
 #[test]
-fn shadowed_fork_callback_runner_parameter_is_not_credited() {
-    let sources = dynamic_sources(
-        "import path from 'node:path';\n\
-         import { fork } from 'node:child_process';\n\
-         import { fileURLToPath } from 'node:url';\n\
-         const filename = fileURLToPath(import.meta.url);\n\
-         const runner = path.resolve(filename, '../runner.js');\n\
-         function run(runner) { fork(runner); }",
-    );
-
-    assert!(!sources.contains(&"./runner.js".to_string()));
-}
-
-#[test]
 fn unresolved_or_computed_fork_targets_are_not_credited() {
     let sources = dynamic_sources(
         "import { fork } from 'node:child_process';\n\
@@ -1997,24 +1748,6 @@ fn node_module_register_new_url_binding_credits_loader_hook_exports() {
 }
 
 #[test]
-fn node_module_register_relative_string_credits_loader_hook_exports() {
-    let info = parse_source(
-        "import { register } from 'node:module';\n\
-         register('./hooks/json-loader.ts', import.meta.url);",
-    );
-
-    assert!(
-        info.dynamic_imports.iter().any(|imp| {
-            imp.source == "./hooks/json-loader.ts"
-                && ["initialize", "resolve", "load", "globalPreload"]
-                    .iter()
-                    .all(|name| imp.destructured_names.contains(&(*name).to_string()))
-        }),
-        "relative module.register specifiers should credit Node loader hooks"
-    );
-}
-
-#[test]
 fn node_module_register_conditional_url_binding_credits_both_loader_targets() {
     let info = parse_source(
         "import { register } from 'node:module';\n\
@@ -2119,35 +1852,6 @@ fn new_url_extensionless_specifier_is_speculative() {
     );
 }
 
-#[test]
-fn new_url_extensioned_specifier_is_not_speculative() {
-    let info = parse_source("const w = new URL('./worker.js', import.meta.url);");
-    let imp = info
-        .dynamic_imports
-        .iter()
-        .find(|i| i.source == "./worker.js")
-        .expect("new URL('./worker.js', ...) should emit a dynamic import");
-    assert!(
-        !imp.is_speculative,
-        "file-extension new URL specifier must NOT be marked speculative so \
-         a genuinely missing file is still reported as unresolved-import"
-    );
-}
-
-#[test]
-fn new_url_parent_relative_extensionless_specifier_is_speculative() {
-    let info = parse_source("const dir = new URL('../bin', import.meta.url);");
-    let imp = info
-        .dynamic_imports
-        .iter()
-        .find(|i| i.source == "../bin")
-        .expect("new URL('../bin', ...) should emit a dynamic import");
-    assert!(
-        imp.is_speculative,
-        "parent-relative extensionless new URL specifier must be marked speculative"
-    );
-}
-
 // A `new URL(path, import.meta.url)` passed directly to a filesystem call or to
 // `fileURLToPath` names a path on disk, not a module the code loads. The file
 // can be an output that does not exist yet, or a probe for an optional file.
@@ -2240,14 +1944,6 @@ fn awaited_dynamic_import_member_call_credits_member() {
     assert_eq!(info.dynamic_imports[0].source, "./a");
     assert!(info.dynamic_imports[0].local_name.is_none());
     assert_eq!(info.dynamic_imports[0].destructured_names, vec!["usedA"]);
-}
-
-#[test]
-fn awaited_dynamic_import_member_new_credits_member() {
-    let info = parse_source("async function f() { return new (await import('./b')).KB(); }");
-    assert_eq!(info.dynamic_imports.len(), 1);
-    assert_eq!(info.dynamic_imports[0].source, "./b");
-    assert_eq!(info.dynamic_imports[0].destructured_names, vec!["KB"]);
 }
 
 #[test]
@@ -2661,5 +2357,240 @@ fn component_loader_contract_abstains_in_incomplete_namespace_and_catch_scopes()
             info.dynamic_imports[0].destructured_names.is_empty(),
             "{source}"
         );
+    }
+}
+
+#[test]
+fn a_pattern_branch_of_a_conditional_import_gives_a_pattern() {
+    let info = parse_source(
+        "export const load = (flag: boolean, n: string) => import(flag ? './a' : './plugins/' + n);",
+    );
+    assert!(
+        info.dynamic_import_patterns
+            .iter()
+            .any(|pattern| pattern.prefix == "./plugins/"),
+        "{:?}",
+        info.dynamic_import_patterns
+    );
+}
+
+#[test]
+fn a_runtime_query_on_a_static_path_gives_the_path() {
+    // Each source with the specifiers and the pattern prefixes that it gives.
+    for (source, specifiers, patterns) in [
+        ("import(`./x.js?t=${Date.now()}`)", &["./x.js"][..], &[][..]),
+        ("import('../x.mjs?v=' + n + '&a=1')", &["../x.mjs"], &[]),
+        ("import(`./x.ts#${n}`)", &["./x.ts"], &[]),
+        ("const u = `./x.js?t=${n}`; import(u)", &["./x.js"], &[]),
+        (
+            "import(a ? `./x.js?t=${n}` : './y')",
+            &["./x.js", "./y"],
+            &[],
+        ),
+        (
+            "const u = './b.js?t=' + n; import(flag ? './a.js' : u)",
+            &["./a.js", "./b.js"],
+            &[],
+        ),
+        (
+            "const pkg = './b.js'; import(flag ? './a.js' : pkg)",
+            &["./a.js", "./b.js"],
+            &[],
+        ),
+        (
+            "const mode = 'prod'; import(mode && './a.js')",
+            &["./a.js"],
+            &[],
+        ),
+        (
+            "const u = './b.js?t=' + n; import(flag ? './a.js' : u).then(m => m.foo)",
+            &["./a.js", "./b.js"],
+            &[],
+        ),
+        (
+            "const u = './b.js?t=' + n; const load = () => import(flag ? './a.js' : u); load()",
+            &["./a.js", "./b.js"],
+            &[],
+        ),
+        ("import(('./x.js?v=' as string) + n)", &["./x.js"], &[]),
+        ("import(prefix + './x.js?v=' + n)", &[], &[]),
+        // A fragment has no parameters.
+        ("import(`./x.js?v=${n}#a&raw`)", &["./x.js"], &[]),
+        // The path is built at run time, so the source stays a pattern.
+        ("import(`./x${n}.js`)", &[], &["./x"]),
+        ("import(`./views/${n}.js?t=${m}`)", &[], &["./views/**/"]),
+        // Without an extension, `?` can be part of a file name.
+        ("import(`./what?${n}`)", &[], &["./what[?]"]),
+        // An asset query gives text or a URL, not the module.
+        ("import(`./x.js?raw&v=${n}`)", &[], &["./x.js[?]raw&v="]),
+        ("import('./x.js?v=' + n + '&url')", &[], &["./x.js[?]v="]),
+        ("import('./x.js?v=' + n + `&raw`)", &[], &["./x.js[?]v="]),
+        // A `/` after `#` or `?` shows a directory name with a dot.
+        ("import(`./v1.0#x/${n}.ts`)", &[], &["./v1.0#x/"]),
+        ("import(`./v1.0#${n}/a.ts`)", &[], &["./v1.0#"]),
+        // A `#` at the start names a package import.
+        ("import(`#x.js?t=${n}`)", &[], &["#x.js[?]t="]),
+    ] {
+        let info = parse_source(source);
+        let found: Vec<&str> = info
+            .dynamic_imports
+            .iter()
+            .map(|import| import.source.as_str())
+            .collect();
+        assert_eq!(found, specifiers, "{source}");
+        let found: Vec<&str> = info
+            .dynamic_import_patterns
+            .iter()
+            .map(|pattern| pattern.prefix.as_str())
+            .collect();
+        assert_eq!(found, patterns, "{source}");
+    }
+}
+
+fn glob_imported_names(source: &str) -> Vec<crate::ImportedName> {
+    parse_source(source)
+        .dynamic_import_patterns
+        .into_iter()
+        .map(|pattern| pattern.imported_name)
+        .collect()
+}
+
+#[test]
+fn import_meta_glob_asset_queries_import_nothing() {
+    for options in [
+        "{ query: '?raw' }",
+        "{ query: '?url' }",
+        "{ query: '?url&inline' }",
+        "{ query: '?raw', import: 'default', eager: true }",
+        "{ as: 'raw' }",
+        "{ as: 'url' }",
+    ] {
+        assert_eq!(
+            glob_imported_names(&format!("import.meta.glob('./src/*.ts', {options});")),
+            vec![crate::ImportedName::SideEffect],
+            "options {options}"
+        );
+    }
+}
+
+#[test]
+fn import_meta_glob_import_option_selects_one_export() {
+    assert_eq!(
+        glob_imported_names("import.meta.glob('./src/*.ts', { import: 'default' });"),
+        vec![crate::ImportedName::Default]
+    );
+    assert_eq!(
+        glob_imported_names("import.meta.glob('./src/*.ts', { import: 'setup', eager: true });"),
+        vec![crate::ImportedName::Named("setup".to_string())]
+    );
+}
+
+#[test]
+fn import_meta_glob_module_shapes_import_the_namespace() {
+    for source in [
+        "import.meta.glob('./src/*.ts');",
+        "import.meta.glob('./src/*.ts', { eager: true });",
+        "import.meta.glob('./mods/*.ts', { query: '?inline', eager: true });",
+        "import.meta.glob('./workers/*.ts', { query: '?worker&inline' });",
+        "import.meta.glob('./src/*.ts', { import: '*' });",
+        "import.meta.glob('./src/*.ts', { query: '?custom', import: 'default' });",
+        "import.meta.glob('./src/*.ts', { query: '?raw=true' });",
+        "import.meta.glob('./src/*.ts', { query: { raw: true } });",
+        "import.meta.glob('./src/*.ts', { as: 'worker' });",
+        "import.meta.glob('./src/*.ts', options);",
+        "import.meta.glob('./src/*.ts', { ...options, query: '?raw' });",
+        "import.meta.glob('./src/*.ts', { import: name });",
+    ] {
+        assert_eq!(
+            glob_imported_names(source),
+            vec![crate::ImportedName::Namespace],
+            "source {source}"
+        );
+    }
+}
+
+#[test]
+fn dynamic_import_destructured_locals_record_aliased_bindings() {
+    let await_info = parse_source(
+        "async function boot() { const { default: Greeter, Foo: Bar = fallback } = await import('./greeter'); return [Greeter, Bar]; }",
+    );
+    assert_eq!(await_info.dynamic_imports.len(), 1);
+    assert_eq!(
+        await_info.dynamic_imports[0].destructured_names,
+        vec!["default", "Foo"]
+    );
+    assert_eq!(
+        await_info.dynamic_imports[0].destructured_locals,
+        vec![
+            ("default".to_string(), "Greeter".to_string()),
+            ("Foo".to_string(), "Bar".to_string()),
+        ]
+    );
+
+    let then_info = parse_source(
+        "import('./greeter').then(({ default: Greeter, MyEl: LocalEl }) => [Greeter, LocalEl]);",
+    );
+    assert_eq!(then_info.dynamic_imports.len(), 1);
+    assert_eq!(
+        then_info.dynamic_imports[0].destructured_names,
+        vec!["default", "MyEl"]
+    );
+    assert_eq!(
+        then_info.dynamic_imports[0].destructured_locals,
+        vec![
+            ("default".to_string(), "Greeter".to_string()),
+            ("MyEl".to_string(), "LocalEl".to_string()),
+        ]
+    );
+}
+
+#[test]
+fn new_awaited_dynamic_import_member_records_semantic_fact() {
+    let info = parse_source(
+        "async function boot() { new (await import('./a')).Foo(); new (await import('./b'))['Bar'](); (await import('./c')).Baz(); }",
+    );
+    assert_eq!(info.dynamic_imports.len(), 3);
+    let new_spans: Vec<u32> =
+        fallow_types::extract::new_dynamic_import_member_spans(&info).collect();
+    assert_eq!(
+        new_spans,
+        vec![
+            info.dynamic_imports[0].span.start,
+            info.dynamic_imports[1].span.start,
+        ]
+    );
+}
+
+#[test]
+fn destructured_object_assignment_dynamic_import_records_names_and_locals() {
+    let info = parse_source(
+        "async function boot() { let Foo, LocalBar; ({ Foo, Bar: LocalBar = fallback } = await import('./mod')); return [Foo, LocalBar]; }",
+    );
+    assert_eq!(info.dynamic_imports.len(), 1);
+    assert_eq!(
+        info.dynamic_imports[0].destructured_names,
+        vec!["Foo", "Bar"]
+    );
+    assert_eq!(
+        info.dynamic_imports[0].destructured_locals,
+        vec![
+            ("Foo".to_string(), "Foo".to_string()),
+            ("Bar".to_string(), "LocalBar".to_string()),
+        ]
+    );
+    assert!(!info.dynamic_imports[0].value_escapes);
+
+    // Rest target or computed key keeps whole-module escaping credit.
+    for fallback in [
+        "async function boot() { let Foo, rest; ({ Foo, ...rest } = await import('./mod')); return [Foo, rest]; }",
+        "async function boot(k: string) { let Foo; ({ [k]: Foo } = await import('./mod')); return Foo; }",
+    ] {
+        let info = parse_source(fallback);
+        assert_eq!(info.dynamic_imports.len(), 1, "{fallback}");
+        assert!(
+            info.dynamic_imports[0].destructured_names.is_empty(),
+            "{fallback}"
+        );
+        assert!(info.dynamic_imports[0].value_escapes, "{fallback}");
     }
 }

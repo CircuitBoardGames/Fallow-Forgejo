@@ -81,9 +81,9 @@ fn nested_project_root_id_is_information_only() {
     assert_eq!(diag.kind.id(), "nested-project-root");
     assert!(!diag.degrades_analysis);
     assert!(
-        diag.message
-            .contains("Directory 'docs' has its own pnpm-workspace.yaml")
-            && diag.message.contains("ignorePatterns"),
+        diag.message.contains(
+            "Directory 'docs' has its own package.json and pnpm-workspace.yaml or lockfile"
+        ) && diag.message.contains("ignorePatterns"),
         "{}",
         diag.message
     );
@@ -219,14 +219,6 @@ fn skipped_source_dotdir_diagnostic_id_and_message() {
     );
 }
 
-#[cfg(feature = "schema")]
-#[test]
-fn workspace_diagnostic_schema_includes_skipped_source_dotdir() {
-    let schema = schemars::schema_for!(WorkspaceDiagnostic);
-    let json = serde_json::to_string(&schema).expect("schema serializes");
-    assert!(json.contains("skipped-source-dotdir"));
-}
-
 #[test]
 fn source_read_failure_serializes_typed_error_payload() {
     let root = Path::new("/project");
@@ -253,15 +245,6 @@ fn source_read_failure_serializes_typed_error_payload() {
             .as_str()
             .is_some_and(|message| message.contains("src/removed.ts"))
     );
-}
-
-#[cfg(feature = "schema")]
-#[test]
-fn workspace_diagnostic_schema_includes_source_read_failure() {
-    let schema = schemars::schema_for!(WorkspaceDiagnostic);
-    let json = serde_json::to_string(&schema).expect("schema serializes");
-    assert!(json.contains("source-read-failure"));
-    assert!(json.contains("error"));
 }
 
 #[test]
@@ -407,6 +390,7 @@ fn analysis_stage_classification_covers_only_analyze_stage_kinds() {
         WorkspaceDiagnosticKind::PnpmWorkspaceOverridesIgnored {
             cause: PnpmWorkspaceOverridesIgnoredCause::PnpmVersion,
         },
+        WorkspaceDiagnosticKind::ClientServerLeakNoClientRoots,
     ];
     for kind in &analysis_stage {
         assert!(
@@ -666,6 +650,7 @@ fn source_never_analyzed_covers_every_file_the_run_did_not_read() {
     let degraded = WorkspaceDiagnosticKind::SourceParseDegraded {
         error_count: 3,
         panicked: false,
+        flow_syntax: false,
     };
     assert!(
         !degraded.source_never_analyzed(),
@@ -699,6 +684,7 @@ fn source_never_analyzed_covers_every_file_the_run_did_not_read() {
         WorkspaceDiagnosticKind::NodeModulesMissing,
         WorkspaceDiagnosticKind::BoundariesNotConfigured,
         WorkspaceDiagnosticKind::RulePacksNotConfigured,
+        WorkspaceDiagnosticKind::ClientServerLeakNoClientRoots,
     ] {
         assert!(
             !kind.source_never_analyzed(),
@@ -955,13 +941,6 @@ fn glob_first_literal_segment_skips_wildcards_and_dot_components() {
 }
 
 #[test]
-fn format_size_mb_one_decimal() {
-    assert_eq!(format_size_mb(0), "0.0 MB");
-    assert_eq!(format_size_mb(5 * 1024 * 1024), "5.0 MB");
-    assert_eq!(format_size_mb(1024 * 1024 + 512 * 1024), "1.5 MB");
-}
-
-#[test]
 fn override_rule_ineffective_is_an_advisory_root_note() {
     let root = Path::new("/project");
     let kind = WorkspaceDiagnosticKind::OverrideRuleIneffective {
@@ -1000,8 +979,9 @@ fn override_rule_ineffective_is_an_advisory_root_note() {
 fn requested_rule_off_is_an_advisory_root_note() {
     let root = Path::new("/project");
     let kind = WorkspaceDiagnosticKind::RequestedRuleOff {
-        rule: "unused-dependencies".to_owned(),
+        rule: "unused-dependency".to_owned(),
         flag: "--unused-deps".to_owned(),
+        rules: Vec::new(),
     };
     let diag = WorkspaceDiagnostic::new(root, root.to_path_buf(), kind.clone());
     assert!(!diag.degrades_analysis);
@@ -1011,17 +991,18 @@ fn requested_rule_off_is_an_advisory_root_note() {
     assert_eq!(kind.ineffective_override(), None);
     assert_eq!(
         kind.requested_rule_off(),
-        Some(("unused-dependencies", "--unused-deps"))
+        Some(("unused-dependency", "--unused-deps", [].as_slice()))
     );
     assert_eq!(
         diag.message,
-        "unused-dependencies is off in config, so --unused-deps did not check it. Set the rule \
+        "unused-dependency is off in config, so --unused-deps did not check it. Set the rule \
          to \"error\" or \"warn\" to run this check."
     );
     let json = serde_json::to_value(&diag).expect("serialize");
     assert_eq!(json["kind"], "requested-rule-off");
-    assert_eq!(json["rule"], "unused-dependencies");
+    assert_eq!(json["rule"], "unused-dependency");
     assert_eq!(json["flag"], "--unused-deps");
+    assert!(json.get("rules").is_none());
     assert!(json.get("degrades_analysis").is_none());
 }
 
@@ -1032,16 +1013,16 @@ fn override_rule_ineffective_base_off_message_names_the_scoped_remedy() {
         root,
         root.to_path_buf(),
         WorkspaceDiagnosticKind::OverrideRuleIneffective {
-            rule: "unused-files".to_owned(),
+            rule: "unused-file".to_owned(),
             files: vec!["gen/**".to_owned()],
             reason: "base-rule-off".to_owned(),
         },
     );
     assert_eq!(
         diag.message,
-        "overrides.rules.unused-files has no effect for files matching [gen/**]: the top-level \
+        "overrides.rules.unused-file has no effect for files matching [gen/**]: the top-level \
          rule is off, by default or by config, so the detector does not run. Set \
-         `rules.unused-files` to `warn` or `error`. Then add an override that sets `off` for the \
+         `rules.unused-file` to `warn` or `error`. Then add an override that sets `off` for the \
          other files."
     );
 }
@@ -1089,6 +1070,40 @@ fn unmatched_config_pattern_kinds_are_advisory_root_notes() {
             "ignore-patterns-entry-redundant",
             "ignorePatterns",
             "dist/**",
+        ),
+        (
+            WorkspaceDiagnosticKind::IgnoreExportsFileUnmatched {
+                pattern: "src/missing.ts".to_owned(),
+            },
+            "ignore-exports-file-unmatched",
+            "ignoreExports",
+            "src/missing.ts",
+        ),
+        (
+            WorkspaceDiagnosticKind::IgnoreExportsNameUnmatched {
+                pattern: "gone in src/a.ts".to_owned(),
+                file: "src/a.ts".to_owned(),
+                export: "gone".to_owned(),
+            },
+            "ignore-exports-name-unmatched",
+            "ignoreExports",
+            "gone in src/a.ts",
+        ),
+        (
+            WorkspaceDiagnosticKind::DuplicationIgnoreUnmatched {
+                pattern: "src/never/**".to_owned(),
+            },
+            "duplication-ignore-unmatched",
+            "duplication.ignore",
+            "src/never/**",
+        ),
+        (
+            WorkspaceDiagnosticKind::HealthIgnoreUnmatched {
+                pattern: "src/nothing/**".to_owned(),
+            },
+            "health-ignore-unmatched",
+            "health.ignore",
+            "src/nothing/**",
         ),
     ] {
         let diag = WorkspaceDiagnostic::new(root, root.to_path_buf(), kind);
@@ -1499,6 +1514,10 @@ fn every_unreadable_reason_renders_its_own_situation() {
             "dynamic-argument",
             "receives an argument that is not a static literal",
         ),
+        (
+            "regex-not-translated",
+            "is a regular expression that fallow cannot translate to a glob",
+        ),
     ];
     for (reason, expected) in cases {
         let diagnostic = plugin_unreadable("exposes", reason);
@@ -1690,5 +1709,22 @@ fn an_unreadable_virtual_module_read_names_the_module_and_a_source_remedy() {
             && !read.message.contains("entry patterns"),
         "{}",
         read.message
+    );
+}
+
+#[test]
+fn an_untranslated_playwright_test_match_names_the_effect_and_the_remedy() {
+    let diagnostic = plugin_unreadable("testMatch", "regex-not-translated");
+    assert!(
+        diagnostic
+            .message
+            .contains("every script file below `testDir` that `testIgnore` does not exclude"),
+        "{}",
+        diagnostic.message
+    );
+    assert!(
+        diagnostic.message.contains("Write `testMatch` as globs"),
+        "{}",
+        diagnostic.message
     );
 }

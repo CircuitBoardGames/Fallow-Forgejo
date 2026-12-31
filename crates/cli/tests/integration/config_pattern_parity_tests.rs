@@ -149,7 +149,17 @@ fn sarif_entries(sarif: &serde_json::Value) -> Vec<(String, String)> {
         .collect()
 }
 
-fn expected_entries() -> Vec<(String, String)> {
+/// The entries in report order. The JSON report of an audit sorts them by kind.
+/// The other reports keep the order of the dead-code analysis.
+fn expected_entries(audit_json: bool) -> Vec<(String, String)> {
+    let mut entries = dead_code_entries();
+    if audit_json {
+        entries.reverse();
+    }
+    entries
+}
+
+fn dead_code_entries() -> Vec<(String, String)> {
     vec![
         (
             "ignore-findings-pattern-unmatched".to_owned(),
@@ -192,7 +202,7 @@ fn assert_carried(output: &CommandOutput, format: &str, label: &str) {
         Carrier::Json => {
             assert_eq!(
                 json_entries(&parse_json(output)),
-                expected_entries(),
+                expected_entries(label.ends_with("audit")),
                 "{context}"
             );
             assert!(!any_note, "{context}");
@@ -200,7 +210,7 @@ fn assert_carried(output: &CommandOutput, format: &str, label: &str) {
         Carrier::Sarif => {
             assert_eq!(
                 sarif_entries(&parse_json(output)),
-                expected_entries(),
+                expected_entries(label == "report --from audit"),
                 "{context}"
             );
             assert!(!any_note, "{context}");
@@ -301,7 +311,10 @@ fn unmatched_config_patterns_reach_every_format_of_report_from() {
     let root = dir.path().to_string_lossy().into_owned();
     for command in COMMANDS {
         let saved = run(&command_args(command, &root, "json"));
-        assert_eq!(json_entries(&parse_json(&saved)), expected_entries());
+        assert_eq!(
+            json_entries(&parse_json(&saved)),
+            expected_entries(*command == "audit")
+        );
         let saved_path = dir.path().join(format!("{command}.json"));
         std::fs::write(&saved_path, &saved.stdout).expect("write saved envelope");
         let saved_path = saved_path.to_string_lossy().into_owned();
@@ -323,61 +336,6 @@ fn unmatched_config_patterns_reach_every_format_of_report_from() {
                 (*format).to_owned(),
             ]);
             assert_carried(&output, format, &format!("report --from {command}"));
-        }
-    }
-}
-
-/// `--quiet` removes the stderr note on a re-render, as it does on the live
-/// run of the same format.
-#[test]
-fn quiet_removes_the_config_pattern_note_from_report_from() {
-    let dir = project();
-    let root = dir.path().to_string_lossy().into_owned();
-    let saved = run(&command_args("dead-code", &root, "json"));
-    let saved_path = dir.path().join("dead-code.json");
-    std::fs::write(&saved_path, &saved.stdout).expect("write saved envelope");
-    let saved_path = saved_path.to_string_lossy().into_owned();
-    for format in ["codeclimate", "github-annotations"] {
-        let loud_args = [
-            "report",
-            "--from",
-            &saved_path,
-            "--root",
-            &root,
-            "--format",
-            format,
-        ]
-        .map(str::to_owned);
-        let loud = run(&loud_args);
-        assert!(
-            loud.stderr.contains("Note: ignoreFindings")
-                && loud.stderr.contains("Note: ignoreDependencies"),
-            "report --from --format {format} without --quiet must print the note\nstderr: {}",
-            loud.stderr
-        );
-        let mut live_args = command_args("dead-code", &root, format);
-        live_args.push("--quiet".to_owned());
-        let report_args = [
-            "report",
-            "--from",
-            &saved_path,
-            "--root",
-            &root,
-            "--format",
-            format,
-            "--quiet",
-        ]
-        .map(str::to_owned);
-        for (label, output) in [
-            ("dead-code --quiet", run(&live_args)),
-            ("report --from --quiet", run(&report_args)),
-        ] {
-            assert!(
-                !output.stderr.contains("Note: ignoreFindings")
-                    && !output.stderr.contains("Note: ignoreDependencies"),
-                "{label} --format {format}\nstderr: {}",
-                output.stderr
-            );
         }
     }
 }

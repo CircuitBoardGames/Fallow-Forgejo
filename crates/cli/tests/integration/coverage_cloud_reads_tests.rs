@@ -19,8 +19,8 @@ use std::thread;
 use flate2::Compression;
 use flate2::write::GzEncoder;
 
-use crate::common::{CommandOutput, fallow_bin, fixture_path, parse_json};
-use crate::http_stub::read_request;
+use crate::common::{CommandOutput, fallow_bin, fixture_path, git, parse_json};
+use crate::http_stub::{accept_expected, read_request};
 
 /// One scripted mock response.
 struct MockResponse {
@@ -65,8 +65,8 @@ fn serve(responses: Vec<MockResponse>) -> (String, Captured, thread::JoinHandle<
     let captured: Captured = Arc::new(Mutex::new(Vec::new()));
     let sink = Arc::clone(&captured);
     let handle = thread::spawn(move || {
-        for response in responses {
-            let (mut stream, _) = listener.accept().expect("accept request");
+        for (index, response) in responses.into_iter().enumerate() {
+            let mut stream = accept_expected(&listener, index + 1);
             let request = read_request(&mut stream);
             sink.lock().expect("capture lock").push(request);
             write_response(&mut stream, &response);
@@ -113,11 +113,7 @@ fn run(args: &[&str], root: &Path, agent_source: Option<&str>) -> CommandOutput 
         None => command.env("FALLOW_AGENT_SOURCE", "none"),
     };
     let output = command.output().expect("run fallow");
-    CommandOutput {
-        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-        code: output.status.code().unwrap_or(-1),
-    }
+    CommandOutput::from_process(output)
 }
 
 fn runtime_context_body(file_path: &str, repo_path: Option<&str>) -> String {
@@ -186,7 +182,7 @@ fn run_analyze(endpoint: &str, agent_source: Option<&str>) -> CommandOutput {
 }
 
 fn first_finding_function(output: &CommandOutput) -> Option<String> {
-    parse_json(output)
+    crate::common::parse_analysis(output)
         .pointer("/runtime_coverage/findings/0/function")
         .and_then(serde_json::Value::as_str)
         .map(str::to_owned)
@@ -367,20 +363,33 @@ fn review_packet_posts_explicit_files_and_functions() {
     assert_eq!(sent["gitSha"], "abc1234");
 }
 
-fn git(root: &Path, args: &[&str]) {
-    let status = Command::new("git")
-        .args(args)
-        .current_dir(root)
-        .env("GIT_AUTHOR_NAME", "Test")
-        .env("GIT_AUTHOR_EMAIL", "test@example.com")
-        .env("GIT_COMMITTER_NAME", "Test")
-        .env("GIT_COMMITTER_EMAIL", "test@example.com")
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_INDEX_FILE")
-        .status()
-        .expect("run git");
-    assert!(status.success(), "git {args:?} failed");
+#[test]
+fn a_cloud_read_error_does_not_repeat_the_api_key() {
+    let (endpoint, _captured, handle) = serve(vec![MockResponse {
+        status: 403,
+        gzip: false,
+        body: r#"{"error":true,"message":"key fallow\u005flive_test broke fallow%5Flive%5Ftest","code":"forbidden"}"#
+            .to_owned(),
+    }]);
+    let output = run(
+        &[
+            "coverage",
+            "review-packet",
+            "--repo",
+            "acme/web",
+            "--api-endpoint",
+            &endpoint,
+            "--file",
+            "src/a.ts",
+        ],
+        &fixture_path("coverage-gaps"),
+        None,
+    );
+    handle.join().expect("server joins");
+    let text = format!("{}{}", output.stdout, output.stderr);
+    assert_eq!(output.code, 3, "{text}");
+    assert!(text.contains("key *** broke ***"), "{text}");
+    assert!(!text.contains("fallow_live_test"), "{text}");
 }
 
 #[test]
@@ -593,16 +602,6 @@ fn review_packet_without_api_key_names_review_packet_in_the_hint() {
 }
 
 #[test]
-fn deployment_changes_without_api_key_names_deployment_changes_in_the_hint() {
-    let body = run_without_api_key(&["coverage", "deployment-changes", "--repo", "o/r"]);
-    assert_eq!(body["error"], true);
-    assert_eq!(body["exit_code"], 3);
-    let message = body["message"].as_str().expect("message is a string");
-    assert!(message.contains("fallow coverage deployment-changes --repo owner/repo"));
-    assert!(!message.contains("coverage analyze"), "message: {message}");
-}
-
-#[test]
 fn partial_cloud_capture_preserves_calls_and_withholds_cold_claims() {
     let ordinary = runtime_context_body("src/covered.ts", None);
     let (endpoint, _, handle) = serve(vec![MockResponse::json(&ordinary)]);
@@ -613,7 +612,7 @@ fn partial_cloud_capture_preserves_calls_and_withholds_cold_claims() {
         first_finding_function(&baseline).as_deref(),
         Some("covered")
     );
-    let baseline_report = parse_json(&baseline)["runtime_coverage"].clone();
+    let baseline_report = crate::common::parse_analysis(&baseline)["runtime_coverage"].clone();
     assert!(runtime_markdown(baseline_report).contains("- Coverage: 0.0%"));
 
     for marker in ["capturePolicy", "capture_policy"] {
@@ -640,7 +639,7 @@ fn partial_cloud_capture_preserves_calls_and_withholds_cold_claims() {
         let output = run_analyze(&endpoint, None);
         handle.join().unwrap();
         assert_eq!(output.code, 0, "{}", output.stderr);
-        let report = &parse_json(&output)["runtime_coverage"];
+        let report = &crate::common::parse_analysis(&output)["runtime_coverage"];
         assert_eq!(report["actionable"], false);
         assert_eq!(report["verdict"], "unknown");
         // The cloud totals count unhit functions, which a positive-only
@@ -702,5 +701,5 @@ fn runtime_markdown(value: serde_json::Value) -> String {
         runtime_coverage: Some(production),
         ..fallow_output::HealthReport::default()
     };
-    fallow_api::build_health_markdown(&health, &fixture_path("coverage-gaps"))
+    fallow_output::build_health_markdown(&health, &fixture_path("coverage-gaps"))
 }

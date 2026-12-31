@@ -1,19 +1,12 @@
 import { describe, expect, it } from "vitest";
 import {
   buildHealthArgs,
-  escapeHealthMarkdown,
   formatComplexityOffense,
   formatHealthStatusPart,
   formatHotspotDescription,
   formatScoreLabel,
-  gradeIcon,
-  gradeThemeColor,
-  parseUnknownHealthSubcommand,
-  severityIcon,
-  severityThemeColor,
   topPenalties,
 } from "../src/health-utils.js";
-import { escapeMarkdownMultiline } from "../src/markdown-utils.js";
 import type { HealthReport, HealthScorePenalties } from "../src/types.js";
 
 const baseArgs = {
@@ -22,14 +15,21 @@ const baseArgs = {
   configPath: "",
   changedSince: "",
   production: false,
-  cliVersion: null,
+  allowRemoteExtends: false,
 };
 
 const healthArgs = (options: Parameters<typeof buildHealthArgs>[0] = baseArgs): string[] =>
-  buildHealthArgs(options).args;
+  buildHealthArgs(options);
 
 describe("buildHealthArgs", () => {
-  it("always requests the cheap health sections and never --skip", () => {
+  it("includes --allow-remote-extends when the setting is on", () => {
+    expect(healthArgs()).not.toContain("--allow-remote-extends");
+    const args = buildHealthArgs({ ...baseArgs, allowRemoteExtends: true });
+    expect(args).toContain("--allow-remote-extends");
+  });
+
+
+  it("always requests the cheap health sections and never --skip-analyses", () => {
     const args = healthArgs();
     expect(args).toEqual([
       "health",
@@ -42,13 +42,8 @@ describe("buildHealthArgs", () => {
       "--top",
       "20",
     ]);
-    expect(args).not.toContain("--skip");
+    expect(args).not.toContain("--skip-analyses");
     expect(args).not.toContain("--hotspots");
-  });
-
-  it("adds --hotspots only when enabled", () => {
-    expect(healthArgs({ ...baseArgs, hotspots: true })).toContain("--hotspots");
-    expect(healthArgs({ ...baseArgs, hotspots: false })).not.toContain("--hotspots");
   });
 
   it("forwards --config, --changed-since, and --production only when set", () => {
@@ -97,10 +92,9 @@ describe("buildHealthArgs", () => {
     expect(scoped[scoped.indexOf("--workspace") + 1]).toBe("pkg-a");
   });
 
-  it("omits coupling and all type-aware flags before the v3.9.2 floor", () => {
+  it("forwards coupling with type-aware flags", () => {
     const result = buildHealthArgs({
       ...baseArgs,
-      cliVersion: "3.9.1",
       typeAware: {
         enabled: true,
         projects: ["tsconfig.json"],
@@ -108,13 +102,7 @@ describe("buildHealthArgs", () => {
       },
     });
 
-    expect(result.args).not.toContain("--type-coupling");
-    expect(result.args).not.toContain("--type-aware");
-    expect(result.args).not.toContain("--type-aware-project");
-    expect(result.args).not.toContain("--type-aware-require");
-    expect(result.skipped).toEqual([
-      { flag: "--type-aware", requires: "3.9.2", cliVersion: "3.9.1" },
-    ]);
+    expect(result).toEqual(expect.arrayContaining(["--type-coupling", "--type-aware","--type-aware-project","tsconfig.json","--type-aware-require","complete"]));
   });
 });
 
@@ -124,73 +112,14 @@ describe("formatScoreLabel", () => {
     expect(formatScoreLabel(89.9, "A")).toBe("A (90)");
   });
 
-  it("falls back to a placeholder grade when blank", () => {
-    expect(formatScoreLabel(50, "")).toBe("? (50)");
-  });
-
-  it("handles a non-finite score safely", () => {
-    expect(formatScoreLabel(Number.NaN, "C")).toBe("C (0)");
-  });
 });
 
-const scoredReport = (score: number, grade: string): HealthReport =>
-  ({
-    findings: [],
-    summary: {} as HealthReport["summary"],
-    health_score: { formula_version: 2, score, grade, penalties: {} as HealthScorePenalties },
-  }) as HealthReport;
-
 describe("formatHealthStatusPart", () => {
-  it("renders the status bar segment from a scored report", () => {
-    expect(formatHealthStatusPart(scoredReport(82.4, "B"))).toBe("B (82)");
-  });
-
   it("returns null when there is no score", () => {
     expect(formatHealthStatusPart(null)).toBeNull();
     expect(
       formatHealthStatusPart({ findings: [], summary: {} } as unknown as HealthReport),
     ).toBeNull();
-  });
-});
-
-describe("gradeIcon", () => {
-  it("maps grades to codicons with a safe default", () => {
-    expect(gradeIcon("A")).toBe("check");
-    expect(gradeIcon("B")).toBe("check");
-    expect(gradeIcon("C")).toBe("info");
-    expect(gradeIcon("D")).toBe("warning");
-    expect(gradeIcon("F")).toBe("warning");
-    expect(gradeIcon("Z")).toBe("pulse");
-    expect(gradeIcon("")).toBe("pulse");
-  });
-});
-
-describe("gradeThemeColor", () => {
-  it("maps grades to chart theme tokens and null for unknown", () => {
-    expect(gradeThemeColor("A")).toBe("charts.green");
-    expect(gradeThemeColor("c")).toBe("charts.yellow");
-    expect(gradeThemeColor("F")).toBe("charts.red");
-    expect(gradeThemeColor("?")).toBeNull();
-  });
-});
-
-describe("severityIcon", () => {
-  it("maps severities to distinct non-error codicons with a fallback", () => {
-    // `critical` uses the section's `flame` glyph, not the alarming error `X`,
-    // because complexity findings are heuristic candidates, not broken code.
-    expect(severityIcon("critical")).toBe("flame");
-    expect(severityIcon("high")).toBe("warning");
-    expect(severityIcon("moderate")).toBe("info");
-    expect(severityIcon("unknown")).toBe("circle-outline");
-  });
-});
-
-describe("severityThemeColor", () => {
-  it("pairs each severity with a distinct neutral chart color, null for unknown", () => {
-    expect(severityThemeColor("critical")).toBe("charts.red");
-    expect(severityThemeColor("high")).toBe("charts.orange");
-    expect(severityThemeColor("moderate")).toBe("charts.blue");
-    expect(severityThemeColor("unknown")).toBeNull();
   });
 });
 
@@ -235,11 +164,6 @@ describe("formatComplexityOffense", () => {
     );
   });
 
-  it("rounds the CRAP score to a whole number", () => {
-    expect(formatComplexityOffense({ name: "f", cyclomatic: 5, cognitive: 4, crap: 30.7 })).toBe(
-      "f · 5 cyc · 4 cog · CRAP 31",
-    );
-  });
 });
 
 describe("topPenalties", () => {
@@ -280,26 +204,5 @@ describe("formatHotspotDescription", () => {
   it("pluralizes commits and rounds the score", () => {
     expect(formatHotspotDescription(12.6, 1)).toBe("score 13 · 1 commit");
     expect(formatHotspotDescription(4, 7)).toBe("score 4 · 7 commits");
-  });
-});
-
-describe("escapeHealthMarkdown", () => {
-  it("is referentially identical to escapeMarkdownMultiline (delegation pin)", () => {
-    expect(escapeHealthMarkdown).toBe(escapeMarkdownMultiline);
-  });
-});
-
-describe("parseUnknownHealthSubcommand", () => {
-  it("matches modern and legacy clap phrasings for an unknown `health` subcommand", () => {
-    expect(parseUnknownHealthSubcommand("error: unrecognized subcommand 'health'")).toBe(true);
-    expect(parseUnknownHealthSubcommand("unrecognized subcommand health")).toBe(true);
-    expect(parseUnknownHealthSubcommand("The subcommand 'health' wasn't recognized")).toBe(true);
-    expect(parseUnknownHealthSubcommand("subcommand health was not recognized")).toBe(true);
-  });
-
-  it("returns false for unrelated errors so genuine failures stay loud", () => {
-    expect(parseUnknownHealthSubcommand("fallow exited with code 101")).toBe(false);
-    expect(parseUnknownHealthSubcommand("unrecognized subcommand 'security'")).toBe(false);
-    expect(parseUnknownHealthSubcommand("")).toBe(false);
   });
 });

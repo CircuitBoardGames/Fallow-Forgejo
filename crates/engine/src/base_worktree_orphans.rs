@@ -17,6 +17,17 @@ pub const ORPHAN_MIN_AGE: Duration = Duration::from_secs(60);
 
 /// Remove a registered Fallow base snapshot with `git worktree remove --force`.
 pub fn remove_audit_worktree(repo_root: &Path, path: &Path) {
+    let _lock = match crate::base_worktree_registration::lock_repo_worktree_admin(repo_root) {
+        Ok(lock) => lock,
+        Err(err) => {
+            tracing::warn!(
+                path = %path.display(),
+                error = %err,
+                "skipping git worktree remove because repository worktree lock failed",
+            );
+            return;
+        }
+    };
     let mut command = git_in(repo_root);
     command.args([
         "worktree",
@@ -46,10 +57,13 @@ pub fn remove_audit_worktree(repo_root: &Path, path: &Path) {
 }
 
 /// Remove the snapshots of dead processes: their Git registrations in
-/// `repo_root` and their directories in the temp dir. Entries younger than
-/// [`ORPHAN_MIN_AGE`] stay.
+/// `repo_root` and their directories in each directory of
+/// [`audit_snapshot_scan_dirs`](crate::audit_snapshot_dir::audit_snapshot_scan_dirs).
+/// Entries younger than [`ORPHAN_MIN_AGE`] stay.
 pub fn sweep_orphan_audit_worktrees(repo_root: &Path) {
-    sweep_orphan_audit_worktrees_in(repo_root, &std::env::temp_dir(), ORPHAN_MIN_AGE);
+    for dir in crate::audit_snapshot_dir::audit_snapshot_scan_dirs() {
+        sweep_orphan_audit_worktrees_in(repo_root, &dir, ORPHAN_MIN_AGE);
+    }
 }
 
 /// [`sweep_orphan_audit_worktrees`] with an explicit temp dir and age floor.
@@ -126,9 +140,9 @@ fn worktrees_admin_dir(dir: &Path) -> Option<PathBuf> {
         if metadata.is_dir() {
             return Some(dotgit.join("worktrees"));
         }
-        let contents = fs::read_to_string(&dotgit).ok()?;
+        let contents = fallow_io::read_guard::read_regular_text(&dotgit).ok()?;
         let gitdir = candidate.join(crate::repo_refs::parse_worktree_gitdir(&contents)?);
-        let common = fs::read_to_string(gitdir.join("commondir"))
+        let common = fallow_io::read_guard::read_regular_text(gitdir.join("commondir"))
             .map_or_else(|_| gitdir.clone(), |common| gitdir.join(common.trim()));
         return Some(common.join("worktrees"));
     }
@@ -207,12 +221,49 @@ pub fn is_fallow_audit_worktree_path(path: &Path) -> bool {
     name.starts_with("fallow-audit-base-") && path_is_inside_temp_dir(path)
 }
 
+/// Sidecar directory suffix holding isolated `.fallow` parse and graph caches
+/// outside a shared reusable base worktree tree.
+pub const REUSABLE_CACHE_DIR_SUFFIX: &str = ".cache";
+
 /// Return whether `path` is a reusable base snapshot of the CLI audit cache.
 #[must_use]
 pub fn is_reusable_audit_worktree_path(path: &Path) -> bool {
     path.file_name()
         .and_then(|name| name.to_str())
         .is_some_and(|name| name.starts_with("fallow-audit-base-cache-"))
+}
+
+/// Sibling cache directory `<cache dir name>.cache` next to a reusable base
+/// worktree directory, keeping mutable `.fallow` caches outside the shared
+/// materialized tree.
+#[must_use]
+pub fn reusable_worktree_cache_dir(reusable_path: &Path) -> PathBuf {
+    let mut name = reusable_path
+        .file_name()
+        .map_or_default(std::ffi::OsString::from);
+    name.push(REUSABLE_CACHE_DIR_SUFFIX);
+    reusable_path
+        .parent()
+        .map_or_else(|| PathBuf::from(&name), |parent| parent.join(&name))
+}
+
+/// Sibling cache directory for `worktree_root` when it is (or lies inside) a
+/// reusable base snapshot directory. Returns `None` for non-reusable
+/// worktrees and ordinary project paths.
+#[must_use]
+pub fn reusable_worktree_cache_dir_for_root(worktree_root: &Path) -> Option<PathBuf> {
+    worktree_root
+        .ancestors()
+        .find(|ancestor| {
+            ancestor
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| {
+                    name.starts_with("fallow-audit-base-cache-")
+                        && !name.ends_with(REUSABLE_CACHE_DIR_SUFFIX)
+                })
+        })
+        .map(reusable_worktree_cache_dir)
 }
 
 fn path_is_inside_temp_dir(path: &Path) -> bool {
@@ -308,7 +359,7 @@ mod windows_process {
         WAIT_OBJECT_0,
     };
     use windows_sys::Win32::System::Threading::{
-        OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, WaitForSingleObject,
+        OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, WaitForSingleObject,
     };
 
     /// RAII wrapper that calls `CloseHandle` on drop, mirroring `std::mem::drop`
@@ -335,10 +386,13 @@ mod windows_process {
     /// definitively does not exist (`ERROR_INVALID_PARAMETER`) or the wait
     /// reports the process has exited.
     pub fn is_alive(pid: u32) -> bool {
+        // Without `PROCESS_SYNCHRONIZE` the wait always fails, and an exited
+        // process looks alive while another handle to it is open.
+        let access = PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE;
         // SAFETY: `OpenProcess` accepts any `u32` PID; it either returns a
         // non-null handle we own, or null on failure with `GetLastError`
         // describing why. No memory is borrowed across the FFI boundary.
-        let raw = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        let raw = unsafe { OpenProcess(access, 0, pid) };
         if raw.is_null() {
             // SAFETY: `GetLastError` reads thread-local storage set by the
             // failing `OpenProcess` call. It has no preconditions.
@@ -391,6 +445,20 @@ mod tests {
         assert!(process_is_alive(u32::MAX));
     }
 
+    /// `Child` keeps its handle after `wait`, so the process object still
+    /// exists when the check runs.
+    #[cfg(windows)]
+    #[test]
+    fn an_exited_owner_with_an_open_handle_is_dead() {
+        let mut child = std::process::Command::new("cmd")
+            .args(["/C", "exit 0"])
+            .spawn()
+            .expect("spawn cmd");
+        child.wait().expect("wait for cmd");
+        assert!(!process_is_alive(child.id()));
+        assert!(process_is_alive(std::process::id()));
+    }
+
     #[cfg(unix)]
     #[test]
     fn cleanup_removes_only_old_snapshots_of_dead_owners() {
@@ -432,5 +500,40 @@ mod tests {
         fs::create_dir_all(admin.join(format!("fallow-audit-base-{DEAD_PID}-1-0")))
             .expect("create dead admin entry");
         assert!(has_dead_owner_registration(&repo.join("nested")));
+    }
+
+    #[test]
+    fn remap_cache_dir_isolates_reusable_base_worktree_cache_outside_shared_tree() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let root = temp.path().join("repo");
+        let reusable = temp
+            .path()
+            .join("fallow-audit-base-cache-0123456789abcdef-scope-fedcba9876543210");
+        let base_sub = reusable.join("packages/web");
+        let cache_dir = root.join(".fallow");
+
+        let remapped_root =
+            crate::repo_refs::remap_cache_dir_for_base_worktree(&root, &reusable, &cache_dir);
+        assert!(
+            !remapped_root.starts_with(&reusable),
+            "reusable base cache must live outside the shared materialized tree: {}",
+            remapped_root.display()
+        );
+        assert_eq!(
+            remapped_root,
+            temp.path()
+                .join("fallow-audit-base-cache-0123456789abcdef-scope-fedcba9876543210.cache")
+        );
+
+        let remapped_sub =
+            crate::repo_refs::remap_cache_dir_for_base_worktree(&root, &base_sub, &cache_dir);
+        assert_eq!(remapped_sub, remapped_root);
+
+        let remapped_rel = crate::repo_refs::remap_cache_dir_for_base_worktree(
+            &root,
+            &reusable,
+            Path::new(".fallow"),
+        );
+        assert_eq!(remapped_rel, remapped_root);
     }
 }

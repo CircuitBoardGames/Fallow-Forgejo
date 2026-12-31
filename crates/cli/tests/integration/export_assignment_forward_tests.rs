@@ -4,7 +4,7 @@
 use std::fs;
 use std::path::Path;
 
-use crate::common::{parse_json, run_fallow_in_root};
+use crate::common::{parse_analysis, run_fallow_in_root};
 
 const FORWARDER: &str = "import api from './lib';\nexport = api;\n";
 
@@ -34,7 +34,7 @@ fn write_project(root: &Path, consumer: &str) {
 }
 
 fn dead_code(root: &Path) -> serde_json::Value {
-    parse_json(&run_fallow_in_root(
+    parse_analysis(&run_fallow_in_root(
         "dead-code",
         root,
         &["--format", "json", "--quiet", "--no-cache"],
@@ -42,18 +42,15 @@ fn dead_code(root: &Path) -> serde_json::Value {
 }
 
 fn unused_export_keys(output: &serde_json::Value) -> Vec<String> {
-    output["unused_exports"]
-        .as_array()
-        .map(|list| {
-            list.iter()
-                .map(|entry| format!("{}:{}", entry["path"], entry["export_name"]))
-                .collect()
-        })
-        .unwrap_or_default()
+    output["unused_exports"].as_array().map_or_default(|list| {
+        list.iter()
+            .map(|entry| format!("{}:{}", entry["path"], entry["export_name"]))
+            .collect()
+    })
 }
 
 fn assert_traced_from_consumer(root: &Path) {
-    let trace = parse_json(&run_fallow_in_root(
+    let trace = parse_analysis(&run_fallow_in_root(
         "dead-code",
         root,
         &[
@@ -92,18 +89,15 @@ fn fix_leaves_export_assignment_forwarder_intact() {
     let root = dir.path();
     write_project(root, "import './fwd';\n");
 
-    let applied = run_fallow_in_root("fix", root, &["--yes", "--format", "json", "--quiet"]);
+    let applied = crate::common::apply_fix_plan(root, &["--format", "json", "--quiet"]);
     assert_ne!(applied.code, 2, "{}", applied.stderr);
-    let applied = parse_json(&applied);
-    let export_fixes: Vec<_> = applied["fixes"]
-        .as_array()
-        .map(|fixes| {
-            fixes
-                .iter()
-                .filter(|fix| fix["type"] == "remove_export")
-                .collect()
-        })
-        .unwrap_or_default();
+    let applied = parse_analysis(&applied);
+    let export_fixes: Vec<_> = applied["fixes"].as_array().map_or_default(|fixes| {
+        fixes
+            .iter()
+            .filter(|fix| fix["type"] == "remove_export")
+            .collect()
+    });
     assert!(export_fixes.is_empty(), "{applied}");
     assert_eq!(
         fs::read_to_string(root.join("src/fwd.ts")).expect("read forwarder"),

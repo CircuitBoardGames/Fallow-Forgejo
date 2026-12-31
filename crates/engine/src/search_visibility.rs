@@ -10,11 +10,11 @@
 use std::path::Path;
 
 use fallow_types::discover::FileId;
-use fallow_types::extract::{ExportName, ImportedName};
+use fallow_types::extract::{ExportName, source_local_name};
 use fallow_types::trace::{SearchGapReason, SearchVisibility};
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use crate::graph::{ExportNamespace, ModuleGraph, ReferenceKind, SymbolReference};
+use crate::graph::{ExportNamespace, ImportedNameRef, ModuleGraph, ReferenceKind, SymbolReference};
 
 /// The result of the literal-search check for one consumer.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -65,7 +65,7 @@ impl<'g> SourceCache<'g> {
         if !self.forwarded.contains_key(&file_id) {
             let path = self
                 .graph
-                .modules
+                .modules()
                 .get(file_id.0 as usize)
                 .map(|module| module.path.clone());
             let names = match (path, self.get(file_id)) {
@@ -84,7 +84,7 @@ impl<'g> SourceCache<'g> {
         self.sources
             .entry(file_id)
             .or_insert_with(|| {
-                let module = graph.modules.get(file_id.0 as usize)?;
+                let module = graph.module(file_id)?;
                 let text = std::fs::read_to_string(&module.path).ok()?;
                 let offsets = fallow_types::extract::compute_line_offsets(&text);
                 Some(Source { text, offsets })
@@ -265,21 +265,23 @@ impl SearchTarget {
                 .iter()
                 .filter(|symbol| span.is_none_or(|span| symbol.import_span == span))
             {
-                match &symbol.imported_name {
-                    ImportedName::Named(imported) if names.contains(imported) => {
+                match symbol.imported_name {
+                    ImportedNameRef::Named(imported)
+                        if names.iter().any(|name| name == imported) =>
+                    {
                         return Some(Binding::Named {
                             imported,
-                            local: &symbol.local_name,
+                            local: source_local_name(symbol.local_name),
                         });
                     }
-                    ImportedName::Default if names.iter().any(|name| name == "default") => {
+                    ImportedNameRef::Default if names.iter().any(|name| name == "default") => {
                         return Some(Binding::Default {
-                            local: &symbol.local_name,
+                            local: source_local_name(symbol.local_name),
                         });
                     }
-                    ImportedName::Namespace => {
-                        namespace_binding.get_or_insert(Binding::Namespace {
-                            local: &symbol.local_name,
+                    ImportedNameRef::Namespace => {
+                        namespace_binding.get_or_insert_with(|| Binding::Namespace {
+                            local: source_local_name(symbol.local_name),
                         });
                     }
                     _ => {}
@@ -294,12 +296,13 @@ impl SearchTarget {
         graph: &'g ModuleGraph,
         reference: &SymbolReference,
     ) -> Option<Binding<'g>> {
-        let module = graph.modules.get(reference.from_file.0 as usize)?;
+        let module = graph.module(reference.from_file)?;
         let forwards = |re_export: &&crate::graph::ReExportEdge| {
             self.exposures
                 .get(&re_export.source_file)
                 .is_some_and(|names| {
-                    re_export.imported_name == "*" || names.contains(&re_export.imported_name)
+                    let imported = re_export.imported_name(graph);
+                    re_export.imports_star() || names.iter().any(|name| name == imported)
                 })
         };
         module
@@ -567,7 +570,7 @@ fn default_export_term(
     file_id: FileId,
 ) -> Option<String> {
     let export = graph
-        .modules
+        .modules()
         .get(file_id.0 as usize)?
         .exports
         .iter()
@@ -659,7 +662,7 @@ fn default_declaration_name(source: &str, start: usize) -> Option<&str> {
 
 /// The top-level statement that declares one export.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ExportDeclaration {
+pub(crate) struct ExportDeclaration {
     /// 1-based first and last line of the statement.
     pub lines: (u32, u32),
     /// True when the export is a variable whose initializer is a literal, or
@@ -710,8 +713,7 @@ pub(crate) fn export_declarations(
             })
             .collect(),
         None => oxc_span::SourceType::from_path(path)
-            .map(|source_type| top_level_statements(source, source_type))
-            .unwrap_or_default(),
+            .map_or_default(|source_type| top_level_statements(source, source_type)),
     };
     let offsets = fallow_types::extract::compute_line_offsets(source);
     let line = |offset: u32| fallow_types::extract::byte_offset_to_line_col(&offsets, offset).0;
@@ -725,8 +727,7 @@ pub(crate) fn export_declarations(
         };
         let local = source
             .get(start as usize..)
-            .map(identifier_prefix)
-            .unwrap_or_default();
+            .map_or_default(identifier_prefix);
         let statement = if containing.is_specifier_list {
             statements
                 .iter()
@@ -808,8 +809,8 @@ fn top_level_statement(statement: &oxc_ast::ast::Statement<'_>) -> TopLevelState
     TopLevelStatement {
         start: span.start,
         end: span.end,
-        declared: declaration.map(declared_names).unwrap_or_default(),
-        literal_names: declaration.map(literal_names).unwrap_or_default(),
+        declared: declaration.map_or_default(declared_names),
+        literal_names: declaration.map_or_default(literal_names),
         is_specifier_list: matches!(statement, Statement::ExportNamedDeclaration(_)),
         is_re_export: matches!(
             statement,
@@ -873,11 +874,11 @@ fn is_literal_value(expression: &oxc_ast::ast::Expression<'_>, depth: usize) -> 
         Expression::ObjectExpression(object) => {
             object.properties.iter().all(|property| match property {
                 ObjectPropertyKind::ObjectProperty(property) => {
-                    !property.computed
-                        && !property.method
-                        && is_literal_value(&property.value, depth + 1)
+                    !property.key.is_computed() && is_literal_value(&property.value, depth + 1)
                 }
-                ObjectPropertyKind::SpreadProperty(_) => false,
+                ObjectPropertyKind::MethodProperty(_) | ObjectPropertyKind::SpreadProperty(_) => {
+                    false
+                }
             })
         }
         _ => false,

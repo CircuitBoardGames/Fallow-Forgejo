@@ -1,16 +1,20 @@
 use std::path::Path;
 
-use fallow_api::{
+use crate::editor::{
     EditorAnalysisResults as AnalysisResults, EditorDuplicationReport as DuplicationReport,
-    PackageBaselineStatus,
 };
-use fallow_types::issue_meta::diagnostic_issue_metas;
+use fallow_output::PackageBaselineStatus;
+use fallow_types::finding_meta::diagnostic_finding_metas;
 use ls_types::notification;
 use serde::{Deserialize, Serialize};
 
 /// Custom notification sent to the client after every analysis completes.
 /// Carries summary stats so the extension can update the status bar, context
 /// keys, and other UI without running a separate CLI process.
+#[expect(
+    clippy::empty_enums,
+    reason = "a notification is a marker type, as in `lsp-types`, so no code constructs it"
+)]
 pub enum AnalysisComplete {}
 
 impl notification::Notification for AnalysisComplete {
@@ -44,7 +48,7 @@ pub struct ChangedSinceScopeStatus {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AnalysisCompleteParams {
-    pub total_issues: usize,
+    pub total_findings: usize,
     pub unused_files: usize,
     pub unused_exports: usize,
     pub unused_types: usize,
@@ -55,12 +59,31 @@ pub struct AnalysisCompleteParams {
     pub unused_enum_members: usize,
     pub unused_class_members: usize,
     pub unused_namespace_members: usize,
+    pub unused_protected_class_members: usize,
+    pub namespace_escapes: usize,
+    pub test_only_exports: usize,
+    #[serde(default)]
+    pub test_only_files: usize,
+    #[serde(default)]
+    pub unconsumed_workspace_exports: usize,
+    #[serde(default)]
+    pub unused_package_imports: usize,
+    #[serde(default)]
+    pub missing_package_targets: usize,
+    pub low_signal_tests: usize,
+    pub missing_unique_constraints: usize,
     pub unused_store_members: usize,
     pub unprovided_injects: usize,
+    #[serde(default)]
+    pub writes_outside_transaction: usize,
     pub unrendered_components: usize,
     pub unused_component_props: usize,
     #[serde(default)]
     pub absent_component_props: usize,
+    #[serde(default)]
+    pub constant_parameters: usize,
+    #[serde(default)]
+    pub unused_return_keys: usize,
     pub unused_component_emits: usize,
     pub unused_component_inputs: usize,
     pub unused_component_outputs: usize,
@@ -83,12 +106,28 @@ pub struct AnalysisCompleteParams {
     pub re_export_cycles: usize,
     pub package_cycles: usize,
     pub boundary_violations: usize,
+    pub boundary_coverage_violations: usize,
+    pub boundary_call_violations: usize,
     pub stale_suppressions: usize,
     pub unused_catalog_entries: usize,
     pub empty_catalog_groups: usize,
     pub unresolved_catalog_references: usize,
     pub unused_dependency_overrides: usize,
     pub misconfigured_dependency_overrides: usize,
+    pub policy_violations: usize,
+    pub invalid_client_exports: usize,
+    pub mixed_client_server_barrels: usize,
+    pub misplaced_directives: usize,
+    pub route_collisions: usize,
+    pub dynamic_segment_name_conflicts: usize,
+    /// The prop drilling chains at `error` severity. `total_findings` counts
+    /// only these, so the three component health fields hold the enforced
+    /// findings and not the advisory ones.
+    pub enforced_prop_drilling_chains: usize,
+    /// The thin wrappers at `error` severity.
+    pub enforced_thin_wrappers: usize,
+    /// The duplicate prop shapes at `error` severity.
+    pub enforced_duplicate_prop_shapes: usize,
     pub duplication_percentage: f64,
     pub clone_groups: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -139,11 +178,8 @@ pub fn analysis_complete_params(input: AnalysisCompleteInput<'_>) -> AnalysisCom
         changed_since_scope,
         package_baselines,
     } = input;
-    let boundary_violations = results.boundary_violations.len()
-        + results.boundary_coverage_violations.len()
-        + results.boundary_call_violations.len();
     AnalysisCompleteParams {
-        total_issues: results.total_issues(),
+        total_findings: results.total_findings(),
         unused_files: results.unused_files.len(),
         unused_exports: results.unused_exports.len(),
         unused_types: results.unused_types.len(),
@@ -154,11 +190,23 @@ pub fn analysis_complete_params(input: AnalysisCompleteInput<'_>) -> AnalysisCom
         unused_enum_members: results.unused_enum_members.len(),
         unused_class_members: results.unused_class_members.len(),
         unused_namespace_members: results.unused_namespace_members.len(),
+        unused_protected_class_members: results.unused_protected_class_members.len(),
+        namespace_escapes: results.namespace_escapes.len(),
+        test_only_exports: results.test_only_exports.len(),
+        test_only_files: results.test_only_files.len(),
+        unconsumed_workspace_exports: results.unconsumed_workspace_exports.len(),
+        unused_package_imports: results.unused_package_imports.len(),
+        missing_package_targets: results.missing_package_targets.len(),
+        low_signal_tests: results.low_signal_tests.len(),
+        missing_unique_constraints: results.missing_unique_constraints.len(),
         unused_store_members: results.unused_store_members.len(),
         unprovided_injects: results.unprovided_injects.len(),
+        writes_outside_transaction: results.writes_outside_transaction.len(),
         unrendered_components: results.unrendered_components.len(),
         unused_component_props: results.unused_component_props.len(),
         absent_component_props: results.absent_component_props.len(),
+        constant_parameters: results.constant_parameters.len(),
+        unused_return_keys: results.unused_return_keys.len(),
         unused_component_emits: results.unused_component_emits.len(),
         unused_component_inputs: results.unused_component_inputs.len(),
         unused_component_outputs: results.unused_component_outputs.len(),
@@ -179,13 +227,24 @@ pub fn analysis_complete_params(input: AnalysisCompleteInput<'_>) -> AnalysisCom
         circular_dependencies: results.circular_dependencies.len(),
         re_export_cycles: results.re_export_cycles.len(),
         package_cycles: results.package_cycles.len(),
-        boundary_violations,
+        boundary_violations: results.boundary_violations.len(),
+        boundary_coverage_violations: results.boundary_coverage_violations.len(),
+        boundary_call_violations: results.boundary_call_violations.len(),
         stale_suppressions: results.stale_suppressions.len(),
         unused_catalog_entries: results.unused_catalog_entries.len(),
         empty_catalog_groups: results.empty_catalog_groups.len(),
         unresolved_catalog_references: results.unresolved_catalog_references.len(),
         unused_dependency_overrides: results.unused_dependency_overrides.len(),
         misconfigured_dependency_overrides: results.misconfigured_dependency_overrides.len(),
+        policy_violations: results.policy_violations.len(),
+        invalid_client_exports: results.invalid_client_exports.len(),
+        mixed_client_server_barrels: results.mixed_client_server_barrels.len(),
+        misplaced_directives: results.misplaced_directives.len(),
+        route_collisions: results.route_collisions.len(),
+        dynamic_segment_name_conflicts: results.dynamic_segment_name_conflicts.len(),
+        enforced_prop_drilling_chains: results.enforced_prop_drilling_count(),
+        enforced_thin_wrappers: results.enforced_thin_wrapper_count(),
+        enforced_duplicate_prop_shapes: results.enforced_duplicate_prop_shape_count(),
         duplication_percentage: duplication.stats.duplication_percentage,
         clone_groups: duplication.stats.clone_groups,
         changed_since_scope: changed_since_scope.cloned(),
@@ -215,14 +274,14 @@ pub fn analysis_complete_params_with_scope_for_test(
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
-pub struct IssueTypeInfo {
+pub struct RuleInfo {
     pub code: String,
     pub label: String,
 }
 
-pub fn diagnostic_issue_types() -> Vec<IssueTypeInfo> {
-    diagnostic_issue_metas()
-        .map(|meta| IssueTypeInfo {
+pub fn diagnostic_rules() -> Vec<RuleInfo> {
+    diagnostic_finding_metas()
+        .map(|meta| RuleInfo {
             code: meta.code.to_string(),
             label: meta.label.to_string(),
         })

@@ -92,7 +92,7 @@ impl<'a> ModuleInfoExtractor {
             }
             let value = values.get(index);
             after_spread |= matches!(value, Some(ArrayExpressionElement::SpreadElement(_)));
-            let Some(element) = element else {
+            let Some(element) = element.as_binding_pattern() else {
                 continue;
             };
             match value.and_then(ArrayExpressionElement::as_expression) {
@@ -167,8 +167,14 @@ impl<'a> ModuleInfoExtractor {
     ) {
         let entries = pattern.entries();
         if let Some(BindingTarget::Class(class_name)) = self.resolve_bound_object_name(path) {
+            // The binding of an imported call result names the callee and not its
+            // class, so each key also resolves through the factory result.
+            for key in entries.iter().filter_map(|entry| entry.key.as_deref()) {
+                self.record_scoped_factory_member_access(path, key);
+            }
             let keys: Vec<_> = entries.iter().map(|entry| entry.key.clone()).collect();
             self.credit_destructured_class_members(&class_name, source, &keys, pattern.has_rest());
+            self.record_walk_order_destructure(path, &keys, pattern.has_rest());
             self.record_nested_entries(&entries, Some(path), depth);
             return;
         }
@@ -190,8 +196,7 @@ impl<'a> ModuleInfoExtractor {
     /// import of `shared`, so a shadowed root must not record one.
     fn imported_root_is_shadowed(&self, path: &str) -> bool {
         let root = path.split('.').next().unwrap_or(path);
-        self.nested_scope_shadows(root)
-            && self.imports.iter().any(|import| import.local_name == root)
+        self.nested_scope_shadows(root) && self.has_imported_local(root)
     }
 
     /// Credit the nested patterns of `entries`. Each one reads its default and,
@@ -284,6 +289,7 @@ impl<'a> ModuleInfoExtractor {
             let Some(key) = entry.key.as_deref() else {
                 continue;
             };
+            self.record_scoped_factory_member_access(path, key);
             self.record_named_member_access(path, key);
             if let Some(nested) = entry.nested {
                 self.record_path_destructure(nested, &format!("{path}.{key}"), depth.nested());
@@ -660,10 +666,11 @@ fn object_literal_property_value<'b, 'a>(
     key: &str,
 ) -> Option<&'b Expression<'a>> {
     object.properties.iter().rev().find_map(|property| {
-        let ObjectPropertyKind::ObjectProperty(property) = property else {
-            return None;
-        };
-        if !property.key.static_name().is_some_and(|name| name == key) {
+        if !property
+            .key()
+            .and_then(PropertyKey::static_name)
+            .is_some_and(|name| name == key)
+        {
             return None;
         }
         object_property_value(property)
@@ -673,24 +680,43 @@ fn object_literal_property_value<'b, 'a>(
 /// The value that reading an object literal property gives: the value of a
 /// plain property, or the value that a getter returns. A setter gives none.
 pub(in crate::visitor) fn object_property_value<'b, 'a>(
-    property: &'b ObjectProperty<'a>,
+    property: &'b ObjectPropertyKind<'a>,
 ) -> Option<&'b Expression<'a>> {
-    match property.kind {
-        PropertyKind::Init => Some(&property.value),
-        PropertyKind::Get => getter_return_value(&property.value),
-        PropertyKind::Set => None,
+    match property {
+        ObjectPropertyKind::ObjectProperty(property) => Some(&property.value),
+        ObjectPropertyKind::MethodProperty(method) if method.kind == ObjectMethodKind::Get => {
+            getter_return_value(&method.value)
+        }
+        ObjectPropertyKind::MethodProperty(_) | ObjectPropertyKind::SpreadProperty(_) => None,
     }
 }
 
 /// The value that a getter `get key() { return value }` gives, when its body
 /// is that one return statement.
-fn getter_return_value<'b, 'a>(value: &'b Expression<'a>) -> Option<&'b Expression<'a>> {
-    let Expression::FunctionExpression(getter) = value else {
-        return None;
-    };
+///
+/// The getter has its own `this`, which is the object literal, not the
+/// instance of an enclosing class. A value read off `this` names nothing that
+/// the enclosing scope can resolve, so it gives no value.
+fn getter_return_value<'b, 'a>(getter: &'b Function<'a>) -> Option<&'b Expression<'a>> {
     match getter.body.as_deref()?.statements.as_slice() {
-        [Statement::ReturnStatement(statement)] => statement.argument.as_ref(),
+        [Statement::ReturnStatement(statement)] => statement
+            .argument
+            .as_ref()
+            .filter(|argument| !is_this_rooted(argument)),
         _ => None,
+    }
+}
+
+/// Whether a member chain starts at `this` (`this`, `this.a`, `this.a.b`).
+fn is_this_rooted(expr: &Expression<'_>) -> bool {
+    let mut current = expr;
+    loop {
+        match super::unwrap_static_expr(current) {
+            Expression::ThisExpression(_) => return true,
+            Expression::StaticMemberExpression(member) => current = &member.object,
+            Expression::ComputedMemberExpression(member) => current = &member.object,
+            _ => return false,
+        }
     }
 }
 

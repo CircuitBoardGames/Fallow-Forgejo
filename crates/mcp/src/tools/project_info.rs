@@ -1,9 +1,11 @@
+use fallow_engine::programmatic::ProjectInfoFlags;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
-use crate::params::ProjectInfoParams;
+use crate::params::{ProjectInfoParams, ProjectSection};
 
-use fallow_api::{
+use fallow_engine::programmatic::run::EnvSnapshot;
+use fallow_engine::programmatic::{
     ProjectInfoOptions, run_project_info as run_api_project_info,
     serialize_project_info_programmatic_json,
 };
@@ -12,26 +14,26 @@ use rmcp::model::{CallToolResult, ContentBlock};
 
 use super::{
     api_runtime::{
-        EnvScope, call_cancellation, json_success, programmatic_error_body, run_api_blocking,
-        shared_analysis_options, shared_params,
+        call_cancellation, json_success, programmatic_error_body, run_api_blocking, shared_params,
     },
-    push_global, push_remote_extends,
+    run_inputs::{ToolProduction, TypedTool, typed_call},
 };
 
 /// Run `project_info` through the typed API.
-pub async fn run_project_info(
-    _binary: &str,
-    params: ProjectInfoParams,
-) -> Result<CallToolResult, McpError> {
+pub async fn run_project_info(params: ProjectInfoParams) -> Result<CallToolResult, McpError> {
     let cancellation = call_cancellation();
-    let options = project_info_options_from_params(&params, Some(Arc::clone(&cancellation)));
+    let options = project_info_options_from_params(
+        &params,
+        Some(Arc::clone(&cancellation)),
+        EnvSnapshot::capture(),
+    );
     let result = run_api_blocking("project_info", cancellation, move || {
         run_api_project_info(&options).and_then(serialize_project_info_programmatic_json)
     })
     .await?
     .map_or_else(
         |err| CallToolResult::error(vec![ContentBlock::text(programmatic_error_body(&err))]),
-        |value| json_success(&value),
+        |value| json_success("project_info", &value),
     );
     Ok(result)
 }
@@ -40,7 +42,7 @@ pub fn run_project_info_api_value(
     params: &ProjectInfoParams,
     cancellation: Option<Arc<AtomicBool>>,
 ) -> Result<Option<serde_json::Value>, String> {
-    let options = project_info_options_from_params(params, cancellation);
+    let options = project_info_options_from_params(params, cancellation, EnvSnapshot::capture());
     let value = run_api_project_info(&options)
         .and_then(serialize_project_info_programmatic_json)
         .map_err(|err| programmatic_error_body(&err))?;
@@ -48,52 +50,31 @@ pub fn run_project_info_api_value(
     Ok(Some(value))
 }
 
-/// Build CLI arguments for the `project_info` tool.
-pub fn build_project_info_args(params: &ProjectInfoParams) -> Vec<String> {
-    let mut args = vec![
-        "list".to_string(),
-        "--format".to_string(),
-        "json".to_string(),
-        "--quiet".to_string(),
-    ];
-
-    push_global(
-        &mut args,
-        params.root.as_deref(),
-        params.config.as_deref(),
-        params.no_cache,
-        params.threads,
-    );
-    push_remote_extends(&mut args, params.allow_remote_extends);
-    if params.entry_points == Some(true) {
-        args.push("--entry-points".to_string());
-    }
-    if params.files == Some(true) {
-        args.push("--files".to_string());
-    }
-    if params.plugins == Some(true) {
-        args.push("--plugins".to_string());
-    }
-    if params.boundaries == Some(true) {
-        args.push("--boundaries".to_string());
-    }
-
-    args
+fn section_flags(params: &ProjectInfoParams) -> ProjectInfoFlags {
+    let sections = &params.sections;
+    fallow_types::flag_set!(ProjectInfoFlags {
+        ENTRY_POINTS: sections.contains(&ProjectSection::EntryPoints),
+        FILES: sections.contains(&ProjectSection::Files),
+        PLUGINS: sections.contains(&ProjectSection::Plugins),
+        BOUNDARIES: sections.contains(&ProjectSection::Boundaries),
+    })
 }
 
-fn project_info_options_from_params(
+pub(super) fn project_info_options_from_params(
     params: &ProjectInfoParams,
     cancellation: Option<Arc<AtomicBool>>,
+    env: EnvSnapshot,
 ) -> ProjectInfoOptions {
     ProjectInfoOptions {
-        // This envelope carries no `request_outcomes`, so a ref that stood
-        // down would widen the result with nothing to say so: keep the hard
-        // error of an explicit ref.
-        analysis: shared_analysis_options(shared_params!(params), EnvScope::HardRef, cancellation),
-        entry_points: params.entry_points == Some(true),
-        files: params.files == Some(true),
-        plugins: params.plugins == Some(true),
-        boundaries: params.boundaries == Some(true),
+        analysis: typed_call(
+            TypedTool::ProjectInfo,
+            shared_params!(params),
+            ToolProduction::global(params.production),
+            env,
+            cancellation,
+        )
+        .analysis,
+        flags: section_flags(params),
     }
 }
 
@@ -118,14 +99,11 @@ mod tests {
         )
         .expect("write source");
 
-        let result = run_project_info(
-            "unused-binary-on-api-path",
-            ProjectInfoParams {
-                root: Some(project.path().display().to_string()),
-                no_cache: Some(true),
-                ..ProjectInfoParams::default()
-            },
-        )
+        let result = run_project_info(ProjectInfoParams {
+            root: Some(project.path().display().to_string()),
+            no_cache: Some(true),
+            ..ProjectInfoParams::default()
+        })
         .await
         .expect("mcp result");
 
@@ -141,22 +119,24 @@ mod tests {
         assert_eq!(json["files"][0], "src/index.ts");
         assert_eq!(json["entry_point_count"], 1);
         assert_eq!(json["workspace_count"], 0);
-        assert!(json.get("kind").is_none());
+        assert_eq!(json["kind"], "project-info");
     }
 }
 
 #[cfg(test)]
-mod route_parity_tests {
+mod shared_settings_tests {
+    use super::super::shared_settings::Scope;
     use super::*;
 
-    /// Both routes of `project_info` express the same shared settings.
     #[test]
-    fn typed_and_cli_routes_agree_on_shared_settings() {
-        super::super::route_parity::assert_routes_agree(
+    fn every_shared_param_reaches_the_options() {
+        super::super::shared_settings::assert_shared_settings(
             "project_info",
             &serde_json::json!({}),
-            |params: ProjectInfoParams| build_project_info_args(&params),
-            |params: ProjectInfoParams| project_info_options_from_params(&params, None).analysis,
+            Scope::PRODUCTION,
+            |params: &ProjectInfoParams| {
+                project_info_options_from_params(params, None, EnvSnapshot::capture()).analysis
+            },
         );
     }
 }

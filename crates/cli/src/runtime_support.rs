@@ -1,133 +1,20 @@
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::{LazyLock, Mutex, OnceLock};
+use std::sync::{LazyLock, Mutex};
 
-use fallow_config::{
-    FallowConfig, OutputFormat, PartialRulesConfig, ProductionAnalysis, ResolvedConfig, RulesConfig,
-};
+use fallow_config::{FallowConfig, OutputFormat, PartialRulesConfig, RulesConfig};
+use fallow_engine::project_config::{ConfigFile, ConfigFileOptions};
 use fallow_output::GroupByMode;
 use rustc_hash::FxHashSet;
 
 static CONFIG_LOADED_LOGGED: LazyLock<Mutex<FxHashSet<PathBuf>>> =
     LazyLock::new(|| Mutex::new(FxHashSet::default()));
 
-/// Process-wide dedup of `security.categories` typo warnings so combined mode's
-/// repeated config loads emit each at most once.
-static SECURITY_CATEGORY_WARNED: LazyLock<Mutex<FxHashSet<String>>> =
-    LazyLock::new(|| Mutex::new(FxHashSet::default()));
-
-/// An unknown `security.categories` id plus the closest valid suggestion.
-pub struct UnknownSecurityCategory {
-    /// `include` or `exclude`.
-    pub field: &'static str,
-    /// The unrecognized category id.
-    pub id: String,
-    /// The closest valid category id, when one is near enough to suggest.
-    pub suggestion: Option<String>,
-}
-
-/// Find ids in `security.categories.{include,exclude}` that are not real
-/// catalogue categories, each with a closest-match suggestion. Pure: no output.
-///
-/// The security config crate cannot depend on `fallow-security` (the catalogue
-/// lives there), so this validation runs at the CLI layer where both are
-/// available, mirroring the config crate's own unknown-rule-key check.
-#[must_use]
-pub fn find_unknown_security_categories(
-    security: &fallow_config::SecurityConfig,
-) -> Vec<UnknownSecurityCategory> {
-    let Some(categories) = &security.categories else {
-        return Vec::new();
-    };
-    let valid: Vec<String> = fallow_security::security_categories()
-        .into_iter()
-        .map(|category| category.id)
-        .collect();
-    let valid_set: FxHashSet<&str> = valid.iter().map(String::as_str).collect();
-    let mut unknown = Vec::new();
-    for (field, ids) in [
-        ("include", categories.include.as_ref()),
-        ("exclude", categories.exclude.as_ref()),
-    ] {
-        let Some(ids) = ids else { continue };
-        for id in ids {
-            if valid_set.contains(id.as_str()) {
-                continue;
-            }
-            unknown.push(UnknownSecurityCategory {
-                field,
-                id: id.clone(),
-                suggestion: fallow_config::levenshtein::closest_match(
-                    id,
-                    valid.iter().map(String::as_str),
-                )
-                .map(str::to_owned),
-            });
-        }
-    }
-    unknown
-}
-
-/// Emit one deduped `tracing::warn!` per unknown `security.categories` id.
-///
-/// Advisory only: an unknown id is silently ignored by the detector, so a typo
-/// otherwise disables a category with no signal at all.
-pub fn warn_unknown_security_categories(security: &fallow_config::SecurityConfig) {
-    for unknown in find_unknown_security_categories(security) {
-        let dedup_key = format!("{}:{}", unknown.field, unknown.id);
-        if let Ok(mut seen) = SECURITY_CATEGORY_WARNED.lock()
-            && !seen.insert(dedup_key)
-        {
-            continue;
-        }
-        if let Some(suggestion) = &unknown.suggestion {
-            tracing::warn!(
-                "unknown security category '{}' in security.categories.{} (did you mean '{}'?); it is ignored. Valid ids: fallow schema (security_categories) or fallow security --help",
-                unknown.id,
-                unknown.field,
-                suggestion
-            );
-        } else {
-            tracing::warn!(
-                "unknown security category '{}' in security.categories.{}; it is ignored. Valid ids: fallow schema (security_categories) or fallow security --help",
-                unknown.id,
-                unknown.field
-            );
-        }
-    }
-}
-
-/// The `--max-file-size` global flag value, set once from `main()` after clap
-/// parse. `Some(Some(mb))` means the flag was passed; `Some(None)` / unset
-/// means it was not. Held in a `OnceLock` rather than threaded through the ten
-/// `load_config_for_analysis` callers (the skill-endorsed set-once-read-by-many
-/// pattern; avoids `set_var`, which is unsafe under edition 2024).
-static MAX_FILE_SIZE_OVERRIDE: OnceLock<Option<u32>> = OnceLock::new();
-
-/// Record the `--max-file-size` flag value (megabytes; `Some(0)` = unlimited).
-/// Called once from `main()` before dispatch. Subsequent calls are ignored.
-pub fn set_max_file_size_override(max_file_size_mb: Option<u32>) {
-    let _ = MAX_FILE_SIZE_OVERRIDE.set(max_file_size_mb);
-}
-
-/// Resolve the effective per-file size ceiling override (in megabytes): the
-/// `--max-file-size` flag wins, then `FALLOW_MAX_FILE_SIZE`, else `None` (the
-/// built-in default applies). `Some(0)` from either source means unlimited.
-fn resolve_max_file_size_mb() -> Option<u32> {
-    if let Some(Some(mb)) = MAX_FILE_SIZE_OVERRIDE.get() {
-        return Some(*mb);
-    }
-    std::env::var("FALLOW_MAX_FILE_SIZE")
-        .ok()
-        .and_then(|raw| raw.trim().parse::<u32>().ok())
-}
-
-/// Analysis types for --only/--skip selection.
+/// Analysis types for `--only-analyses` and `--skip-analyses`.
 #[derive(Clone, PartialEq, Eq, clap::ValueEnum)]
 pub enum AnalysisKind {
-    #[value(alias = "check")]
     DeadCode,
-    Dupes,
+    Duplication,
     Health,
     /// The architecture findings of the dead-code analysis: import cycles,
     /// boundary violations and rule-pack policy violations.
@@ -173,15 +60,17 @@ impl From<GroupBy> for GroupByMode {
 pub fn build_ownership_resolver(
     group_by: Option<GroupBy>,
     root: &Path,
-    codeowners_path: Option<&str>,
+    codeowners: Option<crate::codeowners::CodeOwnersPath<'_>>,
     workspace_patterns: &[String],
+    ignore_workspaces: &fallow_config::IgnoreWorkspacesMatcher,
     output: OutputFormat,
 ) -> Result<Option<crate::report::OwnershipResolver>, ExitCode> {
     build_ownership_resolver_for_mode(
         group_by.map(Into::into),
         root,
-        codeowners_path,
+        codeowners,
         workspace_patterns,
+        ignore_workspaces,
         output,
     )
 }
@@ -190,54 +79,19 @@ pub fn build_ownership_resolver(
 pub fn build_ownership_resolver_for_mode(
     group_by: Option<GroupByMode>,
     root: &Path,
-    codeowners_path: Option<&str>,
+    codeowners: Option<crate::codeowners::CodeOwnersPath<'_>>,
     workspace_patterns: &[String],
+    ignore_workspaces: &fallow_config::IgnoreWorkspacesMatcher,
     output: OutputFormat,
 ) -> Result<Option<crate::report::OwnershipResolver>, ExitCode> {
-    let Some(mode) = group_by else {
-        return Ok(None);
-    };
-    match mode {
-        GroupByMode::Owner => match crate::codeowners::CodeOwners::load(root, codeowners_path) {
-            Ok(co) => Ok(Some(crate::report::OwnershipResolver::Owner(co))),
-            Err(e) => Err(crate::error::emit_input_error(&e, output)),
-        },
-        GroupByMode::Section => match crate::codeowners::CodeOwners::load(root, codeowners_path) {
-            Ok(co) => {
-                if co.has_sections() {
-                    Ok(Some(crate::report::OwnershipResolver::Section(co)))
-                } else {
-                    Err(crate::error::emit_input_error(
-                        "--group-by section requires a GitLab-style CODEOWNERS file \
-                         with `[Section]` headers. This CODEOWNERS has no sections; \
-                         use --group-by owner instead.",
-                        output,
-                    ))
-                }
-            }
-            Err(e) => Err(crate::error::emit_input_error(&e, output)),
-        },
-        GroupByMode::Directory => Ok(Some(crate::report::OwnershipResolver::Directory)),
-        GroupByMode::Package => {
-            let workspaces = fallow_engine::discover::discover_workspace_packages_with_patterns(
-                root,
-                workspace_patterns,
-            );
-            if workspaces.is_empty() {
-                Err(crate::error::emit_input_error(
-                    "--group-by package requires a monorepo with workspace packages \
-                     (package.json workspaces, pnpm-workspace.yaml, tsconfig references, \
-                     or \"workspaces.patterns\" in the fallow config). \
-                     For single-package projects try --group-by directory instead.",
-                    output,
-                ))
-            } else {
-                Ok(Some(crate::report::OwnershipResolver::Package(
-                    crate::report::grouping::PackageResolver::new(root, &workspaces),
-                )))
-            }
-        }
-    }
+    fallow_engine::programmatic::gates::grouping::resolve_grouping(
+        group_by,
+        root,
+        codeowners,
+        workspace_patterns,
+        ignore_workspaces,
+    )
+    .map_err(|message| crate::error::emit_input_error(&message, output))
 }
 
 /// Emit a terse `"loaded config: <path>"` line on stderr so users can verify
@@ -251,7 +105,27 @@ fn log_config_loaded(path: &Path, output: OutputFormat, quiet: bool) {
     if !should_log_config_loaded(path) {
         return;
     }
-    eprintln!("loaded config: {}", path.display());
+    errln!("loaded config: {}", path.display());
+}
+
+pub fn warn_ignored_plugins(notices: &[fallow_config::WorkspaceDiagnostic]) {
+    for notice in notices {
+        if matches!(
+            notice.kind,
+            fallow_config::WorkspaceDiagnosticKind::PluginFilesIgnored { .. }
+        ) {
+            errln!("Warning: {}", notice.message);
+        }
+    }
+}
+
+pub fn explain_config_paths(config: &FallowConfig) {
+    if let Some(base) = &config.paths.config_root {
+        errln!("config_above_root (config_root = {})", base.display());
+        for glob in &config.paths.dropped {
+            errln!("  dropped glob {glob:?} outside the analysis root");
+        }
+    }
 }
 
 fn should_log_config_loaded(path: &Path) -> bool {
@@ -261,260 +135,183 @@ fn should_log_config_loaded(path: &Path) -> bool {
         .is_ok_and(|mut logged| logged.insert(key))
 }
 
-#[derive(Clone, Copy)]
-pub struct ConfigLoadOptions {
-    pub output: OutputFormat,
-    pub no_cache: bool,
-    pub threads: usize,
-    pub production_override: Option<bool>,
-    pub quiet: bool,
-    pub allow_remote_extends: bool,
-}
-
-/// The scalar config-loading knobs for [`load_config`], bundled so the entry
-/// point takes the root + config path plus one args struct instead of seven
-/// positional parameters.
-#[derive(Clone, Copy)]
-pub struct LoadConfigArgs {
-    pub output: OutputFormat,
-    pub no_cache: bool,
-    pub threads: usize,
-    pub production: bool,
-    pub quiet: bool,
-    pub allow_remote_extends: bool,
-}
-
-#[expect(clippy::ref_option, reason = "&Option matches clap's field type")]
-pub fn load_config(
-    root: &Path,
-    config_path: &Option<PathBuf>,
-    args: LoadConfigArgs,
-) -> Result<ResolvedConfig, ExitCode> {
-    let LoadConfigArgs {
-        output,
-        no_cache,
-        threads,
-        production,
-        quiet,
-        allow_remote_extends,
-    } = args;
-    load_config_for_analysis(
-        root,
-        config_path,
-        ConfigLoadOptions {
-            output,
-            no_cache,
-            threads,
-            production_override: production.then_some(true),
-            quiet,
-            allow_remote_extends,
-        },
-        ProductionAnalysis::DeadCode,
-    )
-}
-
-#[expect(clippy::ref_option, reason = "&Option matches clap's field type")]
-pub fn load_config_for_analysis(
-    root: &Path,
-    config_path: &Option<PathBuf>,
-    options: ConfigLoadOptions,
-    analysis: ProductionAnalysis,
-) -> Result<ResolvedConfig, ExitCode> {
-    let user_config = load_user_config(root, config_path, &options)?;
-
-    let loaded_user_config = user_config.is_some();
-    let final_config = match user_config {
-        Some(mut config) => {
-            let production = options
-                .production_override
-                .unwrap_or_else(|| config.production.for_analysis(analysis));
-            config.production = production.into();
-            config
-        }
-        None => FallowConfig {
-            production: options.production_override.unwrap_or(false).into(),
-            ..FallowConfig::default()
-        },
-    };
-    crate::telemetry::note_config_shape(config_shape_for(&final_config, loaded_user_config));
-
-    validate_config_extensions(root, &final_config, &options)?;
-
-    let cache_max_size_mb = fallow_config::cache_max_size_env_override();
-    let mut resolved = final_config.resolve(
-        root.to_path_buf(),
-        options.output,
-        options.threads,
-        options.no_cache,
-        options.quiet,
-        cache_max_size_mb,
-    );
-    if let Some(mb) = resolve_max_file_size_mb() {
-        resolved.max_file_size_bytes = fallow_config::resolve_max_file_size_bytes(Some(mb));
+/// The side effects of a config load for a resolved run: the `loaded config`
+/// line, the config shape of the telemetry, the cache notice candidate, the
+/// stash and the notice of the workspace diagnostics, the notes of the run
+/// notices, the warning for an unknown security category and the workspace
+/// patterns of the output.
+///
+/// `given_config` is the `--config` path as the user wrote it, so the line
+/// names an explicit file as given.
+pub fn on_run_resolved(
+    run: &fallow_engine::resolved_run::ResolvedRun,
+    given_config: Option<&Path>,
+    output: OutputFormat,
+    quiet: bool,
+) {
+    let config_file = run.config_file().value().as_deref();
+    if let Some(path) = given_config.or(config_file) {
+        log_config_loaded(path, output, quiet);
     }
-    if let Some(dir) = fallow_config::cache_dir_env_override() {
-        resolved.override_cache_dir(dir);
-    }
-    // The engine applies the same override for the LSP, MCP and Node hosts.
-    resolved.apply_package_baselines_env(
-        std::env::var_os(fallow_config::PACKAGE_BASELINES_ENV).as_deref(),
-    );
+    crate::run_facts::observe(|facts| {
+        facts.note_config_shape(config_shape_for(run.config(), config_file.is_some()));
+    });
+    let root = run.root().value();
+    let settings = run.settings();
     crate::cache_notice::record_candidate(
         root,
-        &resolved.cache_dir,
-        options.output,
-        options.quiet,
-        resolved.no_cache,
+        settings.cache_dir.value(),
+        output,
+        quiet,
+        *settings.no_cache.value(),
     );
-
-    report_workspace_diagnostics(root, &resolved, &options)?;
-    warn_unknown_security_categories(&resolved.security);
-    crate::output_runtime::set_workspace_patterns(&resolved.workspace_patterns);
-
-    Ok(resolved)
-}
-
-/// Load the user config from an explicit `--config` path or via auto-discovery,
-/// logging the resolved path. Returns `None` when no config file is found.
-#[expect(clippy::ref_option, reason = "&Option matches clap's field type")]
-fn load_user_config(
-    root: &Path,
-    config_path: &Option<PathBuf>,
-    options: &ConfigLoadOptions,
-) -> Result<Option<FallowConfig>, ExitCode> {
-    let load_options = fallow_config::ConfigLoadOptions {
-        allow_remote_extends: options.allow_remote_extends,
-    };
-    if let Some(path) = config_path {
-        return match FallowConfig::load_with_options(path, load_options) {
-            Ok(c) => {
-                log_config_loaded(path, options.output, options.quiet);
-                Ok(Some(c))
-            }
-            Err(e) => {
-                let msg = format!("failed to load config '{}': {e}", path.display());
-                Err(crate::error::emit_input_error(&msg, options.output))
-            }
-        };
-    }
-    match FallowConfig::find_and_load_with_options(root, load_options) {
-        Ok(Some((config, found_path))) => {
-            log_config_loaded(&found_path, options.output, options.quiet);
-            Ok(Some(config))
+    let runnable = [
+        fallow_config::PlannedAnalysis::DeadCode,
+        fallow_config::PlannedAnalysis::Health,
+        fallow_config::PlannedAnalysis::Duplication,
+    ]
+    .into_iter()
+    .find_map(|analysis| match run.analysis(analysis) {
+        fallow_engine::resolved_run::AnalysisSlot::Runs(runnable) => Some(runnable),
+        fallow_engine::resolved_run::AnalysisSlot::Skipped { .. } => None,
+    });
+    if let Some(runnable) = runnable {
+        // The notice and the stash hold the diagnostics of workspace
+        // discovery only. The session adds the undeclared workspaces to its
+        // own list, so they reach the reports without the notice.
+        let diagnostics: Vec<_> = runnable
+            .workspace_diagnostics()
+            .iter()
+            .filter(|diagnostic| {
+                !matches!(
+                    diagnostic.kind,
+                    fallow_config::WorkspaceDiagnosticKind::UndeclaredWorkspace
+                )
+            })
+            .cloned()
+            .collect();
+        let discovered = diagnostics
+            .iter()
+            .filter(|diagnostic| !diagnostic.kind.is_run_notice())
+            .count();
+        if discovered > 0 && matches!(output, OutputFormat::Human) && !quiet {
+            errln!("{}", workspace_diagnostics_notice(discovered));
         }
-        Ok(None) => Ok(None),
-        Err(e) => Err(crate::error::emit_input_error(&e, options.output)),
+        fallow_config::stash_workspace_diagnostics(runnable.config(), diagnostics);
+        crate::output_runtime::set_workspace_patterns(&runnable.config().workspace_patterns);
+        crate::output_runtime::set_has_workspaces(root, !runnable.workspaces().is_empty());
     }
+    crate::report::notices::print_run_notices(run.notices(), output, quiet);
 }
 
-/// Join a list of validation errors into one indented `emit_error` exit code.
-fn emit_joined_config_errors<E: ToString>(
-    label: &str,
-    errors: &[E],
+/// Load the config file through the engine loader with an explicit
+/// [`fallow_config::CodeConfigTrust`]: the file at `config_path`, else the
+/// discovered file. A load error prints on the error channel of `output` and
+/// gives exit code 2.
+pub fn load_config_file_with_trust(
+    root: &Path,
+    config_path: Option<&Path>,
+    allow_remote_extends: bool,
+    code_config: fallow_config::CodeConfigTrust,
     output: OutputFormat,
-) -> ExitCode {
-    let joined = errors
-        .iter()
-        .map(ToString::to_string)
-        .collect::<Vec<_>>()
-        .join("\n  - ");
-    crate::error::emit_input_error(&format!("{label}:\n  - {joined}"), output)
+) -> Result<ConfigFile, ExitCode> {
+    let env = fallow_config::EnvSnapshot::capture();
+    fallow_engine::project_config::load_config_file(
+        root,
+        config_path,
+        ConfigFileOptions::new(allow_remote_extends, code_config, &env),
+    )
+    .map_err(|err| {
+        if err.is_code_error() {
+            let programmatic = fallow_engine::programmatic::run::programmatic_error(
+                &fallow_engine::resolved_run::ResolveError::ConfigLoad(err),
+            );
+            return crate::error::emit_programmatic_error(
+                &programmatic,
+                output,
+                crate::error::requested_json_style(),
+            );
+        }
+        crate::error::emit_input_error(&err.command_line_message(root, None), output)
+    })
 }
 
-/// Validate external plugins, resolved boundaries, and rule packs. A rule pack
-/// that fails to load must fail the run: silently skipping policy is the exact
-/// failure mode rule packs document themselves as preventing.
-fn validate_config_extensions(
-    root: &Path,
-    config: &FallowConfig,
-    options: &ConfigLoadOptions,
-) -> Result<(), ExitCode> {
-    if let Err(errors) =
-        fallow_config::discover_and_validate_external_plugins(root, &config.plugins)
-    {
-        return Err(emit_joined_config_errors(
-            "invalid external plugin definition",
-            &errors,
-            options.output,
-        ));
-    }
-    if let Err(errors) = config.validate_resolved_boundaries(root) {
-        return Err(emit_joined_config_errors(
-            "invalid boundary configuration",
-            &errors,
-            options.output,
-        ));
-    }
-    let packs = match fallow_config::load_rule_packs(root, &config.rule_packs) {
-        Ok(packs) => packs,
-        Err(errors) => {
-            return Err(emit_joined_config_errors(
-                "invalid rule pack",
-                &errors,
-                options.output,
-            ));
-        }
-    };
-    let zone_errors = fallow_config::validate_rule_pack_zones(
-        root,
-        &config.boundaries,
-        &config.rule_packs,
-        &packs,
-    );
-    if !zone_errors.is_empty() {
-        return Err(emit_joined_config_errors(
-            "invalid rule pack",
-            &zone_errors,
-            options.output,
-        ));
-    }
-    Ok(())
+/// The config inputs of a command line: the `--config` path and the trust
+/// policy of `--allow-remote-extends` and `--code-config`. A command that
+/// reads optional settings passes all of them to each config load, so every
+/// load reads the same file with the same policy.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ConfigFlags<'a> {
+    /// The `--config` path. `None` lets discovery find the config.
+    pub path: Option<&'a Path>,
+    /// Permit `https://` entries in the `extends` chain.
+    pub allow_remote_extends: bool,
+    /// Explicit `--code-config` policy, if given.
+    pub code_config: Option<fallow_config::CodeConfigTrust>,
 }
 
-/// Discover and stash workspace diagnostics, surfacing a one-line stderr notice
-/// in human mode when any are present.
-fn report_workspace_diagnostics(
-    root: &Path,
-    resolved: &ResolvedConfig,
-    options: &ConfigLoadOptions,
-) -> Result<(), ExitCode> {
-    match fallow_engine::discover::discover_workspace_packages_for_config(
-        root,
-        &resolved.ignore_patterns,
-        &resolved.workspace_patterns,
-    ) {
-        Ok((_, diagnostics)) => {
-            fallow_config::stash_workspace_diagnostics(root, diagnostics.clone());
-            if !diagnostics.is_empty()
-                && matches!(options.output, OutputFormat::Human)
-                && !options.quiet
-            {
-                eprintln!("{}", workspace_diagnostics_notice(diagnostics.len()));
-            }
-            Ok(())
-        }
-        Err(err) => Err(crate::error::emit_input_error(
-            err.message(),
-            options.output,
-        )),
+impl ConfigFlags<'_> {
+    /// The load options of these flags.
+    #[must_use]
+    pub fn file_options(self) -> ConfigFileOptions {
+        let env = fallow_config::EnvSnapshot::capture();
+        let trust = crate::run_inputs::resolved_cli_code_config_trust(self.code_config, &env);
+        ConfigFileOptions::new(self.allow_remote_extends, trust, &env)
     }
+
+    /// The `--config` file, when it loads.
+    #[must_use]
+    pub fn explicit(self, root: &Path) -> Option<FallowConfig> {
+        self.path
+            .and_then(|path| loaded_config(root, Some(path), self.file_options()))
+    }
+
+    /// The config that discovery finds from `root`, when it loads.
+    #[must_use]
+    pub fn discovered(self, root: &Path) -> Option<FallowConfig> {
+        loaded_config(root, None, self.file_options())
+    }
+}
+
+impl<'a> ConfigFlags<'a> {
+    /// The config flags of `cli`.
+    #[must_use]
+    pub fn from_cli(cli: &'a crate::cli_args::Cli) -> Self {
+        Self {
+            path: cli.config.as_deref(),
+            allow_remote_extends: cli.allow_remote_extends,
+            code_config: cli.code_config.map(Into::into),
+        }
+    }
+}
+
+/// The config file at `config_path`, else the discovered config file. `None`
+/// when the file does not load or when no file exists. A caller that reads
+/// one optional setting uses this, so a broken config never stops it.
+pub fn loaded_config(
+    root: &Path,
+    config_path: Option<&Path>,
+    options: ConfigFileOptions,
+) -> Option<FallowConfig> {
+    let file = fallow_engine::project_config::load_config_file(root, config_path, options).ok()?;
+    file.path.map(|_| file.config)
 }
 
 /// Render the one-line stderr notice that workspace discovery produced
 /// diagnostics.
 ///
 /// Built by name so the wording is unit testable rather than only observable
-/// through a subprocess. The notice names the dedicated `fallow workspaces`
-/// command rather than the equivalent `fallow list --workspaces`: both print
+/// through a subprocess. The notice names the dedicated `fallow project workspaces`
+/// command rather than the equivalent `fallow project workspaces`: both print
 /// the same per-entry block, and the dedicated command is the shorter, more
 /// direct spelling: at the four-digit count this treats as the realistic
 /// ceiling it leaves ten columns of the eighty-column terminal budget, against
-/// three for `fallow list --workspaces`. The pinning test measures the chosen
+/// three for `fallow project workspaces`. The pinning test measures the chosen
 /// spelling; the alternative's figure is stated here because nothing measures
 /// it.
 fn workspace_diagnostics_notice(count: usize) -> String {
     format!(
-        "fallow: {count} workspace discovery diagnostic{}. Run `fallow workspaces`.",
+        "fallow: {count} workspace discovery diagnostic{}. Run `fallow project workspaces`.",
         crate::report::plural(count)
     )
 }
@@ -552,38 +349,37 @@ mod tests {
     use super::*;
 
     #[test]
-    fn find_unknown_security_categories_flags_typos_with_suggestion() {
-        let security = fallow_config::SecurityConfig {
-            categories: Some(fallow_config::SecurityCategories {
-                include: Some(vec!["sql-injection".to_owned(), "sql-injektion".to_owned()]),
-                exclude: Some(vec!["hardcoded-secret".to_owned()]),
-            }),
-            ..fallow_config::SecurityConfig::default()
+    fn config_flags_read_the_explicit_file_and_keep_the_discovered_file_apart() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        std::fs::create_dir(root.join(".git")).expect("git marker");
+        std::fs::write(
+            root.join(".fallowrc.json"),
+            r#"{"entry":["discovered.ts"]}"#,
+        )
+        .expect("discovered config");
+        let explicit = root.join("ci.json");
+        std::fs::write(&explicit, r#"{"entry":["explicit.ts"]}"#).expect("explicit config");
+        let flags = ConfigFlags {
+            path: Some(&explicit),
+            allow_remote_extends: true,
+            code_config: None,
         };
-        let unknown = find_unknown_security_categories(&security);
-        assert_eq!(unknown.len(), 1, "only the typo is unknown");
-        assert_eq!(unknown[0].id, "sql-injektion");
-        assert_eq!(unknown[0].field, "include");
-        assert_eq!(unknown[0].suggestion.as_deref(), Some("sql-injection"));
-    }
 
-    #[test]
-    fn find_unknown_security_categories_empty_when_all_valid_or_unset() {
-        assert!(
-            find_unknown_security_categories(&fallow_config::SecurityConfig::default()).is_empty()
+        assert!(flags.file_options().allow_remote_extends);
+        assert_eq!(
+            flags.explicit(root).expect("explicit").entry,
+            ["explicit.ts"]
         );
-        let security = fallow_config::SecurityConfig {
-            categories: Some(fallow_config::SecurityCategories {
-                include: Some(vec!["secret-to-network".to_owned()]),
-                exclude: None,
-            }),
-            ..fallow_config::SecurityConfig::default()
-        };
-        assert!(find_unknown_security_categories(&security).is_empty());
+        assert_eq!(
+            flags.discovered(root).expect("discovered").entry,
+            ["discovered.ts"]
+        );
+        assert!(ConfigFlags::default().explicit(root).is_none());
     }
 
     /// The notice promises a route, so pin the exact sentence in both
-    /// spellings: `fallow workspaces` prints the per-entry block this line
+    /// spellings: `fallow project workspaces` prints the per-entry block this line
     /// summarises, and a rename of that command must fail here rather than
     /// leave the warning pointing at nothing.
     ///
@@ -597,12 +393,41 @@ mod tests {
     fn workspace_diagnostics_notice_pins_wording_and_route() {
         assert_eq!(
             workspace_diagnostics_notice(1),
-            "fallow: 1 workspace discovery diagnostic. Run `fallow workspaces`."
+            "fallow: 1 workspace discovery diagnostic. Run `fallow project workspaces`."
         );
         assert_eq!(
             workspace_diagnostics_notice(1234),
-            "fallow: 1234 workspace discovery diagnostics. Run `fallow workspaces`."
+            "fallow: 1234 workspace discovery diagnostics. Run `fallow project workspaces`."
         );
+    }
+
+    #[test]
+    fn a_config_load_error_names_only_an_explicit_path() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join(".git")).unwrap();
+        let path = dir.path().join(".fallowrc.json");
+        std::fs::write(&path, r#"{ "production": "yes" }"#).unwrap();
+
+        let cause = FallowConfig::load(&path).expect_err("wrong type");
+        let explicit = fallow_engine::project_config::load_config_file(
+            dir.path(),
+            Some(&path),
+            ConfigFileOptions::default(),
+        )
+        .expect_err("wrong type");
+        assert_eq!(
+            explicit.command_line_message(dir.path(), None),
+            format!("failed to load config '{}': {cause}", path.display())
+        );
+
+        let cause = FallowConfig::find_and_load(dir.path()).expect_err("wrong type");
+        let discovered = fallow_engine::project_config::load_config_file(
+            dir.path(),
+            None,
+            ConfigFileOptions::default(),
+        )
+        .expect_err("wrong type");
+        assert_eq!(discovered.command_line_message(dir.path(), None), cause);
     }
 
     #[test]

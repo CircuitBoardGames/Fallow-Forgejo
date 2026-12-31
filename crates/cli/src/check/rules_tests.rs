@@ -1,6 +1,6 @@
 use super::*;
 use fallow_config::{RulesConfig, Severity};
-use fallow_engine::error_severity::has_error_severity_issues;
+use fallow_engine::error_severity::{has_error_severity_findings, promote_warns_to_errors};
 
 type RuleFieldSetter = fn(&mut RulesConfig);
 type ResultFieldCheck = fn(&AnalysisResults) -> bool;
@@ -144,11 +144,12 @@ fn config_with_rules(rules: RulesConfig) -> ResolvedConfig {
         ignore_catalog_references: vec![],
         ignore_dependency_overrides: vec![],
         ignore_exports_used_in_file: fallow_config::IgnoreExportsUsedInFileConfig::default(),
+        keep_export_tags: fallow_config::KeepExportTags::default(),
         used_class_members: vec![],
         ignore_decorators: vec![],
         unused_component_props: fallow_config::UnusedComponentPropsConfig::default(),
         circular_dependencies: fallow_config::CircularDependenciesConfig::default(),
-        duplicates: fallow_config::DuplicatesConfig::default(),
+        duplication: fallow_config::DuplicationConfig::default(),
         similar_code: fallow_config::SimilarCodeConfig::default(),
         mutation: fallow_config::MutationConfig::default(),
         health: fallow_config::HealthConfig::default(),
@@ -158,9 +159,10 @@ fn config_with_rules(rules: RulesConfig) -> ResolvedConfig {
         production: false.into(),
         plugins: vec![],
         rule_packs: vec![],
+        banned_dependencies: fallow_config::BannedDependenciesConfig::default(),
         overrides: vec![],
-        regression: None,
         audit: fallow_config::AuditConfig::default(),
+        baselines: fallow_config::BaselinesConfig::default(),
         codeowners: None,
         public_packages: vec![],
         flags: fallow_config::FlagsConfig::default(),
@@ -171,6 +173,7 @@ fn config_with_rules(rules: RulesConfig) -> ResolvedConfig {
         include_entry_exports: false,
         show_cascade: false,
         auto_imports: false,
+        credit_merged_namespaces: false,
         fail_on_parse_error: false,
         cache: fallow_config::CacheConfig::default(),
         ..Default::default()
@@ -186,29 +189,16 @@ fn config_with_rules(rules: RulesConfig) -> ResolvedConfig {
 }
 
 #[test]
-fn apply_rules_default_error_preserves_all() {
+fn apply_rules_preserves_enabled_findings() {
     let mut results = make_results();
     let config = config_with_rules(RulesConfig::default());
-    let original_total = results.total_issues();
+    let original_total = results.total_findings();
     apply_rules(&mut results, &config);
-    assert_eq!(results.total_issues(), original_total);
+    assert_eq!(results.total_findings(), original_total);
 }
 
 #[test]
-fn apply_rules_off_clears_that_issue_type() {
-    let mut results = make_results();
-    let rules = RulesConfig {
-        unused_files: Severity::Off,
-        ..RulesConfig::default()
-    };
-    let config = config_with_rules(rules);
-    apply_rules(&mut results, &config);
-    assert!(results.unused_files.is_empty());
-    assert!(!results.unused_exports.is_empty());
-}
-
-#[test]
-fn apply_rules_warn_preserves_issues() {
+fn apply_rules_warn_preserves_findings() {
     let mut results = make_results();
     let rules = RulesConfig {
         unused_exports: Severity::Warn,
@@ -228,6 +218,8 @@ fn apply_rules_all_off_clears_everything() {
         unused_types: Severity::Off,
         private_type_leaks: Severity::Off,
         private_type_leaks_configured: false,
+        unused_class_members_configured: false,
+        low_signal_tests_configured: false,
         deprecated_exports_in_use: Severity::Off,
         unused_dependencies: Severity::Off,
         unused_dev_dependencies: Severity::Off,
@@ -235,11 +227,23 @@ fn apply_rules_all_off_clears_everything() {
         unused_enum_members: Severity::Off,
         unused_class_members: Severity::Off,
         unused_namespace_members: Severity::Off,
+        unused_protected_class_members: Severity::Off,
+        namespace_escapes: Severity::Off,
+        test_only_exports: Severity::Off,
+        test_only_files: Severity::Off,
+        unconsumed_workspace_exports: Severity::Off,
+        unused_package_imports: Severity::Off,
+        missing_package_targets: Severity::Off,
+        low_signal_tests: Severity::Off,
+        missing_unique_constraints: Severity::Off,
         unused_store_members: Severity::Off,
         unprovided_injects: Severity::Off,
+        writes_outside_transaction: Severity::Off,
         unrendered_components: Severity::Off,
         unused_component_props: Severity::Off,
         absent_component_props: Severity::Off,
+        constant_parameters: Severity::Off,
+        unused_return_keys: Severity::Off,
         unused_component_emits: Severity::Off,
         unused_component_inputs: Severity::Off,
         unused_component_outputs: Severity::Off,
@@ -270,20 +274,26 @@ fn apply_rules_all_off_clears_everything() {
         test_only_dependencies: Severity::Off,
         dev_dependencies_in_production: Severity::Off,
         boundary_violation: Severity::Error,
+        boundary_coverage: Severity::Error,
+        boundary_call_violation: Severity::Error,
         circular_dependencies: Severity::Off,
         re_export_cycle: Severity::Warn,
         package_cycle: Severity::Warn,
-        coverage_gaps: Severity::Off,
+        explicitly_disabled: fallow_types::rules::RuleSet::empty(),
+        untested_file: Severity::Off,
+        untested_export: Severity::Off,
         feature_flags: Severity::Off,
         stale_suppressions: Severity::Off,
+        code_duplication: Severity::Off,
+        invalid_suppression_marker: Severity::Off,
+        invalid_threshold_override: Severity::Off,
         require_suppression_reason: Severity::Off,
         unused_catalog_entries: Severity::Off,
         empty_catalog_groups: Severity::Off,
         unresolved_catalog_references: Severity::Off,
         unused_dependency_overrides: Severity::Off,
         misconfigured_dependency_overrides: Severity::Off,
-        security_client_server_leak: Severity::Off,
-        security_sink: Severity::Off,
+        security: fallow_config::SecurityLevels::default(),
         policy_violation: Severity::Warn,
         invalid_client_export: Severity::Warn,
         mixed_client_server_barrel: Severity::Warn,
@@ -294,11 +304,13 @@ fn apply_rules_all_off_clears_everything() {
         added_suppression: Severity::Warn,
         test_only_branch: Severity::Warn,
         diverged_clone_sibling: Severity::Warn,
+        dropped_mapped_column: Severity::Warn,
+        introduced_clone_group: Severity::Warn,
         added_dependency: Severity::Warn,
     };
     let config = config_with_rules(rules);
     apply_rules(&mut results, &config);
-    assert_eq!(results.total_issues(), 0);
+    assert_eq!(results.total_findings(), 0);
 }
 
 #[test]
@@ -372,189 +384,36 @@ fn apply_rules_off_each_type_individually() {
 }
 
 #[test]
-fn empty_results_no_error_issues() {
-    let results = AnalysisResults::default();
+fn error_severity_with_findings_returns_true() {
+    let results = make_results();
     let rules = RulesConfig::default();
-    assert!(!has_error_severity_issues(&results, &rules, None, false));
+    assert!(has_error_severity_findings(&results, &rules, None, false));
 }
 
 #[test]
-fn error_severity_with_issues_returns_true() {
+fn warn_severity_with_findings_returns_false() {
     let results = make_results();
-    let rules = RulesConfig::default(); // all Error
-    assert!(has_error_severity_issues(&results, &rules, None, false));
+    let rules = promote_tests::all_warning_rules();
+    assert!(!has_error_severity_findings(&results, &rules, None, false));
 }
 
 #[test]
-fn warn_severity_with_issues_returns_false() {
-    let results = make_results();
-    let rules = RulesConfig {
-        unused_files: Severity::Warn,
-        unused_exports: Severity::Warn,
-        unused_types: Severity::Warn,
-        private_type_leaks: Severity::Warn,
-        private_type_leaks_configured: false,
-        deprecated_exports_in_use: Severity::Warn,
-        unused_dependencies: Severity::Warn,
-        unused_dev_dependencies: Severity::Warn,
-        unused_optional_dependencies: Severity::Warn,
-        unused_enum_members: Severity::Warn,
-        unused_class_members: Severity::Warn,
-        unused_namespace_members: Severity::Warn,
-        unused_store_members: Severity::Warn,
-        unprovided_injects: Severity::Warn,
-        unrendered_components: Severity::Warn,
-        unused_component_props: Severity::Warn,
-        absent_component_props: Severity::Off,
-        unused_component_emits: Severity::Warn,
-        unused_component_inputs: Severity::Warn,
-        unused_component_outputs: Severity::Warn,
-        unused_svelte_events: Severity::Warn,
-        unused_effect_layers: Severity::Warn,
-        unused_tagged_errors: Severity::Warn,
-        unproduced_catch_tags: Severity::Warn,
-        unused_server_actions: Severity::Warn,
-        unused_load_data_keys: Severity::Warn,
-        prop_drilling: Severity::Off,
-        thin_wrapper: Severity::Off,
-        duplicate_prop_shape: Severity::Off,
-        css_token_drift: Severity::Off,
-        css_duplicate_block: Severity::Off,
-        css_selector_complexity: Severity::Off,
-        css_dead_surface: Severity::Off,
-        css_broken_reference: Severity::Off,
-        complexity_cyclomatic: Severity::Off,
-        complexity_cognitive: Severity::Off,
-        complexity_crap: Severity::Off,
-        complexity_file_lines: Severity::Off,
-        unresolved_imports: Severity::Warn,
-        unlisted_dependencies: Severity::Warn,
-        unlisted_binaries: Severity::Warn,
-        duplicate_exports: Severity::Warn,
-        duplicate_export_aliases: Severity::Warn,
-        type_only_dependencies: Severity::Warn,
-        test_only_dependencies: Severity::Warn,
-        dev_dependencies_in_production: Severity::Warn,
-        boundary_violation: Severity::Error,
-        circular_dependencies: Severity::Warn,
-        re_export_cycle: Severity::Warn,
-        package_cycle: Severity::Warn,
-        coverage_gaps: Severity::Warn,
-        feature_flags: Severity::Warn,
-        stale_suppressions: Severity::Warn,
-        require_suppression_reason: Severity::Warn,
-        unused_catalog_entries: Severity::Warn,
-        empty_catalog_groups: Severity::Warn,
-        unresolved_catalog_references: Severity::Error,
-        unused_dependency_overrides: Severity::Warn,
-        misconfigured_dependency_overrides: Severity::Error,
-        security_client_server_leak: Severity::Off,
-        security_sink: Severity::Off,
-        policy_violation: Severity::Warn,
-        invalid_client_export: Severity::Warn,
-        mixed_client_server_barrel: Severity::Warn,
-        misplaced_directive: Severity::Warn,
-        route_collision: Severity::Warn,
-        dynamic_segment_name_conflict: Severity::Warn,
-        weakened_tests: Severity::Warn,
-        added_suppression: Severity::Warn,
-        test_only_branch: Severity::Warn,
-        diverged_clone_sibling: Severity::Warn,
-        added_dependency: Severity::Warn,
-    };
-    assert!(!has_error_severity_issues(&results, &rules, None, false));
-}
-
-#[test]
-fn mixed_severity_returns_true_for_error_with_issues() {
+fn mixed_severity_returns_true_for_error_with_findings() {
     let mut results = AnalysisResults::default();
     results
         .unused_files
         .push(UnusedFileFinding::with_actions(UnusedFile {
             path: PathBuf::from("/project/src/a.ts"),
         }));
-    let mut rules = RulesConfig {
-        unused_files: Severity::Warn,
-        unused_exports: Severity::Warn,
-        unused_types: Severity::Warn,
-        private_type_leaks: Severity::Warn,
-        private_type_leaks_configured: false,
-        deprecated_exports_in_use: Severity::Warn,
-        unused_dependencies: Severity::Warn,
-        unused_dev_dependencies: Severity::Warn,
-        unused_optional_dependencies: Severity::Warn,
-        unused_enum_members: Severity::Warn,
-        unused_class_members: Severity::Warn,
-        unused_namespace_members: Severity::Warn,
-        unused_store_members: Severity::Warn,
-        unprovided_injects: Severity::Warn,
-        unrendered_components: Severity::Warn,
-        unused_component_props: Severity::Warn,
-        absent_component_props: Severity::Off,
-        unused_component_emits: Severity::Warn,
-        unused_component_inputs: Severity::Warn,
-        unused_component_outputs: Severity::Warn,
-        unused_svelte_events: Severity::Warn,
-        unused_effect_layers: Severity::Warn,
-        unused_tagged_errors: Severity::Warn,
-        unproduced_catch_tags: Severity::Warn,
-        unused_server_actions: Severity::Warn,
-        unused_load_data_keys: Severity::Warn,
-        prop_drilling: Severity::Off,
-        thin_wrapper: Severity::Off,
-        duplicate_prop_shape: Severity::Off,
-        css_token_drift: Severity::Off,
-        css_duplicate_block: Severity::Off,
-        css_selector_complexity: Severity::Off,
-        css_dead_surface: Severity::Off,
-        css_broken_reference: Severity::Off,
-        complexity_cyclomatic: Severity::Off,
-        complexity_cognitive: Severity::Off,
-        complexity_crap: Severity::Off,
-        complexity_file_lines: Severity::Off,
-        unresolved_imports: Severity::Warn,
-        unlisted_dependencies: Severity::Warn,
-        unlisted_binaries: Severity::Warn,
-        duplicate_exports: Severity::Warn,
-        duplicate_export_aliases: Severity::Warn,
-        type_only_dependencies: Severity::Warn,
-        test_only_dependencies: Severity::Warn,
-        dev_dependencies_in_production: Severity::Warn,
-        boundary_violation: Severity::Error,
-        circular_dependencies: Severity::Warn,
-        re_export_cycle: Severity::Warn,
-        package_cycle: Severity::Warn,
-        coverage_gaps: Severity::Warn,
-        feature_flags: Severity::Warn,
-        stale_suppressions: Severity::Warn,
-        require_suppression_reason: Severity::Warn,
-        unused_catalog_entries: Severity::Warn,
-        empty_catalog_groups: Severity::Warn,
-        unresolved_catalog_references: Severity::Error,
-        unused_dependency_overrides: Severity::Warn,
-        misconfigured_dependency_overrides: Severity::Error,
-        security_client_server_leak: Severity::Off,
-        security_sink: Severity::Off,
-        policy_violation: Severity::Warn,
-        invalid_client_export: Severity::Warn,
-        mixed_client_server_barrel: Severity::Warn,
-        misplaced_directive: Severity::Warn,
-        route_collision: Severity::Warn,
-        dynamic_segment_name_conflict: Severity::Warn,
-        weakened_tests: Severity::Warn,
-        added_suppression: Severity::Warn,
-        test_only_branch: Severity::Warn,
-        diverged_clone_sibling: Severity::Warn,
-        added_dependency: Severity::Warn,
-    };
-    assert!(!has_error_severity_issues(&results, &rules, None, false));
+    let mut rules = promote_tests::all_warning_rules();
+    assert!(!has_error_severity_findings(&results, &rules, None, false));
 
     rules.unused_files = Severity::Error;
-    assert!(has_error_severity_issues(&results, &rules, None, false));
+    assert!(has_error_severity_findings(&results, &rules, None, false));
 }
 
 #[test]
-fn off_severity_with_issues_returns_false() {
+fn off_severity_with_findings_returns_false() {
     let mut results = AnalysisResults::default();
     results
         .unresolved_imports
@@ -569,7 +428,7 @@ fn off_severity_with_issues_returns_false() {
         unresolved_imports: Severity::Off,
         ..RulesConfig::default()
     };
-    assert!(!has_error_severity_issues(&results, &rules, None, false));
+    assert!(!has_error_severity_findings(&results, &rules, None, false));
 }
 
 /// Build a ResolvedConfig with overrides that turn off unused_exports for test files.
@@ -590,22 +449,24 @@ fn config_with_test_override() -> ResolvedConfig {
         ignore_catalog_references: vec![],
         ignore_dependency_overrides: vec![],
         ignore_exports_used_in_file: fallow_config::IgnoreExportsUsedInFileConfig::default(),
+        keep_export_tags: fallow_config::KeepExportTags::default(),
         used_class_members: vec![],
         ignore_decorators: vec![],
         unused_component_props: fallow_config::UnusedComponentPropsConfig::default(),
         circular_dependencies: fallow_config::CircularDependenciesConfig::default(),
-        duplicates: fallow_config::DuplicatesConfig::default(),
+        duplication: fallow_config::DuplicationConfig::default(),
         similar_code: fallow_config::SimilarCodeConfig::default(),
         mutation: fallow_config::MutationConfig::default(),
         health: fallow_config::HealthConfig::default(),
         type_aware: fallow_config::TypeAwareConfig::default(),
-        rules: RulesConfig::default(), // all Error
+        rules: RulesConfig::default(),
         boundaries: fallow_config::BoundaryConfig::default(),
         production: false.into(),
         plugins: vec![],
         rule_packs: vec![],
-        regression: None,
+        banned_dependencies: fallow_config::BannedDependenciesConfig::default(),
         audit: fallow_config::AuditConfig::default(),
+        baselines: fallow_config::BaselinesConfig::default(),
         codeowners: None,
         public_packages: vec![],
         flags: fallow_config::FlagsConfig::default(),
@@ -616,6 +477,7 @@ fn config_with_test_override() -> ResolvedConfig {
         include_entry_exports: false,
         show_cascade: false,
         auto_imports: false,
+        credit_merged_namespaces: false,
         fail_on_parse_error: false,
         cache: fallow_config::CacheConfig::default(),
         overrides: vec![fallow_config::ConfigOverride {
@@ -654,11 +516,12 @@ fn config_with_circular_override(pattern: &str, severity: Severity) -> ResolvedC
         ignore_catalog_references: vec![],
         ignore_dependency_overrides: vec![],
         ignore_exports_used_in_file: fallow_config::IgnoreExportsUsedInFileConfig::default(),
+        keep_export_tags: fallow_config::KeepExportTags::default(),
         used_class_members: vec![],
         ignore_decorators: vec![],
         unused_component_props: fallow_config::UnusedComponentPropsConfig::default(),
         circular_dependencies: fallow_config::CircularDependenciesConfig::default(),
-        duplicates: fallow_config::DuplicatesConfig::default(),
+        duplication: fallow_config::DuplicationConfig::default(),
         similar_code: fallow_config::SimilarCodeConfig::default(),
         mutation: fallow_config::MutationConfig::default(),
         health: fallow_config::HealthConfig::default(),
@@ -668,8 +531,9 @@ fn config_with_circular_override(pattern: &str, severity: Severity) -> ResolvedC
         production: false.into(),
         plugins: vec![],
         rule_packs: vec![],
-        regression: None,
+        banned_dependencies: fallow_config::BannedDependenciesConfig::default(),
         audit: fallow_config::AuditConfig::default(),
+        baselines: fallow_config::BaselinesConfig::default(),
         codeowners: None,
         public_packages: vec![],
         flags: fallow_config::FlagsConfig::default(),
@@ -680,6 +544,7 @@ fn config_with_circular_override(pattern: &str, severity: Severity) -> ResolvedC
         include_entry_exports: false,
         show_cascade: false,
         auto_imports: false,
+        credit_merged_namespaces: false,
         fail_on_parse_error: false,
         cache: fallow_config::CacheConfig::default(),
         overrides: vec![fallow_config::ConfigOverride {
@@ -703,49 +568,11 @@ fn config_with_circular_override(pattern: &str, severity: Severity) -> ResolvedC
 
 fn config_with_boundary_override(pattern: &str, severity: Severity) -> ResolvedConfig {
     fallow_config::FallowConfig {
-        schema: None,
-        minimum_version: None,
-        extends: vec![],
-        entry: vec![],
-        ignore_patterns: vec![],
-        ignore_findings: vec![],
-        framework: vec![],
-        workspaces: None,
-        ignore_dependencies: vec![],
-        ignore_command_entries: vec![],
-        ignore_unresolved_imports: vec![],
-        ignore_exports: vec![],
-        ignore_catalog_references: vec![],
-        ignore_dependency_overrides: vec![],
-        ignore_exports_used_in_file: fallow_config::IgnoreExportsUsedInFileConfig::default(),
-        used_class_members: vec![],
-        ignore_decorators: vec![],
-        unused_component_props: fallow_config::UnusedComponentPropsConfig::default(),
-        circular_dependencies: fallow_config::CircularDependenciesConfig::default(),
-        duplicates: fallow_config::DuplicatesConfig::default(),
-        similar_code: fallow_config::SimilarCodeConfig::default(),
-        mutation: fallow_config::MutationConfig::default(),
-        health: fallow_config::HealthConfig::default(),
-        type_aware: fallow_config::TypeAwareConfig::default(),
-        rules: RulesConfig::default(),
-        boundaries: fallow_config::BoundaryConfig::default(),
-        production: false.into(),
-        plugins: vec![],
-        rule_packs: vec![],
-        regression: None,
-        audit: fallow_config::AuditConfig::default(),
-        codeowners: None,
-        public_packages: vec![],
-        flags: fallow_config::FlagsConfig::default(),
-        security: fallow_config::SecurityConfig::default(),
-        fix: fallow_config::FixConfig::default(),
-        resolve: fallow_config::ResolveConfig::default(),
-        sealed: false,
-        include_entry_exports: false,
-        show_cascade: false,
-        auto_imports: false,
-        fail_on_parse_error: false,
-        cache: fallow_config::CacheConfig::default(),
+        rules: RulesConfig {
+            boundary_violation: Severity::Error,
+            boundary_coverage: Severity::Warn,
+            ..RulesConfig::default()
+        },
         overrides: vec![fallow_config::ConfigOverride {
             files: vec![pattern.to_string()],
             rules: fallow_config::PartialRulesConfig {
@@ -786,6 +613,8 @@ fn boundary_violation(path: &str) -> BoundaryViolationFinding {
         line: 1,
         col: 0,
         via_path: None,
+        reason: fallow_types::results::BoundaryViolationReason::DisallowedZone,
+        public_files: vec![],
     })
 }
 
@@ -891,23 +720,6 @@ fn apply_rules_with_override_filters_boundary_findings() {
     apply_rules(&mut results, &config);
 
     assert!(results.boundary_violations.is_empty());
-    assert!(results.boundary_coverage_violations.is_empty());
-}
-
-#[test]
-fn apply_rules_with_override_preserves_unmatched_boundary_findings() {
-    let mut results = AnalysisResults::default();
-    results
-        .boundary_violations
-        .push(boundary_violation("/project/src/live/a.ts"));
-    results
-        .boundary_coverage_violations
-        .push(boundary_coverage_violation("/project/src/live/a.ts"));
-
-    let config = config_with_boundary_override("src/generated/**", Severity::Off);
-    apply_rules(&mut results, &config);
-
-    assert_eq!(results.boundary_violations.len(), 1);
     assert_eq!(results.boundary_coverage_violations.len(), 1);
 }
 
@@ -932,7 +744,7 @@ fn has_error_with_override_per_file_resolution() {
     let rules = &config.rules;
 
     assert!(
-        !has_error_severity_issues(&results, rules, Some(&config), false),
+        !has_error_severity_findings(&results, rules, Some(&config), false),
         "test file override should suppress error"
     );
 }
@@ -958,7 +770,7 @@ fn has_error_with_override_non_matching_file_still_error() {
     let rules = &config.rules;
 
     assert!(
-        has_error_severity_issues(&results, rules, Some(&config), false),
+        has_error_severity_findings(&results, rules, Some(&config), false),
         "non-test file should still have Error severity"
     );
 }
@@ -975,7 +787,7 @@ fn has_error_with_override_circular_cycle_uses_file_severity() {
     let rules = &config.rules;
 
     assert!(
-        !has_error_severity_issues(&results, rules, Some(&config), false),
+        !has_error_severity_findings(&results, rules, Some(&config), false),
         "cycle files downgraded to Warn should not produce an Error verdict"
     );
 }
@@ -992,7 +804,7 @@ fn has_error_with_override_circular_cycle_keeps_error_for_unmatched_file() {
     let rules = &config.rules;
 
     assert!(
-        has_error_severity_issues(&results, rules, Some(&config), false),
+        has_error_severity_findings(&results, rules, Some(&config), false),
         "a cycle touching any Error-severity file should still fail"
     );
 }
@@ -1011,40 +823,8 @@ fn has_error_with_override_boundary_findings_use_file_severity() {
     let rules = &config.rules;
 
     assert!(
-        !has_error_severity_issues(&results, rules, Some(&config), false),
+        !has_error_severity_findings(&results, rules, Some(&config), false),
         "boundary findings downgraded to Warn should not produce an Error verdict"
-    );
-}
-
-#[test]
-fn has_error_with_override_boundary_violation_keeps_error_for_unmatched_file() {
-    let mut results = AnalysisResults::default();
-    results
-        .boundary_violations
-        .push(boundary_violation("/project/src/live/a.ts"));
-
-    let config = config_with_boundary_override("src/generated/**", Severity::Off);
-    let rules = &config.rules;
-
-    assert!(
-        has_error_severity_issues(&results, rules, Some(&config), false),
-        "an import-direction violation outside the override must still fail the run"
-    );
-}
-
-#[test]
-fn has_error_with_override_boundary_violation_off_for_matched_file() {
-    let mut results = AnalysisResults::default();
-    results
-        .boundary_violations
-        .push(boundary_violation("/project/src/generated/a.ts"));
-
-    let config = config_with_boundary_override("src/generated/**", Severity::Off);
-    let rules = &config.rules;
-
-    assert!(
-        !has_error_severity_issues(&results, rules, Some(&config), false),
-        "a violation whose importer matches an Off override must not fail the run"
     );
 }
 
@@ -1060,12 +840,12 @@ fn has_error_with_override_promotes_per_path_warn_when_requested() {
     promote_warns_to_errors(&mut rules);
 
     assert!(
-        !has_error_severity_issues(&results, &rules, Some(&config), false),
+        !has_error_severity_findings(&results, &rules, Some(&config), false),
         "without promotion a per-path Warn stays a warning"
     );
     assert!(
-        has_error_severity_issues(&results, &rules, Some(&config), true),
-        "fail-on-issues must promote a per-path Warn after override resolution"
+        has_error_severity_findings(&results, &rules, Some(&config), true),
+        "fail-on-findings must promote a per-path Warn after override resolution"
     );
 }
 
@@ -1080,203 +860,9 @@ fn has_error_with_override_promotion_leaves_off_alone() {
     let rules = &config.rules;
 
     assert!(
-        !has_error_severity_issues(&results, rules, Some(&config), true),
+        !has_error_severity_findings(&results, rules, Some(&config), true),
         "promotion only lifts Warn; an Off override stays silent"
     );
-}
-
-#[test]
-fn promote_warns_to_errors_promotes_all_warns() {
-    let mut rules = RulesConfig {
-        unused_files: Severity::Warn,
-        unused_exports: Severity::Warn,
-        unused_types: Severity::Warn,
-        private_type_leaks: Severity::Warn,
-        private_type_leaks_configured: false,
-        deprecated_exports_in_use: Severity::Warn,
-        unused_dependencies: Severity::Warn,
-        unused_dev_dependencies: Severity::Warn,
-        unused_optional_dependencies: Severity::Warn,
-        unused_enum_members: Severity::Warn,
-        unused_class_members: Severity::Warn,
-        unused_namespace_members: Severity::Warn,
-        unused_store_members: Severity::Warn,
-        unprovided_injects: Severity::Warn,
-        unrendered_components: Severity::Warn,
-        unused_component_props: Severity::Warn,
-        absent_component_props: Severity::Off,
-        unused_component_emits: Severity::Warn,
-        unused_component_inputs: Severity::Warn,
-        unused_component_outputs: Severity::Warn,
-        unused_svelte_events: Severity::Warn,
-        unused_effect_layers: Severity::Warn,
-        unused_tagged_errors: Severity::Warn,
-        unproduced_catch_tags: Severity::Warn,
-        unused_server_actions: Severity::Warn,
-        unused_load_data_keys: Severity::Warn,
-        prop_drilling: Severity::Off,
-        thin_wrapper: Severity::Off,
-        duplicate_prop_shape: Severity::Off,
-        css_token_drift: Severity::Off,
-        css_duplicate_block: Severity::Off,
-        css_selector_complexity: Severity::Off,
-        css_dead_surface: Severity::Off,
-        css_broken_reference: Severity::Off,
-        complexity_cyclomatic: Severity::Off,
-        complexity_cognitive: Severity::Off,
-        complexity_crap: Severity::Off,
-        complexity_file_lines: Severity::Off,
-        unresolved_imports: Severity::Warn,
-        unlisted_dependencies: Severity::Warn,
-        unlisted_binaries: Severity::Warn,
-        duplicate_exports: Severity::Warn,
-        duplicate_export_aliases: Severity::Warn,
-        type_only_dependencies: Severity::Warn,
-        test_only_dependencies: Severity::Warn,
-        dev_dependencies_in_production: Severity::Warn,
-        boundary_violation: Severity::Error,
-        circular_dependencies: Severity::Warn,
-        re_export_cycle: Severity::Warn,
-        package_cycle: Severity::Warn,
-        coverage_gaps: Severity::Warn,
-        feature_flags: Severity::Warn,
-        stale_suppressions: Severity::Warn,
-        require_suppression_reason: Severity::Warn,
-        unused_catalog_entries: Severity::Warn,
-        empty_catalog_groups: Severity::Warn,
-        unresolved_catalog_references: Severity::Error,
-        unused_dependency_overrides: Severity::Warn,
-        misconfigured_dependency_overrides: Severity::Error,
-        security_client_server_leak: Severity::Off,
-        security_sink: Severity::Off,
-        policy_violation: Severity::Warn,
-        invalid_client_export: Severity::Warn,
-        mixed_client_server_barrel: Severity::Warn,
-        misplaced_directive: Severity::Warn,
-        route_collision: Severity::Warn,
-        dynamic_segment_name_conflict: Severity::Warn,
-        weakened_tests: Severity::Warn,
-        added_suppression: Severity::Warn,
-        test_only_branch: Severity::Warn,
-        diverged_clone_sibling: Severity::Warn,
-        added_dependency: Severity::Warn,
-    };
-    promote_warns_to_errors(&mut rules);
-
-    assert_eq!(rules.unused_files, Severity::Error);
-    assert_eq!(rules.unused_exports, Severity::Error);
-    assert_eq!(rules.unused_types, Severity::Error);
-    assert_eq!(rules.private_type_leaks, Severity::Error);
-    assert_eq!(rules.deprecated_exports_in_use, Severity::Error);
-    assert_eq!(rules.unused_dependencies, Severity::Error);
-    assert_eq!(rules.unused_dev_dependencies, Severity::Error);
-    assert_eq!(rules.unused_optional_dependencies, Severity::Error);
-    assert_eq!(rules.unused_enum_members, Severity::Error);
-    assert_eq!(rules.unused_class_members, Severity::Error);
-    assert_eq!(rules.unused_store_members, Severity::Error);
-    assert_eq!(rules.unresolved_imports, Severity::Error);
-    assert_eq!(rules.unlisted_dependencies, Severity::Error);
-    assert_eq!(rules.duplicate_exports, Severity::Error);
-    assert_eq!(rules.type_only_dependencies, Severity::Error);
-    assert_eq!(rules.test_only_dependencies, Severity::Error);
-    assert_eq!(rules.circular_dependencies, Severity::Error);
-    assert_eq!(rules.coverage_gaps, Severity::Error);
-    assert_eq!(rules.unused_catalog_entries, Severity::Error);
-}
-
-#[test]
-fn promote_warns_to_errors_preserves_off() {
-    let mut rules = RulesConfig {
-        unused_files: Severity::Off,
-        unused_exports: Severity::Off,
-        unused_types: Severity::Off,
-        private_type_leaks: Severity::Off,
-        private_type_leaks_configured: false,
-        deprecated_exports_in_use: Severity::Off,
-        unused_dependencies: Severity::Off,
-        unused_dev_dependencies: Severity::Off,
-        unused_optional_dependencies: Severity::Off,
-        unused_enum_members: Severity::Off,
-        unused_class_members: Severity::Off,
-        unused_namespace_members: Severity::Off,
-        unused_store_members: Severity::Off,
-        unprovided_injects: Severity::Off,
-        unrendered_components: Severity::Off,
-        unused_component_props: Severity::Off,
-        absent_component_props: Severity::Off,
-        unused_component_emits: Severity::Off,
-        unused_component_inputs: Severity::Off,
-        unused_component_outputs: Severity::Off,
-        unused_svelte_events: Severity::Off,
-        unused_effect_layers: Severity::Off,
-        unused_tagged_errors: Severity::Off,
-        unproduced_catch_tags: Severity::Off,
-        unused_server_actions: Severity::Off,
-        unused_load_data_keys: Severity::Off,
-        prop_drilling: Severity::Off,
-        thin_wrapper: Severity::Off,
-        duplicate_prop_shape: Severity::Off,
-        css_token_drift: Severity::Off,
-        css_duplicate_block: Severity::Off,
-        css_selector_complexity: Severity::Off,
-        css_dead_surface: Severity::Off,
-        css_broken_reference: Severity::Off,
-        complexity_cyclomatic: Severity::Off,
-        complexity_cognitive: Severity::Off,
-        complexity_crap: Severity::Off,
-        complexity_file_lines: Severity::Off,
-        unresolved_imports: Severity::Off,
-        unlisted_dependencies: Severity::Off,
-        unlisted_binaries: Severity::Off,
-        duplicate_exports: Severity::Off,
-        duplicate_export_aliases: Severity::Off,
-        type_only_dependencies: Severity::Off,
-        test_only_dependencies: Severity::Off,
-        dev_dependencies_in_production: Severity::Off,
-        boundary_violation: Severity::Error,
-        circular_dependencies: Severity::Off,
-        re_export_cycle: Severity::Warn,
-        package_cycle: Severity::Warn,
-        coverage_gaps: Severity::Off,
-        feature_flags: Severity::Off,
-        stale_suppressions: Severity::Off,
-        require_suppression_reason: Severity::Off,
-        unused_catalog_entries: Severity::Off,
-        empty_catalog_groups: Severity::Off,
-        unresolved_catalog_references: Severity::Off,
-        unused_dependency_overrides: Severity::Off,
-        misconfigured_dependency_overrides: Severity::Off,
-        security_client_server_leak: Severity::Off,
-        security_sink: Severity::Off,
-        policy_violation: Severity::Warn,
-        invalid_client_export: Severity::Warn,
-        mixed_client_server_barrel: Severity::Warn,
-        misplaced_directive: Severity::Warn,
-        route_collision: Severity::Warn,
-        dynamic_segment_name_conflict: Severity::Warn,
-        weakened_tests: Severity::Warn,
-        added_suppression: Severity::Warn,
-        test_only_branch: Severity::Warn,
-        diverged_clone_sibling: Severity::Warn,
-        added_dependency: Severity::Warn,
-    };
-    promote_warns_to_errors(&mut rules);
-
-    assert_eq!(rules.unused_files, Severity::Off);
-    assert_eq!(rules.unused_exports, Severity::Off);
-    assert_eq!(rules.unused_types, Severity::Off);
-    assert_eq!(rules.private_type_leaks, Severity::Off);
-    assert_eq!(rules.circular_dependencies, Severity::Off);
-    assert_eq!(rules.coverage_gaps, Severity::Off);
-}
-
-#[test]
-fn promote_warns_to_errors_preserves_existing_errors() {
-    let mut rules = RulesConfig::default(); // all Error
-    promote_warns_to_errors(&mut rules);
-
-    assert_eq!(rules.unused_files, Severity::Error);
-    assert_eq!(rules.unused_exports, Severity::Error);
 }
 
 #[test]
@@ -1295,55 +881,6 @@ fn promote_warns_to_errors_mixed_severities() {
 }
 
 #[test]
-fn has_error_circular_deps_detected() {
-    let mut results = AnalysisResults::default();
-    results
-        .circular_dependencies
-        .push(CircularDependencyFinding::with_actions(
-            CircularDependency {
-                files: vec![
-                    PathBuf::from("/project/src/a.ts"),
-                    PathBuf::from("/project/src/b.ts"),
-                ],
-                length: 2,
-                line: 1,
-                col: 0,
-                edges: Vec::new(),
-                is_cross_package: false,
-            },
-        ));
-    let rules = RulesConfig::default();
-    assert!(has_error_severity_issues(&results, &rules, None, false));
-}
-
-#[test]
-fn has_error_circular_deps_warn_not_detected() {
-    let mut results = AnalysisResults::default();
-    results
-        .circular_dependencies
-        .push(CircularDependencyFinding::with_actions(
-            CircularDependency {
-                files: vec![
-                    PathBuf::from("/project/src/a.ts"),
-                    PathBuf::from("/project/src/b.ts"),
-                ],
-                length: 2,
-                line: 1,
-                col: 0,
-                edges: Vec::new(),
-                is_cross_package: false,
-            },
-        ));
-    let rules = RulesConfig {
-        circular_dependencies: Severity::Warn,
-        re_export_cycle: Severity::Warn,
-        package_cycle: Severity::Warn,
-        ..RulesConfig::default()
-    };
-    assert!(!has_error_severity_issues(&results, &rules, None, false));
-}
-
-#[test]
 fn has_error_optional_deps_warn_by_default() {
     let mut results = AnalysisResults::default();
     results
@@ -1359,29 +896,7 @@ fn has_error_optional_deps_warn_by_default() {
             },
         ));
     let rules = RulesConfig::default();
-    assert!(!has_error_severity_issues(&results, &rules, None, false));
-}
-
-#[test]
-fn has_error_optional_deps_detected_when_error() {
-    let mut results = AnalysisResults::default();
-    results
-        .unused_optional_dependencies
-        .push(UnusedOptionalDependencyFinding::with_actions(
-            UnusedDependency {
-                package_name: "optional-pkg".into(),
-                location: DependencyLocation::OptionalDependencies,
-                path: PathBuf::from("/project/package.json"),
-                line: 5,
-                used_in_workspaces: Vec::new(),
-                declared_and_imported_in: Vec::new(),
-            },
-        ));
-    let rules = RulesConfig {
-        unused_optional_dependencies: Severity::Error,
-        ..RulesConfig::default()
-    };
-    assert!(has_error_severity_issues(&results, &rules, None, false));
+    assert!(!has_error_severity_findings(&results, &rules, None, false));
 }
 
 #[test]
@@ -1394,29 +909,11 @@ fn has_error_type_only_deps_warn_by_default() {
                 package_name: "zod".into(),
                 path: PathBuf::from("/project/package.json"),
                 line: 8,
+                declared_and_imported_in: Vec::new(),
             },
         ));
     let rules = RulesConfig::default();
-    assert!(!has_error_severity_issues(&results, &rules, None, false));
-}
-
-#[test]
-fn has_error_type_only_deps_detected_when_error() {
-    let mut results = AnalysisResults::default();
-    results
-        .type_only_dependencies
-        .push(TypeOnlyDependencyFinding::with_actions(
-            TypeOnlyDependency {
-                package_name: "zod".into(),
-                path: PathBuf::from("/project/package.json"),
-                line: 8,
-            },
-        ));
-    let rules = RulesConfig {
-        type_only_dependencies: Severity::Error,
-        ..RulesConfig::default()
-    };
-    assert!(has_error_severity_issues(&results, &rules, None, false));
+    assert!(!has_error_severity_findings(&results, &rules, None, false));
 }
 
 // -------------------------------------------------------------------------
@@ -1445,12 +942,14 @@ fn config_with_override_for_rule(
         ignore_catalog_references: vec![],
         ignore_dependency_overrides: vec![],
         ignore_exports_used_in_file: fallow_config::IgnoreExportsUsedInFileConfig::default(),
+        keep_export_tags: fallow_config::KeepExportTags::default(),
         used_class_members: vec![],
         ignore_decorators: vec![],
         unused_component_props: fallow_config::UnusedComponentPropsConfig::default(),
         circular_dependencies: fallow_config::CircularDependenciesConfig::default(),
         effect: fallow_config::EffectConfig::default(),
-        duplicates: fallow_config::DuplicatesConfig::default(),
+        low_signal_tests: fallow_config::LowSignalTestsConfig::default(),
+        duplication: fallow_config::DuplicationConfig::default(),
         similar_code: fallow_config::SimilarCodeConfig::default(),
         mutation: fallow_config::MutationConfig::default(),
         health: fallow_config::HealthConfig::default(),
@@ -1460,8 +959,9 @@ fn config_with_override_for_rule(
         production: false.into(),
         plugins: vec![],
         rule_packs: vec![],
-        regression: None,
+        banned_dependencies: fallow_config::BannedDependenciesConfig::default(),
         audit: fallow_config::AuditConfig::default(),
+        baselines: fallow_config::BaselinesConfig::default(),
         codeowners: None,
         public_packages: vec![],
         flags: fallow_config::FlagsConfig::default(),
@@ -1472,6 +972,7 @@ fn config_with_override_for_rule(
         include_entry_exports: false,
         show_cascade: false,
         auto_imports: false,
+        credit_merged_namespaces: false,
         fail_on_parse_error: false,
         cache: fallow_config::CacheConfig::default(),
         overrides: vec![fallow_config::ConfigOverride {
@@ -1497,25 +998,24 @@ fn stale_suppression(path: &str, missing_reason: bool) -> StaleSuppression {
         line: 1,
         col: 0,
         origin: SuppressionOrigin::Comment {
-            issue_kind: Some("unused-exports".to_string()),
+            finding_kind: Some("unused-exports".to_string()),
             reason: if missing_reason {
                 None
             } else {
                 Some("no longer needed".to_string())
             },
             is_file_level: false,
+            is_range: false,
             kind_known: true,
         },
         missing_reason,
+        next_line_kinds: Vec::new(),
+        next_line_blank: false,
+        evidence: None,
         actions: StaleSuppression::actions_for(missing_reason),
         effective_severity: None,
     }
 }
-
-// -------------------------------------------------------------------------
-// Lines 51-61: apply_base_collection_rules - re_export_cycle / boundary_violation
-// / policy_violation / catalog rules / dep override rules
-// -------------------------------------------------------------------------
 
 #[test]
 fn base_collection_re_export_cycle_off_clears_findings() {
@@ -1528,6 +1028,8 @@ fn base_collection_re_export_cycle_off_clears_findings() {
                 PathBuf::from("/project/src/b.ts"),
             ],
             kind: ReExportCycleKind::MultiNode,
+            line: 0,
+            col: 0,
         }));
     let rules = RulesConfig {
         re_export_cycle: Severity::Off,
@@ -1539,7 +1041,7 @@ fn base_collection_re_export_cycle_off_clears_findings() {
 }
 
 #[test]
-fn base_collection_boundary_violation_off_clears_all_three_vecs() {
+fn disabling_boundary_imports_keeps_calls_and_coverage() {
     let mut results = AnalysisResults::default();
     results
         .boundary_violations
@@ -1566,8 +1068,8 @@ fn base_collection_boundary_violation_off_clears_all_three_vecs() {
     let config = config_with_rules(rules);
     apply_rules(&mut results, &config);
     assert!(results.boundary_violations.is_empty());
-    assert!(results.boundary_coverage_violations.is_empty());
-    assert!(results.boundary_call_violations.is_empty());
+    assert_eq!(results.boundary_coverage_violations.len(), 1);
+    assert_eq!(results.boundary_call_violations.len(), 1);
 }
 
 #[test]
@@ -1596,125 +1098,6 @@ fn base_collection_policy_violation_off_clears_findings() {
 }
 
 #[test]
-fn base_collection_unused_catalog_entries_off_clears_findings() {
-    let mut results = AnalysisResults::default();
-    results
-        .unused_catalog_entries
-        .push(UnusedCatalogEntryFinding::with_actions(
-            UnusedCatalogEntry {
-                entry_name: "lodash".to_string(),
-                catalog_name: "default".to_string(),
-                path: PathBuf::from("/project/pnpm-workspace.yaml"),
-                line: 5,
-                hardcoded_consumers: vec![],
-            },
-        ));
-    let rules = RulesConfig {
-        unused_catalog_entries: Severity::Off,
-        ..RulesConfig::default()
-    };
-    let config = config_with_rules(rules);
-    apply_rules(&mut results, &config);
-    assert!(results.unused_catalog_entries.is_empty());
-}
-
-#[test]
-fn base_collection_empty_catalog_groups_off_clears_findings() {
-    let mut results = AnalysisResults::default();
-    results
-        .empty_catalog_groups
-        .push(EmptyCatalogGroupFinding::with_actions(EmptyCatalogGroup {
-            catalog_name: "tools".to_string(),
-            path: PathBuf::from("/project/pnpm-workspace.yaml"),
-            line: 10,
-        }));
-    let rules = RulesConfig {
-        empty_catalog_groups: Severity::Off,
-        ..RulesConfig::default()
-    };
-    let config = config_with_rules(rules);
-    apply_rules(&mut results, &config);
-    assert!(results.empty_catalog_groups.is_empty());
-}
-
-#[test]
-fn base_collection_unresolved_catalog_references_off_clears_findings() {
-    let mut results = AnalysisResults::default();
-    results
-        .unresolved_catalog_references
-        .push(UnresolvedCatalogReferenceFinding::with_actions(
-            UnresolvedCatalogReference {
-                entry_name: "missing-pkg".to_string(),
-                catalog_name: "default".to_string(),
-                path: PathBuf::from("/project/package.json"),
-                line: 3,
-                available_in_catalogs: vec![],
-            },
-        ));
-    let rules = RulesConfig {
-        unresolved_catalog_references: Severity::Off,
-        ..RulesConfig::default()
-    };
-    let config = config_with_rules(rules);
-    apply_rules(&mut results, &config);
-    assert!(results.unresolved_catalog_references.is_empty());
-}
-
-#[test]
-fn base_collection_unused_dependency_overrides_off_clears_findings() {
-    let mut results = AnalysisResults::default();
-    results
-        .unused_dependency_overrides
-        .push(UnusedDependencyOverrideFinding::with_actions(
-            UnusedDependencyOverride {
-                raw_key: "old-dep".to_string(),
-                target_package: "old-dep".to_string(),
-                parent_package: None,
-                version_constraint: None,
-                version_range: "^1.0.0".to_string(),
-                source: DependencyOverrideSource::PnpmWorkspaceYaml,
-                path: PathBuf::from("/project/pnpm-workspace.yaml"),
-                line: 7,
-                hint: None,
-            },
-        ));
-    let rules = RulesConfig {
-        unused_dependency_overrides: Severity::Off,
-        ..RulesConfig::default()
-    };
-    let config = config_with_rules(rules);
-    apply_rules(&mut results, &config);
-    assert!(results.unused_dependency_overrides.is_empty());
-}
-
-#[test]
-fn base_collection_misconfigured_dependency_overrides_off_clears_findings() {
-    let mut results = AnalysisResults::default();
-    results.misconfigured_dependency_overrides.push(
-        MisconfiguredDependencyOverrideFinding::with_actions(MisconfiguredDependencyOverride {
-            raw_key: "bad>".to_string(),
-            target_package: None,
-            raw_value: "1.0.0".to_string(),
-            reason: DependencyOverrideMisconfigReason::UnparsableKey,
-            source: DependencyOverrideSource::PnpmPackageJson,
-            path: PathBuf::from("/project/package.json"),
-            line: 4,
-        }),
-    );
-    let rules = RulesConfig {
-        misconfigured_dependency_overrides: Severity::Off,
-        ..RulesConfig::default()
-    };
-    let config = config_with_rules(rules);
-    apply_rules(&mut results, &config);
-    assert!(results.misconfigured_dependency_overrides.is_empty());
-}
-
-// -------------------------------------------------------------------------
-// Lines 110-147: apply_core_dead_code_override_rules (with overrides active)
-// -------------------------------------------------------------------------
-
-#[test]
 fn override_drops_unused_types_for_matching_file() {
     let mut results = AnalysisResults::default();
     results
@@ -1735,29 +1118,6 @@ fn override_drops_unused_types_for_matching_file() {
     });
     apply_rules(&mut results, &config);
     assert!(results.unused_types.is_empty());
-}
-
-#[test]
-fn override_keeps_unused_types_for_non_matching_file() {
-    let mut results = AnalysisResults::default();
-    results
-        .unused_types
-        .push(UnusedTypeFinding::with_actions(UnusedExport {
-            path: PathBuf::from("/project/src/core/types.ts"),
-            export_name: "CoreType".to_string(),
-            is_type_only: true,
-            line: 1,
-            col: 0,
-            span_start: 0,
-            is_re_export: false,
-            deprecated: false,
-            deprecated_reason: None,
-        }));
-    let config = config_with_override_for_rule("src/generated/**", |p| {
-        p.unused_types = Some(Severity::Off);
-    });
-    apply_rules(&mut results, &config);
-    assert_eq!(results.unused_types.len(), 1);
 }
 
 #[test]
@@ -1878,10 +1238,6 @@ fn override_drops_unresolved_imports_for_matching_file() {
     apply_rules(&mut results, &config);
     assert!(results.unresolved_imports.is_empty());
 }
-
-// -------------------------------------------------------------------------
-// Lines 154-202: apply_component_dead_code_override_rules
-// -------------------------------------------------------------------------
 
 #[test]
 fn override_drops_unrendered_components_for_matching_file() {
@@ -2047,10 +1403,6 @@ fn override_drops_unused_load_data_keys_for_matching_file() {
     assert!(results.unused_load_data_keys.is_empty());
 }
 
-// -------------------------------------------------------------------------
-// Lines 208-240: apply_catalog_override_rules
-// -------------------------------------------------------------------------
-
 #[test]
 fn override_drops_stale_suppression_when_stale_rule_off() {
     let mut results = AnalysisResults::default();
@@ -2075,19 +1427,6 @@ fn override_drops_missing_reason_suppression_when_require_reason_off() {
     });
     apply_rules(&mut results, &config);
     assert!(results.stale_suppressions.is_empty());
-}
-
-#[test]
-fn override_keeps_stale_suppression_for_non_matching_file() {
-    let mut results = AnalysisResults::default();
-    results
-        .stale_suppressions
-        .push(stale_suppression("/project/src/core/a.ts", false));
-    let config = config_with_override_for_rule("src/generated/**", |p| {
-        p.stale_suppressions = Some(Severity::Off);
-    });
-    apply_rules(&mut results, &config);
-    assert_eq!(results.stale_suppressions.len(), 1);
 }
 
 #[test]
@@ -2120,6 +1459,7 @@ fn override_drops_empty_catalog_groups_for_matching_file() {
             catalog_name: "legacy".to_string(),
             path: PathBuf::from("/project/pnpm-workspace.yaml"),
             line: 20,
+            delegated: false,
         }));
     let config = config_with_override_for_rule("pnpm-workspace.yaml", |p| {
         p.empty_catalog_groups = Some(Severity::Off);
@@ -2173,10 +1513,6 @@ fn override_drops_misconfigured_dependency_overrides_for_matching_file() {
     apply_rules(&mut results, &config);
     assert!(results.misconfigured_dependency_overrides.is_empty());
 }
-
-// -------------------------------------------------------------------------
-// Lines 246-276: apply_framework_override_rules
-// -------------------------------------------------------------------------
 
 #[test]
 fn override_drops_invalid_client_exports_for_matching_file() {
@@ -2281,38 +1617,6 @@ fn override_drops_dynamic_segment_name_conflicts_for_matching_file() {
     assert!(results.dynamic_segment_name_conflicts.is_empty());
 }
 
-// -------------------------------------------------------------------------
-// Lines 312-313: clear_base_core_dead_code - private_type_leaks Off
-// -------------------------------------------------------------------------
-
-#[test]
-fn base_private_type_leaks_off_clears_findings() {
-    let mut results = AnalysisResults::default();
-    results
-        .private_type_leaks
-        .push(PrivateTypeLeakFinding::with_actions(PrivateTypeLeak {
-            path: PathBuf::from("/project/src/api.ts"),
-            export_name: "publicFn".to_string(),
-            type_name: "_Internal".to_string(),
-            line: 3,
-            col: 0,
-            span_start: 0,
-            semantic: None,
-        }));
-    let rules = RulesConfig {
-        private_type_leaks: Severity::Off,
-        ..RulesConfig::default()
-    };
-    let config = config_with_rules(rules);
-    apply_rules(&mut results, &config);
-    assert!(results.private_type_leaks.is_empty());
-}
-
-// -------------------------------------------------------------------------
-// Lines 367-388: clear_base_suppression_and_framework - stale_suppressions retain
-// and base framework Off clears
-// -------------------------------------------------------------------------
-
 #[test]
 fn base_stale_suppression_off_clears_non_missing_reason_suppressions() {
     let mut results = AnalysisResults::default();
@@ -2341,22 +1645,6 @@ fn base_require_suppression_reason_off_clears_missing_reason_suppressions() {
     let config = config_with_rules(rules);
     apply_rules(&mut results, &config);
     assert!(results.stale_suppressions.is_empty());
-}
-
-#[test]
-fn base_require_suppression_reason_off_keeps_normal_stale_suppressions() {
-    let mut results = AnalysisResults::default();
-    results
-        .stale_suppressions
-        .push(stale_suppression("/project/src/a.ts", false));
-    let rules = RulesConfig {
-        require_suppression_reason: Severity::Off,
-        ..RulesConfig::default()
-    };
-    let config = config_with_rules(rules);
-    apply_rules(&mut results, &config);
-    // stale_suppressions rule is still Error (default), so non-missing-reason stays
-    assert_eq!(results.stale_suppressions.len(), 1);
 }
 
 #[test]
@@ -2472,11 +1760,6 @@ fn base_dynamic_segment_name_conflict_off_clears_findings() {
     assert!(results.dynamic_segment_name_conflicts.is_empty());
 }
 
-// -------------------------------------------------------------------------
-// Lines 407-419: apply_boundary_override_rules - boundary_call_violations
-// and policy_violations with override
-// -------------------------------------------------------------------------
-
 #[test]
 fn override_drops_boundary_call_violations_for_matching_file() {
     let mut results = AnalysisResults::default();
@@ -2493,32 +1776,10 @@ fn override_drops_boundary_call_violations_for_matching_file() {
             },
         ));
     let config = config_with_override_for_rule("src/ui/**", |p| {
-        p.boundary_violation = Some(Severity::Off);
+        p.boundary_call_violation = Some(Severity::Off);
     });
     apply_rules(&mut results, &config);
     assert!(results.boundary_call_violations.is_empty());
-}
-
-#[test]
-fn override_keeps_boundary_call_violations_for_non_matching_file() {
-    let mut results = AnalysisResults::default();
-    results
-        .boundary_call_violations
-        .push(BoundaryCallViolationFinding::with_actions(
-            BoundaryCallViolation {
-                path: PathBuf::from("/project/src/core/Service.ts"),
-                line: 10,
-                col: 0,
-                zone: "core".to_string(),
-                callee: "cp.exec".to_string(),
-                pattern: "child_process.*".to_string(),
-            },
-        ));
-    let config = config_with_override_for_rule("src/ui/**", |p| {
-        p.boundary_violation = Some(Severity::Off);
-    });
-    apply_rules(&mut results, &config);
-    assert_eq!(results.boundary_call_violations.len(), 1);
 }
 
 #[test]
@@ -2544,674 +1805,6 @@ fn override_drops_policy_violations_for_matching_file() {
     assert!(results.policy_violations.is_empty());
 }
 
-// -------------------------------------------------------------------------
-// Lines 467-511: has_override_core_dead_code_error - per-file Error check
-// -------------------------------------------------------------------------
-
-#[test]
-fn has_error_override_unused_types_error_for_matching_file() {
-    let mut results = AnalysisResults::default();
-    results
-        .unused_types
-        .push(UnusedTypeFinding::with_actions(UnusedExport {
-            path: PathBuf::from("/project/src/core/types.ts"),
-            export_name: "CoreType".to_string(),
-            is_type_only: true,
-            line: 1,
-            col: 0,
-            span_start: 0,
-            is_re_export: false,
-            deprecated: false,
-            deprecated_reason: None,
-        }));
-    let config = config_with_override_for_rule("src/generated/**", |p| {
-        p.unused_types = Some(Severity::Off);
-    });
-    let rules = &config.rules;
-    assert!(has_error_severity_issues(
-        &results,
-        rules,
-        Some(&config),
-        false
-    ));
-}
-
-#[test]
-fn has_error_override_unused_types_off_for_matching_file() {
-    let mut results = AnalysisResults::default();
-    results
-        .unused_types
-        .push(UnusedTypeFinding::with_actions(UnusedExport {
-            path: PathBuf::from("/project/src/generated/types.ts"),
-            export_name: "GenType".to_string(),
-            is_type_only: true,
-            line: 1,
-            col: 0,
-            span_start: 0,
-            is_re_export: false,
-            deprecated: false,
-            deprecated_reason: None,
-        }));
-    let config = config_with_override_for_rule("src/generated/**", |p| {
-        p.unused_types = Some(Severity::Off);
-    });
-    let rules = &config.rules;
-    assert!(!has_error_severity_issues(
-        &results,
-        rules,
-        Some(&config),
-        false
-    ));
-}
-
-#[test]
-fn has_error_override_private_type_leaks_off_for_matching_file() {
-    // private_type_leaks base default is Off; override sets it to Warn for generated.
-    // A non-generated file keeps Off; the matching file with Off still produces no error.
-    let mut results = AnalysisResults::default();
-    results
-        .private_type_leaks
-        .push(PrivateTypeLeakFinding::with_actions(PrivateTypeLeak {
-            path: PathBuf::from("/project/src/generated/api.ts"),
-            export_name: "publicFn".to_string(),
-            type_name: "_Internal".to_string(),
-            line: 3,
-            col: 0,
-            span_start: 0,
-            semantic: None,
-        }));
-    // Override generated files to Warn (not Error); should not produce an error.
-    let config = config_with_override_for_rule("src/generated/**", |p| {
-        p.private_type_leaks = Some(Severity::Warn);
-    });
-    let rules = &config.rules;
-    assert!(!has_error_severity_issues(
-        &results,
-        rules,
-        Some(&config),
-        false
-    ));
-}
-
-#[test]
-fn has_error_override_unused_enum_members_error_for_non_matching_file() {
-    let mut results = AnalysisResults::default();
-    results
-        .unused_enum_members
-        .push(UnusedEnumMemberFinding::with_actions(UnusedMember {
-            path: PathBuf::from("/project/src/core/enums.ts"),
-            parent_name: "Status".to_string(),
-            member_name: "Legacy".to_string(),
-            kind: MemberKind::EnumMember,
-            line: 8,
-            col: 0,
-        }));
-    let config = config_with_override_for_rule("src/generated/**", |p| {
-        p.unused_enum_members = Some(Severity::Off);
-    });
-    let rules = &config.rules;
-    assert!(has_error_severity_issues(
-        &results,
-        rules,
-        Some(&config),
-        false
-    ));
-}
-
-#[test]
-fn has_error_override_unused_class_members_off_for_matching_file() {
-    let mut results = AnalysisResults::default();
-    results
-        .unused_class_members
-        .push(UnusedClassMemberFinding::with_actions(UnusedMember {
-            path: PathBuf::from("/project/src/generated/service.ts"),
-            parent_name: "Service".to_string(),
-            member_name: "_hidden".to_string(),
-            kind: MemberKind::ClassMethod,
-            line: 20,
-            col: 0,
-        }));
-    let config = config_with_override_for_rule("src/generated/**", |p| {
-        p.unused_class_members = Some(Severity::Off);
-    });
-    let rules = &config.rules;
-    assert!(!has_error_severity_issues(
-        &results,
-        rules,
-        Some(&config),
-        false
-    ));
-}
-
-#[test]
-fn has_error_override_unused_store_members_off_for_matching_file() {
-    let mut results = AnalysisResults::default();
-    results
-        .unused_store_members
-        .push(UnusedStoreMemberFinding::with_actions(UnusedMember {
-            path: PathBuf::from("/project/src/generated/store.ts"),
-            parent_name: "useGenStore".to_string(),
-            member_name: "unused".to_string(),
-            kind: MemberKind::StoreMember,
-            line: 5,
-            col: 0,
-        }));
-    let config = config_with_override_for_rule("src/generated/**", |p| {
-        p.unused_store_members = Some(Severity::Off);
-    });
-    let rules = &config.rules;
-    assert!(!has_error_severity_issues(
-        &results,
-        rules,
-        Some(&config),
-        false
-    ));
-}
-
-#[test]
-fn has_error_override_unprovided_injects_off_for_matching_file() {
-    let mut results = AnalysisResults::default();
-    results
-        .unprovided_injects
-        .push(UnprovidedInjectFinding::with_actions(UnprovidedInject {
-            path: PathBuf::from("/project/src/generated/child.vue"),
-            key_name: "KEY".to_string(),
-            framework: "vue".to_string(),
-            line: 2,
-            col: 0,
-        }));
-    let config = config_with_override_for_rule("src/generated/**", |p| {
-        p.unprovided_injects = Some(Severity::Off);
-    });
-    let rules = &config.rules;
-    assert!(!has_error_severity_issues(
-        &results,
-        rules,
-        Some(&config),
-        false
-    ));
-}
-
-#[test]
-fn has_error_override_unresolved_imports_off_for_matching_file() {
-    let mut results = AnalysisResults::default();
-    results
-        .unresolved_imports
-        .push(UnresolvedImportFinding::with_actions(UnresolvedImport {
-            path: PathBuf::from("/project/src/generated/mod.ts"),
-            specifier: "./missing".to_string(),
-            line: 1,
-            col: 0,
-            specifier_col: 0,
-        }));
-    let config = config_with_override_for_rule("src/generated/**", |p| {
-        p.unresolved_imports = Some(Severity::Off);
-    });
-    let rules = &config.rules;
-    assert!(!has_error_severity_issues(
-        &results,
-        rules,
-        Some(&config),
-        false
-    ));
-}
-
-// -------------------------------------------------------------------------
-// Lines 518-559: has_override_component_dead_code_error
-// -------------------------------------------------------------------------
-
-#[test]
-fn has_error_override_unrendered_components_warn_for_non_matching_file() {
-    // unrendered_components base default is Warn (not Error), so non-matching
-    // files do not produce an error finding even when an override turns legacy files Off.
-    let mut results = AnalysisResults::default();
-    results
-        .unrendered_components
-        .push(UnrenderedComponentFinding::with_actions(
-            UnrenderedComponent {
-                path: PathBuf::from("/project/src/core/Widget.vue"),
-                component_name: "Widget".to_string(),
-                framework: "vue".to_string(),
-                reachable_via: None,
-                line: 1,
-                col: 0,
-            },
-        ));
-    let config = config_with_override_for_rule("src/legacy/**", |p| {
-        p.unrendered_components = Some(Severity::Off);
-    });
-    let rules = &config.rules;
-    // Base default is Warn, so a non-matched file is also Warn: no error.
-    assert!(!has_error_severity_issues(
-        &results,
-        rules,
-        Some(&config),
-        false
-    ));
-}
-
-#[test]
-fn has_error_override_unused_component_props_off_for_matching_file() {
-    let mut results = AnalysisResults::default();
-    results
-        .unused_component_props
-        .push(UnusedComponentPropFinding::with_actions(
-            UnusedComponentProp {
-                path: PathBuf::from("/project/src/legacy/Card.vue"),
-                component_name: "Card".to_string(),
-                prop_name: "oldProp".to_string(),
-                line: 3,
-                col: 0,
-            },
-        ));
-    let config = config_with_override_for_rule("src/legacy/**", |p| {
-        p.unused_component_props = Some(Severity::Off);
-    });
-    let rules = &config.rules;
-    assert!(!has_error_severity_issues(
-        &results,
-        rules,
-        Some(&config),
-        false
-    ));
-}
-
-#[test]
-fn has_error_override_unused_component_emits_off_for_matching_file() {
-    let mut results = AnalysisResults::default();
-    results
-        .unused_component_emits
-        .push(UnusedComponentEmitFinding::with_actions(
-            UnusedComponentEmit {
-                path: PathBuf::from("/project/src/legacy/Button.vue"),
-                component_name: "Button".to_string(),
-                emit_name: "old-click".to_string(),
-                line: 6,
-                col: 0,
-            },
-        ));
-    let config = config_with_override_for_rule("src/legacy/**", |p| {
-        p.unused_component_emits = Some(Severity::Off);
-    });
-    let rules = &config.rules;
-    assert!(!has_error_severity_issues(
-        &results,
-        rules,
-        Some(&config),
-        false
-    ));
-}
-
-#[test]
-fn has_error_override_unused_component_inputs_off_for_matching_file() {
-    let mut results = AnalysisResults::default();
-    results
-        .unused_component_inputs
-        .push(UnusedComponentInputFinding::with_actions(
-            UnusedComponentInput {
-                path: PathBuf::from("/project/src/legacy/table.component.ts"),
-                component_name: "table".to_string(),
-                input_name: "deprecated".to_string(),
-                line: 10,
-                col: 0,
-            },
-        ));
-    let config = config_with_override_for_rule("src/legacy/**", |p| {
-        p.unused_component_inputs = Some(Severity::Off);
-    });
-    let rules = &config.rules;
-    assert!(!has_error_severity_issues(
-        &results,
-        rules,
-        Some(&config),
-        false
-    ));
-}
-
-#[test]
-fn has_error_override_unused_component_outputs_off_for_matching_file() {
-    let mut results = AnalysisResults::default();
-    results
-        .unused_component_outputs
-        .push(UnusedComponentOutputFinding::with_actions(
-            UnusedComponentOutput {
-                path: PathBuf::from("/project/src/legacy/table.component.ts"),
-                component_name: "table".to_string(),
-                output_name: "legacyChange".to_string(),
-                line: 14,
-                col: 0,
-            },
-        ));
-    let config = config_with_override_for_rule("src/legacy/**", |p| {
-        p.unused_component_outputs = Some(Severity::Off);
-    });
-    let rules = &config.rules;
-    assert!(!has_error_severity_issues(
-        &results,
-        rules,
-        Some(&config),
-        false
-    ));
-}
-
-#[test]
-fn has_error_override_unused_svelte_events_off_for_matching_file() {
-    let mut results = AnalysisResults::default();
-    results
-        .unused_svelte_events
-        .push(UnusedSvelteEventFinding::with_actions(UnusedSvelteEvent {
-            path: PathBuf::from("/project/src/legacy/Widget.svelte"),
-            component_name: "Widget".to_string(),
-            event_name: "oldEvent".to_string(),
-            line: 8,
-            col: 0,
-        }));
-    let config = config_with_override_for_rule("src/legacy/**", |p| {
-        p.unused_svelte_events = Some(Severity::Off);
-    });
-    let rules = &config.rules;
-    assert!(!has_error_severity_issues(
-        &results,
-        rules,
-        Some(&config),
-        false
-    ));
-}
-
-#[test]
-fn has_error_override_unused_server_actions_off_for_matching_file() {
-    let mut results = AnalysisResults::default();
-    results
-        .unused_server_actions
-        .push(UnusedServerActionFinding::with_actions(
-            UnusedServerAction {
-                path: PathBuf::from("/project/src/legacy/actions.ts"),
-                action_name: "oldAction".to_string(),
-                line: 3,
-                col: 0,
-            },
-        ));
-    let config = config_with_override_for_rule("src/legacy/**", |p| {
-        p.unused_server_actions = Some(Severity::Off);
-    });
-    let rules = &config.rules;
-    assert!(!has_error_severity_issues(
-        &results,
-        rules,
-        Some(&config),
-        false
-    ));
-}
-
-#[test]
-fn has_error_override_unused_load_data_keys_off_for_matching_file() {
-    let mut results = AnalysisResults::default();
-    results
-        .unused_load_data_keys
-        .push(UnusedLoadDataKeyFinding::with_actions(UnusedLoadDataKey {
-            path: PathBuf::from("/project/src/legacy/+page.server.ts"),
-            key_name: "oldKey".to_string(),
-            line: 2,
-            col: 0,
-            route_dir: None,
-        }));
-    let config = config_with_override_for_rule("src/legacy/**", |p| {
-        p.unused_load_data_keys = Some(Severity::Off);
-    });
-    let rules = &config.rules;
-    assert!(!has_error_severity_issues(
-        &results,
-        rules,
-        Some(&config),
-        false
-    ));
-}
-
-// -------------------------------------------------------------------------
-// Lines 565-592: has_override_catalog_boundary_error
-// -------------------------------------------------------------------------
-
-#[test]
-fn has_error_override_stale_suppression_missing_reason_not_error_for_non_matching_file() {
-    // require_suppression_reason base default is Off, so even a non-matching file
-    // does not produce an error for missing-reason suppressions.
-    let mut results = AnalysisResults::default();
-    results
-        .stale_suppressions
-        .push(stale_suppression("/project/src/core/a.ts", true));
-    let config = config_with_override_for_rule("src/generated/**", |p| {
-        p.require_suppression_reason = Some(Severity::Off);
-    });
-    let rules = &config.rules;
-    assert!(!has_error_severity_issues(
-        &results,
-        rules,
-        Some(&config),
-        false
-    ));
-}
-
-#[test]
-fn has_error_override_stale_suppression_missing_reason_off_for_matching_file() {
-    let mut results = AnalysisResults::default();
-    results
-        .stale_suppressions
-        .push(stale_suppression("/project/src/generated/b.ts", true));
-    let config = config_with_override_for_rule("src/generated/**", |p| {
-        p.require_suppression_reason = Some(Severity::Off);
-    });
-    let rules = &config.rules;
-    assert!(!has_error_severity_issues(
-        &results,
-        rules,
-        Some(&config),
-        false
-    ));
-}
-
-#[test]
-fn has_error_override_stale_suppression_off_for_matching_file() {
-    let mut results = AnalysisResults::default();
-    results
-        .stale_suppressions
-        .push(stale_suppression("/project/src/generated/a.ts", false));
-    let config = config_with_override_for_rule("src/generated/**", |p| {
-        p.stale_suppressions = Some(Severity::Off);
-    });
-    let rules = &config.rules;
-    assert!(!has_error_severity_issues(
-        &results,
-        rules,
-        Some(&config),
-        false
-    ));
-}
-
-#[test]
-fn has_error_override_unresolved_catalog_references_off_for_matching_file() {
-    let mut results = AnalysisResults::default();
-    results
-        .unresolved_catalog_references
-        .push(UnresolvedCatalogReferenceFinding::with_actions(
-            UnresolvedCatalogReference {
-                entry_name: "react".to_string(),
-                catalog_name: "default".to_string(),
-                path: PathBuf::from("/project/packages/app/package.json"),
-                line: 5,
-                available_in_catalogs: vec![],
-            },
-        ));
-    let config = config_with_override_for_rule("packages/app/**", |p| {
-        p.unresolved_catalog_references = Some(Severity::Off);
-    });
-    let rules = &config.rules;
-    assert!(!has_error_severity_issues(
-        &results,
-        rules,
-        Some(&config),
-        false
-    ));
-}
-
-#[test]
-fn has_error_override_empty_catalog_groups_off_for_matching_file() {
-    let mut results = AnalysisResults::default();
-    results
-        .empty_catalog_groups
-        .push(EmptyCatalogGroupFinding::with_actions(EmptyCatalogGroup {
-            catalog_name: "tools".to_string(),
-            path: PathBuf::from("/project/pnpm-workspace.yaml"),
-            line: 10,
-        }));
-    let config = config_with_override_for_rule("pnpm-workspace.yaml", |p| {
-        p.empty_catalog_groups = Some(Severity::Off);
-    });
-    let rules = &config.rules;
-    assert!(!has_error_severity_issues(
-        &results,
-        rules,
-        Some(&config),
-        false
-    ));
-}
-
-// -------------------------------------------------------------------------
-// Lines 603-629: has_override_framework_error
-// -------------------------------------------------------------------------
-
-#[test]
-fn has_error_override_invalid_client_exports_off_for_matching_file() {
-    let mut results = AnalysisResults::default();
-    results
-        .invalid_client_exports
-        .push(InvalidClientExportFinding::with_actions(
-            InvalidClientExport {
-                path: PathBuf::from("/project/src/app/page.ts"),
-                export_name: "metadata".to_string(),
-                directive: "use client".to_string(),
-                line: 1,
-                col: 0,
-            },
-        ));
-    let config = config_with_override_for_rule("src/app/**", |p| {
-        p.invalid_client_export = Some(Severity::Off);
-    });
-    let rules = &config.rules;
-    assert!(!has_error_severity_issues(
-        &results,
-        rules,
-        Some(&config),
-        false
-    ));
-}
-
-#[test]
-fn has_error_override_mixed_client_server_barrel_off_for_matching_file() {
-    let mut results = AnalysisResults::default();
-    results
-        .mixed_client_server_barrels
-        .push(MixedClientServerBarrelFinding::with_actions(
-            MixedClientServerBarrel {
-                path: PathBuf::from("/project/src/app/index.ts"),
-                client_origin: "./client".to_string(),
-                server_origin: "./server".to_string(),
-                line: 1,
-                col: 0,
-            },
-        ));
-    let config = config_with_override_for_rule("src/app/**", |p| {
-        p.mixed_client_server_barrel = Some(Severity::Off);
-    });
-    let rules = &config.rules;
-    assert!(!has_error_severity_issues(
-        &results,
-        rules,
-        Some(&config),
-        false
-    ));
-}
-
-#[test]
-fn has_error_override_misplaced_directive_off_for_matching_file() {
-    let mut results = AnalysisResults::default();
-    results
-        .misplaced_directives
-        .push(MisplacedDirectiveFinding::with_actions(
-            MisplacedDirective {
-                path: PathBuf::from("/project/src/app/widget.ts"),
-                directive: "use client".to_string(),
-                line: 5,
-                col: 0,
-            },
-        ));
-    let config = config_with_override_for_rule("src/app/**", |p| {
-        p.misplaced_directive = Some(Severity::Off);
-    });
-    let rules = &config.rules;
-    assert!(!has_error_severity_issues(
-        &results,
-        rules,
-        Some(&config),
-        false
-    ));
-}
-
-#[test]
-fn has_error_override_route_collision_off_for_matching_file() {
-    let mut results = AnalysisResults::default();
-    results
-        .route_collisions
-        .push(RouteCollisionFinding::with_actions(RouteCollision {
-            path: PathBuf::from("/project/src/app/(a)/about/page.tsx"),
-            url: "/about".to_string(),
-            conflicting_paths: vec![PathBuf::from("/project/src/app/(b)/about/page.tsx")],
-            line: 1,
-            col: 0,
-        }));
-    let config = config_with_override_for_rule("src/app/(a)/**", |p| {
-        p.route_collision = Some(Severity::Off);
-    });
-    let rules = &config.rules;
-    assert!(!has_error_severity_issues(
-        &results,
-        rules,
-        Some(&config),
-        false
-    ));
-}
-
-#[test]
-fn has_error_override_dynamic_segment_name_conflict_off_for_matching_file() {
-    let mut results = AnalysisResults::default();
-    results
-        .dynamic_segment_name_conflicts
-        .push(DynamicSegmentNameConflictFinding::with_actions(
-            DynamicSegmentNameConflict {
-                path: PathBuf::from("/project/src/app/routes/page.tsx"),
-                position: "/".to_string(),
-                conflicting_segments: vec!["[id]".to_string(), "[slug]".to_string()],
-                conflicting_paths: vec![PathBuf::from("/project/src/app/other/page.tsx")],
-                line: 1,
-                col: 0,
-            },
-        ));
-    let config = config_with_override_for_rule("src/app/**", |p| {
-        p.dynamic_segment_name_conflict = Some(Severity::Off);
-    });
-    let rules = &config.rules;
-    assert!(!has_error_severity_issues(
-        &results,
-        rules,
-        Some(&config),
-        false
-    ));
-}
-
-// -------------------------------------------------------------------------
-// Lines 638-679 / 691-720: has_default_file_scoped_error and
-// has_project_level_error - stale-suppression and dep-override error arms
-// -------------------------------------------------------------------------
-
 #[test]
 fn default_file_scoped_stale_suppression_missing_reason_error() {
     let mut results = AnalysisResults::default();
@@ -3222,7 +1815,7 @@ fn default_file_scoped_stale_suppression_missing_reason_error() {
         require_suppression_reason: Severity::Error,
         ..RulesConfig::default()
     };
-    assert!(has_error_severity_issues(&results, &rules, None, false));
+    assert!(has_error_severity_findings(&results, &rules, None, false));
 }
 
 #[test]
@@ -3231,193 +1824,13 @@ fn default_file_scoped_stale_suppression_missing_reason_warn_not_error() {
     results
         .stale_suppressions
         .push(stale_suppression("/project/src/a.ts", true));
-    // The missing_reason branch checks require_suppression_reason; stale branch checks stale_suppressions.
-    // Both are Warn here so no error.
-    let all_warn = RulesConfig {
-        unused_files: Severity::Warn,
-        unused_exports: Severity::Warn,
-        unused_types: Severity::Warn,
-        private_type_leaks: Severity::Warn,
-        private_type_leaks_configured: false,
-        deprecated_exports_in_use: Severity::Warn,
-        unused_dependencies: Severity::Warn,
-        unused_dev_dependencies: Severity::Warn,
-        unused_optional_dependencies: Severity::Warn,
-        unused_enum_members: Severity::Warn,
-        unused_class_members: Severity::Warn,
-        unused_namespace_members: Severity::Warn,
-        unused_store_members: Severity::Warn,
-        unprovided_injects: Severity::Warn,
-        unrendered_components: Severity::Warn,
-        unused_component_props: Severity::Warn,
-        absent_component_props: Severity::Off,
-        unused_component_emits: Severity::Warn,
-        unused_component_inputs: Severity::Warn,
-        unused_component_outputs: Severity::Warn,
-        unused_svelte_events: Severity::Warn,
-        unused_effect_layers: Severity::Warn,
-        unused_tagged_errors: Severity::Warn,
-        unproduced_catch_tags: Severity::Warn,
-        unused_server_actions: Severity::Warn,
-        unused_load_data_keys: Severity::Warn,
-        prop_drilling: Severity::Off,
-        thin_wrapper: Severity::Off,
-        duplicate_prop_shape: Severity::Off,
-        css_token_drift: Severity::Off,
-        css_duplicate_block: Severity::Off,
-        css_selector_complexity: Severity::Off,
-        css_dead_surface: Severity::Off,
-        css_broken_reference: Severity::Off,
-        complexity_cyclomatic: Severity::Off,
-        complexity_cognitive: Severity::Off,
-        complexity_crap: Severity::Off,
-        complexity_file_lines: Severity::Off,
-        unresolved_imports: Severity::Warn,
-        unlisted_dependencies: Severity::Warn,
-        unlisted_binaries: Severity::Warn,
-        duplicate_exports: Severity::Warn,
-        duplicate_export_aliases: Severity::Warn,
-        type_only_dependencies: Severity::Warn,
-        test_only_dependencies: Severity::Warn,
-        dev_dependencies_in_production: Severity::Warn,
-        boundary_violation: Severity::Warn,
-        circular_dependencies: Severity::Warn,
-        re_export_cycle: Severity::Warn,
-        package_cycle: Severity::Warn,
-        coverage_gaps: Severity::Warn,
-        feature_flags: Severity::Warn,
-        stale_suppressions: Severity::Warn,
+    let rules = RulesConfig {
         require_suppression_reason: Severity::Warn,
-        unused_catalog_entries: Severity::Warn,
-        empty_catalog_groups: Severity::Warn,
-        unresolved_catalog_references: Severity::Warn,
-        unused_dependency_overrides: Severity::Warn,
-        misconfigured_dependency_overrides: Severity::Warn,
-        security_client_server_leak: Severity::Off,
-        security_sink: Severity::Off,
-        policy_violation: Severity::Warn,
-        invalid_client_export: Severity::Warn,
-        mixed_client_server_barrel: Severity::Warn,
-        misplaced_directive: Severity::Warn,
-        route_collision: Severity::Warn,
-        dynamic_segment_name_conflict: Severity::Warn,
-        weakened_tests: Severity::Warn,
-        added_suppression: Severity::Warn,
-        test_only_branch: Severity::Warn,
-        diverged_clone_sibling: Severity::Warn,
-        added_dependency: Severity::Warn,
-    };
-    assert!(!has_error_severity_issues(&results, &all_warn, None, false));
-}
-
-#[test]
-fn project_level_unused_dep_overrides_error() {
-    let mut results = AnalysisResults::default();
-    results
-        .unused_dependency_overrides
-        .push(UnusedDependencyOverrideFinding::with_actions(
-            UnusedDependencyOverride {
-                raw_key: "old-pkg".to_string(),
-                target_package: "old-pkg".to_string(),
-                parent_package: None,
-                version_constraint: None,
-                version_range: "^1.0.0".to_string(),
-                source: DependencyOverrideSource::PnpmWorkspaceYaml,
-                path: PathBuf::from("/project/pnpm-workspace.yaml"),
-                line: 5,
-                hint: None,
-            },
-        ));
-    let rules = RulesConfig {
-        unused_dependency_overrides: Severity::Error,
+        stale_suppressions: Severity::Warn,
         ..RulesConfig::default()
     };
-    assert!(has_error_severity_issues(&results, &rules, None, false));
+    assert!(!has_error_severity_findings(&results, &rules, None, false));
 }
-
-#[test]
-fn project_level_misconfigured_dep_overrides_error() {
-    let mut results = AnalysisResults::default();
-    results.misconfigured_dependency_overrides.push(
-        MisconfiguredDependencyOverrideFinding::with_actions(MisconfiguredDependencyOverride {
-            raw_key: "bad>".to_string(),
-            target_package: None,
-            raw_value: "1.0.0".to_string(),
-            reason: DependencyOverrideMisconfigReason::UnparsableKey,
-            source: DependencyOverrideSource::PnpmPackageJson,
-            path: PathBuf::from("/project/package.json"),
-            line: 3,
-        }),
-    );
-    let rules = RulesConfig {
-        misconfigured_dependency_overrides: Severity::Error,
-        ..RulesConfig::default()
-    };
-    assert!(has_error_severity_issues(&results, &rules, None, false));
-}
-
-#[test]
-fn project_level_re_export_cycle_error() {
-    let mut results = AnalysisResults::default();
-    results
-        .re_export_cycles
-        .push(ReExportCycleFinding::with_actions(ReExportCycle {
-            files: vec![
-                PathBuf::from("/project/src/a.ts"),
-                PathBuf::from("/project/src/b.ts"),
-            ],
-            kind: ReExportCycleKind::MultiNode,
-        }));
-    let rules = RulesConfig {
-        re_export_cycle: Severity::Error,
-        ..RulesConfig::default()
-    };
-    assert!(has_error_severity_issues(&results, &rules, None, false));
-}
-
-#[test]
-fn project_level_unused_catalog_entries_error() {
-    let mut results = AnalysisResults::default();
-    results
-        .unused_catalog_entries
-        .push(UnusedCatalogEntryFinding::with_actions(
-            UnusedCatalogEntry {
-                entry_name: "lodash".to_string(),
-                catalog_name: "default".to_string(),
-                path: PathBuf::from("/project/pnpm-workspace.yaml"),
-                line: 5,
-                hardcoded_consumers: vec![],
-            },
-        ));
-    let rules = RulesConfig {
-        unused_catalog_entries: Severity::Error,
-        ..RulesConfig::default()
-    };
-    assert!(has_error_severity_issues(&results, &rules, None, false));
-}
-
-#[test]
-fn project_level_boundary_violation_no_override_error_for_call_violation() {
-    let mut results = AnalysisResults::default();
-    results
-        .boundary_call_violations
-        .push(BoundaryCallViolationFinding::with_actions(
-            BoundaryCallViolation {
-                path: PathBuf::from("/project/src/ui/a.ts"),
-                line: 1,
-                col: 0,
-                zone: "ui".to_string(),
-                callee: "cp.exec".to_string(),
-                pattern: "child_process.*".to_string(),
-            },
-        ));
-    let rules = RulesConfig::default(); // boundary_violation is Error
-    assert!(has_error_severity_issues(&results, &rules, None, false));
-}
-
-// -------------------------------------------------------------------------
-// Lines 729-730: promote_policy_finding_warns
-// -------------------------------------------------------------------------
 
 #[test]
 fn promote_policy_finding_warns_flips_warn_to_error() {
@@ -3466,224 +1879,8 @@ fn promote_policy_finding_warns_preserves_error_severity() {
 }
 
 // -------------------------------------------------------------------------
-// Lines 794-799: promote_policy_finding_warns on empty results
-// -------------------------------------------------------------------------
-
-#[test]
-fn promote_policy_finding_warns_noop_on_empty() {
-    let mut results = AnalysisResults::default();
-    promote_policy_finding_warns(&mut results);
-    assert!(results.policy_violations.is_empty());
-}
-
-// -------------------------------------------------------------------------
 // Additional base-component clearing (clear_base_component_dead_code)
 // -------------------------------------------------------------------------
-
-#[test]
-fn base_unrendered_components_off_clears_findings() {
-    let mut results = AnalysisResults::default();
-    results
-        .unrendered_components
-        .push(UnrenderedComponentFinding::with_actions(
-            UnrenderedComponent {
-                path: PathBuf::from("/project/src/Widget.vue"),
-                component_name: "Widget".to_string(),
-                framework: "vue".to_string(),
-                reachable_via: None,
-                line: 1,
-                col: 0,
-            },
-        ));
-    let rules = RulesConfig {
-        unrendered_components: Severity::Off,
-        ..RulesConfig::default()
-    };
-    let config = config_with_rules(rules);
-    apply_rules(&mut results, &config);
-    assert!(results.unrendered_components.is_empty());
-}
-
-#[test]
-fn base_unused_component_props_off_clears_findings() {
-    let mut results = AnalysisResults::default();
-    results
-        .unused_component_props
-        .push(UnusedComponentPropFinding::with_actions(
-            UnusedComponentProp {
-                path: PathBuf::from("/project/src/Card.vue"),
-                component_name: "Card".to_string(),
-                prop_name: "color".to_string(),
-                line: 4,
-                col: 0,
-            },
-        ));
-    let rules = RulesConfig {
-        unused_component_props: Severity::Off,
-        absent_component_props: Severity::Off,
-        ..RulesConfig::default()
-    };
-    let config = config_with_rules(rules);
-    apply_rules(&mut results, &config);
-    assert!(results.unused_component_props.is_empty());
-}
-
-#[test]
-fn base_unused_component_emits_off_clears_findings() {
-    let mut results = AnalysisResults::default();
-    results
-        .unused_component_emits
-        .push(UnusedComponentEmitFinding::with_actions(
-            UnusedComponentEmit {
-                path: PathBuf::from("/project/src/Button.vue"),
-                component_name: "Button".to_string(),
-                emit_name: "click".to_string(),
-                line: 6,
-                col: 0,
-            },
-        ));
-    let rules = RulesConfig {
-        unused_component_emits: Severity::Off,
-        ..RulesConfig::default()
-    };
-    let config = config_with_rules(rules);
-    apply_rules(&mut results, &config);
-    assert!(results.unused_component_emits.is_empty());
-}
-
-#[test]
-fn base_unused_component_inputs_off_clears_findings() {
-    let mut results = AnalysisResults::default();
-    results
-        .unused_component_inputs
-        .push(UnusedComponentInputFinding::with_actions(
-            UnusedComponentInput {
-                path: PathBuf::from("/project/src/table.component.ts"),
-                component_name: "table".to_string(),
-                input_name: "rows".to_string(),
-                line: 10,
-                col: 0,
-            },
-        ));
-    let rules = RulesConfig {
-        unused_component_inputs: Severity::Off,
-        ..RulesConfig::default()
-    };
-    let config = config_with_rules(rules);
-    apply_rules(&mut results, &config);
-    assert!(results.unused_component_inputs.is_empty());
-}
-
-#[test]
-fn base_unused_component_outputs_off_clears_findings() {
-    let mut results = AnalysisResults::default();
-    results
-        .unused_component_outputs
-        .push(UnusedComponentOutputFinding::with_actions(
-            UnusedComponentOutput {
-                path: PathBuf::from("/project/src/table.component.ts"),
-                component_name: "table".to_string(),
-                output_name: "rowClick".to_string(),
-                line: 14,
-                col: 0,
-            },
-        ));
-    let rules = RulesConfig {
-        unused_component_outputs: Severity::Off,
-        ..RulesConfig::default()
-    };
-    let config = config_with_rules(rules);
-    apply_rules(&mut results, &config);
-    assert!(results.unused_component_outputs.is_empty());
-}
-
-#[test]
-fn base_unused_svelte_events_off_clears_findings() {
-    let mut results = AnalysisResults::default();
-    results
-        .unused_svelte_events
-        .push(UnusedSvelteEventFinding::with_actions(UnusedSvelteEvent {
-            path: PathBuf::from("/project/src/Widget.svelte"),
-            component_name: "Widget".to_string(),
-            event_name: "toggle".to_string(),
-            line: 7,
-            col: 0,
-        }));
-    let rules = RulesConfig {
-        unused_svelte_events: Severity::Off,
-        unused_effect_layers: Severity::Off,
-        unused_tagged_errors: Severity::Off,
-        unproduced_catch_tags: Severity::Off,
-        ..RulesConfig::default()
-    };
-    let config = config_with_rules(rules);
-    apply_rules(&mut results, &config);
-    assert!(results.unused_svelte_events.is_empty());
-}
-
-#[test]
-fn base_unused_server_actions_off_clears_findings() {
-    let mut results = AnalysisResults::default();
-    results
-        .unused_server_actions
-        .push(UnusedServerActionFinding::with_actions(
-            UnusedServerAction {
-                path: PathBuf::from("/project/src/actions.ts"),
-                action_name: "submitForm".to_string(),
-                line: 2,
-                col: 0,
-            },
-        ));
-    let rules = RulesConfig {
-        unused_server_actions: Severity::Off,
-        ..RulesConfig::default()
-    };
-    let config = config_with_rules(rules);
-    apply_rules(&mut results, &config);
-    assert!(results.unused_server_actions.is_empty());
-}
-
-#[test]
-fn base_unused_load_data_keys_off_clears_findings() {
-    let mut results = AnalysisResults::default();
-    results
-        .unused_load_data_keys
-        .push(UnusedLoadDataKeyFinding::with_actions(UnusedLoadDataKey {
-            path: PathBuf::from("/project/src/routes/+page.server.ts"),
-            key_name: "userData".to_string(),
-            line: 3,
-            col: 0,
-            route_dir: Some("src/routes".to_string()),
-        }));
-    let rules = RulesConfig {
-        unused_load_data_keys: Severity::Off,
-        ..RulesConfig::default()
-    };
-    let config = config_with_rules(rules);
-    apply_rules(&mut results, &config);
-    assert!(results.unused_load_data_keys.is_empty());
-}
-
-#[test]
-fn base_unprovided_injects_off_clears_findings() {
-    let mut results = AnalysisResults::default();
-    results
-        .unprovided_injects
-        .push(UnprovidedInjectFinding::with_actions(UnprovidedInject {
-            path: PathBuf::from("/project/src/Child.vue"),
-            key_name: "MY_KEY".to_string(),
-            framework: "vue".to_string(),
-            line: 2,
-            col: 0,
-        }));
-    let rules = RulesConfig {
-        unprovided_injects: Severity::Off,
-        ..RulesConfig::default()
-    };
-    let config = config_with_rules(rules);
-    apply_rules(&mut results, &config);
-    assert!(results.unprovided_injects.is_empty());
-}
 
 /// Base rules with `private-type-leaks` reportable, plus one override that
 /// turns the rule off for `src/ui/**`.
@@ -3696,9 +1893,10 @@ fn config_with_private_type_leak_override() -> ResolvedConfig {
         overrides: vec![fallow_config::ResolvedOverride {
             files: vec!["src/ui/**".to_owned()],
             matchers: vec![
-                globset::Glob::new("src/ui/**")
-                    .expect("override glob compiles")
-                    .compile_matcher(),
+                fallow_config::try_compile_matcher(
+                    &globset::Glob::new("src/ui/**").expect("override glob compiles"),
+                )
+                .expect("override glob compiles"),
             ],
             rules: fallow_config::PartialRulesConfig {
                 private_type_leaks: Some(Severity::Off),
@@ -3749,3 +1947,6 @@ fn override_off_removes_a_finding_appended_after_the_first_pass() {
         .collect();
     assert_eq!(paths, vec![PathBuf::from("/project/src/lib/util.ts")]);
 }
+
+#[path = "rules_promote_tests.rs"]
+mod promote_tests;

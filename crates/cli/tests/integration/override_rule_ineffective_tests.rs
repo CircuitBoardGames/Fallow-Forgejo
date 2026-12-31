@@ -10,7 +10,7 @@ use std::path::Path;
 
 use serde_json::{Value, json};
 
-use crate::common::{CommandOutput, commit_all, git, parse_json, run_fallow_raw};
+use crate::common::{CommandOutput, commit_all, fixture_path, git, parse_analysis, run_fallow_raw};
 
 fn write(root: &Path, path: &str, content: &str) {
     let path = root.join(path);
@@ -24,15 +24,17 @@ fn set_config(root: &Path, config: &Value) {
 
 fn run(root: &Path, args: &[&str]) -> CommandOutput {
     let root = root.to_string_lossy();
-    let mut all = vec![args[0], "--root", root.as_ref()];
-    all.extend_from_slice(&args[1..]);
+    // `--root` is a global option, so it can follow the options of a command
+    // and also start a bare run.
+    let mut all = args.to_vec();
+    all.extend(["--root", root.as_ref()]);
     run_fallow_raw(&all)
 }
 
 fn json_run(root: &Path, extra: &[&str]) -> Value {
     let mut args = vec!["dead-code", "--format", "json", "--quiet"];
     args.extend_from_slice(extra);
-    parse_json(&run(root, &args))
+    parse_analysis(&run(root, &args))
 }
 
 fn count(envelope: &Value, key: &str) -> usize {
@@ -92,24 +94,24 @@ fn issue_project() -> tempfile::TempDir {
         root,
         &json!({
             "entry": ["src/index.js", "tools/*.js"],
-            "rules": { "dev-dependencies-in-production": "error" },
-            "overrides": [override_off("dev-dependencies-in-production", "tools/**")],
+            "rules": { "dev-dependency-in-production": "error" },
+            "overrides": [override_off("dev-dependency-in-production", "tools/**")],
         }),
     );
     dir
 }
 
 #[test]
-fn issue_repro_reports_the_override_and_keeps_the_finding() {
+fn finding_repro_reports_the_override_and_keeps_the_finding() {
     let dir = issue_project();
     let output = run(dir.path(), &["dead-code", "--format", "json", "--quiet"]);
     assert_eq!(output.code, 1, "the finding still fails: {}", output.stdout);
-    let envelope = parse_json(&output);
+    let envelope = parse_analysis(&output);
     assert_eq!(count(&envelope, "dev_dependencies_in_production"), 1);
     assert_eq!(
         entries(&envelope),
         vec![entry(
-            "dev-dependencies-in-production",
+            "dev-dependency-in-production",
             "tools/**",
             "project-level"
         )]
@@ -124,38 +126,16 @@ fn issue_repro_reports_the_override_and_keeps_the_finding() {
     assert_ne!(diagnostic["degrades_analysis"], true);
     assert_eq!(
         diagnostic["message"],
-        "overrides.rules.dev-dependencies-in-production has no effect for files matching \
-         [tools/**]: dev-dependencies-in-production is a project-level rule, so fallow reads \
+        "overrides.rules.dev-dependency-in-production has no effect for files matching \
+         [tools/**]: dev-dependency-in-production is a project-level rule, so fallow reads \
          only the top-level severity. To hide one package, add it to `ignoreDependencies`. That \
          entry applies to the whole project. To change the rule for all packages, set \
-         `rules.dev-dependencies-in-production`."
-    );
-}
-
-#[test]
-fn issue_repro_prints_one_note_in_human_output() {
-    let dir = issue_project();
-    let output = run(dir.path(), &["dead-code"]);
-    assert_eq!(output.code, 1);
-    let notes: Vec<&str> = output
-        .stderr
-        .lines()
-        .filter(|line| line.contains("had no effect") || line.contains("has no effect"))
-        .collect();
-    assert_eq!(
-        notes,
-        vec![
-            "Note: override rule had no effect: dev-dependencies-in-production for [tools/**] \
-             (project-level rule; add the package to ignoreDependencies, or set the top-level \
-             rule)."
-        ],
-        "{}",
-        output.stderr
+         `rules.dev-dependency-in-production`."
     );
 }
 
 /// One finding for each project-level rule. `--production` shows
-/// `type-only-dependencies`, so that row has its own test.
+/// `type-only-dependency`, so that row has its own test.
 fn project_level_fixture() -> tempfile::TempDir {
     let dir = tempfile::tempdir().expect("temporary project");
     let root = dir.path();
@@ -209,203 +189,6 @@ fn project_level_fixture() -> tempfile::TempDir {
     dir
 }
 
-/// A top-level `error` plus an override `off` keeps the finding and reports
-/// one `project-level` entry. Setting the top-level rule to `off` clears it.
-fn assert_project_level_row(root: &Path, rule: &str, key: &str, flags: &[&str]) {
-    set_config(root, &json!({ "rules": { rule: "error" } }));
-    let control = json_run(root, flags);
-    assert_eq!(count(&control, key), 1, "control for {rule}: {control}");
-    assert!(entries(&control).is_empty(), "{rule}: {control}");
-
-    set_config(
-        root,
-        &json!({
-            "rules": { rule: "error" },
-            "overrides": [override_off(rule, "**")],
-        }),
-    );
-    let overridden = json_run(root, flags);
-    assert_eq!(count(&overridden, key), 1, "{rule}: {overridden}");
-    assert_eq!(
-        entries(&overridden),
-        vec![entry(rule, "**", "project-level")],
-        "{rule}"
-    );
-
-    set_config(root, &json!({ "rules": { rule: "off" } }));
-    assert_eq!(count(&json_run(root, flags), key), 0, "{rule} top level");
-}
-
-#[test]
-fn ignore_dependencies_clears_each_rule_that_names_it() {
-    let dir = project_level_fixture();
-    let root = dir.path();
-    for (rule, key, package) in [
-        ("unused-dependencies", "unused_dependencies", "un-prod"),
-        (
-            "unused-dev-dependencies",
-            "unused_dev_dependencies",
-            "un-dev",
-        ),
-        (
-            "unused-optional-dependencies",
-            "unused_optional_dependencies",
-            "un-opt",
-        ),
-        (
-            "unlisted-dependencies",
-            "unlisted_dependencies",
-            "not-listed",
-        ),
-        (
-            "test-only-dependencies",
-            "test_only_dependencies",
-            "only-test",
-        ),
-        (
-            "dev-dependencies-in-production",
-            "dev_dependencies_in_production",
-            "dev-in-prod",
-        ),
-    ] {
-        assert_project_level_row(root, rule, key, &[]);
-        set_config(
-            root,
-            &json!({ "rules": { rule: "error" }, "ignoreDependencies": [package] }),
-        );
-        let envelope = json_run(root, &[]);
-        assert_eq!(count(&envelope, key), 0, "{rule}: {envelope}");
-    }
-}
-
-/// `ignoreDependencies` clears this finding only with `--production`, and a
-/// normal run then calls the entry redundant. The message names a mechanism
-/// that works in both runs.
-#[test]
-fn moving_the_package_clears_type_only_dependencies() {
-    let dir = project_level_fixture();
-    let root = dir.path();
-    let rule = "type-only-dependencies";
-    let key = "type_only_dependencies";
-    assert_project_level_row(root, rule, key, &["--production"]);
-
-    set_config(
-        root,
-        &json!({
-            "rules": { rule: "error" },
-            "overrides": [override_off(rule, "**")],
-        }),
-    );
-    let message = json_run(root, &["--production"])["workspace_diagnostics"]
-        .as_array()
-        .expect("diagnostics")
-        .iter()
-        .find(|diagnostic| diagnostic["kind"] == "override-rule-ineffective")
-        .expect("entry")["message"]
-        .as_str()
-        .expect("message")
-        .to_owned();
-    assert_eq!(
-        message,
-        "overrides.rules.type-only-dependencies has no effect for files matching [**]: \
-         type-only-dependencies is a project-level rule, so fallow reads only the top-level \
-         severity. Move the package to `devDependencies`, or set \
-         `rules.type-only-dependencies`."
-    );
-
-    set_config(root, &json!({ "rules": { rule: "error" } }));
-    write(
-        root,
-        "package.json",
-        r#"{"name":"r","private":true,"type":"module","main":"src/index.ts",
-            "devDependencies":{"only-type":"1.0.0"}}"#,
-    );
-    let moved = json_run(root, &["--production"]);
-    assert_eq!(count(&moved, key), 0, "{moved}");
-}
-
-#[test]
-fn inline_comment_clears_unused_catalog_entries() {
-    let dir = project_level_fixture();
-    let root = dir.path();
-    let rule = "unused-catalog-entries";
-    let key = "unused_catalog_entries";
-    assert_project_level_row(root, rule, key, &[]);
-
-    set_config(
-        root,
-        &json!({
-            "rules": { rule: "error" },
-            "overrides": [override_off(rule, "pnpm-workspace.yaml")],
-        }),
-    );
-    let envelope = json_run(root, &[]);
-    assert_eq!(count(&envelope, key), 1, "{envelope}");
-    let message = envelope["workspace_diagnostics"]
-        .as_array()
-        .expect("diagnostics")
-        .iter()
-        .find(|diagnostic| diagnostic["kind"] == "override-rule-ineffective")
-        .expect("entry")["message"]
-        .as_str()
-        .expect("message");
-    assert!(
-        message.contains("add `# fallow-ignore-next-line unused-catalog-entry` above the entry"),
-        "{message}"
-    );
-    assert!(!message.contains("ignoreDependencies"), "{message}");
-
-    set_config(root, &json!({ "rules": { rule: "error" } }));
-    write(
-        root,
-        "pnpm-workspace.yaml",
-        "packages:\n  - .\ncatalog:\n  # fallow-ignore-next-line unused-catalog-entry\n  unused-cat: 1.0.0\n",
-    );
-    let suppressed = json_run(root, &[]);
-    assert_eq!(count(&suppressed, key), 0, "{suppressed}");
-}
-
-#[test]
-fn ignore_exports_clears_duplicate_exports() {
-    let dir = project_level_fixture();
-    let root = dir.path();
-    let rule = "duplicate-exports";
-    let key = "duplicate_exports";
-    assert_project_level_row(root, rule, key, &[]);
-
-    set_config(
-        root,
-        &json!({
-            "rules": { rule: "error" },
-            "ignoreExports": [{ "file": "src/a/*", "exports": ["dup"] }],
-        }),
-    );
-    let envelope = json_run(root, &[]);
-    assert_eq!(count(&envelope, key), 0, "{envelope}");
-    assert!(
-        !envelope["unused_exports"].to_string().contains("\"dup\""),
-        "the message states this side effect: {envelope}"
-    );
-}
-
-#[test]
-fn file_comment_clears_re_export_cycle() {
-    let dir = project_level_fixture();
-    let root = dir.path();
-    let rule = "re-export-cycle";
-    let key = "re_export_cycles";
-    assert_project_level_row(root, rule, key, &[]);
-
-    set_config(root, &json!({ "rules": { rule: "error" } }));
-    write(
-        root,
-        "src/b1.js",
-        "// fallow-ignore-file re-export-cycle\nexport * from './b2.js';\n",
-    );
-    let envelope = json_run(root, &[]);
-    assert_eq!(count(&envelope, key), 0, "{envelope}");
-}
-
 /// One finding for each rule whose detector needs the top-level rule on.
 fn base_off_fixture() -> tempfile::TempDir {
     let dir = tempfile::tempdir().expect("temporary project");
@@ -447,15 +230,15 @@ fn base_off_fixture() -> tempfile::TempDir {
 }
 
 const BASE_OFF_RULES: [(&str, &str); 9] = [
-    ("unused-files", "unused_files"),
-    ("unused-exports", "unused_exports"),
-    ("unused-types", "unused_types"),
-    ("private-type-leaks", "private_type_leaks"),
-    ("unused-enum-members", "unused_enum_members"),
-    ("unused-class-members", "unused_class_members"),
-    ("unresolved-imports", "unresolved_imports"),
-    ("circular-dependencies", "circular_dependencies"),
-    ("deprecated-exports-in-use", "deprecated_exports_in_use"),
+    ("unused-file", "unused_files"),
+    ("unused-export", "unused_exports"),
+    ("unused-type", "unused_types"),
+    ("private-type-leak", "private_type_leaks"),
+    ("unused-enum-member", "unused_enum_members"),
+    ("unused-class-member", "unused_class_members"),
+    ("unresolved-import", "unresolved_imports"),
+    ("circular-dependency", "circular_dependencies"),
+    ("deprecated-export-in-use", "deprecated_exports_in_use"),
 ];
 
 #[test]
@@ -463,8 +246,15 @@ fn a_raised_override_of_a_top_level_off_rule_is_reported_and_the_remedy_works() 
     let dir = base_off_fixture();
     let root = dir.path();
     for (rule, key) in BASE_OFF_RULES {
+        let report = || {
+            if key == "circular_dependencies" {
+                parse_analysis(&run(root, &["architecture", "--format", "json", "--quiet"]))
+            } else {
+                json_run(root, &[])
+            }
+        };
         set_config(root, &json!({ "rules": { rule: "error" } }));
-        let control = json_run(root, &[]);
+        let control = report();
         assert!(count(&control, key) >= 1, "control for {rule}: {control}");
         assert!(entries(&control).is_empty(), "{rule}: {control}");
 
@@ -476,7 +266,7 @@ fn a_raised_override_of_a_top_level_off_rule_is_reported_and_the_remedy_works() 
                     "overrides": [{ "files": ["src/**"], "rules": { rule: severity } }],
                 }),
             );
-            let raised = json_run(root, &[]);
+            let raised = report();
             assert_eq!(count(&raised, key), 0, "{rule} {severity}: {raised}");
             assert_eq!(
                 entries(&raised),
@@ -493,7 +283,7 @@ fn a_raised_override_of_a_top_level_off_rule_is_reported_and_the_remedy_works() 
                 "overrides": [override_off(rule, "src/**")],
             }),
         );
-        let scoped_off = json_run(root, &[]);
+        let scoped_off = report();
         assert_eq!(count(&scoped_off, key), 0, "{rule}: {scoped_off}");
         assert!(entries(&scoped_off).is_empty(), "{rule}: {scoped_off}");
 
@@ -504,29 +294,661 @@ fn a_raised_override_of_a_top_level_off_rule_is_reported_and_the_remedy_works() 
                 "overrides": [override_off(rule, "other/**")],
             }),
         );
-        let other_path = json_run(root, &[]);
+        let other_path = report();
         assert!(count(&other_path, key) >= 1, "{rule}: {other_path}");
         assert!(entries(&other_path).is_empty(), "{rule}: {other_path}");
     }
 }
 
-/// A flag starts the detector after config load, so the override then works.
-/// A static entry would be false in these runs.
+/// What an override does for a rule that is `off` at the top level.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Raised {
+    /// It does nothing, so fallow reports the entry.
+    Reported,
+    /// It turns the rule on, so fallow reports the finding.
+    Works,
+}
+use Raised::{Reported, Works};
+
+/// The arguments of each command that reports the rules of a case.
+type Commands = &'static [&'static [&'static str]];
+
+/// Repository fixtures with a finding for each rule, by command.
+const FIXTURES: [(&str, Commands, Raised, &[&str]); 31] = [
+    (
+        "unused-namespace-members",
+        &[&["dead-code"], BARE],
+        Reported,
+        &["unused-namespace-member"],
+    ),
+    (
+        "unused-protected-class-members",
+        &[&["dead-code"], BARE],
+        Reported,
+        &["unused-protected-class-member"],
+    ),
+    (
+        "duplicate-export-aliases",
+        &[&["dead-code"], BARE],
+        Reported,
+        &["namespace-escape", "duplicate-export-alias"],
+    ),
+    (
+        "pinia-inline-store-member",
+        &[&["dead-code"], BARE],
+        Reported,
+        &["unused-store-member"],
+    ),
+    (
+        "unprovided-inject-vue",
+        &[&["dead-code"], BARE],
+        Reported,
+        &["unprovided-inject"],
+    ),
+    (
+        "write-outside-transaction",
+        &[&["dead-code"], BARE],
+        Works,
+        &["write-outside-transaction"],
+    ),
+    (
+        "angular-component-io-inherited",
+        &[&["dead-code"], BARE],
+        Reported,
+        &[
+            "unrendered-component",
+            "unused-component-input",
+            "unused-component-output",
+        ],
+    ),
+    (
+        "astro-unused-prop",
+        &[&["dead-code"], BARE],
+        Reported,
+        &["unused-component-prop"],
+    ),
+    (
+        "unused-component-emit",
+        &[&["dead-code"], BARE],
+        Reported,
+        &["unused-component-emit"],
+    ),
+    (
+        "svelte-dead-event",
+        &[&["dead-code"], BARE],
+        Reported,
+        &["unused-svelte-event"],
+    ),
+    (
+        "effect-dead-code",
+        &[&["dead-code"], BARE],
+        Reported,
+        &[
+            "unused-effect-layer",
+            "unused-tagged-error",
+            "unproduced-catch-tag",
+        ],
+    ),
+    (
+        "unused-server-action",
+        &[&["dead-code"], BARE],
+        Reported,
+        &["unused-server-action"],
+    ),
+    (
+        "remix-loader-data",
+        &[&["dead-code"], BARE],
+        Reported,
+        &["unused-load-data-key"],
+    ),
+    (
+        "package-cycle-workspace",
+        &[&["architecture"], BARE],
+        Reported,
+        &["package-cycle"],
+    ),
+    (
+        "boundary-violations",
+        &[&["dead-code"], BARE],
+        Reported,
+        &["missing-suppression-reason"],
+    ),
+    (
+        "flow-style-pnpm-workspace",
+        &[&["dead-code"], BARE],
+        Reported,
+        &[
+            "empty-catalog-group",
+            "unresolved-catalog-reference",
+            "unused-dependency-override",
+        ],
+    ),
+    (
+        "issue-336-unused-overrides",
+        &[&["dead-code"], BARE],
+        Reported,
+        &["misconfigured-dependency-override"],
+    ),
+    (
+        "invalid-client-export",
+        &[&["dead-code"], BARE],
+        Reported,
+        &["invalid-client-export"],
+    ),
+    (
+        "mixed-client-server-barrel",
+        &[&["dead-code"], BARE],
+        Reported,
+        &["mixed-client-server-barrel"],
+    ),
+    (
+        "misplaced-directive",
+        &[&["dead-code"], BARE],
+        Reported,
+        &["misplaced-directive"],
+    ),
+    (
+        "nextjs-route-tree",
+        &[&["dead-code"], BARE],
+        Reported,
+        &["route-collision", "dynamic-segment-name-conflict"],
+    ),
+    (
+        "ignore-exports-used-in-file",
+        &[&["dead-code"]],
+        Works,
+        &["test-only-export"],
+    ),
+    (
+        "dev-dep-in-prod",
+        &[&["dead-code"]],
+        Works,
+        &["low-signal-test"],
+    ),
+    (
+        "absent-component-prop",
+        &[&["dead-code"]],
+        Works,
+        &["absent-component-prop"],
+    ),
+    (
+        "constant-parameter",
+        &[&["dead-code"]],
+        Works,
+        &["constant-parameter"],
+    ),
+    (
+        "unused-return-key",
+        &[&["dead-code"]],
+        Works,
+        &["unused-return-key"],
+    ),
+    (
+        "prop-drilling",
+        &[&["dead-code"]],
+        Works,
+        &["prop-drilling"],
+    ),
+    ("thin-wrapper", &[&["dead-code"]], Works, &["thin-wrapper"]),
+    (
+        "duplicate-prop-shape",
+        &[&["dead-code"]],
+        Works,
+        &["duplicate-prop-shape"],
+    ),
+    (
+        "complexity-project",
+        &[&["health"]],
+        Works,
+        &["high-crap-score"],
+    ),
+    (
+        "angular-template-complexity",
+        &[&["health"]],
+        Works,
+        &["high-cyclomatic-complexity", "high-cognitive-complexity"],
+    ),
+];
+
+/// Rules whose own test files run an override against a finding.
+const TESTED_ELSEWHERE: [&str; 6] = [
+    "boundary-violation",
+    "boundary-coverage",
+    "boundary-call-violation",
+    "test-only-file",
+    "untested-file",
+    "untested-export",
+];
+
+const BARE: &[&str] = &[];
+const AUDIT: &[&str] = &["audit", "--base", "main"];
+const HEALTH_CSS: &[&str] = &["health", "--css"];
+
+struct Case {
+    root: std::path::PathBuf,
+    /// The commands that report each rule of the case.
+    commands: Commands,
+    raised: Raised,
+    rules: &'static [&'static str],
+    extra: Value,
+}
+
+/// A committed project whose edit gives one finding for each CSS rule.
+fn styled_project(root: &Path) {
+    write(
+        root,
+        "package.json",
+        r#"{"name":"styled","private":true,"main":"src/index.js"}"#,
+    );
+    write(
+        root,
+        "src/index.js",
+        "import './app.css';\nimport './card.css';\n\
+         document.body.innerHTML = '<p class=\"title spinner\">x</p>';\n",
+    );
+    let tokens = ":root { --text-size: 1rem; }\n.title { font-size: var(--text-size); }\n";
+    write(root, "src/app.css", tokens);
+    write(root, "src/card.css", ".title { margin: 0; }\n");
+    git(root, &["init", "-b", "main"]);
+    commit_all(root, "base");
+    let block = "color: #112234; padding: 1px; margin: 2px; display: flex; \
+                 border: 1px solid red; background: blue;";
+    write(
+        root,
+        "src/app.css",
+        &format!(
+            "{tokens}.near {{ font-size: 15.75px; }}\n\
+             .spinner {{ animation: missing 1s; }}\n.card {{ {block} }}\n\
+             #a .b .c .d .e .f > .g {{ color: red !important; }}\n\
+             @keyframes never {{ from {{ opacity: 0 }} to {{ opacity: 1 }} }}\n"
+        ),
+    );
+    write(
+        root,
+        "src/card.css",
+        &format!(".title {{ margin: 0; }}\n.other {{ {block} }}\n"),
+    );
+}
+
+/// A committed project whose edit gives one finding for each audit rule.
+fn edited_project(root: &Path) {
+    let steps = |name: &str, last: usize| {
+        use std::fmt::Write as _;
+        let mut body = format!("export function {name}(input: number[]) {{\n");
+        for i in 0..14 {
+            let add = if i == 5 { last } else { i + 3 };
+            writeln!(
+                body,
+                "  const v{i} = input.map((x) => x * {i} + {add}).filter((y) => y > {i});"
+            )
+            .expect("write");
+        }
+        body.push_str(
+            "  return [v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13];\n}\n",
+        );
+        body
+    };
+    write(
+        root,
+        "package.json",
+        r#"{"name":"d","main":"src/index.ts","dependencies":{}}"#,
+    );
+    write(root, "src/a.ts", &steps("alpha", 8));
+    write(root, "src/b.ts", &steps("beta", 8));
+    let index =
+        "export * from './a';\nexport * from './b';\nexport const price = (n: number) => n * 2;\n";
+    write(root, "src/index.ts", index);
+    write(
+        root,
+        "src/index.test.ts",
+        "import { price } from './index';\nit('a', () => { expect(price(1)).toBe(2); });\n",
+    );
+    write(
+        root,
+        "prisma/schema.prisma",
+        "model User {\n  id Int @id\n  name String\n}\n",
+    );
+    git(root, &["init", "-b", "main"]);
+    commit_all(root, "base");
+    write(
+        root,
+        "prisma/migrations/1_drop/migration.sql",
+        "ALTER TABLE \"User\" DROP COLUMN \"name\";\n",
+    );
+    write(root, "src/a.ts", &steps("alpha", 9));
+    write(
+        root,
+        "src/index.ts",
+        &format!(
+            "{index}// @ts-ignore\nexport const z = price('x');\n\
+             export const m = process.env.NODE_ENV === 'test' ? 1 : 2;\n"
+        ),
+    );
+    write(
+        root,
+        "src/index.test.ts",
+        "import { price } from './index';\nit('a', () => { price(1); });\n",
+    );
+    write(
+        root,
+        "package.json",
+        r#"{"name":"d","main":"src/index.ts","dependencies":{"left-pad":"1.3.0"}}"#,
+    );
+}
+
+fn repository_cases() -> impl Iterator<Item = Case> {
+    FIXTURES.iter().map(|(fixture, commands, raised, rules)| {
+        let root = fixture_path(fixture);
+        let extra = std::fs::read_to_string(root.join(".fallowrc.json")).map_or_else(
+            |_| json!({}),
+            |text| serde_json::from_str(&text).expect("config"),
+        );
+        Case {
+            root,
+            commands,
+            raised: *raised,
+            rules,
+            extra,
+        }
+    })
+}
+
+/// Markers, a rule pack, a file length limit and a Prisma schema.
+fn local_cases(dir: &Path) -> [Case; 5] {
+    let local = dir.join("local");
+    write(
+        &local,
+        "package.json",
+        r#"{"name":"p","private":true,"main":"src/index.js"}"#,
+    );
+    write(
+        &local,
+        "src/index.js",
+        "console.log(Date.now());\n// fallow-ignore-start code-duplication\n\
+         // fallow-override-threshold-next-line max-bogus=3 -- reason\nexport function a() { return 1; }\n",
+    );
+    write(
+        &local,
+        "pack.json",
+        r#"{"version":1,"name":"p","rules":[{"id":"no-clock","kind":"banned-call","callees":["Date.now"]}]}"#,
+    );
+    let clone_marker = dir.join("clone-marker");
+    write(
+        &clone_marker,
+        "package.json",
+        r#"{"name":"m","private":true,"main":"src/index.js"}"#,
+    );
+    write(
+        &clone_marker,
+        "src/index.js",
+        "// fallow-ignore-next-line code-duplication -- kept\nconsole.log(1);\n",
+    );
+    let schema = dir.join("schema");
+    write(
+        &schema,
+        "package.json",
+        r#"{"name":"s","private":true,"main":"src/index.js"}"#,
+    );
+    write(
+        &schema,
+        "prisma/schema.prisma",
+        "model User {\n  id Int @id\n  email String\n}\n",
+    );
+    write(
+        &schema,
+        "src/index.js",
+        "export async function join(prisma, email) {\n  const user = await prisma.user.findFirst({ where: { email } });\n  if (user) return user;\n  return prisma.user.create({ data: { email } });\n}\n",
+    );
+    [
+        Case {
+            root: local.clone(),
+            commands: &[&["architecture"], BARE],
+            raised: Reported,
+            rules: &["policy-violation"],
+            extra: json!({ "rulePacks": ["local/pack.json"] }),
+        },
+        Case {
+            root: local.clone(),
+            commands: &[&["duplication"]],
+            raised: Works,
+            rules: &["invalid-suppression-marker"],
+            extra: json!({}),
+        },
+        Case {
+            root: local,
+            commands: &[&["health"]],
+            raised: Works,
+            rules: &["long-file", "invalid-threshold-override"],
+            extra: json!({ "health": { "maxFileLines": 2 } }),
+        },
+        // Only clone detection reads the override of this rule.
+        Case {
+            root: clone_marker,
+            commands: &[BARE],
+            raised: Works,
+            rules: &["stale-suppression"],
+            extra: json!({}),
+        },
+        Case {
+            root: schema,
+            commands: &[&["dead-code"], BARE],
+            raised: Works,
+            rules: &["missing-unique-constraint"],
+            extra: json!({}),
+        },
+    ]
+}
+
+/// Projects with a base commit and an edit.
+fn edited_cases(dir: &Path) -> [Case; 4] {
+    let edited = dir.join("edited");
+    edited_project(&edited);
+    let styled = dir.join("styled");
+    styled_project(&styled);
+    let case = |root: &Path, commands, raised, rules| Case {
+        root: root.to_path_buf(),
+        commands,
+        raised,
+        rules,
+        extra: json!({}),
+    };
+    // `health` does not report `css-token-drift`.
+    let css: &'static [&'static str] = &[
+        "css-token-drift",
+        "css-duplicate-block",
+        "css-selector-complexity",
+        "css-dead-surface",
+        "css-broken-reference",
+    ];
+    [
+        case(&styled, &[AUDIT], Reported, css),
+        case(&styled, &[HEALTH_CSS], Reported, &css[1..]),
+        case(&edited, &[&["duplication"]], Works, &["code-duplication"]),
+        case(
+            &edited,
+            &[AUDIT],
+            Works,
+            &[
+                "weakened-test",
+                "added-suppression",
+                "test-only-branch",
+                "added-dependency",
+                "diverged-clone-sibling",
+                "dropped-mapped-column",
+            ],
+        ),
+    ]
+}
+
+/// The engine tests compare this class with the code that sets the severity.
+fn is_project_level(rule: &str) -> bool {
+    let rules = serde_json::from_value(json!({ rule: "off" })).expect("rule");
+    !fallow_config::project_level_override_rules(&rules).is_empty()
+}
+
+/// The rules of `rules` that have a finding in the report, or in a section
+/// of a bare or an `audit` report.
+fn found(envelope: &Value, rules: &[&'static str]) -> Vec<&'static str> {
+    const LISTS: [&str; 6] = [
+        "/findings",
+        "/dead_code/findings",
+        "/architecture/findings",
+        "/duplication/findings",
+        "/health/findings",
+        "/diff_risk/findings",
+    ];
+    let reported = |rule: &str| {
+        LISTS
+            .iter()
+            .filter_map(|list| envelope.pointer(list)?.as_array())
+            .flatten()
+            .any(|finding| finding["rule"] == rule)
+    };
+    rules
+        .iter()
+        .copied()
+        .filter(|rule| reported(rule))
+        .collect()
+}
+
+/// Each rule runs on a fixture, so the class that decides the diagnostic
+/// cannot differ from what the override does (issue #7316).
 #[test]
-fn an_opt_in_flag_keeps_the_override_and_reports_no_entry() {
+fn the_entry_matches_what_a_raised_override_does_for_each_rule() {
+    let dir = tempfile::tempdir().expect("temporary directory");
+    let config_path = dir.path().join("config.json");
+    let mut tested: Vec<&str> = TESTED_ELSEWHERE.to_vec();
+    tested.extend(BASE_OFF_RULES.iter().map(|(rule, _)| *rule));
+    for Case {
+        root,
+        commands,
+        raised,
+        rules,
+        extra,
+    } in repository_cases()
+        .chain(local_cases(dir.path()))
+        .chain(edited_cases(dir.path()))
+    {
+        let report = |command: &[&str], top_level: &str, in_override: Option<&str>| -> Value {
+            let set = |severity: &str| -> serde_json::Map<String, Value> {
+                rules
+                    .iter()
+                    .map(|rule| ((*rule).to_owned(), json!(severity)))
+                    .collect()
+            };
+            let mut config = extra.clone();
+            for (rule, severity) in set(top_level) {
+                config["rules"][rule] = severity;
+            }
+            config["overrides"] = in_override.map_or_else(
+                || json!([]),
+                |severity| json!([{ "files": ["**/*"], "rules": set(severity) }]),
+            );
+            std::fs::write(&config_path, config.to_string()).expect("write config");
+            let config_arg = config_path.to_string_lossy();
+            let mut all = command.to_vec();
+            all.extend([
+                "--config",
+                config_arg.as_ref(),
+                "--no-cache",
+                "--format",
+                "json",
+                "--quiet",
+            ]);
+            serde_json::from_str(&run(&root, &all).stdout).expect("report")
+        };
+        let mut expected = rules.to_vec();
+        expected.sort_unstable();
+        for command in commands {
+            let name = format!("{} {command:?}", root.display());
+            assert_eq!(
+                found(&report(command, "warn", None), rules),
+                rules,
+                "control for {name}"
+            );
+
+            let result = report(command, "off", Some("error"));
+            let mut listed: Vec<String> = entries(&result)
+                .into_iter()
+                .map(|(rule, ..)| rule)
+                .collect();
+            listed.sort_unstable();
+            match raised {
+                Reported => {
+                    assert!(found(&result, rules).is_empty(), "{name}: {result}");
+                    // `health` carries no entry of this kind.
+                    if command.first() != Some(&"health") {
+                        assert_eq!(listed, expected, "{name}");
+                    }
+                }
+                Works => {
+                    assert_eq!(found(&result, rules), rules, "{name}");
+                    assert!(listed.is_empty(), "{name}: {listed:?}");
+                }
+            }
+        }
+        tested.extend(rules);
+    }
+
+    let untested: Vec<&str> = fallow_types::rules::RULES
+        .iter()
+        .filter(|row| !row.inventory && row.docs_category != "security")
+        .map(|row| row.code)
+        .filter(|rule| !tested.contains(rule) && !is_project_level(rule))
+        .collect();
+    assert!(untested.is_empty(), "add a fixture for {untested:?}");
+}
+
+/// An override that lowers a rule or repeats its top-level severity takes
+/// nothing from the user, so it gives no entry.
+#[test]
+fn a_lowered_or_repeated_severity_reports_no_entry() {
+    let dir = base_off_fixture();
+    let root = dir.path();
+    let set = |severity: &str| -> serde_json::Map<String, Value> {
+        fallow_types::rules::RULES
+            .iter()
+            .filter(|row| !row.inventory && !is_project_level(row.code))
+            .map(|row| (row.code.to_owned(), json!(severity)))
+            .collect()
+    };
+    for (top_level, in_override) in [
+        ("off", "off"),
+        ("warn", "warn"),
+        ("warn", "error"),
+        ("warn", "off"),
+    ] {
+        set_config(
+            root,
+            &json!({
+                "rules": set(top_level),
+                "overrides": [{ "files": ["src/**"], "rules": set(in_override) }],
+            }),
+        );
+        let envelope = json_run(root, &[]);
+        assert!(
+            entries(&envelope).is_empty(),
+            "{top_level} {in_override}: {envelope}"
+        );
+    }
+}
+
+/// A selection lets the path override apply only if the project left the rule enabled or unset.
+#[test]
+fn selection_respects_a_disabled_base_rule_even_with_a_positive_override() {
     let dir = base_off_fixture();
     let root = dir.path();
     for (rule, key, flag, severity) in [
         (
-            "private-type-leaks",
+            "private-type-leak",
             "private_type_leaks",
-            "--private-type-leaks",
+            "--only-rules=private-type-leak",
             "error",
         ),
         (
-            "deprecated-exports-in-use",
+            "deprecated-export-in-use",
             "deprecated_exports_in_use",
-            "--deprecated-exports-in-use",
+            "--only-rules=deprecated-export-in-use",
             "warn",
         ),
     ] {
@@ -543,15 +965,31 @@ fn an_opt_in_flag_keeps_the_override_and_reports_no_entry() {
             vec![entry(rule, "src/**", "base-rule-off")],
             "control for {flag}"
         );
-        let with_flag = json_run(root, &[flag]);
-        assert!(entries(&with_flag).is_empty(), "{flag}: {with_flag}");
-        let findings = with_flag[key].as_array().expect("findings");
-        assert_eq!(findings.len(), 1, "{flag}: {with_flag}");
+        let selected = json_run(root, &[flag]);
+        assert_eq!(count(&selected, key), 0, "{flag}: {selected}");
+        assert_eq!(entries(&selected), entries(&without_flag), "{flag}");
+        assert!(
+            selected["workspace_diagnostics"]
+                .as_array()
+                .expect("diagnostics")
+                .iter()
+                .any(|note| note["kind"] == "requested-rule-off" && note["rule"] == rule),
+            "{flag}: {selected}"
+        );
+
+        set_config(
+            root,
+            &json!({"overrides": [{ "files": ["src/**"], "rules": { rule: severity } }]}),
+        );
+        let unset = json_run(root, &[flag]);
+        assert!(entries(&unset).is_empty(), "{flag}: {unset}");
+        let findings = unset[key].as_array().expect("findings");
+        assert_eq!(findings.len(), 1, "{flag}: {unset}");
         assert_eq!(findings[0]["effective_severity"], severity, "{flag}");
     }
 }
 
-/// An override that does work reports nothing. The `duplicate-exports` row is
+/// An override that does work reports nothing. The `duplicate-export` row is
 /// the positive control in the same run.
 #[test]
 fn an_override_with_an_effect_reports_no_entry() {
@@ -560,42 +998,21 @@ fn an_override_with_an_effect_reports_no_entry() {
     set_config(
         root,
         &json!({
-            "rules": { "unused-exports": "error", "circular-dependencies": "error" },
+            "rules": { "unused-export": "error", "circular-dependency": "error" },
             "overrides": [{
                 "files": ["src/**"],
                 "rules": {
-                    "unused-exports": "off",
-                    "circular-dependencies": "off",
+                    "unused-export": "off",
+                    "circular-dependency": "off",
                     "package-cycle": "off",
-                    "duplicate-exports": "warn",
+                    "duplicate-export": "warn",
                 },
             }],
         }),
     );
     assert_eq!(
         entries(&json_run(root, &[])),
-        vec![entry("duplicate-exports", "src/**", "project-level")]
-    );
-}
-
-#[test]
-fn an_alias_key_reports_the_canonical_rule_name() {
-    let dir = issue_project();
-    let root = dir.path();
-    set_config(
-        root,
-        &json!({
-            "entry": ["src/index.js", "tools/*.js"],
-            "overrides": [override_off("dev-dependency-in-production", "tools/**")],
-        }),
-    );
-    assert_eq!(
-        entries(&json_run(root, &[])),
-        vec![entry(
-            "dev-dependencies-in-production",
-            "tools/**",
-            "project-level"
-        )]
+        vec![entry("duplicate-export", "src/**", "project-level")]
     );
 }
 
@@ -608,7 +1025,7 @@ fn equal_entries_report_once_and_keep_config_order() {
         &json!({
             "overrides": [
                 override_off("re-export-cycle", "src/**"),
-                override_off("duplicate-exports", "src/**"),
+                override_off("duplicate-export", "src/**"),
                 override_off("re-export-cycle", "src/**"),
                 override_off("re-export-cycle", "lib/**"),
             ],
@@ -618,9 +1035,30 @@ fn equal_entries_report_once_and_keep_config_order() {
         entries(&json_run(root, &[])),
         vec![
             entry("re-export-cycle", "src/**", "project-level"),
-            entry("duplicate-exports", "src/**", "project-level"),
+            entry("duplicate-export", "src/**", "project-level"),
             entry("re-export-cycle", "lib/**", "project-level"),
         ]
+    );
+}
+
+/// A `--lean` report keeps the first entry, so the order of the rules in one
+/// override decides which entry the reader sees.
+#[test]
+fn a_lean_report_keeps_the_dependency_entry_first() {
+    let dir = project_level_fixture();
+    let root = dir.path();
+    set_config(
+        root,
+        &json!({
+            "overrides": [{
+                "files": ["src/**"],
+                "rules": { "duplicate-export": "off", "type-only-dependency": "off" },
+            }],
+        }),
+    );
+    assert_eq!(
+        entries(&json_run(root, &["--lean"])),
+        vec![entry("type-only-dependency", "src/**", "project-level")]
     );
 }
 
@@ -632,22 +1070,22 @@ fn a_run_without_dependency_findings_omits_the_dependency_rows() {
         root,
         &json!({
             "overrides": [
-                override_off("unused-dependencies", "**"),
-                override_off("type-only-dependencies", "**"),
-                override_off("duplicate-exports", "**"),
+                override_off("unused-dependency", "**"),
+                override_off("type-only-dependency", "**"),
+                override_off("duplicate-export", "**"),
             ],
         }),
     );
     let all = [
-        entry("unused-dependencies", "**", "project-level"),
-        entry("type-only-dependencies", "**", "project-level"),
-        entry("duplicate-exports", "**", "project-level"),
+        entry("unused-dependency", "**", "project-level"),
+        entry("type-only-dependency", "**", "project-level"),
+        entry("duplicate-export", "**", "project-level"),
     ];
     assert_eq!(entries(&json_run(root, &[])), all);
     assert_eq!(entries(&json_run(root, &["--production"])), all);
-    assert_eq!(entries(&json_run(root, &["--unused-deps"])), all);
+    assert_eq!(entries(&json_run(root, &["--only-rules=unused-deps"])), all);
     assert_eq!(
-        entries(&json_run(root, &["--unused-exports"])),
+        entries(&json_run(root, &["--only-rules=unused-export"])),
         all[2..].to_vec()
     );
     assert_eq!(
@@ -656,40 +1094,11 @@ fn a_run_without_dependency_findings_omits_the_dependency_rows() {
     );
 }
 
-/// The old warning fired at config resolve, in every command. It must not
-/// print next to the new entry.
-#[test]
-fn the_old_config_warning_is_gone() {
-    let dir = project_level_fixture();
-    let root = dir.path();
-    set_config(
-        root,
-        &json!({
-            "overrides": [
-                override_off("duplicate-exports", "src/**"),
-                override_off("re-export-cycle", "src/**"),
-            ],
-        }),
-    );
-    let output = run(root, &["dead-code"]);
-    assert!(
-        !output.stderr.contains("is an inter-file rule"),
-        "{}",
-        output.stderr
-    );
-    let notes = output
-        .stderr
-        .lines()
-        .filter(|line| line.starts_with("Note: override rule had no effect"))
-        .count();
-    assert_eq!(notes, 2, "{}", output.stderr);
-}
-
-const RULE: &str = "duplicate-exports";
+const RULE: &str = "duplicate-export";
 const GLOB: &str = "src/**";
-const NOTE: &str = "Note: override rule had no effect: duplicate-exports for [src/**] \
+const NOTE: &str = "Note: override rule had no effect: duplicate-export for [src/**] \
      (project-level rule; add the file and export names to ignoreExports).";
-const MARKDOWN_LINE: &str = "- `duplicate-exports` for `src/**`: project-level rule; add the file \
+const MARKDOWN_LINE: &str = "- `duplicate-export` for `src/**`: project-level rule; add the file \
      and export names to ignoreExports";
 
 fn parity_project() -> tempfile::TempDir {
@@ -726,7 +1135,7 @@ fn assert_carried(output: &CommandOutput, format: &str, label: &str) {
     let any_note = output.stderr.contains("Note: override rule");
     match format {
         "json" => {
-            let envelope = parse_json(output);
+            let envelope = parse_analysis(output);
             let diagnostics = envelope
                 .pointer("/dead_code/workspace_diagnostics")
                 .or_else(|| envelope.get("workspace_diagnostics"))
@@ -741,7 +1150,7 @@ fn assert_carried(output: &CommandOutput, format: &str, label: &str) {
             assert!(!any_note, "{context}");
         }
         "sarif" => {
-            let sarif = parse_json(output);
+            let sarif = parse_analysis(output);
             let notification = sarif["runs"]
                 .as_array()
                 .expect("runs")
@@ -778,7 +1187,7 @@ fn assert_carried(output: &CommandOutput, format: &str, label: &str) {
             assert!(!any_note, "{context}");
         }
         "review-github" | "review-gitlab" => {
-            let envelope = parse_json(output);
+            let envelope = parse_analysis(output);
             let body = envelope["body"].as_str().unwrap_or_default();
             assert!(
                 body.contains("## Override rules with no effect"),
@@ -897,7 +1306,7 @@ fn the_entry_reaches_every_format_of_report_from() {
 /// The rendered Markdown of one format, from the review body or from stdout.
 fn rendered_markdown(output: &CommandOutput, format: &str) -> String {
     if format.starts_with("review-") {
-        let envelope = parse_json(output);
+        let envelope = parse_analysis(output);
         return envelope["body"].as_str().unwrap_or_default().to_owned();
     }
     output.stdout.clone()
@@ -914,7 +1323,7 @@ fn a_hostile_config_value_stays_in_one_code_span_in_every_markdown_format() {
 
     let saved = run_fallow_raw(&command_args("dead-code", &root, "json"));
     assert!(saved.stdout.contains("# injected"), "{}", saved.stdout);
-    let mut envelope = parse_json(&saved);
+    let mut envelope = parse_analysis(&saved);
     let saved_path = dir.path().join("saved.json");
     std::fs::write(&saved_path, &saved.stdout).expect("write saved envelope");
     let saved_path = saved_path.to_string_lossy().into_owned();

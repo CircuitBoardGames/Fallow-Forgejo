@@ -1,7 +1,6 @@
 #![allow(
-    clippy::unwrap_used,
     clippy::expect_used,
-    reason = "tests use unwrap and expect to keep fixture setup concise"
+    reason = "tests use expect to keep fixture setup concise"
 )]
 
 //! Server-subcommand dispatch for the multicall binary.
@@ -86,6 +85,65 @@ fn lsp_server_subcommand_completes_initialize_handshake() {
         response.contains("\"capabilities\""),
         "initialize reply must advertise capabilities: {response}"
     );
+}
+
+/// `fallow setup agent install` accepts the running binary as the MCP launcher only
+/// when `mcp-server --version` prints the MCP server version. The multicall
+/// build prints it, so the install must name the multicall binary with
+/// `mcp-server`, also when no other launcher exists.
+#[test]
+fn agent_install_resolves_the_multicall_binary_as_mcp_launcher() {
+    let scratch = std::env::temp_dir().join(format!(
+        "fallow-multicall-agent-install-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&scratch);
+    let root = scratch.join("project");
+    std::fs::create_dir_all(&root).expect("create scratch project");
+    std::fs::create_dir_all(scratch.join("home")).expect("create scratch home");
+    std::fs::write(root.join("package.json"), r#"{"name": "scratch"}"#)
+        .expect("write package.json");
+    // A copy in its own directory keeps a `fallow-mcp` of the same build
+    // directory off `PATH`; that launcher would be chosen first. The
+    // directory is outside the project, because a user-level launcher must
+    // not be a file of the project.
+    let bin_dir = scratch.join("bin");
+    std::fs::create_dir_all(&bin_dir).expect("create binary directory");
+    let source = std::path::Path::new(MULTICALL);
+    let multicall = bin_dir.join(source.file_name().expect("multicall file name"));
+    #[cfg(unix)]
+    fallow_engine::stub_executable::copy_stub_executable(source, &multicall);
+    #[cfg(not(unix))]
+    std::fs::copy(source, &multicall).expect("copy multicall binary");
+    let out = Command::new(&multicall)
+        .args([
+            "setup",
+            "agent",
+            "install",
+            "--dry-run",
+            "--harness",
+            "codex",
+        ])
+        .arg("--root")
+        .arg(&root)
+        .args(["--format", "json"])
+        .env("HOME", scratch.join("home"))
+        .env("PATH", &bin_dir)
+        .env("CLAUDECODE", "")
+        .env("CODEX_THREAD_ID", "")
+        .env("CURSOR_AGENT", "")
+        .output()
+        .expect("run agent install");
+    let _ = std::fs::remove_dir_all(&scratch);
+    let stdout = String::from_utf8(out.stdout).expect("utf8 stdout");
+    assert!(out.status.success(), "agent install failed: {stdout}");
+    assert!(
+        stdout.contains(r#""harness":"codex","step":"mcp","status":"written""#)
+            && stdout.contains("fallow-multicall")
+            && stdout.contains(" mcp-server\""),
+        "the multicall binary must be the MCP launcher: {stdout}"
+    );
+    assert!(!stdout.contains("mcp_entry_unavailable"), "{stdout}");
 }
 
 /// Read one `Content-Length` framed LSP message body from `reader`.

@@ -4,7 +4,7 @@ use super::common::{create_config, fixture_path};
 fn then_callback_makes_modules_reachable() {
     let root = fixture_path("dynamic-import-then");
     let config = create_config(root);
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    let results = crate::run(&config).expect("analysis should succeed");
 
     let unused_file_names: Vec<String> = results
         .unused_files
@@ -44,7 +44,7 @@ fn then_callback_makes_modules_reachable() {
 fn then_callback_credits_accessed_exports() {
     let root = fixture_path("dynamic-import-then");
     let config = create_config(root);
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    let results = crate::run(&config).expect("analysis should succeed");
 
     let unused_export_names: Vec<(&str, String)> = results
         .unused_exports
@@ -137,8 +137,11 @@ fn then_callback_credits_accessed_exports() {
         .iter()
         .map(|t| t.export.export_name.as_str())
         .collect();
+    // Only the signature of `startInspector` uses `InspectorOptions`, no file
+    // imports it, and the fixture emits no declarations, so its export is
+    // unused (issue #5280).
     assert!(
-        !unused_type_names.contains(&"InspectorOptions"),
-        "InspectorOptions is used by startInspector, unused types: {unused_type_names:?}"
+        unused_type_names.contains(&"InspectorOptions"),
+        "InspectorOptions needs no export, unused types: {unused_type_names:?}"
     );
 }

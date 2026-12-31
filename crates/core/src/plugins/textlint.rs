@@ -11,13 +11,15 @@
 //! `textlint` key of `package.json`, and a config that a
 //! `textlint --config <file>` script names.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(test)]
+use std::path::PathBuf;
 
 use fallow_extract::JsText;
 use oxc_ast::ast::{ArrayExpressionElement, Expression, ObjectExpression, ObjectPropertyKind};
 use rustc_hash::FxHashSet;
 
-use super::{Plugin, PluginResult, config_parser};
+use super::{Plugin, PluginResult, config_parser, module_request};
 
 const ENABLERS: &[&str] = &["textlint"];
 
@@ -72,12 +74,18 @@ impl Plugin for TextlintPlugin {
         Some("textlint")
     }
 
-    fn resolve_config(&self, config_path: &Path, source: &str, root: &Path) -> PluginResult {
+    fn resolve_config(
+        &self,
+        ast: &config_parser::ParsedConfigAst<'_, '_>,
+        root: &Path,
+    ) -> PluginResult {
+        let config_path = ast.path;
+        let source = ast.source;
         let mut result = PluginResult::default();
         let config = match config_format(config_path, source) {
-            ConfigFormat::Script(parse_path) => {
-                super::add_import_referenced_dependencies(&mut result, source, config_path);
-                extract_modules(source, &parse_path)
+            ConfigFormat::Script => {
+                super::add_import_referenced_dependencies(&mut result, ast);
+                extract_modules(ast)
             }
             ConfigFormat::Yaml => extract_yaml_modules(source),
         };
@@ -92,8 +100,10 @@ impl Plugin for TextlintPlugin {
             .chain(config.plugins.iter().map(|key| (ModuleKind::Plugin, key)));
         for (kind, key) in modules {
             match key {
-                ModuleKey::Name(name) if is_local(name) => {
-                    result.setup_files.push(resolve_local(config_dir, name));
+                ModuleKey::Name(name) if module_request::is_local_module_specifier(name) => {
+                    result
+                        .setup_files
+                        .push(module_request::resolve_local_module(config_dir, name));
                 }
                 ModuleKey::Name(name) => {
                     result
@@ -101,7 +111,9 @@ impl Plugin for TextlintPlugin {
                         .push(package_name(kind, name, &declared));
                 }
                 ModuleKey::Path(path) => {
-                    result.setup_files.push(resolve_local(config_dir, path));
+                    result
+                        .setup_files
+                        .push(module_request::resolve_local_module(config_dir, path));
                 }
             }
         }
@@ -112,18 +124,15 @@ impl Plugin for TextlintPlugin {
 
 /// The config format. An extensionless `.textlintrc` holds JSON or YAML.
 enum ConfigFormat {
-    /// Parsed with the JS parser, which takes the file extension of this path.
-    Script(PathBuf),
+    Script,
     Yaml,
 }
 
 fn config_format(config_path: &Path, source: &str) -> ConfigFormat {
     match config_path.extension().and_then(|ext| ext.to_str()) {
         Some("yml" | "yaml") => ConfigFormat::Yaml,
-        Some(_) => ConfigFormat::Script(config_path.to_path_buf()),
-        None if source.trim_start().starts_with('{') => {
-            ConfigFormat::Script(config_path.with_file_name(".textlintrc.json"))
-        }
+        Some(_) => ConfigFormat::Script,
+        None if source.trim_start().starts_with('{') => ConfigFormat::Script,
         None => ConfigFormat::Yaml,
     }
 }
@@ -152,19 +161,15 @@ struct TextlintModules {
     plugins: Vec<ModuleKey>,
 }
 
-fn extract_modules(source: &str, path: &Path) -> TextlintModules {
-    config_parser::extract_from_source(source, path, |program| {
+fn extract_modules(ast: &config_parser::ParsedConfigAst<'_, '_>) -> TextlintModules {
+    ast.read(|program| {
         let obj = config_parser::find_config_object(program)?;
         Some(TextlintModules {
             rules: config_parser::property_object(obj, "rules")
-                .map(|rules| object_keys(rules, true))
-                .unwrap_or_default(),
+                .map_or_default(|rules| object_keys(rules, true)),
             filters: config_parser::property_object(obj, "filters")
-                .map(|filters| object_keys(filters, false))
-                .unwrap_or_default(),
-            plugins: config_parser::property_expr(obj, "plugins")
-                .map(plugin_keys)
-                .unwrap_or_default(),
+                .map_or_default(|filters| object_keys(filters, false)),
+            plugins: config_parser::property_expr(obj, "plugins").map_or_default(plugin_keys),
         })
     })
     .unwrap_or_default()
@@ -185,16 +190,14 @@ fn extract_yaml_modules(source: &str) -> TextlintModules {
                 .map(|name| ModuleKey::Name(name.to_string()))
                 .collect();
         }
-        node.as_mapping()
-            .map(|mapping| {
-                mapping
-                    .iter()
-                    .filter(|(_, value)| !(skip_disabled && is_yaml_falsy(*value)))
-                    .filter_map(|(key, _)| key.as_str())
-                    .map(|name| ModuleKey::Name(name.to_string()))
-                    .collect()
-            })
-            .unwrap_or_default()
+        node.as_mapping().map_or_default(|mapping| {
+            mapping
+                .iter()
+                .filter(|(_, value)| !(skip_disabled && is_yaml_falsy(*value)))
+                .filter_map(|(key, _)| key.as_str())
+                .map(|name| ModuleKey::Name(name.to_string()))
+                .collect()
+        })
     };
     TextlintModules {
         rules: keys("rules", true),
@@ -254,33 +257,6 @@ fn is_falsy(expr: &Expression<'_>) -> bool {
     }
 }
 
-fn is_local(name: &str) -> bool {
-    name.starts_with('.') || Path::new(name).is_absolute()
-}
-
-/// Resolve a local module the way Node resolves a request: the file itself,
-/// the file with a source extension, then the index file of a directory.
-fn resolve_local(config_dir: &Path, value: &str) -> PathBuf {
-    let base = config_parser::lexical_normalize(&config_dir.join(value));
-    if base.is_file() {
-        return base;
-    }
-    let mut candidates = crate::discover::SOURCE_EXTENSIONS
-        .iter()
-        .map(|ext| {
-            let mut with_ext = base.clone().into_os_string();
-            with_ext.push(".");
-            with_ext.push(ext);
-            PathBuf::from(with_ext)
-        })
-        .chain(
-            crate::discover::SOURCE_EXTENSIONS
-                .iter()
-                .map(|ext| base.join(format!("index.{ext}"))),
-        );
-    candidates.find(|path| path.is_file()).unwrap_or(base)
-}
-
 /// The packages that the nearest `package.json` at or above the config
 /// directory declares. The search stops at the project root.
 fn declared_packages(config_dir: &Path, root: &Path) -> FxHashSet<String> {
@@ -289,11 +265,11 @@ fn declared_packages(config_dir: &Path, root: &Path) -> FxHashSet<String> {
         .ancestors()
         .take_while(|dir| dir.starts_with(root))
         .map(|dir| dir.join("package.json"))
-        .find(|path| path.is_file());
+        .find(|path| crate::discover::project_read::is_probed_file_if_cached(path));
     let Some(manifest) = manifest else {
         return declared;
     };
-    let Ok(content) = std::fs::read_to_string(&manifest) else {
+    let Some(content) = crate::discover::project_read::read_project_file(root, &manifest) else {
         return declared;
     };
     let Ok(json) = serde_json::from_str::<serde_json::Value>(&content) else {
@@ -467,7 +443,10 @@ mod tests {
             "filters": { "comments": true },
             "plugins": ["latex2e"]
         }"#;
-        let modules = extract_modules(source, Path::new("/p/.textlintrc.json"));
+        let modules =
+            config_parser::ParsedConfigAst::with(source, Path::new("/p/.textlintrc.json"), |ast| {
+                extract_modules(ast)
+            });
         assert_eq!(
             modules.rules,
             vec![
@@ -496,7 +475,10 @@ mod tests {
                 },
             };
         ";
-        let modules = extract_modules(source, Path::new("/p/.textlintrc.cjs"));
+        let modules =
+            config_parser::ParsedConfigAst::with(source, Path::new("/p/.textlintrc.cjs"), |ast| {
+                extract_modules(ast)
+            });
         assert_eq!(modules.rules.len(), 2);
         assert!(
             modules
@@ -511,7 +493,7 @@ mod tests {
         let rc = Path::new("/p/.textlintrc");
         assert!(matches!(
             config_format(rc, "{ \"rules\": {} }"),
-            ConfigFormat::Script(_)
+            ConfigFormat::Script
         ));
         assert!(matches!(
             config_format(rc, "rules:\n  no-todo: true\n"),
@@ -521,7 +503,7 @@ mod tests {
 
     #[test]
     fn yaml_config_credits_enabled_modules() {
-        let result = TextlintPlugin.resolve_config(
+        let result = TextlintPlugin.resolve_fixture(
             Path::new("/project/.textlintrc.yml"),
             "rules:\n  no-todo: true\n  max-ten: false\n  ./rules/local.js: true\nfilters:\n  comments: true\nplugins:\n  - markdown\n",
             Path::new("/project"),
@@ -542,7 +524,7 @@ mod tests {
 
     #[test]
     fn malformed_yaml_config_is_empty() {
-        let result = TextlintPlugin.resolve_config(
+        let result = TextlintPlugin.resolve_fixture(
             Path::new("/project/.textlintrc.yaml"),
             "rules: [unclosed",
             Path::new("/project"),
@@ -552,7 +534,7 @@ mod tests {
 
     #[test]
     fn local_rule_name_is_a_setup_file() {
-        let result = TextlintPlugin.resolve_config(
+        let result = TextlintPlugin.resolve_fixture(
             Path::new("/project/.textlintrc.json"),
             r#"{ "rules": { "./rules/local.js": true } }"#,
             Path::new("/project"),

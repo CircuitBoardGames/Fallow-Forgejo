@@ -15,14 +15,52 @@
 #
 # callee_patterns are segment-aware (not substring): `fetch` matches `fetch`,
 # not `myfetch`. A leading `*.` segment matches any object: `*.innerHTML`
-# matches `el.innerHTML` and `this.node.innerHTML`. sink_shape is one of:
+# matches `el.innerHTML` and `this.node.innerHTML`. Optional
+# `excluded_callee_patterns` uses the same pattern grammar (plus trailing `.*`
+# prefixes, and strips leading `globalThis.` / `window.` / `self.` prefixes) to
+# keep known non-target APIs off a broad wildcard row. sink_shape is one of:
 # call | member-call | member-assign | tagged-template | jsx-attr |
 # new-expression.
+#
+# The extractor reads every call and `new` expression through one canonical
+# call (crates/extract/src/visitor/canonical_call.rs). A callee path keeps a
+# `this` root and a call-result segment with a `()` suffix, so `*.html`
+# matches `$("#p").html(x)` (path `$().html`) and `*.bypassSecurityTrustHtml`
+# matches `this.sanitizer.bypassSecurityTrustHtml(x)`.
+#
+# Optional `forms` says which call forms a call row accepts: `call`, `new`, or
+# both. Unset means the form of sink_shape (`new` for new-expression rows,
+# `call` for the others). The callee pattern alone tells a bare call from a
+# member call.
+#
+# Optional `this_receiver = true` lets a call of a member of `this` itself
+# (`this.whereRaw(x)`) match the row. A class method of that name runs code of
+# the class or of its base in most cases, so only rows with a method name that
+# belongs to a library set it. A member of a field (`this.db.query(x)`) matches
+# every row.
+#
+# Optional `arguments` says which argument positions the row reads: `index`
+# (only arg_index, the default), `variadic` (arg_index and every later
+# position), or `any-non-literal` (every non-literal argument, for log calls
+# with a leading label). A row that reads several positions reports at most
+# one candidate per call.
+#
+# crates/core/tests/integration_test/security_shape_matrix.rs generates each
+# equivalent form of every call row and checks that each accepted form gives
+# the same candidate.
+# `effect` classifies the call for `banned-effect` rules in rule packs. That
+# check reads only the callee, not the untrusted source. So a row for a call
+# that only builds a value (`*.repeat`, `RegExp`, `Buffer.alloc`) has the effect
+# `pure`, also when untrusted input can make the call expensive.
+#
 # Optional import_provenance narrows a matcher to bindings traceable to a
 # specific import source (trades one FN for fewer FPs on same-named locals).
 # When import_provenance is set and the module has no matching import, the
 # matcher is skipped (the one place we trade a potential false-negative for
 # false-positive reduction on same-named locals).
+# When a named import from the provenance source binds the callee under an
+# alias (`import { redirect as go }`), callee_patterns match the exported name
+# (`redirect`), and the evidence {callee} keeps the written name (`go`).
 #
 # Optional `enabler` gates a row on the ACTIVE FRAMEWORK (issue #861): a package
 # name that must appear in the project's declared dependency set for the row to
@@ -67,12 +105,14 @@
 # object_missing_or_false fires when any listed object option is missing or
 # boolean false. Optional object_missing fires when any listed object key is
 # absent, but only when the extractor proved the object key list is complete.
+# Optional options_may_enable matches unless the extractor proved that each
+# listed call option is absent or boolean false (the `shell` option of
+# `child_process.spawn`).
+# Optional options_enabled is the strict form: it matches only when the
+# extractor read a complete options object literal in which a listed option is
+# `true` or a non-empty string.
 # Optional context_keywords matches zero-arg sinks that were captured only
 # because the surrounding variable or property name is security sensitive.
-#
-# Optional variadic = true makes a row also match every argument after
-# arg_index (for example each `path.join` segment). A variadic row reports at
-# most one candidate per call.
 #
 # Multiple [[matcher]] rows may share an `id` (e.g. dangerous-html spans three
 # shapes). Uniqueness is keyed on the full row (id + sink_shape +
@@ -96,6 +136,7 @@ title = "Dangerous HTML sink"
 effect = "dom"
 sink_shape = "member-call"
 callee_patterns = ["*.insertAdjacentHTML"]
+this_receiver = true
 arg_index = 1
 evidence_template = "Non-literal HTML passed to {callee}(). Candidate for verification: confirm the markup is not attacker-controlled or is sanitized."
 
@@ -108,6 +149,7 @@ title = "Dangerous HTML sink"
 effect = "dom"
 sink_shape = "member-call"
 callee_patterns = ["*.createContextualFragment"]
+this_receiver = true
 arg_index = 0
 evidence_template = "Non-literal HTML passed to {callee}(). Candidate for verification: confirm the markup is not attacker-controlled or is sanitized."
 
@@ -159,6 +201,7 @@ cwe = 79
 title = "Template escape bypass sink"
 effect = "dom"
 sink_shape = "member-call"
+forms = ["call", "new"]
 callee_patterns = ["*.SafeString"]
 arg_index = 0
 evidence_template = "Non-literal value wrapped by {callee}() (marks the string as pre-escaped). Candidate for verification: confirm the value is sanitized before bypassing the template engine's HTML escaping."
@@ -170,7 +213,7 @@ cwe = 78
 title = "OS command injection sink"
 effect = "shell"
 sink_shape = "member-call"
-callee_patterns = ["child_process.exec", "child_process.execSync", "child_process.spawn", "child_process.spawnSync"]
+callee_patterns = ["child_process.exec", "child_process.execSync"]
 arg_index = 0
 import_provenance = "node:child_process"
 evidence_template = "Non-literal command passed to {callee}(). Candidate for verification: confirm the command/args are not attacker-controlled (prefer the array-arg spawn form)."
@@ -181,10 +224,37 @@ cwe = 78
 title = "OS command injection sink"
 effect = "shell"
 sink_shape = "member-call"
-callee_patterns = ["node:child_process.exec", "node:child_process.execSync", "node:child_process.spawn", "node:child_process.spawnSync"]
+callee_patterns = ["node:child_process.exec", "node:child_process.execSync"]
 arg_index = 0
 import_provenance = "node:child_process"
 evidence_template = "Non-literal command passed to {callee}(). Candidate for verification: confirm the command/args are not attacker-controlled."
+
+# `spawn` runs a shell only when its `shell` option is set. These rows match
+# when the options can set `shell`. The execFile rows below take a `spawn`
+# without a shell. The order matters: the first row that matches wins.
+[[matcher]]
+id = "command-injection"
+cwe = 78
+title = "OS command injection sink"
+effect = "shell"
+sink_shape = "member-call"
+callee_patterns = ["child_process.spawn", "child_process.spawnSync"]
+arg_index = 0
+import_provenance = "node:child_process"
+options_may_enable = ["shell"]
+evidence_template = "Non-literal command passed to {callee}(), and the options can enable a shell. Candidate for verification: confirm the command/args are not attacker-controlled (drop the shell option)."
+
+[[matcher]]
+id = "command-injection"
+cwe = 78
+title = "OS command injection sink"
+effect = "shell"
+sink_shape = "member-call"
+callee_patterns = ["node:child_process.spawn", "node:child_process.spawnSync"]
+arg_index = 0
+import_provenance = "node:child_process"
+options_may_enable = ["shell"]
+evidence_template = "Non-literal command passed to {callee}(), and the options can enable a shell. Candidate for verification: confirm the command/args are not attacker-controlled (drop the shell option)."
 
 [[matcher]]
 id = "command-injection"
@@ -197,15 +267,47 @@ arg_index = 0
 import_provenance = "shelljs"
 evidence_template = "Non-literal command passed to {callee}(). Candidate for verification: confirm the command/args are not attacker-controlled."
 
-# `execFile` runs no shell, and tooling code runs computed binary paths all the
-# time. These rows therefore need untrusted input in the argument or module.
+# With `shell: true` (or a shell path), Node joins the command and the
+# argument array into one shell command line, so the shell also parses each
+# argument. These rows read the argument array (position 1) and need proof:
+# a complete options object literal that turns the shell on, and untrusted
+# input in the array.
 [[matcher]]
 id = "command-injection"
 cwe = 78
 title = "OS command injection sink"
 effect = "shell"
 sink_shape = "member-call"
-callee_patterns = ["child_process.execFile", "child_process.execFileSync"]
+callee_patterns = ["child_process.execFile", "child_process.execFileSync", "child_process.spawn", "child_process.spawnSync"]
+arg_index = 1
+import_provenance = "node:child_process"
+options_enabled = ["shell"]
+requires_source = true
+evidence_template = "Untrusted argument passed to {callee}() with the shell option on. Candidate for verification: the shell parses each argument, so drop the shell option or escape the arguments."
+
+[[matcher]]
+id = "command-injection"
+cwe = 78
+title = "OS command injection sink"
+effect = "shell"
+sink_shape = "member-call"
+callee_patterns = ["node:child_process.execFile", "node:child_process.execFileSync", "node:child_process.spawn", "node:child_process.spawnSync"]
+arg_index = 1
+import_provenance = "node:child_process"
+options_enabled = ["shell"]
+requires_source = true
+evidence_template = "Untrusted argument passed to {callee}() with the shell option on. Candidate for verification: the shell parses each argument, so drop the shell option or escape the arguments."
+
+# `execFile`, and `spawn` without the `shell` option, run no shell. Tooling
+# code runs computed binary paths all the time. These rows therefore need
+# untrusted input in the argument or module.
+[[matcher]]
+id = "command-injection"
+cwe = 78
+title = "OS command injection sink"
+effect = "shell"
+sink_shape = "member-call"
+callee_patterns = ["child_process.execFile", "child_process.execFileSync", "child_process.spawn", "child_process.spawnSync"]
 arg_index = 0
 import_provenance = "node:child_process"
 requires_module_source = true
@@ -218,7 +320,7 @@ cwe = 78
 title = "OS command injection sink"
 effect = "shell"
 sink_shape = "member-call"
-callee_patterns = ["node:child_process.execFile", "node:child_process.execFileSync"]
+callee_patterns = ["node:child_process.execFile", "node:child_process.execFileSync", "node:child_process.spawn", "node:child_process.spawnSync"]
 arg_index = 0
 import_provenance = "node:child_process"
 requires_module_source = true
@@ -364,7 +466,7 @@ evidence_template = "Non-literal code assigned to {callee} (the browser runs it 
 id = "dynamic-regex"
 cwe = 1333
 title = "Dynamic regular expression sink"
-effect = "process"
+effect = "pure"
 sink_shape = "call"
 callee_patterns = ["RegExp"]
 arg_index = 0
@@ -375,7 +477,7 @@ evidence_template = "Non-literal pattern passed to {callee}(). Candidate for ver
 id = "dynamic-regex"
 cwe = 1333
 title = "Dynamic regular expression sink"
-effect = "process"
+effect = "pure"
 sink_shape = "new-expression"
 callee_patterns = ["RegExp"]
 arg_index = 0
@@ -386,7 +488,7 @@ evidence_template = "Non-literal pattern passed to new {callee}(). Candidate for
 id = "redos-regex"
 cwe = 1333
 title = "ReDoS regex sink"
-effect = "process"
+effect = "pure"
 sink_shape = "member-call"
 callee_patterns = ["RegExp.redos"]
 arg_index = 0
@@ -398,7 +500,7 @@ evidence_template = "Risky regex pattern fragment `{regex}` is applied to untrus
 id = "resource-amplification"
 cwe = 400
 title = "Resource amplification sink"
-effect = "process"
+effect = "pure"
 sink_shape = "call"
 callee_patterns = ["Array"]
 arg_index = 0
@@ -409,7 +511,7 @@ evidence_template = "Untrusted size reaches {callee}(). Candidate for verificati
 id = "resource-amplification"
 cwe = 400
 title = "Resource amplification sink"
-effect = "process"
+effect = "pure"
 sink_shape = "new-expression"
 callee_patterns = ["Array"]
 arg_index = 0
@@ -420,7 +522,7 @@ evidence_template = "Untrusted size reaches new {callee}(). Candidate for verifi
 id = "resource-amplification"
 cwe = 400
 title = "Resource amplification sink"
-effect = "process"
+effect = "pure"
 sink_shape = "member-call"
 callee_patterns = ["Buffer.alloc", "Buffer.allocUnsafe", "Buffer.allocUnsafeSlow", "*.repeat", "*.padStart", "*.padEnd"]
 arg_index = 0
@@ -456,6 +558,18 @@ title = "SQL injection sink"
 effect = "database"
 sink_shape = "member-call"
 callee_patterns = ["*.query", "*.execute"]
+excluded_callee_patterns = [
+  "chrome.tabs.query",
+  "chrome.tabGroups.query",
+  "browser.tabs.query",
+  "browser.tabGroups.query",
+  "navigator.permissions.query",
+  "navigator.locks.query",
+  "webextension-polyfill.tabs.query",
+  "webextension-polyfill.tabGroups.query",
+  "wxt/browser.browser.tabs.query",
+  "wxt/browser.browser.tabGroups.query",
+]
 arg_index = 0
 arg_kinds = ["concat", "template-with-subst"]
 evidence_template = "Non-literal SQL ({callee}() called with a string concatenation or interpolated template). Candidate for verification: confirm the query uses parameterized bindings, not string building, for untrusted input."
@@ -478,6 +592,7 @@ callee_patterns = [
   "sequelize.literal",
   "Sequelize.literal",
 ]
+this_receiver = true
 arg_index = 0
 evidence_template = "Non-literal value passed to {callee}(). Candidate for verification: raw SQL escape hatches bypass parameterization; confirm the fragment is not attacker-controlled."
 
@@ -629,7 +744,7 @@ effect = "storage"
 sink_shape = "member-call"
 callee_patterns = ["path.join", "path.resolve"]
 arg_index = 0
-variadic = true
+arguments = "variadic"
 import_provenance = "node:path"
 requires_module_source = true
 ignored_source_kinds = ["process-argv"]
@@ -1297,7 +1412,7 @@ evidence_template = "Deprecated {callee}() (single-pass MD5 key derivation, no I
 id = "unsafe-buffer-alloc"
 cwe = 1188
 title = "Unsafe Buffer allocation sink"
-effect = "process"
+effect = "pure"
 sink_shape = "member-call"
 callee_patterns = ["Buffer.allocUnsafe", "Buffer.allocUnsafeSlow"]
 arg_index = 0
@@ -1386,6 +1501,97 @@ arg_index = 0
 import_provenance = "next/navigation"
 enabler = "next"
 evidence_template = "Non-literal target passed to Next.js {callee}(). Candidate for verification: confirm the redirect target is a relative path or allowlisted host, not attacker-controlled."
+
+# ── React Router: redirect() / redirectDocument() / replace() (CWE-601) ─────
+# Each helper builds a redirect Response with a Location header and accepts an
+# absolute URL, so a non-literal target in a loader or an action is an
+# open-redirect candidate. The callee must be the binding of an import from
+# react-router (a binding-trace row), so a local `redirect` or `replace` stays
+# out even in a module that imports another react-router export. One row per
+# enabler: the `react-router` runtime package, `@react-router/dev`, which also
+# enables the React Router plugin, or `react-router-dom`, which exports the
+# same helpers in version 6 and re-exports `react-router` in version 7.
+# Remix v2 (`@remix-run/*`) is the predecessor of React Router 7 and has no row
+# here. Remix 3 is a separate framework with its own rows below.
+[[matcher]]
+id = "react-router-open-redirect"
+cwe = 601
+title = "React Router open redirect sink"
+effect = "network"
+sink_shape = "call"
+callee_patterns = ["redirect", "redirectDocument", "replace"]
+arg_index = 0
+import_provenance = "react-router"
+enabler = "react-router"
+evidence_template = "Non-literal target passed to React Router {callee}(). Candidate for verification: confirm the redirect target is a relative path or allowlisted host, not attacker-controlled."
+
+[[matcher]]
+id = "react-router-open-redirect"
+cwe = 601
+title = "React Router open redirect sink"
+effect = "network"
+sink_shape = "call"
+callee_patterns = ["redirect", "redirectDocument", "replace"]
+arg_index = 0
+import_provenance = "react-router"
+enabler = "@react-router/dev"
+evidence_template = "Non-literal target passed to React Router {callee}(). Candidate for verification: confirm the redirect target is a relative path or allowlisted host, not attacker-controlled."
+
+[[matcher]]
+id = "react-router-open-redirect"
+cwe = 601
+title = "React Router open redirect sink"
+effect = "network"
+sink_shape = "call"
+callee_patterns = ["redirect", "redirectDocument", "replace"]
+arg_index = 0
+import_provenance = "react-router-dom"
+enabler = "react-router-dom"
+evidence_template = "Non-literal target passed to React Router {callee}(). Candidate for verification: confirm the redirect target is a relative path or allowlisted host, not attacker-controlled."
+
+# ── Remix 3: redirect() / createRedirectResponse() (CWE-601) ────────────────
+# Remix 3 exports `createRedirectResponse`, also as `redirect`, from
+# `@remix-run/response/redirect`; `remix/response/redirect` re-exports it. The
+# helper builds a redirect Response from its first argument, so a non-literal
+# target is an open-redirect candidate. Binding-trace rows, like the React
+# Router rows. The `remix` package depends on `@remix-run/response`, so a
+# `remix` project can import from either module.
+
+[[matcher]]
+id = "remix-open-redirect"
+cwe = 601
+title = "Remix open redirect sink"
+effect = "network"
+sink_shape = "call"
+callee_patterns = ["redirect", "createRedirectResponse"]
+arg_index = 0
+import_provenance = "remix/response/redirect"
+enabler = "remix"
+evidence_template = "Non-literal target passed to Remix {callee}(). Candidate for verification: confirm the redirect target is a relative path or allowlisted host, not attacker-controlled."
+
+[[matcher]]
+id = "remix-open-redirect"
+cwe = 601
+title = "Remix open redirect sink"
+effect = "network"
+sink_shape = "call"
+callee_patterns = ["redirect", "createRedirectResponse"]
+arg_index = 0
+import_provenance = "@remix-run/response/redirect"
+enabler = "remix"
+evidence_template = "Non-literal target passed to Remix {callee}(). Candidate for verification: confirm the redirect target is a relative path or allowlisted host, not attacker-controlled."
+
+[[matcher]]
+id = "remix-open-redirect"
+cwe = 601
+title = "Remix open redirect sink"
+effect = "network"
+sink_shape = "call"
+callee_patterns = ["redirect", "createRedirectResponse"]
+arg_index = 0
+import_provenance = "@remix-run/response/redirect"
+enabler = "@remix-run/response"
+evidence_template = "Non-literal target passed to Remix {callee}(). Candidate for verification: confirm the redirect target is a relative path or allowlisted host, not attacker-controlled."
 
 # ── DOM: document.write / document.writeln (CWE-79) ─────────────────────────
 # A global DOM sink (no framework enabler): document.write of a non-literal value
@@ -1523,6 +1729,8 @@ title = "HTTP request input"
 # `knex.query`) no longer classify their module as an untrusted source. A
 # missed source on a non-standard request var name is the cheap error here; a
 # false DB-client source is the expensive one (#885 doctrine).
+# `is_request_read` in the extract crate has the names of this row and of the
+# `*.url` row below, for the reads behind `?.`. Change them together.
 path_patterns = ["*.query", "*.params", "*.body"]
 receiver_allowlist = ["req", "request", "ctx", "context", "event"]
 
@@ -1637,6 +1845,12 @@ id = "trpc-procedure-input"
 title = "tRPC procedure input"
 enabler = "@trpc/server"
 path_patterns = ["trpc.input"]
+
+[[source]]
+id = "orpc-procedure-input"
+title = "oRPC procedure input"
+enabler = "@orpc/server"
+path_patterns = ["orpc.input"]
 
 [[source]]
 id = "webhook-raw-body"
@@ -1880,6 +2094,7 @@ callee_patterns = [
   "*.log.debug",
 ]
 arg_index = 0
+arguments = "any-non-literal"
 requires_source = true
 secret_sources = true
 evidence_template = "Source-backed value passed to {callee}(). Candidate for verification: confirm no secret or PII reaches logs, observability pipelines, or telemetry."

@@ -13,16 +13,14 @@
 //! `ignorePatterns` exception that traverses it (issue #2452), with no duplicate on a second
 //! analysis of the same root. Traversal itself is unchanged.
 
-use std::path::Path;
-
 use fallow_config::{WorkspaceDiagnostic, WorkspaceDiagnosticKind};
 
 use super::common::{create_config, fixture_path};
 
 const FIXTURE: &str = "hidden-dir-allowlist";
 
-fn skip_diagnostics(root: &Path) -> Vec<WorkspaceDiagnostic> {
-    fallow_config::workspace_diagnostics_for(root)
+fn skip_diagnostics(config: &fallow_config::ResolvedConfig) -> Vec<WorkspaceDiagnostic> {
+    fallow_config::workspace_diagnostics_for(config)
         .into_iter()
         .filter(|diagnostic| {
             matches!(
@@ -38,9 +36,9 @@ fn skipped_source_dotdir_is_reported_once_with_both_real_remedies() {
     let root = fixture_path(FIXTURE);
     let config = create_config(root.clone());
 
-    let _ = fallow_core::analyze(&config).expect("analysis should succeed");
+    let _ = crate::run(&config).expect("analysis should succeed");
 
-    let diagnostics = skip_diagnostics(&root);
+    let diagnostics = skip_diagnostics(&config);
     assert_eq!(
         diagnostics.len(),
         1,
@@ -74,9 +72,9 @@ fn skipped_source_dotdir_is_reported_once_with_both_real_remedies() {
 
     // Watch-mode and combined-mode reruns analyze the same root again; the
     // registry must keep a single entry.
-    let _ = fallow_core::analyze(&config).expect("second analysis should succeed");
+    let _ = crate::run(&config).expect("second analysis should succeed");
     assert_eq!(
-        skip_diagnostics(&root).len(),
+        skip_diagnostics(&config).len(),
         1,
         "a repeat walk replaces its own source-discovery set instead of stacking"
     );

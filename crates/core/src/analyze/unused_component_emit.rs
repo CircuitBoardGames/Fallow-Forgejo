@@ -9,6 +9,10 @@
 //! it, applies the dep gate and the whole-file abstain ladder, and emits one
 //! finding per genuinely-unused event.
 //!
+//! A write of a VueUse `useVModel` / `useVModels` ref also marks its
+//! `update:<key>` event as used, because the ref setter emits the event (see
+//! `sfc_use_vmodel` in the extract crate).
+//!
 //! Abstain ladder (each abstains the WHOLE file's emit findings):
 //! - not `<script setup>`: no `component_emits` harvested (the field is empty).
 //! - `has_unharvestable_emits`: a type-reference `defineEmits<MyEmits>()` arg, a
@@ -52,7 +56,7 @@ pub fn find_unused_component_emits(
         modules.iter().map(|m| (m.file_id, m)).collect();
 
     let mut findings = Vec::new();
-    for node in &graph.modules {
+    for node in graph.modules() {
         if !node.is_reachable() {
             continue;
         }
@@ -65,7 +69,7 @@ pub fn find_unused_component_emits(
         collect_module_unused_component_emits(node, module, line_offsets_by_file, &mut findings);
     }
 
-    findings.sort_by(|a, b| {
+    fallow_types::sort_rows(&mut findings, |a, b| {
         a.path
             .cmp(&b.path)
             .then(a.line.cmp(&b.line))
@@ -80,12 +84,12 @@ fn collect_module_unused_component_emits(
     line_offsets_by_file: &LineOffsetsMap<'_>,
     findings: &mut Vec<UnusedComponentEmit>,
 ) {
-    if module.component_emits.is_empty() || component_abstains_emits(module) {
+    if module.component_emits().is_empty() || component_abstains_emits(module) {
         return;
     }
 
     let component_name = component_name_for(&node.path);
-    for emit in &module.component_emits {
+    for emit in module.component_emits() {
         if emit.used {
             continue;
         }
@@ -103,10 +107,10 @@ fn collect_module_unused_component_emits(
 
 fn component_abstains_emits(module: &ModuleInfo) -> bool {
     // Any signal that an event could be emitted indirectly skips the file.
-    module.has_unharvestable_emits
-        || module.has_dynamic_emit
-        || module.has_emit_whole_object_use
-        || module.has_define_model
+    module.has_unharvestable_emits()
+        || module.has_dynamic_emit()
+        || module.has_emit_whole_object_use()
+        || module.has_define_model()
 }
 
 /// Whether the path is a Vue SFC (`.vue`).

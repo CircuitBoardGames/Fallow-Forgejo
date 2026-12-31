@@ -21,15 +21,13 @@
 //! - Astro frontmatter: an exported declaration. The compiler moves it out of
 //!   the render function.
 
-use std::collections::BTreeSet;
-
 use oxc_ast::ast::{CallExpression, Expression, Program, Statement, VariableDeclarator};
 use oxc_ast_visit::{Visit, walk};
 use oxc_span::GetSpan;
 
 use crate::{
-    Instrumented, MutantId, MutationError, MutationOptions, SourceKind, SpliceMap, SpliceSegment,
-    TextInput, instrument_text, line_column, line_starts,
+    Instrumented, Mutant, MutationError, MutationOptions, SkippedMutant, SourceKind, SpliceMap,
+    SpliceSegment, TextInput, instrument_text, line_column, line_starts,
 };
 
 /// The role of a script block in a component file.
@@ -91,11 +89,14 @@ pub fn instrument_blocks(
     let ordered = valid_blocks(source, blocks);
     let module_scope = ordered.iter().any(|block| block.role.is_module_scope());
     let starts = line_starts(source);
-    let mut seen_ids: BTreeSet<MutantId> = BTreeSet::new();
+    let mut table = crate::id::IdTable::default();
     let mut output = Instrumented {
         mutants: Vec::new(),
+        skipped: Vec::new(),
         code: String::with_capacity(source.len() * 2),
         map: SpliceMap::default(),
+        reverts_skipped: Vec::new(),
+        revert_bases: std::collections::BTreeMap::new(),
     };
     let mut cursor = 0;
     for block in ordered {
@@ -107,6 +108,7 @@ pub fn instrument_blocks(
             kind: block.kind,
             role: Some(block.role),
             prelude: !module_scope || block.role.is_module_scope(),
+            probe: None,
         };
         let local_options = MutationOptions {
             operators: options.operators.clone(),
@@ -114,13 +116,21 @@ pub fn instrument_blocks(
                 .ranges
                 .as_ref()
                 .map(|ranges| local_ranges(ranges, block.span)),
+            record_exports: false,
+            observe: false,
+            excluded: options.excluded.clone(),
+            requested: options.requested.clone(),
+            base_source: None,
+            authored: Vec::new(),
+            server_fn_imports: options.server_fn_imports.clone(),
         };
-        let result = instrument_text(&input, &local_options, &mut seen_ids)?;
+        let (result, _) = instrument_text(&input, &local_options, &mut table, start)?;
         append_block(result, start, &starts, &mut output)?;
         cursor = end;
     }
     copy_original(source, (cursor, source.len() as u32), &mut output);
     output.mutants.sort_by_key(|mutant| mutant.span);
+    output.skipped.sort_by_key(|entry| entry.mutant.span);
     if u32::try_from(output.code.len()).is_err() {
         return Err(MutationError::TooLarge);
     }
@@ -194,14 +204,23 @@ fn append_block(
             len: segment.len,
         }));
     output.code.push_str(&block.code);
-    for mut mutant in block.mutants {
+    let to_file = |mut mutant: Mutant| {
         mutant.span = (mutant.span.0 + start, mutant.span.1 + start);
         (mutant.line, mutant.column) = line_column(starts, mutant.span.0);
         if let Some(function) = &mut mutant.enclosing_function {
             function.span = (function.span.0 + start, function.span.1 + start);
         }
-        output.mutants.push(mutant);
-    }
+        mutant
+    };
+    output
+        .mutants
+        .extend(block.mutants.into_iter().map(to_file));
+    output
+        .skipped
+        .extend(block.skipped.into_iter().map(|entry| SkippedMutant {
+            mutant: to_file(entry.mutant),
+            ..entry
+        }));
     Ok(())
 }
 

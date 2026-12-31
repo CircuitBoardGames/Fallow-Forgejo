@@ -1,4 +1,4 @@
-//! `fallow audit --brief` (alias `fallow review`): a deterministic rendering
+//! `fallow audit --brief`: a deterministic rendering
 //! mode layered over the existing audit analysis.
 //!
 //! The brief answers "where do I look?" rather than "will CI block this?". It
@@ -14,594 +14,38 @@
 
 use std::process::ExitCode;
 
+use fallow_config::OutputFormat;
+
 pub use fallow_output::{
-    CoordinationGapFact, DiffTriage, GraphFacts, ImpactClosureFacts, PartitionFacts,
-    ReviewBriefSchemaVersion, ReviewBriefSubtractSections, ReviewDeltas, ReviewEffort,
-    ReviewUnitFact, RiskClass,
+    CoordinationGapFact, ImpactClosureFacts, PartitionFacts, ReviewBriefSchemaVersion,
+    ReviewBriefSubtractSections, ReviewDeltas, ReviewEffort, RiskClass,
 };
-use fallow_types::results::AnalysisResults;
-use rustc_hash::{FxHashMap, FxHashSet};
+
+use rustc_hash::FxHashMap;
 
 use crate::audit::AuditResult;
-use crate::report::sink::outln;
+use crate::report::sink::{etextln, outln, textln};
 
 pub type ReviewBriefOutput = fallow_output::StandardReviewBriefOutput;
 
-/// A file count at or above which a changeset is classified [`RiskClass::High`].
-const RISK_HIGH_FILES: usize = 20;
-/// A net-line count at or above which a changeset is classified
-/// [`RiskClass::High`].
-const RISK_HIGH_LINES: i64 = 500;
-/// A file count at or above which a changeset is classified
-/// [`RiskClass::Medium`].
-const RISK_MEDIUM_FILES: usize = 5;
-/// A net-line count at or above which a changeset is classified
-/// [`RiskClass::Medium`].
-const RISK_MEDIUM_LINES: i64 = 100;
+#[cfg(test)]
+use fallow_engine::programmatic::brief::{
+    COORDINATION_GAP_NOTE, RISK_HIGH_FILES, RISK_HIGH_LINES, RISK_MEDIUM_FILES, RISK_MEDIUM_LINES,
+    classify_risk, derive_graph_facts, export_change, reconcile_runtime_focus, review_effort_for,
+};
+#[cfg(test)]
+pub use fallow_output::{DiffTriage, GraphFacts};
+#[cfg(test)]
+use fallow_types::results::AnalysisResults;
 
-/// The honest-scope note stamped on every coordination-gap entry (ADR-001).
-const COORDINATION_GAP_NOTE: &str = "syntactic attention pointer, not a correctness proof";
-
-/// Build the deltas from head sets vs a base set, sorted for determinism.
-#[must_use]
-pub fn build_review_deltas(
-    head_boundary: &FxHashSet<String>,
-    base_boundary: &FxHashSet<String>,
-    head_cycles: &FxHashSet<String>,
-    base_cycles: &FxHashSet<String>,
-    head_public_api: &FxHashSet<String>,
-    base_public_api: &FxHashSet<String>,
-) -> ReviewDeltas {
-    use crate::audit::review_deltas::introduced_keys;
-    ReviewDeltas {
-        boundary_introduced: introduced_keys(head_boundary, base_boundary),
-        cycle_introduced: introduced_keys(head_cycles, base_cycles),
-        public_api_added: introduced_keys(head_public_api, base_public_api),
-        dependency_added: Vec::new(),
-        dependency_major_bumped: Vec::new(),
-    }
-}
-
-/// Classify a changeset's risk purely from its size. `net_lines` is consulted
-/// when diff evidence is available.
-#[must_use]
-pub fn classify_risk(files: usize, net_lines: Option<i64>) -> RiskClass {
-    let lines = net_lines.unwrap_or(0).abs();
-    if files >= RISK_HIGH_FILES || lines >= RISK_HIGH_LINES {
-        RiskClass::High
-    } else if files >= RISK_MEDIUM_FILES || lines >= RISK_MEDIUM_LINES {
-        RiskClass::Medium
-    } else {
-        RiskClass::Low
-    }
-}
-
-/// Map a [`RiskClass`] to the suggested reviewer effort.
-#[must_use]
-pub fn review_effort_for(risk: RiskClass) -> ReviewEffort {
-    match risk {
-        RiskClass::Low => ReviewEffort::Glance,
-        RiskClass::Medium => ReviewEffort::Review,
-        RiskClass::High => ReviewEffort::DeepDive,
-    }
-}
-
-/// Build the Stage 0 triage facts from the audit result.
-#[must_use]
-pub fn build_triage(
-    result: &AuditResult,
-    diff_index: Option<&fallow_output::DiffIndex>,
-) -> DiffTriage {
-    let files = result.changed_files_count;
-    let hunks = diff_index.map(fallow_output::DiffIndex::hunk_count);
-    let net_lines = diff_index.map(fallow_output::DiffIndex::net_lines);
-    let risk_class = classify_risk(files, net_lines);
-    DiffTriage {
-        files,
-        hunks,
-        net_lines,
-        risk_class,
-        review_effort: review_effort_for(risk_class),
-    }
-}
-
-/// Derive the Stage 1 graph facts from the analysis results plus the impact
-/// closure.
-///
-/// `boundaries_touched` is the deduped, sorted boundary-violation zone set.
-/// `exports_added` / `api_width_delta` stay stubbed until the export-surface
-/// delta. The set of modules the changed code reaches is Stage 3's impact
-/// closure, which owns both its magnitude and its paths.
-#[must_use]
-pub fn derive_graph_facts(results: &AnalysisResults) -> GraphFacts {
-    let mut zones: FxHashSet<String> = FxHashSet::default();
-    for finding in &results.boundary_violations {
-        zones.insert(finding.violation.from_zone.clone());
-        zones.insert(finding.violation.to_zone.clone());
-    }
-    let mut boundaries_touched: Vec<String> = zones.into_iter().collect();
-    boundaries_touched.sort();
-
-    GraphFacts {
-        exports_added: 0,
-        api_width_delta: 0,
-        boundaries_touched,
-    }
-}
-
-/// Build the Stage 3 impact-closure facts from the audit result's retained
-/// closure (computed on the brief path). Returns an empty closure when no graph
-/// was retained (the closure is `None`).
-#[must_use]
-fn build_impact_closure_facts(
-    result: &AuditResult,
-    diff_index: Option<&fallow_output::DiffIndex>,
-) -> ImpactClosureFacts {
-    let mut facts = build_graph_impact_closure_facts(result, diff_index);
-    if let Some(check) = result.check.as_ref() {
-        facts.set_co_change_gaps(&check.co_change_gaps);
-    }
-    facts
-}
-
-/// The graph part of the Stage 3 facts: affected set, coordination gaps and
-/// the literal-search gap.
-fn build_graph_impact_closure_facts(
-    result: &AuditResult,
-    diff_index: Option<&fallow_output::DiffIndex>,
-) -> ImpactClosureFacts {
-    let Some(closure) = result
-        .check
-        .as_ref()
-        .and_then(|c| c.impact_closure.as_ref())
-    else {
-        return ImpactClosureFacts::default();
-    };
-    let coordination_gap = closure
-        .coordination_gap
-        .iter()
-        .map(|gap| CoordinationGapFact {
-            changed_file: gap.changed_file.clone(),
-            consumer_file: gap.consumer_file.clone(),
-            consumed_symbols: gap.consumed_symbols.clone(),
-            note: COORDINATION_GAP_NOTE.to_string(),
-        })
-        .collect();
-    let mut facts = ImpactClosureFacts::new(&closure.affected_not_shown, coordination_gap);
-    facts.search_gap = build_search_gap_facts(result, diff_index);
-    facts
-}
-
-/// Build the literal-search gap facts: the `missed` and `renamed` consumers of
-/// each export whose declaration statement overlaps an added diff line.
-/// Returns `None` when no diff is known or no such consumer exists.
-fn build_search_gap_facts(
-    result: &AuditResult,
-    diff_index: Option<&fallow_output::DiffIndex>,
-) -> Option<fallow_output::SearchGapFacts> {
-    use fallow_types::trace::SearchVisibility;
-
-    let diff_index = diff_index?;
-    let gaps = result.check.as_ref()?.search_gaps.as_ref()?;
-    let mut exports: Vec<fallow_output::ExportSearchGapFact> = gaps
-        .iter()
-        .filter(|gap| {
-            let key = diff_index.key_for_root_relative(&gap.file);
-            let (start, end) = gap.declaration_lines;
-            diff_index.range_overlaps_added(&key, u64::from(start), u64::from(end))
-        })
-        .map(|gap| {
-            let mut consumers: Vec<&fallow_engine::module_graph::ConsumerSearchGapPaths> =
-                gap.consumers.iter().collect();
-            consumers.sort_by(|a, b| {
-                let missed = |c: &fallow_engine::module_graph::ConsumerSearchGapPaths| {
-                    c.check.visibility != SearchVisibility::Missed
-                };
-                missed(a)
-                    .cmp(&missed(b))
-                    .then_with(|| a.consumer_file.cmp(&b.consumer_file))
-            });
-            fallow_output::ExportSearchGapFact {
-                file: gap.file.clone(),
-                export_name: gap.export_name.clone(),
-                line: gap.line,
-                total: consumers.len(),
-                consumers: consumers
-                    .into_iter()
-                    .take(fallow_output::SEARCH_GAP_CONSUMER_CAP)
-                    .map(|consumer| fallow_output::SearchGapConsumerFact {
-                        consumer_file: consumer.consumer_file.clone(),
-                        line: consumer.check.line,
-                        search_visibility: consumer.check.visibility,
-                        reason: consumer.check.reason,
-                        search_as: consumer.check.search_as.clone(),
-                    })
-                    .collect(),
-            }
-        })
-        .collect();
-    if exports.is_empty() {
-        return None;
-    }
-    exports.sort_by(|a, b| a.file.cmp(&b.file).then_with(|| a.line.cmp(&b.line)));
-    Some(fallow_output::SearchGapFacts {
-        total: exports.iter().map(|export| export.total).sum(),
-        exports,
-    })
-}
-
-/// Build the test reach facts: how tests reach each value export whose
-/// declaration statement overlaps an added diff line. Returns `None` when no
-/// diff is known or the diff changes no value export.
-fn build_test_reach_facts(
-    result: &AuditResult,
-    diff_index: Option<&fallow_output::DiffIndex>,
-) -> Option<fallow_output::TestReachFacts> {
-    use fallow_engine::module_graph::{ExportTestReach, TestMaskingState};
-    use fallow_output::{
-        ExportTestReachFact, TEST_REACH_EXPORT_CAP, TEST_REACH_FILE_CAP, TestReachClass,
-        TestReachCounts, TestReachFacts, TestReachMasking, TestReachStatus,
-    };
-
-    let diff_index = diff_index?;
-    let check = result.check.as_ref()?;
-    let reach = check.test_reach.as_ref()?;
-    let mut counts = TestReachCounts::default();
-    let mut rows: Vec<ExportTestReachFact> = Vec::new();
-    let mut total = 0usize;
-    for export in &reach.exports {
-        let key = diff_index.key_for_root_relative(&export.file);
-        let (start, end) = export.declaration_lines;
-        if !diff_index.range_overlaps_added(&key, u64::from(start), u64::from(end)) {
-            continue;
-        }
-        total += 1;
-        let class = if !reach.has_tests {
-            TestReachClass::NoneFile
-        } else if export.literal_value
-            && check
-                .trace_provenance
-                .is_config_export(std::path::Path::new(&export.file), &export.export_name)
-        {
-            TestReachClass::Framework
-        } else {
-            match export.reach {
-                ExportTestReach::Direct => TestReachClass::Direct,
-                ExportTestReach::Transitive => TestReachClass::Transitive,
-                ExportTestReach::MockedOnly => TestReachClass::MockedOnly,
-                ExportTestReach::None => TestReachClass::None,
-                ExportTestReach::NoneFile => TestReachClass::NoneFile,
-            }
-        };
-        counts.add(class);
-        if !reach.has_tests || matches!(class, TestReachClass::Direct | TestReachClass::Framework) {
-            continue;
-        }
-        let change = export_change(
-            check.test_reach_base_exports.as_ref(),
-            diff_index,
-            &key,
-            export,
-        );
-        let mocked = class == TestReachClass::MockedOnly;
-        let tests = (mocked && !export.tests.is_empty()).then_some(&export.tests);
-        rows.push(ExportTestReachFact {
-            file: export.file.clone(),
-            export_name: export.export_name.clone(),
-            line: export.line,
-            reach: class,
-            change,
-            tests: tests.map(|tests| tests.iter().take(TEST_REACH_FILE_CAP).cloned().collect()),
-            tests_total: tests.map(Vec::len),
-            test_changed: tests.map(|tests| {
-                tests
-                    .iter()
-                    .any(|test| diff_index.changes_path(&diff_index.key_for_root_relative(test)))
-            }),
-            mocked_targets: mocked.then(|| {
-                export
-                    .mocked_targets
-                    .iter()
-                    .take(TEST_REACH_FILE_CAP)
-                    .cloned()
-                    .collect()
-            }),
-        });
-    }
-    if total == 0 {
-        return None;
-    }
-    rows.sort_by(|a, b| {
-        a.reach
-            .cmp(&b.reach)
-            .then_with(|| a.change.cmp(&b.change))
-            .then_with(|| a.file.cmp(&b.file))
-            .then_with(|| a.line.cmp(&b.line))
-            .then_with(|| a.export_name.cmp(&b.export_name))
-    });
-    let exports_omitted = rows.len().saturating_sub(TEST_REACH_EXPORT_CAP);
-    rows.truncate(TEST_REACH_EXPORT_CAP);
-    Some(TestReachFacts {
-        status: if reach.has_tests {
-            TestReachStatus::Measured
-        } else {
-            TestReachStatus::NoTests
-        },
-        masking: match reach.masking {
-            TestMaskingState::Active => TestReachMasking::Active,
-            TestMaskingState::NoMocks => TestReachMasking::NoMocks,
-            TestMaskingState::Capped => TestReachMasking::Capped,
-        },
-        total,
-        counts,
-        exports: rows,
-        exports_omitted,
-        e2e_runner: reach.has_e2e_runner,
-    })
-}
-
-/// Label a changed export `new` or `modified`.
-///
-/// An export is `new` only when it did not exist before the change: the file
-/// did not export the name at the base of the diff. So a one-line edit, a
-/// full rewrite and a moved declaration are `modified`, while a new export, a
-/// renamed export and an export of a new file are `new`. A renamed file is
-/// compared with its path before the rename.
-///
-/// When git could not read the base version of the file, the label falls
-/// back to the diff lines: `new` when every line of the declaration is an
-/// added line. This fallback cannot tell a one-line edit from a new export.
-fn export_change(
-    base_exports: Option<&FxHashMap<String, FxHashSet<String>>>,
-    diff_index: &fallow_output::DiffIndex,
-    key: &str,
-    export: &fallow_engine::module_graph::ExportTestReachPaths,
-) -> fallow_output::ExportChange {
-    use fallow_output::ExportChange;
-    if let Some(names) = base_exports.and_then(|base| base.get(&export.file)) {
-        return if names.contains(&export.export_name) {
-            ExportChange::Modified
-        } else {
-            ExportChange::New
-        };
-    }
-    let (start, end) = export.declaration_lines;
-    if (start..=end).all(|line| diff_index.line_is_added(key, u64::from(line))) {
-        ExportChange::New
-    } else {
-        ExportChange::Modified
-    }
-}
-
-/// Build the Stage 2 partition facts from the audit result's retained
-/// partition+order (computed on the brief path). Returns an empty partition when
-/// no graph was retained (the partition is `None`).
-#[must_use]
-fn build_partition_facts(result: &AuditResult) -> PartitionFacts {
-    let Some(partition) = result
-        .check
-        .as_ref()
-        .and_then(|c| c.partition_order.as_ref())
-    else {
-        return PartitionFacts::default();
-    };
-    let units = partition
-        .units
-        .iter()
-        .map(|unit| ReviewUnitFact {
-            module_dir: unit.module_dir.clone(),
-            files: unit.files.clone(),
-        })
-        .collect();
-    PartitionFacts {
-        units,
-        order: partition.order.clone(),
-        independent_slices: partition.independent_slices.clone(),
-    }
-}
-
-/// Build the Stage 4 weighted focus map from the audit result's retained
-/// per-file graph facts plus the deltas / coordination signals. Returns an
-/// empty focus map when no graph facts were retained (off the brief path or no
-/// changed file mapped to a module).
-///
-/// The boundary risk-zone signal reuses the `from_path` of boundary violations
-/// whose introduced edge is in `deltas.boundary_introduced` (the same surface
-/// the decision surface reads). The security taint signal is wired as an EMPTY
-/// slice today: the brief path runs the bare dead-code analysis, not the opt-in
-/// `fallow security` taint engine, so `results.security_findings` is empty. The
-/// seam lights up the moment a security pass is threaded onto the brief, with no
-/// focus-map code change.
-#[must_use]
-fn build_focus_map(result: &AuditResult, deltas: &ReviewDeltas) -> crate::audit_focus::FocusMap {
-    use crate::audit_focus::{BoundaryZoneFile, FocusInputs, build_focus_map};
-
-    let Some(check) = result.check.as_ref() else {
-        return crate::audit_focus::FocusMap::default();
-    };
-    let Some(graph_facts) = check.focus_facts.as_ref() else {
-        return crate::audit_focus::FocusMap::default();
-    };
-    let root = &check.config.root;
-
-    // Boundary risk-zone files: the importing `from_path` of each boundary
-    // violation whose introduced zone-pair edge is in the delta set, deduped.
-    let mut seen_pairs: FxHashSet<String> = FxHashSet::default();
-    let mut boundary_files: Vec<BoundaryZoneFile> = Vec::new();
-    for finding in &check.results.boundary_violations {
-        let key = crate::audit::review_deltas::boundary_edge_key(finding);
-        if !deltas.boundary_introduced.contains(&key) || !seen_pairs.insert(key) {
-            continue;
-        }
-        boundary_files.push(BoundaryZoneFile {
-            from_file: crate::audit::keys::relative_key_path(&finding.violation.from_path, root),
-        });
-    }
-
-    // Coordination-gap changed files (the signature-change change-shape proxy):
-    // the changed files whose contract is consumed outside the diff.
-    let coordination_changed_files: Vec<String> = check
-        .impact_closure
-        .as_ref()
-        .map(|c| {
-            let mut files: Vec<String> = c
-                .coordination_gap
-                .iter()
-                .map(|gap| gap.changed_file.clone())
-                .collect();
-            files.sort_unstable();
-            files.dedup();
-            files
-        })
-        .unwrap_or_default();
-
-    // Security taint touch: the brief path carries no security findings (the taint
-    // engine is the opt-in `fallow security` command), so this is empty today. The
-    // seam is a pure function of this slice; it lights up when a security pass is
-    // threaded onto the brief.
-    let taint_touched_files = taint_touched_files(result.check.as_ref());
-
-    // Runtime evidence (paid): `Some` only on the `--runtime-coverage` path.
-    // It weights hot files and enables safe-skip; `None` in free mode, where the
-    // focus map degrades to the deterministic no-runtime baseline byte-for-byte.
-    let runtime_focus = build_runtime_focus(result, root);
-
-    build_focus_map(&FocusInputs {
-        graph_facts,
-        boundary_files: &boundary_files,
-        public_api_added: &deltas.public_api_added,
-        coordination_changed_files: &coordination_changed_files,
-        taint_touched_files: &taint_touched_files,
-        runtime: runtime_focus.as_ref(),
-    })
-}
-
-/// Build the per-file [`crate::audit_focus::RuntimeFocus`] from the
-/// runtime-coverage health report, or `None` when the run carried no
-/// `--runtime-coverage` data (free mode, where the focus map stays byte-identical
-/// to the no-runtime baseline).
-///
-/// Hot files come from the report's `hot_paths` (peak invocation per file). Cold
-/// files are the runtime-proven-unused ones: a file with at least one
-/// `safe_to_delete` finding, NO finding of any other verdict, and no hot path.
-///
-/// Honest boundary: the report's `findings` omit `active` functions, so a file
-/// can carry a live, executed function this signal never sees. `hot_paths` only
-/// surfaces functions at/above the configured hot threshold (`min_invocations_hot`,
-/// default 100, raisable via `--min-invocations-hot`), so an `active` function in
-/// the `[low_traffic .. hot)` band shows up in NEITHER list:
-/// such a file, if its only retained finding is `safe_to_delete`, is classified
-/// cold here despite having run. This is why the cold signal is never trusted on
-/// its own: the safe-skip label additionally requires zero static risk and no
-/// confidence flag, applies only to a file already in the diff, and is always
-/// advisory (the skip stays in the escape-hatch list, never hidden). Paths are
-/// normalized to the brief's root-relative forward-slashed space so the
-/// focus-map joins are byte-exact.
-fn build_runtime_focus(
-    result: &AuditResult,
-    root: &std::path::Path,
-) -> Option<crate::audit_focus::RuntimeFocus> {
-    let report = result.health.as_ref()?.report.runtime_coverage.as_ref()?;
-
-    let hot_pairs: Vec<(String, u64)> = report
-        .hot_paths
-        .iter()
-        .map(|hot| {
-            (
-                crate::audit::keys::relative_key_path(&hot.path, root),
-                hot.invocations,
-            )
-        })
-        .collect();
-
-    // Partition findings into safe_to_delete (cold candidate) vs any other verdict
-    // (the disqualifier that keeps a mixed-verdict file out of the cold set).
-    let mut safe_to_delete: FxHashSet<String> = FxHashSet::default();
-    let mut other_verdict: FxHashSet<String> = FxHashSet::default();
-    for finding in &report.findings {
-        let file = crate::audit::keys::relative_key_path(&finding.path, root);
-        if matches!(
-            finding.verdict,
-            fallow_output::RuntimeCoverageVerdict::SafeToDelete
-        ) {
-            safe_to_delete.insert(file);
-        } else {
-            other_verdict.insert(file);
-        }
-    }
-
-    reconcile_runtime_focus(hot_pairs, &safe_to_delete, &other_verdict)
-}
-
-/// Reconcile the projected runtime signals into a [`crate::audit_focus::RuntimeFocus`]:
-/// peak-aggregate hot invocations per file, and keep a file cold only when it has
-/// a `safe_to_delete` finding, no other-verdict finding, and no hot path (so the
-/// hot and cold lists are disjoint by construction). Returns `None` when both
-/// lists are empty. Pure (no I/O), so the mixed-verdict exclusion, the
-/// hot-excludes-cold filter, and the peak aggregation are unit-tested without
-/// constructing a full health report.
-fn reconcile_runtime_focus(
-    hot_pairs: Vec<(String, u64)>,
-    safe_to_delete: &FxHashSet<String>,
-    other_verdict: &FxHashSet<String>,
-) -> Option<crate::audit_focus::RuntimeFocus> {
-    use crate::audit_focus::{RuntimeFocus, RuntimeHotFile};
-
-    // Peak invocation per hot file (max across the file's hot functions).
-    let mut hot_by_file: rustc_hash::FxHashMap<String, u64> = rustc_hash::FxHashMap::default();
-    for (file, invocations) in hot_pairs {
-        let entry = hot_by_file.entry(file).or_insert(0);
-        *entry = (*entry).max(invocations);
-    }
-
-    let mut hot_files: Vec<RuntimeHotFile> = hot_by_file
-        .into_iter()
-        .map(|(file, invocations)| RuntimeHotFile { file, invocations })
-        .collect();
-    hot_files.sort_by(|a, b| a.file.cmp(&b.file));
-    let hot_set: FxHashSet<&str> = hot_files.iter().map(|hot| hot.file.as_str()).collect();
-
-    let mut cold_files: Vec<String> = safe_to_delete
-        .iter()
-        .filter(|file| !other_verdict.contains(*file) && !hot_set.contains(file.as_str()))
-        .cloned()
-        .collect();
-    cold_files.sort();
-
-    if hot_files.is_empty() && cold_files.is_empty() {
-        return None;
-    }
-    Some(RuntimeFocus {
-        hot_files,
-        cold_files,
-    })
-}
-
-/// Collect the root-relative file paths a security source -> sink taint trace
-/// touches, from any retained `security_findings` (anchor + every trace hop).
-///
-/// Today the brief path runs the bare dead-code analysis, so `security_findings`
-/// is empty and this returns an empty Vec (the security-taint seam contributes
-/// 0). The function is a pure projection over the findings slice, so the moment a
-/// future epic threads a security pass onto the brief, the focus map's taint
-/// signal lights up with no focus-map code change.
-fn taint_touched_files(check: Option<&crate::check::CheckResult>) -> Vec<String> {
-    let Some(check) = check else {
-        return Vec::new();
-    };
-    let root = &check.config.root;
-    let mut touched: FxHashSet<String> = FxHashSet::default();
-    for finding in &check.results.security_findings {
-        touched.insert(crate::audit::keys::relative_key_path(&finding.path, root));
-        for hop in &finding.trace {
-            touched.insert(crate::audit::keys::relative_key_path(&hop.path, root));
-        }
-    }
-    let mut files: Vec<String> = touched.into_iter().collect();
-    files.sort();
-    files
-}
-
+#[path = "audit_brief_branching.rs"]
+mod branching;
+#[cfg(test)]
+use branching::branching_human_lines;
+use branching::print_branching_human;
+#[path = "audit_brief_deltas_human.rs"]
+pub mod deltas_human;
+use deltas_human::print_deltas_human;
 /// Assemble the structured [`ReviewBriefOutput`] for an audit result. Pure: no
 /// timestamps, no randomness, so two runs over the same tree serialize
 /// byte-identically.
@@ -617,77 +61,40 @@ pub fn build_brief_output_with_diff(
     result: &AuditResult,
     diff_index: Option<&fallow_output::DiffIndex>,
 ) -> ReviewBriefOutput {
-    let triage = build_triage(result, diff_index);
-    let deltas = result.review_deltas.clone().unwrap_or_default();
-    let mut graph_facts = result.check.as_ref().map_or_else(
-        || GraphFacts {
-            exports_added: 0,
-            api_width_delta: 0,
-            boundaries_touched: Vec::new(),
+    use fallow_engine::programmatic::brief::{ReviewCheck, ReviewInput, assemble};
+    let check = result.check.as_ref().map(|check| ReviewCheck {
+        config: &check.config,
+        results: &check.results,
+        trace_provenance: &check.trace_provenance,
+        impact_closure: &check.impact_closure,
+        co_change_gaps: &check.co_change_gaps,
+        brief_churn: &check.brief_churn,
+        brief_mutation_survivors: check.brief_mutation_survivors.as_deref(),
+        partition_order: &check.partition_order,
+        focus_facts: check.focus_facts.as_deref(),
+        search_gaps: check.search_gaps.as_deref(),
+        test_reach: &check.test_reach,
+        test_reach_base_exports: check.test_reach_base_exports.as_ref(),
+    });
+    assemble(
+        ReviewInput {
+            check,
+            health: result.health.as_ref().map(|h| &h.report),
+            changed_files_count: result.changed_files_count,
+            review_deltas: result.review_deltas.clone(),
+            weakening_signals: result.weakening_signals.clone(),
+            routing: result.routing.clone(),
+            ownership: result.ownership.clone(),
+            decision_surface: result.decision_surface.clone(),
+            critical_entries: result.critical_entries.clone(),
+            branching: branching::report(result),
+            cleared_complexity: crate::audit::cleared_complexity::report(result),
         },
-        |check| derive_graph_facts(&check.results),
-    );
-    // The exports-aware delta fills the previously-stubbed export facts:
-    // `exports_added` / `api_width_delta` count the public-API surface the change
-    // widened, not raw internal churn.
-    let added = deltas.public_api_added.len();
-    graph_facts.exports_added = added;
-    graph_facts.api_width_delta = i64::try_from(added).unwrap_or(i64::MAX);
-    let partition = build_partition_facts(result);
-    let impact_closure = build_impact_closure_facts(result, diff_index);
-    let focus = build_focus_map(result, &deltas);
-    ReviewBriefOutput {
-        branching: build_branching_report(result),
-        test_reach: build_test_reach_facts(result, diff_index),
-        schema_version: ReviewBriefSchemaVersion::default(),
-        version: env!("CARGO_PKG_VERSION").to_string(),
-        command: "audit-brief".to_string(),
-        triage,
-        graph_facts,
-        partition,
-        impact_closure,
-        focus,
-        deltas,
-        weakening: result.weakening_signals.clone(),
-        routing: result.routing.clone().unwrap_or_default(),
-        ownership: result.ownership.clone(),
-        decisions: result.decision_surface.clone().unwrap_or_default(),
-    }
+        diff_index,
+    )
 }
 
-/// Compare branching across the accounting set, or `None` when there is no
-/// base to compare against.
-///
-/// Both sides are restricted to the changed files before comparing. The base
-/// pass analyzes the whole base worktree, so an unrestricted comparison would
-/// describe the repository rather than the changeset.
-fn build_branching_report(result: &AuditResult) -> Option<fallow_output::BranchingReport> {
-    let base = result.base_snapshot.as_ref()?;
-    let health = result.health.as_ref()?;
-    let root = health.config.root.as_path();
-    let accounting: rustc_hash::FxHashSet<String> = result
-        .changed_files
-        .iter()
-        .map(|path| crate::audit::keys::relative_key_path(path, root))
-        .collect();
-    let restrict = |source: &fallow_output::BranchingSnapshot| -> fallow_output::BranchingSnapshot {
-        source
-            .iter()
-            .filter(|(path, _)| accounting.contains(path.as_str()))
-            .map(|(path, totals)| (path.clone(), *totals))
-            .collect()
-    };
-    let head = crate::audit::branching_keys(&health.branching_by_file, root);
-    Some(fallow_output::BranchingReport::compare(
-        &restrict(&base.branching),
-        &restrict(&head),
-        fallow_output::DEFAULT_BRANCHING_TOLERANCE,
-        &|path| fallow_engine::test_paths::is_test_path_str(root, path),
-    ))
-}
-
-/// Build the reused "subtract" section (dead-code / duplication / complexity)
-/// for the brief JSON value, mirroring `fallow audit --format json`.
+/// Build the reused subtract sections for the brief JSON value.
 fn build_brief_subtract_sections(
     result: &AuditResult,
 ) -> Result<ReviewBriefSubtractSections, ExitCode> {
@@ -695,8 +102,8 @@ fn build_brief_subtract_sections(
     if let Some(ref check) = result.check {
         crate::audit::insert_audit_dead_code_json(&mut obj, result, check)?;
     }
-    if let Some(ref dupes) = result.dupes {
-        crate::audit::insert_audit_duplication_json(&mut obj, result, dupes)?;
+    if let Some(ref duplication) = result.duplication {
+        crate::audit::insert_audit_duplication_json(&mut obj, result, duplication)?;
     }
     if let Some(ref health) = result.health {
         crate::audit::insert_audit_health_json(&mut obj, result, health)?;
@@ -705,6 +112,7 @@ fn build_brief_subtract_sections(
         dead_code: obj.remove("dead_code"),
         duplication: obj.remove("duplication"),
         complexity: obj.remove("complexity"),
+        diff_risk: (!result.diff_risk.is_empty()).then(|| result.diff_risk.clone()),
     })
 }
 
@@ -716,18 +124,14 @@ pub fn build_brief_json(
     diff_index: Option<&fallow_output::DiffIndex>,
 ) -> Result<serde_json::Value, ExitCode> {
     let brief = build_brief_output_with_diff(result, diff_index);
-    let audit_header =
-        fallow_api::build_review_brief_header(crate::audit::audit_json_header_input(result));
+    let audit_header = crate::audit::audit_json_header_input(result);
     let subtract = build_brief_subtract_sections(result)?;
-    let mut output = fallow_output::build_review_brief_json_output(brief, audit_header, subtract)
-        .map_err(|err| {
+    fallow_engine::programmatic::brief::render(brief, audit_header, subtract).map_err(|err| {
         crate::error::emit_input_error(
             &format!("JSON serialization error: {err}"),
             fallow_config::OutputFormat::Json,
         )
-    })?;
-    fallow_api::attach_audit_wire_attribution(&mut output);
-    Ok(output)
+    })
 }
 
 /// Render the brief as JSON. Always returns `SUCCESS`; a serialization failure
@@ -739,13 +143,13 @@ fn print_brief_json(
 ) -> ExitCode {
     match build_brief_json(result, diff_index) {
         Ok(output) => {
-            let Ok(output) = fallow_output::serialize_review_brief_json_output(
+            let type_aware = result.type_aware_meta();
+            let report = fallow_output::serialize_review_brief_json_output(
                 output,
+                type_aware,
                 crate::output_runtime::telemetry_analysis_run_id().as_deref(),
-            ) else {
-                return ExitCode::SUCCESS;
-            };
-            crate::report::emit_report_json(&output, "audit-brief", json_style)
+            );
+            crate::audit::emit_advisory_json(report, "audit-brief", json_style, type_aware)
         }
         Err(_) => ExitCode::SUCCESS,
     }
@@ -772,11 +176,11 @@ fn print_brief_human(
     let brief = build_brief_output_with_diff(result, diff_index);
 
     if !quiet {
-        eprintln!();
+        errln!();
         // The decision surface is the apex; it LEADS (collapse-by-default).
         print_decision_surface_human(&brief.decisions);
         // The upstream stages are the decision surface's drill-down derivation.
-        eprintln!(
+        etextln!(
             "Review brief (drill-down): {} changed file{} vs {} \u{00b7} risk {} \u{00b7} effort {}",
             result.changed_files_count,
             crate::report::plural(result.changed_files_count),
@@ -785,16 +189,20 @@ fn print_brief_human(
             effort_label(brief.triage.review_effort),
         );
         if !brief.graph_facts.boundaries_touched.is_empty() {
-            eprintln!(
+            etextln!(
                 "  boundaries touched: {}",
                 brief.graph_facts.boundaries_touched.join(", ")
             );
         }
         print_branching_human(brief.branching.as_ref());
+        crate::audit::cleared_complexity::print_brief(brief.cleared_complexity.as_ref());
         print_partition_human(&brief.partition);
         print_impact_closure_human(&brief.impact_closure);
+        for line in crate::audit::critical_entries::human_lines(brief.critical_entries.as_ref()) {
+            etextln!("{line}");
+        }
         for line in test_reach_lines(brief.test_reach.as_ref()) {
-            eprintln!("{line}");
+            etextln!("{line}");
         }
         print_focus_human(&brief.focus, show_deprioritized);
         print_deltas_human(&brief.deltas);
@@ -807,41 +215,6 @@ fn print_brief_human(
     // when the underlying verdict is a fail. Headers stay off (the brief owns its
     // own header line above).
     crate::audit::print_audit_findings(result, quiet, explain, false);
-}
-
-/// The brief lines naming the files that split in place, or `None` when none
-/// did.
-///
-/// Split out from the printer so the wording and the width are testable: every
-/// line has to hold under 80 columns, and the brief has no other place where a
-/// reader meets the phrase "branch point".
-fn branching_human_lines(report: Option<&fallow_output::BranchingReport>) -> Option<Vec<String>> {
-    let report = report.filter(|report| report.is_reportable())?;
-    // States what was measured. Concluding "this was split" would overclaim:
-    // the peak is a file-level maximum, so it can also fall because the largest
-    // function left the file while other functions arrived.
-    let mut lines =
-        vec!["  branching: branching about level, more functions, smaller peak".to_string()];
-    for split in report.split_in_place.iter().take(2) {
-        lines.push(format!("         {}", elide_path(&split.path, 71)));
-        lines.push(format!(
-            "           {} to {} branch points, {} to {} functions, peak {} to {}",
-            split.branch_points_before,
-            split.branch_points_after,
-            split.functions_before,
-            split.functions_after,
-            split.peak_before,
-            split.peak_after,
-        ));
-    }
-    let remaining = report.split_in_place.len().saturating_sub(2);
-    if remaining > 0 {
-        lines.push(format!(
-            "         and {remaining} more file{}",
-            crate::report::plural(remaining)
-        ));
-    }
-    Some(lines)
 }
 
 /// Shorten a path from the left, keeping the file name, so a deep path cannot
@@ -861,19 +234,6 @@ fn elide_path(path: &str, budget: usize) -> String {
     format!(".../{tail}")
 }
 
-/// Print branching conservation on the human brief. Caller has already gated on
-/// `!quiet`. Renders nothing unless a file demonstrably split in place: the set
-/// totals are context, and every sibling section is silent when it has nothing
-/// to say.
-fn print_branching_human(report: Option<&fallow_output::BranchingReport>) {
-    let Some(lines) = branching_human_lines(report) else {
-        return;
-    };
-    for line in lines {
-        eprintln!("{line}");
-    }
-}
-
 /// Print the Stage 2 partition + order on the human brief: the by-module units
 /// and the dependency-sensible review order (definitions before consumers).
 /// Caller has already gated on `!quiet`. Renders nothing when no unit was
@@ -882,14 +242,14 @@ fn print_partition_human(partition: &PartitionFacts) {
     if partition.units.is_empty() {
         return;
     }
-    eprintln!(
+    errln!(
         "  partition: {} unit{} (by module)",
         partition.units.len(),
         crate::report::plural(partition.units.len()),
     );
     if !partition.order.is_empty() {
         let labeled: Vec<String> = partition.order.iter().map(|dir| unit_label(dir)).collect();
-        eprintln!("  review order: {}", labeled.join(" \u{2192} "));
+        etextln!("  review order: {}", labeled.join(" \u{2192} "));
     }
     if partition.independent_slices.len() >= 2 {
         let slices: Vec<String> = partition
@@ -900,7 +260,7 @@ fn print_partition_human(partition: &PartitionFacts) {
                 format!("[{}]", labeled.join(", "))
             })
             .collect();
-        eprintln!(
+        etextln!(
             "  independent slices: {} (no import edge between them) {}",
             partition.independent_slices.len(),
             slices.join(" ")
@@ -1187,16 +547,16 @@ fn co_change_gap_lines(closure: &ImpactClosureFacts) -> Vec<String> {
 /// inter-module attention pointer). Caller has already gated on `!quiet`.
 fn print_impact_closure_human(closure: &ImpactClosureFacts) {
     for line in affected_lines(closure) {
-        eprintln!("{line}");
+        etextln!("{line}");
     }
     for line in coordination_gap_lines(&closure.coordination_gap) {
-        eprintln!("{line}");
+        etextln!("{line}");
     }
     for line in co_change_gap_lines(closure) {
-        eprintln!("{line}");
+        etextln!("{line}");
     }
     for line in search_gap_lines(closure.search_gap.as_ref()) {
-        eprintln!("{line}");
+        etextln!("{line}");
     }
 }
 
@@ -1235,8 +595,7 @@ fn search_gap_lines(facts: Option<&fallow_output::SearchGapFacts>) -> Vec<String
             let hint = consumer
                 .search_as
                 .as_deref()
-                .map(|name| format!(", search {}", elide_symbol(name, 20)))
-                .unwrap_or_default();
+                .map_or_default(|name| format!(", search {}", elide_symbol(name, 20)));
             lines.push(format!(
                 "           {level} {}{hint}",
                 elide_path(&consumer.consumer_file, 40),
@@ -1439,8 +798,7 @@ fn wrap_prose(
 /// Render one focus unit: the label and its file, then the reason wrapped
 /// underneath, then any confidence flags.
 ///
-/// The reason used to share the file's line, which put an un-elided path and an
-/// unbounded sentence on one row; on a real project that reached 103 columns.
+/// Separate lines let the renderer shorten the path and wrap the reason independently.
 fn focus_unit_lines(unit: &crate::audit_focus::FocusUnit) -> Vec<String> {
     let mut lines = vec![format!(
         "    [{}] {}",
@@ -1522,73 +880,8 @@ fn focus_lines(focus: &crate::audit_focus::FocusMap, show_deprioritized: bool) -
 /// gated on `!quiet`. Renders nothing when no unit was scored.
 fn print_focus_human(focus: &crate::audit_focus::FocusMap, show_deprioritized: bool) {
     for line in focus_lines(focus, show_deprioritized) {
-        eprintln!("{line}");
+        etextln!("{line}");
     }
-}
-
-/// Print the diff-aware deltas (6.A): boundary/cycle introduced and the
-/// exports-aware public-API surface delta (batch-consolidated per R1). Caller
-/// has already gated on `!quiet`.
-fn print_deltas_human(deltas: &ReviewDeltas) {
-    for edge in &deltas.boundary_introduced {
-        eprintln!("  new boundary edge: {edge} (not present at base)");
-    }
-    for cycle in &deltas.cycle_introduced {
-        eprintln!("  new circular dependency: {cycle} (not present at base)");
-    }
-    if !deltas.public_api_added.is_empty() {
-        eprintln!(
-            "  public API surface widened by {} export{} (exports-aware)",
-            deltas.public_api_added.len(),
-            crate::report::plural(deltas.public_api_added.len()),
-        );
-    }
-    if !deltas.dependency_added.is_empty() {
-        eprintln!(
-            "  new third-party dependenc{}: {}",
-            if deltas.dependency_added.len() == 1 {
-                "y"
-            } else {
-                "ies"
-            },
-            dependency_key_names(&deltas.dependency_added)
-        );
-    }
-    if !deltas.dependency_major_bumped.is_empty() {
-        eprintln!(
-            "  major version bump{}: {}",
-            crate::report::plural(deltas.dependency_major_bumped.len()),
-            dependency_key_names(&deltas.dependency_major_bumped)
-        );
-    }
-}
-
-/// Render dependency delta keys (`<manifest>::<name>[@<from>-><to>]`) as the
-/// names a human reads: `react ^18.0.0 to ^19.0.0 (package.json)`.
-fn dependency_key_names(keys: &[String]) -> String {
-    keys.iter()
-        .map(|key| {
-            let (manifest, rest) = key.split_once("::").unwrap_or(("", key));
-            // A leading @ belongs to the scope; later @ signs may also occur
-            // inside npm alias ranges, so only split at the first non-leading one.
-            let (name, range) = rest
-                .match_indices('@')
-                .find(|(index, _)| *index > 0)
-                .map_or((rest, None), |(index, _)| {
-                    (&rest[..index], rest[index + 1..].split_once("->"))
-                });
-            let range_text = range
-                .map(|(from, to)| format!(" {from} to {to}"))
-                .unwrap_or_default();
-            let manifest_text = if manifest.is_empty() || manifest == "package.json" {
-                String::new()
-            } else {
-                format!(" ({manifest})")
-            };
-            format!("{name}{range_text}{manifest_text}")
-        })
-        .collect::<Vec<_>>()
-        .join(", ")
 }
 
 /// Print the weakening signals (6.F headline). Advisory, reviewer-private.
@@ -1596,14 +889,14 @@ fn print_weakening_human(signals: &[crate::audit::weakening::WeakeningSignal]) {
     if signals.is_empty() {
         return;
     }
-    eprintln!(
+    errln!(
         "  weakening signals ({}, reviewer-private, advisory):",
         signals.len()
     );
     for signal in signals {
-        eprintln!(
+        etextln!(
             "    {}: {} in {}",
-            weakening_label(signal.kind),
+            crate::audit::weakening::human_label(signal.kind),
             signal.evidence,
             signal.file,
         );
@@ -1611,7 +904,7 @@ fn print_weakening_human(signals: &[crate::audit::weakening::WeakeningSignal]) {
 }
 
 /// Print the ownership routing (6.D): per-unit expert + bus-factor flag.
-fn print_routing_human(routing: &crate::audit::routing::RoutingFacts) {
+fn print_routing_human(routing: &fallow_output::RoutingFacts) {
     for unit in &routing.units {
         if unit.expert.is_empty() {
             continue;
@@ -1621,7 +914,7 @@ fn print_routing_human(routing: &crate::audit::routing::RoutingFacts) {
         } else {
             ""
         };
-        eprintln!(
+        etextln!(
             "  review {}: ask {}{bus}",
             unit.file,
             unit.expert.join(", "),
@@ -1759,7 +1052,7 @@ fn slice_owner_phrase(owners: &[String]) -> String {
 /// section.
 fn print_ownership_human(ownership: Option<&fallow_output::OwnershipFacts>) {
     for line in ownership_lines(ownership) {
-        eprintln!("{line}");
+        etextln!("{line}");
     }
 }
 
@@ -1794,7 +1087,7 @@ const JSON_NAME_ROUTE: &str = "  (--format json for every collapsed name)";
 /// around it wraps under a hanging indent rather than being cut. The question IS
 /// the judgment the brief exists to pose, so the ask at the end of the sentence
 /// always survives.
-fn decision_surface_lines(surface: &crate::audit_decision_surface::DecisionSurface) -> Vec<String> {
+fn decision_surface_lines(surface: &fallow_output::DecisionSurface) -> Vec<String> {
     if surface.decisions.is_empty() {
         return vec![
             "Decisions: none (no consequential structural decision in this change)".to_string(),
@@ -1902,20 +1195,10 @@ fn decision_surface_lines(surface: &crate::audit_decision_surface::DecisionSurfa
     lines
 }
 
-/// Print the decision surface. Caller has already gated on `!quiet`.
-fn print_decision_surface_human(surface: &crate::audit_decision_surface::DecisionSurface) {
+/// Print the decision surface of the brief on stderr. The caller checks `--quiet`.
+fn print_decision_surface_human(surface: &fallow_output::DecisionSurface) {
     for line in decision_surface_lines(surface) {
-        eprintln!("{line}");
-    }
-}
-
-fn weakening_label(kind: crate::audit::weakening::WeakeningKind) -> &'static str {
-    use crate::audit::weakening::WeakeningKind;
-    match kind {
-        WeakeningKind::TestWeakened => "test weakened",
-        WeakeningKind::ThresholdLowered => "threshold lowered",
-        WeakeningKind::SuppressionAdded => "suppression added",
-        WeakeningKind::SecurityCheckRemoved => "security check removed",
+        etextln!("{line}");
     }
 }
 
@@ -1935,17 +1218,8 @@ fn effort_label(effort: ReviewEffort) -> &'static str {
     }
 }
 
-/// Print the brief and return an exit code that is ALWAYS `SUCCESS`.
-///
-/// This is the exit-0 seam: `fallow review` (and `fallow audit --brief`) never
-/// gate on the audit verdict. The verdict is still carried in the JSON output
-/// informationally. Format dispatch mirrors `print_audit_result`, but every arm
-/// forces success: JSON renders the brief envelope; human / compact / markdown
-/// render the brief orientation header plus findings; any other format
-/// (SARIF, CodeClimate, PR/review envelopes, badge) is rendered through the
-/// standard audit path and then forced to success so the format stays usable
-/// without re-implementing it for the brief.
-#[must_use]
+/// Print the brief with an advisory exit-0 verdict on supported formats.
+/// Unsupported formats (such as `badge`) still fail with exit code 2.
 pub fn print_brief_result(
     result: &AuditResult,
     diff_index: Option<&fallow_output::DiffIndex>,
@@ -1954,8 +1228,10 @@ pub fn print_brief_result(
     show_deprioritized: bool,
     json_style: crate::json_style::JsonStyle,
 ) -> ExitCode {
-    use fallow_config::OutputFormat;
-
+    if matches!(result.output, OutputFormat::Badge) {
+        return crate::audit::print_audit_result(result, quiet, explain);
+    }
+    crate::json_file::write(|style| print_brief_json(result, diff_index, style));
     match result.output {
         OutputFormat::Json => print_brief_json(result, diff_index, json_style),
         OutputFormat::Human | OutputFormat::Compact | OutputFormat::Markdown => {
@@ -1963,47 +1239,42 @@ pub fn print_brief_result(
             ExitCode::SUCCESS
         }
         _ => {
-            // For machine/CI formats not specific to the brief, delegate to the
-            // standard audit renderer for the body, then force success: the
-            // brief invariant is exit-0 regardless of verdict.
-            let _ = crate::audit::print_audit_result(result, quiet, explain);
-            ExitCode::SUCCESS
+            let code = crate::audit::print_audit_result_for_brief(result, quiet, explain);
+            if code == crate::exit_codes::exit_invalid_input() {
+                code
+            } else {
+                ExitCode::SUCCESS
+            }
         }
     }
 }
 
 /// Render the SEPARABLE decision-surface envelope (the `decision_surface` MCP
-/// tool's output + `fallow decision-surface`). Emits ONLY the ranked, capped
-/// decisions with structured `actions[]`, never the full brief. Always exit 0.
+/// tool's output + `fallow audit --decisions`). Emits ONLY the ranked, capped
+/// decisions with structured `actions[]`, never the full brief. Only an unmet
+/// `--type-aware-require` fails it.
 ///
-/// JSON renders the typed decision-surface envelope (`kind:
-/// "decision-surface"`); human / compact / markdown render the apex header.
-#[must_use]
+/// JSON renders the envelope with `kind: "decision-surface"`. Human output
+/// prints the apex header, also with `--quiet`, because it is the report.
 pub fn print_decision_surface_result(
     result: &AuditResult,
-    quiet: bool,
     json_style: crate::json_style::JsonStyle,
 ) -> ExitCode {
-    use fallow_config::OutputFormat;
-
     let surface = result.decision_surface.clone().unwrap_or_default();
     match result.output {
         OutputFormat::Json => {
-            let output = crate::audit_decision_surface::build_decision_surface_output(&surface);
-            match fallow_output::serialize_decision_surface_json_output(
+            let output = fallow_output::build_decision_surface_output(&surface);
+            let type_aware = result.type_aware_meta();
+            let report = fallow_output::serialize_decision_surface_json_output(
                 output,
+                type_aware,
                 crate::output_runtime::telemetry_analysis_run_id().as_deref(),
-            ) {
-                Ok(value) => {
-                    let _ = crate::report::emit_report_json(&value, "decision-surface", json_style);
-                    ExitCode::SUCCESS
-                }
-                Err(_) => ExitCode::SUCCESS,
-            }
+            );
+            crate::audit::emit_advisory_json(report, "decision-surface", json_style, type_aware)
         }
         _ => {
-            if !quiet {
-                print_decision_surface_human(&surface);
+            for line in decision_surface_lines(&surface) {
+                textln!("{line}");
             }
             ExitCode::SUCCESS
         }
@@ -2015,41 +1286,46 @@ pub fn print_decision_surface_result(
 /// and the deterministic graph-snapshot pin. JSON renders the typed guide
 /// envelope (`kind: "review-walkthrough-guide"`). Every format emits the guide
 /// as JSON: the guide is an agent-facing contract, not a human walkthrough.
-/// Always exit 0.
-#[must_use]
+/// Only an unmet `--type-aware-require` fails it.
 pub fn print_walkthrough_guide_result(
     result: &AuditResult,
     json_style: crate::json_style::JsonStyle,
 ) -> ExitCode {
     let guide = crate::audit_walkthrough::build_guide_from_result(result);
-    if let Ok(value) = fallow_output::serialize_walkthrough_guide_json_output(
+    print_walkthrough_guide(guide, result.type_aware_meta(), json_style)
+}
+
+fn print_walkthrough_guide(
+    guide: crate::audit_walkthrough::WalkthroughGuide,
+    type_aware: Option<&fallow_types::envelope::TypeAwareMeta>,
+    json_style: crate::json_style::JsonStyle,
+) -> ExitCode {
+    let report = fallow_output::serialize_walkthrough_guide_json_output(
         guide,
+        type_aware,
         crate::output_runtime::telemetry_analysis_run_id().as_deref(),
-    ) {
-        let _ = crate::report::emit_report_json(&value, "review-walkthrough-guide", json_style);
-    }
-    ExitCode::SUCCESS
+    );
+    crate::audit::emit_advisory_json(report, "review-walkthrough-guide", json_style, type_aware)
 }
 
 /// Ingest the agent's judgment JSON from `path` and POST-VALIDATE it against
 /// the live graph: reject unanchored signal_ids (anti-hallucination), refuse the
 /// whole payload when the echoed graph-snapshot hash is stale (the tree moved).
 /// JSON renders the typed walkthrough-validation envelope (`kind:
-/// "review-walkthrough-validation"`). Always exit 0 (advisory).
+/// "review-walkthrough-validation"`). Only an unmet `--type-aware-require` fails it.
 ///
 /// A path that cannot be read yields an empty agent payload (default `""` hash),
 /// which never matches the current hash, so it is refused as stale, the safe
 /// direction: a missing or garbled agent file never accepts a judgment. The
 /// read error itself is reported on stderr naming the failing path, so a typo'd
 /// path is not misdiagnosed as a moved tree.
-#[must_use]
 pub fn print_walkthrough_file_result(
     result: &AuditResult,
     path: &std::path::Path,
     json_style: crate::json_style::JsonStyle,
 ) -> ExitCode {
     let contents = std::fs::read_to_string(path).unwrap_or_else(|error| {
-        eprintln!(
+        etextln!(
             "fallow: cannot read walkthrough file '{}': {error}",
             path.display()
         );
@@ -2066,14 +1342,14 @@ pub fn print_walkthrough_file_result(
         &change_anchor_ids,
         &current_hash,
     );
-    if let Ok(value) = fallow_output::serialize_walkthrough_validation_json_output(
+    let type_aware = result.type_aware_meta();
+    let report = fallow_output::serialize_walkthrough_validation_json_output(
         validation,
+        type_aware,
         crate::output_runtime::telemetry_analysis_run_id().as_deref(),
-    ) {
-        let _ =
-            crate::report::emit_report_json(&value, "review-walkthrough-validation", json_style);
-    }
-    ExitCode::SUCCESS
+    );
+    let kind = "review-walkthrough-validation";
+    crate::audit::emit_advisory_json(report, kind, json_style, type_aware)
 }
 
 /// Render the EXISTING walkthrough guide as a HUMAN terminal tour (or markdown
@@ -2081,9 +1357,7 @@ pub fn print_walkthrough_file_result(
 /// [`crate::audit_walkthrough::build_guide_from_result`]; this only renders it.
 ///
 /// Format dispatch on `result.output`:
-/// - `Json` delegates verbatim to [`print_walkthrough_guide_result`], so
-///   `--walkthrough --format json` is byte-identical to `--walkthrough-guide
-///   --format json` (the json-reuse seam, zero duplication).
+/// - `Json` writes the guide with the same serializer as `--walkthrough-guide`.
 /// - `Markdown` emits a paste-into-PR markdown tour to STDOUT.
 /// - every other format (Human / Compact / the CI envelopes) emits the colored
 ///   staged terminal tour: the Review Focus header + final status to stderr, the
@@ -2095,7 +1369,6 @@ pub fn print_walkthrough_file_result(
 /// carries neither: `root` displays paths, `cache_dir` locates the local
 /// viewed-state ledger. `mark_viewed` records files as viewed BEFORE rendering;
 /// the render itself is read-only. Always exit 0, even when the verdict is Fail.
-#[must_use]
 #[expect(
     clippy::too_many_arguments,
     reason = "walkthrough rendering needs its existing view state plus the JSON presentation style"
@@ -2109,25 +1382,21 @@ pub fn print_walkthrough_human_result(
     quiet: bool,
     json_style: crate::json_style::JsonStyle,
 ) -> ExitCode {
-    use fallow_config::OutputFormat;
-
-    // JSON reuses the single guide JSON path verbatim (no second serializer).
-    if matches!(result.output, OutputFormat::Json) {
-        return print_walkthrough_guide_result(result, json_style);
-    }
-
     let guide = crate::audit_walkthrough::build_guide_from_result(result);
-    record_walkthrough_marks(&guide, root, cache_dir, mark_viewed);
+    crate::walkthrough_state::record_guide_marks(&guide, root, cache_dir, mark_viewed);
+    if matches!(result.output, OutputFormat::Json) {
+        return print_walkthrough_guide(guide, result.type_aware_meta(), json_style);
+    }
 
     // Load the viewed-state ledger ONCE and share it across both surfaces, so the
     // markdown render honors `--mark-viewed` the same way the human render does
     // (the two formats agree on the same on-disk state instead of markdown
     // silently ignoring it).
-    let viewed = crate::walkthrough_state::load_viewed_state(cache_dir);
+    let viewed = crate::walkthrough_state::load_viewed_state(root, cache_dir);
 
     if matches!(result.output, OutputFormat::Markdown) {
         let viewed_files = crate::report::walkthrough_viewed_files(&guide, &viewed);
-        let markdown = fallow_api::build_walkthrough_markdown(&guide, root, &viewed_files);
+        let markdown = fallow_output::build_walkthrough_markdown(&guide, root, &viewed_files);
         outln!("{markdown}");
         return ExitCode::SUCCESS;
     }
@@ -2135,86 +1404,24 @@ pub fn print_walkthrough_human_result(
     let render = crate::report::build_walkthrough_human(&guide, &viewed, show_cleared);
     if !quiet {
         for line in &render.header {
-            eprintln!("{line}");
+            errln!("{line}");
         }
     }
     for line in &render.body {
         outln!("{line}");
     }
     if !quiet {
-        eprintln!("{}", render.status);
+        errln!("{}", render.status);
     }
     ExitCode::SUCCESS
 }
 
-/// Record each `--mark-viewed` path as viewed against the current guide hash.
-///
-/// Paths are normalized to the guide's root-relative VIEW key (the guide stores
-/// root-relative paths in `direction.order`). IO failures are swallowed: the
-/// viewed-state is a local convenience and must never change the exit code.
-fn record_walkthrough_marks(
-    guide: &crate::audit_walkthrough::WalkthroughGuide,
-    root: &std::path::Path,
-    cache_dir: &std::path::Path,
-    mark_viewed: &[std::path::PathBuf],
-) {
-    if mark_viewed.is_empty() {
-        return;
-    }
-    let keys: Vec<String> = mark_viewed
-        .iter()
-        .map(|path| walkthrough_view_key(path, root))
-        .collect();
-    let _ = crate::walkthrough_state::mark_viewed(cache_dir, &keys, &guide.graph_snapshot_hash);
-}
-
-/// Normalize a `--mark-viewed` path to the guide's root-relative, forward-slashed
-/// VIEW key, so a user can pass either an absolute or a relative path.
-fn walkthrough_view_key(path: &std::path::Path, root: &std::path::Path) -> String {
-    let rel = path.strip_prefix(root).unwrap_or(path);
-    rel.to_string_lossy().replace('\\', "/")
-}
-
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
-
-    use fallow_config::{AuditGate, OutputFormat};
     use fallow_output::REVIEW_BRIEF_SCHEMA_VERSION;
     use rustc_hash::FxHashSet;
 
-    use crate::audit::{AuditAttribution, AuditResult, AuditSummary, AuditVerdict};
-
-    #[test]
-    fn dependency_names_preserve_scopes_and_manifest_labels() {
-        let keys = [
-            "package.json::@scope/one",
-            "package.json::@scope/two",
-            "package.json::other",
-            "package.json::plain",
-            "packages/app/package.json::@scope/workspace",
-            "@scope/unqualified",
-        ]
-        .map(str::to_string);
-        assert_eq!(
-            dependency_key_names(&keys),
-            "@scope/one, @scope/two, other, plain, @scope/workspace (packages/app/package.json), @scope/unqualified"
-        );
-    }
-
-    #[test]
-    fn dependency_names_preserve_scoped_bumps_and_alias_ranges() {
-        let keys = [
-            "package.json::@scope/bumped@^1.0.0->^2.0.0",
-            "packages/app/package.json::plain@^1.0.0->^2.0.0",
-            "package.json::@scope/alias@npm:@other/pkg@^1.0.0->npm:@other/pkg@^2.0.0",
-        ]
-        .map(str::to_string);
-        assert_eq!(
-            dependency_key_names(&keys),
-            "@scope/bumped ^1.0.0 to ^2.0.0, plain ^1.0.0 to ^2.0.0 (packages/app/package.json), @scope/alias npm:@other/pkg@^1.0.0 to npm:@other/pkg@^2.0.0"
-        );
-    }
+    use crate::audit::AuditVerdict;
 
     fn str_set(files: &[&str]) -> FxHashSet<String> {
         files.iter().map(|file| (*file).to_string()).collect()
@@ -2255,54 +1462,10 @@ mod tests {
     }
 
     use super::*;
-
-    fn audit_result(verdict: AuditVerdict, output: OutputFormat) -> AuditResult {
-        AuditResult {
-            verdict,
-            summary: AuditSummary {
-                dead_code_issues: 0,
-                dead_code_has_errors: false,
-                dead_code_skipped: false,
-                complexity_skipped: false,
-                duplication_skipped: false,
-                complexity_findings: 0,
-                max_cyclomatic: None,
-                duplication_clone_groups: 0,
-            },
-            attribution: AuditAttribution {
-                gate: AuditGate::NewOnly,
-                ..AuditAttribution::default()
-            },
-            dupe_demotion_diff_source: None,
-            base_snapshot: None,
-            comparison: None,
-            base_snapshot_skipped: false,
-            changed_files_count: 0,
-            changed_files: Vec::new(),
-            base_ref: "origin/main".to_string(),
-            base_description: None,
-            head_sha: None,
-            output,
-            performance: false,
-            check: None,
-            dupes: None,
-            health: None,
-            elapsed: Duration::ZERO,
-            review_deltas: None,
-            weakening_signals: Vec::new(),
-            diff_risk: fallow_output::DiffRiskReport::default(),
-            routing: None,
-            ownership: None,
-            decision_surface: None,
-            graph_snapshot_hash: None,
-            change_anchors: Vec::new(),
-            diff_index: None,
-        }
-    }
+    use crate::audit::test_fixture::audit_result;
 
     #[test]
     fn brief_mode_always_returns_success_even_when_verdict_is_fail() {
-        // Human path.
         let human = audit_result(AuditVerdict::Fail, OutputFormat::Human);
         assert_eq!(
             print_brief_result(
@@ -2336,6 +1499,7 @@ mod tests {
         let result = audit_result(AuditVerdict::Fail, OutputFormat::Json);
         let value = fallow_output::serialize_review_brief_json_output(
             build_brief_json(&result, None).expect("brief json must build"),
+            result.type_aware_meta(),
             crate::output_runtime::telemetry_analysis_run_id().as_deref(),
         )
         .expect("brief json must serialize");
@@ -2346,18 +1510,6 @@ mod tests {
         assert_eq!(value["attribution"]["styling_introduced"], 0);
         assert_eq!(value["attribution"]["styling_inherited"], 0);
         assert_eq!(value["attribution"]["duplication_demoted"], 0);
-    }
-
-    #[test]
-    fn brief_json_is_byte_identical_on_repeated_serialization() {
-        // `elapsed: Duration::ZERO` and no telemetry: the brief JSON carries no
-        // timestamps or randomness, so two builds serialize byte-identically.
-        let result = audit_result(AuditVerdict::Warn, OutputFormat::Json);
-        let first = build_brief_json(&result, None).expect("first build");
-        let second = build_brief_json(&result, None).expect("second build");
-        let first_str = serde_json::to_string_pretty(&first).expect("serialize first");
-        let second_str = serde_json::to_string_pretty(&second).expect("serialize second");
-        assert_eq!(first_str, second_str);
     }
 
     #[test]
@@ -2493,9 +1645,7 @@ mod tests {
 
     #[test]
     fn graph_facts_carry_no_file_list() {
-        // The blast radius is Stage 3's alone. Stage 1 used to clone it verbatim,
-        // which put the same list on the wire twice and made half the envelope a
-        // duplicate.
+        // Keep the blast radius in Stage 3 only so the report does not repeat the file list.
         let facts = derive_graph_facts(&AnalysisResults::default());
         let value = serde_json::to_value(&facts).expect("graph facts serialize");
         let keys: Vec<&str> = value
@@ -3094,6 +2244,7 @@ mod tests {
                 change_shape: 0,
                 runtime: 0,
                 total: 1,
+                ..FocusScore::default()
             },
             label,
             reason: reason.to_string(),
@@ -3184,12 +2335,8 @@ mod tests {
         );
     }
 
-    fn decision(
-        question: &str,
-        tradeoff: &str,
-        experts: &[&str],
-    ) -> crate::audit_decision_surface::Decision {
-        use crate::audit_decision_surface::{Decision, DecisionCategory};
+    fn decision(question: &str, tradeoff: &str, experts: &[&str]) -> fallow_output::Decision {
+        use fallow_output::{Decision, DecisionCategory};
         Decision {
             signal_id: "sig".to_string(),
             category: DecisionCategory::PublicApiContract,
@@ -3219,7 +2366,7 @@ mod tests {
              ({exports}) imported by 312 files outside this PR. Does this change break \
              or alter what those callers expect?"
         );
-        let surface = crate::audit_decision_surface::DecisionSurface {
+        let surface = fallow_output::DecisionSurface {
             decisions: vec![decision(
                 &question,
                 "312 modules outside the diff consume this contract; changing its shape \
@@ -3230,7 +2377,7 @@ mod tests {
                     "third-handle",
                 ],
             )],
-            truncated: Some(crate::audit_decision_surface::TruncationNote {
+            truncated: Some(fallow_output::TruncationNote {
                 collapsed: 9,
                 reason: "9 more structural decisions collapsed below the cap of 4".to_string(),
             }),
@@ -3320,7 +2467,7 @@ mod tests {
     #[test]
     fn a_capped_member_list_keeps_the_path_and_the_ask() {
         let question = zod_shaped_question();
-        let lines = decision_surface_lines(&crate::audit_decision_surface::DecisionSurface {
+        let lines = decision_surface_lines(&fallow_output::DecisionSurface {
             decisions: vec![decision(&question, "", &[])],
             truncated: None,
             emitted_signal_ids: vec!["sig".to_string()],
@@ -3357,13 +2504,13 @@ mod tests {
         // count below measures the cap rather than a short fixture.
         let head = format!(
             "  1. [{}] ",
-            crate::audit_decision_surface::DecisionCategory::PublicApiContract.tag()
+            fallow_output::DecisionCategory::PublicApiContract.tag()
         );
         assert!(
             wrap_prose(&question, 80 - head.chars().count(), 73, elide_path).len() > 5,
             "the fixture must be one the cap actually shortens: {question}"
         );
-        let lines = decision_surface_lines(&crate::audit_decision_surface::DecisionSurface {
+        let lines = decision_surface_lines(&fallow_output::DecisionSurface {
             decisions: vec![decision(&question, "", &[])],
             truncated: None,
             emitted_signal_ids: vec!["sig".to_string()],
@@ -3409,7 +2556,7 @@ mod tests {
             "packages/zod/src/v4/core/parse.ts",
             "app/(marketing)/lib/api.ts",
         );
-        let lines = decision_surface_lines(&crate::audit_decision_surface::DecisionSurface {
+        let lines = decision_surface_lines(&fallow_output::DecisionSurface {
             decisions: vec![decision(&question, "", &[])],
             truncated: None,
             emitted_signal_ids: vec!["sig".to_string()],
@@ -3431,7 +2578,7 @@ mod tests {
 
     #[test]
     fn an_uncapped_question_is_promised_no_route_it_does_not_need() {
-        let lines = decision_surface_lines(&crate::audit_decision_surface::DecisionSurface {
+        let lines = decision_surface_lines(&fallow_output::DecisionSurface {
             decisions: vec![decision(
                 "`src/core.ts` changes exports (parse, decode) imported by 3 files outside \
                  this PR. Does this change break or alter what those callers expect?",
@@ -3449,7 +2596,7 @@ mod tests {
 
     #[test]
     fn a_decision_with_no_experts_omits_the_ask_line() {
-        let lines = decision_surface_lines(&crate::audit_decision_surface::DecisionSurface {
+        let lines = decision_surface_lines(&fallow_output::DecisionSurface {
             decisions: vec![decision("Widens the public surface. Intended?", "", &[])],
             truncated: None,
             emitted_signal_ids: vec!["sig".to_string()],
@@ -3460,8 +2607,7 @@ mod tests {
 
     #[test]
     fn an_empty_decision_surface_still_says_so() {
-        let lines =
-            decision_surface_lines(&crate::audit_decision_surface::DecisionSurface::default());
+        let lines = decision_surface_lines(&fallow_output::DecisionSurface::default());
         assert_eq!(
             lines.first().map(String::as_str),
             Some("Decisions: none (no consequential structural decision in this change)")
@@ -3640,14 +2786,6 @@ mod tests {
     }
 
     #[test]
-    fn a_symbol_list_that_fits_is_printed_whole() {
-        assert_eq!(
-            summarize_symbols(&["a".into(), "b".into()], 24),
-            ("a, b".to_string(), 0)
-        );
-    }
-
-    #[test]
     fn a_single_symbol_wider_than_the_budget_is_elided_not_dropped() {
         let (one, omitted) = summarize_symbols(&["aRidiculouslyLongExportedSymbolName".into()], 24);
         assert_eq!(omitted, 0);
@@ -3662,18 +2800,6 @@ mod tests {
     fn an_empty_closure_prints_nothing() {
         assert!(affected_lines(&ImpactClosureFacts::new(&[], Vec::new())).is_empty());
         assert!(affected_lines(&ImpactClosureFacts::default()).is_empty());
-    }
-
-    #[test]
-    fn coordination_gap_fact_carries_honest_scope_note() {
-        let gap = CoordinationGapFact {
-            changed_file: "src/core.ts".to_string(),
-            consumer_file: "src/mid.ts".to_string(),
-            consumed_symbols: vec!["compute".to_string()],
-            note: COORDINATION_GAP_NOTE.to_string(),
-        };
-        assert!(gap.note.contains("attention pointer"));
-        assert!(gap.note.contains("not a correctness proof"));
     }
 
     fn branching_fixture(

@@ -3,13 +3,10 @@ use crate::output::FixActionType;
 use crate::results::{DependencyOverrideSource, DuplicateLocation};
 use std::path::PathBuf;
 
-/// Helper: extract the kebab-case `type` discriminant from an
-/// [`IssueAction`] at a specific position. Returns `None` when the
-/// position is out of bounds or the action shape lacks a discriminant
-/// (today every variant has one).
-fn action_type(action: &IssueAction) -> &'static str {
+/// Return the kebab-case `type` discriminant for the test assertions.
+fn action_type(action: &FindingAction) -> &'static str {
     match action {
-        IssueAction::Fix(fix) => match fix.kind {
+        FindingAction::Fix(fix) => match fix.kind {
             FixActionType::RemoveExport => "remove-export",
             FixActionType::DeleteFile => "delete-file",
             FixActionType::RemoveDependency => "remove-dependency",
@@ -39,10 +36,13 @@ fn action_type(action: &IssueAction) -> &'static str {
             FixActionType::HoistDirective => "hoist-directive",
             FixActionType::WireServerAction => "wire-server-action",
             FixActionType::ProvideInject => "provide-inject",
+            FixActionType::UseTransactionClient => "use-transaction-client",
             FixActionType::UseLoadData => "use-load-data",
             FixActionType::RenderComponent => "render-component",
             FixActionType::UseComponentProp => "use-component-prop",
             FixActionType::ReviewComponentProp => "review-component-prop",
+            FixActionType::ReviewConstantParameter => "review-constant-parameter",
+            FixActionType::ReviewUnusedReturnKey => "review-unused-return-key",
             FixActionType::EmitComponentEvent => "emit-component-event",
             FixActionType::WireSvelteEvent => "wire-svelte-event",
             FixActionType::ComposeEffectLayer => "compose-effect-layer",
@@ -52,29 +52,32 @@ fn action_type(action: &IssueAction) -> &'static str {
             FixActionType::ResolveDynamicSegmentNameConflict => {
                 "resolve-dynamic-segment-name-conflict"
             }
+            FixActionType::RemoveExportAndTests => "remove-export-and-tests",
+            FixActionType::TestThroughInterface => "test-through-interface",
+            FixActionType::AddUniqueConstraint => "add-unique-constraint",
             FixActionType::AddSuppressionReason => "add-suppression-reason",
             FixActionType::RemoveStaleSuppression => "remove-stale-suppression",
         },
-        IssueAction::SuppressLine(_) => "suppress-line",
-        IssueAction::SuppressFile(_) => "suppress-file",
-        IssueAction::AddToConfig(_) => "add-to-config",
+        FindingAction::SuppressLine(_) => "suppress-line",
+        FindingAction::SuppressFile(_) => "suppress-file",
+        FindingAction::AddToConfig(_) => "add-to-config",
     }
 }
 
 fn assert_manual_fix_then_suppress(
-    actions: &[IssueAction],
+    actions: &[FindingAction],
     primary_type: &str,
     suppress_comment: &str,
 ) {
     assert_eq!(actions.len(), 2);
     assert_eq!(action_type(&actions[0]), primary_type);
-    let IssueAction::Fix(primary) = &actions[0] else {
+    let FindingAction::Fix(primary) = &actions[0] else {
         panic!("position-0 should be a manual fix action");
     };
     assert!(!primary.auto_fixable);
     assert!(primary.note.is_some());
     assert_eq!(action_type(&actions[1]), "suppress-line");
-    let IssueAction::SuppressLine(suppress) = &actions[1] else {
+    let FindingAction::SuppressLine(suppress) = &actions[1] else {
         panic!("position-1 should be a suppress-line action");
     };
     assert_eq!(suppress.comment, suppress_comment);
@@ -88,9 +91,10 @@ fn pnpm_catalog_entry_action_is_auto_fixable() {
         path: PathBuf::from("pnpm-workspace.yaml"),
         line: 3,
         hardcoded_consumers: vec![],
+        delegated: false,
     });
 
-    let IssueAction::Fix(fix) = &finding.actions[0] else {
+    let FindingAction::Fix(fix) = &finding.actions[0] else {
         panic!("position-0 should be a fix action");
     };
     assert!(fix.auto_fixable);
@@ -106,9 +110,10 @@ fn bun_package_json_catalog_entry_action_is_manual_only() {
         path: PathBuf::from("package.json"),
         line: 4,
         hardcoded_consumers: vec![],
+        delegated: false,
     });
 
-    let IssueAction::Fix(fix) = &finding.actions[0] else {
+    let FindingAction::Fix(fix) = &finding.actions[0] else {
         panic!("position-0 should be a fix action");
     };
     assert!(!fix.auto_fixable);
@@ -122,14 +127,54 @@ fn bun_package_json_empty_catalog_group_action_is_manual_only() {
         catalog_name: "empty".to_string(),
         path: PathBuf::from("package.json"),
         line: 4,
+        delegated: false,
     });
 
-    let IssueAction::Fix(fix) = &finding.actions[0] else {
+    let FindingAction::Fix(fix) = &finding.actions[0] else {
         panic!("position-0 should be a fix action");
     };
     assert!(!fix.auto_fixable);
     assert!(fix.description.contains("manually"));
     assert_eq!(finding.actions.len(), 1);
+}
+
+#[test]
+fn delegated_pnpm_workspace_catalog_entry_and_group_are_not_auto_fixable() {
+    let entry_finding = UnusedCatalogEntryFinding::with_actions(UnusedCatalogEntry {
+        entry_name: "unused".to_string(),
+        catalog_name: "default".to_string(),
+        path: PathBuf::from("sub/pnpm-workspace.yaml"),
+        line: 3,
+        hardcoded_consumers: vec![],
+        delegated: true,
+    });
+    let FindingAction::Fix(entry_fix) = &entry_finding.actions[0] else {
+        panic!("position-0 should be a fix action");
+    };
+    assert!(!entry_fix.auto_fixable);
+    assert!(
+        entry_fix
+            .note
+            .as_deref()
+            .is_some_and(|n| n.contains("delegated"))
+    );
+
+    let group_finding = EmptyCatalogGroupFinding::with_actions(EmptyCatalogGroup {
+        catalog_name: "empty".to_string(),
+        path: PathBuf::from("sub/pnpm-workspace.yaml"),
+        line: 4,
+        delegated: true,
+    });
+    let FindingAction::Fix(group_fix) = &group_finding.actions[0] else {
+        panic!("position-0 should be a fix action");
+    };
+    assert!(!group_fix.auto_fixable);
+    assert!(
+        group_fix
+            .note
+            .as_deref()
+            .is_some_and(|n| n.contains("delegated"))
+    );
 }
 
 #[test]
@@ -146,6 +191,29 @@ fn unprovided_inject_primary_action_is_provide_inject() {
         &finding.actions,
         "provide-inject",
         "// fallow-ignore-next-line unprovided-inject",
+    );
+}
+
+#[test]
+fn write_outside_transaction_primary_action_is_use_transaction_client() {
+    let finding = WriteOutsideTransactionFinding::with_actions(WriteOutsideTransaction {
+        path: PathBuf::from("src/orders.ts"),
+        callee: "this.prisma.payment.create".to_string(),
+        outer_client: "this.prisma".to_string(),
+        transaction_client: Some("tx".to_string()),
+        transaction_line: 5,
+        line: 7,
+        col: 12,
+    });
+
+    assert_eq!(
+        finding.write.replacement().as_deref(),
+        Some("tx.payment.create")
+    );
+    assert_manual_fix_then_suppress(
+        &finding.actions,
+        "use-transaction-client",
+        "// fallow-ignore-next-line write-outside-transaction",
     );
 }
 
@@ -264,7 +332,7 @@ fn unresolved_import_actions_include_ignore_unresolved_imports_config_suppress()
 
     assert_eq!(action_type(&finding.actions[0]), "resolve-import");
     assert_eq!(action_type(&finding.actions[1]), "add-to-config");
-    let IssueAction::AddToConfig(action) = &finding.actions[1] else {
+    let FindingAction::AddToConfig(action) = &finding.actions[1] else {
         panic!("position-1 should be AddToConfig");
     };
     assert!(!action.auto_fixable);
@@ -305,8 +373,8 @@ fn unresolved_catalog_position_0_is_add_when_no_alternatives() {
         "add-catalog-entry",
         "position-0 must be `add-catalog-entry` when no alternative catalog declares the package"
     );
-    let IssueAction::Fix(fix) = &finding.actions[0] else {
-        panic!("position-0 should be an IssueAction::Fix");
+    let FindingAction::Fix(fix) = &finding.actions[0] else {
+        panic!("position-0 should be a FindingAction::Fix");
     };
     assert!(
         fix.available_in_catalogs.is_none(),
@@ -339,8 +407,8 @@ fn unresolved_catalog_position_0_is_update_when_alternatives_exist() {
         "update-catalog-reference",
         "position-0 must be `update-catalog-reference` when at least one alternative catalog declares the package"
     );
-    let IssueAction::Fix(fix) = &finding.actions[0] else {
-        panic!("position-0 should be an IssueAction::Fix");
+    let FindingAction::Fix(fix) = &finding.actions[0] else {
+        panic!("position-0 should be a FindingAction::Fix");
     };
     assert_eq!(
         fix.available_in_catalogs.as_deref(),
@@ -366,8 +434,8 @@ fn unresolved_catalog_position_0_is_update_when_alternatives_exist() {
         action_type(&finding_two.actions[0]),
         "update-catalog-reference"
     );
-    let IssueAction::Fix(fix_two) = &finding_two.actions[0] else {
-        panic!("position-0 should be an IssueAction::Fix");
+    let FindingAction::Fix(fix_two) = &finding_two.actions[0] else {
+        panic!("position-0 should be a FindingAction::Fix");
     };
     assert!(
         fix_two.suggested_target.is_none(),
@@ -423,7 +491,7 @@ fn duplicate_exports_position_0_is_add_to_config_not_remove_duplicate() {
     let mut promoted = finding;
     promoted.set_config_fixable(true);
     assert_eq!(action_type(&promoted.actions[0]), "add-to-config");
-    let IssueAction::AddToConfig(action) = &promoted.actions[0] else {
+    let FindingAction::AddToConfig(action) = &promoted.actions[0] else {
         panic!("position-0 should still be AddToConfig after set_config_fixable");
     };
     assert!(
@@ -432,7 +500,7 @@ fn duplicate_exports_position_0_is_add_to_config_not_remove_duplicate() {
     );
 }
 
-/// Invariant: a duplicate-exports finding with empty `locations`
+/// Invariant: a duplicate-export finding with empty `locations`
 /// degenerate input drops the `add-to-config` action entirely, so
 /// position 0 falls through to `remove-duplicate`. Documents the
 /// degenerate-case contract.
@@ -457,6 +525,48 @@ fn duplicate_exports_no_locations_falls_through_to_remove_duplicate() {
         "remove-duplicate",
         "set_config_fixable is a no-op when position-0 is not add-to-config"
     );
+}
+
+/// Invariant: the `ignoreExports` rule names only the duplicate export. A
+/// `"*"` entry hides every export of the file, so an export whose own name is
+/// `*` gets no config action and no note that recommends `ignoreExports`.
+#[test]
+fn duplicate_exports_never_suggest_a_wildcard_ignore_rule() {
+    let finding = |name: &str| {
+        DuplicateExportFinding::with_actions(DuplicateExport {
+            export_name: name.to_string(),
+            locations: ["src/a.ts", "src/b.ts"]
+                .map(|path| DuplicateLocation {
+                    path: PathBuf::from(path),
+                    line: 1,
+                    col: 0,
+                })
+                .to_vec(),
+        })
+    };
+
+    let named = finding("Root");
+    let FindingAction::AddToConfig(action) = &named.actions[0] else {
+        panic!("position-0 should be AddToConfig");
+    };
+    let AddToConfigValue::ExportsRules(rules) = &action.value else {
+        panic!("ignoreExports action should carry rules");
+    };
+    assert!(rules.iter().all(|rule| rule.exports == ["Root"]));
+    let FindingAction::Fix(fix) = &named.actions[1] else {
+        panic!("position-1 should be a fix action");
+    };
+    assert_eq!(fix.note.as_deref(), Some(NAMESPACE_BARREL_HINT));
+
+    let star = finding("*");
+    assert_eq!(
+        star.actions.iter().map(action_type).collect::<Vec<_>>(),
+        ["remove-duplicate", "suppress-line"]
+    );
+    let FindingAction::Fix(fix) = &star.actions[0] else {
+        panic!("position-0 should be a fix action");
+    };
+    assert_eq!(fix.note, None);
 }
 
 /// Invariant: misconfigured-dependency-override with empty

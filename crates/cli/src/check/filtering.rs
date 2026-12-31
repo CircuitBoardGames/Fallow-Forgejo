@@ -1,92 +1,19 @@
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::ExitCode;
 
 use fallow_config::OutputFormat;
-use fallow_engine::workspace_scope::{WorkspaceScopeError, WorkspaceScopeMode};
+use fallow_engine::workspace_scope::{WorkspaceScope, WorkspaceScopeError, WorkspaceScopeMode};
 
 use crate::error::emit_input_error;
-/// Scope results to the union of the given workspace roots.
-///
-/// The full cross-workspace graph is still built (so cross-package imports
-/// are resolved), but only issues from files under any `ws_root` are reported.
-///
-/// Any issue whose path starts with one of the roots passes; dependency-level
-/// issues are scoped to the matching workspaces' own `package.json` files.
-pub fn filter_to_workspaces(
-    results: &mut fallow_types::results::AnalysisResults,
-    ws_roots: &[PathBuf],
-) {
-    fallow_engine::dead_code::filter_to_workspaces(results, ws_roots);
-}
 
 pub use fallow_engine::changed_files::changed_files as try_get_changed_files;
+#[cfg(test)]
+use fallow_engine::dead_code::filter_to_workspaces;
 
-/// Drop the findings whose source line is not on an added line of the diff.
-/// The one implementation lives in the engine, so the CLI and the programmatic
-/// API filter a diff the same way.
-pub use fallow_engine::diff_scope::filter_dead_code_by_diff as filter_results_by_diff;
-
-/// Strict gate predicate for `fallow security --gate new` (issue #886): retain a
-/// security finding ONLY when the change INTRODUCED it, not merely when it lives
-/// in a changed file.
-///
-/// This is deliberately STRICTER than the advisory `filter_results_by_diff`: a
-/// CI gate that fails on "a pre-existing sink in a file the PR happened to touch"
-/// is a flapping gate, so this drops the two file-level / pass-through conditions
-/// the advisory display keeps:
-/// - the `SecretSource && touches_file` FILE-level exception (advisory keeps it so
-///   you SEE a leak when you edit the secret-reading file; in a gate it fires on
-///   an untouched sink the moment any env-config file is touched), and
-/// - the `Intermediate` / `ClientBoundary` pass-through hop lines (editing an
-///   unrelated line in a transit module is not new exposure).
-///
-/// It KEEPS the sink anchor on an added line (a genuinely new sink) AND an
-/// `UntrustedSource` / `ModuleSource` / `Sink` trace hop on an added line (a
-/// change that wires a new untrusted source INTO an existing sink is real new
-/// exposure that anchor-line-only would miss; `ModuleSource` covers the
-/// module-level cross-module source node, the role the arg-vs-module split
-/// (#1093) renamed it to, so wiring a source-module import on an added line
-/// still trips the gate). Unfilterable paths (outside `root`) are RETAINED
-/// (`line_in_diff` returns `true` for them): a candidate the gate cannot prove is
-/// old fails conservatively, the safe direction for a security gate.
-pub fn retain_gate_new(
-    results: &mut fallow_types::results::AnalysisResults,
-    diff_index: &crate::report::ci::diff_filter::DiffIndex,
-    root: &Path,
-) {
-    use fallow_types::results::TraceHopRole;
-
-    let line_in_diff = |path: &Path, line: u32| -> bool {
-        match diff_index.key_for(path, root) {
-            Some(p) => diff_index
-                .added_lines_in(&p)
-                .is_some_and(|set| set.contains(&u64::from(line))),
-            None => true,
-        }
-    };
-    let taint_hop_added = |path: &Path, line: u32, role: TraceHopRole| -> bool {
-        matches!(
-            role,
-            TraceHopRole::UntrustedSource | TraceHopRole::ModuleSource | TraceHopRole::Sink
-        ) && line_in_diff(path, line)
-    };
-
-    results.security_findings.retain(|f| {
-        line_in_diff(&f.path, f.line)
-            || f.trace
-                .iter()
-                .any(|hop| taint_hop_added(&hop.path, hop.line, hop.role))
-            || f.reachability.as_ref().is_some_and(|reachability| {
-                reachability
-                    .untrusted_source_trace
-                    .iter()
-                    .any(|hop| taint_hop_added(&hop.path, hop.line, hop.role))
-            })
-    });
-    results
-        .security_unresolved_callee_diagnostics
-        .retain(|d| line_in_diff(&d.path, d.line));
-}
+#[cfg(test)]
+use fallow_engine::diff_scope::filter_dead_code_by_diff as filter_results_by_diff;
+#[cfg(test)]
+use fallow_engine::programmatic::security::retain_gate_new;
 
 /// Resolve whichever workspace scoping flag the user passed. Returns `None`
 /// when neither `--workspace` nor `--changed-workspaces` is set, so callers
@@ -99,19 +26,54 @@ pub fn resolve_workspace_scope(
     workspace: Option<&[String]>,
     changed_workspaces: Option<&str>,
     workspace_patterns: &[String],
+    ignore_workspaces: &fallow_config::IgnoreWorkspacesMatcher,
     output: OutputFormat,
-) -> Result<Option<Vec<PathBuf>>, ExitCode> {
-    let workspaces = fallow_engine::discover::discover_workspace_packages_with_patterns(
+) -> Result<Option<WorkspaceScope>, ExitCode> {
+    if workspace.is_none() && changed_workspaces.is_none() {
+        return Ok(None);
+    }
+    let workspaces = fallow_engine::discover::discover_workspace_packages_with_ignores(
         root,
         workspace_patterns,
+        ignore_workspaces,
     );
-    fallow_engine::workspace_scope::resolve_workspace_scope_roots(
+    fallow_engine::workspace_scope::resolve_workspace_scope(
         root,
         workspace,
         changed_workspaces,
         &workspaces,
+        ignore_workspaces,
     )
     .map_err(|err| emit_workspace_scope_error(err, output))
+}
+
+/// Resolve `--workspace` patterns against workspaces that the caller has
+/// already discovered, for example the workspaces of an analysis session.
+pub fn resolve_workspace_scope_in(
+    root: &Path,
+    patterns: &[String],
+    workspaces: &[fallow_config::WorkspaceInfo],
+    output: OutputFormat,
+) -> Result<WorkspaceScope, ExitCode> {
+    let empty = fallow_config::IgnoreWorkspacesMatcher::empty();
+    fallow_engine::workspace_scope::resolve_workspace_scope(
+        root,
+        Some(patterns),
+        None,
+        workspaces,
+        &empty,
+    )
+    .map_err(|err| emit_workspace_scope_error(err, output))?
+    .ok_or_else(|| {
+        emit_workspace_scope_error(
+            WorkspaceScopeError::NoWorkspaces {
+                mode: WorkspaceScopeMode::Workspace,
+                patterns: patterns.to_vec(),
+                git_ref: None,
+            },
+            output,
+        )
+    })
 }
 
 fn emit_workspace_scope_error(err: WorkspaceScopeError, output: OutputFormat) -> ExitCode {
@@ -173,22 +135,24 @@ fn quote_owned_patterns(patterns: &[String]) -> String {
 }
 
 #[cfg(test)]
+#[path = "filtering_gate_tests.rs"]
+mod gate_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+    use crate::report::ci::diff_filter::DiffIndex;
     use fallow_engine::changed_files::filter_results_by_changed_files as filter_changed_files;
-    use fallow_types::extract::MemberKind;
     use fallow_types::extract::{SkippedSecurityCalleeExpressionKind, SkippedSecurityCalleeReason};
     use fallow_types::output_dead_code::*;
     use fallow_types::results::*;
     use fallow_types::results::{SecurityReachability, SecuritySeverity};
     use std::path::PathBuf;
 
-    /// Test shim: single-workspace variant on top of `filter_to_workspaces`.
-    fn filter_to_workspace(results: &mut AnalysisResults, ws_root: &Path) {
-        filter_to_workspaces(results, std::slice::from_ref(&ws_root.to_path_buf()));
-    }
-
-    fn unresolved_callee_diagnostic(path: &str, line: u32) -> SecurityUnresolvedCalleeDiagnostic {
+    pub(super) fn unresolved_callee_diagnostic(
+        path: &str,
+        line: u32,
+    ) -> SecurityUnresolvedCalleeDiagnostic {
         SecurityUnresolvedCalleeDiagnostic {
             path: PathBuf::from(path),
             line,
@@ -196,306 +160,6 @@ mod tests {
             reason: SkippedSecurityCalleeReason::DynamicDispatch,
             expression_kind: SkippedSecurityCalleeExpressionKind::Other,
         }
-    }
-
-    #[test]
-    fn filter_to_workspace_keeps_files_under_ws_root() {
-        let mut results = AnalysisResults::default();
-        results
-            .unused_files
-            .push(UnusedFileFinding::with_actions(UnusedFile {
-                path: PathBuf::from("/project/packages/ui/src/button.ts"),
-            }));
-        results
-            .unused_files
-            .push(UnusedFileFinding::with_actions(UnusedFile {
-                path: PathBuf::from("/project/packages/api/src/handler.ts"),
-            }));
-
-        let ws_root = PathBuf::from("/project/packages/ui");
-        filter_to_workspace(&mut results, &ws_root);
-
-        assert_eq!(results.unused_files.len(), 1);
-        assert_eq!(
-            results.unused_files[0].file.path,
-            PathBuf::from("/project/packages/ui/src/button.ts")
-        );
-    }
-
-    #[test]
-    fn filter_to_workspace_scopes_unresolved_callee_diagnostics() {
-        let mut results = AnalysisResults::default();
-        results
-            .security_unresolved_callee_diagnostics
-            .push(unresolved_callee_diagnostic(
-                "/project/packages/ui/src/a.ts",
-                3,
-            ));
-        results
-            .security_unresolved_callee_diagnostics
-            .push(unresolved_callee_diagnostic(
-                "/project/packages/api/src/b.ts",
-                3,
-            ));
-
-        let ws_root = PathBuf::from("/project/packages/ui");
-        filter_to_workspace(&mut results, &ws_root);
-
-        assert_eq!(results.security_unresolved_callee_diagnostics.len(), 1);
-        assert_eq!(
-            results.security_unresolved_callee_diagnostics[0].path,
-            PathBuf::from("/project/packages/ui/src/a.ts")
-        );
-    }
-
-    #[test]
-    fn filter_to_workspace_scopes_dependencies_to_ws_package_json() {
-        let mut results = AnalysisResults::default();
-        results
-            .unused_dependencies
-            .push(UnusedDependencyFinding::with_actions(UnusedDependency {
-                package_name: "lodash".into(),
-                location: DependencyLocation::Dependencies,
-                path: PathBuf::from("/project/package.json"),
-                line: 5,
-                used_in_workspaces: Vec::new(),
-                declared_and_imported_in: Vec::new(),
-            }));
-        results
-            .unused_dependencies
-            .push(UnusedDependencyFinding::with_actions(UnusedDependency {
-                package_name: "react".into(),
-                location: DependencyLocation::Dependencies,
-                path: PathBuf::from("/project/packages/ui/package.json"),
-                line: 5,
-                used_in_workspaces: Vec::new(),
-                declared_and_imported_in: Vec::new(),
-            }));
-        results
-            .unused_dev_dependencies
-            .push(UnusedDevDependencyFinding::with_actions(UnusedDependency {
-                package_name: "vitest".into(),
-                location: DependencyLocation::DevDependencies,
-                path: PathBuf::from("/project/packages/ui/package.json"),
-                line: 5,
-                used_in_workspaces: Vec::new(),
-                declared_and_imported_in: Vec::new(),
-            }));
-
-        let ws_root = PathBuf::from("/project/packages/ui");
-        filter_to_workspace(&mut results, &ws_root);
-
-        assert_eq!(results.unused_dependencies.len(), 1);
-        assert_eq!(results.unused_dependencies[0].dep.package_name, "react");
-        assert_eq!(results.unused_dev_dependencies.len(), 1);
-        assert_eq!(
-            results.unused_dev_dependencies[0].dep.package_name,
-            "vitest"
-        );
-    }
-
-    #[test]
-    fn filter_to_workspace_scopes_unlisted_deps_by_importer() {
-        let mut results = AnalysisResults::default();
-        results
-            .unlisted_dependencies
-            .push(UnlistedDependencyFinding::with_actions(
-                UnlistedDependency {
-                    package_name: "chalk".into(),
-                    imported_from: vec![ImportSite {
-                        path: PathBuf::from("/project/packages/ui/src/a.ts"),
-                        line: 1,
-                        col: 0,
-                    }],
-                },
-            ));
-        results
-            .unlisted_dependencies
-            .push(UnlistedDependencyFinding::with_actions(
-                UnlistedDependency {
-                    package_name: "debug".into(),
-                    imported_from: vec![ImportSite {
-                        path: PathBuf::from("/project/packages/api/src/b.ts"),
-                        line: 1,
-                        col: 0,
-                    }],
-                },
-            ));
-
-        let ws_root = PathBuf::from("/project/packages/ui");
-        filter_to_workspace(&mut results, &ws_root);
-
-        assert_eq!(results.unlisted_dependencies.len(), 1);
-        assert_eq!(results.unlisted_dependencies[0].dep.package_name, "chalk");
-    }
-
-    #[test]
-    fn filter_to_workspace_drops_duplicate_exports_below_two_locations() {
-        let mut results = AnalysisResults::default();
-        results
-            .duplicate_exports
-            .push(DuplicateExportFinding::with_actions(DuplicateExport {
-                export_name: "helper".into(),
-                locations: vec![
-                    DuplicateLocation {
-                        path: PathBuf::from("/project/packages/ui/src/a.ts"),
-                        line: 15,
-                        col: 0,
-                    },
-                    DuplicateLocation {
-                        path: PathBuf::from("/project/packages/api/src/b.ts"),
-                        line: 30,
-                        col: 0,
-                    },
-                ],
-            }));
-        results
-            .duplicate_exports
-            .push(DuplicateExportFinding::with_actions(DuplicateExport {
-                export_name: "utils".into(),
-                locations: vec![
-                    DuplicateLocation {
-                        path: PathBuf::from("/project/packages/ui/src/c.ts"),
-                        line: 15,
-                        col: 0,
-                    },
-                    DuplicateLocation {
-                        path: PathBuf::from("/project/packages/ui/src/d.ts"),
-                        line: 30,
-                        col: 0,
-                    },
-                ],
-            }));
-
-        let ws_root = PathBuf::from("/project/packages/ui");
-        filter_to_workspace(&mut results, &ws_root);
-
-        assert_eq!(results.duplicate_exports.len(), 1);
-        assert_eq!(results.duplicate_exports[0].export.export_name, "utils");
-    }
-
-    #[test]
-    fn filter_to_workspace_scopes_exports_and_types() {
-        let mut results = AnalysisResults::default();
-        results
-            .unused_exports
-            .push(UnusedExportFinding::with_actions(UnusedExport {
-                path: PathBuf::from("/project/packages/ui/src/a.ts"),
-                export_name: "A".into(),
-                is_type_only: false,
-                line: 1,
-                col: 0,
-                span_start: 0,
-                is_re_export: false,
-                deprecated: false,
-                deprecated_reason: None,
-            }));
-        results
-            .unused_exports
-            .push(UnusedExportFinding::with_actions(UnusedExport {
-                path: PathBuf::from("/project/packages/api/src/b.ts"),
-                export_name: "B".into(),
-                is_type_only: false,
-                line: 2,
-                col: 0,
-                span_start: 0,
-                is_re_export: false,
-                deprecated: false,
-                deprecated_reason: None,
-            }));
-        results
-            .unused_types
-            .push(UnusedTypeFinding::with_actions(UnusedExport {
-                path: PathBuf::from("/project/packages/ui/src/types.ts"),
-                export_name: "T".into(),
-                is_type_only: true,
-                line: 1,
-                col: 0,
-                span_start: 0,
-                is_re_export: false,
-                deprecated: false,
-                deprecated_reason: None,
-            }));
-
-        let ws_root = PathBuf::from("/project/packages/ui");
-        filter_to_workspace(&mut results, &ws_root);
-
-        assert_eq!(results.unused_exports.len(), 1);
-        assert_eq!(results.unused_exports[0].export.export_name, "A");
-        assert_eq!(results.unused_types.len(), 1);
-        assert_eq!(results.unused_types[0].export.export_name, "T");
-    }
-
-    #[test]
-    fn filter_to_workspace_scopes_type_only_dependencies() {
-        let mut results = AnalysisResults::default();
-        results
-            .type_only_dependencies
-            .push(TypeOnlyDependencyFinding::with_actions(
-                TypeOnlyDependency {
-                    package_name: "zod".into(),
-                    path: PathBuf::from("/project/packages/ui/package.json"),
-                    line: 8,
-                },
-            ));
-        results
-            .type_only_dependencies
-            .push(TypeOnlyDependencyFinding::with_actions(
-                TypeOnlyDependency {
-                    package_name: "yup".into(),
-                    path: PathBuf::from("/project/package.json"),
-                    line: 8,
-                },
-            ));
-
-        let ws_root = PathBuf::from("/project/packages/ui");
-        filter_to_workspace(&mut results, &ws_root);
-
-        assert_eq!(results.type_only_dependencies.len(), 1);
-        assert_eq!(results.type_only_dependencies[0].dep.package_name, "zod");
-    }
-
-    #[test]
-    fn filter_to_workspace_scopes_enum_and_class_members() {
-        let mut results = AnalysisResults::default();
-        results
-            .unused_enum_members
-            .push(UnusedEnumMemberFinding::with_actions(UnusedMember {
-                path: PathBuf::from("/project/packages/ui/src/enums.ts"),
-                parent_name: "Color".into(),
-                member_name: "Red".into(),
-                kind: MemberKind::EnumMember,
-                line: 2,
-                col: 0,
-            }));
-        results
-            .unused_enum_members
-            .push(UnusedEnumMemberFinding::with_actions(UnusedMember {
-                path: PathBuf::from("/project/packages/api/src/enums.ts"),
-                parent_name: "Status".into(),
-                member_name: "Active".into(),
-                kind: MemberKind::EnumMember,
-                line: 3,
-                col: 0,
-            }));
-        results
-            .unused_class_members
-            .push(UnusedClassMemberFinding::with_actions(UnusedMember {
-                path: PathBuf::from("/project/packages/ui/src/service.ts"),
-                parent_name: "Svc".into(),
-                member_name: "init".into(),
-                kind: MemberKind::ClassMethod,
-                line: 5,
-                col: 0,
-            }));
-
-        let ws_root = PathBuf::from("/project/packages/ui");
-        filter_to_workspace(&mut results, &ws_root);
-
-        assert_eq!(results.unused_enum_members.len(), 1);
-        assert_eq!(results.unused_enum_members[0].member.member_name, "Red");
-        assert_eq!(results.unused_class_members.len(), 1);
-        assert_eq!(results.unused_class_members[0].member.member_name, "init");
     }
 
     #[test]
@@ -525,709 +189,6 @@ mod tests {
     }
 
     #[test]
-    fn filter_changed_files_preserves_unused_deps() {
-        let mut results = AnalysisResults::default();
-        results
-            .unused_dependencies
-            .push(UnusedDependencyFinding::with_actions(UnusedDependency {
-                package_name: "lodash".into(),
-                location: DependencyLocation::Dependencies,
-                path: PathBuf::from("/project/package.json"),
-                line: 5,
-                used_in_workspaces: Vec::new(),
-                declared_and_imported_in: Vec::new(),
-            }));
-        results
-            .unused_dev_dependencies
-            .push(UnusedDevDependencyFinding::with_actions(UnusedDependency {
-                package_name: "jest".into(),
-                location: DependencyLocation::DevDependencies,
-                path: PathBuf::from("/project/package.json"),
-                line: 10,
-                used_in_workspaces: Vec::new(),
-                declared_and_imported_in: Vec::new(),
-            }));
-
-        let changed = rustc_hash::FxHashSet::default(); // empty set
-
-        filter_changed_files(&mut results, &changed);
-
-        assert_eq!(results.unused_dependencies.len(), 1);
-        assert_eq!(results.unused_dev_dependencies.len(), 1);
-    }
-
-    #[test]
-    fn filter_changed_files_filters_exports_by_path() {
-        let mut results = AnalysisResults::default();
-        results
-            .unused_exports
-            .push(UnusedExportFinding::with_actions(UnusedExport {
-                path: PathBuf::from("/project/src/a.ts"),
-                export_name: "foo".into(),
-                is_type_only: false,
-                line: 1,
-                col: 0,
-                span_start: 0,
-                is_re_export: false,
-                deprecated: false,
-                deprecated_reason: None,
-            }));
-        results
-            .unused_exports
-            .push(UnusedExportFinding::with_actions(UnusedExport {
-                path: PathBuf::from("/project/src/b.ts"),
-                export_name: "bar".into(),
-                is_type_only: false,
-                line: 1,
-                col: 0,
-                span_start: 0,
-                is_re_export: false,
-                deprecated: false,
-                deprecated_reason: None,
-            }));
-
-        let mut changed = rustc_hash::FxHashSet::default();
-        changed.insert(PathBuf::from("/project/src/b.ts"));
-
-        filter_changed_files(&mut results, &changed);
-
-        assert_eq!(results.unused_exports.len(), 1);
-        assert_eq!(results.unused_exports[0].export.export_name, "bar");
-    }
-
-    #[test]
-    fn filter_changed_files_drops_duplicate_exports_below_two() {
-        let mut results = AnalysisResults::default();
-        results
-            .duplicate_exports
-            .push(DuplicateExportFinding::with_actions(DuplicateExport {
-                export_name: "helper".into(),
-                locations: vec![
-                    DuplicateLocation {
-                        path: PathBuf::from("/project/src/a.ts"),
-                        line: 1,
-                        col: 0,
-                    },
-                    DuplicateLocation {
-                        path: PathBuf::from("/project/src/b.ts"),
-                        line: 2,
-                        col: 0,
-                    },
-                ],
-            }));
-
-        let mut changed = rustc_hash::FxHashSet::default();
-        changed.insert(PathBuf::from("/project/src/a.ts"));
-
-        filter_changed_files(&mut results, &changed);
-
-        assert!(results.duplicate_exports.is_empty());
-    }
-
-    #[test]
-    fn filter_changed_files_keeps_circular_deps_if_any_file_changed() {
-        let mut results = AnalysisResults::default();
-        results
-            .circular_dependencies
-            .push(CircularDependencyFinding::with_actions(
-                CircularDependency {
-                    files: vec![
-                        PathBuf::from("/project/src/a.ts"),
-                        PathBuf::from("/project/src/b.ts"),
-                    ],
-                    length: 2,
-                    line: 1,
-                    col: 0,
-                    edges: Vec::new(),
-                    is_cross_package: false,
-                },
-            ));
-
-        let mut changed = rustc_hash::FxHashSet::default();
-        changed.insert(PathBuf::from("/project/src/b.ts"));
-
-        filter_changed_files(&mut results, &changed);
-
-        assert_eq!(results.circular_dependencies.len(), 1);
-    }
-
-    #[test]
-    fn filter_changed_files_removes_circular_deps_if_no_file_changed() {
-        let mut results = AnalysisResults::default();
-        results
-            .circular_dependencies
-            .push(CircularDependencyFinding::with_actions(
-                CircularDependency {
-                    files: vec![
-                        PathBuf::from("/project/src/a.ts"),
-                        PathBuf::from("/project/src/b.ts"),
-                    ],
-                    length: 2,
-                    line: 1,
-                    col: 0,
-                    edges: Vec::new(),
-                    is_cross_package: false,
-                },
-            ));
-
-        let mut changed = rustc_hash::FxHashSet::default();
-        changed.insert(PathBuf::from("/project/src/c.ts"));
-
-        filter_changed_files(&mut results, &changed);
-
-        assert!(results.circular_dependencies.is_empty());
-    }
-
-    #[test]
-    fn filter_changed_files_keeps_unlisted_dep_if_importer_changed() {
-        let mut results = AnalysisResults::default();
-        results
-            .unlisted_dependencies
-            .push(UnlistedDependencyFinding::with_actions(
-                UnlistedDependency {
-                    package_name: "chalk".into(),
-                    imported_from: vec![ImportSite {
-                        path: PathBuf::from("/project/src/a.ts"),
-                        line: 1,
-                        col: 0,
-                    }],
-                },
-            ));
-
-        let mut changed = rustc_hash::FxHashSet::default();
-        changed.insert(PathBuf::from("/project/src/a.ts"));
-
-        filter_changed_files(&mut results, &changed);
-
-        assert_eq!(results.unlisted_dependencies.len(), 1);
-    }
-
-    #[test]
-    fn filter_changed_files_removes_unlisted_dep_if_no_importer_changed() {
-        let mut results = AnalysisResults::default();
-        results
-            .unlisted_dependencies
-            .push(UnlistedDependencyFinding::with_actions(
-                UnlistedDependency {
-                    package_name: "chalk".into(),
-                    imported_from: vec![ImportSite {
-                        path: PathBuf::from("/project/src/a.ts"),
-                        line: 1,
-                        col: 0,
-                    }],
-                },
-            ));
-
-        let mut changed = rustc_hash::FxHashSet::default();
-        changed.insert(PathBuf::from("/project/src/b.ts"));
-
-        filter_changed_files(&mut results, &changed);
-
-        assert!(results.unlisted_dependencies.is_empty());
-    }
-
-    #[test]
-    fn filter_to_workspace_scopes_optional_dependencies() {
-        let mut results = AnalysisResults::default();
-        results
-            .unused_optional_dependencies
-            .push(UnusedOptionalDependencyFinding::with_actions(
-                UnusedDependency {
-                    package_name: "fsevents".into(),
-                    location: DependencyLocation::OptionalDependencies,
-                    path: PathBuf::from("/project/packages/ui/package.json"),
-                    line: 3,
-                    used_in_workspaces: Vec::new(),
-                    declared_and_imported_in: Vec::new(),
-                },
-            ));
-        results
-            .unused_optional_dependencies
-            .push(UnusedOptionalDependencyFinding::with_actions(
-                UnusedDependency {
-                    package_name: "esbuild".into(),
-                    location: DependencyLocation::OptionalDependencies,
-                    path: PathBuf::from("/project/package.json"),
-                    line: 7,
-                    used_in_workspaces: Vec::new(),
-                    declared_and_imported_in: Vec::new(),
-                },
-            ));
-
-        let ws_root = PathBuf::from("/project/packages/ui");
-        filter_to_workspace(&mut results, &ws_root);
-
-        assert_eq!(results.unused_optional_dependencies.len(), 1);
-        assert_eq!(
-            results.unused_optional_dependencies[0].dep.package_name,
-            "fsevents"
-        );
-    }
-
-    #[test]
-    fn filter_to_workspace_scopes_test_only_dependencies() {
-        let mut results = AnalysisResults::default();
-        results
-            .test_only_dependencies
-            .push(TestOnlyDependencyFinding::with_actions(
-                TestOnlyDependency {
-                    package_name: "msw".into(),
-                    path: PathBuf::from("/project/packages/ui/package.json"),
-                    line: 4,
-                },
-            ));
-        results
-            .test_only_dependencies
-            .push(TestOnlyDependencyFinding::with_actions(
-                TestOnlyDependency {
-                    package_name: "nock".into(),
-                    path: PathBuf::from("/project/packages/api/package.json"),
-                    line: 6,
-                },
-            ));
-
-        let ws_root = PathBuf::from("/project/packages/ui");
-        filter_to_workspace(&mut results, &ws_root);
-
-        assert_eq!(results.test_only_dependencies.len(), 1);
-        assert_eq!(results.test_only_dependencies[0].dep.package_name, "msw");
-    }
-
-    #[test]
-    fn filter_to_workspace_scopes_circular_dependencies() {
-        let mut results = AnalysisResults::default();
-        results
-            .circular_dependencies
-            .push(CircularDependencyFinding::with_actions(
-                CircularDependency {
-                    files: vec![
-                        PathBuf::from("/project/packages/ui/src/a.ts"),
-                        PathBuf::from("/project/packages/ui/src/b.ts"),
-                    ],
-                    length: 2,
-                    line: 1,
-                    col: 0,
-                    edges: Vec::new(),
-                    is_cross_package: false,
-                },
-            ));
-        results
-            .circular_dependencies
-            .push(CircularDependencyFinding::with_actions(
-                CircularDependency {
-                    files: vec![
-                        PathBuf::from("/project/packages/api/src/x.ts"),
-                        PathBuf::from("/project/packages/api/src/y.ts"),
-                    ],
-                    length: 2,
-                    line: 1,
-                    col: 0,
-                    edges: Vec::new(),
-                    is_cross_package: false,
-                },
-            ));
-
-        let ws_root = PathBuf::from("/project/packages/ui");
-        filter_to_workspace(&mut results, &ws_root);
-
-        assert_eq!(results.circular_dependencies.len(), 1);
-        assert_eq!(
-            results.circular_dependencies[0].cycle.files[0],
-            PathBuf::from("/project/packages/ui/src/a.ts")
-        );
-    }
-
-    #[test]
-    fn filter_to_workspace_keeps_circular_dep_if_any_file_in_workspace() {
-        let mut results = AnalysisResults::default();
-        results
-            .circular_dependencies
-            .push(CircularDependencyFinding::with_actions(
-                CircularDependency {
-                    files: vec![
-                        PathBuf::from("/project/packages/ui/src/a.ts"),
-                        PathBuf::from("/project/packages/api/src/b.ts"),
-                    ],
-                    length: 2,
-                    line: 1,
-                    col: 0,
-                    edges: Vec::new(),
-                    is_cross_package: false,
-                },
-            ));
-
-        let ws_root = PathBuf::from("/project/packages/ui");
-        filter_to_workspace(&mut results, &ws_root);
-
-        assert_eq!(results.circular_dependencies.len(), 1);
-    }
-
-    #[test]
-    fn filter_to_workspace_scopes_unresolved_imports() {
-        let mut results = AnalysisResults::default();
-        results
-            .unresolved_imports
-            .push(UnresolvedImportFinding::with_actions(UnresolvedImport {
-                path: PathBuf::from("/project/packages/ui/src/a.ts"),
-                specifier: "./missing".into(),
-                line: 1,
-                col: 0,
-                specifier_col: 0,
-            }));
-        results
-            .unresolved_imports
-            .push(UnresolvedImportFinding::with_actions(UnresolvedImport {
-                path: PathBuf::from("/project/packages/api/src/b.ts"),
-                specifier: "./gone".into(),
-                line: 2,
-                col: 0,
-                specifier_col: 0,
-            }));
-
-        let ws_root = PathBuf::from("/project/packages/ui");
-        filter_to_workspace(&mut results, &ws_root);
-
-        assert_eq!(results.unresolved_imports.len(), 1);
-        assert_eq!(results.unresolved_imports[0].import.specifier, "./missing");
-    }
-
-    #[test]
-    fn filter_to_workspace_on_empty_results_stays_empty() {
-        let mut results = AnalysisResults::default();
-        let ws_root = PathBuf::from("/project/packages/ui");
-        filter_to_workspace(&mut results, &ws_root);
-        assert_eq!(results.total_issues(), 0);
-    }
-
-    #[test]
-    fn filter_changed_files_filters_types_by_path() {
-        let mut results = AnalysisResults::default();
-        results
-            .unused_types
-            .push(UnusedTypeFinding::with_actions(UnusedExport {
-                path: PathBuf::from("/project/src/types.ts"),
-                export_name: "Foo".into(),
-                is_type_only: true,
-                line: 1,
-                col: 0,
-                span_start: 0,
-                is_re_export: false,
-                deprecated: false,
-                deprecated_reason: None,
-            }));
-        results
-            .unused_types
-            .push(UnusedTypeFinding::with_actions(UnusedExport {
-                path: PathBuf::from("/project/src/other.ts"),
-                export_name: "Bar".into(),
-                is_type_only: true,
-                line: 2,
-                col: 0,
-                span_start: 0,
-                is_re_export: false,
-                deprecated: false,
-                deprecated_reason: None,
-            }));
-
-        let mut changed = rustc_hash::FxHashSet::default();
-        changed.insert(PathBuf::from("/project/src/types.ts"));
-
-        filter_changed_files(&mut results, &changed);
-
-        assert_eq!(results.unused_types.len(), 1);
-        assert_eq!(results.unused_types[0].export.export_name, "Foo");
-    }
-
-    #[test]
-    fn filter_changed_files_filters_enum_members_by_path() {
-        let mut results = AnalysisResults::default();
-        results
-            .unused_enum_members
-            .push(UnusedEnumMemberFinding::with_actions(UnusedMember {
-                path: PathBuf::from("/project/src/enums.ts"),
-                parent_name: "Color".into(),
-                member_name: "Red".into(),
-                kind: MemberKind::EnumMember,
-                line: 2,
-                col: 0,
-            }));
-        results
-            .unused_enum_members
-            .push(UnusedEnumMemberFinding::with_actions(UnusedMember {
-                path: PathBuf::from("/project/src/other.ts"),
-                parent_name: "Status".into(),
-                member_name: "Active".into(),
-                kind: MemberKind::EnumMember,
-                line: 3,
-                col: 0,
-            }));
-
-        let mut changed = rustc_hash::FxHashSet::default();
-        changed.insert(PathBuf::from("/project/src/enums.ts"));
-
-        filter_changed_files(&mut results, &changed);
-
-        assert_eq!(results.unused_enum_members.len(), 1);
-        assert_eq!(results.unused_enum_members[0].member.member_name, "Red");
-    }
-
-    #[test]
-    fn filter_changed_files_filters_class_members_by_path() {
-        let mut results = AnalysisResults::default();
-        results
-            .unused_class_members
-            .push(UnusedClassMemberFinding::with_actions(UnusedMember {
-                path: PathBuf::from("/project/src/service.ts"),
-                parent_name: "Svc".into(),
-                member_name: "init".into(),
-                kind: MemberKind::ClassMethod,
-                line: 5,
-                col: 0,
-            }));
-        results
-            .unused_class_members
-            .push(UnusedClassMemberFinding::with_actions(UnusedMember {
-                path: PathBuf::from("/project/src/other.ts"),
-                parent_name: "Other".into(),
-                member_name: "run".into(),
-                kind: MemberKind::ClassMethod,
-                line: 10,
-                col: 0,
-            }));
-
-        let mut changed = rustc_hash::FxHashSet::default();
-        changed.insert(PathBuf::from("/project/src/service.ts"));
-
-        filter_changed_files(&mut results, &changed);
-
-        assert_eq!(results.unused_class_members.len(), 1);
-        assert_eq!(results.unused_class_members[0].member.member_name, "init");
-    }
-
-    #[test]
-    fn filter_changed_files_preserves_optional_and_type_only_and_test_only_deps() {
-        let mut results = AnalysisResults::default();
-        results
-            .unused_optional_dependencies
-            .push(UnusedOptionalDependencyFinding::with_actions(
-                UnusedDependency {
-                    package_name: "fsevents".into(),
-                    location: DependencyLocation::OptionalDependencies,
-                    path: PathBuf::from("/project/package.json"),
-                    line: 3,
-                    used_in_workspaces: Vec::new(),
-                    declared_and_imported_in: Vec::new(),
-                },
-            ));
-        results
-            .type_only_dependencies
-            .push(TypeOnlyDependencyFinding::with_actions(
-                TypeOnlyDependency {
-                    package_name: "zod".into(),
-                    path: PathBuf::from("/project/package.json"),
-                    line: 8,
-                },
-            ));
-        results
-            .test_only_dependencies
-            .push(TestOnlyDependencyFinding::with_actions(
-                TestOnlyDependency {
-                    package_name: "msw".into(),
-                    path: PathBuf::from("/project/package.json"),
-                    line: 12,
-                },
-            ));
-
-        let changed = rustc_hash::FxHashSet::default();
-
-        filter_changed_files(&mut results, &changed);
-
-        assert_eq!(results.unused_optional_dependencies.len(), 1);
-        assert_eq!(results.type_only_dependencies.len(), 1);
-        assert_eq!(results.test_only_dependencies.len(), 1);
-    }
-
-    #[test]
-    fn filter_changed_files_keeps_duplicate_exports_when_both_changed() {
-        let mut results = AnalysisResults::default();
-        results
-            .duplicate_exports
-            .push(DuplicateExportFinding::with_actions(DuplicateExport {
-                export_name: "helper".into(),
-                locations: vec![
-                    DuplicateLocation {
-                        path: PathBuf::from("/project/src/a.ts"),
-                        line: 1,
-                        col: 0,
-                    },
-                    DuplicateLocation {
-                        path: PathBuf::from("/project/src/b.ts"),
-                        line: 2,
-                        col: 0,
-                    },
-                ],
-            }));
-
-        let mut changed = rustc_hash::FxHashSet::default();
-        changed.insert(PathBuf::from("/project/src/a.ts"));
-        changed.insert(PathBuf::from("/project/src/b.ts"));
-
-        filter_changed_files(&mut results, &changed);
-
-        assert_eq!(results.duplicate_exports.len(), 1);
-        assert_eq!(results.duplicate_exports[0].export.locations.len(), 2);
-    }
-
-    #[test]
-    fn filter_changed_files_empty_set_clears_file_scoped_issues() {
-        let mut results = AnalysisResults::default();
-        results
-            .unused_files
-            .push(UnusedFileFinding::with_actions(UnusedFile {
-                path: PathBuf::from("/project/src/a.ts"),
-            }));
-        results
-            .unused_exports
-            .push(UnusedExportFinding::with_actions(UnusedExport {
-                path: PathBuf::from("/project/src/b.ts"),
-                export_name: "foo".into(),
-                is_type_only: false,
-                line: 1,
-                col: 0,
-                span_start: 0,
-                is_re_export: false,
-                deprecated: false,
-                deprecated_reason: None,
-            }));
-        results
-            .unused_types
-            .push(UnusedTypeFinding::with_actions(UnusedExport {
-                path: PathBuf::from("/project/src/c.ts"),
-                export_name: "T".into(),
-                is_type_only: true,
-                line: 1,
-                col: 0,
-                span_start: 0,
-                is_re_export: false,
-                deprecated: false,
-                deprecated_reason: None,
-            }));
-        results
-            .unused_enum_members
-            .push(UnusedEnumMemberFinding::with_actions(UnusedMember {
-                path: PathBuf::from("/project/src/d.ts"),
-                parent_name: "E".into(),
-                member_name: "A".into(),
-                kind: MemberKind::EnumMember,
-                line: 1,
-                col: 0,
-            }));
-        results
-            .unused_class_members
-            .push(UnusedClassMemberFinding::with_actions(UnusedMember {
-                path: PathBuf::from("/project/src/e.ts"),
-                parent_name: "C".into(),
-                member_name: "m".into(),
-                kind: MemberKind::ClassMethod,
-                line: 1,
-                col: 0,
-            }));
-        results
-            .unresolved_imports
-            .push(UnresolvedImportFinding::with_actions(UnresolvedImport {
-                path: PathBuf::from("/project/src/f.ts"),
-                specifier: "./x".into(),
-                line: 1,
-                col: 0,
-                specifier_col: 0,
-            }));
-
-        let changed = rustc_hash::FxHashSet::default();
-
-        filter_changed_files(&mut results, &changed);
-
-        assert!(results.unused_files.is_empty());
-        assert!(results.unused_exports.is_empty());
-        assert!(results.unused_types.is_empty());
-        assert!(results.unused_enum_members.is_empty());
-        assert!(results.unused_class_members.is_empty());
-        assert!(results.unresolved_imports.is_empty());
-    }
-
-    #[test]
-    fn filter_changed_files_on_empty_results_stays_empty() {
-        let mut results = AnalysisResults::default();
-        let mut changed = rustc_hash::FxHashSet::default();
-        changed.insert(PathBuf::from("/project/src/a.ts"));
-
-        filter_changed_files(&mut results, &changed);
-
-        assert_eq!(results.total_issues(), 0);
-    }
-
-    #[test]
-    fn filter_changed_files_unlisted_dep_with_multiple_importers_keeps_if_any_changed() {
-        let mut results = AnalysisResults::default();
-        results
-            .unlisted_dependencies
-            .push(UnlistedDependencyFinding::with_actions(
-                UnlistedDependency {
-                    package_name: "chalk".into(),
-                    imported_from: vec![
-                        ImportSite {
-                            path: PathBuf::from("/project/src/a.ts"),
-                            line: 1,
-                            col: 0,
-                        },
-                        ImportSite {
-                            path: PathBuf::from("/project/src/b.ts"),
-                            line: 5,
-                            col: 0,
-                        },
-                    ],
-                },
-            ));
-
-        let mut changed = rustc_hash::FxHashSet::default();
-        changed.insert(PathBuf::from("/project/src/b.ts"));
-
-        filter_changed_files(&mut results, &changed);
-
-        assert_eq!(results.unlisted_dependencies.len(), 1);
-    }
-
-    #[test]
-    fn filter_changed_files_filters_unresolved_imports_by_path() {
-        let mut results = AnalysisResults::default();
-        results
-            .unresolved_imports
-            .push(UnresolvedImportFinding::with_actions(UnresolvedImport {
-                path: PathBuf::from("/project/src/a.ts"),
-                specifier: "./missing".into(),
-                line: 1,
-                col: 0,
-                specifier_col: 0,
-            }));
-        results
-            .unresolved_imports
-            .push(UnresolvedImportFinding::with_actions(UnresolvedImport {
-                path: PathBuf::from("/project/src/b.ts"),
-                specifier: "./gone".into(),
-                line: 2,
-                col: 0,
-                specifier_col: 0,
-            }));
-
-        let mut changed = rustc_hash::FxHashSet::default();
-        changed.insert(PathBuf::from("/project/src/a.ts"));
-
-        filter_changed_files(&mut results, &changed);
-
-        assert_eq!(results.unresolved_imports.len(), 1);
-        assert_eq!(results.unresolved_imports[0].import.specifier, "./missing");
-    }
-
-    #[test]
     fn filter_to_workspaces_unions_multiple_roots() {
         let mut results = AnalysisResults::default();
         results
@@ -1250,7 +211,7 @@ mod tests {
             PathBuf::from("/project/packages/ui"),
             PathBuf::from("/project/packages/api"),
         ];
-        filter_to_workspaces(&mut results, &roots);
+        filter_to_workspaces(&mut results, &roots.to_vec().into());
 
         assert_eq!(results.unused_files.len(), 2);
     }
@@ -1293,7 +254,7 @@ mod tests {
             PathBuf::from("/project/packages/ui"),
             PathBuf::from("/project/packages/api"),
         ];
-        filter_to_workspaces(&mut results, &roots);
+        filter_to_workspaces(&mut results, &roots.to_vec().into());
 
         assert_eq!(results.unused_dependencies.len(), 2);
         let names: Vec<&str> = results
@@ -1314,14 +275,16 @@ mod tests {
             .push(UnusedFileFinding::with_actions(UnusedFile {
                 path: PathBuf::from("/project/packages/ui/src/a.ts"),
             }));
-        filter_to_workspaces(&mut results, &[]);
+        filter_to_workspaces(&mut results, &WorkspaceScope::default());
         assert_eq!(results.unused_files.len(), 0);
     }
 
     #[test]
     fn resolve_workspace_scope_neither_flag_returns_none() {
         let root = Path::new("/project");
-        let got = resolve_workspace_scope(root, None, None, &[], OutputFormat::Human).unwrap();
+        let empty = fallow_config::IgnoreWorkspacesMatcher::empty();
+        let got =
+            resolve_workspace_scope(root, None, None, &[], &empty, OutputFormat::Human).unwrap();
         assert!(got.is_none());
     }
 
@@ -1329,11 +292,13 @@ mod tests {
     fn resolve_workspace_scope_both_flags_is_error() {
         let root = Path::new("/project");
         let patterns = ["web".to_owned()];
+        let empty = fallow_config::IgnoreWorkspacesMatcher::empty();
         let got = resolve_workspace_scope(
             root,
             Some(&patterns),
             Some("main"),
             &[],
+            &empty,
             OutputFormat::Human,
         );
         assert!(
@@ -1342,65 +307,43 @@ mod tests {
         );
     }
 
-    fn build_diff(text: &str) -> crate::report::ci::diff_filter::DiffIndex {
-        crate::report::ci::diff_filter::DiffIndex::from_unified_diff(text)
-    }
-
-    #[test]
-    fn filter_by_diff_drops_unused_export_not_on_added_line() {
-        let diff = build_diff(
-            "diff --git a/src/a.ts b/src/a.ts\n\
-             --- a/src/a.ts\n\
-             +++ b/src/a.ts\n\
-             @@ -10,1 +10,2 @@\n\
-              ctx\n\
-             +touched\n",
-        );
-        let root = Path::new("/project");
-        let mut results = AnalysisResults::default();
-        results
-            .unused_exports
-            .push(UnusedExportFinding::with_actions(UnusedExport {
-                path: PathBuf::from("/project/src/a.ts"),
-                export_name: "kept".into(),
-                is_type_only: false,
-                line: 11,
-                col: 0,
-                span_start: 0,
-                is_re_export: false,
-                deprecated: false,
-                deprecated_reason: None,
-            }));
-        results
-            .unused_exports
-            .push(UnusedExportFinding::with_actions(UnusedExport {
-                path: PathBuf::from("/project/src/a.ts"),
-                export_name: "dropped".into(),
-                is_type_only: false,
-                line: 30,
-                col: 0,
-                span_start: 0,
-                is_re_export: false,
-                deprecated: false,
-                deprecated_reason: None,
-            }));
-        filter_results_by_diff(&mut results, &diff, root);
-        let names: Vec<&str> = results
-            .unused_exports
-            .iter()
-            .map(|e| e.export.export_name.as_str())
-            .collect();
-        assert_eq!(names, vec!["kept"]);
+    /// A low-severity security finding with empty optional fields. Tests set
+    /// the fields they check and take the rest from here.
+    pub(super) fn sample_security_finding() -> SecurityFinding {
+        SecurityFinding {
+            finding_id: String::new(),
+            stable_finding_id: None,
+            stable_group_id: None,
+            stable_id_input: None,
+            kind: SecurityFindingKind::TaintedSink,
+            category: None,
+            cwe: None,
+            path: PathBuf::new(),
+            line: 1,
+            col: 0,
+            evidence: "candidate".into(),
+            source_backed: false,
+            source_read: None,
+            severity: SecuritySeverity::Low,
+            trace: Vec::new(),
+            actions: Vec::new(),
+            dead_code: None,
+            reachability: None,
+            candidate: SecurityCandidate::default(),
+            taint_flow: None,
+            runtime: None,
+            attack_surface: None,
+        }
     }
 
     #[test]
     fn filter_by_diff_scopes_unresolved_callee_diagnostics_to_added_lines() {
-        let diff = build_diff(
+        let diff = DiffIndex::from_unified_diff(
             "diff --git a/src/a.ts b/src/a.ts\n\
              --- a/src/a.ts\n\
              +++ b/src/a.ts\n\
              @@ -10,1 +10,2 @@\n\
-              ctx\n\
+              \x20ctx\n\
              +client[method](req.body.name);\n",
         );
         let root = Path::new("/project");
@@ -1420,7 +363,7 @@ mod tests {
 
     #[test]
     fn filter_by_diff_keeps_project_level_deps_even_when_diff_misses_package_json() {
-        let diff = build_diff(
+        let diff = DiffIndex::from_unified_diff(
             "diff --git a/src/a.ts b/src/a.ts\n\
              --- a/src/a.ts\n\
              +++ b/src/a.ts\n\
@@ -1450,6 +393,7 @@ mod tests {
                     path: PathBuf::from("/project/pnpm-workspace.yaml"),
                     line: 5,
                     hardcoded_consumers: Vec::new(),
+                    delegated: false,
                 },
             ));
         filter_results_by_diff(&mut results, &diff, root);
@@ -1467,7 +411,7 @@ mod tests {
 
     #[test]
     fn filter_by_diff_keeps_security_finding_when_secret_source_changed() {
-        let diff = build_diff(
+        let diff = DiffIndex::from_unified_diff(
             "diff --git a/src/server.ts b/src/server.ts\n\
              --- a/src/server.ts\n\
              +++ b/src/server.ts\n\
@@ -1478,38 +422,27 @@ mod tests {
         let root = Path::new("/project");
         let mut results = AnalysisResults::default();
         results.security_findings.push(SecurityFinding {
-            finding_id: String::new(),
-            candidate: fallow_types::results::SecurityCandidate::default(),
-            taint_flow: None,
-            attack_surface: None,
             kind: SecurityFindingKind::ClientServerLeak,
             category: None,
             cwe: None,
             path: PathBuf::from("/project/src/client.tsx"),
             line: 2,
             col: 0,
-            evidence: "candidate".into(),
-            source_backed: false,
-            source_read: None,
-            severity: SecuritySeverity::Low,
             trace: vec![
-                TraceHop {
-                    path: PathBuf::from("/project/src/client.tsx"),
-                    line: 2,
-                    col: 0,
-                    role: TraceHopRole::ClientBoundary,
-                },
-                TraceHop {
-                    path: PathBuf::from("/project/src/server.ts"),
-                    line: 1,
-                    col: 0,
-                    role: TraceHopRole::SecretSource,
-                },
+                TraceHop::new(
+                    PathBuf::from("/project/src/client.tsx"),
+                    2,
+                    0,
+                    TraceHopRole::ClientBoundary,
+                ),
+                TraceHop::new(
+                    PathBuf::from("/project/src/server.ts"),
+                    1,
+                    0,
+                    TraceHopRole::SecretSource,
+                ),
             ],
-            actions: Vec::new(),
-            dead_code: None,
-            reachability: None,
-            runtime: None,
+            ..sample_security_finding()
         });
 
         filter_results_by_diff(&mut results, &diff, root);
@@ -1519,7 +452,7 @@ mod tests {
 
     #[test]
     fn filter_by_diff_keeps_security_finding_when_untrusted_source_trace_changed() {
-        let diff = build_diff(
+        let diff = DiffIndex::from_unified_diff(
             "diff --git a/src/route.ts b/src/route.ts\n\
              --- a/src/route.ts\n\
              +++ b/src/route.ts\n\
@@ -1529,348 +462,45 @@ mod tests {
         let root = Path::new("/project");
         let mut results = AnalysisResults::default();
         results.security_findings.push(SecurityFinding {
-            finding_id: String::new(),
-            candidate: fallow_types::results::SecurityCandidate::default(),
-            taint_flow: None,
-            attack_surface: None,
             kind: SecurityFindingKind::TaintedSink,
             category: Some("command-injection".into()),
             cwe: Some(78),
             path: PathBuf::from("/project/src/runner.ts"),
             line: 10,
             col: 0,
-            evidence: "candidate".into(),
-            source_backed: false,
-            source_read: None,
-            severity: SecuritySeverity::Low,
-            trace: vec![],
-            actions: Vec::new(),
-            dead_code: None,
             reachability: Some(SecurityReachability {
                 reachable_from_entry: false,
                 reachable_from_untrusted_source: true,
                 taint_confidence: None,
                 untrusted_source_hop_count: Some(1),
                 untrusted_source_trace: vec![
-                    TraceHop {
-                        path: PathBuf::from("/project/src/route.ts"),
-                        line: 3,
-                        col: 0,
-                        role: TraceHopRole::UntrustedSource,
-                    },
-                    TraceHop {
-                        path: PathBuf::from("/project/src/runner.ts"),
-                        line: 10,
-                        col: 0,
-                        role: TraceHopRole::Sink,
-                    },
+                    TraceHop::new(
+                        PathBuf::from("/project/src/route.ts"),
+                        3,
+                        0,
+                        TraceHopRole::UntrustedSource,
+                    ),
+                    TraceHop::new(
+                        PathBuf::from("/project/src/runner.ts"),
+                        10,
+                        0,
+                        TraceHopRole::Sink,
+                    ),
                 ],
                 blast_radius: 0,
                 crosses_boundary: false,
             }),
-            runtime: None,
+            ..sample_security_finding()
         });
 
         filter_results_by_diff(&mut results, &diff, root);
 
         assert_eq!(results.security_findings.len(), 1);
-    }
-
-    #[test]
-    fn gate_keeps_new_sink_anchor_on_added_line() {
-        let diff = build_diff(
-            "diff --git a/src/render.ts b/src/render.ts\n\
-             --- a/src/render.ts\n\
-             +++ b/src/render.ts\n\
-             @@ -11,0 +12,1 @@\n\
-             +el.innerHTML = req.query.html;\n",
-        );
-        let root = Path::new("/project");
-        let mut results = AnalysisResults::default();
-        results.security_findings.push(SecurityFinding {
-            finding_id: String::new(),
-            candidate: fallow_types::results::SecurityCandidate::default(),
-            taint_flow: None,
-            attack_surface: None,
-            kind: SecurityFindingKind::TaintedSink,
-            category: Some("dangerous-html".into()),
-            cwe: Some(79),
-            path: PathBuf::from("/project/src/render.ts"),
-            line: 12,
-            col: 0,
-            evidence: "candidate".into(),
-            source_backed: false,
-            source_read: None,
-            severity: SecuritySeverity::Low,
-            trace: vec![],
-            actions: Vec::new(),
-            dead_code: None,
-            reachability: None,
-            runtime: None,
-        });
-
-        retain_gate_new(&mut results, &diff, root);
-
-        assert_eq!(results.security_findings.len(), 1);
-    }
-
-    #[test]
-    fn gate_new_scopes_unresolved_callee_diagnostics_to_added_lines() {
-        let diff = build_diff(
-            "diff --git a/src/a.ts b/src/a.ts\n\
-             --- a/src/a.ts\n\
-             +++ b/src/a.ts\n\
-             @@ -2,1 +2,2 @@\n\
-              ctx\n\
-             +factory()(req.body.name);\n",
-        );
-        let root = Path::new("/project");
-        let mut results = AnalysisResults::default();
-        results
-            .security_unresolved_callee_diagnostics
-            .push(unresolved_callee_diagnostic("/project/src/a.ts", 3));
-        results
-            .security_unresolved_callee_diagnostics
-            .push(unresolved_callee_diagnostic("/project/src/a.ts", 20));
-
-        retain_gate_new(&mut results, &diff, root);
-
-        assert_eq!(results.security_unresolved_callee_diagnostics.len(), 1);
-        assert_eq!(results.security_unresolved_callee_diagnostics[0].line, 3);
-    }
-
-    #[test]
-    fn gate_drops_secret_source_file_touched_when_anchor_unchanged() {
-        // The SAME shape the advisory `filter_by_diff` KEEPS (a SecretSource hop
-        // whose FILE is touched, anchor line unchanged). The gate MUST DROP it:
-        // editing a file that merely reads a secret is not a new sink, and the
-        // forbidden "a sink in a changed file fails the gate" false positive.
-        let diff = build_diff(
-            "diff --git a/src/server.ts b/src/server.ts\n\
-             --- a/src/server.ts\n\
-             +++ b/src/server.ts\n\
-             @@ -8,1 +8,2 @@\n\
-              const keep = true;\n\
-             +export const db = process.env.DATABASE_URL;\n",
-        );
-        let root = Path::new("/project");
-        let mut results = AnalysisResults::default();
-        results.security_findings.push(SecurityFinding {
-            finding_id: String::new(),
-            candidate: fallow_types::results::SecurityCandidate::default(),
-            taint_flow: None,
-            attack_surface: None,
-            kind: SecurityFindingKind::ClientServerLeak,
-            category: None,
-            cwe: None,
-            path: PathBuf::from("/project/src/client.tsx"),
-            line: 2,
-            col: 0,
-            evidence: "candidate".into(),
-            source_backed: false,
-            source_read: None,
-            severity: SecuritySeverity::Low,
-            trace: vec![
-                TraceHop {
-                    path: PathBuf::from("/project/src/client.tsx"),
-                    line: 2,
-                    col: 0,
-                    role: TraceHopRole::ClientBoundary,
-                },
-                TraceHop {
-                    path: PathBuf::from("/project/src/server.ts"),
-                    line: 1,
-                    col: 0,
-                    role: TraceHopRole::SecretSource,
-                },
-            ],
-            actions: Vec::new(),
-            dead_code: None,
-            reachability: None,
-            runtime: None,
-        });
-
-        // Advisory keeps it; the gate drops it.
-        let mut advisory = results.clone();
-        filter_results_by_diff(&mut advisory, &diff, root);
-        assert_eq!(advisory.security_findings.len(), 1);
-
-        retain_gate_new(&mut results, &diff, root);
-        assert_eq!(results.security_findings.len(), 0);
-    }
-
-    #[test]
-    fn gate_keeps_untrusted_source_hop_on_added_line() {
-        // A pre-existing sink whose anchor is NOT added, but the PR wires a new
-        // UntrustedSource into it on an added line: genuine new exposure, kept.
-        let diff = build_diff(
-            "diff --git a/src/route.ts b/src/route.ts\n\
-             --- a/src/route.ts\n\
-             +++ b/src/route.ts\n\
-             @@ -3,0 +3,1 @@\n\
-             +import { run } from './runner';\n",
-        );
-        let root = Path::new("/project");
-        let mut results = AnalysisResults::default();
-        results.security_findings.push(SecurityFinding {
-            finding_id: String::new(),
-            candidate: fallow_types::results::SecurityCandidate::default(),
-            taint_flow: None,
-            attack_surface: None,
-            kind: SecurityFindingKind::TaintedSink,
-            category: Some("command-injection".into()),
-            cwe: Some(78),
-            path: PathBuf::from("/project/src/runner.ts"),
-            line: 10,
-            col: 0,
-            evidence: "candidate".into(),
-            source_backed: false,
-            source_read: None,
-            severity: SecuritySeverity::Low,
-            trace: vec![],
-            actions: Vec::new(),
-            dead_code: None,
-            reachability: Some(SecurityReachability {
-                reachable_from_entry: false,
-                reachable_from_untrusted_source: true,
-                taint_confidence: None,
-                untrusted_source_hop_count: Some(1),
-                untrusted_source_trace: vec![TraceHop {
-                    path: PathBuf::from("/project/src/route.ts"),
-                    line: 3,
-                    col: 0,
-                    role: TraceHopRole::UntrustedSource,
-                }],
-                blast_radius: 0,
-                crosses_boundary: false,
-            }),
-            runtime: None,
-        });
-
-        retain_gate_new(&mut results, &diff, root);
-
-        assert_eq!(results.security_findings.len(), 1);
-    }
-
-    #[test]
-    fn gate_drops_intermediate_hop_pass_through() {
-        // Only an Intermediate (pass-through) hop sits on an added line; the sink
-        // anchor and any UntrustedSource/Sink hop are unchanged. Editing a transit
-        // module is not new exposure, so the gate drops it.
-        let diff = build_diff(
-            "diff --git a/src/transit.ts b/src/transit.ts\n\
-             --- a/src/transit.ts\n\
-             +++ b/src/transit.ts\n\
-             @@ -4,0 +4,1 @@\n\
-             +const passthrough = next;\n",
-        );
-        let root = Path::new("/project");
-        let mut results = AnalysisResults::default();
-        results.security_findings.push(SecurityFinding {
-            finding_id: String::new(),
-            candidate: fallow_types::results::SecurityCandidate::default(),
-            taint_flow: None,
-            attack_surface: None,
-            kind: SecurityFindingKind::TaintedSink,
-            category: Some("dangerous-html".into()),
-            cwe: Some(79),
-            path: PathBuf::from("/project/src/sink.ts"),
-            line: 20,
-            col: 0,
-            evidence: "candidate".into(),
-            source_backed: false,
-            source_read: None,
-            severity: SecuritySeverity::Low,
-            trace: vec![TraceHop {
-                path: PathBuf::from("/project/src/transit.ts"),
-                line: 4,
-                col: 0,
-                role: TraceHopRole::Intermediate,
-            }],
-            actions: Vec::new(),
-            dead_code: None,
-            reachability: None,
-            runtime: None,
-        });
-
-        retain_gate_new(&mut results, &diff, root);
-
-        assert!(results.security_findings.is_empty());
-    }
-
-    #[test]
-    fn filter_by_diff_drops_duplicate_export_when_no_location_in_diff() {
-        let diff = build_diff(
-            "diff --git a/src/other.ts b/src/other.ts\n\
-             --- a/src/other.ts\n\
-             +++ b/src/other.ts\n\
-             @@ -1,0 +1,1 @@\n\
-             +untouched-by-dups\n",
-        );
-        let root = Path::new("/project");
-        let mut results = AnalysisResults::default();
-        results
-            .duplicate_exports
-            .push(DuplicateExportFinding::with_actions(DuplicateExport {
-                export_name: "helper".into(),
-                locations: vec![
-                    DuplicateLocation {
-                        path: PathBuf::from("/project/src/a.ts"),
-                        line: 5,
-                        col: 0,
-                    },
-                    DuplicateLocation {
-                        path: PathBuf::from("/project/src/b.ts"),
-                        line: 5,
-                        col: 0,
-                    },
-                ],
-            }));
-        filter_results_by_diff(&mut results, &diff, root);
-        assert!(results.duplicate_exports.is_empty());
-    }
-
-    #[test]
-    fn filter_by_diff_keeps_duplicate_export_when_both_locations_in_diff() {
-        let diff = build_diff(
-            "diff --git a/src/a.ts b/src/a.ts\n\
-             --- a/src/a.ts\n\
-             +++ b/src/a.ts\n\
-             @@ -1,0 +1,1 @@\n\
-             +line1\n\
-             diff --git a/src/b.ts b/src/b.ts\n\
-             --- a/src/b.ts\n\
-             +++ b/src/b.ts\n\
-             @@ -1,0 +1,1 @@\n\
-             +line1\n",
-        );
-        let root = Path::new("/project");
-        let mut results = AnalysisResults::default();
-        results
-            .duplicate_exports
-            .push(DuplicateExportFinding::with_actions(DuplicateExport {
-                export_name: "helper".into(),
-                locations: vec![
-                    DuplicateLocation {
-                        path: PathBuf::from("/project/src/a.ts"),
-                        line: 1,
-                        col: 0,
-                    },
-                    DuplicateLocation {
-                        path: PathBuf::from("/project/src/b.ts"),
-                        line: 1,
-                        col: 0,
-                    },
-                ],
-            }));
-        filter_results_by_diff(&mut results, &diff, root);
-        assert_eq!(results.duplicate_exports.len(), 1);
-        assert_eq!(results.duplicate_exports[0].export.locations.len(), 2);
     }
 
     #[test]
     fn filter_by_diff_keeps_duplicate_export_when_pr_adds_one_against_off_diff_existing() {
-        let diff = build_diff(
+        let diff = DiffIndex::from_unified_diff(
             "diff --git a/src/a.ts b/src/a.ts\n\
              --- a/src/a.ts\n\
              +++ b/src/a.ts\n\
@@ -1918,97 +548,16 @@ mod tests {
     }
 
     #[test]
-    fn filter_by_diff_keeps_unlisted_dep_only_when_at_least_one_import_site_in_diff() {
-        let diff = build_diff(
-            "diff --git a/src/a.ts b/src/a.ts\n\
-             --- a/src/a.ts\n\
-             +++ b/src/a.ts\n\
-             @@ -0,0 +1,1 @@\n\
-             +import 'chalk';\n",
+    fn resolve_workspace_scope_returns_none_without_workspace_flags() {
+        let empty = fallow_config::IgnoreWorkspacesMatcher::empty();
+        let result = resolve_workspace_scope(
+            Path::new("/nonexistent/root"),
+            None,
+            None,
+            &["packages/*".to_string()],
+            &empty,
+            OutputFormat::Json,
         );
-        let root = Path::new("/project");
-        let mut results = AnalysisResults::default();
-        results
-            .unlisted_dependencies
-            .push(UnlistedDependencyFinding::with_actions(
-                UnlistedDependency {
-                    package_name: "chalk".into(),
-                    imported_from: vec![
-                        ImportSite {
-                            path: PathBuf::from("/project/src/a.ts"),
-                            line: 1,
-                            col: 0,
-                        },
-                        ImportSite {
-                            path: PathBuf::from("/project/src/b.ts"),
-                            line: 5,
-                            col: 0,
-                        },
-                    ],
-                },
-            ));
-        filter_results_by_diff(&mut results, &diff, root);
-        assert_eq!(results.unlisted_dependencies.len(), 1);
-        assert_eq!(results.unlisted_dependencies[0].dep.imported_from.len(), 1);
-        assert_eq!(
-            results.unlisted_dependencies[0].dep.imported_from[0].path,
-            PathBuf::from("/project/src/a.ts")
-        );
-    }
-
-    #[test]
-    fn filter_by_diff_drops_unlisted_dep_when_no_import_sites_in_diff() {
-        let diff = build_diff(
-            "diff --git a/src/elsewhere.ts b/src/elsewhere.ts\n\
-             --- a/src/elsewhere.ts\n\
-             +++ b/src/elsewhere.ts\n\
-             @@ -0,0 +1,1 @@\n\
-             +nothing\n",
-        );
-        let root = Path::new("/project");
-        let mut results = AnalysisResults::default();
-        results
-            .unlisted_dependencies
-            .push(UnlistedDependencyFinding::with_actions(
-                UnlistedDependency {
-                    package_name: "chalk".into(),
-                    imported_from: vec![ImportSite {
-                        path: PathBuf::from("/project/src/a.ts"),
-                        line: 1,
-                        col: 0,
-                    }],
-                },
-            ));
-        filter_results_by_diff(&mut results, &diff, root);
-        assert!(results.unlisted_dependencies.is_empty());
-    }
-
-    #[test]
-    fn filter_by_diff_unused_files_use_file_level_membership() {
-        let diff = build_diff(
-            "diff --git a/src/a.ts b/src/a.ts\n\
-             --- a/src/a.ts\n\
-             +++ b/src/a.ts\n\
-             @@ -0,0 +1,1 @@\n\
-             +touched\n",
-        );
-        let root = Path::new("/project");
-        let mut results = AnalysisResults::default();
-        results
-            .unused_files
-            .push(UnusedFileFinding::with_actions(UnusedFile {
-                path: PathBuf::from("/project/src/a.ts"),
-            }));
-        results
-            .unused_files
-            .push(UnusedFileFinding::with_actions(UnusedFile {
-                path: PathBuf::from("/project/src/b.ts"),
-            }));
-        filter_results_by_diff(&mut results, &diff, root);
-        assert_eq!(results.unused_files.len(), 1);
-        assert_eq!(
-            results.unused_files[0].file.path,
-            PathBuf::from("/project/src/a.ts")
-        );
+        assert!(matches!(result, Ok(None)));
     }
 }

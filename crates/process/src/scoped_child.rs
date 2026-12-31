@@ -24,13 +24,13 @@
 //! small (one async-write to a Mutex), the consequence is one stray
 //! SIGKILL during shutdown, and recovery requires a more invasive
 //! design (an `Arc<Mutex<Option<Child>>>` shared with the registry).
-//! Documented here so future maintainers don't re-derive the trade-off.
 
-use std::io;
+use std::io::{self, Read};
 use std::process::{
     Child, ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus, Output, Stdio,
 };
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use super::registry;
 use super::spawn_retry::spawn_retrying_busy_executable;
@@ -219,6 +219,223 @@ impl ScopedChild {
         }
         result
     }
+
+    /// Wait for the child to exit within `timeout`.
+    ///
+    /// Returns `Ok(Some(status))` when the child exits before the deadline,
+    /// consuming the inner handle and deregistering the PID. Returns
+    /// `Ok(None)` when the child is still running at the deadline; the caller
+    /// keeps ownership so [`Drop`] can still terminate and reap it.
+    pub fn wait_timeout(&mut self, timeout: Duration) -> io::Result<Option<ExitStatus>> {
+        let deadline = Instant::now() + timeout;
+        let mut sleep = Duration::from_millis(1);
+        loop {
+            let Some(child) = self.inner.as_mut() else {
+                return Ok(None);
+            };
+            if let Some(status) = child.try_wait()? {
+                self.inner.take();
+                if let Some(id) = self.id.take() {
+                    registry::deregister(id);
+                }
+                return Ok(Some(status));
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Ok(None);
+            }
+            std::thread::sleep(sleep.min(deadline - now));
+            sleep = (sleep * 2).min(Duration::from_millis(20));
+        }
+    }
+
+    /// Wait for the child to exit before `deadline` while keeping process-tree
+    /// ownership and signal-registry registration active.
+    pub(crate) fn wait_tree_timeout(
+        &mut self,
+        deadline: Option<Instant>,
+    ) -> io::Result<TreeWaitOutcome> {
+        let mut sleep = Duration::from_millis(1);
+        loop {
+            #[cfg(unix)]
+            if let Some(process_tree) = self.process_tree.as_ref() {
+                if process_tree.has_exited_without_reaping()? {
+                    return Ok(TreeWaitOutcome::Exited(None));
+                }
+            } else {
+                let Some(child) = self.inner.as_mut() else {
+                    return Ok(TreeWaitOutcome::TimedOut);
+                };
+                if let Some(status) = child.try_wait()? {
+                    self.inner.take();
+                    return Ok(TreeWaitOutcome::Exited(Some(status)));
+                }
+            }
+
+            #[cfg(not(unix))]
+            {
+                let Some(child) = self.inner.as_mut() else {
+                    return Ok(TreeWaitOutcome::TimedOut);
+                };
+                if let Some(status) = child.try_wait()? {
+                    self.inner.take();
+                    return Ok(TreeWaitOutcome::Exited(Some(status)));
+                }
+            }
+
+            if let Some(deadline) = deadline {
+                let now = Instant::now();
+                if now >= deadline {
+                    return Ok(TreeWaitOutcome::TimedOut);
+                }
+                std::thread::sleep(sleep.min(deadline - now));
+            } else {
+                std::thread::sleep(sleep);
+            }
+            sleep = (sleep * 2).min(Duration::from_millis(20));
+        }
+    }
+
+    /// Terminate the owned process tree (or direct child when inheriting an
+    /// outer tree) without reaping `self.inner`.
+    pub(crate) fn terminate_registered_tree(&self) {
+        if let Some(process_tree) = self.process_tree.as_ref() {
+            let _ = process_tree.terminate();
+        } else if let Some(pid) = self.inherited_tree_pid {
+            registry::kill_pid(pid);
+        }
+    }
+
+    /// Unconditionally terminate the owned process tree, reap the leader, and
+    /// deregister from the signal registry.
+    pub(crate) fn terminate_tree(&mut self) {
+        if let Some(mut child) = self.inner.take() {
+            let _ =
+                crate::process_tree::cleanup_std_child(self.process_tree.as_deref(), &mut child);
+        } else {
+            self.terminate_registered_tree();
+        }
+        if let Some(id) = self.id.take() {
+            registry::deregister(id);
+        }
+    }
+
+    /// Reap an already-exited child (when not yet reaped) and deregister it
+    /// from the signal registry.
+    pub(crate) fn finish_tree(&mut self, reaped: Option<ExitStatus>) -> io::Result<ExitStatus> {
+        let result = match (reaped, self.inner.take()) {
+            (Some(status), _) => Ok(status),
+            (None, Some(mut child)) => child.wait(),
+            (None, None) => Err(io::Error::other("child process handle already consumed")),
+        };
+        if let Some(id) = self.id.take() {
+            registry::deregister(id);
+        }
+        result
+    }
+}
+
+/// Result of [`ScopedChild::wait_tree_timeout`].
+pub enum TreeWaitOutcome {
+    /// The direct child exited before the deadline. On Unix with an owned
+    /// process tree, the leader remains unreaped (`None`) so its PGID stays
+    /// reserved until [`ScopedChild::finish_tree`] or
+    /// [`ScopedChild::terminate_tree`].
+    Exited(Option<ExitStatus>),
+    /// The deadline expired before the child exited.
+    TimedOut,
+}
+
+/// Captured bytes from a child process that hit its wait limit.
+#[derive(Debug)]
+pub struct TimedOutOutput {
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+}
+
+/// Result of [`output_with_timeout`].
+#[derive(Debug)]
+pub enum BoundedOutput {
+    /// The child exited before the timeout.
+    Exited(Output),
+    /// The child did not exit in time and its process tree was terminated.
+    TimedOut(TimedOutOutput),
+}
+
+/// Spawn `command` in a process tree and collect its output within `timeout`.
+///
+/// Sets stdin to null and pipes stdout and stderr, mirroring [`output`]. When
+/// the child does not exit within `timeout`, terminates its process tree and
+/// returns the output captured up to that point. When the child exits normally
+/// but a descendant still holds stdout or stderr open, terminates the process
+/// tree after a short drain grace so pipe readers cannot block forever.
+///
+/// Inside an already-managed outer process tree, termination applies to the
+/// direct child only; the outer tree owns descendant cleanup.
+pub fn output_with_timeout(command: &mut Command, timeout: Duration) -> io::Result<BoundedOutput> {
+    const POST_EXIT_DRAIN_GRACE: Duration = Duration::from_millis(200);
+
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut scoped = ScopedChild::spawn_process_tree(command)?;
+    let terminator = scoped.process_tree_terminator();
+    let mut stdout_pipe = scoped.take_stdout();
+    let mut stderr_pipe = scoped.take_stderr();
+
+    std::thread::scope(|scope| {
+        let (stdout_tx, stdout_rx) = std::sync::mpsc::channel();
+        let (stderr_tx, stderr_rx) = std::sync::mpsc::channel();
+        let stdout_reader = scope.spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut pipe) = stdout_pipe.take() {
+                let _ = pipe.read_to_end(&mut buf);
+            }
+            let _ = stdout_tx.send(());
+            buf
+        });
+        let stderr_reader = scope.spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut pipe) = stderr_pipe.take() {
+                let _ = pipe.read_to_end(&mut buf);
+            }
+            let _ = stderr_tx.send(());
+            buf
+        });
+
+        let status = scoped.wait_timeout(timeout)?;
+        if status.is_none() {
+            // Drop terminates the process tree and reaps the child so the
+            // reader threads observe EOF on both pipes.
+            drop(scoped);
+        } else {
+            let drain_deadline = Instant::now() + POST_EXIT_DRAIN_GRACE;
+            let stdout_done = stdout_rx
+                .recv_timeout(drain_deadline.saturating_duration_since(Instant::now()))
+                .is_ok();
+            let stderr_done = stderr_rx
+                .recv_timeout(drain_deadline.saturating_duration_since(Instant::now()))
+                .is_ok();
+            if (!stdout_done || !stderr_done)
+                && let Some(terminator) = terminator
+            {
+                let _ = terminator.terminate();
+            }
+        }
+
+        let stdout = stdout_reader.join().unwrap_or_default();
+        let stderr = stderr_reader.join().unwrap_or_default();
+
+        Ok(match status {
+            Some(status) => BoundedOutput::Exited(Output {
+                status,
+                stdout,
+                stderr,
+            }),
+            None => BoundedOutput::TimedOut(TimedOutOutput { stdout, stderr }),
+        })
+    })
 }
 
 fn terminate_failed_setup(child: &mut Child) {
@@ -228,13 +445,16 @@ fn terminate_failed_setup(child: &mut Child) {
 impl Drop for ScopedChild {
     fn drop(&mut self) {
         if let Some(mut child) = self.inner.take() {
-            let running = !matches!(child.try_wait(), Ok(Some(_)));
-            if running {
+            let needs_cleanup =
+                self.process_tree.is_some() || !matches!(child.try_wait(), Ok(Some(_)));
+            if needs_cleanup {
                 let _ = crate::process_tree::cleanup_std_child(
                     self.process_tree.as_deref(),
                     &mut child,
                 );
             }
+        } else if self.id.is_some() {
+            self.terminate_registered_tree();
         }
         if let Some(id) = self.id.take() {
             registry::deregister(id);
@@ -343,16 +563,25 @@ mod tests {
         const ROOT_ENV: &str = "FALLOW_NESTED_PROCESS_TREE_ROOT";
         const TEST_NAME: &str =
             "scoped_child::tests::nested_managed_process_tree_terminates_inherited_child";
+        // Loaded Windows CI runners can take more than ten seconds to spawn the
+        // nested helper chain, and termination can need several seconds to
+        // settle. Sleep longer than STARTUP_BOUND + TERMINATION_BOUND so the
+        // nested helper cannot exit naturally before outer cleanup runs.
+        const STARTUP_BOUND: Duration = Duration::from_secs(30);
+        const TERMINATION_BOUND: Duration = Duration::from_secs(10);
+        const NESTED_SLEEP: Duration = Duration::from_secs(60);
 
         match std::env::var(HELPER_ENV).ok().as_deref() {
             Some("nested") => {
-                let root = std::env::var_os(ROOT_ENV).expect("nested helper root");
-                std::fs::write(
-                    std::path::Path::new(&root).join("nested.pid"),
-                    std::process::id().to_string(),
-                )
-                .expect("write nested PID");
-                std::thread::sleep(std::time::Duration::from_secs(30));
+                let root = std::path::PathBuf::from(
+                    std::env::var_os(ROOT_ENV).expect("nested helper root"),
+                );
+                let tmp_path = root.join("nested.pid.tmp");
+                let pid_path = root.join("nested.pid");
+                std::fs::write(&tmp_path, std::process::id().to_string())
+                    .expect("write temporary nested PID");
+                std::fs::rename(&tmp_path, &pid_path).expect("publish nested PID");
+                std::thread::sleep(NESTED_SLEEP);
                 return;
             }
             Some("outer") => {
@@ -382,27 +611,49 @@ mod tests {
             .process_tree_terminator()
             .expect("outer process-tree terminator");
         let pid_path = root.path().join("nested.pid");
-        let ready_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while !pid_path.exists() && std::time::Instant::now() < ready_deadline {
-            std::thread::sleep(std::time::Duration::from_millis(20));
+        let ready_deadline = Instant::now() + STARTUP_BOUND;
+        let mut nested_pid = None;
+        let mut last_read = None;
+        while Instant::now() < ready_deadline {
+            match std::fs::read_to_string(&pid_path) {
+                Ok(contents) => match contents.trim().parse::<u32>() {
+                    Ok(pid) => {
+                        nested_pid = Some(pid);
+                        break;
+                    }
+                    Err(error) => {
+                        last_read = Some(format!("invalid PID {contents:?}: {error}"));
+                    }
+                },
+                Err(error) => {
+                    last_read = Some(error.to_string());
+                }
+            }
+            std::thread::sleep(Duration::from_millis(20));
         }
-        let nested_pid = std::fs::read_to_string(&pid_path)
-            .expect("nested PID")
-            .trim()
-            .parse::<u32>()
-            .expect("numeric nested PID");
+        assert!(
+            pid_path.exists(),
+            "nested helper did not publish {} within {STARTUP_BOUND:?} (last_read={last_read:?})",
+            pid_path.display(),
+        );
+        let nested_pid = nested_pid.unwrap_or_else(|| {
+            panic!(
+                "nested helper did not write a valid PID to {} within {STARTUP_BOUND:?} (last_read={last_read:?})",
+                pid_path.display(),
+            )
+        });
 
         terminator.terminate().expect("terminate outer tree");
         let status = outer.wait().expect("reap outer helper");
         assert!(!status.success(), "outer helper was not terminated");
 
-        let exit_deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-        while registry::pid_is_alive(nested_pid) && std::time::Instant::now() < exit_deadline {
-            std::thread::sleep(std::time::Duration::from_millis(20));
+        let exit_deadline = Instant::now() + TERMINATION_BOUND;
+        while registry::pid_is_alive(nested_pid) && Instant::now() < exit_deadline {
+            std::thread::sleep(Duration::from_millis(20));
         }
         assert!(
             !registry::pid_is_alive(nested_pid),
-            "nested managed child {nested_pid} survived outer cleanup"
+            "nested managed child {nested_pid} survived outer cleanup for {TERMINATION_BOUND:?}"
         );
     }
 
@@ -422,12 +673,12 @@ mod tests {
         compile_fake_taskkill(root.path(), TASKKILL_MARKER_ENV);
         std::fs::write(
             root.path().join("descendant.cmd"),
-            "@echo off\r\necho ready>descendant-ready\r\nping.exe -n 30 127.0.0.1 >NUL\r\n",
+            "@echo off\r\necho ready>descendant-ready\r\nping.exe -n 60 127.0.0.1 >NUL\r\n",
         )
         .expect("write descendant script");
         std::fs::write(
             root.path().join("leader.cmd"),
-            "@echo off\r\nstart \"\" /B cmd.exe /D /S /C call descendant.cmd\r\nping.exe -n 30 127.0.0.1 >NUL\r\n",
+            "@echo off\r\nstart \"\" /B cmd.exe /D /S /C call descendant.cmd\r\nping.exe -n 60 127.0.0.1 >NUL\r\n",
         )
         .expect("write leader script");
         let mut search_paths = vec![root.path().to_path_buf()];
@@ -449,7 +700,9 @@ mod tests {
 
         assert!(
             output.status.success(),
-            "helper failed: {}",
+            "helper failed with {}\nstdout:\n{}\nstderr:\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
         assert!(
@@ -488,11 +741,15 @@ mod tests {
         use std::time::{Duration, Instant};
 
         // TerminateJobObject only starts termination. On a loaded CI runner the
-        // kernel can need several seconds before the leader handle signals. The
-        // scripts ping for about 29 seconds, so a bound well below that still
-        // proves that termination, not a natural exit, ended the wait.
+        // kernel can need several seconds before the leader handle signals.
         const TERMINATION_BOUND: Duration = Duration::from_secs(10);
-        const STARTUP_BOUND: Duration = Duration::from_secs(10);
+        // The nested cmd.exe chain writes `descendant-ready` only when both
+        // shells run. A loaded runner can need more than ten seconds for that
+        // (#4326). The scripts ping for about 59 seconds, which is longer than
+        // this bound plus TERMINATION_BOUND. So the leader cannot exit
+        // naturally before the termination, and a fast wait proves that the
+        // termination ended it.
+        const STARTUP_BOUND: Duration = Duration::from_secs(30);
 
         let mut command = Command::new("cmd.exe");
         command
@@ -510,7 +767,10 @@ mod tests {
         while !ready.exists() && Instant::now() < ready_deadline {
             std::thread::sleep(Duration::from_millis(20));
         }
-        assert!(ready.exists(), "descendant did not start inside the job");
+        assert!(
+            ready.exists(),
+            "descendant did not start inside the job within {STARTUP_BOUND:?}"
+        );
 
         let started = Instant::now();
         terminator
@@ -535,6 +795,60 @@ mod tests {
             !terminator.is_alive(),
             "job descendants survived termination for {:?}",
             started.elapsed()
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn output_with_timeout_returns_output_for_fast_command() {
+        let mut command = Command::new("sh");
+        command.args(["-c", "printf out; printf err >&2"]);
+        let result =
+            output_with_timeout(&mut command, Duration::from_secs(5)).expect("run fast command");
+        let BoundedOutput::Exited(output) = result else {
+            panic!("fast command timed out");
+        };
+        assert!(output.status.success());
+        assert_eq!(output.stdout, b"out");
+        assert_eq!(output.stderr, b"err");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn output_with_timeout_kills_process_tree_and_returns_partial_output() {
+        let mut command = Command::new("sh");
+        command.args(["-c", "printf partial; sleep 30 & wait"]);
+        let started = Instant::now();
+        let result = output_with_timeout(&mut command, Duration::from_millis(200))
+            .expect("run timed-out command");
+        let elapsed = started.elapsed();
+        let BoundedOutput::TimedOut(captured) = result else {
+            panic!("hanging command did not time out");
+        };
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "timeout cleanup took {elapsed:?}"
+        );
+        assert_eq!(captured.stdout, b"partial");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn output_with_timeout_terminates_grandchild_holding_stdout_after_exit() {
+        let mut command = Command::new("sh");
+        command.args(["-c", "printf hi; (sleep 30) &"]);
+        let started = Instant::now();
+        let result = output_with_timeout(&mut command, Duration::from_secs(5))
+            .expect("run command with lingering grandchild");
+        let elapsed = started.elapsed();
+        let BoundedOutput::Exited(output) = result else {
+            panic!("parent exited normally and should not time out");
+        };
+        assert!(output.status.success());
+        assert_eq!(output.stdout, b"hi");
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "grandchild held pipe open for {elapsed:?}"
         );
     }
 }

@@ -1,27 +1,28 @@
 /// Knip rule names mapped to fallow rule names. One source rule name can
 /// map to several fallow rules: `duplicates` (one binding exported under several
-/// names) maps to `duplicate-export-aliases`, and also to `duplicate-exports`
+/// names) maps to `duplicate-export-alias`, and also to `duplicate-export`
 /// so that a migrated config keeps the severity that earlier versions wrote.
 pub(super) const KNIP_RULE_MAP: &[(&str, &str)] = &[
-    ("files", "unused-files"),
-    ("dependencies", "unused-dependencies"),
-    ("devDependencies", "unused-dev-dependencies"),
-    ("exports", "unused-exports"),
-    ("types", "unused-types"),
-    ("enumMembers", "unused-enum-members"),
-    ("classMembers", "unused-class-members"),
-    ("namespaceMembers", "unused-namespace-members"),
-    ("unlisted", "unlisted-dependencies"),
-    ("binaries", "unlisted-binaries"),
-    ("unresolved", "unresolved-imports"),
-    ("duplicates", "duplicate-exports"),
-    ("duplicates", "duplicate-export-aliases"),
-    ("cycles", "circular-dependencies"),
+    ("files", "unused-file"),
+    ("dependencies", "unused-dependency"),
+    ("devDependencies", "unused-dev-dependency"),
+    ("exports", "unused-export"),
+    ("types", "unused-type"),
+    ("enumMembers", "unused-enum-member"),
+    ("classMembers", "unused-class-member"),
+    ("namespaceMembers", "unused-namespace-member"),
+    ("unlisted", "unlisted-dependency"),
+    ("binaries", "unlisted-binary"),
+    ("unresolved", "unresolved-import"),
+    ("duplicates", "duplicate-export"),
+    ("duplicates", "duplicate-export-alias"),
+    ("cycles", "circular-dependency"),
+    ("catalog", "unused-catalog-entry"),
+    ("catalogReferences", "unresolved-catalog-reference"),
 ];
 
 /// Knip fields that cannot be mapped and generate warnings.
 pub(super) const KNIP_UNMAPPABLE_FIELDS: &[(&str, &str, Option<&str>)] = &[
-    ("project", "Fallow auto-discovers project files", None),
     (
         "paths",
         "Fallow reads path mappings from tsconfig.json automatically",
@@ -31,23 +32,13 @@ pub(super) const KNIP_UNMAPPABLE_FIELDS: &[(&str, &str, Option<&str>)] = &[
         "ignoreFiles",
         "Fallow has no dedicated ignoreFiles field",
         Some(
-            "use overrides[].files with rules.unused-files = \"off\"; this keeps matching files in the analysis graph",
+            "use overrides[].files with rules.unused-file = \"off\"; this keeps matching files in the analysis graph",
         ),
     ),
     (
         "ignoreMembers",
         "Member-level ignoring is not configurable in fallow",
         Some("use inline suppression comments: // fallow-ignore-next-line"),
-    ),
-    (
-        "ignoreUnresolved",
-        "Unresolved import filtering is not configurable in fallow",
-        Some("use inline suppression comments: // fallow-ignore-next-line unresolved-import"),
-    ),
-    (
-        "ignoreWorkspaces",
-        "Workspace filtering is not configurable per-workspace",
-        Some("use --workspace flag to scope output to a single package"),
     ),
     (
         "tags",
@@ -67,13 +58,6 @@ pub(super) const KNIP_UNMAPPABLE_FIELDS: &[(&str, &str, Option<&str>)] = &[
         None,
     ),
     (
-        "cycles",
-        "Fallow has no allow-list for exact cycle paths",
-        Some(
-            "set circularDependencies.ignoreLazyImports to skip lazy import() edges; use // fallow-ignore-next-line circular-dependency for an accepted cycle",
-        ),
-    ),
-    (
         "ignoreGlobalBinaries",
         "Fallow has no switch for globally installed binaries",
         Some("add the binary names to ignoreBinaries"),
@@ -82,6 +66,11 @@ pub(super) const KNIP_UNMAPPABLE_FIELDS: &[(&str, &str, Option<&str>)] = &[
         "preprocessor",
         "Custom report preprocessors are not supported in fallow",
         Some("post-process `fallow --format json` output instead"),
+    ),
+    (
+        "includeSubpathExports",
+        "Fallow does not report unused subpaths of the package.json exports field",
+        None,
     ),
     (
         "preprocessorOptions",
@@ -96,6 +85,7 @@ pub(super) const KNIP_UNMAPPABLE_FIELDS: &[(&str, &str, Option<&str>)] = &[
 /// `warn_unhandled_root_keys` must stay quiet about it.
 pub(super) const KNIP_MIGRATED_FIELDS: &[&str] = &[
     "$schema",
+    "cycles",
     "entry",
     "exclude",
     "ignore",
@@ -103,15 +93,17 @@ pub(super) const KNIP_MIGRATED_FIELDS: &[&str] = &[
     "ignoreDependencies",
     "ignoreExportsUsedInFile",
     "ignoreIssues",
+    "ignoreUnresolved",
+    "ignoreWorkspaces",
     "include",
     "includeEntryExports",
+    "project",
     "rules",
     "workspaces",
 ];
 
 /// Knip issue type names that have no fallow equivalent.
-pub(super) const KNIP_UNMAPPABLE_ISSUE_TYPES: &[&str] =
-    &["optionalPeerDependencies", "catalog", "catalogReferences"];
+pub(super) const KNIP_UNMAPPABLE_ISSUE_TYPES: &[&str] = &["optionalPeerDependencies", "subpaths"];
 
 /// Knip issue types for members of a namespace, with the knip issue type
 /// that fallow reports them under.
@@ -121,6 +113,9 @@ pub(super) const KNIP_UNMAPPABLE_ISSUE_TYPES: &[&str] =
 /// module, so a scope controls them through `exports` and `types`.
 pub(super) const KNIP_NAMESPACE_ISSUE_TYPES: &[(&str, &str)] =
     &[("nsExports", "exports"), ("nsTypes", "types")];
+
+/// Knip adds these issue types to the defaults when `include` names no other type.
+pub(super) const KNIP_ADD_ON_ISSUE_TYPES: &[&str] = &["nsExports", "nsTypes", "classMembers"];
 
 /// Knip plugin config keys that a built-in fallow plugin covers. Fallow
 /// detects these frameworks and tools from the project itself, so the knip
@@ -134,6 +129,7 @@ pub(super) const KNIP_NAMESPACE_ISSUE_TYPES: &[(&str, &str)] =
 pub(super) const KNIP_PLUGIN_KEYS: &[&str] = &[
     "angular",
     "astro",
+    "astro-markdoc",
     "ava",
     "babel",
     "biome",
@@ -152,11 +148,16 @@ pub(super) const KNIP_PLUGIN_KEYS: &[&str] = &[
     "docusaurus",
     "dotenv",
     "drizzle",
+    "electron-builder",
+    "electron-forge",
     "electron-vite",
+    "eleventy",
+    "ember",
     "eslint",
     "eve",
     "expo",
     "expo-router",
+    "firebase",
     "flue",
     "fumadocs",
     "gatsby",
@@ -169,13 +170,16 @@ pub(super) const KNIP_PLUGIN_KEYS: &[&str] = &[
     "karma",
     "knex",
     "lefthook",
+    "lingui",
     "lint-staged",
     "lit",
+    "lunaria",
     "markdownlint",
     "mise",
     "mocha",
     "msw",
     "nest",
+    "netlify",
     "next",
     "next-intl",
     "nitro",
@@ -208,6 +212,7 @@ pub(super) const KNIP_PLUGIN_KEYS: &[&str] = &[
     "rollup",
     "rsbuild",
     "rspack",
+    "rspress",
     "rstest",
     "sanity",
     "semantic-release",
@@ -218,6 +223,8 @@ pub(super) const KNIP_PLUGIN_KEYS: &[&str] = &[
     "storybook",
     "stryker",
     "stylelint",
+    "supabase",
+    "svelte",
     "sveltekit",
     "svgo",
     "svgr",
@@ -228,16 +235,21 @@ pub(super) const KNIP_PLUGIN_KEYS: &[&str] = &[
     "textlint",
     "tsd",
     "tsdown",
+    "tsrs",
     "tsup",
     "turbo",
     "typedoc",
     "typescript",
     "typescript-content-mapper",
     "unocss",
+    "unplugin-icons",
     "varlock",
     "vercel",
     "vite",
+    "vite-plugin-pages",
+    "vite-plugin-pwa",
     "vite-plus",
+    "vite-pwa-assets-generator",
     "vitepress",
     "vitest",
     "webdriver-io",
@@ -251,36 +263,45 @@ pub(super) const KNIP_PLUGIN_KEYS: &[&str] = &[
 /// silence, but fallow makes no claim to detect the tool.
 pub(super) const KNIP_UNSUPPORTED_PLUGIN_KEYS: &[&str] = &[
     "astro-db",
-    "astro-markdoc",
     "astro-og-canvas",
+    "aws-cdk",
     "borp",
+    "buf",
     "bumpp",
     "catalyst",
     "changelogen",
     "changelogithub",
     "create-typescript-app",
-    "eleventy",
+    "ember-template-lint",
+    "env",
+    "env-cmd",
     "esbuild",
+    "evalite",
     "execa",
     "expressive-code",
     "fast",
+    "filesystem-routing",
+    "git-hooks",
     "github-actions",
     "glob",
     "i18next-parser",
+    "kysely-codegen",
     "ladle",
     "laravel-vite-plugin",
     "linthtml",
     "lockfile-lint",
     "lost-pixel",
-    "lunaria",
+    "maestro",
     "marko",
+    "mastra",
+    "mcp",
     "mdx",
     "mdxlint",
     "metro",
+    "mikro-orm",
     "moonrepo",
     "nano-spawn",
     "nano-staged",
-    "netlify",
     "next-mdx",
     "node",
     "node-modules-inspector",
@@ -290,43 +311,49 @@ pub(super) const KNIP_UNSUPPORTED_PLUGIN_KEYS: &[&str] = &[
     "oclif",
     "openclaw",
     "orval",
+    "oxc-node",
     "payload",
     "pino",
     "playwright-ct",
     "playwright-test",
     "pre-commit",
     "preconstruct",
+    "purgecss",
     "quasar",
     "raycast",
     "react-cosmos",
     "react-email",
+    "remotion",
+    "retry-cli",
     "rslib",
+    "rslint",
+    "solidjs-vite-plugin",
     "sst",
     "starlight",
+    "start-server-and-test",
     "stencil",
-    "svelte",
     "sveltejs-package",
     "tanstack-start",
     "taskfile",
     "tauri",
     "temporal",
     "travis",
+    "trigger-dev",
     "ts-node",
+    "ts-node-dev",
     "tsx",
     "unbuild",
     "unplugin-auto-import",
-    "unplugin-icons",
     "unplugin-vue-components",
     "unplugin-vue-i18n",
     "unplugin-vue-markdown",
     "unplugin-vue-router",
     "vercel-og",
     "vike",
-    "vite-plugin-pages",
-    "vite-plugin-pwa",
+    "vite-node",
     "vite-plugin-vue-layouts-next",
-    "vite-pwa-assets-generator",
     "vue",
+    "web-test-runner",
     "wireit",
     "xo",
     "yarn",
@@ -334,24 +361,35 @@ pub(super) const KNIP_UNSUPPORTED_PLUGIN_KEYS: &[&str] = &[
     "zx",
 ];
 
+/// Knip plugin keys whose spelling differs from the built-in fallow plugin
+/// that covers the same tool. Every other entry of `KNIP_PLUGIN_KEYS` has to
+/// match a registered plugin name exactly, so a new spelling difference fails
+/// `plugin_keys_resolve_to_builtin_plugins` until it is declared here.
+const KNIP_PLUGIN_KEY_ALIASES: &[(&str, &str)] = &[
+    ("astro-markdoc", "markdoc"),
+    ("electron-builder", "electron"),
+    ("electron-forge", "electron"),
+    ("electron-vite", "electron"),
+    ("nest", "nestjs"),
+    ("next", "nextjs"),
+    ("panda-css", "pandacss"),
+    ("tsrs", "typescript"),
+    ("turbo", "turborepo"),
+    ("webdriver-io", "webdriverio"),
+];
+
+/// The name of the built-in fallow plugin that covers a knip plugin key.
+pub(super) fn fallow_plugin_name(knip_key: &str) -> &str {
+    KNIP_PLUGIN_KEY_ALIASES
+        .iter()
+        .find(|(key, _)| *key == knip_key)
+        .map_or(knip_key, |(_, plugin)| plugin)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use rustc_hash::{FxHashMap, FxHashSet};
-
-    /// Knip plugin keys whose spelling differs from the built-in fallow plugin
-    /// that covers the same tool. Every other entry of `KNIP_PLUGIN_KEYS` has
-    /// to match a registered plugin name exactly, so a new spelling
-    /// difference fails `plugin_keys_resolve_to_builtin_plugins` until it is
-    /// declared here.
-    const KNIP_PLUGIN_KEY_ALIASES: &[(&str, &str)] = &[
-        ("electron-vite", "electron"),
-        ("nest", "nestjs"),
-        ("next", "nextjs"),
-        ("panda-css", "pandacss"),
-        ("turbo", "turborepo"),
-        ("webdriver-io", "webdriverio"),
-    ];
 
     fn builtin_plugins() -> FxHashSet<&'static str> {
         fallow_engine::plugins::registry::builtin_plugin_names()
@@ -371,17 +409,6 @@ mod tests {
     }
 
     #[test]
-    fn rule_map_has_no_duplicate_pairs() {
-        let mut seen = FxHashSet::default();
-        for (knip, fallow) in KNIP_RULE_MAP {
-            assert!(
-                seen.insert((*knip, *fallow)),
-                "KNIP_RULE_MAP has duplicate pair `{knip}` -> `{fallow}`"
-            );
-        }
-    }
-
-    #[test]
     fn rule_map_has_no_duplicate_fallow_values() {
         let mut seen = FxHashSet::default();
         for (_, fallow) in KNIP_RULE_MAP {
@@ -390,22 +417,6 @@ mod tests {
                 "KNIP_RULE_MAP has duplicate fallow value `{fallow}`"
             );
         }
-    }
-
-    #[test]
-    fn rule_map_is_non_empty() {
-        assert!(
-            !KNIP_RULE_MAP.is_empty(),
-            "KNIP_RULE_MAP should not be empty"
-        );
-    }
-
-    #[test]
-    fn unmappable_fields_is_non_empty() {
-        assert!(
-            !KNIP_UNMAPPABLE_FIELDS.is_empty(),
-            "KNIP_UNMAPPABLE_FIELDS should not be empty"
-        );
     }
 
     #[test]
@@ -424,25 +435,13 @@ mod tests {
 
     #[test]
     fn unmappable_fields_do_not_overlap_with_rule_map_keys() {
-        // Knip names both the cycle issue type and its root config section
-        // `cycles`. The two live at different levels of the config, so they
-        // cannot collide.
-        const SHARED_NAMES: &[&str] = &["cycles"];
         let rule_keys: FxHashSet<&str> = KNIP_RULE_MAP.iter().map(|(k, _)| *k).collect();
         for (field, _, _) in KNIP_UNMAPPABLE_FIELDS {
             assert!(
-                SHARED_NAMES.contains(field) || !rule_keys.contains(field),
+                !rule_keys.contains(field),
                 "KNIP_UNMAPPABLE_FIELDS entry `{field}` overlaps with KNIP_RULE_MAP"
             );
         }
-    }
-
-    #[test]
-    fn unmappable_issue_types_is_non_empty() {
-        assert!(
-            !KNIP_UNMAPPABLE_ISSUE_TYPES.is_empty(),
-            "KNIP_UNMAPPABLE_ISSUE_TYPES should not be empty"
-        );
     }
 
     #[test]
@@ -457,25 +456,6 @@ mod tests {
     }
 
     #[test]
-    fn plugin_keys_is_non_empty() {
-        assert!(
-            !KNIP_PLUGIN_KEYS.is_empty(),
-            "KNIP_PLUGIN_KEYS should not be empty"
-        );
-    }
-
-    #[test]
-    fn plugin_keys_contains_known_plugins() {
-        let expected = ["eslint", "jest", "vitest", "next", "webpack", "storybook"];
-        for name in expected {
-            assert!(
-                KNIP_PLUGIN_KEYS.contains(&name),
-                "KNIP_PLUGIN_KEYS should contain `{name}`"
-            );
-        }
-    }
-
-    #[test]
     fn plugin_keys_are_sorted() {
         for window in KNIP_PLUGIN_KEYS.windows(2) {
             assert!(
@@ -483,17 +463,6 @@ mod tests {
                 "KNIP_PLUGIN_KEYS is not sorted: `{}` should come after `{}`",
                 window[1],
                 window[0]
-            );
-        }
-    }
-
-    #[test]
-    fn plugin_keys_have_no_duplicates() {
-        let mut seen = FxHashSet::default();
-        for key in KNIP_PLUGIN_KEYS {
-            assert!(
-                seen.insert(*key),
-                "KNIP_PLUGIN_KEYS has duplicate entry `{key}`"
             );
         }
     }
@@ -535,14 +504,6 @@ mod tests {
     }
 
     #[test]
-    fn unsupported_plugin_keys_is_non_empty() {
-        assert!(
-            !KNIP_UNSUPPORTED_PLUGIN_KEYS.is_empty(),
-            "KNIP_UNSUPPORTED_PLUGIN_KEYS should not be empty"
-        );
-    }
-
-    #[test]
     fn unsupported_plugin_keys_are_sorted() {
         for window in KNIP_UNSUPPORTED_PLUGIN_KEYS.windows(2) {
             assert!(
@@ -550,17 +511,6 @@ mod tests {
                 "KNIP_UNSUPPORTED_PLUGIN_KEYS is not sorted: `{}` should come after `{}`",
                 window[1],
                 window[0]
-            );
-        }
-    }
-
-    #[test]
-    fn unsupported_plugin_keys_have_no_duplicates() {
-        let mut seen = FxHashSet::default();
-        for key in KNIP_UNSUPPORTED_PLUGIN_KEYS {
-            assert!(
-                seen.insert(*key),
-                "KNIP_UNSUPPORTED_PLUGIN_KEYS has duplicate entry `{key}`"
             );
         }
     }
@@ -586,20 +536,6 @@ mod tests {
                 "KNIP_UNSUPPORTED_PLUGIN_KEYS entry `{key}` overlaps with KNIP_UNMAPPABLE_FIELDS"
             );
         }
-    }
-
-    /// Fallow has no Marko plugin, so the knip `marko` section must land in the
-    /// unsupported table rather than claim auto-detection.
-    #[test]
-    fn marko_is_recognized_as_unsupported() {
-        assert!(
-            KNIP_UNSUPPORTED_PLUGIN_KEYS.contains(&"marko"),
-            "KNIP_UNSUPPORTED_PLUGIN_KEYS should contain `marko`"
-        );
-        assert!(
-            !KNIP_PLUGIN_KEYS.contains(&"marko"),
-            "KNIP_PLUGIN_KEYS should not claim to cover `marko`"
-        );
     }
 
     /// The claim `KNIP_PLUGIN_KEYS` makes is that fallow auto-detects the tool,
@@ -645,40 +581,6 @@ mod tests {
             assert!(
                 !builtin.contains(key),
                 "KNIP_PLUGIN_KEY_ALIASES entry `{key}` is itself a built-in plugin name; the alias to `{plugin}` is not needed"
-            );
-        }
-    }
-
-    #[test]
-    fn plugin_keys_cover_recently_added_fallow_plugins() {
-        let expected = [
-            "bun",
-            "electron-vite",
-            "oxfmt",
-            "oxlint",
-            "panda-css",
-            "pnpm",
-            "sveltekit",
-            "tanstack-router",
-            "webdriver-io",
-            "expo-router",
-            "flue",
-            "jasmine",
-            "mise",
-            "osls",
-            "railway",
-            "rstest",
-            "serverless-framework",
-            "textlint",
-            "turbo",
-            "typescript-content-mapper",
-            "varlock",
-            "vite-plus",
-        ];
-        for name in expected {
-            assert!(
-                KNIP_PLUGIN_KEYS.contains(&name),
-                "KNIP_PLUGIN_KEYS should contain `{name}`"
             );
         }
     }

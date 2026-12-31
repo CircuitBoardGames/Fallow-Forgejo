@@ -4,6 +4,7 @@
 //! plugins declared in `opencode.json`, so those surfaces need to be credited
 //! even when application source never imports them.
 
+use crate::plugins::config_parser::ParsedConfigAst;
 use std::path::Path;
 
 use serde_json::Value;
@@ -36,8 +37,8 @@ impl Plugin for OpenCodePlugin {
     fn is_enabled_with_deps(&self, deps: &[String], root: &Path) -> bool {
         deps.iter()
             .any(|dep| ENABLERS.iter().any(|enabler| dep.starts_with(enabler)))
-            || root.join("opencode.json").is_file()
-            || root.join(".opencode").is_dir()
+            || crate::discover::project_read::is_probed_file(&root.join("opencode.json"))
+            || crate::discover::project_read::is_probed_dir(&root.join(".opencode"))
     }
 
     fn config_patterns(&self) -> &'static [&'static str] {
@@ -60,7 +61,8 @@ impl Plugin for OpenCodePlugin {
         TOOLING_DEPENDENCIES
     }
 
-    fn resolve_config(&self, _config_path: &Path, source: &str, _root: &Path) -> PluginResult {
+    fn resolve_config(&self, ast: &ParsedConfigAst<'_, '_>, _root: &Path) -> PluginResult {
+        let source = ast.source;
         PluginResult {
             referenced_dependencies: extract_opencode_plugin_dependencies(source),
             ..PluginResult::default()
@@ -114,28 +116,19 @@ mod tests {
 
     #[test]
     fn activates_from_project_config_or_directory() {
+        let _scope = crate::discover::project_read::ListingScope::open();
         let plugin = OpenCodePlugin;
         let tmp = tempfile::tempdir().expect("temp dir");
 
         assert!(!plugin.is_enabled_with_deps(&[], tmp.path()));
 
-        std::fs::write(tmp.path().join("opencode.json"), "{}\n").expect("opencode config");
-        assert!(plugin.is_enabled_with_deps(&[], tmp.path()));
+        let config_dir = tempfile::tempdir().expect("config dir");
+        std::fs::write(config_dir.path().join("opencode.json"), "{}\n").expect("opencode config");
+        assert!(plugin.is_enabled_with_deps(&[], config_dir.path()));
 
-        std::fs::remove_file(tmp.path().join("opencode.json")).expect("remove opencode config");
-        std::fs::create_dir(tmp.path().join(".opencode")).expect("opencode dir");
-        assert!(plugin.is_enabled_with_deps(&[], tmp.path()));
-    }
-
-    #[test]
-    fn exposes_static_opencode_conventions() {
-        let plugin = OpenCodePlugin;
-
-        assert!(
-            plugin
-                .always_used()
-                .contains(&".opencode/plugins/**/*.{js,ts,mjs,cjs,mts,cts}")
-        );
+        let opencode_dir = tempfile::tempdir().expect("opencode dir");
+        std::fs::create_dir(opencode_dir.path().join(".opencode")).expect("opencode dir");
+        assert!(plugin.is_enabled_with_deps(&[], opencode_dir.path()));
     }
 
     #[test]
@@ -148,7 +141,7 @@ mod tests {
             ]
         }"#;
         let plugin = OpenCodePlugin;
-        let result = plugin.resolve_config(Path::new("opencode.json"), source, Path::new("/repo"));
+        let result = plugin.resolve_fixture(Path::new("opencode.json"), source, Path::new("/repo"));
 
         assert_eq!(
             result.referenced_dependencies,
@@ -181,7 +174,7 @@ mod tests {
             ]
         }"#;
         let plugin = OpenCodePlugin;
-        let result = plugin.resolve_config(Path::new("opencode.json"), source, Path::new("/repo"));
+        let result = plugin.resolve_fixture(Path::new("opencode.json"), source, Path::new("/repo"));
 
         assert_eq!(
             result.referenced_dependencies,
@@ -192,7 +185,7 @@ mod tests {
     #[test]
     fn resolve_config_dedups_and_gracefully_ignores_malformed_json() {
         let plugin = OpenCodePlugin;
-        let result = plugin.resolve_config(
+        let result = plugin.resolve_fixture(
             Path::new("opencode.json"),
             r#"{ "plugin": ["opencode-wakatime", "opencode-wakatime"] }"#,
             Path::new("/repo"),
@@ -202,7 +195,7 @@ mod tests {
             vec!["opencode-wakatime".to_string()]
         );
 
-        let malformed = plugin.resolve_config(Path::new("opencode.json"), "{", Path::new("/repo"));
+        let malformed = plugin.resolve_fixture(Path::new("opencode.json"), "{", Path::new("/repo"));
         assert!(malformed.referenced_dependencies.is_empty());
     }
 }

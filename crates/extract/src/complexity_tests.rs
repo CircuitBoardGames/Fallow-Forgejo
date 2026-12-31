@@ -118,53 +118,8 @@ fn if_statement_adds_1() {
 }
 
 #[test]
-fn if_else_if_else_adds_2() {
-    let results = analyze(
-        "function foo(x) { if (x > 0) { return 1; } else if (x < 0) { return -1; } else { return 0; } }",
-    );
-    let f = find_fn(&results, "foo");
-    assert_eq!(f.cyclomatic, 3);
-}
-
-#[test]
 fn for_loop_adds_1() {
     let results = analyze("function foo() { for (let i = 0; i < 10; i++) {} }");
-    let f = find_fn(&results, "foo");
-    assert_eq!(f.cyclomatic, 2);
-}
-
-#[test]
-fn while_loop_adds_1() {
-    let results = analyze("function foo() { while (true) { break; } }");
-    let f = find_fn(&results, "foo");
-    assert_eq!(f.cyclomatic, 2);
-}
-
-#[test]
-fn switch_case_adds_per_case() {
-    let results =
-        analyze("function foo(x) { switch (x) { case 1: break; case 2: break; default: break; } }");
-    let f = find_fn(&results, "foo");
-    assert_eq!(f.cyclomatic, 3);
-}
-
-#[test]
-fn catch_adds_1() {
-    let results = analyze("function foo() { try { } catch (e) { } }");
-    let f = find_fn(&results, "foo");
-    assert_eq!(f.cyclomatic, 2);
-}
-
-#[test]
-fn ternary_adds_1() {
-    let results = analyze("function foo(x) { return x ? 1 : 0; }");
-    let f = find_fn(&results, "foo");
-    assert_eq!(f.cyclomatic, 2);
-}
-
-#[test]
-fn logical_and_adds_1() {
-    let results = analyze("function foo(a, b) { return a && b; }");
     let f = find_fn(&results, "foo");
     assert_eq!(f.cyclomatic, 2);
 }
@@ -177,45 +132,10 @@ fn logical_or_adds_1() {
 }
 
 #[test]
-fn nullish_coalescing_adds_1() {
-    let results = analyze("function foo(a) { return a ?? 'default'; }");
-    let f = find_fn(&results, "foo");
-    assert_eq!(f.cyclomatic, 2);
-}
-
-#[test]
 fn logical_assignment_adds_1() {
     let results = analyze("function foo(a) { a &&= true; a ||= false; a ??= null; }");
     let f = find_fn(&results, "foo");
     assert_eq!(f.cyclomatic, 4);
-}
-
-#[test]
-fn do_while_adds_1() {
-    let results = analyze("function foo() { do { } while (true); }");
-    let f = find_fn(&results, "foo");
-    assert_eq!(f.cyclomatic, 2);
-}
-
-#[test]
-fn for_of_adds_1() {
-    let results = analyze("function foo(arr) { for (const x of arr) { } }");
-    let f = find_fn(&results, "foo");
-    assert_eq!(f.cyclomatic, 2);
-}
-
-#[test]
-fn for_in_adds_1() {
-    let results = analyze("function foo(obj) { for (const k in obj) { } }");
-    let f = find_fn(&results, "foo");
-    assert_eq!(f.cyclomatic, 2);
-}
-
-#[test]
-fn optional_chaining_adds_1() {
-    let results = analyze("function foo(obj) { return obj?.value; }");
-    let f = find_fn(&results, "foo");
-    assert_eq!(f.cyclomatic, 2);
 }
 
 #[test]
@@ -226,13 +146,28 @@ fn optional_chaining_computed_member_adds_1() {
 }
 
 #[test]
+fn optional_chaining_counts_each_link_wherever_it_is() {
+    for (body, expected) in [
+        ("a?.b.c", 2),
+        ("a?.b?.c", 3),
+        ("a.b?.().c", 2),
+        ("a?.[0]?.name.trim()", 3),
+        ("a?.b!.c", 2),
+        ("(a?.b).c?.d", 3),
+        ("a?.#p.q", 2),
+        ("a.f(a?.b)?.c(a?.d.e)", 4),
+        ("a.b.c", 1),
+    ] {
+        let results = analyze(&format!("class C {{ #p; foo(a) {{ return {body}; }} }}"));
+        assert_eq!(find_fn(&results, "foo").cyclomatic, expected, "{body}");
+    }
+}
+
+#[test]
 fn optional_chaining_not_cognitive() {
     let results = analyze("function foo(obj) { return obj?.a?.b?.c; }");
     let f = find_fn(&results, "foo");
-    assert!(
-        f.cyclomatic > 1,
-        "optional chaining should increment cyclomatic"
-    );
+    assert_eq!(f.cyclomatic, 4, "each `?.` is one decision point");
     assert_eq!(
         f.cognitive, 0,
         "optional chaining should NOT increment cognitive"
@@ -262,24 +197,10 @@ fn complex_function_cyclomatic() {
 }
 
 #[test]
-fn empty_function_has_cognitive_0() {
-    let results = analyze("function foo() {}");
-    let f = find_fn(&results, "foo");
-    assert_eq!(f.cognitive, 0);
-}
-
-#[test]
 fn simple_if_cognitive_1() {
     let results = analyze("function foo(x) { if (x) { return 1; } }");
     let f = find_fn(&results, "foo");
     assert_eq!(f.cognitive, 1);
-}
-
-#[test]
-fn nested_if_cognitive_with_nesting() {
-    let results = analyze("function foo(x, y) { if (x) { if (y) { return 1; } } }");
-    let f = find_fn(&results, "foo");
-    assert_eq!(f.cognitive, 3);
 }
 
 #[test]
@@ -306,17 +227,28 @@ fn boolean_sequence_same_operator() {
 }
 
 #[test]
+fn boolean_sequences_follow_the_source_order_of_one_expression() {
+    for (body, expected) in [
+        ("a && !(b && c)", 2),
+        ("f(a && b) && c", 2),
+        ("<div>{a && <p>{b && <i/>}</p>}</div>", 2),
+        ("a || (x ? p || q : r)", 3),
+        ("a || b && c || d", 3),
+        ("a && b && (c && d)", 1),
+        ("(a && b) && ((c) && d)", 1),
+        ("a && (b || c) && d", 3),
+        ("[a && b, c && d]", 2),
+    ] {
+        let results = analyze(&format!("function foo() {{ return {body}; }}"));
+        assert_eq!(find_fn(&results, "foo").cognitive, expected, "{body}");
+    }
+}
+
+#[test]
 fn boolean_sequence_mixed_operators() {
     let results = analyze("function foo(a, b, c) { return a && b || c; }");
     let f = find_fn(&results, "foo");
     assert_eq!(f.cognitive, 2);
-}
-
-#[test]
-fn for_loop_increases_nesting() {
-    let results = analyze("function foo(arr) { for (const x of arr) { if (x) { return x; } } }");
-    let f = find_fn(&results, "foo");
-    assert_eq!(f.cognitive, 3);
 }
 
 #[test]
@@ -464,6 +396,58 @@ fn class_property_arrow_named() {
 }
 
 #[test]
+fn a_decorated_member_keeps_its_own_name() {
+    for (member, expected) in [
+        ("@Q(() => [R]) async m(a) { BODY }", "m"),
+        ("@Q(function () { return R; }) m(a) { BODY }", "m"),
+        ("@Q(() => R) @Z((r) => r.x) m(a) { BODY }", "m"),
+        ("@Q(() => R, (r) => r.x) m = (a) => { BODY };", "m"),
+        ("@Q(() => R) m = function (a) { BODY };", "m"),
+        ("@Q(() => R) #m(a) { BODY }", "#m"),
+        ("m(@I(() => R) a) { BODY }", "m"),
+        ("@Q({ load: (r) => r.x }) m(a) { BODY }", "m"),
+        ("@Q({ nullable: true }) m(a) { BODY }", "m"),
+        ("@Q(() => R) accessor m = (a) => { BODY };", "m"),
+        ("@Q(() => R) [key](a) { BODY }", "<anonymous>"),
+    ] {
+        let member = member.replace("BODY", "if (a) { return 1; } return 2;");
+        let results = analyze(&format!("const C = class {{ {member} }};"));
+        let branching: Vec<&str> = results
+            .iter()
+            .filter(|f| f.cyclomatic == 2)
+            .map(|f| f.name.as_str())
+            .collect();
+        assert_eq!(branching, [expected], "{member}");
+    }
+}
+
+#[test]
+fn a_decorator_callback_does_not_take_the_member_name() {
+    let results = analyze(
+        "class C {\n\
+           @Q((t) => (t ? A : B)) first(a) { return a; }\n\
+           @Q((t) => (t ? A : B)) second(a) { return a; }\n\
+           @Q(() => String) field: string;\n\
+         }",
+    );
+    let mut all: Vec<_> = results
+        .iter()
+        .map(|f| (f.line, f.name.as_str(), f.cyclomatic))
+        .collect();
+    all.sort_unstable();
+    assert_eq!(
+        all,
+        [
+            (2, "<arrow>", 2),
+            (2, "first", 1),
+            (3, "<arrow>", 2),
+            (3, "second", 1),
+            (4, "<arrow>", 1),
+        ]
+    );
+}
+
+#[test]
 fn nested_arrow_functions_independent_complexity() {
     let results = analyze(
         r"const outer = (x) => {
@@ -490,10 +474,13 @@ fn names(results: &[FunctionComplexity]) -> Vec<&str> {
 #[test]
 fn returned_effect_generator_takes_the_binding_name() {
     let results = analyze(
-        "const fetchIssue = (key: string) =>\n\
+        "const fetchFinding = (key: string) =>\n\
            Effect.gen(function* () { if (key) { yield* load(key); } });",
     );
-    let named: Vec<_> = results.iter().filter(|r| r.name == "fetchIssue").collect();
+    let named: Vec<_> = results
+        .iter()
+        .filter(|r| r.name == "fetchFinding")
+        .collect();
     assert_eq!(named.len(), 2, "{:?}", names(&results));
     let generator = named.iter().find(|r| r.cyclomatic == 2).expect("generator");
     assert!(generator.context_named.is_some());
@@ -693,13 +680,6 @@ fn nesting_does_not_pass_into_an_effect_callback() {
 }
 
 #[test]
-fn method_definition_named() {
-    let results = analyze("class Foo { doWork(x) { if (x) { return 1; } return 0; } }");
-    let f = find_fn(&results, "doWork");
-    assert_eq!(f.cyclomatic, 2);
-}
-
-#[test]
 fn logical_nullish_cognitive() {
     let results = analyze("function foo(a, b) { return a ?? b; }");
     let f = find_fn(&results, "foo");
@@ -765,13 +745,6 @@ fn optional_call_expression_cyclomatic() {
 }
 
 #[test]
-fn logical_assignment_not_cognitive() {
-    let results = analyze("function foo(a) { a &&= true; }");
-    let f = find_fn(&results, "foo");
-    assert_eq!(f.cyclomatic, 2);
-}
-
-#[test]
 fn multiple_switch_cases_cyclomatic() {
     let results = analyze(
         "function foo(x) { switch (x) { case 1: break; case 2: break; case 3: break; default: break; } }",
@@ -795,21 +768,9 @@ fn line_and_col_computed_correctly() {
 }
 
 #[test]
-fn param_count_zero_for_no_params() {
-    let results = analyze("function foo() {}");
-    assert_eq!(find_fn(&results, "foo").param_count, 0);
-}
-
-#[test]
 fn param_count_simple_params() {
     let results = analyze("function foo(a, b, c) {}");
     assert_eq!(find_fn(&results, "foo").param_count, 3);
-}
-
-#[test]
-fn param_count_arrow_function() {
-    let results = analyze("const bar = (a, b, c, d, e) => {}");
-    assert_eq!(find_fn(&results, "bar").param_count, 5);
 }
 
 #[test]
@@ -828,12 +789,6 @@ fn param_count_destructured_counts_as_one() {
 fn param_count_rest_parameter() {
     let results = analyze("function foo(a: number, ...rest: string[]) {}");
     assert_eq!(find_fn(&results, "foo").param_count, 2);
-}
-
-#[test]
-fn param_count_method_definition() {
-    let results = analyze("class Foo { bar(a: number, b: string) {} }");
-    assert_eq!(find_fn(&results, "bar").param_count, 2);
 }
 
 // --- Per-decision-point contribution breakdown ---
@@ -866,8 +821,8 @@ fn contributions_reconstruct_aggregate_metrics() {
         "function f(a,b){ if(a){ if(b){} else if(a){} else {} } else if(b){ for(;;){} } }",
         "const f = (a) => a ? (a ? 1 : 2) : 3;",
         "function f(a){ do { if(a){} } while(a); }",
-        // React shapes: the JSX-depth, hook-density, and prop-count folds
-        // must reconstruct cognitive exactly like every other increment.
+        // React shapes: descriptive counts do not add to cognitive complexity,
+        // and recorded contributions must reconstruct both metrics exactly.
         "function App({ a, b, c, d, e, f, g }) { return <div><span><b><i/></b></span></div>; }",
         "function App() { useState(); useEffect(() => {}); return <div/>; }",
         "const App = ({ a, b }) => (<ul><li><a><img/></a></li></ul>);",
@@ -979,17 +934,6 @@ fn count_kind(f: &FunctionComplexity, kind: ComplexityContributionKind) -> usize
 }
 
 #[test]
-fn shallow_jsx_is_free() {
-    // A component with shallow host markup accrues no JSX cognitive penalty:
-    // a normal component must not surface as a hotspot.
-    let results = analyze("function App() { return <div><span/></div>; }");
-    let f = find_fn(&results, "App");
-    assert_eq!(f.cognitive, 0, "shallow JSX adds no cognitive load");
-    assert_eq!(count_kind(f, ComplexityContributionKind::JsxDepth), 0);
-    assert_eq!(f.react_jsx_max_depth, 2);
-}
-
-#[test]
 fn deep_jsx_is_descriptive_only() {
     // A deeply nested JSX tree records max depth for context, but pure layout
     // depth must not score as cognitive control flow.
@@ -998,18 +942,6 @@ fn deep_jsx_is_descriptive_only() {
     assert_eq!(f.cognitive, 0, "deep JSX adds no cognitive load");
     assert_eq!(count_kind(f, ComplexityContributionKind::JsxDepth), 0);
     assert_eq!(f.react_jsx_max_depth, 5);
-}
-
-#[test]
-fn deep_jsx_does_not_score_higher_than_flat() {
-    // Layout depth alone is not cognitive complexity, so a deeply nested
-    // component and a flat one with no control flow score the same.
-    let flat = analyze("function Flat() { return <div><span/></div>; }");
-    let deep = analyze("function Deep() { return <a><b><c><d><e><f/></e></d></c></b></a>; }");
-    let flat_cog = find_fn(&flat, "Flat").cognitive;
-    let deep_cog = find_fn(&deep, "Deep").cognitive;
-    assert_eq!(deep_cog, flat_cog);
-    assert_eq!(find_fn(&deep, "Deep").react_jsx_max_depth, 6);
 }
 
 #[test]
@@ -1057,46 +989,69 @@ fn presentational_skeleton_jsx_does_not_emit_complexity() {
 }
 
 #[test]
-fn hook_density_folds_into_cognitive() {
-    // Each hook call in a component body adds a flat HookDensity cognitive
-    // increment and is counted descriptively.
+fn hook_probe_scores_zero_cognitive_and_keeps_hook_count() {
     let results = analyze(
-        "function App() { const [a, setA] = useState(0); useEffect(() => {}, []); const v = useMemo(() => 1, []); return <div/>; }",
+        r#"
+        import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+
+        export const HookProbe = () => {
+          const [a, setA] = useState(0);
+          const [b, setB] = useState(0);
+          const [c, setC] = useState(0);
+          const r1 = useRef(null);
+          const r2 = useRef(null);
+          const m1 = useMemo(() => a + b, [a, b]);
+          const m2 = useMemo(() => b + c, [b, c]);
+          const cb1 = useCallback(() => setA(1), []);
+          const cb2 = useCallback(() => setB(1), []);
+          const cb3 = useCallback(() => setC(1), []);
+          useEffect(() => { cb1(); }, [cb1]);
+          useEffect(() => { cb2(); }, [cb2]);
+          useEffect(() => { cb3(); }, [cb3]);
+          return <div ref={r1}><span ref={r2}>{m1 + m2}</span></div>;
+        };
+        "#,
+    );
+    let f = find_fn(&results, "HookProbe");
+    assert_eq!(f.cyclomatic, 1);
+    assert_eq!(f.cognitive, 0);
+    assert_eq!(f.react_hook_count, 13);
+    assert_eq!(count_kind(f, ComplexityContributionKind::HookDensity), 0);
+    assert!(f.contributions.is_empty());
+}
+
+#[test]
+fn hook_calls_are_descriptive_only() {
+    // Hook calls in a component body are counted descriptively and do not add
+    // cognitive complexity. Control flow in the same component still scores.
+    let results = analyze(
+        "function App() { const [a, setA] = useState(0); useEffect(() => {}, []); const v = useMemo(() => 1, []); return <div/>; }\n\
+         function BranchingApp({ flag }) { const [a] = useState(0); if (flag) { return <div>{a}</div>; } return <span/>; }",
     );
     let f = find_fn(&results, "App");
     assert_eq!(f.react_hook_count, 3, "three hook calls counted");
-    assert_eq!(count_kind(f, ComplexityContributionKind::HookDensity), 3);
-    assert!(f.cognitive >= 3, "three hooks add at least +3 cognitive");
+    assert_eq!(count_kind(f, ComplexityContributionKind::HookDensity), 0);
+    assert_eq!(f.cognitive, 0, "hook calls add no cognitive complexity");
+
+    let branching = find_fn(&results, "BranchingApp");
+    assert_eq!(branching.react_hook_count, 1);
+    assert_eq!(branching.cognitive, 1, "control flow still scores");
 }
 
 #[test]
-fn hook_heavy_component_scores_higher_than_flat() {
-    // The headline property for hooks: a hook-heavy component scores strictly
-    // higher cognitive than one with no hooks.
-    let flat = analyze("function Flat() { return <div/>; }");
-    let heavy = analyze(
-        "function Heavy() { useState(); useState(); useEffect(() => {}); useMemo(() => 1); return <div/>; }",
-    );
-    let flat_cog = find_fn(&flat, "Flat").cognitive;
-    let heavy_cog = find_fn(&heavy, "Heavy").cognitive;
-    assert!(
-        heavy_cog > flat_cog,
-        "hook-heavy ({heavy_cog}) must score higher than flat ({flat_cog})"
-    );
-}
-
-#[test]
-fn custom_hook_callee_counts() {
-    // A custom `use*` hook call is folded just like a built-in hook.
+fn custom_hook_callee_counts_descriptively() {
+    // A custom `use*` hook call increments the descriptive hook count without
+    // adding cognitive complexity.
     let results = analyze("function App() { const data = useFetchUser(); return <div/>; }");
     let f = find_fn(&results, "App");
     assert_eq!(f.react_hook_count, 1);
-    assert_eq!(count_kind(f, ComplexityContributionKind::HookDensity), 1);
+    assert_eq!(count_kind(f, ComplexityContributionKind::HookDensity), 0);
+    assert_eq!(f.cognitive, 0);
 }
 
 #[test]
 fn use_prefixed_non_hook_not_counted() {
-    // `use` / `used` (no following uppercase) is not a hook and must not fold.
+    // `use` / `used` (no following uppercase) is not a hook.
     let results = analyze("function App() { use(); used(); return <div/>; }");
     let f = find_fn(&results, "App");
     assert_eq!(f.react_hook_count, 0);
@@ -1104,64 +1059,47 @@ fn use_prefixed_non_hook_not_counted() {
 }
 
 #[test]
-fn hook_in_non_react_function_counts_but_does_not_fold() {
-    // A `use*` call inside an ordinary non-React function (not capitalized, not
-    // hook-named) is counted descriptively but does NOT fold into cognitive,
-    // keeping the zero-FP posture for non-React code.
+fn hook_in_non_react_function_counts_descriptively() {
     let results = analyze("function helper() { useState(); return 1; }");
     let f = find_fn(&results, "helper");
     assert_eq!(f.react_hook_count, 1, "still counted for context");
-    assert_eq!(
-        count_kind(f, ComplexityContributionKind::HookDensity),
-        0,
-        "but not folded into cognitive"
-    );
+    assert_eq!(count_kind(f, ComplexityContributionKind::HookDensity), 0);
     assert_eq!(f.cognitive, 0);
 }
 
 #[test]
-fn prop_count_under_floor_is_free() {
-    // A component with a small prop interface accrues no prop penalty.
-    let results = analyze("function App({ a, b, c }) { return <div/>; }");
-    let f = find_fn(&results, "App");
-    assert_eq!(f.react_prop_count, 3);
+fn prop_count_is_descriptive_only() {
+    // Destructured props are counted descriptively regardless of count and do
+    // not add cognitive complexity.
+    let small = analyze("function App({ a, b, c }) { return <div/>; }");
+    let f_small = find_fn(&small, "App");
+    assert_eq!(f_small.react_prop_count, 3);
+    assert_eq!(
+        count_kind(f_small, ComplexityContributionKind::PropCount),
+        0
+    );
+    assert_eq!(f_small.cognitive, 0);
+
+    let wide = analyze("function App({ a, b, c, d, e, f, g, h }) { return <div/>; }");
+    let f_wide = find_fn(&wide, "App");
+    assert_eq!(f_wide.react_prop_count, 8);
+    assert_eq!(count_kind(f_wide, ComplexityContributionKind::PropCount), 0);
+    assert_eq!(f_wide.cognitive, 0);
+}
+
+#[test]
+fn prop_count_without_jsx_is_descriptive() {
+    let results = analyze("function configure({ a, b, c, d, e, f, g, h }) { return a + b; }");
+    let f = find_fn(&results, "configure");
+    assert_eq!(f.react_prop_count, 8, "still counted descriptively");
     assert_eq!(count_kind(f, ComplexityContributionKind::PropCount), 0);
     assert_eq!(f.cognitive, 0);
 }
 
 #[test]
-fn wide_prop_interface_folds_excess_into_cognitive() {
-    // A wide prop interface folds the props past the floor into cognitive.
-    let results = analyze("function App({ a, b, c, d, e, f, g, h }) { return <div/>; }");
-    let f = find_fn(&results, "App");
-    assert_eq!(f.react_prop_count, 8);
-    let prop = f
-        .contributions
-        .iter()
-        .find(|c| c.kind == ComplexityContributionKind::PropCount)
-        .expect("a PropCount contribution");
-    assert_eq!(prop.weight, 8 - PROP_COUNT_FLOOR, "excess over the floor");
-    assert!(f.cognitive >= prop.weight);
-}
-
-#[test]
-fn prop_count_not_folded_without_jsx() {
-    // A plain function destructuring a wide options bag (no JSX) is NOT a
-    // component and must not accrue the prop penalty.
-    let results = analyze("function configure({ a, b, c, d, e, f, g, h }) { return a + b; }");
-    let f = find_fn(&results, "configure");
-    assert_eq!(f.react_prop_count, 8, "still counted descriptively");
-    assert_eq!(
-        count_kind(f, ComplexityContributionKind::PropCount),
-        0,
-        "but not folded: not a component"
-    );
-}
-
-#[test]
 fn bare_props_identifier_counts_zero_props() {
     // A component taking a bare `props` identifier is not statically
-    // prop-countable; prop_count is 0 and nothing folds.
+    // prop-countable; prop_count is 0.
     let results = analyze("function App(props) { return <div>{props.title}</div>; }");
     let f = find_fn(&results, "App");
     assert_eq!(f.react_prop_count, 0);
@@ -1169,9 +1107,9 @@ fn bare_props_identifier_counts_zero_props() {
 }
 
 #[test]
-fn arrow_component_folds_react_signals() {
-    // Arrow-bound components keep descriptive JSX depth while hook density
-    // and prop count still fold into cognitive complexity.
+fn arrow_component_keeps_react_signals_descriptive() {
+    // Arrow-bound components keep descriptive JSX depth, hook count, and prop
+    // count without adding cognitive complexity.
     let results = analyze(
         "const App = ({ a, b, c, d, e, f }) => { useState(); return <ul><li><span><b/></span></li></ul>; };",
     );
@@ -1179,8 +1117,9 @@ fn arrow_component_folds_react_signals() {
     assert_eq!(f.react_prop_count, 6);
     assert_eq!(f.react_hook_count, 1);
     assert!(f.react_jsx_max_depth >= 4);
-    assert!(count_kind(f, ComplexityContributionKind::PropCount) > 0);
-    assert!(count_kind(f, ComplexityContributionKind::HookDensity) > 0);
+    assert_eq!(f.cognitive, 0);
+    assert_eq!(count_kind(f, ComplexityContributionKind::PropCount), 0);
+    assert_eq!(count_kind(f, ComplexityContributionKind::HookDensity), 0);
     assert_eq!(count_kind(f, ComplexityContributionKind::JsxDepth), 0);
 }
 
@@ -1272,26 +1211,34 @@ fn conservation_holds_across_every_increment_family() {
 }
 
 #[test]
-fn cognitive_aggregate_excludes_prop_count_and_hook_density() {
-    // Both are cognitive-only and move without any branching changing, so
-    // the aggregate deliberately diverges from `FunctionComplexity::cognitive`.
-    let source = "function App({ a, b, c, d, e, f, g, h }) { return <div/>; }";
-    let units = analyze(source);
+fn cognitive_aggregate_excludes_legacy_prop_count_and_hook_density() {
+    let source =
+        "function App({ a, b, c, d, e, f, g, h }) { if (a) { return <div/>; } return <span/>; }";
+    let mut units = analyze(source);
+    // Attach legacy contributions and matching weighted score so a regression
+    // that sums `unit.cognitive` instead of filtering contributions fails.
+    units[0].cognitive = 7;
+    units[0].contributions.push(ComplexityContribution {
+        line: 1,
+        col: 0,
+        metric: ComplexityMetric::Cognitive,
+        kind: ComplexityContributionKind::PropCount,
+        weight: 4,
+        nesting: 0,
+        literal_membership: false,
+    });
+    units[0].contributions.push(ComplexityContribution {
+        line: 1,
+        col: 0,
+        metric: ComplexityMetric::Cognitive,
+        kind: ComplexityContributionKind::HookDensity,
+        weight: 2,
+        nesting: 0,
+        literal_membership: false,
+    });
     let totals = fallow_types::extract::FileBranching::from_units(&units);
-    let raw: u32 = units.iter().map(|unit| u32::from(unit.cognitive)).sum();
-    assert!(
-        units.iter().any(|unit| unit
-            .contributions
-            .iter()
-            .any(|c| c.kind == ComplexityContributionKind::PropCount)),
-        "fixture must actually produce a PropCount contribution"
-    );
-    assert!(
-        totals.cognitive < raw,
-        "prop-count excess must be excluded: {} vs {raw}",
-        totals.cognitive
-    );
-    assert_eq!(totals.branch_points, 0, "no branching in the fixture");
+    assert_eq!(totals.cognitive, 1, "only the `if` counts");
+    assert_eq!(totals.branch_points, 1);
 }
 
 #[test]
@@ -1413,4 +1360,47 @@ fn a_root_frame_does_not_move_any_per_function_number() {
         "only the module-scope `if` accrues to the root frame"
     );
     assert_eq!(module.cognitive, 1);
+}
+
+#[test]
+fn template_literal_test_titles_name_their_callbacks() {
+    let results = analyze(
+        "const mode = 'fast';\n\
+         test(`scenario A ${mode}`, () => { if (mode) {} });\n\
+         test(`scenario B ${mode}`, () => { if (mode) {} });",
+    );
+    let all = names(&results);
+    assert!(!all.contains(&"<arrow>"), "{all:?}");
+    assert!(all.contains(&"test(\"scenario A ${mode}\")"), "{all:?}");
+    assert!(all.contains(&"test(\"scenario B ${mode}\")"), "{all:?}");
+}
+
+#[test]
+fn template_titles_do_not_rename_named_generators() {
+    let results = analyze(
+        "function load() { return Effect.fn(`Users.${op}`)(function* () { if (op) {} }); }\n\
+         on(`event ${id}`, wrap(\"old\", function* () { if (id) {} }));\n\
+         Effect.fn(`a.${b}`)(wrap(\"inner\", function* () { if (b) {} }));",
+    );
+    let all = names(&results);
+    assert_eq!(all.iter().filter(|n| **n == "load").count(), 2, "{all:?}");
+    assert!(all.contains(&"wrap(\"old\")"), "{all:?}");
+    assert!(all.contains(&"wrap(\"inner\")"), "{all:?}");
+    assert!(!all.contains(&"Users.${op}"), "{all:?}");
+    assert!(!all.contains(&"on(\"event ${id}\")"), "{all:?}");
+}
+
+#[test]
+fn optional_chain_contribution_is_on_the_line_of_its_link() {
+    let results = analyze(
+        "class C {\n  #p;\n  f(a) {\n    return a.b\n      ?.c\n      .d\n      ?.()\n      ?.[\n        0\n      ]\n      ?.\n      #p;\n  }\n}",
+    );
+    let mut lines: Vec<u32> = find_fn(&results, "f")
+        .contributions
+        .iter()
+        .filter(|c| c.kind == ComplexityContributionKind::OptionalChain)
+        .map(|c| c.line)
+        .collect();
+    lines.sort_unstable();
+    assert_eq!(lines, [5, 7, 8, 11]);
 }

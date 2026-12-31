@@ -23,7 +23,7 @@ fn cycle_with_packages<'a>(cycles: &'a [PackageCycle], packages: &[&str]) -> &'a
 #[test]
 fn reproduction_reports_package_cycle_without_file_cycle() {
     let config = create_config(fixture_path("package-cycle-workspace"));
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    let results = crate::run(&config).expect("analysis should succeed");
 
     assert!(
         results.circular_dependencies.is_empty(),
@@ -64,7 +64,7 @@ fn reproduction_reports_package_cycle_without_file_cycle() {
 #[test]
 fn acyclic_workspace_reports_no_package_cycle() {
     let config = create_config(fixture_path("package-cycle-acyclic"));
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    let results = crate::run(&config).expect("analysis should succeed");
     assert!(
         results.package_cycles.is_empty(),
         "{:#?}",
@@ -75,14 +75,14 @@ fn acyclic_workspace_reports_no_package_cycle() {
 #[test]
 fn project_without_workspaces_reports_no_package_cycle() {
     let config = create_config(fixture_path("re-export-cycle-2-node"));
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    let results = crate::run(&config).expect("analysis should succeed");
     assert!(results.package_cycles.is_empty());
 }
 
 #[test]
 fn three_package_cycle_and_type_only_hop_are_reported() {
     let config = create_config(fixture_path("package-cycle-3-node"));
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    let results = crate::run(&config).expect("analysis should succeed");
     let cycles: Vec<PackageCycle> = results
         .package_cycles
         .iter()
@@ -110,7 +110,7 @@ fn three_package_cycle_and_type_only_hop_are_reported() {
 #[test]
 fn suppressing_every_import_on_a_hop_removes_the_cycle() {
     let config = create_config(fixture_path("package-cycle-suppressed"));
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    let results = crate::run(&config).expect("analysis should succeed");
     assert!(
         results.package_cycles.is_empty(),
         "{:#?}",
@@ -130,7 +130,7 @@ fn suppressing_every_import_on_a_hop_removes_the_cycle() {
 fn duplicate_package_names_carry_the_package_root() {
     let root = fixture_path("package-cycle-duplicate-names");
     let config = create_config(root.clone());
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    let results = crate::run(&config).expect("analysis should succeed");
     let cycles: Vec<PackageCycle> = results
         .package_cycles
         .iter()
@@ -163,7 +163,7 @@ fn duplicate_package_names_carry_the_package_root() {
 fn unique_package_names_stay_plain() {
     let root = fixture_path("package-cycle-workspace");
     let config = create_config(root.clone());
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    let results = crate::run(&config).expect("analysis should succeed");
     let cycle = &results.package_cycles[0].cycle;
     assert_eq!(cycle.packages, ["@repro/a", "@repro/b"]);
     let roots: Vec<std::path::PathBuf> = cycle
@@ -179,4 +179,100 @@ fn unique_package_names_stay_plain() {
         ]
     );
     assert!(!cycle.group_truncated);
+}
+
+/// Custom test file extensions registered by a test runner config (such as
+/// Vitest `test.projects[].test.include`) are excluded from package-cycle
+/// edges, while real source cycles and runtime-reachable entries stay
+/// reported (issue #6163).
+#[test]
+fn vitest_project_custom_test_extension_does_not_create_package_cycle() {
+    let dir = tempfile::tempdir().expect("create temp workspace");
+    let root = dir.path();
+
+    let write = |rel: &str, content: &str| {
+        let path = root.join(rel);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).expect("create parent dir");
+        }
+        std::fs::write(path, content).expect("write fixture file");
+    };
+
+    write(
+        "package.json",
+        r#"{"name":"root","private":true,"type":"module","workspaces":["packages/*"],"devDependencies":{"vitest":"3.0.0"}}"#,
+    );
+    write(
+        "vitest.config.ts",
+        "export default {\n  test: {\n    projects: [{ test: { name: 'sim', include: ['packages/**/*.simtest.ts'] } }],\n  },\n};\n",
+    );
+    write(
+        "packages/pkg-a/package.json",
+        r#"{"name":"@demo/pkg-a","version":"0.0.0","type":"module","exports":{".":"./src/a.ts"}}"#,
+    );
+    write(
+        "packages/pkg-a/src/a.ts",
+        "export function a(): number { return 1; }\n",
+    );
+    write(
+        "packages/pkg-a/src/a.simtest.ts",
+        "import { b } from '@demo/pkg-b';\nimport { a } from './a.ts';\nconsole.log(a(), b());\n",
+    );
+    write(
+        "packages/pkg-b/package.json",
+        r#"{"name":"@demo/pkg-b","version":"0.0.0","type":"module","exports":{".":"./src/b.ts"},"dependencies":{"@demo/pkg-a":"workspace:*"}}"#,
+    );
+    write(
+        "packages/pkg-b/src/b.ts",
+        "import { a } from '@demo/pkg-a';\nexport function b(): number { return a() + 1; }\n",
+    );
+    // Positive control: two packages with a real build-source cycle.
+    write(
+        "packages/pkg-c/package.json",
+        r#"{"name":"@demo/pkg-c","version":"0.0.0","type":"module","exports":{".":"./src/c.ts"},"dependencies":{"@demo/pkg-d":"workspace:*"}}"#,
+    );
+    write(
+        "packages/pkg-c/src/c.ts",
+        "import { d } from '@demo/pkg-d';\nexport function c(): number { return d() + 1; }\n",
+    );
+    write(
+        "packages/pkg-d/package.json",
+        r#"{"name":"@demo/pkg-d","version":"0.0.0","type":"module","exports":{".":"./src/d.ts"},"dependencies":{"@demo/pkg-c":"workspace:*"}}"#,
+    );
+    write(
+        "packages/pkg-d/src/d.ts",
+        "import { c } from '@demo/pkg-c';\nexport function d(): number { return c() + 1; }\n",
+    );
+
+    let config = create_config(root.to_path_buf());
+    let results = crate::run(&config).expect("analysis should succeed");
+    let reported_packages: Vec<&[String]> = results
+        .package_cycles
+        .iter()
+        .map(|finding| finding.cycle.packages.as_slice())
+        .collect();
+    assert_eq!(
+        reported_packages,
+        vec![&["@demo/pkg-c".to_owned(), "@demo/pkg-d".to_owned()][..]],
+        "only the real source cycle should be reported, not the Vitest simtest edge"
+    );
+
+    // When a file is also explicitly declared as a runtime entry, it stays a
+    // build source and its cross-package edge participates in package-cycle.
+    let mut runtime_entry_config = create_config(root.to_path_buf());
+    runtime_entry_config.entry_patterns = vec!["**/*.simtest.ts".to_owned()];
+    let runtime_results = crate::run(&runtime_entry_config).expect("analysis should succeed");
+    let runtime_packages: Vec<&[String]> = runtime_results
+        .package_cycles
+        .iter()
+        .map(|finding| finding.cycle.packages.as_slice())
+        .collect();
+    assert_eq!(
+        runtime_packages,
+        vec![
+            &["@demo/pkg-a".to_owned(), "@demo/pkg-b".to_owned()][..],
+            &["@demo/pkg-c".to_owned(), "@demo/pkg-d".to_owned()][..],
+        ],
+        "a manual runtime entry must still participate in package-cycle"
+    );
 }

@@ -4,7 +4,7 @@ use ls_types::{
     Diagnostic, DiagnosticSeverity, DiagnosticTag, NumberOrString, Position, Range, Uri,
 };
 
-use fallow_api::EditorAnalysisResults as AnalysisResults;
+use crate::editor::EditorAnalysisResults as AnalysisResults;
 use fallow_types::output_dead_code::{MutationEvidence, ReachabilityCaveat, caveat_suffix};
 
 use super::{FIRST_LINE_RANGE, doc_link_for_code, finding_data};
@@ -46,7 +46,7 @@ pub fn push_export_diagnostics(
                 as Box<
                     dyn Iterator<
                         Item = (
-                            &fallow_api::editor_results::UnusedExport,
+                            &crate::editor::editor_results::UnusedExport,
                             &[ReachabilityCaveat],
                             Option<&str>,
                         ),
@@ -60,7 +60,7 @@ pub fn push_export_diagnostics(
                 as Box<
                     dyn Iterator<
                         Item = (
-                            &fallow_api::editor_results::UnusedExport,
+                            &crate::editor::editor_results::UnusedExport,
                             &[ReachabilityCaveat],
                             Option<&str>,
                         ),
@@ -85,7 +85,7 @@ pub fn push_export_diagnostics(
 
 /// One unused export or type export with the parts its diagnostic needs.
 struct ExportRow<'a> {
-    export: &'a fallow_api::editor_results::UnusedExport,
+    export: &'a crate::editor::editor_results::UnusedExport,
     caveats: &'a [ReachabilityCaveat],
     finding_id: Option<&'a str>,
 }
@@ -200,7 +200,7 @@ pub fn push_import_diagnostics(
                         character: start.saturating_add(width).saturating_add(2),
                     },
                 },
-                severity: Some(DiagnosticSeverity::ERROR),
+                severity: Some(super::severity_or_warning(import.effective_severity)),
                 source: Some("fallow".to_string()),
                 code: Some(NumberOrString::String("unresolved-import".to_string())),
                 code_description: doc_link_for_code("unresolved-import"),
@@ -221,7 +221,7 @@ pub fn push_dep_diagnostics(
     type DepIter<'a> = Box<
         dyn Iterator<
                 Item = (
-                    &'a fallow_api::editor_results::UnusedDependency,
+                    &'a crate::editor::editor_results::UnusedDependency,
                     Option<&'a str>,
                 ),
             > + 'a,
@@ -281,7 +281,7 @@ pub fn push_dep_diagnostics(
 /// Push one full-line WARNING diagnostic for an unused dependency group entry.
 fn push_unused_dependency_diagnostic(
     map: &mut FxHashMap<Uri, Vec<Diagnostic>>,
-    dep: &fallow_api::editor_results::UnusedDependency,
+    dep: &crate::editor::editor_results::UnusedDependency,
     finding_id: Option<&str>,
     code: &str,
     msg_prefix: &str,
@@ -454,7 +454,9 @@ fn push_unused_catalog_entry_diagnostics(
     }
 }
 
-fn unused_catalog_entry_message(entry: &fallow_api::editor_results::UnusedCatalogEntry) -> String {
+fn unused_catalog_entry_message(
+    entry: &crate::editor::editor_results::UnusedCatalogEntry,
+) -> String {
     if entry.catalog_name == "default" {
         format!(
             "Unused catalog entry: '{}' is not referenced by any workspace package",
@@ -511,7 +513,7 @@ fn push_empty_catalog_group_diagnostics(
     }
 }
 
-/// Emit one `ERROR`-severity diagnostic per unresolved-catalog-reference
+/// Emit one diagnostic per unresolved-catalog-reference
 /// finding. The finding's `path` is stored as an absolute filesystem path
 /// (matching the existing convention for path-anchored findings), so
 /// `Uri::from_file_path` can be called directly.
@@ -521,6 +523,7 @@ fn push_unresolved_catalog_reference_diagnostics(
 ) {
     use std::fmt::Write as _;
     for finding in &results.unresolved_catalog_references {
+        let severity = super::severity_or_warning(finding.effective_severity);
         let finding_id = finding.finding_id.as_deref();
         let finding = &finding.reference;
         let Some(uri) = Uri::from_file_path(&finding.path) else {
@@ -551,7 +554,7 @@ fn push_unresolved_catalog_reference_diagnostics(
                     character: u32::MAX,
                 },
             },
-            severity: Some(DiagnosticSeverity::ERROR),
+            severity: Some(severity),
             source: Some("fallow".to_string()),
             code: Some(NumberOrString::String(
                 "unresolved-catalog-reference".to_string(),
@@ -568,8 +571,7 @@ fn push_unresolved_catalog_reference_diagnostics(
 /// findings. Both finding types carry an absolute `path` (matching the
 /// `UnresolvedCatalogReference` convention so `--changed-since` and per-file
 /// overrides.rules can compare directly). `Uri::from_file_path` accepts the
-/// path as-is. Severity matches the default rule severity: unused =
-/// `WARNING`, misconfigured = `ERROR` (the package manager rejects or ignores it).
+/// path as-is.
 fn push_dependency_override_diagnostics(
     map: &mut FxHashMap<Uri, Vec<Diagnostic>>,
     results: &AnalysisResults,
@@ -613,12 +615,13 @@ fn push_unused_dependency_override_diagnostics(
     }
 }
 
-/// Push ERROR diagnostics for misconfigured dependency overrides.
+/// Push diagnostics for misconfigured dependency overrides.
 fn push_misconfigured_dependency_override_diagnostics(
     map: &mut FxHashMap<Uri, Vec<Diagnostic>>,
     results: &AnalysisResults,
 ) {
     for finding in &results.misconfigured_dependency_overrides {
+        let severity = super::severity_or_warning(finding.effective_severity);
         let finding_id = finding.finding_id.as_deref();
         let finding = &finding.entry;
         let Some(uri) = Uri::from_file_path(&finding.path) else {
@@ -633,7 +636,7 @@ fn push_misconfigured_dependency_override_diagnostics(
         );
         map.entry(uri).or_default().push(Diagnostic {
             range: full_line_range(line),
-            severity: Some(DiagnosticSeverity::ERROR),
+            severity: Some(severity),
             source: Some("fallow".to_string()),
             code: Some(NumberOrString::String(
                 "misconfigured-dependency-override".to_string(),
@@ -651,8 +654,8 @@ pub fn push_member_diagnostics(
     results: &AnalysisResults,
     mapper: &mut PositionMapper,
 ) {
-    // All three member kinds carry caveats off the same reachability-free
-    // access walk, so all three render the same qualifier. A store member has
+    // All member kinds carry caveats off the same reachability-free access
+    // walk, so all of them render the same qualifier. A store member has
     // no quick fix to withhold, which makes the caveat disclosure only: the
     // reader deciding by hand still has to be told what the run did not see.
     let enum_iter = results
@@ -671,10 +674,14 @@ pub fn push_member_diagnostics(
         .unused_namespace_members
         .iter()
         .map(|f| (&f.member, f.reachability_caveats(), f.finding_id.as_deref()));
+    let protected_iter = results
+        .unused_protected_class_members
+        .iter()
+        .map(|f| (&f.member, f.reachability_caveats(), f.finding_id.as_deref()));
     type MemberRows<'a> = Box<
         dyn Iterator<
                 Item = (
-                    &'a fallow_api::editor_results::UnusedMember,
+                    &'a crate::editor::editor_results::UnusedMember,
                     &'a [ReachabilityCaveat],
                     Option<&'a str>,
                 ),
@@ -701,6 +708,11 @@ pub fn push_member_diagnostics(
             "unused-namespace-member",
             "Namespace member",
         ),
+        (
+            Box::new(protected_iter) as MemberRows<'_>,
+            "unused-protected-class-member",
+            "Protected class member",
+        ),
     ] {
         for (member, caveats, finding_id) in members {
             let row = MemberRow {
@@ -725,7 +737,7 @@ pub fn push_member_diagnostics(
 
 /// One unused enum, class or store member with the parts its diagnostic needs.
 struct MemberRow<'a> {
-    member: &'a fallow_api::editor_results::UnusedMember,
+    member: &'a crate::editor::editor_results::UnusedMember,
     caveats: &'a [ReachabilityCaveat],
     finding_id: Option<&'a str>,
 }
@@ -1048,7 +1060,7 @@ fn push_unused_svelte_event_diagnostics(
     }
 }
 
-/// Push HINT diagnostics for unused SvelteKit `load()` return-object keys
+/// Push HINT diagnostics for unused route load and loader return-object keys
 /// (returned by `+page.{ts,server.ts,js,server.js}` but read by no consumer).
 fn push_unused_load_data_key_diagnostics(
     map: &mut FxHashMap<Uri, Vec<Diagnostic>>,
@@ -1064,7 +1076,7 @@ fn push_unused_load_data_key_diagnostics(
             name: &k.key_name,
         };
         let message = format!(
-            "load() return key '{}' is read by no consumer (sibling +page.svelte data.<key> or project-wide page.data.<key>)",
+            "Route data return key '{}' is read by no consumer (no data.<key>, page.data.<key> or useLoaderData() read)",
             k.key_name
         );
         push_anchor_diagnostic(

@@ -18,7 +18,7 @@ fn spans(info: &ModuleInfo) -> Vec<(&'static str, u32, u32)> {
     let mut spans = Vec::new();
     for export in info.exports.iter() {
         spans.push(("export", export.span.start, export.span.end));
-        for member in &export.members {
+        for member in export.members() {
             spans.push(("member", member.span.start, member.span.end));
         }
     }
@@ -69,7 +69,7 @@ fn assert_char_boundaries(source: &str, info: &ModuleInfo) {
             "the {kind} span {start}..{end} is not on a character boundary"
         );
     }
-    for &offset in &info.line_offsets {
+    for &offset in &*info.line_offsets {
         assert!(
             source.is_char_boundary(offset as usize),
             "the line offset {offset} is not on a character boundary"

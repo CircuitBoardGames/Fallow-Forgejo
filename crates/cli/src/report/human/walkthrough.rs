@@ -1,4 +1,4 @@
-//! Human terminal renderer for `fallow review --walkthrough`.
+//! Human terminal renderer for `fallow audit --walkthrough`.
 //!
 //! Renders the EXISTING [`StandardWalkthroughGuide`] (already built by
 //! `crate::audit_walkthrough::build_guide_from_result`) as a staged, codiff-style
@@ -26,7 +26,7 @@
 //! Decisions whose anchor is not a staged unit (a manifest) get their own block
 //! after the stages so the top-ranked decision is never hidden behind "0 files".
 
-use colored::Colorize;
+use crate::report::colorize::Colorize;
 use fallow_output::{
     DecisionCategory, DirectionUnit, MAX_CONTRACT_MEMBERS, ReviewEffort, RiskClass,
     StandardWalkthroughGuide, WalkthroughAccounting, cap_names, clean_decision_fact,
@@ -67,6 +67,7 @@ pub(in crate::report) fn build_walkthrough_human_lines(
                 .dimmed()
                 .to_string(),
         );
+        push_signature_coverage(&mut lines, guide);
         return lines;
     }
 
@@ -81,9 +82,23 @@ pub(in crate::report) fn build_walkthrough_human_lines(
     );
     push_stage(&mut lines, "Stage 2: Self-contained", &stage2, input, false);
     push_unstaged_decisions(&mut lines, &unstaged);
+    push_signature_coverage(&mut lines, guide);
     push_cleared_panel(&mut lines, input);
 
     lines
+}
+
+/// Render the entry points that the public signature comparison skipped, with
+/// the same lines as the human review brief.
+fn push_signature_coverage(lines: &mut Vec<String>, guide: &StandardWalkthroughGuide) {
+    let Some(coverage) = &guide.digest.deltas.public_api_signature_coverage else {
+        return;
+    };
+    let block = crate::audit_brief::deltas_human::signature_coverage_lines(coverage);
+    if !block.is_empty() {
+        lines.push(String::new());
+        lines.extend(block);
+    }
 }
 
 /// Render the decisions whose anchor is not a staged source unit (a
@@ -313,15 +328,9 @@ fn push_decision_badges(badges: &mut Vec<String>, file: &str, guide: &StandardWa
 }
 
 /// Whether `file` is named in any "introduced vs base" delta (a new boundary
-/// edge, a new cycle, or an added public-API export).
+/// edge, a new cycle, or an added or removed public-API export).
 fn introduced_here(file: &str, guide: &StandardWalkthroughGuide) -> bool {
-    let deltas = &guide.digest.deltas;
-    deltas
-        .boundary_introduced
-        .iter()
-        .chain(deltas.cycle_introduced.iter())
-        .chain(deltas.public_api_added.iter())
-        .any(|entry| entry.contains(file))
+    guide.digest.deltas.introduces_file(file)
 }
 
 /// Whether the routed expert for `file` is a single contributor (bus-factor-1).
@@ -607,7 +616,9 @@ mod tests {
         let total_files = review_here.len() + deprioritized.len();
         let digest = StandardReviewBriefOutput {
             branching: None,
+            cleared_complexity: None,
             test_reach: None,
+            critical_entries: None,
             schema_version: ReviewBriefSchemaVersion::default(),
             version: "test".to_string(),
             command: "audit-brief".to_string(),
@@ -620,6 +631,7 @@ mod tests {
             },
             graph_facts: fallow_output::GraphFacts {
                 exports_added: 0,
+                exports_removed: 0,
                 api_width_delta: 0,
                 boundaries_touched: Vec::new(),
             },

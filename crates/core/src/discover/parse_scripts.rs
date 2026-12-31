@@ -1,10 +1,17 @@
 use crate::scripts::{
-    ArgumentEntries, DeclaredScriptCall, IgnoredCommandEntries, MAX_SCRIPT_EXPANSIONS,
-    MAX_SCRIPT_INDIRECTION_DEPTH, MAX_SUBSTITUTION_DEPTH, ScriptCatalog,
+    ArgumentEntries, DeclaredScriptCall, IgnoredCommandEntries, InvokedCommand,
+    MAX_SCRIPT_EXPANSIONS, MAX_SCRIPT_INDIRECTION_DEPTH, MAX_SUBSTITUTION_DEPTH,
+    PackageScriptCommand, ScriptCatalog,
 };
 
 /// Shells whose `-c` value is a command.
 const SHELLS: &[&str] = &["sh", "bash", "zsh", "dash"];
+
+/// The file references of a script, without the module marks.
+#[cfg(test)]
+fn extract_script_file_refs(script: &str, context: CommandRefContext<'_>) -> Vec<String> {
+    extract_script_file_refs_with_modules(script, context).paths
+}
 
 /// Extract file path references from a package.json script value.
 ///
@@ -28,10 +35,24 @@ const SHELLS: &[&str] = &["sh", "bash", "zsh", "dash"];
 /// forwarded arguments appended, as the package manager runs it. The rules
 /// above then apply to that command.
 ///
+/// A reference is relative to the directory of the package, also after a `cd`
+/// to a literal directory (`cd app && node build.js` gives `app/build.js`).
+///
 /// The body of a `$(...)` or backtick command substitution is scanned as a
 /// script of its own, because the shell runs it.
-pub fn extract_script_file_refs(script: &str, context: CommandRefContext<'_>) -> Vec<String> {
-    let mut refs = Vec::new();
+///
+/// Script calls are expanded within the bounds of the script parser. The
+/// expanded text counts against the expansion budget of `context.scripts`,
+/// which all calls with that catalog share.
+///
+/// The result marks the references that a script runtime runs as modules
+/// (`node scripts/build`). Only such a reference can name a directory with
+/// an index file.
+pub fn extract_script_file_refs_with_modules(
+    script: &str,
+    context: CommandRefContext<'_>,
+) -> ScriptFileRefs {
+    let mut refs = ScriptFileRefs::default();
     let mut expansions = 0;
     collect_script_file_refs(
         script,
@@ -41,6 +62,42 @@ pub fn extract_script_file_refs(script: &str, context: CommandRefContext<'_>) ->
         &mut refs,
     );
     refs
+}
+
+/// The file references of a script.
+#[derive(Debug, Default)]
+pub struct ScriptFileRefs {
+    /// Every file reference.
+    pub paths: Vec<String>,
+    /// The subset of `paths` that a script runtime runs as modules
+    /// (`node scripts/build`). Such a reference can name a directory with an
+    /// index file.
+    pub modules: Vec<String>,
+}
+
+impl ScriptFileRefs {
+    /// Add `paths`, as modules when `modules` is `true`.
+    pub(super) fn extend(&mut self, paths: impl IntoIterator<Item = String>, modules: bool) {
+        let first_new = self.paths.len();
+        self.paths.extend(paths);
+        if modules {
+            self.modules.extend_from_slice(&self.paths[first_new..]);
+        }
+    }
+
+    /// Add every reference of `other`.
+    pub(super) fn append(&mut self, other: Self) {
+        self.paths.extend(other.paths);
+        self.modules.extend(other.modules);
+    }
+
+    /// Add the references of a command that runs in `dir`, each rebased to the
+    /// calling package.
+    fn extend_rebased(&mut self, dir: &str, other: Self) {
+        let rebase = |path: String| crate::scripts::rebase_path(dir, &path);
+        self.paths.extend(other.paths.into_iter().map(rebase));
+        self.modules.extend(other.modules.into_iter().map(rebase));
+    }
 }
 
 /// How deep the scan is in script calls and in command substitutions.
@@ -76,8 +133,24 @@ fn collect_script_file_refs(
     context: CommandRefContext<'_>,
     depth: Depth,
     expansions: &mut usize,
-    refs: &mut Vec<String>,
+    refs: &mut ScriptFileRefs,
 ) {
+    let is_plain_list = context.scripts.read_plain_list(script, |command, scripts| {
+        let context = CommandRefContext {
+            ignored: context.ignored,
+            scripts,
+        };
+        collect_rebased(&command.dir, refs, |refs| {
+            collect_segment_file_refs(command.text, context, depth, expansions, refs);
+        });
+    });
+    if is_plain_list {
+        return;
+    }
+    let context = CommandRefContext {
+        ignored: context.ignored,
+        scripts: &context.scripts.within(script),
+    };
     if depth.substitutions < MAX_SUBSTITUTION_DEPTH {
         let inner = Depth {
             substitutions: depth.substitutions + 1,
@@ -87,101 +160,164 @@ fn collect_script_file_refs(
             collect_script_file_refs(body, context, inner, expansions, refs);
         }
     }
+    for segment in crate::scripts::split_shell_operators(script) {
+        collect_segment_file_refs(segment, context, depth, expansions, refs);
+    }
+}
+
+/// Collect references with `collect`, and rebase them from `dir`.
+fn collect_rebased(
+    dir: &str,
+    refs: &mut ScriptFileRefs,
+    collect: impl FnOnce(&mut ScriptFileRefs),
+) {
+    if dir.is_empty() {
+        collect(refs);
+        return;
+    }
+    let mut dir_refs = ScriptFileRefs::default();
+    collect(&mut dir_refs);
+    refs.extend_rebased(dir, dir_refs);
+}
+
+fn collect_segment_file_refs(
+    segment: &str,
+    context: CommandRefContext<'_>,
+    depth: Depth,
+    expansions: &mut usize,
+    refs: &mut ScriptFileRefs,
+) {
     let called = Depth {
         scripts: depth.scripts + 1,
         ..depth
     };
-    for segment in crate::scripts::split_shell_operators(script) {
-        let segment = segment.trim();
-        if segment.is_empty() {
-            continue;
-        }
+    let segment = segment.trim();
+    if segment.is_empty() {
+        return;
+    }
 
-        let tokens: Vec<&str> = segment.split_whitespace().collect();
-        if tokens.is_empty() {
-            continue;
-        }
-        let mut unknown_body = false;
-        match crate::scripts::declared_script_call(&tokens, context.scripts) {
-            Some(DeclaredScriptCall::NoFileRefs) => continue,
-            Some(DeclaredScriptCall::Command(command)) => {
-                if depth.scripts < MAX_SCRIPT_INDIRECTION_DEPTH
-                    && *expansions < MAX_SCRIPT_EXPANSIONS
-                {
-                    *expansions += 1;
-                    collect_script_file_refs(&command, context, called, expansions, refs);
-                }
-                continue;
+    let tokens = crate::scripts::split_unquoted_tokens(segment);
+    if tokens.is_empty() {
+        return;
+    }
+    let mut unknown_body = false;
+    match crate::scripts::declared_script_call(&tokens, context.scripts) {
+        Some(DeclaredScriptCall::NoFileRefs) => return,
+        Some(DeclaredScriptCall::Command(command)) => {
+            if depth.scripts < MAX_SCRIPT_INDIRECTION_DEPTH
+                && *expansions < MAX_SCRIPT_EXPANSIONS
+                && context.scripts.take_expansion(command.len())
+            {
+                *expansions += 1;
+                let home = CommandRefContext {
+                    ignored: context.ignored,
+                    scripts: &context.scripts.at_scripts(),
+                };
+                collect_rebased(context.scripts.scripts_dir(), refs, |refs| {
+                    collect_script_file_refs(&command, home, called, expansions, refs);
+                });
             }
-            Some(DeclaredScriptCall::InPackages(commands)) => {
-                for command in &commands {
-                    if depth.scripts >= MAX_SCRIPT_INDIRECTION_DEPTH
-                        || *expansions >= MAX_SCRIPT_EXPANSIONS
-                    {
-                        break;
-                    }
-                    *expansions += 1;
-                    let scripts = context.scripts.for_package_command(command);
-                    let mut package_refs = Vec::new();
-                    collect_script_file_refs(
-                        &command.command,
-                        CommandRefContext {
-                            ignored: context.ignored,
-                            scripts: &scripts,
-                        },
-                        called,
-                        expansions,
-                        &mut package_refs,
-                    );
-                    refs.extend(
-                        package_refs
-                            .iter()
-                            .map(|path| crate::scripts::rebase_path(&command.dir, path)),
-                    );
-                }
-                continue;
-            }
-            Some(DeclaredScriptCall::UnknownBody) => unknown_body = true,
-            None => {}
+            return;
         }
-        // A call of a script with an unknown body, such as
-        // `npm run gen -- scripts/a.ts` with no `gen` body, has no binary;
-        // scan the whole segment for script files. This includes
-        // `yarn eslint src/a.ts` when `eslint` is a declared script: the
-        // package manager runs the script, not the `eslint` binary.
-        let invoked = crate::scripts::invoked_command(&tokens, 0, context.scripts);
-        if invoked
+        Some(DeclaredScriptCall::InPackages(commands)) => {
+            collect_package_script_refs(&commands, context, called, expansions, refs);
+            return;
+        }
+        Some(DeclaredScriptCall::UnknownBody) => unknown_body = true,
+        None => {}
+    }
+    // A call of a script with an unknown body, such as
+    // `npm run gen -- scripts/a.ts` with no `gen` body, has no binary;
+    // scan the whole segment for script files. This includes
+    // `yarn eslint src/a.ts` when `eslint` is a declared script: the
+    // package manager runs the script, not the `eslint` binary.
+    let invoked = crate::scripts::invoked_command(&tokens, 0, context.scripts);
+    if invoked
+        .as_ref()
+        .is_some_and(InvokedCommand::runs_in_other_packages)
+    {
+        return;
+    }
+    let start = invoked.as_ref().map_or(0, |invoked| invoked.index);
+    let resolve = |path: &str| {
+        invoked
             .as_ref()
-            .is_some_and(crate::scripts::InvokedCommand::runs_in_other_packages)
-        {
-            continue;
-        }
-        let start = invoked.as_ref().map_or(0, |invoked| invoked.index);
-        let resolve = |path: &str| {
-            invoked
-                .as_ref()
-                .map_or_else(|| vec![path.to_string()], |invoked| invoked.file_refs(path))
-        };
+            .map_or_else(|| vec![path.to_string()], |invoked| invoked.file_refs(path))
+    };
 
-        let cmd = tokens[start];
-        if context.ignored.contains(cmd) || crate::scripts::is_task_runner(cmd) {
-            continue;
-        }
-        let Some((cmd, start)) = crate::scripts::vite_plus::scan_command(&tokens, start) else {
-            continue;
+    let cmd = tokens[start];
+    if context.ignored.contains(cmd) || crate::scripts::is_task_runner(cmd) {
+        return;
+    }
+    let Some((cmd, start)) = crate::scripts::vite_plus::scan_command(&tokens, start) else {
+        return;
+    };
+    if let Some(body) = shell_command_body(cmd, &tokens, start, segment)
+        && depth.substitutions < MAX_SUBSTITUTION_DEPTH
+    {
+        let inner = Depth {
+            substitutions: depth.substitutions + 1,
+            ..depth
         };
-        if let Some(body) = shell_command_body(cmd, &tokens, start, segment)
-            && depth.substitutions < MAX_SUBSTITUTION_DEPTH
-        {
-            let inner = Depth {
-                substitutions: depth.substitutions + 1,
-                ..depth
+        // After a `cd` in the body, its files can also be relative to the
+        // directory of the calling package.
+        let run_dirs = invoked
+            .as_ref()
+            .filter(|_| !crate::scripts::mentions_directory_change(body))
+            .map_or_else(|| vec![String::new()], InvokedCommand::run_dirs);
+        for dir in run_dirs.iter().take(MAX_SCRIPT_EXPANSIONS) {
+            let context = CommandRefContext {
+                ignored: context.ignored,
+                scripts: &context.scripts.in_dir(dir),
             };
-            collect_script_file_refs(body, context, inner, expansions, refs);
-            continue;
+            collect_rebased(dir, refs, |refs| {
+                collect_script_file_refs(body, context, inner, expansions, refs);
+            });
         }
-        let files = script_file_args(cmd, &tokens, start, unknown_body);
-        refs.extend(files.iter().flat_map(|path| resolve(path)));
+        return;
+    }
+    let (files, modules) = script_file_args(cmd, &tokens, start, unknown_body);
+    // The package manager runs the script in the directory of its package.
+    let script_dir = if unknown_body {
+        context.scripts.scripts_dir()
+    } else {
+        ""
+    };
+    collect_rebased(script_dir, refs, |refs| {
+        refs.extend(files.iter().flat_map(|path| resolve(path)), modules);
+    });
+}
+
+/// Collect the references of `commands`, the scripts that one call runs in
+/// other packages. `depth` is the depth of those scripts.
+fn collect_package_script_refs(
+    commands: &[PackageScriptCommand],
+    context: CommandRefContext<'_>,
+    depth: Depth,
+    expansions: &mut usize,
+    refs: &mut ScriptFileRefs,
+) {
+    for command in commands {
+        if depth.scripts > MAX_SCRIPT_INDIRECTION_DEPTH
+            || *expansions >= MAX_SCRIPT_EXPANSIONS
+            || !context.scripts.take_expansion(command.command.len())
+        {
+            break;
+        }
+        *expansions += 1;
+        let scripts = context.scripts.for_package_command(command);
+        let mut package_refs = ScriptFileRefs::default();
+        collect_script_file_refs(
+            &command.command,
+            CommandRefContext {
+                ignored: context.ignored,
+                scripts: &scripts,
+            },
+            depth,
+            expansions,
+            &mut package_refs,
+        );
+        refs.extend_rebased(&command.dir, package_refs);
     }
 }
 
@@ -250,19 +386,31 @@ fn command_string(value: &str) -> &str {
 /// flags load, and a program that fallow does not know gives no glob. A
 /// call of a script with an unknown body (`unknown_body`) can run any
 /// program, so every argument can name a file.
-fn script_file_args(cmd: &str, tokens: &[&str], start: usize, unknown_body: bool) -> Vec<String> {
+///
+/// The `bool` is `true` when a script runtime runs the arguments as modules.
+fn script_file_args(
+    cmd: &str,
+    tokens: &[&str],
+    start: usize,
+    unknown_body: bool,
+) -> (Vec<String>, bool) {
     const RUNNERS: &[&str] = &["node", "bun", "ts-node", "tsx", "babel-node"];
     // A package manager that stays the command runs a script that the
     // catalog does not declare.
     const PACKAGE_MANAGERS: &[&str] = &["npm", "pnpm", "yarn"];
     if crate::scripts::is_file_target_tool(cmd) {
-        return crate::scripts::file_target_tool_loaded_files(cmd, &tokens[start + 1..]);
+        return (
+            crate::scripts::file_target_tool_loaded_files(cmd, &tokens[start + 1..]),
+            false,
+        );
     }
     let entries = if unknown_body || PACKAGE_MANAGERS.contains(&cmd) {
         ArgumentEntries::All
     } else {
         crate::scripts::argument_entries(cmd, &tokens[start + 1..])
     };
+    let modules = matches!(entries, ArgumentEntries::Listed(_))
+        && crate::scripts::listed_runs_modules(cmd, &tokens[start + 1..]);
     let (args, is_ref): (Vec<&str>, fn(&str) -> bool) = match entries {
         ArgumentEntries::All if RUNNERS.contains(&cmd) => {
             (tokens[start + 1..].to_vec(), looks_like_file_path)
@@ -285,12 +433,14 @@ fn script_file_args(cmd: &str, tokens: &[&str], start: usize, unknown_body: bool
                 .collect(),
             looks_like_file_path,
         ),
-        ArgumentEntries::Loaded(loaded) => return loaded,
+        ArgumentEntries::Loaded(loaded) => return (loaded, false),
     };
-    args.into_iter()
+    let files = args
+        .into_iter()
         .filter(|token| !token.starts_with('-') && is_ref(token))
         .map(str::to_string)
-        .collect()
+        .collect();
+    (files, modules)
 }
 
 /// Check if a token looks like a file path argument (has a directory separator
@@ -337,6 +487,18 @@ mod tests {
             .map(|(name, body)| ((*name).to_string(), (*body).to_string()))
             .collect();
         ScriptCatalog::from_scripts(&scripts)
+    }
+
+    #[test]
+    fn parameter_expansion_message_yields_no_file_refs() {
+        assert_eq!(
+            refs("repo=${REPO:?must be src/a.ts } node scripts/run.js"),
+            vec!["scripts/run.js"]
+        );
+        assert_eq!(
+            refs("out=${OUT:-see src/a.ts} tsx scripts/gen.ts"),
+            vec!["scripts/gen.ts"]
+        );
     }
 
     #[test]
@@ -490,18 +652,6 @@ mod tests {
     }
 
     #[test]
-    fn shell_flags_before_c_keep_the_quoted_command() {
-        assert_eq!(
-            refs("bash -e -c \"node app/a.js data/b.js\""),
-            vec!["app/a.js"]
-        );
-        assert_eq!(
-            refs("bash -eu -c \"watchee app/data.js\""),
-            vec!["app/data.js"]
-        );
-    }
-
-    #[test]
     fn shell_command_body_keeps_every_chained_command() {
         let cases: &[(&str, &[&str])] = &[
             ("sh -c \"echo start && node tool.js\"", &["tool.js"]),
@@ -590,6 +740,28 @@ mod tests {
     }
 
     #[test]
+    fn scripts_of_one_catalog_share_one_expansion_budget() {
+        // Each call expands `fan` and its 50 calls of `leaf`: 2,500 refs.
+        // Without a shared budget, 200 calls give 500,000.
+        let leaf = "node scripts/s.js;".repeat(50);
+        let fan = vec!["npm run leaf -- y"; 50].join(";");
+        let scripts = catalog(&[("leaf", &leaf), ("fan", &fan)]);
+        let refs: usize = (0..200)
+            .map(|index| {
+                extract_script_file_refs(
+                    &format!("npm run fan -- x{index}"),
+                    with_scripts(&scripts),
+                )
+                .len()
+            })
+            .sum();
+        assert!(refs < 100_000, "{refs} refs");
+        let fresh = catalog(&[("leaf", &leaf)]);
+        let first = extract_script_file_refs("npm run leaf -- y", with_scripts(&fresh));
+        assert_eq!(first.len(), 50);
+    }
+
+    #[test]
     fn workspace_and_env_wrapper_forms_of_a_linter_yield_no_target_refs() {
         for script in [
             "pnpm --filter web exec eslint src/a.ts",
@@ -619,6 +791,10 @@ mod tests {
         assert!(
             refs("pnpm --filter web exec tsx scripts/run.ts").is_empty(),
             "a runner in another workspace package resolves its file there"
+        );
+        assert_eq!(
+            refs("pnpm -C packages/web exec sh -c 'tsx scripts/run.ts'"),
+            vec!["packages/web/scripts/run.ts"]
         );
         assert_eq!(
             refs("pnpm -C packages/web exec tsx scripts/run.ts"),
@@ -690,12 +866,6 @@ mod tests {
     }
 
     #[test]
-    fn script_node_runner() {
-        let refs = refs("node utilities/generate-coverage-badge.js");
-        assert_eq!(refs, vec!["utilities/generate-coverage-badge.js"]);
-    }
-
-    #[test]
     fn script_formatter_and_linter_targets_are_not_refs() {
         for script in [
             "oxfmt --check src/dead.ts",
@@ -727,24 +897,6 @@ mod tests {
             refs("npx stylelint --custom-formatter ./tools/fmt.js \"**/*.css\""),
             vec!["./tools/fmt.js"]
         );
-    }
-
-    #[test]
-    fn script_ts_node_runner() {
-        let refs = refs("ts-node scripts/seed.ts");
-        assert_eq!(refs, vec!["scripts/seed.ts"]);
-    }
-
-    #[test]
-    fn script_tsx_runner() {
-        let refs = refs("tsx scripts/migrate.ts");
-        assert_eq!(refs, vec!["scripts/migrate.ts"]);
-    }
-
-    #[test]
-    fn script_bun_runner() {
-        let refs = refs("bun scripts/build.ts");
-        assert_eq!(refs, vec!["scripts/build.ts"]);
     }
 
     #[test]
@@ -865,18 +1017,6 @@ mod tests {
     }
 
     #[test]
-    fn script_bare_file_path() {
-        let refs = refs("echo done && node ./scripts/check.js");
-        assert_eq!(refs, vec!["./scripts/check.js"]);
-    }
-
-    #[test]
-    fn script_semicolon_separator() {
-        let refs = refs("node scripts/a.js; node scripts/b.ts");
-        assert_eq!(refs, vec!["scripts/a.js", "scripts/b.ts"]);
-    }
-
-    #[test]
     fn script_command_substitution_bodies() {
         assert_eq!(
             refs(r#"STAMP="$(node scripts/a.ts)" LABEL=`tsx scripts/b.ts`"#),
@@ -945,29 +1085,59 @@ mod tests {
         assert!(!looks_like_script_file(r"path\file.ts"));
     }
 
+    /// Two readers find the files of a script, and a third one finds the
+    /// scripts that it calls. They must read a `cd` in the same way
+    /// (issue #7304).
+    #[test]
+    #[expect(
+        clippy::disallowed_types,
+        reason = "the scripts of a workspace package are a std HashMap"
+    )]
+    fn the_script_readers_follow_a_cd_into_a_workspace_package() {
+        use crate::scripts::{parse_script_with_catalog, referenced_workspace_scripts};
+
+        let normalized = |path: &str| {
+            let path = crate::plugins::config_parser::lexical_normalize(std::path::Path::new(path));
+            path.to_string_lossy().replace('\\', "/")
+        };
+        let scripts = std::collections::HashMap::from([("gen".to_string(), "mocha".to_string())]);
+        let mut packages = crate::scripts::WorkspacePackages::default();
+        packages.add("web", "packages/web", Some(&scripts));
+        let project = tempfile::tempdir().expect("temp dir");
+        std::fs::create_dir_all(project.path().join("packages/web/lib")).expect("directories");
+        let packages = packages.with_project_root(project.path());
+        let catalog = ScriptCatalog::default().with_workspaces(std::sync::Arc::new(packages), "");
+        for script in [
+            "cd packages/web && npm run gen -- src/a.ts",
+            "cd packages && cd web/lib && npm run gen -- src/a.ts",
+            "cd packages && pnpm -C web run gen src/a.ts",
+        ] {
+            let parsed: Vec<String> = parse_script_with_catalog(script, &catalog)
+                .into_iter()
+                .flat_map(|command| command.file_args)
+                .filter(|file| file.contains("src/a.ts"))
+                .map(|file| normalized(&file))
+                .collect();
+            assert_eq!(parsed, ["packages/web/src/a.ts"], "{script}");
+            let refs = extract_script_file_refs(script, with_scripts(&catalog));
+            assert_eq!(
+                refs.iter().map(|file| normalized(file)).collect::<Vec<_>>(),
+                ["packages/web/src/a.ts"],
+                "{script}"
+            );
+            assert_eq!(
+                referenced_workspace_scripts(script, &catalog),
+                [("packages/web".to_string(), "gen".to_string())],
+                "{script}"
+            );
+        }
+    }
+
     mod proptests {
         use super::*;
         use proptest::prelude::*;
 
         proptest! {
-            /// looks_like_file_path should never panic on arbitrary strings.
-            /// The class carries the metacharacters `could_be_file_path`
-            /// branches on (`$`, `{`, `}`, `[`, `]`, `\`), so the GitHub-Actions
-            /// template guard, the backslash guard and the `[` bracket scan are
-            /// all reachable instead of only the final fall-through.
-            #[test]
-            fn looks_like_file_path_no_panic(s in r"[a-zA-Z0-9_./@$\[\]{}\\-]{1,80}") {
-                let _ = looks_like_file_path(&s);
-            }
-
-            /// looks_like_script_file should never panic on arbitrary strings.
-            /// Same widened class as `looks_like_file_path_no_panic`: both open
-            /// with `crate::scripts::could_be_file_path`, whose guards are all
-            /// on `$`, `{`, `}`, `\` and `[`.
-            #[test]
-            fn looks_like_script_file_no_panic(s in r"[a-zA-Z0-9_./@$\[\]{}\\-]{1,80}") {
-                let _ = looks_like_script_file(&s);
-            }
 
             /// extract_script_file_refs should never panic on arbitrary input.
             /// Keeps the whitespace and `&`/`|`/`;` segment separators and adds

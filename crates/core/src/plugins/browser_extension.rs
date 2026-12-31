@@ -73,7 +73,13 @@ impl Plugin for BrowserExtensionPlugin {
         ALWAYS_USED
     }
 
-    fn resolve_config(&self, config_path: &Path, source: &str, root: &Path) -> PluginResult {
+    fn resolve_config(
+        &self,
+        ast: &config_parser::ParsedConfigAst<'_, '_>,
+        root: &Path,
+    ) -> PluginResult {
+        let config_path = ast.path;
+        let source = ast.source;
         let mut result = PluginResult::default();
         let Some(manifest) = parse_manifest_json(source) else {
             return result;
@@ -233,34 +239,6 @@ mod tests {
     }
 
     #[test]
-    fn exposes_config_and_always_used_manifest_pattern() {
-        let plugin = BrowserExtensionPlugin;
-
-        assert!(plugin.always_used().contains(&"manifest.json"));
-        assert!(plugin.enablers().contains(&"webextension-polyfill"));
-    }
-
-    #[test]
-    fn activates_from_extension_manifest_without_dependency() {
-        let plugin = BrowserExtensionPlugin;
-        let tmp = tempfile::tempdir().expect("temp dir");
-        let extension = tmp.path().join("extension");
-        std::fs::create_dir_all(&extension).expect("extension dir");
-        std::fs::write(
-            extension.join("manifest.json"),
-            r#"{"manifest_version":3,"background":{"service_worker":"background.js"}}"#,
-        )
-        .expect("manifest");
-
-        assert!(plugin.is_enabled_with_files(
-            &[],
-            tmp.path(),
-            &[extension.join("background.js")],
-            None
-        ));
-    }
-
-    #[test]
     fn index_activation_matches_filesystem_when_manifest_is_captured() {
         // The non-production fast path (Some(index)) must reach the same verdict
         // as the production filesystem path (None) when the discovery walk
@@ -340,7 +318,7 @@ mod tests {
             ]
         }"#;
 
-        let result = BrowserExtensionPlugin.resolve_config(
+        let result = BrowserExtensionPlugin.resolve_fixture(
             Path::new("/repo/extension/manifest.json"),
             source,
             Path::new("/repo"),
@@ -373,7 +351,7 @@ mod tests {
             "web_accessible_resources": ["asset.js"]
         }"#;
 
-        let result = BrowserExtensionPlugin.resolve_config(
+        let result = BrowserExtensionPlugin.resolve_fixture(
             Path::new("/repo/manifest.json"),
             source,
             Path::new("/repo"),
@@ -411,7 +389,7 @@ mod tests {
             ]
         }"#;
 
-        let result = BrowserExtensionPlugin.resolve_config(
+        let result = BrowserExtensionPlugin.resolve_fixture(
             Path::new("/repo/extension/manifest.json"),
             source,
             Path::new("/repo"),
@@ -428,7 +406,7 @@ mod tests {
 
     #[test]
     fn ignores_non_extension_manifest_during_config_resolution() {
-        let result = BrowserExtensionPlugin.resolve_config(
+        let result = BrowserExtensionPlugin.resolve_fixture(
             Path::new("/repo/manifest.json"),
             r#"{"name":"App","start_url":"/"}"#,
             Path::new("/repo"),

@@ -64,7 +64,7 @@ const similarCodeProviderError = (cause) => {
   const error = new Error(
     "The exact local similar-code companion is unavailable. Reinstall @fallow-cli/fallow-node, then run `fallow similar-code setup --local`.",
   );
-  error.name = "FallowNodeError";
+  error.name = "FallowError";
   error.code = "FALLOW_SIMILAR_CODE_PROVIDER_NOT_READY";
   error.exitCode = 3;
   error.help = "Model setup is an explicit CLI action and is never started by the Node API.";
@@ -73,11 +73,132 @@ const similarCodeProviderError = (cause) => {
 };
 
 configureTypeAwareCompanion();
-const binding = require("./index.js");
-const nativeDetectSimilarCode = binding.detectSimilarCode;
-binding.detectSimilarCode = (options = {}) => {
-  const companion = resolveSimilarCodeCompanion();
-  if (companion.error) throw similarCodeProviderError(companion.error);
-  return nativeDetectSimilarCode({ ...options, adapterProviderPath: companion.binary });
+const native = require("./index.js");
+
+function isObjectPrototype(object) {
+  return (
+    object !== null &&
+    Object.getPrototypeOf(object) === null &&
+    Object.hasOwn(object, "isPrototypeOf")
+  );
+}
+
+function isPlainObject(value) {
+  const proto = Object.getPrototypeOf(value);
+  return proto === null || isObjectPrototype(proto);
+}
+
+function optionKeys(value) {
+  const keys = new Set();
+  const seen = new Set();
+  for (
+    let proto = value;
+    proto !== null && proto !== Object.prototype && (proto === value || !isObjectPrototype(proto));
+    proto = Object.getPrototypeOf(proto)
+  ) {
+    for (const key of Object.getOwnPropertyNames(proto)) {
+      if (seen.has(key)) continue;
+      seen.add(key);
+      if (key === "constructor") continue;
+      const descriptor = Object.getOwnPropertyDescriptor(proto, key);
+      if (!descriptor) continue;
+      if (typeof descriptor.get === "function") {
+        keys.add(key);
+      } else if ("value" in descriptor && typeof descriptor.value !== "function") {
+        keys.add(key);
+      }
+    }
+  }
+  return keys;
+}
+
+// Copy the options and read each property one time, so the native binding gets
+// the values that this check saw. The native conversion rejects NaN and
+// Infinity without the option name. `optionKeys` includes class getters and
+// non-enumerable data properties while ignoring methods and setter-only keys.
+// `copies` keeps a shared or cyclic object as one copy.
+function snapshotOptions(value, name = "", copies = new Map()) {
+  if (typeof value === "number" && !Number.isFinite(value)) {
+    throw new Error(`Invalid ${name || "options"}: must be a finite number (got ${value})`);
+  }
+  if (value === null || typeof value !== "object") return value;
+  if (copies.has(value)) return copies.get(value);
+  if (Array.isArray(value)) {
+    const copy = [];
+    copies.set(value, copy);
+    const { length } = value;
+    for (let index = 0; index < length; index += 1) {
+      copy.push(snapshotOptions(value[index], `${name}[${index}]`, copies));
+    }
+    return copy;
+  }
+  const keys = optionKeys(value);
+  if (keys.size === 0 && !isPlainObject(value)) {
+    throw new Error(`Invalid ${name || "options"}: the object has no option that fallow can read`);
+  }
+  const copy = Object.create(null);
+  copies.set(value, copy);
+  for (const key of keys) {
+    copy[key] = snapshotOptions(value[key], name ? `${name}.${key}` : key, copies);
+  }
+  return copy;
+}
+
+function wrap(run) {
+  return async (options = {}) => {
+    try {
+      return await run(snapshotOptions(options));
+    } catch (error) {
+      if (error && error.name === "FallowError") throw error;
+      const message =
+        error && typeof error === "object" && typeof error.message === "string"
+          ? error.message
+          : String(error);
+      const failure = new Error(message, { cause: error });
+      failure.name = "FallowError";
+      failure.code =
+        error && typeof error.code === "string" && error.code.startsWith("FALLOW_")
+          ? error.code
+          : "FALLOW_INVALID_INPUT";
+      failure.exitCode = error && typeof error.exitCode === "number" ? error.exitCode : 2;
+      throw failure;
+    }
+  };
+}
+
+const binding = {
+  analyze: wrap(native.analyze),
+  guard: wrap(native.guard),
+  impactClosure: wrap(native.impactClosure),
+  inspect: wrap(native.inspect),
+  project: wrap(native.project),
+  security: wrap(native.security),
+  audit: wrap(native.audit),
+  similarCode: wrap((options) => {
+    const companion = resolveSimilarCodeCompanion();
+    if (companion.error) throw similarCodeProviderError(companion.error);
+    return native.similarCode({ ...options, adapterProviderPath: companion.binary });
+  }),
 };
-module.exports = binding;
+
+const removed = {
+  detectDeadCode: 'analyze({ kind: "dead-code" })',
+  detectArchitecture: 'analyze({ kind: "architecture" })',
+  detectCircularDependencies: 'analyze({ kind: "architecture", onlyRules: ["cycles"] })',
+  detectBoundaryViolations: 'analyze({ kind: "architecture", onlyRules: ["boundaries"] })',
+  detectDuplication: 'analyze({ kind: "duplication" })',
+  detectFeatureFlags: 'analyze({ kind: "flags" })',
+  computeComplexity: 'analyze({ kind: "health", complexity: true })',
+  computeHealth: 'analyze({ kind: "health" })',
+  detectSimilarCode: "similarCode(options)",
+};
+module.exports = new Proxy(binding, {
+  get(target, name, receiver) {
+    if (!Object.hasOwn(removed, name)) return Reflect.get(target, name, receiver);
+    const replacement = removed[name];
+    const error = new Error(name + " was removed in v4. Use " + replacement + ".");
+    error.name = "FallowRemovedExportError";
+    error.replacement = replacement;
+    throw error;
+  },
+});

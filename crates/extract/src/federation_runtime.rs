@@ -17,6 +17,9 @@
 
 use std::borrow::Cow;
 use std::path::Path;
+use std::sync::LazyLock;
+
+use memchr::memmem;
 
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
@@ -43,36 +46,60 @@ const RUNTIME_PACKAGES: &[&str] = &[
 /// is an import prefix of its own, so each literal one is read.
 const REMOTE_NAME_KEYS: &[&str] = &["name", "alias"];
 
-/// Read the Federation runtime calls of a JavaScript, TypeScript, Vue or
-/// Svelte file.
-///
-/// Returns an empty list without parsing when the source does not name a
-/// runtime package, which is the case for almost every file.
-#[must_use]
-pub(crate) fn extract_federation_runtime_facts(path: &Path, source: &str) -> Vec<SemanticFact> {
-    if !RUNTIME_PACKAGES
-        .iter()
-        .any(|package| source.contains(package))
-    {
+/// Common prefix shared by every package in [`RUNTIME_PACKAGES`].
+static FEDERATION_PREFIX_FINDER: LazyLock<memmem::Finder<'static>> =
+    LazyLock::new(|| memmem::Finder::new(b"@module-federation/"));
+
+fn names_runtime(source: &str) -> bool {
+    FEDERATION_PREFIX_FINDER.find(source.as_bytes()).is_some()
+        && RUNTIME_PACKAGES
+            .iter()
+            .any(|package| source.contains(package))
+}
+
+/// Glimmer masks templates and changes the source type for its primary parse.
+/// The runtime scan reads the original source with the default source type.
+pub(crate) fn facts_from_program(
+    path: &Path,
+    source: &str,
+    program: &Program<'_>,
+) -> Vec<SemanticFact> {
+    if !names_runtime(source) {
         return Vec::new();
     }
+    if crate::glimmer::is_glimmer_file(path) {
+        return collect_host_facts(path, source);
+    }
+    collect_facts(std::slice::from_ref(program))
+}
+
+/// Read the scripts of a host that has no primary JavaScript program.
+pub(crate) fn extract_federation_runtime_facts(path: &Path, source: &str) -> Vec<SemanticFact> {
+    if !names_runtime(source) {
+        return Vec::new();
+    }
+    collect_host_facts(path, source)
+}
+
+fn collect_host_facts(path: &Path, source: &str) -> Vec<SemanticFact> {
     let scripts = script_sources(path, source);
-    let allocators: Vec<Allocator> = scripts.iter().map(|_| Allocator::default()).collect();
+    let allocator = Allocator::default();
     let programs: Vec<Program<'_>> = scripts
         .iter()
-        .zip(&allocators)
-        .map(|((text, source_type), allocator)| {
-            Parser::new(allocator, text, *source_type).parse().program
-        })
+        .map(|(text, source_type)| Parser::new(&allocator, text, *source_type).parse().program)
         .collect();
+    collect_facts(&programs)
+}
+
+fn collect_facts(programs: &[Program<'_>]) -> Vec<SemanticFact> {
     let mut bindings = RuntimeBindings::default();
-    for program in &programs {
+    for program in programs {
         bindings.collect(program);
     }
     if bindings.is_empty() {
         return Vec::new();
     }
-    for program in &programs {
+    for program in programs {
         let mut instances = InstanceCollector {
             bindings: &bindings,
             instances: Vec::new(),
@@ -84,7 +111,7 @@ pub(crate) fn extract_federation_runtime_facts(path: &Path, source: &str) -> Vec
         bindings: &bindings,
         facts: Vec::new(),
     };
-    for program in &programs {
+    for program in programs {
         collector.visit_program(program);
     }
     collector.facts
@@ -106,7 +133,9 @@ fn script_sources<'s>(
     }
     crate::sfc::extract_sfc_scripts(source)
         .into_iter()
-        .filter(|script| script.src.is_none())
+        .filter(|script| {
+            script.src.is_none() && crate::nesting::fragment_within_limits(&script.body)
+        })
         .map(|script| {
             let source_type = crate::sfc::source_type_for_script(&script);
             (std::borrow::Cow::Owned(script.body), source_type)
@@ -372,7 +401,9 @@ fn is_remote_name(name: &str) -> bool {
 fn static_key<'k>(key: &'k PropertyKey<'_>) -> Option<Cow<'k, str>> {
     match key {
         PropertyKey::StaticIdentifier(identifier) => Some(identifier.name.as_str().into()),
-        PropertyKey::StringLiteral(literal) => Some(literal.value.text()),
+        PropertyKey::StaticStringLiteral(literal) | PropertyKey::StringLiteral(literal) => {
+            Some(literal.value.text())
+        }
         _ => None,
     }
 }
@@ -394,13 +425,7 @@ mod tests {
     use super::*;
 
     fn facts(source: &str) -> Vec<(FederationRuntimeCall, Option<String>)> {
-        extract_federation_runtime_facts(Path::new("src/index.ts"), source)
-            .into_iter()
-            .filter_map(|fact| match fact {
-                SemanticFact::FederationRuntimeRemote(fact) => Some((fact.call, fact.remote)),
-                _ => None,
-            })
-            .collect()
+        facts_at("src/index.ts", source)
     }
 
     fn remote(call: FederationRuntimeCall, name: &str) -> (FederationRuntimeCall, Option<String>) {
@@ -493,10 +518,20 @@ mod tests {
     }
 
     fn facts_at(path: &str, source: &str) -> Vec<(FederationRuntimeCall, Option<String>)> {
-        extract_federation_runtime_facts(Path::new(path), source)
-            .into_iter()
+        let module = crate::parse_source_to_module(
+            fallow_types::discover::FileId(0),
+            Path::new(path),
+            source,
+            0,
+            false,
+        );
+        module
+            .semantic_facts
+            .iter()
             .filter_map(|fact| match fact {
-                SemanticFact::FederationRuntimeRemote(fact) => Some((fact.call, fact.remote)),
+                SemanticFact::FederationRuntimeRemote(fact) => {
+                    Some((fact.call, fact.remote.clone()))
+                }
                 _ => None,
             })
             .collect()

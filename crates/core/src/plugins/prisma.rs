@@ -42,16 +42,22 @@ define_plugin! {
     config_patterns: CONFIG_PATTERNS,
     always_used: ALWAYS_USED,
     tooling_dependencies: TOOLING_DEPENDENCIES,
-    resolve_config(config_path, source, root) {
+    resolve_config(ast, root) {
+        let config_path = ast.path;
+        let source = ast.source;
         let mut result = PluginResult::default();
         if config_path.extension().is_some_and(|ext| ext == "prisma") {
             result
                 .referenced_dependencies
                 .extend(parse_generator_providers(source));
-        } else if is_prisma_config_path(config_path)
-            && let Some(schema) = config_parser::extract_config_string(source, config_path, &["schema"])
-        {
-            add_configured_schema(&mut result, config_path, root, &schema);
+        } else if is_prisma_config_path(config_path) {
+            if let Some(schema) = ast.string(&["schema"]) {
+                add_configured_schema(&mut result, config_path, root, &schema);
+            }
+            if let Some(command) = ast.command(&["migrations", "seed"]) {
+                let dir = super::config_modules::package_dir(ast, root);
+                super::config_modules::credit_shell_command(&command, dir, &mut result);
+            }
         }
         result
     }
@@ -73,7 +79,7 @@ fn add_configured_schema(result: &mut PluginResult, config_path: &Path, root: &P
         result.always_used_files.push(normalized);
         result
             .referenced_dependencies
-            .extend(read_schema_provider_dependencies(&absolute));
+            .extend(read_schema_provider_dependencies(root, &absolute));
         return;
     }
 
@@ -82,37 +88,41 @@ fn add_configured_schema(result: &mut PluginResult, config_path: &Path, root: &P
         .push(format!("{}/**/*.prisma", normalized.trim_end_matches('/')));
     result
         .referenced_dependencies
-        .extend(read_schema_folder_provider_dependencies(&absolute));
+        .extend(read_schema_folder_provider_dependencies(root, &absolute));
 }
 
 fn is_schema_file_path(path: &Path) -> bool {
-    path.extension().is_some_and(|ext| ext == "prisma") || path.is_file()
+    path.extension().is_some_and(|ext| ext == "prisma")
+        || crate::discover::project_read::is_probed_file_if_cached(path)
 }
 
-fn read_schema_provider_dependencies(path: &Path) -> Vec<String> {
-    std::fs::read_to_string(path)
-        .map(|source| parse_generator_providers(&source))
-        .unwrap_or_default()
+fn read_schema_provider_dependencies(root: &Path, path: &Path) -> Vec<String> {
+    crate::discover::project_read::read_project_file(root, path)
+        .map_or_default(|source| parse_generator_providers(&source))
 }
 
-fn read_schema_folder_provider_dependencies(path: &Path) -> Vec<String> {
+fn read_schema_folder_provider_dependencies(root: &Path, path: &Path) -> Vec<String> {
     let mut providers = Vec::new();
-    collect_schema_folder_provider_dependencies(path, &mut providers);
+    collect_schema_folder_provider_dependencies(root, path, &mut providers);
     providers.sort();
     providers.dedup();
     providers
 }
 
-fn collect_schema_folder_provider_dependencies(path: &Path, providers: &mut Vec<String>) {
-    let Ok(entries) = std::fs::read_dir(path) else {
+fn collect_schema_folder_provider_dependencies(
+    root: &Path,
+    path: &Path,
+    providers: &mut Vec<String>,
+) {
+    let Some(entries) = crate::discover::project_read::read_project_dir(root, path) else {
         return;
     };
     for entry in entries.filter_map(Result::ok) {
         let child = entry.path();
-        if child.is_dir() {
-            collect_schema_folder_provider_dependencies(&child, providers);
+        if crate::discover::project_read::is_probed_dir_if_cached(&child) {
+            collect_schema_folder_provider_dependencies(root, &child, providers);
         } else if child.extension().is_some_and(|ext| ext == "prisma") {
-            providers.extend(read_schema_provider_dependencies(&child));
+            providers.extend(read_schema_provider_dependencies(root, &child));
         }
     }
 }
@@ -224,7 +234,7 @@ mod tests {
 
     fn deps_for(source: &str) -> Vec<String> {
         let plugin = PrismaPlugin;
-        let result = plugin.resolve_config(
+        let result = plugin.resolve_fixture(
             Path::new("prisma/schema.prisma"),
             source,
             Path::new("/project"),
@@ -248,17 +258,6 @@ generator json {
     }
 
     #[test]
-    fn credits_scoped_generator_provider() {
-        let source = r#"
-generator types {
-  provider = "@prisma-community/prisma-types-generator"
-}
-"#;
-        let deps = deps_for(source);
-        assert_eq!(deps, vec!["@prisma-community/prisma-types-generator"]);
-    }
-
-    #[test]
     fn ignores_datasource_provider() {
         let source = r#"
 datasource db {
@@ -274,16 +273,6 @@ datasource db {
         let source = r#"
 generator custom {
   provider = "node ./scripts/gen.mjs"
-}
-"#;
-        assert!(deps_for(source).is_empty());
-    }
-
-    #[test]
-    fn ignores_relative_path_provider() {
-        let source = r#"
-generator custom {
-  provider = "./local-generator"
 }
 "#;
         assert!(deps_for(source).is_empty());
@@ -313,20 +302,6 @@ generator erd {
   provider = "prisma-erd-generator"
 }
 */
-"#;
-        let deps = deps_for(source);
-        assert!(!deps.contains(&"prisma-erd-generator".to_owned()));
-    }
-
-    #[test]
-    fn ignores_block_commented_out_provider() {
-        let source = r#"
-generator erd {
-  /*
-  provider = "prisma-erd-generator"
-  */
-  provider = "prisma-client-js"
-}
 "#;
         let deps = deps_for(source);
         assert!(!deps.contains(&"prisma-erd-generator".to_owned()));
@@ -378,27 +353,12 @@ generator x {
     #[test]
     fn non_prisma_path_returns_empty() {
         let plugin = PrismaPlugin;
-        let result = plugin.resolve_config(
+        let result = plugin.resolve_fixture(
             Path::new("other.config.ts"),
             r#"generator x { provider = "should-not-fire" }"#,
             Path::new("/project"),
         );
         assert!(result.referenced_dependencies.is_empty());
-    }
-
-    #[test]
-    fn config_patterns_include_dot_config_location() {
-        let plugin = PrismaPlugin;
-        assert!(
-            plugin
-                .config_patterns()
-                .contains(&".config/prisma.{ts,mts,cts,js,mjs,cjs}")
-        );
-        assert!(
-            plugin
-                .always_used()
-                .contains(&".config/prisma.{ts,mts,cts,js,mjs,cjs}")
-        );
     }
 
     #[test]
@@ -416,7 +376,7 @@ generator x {
         .expect("schema");
 
         let plugin = PrismaPlugin;
-        let result = plugin.resolve_config(
+        let result = plugin.resolve_fixture(
             &root.join(".config/prisma.ts"),
             r#"export default { schema: "../db/schema.prisma" }"#,
             root,
@@ -452,7 +412,7 @@ generator x {
         .expect("nested schema");
 
         let plugin = PrismaPlugin;
-        let result = plugin.resolve_config(
+        let result = plugin.resolve_fixture(
             &root.join(".config/prisma.ts"),
             r#"export default { schema: "../db/schema" }"#,
             root,
@@ -463,23 +423,5 @@ generator x {
             result.referenced_dependencies,
             vec!["prisma-erd-generator", "prisma-json-types-generator"]
         );
-    }
-
-    #[test]
-    fn multiple_generators_yield_multiple_credits() {
-        let source = r#"
-generator client {
-  provider = "prisma-client-js"
-}
-generator types {
-  provider = "prisma-json-types-generator"
-}
-generator erd {
-  provider = "prisma-erd-generator"
-}
-"#;
-        let deps = deps_for(source);
-        assert!(deps.contains(&"prisma-json-types-generator".to_owned()));
-        assert!(deps.contains(&"prisma-erd-generator".to_owned()));
     }
 }

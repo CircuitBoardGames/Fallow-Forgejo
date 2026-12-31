@@ -39,6 +39,7 @@ use super::pnpm_overrides::{
     ParsedOverrideKey, PnpmOverrideData, PnpmOverrideEntry, parse_override_key,
     split_pkg_and_selector,
 };
+use super::pnpm_workspace::KeyLocation;
 
 const OVERRIDES_KEY: &str = "overrides";
 const RESOLUTIONS_KEY: &str = "resolutions";
@@ -107,6 +108,7 @@ pub fn parse_bun_package_json_resolutions(source: &str) -> PnpmOverrideData {
             parsed_key: parse_resolution_key(key),
             raw_value,
             line,
+            location: KeyLocation::Unknown,
         });
     }
     PnpmOverrideData { entries }
@@ -127,7 +129,8 @@ fn parse_resolution_key(key: &str) -> Option<ParsedOverrideKey> {
         if pnpm_delimiter(&trimmed[delimiter + 1..]).is_some() {
             return None;
         }
-        return parse_override_key(trimmed);
+        // bun has no dependency-group suffix.
+        return parse_override_key(trimmed).filter(|key| key.target_dependency_group.is_none());
     }
 
     let mut segments: Vec<String> = Vec::with_capacity(2);
@@ -170,6 +173,7 @@ fn parse_resolution_key(key: &str) -> Option<ParsedOverrideKey> {
         parent_version_selector,
         target_package,
         target_version_selector,
+        target_dependency_group: None,
     })
 }
 
@@ -215,6 +219,7 @@ fn flatten_overrides(
             parsed_key,
             raw_value,
             line,
+            location: KeyLocation::Unknown,
         });
     }
 }
@@ -263,6 +268,7 @@ fn build_npm_key(path: &[String], key: &str) -> (String, Option<ParsedOverrideKe
             parent_version_selector,
             target_package,
             target_version_selector,
+            target_dependency_group: None,
         }),
     )
 }
@@ -331,7 +337,6 @@ struct NpmOverridesJsonScan {
     escape: bool,
     last_key: Option<String>,
     key_buf: String,
-    collecting_key: bool,
 }
 
 impl NpmOverridesJsonScan {
@@ -346,45 +351,34 @@ impl NpmOverridesJsonScan {
             escape: false,
             last_key: None,
             key_buf: String::new(),
-            collecting_key: false,
         }
     }
 
     fn consume_in_string_char(&mut self, ch: char) {
         if self.escape {
-            if self.collecting_key {
-                self.key_buf.push(ch);
-            }
+            self.key_buf.push(ch);
             self.escape = false;
             return;
         }
         if ch == '\\' {
             self.escape = true;
-            if self.collecting_key {
-                self.key_buf.push(ch);
-            }
+            self.key_buf.push(ch);
             return;
         }
         if ch == '"' {
             self.in_string = false;
-            if self.collecting_key {
-                let raw_key = std::mem::take(&mut self.key_buf);
-                let quoted = format!("\"{raw_key}\"");
-                self.last_key = serde_json::from_str(&quoted).ok().or(Some(raw_key));
-                self.collecting_key = false;
-            }
+            let raw_key = std::mem::take(&mut self.key_buf);
+            let quoted = format!("\"{raw_key}\"");
+            self.last_key = serde_json::from_str(&quoted).ok().or(Some(raw_key));
             return;
         }
-        if self.collecting_key {
-            self.key_buf.push(ch);
-        }
+        self.key_buf.push(ch);
     }
 
     fn consume_structural_char(&mut self, ch: char, current_line: u32) {
         match ch {
             '"' => {
                 self.in_string = true;
-                self.collecting_key = true;
                 self.key_buf.clear();
             }
             '{' => self.depth += 1,

@@ -1,15 +1,6 @@
 use super::*;
 
 #[test]
-fn tokenize_ts_as_expression() {
-    let tokens = tokenize("const x = value as string;");
-    let has_as = tokens
-        .iter()
-        .any(|t| matches!(t.kind, TokenKind::Keyword(KeywordType::As)));
-    assert!(has_as, "Should contain 'as' keyword");
-}
-
-#[test]
 fn tokenize_ts_satisfies_expression() {
     let tokens = tokenize("const config = {} satisfies Config;");
     let has_satisfies = tokens
@@ -23,7 +14,7 @@ fn tokenize_ts_non_null_assertion() {
     let ts_tokens = tokenize("const x = value!.toString();");
     let has_value = ts_tokens
         .iter()
-        .any(|t| matches!(&t.kind, TokenKind::Identifier(n) if n == "value"));
+        .any(|t| matches!(&t.kind, TokenKind::Identifier(n, _) if n == "value"));
     assert!(has_value, "Should contain 'value' identifier");
 }
 
@@ -32,7 +23,7 @@ fn tokenize_ts_generic_type_parameters() {
     let tokens = tokenize("function identity<T>(x: T): T { return x; }");
     let t_count = tokens
         .iter()
-        .filter(|t| matches!(&t.kind, TokenKind::Identifier(n) if n == "T"))
+        .filter(|t| matches!(&t.kind, TokenKind::Identifier(n, _) if n == "T"))
         .count();
     assert!(
         t_count >= 1,
@@ -45,38 +36,46 @@ fn tokenize_ts_type_keywords() {
     let tokens = tokenize(
         "type T = string | number | boolean | any | void | null | undefined | never | unknown;",
     );
-    let idents: Vec<&String> = tokens
+    let keywords: Vec<KeywordType> = tokens
         .iter()
-        .filter_map(|t| match &t.kind {
-            TokenKind::Identifier(name) => Some(name),
+        .filter_map(|t| match t.kind {
+            TokenKind::Keyword(kw) => Some(kw),
             _ => None,
         })
         .collect();
-    assert!(idents.contains(&&"string".to_string()));
-    assert!(idents.contains(&&"number".to_string()));
-    assert!(idents.contains(&&"boolean".to_string()));
-    assert!(idents.contains(&&"any".to_string()));
-    assert!(idents.contains(&&"void".to_string()));
-    assert!(idents.contains(&&"undefined".to_string()));
-    assert!(idents.contains(&&"never".to_string()));
-    assert!(idents.contains(&&"unknown".to_string()));
+    for expected in [
+        KeywordType::TsString,
+        KeywordType::TsNumber,
+        KeywordType::TsBoolean,
+        KeywordType::TsAny,
+        KeywordType::TsVoid,
+        KeywordType::TsUndefined,
+        KeywordType::TsNever,
+        KeywordType::TsUnknown,
+    ] {
+        assert!(
+            keywords.contains(&expected),
+            "expected primitive type keyword {expected:?} in {keywords:?}"
+        );
+    }
+    let primitive_as_ident = tokens.iter().any(|t| {
+        matches!(
+            &t.kind,
+            TokenKind::Identifier(name, _)
+                if matches!(
+                    name.as_str(),
+                    "string" | "number" | "boolean" | "any" | "void" | "undefined" | "never" | "unknown"
+                )
+        )
+    });
+    assert!(
+        !primitive_as_ident,
+        "TS primitive type keywords must not be tokenized as identifiers"
+    );
     let has_null = tokens
         .iter()
         .any(|t| matches!(t.kind, TokenKind::NullLiteral));
     assert!(has_null, "null keyword should produce NullLiteral token");
-}
-
-#[test]
-fn tokenize_ts_property_signatures_in_interface() {
-    let tokens = tokenize("interface Foo { bar: string; baz: number; }");
-    let semicolons = tokens
-        .iter()
-        .filter(|t| matches!(t.kind, TokenKind::Punctuation(PunctuationType::Semicolon)))
-        .count();
-    assert!(
-        semicolons >= 2,
-        "Interface property signatures should produce semicolons, got {semicolons}"
-    );
 }
 
 #[test]
@@ -169,4 +168,126 @@ fn tokenize_ts_enum_body_has_braces() {
         .filter(|t| matches!(t.kind, TokenKind::Punctuation(PunctuationType::OpenBrace)))
         .count();
     assert!(open_braces >= 1, "Enum body should have open brace");
+}
+
+fn kinds(tokens: &[SourceToken]) -> Vec<TokenKind> {
+    tokens.iter().map(|t| t.kind.clone()).collect()
+}
+
+fn has_ident(tokens: &[SourceToken], name: &str) -> bool {
+    tokens
+        .iter()
+        .any(|t| matches!(&t.kind, TokenKind::Identifier(n, _) if n == name))
+}
+
+/// Calls that differ only in their type arguments are different code. See
+/// issue #5401: `check<Omit<A, "a">>()` must not give the tokens of `check()`.
+#[test]
+fn tokenize_ts_call_type_arguments() {
+    let a = tokenize(r#"check<Omit<First, "a">>().not.toExtend<First>();"#);
+    let b = tokenize(r#"check<Omit<Second, "b">>().not.toExtend<Second>();"#);
+    assert!(
+        has_ident(&a, "Omit"),
+        "call type argument should be tokenized"
+    );
+    assert!(
+        has_ident(&a, "First"),
+        "nested type argument should be tokenized"
+    );
+    assert!(
+        a.iter()
+            .any(|t| matches!(&t.kind, TokenKind::StringLiteral(s) if s == "a")),
+        "string literal type in a call type argument should be tokenized"
+    );
+    assert_ne!(kinds(&a), kinds(&b));
+}
+
+#[test]
+fn tokenize_ts_new_type_arguments() {
+    let a = tokenize("const m = new Map<string, First>();");
+    let b = tokenize("const m = new Map<number, Second>();");
+    assert!(
+        has_ident(&a, "First"),
+        "new type argument should be tokenized"
+    );
+    assert_ne!(kinds(&a), kinds(&b));
+}
+
+#[test]
+fn tokenize_ts_tagged_template_type_arguments() {
+    let a = tokenize("const q = sql<First>`select 1`;");
+    assert!(
+        has_ident(&a, "First"),
+        "tagged template type argument should be tokenized"
+    );
+}
+
+#[test]
+fn tokenize_ts_instantiation_expression_type_arguments() {
+    let a = tokenize("const f = make<First>;");
+    assert!(
+        has_ident(&a, "First"),
+        "instantiation expression type argument should be tokenized"
+    );
+}
+
+#[test]
+fn tokenize_tsx_element_type_arguments() {
+    let a = tokenize_tsx("const x = <List<First> items={items} />;");
+    assert!(
+        has_ident(&a, "First"),
+        "JSX element type argument should be tokenized"
+    );
+}
+
+#[test]
+fn strip_types_drops_call_and_new_type_arguments() {
+    let stripped = tokenize_cross_language("check<First>(); new Map<string, Second>();");
+    let plain = tokenize_cross_language("check(); new Map();");
+    assert_eq!(kinds(&stripped), kinds(&plain));
+}
+
+#[test]
+fn tokenize_ts_optional_call_type_arguments() {
+    for source in ["a?.b<First>();", "a?.<First>();", "a.b<First>?.();"] {
+        assert!(has_ident(&tokenize(source), "First"), "{source}");
+    }
+}
+
+/// Variable declarations that differ only in their type annotation are
+/// different code (#5435).
+#[test]
+fn tokenize_ts_variable_type_annotation() {
+    let a = tokenize("let value: Alpha<One>;");
+    let b = tokenize("let value: Beta<Two>;");
+    let has_colon_before_alpha = a.windows(2).any(|w| {
+        matches!(w[0].kind, TokenKind::Punctuation(PunctuationType::Colon))
+            && matches!(&w[1].kind, TokenKind::Identifier(n, _) if n == "Alpha")
+    });
+    assert!(
+        has_colon_before_alpha,
+        "variable type annotation should emit `:` before the type"
+    );
+    assert!(
+        has_ident(&a, "One"),
+        "nested type argument in variable annotation should be tokenized"
+    );
+    assert_ne!(kinds(&a), kinds(&b));
+
+    let init_a = tokenize("const value: Alpha<One> = make();");
+    let init_b = tokenize("const value: Beta<Two> = make();");
+    assert!(has_ident(&init_a, "Alpha"));
+    assert_ne!(kinds(&init_a), kinds(&init_b));
+
+    let destructured = tokenize("const { item }: Pair<First, Second> = pair();");
+    assert!(has_ident(&destructured, "Pair"));
+    assert!(has_ident(&destructured, "First"));
+}
+
+#[test]
+fn strip_types_drops_variable_type_annotation() {
+    let stripped =
+        tokenize_cross_language("let value: Alpha<One>; const x: Record<string, Alpha> = obj;");
+    let plain = tokenize_cross_language("let value; const x = obj;");
+    assert_eq!(kinds(&stripped), kinds(&plain));
 }

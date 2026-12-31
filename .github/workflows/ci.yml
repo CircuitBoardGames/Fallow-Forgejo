@@ -2,20 +2,23 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, v4]
   pull_request:
-    branches: [main]
+    branches: [main, v4]
 
 # Deny all permissions by default, grant per-job as needed
 permissions: {}
 
-# A newer run of a pull request cancels the older one. Every other run gets a
-# group of its own and is never cancelled. A cancelled main run turns the
-# README badge red, and Miri takes longer than the gap between most merges,
-# so a cancelling main group left no finished run on main.
-# scripts/verify-release-ci.mjs also needs a finished run on the release commit.
+# A newer run of a pull request cancels the older one. Pushes to main share
+# one group and never cancel: a started run always finishes, and a newer push
+# replaces only the run that waits in the queue. Miri takes longer than the gap
+# between most merges, so a group that cancelled started runs left no finished
+# run on main. A replaced queued run shows as cancelled, and the README badge
+# can show it until the next run finishes. The release commit and
+# manual or scheduled runs get a group of their own, because
+# scripts/verify-release-ci.mjs needs a finished run on the release commit.
 concurrency:
-  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  group: "ci-${{ (github.event_name == 'pull_request' || (github.event_name == 'push' && !startsWith(github.event.head_commit.message, 'chore: release v'))) && github.ref || github.run_id }}"
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -34,6 +37,7 @@ jobs:
     runs-on: ubuntu-26.04
     timeout-minutes: 5
     permissions:
+      actions: read
       contents: read
       pull-requests: read
     outputs:
@@ -56,7 +60,9 @@ jobs:
       viz: ${{ steps.filter.outputs.viz }}
       mutation-runner: ${{ steps.filter.outputs.mutation-runner }}
       similar-code-sidecar: ${{ steps.filter.outputs.similar-code-sidecar }}
+      instrument: ${{ steps.filter.outputs.instrument }}
       linux-keychain: ${{ steps.filter.outputs.linux-keychain }}
+      cache-replay: ${{ steps.filter.outputs.cache-replay }}
       # A failed or skipped selector step never publishes partial output.
       heavy-runner: ${{ steps.heavy-runner.outcome == 'success' && steps.heavy-runner.outputs.runner || 'ubuntu-26.04' }}
       miri-runner: ${{ steps.miri-runner.outcome == 'success' && steps.miri-runner.outputs.runner || 'ubuntu-26.04' }}
@@ -66,13 +72,15 @@ jobs:
           fetch-depth: ${{ github.event_name == 'push' && '0' || '1' }}
           filter: blob:none
           persist-credentials: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         if: github.event_name == 'push'
         with:
           node-version: '26'
       - name: Decide whether main requires full checks
         id: policy
         if: github.event_name == 'push'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
         run: node scripts/ci-change-policy.mjs
       - uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
         id: filter
@@ -93,7 +101,7 @@ jobs:
             #   - crates/types/src/                       (analysis and base payload types)
             #   - crates/output/src/                      (health, action, and envelope wire shapes)
             #   - crates/report-protocol/src/             (error document and gate outcome wire shapes)
-            #   - crates/api/src/                         (programmatic and attribution wrappers)
+            #   - crates/engine/src/programmatic/         (typed analysis reports)
             #   - crates/cli/src/bin/schema_emit.rs       (derived definition registry and schema assembly)
             #   - crates/config/src/config/              (FallowConfig + RulesConfig + presets, source of schema.json)
             # Both `docs/output-schema.json` and `schema.json` are included so
@@ -105,32 +113,40 @@ jobs:
             # bundle now, covering output schema, capability metadata, TS
             # contracts, NAPI types, and agent docs in one place.
             rust:
+              - 'scripts/check-dep-closures.mjs'
               - 'scripts/select-heavy-runner.mjs'
               - 'scripts/select-heavy-runner.test.mjs'
               - '.github/workflows/ci.yml'
               - 'scripts/select-miri-runner.mjs'
               - 'scripts/select-miri-runner.test.mjs'
               - 'scripts/workflow-policy.test.mjs'
+              - 'scripts/hostile-host.sh'
+              - 'scripts/cargo-fallow-mcp-smoke.mjs'
+              - 'benchmarks/rule-precision.json'
               - 'crates/**'
               - 'tests/**'
               - 'docs/output-schema.json'
+              - 'docs/cli-reference.json'
               - 'schema.json'
               - 'plugin-schema.json'
               - 'rule-pack-schema.json'
               - 'npm/fallow/schema.json'
               - 'npm/fallow/capabilities.json'
-              - 'npm/fallow/issue-registry.json'
+              - 'npm/fallow/rule-registry.json'
               - 'npm/fallow/types/output-contract.d.ts'
+              - 'npm/fallow/types/config.d.ts'
+              - 'npm/fallow/config.mjs'
               - 'npm/fallow/skills/fallow/**'
               - 'npm/fallow/skills/fallow-setup/**'
               - '.agents/skills/fallow/**'
               - '.agents/skills/fallow-setup/**'
               - 'editors/vscode/src/generated/output-contract.d.ts'
               - 'editors/vscode/src/generated/lsp-initialization-options.d.ts'
-              - 'editors/vscode/src/generated/issue-types.ts'
+              - 'editors/vscode/src/generated/rules.ts'
               - 'editors/vscode/package.json'
               - 'tools/type-aware-sidecar/src/generated-protocol.mjs'
               - 'tools/mutation-runner/src/**'
+              - 'tools/code-worker/src/**'
               - 'tools/mutation-runner/package.json'
               - 'tools/mutation-runner/package-lock.json'
               - 'tools/mutation-runner/test/fixtures/**'
@@ -138,6 +154,7 @@ jobs:
               - 'scripts/generation-transaction.mjs'
               - 'scripts/contract-surfaces.mjs'
               - 'scripts/generate-agent-docs.mjs'
+              - 'scripts/generate-config-types.mjs'
               - 'scripts/agent-doc-curated-seeds.json'
               - 'Cargo.toml'
               - 'Cargo.lock'
@@ -148,20 +165,42 @@ jobs:
               - 'scripts/nextest-run-tmpdir.sh'
               - 'rust-toolchain.toml'
             windows-rust:
+              - 'crates/extract/src/cache/store.rs'
+              - 'crates/extract/src/cache/model.rs'
+              - 'crates/graph/src/graph/types.rs'
+              - 'crates/types/src/path_cmp.rs'
               - 'crates/core/src/discover/walk.rs'
+              - 'crates/core/src/plugin_cache.rs'
+              - 'crates/core/src/plugin_cache_tests.rs'
+              - 'crates/engine/src/type_aware_setup.rs'
+              - 'crates/engine/src/programmatic/runtime/fix_commit.rs'
+              - 'crates/engine/src/programmatic/runtime/fix_commit_tests.rs'
+              - 'crates/engine/src/programmatic/runtime/fix_journal.rs'
+              - 'crates/mutation-runner/src/runtime/mutation_workers.rs'
+              - 'crates/code-mode/src/worker/**'
+              - 'crates/code-mode/src/worker_host.rs'
+              - 'crates/code-mode/src/worker_install.rs'
+              - 'crates/connect/src/type_aware_setup/archive.rs'
               - 'crates/core/src/plugins/manifest_entries.rs'
               - 'crates/core/src/plugins/mod.rs'
               - 'crates/core/src/plugins/tests.rs'
               - 'crates/core/tests/integration_test.rs'
+              - 'crates/core/tests/integration_test/config_working_directory.rs'
               - 'crates/core/tests/integration_test/symlink_root_containment.rs'
               - 'crates/core/tests/integration_test/issue_3324_nested_package.rs'
               - 'crates/core/src/discover/entry_points.rs'
               - 'crates/core/src/discover/mod.rs'
+              - 'crates/core/src/discover/plugin_entries.rs'
+              - 'crates/core/src/plugins/prefix_glob_index.rs'
+              - 'crates/core/src/plugins/analog.rs'
               - 'crates/core/src/plugins/commit_and_tag_version.rs'
+              - 'crates/core/src/plugins/config_modules.rs'
               - 'crates/core/src/plugins/jest.rs'
               - 'crates/core/src/plugins/mise.rs'
+              - 'crates/core/src/plugins/module_federation.rs'
               - 'crates/core/src/plugins/osls.rs'
-              - 'crates/core/src/plugins/playwright.rs'
+              - 'crates/core/src/plugins/path_rule_index.rs'
+              - 'crates/core/src/plugins/playwright/tests.rs'
               - 'crates/core/src/plugins/project_glob.rs'
               - 'crates/core/src/plugins/release_it.rs'
               - 'crates/core/src/plugins/serverless_framework.rs'
@@ -174,29 +213,61 @@ jobs:
               - 'crates/core/tests/integration_test/workspace_hoisted_package_imports.rs'
               - 'crates/core/tests/integration_test/workspace_cross_imports.rs'
               - 'crates/core/tests/integration_test/workspaces.rs'
+              - 'crates/cli/src/fix/approval.rs'
+              - 'crates/cli/src/mutation_test_run.rs'
+              - 'crates/cli/src/setup_hooks_render.rs'
+              - 'crates/cli/src/setup_hooks_script.rs'
+              - 'crates/cli/src/user_launcher.rs'
+              - 'crates/engine/src/base_worktree_links.rs'
               - 'crates/engine/src/changed_files.rs'
               - 'crates/engine/src/churn.rs'
+              - 'crates/engine/src/churn_cache_path.rs'
+              - 'crates/engine/src/git_env.rs'
+              - 'crates/engine/src/installed_reads.rs'
+              - 'crates/engine/src/programmatic/extensions.rs'
               - 'crates/engine/src/repo_refs.rs'
+              - 'crates/engine/src/repo_refs_binary.rs'
+              - 'crates/mcp/src/root_scope.rs'
+              - 'crates/engine/src/repo_refs_linked_worktree.rs'
               - 'crates/engine/src/base_worktree_orphans.rs'
+              - 'crates/engine/src/base_worktree_registration.rs'
+              - 'crates/engine/src/audit_snapshot_dir.rs'
               - 'crates/engine/src/shell_quote.rs'
+              - 'crates/engine/src/validate.rs'
               - 'crates/engine/src/write_guard.rs'
               - 'crates/graph/src/missed_probes.rs'
+              - 'crates/graph/src/outside_probes.rs'
               - 'crates/graph/src/read_trace.rs'
+              - 'crates/graph/src/resolve/tsconfig_scope.rs'
+              - 'crates/mutation-runner/src/mutation/run_dir.rs'
+              - 'crates/engine/tests/integration/cache_model/read_set.rs'
               - 'crates/engine/Cargo.toml'
               - 'crates/engine/src/health/scoring.rs'
+              - 'crates/engine/src/health/scoring_istanbul.rs'
               - 'crates/engine/src/health/scoring_tests.rs'
               - 'crates/engine/src/health/coverage_v8/**'
               - 'crates/engine/src/trace_error.rs'
               - 'crates/cli/src/signal/**'
-              - 'crates/cli/src/coverage/credentials.rs'
+              - 'crates/connect/src/cloud/credentials.rs'
+              - 'crates/connect/src/cloud/login.rs'
               - 'crates/cli/src/write_scope.rs'
               - 'crates/cli/Cargo.toml'
               - 'crates/process/src/scoped_child.rs'
+              - 'crates/process/src/shell_command.rs'
               - 'crates/process/src/process_tree.rs'
               - 'crates/process/src/registry.rs'
+              - 'crates/process/src/host_paths.rs'
+              - 'crates/process/src/js_runtime.rs'
+              - 'crates/process/src/extension/**'
+              - 'crates/process/tests/**'
               - 'crates/cli/tests/drift/**'
               - 'crates/cli/tests/integration/audit_tests.rs'
+              - 'crates/cli/tests/integration/audit_workspace_moves.rs'
+              - 'crates/cli/tests/integration/audit_orphaned_code_tests.rs'
               - 'crates/cli/tests/integration/exit_code_tests.rs'
+              - 'crates/cli/tests/integration/global_option_support_tests.rs'
+              - 'crates/cli/tests/integration/migrate_tests.rs'
+              - 'crates/cli/tests/integration/regression_flag_scope_tests.rs'
               - 'crates/cli/src/agent_install/mcp.rs'
               - 'crates/cli/src/agent_install/mod.rs'
               - 'crates/cli/src/agent_install/status.rs'
@@ -205,24 +276,25 @@ jobs:
               - 'crates/cli/src/base_worktree_scan.rs'
               - 'crates/cli/src/base_worktree_lock.rs'
               - 'crates/cli/src/ci_template.rs'
-              - 'crates/cli/src/coverage/mod.rs'
-              - 'crates/cli/src/coverage/mod_tests.rs'
-              - 'crates/cli/src/coverage/upload_source_maps.rs'
-              - 'crates/cli/src/health/coverage.rs'
-              - 'crates/cli/src/report/sink.rs'
+              - 'crates/coverage-runner/**'
+              - 'crates/output/src/host/sink.rs'
+              - 'crates/cli/src/ext_dispatch.rs'
+              - 'crates/cli/src/report/mutation_evidence.rs'
               - 'crates/cli/src/impact.rs'
               - 'crates/cli/src/lib.rs'
-              - 'crates/cli/src/license/mod.rs'
+              - 'crates/connect/src/license/mod.rs'
               - 'crates/cli/src/rayon_pool.rs'
               - 'crates/cli/src/setup_hooks.rs'
               - 'crates/cli/src/similar_code_cli.rs'
-              - 'crates/cli/src/telemetry.rs'
-              - 'crates/cli/tests/audit_brief_runtime_focus_tests.rs'
+              - 'crates/connect/src/telemetry.rs'
+              - 'crates/connect/src/telemetry_config_file.rs'
+              - 'crates/coverage-runner/tests/audit_brief_runtime_focus_tests.rs'
               - 'crates/cli/tests/common/mod.rs'
-              - 'crates/cli/tests/runtime_coverage_tests.rs'
+              - 'crates/coverage-runner/tests/runtime_coverage_tests.rs'
               - 'crates/cli/tests/integration/trace_error_tests.rs'
               - 'crates/lsp/**'
               - 'crates/mcp/src/tools/code_mode_subprocess.rs'
+              - 'crates/mcp/src/tools/code_mode_worker.rs'
               - 'crates/mcp/src/tools/mod.rs'
               - 'crates/mcp/src/tools/rust.rs'
               - 'crates/mcp/Cargo.toml'
@@ -231,20 +303,27 @@ jobs:
               - 'crates/mcp/tests/integration/cloud_runtime_context.rs'
               - 'crates/mcp/src/server/tests/run.rs'
               - 'crates/mcp/tests/integration/main.rs'
+              - 'crates/mcp/tests/integration/signed_extensions.rs'
               - 'crates/mcp/tests/integration/typed_route_env_coverage.rs'
               - 'crates/config/**'
               - 'crates/types/**'
-              - 'crates/api/src/mutation/companion_temp.rs'
-              - 'crates/api/src/mutation/discovery.rs'
-              - 'crates/api/src/similar_code/cache.rs'
-              - 'crates/api/src/similar_code/transport.rs'
-              - 'crates/api/src/type_aware/client/mod.rs'
-              - 'crates/api/tests/integration/common.rs'
+              - 'crates/io/**'
+              - 'crates/mutation-runner/src/mutation/companion_temp.rs'
+              - 'crates/similar/src/similar_code/cache.rs'
+              - 'crates/similar/src/similar_code/transport.rs'
+              - 'crates/type-aware/src/type_aware/client/mod.rs'
+              - 'tools/type-aware-sidecar/src/**'
+              - 'crates/engine/tests/integration/common.rs'
+              - 'crates/type-aware/tests/integration/common.rs'
               - 'crates/graph/src/missed_probes.rs'
+              - 'crates/graph/src/outside_probes.rs'
               - 'crates/graph/src/resolve/fallbacks.rs'
+              - 'crates/graph/src/resolve/output_entry.rs'
               - 'crates/graph/src/resolve/specifier.rs'
+              - 'crates/graph/src/resolve/static_dirs.rs'
               - 'crates/graph/src/resolve/tests.rs'
               - 'crates/multicall/tests/integration/parity.rs'
+              - 'crates/multicall/tests/integration/server_dispatch.rs'
               - '.github/actions/setup-rust/**'
               - '.github/workflows/ci.yml'
               - 'scripts/workflow-policy.test.mjs'
@@ -267,7 +346,7 @@ jobs:
               - 'editors/vscode/src/typeAwareCompanion.ts'
               - 'editors/vscode/test/integration/fixtures/real-workspace/**'
               - 'editors/vscode/test/integration/real/**'
-              - 'crates/api/src/type_aware/transport/**'
+              - 'crates/type-aware/src/type_aware/transport/**'
               - '.github/workflows/ci.yml'
               - '.github/workflows/release-validation.yml'
               - 'scripts/repository-policy.test.mjs'
@@ -290,7 +369,7 @@ jobs:
             vscode-host:
               - 'editors/vscode/**'
               - 'tools/type-aware-sidecar/**'
-              - 'crates/api/type-aware-protocol.json'
+              - 'crates/engine/type-aware-protocol.json'
               - 'LICENSE'
               - '.github/workflows/ci.yml'
             zed:
@@ -315,12 +394,19 @@ jobs:
               - 'crates/graph/**'
               - 'crates/extract/**'
               - 'crates/types/**'
+              - 'crates/io/**'
               - 'crates/config/**'
             ci-scripts:
               - 'ci/**'
               - 'action/**'
             npm-package:
               - 'npm/fallow/**'
+              - 'npm/fallow-similar-code/**'
+              - 'scripts/bundle-mldsa-verifier.mjs'
+              - 'editors/vscode/package.json'
+              - 'tests/fixtures/release-signing/**'
+              - 'package.json'
+              - 'pnpm-lock.yaml'
               - 'schema.json'
               - '.github/scripts/**'
               - 'scripts/check-temp-leaks.mjs'
@@ -334,9 +420,9 @@ jobs:
               - '**/*.ts'
               - '.fallowrc.json'
               - 'scripts/fallow-file-length.json'
-            # `skills` gates the public skill contract: the public plugin must
-            # match the source under npm/fallow/skills after its one declared
-            # frontmatter transform.
+            # `skills` selects the public skill contract check. It compares the
+            # public plugin with the source under npm/fallow/skills after its
+            # declared transforms, and warns about drift.
             skills:
               - 'npm/fallow/skills/**'
               - 'scripts/vendor-skills.mjs'
@@ -356,13 +442,13 @@ jobs:
               - '.github/workflows/ci.yml'
               - 'scripts/workflow-policy.test.mjs'
             viz:
-              - 'viz-frontend/**'
-              - 'crates/cli/viz-assets/**'
+              - 'tools/viz-frontend/**'
+              - 'crates/viz/assets/**'
             # `mutation-runner` gates the companion tests at the declared
             # runtime floors. The floors live in the protocol file.
             mutation-runner:
               - 'tools/mutation-runner/**'
-              - 'crates/api/mutation-runner-protocol.json'
+              - 'crates/mutation-runner/mutation-runner-protocol.json'
               - 'scripts/check-temp-leaks.mjs'
               - '.github/workflows/ci.yml'
               - 'scripts/workflow-policy.test.mjs'
@@ -371,8 +457,20 @@ jobs:
             # clippy run in `check-lint` does not cover it.
             similar-code-sidecar:
               - 'tools/similar-code-sidecar/**'
-              - 'crates/api/similar-code-protocol.json'
+              - 'crates/similar/similar-code-protocol.json'
               - 'rust-toolchain.toml'
+              - '.github/actions/setup-rust/**'
+              - '.github/workflows/ci.yml'
+              - 'scripts/workflow-policy.test.mjs'
+            # `instrument` gates the job of the `@fallow-cli/instrument`
+            # package. It is a separate Cargo workspace with its own Oxc
+            # version, so no other job builds or tests it.
+            instrument:
+              - 'tools/instrument/**'
+              - 'rust-toolchain.toml'
+              - '.clippy.toml'
+              - '.rustfmt.toml'
+              - 'deny.toml'
               - '.github/actions/setup-rust/**'
               - '.github/workflows/ci.yml'
               - 'scripts/workflow-policy.test.mjs'
@@ -380,8 +478,8 @@ jobs:
             # cloud login` with a real Secret Service. The `check` job cannot
             # run them, because it has no D-Bus session and no keyring.
             linux-keychain:
-              - 'crates/cli/src/coverage/credentials.rs'
-              - 'crates/cli/src/coverage/login.rs'
+              - 'crates/connect/src/cloud/credentials.rs'
+              - 'crates/connect/src/cloud/login.rs'
               - 'crates/cli/tests/integration/cloud_login_linux_keychain_tests.rs'
               - 'crates/cli/tests/integration/inspect_cloud_tests.rs'
               - 'crates/cli/tests/integration/main.rs'
@@ -391,6 +489,19 @@ jobs:
               - '.github/actions/setup-rust/**'
               - '.github/workflows/ci.yml'
               - 'scripts/workflow-policy.test.mjs'
+            # `cache-replay` gates the cache replay job. These sources write
+            # the cached extraction and graph facts and their cache versions.
+            # The core and config sources change the graph before the save of
+            # the graph cache. The two scripts run the replay.
+            cache-replay:
+              - 'crates/extract/src/**'
+              - 'crates/graph/src/**'
+              - 'crates/types/src/**'
+              - 'crates/core/src/package_credits.rs'
+              - 'crates/core/src/plugins/**'
+              - 'crates/config/src/config/resolution.rs'
+              - 'scripts/compare-binaries.mjs'
+              - 'scripts/lib/worktree.mjs'
 
       # The Blacksmith trial selectors run here, not in jobs of their own, so
       # Check, Lint and contracts, and Miri wait for no extra runner. The
@@ -411,7 +522,7 @@ jobs:
           sparse-checkout: scripts
           persist-credentials: false
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         if: >-
           github.event_name != 'push' &&
           (vars.BLACKSMITH_HEAVY_ALLOCATION != '' || vars.BLACKSMITH_MIRI_ALLOCATION != '') &&
@@ -482,6 +593,17 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Configure Docker Hub mirror
+        shell: bash
+        run: |
+          config=/etc/docker/daemon.json
+          if sudo test -f "$config"; then
+            sudo cat "$config"
+          else
+            echo '{}'
+          fi | jq -e '."registry-mirrors" |= (["https://mirror.gcr.io"] + .)' > "$RUNNER_TEMP/daemon.json"
+          sudo install -D -m 0644 "$RUNNER_TEMP/daemon.json" "$config"
+          sudo systemctl restart docker
       - name: Build image
         run: docker build -t fallow:ci .
       - name: Run version
@@ -497,7 +619,7 @@ jobs:
           PINNED_VERSION="$(grep -m1 '^ARG FALLOW_VERSION=' Dockerfile | cut -d '=' -f2)"
           OUTPUT="$(docker run --rm fallow:ci --version)"
           echo "${OUTPUT}"
-          echo "${OUTPUT}" | grep -qF "${PINNED_VERSION}"
+          grep -qF "${PINNED_VERSION}" <<< "${OUTPUT}"
       - name: Check exit code propagation
         shell: bash
         run: |
@@ -506,8 +628,8 @@ jobs:
           mkdir -p "$tmp/dirty/src" "$tmp/clean/src"
           printf '%s\n' '{"name":"dirty","type":"module","main":"src/index.ts","dependencies":{},"devDependencies":{}}' > "$tmp/dirty/package.json"
           printf '%s\n' '{"name":"clean","type":"module","main":"src/index.ts","dependencies":{},"devDependencies":{}}' > "$tmp/clean/package.json"
-          printf '%s\n' 'export const entry = 1;' > "$tmp/dirty/src/index.ts"
-          printf '%s\n' 'export const unused = 1;' > "$tmp/dirty/src/unused.ts"
+          printf '%s\n' 'import { used } from "./helper"; export const entry = used;' > "$tmp/dirty/src/index.ts"
+          printf '%s\n' 'export const used = 1; export const unused = 2;' > "$tmp/dirty/src/helper.ts"
           printf '%s\n' 'export const entry = 1;' > "$tmp/clean/src/index.ts"
 
           set +e
@@ -528,8 +650,8 @@ jobs:
           mkdir -p "$tmp/dirty/src" "$tmp/clean/src"
           printf '%s\n' '{"name":"dirty","type":"module","main":"src/index.ts","dependencies":{},"devDependencies":{}}' > "$tmp/dirty/package.json"
           printf '%s\n' '{"name":"clean","type":"module","main":"src/index.ts","dependencies":{},"devDependencies":{}}' > "$tmp/clean/package.json"
-          printf '%s\n' 'export const entry = 1;' > "$tmp/dirty/src/index.ts"
-          printf '%s\n' 'export const unused = 1;' > "$tmp/dirty/src/unused.ts"
+          printf '%s\n' 'import { used } from "./helper"; export const entry = used;' > "$tmp/dirty/src/index.ts"
+          printf '%s\n' 'export const used = 1; export const unused = 2;' > "$tmp/dirty/src/helper.ts"
           printf '%s\n' 'export const entry = 1;' > "$tmp/clean/src/index.ts"
           cp examples/docker/compose.yaml "$tmp/dirty/compose.yaml"
           cp examples/docker/compose.yaml "$tmp/clean/compose.yaml"
@@ -547,12 +669,12 @@ jobs:
 
   # Check, Lint and contracts, and NAPI package share no step, so they run in
   # parallel, and each one ends with its own check for uncommitted changes.
-  # Check splits the nextest run over two jobs. The Blacksmith credit model in
+  # Check splits the nextest run over three jobs. The Blacksmith credit model in
   # scripts/select-heavy-runner.mjs reserves one Check job and Lint and
   # contracts, so only partition 1 and Lint and contracts may use the runner
   # that the heavy-runner step selects.
   check:
-    name: Check (${{ matrix.partition }}/2)
+    name: Check (${{ matrix.partition }}/4)
     needs: changes
     if: always() && !cancelled() && (needs.changes.outputs.rust == 'true' || (github.event_name == 'push' && needs.changes.outputs.main-full != 'false'))
     runs-on: ${{ matrix.partition == 1 && github.run_attempt == 1 && needs.changes.outputs.heavy-runner == 'blacksmith-4vcpu-ubuntu-2404' && 'blacksmith-4vcpu-ubuntu-2404' || 'ubuntu-26.04' }}
@@ -562,33 +684,38 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        partition: [1, 2]
+        partition: [1, 2, 3, 4]
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - uses: ./.github/actions/setup-rust
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '26'
 
       - name: Install type-aware sidecar dependencies
         run: npm ci --prefix tools/type-aware-sidecar --no-audit --no-fund --ignore-scripts
 
-      # The end-to-end mutation tests in fallow-api run the companion against
+      # The end-to-end mutation tests in fallow-mutation-runner run the companion against
       # Vitest from this install, and the bun-test runner against Bun.
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
-          bun-version: '1.x'
+          bun-version: '1.5.0'
           no-cache: true
 
       - name: Install mutation runner dependencies
         run: npm ci --prefix tools/mutation-runner --no-audit --no-fund --ignore-scripts
 
-      - uses: taiki-e/install-action@68a389c788b2cd04016ce8c80ee23b80d2ab3d68 # v2.88.1
+      - uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2.91.6
         with:
           tool: cargo-nextest
+
+      # The MCP tests sign a private installation of both executables.
+      # Building the unit test harness for a binary does not build the executable.
+      - name: Build extensions for the MCP tests
+        run: cargo build --locked --workspace --bin fallow-connect --bin fallow-coverage
 
       - name: Run tests
         # Benchmark targets exceed this job's timeout and are covered by the
@@ -596,12 +723,19 @@ jobs:
         # process, which spreads the large integration binaries over all
         # cores. It selects the same targets as `cargo test` with these flags;
         # neither runs doctests. The `ci` profile is in .config/nextest.toml.
-        # Each partition builds every test binary and runs half of the tests.
+        # Each partition builds every test binary and runs a third of the
+        # tests. The third partition adds a build that runs in parallel, and
+        # it cuts the test time of each job from a half to a third of the
+        # suite, about 48 CPU-minutes.
         # FALLOW_MUTATION_E2E_REQUIRED makes a missing runner dependency fail
         # the end-to-end mutation tests instead of a skip.
+        # scripts/hostile-host.sh runs the tests with a home folder that holds
+        # a fake runtime coverage add-on and a global Git hook that fails. A
+        # test that reads the host paths instead of its own then fails here,
+        # and not only on a developer machine.
         env:
           FALLOW_MUTATION_E2E_REQUIRED: '1'
-        run: cargo nextest run --profile ci --workspace --lib --bins --tests --examples --partition hash:${{ matrix.partition }}/2
+        run: bash scripts/hostile-host.sh -- cargo nextest run --profile ci --workspace --lib --bins --tests --examples --partition hash:${{ matrix.partition }}/4
 
       - name: Upload test report
         if: always()
@@ -622,14 +756,61 @@ jobs:
         # the `git diff --exit-code` step at the end of this job checks.
         run: npm run check:coverage-producers
 
-      # Partition 2 runs these tests and partition 1 runs the other two extra
-      # steps. Partition 1 took about 3 minutes longer when it ran all three.
+      - name: Check for uncommitted changes
+        run: git diff --exit-code
+
+  check-minimal-cli:
+    name: Minimal CLI and signed mutation
+    needs: changes
+    if: always() && !cancelled() && (needs.changes.outputs.rust == 'true' || (github.event_name == 'push' && needs.changes.outputs.main-full != 'false'))
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/setup-rust
+
+      - uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2.91.6
+        with:
+          tool: cargo-nextest
+
+      - name: Check the minimal CLI, signed mutation extension and optional command errors
+        env:
+          CARGO_BUILD_JOBS: 8
+        run: |
+          cargo build --locked -p fallow-mutation-runner --bin fallow-mutation
+          cargo build --locked -p fallow-cli --no-default-features --example mutation-extension-host
+          cargo nextest run --locked -p fallow-cli --test integration --run-ignored only --no-tests fail signed_mutation_extension_matches_builtin_plan
+          cargo check -p fallow-cli --no-default-features
+          cargo check -p fallow-coverage-runner --no-default-features --bin fallow-coverage
+          cargo test -p fallow-cli --no-default-features --lib --test integration optional_commands_explain_how_to_rebuild_before_any_io
+
+      - name: Check for uncommitted changes
+        run: git diff --exit-code
+
+  check-features:
+    name: Feature-gated checks
+    needs: changes
+    if: always() && !cancelled() && (needs.changes.outputs.rust == 'true' || (github.event_name == 'push' && needs.changes.outputs.main-full != 'false'))
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/setup-rust
+
       - name: Run runtime-coverage integration tests (feature-gated stub sidecar)
-        if: matrix.partition == 2
-        run: cargo test -p fallow-cli --features test-sidecar-key --test runtime_coverage_tests --test audit_brief_runtime_focus_tests
+        run: cargo test -p fallow-coverage-runner --features test-sidecar-key --test runtime_coverage_tests --test audit_brief_runtime_focus_tests --test wire
 
       - name: Run schema drift gate (feature-gated schema-emit binary)
-        if: matrix.partition == 1
         run: cargo test -p fallow-cli --features schema-emit --bin fallow-schema-emit
 
       - name: Check for uncommitted changes
@@ -653,13 +834,16 @@ jobs:
         with:
           components: clippy, rustfmt
 
-      - uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
           version: 11.25.0
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '26'
+
+      - name: Check normal dependency closures
+        run: npm run check:dep-closures
 
       - name: Install contract bundle dependencies
         run: cd editors/vscode && pnpm install --frozen-lockfile --ignore-scripts
@@ -705,7 +889,7 @@ jobs:
 
       - uses: ./.github/actions/setup-rust
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '26'
 
@@ -731,6 +915,14 @@ jobs:
       - name: Run NAPI smoke test
         run: cd crates/napi && npm test
 
+      - name: Compare CLI, MCP and Node reports
+        if: github.event_name == 'pull_request'
+        run: |
+          npm ci --prefix tools/type-aware-sidecar --no-audit --no-fund --ignore-scripts
+          cargo build --locked -p fallow-cli --bin fallow
+          export FALLOW_SURFACE_NODE_ADDON="$PWD/crates/napi"
+          cargo test --locked -p fallow-mcp --test integration surface_differential::reports:: -- --test-threads=4
+
       - name: Check for uncommitted changes
         run: git diff --exit-code
 
@@ -752,13 +944,14 @@ jobs:
         with:
           cache-key: drift
 
-      # The harness drives the MCP server as a separate binary and fails when
-      # it is missing, so build it before the test target. One invocation for
-      # both packages resolves one feature set, so the test step reuses every
-      # artifact. A separate `cargo build -p fallow-mcp` resolves fewer
-      # dependency features and builds a second copy of most of the tree.
-      - name: Build fallow-mcp
-        run: cargo build -p fallow-cli -p fallow-mcp --bin fallow-mcp --test drift
+      # The harness drives the MCP server and the language server as separate
+      # binaries and fails when one is missing, so build them before the test
+      # target. One invocation for the packages resolves one feature set, so
+      # the test step reuses every artifact. A separate `cargo build -p
+      # fallow-mcp` resolves fewer dependency features and builds a second
+      # copy of most of the tree.
+      - name: Build fallow-mcp and fallow-lsp
+        run: cargo build -p fallow-cli -p fallow-mcp -p fallow-lsp --bin fallow-mcp --bin fallow-lsp --test drift
 
       # Fixed seed: a failure on a pull request reproduces locally with the
       # same command. See docs/development/drift-contract.md.
@@ -766,6 +959,16 @@ jobs:
         env:
           FALLOW_DRIFT_CASES: '12'
         run: cargo test -p fallow-cli --test drift -- --include-ignored
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '26'
+
+      # The Rust tests of fallow-mcp use a stub, so only this step finds a
+      # published cargo-fallow whose reports the server refuses. It uses the
+      # fallow-mcp binary that this job builds.
+      - name: Run the Rust routes with the published cargo-fallow
+        run: node scripts/cargo-fallow-mcp-smoke.mjs target/debug/fallow-mcp
 
   windows-rust:
     name: Windows path and subprocess handling
@@ -776,7 +979,7 @@ jobs:
     runs-on: windows-latest
     # The suite plus the platform clippy pass takes around 14 minutes of real
     # work on a warm cache, so a 15-minute budget cancels the job during
-    # cache-save cleanup even though every step succeeded. The graph, api and
+    # cache-save cleanup even though every step succeeded. The graph, companion and
     # multicall test builds add more on top.
     timeout-minutes: 40
     permissions:
@@ -792,7 +995,10 @@ jobs:
         with:
           components: clippy
           shared-key: windows-debug
-      - uses: taiki-e/install-action@68a389c788b2cd04016ce8c80ee23b80d2ab3d68 # v2.88.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '26'
+      - uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2.91.6
         with:
           tool: cargo-nextest
       # One nextest run replaces ten `cargo test` calls. The calls had no
@@ -802,34 +1008,83 @@ jobs:
       #   - write confinement and the null device
       #   - report files sent to the null device
       #   - source and manifest symlink containment
+      #   - extract cache keys after case-only renames on NTFS
       #   - LSP diagnostic URI handling
       #   - MCP subprocess cleanup
       #   - CLI subprocess cleanup (the Windows Job Object test lives in
       #     fallow-process, so the old `-p fallow-cli` call selected no test)
-      #   - config and workspace diagnostic path handling (`--lib` only)
-      # The groups for fallow-graph, fallow-api and fallow-multicall run the
+      #   - file guards, config and workspace diagnostic paths (`--lib` only)
+      #   - plugin config paths and the other fallow-core unit tests
+      # The graph, companion and multicall groups run the
       # tests that hold Windows-only code: symlinked package sources, drive
       # prefixes, verbatim paths, `.exe` binary names and the missed probes
       # of the resolver file system.
-      # fallow-cli is in the package list for the null-device exit code tests.
+      # The code config worker tests compare short and verbatim root paths. They
+      # pass without a check when no JavaScript runtime is installed.
+      # One audit test runs the type-aware sidecar, which reads paths from the
+      # compiler.
+      # The process liveness tests also run here: only Windows keeps an ended
+      # process while a handle to it is open.
+      # The CLI command tree must also fit on a 1 MiB thread on Windows.
+      - name: Install type-aware sidecar dependencies
+        run: npm ci --prefix tools/type-aware-sidecar --no-audit --no-fund --ignore-scripts
       - name: Test Windows path and subprocess handling
         shell: bash
         run: >-
           cargo nextest run --profile ci
-          -p fallow-engine -p fallow-core -p fallow-lsp -p fallow-mcp
-          -p fallow-process -p fallow-cli -p fallow-config -p fallow-types
-          -p fallow-graph -p fallow-api -p fallow-multicall
+          -p fallow-engine -p fallow-extract -p fallow-core -p fallow-lsp -p fallow-mcp
+          -p fallow-process -p fallow-cli -p fallow-config -p fallow-types -p fallow-io
+          -p fallow-graph -p fallow-type-aware -p fallow-similar -p fallow-multicall
+          -p fallow-code-mode
           -E '(package(fallow-engine) & (test(changed_files::tests) | test(churn::tests) | test(repo_refs::tests) | test(write_guard::tests)))
+          | (package(fallow-engine) & test(base_worktree_registration::tests))
+          | (package(fallow-engine) & test(an_exited_owner_with_an_open_handle_is_dead))
+          | (package(fallow-engine) & test(programmatic::runtime::fix::commit::))
+          | (binary_id(fallow-cli::integration) & test(workspace_audit_type_aware_complete_ignores_outside_workspace_without_tsconfig))
+          | (package(fallow-cli) & kind(lib) & test(the_command_tree_builds_on_a_1_mib_stack))
           | (binary_id(fallow-cli::integration) & test(/^exit_code_tests::.*null_device/))
+          | (binary_id(fallow-cli::integration) & (test(regression_flag_scope_tests::file_only_commands_recover_their_own_baseline) | test(regression_flag_scope_tests::schema_two_recovery_from_another_directory)))
           | (package(fallow-core) & test(symlink))
+          | (package(fallow-core) & kind(lib))
+          | (binary_id(fallow-core::integration_test) & test(/^config_working_directory::/))
+          | (package(fallow-extract) & test(cache::model::))
           | (package(fallow-lsp) & test(windows_initialization_publishes_uri_safe_diagnostics))
           | (package(fallow-mcp) & test(completed_success_cleans_descendant_process_tree))
           | (package(fallow-process) & test(windows_job_object_terminates_descendants_without_taskkill_lookup))
-          | ((package(fallow-config) | package(fallow-types)) & kind(lib))
+          | (package(fallow-process) & (test(nested_managed_process_tree_terminates_inherited_child) | test(an_exited_process_with_an_open_handle_is_not_alive)))
+          | ((package(fallow-config) | package(fallow-types) | package(fallow-io)) & kind(lib))
           | (package(fallow-graph) & (test(package_source) | test(resolve_honors_) | test(static_dir_relative_path_safety)))
           | (package(fallow-graph) & test(missed_probes::tests))
-          | (package(fallow-api) & (test(protocol_path_accepts_windows_verbatim_paths_within_root) | test(discovery_only_accepts_a_sibling_file)))
+          | (package(fallow-graph) & test(tsconfig_scope::tests))
+          | (package(fallow-graph) & test(resolve::fallbacks::tests))
+          | (package(fallow-code-mode) & kind(lib))
+          | (package(fallow-type-aware) & test(protocol_path_accepts_windows_verbatim_paths_within_root))
+          | (package(fallow-similar) & test(discovery_only_accepts_a_sibling_file))
           | (binary_id(fallow-multicall::integration) & test(/^parity::/))'
+      # `shell: powershell` is Windows PowerShell 5.1. Its `>` operator writes
+      # UTF-16 with a byte order mark (#7399).
+      - name: Apply a fix plan that Windows PowerShell 5.1 wrote
+        shell: powershell
+        run: |
+          if ($PSVersionTable.PSVersion.Major -ne 5) { throw "Not Windows PowerShell 5: $($PSVersionTable.PSVersion)" }
+          if (-not (Test-Path target/debug/fallow.exe)) {
+            cargo build -p fallow-cli --bin fallow
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          $fallow = (Resolve-Path target/debug/fallow.exe).Path
+          $dir = Join-Path $env:RUNNER_TEMP 'plan-5.1'
+          New-Item -ItemType Directory -Path $dir | Out-Null
+          Set-Location $dir
+          Set-Content -Encoding Ascii package.json '{"name":"approval","main":"index.js","dependencies":{"unused-pkg":"1"}}'
+          Set-Content -Encoding Ascii index.js "import { used } from './lib.js'; console.log(used);"
+          Set-Content -Encoding Ascii lib.js "export const used = 1;`r`nexport const spare = 2;"
+          & $fallow fix --dry-run --format json --quiet > plan.json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $bytes = [IO.File]::ReadAllBytes((Join-Path $dir 'plan.json'))
+          if ($bytes[0] -ne 0xFF -or $bytes[1] -ne 0xFE) { throw 'The plan is not UTF-16 with a byte order mark' }
+          & $fallow fix --plan plan.json --format json --quiet
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ((Get-Content -Raw lib.js) -match 'export const spare') { throw 'The plan changed nothing' }
       - name: Upload test report
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -838,8 +1093,28 @@ jobs:
           path: target/nextest/ci/junit.xml
           if-no-files-found: ignore
           retention-days: 14
+
+  # The platform Clippy pass runs in parallel with the Windows nextest job so
+  # both finish in ~11 minutes instead of running serially for ~18 minutes.
+  windows-clippy:
+    name: Windows clippy
+    needs: changes
+    if: needs.changes.outputs.windows-rust == 'true' || (github.event_name == 'push' && needs.changes.outputs.main-full != 'false')
+    runs-on: windows-latest
+    timeout-minutes: 40
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-rust
+        with:
+          components: clippy
+          shared-key: windows-debug
+          save-if: 'false'
       - name: Clippy platform-specific paths
-        run: cargo clippy -p fallow-cli -p fallow-core -p fallow-engine -p fallow-lsp -p fallow-mcp -p fallow-graph -p fallow-api -p fallow-multicall -p fallow-config -p fallow-process -p fallow-types --all-targets -- -D warnings
+        run: cargo clippy -p fallow-cli -p fallow-code-mode -p fallow-connect -p fallow-coverage-runner -p fallow-core -p fallow-engine -p fallow-extract -p fallow-lsp -p fallow-mcp -p fallow-graph -p fallow-type-aware -p fallow-similar -p fallow-multicall -p fallow-mutation-runner -p fallow-config -p fallow-process -p fallow-output -p fallow-types -p fallow-io --all-targets -- -D warnings
 
   # The drift harness runs in its own Windows job, in parallel with the job
   # above. It has the same trigger, so a change that the job above tests also
@@ -866,13 +1141,13 @@ jobs:
         with:
           shared-key: windows-debug
           save-if: 'false'
-      # The drift harness builds git fixtures, spawns the CLI and the MCP
-      # server, and compares root-relative paths. A harness change must pass
-      # here on Windows before it merges.
-      # One invocation for both packages builds each crate once. See the
-      # Build fallow-mcp step of the drift job.
-      - name: Build fallow-mcp for the drift harness
-        run: cargo build -p fallow-cli -p fallow-mcp --bin fallow-mcp --test drift
+      # The drift harness builds git fixtures, spawns the CLI, the MCP server
+      # and the language server, and compares root-relative paths. A harness
+      # change must pass here on Windows before it merges.
+      # One invocation for the packages builds each crate once. See the
+      # Build fallow-mcp and fallow-lsp step of the drift job.
+      - name: Build fallow-mcp and fallow-lsp for the drift harness
+        run: cargo build -p fallow-cli -p fallow-mcp -p fallow-lsp --bin fallow-mcp --bin fallow-lsp --test drift
       - name: Test drift harness on Windows
         run: cargo test -p fallow-cli --test drift -- --include-ignored
 
@@ -891,15 +1166,20 @@ jobs:
       - uses: ./.github/actions/setup-rust
         with:
           cache-key: pr-windows-type-aware
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '26'
       - name: Test Windows npm launcher
         run: npm --prefix npm/fallow test
       - name: Test Windows child-process wiring
         run: node --test tools/type-aware-sidecar/test/windows-child-process.test.mjs
+      - name: Install type-aware sidecar dependencies
+        run: npm ci --prefix tools/type-aware-sidecar --no-audit --no-fund --ignore-scripts
+      # These checks compare resolved paths, and Windows uses other separators.
+      - name: Test Windows paths of hidden uses
+        run: node --test tools/type-aware-sidecar/test/unresolved-uses.test.mjs tools/type-aware-sidecar/test/build-output-uses.test.mjs
       - name: Test Rust type-aware transport
-        run: cargo test -p fallow-api type_aware::transport
+        run: cargo test -p fallow-type-aware type_aware::transport
       - name: Build current CLI binary
         run: cargo build -p fallow-cli --bin fallow
       - name: Run installed npm candidate against pinned Preact
@@ -921,15 +1201,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      # The companion can pin a skill change only after main contains it.
-      - name: Check out public base skill contract
-        if: github.event_name == 'pull_request'
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: ${{ github.repository }}
-          ref: ${{ github.event.pull_request.base.sha }}
-          path: .fallow-skills-base
-          persist-credentials: false
       # The released product contract lives in this repository. The companion
       # skills repo packages it for agent hosts and may add host interface
       # files plus the declared plugin frontmatter transform.
@@ -938,14 +1209,33 @@ jobs:
           repository: fallow-rs/fallow-skills
           path: .fallow-skills-src
           persist-credentials: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '26'
+      # Drift gives a warning only: the companion sync merges some minutes after
+      # a skill change lands on main, so a pull request cannot remove the drift.
+      # Release Validation runs the same check and fails on drift. A skill
+      # source that the check cannot read fails here, because the author of the
+      # change can correct it.
       - name: Check public skill matches the Fallow source contract
-        working-directory: ${{ github.event_name == 'pull_request' && '.fallow-skills-base' || '.' }}
         env:
           FALLOW_SKILLS_DIR: ${{ github.workspace }}/.fallow-skills-src
-        run: node scripts/vendor-skills.mjs --check
+        run: |
+          log="$RUNNER_TEMP/skills-contract.log"
+          status=0
+          node scripts/vendor-skills.mjs --check > "$log" 2>&1 || status=$?
+          cat "$log"
+          if [ "$status" -eq 0 ]; then exit 0; fi
+          # A crash of the script also exits 1, so drift needs its own last line.
+          if [ "$status" -ne 1 ] || [ "$(tail -n 1 "$log")" != "vendor-skills: result: drift" ]; then
+            message="The check could not run (exit $status). Read the error in the log of this step, then correct the skill source or the check."
+            echo "::error title=Public skills contract::$message"
+            printf '### Public skills contract: failed\n\n%s\n' "$message" >> "$GITHUB_STEP_SUMMARY"
+            exit "$status"
+          fi
+          message="The skill in this commit differs from the public companion in fallow-skills. The cause is a skill change in this commit, a change on main that waits for its sync, or a branch behind main. CI passes, but Release Validation fails until the companion matches. After a skill change merges into main, the Skills companion sync workflow opens the fallow-skills pull request. Without its credential, run node scripts/sync-skills-companion.mjs --pin with the merge commit, and publish its commit with the commands that it prints."
+          echo "::warning title=Public skills contract::$message"
+          printf '### Public skills contract: drift\n\n%s\n\nThe log of this step lists the files.\n' "$message" >> "$GITHUB_STEP_SUMMARY"
 
   doc:
     name: Documentation
@@ -971,7 +1261,7 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: crate-ci/typos@7f9d0819ca1c008ade73f4b41fa9d258d48f605b # v1
+      - uses: crate-ci/typos@530a344fe896d73d3051f14d9985d10463c95fba # v1
       - name: Hidden unicode
         run: python3 scripts/scan-hidden-unicode.py --mode committed
       - name: Hidden-unicode scanner self-test
@@ -980,11 +1270,18 @@ jobs:
         run: sh scripts/check-conflict-markers.sh
       - name: Merge-conflict marker check self-test
         run: bash scripts/test-check-conflict-markers.sh
+      - name: CI runner script self-tests
+        run: |
+          bash scripts/test-ci-add-swap.sh
+          bash scripts/test-ci-with-resource-log.sh
+          bash scripts/test-hostile-host.sh
 
   js-lint:
     name: JS Lint and Format
     runs-on: ubuntu-26.04
-    timeout-minutes: 5
+    # The job also runs the type-aware sidecar and mutation runner tests. On
+    # main it takes 3.5 to 5 minutes, so a 5-minute limit cancels a passing run.
+    timeout-minutes: 10
     permissions:
       contents: read
     steps:
@@ -1011,10 +1308,10 @@ jobs:
         uses: Hedde/trigger_tree@a7fdf6dff25c5c258fc877924f6e5fcb6898cd27 # v1.30.3
         with:
           min-score: "100"
-      - uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
           version: 11.25.0
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '26'
       - run: pnpm install --frozen-lockfile --ignore-scripts
@@ -1024,6 +1321,10 @@ jobs:
         run: npm run fmt:js:check
       - name: Narrator comment guard
         run: node scripts/check-comment-quality.mjs --all
+      - name: Host path reads
+        run: node scripts/check-host-reads.mjs
+      - name: Tsconfig option reads
+        run: node scripts/check-tsconfig-reads.mjs
       # check-temp-leaks.mjs fails a test step that leaves a `fallow-*`
       # folder in the system temp directory. A reused runner and a developer
       # machine keep such folders.
@@ -1046,10 +1347,20 @@ jobs:
         run: npm run check:emitted-versions
       - name: Install type-aware sidecar dependencies
         run: npm ci --prefix tools/type-aware-sidecar --no-audit --no-fund --ignore-scripts
+      # A sidecar test starts the sidecar under Bun and checks that it stops
+      # with an error that names Bun. FALLOW_REQUIRE_BUN makes a missing Bun
+      # fail that test instead of a skip.
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: '1.5.0'
+          no-cache: true
       - name: Type-aware sidecar tests
+        env:
+          FALLOW_REQUIRE_BUN: '1'
         run: node scripts/check-temp-leaks.mjs -- node --test tools/type-aware-sidecar/test/*.test.mjs
       - name: Type-aware sidecar tests (tsrs backend)
         env:
+          FALLOW_REQUIRE_BUN: '1'
           FALLOW_TYPE_AWARE_BACKEND: tsrs
         run: node scripts/check-temp-leaks.mjs -- node --test tools/type-aware-sidecar/test/*.test.mjs
       - name: Type-aware sidecar package check
@@ -1059,6 +1370,8 @@ jobs:
         run: npm ci --prefix tools/mutation-runner --no-audit --no-fund --ignore-scripts
       - name: Mutation runner tests
         run: node scripts/check-temp-leaks.mjs -- node --test tools/mutation-runner/test/*.test.mjs
+      - name: Code worker tests
+        run: node scripts/check-temp-leaks.mjs -- node --test tools/code-worker/test/*.test.mjs
       - name: Knowledge architecture
         run: npm run check:knowledge-architecture
       - name: Cross-repository telemetry documentation parity
@@ -1075,7 +1388,7 @@ jobs:
 
   # The JS Lint job runs the companion tests on the current Node.js 26 and
   # without Bun. This job runs them on the lowest Node.js and Bun versions
-  # that crates/api/mutation-runner-protocol.json declares, so that a range
+  # that crates/mutation-runner/mutation-runner-protocol.json declares, so that a range
   # floor that no longer works fails here.
   mutation-runner-floor:
     name: Mutation runner floor versions
@@ -1092,13 +1405,13 @@ jobs:
       - name: Read the runtime floors
         id: floor
         run: |
-          protocol=crates/api/mutation-runner-protocol.json
+          protocol=crates/mutation-runner/mutation-runner-protocol.json
           floor() { jq -er --arg name "$1" '.runners[] | select(.name == $name) | .min_version' "$protocol"; }
           node=$(floor node-test)
           bun=$(floor bun-test)
           echo "node=$node" >> "$GITHUB_OUTPUT"
           echo "bun=$bun" >> "$GITHUB_OUTPUT"
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: ${{ steps.floor.outputs.node }}
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
@@ -1129,11 +1442,11 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
           version: 11.25.0
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '26'
 
@@ -1142,6 +1455,11 @@ jobs:
 
       - name: Validate bundled Agent Skill
         run: npx --no-install intent validate npm/fallow/skills
+
+      # The npm wrappers and the Action load this bundle when node:crypto has
+      # no ML-DSA-65 support. The check rebuilds it from the pinned source.
+      - name: ML-DSA-65 verifier bundle drift
+        run: node scripts/bundle-mldsa-verifier.mjs --check
 
       - name: Check npm package contents
         run: |
@@ -1155,19 +1473,25 @@ jobs:
           # can use a local, version-matched $schema. Refs #3851.
           cp rule-pack-schema.json npm/fallow/rule-pack-schema.json
           diff rule-pack-schema.json npm/fallow/rule-pack-schema.json
-          npm pack --dry-run --json ./npm/fallow > /tmp/fallow-pack.json
-          node <<'NODE'
-          const fs = require('fs');
-          const [pack] = JSON.parse(fs.readFileSync('/tmp/fallow-pack.json', 'utf8'));
-          const files = new Set(pack.files.map((file) => file.path));
+          pack_dir=$(mktemp -d "$RUNNER_TEMP/fallow-pack.XXXXXXXX")
+          npm pack ./npm/fallow --pack-destination "$pack_dir"
+          tarball="$RUNNER_TEMP/fallow.tgz"
+          mv "$pack_dir"/fallow-*.tgz "$tarball"
+          node - "$tarball" <<'NODE'
+          const { execFileSync } = require('node:child_process');
+          const content = execFileSync('tar', ['-tzf', process.argv[2]], { encoding: 'utf8' });
+          const files = new Set(content.split('\n'));
           const required = [
             'package.json',
             'README.md',
             'skills/fallow/SKILL.md',
             'skills/fallow/references/cli-reference.md',
+            'skills/fallow/references/cli/audit.md',
+            'skills/fallow/references/cli/global-flags.md',
             'skills/fallow/references/gotchas.md',
             'skills/fallow/references/patterns.md',
             'skills/fallow/references/similar-code.md',
+            'skills/fallow/references/workflows.md',
             'skills/fallow-setup/SKILL.md',
             'skills/fallow-setup/agents/openai.yaml',
             'skills/fallow-setup/references/ci-gate.md',
@@ -1176,9 +1500,10 @@ jobs:
             'schema.json',
             'rule-pack-schema.json',
             'capabilities.json',
-            'issue-registry.json',
+            'rule-registry.json',
+            'scripts/vendor/ml-dsa65.bundle.js',
           ];
-          const missing = required.filter((file) => !files.has(file));
+          const missing = required.filter((file) => !files.has(`package/${file}`));
           if (missing.length > 0) {
             throw new Error(`npm package is missing expected files: ${missing.join(', ')}`);
           }
@@ -1193,23 +1518,15 @@ jobs:
       - name: Run npm wrapper unit tests
         run: npm --prefix npm/fallow test
 
+      - name: Run similar-code wrapper unit tests
+        run: npm --prefix npm/fallow-similar-code test
+
       - name: Smoke that no postinstall runs on install
-        # Phase 2 of RFC 868 will block postinstall hooks by default. fallow
-        # must not regress to depending on postinstall. Pack the candidate
-        # tarball and install with --ignore-scripts; confirm the bin wrappers
-        # land and the postinstall file is gone.
+        # The bin wrappers must work when npm disables lifecycle scripts.
         shell: bash
         run: |
           set -euo pipefail
-          mkdir -p /tmp/fallow-tarball
-          npm pack ./npm/fallow --pack-destination /tmp/fallow-tarball > /tmp/fallow-pack.log
-          shopt -s nullglob
-          tarballs=(/tmp/fallow-tarball/fallow-*.tgz)
-          if [ ${#tarballs[@]} -eq 0 ]; then
-            echo "::error::npm pack produced no tarball"
-            exit 1
-          fi
-          TARBALL="${tarballs[0]}"
+          TARBALL="$RUNNER_TEMP/fallow.tgz"
           mkdir -p /tmp/fallow-smoke && cd /tmp/fallow-smoke
           printf '%s' '{"name":"fallow-smoke","version":"0.0.0","private":true}' > package.json
           # Skip the optional platform-binary fetch: the smoke checks install
@@ -1251,6 +1568,30 @@ jobs:
           test -f node_modules/fallow/scripts/lazy-verify.js
           test -f node_modules/fallow/scripts/sentinel-path.js
           test -f node_modules/fallow/scripts/run-binary.js
+          test -f node_modules/fallow/scripts/vendor/ml-dsa65.bundle.js
+
+      # The last steps: they switch the job to the lowest Node.js release
+      # that the wrappers support. Node.js 22 has no ML-DSA-65 in
+      # node:crypto, so only the bundled verifier checks the
+      # release-signing test vector on this runtime.
+      - name: Read the wrapper Node.js floor
+        id: wrapper-floor
+        run: |
+          floor=$(jq -er '.engines.node' npm/fallow/package.json)
+          test "$floor" = "$(jq -er '.engines.node' npm/fallow-similar-code/package.json)"
+          [[ "$floor" =~ ^\>=([0-9]+)(\.([0-9]+))?(\.([0-9]+))?$ ]]
+          echo "node=${BASH_REMATCH[1]}.${BASH_REMATCH[3]:-0}.${BASH_REMATCH[5]:-0}" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ steps.wrapper-floor.outputs.node }}
+
+      - name: Check ML-DSA-65 on the lowest supported Node.js
+        env:
+          NODE_FLOOR: ${{ steps.wrapper-floor.outputs.node }}
+        run: |
+          test "$(node --version)" = "v$NODE_FLOOR"
+          node --test npm/fallow/scripts/verify-binary-mldsa-vector.test.js
+          node --test npm/fallow-similar-code/scripts/verify-binary-mldsa-vector.test.js
 
   action-current:
     name: Action with current binary
@@ -1261,16 +1602,15 @@ jobs:
     permissions:
       contents: read
     steps:
-      # The Action runs with auto-changed-since off, so no step reads git
-      # history and the default shallow checkout is enough.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 2
       # Share the debug CLI cache with self-analysis.
       - uses: ./.github/actions/setup-rust
         with:
           shared-key: debug-fallow-bin
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '26'
       - name: Build current fallow binary
@@ -1285,14 +1625,14 @@ jobs:
         id: current_action
         uses: ./
         env:
-          FALLOW_BIN: ${{ github.workspace }}/target/debug/fallow
-          FALLOW_SKIP_BINARY_VERIFY: "1"
+          # Keep the binary on PATH. The installer would put the npm release first.
+          FALLOW_INSTALL_DRY_RUN: "true"
         with:
           command: dead-code
           root: tests/fixtures/basic-project
           format: json
           annotations: false
-          fail-on-issues: false
+          findings-gate: false
           auto-changed-since: false
       - name: Verify current-binary JSON contract
         env:
@@ -1300,7 +1640,10 @@ jobs:
         run: |
           test -f "$RESULTS_PATH"
           jq empty "$RESULTS_PATH"
-          jq -e '.total_issues >= 0 and (.unused_files | type == "array")' "$RESULTS_PATH"
+          jq -e '.protocol_version == 1 and .schema_version == 1 and .summary.total_findings == (.findings | length) and .exit_code == 0' "$RESULTS_PATH"
+
+      - name: Test architecture, duplication, health, audit and the bare run
+        run: bash action/tests/current-binary.sh
 
   fallow-self-analyze:
     name: Fallow Self Analysis
@@ -1319,10 +1662,10 @@ jobs:
       - uses: ./.github/actions/setup-rust
         with:
           shared-key: debug-fallow-bin
-      - uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
           version: 11.25.0
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '26'
           cache: pnpm
@@ -1336,13 +1679,13 @@ jobs:
       - name: Health dogfood VS Code extension
         run: ./target/debug/fallow health --root editors/vscode --format json --quiet --score --targets --top 10 --report-only
       - name: Duplication dogfood VS Code extension
-        run: ./target/debug/fallow dupes --root editors/vscode --format json --quiet --top 10
+        run: ./target/debug/fallow duplication --root editors/vscode --format json --quiet --top 10
       - name: Dead-code dogfood npm wrapper package
         run: ./target/debug/fallow dead-code --root npm/fallow --format json --quiet
       - name: Health dogfood npm wrapper package
         run: ./target/debug/fallow health --root npm/fallow --format json --quiet --score --targets --top 10 --report-only
       - name: Duplication dogfood npm wrapper package
-        run: ./target/debug/fallow dupes --root npm/fallow --format json --quiet --top 10
+        run: ./target/debug/fallow duplication --root npm/fallow --format json --quiet --top 10
       - name: Audit dogfood smoke
         run: |
           base=HEAD
@@ -1378,10 +1721,10 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.github/actions/setup-rust
-      - uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
           version: 11.25.0
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '26'
           cache: pnpm
@@ -1419,10 +1762,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
           version: 11.25.0
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '26'
           cache: pnpm
@@ -1471,10 +1814,10 @@ jobs:
       - uses: ./.github/actions/setup-rust
         with:
           cache-key: vscode-target-${{ matrix.target }}
-      - uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
           version: 11.25.0
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '26'
           cache: pnpm
@@ -1585,6 +1928,90 @@ jobs:
       - name: Clippy
         run: cargo clippy --locked --manifest-path tools/similar-code-sidecar/Cargo.toml --target-dir target --all-targets -- -D warnings
 
+  # `tools/instrument` is a separate Cargo workspace and npm package. The job
+  # builds the addon with the dev profile, on Linux only.
+  instrument:
+    name: Instrument package
+    needs: changes
+    if: needs.changes.outputs.instrument == 'true' || (github.event_name == 'push' && needs.changes.outputs.main-full != 'false')
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    defaults:
+      run:
+        working-directory: tools/instrument
+    env:
+      # The rust cache saves the target directory of the repository root.
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/setup-rust
+        with:
+          components: clippy, rustfmt
+          cache-key: instrument
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '26'
+
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: '1.5.0'
+          no-cache: true
+
+      - uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2.91.6
+        with:
+          tool: cargo-deny
+
+      - name: Format
+        run: cargo fmt --all --check
+
+      - name: Clippy
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+
+      # Policy tests reserve `cargo test --workspace` for the Fallow workspace.
+      - name: Rust tests
+        run: cargo test --locked -p fallow-instrument-node -p fallow_wall_time
+
+      - name: Dependency policy
+        run: cargo deny --config ../../deny.toml check
+
+      # The tests compare the addon with the native build of
+      # `oxc-coverage-instrument`, which npm installs as an optional
+      # dependency. Do not add `--omit=optional`.
+      - name: Install npm dependencies
+        run: npm ci --ignore-scripts --no-audit --no-fund
+
+      - name: Build the addon
+        run: npm run build:debug -- -- --locked
+
+      - name: Generated loader and types are current
+        run: git add --intent-to-add index.js index.d.ts && git diff --exit-code -- index.js index.d.ts
+
+      - name: Node tests
+        run: npm test
+
+      - name: Bun smoke test
+        run: npm run test:bun
+
+      # Only the host addon is real. `release-instrument.yml` builds and tests
+      # all eight addons.
+      - name: Pack and test the tarballs
+        run: |
+          addons="$(mktemp -d)"
+          tarballs="$(mktemp -d)"
+          for platform in darwin-{arm64,x64} linux-{arm64,x64}-{gnu,musl} win32-{arm64,x64}-msvc; do
+            echo placeholder > "$addons/instrument.$platform.node"
+          done
+          cp instrument.linux-x64-gnu.node "$addons/"
+          version="$(node -p 'require("./package.json").version')-rc.0"
+          node scripts/pack.mjs --version "$version" --addons "$addons" --out "$tarballs"
+          node scripts/test-tarballs.mjs --tarballs "$tarballs" --platform linux-x64-gnu
+
   linux-keychain:
     name: Linux keychain
     needs: changes
@@ -1613,6 +2040,108 @@ jobs:
       - name: Run the credential store tests
         run: sh scripts/linux-keychain-test.sh
 
+  # A change to cached extraction or graph facts needs a new cache version.
+  # Without one, a warm run of the new binary reads facts that the old binary
+  # wrote. Only a comparison with the base can show this, so the job runs on
+  # pull requests only. See docs/development/quality-gates.md.
+  cache-replay:
+    name: Cache replay
+    needs: changes
+    if: github.event_name == 'pull_request' && needs.changes.outputs.cache-replay == 'true'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      # The merge base needs the history of both branches. The blob filter
+      # keeps the clone small, and Git fetches the blobs of the base commit
+      # when the script checks it out.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          filter: blob:none
+          persist-credentials: false
+
+      # The Check jobs save this cache on main. The job restores the Cargo
+      # registry and the dependency builds from it and never saves a cache.
+      - uses: ./.github/actions/setup-rust
+        with:
+          shared-key: check
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '26'
+
+      # vue-core installs its dependencies with pnpm.
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          version: 11.25.0
+
+      - name: Fetch the replay fixtures
+        run: node benchmarks/download-fixtures.mjs --only fastify,vue-core
+
+      - name: Find the merge base
+        id: merge-base
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        # A failed git command must fail this step, so the value has its
+        # own line.
+        run: |
+          sha=$(git merge-base HEAD "$BASE_SHA")
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+
+      # The script builds a debug binary of the merge base and of the head.
+      # It exits 1 on a STALE or ERROR line. IDENTICAL and NOT_REUSED pass.
+      - name: Replay the base caches with the head binary
+        env:
+          MERGE_BASE: ${{ steps.merge-base.outputs.sha }}
+        # Without pipefail, the exit code of tee hides a failed replay.
+        run: |
+          set -euo pipefail
+          mkdir -p target
+          node scripts/compare-binaries.mjs --cache-replay --base-ref "$MERGE_BASE" \
+            --project benchmarks/fixtures/real-world/fastify \
+            --project benchmarks/fixtures/real-world/vue-core \
+            --out-dir target/cache-replay 2>&1 | tee target/cache-replay.log
+
+      - name: Explain the failure
+        if: failure()
+        run: |
+          {
+            echo '### Cache replay failed'
+            echo
+            if grep -q -E '^STALE ' target/cache-replay.log 2>/dev/null; then
+              cat <<'EOF'
+          A warm run of the head binary on the caches of the merge base differs from a run without a cache.
+          When the change alters cached facts, set the cache version above the value on the base branch:
+
+          - `CACHE_VERSION` or `DUPLICATION_CACHE_VERSION` in `crates/extract/src/cache/types.rs`
+          - `GRAPH_CACHE_VERSION` in `crates/graph/src/cache/mod.rs`
+
+          The artifact `cache-replay` holds the diffs and the build logs.
+          EOF
+            else
+              echo 'The replay did not finish, or a run gave an error. This result says nothing about the cache version. Read the log of the failed step.'
+            fi
+            echo
+            echo '```text'
+            grep -E '^(STALE|ERROR) ' target/cache-replay.log 2>/dev/null || tail -n 40 target/cache-replay.log 2>/dev/null || echo 'The replay wrote no log.'
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the replay output
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: cache-replay
+          path: |
+            target/cache-replay
+            target/cache-replay.log
+            !target/cache-replay/bin
+          if-no-files-found: ignore
+          retention-days: 14
+
   test-gitlab-ci:
     name: Test GitLab CI scripts
     needs: changes
@@ -1637,7 +2166,7 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: taiki-e/install-action@68a389c788b2cd04016ce8c80ee23b80d2ab3d68 # v2.88.1
+      - uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2.91.6
         with:
           tool: cargo-audit
       - run: cargo audit
@@ -1652,13 +2181,17 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: EmbarkStudios/cargo-deny-action@3c6349835b2b7b196a839186cb8b78e02f7b5f25 # v2
+      - uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2.91.6
+        with:
+          tool: cargo-deny
+      - run: cargo deny check
 
   # cargo-fallow checks the Rust workspace: unused dependencies and files,
   # visibility, crate boundaries, complexity and duplication. The
   # configuration is under [workspace.metadata.fallow] in Cargo.toml. See
   # docs/development/quality-gates.md#rust-structure.
-  # The job has no path filter, so each pull request gets the growth check.
+  # Keep the required job present. Only proven unrelated PR inputs can skip
+  # analysis; all Rust changes still get the growth check.
   cargo-fallow:
     name: Rust Structure
     runs-on: ubuntu-26.04
@@ -1674,18 +2207,30 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        if: github.event_name == 'pull_request'
+        with:
+          node-version: '26'
+      - name: Detect Rust Structure inputs
+        id: structure-inputs
+        if: github.event_name == 'pull_request'
+        continue-on-error: true
+        run: node scripts/rust-structure-inputs.mjs
       # The action checks the signature and the checksum of the release
       # binary before it runs it. With `base: auto`, the run also enforces the
       # file-growth gate: a .rs file over 2000 lines must not grow. The action
       # fails the step when it cannot read the base commit. The "File length"
       # step of the "Fallow Self Analysis" job checks .mjs and .ts files.
       - name: Static checks
-        uses: fallow-rs/cargo-fallow@fdcf25ad021dd919c52c5c7ee5d285431e2865b3 # v0.3.0
+        if: always() && !cancelled() && (github.event_name != 'pull_request' || steps.structure-inputs.outcome != 'success' || steps.structure-inputs.outputs.scan != 'false')
+        uses: fallow-rs/cargo-fallow@90ee8f3eb9f89876eb50db114ac07030922c3bf6 # v0.8.0
         with:
           install: release
           baseline: cargo-fallow-baseline.json
           base: auto
           annotations: 'false'
+          format: json
+          sarif-output: when-needed
 
   zizmor:
     name: Actions Security
@@ -1697,7 +2242,7 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: false
       # Scope to repo's own workflows + composite action. tests/fixtures/ contains
@@ -1708,7 +2253,7 @@ jobs:
       - run: uvx zizmor@1.26.1 --config .github/zizmor.yml --min-confidence medium --format plain .github/ action.yml
 
   msrv:
-    name: MSRV (1.97)
+    name: MSRV (1.98)
     needs: changes
     if: needs.changes.outputs.rust == 'true' || (github.event_name == 'push' && needs.changes.outputs.main-full != 'false')
     runs-on: ubuntu-26.04
@@ -1716,22 +2261,22 @@ jobs:
     permissions:
       contents: read
     env:
-      RUSTUP_TOOLCHAIN: 1.97.0
+      RUSTUP_TOOLCHAIN: 1.98.0
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/setup-rust
         with:
-          toolchain: '1.97.0'
+          toolchain: '1.98.0'
           cache-key: msrv
-      # Cargo 1.97.0 does not retry spurious registry HTTP errors. Fetch with
+      # Cargo 1.98.0 does not retry spurious registry HTTP errors. Fetch with
       # patched Cargo, then keep the exact minimum compiler check offline.
       - name: Fetch locked dependencies with patched Cargo
         run: |
-          rustup toolchain install 1.97.1 --profile minimal --no-self-update
-          cargo +1.97.1 fetch --locked
+          rustup toolchain install 1.98.1 --profile minimal --no-self-update
+          cargo +1.98.1 fetch --locked
       - name: Verify published crate MSRV metadata
         run: |
-          cargo metadata --no-deps --format-version 1 | jq -e --arg msrv "1.97" '
+          cargo metadata --no-deps --format-version 1 | jq -e --arg msrv "1.98" '
             [.packages[]
               | select((.publish | type) == "null" or (.publish | length) > 0)
               | .rust_version]
@@ -1743,7 +2288,7 @@ jobs:
   miri:
     name: Miri
     needs: changes
-    # On pull requests, path-filtered to crates/{graph,extract,types,config}: catches
+    # On pull requests, path-filtered to crates/{graph,extract,types,io,config}: catches
     # contributor PRs that add tempdir / fs-IO tests without inheriting
     # #[cfg_attr(miri, ignore)] from sibling tests. On release pushes it always runs, so the
     # release commit has a Miri result. Release Validation does not run Miri.
@@ -1751,7 +2296,7 @@ jobs:
     if: always() && !cancelled() && (needs.changes.outputs.miri == 'true' || (github.event_name == 'push' && needs.changes.outputs.main-full != 'false'))
     # Rerun-failed-jobs can retain the selector output from attempt one.
     runs-on: ${{ github.run_attempt == 1 && needs.changes.outputs.miri-runner == 'blacksmith-4vcpu-ubuntu-2404' && 'blacksmith-4vcpu-ubuntu-2404' || 'ubuntu-26.04' }}
-    # 60, not 45: the fallow-extract step shares this budget with types+graph and
+    # 60, not 45: the fallow-extract step shares this budget with the other crates and
     # the React/JSX structural-extraction additions (larger ModuleInfo + per-file
     # JSX harvesting) grew the extract suite's interpreter runtime past the old
     # 45-min ceiling. cargo test passes fast; this is Miri-interpreter cost only.
@@ -1759,7 +2304,7 @@ jobs:
     permissions:
       contents: read
     env:
-      MIRI_TOOLCHAIN: nightly-2026-05-15
+      MIRI_TOOLCHAIN: nightly-2026-11-15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -1768,7 +2313,7 @@ jobs:
           rustup toolchain install "$MIRI_TOOLCHAIN" --component miri
           cargo +"$MIRI_TOOLCHAIN" miri setup
 
-      - uses: Swatinem/rust-cache@c8037a86dde8214a8310e9f54a8fc61ab362aa31 # v2
+      - uses: Swatinem/rust-cache@40880b8e0c0c94957362ab1608d2c2b424e2f026 # v2
         with:
           key: miri
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -1778,6 +2323,7 @@ jobs:
       - name: Build Miri test binaries
         run: |
           cargo +"$MIRI_TOOLCHAIN" miri test -p fallow-types --lib --tests --no-run
+          cargo +"$MIRI_TOOLCHAIN" miri test -p fallow-io --lib --tests --no-run
           cargo +"$MIRI_TOOLCHAIN" miri test -p fallow-graph --lib --tests --no-run
           cargo +"$MIRI_TOOLCHAIN" miri test -p fallow-extract --lib --tests --no-run
 
@@ -1801,14 +2347,15 @@ jobs:
       # from raw parts in a way Miri's Stacked Borrows flags as a benign
       # (still-experimental-rules) violation. Tree Borrows models the same
       # aliasing safety but accepts lightningcss's reconstructed-pointer pattern.
-      # types/graph stay on Stacked Borrows (default).
-      - name: Run Miri tests (fallow-types, fallow-graph, fallow-extract in parallel)
+      # The other crates use Stacked Borrows by default.
+      - name: Run Miri tests in parallel
         run: |
           set -u
-          graph_shard_1=(graph::cycles graph::reachability)
+          graph_shard_1=(graph::cycles graph::reachability graph::effective_exports graph::narrowing)
           graph_shard_2=(graph::re_exports graph::namespace_re_exports resolve::specifier)
-          graph_shard_3=()
-          for filter in "${graph_shard_1[@]}" "${graph_shard_2[@]}"; do graph_shard_3+=(--skip "$filter"); done
+          graph_shard_3=(resolve::fallbacks resolve::tests resolve::tsconfig_scope)
+          graph_shard_4=()
+          for filter in "${graph_shard_1[@]}" "${graph_shard_2[@]}" "${graph_shard_3[@]}"; do graph_shard_4+=(--skip "$filter"); done
           run_crate() {
             local crate="$1"
             local start="$SECONDS"
@@ -1816,6 +2363,9 @@ jobs:
             case "$crate" in
               fallow-types)
                 cargo +"$MIRI_TOOLCHAIN" miri test -p fallow-types --lib --tests -- --skip proptests || status=1
+                ;;
+              fallow-io)
+                cargo +"$MIRI_TOOLCHAIN" miri test -p fallow-io --lib --tests || status=1
                 ;;
               fallow-graph-1)
                 cargo +"$MIRI_TOOLCHAIN" miri test -p fallow-graph --lib --tests -- "${graph_shard_1[@]}" --skip proptests || status=1
@@ -1825,6 +2375,9 @@ jobs:
                 ;;
               fallow-graph-3)
                 cargo +"$MIRI_TOOLCHAIN" miri test -p fallow-graph --lib --tests -- "${graph_shard_3[@]}" --skip proptests || status=1
+                ;;
+              fallow-graph-4)
+                cargo +"$MIRI_TOOLCHAIN" miri test -p fallow-graph --lib --tests -- "${graph_shard_4[@]}" --skip proptests || status=1
                 ;;
               fallow-extract)
                 export MIRIFLAGS=-Zmiri-tree-borrows
@@ -1840,7 +2393,7 @@ jobs:
           }
           logs="$RUNNER_TEMP/miri"
           mkdir -p "$logs"
-          crates=(fallow-types fallow-graph-1 fallow-graph-2 fallow-graph-3 fallow-extract)
+          crates=(fallow-types fallow-io fallow-graph-1 fallow-graph-2 fallow-graph-3 fallow-graph-4 fallow-extract)
           pids=()
           # Stream each crate live with a prefix, so a run that hits the job
           # timeout still shows which test hung. The exit status goes to a file,
@@ -1875,24 +2428,24 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '26'
       - run: npm ci --ignore-scripts
-        working-directory: viz-frontend
+        working-directory: tools/viz-frontend
       - run: npm run lint
-        working-directory: viz-frontend
+        working-directory: tools/viz-frontend
       - run: npm run test
-        working-directory: viz-frontend
+        working-directory: tools/viz-frontend
       - run: npm run build
-        working-directory: viz-frontend
+        working-directory: tools/viz-frontend
       - name: Bundle drift
-        run: git diff --exit-code crates/cli/viz-assets
+        run: git diff --exit-code crates/viz/assets
 
   ci-ok:
     name: CI
     if: always()
-    needs: [changes, docker, check, check-lint, napi, drift, windows-rust, windows-drift, windows-type-aware, doc, typos, js-lint, npm-package, action-current, fallow-self-analyze, vscode, vscode-package-targets, vscode-target-host, zed, test-gitlab-ci, audit, deny, cargo-fallow, zizmor, msrv, miri, skills-vendor, viz-frontend, mutation-runner-floor, similar-code-sidecar, linux-keychain]
+    needs: [changes, docker, check, check-minimal-cli, check-features, check-lint, napi, drift, windows-rust, windows-clippy, windows-drift, windows-type-aware, doc, typos, js-lint, npm-package, action-current, fallow-self-analyze, vscode, vscode-package-targets, vscode-target-host, zed, test-gitlab-ci, audit, deny, cargo-fallow, zizmor, msrv, miri, skills-vendor, viz-frontend, mutation-runner-floor, similar-code-sidecar, instrument, linux-keychain, cache-replay]
     runs-on: ubuntu-26.04
     timeout-minutes: 5
     permissions: {}

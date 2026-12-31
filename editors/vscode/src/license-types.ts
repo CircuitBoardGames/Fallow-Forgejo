@@ -1,12 +1,11 @@
 /**
- * Types for `fallow license <sub> --format json` output. The license JSON
- * shape is not part of `docs/output-schema.json` (it is not a finding /
- * duplication type), so these stay hand-written, mirroring `fix-types.ts`.
+ * Types for `fallow license <sub> --format json` output, written by hand.
  *
- * Source of truth is `LicenseStatusJson` in
- * `crates/cli/src/license/mod.rs`. Keep `LicenseState` in lockstep with the
- * Rust `status_state` match arms; the vitest exhaustiveness guard in
- * `license-utils` fails when a state is added here without a label.
+ * Source of truth is `LicenseStatusOutput` in
+ * `crates/output/src/account_envelopes.rs`, which `docs/output-schema.json`
+ * also describes. Keep `LicenseState` in lockstep with the Rust enum; the exhaustive `switch` statements in
+ * `statusBar-model.ts` fail to compile when a state is added here without a
+ * label.
  */
 
 /**
@@ -59,16 +58,6 @@ export interface LicenseStatusJson {
    * so every non-optional field is safe to read.
    */
   readonly removed?: boolean;
-}
-
-/**
- * Structured JSON error envelope the CLI emits on stdout under `--format
- * json` (shared shape across fallow commands).
- */
-export interface LicenseErrorJson {
-  readonly error: true;
-  readonly message: string;
-  readonly exit_code: number;
 }
 
 /**

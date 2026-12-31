@@ -1,0 +1,43 @@
+{
+  "name": "security-production-env-ignored",
+  "files": {
+    ".fallowrc.json": "{\"production\":true}",
+    "package.json": "{}"
+  },
+  "env": {
+    "FALLOW_PRODUCTION": "false"
+  },
+  "inputs": {
+    "cli": {
+      "argv": [
+        "fallow",
+        "security"
+      ]
+    },
+    "lsp": {
+      "not_expressible": "The language server has no security command"
+    },
+    "vscode": {
+      "not_expressible": "The editor has no security input for the language server"
+    },
+    "node": {
+      "function": "security",
+      "options": {}
+    },
+    "api": {
+      "entry": "security"
+    },
+    "mcp": {
+      "tool": "security",
+      "params": {}
+    }
+  },
+  "expected": {
+    "surface": "<row>",
+    "command": "security",
+    "analyses.dead_code.production": {
+      "value": true,
+      "source": "config-file:production"
+    }
+  }
+}

@@ -11,9 +11,6 @@
 //! When a new publishable crate joins the workspace (or one is retired / marked
 //! `publish = false`) without updating that list, a release silently stops
 //! publishing at the first crate whose dependency is missing from the index.
-//! v2.103.0 hit exactly this: the new `fallow-output` / `fallow-engine` /
-//! `fallow-api` crates were absent from the list, so the chain broke right
-//! after `fallow-types` and the rest of the workspace never reached crates.io.
 //!
 //! This test fails loudly the moment the list and the publishable set diverge.
 
@@ -94,18 +91,51 @@ fn local_publishable_dependencies(
     manifest: &str,
     publishable: &BTreeSet<String>,
 ) -> BTreeSet<String> {
-    manifest
-        .lines()
-        .filter_map(|line| {
-            let trimmed = line.trim();
-            if !trimmed.starts_with("fallow-") {
-                return None;
+    let manifest = toml::from_str::<toml::Table>(manifest).expect("parse Cargo.toml");
+    let targets = manifest
+        .get("target")
+        .and_then(toml::Value::as_table)
+        .into_iter()
+        .flat_map(toml::Table::values)
+        .filter_map(toml::Value::as_table);
+    let mut dependencies = BTreeSet::new();
+    for table in std::iter::once(&manifest).chain(targets) {
+        for section in ["dependencies", "build-dependencies", "dev-dependencies"] {
+            let Some(entries) = table.get(section).and_then(toml::Value::as_table) else {
+                continue;
+            };
+            for (key, spec) in entries {
+                let name = spec
+                    .get("package")
+                    .and_then(toml::Value::as_str)
+                    .unwrap_or(key);
+                // Cargo can resolve the engine for core tests from crates.io
+                // if the requirement accepts the published 3.58.0 release. A
+                // release candidate publishes no crate, so it names its own
+                // version. A stable version must have the first form again.
+                if section == "dev-dependencies"
+                    && name == "fallow-engine"
+                    && spec
+                        .get("version")
+                        .and_then(toml::Value::as_str)
+                        .is_some_and(|version| {
+                            let workspace = env!("CARGO_PKG_VERSION");
+                            let candidate = workspace.contains("-rc.") && version == workspace;
+                            candidate
+                                || semver::VersionReq::parse(version)
+                                    .expect("valid engine version requirement")
+                                    .matches(&semver::Version::new(3, 58, 0))
+                        })
+                {
+                    continue;
+                }
+                if publishable.contains(name) {
+                    dependencies.insert(name.to_owned());
+                }
             }
-            let (name, _) = trimmed.split_once('=')?;
-            let name = name.trim();
-            publishable.contains(name).then(|| name.to_string())
-        })
-        .collect()
+        }
+    }
+    dependencies
 }
 
 #[test]
@@ -113,6 +143,18 @@ fn release_publish_list_matches_publishable_workspace_crates() {
     let root = repo_root();
     let listed = release_publish_list(&root);
     let publishable = publishable_crates(&root);
+    assert!(
+        listed.contains("fallow-coverage-runner"),
+        "publish the coverage extension"
+    );
+    assert!(
+        listed.contains("fallow-connect"),
+        "publish the interactive Connect extension"
+    );
+
+    for client in ["fallow-similar", "fallow-type-aware"] {
+        assert!(listed.contains(client), "publish {client}");
+    }
 
     assert!(
         !listed.is_empty(),
@@ -157,6 +199,12 @@ fn release_publish_list_orders_workspace_dependencies_first() {
             continue;
         };
         for dependency in local_publishable_dependencies(&manifest, &publishable) {
+            // A crate can name itself as a path-only dev-dependency to turn on
+            // a test feature. Cargo drops that entry at publish, so it sets no
+            // publish order.
+            if dependency == crate_name {
+                continue;
+            }
             let dependency_index = sequence
                 .iter()
                 .position(|name| name == &dependency)

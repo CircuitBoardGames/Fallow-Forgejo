@@ -10,7 +10,7 @@ use super::common::{create_config, fixture_path};
 fn flags_unused_react_prop_and_abstains_on_every_ladder_case() {
     let root = fixture_path("unused-react-prop");
     let config = create_config(root);
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    let results = crate::run(&config).expect("analysis should succeed");
 
     let flagged: Vec<(&str, &str)> = results
         .unused_component_props
@@ -103,7 +103,7 @@ fn flags_unused_react_prop_and_abstains_on_every_ladder_case() {
 fn inline_suppression_drops_react_prop_and_is_not_stale() {
     let root = fixture_path("unused-react-prop-suppress");
     let config = create_config(root);
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    let results = crate::run(&config).expect("analysis should succeed");
 
     assert!(
         results.unused_component_props.is_empty(),
@@ -119,8 +119,8 @@ fn inline_suppression_drops_react_prop_and_is_not_stale() {
         .stale_suppressions
         .iter()
         .filter_map(|s| match &s.origin {
-            fallow_types::results::SuppressionOrigin::Comment { issue_kind, .. } => {
-                issue_kind.as_deref()
+            fallow_types::results::SuppressionOrigin::Comment { finding_kind, .. } => {
+                finding_kind.as_deref()
             }
             fallow_types::results::SuppressionOrigin::JsdocTag { .. } => None,
         })
@@ -141,7 +141,7 @@ fn react_arm_is_dep_gated() {
     // component-name = file-stem shaped.
     let root = fixture_path("unused-component-prop");
     let config = create_config(root);
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    let results = crate::run(&config).expect("analysis should succeed");
     // Every finding's path is a `.vue` file (the React arm only emits `.jsx`/`.tsx`).
     for finding in &results.unused_component_props {
         let ext = finding
@@ -156,4 +156,33 @@ fn react_arm_is_dep_gated() {
             finding.prop.path
         );
     }
+}
+
+#[test]
+fn react_element_props_read_and_clone_element_abstain_component() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    std::fs::write(
+        root.join("package.json"),
+        r#"{"name":"app","private":true,"type":"module","main":"index.tsx","dependencies":{"react":"19"}}"#,
+    )
+    .expect("write package.json");
+    std::fs::write(
+        root.join("Card.tsx"),
+        "type Props = { label: string; tone?: string };\nexport const Card = ({ label }: Props) => <span>{label}</span>;\n",
+    )
+    .expect("write Card.tsx");
+    std::fs::write(
+        root.join("index.tsx"),
+        "import { cloneElement } from 'react';\nimport { Card } from './Card';\nconst el = <Card label='x' tone='red' />;\nconsole.log(cloneElement(el, { label: el.props.tone }));\n",
+    )
+    .expect("write index.tsx");
+
+    let config = create_config(root.to_path_buf());
+    let results = crate::run(&config).expect("analysis should succeed");
+    assert!(
+        results.unused_component_props.is_empty(),
+        "props inspected via el.props / cloneElement must not be flagged: {:?}",
+        results.unused_component_props
+    );
 }

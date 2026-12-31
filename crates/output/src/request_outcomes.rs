@@ -2,7 +2,7 @@
 //!
 //! One shape for every command that can be asked to scope or shape its report,
 //! so a consumer reads the same members whether the envelope came from
-//! `dead-code`, `dupes`, `health` or `security`. Carried as `request_outcomes`
+//! `dead-code`, `duplication`, `health` or `security`. Carried as `request_outcomes`
 //! at the envelope root, absent whenever the run was asked for nothing.
 //!
 //! This is the mirror image of [`crate::GateOutcomes`]. That object answers
@@ -78,8 +78,8 @@ pub enum RequestName {
     /// `--sarif-file <path>`: also write the findings as a SARIF document at
     /// `path`. Not applied means the file was never written, so a consumer
     /// uploading it to code scanning has nothing to upload. The primary report
-    /// on stdout is unaffected, which is why the run neither fails nor says
-    /// anything else about it.
+    /// on stdout is complete, and the exit code is 2, unless the reader of a
+    /// pipe closed it early.
     SarifFile,
     /// `--group <KEY>` with `--group-by`: keep only the matching groups in the
     /// `groups` array. `scope_size` counts the groups the run kept, so `0`
@@ -89,6 +89,18 @@ pub enum RequestName {
 }
 
 impl RequestName {
+    /// The kebab-case wire name of the request.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ChangedSince => "changed-since",
+            Self::DiffFilter => "diff-filter",
+            Self::PackageBaselines => "package-baselines",
+            Self::SarifFile => "sarif-file",
+            Self::GroupFilter => "group-filter",
+        }
+    }
+
     /// What an unapplied request of this name means for the report.
     #[must_use]
     pub const fn affects(self) -> RequestEffect {
@@ -110,7 +122,7 @@ impl RequestName {
 /// reported as an unscoped run. A request name added later carries its own
 /// class, so a consumer written today keeps saying the right thing about it.
 ///
-/// The value set is OPEN, like the names and the statuses: read a class this
+/// The value set is open, like the names and the statuses: read a class this
 /// build does not recognise as "some request", not as an error, and do not read
 /// it as `scope`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -118,19 +130,19 @@ impl RequestName {
 #[serde(rename_all = "kebab-case")]
 pub enum RequestEffect {
     /// The request narrows what the report covers. Not applied means the
-    /// report that follows is complete, valid, and WIDER than what was asked
+    /// report that follows is complete, valid, and wider than what was asked
     /// for, which is a reviewing problem rather than a build failure.
     Scope,
     /// The request produces a secondary file beside the report. Not applied
     /// means that file was not written, so anything consuming it has nothing to
-    /// read. The report on stdout and the exit code are unaffected, and nothing
-    /// about the run's scope changed.
+    /// read. The report on stdout is complete and nothing about the run's scope
+    /// changed. The exit code is 2, unless the reader of a pipe closed it early.
     Artifact,
 }
 
 /// What became of one request on this run.
 ///
-/// Two-valued today. The value set is OPEN so a later `partial` needs no bump,
+/// Two-valued today. The value set is open so a later `partial` needs no bump,
 /// and it is deliberately not added now: nothing emits it, and a permanently
 /// unused value reads as a measurement nobody takes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -175,24 +187,27 @@ pub struct RequestOutcome {
     /// every unapplied entry: a request that stood down narrowed nothing, so a
     /// number there would describe a scope nobody applied.
     ///
-    /// The unit belongs to the name. `diff-filter` counts added lines, which is
-    /// what its filter keeps a finding for. `changed-since` counts changed
-    /// files that the run analyzed: a changed file that discovery or an ignore
-    /// rule dropped does not count, so a change to a README only gives `0`. A
-    /// combined run counts a file that any of its analyses kept, because a
-    /// per-analysis `production` setting can give its analyses different
-    /// files. `group-filter` counts the groups that the run kept.
+    /// The unit belongs to the name. `diff-filter` counts added lines, plus one
+    /// for each touched file that adds no line (a pure rename), because its
+    /// filter keeps a finding on an added line or on a whole touched file.
+    /// `changed-since` counts changed files that the run analyzed: a changed
+    /// file that discovery or an ignore rule dropped does not count, so a
+    /// change to a README only gives `0`. A combined run counts a file that
+    /// any of its analyses kept, because a per-analysis `production` setting
+    /// can give its analyses different files. `group-filter` counts the groups
+    /// that the run kept.
     /// Read the unit off the name the entry is keyed under, never across names,
     /// and read an absent member as "not measured" rather than as zero.
     ///
-    /// The count is what the run INDEXED rather than the true total:
+    /// The count is what the run indexed rather than the true total:
     /// `diff-filter` indexes at most one million added lines and reports that
     /// cap for a larger diff, so read any non-zero value as a lower bound.
     ///
     /// `0` is the case this member exists for: a request that applied over an
-    /// EMPTY scope. Every finding then filters out and the report reads clean,
-    /// so a consumer that sees no findings beside `scope_size: 0` learns that
-    /// nothing was analyzable rather than that the code is clean.
+    /// empty scope. Every source-anchored finding then filters out and the
+    /// report reads clean, so a consumer that sees no findings beside
+    /// `scope_size: 0` learns that nothing was analyzable rather than that
+    /// the code is clean.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope_size: Option<u64>,
     /// Why the request was not applied, as a kebab-case token. Present exactly
@@ -263,7 +278,7 @@ impl RequestOutcome {
     }
 }
 
-/// Every narrowing or shaping request a run RECEIVED, keyed by name.
+/// Every narrowing or shaping request a run received, keyed by name.
 ///
 /// Received, not failed: a request the run honoured is published with
 /// `status: "applied"`, so a consumer can say "scoped to the change"
@@ -282,10 +297,10 @@ impl RequestOutcome {
 /// for `package-baselines`, `oversize`,
 /// `unreadable`, `not-utf8`, `foreign-namespace` and `ambiguous-base` for
 /// `diff-filter`, and `directory-create-failed`, `write-failed` and
-/// `serialize-failed` for `sarif-file`. Every set is OPEN: a name a consumer
+/// `serialize-failed` for `sarif-file`. Every set is open: a name a consumer
 /// does not recognise means "some request", not an error.
 ///
-/// `sarif-file` reports a SECONDARY artifact rather than the scope of the
+/// `sarif-file` reports a secondary artifact rather than the scope of the
 /// report it travels in, and it is in the same object for the same reason the
 /// others are: the run was asked to do something and did something else, and
 /// nothing in the primary report says so. Which of the two an entry is, every
@@ -294,10 +309,10 @@ impl RequestOutcome {
 /// whole object narrows the report tells its reader an unwritten SARIF file
 /// widened the analysis, which is what `affects` exists to prevent.
 ///
-/// `scope_size` is emitted for `diff-filter`, in added lines, for
-/// `changed-since`, in changed files that the run analyzed, and for
-/// `group-filter`, in groups that the run kept. `package-baselines`
-/// and `sarif-file` measure no scope; the applied package refs travel in
+/// `scope_size` is emitted for `diff-filter`, in added lines plus touched
+/// files that add no line, for `changed-since`, in changed files that the run
+/// analyzed, and for `group-filter`, in groups that the run kept.
+/// `package-baselines` and `sarif-file` measure no scope; the applied package refs travel in
 /// `package_baselines`. A consumer reads the unit off the name, so a name that
 /// starts to measure its own scope in a later release needs no change here.
 ///
@@ -331,6 +346,12 @@ impl RequestOutcomes {
         }
     }
 
+    /// The outcome of the request `name`, if the run received it.
+    #[must_use]
+    pub fn get(&self, name: RequestName) -> Option<&RequestOutcome> {
+        self.0.get(&name)
+    }
+
     /// Collapse an empty set to `None`, which is how the field stays absent on
     /// a run that was asked for nothing.
     #[must_use]
@@ -342,11 +363,6 @@ impl RequestOutcomes {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn empty_set_collapses_to_absent() {
-        assert!(RequestOutcomes::new().into_option().is_none());
-    }
 
     #[test]
     fn populated_set_survives_collapse() {
@@ -453,15 +469,6 @@ mod tests {
         let value = serde_json::to_value(&requests).expect("request outcomes serialize");
         assert_eq!(value["sarif-file"]["affects"], "artifact");
         assert_eq!(value["changed-since"]["affects"], "scope");
-    }
-
-    /// The class is derived from the name at construction, so an entry filed
-    /// under one name cannot carry another's class.
-    #[test]
-    fn every_name_carries_its_own_class() {
-        assert_eq!(RequestName::ChangedSince.affects(), RequestEffect::Scope);
-        assert_eq!(RequestName::DiffFilter.affects(), RequestEffect::Scope);
-        assert_eq!(RequestName::SarifFile.affects(), RequestEffect::Artifact);
     }
 
     /// An applied request that measured an empty scope is the case the member

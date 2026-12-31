@@ -1,8 +1,12 @@
 //! The text of the config entries that had no effect outside JSON and SARIF:
-//! the unmatched patterns (`ignoreFindings`, `ignoreDependencies`), the
+//! the unmatched patterns (`ignoreFindings`, `ignoreDependencies`,
+//! `circularDependencies.allow`, `ignoreExports`, `duplication.ignore`,
+//! `health.ignore`), the
 //! redundant entries (`entry`, `ignoreDependencies`, `ignorePatterns`), the
-//! `overrides` rules that cannot change a result, and the requested checks that
-//! did not run because their rule is off.
+//! `overrides` rules that cannot change a result, the `overrides[].files`
+//! globs that matched no file, the requested checks that did not run
+//! because their rule is off, and the workspace packages that look published
+//! but that `publicPackages` does not list.
 //!
 //! Every output reads the same `workspace_diagnostics[]` entries, and each
 //! format carries them in exactly one place:
@@ -11,6 +15,12 @@
 //! - Markdown, the job summary, the PR comment and the review summary body
 //!   have a Markdown section.
 //! - Every other format has a stderr note, so its stdout stays unchanged.
+//!
+//! The `fallow duplication` and `fallow health` runs state only their own
+//! `ignore` globs. JSON, the PR comment, the review summary body and the job
+//! summary carry them. Their SARIF and Markdown documents have no config
+//! section, so those formats get a stderr note, see
+//! [`print_section_stderr_notes`].
 //!
 //! A live run and `fallow report --from` use the same place for one format,
 //! so a re-render of a saved envelope states what the live run stated.
@@ -22,6 +32,7 @@
 
 use fallow_config::{OutputFormat, WorkspaceDiagnostic};
 use fallow_output::markdown_code_span;
+use fallow_types::workspace::short_rule_names;
 
 /// Replace each run of control characters and line separators with one space,
 /// so a config value stays on its line and cannot send a terminal escape code.
@@ -70,15 +81,48 @@ pub fn print_stderr_notes(diagnostics: &[WorkspaceDiagnostic], format: OutputFor
         return;
     }
     for note in stderr_notes(diagnostics) {
-        eprintln!("{note}");
+        errln!("{note}");
+    }
+}
+
+/// Whether `format` carries section-only config notes in its stdout document.
+#[must_use]
+pub const fn section_document_carries(format: OutputFormat) -> bool {
+    matches!(
+        format,
+        OutputFormat::Json
+            | OutputFormat::GithubSummary
+            | OutputFormat::PrCommentGithub
+            | OutputFormat::PrCommentGitlab
+            | OutputFormat::ReviewGithub
+            | OutputFormat::ReviewGitlab
+    )
+}
+
+/// Print the stderr notes of a duplication or health run, unless `format`
+/// carries the entries in its document or `quiet` is set. The SARIF and
+/// Markdown documents of these runs have no config section, so they get a
+/// note.
+pub fn print_section_stderr_notes(
+    diagnostics: &[WorkspaceDiagnostic],
+    format: OutputFormat,
+    quiet: bool,
+) {
+    if quiet || section_document_carries(format) {
+        return;
+    }
+    for note in stderr_notes(diagnostics) {
+        errln!("{note}");
     }
 }
 
 /// One note line per config setting with unmatched patterns, in the order
-/// `ignoreFindings`, `ignoreDependencies`, then one note line per config
+/// `ignoreFindings`, `ignoreDependencies`, `circularDependencies.allow`, then one note line per config
 /// setting with redundant entries, in the order `entry`,
 /// `ignoreDependencies`, `ignorePatterns`, then one note line per `overrides`
-/// rule that had no effect, then one note line per requested rule that is off.
+/// rule that had no effect, then one note line per `overrides[].files` glob
+/// that matched no file, then one note line per requested rule that is off,
+/// then one note line for the packages that look published.
 #[must_use]
 pub fn stderr_notes(diagnostics: &[WorkspaceDiagnostic]) -> Vec<String> {
     let patterns_of = |kind: &str| -> Vec<String> {
@@ -101,6 +145,39 @@ pub fn stderr_notes(diagnostics: &[WorkspaceDiagnostic]) -> Vec<String> {
             ("ignoreDependencies glob", "ignoreDependencies globs"),
             "matched no declared dependency this run",
             "globs match package names such as @scope/*; check for typos",
+        ),
+        (
+            "circular-dependencies-allow-unmatched",
+            (
+                "circularDependencies.allow entry",
+                "circularDependencies.allow entries",
+            ),
+            "matched no cycle this run",
+            "an entry lists the files of one cycle in import order; check the paths",
+        ),
+        (
+            "ignore-exports-file-unmatched",
+            ("ignoreExports file glob", "ignoreExports file globs"),
+            "matched no file this run",
+            "globs are project-root-relative; fix the glob or remove the rule",
+        ),
+        (
+            "ignore-exports-name-unmatched",
+            ("ignoreExports name", "ignoreExports names"),
+            "is not an export of its files this run",
+            "remove the name, or fix it if the export was renamed",
+        ),
+        (
+            "duplication-ignore-unmatched",
+            ("duplication.ignore glob", "duplication.ignore globs"),
+            "matched no file this run",
+            "globs are project-root-relative; check for typos",
+        ),
+        (
+            "health-ignore-unmatched",
+            ("health.ignore glob", "health.ignore globs"),
+            "matched no file this run",
+            "globs are project-root-relative; check for typos",
         ),
         (
             "entry-pattern-redundant",
@@ -134,14 +211,63 @@ pub fn stderr_notes(diagnostics: &[WorkspaceDiagnostic]) -> Vec<String> {
             "Note: override rule had no effect: {rule} for [{globs}] ({hint})."
         ))
     });
+    let override_glob_notes =
+        override_glob_groups(diagnostics)
+            .into_iter()
+            .map(|(hint, patterns)| {
+                let noun = if patterns.len() == 1 { "glob" } else { "globs" };
+                let patterns = patterns
+                    .iter()
+                    .map(|pattern| single_line(pattern))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!(
+                    "Note: overrides[].files {noun} matched no file this run: {patterns} ({hint})."
+                )
+            });
+    let threshold_notes = diagnostics
+        .iter()
+        .filter(|note| {
+            matches!(
+                note.kind,
+                fallow_config::WorkspaceDiagnosticKind::DuplicationThresholdSkipped
+            )
+        })
+        .map(|note| format!("Note: {}", single_line(&note.message)));
     let requested_notes = diagnostics.iter().filter_map(|diagnostic| {
-        let (rule, flag) = diagnostic.kind.requested_rule_off()?;
+        let (rule, flag, rules) = diagnostic.kind.requested_rule_off()?;
+        let flag = single_line(flag);
+        if rules.is_empty() {
+            return Some(format!(
+                "Note: {} is off in config, so {flag} did not check it. Set the rule to \"error\" \
+                 or \"warn\" to run this check.",
+                single_line(rule),
+            ));
+        }
         Some(format!(
-            "Note: {} is off in config, so {} did not check it. Set the rule to \"error\" or \
-             \"warn\" to run this check.",
-            single_line(rule),
-            single_line(flag),
+            "Note: each rule that {flag} can report is off in config ({}), so {flag} did not \
+             check them. Set a rule to \"error\" or \"warn\" to run its check.",
+            single_line(&short_rule_names(rules).join(", ")),
         ))
+    });
+    let candidates: Vec<String> = diagnostics
+        .iter()
+        .filter_map(|diagnostic| {
+            let (package, findings) = diagnostic.kind.public_package_candidate()?;
+            let noun = if findings == 1 { "finding" } else { "findings" };
+            Some(format!(
+                "{} ({findings} {noun} on the exports or members of its entry)",
+                single_line(package)
+            ))
+        })
+        .collect();
+    let candidate_note = (!candidates.is_empty()).then(|| {
+        format!(
+            "Note: these workspace packages look published, but publicPackages does not list \
+             them: {}. If a package is published, add it to publicPackages, so fallow treats its \
+             entry exports as public API.",
+            candidates.join(", ")
+        )
     });
     notes
         .into_iter()
@@ -161,8 +287,34 @@ pub fn stderr_notes(diagnostics: &[WorkspaceDiagnostic]) -> Vec<String> {
             ))
         })
         .chain(override_notes)
+        .chain(override_glob_notes)
+        .chain(threshold_notes)
         .chain(requested_notes)
+        .chain(candidate_note)
         .collect()
+}
+
+/// The `overrides[].files` globs that matched no file, grouped by their hint
+/// in the order of the first glob of each group.
+fn override_glob_groups(diagnostics: &[WorkspaceDiagnostic]) -> Vec<(&'static str, Vec<&str>)> {
+    let mut groups: Vec<(&'static str, Vec<&str>)> = Vec::new();
+    for diagnostic in diagnostics {
+        let Some((pattern, _, _, _)) = diagnostic.kind.unmatched_override_glob() else {
+            continue;
+        };
+        let Some(hint) = diagnostic.kind.unmatched_override_glob_hint() else {
+            continue;
+        };
+        match groups.iter_mut().find(|(known, _)| *known == hint) {
+            Some((_, patterns)) => {
+                if !patterns.contains(&pattern) {
+                    patterns.push(pattern);
+                }
+            }
+            None => groups.push((hint, vec![pattern])),
+        }
+    }
+    groups
 }
 
 /// The Markdown sections that list the unmatched patterns, the redundant
@@ -199,24 +351,18 @@ pub fn markdown_section(diagnostics: &[WorkspaceDiagnostic]) -> Option<String> {
             redundant.join("\n")
         ));
     }
-    let requested: Vec<String> = diagnostics
-        .iter()
-        .filter_map(|diagnostic| {
-            let (rule, flag) = diagnostic.kind.requested_rule_off()?;
-            Some(format!(
-                "- {} is off in config, so {} did not check it.",
-                markdown_value(rule),
-                markdown_value(flag),
-            ))
-        })
-        .collect();
-    if !requested.is_empty() {
-        sections.push(format!(
-            "\n## Requested checks that did not run\n\n{}\n\nSet each rule to \"error\" or \
-             \"warn\" to run the check.",
-            requested.join("\n")
-        ));
+    for note in diagnostics {
+        if matches!(
+            note.kind,
+            fallow_config::WorkspaceDiagnosticKind::DuplicationThresholdSkipped
+        ) {
+            sections.push(format!(
+                "\n## Duplication threshold\n\n{}",
+                markdown_value(&note.message)
+            ));
+        }
     }
+    sections.extend(requested_section(diagnostics));
     let overrides: Vec<String> = diagnostics
         .iter()
         .filter_map(|diagnostic| {
@@ -238,7 +384,82 @@ pub fn markdown_section(diagnostics: &[WorkspaceDiagnostic]) -> Option<String> {
             overrides.join("\n")
         ));
     }
+    let override_globs: Vec<String> = diagnostics
+        .iter()
+        .filter_map(|diagnostic| {
+            let (pattern, _, _, _) = diagnostic.kind.unmatched_override_glob()?;
+            let hint = diagnostic.kind.unmatched_override_glob_hint()?;
+            Some(format!("- {}: {hint}", markdown_value(pattern)))
+        })
+        .collect();
+    if !override_globs.is_empty() {
+        sections.push(format!(
+            "\n## Override globs that match no file\n\nThese `overrides[].files` globs \
+             matched no project file, so their override has no effect for them.\n\n{}",
+            override_globs.join("\n")
+        ));
+    }
+    sections.extend(candidate_section(diagnostics));
     (!sections.is_empty()).then(|| sections.join("\n"))
+}
+
+/// The Markdown section that lists the requested checks that did not run, or
+/// `None` when there are none.
+fn requested_section(diagnostics: &[WorkspaceDiagnostic]) -> Option<String> {
+    let requested: Vec<String> = diagnostics
+        .iter()
+        .filter_map(|diagnostic| {
+            let (rule, flag, rules) = diagnostic.kind.requested_rule_off()?;
+            let flag = markdown_value(flag);
+            if rules.is_empty() {
+                return Some(format!(
+                    "- {} is off in config, so {flag} did not check it.",
+                    markdown_value(rule),
+                ));
+            }
+            let rules: Vec<String> = short_rule_names(rules)
+                .iter()
+                .map(|rule| markdown_value(rule))
+                .collect();
+            Some(format!(
+                "- Each rule that {flag} can report is off in config ({}), so {flag} did not \
+                 check them.",
+                rules.join(", "),
+            ))
+        })
+        .collect();
+    (!requested.is_empty()).then(|| {
+        format!(
+            "\n## Requested checks that did not run\n\n{}\n\nSet each rule to \"error\" or \
+             \"warn\" to run the check.",
+            requested.join("\n")
+        )
+    })
+}
+
+/// The Markdown section that lists the workspace packages that look
+/// published, or `None` when there are none.
+fn candidate_section(diagnostics: &[WorkspaceDiagnostic]) -> Option<String> {
+    let candidates: Vec<String> = diagnostics
+        .iter()
+        .filter_map(|diagnostic| {
+            let (package, findings) = diagnostic.kind.public_package_candidate()?;
+            let noun = if findings == 1 { "finding" } else { "findings" };
+            Some(format!(
+                "- {}: {findings} {noun} on the exports or members of its entry",
+                markdown_value(package)
+            ))
+        })
+        .collect();
+    (!candidates.is_empty()).then(|| {
+        format!(
+            "\n## Packages that look published\n\nThese workspace packages are not private and \
+             have an entry field, but `publicPackages` does not list them. If a package is \
+             published, add it to `publicPackages`, so fallow treats its entry exports as public \
+             API.\n\n{}",
+            candidates.join("\n")
+        )
+    })
 }
 
 /// The config entries with no effect of a saved JSON envelope.
@@ -263,7 +484,9 @@ pub fn envelope_diagnostics(envelope: &serde_json::Value) -> Vec<WorkspaceDiagno
             .filter(|diagnostic| {
                 diagnostic.kind.unmatched_config_pattern().is_some()
                     || diagnostic.kind.ineffective_override().is_some()
+                    || diagnostic.kind.unmatched_override_glob().is_some()
                     || diagnostic.kind.requested_rule_off().is_some()
+                    || diagnostic.kind.public_package_candidate().is_some()
             });
         for diagnostic in entries {
             if !diagnostics
@@ -425,8 +648,8 @@ mod tests {
     #[test]
     fn override_rules_get_one_note_per_entry_after_the_other_notes() {
         let notes = stderr_notes(&[
-            override_entry("duplicate-exports", &["src/**", "lib/**"], "project-level"),
-            override_entry("unused-files", &["gen/**"], "base-rule-off"),
+            override_entry("duplicate-export", &["src/**", "lib/**"], "project-level"),
+            override_entry("unused-file", &["gen/**"], "base-rule-off"),
             glob("@typo/*"),
         ]);
         assert_eq!(
@@ -435,10 +658,10 @@ mod tests {
                 "Note: ignoreDependencies glob matched no declared dependency this run: @typo/* \
                  (globs match package names such as @scope/*; check for typos)."
                     .to_owned(),
-                "Note: override rule had no effect: duplicate-exports for [src/**, lib/**] \
+                "Note: override rule had no effect: duplicate-export for [src/**, lib/**] \
                  (project-level rule; add the file and export names to ignoreExports)."
                     .to_owned(),
-                "Note: override rule had no effect: unused-files for [gen/**] (the top-level \
+                "Note: override rule had no effect: unused-file for [gen/**] (the top-level \
                  rule is off, so the detector does not run; set the top-level rule on, then use \
                  an override to set off for the other files)."
                     .to_owned(),
@@ -472,7 +695,7 @@ mod tests {
 
     #[test]
     fn envelope_diagnostics_read_override_rules() {
-        let entry = override_entry("duplicate-exports", &["src/**"], "project-level");
+        let entry = override_entry("duplicate-export", &["src/**"], "project-level");
         let entries = serde_json::to_value([&entry, &entry]).expect("serialize diagnostics");
         let envelope = serde_json::json!({ "workspace_diagnostics": entries });
         let read = envelope_diagnostics(&envelope);
@@ -485,20 +708,21 @@ mod tests {
         diagnostic(WorkspaceDiagnosticKind::RequestedRuleOff {
             rule: rule.to_owned(),
             flag: flag.to_owned(),
+            rules: Vec::new(),
         })
     }
 
     #[test]
     fn requested_rules_get_one_note_per_entry_after_the_other_notes() {
         let notes = stderr_notes(&[
-            requested("unused-dependencies", "--unused-deps"),
-            override_entry("unused-files", &["gen/**"], "base-rule-off"),
+            requested("unused-dependency", "--only-rules unused-dependency"),
+            override_entry("unused-file", &["gen/**"], "base-rule-off"),
         ]);
         assert_eq!(notes.len(), 2, "{notes:?}");
         assert!(notes[0].starts_with("Note: override rule"), "{notes:?}");
         assert_eq!(
             notes[1],
-            "Note: unused-dependencies is off in config, so --unused-deps did not check it. Set \
+            "Note: unused-dependency is off in config, so --only-rules unused-dependency did not check it. Set \
              the rule to \"error\" or \"warn\" to run this check."
         );
     }
@@ -506,15 +730,18 @@ mod tests {
     #[test]
     fn markdown_lists_requested_rules_after_the_redundant_entries() {
         let mut diagnostics = redundant_entries();
-        diagnostics.push(requested("unused-dependencies", "--unused-deps"));
+        diagnostics.push(requested(
+            "unused-dependency",
+            "--only-rules unused-dependency",
+        ));
         let section = markdown_section(&diagnostics).expect("two sections");
         let redundant = section
             .find("## Redundant config entries")
             .expect("redundant section");
         let wanted = section
             .find(
-                "## Requested checks that did not run\n\n- `unused-dependencies` is off in \
-                 config, so `--unused-deps` did not check it.\n\nSet each rule to \"error\" or \
+                "## Requested checks that did not run\n\n- `unused-dependency` is off in \
+                 config, so `--only-rules unused-dependency` did not check it.\n\nSet each rule to \"error\" or \
                  \"warn\" to run the check.",
             )
             .expect("requested section");
@@ -623,7 +850,7 @@ mod tests {
 
     #[test]
     fn envelope_diagnostics_read_every_envelope_shape_once() {
-        let requested_entry = requested("unused-dependencies", "--unused-deps");
+        let requested_entry = requested("unused-dependency", "--only-rules unused-dependency");
         let saved = serde_json::json!({
             "workspace_diagnostics": [serde_json::to_value(&requested_entry).expect("entry")]
         });
@@ -659,5 +886,54 @@ mod tests {
             );
         }
         assert!(envelope_diagnostics(&serde_json::json!({})).is_empty());
+    }
+
+    fn candidate(package: &str, findings: u32) -> WorkspaceDiagnostic {
+        diagnostic(WorkspaceDiagnosticKind::PublicPackageCandidate {
+            package: package.to_owned(),
+            findings,
+        })
+    }
+
+    #[test]
+    fn packages_that_look_published_share_one_note_and_one_section() {
+        let entries = [candidate("@x/sdk", 227), candidate("@x/ui", 1)];
+        let notes = stderr_notes(&entries);
+        assert_eq!(
+            notes,
+            vec![
+                "Note: these workspace packages look published, but publicPackages does not list \
+                 them: @x/sdk (227 findings on the exports or members of its entry), @x/ui (1 \
+                 finding on the exports or members of its entry). If a package is published, add it to publicPackages, so fallow treats \
+                 its entry exports as public API."
+                    .to_owned()
+            ]
+        );
+        let section = markdown_section(&entries).expect("one section");
+        assert!(
+            section.contains(
+                "## Packages that look published\n\nThese workspace packages are not private"
+            ) && section.contains(
+                "- `@x/sdk`: 227 findings on the exports or members of its entry\n- `@x/ui`: 1 \
+                 finding on the exports or members of its entry"
+            ),
+            "{section}"
+        );
+    }
+
+    #[test]
+    fn a_saved_package_candidate_is_read_and_stays_on_its_line() {
+        let entry = candidate(HOSTILE, 3);
+        let envelope = serde_json::json!({ "dead_code": { "workspace_diagnostics": [&entry] } });
+        let read = envelope_diagnostics(&envelope);
+        assert_eq!(read.len(), 1);
+        assert_eq!(read[0].kind, entry.kind);
+        let notes = stderr_notes(&read);
+        assert!(!notes[0].contains(['\n', '\u{1b}']), "{notes:?}");
+        let section = markdown_section(&read).expect("one section");
+        assert!(
+            !section.lines().any(|line| line.starts_with("# injected")),
+            "{section}"
+        );
     }
 }

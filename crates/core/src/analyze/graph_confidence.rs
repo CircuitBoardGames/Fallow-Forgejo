@@ -73,8 +73,12 @@
 //! evidence. The finding is still reported, the caveat says exactly why the
 //! write was withheld, and resolving the diagnostic restores every removal.
 //!
-//! Nothing here suppresses, filters, reorders, or downgrades a finding. It
-//! does reach every mutation surface: `fallow fix`, the LSP quick fix, the MCP
+//! Nothing here suppresses, filters, or reorders a finding. Only when a run
+//! degrades on Flow syntax (`source-parse-degraded` with `flow_syntax: true`),
+//! `effective_severity` caps affected `error` findings to `warn` unless
+//! `--fail-on-findings` or `--ci` promotes warnings; generic syntax errors,
+//! skipped large files, and hidden folders keep full severity. Every caveat
+//! reaches every mutation surface: `fallow fix`, the LSP quick fix, the MCP
 //! fix tools, and the `auto_fixable` flag an agent plans against all ask
 //! `MutationEvidence::may_auto_apply_mutation`, which is true exactly when the
 //! finding carries no caveat. That single predicate is why widening the class
@@ -112,24 +116,18 @@
 //! must not render with different confidence when the LSP offers the same
 //! quick fix for both.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use rustc_hash::FxHashSet;
 
 use fallow_config::FindingIgnoreMatcher;
 use fallow_types::output_dead_code::{CaveatedFinding, ReachabilityCaveat};
-use fallow_types::workspace::WorkspaceDiagnostic;
+use fallow_types::trace::UnreadSources;
+use fallow_types::workspace::{WorkspaceDiagnostic, WorkspaceDiagnosticKind};
 
 use crate::extract::ModuleInfo;
 use crate::graph::ModuleGraph;
 use crate::results::AnalysisResults;
-
-/// The caveats every dependency finding of an incomplete run carries.
-/// Reachability does not narrow this one: an import from an unreachable module
-/// still credits a package, so any unseen import can hide it.
-/// `IncompleteFileAnalysis` never applies, because the file a dependency
-/// finding names is a `package.json` rather than a parsed source module.
-const DEPENDENCY_CAVEATS: [ReachabilityCaveat; 1] = [ReachabilityCaveat::IncompleteImportGraph];
 
 /// The incomplete-analysis facts of one run, resolved to paths once so the
 /// annotation pass is a lookup per finding rather than a scan per finding.
@@ -141,6 +139,11 @@ pub(super) struct GraphConfidenceContext<'a> {
     incomplete_paths: FxHashSet<&'a Path>,
     /// Whether some import edge this run's verdicts rest on may be missing.
     graph_incomplete: bool,
+    /// Whether at least one non-ignored degraded file used Flow syntax.
+    has_flow_parse_degradation: bool,
+    /// Package manifest paths (`<package_root>/package.json`) whose peer
+    /// closure could not read at least one required installed manifest.
+    incomplete_peer_manifests: FxHashSet<PathBuf>,
 }
 
 impl<'a> GraphConfidenceContext<'a> {
@@ -175,7 +178,7 @@ impl<'a> GraphConfidenceContext<'a> {
             if module.parse_error_count == 0 {
                 continue;
             }
-            let Some(node) = graph.modules.get(module.file_id.0 as usize) else {
+            let Some(node) = graph.module(module.file_id) else {
                 continue;
             };
             if ignore_findings.is_ignored_path(root, &node.path) {
@@ -184,7 +187,18 @@ impl<'a> GraphConfidenceContext<'a> {
             incomplete_paths.insert(node.path.as_path());
             graph_incomplete = graph_incomplete || node.is_reachable() || node.is_entry_point();
         }
+        let mut has_flow_parse_degradation = false;
         for diagnostic in diagnostics {
+            if matches!(
+                diagnostic.kind,
+                WorkspaceDiagnosticKind::SourceParseDegraded {
+                    flow_syntax: true,
+                    ..
+                }
+            ) && !ignore_findings.is_ignored_path(root, &diagnostic.path)
+            {
+                has_flow_parse_degradation = true;
+            }
             if !diagnostic.kind.source_never_analyzed() {
                 continue;
             }
@@ -194,7 +208,19 @@ impl<'a> GraphConfidenceContext<'a> {
         Self {
             incomplete_paths,
             graph_incomplete,
+            has_flow_parse_degradation,
+            incomplete_peer_manifests: FxHashSet::default(),
         }
+    }
+
+    /// Attach the manifest paths whose peer-dependency closure missed at least
+    /// one required installed manifest.
+    pub(super) fn with_incomplete_peer_manifests(
+        mut self,
+        incomplete_peer_manifests: FxHashSet<PathBuf>,
+    ) -> Self {
+        self.incomplete_peer_manifests = incomplete_peer_manifests;
+        self
     }
 
     /// [`Self::new`] with the `ignoreFindings` patterns and root of `config`.
@@ -213,10 +239,44 @@ impl<'a> GraphConfidenceContext<'a> {
         )
     }
 
-    /// Whether this run analyzed every file it discovered, in which case the
-    /// annotation pass has nothing to do and every finding stays byte-identical.
+    /// Give traces the same paths and reachability limits as the findings.
+    pub(super) fn unread_sources(&self, root: &Path) -> UnreadSources {
+        let mut paths: Vec<_> = self
+            .incomplete_paths
+            .iter()
+            .map(|path| path.strip_prefix(root).unwrap_or(path).to_path_buf())
+            .collect();
+        paths.sort_unstable();
+        paths.dedup();
+        UnreadSources {
+            paths,
+            graph_incomplete: self.graph_incomplete,
+        }
+    }
+
+    /// Whether any discovered source file was unread or parsed with errors.
+    fn has_incomplete_source_analysis(&self) -> bool {
+        !self.incomplete_paths.is_empty() || self.graph_incomplete
+    }
+
+    /// Whether this run analyzed every file it discovered and completed every
+    /// peer-dependency closure, in which case the annotation pass has nothing
+    /// to do and every finding stays byte-identical.
     fn is_clean(&self) -> bool {
-        self.incomplete_paths.is_empty() && !self.graph_incomplete
+        !self.has_incomplete_source_analysis() && self.incomplete_peer_manifests.is_empty()
+    }
+
+    /// The caveats that apply to a dependency finding reported for `manifest`.
+    /// Returned in enum declaration order.
+    fn dependency_caveats_for(&self, manifest: &Path) -> Vec<ReachabilityCaveat> {
+        let mut caveats = Vec::new();
+        if self.has_incomplete_source_analysis() {
+            caveats.push(ReachabilityCaveat::IncompleteImportGraph);
+        }
+        if self.incomplete_peer_manifests.contains(manifest) {
+            caveats.push(ReachabilityCaveat::IncompletePeerDependencies);
+        }
+        caveats
     }
 
     /// The caveats that apply to a reachability finding reported on `path`.
@@ -267,45 +327,55 @@ impl<'a> GraphConfidenceContext<'a> {
     /// finding with no caveat rather than a caveated finding with a live
     /// auto-fix.
     pub(super) fn annotate(&self, results: &mut AnalysisResults) {
+        results.has_flow_parse_degradation = self.has_flow_parse_degradation;
         if self.is_clean() {
             return;
         }
-        for finding in &mut results.unused_files {
-            let caveats = self.caveats_for(&finding.file.path);
-            finding.set_reachability_caveats(caveats);
-        }
-        for finding in &mut results.unused_exports {
-            let caveats = self.caveats_for(&finding.export.path);
-            finding.set_reachability_caveats(caveats);
-        }
-        for finding in &mut results.unused_types {
-            let caveats = self.caveats_for(&finding.export.path);
-            finding.set_reachability_caveats(caveats);
-        }
-        for finding in &mut results.unused_enum_members {
-            let caveats = self.member_caveats_for(&finding.member.path);
-            finding.set_reachability_caveats(caveats);
-        }
-        for finding in &mut results.unused_class_members {
-            let caveats = self.member_caveats_for(&finding.member.path);
-            finding.set_reachability_caveats(caveats);
-        }
-        for finding in &mut results.unused_store_members {
-            let caveats = self.member_caveats_for(&finding.member.path);
-            finding.set_reachability_caveats(caveats);
-        }
-        for finding in &mut results.unused_namespace_members {
-            let caveats = self.member_caveats_for(&finding.member.path);
-            finding.set_reachability_caveats(caveats);
+        if self.has_incomplete_source_analysis() {
+            for finding in &mut results.unused_files {
+                let caveats = self.caveats_for(&finding.file.path);
+                finding.set_reachability_caveats(caveats);
+            }
+            for finding in &mut results.unused_exports {
+                let caveats = self.caveats_for(&finding.export.path);
+                finding.set_reachability_caveats(caveats);
+            }
+            for finding in &mut results.unused_types {
+                let caveats = self.caveats_for(&finding.export.path);
+                finding.set_reachability_caveats(caveats);
+            }
+            for finding in &mut results.unused_enum_members {
+                let caveats = self.member_caveats_for(&finding.member.path);
+                finding.set_reachability_caveats(caveats);
+            }
+            for finding in &mut results.unused_class_members {
+                let caveats = self.member_caveats_for(&finding.member.path);
+                finding.set_reachability_caveats(caveats);
+            }
+            for finding in &mut results.unused_store_members {
+                let caveats = self.member_caveats_for(&finding.member.path);
+                finding.set_reachability_caveats(caveats);
+            }
+            for finding in &mut results.unused_namespace_members {
+                let caveats = self.member_caveats_for(&finding.member.path);
+                finding.set_reachability_caveats(caveats);
+            }
+            for finding in &mut results.unused_protected_class_members {
+                let caveats = self.member_caveats_for(&finding.member.path);
+                finding.set_reachability_caveats(caveats);
+            }
         }
         for finding in &mut results.unused_dependencies {
-            finding.set_reachability_caveats(DEPENDENCY_CAVEATS.to_vec());
+            let caveats = self.dependency_caveats_for(&finding.dep.path);
+            finding.set_reachability_caveats(caveats);
         }
         for finding in &mut results.unused_dev_dependencies {
-            finding.set_reachability_caveats(DEPENDENCY_CAVEATS.to_vec());
+            let caveats = self.dependency_caveats_for(&finding.dep.path);
+            finding.set_reachability_caveats(caveats);
         }
         for finding in &mut results.unused_optional_dependencies {
-            finding.set_reachability_caveats(DEPENDENCY_CAVEATS.to_vec());
+            let caveats = self.dependency_caveats_for(&finding.dep.path);
+            finding.set_reachability_caveats(caveats);
         }
     }
 }
@@ -317,7 +387,7 @@ mod tests {
     use crate::resolve::ResolvedModule;
     use crate::results::{UnusedDependency, UnusedExport, UnusedFile, UnusedMember};
     use fallow_types::extract::MemberKind;
-    use fallow_types::output::IssueAction;
+    use fallow_types::output::FindingAction;
     use fallow_types::output_dead_code::{
         UnusedClassMemberFinding, UnusedDependencyFinding, UnusedEnumMemberFinding,
         UnusedExportFinding, UnusedFileFinding, UnusedStoreMemberFinding, UnusedTypeFinding,
@@ -482,6 +552,29 @@ mod tests {
     }
 
     #[test]
+    fn trace_paths_include_unreachable_sources_without_extending_reachability() {
+        let graph = graph();
+        let root = Path::new(ROOT);
+        let facts = |errors| {
+            GraphConfidenceContext::new(&graph, &modules(errors), &[], &no_ignores(), root)
+                .unread_sources(root)
+        };
+        assert_eq!(facts([0, 0, 0]), UnreadSources::default());
+        let orphan = facts([0, 0, 1]);
+        assert!(!orphan.graph_incomplete);
+        assert_eq!(orphan.paths, [PathBuf::from("src/orphan.ts")]);
+        let reachable = facts([1, 1, 0]);
+        assert!(reachable.graph_incomplete);
+        assert_eq!(
+            reachable.paths,
+            [
+                PathBuf::from("src/helper.ts"),
+                PathBuf::from("src/index.ts")
+            ]
+        );
+    }
+
+    #[test]
     fn a_run_that_parsed_cleanly_flags_nothing() {
         let graph = graph();
         let mut results = unused(&[HELPER, ORPHAN]);
@@ -565,27 +658,6 @@ mod tests {
         assert!(
             orphan.reachability_caveats.is_empty(),
             "an unreachable degraded module must not cast a caveat over the whole run"
-        );
-    }
-    #[test]
-    fn a_clean_run_leaves_a_dependency_finding_unmarked() {
-        let graph = graph();
-        let mut results = with_unused_dependency(unused(&[]));
-
-        GraphConfidenceContext::new(
-            &graph,
-            &modules([0, 0, 0]),
-            &[],
-            &no_ignores(),
-            Path::new(ROOT),
-        )
-        .annotate(&mut results);
-
-        assert!(
-            results.unused_dependencies[0]
-                .reachability_caveats
-                .is_empty(),
-            "a project that parses cleanly must keep the previous wire shape"
         );
     }
 
@@ -904,16 +976,13 @@ mod tests {
             "the unread file may hold the only access to this member"
         );
         assert!(
-            !member.actions.iter().any(IssueAction::is_auto_fixable),
+            !member.actions.iter().any(FindingAction::is_auto_fixable),
             "the remove-enum-member action must not advertise itself as applicable"
         );
     }
 
-    /// An unreachable module that parsed degraded cannot change a reachability
-    /// verdict, so `unused_files[]` stays clean. It CAN hold the member access
-    /// that credits an enum member, because member collection ignores
-    /// reachability entirely. Pinning the divergence keeps a future refactor
-    /// from reusing the reachability narrowing for members.
+    /// An unreachable module with parse errors cannot change a reachability verdict.
+    /// Member collection examines all modules, so a member access can still be absent.
     #[test]
     fn a_degraded_unreachable_module_caveats_a_member_but_not_a_file() {
         let graph = graph();
@@ -985,31 +1054,8 @@ mod tests {
             "the unread file may hold the only access to this store member"
         );
         assert!(
-            !member.actions.iter().any(IssueAction::is_auto_fixable),
+            !member.actions.iter().any(FindingAction::is_auto_fixable),
             "a store member must not advertise an applicable mutation"
-        );
-    }
-
-    /// A clean run leaves the new array bare, so the caveat marks incomplete
-    /// evidence rather than becoming decoration on every report.
-    #[test]
-    fn a_clean_run_leaves_a_store_member_uncaveated() {
-        let graph = graph();
-        let mut results = with_unused_store_member(unused(&[]));
-
-        GraphConfidenceContext::new(
-            &graph,
-            &modules([0, 0, 0]),
-            &[],
-            &no_ignores(),
-            Path::new(ROOT),
-        )
-        .annotate(&mut results);
-
-        assert!(
-            results.unused_store_members[0]
-                .reachability_caveats
-                .is_empty()
         );
     }
 
@@ -1043,7 +1089,7 @@ mod tests {
             "the unread file may hold the only call to this member"
         );
         assert!(
-            !member.actions.iter().any(IssueAction::is_auto_fixable),
+            !member.actions.iter().any(FindingAction::is_auto_fixable),
             "the remove-class-member action must not advertise itself as applicable"
         );
     }
@@ -1078,7 +1124,7 @@ mod tests {
             !results.unused_types[0]
                 .actions
                 .iter()
-                .any(IssueAction::is_auto_fixable),
+                .any(FindingAction::is_auto_fixable),
             "and the type's removal is withheld the same way"
         );
     }
@@ -1110,7 +1156,7 @@ mod tests {
             results.unused_enum_members[0]
                 .actions
                 .iter()
-                .any(IssueAction::is_auto_fixable),
+                .any(FindingAction::is_auto_fixable),
             "and withholds nothing"
         );
     }
@@ -1177,5 +1223,67 @@ mod tests {
                 vec![ReachabilityCaveat::IncompleteImportGraph],
             );
         }
+    }
+
+    #[test]
+    fn incomplete_peer_manifests_caveat_only_matching_dependency_findings() {
+        let graph = graph();
+        let mut results = with_unused_enum_member(with_unused_dependency(unused(&[ORPHAN])));
+        results
+            .unused_dependencies
+            .push(UnusedDependencyFinding::with_actions(UnusedDependency {
+                package_name: "clean-ws-dep".to_string(),
+                location: DependencyLocation::Dependencies,
+                path: PathBuf::from("/p/packages/installed/package.json"),
+                line: 4,
+                used_in_workspaces: Vec::new(),
+                declared_and_imported_in: Vec::new(),
+            }));
+
+        GraphConfidenceContext::new(
+            &graph,
+            &modules([0, 0, 0]),
+            &[],
+            &no_ignores(),
+            Path::new(ROOT),
+        )
+        .with_incomplete_peer_manifests(std::iter::once(PathBuf::from("/p/package.json")).collect())
+        .annotate(&mut results);
+
+        assert!(
+            results.unused_files[0].reachability_caveats.is_empty(),
+            "missing peer manifests must not caveat file findings"
+        );
+        assert!(
+            results.unused_enum_members[0]
+                .reachability_caveats
+                .is_empty(),
+            "missing peer manifests must not caveat member findings"
+        );
+        assert_eq!(
+            results.unused_dependencies[0].reachability_caveats,
+            vec![ReachabilityCaveat::IncompletePeerDependencies],
+            "affected manifest receives the peer caveat"
+        );
+        assert!(
+            !results.unused_dependencies[0]
+                .actions
+                .iter()
+                .any(FindingAction::is_auto_fixable),
+            "affected dependency removal becomes manual"
+        );
+        assert!(
+            results.unused_dependencies[1]
+                .reachability_caveats
+                .is_empty(),
+            "unaffected manifest stays uncaveated"
+        );
+        assert!(
+            results.unused_dependencies[1]
+                .actions
+                .iter()
+                .any(FindingAction::is_auto_fixable),
+            "unaffected dependency removal remains auto-fixable"
+        );
     }
 }

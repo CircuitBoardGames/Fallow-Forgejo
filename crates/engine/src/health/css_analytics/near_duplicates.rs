@@ -1,4 +1,5 @@
 use super::*;
+use fallow_types::sort_rows;
 
 const NEAR_DUPLICATE_COLOR_DISTANCE: f64 = 2.0;
 const NEAR_DUPLICATE_LENGTH_DISTANCE_PX: f64 = 0.5;
@@ -88,7 +89,7 @@ pub(super) fn scan_near_duplicate_theme_tokens(
     if input.tokens.theme_token_definers.is_empty() || !project_uses_tailwind(&input.config.root) {
         return Vec::new();
     }
-    if project_uses_tailwind_plugin(input.tokens.any_plugin_directive, &input.config.root) {
+    if input.tokens.has_opaque_theme_reader {
         return Vec::new();
     }
 
@@ -106,7 +107,8 @@ pub(super) fn scan_near_duplicate_theme_tokens(
         {
             continue;
         }
-        let nearest = find_nearest_duplicate_theme_token(candidate, &candidates, changed.is_some());
+        let nearest =
+            find_nearest_duplicate_theme_token(candidate, &candidates, changed, input.config);
 
         let Some((nearest, distance)) = nearest else {
             continue;
@@ -131,7 +133,7 @@ pub(super) fn scan_near_duplicate_theme_tokens(
             nearest_token,
         });
     }
-    out.sort_by(|a, b| {
+    sort_rows(&mut out, |a, b| {
         a.path
             .cmp(&b.path)
             .then_with(|| a.line.cmp(&b.line))
@@ -145,7 +147,7 @@ pub(super) struct NearDuplicateCssInJsTokenScanInput<'a> {
     pub(super) config: &'a ResolvedConfig,
     pub(super) changed_files: Option<&'a rustc_hash::FxHashSet<std::path::PathBuf>>,
     pub(super) output_changed_files: Option<&'a rustc_hash::FxHashSet<std::path::PathBuf>>,
-    pub(super) ws_roots: Option<&'a [std::path::PathBuf]>,
+    pub(super) ws_roots: Option<&'a crate::workspace_scope::WorkspaceScope>,
     pub(super) summary: &'a mut fallow_output::CssAnalyticsSummary,
     pub(super) css_in_js_definers: Option<&'a CssInJsDefiners>,
 }
@@ -175,7 +177,8 @@ pub(super) fn scan_near_duplicate_css_in_js_tokens(
         let Some((nearest, distance)) = find_nearest_duplicate_theme_token(
             candidate,
             &candidates,
-            input.output_changed_files.is_some(),
+            input.output_changed_files,
+            input.config,
         ) else {
             continue;
         };
@@ -198,7 +201,7 @@ pub(super) fn scan_near_duplicate_css_in_js_tokens(
             nearest_token,
         });
     }
-    out.sort_by(|a, b| {
+    sort_rows(&mut out, |a, b| {
         a.path
             .cmp(&b.path)
             .then_with(|| a.line.cmp(&b.line))
@@ -480,14 +483,18 @@ pub(super) fn comparable_theme_token_candidates(
 fn find_nearest_duplicate_theme_token<'a>(
     candidate: &'a ComparableThemeTokenCandidate,
     candidates: &'a [ComparableThemeTokenCandidate],
-    include_later_tokens: bool,
+    output_changed_files: Option<&rustc_hash::FxHashSet<std::path::PathBuf>>,
+    config: &ResolvedConfig,
 ) -> Option<(&'a ComparableThemeTokenCandidate, f64)> {
     candidates
         .iter()
         .filter(|other| other.token != candidate.token)
         .filter(|other| other.namespace == candidate.namespace)
         .filter(|other| {
-            include_later_tokens || theme_token_sort_key(other) < theme_token_sort_key(candidate)
+            theme_token_sort_key(other) < theme_token_sort_key(candidate)
+                || output_changed_files.is_some_and(|changed| {
+                    !css_output_path_in_changed_scope(&other.path, config, changed)
+                })
         })
         .filter(|other| {
             !theme_token_names_are_deliberate_pair(

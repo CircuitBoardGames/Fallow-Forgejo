@@ -2,6 +2,18 @@
 
 use std::path::{Path, PathBuf};
 
+/// Syntax that a plugin selects for a Markdown page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum MarkdownDialect {
+    /// Vue scripts in `<script>` and `<script setup>` blocks.
+    VueScriptBlocks,
+    /// Top-level MDX import and export statements.
+    Mdx,
+}
+
+/// Maximum size of a Markdown source in bytes.
+pub const MAX_MARKDOWN_BYTES: u64 = 1024 * 1024;
+
 /// A discovered source file on disk.
 ///
 /// # Examples
@@ -26,6 +38,59 @@ pub struct DiscoveredFile {
     pub path: PathBuf,
     /// File size in bytes (for sorting largest-first).
     pub size_bytes: u64,
+}
+
+/// Symlink canonicalization state recorded during source discovery.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum DiscoveredSymlinks {
+    /// Exact symlink targets were not recorded (default for direct callers
+    /// or filesystems that omit directory entry types).
+    #[default]
+    Unknown,
+    /// Every discovered source symlink has its `(link_path, canonical_target)`
+    /// pair recorded; an empty list means no discovered source file was a symlink.
+    Known(Vec<(PathBuf, PathBuf)>),
+}
+
+impl DiscoveredSymlinks {
+    /// Start an empty exact symlink tracker for a fresh filesystem walk.
+    #[must_use]
+    pub const fn empty_known() -> Self {
+        Self::Known(Vec::new())
+    }
+
+    /// Record one discovered source symlink and its canonical target.
+    pub fn record(&mut self, link_path: PathBuf, canonical_target: PathBuf) {
+        if let Self::Known(targets) = self {
+            targets.push((link_path, canonical_target));
+        }
+    }
+
+    /// Fall back to `Unknown` when entry file types are unavailable.
+    pub fn mark_unknown(&mut self) {
+        *self = Self::Unknown;
+    }
+
+    /// Merge another worker's symlink state into this one.
+    pub fn merge(&mut self, other: Self) {
+        match (self, other) {
+            (Self::Known(dst), Self::Known(mut src)) => dst.append(&mut src),
+            (dst, _) => *dst = Self::Unknown,
+        }
+    }
+
+    /// Sort recorded symlink pairs deterministically by link path.
+    pub fn sort(&mut self) {
+        if let Self::Known(targets) = self {
+            targets.sort_unstable();
+        }
+    }
+
+    /// Whether any source file may be a symlink.
+    #[must_use]
+    pub const fn has_symlinks(&self) -> bool {
+        !matches!(self, Self::Known(targets) if targets.is_empty())
+    }
 }
 
 /// Compact file identifier.
@@ -67,8 +132,21 @@ impl StableFileKey {
     /// Build a stable key from an absolute path and the analysis root.
     #[must_use]
     pub fn from_root_relative(root: &Path, path: &Path) -> Self {
-        let relative = path.strip_prefix(root).unwrap_or(path);
+        let relative = crate::strip_path_prefix(path, root).unwrap_or(path);
         Self(normalize_path(relative))
+    }
+
+    /// Build a key that is different for each file of the current host.
+    ///
+    /// On Unix a backslash is part of a file name, so `a\b.ts` and `a/b.ts`
+    /// are two files. The other constructors give both the same key, so that a
+    /// finding has one identity on each platform. A cache that stays on its
+    /// host must keep the two files apart, and uses this key.
+    #[must_use]
+    pub fn host_exact(root: &Path, path: &Path) -> Self {
+        Self(host_path_text(
+            crate::strip_path_prefix(path, root).unwrap_or(path),
+        ))
     }
 
     /// Build a stable key from an already-root-relative path.
@@ -81,6 +159,17 @@ impl StableFileKey {
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
+    }
+}
+
+/// The text of `path` with forward slashes as separators. Only Windows uses a
+/// backslash as a separator, so a backslash stays on the other hosts.
+#[must_use]
+pub fn host_path_text(path: &Path) -> String {
+    if cfg!(windows) {
+        normalize_path(path)
+    } else {
+        path.to_string_lossy().into_owned()
     }
 }
 
@@ -104,6 +193,10 @@ impl std::fmt::Display for EntryPointSource {
             Self::PackageJsonModule => f.write_str("package.json module"),
             Self::PackageJsonExports => f.write_str("package.json exports"),
             Self::PackageJsonBin => f.write_str("package.json bin"),
+            Self::PackageJsonTypes => f.write_str("package.json types"),
+            Self::PackageJsonTypings => f.write_str("package.json typings"),
+            Self::PackageJsonSource => f.write_str("package.json source"),
+            Self::PackageJsonBrowser => f.write_str("package.json browser"),
             Self::PackageJsonScript { .. } => f.write_str("package.json script"),
             Self::Plugin { name } => write!(f, "{name}"),
             Self::TestFile => f.write_str("test file"),
@@ -111,6 +204,7 @@ impl std::fmt::Display for EntryPointSource {
             Self::ManualEntry => f.write_str("manual entry"),
             Self::InfrastructureConfig => f.write_str("infrastructure config"),
             Self::DynamicallyLoaded => f.write_str("dynamically loaded"),
+            Self::ContractConsumer => f.write_str("contract consumer"),
         }
     }
 }
@@ -147,6 +241,14 @@ pub enum EntryPointSource {
     PackageJsonExports,
     /// The `bin` field in package.json.
     PackageJsonBin,
+    /// The `types` field in package.json.
+    PackageJsonTypes,
+    /// The `typings` field in package.json.
+    PackageJsonTypings,
+    /// The `source` field in package.json.
+    PackageJsonSource,
+    /// The `browser` field in package.json.
+    PackageJsonBrowser,
     /// A script command in package.json.
     PackageJsonScript {
         /// The key of the script in `scripts`, e.g. `build`.
@@ -167,6 +269,21 @@ pub enum EntryPointSource {
     InfrastructureConfig,
     /// Declared in `dynamicallyLoaded` config as a runtime-loaded file.
     DynamicallyLoaded,
+    /// Exported handler referenced by a non-JS client via `contractConsumers`.
+    ContractConsumer,
+}
+
+/// How the test patterns of the end-to-end runners select a file. Playwright
+/// also selects each `.spec.` and `.test.` file, so a match does not prove
+/// that the file is an end-to-end spec.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EndToEndMatch {
+    /// No pattern of an end-to-end runner selects the file.
+    None,
+    /// A pattern of another test runner also selects the file.
+    Shared,
+    /// Only patterns of end-to-end runners select the file.
+    Exclusive,
 }
 
 #[cfg(test)]
@@ -189,6 +306,16 @@ mod stable_file_key_tests {
             StableFileKey::from_root_relative(Path::new("/project"), Path::new("/other/file.ts"));
 
         assert_eq!(key.as_str(), "/other/file.ts");
+    }
+
+    /// On Unix both paths name different files, so a cache needs two keys.
+    #[cfg(unix)]
+    #[test]
+    fn host_exact_key_keeps_a_literal_backslash_apart_from_a_separator() {
+        let key = |path: &str| StableFileKey::host_exact(Path::new("/project"), Path::new(path));
+
+        assert_eq!(key("/project/a/b.ts").as_str(), "a/b.ts");
+        assert_eq!(key(r"/project/a\b.ts").as_str(), r"a\b.ts");
     }
 
     #[test]
@@ -222,6 +349,22 @@ mod tests {
             "package.json bin"
         );
         assert_eq!(
+            EntryPointSource::PackageJsonTypes.to_string(),
+            "package.json types"
+        );
+        assert_eq!(
+            EntryPointSource::PackageJsonTypings.to_string(),
+            "package.json typings"
+        );
+        assert_eq!(
+            EntryPointSource::PackageJsonSource.to_string(),
+            "package.json source"
+        );
+        assert_eq!(
+            EntryPointSource::PackageJsonBrowser.to_string(),
+            "package.json browser"
+        );
+        assert_eq!(
             EntryPointSource::PackageJsonScript {
                 script: "build".to_string()
             }
@@ -246,5 +389,46 @@ mod tests {
             EntryPointSource::DynamicallyLoaded.to_string(),
             "dynamically loaded"
         );
+    }
+
+    #[test]
+    fn discovered_symlinks_tracks_known_targets_and_unknown_transitions() {
+        let mut a = DiscoveredSymlinks::empty_known();
+        assert!(!a.has_symlinks());
+        a.record(PathBuf::from("b.ts"), PathBuf::from("real_b.ts"));
+        a.record(PathBuf::from("a.ts"), PathBuf::from("real_a.ts"));
+        assert!(a.has_symlinks());
+        a.sort();
+        assert_eq!(
+            a,
+            DiscoveredSymlinks::Known(vec![
+                (PathBuf::from("a.ts"), PathBuf::from("real_a.ts")),
+                (PathBuf::from("b.ts"), PathBuf::from("real_b.ts")),
+            ])
+        );
+
+        // Merging Known + Known combines targets.
+        let mut b = DiscoveredSymlinks::empty_known();
+        b.record(PathBuf::from("c.ts"), PathBuf::from("real_c.ts"));
+        a.merge(b);
+        assert!(matches!(&a, DiscoveredSymlinks::Known(v) if v.len() == 3));
+
+        // Merging Known + Unknown or Unknown + Known collapses to Unknown.
+        a.merge(DiscoveredSymlinks::Unknown);
+        assert_eq!(a, DiscoveredSymlinks::Unknown);
+        assert!(a.has_symlinks());
+
+        let mut u = DiscoveredSymlinks::Unknown;
+        u.record(PathBuf::from("ignored.ts"), PathBuf::from("real.ts"));
+        u.merge(DiscoveredSymlinks::empty_known());
+        assert_eq!(u, DiscoveredSymlinks::Unknown);
+
+        let mut u2 = DiscoveredSymlinks::Unknown;
+        u2.merge(DiscoveredSymlinks::Unknown);
+        assert_eq!(u2, DiscoveredSymlinks::Unknown);
+
+        let mut marked = DiscoveredSymlinks::empty_known();
+        marked.mark_unknown();
+        assert_eq!(marked, DiscoveredSymlinks::Unknown);
     }
 }

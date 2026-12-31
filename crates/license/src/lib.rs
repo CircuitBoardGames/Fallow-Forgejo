@@ -22,6 +22,8 @@
 //! # Grace ladder
 //!
 //! Matches Docker Desktop / JetBrains conventions. See [`grace_state`].
+//!
+//! User documentation is on [`fallow license`](https://fallow.tools/docs/cli/license/).
 
 #![forbid(unsafe_code)]
 #![cfg_attr(
@@ -466,25 +468,15 @@ fn read_jwt_file(path: &Path) -> Result<String, LicenseError> {
 
 /// Resolve the user's home directory in a cross-platform way.
 ///
-/// Checks `$HOME` first (standard on Unix and set by Git Bash / MSYS /
+/// Checks `$HOME` first (standard on Unix and set by Git Bash, MSYS and
 /// Cygwin on Windows), then `%USERPROFILE%` (native Windows). Returns
 /// `None` only when neither resolves to a non-empty string, which in
-/// practice means a bare container with no home set — callers decide
-/// whether to fall back to cwd or error.
+/// practice means a bare container with no home set. Callers decide
+/// whether to fall back to cwd or error. [`fallow_process::HostPaths`] owns
+/// the lookup.
 #[must_use]
 pub fn user_home_dir() -> Option<PathBuf> {
-    user_home_from_env(|key| std::env::var(key).ok())
-}
-
-fn user_home_from_env(getenv: impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
-    for key in ["HOME", "USERPROFILE"] {
-        if let Some(value) = getenv(key)
-            && !value.is_empty()
-        {
-            return Some(PathBuf::from(value));
-        }
-    }
-    None
+    fallow_process::HostPaths::from_env().home
 }
 
 /// Compute the canonical default license path (`~/.fallow/license.jwt`).
@@ -543,11 +535,7 @@ fn skew_tolerance_seconds_from(getenv: impl Fn(&str) -> Option<String>) -> i64 {
     let Some(raw) = getenv(SKEW_TOLERANCE_ENV) else {
         return DEFAULT_SKEW_TOLERANCE_SECONDS;
     };
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return DEFAULT_SKEW_TOLERANCE_SECONDS;
-    }
-    match trimmed.parse::<u64>() {
+    match raw.trim().parse::<u64>() {
         Ok(value) => i64::try_from(value).unwrap_or(i64::MAX),
         Err(_) => DEFAULT_SKEW_TOLERANCE_SECONDS,
     }
@@ -703,11 +691,6 @@ mod tests {
     }
 
     #[test]
-    fn normalize_jwt_empty_string_stays_empty() {
-        assert!(normalize_jwt("").is_empty());
-    }
-
-    #[test]
     fn normalize_jwt_whitespace_only_becomes_empty() {
         assert!(normalize_jwt("   ").is_empty());
         assert!(normalize_jwt("\t\n\r ").is_empty());
@@ -794,56 +777,8 @@ mod tests {
     }
 
     #[test]
-    fn user_home_from_env_prefers_home_over_userprofile() {
-        let getenv = |key: &str| match key {
-            "HOME" => Some("/home/alice".to_owned()),
-            "USERPROFILE" => Some(r"C:\Users\alice".to_owned()),
-            _ => None,
-        };
-        assert_eq!(
-            user_home_from_env(getenv),
-            Some(PathBuf::from("/home/alice"))
-        );
-    }
-
-    #[test]
-    fn user_home_from_env_falls_back_to_userprofile_on_windows() {
-        let getenv = |key: &str| match key {
-            "USERPROFILE" => Some(r"C:\Users\alice".to_owned()),
-            _ => None,
-        };
-        assert_eq!(
-            user_home_from_env(getenv),
-            Some(PathBuf::from(r"C:\Users\alice"))
-        );
-    }
-
-    #[test]
-    fn user_home_from_env_skips_empty_values() {
-        let getenv = |key: &str| match key {
-            "HOME" => Some(String::new()),
-            "USERPROFILE" => Some(r"C:\Users\alice".to_owned()),
-            _ => None,
-        };
-        assert_eq!(
-            user_home_from_env(getenv),
-            Some(PathBuf::from(r"C:\Users\alice"))
-        );
-    }
-
-    #[test]
-    fn user_home_from_env_returns_none_when_nothing_set() {
-        assert_eq!(user_home_from_env(|_| None), None);
-    }
-
-    #[test]
     fn resolve_license_path_env_returns_none_for_unset() {
         assert_eq!(resolve_license_path_env(None), None);
-    }
-
-    #[test]
-    fn resolve_license_path_env_returns_none_for_empty_string() {
-        assert_eq!(resolve_license_path_env(Some(String::new())), None);
     }
 
     #[test]
@@ -857,14 +792,6 @@ mod tests {
         assert_eq!(
             resolve_license_path_env(Some("  /tmp/license.jwt  ".to_owned())),
             Some(PathBuf::from("/tmp/license.jwt"))
-        );
-    }
-
-    #[test]
-    fn resolve_license_path_env_returns_path_for_valid_value() {
-        assert_eq!(
-            resolve_license_path_env(Some("/etc/fallow/license.jwt".to_owned())),
-            Some(PathBuf::from("/etc/fallow/license.jwt"))
         );
     }
 

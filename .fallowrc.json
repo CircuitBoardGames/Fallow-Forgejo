@@ -7,17 +7,20 @@
     "benchmarks/knip6/**",
     "reference/knip/**",
     "fuzz/corpus/**",
-    "crates/cli/viz-assets/**",
-    "crates/api/src/mutation/companion/**",
-    "crates/api/src/mutation/cache_model/runner-trace/**",
+    "crates/viz/assets/**",
+    "crates/output/rule-examples/**",
+    "crates/mutation-runner/src/mutation/companion/**",
+    "crates/mutation-runner/src/mutation/cache_model/runner-trace/**",
     "tools/mutation-runner/test/fixtures/**",
     "assets/demo-project/**",
     "tests/benchmark-corpus/**",
     "tests/coverage-producer-corpus/**",
     "tests/semantic-clone-corpus/**"
   ],
+  "ignoreBinaries": ["getconf", "rustfmt"],
   "ignoreDependencies": [
     "@fallow-cli/fallow-node-*",
+    "@types/trusted-types",
     "vitest4",
     "zod"
   ],
@@ -25,6 +28,10 @@
     {
       "file": "tools/mutation-runner/src/adapters/{bun-test,node-test,vitest}.mjs",
       "exports": ["createAdapter"]
+    },
+    {
+      "file": "tools/mutation-runner/src/runtime/overlay-hook.mjs",
+      "exports": ["registerOverlayHook"]
     }
   ],
   "ignoreUnresolvedImports": [
@@ -37,14 +44,16 @@
       "npm/fallow/scripts/**",
       "scripts/check-contract-surfaces.mjs",
       "scripts/public-smoke-conformance.mjs",
-      "scripts/styling-corpus-smoke.mjs"
+      "scripts/styling-corpus-smoke.mjs",
+      "tools/instrument/index.js"
     ]
   },
-  "duplicates": {
+  "duplication": {
     "ignore": [
       "npm/fallow/scripts/**",
       "editors/vscode/src/generated/output-contract.d.ts",
-      "npm/fallow/types/output-contract.d.ts"
+      "npm/fallow/types/output-contract.d.ts",
+      "npm/fallow/types/config.d.ts"
     ]
   }
 }

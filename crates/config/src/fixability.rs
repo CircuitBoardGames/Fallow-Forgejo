@@ -16,6 +16,19 @@ pub enum ConfigFixPlan {
         /// Directory containing the workspace marker that blocked creation.
         workspace_root: PathBuf,
     },
+    /// The config file is a symbolic link that resolves outside the project
+    /// scope base, or a link that discovery refused. A fix does not write
+    /// through it and does not replace it.
+    BlockedConfigLink {
+        /// Path of the config file link.
+        config_path: PathBuf,
+    },
+    /// The config file is an executable JavaScript or TypeScript code config.
+    /// Fallow never rewrites code configs automatically.
+    BlockedCodeConfig {
+        /// Path of the code config file.
+        config_path: PathBuf,
+    },
     /// No fallow config exists and config creation was disabled.
     BlockedNoCreate {
         /// Path where the config would have been created.
@@ -36,11 +49,40 @@ pub fn classify_config_fix_plan(
     no_create_config: bool,
 ) -> ConfigFixPlan {
     if let Some(existing) = resolve_existing_config_path(root, explicit) {
+        // Discovery can load a config link that git does not track, for
+        // example to a dotfiles config. A fix never writes through a link
+        // that leaves the project scope base.
+        let is_link = existing
+            .symlink_metadata()
+            .is_ok_and(|meta| meta.file_type().is_symlink());
+        if is_link
+            && !fallow_io::read_guard::is_inside_root(&crate::project_scope_base(root), &existing)
+        {
+            return ConfigFixPlan::BlockedConfigLink {
+                config_path: existing,
+            };
+        }
+        if fallow_types::config_file_names::is_code_config_path(&existing) {
+            return ConfigFixPlan::BlockedCodeConfig {
+                config_path: existing,
+            };
+        }
         return ConfigFixPlan::Edit {
             config_path: existing,
         };
     }
     let target = root.join(".fallowrc.json");
+    // An entry at the target that discovery refused, such as a link out of
+    // the root, must not be replaced by a new config file.
+    match target.symlink_metadata() {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return ConfigFixPlan::BlockedConfigLink {
+                config_path: target,
+            };
+        }
+        Ok(_) => return ConfigFixPlan::BlockedNoCreate { target },
+        Err(_) => {}
+    }
     if let Some(workspace_root) = find_workspace_root_above(root) {
         return ConfigFixPlan::BlockedMonorepo { workspace_root };
     }
@@ -50,7 +92,19 @@ pub fn classify_config_fix_plan(
     ConfigFixPlan::Create { target }
 }
 
-/// Whether `fallow fix --yes` can apply config edits at `root` with default
+/// The `ignoreExports[].file` pattern that matches only the file at `path`.
+///
+/// The analysis reads the pattern as a glob relative to `root`, so the path
+/// is made relative to `root` and each glob metacharacter in it is escaped.
+/// Without the escape, the rule for `app/[id]/page.tsx` matches
+/// `app/i/page.tsx` and not its own file.
+#[must_use]
+pub fn ignore_exports_file_pattern(root: &Path, path: &Path) -> String {
+    let relative = path.strip_prefix(root).unwrap_or(path);
+    globset::escape(&relative.to_string_lossy().replace('\\', "/"))
+}
+
+/// Whether `fallow fix --plan <FILE>` can apply config edits at `root` with default
 /// config-creation behavior. Drives JSON `auto_fixable` for config actions.
 #[must_use]
 pub fn is_config_fixable(root: &Path, explicit: Option<&PathBuf>) -> bool {
@@ -108,7 +162,10 @@ fn has_workspace_marker(dir: &Path) -> bool {
     if !pkg_path.exists() {
         return false;
     }
-    let Ok(content) = std::fs::read_to_string(&pkg_path) else {
+    let Ok(content) = fallow_io::read_guard::read_to_string_bounded(
+        &pkg_path,
+        fallow_io::read_guard::DEFAULT_MAX_READ_BYTES,
+    ) else {
         return false;
     };
     let Ok(value) = serde_json::from_str::<serde_json::Value>(&content) else {
@@ -124,10 +181,99 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_file_pattern_matches_its_own_file_and_no_other() {
+        let root = Path::new("/repo");
+        let pattern = ignore_exports_file_pattern(root, &root.join("app/[id]/{a,b}*?.ts"));
+        assert_eq!(pattern, "app/[[]id[]]/[{]a,b[}][*][?].ts");
+        let matcher = crate::compile_path_glob(&pattern)
+            .expect("the pattern compiles")
+            .compile_matcher();
+        assert!(matcher.is_match("app/[id]/{a,b}*?.ts"));
+        assert!(!matcher.is_match("app/i/ax.ts"));
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "tempdir is blocked by Miri isolation")]
+    fn a_config_file_above_the_root_gets_config_relative_rules() {
+        let dir = tempfile::tempdir().unwrap();
+        let top = dir.path();
+        let package = top.join("packages/app");
+        std::fs::create_dir_all(&package).unwrap();
+        std::fs::create_dir_all(top.join(".git")).unwrap();
+        std::fs::write(top.join(".fallowrc.json"), "{}").unwrap();
+
+        let plan = classify_config_fix_plan(&package, None, false);
+        assert!(matches!(plan, ConfigFixPlan::Edit { .. }), "{plan:?}");
+        assert!(is_config_fixable(&package, None));
+        assert!(matches!(
+            classify_config_fix_plan(top, None, false),
+            ConfigFixPlan::Edit { .. }
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[cfg_attr(miri, ignore = "tempdir is blocked by Miri isolation")]
+    fn a_config_link_out_of_the_root_is_neither_edited_nor_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("project");
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::write(dir.path().join("outside.json"), "{}").unwrap();
+        std::os::unix::fs::symlink(dir.path().join("outside.json"), root.join(".fallowrc.json"))
+            .unwrap();
+        let plan = classify_config_fix_plan(&root, None, false);
+        assert!(
+            matches!(plan, ConfigFixPlan::BlockedConfigLink { .. }),
+            "{plan:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[cfg_attr(miri, ignore = "tempdir is blocked by Miri isolation")]
+    fn an_untracked_config_link_out_of_the_root_is_not_edited() {
+        crate::set_tracked_link_probe(crate::config::test_tracked_link_probe);
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("project");
+        std::fs::create_dir_all(&root).unwrap();
+        let status = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&root)
+            .args(["init", "-q"])
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .status()
+            .expect("run git");
+        assert!(status.success(), "git init");
+        std::fs::write(dir.path().join("dotfiles.json"), "{}").unwrap();
+        std::os::unix::fs::symlink(
+            dir.path().join("dotfiles.json"),
+            root.join(".fallowrc.json"),
+        )
+        .unwrap();
+        let plan = classify_config_fix_plan(&root, None, false);
+        assert!(
+            matches!(plan, ConfigFixPlan::BlockedConfigLink { .. }),
+            "{plan:?}"
+        );
+    }
+
+    #[test]
     fn config_fixable_true_when_config_exists() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join(".fallowrc.json"), "{}").unwrap();
         assert!(is_config_fixable(dir.path(), None));
+    }
+
+    #[test]
+    fn code_config_is_blocked_for_config_fixes() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("fallow.config.ts"), "export default {};\n").unwrap();
+        assert!(matches!(
+            classify_config_fix_plan(dir.path(), None, false),
+            ConfigFixPlan::BlockedCodeConfig { .. }
+        ));
+        assert!(!is_config_fixable(dir.path(), None));
     }
 
     #[test]
@@ -147,5 +293,27 @@ mod tests {
         let sub = dir.path().join("packages/app");
         std::fs::create_dir_all(&sub).unwrap();
         assert!(!is_config_fixable(&sub, None));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[cfg_attr(miri, ignore = "tempdir is blocked by Miri isolation")]
+    fn a_pipe_as_a_parent_manifest_does_not_block_the_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let status = std::process::Command::new("mkfifo")
+            .arg(dir.path().join("package.json"))
+            .status()
+            .expect("run mkfifo");
+        assert!(status.success(), "mkfifo must create the test pipe");
+        let sub = dir.path().join("packages/app");
+        std::fs::create_dir_all(&sub).unwrap();
+        let (send, receive) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = send.send(is_config_fixable(&sub, None));
+        });
+        let fixable = receive
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the check must not wait on a pipe");
+        assert!(fixable);
     }
 }

@@ -1,6 +1,7 @@
 //! Binaries that package.json scripts or process calls run, but that no
 //! installed or listed package provides (`unlisted-binaries`).
 
+use fallow_types::sort_rows;
 use std::path::{Path, PathBuf};
 
 use fallow_config::{PackageJson, ResolvedConfig};
@@ -9,6 +10,7 @@ use fallow_types::extract::ModuleInfo;
 use fallow_types::results::{BinaryUseSite, UnlistedBinary};
 use rustc_hash::{FxHashMap, FxHashSet};
 
+use super::workspace_index::WorkspaceRootIndex;
 use super::{LineOffsetsMap, byte_offset_to_line_col};
 use crate::scripts;
 
@@ -252,6 +254,8 @@ const SYSTEM_BINARIES: &[&str] = &[
     "yarnpkg",
     "bun",
     "bunx",
+    "nub",
+    "nubx",
     "deno",
     "corepack",
     "nvm",
@@ -268,6 +272,7 @@ pub struct UnlistedBinaryInput<'a> {
     pub workspaces: &'a [fallow_config::WorkspaceInfo],
     pub modules: &'a [ModuleInfo],
     pub line_offsets_by_file: &'a LineOffsetsMap<'a>,
+    pub dependency_binaries: Option<&'a scripts::DependencyBinaries>,
 }
 
 /// One manifest of the project: its directory and its parsed `package.json`.
@@ -276,16 +281,49 @@ struct Manifest<'a> {
     pkg: std::borrow::Cow<'a, PackageJson>,
 }
 
-/// What the project provides: the declared dependencies, their binaries, and
-/// the binaries of the project packages themselves.
-struct Provision {
-    root: PathBuf,
-    bin_map: FxHashMap<String, String>,
-    declared: FxHashSet<String>,
-    own_bins: FxHashSet<String>,
+/// The scripts that the commands of each package can call, by package
+/// directory. It holds the names of all scripts, also in a production run.
+fn callable_scripts<'a>(
+    manifests: &'a [Manifest<'_>],
+) -> FxHashMap<&'a Path, scripts::CallableScripts> {
+    let names = |manifest: &'a Manifest<'_>| {
+        let scripts = manifest.pkg.scripts.iter().flatten();
+        scripts.map(|(name, _)| name)
+    };
+    let project = scripts::ScriptCatalog::from_names(manifests.iter().flat_map(names));
+    manifests
+        .iter()
+        .map(|manifest| {
+            let scripts = scripts::CallableScripts {
+                package: scripts::ScriptCatalog::from_names(names(manifest)),
+                project: project.clone(),
+            };
+            (manifest.dir.as_path(), scripts)
+        })
+        .collect()
 }
 
-impl Provision {
+/// What the project provides: the declared dependencies, their binaries, and
+/// the binaries of the project packages themselves.
+struct Provision<'a> {
+    root: PathBuf,
+    bin_map: std::borrow::Cow<'a, FxHashMap<String, String>>,
+    declared: std::borrow::Cow<'a, FxHashSet<String>>,
+    own_bins: FxHashSet<String>,
+    /// Independent projects below the root that have no `node_modules`: each
+    /// has its own lockfile or `pnpm-workspace.yaml`, and no root workspace
+    /// pattern declares it. The root install does not link their binaries,
+    /// so the check cannot judge their uses.
+    uninstalled_projects: Vec<PathBuf>,
+}
+
+impl Provision<'_> {
+    fn is_uninstalled(&self, package_dir: &Path) -> bool {
+        self.uninstalled_projects
+            .iter()
+            .any(|project| package_dir.starts_with(project))
+    }
+
     fn provides(&self, binary: &str, package_dir: &Path) -> bool {
         self.own_bins.contains(binary)
             || scripts::resolve_known_dependency_binary(
@@ -348,7 +386,9 @@ fn is_skipped_binary(binary: &str, config: &ResolvedConfig) -> bool {
 ///
 /// The check needs an installed dependency tree to tell a missing binary from
 /// one that an install would link, so a project without a root
-/// `node_modules` reports nothing.
+/// `node_modules` reports nothing. The same holds for an independent project
+/// below the root (see [`fallow_config::is_nested_project`]) without its
+/// own `node_modules`: its uses are not judged.
 pub fn find_unlisted_binaries(input: UnlistedBinaryInput<'_>) -> Vec<UnlistedBinary> {
     let root = &input.config.root;
     if !root.join("node_modules").is_dir() {
@@ -365,6 +405,9 @@ pub fn find_unlisted_binaries(input: UnlistedBinaryInput<'_>) -> Vec<UnlistedBin
         if is_skipped_binary(binary, input.config) {
             return;
         }
+        if provision.is_uninstalled(package_dir) {
+            return;
+        }
         let is_provided = *provided
             .entry((binary.to_string(), package_dir.to_path_buf()))
             .or_insert_with(|| provision.provides(binary, package_dir));
@@ -373,15 +416,17 @@ pub fn find_unlisted_binaries(input: UnlistedBinaryInput<'_>) -> Vec<UnlistedBin
         }
     };
 
+    let callable = callable_scripts(&manifests);
     for manifest in &manifests {
-        collect_script_uses(input.config, manifest, &mut record);
+        let scripts = &callable[manifest.dir.as_path()];
+        collect_script_uses(input.config, manifest, scripts, &mut record);
     }
-    collect_source_uses(&input, &manifests, &mut record);
+    collect_source_uses(&input, &manifests, &callable, &mut record);
 
     let mut binaries: Vec<UnlistedBinary> = found
         .into_iter()
         .map(|(binary_name, mut used_in)| {
-            used_in.sort_by(|a, b| {
+            sort_rows(&mut used_in, |a, b| {
                 a.path
                     .cmp(&b.path)
                     .then(a.line.cmp(&b.line))
@@ -400,7 +445,7 @@ pub fn find_unlisted_binaries(input: UnlistedBinaryInput<'_>) -> Vec<UnlistedBin
             }
         })
         .collect();
-    binaries.sort_by(|a, b| a.binary_name.cmp(&b.binary_name));
+    sort_rows(&mut binaries, |a, b| a.binary_name.cmp(&b.binary_name));
     binaries
 }
 
@@ -423,42 +468,79 @@ fn collect_manifests<'a>(input: &UnlistedBinaryInput<'a>) -> Vec<Manifest<'a>> {
     manifests
 }
 
-fn build_provision(input: &UnlistedBinaryInput<'_>, manifests: &[Manifest<'_>]) -> Provision {
+fn build_provision<'a>(
+    input: &UnlistedBinaryInput<'a>,
+    manifests: &[Manifest<'_>],
+) -> Provision<'a> {
     let manifest_refs: Vec<&PackageJson> = manifests.iter().map(|m| m.pkg.as_ref()).collect();
-    let dep_names = scripts::all_dependency_names(&manifest_refs);
-    let declared: FxHashSet<String> = dep_names.iter().cloned().collect();
-    let nm_roots: Vec<&Path> = manifests
-        .iter()
-        .map(|m| m.dir.as_path())
-        .filter(|dir| dir.join("node_modules").is_dir())
-        .collect();
-    let bin_map = scripts::project_bin_map(
-        &nm_roots,
-        &dep_names,
-        manifest_refs.iter().copied(),
-        &declared,
-    );
+    let (bin_map, declared) = if let Some(bins) = input
+        .dependency_binaries
+        .filter(|bins| bins.root() == input.config.root)
+    {
+        (
+            std::borrow::Cow::Borrowed(bins.bin_map()),
+            std::borrow::Cow::Borrowed(bins.declared_packages()),
+        )
+    } else {
+        let dep_names = scripts::all_dependency_names(&manifest_refs);
+        let declared: FxHashSet<String> = dep_names.into_iter().collect();
+        let ws_entries: Vec<(&Path, &PackageJson)> = manifests
+            .iter()
+            .skip(1)
+            .map(|m| (m.dir.as_path(), m.pkg.as_ref()))
+            .collect();
+        let bin_map =
+            scripts::project_bin_map(&input.config.root, Some(input.pkg), &ws_entries, &declared);
+        (
+            std::borrow::Cow::Owned(bin_map),
+            std::borrow::Cow::Owned(declared),
+        )
+    };
     let own_bins = manifest_refs
         .iter()
         .flat_map(|pkg| scripts::package_bin_names(pkg))
         .collect();
+    let root = input.config.root.as_path();
+    let candidates: Vec<&Path> = manifests
+        .iter()
+        .map(|m| m.dir.as_path())
+        .filter(|dir| {
+            *dir != root
+                && !dir.join("node_modules").is_dir()
+                && fallow_config::is_nested_project(dir)
+        })
+        .collect();
+    // The root install covers a member that a root pattern declares, also
+    // when the member holds a stray lockfile.
+    let uninstalled_projects = if candidates.is_empty() {
+        Vec::new()
+    } else {
+        let matcher = fallow_config::ManifestPatternMatcher::load(root);
+        candidates
+            .into_iter()
+            .filter(|dir| !matcher.declares(root, dir))
+            .map(Path::to_path_buf)
+            .collect()
+    };
     Provision {
         root: input.config.root.clone(),
         bin_map,
         declared,
         own_bins,
+        uninstalled_projects,
     }
 }
 
 fn collect_script_uses(
     config: &ResolvedConfig,
     manifest: &Manifest<'_>,
+    callable: &scripts::CallableScripts,
     record: &mut impl FnMut(&str, &Path, BinaryUseSite),
 ) {
     let Some(all_scripts) = manifest.pkg.scripts.as_ref() else {
         return;
     };
-    let scripts_to_check = if config.production {
+    let scripts_to_check = if config.production() {
         scripts::filter_production_scripts(all_scripts)
     } else {
         all_scripts.clone()
@@ -467,13 +549,17 @@ fn collect_script_uses(
         return;
     }
     let path = manifest.dir.join("package.json");
-    let content = std::fs::read_to_string(&path).unwrap_or_default();
+    let content = fallow_io::read_guard::read_to_string_bounded(
+        &path,
+        fallow_io::read_guard::DEFAULT_MAX_READ_BYTES,
+    )
+    .unwrap_or_default();
     let mut names: Vec<&String> = scripts_to_check.keys().collect();
     names.sort_unstable();
     for name in names {
         let body = &scripts_to_check[name];
         let line = find_script_line(&content, name);
-        for binary in scripts::script_binaries(body) {
+        for binary in scripts::called_binaries(body, callable) {
             record(
                 &binary,
                 &manifest.dir,
@@ -491,31 +577,30 @@ fn collect_script_uses(
 fn collect_source_uses(
     input: &UnlistedBinaryInput<'_>,
     manifests: &[Manifest<'_>],
+    callable: &FxHashMap<&Path, scripts::CallableScripts>,
     record: &mut impl FnMut(&str, &Path, BinaryUseSite),
 ) {
-    let mut package_dirs: Vec<&Path> = manifests.iter().map(|m| m.dir.as_path()).collect();
-    // The deepest directory that contains a file owns it.
-    package_dirs.sort_by_key(|dir| std::cmp::Reverse(dir.components().count()));
+    let package_index = WorkspaceRootIndex::from_roots(manifests.iter().map(|m| m.dir.as_path()));
+    let no_scripts = scripts::CallableScripts::default();
     for module in input.modules {
-        if module.command_invocations.is_empty() {
+        if module.command_invocations().is_empty() {
             continue;
         }
-        let Some(node) = input.graph.modules.get(module.file_id.0 as usize) else {
+        let Some(node) = input.graph.module(module.file_id) else {
             continue;
         };
-        let package_dir = package_dirs
-            .iter()
-            .copied()
-            .find(|dir| node.path.starts_with(dir))
+        let package_dir = package_index
+            .deepest_ancestor(&node.path)
             .unwrap_or(input.config.root.as_path());
-        for invocation in &module.command_invocations {
+        for invocation in module.command_invocations() {
             let (line, col) = byte_offset_to_line_col(
                 input.line_offsets_by_file,
                 module.file_id,
                 invocation.span_start,
             );
             let binaries = if invocation.shell {
-                scripts::script_binaries(&invocation.command)
+                let scripts = callable.get(package_dir).unwrap_or(&no_scripts);
+                scripts::called_binaries(&invocation.command, scripts)
             } else {
                 vec![invocation.command.trim().to_string()]
             };

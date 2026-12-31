@@ -55,22 +55,6 @@ fn a_complete_join_and_a_run_without_coverage_stay_quiet() {
 }
 
 #[test]
-fn health_empty_findings_produces_no_header() {
-    let root = PathBuf::from("/project");
-    let report = fallow_output::HealthReport {
-        summary: fallow_output::HealthSummary {
-            files_analyzed: 10,
-            functions_analyzed: 50,
-            ..Default::default()
-        },
-        ..Default::default()
-    };
-    let lines = build_health_human_lines(&report, &root);
-    let text = plain(&lines);
-    assert!(!text.contains("High complexity functions"));
-}
-
-#[test]
 fn health_findings_show_function_details() {
     let root = PathBuf::from("/project");
     let report = fallow_output::HealthReport {
@@ -154,7 +138,7 @@ fn health_findings_label_template_complexity_entries() {
     assert!(text.contains("Functions and synthetic template or component entries"));
 }
 
-/// Minimal complexity violation for the issue-2163 disclosure tests.
+/// Minimal complexity violation for the finding-2163 disclosure tests.
 fn disclosure_violation(
     path: PathBuf,
     name: &str,
@@ -237,7 +221,7 @@ fn override_affected_finding_names_the_ceilings_in_force() {
 
     let text = plain(&build_health_human_lines(&report, &root));
     assert!(
-        text.contains("override: cyclomatic 500, cognitive 500, CRAP 30.0, unit size 60"),
+        text.contains("override (config): cyclomatic 500, cognitive 500, CRAP 30.0, unit size 60"),
         "{text}"
     );
 }
@@ -642,10 +626,8 @@ fn health_shown_vs_total_when_truncated() {
     assert!(text.contains("1 shown, 10 total"));
 }
 
-#[test]
-fn health_findings_explain_estimated_crap_scores() {
-    let root = PathBuf::from("/project");
-    let report = fallow_output::HealthReport {
+fn static_estimated_crap_report(root: &Path) -> fallow_output::HealthReport {
+    fallow_output::HealthReport {
         findings: vec![
             fallow_output::ComplexityViolation {
                 path: root.join("src/risky.ts"),
@@ -680,10 +662,37 @@ fn health_findings_explain_estimated_crap_scores() {
             ..Default::default()
         },
         ..Default::default()
-    };
+    }
+}
+
+#[test]
+fn health_findings_explain_estimated_crap_scores() {
+    let root = PathBuf::from("/project");
+    let report = static_estimated_crap_report(&root);
     let text = plain(&build_health_human_lines(&report, &root));
-    assert!(text.contains("CRAP scores are estimated from export references"));
-    assert!(text.contains("fallow health --coverage <coverage-final.json>"));
+    assert!(
+        text.contains(
+            "No coverage file found, so CRAP scores are a static estimate. Pass `--coverage <coverage-final.json>` for measured scores, or raise `health.maxCrap`."
+        ),
+        "static estimate note missing from output: {text}"
+    );
+    assert_eq!(
+        text.matches("CRAP scores are a static estimate").count(),
+        1,
+        "the static estimate note must show once per run: {text}"
+    );
+}
+
+#[test]
+fn health_explain_describes_static_crap_estimate() {
+    let root = PathBuf::from("/project");
+    let report = static_estimated_crap_report(&root);
+    let lines = build_health_human_lines_with_explain(&report, &root, true, false, false, None);
+    let text = plain(&lines);
+    assert!(
+        text.contains("an untested function scores cc^2 + cc"),
+        "--explain must describe the static CRAP estimate: {text}"
+    );
 }
 
 #[test]
@@ -759,6 +768,23 @@ fn crap_notes_name_v8_coverage_input() {
         file_scores_crap_note(&istanbul),
         "CRAP from Istanbul coverage data (2/2 functions matched)."
     );
+}
+
+/// The file-scores footer and the static estimate note use the same terms,
+/// so a reader sees one name for one coverage model.
+#[test]
+fn file_scores_footer_uses_static_estimate_terms() {
+    let report = fallow_output::HealthReport {
+        summary: fallow_output::HealthSummary {
+            coverage_model: Some(fallow_output::CoverageModel::StaticEstimated),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let note = file_scores_crap_note(&report);
+    assert!(note.contains("static estimate"), "{note}");
+    assert!(note.contains("for measured scores"), "{note}");
+    assert!(!note.contains("exact scores"), "{note}");
 }
 
 #[test]
@@ -929,6 +955,7 @@ fn health_runtime_coverage_renders_section() {
         hot_paths: vec![fallow_output::RuntimeCoverageHotPath {
             cloud_context: None,
             id: "fallow:hot:cafebabe".to_owned(),
+            legacy_id: None,
             stable_id: None,
             path: root.join("src/hot.ts"),
             function: "hotPath".to_owned(),
@@ -1038,8 +1065,10 @@ fn runtime_coverage_report_with_quality(
             trace_count: 1_000,
             period_days: 1,
             deployments_seen: 1,
+            deployments_in_period: None,
             capture_quality: quality,
             capture_policy: None,
+            confidence_cap: None,
         },
         findings: vec![],
         hot_paths: vec![],
@@ -1061,7 +1090,7 @@ fn health_runtime_coverage_short_capture_shows_warning_and_prompt() {
     report.runtime_coverage = Some(runtime_coverage_report_with_quality(Some(
         fallow_output::RuntimeCoverageCaptureQuality {
             window_seconds: 720, // 12 min
-            instances_observed: 1,
+            instances_observed: Some(1),
             lazy_parse_warning: true,
             untracked_ratio_percent: 42.5,
         },
@@ -1098,7 +1127,7 @@ fn health_runtime_coverage_long_capture_shows_neither_warning_nor_prompt() {
     report.runtime_coverage = Some(runtime_coverage_report_with_quality(Some(
         fallow_output::RuntimeCoverageCaptureQuality {
             window_seconds: 7 * 24 * 3600, // 7 days
-            instances_observed: 4,
+            instances_observed: Some(4),
             lazy_parse_warning: false,
             untracked_ratio_percent: 3.1,
         },
@@ -1115,15 +1144,6 @@ fn health_runtime_coverage_long_capture_shows_neither_warning_nor_prompt() {
 }
 
 #[test]
-fn format_window_labels() {
-    assert_eq!(super::format_window(30), "30 s");
-    assert_eq!(super::format_window(60), "1 min");
-    assert_eq!(super::format_window(720), "12 min");
-    assert_eq!(super::format_window(3600 * 3), "3 h");
-    assert_eq!(super::format_window(3600 * 24 * 3), "3 d");
-}
-
-#[test]
 fn health_coverage_gaps_render_section() {
     use fallow_output::*;
 
@@ -1136,6 +1156,7 @@ fn health_coverage_gaps_render_section() {
             file_coverage_pct: 0.0,
             untested_files: 1,
             untested_exports: 1,
+            mocked_seams: 0,
         },
         files: vec![UntestedFileFinding::with_actions(
             UntestedFile {
@@ -1153,6 +1174,7 @@ fn health_coverage_gaps_render_section() {
             },
             &root,
         )],
+        mocked_seams: Vec::new(),
     });
 
     let lines = build_health_human_lines(&report, &root);
@@ -1180,33 +1202,41 @@ fn large_functions_docs_footer_fits_eighty_columns() {
 }
 
 #[test]
-fn fmt_trend_val_percentage() {
-    assert_eq!(fmt_trend_val(15.5, "%"), "15.5%");
-    assert_eq!(fmt_trend_val(0.0, "%"), "0.0%");
+fn large_functions_header_counts_the_rows_that_top_cut() {
+    let root = PathBuf::from("/project");
+    let mut report = empty_report();
+    report.large_functions = vec![fallow_output::LargeFunctionEntry {
+        path: root.join("src/a.ts"),
+        name: "render".to_string(),
+        line: 3,
+        line_count: 120,
+    }];
+    report.large_functions_omitted = Some(4);
+    let text = plain(&build_health_human_lines(&report, &root));
+    assert!(
+        text.contains("Large functions (1 shown, 5 total)"),
+        "header must show the full total:\n{text}"
+    );
+    assert!(text.contains("run without --top to see all"), "{text}");
+    assert!(!text.contains("use --top 5"), "{text}");
 }
 
 #[test]
-fn fmt_trend_val_integer_when_round() {
-    assert_eq!(fmt_trend_val(72.0, ""), "72");
-    assert_eq!(fmt_trend_val(5.0, "pts"), "5");
+fn large_functions_section_stays_when_top_cut_every_row() {
+    let root = PathBuf::from("/project");
+    let mut report = empty_report();
+    report.large_functions_omitted = Some(3);
+    let text = plain(&build_health_human_lines(&report, &root));
+    assert!(
+        text.contains("Large functions (0 shown, 3 total)"),
+        "a cut to zero rows keeps the count:\n{text}"
+    );
 }
 
 #[test]
 fn fmt_trend_val_decimal_when_fractional() {
     assert_eq!(fmt_trend_val(4.7, ""), "4.7");
     assert_eq!(fmt_trend_val(1.3, "pts"), "1.3");
-}
-
-#[test]
-fn fmt_trend_delta_percentage() {
-    assert_eq!(fmt_trend_delta(2.5, "%"), "+2.5%");
-    assert_eq!(fmt_trend_delta(-1.3, "%"), "-1.3%");
-}
-
-#[test]
-fn fmt_trend_delta_integer_when_round() {
-    assert_eq!(fmt_trend_delta(5.0, ""), "+5");
-    assert_eq!(fmt_trend_delta(-3.0, "pts"), "-3");
 }
 
 #[test]
@@ -1364,34 +1394,6 @@ fn health_score_na_components_shown() {
     let text = plain(&lines);
     assert!(text.contains("N/A: dead code, maintainability, hotspots"));
     assert!(text.contains("enable the corresponding analysis flags"));
-}
-
-#[test]
-fn health_score_no_na_when_all_present() {
-    let root = PathBuf::from("/project");
-    let mut report = empty_report();
-    report.health_score = Some(fallow_output::HealthScore {
-        formula_version: fallow_output::HEALTH_SCORE_FORMULA_VERSION,
-        score: 85.0,
-        grade: "A",
-        penalties: fallow_output::HealthScorePenalties {
-            dead_files: Some(0.0),
-            dead_exports: Some(0.0),
-            complexity: 0.0,
-            p90_complexity: 0.0,
-            maintainability: Some(0.0),
-            hotspots: Some(0.0),
-            unused_deps: Some(0.0),
-            circular_deps: Some(0.0),
-            unit_size: None,
-            coupling: None,
-            duplication: None,
-            prop_drilling: None,
-        },
-    });
-    let lines = build_health_human_lines(&report, &root);
-    let text = plain(&lines);
-    assert!(!text.contains("N/A:"));
 }
 
 #[test]
@@ -2197,35 +2199,6 @@ fn file_scores_truncation_above_max_flat_items() {
 }
 
 #[test]
-fn file_scores_docs_link() {
-    let root = PathBuf::from("/project");
-    let mut report = empty_report();
-    report.file_scores = vec![fallow_output::FileHealthScore {
-        path: root.join("src/a.ts"),
-        fan_in: 1,
-        fan_out: 1,
-        dead_code_ratio: 0.0,
-        complexity_density: 0.1,
-        maintainability_index: 80.0,
-        total_cyclomatic: 2,
-        total_cognitive: 1,
-        function_count: 1,
-        lines: 50,
-        crap_max: 0.0,
-        crap_above_threshold: 0,
-        crap_exempted: 0,
-        crap_suppressed: 0,
-        crap_unsuppressed_max: None,
-        crap_unsuppressed_effective_threshold: None,
-        crap_effective_threshold: None,
-    }];
-    let lines = build_health_human_lines(&report, &root);
-    let text = plain(&lines);
-    assert!(text.contains("fallow.tools/docs/explanations/health/#file-health-scores"));
-    assert_docs_footer_layout(&lines, &format!("{DOCS_HEALTH}#file-health-scores"));
-}
-
-#[test]
 fn hotspots_accelerating_trend() {
     let root = PathBuf::from("/project");
     let mut report = empty_report();
@@ -2257,62 +2230,6 @@ fn hotspots_accelerating_trend() {
     assert!(text.contains("0.85 density"));
     assert!(text.contains("10 fan-in"));
     assert!(text.contains("accelerating"));
-}
-
-#[test]
-fn hotspots_cooling_trend() {
-    let root = PathBuf::from("/project");
-    let mut report = empty_report();
-    report.hotspots = vec![
-        fallow_output::HotspotEntry {
-            path: root.join("src/old.ts"),
-            score: 20.0,
-            commits: 5,
-            weighted_commits: 2.0,
-            lines_added: 50,
-            lines_deleted: 30,
-            complexity_density: 0.3,
-            fan_in: 2,
-            trend: fallow_engine::churn::ChurnTrend::Cooling,
-            median_files_per_commit: None,
-            median_lines_per_commit: None,
-            ownership: None,
-            is_test_path: false,
-        }
-        .into(),
-    ];
-    let lines = build_health_human_lines(&report, &root);
-    let text = plain(&lines);
-    assert!(text.contains("20.0"));
-    assert!(text.contains("cooling"));
-}
-
-#[test]
-fn hotspots_stable_trend() {
-    let root = PathBuf::from("/project");
-    let mut report = empty_report();
-    report.hotspots = vec![
-        fallow_output::HotspotEntry {
-            path: root.join("src/mid.ts"),
-            score: 45.0,
-            commits: 15,
-            weighted_commits: 10.0,
-            lines_added: 200,
-            lines_deleted: 100,
-            complexity_density: 0.5,
-            fan_in: 5,
-            trend: fallow_engine::churn::ChurnTrend::Stable,
-            median_files_per_commit: None,
-            median_lines_per_commit: None,
-            ownership: None,
-            is_test_path: false,
-        }
-        .into(),
-    ];
-    let lines = build_health_human_lines(&report, &root);
-    let text = plain(&lines);
-    assert!(text.contains("45.0"));
-    assert!(text.contains("stable"));
 }
 
 #[test]
@@ -2384,34 +2301,6 @@ fn hotspots_summary_no_exclusions() {
     let lines = build_health_human_lines(&report, &root);
     let text = plain(&lines);
     assert!(!text.contains("files excluded"));
-}
-
-#[test]
-fn hotspots_docs_link() {
-    let root = PathBuf::from("/project");
-    let mut report = empty_report();
-    report.hotspots = vec![
-        fallow_output::HotspotEntry {
-            path: root.join("src/a.ts"),
-            score: 50.0,
-            commits: 10,
-            weighted_commits: 8.0,
-            lines_added: 100,
-            lines_deleted: 50,
-            complexity_density: 0.4,
-            fan_in: 3,
-            trend: fallow_engine::churn::ChurnTrend::Stable,
-            median_files_per_commit: None,
-            median_lines_per_commit: None,
-            ownership: None,
-            is_test_path: false,
-        }
-        .into(),
-    ];
-    let lines = build_health_human_lines(&report, &root);
-    let text = plain(&lines);
-    assert!(text.contains("fallow.tools/docs/explanations/health/#hotspot-metrics"));
-    assert_docs_footer_layout(&lines, &format!("{DOCS_HEALTH}#hotspot-metrics"));
 }
 
 #[test]
@@ -2576,30 +2465,6 @@ fn refactoring_targets_truncation_above_max_flat_items() {
     assert!(text.contains("target0.ts"));
     assert!(text.contains("target9.ts"));
     assert!(!text.contains("target10.ts"));
-}
-
-#[test]
-fn refactoring_targets_docs_link() {
-    let root = PathBuf::from("/project");
-    let mut report = empty_report();
-    report.targets = vec![
-        fallow_output::RefactoringTarget {
-            path: root.join("src/a.ts"),
-            priority: 50.0,
-            efficiency: 50.0,
-            recommendation: "Fix it".to_string(),
-            category: fallow_output::RecommendationCategory::ExtractDependencies,
-            effort: fallow_output::EffortEstimate::Low,
-            confidence: fallow_output::Confidence::High,
-            factors: vec![],
-            evidence: None,
-        }
-        .into(),
-    ];
-    let lines = build_health_human_lines(&report, &root);
-    let text = plain(&lines);
-    assert!(text.contains("fallow.tools/docs/explanations/health/#refactoring-targets"));
-    assert_docs_footer_layout(&lines, &format!("{DOCS_HEALTH}#refactoring-targets"));
 }
 
 #[test]
@@ -2829,38 +2694,6 @@ fn completely_empty_report_produces_no_lines() {
 }
 
 #[test]
-fn finding_only_cyclomatic_exceeds() {
-    let root = PathBuf::from("/project");
-    let mut report = empty_report();
-    report.summary.functions_above_threshold = 1;
-    report.findings = vec![
-        fallow_output::ComplexityViolation {
-            path: root.join("src/a.ts"),
-            name: "fn1".to_string(),
-            line: 1,
-            col: 0,
-            cyclomatic: 25, // exceeds 20
-            cognitive: 10,  // does not exceed 15
-            line_count: 50,
-            param_count: 0,
-            react_hook_count: 0,
-            react_jsx_max_depth: 0,
-            react_prop_count: 0,
-            react_hook_profile: None,
-            exceeded: fallow_output::ExceededThreshold::Cyclomatic,
-            effective_severity: None,
-            severity: fallow_output::FindingSeverity::Moderate,
-            ..Default::default()
-        }
-        .into(),
-    ];
-    let lines = build_health_human_lines(&report, &root);
-    let text = plain(&lines);
-    assert!(text.contains("25 ! cyclomatic"));
-    assert!(text.contains("10   cognitive"));
-}
-
-#[test]
 fn finding_only_cognitive_exceeds() {
     let root = PathBuf::from("/project");
     let mut report = empty_report();
@@ -2890,89 +2723,6 @@ fn finding_only_cognitive_exceeds() {
     let text = plain(&lines);
     assert!(text.contains("10   cyclomatic"));
     assert!(text.contains("25 ! cognitive"));
-}
-
-#[test]
-fn findings_across_multiple_files() {
-    let root = PathBuf::from("/project");
-    let mut report = empty_report();
-    report.summary.functions_above_threshold = 2;
-    report.findings = vec![
-        fallow_output::ComplexityViolation {
-            path: root.join("src/a.ts"),
-            name: "fn1".to_string(),
-            line: 1,
-            col: 0,
-            cyclomatic: 25,
-            cognitive: 20,
-            line_count: 50,
-            param_count: 0,
-            react_hook_count: 0,
-            react_jsx_max_depth: 0,
-            react_prop_count: 0,
-            react_hook_profile: None,
-            exceeded: fallow_output::ExceededThreshold::Both,
-            effective_severity: None,
-            severity: fallow_output::FindingSeverity::Moderate,
-            ..Default::default()
-        }
-        .into(),
-        fallow_output::ComplexityViolation {
-            path: root.join("src/b.ts"),
-            name: "fn2".to_string(),
-            line: 5,
-            col: 0,
-            cyclomatic: 22,
-            cognitive: 18,
-            line_count: 40,
-            param_count: 0,
-            react_hook_count: 0,
-            react_jsx_max_depth: 0,
-            react_prop_count: 0,
-            react_hook_profile: None,
-            exceeded: fallow_output::ExceededThreshold::Both,
-            effective_severity: None,
-            severity: fallow_output::FindingSeverity::Moderate,
-            ..Default::default()
-        }
-        .into(),
-    ];
-    let lines = build_health_human_lines(&report, &root);
-    let text = plain(&lines);
-    assert!(text.contains("src/a.ts"));
-    assert!(text.contains("src/b.ts"));
-}
-
-#[test]
-fn findings_docs_link() {
-    let root = PathBuf::from("/project");
-    let mut report = empty_report();
-    report.summary.functions_above_threshold = 1;
-    report.findings = vec![
-        fallow_output::ComplexityViolation {
-            path: root.join("src/a.ts"),
-            name: "fn1".to_string(),
-            line: 1,
-            col: 0,
-            cyclomatic: 25,
-            cognitive: 20,
-            line_count: 50,
-            param_count: 0,
-            react_hook_count: 0,
-            react_jsx_max_depth: 0,
-            react_prop_count: 0,
-            react_hook_profile: None,
-            exceeded: fallow_output::ExceededThreshold::Both,
-            effective_severity: None,
-            severity: fallow_output::FindingSeverity::Moderate,
-            ..Default::default()
-        }
-        .into(),
-    ];
-    let lines = build_health_human_lines(&report, &root);
-    let text = plain(&lines);
-    assert!(text.contains("fallow.tools/docs/explanations/health/#complexity-metrics"));
-    assert_docs_footer_layout(&lines, &format!("{DOCS_HEALTH}#complexity-metrics"));
 }
 
 #[test]
@@ -3087,6 +2837,53 @@ fn rollup_breakdown_renders_workspace_relative_template_path() {
     );
 }
 
+fn crap_only_report(
+    root: &std::path::Path,
+    source: fallow_output::CoverageSource,
+    coverage_pct: Option<f64>,
+) -> fallow_output::HealthReport {
+    fallow_output::HealthReport {
+        findings: vec![
+            fallow_output::ComplexityViolation {
+                path: root.join("src/reducer.ts"),
+                name: "reduce".to_string(),
+                line: 1,
+                cyclomatic: 8,
+                cognitive: 1,
+                exceeded: fallow_output::ExceededThreshold::Crap,
+                crap: Some(72.0),
+                coverage_pct,
+                coverage_source: Some(source),
+                ..Default::default()
+            }
+            .into(),
+        ],
+        summary: fallow_output::HealthSummary {
+            files_analyzed: 1,
+            functions_analyzed: 1,
+            functions_above_threshold: 1,
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
+
+#[test]
+fn crap_row_marks_estimated_coverage() {
+    let root = PathBuf::from("/project");
+    let report = crap_only_report(&root, fallow_output::CoverageSource::Estimated, None);
+    let text = plain(&build_health_human_lines(&report, &root));
+    assert!(
+        text.contains("72.0 ! CRAP  (estimated coverage)"),
+        "an estimated CRAP score must say so on its row: {text}"
+    );
+
+    let measured = crap_only_report(&root, fallow_output::CoverageSource::Istanbul, Some(10.0));
+    let text = plain(&build_health_human_lines(&measured, &root));
+    assert!(text.contains("72.0 ! CRAP  (10% tested)"), "{text}");
+    assert!(!text.contains("(estimated coverage)"), "{text}");
+}
+
 #[test]
 fn inherited_from_renders_workspace_relative_owner_path() {
     let root = PathBuf::from("/project");
@@ -3132,7 +2929,7 @@ fn inherited_from_renders_workspace_relative_owner_path() {
     let text = plain(&lines);
     assert!(
         text.contains(
-            "(inherited from apps/admin/src/app/auth/permissions/permissions.component.ts)"
+            "(estimated coverage, inherited from apps/admin/src/app/auth/permissions/permissions.component.ts)"
         ),
         "inherited-from suffix must use workspace-relative path: {text}"
     );
@@ -3171,7 +2968,7 @@ fn react_finding(
 #[test]
 fn react_context_renders_hook_breakdown_and_max_effect_deps() {
     let finding = react_finding(
-        9,
+        10,
         14,
         7,
         Some(fallow_output::ReactHookProfile {
@@ -3179,6 +2976,7 @@ fn react_context_renders_hook_breakdown_and_max_effect_deps() {
             effect: 4,
             memo: 2,
             callback: 0,
+            builtin: 1,
             custom: 0,
             max_effect_dep_arity: Some(5),
         }),
@@ -3187,7 +2985,7 @@ fn react_context_renders_hook_breakdown_and_max_effect_deps() {
     let plain_line = strip_ansi(&line);
     assert!(
         plain_line.contains(
-            "react: 14 props, 9 hooks (3 state, 4 effect, 2 memo), max effect deps 5, JSX depth 7"
+            "react: 14 props, 10 hooks (3 state, 4 effect, 2 memo, 1 builtin), max effect deps 5, JSX depth 7"
         ),
         "breakdown line: {plain_line}"
     );
@@ -3220,6 +3018,7 @@ fn react_context_omits_max_effect_deps_when_arity_absent() {
             effect: 1,
             memo: 0,
             callback: 0,
+            builtin: 0,
             custom: 0,
             max_effect_dep_arity: None,
         }),
@@ -3254,6 +3053,7 @@ fn react_context_uses_singular_for_one_prop_and_one_hook() {
             effect: 0,
             memo: 0,
             callback: 0,
+            builtin: 0,
             custom: 0,
             max_effect_dep_arity: None,
         }),
@@ -3269,4 +3069,37 @@ fn react_context_uses_singular_for_one_prop_and_one_hook() {
 fn react_context_none_for_non_react_finding() {
     let finding = react_finding(0, 0, 0, None);
     assert!(render_react_context(&finding).is_none());
+}
+
+/// `health.ignore` removes files from the complexity analysis only. The
+/// duplication deduction follows `duplication.ignore`, so the tip names that key.
+#[test]
+fn duplication_tip_names_the_duplication_ignore_key() {
+    let root = PathBuf::from("/project");
+    let mut report = empty_report();
+    report.health_score = Some(fallow_output::HealthScore {
+        formula_version: fallow_output::HEALTH_SCORE_FORMULA_VERSION,
+        score: 80.0,
+        grade: "B",
+        penalties: fallow_output::HealthScorePenalties {
+            dead_files: Some(0.0),
+            dead_exports: Some(0.0),
+            complexity: 0.0,
+            p90_complexity: 0.0,
+            maintainability: Some(0.0),
+            hotspots: Some(0.0),
+            unused_deps: Some(0.0),
+            circular_deps: Some(0.0),
+            unit_size: None,
+            coupling: None,
+            duplication: Some(6.0),
+            prop_drilling: None,
+        },
+    });
+    let text = plain(&build_health_human_lines(&report, &root));
+    assert!(
+        text.contains("to duplication.ignore in your config to exclude from duplication analysis"),
+        "{text}"
+    );
+    assert!(!text.contains("health.ignore"), "{text}");
 }

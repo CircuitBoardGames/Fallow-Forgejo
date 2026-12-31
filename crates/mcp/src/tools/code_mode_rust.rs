@@ -5,13 +5,13 @@ use std::path::Path;
 
 use serde_json::json;
 
-use super::error_envelope;
+use super::code_mode_envelope::error_envelope;
 
 /// Code Mode has no Rust route yet, so it fails closed on a Rust root instead
 /// of running the JavaScript analysis on a Cargo workspace.
 const RUST_ROOT_ERROR: &str = "Code Mode has no Rust route yet";
-const RUST_ROOT_HELP: &str = "Call the standalone MCP tools. On a Rust workspace, analyze, \
-     find_dupes, check_health, check_architecture, mutation_plan and mutation_inspect run cargo fallow.";
+const RUST_ROOT_HELP: &str = "Call analyze with kind = dead-code, duplication, health or architecture. \
+     For mutants, call mutation with kind = plan or inspect.";
 
 /// The refusal of a snippet on a Rust root: the Code Mode error envelope,
 /// plus the typed `code`, `help`, `context` and `exit_code` fields.
@@ -124,7 +124,7 @@ mod tests {
     fn a_host_call_on_a_rust_root_is_refused_before_dispatch() {
         let rust = rust_workspace();
         let code = format!(
-            "return fallow.run('project_info', {{ root: {root:?} }});",
+            "return fallow.run('project', {{ root: {root:?} }});",
             root = rust.path().to_str().expect("utf8"),
         );
         let output = execute_code_mode_off_rust(
@@ -146,5 +146,30 @@ mod tests {
             "{json}"
         );
         assert_eq!(json["calls"][0]["error_kind"], "unsupported_tool");
+    }
+
+    #[test]
+    fn code_mode_allows_a_cargo_dir_with_ts_source_files_and_no_package_json() {
+        let dir = rust_workspace();
+        fs::create_dir_all(dir.path().join("fixtures")).expect("fixtures dir");
+        fs::write(
+            dir.path().join("fixtures/sample.ts"),
+            "export const value = 1;\n",
+        )
+        .expect("ts file");
+        let output = execute_code_mode_off_rust(
+            "/definitely/not/fallow".to_string(),
+            CodeExecuteParams {
+                code: "return 42;".to_string(),
+                root: Some(dir.path().display().to_string()),
+                timeout_ms: Some(5_000),
+                max_output_bytes: Some(10_000),
+            },
+            None,
+        )
+        .expect("mixed Cargo + TS root must not be refused by Code Mode");
+        let json: serde_json::Value = serde_json::from_str(&output).expect("code mode JSON");
+        assert_eq!(json["ok"], true);
+        assert_eq!(json["result"], 42);
     }
 }

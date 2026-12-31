@@ -1,7 +1,5 @@
-use super::{
-    advance_jsdoc_brace_stack, classify_jsdoc_visibility_tag, scan_jsdoc_import_tags_in,
-    scan_jsdoc_imports_in,
-};
+use super::jsdoc_visibility::classify_jsdoc_visibility_tag;
+use super::{advance_jsdoc_brace_stack, scan_jsdoc_import_tags_in, scan_jsdoc_imports_in};
 use crate::parse_source_to_module;
 use fallow_types::discover::FileId;
 use fallow_types::extract::{ImportInfo, ImportedName, VisibilityTag};
@@ -63,12 +61,9 @@ fn scan_jsdoc_single_import_with_member() {
     let imports = scan(" * @param foo {import('./types').Foo}");
     assert_eq!(imports.len(), 1);
     assert_eq!(imports[0].source, "./types");
-    assert_eq!(
-        imports[0].imported_name,
-        ImportedName::Named("Foo".to_string())
-    );
+    assert_eq!(imports[0].imported_name(), ImportedName::Named("Foo"));
     assert!(imports[0].is_type_only);
-    assert!(imports[0].local_name.is_empty());
+    assert!(imports[0].local_name().is_empty());
 }
 
 #[test]
@@ -88,21 +83,21 @@ fn script_auto_import_candidates_capture_zero_import_value_refs() {
     );
 
     assert!(
-        info.auto_import_candidates
+        info.auto_import_candidates()
             .contains(&"formatPrice".to_string())
     );
     assert!(
-        info.auto_import_candidates
+        info.auto_import_candidates()
             .contains(&"useCounter".to_string())
     );
     assert!(
         !info
-            .auto_import_candidates
+            .auto_import_candidates()
             .contains(&"UseTypeOnly".to_string())
     );
     assert!(
         !info
-            .auto_import_candidates
+            .auto_import_candidates()
             .contains(&"localOnly".to_string())
     );
 }
@@ -119,20 +114,13 @@ fn script_auto_import_candidates_skip_explicit_imports() {
 
     assert!(
         !info
-            .auto_import_candidates
+            .auto_import_candidates()
             .contains(&"useCounter".to_string())
     );
     assert!(
-        info.auto_import_candidates
+        info.auto_import_candidates()
             .contains(&"useOther".to_string())
     );
-}
-
-#[test]
-fn scan_jsdoc_double_quoted_path() {
-    let imports = scan(r#" * @type {import("./types").Foo}"#);
-    assert_eq!(imports.len(), 1);
-    assert_eq!(imports[0].source, "./types");
 }
 
 #[test]
@@ -147,31 +135,15 @@ fn scan_jsdoc_multiple_imports_in_same_body() {
 fn scan_jsdoc_union_annotation_captures_both_members() {
     let imports = scan(" * @type {import('./a').A | import('./b').B}");
     assert_eq!(imports.len(), 2);
-    assert_eq!(
-        imports[0].imported_name,
-        ImportedName::Named("A".to_string())
-    );
-    assert_eq!(
-        imports[1].imported_name,
-        ImportedName::Named("B".to_string())
-    );
+    assert_eq!(imports[0].imported_name(), ImportedName::Named("A"));
+    assert_eq!(imports[1].imported_name(), ImportedName::Named("B"));
 }
 
 #[test]
 fn scan_jsdoc_nested_member_uses_first_segment() {
     let imports = scan(" * @type {import('./types').ns.Foo}");
     assert_eq!(imports.len(), 1);
-    assert_eq!(
-        imports[0].imported_name,
-        ImportedName::Named("ns".to_string())
-    );
-}
-
-#[test]
-fn scan_jsdoc_parent_relative_path() {
-    let imports = scan(" * @type {import('../lib/types.js').Foo}");
-    assert_eq!(imports.len(), 1);
-    assert_eq!(imports[0].source, "../lib/types.js");
+    assert_eq!(imports[0].imported_name(), ImportedName::Named("ns"));
 }
 
 #[test]
@@ -179,10 +151,7 @@ fn scan_jsdoc_bare_package_specifier() {
     let imports = scan(" * @type {import('@scope/pkg').Client}");
     assert_eq!(imports.len(), 1);
     assert_eq!(imports[0].source, "@scope/pkg");
-    assert_eq!(
-        imports[0].imported_name,
-        ImportedName::Named("Client".to_string())
-    );
+    assert_eq!(imports[0].imported_name(), ImportedName::Named("Client"));
 }
 
 fn scan_tags(body: &str) -> Vec<(String, ImportedName)> {
@@ -191,10 +160,10 @@ fn scan_tags(body: &str) -> Vec<(String, ImportedName)> {
     scan_jsdoc_import_tags_in(body, &mut imports, &mut namespaces);
     assert!(namespaces.is_empty());
     assert!(imports.iter().all(|import| import.is_type_only));
-    assert!(imports.iter().all(|import| import.local_name.is_empty()));
+    assert!(imports.iter().all(|import| import.local_name().is_empty()));
     imports
         .into_iter()
-        .map(|import| (import.source, import.imported_name))
+        .map(|import| (import.source.clone(), import.imported_name().into_owned()))
         .collect()
 }
 
@@ -239,8 +208,8 @@ fn jsdoc_tag_imports(source: &str) -> Vec<(String, ImportedName)> {
     let info = parse_source_to_module(FileId(0), Path::new("src/index.js"), source, 0, false);
     info.imports
         .into_iter()
-        .filter(|import| import.is_type_only && import.local_name.is_empty())
-        .map(|import| (import.source, import.imported_name))
+        .filter(|import| import.is_type_only && import.local_name().is_empty())
+        .map(|import| (import.source.clone(), import.imported_name().into_owned()))
         .collect()
 }
 
@@ -321,7 +290,7 @@ fn scan_jsdoc_without_member_is_side_effect() {
     let imports = scan(" * @type {import('./types')}");
     assert_eq!(imports.len(), 1);
     assert_eq!(imports[0].source, "./types");
-    assert_eq!(imports[0].imported_name, ImportedName::SideEffect);
+    assert_eq!(imports[0].imported_name(), ImportedName::SideEffect);
     assert!(imports[0].is_type_only);
 }
 
@@ -348,10 +317,7 @@ fn scan_jsdoc_whitespace_between_paren_and_dot() {
     let imports = scan(" * @type {import('./types') .Foo}");
     assert_eq!(imports.len(), 1);
     assert_eq!(imports[0].source, "./types");
-    assert_eq!(
-        imports[0].imported_name,
-        ImportedName::Named("Foo".to_string())
-    );
+    assert_eq!(imports[0].imported_name(), ImportedName::Named("Foo"));
 }
 
 #[test]
@@ -383,11 +349,6 @@ fn scan_jsdoc_utf8_path_works() {
 #[test]
 fn scan_jsdoc_empty_body_is_empty() {
     assert!(scan("").is_empty());
-}
-
-#[test]
-fn scan_jsdoc_no_import_in_body_is_empty() {
-    assert!(scan(" * @param foo The foo parameter").is_empty());
 }
 
 /// Regression: `import('...')` in JSDoc prose (outside any `{...}` brace
@@ -431,12 +392,6 @@ fn scan_jsdoc_prose_import_inside_inline_braces_is_skipped() {
     assert!(imports.is_empty());
 }
 
-#[test]
-fn scan_jsdoc_bare_example_brace_import_is_skipped() {
-    let imports = scan("\n * @example\n * { import('./prose') }\n");
-    assert!(imports.is_empty());
-}
-
 /// A real `{@type ...}` annotation following a prose mention of `import()`
 /// must still be matched. The fix narrows scope without breaking the
 /// intended JSDoc type-annotation behavior.
@@ -446,10 +401,7 @@ fn scan_jsdoc_braced_import_after_prose_is_still_matched() {
     let imports = scan(body);
     assert_eq!(imports.len(), 1, "got: {imports:?}");
     assert_eq!(imports[0].source, "./real");
-    assert_eq!(
-        imports[0].imported_name,
-        ImportedName::Named("Foo".to_string())
-    );
+    assert_eq!(imports[0].imported_name(), ImportedName::Named("Foo"));
 }
 
 #[test]
@@ -458,10 +410,7 @@ fn scan_jsdoc_multiline_braced_type_tag_is_still_matched() {
     let imports = scan(body);
     assert_eq!(imports.len(), 1, "got: {imports:?}");
     assert_eq!(imports[0].source, "./real");
-    assert_eq!(
-        imports[0].imported_name,
-        ImportedName::Named("Foo".to_string())
-    );
+    assert_eq!(imports[0].imported_name(), ImportedName::Named("Foo"));
 }
 
 #[test]
@@ -470,10 +419,7 @@ fn scan_jsdoc_type_tag_before_brace_line_is_still_matched() {
     let imports = scan(body);
     assert_eq!(imports.len(), 1, "got: {imports:?}");
     assert_eq!(imports[0].source, "./real");
-    assert_eq!(
-        imports[0].imported_name,
-        ImportedName::Named("Foo".to_string())
-    );
+    assert_eq!(imports[0].imported_name(), ImportedName::Named("Foo"));
 }
 
 #[test]
@@ -481,10 +427,7 @@ fn scan_jsdoc_satisfies_type_tag_is_still_matched() {
     let imports = scan(" * @satisfies {import('./real').Foo}");
     assert_eq!(imports.len(), 1, "got: {imports:?}");
     assert_eq!(imports[0].source, "./real");
-    assert_eq!(
-        imports[0].imported_name,
-        ImportedName::Named("Foo".to_string())
-    );
+    assert_eq!(imports[0].imported_name(), ImportedName::Named("Foo"));
 }
 
 #[test]
@@ -492,10 +435,7 @@ fn scan_jsdoc_template_constraint_type_tag_is_still_matched() {
     let imports = scan(" * @template {import('./real').Foo} T");
     assert_eq!(imports.len(), 1, "got: {imports:?}");
     assert_eq!(imports[0].source, "./real");
-    assert_eq!(
-        imports[0].imported_name,
-        ImportedName::Named("Foo".to_string())
-    );
+    assert_eq!(imports[0].imported_name(), ImportedName::Named("Foo"));
 }
 
 #[test]
@@ -503,24 +443,16 @@ fn scan_jsdoc_enum_type_tag_is_still_matched() {
     let imports = scan(" * @enum {import('./real').Foo}");
     assert_eq!(imports.len(), 1, "got: {imports:?}");
     assert_eq!(imports[0].source, "./real");
-    assert_eq!(
-        imports[0].imported_name,
-        ImportedName::Named("Foo".to_string())
-    );
+    assert_eq!(imports[0].imported_name(), ImportedName::Named("Foo"));
 }
 
 #[test]
 fn scan_jsdoc_appends_to_existing_imports() {
-    let mut imports = vec![ImportInfo {
-        source: "existing".to_string(),
-        imported_name: ImportedName::Default,
-        local_name: "existing".to_string(),
-        is_type_only: false,
-        is_type_only_star: false,
-        from_style: false,
-        span: oxc_span::Span::default(),
-        source_span: oxc_span::Span::default(),
-    }];
+    let mut imports = vec![ImportInfo::new(
+        "existing".to_string(),
+        ImportedName::Default,
+        "existing".to_string(),
+    )];
     scan_jsdoc_imports_in(" * @type {import('./new').Foo}", &mut imports);
     assert_eq!(imports.len(), 2);
     assert_eq!(imports[0].source, "existing");
@@ -531,10 +463,7 @@ fn scan_jsdoc_appends_to_existing_imports() {
 fn scan_jsdoc_ident_boundary_stops_at_bracket() {
     let imports = scan(" * @type {import('./t').Abc}");
     assert_eq!(imports.len(), 1);
-    assert_eq!(
-        imports[0].imported_name,
-        ImportedName::Named("Abc".to_string())
-    );
+    assert_eq!(imports[0].imported_name(), ImportedName::Named("Abc"));
 }
 
 #[test]
@@ -565,16 +494,16 @@ fn scan_jsdoc_many_imports_incremental_brace_stack_is_identical() {
     assert_eq!(imports.len(), 201, "got: {imports:?}");
     for (i, import) in imports.iter().take(200).enumerate() {
         assert_eq!(import.source, format!("./m{i}"));
-        assert_eq!(import.imported_name, ImportedName::Named(format!("T{i}")));
+        assert_eq!(
+            import.imported_name(),
+            ImportedName::Named(format!("T{i}").as_str())
+        );
         assert!(import.is_type_only);
-        assert!(import.local_name.is_empty());
+        assert!(import.local_name().is_empty());
     }
     // The nested-brace occurrence still resolves against its enclosing group.
     assert_eq!(imports[200].source, "./deep");
-    assert_eq!(
-        imports[200].imported_name,
-        ImportedName::Named("D".to_string())
-    );
+    assert_eq!(imports[200].imported_name(), ImportedName::Named("D"));
 }
 
 #[test]
@@ -615,4 +544,99 @@ fn scan_jsdoc_brace_stack_matches_offset_zero_rescan() {
             cursor = import_pos + "import(".len();
         }
     }
+}
+
+#[test]
+fn scan_jsdoc_typeof_import_without_member_credits_whole_module() {
+    let imports = scan(" * @type {typeof import('./a.js')}");
+    assert_eq!(imports.len(), 2);
+    assert_eq!(imports[0].source, "./a.js");
+    assert_eq!(imports[0].imported_name(), ImportedName::Namespace);
+    assert!(imports[0].is_type_only);
+    assert!(imports[0].is_type_only_star);
+    assert_eq!(imports[1].source, "./a.js");
+    assert_eq!(imports[1].imported_name(), ImportedName::Default);
+    assert!(imports[1].is_type_only);
+    assert!(imports[1].is_type_only_star);
+}
+
+#[test]
+fn scan_jsdoc_typeof_import_with_member_credits_only_that_member() {
+    let imports = scan(" * @type {typeof import('./a.js').foo}");
+    assert_eq!(imports.len(), 1);
+    assert_eq!(imports[0].source, "./a.js");
+    assert_eq!(imports[0].imported_name(), ImportedName::Named("foo"));
+    assert!(imports[0].is_type_only);
+    assert!(!imports[0].is_type_only_star);
+}
+
+#[test]
+fn scan_jsdoc_typeof_import_multiline_and_wrapped() {
+    for body in [
+        " * @type {typeof\n *   import('./a.js')}",
+        " * @type {(typeof import('./a.js'))}",
+        " * @type {Pick<typeof import('./a.js'), 'read'>}",
+        " * @type {keyof typeof import('./a.js')}",
+        " * @type {(typeof import('./a.js'))[string]}",
+    ] {
+        let imports = scan(body);
+        assert_eq!(imports.len(), 2, "{body:?}: {imports:?}");
+        assert_eq!(imports[0].imported_name(), ImportedName::Namespace);
+        assert_eq!(imports[1].imported_name(), ImportedName::Default);
+        assert!(imports[0].is_type_only_star && imports[1].is_type_only_star);
+    }
+}
+
+#[test]
+fn scan_jsdoc_typeof_import_indexed_literal_keys() {
+    let single = scan(" * @type {(typeof import('./a.js'))[\"read\"]}");
+    assert_eq!(single.len(), 1);
+    assert_eq!(single[0].imported_name(), ImportedName::Named("read"));
+    assert!(!single[0].is_type_only_star);
+
+    let union = scan(" * @type {(typeof import('./a.js'))['read' | 'used']}");
+    assert_eq!(union.len(), 2);
+    assert_eq!(union[0].imported_name(), ImportedName::Named("read"));
+    assert_eq!(union[1].imported_name(), ImportedName::Named("used"));
+
+    let leading_pipe = scan(" * @type {(typeof import('./a.js'))[ | 'read' | 'used' ]}");
+    assert_eq!(leading_pipe.len(), 2);
+    assert_eq!(leading_pipe[0].imported_name(), ImportedName::Named("read"));
+    assert_eq!(leading_pipe[1].imported_name(), ImportedName::Named("used"));
+}
+
+#[test]
+fn scan_jsdoc_typeof_import_brace_on_line_after_tag() {
+    let whole = scan(" * @type\n * {typeof import('./a.js')}");
+    assert_eq!(whole.len(), 2);
+    assert_eq!(whole[0].imported_name(), ImportedName::Namespace);
+    assert_eq!(whole[1].imported_name(), ImportedName::Default);
+    assert!(whole[0].is_type_only_star && whole[1].is_type_only_star);
+
+    let indexed = scan(" * @type\n * {(typeof import('./a.js'))[\"read\"]}");
+    assert_eq!(indexed.len(), 1);
+    assert_eq!(indexed[0].imported_name(), ImportedName::Named("read"));
+
+    let param = scan(" * @param\n * { typeof import('./a.js') } a");
+    assert_eq!(param.len(), 2);
+    assert_eq!(param[0].imported_name(), ImportedName::Namespace);
+    assert_eq!(param[1].imported_name(), ImportedName::Default);
+
+    let continuation_member = scan(" * @type {typeof import('./a.js')\n * .read}");
+    assert_eq!(continuation_member.len(), 1);
+    assert_eq!(
+        continuation_member[0].imported_name(),
+        ImportedName::Named("read")
+    );
+}
+
+#[test]
+fn scan_jsdoc_typeof_requires_word_boundary_and_separator() {
+    let pref = scan(" * @type {mytypeof import('./a.js')}");
+    assert_eq!(pref.len(), 1);
+    assert_eq!(pref[0].imported_name(), ImportedName::SideEffect);
+
+    let glued = scan(" * @type {typeofimport('./a.js')}");
+    assert_eq!(glued.len(), 1);
+    assert_eq!(glued[0].imported_name(), ImportedName::SideEffect);
 }

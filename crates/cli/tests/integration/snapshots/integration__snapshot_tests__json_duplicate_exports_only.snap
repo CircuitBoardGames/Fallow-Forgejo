@@ -1,16 +1,16 @@
 ---
 source: crates/cli/tests/integration/snapshot_tests.rs
-assertion_line: 1190
 expression: redact_version(&json_str)
 ---
 {
   "kind": "dead-code",
-  "schema_version": 10,
+  "protocol_version": 1,
+  "schema_version": 1,
   "version": "[VERSION]",
   "elapsed_ms": 0,
-  "total_issues": 1,
+  "total_findings": 1,
   "summary": {
-    "total_issues": 1,
+    "total_findings": 1,
     "unused_files": 0,
     "unused_exports": 0,
     "unused_types": 0,
@@ -42,13 +42,6 @@ expression: redact_version(&json_str)
     "type_only_dependencies": 0,
     "test_only_dependencies": 0,
     "dev_dependencies_in_production": 0,
-    "circular_dependencies": 0,
-    "re_export_cycles": 0,
-    "package_cycles": 0,
-    "boundary_violations": 0,
-    "boundary_coverage_violations": 0,
-    "boundary_call_violations": 0,
-    "policy_violations": 0,
     "stale_suppressions": 0,
     "unused_catalog_entries": 0,
     "empty_catalog_groups": 0,
@@ -59,53 +52,43 @@ expression: redact_version(&json_str)
     "mixed_client_server_barrels": 0,
     "misplaced_directives": 0,
     "route_collisions": 0,
-    "dynamic_segment_name_conflicts": 0
+    "dynamic_segment_name_conflicts": 0,
+    "by_rule": {
+      "duplicate-export": 1
+    }
   },
-  "unused_files": [],
-  "unused_exports": [],
-  "unused_types": [],
-  "private_type_leaks": [],
-  "deprecated_exports_in_use": [],
-  "unused_dependencies": [],
-  "unused_dev_dependencies": [],
-  "unused_optional_dependencies": [],
-  "unused_enum_members": [],
-  "unused_class_members": [],
-  "unresolved_imports": [],
-  "unlisted_dependencies": [],
-  "unlisted_binaries": [],
-  "duplicate_exports": [
+  "analysis_coverage": {
+    "complete": true,
+    "blind_spots": []
+  },
+  "exit_code": 0,
+  "findings": [
     {
-      "export_name": "Config",
-      "locations": [
-        {
-          "path": "src/config.ts",
-          "line": 15,
-          "col": 0
-        },
-        {
-          "path": "src/types.ts",
-          "line": 30,
-          "col": 0
-        }
-      ],
+      "rule": "duplicate-export",
+      "finding_id": "f1:duplicate-export:f13c89a9452fb536",
+      "severity": "warn",
+      "location": {
+        "path": "src/config.ts",
+        "line": 15,
+        "col": 0
+      },
       "actions": [
         {
           "type": "add-to-config",
           "auto_fixable": true,
-          "description": "Add an ignoreExports rule so these files are excluded from duplicate-export grouping (use when this duplication is an intentional namespace-barrel API).",
+          "description": "Add an ignoreExports rule for this export name so these files are excluded from its duplicate-export group (use when this duplication is an intentional namespace-barrel API).",
           "config_key": "ignoreExports",
           "value": [
             {
               "file": "src/config.ts",
               "exports": [
-                "*"
+                "Config"
               ]
             },
             {
               "file": "src/types.ts",
               "exports": [
-                "*"
+                "Config"
               ]
             }
           ],
@@ -115,7 +98,7 @@ expression: redact_version(&json_str)
           "type": "remove-duplicate",
           "auto_fixable": false,
           "description": "Keep one canonical export location and remove the others",
-          "note": "If every location is the sole `index.*` of its directory, this is likely an intentional namespace-barrel API. Prefer adding these files to `ignoreExports` over removing exports."
+          "note": "If every location is the sole `index.*` of its directory, this is likely an intentional namespace-barrel API. Prefer adding the duplicate export names of these files to `ignoreExports` over removing exports."
         },
         {
           "type": "suppress-line",
@@ -124,28 +107,26 @@ expression: redact_version(&json_str)
           "comment": "// fallow-ignore-next-line duplicate-export",
           "scope": "per-location"
         }
-      ]
+      ],
+      "details": {
+        "export_name": "Config",
+        "locations": [
+          {
+            "path": "src/config.ts",
+            "line": 15,
+            "col": 0
+          },
+          {
+            "path": "src/types.ts",
+            "line": 30,
+            "col": 0
+          }
+        ]
+      }
     }
   ],
-  "type_only_dependencies": [],
-  "test_only_dependencies": [],
-  "dev_dependencies_in_production": [],
-  "circular_dependencies": [],
-  "re_export_cycles": [],
-  "package_cycles": [],
-  "boundary_violations": [],
-  "boundary_coverage_violations": [],
-  "boundary_call_violations": [],
-  "policy_violations": [],
-  "stale_suppressions": [],
-  "unused_catalog_entries": [],
-  "empty_catalog_groups": [],
-  "unresolved_catalog_references": [],
-  "unused_dependency_overrides": [],
-  "misconfigured_dependency_overrides": [],
-  "invalid_client_exports": [],
-  "mixed_client_server_barrels": [],
-  "misplaced_directives": [],
-  "route_collisions": [],
-  "dynamic_segment_name_conflicts": []
+  "type_aware": {
+    "enabled": false,
+    "version": null
+  }
 }

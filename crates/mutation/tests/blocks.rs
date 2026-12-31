@@ -32,7 +32,8 @@ fn run(source: &str, blocks: &[ScriptBlock], options: &MutationOptions) -> Instr
         Ok(result) => result,
         Err(error) => panic!("instrument failed: {error}"),
     };
-    for mutant in &result.mutants {
+    let skipped = result.skipped.iter().map(|entry| &entry.mutant);
+    for mutant in result.mutants.iter().chain(skipped) {
         let start = mutant.span.0 as usize;
         assert_eq!(&source[start..mutant.span.1 as usize], mutant.original);
         let line_start = source[..start].rfind('\n').map_or(0, |index| index + 1);
@@ -103,6 +104,18 @@ fn vue_setup_block_is_instrumented_in_place() {
     assert_eq!(bodies.len(), 1);
     assert!(bodies[0].contains("function __fallow_m_a(id)"));
     assert_valid(&bodies[0], SourceKind::Ts);
+}
+
+/// `run` checks the file position of each skipped mutant.
+#[test]
+fn a_skipped_mutant_of_a_block_has_the_position_in_the_file() {
+    let source =
+        "<template />\n<script setup lang=\"ts\">\nconst double = (x) => x * 1\n</script>\n";
+    let span = body(source, "<script setup", "</script>");
+    let blocks = [block(span, SourceKind::Ts, ScriptRole::VueSetup)];
+    let result = run(source, &blocks, &MutationOptions::default());
+    assert_eq!(result.skipped.len(), 1);
+    assert_eq!(result.skipped[0].mutant.line, 3);
 }
 
 #[test]
@@ -233,7 +246,11 @@ fn svelte_runes_stay_in_place_and_their_arguments_mutate() {
     for operator_text in ["*", ">", "+=", "'a'"] {
         assert!(originals.contains(&operator_text), "{operator_text}");
     }
-    assert!(result.code.contains("$state((__fallow_m_a("));
+    assert!(
+        result
+            .code
+            .contains("$state((typeof __fallow_m_a === \"function\" && __fallow_m_a(")
+    );
     assert!(result.code.contains("$effect(() => {"));
     assert_eq!(result.code.matches("function __fallow_m_a(id)").count(), 1);
 }
@@ -296,4 +313,50 @@ fn a_parse_error_in_one_block_fails_the_file() {
     let error = instrument_blocks(source, "src/A.vue", &blocks, &MutationOptions::default())
         .expect_err("a parse error");
     assert!(error.to_string().contains("does not parse"));
+}
+
+#[test]
+fn identical_blocks_count_occurrences_before_range_selection() {
+    let source = "x = true;\nx = true;";
+    let blocks = [
+        block((10, 19), SourceKind::Js, ScriptRole::SvelteInstance),
+        block((0, 9), SourceKind::Js, ScriptRole::SvelteModule),
+    ];
+    let full = run(source, &blocks, &MutationOptions::default());
+    let selected = run(
+        source,
+        &blocks,
+        &MutationOptions {
+            ranges: Some(vec![(10, 19)]),
+            ..MutationOptions::default()
+        },
+    );
+    assert_eq!(full.mutants.len(), 2);
+    assert_ne!(full.mutants[0].id, full.mutants[1].id);
+    assert_eq!(selected.mutants, full.mutants[1..]);
+}
+
+#[test]
+fn a_global_proves_no_size_in_a_block_because_another_block_can_hide_it() {
+    let source = "<script>const String = () => ({ length: -1 });</script>\n<script setup lang=\"ts\">\nconst q = String().length > 0;\nconst t = `a${q}`.length > 0;\n</script>\n";
+    let blocks = [
+        block(
+            body(source, "<script>", "</script>"),
+            SourceKind::Js,
+            ScriptRole::VueScript,
+        ),
+        block(
+            body(source, "<script setup", "</script>"),
+            SourceKind::Ts,
+            ScriptRole::VueSetup,
+        ),
+    ];
+    let result = run(source, &blocks, &MutationOptions::default());
+    let swaps: Vec<_> = result
+        .mutants
+        .iter()
+        .filter(|mutant| mutant.replacement == "!=")
+        .map(|mutant| mutant.line)
+        .collect();
+    assert_eq!(swaps, [3]);
 }

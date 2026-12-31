@@ -3,7 +3,7 @@
 use crate::root_envelopes::{attach_telemetry_meta, serialize_named_json_output};
 use serde::Serialize;
 
-/// Envelope emitted by `fallow explain <issue-type> --format json`.
+/// Envelope emitted by `fallow explain <rule> --format json`.
 ///
 /// Standalone rule explanation. This command does not run project analysis
 /// and intentionally returns a compact object without `schema_version` /
@@ -13,23 +13,40 @@ use serde::Serialize;
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[cfg_attr(
     feature = "schema",
-    schemars(title = "fallow explain <issue-type> --format json")
+    schemars(title = "fallow explain <rule> --format json")
 )]
 pub struct ExplainOutput {
-    /// Issue-type identifier, e.g. `unused-export`.
+    /// Rule identifier, e.g. `unused-export`.
     pub id: String,
-    /// Human-readable issue-type name.
+    /// Human-readable rule name.
     pub name: String,
-    /// One-line description of what the issue type reports.
+    /// One-line description of what the rule reports.
     pub summary: String,
-    /// Why the issue matters.
+    /// Why the finding matters.
     pub rationale: String,
-    /// Illustrative code example of the issue.
+    /// Illustrative code example of the finding.
     pub example: String,
+    /// The files of a small project that makes the rule report a finding.
+    /// For a rule that reports on a change, the files after the change.
+    /// Empty when the rule has no example project.
+    pub example_files: Vec<ExplainExampleFile>,
+    /// The files of the example project before the change. Empty unless the
+    /// rule reports on a change.
+    pub example_base_files: Vec<ExplainExampleFile>,
     /// How to resolve findings of this type.
     pub how_to_fix: String,
-    /// Public documentation URL for the issue type.
+    /// Public documentation URL for the rule.
     pub docs: String,
+}
+
+/// One file of the example project of a rule.
+#[derive(Debug, Clone, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ExplainExampleFile {
+    /// The path from the project root, with `/` separators.
+    pub path: String,
+    /// The text of the file.
+    pub code: String,
 }
 
 /// Serialize the `fallow explain --format json` envelope.
@@ -51,6 +68,9 @@ pub fn serialize_explain_json_output(
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[cfg_attr(feature = "schema", schemars(title = "fallow inspect --format json"))]
 pub struct InspectOutput {
+    /// Completeness and fallback verdicts for the inspected target.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gate_outcomes: Option<crate::GateOutcomes>,
     /// What was inspected: a file or a specific exported symbol.
     pub target: InspectTargetDescriptor,
     /// Graph identity facts about the target.
@@ -195,7 +215,7 @@ pub struct InspectEvidence {
 /// Cloud, paired with the functions of the local file.
 ///
 /// `null` in a count means "not measured", never zero.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, serde::Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct InspectCloudEvidence {
     /// Outcome of the cloud read.
@@ -235,7 +255,7 @@ impl InspectCloudEvidence {
 }
 
 /// Status of the [`InspectCloudEvidence`] section.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum InspectCloudStatus {
@@ -266,7 +286,7 @@ impl InspectCloudStatus {
 }
 
 /// File summary of the [`InspectCloudEvidence`] section.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, serde::Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct InspectCloudSummary {
     /// Deployed functions of the file.
@@ -288,7 +308,7 @@ pub struct InspectCloudSummary {
 }
 
 /// How a local function was paired with a deployed function.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum InspectCloudMatch {
@@ -299,7 +319,7 @@ pub enum InspectCloudMatch {
 }
 
 /// Error counts of one function.
-#[derive(Debug, Clone, Copy, Serialize)]
+#[derive(Debug, Clone, Copy, Serialize, serde::Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct InspectCloudErrors {
     /// Error groups attributed to the function.
@@ -309,7 +329,7 @@ pub struct InspectCloudErrors {
 }
 
 /// One local function with its production data.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, serde::Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct InspectCloudFunction {
     /// Function name in the local file.
@@ -353,7 +373,7 @@ pub struct InspectCloudFunction {
 }
 
 /// One production caller of an [`InspectCloudFunction`].
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, serde::Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct InspectCloudCaller {
     /// Stable id of the calling function.
@@ -369,7 +389,7 @@ pub struct InspectCloudCaller {
 }
 
 /// One local function without a deployed function.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, serde::Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct InspectCloudUnpairedFunction {
     /// Function name in the local file.
@@ -464,7 +484,7 @@ pub fn serialize_inspect_json_output(
     output: InspectOutput,
     analysis_run_id: Option<&str>,
 ) -> Result<serde_json::Value, serde_json::Error> {
-    let mut value = serialize_named_json_output(output, "inspect_target")?;
+    let mut value = serialize_named_json_output(output, "inspect-target")?;
     attach_telemetry_meta(&mut value, analysis_run_id);
     Ok(value)
 }
@@ -509,6 +529,8 @@ mod tests {
             summary: "summary".to_string(),
             rationale: "rationale".to_string(),
             example: "example".to_string(),
+            example_files: Vec::new(),
+            example_base_files: Vec::new(),
             how_to_fix: "fix".to_string(),
             docs: "https://example.test".to_string(),
         };
@@ -526,6 +548,7 @@ mod tests {
     #[test]
     fn inspect_json_output_uses_output_owned_root_contract() {
         let output = InspectOutput {
+            gate_outcomes: None,
             target: InspectTargetDescriptor::File {
                 file: "src/app.ts".to_string(),
             },
@@ -585,7 +608,7 @@ mod tests {
         let value = serialize_inspect_json_output(output, Some("run-inspect"))
             .expect("inspect output should serialize");
 
-        assert_eq!(value["kind"], "inspect_target");
+        assert_eq!(value["kind"], "inspect-target");
         assert_eq!(
             value["_meta"]["telemetry"]["analysis_run_id"],
             "run-inspect"

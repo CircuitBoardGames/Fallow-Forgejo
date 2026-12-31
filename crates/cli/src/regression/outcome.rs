@@ -1,33 +1,5 @@
 use super::Tolerance;
-
-/// Result of a regression check.
-#[derive(Debug)]
-pub enum RegressionOutcome {
-    /// No regression — current issues are within tolerance.
-    Pass {
-        baseline_total: usize,
-        current_total: usize,
-    },
-    /// Regression exceeded tolerance.
-    Exceeded {
-        baseline_total: usize,
-        current_total: usize,
-        tolerance: Tolerance,
-        /// Per-type deltas for human output.
-        type_deltas: Vec<(&'static str, i64)>,
-    },
-    /// Regression check was skipped (e.g., --changed-since active).
-    Skipped { reason: &'static str },
-}
-
-impl RegressionOutcome {
-    /// Whether this outcome should cause a non-zero exit code.
-    #[must_use]
-    pub const fn is_failure(&self) -> bool {
-        matches!(self, Self::Exceeded { .. })
-    }
-}
-
+pub use fallow_engine::programmatic::gates::RegressionOutcome;
 /// Print regression outcome to stderr (human-readable summary).
 pub fn print_regression_outcome(outcome: &RegressionOutcome) {
     match outcome {
@@ -37,8 +9,8 @@ pub fn print_regression_outcome(outcome: &RegressionOutcome) {
         } => {
             let delta = crate::count_delta::signed_delta(*current_total, *baseline_total);
             let sign = if delta >= 0 { "+" } else { "" };
-            eprintln!(
-                "Regression check passed: {current_total} issues (baseline: {baseline_total}, \
+            errln!(
+                "Regression check passed: {current_total} findings (baseline: {baseline_total}, \
                  delta: {sign}{delta})"
             );
         }
@@ -53,13 +25,13 @@ pub fn print_regression_outcome(outcome: &RegressionOutcome) {
                 Tolerance::Percentage(pct) => format!("{pct}%"),
                 Tolerance::Absolute(abs) => format!("{abs}"),
             };
-            eprintln!(
-                "Regression detected: {current_total} issues (baseline: {baseline_total}, \
+            errln!(
+                "Regression detected: {current_total} findings (baseline: {baseline_total}, \
                  delta: +{delta}, tolerance: {tol_str})"
             );
             for (name, d) in type_deltas {
                 let sign = if *d > 0 { "+" } else { "" };
-                eprintln!("  {name}: {sign}{d}");
+                errln!("  {name}: {sign}{d}");
             }
         }
         RegressionOutcome::Skipped { .. } => {}

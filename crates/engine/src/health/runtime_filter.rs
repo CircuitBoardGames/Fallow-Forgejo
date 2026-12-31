@@ -73,11 +73,14 @@ pub(super) fn apply_runtime_coverage_filters(
 
     let changed_review = retain_hot_paths_in_change_scope(report, ctx);
 
+    // The runtime gate reads the cold-code signal even when no rows are shown.
     refresh_runtime_coverage_verdict(report, changed_review);
 
     if let Some(top) = ctx.top {
         report.findings.truncate(top);
         report.hot_paths.truncate(top);
+        report.blast_radius.truncate(top);
+        report.importance.truncate(top);
     }
     report.refresh_optimization_target_warning();
 }
@@ -157,12 +160,7 @@ fn refresh_runtime_coverage_verdict(
     report.signals =
         build_runtime_coverage_signals(has_license_grace, has_cold_signal, has_changed_hot_path);
 
-    report.verdict = pick_primary_verdict(
-        has_license_grace,
-        has_cold_signal,
-        has_changed_hot_path,
-        pr_context,
-    );
+    report.verdict = pick_primary_verdict(&report.signals, pr_context);
 }
 
 fn build_runtime_coverage_signals(
@@ -184,28 +182,17 @@ fn build_runtime_coverage_signals(
 }
 
 fn pick_primary_verdict(
-    has_license_grace: bool,
-    has_cold_signal: bool,
-    has_changed_hot_path: bool,
+    signals: &[fallow_output::RuntimeCoverageSignal],
     pr_context: bool,
 ) -> fallow_output::RuntimeCoverageReportVerdict {
-    if has_license_grace {
-        return fallow_output::RuntimeCoverageReportVerdict::LicenseExpiredGrace;
-    }
-    if pr_context {
-        if has_changed_hot_path {
-            return fallow_output::RuntimeCoverageReportVerdict::HotPathTouched;
-        }
-        if has_cold_signal {
-            return fallow_output::RuntimeCoverageReportVerdict::ColdCodeDetected;
-        }
+    use fallow_output::{RuntimeCoverageReportVerdict as Verdict, RuntimeCoverageSignal as Signal};
+    if signals.contains(&Signal::LicenseExpiredGrace) {
+        Verdict::LicenseExpiredGrace
+    } else if pr_context && signals.contains(&Signal::HotPathTouched) {
+        Verdict::HotPathTouched
+    } else if signals.contains(&Signal::ColdCodeDetected) {
+        Verdict::ColdCodeDetected
     } else {
-        if has_cold_signal {
-            return fallow_output::RuntimeCoverageReportVerdict::ColdCodeDetected;
-        }
-        if has_changed_hot_path {
-            return fallow_output::RuntimeCoverageReportVerdict::HotPathTouched;
-        }
+        Verdict::Clean
     }
-    fallow_output::RuntimeCoverageReportVerdict::Clean
 }

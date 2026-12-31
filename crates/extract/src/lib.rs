@@ -1,8 +1,14 @@
-//! Parsing and extraction engine for fallow codebase intelligence.
+//! Parsing and extraction engine for fallow.
 //!
 //! This crate handles all file parsing: JS/TS via Oxc, Vue/Svelte SFC extraction,
 //! Astro frontmatter, MDX import/export extraction, CSS Module class name extraction,
 //! HTML asset reference extraction, and incremental caching of parse results.
+//!
+//! User documentation for the supported file types is on [fallow.tools](https://fallow.tools/docs/analysis/file-types/):
+//!
+//! - [Supported file types](https://fallow.tools/docs/analysis/file-types/)
+//! - [CSS analysis](https://fallow.tools/docs/analysis/css-analysis/)
+//! - [Framework plugins](https://fallow.tools/docs/frameworks/built-in/)
 
 #![warn(missing_docs)]
 #![cfg_attr(not(test), deny(clippy::disallowed_methods))]
@@ -18,6 +24,7 @@
 pub mod alchemy;
 mod asset_url;
 pub mod astro;
+mod babel;
 mod binding_references;
 pub mod cache;
 pub(crate) mod complexity;
@@ -26,51 +33,83 @@ mod component_contracts;
 pub(crate) mod cost;
 pub mod css;
 pub mod css_classes;
+mod css_composes;
+mod css_container_style;
+mod css_imports;
 pub mod css_in_js;
 mod css_mask;
 mod css_masked_bytes;
 pub mod css_metrics;
 mod css_module_classes;
+mod css_property_reads;
+mod css_url;
 pub mod dom_classes;
 pub mod effect_facts;
 mod effect_schema;
+mod enum_type_uses;
 pub mod federation_runtime;
 pub mod flags;
 mod function_body;
+mod function_contracts;
 mod function_hash;
+use fallow_types::generated_file;
 pub mod glimmer;
 pub(crate) mod graphql;
 pub(crate) mod html;
 mod iconify;
+mod import_type_uses;
 pub mod inventory;
 pub mod js_text;
 mod jsdoc_attach;
 mod jsdoc_deprecated;
+mod jsdoc_imports;
 mod literal_membership;
+mod markdown;
+pub use markdown::with_markdown_source;
+mod checked_creates;
 pub mod mdx;
 mod module_info;
 mod module_parse;
 mod namespace_member_uses;
 mod nesting;
+mod node_modules_path;
 pub mod og_image;
+mod opaque_loads;
+pub mod orm_schema;
+mod outer_client_writes;
 mod parse;
 mod parse_degradation;
+mod parse_options;
+mod program_observer;
+mod route_loader_uses;
 pub mod sfc;
+mod sfc_blocks;
 pub mod sfc_css;
 mod sfc_props;
+mod sfc_store;
 mod sfc_template;
+mod sfc_use_vmodel;
+mod shared_state;
 pub mod similar_code;
+mod sink_identity;
 mod source_map;
+mod split_facts;
 mod stack;
+pub mod style_preprocessor;
+mod style_tokens;
 pub mod suppress;
+mod suppress_literals;
+mod suppress_markers;
 /// Tailwind CSS arbitrary-value detection.
 pub mod tailwind;
 pub(crate) mod template_complexity;
 mod template_expression_scan;
 mod template_usage;
+mod test_signals;
 /// Visitor utilities for AST extraction.
 pub mod visitor;
 
+use fallow_types::discover::MarkdownDialect;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -79,6 +118,9 @@ use rayon::prelude::*;
 use cache::CacheStore;
 use fallow_types::discover::{DiscoveredFile, FileId};
 
+pub use babel::{
+    collect_babel_options_packages, resolve_babel_plugin_name, resolve_babel_preset_name,
+};
 pub use fallow_types::extract::{
     AngularComponentFieldArrayTypeFact, AngularTemplateMemberAccessFact, AngularThisSpreadFact,
     ClassHeritageInfo, ClassThisMemberAccessFact, ClassThisWholeObjectUseFact,
@@ -112,16 +154,23 @@ pub use css_classes::{
 };
 pub use css_in_js::{
     ConsumerQuery, CssInJsObjectSheets, CssInJsToken, CssInJsTokenDef, CssInJsTokenOrigin,
-    TokenConsumerHit, css_in_js_consumer_scan, css_in_js_object_sheets, css_in_js_theme_token_defs,
-    css_in_js_token_defs, css_in_js_virtual_stylesheet,
+    TokenConsumerHit, css_in_js_all_token_defs, css_in_js_consumer_scan, css_in_js_object_sheets,
+    css_in_js_theme_token_defs, css_in_js_token_defs, css_in_js_virtual_stylesheet,
 };
 pub use css_metrics::{compute_css_analytics, parse_css_color_rgb};
 pub use dom_classes::{DomClassScan, scan_dom_class_values};
+pub use function_contracts::{ParameterCondition, parameter_conditions};
+pub use generated_file::is_generated_file;
 pub use glimmer::{is_glimmer_file, strip_glimmer_templates};
+pub use html::html_has_local_references;
 pub use js_text::JsText;
 pub use mdx::{extract_mdx_statements, extract_mdx_statements_mapped};
 pub(crate) use nesting::parse_style_bounded;
-pub use nesting::{MAX_NESTING_DEPTH, parse_bounded, parse_bounded_or_default};
+pub use nesting::{
+    MAX_NESTING_DEPTH, fragment_within_limits, parse_bounded, parse_bounded_for_file,
+    parse_bounded_or_default,
+};
+pub use program_observer::{ObservedProgram, ProgramObserver};
 pub use sfc::{
     SourceRegion, extract_sfc_scripts, extract_sfc_styles, extract_sfc_template_regions,
     is_sfc_file, sfc_merged_script_source,
@@ -130,9 +179,13 @@ pub use sfc_css::{
     scoped_unused_classes, sfc_preprocessor_virtual_stylesheet, sfc_virtual_stylesheet,
 };
 pub use similar_code::extract_similar_code_functions;
+pub use sink_identity::sink_identity_text;
 pub use source_map::{ExtractionResult, ScriptSection, embedded_script_sections};
 pub use stack::register_thread_stack;
+pub use suppress_literals::parse_suppressions_for_file;
+pub use suppress_markers::{SuppressionMarker, suppression_markers_for_file};
 pub use tailwind::{TailwindArbitraryUse, scan_tailwind_arbitrary_values};
+pub use template_usage::TEMPLATE_SINK_CALLEE_PREFIX;
 
 #[expect(
     clippy::expect_used,
@@ -142,7 +195,11 @@ fn static_regex(pattern: &str) -> regex::Regex {
     regex::Regex::new(pattern).expect("static regex pattern should compile")
 }
 
-pub use module_parse::{parse_source_to_module, parse_source_to_module_with_flags};
+#[cfg(test)]
+use module_parse::parse_source_to_module_with_mode;
+pub use module_parse::{
+    parse_source_to_module, parse_source_to_module_with_flags, parse_source_without_optional_facts,
+};
 
 /// Leading UTF-8 byte order mark codepoint.
 ///
@@ -170,6 +227,64 @@ fn strip_bom(source: &str) -> &str {
     source.strip_prefix(BOM_CHAR).unwrap_or(source)
 }
 
+/// The value of [`ModuleInfo::content_hash`] for a file with the content
+/// `raw_source`: the hash of the source without its leading byte order mark.
+///
+/// A caller that holds another copy of a file, such as an editor buffer,
+/// compares this value with the hash of a parsed module to learn whether the
+/// parse read the same content.
+#[must_use]
+pub fn source_content_hash(raw_source: &str) -> u64 {
+    xxhash_rust::xxh3::xxh3_64(strip_bom(raw_source).as_bytes())
+}
+
+fallow_types::flag_set! {
+    /// The optional facts that a parse run must give for each module.
+    pub struct ParseNeeds {
+        /// Per-function complexity, for the `health` command.
+        COMPLEXITY,
+        /// The call facts (`ModuleInfo::function_contracts`), for the rules that
+        /// read them.
+        CALL_FACTS,
+        /// The feature flag facts (`ModuleInfo::flag_uses` and
+        /// `ModuleInfo::flag_registry_facts`), for the feature flag report.
+        FLAGS,
+        /// The component contract facts (`ModuleInfo::component_contracts`), for
+        /// the `absent-component-prop` rule.
+        COMPONENT_CONTRACTS,
+        /// The low-signal test facts (`ModuleInfo::test_signals`), for the
+        /// `low-signal-test` rule.
+        TEST_SIGNALS,
+        /// The checked creates (`ModuleInfo::checked_creates`), for the
+        /// `missing-unique-constraint` rule.
+        CHECKED_CREATES,
+        /// The security facts (`ModuleInfo::security_sinks` and the related
+        /// fields), for the security rules.
+        SECURITY,
+    }
+}
+
+impl ParseNeeds {
+    /// Every optional fact. A caller without a resolved config uses this to
+    /// get a full module.
+    pub const ALL: Self = fallow_types::flag_set!(ParseNeeds {
+        COMPLEXITY: true,
+        CALL_FACTS: true,
+        FLAGS: true,
+        COMPONENT_CONTRACTS: true,
+        TEST_SIGNALS: true,
+        CHECKED_CREATES: true,
+        SECURITY: true,
+    });
+
+    /// Whether a parse that collected the facts of `self` gives every fact
+    /// that `needs` asks for.
+    #[must_use]
+    pub const fn covers(self, needs: Self) -> bool {
+        self.contains(needs)
+    }
+}
+
 /// Parse all files, extracting imports and exports.
 ///
 /// Small file sets use a sequential fast path to avoid parallel scheduling
@@ -183,6 +298,9 @@ fn strip_bom(source: &str) -> &str {
 /// Flag detection uses the built-in patterns only. A caller with a resolved
 /// config uses [`parse_all_files_cancellable`] with the config's patterns,
 /// because the cache keys on them.
+///
+/// The modules carry no call facts, as in a run of the default config. A
+/// caller that reads them uses [`parse_all_files_with_mode`].
 pub fn parse_all_files(
     files: &[DiscoveredFile],
     cache: Option<&CacheStore>,
@@ -208,6 +326,7 @@ pub fn parse_all_files(
 ///
 /// `flag_patterns` are the user flag patterns that detection applies on top
 /// of the built-in ones. They must match the patterns the cache was keyed on.
+/// The modules carry no call facts, as for [`parse_all_files`].
 pub fn parse_all_files_cancellable(
     files: &[DiscoveredFile],
     cache: Option<&CacheStore>,
@@ -215,11 +334,89 @@ pub fn parse_all_files_cancellable(
     cancellation: Option<&AtomicBool>,
     flag_patterns: &FlagPatterns,
 ) -> ParseResult {
+    parse_all_files_with_mode(
+        files,
+        cache,
+        fallow_types::flag_set!(ParseNeeds {
+            COMPLEXITY: need_complexity,
+            FLAGS: true,
+            COMPONENT_CONTRACTS: true,
+            SECURITY: true,
+        }),
+        cancellation,
+        flag_patterns,
+        fallow_types::shared_state::ExtractionMode::Standard,
+    )
+}
+
+/// Parse files with an explicit optional-fact mode matching the cache identity.
+///
+/// When `needs.call_facts` is `false`, the returned modules carry no call
+/// facts (`function_contracts` is `None`), and a cache hit does not decode
+/// them. When it is `true`, a cache entry that did not record call facts is a
+/// miss, so each returned module has its call facts.
+pub fn parse_all_files_with_mode(
+    files: &[DiscoveredFile],
+    cache: Option<&CacheStore>,
+    needs: ParseNeeds,
+    cancellation: Option<&AtomicBool>,
+    flag_patterns: &FlagPatterns,
+    mode: fallow_types::shared_state::ExtractionMode,
+) -> ParseResult {
+    parse_all_files_observed(
+        files,
+        cache,
+        &ParseRequest {
+            needs,
+            cancellation,
+            flag_patterns,
+            mode,
+            observer: None,
+        },
+    )
+}
+
+/// The settings of [`parse_all_files_observed`].
+pub struct ParseRequest<'a> {
+    /// The optional facts of the parse, as in [`parse_all_files_with_mode`].
+    pub needs: ParseNeeds,
+    /// The cancellation token, as in [`parse_all_files_cancellable`].
+    pub cancellation: Option<&'a AtomicBool>,
+    /// The user flag patterns that the cache keys on.
+    pub flag_patterns: &'a FlagPatterns,
+    /// The extraction mode that the cache keys on.
+    pub mode: fallow_types::shared_state::ExtractionMode,
+    /// A reader of each JavaScript or TypeScript program that the parse
+    /// builds from source.
+    pub observer: Option<&'a dyn ProgramObserver>,
+}
+
+/// [`parse_all_files_with_mode`] that gives each JavaScript or TypeScript
+/// program that it parses from source to `request.observer`.
+pub fn parse_all_files_observed(
+    files: &[DiscoveredFile],
+    cache: Option<&CacheStore>,
+    request: &ParseRequest<'_>,
+) -> ParseResult {
+    parse_all_files_with_markdown(files, cache, request, |_| None)
+}
+
+/// Parse a project with the same Markdown declarations that selected its files.
+/// The cache key must include the declarations.
+pub fn parse_all_files_with_markdown(
+    files: &[DiscoveredFile],
+    cache: Option<&CacheStore>,
+    request: &ParseRequest<'_>,
+    dialect: impl Fn(&Path) -> Option<MarkdownDialect> + Sync,
+) -> ParseResult {
     let parse_one = |file: &DiscoveredFile| {
-        if cancellation.is_some_and(|cancelled| cancelled.load(Ordering::SeqCst)) {
+        if request
+            .cancellation
+            .is_some_and(|cancelled| cancelled.load(Ordering::SeqCst))
+        {
             return ParseFileResult::default();
         }
-        parse_single_file_cached(file, cache, need_complexity, flag_patterns)
+        parse_single_file_cached(file, cache, request, dialect(&file.path))
     };
     let results: Vec<ParseFileResult> = if files.len() <= PARALLEL_PARSE_FILE_THRESHOLD {
         files.iter().map(parse_one).collect()
@@ -236,6 +433,7 @@ pub fn parse_all_files_cancellable(
     let mut files_read = 0u64;
     let mut source_bytes_read = 0u64;
     let mut css_masked_bytes = 0u64;
+    let mut metadata_hits = Vec::new();
 
     // `results` is a positional map over `files`, so zipping recovers the path
     // for a module without carrying one on `ModuleInfo`.
@@ -246,6 +444,8 @@ pub fn parse_all_files_cancellable(
         if let Some(bytes) = result.source_bytes_read {
             files_read += 1;
             source_bytes_read += bytes;
+        } else if result.cache_hits == 1 && result.module.is_some() {
+            metadata_hits.push(file.id);
         }
         css_masked_bytes += result.css_masked_bytes;
         if let Some(module) = result.module {
@@ -254,8 +454,8 @@ pub fn parse_all_files_cancellable(
                     file_id: module.file_id,
                     path: file.path.clone(),
                     error_count: module.parse_error_count,
-                    panicked: module.parse_panicked,
-                    nesting_limit: module.parse_nesting_too_deep.then_some(MAX_NESTING_DEPTH),
+                    panicked: module.parse_panicked(),
+                    nesting_limit: module.parse_nesting_too_deep().then_some(MAX_NESTING_DEPTH),
                 });
             }
             modules.push(module);
@@ -264,6 +464,10 @@ pub fn parse_all_files_cancellable(
             read_failures.push(failure);
         }
     }
+
+    // A caller can pass the files in any id order, and a cache writer looks
+    // the ids up by binary search.
+    metadata_hits.sort_unstable_by_key(|id| id.0);
 
     if hits > 0 || misses > 0 {
         tracing::info!(
@@ -283,7 +487,74 @@ pub fn parse_all_files_cancellable(
         files_read,
         source_bytes_read,
         css_masked_bytes,
+        metadata_hits,
     }
+}
+
+/// Parse one in-memory source string with the exact request settings of
+/// [`parse_all_files_observed`].
+#[must_use]
+pub fn parse_source_with_request(
+    file_id: FileId,
+    path: &Path,
+    raw_source: &str,
+    request: &ParseRequest<'_>,
+) -> ModuleInfo {
+    let source = strip_bom(raw_source);
+    let content_hash = xxhash_rust::xxh3::xxh3_64(source.as_bytes());
+    css_masked_bytes::take();
+    let module = parse_input(file_id, path, source, content_hash, request, None);
+    let _ = css_masked_bytes::take();
+    module
+}
+
+fn parse_input(
+    file_id: FileId,
+    path: &Path,
+    source: &str,
+    content_hash: u64,
+    request: &ParseRequest<'_>,
+    dialect: Option<MarkdownDialect>,
+) -> ModuleInfo {
+    let mut module = with_markdown_source(path, source, dialect, |host, body, markup| {
+        let mut module = module_parse::parse_source_without_bom(
+            file_id,
+            host,
+            body,
+            content_hash,
+            request.needs.contains(ParseNeeds::COMPLEXITY),
+            &module_parse::ExtractionOptions {
+                flag_patterns: request.flag_patterns,
+                mode: request.mode,
+                needs: request.needs,
+                observer: request.observer,
+            },
+        );
+        if let Some(markup) = markup {
+            markdown::credit_markup(&mut module, markup);
+        }
+        module
+    });
+    if dialect.is_some() {
+        // The page can use each import in markup outside the script.
+        module.unused_import_bindings.clear();
+    }
+    module
+}
+
+/// Whether the parse served `file_id` from cache metadata, given the sorted
+/// [`ParseResult::metadata_hits`] of that parse.
+///
+/// A cache writer can keep the stored fingerprint of such a file and skip its
+/// metadata read. The parse found that the stored fingerprint has a ctime and
+/// equals the metadata of the open file, so the entry is current. A write after
+/// that check moves the ctime. The next run then compares the content hash, as
+/// it does when the writer stores the new metadata.
+#[must_use]
+pub fn is_metadata_hit(metadata_hits: &[FileId], file_id: FileId) -> bool {
+    metadata_hits
+        .binary_search_by_key(&file_id.0, |id| id.0)
+        .is_ok()
 }
 
 #[derive(Default)]
@@ -301,6 +572,8 @@ struct ParseFileResult {
 }
 
 impl ParseFileResult {
+    /// A hit from metadata alone. A hit that read the source adds
+    /// `with_source_bytes_read`, so a hit without read bytes is a metadata hit.
     fn cache_hit(module: ModuleInfo) -> Self {
         Self {
             module: Some(module),
@@ -375,37 +648,32 @@ impl ParseFileResult {
 fn parse_single_file_cached(
     file: &DiscoveredFile,
     cache: Option<&CacheStore>,
-    need_complexity: bool,
-    flag_patterns: &FlagPatterns,
+    request: &ParseRequest<'_>,
+    dialect: Option<MarkdownDialect>,
 ) -> ParseFileResult {
+    let needs = request.needs;
     let cached_by_path = cache.and_then(|store| store.get_by_path_only(&file.path));
 
     if let Some(cached) = cached_by_path
         && cached.file_size == file.size_bytes
     {
-        let source_file = match std::fs::File::open(&file.path) {
-            Ok(source_file) => source_file,
+        let metadata = match fallow_io::read_guard::open_regular_file(&file.path) {
+            Ok((_, metadata)) => metadata,
             Err(error) => return ParseFileResult::read_failure(file, &error),
         };
-        if let Ok(metadata) = source_file.metadata()
-            && metadata.len() == cached.file_size
-        {
+        if metadata.len() == cached.file_size {
             let fingerprint =
                 fallow_types::source_fingerprint::SourceFingerprint::from_metadata(&metadata);
             if cached.source_fingerprint() == fingerprint
                 && fingerprint.is_trustworthy_without_content()
-                && (!need_complexity || cached.complexity_extracted)
+                && let Some(module) = cache::cached_hit_to_module(cached, file.id, needs)
             {
-                return ParseFileResult::cache_hit(cache::cached_to_module_opts(
-                    cached,
-                    file.id,
-                    need_complexity,
-                ));
+                return ParseFileResult::cache_hit(module);
             }
         }
     }
 
-    let raw = match std::fs::read_to_string(&file.path) {
+    let raw = match fallow_io::read_guard::read_regular_text(&file.path) {
         Ok(raw) => raw,
         Err(error) => return ParseFileResult::read_failure(file, &error),
     };
@@ -414,27 +682,15 @@ fn parse_single_file_cached(
 
     if let Some(cached) = cached_by_path
         && cached.content_hash == content_hash
-        && (!need_complexity || cached.complexity_extracted)
+        && let Some(module) = cache::cached_hit_to_module(cached, file.id, needs)
     {
-        return ParseFileResult::cache_hit(cache::cached_to_module_opts(
-            cached,
-            file.id,
-            need_complexity,
-        ))
-        .with_source_bytes_read(raw.len());
+        return ParseFileResult::cache_hit(module).with_source_bytes_read(raw.len());
     }
 
     let parse_start = std::time::Instant::now();
     // Drop a count that a scan outside a parse left on this thread.
     css_masked_bytes::take();
-    let module = module_parse::parse_source_without_bom(
-        file.id,
-        &file.path,
-        source,
-        content_hash,
-        need_complexity,
-        flag_patterns,
-    );
+    let module = parse_input(file.id, &file.path, source, content_hash, request, dialect);
     let parse_cpu_nanos = u64::try_from(parse_start.elapsed().as_nanos()).unwrap_or(u64::MAX);
     let mut result =
         ParseFileResult::cache_miss(module, parse_cpu_nanos).with_source_bytes_read(raw.len());
@@ -445,7 +701,7 @@ fn parse_single_file_cached(
 /// Parse a single file and extract module information (without complexity).
 #[must_use]
 pub fn parse_single_file(file: &DiscoveredFile) -> Option<ModuleInfo> {
-    let raw = std::fs::read_to_string(&file.path).ok()?;
+    let raw = fallow_io::read_guard::read_regular_text(&file.path).ok()?;
     let source = strip_bom(&raw);
     let content_hash = xxhash_rust::xxh3::xxh3_64(source.as_bytes());
     Some(module_parse::parse_source_without_bom(
@@ -454,7 +710,12 @@ pub fn parse_single_file(file: &DiscoveredFile) -> Option<ModuleInfo> {
         source,
         content_hash,
         false,
-        &FlagPatterns::default(),
+        &module_parse::ExtractionOptions {
+            flag_patterns: &FlagPatterns::default(),
+            mode: fallow_types::shared_state::ExtractionMode::Standard,
+            needs: crate::ParseNeeds::ALL,
+            observer: None,
+        },
     ))
 }
 
@@ -469,7 +730,12 @@ pub fn parse_from_content(file_id: FileId, path: &Path, content: &str) -> Module
         content,
         content_hash,
         true,
-        &FlagPatterns::default(),
+        &module_parse::ExtractionOptions {
+            flag_patterns: &FlagPatterns::default(),
+            mode: fallow_types::shared_state::ExtractionMode::Standard,
+            needs: crate::ParseNeeds::ALL,
+            observer: None,
+        },
     )
 }
 

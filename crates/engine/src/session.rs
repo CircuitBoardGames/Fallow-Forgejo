@@ -5,8 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use fallow_config::{DuplicatesConfig, ResolvedConfig, WorkspaceInfo};
-use fallow_types::cache_rejection::CacheRejection;
+use fallow_config::{ResolvedConfig, WorkspaceInfo};
 use fallow_types::discover::DiscoveredFile;
 use fallow_types::extract::{ModuleInfo, SourceParseDegradation, SourceReadFailure};
 #[cfg(test)]
@@ -15,18 +14,17 @@ use fallow_types::source_fingerprint::{SourceFingerprint, now_ns};
 use fallow_types::workspace::{WorkspaceDiagnostic, merge_workspace_diagnostics};
 use rustc_hash::{FxHashMap, FxHashSet};
 
+use crate::run_beside::run_beside;
+use crate::session_graph::{EntryPointsAndGraph, discover_entry_points_and_graph};
 pub use crate::session_reuse::SessionParseCounts;
 use crate::session_reuse::{
     MAX_INCREMENTAL_REPARSE_FILES, ParseCountCells, changed_file_indices, merge_reparsed_modules,
 };
 use crate::{
-    EngineResult, core_backend, duplicates,
-    project_analysis::{
-        ProjectAnalysisArtifactOptions, ProjectAnalysisArtifacts, ProjectAnalysisOutput,
-    },
-    project_config::{ProjectConfig, config_for_project, default_project_config},
+    EngineResult, core_backend,
+    project_config::{DuplicationScope, ProjectConfig},
     results::{
-        DeadCodeAnalysis, DeadCodeAnalysisArtifacts, DeadCodeAnalysisOutput, DuplicationAnalysis,
+        DeadCodeAnalysis, DeadCodeAnalysisArtifacts, DeadCodeAnalysisOutput,
         SharedDeadCodeAnalysisArtifacts,
     },
     warm_parse::{WarmParse, WarmParseKey, WarmParseStore},
@@ -39,16 +37,14 @@ use crate::{
 /// its own partial orchestration.
 #[derive(Debug)]
 pub struct AnalysisSession {
-    config: ResolvedConfig,
+    pub(crate) config: ResolvedConfig,
     config_path: Option<PathBuf>,
-    config_inputs: fallow_config::ConfigInputs,
-    config_inputs_before_resolve: fallow_config::ConfigInputsSnapshot,
-    discovery: crate::discover::AnalysisDiscovery,
+    pub(crate) discovery: crate::discover::AnalysisDiscovery,
     workspaces: Vec<WorkspaceInfo>,
     workspace_diagnostics: Vec<WorkspaceDiagnostic>,
     parsed_cache: Mutex<Option<ParsedModuleCache>>,
     styling_cache: Mutex<Option<Arc<crate::health::StylingAnalysisArtifacts>>>,
-    cancellation: Option<Arc<AtomicBool>>,
+    pub(crate) cancellation: Option<Arc<AtomicBool>>,
     warm_parse: Option<Arc<WarmParseStore>>,
     /// Config load already resolved the workspaces, so a discovery refresh
     /// keeps them.
@@ -57,6 +53,7 @@ pub struct AnalysisSession {
     /// An incremental parse changed modules that the persisted parse cache
     /// does not hold yet. [`AnalysisSession::flush_parse_cache`] writes them.
     disk_cache_stale: AtomicBool,
+    duplication: duplication::DuplicationFiles,
 }
 
 #[derive(Debug)]
@@ -141,117 +138,29 @@ pub struct AnalysisSessionArtifacts {
 }
 
 impl AnalysisSession {
-    /// Load config and discover files for a project root.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when config loading fails.
-    pub fn load(root: &Path, config_path: Option<&Path>) -> EngineResult<Self> {
-        let project_config = config_for_project(root, config_path)?;
-        Ok(Self::from_config(project_config))
-    }
-
-    /// Load config, apply one caller-supplied config adjustment, then discover
-    /// files for a project root.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when config loading fails.
-    pub fn load_with_config(
-        root: &Path,
-        config_path: Option<&Path>,
-        configure: impl FnOnce(&mut ResolvedConfig),
-    ) -> EngineResult<Self> {
-        Self::load_with_config_options(
-            root,
-            config_path,
-            fallow_config::ConfigLoadOptions::default(),
-            configure,
-        )
-    }
-
-    /// Load config with an explicit inheritance trust policy, apply one
-    /// caller-supplied adjustment, then discover project files.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when config loading fails.
-    pub fn load_with_config_options(
-        root: &Path,
-        config_path: Option<&Path>,
-        load_options: fallow_config::ConfigLoadOptions,
-        configure: impl FnOnce(&mut ResolvedConfig),
-    ) -> EngineResult<Self> {
-        let mut project_config = crate::project_config::config_for_project_with_load_options(
-            root,
-            config_path,
-            load_options,
-        )?;
-        configure(&mut project_config.config);
-        project_config.workspaces.clear();
-        project_config.workspace_diagnostics.clear();
-        project_config.workspace_discovery_ms = None;
-        Ok(Self::from_config(project_config))
-    }
-
-    /// Build a session from built-in defaults, ignoring project config files.
-    ///
-    /// This is intended for editor fallback paths that have already reported a
-    /// config-load warning but should still surface best-effort diagnostics.
+    /// Build a session from the project config of a mode entry. `walked` is a
+    /// file walk of the same decided config that the session takes over.
     #[must_use]
-    pub fn load_default(root: &Path) -> Self {
-        Self::load_default_with_config(root, |_| {})
-    }
-
-    /// Build a session from built-in defaults, apply one caller-supplied
-    /// adjustment, then discover project files.
-    #[must_use]
-    pub fn load_default_with_config(
-        root: &Path,
-        configure: impl FnOnce(&mut ResolvedConfig),
+    pub(crate) fn from_project_config(
+        project_config: ProjectConfig,
+        walked: Option<crate::discover::AnalysisDiscovery>,
     ) -> Self {
-        let mut project_config = default_project_config(root);
-        configure(&mut project_config.config);
-        Self::from_config(project_config)
-    }
-
-    /// Build a session from a previously resolved config.
-    #[must_use]
-    pub fn from_config(project_config: ProjectConfig) -> Self {
         let uses_preloaded_workspaces = project_config.workspace_discovery_ms.is_some();
-        let discovery = if let Some(workspace_discovery_ms) = project_config.workspace_discovery_ms
-        {
-            crate::discover::prepare_analysis_discovery_with_workspaces(
-                &project_config.config,
-                &project_config.workspaces,
-                workspace_discovery_ms,
-            )
-        } else {
-            crate::discover::prepare_analysis_discovery(&project_config.config)
-        };
+        let discovery = crate::discover::session_discovery(&project_config, walked);
         let workspaces = if uses_preloaded_workspaces {
             project_config.workspaces
         } else {
             discovery.workspaces().to_vec()
         };
-        // Analysis-stage diagnostics are owned by the analyze pass, which
-        // refreshes the registry on every run; pinning them in the session
-        // snapshot would keep a stale entry alive after the cause is fixed
-        // (issue #2366). `current_workspace_diagnostics` reads them live.
-        //
-        // Source-discovery entries come from THIS walk's return value, not from
-        // the registry: combined mode runs the dead-code and duplication walks
-        // concurrently whenever a per-analysis `production` split stops them
-        // from sharing a file list, and each walk replaces the registry's
-        // source-discovery set for the root, so a registry read here would
-        // report whichever walk happened to write last (issue #2366).
+        // Read analysis and plugin stages live (#6254); keep source skips of this walk (#2366).
         let workspace_diagnostics = merge_workspace_diagnostics(
             merge_workspace_diagnostics(
                 project_config.workspace_diagnostics,
-                fallow_config::workspace_diagnostics_for(&project_config.config.root)
+                fallow_config::workspace_diagnostics_for(&project_config.config)
                     .into_iter()
                     .filter(|diagnostic| {
                         !diagnostic.kind.is_analysis_stage()
+                            && !diagnostic.kind.is_plugin_stage()
                             && !diagnostic.kind.is_source_discovery()
                     })
                     .collect(),
@@ -261,8 +170,6 @@ impl AnalysisSession {
         Self {
             config: project_config.config,
             config_path: project_config.path,
-            config_inputs: project_config.inputs,
-            config_inputs_before_resolve: project_config.inputs_before_resolve,
             discovery,
             workspaces,
             workspace_diagnostics,
@@ -273,6 +180,7 @@ impl AnalysisSession {
             preloaded_workspaces: uses_preloaded_workspaces,
             parse_counts: ParseCountCells::default(),
             disk_cache_stale: AtomicBool::new(false),
+            duplication: duplication::DuplicationFiles::new(project_config.duplication),
         }
     }
 
@@ -360,7 +268,19 @@ impl AnalysisSession {
         if !self.preloaded_workspaces {
             self.workspaces = discovery.workspaces().to_vec();
         }
+        if !self.discovery.source_diagnostics().is_empty()
+            || !discovery.source_diagnostics().is_empty()
+        {
+            self.workspace_diagnostics
+                .retain(|d| !d.kind.is_source_walk_recorded());
+            self.workspace_diagnostics = merge_workspace_diagnostics(
+                std::mem::take(&mut self.workspace_diagnostics),
+                discovery.source_diagnostics().to_vec(),
+            );
+        }
+        self.clear_fresh_discovery();
         self.discovery = discovery;
+        self.duplication.forget_files();
         !same_files
     }
 
@@ -391,9 +311,9 @@ impl AnalysisSession {
     /// that parses again after files changed, such as a session that lives
     /// across editor runs, calls this method before it drops the session. A
     /// session that parses once needs no call: the full parse writes the
-    /// persisted cache itself. The editor server is the only caller now.
+    /// persisted cache itself.
     pub fn flush_parse_cache(&self) {
-        if self.config.no_cache || !self.disk_cache_stale.swap(false, Ordering::SeqCst) {
+        if self.config.no_cache() || !self.disk_cache_stale.swap(false, Ordering::SeqCst) {
             return;
         }
         let Ok(cache) = self.parsed_cache.lock() else {
@@ -405,7 +325,7 @@ impl AnalysisSession {
         let cache_max_size_bytes =
             crate::project_config::resolve_cache_max_size_bytes(&self.config);
         let mut store = fallow_extract::cache::CacheStore::load(
-            &self.config.cache_dir,
+            self.config.cache_target(),
             &self.config.root,
             self.config.cache_config_hash,
             cache_max_size_bytes,
@@ -418,7 +338,8 @@ impl AnalysisSession {
             &ParseCacheWrite {
                 modules: &cache.modules,
                 files,
-                need_complexity: cache.need_complexity,
+                needs: parse_needs(&self.config, cache.need_complexity),
+                metadata_hits: &[],
                 fingerprint_of: &|file: &DiscoveredFile| {
                     cache.fingerprints.get(file.id.0 as usize).map_or_else(
                         || SourceFingerprint::new(0, 0),
@@ -437,7 +358,7 @@ impl AnalysisSession {
     ///
     /// Returns [`crate::EngineError::cancelled`] when the token of the session
     /// is set.
-    pub fn prewarm_parsed_modules(&self, need_complexity: bool) -> EngineResult<()> {
+    pub(crate) fn prewarm_parsed_modules(&self, need_complexity: bool) -> EngineResult<()> {
         self.shared_parsed_modules_cancellable(need_complexity, "prewarm")
             .map(drop)
     }
@@ -456,32 +377,31 @@ impl AnalysisSession {
             .is_some_and(|cancelled| cancelled.load(Ordering::SeqCst))
     }
 
-    fn ensure_not_cancelled(&self, stage: &str) -> EngineResult<()> {
+    pub(crate) fn ensure_not_cancelled(&self, stage: &str) -> EngineResult<()> {
         if self.is_cancelled() {
             return Err(crate::EngineError::cancelled(stage));
         }
         Ok(())
     }
 
-    /// Build a session from a resolved config when the caller already owns
-    /// command-specific config loading.
-    ///
-    /// # Errors
-    ///
-    /// Returns an engine error when root manifest loading fails during
-    /// workspace discovery, matching `ProjectConfig::load`.
-    pub fn from_resolved_config(config: ResolvedConfig) -> EngineResult<Self> {
+    /// Build a session from a resolved config. A direct caller can bypass the run.
+    pub(crate) fn from_config_without_run(mut config: ResolvedConfig) -> EngineResult<Self> {
         let (workspaces, workspace_diagnostics, workspace_discovery_ms) =
             crate::project_config::collect_workspace_metadata(&config)?;
-        Ok(Self::from_config(ProjectConfig {
-            inputs: fallow_config::ConfigInputs::default(),
-            inputs_before_resolve: fallow_config::ConfigInputsSnapshot::default(),
-            config,
-            path: None,
-            workspaces,
-            workspace_diagnostics,
-            workspace_discovery_ms: Some(workspace_discovery_ms),
-        }))
+        if config.markdown_sources.is_empty() {
+            core_backend::configure_markdown_sources(&mut config, &workspaces);
+        }
+        Ok(Self::from_project_config(
+            ProjectConfig {
+                config,
+                path: None,
+                workspaces,
+                workspace_diagnostics,
+                workspace_discovery_ms: Some(workspace_discovery_ms),
+                duplication: DuplicationScope::SameAsSession,
+            },
+            None,
+        ))
     }
 
     /// Resolved project root.
@@ -502,26 +422,8 @@ impl AnalysisSession {
         self.config_path.as_deref()
     }
 
-    /// The plugin files, rule packs and `autoDiscover` directories that
-    /// config resolution read. A session built from a resolved config
-    /// lists none.
-    #[must_use]
-    pub const fn config_inputs(&self) -> &fallow_config::ConfigInputs {
-        &self.config_inputs
-    }
-
-    /// The content of [`Self::config_inputs`] just before config resolution
-    /// read them. A snapshot after the load that differs from this one tells
-    /// that an input changed during the load.
-    #[must_use]
-    pub const fn config_inputs_before_resolve(&self) -> &fallow_config::ConfigInputsSnapshot {
-        &self.config_inputs_before_resolve
-    }
-
     /// The estimated heap memory of the parsed modules that the session
-    /// keeps between calls, with the estimate of
-    /// [`crate::warm_parse::estimated_retained_bytes`]. Zero before the first
-    /// parse.
+    /// keeps between calls. The estimate is zero before the first parse.
     #[must_use]
     pub fn retained_bytes_estimate(&self) -> u64 {
         self.parsed_cache
@@ -549,7 +451,7 @@ impl AnalysisSession {
 
     /// Source metadata fingerprints for every discovered source file.
     #[must_use]
-    fn source_fingerprints(&self) -> FxHashMap<PathBuf, SourceFingerprint> {
+    pub(crate) fn source_fingerprints(&self) -> FxHashMap<PathBuf, SourceFingerprint> {
         self.discovery
             .files()
             .iter()
@@ -591,19 +493,14 @@ impl AnalysisSession {
     /// discovers and the analysis-stage entries the analyze pass records, both
     /// of which land in the registry after the session was created.
     ///
-    /// The live read goes through
-    /// [`fallow_config::registry_diagnostics_to_fold`], which drops
-    /// walk-recorded entries for the same reason the constructor does: a
-    /// concurrent walk on the same root replaces that set, so importing it here
-    /// would make this session's list depend on which walk wrote last, and the
-    /// combined root's union would come out in a different ORDER between runs
-    /// of the same command (issue #2366). This session's own walk-recorded
-    /// entries are already in the snapshot, by value, from its own walk.
+    /// [`fallow_config::registry_diagnostics_to_fold`] excludes walk-recorded
+    /// entries. This session owns its latest walk, even when another walk on
+    /// the same root writes different skips to the registry (#2366).
     #[must_use]
     pub fn current_workspace_diagnostics(&self) -> Vec<WorkspaceDiagnostic> {
         merge_workspace_diagnostics(
             self.workspace_diagnostics.clone(),
-            fallow_config::registry_diagnostics_to_fold(&self.config.root),
+            fallow_config::registry_diagnostics_to_fold(&self.config),
         )
     }
 
@@ -700,10 +597,12 @@ impl AnalysisSession {
         Ok(modules)
     }
 
-    /// Parse discovered files without consuming the session or retaining parser
-    /// output in the session cache.
+    /// Parse the files without consuming the session or caching the results.
     #[must_use]
-    pub fn parsed_parts_uncached(&self, need_complexity: bool) -> ParsedAnalysisSessionParts {
+    pub(crate) fn parsed_parts_uncached(
+        &self,
+        need_complexity: bool,
+    ) -> ParsedAnalysisSessionParts {
         let read_started_ns = now_ns();
         let fingerprints = self
             .warm_parse
@@ -801,21 +700,6 @@ impl AnalysisSession {
         self.analyze_dead_code_with_reuse_artifacts(need_complexity, retain_graph, need_complexity)
     }
 
-    /// Run dead-code analysis while retaining discovered files for downstream
-    /// command stages that reuse discovery but do not need parser modules.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if parsing or analysis fails.
-    pub fn analyze_dead_code_retaining_files(
-        &self,
-        need_complexity: bool,
-        retain_graph: bool,
-    ) -> EngineResult<DeadCodeAnalysisArtifacts> {
-        self.analyze_dead_code_with_reuse_artifacts(need_complexity, retain_graph, true)
-            .map(SharedDeadCodeAnalysisArtifacts::into_owned)
-    }
-
     /// Run dead-code analysis from modules already parsed through this session.
     ///
     /// This preserves the session's resolved config and discovered file set for
@@ -841,43 +725,51 @@ impl AnalysisSession {
         &self,
         modules: Arc<[ModuleInfo]>,
     ) -> EngineResult<DeadCodeAnalysisArtifacts> {
+        let read_scopes = core_backend::begin_analysis_read_scopes();
         run_engine_owned_dead_code_pipeline(EngineDeadCodePipelineInput {
+            read_scopes: &read_scopes,
             config: &self.config,
             discovery: &self.discovery,
+            prelude: None,
             modules,
             metrics: reused_parse_metrics(),
             collect_usages: true,
-            retain_graph: true,
+            graph: crate::session_graph::GraphChoice::WithTrace,
             retain_modules: false,
             retain_files: false,
-            cancellation: self.cancellation.as_deref(),
+            cancellation: self.cancellation.as_ref(),
         })
         .map(SharedDeadCodeAnalysisArtifacts::into_owned)
     }
 
-    fn analyze_dead_code_with_reuse_artifacts(
+    pub(crate) fn analyze_dead_code_with_reuse_artifacts(
         &self,
         need_complexity: bool,
-        retain_graph: bool,
+        graph: impl Into<crate::session_graph::GraphChoice>,
         retain_files: bool,
     ) -> EngineResult<SharedDeadCodeAnalysisArtifacts> {
         self.ensure_not_cancelled("parsing")?;
-        let SharedParsedModules { modules, metrics } =
-            self.parse_modules(need_complexity, self.cancellation.as_deref());
+        let read_scopes = core_backend::begin_analysis_read_scopes();
+        // The prelude reads only the discovery, so parse and script/plugin stages run beside each other.
+        let parse = || self.parse_dead_code_modules(need_complexity);
+        let (parsed, prelude) = run_beside(parse, || self.prelude_beside(&read_scopes));
+        let SharedParsedModules { modules, metrics } = parsed.unwrap_or_else(parse);
         // The parse loop no-ops the files it has not reached yet, so a token
         // set during parsing leaves `modules` truncated. It must never reach
         // the graph as if it were the whole project.
         self.ensure_not_cancelled("the dead-code pipeline")?;
         run_engine_owned_dead_code_pipeline(EngineDeadCodePipelineInput {
+            read_scopes: &read_scopes,
             config: &self.config,
             discovery: &self.discovery,
+            prelude: Some(prelude),
             modules,
             metrics,
             collect_usages: true,
-            retain_graph,
+            graph: graph.into(),
             retain_modules: need_complexity,
             retain_files,
-            cancellation: self.cancellation.as_deref(),
+            cancellation: self.cancellation.as_ref(),
         })
     }
 
@@ -904,119 +796,18 @@ impl AnalysisSession {
         })
     }
 
-    /// Run dead-code and duplication analysis for this session.
-    ///
-    /// When `retain_complexity_artifacts` is true, the dead-code result keeps
-    /// parser artifacts needed by editor overlays such as inline complexity.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if dead-code parsing or analysis fails.
-    pub fn analyze_project_with(
-        &self,
-        duplicates_config: &DuplicatesConfig,
-        retain_complexity_artifacts: bool,
-    ) -> EngineResult<ProjectAnalysisOutput> {
-        self.analyze_project_with_artifacts(
-            duplicates_config,
-            ProjectAnalysisArtifactOptions {
-                retain_complexity_artifacts,
-                ..ProjectAnalysisArtifactOptions::default()
-            },
-        )
-        .map(ProjectAnalysisArtifacts::into_output)
-    }
-
-    /// Run dead-code and duplication analysis with retained session reuse data.
-    ///
-    /// This is the engine-owned project artifact boundary for callers that need
-    /// to hand one analysis result across audit, decision, editor, or follow-up
-    /// analysis surfaces without rediscovering session metadata.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if dead-code parsing or analysis fails.
-    pub fn analyze_project_with_artifacts(
-        &self,
-        duplicates_config: &DuplicatesConfig,
-        options: ProjectAnalysisArtifactOptions,
-    ) -> EngineResult<ProjectAnalysisArtifacts> {
-        self.ensure_not_cancelled("duplication detection")?;
-        let cache_dir = (!self.config.no_cache).then_some(self.config.cache_dir.as_path());
-        let duplication = if let Some(changed_files) = options.changed_files.as_ref() {
-            let changed_files = changed_files.iter().cloned().collect::<Vec<_>>();
-            self.find_duplicates_touching_files_with_defaults(
-                duplicates_config,
-                &changed_files,
-                cache_dir,
-            )
-            .report
-        } else {
-            self.find_duplicates_with_defaults(duplicates_config, cache_dir)
-                .report
-        };
-        // Duplication detection is infallible, so a token set while it ran can
-        // only be reported here, before its report is handed on as a complete
-        // one.
-        self.ensure_not_cancelled("the dead-code half of project analysis")?;
-        let source_fingerprints = options
-            .collect_source_fingerprints
-            .then(|| self.source_fingerprints());
-        Ok(ProjectAnalysisArtifacts {
-            dead_code: self.analyze_dead_code_with_artifacts(
-                options.retain_complexity_artifacts,
-                options.retain_graph,
-            )?,
-            duplication,
-            changed_files: options.changed_files,
-            source_fingerprints,
-        })
-    }
-
-    /// Run duplication detection and return report sidecar metadata.
-    #[must_use]
-    pub fn find_duplicates_with_defaults(
-        &self,
-        config: &DuplicatesConfig,
-        cache_dir: Option<&Path>,
-    ) -> DuplicationAnalysis {
-        duplicates::find_duplicates_with_defaults(
-            &self.config.root,
-            self.files(),
-            config,
-            cache_dir,
-        )
-    }
-
-    /// Run focused duplication detection for a changed-file set.
-    #[must_use]
-    pub fn find_duplicates_touching_files_with_defaults(
-        &self,
-        config: &DuplicatesConfig,
-        changed_files: &[PathBuf],
-        cache_dir: Option<&Path>,
-    ) -> DuplicationAnalysis {
-        duplicates::find_duplicates_touching_files_with_defaults(
-            &self.config.root,
-            self.files(),
-            config,
-            changed_files,
-            cache_dir,
-        )
-    }
-
     /// Parse the discovered files, reusing the session's warm module cache.
     ///
     /// `cancellation` is threaded through to the per-file parse loop, so a set
     /// token truncates the returned modules. Only callers that convert a set
     /// token into an error may pass one.
-    fn parse_modules(
+    pub(crate) fn parse_modules(
         &self,
         need_complexity: bool,
         cancellation: Option<&AtomicBool>,
     ) -> SharedParsedModules {
         let read_started_ns = now_ns();
-        let fingerprints = source_fingerprints_for_files(self.files());
+        let fingerprints = self.parse_fingerprints();
         if let Some(fingerprints) = fingerprints.as_ref()
             && let Some(parsed) = self.reparse_changed_modules(
                 need_complexity,
@@ -1097,7 +888,7 @@ impl AnalysisSession {
         cancellation: Option<&AtomicBool>,
     ) -> Option<WarmParsedModules> {
         let store = self.warm_parse.as_deref()?;
-        if self.config.no_cache {
+        if self.config.no_cache() {
             return None;
         }
         let key = WarmParseKey {
@@ -1110,9 +901,9 @@ impl AnalysisSession {
         if !key.is_reusable() {
             return None;
         }
-        if let Some(parse) = store.get(&key, need_complexity) {
+        if let Some(parse) = store.get(&key, parse_needs(&self.config, need_complexity)) {
             // A parse records its read failures and parse degradations for the
-            // project, and the session reads them back as workspace
+            // run, and the session reads them back as workspace
             // diagnostics. Record the kept ones again, so the diagnostics of
             // this run are the same as after a parse.
             record_source_diagnostics(
@@ -1137,7 +928,7 @@ impl AnalysisSession {
         if !token_is_set(cancellation) {
             store.put(
                 &key,
-                true,
+                parse_needs(&self.config, true),
                 WarmParse {
                     modules: Arc::clone(&modules),
                     read_failures: parsed.read_failures.clone().into(),
@@ -1251,9 +1042,10 @@ impl AnalysisSession {
         let parsed = crate::source::parse_all_files(
             &files,
             None,
-            cache.need_complexity,
+            parse_needs(&self.config, cache.need_complexity),
             cancellation,
             &self.config.flags.patterns(),
+            &self.config,
         );
         // The caller turns a set token into an error. The cache keeps the
         // earlier complete modules, because the parse above may be truncated.
@@ -1320,9 +1112,9 @@ struct ParsedModules {
     parse_degradations: Vec<SourceParseDegradation>,
 }
 
-struct SharedParsedModules {
-    modules: Arc<[ModuleInfo]>,
-    metrics: core_backend::ParseMetrics,
+pub(crate) struct SharedParsedModules {
+    pub(crate) modules: Arc<[ModuleInfo]>,
+    pub(crate) metrics: core_backend::ParseMetrics,
 }
 
 /// Modules from [`AnalysisSession::warm_parse`]. They always have complexity.
@@ -1340,94 +1132,18 @@ struct SourceProblems {
     parse_degradations: Vec<SourceParseDegradation>,
 }
 
+#[path = "session_duplication.rs"]
+mod duplication;
+#[path = "session_parse.rs"]
+mod parsing;
+pub(crate) use crate::session_graph::analyze_dead_code_with_parse_result_from_config;
+use parsing::{
+    ParseCacheWrite, parse_files_with_config, parse_needs, source_fingerprints_for_files,
+    write_parse_cache,
+};
+pub(crate) use parsing::{parse_files_for_test_side_scan, reused_parse_metrics};
 fn token_is_set(cancellation: Option<&AtomicBool>) -> bool {
     cancellation.is_some_and(|cancelled| cancelled.load(Ordering::SeqCst))
-}
-
-fn parse_files_with_config(
-    config: &ResolvedConfig,
-    files: &[DiscoveredFile],
-    need_complexity: bool,
-    cancellation: Option<&AtomicBool>,
-) -> ParsedModules {
-    let parse_start = Instant::now();
-    let cache_max_size_bytes = crate::project_config::resolve_cache_max_size_bytes(config);
-    let mut cache_rejection = None;
-    let mut parse_cache_bytes_read = 0;
-    let mut parse_cache_load_ms = 0.0;
-    let mut cache = if config.no_cache {
-        None
-    } else {
-        let load_start = Instant::now();
-        let (loaded, bytes_read) = fallow_extract::cache::CacheStore::load_counting_bytes(
-            &config.cache_dir,
-            &config.root,
-            config.cache_config_hash,
-            cache_max_size_bytes,
-        );
-        parse_cache_bytes_read = bytes_read;
-        parse_cache_load_ms = load_start.elapsed().as_secs_f64() * 1000.0;
-        match loaded {
-            Ok(store) => Some(store),
-            Err(rejection) => {
-                cache_rejection = Some(rejection);
-                None
-            }
-        }
-    };
-    let read_started_ns = now_ns();
-    let parse_result = crate::source::parse_all_files(
-        files,
-        cache.as_ref(),
-        need_complexity,
-        cancellation,
-        &config.flags.patterns(),
-    );
-    record_source_diagnostics(
-        config,
-        &parse_result.read_failures,
-        &parse_result.parse_degradations,
-    );
-    let mut modules = parse_result.modules;
-    for module in &mut modules {
-        module.prepare_analysis_facts();
-    }
-    let parse_ms = parse_start.elapsed().as_secs_f64() * 1000.0;
-    let cache_ms = if token_is_set(cancellation) {
-        0.0
-    } else {
-        update_parse_cache_if_enabled(
-            config,
-            &mut cache,
-            &ParseCacheWrite {
-                modules: &modules,
-                files,
-                need_complexity,
-                fingerprint_of: &|file: &DiscoveredFile| {
-                    source_fingerprint(&file.path).for_content_read_at(read_started_ns)
-                },
-            },
-        )
-    };
-    let metrics = core_backend::ParseMetrics {
-        parse_ms,
-        cache_ms,
-        cache_hits: parse_result.cache_hits,
-        cache_misses: parse_result.cache_misses,
-        parse_cpu_ms: parse_result.parse_cpu_ms,
-        cache_rejection,
-        files_read: parse_result.files_read,
-        source_bytes_read: parse_result.source_bytes_read,
-        parse_cache_bytes_read,
-        css_masked_bytes: parse_result.css_masked_bytes,
-        parse_cache_load_ms,
-    };
-    ParsedModules {
-        modules,
-        metrics,
-        read_failures: parse_result.read_failures,
-        parse_degradations: parse_result.parse_degradations,
-    }
 }
 
 /// Record the read failures and parse degradations of a parse for the
@@ -1437,7 +1153,7 @@ fn record_source_diagnostics(
     read_failures: &[SourceReadFailure],
     parse_degradations: &[SourceParseDegradation],
 ) -> Vec<WorkspaceDiagnostic> {
-    let mut diagnostics = fallow_config::record_source_read_failures(&config.root, read_failures);
+    let mut diagnostics = fallow_config::record_source_read_failures(config, read_failures);
     diagnostics.extend(fallow_config::record_source_parse_degradations(
         config,
         parse_degradations,
@@ -1445,194 +1161,94 @@ fn record_source_diagnostics(
     diagnostics
 }
 
-fn reused_parse_metrics() -> core_backend::ParseMetrics {
-    core_backend::ParseMetrics {
-        parse_ms: 0.0,
-        cache_ms: 0.0,
-        cache_hits: 0,
-        cache_misses: 0,
-        parse_cpu_ms: 0.0,
-        cache_rejection: None,
-        files_read: 0,
-        source_bytes_read: 0,
-        parse_cache_bytes_read: 0,
-        css_masked_bytes: 0,
-        parse_cache_load_ms: 0.0,
-    }
+pub(crate) struct EngineDeadCodePipelineInput<'a> {
+    /// The read scopes of the run. The caller opens them once, because a
+    /// second open clears the path data that the prelude already found.
+    pub(crate) read_scopes: &'a core_backend::AnalysisReadScopes,
+    pub(crate) config: &'a ResolvedConfig,
+    pub(crate) discovery: &'a crate::discover::AnalysisDiscovery,
+    /// The prelude when the caller built it beside the parse, else `None`.
+    pub(crate) prelude: Option<EngineResult<core_backend::DeadCodeBackendPrelude<'a>>>,
+    pub(crate) modules: Arc<[ModuleInfo]>,
+    pub(crate) metrics: core_backend::ParseMetrics,
+    pub(crate) collect_usages: bool,
+    pub(crate) graph: crate::session_graph::GraphChoice,
+    pub(crate) retain_modules: bool,
+    pub(crate) retain_files: bool,
+    pub(crate) cancellation: Option<&'a Arc<AtomicBool>>,
 }
 
-fn source_fingerprints_for_files(files: &[DiscoveredFile]) -> Option<Vec<SourceFingerprint>> {
-    files
-        .iter()
-        .map(|file| {
-            std::fs::metadata(&file.path)
-                .ok()
-                .map(|metadata| SourceFingerprint::from_metadata(&metadata))
-                .filter(|fingerprint| fingerprint.has_known_mtime())
-        })
-        .collect()
-}
-
-fn update_parse_cache_if_enabled(
-    config: &ResolvedConfig,
-    cache: &mut Option<fallow_extract::cache::CacheStore>,
-    write: &ParseCacheWrite<'_>,
-) -> f64 {
-    let start = Instant::now();
-    write_parse_cache(config, cache, write);
-    start.elapsed().as_secs_f64() * 1000.0
-}
-
-/// Modules to store in the persisted parse cache, with the fingerprint that
-/// each file gets in the cache.
-struct ParseCacheWrite<'a> {
-    modules: &'a [ModuleInfo],
-    files: &'a [DiscoveredFile],
-    need_complexity: bool,
-    fingerprint_of: &'a dyn Fn(&DiscoveredFile) -> SourceFingerprint,
-}
-
-fn write_parse_cache(
-    config: &ResolvedConfig,
-    cache: &mut Option<fallow_extract::cache::CacheStore>,
-    write: &ParseCacheWrite<'_>,
-) {
-    if config.no_cache {
-        return;
-    }
-
-    let cache_max_size_bytes = crate::project_config::resolve_cache_max_size_bytes(config);
-    let store = cache.get_or_insert_with(|| fallow_extract::cache::CacheStore::new(&config.root));
-    if update_parse_cache(store, write)
-        && let Err(error) = store.save(
-            &config.cache_dir,
-            config.cache_config_hash,
-            cache_max_size_bytes,
-        )
-    {
-        tracing::warn!("Failed to save cache: {error}");
-    }
-}
-
-/// Mirror of `fallow_core`'s `update_cache` for session-owned parsing: rewrite
-/// an unchanged entry only when its metadata moved or when this run can add
-/// complexity the entry lacks, and never let a complexity-blind run strip the
-/// complexity a `health` run stored.
-fn update_parse_cache(
-    store: &mut fallow_extract::cache::CacheStore,
-    write: &ParseCacheWrite<'_>,
-) -> bool {
-    let ParseCacheWrite {
-        modules,
-        files,
-        need_complexity,
-        fingerprint_of,
-    } = *write;
-    let mut dirty = false;
-    for module in modules {
-        if let Some(file) = files.get(module.file_id.0 as usize) {
-            let fingerprint = fingerprint_of(file);
-            if let Some(cached) = store.get_by_path_only(&file.path)
-                && cached.content_hash == module.content_hash
-            {
-                let stale_metadata = cached.source_fingerprint() != fingerprint;
-                let adds_complexity = need_complexity && !cached.complexity_extracted;
-                if stale_metadata && !adds_complexity {
-                    store.refresh_fingerprint(&file.path, fingerprint);
-                    dirty = true;
-                } else if adds_complexity {
-                    let preserved_complexity = (!need_complexity && cached.complexity_extracted)
-                        .then(|| cached.complexity.clone());
-                    let mut refreshed = fallow_extract::cache::module_to_cached(
-                        module,
-                        fingerprint,
-                        need_complexity,
-                    );
-                    if let Some(complexity) = preserved_complexity {
-                        refreshed.complexity = complexity;
-                        refreshed.complexity_extracted = true;
-                    }
-                    store.insert(&file.path, refreshed);
-                    dirty = true;
-                }
-                continue;
-            }
-            store.insert(
-                &file.path,
-                fallow_extract::cache::module_to_cached(module, fingerprint, need_complexity),
-            );
-            dirty = true;
-        }
-    }
-    store.retain_paths(files) || dirty
-}
-
-fn source_fingerprint(path: &Path) -> SourceFingerprint {
-    std::fs::metadata(path).map_or_else(
-        |_| SourceFingerprint::new(0, 0),
-        |metadata| SourceFingerprint::from_metadata(&metadata),
-    )
-}
-
-struct EngineDeadCodePipelineInput<'a> {
-    config: &'a ResolvedConfig,
-    discovery: &'a crate::discover::AnalysisDiscovery,
-    modules: Arc<[ModuleInfo]>,
-    metrics: core_backend::ParseMetrics,
-    collect_usages: bool,
-    retain_graph: bool,
-    retain_modules: bool,
-    retain_files: bool,
-    cancellation: Option<&'a AtomicBool>,
-}
-
-fn run_engine_owned_dead_code_pipeline(
+pub(crate) fn run_engine_owned_dead_code_pipeline(
     input: EngineDeadCodePipelineInput<'_>,
 ) -> EngineResult<SharedDeadCodeAnalysisArtifacts> {
     let EngineDeadCodePipelineInput {
+        read_scopes,
         config,
         discovery,
-        modules,
+        prelude,
+        mut modules,
         metrics,
         collect_usages,
-        retain_graph,
+        graph: retention,
         retain_modules,
         retain_files,
         cancellation,
     } = input;
     let stopped = |stage: &str| -> EngineResult<()> {
-        if token_is_set(cancellation) {
+        if token_is_set(cancellation.map(Arc::as_ref)) {
             return Err(crate::EngineError::cancelled(stage));
         }
         Ok(())
     };
     stopped("the dead-code prelude")?;
-    let prelude = core_backend::prepare_dead_code_backend_prelude(config, discovery)?;
+    let prelude = match prelude {
+        Some(prelude) => prelude?,
+        None => core_backend::prepare_dead_code_backend_prelude(read_scopes, config, discovery)?,
+    };
     let prelude_timings = prelude.timings();
     stopped("dead-code entry-point discovery")?;
-    let entry_points = core_backend::discover_dead_code_entry_points(&prelude);
-    stopped("import resolution and graph construction")?;
-    let (resolved, graph, graph_cache_rejection) =
-        resolve_or_build_dead_code_graph(&prelude, &entry_points, &modules);
+    let EntryPointsAndGraph {
+        entry_points,
+        mut trace_provenance,
+        resolved,
+        graph,
+        graph_cache_rejection,
+    } = discover_entry_points_and_graph(config, &prelude, &modules, retention.traces(), &stopped)?;
+    // Production runs keep full module payloads until the test-side import scan
+    // finishes so it can reuse the parsed production modules without re-parsing.
+    if !config.production() {
+        parsing::release_dead_code_module_payloads(config, &prelude, retain_modules, &mut modules);
+    }
     stopped("the dead-code detectors")?;
-
     let mut detector = core_backend::run_dead_code_detectors(
         &prelude,
         &graph.graph,
         &resolved.project.modules,
         &modules,
-        collect_usages,
         &entry_points,
+        core_backend::DetectorRunOptions::new(collect_usages, cancellation.cloned()),
+    )?;
+    crate::session_graph::finalize_pipeline_results(
+        config,
+        discovery,
+        &modules,
+        &resolved.project.modules,
+        &graph.graph,
+        &mut detector.results,
     );
-    // Stamp ids on the full set, before any filter removes a finding. The
-    // tiebreak suffix depends on the other findings with the same identity.
-    crate::dead_code::stamp_finding_ids(&mut detector.results, &config.root);
-    // Security ids too, so every surface reads the id this pipeline set.
-    crate::security::stamp_security_finding_ids(
-        &mut detector.results.security_findings,
-        &config.root,
-    );
-    crate::dead_code::filter_configured_ignored_findings(&mut detector.results, config);
+    let test_side_scan_ms = crate::test_side_imports::attach_for_pipeline(
+        &mut detector.results,
+        config,
+        crate::test_side_imports::ProductionScanContext::new(
+            discovery,
+            &prelude,
+            &entry_points,
+            &modules,
+            &resolved,
+            graph.graph_skip.is_some(),
+        ),
+        &stopped,
+    )?;
     // The detectors are the longest uninterruptible stage. Without this a
     // token set inside them yields a complete report, so the same request
     // would be answered with results or with `cancelled` depending only on
@@ -1640,7 +1256,7 @@ fn run_engine_owned_dead_code_pipeline(
     stopped("assembling the dead-code report")?;
     let profile =
         core_backend::dead_code_pipeline_profile(core_backend::DeadCodePipelineProfileInput {
-            retain_timings: retain_graph,
+            retain_timings: retention.traces(),
             prelude: &prelude,
             prelude_timings,
             parse_metrics: metrics,
@@ -1652,16 +1268,17 @@ fn run_engine_owned_dead_code_pipeline(
             file_count: discovery.files().len(),
             workspace_count: discovery.workspaces().len(),
             graph_cache_rejection,
+            test_side_scan_ms,
         });
     let script_used_packages = prelude.script_used_packages();
-    let trace_provenance = prelude.trace_provenance(&modules, retain_graph, &entry_points);
+    retention.finalize_trace(&config.root, &mut trace_provenance, &mut detector.results);
     prelude.finish();
-    let file_hashes = collect_file_hashes(&modules, discovery.files());
+    let file_hashes = retention.collect_file_hashes(&modules, discovery.files());
 
     Ok(SharedDeadCodeAnalysisArtifacts {
         results: detector.results,
         timings: profile.timings,
-        graph: retain_graph.then_some(graph.graph),
+        graph: retention.keeps_graph().then_some(graph.graph),
         modules: retain_modules.then_some(modules),
         files: retain_files.then(|| discovery.files().to_vec()),
         script_used_packages,
@@ -1670,79 +1287,13 @@ fn run_engine_owned_dead_code_pipeline(
     })
 }
 
-/// Reuse the persisted module graph, or rebuild it and carry the reason the
-/// persisted one was refused.
-///
-/// The reason is the third element rather than a discarded `Option`: a warm run
-/// that paid for a multi-megabyte decode and reused none of it is the case the
-/// perf table exists to explain, and every engine-backed command reaches the
-/// pipeline through here.
-fn resolve_or_build_dead_code_graph(
-    prelude: &core_backend::DeadCodeBackendPrelude,
-    entry_points: &core_backend::DeadCodeEntryPoints,
-    modules: &[ModuleInfo],
-) -> (
-    core_backend::DeadCodeResolvedModules,
-    core_backend::DeadCodeGraphRun,
-    Option<CacheRejection>,
-) {
-    let rejection =
-        match core_backend::try_load_dead_code_graph_cache(prelude, entry_points, modules) {
-            Ok((resolved, graph)) => return (resolved, graph, None),
-            Err(rejection) => rejection,
-        };
-
-    let mut resolved = core_backend::resolve_dead_code_imports(prelude, modules);
-    let graph =
-        core_backend::build_dead_code_graph(prelude, &mut resolved.project, entry_points, modules);
-    (resolved, graph, rejection)
-}
-
-fn collect_file_hashes(
-    modules: &[ModuleInfo],
-    files: &[DiscoveredFile],
-) -> FxHashMap<PathBuf, u64> {
-    modules
-        .iter()
-        .filter_map(|module| {
-            files
-                .get(module.file_id.0 as usize)
-                .map(|file| (file.path.clone(), module.content_hash))
-        })
-        .collect()
-}
-
-pub(crate) fn analyze_dead_code_with_parse_result_from_config(
-    config: &ResolvedConfig,
-    modules: &[ModuleInfo],
-) -> EngineResult<DeadCodeAnalysisArtifacts> {
-    let (workspaces, _diagnostics, workspaces_ms) =
-        crate::project_config::collect_workspace_metadata(config)?;
-    let discovery = crate::discover::prepare_analysis_discovery_with_workspaces(
-        config,
-        &workspaces,
-        workspaces_ms,
-    );
-    run_engine_owned_dead_code_pipeline(EngineDeadCodePipelineInput {
-        config,
-        discovery: &discovery,
-        modules: Arc::from(modules),
-        metrics: reused_parse_metrics(),
-        collect_usages: true,
-        retain_graph: true,
-        retain_modules: false,
-        retain_files: false,
-        cancellation: None,
-    })
-    .map(SharedDeadCodeAnalysisArtifacts::into_owned)
-}
-
 #[cfg(test)]
 mod tests {
     use std::fmt::Write as _;
     use std::time::Duration;
 
     use super::*;
+    use fallow_types::cache_rejection::CacheRejection;
 
     fn session_with_source(source: &str) -> (tempfile::TempDir, AnalysisSession) {
         let project = tempfile::tempdir().expect("project");
@@ -2131,7 +1682,7 @@ mod tests {
             session.disk_cache_stale.store(true, Ordering::SeqCst);
             session.flush_parse_cache();
             let store = fallow_extract::cache::CacheStore::load(
-                &session.config.cache_dir,
+                session.config.cache_target(),
                 &session.config.root,
                 session.config.cache_config_hash,
                 crate::project_config::resolve_cache_max_size_bytes(&session.config),
@@ -2207,11 +1758,11 @@ mod tests {
         assert_eq!(exports, vec!["bravo".to_string()]);
     }
 
-    /// A session over `root` that never reads or writes the on-disk parse
-    /// cache, so repeated parses in one test all do the same work.
+    /// Disable the disk cache so each parse does the same work.
     fn uncached_session(root: &Path) -> AnalysisSession {
         let mut project_config = crate::project_config::default_project_config(root);
-        project_config.config.no_cache = true;
+        let flags = &mut project_config.config.runtime;
+        flags.insert(fallow_config::ResolvedConfigFlags::NO_CACHE);
         AnalysisSession::from_config(project_config)
     }
 
@@ -2548,9 +2099,8 @@ mod tests {
         assert!(store.is_empty());
     }
 
-    /// A parse records its read failures for the project. A session that
-    /// takes kept modules must record them again, or a run between the two
-    /// that cleared them would hide the failure.
+    /// A parse records its read failures for its own run. A session that takes
+    /// kept modules does no parse, so it must record the failures again.
     #[cfg(unix)]
     #[test]
     fn a_kept_parse_records_its_read_failures_again() {
@@ -2577,7 +2127,6 @@ mod tests {
         drop(first.parse_modules(false, None));
         assert_eq!(read_failures(&first), 1);
 
-        drop(fallow_config::record_source_read_failures(root, &[]));
         let second = warm_session(root, &store);
         drop(second.parse_modules(false, None));
         assert_eq!(store.counts().modules_reused, 2);
@@ -2611,15 +2160,6 @@ mod tests {
             Arc::ptr_eq(&first, &second),
             "warm styling queries must share the cached artifact allocation"
         );
-    }
-
-    #[test]
-    fn shared_parsed_modules_reuse_public_session_storage() {
-        let (_project, session) = session_with_source("export const value = 1;\n");
-        let first = session.shared_parsed_modules(true);
-        let second = session.shared_parsed_modules(false);
-
-        assert!(Arc::ptr_eq(&first, &second));
     }
 
     #[test]
@@ -2782,10 +2322,9 @@ wrapper();
         let cold_exports = crate::module_graph::module_value_exports(
             cold.graph.as_ref().expect("cold graph retained"),
         );
-        assert!(
-            fallow_graph::cache::GraphCacheStore::load(&cold_session.config().cache_dir).is_ok(),
-            "cold analysis must persist the graph cache"
-        );
+        let graph_cache =
+            fallow_graph::cache::GraphCacheStore::load(cold_session.config().cache_target());
+        assert!(graph_cache.is_ok(), "cold run must save the graph cache");
 
         let warm_session = AnalysisSession::load(root, None).expect("warm session loads");
         let warm = warm_session
@@ -2852,250 +2391,28 @@ wrapper();
             "session output carries parse-time source diagnostics"
         );
     }
-
-    const MALFORMED_PNPM_WORKSPACE_YAML: &str =
-        "catalog:\n  react: ^18.2.0\n{this is\nnot: valid: yaml: at: all\n";
-    const VALID_PNPM_WORKSPACE_YAML: &str = "catalog:\n  react: ^18.2.0\n";
-
-    fn has_diagnostic_kind(diagnostics: &[WorkspaceDiagnostic], id: &str) -> bool {
-        diagnostics
-            .iter()
-            .any(|diagnostic| diagnostic.kind.id() == id)
-    }
-
-    fn write_single_source_project(root: &Path, manifest: &str) {
-        std::fs::create_dir(root.join("src")).expect("create source directory");
-        std::fs::write(root.join("package.json"), manifest).expect("write package manifest");
-        std::fs::write(root.join("src/index.ts"), "export const value = 1;\n")
-            .expect("write source");
-    }
-
-    /// Issue #2366: engine sessions (the MCP and LSP path) never re-stash the
-    /// registry, so a session created after an earlier analysis in the same
-    /// process must not keep that analysis's analysis-stage diagnostic once
-    /// the cause is fixed: the analyze pass refreshes the entry and the
-    /// session snapshot must not pin it.
-    #[test]
-    fn later_session_drops_stale_analysis_stage_diagnostic_after_cause_is_fixed() {
-        let project = tempfile::tempdir().expect("project");
-        let root = project.path();
-        write_single_source_project(
-            root,
-            r#"{"name":"issue-2366-engine-session","private":true}"#,
-        );
-        std::fs::write(
-            root.join("pnpm-workspace.yaml"),
-            MALFORMED_PNPM_WORKSPACE_YAML,
-        )
-        .expect("write malformed workspace yaml");
-
-        let broken = AnalysisSession::load(root, None).expect("session loads");
-        broken
-            .analyze_dead_code()
-            .expect("analysis on the malformed yaml succeeds");
-        assert!(
-            has_diagnostic_kind(
-                &broken.current_workspace_diagnostics(),
-                "malformed-pnpm-workspace-yaml"
-            ),
-            "the first session surfaces the malformed yaml: {:?}",
-            broken.current_workspace_diagnostics()
-        );
-
-        std::fs::write(root.join("pnpm-workspace.yaml"), VALID_PNPM_WORKSPACE_YAML)
-            .expect("fix workspace yaml");
-
-        let fixed = AnalysisSession::load(root, None).expect("session loads");
-        fixed
-            .analyze_dead_code()
-            .expect("analysis on the fixed yaml succeeds");
-        let current = fixed.current_workspace_diagnostics();
-        assert!(
-            !has_diagnostic_kind(&current, "malformed-pnpm-workspace-yaml"),
-            "a later session must not keep the stale analysis-stage entry (#2366): {current:?}"
-        );
-    }
-
-    /// Watch-mode rerun shape (issue #2366): the CLI reloads config, which
-    /// re-stashes the workspace-discovery set, and builds a fresh session from
-    /// the resolved config before re-analyzing. Once a text `bun.lock` exists
-    /// the rerun must drop the bun.lockb skip diagnostic. Regression pin: the
-    /// old stash wiped analysis-stage entries instead of preserving them, so
-    /// this passes before and after the fix.
-    #[test]
-    fn watch_style_rerun_drops_bun_lockb_skip_once_text_lockfile_exists() {
-        let project = tempfile::tempdir().expect("project");
-        let root = project.path();
-        write_single_source_project(
-            root,
-            r#"{"name":"issue-2366-watch-rerun","private":true,"overrides":{"ws":"^8.21.0"}}"#,
-        );
-        std::fs::write(root.join("bun.lockb"), b"placeholder binary lockfile")
-            .expect("write bun.lockb placeholder");
-        let config = fallow_config::FallowConfig::default().resolve(
-            root.to_path_buf(),
-            fallow_config::OutputFormat::Json,
-            1,
-            true,
-            true,
-            None,
-        );
-        let reload_config = || {
-            let (_, diagnostics) =
-                fallow_config::discover_workspaces_with_diagnostics(root, &config.ignore_patterns)
-                    .expect("workspace discovery succeeds");
-            fallow_config::stash_workspace_diagnostics(root, diagnostics);
-        };
-
-        reload_config();
-        let first =
-            AnalysisSession::from_resolved_config(config.clone()).expect("first session loads");
-        first
-            .analyze_dead_code()
-            .expect("analysis with bun.lockb only succeeds");
-        assert!(
-            has_diagnostic_kind(
-                &first.current_workspace_diagnostics(),
-                "bun-lockb-override-resolution-skipped"
-            ),
-            "the first run surfaces the bun.lockb skip: {:?}",
-            first.current_workspace_diagnostics()
-        );
-
-        std::fs::write(
-            root.join("bun.lock"),
-            r#"{"lockfileVersion":1,"workspaces":{"":{"name":"issue-2366-watch-rerun"}},"packages":{"ws":["ws@8.21.3","",{},"sha512-20"]}}"#,
-        )
-        .expect("write text bun.lock");
-
-        reload_config();
-        let rerun =
-            AnalysisSession::from_resolved_config(config.clone()).expect("rerun session loads");
-        rerun
-            .analyze_dead_code()
-            .expect("analysis with the text bun.lock succeeds");
-        let current = rerun.current_workspace_diagnostics();
-        assert!(
-            !has_diagnostic_kind(&current, "bun-lockb-override-resolution-skipped"),
-            "the rerun drops the skip once a text bun.lock exists (#2366): {current:?}"
-        );
-    }
-
-    /// Issue #2366: `current_workspace_diagnostics` reads the registry live so
-    /// the parse-stage and analyze-stage entries that land after the session
-    /// was created still reach the envelope, but it must not import another
-    /// walk's skips along with them.
-    ///
-    /// Combined mode runs the dead-code and duplication walks on the same root
-    /// under `rayon::join` whenever a per-analysis `production` split stops
-    /// them from sharing a file list, and each walk replaces the registry's
-    /// source-discovery set. A session that read that set back would answer
-    /// "whichever walk wrote last", which decides where the other walk's skip
-    /// lands in the combined root's union and made the array come out in a
-    /// different ORDER between runs of the same command.
-    #[test]
-    fn session_keeps_its_own_walk_skips_and_ignores_another_walks_registry_write() {
-        let project = tempfile::tempdir().expect("project");
-        let root = project.path();
-        write_single_source_project(
-            root,
-            r#"{"name":"issue-2366-parallel-walks","private":true}"#,
-        );
-        std::fs::write(root.join("src/huge.ts"), "// filler\n".repeat(400))
-            .expect("write oversized source");
-        let mut config = fallow_config::FallowConfig::default().resolve(
-            root.to_path_buf(),
-            fallow_config::OutputFormat::Json,
-            1,
-            true,
-            true,
-            None,
-        );
-        config.max_file_size_bytes = Some(1024);
-
-        let session = AnalysisSession::from_resolved_config(config).expect("session loads");
-
-        // The state a concurrent walk leaves behind: its own skip in this
-        // root's registry entry. It writes that through the registry's
-        // replace-in-one-operation call, which an architecture guard reserves
-        // for the walk itself, so the append is the stand-in here.
-        fallow_config::append_workspace_diagnostics(
-            root,
-            vec![WorkspaceDiagnostic::new(
-                root,
-                root.join("src/other-walk-only.ts"),
-                fallow_types::workspace::WorkspaceDiagnosticKind::SkippedLargeFile {
-                    size_bytes: 4096,
-                },
-            )],
-        );
-
-        let current = session.current_workspace_diagnostics();
-        let skipped: Vec<&Path> = current
-            .iter()
-            .filter(|diagnostic| diagnostic.kind.id() == "skipped-large-file")
-            .map(|diagnostic| diagnostic.path.as_path())
-            .collect();
-        assert_eq!(
-            skipped.len(),
-            1,
-            "the session reports its own walk's skips only: {skipped:?}"
-        );
-        assert!(
-            skipped[0].ends_with("src/huge.ts"),
-            "the surviving skip is this walk's own: {skipped:?}"
-        );
-    }
-
-    /// Issue #2366: a config reload that happens AFTER the analyze pass, with
-    /// no further pass to re-record, must not wipe the analysis-stage entry
-    /// from the process registry. This is the long-lived-server shape: an MCP
-    /// or LSP process analyzes once, a later request reloads config for a
-    /// different analysis family, and a session built after that reload still
-    /// reads the registry live. Pins the analysis-stage preserve in
-    /// `stash_workspace_diagnostics`; without it this session reports nothing.
-    #[test]
-    fn config_reload_after_the_analyze_pass_keeps_the_bun_lockb_skip_readable() {
-        let project = tempfile::tempdir().expect("project");
-        let root = project.path();
-        write_single_source_project(
-            root,
-            r#"{"name":"issue-2366-reload-preserve","private":true,"overrides":{"ws":"^8.21.0"}}"#,
-        );
-        std::fs::write(root.join("bun.lockb"), b"placeholder binary lockfile")
-            .expect("write bun.lockb placeholder");
-        let config = fallow_config::FallowConfig::default().resolve(
-            root.to_path_buf(),
-            fallow_config::OutputFormat::Json,
-            1,
-            true,
-            true,
-            None,
-        );
-        let reload_config = || {
-            let (_, diagnostics) =
-                fallow_config::discover_workspaces_with_diagnostics(root, &config.ignore_patterns)
-                    .expect("workspace discovery succeeds");
-            fallow_config::stash_workspace_diagnostics(root, diagnostics);
-        };
-
-        reload_config();
-        let analyzing =
-            AnalysisSession::from_resolved_config(config.clone()).expect("session loads");
-        analyzing
-            .analyze_dead_code()
-            .expect("analysis with bun.lockb only succeeds");
-
-        // A later request reloads config for another analysis family and never
-        // runs a second dead-code pass.
-        reload_config();
-
-        let later = AnalysisSession::from_resolved_config(config.clone()).expect("session loads");
-        let current = later.current_workspace_diagnostics();
-        assert!(
-            has_diagnostic_kind(&current, "bun-lockb-override-resolution-skipped"),
-            "the reload must preserve the analysis-stage entry the pass recorded (#2366): \
-             {current:?}"
-        );
-    }
 }
+
+#[cfg(any(test, feature = "testing"))]
+#[path = "session_direct_load.rs"]
+mod direct_load;
+
+#[cfg(all(test, unix, not(miri)))]
+#[path = "session_shared_state_tests.rs"]
+mod shared_state_tests;
+
+#[cfg(test)]
+#[path = "session_shared_state_load_tests.rs"]
+mod shared_state_load_tests;
+
+#[cfg(all(test, unix, not(miri)))]
+#[path = "session_call_facts_tests.rs"]
+mod call_facts_tests;
+
+#[cfg(test)]
+#[path = "session_duplication_tests.rs"]
+mod duplication_tests;
+
+#[cfg(test)]
+#[path = "session_registry_tests.rs"]
+mod registry_tests;

@@ -26,8 +26,7 @@ pub(super) fn is_relative_preset(preset: &str) -> bool {
 /// config that names the preset, so the preset reuses that directory. Jest
 /// does not follow the `preset` of a preset.
 pub(super) fn follow_relative_preset(
-    parse_source: &str,
-    parse_path: &Path,
+    ast: &config_parser::ParsedConfigAst<'_, '_>,
     root: &Path,
     result: &mut PluginResult,
     walk: &mut ProjectWalk<'_>,
@@ -36,20 +35,22 @@ pub(super) fn follow_relative_preset(
     if walk.preset_root_dir.is_some() {
         return;
     }
-    let Some(preset) = config_parser::extract_config_string(parse_source, parse_path, &["preset"])
-    else {
+    let Some(preset) = ast.string(&["preset"]) else {
         return;
     };
-    let root_dir = jest_root_dir(parse_source, parse_path, root);
+    let root_dir = jest_root_dir(ast, root);
     let Some(file) = relative_preset_file(&preset, &root_dir, walk.project_root) else {
         return;
     };
-    let Ok(source) = std::fs::read_to_string(&file) else {
+    let Some(source) = crate::discover::project_read::read_project_file(walk.project_root, &file)
+    else {
         return;
     };
     result.setup_files.push(file.clone());
     walk.preset_root_dir = Some(root_dir);
-    extract_jest_config(&file, &source, root, result, walk, depth + 1);
+    crate::plugins::config_parser::ParsedConfigAst::with(&source, &file, |ast| {
+        extract_jest_config(ast, root, result, walk, depth + 1);
+    });
     walk.preset_root_dir = None;
     // Each config that names the preset reads it again with its own root
     // directory. A preset does not follow a preset, so no cycle can start here.
@@ -70,7 +71,7 @@ fn relative_preset_file(preset: &str, root_dir: &Path, project_root: &Path) -> O
                 .iter()
                 .map(|ext| with_appended_extension(&target, ext)),
         )
-        .find(|candidate| candidate.is_file())
+        .find(|candidate| crate::discover::project_read::is_probed_file_if_cached(candidate))
         .filter(|candidate| config_parser::is_inside_root(candidate, project_root))
 }
 
@@ -110,7 +111,7 @@ mod tests {
         }
         let source = "module.exports = { projects: ['<rootDir>/packages/*'] };";
 
-        let result = super::super::JestPlugin.resolve_config_in_project(
+        let result = super::super::JestPlugin.resolve_project_fixture(
             &root.join("jest.config.js"),
             source,
             root,

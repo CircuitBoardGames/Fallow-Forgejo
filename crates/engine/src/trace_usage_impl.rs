@@ -6,6 +6,7 @@
 //! wrapper. Each use that it cannot resolve to a call gets a named reason, so
 //! the counts never hide a gap.
 
+use fallow_types::sort_rows;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
@@ -22,7 +23,7 @@ use fallow_types::trace_usage::{
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::trace_impl::relativize;
-use crate::graph::ModuleGraph;
+use crate::graph::{ImportedNameRef, ModuleGraph};
 
 /// The name of a bare namespace use.
 const NAMESPACE_SPECIFIER: &str = "*";
@@ -148,7 +149,7 @@ impl<'a> UsageContext<'a> {
             .map(|module| (module.file_id, module))
             .collect();
         let files_by_path = graph
-            .modules
+            .modules()
             .iter()
             .map(|node| (relativize(&node.path, root), node.file_id))
             .collect();
@@ -167,7 +168,7 @@ impl<'a> UsageContext<'a> {
 
     fn file_path(&self, id: FileId) -> Option<String> {
         self.graph
-            .modules
+            .modules()
             .get(id.0 as usize)
             .map(|node| relativize(&node.path, self.root))
     }
@@ -396,32 +397,32 @@ impl Scan {
             let Ok(index) = u32::try_from(index) else {
                 break;
             };
-            let name = match &import.imported_name {
+            let name = match import.imported_name() {
                 ImportedName::SideEffect => {
                     self.file_level_site(scan, import.span.start, UsageSiteKind::SideEffectImport);
                     continue;
                 }
-                ImportedName::Named(name) => BindingName::Named(name.clone()),
+                ImportedName::Named(name) => BindingName::Named(name.to_owned()),
                 ImportedName::Default => BindingName::Named(DEFAULT_SPECIFIER.to_owned()),
                 ImportedName::Namespace => BindingName::Namespace,
             };
             match &name {
                 BindingName::Named(specifier) => {
                     let type_only = import.is_type_only
-                        || is_type_position_only(scan.module, &import.local_name);
+                        || is_type_position_only(scan.module, import.local_name());
                     self.note_binding(file_id, specifier, type_only);
                 }
                 BindingName::Namespace
                     if import.is_type_only
-                        || is_type_position_only(scan.module, &import.local_name) =>
+                        || is_type_position_only(scan.module, import.local_name()) =>
                 {
                     self.note_binding(file_id, NAMESPACE_SPECIFIER, true);
                 }
                 BindingName::Namespace => {}
             }
-            if !import.is_type_only && !import.local_name.is_empty() {
+            if !import.is_type_only && !import.local_name().is_empty() {
                 scan.bindings.insert(index, name);
-                scan.locals.insert(import.local_name.as_str(), index);
+                scan.locals.insert(import.local_name(), index);
             }
         }
     }
@@ -514,7 +515,7 @@ impl Scan {
                 SiteSpec {
                     offset: reference.span_start,
                     specifier: Some(specifier),
-                    local_name: Some(import.local_name.clone()),
+                    local_name: Some(import.local_name().to_owned()),
                     member,
                     kind,
                     via: None,
@@ -616,8 +617,23 @@ impl Scan {
                 },
             );
         }
+        // A local loader helper expands to one `DynamicImportInfo` per call
+        // site with the same non-empty `(span.start, span.end, source)`.
+        // Deduplicate those expansions so one `import(...)` expression counts
+        // once, while distinct spans, distinct sources on the same span, and
+        // synthetic empty spans stay separate.
+        let mut seen_dynamic: FxHashSet<(u32, u32, &str)> = FxHashSet::default();
         for dynamic in &scan.module.dynamic_imports {
             if dynamic.is_speculative || !ctx.names_package(&dynamic.source) {
+                continue;
+            }
+            if dynamic.span.start < dynamic.span.end
+                && !seen_dynamic.insert((
+                    dynamic.span.start,
+                    dynamic.span.end,
+                    dynamic.source.as_str(),
+                ))
+            {
                 continue;
             }
             self.attributed_files.insert(file_id);
@@ -643,7 +659,7 @@ impl Scan {
             let Some(import) = scan.module.imports.get(*index as usize) else {
                 continue;
             };
-            if is_type_position_only(scan.module, &import.local_name) {
+            if is_type_position_only(scan.module, import.local_name()) {
                 continue;
             }
             let used = self
@@ -651,7 +667,7 @@ impl Scan {
                 .get(scan.first_site..)
                 .unwrap_or_default()
                 .iter()
-                .any(|raw| raw.site.local_name.as_deref() == Some(import.local_name.as_str()));
+                .any(|raw| raw.site.local_name.as_deref() == Some(import.local_name()));
             if !used {
                 self.note_binding(file_id, NAMESPACE_SPECIFIER, false);
             }
@@ -694,7 +710,7 @@ impl Scan {
         importers.dedup();
         for importer in importers {
             let (Some(node), Some(module), Some(file)) = (
-                ctx.graph.modules.get(importer.0 as usize),
+                ctx.graph.module(importer),
                 ctx.modules_by_id.get(&importer),
                 ctx.file_path(importer),
             ) else {
@@ -708,8 +724,8 @@ impl Scan {
                 first_site: self.sites.len(),
             };
             for re_export in &node.re_exports {
-                let names_wrapper = re_export.imported_name == wrapper.export
-                    || (re_export.imported_name == NAMESPACE_SPECIFIER && owns_star);
+                let names_wrapper = re_export.imported_name(ctx.graph) == wrapper.export
+                    || (re_export.imports_star() && owns_star);
                 // The graph adds re-exports with an empty span for `export *`
                 // chains. Only a written re-export is a site.
                 let written = !(re_export.span.start == 0 && re_export.span.end == 0);
@@ -748,7 +764,7 @@ impl Scan {
             .imports
             .iter()
             .enumerate()
-            .filter(|(_, import)| import.local_name == local_name && !import.is_type_only)
+            .filter(|(_, import)| import.local_name() == local_name && !import.is_type_only)
             .filter_map(|(index, _)| u32::try_from(index).ok())
             .collect();
         let references: Vec<(&ImportBindingReference, Option<String>)> =
@@ -930,11 +946,11 @@ impl Scan {
         }
         let mut usages: Vec<SpecifierUsage> = usages.into_values().collect();
         for usage in &mut usages {
-            usage
-                .wrappers
-                .sort_by(|a, b| a.file.cmp(&b.file).then_with(|| a.export.cmp(&b.export)));
+            sort_rows(&mut usage.wrappers, |a, b| {
+                a.file.cmp(&b.file).then_with(|| a.export.cmp(&b.export))
+            });
         }
-        usages.sort_by(|a, b| a.name.cmp(&b.name));
+        sort_rows(&mut usages, |a, b| a.name.cmp(&b.name));
         usages
     }
 }
@@ -1034,8 +1050,8 @@ fn wrapper_exports(module: &ModuleInfo, reference: &ImportBindingReference) -> V
         .exports
         .iter()
         .filter(|export| {
-            !export.is_type_only
-                && match &export.local_name {
+            !export.is_type_only()
+                && match export.local_name() {
                     Some(local) => local == declared,
                     None => export.name.matches_str(declared),
                 }
@@ -1136,14 +1152,14 @@ fn wrapper_consumers(
                 if symbol.is_type_only {
                     continue;
                 }
-                let prefix = match &symbol.imported_name {
-                    ImportedName::Named(name) if *name == wrapper.export => None,
-                    ImportedName::Default if wrapper.export == DEFAULT_SPECIFIER => None,
-                    ImportedName::Namespace => Some(wrapper.export.clone()),
+                let prefix = match symbol.imported_name {
+                    ImportedNameRef::Named(name) if name == wrapper.export => None,
+                    ImportedNameRef::Default if wrapper.export == DEFAULT_SPECIFIER => None,
+                    ImportedNameRef::Namespace => Some(wrapper.export.clone()),
                     _ => continue,
                 };
-                if seen.insert((importer, symbol.local_name.as_str())) {
-                    consumers.push((importer, symbol.local_name.clone(), prefix));
+                if seen.insert((importer, symbol.local_name)) {
+                    consumers.push((importer, symbol.local_name.to_owned(), prefix));
                 }
             }
         }
@@ -1178,7 +1194,8 @@ fn site_key(site: &UsageSite) -> SiteKey<'_> {
     )
 }
 
-/// A decoded cursor: the key of the last item of the previous page.
+/// A decoded cursor: the key of the last item of the previous page plus its
+/// 0-based ordinal among rows sharing the same [`SiteKey`].
 struct CursorKey {
     file: String,
     line: u32,
@@ -1188,6 +1205,7 @@ struct CursorKey {
     via: String,
     local_name: String,
     member: String,
+    occurrence: usize,
 }
 
 impl CursorKey {
@@ -1224,25 +1242,40 @@ fn site_page(
                 .is_some_and(|name| names.iter().any(|n| n == name)),
         })
         .collect();
-    matching.sort_by(|a, b| site_key(a).cmp(&site_key(b)));
-    let total = matching.len();
+    sort_rows(&mut matching, |a, b| site_key(a).cmp(&site_key(b)));
+    // Pair each sorted row with its 0-based occurrence index among rows with an
+    // equal `site_key` so pagination never skips distinct sites sharing a span.
+    let mut indexed: Vec<(&UsageSite, usize)> = Vec::with_capacity(matching.len());
+    let mut prev_key: Option<SiteKey<'_>> = None;
+    let mut occurrence = 0usize;
+    for site in matching {
+        let key = site_key(site);
+        if prev_key == Some(key) {
+            occurrence += 1;
+        } else {
+            prev_key = Some(key);
+            occurrence = 0;
+        }
+        indexed.push((site, occurrence));
+    }
+    let total = indexed.len();
     let start = match cursor {
         Some(token) => {
             let after = decode_cursor(token, hash)?;
-            let after = after.key();
-            matching.partition_point(|site| site_key(site) <= after)
+            let after_key = (after.key(), after.occurrence);
+            indexed.partition_point(|(site, occ)| (site_key(site), *occ) <= after_key)
         }
         None => 0,
     };
     let end = start.saturating_add(usize::from(limit)).min(total);
-    let items: Vec<UsageSite> = matching
-        .get(start..end)
-        .unwrap_or_default()
-        .iter()
-        .map(|site| (*site).clone())
-        .collect();
+    let page_slice = indexed.get(start..end).unwrap_or_default();
+    let items: Vec<UsageSite> = page_slice.iter().map(|(site, _)| (*site).clone()).collect();
     let next_cursor = (end < total)
-        .then(|| items.last().map(|last| encode_cursor(hash, last)))
+        .then(|| {
+            page_slice
+                .last()
+                .map(|(last, occ)| encode_cursor(hash, last, *occ))
+        })
         .flatten();
     Ok(UsageSitePage {
         items,
@@ -1269,7 +1302,7 @@ fn query_hash(package_name: &str, selected: &[String]) -> u64 {
     hash
 }
 
-fn encode_cursor(hash: u64, site: &UsageSite) -> String {
+fn encode_cursor(hash: u64, site: &UsageSite, occurrence: usize) -> String {
     let payload = [
         format!("{hash:016x}"),
         site.file.clone(),
@@ -1280,6 +1313,7 @@ fn encode_cursor(hash: u64, site: &UsageSite) -> String {
         site.via.clone().unwrap_or_default(),
         site.local_name.clone().unwrap_or_default(),
         site.member.clone().unwrap_or_default(),
+        occurrence.to_string(),
     ]
     .join(&CURSOR_SEPARATOR.to_string());
     let mut token = String::with_capacity(CURSOR_PREFIX.len() + payload.len() * 2);
@@ -1307,32 +1341,68 @@ fn decode_cursor(token: &str, expected_hash: u64) -> Result<CursorKey, UsageErro
         .ok_or(UsageError::InvalidCursor)?;
     let payload = String::from_utf8(bytes).map_err(|_| UsageError::InvalidCursor)?;
     let fields: Vec<&str> = payload.split(CURSOR_SEPARATOR).collect();
-    let [
-        hash,
-        file,
-        line,
-        col,
-        kind,
-        specifier,
-        via,
-        local_name,
-        member,
-    ] = fields.as_slice()
-    else {
-        return Err(UsageError::InvalidCursor);
-    };
+    let (hash, file, line, col, kind, specifier, via, local_name, member, occurrence) =
+        match fields.as_slice() {
+            [
+                hash,
+                file,
+                line,
+                col,
+                kind,
+                specifier,
+                via,
+                local_name,
+                member,
+                occ,
+            ] => (
+                *hash,
+                *file,
+                *line,
+                *col,
+                *kind,
+                *specifier,
+                *via,
+                *local_name,
+                *member,
+                occ.parse().map_err(|_| UsageError::InvalidCursor)?,
+            ),
+            [
+                hash,
+                file,
+                line,
+                col,
+                kind,
+                specifier,
+                via,
+                local_name,
+                member,
+            ] => (
+                *hash,
+                *file,
+                *line,
+                *col,
+                *kind,
+                *specifier,
+                *via,
+                *local_name,
+                *member,
+                0,
+            ),
+            _ => return Err(UsageError::InvalidCursor),
+        };
     if u64::from_str_radix(hash, 16).ok() != Some(expected_hash) {
         return Err(UsageError::InvalidCursor);
     }
     Ok(CursorKey {
-        file: (*file).to_owned(),
+        file: file.to_owned(),
         line: line.parse().map_err(|_| UsageError::InvalidCursor)?,
         col: col.parse().map_err(|_| UsageError::InvalidCursor)?,
         kind: site_kind_from_str(kind).ok_or(UsageError::InvalidCursor)?,
-        specifier: (*specifier).to_owned(),
-        via: (*via).to_owned(),
-        local_name: (*local_name).to_owned(),
-        member: (*member).to_owned(),
+        specifier: specifier.to_owned(),
+        via: via.to_owned(),
+        local_name: local_name.to_owned(),
+        member: member.to_owned(),
+        occurrence,
     })
 }
 
@@ -1420,13 +1490,15 @@ fn consumer_closure(
     let mut files: Vec<ClosureFile> = found
         .into_iter()
         .filter_map(|(id, level)| {
-            graph.modules.get(id.0 as usize).map(|node| ClosureFile {
+            graph.module(id).map(|node| ClosureFile {
                 file: relativize(&node.path, root),
                 depth: level,
             })
         })
         .collect();
-    files.sort_by(|a, b| a.depth.cmp(&b.depth).then_with(|| a.file.cmp(&b.file)));
+    sort_rows(&mut files, |a, b| {
+        a.depth.cmp(&b.depth).then_with(|| a.file.cmp(&b.file))
+    });
     ConsumerClosure {
         depth,
         file_count: files.len(),

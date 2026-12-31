@@ -1,5 +1,6 @@
 //! Health analysis data preparation.
 
+use crate::health::file_scores::FileScoresAndChurnInputFlags;
 use fallow_config::ResolvedConfig;
 
 use crate::results::DeadCodeAnalysisArtifacts;
@@ -7,7 +8,8 @@ use crate::results::DeadCodeAnalysisArtifacts;
 use super::framework_health::FrameworkHealthFacts;
 use super::test_reach::SharedTestReach;
 use super::{
-    FileScoresAndChurnInput, HealthError, HealthOptions, HealthSeams, RuntimeCoverageSeamInput,
+    FileScoresAndChurnInput, HealthError, HealthOptions, HealthSeams,
+    runtime_inventory::{RuntimeInventoryInput, build_runtime_request},
 };
 use super::{compute_file_scores_and_churn, hotspots, print_slow_churn_note, scoring};
 
@@ -17,6 +19,7 @@ pub(super) struct HealthAnalysisData {
     pub(super) files_scored: Option<usize>,
     pub(super) average_maintainability: Option<f64>,
     pub(super) framework_health_facts: Option<FrameworkHealthFacts>,
+    pub(super) coverage_ms: f64,
     pub(super) file_scores_ms: f64,
     pub(super) git_churn_ms: f64,
     pub(super) git_churn_cache_hit: bool,
@@ -24,33 +27,48 @@ pub(super) struct HealthAnalysisData {
     pub(super) churn_fetch: Option<hotspots::ChurnFetchResult>,
 }
 
+fallow_types::flag_set! {
+    /// Flags for [`HealthAnalysisDataInput`].
+    pub(super) struct HealthAnalysisDataInputFlags {
+        NEEDS_FILE_SCORES,
+        ENFORCE_CRAP,
+        CHANGED_CRAP_ONLY,
+        /// Compute the mocked seams: the run reports coverage gaps.
+        MOCKED_SEAMS,
+    }
+}
+
 pub(super) struct HealthAnalysisDataInput<'a> {
     pub(super) opts: &'a HealthOptions<'a>,
     pub(super) config: &'a ResolvedConfig,
+    pub(super) workspaces: &'a [fallow_config::WorkspaceInfo],
     pub(super) modules: &'a [crate::source::ModuleInfo],
     pub(super) file_paths:
         &'a rustc_hash::FxHashMap<crate::discover::FileId, &'a std::path::PathBuf>,
     pub(super) ignore_set: &'a globset::GlobSet,
     pub(super) changed_files: Option<&'a rustc_hash::FxHashSet<std::path::PathBuf>>,
-    pub(super) ws_roots: Option<&'a [std::path::PathBuf]>,
+    pub(super) ws_roots: Option<&'a crate::workspace_scope::WorkspaceScope>,
     pub(super) istanbul_coverage: Option<&'a scoring::IstanbulCoverage>,
+    pub(super) coverage_ms: f64,
     pub(super) pre_computed_analysis: Option<DeadCodeAnalysisArtifacts>,
-    pub(super) needs_file_scores: bool,
+    pub(super) flags: HealthAnalysisDataInputFlags,
     pub(super) seams: &'a HealthSeams<'a>,
     pub(super) threshold_resolver: &'a super::threshold_overrides::ThresholdOverrideResolver,
-    pub(super) enforce_crap: bool,
 }
 
 pub(super) fn prepare_health_analysis_data(
     input: HealthAnalysisDataInput<'_>,
 ) -> Result<HealthAnalysisData, HealthError> {
     let mut input = input;
-    let needs_analysis_output = input.needs_file_scores || input.opts.runtime_coverage.is_some();
+    let needs_analysis_output = input
+        .flags
+        .contains(HealthAnalysisDataInputFlags::NEEDS_FILE_SCORES)
+        || input.opts.runtime_coverage.is_some();
     let seams = input.seams;
     let mut shared_analysis =
         prepare_shared_health_analysis(&mut input, needs_analysis_output, seams)?;
     // File scoring and the runtime coverage seam share one full-project graph.
-    let test_reach = SharedTestReach::new(input.config, input.file_paths);
+    let test_reach = SharedTestReach::new(input.config, input.workspaces, input.file_paths);
 
     let framework_health_facts = shared_analysis.framework_health_facts.take();
     let runtime_coverage_scope = RuntimeCoverageAnalysisScope {
@@ -65,7 +83,9 @@ pub(super) fn prepare_health_analysis_data(
         ws_roots: input.ws_roots,
         test_reach: &test_reach,
     };
-    let needs_file_scores = input.needs_file_scores;
+    let needs_file_scores = input
+        .flags
+        .contains(HealthAnalysisDataInputFlags::NEEDS_FILE_SCORES);
 
     let ((file_score_result, file_scores_ms, churn_fetch), runtime_coverage) =
         compute_file_scores_and_churn(
@@ -78,9 +98,21 @@ pub(super) fn prepare_health_analysis_data(
                 ws_roots: input.ws_roots,
                 ignore_set: input.ignore_set,
                 istanbul_coverage: input.istanbul_coverage,
-                needs_file_scores: input.needs_file_scores,
+                flags: fallow_types::flag_set!(FileScoresAndChurnInputFlags {
+                    NEEDS_FILE_SCORES: input
+                        .flags
+                        .contains(HealthAnalysisDataInputFlags::NEEDS_FILE_SCORES),
+                    ENFORCE_CRAP: input
+                        .flags
+                        .contains(HealthAnalysisDataInputFlags::ENFORCE_CRAP),
+                    CHANGED_CRAP_ONLY: input
+                        .flags
+                        .contains(HealthAnalysisDataInputFlags::CHANGED_CRAP_ONLY),
+                    MOCKED_SEAMS: input
+                        .flags
+                        .contains(HealthAnalysisDataInputFlags::MOCKED_SEAMS),
+                }),
                 threshold_resolver: input.threshold_resolver,
-                enforce_crap: input.enforce_crap,
                 test_reach: &test_reach,
             },
             || {
@@ -109,6 +141,7 @@ pub(super) fn prepare_health_analysis_data(
         files_scored,
         average_maintainability,
         framework_health_facts,
+        coverage_ms: input.coverage_ms,
         file_scores_ms,
         git_churn_ms,
         git_churn_cache_hit,
@@ -128,9 +161,18 @@ fn prepare_shared_analysis_output(
     }
     let mut artifacts = match pre_computed {
         Some(pre) => pre,
-        None => crate::dead_code::analyze_with_parse_result(config, modules)
-            .map_err(|e| HealthError::message(format!("analysis failed: {e}"), 2))?,
+        None => crate::dead_code::analyze_with_parse_result(config, modules).map_err(|e| {
+            HealthError::with_optional_code(
+                format!("analysis failed: {e}"),
+                2,
+                e.code().map(str::to_owned),
+            )
+        })?,
     };
+    // The caller can pass results that a rule pass filtered for a report. The
+    // vital signs and file scores measure the code, so they count the findings
+    // that the cascade filter hid.
+    artifacts.results.restore_cascade_findings();
     // The detector runs for the whole project when only an override enables
     // `prop-drilling`. Drop the chains whose source file resolves to `off`.
     crate::effective_severity::apply_prop_drilling_severities(&mut artifacts.results, config);
@@ -147,7 +189,7 @@ struct RuntimeCoverageAnalysisScope<'a> {
     file_paths: &'a rustc_hash::FxHashMap<crate::discover::FileId, &'a std::path::PathBuf>,
     ignore_set: &'a globset::GlobSet,
     changed_files: Option<&'a rustc_hash::FxHashSet<std::path::PathBuf>>,
-    ws_roots: Option<&'a [std::path::PathBuf]>,
+    ws_roots: Option<&'a crate::workspace_scope::WorkspaceScope>,
     test_reach: &'a SharedTestReach<'a>,
 }
 
@@ -164,9 +206,12 @@ fn analyze_runtime_coverage(
             2,
         ));
     };
-    (seams.runtime_coverage_analyzer)(
+    let provider = seams
+        .runtime_coverage_provider
+        .ok_or_else(|| HealthError::message("runtime coverage provider is unavailable", 2))?;
+    let request = build_runtime_request(
         production_options,
-        RuntimeCoverageSeamInput {
+        &RuntimeInventoryInput {
             root: &input.config.root,
             modules: input.modules,
             analysis_output,
@@ -176,14 +221,19 @@ fn analyze_runtime_coverage(
             changed_files: input.changed_files,
             ws_roots: input.ws_roots,
             top: input.opts.top,
-            codeowners_path: input.config.codeowners.as_deref(),
-            quiet: input.opts.quiet,
-            output: input.opts.output,
+            codeowners: crate::codeowners::CodeOwnersPath::of(input.config),
+            quiet: input
+                .opts
+                .flags
+                .contains(crate::health::HealthExecutionFlags::QUIET),
             test_reach: input.test_reach.get(),
         },
     )
-    .map(Some)
-    .map_err(HealthError::Printed)
+    .map_err(|message| HealthError::message(message, 2))?;
+    provider
+        .analyze(&request)
+        .map(Some)
+        .map_err(|err| HealthError::with_optional_code(err.message, err.exit_code, err.code))
 }
 
 struct PreparedSharedHealthAnalysis {

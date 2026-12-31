@@ -8,54 +8,9 @@ use std::fmt::Write as _;
 use std::process::Command;
 
 use crate::common::{
-    CommandOutput, fallow_bin, git, parse_json, run_fallow, run_fallow_in_root, run_fallow_raw,
+    CommandOutput, fallow_bin, git, run_fallow, run_fallow_in_root, run_fallow_raw,
 };
 use tempfile::TempDir;
-
-#[test]
-fn production_mode_check_exits_successfully() {
-    let output = run_fallow(
-        "check",
-        "basic-project",
-        &["--production", "--format", "json", "--quiet"],
-    );
-    assert!(
-        output.code == 0 || output.code == 1,
-        "--production should not crash, got exit {}",
-        output.code
-    );
-    let json = parse_json(&output);
-    assert!(
-        json.get("total_issues").is_some(),
-        "production mode should still produce results"
-    );
-}
-
-#[test]
-fn production_mode_health_exits_successfully() {
-    let output = run_fallow(
-        "health",
-        "basic-project",
-        &["--production", "--format", "json", "--quiet"],
-    );
-    assert!(
-        output.code == 0 || output.code == 1,
-        "health --production should not crash"
-    );
-}
-
-#[test]
-fn production_mode_dupes_exits_successfully() {
-    let output = run_fallow(
-        "dupes",
-        "basic-project",
-        &["--production", "--format", "json", "--quiet"],
-    );
-    assert!(
-        output.code == 0 || output.code == 1,
-        "dupes --production should not crash"
-    );
-}
 
 fn create_per_analysis_production_fixture() -> TempDir {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -98,11 +53,7 @@ fn run_combined_raw(root: &std::path::Path, args: &[&str], envs: &[(&str, &str)]
         cmd.arg(arg);
     }
     let output = cmd.output().expect("failed to run fallow binary");
-    CommandOutput {
-        stdout: String::from_utf8_lossy(&output.stdout).to_string(),
-        stderr: String::from_utf8_lossy(&output.stderr).to_string(),
-        code: output.status.code().unwrap_or(-1),
-    }
+    CommandOutput::from_process(output)
 }
 
 #[test]
@@ -110,7 +61,7 @@ fn combined_config_can_enable_production_health_only() {
     let dir = create_per_analysis_production_fixture();
     std::fs::write(
         dir.path().join(".fallowrc.json"),
-        r#"{"production":{"health":true,"deadCode":false,"dupes":false}}"#,
+        r#"{"production":{"health":true,"deadCode":false,"duplication":false}}"#,
     )
     .unwrap();
 
@@ -121,7 +72,7 @@ fn combined_config_can_enable_production_health_only() {
         output.stdout,
         output.stderr
     );
-    let json = parse_json(&output);
+    let json = crate::common::parse_analysis(&output);
     let findings = json["health"]["findings"].as_array().unwrap();
     assert!(
         findings.is_empty(),
@@ -130,7 +81,7 @@ fn combined_config_can_enable_production_health_only() {
 
     let output = run_combined_raw(
         dir.path(),
-        &["--format", "json", "--quiet", "--only", "health"],
+        &["--format", "json", "--quiet", "--only-analyses", "health"],
         &[],
     );
     assert!(
@@ -139,7 +90,7 @@ fn combined_config_can_enable_production_health_only() {
         output.stdout,
         output.stderr
     );
-    let json = parse_json(&output);
+    let json = crate::common::parse_analysis(&output);
     let findings = json["health"]["findings"].as_array().unwrap();
     assert!(
         findings.is_empty(),
@@ -148,7 +99,7 @@ fn combined_config_can_enable_production_health_only() {
 
     let output = run_combined_raw(
         dir.path(),
-        &["--format", "json", "--quiet", "--only", "health"],
+        &["--format", "json", "--quiet", "--only-analyses", "health"],
         &[("FALLOW_PRODUCTION_HEALTH", "false")],
     );
     assert!(
@@ -157,7 +108,7 @@ fn combined_config_can_enable_production_health_only() {
         output.stdout,
         output.stderr
     );
-    let json = parse_json(&output);
+    let json = crate::common::parse_analysis(&output);
     let paths: Vec<_> = json["health"]["findings"]
         .as_array()
         .unwrap()
@@ -171,12 +122,12 @@ fn combined_config_can_enable_production_health_only() {
 
     std::fs::write(
         dir.path().join(".fallowrc.json"),
-        r#"{"production":{"health":false,"deadCode":false,"dupes":false}}"#,
+        r#"{"production":{"health":false,"deadCode":false,"duplication":false}}"#,
     )
     .unwrap();
     let output = run_combined_raw(
         dir.path(),
-        &["--format", "json", "--quiet", "--only", "health"],
+        &["--format", "json", "--quiet", "--only-analyses", "health"],
         &[
             ("FALLOW_PRODUCTION", "false"),
             ("FALLOW_PRODUCTION_HEALTH", "true"),
@@ -188,7 +139,7 @@ fn combined_config_can_enable_production_health_only() {
         output.stdout,
         output.stderr
     );
-    let json = parse_json(&output);
+    let json = crate::common::parse_analysis(&output);
     let findings = json["health"]["findings"].as_array().unwrap();
     assert!(
         findings.is_empty(),
@@ -202,7 +153,7 @@ fn per_analysis_env_var_beats_global_env_var() {
 
     let output = run_combined_raw(
         dir.path(),
-        &["--format", "json", "--quiet", "--only", "health"],
+        &["--format", "json", "--quiet", "--only-analyses", "health"],
         &[
             ("FALLOW_PRODUCTION", "false"),
             ("FALLOW_PRODUCTION_HEALTH", "true"),
@@ -214,7 +165,7 @@ fn per_analysis_env_var_beats_global_env_var() {
         output.stdout,
         output.stderr
     );
-    let json = parse_json(&output);
+    let json = crate::common::parse_analysis(&output);
     let findings = json["health"]["findings"].as_array().unwrap();
     assert!(
         findings.is_empty(),
@@ -223,7 +174,7 @@ fn per_analysis_env_var_beats_global_env_var() {
 
     let output = run_combined_raw(
         dir.path(),
-        &["--format", "json", "--quiet", "--only", "health"],
+        &["--format", "json", "--quiet", "--only-analyses", "health"],
         &[
             ("FALLOW_PRODUCTION", "true"),
             ("FALLOW_PRODUCTION_HEALTH", "false"),
@@ -235,7 +186,7 @@ fn per_analysis_env_var_beats_global_env_var() {
         output.stdout,
         output.stderr
     );
-    let json = parse_json(&output);
+    let json = crate::common::parse_analysis(&output);
     let paths: Vec<_> = json["health"]["findings"]
         .as_array()
         .unwrap()
@@ -256,38 +207,38 @@ fn audit_accepts_production_health_flag() {
     source.push_str("\n// touched for audit\n");
     std::fs::write(path, source).unwrap();
 
-    let output = run_fallow_raw(&[
-        "audit",
-        "--root",
-        dir.path().to_str().unwrap(),
-        "--base",
-        "HEAD",
-        "--production-health",
-        "--format",
-        "json",
-        "--quiet",
-    ]);
+    let complexity_findings = |extra: &[&str]| {
+        let root = dir.path().to_str().unwrap();
+        let mut args = vec!["audit", "--root", root, "--base", "HEAD"];
+        args.extend_from_slice(extra);
+        args.extend_from_slice(&["--format", "json", "--quiet"]);
+        let output = run_fallow_raw(&args);
+        assert!(
+            output.code == 0 || output.code == 1,
+            "{args:?}. stdout: {}\nstderr: {}",
+            output.stdout,
+            output.stderr
+        );
+        crate::common::parse_analysis(&output)["complexity"]["findings"]
+            .as_array()
+            .cloned()
+            .expect("audit JSON has complexity findings")
+    };
     assert!(
-        output.code == 0 || output.code == 1,
-        "audit should accept --production-health. stdout: {}\nstderr: {}",
-        output.stdout,
-        output.stderr
+        !complexity_findings(&[]).is_empty(),
+        "audit without production mode reports the complex test file"
     );
-    let json = parse_json(&output);
-    let findings = json["health"]["findings"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default();
+    let production = complexity_findings(&["--production-health"]);
     assert!(
-        findings.is_empty(),
-        "audit --production-health should exclude test complexity findings: {findings:?}"
+        production.is_empty(),
+        "audit --production-health should exclude test complexity findings: {production:?}"
     );
 }
 
 #[test]
 fn workspace_scoping_limits_output_to_package() {
     let output = run_fallow(
-        "check",
+        "dead-code",
         "workspace-project",
         &["--workspace", "shared", "--format", "json", "--quiet"],
     );
@@ -297,7 +248,7 @@ fn workspace_scoping_limits_output_to_package() {
         output.code,
         output.stderr
     );
-    let json = parse_json(&output);
+    let json = crate::common::parse_analysis(&output);
 
     for file in json["unused_files"].as_array().unwrap_or(&Vec::new()) {
         let path = file["path"]
@@ -322,26 +273,6 @@ fn workspace_scoping_limits_output_to_package() {
 }
 
 #[test]
-fn workspace_scoping_on_nonexistent_package() {
-    let output = run_fallow(
-        "check",
-        "workspace-project",
-        &[
-            "--workspace",
-            "nonexistent-pkg",
-            "--format",
-            "json",
-            "--quiet",
-        ],
-    );
-    assert!(
-        output.code == 0 || output.code == 2,
-        "nonexistent workspace should exit 0 or 2, got {}",
-        output.code
-    );
-}
-
-#[test]
 fn regression_baseline_round_trip() {
     let dir = std::env::temp_dir().join(format!("fallow-regression-test-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -349,7 +280,7 @@ fn regression_baseline_round_trip() {
     let baseline_path = dir.join("regression.json");
 
     let output = run_fallow(
-        "check",
+        "dead-code",
         "basic-project",
         &[
             "--save-regression-baseline",
@@ -369,7 +300,7 @@ fn regression_baseline_round_trip() {
     );
 
     let output = run_fallow(
-        "check",
+        "dead-code",
         "basic-project",
         &[
             "--fail-on-regression",
@@ -391,7 +322,7 @@ fn regression_baseline_round_trip() {
 }
 
 #[test]
-fn regression_baseline_without_path_updates_discovered_config() {
+fn regression_baseline_without_path_preserves_discovered_config() {
     let dir = TempDir::new().expect("create temp dir");
     std::fs::create_dir(dir.path().join("src")).expect("create source directory");
     std::fs::write(
@@ -410,16 +341,14 @@ fn regression_baseline_without_path_updates_discovered_config() {
         &["--save-regression-baseline", "--format", "json", "--quiet"],
     );
 
+    assert_eq!(output.code, 2, "{}", output.stdout);
     assert!(
-        output.code == 0 || output.code == 1,
-        "config baseline save should succeed, got {}: {}",
-        output.code,
-        output.stderr
+        output.stdout.contains("fallow migrate"),
+        "{}",
+        output.stdout
     );
-    let config: serde_json::Value = serde_json::from_str(
-        &std::fs::read_to_string(config_path).expect("read updated fallow config"),
-    )
-    .expect("updated fallow config should be valid JSON");
-    assert_eq!(config["entry"], serde_json::json!(["src/index.ts"]));
-    assert!(config.pointer("/regression/baseline/totalIssues").is_some());
+    assert_eq!(
+        std::fs::read_to_string(config_path).unwrap(),
+        r#"{"entry":["src/index.ts"]}"#
+    );
 }

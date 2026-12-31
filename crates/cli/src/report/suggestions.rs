@@ -4,14 +4,18 @@
 //! `fallow-output`. This module keeps the CLI-specific probes: environment
 //! toggles, project setup state, git refs, and changed-branch applicability.
 
+use fallow_engine::duplication::EngineCloneMetadata;
+use fallow_output::CombinedNextStepsInputFlags;
+use fallow_output::DeadCodeNextStepsInputFlags;
 use std::path::Path;
 
-use fallow_api::DupesReportPayload;
+use fallow_output::duplication_output::DuplicationReportPayload;
 use fallow_output::{
-    CombinedNextStepsInput, DeadCodeNextStepsInput, DupesNextStepsInput, HealthNextStepsInput,
-    ImpactDigestCounts, build_combined_next_steps as build_combined_next_steps_contract,
+    CombinedNextStepsInput, DeadCodeNextStepsInput, DuplicationNextStepsInput,
+    HealthNextStepsInput, ImpactDigestCounts,
+    build_combined_next_steps as build_combined_next_steps_contract,
     build_dead_code_next_steps as build_dead_code_next_steps_contract,
-    build_dupes_next_steps as build_dupes_next_steps_contract, impact_digest_summary,
+    build_duplication_next_steps as build_duplication_next_steps_contract, impact_digest_summary,
     trace_unused_export_input,
 };
 use fallow_types::output::NextStep;
@@ -48,18 +52,46 @@ fn suggestions_enabled_from(value: Option<&str>) -> bool {
 #[must_use]
 pub fn setup_pointer_applicable(root: &Path) -> bool {
     root.exists()
-        && fallow_config::FallowConfig::find_config_path(root).is_none()
+        && !crate::combined::report_probes::has_config_file(root)
         && !fallow_engine::ci_env::is_ci()
-        && !crate::impact::load(root).onboarding_declined
+        && !crate::combined::report_probes::onboarding_declined(root)
 }
 
 /// One-line human setup hint for bare `fallow` output: the prose counterpart of
 /// the `setup` next-step (agents get the JSON form, humans get this line).
 /// Worded as an offer, not a deficiency: zero-config is a supported happy path.
-/// It names `fallow agent install`, the one-pass agent setup, so that the
+/// It names `fallow setup agent install`, the one-pass agent setup, so that the
 /// skills and the MCP server are part of the offer, not only the guide and
-/// the gate.
-pub const SETUP_HINT: &str = "Setup: `fallow init` writes a config; `fallow agent install --dry-run` previews the agent guide, skills, MCP server, and commit gate (hide this hint: `fallow init --decline`).";
+/// the gate. The commands use [`fallow_command`].
+#[must_use]
+pub fn setup_hint() -> String {
+    setup_hint_for(std::env::var("npm_command").ok().as_deref())
+}
+
+fn setup_hint_for(npm_command: Option<&str>) -> String {
+    let fallow = fallow_command_for(npm_command);
+    format!(
+        "Setup: `{fallow} init` writes a config; `{fallow} setup agent install --dry-run` previews the agent guide, skills, MCP server, and commit gate (hide this hint: `{fallow} init --decline`)."
+    )
+}
+
+/// The command name for a human hint: `npx fallow` when `npx` or `npm exec`
+/// started fallow, because a bare `fallow` is then usually not on `PATH`.
+/// Otherwise `fallow`. JSON next steps keep the bare form as a stable contract.
+#[must_use]
+pub fn fallow_command() -> &'static str {
+    fallow_command_for(std::env::var("npm_command").ok().as_deref())
+}
+
+/// `npm_command` is the variable that npm 7 and later set for each command;
+/// `npx` and `npm exec` both set it to `exec`.
+fn fallow_command_for(npm_command: Option<&str>) -> &'static str {
+    if npm_command == Some("exec") {
+        "npx fallow"
+    } else {
+        "fallow"
+    }
+}
 
 /// Real-counter summary fragment shared by the next-step reason and the human
 /// one-liner. The output crate owns the `impact-report` command contract.
@@ -79,7 +111,7 @@ fn digest_summary(digest: crate::impact::ImpactDigest) -> String {
 #[must_use]
 pub fn impact_digest_line(digest: crate::impact::ImpactDigest) -> String {
     format!(
-        "Impact: {} (details: `fallow impact`).",
+        "Impact: {} (details: `fallow project impact`).",
         digest_summary(digest)
     )
 }
@@ -93,6 +125,9 @@ pub fn due_impact_digest(root: &Path) -> Option<crate::impact::ImpactDigest> {
     if !suggestions_enabled() || fallow_engine::ci_env::is_ci() {
         return None;
     }
+    if !crate::combined::report_probes::may_have_due_digest(root) {
+        return None;
+    }
     crate::impact::take_due_digest(root)
 }
 
@@ -102,10 +137,7 @@ fn default_workspace_ref_for_next_step(root: &Path) -> Option<String> {
     if !suggestions_enabled() {
         return None;
     }
-    fallow_engine::repo_refs::default_workspace_ref(
-        root,
-        &crate::output_runtime::workspace_patterns(),
-    )
+    crate::combined::report_probes::workspace_ref(root)
 }
 
 /// `audit-changed`: gate only the files the current branch changed. `fallow
@@ -113,7 +145,7 @@ fn default_workspace_ref_for_next_step(root: &Path) -> Option<String> {
 /// git probe when suggestions are disabled, so a run with
 /// `FALLOW_SUGGESTIONS=off` starts no process for its next steps.
 pub fn audit_changed_applicable(root: &Path) -> bool {
-    suggestions_enabled() && fallow_engine::churn::is_git_repo(root)
+    suggestions_enabled() && crate::combined::report_probes::is_git_repo(root)
 }
 
 // ---------------------------------------------------------------------------
@@ -140,14 +172,16 @@ pub fn build_check_next_steps(
     // so the `recheck-baseline` step reruns the command that ran.
     let loaded_baseline = crate::output_runtime::loaded_baseline_for(command);
     build_dead_code_next_steps_contract(DeadCodeNextStepsInput {
-        suggestions_enabled: suggestions_enabled(),
+        flags: fallow_types::flag_set!(DeadCodeNextStepsInputFlags {
+            SUGGESTIONS_ENABLED: suggestions_enabled(),
+            OFFER_SETUP: offer_setup,
+            AUDIT_CHANGED: audit_changed_applicable(root),
+            HAS_EXTERNAL_PLUGINS: has_external_plugins(root),
+        }),
         results,
         root,
-        offer_setup,
         impact_digest: digest.map(impact_counts),
         workspace_ref: workspace_ref.as_deref(),
-        audit_changed: audit_changed_applicable(root),
-        has_external_plugins: has_external_plugins(root),
         baseline_recheck: loaded_baseline.as_ref().and_then(baseline_recheck_input),
         command,
     })
@@ -188,9 +222,9 @@ fn recheck_input_unless_diff_survives(
 
 /// Whether the project declares any auto-discovered external plugin
 /// (`fallow-plugin-*` files or `.fallow/plugins/`). A cheap readdir probe used
-/// to route the agent to `fallow plugin-check` when files are also unused.
+/// to route the agent to `fallow config plugins` when files are also unused.
 fn has_external_plugins(root: &Path) -> bool {
-    !fallow_config::discover_external_plugins(root, &[]).is_empty()
+    crate::combined::report_probes::has_external_plugins(root)
 }
 
 /// Next-steps for standalone `fallow health`. See [`build_check_next_steps`]
@@ -220,11 +254,11 @@ pub fn loaded_health_baseline() -> Option<crate::output_runtime::LoadedBaselineR
     crate::output_runtime::loaded_baseline_for("health")
 }
 
-/// Next-steps for standalone `fallow dupes`. See [`build_check_next_steps`]
+/// Next-steps for standalone `fallow duplication`. See [`build_check_next_steps`]
 /// for the `offer_setup` parameter contract.
 #[must_use]
-pub fn build_dupes_next_steps(
-    payload: &DupesReportPayload,
+pub fn build_duplication_next_steps(
+    payload: &DuplicationReportPayload<EngineCloneMetadata>,
     root: &Path,
     offer_setup: bool,
     digest: Option<crate::impact::ImpactDigest>,
@@ -234,8 +268,8 @@ pub fn build_dupes_next_steps(
         .iter()
         .map(|group| group.fingerprint.as_str())
         .collect::<Vec<_>>();
-    let loaded_baseline = crate::output_runtime::loaded_baseline_for("dupes");
-    build_dupes_next_steps_contract(DupesNextStepsInput {
+    let loaded_baseline = crate::output_runtime::loaded_baseline_for("duplication");
+    build_duplication_next_steps_contract(DuplicationNextStepsInput {
         suggestions_enabled: suggestions_enabled(),
         clone_fingerprints: &clone_fingerprints,
         offer_setup,
@@ -254,39 +288,58 @@ pub fn build_dupes_next_steps(
 #[must_use]
 pub fn build_combined_next_steps(
     results: Option<&AnalysisResults>,
-    dupes: Option<&DupesReportPayload>,
+    duplication: Option<&DuplicationReportPayload<EngineCloneMetadata>>,
+    health: Option<&HealthReport>,
+    root: &Path,
+    offer_setup: bool,
+    digest: Option<crate::impact::ImpactDigest>,
+) -> Vec<NextStep> {
+    let clone_fingerprints = duplication.map_or_default(|payload| {
+        payload
+            .clone_groups
+            .iter()
+            .map(|group| group.fingerprint.as_str())
+            .collect::<Vec<_>>()
+    });
+    build_combined_next_steps_with_fingerprints(
+        results,
+        &clone_fingerprints,
+        health,
+        root,
+        offer_setup,
+        digest,
+    )
+}
+
+#[must_use]
+pub fn build_combined_next_steps_with_fingerprints(
+    results: Option<&AnalysisResults>,
+    clone_fingerprints: &[&str],
     health: Option<&HealthReport>,
     root: &Path,
     offer_setup: bool,
     digest: Option<crate::impact::ImpactDigest>,
 ) -> Vec<NextStep> {
     let workspace_ref = default_workspace_ref_for_next_step(root);
-    let clone_fingerprints = dupes
-        .map(|payload| {
-            payload
-                .clone_groups
-                .iter()
-                .map(|group| group.fingerprint.as_str())
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
     // A combined run baselines its dead-code sub-pass only, which records itself
     // under that command's name, so this is the lookup and the step names
     // `fallow dead-code`. Without it a combined run with a narrowed scope was the
     // one shape that loaded a baseline and offered no way to judge it.
     let loaded_baseline = crate::output_runtime::loaded_baseline_for("dead-code");
     build_combined_next_steps_contract(&CombinedNextStepsInput {
-        suggestions_enabled: suggestions_enabled(),
-        has_dead_code_findings: results.is_some_and(|r| r.total_issues() > 0),
+        flags: fallow_types::flag_set!(CombinedNextStepsInputFlags {
+            SUGGESTIONS_ENABLED: suggestions_enabled(),
+            HAS_DEAD_CODE_FINDINGS: results.is_some_and(|r| r.total_findings() > 0),
+            HAS_COMPLEXITY_FINDINGS: health.is_some_and(|h| !h.findings.is_empty()),
+            OFFER_SETUP: offer_setup,
+            AUDIT_CHANGED: audit_changed_applicable(root),
+            HAS_EXTERNAL_PLUGINS: has_external_plugins(root),
+            HAS_UNUSED_FILES: results.is_some_and(|r| !r.unused_files.is_empty()),
+        }),
         trace_unused_export: results.and_then(|r| trace_unused_export_input(r, root)),
         workspace_ref: workspace_ref.as_deref(),
-        clone_fingerprints: &clone_fingerprints,
-        has_complexity_findings: health.is_some_and(|h| !h.findings.is_empty()),
-        offer_setup,
+        clone_fingerprints,
         impact_digest: digest.map(impact_counts),
-        audit_changed: audit_changed_applicable(root),
-        has_external_plugins: has_external_plugins(root),
-        has_unused_files: results.is_some_and(|r| !r.unused_files.is_empty()),
         baseline_recheck: loaded_baseline.as_ref().and_then(baseline_recheck_input),
     })
 }
@@ -298,7 +351,7 @@ pub fn build_combined_next_steps(
 /// does it (in-memory finding paths are absolute; the wire form is relative).
 #[must_use]
 #[cfg(test)]
-pub fn build_audit_next_steps(
+fn build_audit_next_steps(
     check: Option<(&AnalysisResults, &Path)>,
     complexity: Option<&HealthReport>,
 ) -> Vec<NextStep> {
@@ -313,16 +366,16 @@ pub fn build_audit_next_steps(
 /// from the same candidates and ordering as the combined JSON array so a human
 /// and an agent on the same run never see a contradictory top step. The `setup`
 /// pointer is deliberately excluded here (`offer_setup: false`): humans get the
-/// dedicated prose [`SETUP_HINT`] line instead, so the `Next:` slot always
+/// dedicated prose [`setup_hint`] line instead, so the `Next:` slot always
 /// shows an analysis follow-up.
 #[must_use]
 pub fn top_combined_next_step(
     results: Option<&AnalysisResults>,
-    dupes: Option<&DupesReportPayload>,
+    duplication: Option<&DuplicationReportPayload<EngineCloneMetadata>>,
     health: Option<&HealthReport>,
     root: &Path,
 ) -> Option<NextStep> {
-    build_combined_next_steps(results, dupes, health, root, false, None)
+    build_combined_next_steps(results, duplication, health, root, false, None)
         .into_iter()
         .next()
 }
@@ -335,13 +388,33 @@ mod tests {
     use fallow_output::{
         ComplexityViolation, ExceededThreshold, FindingSeverity, HealthFinding, HealthReport,
     };
-    use fallow_types::duplicates::{
+    use fallow_types::duplication::{
         CloneGroup, CloneInstance, DuplicationReport, DuplicationStats,
     };
     use fallow_types::output_dead_code::UnusedExportFinding;
     use fallow_types::results::{AnalysisResults, UnusedExport};
 
     use super::*;
+
+    #[test]
+    fn setup_hint_uses_npx_when_npm_exec_started_fallow() {
+        let hint = setup_hint_for(Some("exec"));
+        assert!(hint.contains("`npx fallow init`"), "{hint}");
+        assert!(
+            hint.contains("`npx fallow setup agent install --dry-run`"),
+            "{hint}"
+        );
+        assert!(hint.contains("`npx fallow init --decline`"), "{hint}");
+    }
+
+    #[test]
+    fn setup_hint_uses_bare_fallow_outside_npm_exec() {
+        for command in [None, Some("run-script"), Some("")] {
+            let hint = setup_hint_for(command);
+            assert!(!hint.contains("npx"), "{command:?}: {hint}");
+            assert!(hint.contains("`fallow init`"), "{command:?}: {hint}");
+        }
+    }
 
     fn build_dead_code_next_steps(
         results: &AnalysisResults,
@@ -407,10 +480,12 @@ mod tests {
             start_col: 0,
             end_col: 0,
             fragment: fragment.to_string(),
+            added: None,
+            token_end: None,
         }
     }
 
-    fn dupes_payload() -> DupesReportPayload {
+    fn duplication_payload() -> DuplicationReportPayload<EngineCloneMetadata> {
         let group = CloneGroup {
             instances: vec![
                 clone_instance("/project/src/a.ts", "export const shared = 1;"),
@@ -419,11 +494,16 @@ mod tests {
             token_count: 20,
             line_count: 8,
             similarity: None,
+            ..Default::default()
         };
-        DupesReportPayload::from_report(&DuplicationReport {
+        DuplicationReportPayload::<EngineCloneMetadata>::from_report(&DuplicationReport {
             clone_groups: vec![group],
+            near_clone_groups: Vec::new(),
+            test_harness_profile: None,
             clone_families: Vec::new(),
             mirrored_directories: Vec::new(),
+            range_marker_problems: Vec::new(),
+            stale_suppressions: Vec::new(),
             stats: DuplicationStats::default(),
         })
     }
@@ -457,6 +537,7 @@ mod tests {
                 contributions: Vec::new(),
                 effective_thresholds: None,
                 threshold_source: None,
+                override_comment_line: None,
                 max_file_lines: None,
             })],
             ..HealthReport::default()
@@ -464,7 +545,7 @@ mod tests {
     }
 
     fn assert_valid(step: &NextStep) {
-        const MUTATING_VERBS: [&str; 5] = ["fix", "init", "hooks", "migrate", "setup-hooks"];
+        const MUTATING_VERBS: [&str; 5] = ["fix", "init", "hooks", "migrate", "cache"];
 
         assert!(
             !step.command.contains('<') && !step.command.contains('>'),
@@ -489,7 +570,7 @@ mod tests {
 
         assert_eq!(steps.len(), 1);
         assert_eq!(steps[0].id, "trace-unused-export");
-        assert_eq!(steps[0].command, "fallow dead-code --trace src/util.ts:foo");
+        assert_eq!(steps[0].command, "fallow dead-code --trace=src/util.ts:foo");
         assert_valid(&steps[0]);
     }
 
@@ -507,7 +588,7 @@ mod tests {
         let a = build_audit_next_steps(Some((&forward, &root)), None);
         let b = build_audit_next_steps(Some((&reverse, &root)), None);
         assert_eq!(a[0].command, b[0].command);
-        assert_eq!(a[0].command, "fallow dead-code --trace src/a.ts:alpha");
+        assert_eq!(a[0].command, "fallow dead-code --trace=src/a.ts:alpha");
     }
 
     #[test]
@@ -596,9 +677,21 @@ mod tests {
             None,
         );
 
-        assert!(input.suggestions_enabled);
-        assert!(input.has_findings);
-        assert!(input.offer_setup);
+        assert!(
+            input
+                .flags
+                .contains(fallow_output::HealthNextStepsInputFlags::SUGGESTIONS_ENABLED)
+        );
+        assert!(
+            input
+                .flags
+                .contains(fallow_output::HealthNextStepsInputFlags::HAS_FINDINGS)
+        );
+        assert!(
+            input
+                .flags
+                .contains(fallow_output::HealthNextStepsInputFlags::OFFER_SETUP)
+        );
         assert_eq!(
             input.impact_digest,
             Some(ImpactDigestCounts {
@@ -613,14 +706,18 @@ mod tests {
     }
 
     #[test]
-    fn dupes_next_steps_route_payload_fingerprints_to_output_contract() {
-        let payload = dupes_payload();
+    fn duplication_next_steps_route_payload_fingerprints_to_output_contract() {
+        let payload = duplication_payload();
 
-        let steps = build_dupes_next_steps(&payload, Path::new("/project"), false, None);
+        let steps = build_duplication_next_steps(&payload, Path::new("/project"), false, None);
 
         assert_eq!(steps.len(), 1);
         assert_eq!(steps[0].id, "trace-clone");
-        assert!(steps[0].command.starts_with("fallow dupes --trace dup:"));
+        assert!(
+            steps[0]
+                .command
+                .starts_with("fallow duplication --trace dup:")
+        );
         assert_valid(&steps[0]);
     }
 
@@ -631,7 +728,7 @@ mod tests {
             unused_export("/project/src/b.ts", "beta"),
             unused_export("/project/src/a.ts", "alpha"),
         ]);
-        let payload = dupes_payload();
+        let payload = duplication_payload();
         let report = health_report_with_finding();
 
         let steps = build_combined_next_steps(
@@ -645,7 +742,7 @@ mod tests {
         let ids: Vec<&str> = steps.iter().map(|s| s.id.as_str()).collect();
 
         assert_eq!(ids, ["setup", "impact-report", "trace-unused-export"]);
-        assert_eq!(steps[2].command, "fallow dead-code --trace src/a.ts:alpha");
+        assert_eq!(steps[2].command, "fallow dead-code --trace=src/a.ts:alpha");
         for step in &steps {
             assert_valid(step);
         }
@@ -664,7 +761,7 @@ mod tests {
         let ids: Vec<&str> = steps.iter().map(|s| s.id.as_str()).collect();
 
         assert_eq!(ids, ["trace-unused-export", "complexity-breakdown"]);
-        assert_eq!(steps[0].command, "fallow dead-code --trace src/a.ts:alpha");
+        assert_eq!(steps[0].command, "fallow dead-code --trace=src/a.ts:alpha");
         for step in &steps {
             assert_valid(step);
         }
@@ -675,7 +772,7 @@ mod tests {
         let line = impact_digest_line(digest(2, 1));
         assert_eq!(
             line,
-            "Impact: 2 commits contained at the gate, 1 finding resolved (details: `fallow impact`)."
+            "Impact: 2 commits contained at the gate, 1 finding resolved (details: `fallow project impact`)."
         );
     }
 
@@ -695,7 +792,7 @@ mod tests {
         // Exercise CLI adapters and assert the output-owned command contracts.
         let root = PathBuf::from("/project");
         let results = results_with_exports(vec![unused_export("/project/src/a.ts", "alpha")]);
-        let payload = dupes_payload();
+        let payload = duplication_payload();
         let report = health_report_with_finding();
         let mut all = Vec::new();
         all.extend(build_audit_next_steps(Some((&results, &root)), None));
@@ -705,7 +802,7 @@ mod tests {
             true,
             Some(digest(2, 1)),
         ));
-        all.extend(build_dupes_next_steps(&payload, &root, false, None));
+        all.extend(build_duplication_next_steps(&payload, &root, false, None));
         all.extend(build_health_next_steps_contract(health_next_steps_input(
             &report, &root, false, None, None,
         )));

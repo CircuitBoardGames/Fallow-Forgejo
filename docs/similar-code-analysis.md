@@ -1,8 +1,8 @@
 # Similar-code analysis
 
 `fallow similar-code` is an opt-in, local semantic discovery workflow for
-JavaScript and TypeScript functions. It complements the deterministic `dupes`
-detector. `dupes` finds copied structure and near clones, while `similar-code`
+JavaScript and TypeScript functions. It complements the deterministic `duplication`
+detector. `duplication` finds copied structure and near clones, while `similar-code`
 finds functions that may express the same intent even when names, syntax, and
 control flow differ.
 
@@ -13,13 +13,41 @@ LSP diagnostics, VS Code diagnostics, or auto-fix.
 
 ## User flow
 
-The exact-version `fallow-similar-code` companion ships with the npm platform
-package. The first model download requires an explicit human decision:
+The `fallow` npm package does not install the companion. A project that uses
+similar-code discovery installs `fallow-similar-code` at the same version as
+`fallow`. The first model download then requires an explicit human decision:
 
 ```bash
+npm install --save-dev fallow-similar-code@<fallow version>
 npx fallow similar-code status
 npx fallow similar-code setup --local
 ```
+
+The launcher finds the companion with the same rules as the type-aware
+companion: next to the `fallow` package, or from the project root in the same
+`node_modules` tree, or from the Bun global store. A global `fallow` needs a
+global companion. For npx,
+start both packages together with
+`npx -p fallow@<version> -p fallow-similar-code@<version> fallow similar-code`.
+An MCP client that starts `npx fallow-mcp` needs the same `-p` pair.
+
+`brew install fallow` installs `fallow-similar-code` alongside `fallow`.
+
+A `fallow` binary from `cargo install fallow-cli` has no npm launcher and does
+not install `fallow-similar-code`. It finds the companion only next to the real
+path of its own executable. Copy `fallow-similar-code` from the release archive
+of the same version and platform into that directory, or install `fallow` and
+the companion from npm.
+
+The error names this directory and leaves out the npm project commands when
+two conditions are true:
+
+- The executable name is `fallow`, `fallow-lsp`, `fallow-mcp`, or
+  `fallow-multicall`.
+- The real path of the executable has no `node_modules` directory.
+
+Any other process, for example `node` with the Node-API addon, gets the npm
+commands.
 
 For a non-interactive setup that the user has already approved, add `--yes`.
 Project config, MCP, Node API calls, and model output cannot authorize setup.
@@ -32,7 +60,16 @@ npx fallow similar-code --format json --quiet > similar-code.json
 
 Inference stays local and offline. A cold run may take several minutes on a
 large repository because every admitted function needs an embedding. Later
-runs reuse a user-local vector cache namespaced by the canonical project root.
+runs reuse a user-local vector cache. Each entry is keyed by the digest of the
+function source, so the cache does not depend on the path of the checkout. In a
+Git repository, the main checkout and all linked worktrees share one store,
+namespaced by the canonical common Git directory. A new worktree embeds only the
+functions that no sibling worktree embedded. A linked worktree shares the store
+only when the common Git directory has an admin entry
+(`worktrees/<name>/gitdir`) that names the `.git` file of the worktree.
+Outside Git, and for a `.git` file without that admin entry (for example a
+submodule), the store is namespaced by the canonical project root. A save waits up to 10 seconds for a
+concurrent writer, then merges its entries with the entries on disk.
 File, changed-file, diff, and workspace scopes prioritize matching functions
 before hard limits and compare only pairs with at least one fully matching
 endpoint. A deterministic background sample preserves useful context inside the
@@ -67,7 +104,8 @@ source windows plus deterministic context where available: graph relationship,
 entry-point reachability, callers, callees, CODEOWNERS ownership, recent churn,
 related tests, and overlap with deterministic clone groups. Missing evidence is
 reported explicitly. Runtime evidence is reserved in the contract but is not
-requested in version 1.
+requested in version 1. The review can check equivalence claims at runtime;
+see [Runtime check of equivalence claims](#runtime-check-of-equivalence-claims).
 
 Write a separate verdict document:
 
@@ -113,6 +151,60 @@ Unknown judgments use `null`. The domain outcome is one of
 `same-responsibility`, `related-but-distinct`, `intentional-duplication`,
 `unrelated`, or `needs-human-review`.
 
+## Runtime check of equivalence claims
+
+`fallow similar-code review --check-runtime` checks each matched verdict with
+`behaviorally_equivalent: true` against recorded inputs. It uses the inputs
+that `fallow mutation --record-args values` stored in the gitignored cache
+directory, and the replay request of the mutation runner companion with no
+active mutant.
+
+The check runs a claim only when each gate passes:
+
+- Both functions still match the location and `source_sha256` of the
+  candidate document.
+- Both functions are top-level exported functions. A method is not checked.
+- Both functions declare the same number of parameters.
+- Both functions have a `values` recording from the last 7 days. The record
+  pass of a large test suite can need a longer `--setup-timeout`.
+- A recorded input of one function has a shape that the other function also
+  received.
+
+The check takes up to 3 such inputs from each function, sorted by input id.
+It calls each function 4 times for each input, each call in a fresh module
+instance with the fixed clock and `Math.random` seed of the replay. A result
+is stable when all calls of one function give the same outcome and value.
+When the stable results differ, the check calls both functions again with a
+clock one day later and the next seed. The difference is a contradiction only
+when both functions give the same results again. A result that reads the
+clock or `Math.random`, also through a value that the load of its module drew
+first, is `unstable` instead.
+
+A module that does not load, or a replay process that ends before its call
+returns, is no result of the function. The claim is then `not-checked`.
+
+Each checked candidate gets a `runtime_check` object:
+
+- `contradicted`: both functions gave a stable result for `input_id`, and the
+  results differ. `left` and `right` hold the outcome and a short text of
+  each result. Fallow reports the contradiction and does not say which
+  function is right.
+- `no-contradiction-found`: each input gave the same stable result on both
+  functions. This is no proof of equivalence.
+- `unstable`: a function gave different results for the same input, or its
+  result changed with the clock or the seed.
+- `timeout`: a call did not end before the 5 second call timeout.
+- `not-checked`: a gate failed, a module did not load, or the test runner or
+  the companion did not start. `reason` says why. A runner that cannot start
+  does not stop the review: each claim gets `not-checked`.
+
+The envelope gets `runtime_check` with the fixed values of the check. The
+check reads no new inputs: it never generates arguments. It runs project
+code, so it stays opt-in. It never changes a verdict, an outcome, or the exit
+status. The output holds the input id and no argument values. The short
+text of a result or an error message can still hold data from the
+arguments, for example when a function returns its argument.
+
 ## Agent flow
 
 MCP exposes two read-only tools:
@@ -124,7 +216,7 @@ MCP exposes two read-only tools:
   `candidate`, `completion`, and `diagnostics`, then returns its inspect packet.
 
 The `fallow://schema/similar-code-snapshot` resource serves
-`crates/api/similar-code-snapshot-schema.json`. `npm run generate:contracts`
+`crates/mcp/similar-code-snapshot-schema.json`. `npm run generate:contracts`
 regenerates the file from the `schema` derive, and a schema-emit test fails when
 the file is stale. The MCP server therefore builds without the `schema` feature.
 
@@ -151,7 +243,7 @@ into a finding. If setup is missing, ask the user to run
 tests, callers, and side effects before it authors a verdict. It should abstain
 with `needs-human-review` when the evidence is insufficient.
 
-The Node API exposes `detectSimilarCode(options)` and a precise
+The Node API exposes `similarCode(options)` and a precise
 `SimilarCodeReport` declaration for generation provenance, completion, skips,
 diagnostics, and candidate actions. The npm loader resolves the
 exact companion package, verifies its detached Ed25519 signature and embedded
@@ -182,17 +274,30 @@ Clear derived project vectors without removing the user-level model:
 npx fallow similar-code cache clear --yes
 ```
 
+Fallow 4 stores vectors separately from 3.x, and `cache clear` removes both
+versions for the repository and the current checkout. The repository store
+is shared by sibling worktrees. If you initialize Git after the first run,
+the next save moves the checkout vectors into the repository store.
+
 ## Trust and privacy boundary
 
 The companion is native Rust built with Candle. It uses the pinned
 `jinaai/jina-embeddings-v2-base-code` revision declared in
-`crates/api/similar-code-protocol.json`. Setup verifies exact artifact sizes and
+`crates/similar/similar-code-protocol.json`. Setup verifies exact artifact sizes and
 SHA-256 digests. Analysis runs with network-related environment removed and an
 offline marker set. Source fragments are sent only to the local companion over
 bounded stdio and are not persisted. The persistent cache contains vectors
 keyed by full source digest plus model, extraction, and parameter provenance.
 
-The CLI accepts only a sibling companion file. The Node adapter accepts only an
+The CLI accepts a sibling companion file first, as in the release archives.
+Otherwise it accepts the path that the `fallow` npm launcher passes in
+`FALLOW_SIMILAR_CODE_PROVIDER`: the binary of the exact-version
+`fallow-similar-code` package. The launcher verifies that package first, and
+the Rust code verifies the detached Ed25519 signature of the binary against the
+compiled-in release key again. This check rejects a stale, damaged or unsigned
+path. It does not defend against a process that controls the environment or
+the install directory of Fallow: such a process can swap the file after the
+check, or start other code directly. The Node adapter accepts only an
 exact-version package path that its loader verified first. Project config,
 `PATH`, project-local executables, remote providers, and provider-returned paths
 are outside the trust boundary.
@@ -213,19 +318,21 @@ Ownership is split as follows:
   extraction and source digests.
 - `crates/engine/src/similar_code.rs` owns provider-neutral validation,
   admission, comparison, stable identities, and ranking.
-- `crates/api/src/similar_code/` owns trusted companion discovery, protocol,
+- `crates/similar/src/similar_code/` owns trusted companion discovery, protocol,
   vector persistence, and local transport.
-- `crates/api/src/runtime/similar_code.rs` owns orchestration, scope, inspect
+- `crates/similar/src/similar_code/runtime.rs` owns orchestration, scope, inspect
   enrichment, and verdict joining.
+- `crates/mutation-runner/src/runtime/similar_code_runtime.rs` owns the runtime check of
+  equivalence claims.
 - `crates/output/src/similar_code.rs` owns independent public envelopes.
 - `tools/similar-code-sidecar/` owns model setup and Candle inference.
 - `npm/fallow-similar-code*` owns exact-version companion distribution.
 - CLI, MCP, and NAPI remain thin adapters over the shared API.
 
 The release workflow must publish the companion platform packages and root
-package before consumers that declare the optional dependency. Main platform
-packages also carry the signed sidecar beside the multicall binary, and their
-verification sentinel covers both executables.
+package before consumers that declare the optional dependency. The main
+platform packages carry only the multicall binary. The release archives on
+GitHub still carry the sidecar beside the CLI binaries.
 
 ## Version 1 boundaries
 
@@ -236,7 +343,7 @@ computed methods, and other unsupported syntax stay outside version 1. Their
 omission is reported through extraction skips and partial completion rather
 than treated as proof that no similar code exists.
 
-Version 1 intentionally does not run from bare `fallow`, `audit`, `dupes`,
+Version 1 intentionally does not run from bare `fallow`, `audit`, `duplication`,
 GitHub Action gates, GitLab gates, SARIF, LSP, VS Code, or auto-fix. Those
 surfaces require measured precision and a separate product decision. It also
 does not accept third-party models or remote inference. Expanding either

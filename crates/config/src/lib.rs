@@ -13,6 +13,13 @@
 //! upgrade. Construct them with struct update syntax, for example
 //! `RulesConfig { unused_files: Severity::Off, ..RulesConfig::default() }`,
 //! to stay source-compatible.
+//!
+//! User documentation for the configuration file is on [fallow.tools](https://fallow.tools/docs/configuration/overview/):
+//!
+//! - [Configuration overview](https://fallow.tools/docs/configuration/overview/)
+//! - [Rules](https://fallow.tools/docs/configuration/rules/)
+//! - [Workspaces](https://fallow.tools/docs/configuration/workspaces/)
+//! - [Boundaries](https://fallow.tools/docs/configuration/boundaries/)
 
 #![warn(missing_docs)]
 #![cfg_attr(not(test), deny(clippy::disallowed_methods))]
@@ -27,42 +34,85 @@
 
 mod config;
 mod config_inputs;
+mod config_value_writer;
 mod config_writer;
+mod declared_package_manager;
 mod external_plugin;
 /// Extglob groups, such as `!(*.spec)`, rewritten for `globset`.
 pub mod extglob;
 mod fixability;
+mod ignore_files;
+mod install_references;
 /// JSONC parsing helpers pinning the dialect fallow accepts.
 pub mod jsonc;
 pub mod levenshtein;
+mod manifest_pass;
+mod markdown;
+pub use markdown::{MarkdownRule, MarkdownSources};
 mod package_manager;
+mod parse_error;
 #[doc(hidden)]
 pub mod permutation;
+/// Edit plans for the catalogs of `pnpm-workspace.yaml`.
+pub mod pnpm_catalog_edit;
+mod production_env;
+mod project_read;
+pub use project_read::{
+    clear_project_scope_bases, dir_inside_scope_base, may_probe_project_path, project_checkout_top,
+    project_scope_base, scope_generation,
+};
 mod rule_pack;
+mod schemas;
+pub use fallow_io::snapshot_checkout::{
+    SnapshotCheckout, SnapshotLink, forget_snapshot_checkout, register_snapshot_checkout,
+    snapshot_checkout,
+};
+mod run_inputs;
 mod source_walk;
 pub mod toml_input;
 mod workspace;
+mod workspace_owners;
 /// YAML parsing behind one internal API.
 pub mod yaml;
 
 pub use config::*;
 pub use config_inputs::*;
+pub use config_value_writer::*;
 pub use config_writer::*;
+pub use declared_package_manager::{
+    DeclaredPackageManager, DeclaredVersion, PackageJsonOverrideReads, PnpmOverrideSyntax,
+    declared_pnpm_major, pnpm_workspace_overrides_ignored,
+};
 pub use external_plugin::*;
 pub use fixability::*;
+pub use ignore_files::{
+    IgnoreFileSources, WalkKind, checked_global_gitignore, checked_walk_builder,
+    readable_ignore_file,
+};
+pub use install_references::{InstallReferences, PatchedDependency};
+pub use manifest_pass::{
+    ManifestReadPass, begin_analysis_canonical_dirs, begin_manifest_read_pass,
+    begin_snapshot_manifest_read_pass, is_snapshot_active as is_snapshot_manifest_read_pass_active,
+};
 pub use package_manager::PackageManager;
 #[doc(hidden)]
 pub use permutation::{PermutationSite, sort_permuted};
+pub use production_env::*;
 pub use rule_pack::*;
-pub use source_walk::{source_walk_builder, source_walked_workspaces};
+pub use run_inputs::*;
+pub use source_walk::{
+    parallel_walk_builder, source_walk_builder, source_walked_workspaces,
+    source_walked_workspaces_with_paths,
+};
 pub use workspace::*;
+pub use workspace_owners::WorkspaceOwners;
 
 use std::path::{Path, PathBuf};
 
 /// Basename of the local walkthrough viewed-state ledger inside the cache dir.
 const WALKTHROUGH_STATE_FILE: &str = "walkthrough-state.json";
 
-/// Path to the local `fallow review --walkthrough` viewed-state ledger inside a
+/// Path to the local `fallow audit --walkthrough` viewed-state ledger inside a
 /// resolved cache directory (default `<root>/.fallow`, already gitignored).
 ///
 /// Pure path join, mirroring the `cache.bin` / `graph-cache.bin` / `churn.bin`

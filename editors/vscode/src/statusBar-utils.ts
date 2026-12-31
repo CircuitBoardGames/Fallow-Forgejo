@@ -1,22 +1,32 @@
-import { countCheckIssues } from "./analysis-utils.js";
+import {
+  COUNTED_FINDING_KEYS,
+  countCheckFindings,
+  countEnforcedFindings,
+  countFindings,
+  ENFORCED_ONLY_FINDING_KEYS,
+  RULE_FILTERS,
+} from "./analysis-utils.js";
 import type { PackageBaselineStatus } from "./generated/output-contract.js";
 import { escapeMarkdownText, normalizeInlineText } from "./markdown-utils.js";
-import type { FallowAnalysisScope, FallowCheckResult, FallowDupesResult } from "./types.js";
-
-export type { PackageBaselineStatus } from "./generated/output-contract.js";
+import type {
+  FallowAnalysisScope,
+  FallowCheckResult,
+  FallowDuplicationResult,
+  RuleConfig,
+} from "./types.js";
 
 /** Whether the LSP server applied or dropped a requested changed-since scope. */
-export type ChangedSinceScopeState = "applied" | "dropped";
+type ChangedSinceScopeState = "applied" | "dropped";
 
 /** Structured changed-since status reported by the LSP server. */
-export interface ChangedSinceScopeStatus {
+interface ChangedSinceScopeStatus {
   readonly requestedRef: string;
   readonly state: ChangedSinceScopeState;
   readonly reason?: string;
 }
 
 export interface AnalysisCompleteParams {
-  totalIssues: number;
+  totalFindings: number;
   unusedFiles: number;
   unusedExports: number;
   unusedTypes: number;
@@ -37,11 +47,53 @@ export interface AnalysisCompleteParams {
   reExportCycles: number;
   packageCycles: number;
   boundaryViolations: number;
+  boundaryCoverageViolations: number;
+  boundaryCallViolations: number;
   staleSuppressions: number;
   unusedCatalogEntries: number;
   unresolvedCatalogReferences: number;
   unusedDependencyOverrides: number;
   misconfiguredDependencyOverrides: number;
+  // The fields below came after the first status bar release. An older LSP
+  // does not send them.
+  unusedNamespaceMembers?: number;
+  unusedProtectedClassMembers?: number;
+  namespaceEscapes?: number;
+  testOnlyExports?: number;
+  testOnlyFiles?: number;
+  unconsumedWorkspaceExports?: number;
+  unusedPackageImports?: number;
+  missingPackageTargets?: number;
+  lowSignalTests?: number;
+  missingUniqueConstraints?: number;
+  unusedStoreMembers?: number;
+  unusedServerActions?: number;
+  unusedLoadDataKeys?: number;
+  unusedComponentProps?: number;
+  absentComponentProps?: number;
+  constantParameters?: number;
+  unusedReturnKeys?: number;
+  unusedComponentEmits?: number;
+  unusedComponentInputs?: number;
+  unusedComponentOutputs?: number;
+  unusedSvelteEvents?: number;
+  unusedEffectLayers?: number;
+  unusedTaggedErrors?: number;
+  unproducedCatchTags?: number;
+  unrenderedComponents?: number;
+  unprovidedInjects?: number;
+  writesOutsideTransaction?: number;
+  invalidClientExports?: number;
+  mixedClientServerBarrels?: number;
+  misplacedDirectives?: number;
+  routeCollisions?: number;
+  dynamicSegmentNameConflicts?: number;
+  duplicateExportAliases?: number;
+  policyViolations?: number;
+  emptyCatalogGroups?: number;
+  enforcedPropDrillingChains?: number;
+  enforcedThinWrappers?: number;
+  enforcedDuplicatePropShapes?: number;
   duplicationPercentage: number;
   cloneGroups: number;
   changedSinceScope?: ChangedSinceScopeStatus;
@@ -61,6 +113,28 @@ const changedSinceScopeFromCli = (
     : undefined;
 };
 
+const toParamsField = (key: string): string =>
+  key.replace(/_([a-z])/g, (_match: string, letter: string) => letter.toUpperCase());
+
+const ENFORCED_ONLY_ARRAYS: ReadonlySet<string> = new Set(ENFORCED_ONLY_FINDING_KEYS);
+
+/**
+ * The params field that counts the CLI array `key`, as the LSP names it. A
+ * component health array has an `enforced` field: it counts only the
+ * findings at `error` severity.
+ */
+const paramsFieldOf = (key: string): string => {
+  const field = toParamsField(key);
+  return ENFORCED_ONLY_ARRAYS.has(key)
+    ? `enforced${field.charAt(0).toUpperCase()}${field.slice(1)}`
+    : field;
+};
+
+/** The params fields whose sum is the total of the sidebar. */
+export const COUNTED_PARAMS_FIELDS: ReadonlyArray<string> = [
+  ...new Set([...COUNTED_FINDING_KEYS, ...ENFORCED_ONLY_FINDING_KEYS].map(paramsFieldOf)),
+];
+
 /**
  * Convert CLI analysis results into the same shape the LSP notification
  * delivers, so the status bar text and tooltip can be built from a single
@@ -68,43 +142,62 @@ const changedSinceScopeFromCli = (
  */
 export const buildParamsFromCli = (
   check: FallowCheckResult | null,
-  dupes: FallowDupesResult | null,
+  duplication: FallowDuplicationResult | null,
   scope: FallowAnalysisScope | null,
-): AnalysisCompleteParams => ({
-  totalIssues: countCheckIssues(check),
-  unusedFiles: check?.unused_files.length ?? 0,
-  unusedExports: check?.unused_exports.length ?? 0,
-  unusedTypes: check?.unused_types.length ?? 0,
-  privateTypeLeaks: check?.private_type_leaks?.length ?? 0,
-  unusedDependencies: check?.unused_dependencies.length ?? 0,
-  unusedDevDependencies: check?.unused_dev_dependencies.length ?? 0,
-  unusedOptionalDependencies: check?.unused_optional_dependencies?.length ?? 0,
-  unusedEnumMembers: check?.unused_enum_members.length ?? 0,
-  unusedClassMembers: check?.unused_class_members.length ?? 0,
-  unresolvedImports: check?.unresolved_imports.length ?? 0,
-  unlistedDependencies: check?.unlisted_dependencies.length ?? 0,
-  unlistedBinaries: check?.unlisted_binaries?.length ?? 0,
-  duplicateExports: check?.duplicate_exports.length ?? 0,
-  typeOnlyDependencies: check?.type_only_dependencies?.length ?? 0,
-  testOnlyDependencies: check?.test_only_dependencies?.length ?? 0,
-  devDependenciesInProduction: check?.dev_dependencies_in_production?.length ?? 0,
-  circularDependencies: check?.circular_dependencies?.length ?? 0,
-  reExportCycles: check?.re_export_cycles?.length ?? 0,
-  packageCycles: check?.package_cycles?.length ?? 0,
-  boundaryViolations:
-    (check?.boundary_violations?.length ?? 0) +
-    (check?.boundary_coverage_violations?.length ?? 0) +
-    (check?.boundary_call_violations?.length ?? 0),
-  staleSuppressions: check?.stale_suppressions?.length ?? 0,
-  unusedCatalogEntries: check?.unused_catalog_entries?.length ?? 0,
-  unresolvedCatalogReferences: check?.unresolved_catalog_references?.length ?? 0,
-  unusedDependencyOverrides: check?.unused_dependency_overrides?.length ?? 0,
-  misconfiguredDependencyOverrides: check?.misconfigured_dependency_overrides?.length ?? 0,
-  duplicationPercentage: dupes?.stats.duplication_percentage ?? 0,
-  cloneGroups: dupes?.stats.clone_groups ?? 0,
-  changedSinceScope: changedSinceScopeFromCli(scope),
-  packageBaselines: scope?.package_baselines,
-});
+): AnalysisCompleteParams => {
+  // One field for each counted array, named as the LSP names it, so the hover
+  // breakdown of a CLI run covers each category of its total.
+  const counts: Record<string, number> = {};
+  for (const key of COUNTED_FINDING_KEYS) {
+    const field = paramsFieldOf(key);
+    counts[field] = (counts[field] ?? 0) + (check ? countFindings(check, [key]) : 0);
+  }
+  for (const key of ENFORCED_ONLY_FINDING_KEYS) {
+    counts[paramsFieldOf(key)] = check ? countEnforcedFindings(check, key) : 0;
+  }
+  return {
+    ...(counts as unknown as AnalysisCompleteParams),
+    totalFindings: countCheckFindings(check),
+    duplicationPercentage: duplication?.stats.duplication_percentage ?? 0,
+    cloneGroups: duplication?.stats.clone_groups ?? 0,
+    changedSinceScope: changedSinceScopeFromCli(scope),
+    packageBaselines: scope?.package_baselines,
+  };
+};
+
+/**
+ * Align LSP params with the count of the sidebar and of the "found N findings"
+ * notification.
+ *
+ * The LSP total counts every category of the run, also the categories that
+ * `fallow.rules` turns off and findings that the sidebar does not count.
+ * Without this, each LSP run set the status bar to a higher count than the
+ * sidebar showed (#5278). The function sets each disabled category to zero and
+ * sums the categories of {@link COUNTED_FINDING_KEYS}. An older LSP that
+ * does not send each counted field keeps its total, less the disabled fields.
+ */
+export const alignWithSidebarCount = (
+  params: AnalysisCompleteParams,
+  rules: RuleConfig,
+): AnalysisCompleteParams => {
+  const counts: Record<string, unknown> = { ...params };
+  const disabled = new Set(
+    RULE_FILTERS.filter(([, type]) => !rules[type]).map(([key]) => paramsFieldOf(key)),
+  );
+  let removed = 0;
+  for (const field of disabled) {
+    const value = counts[field];
+    if (typeof value === "number") {
+      removed += value;
+      counts[field] = 0;
+    }
+  }
+  const values = COUNTED_PARAMS_FIELDS.map((field) => counts[field]);
+  const totalFindings = values.every((value) => typeof value === "number")
+    ? values.reduce<number>((sum, value) => sum + (value as number), 0)
+    : Math.max(0, params.totalFindings - removed);
+  return { ...(counts as unknown as AnalysisCompleteParams), totalFindings };
+};
 
 interface BreakdownLine {
   readonly count: keyof AnalysisCompleteParams;
@@ -202,6 +295,16 @@ const BREAKDOWN_LINES: ReadonlyArray<BreakdownLine> = [
     label: "boundary violations",
   },
   {
+    count: "boundaryCoverageViolations",
+    icon: "$(warning)",
+    label: "unmatched boundary zones",
+  },
+  {
+    count: "boundaryCallViolations",
+    icon: "$(warning)",
+    label: "boundary call violations",
+  },
+  {
     count: "staleSuppressions",
     icon: "$(info)",
     label: "stale suppressions",
@@ -226,15 +329,84 @@ const BREAKDOWN_LINES: ReadonlyArray<BreakdownLine> = [
     icon: "$(error)",
     label: "misconfigured dependency overrides",
   },
+  { count: "unusedNamespaceMembers", icon: "$(info)", label: "unused namespace members" },
+  {
+    count: "unusedProtectedClassMembers",
+    icon: "$(info)",
+    label: "unused protected class members",
+  },
+  { count: "namespaceEscapes", icon: "$(warning)", label: "namespace escapes" },
+  { count: "testOnlyExports", icon: "$(warning)", label: "test-only exports" },
+  { count: "testOnlyFiles", icon: "$(warning)", label: "test-only files" },
+  {
+    count: "unconsumedWorkspaceExports",
+    icon: "$(warning)",
+    label: "unconsumed workspace exports",
+  },
+  {
+    count: "unusedPackageImports",
+    icon: "$(warning)",
+    label: "unused package imports",
+  },
+  {
+    count: "missingPackageTargets",
+    icon: "$(warning)",
+    label: "missing package targets",
+  },
+  { count: "lowSignalTests", icon: "$(warning)", label: "low-signal tests" },
+  { count: "missingUniqueConstraints", icon: "$(warning)", label: "missing unique constraints" },
+  { count: "unusedStoreMembers", icon: "$(info)", label: "unused store members" },
+  { count: "unusedServerActions", icon: "$(warning)", label: "unused server actions" },
+  { count: "unusedLoadDataKeys", icon: "$(info)", label: "unused load data keys" },
+  { count: "unusedComponentProps", icon: "$(info)", label: "unused component props" },
+  { count: "absentComponentProps", icon: "$(info)", label: "absent component props" },
+  { count: "constantParameters", icon: "$(info)", label: "constant parameters" },
+  { count: "unusedReturnKeys", icon: "$(info)", label: "unused return keys" },
+  { count: "unusedComponentEmits", icon: "$(info)", label: "unused component emits" },
+  { count: "unusedComponentInputs", icon: "$(info)", label: "unused component inputs" },
+  { count: "unusedComponentOutputs", icon: "$(info)", label: "unused component outputs" },
+  { count: "unusedSvelteEvents", icon: "$(info)", label: "unused Svelte events" },
+  { count: "unusedEffectLayers", icon: "$(info)", label: "unused Effect layers" },
+  { count: "unusedTaggedErrors", icon: "$(info)", label: "unused tagged errors" },
+  { count: "unproducedCatchTags", icon: "$(info)", label: "unproduced catch tags" },
+  { count: "unrenderedComponents", icon: "$(warning)", label: "unrendered components" },
+  { count: "unprovidedInjects", icon: "$(warning)", label: "unprovided injects" },
+  {
+    count: "writesOutsideTransaction",
+    icon: "$(warning)",
+    label: "writes outside a transaction",
+  },
+  { count: "invalidClientExports", icon: "$(warning)", label: "invalid client exports" },
+  { count: "mixedClientServerBarrels", icon: "$(warning)", label: "mixed client/server barrels" },
+  { count: "misplacedDirectives", icon: "$(warning)", label: "misplaced directives" },
+  { count: "routeCollisions", icon: "$(error)", label: "route collisions" },
+  {
+    count: "dynamicSegmentNameConflicts",
+    icon: "$(error)",
+    label: "dynamic segment name conflicts",
+  },
+  { count: "duplicateExportAliases", icon: "$(warning)", label: "duplicate export aliases" },
+  { count: "policyViolations", icon: "$(warning)", label: "policy violations" },
+  { count: "emptyCatalogGroups", icon: "$(warning)", label: "empty catalog groups" },
+  {
+    count: "enforcedPropDrillingChains",
+    icon: "$(error)",
+    label: "prop drilling chains at error severity",
+  },
+  {
+    count: "enforcedThinWrappers",
+    icon: "$(error)",
+    label: "thin wrappers at error severity",
+  },
+  {
+    count: "enforcedDuplicatePropShapes",
+    icon: "$(error)",
+    label: "duplicate prop shapes at error severity",
+  },
 ];
 
 export const getDuplicationPercentage = (duplicationPercentage: number): number =>
   Number.isFinite(duplicationPercentage) ? duplicationPercentage : 0;
-
-export const buildStatusBarPartsFromLsp = (params: AnalysisCompleteParams): string[] => [
-  `${params.totalIssues} issues`,
-  `${getDuplicationPercentage(params.duplicationPercentage).toFixed(1)}% duplication`,
-];
 
 export const formatChangedSinceRefForStatusBar = (ref: string): string => {
   const normalized = normalizeInlineText(ref);
@@ -276,59 +448,61 @@ export const renderStatusBarText = (
   return `${base} (since ${formattedRef})`;
 };
 
-export const buildStatusBarTooltipMarkdown = (
-  params: AnalysisCompleteParams,
-  changedSinceRef: string | null = null,
-): string => {
-  const lines: string[] = ["**Fallow** - Analysis Results\n"];
-  const duplicationPercentage = getDuplicationPercentage(params.duplicationPercentage);
-
+const scopeLines = (params: AnalysisCompleteParams, changedSinceRef: string | null): string[] => {
   const scope = params.changedSinceScope;
   if (scope?.state === "dropped") {
-    lines.push(
+    const dropped = [
       `$(warning) Scope since ${escapeMarkdownText(scope.requestedRef)} was dropped; results are full-scope.`,
-    );
-    if (scope.reason) {
-      lines.push(`Reason: ${escapeMarkdownText(scope.reason)}`);
-    }
-  } else {
-    const appliedRef =
-      scope?.requestedRef || (params.packageBaselines?.length ? null : changedSinceRef);
-    if (appliedRef) {
-      lines.push(`$(git-branch) Scoped to changes since ${escapeMarkdownText(appliedRef)}`);
-    } else if (params.packageBaselines?.length) {
-      lines.push("$(git-branch) Code diagnostics and clone groups use package baselines:");
-      for (const baseline of params.packageBaselines) {
-        lines.push(
-          `- ${escapeMarkdownText(baseline.workspace_root)}: ${escapeMarkdownText(baseline.reference)}`,
-        );
-      }
-      lines.push("Unlisted packages and root files remain in full scope.");
-      lines.push("Health and security reports use their own scopes.");
-    }
+    ];
+    return scope.reason ? [...dropped, `Reason: ${escapeMarkdownText(scope.reason)}`] : dropped;
   }
+  const baselines = params.packageBaselines ?? [];
+  const appliedRef = scope?.requestedRef || (baselines.length > 0 ? null : changedSinceRef);
+  if (appliedRef) {
+    return [`$(git-branch) Scoped to changes since ${escapeMarkdownText(appliedRef)}`];
+  }
+  if (baselines.length === 0) {
+    return [];
+  }
+  return [
+    "$(git-branch) Code diagnostics and clone groups use package baselines:",
+    ...baselines.map(
+      (baseline) =>
+        `- ${escapeMarkdownText(baseline.workspace_root)}: ${escapeMarkdownText(baseline.reference)}`,
+    ),
+    "Unlisted packages and root files remain in full scope.",
+    "Health and security reports use their own scopes.",
+  ];
+};
 
+/**
+ * The Problems panel has a diagnostic for each location: each clone instance,
+ * each edge of a cycle and each import site. Its count can then differ from
+ * the finding total, and that looks like a second, wrong total.
+ */
+const PROBLEMS_PANEL_NOTE =
+  "$(info) The Problems panel lists each location of a finding, so its count can differ from this total.";
+
+/**
+ * Hover lines for a completed analysis: the scope, then one line per finding
+ * category with a non-zero count. The status bar hover adds the duplication
+ * line and the other sections.
+ */
+export const buildAnalysisSummaryLines = (
+  params: AnalysisCompleteParams,
+  changedSinceRef: string | null = null,
+): string[] => {
+  const lines = scopeLines(params, changedSinceRef);
   for (const line of BREAKDOWN_LINES) {
     const count = params[line.count];
     if (typeof count === "number" && count > 0) {
       lines.push(`${line.icon} ${count} ${line.label}`);
     }
   }
-
-  if (params.cloneGroups > 0) {
-    lines.push(
-      `$(copy) ${params.cloneGroups} clone groups (${duplicationPercentage.toFixed(1)}% duplication)`,
-    );
+  if (params.totalFindings === 0) {
+    lines.push("$(check) No findings found");
+  } else {
+    lines.push(PROBLEMS_PANEL_NOTE);
   }
-
-  if (params.totalIssues === 0 && params.cloneGroups === 0) {
-    lines.push("$(check) No issues found");
-  }
-
-  lines.push("\n---\n");
-  lines.push(
-    "[$(play) Run Analysis](command:fallow.analyze) · [$(wrench) Auto-Fix](command:fallow.fix) · [$(output) Output](command:fallow.showOutput)",
-  );
-
-  return lines.join("\n\n");
+  return lines;
 };

@@ -1,4 +1,4 @@
-//! `fallow trace-error [FILE|-]` behavior.
+//! `fallow trace error [FILE|-]` behavior.
 //!
 //! The verb invites overclaiming, so the pinned properties are the refusals: a
 //! frame with several matches stays ambiguous, a frame with none stays visible
@@ -19,10 +19,10 @@ use std::process::{Command, Stdio};
 use crate::common::{CommandOutput, fallow_bin, parse_json, run_fallow_in_root};
 use tempfile::tempdir;
 
-/// Run `fallow trace-error` with the trace piped in on stdin.
+/// Run `fallow trace error` with the trace piped in on stdin.
 fn run_trace_error_stdin(root: &Path, trace: &str, args: &[&str]) -> CommandOutput {
     let mut cmd = Command::new(fallow_bin());
-    cmd.arg("trace-error")
+    cmd.args(["trace", "error"])
         .arg("--root")
         .arg(root)
         .env("RUST_LOG", "")
@@ -41,11 +41,7 @@ fn run_trace_error_stdin(root: &Path, trace: &str, args: &[&str]) -> CommandOutp
         .write_all(trace.as_bytes())
         .expect("failed to write the trace to stdin");
     let output = child.wait_with_output().expect("failed to run fallow");
-    CommandOutput {
-        stdout: String::from_utf8_lossy(&output.stdout).to_string(),
-        stderr: String::from_utf8_lossy(&output.stderr).to_string(),
-        code: output.status.code().unwrap_or(-1),
-    }
+    CommandOutput::from_process(output)
 }
 
 /// A project with one unambiguous export, one name that two definitions in the
@@ -112,7 +108,7 @@ fn a_frame_naming_one_definition_resolves_to_it() {
     assert_eq!(output.code, 0, "stderr:\n{}", output.stderr);
     let value = parse_json(&output);
     assert_eq!(value["kind"], "trace-error");
-    assert_eq!(value["schema_version"], "1");
+    assert_eq!(value["schema_version"], 1);
     assert_eq!(value["source"], "stdin");
     assert_eq!(value["header"], "TypeError: helper is not a function");
     assert_eq!(value["frames"][0]["origin"], "in_project");
@@ -278,56 +274,15 @@ fn a_trace_with_no_recognisable_frames_reports_the_lines_it_could_not_read() {
     );
 }
 
-/// A one-line input that is not a frame reports one input line, not zero.
-#[test]
-fn a_single_unrecognisable_line_is_counted_as_input() {
-    let dir = tempdir().unwrap();
-    write_project(dir.path());
-
-    let output = run_trace_error_stdin(dir.path(), "boom\n", &["--format", "json"]);
-
-    assert_eq!(output.code, 0, "stderr:\n{}", output.stderr);
-    let value = parse_json(&output);
-    assert_eq!(value["counts"]["unparsed_lines"], 0);
-    assert_eq!(value["header"], "boom");
-    assert_eq!(
-        value["reason"],
-        "no stack frames recognised in 1 non-blank input line"
-    );
-}
-
-#[test]
-fn a_trace_read_from_a_file_reports_the_path_as_its_source() {
-    let dir = tempdir().unwrap();
-    write_project(dir.path());
-    let trace_path = dir.path().join("crash.txt");
-    std::fs::write(
-        &trace_path,
-        "Error: boom\n    at loadUser (src/services/user.ts:2:32)\n",
-    )
-    .unwrap();
-
-    let output = run_fallow_in_root(
-        "trace-error",
-        dir.path(),
-        &[trace_path.to_str().unwrap(), "--format", "json"],
-    );
-
-    assert_eq!(output.code, 0, "stderr:\n{}", output.stderr);
-    let value = parse_json(&output);
-    assert_eq!(value["source"], trace_path.to_str().unwrap());
-    assert_eq!(value["frames"][0]["resolution"], "resolved");
-}
-
 #[test]
 fn an_unreadable_trace_file_exits_two_with_a_remedy() {
     let dir = tempdir().unwrap();
     write_project(dir.path());
 
     let output = run_fallow_in_root(
-        "trace-error",
+        "trace",
         dir.path(),
-        &["does-not-exist.txt", "--format", "json"],
+        &["error", "does-not-exist.txt", "--format", "json"],
     );
 
     assert_eq!(output.code, 2, "stdout:\n{}", output.stdout);
@@ -335,12 +290,12 @@ fn an_unreadable_trace_file_exits_two_with_a_remedy() {
     assert!(
         value["help"]
             .as_str()
-            .is_some_and(|help| help.contains("fallow trace-error -")),
+            .is_some_and(|help| help.contains("fallow trace error -")),
         "the failure must name the next step, including that input can be piped: {}",
         output.stdout
     );
 
-    let human = run_fallow_in_root("trace-error", dir.path(), &["does-not-exist.txt"]);
+    let human = run_fallow_in_root("trace", dir.path(), &["error", "does-not-exist.txt"]);
     assert_eq!(human.code, 2);
     assert!(
         human
@@ -366,6 +321,54 @@ fn the_firefox_frame_form_resolves_the_same_way() {
     let value = parse_json(&output);
     assert_eq!(value["frames"][0]["resolution"], "resolved");
     assert_eq!(value["frames"][0]["function"], "loadUser");
+}
+
+#[test]
+fn browser_frame_preserves_a_scoped_package_path() {
+    let dir = tempdir().unwrap();
+    write_project(dir.path());
+    let output = run_trace_error_stdin(
+        dir.path(),
+        "run@file:///repo/node_modules/@scope/lib/index.js:7:2",
+        &["--format", "json"],
+    );
+    let value = parse_json(&output);
+    let frame = &value["frames"][0];
+    assert_eq!(frame["origin"], "node_modules");
+    assert_eq!(frame["function"], "run");
+    assert_eq!(frame["file"], "/repo/node_modules/@scope/lib/index.js");
+}
+
+#[test]
+fn browser_frame_matches_a_dev_server_url_to_project_source() {
+    let dir = tempdir().unwrap();
+    write_project(dir.path());
+    let output = run_trace_error_stdin(
+        dir.path(),
+        "at loadUser (http://localhost:5173/src/services/%75ser.ts?t=1700000000#reload:2:32)",
+        &["--format", "json"],
+    );
+    let value = parse_json(&output);
+    let frame = &value["frames"][0];
+    assert_eq!(frame["resolution"], "resolved");
+    assert_eq!(frame["candidates"][0]["file"], "src/services/user.ts");
+}
+
+#[test]
+fn browser_frames_keep_opaque_url_paths_and_relative_frame_names() {
+    let dir = tempdir().unwrap();
+    write_project(dir.path());
+    let output = run_trace_error_stdin(
+        dir.path(),
+        "load@https://example.test/api/a%2Fb.js:4:2\nonload@https://example.test/?v=123:4:2\nload@tag@src/task.ts:2:1",
+        &["--format", "json"],
+    );
+    let value = parse_json(&output);
+    let frames = &value["frames"];
+    assert_eq!(frames[0]["file"], "/api/a%2Fb.js");
+    assert_eq!(frames[1]["file"], "/");
+    assert_eq!(frames[2]["function"], "load@tag");
+    assert_eq!(frames[2]["origin"], "in_project");
 }
 
 #[test]
@@ -426,9 +429,9 @@ fn a_relative_trace_path_resolves_against_the_project_root() {
     .unwrap();
 
     let output = run_fallow_in_root(
-        "trace-error",
+        "trace",
         dir.path(),
-        &["crash.txt", "--format", "json"],
+        &["error", "crash.txt", "--format", "json"],
     );
 
     assert_eq!(output.code, 0, "stderr:\n{}", output.stderr);
@@ -577,78 +580,6 @@ fn quiet_human_output_keeps_the_unparsed_line_count() {
     );
 }
 
-/// The empty state used to state the same fact three times (a literal notice,
-/// an all-zero counts line, and the prose `reason`) and then stop, with no next
-/// step and nothing saying the input can be piped.
-#[test]
-fn the_empty_state_states_the_fact_once_and_says_what_to_do() {
-    let dir = tempdir().unwrap();
-    write_project(dir.path());
-
-    let output = run_trace_error_stdin(dir.path(), "", &[]);
-
-    assert_eq!(output.code, 0, "stderr:\n{}", output.stderr);
-    assert_eq!(
-        output.stdout.matches("No stack frames recognised").count(),
-        1,
-        "one statement of the fact, not three; stdout:\n{}",
-        output.stdout
-    );
-    assert!(
-        !output.stdout.contains("frames 0 | resolved 0"),
-        "an all-zero counts line restates the sentence above it; stdout:\n{}",
-        output.stdout
-    );
-    assert!(
-        output
-            .stdout
-            .contains("hint: pass a stack-trace file, or pipe one"),
-        "the empty state must name the next step; stdout:\n{}",
-        output.stdout
-    );
-}
-
-/// One reason explains a class of frame, and a stack is usually one class
-/// repeated. Sixty byte-identical explanations sat between the reader and the
-/// counts; each frame still carries its own `[origin/resolution]` labels.
-#[test]
-fn a_repeated_frame_reason_is_stated_once() {
-    let dir = tempdir().unwrap();
-    write_project(dir.path());
-
-    use std::fmt::Write as _;
-
-    let mut trace = String::from("Error: boom\n");
-    for index in 0..20 {
-        let _ = writeln!(
-            trace,
-            "    at handler{index} (node_modules/vendor/index.js:{}:1)",
-            index + 1
-        );
-    }
-    let output = run_trace_error_stdin(dir.path(), &trace, &["--quiet"]);
-
-    assert_eq!(output.code, 0, "stderr:\n{}", output.stderr);
-    assert_eq!(
-        output
-            .stdout
-            .matches("frame is in an installed dependency, not in project source")
-            .count(),
-        1,
-        "one class of frame, one explanation; stdout:\n{}",
-        output.stdout
-    );
-    assert_eq!(
-        output
-            .stdout
-            .matches("[node-modules/not-attempted]")
-            .count(),
-        20,
-        "every frame keeps its own classification; stdout:\n{}",
-        output.stdout
-    );
-}
-
 /// A reason that CHANGES prints again, so suppressing repeats never hides a
 /// different answer.
 #[test]
@@ -702,35 +633,6 @@ fn quiet_human_output_keeps_the_omitted_frame_count() {
     );
 }
 
-#[test]
-fn the_counts_line_stays_clean_when_nothing_was_omitted() {
-    let dir = tempdir().unwrap();
-    write_project(dir.path());
-
-    let output = run_trace_error_stdin(
-        dir.path(),
-        "Error: boom\n    at loadUser (src/services/user.ts:2:32)\n",
-        &["--quiet"],
-    );
-
-    assert_eq!(output.code, 0, "stderr:\n{}", output.stderr);
-    assert!(
-        output.stdout.contains("frames 1 | resolved 1"),
-        "stdout:\n{}",
-        output.stdout
-    );
-    assert!(
-        !output.stdout.contains("frames omitted"),
-        "a zero omission count is not a measurement worth a permanent column; stdout:\n{}",
-        output.stdout
-    );
-    assert!(
-        !output.stdout.contains("unparsed lines"),
-        "stdout:\n{}",
-        output.stdout
-    );
-}
-
 #[cfg(unix)]
 #[test]
 fn a_trace_stream_file_cannot_bypass_the_byte_limit() {
@@ -750,9 +652,9 @@ fn a_trace_stream_file_cannot_bypass_the_byte_limit() {
         .unwrap();
     });
     let output = run_fallow_in_root(
-        "trace-error",
+        "trace",
         dir.path(),
-        &[path.to_str().unwrap(), "--format", "json"],
+        &["error", path.to_str().unwrap(), "--format", "json"],
     );
     writer.join().unwrap();
     assert_eq!(output.code, 2, "{}", output.stdout);

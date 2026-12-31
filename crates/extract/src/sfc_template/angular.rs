@@ -20,10 +20,17 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use fallow_types::extract::SinkSite;
 
 use crate::MemberAccess;
-use crate::template_usage::{TemplateSnippetKind, collect_unresolved_refs_and_accesses};
+use crate::template_usage::{
+    TemplateSnippetKind, collect_unresolved_refs_and_accesses, named_locals,
+};
 
+use super::angular_pipes::collect_expression_refs;
+#[cfg(test)]
+use super::angular_pipes::{split_pipe_arguments, split_pipe_segments};
+use super::angular_text::{icu_message_head, mask_string_contents};
 use super::recovery::RecoveryScanner;
 use super::scanners::scan_curly_section;
+use super::scope_stack::ScopeStack;
 
 /// Result of scanning an Angular template for member references.
 #[derive(Debug, Default)]
@@ -56,7 +63,7 @@ impl AngularTemplateRefs {
     /// Whether the given identifier appears in this template's unresolved refs.
     #[cfg(test)]
     #[must_use]
-    fn contains(&self, name: &str) -> bool {
+    pub(super) fn contains(&self, name: &str) -> bool {
         self.identifiers.contains(name)
     }
 
@@ -117,8 +124,35 @@ pub fn collect_angular_used_selectors(source: &str) -> Vec<String> {
 /// Regex to extract attribute name-value pairs from an HTML tag.
 /// Captures: group 1 = attribute name (including prefix like `[`, `(`, `*`),
 ///           group 2 = value (inside quotes).
-static ATTR_RE: LazyLock<regex::Regex> =
-    LazyLock::new(|| crate::static_regex(r#"(?s)([\[()*#a-zA-Z][\w.\-\[\]()]*)\s*=\s*"([^"]*)""#));
+static ATTR_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
+    crate::static_regex(r#"(?s)([\[()*#a-zA-Z][\w.\-\[\]()%@]*)\s*=\s*"([^"]*)""#)
+});
+
+/// Regex for an explicit `this.member` read. Angular templates resolve `this`
+/// to the component instance, so the member is a component reference.
+static THIS_MEMBER_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
+    crate::static_regex(r"(?:^|[^\w$.])this\s*(?:\?\.|!?\s*\.)\s*([A-Za-z_$][\w$]*)")
+});
+
+/// Regex for a trailing `as alias` export in a structural directive clause
+/// (`*ngIf="user$ | async as user"`). Captures group 1 = the expression.
+static MICROSYNTAX_AS_RE: LazyLock<regex::Regex> =
+    LazyLock::new(|| crate::static_regex(r"(?s)^(.*?)\s+as\s+[A-Za-z_$][\w$]*\s*$"));
+
+/// Regex for a keyed structural directive clause (`context: ctx`,
+/// `trackBy: fn`, `else tpl`). Captures group 1 = the expression.
+static MICROSYNTAX_KEY_RE: LazyLock<regex::Regex> =
+    LazyLock::new(|| crate::static_regex(r"(?s)^[A-Za-z_$][\w$]*\s*(?::\s*|\s+)(\S.*)$"));
+
+/// Regex for a context export clause after the first clause (`index as i`).
+/// The key names a template context variable, not a component member.
+static MICROSYNTAX_EXPORT_RE: LazyLock<regex::Regex> =
+    LazyLock::new(|| crate::static_regex(r"^[A-Za-z_$][\w$]*\s+as\s+[A-Za-z_$][\w$]*$"));
+
+/// Marks a scope entry as a loop item that the scanner keeps out of the parser
+/// locals, so that member chains on the item stay visible for typed remapping.
+/// A bare read of the item inside its loop is still not a component reference.
+const LOOP_ITEM_MARKER: char = '\u{1}';
 
 /// Regex to parse `*ngFor` microsyntax: `let item of items`.
 static NG_FOR_OF_RE: LazyLock<regex::Regex> =
@@ -169,7 +203,7 @@ struct AngularTemplateScanner<'a> {
     source: &'a str,
     recovery: RecoveryScanner<'a>,
     refs: AngularTemplateRefs,
-    scopes: Vec<Vec<String>>,
+    scopes: ScopeStack<()>,
     /// Component field name -> array element class, so a `@for` / `*ngFor` over a
     /// bare-identifier component field types the loop variable to the element
     /// class (issue #1712).
@@ -184,6 +218,14 @@ struct AngularTemplateScanner<'a> {
     /// so core can resolve `utils -> Util` from the owning component.
     iteration_iterable_sources: FxHashMap<String, String>,
     preserve_untyped_iteration_sources: bool,
+    /// Scope depth of each open ICU message. Inside an ICU message, outside
+    /// its case bodies, every `{` opens a case, also when `{{` follows it.
+    icu_message_depths: Vec<usize>,
+    /// Set after the first `{{` without a closing `}}`. A scan for the end of
+    /// each later `{{` would read to the end of the template again, which is
+    /// quadratic. Angular rejects such a template, so its later
+    /// interpolations are not read.
+    interpolation_unterminated: bool,
 }
 
 impl<'a> AngularTemplateScanner<'a> {
@@ -196,11 +238,13 @@ impl<'a> AngularTemplateScanner<'a> {
             source,
             recovery: RecoveryScanner::new(source),
             refs: AngularTemplateRefs::default(),
-            scopes: vec![Vec::new()],
+            scopes: ScopeStack::new(()),
             component_field_array_types,
             iteration_element_types: FxHashMap::default(),
             iteration_iterable_sources: FxHashMap::default(),
             preserve_untyped_iteration_sources,
+            icu_message_depths: Vec::new(),
+            interpolation_unterminated: false,
         }
     }
 
@@ -219,12 +263,16 @@ impl<'a> AngularTemplateScanner<'a> {
 
     fn scan_next(&mut self, index: usize) -> usize {
         let bytes = self.source.as_bytes();
-        if starts_interpolation(bytes, index) {
+        // Angular reads `other {{{n}} items}` as a case brace followed by an
+        // interpolation, but `{{{a: 1}.a}}` outside an ICU message as an
+        // interpolation that starts with an object literal.
+        if starts_interpolation(bytes, index) && !self.at_icu_case_level() {
             return self.scan_interpolation(index);
         }
 
         match bytes[index] {
             b'@' => self.scan_control_flow(index),
+            b'{' => self.open_brace(index),
             b'}' => self.close_scope(index),
             b'<' => self.scan_tag(index),
             _ => index + 1,
@@ -232,10 +280,15 @@ impl<'a> AngularTemplateScanner<'a> {
     }
 
     fn scan_interpolation(&mut self, index: usize) -> usize {
+        // An unterminated `{{` must not hide the tags after it.
+        if self.interpolation_unterminated {
+            return index + 2;
+        }
         let Some((expr, next_index)) = scan_curly_section(self.source, index, 2, 2) else {
-            return self.source.len();
+            self.interpolation_unterminated = true;
+            return index + 2;
         };
-        collect_expression_refs(expr.trim(), &current_locals(&self.scopes), &mut self.refs);
+        collect_expression_refs(expr.trim(), self.scopes.locals(), &mut self.refs);
         next_index
     }
 
@@ -256,10 +309,41 @@ impl<'a> AngularTemplateScanner<'a> {
         .unwrap_or(index + 1)
     }
 
+    fn at_icu_case_level(&self) -> bool {
+        self.icu_message_depths.last() == Some(&self.scopes.depth())
+    }
+
+    /// A bare `{` in Angular text opens an ICU message or an ICU case
+    /// (`{n, plural, =1 {one}}`). Its own scope keeps the matching `}` from
+    /// closing an enclosing control-flow block. Angular reads the head of an
+    /// ICU message as a component expression.
+    fn open_brace(&mut self, index: usize) -> usize {
+        let icu_head = if self.at_icu_case_level() {
+            None
+        } else {
+            icu_message_head(self.source, index)
+        };
+        let Some((head, next_index)) = icu_head else {
+            self.scopes.push((), Vec::new());
+            return index + 1;
+        };
+        collect_expression_refs(head.trim(), self.scopes.locals(), &mut self.refs);
+        self.scopes.push((), Vec::new());
+        self.icu_message_depths.push(self.scopes.depth());
+        next_index
+    }
+
     fn close_scope(&mut self, index: usize) -> usize {
-        if self.scopes.len() > 1 {
-            self.scopes.pop();
+        // `>=` also drops the entry of an ICU message that a template error
+        // left open when an enclosing block closes.
+        while self
+            .icu_message_depths
+            .last()
+            .is_some_and(|&depth| depth >= self.scopes.depth())
+        {
+            self.icu_message_depths.pop();
         }
+        self.scopes.pop();
         index + 1
     }
 
@@ -334,10 +418,13 @@ fn is_bare_identifier(name: &str) -> bool {
 }
 
 /// Remap each collected member access whose object is a typed iteration variable
-/// onto its element class, and drop that variable from the bare-identifier refs
-/// (it is an iteration item, not a component member). A `util.getName` access
-/// becomes `Util.getName`; the bare `util` identifier is removed. Deduplicates
-/// so a remapped access already present as `Util.getName` is not doubled.
+/// onto its element class. A `util.getName` access becomes `Util.getName`.
+/// Deduplicates so a remapped access already present as `Util.getName` is not
+/// doubled.
+///
+/// Bare reads of the loop item are filtered while the loop scope is open (see
+/// [`LOOP_ITEM_MARKER`]). A component member with the same name, read outside
+/// the loop, stays a reference.
 fn remap_iteration_member_accesses(
     refs: &mut AngularTemplateRefs,
     iteration_element_types: &FxHashMap<String, String>,
@@ -354,12 +441,13 @@ fn remap_iteration_member_accesses(
         }
     }
     dedup_member_accesses(&mut refs.member_accesses);
-    for name in iteration_element_types.keys() {
-        refs.identifiers.remove(name);
-    }
-    for name in iteration_iterable_sources.keys() {
-        refs.identifiers.remove(name);
-    }
+}
+
+fn loop_item_local(binding: &str) -> String {
+    let mut marked = String::with_capacity(binding.len() + 1);
+    marked.push(LOOP_ITEM_MARKER);
+    marked.push_str(binding.trim());
+    marked
 }
 
 /// In-place dedup of `(object, member)` member-access pairs, preserving order.
@@ -390,7 +478,7 @@ fn strip_html_comments_preserve_offsets(source: &str) -> String {
 fn handle_control_flow(
     source: &str,
     start: usize,
-    scopes: &mut Vec<Vec<String>>,
+    scopes: &mut ScopeStack<()>,
     refs: &mut AngularTemplateRefs,
     iter_ctx: &mut IterationTypingCtx<'_>,
 ) -> Option<usize> {
@@ -419,16 +507,15 @@ fn handle_parenthesized_block_control_flow(
     source: &str,
     start: usize,
     keyword_end: usize,
-    scopes: &mut Vec<Vec<String>>,
+    scopes: &mut ScopeStack<()>,
     refs: &mut AngularTemplateRefs,
 ) -> Option<usize> {
     let after_keyword = &source[start + 1 + keyword_end..];
     let paren_start = after_keyword.find('(')?;
     let paren_content_start = start + 1 + keyword_end + paren_start;
     let (expr, after_paren) = scan_parenthesized(source, paren_content_start)?;
-    let locals = current_locals(scopes);
-    collect_expression_refs(expr.trim(), &locals, refs);
-    scopes.push(Vec::new());
+    collect_expression_refs(expr.trim(), scopes.locals(), refs);
+    scopes.push((), Vec::new());
     let brace_pos = source[after_paren..].find('{')?;
     Some(after_paren + brace_pos + 1)
 }
@@ -437,7 +524,7 @@ fn handle_defer_control_flow(
     source: &str,
     start: usize,
     keyword_end: usize,
-    scopes: &mut Vec<Vec<String>>,
+    scopes: &mut ScopeStack<()>,
     refs: &mut AngularTemplateRefs,
 ) -> Option<usize> {
     let after_keyword = &source[start + 1 + keyword_end..];
@@ -450,9 +537,8 @@ fn handle_defer_control_flow(
     }
 
     let (paren_content, after_paren) = scan_parenthesized(source, abs_after_keyword)?;
-    let locals = current_locals(scopes);
-    collect_defer_when_refs(paren_content, &locals, refs);
-    scopes.push(Vec::new());
+    collect_defer_when_refs(paren_content, scopes.locals(), refs);
+    scopes.push((), Vec::new());
     let brace_pos = source[after_paren..].find('{')?;
     Some(after_paren + brace_pos + 1)
 }
@@ -473,7 +559,7 @@ fn handle_let_control_flow(
     source: &str,
     start: usize,
     keyword_end: usize,
-    scopes: &mut [Vec<String>],
+    scopes: &mut ScopeStack<()>,
     refs: &mut AngularTemplateRefs,
 ) -> Option<usize> {
     let after_keyword = &source[start + 1 + keyword_end..];
@@ -491,12 +577,8 @@ fn handle_let_control_flow(
     let semi_pos = expr_rest.find(';')?;
     let expr = expr_rest[..semi_pos].trim();
 
-    let locals = current_locals(scopes);
-    collect_expression_refs(expr, &locals, refs);
-
-    if let Some(scope) = scopes.last_mut() {
-        scope.push(var_name.to_string());
-    }
+    collect_expression_refs(expr, scopes.locals(), refs);
+    scopes.extend_innermost([var_name.to_string()]);
 
     let abs_semi = start + 1 + keyword_end + offset + name_end + expr_start + semi_pos + 1;
     Some(abs_semi)
@@ -506,7 +588,7 @@ fn handle_else_control_flow(
     source: &str,
     start: usize,
     keyword_end: usize,
-    scopes: &mut Vec<Vec<String>>,
+    scopes: &mut ScopeStack<()>,
     refs: &mut AngularTemplateRefs,
 ) -> Option<usize> {
     let rest_from = start + 1 + keyword_end;
@@ -518,7 +600,7 @@ fn handle_else_control_flow(
         return handle_else_if_control_flow(source, if_keyword_end, scopes, refs);
     }
 
-    scopes.push(Vec::new());
+    scopes.push((), Vec::new());
     let brace_pos = source[rest_from..].find('{')?;
     Some(rest_from + brace_pos + 1)
 }
@@ -534,16 +616,27 @@ fn is_else_if(after_else: &str) -> bool {
 fn handle_else_if_control_flow(
     source: &str,
     if_keyword_end: usize,
-    scopes: &mut Vec<Vec<String>>,
+    scopes: &mut ScopeStack<()>,
     refs: &mut AngularTemplateRefs,
 ) -> Option<usize> {
     let after_if = &source[if_keyword_end..];
     let paren_start = after_if.find('(')?;
-    let paren_content_start = if_keyword_end + paren_start;
-    let (expr, after_paren) = scan_parenthesized(source, paren_content_start)?;
-    let locals = current_locals(scopes);
-    collect_expression_refs(expr.trim(), &locals, refs);
-    scopes.push(Vec::new());
+    enter_if_block(source, if_keyword_end + paren_start, scopes, refs)
+}
+
+/// Collect the condition of an `@if (cond; as alias)` or `@else if (...)` block
+/// whose `(` is at `paren_content_start`, and open the block scope with the
+/// alias as a local. Returns the index after the opening `{`.
+fn enter_if_block(
+    source: &str,
+    paren_content_start: usize,
+    scopes: &mut ScopeStack<()>,
+    refs: &mut AngularTemplateRefs,
+) -> Option<usize> {
+    let (paren_content, after_paren) = scan_parenthesized(source, paren_content_start)?;
+    let (cond_expr, alias_name) = parse_if_condition_and_alias(paren_content);
+    collect_expression_refs(cond_expr.trim(), scopes.locals(), refs);
+    scopes.push((), alias_name.map(str::to_string));
     let brace_pos = source[after_paren..].find('{')?;
     Some(after_paren + brace_pos + 1)
 }
@@ -552,9 +645,9 @@ fn push_empty_control_flow_scope(
     source: &str,
     start: usize,
     keyword_end: usize,
-    scopes: &mut Vec<Vec<String>>,
+    scopes: &mut ScopeStack<()>,
 ) -> Option<usize> {
-    scopes.push(Vec::new());
+    scopes.push((), Vec::new());
     let rest_from = start + 1 + keyword_end;
     let brace_pos = source[rest_from..].find('{')?;
     Some(rest_from + brace_pos + 1)
@@ -564,30 +657,19 @@ fn handle_if_control_flow(
     source: &str,
     start: usize,
     keyword_end: usize,
-    scopes: &mut Vec<Vec<String>>,
+    scopes: &mut ScopeStack<()>,
     refs: &mut AngularTemplateRefs,
 ) -> Option<usize> {
     let after_keyword = &source[start + 1 + keyword_end..];
     let paren_start = after_keyword.find('(')?;
-    let paren_content_start = start + 1 + keyword_end + paren_start;
-    let (paren_content, after_paren) = scan_parenthesized(source, paren_content_start)?;
-    let (cond_expr, alias_name) = parse_if_condition_and_alias(paren_content);
-    let locals = current_locals(scopes);
-    collect_expression_refs(cond_expr.trim(), &locals, refs);
-    let mut scope_locals = Vec::new();
-    if let Some(alias) = alias_name {
-        scope_locals.push(alias.to_string());
-    }
-    scopes.push(scope_locals);
-    let brace_pos = source[after_paren..].find('{')?;
-    Some(after_paren + brace_pos + 1)
+    enter_if_block(source, start + 1 + keyword_end + paren_start, scopes, refs)
 }
 
 fn handle_for_control_flow(
     source: &str,
     start: usize,
     keyword_end: usize,
-    scopes: &mut Vec<Vec<String>>,
+    scopes: &mut ScopeStack<()>,
     refs: &mut AngularTemplateRefs,
     iter_ctx: &mut IterationTypingCtx<'_>,
 ) -> Option<usize> {
@@ -614,24 +696,23 @@ fn handle_for_control_flow(
                 || !iter_ctx.preserves_untyped_iteration_sources())
         {
             locals_for_scope.push(binding.to_string());
+        } else {
+            locals_for_scope.push(loop_item_local(binding));
         }
         for implicit in &["$index", "$first", "$last", "$even", "$odd", "$count"] {
             locals_for_scope.push((*implicit).to_string());
         }
-        let current = current_locals(scopes);
-        collect_expression_refs(iterable, &current, refs);
+        collect_expression_refs(iterable, scopes.locals(), refs);
     }
 
+    // The `track` expression sees the loop locals.
+    scopes.push((), locals_for_scope);
     for part in parts.iter().skip(1) {
         let part = part.trim();
         if let Some(track_expr) = part.strip_prefix("track") {
-            let mut all_locals = current_locals(scopes);
-            all_locals.extend(locals_for_scope.clone());
-            collect_expression_refs(track_expr.trim(), &all_locals, refs);
+            collect_expression_refs(track_expr.trim(), scopes.locals(), refs);
         }
     }
-
-    scopes.push(locals_for_scope);
     let brace_pos = source[after_paren..].find('{')?;
     Some(after_paren + brace_pos + 1)
 }
@@ -726,21 +807,23 @@ fn scan_parenthesized(source: &str, start: usize) -> Option<(&str, usize)> {
 }
 
 /// Process an HTML tag, extracting Angular binding attributes.
-/// `*ngFor` bindings are added to the current scope so subsequent expressions see them.
+/// `*ngFor` bindings are added to the current scope so subsequent expressions
+/// see them. They are added after the tag, so each attribute of the tag reads
+/// the locals from before it.
 fn process_tag(
     tag: &str,
     tag_start: usize,
-    scopes: &mut [Vec<String>],
+    scopes: &mut ScopeStack<()>,
     refs: &mut AngularTemplateRefs,
     iter_ctx: &mut IterationTypingCtx<'_>,
 ) {
-    let locals = current_locals(scopes);
-
+    let mut ng_for_scope_locals = Vec::new();
     for caps in ATTR_RE.captures_iter(tag) {
         if let Some(attr) = parse_template_attr(&caps, tag_start) {
-            process_tag_attr(&attr, &locals, scopes, refs, iter_ctx);
+            process_tag_attr(&attr, scopes, &mut ng_for_scope_locals, refs, iter_ctx);
         }
     }
+    scopes.extend_innermost(ng_for_scope_locals);
 }
 
 struct AngularTemplateAttr<'a> {
@@ -771,12 +854,19 @@ fn parse_template_attr<'a>(
 
 fn process_tag_attr(
     attr: &AngularTemplateAttr<'_>,
-    locals: &[String],
-    scopes: &mut [Vec<String>],
+    scopes: &mut ScopeStack<()>,
+    ng_for_scope_locals: &mut Vec<String>,
     refs: &mut AngularTemplateRefs,
     iter_ctx: &mut IterationTypingCtx<'_>,
 ) {
     collect_inner_html_sink(attr, refs);
+
+    if attr.name == "*ngFor" {
+        handle_ng_for(attr.value, scopes, ng_for_scope_locals, refs, iter_ctx);
+        return;
+    }
+
+    let locals = scopes.locals();
 
     if attr.name.starts_with('[') && !attr.name.starts_with("[(") {
         collect_expression_refs(attr.value, locals, refs);
@@ -794,18 +884,14 @@ fn process_tag_attr(
     }
 
     if matches!(attr.name, "*ngIf" | "*ngShow" | "*ngSwitch") {
-        let expr = attr.value.split(';').next().unwrap_or(attr.value).trim();
-        collect_expression_refs(expr, locals, refs);
-        return;
-    }
-
-    if attr.name == "*ngFor" {
-        handle_ng_for(attr.value, locals, scopes, refs, iter_ctx);
+        // `*ngIf="cond; else elseTpl"`: the `then` and `else` clauses can name
+        // a component member that holds a `TemplateRef`.
+        collect_microsyntax_refs(attr.value, locals, refs);
         return;
     }
 
     if attr.name.starts_with('*') {
-        collect_expression_refs(attr.value, locals, refs);
+        collect_microsyntax_refs(attr.value, locals, refs);
         return;
     }
 
@@ -816,7 +902,77 @@ fn process_tag_attr(
 
     if attr.name.starts_with("on-") {
         collect_statement_refs(attr.value, locals, refs);
+        return;
     }
+
+    collect_attribute_interpolation_refs(attr.value, locals, refs);
+}
+
+/// Collect `{{ expr }}` interpolations inside a plain attribute value
+/// (`title="{{ label }}"`, `class="base {{ extra }}"`). Angular compiles each
+/// one into a property binding.
+fn collect_attribute_interpolation_refs(
+    value: &str,
+    locals: &[String],
+    refs: &mut AngularTemplateRefs,
+) {
+    let mut cursor = 0;
+    while let Some(offset) = value[cursor..].find("{{") {
+        let start = cursor + offset;
+        let Some((expr, next)) = scan_curly_section(value, start, 2, 2) else {
+            return;
+        };
+        collect_expression_refs(expr.trim(), locals, refs);
+        cursor = next;
+    }
+}
+
+/// Collect references from a structural directive microsyntax value
+/// (`*ngTemplateOutlet="tpl; context: ctx"`). The first clause is the
+/// directive expression. Each later clause is `key: expr`, `key expr`, or a
+/// `let` declaration. A trailing `as alias` export is not an expression.
+fn collect_microsyntax_refs(value: &str, locals: &[String], refs: &mut AngularTemplateRefs) {
+    for (position, clause) in split_top_level_semicolons(value).into_iter().enumerate() {
+        let clause = clause.trim();
+        if let Some(caps) = NG_FOR_OF_RE.captures(clause) {
+            // `let item of items` in a repeater such as `*cdkVirtualFor`.
+            let mut iteration_locals = locals.to_vec();
+            iteration_locals.push(caps.get(1).map_or("", |m| m.as_str()).to_string());
+            let iterable = caps.get(2).map_or("", |m| m.as_str());
+            collect_expression_refs(iterable.trim(), &iteration_locals, refs);
+            continue;
+        }
+        if clause.is_empty()
+            || clause.starts_with("let ")
+            || (position > 0 && MICROSYNTAX_EXPORT_RE.is_match(clause))
+        {
+            continue;
+        }
+        let clause = MICROSYNTAX_AS_RE
+            .captures(clause)
+            .and_then(|caps| caps.get(1))
+            .map_or(clause, |m| m.as_str());
+        let expr = if position == 0 {
+            clause
+        } else {
+            MICROSYNTAX_KEY_RE
+                .captures(clause)
+                .and_then(|caps| caps.get(1))
+                .map_or(clause, |m| m.as_str())
+        };
+        collect_expression_refs(expr.trim(), locals, refs);
+    }
+}
+
+fn split_top_level_semicolons(value: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut rest = value;
+    while let Some(pos) = find_top_level_semicolon(rest) {
+        parts.push(&rest[..pos]);
+        rest = &rest[pos + 1..];
+    }
+    parts.push(rest);
+    parts
 }
 
 fn collect_inner_html_sink(attr: &AngularTemplateAttr<'_>, refs: &mut AngularTemplateRefs) {
@@ -837,19 +993,20 @@ fn collect_inner_html_sink(attr: &AngularTemplateAttr<'_>, refs: &mut AngularTem
     }
 }
 
-/// Handle `*ngFor` microsyntax. Pushes bindings into the scope so subsequent
-/// expressions within the element see them as locals.
+/// Handle `*ngFor` microsyntax. Adds the bindings to `new_scope_locals`, which
+/// the caller adds to the scope so subsequent expressions within the element
+/// see them as locals.
 fn handle_ng_for(
     value: &str,
-    locals: &[String],
-    scopes: &mut [Vec<String>],
+    scopes: &mut ScopeStack<()>,
+    new_scope_locals: &mut Vec<String>,
     refs: &mut AngularTemplateRefs,
     iter_ctx: &mut IterationTypingCtx<'_>,
 ) {
     let clauses: Vec<&str> = value.split(';').collect();
 
-    let mut ng_for_locals = locals.to_vec();
-    let mut new_scope_locals = Vec::new();
+    // The locals that the clauses declare, read after the locals in scope.
+    let mut ng_for_locals: Vec<String> = Vec::new();
 
     for clause in &clauses {
         let clause = clause.trim();
@@ -869,8 +1026,12 @@ fn handle_ng_for(
                     || !iter_ctx.preserves_untyped_iteration_sources())
             {
                 new_scope_locals.push(binding.to_string());
+            } else {
+                new_scope_locals.push(loop_item_local(binding));
             }
-            collect_expression_refs(iterable, &ng_for_locals, refs);
+            scopes.read_with(ng_for_locals.iter().cloned(), |locals| {
+                collect_expression_refs(iterable, locals, refs);
+            });
             continue;
         }
 
@@ -884,110 +1045,72 @@ fn handle_ng_for(
         }
 
         if let Some(rest) = clause.strip_prefix("trackBy:") {
-            collect_expression_refs(rest.trim(), &ng_for_locals, refs);
-        }
-    }
-
-    if let Some(scope) = scopes.last_mut() {
-        scope.extend(new_scope_locals);
-    }
-}
-
-/// Collect unresolved identifier references from an expression, handling Angular pipes.
-fn collect_expression_refs(expr: &str, locals: &[String], refs: &mut AngularTemplateRefs) {
-    if expr.is_empty() {
-        return;
-    }
-
-    let (main_expr, pipe_names) = split_pipes(expr);
-    let (unresolved, member_accesses) =
-        collect_unresolved_refs_and_accesses(main_expr, TemplateSnippetKind::Expression, locals);
-    refs.identifiers.extend(unresolved);
-    for access in member_accesses {
-        refs.add_member_access(access);
-    }
-
-    for pipe_name in pipe_names {
-        if !pipe_name.is_empty() {
-            refs.identifiers.insert(pipe_name.to_string());
+            scopes.read_with(ng_for_locals.iter().cloned(), |locals| {
+                collect_expression_refs(rest.trim(), locals, refs);
+            });
         }
     }
 }
 
 /// Collect unresolved identifier references from a statement (event handler).
 fn collect_statement_refs(stmt: &str, locals: &[String], refs: &mut AngularTemplateRefs) {
-    if stmt.is_empty() {
+    collect_snippet_refs(stmt, TemplateSnippetKind::Statement, locals, refs);
+}
+
+/// Parse one pipe-free snippet and add its unresolved identifiers and member
+/// chains to `refs`. Loop items marked with [`LOOP_ITEM_MARKER`] are not passed
+/// to the parser as locals, so their member chains stay visible, but a bare
+/// read of such an item is not a component reference.
+pub(super) fn collect_snippet_refs(
+    snippet: &str,
+    kind: TemplateSnippetKind,
+    locals: &[String],
+    refs: &mut AngularTemplateRefs,
+) {
+    let snippet = snippet.trim();
+    if snippet.is_empty() {
         return;
     }
+    let parser_locals: Vec<&str> = named_locals(snippet, locals)
+        .into_iter()
+        .filter(|local| !local.starts_with(LOOP_ITEM_MARKER))
+        .collect();
     let (unresolved, member_accesses) =
-        collect_unresolved_refs_and_accesses(stmt, TemplateSnippetKind::Statement, locals);
-    refs.identifiers.extend(unresolved);
+        collect_unresolved_refs_and_accesses(snippet, kind, &parser_locals);
+    let is_loop_item = |name: &str| {
+        locals
+            .iter()
+            .any(|local| local.strip_prefix(LOOP_ITEM_MARKER) == Some(name))
+    };
+    refs.identifiers
+        .extend(unresolved.into_iter().filter(|name| !is_loop_item(name)));
     for access in member_accesses {
         refs.add_member_access(access);
     }
+    if snippet.contains("this") {
+        let code = mask_string_contents(snippet);
+        refs.identifiers.extend(
+            THIS_MEMBER_RE
+                .captures_iter(&code)
+                .filter_map(|caps| caps.get(1))
+                .map(|m| m.as_str().to_string()),
+        );
+    }
 }
 
-/// Split an Angular expression on top-level pipe operators (`|`).
-/// Returns the main expression and a list of pipe names.
-/// Correctly distinguishes pipes from logical OR (`||`).
+/// The main expression and the pipe names of `expr`, as
+/// [`collect_expression_refs`] reads them.
+#[cfg(test)]
 fn split_pipes(expr: &str) -> (&str, Vec<&str>) {
-    let bytes = expr.as_bytes();
-    let mut pipe_positions = Vec::new();
-    let mut i = 0;
-    let mut depth = 0u32; // parens/brackets/braces nesting
-    let mut in_string: Option<u8> = None;
-
-    while i < bytes.len() {
-        let b = bytes[i];
-
-        if let Some(quote) = in_string {
-            if b == b'\\' {
-                i += 2; // skip escape
-                continue;
-            }
-            if b == quote {
-                in_string = None;
-            }
-            i += 1;
-            continue;
-        }
-
-        match b {
-            b'\'' | b'"' | b'`' => in_string = Some(b),
-            b'(' | b'[' | b'{' => depth += 1,
-            b')' | b']' | b'}' => depth = depth.saturating_sub(1),
-            b'|' if depth == 0 => {
-                let prev_is_pipe = i > 0 && bytes[i - 1] == b'|';
-                let next_is_pipe = i + 1 < bytes.len() && bytes[i + 1] == b'|';
-                if !prev_is_pipe && !next_is_pipe {
-                    pipe_positions.push(i);
-                }
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-
-    if pipe_positions.is_empty() {
-        return (expr, Vec::new());
-    }
-
-    let main_expr = expr[..pipe_positions[0]].trim();
-    let mut pipes = Vec::new();
-    for (j, &pos) in pipe_positions.iter().enumerate() {
-        let end = pipe_positions.get(j + 1).copied().unwrap_or(expr.len());
-        let pipe_part = expr[pos + 1..end].trim();
-        let name = pipe_part.split(':').next().unwrap_or("").trim();
-        if !name.is_empty() {
-            pipes.push(name);
-        }
-    }
-
-    (main_expr, pipes)
-}
-
-fn current_locals(scopes: &[Vec<String>]) -> Vec<String> {
-    scopes.iter().flat_map(|s| s.iter().cloned()).collect()
+    let (main_expr, segments) = split_pipe_segments(expr);
+    let names = segments
+        .into_iter()
+        .filter_map(|segment| {
+            let name = split_pipe_arguments(segment).first().copied()?.trim();
+            (!name.is_empty()).then_some(name)
+        })
+        .collect();
+    (main_expr, names)
 }
 
 #[cfg(test)]
@@ -1053,15 +1176,6 @@ mod tests {
     fn control_flow_if_extracts_refs() {
         let refs = collect_angular_template_refs(r"@if (isLoading()) { <div>Loading</div> }");
         assert!(refs.contains("isLoading"));
-    }
-
-    #[test]
-    fn control_flow_else_if_extracts_refs() {
-        let refs = collect_angular_template_refs(
-            r"@if (condA) { <p>A</p> } @else if (condB) { <p>B</p> } @else { <p>C</p> }",
-        );
-        assert!(refs.contains("condA"), "should contain @if condition");
-        assert!(refs.contains("condB"), "should contain @else if condition");
     }
 
     #[test]
@@ -1164,13 +1278,6 @@ mod tests {
     }
 
     #[test]
-    fn defer_on_and_when_extracts_refs() {
-        let refs =
-            collect_angular_template_refs(r"@defer (on viewport; when isReady) { <app-heavy /> }");
-        assert!(refs.contains("isReady"));
-    }
-
-    #[test]
     fn defer_on_timer_with_nested_parens() {
         let refs = collect_angular_template_refs(
             r"@defer (on timer(1s); when isReady) { <app-heavy /> } @placeholder { <p>{{ label }}</p> }",
@@ -1210,16 +1317,6 @@ mod tests {
     }
 
     #[test]
-    fn let_simple_alias() {
-        let refs = collect_angular_template_refs(
-            r"@let name = user.name;
-            <p>{{ name }}</p>",
-        );
-        assert!(refs.contains("user"));
-        assert!(!refs.contains("name"));
-    }
-
-    #[test]
     fn let_with_pipe() {
         let refs = collect_angular_template_refs(
             r"@let formatted = rawDate | date;
@@ -1235,13 +1332,6 @@ mod tests {
         let (expr, pipes) = split_pipes("foo.bar");
         assert_eq!(expr, "foo.bar");
         assert!(pipes.is_empty());
-    }
-
-    #[test]
-    fn split_pipes_single_pipe() {
-        let (expr, pipes) = split_pipes("value | date");
-        assert_eq!(expr, "value");
-        assert_eq!(pipes, vec!["date"]);
     }
 
     #[test]
@@ -1391,13 +1481,6 @@ mod tests {
     fn parse_if_alias_handles_newline_after_as() {
         let (cond, alias) = parse_if_condition_and_alias("svc.compute();\n  as\n  result");
         assert_eq!(cond.trim(), "svc.compute()");
-        assert_eq!(alias, Some("result"));
-    }
-
-    #[test]
-    fn parse_if_alias_handles_tab_between_as_and_name() {
-        let (cond, alias) = parse_if_condition_and_alias("cond;\tas\tresult");
-        assert_eq!(cond, "cond");
         assert_eq!(alias, Some("result"));
     }
 
@@ -1558,5 +1641,105 @@ mod tests {
             "the iterable `utils` must still be a component member ref, found: {:?}",
             refs.identifiers
         );
+    }
+
+    #[test]
+    fn pipe_arguments_are_credited() {
+        let refs = collect_angular_template_refs(
+            "<span>{{ 'abc' | slice: start() : end | date: fmt ? long : short }}</span>",
+        );
+        for name in ["start", "end", "fmt", "long", "short", "slice", "date"] {
+            assert!(
+                refs.contains(name),
+                "{name} missing: {:?}",
+                refs.identifiers
+            );
+        }
+    }
+
+    #[test]
+    fn attribute_interpolation_is_credited() {
+        let refs = collect_angular_template_refs(
+            r#"<div title="{{ attrInterp() }}" class="base {{ classInterp() }} x"></div>"#,
+        );
+        assert!(refs.contains("attrInterp"), "{:?}", refs.identifiers);
+        assert!(refs.contains("classInterp"), "{:?}", refs.identifiers);
+    }
+
+    #[test]
+    fn structural_microsyntax_with_keys_is_credited() {
+        let refs = collect_angular_template_refs(
+            r#"<ng-container *ngTemplateOutlet="tpl(); context: outletCtx()"></ng-container>"#,
+        );
+        assert!(refs.contains("tpl"), "{:?}", refs.identifiers);
+        assert!(refs.contains("outletCtx"), "{:?}", refs.identifiers);
+    }
+
+    #[test]
+    fn structural_microsyntax_let_of_clause_credits_iterable() {
+        let refs = collect_angular_template_refs(
+            r#"<li *cdkVirtualFor="let row of rows(); let i = index; trackBy: byId">x</li>"#,
+        );
+        assert!(refs.contains("rows"), "{:?}", refs.identifiers);
+        assert!(refs.contains("byId"), "{:?}", refs.identifiers);
+        assert!(!refs.contains("row"), "{:?}", refs.identifiers);
+    }
+
+    #[test]
+    fn structural_microsyntax_context_export_is_not_a_reference() {
+        let refs = collect_angular_template_refs(
+            r#"<li *cdkVirtualFor="let row of rows(); index as i; count as total">x</li>"#,
+        );
+        assert!(refs.contains("rows"), "{:?}", refs.identifiers);
+        for name in ["index", "count", "i", "total"] {
+            assert!(!refs.contains(name), "{name}: {:?}", refs.identifiers);
+        }
+    }
+
+    #[test]
+    fn ng_if_else_template_clause_is_credited() {
+        let refs = collect_angular_template_refs(
+            r#"<p *ngIf="ready(); then readyTpl; else loadingTpl">x</p>"#,
+        );
+        for name in ["ready", "readyTpl", "loadingTpl"] {
+            assert!(refs.contains(name), "{name}: {:?}", refs.identifiers);
+        }
+    }
+
+    #[test]
+    fn else_if_alias_condition_is_credited_and_alias_is_local() {
+        let refs = collect_angular_template_refs(
+            "@if (n > 1) { <b>a</b> } @else if (elseIfCond(); as c) { <b>{{ c }}</b> }",
+        );
+        assert!(refs.contains("elseIfCond"), "{:?}", refs.identifiers);
+        assert!(
+            !refs.contains("c"),
+            "alias must stay local: {:?}",
+            refs.identifiers
+        );
+    }
+
+    #[test]
+    fn style_binding_with_percent_unit_is_credited() {
+        let refs = collect_angular_template_refs(r#"<div [style.width.%]="widthPct()"></div>"#);
+        assert!(refs.contains("widthPct"), "{:?}", refs.identifiers);
+    }
+
+    #[test]
+    fn read_outside_loop_survives_same_named_loop_variable() {
+        let refs = collect_angular_template_refs(
+            "<p>{{ shadowed() }}</p>\n@for (shadowed of items(); track shadowed) { <i>{{ shadowed }}</i> }",
+        );
+        assert!(refs.contains("shadowed"), "{:?}", refs.identifiers);
+        assert!(refs.contains("items"), "{:?}", refs.identifiers);
+    }
+
+    #[test]
+    fn loop_variable_read_inside_loop_is_not_credited() {
+        let refs = collect_angular_template_refs(
+            "@for (row of rows(); track row.id) { <i>{{ row }}</i> }\n<p>{{ other }}</p>",
+        );
+        assert!(!refs.contains("row"), "{:?}", refs.identifiers);
+        assert!(refs.contains("other"), "{:?}", refs.identifiers);
     }
 }

@@ -1,7 +1,7 @@
 {
   "name": "fallow-vscode",
   "displayName": "Fallow",
-  "description": "Codebase intelligence for TypeScript and JavaScript in your editor: diagnostics for complexity, duplication, architecture drift, design-system styling, and unused code.",
+  "description": "Keep TypeScript and JavaScript codebases clean in your editor: real-time diagnostics for dead code, duplication, architecture rule violations, import cycles, complexity hotspots, and styling drift.",
   "version": "2.48.1",
   "packageManager": "pnpm@11.25.0",
   "publisher": "fallow-rs",
@@ -39,6 +39,9 @@
   ],
   "keywords": [
     "codebase-analyzer",
+    "cursor",
+    "grok",
+    "grok-build",
     "unused",
     "exports",
     "dependencies",
@@ -71,6 +74,17 @@
   "extensionKind": [
     "workspace"
   ],
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": "limited",
+      "restrictedConfigurations": [
+        "fallow.lspPath",
+        "fallow.codeConfig",
+        "fallow.allowRemoteExtends"
+      ],
+      "description": "Fallow analyzes static configuration in untrusted workspaces using only trusted PATH or managed binaries, and disables JavaScript and TypeScript code config execution."
+    }
+  },
   "contributes": {
     "jsonValidation": [
       {
@@ -171,11 +185,19 @@
         "title": "Fallow: Open Settings"
       },
       {
+        "command": "fallow.enableSecurity",
+        "title": "Fallow: Enable Security Candidates"
+      },
+      {
+        "command": "fallow.enableHealth",
+        "title": "Fallow: Enable Health View"
+      },
+      {
         "command": "fallow.noop",
         "title": "Fallow: No-op (internal)"
       },
       {
-        "command": "fallow.toggleMuteDuplicates",
+        "command": "fallow.toggleMuteDuplication",
         "title": "Fallow: Toggle Hide Code-Duplication Findings",
         "icon": "$(eye-closed)"
       },
@@ -183,6 +205,11 @@
         "command": "fallow.toggleAllDiagnostics",
         "title": "Fallow: Toggle Hide All Findings",
         "icon": "$(eye-closed)"
+      },
+      {
+        "command": "fallow.showStatusMenu",
+        "title": "Fallow: Show Status Menu",
+        "icon": "$(list-selection)"
       },
       {
         "command": "fallow.manageDiagnosticMutes",
@@ -247,6 +274,20 @@
           "scope": "machine",
           "markdownDescription": "Allow the language server to load trusted `https://` config inheritance. Disabled by default."
         },
+        "fallow.codeConfig": {
+          "type": "string",
+          "enum": [
+            "deny",
+            "allow"
+          ],
+          "enumDescriptions": [
+            "Never execute JavaScript or TypeScript code config files (`fallow.config.{ts,mts,js,mjs}`).",
+            "Execute `fallow.config.{ts,mts,js,mjs}` in trusted workspaces only."
+          ],
+          "default": "deny",
+          "scope": "machine",
+          "markdownDescription": "Execution policy for JavaScript and TypeScript code configs (`fallow.config.{ts,mts,js,mjs}`). Requires a trusted workspace and defaults to `deny`."
+        },
         "fallow.typeAware.enabled": {
           "type": "boolean",
           "default": false,
@@ -284,121 +325,216 @@
           "default": true,
           "description": "Automatically download managed fallow-lsp and fallow CLI binaries if not found."
         },
-        "fallow.issueTypes": {
+        "fallow.rules": {
           "type": "object",
           "default": {
-            "unused-files": true,
-            "unused-exports": true,
-            "unused-types": true,
-            "private-type-leaks": true,
-            "unused-dependencies": true,
-            "unused-dev-dependencies": true,
-            "unused-optional-dependencies": true,
-            "unused-enum-members": true,
-            "unused-class-members": true,
-            "unused-namespace-members": true,
-            "unused-store-members": true,
-            "unresolved-imports": true,
-            "unlisted-dependencies": true,
-            "unlisted-binaries": true,
-            "duplicate-exports": true,
-            "duplicate-export-aliases": true,
-            "type-only-dependencies": true,
-            "test-only-dependencies": true,
-            "dev-dependencies-in-production": true,
-            "circular-dependencies": true,
+            "code-duplication": true,
+            "unused-file": true,
+            "unused-export": true,
+            "unused-type": true,
+            "private-type-leak": true,
+            "unused-dependency": true,
+            "unused-dev-dependency": true,
+            "unused-optional-dependency": true,
+            "unused-enum-member": true,
+            "unused-class-member": true,
+            "unused-protected-class-member": true,
+            "namespace-escape": true,
+            "test-only-export": true,
+            "test-only-file": true,
+            "unconsumed-workspace-export": true,
+            "unused-package-import": true,
+            "missing-package-target": true,
+            "low-signal-test": true,
+            "missing-unique-constraint": true,
+            "unused-namespace-member": true,
+            "unused-store-member": true,
+            "unresolved-import": true,
+            "unlisted-dependency": true,
+            "unlisted-binary": true,
+            "duplicate-export": true,
+            "duplicate-export-alias": true,
+            "type-only-dependency": true,
+            "test-only-dependency": true,
+            "dev-dependency-in-production": true,
+            "circular-dependency": true,
             "re-export-cycle": true,
             "package-cycle": true,
             "boundary-violation": true,
+            "boundary-coverage": true,
+            "boundary-call-violation": true,
             "policy-violation": true,
             "invalid-client-export": true,
             "mixed-client-server-barrel": true,
             "misplaced-directive": true,
-            "unprovided-injects": true,
-            "unrendered-components": true,
-            "unused-component-props": true,
-            "absent-component-props": true,
-            "unused-component-emits": true,
-            "unused-component-inputs": true,
-            "unused-component-outputs": true,
-            "unused-svelte-events": true,
-            "unused-server-actions": true,
-            "unused-load-data-keys": true,
-            "unused-effect-layers": true,
-            "unused-tagged-errors": true,
-            "unproduced-catch-tags": true,
+            "unprovided-inject": true,
+            "write-outside-transaction": true,
+            "unrendered-component": true,
+            "unused-component-prop": true,
+            "absent-component-prop": true,
+            "constant-parameter": true,
+            "unused-return-key": true,
+            "unused-component-emit": true,
+            "unused-component-input": true,
+            "unused-component-output": true,
+            "unused-svelte-event": true,
+            "unused-server-action": true,
+            "unused-load-data-key": true,
+            "unused-effect-layer": true,
+            "unused-tagged-error": true,
+            "unproduced-catch-tag": true,
             "route-collision": true,
             "dynamic-segment-name-conflict": true,
-            "stale-suppressions": true,
-            "unused-catalog-entries": true,
-            "empty-catalog-groups": true,
-            "unresolved-catalog-references": true,
-            "unused-dependency-overrides": true,
-            "misconfigured-dependency-overrides": true,
+            "stale-suppression": true,
+            "unused-catalog-entry": true,
+            "empty-catalog-group": true,
+            "unresolved-catalog-reference": true,
+            "unused-dependency-override": true,
+            "misconfigured-dependency-override": true,
+            "client-server-leak": true,
+            "server-only-import": true,
+            "angular-trusted-html": true,
+            "cleartext-transport": true,
+            "code-injection": true,
+            "command-injection": true,
+            "dangerous-html": true,
+            "deprecated-cipher": true,
+            "dom-document-write": true,
+            "dynamic-module-load": true,
+            "dynamic-regex": true,
+            "electron-unsafe-webpreferences": true,
+            "hardcoded-secret": true,
+            "header-injection": true,
+            "insecure-cookie": true,
+            "insecure-randomness": true,
+            "insecure-temp-file": true,
+            "jquery-html": true,
+            "jwt-alg-none": true,
+            "jwt-verify-missing-algorithms": true,
+            "llm-call-injection": true,
+            "mass-assignment": true,
+            "mysql-multiple-statements": true,
+            "nextjs-open-redirect": true,
+            "nosql-injection": true,
+            "open-redirect": true,
+            "path-traversal": true,
+            "permissive-cors": true,
+            "postmessage-wildcard-origin": true,
+            "prototype-pollution": true,
+            "react-router-open-redirect": true,
+            "redos-regex": true,
+            "remix-open-redirect": true,
+            "resource-amplification": true,
+            "route-send-file": true,
+            "secret-pii-log": true,
+            "secret-to-network": true,
+            "sql-injection": true,
+            "ssrf": true,
+            "ssti": true,
+            "template-escape-bypass": true,
+            "tls-validation-disabled": true,
+            "unsafe-buffer-alloc": true,
+            "unsafe-deserialization": true,
+            "weak-crypto": true,
+            "webview-injection": true,
+            "world-writable-permission": true,
+            "xpath-injection": true,
+            "xxe": true,
+            "zip-slip": true,
             "prop-drilling": true,
             "thin-wrapper": true,
             "duplicate-prop-shape": true
           },
-          "description": "Toggle individual issue types on or off. Uses kebab-case names matching fallow's rules config.",
+          "description": "Show or hide the findings of each rule in the editor only. Uses the kebab-case rule names of the Fallow config. `false` hides a rule. `true` does not turn on a rule that the project config leaves off, such as an opt-in rule: set its severity in the `rules` section of the project config.",
           "properties": {
-            "unused-files": {
+            "code-duplication": {
               "type": "boolean"
             },
-            "unused-exports": {
+            "unused-file": {
               "type": "boolean"
             },
-            "unused-types": {
+            "unused-export": {
               "type": "boolean"
             },
-            "private-type-leaks": {
+            "unused-type": {
               "type": "boolean"
             },
-            "unused-dependencies": {
+            "private-type-leak": {
               "type": "boolean"
             },
-            "unused-dev-dependencies": {
+            "unused-dependency": {
               "type": "boolean"
             },
-            "unused-optional-dependencies": {
+            "unused-dev-dependency": {
               "type": "boolean"
             },
-            "unused-enum-members": {
+            "unused-optional-dependency": {
               "type": "boolean"
             },
-            "unused-class-members": {
+            "unused-enum-member": {
               "type": "boolean"
             },
-            "unused-namespace-members": {
+            "unused-class-member": {
               "type": "boolean"
             },
-            "unused-store-members": {
+            "unused-protected-class-member": {
               "type": "boolean"
             },
-            "unresolved-imports": {
+            "namespace-escape": {
               "type": "boolean"
             },
-            "unlisted-dependencies": {
+            "test-only-export": {
               "type": "boolean"
             },
-            "unlisted-binaries": {
+            "test-only-file": {
               "type": "boolean"
             },
-            "duplicate-exports": {
+            "unconsumed-workspace-export": {
               "type": "boolean"
             },
-            "duplicate-export-aliases": {
+            "unused-package-import": {
               "type": "boolean"
             },
-            "type-only-dependencies": {
+            "missing-package-target": {
               "type": "boolean"
             },
-            "test-only-dependencies": {
+            "low-signal-test": {
               "type": "boolean"
             },
-            "dev-dependencies-in-production": {
+            "missing-unique-constraint": {
               "type": "boolean"
             },
-            "circular-dependencies": {
+            "unused-namespace-member": {
+              "type": "boolean"
+            },
+            "unused-store-member": {
+              "type": "boolean"
+            },
+            "unresolved-import": {
+              "type": "boolean"
+            },
+            "unlisted-dependency": {
+              "type": "boolean"
+            },
+            "unlisted-binary": {
+              "type": "boolean"
+            },
+            "duplicate-export": {
+              "type": "boolean"
+            },
+            "duplicate-export-alias": {
+              "type": "boolean"
+            },
+            "type-only-dependency": {
+              "type": "boolean"
+            },
+            "test-only-dependency": {
+              "type": "boolean"
+            },
+            "dev-dependency-in-production": {
+              "type": "boolean"
+            },
+            "circular-dependency": {
               "type": "boolean"
             },
             "re-export-cycle": {
@@ -408,6 +544,12 @@
               "type": "boolean"
             },
             "boundary-violation": {
+              "type": "boolean"
+            },
+            "boundary-coverage": {
+              "type": "boolean"
+            },
+            "boundary-call-violation": {
               "type": "boolean"
             },
             "policy-violation": {
@@ -422,43 +564,52 @@
             "misplaced-directive": {
               "type": "boolean"
             },
-            "unprovided-injects": {
+            "unprovided-inject": {
               "type": "boolean"
             },
-            "unrendered-components": {
+            "write-outside-transaction": {
               "type": "boolean"
             },
-            "unused-component-props": {
+            "unrendered-component": {
               "type": "boolean"
             },
-            "absent-component-props": {
+            "unused-component-prop": {
               "type": "boolean"
             },
-            "unused-component-emits": {
+            "absent-component-prop": {
               "type": "boolean"
             },
-            "unused-component-inputs": {
+            "constant-parameter": {
               "type": "boolean"
             },
-            "unused-component-outputs": {
+            "unused-return-key": {
               "type": "boolean"
             },
-            "unused-svelte-events": {
+            "unused-component-emit": {
               "type": "boolean"
             },
-            "unused-server-actions": {
+            "unused-component-input": {
               "type": "boolean"
             },
-            "unused-load-data-keys": {
+            "unused-component-output": {
               "type": "boolean"
             },
-            "unused-effect-layers": {
+            "unused-svelte-event": {
               "type": "boolean"
             },
-            "unused-tagged-errors": {
+            "unused-server-action": {
               "type": "boolean"
             },
-            "unproduced-catch-tags": {
+            "unused-load-data-key": {
+              "type": "boolean"
+            },
+            "unused-effect-layer": {
+              "type": "boolean"
+            },
+            "unused-tagged-error": {
+              "type": "boolean"
+            },
+            "unproduced-catch-tag": {
               "type": "boolean"
             },
             "route-collision": {
@@ -467,22 +618,172 @@
             "dynamic-segment-name-conflict": {
               "type": "boolean"
             },
-            "stale-suppressions": {
+            "stale-suppression": {
               "type": "boolean"
             },
-            "unused-catalog-entries": {
+            "unused-catalog-entry": {
               "type": "boolean"
             },
-            "empty-catalog-groups": {
+            "empty-catalog-group": {
               "type": "boolean"
             },
-            "unresolved-catalog-references": {
+            "unresolved-catalog-reference": {
               "type": "boolean"
             },
-            "unused-dependency-overrides": {
+            "unused-dependency-override": {
               "type": "boolean"
             },
-            "misconfigured-dependency-overrides": {
+            "misconfigured-dependency-override": {
+              "type": "boolean"
+            },
+            "client-server-leak": {
+              "type": "boolean"
+            },
+            "server-only-import": {
+              "type": "boolean"
+            },
+            "angular-trusted-html": {
+              "type": "boolean"
+            },
+            "cleartext-transport": {
+              "type": "boolean"
+            },
+            "code-injection": {
+              "type": "boolean"
+            },
+            "command-injection": {
+              "type": "boolean"
+            },
+            "dangerous-html": {
+              "type": "boolean"
+            },
+            "deprecated-cipher": {
+              "type": "boolean"
+            },
+            "dom-document-write": {
+              "type": "boolean"
+            },
+            "dynamic-module-load": {
+              "type": "boolean"
+            },
+            "dynamic-regex": {
+              "type": "boolean"
+            },
+            "electron-unsafe-webpreferences": {
+              "type": "boolean"
+            },
+            "hardcoded-secret": {
+              "type": "boolean"
+            },
+            "header-injection": {
+              "type": "boolean"
+            },
+            "insecure-cookie": {
+              "type": "boolean"
+            },
+            "insecure-randomness": {
+              "type": "boolean"
+            },
+            "insecure-temp-file": {
+              "type": "boolean"
+            },
+            "jquery-html": {
+              "type": "boolean"
+            },
+            "jwt-alg-none": {
+              "type": "boolean"
+            },
+            "jwt-verify-missing-algorithms": {
+              "type": "boolean"
+            },
+            "llm-call-injection": {
+              "type": "boolean"
+            },
+            "mass-assignment": {
+              "type": "boolean"
+            },
+            "mysql-multiple-statements": {
+              "type": "boolean"
+            },
+            "nextjs-open-redirect": {
+              "type": "boolean"
+            },
+            "nosql-injection": {
+              "type": "boolean"
+            },
+            "open-redirect": {
+              "type": "boolean"
+            },
+            "path-traversal": {
+              "type": "boolean"
+            },
+            "permissive-cors": {
+              "type": "boolean"
+            },
+            "postmessage-wildcard-origin": {
+              "type": "boolean"
+            },
+            "prototype-pollution": {
+              "type": "boolean"
+            },
+            "react-router-open-redirect": {
+              "type": "boolean"
+            },
+            "redos-regex": {
+              "type": "boolean"
+            },
+            "remix-open-redirect": {
+              "type": "boolean"
+            },
+            "resource-amplification": {
+              "type": "boolean"
+            },
+            "route-send-file": {
+              "type": "boolean"
+            },
+            "secret-pii-log": {
+              "type": "boolean"
+            },
+            "secret-to-network": {
+              "type": "boolean"
+            },
+            "sql-injection": {
+              "type": "boolean"
+            },
+            "ssrf": {
+              "type": "boolean"
+            },
+            "ssti": {
+              "type": "boolean"
+            },
+            "template-escape-bypass": {
+              "type": "boolean"
+            },
+            "tls-validation-disabled": {
+              "type": "boolean"
+            },
+            "unsafe-buffer-alloc": {
+              "type": "boolean"
+            },
+            "unsafe-deserialization": {
+              "type": "boolean"
+            },
+            "weak-crypto": {
+              "type": "boolean"
+            },
+            "webview-injection": {
+              "type": "boolean"
+            },
+            "world-writable-permission": {
+              "type": "boolean"
+            },
+            "xpath-injection": {
+              "type": "boolean"
+            },
+            "xxe": {
+              "type": "boolean"
+            },
+            "zip-slip": {
               "type": "boolean"
             },
             "prop-drilling": {
@@ -499,9 +800,8 @@
         "fallow.duplication.threshold": {
           "scope": "resource",
           "type": "number",
-          "default": 0,
           "minimum": 0,
-          "description": "Maximum allowed duplication percentage before the analysis is marked as failing. Set to 0 (the default) for no limit."
+          "description": "Maximum duplication percentage. Zero permits no duplication. Leave unset to use the project config."
         },
         "fallow.duplication.minTokens": {
           "scope": "resource",
@@ -522,24 +822,22 @@
           "type": "integer",
           "default": 2,
           "minimum": 2,
-          "description": "Minimum number of occurrences (instances of the same clone) before a group is reported. Defaults to 2 (every duplicated pair is reported). Raise to 3 or more to focus on widespread copy-paste worth refactoring and skip context-sensitive pairs."
+          "description": "Minimum number of occurrences (instances of the same clone) before a group is reported. Defaults to 2 (every duplicated pair is reported). Raise to 3 or more to focus on widespread duplication worth refactoring and skip context-sensitive pairs."
         },
         "fallow.duplication.mode": {
           "scope": "resource",
           "type": "string",
-          "default": "mild",
+          "default": "exact",
           "enum": [
-            "strict",
-            "mild",
-            "weak",
-            "semantic"
+            "exact",
+            "structural",
+            "loose"
           ],
           "description": "Duplication detection mode.",
           "enumDescriptions": [
-            "Exact token matching",
-            "Normalized syntax (default)",
-            "Ignores different literals",
-            "Renames variables for semantic matching"
+            "Match exact AST tokens",
+            "Allow consistent local renames",
+            "Normalize all names and literals"
           ]
         },
         "fallow.duplication.near": {
@@ -552,7 +850,7 @@
           "scope": "resource",
           "type": "boolean",
           "default": false,
-          "description": "Only report duplicate code that appears across different directories."
+          "description": "Report only the clone groups with instances in two or more directories."
         },
         "fallow.duplication.crossLanguage": {
           "scope": "resource",
@@ -564,13 +862,13 @@
           "scope": "resource",
           "type": "boolean",
           "default": true,
-          "description": "Exclude import declarations from duplicate-code detection. Enabled by default: token-identical sorted import blocks are a formatting artifact, not copy-paste. Set to false to count import blocks as clone candidates again."
+          "description": "Exclude imports, re-exports and top-level static `require` bindings from duplicate-code detection. When unset, the project config decides, and the project config excludes them by default. Sorted import blocks are a formatting artifact, not meaningful duplication. Set to false to count them as clone candidates."
         },
         "fallow.duplication.ignoreSymlinks": {
           "scope": "resource",
           "type": "boolean",
-          "default": false,
-          "description": "Omit clone instances whose path is a symlink or lies under a symlinked directory. When unset, the project config `duplicates.ignoreSymlinks` decides. Set to false to report symlinked instances when the project config ignores them."
+          "default": true,
+          "description": "Omit clone instances whose path is a symlink or lies under a symlinked directory. When unset, the project config `duplication.ignoreSymlinks` decides. Set to false to report symlinked instances when the project config ignores them."
         },
         "fallow.production": {
           "scope": "resource",
@@ -581,7 +879,7 @@
             "on",
             "off"
           ],
-          "description": "Production mode for the sidebar tree and the editor diagnostics (they stay in sync). Production mode excludes test/dev files and only counts production scripts. Editor-only: CI and `fallow check` always report every finding.",
+          "description": "Production mode for the sidebar tree and the editor diagnostics (they stay in sync). Production mode excludes test/dev files and only counts production scripts. Editor-only: CI and `fallow dead-code` always report every finding.",
           "enumDescriptions": [
             "Defer to the project config (.fallowrc.json); the editor does not override it (default)",
             "Force production mode on",
@@ -603,12 +901,12 @@
         "fallow.changedSince": {
           "type": "string",
           "default": "",
-          "markdownDescription": "Show only issues in files changed since the given git ref. Run **Fallow: Set Baseline at HEAD** to create the local `fallow-baseline` tag and configure this setting in one step. The command never pushes or moves an existing tag. Mirrors the CLI's `--changed-since`. Empty = full scope."
+          "markdownDescription": "Show only findings in files changed since the given git ref. Run **Fallow: Set Baseline at HEAD** to create the local `fallow-baseline` tag and configure this setting in one step. The command never pushes or moves an existing tag. Mirrors the CLI's `--changed-since`. Empty = full scope."
         },
         "fallow.packageBaselines": {
           "type": "boolean",
           "default": true,
-          "markdownDescription": "Apply the per-package refs of `workspaces.changedSince` from the Fallow config. Turn off to analyze every workspace package in full scope. Mirrors the CLI's `--no-package-baselines`. `fallow.changedSince` takes precedence when set. Needs Fallow 3.31.0 or newer."
+          "markdownDescription": "Apply the per-package refs of `workspaces.changedSince` from the Fallow config. Turn off to analyze every workspace package in full scope. Mirrors the CLI's `--no-package-baselines`. `fallow.changedSince` takes precedence when set."
         },
         "fallow.health.enabled": {
           "type": "boolean",
@@ -686,22 +984,17 @@
             "A worsened finding counts like an introduced finding and fails the verdict.",
             "Only growth of an exceeded metric is worsened, and it makes the verdict at least warn. Other growth stays inherited."
           ],
-          "markdownDescription": "How an inherited complexity finding that got worse affects the audit verdict shown in the editor. `auto` uses the project config. `warn` makes the verdict at least warn, `error` counts the finding like an introduced finding, and `off` reports only growth of an exceeded metric as worsened. Mirrors `fallow audit --worsened`. Needs Fallow 3.34.2 or newer."
+          "markdownDescription": "How an inherited complexity finding that got worse affects the audit verdict shown in the editor. `auto` uses the project config. `warn` makes the verdict at least warn, `error` counts the finding like an introduced finding, and `off` reports only growth of an exceeded metric as worsened. Mirrors `fallow audit --worsened`."
         },
         "fallow.audit.statusBar.enabled": {
           "type": "boolean",
           "default": true,
-          "description": "Show the audit verdict (pass/warn/fail) for the current change set in the status bar."
+          "description": "Show the audit verdict (pass/warn/fail) for the current change set in the Fallow status bar item: a warning or error background, an icon and a hover line. When off, the audit command reports its verdict in a message."
         },
         "fallow.audit.runOnSave": {
           "type": "boolean",
           "default": false,
           "markdownDescription": "Re-run the audit verdict automatically when a JS/TS file is saved. Off by default to avoid added latency; the **Fallow: Audit Changed Files** command and the status-bar item run it on demand."
-        },
-        "fallow.diagnostics.statusBar": {
-          "type": "boolean",
-          "default": true,
-          "markdownDescription": "Show the **Fallow** eye button in the status bar to hide or show all Fallow squiggles in the editor with one click. Editor-only; CI and `fallow check` still report every finding. Turn this off to remove the button (the **Fallow: Toggle Hide All Findings** command still works and can be bound to a key)."
         },
         "fallow.diagnostics.severity": {
           "type": "string",
@@ -717,7 +1010,7 @@
             "Render Fallow diagnostics as information.",
             "Render Fallow diagnostics as hints, which VS Code shows without squiggles."
           ],
-          "markdownDescription": "Render Fallow editor diagnostics at the selected VS Code severity. `hint` keeps findings available without squiggles. Editor-only; CI and `fallow check` still report every finding."
+          "markdownDescription": "Render Fallow editor diagnostics at the selected VS Code severity. `hint` keeps findings available without squiggles. Editor-only; CI and `fallow dead-code` still report every finding."
         },
         "fallow.diagnostics.mutedCategories": {
           "type": "array",
@@ -726,7 +1019,7 @@
           },
           "default": [],
           "scope": "resource",
-          "markdownDescription": "Team-shareable baseline of Fallow diagnostic categories to hide in the editor, such as `code-duplication` or `stale-suppression`. Commit this in `.vscode/settings.json` to give everyone the same quiet starting point. Per-machine mutes can still hide more or show a baseline-hidden category locally. Editor-only; CI and `fallow check` still report every finding."
+          "markdownDescription": "Team-shareable baseline of Fallow diagnostic categories to hide in the editor, such as `code-duplication` or `stale-suppression`. Commit this in `.vscode/settings.json` to give everyone the same quiet starting point. Per-machine mutes can still hide more or show a baseline-hidden category locally. Editor-only; CI and `fallow dead-code` still report every finding."
         },
         "fallow.trace.server": {
           "type": "string",
@@ -746,12 +1039,12 @@
         "fallow.license.showStatusBar": {
           "type": "boolean",
           "default": true,
-          "description": "Show a Fallow license indicator in the status bar, but only when license material is present (active, in grace, or expired). Machines with no license never show the indicator. Disable to remove it entirely and skip the license status probe on activation."
+          "description": "Show the license state in the Fallow status bar item, but only when license material is present. The hover always shows it; the item text shows it only when the license expires within 14 days, has expired, or is not valid. Machines with no license never show it. Disable to remove it and skip the license status probe on activation."
         },
         "fallow.license.refreshOnStartup": {
           "type": "boolean",
           "default": false,
-          "description": "Probe license status once when the extension activates. Off by default so the editor never shells out to fallow on startup unless you opt in; the indicator otherwise updates only when you run a Fallow license command."
+          "description": "Probe license status once when the extension activates. When off, the indicator updates only when you run a Fallow license command."
         }
       }
     },
@@ -771,8 +1064,8 @@
           "name": "Unused Code"
         },
         {
-          "id": "fallow.duplicates",
-          "name": "Duplicates"
+          "id": "fallow.duplication",
+          "name": "Duplication"
         },
         {
           "id": "fallow.health",
@@ -792,12 +1085,12 @@
       "view/title": [
         {
           "command": "fallow.analyze",
-          "when": "(view == fallow.deadCode || view == fallow.duplicates) && !fallow.hasAnalyzed",
+          "when": "(view == fallow.deadCode || view == fallow.duplication) && !fallow.hasAnalyzed",
           "group": "navigation"
         },
         {
           "command": "fallow.reloadAnalysis",
-          "when": "(view == fallow.deadCode || view == fallow.duplicates) && fallow.hasAnalyzed",
+          "when": "(view == fallow.deadCode || view == fallow.duplication) && fallow.hasAnalyzed",
           "group": "navigation"
         },
         {
@@ -832,12 +1125,12 @@
         },
         {
           "command": "fallow.selectWorkspace",
-          "when": "view == fallow.deadCode || view == fallow.duplicates",
+          "when": "view == fallow.deadCode || view == fallow.duplication",
           "group": "navigation@9"
         },
         {
           "command": "fallow.manageDiagnosticMutes",
-          "when": "view == fallow.deadCode || view == fallow.duplicates",
+          "when": "view == fallow.deadCode || view == fallow.duplication",
           "group": "navigation@10"
         },
         {
@@ -865,6 +1158,14 @@
         {
           "command": "fallow.reloadAnalysis",
           "when": "false"
+        },
+        {
+          "command": "fallow.enableSecurity",
+          "when": "!fallow.security.enabled"
+        },
+        {
+          "command": "fallow.enableHealth",
+          "when": "!fallow.health.enabled"
         },
         {
           "command": "fallow.reloadCoverage",
@@ -900,18 +1201,18 @@
         "when": "fallow.hasAnalyzed"
       },
       {
-        "view": "fallow.duplicates",
+        "view": "fallow.duplication",
         "contents": "No duplication results yet.\n[$(search) Run Analysis](command:fallow.analyze)\nFallow detects duplicated code blocks across your project.",
         "when": "!fallow.hasAnalyzed"
       },
       {
-        "view": "fallow.duplicates",
+        "view": "fallow.duplication",
         "contents": "$(check) No code duplication found.",
         "when": "fallow.hasAnalyzed"
       },
       {
         "view": "fallow.health",
-        "contents": "The Health view is turned off.\nEnable [fallow.health.enabled](command:fallow.openSettings) to see the project health score, complexity findings, hotspot candidates, and refactoring candidates.",
+        "contents": "The Health view is turned off.\nEnable [fallow.health.enabled](command:fallow.enableHealth) to see the project health score, complexity findings, hotspot candidates, and refactoring candidates.",
         "when": "!fallow.health.enabled"
       },
       {
@@ -921,7 +1222,7 @@
       },
       {
         "view": "fallow.security",
-        "contents": "Security candidate scanning is off by default.\nEnable [fallow.security.enabled](command:fallow.openSettings) to scan for security candidates.\nResults are UNVERIFIED candidates to verify, never confirmed vulnerabilities.",
+        "contents": "Security candidate scanning is off by default.\nEnable [fallow.security.enabled](command:fallow.enableSecurity) to scan for security candidates.\nResults are UNVERIFIED candidates to verify, never confirmed vulnerabilities.",
         "when": "!fallow.security.enabled"
       },
       {
@@ -975,7 +1276,7 @@
           },
           {
             "id": "fallow.gettingStarted.fix",
-            "title": "Fix an issue",
+            "title": "Fix a finding",
             "description": "Auto-fix removes the `export` keyword from unused exports (keeping the code) and removes unused dependencies from package.json.\n\n[Auto-Fix](command:fallow.fix) · [Preview Fixes](command:fallow.fixDryRun)",
             "media": {
               "markdown": "media/step-fix.md"
@@ -1003,13 +1304,15 @@
     "codegen:contracts": "node ./scripts/codegen-contracts.mjs",
     "check:contracts": "node ./scripts/codegen-contracts.mjs --check",
     "prebuild": "pnpm run codegen:contracts",
-    "build": "rolldown -c && node ./scripts/package-type-aware.mjs",
+    "build": "pnpm run bundle",
+    "bundle": "rolldown -c && node ./scripts/package-type-aware.mjs",
     "watch": "rolldown -c --watch",
     "lint": "tsc --noEmit && tsc --noEmit -p tsconfig.test.json",
     "test": "pnpm run test:unit && pnpm run test:integration",
     "test:unit": "vitest run",
     "test:packaging": "node --test ./scripts/*.test.mjs",
     "test:integration": "pnpm run build && tsc -p tsconfig.test.json && node ./.test-dist/test/integration/runTest.js",
+    "test:integration:no-codegen": "pnpm run bundle && tsc -p tsconfig.test.json && node ./.test-dist/test/integration/runTest.js",
     "test:integration:real": "pnpm run build && tsc -p tsconfig.test.json && node ./.test-dist/test/integration/real/runTest.js",
     "prepackage": "pnpm run codegen:contracts && pnpm run build && node ./scripts/copy-license.mjs",
     "package": "vsce package --no-dependencies",
@@ -1019,21 +1322,25 @@
     "publish:ovsx": "ovsx publish --no-dependencies"
   },
   "dependencies": {
-    "vscode-languageclient": "11.0.0",
-    "vscode-languageserver-protocol": "3.18.5"
+    "@noble/post-quantum": "0.7.1",
+    "semver": "7.8.6",
+    "vscode-languageclient": "12.0.0",
+    "vscode-languageserver-protocol": "3.18.7"
   },
   "devDependencies": {
-    "@types/node": "26.6.6",
+    "@types/node": "26.6.12",
+    "@types/semver": "7.8.0",
     "@types/vscode": "1.96.0",
     "@types/mocha": "10.0.10",
-    "@vscode/test-electron": "3.1.0",
-    "@vscode/vsce": "4.1.0",
+    "@vscode/test-electron": "4.0.0",
+    "@vscode/vsce": "4.1.1",
     "json-schema-to-typescript": "16.0.0",
-    "mocha": "11.8.0",
-    "rolldown": "1.2.16",
-    "ovsx": "1.3.0",
+    "mocha": "11.8.2",
+    "rolldown": "1.5.1",
+    "ovsx": "1.4.0",
+    "playwright-core": "1.66.1",
     "typescript": "7.0.2",
-    "vitest": "5.0.5",
+    "vitest": "5.1.2",
     "yauzl": "3.4.0"
   }
 }

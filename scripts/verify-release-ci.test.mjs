@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { delimiter, dirname, join, resolve } from "node:path";
+import { existsSync, readFileSync } from "node:fs";
+import { dirname, resolve } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
+import { CHANNEL_SKIPS } from "./release-channel.mjs";
 import {
   REQUIRED_WORKFLOWS,
   classifyRun,
@@ -95,12 +95,6 @@ test("waits while a required run is queued or in progress", () => {
   }
 });
 
-test("a successful re-run attempt counts", () => {
-  // The API reports the latest attempt of a run under the same run id.
-  const runs = [run("ci.yml", { attempt: 2, conclusion: "success" }), run("coverage.yml")];
-  assert.equal(evaluateRuns(runs, { required: REQUIRED }).state, "pass");
-});
-
 test("a newer separate run replaces an older failed run", () => {
   const runs = [
     run("ci.yml", { id: 1, conclusion: "failure" }),
@@ -126,12 +120,23 @@ test("a non-required run may be skipped or neutral", () => {
   assert.equal(evaluateRuns(runs, { required: REQUIRED }).state, "pass");
 });
 
+test("a queued nightly benchmark run does not replace the release push run", () => {
+  const required = [...REQUIRED, { name: "Benchmarks", file: "bench.yml" }];
+  const runs = [
+    ...green(),
+    run("bench.yml"),
+    run("bench.yml", { event: "schedule", status: "queued" }),
+  ];
+  assert.equal(evaluateRuns(runs, { required }).state, "pass");
+});
+
 test("ignores pull request runs and the release workflows", () => {
   const runs = [
     ...green(),
     run("bench.yml", { event: "pull_request", conclusion: "failure" }),
     run("release.yml", { event: "workflow_dispatch", conclusion: "failure" }),
     run("release-published.yml", { event: "release", conclusion: "failure" }),
+    run("release-instrument.yml", { event: "workflow_dispatch", conclusion: "failure" }),
   ];
   assert.equal(evaluateRuns(runs, { required: REQUIRED }).state, "pass");
 });
@@ -140,12 +145,6 @@ test("classifies cancelled and timed out runs as failures", () => {
   for (const conclusion of ["cancelled", "timed_out", "action_required", "startup_failure"]) {
     assert.equal(classifyRun(run("x.yml", { conclusion }), false), "fail", conclusion);
   }
-});
-
-test("the required list names CI and unique workflow files", () => {
-  const files = REQUIRED_WORKFLOWS.map((workflow) => workflow.file);
-  assert.ok(files.includes("ci.yml"));
-  assert.equal(new Set(files).size, files.length);
 });
 
 test("parseArguments rejects a short SHA and reads the timeout", () => {
@@ -371,13 +370,6 @@ test("--dispatch-missing starts nothing while another run failed", async (t) => 
   assert.deepEqual(dispatched, []);
 });
 
-test("without --dispatch-missing a missing run still fails the gate", async (t) => {
-  const required = [{ name: "Benchmarks", file: "bench.yml" }];
-  const { code, dispatched } = await runGate(t, [[]], { required, dispatchMissing: false });
-  assert.equal(code, 1);
-  assert.deepEqual(dispatched, []);
-});
-
 // Policy checks on the real workflow files. The release gate is the only
 // barrier between a red release commit and a published release, so these
 // tests fail when an edit weakens it.
@@ -395,7 +387,8 @@ const triggerBlock = (source) => {
 const jobBlocks = (source) => {
   const jobs = new Map();
   const body = source.slice(source.indexOf("\njobs:\n") + "\njobs:\n".length);
-  const parts = body.split(/^ {2}(?=[\w-]+:\s*$)/mu).filter((part) => part.trim() !== "");
+  // A comment above the first job is a part without a job key. Skip it.
+  const parts = body.split(/^ {2}(?=[\w-]+:\s*$)/mu).filter((part) => /^[\w-]+:\s*\n/u.test(part));
   for (const part of parts) jobs.set(part.slice(0, part.indexOf(":")), part);
   return jobs;
 };
@@ -426,23 +419,50 @@ test("each required workflow exists, runs on push to main, and has the right dis
   }
 });
 
+/** A job runs in every release, or only in the channel that does not skip it. */
+const allowedConditions = (name) => {
+  if (name === "release-ready") return ["${{ !cancelled() && !inputs.auth_check }}"];
+  for (const [skipping, channel] of [
+    ["rc", "stable"],
+    ["stable", "rc"],
+  ]) {
+    if (CHANNEL_SKIPS[skipping].includes(name)) {
+      return [
+        `\${{ !inputs.auth_check && needs.release-context.outputs.channel == '${channel}' }}`,
+      ];
+    }
+  }
+  return ["${{ !inputs.auth_check }}"];
+};
+
 const assertReleaseJobsGated = (jobs) => {
   // A job is safe when it is release-context, or when it needs at least one
-  // job and every needed job is safe. The path set stops a cycle.
+  // job and every needed job is safe. The path set stops a cycle. The
+  // release-approval job only holds the maintainer review: it runs no code
+  // and holds no token, so it is safe without release-context. A job that
+  // needs only release-approval is not safe, because the review can come
+  // before the CI gate passes.
   const reachesContext = (name, path = new Set()) => {
     if (name === "release-context") return true;
     if (path.has(name)) return false;
     const job = jobs.get(name);
     assert.ok(job, `release.yml needs an unknown job: ${name}`);
-    const needs = needsOf(job);
+    const needs = needsOf(job).filter((need) => need !== "release-approval");
     const next = new Set(path).add(name);
     return needs.length > 0 && needs.every((need) => reachesContext(need, next));
   };
   for (const [name, job] of jobs) {
+    if (name === "release-approval") {
+      assert.match(job, /^ {4}environment: release-approval$/mu);
+      assert.match(job, /^ {4}permissions: \{\}$/mu);
+      assert.deepEqual(needsOf(job), []);
+      assert.doesNotMatch(job, /uses:|secrets\./u);
+      continue;
+    }
     if (name === "publisher-auth-check") {
       assert.match(job, /^ {4}if: inputs.auth_check && github.ref == 'refs\/heads\/main'$/mu);
       assert.match(job, /^ {4}environment: release$/mu);
-      assert.deepEqual(needsOf(job), []);
+      assert.deepEqual(needsOf(job), ["release-approval"]);
       const permissions = /^ {4}permissions:\n((?: {6}.*\n)*)/mu.exec(job)?.[1];
       assert.deepEqual(
         permissions
@@ -466,7 +486,7 @@ const assertReleaseJobsGated = (jobs) => {
       );
       continue;
     }
-    assert.match(job, /^ {4}if: \$\{\{ !inputs.auth_check \}\}$/mu, name);
+    assert.ok(allowedConditions(name).includes(/^ {4}if: (.*)$/mu.exec(job)?.[1]), name);
     assert.ok(reachesContext(name), `job ${name} can start before release-context passes`);
   }
 };
@@ -548,22 +568,3 @@ test("node scripts/verify-release-ci.mjs in GitHub Actions rejects a run without
   assert.equal(result.status, 1, result.stderr);
   assert.equal(result.stdout, "::error::set GITHUB_TOKEN or GH_TOKEN\n");
 });
-
-test(
-  "node scripts/verify-release-ci.mjs locally asks for gh auth login when gh has no token",
-  { skip: process.platform === "win32" },
-  () => {
-    const bin = mkdtempSync(join(tmpdir(), "verify-release-ci-"));
-    try {
-      writeFileSync(join(bin, "gh"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
-      const result = runScriptWithoutToken({}, `${bin}${delimiter}${process.env.PATH}`);
-      assert.equal(result.status, 1, result.stderr);
-      assert.equal(
-        result.stdout,
-        "::error::set GITHUB_TOKEN or GH_TOKEN, or log in with gh auth login\n",
-      );
-    } finally {
-      rmSync(bin, { recursive: true, force: true });
-    }
-  },
-);

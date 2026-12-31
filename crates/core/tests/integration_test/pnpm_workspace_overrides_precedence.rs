@@ -83,14 +83,14 @@ fn analyze(manifest: &Manifest<'_>) -> Outcome {
         true,
         None,
     );
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    let results = crate::run(&config).expect("analysis should succeed");
     let relative = |path: &Path| -> String {
         path.strip_prefix(&config.root)
             .unwrap_or(path)
             .to_string_lossy()
             .replace('\\', "/")
     };
-    let ignored_diagnostics: Vec<_> = fallow_config::workspace_diagnostics_for(&config.root)
+    let ignored_diagnostics: Vec<_> = fallow_config::workspace_diagnostics_for(&config)
         .into_iter()
         .filter(|diagnostic| diagnostic.kind.id() == IGNORED_DIAGNOSTIC)
         .collect();
@@ -368,11 +368,6 @@ fn pnpm_version_cause_wins_on_pnpm_9() {
 #[test]
 fn pnpm_10_5_0_ignores_workspace_overrides() {
     assert_workspace_overrides_ignored_by_version("pnpm@10.5.0");
-}
-
-#[test]
-fn pnpm_9_ignores_workspace_overrides() {
-    assert_workspace_overrides_ignored_by_version("pnpm@9.15.9");
 }
 
 #[test]

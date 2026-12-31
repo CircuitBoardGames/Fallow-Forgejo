@@ -115,14 +115,21 @@ const forkUrl = (pr, owner, repository) => {
 };
 
 const PULL_REQUEST_FIELDS =
-  "headRefName,isCrossRepository,maintainerCanModify,headRepository,headRepositoryOwner";
+  "headRefName,baseRefName,isCrossRepository,maintainerCanModify,headRepository,headRepositoryOwner";
 
-/** Read the head of pull request `pr` with `gh` in `cwd`. */
-const readPullRequestHead = (cwd, pr) =>
-  pullRequestHead(
-    pr,
-    JSON.parse(run("gh", ["pr", "view", pr, "--json", PULL_REQUEST_FIELDS], { cwd }).stdout),
+/**
+ * Read pull request `pr` with `gh` in `cwd`. Returns the fields of
+ * `pullRequestHead` and `baseBranch`, the name of the base branch.
+ */
+const readPullRequest = (cwd, pr) => {
+  const view = JSON.parse(
+    run("gh", ["pr", "view", pr, "--json", PULL_REQUEST_FIELDS], { cwd }).stdout,
   );
+  if (typeof view.baseRefName !== "string" || view.baseRefName === "") {
+    throw new Error(`gh did not name the base branch of pull request ${pr}.`);
+  }
+  return { ...pullRequestHead(pr, view), baseBranch: view.baseRefName };
+};
 
 /**
  * Fetch `remote` in `cwd` and resolve the refs that the rebase and its
@@ -595,12 +602,13 @@ const keptWorktreeReport = ({ top, worktree, remote, branch, oldTip }, { push })
 };
 
 /**
- * Extra environment for the pre-push hook in the temporary worktree. A
- * Cargo hook would otherwise build into a new, empty `target` directory of
- * the worktree. The `target` directory of the checkout keeps the build
- * cache. A `CARGO_TARGET_DIR` that the user set stays as it is.
+ * Extra environment for a Cargo build in the temporary worktree, for
+ * example in the pre-push hook. Cargo would otherwise build into a new,
+ * empty `target` directory of the worktree. The `target` directory of the
+ * checkout keeps the build cache. A `CARGO_TARGET_DIR` that the user set
+ * stays as it is.
  */
-const pushCargoEnv = (env, top) => {
+export const pushCargoEnv = (env, top) => {
   const target = join(top, "target");
   if (env.CARGO_TARGET_DIR || !existsSync(target) || !statSync(target).isDirectory()) {
     return {};
@@ -699,9 +707,8 @@ export const checkRebase = (
   }
   const merged =
     rebased.upstream === null ? "a merge" : `a merge of the commits after ${rebased.upstream}`;
-  log(
-    `Tree check: outside ${ignored.join(", ")}, the result matches ${merged} into ${options.base}.`,
-  );
+  const scope = ignored.length === 0 ? "" : `outside ${ignored.join(", ")}, `;
+  log(`Tree check: ${scope}the result matches ${merged} into ${options.base}.`);
   if (rebased.upstream !== null) {
     log("Hunk check: the result has the same hunks as the own commits of the branch.");
   }
@@ -742,7 +749,7 @@ export const shipBranch = (
   options,
   { resolveConflicts, afterRebase, check, waitChecks = DEFAULT_WAIT_CHECKS },
 ) => {
-  const { branch, remote } = branchHead(cwd, options);
+  const { branch, remote } = branchHead(options);
   const refs = fetchBranch(cwd, { ...options, headRemote: remote, branch });
   const hooks = hookConfig(cwd);
   const worktree = addWorktree(cwd, refs.oldTip, { branch, hooks });
@@ -765,7 +772,9 @@ export const shipBranch = (
       return code;
     }
     pushing = true;
-    pushIfAsked(worktree, log, { ...target, newTip, waitChecks });
+    // The check can add a commit, for example the regenerated files.
+    const pushTip = git(worktree, ["rev-parse", "HEAD"]);
+    pushIfAsked(worktree, log, { ...target, newTip: pushTip, waitChecks });
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     throw new Error(`${message}\n${keptWorktreeReport(target, { push: pushing })}`, {
@@ -781,25 +790,42 @@ export const shipBranch = (
  * remote that holds it and the refs of `fetchBranch`.
  */
 export const fetchShipRefs = (cwd, options) => {
-  const { branch, remote } = branchHead(cwd, options);
+  const { branch, remote } = branchHead(options);
   return { branch, remote, ...fetchBranch(cwd, { ...options, headRemote: remote, branch }) };
 };
 
 /**
  * The branch to rebase and the remote that holds it. The base comes from
  * `options.remote`. The branch and its push go to the remote that holds it,
- * which is a fork for some pull requests.
+ * which is a fork for some pull requests. `resolvePullRequest` fills in the
+ * branch and the head remote of `--pr`.
  */
-const branchHead = (cwd, options) => {
-  const head =
-    options.branch === null
-      ? readPullRequestHead(cwd, options.pr)
-      : { branch: options.branch, headRemote: null };
-  return { branch: head.branch, remote: options.headRemote ?? head.headRemote ?? options.remote };
-};
+const branchHead = (options) => ({
+  branch: options.branch,
+  remote: options.headRemote ?? options.remote,
+});
 
 const DEFAULT_REMOTE = "origin";
 const DEFAULT_BASE_BRANCH = "main";
+
+/**
+ * Fill in the branch, the head remote and the base of `--pr` from one `gh`
+ * read. The base is `<remote>/<base branch of the pull request>`, unless
+ * the caller gave `--base`. `--branch` without `--base` uses
+ * `<remote>/main`.
+ */
+const resolvePullRequest = (cwd, options) => {
+  if (options.pr === null) {
+    return { ...options, base: options.base ?? `${options.remote}/${DEFAULT_BASE_BRANCH}` };
+  }
+  const pull = readPullRequest(cwd, options.pr);
+  return {
+    ...options,
+    branch: pull.branch,
+    headRemote: options.headRemote ?? pull.headRemote ?? undefined,
+    base: options.base ?? `${options.remote}/${pull.baseBranch}`,
+  };
+};
 
 /**
  * Parse the options that both rebase helpers share. Returns `{ help: true }`
@@ -837,7 +863,7 @@ const parseShipOptions = (argv) => {
     remote: values.remote,
     headRemote: values["head-remote"],
     upstream: values.upstream ?? null,
-    base: values.base ?? `${values.remote}/${DEFAULT_BASE_BRANCH}`,
+    base: values.base ?? null,
     push: values.push,
     ifNeeded: values["if-needed"],
   };
@@ -860,7 +886,8 @@ export const shipMain = (usage, ship) => () => {
     return 0;
   }
   try {
-    return ship(git(process.cwd(), ["rev-parse", "--show-toplevel"]), options);
+    const top = git(process.cwd(), ["rev-parse", "--show-toplevel"]);
+    return ship(top, resolvePullRequest(top, options));
   } catch (error) {
     console.error(error instanceof Error ? error.message : String(error));
     return 2;

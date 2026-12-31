@@ -2,75 +2,89 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use fallow_config::{OutputFormat, ResolvedConfig, RulePackRule, RulePackRuleKind, Severity};
-use serde_json::json;
+use fallow_output::{RulePackListEntry, RulePackListOutput, RulePackListRule};
 
 use super::RulePackContext;
-use crate::runtime_support::{LoadConfigArgs, load_config};
+use crate::report::sink::outln;
 
 pub fn run(ctx: &RulePackContext<'_>) -> ExitCode {
-    let config = match load_config(
-        ctx.root,
-        ctx.config_path,
-        LoadConfigArgs {
-            output: ctx.output,
-            no_cache: ctx.no_cache,
-            threads: ctx.threads.unwrap_or_else(default_threads),
-            production: false,
-            quiet: ctx.quiet,
-            allow_remote_extends: ctx.allow_remote_extends,
-        },
-    ) {
-        Ok(config) => config,
+    let run = match ctx.run() {
+        Ok(run) => run,
+        Err(code) => return code,
+    };
+    let config = match crate::cli_production::dead_code_runnable(&run, ctx.output) {
+        Ok(dead_code) => dead_code.config(),
         Err(code) => return code,
     };
 
     if matches!(ctx.output, OutputFormat::Json) {
-        return emit_json(&config, ctx.json_style);
+        return emit_json(config, ctx.json_style);
     }
 
-    emit_human(&config)
+    emit_human(config)
 }
 
 fn emit_json(config: &ResolvedConfig, json_style: crate::json_style::JsonStyle) -> ExitCode {
-    super::emit_json(
-        &json!({
-            "kind": "rule-pack-list",
-            "packs": config.rule_packs.iter().enumerate().map(|(index, pack)| {
-                json!({
-                    "name": pack.name,
-                    "source": config.rule_pack_sources.get(index).map(|path| path_to_string(path)),
-                    "description": pack.description,
-                    "rules": pack.rules.iter().map(|rule| {
-                        let mut output = json!({
-                            "id": rule.id,
-                            "kind": rule_kind(rule.kind),
-                            "severity": effective_severity(rule, config.rules.policy_violation).to_string(),
-                            "patterns": rule_patterns(rule),
-                            "files": rule.files,
-                            "exclude": rule.exclude,
-                            "message": rule.message,
-                        });
-                        if !rule.allow_names.is_empty() {
-                            output["allowNames"] = json!(rule.allow_names);
-                        }
-                        if rule.kind == RulePackRuleKind::GdpProofProducer {
-                            output["allowedFiles"] = json!(rule.allowed_files);
-                            output["proofKinds"] = json!(rule.proof_kinds);
-                        }
-                        output
-                    }).collect::<Vec<_>>(),
-                })
-            }).collect::<Vec<_>>(),
-        }),
+    let packs = config
+        .rule_packs
+        .iter()
+        .enumerate()
+        .map(|(index, pack)| RulePackListEntry {
+            name: pack.name.clone(),
+            source: config
+                .rule_pack_sources
+                .get(index)
+                .map(|path| path_to_string(path)),
+            description: pack.description.clone(),
+            rules: pack
+                .rules
+                .iter()
+                .map(|rule| list_rule(rule, config.rules.policy_violation))
+                .collect(),
+        })
+        .collect();
+    crate::report::emit_kind_json(
+        &RulePackListOutput { packs },
         "rule-pack-list",
         json_style,
+        crate::exit_codes::EXIT_OK,
     )
+}
+
+fn list_rule(rule: &RulePackRule, policy_violation: Severity) -> RulePackListRule {
+    let producer = rule.kind.is_proof_producer();
+    let (unique_kinds, strict_provenance) = if rule.kind == RulePackRuleKind::ProofProducer {
+        (
+            Some(rule.checks_unique_kinds()),
+            Some(rule.strict_provenance),
+        )
+    } else if producer {
+        (rule.unique_kinds, rule.strict_provenance.then_some(true))
+    } else {
+        (None, None)
+    };
+    RulePackListRule {
+        id: rule.id.clone(),
+        kind: rule.kind.as_str(),
+        severity: effective_severity(rule, policy_violation).to_string(),
+        patterns: rule_patterns(rule),
+        files: rule.files.clone(),
+        exclude: rule.exclude.clone(),
+        message: rule.message.clone(),
+        allow_names: rule.allow_names.clone(),
+        deny_names: rule.deny_names.clone(),
+        match_subpaths: (!rule.match_subpaths).then_some(false),
+        allowed_files: producer.then(|| rule.allowed_files.clone()),
+        proof_kinds: producer.then(|| rule.proof_kinds.clone()),
+        unique_kinds,
+        strict_provenance,
+    }
 }
 
 fn emit_human(config: &ResolvedConfig) -> ExitCode {
     if config.rule_packs.is_empty() {
-        println!("No rule packs configured.");
-        println!("Next: fallow rule-pack init");
+        outln!("No rule packs configured.");
+        outln!("Next: fallow config rule-pack init");
         return ExitCode::SUCCESS;
     }
 
@@ -79,14 +93,14 @@ fn emit_human(config: &ResolvedConfig) -> ExitCode {
             .rule_pack_sources
             .get(index)
             .map_or_else(|| "<unknown>".to_string(), |path| path_to_string(path));
-        println!(
+        crate::report::sink::textln!(
             "{} ({source}): {} rule{}",
             pack.name,
             pack.rules.len(),
             crate::report::plural(pack.rules.len())
         );
         if let Some(description) = &pack.description {
-            println!("  {description}");
+            crate::report::sink::textln!("  {description}");
         }
         for rule in &pack.rules {
             let severity = effective_severity(rule, config.rules.policy_violation);
@@ -96,25 +110,32 @@ fn emit_human(config: &ResolvedConfig) -> ExitCode {
             } else {
                 patterns.join(", ")
             };
-            let allowed_names = if rule.allow_names.is_empty() {
-                String::new()
-            } else {
+            let name_filter = if !rule.allow_names.is_empty() {
                 format!(" (allowed names: {})", rule.allow_names.join(", "))
+            } else if !rule.deny_names.is_empty() {
+                format!(" (denied names: {})", rule.deny_names.join(", "))
+            } else {
+                String::new()
             };
-            println!(
-                "  - {} [{}] {}: {}{}",
+            let exact_suffix = if rule.match_subpaths { "" } else { " [exact]" };
+            crate::report::sink::textln!(
+                "  - {} [{}] {}: {}{}{}",
                 rule.id,
                 severity,
-                rule_kind(rule.kind),
+                rule.kind.as_str(),
                 pattern_text,
-                allowed_names
+                name_filter,
+                exact_suffix
             );
             if let Some(message) = &rule.message {
-                println!("    {message}");
+                crate::report::sink::textln!("    {message}");
             }
-            if rule.kind == RulePackRuleKind::GdpProofProducer {
-                println!("    Allowed producers: {}", rule.allowed_files.join(", "));
-                println!(
+            if rule.kind.is_proof_producer() {
+                crate::report::sink::textln!(
+                    "    Allowed producers: {}",
+                    rule.allowed_files.join(", ")
+                );
+                crate::report::sink::textln!(
                     "    Proof kinds: {}",
                     if rule.proof_kinds.is_empty() {
                         "all, including dynamic labels".to_owned()
@@ -133,16 +154,6 @@ fn effective_severity(rule: &RulePackRule, default_severity: Severity) -> Severi
     rule.severity.unwrap_or(default_severity)
 }
 
-fn rule_kind(kind: RulePackRuleKind) -> &'static str {
-    match kind {
-        RulePackRuleKind::BannedCall => "banned-call",
-        RulePackRuleKind::BannedImport => "banned-import",
-        RulePackRuleKind::BannedEffect => "banned-effect",
-        RulePackRuleKind::BannedExport => "banned-export",
-        RulePackRuleKind::GdpProofProducer => "gdp-proof-producer",
-    }
-}
-
 fn rule_patterns(rule: &RulePackRule) -> Vec<String> {
     match rule.kind {
         RulePackRuleKind::BannedCall => rule.callees.clone(),
@@ -153,14 +164,14 @@ fn rule_patterns(rule: &RulePackRule) -> Vec<String> {
             .map(|effect| effect.as_str().to_string())
             .collect(),
         RulePackRuleKind::BannedExport => rule.exports.clone(),
-        RulePackRuleKind::GdpProofProducer => vec!["@gdp-ts/core.defineProof".to_string()],
+        RulePackRuleKind::GdpProofProducer | RulePackRuleKind::ProofProducer => rule
+            .proof_factories()
+            .iter()
+            .map(fallow_config::RulePackSymbol::label)
+            .collect(),
     }
 }
 
 fn path_to_string(path: &Path) -> String {
     path.to_string_lossy().replace('\\', "/")
-}
-
-fn default_threads() -> usize {
-    std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get)
 }

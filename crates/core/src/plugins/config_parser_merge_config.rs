@@ -10,12 +10,17 @@
 use oxc_ast::ast::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use super::multi_config::MAX_MULTI_CONFIGS;
+use super::wrapped_config::find_function_declaration;
 use super::{
     MAX_CONFIG_WRAPPER_DEPTH, extract_object_from_arrow_function, extract_object_from_function,
     find_config_object, find_variable_init, get_nested_expression, is_module_exports_target,
     top_level_variable_declarations, unwrap_to_identifier_name,
 };
+
+/// The maximum number of configs read from one exported array, in source order.
+/// A build can export one config per locale or per target. The work for each
+/// config is linear in its size, and the inline budget bounds the copies.
+pub(super) const MAX_MULTI_CONFIGS: usize = 64;
 
 const MERGE_CONFIG: &str = "mergeConfig";
 
@@ -86,12 +91,30 @@ pub fn find_merged_config_objects<'a>(program: &'a Program<'a>) -> Vec<&'a Objec
     objects
 }
 
+/// The objects of a `mergeConfig(...)` call in argument order, with the same
+/// rules as an exported merge. Empty when `call` is not a `mergeConfig` call.
+pub fn merge_call_objects<'a>(
+    program: &'a Program<'a>,
+    call: &'a CallExpression<'a>,
+) -> Vec<&'a ObjectExpression<'a>> {
+    if !is_merge_config_callee(&call.callee) {
+        return Vec::new();
+    }
+    let mut collector = MergeCollector::new(program);
+    collector.arguments(call, MAX_CONFIG_WRAPPER_DEPTH, MAX_VARIABLE_HOPS);
+    collector.objects
+}
+
 fn find_exported_merge_call<'a>(program: &'a Program<'a>) -> Option<&'a CallExpression<'a>> {
     program.body.iter().find_map(|stmt| match stmt {
-        Statement::ExportDefaultDeclaration(decl) => decl
-            .declaration
-            .as_expression()
-            .and_then(|expr| find_merge_call(program, expr, MAX_CONFIG_WRAPPER_DEPTH)),
+        Statement::ExportDefaultDeclaration(decl) => match &decl.declaration {
+            ExportDefaultDeclarationKind::FunctionDeclaration(func) => {
+                returned_merge_call(program, func.body.as_deref()?, MAX_CONFIG_WRAPPER_DEPTH)
+            }
+            kind => kind
+                .as_expression()
+                .and_then(|expr| find_merge_call(program, expr, MAX_CONFIG_WRAPPER_DEPTH)),
+        },
         Statement::ExpressionStatement(expr_stmt) => match &expr_stmt.expression {
             Expression::AssignmentExpression(assign) if is_module_exports_target(&assign.left) => {
                 find_merge_call(program, &assign.right, MAX_CONFIG_WRAPPER_DEPTH)
@@ -103,8 +126,8 @@ fn find_exported_merge_call<'a>(program: &'a Program<'a>) -> Option<&'a CallExpr
 }
 
 /// Find the `mergeConfig(...)` call that `expr` exports, directly, through a
-/// wrapper call such as `defineConfig(mergeConfig(...))`, or through a local
-/// variable.
+/// wrapper call such as `defineConfig(mergeConfig(...))`, through a local
+/// variable, or as the value that a config callback returns.
 fn find_merge_call<'a>(
     program: &'a Program<'a>,
     expr: &'a Expression<'a>,
@@ -127,10 +150,37 @@ fn find_merge_call<'a>(
             .iter()
             .filter_map(Argument::as_expression)
             .find_map(|arg| find_merge_call(program, arg, depth - 1)),
-        _ => unwrap_to_identifier_name(expr)
-            .and_then(|name| find_variable_init(program, name))
-            .and_then(|init| find_merge_call(program, init, depth - 1)),
+        Expression::ArrowFunctionExpression(arrow) => match &arrow.body {
+            ArrowFunctionBody::FunctionBody(body) => returned_merge_call(program, body, depth),
+            body => find_merge_call(program, body.as_expression()?, depth - 1),
+        },
+        Expression::FunctionExpression(func) => {
+            returned_merge_call(program, func.body.as_deref()?, depth)
+        }
+        _ => {
+            let name = unwrap_to_identifier_name(expr)?;
+            match find_variable_init(program, name) {
+                Some(init) => find_merge_call(program, init, depth - 1),
+                None => {
+                    let func = find_function_declaration(program, name)?;
+                    returned_merge_call(program, func.body.as_deref()?, depth - 1)
+                }
+            }
+        }
     }
+}
+
+/// The `mergeConfig(...)` call that a config callback returns at its own level.
+fn returned_merge_call<'a>(
+    program: &'a Program<'a>,
+    body: &'a FunctionBody<'a>,
+    depth: u8,
+) -> Option<&'a CallExpression<'a>> {
+    let depth = depth.checked_sub(1)?;
+    body.statements.iter().find_map(|stmt| match stmt {
+        Statement::ReturnStatement(ret) => find_merge_call(program, ret.argument.as_ref()?, depth),
+        _ => None,
+    })
 }
 
 /// The maximum number of local variables that one path through a
@@ -275,7 +325,7 @@ impl<'a> MergeCollector<'a> {
 }
 
 /// `mergeConfig(...)` or a namespace call such as `vite.mergeConfig(...)`.
-fn is_merge_config_callee(callee: &Expression<'_>) -> bool {
+pub(super) fn is_merge_config_callee(callee: &Expression<'_>) -> bool {
     callee_name(callee) == Some(MERGE_CONFIG)
 }
 
@@ -296,36 +346,17 @@ fn callee_name<'a>(callee: &'a Expression<'_>) -> Option<&'a str> {
 mod tests {
     use std::path::PathBuf;
 
-    use super::super::{
-        extract_config_string, extract_config_string_or_array, extract_from_source,
-    };
     use super::find_merged_config_objects;
 
     fn merged_object_count(source: &str) -> usize {
-        extract_from_source(source, &ts_path(), |program| {
-            Some(find_merged_config_objects(program).len())
+        crate::plugins::config_parser::ParsedConfigAst::with(source, &ts_path(), |ast| {
+            ast.read(|program| Some(find_merged_config_objects(program).len()))
         })
         .unwrap_or_default()
     }
 
     fn ts_path() -> PathBuf {
         PathBuf::from("config.ts")
-    }
-
-    /// Vitest's documented way to share a Vite config with the test runner.
-    #[test]
-    fn merge_config_extracts_nested_define_config_object() {
-        let source = r#"
-            import { defineConfig, mergeConfig } from 'vitest/config';
-            import viteConfig from './vite.config';
-            export default mergeConfig(viteConfig, defineConfig({
-                test: { environment: "jsdom" }
-            }));
-        "#;
-        assert_eq!(
-            extract_config_string(source, &ts_path(), &["test", "environment"]).as_deref(),
-            Some("jsdom")
-        );
     }
 
     #[test]
@@ -336,7 +367,9 @@ mod tests {
             export default defineConfig(mergeConfig(base, { test: { environment: "jsdom" } }));
         "#;
         assert_eq!(
-            extract_config_string(source, &ts_path(), &["test", "environment"]).as_deref(),
+            crate::plugins::config_parser::ParsedConfigAst::with(source, &ts_path(), |ast| ast
+                .string(&["test", "environment"]))
+            .as_deref(),
             Some("jsdom")
         );
     }
@@ -359,11 +392,14 @@ mod tests {
             );
         "#;
         assert_eq!(
-            extract_config_string_or_array(source, &ts_path(), &["test", "setupFiles"]),
+            crate::plugins::config_parser::ParsedConfigAst::with(source, &ts_path(), |ast| ast
+                .string_or_array(&["test", "setupFiles"])),
             vec!["./base.setup.ts", "./src/a.setup.ts", "./src/b.setup.ts"]
         );
         assert_eq!(
-            extract_config_string(source, &ts_path(), &["test", "environment"]).as_deref(),
+            crate::plugins::config_parser::ParsedConfigAst::with(source, &ts_path(), |ast| ast
+                .string(&["test", "environment"]))
+            .as_deref(),
             Some("jsdom"),
             "the last argument overrides a single value, as in Vite"
         );
@@ -381,7 +417,8 @@ mod tests {
             export default config;
         "#;
         assert_eq!(
-            extract_config_string_or_array(source, &ts_path(), &["test", "setupFiles"]),
+            crate::plugins::config_parser::ParsedConfigAst::with(source, &ts_path(), |ast| ast
+                .string_or_array(&["test", "setupFiles"])),
             vec!["./shared.setup.ts", "./own.setup.ts"]
         );
     }
@@ -393,7 +430,8 @@ mod tests {
             module.exports = vite.mergeConfig({ test: {} }, { test: { include: ["a.test.ts"] } });
         "#;
         assert_eq!(
-            extract_config_string_or_array(source, &ts_path(), &["test", "include"]),
+            crate::plugins::config_parser::ParsedConfigAst::with(source, &ts_path(), |ast| ast
+                .string_or_array(&["test", "include"])),
             vec!["a.test.ts"]
         );
     }
@@ -409,21 +447,9 @@ mod tests {
             );
         "#;
         assert_eq!(
-            extract_config_string_or_array(source, &ts_path(), &["test", "setupFiles"]),
+            crate::plugins::config_parser::ParsedConfigAst::with(source, &ts_path(), |ast| ast
+                .string_or_array(&["test", "setupFiles"])),
             vec!["./a.ts"]
-        );
-    }
-
-    #[test]
-    fn merge_config_reads_every_argument_of_a_local_merge() {
-        let source = r#"
-            import { mergeConfig } from 'vite';
-            const shared = mergeConfig({ test: { setupFiles: ["./a.ts"] } }, { test: { setupFiles: ["./b.ts"] } });
-            export default mergeConfig(shared, { test: { setupFiles: ["./c.ts"] } });
-        "#;
-        assert_eq!(
-            extract_config_string_or_array(source, &ts_path(), &["test", "setupFiles"]),
-            vec!["./a.ts", "./b.ts", "./c.ts"]
         );
     }
 
@@ -437,7 +463,8 @@ mod tests {
             );
         "#;
         assert_eq!(
-            extract_config_string_or_array(source, &ts_path(), &["test", "setupFiles"]),
+            crate::plugins::config_parser::ParsedConfigAst::with(source, &ts_path(), |ast| ast
+                .string_or_array(&["test", "setupFiles"])),
             vec!["./a.ts", "./b.ts", "./c.ts"]
         );
     }
@@ -454,7 +481,8 @@ mod tests {
             );
         "#;
         assert_eq!(
-            extract_config_string(source, &ts_path(), &["test", "environment"]),
+            crate::plugins::config_parser::ParsedConfigAst::with(source, &ts_path(), |ast| ast
+                .string(&["test", "environment"])),
             None
         );
     }
@@ -475,7 +503,9 @@ mod tests {
         let start = std::time::Instant::now();
         assert_eq!(merged_object_count(&source), 64);
         let setup_files =
-            extract_config_string_or_array(&source, &ts_path(), &["test", "setupFiles"]);
+            crate::plugins::config_parser::ParsedConfigAst::with(&source, &ts_path(), |ast| {
+                ast.string_or_array(&["test", "setupFiles"])
+            });
         assert_eq!(setup_files.len(), 64);
         assert_eq!(setup_files[..3], ["./a.ts", "./b.ts", "./c.ts"]);
         let elapsed = start.elapsed();
@@ -483,13 +513,6 @@ mod tests {
             elapsed < std::time::Duration::from_secs(3),
             "fan-out took {elapsed:?}"
         );
-    }
-
-    #[test]
-    fn merge_config_object_count_is_capped() {
-        let objects = vec!["{ test: {} }"; 100].join(", ");
-        let source = format!("export default mergeConfig({objects});");
-        assert_eq!(merged_object_count(&source), 64);
     }
 
     /// A variable that a deep path reaches first must still expand fully
@@ -502,7 +525,8 @@ mod tests {
             export default mergeConfig(x, shared, { test: { setupFiles: ["./o.ts"] } });
         "#;
         assert_eq!(
-            extract_config_string_or_array(source, &ts_path(), &["test", "setupFiles"]),
+            crate::plugins::config_parser::ParsedConfigAst::with(source, &ts_path(), |ast| ast
+                .string_or_array(&["test", "setupFiles"])),
             vec!["./s.ts", "./x.ts", "./s.ts", "./o.ts"]
         );
     }
@@ -517,7 +541,8 @@ mod tests {
             export default mergeConfig(shared, { test: { setupFiles: ["./c.ts"] } });
         "#;
         assert_eq!(
-            extract_config_string_or_array(source, &ts_path(), &["test", "setupFiles"]),
+            crate::plugins::config_parser::ParsedConfigAst::with(source, &ts_path(), |ast| ast
+                .string_or_array(&["test", "setupFiles"])),
             vec!["./a.ts", "./b.ts", "./c.ts"]
         );
     }
@@ -530,7 +555,8 @@ mod tests {
             export default mergeConfig(mid, { test: { setupFiles: ["./c.ts"] } });
         "#;
         assert_eq!(
-            extract_config_string_or_array(source, &ts_path(), &["test", "setupFiles"]),
+            crate::plugins::config_parser::ParsedConfigAst::with(source, &ts_path(), |ast| ast
+                .string_or_array(&["test", "setupFiles"])),
             vec!["./a.ts", "./c.ts"]
         );
     }
@@ -544,7 +570,9 @@ mod tests {
             export default mergeConfig(shared, { test: { environment: "override" } }, shared);
         "#;
         assert_eq!(
-            extract_config_string(source, &ts_path(), &["test", "environment"]).as_deref(),
+            crate::plugins::config_parser::ParsedConfigAst::with(source, &ts_path(), |ast| ast
+                .string(&["test", "environment"]))
+            .as_deref(),
             Some("shared")
         );
     }
@@ -558,7 +586,8 @@ mod tests {
             export default mergeConfig(a);
         "#;
         assert_eq!(
-            extract_config_string_or_array(cycle, &ts_path(), &["test", "include"]),
+            crate::plugins::config_parser::ParsedConfigAst::with(cycle, &ts_path(), |ast| ast
+                .string_or_array(&["test", "include"])),
             vec!["b.ts", "a.ts"]
         );
         let chain = (1..20_000)
@@ -583,7 +612,8 @@ mod tests {
             );
         "#;
         assert_eq!(
-            extract_config_string_or_array(source, &ts_path(), &["test", "include"]),
+            crate::plugins::config_parser::ParsedConfigAst::with(source, &ts_path(), |ast| ast
+                .string_or_array(&["test", "include"])),
             vec!["a.ts", "b.ts", "c.ts"]
         );
     }

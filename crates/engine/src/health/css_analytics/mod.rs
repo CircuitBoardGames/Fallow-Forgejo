@@ -1,32 +1,62 @@
 //! CSS analytics execution for `fallow health`.
 
 use fallow_config::ResolvedConfig;
+use fallow_types::sort_rows;
+use rayon::prelude::*;
 
-use super::package_json::{
-    class_matches_dependency_prefix, dependency_class_prefixes, project_uses_tailwind,
-    project_uses_tailwind_plugin, published_css_paths,
-};
+use super::dependency_classes::DependencyClasses;
+use super::package_json::{project_uses_tailwind, published_css_paths};
 use super::runtime_filter::relative_to_root;
 use super::tailwind_theme;
 
 mod classes;
+mod code_literals;
+mod custom_properties;
 mod cva;
+mod delta;
 mod keyframe_hints;
+mod layers;
 mod markup_scan;
 mod near_duplicates;
 mod preprocessor;
+mod reference_surface;
+mod tailwind_config;
+mod tailwind_directives;
 mod tailwind_utilities;
 mod theme_tokens;
 mod token_consumers;
 
+pub use delta::{AuditCssDeltaSlot, AuditCssDeltaState, HealthDeltaMode};
+
 use classes::*;
+use code_literals::*;
 use cva::*;
 use keyframe_hints::*;
+use layers::*;
 use markup_scan::*;
 use near_duplicates::*;
 use preprocessor::*;
+use reference_surface::*;
+use tailwind_directives::TailwindDirectives;
 use theme_tokens::*;
 use token_consumers::*;
+
+/// Scan markup source for Tailwind arbitrary-value utilities, without the
+/// values that match `tailwind_ignore_patterns` of the config.
+fn scan_tailwind_arbitrary_values(
+    source: &str,
+    config: &ResolvedConfig,
+) -> Vec<fallow_extract::tailwind::TailwindArbitraryUse> {
+    fallow_extract::tailwind::scan_tailwind_arbitrary_values(source)
+        .into_iter()
+        .filter(|usage| {
+            !config
+                .tailwind_ignore_patterns
+                .iter()
+                .any(|pattern| pattern.is_match(&usage.value))
+        })
+        .collect()
+}
 
 const MAX_REPORTED_RAW_STYLE_VALUES: usize = 200;
 
@@ -39,7 +69,7 @@ pub(super) struct HealthScanCtx<'a> {
     pub(super) ignore_set: &'a globset::GlobSet,
     pub(super) changed_files: Option<&'a rustc_hash::FxHashSet<std::path::PathBuf>>,
     pub(super) output_changed_files: Option<&'a rustc_hash::FxHashSet<std::path::PathBuf>>,
-    pub(super) ws_roots: Option<&'a [std::path::PathBuf]>,
+    pub(super) ws_roots: Option<&'a crate::workspace_scope::WorkspaceScope>,
 }
 
 /// Session-owned styling inputs that can be reused by health, audit, and future
@@ -58,20 +88,22 @@ pub(super) fn build_styling_analysis_artifacts(
 ) -> StylingAnalysisArtifacts {
     let ignore_set = super::ignore::build_ignore_set(&config.health.ignore);
     let scan_css_in_js_sources = modules_use_css_in_js(modules);
+    let (whole_scope_walk, walked_inventory) = walk_css_files(
+        files,
+        HealthScanCtx {
+            config,
+            ignore_set: &ignore_set,
+            changed_files: None,
+            output_changed_files: None,
+            ws_roots: None,
+        },
+        scan_css_in_js_sources,
+        true,
+    );
     StylingAnalysisArtifacts {
         reference_surface: css_reference_surface(files, config, &ignore_set),
-        class_inventory: css_class_inventory(files, config, &ignore_set),
-        whole_scope_walk: walk_css_files(
-            files,
-            HealthScanCtx {
-                config,
-                ignore_set: &ignore_set,
-                changed_files: None,
-                output_changed_files: None,
-                ws_roots: None,
-            },
-            scan_css_in_js_sources,
-        ),
+        class_inventory: walked_inventory.unwrap_or_default(),
+        whole_scope_walk,
     }
 }
 
@@ -105,11 +137,16 @@ struct CssTokenSets {
     border_radii: rustc_hash::FxHashSet<String>,
     line_heights: rustc_hash::FxHashSet<String>,
     defined_custom_props: rustc_hash::FxHashSet<String>,
+    property_sites: Vec<custom_properties::PropertySites>,
     referenced_custom_props: rustc_hash::FxHashSet<String>,
+    advisory_reads: rustc_hash::FxHashSet<String>,
+    advisory_read_prefixes: rustc_hash::FxHashSet<String>,
     defined_keyframes: rustc_hash::FxHashSet<String>,
     referenced_keyframes: rustc_hash::FxHashSet<String>,
     keyframes_definers: rustc_hash::FxHashMap<String, String>,
-    keyframe_referencers: rustc_hash::FxHashMap<String, String>,
+    /// The first stylesheet that references each `@keyframes` name, with the
+    /// line of the referencing rule.
+    keyframe_referencers: rustc_hash::FxHashMap<String, (String, u32)>,
     /// `@keyframes` names that a Sass/Less source defines. Only these are
     /// skipped when an animation value that the scan cannot resolve exists.
     /// Sass can name a plain CSS `@keyframes` through a variable too, but
@@ -133,13 +170,11 @@ struct CssTokenSets {
     /// Declaration-block fingerprint -> (declaration count, occurrences as
     /// `(path, line)`), for cross-file duplicate-block detection.
     declaration_blocks: rustc_hash::FxHashMap<u64, (u16, Vec<(String, u32)>)>,
-    /// `@property` registrations + cascade-layer declarations / populations for
-    /// cross-file unused-at-rule detection, with the first defining file per name.
+    /// `@property` registrations and per-stylesheet cascade-layer facts for
+    /// cross-file unused-at-rule detection.
     registered_custom_props: rustc_hash::FxHashSet<String>,
-    declared_layers: rustc_hash::FxHashSet<String>,
-    populated_layers: rustc_hash::FxHashSet<String>,
     property_registrars: rustc_hash::FxHashMap<String, String>,
-    layer_declarers: rustc_hash::FxHashMap<String, String>,
+    layers: LayerGraph,
     /// `@font-face`-declared families + referenced font families for cross-file
     /// dead-web-font detection, with the first declaring file per family.
     defined_font_faces: rustc_hash::FxHashSet<String>,
@@ -161,17 +196,24 @@ struct CssTokenSets {
     theme_var_reads: rustc_hash::FxHashSet<String>,
     /// Located `@theme`-interior `var()` reads: `(name, path, line)` per read.
     theme_var_reads_located: Vec<(String, String, u32)>,
-    /// Located regular-CSS `var()` reads: `(name, path, line)` per read.
+    /// Located regular-CSS `var()` and `@container style(...)` reads:
+    /// `(name, path, line)` per read.
     css_var_reads_located: Vec<(String, String, u32)>,
     /// Located class-shaped tokens inside `@apply` bodies: `(token, path, line)`.
     apply_uses_located: Vec<(String, String, u32)>,
-    /// `true` when any analyzed stylesheet declares a Tailwind `@plugin`
-    /// directive: a plugin can consume theme tokens via `theme()` / `addUtilities`
-    /// invisibly to the markup / CSS / `var()` scan, so the unused-theme-token
-    /// candidate hard-abstains on plugin projects (the DI blind spot).
-    any_plugin_directive: bool,
+    /// `true` when a stylesheet has a Tailwind `@plugin`, or an `@config` file
+    /// that can read any token. The scan does not see these reads, so the
+    /// unused-theme-token candidate hard-abstains.
+    has_opaque_theme_reader: bool,
+    /// The Tailwind `@config` at-rules: the stylesheet and the path.
+    tailwind_configs: rustc_hash::FxHashSet<(String, String)>,
     /// Located raw CSS declaration values from authored structural stylesheets.
+    /// The project vocabulary reads them from every scanned file.
     raw_style_values: Vec<fallow_output::RawStyleValue>,
+    /// The raw values of the reported files, when a deep run reports only the
+    /// changed files. The raw values of the other files would use up the
+    /// report limit. `None` when the run reports every scanned file.
+    reported_raw_style_values: Option<Vec<fallow_output::RawStyleValue>>,
 }
 
 #[derive(Clone, Debug)]
@@ -207,7 +249,7 @@ impl CssTokenSets {
                         line: *line,
                     })
                     .collect();
-                occ.sort_by(|a, b| (&a.path, a.line).cmp(&(&b.path, b.line)));
+                sort_rows(&mut occ, |a, b| (&a.path, a.line).cmp(&(&b.path, b.line)));
                 CssDuplicateBlock {
                     declaration_count: *declaration_count,
                     occurrence_count,
@@ -219,7 +261,7 @@ impl CssTokenSets {
             .collect();
         // Highest-savings groups first; tie-break on the first occurrence path for
         // deterministic output.
-        groups.sort_by(|a, b| {
+        sort_rows(&mut groups, |a, b| {
             b.estimated_savings
                 .cmp(&a.estimated_savings)
                 .then_with(|| occurrence_sort_key(a).cmp(&occurrence_sort_key(b)))
@@ -238,7 +280,7 @@ impl CssTokenSets {
         self.record_custom_properties(analytics, rel);
         self.record_keyframes(analytics, rel);
         self.record_declaration_blocks(analytics, rel);
-        self.record_font_faces_and_layers(analytics, rel);
+        self.record_font_faces(analytics, rel);
         self.record_raw_style_values(analytics, rel);
     }
 
@@ -254,38 +296,16 @@ impl CssTokenSets {
             .extend(analytics.line_heights.iter().cloned());
     }
 
-    fn record_custom_properties(
-        &mut self,
-        analytics: &fallow_types::extract::CssAnalytics,
-        rel: &str,
-    ) {
-        self.defined_custom_props
-            .extend(analytics.defined_custom_properties.iter().cloned());
-        for token in &analytics.custom_property_definitions {
-            self.custom_property_definers
-                .entry(token.name.clone())
-                .or_insert_with(|| ThemeTokenDefinition {
-                    path: rel.to_owned(),
-                    line: token.line,
-                    value: token.value.clone(),
-                });
-        }
-        self.referenced_custom_props
-            .extend(analytics.referenced_custom_properties.iter().cloned());
-        for name in &analytics.registered_custom_properties {
-            self.registered_custom_props.insert(name.clone());
-            self.property_registrars
-                .entry(name.clone())
-                .or_insert_with(|| rel.to_owned());
-        }
-    }
-
     fn record_keyframes(&mut self, analytics: &fallow_types::extract::CssAnalytics, rel: &str) {
         for keyframes in &analytics.referenced_keyframes {
             self.referenced_keyframes.insert(keyframes.clone());
+            let line = analytics
+                .keyframe_reference_lines
+                .binary_search_by(|(name, _)| name.as_str().cmp(keyframes))
+                .map_or(0, |index| analytics.keyframe_reference_lines[index].1);
             self.keyframe_referencers
                 .entry(keyframes.clone())
-                .or_insert_with(|| rel.to_owned());
+                .or_insert_with(|| (rel.to_owned(), line));
         }
         for keyframes in &analytics.defined_keyframes {
             self.defined_keyframes.insert(keyframes.clone());
@@ -345,11 +365,7 @@ impl CssTokenSets {
         }
     }
 
-    fn record_font_faces_and_layers(
-        &mut self,
-        analytics: &fallow_types::extract::CssAnalytics,
-        rel: &str,
-    ) {
+    fn record_font_faces(&mut self, analytics: &fallow_types::extract::CssAnalytics, rel: &str) {
         for family in &analytics.referenced_font_families {
             self.referenced_font_families.insert(family.clone());
         }
@@ -359,15 +375,6 @@ impl CssTokenSets {
                 .entry(family.clone())
                 .or_insert_with(|| rel.to_owned());
         }
-        for name in &analytics.populated_layers {
-            self.populated_layers.insert(name.clone());
-        }
-        for name in &analytics.declared_layers {
-            self.declared_layers.insert(name.clone());
-            self.layer_declarers
-                .entry(name.clone())
-                .or_insert_with(|| rel.to_owned());
-        }
     }
 
     fn record_raw_style_values(
@@ -375,31 +382,27 @@ impl CssTokenSets {
         analytics: &fallow_types::extract::CssAnalytics,
         rel: &str,
     ) {
-        for raw in &analytics.raw_style_values {
-            if self.raw_style_values.len() >= MAX_REPORTED_RAW_STYLE_VALUES {
-                break;
-            }
-            self.raw_style_values.push(fallow_output::RawStyleValue {
-                axis: raw.axis.clone(),
-                property: raw.property.clone(),
-                value: raw.value.clone(),
-                path: rel.to_owned(),
-                line: raw.line,
-                nearest_token: None,
-                actions: vec![fallow_output::CssCandidateAction::replace_raw_style_value(
-                    &raw.axis, &raw.value,
-                )],
-            });
+        push_raw_style_values(&mut self.raw_style_values, analytics, rel);
+    }
+
+    /// Add the raw values of a file that the run reports.
+    fn record_reported_raw_style_values(
+        &mut self,
+        analytics: &fallow_types::extract::CssAnalytics,
+        rel: &str,
+    ) {
+        if let Some(values) = &mut self.reported_raw_style_values {
+            push_raw_style_values(values, analytics, rel);
         }
     }
 
-    /// Fold one stylesheet's Tailwind v4 `@theme` tokens, `@apply` body tokens,
-    /// and `@theme`-interior `var()` reads into the project-wide sets (the inputs
-    /// to the unused-theme-token candidate). `scan_stylesheet_tokens` masks the
-    /// source once, and only when it has a `@theme`, `@apply` or `var(`, so this
-    /// is near-free for non-Tailwind stylesheets.
-    fn record_theme(&mut self, source: &str, rel: &str) {
-        let tokens = crate::css::scan_stylesheet_tokens(source);
+    /// Fold one stylesheet's scanned Tailwind v4 `@theme` tokens, `@apply` body
+    /// tokens, and `var()` reads into the project-wide sets.
+    fn record_stylesheet_tokens(
+        &mut self,
+        tokens: fallow_extract::css::StylesheetTokens,
+        rel: &str,
+    ) {
         let scan = tokens.theme;
         for token in scan.tokens {
             self.theme_token_definers
@@ -433,9 +436,7 @@ impl CssTokenSets {
                 .into_iter()
                 .map(|(name, line)| (name, rel.to_owned(), line)),
         );
-        if source.contains("@plugin") {
-            self.any_plugin_directive = true;
-        }
+        self.has_opaque_theme_reader |= tokens.has_plugin_directive;
     }
 
     /// Group unused CSS at-rule entities: `@property` registrations never read
@@ -443,6 +444,7 @@ impl CssTokenSets {
     /// summary counts and returns the located list sorted by (kind, path, name).
     fn group_unused_at_rules(
         &self,
+        layer_inputs: LayerResolutionInputs<'_>,
         summary: &mut fallow_output::CssAnalyticsSummary,
     ) -> Vec<fallow_output::UnusedAtRule> {
         use fallow_output::{CssCandidateAction, UnusedAtRule, UnusedAtRuleKind};
@@ -468,19 +470,22 @@ impl CssTokenSets {
         }
         summary.unused_property_registrations = saturate_len(out.len());
         let property_count = out.len();
-        for name in self.declared_layers.difference(&self.populated_layers) {
+        for (name, path) in self.layers.resolve_unused_layers(layer_inputs) {
+            let actions = vec![CssCandidateAction::verify_unused_at_rule(
+                UnusedAtRuleKind::Layer,
+                &name,
+            )];
             out.push(UnusedAtRule {
                 kind: UnusedAtRuleKind::Layer,
-                name: name.clone(),
-                path: self.layer_declarers.get(name).cloned().unwrap_or_default(),
-                actions: vec![CssCandidateAction::verify_unused_at_rule(
-                    UnusedAtRuleKind::Layer,
-                    name,
-                )],
+                name,
+                path,
+                actions,
             });
         }
         summary.unused_layers = saturate_len(out.len() - property_count);
-        out.sort_by(|a, b| (a.kind as u8, &a.path, &a.name).cmp(&(b.kind as u8, &b.path, &b.name)));
+        sort_rows(&mut out, |a, b| {
+            (a.kind as u8, &a.path, &a.name).cmp(&(b.kind as u8, &b.path, &b.name))
+        });
         out
     }
 
@@ -504,20 +509,7 @@ impl CssTokenSets {
         summary.unique_box_shadows = saturate_len(self.box_shadows.len());
         summary.unique_border_radii = saturate_len(self.border_radii.len());
         summary.unique_line_heights = saturate_len(self.line_heights.len());
-        summary.custom_properties_defined = saturate_len(self.defined_custom_props.len());
-        summary.custom_properties_unreferenced = saturate_len(
-            self.defined_custom_props
-                .difference(&self.referenced_custom_props)
-                .count(),
-        );
-        // Count-only (per panel review): a var() referenced but defined in no
-        // stylesheet is dominated by JS-set design tokens, so locating these
-        // would be net-noise. The count is an architecture signal.
-        summary.custom_properties_undefined = saturate_len(
-            self.referenced_custom_props
-                .difference(&self.defined_custom_props)
-                .count(),
-        );
+        self.summarize_custom_properties(summary);
         summary.keyframes_defined = saturate_len(self.defined_keyframes.len());
         summary.keyframes_unchecked = saturate_len(unchecked_keyframes.len());
         let covered_keyframes: rustc_hash::FxHashSet<String> = referenced_keyframes
@@ -544,10 +536,11 @@ impl CssTokenSets {
             &self.keyframe_referencers,
         )
         .into_iter()
-        .map(|(name, path)| UndefinedKeyframes {
+        .map(|(name, (path, line))| UndefinedKeyframes {
             actions: vec![CssCandidateAction::verify_undefined_keyframe(&name)],
             name,
             path,
+            line,
         })
         .collect();
         (unreferenced_keyframes, undefined_keyframes)
@@ -604,7 +597,9 @@ impl CssTokenSets {
                 family: family.clone(),
             })
             .collect();
-        out.sort_by(|a, b| (&a.path, &a.family).cmp(&(&b.path, &b.family)));
+        sort_rows(&mut out, |a, b| {
+            (&a.path, &a.family).cmp(&(&b.path, &b.family))
+        });
         summary.unused_font_faces = saturate_len(out.len());
         out
     }
@@ -643,7 +638,7 @@ impl CssTokenSets {
             })
             .collect();
         // Dominant unit first; tie-break on the unit name for deterministic output.
-        notations.sort_by(|a, b| {
+        sort_rows(&mut notations, |a, b| {
             b.count
                 .cmp(&a.count)
                 .then_with(|| a.notation.cmp(&b.notation))
@@ -703,15 +698,15 @@ fn classify_font_size_unit(value: &str) -> Option<&'static str> {
     }
 }
 
-/// Build the sorted `(name, path)` set difference `present - absent`, locating
-/// each surviving name via `locator` (empty path when absent). Sorted by
-/// `(path, name)` for deterministic output.
-fn locate_keyframe_diff(
+/// Build the sorted `(name, location)` set difference `present - absent`,
+/// locating each surviving name via `locator` (the default location when
+/// absent). Sorted by `(location, name)` for deterministic output.
+fn locate_keyframe_diff<L: Clone + Default + Ord>(
     present: &rustc_hash::FxHashSet<String>,
     absent: &rustc_hash::FxHashSet<String>,
-    locator: &rustc_hash::FxHashMap<String, String>,
-) -> Vec<(String, String)> {
-    let mut out: Vec<(String, String)> = present
+    locator: &rustc_hash::FxHashMap<String, L>,
+) -> Vec<(String, L)> {
+    let mut out: Vec<(String, L)> = present
         .difference(absent)
         .map(|name| (name.clone(), locator.get(name).cloned().unwrap_or_default()))
         .collect();
@@ -720,6 +715,29 @@ fn locate_keyframe_diff(
 }
 
 /// Saturating `usize -> u32` for token counts.
+/// Add the raw values of one stylesheet to `values`, up to
+/// [`MAX_REPORTED_RAW_STYLE_VALUES`].
+fn push_raw_style_values(
+    values: &mut Vec<fallow_output::RawStyleValue>,
+    analytics: &fallow_types::extract::CssAnalytics,
+    rel: &str,
+) {
+    let room = MAX_REPORTED_RAW_STYLE_VALUES.saturating_sub(values.len());
+    values.extend(analytics.raw_style_values.iter().take(room).map(|raw| {
+        fallow_output::RawStyleValue {
+            axis: raw.axis.clone(),
+            property: raw.property.clone(),
+            value: raw.value.clone(),
+            path: rel.to_owned(),
+            line: raw.line,
+            nearest_token: None,
+            actions: vec![fallow_output::CssCandidateAction::replace_raw_style_value(
+                &raw.axis, &raw.value,
+            )],
+        }
+    }));
+}
+
 fn saturate_len(len: usize) -> u32 {
     u32::try_from(len).unwrap_or(u32::MAX)
 }
@@ -733,19 +751,12 @@ fn occurrence_sort_key(block: &fallow_output::CssDuplicateBlock) -> (&str, u32) 
         .map_or(("", 0), |occ| (occ.path.as_str(), occ.line))
 }
 
-/// Scan the project's markup (`.jsx` / `.tsx` / `.html` / `.astro` / `.vue` /
-/// `.svelte` / `.md` / `.mdx`) for Tailwind arbitrary-value utility tokens,
-/// honoring the same
-/// ignore / changed / workspace filters as the CSS scan. Aggregates by token
-/// (total count + first location), sets the summary counts, and returns the
-/// located list sorted by use count descending.
-/// One eligible markup file for a class-token scan: the forward-slash relative
-/// path plus source, or `None` when the file is filtered out (extension, ignore
-/// set, changed-files, workspace scope) or unreadable.
-fn read_markup_scan_source(
+/// Returns the forward-slash relative path for an eligible markup file, or
+/// `None` when extension, ignore, changed-files, or workspace filters exclude it.
+fn markup_scan_target_rel(
     file: &fallow_types::discover::DiscoveredFile,
     ctx: HealthScanCtx<'_>,
-) -> Option<(String, String)> {
+) -> Option<String> {
     let HealthScanCtx {
         config,
         ignore_set,
@@ -769,42 +780,71 @@ fn read_markup_scan_source(
         return None;
     }
     if let Some(roots) = ws_roots
-        && !roots.iter().any(|root| path.starts_with(root))
+        && !roots.contains(path)
     {
         return None;
     }
-    let source = std::fs::read_to_string(path).ok()?;
-    let rel = relative.to_string_lossy().replace('\\', "/");
-    Some((rel, source))
+    Some(relative.to_string_lossy().replace('\\', "/"))
 }
 
-fn scan_markup_tailwind_arbitrary_values(
-    files: &[fallow_types::discover::DiscoveredFile],
-    ctx: HealthScanCtx<'_>,
+/// The uses of one Tailwind arbitrary value across the markup files.
+struct ArbitraryValueUses {
+    count: u32,
+    path: String,
+    line: u32,
+    /// Whether `path` is a file that the report shows.
+    reported: bool,
+    /// Every file that uses the value.
+    use_paths: Vec<String>,
+}
+
+#[derive(Clone)]
+struct TailwindFileHits {
+    file_idx: usize,
+    rel: String,
+    reported: bool,
+    uses: Vec<fallow_extract::tailwind::TailwindArbitraryUse>,
+}
+
+fn finalize_tailwind_arbitrary_values(
+    mut hits: Vec<TailwindFileHits>,
     summary: &mut fallow_output::CssAnalyticsSummary,
 ) -> Vec<fallow_output::TailwindArbitraryValue> {
-    let HealthScanCtx { config, .. } = ctx;
-
     use fallow_output::TailwindArbitraryValue;
 
-    if !project_uses_tailwind(&config.root) {
+    if hits.is_empty() {
         return Vec::new();
     }
-    // token -> (total count, first path, first line). First-seen wins for the
-    // location; files are path-sorted, so the first occurrence is deterministic.
-    let mut agg: rustc_hash::FxHashMap<String, (u32, String, u32)> =
+    // Sort by file index so first-occurrence tie-breaking matches file discovery order.
+    hits.sort_unstable_by_key(|hit| hit.file_idx);
+    let mut agg: rustc_hash::FxHashMap<String, ArbitraryValueUses> =
         rustc_hash::FxHashMap::default();
     let mut total_uses: u32 = 0;
-    for file in files {
-        let Some((rel, source)) = read_markup_scan_source(file, ctx) else {
-            continue;
-        };
-        for arb in crate::css::scan_tailwind_arbitrary_values(&source) {
+    for TailwindFileHits {
+        rel,
+        reported,
+        uses,
+        ..
+    } in hits
+    {
+        for arb in uses {
             total_uses = total_uses.saturating_add(1);
-            let entry = agg
-                .entry(arb.value)
-                .or_insert_with(|| (0, rel.clone(), arb.line));
-            entry.0 = entry.0.saturating_add(1);
+            let entry = agg.entry(arb.value).or_insert_with(|| ArbitraryValueUses {
+                count: 0,
+                path: rel.clone(),
+                line: arb.line,
+                reported,
+                use_paths: Vec::new(),
+            });
+            entry.count = entry.count.saturating_add(1);
+            if entry.use_paths.last() != Some(&rel) {
+                entry.use_paths.push(rel.clone());
+            }
+            if reported && !entry.reported {
+                entry.path.clone_from(&rel);
+                entry.line = arb.line;
+                entry.reported = true;
+            }
         }
     }
 
@@ -812,17 +852,24 @@ fn scan_markup_tailwind_arbitrary_values(
     summary.tailwind_arbitrary_value_uses = total_uses;
     let mut out: Vec<TailwindArbitraryValue> = agg
         .into_iter()
-        .map(|(value, (count, path, line))| TailwindArbitraryValue {
-            actions: vec![fallow_output::CssCandidateAction::replace_arbitrary_value(
-                &value,
-            )],
-            value,
-            count,
-            path,
-            line,
+        .map(|(value, mut uses)| {
+            uses.use_paths.sort_unstable();
+            uses.use_paths.dedup();
+            TailwindArbitraryValue {
+                actions: vec![fallow_output::CssCandidateAction::replace_arbitrary_value(
+                    &value,
+                )],
+                value,
+                count: uses.count,
+                path: uses.path,
+                line: uses.line,
+                use_paths: uses.use_paths,
+            }
         })
         .collect();
-    out.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.value.cmp(&b.value)));
+    sort_rows(&mut out, |a, b| {
+        b.count.cmp(&a.count).then_with(|| a.value.cmp(&b.value))
+    });
     out
 }
 
@@ -853,6 +900,8 @@ struct CssWalkAccum {
     file_reports: Vec<fallow_output::CssFileAnalytics>,
     summary: fallow_output::CssAnalyticsSummary,
     scoped_unused: Vec<fallow_output::ScopedUnusedClasses>,
+    scoped_unused_definitions:
+        rustc_hash::FxHashMap<String, Vec<fallow_extract::sfc_css::ScopedUnusedClass>>,
     tokens: CssTokenSets,
     scoring: CssGradeScoring,
 }
@@ -875,21 +924,27 @@ impl CssReportWalk<'_> {
         summary: fallow_output::CssAnalyticsSummary,
         raw_style_values: Vec<fallow_output::RawStyleValue>,
     ) -> CssReportOutput {
-        let (file_reports, scoped_unused) = match self {
-            Self::Cached(walk) => (walk.file_reports.clone(), walk.scoped_unused.clone()),
+        let (file_reports, scoped_unused, scoped_unused_definitions) = match self {
+            Self::Cached(walk) => (
+                walk.file_reports.clone(),
+                walk.scoped_unused.clone(),
+                walk.scoped_unused_definitions.clone(),
+            ),
             Self::Fresh(walk) => {
                 let CssWalkAccum {
                     file_reports,
                     scoped_unused,
+                    scoped_unused_definitions,
                     ..
                 } = *walk;
-                (file_reports, scoped_unused)
+                (file_reports, scoped_unused, scoped_unused_definitions)
             }
         };
         CssReportOutput {
             file_reports,
             summary,
             scoped_unused,
+            scoped_unused_definitions,
             raw_style_values,
         }
     }
@@ -899,6 +954,8 @@ struct CssReportOutput {
     file_reports: Vec<fallow_output::CssFileAnalytics>,
     summary: fallow_output::CssAnalyticsSummary,
     scoped_unused: Vec<fallow_output::ScopedUnusedClasses>,
+    scoped_unused_definitions:
+        rustc_hash::FxHashMap<String, Vec<fallow_extract::sfc_css::ScopedUnusedClass>>,
     raw_style_values: Vec<fallow_output::RawStyleValue>,
 }
 
@@ -927,6 +984,7 @@ impl CssGradeScoring {
 /// The finalized whole-project token metrics (keyframes, duplicate blocks, unused
 /// at-rules, font-size unit mix, unused font faces) derived after the file walk.
 struct CssTokenMetrics {
+    unreferenced_custom_properties: Vec<fallow_output::UnreferencedCustomProperty>,
     unreferenced_keyframes: Vec<fallow_output::UnreferencedKeyframes>,
     undefined_keyframes: Vec<fallow_output::UndefinedKeyframes>,
     duplicate_declaration_blocks: Vec<fallow_output::CssDuplicateBlock>,
@@ -935,182 +993,337 @@ struct CssTokenMetrics {
     unused_font_faces: Vec<fallow_output::UnusedFontFace>,
 }
 
-/// CSS analytics plus internal-only inputs for the styling-health grade.
+/// CSS analytics plus internal-only inputs for the styling-health grade and
+/// per-class scoped suppression filtering.
 pub(super) struct CssAnalyticsComputation {
     pub(super) report: fallow_output::CssAnalyticsReport,
     pub(super) scoring_inputs: super::styling_score::StylingScoringInputs,
+    pub(super) scoped_unused_definitions:
+        rustc_hash::FxHashMap<String, Vec<fallow_extract::sfc_css::ScopedUnusedClass>>,
 }
 
-/// Walk every in-scope stylesheet / SFC, accumulating structural metrics, the
-/// project token sets, and scoped SFC unused-class findings.
+struct ParsedCssItem {
+    panda_layers: Vec<String>,
+    analytics: fallow_types::extract::CssAnalytics,
+    stylesheet_tokens: Vec<fallow_extract::css::StylesheetTokens>,
+    policy: GradePolicy,
+    report_notable: bool,
+    from_preprocessor: bool,
+}
+
+#[derive(Default)]
+struct ParsedCssFile {
+    rel: String,
+    reported: bool,
+    scoped_unused: Option<fallow_extract::sfc_css::ScopedUnusedClasses>,
+    keyframe_hints: Option<KeyframeHints>,
+    preprocessor_properties: custom_properties::PreprocessorPropertyReads,
+    property_sites: Vec<(String, u32)>,
+    tailwind_directives: TailwindDirectives,
+    items: Vec<ParsedCssItem>,
+    class_inventory: Option<FileClassInventory>,
+}
+
+fn parse_css_file(
+    file: &fallow_types::discover::DiscoveredFile,
+    ctx: HealthScanCtx<'_>,
+    scan_css_in_js_sources: bool,
+    collect_class_inventory: bool,
+    source_overrides: Option<&rustc_hash::FxHashMap<std::path::PathBuf, String>>,
+) -> Option<ParsedCssFile> {
+    let css_target = css_report_scan_target(file, ctx)
+        .filter(|(_, kind)| *kind != CssScanKind::CssInJs || scan_css_in_js_sources);
+    let inv_target = collect_class_inventory
+        .then(|| class_inventory_target(file, ctx.config, ctx.ignore_set))
+        .flatten();
+    if css_target.is_none() && inv_target.is_none() {
+        return None;
+    }
+
+    let source = source_overrides
+        .and_then(|map| map.get(&file.path).cloned())
+        .or_else(|| std::fs::read_to_string(&file.path).ok());
+    let class_inventory = inv_target.map(|(relative, target)| {
+        scan_file_class_inventory_source(relative, target, source.as_deref())
+    });
+
+    let (Some((relative, kind)), Some(source)) = (css_target, source) else {
+        return class_inventory.map(|inv| ParsedCssFile {
+            class_inventory: Some(inv),
+            ..ParsedCssFile::default()
+        });
+    };
+
+    let scoped_unused = (kind == CssScanKind::Sfc)
+        .then(|| fallow_extract::sfc_css::scoped_unused_classes_at(&source))
+        .flatten();
+    let preprocessor_source = preprocessor_source_of(&source, kind);
+    let keyframe_hints = preprocessor_source
+        .as_deref()
+        .map(preprocessor_keyframe_hints);
+    let mut properties = preprocessor_source
+        .as_deref()
+        .map_or_default(custom_properties::PreprocessorProperties::scan);
+    if kind == CssScanKind::Sfc {
+        properties
+            .reads
+            .extend_reads(custom_properties::sfc_extra_property_reads(&source));
+    }
+    let rel = relative.to_string_lossy().replace('\\', "/");
+    let reported = ctx
+        .output_changed_files
+        .is_none_or(|changed| css_output_path_in_changed_scope(&rel, ctx.config, changed));
+    let mut property_sites = Vec::new();
+    let mut items = Vec::new();
+    for item in css_report_scan_items(&source, &file.path, kind) {
+        let Some((mut analytics, stylesheet_tokens)) = parse_css_scan_item_analytics(&item) else {
+            continue;
+        };
+        if item.from_preprocessor {
+            properties.relocate(&mut analytics);
+        }
+        // A partial scan cannot rule out reads in files outside its scope.
+        if reported && ctx.changed_files.is_none() && ctx.ws_roots.is_none() {
+            property_sites.append(&mut analytics.custom_property_locations);
+        }
+        let panda_layers =
+            panda_layer_markers(&ctx.config.root, &file.path, &item.source, &analytics);
+        items.push(ParsedCssItem {
+            panda_layers,
+            analytics,
+            stylesheet_tokens,
+            policy: item.policy,
+            report_notable: item.report_notable,
+            from_preprocessor: item.from_preprocessor,
+        });
+    }
+    Some(ParsedCssFile {
+        rel,
+        reported,
+        scoped_unused,
+        keyframe_hints,
+        preprocessor_properties: properties.reads,
+        property_sites,
+        tailwind_directives: TailwindDirectives::of_file(&source, kind),
+        items,
+        class_inventory,
+    })
+}
+
+fn fold_parsed_css_file(parsed: ParsedCssFile, accum: &mut CssWalkAccum) {
+    if let Some(found) = parsed.scoped_unused {
+        let classes = found.classes;
+        accum.summary.scoped_unused_classes = accum
+            .summary
+            .scoped_unused_classes
+            .saturating_add(u32::try_from(classes.len()).unwrap_or(u32::MAX));
+        accum
+            .scoped_unused
+            .push(fallow_output::ScopedUnusedClasses {
+                path: parsed.rel.clone(),
+                line: found.line,
+                classes,
+                actions: vec![fallow_output::CssCandidateAction::verify_scoped_classes()],
+            });
+        accum
+            .scoped_unused_definitions
+            .insert(parsed.rel.clone(), found.definitions);
+    }
+    if let Some(hints) = parsed.keyframe_hints {
+        accum.tokens.record_keyframe_hints(hints);
+    }
+    accum.tokens.record_preprocessor_properties(
+        parsed.preprocessor_properties,
+        &parsed.rel,
+        parsed.property_sites,
+    );
+    accum
+        .tokens
+        .record_tailwind_directives(parsed.tailwind_directives, &parsed.rel);
+    let mut file_had_sheet = false;
+    for mut item in parsed.items {
+        file_had_sheet = true;
+        for sheet_tokens in item.stylesheet_tokens {
+            accum
+                .tokens
+                .record_stylesheet_tokens(sheet_tokens, &parsed.rel);
+        }
+        record_css_analytics_summary(&mut accum.summary, &item.analytics);
+        accum
+            .tokens
+            .layers
+            .record(&item.analytics, &parsed.rel, &item.panda_layers);
+        if item.from_preprocessor {
+            accum
+                .tokens
+                .preprocessor_keyframes
+                .extend(item.analytics.defined_keyframes.iter().cloned());
+        }
+        match item.policy {
+            GradePolicy::Atomic => {
+                item.analytics.declaration_blocks.clear();
+                item.analytics.raw_style_values.clear();
+                accum.tokens.record(&item.analytics, &parsed.rel);
+                accum.scoring.atomic_declarations = accum
+                    .scoring
+                    .atomic_declarations
+                    .saturating_add(item.analytics.total_declarations);
+            }
+            GradePolicy::Structural | GradePolicy::StructuralNoDedup => {
+                if item.policy == GradePolicy::StructuralNoDedup {
+                    item.analytics.declaration_blocks.clear();
+                }
+                accum.tokens.record(&item.analytics, &parsed.rel);
+                if parsed.reported {
+                    accum
+                        .tokens
+                        .record_reported_raw_style_values(&item.analytics, &parsed.rel);
+                }
+                accum.scoring.add_non_atomic(&item.analytics);
+                if item.report_notable && !item.analytics.notable_rules.is_empty() {
+                    accum.file_reports.push(fallow_output::CssFileAnalytics {
+                        path: parsed.rel.clone(),
+                        analytics: item.analytics,
+                    });
+                }
+            }
+        }
+    }
+    if file_had_sheet {
+        accum.summary.files_analyzed = accum.summary.files_analyzed.saturating_add(1);
+    }
+}
+
+/// Walk every in-scope stylesheet and SFC in parallel, then fold per-file
+/// results in deterministic file order. When `collect_class_inventory` is true,
+/// extracts the project-wide class inventory during the same file read.
 fn walk_css_files(
     files: &[fallow_types::discover::DiscoveredFile],
     ctx: HealthScanCtx<'_>,
     scan_css_in_js_sources: bool,
-) -> CssWalkAccum {
-    use fallow_output::{CssAnalyticsSummary, ScopedUnusedClasses};
-
-    let mut file_reports = Vec::new();
-    let mut summary = CssAnalyticsSummary::default();
-    let mut scoped_unused: Vec<ScopedUnusedClasses> = Vec::new();
-    // Project-wide design-token + custom-property + @keyframes accumulator,
-    // unioned across every analyzed stylesheet (including ones with no notable
-    // rule, which are not listed individually), finalized after the walk.
-    let mut tokens = CssTokenSets::default();
-    let mut scoring = CssGradeScoring::default();
-    for file in files {
-        let Some((relative, kind)) = css_report_scan_target(file, ctx) else {
-            continue;
-        };
-        if kind == CssScanKind::CssInJs && !scan_css_in_js_sources {
-            continue;
-        }
-        let Ok(source) = std::fs::read_to_string(&file.path) else {
-            continue;
-        };
-
-        if kind == CssScanKind::Sfc {
-            record_scoped_unused_classes(&source, relative, &mut summary, &mut scoped_unused);
-        }
-        if let Some(preprocessor_source) = preprocessor_source_of(&source, kind) {
-            tokens.record_keyframe_hints(preprocessor_keyframe_hints(&preprocessor_source));
-        }
-
-        let rel = relative.to_string_lossy().replace('\\', "/");
-        let mut file_had_sheet = false;
-        for item in css_report_scan_items(&source, &file.path, kind) {
-            file_had_sheet |= record_css_scan_item(
-                &item,
-                &rel,
-                &mut file_reports,
-                &mut summary,
-                &mut tokens,
-                &mut scoring,
-            );
-        }
-        if file_had_sheet {
-            summary.files_analyzed = summary.files_analyzed.saturating_add(1);
-        }
-    }
-
-    CssWalkAccum {
-        file_reports,
-        summary,
-        scoped_unused,
-        tokens,
-        scoring,
-    }
+    collect_class_inventory: bool,
+) -> (CssWalkAccum, Option<CssClassInventory>) {
+    walk_css_files_with_overrides(
+        files,
+        ctx,
+        scan_css_in_js_sources,
+        collect_class_inventory,
+        None,
+    )
 }
 
-fn record_css_scan_item(
-    item: &CssScanItem<'_>,
-    rel: &str,
-    file_reports: &mut Vec<fallow_output::CssFileAnalytics>,
-    summary: &mut fallow_output::CssAnalyticsSummary,
-    tokens: &mut CssTokenSets,
-    scoring: &mut CssGradeScoring,
-) -> bool {
-    let Some(mut analytics) = crate::css::compute_css_analytics(&item.source) else {
-        return false;
+fn walk_css_files_with_overrides(
+    files: &[fallow_types::discover::DiscoveredFile],
+    ctx: HealthScanCtx<'_>,
+    scan_css_in_js_sources: bool,
+    collect_class_inventory: bool,
+    source_overrides: Option<&rustc_hash::FxHashMap<std::path::PathBuf, String>>,
+) -> (CssWalkAccum, Option<CssClassInventory>) {
+    let parsed_files: Vec<ParsedCssFile> = files
+        .par_iter()
+        .filter_map(|file| {
+            parse_css_file(
+                file,
+                ctx,
+                scan_css_in_js_sources,
+                collect_class_inventory,
+                source_overrides,
+            )
+        })
+        .collect();
+
+    let mut accum = CssWalkAccum {
+        file_reports: Vec::new(),
+        summary: fallow_output::CssAnalyticsSummary::default(),
+        scoped_unused: Vec::new(),
+        scoped_unused_definitions: rustc_hash::FxHashMap::default(),
+        tokens: CssTokenSets {
+            reported_raw_style_values: ctx.output_changed_files.map(|_| Vec::new()),
+            ..CssTokenSets::default()
+        },
+        scoring: CssGradeScoring::default(),
     };
-    tokens.record_theme(item.source.as_ref(), rel);
-    for layer in &item.layers {
-        if let Some(layer_analytics) = crate::css::compute_css_analytics(layer) {
-            merge_css_analytics(&mut analytics, layer_analytics);
+    let mut class_inventory = collect_class_inventory.then(CssClassInventory::default);
+    for mut parsed in parsed_files {
+        if let (Some(item), Some(inv)) = (parsed.class_inventory.take(), class_inventory.as_mut()) {
+            fold_file_class_inventory(item, inv);
         }
-        tokens.record_theme(layer, rel);
+        fold_parsed_css_file(parsed, &mut accum);
     }
-    record_css_analytics_summary(summary, &analytics);
-    if item.from_preprocessor {
-        tokens
-            .preprocessor_keyframes
-            .extend(analytics.defined_keyframes.iter().cloned());
-    }
-
-    match item.policy {
-        GradePolicy::Atomic => {
-            analytics.declaration_blocks.clear();
-            analytics.raw_style_values.clear();
-            tokens.record(&analytics, rel);
-            scoring.atomic_declarations = scoring
-                .atomic_declarations
-                .saturating_add(analytics.total_declarations);
-        }
-        GradePolicy::Structural | GradePolicy::StructuralNoDedup => {
-            if item.policy == GradePolicy::StructuralNoDedup {
-                analytics.declaration_blocks.clear();
-            }
-            tokens.record(&analytics, rel);
-            scoring.add_non_atomic(&analytics);
-            if item.report_notable && !analytics.notable_rules.is_empty() {
-                file_reports.push(fallow_output::CssFileAnalytics {
-                    path: rel.to_owned(),
-                    analytics,
-                });
-            }
-        }
-    }
-
-    true
+    accum.tokens.record_tailwind_configs(&ctx.config.root);
+    (accum, class_inventory)
 }
 
-/// Credit Tailwind-markup-applied keyframes, then finalize the whole-project
-/// token metrics and prune unused `@font-face` families referenced elsewhere.
-fn finalize_css_token_metrics(
+struct PreparedTokenMetrics {
+    referenced_keyframes: rustc_hash::FxHashSet<String>,
+    opaque_reference: bool,
+    unused_font_faces: Vec<fallow_output::UnusedFontFace>,
+}
+
+/// Collect initial keyframe and `@font-face` sets before the fused source scan.
+///
+/// Preprocessor hints and markup references credit only `@keyframes` names that
+/// a stylesheet defines, so a stray `animate-*` utility or mixin argument never
+/// produces a false `undefined_keyframes` entry.
+fn prepare_css_token_metrics(
     tokens: &CssTokenSets,
     summary: &mut fallow_output::CssAnalyticsSummary,
-    files: &[fallow_types::discover::DiscoveredFile],
-    config: &ResolvedConfig,
-    ignore_set: &globset::GlobSet,
-) -> CssTokenMetrics {
-    // Credit @keyframes applied via Tailwind markup (`animate-[name_...]` /
-    // `animate-name`) and named in Sass/Less source that the lowering drops
-    // (`@include animate(spin)`, `%pulse { animation-name: pulsate; }`), not
-    // just CSS `animation:` declarations, before the unreferenced diff.
-    // Filtered to actually-defined keyframes so a stray `animate-*` suffix or
-    // a mixin argument never manufactures a false `undefined_keyframes`.
+) -> PreparedTokenMetrics {
     let mut referenced_keyframes = tokens.referenced_keyframes.clone();
     let (preprocessor_names, opaque_reference) = tokens.resolve_keyframe_hints();
-    for name in collect_markup_keyframe_references(files, config, ignore_set)
-        .into_iter()
-        .chain(preprocessor_names)
-    {
+    for name in preprocessor_names {
         if tokens.defined_keyframes.contains(&name) {
             referenced_keyframes.insert(name);
         }
     }
+    let unused_font_faces = tokens.unused_font_faces(summary);
+    PreparedTokenMetrics {
+        referenced_keyframes,
+        opaque_reference,
+        unused_font_faces,
+    }
+}
+
+/// Credit Tailwind-markup-applied keyframes and source-referenced font faces
+/// gathered during the fused pass, then finalize the whole-project token metrics.
+fn finalize_css_token_metrics(
+    tokens: &CssTokenSets,
+    mut prepared: PreparedTokenMetrics,
+    markup_keyframes: rustc_hash::FxHashSet<String>,
+    referenced_font_families: &rustc_hash::FxHashSet<String>,
+    layer_inputs: LayerResolutionInputs<'_>,
+    summary: &mut fallow_output::CssAnalyticsSummary,
+) -> CssTokenMetrics {
+    prepared.referenced_keyframes.extend(markup_keyframes);
     // A Sass/Less animation value that the scan cannot resolve can name any
     // `@keyframes` of a Sass/Less source, so the unreferenced check skips
     // those. A `@keyframes` block in plain CSS stays checked.
-    let unchecked_keyframes: rustc_hash::FxHashSet<String> = if opaque_reference {
+    let unchecked_keyframes: rustc_hash::FxHashSet<String> = if prepared.opaque_reference {
         tokens
             .preprocessor_keyframes
-            .difference(&referenced_keyframes)
+            .difference(&prepared.referenced_keyframes)
             .cloned()
             .collect()
     } else {
         rustc_hash::FxHashSet::default()
     };
 
-    let (unreferenced_keyframes, undefined_keyframes) =
-        tokens.finalize(&referenced_keyframes, &unchecked_keyframes, summary);
+    let (unreferenced_keyframes, undefined_keyframes) = tokens.finalize(
+        &prepared.referenced_keyframes,
+        &unchecked_keyframes,
+        summary,
+    );
     let duplicate_declaration_blocks = tokens.group_duplicate_blocks(summary);
-    let unused_at_rules = tokens.group_unused_at_rules(summary);
+    let unused_at_rules = tokens.group_unused_at_rules(layer_inputs, summary);
     let font_size_unit_mix = tokens.font_size_unit_mix(summary);
-    let mut unused_font_faces = tokens.unused_font_faces(summary);
-    // The CSS-only set difference cannot see a font family applied from
-    // JavaScript / canvas (Excalidraw) or referenced from a `.scss`/`.sass`
-    // theme the parser never reads (reveal.js). Drop any candidate whose family
-    // name appears as a substring in ANY non-CSS source file, so only a font
-    // declared and used nowhere at all survives. (Real-world smoke.)
+    let mut unused_font_faces = prepared.unused_font_faces;
     if !unused_font_faces.is_empty() {
-        let referenced =
-            font_families_referenced_in_source(&unused_font_faces, files, config, ignore_set);
-        unused_font_faces.retain(|ff| !referenced.contains(&ff.family));
+        unused_font_faces.retain(|ff| !referenced_font_families.contains(&ff.family));
         summary.unused_font_faces = saturate_len(unused_font_faces.len());
     }
 
     CssTokenMetrics {
+        unreferenced_custom_properties: tokens.unreferenced_custom_properties(),
         unreferenced_keyframes,
         undefined_keyframes,
         duplicate_declaration_blocks,
@@ -1129,24 +1342,12 @@ fn compute_css_analytics_report(
     compute_css_analytics_report_with_artifacts(files, modules, ctx, None)
 }
 
-pub(super) fn compute_css_analytics_report_with_artifacts(
+fn collect_css_in_js_definers_for_run(
     files: &[fallow_types::discover::DiscoveredFile],
     modules: &[fallow_types::extract::ModuleInfo],
-    ctx: HealthScanCtx<'_>,
-    styling_artifacts: Option<&StylingAnalysisArtifacts>,
-) -> Option<CssAnalyticsComputation> {
-    let HealthScanCtx {
-        config,
-        ignore_set,
-        changed_files,
-        output_changed_files,
-        ws_roots,
-    } = ctx;
-    let css_deep = output_changed_files.is_some();
-
-    // Collect CSS-in-JS token definers ONCE per run (parsing every candidate
-    // definer file from disk). Both the comparable-token candidate pass and the
-    // consumer blast-radius pass borrow this, instead of each recomputing it.
+    config: &ResolvedConfig,
+    source_overrides: Option<&rustc_hash::FxHashMap<std::path::PathBuf, String>>,
+) -> Option<CssInJsDefiners> {
     let has_css_in_js_definer_source = modules.iter().any(|module| {
         module.imports.iter().any(|import| {
             !import.is_type_only
@@ -1154,55 +1355,311 @@ pub(super) fn compute_css_analytics_report_with_artifacts(
                     || is_theme_provider_source(&import.source))
         })
     });
-    let css_in_js_definers = has_css_in_js_definer_source.then(|| {
+    has_css_in_js_definer_source.then(|| {
         let path_by_id: rustc_hash::FxHashMap<fallow_types::discover::FileId, &std::path::Path> =
             files.iter().map(|f| (f.id, f.path.as_path())).collect();
-        collect_css_in_js_definers(modules, &path_by_id, config)
-    });
+        collect_css_in_js_definers(modules, &path_by_id, config, source_overrides)
+    })
+}
 
-    let scan_css_in_js_sources = modules_use_css_in_js(modules);
-    let walk = css_report_walk(files, ctx, styling_artifacts, scan_css_in_js_sources);
-    let walk_ref = walk.as_ref();
-    let mut summary = walk_ref.summary.clone();
-    let mut raw_style_values = walk_ref.tokens.raw_style_values.clone();
-    let styling_token_candidates =
-        StylingTokenCandidateCache::new(&walk_ref.tokens, config, css_in_js_definers.as_ref());
+fn build_report_token_consumers(
+    input: CssInJsTokenConsumersInput<'_>,
+    mut consumers: Vec<fallow_output::TokenConsumers>,
+) -> Vec<fallow_output::TokenConsumers> {
+    consumers.extend(build_css_in_js_token_consumers(input));
+    sort_rows(&mut consumers, |a, b| {
+        a.token
+            .cmp(&b.token)
+            .then_with(|| a.definition_path.cmp(&b.definition_path))
+    });
+    consumers
+}
+
+fn build_theme_usage_plan(
+    tokens: &CssTokenSets,
+    ctx: HealthScanCtx<'_>,
+    uses_tailwind: bool,
+    published: &std::cell::OnceCell<rustc_hash::FxHashSet<String>>,
+) -> Option<ThemeUsageScanPlan> {
+    (ctx.changed_files.is_none()
+        && ctx.ws_roots.is_none()
+        && !tokens.theme_token_definers.is_empty()
+        && uses_tailwind
+        && !tokens.has_opaque_theme_reader)
+        .then(|| {
+            let published = published.get_or_init(|| published_css_paths(ctx.config));
+            ThemeUsageScanPlan::new(tokens, ctx.config, published, ctx.output_changed_files)
+        })
+}
+
+fn unresolved_keyframe_names<'a>(
+    tokens: &'a CssTokenSets,
+    referenced_keyframes: &rustc_hash::FxHashSet<String>,
+) -> rustc_hash::FxHashSet<&'a str> {
+    tokens
+        .defined_keyframes
+        .iter()
+        .filter(|name| !referenced_keyframes.contains(*name))
+        .map(String::as_str)
+        .collect()
+}
+
+fn annotated_raw_style_values(
+    tokens: &CssTokenSets,
+    styling_token_candidates: &StylingTokenCandidateCache<'_>,
+) -> Vec<fallow_output::RawStyleValue> {
+    let mut raw_style_values = tokens
+        .reported_raw_style_values
+        .clone()
+        .unwrap_or_else(|| tokens.raw_style_values.clone());
     if !raw_style_values.is_empty() {
         annotate_raw_style_value_nearest_tokens(
             &mut raw_style_values,
             styling_token_candidates.get(),
         );
     }
-    let metrics =
-        finalize_css_token_metrics(&walk_ref.tokens, &mut summary, files, config, ignore_set);
-    let candidates = scan_markup_css_candidates(&mut MarkupCssCandidateInput {
-        tokens: &walk_ref.tokens,
+    raw_style_values
+}
+
+pub(super) struct CssAnalyticsReportInput<'a> {
+    pub(super) files: &'a [fallow_types::discover::DiscoveredFile],
+    pub(super) modules: &'a [fallow_types::extract::ModuleInfo],
+    pub(super) ctx: HealthScanCtx<'a>,
+    pub(super) css_deep: bool,
+    pub(super) workspaces: Option<&'a [fallow_config::WorkspaceInfo]>,
+    pub(super) styling_artifacts: Option<&'a StylingAnalysisArtifacts>,
+    pub(super) delta_mode: Option<HealthDeltaMode<'a>>,
+}
+
+#[cfg(test)]
+fn compute_css_analytics_report_with_artifacts(
+    files: &[fallow_types::discover::DiscoveredFile],
+    modules: &[fallow_types::extract::ModuleInfo],
+    ctx: HealthScanCtx<'_>,
+    styling_artifacts: Option<&StylingAnalysisArtifacts>,
+) -> Option<CssAnalyticsComputation> {
+    compute_css_analytics_report_with_delta(CssAnalyticsReportInput {
         files,
-        css_in_js_definers: css_in_js_definers.as_ref(),
-        config,
-        ignore_set,
-        changed_files,
-        output_changed_files,
-        css_deep,
-        ws_roots,
+        modules,
+        ctx,
+        css_deep: ctx.output_changed_files.is_some(),
+        workspaces: None,
         styling_artifacts,
+        delta_mode: None,
+    })
+}
+
+pub(super) fn compute_css_analytics_report_with_delta(
+    input: CssAnalyticsReportInput<'_>,
+) -> Option<CssAnalyticsComputation> {
+    let ctx = input.ctx;
+    let early_overrides = input
+        .delta_mode
+        .as_ref()
+        .and_then(HealthDeltaMode::base_sources);
+    let css_in_js_definers =
+        collect_css_in_js_definers_for_run(input.files, input.modules, ctx.config, early_overrides);
+    let uses_tailwind = project_uses_tailwind(&ctx.config.root);
+    let published = std::cell::OnceCell::new();
+    let scan_css_in_js_sources = modules_use_css_in_js(input.modules);
+
+    let capture_only = input.css_deep || css_in_js_definers.is_some();
+    let scope = delta::DeltaScope::for_scan(ctx, scan_css_in_js_sources, capture_only);
+    let mut prepared_delta = delta::prepare_css_delta(input.delta_mode, scope);
+    let (walk, walked_class_inventory, replay_pass2) = delta::prepare_css_walk_for_delta(
+        input.files,
+        ctx,
+        input.styling_artifacts,
+        scan_css_in_js_sources,
+        &mut prepared_delta,
+    );
+    let walk_ref = walk.as_ref();
+    let mut summary = walk_ref.summary.clone();
+    let styling_token_candidates =
+        StylingTokenCandidateCache::new(&walk_ref.tokens, ctx.config, css_in_js_definers.as_ref());
+    let raw_style_values = annotated_raw_style_values(&walk_ref.tokens, &styling_token_candidates);
+    let is_replay = prepared_delta.source_overrides.is_some();
+    let (prepared_metrics, unresolved_keyframes, font_face_plan, theme_plan) =
+        prepare_markup_scan_plans(
+            &walk_ref.tokens,
+            ctx,
+            uses_tailwind,
+            &published,
+            is_replay,
+            &mut summary,
+        );
+    let markup_delta_mode = delta::build_markup_delta_mode(
+        replay_pass2,
+        &prepared_delta,
+        font_face_plan.as_ref(),
+        theme_plan.as_ref(),
+    );
+    let MarkupCssScanOutput {
+        candidates,
+        referenced_keyframes: markup_keyframes,
+        theme_utility_located,
+        captured_fused,
+    } = scan_markup_css_candidates(&mut MarkupCssCandidateInput {
+        tokens: &walk_ref.tokens,
+        files: input.files,
+        css_in_js_definers: css_in_js_definers.as_ref(),
+        config: ctx.config,
+        workspaces: input.workspaces,
+        ignore_set: ctx.ignore_set,
+        changed_files: ctx.changed_files,
+        output_changed_files: ctx.output_changed_files,
+        css_deep: input.css_deep,
+        ws_roots: ctx.ws_roots,
+        styling_artifacts: input.styling_artifacts,
+        walked_class_inventory: walked_class_inventory.as_ref(),
+        uses_tailwind,
+        published: &published,
+        unresolved_keyframes: &unresolved_keyframes,
+        font_face_plan: font_face_plan.as_ref(),
+        theme_plan: theme_plan.as_ref(),
         token_candidates: &styling_token_candidates,
         summary: &mut summary,
+        delta_mode: markup_delta_mode,
     });
-    let token_consumers = css_report_token_consumers(
-        &TokenConsumersInput {
-            tokens: &walk_ref.tokens,
-            files,
-            config,
-            ignore_set,
-            changed_files,
-            ws_roots,
-        },
+    if let (Some((_, slot)), Some(captured), Some(inv)) = (
+        prepared_delta.capture_slot,
+        captured_fused,
+        walked_class_inventory,
+    ) {
+        let empty_definers = css_in_js_definers.is_none();
+        delta::store_captured_css_delta(slot, walk_ref, inv, captured, empty_definers);
+    }
+    finalize_css_analytics_computation(CssAnalyticsFinalizeInput {
+        walk,
+        summary,
+        raw_style_values,
+        prepared_metrics,
+        markup_keyframes,
+        font_face_plan,
+        theme_plan,
+        theme_utility_located,
+        candidates,
+        files: input.files,
+        modules: input.modules,
+        config: ctx.config,
+        workspaces: input.workspaces,
+        css_in_js_definers: css_in_js_definers.as_ref(),
+        output_changed_files: ctx.output_changed_files,
+        is_replay,
+    })
+}
+
+fn prepare_markup_scan_plans<'a>(
+    tokens: &'a CssTokenSets,
+    ctx: HealthScanCtx<'_>,
+    uses_tailwind: bool,
+    published: &std::cell::OnceCell<rustc_hash::FxHashSet<String>>,
+    is_replay: bool,
+    summary: &mut fallow_output::CssAnalyticsSummary,
+) -> (
+    PreparedTokenMetrics,
+    rustc_hash::FxHashSet<&'a str>,
+    Option<FontFaceScanPlan>,
+    Option<ThemeUsageScanPlan>,
+) {
+    let prepared_metrics = prepare_css_token_metrics(tokens, summary);
+    let unresolved_keyframes =
+        unresolved_keyframe_names(tokens, &prepared_metrics.referenced_keyframes);
+    let font_face_plan = (!prepared_metrics.unused_font_faces.is_empty())
+        .then(|| FontFaceScanPlan::new(&prepared_metrics.unused_font_faces));
+    let mut theme_plan = build_theme_usage_plan(tokens, ctx, uses_tailwind, published);
+    if is_replay && let Some(plan) = theme_plan.as_mut() {
+        plan.clear_consumer_scan();
+    }
+    (
+        prepared_metrics,
+        unresolved_keyframes,
+        font_face_plan,
+        theme_plan,
+    )
+}
+
+struct CssAnalyticsFinalizeInput<'a> {
+    walk: CssReportWalk<'a>,
+    summary: fallow_output::CssAnalyticsSummary,
+    raw_style_values: Vec<fallow_output::RawStyleValue>,
+    prepared_metrics: PreparedTokenMetrics,
+    markup_keyframes: rustc_hash::FxHashSet<String>,
+    font_face_plan: Option<FontFaceScanPlan>,
+    theme_plan: Option<ThemeUsageScanPlan>,
+    theme_utility_located: Vec<(String, std::sync::Arc<str>, u32)>,
+    candidates: MarkupCssCandidates,
+    files: &'a [fallow_types::discover::DiscoveredFile],
+    modules: &'a [fallow_types::extract::ModuleInfo],
+    config: &'a ResolvedConfig,
+    workspaces: Option<&'a [fallow_config::WorkspaceInfo]>,
+    css_in_js_definers: Option<&'a CssInJsDefiners>,
+    output_changed_files: Option<&'a rustc_hash::FxHashSet<std::path::PathBuf>>,
+    is_replay: bool,
+}
+
+fn finalize_css_analytics_computation(
+    input: CssAnalyticsFinalizeInput<'_>,
+) -> Option<CssAnalyticsComputation> {
+    let CssAnalyticsFinalizeInput {
+        walk,
+        mut summary,
+        raw_style_values,
+        prepared_metrics,
+        markup_keyframes,
+        font_face_plan,
+        theme_plan,
+        theme_utility_located,
+        mut candidates,
+        files,
         modules,
-        css_in_js_definers.as_ref(),
+        config,
+        workspaces,
+        css_in_js_definers,
+        output_changed_files,
+        is_replay,
+    } = input;
+    let walk_ref = walk.as_ref();
+    let referenced_fonts = font_face_plan.map_or_default(FontFaceScanPlan::finish);
+    let metrics = finalize_css_token_metrics(
+        &walk_ref.tokens,
+        prepared_metrics,
+        markup_keyframes,
+        &referenced_fonts,
+        LayerResolutionInputs {
+            files,
+            modules,
+            config,
+        },
+        &mut summary,
     );
+    let tailwind_consumers = if let Some(plan) = theme_plan {
+        let (unused_theme_tokens, consumers) =
+            plan.finish(&walk_ref.tokens, &theme_utility_located, &mut summary);
+        candidates.unused_theme_tokens = unused_theme_tokens;
+        consumers
+    } else {
+        Vec::new()
+    };
+    let token_consumers = if is_replay {
+        Vec::new()
+    } else {
+        build_report_token_consumers(
+            CssInJsTokenConsumersInput {
+                files,
+                modules,
+                config,
+                workspaces,
+                definers: css_in_js_definers,
+                output_changed_files,
+                source_overrides: None,
+            },
+            tailwind_consumers,
+        )
+    };
     let scoring_inputs = css_report_scoring_inputs(walk_ref);
-    let output = walk.into_output(summary, raw_style_values);
+    let mut output = walk.into_output(summary, raw_style_values);
+    let scoped_unused_definitions = std::mem::take(&mut output.scoped_unused_definitions);
     let report = assemble_css_report(CssReportAssemblyInput {
         output,
         metrics,
@@ -1214,15 +1671,17 @@ pub(super) fn compute_css_analytics_report_with_artifacts(
     Some(CssAnalyticsComputation {
         report,
         scoring_inputs,
+        scoped_unused_definitions,
     })
 }
 
-fn css_report_walk<'a>(
+fn css_report_walk_with_overrides<'a>(
     files: &[fallow_types::discover::DiscoveredFile],
     ctx: HealthScanCtx<'_>,
     styling_artifacts: Option<&'a StylingAnalysisArtifacts>,
     scan_css_in_js_sources: bool,
-) -> CssReportWalk<'a> {
+    source_overrides: Option<&rustc_hash::FxHashMap<std::path::PathBuf, String>>,
+) -> (CssReportWalk<'a>, Option<CssClassInventory>) {
     let HealthScanCtx {
         changed_files,
         output_changed_files,
@@ -1230,12 +1689,24 @@ fn css_report_walk<'a>(
         ..
     } = ctx;
 
-    if let Some(artifacts) = styling_artifacts
-        .filter(|_| changed_files.is_none() && output_changed_files.is_none() && ws_roots.is_none())
+    if source_overrides.is_none()
+        && let Some(artifacts) = styling_artifacts.filter(|_| {
+            changed_files.is_none() && output_changed_files.is_none() && ws_roots.is_none()
+        })
     {
-        CssReportWalk::Cached(&artifacts.whole_scope_walk)
+        (CssReportWalk::Cached(&artifacts.whole_scope_walk), None)
     } else {
-        CssReportWalk::Fresh(Box::new(walk_css_files(files, ctx, scan_css_in_js_sources)))
+        let collect_inventory = (source_overrides.is_some() || styling_artifacts.is_none())
+            && changed_files.is_none()
+            && ws_roots.is_none();
+        let (accum, inventory) = walk_css_files_with_overrides(
+            files,
+            ctx,
+            scan_css_in_js_sources,
+            collect_inventory,
+            source_overrides,
+        );
+        (CssReportWalk::Fresh(Box::new(accum)), inventory)
     }
 }
 
@@ -1302,26 +1773,6 @@ impl<'a> StylingTokenCandidateCache<'a> {
     }
 }
 
-fn css_report_token_consumers(
-    input: &TokenConsumersInput<'_>,
-    modules: &[fallow_types::extract::ModuleInfo],
-    css_in_js_definers: Option<&CssInJsDefiners>,
-) -> Vec<fallow_output::TokenConsumers> {
-    let mut consumers = build_token_consumers(input);
-    consumers.extend(build_css_in_js_token_consumers(
-        input.files,
-        modules,
-        input.config,
-        css_in_js_definers,
-    ));
-    consumers.sort_by(|a, b| {
-        a.token
-            .cmp(&b.token)
-            .then_with(|| a.definition_path.cmp(&b.definition_path))
-    });
-    consumers
-}
-
 /// Assemble the final CSS analytics report from the walk accumulator, finalized
 /// token metrics, and markup candidates; returns `None` when nothing notable was
 /// found (no analyzed files and every candidate list empty).
@@ -1363,13 +1814,14 @@ fn assemble_css_report(
         return None;
     }
     let mut scoped_unused = output.scoped_unused;
-    scoped_unused.sort_by(|a, b| a.path.cmp(&b.path));
+    sort_rows(&mut scoped_unused, |a, b| a.path.cmp(&b.path));
     sort_raw_style_values(&mut output.raw_style_values);
     output.summary.raw_style_values = saturate_len(output.raw_style_values.len());
     Some(CssAnalyticsReport {
         files: output.file_reports,
         summary: output.summary,
         scoped_unused,
+        unreferenced_custom_properties: metrics.unreferenced_custom_properties,
         unreferenced_keyframes: metrics.unreferenced_keyframes,
         undefined_keyframes: metrics.undefined_keyframes,
         duplicate_declaration_blocks: metrics.duplicate_declaration_blocks,
@@ -1410,7 +1862,7 @@ fn css_report_is_empty(
 }
 
 fn sort_raw_style_values(values: &mut [fallow_output::RawStyleValue]) {
-    values.sort_by(|a, b| {
+    sort_rows(values, |a, b| {
         (&a.path, a.line, &a.axis, &a.property, &a.value).cmp(&(
             &b.path,
             b.line,
@@ -1461,7 +1913,7 @@ fn retain_css_metrics_changed_scope(
     metrics.duplicate_declaration_blocks.retain_mut(|block| {
         let has_scoped_occurrence = block.occurrences.iter().any(|item| in_scope(&item.path));
         if has_scoped_occurrence {
-            block.occurrences.sort_by(|a, b| {
+            sort_rows(&mut block.occurrences, |a, b| {
                 let a_out_of_scope = !in_scope(&a.path);
                 let b_out_of_scope = !in_scope(&b.path);
                 a_out_of_scope
@@ -1524,3 +1976,10 @@ fn css_output_path_in_changed_scope(
     reason = "tests use unwrap to keep token-consumer assertions concise"
 )]
 mod token_consumer_tests;
+
+#[cfg(test)]
+#[expect(
+    clippy::unwrap_used,
+    reason = "tests use unwrap to keep changed-scope assertions concise"
+)]
+mod changed_scope_tests;

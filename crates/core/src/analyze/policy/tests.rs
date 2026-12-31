@@ -2,12 +2,12 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use std::path::PathBuf;
 
 use fallow_config::{
-    ConfigOverride, EffectKind, FallowConfig, OutputFormat, PartialRulesConfig, ResolvedConfig,
-    RulePackDef, RulePackRule, RulePackRuleKind, RulesConfig, Severity,
+    ConfigGlobs, ConfigOverride, EffectKind, FallowConfig, OutputFormat, PartialRulesConfig,
+    ResolvedConfig, RulePackDef, RulePackRule, RulePackRuleKind, RulesConfig, Severity,
 };
 use fallow_types::extract::{
-    CalleeUse, ExportInfo, ExportName, ImportInfo, ImportedName, ModuleInfo, ReExportInfo,
-    RequireCallInfo, VisibilityTag,
+    CalleeUse, DynamicImportInfo, ExportInfo, ExportName, ImportInfo, ImportedName, ModuleInfo,
+    ReExportInfo, RequireCallInfo, VisibilityTag,
 };
 use fallow_types::results::{PolicyRuleKind, PolicyViolationSeverity, SuppressionOrigin};
 
@@ -17,8 +17,7 @@ use crate::resolve::ResolvedModule;
 use crate::suppress::SuppressionContext;
 
 use super::{
-    PolicyAnalysisInput, compile_rules, compile_scope_globs,
-    find_policy_violations as find_policy_violations_raw,
+    PolicyAnalysisInput, compile_rules, find_policy_violations as find_policy_violations_raw,
 };
 
 fn rule(id: &str, kind: RulePackRuleKind) -> RulePackRule {
@@ -28,9 +27,17 @@ fn rule(id: &str, kind: RulePackRuleKind) -> RulePackRule {
         callees: Vec::new(),
         specifiers: Vec::new(),
         allow_names: Vec::new(),
+        deny_names: Vec::new(),
+        match_subpaths: true,
         effects: Vec::new(),
         exports: Vec::new(),
+        factories: Vec::new(),
         allowed_files: Vec::new(),
+        unique_kinds: None,
+        strict_provenance: false,
+        no_exported_provers: None,
+        no_proof_forging: None,
+        proof_types: Vec::new(),
         proof_kinds: Vec::new(),
         ignore_type_only: false,
         files: Vec::new(),
@@ -82,7 +89,7 @@ fn pack(rules: Vec<RulePackRule>) -> RulePackDef {
 /// Rule ids whose compiled file and zone scope applies to `rel_path`.
 fn applying_rule_ids(config: &ResolvedConfig, rel_path: &str) -> Vec<String> {
     let zone = config.boundaries.classify_zone(rel_path);
-    compile_rules(config)
+    compile_rules(config, std::path::Path::new(""))
         .iter()
         .filter(|rule| rule.applies_to(rel_path, zone))
         .map(|rule| rule.rule.id.clone())
@@ -128,12 +135,14 @@ fn compiled_rules_honor_rule_zone_scope() {
                 patterns: vec!["src/domain/**".to_owned()],
                 auto_discover: Vec::new(),
                 root: None,
+                public_files: vec![],
             },
             fallow_config::BoundaryZone {
                 name: "app".to_owned(),
                 patterns: vec!["src/app/**".to_owned()],
                 auto_discover: Vec::new(),
                 root: None,
+                public_files: vec![],
             },
         ],
         ..fallow_config::BoundaryConfig::default()
@@ -207,6 +216,8 @@ fn build_graph(root: &std::path::Path, file_names: &[&str]) -> ModuleGraph {
             exported_factory_return_object_shapes: std::sync::Arc::default(),
             type_member_types: std::sync::Arc::default(),
             missing_export_targets: vec![],
+            resolved_augmentations: Vec::new(),
+            multiline_statement_spans: Box::default(),
         })
         .collect();
 
@@ -226,6 +237,7 @@ fn callee(path: &str, span_start: u32) -> CalleeUse {
         callee_path: path.to_string(),
         span_starts: vec![span_start],
         is_new: false,
+        root_local: false,
     }
 }
 
@@ -237,32 +249,21 @@ fn new_callee(path: &str, span_start: u32) -> CalleeUse {
 }
 
 fn export(name: ExportName, is_type_only: bool, span_start: u32) -> ExportInfo {
-    ExportInfo {
+    ExportInfo::new(
         name,
-        local_name: None,
         is_type_only,
-        is_side_effect_used: false,
-        visibility: VisibilityTag::None,
-        expected_unused_reason: None,
-        span: oxc_span::Span::new(span_start, span_start + 1),
-        members: Vec::new(),
-        super_class: None,
-        deprecated: false,
-        deprecated_reason: None,
-    }
+        oxc_span::Span::new(span_start, span_start + 1),
+    )
 }
 
 fn import(source: &str, imported: ImportedName, local: &str, is_type_only: bool) -> ImportInfo {
-    ImportInfo {
-        source: source.to_string(),
-        imported_name: imported,
-        local_name: local.to_string(),
-        is_type_only,
-        is_type_only_star: false,
-        from_style: false,
-        span: oxc_span::Span::new(0, 10),
-        source_span: oxc_span::Span::new(0, 10),
-    }
+    ImportInfo::new(source.to_string(), imported, local.to_string())
+        .with_spans(
+            oxc_span::Span::new(0, 10),
+            oxc_span::Span::new(0, 10),
+            oxc_span::Span::default(),
+        )
+        .with_type_only(is_type_only)
 }
 
 fn require_call(source: &str, local: Option<&str>, destructured: &[&str]) -> RequireCallInfo {
@@ -292,6 +293,8 @@ fn find_policy_violations(
         modules,
         resolved_modules: &[],
         config,
+        workspaces: &[],
+        pkg: None,
         declared_deps: &FxHashSet::default(),
         suppressions,
         line_offsets_by_file,
@@ -381,6 +384,78 @@ fn banned_call_matches_new_form_and_reports_new_prefix() {
 }
 
 #[test]
+fn banned_call_matches_globalthis_prefix_without_breaking_explicit_rules() {
+    let root = PathBuf::from("/tmp/policy-test");
+    let config = make_config(
+        root.clone(),
+        vec![pack(vec![banned_call(
+            "no-nondeterminism",
+            &["Math.random", "window.alert", "fetch", "Date"],
+        )])],
+        Severity::Error,
+    );
+    let graph = build_graph(&root, &["src/sim.ts"]);
+    let modules = vec![module(
+        0,
+        vec![
+            callee("globalThis.Math.random", 0),
+            callee("globalThis.window.alert", 10),
+            callee("globalThis.fetch", 20),
+            new_callee("globalThis.Date", 30),
+            callee("globalThis.globalThis.Math.random", 40),
+            callee("window.Math.random", 50),
+            callee("self.Math.random", 60),
+            callee("global.Math.random", 70),
+            callee("foo.globalThis.Math.random", 80),
+            callee("globalThis", 90),
+        ],
+        Vec::new(),
+    )];
+    let suppressions = SuppressionContext::empty();
+    let line_offsets = FxHashMap::default();
+
+    let violations =
+        find_policy_violations(&graph, &modules, &config, &suppressions, &line_offsets);
+    let matched: Vec<&str> = violations.iter().map(|v| v.matched.as_str()).collect();
+    assert_eq!(
+        matched,
+        vec![
+            "globalThis.Math.random",
+            "globalThis.window.alert",
+            "globalThis.fetch",
+            "new globalThis.Date",
+            "globalThis.globalThis.Math.random",
+        ]
+    );
+
+    let explicit_config = make_config(
+        root,
+        vec![pack(vec![banned_call("no-globalthis", &["globalThis.*"])])],
+        Severity::Error,
+    );
+    let explicit_modules = vec![module(
+        0,
+        vec![
+            callee("globalThis.Math.random", 0),
+            callee("Math.random", 10),
+        ],
+        Vec::new(),
+    )];
+    let explicit_violations = find_policy_violations(
+        &graph,
+        &explicit_modules,
+        &explicit_config,
+        &suppressions,
+        &line_offsets,
+    );
+    let explicit_matched: Vec<&str> = explicit_violations
+        .iter()
+        .map(|v| v.matched.as_str())
+        .collect();
+    assert_eq!(explicit_matched, vec!["globalThis.Math.random"]);
+}
+
+#[test]
 fn banned_effect_ignores_new_form() {
     let root = PathBuf::from("/tmp/policy-test");
     let config = make_config(
@@ -392,15 +467,10 @@ fn banned_effect_ignores_new_form() {
         Severity::Warn,
     );
     let graph = build_graph(&root, &["src/app.ts"]);
-    // The call form of `RegExp` is the positive control for this rule.
+    // The call form of `Function` is the positive control for this rule.
     let modules = vec![module(
         0,
-        vec![
-            new_callee("RegExp", 0),
-            new_callee("Array", 10),
-            new_callee("Function", 20),
-            callee("RegExp", 30),
-        ],
+        vec![new_callee("Function", 0), callee("Function", 10)],
         Vec::new(),
     )];
     let suppressions = SuppressionContext::empty();
@@ -409,7 +479,33 @@ fn banned_effect_ignores_new_form() {
     let violations =
         find_policy_violations(&graph, &modules, &config, &suppressions, &line_offsets);
     let matched: Vec<&str> = violations.iter().map(|v| v.matched.as_str()).collect();
-    assert_eq!(matched, vec!["process: RegExp"]);
+    assert_eq!(matched, vec!["process: Function"]);
+}
+
+/// The security catalogue has rows for calls that can use too much memory or
+/// CPU time on untrusted input. Such a call has no process effect
+/// (fallow-rs/fallow#6902).
+#[test]
+fn banned_effect_ignores_calls_that_only_build_a_value() {
+    let callees = [
+        "Str.repeat",
+        "text.padStart",
+        "text.padEnd",
+        "Array",
+        "RegExp",
+        "Buffer.alloc",
+        "Buffer.allocUnsafe",
+        "eval",
+    ];
+    let callees = callees
+        .iter()
+        .zip(0..)
+        .map(|(path, offset)| callee(path, offset * 10))
+        .collect();
+    assert_eq!(
+        banned_effect_matches(EffectKind::Process, module(0, callees, Vec::new())),
+        vec!["process: eval"]
+    );
 }
 
 #[test]
@@ -437,6 +533,240 @@ fn banned_effect_matches_catalogue_effect() {
 }
 
 #[test]
+fn banned_effect_ignores_browser_api_queries_while_flagging_database_calls() {
+    // Standard browser and WebExtension `.query()` APIs must not classify as
+    // `database` (#6607), while database `.query` / `.execute` calls stay
+    // reported, including on local receivers named `browser` or `chrome`.
+    let root = PathBuf::from("/tmp/policy-test");
+    let config = make_config(
+        root.clone(),
+        vec![pack(vec![banned_effect(
+            "no-database",
+            &[EffectKind::Database],
+        )])],
+        Severity::Error,
+    );
+    let callees = |names: &[&str]| {
+        names
+            .iter()
+            .enumerate()
+            .map(|(idx, name)| callee(name, u32::try_from(idx * 10).unwrap_or(0)))
+            .collect()
+    };
+    let graph = build_graph(&root, &["src/extension.ts", "src/db.ts"]);
+    let modules = vec![
+        module(
+            0,
+            callees(&[
+                "chrome.tabs.query",
+                "browser.tabs.query",
+                "chrome.tabGroups.query",
+                "browser.tabGroups.query",
+                "navigator.permissions.query",
+                "navigator.locks.query",
+                "globalThis.chrome.tabs.query",
+                "window.browser.tabs.query",
+                "self.navigator.permissions.query",
+                "document.querySelector",
+            ]),
+            Vec::new(),
+        ),
+        module(
+            1,
+            callees(&[
+                "db.query",
+                "pool.execute",
+                "this.db.query",
+                "chromeDb.query",
+                "browser.query",
+                "browser.db.execute",
+                "chrome.db.query",
+            ]),
+            Vec::new(),
+        ),
+    ];
+    let violations = find_policy_violations(
+        &graph,
+        &modules,
+        &config,
+        &SuppressionContext::empty(),
+        &FxHashMap::default(),
+    );
+    let matched: Vec<&str> = violations.iter().map(|v| v.matched.as_str()).collect();
+    assert_eq!(
+        matched,
+        vec![
+            "database: db.query",
+            "database: pool.execute",
+            "database: this.db.query",
+            "database: chromeDb.query",
+            "database: browser.query",
+            "database: browser.db.execute",
+            "database: chrome.db.query",
+        ]
+    );
+}
+
+#[test]
+fn banned_effect_ignores_webextension_package_imports_while_flagging_pg() {
+    let root = PathBuf::from("/tmp/policy-test");
+    let config = make_config(
+        root.clone(),
+        vec![pack(vec![banned_effect(
+            "no-database",
+            &[EffectKind::Database],
+        )])],
+        Severity::Error,
+    );
+    let graph = build_graph(
+        &root,
+        &["src/polyfill.ts", "src/polyfill.cjs", "src/shadowed-pg.ts"],
+    );
+    let mut cjs_polyfill = module(1, vec![callee("ext.tabs.query", 0)], Vec::new());
+    cjs_polyfill
+        .require_calls
+        .push(require_call("webextension-polyfill", Some("ext"), &[]));
+    let modules = vec![
+        module(
+            0,
+            vec![
+                callee("browser.tabs.query", 0),
+                callee("ext.tabs.query", 10),
+                callee("wxtBrowser.tabs.query", 20),
+            ],
+            vec![
+                import(
+                    "webextension-polyfill",
+                    ImportedName::Default,
+                    "browser",
+                    false,
+                ),
+                import("webextension-polyfill", ImportedName::Default, "ext", false),
+                import(
+                    "wxt/browser",
+                    ImportedName::Named("browser".to_owned()),
+                    "wxtBrowser",
+                    false,
+                ),
+            ],
+        ),
+        cjs_polyfill,
+        module(
+            2,
+            vec![callee("browser.query", 0)],
+            vec![import("pg", ImportedName::Default, "browser", false)],
+        ),
+    ];
+    let violations = find_policy_violations(
+        &graph,
+        &modules,
+        &config,
+        &SuppressionContext::empty(),
+        &FxHashMap::default(),
+    );
+    let matched: Vec<&str> = violations.iter().map(|v| v.matched.as_str()).collect();
+    assert_eq!(matched, vec!["database: browser.query"]);
+}
+
+#[test]
+fn banned_effect_ignores_a_call_of_an_assignment_sink_path() {
+    let root = PathBuf::from("/tmp/policy-test");
+    let config = make_config(
+        root.clone(),
+        vec![pack(vec![banned_effect("no-dom", &[EffectKind::Dom])])],
+        Severity::Warn,
+    );
+    let graph = build_graph(&root, &["src/app.ts"]);
+    // The catalogue knows `*.innerHTML` only as an assignment target, so a call of a
+    // method with that name has no DOM effect.
+    let modules = vec![module(
+        0,
+        vec![
+            callee("view.innerHTML", 0),
+            callee("this.view.innerHTML", 10),
+        ],
+        Vec::new(),
+    )];
+    let suppressions = SuppressionContext::empty();
+    let line_offsets = FxHashMap::default();
+
+    let violations =
+        find_policy_violations(&graph, &modules, &config, &suppressions, &line_offsets);
+    assert!(violations.is_empty(), "{violations:?}");
+}
+
+#[test]
+fn banned_effect_classifies_a_this_rooted_field_chain() {
+    let root = PathBuf::from("/tmp/policy-test");
+    let config = make_config(
+        root.clone(),
+        vec![pack(vec![banned_effect(
+            "no-network",
+            &[EffectKind::Network],
+        )])],
+        Severity::Warn,
+    );
+    let graph = build_graph(&root, &["src/app.ts"]);
+    let modules = vec![module(
+        0,
+        vec![callee("this.res.setHeader", 0), callee("res.setHeader", 10)],
+        Vec::new(),
+    )];
+    let suppressions = SuppressionContext::empty();
+    let line_offsets = FxHashMap::default();
+
+    let violations =
+        find_policy_violations(&graph, &modules, &config, &suppressions, &line_offsets);
+    let matched: Vec<&str> = violations.iter().map(|v| v.matched.as_str()).collect();
+    assert_eq!(
+        matched,
+        vec!["network: this.res.setHeader", "network: res.setHeader"]
+    );
+}
+
+#[test]
+fn banned_effect_matches_the_exported_name_of_an_aliased_import() {
+    // A provenance row matches the exported name of an aliased named import
+    // (#5597). `load` calls `unserialize`; the local `unserialize` calls
+    // `serialize`, which has no effect.
+    let root = PathBuf::from("/tmp/policy-test");
+    let config = make_config(
+        root.clone(),
+        vec![pack(vec![banned_effect(
+            "no-process",
+            &[EffectKind::Process],
+        )])],
+        Severity::Warn,
+    );
+    let graph = build_graph(&root, &["src/app.ts"]);
+    let modules = vec![module(
+        0,
+        vec![callee("load", 0), callee("unserialize", 10)],
+        vec![
+            import(
+                "node-serialize",
+                ImportedName::Named("unserialize".to_owned()),
+                "load",
+                false,
+            ),
+            import(
+                "node-serialize",
+                ImportedName::Named("serialize".to_owned()),
+                "unserialize",
+                false,
+            ),
+        ],
+    )];
+    let suppressions = SuppressionContext::empty();
+    let line_offsets = FxHashMap::default();
+
+    let violations =
+        find_policy_violations(&graph, &modules, &config, &suppressions, &line_offsets);
+    let matched: Vec<&str> = violations.iter().map(|v| v.matched.as_str()).collect();
+    assert_eq!(matched, vec!["process: load"]);
+}
+
+#[test]
 fn banned_effect_honors_rule_zone_scope() {
     let root = PathBuf::from("/tmp/policy-test");
     let mut rule = banned_effect("pure-domain", &[EffectKind::Network]);
@@ -449,12 +779,14 @@ fn banned_effect_honors_rule_zone_scope() {
                 patterns: vec!["src/domain/**".to_owned()],
                 auto_discover: Vec::new(),
                 root: None,
+                public_files: vec![],
             },
             fallow_config::BoundaryZone {
                 name: "app".to_owned(),
                 patterns: vec!["src/app/**".to_owned()],
                 auto_discover: Vec::new(),
                 root: None,
+                public_files: vec![],
             },
         ],
         ..fallow_config::BoundaryConfig::default()
@@ -503,6 +835,8 @@ fn banned_effect_honors_catalogue_enabler() {
         modules: &modules,
         resolved_modules: &[],
         config: &config,
+        workspaces: &[],
+        pkg: None,
         declared_deps: &FxHashSet::default(),
         suppressions: &suppressions,
         line_offsets_by_file: &line_offsets,
@@ -515,6 +849,8 @@ fn banned_effect_honors_catalogue_enabler() {
         modules: &modules,
         resolved_modules: &[],
         config: &config,
+        workspaces: &[],
+        pkg: None,
         declared_deps: &declared_deps,
         suppressions: &suppressions,
         line_offsets_by_file: &line_offsets,
@@ -761,12 +1097,102 @@ fn banned_import_covers_re_exports() {
         span: oxc_span::Span::new(0, 10),
         statement_span: oxc_span::Span::new(0, 0),
         source_span: oxc_span::Span::new(0, 0),
+        visibility: VisibilityTag::None,
+        expected_unused_reason: None,
     });
     let suppressions = SuppressionContext::empty();
     let line_offsets = FxHashMap::default();
 
     let violations = find_policy_violations(&graph, &[m], &config, &suppressions, &line_offsets);
     assert_eq!(violations.len(), 1);
+}
+
+fn dynamic_import(
+    source: &str,
+    destructured: &[&str],
+    is_speculative: bool,
+    span_start: u32,
+) -> DynamicImportInfo {
+    DynamicImportInfo {
+        source: source.to_string(),
+        span: oxc_span::Span::new(span_start, span_start + 10),
+        destructured_names: destructured.iter().map(ToString::to_string).collect(),
+        destructured_locals: destructured
+            .iter()
+            .map(|name| (name.to_string(), name.to_string()))
+            .collect(),
+        local_name: None,
+        is_speculative,
+        value_escapes: false,
+    }
+}
+
+#[test]
+fn banned_import_covers_dynamic_imports_and_requires_and_skips_speculative() {
+    let mut m = module(0, Vec::new(), Vec::new());
+    m.dynamic_imports
+        .push(dynamic_import("three/addons/GLTFLoader.js", &[], false, 0));
+    m.dynamic_imports.push(dynamic_import(
+        "three/addons/Destructured.js",
+        &["A", "B"],
+        false,
+        20,
+    ));
+    m.dynamic_imports
+        .push(dynamic_import("three/addons/Speculative.js", &[], true, 40));
+    m.require_calls.push(require_call(
+        "three/addons/Controls.js",
+        None,
+        &["OrbitControls", "TrackballControls"],
+    ));
+
+    assert_eq!(
+        matched_values(banned_import("no-addons", &["three/addons/*"]), m),
+        vec![
+            "three/addons/Controls.js",
+            "three/addons/GLTFLoader.js",
+            "three/addons/Destructured.js",
+        ]
+    );
+}
+
+#[test]
+fn banned_import_allow_names_maps_runtime_destructured_names_else_star() {
+    let mut m = module(0, Vec::new(), Vec::new());
+    m.dynamic_imports
+        .push(dynamic_import("three", &["Vector3"], false, 0));
+    m.dynamic_imports
+        .push(dynamic_import("three", &["Vector3", "Mesh"], false, 20));
+    m.dynamic_imports
+        .push(dynamic_import("three", &[], false, 40));
+    m.dynamic_imports
+        .push(dynamic_import("three", &["Mesh"], true, 60));
+    m.require_calls
+        .push(require_call("three", None, &["Vector3"]));
+    m.require_calls
+        .push(require_call("three", None, &["Vector3", "Group"]));
+    m.require_calls
+        .push(require_call("three", Some("three"), &[]));
+
+    assert_eq!(
+        matched_values(banned_import_with_list(&["Vector3"]), m),
+        vec!["three: Group", "three: *", "three: Mesh", "three: *",]
+    );
+}
+
+#[test]
+fn banned_import_ignore_type_only_skips_type_only_import_equals_require() {
+    let mut rule = banned_import("no-three", &["three"]);
+    rule.ignore_type_only = true;
+    let mut type_only_req = require_call("three", Some("ThreeType"), &[]);
+    type_only_req.is_type_only = true;
+    let mut value_req = require_call("three", Some("three"), &[]);
+    value_req.span = oxc_span::Span::new(20, 30);
+    let mut m = module(0, Vec::new(), Vec::new());
+    m.require_calls.push(type_only_req);
+    m.require_calls.push(value_req);
+
+    assert_eq!(matched_values(rule, m), vec!["three"]);
 }
 
 fn banned_import_with_list(names: &[&str]) -> RulePackRule {
@@ -785,6 +1211,8 @@ fn re_export(imported: &str, exported: &str) -> ReExportInfo {
         span: oxc_span::Span::new(0, 10),
         statement_span: oxc_span::Span::new(0, 0),
         source_span: oxc_span::Span::new(0, 0),
+        visibility: VisibilityTag::None,
+        expected_unused_reason: None,
     }
 }
 
@@ -853,6 +1281,47 @@ fn allow_names_star_forms_report_even_when_the_list_holds_the_star_text() {
 }
 
 #[test]
+fn deny_names_reports_denied_and_star_forms_but_allows_other_names_and_side_effects() {
+    let mut rule = rule("deny-run-sync", RulePackRuleKind::BannedImport);
+    rule.specifiers = vec!["effect".to_owned()];
+    rule.deny_names = vec!["runSync".to_owned(), "default".to_owned()];
+    rule.match_subpaths = false;
+
+    let m = module(
+        0,
+        Vec::new(),
+        vec![
+            import(
+                "effect",
+                ImportedName::Named("runSync".into()),
+                "runSync",
+                false,
+            ),
+            import(
+                "effect",
+                ImportedName::Named("Effect".into()),
+                "Effect",
+                false,
+            ),
+            import("effect", ImportedName::Default, "EffectDefault", false),
+            import("effect", ImportedName::Namespace, "E", false),
+            import("effect", ImportedName::SideEffect, "", false),
+            // Subpath must NOT match when match_subpaths is false.
+            import(
+                "effect/Schema",
+                ImportedName::Named("runSync".into()),
+                "runSync",
+                false,
+            ),
+        ],
+    );
+    assert_eq!(
+        matched_values(rule, m),
+        ["effect: runSync", "effect: default", "effect: *"]
+    );
+}
+
+#[test]
 fn allow_names_consumes_a_suppression_only_on_a_reported_site() {
     let root = PathBuf::from("/tmp/policy-test");
     let config = make_config(
@@ -873,10 +1342,10 @@ fn allow_names_consumes_a_suppression_only_on_a_reported_site() {
             )],
         );
         m.suppressions
-            .push(fallow_types::suppress::Suppression::issue(
+            .push(fallow_types::suppress::Suppression::finding(
                 1,
                 1,
-                crate::suppress::IssueKind::PolicyViolation,
+                crate::suppress::Rule::PolicyViolation,
             ));
         let modules = vec![m];
         let suppressions = SuppressionContext::new(&modules);
@@ -918,7 +1387,7 @@ fn policy_finding_explains_the_list_only_for_a_rule_with_a_list() {
             },
             &config,
         );
-        let fallow_types::output::IssueAction::Fix(fix) = &finding.actions[0] else {
+        let fallow_types::output::FindingAction::Fix(fix) = &finding.actions[0] else {
             panic!("first action is the fix");
         };
         fix.note.clone().expect("fix has a note")
@@ -1121,21 +1590,21 @@ fn line_and_file_suppressions_are_honored_and_consumed() {
     let mut line_module = module(0, vec![callee("console.log", 25)], Vec::new());
     line_module
         .suppressions
-        .push(fallow_types::suppress::Suppression::issue(
+        .push(fallow_types::suppress::Suppression::finding(
             3,
             2,
-            crate::suppress::IssueKind::PolicyViolation,
+            crate::suppress::Rule::PolicyViolation,
         ));
-    line_module.line_offsets = vec![0, 10, 20, 30];
+    line_module.line_offsets = vec![0, 10, 20, 30].into();
 
     // file.ts: file-wide suppression.
     let mut file_module = module(1, vec![callee("console.log", 0)], Vec::new());
     file_module
         .suppressions
-        .push(fallow_types::suppress::Suppression::issue(
+        .push(fallow_types::suppress::Suppression::finding(
             0,
             1,
-            crate::suppress::IssueKind::PolicyViolation,
+            crate::suppress::Rule::PolicyViolation,
         ));
 
     let modules = vec![line_module, file_module];
@@ -1253,7 +1722,7 @@ fn stale_scoped_policy_suppression_preserves_full_token() {
     assert!(matches!(
         &stale[0].origin,
         SuppressionOrigin::Comment {
-            issue_kind: Some(token),
+            finding_kind: Some(token),
             is_file_level: true,
             kind_known: true,
             ..
@@ -1346,10 +1815,9 @@ fn message_is_carried_onto_findings() {
 
 #[test]
 fn scope_glob_single_star_stays_within_one_segment() {
-    let matchers = compile_scope_globs(&["src/*.ts".to_string()]);
-    let matches = |path: &str| matchers.iter().any(|m| m.is_match(path));
-    assert!(matches("src/a.ts"));
-    assert!(!matches("src/nested/a.ts"));
+    let globs = ConfigGlobs::compile(std::path::Path::new(""), &["src/*.ts".to_string()]);
+    assert!(globs.is_match("src/a.ts"));
+    assert!(!globs.is_match("src/nested/a.ts"));
 }
 
 /// Run one `banned-effect` rule over a module and return the matched texts.
@@ -1386,6 +1854,76 @@ fn banned_effect_matches_a_named_node_module_import() {
         banned_effect_matches(EffectKind::Shell, module),
         ["shell: exec"]
     );
+}
+
+fn local_callee(path: &str, span_start: u32) -> CalleeUse {
+    CalleeUse {
+        root_local: true,
+        ..callee(path, span_start)
+    }
+}
+
+#[test]
+fn banned_effect_ignores_a_local_root_that_hides_an_import() {
+    // `go` is a parameter at 0 and the React Router import at 10 (#6108).
+    let module = module(
+        0,
+        vec![local_callee("go", 0), callee("go", 10)],
+        vec![import(
+            "react-router",
+            ImportedName::Named("redirect".to_string()),
+            "go",
+            false,
+        )],
+    );
+
+    assert_eq!(
+        banned_effect_matches(EffectKind::Network, module),
+        ["network: go"]
+    );
+}
+
+#[test]
+fn banned_effect_ignores_a_local_root_with_the_name_of_a_node_import() {
+    let module = module(
+        0,
+        vec![local_callee("exec", 0)],
+        vec![import(
+            "node:child_process",
+            ImportedName::Named("exec".to_string()),
+            "exec",
+            false,
+        )],
+    );
+
+    assert!(banned_effect_matches(EffectKind::Shell, module).is_empty());
+}
+
+#[test]
+fn banned_call_ignores_the_canonical_path_of_a_hidden_import() {
+    let root = PathBuf::from("/tmp/policy-test");
+    let config = make_config(
+        root.clone(),
+        vec![pack(vec![banned_call("no-exec", &["child_process.*"])])],
+        Severity::Warn,
+    );
+    let graph = build_graph(&root, &["src/app.ts"]);
+    let modules = vec![module(
+        0,
+        vec![local_callee("execSync", 0)],
+        vec![import(
+            "node:child_process",
+            ImportedName::Named("execSync".to_string()),
+            "execSync",
+            false,
+        )],
+    )];
+    let suppressions = SuppressionContext::empty();
+    let line_offsets = FxHashMap::default();
+
+    let violations =
+        find_policy_violations(&graph, &modules, &config, &suppressions, &line_offsets);
+    assert!(violations.is_empty());
 }
 
 #[test]
@@ -1444,4 +1982,247 @@ fn banned_effect_matches_fs_promises_on_a_module_import() {
         banned_effect_matches(EffectKind::Storage, module),
         ["storage: fs.promises.rm"]
     );
+}
+
+/// Issue #5164: a stale policy-rule marker gets no `next_line_kinds` hint,
+/// because a finding-kind marker does not suppress a policy finding and the
+/// hint would give the wrong advice.
+#[test]
+fn stale_policy_marker_names_no_other_kind() {
+    let root = PathBuf::from("/tmp/policy-test");
+    let config = make_config(
+        root.clone(),
+        vec![pack(vec![banned_call("no-console", &["console.*"])])],
+        Severity::Warn,
+    );
+    let graph = build_graph(&root, &["src/line.ts"]);
+    let mut line_module = module(0, Vec::new(), Vec::new());
+    line_module
+        .suppressions
+        .push(fallow_types::suppress::Suppression::policy_rule(
+            3,
+            2,
+            "team-policy",
+            "no-console",
+        ));
+    let modules = vec![line_module];
+    let suppressions = SuppressionContext::new(&modules);
+
+    assert!(!suppressions.is_suppressed(FileId(0), 3, crate::suppress::Rule::UnusedExport));
+
+    let stale = suppressions.find_stale(&graph, &config);
+    assert_eq!(stale.len(), 1, "the policy marker is stale: {stale:?}");
+    assert!(
+        stale[0].next_line_kinds.is_empty(),
+        "a policy marker must not name an issue kind: {:?}",
+        stale[0].next_line_kinds
+    );
+}
+
+/// Issue #5164: a kind whose rule is `off` gives no finding, so the stale
+/// marker must not name it.
+#[test]
+fn stale_marker_does_not_name_a_kind_that_is_off() {
+    let root = PathBuf::from("/tmp/policy-test");
+    let mut config = make_config(root.clone(), Vec::new(), Severity::Warn);
+    config.rules.unused_types = Severity::Off;
+    let graph = build_graph(&root, &["src/line.ts"]);
+    let mut line_module = module(0, Vec::new(), Vec::new());
+    line_module
+        .suppressions
+        .push(fallow_types::suppress::Suppression::finding(
+            3,
+            2,
+            crate::suppress::Rule::UnusedExport,
+        ));
+    let modules = vec![line_module];
+    let suppressions = SuppressionContext::new(&modules);
+
+    assert!(!suppressions.is_suppressed(FileId(0), 3, crate::suppress::Rule::UnusedType));
+    assert!(!suppressions.is_suppressed(FileId(0), 3, crate::suppress::Rule::UnusedEnumMember));
+
+    let stale = suppressions.find_stale(&graph, &config);
+    assert_eq!(stale.len(), 1, "the marker is stale: {stale:?}");
+    assert_eq!(
+        stale[0].next_line_kinds,
+        vec!["unused-enum-member".to_string()]
+    );
+}
+
+/// The effect lookup with a scan of every catalogue row, as a reference for
+/// [`super::effect_for_callee`].
+fn effect_by_full_scan(
+    module: &ModuleInfo,
+    callee_path: &str,
+    declared_deps: &FxHashSet<String>,
+) -> Option<EffectKind> {
+    let matchers = fallow_security::catalogue().matchers();
+    let matches = |matcher: &fallow_security::Matcher,
+                   path: &str,
+                   alias: Option<&fallow_security::AliasedCallee<'_>>| {
+        matches!(
+            matcher.sink_shape,
+            fallow_types::extract::SinkShape::Call
+                | fallow_types::extract::SinkShape::MemberCall
+                | fallow_types::extract::SinkShape::NewExpression
+        ) && matcher.enabler_satisfied(declared_deps)
+            && matcher.provenance_satisfied(
+                module,
+                path,
+                fallow_security::ProvenanceBindings::ImportsAndRequires,
+            )
+            && matcher
+                .first_matching_pattern(matcher.pattern_callee_path(path, alias))
+                .is_some()
+            && !matcher.is_imported_callee_excluded(module, path)
+    };
+    let alias = fallow_security::AliasedCallee::find(module, callee_path);
+    if let Some(matcher) = matchers
+        .iter()
+        .find(|matcher| matches(matcher, callee_path, alias.as_ref()))
+    {
+        return Some(matcher.effect);
+    }
+    [
+        super::super::boundary_calls::canonical_callee_path(module, callee_path),
+        super::node_binding_callee_path(module, callee_path.into()),
+    ]
+    .into_iter()
+    .flatten()
+    .find_map(|path| {
+        matchers
+            .iter()
+            .find(|matcher| matches(matcher, &path, None))
+            .map(|matcher| matcher.effect)
+    })
+}
+
+/// Modules that bind the leading identifier `head` of a catalogue path to
+/// `source` in each supported way.
+fn modules_binding(head: &str, source: &str) -> Vec<ModuleInfo> {
+    let mut named_require = module(0, Vec::new(), Vec::new());
+    named_require
+        .require_calls
+        .push(require_call(source, None, &[head]));
+    let mut default_require = module(0, Vec::new(), Vec::new());
+    default_require
+        .require_calls
+        .push(require_call(source, Some(head), &[]));
+    vec![
+        module(
+            0,
+            Vec::new(),
+            vec![import(source, ImportedName::Default, head, false)],
+        ),
+        module(
+            0,
+            Vec::new(),
+            vec![import(source, ImportedName::Namespace, "ns", false)],
+        ),
+        module(
+            0,
+            Vec::new(),
+            vec![import(
+                source,
+                ImportedName::Named(head.to_owned()),
+                head,
+                false,
+            )],
+        ),
+        module(
+            0,
+            Vec::new(),
+            vec![import(
+                source,
+                ImportedName::Named(head.to_owned()),
+                "aliased",
+                false,
+            )],
+        ),
+        module(
+            0,
+            Vec::new(),
+            vec![import(
+                source,
+                ImportedName::Named(head.to_owned()),
+                head,
+                true,
+            )],
+        ),
+        named_require,
+        default_require,
+    ]
+}
+
+/// The indexed lookup returns the effect of a full catalogue scan for paths
+/// built from every catalogue pattern, under each import shape of the
+/// provenance source and with and without the framework enablers.
+#[test]
+fn effect_lookup_agrees_with_a_full_catalogue_scan() {
+    let catalogue = fallow_security::catalogue();
+    let enablers: FxHashSet<String> = catalogue
+        .matchers()
+        .iter()
+        .filter_map(|matcher| matcher.enabler.as_deref())
+        .map(|enabler| match enabler.strip_suffix('/') {
+            Some(scope) => format!("{scope}/plugin"),
+            None => enabler.to_owned(),
+        })
+        .collect();
+    let dep_sets = [FxHashSet::default(), enablers];
+    let node_sources = ["node:fs", "node:fs/promises", "node:child_process", "fs"];
+
+    let mut checked = 0_usize;
+    let mut found = 0_usize;
+    for matcher in catalogue.matchers() {
+        for pattern in &matcher.callee_patterns {
+            let raw = pattern.raw();
+            let path = raw
+                .strip_prefix("*.")
+                .map_or_else(|| raw.to_owned(), |rest| format!("receiver.{rest}"));
+            let path = path
+                .strip_suffix(".*")
+                .map_or_else(|| path.clone(), |rest| format!("{rest}.member"));
+            let (head, rest) = path.split_once('.').unwrap_or((path.as_str(), ""));
+            let rest = if rest.is_empty() {
+                String::new()
+            } else {
+                format!(".{rest}")
+            };
+            let paths = [
+                path.clone(),
+                format!("deep.chain.{path}"),
+                format!("ns.{path}"),
+                format!("aliased{rest}"),
+                format!("{path}.member"),
+            ];
+            let mut modules = vec![module(0, Vec::new(), Vec::new())];
+            for source in matcher
+                .import_provenance
+                .as_deref()
+                .into_iter()
+                .chain(node_sources)
+            {
+                modules.extend(modules_binding(head, source));
+            }
+            for module in &modules {
+                for path in &paths {
+                    for deps in &dep_sets {
+                        let expected = effect_by_full_scan(module, path, deps);
+                        assert_eq!(
+                            super::effect_for_callee(module, path.as_str(), deps),
+                            expected,
+                            "path {path} with imports {:?} and requires {:?}",
+                            module.imports,
+                            module.require_calls
+                        );
+                        checked += 1;
+                        found += usize::from(expected.is_some());
+                    }
+                }
+            }
+        }
+    }
+    assert!(checked > 10_000, "the matrix checked only {checked} cases");
+    assert!(found > 1_000, "the matrix found only {found} effects");
 }

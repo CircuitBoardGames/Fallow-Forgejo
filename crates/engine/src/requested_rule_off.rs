@@ -1,373 +1,357 @@
 //! The requested checks that did not run because their rule is off, as
-//! `workspace_diagnostics[]` entries (issue #4067).
+//! `workspace_diagnostics[]` entries (issues #4067 and #6716).
 
+use crate::health::{HealthExecutionFlags, HealthExecutionOptions};
 use fallow_config::{
     ResolvedConfig, RulesConfig, Severity, WorkspaceDiagnostic, WorkspaceDiagnosticKind,
 };
-use fallow_types::issue_meta::DEAD_CODE_FILTER_FLAGS;
+use fallow_types::discover::DiscoveredFile;
+use fallow_types::extract::ModuleInfo;
+use fallow_types::finding_filter_set::Selection;
+use fallow_types::rules::{Rule, RuleSet, RuleSurface, Selector, rule_group};
 
-type RuleSeverity = fn(&RulesConfig) -> Severity;
-type RequestedRule = (&'static str, RuleSeverity);
-
-const CYCLE_RULES: &[RequestedRule] = &[
-    ("circular-dependencies", |r| r.circular_dependencies),
-    ("re-export-cycle", |r| r.re_export_cycle),
-    ("package-cycle", |r| r.package_cycle),
-];
-
-/// The rules that an explicit selector asks for, by config key. This table is
-/// the one source of the note.
+/// The security and health rules that are off at the top level and that
+/// `overrides` turns on for one or more of `files`.
 ///
-/// A rule is not in this table when one of these is true:
-///
-/// - The selector turns the rule on: `--private-type-leaks`,
-///   `--absent-component-props` and `--deprecated-exports-in-use`.
-/// - `off` is the documented way to narrow the selector:
-///   `type-only-dependencies`, `test-only-dependencies` and
-///   `dev-dependencies-in-production` under `--unused-deps`.
-/// - The rule is opt-in and is not the subject of the selector:
-///   `require-suppression-reason` under `--stale-suppressions`.
-const REQUESTED_RULES: &[(&str, &[RequestedRule])] = &[
-    ("--unused-files", &[("unused-files", |r| r.unused_files)]),
-    (
-        "--unused-exports",
-        &[("unused-exports", |r| r.unused_exports)],
-    ),
-    (
-        "--unused-deps",
-        &[
-            ("unused-dependencies", |r| r.unused_dependencies),
-            ("unused-dev-dependencies", |r| r.unused_dev_dependencies),
-            ("unused-optional-dependencies", |r| {
-                r.unused_optional_dependencies
-            }),
-        ],
-    ),
-    ("--unused-types", &[("unused-types", |r| r.unused_types)]),
-    (
-        "--unused-enum-members",
-        &[("unused-enum-members", |r| r.unused_enum_members)],
-    ),
-    (
-        "--unused-class-members",
-        &[("unused-class-members", |r| r.unused_class_members)],
-    ),
-    (
-        "--unused-store-members",
-        &[("unused-store-members", |r| r.unused_store_members)],
-    ),
-    (
-        "--unused-namespace-members",
-        &[("unused-namespace-members", |r| r.unused_namespace_members)],
-    ),
-    (
-        "--unprovided-injects",
-        &[("unprovided-injects", |r| r.unprovided_injects)],
-    ),
-    (
-        "--unrendered-components",
-        &[("unrendered-components", |r| r.unrendered_components)],
-    ),
-    (
-        "--unused-component-props",
-        &[("unused-component-props", |r| r.unused_component_props)],
-    ),
-    (
-        "--unused-component-emits",
-        &[("unused-component-emits", |r| r.unused_component_emits)],
-    ),
-    (
-        "--unused-component-inputs",
-        &[("unused-component-inputs", |r| r.unused_component_inputs)],
-    ),
-    (
-        "--unused-component-outputs",
-        &[("unused-component-outputs", |r| r.unused_component_outputs)],
-    ),
-    (
-        "--unused-svelte-events",
-        &[("unused-svelte-events", |r| r.unused_svelte_events)],
-    ),
-    (
-        "--unused-server-actions",
-        &[("unused-server-actions", |r| r.unused_server_actions)],
-    ),
-    (
-        "--unused-load-data-keys",
-        &[("unused-load-data-keys", |r| r.unused_load_data_keys)],
-    ),
-    (
-        "--unused-effect-layers",
-        &[("unused-effect-layers", |r| r.unused_effect_layers)],
-    ),
-    (
-        "--unused-tagged-errors",
-        &[("unused-tagged-errors", |r| r.unused_tagged_errors)],
-    ),
-    (
-        "--unproduced-catch-tags",
-        &[("unproduced-catch-tags", |r| r.unproduced_catch_tags)],
-    ),
-    (
-        "--unresolved-imports",
-        &[("unresolved-imports", |r| r.unresolved_imports)],
-    ),
-    (
-        "--unlisted-deps",
-        &[("unlisted-dependencies", |r| r.unlisted_dependencies)],
-    ),
-    (
-        "--unlisted-binaries",
-        &[("unlisted-binaries", |r| r.unlisted_binaries)],
-    ),
-    (
-        "--duplicate-exports",
-        &[("duplicate-exports", |r| r.duplicate_exports)],
-    ),
-    (
-        "--duplicate-export-aliases",
-        &[("duplicate-export-aliases", |r| r.duplicate_export_aliases)],
-    ),
-    (
-        "--circular-deps",
-        &[("circular-dependencies", |r| r.circular_dependencies)],
-    ),
-    (
-        "--re-export-cycles",
-        &[("re-export-cycle", |r| r.re_export_cycle)],
-    ),
-    (
-        "--package-cycles",
-        &[("package-cycle", |r| r.package_cycle)],
-    ),
-    (
-        "--boundary-violations",
-        &[("boundary-violation", |r| r.boundary_violation)],
-    ),
-    (
-        "--policy-violations",
-        &[("policy-violation", |r| r.policy_violation)],
-    ),
-    (
-        "--stale-suppressions",
-        &[("stale-suppressions", |r| r.stale_suppressions)],
-    ),
-    (
-        "--unused-catalog-entries",
-        &[("unused-catalog-entries", |r| r.unused_catalog_entries)],
-    ),
-    (
-        "--empty-catalog-groups",
-        &[("empty-catalog-groups", |r| r.empty_catalog_groups)],
-    ),
-    (
-        "--unresolved-catalog-references",
-        &[("unresolved-catalog-references", |r| {
-            r.unresolved_catalog_references
-        })],
-    ),
-    (
-        "--unused-dependency-overrides",
-        &[("unused-dependency-overrides", |r| {
-            r.unused_dependency_overrides
-        })],
-    ),
-    (
-        "--misconfigured-dependency-overrides",
-        &[("misconfigured-dependency-overrides", |r| {
-            r.misconfigured_dependency_overrides
-        })],
-    ),
-    (ARCHITECTURE_CYCLES, CYCLE_RULES),
-    (
-        ARCHITECTURE_BOUNDARIES,
-        &[("boundary-violation", |r| r.boundary_violation)],
-    ),
-    (
-        ARCHITECTURE_POLICY,
-        &[("policy-violation", |r| r.policy_violation)],
-    ),
-];
-
-/// The selector of the dependency rules, which a `--file` run never checks.
-const UNUSED_DEPS_FLAG: &str = "--unused-deps";
-
-const ARCHITECTURE_CYCLES: &str = "--cycles";
-const ARCHITECTURE_BOUNDARIES: &str = "--boundaries";
-const ARCHITECTURE_POLICY: &str = "--policy";
-
-/// The rules that production mode forces off in the resolved config. The
-/// config does not say `off`, and setting the rule on changes nothing in
-/// production mode, so a note about these keys is false.
-const PRODUCTION_FORCED_OFF: [&str; 2] =
-    ["unused-dev-dependencies", "unused-optional-dependencies"];
-
-/// The selector flags of `fallow architecture` that a caller set. An empty list
-/// means that the caller asked for no specific check.
+/// Only the rules that Fallow resolves for the path of each finding can run
+/// then: the security rules, the complexity rules and
+/// `invalid-threshold-override`. For the other rules of these commands, the
+/// top-level `off` stops the detector.
 #[must_use]
-pub fn architecture_requested_flags(
-    cycles: bool,
-    boundaries: bool,
-    policy: bool,
-) -> Vec<&'static str> {
-    [
-        (ARCHITECTURE_CYCLES, cycles),
-        (ARCHITECTURE_BOUNDARIES, boundaries),
-        (ARCHITECTURE_POLICY, policy),
-    ]
-    .into_iter()
-    .filter_map(|(flag, set)| set.then_some(flag))
-    .collect()
+pub fn rules_run_by_overrides(config: &ResolvedConfig, files: &[DiscoveredFile]) -> RuleSet {
+    let resolved_per_path = RuleSurface::Security
+        .rules()
+        .union(rule_group("complexity").unwrap_or_default())
+        .with(Rule::InvalidThresholdOverride);
+    raised_by_overrides(config, files, resolved_per_path)
 }
 
-/// The dead-code filter flags for which `is_active` answers true, in registry
-/// order. The CLI and the typed API share this walk, so a new flag in the
-/// registry reaches both.
+/// The rules of `requested` that are off at the top level and that a
+/// dead-code or duplication run still checks, because `overrides` turns them
+/// on for one or more of `files`. `surface` is the command.
 #[must_use]
-pub fn explicit_filter_flags(is_active: impl Fn(&str) -> bool) -> Vec<&'static str> {
-    DEAD_CODE_FILTER_FLAGS
+pub fn requested_rules_run_by_overrides(
+    config: &ResolvedConfig,
+    files: &[DiscoveredFile],
+    requested: RuleSet,
+    surface: RuleSurface,
+) -> RuleSet {
+    if requested.is_empty() || config.overrides.is_empty() {
+        return RuleSet::empty();
+    }
+    let mut stopped = RuleSet::empty();
+    if surface == RuleSurface::DeadCode {
+        // An override starts `stale-suppression` only for the markers that
+        // clone detection checks.
+        stopped = stopped.with(Rule::StaleSuppression);
+        // The detectors of these rules do not start in production mode.
+        if config.production() {
+            stopped = stopped
+                .with(Rule::LowSignalTest)
+                .with(Rule::TestOnlyExport)
+                .with(Rule::TestOnlyFile);
+        }
+    }
+    let started = fallow_config::rules_that_an_override_starts()
+        .intersection(surface.rules())
+        .difference(stopped);
+    raised_by_overrides(config, files, requested.intersection(started))
+}
+
+/// The rules of `candidates` that are off at the top level and on for one or
+/// more of `files`. The entries apply in order, as for a finding, so a later
+/// entry can turn a rule off again.
+fn raised_by_overrides(
+    config: &ResolvedConfig,
+    files: &[DiscoveredFile],
+    candidates: RuleSet,
+) -> RuleSet {
+    let off = |rules: &RulesConfig, rule: Rule| rules.severity_for_kind(rule) == Severity::Off;
+    let raised = candidates
         .iter()
-        .copied()
-        .filter(|flag| is_active(flag))
-        .collect()
+        .filter(|rule| off(&config.rules, *rule))
+        .filter(|rule| {
+            config.overrides.iter().any(|entry| {
+                let mut rules = config.rules.clone();
+                rules.apply_partial(&entry.rules);
+                !off(&rules, *rule)
+            })
+        })
+        .fold(RuleSet::empty(), RuleSet::with);
+    let mut running = RuleSet::empty();
+    for file in files {
+        let pending = raised.difference(running);
+        if pending.is_empty() {
+            break;
+        }
+        let rules = config.resolve_rules_for_path(&file.path);
+        running = pending
+            .iter()
+            .filter(|rule| !off(&rules, *rule))
+            .fold(running, RuleSet::with);
+    }
+    running
 }
 
-/// One `requested-rule-off` entry for each rule that `requested_flags` asks for
-/// and `config` has at `off`, deduplicated by config key.
-///
-/// Pass `reports_dependencies = false` when the run drops dependency findings,
-/// as a `--file` run does. A rule at `error` would then still check nothing,
-/// so the `--unused-deps` entries would give a false remedy.
-///
-/// Read `config` after CLI flags changed its rules: an opt-in flag starts its
-/// detector. The session stores nothing, so a long-lived process cannot keep an
-/// entry of an earlier pass.
+/// The run can force a rule off even when the config enables it.
+fn rule_applies(rule: Rule, production: bool) -> bool {
+    match rule {
+        Rule::TypeOnlyDependency => production,
+        Rule::TestOnlyDependency | Rule::UnusedDevDependency | Rule::UnusedOptionalDependency => {
+            !production
+        }
+        _ => true,
+    }
+}
+
+/// A selection asks for a code it names or a group member that would run if unset.
+fn requested_check(requested: RuleSet, rule: Rule) -> bool {
+    requested.names_code(rule)
+        || match rule.descriptor().surface() {
+            Some(RuleSurface::Security) => !rule.requires_explicit_enable(),
+            Some(RuleSurface::Health) => true,
+            _ => !fallow_config::is_opt_in_kind(rule),
+        }
+}
+
+/// Report each explicit request that config disabled once per rule.
+/// Exclusions and default runs have no explicit requests. `run_by_overrides`
+/// has the result of [`rules_run_by_overrides`] or
+/// [`requested_rules_run_by_overrides`] for a request that can name such a
+/// rule, else it is empty.
 #[must_use]
 pub fn requested_rule_off_diagnostics(
     config: &ResolvedConfig,
-    requested_flags: &[&str],
+    requested: RuleSet,
+    run_by_overrides: RuleSet,
     reports_dependencies: bool,
 ) -> Vec<WorkspaceDiagnostic> {
-    let mut seen: Vec<&str> = Vec::new();
     let mut diagnostics = Vec::new();
-    for requested in requested_flags {
-        let Some((flag, rules)) = REQUESTED_RULES.iter().find(|(flag, _)| flag == requested) else {
-            continue;
-        };
-        if !reports_dependencies && *flag == UNUSED_DEPS_FLAG {
+    for rule in requested.iter() {
+        let row = rule.descriptor();
+        if config.rules.severity_for_kind(rule) != Severity::Off
+            || (rule == Rule::CodeDuplication && !crate::duplication::clones_disabled(config))
+            || (matches!(
+                row.surface(),
+                Some(RuleSurface::Health | RuleSurface::Security)
+            ) && !config.rules.explicitly_disabled.contains(rule))
+            || run_by_overrides.contains(rule)
+            || !requested_check(requested, rule)
+            || !rule_applies(rule, config.production())
+            || (!reports_dependencies
+                && matches!(
+                    row.selector,
+                    Some(Selector::UnusedDeps | Selector::MisplacedDeps)
+                ))
+        {
             continue;
         }
-        for (rule, severity) in *rules {
-            if severity(&config.rules) != Severity::Off
-                || (config.production && PRODUCTION_FORCED_OFF.contains(rule))
-                || seen.contains(rule)
-            {
-                continue;
-            }
-            seen.push(rule);
-            diagnostics.push(
-                WorkspaceDiagnostic::new(
-                    &config.root,
-                    config.root.clone(),
-                    WorkspaceDiagnosticKind::RequestedRuleOff {
-                        rule: (*rule).to_owned(),
-                        flag: (*flag).to_owned(),
-                    },
-                )
-                .into_root_relative(&config.root),
-            );
-        }
+        let (name, _) = requested.selection_for(rule);
+        diagnostics.push(
+            WorkspaceDiagnostic::new(
+                &config.root,
+                config.root.clone(),
+                WorkspaceDiagnosticKind::RequestedRuleOff {
+                    rule: row.code.to_owned(),
+                    flag: format!("--only-rules {name}"),
+                    rules: Vec::new(),
+                },
+            )
+            .into_root_relative(&config.root),
+        );
     }
     diagnostics
 }
 
-#[cfg(test)]
-mod tests {
-    use fallow_types::issue_meta::ISSUE_KIND_META;
+/// One request for every rule of a family: a detector flag or a command.
+struct FamilyRequest {
+    name: &'static str,
+    flag: &'static str,
+    rules: RuleSet,
+    /// The request itself turns on the coverage rules that the config leaves unset.
+    enables_unset: bool,
+    /// The rules that run although they are off at the top level, or that
+    /// have nothing to check in this project.
+    facts: FamilyFacts,
+}
 
-    use super::*;
+/// The project facts that decide which rules of a family can report.
+#[derive(Clone, Copy)]
+struct FamilyFacts {
+    run_by_overrides: RuleSet,
+    has_threshold_overrides: bool,
+}
 
-    /// Each `(flag, config key)` of the registry that fires no note, with the
-    /// reason. A new row must join the table above or this list.
-    const EXCLUDED_ROWS: &[(&str, &str, &str)] = &[
-        (
-            "--private-type-leaks",
-            "private-type-leaks",
-            "the flag turns the rule on",
-        ),
-        (
-            "--deprecated-exports-in-use",
-            "deprecated-exports-in-use",
-            "the flag turns the rule on",
-        ),
-        (
-            "--absent-component-props",
-            "absent-component-props",
-            "the flag turns the rule on",
-        ),
-        (
-            "--unused-deps",
-            "type-only-dependencies",
-            "off is the documented way to narrow the flag",
-        ),
-        (
-            "--unused-deps",
-            "test-only-dependencies",
-            "off is the documented way to narrow the flag",
-        ),
-        (
-            "--unused-deps",
-            "dev-dependencies-in-production",
-            "off is the documented way to narrow the flag",
-        ),
-        (
-            "--stale-suppressions",
-            "require-suppression-reason",
-            "an opt-in rule that defaults to off, not the subject of the flag",
-        ),
-    ];
+impl FamilyRequest {
+    fn can_report(&self, config: &ResolvedConfig, rule: Rule) -> bool {
+        if rule == Rule::InvalidThresholdOverride && !self.facts.has_threshold_overrides {
+            return false;
+        }
+        if self.enables_unset {
+            return !config.rules.explicitly_disabled.contains(rule);
+        }
+        config.rules.severity_for_kind(rule) != Severity::Off
+            || self.facts.run_by_overrides.contains(rule)
+    }
 
-    fn table_has(flag: &str, key: &str) -> bool {
-        REQUESTED_RULES.iter().any(|(table_flag, rules)| {
-            *table_flag == flag && rules.iter().any(|(rule, _)| *rule == key)
+    /// The entry of the request when the config turns off each rule that it
+    /// can report. A rule that is off by default does not count as turned off.
+    fn diagnostic(
+        &self,
+        config: &ResolvedConfig,
+        selected: RuleSet,
+    ) -> Option<WorkspaceDiagnostic> {
+        let eligible = self.rules.intersection(selected);
+        if eligible.iter().any(|rule| self.can_report(config, rule)) {
+            return None;
+        }
+        let disabled = eligible.intersection(config.rules.explicitly_disabled);
+        (!disabled.is_empty()).then(|| {
+            WorkspaceDiagnostic::new(
+                &config.root,
+                config.root.clone(),
+                WorkspaceDiagnosticKind::RequestedRuleOff {
+                    rule: self.name.to_owned(),
+                    flag: self.flag.to_owned(),
+                    rules: disabled
+                        .iter()
+                        .map(|rule| rule.descriptor().code.to_owned())
+                        .collect(),
+                },
+            )
+            .into_root_relative(&config.root)
         })
     }
+}
 
-    #[test]
-    fn every_filter_flag_row_is_in_the_table_or_a_named_exclusion() {
-        for row in ISSUE_KIND_META {
-            let (Some(flag), Some(key)) = (row.filter_flag, row.config_key) else {
-                continue;
-            };
-            let excluded = EXCLUDED_ROWS
+/// The requested rules that a health run did not check: the entries of an
+/// explicit rule selection, or the entries of the command and its detector
+/// flags.
+#[must_use]
+pub fn health_run_diagnostics(
+    config: &ResolvedConfig,
+    options: &HealthExecutionOptions<'_>,
+    files: &[DiscoveredFile],
+    modules: &[ModuleInfo],
+) -> Vec<WorkspaceDiagnostic> {
+    let run_by_overrides = rules_run_by_overrides(config, files);
+    let mut diagnostics = requested_rule_off_diagnostics(
+        config,
+        options.selection.explicit(),
+        run_by_overrides,
+        true,
+    );
+    diagnostics.extend(health_family_off_diagnostics(
+        config,
+        options,
+        run_by_overrides,
+        modules,
+    ));
+    diagnostics
+}
+
+/// Report a standalone `fallow health` run, or each of its detector flags,
+/// for which the config turned off every rule. An explicit rule selection
+/// reports its own entries, see [`requested_rule_off_diagnostics`].
+fn health_family_off_diagnostics(
+    config: &ResolvedConfig,
+    options: &HealthExecutionOptions<'_>,
+    run_by_overrides: RuleSet,
+    modules: &[ModuleInfo],
+) -> Vec<WorkspaceDiagnostic> {
+    let (flags, selection) = (options.flags, options.selection);
+    if !flags.contains(HealthExecutionFlags::STANDALONE) || !selection.explicit().is_empty() {
+        return Vec::new();
+    }
+    let facts = FamilyFacts {
+        run_by_overrides,
+        has_threshold_overrides: !config.health.threshold_overrides.is_empty()
+            || modules
                 .iter()
-                .any(|(excluded_flag, rule, _)| *excluded_flag == flag && *rule == key);
-            assert!(
-                table_has(flag, key) != excluded,
-                "{flag} / {key} must be in exactly one of the table and the exclusions"
-            );
-        }
-    }
-
-    #[test]
-    fn every_table_key_and_exclusion_is_a_registry_row_or_an_architecture_selector() {
-        for (flag, rules) in REQUESTED_RULES {
-            for (key, _) in *rules {
-                let registered = ISSUE_KIND_META
-                    .iter()
-                    .any(|row| row.config_key == Some(key));
-                assert!(registered, "{flag} names unknown rule {key}");
+                .any(|module| !module.inline_threshold_overrides().is_empty()),
+    };
+    let coverage = rule_group("coverage-gaps").unwrap_or_default();
+    let complexity = rule_group("complexity")
+        .unwrap_or_default()
+        .with(Rule::InvalidThresholdOverride);
+    let css = RuleSurface::Health
+        .rules()
+        .difference(coverage)
+        .difference(complexity);
+    let section = flags.contains(HealthExecutionFlags::SECTION_SELECTED);
+    // Runtime coverage has findings that no rule controls.
+    let whole_command = !section
+        && !flags.contains(HealthExecutionFlags::CSS)
+        && options.runtime_coverage.is_none();
+    let requests = [
+        (
+            section && flags.contains(HealthExecutionFlags::COMPLEXITY),
+            "complexity",
+            "--complexity",
+            complexity,
+        ),
+        (
+            flags.contains(HealthExecutionFlags::COVERAGE_GAPS),
+            "coverage-gaps",
+            "--coverage-gaps",
+            coverage,
+        ),
+        (
+            flags.contains(HealthExecutionFlags::CSS),
+            "css",
+            "--css",
+            css,
+        ),
+        (
+            whole_command,
+            "health",
+            "fallow health",
+            complexity.union(coverage),
+        ),
+    ];
+    requests
+        .into_iter()
+        .filter(|(requested, ..)| *requested)
+        .filter_map(|(_, name, flag, rules)| {
+            FamilyRequest {
+                name,
+                flag,
+                rules,
+                enables_unset: name == "coverage-gaps",
+                facts,
             }
-        }
-        for (flag, key, _) in EXCLUDED_ROWS {
-            assert!(
-                ISSUE_KIND_META
-                    .iter()
-                    .any(|row| row.filter_flag == Some(flag) && row.config_key == Some(key)),
-                "stale exclusion {flag} / {key}"
-            );
-        }
+            .diagnostic(config, selection.selected())
+        })
+        .collect()
+}
+
+/// Report a `fallow security` run for which the config turned off every rule.
+#[must_use]
+pub fn security_family_off_diagnostic(
+    config: &ResolvedConfig,
+    selection: Selection<RuleSet>,
+    run_by_overrides: RuleSet,
+) -> Option<WorkspaceDiagnostic> {
+    if !selection.explicit().is_empty() {
+        return None;
     }
+    FamilyRequest {
+        name: "security",
+        flag: "fallow security",
+        rules: RuleSurface::Security.rules(),
+        enables_unset: false,
+        facts: FamilyFacts {
+            run_by_overrides,
+            has_threshold_overrides: false,
+        },
+    }
+    .diagnostic(config, selection.selected())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fallow_types::rules::RULES;
 
     fn all_off(production: bool) -> ResolvedConfig {
         let mut config = fallow_config::FallowConfig::default().resolve(
@@ -378,15 +362,19 @@ mod tests {
             true,
             None,
         );
-        config.production = production;
+        config.runtime = config
+            .runtime
+            .with_value(fallow_config::ResolvedConfigFlags::PRODUCTION, production);
         let off = serde_json::Map::from_iter(
-            ISSUE_KIND_META
+            RULES
                 .iter()
-                .filter_map(|row| row.config_key)
+                .filter(|row| row.surface().is_some())
+                .map(|row| row.code)
                 .map(|key| (key.to_owned(), serde_json::json!("off"))),
         );
-        config.rules =
-            serde_json::from_value(serde_json::Value::Object(off)).expect("rules deserialize");
+        let project: fallow_config::FallowConfig =
+            serde_json::from_value(serde_json::json!({"rules":off})).expect("rules deserialize");
+        config.rules = project.rules;
         config
     }
 
@@ -394,145 +382,84 @@ mod tests {
         diagnostics
             .iter()
             .filter_map(|diagnostic| diagnostic.kind.requested_rule_off())
+            .map(|(rule, flag, _)| (rule, flag))
             .collect()
     }
 
-    /// With every rule off, each registered flag fires exactly its table rows,
-    /// and the function reads the severity by the row's key.
     #[test]
-    fn each_filter_flag_fires_the_rules_of_its_table_row() {
+    fn individual_rules_and_groups_name_only_requested_checks() {
         let config = all_off(false);
-        for flag in DEAD_CODE_FILTER_FLAGS.iter().copied() {
-            let expected: Vec<(&str, &str)> = ISSUE_KIND_META
-                .iter()
-                .filter(|row| row.filter_flag == Some(flag))
-                .filter_map(|row| row.config_key)
-                .filter(|key| {
-                    !EXCLUDED_ROWS
-                        .iter()
-                        .any(|(excluded, rule, _)| *excluded == flag && rule == key)
-                })
-                .fold(Vec::new(), |mut keys, key| {
-                    if !keys.iter().any(|(known, _)| *known == key) {
-                        keys.push((key, flag));
-                    }
-                    keys
-                });
-            assert_eq!(
-                rules_of(&requested_rule_off_diagnostics(&config, &[flag], true)),
-                expected,
-                "{flag}"
-            );
-        }
-    }
-
-    #[test]
-    fn a_rule_that_is_on_fires_no_entry() {
-        let mut config = all_off(false);
-        config.rules.unused_files = Severity::Warn;
-        assert!(requested_rule_off_diagnostics(&config, &["--unused-files"], true).is_empty());
+        let dev = RuleSet::empty().with(Rule::UnusedDevDependency);
         assert_eq!(
-            requested_rule_off_diagnostics(&config, &["--unused-exports"], true).len(),
-            1,
-            "positive control"
+            rules_of(&requested_rule_off_diagnostics(
+                &config,
+                dev,
+                RuleSet::empty(),
+                true
+            )),
+            [(
+                "unused-dev-dependency",
+                "--only-rules unused-dev-dependency"
+            )]
         );
-        config.rules = RulesConfig::default();
-        for flag in DEAD_CODE_FILTER_FLAGS.iter().copied() {
-            let entries = requested_rule_off_diagnostics(&config, &[flag], true);
-            assert!(rules_of(&entries).is_empty(), "{flag}: {entries:?}");
-        }
-    }
-
-    #[test]
-    fn production_silences_only_the_rules_it_forces_off() {
+        assert!(requested_rule_off_diagnostics(&config, dev, RuleSet::empty(), false).is_empty());
         assert_eq!(
             rules_of(&requested_rule_off_diagnostics(
                 &all_off(true),
-                &["--unused-deps"],
+                Selector::UnusedDeps.rules(),
+                RuleSet::empty(),
                 true
             )),
-            vec![("unused-dependencies", "--unused-deps")]
+            [("unused-dependency", "--only-rules unused-deps")]
         );
         assert_eq!(
             rules_of(&requested_rule_off_diagnostics(
-                &all_off(false),
-                &["--unused-deps"],
+                &config,
+                fallow_types::rules::resolve_rule_names(
+                    ["cycles", "boundaries", "policy-violation"],
+                    RuleSurface::Architecture
+                )
+                .unwrap(),
+                RuleSet::empty(),
                 true
             )),
-            vec![
-                ("unused-dependencies", "--unused-deps"),
-                ("unused-dev-dependencies", "--unused-deps"),
-                ("unused-optional-dependencies", "--unused-deps"),
+            [
+                ("circular-dependency", "--only-rules cycles"),
+                ("re-export-cycle", "--only-rules cycles"),
+                ("package-cycle", "--only-rules cycles"),
+                ("boundary-violation", "--only-rules boundaries"),
+                ("boundary-coverage", "--only-rules boundaries"),
+                ("boundary-call-violation", "--only-rules boundaries"),
+                ("policy-violation", "--only-rules policy-violation")
             ]
         );
     }
 
     #[test]
-    fn a_run_without_dependency_findings_skips_only_the_dependency_rules() {
-        assert_eq!(
-            rules_of(&requested_rule_off_diagnostics(
-                &all_off(false),
-                &["--unused-deps", "--unused-files"],
-                false,
-            )),
-            vec![("unused-files", "--unused-files")]
-        );
-    }
-
-    #[test]
-    fn an_empty_selection_and_an_unknown_flag_fire_nothing() {
-        let config = all_off(false);
-        assert!(requested_rule_off_diagnostics(&config, &[], true).is_empty());
-        assert!(requested_rule_off_diagnostics(&config, &["--not-a-flag"], true).is_empty());
-        assert_eq!(
-            requested_rule_off_diagnostics(&config, &["--not-a-flag", "--unused-files"], true)
-                .len(),
-            1,
-            "positive control"
-        );
-    }
-
-    #[test]
-    fn architecture_selectors_map_to_their_rules_and_dedupe_by_key() {
-        let config = all_off(false);
-        assert_eq!(
-            rules_of(&requested_rule_off_diagnostics(
-                &config,
-                &architecture_requested_flags(true, true, true),
-                true,
-            )),
-            vec![
-                ("circular-dependencies", "--cycles"),
-                ("re-export-cycle", "--cycles"),
-                ("package-cycle", "--cycles"),
-                ("boundary-violation", "--boundaries"),
-                ("policy-violation", "--policy"),
-            ]
-        );
-        assert!(architecture_requested_flags(false, false, false).is_empty());
-        assert_eq!(
-            rules_of(&requested_rule_off_diagnostics(
-                &config,
-                &["--cycles", "--circular-deps"],
-                true,
-            ))
-            .len(),
-            3,
-            "one entry per config key"
-        );
-    }
-
-    #[test]
-    fn the_stale_suppressions_flag_ignores_the_opt_in_reason_rule() {
+    fn active_rules_and_implicit_requests_are_silent() {
         let mut config = all_off(false);
-        config.rules.require_suppression_reason = Severity::Error;
+        config.rules.unused_files = Severity::Warn;
+        assert!(
+            requested_rule_off_diagnostics(&config, RuleSet::empty(), RuleSet::empty(), true)
+                .is_empty()
+        );
+        assert!(
+            requested_rule_off_diagnostics(
+                &config,
+                Selector::UnusedFiles.rules(),
+                RuleSet::empty(),
+                true
+            )
+            .is_empty()
+        );
         assert_eq!(
             rules_of(&requested_rule_off_diagnostics(
                 &config,
-                &["--stale-suppressions"],
+                Selector::StaleSuppressions.rules(),
+                RuleSet::empty(),
                 true
             )),
-            vec![("stale-suppressions", "--stale-suppressions")]
+            [("stale-suppression", "--only-rules suppressions")]
         );
     }
 }

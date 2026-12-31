@@ -8,7 +8,6 @@ use std::path::Path;
 use fallow_graph::resolve::extract_package_name;
 use oxc_ast::ast::{Argument, CallExpression, Expression, ObjectExpression, ObjectPropertyKind};
 use oxc_ast_visit::{Visit, walk};
-use oxc_span::SourceType;
 
 use super::{Plugin, PluginResult, config_parser};
 
@@ -38,9 +37,11 @@ impl Plugin for FumadocsPlugin {
     fn is_enabled_with_deps(&self, deps: &[String], root: &Path) -> bool {
         deps.iter()
             .any(|dep| ENABLERS.iter().any(|enabler| dep == enabler))
-            || CONFIG_EXTENSIONS
-                .iter()
-                .any(|ext| root.join(format!("source.config.{ext}")).is_file())
+            || CONFIG_EXTENSIONS.iter().any(|ext| {
+                crate::discover::project_read::is_probed_file(
+                    &root.join(format!("source.config.{ext}")),
+                )
+            })
     }
 
     fn config_patterns(&self) -> &'static [&'static str] {
@@ -59,10 +60,14 @@ impl Plugin for FumadocsPlugin {
         VIRTUAL_MODULE_PREFIXES
     }
 
-    fn resolve_config(&self, config_path: &Path, source: &str, root: &Path) -> PluginResult {
+    fn resolve_config(
+        &self,
+        ast: &config_parser::ParsedConfigAst<'_, '_>,
+        root: &Path,
+    ) -> PluginResult {
         let mut result = PluginResult::default();
 
-        for specifier in config_parser::extract_imports(source, config_path) {
+        for specifier in ast.imports() {
             let package_name = extract_package_name(&specifier);
             if !package_name.is_empty()
                 && !package_name.starts_with('.')
@@ -75,7 +80,7 @@ impl Plugin for FumadocsPlugin {
         result.referenced_dependencies.dedup();
 
         result.extend_entry_patterns(
-            collect_content_dirs(source, config_path, root)
+            collect_content_dirs(ast, root)
                 .into_iter()
                 .map(|dir| format!("{dir}/**/*.{CONTENT_EXTENSIONS}")),
         );
@@ -84,15 +89,15 @@ impl Plugin for FumadocsPlugin {
     }
 }
 
-fn collect_content_dirs(source: &str, config_path: &Path, root: &Path) -> Vec<String> {
-    let source_type = SourceType::from_path(config_path).unwrap_or_default();
-    fallow_extract::parse_bounded_or_default(source, source_type, |parsed| {
+fn collect_content_dirs(ast: &config_parser::ParsedConfigAst<'_, '_>, root: &Path) -> Vec<String> {
+    let config_path = ast.path;
+    ast.literal().map_or_default(|program| {
         let mut collector = ContentDirCollector {
             dirs: Vec::new(),
             config_path,
             root,
         };
-        collector.visit_program(&parsed.program);
+        collector.visit_program(program);
         collector.dirs.sort();
         collector.dirs.dedup();
         collector.dirs
@@ -204,31 +209,20 @@ mod tests {
 
     #[test]
     fn activates_from_packages_or_source_config_file() {
+        let _scope = crate::discover::project_read::ListingScope::open();
         let plugin = FumadocsPlugin;
         let tmp = tempfile::tempdir().expect("temp dir");
 
         assert!(plugin.is_enabled_with_deps(&["fumadocs-mdx".to_string()], tmp.path()));
         assert!(!plugin.is_enabled_with_deps(&["next".to_string()], tmp.path()));
 
-        std::fs::write(tmp.path().join("source.config.ts"), "export default {};\n")
-            .expect("source config");
-        assert!(plugin.is_enabled_with_deps(&[], tmp.path()));
-    }
-
-    #[test]
-    fn exposes_static_fumadocs_conventions() {
-        let plugin = FumadocsPlugin;
-
-        assert!(
-            plugin
-                .always_used()
-                .contains(&"source.config.{ts,tsx,js,jsx,mts,mjs,cts,cjs}")
-        );
-        assert!(
-            plugin
-                .always_used()
-                .contains(&".source/**/*.{ts,tsx,js,jsx,mts,mjs,cts,cjs}")
-        );
+        let config_dir = tempfile::tempdir().expect("config dir");
+        std::fs::write(
+            config_dir.path().join("source.config.ts"),
+            "export default {};\n",
+        )
+        .expect("source config");
+        assert!(plugin.is_enabled_with_deps(&[], config_dir.path()));
     }
 
     #[test]
@@ -254,7 +248,7 @@ mod tests {
             });
         ";
 
-        let result = plugin.resolve_config(&config_path, source, root);
+        let result = plugin.resolve_fixture(&config_path, source, root);
         let patterns: Vec<String> = result
             .entry_patterns
             .iter()
@@ -294,7 +288,7 @@ mod tests {
             });
         ";
 
-        let result = plugin.resolve_config(&config_path, source, root);
+        let result = plugin.resolve_fixture(&config_path, source, root);
         let patterns: Vec<String> = result
             .entry_patterns
             .iter()

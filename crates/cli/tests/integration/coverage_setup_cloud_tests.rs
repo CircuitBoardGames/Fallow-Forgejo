@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 
 use crate::common::{CommandOutput, fallow_bin, parse_json};
-use crate::http_stub::read_request;
+use crate::http_stub::{accept_expected, read_request};
 
 const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
 
@@ -30,8 +30,8 @@ fn serve(responses: Vec<(u16, String)>) -> (String, Captured, thread::JoinHandle
     let captured: Captured = Arc::new(Mutex::new(Vec::new()));
     let sink = Arc::clone(&captured);
     let handle = thread::spawn(move || {
-        for (status, body) in responses {
-            let (mut stream, _) = listener.accept().expect("accept request");
+        for (index, (status, body)) in responses.into_iter().enumerate() {
+            let mut stream = accept_expected(&listener, index + 1);
             let request = read_request(&mut stream);
             sink.lock().expect("capture lock").push(request);
             write_response(&mut stream, status, &body);
@@ -84,11 +84,7 @@ fn run(args: &[&str], root: &Path) -> CommandOutput {
         .env_remove("CI_PROJECT_PATH")
         .output()
         .expect("run fallow");
-    CommandOutput {
-        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-        code: output.status.code().unwrap_or(-1),
-    }
+    CommandOutput::from_process(output)
 }
 
 fn activation_body(complete: bool) -> String {
@@ -228,29 +224,35 @@ fn cloud_plan_for_a_node_service_sets_the_commit_sha_and_v8_coverage() {
 }
 
 #[test]
-fn cloud_plan_refuses_a_project_id_that_could_become_a_flag() {
+fn cloud_plan_refuses_invalid_input_in_the_selected_format() {
     let project = vite_project();
-    let output = run(
-        &[
-            "coverage",
-            "setup",
-            "--cloud",
-            "--json",
-            "--project-id=-x/web",
-        ],
-        project.path(),
-    );
-    assert_eq!(output.code, 2, "stdout: {}", output.stdout);
-    assert!(output.stderr.contains("project id"), "{}", output.stderr);
-}
+    for (flag, message) in [
+        // A leading `-` would read as a flag in the commands of the plan.
+        ("--project-id=-x/web", "project id"),
+        ("--git-sha=<deployed-sha>", "git sha"),
+        // The endpoint goes into a shell command.
+        (r#"--api-endpoint=https://x"; id; echo ""#, "API endpoint"),
+    ] {
+        for json in [&["--json"][..], &["--format", "json"]] {
+            let output = run(
+                &[&["coverage", "setup", "--cloud", flag], json].concat(),
+                project.path(),
+            );
+            assert_eq!(output.code, 2, "stdout: {}", output.stdout);
+            let error = parse_json(&output);
+            assert_eq!(error["error"], true, "{error}");
+            assert_eq!(error["exit_code"], 2, "{error}");
+            assert!(
+                error["message"].as_str().unwrap().contains(message),
+                "{error}"
+            );
+        }
 
-#[test]
-fn local_setup_json_has_no_cloud_block() {
-    let project = vite_project();
-    let output = run(&["coverage", "setup", "--json"], project.path());
-    assert_eq!(output.code, 0, "stderr: {}", output.stderr);
-    let json = parse_json(&output);
-    assert!(json.get("cloud").is_none());
+        let output = run(&["coverage", "setup", "--cloud", flag], project.path());
+        assert_eq!(output.code, 2, "stdout: {}", output.stdout);
+        assert!(output.stdout.is_empty(), "{}", output.stdout);
+        assert!(output.stderr.contains(message), "{}", output.stderr);
+    }
 }
 
 #[test]
@@ -352,13 +354,6 @@ fn wait_stops_at_once_on_an_auth_error() {
     assert_eq!(output.code, 2, "stderr: {}", output.stderr);
     let json = parse_json(&output);
     assert_eq!(json["cloud"]["wait"]["outcome"], "error");
-}
-
-#[test]
-fn wait_needs_the_cloud_flag() {
-    let project = vite_project();
-    let output = run(&["coverage", "setup", "--wait"], project.path());
-    assert_eq!(output.code, 2, "stdout: {}", output.stdout);
 }
 
 #[test]
@@ -486,26 +481,6 @@ fn cloud_plan_leaves_an_unsafe_build_dir_out_of_the_shell_steps() {
 }
 
 #[test]
-fn cloud_plan_refuses_an_endpoint_that_could_break_the_shell() {
-    let project = vite_project();
-    let output = run(
-        &[
-            "coverage",
-            "setup",
-            "--cloud",
-            "--json",
-            "--project-id",
-            "acme/web",
-            "--api-endpoint",
-            r#"https://x"; id; echo ""#,
-        ],
-        project.path(),
-    );
-    assert_eq!(output.code, 2, "stdout: {}", output.stdout);
-    assert!(output.stderr.contains("API endpoint"), "{}", output.stderr);
-}
-
-#[test]
 fn cloud_plan_sends_every_step_to_a_custom_endpoint() {
     let project = vite_project();
     let output = run(
@@ -536,26 +511,6 @@ fn cloud_plan_sends_every_step_to_a_custom_endpoint() {
         steps.contains("https://staging.example.test/v1/deployments"),
         "{steps}"
     );
-}
-
-#[test]
-fn cloud_plan_refuses_an_invalid_explicit_sha() {
-    let project = vite_project();
-    let output = run(
-        &[
-            "coverage",
-            "setup",
-            "--cloud",
-            "--json",
-            "--project-id",
-            "acme/web",
-            "--git-sha",
-            "<deployed-sha>",
-        ],
-        project.path(),
-    );
-    assert_eq!(output.code, 2, "stdout: {}", output.stdout);
-    assert!(output.stderr.contains("git sha"), "{}", output.stderr);
 }
 
 #[test]
@@ -607,35 +562,6 @@ fn cloud_plan_for_nextjs_has_no_browser_key_or_build_variable() {
         json["cloud"]["source_maps"]["dirs"],
         serde_json::json!([".next"])
     );
-}
-
-#[test]
-fn wait_stops_at_once_on_a_scope_error() {
-    let project = vite_project();
-    let (endpoint, captured, handle) = serve(vec![(
-        403,
-        r#"{"error":true,"message":"This key cannot read","code":"scope_insufficient"}"#.to_owned(),
-    )]);
-    let output = run(
-        &[
-            "coverage",
-            "setup",
-            "--cloud",
-            "--wait",
-            "--json",
-            "--project-id",
-            "acme/web",
-            "--git-sha",
-            SHA,
-            "--api-endpoint",
-            &endpoint,
-        ],
-        project.path(),
-    );
-    handle.join().expect("server joins");
-    assert_eq!(output.code, 2, "stderr: {}", output.stderr);
-    assert_eq!(captured.lock().unwrap().len(), 1);
-    assert_eq!(parse_json(&output)["cloud"]["wait"]["outcome"], "error");
 }
 
 #[test]

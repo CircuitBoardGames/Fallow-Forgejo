@@ -4,14 +4,14 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { createInterface } from "node:readline";
 
-import { SESSION_TOKEN_ENV } from "../../src/generated-protocol.mjs";
+import { SESSION_TOKEN_ENV, WIRE_PROTOCOL_VERSION } from "../../src/generated-protocol.mjs";
+import { readLines } from "../../src/protocol.mjs";
 
 const COMPANION = fileURLToPath(new URL("../../src/companion.mjs", import.meta.url));
 
 // The API gives each companion a private temp directory and deletes it after
-// the companion ends (`crates/api/src/mutation/companion_temp.rs`). A test
+// the companion ends (`crates/mutation-runner/src/mutation/companion_temp.rs`). A test
 // often kills the companion before `shutdown`, so the adapter never removes
 // its work directory. The same private directory keeps those leftovers out of
 // the system temp directory. A worker of a killed companion can still write
@@ -25,6 +25,8 @@ process.on("exit", () => {
   for (const dir of companionTempDirs) removeTempDir(dir);
 });
 
+const MUTATION_ENV_PREFIX = "FALLOW_MUTATION_";
+
 /**
  * Starts the companion as a child process with a new session token, and
  * reads its stdout as the API does: a line that starts with the token is a
@@ -37,6 +39,10 @@ process.on("exit", () => {
  * get. `setEnv` gives the companion more variables, as a shell environment
  * does. `setEnv` applies after `unsetEnv`. The companion gets a private temp
  * directory in `TMPDIR`, `TMP` and `TEMP`, and `setEnv` can replace it.
+ * The companion never gets a `FALLOW_MUTATION_` variable of this process, for
+ * example `FALLOW_MUTATION_E2E_REQUIRED` of a developer shell: the tests
+ * check that no such variable reaches a test process. Only `setEnv` can give
+ * one.
  */
 export const startCompanion = ({
   token = randomBytes(16).toString("hex"),
@@ -46,6 +52,9 @@ export const startCompanion = ({
   setEnv = {},
 } = {}) => {
   const env = { ...process.env };
+  for (const name of Object.keys(env)) {
+    if (name.startsWith(MUTATION_ENV_PREFIX)) delete env[name];
+  }
   for (const name of unsetEnv) delete env[name];
   const tempDir = mkdtempSync(join(tmpdir(), "fallow-mtt-"));
   companionTempDirs.add(tempDir);
@@ -63,7 +72,7 @@ export const startCompanion = ({
   child.stderr.on("data", (chunk) => {
     stderr += chunk;
   });
-  createInterface({ input: child.stdout }).on("line", (rawLine) => {
+  readLines(child.stdout, (rawLine) => {
     if (!rawLine.startsWith(prefix)) {
       strayLines.push(rawLine);
       return;
@@ -104,11 +113,20 @@ export const startCompanion = ({
     });
   };
   const sendRaw = (text) => child.stdin.write(`${text}\n`);
-  const send = (message) => sendRaw(JSON.stringify(message));
-  const request = async (message) => {
+  const send = (message) => sendRaw(JSON.stringify({ v: WIRE_PROTOCOL_VERSION, ...message }));
+  const requestWithProgress = async (message) => {
     send(message);
-    return JSON.parse(await nextLine());
+    const progress = [];
+    for (;;) {
+      const parsed = JSON.parse(await nextLine());
+      if (parsed.type === "dry_run_progress") {
+        progress.push(parsed);
+        continue;
+      }
+      return { response: parsed, progress };
+    }
   };
+  const request = async (message) => (await requestWithProgress(message)).response;
   return {
     child,
     exited,
@@ -116,6 +134,7 @@ export const startCompanion = ({
     strayLines,
     nextLine,
     request,
+    requestWithProgress,
     send,
     sendRaw,
     stderr: () => stderr,

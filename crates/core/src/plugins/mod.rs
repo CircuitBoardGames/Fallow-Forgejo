@@ -1,9 +1,12 @@
 //! Plugin system for framework-aware codebase analysis.
 //!
-//! Plugins read JS, TS and JSON config files with the Oxc parser and walk the
-//! AST. They never run JavaScript. Each plugin implements the [`Plugin`] trait
-//! with static defaults (entry patterns, config file patterns, used exports)
-//! and reads config files for entries, dependencies and setup files.
+//! Built-in framework plugins read JS, TS and JSON config files with the Oxc
+//! parser and walk the AST. They never run JavaScript. Each plugin implements
+//! the [`Plugin`] trait with static defaults (entry patterns, config file
+//! patterns, used exports) and reads config files for entries, dependencies and
+//! setup files. Opt-in `fallow.config.{ts,mts,js,mjs}` evaluation lives in
+//! `fallow-code-mode` and lowers to the same static configuration before
+//! `fallow-core` runs.
 
 use std::path::{Path, PathBuf};
 
@@ -11,75 +14,14 @@ use fallow_config::{
     AutoImportRule, EntryPointRole, JsxImportSourceRule, PackageJson, UsedClassMemberRule,
 };
 use fallow_types::semantic::SemanticFrameworkContract;
-use regex::Regex;
 
-const TEST_ENTRY_POINT_PLUGINS: &[&str] = &[
-    "ava",
-    "bun",
-    "deno",
-    "cucumber",
-    "cypress",
-    "jasmine",
-    "jest",
-    "k6",
-    "mocha",
-    "playwright",
-    "rstest",
-    "tap",
-    "tsd",
-    "vitest",
-    "webdriverio",
-];
-
-const RUNTIME_ENTRY_POINT_PLUGINS: &[&str] = &[
-    "adonis",
-    "angular",
-    "astro",
-    "browser-extension",
-    "convex",
-    "docusaurus",
-    "egg",
-    "electron",
-    "ember",
-    "eve",
-    "expo",
-    "expo-router",
-    "flue",
-    "gatsby",
-    "hardhat",
-    "kibana",
-    "module-federation",
-    "nestjs",
-    "next-intl",
-    "nextjs",
-    "nitro",
-    "nuxt",
-    "obsidian",
-    "parcel",
-    "qwik",
-    "react-native",
-    "react-router",
-    "redwoodsdk",
-    "remix",
-    "rolldown",
-    "rollup",
-    "rsbuild",
-    "rspack",
-    "sanity",
-    "supabase",
-    "sveltekit",
-    "tanstack-router",
-    "tsdown",
-    "tsup",
-    "vercel",
-    "vite",
-    "vite-plus",
-    "vitepress",
-    "waku",
-    "webpack",
-    "wrangler",
-    "wxt",
-];
+pub use config_diagnostic::{PluginConfigDiagnostic, PluginConfigEffect};
+use entry_point_roles::builtin_entry_point_role;
+#[cfg(test)]
+use entry_point_roles::{
+    RUNTIME_ENTRY_POINT_PLUGINS, SUPPORT_ENTRY_POINT_PLUGINS, TEST_ENTRY_POINT_PLUGINS,
+};
+pub use marked_files::MarkedFileRule;
 
 /// Whether an entry rule of `result` matches the project-relative `path`, as
 /// entry point discovery compiles and matches the rules.
@@ -92,142 +34,21 @@ fn entry_rules_match(result: &PluginResult, path: &str) -> bool {
         .any(|rule| rule.matches(path))
 }
 
-#[cfg(test)]
-const SUPPORT_ENTRY_POINT_PLUGINS: &[&str] = &[
-    "alchemy",
-    "content-collections",
-    "contentlayer",
-    "danger",
-    "drizzle",
-    "fumadocs",
-    "i18next",
-    "knex",
-    "kysely",
-    "mintlify",
-    "msw",
-    "opencode",
-    "prisma",
-    "storybook",
-    "stryker",
-    "typeorm",
-    "velite",
-];
-
-/// Which workspace diagnostic kind a plugin-stage advisory becomes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PluginConfigEffect {
-    /// The plugin could not read the key in full, so part of what it declares
-    /// never reached the analysis.
-    Unreadable,
-    /// The plugin read the key and does not model its effect, so a modeled
-    /// default the run would otherwise have applied stood down.
-    NotModeled,
-}
-
-/// One advisory about a config file a plugin read, before it becomes a
-/// [`fallow_config::WorkspaceDiagnostic`].
-///
-/// A plugin knows the fact (which config file, which key, why) but not the root
-/// the message renders against: in a workspace run its own `root` is the package
-/// root, while the diagnostic's path and message are project-root-relative. The
-/// conversion therefore happens once, where every plugin result has converged on
-/// the project root, and `config_path` is kept ABSOLUTE until then so the
-/// registry's canonical dedupe and the serialized root-relative form both work
-/// from one value (issue #2736).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PluginConfigDiagnostic {
-    /// Absolute path of the config file that was read.
-    pub config_path: PathBuf,
-    /// The plugin that read it, as it labels itself. Module Federation options
-    /// reach four bundler plugins inline, and each names itself rather than the
-    /// reader, because the config file the user must edit is the bundler's.
-    pub plugin: String,
-    /// The config key the advisory is about (`exposes`, `remotes`,
-    /// `components`, `imports`).
-    pub key: String,
-    /// Why, as a kebab-case token from the resulting kind's open set.
-    pub reason: String,
-    /// Which workspace diagnostic kind this becomes.
-    pub effect: PluginConfigEffect,
-}
-
-impl PluginConfigDiagnostic {
-    /// Build an advisory about a key a plugin could not read in full.
-    pub(super) fn unreadable(
-        config_path: &Path,
-        plugin: &str,
-        key: &str,
-        reason: &'static str,
-    ) -> Self {
-        Self {
-            config_path: config_path.to_path_buf(),
-            plugin: plugin.to_owned(),
-            key: key.to_owned(),
-            reason: reason.to_owned(),
-            effect: PluginConfigEffect::Unreadable,
-        }
-    }
-
-    /// Build an advisory about a key whose effect the plugin does not model.
-    pub(crate) fn not_modeled(
-        config_path: &Path,
-        plugin: &str,
-        key: &str,
-        reason: &'static str,
-    ) -> Self {
-        Self {
-            config_path: config_path.to_path_buf(),
-            plugin: plugin.to_owned(),
-            key: key.to_owned(),
-            reason: reason.to_owned(),
-            effect: PluginConfigEffect::NotModeled,
-        }
-    }
-
-    /// Render this advisory against the PROJECT root, which is the root every
-    /// consumer's paths are relative to.
-    #[must_use]
-    pub fn into_workspace_diagnostic(self, root: &Path) -> fallow_config::WorkspaceDiagnostic {
-        let Self {
-            config_path,
-            plugin,
-            key,
-            reason,
-            effect,
-        } = self;
-        let kind = match effect {
-            PluginConfigEffect::Unreadable => {
-                fallow_config::WorkspaceDiagnosticKind::PluginConfigUnreadable {
-                    plugin,
-                    key,
-                    reason,
-                }
-            }
-            PluginConfigEffect::NotModeled => {
-                fallow_config::WorkspaceDiagnosticKind::PluginEffectNotModeled {
-                    plugin,
-                    key,
-                    reason,
-                }
-            }
-        };
-        fallow_config::WorkspaceDiagnostic::new(root, config_path, kind)
-    }
-}
-
 /// Result of resolving a plugin's config file.
 #[derive(Debug, Default)]
 pub struct PluginResult {
     /// Additional entry point glob patterns discovered from config.
     entry_patterns: Vec<PathRule>,
-    /// When true, `entry_patterns` from config replace the plugin's static
-    /// `entry_patterns()` defaults instead of adding to them. Tools like Vitest
-    /// and Jest treat their config's include/testMatch as a replacement for built-in
-    /// defaults, so when the config is explicit the static patterns must be dropped.
+    /// When true, `entry_patterns` from config replace the static
+    /// `entry_patterns()` defaults instead of adding to them, as the Vitest
+    /// include and the Jest testMatch do for the defaults of these tools.
     replace_entry_patterns: bool,
+    /// What a replacing config with no `entry_patterns` does.
+    empty_entry_patterns: registry::EmptyEntryPatterns,
     /// When true, a replacing config removes only the static defaults, and the
     /// replacing configs of one plugin run add their patterns together. When
-    /// false, the last replacing config of the plugin wins.
+    /// false, the last replacing config of the plugin wins. The same rule
+    /// applies to `used_exports` under `replace_used_export_rules`.
     accumulate_config_entry_patterns: bool,
     /// When true, `used_exports` from config replace the plugin's static
     /// `used_export_rules()` defaults instead of adding to them.
@@ -255,8 +76,26 @@ pub struct PluginResult {
     always_used_files: Vec<String>,
     /// Path alias mappings discovered from config (prefix -> replacement directory).
     path_aliases: Vec<(String, String)>,
+    /// Path aliases that apply only to the files of one directory. The scope
+    /// and the replacement are relative to the root of the plugin run. The
+    /// `path_aliases` apply to the files of the package that owns the config.
+    scoped_path_aliases: Vec<fallow_graph::resolve::ScopedPathAlias>,
+    /// Wildcard alias rules discovered from config (e.g. `"foo/*": "./stubs/*"`).
+    wildcard_aliases: Vec<fallow_graph::resolve::WildcardAlias>,
+    /// The prefixes of the `path_aliases` that point at a directory that the
+    /// config names. An unresolved import under one of these prefixes reports,
+    /// also when a virtual module prefix of the plugin matches it.
+    checked_alias_prefixes: Vec<String>,
     /// Setup/helper files referenced from config.
     setup_files: Vec<PathBuf>,
+    /// The files and interface of a Mocha run.
+    mocha_files: Option<Box<MochaFiles>>,
+    /// The files that a tool selects by a call or a comment in their source.
+    marked_files: Vec<MarkedFileRule>,
+    /// Source files that a test runner alias names as its replacement. They
+    /// stay used like a setup file, but a runner does not load them for each
+    /// test.
+    test_alias_files: Vec<PathBuf>,
     /// Test fixture glob patterns discovered from config.
     fixture_patterns: Vec<String>,
     /// Absolute directories to include when resolving SCSS/Sass `@import` and
@@ -267,6 +106,8 @@ pub struct PluginResult {
     /// the importing file retry against each include path using the SCSS
     /// partial / directory-index conventions.
     scss_include_paths: Vec<PathBuf>,
+    /// The Sass load paths that the config gives to Vite.
+    style_load_paths: Vec<fallow_graph::resolve::StyleLoadPaths>,
     /// URL-to-filesystem static directory mappings discovered from tool config.
     /// Each tuple is `(absolute_source_dir, normalized_url_mount)`.
     static_dir_mappings: Vec<(PathBuf, String)>,
@@ -289,52 +130,19 @@ pub struct PluginResult {
     /// config sets no import source. The analysis credits a package only when
     /// a matching file has JSX and no pragma. These rules never add a graph
     /// edge.
-    jsx_package_credits: Vec<JsxImportSourceRule>,
+    jsx_package_credits: Vec<registry::JsxPackageCreditRule>,
     /// The directories of the tsconfig files that set the JSX runtime of
-    /// TypeScript files, through `jsxImportSource` or a `jsx` mode that adds
-    /// no automatic runtime import. Vite then does not use the default
-    /// `react` runtime for the TypeScript files below these directories.
-    tsconfig_jsx_dirs: Vec<PathBuf>,
-}
-
-/// What a Module Federation config declares, and where, for the trace output.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FederationSource {
-    /// What the config names.
-    pub target: FederationSourceTarget,
-    /// The absolute path of the config file.
-    pub config_path: PathBuf,
-    /// The plugin that read the config, as it labels itself.
-    pub plugin: String,
-    /// The config key that names the target.
-    pub key: &'static str,
-}
-
-/// The thing a [`FederationSource`] names.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum FederationSourceTarget {
-    /// An `exposes` target, as the entry-point rule it became.
-    Exposed(PathRule),
-    /// A `remotes` alias.
-    Remote(String),
-}
-
-impl FederationSource {
-    #[must_use]
-    fn prefixed(&self, ws_prefix: &str) -> Self {
-        let target = match &self.target {
-            FederationSourceTarget::Exposed(rule) => {
-                FederationSourceTarget::Exposed(rule.prefixed(ws_prefix))
-            }
-            FederationSourceTarget::Remote(alias) => FederationSourceTarget::Remote(alias.clone()),
-        };
-        Self {
-            target,
-            config_path: self.config_path.clone(),
-            plugin: self.plugin.clone(),
-            key: self.key,
-        }
-    }
+    /// TypeScript files, each with the runtime that the tsconfig selects.
+    /// Vite then does not use its own default runtime for the TypeScript
+    /// files below these directories.
+    tsconfig_jsx_dirs: Vec<registry::TsconfigJsxDir>,
+    /// In-root tsconfig files named by `references[].path` of a tsconfig.
+    tsconfig_references: Vec<PathBuf>,
+    /// The directories of the apps that an end-to-end runner starts as its
+    /// web server. See [`web_server_app`].
+    web_server_app_dirs: Vec<PathBuf>,
+    /// Scoped production-output bundling facts reported by this plugin.
+    production_output_bundling: Vec<(String, ProductionOutputBundling)>,
 }
 
 /// Match the Module Federation sources of one analysis against the discovered
@@ -421,39 +229,103 @@ const CONFIG_ONLY_EXPORT_NAMES: &[&str] = &[
     "viewport",
 ];
 
-/// Record why the unused devDependency check credits each plugin tooling
+/// Record why the unused-dependency check credits each plugin tooling
 /// dependency, so `--trace-dependency` explains the credit instead of calling
 /// the dependency unused.
 fn push_tooling_trace_credits(
     provenance: &mut fallow_types::trace::TraceProvenance,
-    root: &Path,
+    config: &fallow_config::ResolvedConfig,
     workspaces: &[fallow_config::WorkspaceInfo],
     plugin_result: &AggregatedPluginResult,
 ) {
-    for entry in &plugin_result.plugin_tooling {
-        let Some(evidence) = entry.evidence(&plugin_result.script_used_packages) else {
-            continue;
-        };
-        let credit = match evidence {
-            PluginToolingEvidence::OwnConfig(config) => fallow_types::trace::ToolingCredit {
-                reason: "plugin-config".to_owned(),
-                plugin: Some(entry.plugin.clone()),
-                config: Some(config.strip_prefix(root).unwrap_or(config).to_path_buf()),
-                reference: None,
-            },
-            PluginToolingEvidence::Reference(name) => fallow_types::trace::ToolingCredit {
-                reason: "plugin-reference".to_owned(),
-                plugin: Some(entry.plugin.clone()),
-                config: None,
-                reference: Some(name.to_owned()),
-            },
-        };
-        for dependency in &entry.dependencies {
-            provenance.push_tooling_credit(dependency.clone(), credit.clone());
+    let root = config.root.as_path();
+    let manifests = read_trace_manifests(root, &config.ignore_patterns, workspaces);
+    trace_provenance::push_plugin_evidence_trace_credits(
+        provenance,
+        root,
+        &manifests,
+        plugin_result,
+    );
+    push_production_tooling_trace_credits(provenance, root, &manifests, plugin_result);
+    push_types_trace_credits(provenance, plugin_result);
+    push_catalogue_trace_credits(provenance, root, &manifests, plugin_result);
+    push_implicit_trace_credits(provenance, root, &manifests);
+    trace_provenance::push_config_reference_trace_credits(
+        provenance,
+        root,
+        &manifests,
+        plugin_result,
+    );
+    trace_provenance::push_platform_binary_trace_credits(provenance, root, &manifests);
+}
+
+/// Record the credit of each implicit dependency, such as `react-dom` or an
+/// `@types/` package, that a manifest lists in `dependencies` or
+/// `optionalDependencies`. The unused-dependency check never reports these
+/// names in those sections, so the trace names the first declaring manifest.
+fn push_implicit_trace_credits(
+    provenance: &mut fallow_types::trace::TraceProvenance,
+    root: &Path,
+    manifests: &[(PathBuf, serde_json::Value)],
+) {
+    let mut seen: rustc_hash::FxHashSet<&str> = rustc_hash::FxHashSet::default();
+    for (path, manifest) in manifests {
+        for section in ["dependencies", "optionalDependencies"] {
+            let Some(names) = manifest.get(section).and_then(serde_json::Value::as_object) else {
+                continue;
+            };
+            for name in names.keys() {
+                if !crate::analyze::is_implicit_dependency(name) || !seen.insert(name) {
+                    continue;
+                }
+                provenance.push_tooling_credit(
+                    name.clone(),
+                    fallow_types::trace::ToolingCredit {
+                        reason: "implicit-dependency".to_owned(),
+                        plugin: None,
+                        config: Some(path.strip_prefix(root).unwrap_or(path).to_path_buf()),
+                        reference: None,
+                    },
+                );
+            }
         }
     }
-    push_types_trace_credits(provenance, plugin_result);
-    push_catalogue_trace_credits(provenance, root, workspaces, plugin_result);
+}
+
+/// Record the credit of each plugin tooling dependency that a manifest lists
+/// in `dependencies`. The unused-dependency check credits the tooling of an
+/// active plugin in `dependencies` without a config file or a script
+/// reference, so the trace names the plugin and the first declaring manifest
+/// (issue #5250).
+fn push_production_tooling_trace_credits(
+    provenance: &mut fallow_types::trace::TraceProvenance,
+    root: &Path,
+    manifests: &[(PathBuf, serde_json::Value)],
+    plugin_result: &AggregatedPluginResult,
+) {
+    let mut seen: rustc_hash::FxHashSet<&str> = rustc_hash::FxHashSet::default();
+    for entry in &plugin_result.plugin_tooling {
+        for dependency in &entry.dependencies {
+            if !seen.insert(dependency.as_str()) {
+                continue;
+            }
+            let Some((path, _)) = manifests
+                .iter()
+                .find(|(_, manifest)| manifest_lists(manifest, "dependencies", dependency))
+            else {
+                continue;
+            };
+            provenance.push_tooling_credit(
+                dependency.clone(),
+                fallow_types::trace::ToolingCredit {
+                    reason: "plugin-dependency".to_owned(),
+                    plugin: Some(entry.plugin.clone()),
+                    config: Some(path.strip_prefix(root).unwrap_or(path).to_path_buf()),
+                    reference: None,
+                },
+            );
+        }
+    }
 }
 
 /// Record why the unused devDependency check credits each catalogue entry in
@@ -468,10 +340,9 @@ fn push_tooling_trace_credits(
 fn push_catalogue_trace_credits(
     provenance: &mut fallow_types::trace::TraceProvenance,
     root: &Path,
-    workspaces: &[fallow_config::WorkspaceInfo],
+    manifests: &[(PathBuf, serde_json::Value)],
     plugin_result: &AggregatedPluginResult,
 ) {
-    let manifests = read_trace_manifests(root, workspaces);
     let mut names: Vec<&String> = plugin_result.dev_dependency_names.iter().collect();
     names.sort_unstable();
     for name in names {
@@ -500,21 +371,26 @@ fn push_catalogue_trace_credits(
 }
 
 /// The root manifest and each workspace manifest, parsed, root first.
+///
+/// The unused-dependency check skips a workspace manifest that
+/// `ignorePatterns` excludes, and it ignores a leading byte order mark. The
+/// trace reads the same manifests.
 fn read_trace_manifests(
     root: &Path,
+    ignore_patterns: &fallow_config::IgnorePatternSet,
     workspaces: &[fallow_config::WorkspaceInfo],
 ) -> Vec<(PathBuf, serde_json::Value)> {
-    std::iter::once(root)
-        .chain(
-            workspaces
-                .iter()
-                .map(|ws| ws.root.as_path())
-                .filter(|ws_root| *ws_root != root),
-        )
-        .filter_map(|package_root| {
-            let path = package_root.join("package.json");
-            let content = std::fs::read_to_string(&path).ok()?;
-            serde_json::from_str(&content)
+    let workspace_manifests = workspaces
+        .iter()
+        .map(|ws| ws.root.as_path())
+        .filter(|ws_root| *ws_root != root)
+        .map(|ws_root| ws_root.join("package.json"))
+        .filter(|path| !ignore_patterns.excludes(path.strip_prefix(root).unwrap_or(path)));
+    std::iter::once(root.join("package.json"))
+        .chain(workspace_manifests)
+        .filter_map(|path| {
+            let content = crate::discover::project_read::read_project_file(root, &path)?;
+            serde_json::from_str(content.trim_start_matches('\u{FEFF}'))
                 .ok()
                 .map(|value| (path, value))
         })
@@ -783,49 +659,13 @@ impl PluginResult {
         self.push_entry_pattern(format!("{base}/index.{REQUEST_EXTENSIONS}"));
     }
 
-    /// Whether this result contributes nothing, which lets the registry skip a
-    /// config file entirely.
-    ///
-    /// A config that yields only a diagnostic is NOT empty: an unreadable
-    /// `exposes` in a config that declares nothing else is exactly the case the
-    /// advisory exists for, and skipping the result would drop it.
-    #[must_use]
-    const fn is_empty(&self) -> bool {
-        self.config_diagnostics.is_empty()
-            && self.entry_patterns.is_empty()
-            && self.used_exports.is_empty()
-            && self.entry_export_credits.is_empty()
-            && self.used_class_members.is_empty()
-            && self.referenced_dependencies.is_empty()
-            && self.package_referenced_dependencies.is_empty()
-            && self.required_dependencies.is_empty()
-            && self.always_used_files.is_empty()
-            && self.path_aliases.is_empty()
-            && self.setup_files.is_empty()
-            && self.fixture_patterns.is_empty()
-            && self.scss_include_paths.is_empty()
-            && self.static_dir_mappings.is_empty()
-            && self.framework_static_dir_mappings.is_empty()
-            && self.provided_dependencies.is_empty()
-            && self.federation_sources.is_empty()
-            && self.jsx_import_sources.is_empty()
-            && self.jsx_package_credits.is_empty()
-            && self.tsconfig_jsx_dirs.is_empty()
+    /// Add a path alias to a directory that the config names. A missing target
+    /// under the alias is an unresolved import, also when a virtual module
+    /// prefix of the plugin matches the specifier.
+    fn push_checked_path_alias(&mut self, prefix: String, replacement: String) {
+        self.checked_alias_prefixes.push(prefix.clone());
+        self.path_aliases.push((prefix, replacement));
     }
-}
-
-/// Whether an extensionless value names a file under `root`: the value itself,
-/// the value with a source extension, or the index file of the directory it
-/// names. This is the order in which a bundler resolves a path.
-fn names_project_file(root: &Path, value: &str) -> bool {
-    let base = root.join(value);
-    base.is_file()
-        || crate::discover::SOURCE_EXTENSIONS.iter().any(|extension| {
-            let mut candidate = base.clone().into_os_string();
-            candidate.push(".");
-            candidate.push(extension);
-            Path::new(&candidate).is_file() || base.join(format!("index.{extension}")).is_file()
-        })
 }
 
 /// Brace list of the extensions a bundler tries for a request that names no
@@ -840,75 +680,12 @@ fn normalize_entry_pattern(pattern: String) -> String {
         .unwrap_or(pattern)
 }
 
-/// The module request a config value names, or `None` when the value names a
-/// file or a pattern over project files.
-///
-/// A bundler resolves a value without a leading `./`, `../` or `/` and without a
-/// source extension through module resolution, so it names a package. Both
-/// Module Federation `exposes` targets and bundler `entry` values are read this
-/// way. A value carrying glob syntax is a path in every case: no module
-/// resolution accepts a glob, so `src/pages/**` stays an entry pattern. A
-/// resource query is not part of the request, so it is dropped before both
-/// tests and before the package name is taken.
-fn module_request(value: &str) -> Option<&str> {
-    let request = strip_resource_query(value);
-    (config_parser::is_package_specifier(request)
-        && !has_glob_syntax(request)
-        && !has_source_extension(request))
-    .then_some(request)
-}
-
-/// Drop a trailing resource query from a config value.
-///
-/// A bundler hands everything after the first `?` to the loader, so the standard
-/// hot-reload entry `webpack-hot-middleware/client?reload=true` names the
-/// package's `client` module. A `?` is also the single-character glob wildcard,
-/// so what follows it decides: `reload=true` is a query, the `.ts` of
-/// `src/pag?.ts` is not.
-fn strip_resource_query(value: &str) -> &str {
-    match value.split_once('?') {
-        Some((request, query)) if is_resource_query(query) => request,
-        _ => value,
-    }
-}
-
-/// Whether a string is an `&`-separated list of `key` or `key=value` pairs whose
-/// keys read like identifiers.
-fn is_resource_query(query: &str) -> bool {
-    !query.is_empty()
-        && query.split('&').all(|pair| {
-            let key = pair.split_once('=').map_or(pair, |(key, _)| key);
-            key.starts_with(|first: char| first.is_ascii_alphanumeric() || first == '_')
-                && key
-                    .chars()
-                    .all(|char| char.is_ascii_alphanumeric() || matches!(char, '_' | '-' | '.'))
-        })
-}
-
-/// Whether a config value carries glob metacharacters, which makes it a pattern
-/// over project files rather than a single path or module request.
-fn has_glob_syntax(value: &str) -> bool {
-    value.contains('*') || value.contains('?') || value.contains('[') || value.contains('{')
-}
-
-/// Whether a config value carries an extension discovery analyzes. Discovery's
-/// own extension set decides, so a value naming a file type discovery does not
-/// analyze stays a module request.
-fn has_source_extension(value: &str) -> bool {
-    Path::new(value)
-        .extension()
-        .and_then(|ext| ext.to_str())
-        .is_some_and(|ext| {
-            crate::discover::SOURCE_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str())
-        })
-}
-
 /// A file-pattern rule with optional exclusion globs plus path-level or
 /// segment-level regex filters.
 ///
 /// Exclusion regexes are matched against the project-relative path and should be
 /// anchored when generated dynamically so they can be safely workspace-prefixed.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct PathRule {
     pub pattern: String,
     pub exclude_globs: Vec<String>,
@@ -917,6 +694,8 @@ pub struct PathRule {
     /// for workspaces because they intentionally operate on segment names rather
     /// than the full project-relative path.
     pub exclude_segment_regexes: Vec<String>,
+    /// Additional glob constraints that a path must also match (intersection).
+    pub required_globs: Vec<String>,
     /// Whether the leading `../` segments of `pattern` are relative to the
     /// plugin root, so the workspace prefix resolves them. Only the Module
     /// Federation reader sets it, for an `exposes` target in a sibling
@@ -924,6 +703,21 @@ pub struct PathRule {
     /// such as the Storybook `../src/**`, which must not climb out of the
     /// workspace.
     pub parent_relative: bool,
+    /// Whether `pattern` is always relative to the plugin root. The workspace
+    /// prefix then applies also to a pattern that starts with the prefix text,
+    /// such as `docs/js/x.js` in a workspace package named `docs`.
+    pub package_relative: bool,
+    /// Whether a matched file is seeded like a plugin fixture file: its
+    /// exports need a consumer once a module that no fixture-like rule seeds
+    /// imports a name from the file. The `tsc -p` project reader sets it: a
+    /// file of such a project that only another project file imports, such
+    /// as a type test, keeps public exports.
+    pub fixture_like: bool,
+    /// The pattern of a static entry rule of a built-in plugin, as the plugin
+    /// declares it, before a workspace prefix. `None` for a rule from a
+    /// config file. `workspaces.settings[].ignorePluginEntries` removes only
+    /// a rule with a name.
+    pub default_name: Option<String>,
 }
 
 impl PathRule {
@@ -934,7 +728,11 @@ impl PathRule {
             exclude_globs: Vec::new(),
             exclude_regexes: Vec::new(),
             exclude_segment_regexes: Vec::new(),
+            required_globs: Vec::new(),
             parent_relative: false,
+            package_relative: false,
+            fixture_like: false,
+            default_name: None,
         }
     }
 
@@ -968,6 +766,14 @@ impl PathRule {
         self.with_excluded_globs(excluded)
     }
 
+    /// Seed a matched file like a plugin fixture file. See
+    /// [`Self::fixture_like`].
+    #[must_use]
+    const fn into_fixture_like(mut self) -> Self {
+        self.fixture_like = true;
+        self
+    }
+
     #[must_use]
     pub(crate) fn with_excluded_globs<I, S>(mut self, patterns: I) -> Self
     where
@@ -976,6 +782,12 @@ impl PathRule {
     {
         self.exclude_globs
             .extend(patterns.into_iter().map(Into::into));
+        self
+    }
+
+    #[must_use]
+    fn with_required_glob(mut self, pattern: impl Into<String>) -> Self {
+        self.required_globs.push(pattern.into());
         self
     }
 
@@ -1003,9 +815,13 @@ impl PathRule {
 
     #[must_use]
     fn prefixed(&self, ws_prefix: &str) -> Self {
+        let glob_prefix = globset::escape(ws_prefix);
         let prefix = |pattern: &str| {
+            let ws_prefix = glob_prefix.as_str();
             if self.parent_relative && pattern.starts_with("../") {
                 resolve_parent_relative_pattern(pattern, ws_prefix)
+            } else if self.package_relative {
+                format!("{ws_prefix}/{pattern}")
             } else {
                 prefix_workspace_pattern(pattern, ws_prefix)
             }
@@ -1023,13 +839,17 @@ impl PathRule {
                 .map(|pattern| prefix_workspace_regex(pattern, ws_prefix))
                 .collect(),
             exclude_segment_regexes: self.exclude_segment_regexes.clone(),
+            required_globs: self.required_globs.clone(),
             parent_relative: false,
+            package_relative: false,
+            fixture_like: self.fixture_like,
+            default_name: self.default_name.clone(),
         }
     }
 }
 
 /// A file-scoped dependency provider rule contributed by a framework plugin.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ProvidedDependencyRule {
     pub(crate) path: PathRule,
     exact_specifiers: Vec<String>,
@@ -1038,13 +858,22 @@ pub struct ProvidedDependencyRule {
 
 impl ProvidedDependencyRule {
     #[must_use]
-    fn new(
+    pub(crate) fn new(
         pattern: impl Into<String>,
         exact_specifiers: impl IntoIterator<Item = impl Into<String>>,
         specifier_prefixes: impl IntoIterator<Item = impl Into<String>>,
     ) -> Self {
+        Self::from_path_rule(PathRule::new(pattern), exact_specifiers, specifier_prefixes)
+    }
+
+    #[must_use]
+    fn from_path_rule(
+        path: PathRule,
+        exact_specifiers: impl IntoIterator<Item = impl Into<String>>,
+        specifier_prefixes: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Self {
         Self {
-            path: PathRule::new(pattern),
+            path,
             exact_specifiers: exact_specifiers.into_iter().map(Into::into).collect(),
             specifier_prefixes: specifier_prefixes.into_iter().map(Into::into).collect(),
         }
@@ -1087,59 +916,6 @@ pub(crate) fn entry_rule_glob(pattern: &str) -> Result<globset::Glob, globset::E
         .literal_separator(true)
         .empty_alternates(true)
         .build()
-}
-
-/// A compiled path rule matcher shared by entry-point and used-export matching.
-///
-/// Every glob accepts an empty alternative, such as `{,m}js`, because the
-/// rewrite of an extglob `?(m)` group gives one.
-#[derive(Debug, Clone)]
-pub(crate) struct CompiledPathRule {
-    include: globset::GlobMatcher,
-    exclude_globs: Vec<globset::GlobMatcher>,
-    exclude_regexes: Vec<Regex>,
-    exclude_segment_regexes: Vec<Regex>,
-}
-
-impl CompiledPathRule {
-    pub(crate) fn for_entry_rule(rule: &PathRule, rule_kind: &str) -> Option<Self> {
-        let include = match entry_rule_glob(&rule.pattern) {
-            Ok(glob) => glob.compile_matcher(),
-            Err(err) => {
-                tracing::warn!("invalid {rule_kind} '{}': {err}", rule.pattern);
-                return None;
-            }
-        };
-        Some(Self {
-            include,
-            exclude_globs: compile_excluded_globs(&rule.exclude_globs, rule_kind, &rule.pattern),
-            exclude_regexes: compile_excluded_regexes(
-                &rule.exclude_regexes,
-                rule_kind,
-                &rule.pattern,
-            ),
-            exclude_segment_regexes: compile_excluded_segment_regexes(
-                &rule.exclude_segment_regexes,
-                rule_kind,
-                &rule.pattern,
-            ),
-        })
-    }
-
-    pub(crate) fn for_used_export_rule(rule: &PathRule, rule_kind: &str) -> Option<Self> {
-        Self::for_entry_rule(rule, rule_kind)
-    }
-
-    #[must_use]
-    pub(crate) fn matches(&self, path: &str) -> bool {
-        self.include.is_match(path)
-            && !self.exclude_globs.iter().any(|glob| glob.is_match(path))
-            && !self
-                .exclude_regexes
-                .iter()
-                .any(|regex| regex.is_match(path))
-            && !matches_segment_regex(path, &self.exclude_segment_regexes)
-    }
 }
 
 fn prefix_workspace_pattern(pattern: &str, ws_prefix: &str) -> String {
@@ -1187,85 +963,6 @@ fn prefix_workspace_regex(pattern: &str, ws_prefix: &str) -> String {
     }
 }
 
-fn compile_excluded_globs(
-    patterns: &[String],
-    rule_kind: &str,
-    rule_pattern: &str,
-) -> Vec<globset::GlobMatcher> {
-    patterns
-        .iter()
-        .filter_map(|pattern| {
-            match globset::GlobBuilder::new(pattern)
-                .literal_separator(true)
-                .empty_alternates(true)
-                .build()
-            {
-                Ok(glob) => Some(glob.compile_matcher()),
-                Err(err) => {
-                    tracing::warn!(
-                        "skipping invalid excluded glob '{}' for {} '{}': {err}",
-                        pattern,
-                        rule_kind,
-                        rule_pattern
-                    );
-                    None
-                }
-            }
-        })
-        .collect()
-}
-
-fn compile_excluded_regexes(
-    patterns: &[String],
-    rule_kind: &str,
-    rule_pattern: &str,
-) -> Vec<Regex> {
-    patterns
-        .iter()
-        .filter_map(|pattern| match Regex::new(pattern) {
-            Ok(regex) => Some(regex),
-            Err(err) => {
-                tracing::warn!(
-                    "skipping invalid excluded regex '{}' for {} '{}': {err}",
-                    pattern,
-                    rule_kind,
-                    rule_pattern
-                );
-                None
-            }
-        })
-        .collect()
-}
-
-fn compile_excluded_segment_regexes(
-    patterns: &[String],
-    rule_kind: &str,
-    rule_pattern: &str,
-) -> Vec<Regex> {
-    patterns
-        .iter()
-        .filter_map(|pattern| match Regex::new(pattern) {
-            Ok(regex) => Some(regex),
-            Err(err) => {
-                tracing::warn!(
-                    "skipping invalid excluded segment regex '{}' for {} '{}': {err}",
-                    pattern,
-                    rule_kind,
-                    rule_pattern
-                );
-                None
-            }
-        })
-        .collect()
-}
-
-/// Whether a segment of `path` matches one of `regexes`. The path can use the
-/// native separator: on Windows a caller can pass `src\pages\x.tsx`.
-fn matches_segment_regex(path: &str, regexes: &[Regex]) -> bool {
-    path.split(std::path::is_separator)
-        .any(|segment| regexes.iter().any(|regex| regex.is_match(segment)))
-}
-
 impl From<String> for PathRule {
     fn from(pattern: String) -> Self {
         Self::new(pattern)
@@ -1302,6 +999,24 @@ impl PartialEq<String> for PathRule {
     fn eq(&self, other: &String) -> bool {
         &self.pattern == other
     }
+}
+
+pub use fallow_types::discover::MarkdownDialect;
+
+/// Package scope for declarations before source discovery.
+pub struct PluginContext<'a> {
+    /// Directory of the package.
+    pub root: &'a Path,
+    /// Directory of the project that contains the package.
+    pub project_root: &'a Path,
+}
+
+/// A set of Markdown pages that consume source modules.
+pub struct MarkdownSource {
+    /// Glob relative to the package directory.
+    pub glob: String,
+    /// Syntax of the code in each page.
+    pub dialect: MarkdownDialect,
 }
 
 /// A framework/tool plugin that contributes to dead code analysis.
@@ -1386,6 +1101,11 @@ pub trait Plugin: Send + Sync {
         })
     }
 
+    /// Declare Markdown pages before the walk. Only active plugins contribute rules.
+    fn markdown_sources(&self, _ctx: &PluginContext<'_>) -> Vec<MarkdownSource> {
+        Vec::new()
+    }
+
     /// Default glob patterns for entry point files.
     fn entry_patterns(&self) -> &'static [&'static str] {
         &[]
@@ -1438,6 +1158,19 @@ pub trait Plugin: Send + Sync {
 
     /// Files that are always considered "used" when this plugin is active.
     fn always_used(&self) -> &'static [&'static str] {
+        &[]
+    }
+
+    /// Files at the project root that are always used when this plugin is
+    /// active in the project root or in any workspace package.
+    ///
+    /// A workspace pass prefixes the `always_used` patterns with the path of
+    /// the workspace. These patterns keep their project-root path. Use them
+    /// for a tool that a workspace package declares but that reads its
+    /// config file from the project root, for example a PM2 ecosystem file
+    /// that a root container script starts. A [`Self::used_exports`] rule with
+    /// the same pattern keeps its project-root path too.
+    fn project_root_always_used(&self) -> &'static [&'static str] {
         &[]
     }
 
@@ -1495,8 +1228,8 @@ pub trait Plugin: Send + Sync {
         &[]
     }
 
-    /// Dependencies that are tooling (used via CLI/config, not source imports).
-    /// These should not be flagged as unused devDependencies.
+    /// Packages run through CLI commands or config files. They count as used
+    /// only with evidence of use; see `docs/plugin-authoring.md`.
     fn tooling_dependencies(&self) -> &'static [&'static str] {
         &[]
     }
@@ -1535,6 +1268,20 @@ pub trait Plugin: Send + Sync {
         &[]
     }
 
+    /// The package that provides this framework's virtual and generated
+    /// modules, credited as used when a source file imports one.
+    ///
+    /// A framework can serve imports that name no npm package (SvelteKit's
+    /// `$app/state`, `./$types`). The package behind those specifiers would
+    /// look unused in a project where the plugin found no tooling evidence
+    /// (its own config file, or a script, CI workflow or git hook calling its
+    /// tool). Return the providing package name: an import matching
+    /// [`Self::virtual_module_prefixes`] or [`Self::generated_import_patterns`]
+    /// in the package where this plugin is active then credits it.
+    fn virtual_module_package(&self) -> Option<&'static str> {
+        None
+    }
+
     /// Path alias mappings provided by this framework at build time.
     ///
     /// Returns a list of `(prefix, replacement_dir)` tuples. When an import starting
@@ -1545,6 +1292,11 @@ pub trait Plugin: Send + Sync {
     /// plugins can inspect the filesystem (e.g., Nuxt checks whether `app/` exists
     /// to determine the `srcDir`).
     fn path_aliases(&self, _root: &Path) -> Vec<(&'static str, String)> {
+        vec![]
+    }
+
+    /// Directory-scoped path alias mappings provided by this framework.
+    fn scoped_path_aliases(&self, _root: &Path) -> Vec<fallow_graph::resolve::ScopedPathAlias> {
         vec![]
     }
 
@@ -1611,11 +1363,12 @@ pub trait Plugin: Send + Sync {
         Vec::new()
     }
 
-    /// Parse a config file's AST to discover additional entries, dependencies, etc.
-    ///
-    /// Called for each config file matching `config_patterns()`. The source code
-    /// and parsed AST are provided, use [`config_parser`] utilities to extract values.
-    fn resolve_config(&self, _config_path: &Path, _source: &str, _root: &Path) -> PluginResult {
+    /// Read one matching config. All plugins for the file share its syntax tree.
+    fn resolve_config(
+        &self,
+        _ast: &config_parser::ParsedConfigAst<'_, '_>,
+        _root: &Path,
+    ) -> PluginResult {
         PluginResult::default()
     }
 
@@ -1629,25 +1382,49 @@ pub trait Plugin: Send + Sync {
     /// `project_root`.
     fn resolve_config_in_project(
         &self,
-        config_path: &Path,
-        source: &str,
+        ast: &config_parser::ParsedConfigAst<'_, '_>,
         root: &Path,
         _project_root: &Path,
     ) -> PluginResult {
-        self.resolve_config(config_path, source, root)
+        self.resolve_config(ast, root)
     }
 
-    /// Parse a config file that a package script passes with `--config` or
-    /// `-c`. The script runs the tool in `root`, also for a config in a
-    /// subdirectory. The default is [`Plugin::resolve_config_in_project`].
+    /// Parse a config file that a package script passes with `--config` or `-c`.
     fn resolve_script_config(
         &self,
-        config_path: &Path,
+        ast: &config_parser::ParsedConfigAst<'_, '_>,
+        root: &Path,
+        project_root: &Path,
+    ) -> PluginResult {
+        self.resolve_config_in_project(ast, root, project_root)
+    }
+
+    fn resolve_script_config_with_emit(
+        &self,
+        ast: &config_parser::ParsedConfigAst<'_, '_>,
+        root: &Path,
+        project_root: &Path,
+        _emit_override: crate::scripts::TscEmitOverride,
+    ) -> PluginResult {
+        self.resolve_script_config(ast, root, project_root)
+    }
+
+    #[cfg(test)]
+    fn resolve_fixture(&self, path: &Path, source: &str, root: &Path) -> PluginResult {
+        config_parser::ParsedConfigAst::with(source, path, |ast| self.resolve_config(ast, root))
+    }
+
+    #[cfg(test)]
+    fn resolve_project_fixture(
+        &self,
+        path: &Path,
         source: &str,
         root: &Path,
         project_root: &Path,
     ) -> PluginResult {
-        self.resolve_config_in_project(config_path, source, root, project_root)
+        config_parser::ParsedConfigAst::with(source, path, |ast| {
+            self.resolve_config_in_project(ast, root, project_root)
+        })
     }
 
     /// Binaries whose `--config` / `-c` argument in a package script names a
@@ -1661,22 +1438,22 @@ pub trait Plugin: Send + Sync {
         &[]
     }
 
-    /// The key name in package.json that holds inline configuration for this tool.
-    /// When set (e.g., `"jest"` for the `"jest"` key in package.json), the plugin
-    /// system will extract that key's value and call `resolve_config` with its
-    /// JSON content if no standalone config file was found.
+    /// The base directory of the relative paths in a config of this plugin.
+    fn config_base(&self) -> registry::ConfigBase {
+        registry::ConfigBase::ConfigFile
+    }
+
+    /// Whether `resolve_script_config` adds script-only facts for a config in
+    /// the package root that the normal plugin run already resolved.
+    fn resolves_root_script_config(&self) -> bool {
+        false
+    }
+
+    /// The package.json key that holds the inline config of this tool, such as
+    /// `"jest"`, and that [`fallow_config::INLINE_TOOL_CONFIG_KEYS`] lists. When a
+    /// package has no config file of the tool, `resolve_config_in_project` gets it.
     fn package_json_config_key(&self) -> Option<&'static str> {
         None
-    }
-}
-
-fn builtin_entry_point_role(name: &str) -> EntryPointRole {
-    if TEST_ENTRY_POINT_PLUGINS.contains(&name) {
-        EntryPointRole::Test
-    } else if RUNTIME_ENTRY_POINT_PLUGINS.contains(&name) {
-        EntryPointRole::Runtime
-    } else {
-        EntryPointRole::Support
     }
 }
 
@@ -1731,9 +1508,9 @@ fn builtin_entry_point_role(name: &str) -> EntryPointRole {
 ///     config_patterns: CONFIG_PATTERNS,
 ///     always_used: ALWAYS_USED,
 ///     tooling_dependencies: TOOLING_DEPENDENCIES,
-///     resolve_config(config_path, source, _root) {
+///     resolve_config(ast, _root) {
 ///         let mut result = PluginResult::default();
-///         // custom config parsing...
+///         result.referenced_dependencies = ast.imports();
 ///         result
 ///     }
 /// }
@@ -1792,16 +1569,11 @@ macro_rules! define_plugin {
 
             fn resolve_config(
                 &self,
-                config_path: &std::path::Path,
-                source: &str,
+                ast: &crate::plugins::config_parser::ParsedConfigAst<'_, '_>,
                 _root: &std::path::Path,
             ) -> PluginResult {
                 let mut result = PluginResult::default();
-                crate::plugins::add_import_referenced_dependencies(
-                    &mut result,
-                    source,
-                    config_path,
-                );
+                crate::plugins::add_import_referenced_dependencies(&mut result, ast);
                 result
             }
         }
@@ -1824,9 +1596,12 @@ macro_rules! define_plugin {
         $(, provided_dependencies: $provided_dependencies:expr)?
         $(, package_json_config_key: $pkg_key:expr)?
         $(, script_config_binaries: $script_binaries:expr)?
+        $(, config_base: $config_base:expr)?
         $(, used_exports: [$( ($pat:expr, $exports:expr) ),* $(,)?])?
-        , resolve_config($cp:ident, $src:ident, $root:ident) $body:block
-        $(, resolve_config_in_project($pcp:ident, $psrc:ident, $proot:ident, $pproj:ident) $pbody:block)?
+        , resolve_config($ast:ident, $root:ident) $body:block
+        $(, resolve_package_json($pkg:ident, $dir:ident) $pkg_body:block)?
+        $(, resolve_config_in_project($past:ident, $proot:ident, $pproj:ident) $pbody:block)?
+        $(, resolve_script_config($sast:ident, $sroot:ident, $sproj:ident) $sbody:block)?
         $(,)?
     ) => {
         pub struct $name;
@@ -1866,24 +1641,41 @@ macro_rules! define_plugin {
             )?
 
             $( fn script_config_binaries(&self) -> &'static [&'static str] { $script_binaries } )?
+            $( fn config_base(&self) -> crate::plugins::registry::ConfigBase { $config_base } )?
 
             fn resolve_config(
                 &self,
-                $cp: &std::path::Path,
-                $src: &str,
+                $ast: &crate::plugins::config_parser::ParsedConfigAst<'_, '_>,
                 $root: &std::path::Path,
             ) -> PluginResult
             $body
 
             $(
+                fn resolve_package_json(
+                    &self,
+                    $pkg: &fallow_config::PackageJson,
+                    $dir: &std::path::Path,
+                ) -> PluginResult
+                $pkg_body
+            )?
+            $(
                 fn resolve_config_in_project(
                     &self,
-                    $pcp: &std::path::Path,
-                    $psrc: &str,
+                    $past: &crate::plugins::config_parser::ParsedConfigAst<'_, '_>,
                     $proot: &std::path::Path,
                     $pproj: &std::path::Path,
                 ) -> PluginResult
                 $pbody
+            )?
+
+            $(
+                fn resolve_script_config(
+                    &self,
+                    $sast: &crate::plugins::config_parser::ParsedConfigAst<'_, '_>,
+                    $sroot: &std::path::Path,
+                    $sproj: &std::path::Path,
+                ) -> PluginResult
+                $sbody
             )?
         }
     };
@@ -1947,31 +1739,60 @@ macro_rules! define_plugin {
 }
 
 mod config_dependencies;
+mod config_modules;
 pub mod config_parser;
+mod config_parser_array_pushes;
+mod config_parser_option_paths;
 mod config_value_credits;
+mod federation_source;
+use config_value_credits::{
+    canonical_test_environment, credit_config_value, credit_environment_optional_peers,
+};
 mod flue;
 mod jasmine;
 mod manifest;
+mod module_request;
+use module_request::{has_glob_syntax, has_source_extension, module_request, names_project_file};
+mod compiled_path_rule;
 pub mod manifest_entries;
+pub mod marked_files;
 mod mise;
 mod osls;
+mod path_rule_index;
+pub(crate) mod prefix_glob_index;
+mod production_output;
 mod project_glob;
 mod railway;
 pub mod registry;
 mod rstest;
 mod serverless_framework;
+mod taze;
+mod test_includes;
 mod textlint;
+mod tombi;
 mod tooling;
 pub(crate) mod trace_provenance;
 mod used_export_names;
 mod used_export_rule;
+mod web_server_app;
 
-pub use config_dependencies::RequiredDependency;
+pub(crate) use alias_replacement::clear_tsconfig_cache;
+#[cfg(test)]
+use compiled_path_rule::matches_segment_regex;
+pub(crate) use compiled_path_rule::{CompiledPathRule, ExcludeCache, RuleExcludes};
 use config_dependencies::add_import_referenced_dependencies;
+pub use config_dependencies::{DependencyReference, RequiredDependency};
+pub use federation_source::{FederationSource, FederationSourceTarget};
 pub(crate) use module_federation::runtime_remotes;
+pub(crate) use path_rule_index::PathRuleIndex;
+pub(crate) use prefix_glob_index::{IndexGlob, PrefixGlobIndex};
+pub use production_output::ProductionOutputBundling;
+pub(crate) use registry::module_specifiers;
 pub use registry::{
-    AggregatedPluginResult, PluginRegistry, PluginToolingDependencies, PluginToolingEvidence,
+    AggregatedPluginResult, CheckedAliasPrefix, PluginRegistry, PluginToolingDependencies,
+    PluginToolingEvidence, VirtualModuleMatch, VirtualModuleProviderRule,
 };
+pub use test_includes::TestIncludes;
 pub use tooling::types_package_target;
 pub(crate) use tooling::{
     cli_tooling_config_patterns, is_ambient_types_package, is_known_tooling_dependency,
@@ -1981,73 +1802,29 @@ pub use used_export_names::UsedExportNames;
 pub(crate) use used_export_rule::{ConfigExportCredit, is_export_ignored};
 pub use used_export_rule::{PluginUsedExportRule, UsedExportRule};
 
-/// Credit the optional peer dependencies a test environment loads at runtime.
-///
-/// The rules are data: see the `test-environment-optional-peer` rows in
-/// `crates/core/data/config_value_credits.toml`. `jsdom` requires its optional
-/// peer `canvas` lazily when it is installed, so a project installing it for
-/// real canvas support has no import of it anywhere and would see the
-/// dependency reported as unused (issue #2005). Environments without such a
-/// peer, like `happy-dom`, have no row.
-///
-/// Only names already declared in the manifest can be credited, so this never
-/// invents an unlisted dependency.
-fn credit_environment_optional_peers(environment: &str, result: &mut PluginResult) {
-    credit_config_value(
-        config_value_credits::CreditSurface::TestEnvironmentOptionalPeer,
-        canonical_test_environment(environment),
-        result,
-    );
-}
-
-/// Record the catalogue credits for a config value, if any.
-///
-/// Returns whether a rule matched, which callers use when the credited packages
-/// replace the dependencies derived from the value itself.
-fn credit_config_value(
-    surface: config_value_credits::CreditSurface,
-    value: &str,
-    result: &mut PluginResult,
-) -> bool {
-    let Some(packages) = config_value_credits::credited_packages(surface, value) else {
-        return false;
-    };
-    result
-        .referenced_dependencies
-        .extend(packages.iter().cloned());
-    true
-}
-
-/// Strip the runner prefix from a test environment specifier.
-///
-/// Both runners accept the bare name and the package it resolves to, so
-/// `testEnvironment: "jest-environment-jsdom"` and `environment: "jsdom"` select
-/// the same environment. A match on the short name only missed the fully
-/// qualified form that the Jest docs use, so that form lost its credit.
-fn canonical_test_environment(environment: &str) -> &str {
-    environment
-        .strip_prefix("jest-environment-")
-        .or_else(|| environment.strip_prefix("vitest-environment-"))
-        .unwrap_or(environment)
-}
-
 mod adonis;
 mod ag_ui;
 mod alchemy;
 mod alias_replacement;
+mod analog;
 mod angular;
+mod angular_collections;
 mod astro;
+mod auto;
 mod ava;
 mod babel;
 mod biome;
 mod browser_extension;
+mod browserslist;
 mod bun;
 mod c8;
 mod capacitor;
 mod changesets;
+mod coderabbit;
 mod commit_and_tag_version;
 mod commitizen;
 mod commitlint;
+mod config_diagnostic;
 mod content_collections;
 mod contentlayer;
 mod convex;
@@ -2059,23 +1836,35 @@ mod deno;
 mod dependency_cruiser;
 mod docusaurus;
 mod dotenv;
+mod dprint;
 mod drizzle;
+mod dumi;
+mod editorconfig_checker;
 mod egg;
 mod electron;
+mod eleventy;
+mod eleventy_includes;
 mod ember;
+mod entry_point_roles;
 mod eslint;
 mod eve;
 mod expo;
+mod expo_packages;
 mod expo_router;
+mod extends_walk;
+mod figma_code_connect;
 mod firebase;
 mod fumadocs;
 mod gatsby;
 mod github_action;
+mod gnome_shell_extension;
 mod graphql_codegen;
 mod graphql_config;
+mod gulp;
 mod hardhat;
 mod husky;
 mod i18next;
+mod installed_packages;
 mod ionic;
 mod jest;
 mod k6;
@@ -2085,23 +1874,36 @@ mod knex;
 mod kysely;
 mod lefthook;
 mod lexical;
+mod lingui;
 mod lint_staged;
 mod lit;
+mod liveblocks;
+mod lunaria;
+mod markdoc;
 mod markdownlint;
 mod mintlify;
+mod mkdocs;
 mod mocha;
+pub use mocha::MochaFiles;
 mod module_federation;
 mod msw;
+mod n8n;
 mod napi_rs;
 mod nest_commander;
 mod nestjs;
+mod nestjs_cli_config;
 mod nestjs_trpc;
+mod netlify;
 mod next_intl;
 mod nextjs;
+mod nextjs_modules;
 mod nitro;
+mod nitro_mcp_toolkit;
 mod nodemon;
 pub(crate) mod nuxt;
+mod nuxthub;
 mod nx;
+pub mod nx_target_options;
 mod nyc;
 mod obsidian;
 mod openapi_ts;
@@ -2110,7 +1912,9 @@ mod opennext_cloudflare;
 mod opentelemetry;
 mod oxfmt;
 mod oxlint;
+pub(crate) mod package_major;
 mod pandacss;
+mod paraglide;
 mod parcel;
 mod pinia;
 mod pkg_utils;
@@ -2124,7 +1928,7 @@ mod prisma;
 mod qwik;
 mod react_compiler;
 mod react_native;
-mod react_router;
+pub(crate) mod react_router;
 mod redwoodsdk;
 mod relay;
 mod release_it;
@@ -2140,41 +1944,57 @@ mod semantic_release;
 mod sentry;
 mod simple_git_hooks;
 mod size_limit;
+mod solid_start;
+mod source_locations;
 mod storybook;
+mod strapi;
 mod stryker;
+mod style_load_paths;
 mod stylelint;
 mod supabase;
+mod svelte;
 mod sveltekit;
 mod svgo;
 mod svgr;
 mod swc;
 mod syncpack;
 mod tailwind;
+pub(crate) mod tailwind_config_use;
 mod tanstack_router;
 mod tap;
 mod test_alias;
 #[cfg(test)]
 mod tests;
+pub(crate) mod tsc_project_entries;
 mod tsd;
 mod tsdown;
 mod tsup;
+mod turbopack_alias;
 mod turborepo;
 mod typedoc;
 mod typeorm;
 mod typescript;
 mod typescript_content_mapper;
 mod unocss;
+pub(crate) mod unplugin_icons;
 mod varlock;
 mod velite;
 mod vercel;
 mod vite;
+mod vite_additional_data;
+mod vite_plugin_pages;
+mod vite_plugin_pwa;
 pub(crate) mod vite_plus;
+mod vite_pwa_assets_generator;
+mod vite_ruby;
 mod vitepress;
 mod vitest;
 mod vscode;
 mod waku;
 mod webdriverio;
 mod webpack;
-mod wrangler;
+mod webpack_config_imports;
+mod webpack_rules;
+pub(crate) mod wrangler;
 mod wuchale;
 mod wxt;

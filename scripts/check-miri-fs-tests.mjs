@@ -10,6 +10,7 @@ import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { runCliMain } from "./cli-main.mjs";
+import { stripLiterals } from "./lib/rust-source.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const CI_WORKFLOW = ".github/workflows/ci.yml";
@@ -32,7 +33,6 @@ const FN_ITEM = /^fn\s+([A-Za-z_]\w*)/;
 const TEST_ATTRIBUTE = /^#\[\s*test\s*\]$/;
 const IGNORE_ATTRIBUTE = /^#\[\s*(?:ignore\b|cfg_attr\s*\(\s*miri\s*,\s*ignore\b)/;
 const PATH_ATTRIBUTE = /^#\[\s*path\s*=\s*"([^"]+)"\s*\]$/;
-const WORD_CHAR = /\w/;
 
 /**
  * Returns the package names that the Miri job in the CI workflow tests.
@@ -40,80 +40,6 @@ const WORD_CHAR = /\w/;
 export const miriPackages = (workflow) => [
   ...new Set([...workflow.matchAll(MIRI_PACKAGE_PATTERN)].map((match) => match[1])),
 ];
-
-const skipQuoted = (source, start, quote) => {
-  let index = start + 1;
-  while (index < source.length && source[index] !== quote) {
-    index += source[index] === "\\" ? 2 : 1;
-  }
-  return index + 1;
-};
-
-const blank = (text) => text.replace(/[^\n]/g, " ");
-
-const commentEnd = (source, index) => {
-  if (source[index] !== "/") return null;
-  if (source[index + 1] === "/") {
-    const end = source.indexOf("\n", index);
-    return end === -1 ? source.length : end;
-  }
-  if (source[index + 1] !== "*") return null;
-  const end = source.indexOf("*/", index + 2);
-  return end === -1 ? source.length : end + 2;
-};
-
-const stringEnd = (source, index) =>
-  source[index] === '"' ? skipQuoted(source, index, '"') : null;
-
-const RAW_STRING_START = /^b?r(#*)"/;
-
-const prefixedStringEnd = (source, index) => {
-  if (WORD_CHAR.test(source[index - 1] ?? "")) return null;
-  if (source.startsWith('b"', index)) return skipQuoted(source, index + 1, '"');
-  const raw = RAW_STRING_START.exec(source.slice(index, index + 260));
-  if (!raw) return null;
-  const end = source.indexOf(`"${raw[1]}`, index + raw[0].length);
-  return end === -1 ? source.length : end + raw[1].length + 1;
-};
-
-const CHAR_LITERAL = /^'(?:\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F]+\}|.)|[^\\'\n])'/u;
-
-const charEnd = (source, index) => {
-  if (source[index] !== "'") return null;
-  const literal = CHAR_LITERAL.exec(source.slice(index, index + 12));
-  return literal ? index + literal[0].length : null;
-};
-
-const LITERAL_SCANNERS = [commentEnd, stringEnd, prefixedStringEnd, charEnd];
-
-const literalEnd = (source, index) => {
-  for (const scan of LITERAL_SCANNERS) {
-    const end = scan(source, index);
-    if (end !== null) return end;
-  }
-  return null;
-};
-
-/**
- * Replaces comments, string literals and char literals with spaces. The
- * result has the same length and line breaks as the input, so an offset in
- * the result is the same offset in the source.
- */
-export const stripLiterals = (source) => {
-  let output = "";
-  let index = 0;
-  while (index < source.length) {
-    const end = literalEnd(source, index);
-    if (end === null) {
-      output += source[index];
-      index += 1;
-    } else {
-      output += blank(source.slice(index, end));
-      index = end;
-    }
-  }
-  return output;
-};
 
 const excludesMiri = (attribute) =>
   /\bcfg\s*\(/.test(attribute) && /\bnot\s*\(\s*miri\s*\)/.test(attribute);
@@ -235,18 +161,20 @@ const endItem = (state) => {
 };
 
 const PUNCTUATION = { "{": openScope, "}": closeScope, ";": endItem };
-const ATTRIBUTE_START = /^#!?\[/;
+// The only places where the scan state can change.
+const TOKEN = /#!?\[|[{};]|\b(?:mod|fn)\b/g;
 
 const step = (state, index) => {
   const char = state.code[index];
-  if (char === "#" && ATTRIBUTE_START.test(state.code.slice(index, index + 3))) {
-    return readAttribute(state, index);
-  }
-  if (WORD_CHAR.test(char) && !WORD_CHAR.test(state.code[index - 1] ?? "")) {
-    return readWord(state, index);
-  }
-  PUNCTUATION[char]?.(state, index);
+  if (char === "#") return readAttribute(state, index);
+  if (PUNCTUATION[char] === undefined) return readWord(state, index);
+  PUNCTUATION[char](state, index);
   return index + 1;
+};
+
+const nextToken = (code, from) => {
+  TOKEN.lastIndex = from;
+  return TOKEN.exec(code)?.index ?? null;
 };
 
 /**
@@ -269,8 +197,8 @@ export const scanFile = (source) => {
     armedFn: null,
     armedModule: null,
   };
-  let index = 0;
-  while (index < code.length) index = step(state, index);
+  let index = nextToken(code, 0);
+  while (index !== null) index = nextToken(code, step(state, index));
   return { tests: state.tests, children: state.children, fileGated: state.fileGated };
 };
 

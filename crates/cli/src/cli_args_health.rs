@@ -38,6 +38,28 @@ impl HealthSeverityCli {
     }
 }
 
+/// CLI value of `--fail-on-stale-threshold-override`, mirroring
+/// `fallow_config::StaleThresholdOverrideLevel`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum StaleThresholdOverrideLevelArg {
+    /// Fail on an entry that matches no analyzed file or function. A bare
+    /// `--fail-on-stale-threshold-override` gives this value.
+    NoMatch,
+    /// Also fail on an entry that changes no result for one of its
+    /// threshold dimensions.
+    Stale,
+}
+
+impl StaleThresholdOverrideLevelArg {
+    /// Convert to the config level.
+    pub(crate) const fn to_config(self) -> fallow_config::StaleThresholdOverrideLevel {
+        match self {
+            Self::NoMatch => fallow_config::StaleThresholdOverrideLevel::NoMatch,
+            Self::Stale => fallow_config::StaleThresholdOverrideLevel::Stale,
+        }
+    }
+}
+
 /// Privacy mode for author emails emitted by `--ownership`.
 ///
 /// CLI mirror of [`fallow_config::EmailMode`]. Kept as a separate enum so
@@ -45,15 +67,12 @@ impl HealthSeverityCli {
 /// schema details into clap.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
 pub enum EmailModeArg {
-    /// Show full email addresses as recorded in git history.
+    /// Show full email addresses from git history.
     Raw,
-    /// Show local-part only (default). Unwraps GitHub-style noreply prefixes.
+    /// Show only the email local part (default), unwrapping GitHub noreply prefixes.
     Handle,
     /// Show stable non-cryptographic pseudonyms (`xxh3:<hex>`).
     Anonymized,
-    /// Legacy spelling for anonymized output.
-    #[value(hide = true)]
-    Hash,
 }
 
 impl EmailModeArg {
@@ -63,7 +82,38 @@ impl EmailModeArg {
             Self::Raw => fallow_config::EmailMode::Raw,
             Self::Handle => fallow_config::EmailMode::Handle,
             Self::Anonymized => fallow_config::EmailMode::Anonymized,
-            Self::Hash => fallow_config::EmailMode::Hash,
         }
     }
+}
+
+/// CLI mirror of [`fallow_config::CrapCoverage`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum CrapCoverageArg {
+    /// A function that the coverage map does not match uses the static
+    /// estimate.
+    Estimate,
+    /// Only a function that the coverage map matches can raise a CRAP finding.
+    Measured,
+}
+
+impl CrapCoverageArg {
+    /// The config value of this argument.
+    #[must_use]
+    pub const fn to_config(self) -> fallow_config::CrapCoverage {
+        match self {
+            Self::Estimate => fallow_config::CrapCoverage::Estimate,
+            Self::Measured => fallow_config::CrapCoverage::Measured,
+        }
+    }
+}
+
+/// CLI mirror of [`fallow_engine::baseline::HealthBaselineMode`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
+pub enum BaselineModeArg {
+    #[value(hide = true)]
+    Count,
+    #[default]
+    /// Match a saved health baseline per function identity and finding
+    /// category, so a new hotspot replacing an old one is still reported.
+    Identity,
 }

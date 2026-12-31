@@ -6,7 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true
-documentation.workspace = true
+documentation = "https://fallow.tools/docs/analysis/"
 keywords.workspace = true
 categories.workspace = true
 description = "Typed analysis engine facade for fallow consumers"
@@ -16,54 +16,88 @@ readme = "../../README.md"
 doctest = false
 
 [dependencies]
+fallow-code-mode = { workspace = true }
 fallow-config = { workspace = true }
 # fallow-ignore-next-line only-engine-depends-on-core -- fallow-engine is the one backend adapter of fallow-core
-fallow-core = { workspace = true }
+fallow-core = { workspace = true, optional = true }
+ed25519-dalek = { version = "3", default-features = false, features = ["alloc"], optional = true }
+ml-dsa = { workspace = true, optional = true }
 fallow-extract = { workspace = true }
 fallow-graph = { workspace = true }
-fallow-mutation = { workspace = true }
-fallow-process = { workspace = true }
+fallow-io = { workspace = true }
+fallow-mutation = { workspace = true, optional = true }
+fallow-process = { workspace = true, features = ["extension"] }
 fallow-output = { workspace = true }
 fallow-security = { workspace = true }
 fallow-types = { workspace = true }
 bitcode = { workspace = true }
-colored = { workspace = true }
 dunce = { workspace = true }
+memchr = { workspace = true }
 globset = { workspace = true }
 ignore = { workspace = true }
 oxc_allocator = { workspace = true }
 oxc_ast = { workspace = true }
 oxc_ast_visit = { workspace = true }
 oxc_parser = { workspace = true }
+oxc_semantic = { workspace = true }
 oxc_span = { workspace = true }
 oxc_syntax = { workspace = true }
-oxc_coverage_instrument = { workspace = true }
+oxc_coverage_types = { workspace = true }
+oxc_coverage_v8 = { workspace = true, optional = true }
+oxc_coverage_instrument = { workspace = true, optional = true, features = ["ast-api"] }
+percent-encoding = "2"
 rayon = { workspace = true }
+regex = { workspace = true }
 rustc-hash = { workspace = true }
+rustls = { workspace = true, optional = true }
 sha2 = { workspace = true }
-srcmap-sourcemap = "0.4.0"
+srcmap-sourcemap = { version = "0.6.0", optional = true }
+schemars = { workspace = true, optional = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tempfile = { workspace = true }
 toml = { workspace = true }
 tracing = { workspace = true }
+ureq = { workspace = true, optional = true }
 url = "2"
 xxhash-rust = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }
+rustix = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true }
 
 [features]
+analysis = ["dep:fallow-core", "fallow-output/text-diff"]
+release-signatures = ["dep:ed25519-dalek", "dep:ml-dsa"]
+default = ["analysis", "remote-extends", "coverage", "mutation"]
+mutation = ["analysis", "dep:fallow-mutation"]
+coverage = ["dep:oxc_coverage_instrument", "dep:oxc_coverage_v8", "dep:srcmap-sourcemap"]
+remote-extends = ["dep:ureq", "dep:rustls"]
 codspeed = []
-schema = ["fallow-output/schema", "fallow-types/schema"]
+# Test constructors of the resolved run for the tests of this crate and of
+# other crates. Release builds leave it off.
+testing = ["analysis", "fallow-config/testing"]
+schema = ["dep:schemars", "fallow-output/schema", "fallow-types/schema"]
+
+[build-dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
 
 [dev-dependencies]
-fallow-graph = { workspace = true, features = ["read-trace"] }
+ed25519-dalek = { version = "3", default-features = false, features = ["alloc"] }
+ml-dsa = { workspace = true }
+# The integration tests build their Git fixtures with `git_fixture`, which
+# only the `testing` feature exports. The entry has no version, so
+# `cargo publish` drops it from the published manifest.
+fallow-engine = { path = ".", default-features = false, features = ["testing"] }
+fallow-config = { workspace = true, features = ["schema", "testing"] }
+fallow-graph = { workspace = true, features = ["read-trace", "testing"] }
 criterion = { workspace = true }
 insta = { workspace = true }
+jsonschema = { workspace = true }
 proptest = { workspace = true }
 tracing-subscriber = { workspace = true }
 
@@ -71,11 +105,11 @@ tracing-subscriber = { workspace = true }
 workspace = true
 
 [[bench]]
-name = "dupes_detect"
+name = "duplication_detect"
 harness = false
 
 [[bench]]
-name = "dupes_pipeline"
+name = "duplication_pipeline"
 harness = false
 
 [[bench]]

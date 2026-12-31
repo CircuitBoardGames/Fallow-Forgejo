@@ -17,7 +17,7 @@ use fallow_types::extract::MemberKind;
 use super::ExportKey;
 use crate::discover::FileId;
 use crate::extract::ModuleInfo;
-use crate::resolve::{ResolveResult, ResolvedModule};
+use crate::resolve::{ResolveResult, ResolvedModule, has_url_scheme};
 
 /// Global constructors that a class can extend without an import. An
 /// `override` member of a direct subclass is called by the runtime.
@@ -54,7 +54,7 @@ const GLOBAL_BASE_NAMES: &[&str] = &[
 /// Add `override` members of external bases to `accessed_members`, before
 /// the inheritance pass so subclasses that override them get the credit too.
 pub(super) fn credit_external_override_members(
-    resolved_modules: &[ResolvedModule],
+    resolved_modules: &[&ResolvedModule],
     modules: &[ModuleInfo],
     accessed_members: &mut FxHashMap<ExportKey, FxHashSet<String>>,
 ) {
@@ -65,7 +65,7 @@ pub(super) fn credit_external_override_members(
     for resolved in resolved_modules {
         if !resolved.exports.iter().any(|export| {
             export
-                .members
+                .members()
                 .iter()
                 .any(|member| member.override_base.is_some())
         }) {
@@ -74,7 +74,7 @@ pub(super) fn credit_external_override_members(
         let names = ModuleNames::new(resolved, module_by_id.get(&resolved.file_id).copied());
         for export in resolved.exports.iter() {
             let credited: Vec<String> = export
-                .members
+                .members()
                 .iter()
                 .filter(|member| {
                     matches!(
@@ -101,27 +101,15 @@ pub(super) fn credit_external_override_members(
 /// Whether an import target is code outside the project. An unresolved
 /// specifier counts only with a scheme (`cloudflare:workers`), because a
 /// broken relative import or path alias can name a project file.
-fn is_external_target(target: &ResolveResult, source: &str) -> bool {
+pub(super) fn is_external_target(target: &ResolveResult, source: &str) -> bool {
     match target {
         ResolveResult::NpmPackage(_)
         | ResolveResult::CommonJsNpmPackage(_)
+        | ResolveResult::BuildTimeNpmPackage(_)
         | ResolveResult::ExternalFile(_) => true,
         ResolveResult::Unresolvable(_) => has_url_scheme(source),
         _ => false,
     }
-}
-
-/// Whether a specifier starts with a URL scheme such as `cloudflare:` or
-/// `node:`. A one-letter scheme is a Windows drive letter, not a scheme.
-fn has_url_scheme(source: &str) -> bool {
-    let Some((scheme, _)) = source.split_once(':') else {
-        return false;
-    };
-    scheme.len() > 1
-        && scheme.starts_with(|c: char| c.is_ascii_alphabetic())
-        && scheme
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
 }
 
 /// Names of one module: import locals marked as outside the project or not,
@@ -137,14 +125,14 @@ impl<'a> ModuleNames<'a> {
         for import in &resolved.resolved_imports {
             let external = is_external_target(&import.target, &import.info.source);
             external_by_local
-                .entry(import.info.local_name.as_str())
+                .entry(import.info.local_name())
                 .and_modify(|all_external| *all_external &= external)
                 .or_insert(external);
         }
         let declared = resolved
             .exports
             .iter()
-            .filter_map(|export| export.local_name.as_deref())
+            .filter_map(|export| export.local_name())
             .chain(
                 module
                     .into_iter()

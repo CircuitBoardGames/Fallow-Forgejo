@@ -8,15 +8,25 @@ The wire protocol accepts a bounded set of tagged `symbol-use`, `symbol-trace`,
 TypeScript project creates one Program. Symbol use, trace, and impact queries
 share one indexed source traversal per Program.
 
+The one-shot `call-evidence` operation serves the opt-in `constant-parameter`
+rule of Fallow. For each candidate parameter with a default, it reports whether
+an argument of a call can be `undefined`. For each method of an exported class,
+it lists the calls that the checker resolves, or a stable reason why a call can
+be invisible. A semantic session does not accept this operation.
+
 Symbol identities include the canonical project-relative path, value or type
 namespace, declaration kind, exported and local name, one-based line,
 zero-based UTF-8 byte column, and optional owner. Results keep their semantic
 assertion separate from `complete`, `partial`, or `unavailable` status. Evidence
 and every operation-specific array are deterministic and bounded, with totals,
 omissions, reason codes, actions, and truncation reported explicitly.
-The request `evidence_limit` is at most 40. A `type-coupling` query can set its
-own `evidence_limit` of at most 10,000, because its result is one report for
-the whole project.
+The request `evidence_limit` is at most 40. A `type-coupling` query and an
+`api-surface` query can set their own `evidence_limit` of at most 10,000,
+because each result is one report for all requested entry points.
+An `api-surface` result reports the status and the owner projects of each
+entry point in `data.entry_points`. Each entry names its entry points in
+`entry_point_indexes`. Only a ready owner project of an entry point makes the
+entries of that entry point.
 
 Structural diagnostics,
 unknown identities, missing projects, unsupported syntax, dynamic behavior,

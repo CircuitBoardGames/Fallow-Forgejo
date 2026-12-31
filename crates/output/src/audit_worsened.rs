@@ -11,11 +11,9 @@ pub enum AuditFindingAttribution {
     /// metric moved the finding to a higher severity tier. A CRAP score from
     /// estimated coverage does not count as growth.
     Introduced,
-    /// A base finding matches and a measured metric grew, but the finding is
-    /// not introduced. Growth of an exceeded metric in the same severity tier
-    /// is worsened.
+    /// A matched finding exceeds its budget or grew without a saved anchor.
     Worsened,
-    /// A base finding matches and no measured metric grew.
+    /// A matched finding stays within the applicable limits.
     Inherited,
 }
 
@@ -72,7 +70,7 @@ pub enum AuditReviewGate {
 
 impl AuditReviewContext {
     /// The label text after the severity, for example
-    /// `inherited · not gated (`--gate new-only`)`.
+    /// `inherited, not gated: `--gate new-only``.
     #[must_use]
     pub fn label(&self) -> String {
         let class = match self.attribution {
@@ -89,7 +87,7 @@ impl AuditReviewContext {
         };
         reason.map_or_else(
             || class.to_owned(),
-            |reason| format!("{class} \u{00b7} not gated ({reason})"),
+            |reason| format!("{class}, not gated: {reason}"),
         )
     }
 }
@@ -122,30 +120,43 @@ impl WorsenedMetricKind {
     }
 }
 
-/// One measured metric that is higher at head than in the matched base
-/// finding.
+/// One metric that exceeds the audit budget or grew on an introduced finding.
 #[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct WorsenedMetric {
     /// The metric.
     pub metric: WorsenedMetricKind,
+    /// Source for this metric if it differs from the function budget.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anchor_source: Option<crate::AuditAnchorSource>,
     /// Value in the matched base finding.
     #[serde(serialize_with = "serialize_metric_value")]
     pub base: f64,
-    /// Value in the head finding. Always higher than `base`.
+    /// Value at the head. A saved anchor can be lower than `base`.
     #[serde(serialize_with = "serialize_metric_value")]
     pub head: f64,
 }
 
 impl WorsenedMetric {
+    /// The source override for text and compact reports.
+    #[must_use]
+    pub const fn source_note(&self) -> &'static str {
+        match self.anchor_source {
+            Some(crate::AuditAnchorSource::Base) => " (anchor_source=base)",
+            Some(crate::AuditAnchorSource::Baseline) => " (anchor_source=baseline)",
+            None => "",
+        }
+    }
+
     /// Human form, for example `cyclomatic 15 -> 40`.
     #[must_use]
     pub fn describe(&self) -> String {
         format!(
-            "{} {} -> {}",
+            "{} {} -> {}{}",
             self.metric.label(),
             format_metric_value(self.base),
-            format_metric_value(self.head)
+            format_metric_value(self.head),
+            self.source_note()
         )
     }
 }
@@ -268,6 +279,7 @@ mod tests {
     #[test]
     fn whole_values_serialize_as_integers() {
         let metric = WorsenedMetric {
+            anchor_source: None,
             metric: WorsenedMetricKind::LineCount,
             base: 80.0,
             head: 300.0,
@@ -282,6 +294,7 @@ mod tests {
     #[test]
     fn crap_values_keep_their_fraction() {
         let metric = WorsenedMetric {
+            anchor_source: None,
             metric: WorsenedMetricKind::Crap,
             base: 31.5,
             head: 42.25,
@@ -322,6 +335,7 @@ mod tests {
             contributions: Vec::new(),
             effective_thresholds: None,
             threshold_source: None,
+            override_comment_line: None,
             max_file_lines: None,
         }
     }
@@ -362,11 +376,13 @@ mod tests {
     fn describe_joins_metrics() {
         let metrics = [
             WorsenedMetric {
+                anchor_source: None,
                 metric: WorsenedMetricKind::Cyclomatic,
                 base: 15.0,
                 head: 40.0,
             },
             WorsenedMetric {
+                anchor_source: None,
                 metric: WorsenedMetricKind::LineCount,
                 base: 80.0,
                 head: 300.0,

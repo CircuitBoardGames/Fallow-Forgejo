@@ -51,6 +51,13 @@ impl RetainedModuleGraph {
         StaticTestCoverage::new(&self.inner)
     }
 
+    /// Read graph internals in detector integration tests.
+    #[cfg(feature = "testing")]
+    #[must_use]
+    pub const fn graph_for_test(&self) -> &ModuleGraph {
+        self.as_graph()
+    }
+
     /// Number of modules in the retained graph.
     #[must_use]
     pub fn module_count(&self) -> usize {
@@ -75,11 +82,14 @@ impl RetainedModuleGraph {
 
     /// Count direct importer modules for one file id.
     #[must_use]
-    pub fn direct_importer_count(&self, file_id: FileId) -> usize {
-        self.inner
-            .reverse_deps
-            .get(file_id.0 as usize)
-            .map_or(0, Vec::len)
+    pub(crate) fn direct_importer_count(&self, file_id: FileId) -> usize {
+        self.direct_importers(file_id).len()
+    }
+
+    /// The modules that directly import one file.
+    #[must_use]
+    pub fn direct_importers(&self, file_id: FileId) -> &[FileId] {
+        self.inner.importers_of(file_id)
     }
 
     /// Summaries for modules that directly import one file.
@@ -148,7 +158,7 @@ impl<'a> StaticTestCoverage<'a> {
             return Some((file_id, export));
         }
         let graph_file_id = self.graph_file_id(file_id)?;
-        let node = self.graph.modules.get(graph_file_id.0 as usize)?;
+        let node = self.graph.module(graph_file_id)?;
         node.exports
             .iter()
             .find(|candidate| candidate.name == export.name)
@@ -169,6 +179,42 @@ impl<'a> StaticTestCoverage<'a> {
             .is_some_and(|(_, export)| self.graph.is_any_test_reference_covered(export))
     }
 
+    /// The names of the value exports of `file_id` that a test references.
+    ///
+    /// Indexes the exports of the module in the coverage graph once, so a
+    /// module with many exports costs one pass and not one search per export.
+    pub(crate) fn test_referenced_value_exports(
+        self,
+        file_id: FileId,
+        exports: &[fallow_graph::graph::ExportSymbol],
+    ) -> FxHashSet<String> {
+        let value_exports = exports.iter().filter(|export| !export.is_type_only);
+        if self.file_map.is_none() {
+            return value_exports
+                .filter(|export| self.graph.is_any_test_reference_covered(export))
+                .map(|export| export.name.to_string())
+                .collect();
+        }
+        let Some(node) = self
+            .graph_file_id(file_id)
+            .and_then(|graph_file_id| self.graph.module(graph_file_id))
+        else {
+            return FxHashSet::default();
+        };
+        let mut by_name = FxHashMap::default();
+        for candidate in &node.exports {
+            by_name.entry(&candidate.name).or_insert(candidate);
+        }
+        value_exports
+            .filter(|export| {
+                by_name
+                    .get(&export.name)
+                    .is_some_and(|candidate| self.graph.is_any_test_reference_covered(candidate))
+            })
+            .map(|export| export.name.to_string())
+            .collect()
+    }
+
     /// Whether only tests that mock a module on the reference path reference
     /// `export`. Call it for an export without a covered reference.
     pub(crate) fn is_mocked_only(
@@ -187,12 +233,260 @@ impl<'a> StaticTestCoverage<'a> {
                     == GraphExportTestReach::MockedOnly
             })
     }
+
+    /// The mocked seams of the coverage graph whose importer is one of
+    /// `importers`, with that graph. The file ids of each seam belong to the
+    /// returned graph. `None` when no test root declares a closed-factory
+    /// mock.
+    pub(crate) fn mocked_seams(
+        self,
+        importers: &[FileId],
+    ) -> Option<(&'a ModuleGraph, Vec<fallow_graph::graph::MockedSeam>)> {
+        if self.graph.test_masking_state() != GraphTestMaskingState::Active {
+            return None;
+        }
+        let in_scope: FxHashSet<FileId> = importers
+            .iter()
+            .filter_map(|&file_id| self.graph_file_id(file_id))
+            .collect();
+        let seams = self
+            .graph
+            .mocked_seams(&|importer| in_scope.contains(&importer));
+        Some((self.graph, seams))
+    }
 }
 
 impl From<ModuleGraph> for RetainedModuleGraph {
     fn from(inner: ModuleGraph) -> Self {
         Self::new(inner)
     }
+}
+
+/// What an import or a re-export of one name reads from its source file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImportTarget {
+    /// The source is a declaration file without a code file beside it,
+    /// so there is no module to load at run time.
+    Declarations,
+    /// The name is only a type.
+    Type,
+    /// The name is a value, or the graph does not know what it is.
+    Value,
+}
+
+impl ImportTarget {
+    fn of(graph: &ModuleGraph, source: FileId, name: &str) -> Self {
+        let Some(module) = graph.module(source) else {
+            return Self::Value;
+        };
+        if declares_without_code(&module.path) {
+            Self::Declarations
+        } else if is_type_export(graph, source, name) {
+            Self::Type
+        } else {
+            Self::Value
+        }
+    }
+}
+
+/// Whether `path` names a declaration file without a code file beside it.
+fn declares_without_code(path: &Path) -> bool {
+    let Some(file) = path.file_name().and_then(std::ffi::OsStr::to_str) else {
+        return false;
+    };
+    let Some(stem) = [".d.ts", ".d.mts", ".d.cts"]
+        .iter()
+        .find_map(|extension| file.strip_suffix(extension))
+    else {
+        return false;
+    };
+    !["js", "mjs", "cjs", "jsx", "json", "node"]
+        .iter()
+        .any(|extension| path.with_file_name(format!("{stem}.{extension}")).is_file())
+}
+
+/// Whether the export `name` of `source` is only a type, also through named
+/// re-exports. A re-export chain can be a cycle, so the walk has a limit.
+fn is_type_export(graph: &ModuleGraph, source: FileId, name: &str) -> bool {
+    const MAX_CHAIN: usize = 32;
+    let (mut source, mut name) = (source, name);
+    for _ in 0..MAX_CHAIN {
+        let Some(module) = graph.module(source) else {
+            return false;
+        };
+        // The module can also re-export a value with the name of its type.
+        let Some(edge) = module
+            .re_exports
+            .iter()
+            .find(|edge| !edge.is_type_only && edge.exported_name(graph) == name)
+        else {
+            let mut exports = module
+                .exports
+                .iter()
+                .filter(|export| export.name.matches_str(name))
+                .peekable();
+            return exports.peek().is_some() && exports.all(|export| export.is_type_only);
+        };
+        // `export * as ns` always exports a value.
+        if edge.imports_star() {
+            return false;
+        }
+        name = edge.imported_name(graph);
+        source = edge.source_file;
+    }
+    false
+}
+
+/// One named re-export statement entry, such as `export { a as b } from './mod'`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NamedReExport {
+    /// Absolute path of the module that holds the re-export.
+    pub path: PathBuf,
+    /// The name that the module exports (`b` in the example).
+    pub exported_name: String,
+    /// Absolute path of the module that the re-export reads from.
+    pub source_path: PathBuf,
+    /// The name that the re-export reads from the source module (`a`).
+    pub imported_name: String,
+    /// What the re-export reads.
+    pub target: ImportTarget,
+}
+
+/// Return every named re-export that a source statement declares.
+///
+/// Star re-exports (`export * from`, `export * as ns from`) name no single
+/// export of the source module, so they are not in the result. Edges that the
+/// graph synthesized for star chains have no source statement and are also
+/// left out.
+#[must_use]
+pub fn named_re_exports(graph: &RetainedModuleGraph) -> Vec<NamedReExport> {
+    let graph = graph.as_graph();
+    graph
+        .modules()
+        .iter()
+        .flat_map(|node| {
+            node.re_exports
+                .iter()
+                .filter(|edge| {
+                    !(edge.imports_star()
+                        || edge.exports_star()
+                        || (edge.span.start == 0 && edge.span.end == 0))
+                })
+                .filter_map(|edge| {
+                    let source = graph.module(edge.source_file)?;
+                    Some(NamedReExport {
+                        path: node.path.clone(),
+                        exported_name: edge.exported_name(graph).to_owned(),
+                        source_path: source.path.clone(),
+                        imported_name: edge.imported_name(graph).to_owned(),
+                        target: ImportTarget::of(
+                            graph,
+                            edge.source_file,
+                            edge.imported_name(graph),
+                        ),
+                    })
+                })
+        })
+        .collect()
+}
+
+/// One import binding of a named or default export, such as
+/// `import { a as b } from './mod'` or `import b from './mod'`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NamedImport {
+    /// Absolute path of the module that holds the import.
+    pub path: PathBuf,
+    /// Absolute path of the module that the import reads from.
+    pub source_path: PathBuf,
+    /// The export name that the import reads (`a`, or `default`).
+    pub imported_name: String,
+    /// The local binding name (`b` in the examples).
+    pub local_name: String,
+    /// What the import reads.
+    pub target: ImportTarget,
+}
+
+/// Return the named and default import bindings that read from one of
+/// `targets`, also the bindings that the importer never reads.
+///
+/// Namespace and side-effect imports name no single export, so they are not
+/// in the result.
+#[must_use]
+pub fn named_imports_of(
+    graph: &RetainedModuleGraph,
+    targets: &FxHashSet<&Path>,
+) -> Vec<NamedImport> {
+    let graph = graph.as_graph();
+    graph
+        .modules()
+        .iter()
+        .filter(|node| targets.contains(node.path.as_path()))
+        .flat_map(|target| {
+            graph
+                .direct_importer_summaries(target.file_id)
+                .into_iter()
+                .filter_map(|summary| {
+                    let importer = graph.module(summary.source)?;
+                    Some((importer.path.clone(), summary.symbols))
+                })
+                .flat_map(move |(importer, symbols)| {
+                    symbols
+                        .into_iter()
+                        .filter(|symbol| {
+                            !symbol.local.is_empty()
+                                && symbol.imported != "*"
+                                && symbol.imported != "side-effect"
+                        })
+                        .map(move |symbol| NamedImport {
+                            path: importer.clone(),
+                            source_path: target.path.clone(),
+                            target: ImportTarget::of(graph, target.file_id, &symbol.imported),
+                            imported_name: symbol.imported,
+                            local_name: symbol.local,
+                        })
+                })
+        })
+        .collect()
+}
+
+/// The names of the packages that each of `files` imports.
+pub(crate) fn package_imports_of(
+    graph: &RetainedModuleGraph,
+    files: &FxHashSet<&Path>,
+) -> Vec<(PathBuf, String)> {
+    let graph = graph.as_graph();
+    graph
+        .package_usage
+        .iter()
+        .flat_map(|(package, importers)| {
+            importers.iter().filter_map(|importer| {
+                let path = &graph.module(*importer)?.path;
+                files
+                    .contains(path.as_path())
+                    .then(|| (path.clone(), package.clone()))
+            })
+        })
+        .collect()
+}
+
+/// The local names that each of `files` imports from a project file.
+pub(crate) fn project_locals_of(
+    graph: &RetainedModuleGraph,
+    files: &FxHashSet<&Path>,
+) -> Vec<(PathBuf, String)> {
+    let graph = graph.as_graph();
+    graph
+        .modules()
+        .iter()
+        .filter(|node| files.contains(node.path.as_path()))
+        .flat_map(|node| {
+            graph
+                .outgoing_symbol_edges(node.file_id)
+                .flat_map(|(_, symbols)| symbols.iter())
+                .filter(|symbol| !symbol.local_name.is_empty())
+                .map(|symbol| (node.path.clone(), symbol.local_name.to_owned()))
+        })
+        .collect()
 }
 
 /// Engine-owned importer details for one file that directly imports a target module.
@@ -388,7 +682,7 @@ pub fn module_value_exports_with_test_reach(
     let graph = graph.as_graph();
 
     graph
-        .modules
+        .modules()
         .iter()
         .flat_map(|node| {
             node.exports
@@ -471,7 +765,7 @@ pub fn export_lines_for_changed_paths(
     let graph = graph.as_graph();
     let changed_norm = normalized_changed_paths(changed_files);
     let mut map: FxHashMap<String, Vec<(String, u32)>> = FxHashMap::default();
-    for module in &graph.modules {
+    for module in graph.modules() {
         let abs = normalize_path(&module.path);
         if !changed_norm.contains(&abs) || module.exports.is_empty() {
             continue;
@@ -524,8 +818,8 @@ pub struct ExportSearchGapPaths {
 /// The names of the exports that `source` declares, parsed as the file at
 /// `path`. The names use the format of [`ChangedExport::export_name`].
 #[must_use]
-pub fn export_names_in_source(path: &Path, source: &str) -> FxHashSet<String> {
-    let module = fallow_extract::parse_source_to_module(FileId(0), path, source, 0, false);
+pub(crate) fn export_names_in_source(path: &Path, source: &str) -> FxHashSet<String> {
+    let module = fallow_extract::parse_source_without_optional_facts(FileId(0), path, source);
     module
         .exports
         .iter()
@@ -579,7 +873,7 @@ pub fn changed_exports_for_changed_paths(
     changed_ids.sort_unstable_by_key(|id| id.0);
     let mut changed_exports = Vec::new();
     for file_id in changed_ids {
-        let Some(module) = graph.modules.get(file_id.0 as usize) else {
+        let Some(module) = graph.module(file_id) else {
             continue;
         };
         if module.exports.is_empty() {
@@ -601,7 +895,7 @@ pub(crate) fn module_exports(
     file_id: FileId,
     source: &str,
 ) -> Vec<ChangedExport> {
-    let Some(module) = graph.modules.get(file_id.0 as usize) else {
+    let Some(module) = graph.module(file_id) else {
         return Vec::new();
     };
     if module.exports.is_empty() {
@@ -665,7 +959,7 @@ pub fn search_gaps_for_changed_paths(
     let mut gaps = Vec::new();
     for changed in changed_exports {
         let Some(export) = graph
-            .modules
+            .modules()
             .get(changed.file_id.0 as usize)
             .and_then(|module| module.exports.get(changed.export_index))
         else {
@@ -678,7 +972,7 @@ pub fn search_gaps_for_changed_paths(
             .filter(|reference| {
                 !changed_set.contains(&reference.from_file)
                     && graph
-                        .modules
+                        .modules()
                         .get(reference.from_file.0 as usize)
                         .is_some_and(fallow_graph::graph::ModuleNode::is_reachable)
                     && seen.insert(reference.from_file)
@@ -706,7 +1000,7 @@ pub fn search_gaps_for_changed_paths(
                 if check.visibility == SearchVisibility::Found {
                     return None;
                 }
-                let consumer = graph.modules.get(reference.from_file.0 as usize)?;
+                let consumer = graph.module(reference.from_file)?;
                 Some(ConsumerSearchGapPaths {
                     consumer_file: relative_key_path(&consumer.path, root),
                     check,
@@ -838,7 +1132,7 @@ pub fn test_reach_for_changed_paths(
         *test_files.entry(file_id).or_insert_with(|| {
             graph.test_entry_points.contains(&file_id)
                 || graph
-                    .modules
+                    .modules()
                     .get(file_id.0 as usize)
                     .is_some_and(|module| is_test_path(&relative_key_path(&module.path, root)))
         })
@@ -875,7 +1169,7 @@ pub(crate) fn classify_export_test_reach(
     if changed.is_type_only || changed.is_re_export {
         return None;
     }
-    let module = graph.modules.get(changed.file_id.0 as usize)?;
+    let module = graph.module(changed.file_id)?;
     let export = module.exports.get(changed.export_index)?;
     if !is_reach_subject(&module.path) || is_test_file(changed.file_id) {
         return None;
@@ -899,7 +1193,7 @@ pub(crate) fn classify_export_test_reach(
     let paths_of = |files: &[FileId]| -> Vec<String> {
         let mut paths: Vec<String> = files
             .iter()
-            .filter_map(|file_id| graph.modules.get(file_id.0 as usize))
+            .filter_map(|file_id| graph.module(*file_id))
             .map(|node| relative_key_path(&node.path, root))
             .collect();
         paths.sort_unstable();
@@ -929,25 +1223,29 @@ fn is_reach_subject(path: &Path) -> bool {
         .is_some_and(|extension| matches!(extension, "css" | "scss" | "less" | "sass"))
 }
 
-/// Compute direct non-diff internal consumer counts for absolute changed paths.
+/// Compute direct non-diff internal consumer counts for absolute changed
+/// paths, and for the absolute `extra_anchors` paths. An importer that is a
+/// changed path does not count.
 #[must_use]
 pub fn internal_consumers_for_changed_paths(
     graph: &RetainedModuleGraph,
     root: &Path,
     changed_files: &FxHashSet<PathBuf>,
+    extra_anchors: &FxHashSet<PathBuf>,
 ) -> Option<FxHashMap<String, u64>> {
     let graph = graph.as_graph();
     let changed_norm = normalized_changed_paths(changed_files);
+    let extra_norm = normalized_changed_paths(extra_anchors);
     let id_to_norm: FxHashMap<FileId, String> = graph
-        .modules
+        .modules()
         .iter()
         .map(|module| (module.file_id, normalize_path(&module.path)))
         .collect();
 
     let mut map: FxHashMap<String, u64> = FxHashMap::default();
-    for module in &graph.modules {
+    for module in graph.modules() {
         let abs = normalize_path(&module.path);
-        if !changed_norm.contains(&abs) {
+        if !changed_norm.contains(&abs) && !extra_norm.contains(&abs) {
             continue;
         }
         let count = graph
@@ -981,7 +1279,7 @@ pub fn test_adjacency_for_changed_paths(
     // A project with no test files at all gets no adjacency claims: "no direct
     // test" on every unit would say nothing about the change.
     if !graph
-        .modules
+        .modules()
         .iter()
         .any(|module| is_test_path(&relative_key_path(&module.path, root)))
     {
@@ -989,7 +1287,7 @@ pub fn test_adjacency_for_changed_paths(
     }
     let changed_norm = normalized_changed_paths(changed_files);
     let mut map: FxHashMap<String, TestAdjacency> = FxHashMap::default();
-    for module in &graph.modules {
+    for module in graph.modules() {
         if !changed_norm.contains(&normalize_path(&module.path)) {
             continue;
         }
@@ -999,7 +1297,7 @@ pub fn test_adjacency_for_changed_paths(
         }
         let mut adjacency = TestAdjacency::None;
         for importer in graph.importers_of(module.file_id) {
-            let Some(node) = graph.modules.get(importer.0 as usize) else {
+            let Some(node) = graph.module(*importer) else {
                 continue;
             };
             if !is_test_path(&relative_key_path(&node.path, root)) {
@@ -1049,7 +1347,7 @@ pub fn package_importers_for_changed_paths(
     }
     let changed_norm = normalized_changed_paths(changed_files);
     let id_to_norm: FxHashMap<FileId, String> = graph
-        .modules
+        .modules()
         .iter()
         .map(|module| (module.file_id, normalize_path(&module.path)))
         .collect();
@@ -1089,7 +1387,7 @@ pub fn package_importers_for_changed_paths(
 
 fn changed_file_ids(graph: &ModuleGraph, changed_files: &FxHashSet<PathBuf>) -> Vec<FileId> {
     let path_to_id: FxHashMap<String, FileId> = graph
-        .modules
+        .modules()
         .iter()
         .map(|module| (normalize_path(&module.path), module.file_id))
         .collect();
@@ -1115,9 +1413,7 @@ fn normalize_path(path: &Path) -> String {
 /// forward slashes on every platform. Paths outside `root` keep their
 /// simplified absolute form so keys stay unique.
 ///
-/// The engine keys its per-module maps with this function, and
-/// `fallow-api` builds its lookup keys with the same function, so both sides
-/// of the join always agree.
+/// Use this function for both map entries and lookups so the keys match.
 pub fn relative_key_path(path: &Path, root: &Path) -> String {
     let simple_path = dunce::simplified(path);
     let simple_root = dunce::simplified(root);
@@ -1136,7 +1432,7 @@ mod tests {
         ResolveResult, ResolvedImport, ResolvedModule, ResolvedReplacedModuleTarget,
     };
     use fallow_types::discover::{DiscoveredFile, EntryPoint, EntryPointSource, FileId};
-    use fallow_types::extract::{ExportInfo, ExportName, ImportInfo, ImportedName, VisibilityTag};
+    use fallow_types::extract::{ExportInfo, ImportInfo, ImportedName};
     use std::path::PathBuf;
 
     fn import(target: FileId, imported_name: ImportedName) -> ResolvedImport {
@@ -1149,16 +1445,12 @@ mod tests {
         commonjs: bool,
     ) -> ResolvedImport {
         ResolvedImport {
-            info: ImportInfo {
-                source: "./target".to_string(),
-                imported_name,
-                local_name: "target".to_string(),
-                is_type_only: false,
-                is_type_only_star: false,
-                from_style: false,
-                span: oxc_span::Span::new(0, 10),
-                source_span: oxc_span::Span::default(),
-            },
+            info: ImportInfo::new("./target".to_string(), imported_name, "target".to_string())
+                .with_spans(
+                    oxc_span::Span::new(0, 10),
+                    oxc_span::Span::default(),
+                    oxc_span::Span::default(),
+                ),
             target: if commonjs {
                 ResolveResult::CommonJsInternalModule(target)
             } else {
@@ -1168,19 +1460,11 @@ mod tests {
     }
 
     fn value_export(name: &str, span_start: u32) -> ExportInfo {
-        ExportInfo {
-            name: ExportName::Named(name.to_string()),
-            local_name: Some(name.to_string()),
-            is_type_only: false,
-            visibility: VisibilityTag::None,
-            expected_unused_reason: None,
-            span: oxc_span::Span::new(span_start, span_start + 10),
-            members: Vec::new(),
-            is_side_effect_used: false,
-            super_class: None,
-            deprecated: false,
-            deprecated_reason: None,
-        }
+        ExportInfo::named(
+            name.to_string(),
+            false,
+            oxc_span::Span::new(span_start, span_start + 10),
+        )
     }
 
     fn mixed_root_graph(unmasked_root_imports_export: bool) -> RetainedModuleGraph {

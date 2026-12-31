@@ -16,6 +16,7 @@ use std::path::Path;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use fallow_io::path_guard::CacheTarget;
 use fallow_types::flag_retirement::{FlagAgeMode, FlagCommit, RetirementFlag};
 use fallow_types::workspace::WorkspaceDiagnosticKind;
 use rayon::prelude::*;
@@ -27,8 +28,11 @@ use crate::clock::{AnalysisClock, utc_date, utc_timestamp};
 /// Cache file name under the cache directory.
 const CACHE_FILE: &str = "flag-age.json";
 
+/// The size limit of the age cache file.
+const MAX_CACHE_BYTES: u64 = 64 * 1024 * 1024;
+
 /// Cache format version. Bump it when the cached shape or meaning changes.
-const CACHE_VERSION: u32 = 1;
+const CACHE_VERSION: u32 = 4000;
 
 /// Length of the abbreviated commit hash in the report.
 const SHORT_SHA_LEN: usize = 12;
@@ -50,7 +54,7 @@ pub struct PickaxeProgress {
 
 /// Inputs of one flag-age measurement.
 #[derive(Clone, Copy)]
-pub struct FlagAgeRequest<'a> {
+pub(crate) struct FlagAgeRequest<'a> {
     /// Project root. Git runs here, and site paths are relative to it.
     pub root: &'a Path,
     /// How to measure the age.
@@ -119,7 +123,7 @@ pub(crate) fn apply_flag_ages(
 
     let mut cache = request
         .cache_dir
-        .and_then(|dir| load_cache(dir, &head))
+        .and_then(|dir| load_cache(CacheTarget::new(request.root, dir), &head))
         .unwrap_or_else(|| AgeCache {
             version: CACHE_VERSION,
             head: head.clone(),
@@ -133,7 +137,7 @@ pub(crate) fn apply_flag_ages(
     if let Some(dir) = request.cache_dir
         && (outcome.blame_calls > 0 || outcome.pickaxe_calls > 0)
     {
-        save_cache(dir, &cache);
+        save_cache(CacheTarget::new(request.root, dir), &cache);
     }
 
     for row in rows.iter_mut() {
@@ -187,7 +191,7 @@ fn refresh_blame(cache: &mut AgeCache, rows: &[RetirementFlag], root: &Path) -> 
     let stale: Vec<(String, u64, Vec<u32>)> = lines_by_file
         .into_iter()
         .filter_map(|(path, lines)| {
-            let bytes = std::fs::read(root.join(path)).ok()?;
+            let bytes = fallow_io::read_guard::read_regular_file(root.join(path)).ok()?;
             let content_hash = xxhash_rust::xxh3::xxh3_64(&bytes);
             let cached = cache.files.get(path).is_some_and(|entry| {
                 entry.content_hash == content_hash
@@ -226,7 +230,11 @@ fn refresh_blame(cache: &mut AgeCache, rows: &[RetirementFlag], root: &Path) -> 
 /// Commit of each of `lines` in `path`. A line that no commit holds (an
 /// uncommitted change, or an untracked file) maps to `None`.
 fn blame_lines(root: &Path, path: &str, lines: &[u32]) -> FxHashMap<u32, Option<CommitStamp>> {
-    let mut args: Vec<String> = vec!["blame".to_string(), "--porcelain".to_string()];
+    let mut args: Vec<String> = vec![
+        "blame".to_string(),
+        "--porcelain".to_string(),
+        "--no-textconv".to_string(),
+    ];
     for line in lines {
         args.push("-L".to_string());
         args.push(format!("{line},{line}"));
@@ -337,6 +345,9 @@ fn first_commit_with(root: &Path, name: &str) -> Option<CommitStamp> {
         root,
         &[
             "log",
+            "--no-show-signature",
+            "--no-ext-diff",
+            "--no-textconv",
             pickaxe.as_str(),
             "--reverse",
             "--format=%H %ct",
@@ -392,24 +403,21 @@ fn flag_commit(stamp: &CommitStamp) -> FlagCommit {
     }
 }
 
-fn load_cache(dir: &Path, head: &str) -> Option<AgeCache> {
-    let bytes = std::fs::read(dir.join(CACHE_FILE)).ok()?;
+/// Read the age cache of `target`. A file that resolves outside the base of
+/// `target`, is not a regular file, or is over [`MAX_CACHE_BYTES`] is not
+/// read.
+fn load_cache(target: CacheTarget<'_>, head: &str) -> Option<AgeCache> {
+    let bytes = target.read_file(CACHE_FILE, MAX_CACHE_BYTES).ok()?;
     let cache: AgeCache = serde_json::from_slice(&bytes).ok()?;
     (cache.version == CACHE_VERSION && cache.head == head).then_some(cache)
 }
 
 /// Write the cache through a temporary file, so a reader never sees a
-/// partial file. A failed write only costs the next run its warm cache.
-fn save_cache(dir: &Path, cache: &AgeCache) {
-    let Ok(bytes) = serde_json::to_vec(cache) else {
-        return;
-    };
-    if std::fs::create_dir_all(dir).is_err() {
-        return;
-    }
-    let tmp = dir.join(format!("{CACHE_FILE}.tmp"));
-    if std::fs::write(&tmp, bytes).is_ok() {
-        let _ = std::fs::rename(&tmp, dir.join(CACHE_FILE));
+/// partial file. A failed write only costs the next run its warm cache. A
+/// symlink that leaves the base of `target` skips the save.
+fn save_cache(target: CacheTarget<'_>, cache: &AgeCache) {
+    if let Ok(bytes) = serde_json::to_vec(cache) {
+        let _ = target.write_file(CACHE_FILE, &bytes);
     }
 }
 
@@ -424,9 +432,52 @@ mod tests {
     /// 2023-11-14T22:13:20Z.
     const BASE_EPOCH: u64 = 1_700_000_000;
 
+    #[test]
+    #[cfg(unix)]
+    fn a_cache_file_link_out_of_the_cache_dir_is_not_read() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let root = dir.path().join("project");
+        let outside = dir.path().join("outside");
+        let cache_dir = root.join(".fallow");
+        std::fs::create_dir_all(&cache_dir).expect("cache dir");
+        std::fs::create_dir_all(&outside).expect("outside");
+        let cache = AgeCache {
+            version: CACHE_VERSION,
+            head: "abc".to_owned(),
+            ..AgeCache::default()
+        };
+        save_cache(CacheTarget::inside(&outside), &cache);
+        assert!(load_cache(CacheTarget::inside(&outside), "abc").is_some());
+        std::os::unix::fs::symlink(outside.join(CACHE_FILE), cache_dir.join(CACHE_FILE))
+            .expect("link");
+        assert!(load_cache(CacheTarget::new(&root, &cache_dir), "abc").is_none());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_linked_cache_dir_gets_no_age_cache() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let root = dir.path().join("project");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&root).expect("root");
+        std::fs::create_dir_all(&outside).expect("outside");
+        std::os::unix::fs::symlink(&outside, root.join(".fallow")).expect("link");
+        let cache_dir = root.join(".fallow");
+        save_cache(CacheTarget::new(&root, &cache_dir), &AgeCache::default());
+        assert_eq!(std::fs::read_dir(&outside).expect("outside").count(), 0);
+        save_cache(CacheTarget::inside(&outside), &AgeCache::default());
+        assert!(
+            outside.join(CACHE_FILE).exists(),
+            "a plain directory gets the cache"
+        );
+    }
+
     fn git(root: &Path, args: &[&str], epoch: Option<u64>) {
-        let mut command = crate::git_env::git_command(root);
-        command.current_dir(root).args(args).stdout(Stdio::null());
+        let mut command = crate::git_fixture::fixture_git_command_with_identity(
+            root,
+            crate::git_fixture::FixtureIdentity::RepositoryConfig,
+        );
+        command.args(args).stdout(Stdio::null());
         if let Some(epoch) = epoch {
             let stamp = format!("{epoch} +0000");
             command
@@ -560,12 +611,45 @@ mod tests {
         );
     }
 
+    /// A textconv filter changes the lines that blame and the pickaxe
+    /// search read, so both read the committed text.
+    #[cfg(unix)]
+    #[test]
+    fn ages_ignore_a_textconv_filter() {
+        let (dir, root) = fixture();
+        let filter = dir.path().join("one-line.sh");
+        crate::stub_executable::write_stub_executable(&filter, "#!/bin/sh\necho converted\n");
+        git(
+            &root,
+            &[
+                "config",
+                "diff.oneline.textconv",
+                filter.to_str().expect("utf-8 path"),
+            ],
+            None,
+        );
+        std::fs::write(root.join(".git/info/attributes"), "*.ts diff=oneline\n")
+            .expect("attributes");
+
+        let (rows, _) = measure(&root, FlagAgeMode::Blame, None);
+        assert_eq!(rows[0].age_days, Some(90), "blame age");
+        let (rows, _) = measure(&root, FlagAgeMode::Pickaxe, None);
+        assert_eq!(rows[0].age_days, Some(100), "pickaxe age");
+    }
+
     #[test]
     fn a_warm_cache_starts_no_git_history_subprocess() {
         let (_dir, root) = fixture();
         let cache = tempfile::tempdir().expect("cache dir");
         let (cold_rows, cold) = measure(&root, FlagAgeMode::Pickaxe, Some(cache.path()));
         assert_eq!((cold.blame_calls, cold.pickaxe_calls), (2, 1));
+        let path = cache.path().join(CACHE_FILE);
+        let mut old: AgeCache = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        old.version = 1;
+        std::fs::write(path, serde_json::to_vec(&old).unwrap()).unwrap();
+        let (rebuilt_rows, rebuilt) = measure(&root, FlagAgeMode::Pickaxe, Some(cache.path()));
+        assert_eq!((rebuilt.blame_calls, rebuilt.pickaxe_calls), (2, 1));
+        assert_eq!(cold_rows, rebuilt_rows);
         let (warm_rows, warm) = measure(&root, FlagAgeMode::Pickaxe, Some(cache.path()));
         assert_eq!((warm.blame_calls, warm.pickaxe_calls), (0, 0));
         assert_eq!(cold_rows, warm_rows);

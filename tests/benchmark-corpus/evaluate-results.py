@@ -2,7 +2,7 @@
 """
 Duplication Accuracy Baseline — Precision/Recall Evaluator
 
-Compares fallow dupes JSON output against ground-truth.json to compute:
+Compares fallow duplication JSON output against ground-truth.json to compute:
 - Per-mode precision, recall, F1
 - Per-clone-type breakdown
 - False positive analysis
@@ -57,7 +57,7 @@ class EvalMetrics:
     true_positives: int = 0
     false_positives: int = 0
     false_negatives: int = 0
-    negative_violations: int = 0  # detections between negative pairs
+    negative_violations: int = 0  # negative pairs that a group joins
     total_groups: int = 0
     matched_groups: set = field(default_factory=set)
     pair_results: list = field(default_factory=list)
@@ -87,13 +87,19 @@ def normalize_path(path: str, root: str) -> str:
     return path
 
 
-def load_results(mode: str, results_dir: Path) -> Optional[dict]:
-    """Load fallow dupes JSON output for a mode."""
-    path = results_dir / f"dupes-{mode}.json"
+def load_groups(mode: str, results_dir: Path) -> Optional[list]:
+    """Read clone groups from a v4 report or a saved v3 report."""
+    path = results_dir / f"duplication-{mode}.json"
     if not path.exists():
         return None
     with open(path) as f:
-        return json.load(f)
+        report = json.load(f)
+    if "findings" not in report:
+        return report["clone_groups"]
+    return [
+        row["details"] for row in report["findings"]
+        if row["rule"] == "code-duplication"
+    ]
 
 
 def load_ground_truth() -> dict:
@@ -129,12 +135,11 @@ def evaluate_mode(
     mode: str, ground_truth: dict, root_hint: str, results_dir: Path
 ) -> Optional[EvalMetrics]:
     """Evaluate a single mode against ground truth."""
-    data = load_results(mode, results_dir)
-    if data is None:
+    clone_groups = load_groups(mode, results_dir)
+    if clone_groups is None:
         return None
 
     metrics = EvalMetrics(mode=mode)
-    clone_groups = data.get("clone_groups", [])
     metrics.total_groups = len(clone_groups)
 
     # Determine root from first file path
@@ -192,15 +197,21 @@ def evaluate_mode(
         metrics.pair_results.append(result)
         metrics.matched_groups.update(matching_groups)
 
-    # Check negative pairs — any detection between these is a false positive
+    # A negative pair is one false positive when any group joins its files.
+    # True positives count per pair too, so a pair that several overlapping
+    # groups join must not count more than once.
     for neg in ground_truth.get("negative_pairs", []):
-        for gid, group in enumerate(clone_groups):
+        violated = False
+        for group in clone_groups:
             found, lines_a, lines_b = files_overlap(
                 group["instances"], neg["file_a"], neg["file_b"], root
             )
             if found and min(lines_a, lines_b) >= 5:
-                metrics.negative_violations += 1
-                metrics.false_positives += 1
+                violated = True
+                break
+        if violated:
+            metrics.negative_violations += 1
+            metrics.false_positives += 1
 
     # Groups that didn't match any ground-truth pair: count as potential FPs
     # But only if they involve files from different categories
@@ -241,10 +252,10 @@ def evaluate_mode(
 
 def detect_root(results_dir: Path, mode: str = "strict") -> str:
     """Detect the absolute path root from the first result file."""
-    data = load_results(mode, results_dir)
-    if not data or not data.get("clone_groups"):
+    groups = load_groups(mode, results_dir)
+    if not groups:
         return ""
-    first_file = data["clone_groups"][0]["instances"][0]["file"]
+    first_file = groups[0]["instances"][0]["file"]
     # Find where "src/" starts
     idx = first_file.find("/src/")
     if idx >= 0:

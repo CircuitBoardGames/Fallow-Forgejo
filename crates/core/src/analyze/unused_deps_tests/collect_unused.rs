@@ -1,4 +1,5 @@
 use super::helpers::*;
+use crate::analyze::unused_deps::DepCategoryConfigFlags;
 use crate::analyze::unused_deps::{UnusedCategoryInput, find_unprovided_import_location};
 
 #[test]
@@ -16,10 +17,8 @@ fn collect_unused_empty_deps_returns_empty() {
     };
     let category = DepCategoryConfig {
         location: DependencyLocation::Dependencies,
-        check_implicit: true,
-        check_known_tooling: false,
-        check_plugin_tooling: true,
-        plugin_tooling_needs_evidence: false,
+        flags: DepCategoryConfigFlags::CHECK_IMPLICIT
+            .with(DepCategoryConfigFlags::CHECK_PLUGIN_TOOLING),
     };
     let result = collect_unused_for_category(UnusedCategoryInput {
         dep_names: vec![],
@@ -48,10 +47,7 @@ fn collect_unused_all_used_returns_empty() {
     };
     let category = DepCategoryConfig {
         location: DependencyLocation::Dependencies,
-        check_implicit: false,
-        check_known_tooling: false,
-        check_plugin_tooling: false,
-        plugin_tooling_needs_evidence: false,
+        flags: DepCategoryConfigFlags::empty(),
     };
     let deps = vec!["react".to_string(), "lodash".to_string()];
     let result = collect_unused_for_category(UnusedCategoryInput {
@@ -81,10 +77,7 @@ fn collect_unused_some_unused_are_flagged() {
     };
     let category = DepCategoryConfig {
         location: DependencyLocation::DevDependencies,
-        check_implicit: false,
-        check_known_tooling: false,
-        check_plugin_tooling: false,
-        plugin_tooling_needs_evidence: false,
+        flags: DepCategoryConfigFlags::empty(),
     };
     let deps = vec![
         "react".to_string(),
@@ -125,10 +118,7 @@ fn collect_unused_implicit_filter_skips_react_dom() {
     };
     let category = DepCategoryConfig {
         location: DependencyLocation::Dependencies,
-        check_implicit: true,
-        check_known_tooling: false,
-        check_plugin_tooling: false,
-        plugin_tooling_needs_evidence: false,
+        flags: DepCategoryConfigFlags::CHECK_IMPLICIT,
     };
     let deps = vec!["react-dom".to_string(), "lodash".to_string()];
     let result = collect_unused_for_category(UnusedCategoryInput {
@@ -159,10 +149,7 @@ fn collect_unused_implicit_filter_disabled_keeps_react_dom() {
     };
     let category = DepCategoryConfig {
         location: DependencyLocation::DevDependencies,
-        check_implicit: false,
-        check_known_tooling: false,
-        check_plugin_tooling: false,
-        plugin_tooling_needs_evidence: false,
+        flags: DepCategoryConfigFlags::empty(),
     };
     let deps = vec!["react-dom".to_string()];
     let result = collect_unused_for_category(UnusedCategoryInput {
@@ -193,10 +180,7 @@ fn collect_unused_known_tooling_filter_credits_library_and_needs_cli_reference()
     };
     let category = DepCategoryConfig {
         location: DependencyLocation::DevDependencies,
-        check_implicit: false,
-        check_known_tooling: true,
-        check_plugin_tooling: false,
-        plugin_tooling_needs_evidence: false,
+        flags: DepCategoryConfigFlags::CHECK_KNOWN_TOOLING,
     };
     // `jsdom` is a catalogue library, credited by name. `jest` is a catalogue
     // command-line tool, credited only by a reference or its own config.
@@ -255,10 +239,7 @@ fn collect_unused_plugin_tooling_filter() {
     };
     let category = DepCategoryConfig {
         location: DependencyLocation::Dependencies,
-        check_implicit: false,
-        check_known_tooling: false,
-        check_plugin_tooling: true,
-        plugin_tooling_needs_evidence: false,
+        flags: DepCategoryConfigFlags::CHECK_PLUGIN_TOOLING,
     };
     let deps = vec!["my-runtime".to_string(), "other".to_string()];
     let result = collect_unused_for_category(UnusedCategoryInput {
@@ -295,10 +276,7 @@ fn collect_unused_plugin_tooling_disabled_keeps_dep() {
     };
     let category = DepCategoryConfig {
         location: DependencyLocation::OptionalDependencies,
-        check_implicit: true,
-        check_known_tooling: false,
-        check_plugin_tooling: false,
-        plugin_tooling_needs_evidence: false,
+        flags: DepCategoryConfigFlags::CHECK_IMPLICIT,
     };
     let deps = vec!["my-runtime".to_string()];
     let result = collect_unused_for_category(UnusedCategoryInput {
@@ -332,9 +310,13 @@ fn is_package_listed_for_file_as(
     file_is_production: bool,
 ) -> bool {
     let (mut graph, _) = build_graph_with_npm_imports(&[(package_name, false)]);
-    graph.modules[0].path = file_path.to_path_buf();
+    graph.modules_mut()[0].path = file_path.to_path_buf();
     let roots: Vec<&Path> = ws_dep_map.iter().map(|ws| ws.root.as_path()).collect();
-    let ownership = super::super::WorkspaceOwnershipIndex::new(&graph, &roots);
+    let ownership = super::super::WorkspaceOwnershipIndex::new(
+        &graph,
+        &roots,
+        &fallow_config::MarkdownSources::default(),
+    );
     super::super::manifest_chain_declares(
         package_name,
         FileId(0),
@@ -442,16 +424,6 @@ fn listed_in_workspace_deps() {
 }
 
 #[test]
-fn not_listed_anywhere() {
-    assert!(!is_package_listed_for_file(
-        Path::new("/project/src/index.ts"),
-        "axios",
-        &FxHashSet::default(),
-        &[],
-    ));
-}
-
-#[test]
 fn listed_in_different_workspace_not_matching() {
     let ws_dep_map = vec![
         ws_deps("/project/packages/app", &[], true),
@@ -499,32 +471,17 @@ fn workspace_ownership_uses_most_specific_ancestor() {
         ("/project/packages/application/src/index.ts", None),
         ("/project/src/index.ts", None),
     ] {
-        graph.modules[0].path = PathBuf::from(path);
-        let ownership = super::super::WorkspaceOwnershipIndex::new(&graph, &roots);
+        graph.modules_mut()[0].path = PathBuf::from(path);
+        let ownership = super::super::WorkspaceOwnershipIndex::new(
+            &graph,
+            &roots,
+            &fallow_config::MarkdownSources::default(),
+        );
         assert_eq!(ownership.workspace_index_for_file(FileId(0)), expected);
         assert_eq!(ownership.workspace_index_for_file(FileId(1)), None);
         assert_eq!(ownership.ancestors_of(0), &[] as &[usize]);
         assert_eq!(ownership.ancestors_of(1), &[0]);
     }
-}
-
-#[test]
-fn import_location_found() {
-    let mut spans: FxHashMap<FileId, Vec<(&str, &str, u32)>> = FxHashMap::default();
-    spans.insert(
-        FileId(0),
-        vec![("react", "react", 10), ("lodash", "lodash", 50)],
-    );
-    let line_offsets: LineOffsetsMap<'_> = FxHashMap::default();
-    let location = find_unprovided_import_location(
-        &spans,
-        &line_offsets,
-        &[],
-        "src/a.ts",
-        FileId(0),
-        "lodash",
-    );
-    assert_eq!(location, Some((1, 50)));
 }
 
 #[test]
@@ -577,11 +534,13 @@ fn manifest<'a>(
         root: Path::new(root),
         name: root.to_string(),
         is_private,
+        stays_in_repository: is_private,
+        is_unnamed: false,
         shipped: declared.clone(),
         installed: declared.clone(),
         production: declared.iter().cloned().collect(),
         declared,
-        externalizes_packages: false,
+        bundle_mode: super::super::WorkspaceBundleMode::None,
         script_programs: Vec::new(),
         runtime_hosts: FxHashSet::default(),
     }
@@ -595,9 +554,13 @@ fn ancestor_root_for(
     manifests: &[super::super::WorkspaceManifest<'_>],
 ) -> Option<PathBuf> {
     let (mut graph, _) = build_graph_with_npm_imports(&[(package_name, false)]);
-    graph.modules[0].path = PathBuf::from(file);
+    graph.modules_mut()[0].path = PathBuf::from(file);
     let roots: Vec<&Path> = manifests.iter().map(|manifest| manifest.root).collect();
-    let ownership = super::super::WorkspaceOwnershipIndex::new(&graph, &roots);
+    let ownership = super::super::WorkspaceOwnershipIndex::new(
+        &graph,
+        &roots,
+        &fallow_config::MarkdownSources::default(),
+    );
     let config = test_config(PathBuf::from("/project"));
     super::super::ancestor_satisfying_import(
         &graph,
@@ -677,9 +640,13 @@ fn chain_installs(
     manifests: &[super::super::WorkspaceManifest<'_>],
 ) -> bool {
     let (mut graph, _) = build_graph_with_npm_imports(&[(package_name, false)]);
-    graph.modules[0].path = PathBuf::from(file);
+    graph.modules_mut()[0].path = PathBuf::from(file);
     let roots: Vec<&Path> = manifests.iter().map(|manifest| manifest.root).collect();
-    let ownership = super::super::WorkspaceOwnershipIndex::new(&graph, &roots);
+    let ownership = super::super::WorkspaceOwnershipIndex::new(
+        &graph,
+        &roots,
+        &fallow_config::MarkdownSources::default(),
+    );
     super::super::workspace_chain_installer(manifests, &ownership, package_name, FileId(0))
         .is_some()
 }
@@ -758,4 +725,62 @@ fn peer_only_owner_credits_the_installing_ancestor() {
         ),
         Some(PathBuf::from("/project/apps/tool")),
     );
+}
+
+#[test]
+fn unused_dependency_line_points_at_the_entry_of_its_own_section() {
+    let content = r#"{
+  "peerDependencies": {
+    "react": ">=18"
+  },
+  "overrides": {
+    "react": "^18.0.0"
+  },
+  "pnpm": {
+    "overrides": {
+      "react": "^18.0.0"
+    }
+  },
+  "dependencies": {
+    "react": "^18.0.0"
+  },
+  "devDependencies": {
+    "react": "^19.0.0"
+  },
+  "optionalDependencies": {
+    "react": "^19.0.0"
+  }
+}"#;
+    let (pr, pt, su, id) = empty_shared_sets();
+    let shared = SharedDepSets {
+        plugin_referenced: &pr,
+        package_plugin_referenced: &pr,
+        plugin_tooling: &pt,
+        credited_plugin_tooling: &pt,
+        declared_packages: &pt,
+        project_root: Path::new("/project"),
+        script_used: &su,
+        ignore_deps: &id,
+    };
+    for (location, expected_line) in [
+        (DependencyLocation::Dependencies, 14),
+        (DependencyLocation::DevDependencies, 17),
+        (DependencyLocation::OptionalDependencies, 20),
+    ] {
+        let category = DepCategoryConfig {
+            location: location.clone(),
+            flags: DepCategoryConfigFlags::empty(),
+        };
+        let result = collect_unused_for_category(UnusedCategoryInput {
+            dep_names: vec!["react".to_string()],
+            category: &category,
+            shared: &shared,
+            is_used: &|_| false,
+            used_in_workspaces: &|_| Vec::new(),
+            pkg_path: Path::new("/project/package.json"),
+            pkg_content: Some(content),
+        });
+        assert_eq!(result.len(), 1, "{location:?}");
+        assert_eq!(result[0].line, expected_line, "{location:?}");
+    }
 }

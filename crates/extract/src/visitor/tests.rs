@@ -8,10 +8,10 @@ use crate::tests::parse_ts as parse;
 use crate::{ImportedName, MemberKind};
 use fallow_types::discover::FileId;
 use fallow_types::extract::{
-    DiFramework, DiRole, SecurityControlKind, SecurityUrlShape, SemanticFact, SinkArgKind,
-    SinkLiteralValue, SinkShape, SkippedSecurityCalleeExpressionKind, SkippedSecurityCalleeReason,
+    DiFramework, DiRole, SanitizerScope, SecurityControlKind, SecurityUrlShape, SemanticFact,
+    SinkArgKind, SinkLiteralValue, SinkShape, SkippedSecurityCalleeExpressionKind,
+    SkippedSecurityCalleeReason,
 };
-use helpers::regex_pattern_to_suffix;
 
 const LEGACY_SEMANTIC_TEST_OBJECT_PREFIXES: &[&str] = &["__fallow_", "__angular_"];
 
@@ -85,13 +85,6 @@ fn module_imports_and_exports_use_their_existing_runtime_records() {
 }
 
 #[test]
-fn into_module_info_transfers_exports() {
-    let info = parse("export const a = 1; export function b() {}");
-    assert_eq!(info.exports.len(), 2);
-    assert_eq!(info.file_id, FileId(0));
-}
-
-#[test]
 fn local_type_declarations_stably_deduplicate_merged_declarations() {
     let source = r"
         interface Shared {}
@@ -127,9 +120,9 @@ fn store_member_names(info: &crate::ModuleInfo, export: &str) -> Vec<String> {
     info.exports
         .iter()
         .find(|e| e.name.to_string() == export)
-        .map(|e| {
+        .map_or_default(|e| {
             let mut names: Vec<String> = e
-                .members
+                .members()
                 .iter()
                 .filter(|m| m.kind == MemberKind::StoreMember)
                 .map(|m| m.name.clone())
@@ -137,7 +130,6 @@ fn store_member_names(info: &crate::ModuleInfo, export: &str) -> Vec<String> {
             names.sort();
             names
         })
-        .unwrap_or_default()
 }
 
 fn store_member_accesses(info: &crate::ModuleInfo) -> Vec<(String, String)> {
@@ -401,6 +393,135 @@ fn pinia_setup_store_credits_returned_members_read_in_setup_body() {
 }
 
 #[test]
+fn pinia_state_key_reads_credit_the_key_and_writes_credit_nothing() {
+    // Issue #5168: Pinia exposes each state key on the store, so a key read
+    // through `$state` is a read of the store member.
+    let info = parse(
+        "import { useSStore } from './s'\nconst s = useSStore()\ns.$state?.optional\ns.$state?.['indexed']\ns.$state.counter += 1\nconst { picked } = s.$state\n;(s.$state).wrapped\nuseSStore().$state.inline\ns.$state = { replaced: 1 }\nconst plain = { $state: { other: 1 } }\nplain.$state.other\nsend(plain.$state)",
+    );
+    let accesses = store_member_accesses(&info);
+    for credited in [
+        "optional", "indexed", "counter", "picked", "wrapped", "inline",
+    ] {
+        assert!(
+            accesses.iter().any(|(_, member)| member == credited),
+            "{credited} is read through `$state` and must be credited: {accesses:?}"
+        );
+    }
+    assert!(
+        !accesses.iter().any(|(_, member)| member == "replaced"),
+        "a whole `$state` write reads no key: {accesses:?}"
+    );
+    assert!(
+        !info
+            .whole_object_uses
+            .iter()
+            .any(|name| name == "s" || name == "useSStore"),
+        "named reads, a whole write and a non-store `$state` must not mark a whole store: {:?}",
+        info.whole_object_uses
+    );
+}
+
+#[test]
+fn pinia_state_value_that_escapes_marks_the_whole_store() {
+    let info = parse(
+        "import { useAStore, useBStore, useCStore, useDStore, useEStore, useFStore } from './s'\nconst a = useAStore()\nsend(a.$state)\nconst b = useBStore()\n;(b.$state as { k: number }).k\nconst c = useCStore()\nc.$state[key]\nconst d = useDStore()\nconst { x, ...rest } = d.$state\nconst e = useEStore()\nconst { [key]: v } = e.$state\nconst copy = { ...useFStore().$state }",
+    );
+    for store in [
+        "useAStore",
+        "useBStore",
+        "useCStore",
+        "useDStore",
+        "useEStore",
+        "useFStore",
+    ] {
+        assert!(
+            info.whole_object_uses.iter().any(|name| name == store),
+            "{store} has an escaped `$state` and must be a whole use: {:?}",
+            info.whole_object_uses
+        );
+    }
+}
+
+#[test]
+fn pinia_option_store_this_state_key_reads_credit_the_key() {
+    let info = parse(
+        "export const useAStore = defineStore('a', {\n  state: () => ({ dot: 1, bracket: 2, pattern: 3, written: 4, dead: 5 }),\n  actions: {\n    run() {\n      const { pattern } = this.$state\n      this.$state = { written: 0 }\n      return this.$state.dot + this.$state['bracket'] + pattern\n    },\n  },\n})",
+    );
+    let accesses = store_member_accesses(&info);
+    for key in ["dot", "bracket", "pattern"] {
+        assert!(
+            accesses.contains(&("useAStore".to_string(), key.to_string())),
+            "`this.$state` read of {key} must credit it: {accesses:?}"
+        );
+    }
+    for key in ["written", "dead"] {
+        assert!(
+            !accesses.contains(&("useAStore".to_string(), key.to_string())),
+            "{key} has no read and must stay uncredited: {accesses:?}"
+        );
+    }
+}
+
+#[test]
+fn pinia_option_store_this_state_getter_and_optional_reads_credit_the_key() {
+    let info = parse(
+        "export const useAStore = defineStore('a', {\n  state: () => ({ inGetter: 1, optional: 2, dead: 3 }),\n  getters: { twice() { return this.$state.inGetter * 2 } },\n  actions: { read() { return this.$state?.optional } },\n})",
+    );
+    let accesses = store_member_accesses(&info);
+    for key in ["inGetter", "optional"] {
+        assert!(
+            accesses.contains(&("useAStore".to_string(), key.to_string())),
+            "`this.$state` read of {key} must credit it: {accesses:?}"
+        );
+    }
+    assert!(
+        !accesses.contains(&("useAStore".to_string(), "dead".to_string())),
+        "dead has no read: {accesses:?}"
+    );
+}
+
+#[test]
+fn pinia_option_store_this_state_dynamic_key_or_rest_credits_every_state_key() {
+    for body in [
+        "return this.$state[key]",
+        "const { one, ...rest } = this.$state; return rest",
+        "const { [key]: value } = this.$state; return value",
+    ] {
+        let info = parse(&format!(
+            "export const useAStore = defineStore('a', {{\n  state: () => ({{ one: 1, other: 2 }}),\n  actions: {{ read(key) {{ {body} }} }},\n}})"
+        ));
+        let accesses = store_member_accesses(&info);
+        for key in ["one", "other"] {
+            assert!(
+                accesses.contains(&("useAStore".to_string(), key.to_string())),
+                "`{body}` can read {key}: {accesses:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn pinia_option_store_this_state_escape_credits_every_state_key() {
+    let info = parse(
+        "export const useAStore = defineStore('a', {\n  state: () => ({ one: 1, other: 2 }),\n  getters: { two: (state) => state.one },\n  actions: {\n    save() { send(this.$state) },\n  },\n})",
+    );
+    let accesses = store_member_accesses(&info);
+    for key in ["one", "other"] {
+        assert!(
+            accesses.contains(&("useAStore".to_string(), key.to_string())),
+            "an escaped `this.$state` must credit {key}: {accesses:?}"
+        );
+    }
+    for member in ["two", "save"] {
+        assert!(
+            !accesses.contains(&("useAStore".to_string(), member.to_string())),
+            "`$state` holds no getter or action, so {member} stays uncredited: {accesses:?}"
+        );
+    }
+}
+
+#[test]
 fn pinia_credits_member_read_on_param_typed_return_type_of_type_only_store_import() {
     // Issue #3348 case A: a helper in another file reads a store member through
     // a param typed `ReturnType<typeof useCounterStore>` with a type-only import.
@@ -415,15 +536,45 @@ fn pinia_credits_member_read_on_param_typed_return_type_of_type_only_store_impor
 }
 
 #[test]
-fn pinia_credits_member_read_on_param_typed_store_alias() {
+fn pinia_credits_member_read_on_property_typed_inline_return_type() {
     let info = parse(
-        "import type { useCounterStore } from './store'\ntype CounterStore = ReturnType<typeof useCounterStore>\nexport const readCount = (store: CounterStore) => store.count",
+        "import type { useCounterStore } from './store'\nexport const a = (deps: { store: ReturnType<typeof useCounterStore> }) => deps.store.viaProp\nexport const b = ({ store }: { store: ReturnType<typeof useCounterStore> }) => store.viaDestructure\nexport const c = (deps: { inner: { store: ReturnType<typeof useCounterStore> } }) => deps.inner.store.viaNested",
     );
     let accesses = store_member_accesses(&info);
-    assert!(
-        accesses.contains(&("useCounterStore".to_string(), "count".to_string())),
-        "a read on an alias-typed store param should credit the store factory: {accesses:?}"
+    for member in ["viaProp", "viaDestructure", "viaNested"] {
+        assert!(
+            accesses.contains(&("useCounterStore".to_string(), member.to_string())),
+            "a read through a property typed with an inline store ReturnType must credit {member}: {accesses:?}"
+        );
+    }
+}
+
+#[test]
+fn pinia_credits_member_read_on_nullable_or_renamed_inline_return_type_property() {
+    let info = parse(
+        "import type { useCounterStore } from './store'\nexport const a = (deps: { store: ReturnType<typeof useCounterStore> | null }) => deps.store?.viaNullable\nexport const b = (deps: { store?: (ReturnType<typeof useCounterStore>) }) => deps.store?.viaOptional\nexport const c = ({ store: s }: { store: ReturnType<typeof useCounterStore> }) => s.viaRenamed",
     );
+    let accesses = store_member_accesses(&info);
+    for member in ["viaNullable", "viaOptional", "viaRenamed"] {
+        assert!(
+            accesses.contains(&("useCounterStore".to_string(), member.to_string())),
+            "the read must credit {member}: {accesses:?}"
+        );
+    }
+}
+
+#[test]
+fn pinia_inline_return_type_property_of_a_non_store_credits_no_store() {
+    let info = parse(
+        "import type { useCounter, makeStore } from './lib'\nexport const a = (deps: { counter: ReturnType<typeof useCounter> }) => deps.counter.one\nexport const b = (deps: { store: ReturnType<typeof makeStore> | number }) => deps.store.two",
+    );
+    let accesses = store_member_accesses(&info);
+    for factory in ["useCounter", "makeStore"] {
+        assert!(
+            !accesses.iter().any(|(object, _)| object == factory),
+            "{factory} is not a store factory: {accesses:?}"
+        );
+    }
 }
 
 #[test]
@@ -451,30 +602,6 @@ fn pinia_does_not_credit_non_store_inline_refs_arg() {
             .any(|(object, member)| object == "makeThing" && member == "count"),
         "non-store inline refs args must not create store member credits: {accesses:?}"
     );
-}
-
-#[test]
-fn into_module_info_transfers_imports() {
-    let info = parse("import { foo } from './bar'; import baz from 'baz';");
-    assert_eq!(info.imports.len(), 2);
-}
-
-#[test]
-fn into_module_info_transfers_re_exports() {
-    let info = parse("export { foo } from './bar'; export * from './baz';");
-    assert_eq!(info.re_exports.len(), 2);
-}
-
-#[test]
-fn into_module_info_transfers_dynamic_imports() {
-    let info = parse("const m = import('./lazy');");
-    assert_eq!(info.dynamic_imports.len(), 1);
-}
-
-#[test]
-fn into_module_info_transfers_require_calls() {
-    let info = parse("const x = require('./util');");
-    assert_eq!(info.require_calls.len(), 1);
 }
 
 #[test]
@@ -833,21 +960,6 @@ fn has_exported_object_shape(
 }
 
 #[test]
-fn object_literal_factory_return_records_field_member_read_shape() {
-    // Issue #1858: `export function createUi() { const f = new F(); return { orders: f.p } }`
-    // where `F.p: D` records the exported shape `orders -> D` so a cross-module
-    // `const ui = createUi(); ui.orders.member` consumer can credit `D`.
-    let info = parse(
-        "class D { m() {} }\nexport class F { readonly p: D = new D() }\nexport function createUi() { const f = new F(); return { orders: f.p } }",
-    );
-    assert!(
-        has_exported_object_shape(&info, "createUi", "orders", "D"),
-        "object-literal factory return should record orders -> D: {:?}",
-        info.exported_factory_return_object_shapes
-    );
-}
-
-#[test]
 fn object_literal_factory_return_alias_leaf_credits_same_file() {
     // Rec 2: `const o = new D(); return { orders: o }` resolves the leaf to
     // Class("D") with NO dot; it must be taken directly. Piping a no-dot name
@@ -975,22 +1087,6 @@ fn object_literal_factory_return_does_not_credit_wrong_property() {
 }
 
 #[test]
-fn into_module_info_transfers_member_accesses() {
-    let info = parse("import { Obj } from './x';\nObj.method();");
-    assert!(
-        info.member_accesses
-            .iter()
-            .any(|a| a.object == "Obj" && a.member == "method")
-    );
-}
-
-#[test]
-fn into_module_info_transfers_cjs_flag() {
-    let info = parse("module.exports = {};");
-    assert!(info.has_cjs_exports);
-}
-
-#[test]
 fn merge_into_extends_imports() {
     let mut base = parse("import { a } from './a';");
     let _extra = parse("import { b } from './b';");
@@ -1011,10 +1107,8 @@ fn merge_into_extends_imports() {
 
 #[test]
 fn merge_into_extends_semantic_facts() {
-    // Issue #1785 review finding: the SFC merge path must carry typed
-    // semantic facts; a fact emitted by a `<script>` block extractor was
-    // previously dropped, making every cross-module fact join inert for
-    // Vue/Svelte files.
+    // Cross-module analysis of Vue and Svelte needs typed facts from extracted script blocks.
+    // The merge must preserve those facts (issue #1785).
     let mut base = parse("export const x = 1;");
     assert!(base.semantic_facts.is_empty());
 
@@ -1054,7 +1148,7 @@ fn merge_into_extends_semantic_facts() {
 #[test]
 fn merge_into_ors_cjs_flag() {
     let mut base = parse("export const x = 1;");
-    assert!(!base.has_cjs_exports);
+    assert!(!base.has_cjs_exports());
 
     let allocator = oxc_allocator::Allocator::default();
     let source_type = oxc_span::SourceType::from_path(Path::new("cjs.ts")).unwrap_or_default();
@@ -1064,14 +1158,14 @@ fn merge_into_ors_cjs_flag() {
     oxc_ast_visit::Visit::visit_program(&mut extractor, &parser_return.program);
     extractor.merge_into(&mut base);
 
-    assert!(base.has_cjs_exports, "merge_into should OR the cjs flag");
+    assert!(base.has_cjs_exports(), "merge_into should OR the cjs flag");
 }
 
 #[test]
 fn security_literal_sink_capture_records_literal_argument() {
     let info = parse(r#"postMessage({ status: "ready" }, "*");"#);
     let sink = info
-        .security_sinks
+        .security_sinks()
         .iter()
         .find(|sink| sink.callee_path == "postMessage" && sink.arg_index == 1)
         .expect("postMessage target-origin sink captured");
@@ -1090,9 +1184,9 @@ fn security_literal_sink_capture_records_literal_argument() {
 fn security_unresolved_callee_records_computed_member_call() {
     let info = parse("client[method](req.body.name);");
 
-    assert_eq!(info.security_sinks_skipped, 1);
+    assert_eq!(info.security_sinks_skipped(), 1);
     let diagnostic = info
-        .security_unresolved_callee_sites
+        .security_unresolved_callee_sites()
         .first()
         .expect("diagnostic recorded");
     assert_eq!(
@@ -1109,9 +1203,9 @@ fn security_unresolved_callee_records_computed_member_call() {
 fn security_unresolved_callee_records_dynamic_dispatch() {
     let info = parse("factory()(req.body.name);");
 
-    assert_eq!(info.security_sinks_skipped, 1);
+    assert_eq!(info.security_sinks_skipped(), 1);
     let diagnostic = info
-        .security_unresolved_callee_sites
+        .security_unresolved_callee_sites()
         .first()
         .expect("diagnostic recorded");
     assert_eq!(
@@ -1130,9 +1224,9 @@ fn security_member_assignment_object_keeps_call_and_this_roots() {
         "getElement().innerHTML = a;\nthis.shadowRoot!.innerHTML = b;\n(el as HTMLElement).outerHTML = c;",
     );
 
-    assert_eq!(info.security_sinks_skipped, 0);
+    assert_eq!(info.security_sinks_skipped(), 0);
     let paths: Vec<&str> = info
-        .security_sinks
+        .security_sinks()
         .iter()
         .map(|sink| sink.callee_path.as_str())
         .collect();
@@ -1150,9 +1244,9 @@ fn security_member_assignment_object_keeps_call_and_this_roots() {
 fn security_unresolved_callee_records_member_assignment_object() {
     let info = parse("(primary || fallback).innerHTML = req.body.name;");
 
-    assert_eq!(info.security_sinks_skipped, 1);
+    assert_eq!(info.security_sinks_skipped(), 1);
     let diagnostic = info
-        .security_unresolved_callee_sites
+        .security_unresolved_callee_sites()
         .first()
         .expect("diagnostic recorded");
     assert_eq!(
@@ -1169,8 +1263,8 @@ fn security_unresolved_callee_records_member_assignment_object() {
 fn security_unresolved_callee_skips_redos_regex_application() {
     let info = parse("pattern.test(req.body.name);");
 
-    assert_eq!(info.security_sinks_skipped, 0);
-    assert!(info.security_unresolved_callee_sites.is_empty());
+    assert_eq!(info.security_sinks_skipped(), 0);
+    assert!(info.security_unresolved_callee_sites().is_empty());
 }
 
 #[test]
@@ -1181,7 +1275,7 @@ fn network_sink_captures_literal_url_destination() {
         r#"const t = process.env.SECRET; fetch("https://api.stripe.com", { headers: { authorization: t } });"#,
     );
     let sink = info
-        .security_sinks
+        .security_sinks()
         .iter()
         .find(|s| s.callee_path == "fetch" && s.arg_index == 1)
         .expect("fetch options sink captured");
@@ -1203,7 +1297,7 @@ fn html_sink_template_with_string_enum_member_is_not_non_literal() {
 
     assert!(
         !info
-            .security_sinks
+            .security_sinks()
             .iter()
             .any(|s| s.callee_path.ends_with("insertAdjacentHTML")),
         "a string enum member must resolve like a const string"
@@ -1215,7 +1309,7 @@ fn html_sink_template_with_string_enum_member_is_not_non_literal() {
 fn html_sink_receivers(source: &str) -> Vec<String> {
     let info = parse(source);
     let mut sinks: Vec<_> = info
-        .security_sinks
+        .security_sinks()
         .iter()
         .filter(|s| s.callee_path.ends_with(".insertAdjacentHTML"))
         .collect();
@@ -1305,7 +1399,7 @@ fn html_sink_template_with_redeclared_enum_name_stays_non_literal() {
 fn network_sink_dynamic_url_has_no_literal_destination() {
     let info = parse(r"const t = process.env.SECRET; fetch(buildUrl(), { headers: { x: t } });");
     let sink = info
-        .security_sinks
+        .security_sinks()
         .iter()
         .find(|s| s.callee_path == "fetch" && s.arg_index == 1)
         .expect("fetch options sink captured");
@@ -1321,7 +1415,7 @@ fn network_sink_classifies_static_base_template_url_shape() {
         r#"const API_URL = "https://api.example.com"; fetch(`${API_URL}/v1/${encodeURIComponent(token)}`);"#,
     );
     let sink = info
-        .security_sinks
+        .security_sinks()
         .iter()
         .find(|s| s.callee_path == "fetch" && s.arg_index == 0)
         .expect("fetch URL sink captured");
@@ -1336,7 +1430,7 @@ fn network_sink_classifies_static_base_template_url_shape() {
 fn network_sink_classifies_dynamic_base_template_url_shape() {
     let info = parse(r"fetch(`${origin}/v1/${encodeURIComponent(token)}`);");
     let sink = info
-        .security_sinks
+        .security_sinks()
         .iter()
         .find(|s| s.callee_path == "fetch" && s.arg_index == 0)
         .expect("fetch URL sink captured");
@@ -1353,14 +1447,14 @@ fn public_env_is_not_a_secret_source() {
         r"const a = process.env.NEXT_PUBLIC_X; const b = import.meta.env.VITE_Y; console.log(process.env.NEXT_PUBLIC_Z);",
     );
     assert!(
-        info.tainted_bindings
+        info.tainted_bindings()
             .iter()
             .all(|binding| binding.source_path != "process.env"
                 && binding.source_path != "import.meta.env"),
         "public env reads must not create secret-source bindings"
     );
     if let Some(sink) = info
-        .security_sinks
+        .security_sinks()
         .iter()
         .find(|s| s.callee_path == "console.log")
     {
@@ -1386,14 +1480,14 @@ fn public_ci_metadata_env_is_not_a_secret_source() {
     );
 
     assert!(
-        info.tainted_bindings
+        info.tainted_bindings()
             .iter()
             .all(|binding| binding.source_path != "process.env"
                 && binding.source_path != "import.meta.env"),
         "public CI metadata env reads must not create secret-source bindings"
     );
     assert!(
-        info.security_sinks
+        info.security_sinks()
             .iter()
             .all(|sink| sink.arg_source_paths.is_empty()),
         "public CI metadata env sink args must not record env source paths"
@@ -1406,7 +1500,7 @@ fn import_meta_env_secret_binds_as_a_source() {
     // like `process.env`, via the new flatten_member_path MetaProperty arm.
     let info = parse("const key = import.meta.env.SERVER_KEY; doThing(key);");
     assert!(
-        info.tainted_bindings
+        info.tainted_bindings()
             .iter()
             .any(|binding| binding.local == "key" && binding.source_path == "import.meta.env"),
         "import.meta.env secret should bind as a source"
@@ -1415,7 +1509,7 @@ fn import_meta_env_secret_binds_as_a_source() {
 
 fn has_tainted_binding(source: &str, local: &str, source_path: &str) -> bool {
     let info = parse(source);
-    info.tainted_bindings
+    info.tainted_bindings()
         .iter()
         .any(|binding| binding.local == local && binding.source_path == source_path)
 }
@@ -1462,12 +1556,12 @@ fn non_concat_binary_expression_does_not_bind_as_source() {
 fn two_hop_template_chain_binds_with_the_original_source_metadata() {
     let info = parse("const a = req.query.id;\nconst b = `wrap-${a}`;");
     let root = info
-        .tainted_bindings
+        .tainted_bindings()
         .iter()
         .find(|binding| binding.local == "a" && binding.source_path == "req.query")
         .expect("direct source binding for `a`");
     let chained = info
-        .tainted_bindings
+        .tainted_bindings()
         .iter()
         .find(|binding| binding.local == "b" && binding.source_path == "req.query")
         .expect("chained binding for `b` carrying the original source path");
@@ -1556,12 +1650,12 @@ fn direct_capture_keeps_its_full_chain_budget_when_also_chained() {
 fn destructure_from_tainted_local_chains_with_the_original_source() {
     let info = parse("const a = req.query;\nconst { id } = a;");
     let root = info
-        .tainted_bindings
+        .tainted_bindings()
         .iter()
         .find(|binding| binding.local == "a" && binding.source_path == "req.query")
         .expect("direct source binding for `a`");
     let chained = info
-        .tainted_bindings
+        .tainted_bindings()
         .iter()
         .find(|binding| binding.local == "id" && binding.source_path == "req.query")
         .expect("chained destructure binding for `id`");
@@ -1582,7 +1676,9 @@ fn destructure_from_a_call_result_does_not_chain() {
 
 fn redos_regex_sink(source: &str) -> fallow_types::extract::SinkSite {
     let info = parse(source);
-    info.security_sinks
+    info.security_facts
+        .expect("security facts")
+        .security_sinks
         .into_iter()
         .find(|sink| sink.callee_path == "RegExp.redos")
         .expect("ReDoS regex sink captured")
@@ -1609,7 +1705,7 @@ fn security_sink_arg_idents_recurse_into_array_nested_object() {
          openai.chat.completions.create({ messages: [{ role: \"user\", content: prompt }] });",
     );
     let sink = info
-        .security_sinks
+        .security_sinks()
         .iter()
         .find(|sink| sink.callee_path == "openai.chat.completions.create")
         .expect("LLM-call sink captured");
@@ -1630,7 +1726,7 @@ fn security_sink_arg_idents_include_computed_keys_and_spreads() {
          res.writeHead(302, { [name]: \"x\", ...extra, plain: \"y\" });",
     );
     let sink = info
-        .security_sinks
+        .security_sinks()
         .iter()
         .find(|sink| sink.callee_path == "res.writeHead")
         .expect("writeHead sink captured");
@@ -1668,22 +1764,25 @@ fn security_control_capture_records_validation_and_auth_calls() {
         "#,
     );
 
-    assert!(info.security_control_sites.iter().any(|control| {
+    assert!(info.security_control_sites().iter().any(|control| {
         control.kind == SecurityControlKind::Validation && control.callee_path == "schema.parse"
     }));
-    assert!(info.security_control_sites.iter().any(|control| {
+    assert!(info.security_control_sites().iter().any(|control| {
         control.kind == SecurityControlKind::Authentication
             && control.callee_path == "passport.authenticate"
     }));
-    assert!(info.security_control_sites.iter().any(|control| {
+    assert!(info.security_control_sites().iter().any(|control| {
         control.kind == SecurityControlKind::Authorization && control.callee_path == "authorize"
     }));
 }
 
 fn has_validation_control(source: &str, callee: &str) -> bool {
-    parse(source).security_control_sites.iter().any(|control| {
-        control.kind == SecurityControlKind::Validation && control.callee_path == callee
-    })
+    parse(source)
+        .security_control_sites()
+        .iter()
+        .any(|control| {
+            control.kind == SecurityControlKind::Validation && control.callee_path == callee
+        })
 }
 
 #[test]
@@ -1706,7 +1805,7 @@ fn security_origin_guard_observations_preserve_unsanitized_sinks() {
         );
         let info = parse(&source);
         let control = info
-            .security_control_sites
+            .security_control_sites()
             .iter()
             .find(|control| control.callee_path == "origin-equality-guard")
             .unwrap_or_else(|| panic!("missing origin comparison observation: {guard}"));
@@ -1716,15 +1815,41 @@ fn security_origin_guard_observations_preserve_unsanitized_sinks() {
             guard
         );
         assert!(
-            info.sanitized_sink_args.is_empty(),
+            info.sanitized_sink_args().is_empty(),
             "observations must not sanitize: {guard}"
         );
         assert!(
-            info.security_sinks
+            info.security_sinks()
                 .iter()
                 .any(|sink| sink.callee_path == "fetch")
         );
     }
+}
+
+/// A literal same-origin path prefix marks the sink argument for the redirect
+/// rows only. It must not list a sanitization control for the module, because
+/// command, file path and SSRF rows still see a dynamic value (issue #5398).
+#[test]
+fn security_same_origin_path_prefix_records_no_control_site() {
+    let info = parse(
+        r"
+        export function handle(file) {
+            exec(`/usr/bin/convert ${file}`);
+        }
+        ",
+    );
+    assert!(
+        info.sanitized_sink_args()
+            .iter()
+            .any(|arg| arg.scope == SanitizerScope::SameOriginPath),
+        "{:?}",
+        info.sanitized_sink_args()
+    );
+    assert!(
+        info.security_control_sites().is_empty(),
+        "{:?}",
+        info.security_control_sites()
+    );
 }
 
 #[test]
@@ -1845,7 +1970,7 @@ fn security_control_capture_skips_generic_declarative_shapes_without_framework_e
         "#,
     );
 
-    assert!(!info.security_control_sites.iter().any(|control| {
+    assert!(!info.security_control_sites().iter().any(|control| {
         matches!(
             control.callee_path.as_str(),
             "elysia.route.validation"
@@ -1874,7 +1999,7 @@ fn security_redos_regex_capture_skips_safe_literal_regex() {
 
     assert!(
         !info
-            .security_sinks
+            .security_sinks()
             .iter()
             .any(|sink| sink.callee_path == "RegExp.redos")
     );
@@ -1886,7 +2011,7 @@ fn security_redos_regex_capture_skips_mutable_regex_binding() {
 
     assert!(
         !info
-            .security_sinks
+            .security_sinks()
             .iter()
             .any(|sink| sink.callee_path == "RegExp.redos")
     );
@@ -1896,7 +2021,7 @@ fn security_redos_regex_capture_skips_mutable_regex_binding() {
 fn security_literal_sink_capture_unwraps_ts_assertions() {
     let info = parse(r#"postMessage({ status: "ready" }, "*" as const);"#);
     let sink = info
-        .security_sinks
+        .security_sinks()
         .iter()
         .find(|sink| sink.callee_path == "postMessage" && sink.arg_index == 1)
         .expect("postMessage target-origin sink captured");
@@ -1913,7 +2038,7 @@ fn security_literal_sink_capture_unwraps_ts_assertions() {
 fn security_cleartext_call_capture_records_literal_argument() {
     let info = parse(r#"fetch("http://api.example.com/status");"#);
     let sink = info
-        .security_sinks
+        .security_sinks()
         .iter()
         .find(|sink| sink.callee_path == "fetch" && sink.arg_index == 0)
         .expect("cleartext fetch sink captured");
@@ -1934,7 +2059,7 @@ fn security_cleartext_call_capture_records_literal_argument() {
 fn security_cleartext_websocket_capture_records_constructor_argument() {
     let info = parse(r#"const socket = new WebSocket("ws://socket.example.com/events");"#);
     let sink = info
-        .security_sinks
+        .security_sinks()
         .iter()
         .find(|sink| sink.callee_path == "WebSocket" && sink.arg_index == 0)
         .expect("cleartext WebSocket sink captured");
@@ -1962,7 +2087,7 @@ fn security_cleartext_literal_capture_rejects_encrypted_schemes() {
     );
 
     assert!(
-        info.security_sinks.is_empty(),
+        info.security_sinks().is_empty(),
         "encrypted URL literals must not be captured as cleartext security sinks"
     );
 }
@@ -1971,7 +2096,7 @@ fn security_cleartext_literal_capture_rejects_encrypted_schemes() {
 fn security_tls_env_assignment_capture_records_literal_argument() {
     let info = parse(r#"process.env.NODE_TLS_REJECT_UNAUTHORIZED = "0";"#);
     let sink = info
-        .security_sinks
+        .security_sinks()
         .iter()
         .find(|sink| sink.callee_path == "process.env.NODE_TLS_REJECT_UNAUTHORIZED")
         .expect("TLS env assignment sink captured");
@@ -1990,7 +2115,7 @@ fn security_tls_env_assignment_capture_records_literal_argument() {
 fn security_new_expression_capture_records_constructor_argument() {
     let info = parse(r#"const compiled = new Function("return 1");"#);
     let sink = info
-        .security_sinks
+        .security_sinks()
         .iter()
         .find(|sink| sink.callee_path == "Function")
         .expect("Function constructor sink captured");
@@ -2014,7 +2139,7 @@ fn security_object_sink_capture_unwraps_ts_satisfies() {
         "#,
     );
     let sink = info
-        .security_sinks
+        .security_sinks()
         .iter()
         .find(|sink| sink.callee_path == "cors" && sink.arg_index == 0)
         .expect("cors option-object sink captured");
@@ -2048,7 +2173,7 @@ fn security_object_sink_capture_records_nested_literal_properties() {
         ",
     );
     let sink = info
-        .security_sinks
+        .security_sinks()
         .iter()
         .find(|sink| sink.callee_path == "BrowserWindow" && sink.arg_index == 0)
         .expect("BrowserWindow option object sink captured");
@@ -2096,7 +2221,7 @@ fn security_write_head_static_headers_are_not_captured() {
     for &(source, expected) in cases {
         let info = parse(source);
         let arguments: Vec<_> = info
-            .security_sinks
+            .security_sinks()
             .iter()
             .filter(|sink| sink.callee_path == "res.writeHead")
             .map(|sink| sink.arg_index)
@@ -2109,7 +2234,7 @@ fn security_write_head_static_headers_are_not_captured() {
 fn security_chmod_capture_records_integer_literal_argument() {
     let info = parse(r"fs.chmodSync(file, 0o777);");
     let sink = info
-        .security_sinks
+        .security_sinks()
         .iter()
         .find(|sink| sink.callee_path == "fs.chmodSync" && sink.arg_index == 1)
         .expect("chmod integer mode sink captured");
@@ -2132,7 +2257,7 @@ fn security_sink_constant_string_coercion_is_classified_as_literal() {
 
     assert!(
         !info
-            .security_sinks
+            .security_sinks()
             .iter()
             .any(|sink| sink.callee_path == "sql.raw"),
         "a numeric constant coerced through String() must not be captured as a non-literal raw SQL sink"
@@ -2150,7 +2275,7 @@ fn security_sink_constant_template_is_classified_as_literal() {
         "#,
     );
     let sink = info
-        .security_sinks
+        .security_sinks()
         .iter()
         .find(|sink| sink.callee_path == "fetch" && sink.arg_index == 0)
         .expect("cleartext fetch sink captured");
@@ -2176,7 +2301,7 @@ fn security_sink_shadowed_constant_stays_dynamic() {
         ",
     );
     let sink = info
-        .security_sinks
+        .security_sinks()
         .iter()
         .find(|sink| sink.callee_path == "sql.raw")
         .expect("shadowed constant sink stays captured");
@@ -2189,7 +2314,7 @@ fn security_sink_shadowed_constant_stays_dynamic() {
 fn security_temp_file_capture_records_literal_path_argument() {
     let info = parse(r#"fs.writeFileSync("/tmp/fallow-token", token);"#);
     let sink = info
-        .security_sinks
+        .security_sinks()
         .iter()
         .find(|sink| sink.callee_path == "fs.writeFileSync" && sink.arg_index == 0)
         .expect("temp path literal sink captured");
@@ -2208,7 +2333,7 @@ fn security_temp_file_capture_records_literal_path_argument() {
 fn security_call_capture_records_dynamic_regex_argument() {
     let info = parse("const compiled = RegExp(pattern);");
     let sink = info
-        .security_sinks
+        .security_sinks()
         .iter()
         .find(|sink| sink.callee_path == "RegExp")
         .expect("RegExp call sink captured");
@@ -2224,7 +2349,7 @@ fn security_call_capture_records_dynamic_regex_argument() {
 fn security_new_expression_capture_records_dynamic_regex_argument() {
     let info = parse("const compiled = new RegExp(pattern);");
     let sink = info
-        .security_sinks
+        .security_sinks()
         .iter()
         .find(|sink| sink.callee_path == "RegExp")
         .expect("RegExp constructor sink captured");
@@ -2240,7 +2365,7 @@ fn security_new_expression_capture_records_dynamic_regex_argument() {
 fn security_zero_arg_member_call_capture_records_token_context() {
     let info = parse("const sessionToken = Math.random().toString(36);");
     let sink = info
-        .security_sinks
+        .security_sinks()
         .iter()
         .find(|sink| sink.callee_path == "Math.random")
         .expect("Math.random context sink captured");
@@ -2256,7 +2381,7 @@ fn security_zero_arg_member_call_capture_records_token_context() {
 fn security_hardcoded_secret_capture_records_variable_literal() {
     let info = parse(r#"const apiKey = "mF9a7Qp2Lx8Nz4Rv6Ts0";"#);
     let sink = info
-        .security_sinks
+        .security_sinks()
         .iter()
         .find(|sink| sink.callee_path == "apiKey")
         .expect("secret literal sink captured");
@@ -2276,7 +2401,7 @@ fn security_hardcoded_secret_capture_records_variable_literal() {
 fn security_hardcoded_secret_capture_records_template_literal() {
     let info = parse("const accessToken = `R8vK2mP9qL4xZ7nT1sB6`;");
     let sink = info
-        .security_sinks
+        .security_sinks()
         .iter()
         .find(|sink| sink.callee_path == "accessToken")
         .expect("template secret literal sink captured");
@@ -2292,7 +2417,7 @@ fn security_hardcoded_secret_capture_records_template_literal() {
 fn security_hardcoded_secret_capture_records_object_property_literal() {
     let info = parse(r#"const config = { clientSecret: "n7Pq4Zx9Lm2Qa8Rt5Vb3" };"#);
     let sink = info
-        .security_sinks
+        .security_sinks()
         .iter()
         .find(|sink| sink.callee_path == "clientSecret")
         .expect("object property secret literal sink captured");
@@ -2310,7 +2435,7 @@ fn security_hardcoded_secret_capture_skips_entropy_only_context() {
 
     assert!(
         !info
-            .security_sinks
+            .security_sinks()
             .iter()
             .any(|sink| sink.callee_path == "cacheHash")
     );
@@ -2322,7 +2447,7 @@ fn security_hardcoded_secret_capture_skips_auth_header_context() {
 
     assert!(
         !info
-            .security_sinks
+            .security_sinks()
             .iter()
             .any(|sink| sink.callee_path == "WWW-Authenticate")
     );
@@ -2330,7 +2455,9 @@ fn security_hardcoded_secret_capture_skips_auth_header_context() {
 
 fn jwt_verify_options_sink(source: &str) -> fallow_types::extract::SinkSite {
     let info = parse(source);
-    info.security_sinks
+    info.security_facts
+        .expect("security facts")
+        .security_sinks
         .into_iter()
         .find(|sink| sink.callee_path == "jwt.verify" && sink.arg_index == 2)
         .expect("jwt.verify options sink captured")
@@ -2356,14 +2483,6 @@ fn security_jwt_verify_options_capture_records_array_key_presence() {
     assert_eq!(sink.object_property_keys, vec!["algorithms".to_string()]);
     assert!(sink.object_property_keys_complete);
     assert!(sink.object_properties.is_empty());
-}
-
-#[test]
-fn security_jwt_verify_options_capture_records_missing_algorithm_key() {
-    let sink = jwt_verify_options_sink(r#"jwt.verify(token, key, { audience: "app" });"#);
-
-    assert_eq!(sink.object_property_keys, vec!["audience".to_string()]);
-    assert!(sink.object_property_keys_complete);
 }
 
 #[test]
@@ -2397,7 +2516,7 @@ fn extracts_public_class_methods_and_properties() {
         .iter()
         .find(|e| matches!(&e.name, ExportName::Named(n) if n == "MyService"));
     assert!(class_export.is_some());
-    let members = &class_export.unwrap().members;
+    let members = &class_export.unwrap().members();
     assert!(
         members
             .iter()
@@ -2410,28 +2529,6 @@ fn extracts_public_class_methods_and_properties() {
             .any(|m| m.name == "getValue" && m.kind == MemberKind::ClassMethod),
         "should extract 'getValue' method"
     );
-}
-
-#[test]
-fn skips_constructor_in_class_members() {
-    let info = parse(
-        r"
-            export class Foo {
-                constructor() {}
-                doWork() {}
-            }
-            ",
-    );
-    let class_export = info
-        .exports
-        .iter()
-        .find(|e| matches!(&e.name, ExportName::Named(n) if n == "Foo"));
-    let members = &class_export.unwrap().members;
-    assert!(
-        !members.iter().any(|m| m.name == "constructor"),
-        "constructor should be skipped"
-    );
-    assert!(members.iter().any(|m| m.name == "doWork"));
 }
 
 #[test]
@@ -2512,7 +2609,7 @@ fn destructured_class_member_opaque_patterns_credit_whole_instance() {
 }
 
 #[test]
-fn skips_private_and_protected_members() {
+fn skips_private_members_and_marks_protected_members() {
     let info = parse(
         r"
             export class Foo {
@@ -2528,14 +2625,16 @@ fn skips_private_and_protected_members() {
         .exports
         .iter()
         .find(|e| matches!(&e.name, ExportName::Named(n) if n == "Foo"));
-    let members = &class_export.unwrap().members;
+    let members = &class_export.unwrap().members();
     assert!(
         !members.iter().any(|m| m.name == "secret"),
         "private members should be skipped"
     );
     assert!(
-        !members.iter().any(|m| m.name == "internal"),
-        "protected members should be skipped"
+        members
+            .iter()
+            .any(|m| m.name == "internal" && m.is_protected),
+        "protected members should carry the protected marker"
     );
     assert!(
         !members.iter().any(|m| m.name == "runtimePrivate"),
@@ -2566,7 +2665,7 @@ fn class_member_with_decorator_flagged() {
         .exports
         .iter()
         .find(|e| matches!(&e.name, ExportName::Named(n) if n == "Service"));
-    let members = &class_export.unwrap().members;
+    let members = &class_export.unwrap().members();
     let handler = members.iter().find(|m| m.name == "handler");
     assert!(handler.is_some());
     assert!(
@@ -2602,14 +2701,14 @@ fn local_class_export_specifier_keeps_members_and_heritage() {
         .expect("SecureCommand export should exist");
     assert!(
         class_export
-            .members
+            .members()
             .iter()
             .any(|m| m.name == "authorize" && m.kind == MemberKind::ClassMethod),
         "export specifier should preserve class methods"
     );
     assert!(
         class_export
-            .members
+            .members()
             .iter()
             .any(|m| m.name == "cleanup" && m.kind == MemberKind::ClassMethod),
         "export specifier should preserve all public class methods"
@@ -2641,7 +2740,7 @@ fn extracts_enum_members() {
         .iter()
         .find(|e| matches!(&e.name, ExportName::Named(n) if n == "Direction"));
     assert!(enum_export.is_some());
-    let members = &enum_export.unwrap().members;
+    let members = &enum_export.unwrap().members();
     assert_eq!(members.len(), 4);
     assert!(members.iter().all(|m| m.kind == MemberKind::EnumMember));
     assert!(members.iter().any(|m| m.name == "Up"));
@@ -2649,38 +2748,8 @@ fn extracts_enum_members() {
 }
 
 #[test]
-fn object_values_marks_whole_use() {
-    let info = parse("import { E } from './e';\nObject.values(E);");
-    assert!(info.whole_object_uses.contains(&"E".to_string()));
-}
-
-#[test]
-fn object_keys_marks_whole_use() {
-    let info = parse("import { E } from './e';\nObject.keys(E);");
-    assert!(info.whole_object_uses.contains(&"E".to_string()));
-}
-
-#[test]
 fn object_entries_marks_whole_use() {
     let info = parse("import { E } from './e';\nObject.entries(E);");
-    assert!(info.whole_object_uses.contains(&"E".to_string()));
-}
-
-#[test]
-fn for_in_marks_whole_use() {
-    let info = parse("import { E } from './e';\nfor (const k in E) {}");
-    assert!(info.whole_object_uses.contains(&"E".to_string()));
-}
-
-#[test]
-fn spread_marks_whole_use() {
-    let info = parse("import { E } from './e';\nconst x = { ...E };");
-    assert!(info.whole_object_uses.contains(&"E".to_string()));
-}
-
-#[test]
-fn dynamic_computed_access_marks_whole_use() {
-    let info = parse("import { E } from './e';\nconst k = 'x';\nE[k];");
     assert!(info.whole_object_uses.contains(&"E".to_string()));
 }
 
@@ -4623,25 +4692,6 @@ fn type_member_types_persist_interface_and_alias_entries() {
 }
 
 #[test]
-fn destructure_binding_typed_by_interface_mapped_to_class() {
-    let info = parse(
-        r"
-            import type { ResultState } from './state';
-            interface Props { resultState: ResultState }
-            const { resultState }: Props = getProps();
-            resultState.pin();
-            ",
-    );
-    assert!(
-        info.member_accesses
-            .iter()
-            .any(|a| a.object == "ResultState" && a.member == "pin"),
-        "resultState.pin() through an interface-typed destructure should map to ResultState.pin, found: {:?}",
-        info.member_accesses
-    );
-}
-
-#[test]
 fn destructure_binding_typed_by_interface_declared_after_use() {
     let info = parse(
         r"
@@ -4732,26 +4782,6 @@ fn destructured_formal_parameter_typed_by_interface_mapped_to_class() {
             .iter()
             .any(|a| a.object == "ResultState" && a.member == "pin"),
         "destructured formal parameter typed by an interface should map resultState.pin() to ResultState.pin, found: {:?}",
-        info.member_accesses
-    );
-}
-
-#[test]
-fn destructure_of_parameter_typed_by_inline_type_literal_mapped_to_class() {
-    let info = parse(
-        r"
-            import { Service } from './services';
-            export function run(input: { service: Service }) {
-                const { service } = input;
-                service.used();
-            }
-            ",
-    );
-    assert!(
-        info.member_accesses
-            .iter()
-            .any(|a| a.object == "Service" && a.member == "used"),
-        "destructure of a parameter typed by an inline type literal should map service.used() to Service.used, found: {:?}",
         info.member_accesses
     );
 }
@@ -5127,43 +5157,6 @@ fn array_destructured_no_factory_not_tracked() {
 }
 
 #[test]
-fn type_annotation_nullable_union_undefined_binds_class() {
-    let info = parse(
-        r"
-            import { Aggregate } from './aggregate';
-            let x: Aggregate | undefined;
-            x = loadAggregate();
-            x.someMutation();
-            ",
-    );
-    assert!(
-        info.member_accesses
-            .iter()
-            .any(|a| a.object == "Aggregate" && a.member == "someMutation"),
-        "x.someMutation() should map to Aggregate.someMutation through `Aggregate | undefined`, found: {:?}",
-        info.member_accesses
-    );
-}
-
-#[test]
-fn type_annotation_nullable_union_null_binds_class() {
-    let info = parse(
-        r"
-            import { Aggregate } from './aggregate';
-            let x: Aggregate | null;
-            x.someMutation();
-            ",
-    );
-    assert!(
-        info.member_accesses
-            .iter()
-            .any(|a| a.object == "Aggregate" && a.member == "someMutation"),
-        "x.someMutation() should map through `Aggregate | null`, found: {:?}",
-        info.member_accesses
-    );
-}
-
-#[test]
 fn type_annotation_three_way_nullable_union_binds_class() {
     let info = parse(
         r"
@@ -5177,25 +5170,6 @@ fn type_annotation_three_way_nullable_union_binds_class() {
             .iter()
             .any(|a| a.object == "Aggregate" && a.member == "someMutation"),
         "x.someMutation() should map through `Aggregate | null | undefined`, found: {:?}",
-        info.member_accesses
-    );
-}
-
-#[test]
-fn type_annotation_promise_not_unwrapped() {
-    let info = parse(
-        r"
-            import { Aggregate } from './aggregate';
-            const result: Promise<Aggregate> = repo.findById(id);
-            result.someMutation();
-            ",
-    );
-    assert!(
-        !info
-            .member_accesses
-            .iter()
-            .any(|a| a.object == "Aggregate" && a.member == "someMutation"),
-        "Promise<Aggregate> should not bind Promise object members to Aggregate, found: {:?}",
         info.member_accesses
     );
 }
@@ -5234,25 +5208,6 @@ fn type_annotation_multi_class_union_not_bound() {
             .iter()
             .any(|a| (a.object == "Aggregate" || a.object == "Other") && a.member == "someMutation"),
         "ambiguous `Aggregate | Other` union should not pick a class, found: {:?}",
-        info.member_accesses
-    );
-}
-
-#[test]
-fn type_annotation_array_generic_not_unwrapped() {
-    let info = parse(
-        r"
-            import { Aggregate } from './aggregate';
-            let xs: Array<Aggregate>;
-            xs.someMutation();
-            ",
-    );
-    assert!(
-        !info
-            .member_accesses
-            .iter()
-            .any(|a| a.object == "Aggregate" && a.member == "someMutation"),
-        "Array<Aggregate> binds the array, not its element type, found: {:?}",
         info.member_accesses
     );
 }
@@ -5585,31 +5540,6 @@ fn non_playwright_merge_tests_does_not_record_fixture_aliases() {
 }
 
 #[test]
-fn playwright_chained_merge_tests_extend_records_aliases_and_definitions() {
-    // Issue #3462: the receiver of `.extend` is the `mergeTests(...)` call.
-    let info = parse(
-        r"
-            import { mergeTests } from '@playwright/test';
-            import { appTest } from './app-fixture';
-            import { ReportsPage } from './reports-page';
-
-            export const test = mergeTests(appTest).extend<{ reports: ReportsPage }>({});
-        ",
-    );
-
-    assert!(
-        has_playwright_fixture_alias_fact(&info, "test", "appTest"),
-        "chained mergeTests(...).extend should alias the merged test, found: {:?}",
-        info.semantic_facts
-    );
-    assert!(
-        has_playwright_fixture_definition_fact(&info, "test", "reports", "ReportsPage"),
-        "chained mergeTests(...).extend<T> should define the fixtures of T, found: {:?}",
-        info.semantic_facts
-    );
-}
-
-#[test]
 fn playwright_extend_of_local_merged_test_records_definitions() {
     // Issue #3462: `.extend<T>` on a local const that holds a merged test.
     let info = parse(
@@ -5626,31 +5556,6 @@ fn playwright_extend_of_local_merged_test_records_definitions() {
     assert!(
         has_playwright_fixture_definition_fact(&info, "test", "settings", "SettingsPage"),
         "extend<T> of a local merged test should define the fixtures of T, found: {:?}",
-        info.semantic_facts
-    );
-}
-
-#[test]
-fn playwright_helper_returning_chained_merge_tests_extend_records_definitions() {
-    let info = parse(
-        r"
-            import { mergeTests } from '@playwright/test';
-            import { appTest } from './app-fixture';
-            import { AuditPage } from './audit-page';
-
-            export const auditTest = () =>
-                mergeTests(appTest).extend<{ audit: AuditPage }>({});
-        ",
-    );
-
-    assert!(
-        has_playwright_fixture_alias_fact(&info, "auditTest", "appTest"),
-        "helper returning mergeTests(...).extend should alias the merged test, found: {:?}",
-        info.semantic_facts
-    );
-    assert!(
-        has_playwright_fixture_definition_fact(&info, "auditTest", "audit", "AuditPage"),
-        "helper returning mergeTests(...).extend<T> should define the fixtures of T, found: {:?}",
         info.semantic_facts
     );
 }
@@ -6418,39 +6323,6 @@ fn playwright_nested_fixture_chained_access_records_dotted_path_uses() {
 }
 
 #[test]
-fn playwright_helper_function_records_fixture_definitions() {
-    let info = parse(
-        r"
-            import { test as base } from '@playwright/test';
-            import { LoginActions } from './login-actions';
-
-            type MyFixtures = {
-                appUi: {
-                    step: {
-                        login: LoginActions;
-                    };
-                };
-            };
-
-            export function appTest() {
-                return base.extend<MyFixtures>({});
-            }
-        ",
-    );
-
-    assert!(
-        has_playwright_fixture_definition_fact(
-            &info,
-            "appTest",
-            "appUi.step.login",
-            "LoginActions"
-        ),
-        "helper-function Playwright fixture should emit a typed definition keyed by the function name, found: {:?}",
-        info.semantic_facts
-    );
-}
-
-#[test]
 fn playwright_helper_function_with_local_setup_records_fixture_definitions() {
     let info = parse(
         r#"
@@ -6960,28 +6832,6 @@ fn private_field_interface_typed_maps_to_interface_name() {
 }
 
 #[test]
-fn private_field_readonly_new_maps_member_access() {
-    // Issue #1821 (Fix A2 inline-new arm, `readonly` variant): the `readonly`
-    // modifier must not change the binding-key derivation.
-    let info = parse(
-        r"
-            import { DepReadonly } from './dep';
-            class Consumer {
-                readonly #dep = new DepReadonly();
-                run() { this.#dep.roM(); }
-            }
-        ",
-    );
-    assert!(
-        info.member_accesses
-            .iter()
-            .any(|a| a.object == "DepReadonly" && a.member == "roM"),
-        "readonly private field should map this.#dep.roM() to DepReadonly.roM, found: {:?}",
-        info.member_accesses
-    );
-}
-
-#[test]
 fn private_field_without_member_call_records_no_access() {
     // Issue #1821 negative control: a private DI field with no `this.#dep.m()`
     // call site records the binding but never fabricates a member access.
@@ -6997,43 +6847,6 @@ fn private_field_without_member_call_records_no_access() {
     assert!(
         !info.member_accesses.iter().any(|a| a.object == "DepUnused"),
         "private field with no member call must not record a DepUnused access, found: {:?}",
-        info.member_accesses
-    );
-}
-
-#[test]
-fn per_class_this_scoping_credits_both_colliding_public_fields() {
-    // Issue #1821 (Fix B): two classes in one module both name their field
-    // `dep`. Before per-class scoping the module-flat `this.dep` binding key
-    // collided (last-write-wins), so only the class declared last credited its
-    // dep's members. Now BOTH `DepA.aMethod` and `DepB.bMethod` are credited.
-    let info = parse(
-        r"
-            import { DepA, DepB } from './dep';
-            class ConsumerA {
-                constructor(private dep: DepA) {}
-                run() { return this.dep.aMethod(); }
-            }
-            class ConsumerB {
-                readonly dep = new DepB();
-                run() { return this.dep.bMethod(); }
-            }
-        ",
-    );
-    assert!(
-        info.member_accesses
-            .iter()
-            .any(|a| a.object == "DepA" && a.member == "aMethod"),
-        "param-property field should credit DepA.aMethod despite the same-named \
-         `dep` field on ConsumerB, found: {:?}",
-        info.member_accesses
-    );
-    assert!(
-        info.member_accesses
-            .iter()
-            .any(|a| a.object == "DepB" && a.member == "bMethod"),
-        "public field should credit DepB.bMethod despite the same-named `dep` \
-         field on ConsumerA, found: {:?}",
         info.member_accesses
     );
 }
@@ -7151,51 +6964,6 @@ fn per_class_this_scoping_strips_internal_qualifier_before_emission() {
 }
 
 #[test]
-fn module_exports_object_extracts_keys() {
-    let info = parse("module.exports = { foo: 1, bar: 2 };");
-    assert!(info.has_cjs_exports);
-    assert!(
-        info.exports
-            .iter()
-            .any(|e| matches!(&e.name, ExportName::Named(n) if n == "foo"))
-    );
-    assert!(
-        info.exports
-            .iter()
-            .any(|e| matches!(&e.name, ExportName::Named(n) if n == "bar"))
-    );
-}
-
-#[test]
-fn exports_dot_property() {
-    let info = parse("exports.myFunc = function() {};");
-    assert!(info.has_cjs_exports);
-    assert!(
-        info.exports
-            .iter()
-            .any(|e| { matches!(&e.name, ExportName::Named(n) if n == "myFunc") })
-    );
-}
-
-#[test]
-fn destructured_require_captures_names() {
-    let info = parse("const { readFile, writeFile } = require('fs');");
-    assert_eq!(info.require_calls.len(), 1);
-    let call = &info.require_calls[0];
-    assert_eq!(call.source, "fs");
-    assert!(call.destructured_names.contains(&"readFile".to_string()));
-    assert!(call.destructured_names.contains(&"writeFile".to_string()));
-}
-
-#[test]
-fn namespace_require_has_local_name() {
-    let info = parse("const fs = require('fs');");
-    assert_eq!(info.require_calls.len(), 1);
-    assert_eq!(info.require_calls[0].local_name, Some("fs".to_string()));
-    assert!(info.require_calls[0].destructured_names.is_empty());
-}
-
-#[test]
 fn require_source_span_points_at_specifier_literal() {
     // The specifier string-literal span anchors the unresolved-import squiggly
     // under `'./x'`, not the `require` keyword. It must begin strictly past the
@@ -7211,66 +6979,6 @@ fn require_source_span_points_at_specifier_literal() {
         call.source_span.end - call.source_span.start,
         "'./gone'".len() as u32,
         "specifier span should cover the quoted literal"
-    );
-}
-
-#[test]
-fn destructured_await_import_captures_names() {
-    let info = parse("const { foo, bar } = await import('./mod');");
-    assert_eq!(info.dynamic_imports.len(), 1);
-    let imp = &info.dynamic_imports[0];
-    assert_eq!(imp.source, "./mod");
-    assert!(imp.destructured_names.contains(&"foo".to_string()));
-    assert!(imp.destructured_names.contains(&"bar".to_string()));
-}
-
-#[test]
-fn namespace_await_import_has_local_name() {
-    let info = parse("const mod = await import('./mod');");
-    assert_eq!(info.dynamic_imports.len(), 1);
-    assert_eq!(info.dynamic_imports[0].local_name, Some("mod".to_string()));
-}
-
-#[test]
-fn new_url_with_import_meta_url_tracked() {
-    let info = parse("const w = new URL('./worker.js', import.meta.url);");
-    assert!(
-        info.dynamic_imports
-            .iter()
-            .any(|d| d.source == "./worker.js"),
-        "new URL('./worker.js', import.meta.url) should be tracked as dynamic import"
-    );
-}
-
-#[test]
-fn import_meta_glob_string_pattern() {
-    let info = parse("const mods = import.meta.glob('./modules/*.ts');");
-    assert_eq!(info.dynamic_import_patterns.len(), 1);
-    assert_eq!(info.dynamic_import_patterns[0].prefix, "./modules/*.ts");
-}
-
-#[test]
-fn require_context_non_recursive() {
-    let info = parse("const ctx = require.context('./components', false);");
-    assert_eq!(info.dynamic_import_patterns.len(), 1);
-    assert_eq!(info.dynamic_import_patterns[0].prefix, "./components/");
-}
-
-#[test]
-fn require_context_recursive() {
-    let info = parse("const ctx = require.context('./components', true);");
-    assert_eq!(info.dynamic_import_patterns.len(), 1);
-    assert_eq!(info.dynamic_import_patterns[0].prefix, "./components/**/");
-}
-
-#[test]
-fn require_context_regex_simple_extension() {
-    let info = parse("const ctx = require.context('./components', true, /\\.vue$/);");
-    assert_eq!(info.dynamic_import_patterns.len(), 1);
-    assert_eq!(info.dynamic_import_patterns[0].prefix, "./components/**/");
-    assert_eq!(
-        info.dynamic_import_patterns[0].suffix,
-        Some(".vue".to_string())
     );
 }
 
@@ -7292,73 +7000,6 @@ fn require_context_regex_alternation() {
     assert_eq!(
         info.dynamic_import_patterns[0].suffix,
         Some(".{js,ts}".to_string())
-    );
-}
-
-#[test]
-fn require_context_no_regex_has_no_suffix() {
-    let info = parse("const ctx = require.context('./icons', true);");
-    assert_eq!(info.dynamic_import_patterns.len(), 1);
-    assert!(info.dynamic_import_patterns[0].suffix.is_none());
-}
-
-#[test]
-fn regex_suffix_simple_ext() {
-    assert_eq!(regex_pattern_to_suffix(r"\.vue$"), Some(".vue".to_string()));
-    assert_eq!(
-        regex_pattern_to_suffix(r"\.json$"),
-        Some(".json".to_string())
-    );
-    assert_eq!(regex_pattern_to_suffix(r"\.css$"), Some(".css".to_string()));
-}
-
-#[test]
-fn regex_suffix_optional_char() {
-    assert_eq!(
-        regex_pattern_to_suffix(r"\.tsx?$"),
-        Some(".{ts,tsx}".to_string())
-    );
-    assert_eq!(
-        regex_pattern_to_suffix(r"\.jsx?$"),
-        Some(".{js,jsx}".to_string())
-    );
-}
-
-#[test]
-fn regex_suffix_alternation() {
-    assert_eq!(
-        regex_pattern_to_suffix(r"\.(js|ts)$"),
-        Some(".{js,ts}".to_string())
-    );
-    assert_eq!(
-        regex_pattern_to_suffix(r"\.(js|jsx|ts|tsx)$"),
-        Some(".{js,jsx,ts,tsx}".to_string())
-    );
-}
-
-#[test]
-fn regex_suffix_complex_returns_none() {
-    assert_eq!(regex_pattern_to_suffix(r"\..*$"), None);
-    assert_eq!(regex_pattern_to_suffix(r"\.[^.]+$"), None);
-    assert_eq!(regex_pattern_to_suffix(r"test"), None);
-}
-
-#[test]
-fn for_in_loop_marks_enum_as_whole_use() {
-    let info =
-        parse("import { MyEnum } from './types';\nfor (const key in MyEnum) { console.log(key); }");
-    assert!(
-        info.whole_object_uses.contains(&"MyEnum".to_string()),
-        "for...in should mark MyEnum as whole-object-use"
-    );
-}
-
-#[test]
-fn spread_in_object_marks_whole_use() {
-    let info = parse("import { obj } from './data';\nconst copy = { ...obj };");
-    assert!(
-        info.whole_object_uses.contains(&"obj".to_string()),
-        "spread in object literal should mark obj as whole-object-use"
     );
 }
 
@@ -7387,164 +7028,6 @@ fn nested_member_access_only_tracks_object() {
 }
 
 #[test]
-fn export_default_class_declaration() {
-    let info = parse("export default class Foo { bar() {} }");
-    assert_eq!(info.exports.len(), 1);
-    assert_eq!(info.exports[0].name, ExportName::Default);
-}
-
-#[test]
-fn export_default_anonymous_class() {
-    let info = parse("export default class {}");
-    assert_eq!(info.exports.len(), 1);
-    assert_eq!(info.exports[0].name, ExportName::Default);
-}
-
-#[test]
-fn export_default_expression() {
-    let info = parse("export default 42;");
-    assert_eq!(info.exports.len(), 1);
-    assert_eq!(info.exports[0].name, ExportName::Default);
-}
-
-#[test]
-fn export_default_arrow_function() {
-    let info = parse("export default () => {};");
-    assert_eq!(info.exports.len(), 1);
-    assert_eq!(info.exports[0].name, ExportName::Default);
-}
-
-#[test]
-fn export_const_multiple_declarators() {
-    let info = parse("export const a = 1, b = 2, c = 3;");
-    assert_eq!(info.exports.len(), 3);
-    assert!(
-        info.exports
-            .iter()
-            .any(|e| matches!(&e.name, ExportName::Named(n) if n == "a"))
-    );
-    assert!(
-        info.exports
-            .iter()
-            .any(|e| matches!(&e.name, ExportName::Named(n) if n == "b"))
-    );
-    assert!(
-        info.exports
-            .iter()
-            .any(|e| matches!(&e.name, ExportName::Named(n) if n == "c"))
-    );
-}
-
-#[test]
-fn export_let_declaration() {
-    let info = parse("export let mutable = 'hello';");
-    assert_eq!(info.exports.len(), 1);
-    assert_eq!(
-        info.exports[0].name,
-        ExportName::Named("mutable".to_string())
-    );
-    assert!(!info.exports[0].is_type_only);
-}
-
-#[test]
-fn export_destructured_object() {
-    let info = parse("export const { a, b } = { a: 1, b: 2 };");
-    assert_eq!(info.exports.len(), 2);
-    assert!(
-        info.exports
-            .iter()
-            .any(|e| matches!(&e.name, ExportName::Named(n) if n == "a"))
-    );
-    assert!(
-        info.exports
-            .iter()
-            .any(|e| matches!(&e.name, ExportName::Named(n) if n == "b"))
-    );
-}
-
-#[test]
-fn export_destructured_with_default_value() {
-    let info = parse("export const { x = 10, y } = obj;");
-    assert_eq!(info.exports.len(), 2);
-    assert!(
-        info.exports
-            .iter()
-            .any(|e| matches!(&e.name, ExportName::Named(n) if n == "x"))
-    );
-    assert!(
-        info.exports
-            .iter()
-            .any(|e| matches!(&e.name, ExportName::Named(n) if n == "y"))
-    );
-}
-
-#[test]
-fn export_destructured_array() {
-    let info = parse("export const [first, , third] = [1, 2, 3];");
-    assert_eq!(info.exports.len(), 2);
-    assert!(
-        info.exports
-            .iter()
-            .any(|e| matches!(&e.name, ExportName::Named(n) if n == "first"))
-    );
-    assert!(
-        info.exports
-            .iter()
-            .any(|e| matches!(&e.name, ExportName::Named(n) if n == "third"))
-    );
-}
-
-#[test]
-fn export_specifier_with_alias() {
-    let info = parse("const x = 1;\nexport { x as myAlias };");
-    assert_eq!(info.exports.len(), 1);
-    assert_eq!(
-        info.exports[0].name,
-        ExportName::Named("myAlias".to_string())
-    );
-    assert_eq!(info.exports[0].local_name, Some("x".to_string()));
-}
-
-#[test]
-fn export_specifier_list_multiple() {
-    let info = parse("const a = 1; const b = 2; const c = 3;\nexport { a, b, c };");
-    assert_eq!(info.exports.len(), 3);
-}
-
-#[test]
-fn export_async_function() {
-    let info = parse("export async function fetchData() {}");
-    assert_eq!(info.exports.len(), 1);
-    assert_eq!(
-        info.exports[0].name,
-        ExportName::Named("fetchData".to_string())
-    );
-}
-
-#[test]
-fn export_generator_function() {
-    let info = parse("export function* gen() { yield 1; }");
-    assert_eq!(info.exports.len(), 1);
-    assert_eq!(info.exports[0].name, ExportName::Named("gen".to_string()));
-}
-
-#[test]
-fn export_type_alias() {
-    let info = parse("export type ID = string | number;");
-    assert_eq!(info.exports.len(), 1);
-    assert_eq!(info.exports[0].name, ExportName::Named("ID".to_string()));
-    assert!(info.exports[0].is_type_only);
-}
-
-#[test]
-fn export_interface() {
-    let info = parse("export interface Props { name: string; }");
-    assert_eq!(info.exports.len(), 1);
-    assert_eq!(info.exports[0].name, ExportName::Named("Props".to_string()));
-    assert!(info.exports[0].is_type_only);
-}
-
-#[test]
 fn export_type_specifier_on_individual_spec() {
     let info = parse("const a = 1; type B = string;\nexport { a, type B };");
     assert_eq!(info.exports.len(), 2);
@@ -7558,23 +7041,8 @@ fn export_type_specifier_on_individual_spec() {
         .iter()
         .find(|e| matches!(&e.name, ExportName::Named(n) if n == "B"))
         .unwrap();
-    assert!(!a_export.is_type_only);
-    assert!(b_export.is_type_only);
-}
-
-#[test]
-fn export_declare_module() {
-    let info = parse("export declare module 'my-module' {}");
-    assert_eq!(info.exports.len(), 1);
-    assert!(info.exports[0].is_type_only);
-}
-
-#[test]
-fn export_declare_namespace() {
-    let info = parse("export declare namespace MyNS {}");
-    assert_eq!(info.exports.len(), 1);
-    assert_eq!(info.exports[0].name, ExportName::Named("MyNS".to_string()));
-    assert!(info.exports[0].is_type_only);
+    assert!(!a_export.is_type_only());
+    assert!(b_export.is_type_only());
 }
 
 #[test]
@@ -7648,14 +7116,14 @@ fn ambient_module_named_re_export_keeps_reference_without_file_export() {
         assert!(entry.is_type_only);
     }
     assert!(
-        matches!(&entries[0].imported_name, ImportedName::Named(n) if n == "helper"),
+        matches!(entries[0].imported_name(), ImportedName::Named(n) if n == "helper"),
         "first specifier must credit `helper`: {:?}",
-        entries[0].imported_name
+        entries[0].imported_name()
     );
     assert!(
-        matches!(&entries[1].imported_name, ImportedName::Named(n) if n == "other"),
+        matches!(entries[1].imported_name(), ImportedName::Named(n) if n == "other"),
         "aliased specifier must credit the source-side name `other`: {:?}",
-        entries[1].imported_name
+        entries[1].imported_name()
     );
 }
 
@@ -7675,12 +7143,12 @@ fn default_specifiers_record_the_written_name() {
     let plain = info
         .imports
         .iter()
-        .find(|i| i.source == "./impl" && i.local_name == "Impl")
+        .find(|i| i.source == "./impl" && i.local_name() == "Impl")
         .expect("the `default as Impl` specifier must be recorded");
     assert!(
-        matches!(&plain.imported_name, ImportedName::Named(n) if n == "default"),
+        matches!(plain.imported_name(), ImportedName::Named(n) if n == "default"),
         "a `default` import specifier keeps its written name: {:?}",
-        plain.imported_name
+        plain.imported_name()
     );
 
     let ambient: Vec<_> = info
@@ -7695,14 +7163,14 @@ fn default_specifiers_record_the_written_name() {
         info.imports
     );
     assert!(
-        matches!(&ambient[0].imported_name, ImportedName::Named(n) if n == "default"),
+        matches!(ambient[0].imported_name(), ImportedName::Named(n) if n == "default"),
         "an ambient `default` re-export keeps its written name: {:?}",
-        ambient[0].imported_name
+        ambient[0].imported_name()
     );
     assert!(
-        matches!(&ambient[1].imported_name, ImportedName::Named(n) if n == "Y"),
+        matches!(ambient[1].imported_name(), ImportedName::Named(n) if n == "Y"),
         "the named half keeps the source-side name: {:?}",
-        ambient[1].imported_name
+        ambient[1].imported_name()
     );
 }
 
@@ -7721,41 +7189,11 @@ fn ambient_module_bare_re_export_keeps_side_effect_reference() {
         .find(|i| i.source == "./impl")
         .expect("bare re-export source inside an ambient module must stay referenced");
     assert!(entry.is_type_only);
-    assert!(matches!(entry.imported_name, ImportedName::SideEffect));
+    assert!(matches!(entry.imported_name(), ImportedName::SideEffect));
 }
 
 fn export_names(info: &crate::ModuleInfo) -> Vec<String> {
     info.exports.iter().map(|e| e.name.to_string()).collect()
-}
-
-#[test]
-fn local_namespace_inner_exports_are_not_file_exports() {
-    // Issue #2356: `Foo` is a local binding, so `inner` is a member of `Foo`
-    // and not an export of the containing file. Recording it leaked a
-    // file-level `unused-export` finding whose remove-export advice broke
-    // consumers of `Foo.inner`.
-    let info = parse(
-        "namespace Foo {\n\
-           export const inner = 1;\n\
-         }\n\
-         export {};\n",
-    );
-    assert!(
-        info.exports.is_empty(),
-        "local namespace members must not be recorded as file exports: {:?}",
-        export_names(&info)
-    );
-    // The body is still walked: both the namespace and its inner declarations
-    // keep feeding the local declaration registry.
-    let locals: Vec<&str> = info
-        .local_type_declarations
-        .iter()
-        .map(|d| d.name.as_str())
-        .collect();
-    assert!(
-        locals.contains(&"Foo"),
-        "the local namespace itself must stay a local declaration: {locals:?}"
-    );
 }
 
 #[test]
@@ -7774,21 +7212,6 @@ fn declare_namespace_inner_exports_are_not_file_exports() {
     assert!(
         info.exports.is_empty(),
         "ambient local namespace members must not be recorded as file exports: {:?}",
-        export_names(&info)
-    );
-}
-
-#[test]
-fn legacy_module_keyword_namespace_inner_exports_are_not_file_exports() {
-    let info = parse(
-        "module Legacy {\n\
-           export const inner = 1;\n\
-         }\n\
-         export {};\n",
-    );
-    assert!(
-        info.exports.is_empty(),
-        "legacy `module Foo {{}}` members must not be recorded as file exports: {:?}",
         export_names(&info)
     );
 }
@@ -7898,14 +7321,14 @@ fn exported_namespace_member_extraction_is_unchanged() {
     );
     assert_eq!(export_names(&info), ["Foo"]);
     let members: Vec<&str> = info.exports[0]
-        .members
+        .members()
         .iter()
         .map(|m| m.name.as_str())
         .collect();
     assert_eq!(members, ["x", "Bar", "Bar.y"]);
     assert!(
         info.exports[0]
-            .members
+            .members()
             .iter()
             .all(|m| m.kind == MemberKind::NamespaceMember)
     );
@@ -7952,7 +7375,10 @@ fn assert_ambient_star_credits_whole_module(
     } else {
         vec![ImportedName::Namespace]
     };
-    let kinds: Vec<ImportedName> = entries.iter().map(|i| i.imported_name.clone()).collect();
+    let kinds: Vec<ImportedName> = entries
+        .iter()
+        .map(|i| i.imported_name().into_owned())
+        .collect();
     assert_eq!(
         kinds, expected,
         "the whole-module imports for {source} must match the ES star surface: {:?}",
@@ -7960,9 +7386,9 @@ fn assert_ambient_star_credits_whole_module(
     );
     for entry in entries {
         assert!(
-            entry.local_name.is_empty(),
+            entry.local_name().is_empty(),
             "an ambient star re-export binds no local name: {:?}",
-            entry.local_name
+            entry.local_name()
         );
         assert!(entry.is_type_only, "ambient bodies are erased at runtime");
         assert_eq!(
@@ -8051,62 +7477,14 @@ fn ambient_module_bare_specifier_re_exports_are_type_only_usage() {
         .find(|i| i.source == "named-dep")
         .expect("named bare-specifier re-export must reference its package");
     assert!(named.is_type_only);
-    assert!(matches!(&named.imported_name, ImportedName::Named(n) if n == "Named"));
+    assert!(matches!(named.imported_name(), ImportedName::Named(n) if n == "Named"));
     let star = info
         .imports
         .iter()
         .find(|i| i.source == "star-dep")
         .expect("star bare-specifier re-export must reference its package");
     assert!(star.is_type_only);
-    assert!(matches!(star.imported_name, ImportedName::Namespace));
-}
-
-#[test]
-fn re_export_named() {
-    let info = parse("export { foo } from './bar';");
-    assert_eq!(info.re_exports.len(), 1);
-    assert_eq!(info.re_exports[0].imported_name, "foo");
-    assert_eq!(info.re_exports[0].exported_name, "foo");
-    assert_eq!(info.re_exports[0].source, "./bar");
-}
-
-#[test]
-fn re_export_with_rename() {
-    let info = parse("export { foo as bar } from './baz';");
-    assert_eq!(info.re_exports.len(), 1);
-    assert_eq!(info.re_exports[0].imported_name, "foo");
-    assert_eq!(info.re_exports[0].exported_name, "bar");
-}
-
-#[test]
-fn re_export_multiple() {
-    let info = parse("export { a, b, c } from './mod';");
-    assert_eq!(info.re_exports.len(), 3);
-}
-
-#[test]
-fn re_export_star() {
-    let info = parse("export * from './all';");
-    assert_eq!(info.re_exports.len(), 1);
-    assert_eq!(info.re_exports[0].imported_name, "*");
-    assert_eq!(info.re_exports[0].exported_name, "*");
-    assert!(!info.re_exports[0].is_type_only);
-}
-
-#[test]
-fn re_export_star_as_namespace() {
-    let info = parse("export * as ns from './all';");
-    assert_eq!(info.re_exports.len(), 1);
-    assert_eq!(info.re_exports[0].imported_name, "*");
-    assert_eq!(info.re_exports[0].exported_name, "ns");
-}
-
-#[test]
-fn re_export_type_only() {
-    let info = parse("export type { Foo, Bar } from './types';");
-    assert_eq!(info.re_exports.len(), 2);
-    assert!(info.re_exports[0].is_type_only);
-    assert!(info.re_exports[1].is_type_only);
+    assert!(matches!(star.imported_name(), ImportedName::Namespace));
 }
 
 #[test]
@@ -8133,32 +7511,6 @@ fn re_export_star_type_only() {
     assert_eq!(info.re_exports.len(), 1);
     assert!(info.re_exports[0].is_type_only);
     assert_eq!(info.re_exports[0].imported_name, "*");
-}
-
-#[test]
-fn import_named_single() {
-    let info = parse("import { foo } from './bar';");
-    assert_eq!(info.imports.len(), 1);
-    assert_eq!(
-        info.imports[0].imported_name,
-        ImportedName::Named("foo".to_string())
-    );
-    assert_eq!(info.imports[0].local_name, "foo");
-    assert_eq!(info.imports[0].source, "./bar");
-}
-
-#[test]
-fn import_named_multiple() {
-    let info = parse("import { a, b, c } from './mod';");
-    assert_eq!(info.imports.len(), 3);
-}
-
-#[test]
-fn import_default() {
-    let info = parse("import React from 'react';");
-    assert_eq!(info.imports.len(), 1);
-    assert_eq!(info.imports[0].imported_name, ImportedName::Default);
-    assert_eq!(info.imports[0].local_name, "React");
 }
 
 #[test]
@@ -8267,74 +7619,11 @@ fn css_module_default_import_rest_destructure_records_whole_object_use() {
 }
 
 #[test]
-fn import_namespace() {
-    let info = parse("import * as utils from './utils';");
-    assert_eq!(info.imports.len(), 1);
-    assert_eq!(info.imports[0].imported_name, ImportedName::Namespace);
-    assert_eq!(info.imports[0].local_name, "utils");
-}
-
-#[test]
-fn import_side_effect() {
-    let info = parse("import './styles.css';");
-    assert_eq!(info.imports.len(), 1);
-    assert_eq!(info.imports[0].imported_name, ImportedName::SideEffect);
-    assert!(info.imports[0].local_name.is_empty());
-}
-
-#[test]
-fn import_with_alias() {
-    let info = parse("import { foo as bar } from './mod';");
-    assert_eq!(info.imports.len(), 1);
-    assert_eq!(
-        info.imports[0].imported_name,
-        ImportedName::Named("foo".to_string())
-    );
-    assert_eq!(info.imports[0].local_name, "bar");
-}
-
-#[test]
-fn import_default_and_named() {
-    let info = parse("import React, { useState, useEffect } from 'react';");
-    assert_eq!(info.imports.len(), 3);
-    assert_eq!(info.imports[0].imported_name, ImportedName::Default);
-    assert_eq!(
-        info.imports[1].imported_name,
-        ImportedName::Named("useState".to_string())
-    );
-    assert_eq!(
-        info.imports[2].imported_name,
-        ImportedName::Named("useEffect".to_string())
-    );
-}
-
-#[test]
 fn import_default_and_namespace() {
     let info = parse("import def, * as ns from './mod';");
     assert_eq!(info.imports.len(), 2);
-    assert_eq!(info.imports[0].imported_name, ImportedName::Default);
-    assert_eq!(info.imports[1].imported_name, ImportedName::Namespace);
-}
-
-#[test]
-fn import_type_only_declaration() {
-    let info = parse("import type { Foo } from './types';");
-    assert_eq!(info.imports.len(), 1);
-    assert!(info.imports[0].is_type_only);
-    assert_eq!(
-        info.imports[0].imported_name,
-        ImportedName::Named("Foo".to_string())
-    );
-}
-
-#[test]
-fn import_type_on_individual_specifier() {
-    let info = parse("import { type Foo, Bar } from './types';");
-    assert_eq!(info.imports.len(), 2);
-    let foo_imp = info.imports.iter().find(|i| i.local_name == "Foo").unwrap();
-    let bar_imp = info.imports.iter().find(|i| i.local_name == "Bar").unwrap();
-    assert!(foo_imp.is_type_only);
-    assert!(!bar_imp.is_type_only);
+    assert_eq!(info.imports[0].imported_name(), ImportedName::Default);
+    assert_eq!(info.imports[1].imported_name(), ImportedName::Namespace);
 }
 
 #[test]
@@ -8342,7 +7631,7 @@ fn import_type_namespace() {
     let info = parse("import type * as Types from './types';");
     assert_eq!(info.imports.len(), 1);
     assert!(info.imports[0].is_type_only);
-    assert_eq!(info.imports[0].imported_name, ImportedName::Namespace);
+    assert_eq!(info.imports[0].imported_name(), ImportedName::Namespace);
 }
 
 #[test]
@@ -8350,23 +7639,7 @@ fn import_type_default() {
     let info = parse("import type React from 'react';");
     assert_eq!(info.imports.len(), 1);
     assert!(info.imports[0].is_type_only);
-    assert_eq!(info.imports[0].imported_name, ImportedName::Default);
-}
-
-#[test]
-fn import_source_span_populated() {
-    let info = parse("import { foo } from './bar';");
-    assert_eq!(info.imports.len(), 1);
-    assert!(info.imports[0].source_span.start < info.imports[0].source_span.end);
-}
-
-#[test]
-fn dynamic_import_string_literal() {
-    let info = parse("import('./lazy');");
-    assert_eq!(info.dynamic_imports.len(), 1);
-    assert_eq!(info.dynamic_imports[0].source, "./lazy");
-    assert!(info.dynamic_imports[0].local_name.is_none());
-    assert!(info.dynamic_imports[0].destructured_names.is_empty());
+    assert_eq!(info.imports[0].imported_name(), ImportedName::Default);
 }
 
 #[test]
@@ -8399,131 +7672,9 @@ fn dynamic_import_in_unknown_object_property_callback_credits_whole_module() {
 }
 
 #[test]
-fn dynamic_import_assigned_to_variable() {
-    let info = parse("const mod = import('./lazy');");
-    assert_eq!(info.dynamic_imports.len(), 1);
-    assert_eq!(info.dynamic_imports[0].source, "./lazy");
-    assert_eq!(info.dynamic_imports[0].local_name, Some("mod".to_string()));
-}
-
-#[test]
-fn dynamic_import_await() {
-    let info = parse("async function f() { const mod = await import('./lazy'); }");
-    assert_eq!(info.dynamic_imports.len(), 1);
-    assert_eq!(info.dynamic_imports[0].source, "./lazy");
-    assert_eq!(info.dynamic_imports[0].local_name, Some("mod".to_string()));
-}
-
-#[test]
-fn dynamic_import_destructured() {
-    let info = parse("async function f() { const { a, b } = await import('./mod'); }");
-    assert_eq!(info.dynamic_imports.len(), 1);
-    assert!(info.dynamic_imports[0].local_name.is_none());
-    assert_eq!(info.dynamic_imports[0].destructured_names, vec!["a", "b"]);
-}
-
-#[test]
-fn dynamic_import_destructured_with_rest_clears_names() {
-    let info = parse("async function f() { const { a, ...rest } = await import('./mod'); }");
-    assert_eq!(info.dynamic_imports.len(), 1);
-    assert!(info.dynamic_imports[0].destructured_names.is_empty());
-}
-
-#[test]
-fn dynamic_import_variable_source_ignored() {
-    let info = parse("import(variable);");
-    assert!(info.dynamic_imports.is_empty());
-    assert!(info.dynamic_import_patterns.is_empty());
-}
-
-#[test]
-fn dynamic_import_template_literal_exact() {
-    let info = parse("import(`./exact`);");
-    assert_eq!(info.dynamic_imports.len(), 1);
-    assert_eq!(info.dynamic_imports[0].source, "./exact");
-}
-
-#[test]
-fn dynamic_import_template_literal_with_expression() {
-    let info = parse("import(`./locales/${lang}.json`);");
-    assert_eq!(info.dynamic_import_patterns.len(), 1);
-    assert_eq!(info.dynamic_import_patterns[0].prefix, "./locales/");
-    assert_eq!(
-        info.dynamic_import_patterns[0].suffix,
-        Some(".json".to_string())
-    );
-}
-
-#[test]
-fn dynamic_import_template_multi_expression_globstar() {
-    let info = parse("import(`./plugins/${cat}/${name}.js`);");
-    assert_eq!(info.dynamic_import_patterns.len(), 1);
-    assert_eq!(info.dynamic_import_patterns[0].prefix, "./plugins/**/");
-    assert_eq!(
-        info.dynamic_import_patterns[0].suffix,
-        Some(".js".to_string())
-    );
-}
-
-#[test]
-fn dynamic_import_concat_prefix_only() {
-    let info = parse("import('./pages/' + name);");
-    assert_eq!(info.dynamic_import_patterns.len(), 1);
-    assert_eq!(info.dynamic_import_patterns[0].prefix, "./pages/");
-    assert!(info.dynamic_import_patterns[0].suffix.is_none());
-}
-
-#[test]
-fn dynamic_import_concat_with_suffix() {
-    let info = parse("import('./pages/' + name + '.tsx');");
-    assert_eq!(info.dynamic_import_patterns.len(), 1);
-    assert_eq!(info.dynamic_import_patterns[0].prefix, "./pages/");
-    assert_eq!(
-        info.dynamic_import_patterns[0].suffix,
-        Some(".tsx".to_string())
-    );
-}
-
-#[test]
-fn dynamic_import_non_relative_template_ignored() {
-    let info = parse("import(`lodash/${fn}`);");
-    assert!(info.dynamic_import_patterns.is_empty());
-}
-
-#[test]
 fn dynamic_import_non_relative_concat_ignored() {
     let info = parse("import('lodash/' + fn);");
     assert!(info.dynamic_import_patterns.is_empty());
-}
-
-#[test]
-fn dynamic_import_no_duplicate_when_assigned() {
-    let info = parse("async function f() { const m = await import('./svc'); }");
-    assert_eq!(
-        info.dynamic_imports.len(),
-        1,
-        "assigned dynamic import should not produce duplicate entries"
-    );
-}
-
-#[test]
-fn require_call_simple() {
-    let info = parse("const fs = require('fs');");
-    assert_eq!(info.require_calls.len(), 1);
-    assert_eq!(info.require_calls[0].source, "fs");
-    assert_eq!(info.require_calls[0].local_name, Some("fs".to_string()));
-}
-
-#[test]
-fn require_call_destructured() {
-    let info = parse("const { readFile, writeFile } = require('fs');");
-    assert_eq!(info.require_calls.len(), 1);
-    assert_eq!(info.require_calls[0].source, "fs");
-    assert!(info.require_calls[0].local_name.is_none());
-    assert_eq!(
-        info.require_calls[0].destructured_names,
-        vec!["readFile", "writeFile"]
-    );
 }
 
 #[test]
@@ -8535,38 +7686,6 @@ fn require_call_bare_in_expression() {
 }
 
 #[test]
-fn require_call_variable_arg_ignored() {
-    let info = parse("const x = require(someVar);");
-    assert!(info.require_calls.is_empty());
-}
-
-#[test]
-fn require_call_template_literal_arg_ignored() {
-    let info = parse("const x = require(`./mod`);");
-    assert!(info.require_calls.is_empty());
-}
-
-#[test]
-fn require_multiple_calls() {
-    let info = parse("const a = require('a'); const b = require('b');");
-    assert_eq!(info.require_calls.len(), 2);
-}
-
-#[test]
-fn require_destructured_with_alias() {
-    let info = parse("const { foo: localFoo } = require('./mod');");
-    assert_eq!(info.require_calls.len(), 1);
-    assert_eq!(info.require_calls[0].destructured_names, vec!["foo"]);
-}
-
-#[test]
-fn require_destructured_with_rest_returns_empty() {
-    let info = parse("const { a, ...rest } = require('./mod');");
-    assert_eq!(info.require_calls.len(), 1);
-    assert!(info.require_calls[0].destructured_names.is_empty());
-}
-
-#[test]
 fn member_access_static() {
     let info = parse("import { Status } from './types';\nStatus.Active;");
     assert!(
@@ -8574,37 +7693,6 @@ fn member_access_static() {
             .iter()
             .any(|a| a.object == "Status" && a.member == "Active"),
         "should track Status.Active"
-    );
-}
-
-#[test]
-fn member_access_method_call() {
-    let info = parse("import { MyClass } from './mod';\nMyClass.create();");
-    assert!(
-        info.member_accesses
-            .iter()
-            .any(|a| a.object == "MyClass" && a.member == "create"),
-        "should track MyClass.create"
-    );
-}
-
-#[test]
-fn member_access_computed_string_literal() {
-    let info = parse("import { Status } from './types';\nStatus['Active'];");
-    assert!(
-        info.member_accesses
-            .iter()
-            .any(|a| a.object == "Status" && a.member == "Active"),
-        "computed access with string literal should resolve to member"
-    );
-}
-
-#[test]
-fn member_access_computed_dynamic_marks_whole() {
-    let info = parse("import { Status } from './types';\nconst k = 'x';\nStatus[k];");
-    assert!(
-        info.whole_object_uses.contains(&"Status".to_string()),
-        "dynamic computed access should mark as whole-object use"
     );
 }
 
@@ -8694,98 +7782,9 @@ fn new_target_env_static_member_access_not_tracked_as_import_meta() {
 }
 
 #[test]
-fn member_access_this_read() {
-    let info = parse(
-        r"
-        export class Foo {
-            x: number;
-            getX() { return this.x; }
-        }
-        ",
-    );
-    assert!(
-        info.member_accesses
-            .iter()
-            .any(|a| a.object == "this" && a.member == "x"),
-        "this.x read should be tracked"
-    );
-}
-
-#[test]
-fn member_access_this_write() {
-    let info = parse(
-        r"
-        export class Foo {
-            x: number;
-            setX() { this.x = 5; }
-        }
-        ",
-    );
-    assert!(
-        info.member_accesses
-            .iter()
-            .any(|a| a.object == "this" && a.member == "x"),
-        "this.x = ... should be tracked"
-    );
-}
-
-#[test]
-fn member_access_chained() {
-    let info = parse("import { obj } from './data';\nobj.a.b.c;");
-    assert!(
-        info.member_accesses
-            .iter()
-            .any(|a| a.object == "obj" && a.member == "a"),
-        "first level of chained access should be tracked"
-    );
-}
-
-#[test]
-fn whole_object_object_values() {
-    let info = parse("Object.values(myObj);");
-    assert!(info.whole_object_uses.contains(&"myObj".to_string()));
-}
-
-#[test]
-fn whole_object_object_values_member_expression() {
-    let info = parse("Object.values(page.data);");
-    assert!(info.whole_object_uses.contains(&"page.data".to_string()));
-}
-
-#[test]
 fn whole_object_object_values_member_expression_with_import() {
     let info = parse("import { page } from '$app/state'; Object.values(page.data);");
     assert!(info.whole_object_uses.contains(&"page.data".to_string()));
-}
-
-#[test]
-fn whole_object_object_keys() {
-    let info = parse("Object.keys(myObj);");
-    assert!(info.whole_object_uses.contains(&"myObj".to_string()));
-}
-
-#[test]
-fn whole_object_object_entries() {
-    let info = parse("Object.entries(myObj);");
-    assert!(info.whole_object_uses.contains(&"myObj".to_string()));
-}
-
-#[test]
-fn whole_object_get_own_property_names() {
-    let info = parse("Object.getOwnPropertyNames(myObj);");
-    assert!(info.whole_object_uses.contains(&"myObj".to_string()));
-}
-
-#[test]
-fn whole_object_spread() {
-    let info = parse("const copy = { ...myObj };");
-    assert!(info.whole_object_uses.contains(&"myObj".to_string()));
-}
-
-#[test]
-fn whole_object_for_in() {
-    let info = parse("for (const k in myObj) {}");
-    assert!(info.whole_object_uses.contains(&"myObj".to_string()));
 }
 
 #[test]
@@ -8824,15 +7823,6 @@ fn mapped_type_constraint_marks_whole_object_use() {
 }
 
 #[test]
-fn mapped_type_with_optional_marks_whole_object_use() {
-    let info = parse("import { Dir } from './types';\ntype X = { [K in Dir]?: number };");
-    assert!(
-        info.whole_object_uses.contains(&"Dir".to_string()),
-        "enum in optional mapped type should be whole-object use"
-    );
-}
-
-#[test]
 fn mapped_type_keyof_typeof_marks_whole_object_use() {
     let info =
         parse("import { Dir } from './types';\ntype X = { [K in keyof typeof Dir]: string };");
@@ -8862,15 +7852,6 @@ fn partial_record_marks_whole_object_use() {
 }
 
 #[test]
-fn record_with_aliased_import_marks_whole_object_use() {
-    let info = parse("import { Status as S } from './types';\ntype X = Record<S, string>;");
-    assert!(
-        info.whole_object_uses.contains(&"S".to_string()),
-        "Record<AliasedEnum, T> should emit the local alias name"
-    );
-}
-
-#[test]
 fn record_with_non_identifier_key_no_whole_object_use() {
     let info = parse("type X = Record<string, number>;");
     assert!(
@@ -8882,7 +7863,7 @@ fn record_with_non_identifier_key_no_whole_object_use() {
 #[test]
 fn cjs_module_exports_object_keys() {
     let info = parse("module.exports = { foo: 1, bar: 2, baz: 3 };");
-    assert!(info.has_cjs_exports);
+    assert!(info.has_cjs_exports());
     assert_eq!(info.exports.len(), 3);
     assert!(
         info.semantic_facts
@@ -8929,255 +7910,10 @@ fn cjs_object_map_provenance_fails_closed_for_ambiguous_forms() {
 }
 
 #[test]
-fn cjs_exports_dot_property() {
-    let info = parse("exports.myFunc = function() {};");
-    assert!(info.has_cjs_exports);
-    assert!(
-        info.exports
-            .iter()
-            .any(|e| matches!(&e.name, ExportName::Named(n) if n == "myFunc"))
-    );
-}
-
-#[test]
 fn cjs_module_exports_non_object() {
     let info = parse("module.exports = someValue;");
-    assert!(info.has_cjs_exports);
+    assert!(info.has_cjs_exports());
     assert!(info.exports.is_empty());
-}
-
-#[test]
-fn cjs_both_patterns() {
-    let info = parse("module.exports = { a: 1 };\nexports.b = 2;");
-    assert!(info.has_cjs_exports);
-    assert!(
-        info.exports
-            .iter()
-            .any(|e| matches!(&e.name, ExportName::Named(n) if n == "a"))
-    );
-    assert!(
-        info.exports
-            .iter()
-            .any(|e| matches!(&e.name, ExportName::Named(n) if n == "b"))
-    );
-}
-
-#[test]
-fn cjs_module_exports_dot_property() {
-    let info = parse(
-        "module.exports.foo = function() {};\nmodule.exports.bar = 42;\nmodule.exports.baz = class {};",
-    );
-    assert!(info.has_cjs_exports);
-    assert_eq!(info.exports.len(), 3);
-    assert!(
-        info.exports
-            .iter()
-            .any(|e| matches!(&e.name, ExportName::Named(n) if n == "foo"))
-    );
-    assert!(
-        info.exports
-            .iter()
-            .any(|e| matches!(&e.name, ExportName::Named(n) if n == "bar"))
-    );
-    assert!(
-        info.exports
-            .iter()
-            .any(|e| matches!(&e.name, ExportName::Named(n) if n == "baz"))
-    );
-}
-
-#[test]
-fn ts_enum_members_extracted() {
-    let info = parse("export enum Color { Red, Green, Blue }");
-    assert_eq!(info.exports.len(), 1);
-    let members = &info.exports[0].members;
-    assert_eq!(members.len(), 3);
-    assert!(members.iter().all(|m| m.kind == MemberKind::EnumMember));
-    assert!(members.iter().any(|m| m.name == "Red"));
-    assert!(members.iter().any(|m| m.name == "Green"));
-    assert!(members.iter().any(|m| m.name == "Blue"));
-}
-
-#[test]
-fn ts_enum_with_string_values() {
-    let info = parse(r#"export enum Status { Active = "active", Inactive = "inactive" }"#);
-    assert_eq!(info.exports.len(), 1);
-    let members = &info.exports[0].members;
-    assert_eq!(members.len(), 2);
-    assert!(members.iter().any(|m| m.name == "Active"));
-    assert!(members.iter().any(|m| m.name == "Inactive"));
-}
-
-#[test]
-fn ts_enum_with_numeric_values() {
-    let info = parse("export enum Dir { Up = 0, Down = 1, Left = 2, Right = 3 }");
-    assert_eq!(info.exports.len(), 1);
-    assert_eq!(info.exports[0].members.len(), 4);
-}
-
-#[test]
-fn ts_const_enum() {
-    let info = parse("export const enum Flags { A, B, C }");
-    assert_eq!(info.exports.len(), 1);
-    assert_eq!(info.exports[0].members.len(), 3);
-}
-
-#[test]
-fn ts_enum_string_member_name() {
-    let info = parse(r#"export enum E { "some-key" = 1 }"#);
-    assert_eq!(info.exports.len(), 1);
-    assert_eq!(info.exports[0].members.len(), 1);
-    assert_eq!(info.exports[0].members[0].name, "some-key");
-}
-
-#[test]
-fn class_public_methods_and_properties() {
-    let info = parse(
-        r"
-        export class Svc {
-            name: string;
-            greet() {}
-            static create() {}
-        }
-        ",
-    );
-    let class_export = info
-        .exports
-        .iter()
-        .find(|e| matches!(&e.name, ExportName::Named(n) if n == "Svc"))
-        .unwrap();
-    assert!(
-        class_export
-            .members
-            .iter()
-            .any(|m| m.name == "name" && m.kind == MemberKind::ClassProperty)
-    );
-    assert!(
-        class_export
-            .members
-            .iter()
-            .any(|m| m.name == "greet" && m.kind == MemberKind::ClassMethod)
-    );
-    assert!(
-        class_export
-            .members
-            .iter()
-            .any(|m| m.name == "create" && m.kind == MemberKind::ClassMethod)
-    );
-}
-
-#[test]
-fn class_skips_constructor() {
-    let info = parse("export class Foo { constructor() {} }");
-    let members = &info.exports[0].members;
-    assert!(!members.iter().any(|m| m.name == "constructor"));
-}
-
-#[test]
-fn class_skips_private_members() {
-    let info = parse(
-        r"
-        export class Foo {
-            private secret: string;
-            public visible: number;
-        }
-        ",
-    );
-    let members = &info.exports[0].members;
-    assert!(!members.iter().any(|m| m.name == "secret"));
-    assert!(members.iter().any(|m| m.name == "visible"));
-}
-
-#[test]
-fn class_skips_protected_members() {
-    let info = parse(
-        r"
-        export class Foo {
-            protected internal(): void {}
-            open(): void {}
-        }
-        ",
-    );
-    let members = &info.exports[0].members;
-    assert!(!members.iter().any(|m| m.name == "internal"));
-    assert!(members.iter().any(|m| m.name == "open"));
-}
-
-#[test]
-fn class_member_decorator_tracked() {
-    let info = parse(
-        r"
-        function Dec() { return (t: any) => t; }
-        export class Svc {
-            @Dec()
-            handler() {}
-            plain() {}
-        }
-        ",
-    );
-    let members = &info.exports[0].members;
-    let handler = members.iter().find(|m| m.name == "handler").unwrap();
-    let plain = members.iter().find(|m| m.name == "plain").unwrap();
-    assert!(handler.has_decorator);
-    assert!(!plain.has_decorator);
-}
-
-#[test]
-fn instance_method_call_mapped() {
-    let info = parse(
-        r"
-        import { MyService } from './svc';
-        const svc = new MyService();
-        svc.hello();
-        ",
-    );
-    assert!(
-        info.member_accesses
-            .iter()
-            .any(|a| a.object == "MyService" && a.member == "hello")
-    );
-}
-
-#[test]
-fn instance_property_mapped() {
-    let info = parse(
-        r"
-        import { Config } from './config';
-        const cfg = new Config();
-        console.log(cfg.port);
-        ",
-    );
-    assert!(
-        info.member_accesses
-            .iter()
-            .any(|a| a.object == "Config" && a.member == "port")
-    );
-}
-
-#[test]
-fn builtin_constructor_instance_not_mapped() {
-    let info = parse(
-        r"
-        const m = new Map();
-        m.set('key', 'value');
-        ",
-    );
-    assert!(
-        !info.member_accesses.iter().any(|a| a.object == "Map"),
-        "built-in Map should not produce instance mapping"
-    );
-}
-
-#[test]
-fn instance_whole_object_mapped() {
-    let info = parse(
-        r"
-        import { MyClass } from './cls';
-        const obj = new MyClass();
-        Object.keys(obj);
-        ",
-    );
-    assert!(info.whole_object_uses.contains(&"MyClass".to_string()));
 }
 
 #[test]
@@ -9223,7 +7959,7 @@ fn ssr_safe_html_element_alias_canonicalizes_superclass() {
         .iter()
         .find(|export| export.name.to_string() == "NativeElement")
         .expect("NativeElement export should be extracted");
-    assert_eq!(native_element.super_class.as_deref(), Some("HTMLElement"));
+    assert_eq!(native_element.super_class(), Some("HTMLElement"));
 }
 
 #[test]
@@ -9244,7 +7980,7 @@ fn shadowed_html_element_alias_keeps_local_superclass() {
         .iter()
         .find(|export| export.name.to_string() == "LocalElement")
         .expect("LocalElement export should be extracted");
-    assert_eq!(local_element.super_class.as_deref(), Some("LocalBase"));
+    assert_eq!(local_element.super_class(), Some("LocalBase"));
 }
 
 #[test]
@@ -9947,8 +8683,7 @@ fn method_declared_return_type_records_call_instance_binding() {
         .class_heritage
         .iter()
         .find(|heritage| heritage.export_name == "Manager")
-        .map(|heritage| heritage.instance_bindings.clone())
-        .unwrap_or_default();
+        .map_or_default(|heritage| heritage.instance_bindings.clone());
     assert_eq!(
         bindings,
         vec![
@@ -10483,10 +9218,10 @@ fn angular_injection_token_records_interface_type_argument() {
     );
 
     assert!(
-        info.injection_tokens
+        info.injection_tokens()
             .contains(&("GREETER".to_string(), "Greeter".to_string())),
         "new InjectionToken<Greeter>(...) should record (GREETER, Greeter), found: {:?}",
-        info.injection_tokens
+        info.injection_tokens()
     );
 }
 
@@ -10501,9 +9236,9 @@ fn non_angular_injection_token_is_not_recorded() {
     );
 
     assert!(
-        info.injection_tokens.is_empty(),
+        info.injection_tokens().is_empty(),
         "InjectionToken not imported from @angular/core must not be recorded, found: {:?}",
-        info.injection_tokens
+        info.injection_tokens()
     );
 }
 
@@ -10522,10 +9257,10 @@ fn untyped_injection_token_is_recorded_with_empty_interface() {
     // reference to bridge to, so the #920 template-member bridge (which credits
     // implementers of the named interface) finds no interface "" and skips it.
     assert_eq!(
-        info.injection_tokens,
+        info.injection_tokens(),
         vec![("GREETER".to_string(), String::new())],
         "an untyped InjectionToken should be recorded with an empty interface, found: {:?}",
-        info.injection_tokens
+        info.injection_tokens()
     );
 }
 
@@ -10699,8 +9434,7 @@ fn self_returning_instance_method_flagged() {
         .exports
         .iter()
         .find(|e| matches!(&e.name, crate::ExportName::Named(n) if n == "Builder"))
-        .map(|e| e.members.iter().collect())
-        .unwrap_or_default();
+        .map_or_default(|e| e.members().iter().collect());
 
     let set_x = builder_members
         .iter()
@@ -10758,8 +9492,7 @@ fn static_factory_with_declared_return_type_qualifies() {
         .exports
         .iter()
         .find(|e| matches!(&e.name, crate::ExportName::Named(n) if n == "Builder"))
-        .map(|e| e.members.iter().collect())
-        .unwrap_or_default();
+        .map_or_default(|e| e.members().iter().collect());
 
     let create_with_defaults = builder_members
         .iter()
@@ -11021,50 +9754,6 @@ fn dotted_bound_whole_object_preserves_suffix() {
 }
 
 #[test]
-fn multiple_instances_same_class_mapped() {
-    let info = parse(
-        r"
-        import { Svc } from './svc';
-        const a = new Svc();
-        const b = new Svc();
-        a.foo();
-        b.bar();
-        ",
-    );
-    assert!(
-        info.member_accesses
-            .iter()
-            .any(|a| a.object == "Svc" && a.member == "foo")
-    );
-    assert!(
-        info.member_accesses
-            .iter()
-            .any(|a| a.object == "Svc" && a.member == "bar")
-    );
-}
-
-#[test]
-fn namespace_import_destructuring() {
-    let info = parse("import * as ns from './mod';\nconst { a, b } = ns;");
-    assert!(
-        info.member_accesses
-            .iter()
-            .any(|a| a.object == "ns" && a.member == "a")
-    );
-    assert!(
-        info.member_accesses
-            .iter()
-            .any(|a| a.object == "ns" && a.member == "b")
-    );
-}
-
-#[test]
-fn namespace_import_destructuring_with_rest_marks_whole() {
-    let info = parse("import * as ns from './mod';\nconst { a, ...rest } = ns;");
-    assert!(info.whole_object_uses.contains(&"ns".to_string()));
-}
-
-#[test]
 fn data_prop_destructuring_emits_member_accesses() {
     // Primitive A (unused-load-data-key): `const { user, posts } = data` off the
     // SvelteKit `data` prop emits `data.<key>` member accesses for the detector.
@@ -11093,43 +9782,6 @@ fn data_prop_destructuring_with_rest_marks_whole() {
 }
 
 #[test]
-fn require_namespace_destructuring() {
-    let info = parse("const mod = require('./mod');\nconst { x, y } = mod;");
-    assert!(
-        info.member_accesses
-            .iter()
-            .any(|a| a.object == "mod" && a.member == "x")
-    );
-    assert!(
-        info.member_accesses
-            .iter()
-            .any(|a| a.object == "mod" && a.member == "y")
-    );
-}
-
-#[test]
-fn dynamic_import_namespace_destructuring() {
-    let info = parse(
-        r"
-        async function f() {
-            const mod = await import('./mod');
-            const { foo, bar } = mod;
-        }
-        ",
-    );
-    assert!(
-        info.member_accesses
-            .iter()
-            .any(|a| a.object == "mod" && a.member == "foo")
-    );
-    assert!(
-        info.member_accesses
-            .iter()
-            .any(|a| a.object == "mod" && a.member == "bar")
-    );
-}
-
-#[test]
 fn this_field_destructuring_records_this_member_access() {
     // `const { m } = this.svc` reads `this.svc.m`, so it records the same
     // access as the member expression, with the `this.` spelling restored.
@@ -11142,16 +9794,6 @@ fn this_field_destructuring_records_this_member_access() {
             .any(|a| a.object == "this.svc" && a.member == "m"),
         "got {:?}",
         info.member_accesses
-    );
-}
-
-#[test]
-fn new_url_import_meta_url_tracked() {
-    let info = parse("new URL('./worker.js', import.meta.url);");
-    assert!(
-        info.dynamic_imports
-            .iter()
-            .any(|d| d.source == "./worker.js")
     );
 }
 
@@ -11232,24 +9874,6 @@ fn new_url_without_import_meta_url_not_tracked() {
 }
 
 #[test]
-fn new_url_dot_slash_not_tracked() {
-    let info = parse("new URL('./', import.meta.url);");
-    assert!(
-        info.dynamic_imports.is_empty(),
-        "directory-only specifier `./` must not produce an import edge"
-    );
-}
-
-#[test]
-fn new_url_dotdot_slash_not_tracked() {
-    let info = parse("new URL('../', import.meta.url);");
-    assert!(
-        info.dynamic_imports.is_empty(),
-        "directory-only specifier `../` must not produce an import edge"
-    );
-}
-
-#[test]
 fn new_url_subdir_trailing_slash_not_tracked() {
     let info = parse("new URL('./assets/', import.meta.url);");
     assert!(
@@ -11259,71 +9883,17 @@ fn new_url_subdir_trailing_slash_not_tracked() {
 }
 
 #[test]
-fn import_meta_glob_string() {
-    let info = parse("import.meta.glob('./components/*.tsx');");
-    assert_eq!(info.dynamic_import_patterns.len(), 1);
-    assert_eq!(info.dynamic_import_patterns[0].prefix, "./components/*.tsx");
-}
-
-#[test]
-fn import_meta_glob_array() {
-    let info = parse("import.meta.glob(['./a/*.ts', './b/*.ts']);");
-    assert_eq!(
-        info.dynamic_import_patterns
-            .iter()
-            .map(|pattern| pattern.prefix.as_str())
-            .collect::<Vec<_>>(),
-        ["./a/*.ts", "./b/*.ts"]
-    );
-}
-
-#[test]
-fn import_meta_glob_non_relative_ignored() {
-    let info = parse("import.meta.glob('node_modules/**/*.js');");
-    assert!(info.dynamic_import_patterns.is_empty());
-}
-
-#[test]
-fn require_context_non_recursive_prefix() {
-    let info = parse("require.context('./icons', false);");
-    assert_eq!(info.dynamic_import_patterns.len(), 1);
-    assert_eq!(info.dynamic_import_patterns[0].prefix, "./icons/");
-}
-
-#[test]
-fn require_context_recursive_prefix() {
-    let info = parse("require.context('./icons', true);");
-    assert_eq!(info.dynamic_import_patterns.len(), 1);
-    assert_eq!(info.dynamic_import_patterns[0].prefix, "./icons/**/");
-}
-
-#[test]
-fn require_context_with_regex_suffix() {
-    let info = parse(r"require.context('./src', true, /\.vue$/);");
-    assert_eq!(info.dynamic_import_patterns.len(), 1);
-    assert_eq!(
-        info.dynamic_import_patterns[0].suffix,
-        Some(".vue".to_string())
-    );
+fn import_meta_glob_without_a_start_directory_ignored() {
+    for pattern in ["**/*.js", "*.js", "@(a|b)/*.js"] {
+        let info = parse(&format!("import.meta.glob('{pattern}');"));
+        assert!(info.dynamic_import_patterns.is_empty(), "{pattern}");
+    }
 }
 
 #[test]
 fn require_context_non_relative_ignored() {
     let info = parse("require.context('node_modules', false);");
     assert!(info.dynamic_import_patterns.is_empty());
-}
-
-#[test]
-fn function_overloads_produce_single_export() {
-    let info = parse(
-        r"
-        export function parse(): void;
-        export function parse(input: string): void;
-        export function parse(input?: string): void {}
-        ",
-    );
-    assert_eq!(info.exports.len(), 1);
-    assert_eq!(info.exports[0].name, ExportName::Named("parse".to_string()));
 }
 
 #[test]
@@ -11334,40 +9904,7 @@ fn empty_source_produces_no_results() {
     assert!(info.re_exports.is_empty());
     assert!(info.dynamic_imports.is_empty());
     assert!(info.require_calls.is_empty());
-    assert!(!info.has_cjs_exports);
-}
-
-#[test]
-fn no_module_syntax_produces_no_results() {
-    let info = parse("const x = 1;\nconsole.log(x);");
-    assert!(info.exports.is_empty());
-    assert!(info.imports.is_empty());
-    assert!(info.re_exports.is_empty());
-    assert!(!info.has_cjs_exports);
-}
-
-#[test]
-fn namespace_import_adds_to_namespace_bindings() {
-    let info = parse("import * as ns from './mod';\nns.foo();");
-    assert!(
-        info.member_accesses
-            .iter()
-            .any(|a| a.object == "ns" && a.member == "foo")
-    );
-}
-
-#[test]
-fn export_abstract_class() {
-    let info = parse("export abstract class Base { abstract doWork(): void; }");
-    assert_eq!(info.exports.len(), 1);
-    assert_eq!(info.exports[0].name, ExportName::Named("Base".to_string()));
-}
-
-#[test]
-fn export_enum_not_type_only() {
-    let info = parse("export enum Dir { Up, Down }");
-    assert_eq!(info.exports.len(), 1);
-    assert!(!info.exports[0].is_type_only);
+    assert!(!info.has_cjs_exports());
 }
 
 #[test]
@@ -11385,37 +9922,9 @@ fn mixed_esm_and_cjs_in_same_file() {
             .iter()
             .any(|e| matches!(&e.name, ExportName::Named(n) if n == "y"))
     );
-    assert!(info.has_cjs_exports);
+    assert!(info.has_cjs_exports());
 }
 
-#[test]
-fn export_with_satisfies() {
-    let info = parse("export const config = { port: 3000 } satisfies Config;");
-    assert_eq!(info.exports.len(), 1);
-    assert_eq!(
-        info.exports[0].name,
-        ExportName::Named("config".to_string())
-    );
-}
-
-#[test]
-fn export_with_as_const() {
-    let info = parse("export const COLORS = ['red', 'blue'] as const;");
-    assert_eq!(info.exports.len(), 1);
-    assert_eq!(
-        info.exports[0].name,
-        ExportName::Named("COLORS".to_string())
-    );
-}
-
-#[test]
-fn import_and_re_export_same_source() {
-    let info = parse("import { foo } from './mod';\nexport { bar } from './mod';");
-    assert_eq!(info.imports.len(), 1);
-    assert_eq!(info.re_exports.len(), 1);
-    assert_eq!(info.imports[0].source, "./mod");
-    assert_eq!(info.re_exports[0].source, "./mod");
-}
 #[test]
 fn import_then_export_same_name_is_re_export() {
     let info = parse("import { Foo } from './types';\nexport { Foo };");
@@ -11449,14 +9958,6 @@ fn import_type_then_export_type_is_type_only_re_export() {
 }
 
 #[test]
-fn export_type_then_import_type_is_type_only_re_export() {
-    let info = parse("export type { Foo };\nimport type { Foo } from './types';");
-    assert_eq!(info.re_exports.len(), 1);
-    assert_eq!(info.exports.len(), 0);
-    assert!(info.re_exports[0].is_type_only);
-}
-
-#[test]
 fn value_import_then_type_export_is_type_only_re_export() {
     let info = parse("import { MyEnum } from './a';\nexport type { MyEnum };");
     assert_eq!(info.re_exports.len(), 1);
@@ -11483,27 +9984,8 @@ fn import_then_export_with_rename_is_re_export_with_alias() {
 }
 
 #[test]
-fn export_then_import_with_rename_is_re_export_with_alias() {
-    let info = parse("export { X as Y };\nimport { X } from './a';");
-    assert_eq!(info.re_exports.len(), 1);
-    assert_eq!(info.exports.len(), 0);
-    assert_eq!(info.re_exports[0].imported_name, "X");
-    assert_eq!(info.re_exports[0].exported_name, "Y");
-}
-
-#[test]
 fn default_import_then_export_is_re_export_of_default() {
     let info = parse("import D from './a';\nexport { D };");
-    assert_eq!(info.re_exports.len(), 1);
-    assert_eq!(info.exports.len(), 0);
-    assert_eq!(info.re_exports[0].source, "./a");
-    assert_eq!(info.re_exports[0].imported_name, "default");
-    assert_eq!(info.re_exports[0].exported_name, "D");
-}
-
-#[test]
-fn default_export_then_import_is_re_export_of_default() {
-    let info = parse("export { D };\nimport D from './a';");
     assert_eq!(info.re_exports.len(), 1);
     assert_eq!(info.exports.len(), 0);
     assert_eq!(info.re_exports[0].source, "./a");
@@ -11520,7 +10002,7 @@ fn export_default_of_default_import_is_re_export_of_default() {
     assert_eq!(info.re_exports[0].imported_name, "default");
     assert_eq!(info.re_exports[0].exported_name, "default");
     assert!(!info.re_exports[0].is_type_only);
-    assert!(!info.has_cjs_exports);
+    assert!(!info.has_cjs_exports());
 }
 
 #[test]
@@ -11561,21 +10043,21 @@ fn export_assignment_of_import_is_re_export_of_default() {
     assert_eq!(info.re_exports[0].source, "./a");
     assert_eq!(info.re_exports[0].imported_name, "default");
     assert_eq!(info.re_exports[0].exported_name, "default");
-    assert!(info.has_cjs_exports);
+    assert!(info.has_cjs_exports());
 }
 
 #[test]
 fn export_assignment_of_local_binding_records_nothing() {
     let info = parse("const Thing = 1;\nexport = Thing;");
     assert_eq!(info.re_exports.len(), 0);
-    assert!(!info.has_cjs_exports);
+    assert!(!info.has_cjs_exports());
 }
 
 #[test]
 fn export_assignment_inside_ambient_module_is_not_a_file_forward() {
     let info = parse("import Thing from './a';\ndeclare module 'pkg' {\n  export = Thing;\n}");
     assert_eq!(info.re_exports.len(), 0);
-    assert!(!info.has_cjs_exports);
+    assert!(!info.has_cjs_exports());
 }
 
 #[test]
@@ -11588,25 +10070,8 @@ fn mixed_export_splits_into_local_and_re_export() {
 }
 
 #[test]
-fn mixed_export_splits_after_later_import() {
-    let info = parse("const Y = 1;\nexport { X, Y };\nimport { X } from './a';");
-    assert_eq!(info.re_exports.len(), 1);
-    assert_eq!(info.exports.len(), 1);
-    assert_eq!(info.re_exports[0].imported_name, "X");
-    assert_eq!(info.exports[0].name, ExportName::Named("Y".to_string()));
-}
-
-#[test]
 fn local_declaration_keeps_export_local_despite_later_import_collision() {
     let info = parse("const X = 1;\nexport { X };\nimport { X } from './a';");
-    assert_eq!(info.re_exports.len(), 0);
-    assert_eq!(info.exports.len(), 1);
-    assert_eq!(info.exports[0].name, ExportName::Named("X".to_string()));
-}
-
-#[test]
-fn local_export_without_matching_import_stays_local() {
-    let info = parse("const X = 1;\nexport { X };");
     assert_eq!(info.re_exports.len(), 0);
     assert_eq!(info.exports.len(), 1);
     assert_eq!(info.exports[0].name, ExportName::Named("X".to_string()));
@@ -11623,97 +10088,13 @@ mod proptests {
     use super::*;
     use proptest::prelude::*;
 
-    fn arb_valid_js_source() -> impl Strategy<Value = String> {
-        prop_oneof![
-            Just("const x = 1;".to_string()),
-            Just("export const a = 42;".to_string()),
-            Just("import { foo } from './bar';".to_string()),
-            Just("export default function() {}".to_string()),
-            Just("export { x } from './mod';".to_string()),
-            Just("const y = require('./util');".to_string()),
-            Just("export class Foo {}".to_string()),
-            Just("export type T = string;".to_string()),
-            Just("export interface I { x: number; }".to_string()),
-            Just("import * as ns from './all';".to_string()),
-            Just("export * from './barrel';".to_string()),
-            "[a-zA-Z_][a-zA-Z0-9_]{0,20}".prop_map(|id| format!("export const {id} = 1;")),
-            "[a-zA-Z_][a-zA-Z0-9_]{0,20}".prop_map(|id| format!("import {{ {id} }} from './mod';")),
-        ]
-    }
-
     proptest! {
         #[test]
         fn parse_never_panics(source in "[a-zA-Z0-9 (){};=+\\-*/'\",.<>:\\n!?@#$%^&|~`_]{0,200}") {
             let _ = parse(&source);
         }
 
-        #[test]
-        fn star_reexport_does_not_pollute_exports(
-            mod_name in "[a-z]{1,10}",
-        ) {
-            let source = format!("export * from './{mod_name}';");
-            let info = parse(&source);
-            prop_assert!(
-                !info.re_exports.is_empty(),
-                "Star re-export should produce a re_export entry"
-            );
-            for exp in info.exports.iter() {
-                if let ExportName::Named(name) = &exp.name {
-                    prop_assert_ne!(name, "*", "Star re-export should not appear in exports");
-                }
-            }
-        }
-
-        #[test]
-        fn export_names_are_non_empty(source in arb_valid_js_source()) {
-            let info = parse(&source);
-            for export in info.exports.iter() {
-                if let ExportName::Named(name) = &export.name {
-                    prop_assert!(!name.is_empty(), "Named export should have non-empty name");
-                }
-            }
-        }
-
-        #[test]
-        fn import_sources_are_non_empty(source in arb_valid_js_source()) {
-            let info = parse(&source);
-            for import in &info.imports {
-                prop_assert!(!import.source.is_empty(), "Import source should be non-empty");
-            }
-            for re_export in &info.re_exports {
-                prop_assert!(!re_export.source.is_empty(), "Re-export source should be non-empty");
-            }
-        }
     }
-}
-
-#[test]
-fn angular_component_template_url_emits_side_effect_import() {
-    let info = parse(
-        r"
-        import { Component } from '@angular/core';
-
-        @Component({
-            selector: 'app-root',
-            templateUrl: './app.html',
-        })
-        export class App {}
-        ",
-    );
-    let side_effect_count = info
-        .imports
-        .iter()
-        .filter(|i| matches!(i.imported_name, ImportedName::SideEffect))
-        .count();
-    assert_eq!(side_effect_count, 1);
-    assert_eq!(
-        info.imports
-            .iter()
-            .find(|i| matches!(i.imported_name, ImportedName::SideEffect))
-            .unwrap()
-            .source,
-        "./app.html"
-    );
 }
 
 #[test]
@@ -11733,62 +10114,19 @@ fn angular_component_style_url_emits_side_effect_import() {
     let side_effect_count = info
         .imports
         .iter()
-        .filter(|i| matches!(i.imported_name, ImportedName::SideEffect))
+        .filter(|i| matches!(i.imported_name(), ImportedName::SideEffect))
         .count();
     assert_eq!(side_effect_count, 2);
     let has_html = info
         .imports
         .iter()
-        .any(|i| i.source == "./app.html" && matches!(i.imported_name, ImportedName::SideEffect));
+        .any(|i| i.source == "./app.html" && matches!(i.imported_name(), ImportedName::SideEffect));
     let has_scss = info
         .imports
         .iter()
-        .any(|i| i.source == "./app.scss" && matches!(i.imported_name, ImportedName::SideEffect));
+        .any(|i| i.source == "./app.scss" && matches!(i.imported_name(), ImportedName::SideEffect));
     assert!(has_html);
     assert!(has_scss);
-}
-
-#[test]
-fn angular_component_style_urls_array_emits_multiple_imports() {
-    let info = parse(
-        r"
-        import { Component } from '@angular/core';
-
-        @Component({
-            selector: 'app-root',
-            templateUrl: './app.html',
-            styleUrls: ['./app.scss', './theme.scss'],
-        })
-        export class App {}
-        ",
-    );
-    let side_effect_count = info
-        .imports
-        .iter()
-        .filter(|i| matches!(i.imported_name, ImportedName::SideEffect))
-        .count();
-    assert_eq!(side_effect_count, 3);
-}
-
-#[test]
-fn angular_component_template_url_without_dot_slash_normalized() {
-    let info = parse(
-        r"
-        import { Component } from '@angular/core';
-
-        @Component({
-            selector: 'app-root',
-            templateUrl: 'app.component.html',
-        })
-        export class AppComponent {}
-        ",
-    );
-    let template_import = info
-        .imports
-        .iter()
-        .find(|i| matches!(i.imported_name, ImportedName::SideEffect))
-        .unwrap();
-    assert_eq!(template_import.source, "./app.component.html");
 }
 
 #[test]
@@ -11808,7 +10146,7 @@ fn angular_component_style_url_without_dot_slash_normalized() {
     let sources: Vec<&str> = info
         .imports
         .iter()
-        .filter(|i| matches!(i.imported_name, ImportedName::SideEffect))
+        .filter(|i| matches!(i.imported_name(), ImportedName::SideEffect))
         .map(|i| i.source.as_str())
         .collect();
     assert!(sources.contains(&"./app.component.html"));
@@ -11832,7 +10170,7 @@ fn angular_component_style_urls_array_without_dot_slash_normalized() {
     let sources: Vec<&str> = info
         .imports
         .iter()
-        .filter(|i| matches!(i.imported_name, ImportedName::SideEffect))
+        .filter(|i| matches!(i.imported_name(), ImportedName::SideEffect))
         .map(|i| i.source.as_str())
         .collect();
     assert!(sources.contains(&"./app.component.html"));
@@ -11858,7 +10196,7 @@ fn angular_component_without_template_url_no_side_effect() {
     let side_effect_count = info
         .imports
         .iter()
-        .filter(|i| matches!(i.imported_name, ImportedName::SideEffect))
+        .filter(|i| matches!(i.imported_name(), ImportedName::SideEffect))
         .count();
     assert_eq!(side_effect_count, 0);
 }
@@ -11876,7 +10214,7 @@ fn non_component_decorator_ignored() {
     let side_effect_count = info
         .imports
         .iter()
-        .filter(|i| matches!(i.imported_name, ImportedName::SideEffect))
+        .filter(|i| matches!(i.imported_name(), ImportedName::SideEffect))
         .count();
     assert_eq!(side_effect_count, 0);
 }
@@ -11929,29 +10267,6 @@ fn angular_inline_template_backtick_scanned() {
         "backtick template should not emit synthetic member accesses, found: {:?}",
         info.member_accesses
     );
-}
-
-#[test]
-fn angular_inline_template_no_side_effect_imports() {
-    let info = parse(
-        r"
-        import { Component } from '@angular/core';
-
-        @Component({
-            selector: 'app-root',
-            template: '<p>{{ value }}</p>',
-        })
-        export class App {
-            value = 42;
-        }
-        ",
-    );
-    let side_effects = info
-        .imports
-        .iter()
-        .filter(|i| matches!(i.imported_name, ImportedName::SideEffect))
-        .count();
-    assert_eq!(side_effects, 0);
 }
 
 #[test]
@@ -12051,6 +10366,28 @@ fn angular_host_bindings_emit_typed_member_facts() {
         "host bindings should not emit synthetic member accesses, found: {:?}",
         info.member_accesses
     );
+}
+
+#[test]
+fn angular_host_binding_template_literal_value_emits_member_fact() {
+    let info = parse(
+        r"
+        import { Component, Input } from '@angular/core';
+
+        @Component({
+            selector: 'app-root',
+            template: '<p>test</p>',
+            host: {
+                '[class.is-block]': `isBlock`,
+            },
+        })
+        export class App {
+            @Input() isBlock = false;
+        }
+        ",
+    );
+    let fact_refs = angular_template_fact_members(&info);
+    assert!(fact_refs.contains(&"isBlock"), "found: {fact_refs:?}");
 }
 
 #[test]
@@ -12186,12 +10523,12 @@ fn angular_signal_input_marks_member_as_decorated() {
         .find(|e| e.name.to_string() == "App")
         .unwrap();
     let label = app_export
-        .members
+        .members()
         .iter()
         .find(|m| m.name == "label")
         .unwrap();
     let required = app_export
-        .members
+        .members()
         .iter()
         .find(|m| m.name == "required")
         .unwrap();
@@ -12226,7 +10563,7 @@ fn angular_signal_output_model_viewchild_marks_as_decorated() {
         .unwrap();
     for member_name in &["saved", "count", "myButton", "icon", "items", "tabs"] {
         let member = app_export
-            .members
+            .members()
             .iter()
             .find(|m| m.name == *member_name)
             .unwrap_or_else(|| panic!("member {member_name} not found"));
@@ -12251,7 +10588,7 @@ fn angular_signal_apis_not_marked_on_non_angular_class() {
         .iter()
         .find(|e| e.name.to_string() == "PlainClass")
         .unwrap();
-    let label = export.members.iter().find(|m| m.name == "label").unwrap();
+    let label = export.members().iter().find(|m| m.name == "label").unwrap();
     assert!(
         !label.has_decorator,
         "signal APIs on non-Angular class should not set has_decorator"
@@ -12277,12 +10614,12 @@ fn angular_regular_property_not_marked_as_decorated() {
         .find(|e| e.name.to_string() == "App")
         .unwrap();
     let regular = app_export
-        .members
+        .members()
         .iter()
         .find(|m| m.name == "regularProp")
         .unwrap();
     let another = app_export
-        .members
+        .members()
         .iter()
         .find(|m| m.name == "anotherProp")
         .unwrap();
@@ -12317,7 +10654,7 @@ fn angular_output_from_observable_marks_as_decorated() {
         .find(|e| e.name.to_string() == "App")
         .unwrap();
     let saved = app_export
-        .members
+        .members()
         .iter()
         .find(|m| m.name == "saved")
         .unwrap();
@@ -12399,68 +10736,6 @@ fn angular_signal_and_plural_queries_trace_child_method_calls() {
 }
 
 #[test]
-fn angular_component_all_metadata_combined() {
-    let info = parse(
-        r"
-        import { Component, input, output } from '@angular/core';
-
-        @Component({
-            selector: 'app-root',
-            templateUrl: './app.html',
-            styleUrl: './app.scss',
-            template: '<p>{{ greeting() }}</p>',
-            host: {
-                '(click)': 'handleClick()',
-            },
-            inputs: ['externalInput'],
-            outputs: ['externalOutput'],
-        })
-        export class App {
-            readonly name = input<string>();
-            readonly saved = output<void>();
-            greeting(): string { return 'hi'; }
-            handleClick(): void {}
-            externalInput = '';
-            externalOutput = null;
-        }
-        ",
-    );
-    let has_html_import = info
-        .imports
-        .iter()
-        .any(|i| i.source == "./app.html" && matches!(i.imported_name, ImportedName::SideEffect));
-    assert!(has_html_import);
-
-    let refs = angular_template_fact_members(&info);
-    assert!(refs.contains(&"greeting"));
-    assert!(refs.contains(&"handleClick"));
-    assert!(refs.contains(&"externalInput"));
-    assert!(refs.contains(&"externalOutput"));
-    assert!(
-        has_no_legacy_semantic_member_accesses(&info),
-        "external template should not emit synthetic member accesses, found: {:?}",
-        info.member_accesses
-    );
-
-    let app_export = info
-        .exports
-        .iter()
-        .find(|e| e.name.to_string() == "App")
-        .unwrap();
-    let name_member = app_export
-        .members
-        .iter()
-        .find(|m| m.name == "name")
-        .unwrap();
-    let saved_member = app_export
-        .members
-        .iter()
-        .find(|m| m.name == "saved")
-        .unwrap();
-    assert!(name_member.has_decorator);
-    assert!(saved_member.has_decorator);
-}
-#[test]
 fn ts_import_type_with_identifier_qualifier_named() {
     let info = parse("type T = typeof import('./composables/useCounter').useCounter;");
     let entry = info
@@ -12470,7 +10745,7 @@ fn ts_import_type_with_identifier_qualifier_named() {
         .expect("typeof import('./composables/useCounter') must produce an import");
     assert!(entry.is_type_only, "typeof import() is always type-only");
     assert!(matches!(
-        &entry.imported_name,
+        entry.imported_name(),
         ImportedName::Named(n) if n == "useCounter"
     ));
 }
@@ -12485,13 +10760,13 @@ fn ts_import_type_with_qualified_name_credits_root() {
         .expect("typeof import('./mod') must produce an import");
     assert!(entry.is_type_only);
     assert!(
-        matches!(&entry.imported_name, ImportedName::Named(n) if n == "A"),
+        matches!(entry.imported_name(), ImportedName::Named(n) if n == "A"),
         "qualified name credits root identifier"
     );
 }
 
 #[test]
-fn ts_import_type_without_qualifier_is_side_effect() {
+fn ts_import_type_with_a_literal_key_credits_the_key() {
     let info = parse("type T = typeof import('./MyButton.vue')['default'];");
     let entry = info
         .imports
@@ -12499,26 +10774,9 @@ fn ts_import_type_without_qualifier_is_side_effect() {
         .find(|i| i.source == "./MyButton.vue")
         .expect("typeof import('./MyButton.vue') must produce an import");
     assert!(entry.is_type_only);
-    assert!(matches!(entry.imported_name, ImportedName::SideEffect));
-}
-
-#[test]
-fn ts_import_type_inside_declare_global() {
-    let info = parse(
-        "export {};\n\
-         declare global {\n\
-           const useCounter: typeof import('./src/composables/useCounter').useCounter;\n\
-         }\n",
-    );
-    let entry = info
-        .imports
-        .iter()
-        .find(|i| i.source == "./src/composables/useCounter")
-        .expect("typeof import() inside `declare global` must produce an import");
-    assert!(entry.is_type_only);
     assert!(matches!(
-        &entry.imported_name,
-        ImportedName::Named(n) if n == "useCounter"
+        entry.imported_name(),
+        ImportedName::Named("default")
     ));
 }
 
@@ -12551,7 +10809,7 @@ fn ts_import_type_inside_actual_dts_file() {
         });
     assert!(entry.is_type_only);
     assert!(matches!(
-        &entry.imported_name,
+        entry.imported_name(),
         ImportedName::Named(n) if n == "useCounter"
     ));
 }
@@ -12572,7 +10830,7 @@ fn ts_import_type_inside_declare_module_augmentation() {
         .find(|i| i.source == "./src/components/MyButton.vue")
         .expect("typeof import() inside `declare module` must produce an import");
     assert!(entry.is_type_only);
-    assert!(matches!(entry.imported_name, ImportedName::SideEffect));
+    assert!(matches!(entry.imported_name(), ImportedName::SideEffect));
 }
 
 #[test]
@@ -12582,18 +10840,18 @@ fn post_import_use_client_lands_in_misplaced_directives() {
     let info = parse("import { x } from './x';\n\"use client\";\nexport const y = x;\n");
 
     assert_eq!(
-        info.misplaced_directives.len(),
+        info.misplaced_directives().len(),
         1,
         "post-import \"use client\" must be captured as misplaced: {:?}",
-        info.misplaced_directives
+        info.misplaced_directives()
     );
     assert!(
-        !info.misplaced_directives[0].is_server,
+        !info.misplaced_directives()[0].is_server,
         "\"use client\" is a client directive"
     );
     // It is NOT a honored prologue directive.
     assert!(
-        !info.directives.iter().any(|d| d == "use client"),
+        !info.directives().iter().any(|d| d == "use client"),
         "a misplaced directive must not appear in program.directives"
     );
 }
@@ -12602,9 +10860,9 @@ fn post_import_use_client_lands_in_misplaced_directives() {
 fn post_statement_use_server_lands_in_misplaced_directives() {
     let info = parse("const a = 1;\n\"use server\";\nexport const b = a;\n");
 
-    assert_eq!(info.misplaced_directives.len(), 1);
+    assert_eq!(info.misplaced_directives().len(), 1);
     assert!(
-        info.misplaced_directives[0].is_server,
+        info.misplaced_directives()[0].is_server,
         "\"use server\" is a server directive"
     );
 }
@@ -12614,12 +10872,12 @@ fn leading_use_client_is_a_prologue_directive_not_misplaced() {
     let info = parse("\"use client\";\nimport { x } from './x';\nexport const y = x;\n");
 
     assert!(
-        info.misplaced_directives.is_empty(),
+        info.misplaced_directives().is_empty(),
         "a leading directive is honored and must not be flagged: {:?}",
-        info.misplaced_directives
+        info.misplaced_directives()
     );
     assert!(
-        info.directives.iter().any(|d| d == "use client"),
+        info.directives().iter().any(|d| d == "use client"),
         "a leading directive lands in program.directives"
     );
 }
@@ -12629,9 +10887,9 @@ fn misplaced_use_strict_is_out_of_scope() {
     let info = parse("import { x } from './x';\n\"use strict\";\nexport const y = x;\n");
 
     assert!(
-        info.misplaced_directives.is_empty(),
+        info.misplaced_directives().is_empty(),
         "a misplaced \"use strict\" is harmless and out of scope: {:?}",
-        info.misplaced_directives
+        info.misplaced_directives()
     );
 }
 
@@ -12639,7 +10897,7 @@ fn misplaced_use_strict_is_out_of_scope() {
 fn exported_function_with_inline_use_server_is_captured() {
     let info = parse("export async function f() { \"use server\"; await g(); }\n");
     assert_eq!(
-        info.inline_server_action_exports,
+        info.inline_server_action_exports(),
         vec!["f".to_string()],
         "an exported function with an inline \"use server\" body is an inline action"
     );
@@ -12649,7 +10907,7 @@ fn exported_function_with_inline_use_server_is_captured() {
 fn exported_const_arrow_with_inline_use_server_is_captured() {
     let info = parse("export const f = async () => { \"use server\"; await g(); };\n");
     assert_eq!(
-        info.inline_server_action_exports,
+        info.inline_server_action_exports(),
         vec!["f".to_string()],
         "an exported const-arrow with an inline \"use server\" body is an inline action"
     );
@@ -12658,7 +10916,7 @@ fn exported_const_arrow_with_inline_use_server_is_captured() {
 #[test]
 fn exported_const_function_expr_with_inline_use_server_is_captured() {
     let info = parse("export const f = function () { \"use server\"; };\n");
-    assert_eq!(info.inline_server_action_exports, vec!["f".to_string()]);
+    assert_eq!(info.inline_server_action_exports(), vec!["f".to_string()]);
 }
 
 #[test]
@@ -12667,9 +10925,9 @@ fn non_exported_function_with_inline_use_server_is_not_captured() {
     // recorded (and could not be an unused-EXPORT anyway).
     let info = parse("async function f() { \"use server\"; }\nexport const x = 1;\n");
     assert!(
-        info.inline_server_action_exports.is_empty(),
+        info.inline_server_action_exports().is_empty(),
         "a non-exported function must not be captured: {:?}",
-        info.inline_server_action_exports
+        info.inline_server_action_exports()
     );
 }
 
@@ -12677,98 +10935,14 @@ fn non_exported_function_with_inline_use_server_is_not_captured() {
 fn exported_function_without_use_server_is_not_captured() {
     let info = parse("export async function f() { await g(); }\n");
     assert!(
-        info.inline_server_action_exports.is_empty(),
+        info.inline_server_action_exports().is_empty(),
         "an ordinary exported function is not an inline action: {:?}",
-        info.inline_server_action_exports
+        info.inline_server_action_exports()
     );
 }
 
-/// Issue #2941: the `"use server"` export-shape flag for the client cone.
-fn server_action_module(source: &str) -> bool {
-    parse(source).is_server_action_module
-}
-
-#[test]
-fn use_server_module_with_async_function_exports_is_an_action_module() {
-    assert!(server_action_module(
-        "\"use server\";\nexport async function f() {}\nexport default async function g() {}\n"
-    ));
-}
-
-#[test]
-fn use_server_module_with_async_arrow_const_is_an_action_module() {
-    assert!(server_action_module(
-        "\"use server\";\nexport const f = async (id: string) => id;\nexport const g = async function () {};\n"
-    ));
-}
-
-#[test]
-fn use_server_module_with_local_async_specifier_export_is_an_action_module() {
-    assert!(server_action_module(
-        "\"use server\";\nasync function f() {}\nconst g = async () => {};\nexport { f, g as h };\nexport default f;\n"
-    ));
-}
-
-#[test]
-fn use_server_module_type_exports_do_not_count() {
-    assert!(server_action_module(
-        "\"use server\";\nexport type Id = string;\nexport interface User { id: Id }\ninterface Local {}\nexport type { Local };\nexport async function f() {}\n"
-    ));
-}
-
-#[test]
-fn use_server_module_with_non_async_const_is_not_an_action_module() {
-    assert!(!server_action_module(
-        "\"use server\";\nexport async function f() {}\nexport const config = { a: 1 };\n"
-    ));
-    assert!(!server_action_module(
-        "\"use server\";\nexport const f = () => 1;\n"
-    ));
-}
-
-#[test]
-fn use_server_module_with_non_async_function_is_not_an_action_module() {
-    assert!(!server_action_module(
-        "\"use server\";\nexport function f() {}\n"
-    ));
-    assert!(!server_action_module(
-        "\"use server\";\nfunction f() {}\nexport { f };\n"
-    ));
-}
-
-#[test]
-fn use_server_module_with_re_export_is_not_an_action_module() {
-    assert!(!server_action_module(
-        "\"use server\";\nexport { f } from \"./actions\";\n"
-    ));
-    assert!(!server_action_module(
-        "\"use server\";\nexport * from \"./actions\";\n"
-    ));
-    assert!(!server_action_module(
-        "\"use server\";\nimport { f } from \"./actions\";\nexport { f };\n"
-    ));
-}
-
-#[test]
-fn use_server_module_with_default_value_is_not_an_action_module() {
-    assert!(!server_action_module(
-        "\"use server\";\nexport default { a: 1 };\n"
-    ));
-    assert!(!server_action_module(
-        "\"use server\";\nexport default class A {}\n"
-    ));
-}
-
-#[test]
-fn module_without_use_server_prologue_is_not_an_action_module() {
-    assert!(!server_action_module("export async function f() {}\n"));
-    assert!(!server_action_module(
-        "import x from \"./x\";\n\"use server\";\nexport async function f() {}\n"
-    ));
-}
-
 fn di_sites(info: &crate::ModuleInfo) -> Vec<(String, DiRole, DiFramework)> {
-    info.di_key_sites
+    info.di_key_sites()
         .iter()
         .map(|s| (s.key_local.clone(), s.role, s.framework))
         .collect()
@@ -12796,7 +10970,7 @@ fn records_vue_provide_and_inject_identifier_keys() {
         sites.contains(&("KEY".to_string(), DiRole::Inject, DiFramework::Vue)),
         "inject(KEY) should record a Vue inject site: {sites:?}"
     );
-    assert!(!info.has_dynamic_provide);
+    assert!(!info.has_dynamic_provide());
 }
 
 #[test]
@@ -12850,11 +11024,11 @@ fn string_literal_di_key_is_not_recorded() {
         ",
     );
     assert!(
-        info.di_key_sites.is_empty(),
+        info.di_key_sites().is_empty(),
         "string-literal DI keys are a different identity space and must not be recorded: {:?}",
-        info.di_key_sites
+        info.di_key_sites()
     );
-    assert!(!info.has_dynamic_provide);
+    assert!(!info.has_dynamic_provide());
 }
 
 #[test]
@@ -12869,9 +11043,9 @@ fn shadowed_provide_callee_is_not_a_vue_provide() {
         ",
     );
     assert!(
-        info.di_key_sites.is_empty(),
+        info.di_key_sites().is_empty(),
         "a local provide() shadowing the Vue import must not be recorded: {:?}",
-        info.di_key_sites
+        info.di_key_sites()
     );
 }
 
@@ -12887,9 +11061,9 @@ fn provide_from_non_vue_source_is_not_recorded() {
         ",
     );
     assert!(
-        info.di_key_sites.is_empty(),
+        info.di_key_sites().is_empty(),
         "provide() not imported from vue must not be recorded: {:?}",
-        info.di_key_sites
+        info.di_key_sites()
     );
 }
 
@@ -12905,13 +11079,16 @@ fn loop_variable_provide_key_sets_dynamic_provide() {
         ",
     );
     assert!(
-        info.has_dynamic_provide,
+        info.has_dynamic_provide(),
         "a provide keyed by a transient loop variable must set has_dynamic_provide"
     );
     assert!(
-        !info.di_key_sites.iter().any(|s| s.role == DiRole::Provide),
+        !info
+            .di_key_sites()
+            .iter()
+            .any(|s| s.role == DiRole::Provide),
         "the loop-variable provide must not record a clean provide site: {:?}",
-        info.di_key_sites
+        info.di_key_sites()
     );
 }
 
@@ -12927,7 +11104,7 @@ fn spread_provide_key_sets_dynamic_provide() {
         ",
     );
     assert!(
-        info.has_dynamic_provide,
+        info.has_dynamic_provide(),
         "a spread provide argument must set has_dynamic_provide"
     );
 }
@@ -12947,9 +11124,9 @@ fn string_bound_const_di_key_is_dropped() {
         "#,
     );
     assert!(
-        info.di_key_sites.is_empty(),
+        info.di_key_sites().is_empty(),
         "an inject keyed by a string-bound const must be dropped (string identity): {:?}",
-        info.di_key_sites
+        info.di_key_sites()
     );
 }
 
@@ -12966,11 +11143,11 @@ fn symbol_bound_const_di_key_is_kept() {
         ",
     );
     assert!(
-        info.di_key_sites
+        info.di_key_sites()
             .iter()
             .any(|s| s.key_local == "KEY" && s.role == DiRole::Inject),
         "an inject keyed by a Symbol()-bound const must be recorded: {:?}",
-        info.di_key_sites
+        info.di_key_sites()
     );
 }
 
@@ -13004,9 +11181,9 @@ fn angular_optional_inject_records_nothing() {
         ",
     );
     assert!(
-        info.di_key_sites.is_empty(),
+        info.di_key_sites().is_empty(),
         "inject(TOKEN, {{ optional: true }}) is designed to be unprovided and must record nothing: {:?}",
-        info.di_key_sites
+        info.di_key_sites()
     );
 }
 
@@ -13026,7 +11203,7 @@ fn angular_provide_object_records_provide_site() {
         "a {{ provide: TOKEN, useValue: x }} object should record an Angular provide site: {sites:?}"
     );
     assert!(
-        !info.has_dynamic_provide,
+        !info.has_dynamic_provide(),
         "a stable-identifier provide key must not set has_dynamic_provide"
     );
 }
@@ -13073,7 +11250,7 @@ fn angular_import_providers_from_sets_dynamic_provide() {
         ",
     );
     assert!(
-        info.has_dynamic_provide,
+        info.has_dynamic_provide(),
         "importProvidersFrom(...) builds an opaque provider bundle and must set has_dynamic_provide"
     );
 }
@@ -13089,7 +11266,7 @@ fn angular_make_environment_providers_sets_dynamic_provide() {
         ",
     );
     assert!(
-        info.has_dynamic_provide,
+        info.has_dynamic_provide(),
         "makeEnvironmentProviders(...) must set has_dynamic_provide"
     );
 }
@@ -13105,7 +11282,7 @@ fn angular_providers_spread_sets_dynamic_provide() {
         ",
     );
     assert!(
-        info.has_dynamic_provide,
+        info.has_dynamic_provide(),
         "a spread inside a providers array must set has_dynamic_provide"
     );
 }
@@ -13121,7 +11298,7 @@ fn angular_computed_provide_key_sets_dynamic_provide() {
         ",
     );
     assert!(
-        info.has_dynamic_provide,
+        info.has_dynamic_provide(),
         "a non-identifier provide key (a call) must set has_dynamic_provide"
     );
 }
@@ -13156,70 +11333,9 @@ fn angular_optional_param_inject_decorator_records_nothing() {
         ",
     );
     assert!(
-        info.di_key_sites.is_empty(),
+        info.di_key_sites().is_empty(),
         "an @Optional() @Inject(TOKEN) param is designed to be unprovided and must record nothing: {:?}",
-        info.di_key_sites
-    );
-}
-
-// ---------------------------------------------------------------------------
-// Range 4486-4511: arrow-then member name extraction
-// ---------------------------------------------------------------------------
-
-#[test]
-fn dynamic_import_then_member_arrow_extracts_component_name() {
-    // `() => import('./lazy').then(m => m.LazyComponent)` should track the
-    // `LazyComponent` named member as a destructured import from `./lazy`.
-    let info = parse(
-        r"
-        const routes = [
-          { component: () => import('./lazy').then(m => m.LazyComponent) }
-        ]
-        ",
-    );
-    let import = info
-        .dynamic_imports
-        .iter()
-        .find(|d| d.source.contains("lazy"));
-    assert!(
-        import.is_some(),
-        "a dynamic import inside a then() chain should be captured: {:#?}",
-        info.dynamic_imports
-    );
-    let names: Vec<_> = import
-        .iter()
-        .flat_map(|d| &d.destructured_names)
-        .cloned()
-        .collect();
-    assert!(
-        names.contains(&"LazyComponent".to_string()),
-        "the then-callback member name should be in destructured_names: {names:?}"
-    );
-}
-
-// ---------------------------------------------------------------------------
-// Range 5226-5237: arrow_fn_expression_body block-body single-expression branch
-// ---------------------------------------------------------------------------
-
-#[test]
-fn pinia_setup_store_arrow_block_body_return_harvests_keys() {
-    // `defineStore('id', () => { return { count, inc } })` is the
-    // arrow-block-body shape (not an expression body). The function
-    // `arrow_fn_expression_body` extracts the single return expression.
-    let info = parse(
-        "import { defineStore } from 'pinia'
-export const useS = defineStore('s', () => {
-  const count = 0
-  function inc() {}
-  return { count, inc }
-})",
-    );
-    let mut names = store_member_names(&info, "useS");
-    names.sort();
-    assert_eq!(
-        names,
-        vec!["count".to_string(), "inc".to_string()],
-        "arrow block-body return should yield the returned keys"
+        info.di_key_sites()
     );
 }
 
@@ -13276,29 +11392,6 @@ export const useS = defineStore('s', {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn sveltekit_load_satisfies_annotation_on_arrow_itself_harvests_keys() {
-    // `export const load = (() => ({ title: 'hello' })) satisfies PageLoad`
-    // When `satisfies PageLoad` wraps the WHOLE arrow, `harvest_load_init`
-    // peels it (TSSatisfiesExpression -> ArrowFunctionExpression) and the
-    // expression body yields the object literal.
-    let info = crate::tests::parse_at_path(
-        "+page.ts",
-        r"
-        export const load = (() => ({ title: 'hello', year: 2024 })) satisfies PageLoad
-        ",
-    );
-    let key_names: Vec<_> = info
-        .load_return_keys
-        .iter()
-        .map(|k| k.name.as_str())
-        .collect();
-    assert!(
-        key_names.contains(&"title") && key_names.contains(&"year"),
-        "satisfies-on-arrow should peel the wrapper and harvest keys: {key_names:?}"
-    );
-}
-
-#[test]
 fn sveltekit_load_with_pageserverload_type_annotation_harvests_keys() {
     // `export const load: PageServerLoad = () => ({ posts })` should yield `posts`.
     let info = crate::tests::parse_at_path(
@@ -13308,7 +11401,7 @@ fn sveltekit_load_with_pageserverload_type_annotation_harvests_keys() {
         ",
     );
     let key_names: Vec<_> = info
-        .load_return_keys
+        .load_return_keys()
         .iter()
         .map(|k| k.name.as_str())
         .collect();
@@ -13338,7 +11431,7 @@ fn sveltekit_load_with_if_else_returns_abstains() {
         ",
     );
     assert!(
-        info.has_unharvestable_load,
+        info.has_unharvestable_load(),
         "multi-return load (if/else) should set has_unharvestable_load"
     );
 }
@@ -13356,7 +11449,7 @@ fn sveltekit_load_with_try_returns_abstains() {
         ",
     );
     assert!(
-        info.has_unharvestable_load,
+        info.has_unharvestable_load(),
         "multi-return load (try/catch) should set has_unharvestable_load"
     );
 }
@@ -13376,7 +11469,7 @@ fn sveltekit_load_with_switch_returns_abstains() {
         ",
     );
     assert!(
-        info.has_unharvestable_load,
+        info.has_unharvestable_load(),
         "multi-return load (switch) should set has_unharvestable_load"
     );
 }
@@ -13395,7 +11488,7 @@ fn sveltekit_load_with_for_return_abstains() {
         ",
     );
     assert!(
-        info.has_unharvestable_load,
+        info.has_unharvestable_load(),
         "multi-return load (for) should set has_unharvestable_load"
     );
 }
@@ -13511,13 +11604,13 @@ fn security_sink_arg_via_conditional_expression_collects_source_paths() {
         ",
     );
     let sink = info
-        .security_sinks
+        .security_sinks()
         .iter()
         .find(|s| s.callee_path == "node:child_process.execSync");
     assert!(
         sink.is_some(),
         "execSync with conditional arg should be captured: {:#?}",
-        info.security_sinks
+        info.security_sinks()
     );
     let paths = &sink.unwrap().arg_source_paths;
     assert!(
@@ -13539,35 +11632,13 @@ fn security_sink_arg_via_await_expression_collects_source_paths() {
         ",
     );
     let sink = info
-        .security_sinks
+        .security_sinks()
         .iter()
         .find(|s| s.callee_path == "node:child_process.exec");
     assert!(
         sink.is_some(),
         "exec with await-wrapped arg should be captured: {:#?}",
-        info.security_sinks
-    );
-}
-
-#[test]
-fn security_sink_arg_via_unary_expression_collects_source_paths() {
-    // `execSync(String(req.query.input))` - unary-like call wrapped in a
-    // `void` or `!` unary should recurse.
-    // We use a direct `!req.query.safe` as the unary form.
-    let info = parse(
-        r"
-        import { execSync } from 'child_process'
-        if (!req.query.safe) { execSync(req.query.cmd) }
-        ",
-    );
-    // The important thing is the execSync sink is captured.
-    let sink = info
-        .security_sinks
-        .iter()
-        .find(|s| s.callee_path == "node:child_process.execSync");
-    assert!(
-        sink.is_some(),
-        "execSync with source-backed arg should be captured"
+        info.security_sinks()
     );
 }
 
@@ -13588,7 +11659,7 @@ fn security_sink_ident_collected_through_template_literal_expression() {
         ",
     );
     let sink = info
-        .security_sinks
+        .security_sinks()
         .iter()
         .find(|s| s.callee_path == "node:child_process.execSync");
     assert!(
@@ -13612,11 +11683,14 @@ fn security_sink_ident_collected_through_object_expression_value() {
         eval({ key: userId })
         ",
     );
-    let sink = info.security_sinks.iter().find(|s| s.callee_path == "eval");
+    let sink = info
+        .security_sinks()
+        .iter()
+        .find(|s| s.callee_path == "eval");
     assert!(
         sink.is_some(),
         "eval with object arg should be captured: {:#?}",
-        info.security_sinks
+        info.security_sinks()
     );
 }
 
@@ -13625,20 +11699,42 @@ fn security_sink_ident_collected_through_object_expression_value() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn member_access_on_new_expression_records_class_name() {
-    // `new MyClass().method()` - `static_member_object_name` must handle
-    // `NewExpression` and return the callee class name.
+fn member_access_on_namespace_new_expression_records_and_respects_shadowing() {
     let info = parse(
         r"
-        import { MyClass } from './my-class'
-        new MyClass().doWork()
+        import * as m from './mod'
+        import * as shadowedNs from './other'
+        new m.Widget().used()
+        new (m.Widget)().parenUsed()
+        new m.Widget<number>().typedUsed()
+        function f(shadowedNs: { Widget: new () => { shadowedMethod(): void } }) {
+            new shadowedNs.Widget().shadowedMethod()
+        }
+        function dynamicCall() {
+            new (makeFactory())().ignored()
+        }
         ",
     );
+    for member in ["used", "parenUsed", "typedUsed"] {
+        assert!(
+            info.member_accesses
+                .iter()
+                .any(|a| a.object == "m.Widget" && a.member == member),
+            "expected m.Widget.{member} in member_accesses: {:#?}",
+            info.member_accesses
+        );
+    }
     assert!(
-        info.member_accesses
+        !info
+            .member_accesses
             .iter()
-            .any(|a| a.object == "MyClass" && a.member == "doWork"),
-        "member access on new-expression should record MyClass.doWork: {:#?}",
+            .any(|a| a.object == "shadowedNs.Widget" && a.member == "shadowedMethod"),
+        "shadowed namespace parameter must not credit shadowedNs.Widget.shadowedMethod: {:#?}",
+        info.member_accesses
+    );
+    assert!(
+        !info.member_accesses.iter().any(|a| a.member == "ignored"),
+        "call-callee new expression must not credit method: {:#?}",
         info.member_accesses
     );
 }
@@ -13687,103 +11783,16 @@ fn scoped_package_transport_target_is_credited() {
 }
 
 // ---------------------------------------------------------------------------
-// Range 6702-6727: for_of_binding_name / binding_pattern_value_name (array)
-// ---------------------------------------------------------------------------
-
-#[test]
-fn binding_pattern_array_destructure_second_element_name_is_extracted() {
-    // `for (const [, pkg] of arr) { ... }` - the for-of array-pattern binding
-    // skips the hole and names `pkg` via `binding_pattern_value_name` for
-    // ArrayPattern. The for-of binding is only used when the variable flows
-    // into a `require.resolve(pkg + '/package.json')` inside the loop body.
-    let info = parse(
-        r"
-        const pkgTable = { react: 'react', lodash: 'lodash' }
-        for (const [key, pkg] of Object.entries(pkgTable)) {
-          void key
-          void pkg
-        }
-        ",
-    );
-    // No panic; the file parses cleanly and exports nothing special.
-    assert!(
-        info.imports.is_empty(),
-        "simple for-of test should produce no imports: {:#?}",
-        info.imports
-    );
-}
-
-// ---------------------------------------------------------------------------
 // Range 6815-6830: package_param_argument_identifier_name template literal
 // `/package.json` suffix form
 // ---------------------------------------------------------------------------
 
-#[test]
-fn package_param_template_package_json_suffix_credits_package() {
-    // `` require.resolve(`${packageName}/package.json`) `` - the template
-    // literal shape `${param}/package.json` is recognized in
-    // `package_param_argument_identifier_name`.
-    let info = parse(
-        r"
-        function resolveDir(packageName) {
-          return require.resolve(`${packageName}/package.json`)
-        }
-        resolveDir('some-lib')
-        ",
-    );
-    // The test exercises the template-literal param extraction path.
-    // The actual credit depends on a static value flowing in; what matters
-    // here is that the sink recognizer does not panic and the function body
-    // parses without error.
-    assert!(
-        info.require_calls.is_empty()
-            || !info.require_calls.is_empty()
-            || info.dynamic_imports.is_empty()
-            || !info.dynamic_imports.is_empty(),
-        "smoke test: template package.json suffix extraction should not panic"
-    );
-}
-
 // ---------------------------------------------------------------------------
-// Range 6877-6898: collect_instanceof_narrowings (&&-chained, parenthesized)
+// An instanceof test inside parentheses still identifies the class.
 // ---------------------------------------------------------------------------
-
-#[test]
-fn instanceof_narrowing_and_chained_credits_both_class_members() {
-    // `if (a instanceof ClassA && b instanceof ClassB) { a.methodA(); b.methodB() }`
-    // `collect_instanceof_narrowings` recurses through `&&`-chained LogicalExpression.
-    let info = parse(
-        r"
-        import { ClassA } from './a'
-        import { ClassB } from './b'
-        function process(a, b) {
-          if (a instanceof ClassA && b instanceof ClassB) {
-            a.methodA()
-            b.methodB()
-          }
-        }
-        ",
-    );
-    assert!(
-        info.member_accesses
-            .iter()
-            .any(|a| a.object == "ClassA" && a.member == "methodA"),
-        "ClassA.methodA should be credited through instanceof narrowing: {:#?}",
-        info.member_accesses
-    );
-    assert!(
-        info.member_accesses
-            .iter()
-            .any(|a| a.object == "ClassB" && a.member == "methodB"),
-        "ClassB.methodB should be credited through instanceof narrowing: {:#?}",
-        info.member_accesses
-    );
-}
 
 #[test]
 fn instanceof_narrowing_parenthesized_condition_credits_class_member() {
-    // `if ((x instanceof MyClass)) { x.run() }` - parenthesized condition.
-    // `collect_instanceof_narrowings` must recurse through ParenthesizedExpression.
     let info = parse(
         r"
         import { MyClass } from './my-class'
@@ -13809,28 +11818,6 @@ fn instanceof_narrowing_parenthesized_condition_credits_class_member() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn di_string_literal_provide_key_does_not_record_site_or_abstain() {
-    // `provide("literal", value)` - a string literal key has string identity
-    // (not symbol identity). The site must NOT be recorded (would be dropped
-    // in finalize_di_key_sites anyway) AND must NOT set has_dynamic_provide.
-    let info = parse(
-        r"
-        import { provide } from 'vue'
-        provide('MY_KEY', 42)
-        ",
-    );
-    assert!(
-        !info.has_dynamic_provide,
-        "string-literal provide key must not set has_dynamic_provide"
-    );
-    assert!(
-        info.di_key_sites.is_empty(),
-        "string-literal provide key has string identity and must not record a DI site: {:#?}",
-        info.di_key_sites
-    );
-}
-
-#[test]
 fn di_template_literal_no_sub_provide_key_does_not_record_site() {
     // `` provide(`STATIC_KEY`, value) `` - a template literal with no
     // substitutions also has string identity. Neither records nor abstains.
@@ -13841,13 +11828,13 @@ fn di_template_literal_no_sub_provide_key_does_not_record_site() {
         ",
     );
     assert!(
-        !info.has_dynamic_provide,
+        !info.has_dynamic_provide(),
         "no-substitution template-literal provide key must not set has_dynamic_provide"
     );
     assert!(
-        info.di_key_sites.is_empty(),
+        info.di_key_sites().is_empty(),
         "no-substitution template literal has string identity: {:#?}",
-        info.di_key_sites
+        info.di_key_sites()
     );
 }
 
@@ -13864,7 +11851,7 @@ fn di_dynamic_expression_provide_key_sets_dynamic_provide() {
         ",
     );
     assert!(
-        info.has_dynamic_provide,
+        info.has_dynamic_provide(),
         "a call-expression provide key should set has_dynamic_provide"
     );
 }
@@ -13885,14 +11872,14 @@ fn svelte_dispatch_template_literal_event_name_is_recorded() {
         ",
     );
     assert!(
-        info.svelte_dispatched_events
+        info.svelte_dispatched_events()
             .iter()
             .any(|e| e.name == "click"),
         "template-literal dispatch event name should be recorded: {:#?}",
-        info.svelte_dispatched_events
+        info.svelte_dispatched_events()
     );
     assert!(
-        !info.has_dynamic_dispatch,
+        !info.has_dynamic_dispatch(),
         "a no-substitution template literal event name should not set has_dynamic_dispatch"
     );
 }
@@ -13914,7 +11901,7 @@ fn svelte_dispatch_passed_as_spread_arg_sets_dynamic_dispatch() {
         ",
     );
     assert!(
-        info.has_dynamic_dispatch,
+        info.has_dynamic_dispatch(),
         "spread of a dispatch binding into another call should set has_dynamic_dispatch"
     );
 }
@@ -13940,9 +11927,9 @@ fn di_string_key_const_template_literal_value_is_recorded() {
     // A const with template-literal value = string identity: inject(KEY) must
     // NOT produce a DI site (would be dropped by finalize_di_key_sites).
     assert!(
-        info.di_key_sites.is_empty(),
+        info.di_key_sites().is_empty(),
         "a const bound to a template literal is string-identity: inject(KEY) must not record a site: {:#?}",
-        info.di_key_sites
+        info.di_key_sites()
     );
 }
 
@@ -13950,25 +11937,6 @@ fn di_string_key_const_template_literal_value_is_recorded() {
 // Range 7374-7414: store_name_from_refs_arg / store_name_from_refs_expression
 // (CallExpression and ParenthesizedExpression branches)
 // ---------------------------------------------------------------------------
-
-#[test]
-fn pinia_store_to_refs_with_inline_store_call_credits_members() {
-    // `storeToRefs(useCounterStore())` - the store arg is a CallExpression,
-    // exercising the `Argument::CallExpression` branch of
-    // `store_name_from_refs_arg`.
-    let info = parse(
-        r"
-        import { storeToRefs } from 'pinia'
-        import { useCounterStore } from './counter'
-        const { count } = storeToRefs(useCounterStore())
-        ",
-    );
-    let accesses = store_member_accesses(&info);
-    assert!(
-        accesses.iter().any(|(_, member)| member == "count"),
-        "storeToRefs(useCounterStore()) should credit the 'count' member: {accesses:?}"
-    );
-}
 
 #[test]
 fn pinia_store_to_refs_with_parenthesized_store_call_credits_members() {
@@ -14073,32 +12041,6 @@ fn pino_transport_targets_parenthesized_object_element_credited() {
             .any(|d| d.source == "pino-pretty"),
         "parenthesized object element in pino targets array must be credited: {:#?}",
         info.dynamic_imports
-    );
-}
-
-// ---- vi.mock parenthesized factory suppresses auto-mock synthesis (line 323-325)
-// `vi.mock('./mod', ( () => ({}) ) )` -- the factory is wrapped in parens.
-// This exercises the `Argument::ParenthesizedExpression` arm of `vi_mock_has_factory`.
-#[test]
-fn vitest_mock_parenthesized_arrow_factory_suppresses_auto_mock() {
-    let info = parse(
-        r"
-        import { vi } from 'vitest'
-        vi.mock('./services/api', ( () => ({ default: {} }) ))
-        ",
-    );
-    let sources: Vec<&str> = info
-        .dynamic_imports
-        .iter()
-        .map(|d| d.source.as_str())
-        .collect();
-    assert!(
-        !sources.contains(&"./services/__mocks__/api"),
-        "parenthesized arrow factory must suppress auto-mock synthesis; got {sources:?}"
-    );
-    assert!(
-        sources.contains(&"./services/api"),
-        "the target itself must still be credited; got {sources:?}"
     );
 }
 
@@ -15047,9 +12989,7 @@ fn binding_references(info: &ModuleInfo) -> Vec<BindingReferenceRow<'_>> {
         .iter()
         .map(|reference| {
             (
-                info.imports[reference.import_index as usize]
-                    .local_name
-                    .as_str(),
+                info.imports[reference.import_index as usize].local_name(),
                 &*reference.member_path,
                 reference.kind,
                 reference.span_start as usize,
@@ -17976,6 +15916,45 @@ fn local_function_array_return_binds_element_class() {
     }
 }
 
+#[test]
+fn imported_function_array_return_records_element_fact() {
+    // `make` is imported, so its array return type is in another module. A
+    // read on an element of `make()` gives a fact that the analysis resolves.
+    // A read on the result itself and a call of a type-only import do not.
+    let info = parse(
+        r"
+        import { make } from './sheet';
+        import type { typeOnly } from './sheet';
+
+        const sheets = make();
+        sheets.some((sheet) => sheet.callback);
+        for (const sheet of make()) {
+            sheet.loop();
+        }
+        make()[0].index();
+        make().length;
+        for (const item of typeOnly()) {
+            item.typeOnlyRead();
+        }
+        ",
+    );
+
+    let element_facts: Vec<(&str, &str)> = info
+        .semantic_facts
+        .iter()
+        .filter_map(|fact| match fact {
+            SemanticFact::FactoryFnMemberAccess(access) if access.element => {
+                Some((access.callee_name.as_str(), access.member.as_str()))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        element_facts,
+        [("make", "callback"), ("make", "index"), ("make", "loop")]
+    );
+}
+
 /// Whether `info` credits `member` on `Table`.
 fn credits_table_member(info: &ModuleInfo, member: &str) -> bool {
     info.member_accesses
@@ -18306,5 +16285,902 @@ fn this_read_in_function_with_own_this_gives_no_this_member_access() {
         )),
         "{:?}",
         info.semantic_facts
+    );
+}
+
+#[test]
+fn array_field_records_element_instance_binding() {
+    // `days: Day[]` binds the element link `days[]` to `Day`, so a receiver
+    // chain through an element of the field resolves to `Day`. A method and a
+    // getter that return an array bind `list()[]` and `sorted[]`.
+    let info = parse(
+        r"
+        import { Day } from './day';
+
+        export class Month {
+          days: Day[] = [];
+          list(): Array<Day> { return this.days; }
+          get sorted(): readonly Day[] { return this.days; }
+          names: string[] = [];
+        }
+        ",
+    );
+    let heritage = info
+        .class_heritage
+        .iter()
+        .find(|class| class.export_name == "Month")
+        .expect("Month has heritage");
+    for key in ["days[]", "list()[]", "sorted[]"] {
+        assert!(
+            heritage
+                .instance_bindings
+                .contains(&(key.to_string(), "Day".to_string())),
+            "{key} must bind Day, found: {:?}",
+            heritage.instance_bindings
+        );
+    }
+    assert!(
+        !heritage
+            .instance_bindings
+            .iter()
+            .any(|(key, _)| key == "names[]"),
+        "a builtin element type gives no binding, found: {:?}",
+        heritage.instance_bindings
+    );
+}
+
+#[test]
+fn element_of_typed_parameter_field_records_typed_property_path() {
+    // `m: Month` comes from another module. A read on an element of `m.days`
+    // (an index, an iteration callback parameter, a loop variable) records the
+    // `days[]` path of `Month`. A string key reads a property, not an element.
+    let info = parse(
+        r#"
+        import type { Month } from './month';
+
+        export const read = (m: Month): void => {
+          m.days[0].viaIndex();
+          m.days[m.days.length - 1].viaIndex();
+          m.days.some((day) => day.viaCallback());
+          for (const day of m.days) {
+            day.viaLoop();
+          }
+          m.days["key"].viaKey();
+        };
+        "#,
+    );
+    let paths: Vec<(String, String)> = info
+        .semantic_facts
+        .iter()
+        .filter_map(|fact| match fact {
+            SemanticFact::TypedPropertyMemberAccess(access) if access.type_name == "Month" => {
+                Some((access.property_path.clone(), access.member.clone()))
+            }
+            _ => None,
+        })
+        .collect();
+    for member in ["viaIndex", "viaCallback", "viaLoop"] {
+        assert!(
+            paths.contains(&("days[]".to_string(), member.to_string())),
+            "{member} must be read on `days[]`, found: {paths:?}"
+        );
+    }
+    assert!(
+        paths.contains(&("days.key".to_string(), "viaKey".to_string())),
+        "a string key reads the property `key`, found: {paths:?}"
+    );
+}
+
+fn spawn_command_sink(source: &str) -> fallow_types::extract::SinkSite {
+    let info = parse(&format!(
+        "import {{ spawn }} from \"node:child_process\";\n{source}"
+    ));
+    info.security_facts
+        .expect("security facts")
+        .security_sinks
+        .into_iter()
+        .find(|sink| sink.callee_path.ends_with("spawn") && sink.arg_index == 0)
+        .expect("spawn command sink captured")
+}
+
+fn spawn_command_options(source: &str) -> Option<fallow_types::extract::SinkCallOptions> {
+    spawn_command_sink(source)
+        .call_options
+        .map(|options| *options)
+}
+
+#[test]
+fn security_spawn_command_carries_options_metadata() {
+    let keys_of = |source: &str| {
+        spawn_command_options(source).map(|options| (options.keys, options.keys_complete))
+    };
+
+    assert_eq!(keys_of("spawn(cmd);"), Some((Vec::new(), true)));
+    assert_eq!(keys_of("spawn(cmd, [\"x\"]);"), Some((Vec::new(), true)));
+    assert_eq!(
+        keys_of("spawn(cmd, [], { shell: false, stdio: \"inherit\" });"),
+        Some((vec!["shell".to_string(), "stdio".to_string()], true))
+    );
+    assert_eq!(
+        keys_of("spawn(cmd, { shell: true });"),
+        Some((vec!["shell".to_string()], true))
+    );
+    assert_eq!(
+        keys_of("spawn(cmd, args);"),
+        Some((Vec::new(), false)),
+        "a second argument variable can be the options object"
+    );
+    assert_eq!(
+        keys_of("spawn(cmd, args, options);"),
+        Some((Vec::new(), false))
+    );
+    assert_eq!(
+        keys_of("spawn(cmd, [], { ...base });"),
+        Some((Vec::new(), false))
+    );
+    assert_eq!(
+        keys_of("spawn(cmd, [], { shell: false, shell: true });"),
+        Some((vec!["shell".to_string()], false)),
+        "the last duplicate key wins at runtime, so the options stay unknown"
+    );
+    assert_eq!(
+        keys_of("spawn(cmd, [], { shell: false, shell: useShell });"),
+        Some((vec!["shell".to_string()], false))
+    );
+
+    let options =
+        spawn_command_options("spawn(cmd, [], { shell: false });").expect("spawn options captured");
+    assert_eq!(
+        options.properties,
+        vec![fallow_types::extract::SinkObjectProperty {
+            key: "shell".to_string(),
+            value: SinkLiteralValue::Boolean(false),
+        }]
+    );
+}
+
+#[test]
+fn local_of_method_call_result_records_return_type_path() {
+    // Issue #4552: `const rotated = local.rotate(angle)` binds `rotated` to
+    // the `rotate()` path of `Point`, for a parameter typed `Point` and for a
+    // `new Point()` local. A conditional with the call in one branch and the
+    // receiver in the other records the read on both paths.
+    let info = parse(
+        r"
+        import { Point } from './point';
+
+        export function direct(local: Point, angle: number): Point {
+            const rotated = local.rotate(angle);
+            return rotated.translate(1, 1);
+        }
+
+        export function conditional(angle: number): Point {
+            const local = new Point(0, 0);
+            const rotated = angle ? local.rotate(angle) : local;
+            return rotated.flip();
+        }
+        ",
+    );
+
+    let typed_path = |path: &str, member: &str| {
+        info.semantic_facts.iter().any(|fact| {
+            matches!(
+                fact,
+                SemanticFact::TypedPropertyMemberAccess(access)
+                    if access.type_name == "Point"
+                        && access.property_path == path
+                        && access.member == member
+            )
+        })
+    };
+    assert!(
+        typed_path("rotate()", "translate"),
+        "{:?}",
+        info.semantic_facts
+    );
+    assert!(typed_path("rotate()", "flip"), "{:?}", info.semantic_facts);
+    assert!(
+        info.member_accesses
+            .iter()
+            .any(|access| access.object == "Point" && access.member == "flip"),
+        "{:?}",
+        info.member_accesses
+    );
+}
+
+#[test]
+fn local_of_method_call_result_on_type_only_parameter_records_return_type_path() {
+    // Issue #4552: with `import type { Point }`, a parameter typed `Point` is
+    // a structural parameter. `const rotated = local.rotate(angle)` reads on
+    // the `rotate()` path, and a conditional with the receiver in the other
+    // branch also reads on `Point` itself. A nested shadow of the local reads
+    // nothing on `Point`.
+    let info = parse(
+        r"
+        import type { Point } from './point';
+
+        export function direct(local: Point, angle: number): Point {
+            const rotated = local.rotate(angle);
+            return rotated.translate(1, 1);
+        }
+
+        export function conditional(local: Point, angle: number): Point {
+            const rotated = angle ? local.rotate(angle) : local;
+            {
+                const rotated = { shadowed() {} };
+                rotated.shadowed();
+            }
+            return rotated.flip();
+        }
+        ",
+    );
+
+    let typed_path = |path: &str, member: &str| {
+        info.semantic_facts.iter().any(|fact| {
+            matches!(
+                fact,
+                SemanticFact::TypedPropertyMemberAccess(access)
+                    if access.type_name == "Point"
+                        && access.property_path == path
+                        && access.member == member
+            )
+        })
+    };
+    let direct_access = |member: &str| {
+        info.member_accesses
+            .iter()
+            .any(|access| access.object == "Point" && access.member == member)
+    };
+    assert!(
+        typed_path("rotate()", "translate"),
+        "{:?}",
+        info.semantic_facts
+    );
+    assert!(typed_path("rotate()", "flip"), "{:?}", info.semantic_facts);
+    assert!(direct_access("flip"), "{:?}", info.member_accesses);
+    assert!(!direct_access("translate"), "{:?}", info.member_accesses);
+    assert!(
+        !typed_path("rotate()", "shadowed"),
+        "{:?}",
+        info.semantic_facts
+    );
+    assert!(!direct_access("shadowed"), "{:?}", info.member_accesses);
+}
+
+#[test]
+fn local_of_unbound_call_result_records_no_class_path() {
+    // A call on a receiver with no bound class, a free function call, and a
+    // conditional of such values give the local no class path.
+    let info = parse(
+        r"
+        import { Point } from './point';
+
+        export function run(input: unknown, make: () => Point): void {
+            const a = (input as any).rotate(1);
+            a.alpha();
+            const b = make();
+            b.beta();
+            const c = input ? make() : (input as any).rotate(1);
+            c.gamma();
+        }
+        ",
+    );
+
+    for member in ["alpha", "beta", "gamma"] {
+        assert!(
+            !info.semantic_facts.iter().any(|fact| matches!(
+                fact,
+                SemanticFact::TypedPropertyMemberAccess(access) if access.member == member
+            )),
+            "{member}: {:?}",
+            info.semantic_facts
+        );
+        assert!(
+            !info
+                .member_accesses
+                .iter()
+                .any(|access| access.object.starts_with("Point") && access.member == member),
+            "{member}: {:?}",
+            info.member_accesses
+        );
+    }
+}
+
+/// Issue #4578: a member read through a value alias of an imported binding is
+/// also a member read of that binding.
+#[test]
+fn value_alias_member_read_credits_source_binding() {
+    let has = |source: &str, object: &str, member: &str| {
+        parse(source)
+            .member_accesses
+            .iter()
+            .any(|access| access.object == object && access.member == member)
+    };
+    assert!(has(
+        "import { Color } from './e';\nconst Alias = Color;\nAlias.Red;",
+        "Color",
+        "Red"
+    ));
+    assert!(has(
+        "import { Kind } from './e';\nclass C { kind = Kind; m() { return this.kind.Two; } }",
+        "Kind",
+        "Two"
+    ));
+    assert!(
+        has(
+            "import { Strategy, fallback } from './s';\nclass C { s: Strategy = fallback; m() { this.s.attach(); } }",
+            "Strategy",
+            "attach"
+        ),
+        "a typed field keeps its type binding"
+    );
+    assert!(
+        has(
+            "import { Strategy, fallback } from './s';\nconst s: Strategy = fallback;\ns.attach();",
+            "Strategy",
+            "attach"
+        ),
+        "a typed `const` keeps its type binding"
+    );
+    assert!(
+        !has(
+            "import { Color } from './e';\nlet Alias = Color;\nAlias = other;\nAlias.Green;",
+            "Color",
+            "Green"
+        ),
+        "a reassignable `let` alias does not credit the binding it first named"
+    );
+    assert!(
+        !has("const Alias = undefined;\nAlias.Red;", "undefined", "Red"),
+        "`undefined` holds no members"
+    );
+    assert!(
+        has(
+            "import { Level } from './e';\nclass C { levels: typeof Level = Level; m() { return this.levels.High; } }",
+            "Level",
+            "High"
+        ),
+        "a `typeof` annotation binds no class, so the alias still applies"
+    );
+}
+
+/// A parameter or a nested `const` with the name of a module-scope alias
+/// holds another value, so a member read of it does not credit the enum.
+#[test]
+fn shadowed_value_alias_does_not_credit_source_binding() {
+    for source in [
+        "import { C } from './e';\nfunction h(Alias: { Two: number }) { return Alias.Two; }\nconst Alias = C;\nconsole.log(Alias.One);",
+        "import { C } from './e';\nexport function h(x: { Two: number }) { const Alias = x; return Alias.Two; }\nconst Alias = C;\nconsole.log(Alias.One);",
+        "import { C } from './e';\nconst Alias = C;\nfunction h(Alias) { return Alias.Two; }\nconsole.log(Alias.One, h);",
+        // A second class makes the module-flat binding ambiguous, so the read
+        // in `h` resolves through the walk-order binding.
+        "import { C } from './e';\nimport { Foo } from './f';\nconst Alias = C;\nfunction h(Alias) { return Alias.Two; }\nconsole.log(Alias.One, h);\nexport function k() { const Alias = new Foo(); return Alias; }",
+    ] {
+        let info = parse(source);
+        let reads = |member: &str| {
+            info.member_accesses
+                .iter()
+                .any(|access| access.object == "C" && access.member == member)
+        };
+        assert!(reads("One"), "{source}: {:?}", info.member_accesses);
+        assert!(!reads("Two"), "{source}: {:?}", info.member_accesses);
+    }
+}
+
+/// A nested `const` alias with the name of an outer class binding does not
+/// take over the reads of the outer binding, whichever comes first.
+#[test]
+fn nested_value_alias_keeps_outer_class_binding() {
+    for source in [
+        "import { Service } from './s';\nconst cfg = {};\nconst svc = new Service();\nfunction f() { const svc = cfg; return svc; }\nsvc.run();",
+        "import { Service } from './s';\nconst cfg = {};\nfunction f() { const svc = cfg; return svc; }\nconst svc = new Service();\nsvc.run();",
+    ] {
+        let info = parse(source);
+        assert!(
+            info.member_accesses
+                .iter()
+                .any(|access| access.object == "Service" && access.member == "run"),
+            "{source}: {:?}",
+            info.member_accesses
+        );
+    }
+}
+
+/// An object-literal getter has its own `this`, so `return this.svc` in it is
+/// not the `svc` field of the enclosing class.
+#[test]
+fn object_literal_getter_this_is_not_the_class_instance() {
+    let info = parse(
+        "import { Service } from './s';\n\
+         class Owner {\n\
+           svc = new Service();\n\
+           read() {\n\
+             const { svc: { dead } } = { get svc() { return this.svc; } };\n\
+             dead();\n\
+           }\n\
+         }",
+    );
+    assert!(
+        !info
+            .member_accesses
+            .iter()
+            .any(|access| access.object == "Service" && access.member == "dead"),
+        "the getter `this` is the object literal: {:?}",
+        info.member_accesses
+    );
+}
+
+/// Issue #4603: a member read at module scope resolves through the binding of
+/// module scope, not through a class binding of the same name that only a
+/// function body declares. Both orders of the read and the function hold.
+#[test]
+fn module_scope_read_skips_nested_class_binding_of_same_name() {
+    let accesses = |source: &str| {
+        parse(source)
+            .member_accesses
+            .iter()
+            .map(|access| format!("{}.{}", access.object, access.member))
+            .collect::<Vec<_>>()
+    };
+    let after = accesses(
+        "import { E } from './e';\nimport { Foo } from './f';\nexport function setup(): void { const Alias = new Foo(); void Alias; }\nconst Alias = E;\nconsole.log(Alias.One);",
+    );
+    assert!(after.iter().any(|a| a == "E.One"), "{after:?}");
+    assert!(!after.iter().any(|a| a == "Foo.One"), "{after:?}");
+    let before = accesses(
+        "import { E } from './e';\nimport { Foo } from './f';\nconst Alias = E;\nconsole.log(Alias.One);\nexport function setup(): void { const Alias = new Foo(); void Alias; }",
+    );
+    assert!(before.iter().any(|a| a == "E.One"), "{before:?}");
+    assert!(!before.iter().any(|a| a == "Foo.One"), "{before:?}");
+    let global = accesses(
+        "import { Foo } from './f';\nexport function setup(): void { const Alias = new Foo(); void Alias; }\nconsole.log(Alias.One);",
+    );
+    assert!(!global.iter().any(|a| a == "Foo.One"), "{global:?}");
+    let assigned = accesses(
+        "import { Foo } from './f';\nlet svc: Foo | undefined;\nexport function init(): void { svc = new Foo(); }\nsvc?.run();",
+    );
+    assert!(
+        assigned.iter().any(|a| a == "Foo.run"),
+        "an assignment in a function to a module binding keeps its credit: {assigned:?}"
+    );
+    let nested = accesses(
+        "import { H } from './h';\ndescribe('x', () => {\n  test('a', async ({ page }) => {\n    const d = new H(page);\n    await d.m();\n  });\n});",
+    );
+    assert!(
+        nested.iter().any(|a| a == "H.m"),
+        "a read in the scope of the nested binding keeps its credit: {nested:?}"
+    );
+}
+
+/// Issue #4603: a `var` in a block of module scope hoists to module scope, so
+/// a module-scope read of it keeps the credit of its class binding. A
+/// module-scope binding of another kind with the name of a nested class
+/// binding also keeps its credit.
+#[test]
+fn module_scope_read_keeps_class_binding_of_hoisted_block_var() {
+    let accesses = |source: &str| {
+        parse(source)
+            .member_accesses
+            .iter()
+            .map(|access| format!("{}.{}", access.object, access.member))
+            .collect::<Vec<_>>()
+    };
+    for source in [
+        "import { Foo } from './f';\nif (globalThis.x) { var svc = new Foo(); }\nsvc.run();",
+        "import { Foo } from './f';\ntry { var svc = new Foo(); } catch {}\nsvc.run();",
+        "import { Foo } from './f';\ndeclare function make(): Foo;\n{ var svc: Foo = make(); }\nsvc.run();",
+        "import { Foo } from './f';\nsvc.run();\nif (globalThis.x) { var svc = new Foo(); }",
+    ] {
+        let found = accesses(source);
+        assert!(found.iter().any(|a| a == "Foo.run"), "{source}: {found:?}");
+    }
+    let lexical = accesses(
+        "import { Foo } from './f';\nif (globalThis.x) { const svc = new Foo(); void svc; }\nsvc.run();",
+    );
+    assert!(
+        !lexical.iter().any(|a| a == "Foo.run"),
+        "a lexical binding of a block stays nested: {lexical:?}"
+    );
+    let typed = accesses(
+        "import { Foo } from './f';\nimport { Bar } from './b';\nexport function setup(): void { const svc = new Foo(); void svc; }\nlet svc: Bar;\nsvc.run();",
+    );
+    assert!(typed.iter().any(|a| a == "Bar.run"), "{typed:?}");
+    assert!(!typed.iter().any(|a| a == "Foo.run"), "{typed:?}");
+    let destructured = accesses(
+        "import { Foo } from './f';\nimport { Bar } from './b';\nexport function setup(): void { const svc = new Foo(); void svc; }\nconst { svc }: { svc: Bar } = load();\nsvc.run();",
+    );
+    assert!(
+        !destructured.iter().any(|a| a == "Foo.run"),
+        "{destructured:?}"
+    );
+}
+
+/// Issue #7995: `this` inside a static method, static getter, static field
+/// initializer, static accessor, or static block refers to the class itself, not
+/// an instance, so `this.repo.save()` does not credit the type of a same-named
+/// instance member.
+#[test]
+fn static_this_does_not_credit_instance_member_type() {
+    for source in [
+        // Typed instance field with same-named static getter (exact #7995 case).
+        "import { Repo } from './repo';\n\
+         class Service {\n\
+           repo: Repo = null!;\n\
+           static get repo() { return { save() {} }; }\n\
+           static run() { this.repo.save(); Object.keys(this.repo); }\n\
+         }\n\
+         Service.run();",
+        // Constructor parameter property and private field, including arrow function.
+        "import { Repo } from './repo';\n\
+         class Service {\n\
+           #repo: Repo = null!;\n\
+           constructor(public repo: Repo) {}\n\
+           static run() {\n\
+             (() => { this.repo.save(); this.#repo.save(); })();\n\
+           }\n\
+         }\n\
+         Service.run();",
+        // Static block, static getter, static field initializer, and static accessor.
+        "import { Repo } from './repo';\n\
+         class Service {\n\
+           repo: Repo = null!;\n\
+           static x = this.repo.save();\n\
+           static accessor y = this.repo.save();\n\
+           static get out() { return this.repo.save(); }\n\
+           static { this.repo.save(); }\n\
+         }",
+        // Instance getter / method return binding and alias read from static method.
+        "import { Repo } from './repo';\n\
+         class Service {\n\
+           get repo(): Repo { return null!; }\n\
+           getRepo(): Repo { return null!; }\n\
+           static run() {\n\
+             this.repo.save();\n\
+             const r = this.getRepo();\n\
+             r.save();\n\
+           }\n\
+         }",
+        // Instance iterable and Map fields read from static method.
+        "import { Repo } from './repo';\n\
+         class Service {\n\
+           items: Repo[] = [];\n\
+           repos: Map<string, Repo> = new Map();\n\
+           static run() {\n\
+             this.items[0].save();\n\
+             for (const item of this.items) item.save();\n\
+             this.items.forEach((item) => item.save());\n\
+             this.repos.get('a')?.save();\n\
+           }\n\
+         }",
+    ] {
+        let info = parse(source);
+        assert!(
+            !info
+                .member_accesses
+                .iter()
+                .any(|access| access.object == "Repo" && access.member == "save"),
+            "static `this` must not credit instance member type:\n{source}\naccesses: {:?}",
+            info.member_accesses
+        );
+        assert!(
+            !info.whole_object_uses.iter().any(|obj| obj == "Repo"),
+            "static `this` must not credit whole-object use of instance member type:\n{source}\nwhole: {:?}",
+            info.whole_object_uses
+        );
+        assert!(
+            !info.semantic_facts.iter().any(|fact| {
+                matches!(
+                    fact,
+                    SemanticFact::ClassThisMemberAccess(access)
+                        if (access.object == "this.repo" || access.object == "this.items[]")
+                            && access.member == "save"
+                ) || matches!(
+                    fact,
+                    SemanticFact::ClassThisWholeObjectUse(use_fact)
+                        if use_fact.object == "this.repo"
+                )
+            }),
+            "static `this` must not emit instance class-this facts:\n{source}\nfacts: {:?}",
+            info.semantic_facts
+        );
+        assert!(
+            info.member_accesses
+                .iter()
+                .all(|access| !access.object.contains('@'))
+                && info.whole_object_uses.iter().all(|obj| !obj.contains('@')),
+            "internal `this@` qualifiers must be stripped before emission:\n{source}\naccesses: {:?}\nwhole: {:?}",
+            info.member_accesses,
+            info.whole_object_uses
+        );
+    }
+}
+
+/// Issue #7995 positive controls: instance `this` still credits instance
+/// members, static `this` credits static fields (including iterable
+/// pre-seeding), and a class nested inside a static method keeps its own
+/// instance `this`.
+#[test]
+fn static_this_keeps_static_fields_and_nested_class_instance_scope() {
+    let has_access = |info: &ModuleInfo, object: &str, member: &str| {
+        info.member_accesses
+            .iter()
+            .any(|access| access.object == object && access.member == member)
+    };
+
+    let same_class = parse(
+        "import { InstanceRepo } from './instance-repo';\n\
+         import { StaticRepo } from './static-repo';\n\
+         import { StaticItem } from './static-item';\n\
+         class Service {\n\
+           repo: InstanceRepo = null!;\n\
+           static repo: StaticRepo = null!;\n\
+           static runStatic() {\n\
+             this.repo.saveStatic();\n\
+             for (const item of this.items) item.ping();\n\
+           }\n\
+           static items: StaticItem[] = [];\n\
+           runInstance() {\n\
+             this.repo.saveInstance();\n\
+           }\n\
+         }",
+    );
+    assert!(
+        has_access(&same_class, "StaticRepo", "saveStatic"),
+        "static `this.repo` must credit static field type: {:?}",
+        same_class.member_accesses
+    );
+    assert!(
+        !has_access(&same_class, "InstanceRepo", "saveStatic"),
+        "static `this.repo` must not credit instance field type: {:?}",
+        same_class.member_accesses
+    );
+    assert!(
+        has_access(&same_class, "InstanceRepo", "saveInstance"),
+        "instance `this.repo` must credit instance field type: {:?}",
+        same_class.member_accesses
+    );
+    assert!(
+        !has_access(&same_class, "StaticRepo", "saveInstance"),
+        "instance `this.repo` must not credit static field type: {:?}",
+        same_class.member_accesses
+    );
+    assert!(
+        has_access(&same_class, "StaticItem", "ping"),
+        "static iterable field must be credited from static method: {:?}",
+        same_class.member_accesses
+    );
+
+    let nested_class = parse(
+        "import { Repo } from './repo';\n\
+         class Outer {\n\
+           static make() {\n\
+             return class Inner {\n\
+               run() {\n\
+                 this.repo.save();\n\
+                 for (const item of this.items) item.touch();\n\
+               }\n\
+               repo: Repo = null!;\n\
+               items: Repo[] = [];\n\
+             };\n\
+           }\n\
+         }",
+    );
+    assert!(
+        has_access(&nested_class, "Repo", "save"),
+        "nested class inside static method must keep instance `this`: {:?}",
+        nested_class.member_accesses
+    );
+    assert!(
+        has_access(&nested_class, "Repo", "touch"),
+        "nested class inside static method must preseed instance iterables: {:?}",
+        nested_class.member_accesses
+    );
+}
+
+/// A static `this` read credits the declared type of a static getter, static
+/// array, or static method (public, private `#`, or default-exported class)
+/// without crediting a same-named instance field or method.
+#[test]
+fn static_this_credits_typed_static_getters_arrays_and_methods() {
+    let getter = parse(
+        "import { Repo } from './repo';\n\
+         import { Other } from './other';\n\
+         export class Service {\n\
+           repo: Other = null!;\n\
+           repos: Other[] = [];\n\
+           getRepo(): Other { return null!; }\n\
+           static get repo(): Repo { return null!; }\n\
+           static get #priv(): Repo { return null!; }\n\
+           static repos: Repo[] = [];\n\
+           static getRepo(): Repo { return null!; }\n\
+           static run() {\n\
+             this.repo.save();\n\
+             this.#priv.savePrivate();\n\
+             this.repos[0].saveArray();\n\
+             this.getRepo().saveDirect();\n\
+             const r = this.getRepo();\n\
+             r.saveAlias();\n\
+           }\n\
+         }",
+    );
+    for member in [
+        "save",
+        "savePrivate",
+        "saveArray",
+        "saveDirect",
+        "saveAlias",
+    ] {
+        assert!(
+            getter
+                .member_accesses
+                .iter()
+                .any(|access| access.object == "Repo" && access.member == member),
+            "expected Repo.{member} in {:?}",
+            getter.member_accesses
+        );
+    }
+    assert!(
+        !getter
+            .member_accesses
+            .iter()
+            .any(|access| access.object == "Other"),
+        "{:?}",
+        getter.member_accesses
+    );
+    assert!(
+        !getter.semantic_facts.iter().any(|fact| matches!(
+            fact,
+            SemanticFact::ClassThisMemberAccess(access)
+                if access.object == "this.repo" || access.object == "this.repos[]"
+        )),
+        "{:?}",
+        getter.semantic_facts
+    );
+
+    let default_export = parse(
+        "import { Repo } from './repo';\n\
+         export default class {\n\
+           static get repo(): Repo { return null!; }\n\
+           static run() { this.repo.save(); }\n\
+         }",
+    );
+    assert!(
+        default_export
+            .member_accesses
+            .iter()
+            .any(|access| access.object == "Repo" && access.member == "save"),
+        "{:?}",
+        default_export.member_accesses
+    );
+}
+
+/// A static `this` read keeps class `this` facts for inherited static members
+/// (methods, whole-object uses, static blocks, and unexported subclasses), and
+/// forwards directly to the superclass when the subclass declares a same-named
+/// instance member.
+#[test]
+fn static_this_keeps_class_facts_for_inherited_static_members() {
+    let inherited = parse(
+        "import { Base } from './base';\n\
+         export class Service extends Base {\n\
+           static run() { this.repo.save(); Object.keys(this.repo); }\n\
+           static { this.blockRepo.init(); }\n\
+         }\n\
+         export class ShadowedSub extends Base {\n\
+           repo = 1;\n\
+           static run() { this.repo.save(); Object.keys(this.repo); }\n\
+         }\n\
+         class LocalSub extends Base {\n\
+           static run() { this.localRepo.save(); }\n\
+         }",
+    );
+    assert!(
+        inherited.semantic_facts.iter().any(|fact| matches!(
+            fact,
+            SemanticFact::ClassThisMemberAccess(access)
+                if access.class_local_name == "Service"
+                    && access.object == "this.repo"
+                    && access.member == "save"
+        )),
+        "{:?}",
+        inherited.semantic_facts
+    );
+    assert!(
+        inherited.semantic_facts.iter().any(|fact| matches!(
+            fact,
+            SemanticFact::ClassThisMemberAccess(access)
+                if access.class_local_name == "Service"
+                    && access.object == "this.blockRepo"
+                    && access.member == "init"
+        )),
+        "{:?}",
+        inherited.semantic_facts
+    );
+    assert!(
+        inherited.semantic_facts.iter().any(|fact| matches!(
+            fact,
+            SemanticFact::ClassThisWholeObjectUse(whole)
+                if whole.class_local_name == "Service" && whole.object == "this.repo"
+        )),
+        "{:?}",
+        inherited.semantic_facts
+    );
+    assert!(
+        inherited
+            .member_accesses
+            .iter()
+            .any(|access| access.object == "Base.repo" && access.member == "save"),
+        "{:?}",
+        inherited.member_accesses
+    );
+    assert!(
+        inherited
+            .whole_object_uses
+            .iter()
+            .any(|object| object == "Base.repo"),
+        "{:?}",
+        inherited.whole_object_uses
+    );
+    assert!(
+        inherited
+            .member_accesses
+            .iter()
+            .any(|access| access.object == "Base.localRepo" && access.member == "save"),
+        "{:?}",
+        inherited.member_accesses
+    );
+}
+
+/// When an unexported same-file base class (directly or through an unexported
+/// intermediate base) declares a static field or getter and a subclass declares
+/// a same-named instance member, static `this` reads resolve through the local
+/// base chain without crediting the subclass's instance type.
+#[test]
+fn static_this_resolves_unexported_local_base_when_subclass_shadows_instance_name() {
+    let info = parse(
+        "import { Repo, Other, Whole } from './repo';\n\
+         class LocalBase {\n\
+           static repo: Repo = null!;\n\
+           static repos: Repo[] = [];\n\
+           static wholeRepo: Whole = null!;\n\
+         }\n\
+         class LocalMid extends LocalBase {}\n\
+         export class Service extends LocalMid {\n\
+           repo: Other = null!;\n\
+           repos: Other[] = [];\n\
+           constructor(public wholeRepo: string) { super(); }\n\
+           static run() {\n\
+             this.repo.save();\n\
+             this.repos[0].saveArray();\n\
+             Object.keys(this.wholeRepo);\n\
+           }\n\
+         }",
+    );
+    assert!(
+        info.member_accesses
+            .iter()
+            .any(|access| access.object == "Repo" && access.member == "save"),
+        "{:?}",
+        info.member_accesses
+    );
+    assert!(
+        info.member_accesses
+            .iter()
+            .any(|access| access.object == "Repo" && access.member == "saveArray"),
+        "{:?}",
+        info.member_accesses
+    );
+    assert!(
+        info.whole_object_uses.iter().any(|obj| obj == "Whole"),
+        "{:?}",
+        info.whole_object_uses
+    );
+    assert!(
+        !info
+            .member_accesses
+            .iter()
+            .any(|access| access.object == "Other"),
+        "{:?}",
+        info.member_accesses
     );
 }

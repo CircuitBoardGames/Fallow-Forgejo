@@ -36,6 +36,7 @@ jobs:
     runs-on: ubuntu-26.04
     timeout-minutes: 5
     permissions:
+      actions: read
       contents: read
     outputs:
       main-full: ${{ steps.policy.outputs.main-full }}
@@ -45,11 +46,13 @@ jobs:
           fetch-depth: 0
           filter: blob:none
           persist-credentials: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '26'
       - name: Decide whether coverage is required
         id: policy
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
         run: node scripts/ci-change-policy.mjs
 
   coverage:
@@ -57,6 +60,8 @@ jobs:
     needs: changes
     if: always() && !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.main-full != 'false')
     runs-on: ubuntu-26.04
+    # The job takes about 23 minutes without a Rust cache.
+    timeout-minutes: 60
     permissions:
       contents: read
     outputs:
@@ -71,7 +76,7 @@ jobs:
         uses: ./.github/actions/setup-rust
 
       - name: Set up Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '26'
 
@@ -79,19 +84,73 @@ jobs:
         run: npm ci --prefix tools/type-aware-sidecar --no-audit --no-fund --ignore-scripts
 
       - name: Install cargo-llvm-cov
-        uses: taiki-e/install-action@68a389c788b2cd04016ce8c80ee23b80d2ab3d68 # v2.88.1
+        uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2.91.6
         with:
           tool: cargo-llvm-cov
 
       - name: Build CLI binary for e2e tests
-        run: cargo build -p fallow-cli
+        run: |
+          echo "Disk space before CLI build:"
+          df -h "$GITHUB_WORKSPACE"
+          cargo build -p fallow-cli
+          echo "Disk space after CLI build:"
+          df -h "$GITHUB_WORKSPACE"
+
+      # The MCP tests sign a private installation of both executables.
+      # Building the unit test harness for a binary does not build the executable.
+      - name: Build extensions for the MCP tests
+        run: cargo build --locked --workspace --bin fallow-connect --bin fallow-coverage
 
       - name: Run tests with coverage
         env:
           FALLOW_BIN: ${{ github.workspace }}/target/debug/fallow
+          # Pool raw profiles in 8 files per binary signature instead of one file per PID.
+          # Without pooling, spawned test processes exhaust runner disk space.
+          LLVM_PROFILE_FILE_NAME: fallow-%8m.profraw
         run: |
           mkdir -p coverage
-          cargo llvm-cov --workspace --lcov --output-path coverage/lcov.info
+          echo "Disk space before coverage run:"
+          df -h "$GITHUB_WORKSPACE"
+
+          min_avail_file=$(mktemp)
+          cleanup_disk_monitor() {
+            status=$?
+            if [ -n "${disk_mon_pid:-}" ]; then
+              kill "$disk_mon_pid" 2>/dev/null || true
+              wait "$disk_mon_pid" 2>/dev/null || true
+            fi
+            echo "Disk space after coverage run:"
+            df -h "$GITHUB_WORKSPACE" || true
+            if [ -s "$min_avail_file" ]; then
+              awk 'NR == 1 || $1 < min { min = $1 } END { if (NR > 0) printf "Minimum free disk space during coverage run: %.2f GiB\n", min / 1048576 }' "$min_avail_file" || true
+            fi
+            rm -f "$min_avail_file" || true
+            if [ -d target/llvm-cov-target ]; then
+              find target/llvm-cov-target -maxdepth 1 -name '*.profraw' -exec du -k {} + 2>/dev/null | \
+                awk '{sum += $1; count += 1} END { if (count > 0) printf "Raw profile files: %d (%.1f MiB total)\n", count, sum / 1024 }' || true
+            fi
+            return "$status"
+          }
+          trap cleanup_disk_monitor EXIT
+
+          (
+            sleep_pid=""
+            trap 'if [ -n "$sleep_pid" ]; then kill "$sleep_pid" 2>/dev/null || true; fi; exit 0' TERM
+            while true; do
+              df -Pk "$GITHUB_WORKSPACE" | awk 'NR==2 {print $4}' >> "$min_avail_file" 2>/dev/null || true
+              sleep 15 &
+              sleep_pid=$!
+              wait "$sleep_pid" 2>/dev/null || true
+            done
+          ) </dev/null >/dev/null 2>&1 &
+          disk_mon_pid=$!
+
+          # The MCP tests look for the extensions next to their own binary.
+          # The clean step removes them, so it runs before the copy.
+          cargo llvm-cov clean --workspace
+          mkdir -p target/llvm-cov-target/debug
+          cp target/debug/fallow-connect target/debug/fallow-coverage target/llvm-cov-target/debug/
+          cargo llvm-cov --no-clean --workspace --lcov --output-path coverage/lcov.info
 
       - name: Compute coverage
         id: compute
@@ -137,8 +196,8 @@ jobs:
     needs: coverage
     if: >-
       needs.coverage.result == 'success' &&
-      ((github.event_name == 'push' && github.ref == 'refs/heads/main') ||
-      github.event_name == 'workflow_dispatch')
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-26.04
     permissions:
       contents: write

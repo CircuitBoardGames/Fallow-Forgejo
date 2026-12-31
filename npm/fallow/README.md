@@ -1,11 +1,11 @@
 # fallow
 
-**Codebase intelligence for TypeScript and JavaScript.**
+**Keep TypeScript and JavaScript codebases clean without reading every line.**
 
-One binary finds unused code, circular dependencies, duplication, complexity hotspots, boundary violations, and design-system styling drift. Fallow Cloud optionally adds production coverage: which functions run in production. Default static analysis is deterministic and uses no AI. It needs no TypeScript compiler or Node.js runtime. Reports have typed output contracts and traceable explanations.
+One command catches dead code, duplication, architecture rule violations, import cycles, complexity hotspots, styling drift, and tests that miss bugs (`fallow mutation`). It runs in seconds with no TypeScript compiler and no config to start, gates pull requests on new problems only, and feeds exact findings and auto-fixes to your terminal, editor, and coding agents. [Fallow Cloud](https://fallow.cloud) optionally adds production coverage to show which functions actually run in production.
 
 [![CI](https://github.com/fallow-rs/fallow/actions/workflows/ci.yml/badge.svg)](https://github.com/fallow-rs/fallow/actions/workflows/ci.yml)
-[![npm](https://img.shields.io/npm/v/fallow.svg)](https://www.npmjs.com/package/fallow)
+[![npm](https://img.shields.io/npm/v/fallow.svg)](https://npmx.dev/package/fallow)
 [![MIT License](https://img.shields.io/badge/license-MIT-blue.svg)](https://github.com/fallow-rs/fallow/blob/main/LICENSE)
 
 ## Install
@@ -19,16 +19,18 @@ This installs the `fallow` CLI plus the `fallow-lsp` and `fallow-mcp` launchers,
 ## Quick start
 
 ```bash
-npx fallow                       # Full pipeline: dead code + duplication + health
+npx fallow                       # Dead code, architecture, duplication and health
 npx fallow audit                 # Gate only what a PR changed: verdict pass/warn/fail
 npx fallow health --score        # 0 to 100 health score with a letter grade
-npx fallow dupes                 # Duplication; modes strict, mild (default), weak, semantic
+npx fallow duplication           # Modes: exact (default), structural, loose
 npx fallow fix --dry-run         # Preview automatic cleanup
 ```
 
 ## Output and exit codes
 
-Add `--format json --quiet` to any command for one typed JSON document on stdout. Exit code 1 means findings, not failure; 0 means no enforced gate failed (or an audit pass or warn verdict). Bare `fallow` in a machine format exits 0 on findings unless you pass `--fail-on-issues`; 2 is a validation or runtime error, reported as a JSON error envelope rather than a stack trace. License, coverage setup, network, and security-gate workflows use additional documented codes; read `fallow schema.exit_codes` instead of suppressing the process status.
+Use `--format json --quiet` for a JSON report on stdout. Bare `fallow` enforces the same gates in human and machine formats. By default, an error-severity finding fails the gate and Fallow exits 1. Fallow exits 0 if no enforced gate fails.
+
+Use `--report-only` to keep the verdicts in `gate_outcomes` with `enforced: false`. Fallow then exits 0 on findings. Invalid input, execution errors and incomplete required comparisons still return 2. See `exit_codes` in the output of `fallow schema` for the full list.
 
 Parsing the output in TypeScript? Import the typed shapes, version-pinned to the CLI you install:
 
@@ -36,28 +38,30 @@ Parsing the output in TypeScript? Import the typed shapes, version-pinned to the
 import type { CheckOutput, FallowJsonOutput } from "fallow/types";
 ```
 
-Every issue carries an `actions[]` array with an `auto_fixable` flag, so scripts and agents know which findings they can hand to `fallow fix`. The full contract lives at [fallow.tools/docs](https://fallow.tools/docs/).
+In a dead-code report, read `findings[].actions[]` for each finding. The `auto_fixable` flag tells you which actions `fallow fix` can apply. See the [full contract](https://fallow.tools/docs/).
 
 ## What fallow reports
 
 - Unused files, exports, types, enum and class members, and dependencies
 - Circular dependencies and re-export cycles
-- Code duplication as clone families, across four detection modes
+- Code duplication as clone families in `exact` (default), `structural` or `loose` mode
 - Complexity hotspots and a 0 to 100 health score
 - Architecture boundary violations, with zero-config presets
 - Design-system styling drift for CSS and CSS-in-JS (Sass/Less, CSS Modules, Tailwind, styled-components, Emotion, and more)
 - A changed-file PR gate with per-finding attribution (`fallow audit`)
 - Optional TypeScript checker evidence for exact symbol use, affected files, targeted tests, cross-file private type leaks, and public-signature coupling (`--type-aware`)
-- Optional production coverage with Fallow Cloud: hot paths, cold code, runtime-weighted health (licensed; a single local coverage capture is free)
+- Optional production coverage with [Fallow Cloud](https://fallow.cloud): hot paths, cold code, CPU profiles, and runtime-weighted health
 
 ### Optional TypeScript semantic evidence
 
-Default analysis stays Rust-native and syntactic. Use `--type-aware` when a
+Default static analysis runs locally with no `tsc` pass. Use `--type-aware` when a
 cleanup or refactor needs exact checker-backed identity across aliases,
-re-exports, packages, or tests:
+re-exports, packages, or tests. It needs the `fallow-type-aware` companion at
+the same version as `fallow`, which brings TypeScript 7:
 
 ```bash
-npx fallow dead-code --unused-class-members --type-aware --format json --quiet
+npm install --save-dev fallow-type-aware@<fallow version>
+npx fallow dead-code --only-rules unused-class-member --type-aware --format json --quiet
 npx fallow fix --type-aware --dry-run --format json --quiet
 npx fallow dead-code --type-aware --symbol-impact src/api.ts:Client --format json --quiet
 npx fallow health --type-aware --type-coupling --format json --quiet
@@ -89,9 +93,11 @@ The bundled `fallow-mcp` server lives in `node_modules/.bin/` when installed as 
 
 `--package fallow` selects the npm package that provides the `fallow-mcp` launcher. For a project-local install, use `"command": "pnpm"` with `"args": ["exec", "fallow-mcp"]`, or `"command": "yarn"` with `"args": ["fallow-mcp"]`. A globally installed `fallow-mcp` works as `"command": "fallow-mcp"` directly. See the [MCP integration guide](https://fallow.tools/docs/integrations/mcp/).
 
-For a verified project-local install, `npx fallow agent install` registers the MCP server with `npx --no fallow-mcp`. It also writes the skill, an `AGENTS.md` task map, and the commit/push gate for every harness it detects (Claude Code, Codex, Cursor); `--dry-run` shows the plan first.
+Run `npx fallow setup agent install --dry-run` to preview the changes for each detected harness. Fallow supports Claude Code, Codex, Grok Build, OpenCode, Gemini CLI and GitHub Copilot.
 
-The package also ships two version-matched agent skills: `skills/fallow` for analysis and `skills/fallow-setup` for setting up code-quality tooling. `fallow/capabilities.json` mirrors `fallow schema` for tools that need CLI and issue-surface metadata without spawning the binary. TanStack Intent discovers the skills and the metadata from `node_modules`:
+Run `npx fallow setup agent install` to write the `AGENTS.md` guide, install both skills and register the MCP server. For a verified project-local install, Fallow uses `npx --no -- fallow-mcp`. Fallow also adds a gate for commits and pushes where the harness supports it.
+
+The package also ships two version-matched agent skills: `skills/fallow` for analysis and `skills/fallow-setup` for setting up code-quality tooling. `fallow/capabilities.json` mirrors `fallow schema` for tools that need CLI and finding metadata without spawning the binary. TanStack Intent discovers the skills and the metadata from `node_modules`:
 
 ```bash
 npx @tanstack/intent list
@@ -101,13 +107,13 @@ npx @tanstack/intent load fallow#fallow-setup
 
 ## Framework support
 
-Over 100 built-in framework plugins covering Next.js, Nuxt, Remix, Qwik, SvelteKit, Gatsby, Astro, Angular, NestJS, AdonisJS, Ember, Expo Router, Vite, Webpack, Vitest, Jest, Playwright, Cypress, Storybook, ESLint, TypeScript, Tailwind, UnoCSS, Prisma, Drizzle, Convex, Turborepo, Hardhat, and more. Entry points are auto-detected from `package.json`, so the first run needs no configuration.
+Over 150 built-in framework plugins covering Next.js, Nuxt, Remix, Qwik, SvelteKit, Gatsby, Astro, Angular, NestJS, AdonisJS, Ember, Expo Router, Vite, Webpack, Vitest, Jest, Playwright, Cypress, Storybook, ESLint, TypeScript, Tailwind, UnoCSS, Prisma, Drizzle, Convex, Turborepo, Hardhat, and more. Entry points are auto-detected from `package.json`, so the first run needs no configuration.
 
 ## Configuration
 
-Fallow starts without a config file. To customize the analysis, let [`fallow recommend`](https://fallow.tools/docs/cli/recommend/) propose a config from the detected stack, run `fallow init`, or create a config file in your project root.
+Fallow starts without a config file. To customize the analysis, let [`fallow setup recommend`](https://fallow.tools/docs/cli/recommend/) propose a config from the detected stack, run `fallow init`, or create a config file in your project root.
 
-`fallow recommend` is read-only. With `--format json`, it returns the full decision set for agents. It points TypeScript projects to the optional `--type-aware` pass without enabling it.
+`fallow setup recommend` is read-only. With `--format json`, it returns the full decision set for agents. It points TypeScript projects to the optional `--type-aware` pass without enabling it.
 
 To create a config manually, use a file like this in your project root:
 
@@ -118,9 +124,9 @@ To create a config manually, use a file like this in your project root:
   "entry": ["src/workers/*.ts", "scripts/*.ts"],
   "ignorePatterns": ["**/*.generated.ts"],
   "rules": {
-    "unused-files": "error",
-    "unused-exports": "warn",
-    "unused-types": "off"
+    "unused-file": "error",
+    "unused-export": "warn",
+    "unused-type": "off"
   }
 }
 ```
@@ -130,6 +136,7 @@ To create a config manually, use a file like this in your project root:
 ## Documentation
 
 - [fallow.tools/docs](https://fallow.tools/docs/)
+- [Fallow Cloud](https://fallow.cloud) (production runtime coverage and [CPU feedback for coding agents](https://fallow.tools/docs/cloud/agent-perf-loop/))
 - [GitHub repository](https://github.com/fallow-rs/fallow)
 - [Plugin authoring guide](https://github.com/fallow-rs/fallow/blob/main/docs/plugin-authoring.md)
 

@@ -665,11 +665,11 @@ fn unary_operator_removes_not_and_negation() {
         ("x = -+a;", &[("+", " -"), ("-", ""), ("-", "+ ")]),
         (
             "~a.indexOf(b) || f();",
-            &[("~a.indexOf(b)", "void (a.indexOf(b))")],
+            &[("~a.indexOf(b)", "void 0, (a.indexOf(b))")],
         ),
         (
             "!function () {}();",
-            &[("!function () {}()", "void (function () {}())")],
+            &[("!function () {}()", "void 0, (function () {}())")],
         ),
         ("-{}.x;", &[("-{}.x", "({}.x)"), ("-", "+")]),
     ];
@@ -764,6 +764,43 @@ fn unary_operator_mutates_a_double_negation_once() {
 }
 
 #[test]
+fn unary_operator_keeps_distinct_deletions() {
+    for (source, want) in [
+        ("~~x;", vec!["void 0, (~x);", "~x;"]),
+        ("y = ~!x;", vec!["y = !x;", "y = ~x;"]),
+        ("y = ~ ~x;", vec!["y =  ~x;", "y = ~ x;"]),
+        ("y = ~~x;", vec!["y = ~x;"]),
+        ("y = ~~~x;", vec!["y = ~~x;"]),
+    ] {
+        let result = run(source, JS);
+        let unary: Vec<_> = result
+            .mutants
+            .iter()
+            .filter(|m| m.operator == Operator::UnaryOperator)
+            .map(|m| common::apply(source, m))
+            .collect();
+        assert_eq!(unary, want, "{source}");
+    }
+}
+
+#[test]
+fn unary_deletions_follow_ranges_before_id_exclusions() {
+    let source = "y = ~~x;";
+    let mut options = fallow_mutation::MutationOptions {
+        operators: vec![Operator::UnaryOperator],
+        ..fallow_mutation::MutationOptions::default()
+    };
+    let all = common::run_with(source, JS, &options);
+    assert_eq!(all.mutants[0].span, (4, 5));
+    options.excluded.insert(all.mutants[0].id.clone());
+    assert!(common::run_with(source, JS, &options).mutants.is_empty());
+
+    options.ranges = Some(vec![(5, 6)]);
+    let inner = common::run_with(source, JS, &options);
+    assert_eq!(inner.mutants[0].span, (5, 6));
+}
+
+#[test]
 fn update_operator_swaps_prefix_and_postfix() {
     let cases: &[(&str, &[(&str, &str)])] = &[
         ("i++;", &[("++", "--")]),
@@ -837,7 +874,11 @@ fn return_value_returns_undefined_outside_constructors_and_generators() {
         ("const f = () => undefined;", &[]),
         ("const f = () => void g();", &[]),
         ("const f = () => true;", &[]),
-        ("const f = () => g();", &[]),
+        ("const f = () => g();", &[("g()", "undefined")]),
+        (
+            "const f = async () => await g();",
+            &[("await g()", "undefined")],
+        ),
     ];
     for (source, want) in cases {
         let result = run(source, JS);
@@ -1012,6 +1053,204 @@ fn removed_chain_link_omits_each_fluent_link_of_a_module_const() {
             "{source}"
         );
     }
+}
+
+#[test]
+fn server_fn_calls_stay_static_and_schema_calls_can_mutate() {
+    let server = r#"export const echo = createServerFn({ method: "POST" }).validator(schema).handler(({ data }) => data);"#;
+    let source = format!(
+        r"
+        import {{ createServerFn }} from '@tanstack/react-start';
+        const schema = z.string().trim().min(1);
+        {server}
+        const result = echo().then(use);
+    "
+    );
+    let result = common::run_with(
+        &source,
+        TS,
+        &fallow_mutation::MutationOptions {
+            operators: vec![Operator::RemovedChainLink, Operator::CallExpression],
+            ..Default::default()
+        },
+    );
+    assert!(result.code.contains(server));
+    assert!(
+        result
+            .mutants
+            .iter()
+            .any(|m| m.operator == Operator::CallExpression && m.original == "echo()")
+    );
+    assert_eq!(
+        pairs(&result, Operator::RemovedChainLink),
+        expected(&[(".trim()", ""), (".min(1)", ""), (".then(use)", "")])
+    );
+}
+
+#[test]
+fn server_fn_aliases_preserve_only_the_builder_chain() {
+    let result = run(
+        r"
+        import { createServerFn as make } from '@tanstack/react-start';
+        import * as start from '@tanstack/react-start';
+        import { createServerFn as legacy } from '@tanstack/start';
+        const base = make().middleware([auth]);
+        export const save = base({ method: 'POST' }).validator(z.string().trim()).handler(saveData);
+        export const old = start.createServerFn().inputValidator(schema).handler(read);
+        const cacheType = 'static';
+        export const cached = legacy().type(cacheType).validator(schema).handler(read);
+        const other = api.createServerFn().validator(local).handler(localHandler);
+        ",
+        TS,
+    );
+    assert!(
+        result
+            .code
+            .contains("start.createServerFn().inputValidator(schema).handler(read)")
+    );
+    assert!(
+        result
+            .code
+            .contains("legacy().type(cacheType).validator(schema).handler(read)")
+    );
+    assert_eq!(
+        pairs(&result, Operator::RemovedChainLink),
+        expected(&[
+            (".trim()", ""),
+            (".validator(local)", ""),
+            (".handler(localHandler)", "")
+        ])
+    );
+}
+
+#[test]
+fn server_fn_method_and_handler_aliases_stay_static_and_finished_calls_mutate() {
+    let result = common::run_with(
+        r"
+        import { createServerFn } from '@tanstack/react-start';
+        const add = createServerFn().middleware;
+        export const built = add([]).handler(h);
+        const finish = createServerFn().handler;
+        export const direct = finish(h);
+        export const after = built().then(use);
+        ",
+        TS,
+        &fallow_mutation::MutationOptions {
+            operators: vec![Operator::RemovedChainLink, Operator::CallExpression],
+            ..Default::default()
+        },
+    );
+    assert_eq!(
+        pairs(&result, Operator::RemovedChainLink),
+        expected(&[(".then(use)", "")])
+    );
+    assert!(
+        result
+            .mutants
+            .iter()
+            .any(|m| m.operator == Operator::CallExpression && m.original == "built()")
+    );
+    assert!(result.code.contains("add([]).handler(h)"));
+    assert!(result.code.contains("finish(h)"));
+}
+
+#[test]
+fn server_fn_imported_bindings_and_default_export_stay_static() {
+    use fallow_mutation::{ServerFnBinding, server_fn_exports};
+    use std::collections::BTreeMap;
+
+    let imported = BTreeMap::from([
+        (
+            ("./base".to_owned(), "base".to_owned()),
+            ServerFnBinding::Builder,
+        ),
+        (
+            ("./make".to_owned(), "make".to_owned()),
+            ServerFnBinding::Factory,
+        ),
+        (
+            ("./ns".to_owned(), "ns".to_owned()),
+            ServerFnBinding::Namespace(BTreeMap::from([(
+                "wrapped".to_owned(),
+                ServerFnBinding::Builder,
+            )])),
+        ),
+    ]);
+    let source = r"
+        import { base } from './base';
+        import { make } from './make';
+        import * as ns from './ns';
+        const { wrapped } = ns;
+        export const a = base({ method: 'POST' }).validator(z.string().trim()).handler(h);
+        export const b = make().handler(h);
+        export const c = wrapped().handler(h);
+        export default base().validator(schema).handler(h);
+        export const other = fake().handler(h);
+    ";
+    let result = common::run_with(
+        source,
+        TS,
+        &fallow_mutation::MutationOptions {
+            operators: vec![Operator::RemovedChainLink, Operator::CallExpression],
+            server_fn_imports: imported.clone(),
+            ..Default::default()
+        },
+    );
+    assert_eq!(
+        pairs(&result, Operator::RemovedChainLink),
+        expected(&[(".trim()", ""), (".handler(h)", "")])
+    );
+    assert!(
+        result
+            .code
+            .contains("export default base().validator(schema).handler(h);")
+    );
+
+    // A local binding with the same name as an imported binding, without a
+    // matching static import declaration, must not inherit Start protection.
+    let unimported = common::run_with(
+        r"
+        const base = createFakeFn();
+        export const other = base().handler(h);
+        ",
+        TS,
+        &fallow_mutation::MutationOptions {
+            operators: vec![Operator::RemovedChainLink],
+            server_fn_imports: imported.clone(),
+            ..Default::default()
+        },
+    );
+    assert_eq!(
+        pairs(&unimported, Operator::RemovedChainLink),
+        expected(&[(".handler(h)", "")])
+    );
+
+    let Some(exported) = server_fn_exports(
+        r"
+        import { createServerFn } from '@tanstack/react-start';
+        import { base } from './base';
+        export { createServerFn as reexportMake } from '@tanstack/react-start';
+        export const derived = base().middleware([]);
+        const local = createServerFn().middleware([]);
+        export { local as renamed };
+        export default derived;
+        export const finished = derived().handler(h);
+        ",
+        TS,
+        &imported,
+    ) else {
+        panic!("expected source to parse");
+    };
+    assert_eq!(
+        exported.bindings,
+        BTreeMap::from([
+            ("default".to_owned(), ServerFnBinding::Builder),
+            ("derived".to_owned(), ServerFnBinding::Builder),
+            ("reexportMake".to_owned(), ServerFnBinding::Factory),
+            ("renamed".to_owned(), ServerFnBinding::Builder),
+        ])
+    );
+    assert!(exported.declared_exports.contains("finished"));
 }
 
 #[test]
@@ -1230,6 +1469,9 @@ fn operator_filter_keeps_only_allowed_operators() {
     let options = fallow_mutation::MutationOptions {
         operators: vec![Operator::BooleanLiteral],
         ranges: None,
+        record_exports: false,
+        observe: false,
+        ..fallow_mutation::MutationOptions::default()
     };
     let result = common::run_with("x = a + b; y = true;", JS, &options);
     let operators: Vec<_> = result.mutants.iter().map(|m| m.operator).collect();
@@ -1255,6 +1497,17 @@ fn operator_names_are_kebab_case() {
             "optional-chaining",
             "regex-literal",
             "removed-chain-link",
+            "block-statement",
+            "array-literal",
+            "object-literal",
+            "method-expression",
+            "switch-case",
+            "call-expression",
+            "throw-statement",
+            "regex-constructor",
+            "regex-assertion",
+            "nullish-fallback",
+            "reverted-change",
         ],
     );
     assert_eq!(
@@ -1325,6 +1578,9 @@ fn one_mutant_per_replacement_text_at_a_span() {
         &fallow_mutation::MutationOptions {
             operators: vec![Operator::NegateCondition],
             ranges: None,
+            record_exports: false,
+            observe: false,
+            ..fallow_mutation::MutationOptions::default()
         },
     );
     assert_eq!(
@@ -1539,5 +1795,28 @@ fn equality_loop_test_gets_no_new_true_constant() {
             .iter()
             .any(|m| m.operator == Operator::NegateCondition && m.replacement == "true");
         assert!(!negate_true || source.starts_with("if"), "{source}");
+    }
+}
+
+#[test]
+fn equivalent_constants_look_through_logical_not() {
+    let cases: &[(&str, &[(&str, &str)])] = &[
+        // `!(n >= 0)` is always false for an array length.
+        ("const items = []; x = !(items.length >= 0) || flag;", &[]),
+        (
+            "const items = []; if (!(items.length >= 0)) work();",
+            &[("!(items.length >= 0)", "true")],
+        ),
+        // `!!(n >= 0)` is always true.
+        ("const items = []; x = !!(items.length >= 0) && flag;", &[]),
+        ("x = !(a >= 0) || flag;", &[("!(a >= 0)", "false")]),
+    ];
+    for (source, want) in cases {
+        let result = run(source, JS);
+        assert_eq!(
+            pairs(&result, Operator::NegateCondition),
+            expected(want),
+            "{source}"
+        );
     }
 }

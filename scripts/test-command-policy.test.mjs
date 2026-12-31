@@ -29,9 +29,11 @@ const normalTestCommand = "cargo test --workspace --lib --bins --tests --example
 // CI runs the same target set through cargo-nextest with the `ci` profile.
 const ciNextestCommand =
   "cargo nextest run --profile ci --workspace --lib --bins --tests --examples";
-// CI splits the same target set over two Check jobs.
-const ciPartitionedNextestCommand = `${ciNextestCommand} --partition hash:\${{ matrix.partition }}/2`;
+// CI splits the same target set over four Check jobs.
+const ciPartitionedNextestCommand = `${ciNextestCommand} --partition hash:\${{ matrix.partition }}/4`;
 const benchCompileCommand = "cargo check --workspace --benches";
+// The Check jobs run the tests with a hostile home folder.
+const HOSTILE_HOST_PREFIX = "bash scripts/hostile-host.sh -- ";
 
 const guardedToolCommand = (script, dependency, executable) => {
   const segments = script.split("&&").map((segment) => segment.trim());
@@ -130,7 +132,10 @@ const assertCiWorkspaceTestCommands = (text) => {
   );
 
   assert.notEqual(workspaceTestCommands.length, 0, "CI must execute workspace tests");
-  for (const command of workspaceTestCommands) {
+  for (const wrapped of workspaceTestCommands) {
+    const command = wrapped.startsWith(HOSTILE_HOST_PREFIX)
+      ? wrapped.slice(HOSTILE_HOST_PREFIX.length)
+      : wrapped;
     assert.ok(
       command === normalTestCommand ||
         command === ciNextestCommand ||

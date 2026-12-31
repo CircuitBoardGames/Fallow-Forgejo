@@ -129,11 +129,8 @@ impl ModuleGraph {
 
     /// Distinct count of files importing `file` (fan-in), excluding `file`.
     fn fan_in_count(&self, file: FileId) -> u32 {
-        let Some(importers) = self.reverse_deps.get(file.0 as usize) else {
-            return 0;
-        };
         let mut distinct: FxHashSet<FileId> = FxHashSet::default();
-        for &importer in importers {
+        for &importer in self.reverse_deps(file) {
             if importer != file {
                 distinct.insert(importer);
             }
@@ -236,7 +233,7 @@ mod tests {
     use super::*;
     use crate::resolve::{ResolveResult, ResolvedImport, ResolvedModule};
     use fallow_types::discover::{DiscoveredFile, EntryPoint, EntryPointSource};
-    use fallow_types::extract::{ExportInfo, ExportName, ImportInfo, ImportedName, VisibilityTag};
+    use fallow_types::extract::{ExportInfo, ImportInfo, VisibilityTag};
     use std::path::PathBuf;
 
     fn file(id: u32, path: &str) -> DiscoveredFile {
@@ -249,34 +246,17 @@ mod tests {
 
     fn named_import(source: &str, name: &str, target: FileId) -> ResolvedImport {
         ResolvedImport {
-            info: ImportInfo {
-                source: source.to_string(),
-                imported_name: ImportedName::Named(name.to_string()),
-                local_name: name.to_string(),
-                is_type_only: false,
-                is_type_only_star: false,
-                from_style: false,
-                span: oxc_span::Span::new(0, 10),
-                source_span: oxc_span::Span::default(),
-            },
+            info: ImportInfo::named(source.to_string(), name.to_string()).with_spans(
+                oxc_span::Span::new(0, 10),
+                oxc_span::Span::default(),
+                oxc_span::Span::default(),
+            ),
             target: ResolveResult::InternalModule(target),
         }
     }
 
     fn named_export(name: &str) -> ExportInfo {
-        ExportInfo {
-            name: ExportName::Named(name.to_string()),
-            local_name: Some(name.to_string()),
-            is_type_only: false,
-            visibility: VisibilityTag::None,
-            expected_unused_reason: None,
-            span: oxc_span::Span::new(0, 20),
-            members: vec![],
-            is_side_effect_used: false,
-            super_class: None,
-            deprecated: false,
-            deprecated_reason: None,
-        }
+        ExportInfo::named(name.to_string(), false, oxc_span::Span::new(0, 20))
     }
 
     /// core (0) <- mid (1) <- app (2). app imports mid imports core.
@@ -379,6 +359,8 @@ mod tests {
                         span: oxc_span::Span::new(0, 10),
                         statement_span: oxc_span::Span::new(0, 0),
                         source_span: oxc_span::Span::new(0, 0),
+                        visibility: VisibilityTag::None,
+                        expected_unused_reason: None,
                     },
                     target: ResolveResult::InternalModule(FileId(0)),
                 }],

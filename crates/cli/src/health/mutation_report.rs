@@ -69,13 +69,13 @@ pub struct MutationEvidence {
 /// results, so it is refused.
 pub fn read_mutation_evidence(
     path: &Path,
-) -> Result<MutationEvidence, fallow_api::ProgrammaticError> {
+) -> Result<MutationEvidence, fallow_output::ProgrammaticError> {
     parse_mutation_evidence(&read_report_bytes(path)?)
 }
 
 fn parse_mutation_evidence(
     bytes: &[u8],
-) -> Result<MutationEvidence, fallow_api::ProgrammaticError> {
+) -> Result<MutationEvidence, fallow_output::ProgrammaticError> {
     let run: SavedRun = serde_json::from_slice(bytes).map_err(|error| {
         report_input_error(format!(
             "the file is not a `fallow mutation --format json` report: {error}"
@@ -121,7 +121,7 @@ fn stale_reason(
     let Some(expected) = evidence.digests.get(file) else {
         return Some(HealthMutationStaleReason::NoDigest);
     };
-    let Ok(bytes) = std::fs::read(root.join(file)) else {
+    let Ok(bytes) = fallow_io::read_guard::read_regular_file(root.join(file)) else {
         return Some(HealthMutationStaleReason::FileMissing);
     };
     (sha256_hex(&bytes) != *expected).then_some(HealthMutationStaleReason::SourceChanged)
@@ -259,6 +259,7 @@ fn attach_mutation_evidence(
 
 /// Adds the mutation evidence to the report and the groups of a health run.
 pub fn attach_to_result(result: &mut super::HealthResult, evidence: &MutationEvidence) {
+    let result = &mut result.analysis;
     let root = result.config.root.clone();
     attach_mutation_evidence(
         &mut result.report,

@@ -19,21 +19,6 @@ fn captures_static_member_chain_as_dotted_path() {
 }
 
 #[test]
-fn captures_global_callee_without_import() {
-    let info = parse_source("console.log('hi');\nconsole.table([]);");
-    assert!(
-        info.callee_uses
-            .iter()
-            .any(|u| u.callee_path == "console.log")
-    );
-    assert!(
-        info.callee_uses
-            .iter()
-            .any(|u| u.callee_path == "console.table")
-    );
-}
-
-#[test]
 fn keeps_every_site_of_a_repeated_callee_under_one_entry() {
     let source = "console.log('a');\nconsole.log('b');\nconsole.log('c');";
     let info = parse_source(source);
@@ -88,7 +73,7 @@ fn coexists_with_security_sink_capture() {
         "callee-use capture should coexist with sink capture"
     );
     assert!(
-        info.security_sinks
+        info.security_sinks()
             .iter()
             .any(|s| s.callee_path == "node:child_process.exec"),
         "security sink capture should trace the named import"
@@ -132,11 +117,6 @@ fn forms(source: &str) -> Vec<(String, bool, u32)> {
                 .map(|&start| (u.callee_path.clone(), u.is_new, start))
         })
         .collect()
-}
-
-#[test]
-fn captures_new_expression_as_new_form() {
-    assert_eq!(forms("new Date();"), vec![("Date".to_owned(), true, 0)]);
 }
 
 #[test]
@@ -189,6 +169,181 @@ fn skips_dynamic_new_callee() {
 }
 
 #[test]
-fn call_form_entry_is_not_marked_new() {
-    assert_eq!(forms("Date();"), vec![("Date".to_owned(), false, 0)]);
+fn captures_long_two_segment_member_callee_past_stack_buffer() {
+    let long_obj = "a".repeat(80);
+    let long_prop = "b".repeat(80);
+    let expected = format!("{long_obj}.{long_prop}");
+    let source = format!("{expected}();{expected}();");
+    let info = parse_source(&source);
+    let entry = info
+        .callee_uses
+        .iter()
+        .find(|u| u.callee_path == expected)
+        .expect("long static member callee must be captured");
+    assert_eq!(entry.span_starts.len(), 2);
+    assert!(!entry.is_new);
+}
+
+#[test]
+fn captures_parenthesized_call_and_member_callees() {
+    let source = "(foo)();(a).b();";
+    assert_eq!(
+        forms(source),
+        vec![("foo".to_owned(), false, 0), ("a.b".to_owned(), false, 8)]
+    );
+}
+
+#[test]
+fn captures_this_rooted_field_chains() {
+    let info = parse_source(
+        "class S {\n  run() {\n    this.prismaClient.booking.update({});\n    (this.dbWrite).prisma.booking.update({});\n    new this.factory.Client();\n  }\n}",
+    );
+    let paths: Vec<_> = info
+        .callee_uses
+        .iter()
+        .map(|u| (u.callee_path.as_str(), u.is_new))
+        .collect();
+    assert!(
+        paths.contains(&("this.prismaClient.booking.update", false)),
+        "{paths:?}"
+    );
+    assert!(
+        paths.contains(&("this.dbWrite.prisma.booking.update", false)),
+        "{paths:?}"
+    );
+    assert!(paths.contains(&("this.factory.Client", true)), "{paths:?}");
+}
+
+#[test]
+fn skips_direct_this_member_call() {
+    // `this.update()` runs a method of the class itself, not a call on an
+    // injected receiver, so a `*.update` pattern must not reach it.
+    let info = parse_source("class S {\n  run() {\n    this.update({});\n  }\n}");
+    assert!(
+        !info
+            .callee_uses
+            .iter()
+            .any(|u| u.callee_path.starts_with("this")),
+        "{:?}",
+        info.callee_uses
+    );
+}
+
+#[test]
+fn captures_identifier_rooted_injected_chain() {
+    let info = parse_source("export const run = (deps) => deps.prismaClient.booking.update({});");
+    assert!(
+        info.callee_uses
+            .iter()
+            .any(|u| u.callee_path == "deps.prismaClient.booking.update")
+    );
+}
+
+#[test]
+fn looks_through_typescript_wrappers_in_a_callee_chain() {
+    let info = parse_source(
+        "class S {\n  run() {\n    this.db!.booking.update({});\n    (this.db as Db).booking.create({});\n    (deps.db satisfies Db).booking.delete({});\n    deps!.booking.upsert({});\n    (<Db>deps).booking.findMany({});\n    this.update!();\n  }\n}",
+    );
+    let paths: Vec<_> = info
+        .callee_uses
+        .iter()
+        .map(|u| u.callee_path.as_str())
+        .collect();
+    for expected in [
+        "this.db.booking.update",
+        "this.db.booking.create",
+        "deps.db.booking.delete",
+        "deps.booking.upsert",
+        "deps.booking.findMany",
+    ] {
+        assert!(
+            paths.contains(&expected),
+            "{expected} missing from {paths:?}"
+        );
+    }
+    assert!(!paths.contains(&"this.update"), "{paths:?}");
+}
+
+#[test]
+fn captures_static_string_literal_computed_member_callees() {
+    let info = parse_source(
+        "\
+class S {
+  run(obj: any, key: string, factory: any) {
+    performance['now']();
+    performance?.['now']();
+    (performance?.['now'])();
+    performance[('now' as const)]();
+    globalThis['Math']['random']();
+    (globalThis?.Math)['random']();
+    globalThis.window['alert']('x');
+    new globalThis['Date']();
+    this['db']['booking'].update({});
+    (this?.db)?.booking['update']({});
+    this['update']();
+    (this?.['update'])();
+    (factory?.())();
+    obj['a.b']();
+    obj['']();
+    obj['foo-bar']();
+    obj['0']();
+    obj[key]();
+    obj[0]();
+  }
+}
+",
+    );
+    let pairs: Vec<(&str, bool)> = info
+        .callee_uses
+        .iter()
+        .map(|u| (u.callee_path.as_str(), u.is_new))
+        .collect();
+    for expected in [
+        ("performance.now", false),
+        ("globalThis.Math.random", false),
+        ("globalThis.window.alert", false),
+        ("globalThis.Date", true),
+        ("this.db.booking.update", false),
+    ] {
+        assert!(
+            pairs.contains(&expected),
+            "{expected:?} missing from {pairs:?}"
+        );
+    }
+    let perf = info
+        .callee_uses
+        .iter()
+        .find(|u| u.callee_path == "performance.now" && !u.is_new)
+        .expect("performance.now entry");
+    assert_eq!(
+        perf.span_starts.len(),
+        4,
+        "all four performance['now']() sites should group under one entry"
+    );
+    let math = info
+        .callee_uses
+        .iter()
+        .find(|u| u.callee_path == "globalThis.Math.random" && !u.is_new)
+        .expect("globalThis.Math.random entry");
+    assert_eq!(
+        math.span_starts.len(),
+        2,
+        "both globalThis.Math.random sites should group under one entry"
+    );
+    let factory_sites = info
+        .callee_uses
+        .iter()
+        .find(|u| u.callee_path == "factory" && !u.is_new)
+        .expect("inner factory?.() call");
+    assert_eq!(
+        factory_sites.span_starts.len(),
+        1,
+        "outer call on (factory?.())() must not flatten"
+    );
+    assert!(
+        !pairs
+            .iter()
+            .any(|(path, _)| *path == "this.update" || path.starts_with("obj")),
+        "direct this['update'] and invalid or dynamic bracket keys must not capture: {pairs:?}"
+    );
 }

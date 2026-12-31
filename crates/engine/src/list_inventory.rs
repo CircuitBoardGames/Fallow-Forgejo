@@ -41,7 +41,7 @@ pub struct ListingInventory {
 ///
 /// One implementation for the listing and the analysis: the workspace merge,
 /// the auto-import gate, the script-derived entries and the plugin diagnostics
-/// are the same, so `fallow list --entry-points` names the entry points the
+/// are the same, so `fallow project info --entry-points` names the entry points the
 /// analysis uses, and the listing can report the `plugin-config-unreadable`
 /// and `plugin-effect-not-modeled` diagnostics the analysis reports (issue
 /// #2804). A path or changed-file scope narrows what a listing shows, never
@@ -57,15 +57,24 @@ pub fn collect_listing_inventory(
     session: &AnalysisSession,
     with_entry_points: bool,
 ) -> Result<ListingInventory, ListInventoryError> {
+    let read_scopes = crate::core_backend::begin_analysis_read_scopes();
     let prelude = crate::core_backend::prepare_dead_code_backend_prelude(
+        &read_scopes,
         session.config(),
         session.discovery(),
     )
     .map_err(|err| ListInventoryError::Plugins(err.message().to_owned()))?;
     let entry_points = with_entry_points.then(|| {
-        crate::core_backend::discover_dead_code_entry_points(&prelude)
-            .all()
-            .to_vec()
+        // The listing parses the project only when a plugin needs the calls.
+        let parsed = prelude
+            .entry_points_need_modules()
+            .then(|| session.parse_modules(false, None).modules);
+        crate::core_backend::discover_dead_code_entry_points(
+            &prelude,
+            parsed.as_deref().unwrap_or_default(),
+        )
+        .all()
+        .to_vec()
     });
     let plugins = AggregatedPluginResult::from(prelude.plugin_result());
     prelude.finish();
@@ -76,6 +85,9 @@ pub fn collect_listing_inventory(
 }
 
 /// Collect root, workspace, and plugin entry points in one engine-owned pass.
+///
+/// The files that a plugin selects by a call in their source are not in the
+/// list, because this pass has no parsed modules.
 #[must_use]
 pub fn collect_entry_points(
     config: &ResolvedConfig,
@@ -83,12 +95,14 @@ pub fn collect_entry_points(
     workspaces: &[WorkspaceInfo],
     plugin_result: Option<&AggregatedPluginResult>,
 ) -> Vec<EntryPoint> {
+    let _read_scopes = crate::core_backend::begin_analysis_read_scopes();
     let mut entries = crate::discover::discover_entry_points(config, discovered, workspaces);
     if let Some(plugin_result) = plugin_result {
         entries.extend(crate::discover::discover_plugin_entry_points(
             plugin_result,
             config,
             discovered,
+            workspaces,
         ));
     }
     entries
@@ -103,6 +117,35 @@ mod tests {
 
     use super::*;
     use crate::discover::{EntryPointSource, FileId};
+
+    /// Another analysis in the process holds its listing scope open while the
+    /// user creates a config file. The next listing must see that file
+    /// (#6957).
+    #[test]
+    fn a_listing_sees_a_file_created_while_another_analysis_runs() {
+        let project = tempfile::tempdir().expect("tempdir");
+        let root = project.path();
+        write(
+            root,
+            "package.json",
+            r#"{"name":"app","main":"src/index.ts","scripts":{"test":"bun test"},"devDependencies":{"@types/bun":"1.0.0"}}"#,
+        );
+        write(root, "src/index.ts", "export const entry = 1;\n");
+        write(root, "src/setup.ts", "export const setup = 1;\n");
+        let names_setup = || {
+            collect_listing_inventory(&session_at(root), true)
+                .expect("inventory")
+                .entry_points
+                .expect("entry points")
+                .iter()
+                .any(|entry| entry.path.ends_with("src/setup.ts"))
+        };
+
+        let _other_analysis = crate::open_listing_scope();
+        assert!(!names_setup());
+        write(root, "bunfig.toml", "preload = [\"./src/setup.ts\"]\n");
+        assert!(names_setup());
+    }
 
     #[test]
     fn entry_points_include_root_and_workspace_entries() {

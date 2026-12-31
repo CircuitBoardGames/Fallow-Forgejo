@@ -1,8 +1,8 @@
 {
   "name": "fallow",
-  "version": "3.41.0",
+  "version": "4.2.0",
   "mcpName": "io.github.fallow-rs/fallow",
-  "description": "Codebase intelligence for TypeScript and JavaScript: health, complexity, duplication, architecture, styling drift, and unused code from one graph. CLI, LSP, and MCP server. Zero config for over 100 frameworks.",
+  "description": "Keep TypeScript and JavaScript codebases clean without reading every line. Catches dead code, duplication, architecture rule violations, import cycles, complexity hotspots, and weak tests. Zero config for over 150 frameworks.",
   "license": "MIT",
   "repository": {
     "type": "git",
@@ -49,6 +49,14 @@
     "./types": {
       "types": "./types/output-contract.d.ts"
     },
+    "./config": {
+      "types": "./types/config.d.ts",
+      "import": "./config.mjs"
+    },
+    "./vitest": {
+      "types": "./vitest.d.ts",
+      "import": "./vitest.mjs"
+    },
     "./package.json": "./package.json",
     "./bin/*": "./bin/*",
     "./scripts/*": "./scripts/*",
@@ -56,7 +64,7 @@
     "./schema.json": "./schema.json",
     "./rule-pack-schema.json": "./rule-pack-schema.json",
     "./capabilities.json": "./capabilities.json",
-    "./issue-registry.json": "./issue-registry.json"
+    "./rule-registry.json": "./rule-registry.json"
   },
   "typesVersions": {
     "*": {
@@ -72,11 +80,14 @@
     "skills",
     "!skills/_artifacts",
     "types",
+    "config.mjs",
+    "vitest.mjs",
+    "vitest.d.ts",
     "README.md",
     "schema.json",
     "rule-pack-schema.json",
     "capabilities.json",
-    "issue-registry.json"
+    "rule-registry.json"
   ],
   "scripts": {
     "test:platform": "node --test scripts/platform-package.test.js",
@@ -89,17 +100,16 @@
     "detect-libc": "2.1.2"
   },
   "devDependencies": {
-    "@tanstack/intent": "0.5.6"
+    "@tanstack/intent": "0.5.7"
   },
   "optionalDependencies": {
-    "@fallow-cli/darwin-arm64": "3.41.0",
-    "@fallow-cli/darwin-x64": "3.41.0",
-    "@fallow-cli/linux-x64-gnu": "3.41.0",
-    "@fallow-cli/linux-arm64-gnu": "3.41.0",
-    "@fallow-cli/linux-x64-musl": "3.41.0",
-    "@fallow-cli/linux-arm64-musl": "3.41.0",
-    "@fallow-cli/win32-arm64-msvc": "3.41.0",
-    "@fallow-cli/win32-x64-msvc": "3.41.0",
-    "fallow-type-aware": "3.41.0"
+    "@fallow-cli/darwin-arm64": "4.2.0",
+    "@fallow-cli/darwin-x64": "4.2.0",
+    "@fallow-cli/linux-x64-gnu": "4.2.0",
+    "@fallow-cli/linux-arm64-gnu": "4.2.0",
+    "@fallow-cli/linux-x64-musl": "4.2.0",
+    "@fallow-cli/linux-arm64-musl": "4.2.0",
+    "@fallow-cli/win32-arm64-msvc": "4.2.0",
+    "@fallow-cli/win32-x64-msvc": "4.2.0"
   }
 }

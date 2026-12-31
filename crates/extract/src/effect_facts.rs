@@ -17,8 +17,7 @@ use std::borrow::Cow;
 use oxc_ast::AstKind;
 use oxc_ast::ast::{
     Argument, ArrayExpressionElement, BindingPattern, CallExpression, Class, ClassElement,
-    Declaration, ExportDefaultDeclarationKind, Expression, ObjectPropertyKind, Program,
-    PropertyKey, Statement,
+    Declaration, ExportDefaultDeclarationKind, Expression, Program, PropertyKey, Statement,
 };
 use oxc_semantic::{AstNodes, NodeId, Semantic, SymbolId};
 use oxc_span::{GetSpan, Span};
@@ -140,18 +139,18 @@ impl<'s, 'a> Collector<'s, 'a> {
         let mut default_locals = FxHashSet::default();
         let mut export_bindings = Vec::new();
         for export in exports {
-            let local = export.local_name.as_deref().or(match &export.name {
+            let local = export.local_name().or(match &export.name {
                 ExportName::Named(name) => Some(name.as_str()),
                 ExportName::Default => None,
             });
             if let Some(local) = local {
                 export_bindings.push((local.to_string(), export.name.to_string()));
             }
-            if let (ExportName::Default, Some(local)) = (&export.name, &export.local_name) {
-                default_locals.insert(local.clone());
+            if let (ExportName::Default, Some(local)) = (&export.name, export.local_name()) {
+                default_locals.insert(local.to_owned());
             }
-            if let Some(local) = &export.local_name {
-                exported_locals.insert(local.clone());
+            if let Some(local) = export.local_name() {
+                exported_locals.insert(local.to_owned());
             } else if let ExportName::Named(name) = &export.name {
                 exported_locals.insert(name.clone());
             }
@@ -164,7 +163,7 @@ impl<'s, 'a> Collector<'s, 'a> {
                 continue;
             };
             import_symbols.insert(symbol, index);
-            let is_layer_namespace = match &import.imported_name {
+            let is_layer_namespace = match import.imported_name() {
                 ImportedName::Named(name) => name == "Layer" && is_effect_specifier(&import.source),
                 ImportedName::Namespace => import.source == "effect/Layer",
                 ImportedName::Default | ImportedName::SideEffect => false,
@@ -199,30 +198,34 @@ impl<'s, 'a> Collector<'s, 'a> {
         literal_tags.sort_unstable();
         let mut schema_exports: Vec<String> = Vec::new();
         let mut derived_schema_exports: Vec<EffectDerivedSchema> = Vec::new();
+        let mut schema_factory_exports: Vec<String> = Vec::new();
+        let mut record = |exported: String, shape: SchemaShape| match shape {
+            SchemaShape::Known => schema_exports.push(exported),
+            SchemaShape::Derived {
+                import_local,
+                through_call,
+                member,
+            } => derived_schema_exports.push(EffectDerivedSchema {
+                export_name: exported,
+                import_local,
+                through_call,
+                member,
+            }),
+        };
         for (local, exported) in self.export_bindings {
-            match self.schema.name_shape(&local) {
-                Some(SchemaShape::Known) => schema_exports.push(exported),
-                Some(SchemaShape::Derived(import_local)) => {
-                    derived_schema_exports.push(EffectDerivedSchema {
-                        export_name: exported,
-                        import_local: import_local.clone(),
-                    });
-                }
-                None => {}
+            if let Some(shape) = self.schema.name_shape(&local) {
+                record(exported, shape.clone());
+            } else if self.schema.is_schema_helper(&local) {
+                schema_factory_exports.push(exported);
             }
         }
-        match self.anonymous_default_schema {
-            Some(SchemaShape::Known) => schema_exports.push("default".to_string()),
-            Some(SchemaShape::Derived(import_local)) => {
-                derived_schema_exports.push(EffectDerivedSchema {
-                    export_name: "default".to_string(),
-                    import_local,
-                });
-            }
-            None => {}
+        if let Some(shape) = self.anonymous_default_schema {
+            record("default".to_string(), shape);
         }
         schema_exports.sort_unstable();
         schema_exports.dedup();
+        schema_factory_exports.sort_unstable();
+        schema_factory_exports.dedup();
         let facts = EffectFacts {
             tagged_errors: self.errors.into_iter().map(|error| error.error).collect(),
             caught_tags: self.caught_tags,
@@ -245,6 +248,7 @@ impl<'s, 'a> Collector<'s, 'a> {
             layer_root_keys,
             schema_exports,
             derived_schema_exports,
+            schema_factory_exports,
         };
         let empty = facts.tagged_errors.is_empty()
             && facts.caught_tags.is_empty()
@@ -252,7 +256,8 @@ impl<'s, 'a> Collector<'s, 'a> {
             && facts.layers.is_empty()
             && facts.layer_root_keys.is_empty()
             && facts.schema_exports.is_empty()
-            && facts.derived_schema_exports.is_empty();
+            && facts.derived_schema_exports.is_empty()
+            && facts.schema_factory_exports.is_empty();
         (!empty).then(|| Box::new(facts))
     }
 
@@ -345,9 +350,13 @@ impl<'s, 'a> Collector<'s, 'a> {
         known: &FxHashSet<String>,
     ) {
         for declarator in &declaration.declarations {
-            let (BindingPattern::BindingIdentifier(id), Some(init)) =
-                (&declarator.id, &declarator.init)
-            else {
+            let Some(init) = &declarator.init else {
+                continue;
+            };
+            let BindingPattern::BindingIdentifier(id) = &declarator.id else {
+                for (symbol, name, shape) in self.schema.pattern_shapes(&declarator.id, init) {
+                    self.schema.record(symbol, &name, shape);
+                }
                 continue;
             };
             if let Some(shape) = self.schema.expression_shape(init) {
@@ -712,17 +721,17 @@ impl<'s, 'a> Collector<'s, 'a> {
                 continue;
             };
             for property in &object.properties {
-                let ObjectPropertyKind::ObjectProperty(property) = property else {
+                let Some(key) = property.key() else {
                     continue;
                 };
-                if property.computed {
+                if key.is_computed() {
                     continue;
                 }
-                if let Some(tag) = property_key_name(&property.key) {
-                    let quoted = matches!(property.key, PropertyKey::StringLiteral(_));
+                if let Some(tag) = property_key_name(key) {
+                    let quoted = matches!(key, PropertyKey::StaticStringLiteral(_));
                     self.caught_tags.push(EffectCaughtTag {
                         tag: tag.to_string(),
-                        span_start: property.key.span().start + u32::from(quoted),
+                        span_start: key.span().start + u32::from(quoted),
                     });
                 }
             }
@@ -789,7 +798,9 @@ fn unwrap_type_wrappers<'e, 'a>(expression: &'e Expression<'a>) -> &'e Expressio
 fn property_key_name<'k>(key: &'k PropertyKey<'_>) -> Option<Cow<'k, str>> {
     match key {
         PropertyKey::StaticIdentifier(identifier) => Some(identifier.name.as_str().into()),
-        PropertyKey::StringLiteral(literal) => Some(literal.value.text()),
+        PropertyKey::StaticStringLiteral(literal) | PropertyKey::StringLiteral(literal) => {
+            Some(literal.value.text())
+        }
         _ => None,
     }
 }
@@ -825,12 +836,12 @@ fn member_path(nodes: &AstNodes<'_>, node_id: NodeId, identifier_span: Span) -> 
 /// a named import reads its imported name, and a local binding reads itself.
 /// One member step is kept for a static (`Foo.layer`).
 fn reference_key(import: Option<&ImportInfo>, local_name: &str, path: &[String]) -> Option<String> {
-    let (base, rest) = match import.map(|import| &import.imported_name) {
+    let (base, rest) = match import.map(|import| import.imported_name()) {
         Some(ImportedName::Namespace) => {
             let (first, rest) = path.split_first()?;
             (first.as_str(), rest)
         }
-        Some(ImportedName::Named(imported)) => (imported.as_str(), path),
+        Some(ImportedName::Named(imported)) => (imported, path),
         Some(ImportedName::Default | ImportedName::SideEffect) => return None,
         None => (local_name, path),
     };

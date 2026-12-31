@@ -304,8 +304,63 @@ fn the_caveat_does_not_move_the_sarif_fingerprint() {
     );
 }
 
+/// GitHub code scanning uses `primaryLocationLineHash/v1` as the identity of an
+/// alert. The expected values are the output of fallow 3.59.1. A different value
+/// closes the alert, loses its dismissal and opens a new one.
 #[test]
-fn sarif_rule_list_is_backed_by_issue_contracts() {
+fn an_escaped_path_keeps_the_fingerprint_of_the_released_versions() {
+    let cases = [
+        (
+            "src/control.ts",
+            "src/control.ts",
+            0xb142_de81_b52e_7743_u64,
+        ),
+        (
+            "src/old widget.ts",
+            "src/old%20widget.ts",
+            0x2b92_b161_3857_9b01,
+        ),
+        ("src/a#b.ts", "src/a%23b.ts", 0x5ee5_f899_a9a8_bed0),
+        ("src/café.ts", "src/caf%C3%A9.ts", 0xd907_8ded_1699_5568),
+        ("src/a%20b.ts", "src/a%2520b.ts", 0xdbe6_6f13_e1c5_ff18),
+        (
+            "src/[id]/b c.ts",
+            "src/%5Bid%5D/b%20c.ts",
+            0x3cc0_3a47_77f8_dfc3,
+        ),
+    ];
+
+    for (path, uri, fingerprint) in cases {
+        let mut results = AnalysisResults::default();
+        results
+            .unused_files
+            .push(UnusedFileFinding::with_actions(UnusedFile {
+                path: Path::new("/p").join(path),
+            }));
+        let sarif = build_dead_code_sarif(
+            &results,
+            Path::new("/p"),
+            &RulesConfig::default(),
+            &test_rule_builder,
+        );
+        let result = &sarif["runs"][0]["results"][0];
+        let fingerprint = format!("{fingerprint:016x}");
+
+        assert_eq!(
+            result["locations"][0]["physicalLocation"]["artifactLocation"]["uri"], uri,
+            "the location of {path} stays a valid URI"
+        );
+        for key in ["tools.fallow.fingerprint/v1", "primaryLocationLineHash/v1"] {
+            assert_eq!(
+                result["partialFingerprints"][key], fingerprint,
+                "{key} of {path}"
+            );
+        }
+    }
+}
+
+#[test]
+fn sarif_rule_list_is_backed_by_finding_contracts() {
     let sarif = build_dead_code_sarif(
         &AnalysisResults::default(),
         Path::new("."),
@@ -327,8 +382,12 @@ fn sarif_rule_list_is_backed_by_issue_contracts() {
                 .map(str::to_owned)
         })
         .collect::<BTreeSet<_>>();
-    let expected_ids = issue_output_contracts()
+    let expected_ids = finding_output_contracts()
         .flat_map(|contract| contract.sarif_rule_ids)
+        // The missing reason rule shares the stale suppression result array.
+        .chain([fallow_types::rules::Rule::MissingSuppressionReason
+            .report_id()
+            .to_owned()])
         .collect::<BTreeSet<_>>();
 
     assert_eq!(actual_ids, expected_ids);
@@ -344,7 +403,7 @@ fn sarif_rule_list_is_backed_by_issue_contracts() {
             .expect("SARIF rule should have short description");
         assert_eq!(
             description,
-            issue_sarif_rule_description(id).expect("SARIF rule description should resolve")
+            finding_sarif_rule_description(id).expect("SARIF rule description should resolve")
         );
     }
 }
@@ -536,4 +595,78 @@ fn a_finding_without_an_id_has_no_finding_id_key() {
             "no id, no key: {entry:#?}"
         );
     }
+}
+
+/// SARIF reads `startColumn` in UTF-16 code units when the run sets no
+/// `columnKind` (SARIF 2.1.0, section 3.14.17). The prefix `/* é 😀 */ ` is
+/// 14 bytes but 11 UTF-16 code units, so `unused` starts at column 25 and not
+/// at the byte column 28. See issue #4405.
+#[test]
+fn sarif_start_column_counts_utf16_code_units() {
+    let dir = tempfile::tempdir().expect("temporary project");
+    let root = dir.path();
+    let source_line = "/* é 😀 */ export const unused = 1;";
+    std::fs::create_dir_all(root.join("src")).expect("create src");
+    std::fs::write(root.join("src/a.ts"), format!("{source_line}\n")).expect("write source");
+    let byte_col = u32::try_from(source_line.find("unused").expect("name")).expect("small");
+
+    let mut results = AnalysisResults::default();
+    results
+        .unused_exports
+        .push(UnusedExportFinding::with_actions(UnusedExport {
+            path: root.join("src/a.ts"),
+            export_name: "unused".to_owned(),
+            is_type_only: false,
+            line: 1,
+            col: byte_col,
+            span_start: byte_col,
+            is_re_export: false,
+            deprecated: false,
+            deprecated_reason: None,
+        }));
+
+    let sarif = build_dead_code_sarif(&results, root, &RulesConfig::default(), &test_rule_builder);
+
+    let region = sarif
+        .pointer("/runs/0/results/0/locations/0/physicalLocation/region")
+        .expect("region");
+    assert_eq!(region["startLine"], 1);
+    assert_eq!(region["startColumn"], 25, "{region:#?}");
+    assert!(
+        sarif.pointer("/runs/0/columnKind").is_none(),
+        "the run keeps the SARIF default column kind"
+    );
+}
+
+/// Fallow columns on line 1 start after a byte order mark, so the mark is
+/// not counted in the SARIF column either.
+#[test]
+fn sarif_start_column_skips_the_byte_order_mark() {
+    let dir = tempfile::tempdir().expect("temporary project");
+    let root = dir.path();
+    std::fs::create_dir_all(root.join("src")).expect("create src");
+    std::fs::write(root.join("src/a.ts"), "\u{feff}export const unused = 1;\n")
+        .expect("write source");
+
+    let mut results = AnalysisResults::default();
+    results
+        .unused_exports
+        .push(UnusedExportFinding::with_actions(UnusedExport {
+            path: root.join("src/a.ts"),
+            export_name: "unused".to_owned(),
+            is_type_only: false,
+            line: 1,
+            col: 13,
+            span_start: 16,
+            is_re_export: false,
+            deprecated: false,
+            deprecated_reason: None,
+        }));
+
+    let sarif = build_dead_code_sarif(&results, root, &RulesConfig::default(), &test_rule_builder);
+
+    assert_eq!(
+        sarif.pointer("/runs/0/results/0/locations/0/physicalLocation/region/startColumn"),
+        Some(&serde_json::json!(14)),
+    );
 }

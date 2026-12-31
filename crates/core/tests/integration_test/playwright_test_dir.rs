@@ -8,7 +8,7 @@ struct Findings {
 fn analyze_fixture(name: &str) -> Findings {
     let root = fixture_path(name);
     let config = create_config(root);
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    let results = crate::run(&config).expect("analysis should succeed");
     Findings {
         unused_exports: results
             .unused_exports
@@ -75,6 +75,24 @@ fn project_test_dirs_scope_test_entries() {
     let findings = analyze_fixture("playwright-test-dir-projects");
     assert_spec_reachable(&findings, "a/one.pw.ts");
     assert_spec_reachable(&findings, "b/two.pw.ts");
+    assert_helper_export_reported(&findings);
+}
+
+/// A config named `playwright.<name>.config.ts`, and a config that a package
+/// script passes with `-c` or `--config=`, also through a binary path such as
+/// `node_modules/.bin/playwright`, are Playwright configs too. Their test
+/// directories and global setup files are entry points. A file and an export
+/// that no config reaches stay unused.
+#[test]
+fn named_and_script_configs_keep_their_test_dirs_and_setup_files() {
+    let findings = analyze_fixture("playwright-named-configs");
+    let mut unused_files: Vec<&str> = findings
+        .unused_files
+        .iter()
+        .filter_map(|path| path.split("playwright-named-configs/").nth(1))
+        .collect();
+    unused_files.sort_unstable();
+    assert_eq!(unused_files, ["orphan.ts"]);
     assert_helper_export_reported(&findings);
 }
 

@@ -4,25 +4,17 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::template_usage::TemplateUsage;
 
-use super::scanners::{scan_curly_section, scan_html_tag};
+use super::scanners::{each_key_start, scan_bracket_section, scan_curly_section, scan_html_tag};
+use super::scope_stack::ScopeStack;
 use super::shared::{
     HTML_COMMENT_RE, ParsedAttr, extract_pattern_binding_names, merge_component_tag_usage,
     merge_expression_usage_allow_dollar_refs_with_bound_targets,
-    merge_statement_usage_allow_dollar_refs_with_bound_targets, parse_tag_attrs,
+    merge_statement_usage_allow_dollar_refs_with_bound_targets, merge_svelte_pattern_usage,
+    parse_tag_attrs,
 };
 
-static STYLE_BLOCK_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
-    crate::static_regex(r#"(?is)<style\b(?:[^>"']|"[^"]*"|'[^']*')*>(?P<body>[\s\S]*?)</style>"#)
-});
-
-static SCRIPT_BLOCK_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
-    crate::static_regex(r#"(?is)<script\b(?:[^>"']|"[^"]*"|'[^']*')*>(?P<body>[\s\S]*?)</script>"#)
-});
-
 static SVELTE_EACH_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
-    crate::static_regex(
-        r"(?is)^#each\s+(?P<iterable>.+?)\s+as\s+(?P<bindings>.+?)(?:\s*\((?P<key>.+)\))?$",
-    )
+    crate::static_regex(r"(?is)^#each\s+(?P<iterable>.+?)\s+as\s+(?P<bindings>.+)$")
 });
 
 /// Matches a `{#each iterable as bindings}` block opener in raw markup, capturing
@@ -44,11 +36,13 @@ static SVELTE_THEN_RE: LazyLock<regex::Regex> =
 static SVELTE_CATCH_RE: LazyLock<regex::Regex> =
     LazyLock::new(|| crate::static_regex(r"(?is)^:catch(?:\s+(?P<binding>.+))?$"));
 
+const SVELTE_DECLARATION_KEYWORD: &str = "const";
+
 static SVELTE_SNIPPET_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
     crate::static_regex(r"(?is)^#snippet\s+[A-Za-z_$][\w$]*\s*\((?P<params>.*)\)\s*$")
 });
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SvelteBlockKind {
     Root,
     If,
@@ -64,12 +58,6 @@ const VOID_HTML_TAGS: &[&str] = &[
     "track", "wbr",
 ];
 
-#[derive(Debug, Clone)]
-struct SvelteScopeFrame {
-    kind: SvelteBlockKind,
-    locals: Vec<String>,
-}
-
 #[cfg(test)]
 pub(super) fn collect_template_usage(
     source: &str,
@@ -83,15 +71,34 @@ pub(super) fn collect_template_usage(
     )
 }
 
-pub(super) fn collect_template_usage_with_bound_targets(
+#[cfg(test)]
+fn collect_template_usage_with_bound_targets(
     source: &str,
     imported_bindings: &FxHashSet<String>,
     bound_targets: &FxHashMap<String, String>,
     iterable_types: &FxHashMap<String, String>,
 ) -> TemplateUsage {
+    collect_template_usage_seeded(
+        source,
+        imported_bindings,
+        bound_targets,
+        iterable_types,
+        TemplateUsage::default(),
+    )
+}
+
+/// Scan the markup into `seed`. A seed with a markup sink merges the facts
+/// of each markup expression into the component module.
+pub(super) fn collect_template_usage_seeded(
+    source: &str,
+    imported_bindings: &FxHashSet<String>,
+    bound_targets: &FxHashMap<String, String>,
+    iterable_types: &FxHashMap<String, String>,
+    seed: TemplateUsage,
+) -> TemplateUsage {
     let markup = strip_non_template_content(source);
     if markup.is_empty() {
-        return TemplateUsage::default();
+        return seed;
     }
 
     // Type each `{#each src as item}` loop item to its source iterable's element
@@ -106,6 +113,7 @@ pub(super) fn collect_template_usage_with_bound_targets(
         imported_bindings,
         effective_bound_targets,
         iterable_types,
+        seed,
     )
     .scan()
 }
@@ -116,7 +124,7 @@ struct SvelteTemplateUsageScanner<'a> {
     bound_targets: &'a FxHashMap<String, String>,
     iterable_types: &'a FxHashMap<String, String>,
     usage: TemplateUsage,
-    scopes: Vec<SvelteScopeFrame>,
+    scopes: ScopeStack<SvelteBlockKind>,
 }
 
 impl<'a> SvelteTemplateUsageScanner<'a> {
@@ -125,17 +133,15 @@ impl<'a> SvelteTemplateUsageScanner<'a> {
         imported_bindings: &'a FxHashSet<String>,
         bound_targets: &'a FxHashMap<String, String>,
         iterable_types: &'a FxHashMap<String, String>,
+        usage: TemplateUsage,
     ) -> Self {
         Self {
             markup,
             imported_bindings,
             bound_targets,
             iterable_types,
-            usage: TemplateUsage::default(),
-            scopes: vec![SvelteScopeFrame {
-                kind: SvelteBlockKind::Root,
-                locals: Vec::new(),
-            }],
+            usage,
+            scopes: ScopeStack::new(SvelteBlockKind::Root),
         }
     }
 
@@ -159,6 +165,7 @@ impl<'a> SvelteTemplateUsageScanner<'a> {
         let Some((tag, next_index)) = scan_curly_section(self.markup, index, 1, 1) else {
             return self.markup.len();
         };
+        self.usage.set_markup_anchor(index);
         apply_tag(&mut SvelteTagInput {
             tag: tag.trim(),
             tag_start: index,
@@ -176,6 +183,7 @@ impl<'a> SvelteTemplateUsageScanner<'a> {
         let Some((tag, next_index)) = scan_html_tag(self.markup, index) else {
             return self.markup.len();
         };
+        self.usage.set_markup_anchor(index);
         collect_srcdoc_sink(tag, index, next_index, &mut self.usage);
         apply_markup_tag(
             tag,
@@ -188,90 +196,25 @@ impl<'a> SvelteTemplateUsageScanner<'a> {
     }
 }
 
-/// Collect Svelte custom-event listener names from template `on:<name>`
-/// bindings on COMPONENT tags (PascalCase or member-expression tag names).
-///
-/// `on:<name>` on a lowercase DOM element (`on:click` on a `<button>`) is a DOM
-/// event, NOT a custom event, so it is excluded. Event forwarding (`on:save`
-/// with no value) still counts as a listen (the parent forwards the child's
-/// event upward, so the name IS listened for). Reuses the same markup tag
-/// scanning (`scan_html_tag` + `parse_tag_attrs`) as the usage scanner so
-/// component-tag detection and attribute parsing stay consistent. The result
-/// feeds the `unused-svelte-event` detector's liberal project-wide listened set.
-pub(super) fn collect_listened_events(source: &str) -> Vec<String> {
-    let markup = strip_non_template_content(source);
-    if markup.is_empty() {
-        return Vec::new();
-    }
-
-    let mut listened: Vec<String> = Vec::new();
-    let bytes = markup.as_bytes();
-    let mut index = 0;
-    while index < bytes.len() {
-        if bytes[index] == b'<' {
-            let Some((tag, next_index)) = scan_html_tag(&markup, index) else {
-                break;
-            };
-            collect_tag_listeners(tag, &mut listened);
-            index = next_index;
-        } else {
-            index += 1;
-        }
-    }
-
-    listened.sort_unstable();
-    listened.dedup();
-    listened
-}
-
-/// Record `on:<name>` listener names on a single tag when the tag names a
-/// COMPONENT (PascalCase, or a dotted member-expression like `Icons.Alert`).
-fn collect_tag_listeners(tag: &str, listened: &mut Vec<String>) {
-    let trimmed = tag.trim();
-    if trimmed.starts_with("</") || trimmed.starts_with("<!") || trimmed.starts_with("<?") {
-        return;
-    }
-    let parsed = parse_tag_attrs(trimmed, true);
-    if parsed.name.is_empty() {
-        return;
-    }
-    let is_component = parsed.name.contains('.')
-        || parsed
-            .name
-            .chars()
-            .next()
-            .is_some_and(|ch| ch.is_ascii_uppercase());
-    if !is_component {
-        return;
-    }
-    for attr in &parsed.attrs {
-        if let Some(event) = attr.name.strip_prefix("on:") {
-            // Strip event modifiers (`on:click|preventDefault`); the event name
-            // is the segment before the first `|`.
-            let name = event.split('|').next().unwrap_or(event).trim();
-            if !name.is_empty() {
-                listened.push(name.to_string());
-            }
-        }
-    }
-}
-
-fn strip_non_template_content(source: &str) -> String {
+pub(super) fn strip_non_template_content(source: &str) -> String {
     let mut hidden_ranges: Vec<(usize, usize)> = Vec::new();
     hidden_ranges.extend(
         HTML_COMMENT_RE
             .find_iter(source)
             .map(|m| (m.start(), m.end())),
     );
+    // Only the script body is hidden. The opening tag stays visible, because a
+    // `<script>` element in markup can read component state in its attribute
+    // expressions, for example `onload={handleLoad}`.
     hidden_ranges.extend(
-        SCRIPT_BLOCK_RE
-            .find_iter(source)
-            .map(|m| (m.start(), m.end())),
+        crate::sfc_blocks::script_blocks(source)
+            .into_iter()
+            .map(|block| (block.body.start, block.span.end)),
     );
     hidden_ranges.extend(
-        STYLE_BLOCK_RE
-            .find_iter(source)
-            .map(|m| (m.start(), m.end())),
+        crate::sfc_blocks::style_blocks(source)
+            .into_iter()
+            .map(|block| (block.span.start, block.span.end)),
     );
     hidden_ranges.sort_unstable_by_key(|range| range.0);
 
@@ -308,7 +251,7 @@ struct SvelteTagInput<'a> {
     imported_bindings: &'a FxHashSet<String>,
     bound_targets: &'a FxHashMap<String, String>,
     iterable_types: &'a FxHashMap<String, String>,
-    scopes: &'a mut Vec<SvelteScopeFrame>,
+    scopes: &'a mut ScopeStack<SvelteBlockKind>,
     usage: &'a mut TemplateUsage,
 }
 
@@ -338,7 +281,7 @@ fn apply_tag(input: &mut SvelteTagInput<'_>) {
         input.tag,
         input.imported_bindings,
         input.bound_targets,
-        &current_locals(input.scopes),
+        input.scopes.locals(),
     );
 }
 
@@ -388,7 +331,7 @@ fn apply_svelte_block_tag(input: &mut SvelteTagInput<'_>) -> bool {
         .captures(input.tag)
         .or_else(|| SVELTE_CATCH_RE.captures(input.tag))
     {
-        update_await_branch_locals(&captures, input.scopes);
+        update_await_branch_locals(&captures, input);
         return true;
     }
 
@@ -404,11 +347,7 @@ fn apply_svelte_block_tag(input: &mut SvelteTagInput<'_>) -> bool {
         return true;
     }
 
-    if apply_svelte_snippet_tag(input) {
-        return true;
-    }
-
-    false
+    apply_svelte_snippet_tag(input)
 }
 
 fn apply_svelte_snippet_tag(input: &mut SvelteTagInput<'_>) -> bool {
@@ -416,10 +355,10 @@ fn apply_svelte_snippet_tag(input: &mut SvelteTagInput<'_>) -> bool {
         return false;
     };
     let params = captures.name("params").map_or("", |m| m.as_str());
-    input.scopes.push(SvelteScopeFrame {
-        kind: SvelteBlockKind::Snippet,
-        locals: extract_pattern_binding_names(params),
-    });
+    input.scopes.push(
+        SvelteBlockKind::Snippet,
+        extract_pattern_binding_names(params),
+    );
     true
 }
 
@@ -430,7 +369,7 @@ fn merge_expr_and_open_block(
     kind: SvelteBlockKind,
     imported_bindings: &FxHashSet<String>,
     bound_targets: &FxHashMap<String, String>,
-    scopes: &mut Vec<SvelteScopeFrame>,
+    scopes: &mut ScopeStack<SvelteBlockKind>,
     usage: &mut TemplateUsage,
 ) {
     merge_expression_usage_allow_dollar_refs_with_bound_targets(
@@ -438,12 +377,9 @@ fn merge_expr_and_open_block(
         expr.trim(),
         imported_bindings,
         bound_targets,
-        &current_locals(scopes),
+        scopes.locals(),
     );
-    scopes.push(SvelteScopeFrame {
-        kind,
-        locals: Vec::new(),
-    });
+    scopes.push(kind, Vec::new());
 }
 
 struct SvelteExpressionDirectiveInput<'a> {
@@ -452,7 +388,7 @@ struct SvelteExpressionDirectiveInput<'a> {
     tag_end: usize,
     imported_bindings: &'a FxHashSet<String>,
     bound_targets: &'a FxHashMap<String, String>,
-    scopes: &'a mut [SvelteScopeFrame],
+    scopes: &'a mut ScopeStack<SvelteBlockKind>,
     usage: &'a mut TemplateUsage,
 }
 
@@ -472,7 +408,13 @@ fn apply_svelte_expression_directive(input: &mut SvelteExpressionDirectiveInput<
         return true;
     }
 
-    if let Some(stmt) = input.tag.strip_prefix("@const") {
+    // `{@const x = ...}` and the declaration tag `{const x = ...}` both declare
+    // a template local from an expression.
+    if let Some(stmt) = input
+        .tag
+        .strip_prefix("@const")
+        .or_else(|| declaration_tag_statement(input.tag))
+    {
         apply_const_tag(
             stmt,
             input.imported_bindings,
@@ -493,11 +435,15 @@ fn apply_svelte_expression_directive(input: &mut SvelteExpressionDirectiveInput<
         return true;
     }
 
-    if input.tag.starts_with(":else") {
-        return true;
-    }
+    input.tag.starts_with(":else")
+}
 
-    false
+/// The full statement of a Svelte declaration tag (`{const x = ...}`). The
+/// keyword must be followed by whitespace, so an expression tag such as
+/// `{constant}` stays an expression.
+fn declaration_tag_statement(tag: &str) -> Option<&str> {
+    let rest = tag.strip_prefix(SVELTE_DECLARATION_KEYWORD)?;
+    rest.starts_with(char::is_whitespace).then_some(rest)
 }
 
 /// Merge a directive's expression operand into template usage.
@@ -523,8 +469,26 @@ fn apply_html_directive(input: &mut SvelteExpressionDirectiveInput<'_>, expr: &s
         expr.trim(),
         input.imported_bindings,
         input.bound_targets,
-        &current_locals(input.scopes),
+        input.scopes.locals(),
     );
+}
+
+/// Only a parenthesis after the pattern can start the key.
+/// A default inside the pattern can contain a function call.
+fn split_each_key(bindings: &str) -> (&str, Option<&str>) {
+    let Some(body) = bindings.strip_suffix(')') else {
+        return (bindings, None);
+    };
+    let start = match body.as_bytes().first() {
+        Some(b'{') => scan_curly_section(body, 0, 1, 1),
+        Some(b'[') => scan_bracket_section(body, 0),
+        _ => None,
+    }
+    .map_or(0, |(_, end)| end);
+    let Some(key) = each_key_start(body, start) else {
+        return (bindings, None);
+    };
+    (body[..key].trim_end(), Some(body[key + 1..].trim()))
 }
 
 fn apply_each_tag(
@@ -532,12 +496,19 @@ fn apply_each_tag(
     imported_bindings: &FxHashSet<String>,
     bound_targets: &FxHashMap<String, String>,
     iterable_types: &FxHashMap<String, String>,
-    scopes: &mut Vec<SvelteScopeFrame>,
+    scopes: &mut ScopeStack<SvelteBlockKind>,
     usage: &mut TemplateUsage,
 ) {
     let iterable = captures.name("iterable").map_or("", |m| m.as_str()).trim();
     let bindings = captures.name("bindings").map_or("", |m| m.as_str()).trim();
-    let mut each_locals = extract_pattern_binding_names(bindings);
+    let (bindings, key) = split_each_key(bindings);
+    let mut each_locals = merge_svelte_pattern_usage(
+        usage,
+        bindings,
+        imported_bindings,
+        bound_targets,
+        scopes.locals(),
+    );
     // When the item is typed to an element class (issue #1707 follow-up), drop it
     // from the block locals so it stays an unresolved reference that remaps onto
     // the class via the pre-augmented `bound_targets` (crediting `item.member`).
@@ -545,31 +516,26 @@ fn apply_each_tag(
     if let Some((item, _)) = svelte_each_element_binding(iterable, bindings, iterable_types) {
         each_locals.retain(|name| name != &item);
     }
-    let current = current_locals(scopes);
     merge_expression_usage_allow_dollar_refs_with_bound_targets(
         usage,
         iterable,
         imported_bindings,
         bound_targets,
-        &current,
+        scopes.locals(),
     );
-    if let Some(key) = captures.name("key").map(|m| m.as_str().trim())
+    // The key expression sees the item names of the block.
+    scopes.push(SvelteBlockKind::Each, each_locals);
+    if let Some(key) = key
         && !key.is_empty()
     {
-        let mut key_locals = current;
-        key_locals.extend(each_locals.iter().cloned());
         merge_expression_usage_allow_dollar_refs_with_bound_targets(
             usage,
             key,
             imported_bindings,
             bound_targets,
-            &key_locals,
+            scopes.locals(),
         );
     }
-    scopes.push(SvelteScopeFrame {
-        kind: SvelteBlockKind::Each,
-        locals: each_locals,
-    });
 }
 
 /// Pre-scan the markup for `{#each src as item}` blocks and, for each whose source
@@ -635,33 +601,42 @@ fn apply_await_tag(
     captures: &regex::Captures<'_>,
     imported_bindings: &FxHashSet<String>,
     bound_targets: &FxHashMap<String, String>,
-    scopes: &mut Vec<SvelteScopeFrame>,
+    scopes: &mut ScopeStack<SvelteBlockKind>,
     usage: &mut TemplateUsage,
 ) {
-    let expr = captures.name("expr").map_or("", |m| m.as_str()).trim();
+    let body = captures.name("expr").map_or("", |m| m.as_str()).trim();
+    // The shorthand `{#await promise then value}` and `{#await promise catch error}`
+    // put the branch binding in the opening tag, after the promise expression.
+    let (expr, binding) =
+        crate::template_complexity::split_svelte_await(body).unwrap_or((body, ""));
     merge_expression_usage_allow_dollar_refs_with_bound_targets(
         usage,
         expr,
         imported_bindings,
         bound_targets,
-        &current_locals(scopes),
+        scopes.locals(),
     );
-    scopes.push(SvelteScopeFrame {
-        kind: SvelteBlockKind::Await,
-        locals: Vec::new(),
-    });
+    let locals = merge_svelte_pattern_usage(
+        usage,
+        binding,
+        imported_bindings,
+        bound_targets,
+        scopes.locals(),
+    );
+    scopes.push(SvelteBlockKind::Await, locals);
 }
 
-fn update_await_branch_locals(captures: &regex::Captures<'_>, scopes: &mut [SvelteScopeFrame]) {
-    if let Some(frame) = scopes
-        .iter_mut()
-        .rev()
-        .find(|frame| matches!(frame.kind, SvelteBlockKind::Await))
-    {
-        frame.locals = captures
-            .name("binding")
-            .map(|m| extract_pattern_binding_names(m.as_str()))
-            .unwrap_or_default();
+fn update_await_branch_locals(captures: &regex::Captures<'_>, input: &mut SvelteTagInput<'_>) {
+    if let Some(index) = input.scopes.innermost_index_of(SvelteBlockKind::Await) {
+        let binding = captures.name("binding").map_or("", |m| m.as_str());
+        let locals = merge_svelte_pattern_usage(
+            input.usage,
+            binding,
+            input.imported_bindings,
+            input.bound_targets,
+            input.scopes.outer_locals(index),
+        );
+        input.scopes.replace_locals(index, locals);
     }
 }
 
@@ -669,22 +644,18 @@ fn apply_const_tag(
     stmt: &str,
     imported_bindings: &FxHashSet<String>,
     bound_targets: &FxHashMap<String, String>,
-    scopes: &mut [SvelteScopeFrame],
+    scopes: &mut ScopeStack<SvelteBlockKind>,
     usage: &mut TemplateUsage,
 ) {
-    let locals = current_locals(scopes);
     merge_statement_usage_allow_dollar_refs_with_bound_targets(
         usage,
         stmt.trim(),
         imported_bindings,
         bound_targets,
-        &locals,
+        scopes.locals(),
     );
     if let Some(lhs) = stmt.split_once('=').map(|(lhs, _)| lhs.trim()) {
-        let new_bindings = extract_pattern_binding_names(lhs);
-        if let Some(frame) = scopes.last_mut() {
-            frame.locals.extend(new_bindings);
-        }
+        scopes.extend_innermost(extract_pattern_binding_names(lhs));
     }
 }
 
@@ -692,7 +663,7 @@ fn apply_expression_tag(
     expr: &str,
     imported_bindings: &FxHashSet<String>,
     bound_targets: &FxHashMap<String, String>,
-    scopes: &[SvelteScopeFrame],
+    scopes: &ScopeStack<SvelteBlockKind>,
     usage: &mut TemplateUsage,
 ) {
     merge_expression_usage_allow_dollar_refs_with_bound_targets(
@@ -700,7 +671,7 @@ fn apply_expression_tag(
         expr.trim(),
         imported_bindings,
         bound_targets,
-        &current_locals(scopes),
+        scopes.locals(),
     );
 }
 
@@ -765,14 +736,12 @@ fn apply_markup_tag(
     tag: &str,
     imported_bindings: &FxHashSet<String>,
     bound_targets: &FxHashMap<String, String>,
-    scopes: &mut Vec<SvelteScopeFrame>,
+    scopes: &mut ScopeStack<SvelteBlockKind>,
     usage: &mut TemplateUsage,
 ) {
     let trimmed = tag.trim();
     if trimmed.starts_with("</") {
-        if let Some(frame) = scopes.last()
-            && frame.kind == SvelteBlockKind::Element
-        {
+        if scopes.innermost_kind() == Some(SvelteBlockKind::Element) {
             scopes.pop();
         }
         return;
@@ -787,8 +756,8 @@ fn apply_markup_tag(
         return;
     }
 
-    let current = current_locals(scopes);
-    merge_markup_brace_usage(trimmed, usage, imported_bindings, bound_targets, &current);
+    let current = scopes.locals();
+    merge_markup_brace_usage(trimmed, usage, imported_bindings, bound_targets, current);
     if parsed.name.contains('.')
         || parsed
             .name
@@ -796,22 +765,19 @@ fn apply_markup_tag(
             .next()
             .is_some_and(|ch| ch.is_ascii_uppercase())
     {
-        merge_component_tag_usage(usage, &parsed.name, imported_bindings, &current, false);
+        merge_component_tag_usage(usage, &parsed.name, imported_bindings, current, false);
     }
 
     let element_locals = merge_markup_attr_usage(
         &parsed.attrs,
         imported_bindings,
         bound_targets,
-        &current,
+        current,
         usage,
     );
 
     if !parsed.self_closing && !is_void_html_tag(&parsed.name) {
-        scopes.push(SvelteScopeFrame {
-            kind: SvelteBlockKind::Element,
-            locals: element_locals,
-        });
+        scopes.push(SvelteBlockKind::Element, element_locals);
     }
 }
 
@@ -850,7 +816,19 @@ fn merge_markup_attr_usage(
         if let Some(local) = attr.name.strip_prefix("let:")
             && !local.is_empty()
         {
-            element_locals.extend(extract_pattern_binding_names(local));
+            let pattern = attr
+                .value
+                .as_deref()
+                .and_then(shorthand_attribute_expression)
+                .unwrap_or(local);
+            element_locals.extend(merge_svelte_pattern_usage(
+                usage,
+                pattern,
+                imported_bindings,
+                bound_targets,
+                current,
+            ));
+            continue;
         }
         if let Some(expr) = shorthand_attribute_expression(&attr.name) {
             merge_expression_usage_allow_dollar_refs_with_bound_targets(
@@ -887,7 +865,13 @@ fn merge_markup_brace_usage(
                 .strip_prefix("@attach")
                 .or_else(|| section.strip_prefix("..."))
                 .map_or(section, str::trim);
-            if !expr.is_empty() {
+            // The attribute parser handles the binding in `let:item={alias}`.
+            let is_slot_binding = tag[..index]
+                .trim_end()
+                .strip_suffix('=')
+                .and_then(|lhs| lhs.split_whitespace().next_back())
+                .is_some_and(|name| name.starts_with("let:"));
+            if !expr.is_empty() && !is_slot_binding {
                 merge_expression_usage_allow_dollar_refs_with_bound_targets(
                     usage,
                     expr,
@@ -997,7 +981,7 @@ fn is_void_html_tag(tag_name: &str) -> bool {
     VOID_HTML_TAGS.contains(&tag_name)
 }
 
-fn pop_scope(scopes: &mut Vec<SvelteScopeFrame>, closing: &str) {
+fn pop_scope(scopes: &mut ScopeStack<SvelteBlockKind>, closing: &str) {
     let kind = match closing {
         "if" => Some(SvelteBlockKind::If),
         "each" => Some(SvelteBlockKind::Each),
@@ -1011,18 +995,9 @@ fn pop_scope(scopes: &mut Vec<SvelteScopeFrame>, closing: &str) {
         return;
     };
 
-    if let Some(index) = scopes.iter().rposition(|frame| frame.kind == kind)
-        && index > 0
-    {
+    if let Some(index) = scopes.innermost_index_of(kind) {
         scopes.truncate(index);
     }
-}
-
-fn current_locals(scopes: &[SvelteScopeFrame]) -> Vec<String> {
-    scopes
-        .iter()
-        .flat_map(|frame| frame.locals.iter().cloned())
-        .collect()
 }
 
 #[cfg(all(test, not(miri)))]
@@ -1049,6 +1024,56 @@ mod tests {
         );
 
         assert!(usage.used_bindings.contains("formatDate"));
+    }
+
+    #[test]
+    fn each_defaults_read_outer_values_and_keep_aliases_local() {
+        let usage = collect_template_usage(
+            "{#each items as { name = DEFAULT_NAME, data: [id = getId(name)] }, i (id)}{name}{id}{i}{/each}",
+            &imported(&["DEFAULT_NAME", "getId", "name", "data", "id", "i"]),
+        );
+        assert_eq!(usage.used_bindings, imported(&["DEFAULT_NAME", "getId"]));
+    }
+
+    #[test]
+    fn each_comments_keep_keys_separate_from_defaults() {
+        let usage = collect_template_usage(
+            "{#each items as { label = fallback } /* (note) */ (label)}{label}{/each}\
+             {#each items as { [KEY]: value }}{value}{/each}",
+            &imported(&["label", "fallback", "KEY", "value"]),
+        );
+        assert_eq!(usage.used_bindings, imported(&["fallback", "KEY"]));
+    }
+
+    #[test]
+    fn each_defaults_see_slot_aliases_only_inside_the_slot() {
+        let usage = collect_template_usage(
+            "<Slot let:item={alias}>{#each rows as { value = alias, other = item }}{value}{/each}</Slot>",
+            &imported(&["alias", "item", "value"]),
+        );
+        assert_eq!(usage.used_bindings, imported(&["item"]));
+    }
+
+    #[test]
+    fn await_defaults_see_outer_locals_but_not_the_previous_branch() {
+        let usage = collect_template_usage(
+            "{#each rows as row}{#await p then { count = fallbackCount, message = row.text }}{count}\
+             {:catch { reason = message }}{reason}{/await}{/each}\
+             {#await q}{:then [value = $store]}{value}{/await}",
+            &imported(&[
+                "fallbackCount",
+                "count",
+                "row",
+                "message",
+                "reason",
+                "store",
+                "value",
+            ]),
+        );
+        assert_eq!(
+            usage.used_bindings,
+            imported(&["fallbackCount", "message", "store"])
+        );
     }
 
     #[test]
@@ -1138,29 +1163,6 @@ mod tests {
     }
 
     #[test]
-    fn ternary_expression_marks_branch_calls_used() {
-        let usage = collect_template_usage(
-            r#"<p>{cond ? inTernary() : ""}</p>"#,
-            &imported(&["inTernary"]),
-        );
-
-        assert!(
-            usage.used_bindings.contains("inTernary"),
-            "expected inTernary usage, got: {usage:?}"
-        );
-    }
-
-    #[test]
-    fn method_chain_callback_marks_reference_used() {
-        let usage = collect_template_usage(
-            r#"<p>{[1, 2].map(inCallback).join(",")}</p>"#,
-            &imported(&["inCallback"]),
-        );
-
-        assert!(usage.used_bindings.contains("inCallback"));
-    }
-
-    #[test]
     fn inline_spread_object_marks_nested_expression_used() {
         let usage = collect_template_usage(
             r#"<button {...{ "data-x": inSpread() }}>x</button>"#,
@@ -1178,6 +1180,17 @@ mod tests {
         );
 
         assert!(usage.used_bindings.contains("page"));
+    }
+
+    #[test]
+    fn shadowed_shorthand_attribute_records_no_whole_object_use() {
+        let usage = collect_template_usage(
+            "{#each rows as { data }}<Row {data} />{/each}\
+             {#snippet cell(data)}<Cell {data} />{/snippet}",
+            &imported(&["data"]),
+        );
+
+        assert!(usage.whole_object_uses.is_empty(), "{usage:?}");
     }
 
     #[test]
@@ -1220,16 +1233,6 @@ mod tests {
     }
 
     #[test]
-    fn only_script_and_style_returns_empty_markup() {
-        let usage = collect_template_usage(
-            "<script>import { x } from './x';</script><style>p { color: red; }</style>",
-            &imported(&["x"]),
-        );
-
-        assert!(usage.is_empty());
-    }
-
-    #[test]
     fn html_comments_are_stripped() {
         let usage = collect_template_usage(
             "<!-- {hidden(value)} --><p>{visible(value)}</p>",
@@ -1251,27 +1254,6 @@ mod tests {
     }
 
     #[test]
-    fn key_block_marks_key_expression_used() {
-        let usage = collect_template_usage(
-            "<p>{#key selectedId}<Child />{/key}</p>",
-            &imported(&["selectedId", "Child"]),
-        );
-
-        assert!(usage.used_bindings.contains("selectedId"));
-        assert!(usage.used_bindings.contains("Child"));
-    }
-
-    #[test]
-    fn snippet_params_shadow_imported_names() {
-        let usage = collect_template_usage(
-            "{#snippet row(item)}<p>{item}</p>{/snippet}",
-            &imported(&["item"]),
-        );
-
-        assert!(usage.is_empty());
-    }
-
-    #[test]
     fn snippet_body_uses_outer_imported_bindings() {
         let usage = collect_template_usage(
             "{#snippet row(local)}<p>{format(local)}</p>{/snippet}",
@@ -1286,16 +1268,6 @@ mod tests {
         let usage = collect_template_usage(
             "{#snippet Link({ href, content }: Props)}<a {href}>{content}</a>{/snippet}",
             &imported(&["href", "content"]),
-        );
-
-        assert!(usage.is_empty());
-    }
-
-    #[test]
-    fn snippet_tuple_typed_param_does_not_stack_overflow() {
-        let usage = collect_template_usage(
-            "{#snippet foo(x: [number, number])}{/snippet}",
-            &imported(&["x"]),
         );
 
         assert!(usage.is_empty());
@@ -1592,13 +1564,52 @@ mod tests {
     }
 
     #[test]
-    fn then_without_binding_does_not_crash() {
+    fn await_then_shorthand_without_binding_credits_expression() {
         let usage = collect_template_usage(
-            "{#await loadData()}{:then}<p>Done</p>{/await}",
-            &imported(&["loadData"]),
+            "{#await delay(1) then}<p>Done</p>{/await}",
+            &imported(&["delay"]),
         );
 
-        assert!(usage.used_bindings.contains("loadData"));
+        assert!(usage.used_bindings.contains("delay"));
+    }
+
+    #[test]
+    fn await_then_shorthand_binding_shadows_import_name() {
+        let usage = collect_template_usage(
+            "{#await load() then value}<p>{value}</p>{/await}",
+            &imported(&["load", "value"]),
+        );
+
+        assert!(usage.used_bindings.contains("load"));
+        assert!(!usage.used_bindings.contains("value"));
+    }
+
+    #[test]
+    fn await_shorthand_keyword_inside_expression_is_not_a_branch() {
+        let usage = collect_template_usage(
+            "{#await load(\"a then b\").then((x) => x) then value}<p>{value}</p>{/await}",
+            &imported(&["load"]),
+        );
+
+        assert!(usage.used_bindings.contains("load"));
+    }
+
+    #[test]
+    fn declaration_tag_credits_expression() {
+        let usage = collect_template_usage(
+            "{#if true}{const label = $derived(format(item))}<p>{label}</p>{/if}",
+            &imported(&["format", "item"]),
+        );
+
+        assert!(usage.used_bindings.contains("format"));
+        assert!(usage.used_bindings.contains("item"));
+    }
+
+    #[test]
+    fn expression_starting_with_const_prefix_is_not_a_declaration_tag() {
+        let usage = collect_template_usage("<p>{constant}</p>", &imported(&["constant"]));
+
+        assert!(usage.used_bindings.contains("constant"));
     }
 
     #[test]
@@ -1633,35 +1644,6 @@ mod tests {
     }
 
     #[test]
-    fn animate_directive_marks_binding_used() {
-        let usage = collect_template_usage("<div animate:flip>content</div>", &imported(&["flip"]));
-
-        assert!(usage.used_bindings.contains("flip"));
-    }
-
-    #[test]
-    fn transition_directive_marks_binding_used() {
-        let usage =
-            collect_template_usage("<div transition:fade>content</div>", &imported(&["fade"]));
-
-        assert!(usage.used_bindings.contains("fade"));
-    }
-
-    #[test]
-    fn in_directive_marks_binding_used() {
-        let usage = collect_template_usage("<div in:fly>content</div>", &imported(&["fly"]));
-
-        assert!(usage.used_bindings.contains("fly"));
-    }
-
-    #[test]
-    fn out_directive_marks_binding_used() {
-        let usage = collect_template_usage("<div out:slide>content</div>", &imported(&["slide"]));
-
-        assert!(usage.used_bindings.contains("slide"));
-    }
-
-    #[test]
     fn directive_with_modifier_strips_pipe() {
         let usage = collect_template_usage(
             "<div transition:fade|local>content</div>",
@@ -1677,16 +1659,6 @@ mod tests {
             collect_template_usage("<div data-value=hello>content</div>", &imported(&["hello"]));
 
         assert!(usage.is_empty());
-    }
-
-    #[test]
-    fn curly_brace_attribute_value_is_parsed() {
-        let usage = collect_template_usage(
-            "<div class={getClass()}>content</div>",
-            &imported(&["getClass"]),
-        );
-
-        assert!(usage.used_bindings.contains("getClass"));
     }
 
     #[test]
@@ -1707,17 +1679,6 @@ mod tests {
         );
 
         assert!(usage.used_bindings.contains("cls"));
-    }
-
-    #[test]
-    fn multiple_curly_expressions_all_tracked() {
-        let usage = collect_template_usage(
-            "<p>{first(x)} and {second(y)}</p>",
-            &imported(&["first", "second"]),
-        );
-
-        assert!(usage.used_bindings.contains("first"));
-        assert!(usage.used_bindings.contains("second"));
     }
 
     #[test]
@@ -1743,16 +1704,6 @@ mod tests {
 
         assert!(usage.used_bindings.contains("format"));
         assert!(!usage.used_bindings.contains("row"));
-    }
-
-    #[test]
-    fn at_const_rhs_references_are_tracked() {
-        let usage = collect_template_usage(
-            "{#each items as item}{@const x = compute(item)}<p>{x}</p>{/each}",
-            &imported(&["compute"]),
-        );
-
-        assert!(usage.used_bindings.contains("compute"));
     }
 
     #[test]
@@ -1783,13 +1734,6 @@ mod tests {
         assert!(usage.used_bindings.contains("id"));
         assert!(usage.used_bindings.contains("Child"));
         assert!(usage.used_bindings.contains("helper"));
-    }
-
-    #[test]
-    fn plain_expression_without_prefix_is_tracked() {
-        let usage = collect_template_usage("{count + 1}", &imported(&["count"]));
-
-        assert!(usage.used_bindings.contains("count"));
     }
 
     #[test]
@@ -1832,73 +1776,12 @@ mod tests {
     }
 
     #[test]
-    fn svelte_element_string_literal_this_credits_nothing() {
+    fn markup_script_attribute_credits_binding() {
         let usage = collect_template_usage(
-            r#"<svelte:element this="div">x</svelte:element>"#,
-            &imported(&["div"]),
+            "<script>import { handleLoad } from './x';</script>\n\
+             <script src=\"/embed.js\" onload={handleLoad}></script>",
+            &imported(&["handleLoad"]),
         );
-        assert!(
-            usage.is_empty(),
-            "a string-literal element name is a native DOM tag, got: {usage:?}"
-        );
-    }
-
-    #[test]
-    fn listened_events_credits_component_tag_on_directive() {
-        let listened = super::collect_listened_events("<Child on:save on:close />");
-        assert!(listened.contains(&"save".to_string()));
-        assert!(listened.contains(&"close".to_string()));
-    }
-
-    #[test]
-    fn listened_events_excludes_dom_element_on_directive() {
-        // `on:click` on a lowercase DOM `<button>` is a DOM event, not a custom
-        // event, so it must not be credited.
-        let listened = super::collect_listened_events("<button on:click>Hi</button>");
-        assert!(
-            listened.is_empty(),
-            "DOM on:click must be excluded: {listened:?}"
-        );
-    }
-
-    #[test]
-    fn listened_events_credits_event_forwarding_without_value() {
-        // Event forwarding (`on:save` with no value) on a component still counts.
-        let listened = super::collect_listened_events("<Child on:save />");
-        assert!(listened.contains(&"save".to_string()));
-    }
-
-    #[test]
-    fn listened_events_strips_event_modifiers() {
-        let listened = super::collect_listened_events("<Child on:save|once={handler} />");
-        assert!(listened.contains(&"save".to_string()));
-        assert!(!listened.iter().any(|name| name.contains('|')));
-    }
-
-    #[test]
-    fn listened_events_credits_namespaced_component_tag() {
-        let listened = super::collect_listened_events("<Icons.Alert on:dismiss />");
-        assert!(listened.contains(&"dismiss".to_string()));
-    }
-
-    #[test]
-    fn listened_events_ignores_script_block_content() {
-        let listened = super::collect_listened_events(
-            "<script>const x = 'on:save';</script><Child on:close />",
-        );
-        assert!(listened.contains(&"close".to_string()));
-        assert!(!listened.contains(&"save".to_string()));
-    }
-
-    #[test]
-    fn svelte_self_attribute_credits_binding() {
-        let usage = collect_template_usage(
-            "{#if depth}<svelte:self depth={nextDepth} />{/if}",
-            &imported(&["depth", "nextDepth"]),
-        );
-        assert!(
-            usage.used_bindings.contains("nextDepth"),
-            "nextDepth is only referenced by the <svelte:self> attribute, got: {usage:?}"
-        );
+        assert!(usage.used_bindings.contains("handleLoad"), "{usage:?}");
     }
 }

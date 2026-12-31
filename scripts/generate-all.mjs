@@ -16,6 +16,9 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { assertLocalResolution } from "./assert-local-resolution.mjs";
 import { checkGithubActionsFile } from "./check-contract-surfaces.mjs";
 import {
+  CODE_WORKER_FILES,
+  CODE_WORKER_SOURCE_ROOT,
+  CODE_WORKER_TARGET_ROOT,
   MUTATION_COMPANION_FILES,
   MUTATION_COMPANION_SOURCE_ROOT,
   MUTATION_COMPANION_TARGET_ROOT,
@@ -26,9 +29,10 @@ import { runGenerationTransaction } from "./generation-transaction.mjs";
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const CAPABILITY_SCHEMA_PATH = "npm/fallow/capabilities.json";
-const ISSUE_REGISTRY_PATH = "npm/fallow/issue-registry.json";
+const RULE_REGISTRY_PATH = "npm/fallow/rule-registry.json";
 const OUTPUT_SCHEMA_PATH = "docs/output-schema.json";
-const SIMILAR_CODE_SNAPSHOT_SCHEMA_PATH = "crates/api/similar-code-snapshot-schema.json";
+const CLI_REFERENCE_PATH = "docs/cli-reference.json";
+const SIMILAR_CODE_SNAPSHOT_SCHEMA_PATH = "crates/mcp/similar-code-snapshot-schema.json";
 /**
  * The maintainer copy in `.agents/skills/fallow` is not a target here. The
  * adapter generator mirrors it from the released tree, so the released tree
@@ -36,9 +40,9 @@ const SIMILAR_CODE_SNAPSHOT_SCHEMA_PATH = "crates/api/similar-code-snapshot-sche
  */
 const AGENT_DOCS_TARGETS = ["npm/fallow/skills/fallow"];
 const AGENT_DOCS_SEED_RECORD_PATH = "scripts/agent-doc-curated-seeds.json";
-const TYPE_AWARE_MANIFEST_PATH = "crates/api/type-aware-protocol.json";
+const TYPE_AWARE_MANIFEST_PATH = "crates/engine/type-aware-protocol.json";
 const TYPE_AWARE_MODULE_PATH = "tools/type-aware-sidecar/src/generated-protocol.mjs";
-const MUTATION_RUNNER_MANIFEST_PATH = "crates/api/mutation-runner-protocol.json";
+const MUTATION_RUNNER_MANIFEST_PATH = "crates/mutation-runner/mutation-runner-protocol.json";
 const MUTATION_RUNNER_PROTOCOL_FILE = "generated-protocol.mjs";
 const EXTENSION_CODEGEN_PATH = "editors/vscode/scripts/codegen-contracts.mjs";
 
@@ -66,6 +70,8 @@ const cargoFallow = (subcommand, ...args) =>
     "--quiet",
     "-p",
     "fallow-cli",
+    "--features",
+    "schema",
     "--bin",
     "fallow",
     "--",
@@ -95,46 +101,38 @@ const writeStaged = (stagingRoot, path, content) => {
 
 export const ensureTrailingNewline = (text) => (text.endsWith("\n") ? text : `${text}\n`);
 
-export const issueRegistry = (capabilitySchema) => {
-  const parsed = JSON.parse(capabilitySchema);
-  const issueTypes = (parsed.issue_types ?? []).toSorted((a, b) => {
-    const leftIndex = Number.isInteger(a.registry_index)
-      ? a.registry_index
-      : Number.MAX_SAFE_INTEGER;
-    const rightIndex = Number.isInteger(b.registry_index)
-      ? b.registry_index
-      : Number.MAX_SAFE_INTEGER;
-    return leftIndex - rightIndex || String(a.id).localeCompare(String(b.id));
-  });
-  return ensureTrailingNewline(
-    JSON.stringify(
-      {
-        schema_version: 1,
-        source: "fallow schema issue_types",
-        issue_types: issueTypes,
-      },
-      null,
-      2,
-    ),
-  );
-};
-
 const generateSchemaFiles = (stagingRoot) => {
-  const configSchema = ensureTrailingNewline(cargoFallow("config-schema", "--pretty"));
-  const pluginSchema = ensureTrailingNewline(cargoFallow("plugin-schema", "--pretty"));
-  const rulePackSchema = ensureTrailingNewline(cargoFallow("rule-pack-schema", "--pretty"));
+  // Generate both copies from the Rust types, even when the packaged files are stale.
+  for (const [command, file] of [
+    ["config", "schema.json"],
+    ["plugin", "plugin-schema.json"],
+    ["rule-pack", "rule-pack-schema.json"],
+  ]) {
+    const schema = ensureTrailingNewline(cargoFallow("schema", command, "--pretty"));
+    writeStaged(stagingRoot, file, schema);
+    writeStaged(stagingRoot, `crates/config/schemas/${file}`, schema);
+  }
   const capabilitySchema = ensureTrailingNewline(cargoFallow("schema", "--pretty"));
-  const registry = issueRegistry(capabilitySchema);
+  const cliReference = ensureTrailingNewline(cargoFallow("schema", "--cli-reference", "--pretty"));
+  const registry = ensureTrailingNewline(cargoFallow("schema", "rules", "--pretty"));
   const output = ensureTrailingNewline(outputSchema());
   const similarCodeSnapshotSchema = ensureTrailingNewline(outputSchema("--similar-code-snapshot"));
 
-  writeStaged(stagingRoot, "schema.json", configSchema);
-  writeStaged(stagingRoot, "plugin-schema.json", pluginSchema);
-  writeStaged(stagingRoot, "rule-pack-schema.json", rulePackSchema);
   writeStaged(stagingRoot, CAPABILITY_SCHEMA_PATH, capabilitySchema);
-  writeStaged(stagingRoot, ISSUE_REGISTRY_PATH, registry);
+  writeStaged(stagingRoot, RULE_REGISTRY_PATH, registry);
+  writeStaged(stagingRoot, CLI_REFERENCE_PATH, cliReference);
   writeStaged(stagingRoot, OUTPUT_SCHEMA_PATH, output);
   writeStaged(stagingRoot, SIMILAR_CODE_SNAPSHOT_SCHEMA_PATH, similarCodeSnapshotSchema);
+};
+
+const generateConfigTypes = (stagingRoot) => {
+  run("node", ["scripts/generate-config-types.mjs"], {
+    env: {
+      FALLOW_CODEGEN_CONFIG_SCHEMA: join(stagingRoot, "schema.json"),
+      FALLOW_GENERATION_OUTPUT_ROOT: stagingRoot,
+    },
+    stdio: "inherit",
+  });
 };
 
 const generateExtensionContracts = (stagingRoot) => {
@@ -185,6 +183,7 @@ export const generateTypeAwareProtocol = (stagingRoot) => {
     "analysis_operation",
     "status_operation",
     "mutant_typecheck_operation",
+    "call_evidence_operation",
     "query_operations",
     "session_envelope_types",
     "backend",
@@ -206,11 +205,7 @@ export const generateTypeAwareProtocol = (stagingRoot) => {
         typeof backend?.family !== "string" ||
         typeof backend.package !== "string" ||
         typeof backend.version !== "string" ||
-        !SEMVER_CORE.test(backend.minimum_version) ||
-        !SEMVER_CORE.test(backend.below_version) ||
-        compareVersionCores(backend.minimum_version, backend.below_version) >= 0 ||
-        compareVersionCores(backend.version, backend.minimum_version) < 0 ||
-        compareVersionCores(backend.version, backend.below_version) >= 0,
+        !isValidSupportedRanges(backend.supported_ranges, backend.version),
     ) ||
     new Set([manifest.backend, ...manifest.experimental_backends].map((backend) => backend.family))
       .size !==
@@ -224,7 +219,7 @@ export const generateTypeAwareProtocol = (stagingRoot) => {
   writeStaged(
     stagingRoot,
     TYPE_AWARE_MODULE_PATH,
-    `// Generated from crates/api/type-aware-protocol.json. Do not edit.\n\
+    `// Generated from crates/engine/type-aware-protocol.json. Do not edit.\n\
 export const TYPE_AWARE_PROTOCOL = Object.freeze({\n\
   schema_version: ${manifest.schema_version},\n\
   wire_protocol_version: ${manifest.wire_protocol_version},\n\
@@ -232,20 +227,20 @@ export const TYPE_AWARE_PROTOCOL = Object.freeze({\n\
   analysis_operation: ${string(manifest.analysis_operation)},\n\
   status_operation: ${string(manifest.status_operation)},\n\
   mutant_typecheck_operation: ${string(manifest.mutant_typecheck_operation)},\n\
+  call_evidence_operation: ${string(manifest.call_evidence_operation)},\n\
   query_operations: [${stringArray(manifest.query_operations)}],\n\
   session_envelope_types: [${stringArray(manifest.session_envelope_types)}],\n\
   backend: {\n\
     family: ${string(manifest.backend.family)},\n\
     version: ${string(manifest.backend.version)},\n\
-    minimum_version: ${string(manifest.backend.minimum_version)},\n\
-    below_version: ${string(manifest.backend.below_version)},\n\
+${supportedRangesSource(manifest.backend.supported_ranges, "    ")}\
     package: ${string(manifest.backend.package)},\n\
   },\n\
   experimental_backends: [\n\
 ${manifest.experimental_backends
   .map(
     (backend) =>
-      `    {\n      family: ${string(backend.family)},\n      package: ${string(backend.package)},\n      version: ${string(backend.version)},\n      minimum_version: ${string(backend.minimum_version)},\n      below_version: ${string(backend.below_version)},\n    },\n`,
+      `    {\n      family: ${string(backend.family)},\n      package: ${string(backend.package)},\n      version: ${string(backend.version)},\n${supportedRangesSource(backend.supported_ranges, "      ")}    },\n`,
   )
   .join("")}\
   ],\n\
@@ -259,6 +254,7 @@ export const SEMANTIC_SCHEMA_VERSION = TYPE_AWARE_PROTOCOL.semantic_schema_versi
 export const ANALYSIS_OPERATION = TYPE_AWARE_PROTOCOL.analysis_operation;\n\
 export const STATUS_OPERATION = TYPE_AWARE_PROTOCOL.status_operation;\n\
 export const MUTANT_TYPECHECK_OPERATION = TYPE_AWARE_PROTOCOL.mutant_typecheck_operation;\n\
+export const CALL_EVIDENCE_OPERATION = TYPE_AWARE_PROTOCOL.call_evidence_operation;\n\
 export const QUERY_OPERATIONS = Object.freeze(TYPE_AWARE_PROTOCOL.query_operations);\n\
 export const SESSION_ENVELOPE_TYPES = Object.freeze(TYPE_AWARE_PROTOCOL.session_envelope_types);\n\
 export const BACKEND_FAMILY = TYPE_AWARE_PROTOCOL.backend.family;\n\
@@ -284,6 +280,7 @@ const MUTATION_RUNNER_LIST_KEYS = [
   "in_band_markers",
 ];
 const MUTATION_RUNNER_RUNTIME_KEYS = ["global_name", "active_function", "hit_function"];
+const MUTATION_RUNNER_REPLAY_LIST_KEYS = ["sides", "outcomes"];
 const SEMVER_CORE = /^\d+\.\d+\.\d+$/u;
 const versionCoreParts = (version) =>
   version
@@ -295,6 +292,41 @@ const compareVersionCores = (left, right) => {
   return [0, 1, 2].map((index) => (a[index] ?? 0) - (b[index] ?? 0)).find((d) => d !== 0) ?? 0;
 };
 const ENV_NAME = /^[A-Z][A-Z0-9_]*$/u;
+
+/**
+ * A backend accepts a version that is in one of its `supported_ranges`. The
+ * ranges are half-open, ascending and disjoint, and the tested `version` is
+ * in one of them.
+ */
+const isValidSupportedRanges = (ranges, version) =>
+  Array.isArray(ranges) &&
+  ranges.length > 0 &&
+  ranges.every(
+    (range, index) =>
+      SEMVER_CORE.test(range?.minimum_version) &&
+      SEMVER_CORE.test(range.below_version) &&
+      compareVersionCores(range.minimum_version, range.below_version) < 0 &&
+      (index === 0 ||
+        compareVersionCores(ranges[index - 1].below_version, range.minimum_version) <= 0),
+  ) &&
+  ranges.some(
+    (range) =>
+      compareVersionCores(version, range.minimum_version) >= 0 &&
+      compareVersionCores(version, range.below_version) < 0,
+  );
+
+const GENERATED_LINE_WIDTH = 100;
+
+/** The `supported_ranges` property in the layout that oxfmt keeps. */
+const supportedRangesSource = (ranges, indent) => {
+  const entries = ranges.map(
+    (range) =>
+      `{ minimum_version: ${JSON.stringify(range.minimum_version)}, below_version: ${JSON.stringify(range.below_version)} }`,
+  );
+  const inline = `${indent}supported_ranges: [${entries.join(", ")}],`;
+  if (inline.length <= GENERATED_LINE_WIDTH) return `${inline}\n`;
+  return `${indent}supported_ranges: [\n${entries.map((entry) => `${indent}  ${entry},\n`).join("")}${indent}],\n`;
+};
 
 const isNonEmptyString = (value) => typeof value === "string" && value.length > 0;
 
@@ -315,6 +347,10 @@ const MUTATION_RUNNER_MANIFEST_CHECKS = [
   (manifest) => ENV_NAME.test(manifest.session_token_env ?? ""),
   (manifest) => MUTATION_RUNNER_LIST_KEYS.every((key) => isNonEmptyStringList(manifest[key])),
   (manifest) => hasStringFields(manifest.runtime, MUTATION_RUNNER_RUNTIME_KEYS),
+  (manifest) =>
+    Number.isSafeInteger(manifest.replay?.contract_version) &&
+    manifest.replay.contract_version > 0 &&
+    MUTATION_RUNNER_REPLAY_LIST_KEYS.every((key) => isNonEmptyStringList(manifest.replay[key])),
   (manifest) =>
     Array.isArray(manifest.runners) &&
     manifest.runners.length > 0 &&
@@ -397,7 +433,7 @@ export const RUNNERS = MUTATION_RUNNER_PROTOCOL.runners;\n`,
 };
 
 /**
- * Copies the companion runtime files into `fallow-api`. The copy of the
+ * Copies the companion runtime files into `fallow-mutation-runner`. The copy of the
  * constants module comes from the staging root, so one generation run gives
  * the same text in both places.
  */
@@ -414,14 +450,28 @@ export const generateMutationCompanion = (stagingRoot) => {
   }
 };
 
+export const generateCodeWorkerCompanion = (stagingRoot) => {
+  for (const file of CODE_WORKER_FILES) {
+    const sourcePath = `${CODE_WORKER_SOURCE_ROOT}/${file}`;
+    const text = readFileSync(join(REPO_ROOT, sourcePath), "utf8");
+    writeStaged(
+      stagingRoot,
+      `${CODE_WORKER_TARGET_ROOT}/${file}`,
+      `// Generated from ${sourcePath}. Do not edit.\n${text}`,
+    );
+  }
+};
+
 const generateAllPhases = (stagingRoot) => {
   generateSchemaFiles(stagingRoot);
+  generateConfigTypes(stagingRoot);
   generateExtensionContracts(stagingRoot);
   generateAgentDocs(stagingRoot);
   generateNapiTypes(stagingRoot);
   generateTypeAwareProtocol(stagingRoot);
   generateMutationRunnerProtocol(stagingRoot);
   generateMutationCompanion(stagingRoot);
+  generateCodeWorkerCompanion(stagingRoot);
 };
 
 const checkContractSurfaceCoverage = () => {

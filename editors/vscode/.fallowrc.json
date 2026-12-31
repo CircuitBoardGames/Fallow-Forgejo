@@ -5,6 +5,7 @@
     "src/types.ts",
     "src/generated/output-contract.d.ts"
   ],
+  "supportEntry": ["scripts/watch-loop-harness.mjs"],
   "ignorePatterns": [
     "test/integration/fixtures/**"
   ],
@@ -31,7 +32,7 @@
     }
   ],
   "rules": {
-    "unlisted-dependencies": "warn",
-    "unresolved-imports": "warn"
+    "unlisted-dependency": "warn",
+    "unresolved-import": "warn"
   }
 }

@@ -4,6 +4,13 @@
 //! explicit so analysis never interprets an uninspected consumer as an empty call.
 
 mod classes;
+mod requires;
+pub use requires::RequireInput;
+#[cfg(test)]
+mod spread_tests;
+
+use std::cell::RefCell;
+use std::rc::Rc;
 
 use oxc_ast::{AstKind, ast::*};
 use oxc_semantic::Semantic;
@@ -17,6 +24,35 @@ use fallow_types::extract::{
 
 use crate::js_text::JsText;
 
+/// Most keys that a spread binding records. A larger object is not recorded.
+const MAX_SPREAD_KEYS: usize = 512;
+
+/// Deepest nesting of spreads and object literals that key resolution
+/// follows. Bindings declared before their use resolve one level deep,
+/// because resolution walks the objects in declaration order.
+const MAX_SPREAD_DEPTH: usize = 64;
+
+/// Why the keys of an object are not known.
+#[derive(Clone, Copy)]
+enum KeysUnknown {
+    /// The object has a key that is not static, or a spread of an unknown
+    /// value. This does not depend on where resolution started.
+    Opaque,
+    /// Resolution reached [`MAX_SPREAD_DEPTH`]. A start nearer to the object
+    /// can still resolve it, so this result is not memoized.
+    TooDeep,
+}
+
+enum KeysMemo {
+    InProgress,
+    Done(Result<Rc<[String]>, KeysUnknown>),
+}
+
+#[cfg(test)]
+thread_local! {
+    static OBJECT_KEY_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 #[derive(Clone)]
 struct PropShape {
     name: String,
@@ -28,21 +64,26 @@ struct PropShape {
 pub fn collect(
     semantic: &Semantic<'_>,
     imports: &[ImportInfo],
+    requires: RequireInput<'_>,
     exports: &[crate::ExportInfo],
 ) -> ComponentContractFacts {
     let framework = jsx_framework(imports);
     let mut collector = ContractCollector {
         semantic,
         imports,
+        create_require_aliases: requires.create_require_aliases,
         framework,
         facts: ComponentContractFacts::default(),
         types: FxHashMap::default(),
         aliases: FxHashMap::default(),
+        requires: requires::RequireBindings::default(),
         objects: FxHashMap::default(),
+        object_keys_memo: RefCell::default(),
         inspected_references: FxHashSet::default(),
         components: FxHashSet::default(),
     };
     collector.collect_shapes();
+    collector.collect_requires(requires.calls);
     collector.collect_alias_bindings();
     collector.collect_spread_bindings();
     collector.collect_declarations();
@@ -71,11 +112,16 @@ fn jsx_framework(imports: &[ImportInfo]) -> ComponentFramework {
 struct ContractCollector<'s, 'a> {
     semantic: &'s Semantic<'a>,
     imports: &'s [ImportInfo],
+    create_require_aliases: &'s FxHashSet<String>,
     framework: ComponentFramework,
     facts: ComponentContractFacts,
     types: FxHashMap<u32, Option<Vec<PropShape>>>,
     aliases: FxHashMap<u32, &'s IdentifierReference<'a>>,
+    requires: requires::RequireBindings,
     objects: FxHashMap<u32, &'s ObjectExpression<'a>>,
+    /// Keys of each `objects` entry, so that an object that many spreads
+    /// name resolves once.
+    object_keys_memo: RefCell<FxHashMap<u32, KeysMemo>>,
     inspected_references: FxHashSet<u32>,
     components: FxHashSet<u32>,
 }
@@ -95,26 +141,35 @@ impl ContractCollector<'_, '_> {
     }
 
     fn binding_reference(&self, id: &IdentifierReference<'_>, depth: usize) -> ComponentReference {
-        let Some(span_start) = self.reference_span(id) else {
+        let Some(reference_id) = id.reference_id.get() else {
             return ComponentReference::Unknown;
         };
+        let Some(symbol) = self
+            .semantic
+            .scoping()
+            .get_reference(reference_id)
+            .symbol_id()
+        else {
+            return ComponentReference::Unknown;
+        };
+        self.symbol_reference(symbol, depth)
+    }
+
+    fn symbol_reference(&self, symbol: oxc_semantic::SymbolId, depth: usize) -> ComponentReference {
+        let scoping = self.semantic.scoping();
+        let span_start = scoping.symbol_span(symbol).start;
         if depth > self.aliases.len() {
             return ComponentReference::Unknown;
         }
         if let Some(alias) = self.aliases.get(&span_start) {
             return self.binding_reference(alias, depth + 1);
         }
-        let scoping = self.semantic.scoping();
-        let Some(reference_id) = id.reference_id.get() else {
-            return ComponentReference::Unknown;
-        };
-        let reference = scoping.get_reference(reference_id);
-        let Some(symbol) = reference.symbol_id() else {
-            return ComponentReference::Unknown;
-        };
+        if let Some(target) = self.requires.target(span_start) {
+            return target.clone();
+        }
         let name = scoping.symbol_name(symbol).to_string();
         if scoping.symbol_scope_id(symbol) == scoping.root_scope_id()
-            && self.imports.iter().any(|i| i.local_name == name)
+            && self.imports.iter().any(|i| i.local_name() == name)
         {
             return ComponentReference::Import {
                 local: name,
@@ -124,16 +179,34 @@ impl ContractCollector<'_, '_> {
         ComponentReference::Local { name, span_start }
     }
 
+    /// Whether an import reference names a whole module object.
+    fn is_namespace_binding(&self, local: &str, span_start: u32) -> bool {
+        if self.requires.is_load(span_start) {
+            return self.requires.is_module_object(span_start);
+        }
+        self.imports.iter().any(|import| {
+            import.local_name() == local
+                && matches!(
+                    import.imported_name(),
+                    fallow_types::extract::ImportedName::Namespace
+                )
+        })
+    }
+
     fn collect_alias_bindings(&mut self) {
         let scoping = self.semantic.scoping();
         for symbol in scoping.symbol_ids() {
             if scoping.symbol_scope_id(symbol) != scoping.root_scope_id() {
                 continue;
             }
-            let Some(alias) = self.aliases.get(&scoping.symbol_span(symbol).start) else {
+            let span_start = scoping.symbol_span(symbol).start;
+            let target = if let Some(alias) = self.aliases.get(&span_start) {
+                self.binding_reference(alias, 0)
+            } else if let Some(target) = self.requires.target(span_start) {
+                target.clone()
+            } else {
                 continue;
             };
-            let target = self.binding_reference(alias, 0);
             if !matches!(target, ComponentReference::Unknown) {
                 self.facts
                     .aliases
@@ -173,7 +246,9 @@ impl ContractCollector<'_, '_> {
                     }
                     match decl.init.as_ref().map(Expression::without_parentheses) {
                         Some(Expression::Identifier(alias)) => {
-                            self.aliases.insert(id.span.start, alias);
+                            if !self.in_ts_namespace(node.id()) {
+                                self.aliases.insert(id.span.start, alias);
+                            }
                         }
                         Some(Expression::ObjectExpression(object)) => {
                             self.objects.insert(id.span.start, object);
@@ -205,7 +280,12 @@ impl ContractCollector<'_, '_> {
     }
 
     fn collect_spread_bindings(&mut self) {
-        for (&span, object) in &self.objects {
+        let mut declaration_order: Vec<u32> = self.objects.keys().copied().collect();
+        declaration_order.sort_unstable();
+        for span in declaration_order {
+            let _ = self.binding_keys(span, 0);
+        }
+        for &span in self.objects.keys() {
             let Some(symbol) = self
                 .semantic
                 .scoping()
@@ -220,11 +300,10 @@ impl ContractCollector<'_, '_> {
             {
                 continue;
             }
-            let Some(mut keys) = self.object_keys(object, 0) else {
+            let Ok(keys) = self.binding_keys(span, 0) else {
                 continue;
             };
-            keys.sort_unstable();
-            keys.dedup();
+            let keys = keys.to_vec();
             self.facts
                 .spread_bindings
                 .push(fallow_types::extract::ComponentSpreadBinding {
@@ -266,59 +345,16 @@ impl ContractCollector<'_, '_> {
                             false,
                             None,
                         );
+                        self.escape_indirect_component(
+                            node.id(),
+                            id.name.as_str(),
+                            id.span.start,
+                            function.is_expression(),
+                        );
                     }
                 }
                 AstKind::VariableDeclarator(decl) => {
-                    self.astro_props(decl);
-                    if let Some(Expression::CallExpression(call)) =
-                        decl.init.as_ref().map(Expression::without_parentheses)
-                    {
-                        self.macro_props(&decl.id, decl.type_annotation.as_deref(), call);
-                    }
-                    let BindingPattern::BindingIdentifier(id) = &decl.id else {
-                        continue;
-                    };
-                    if self
-                        .semantic
-                        .nodes()
-                        .ancestor_kinds(node.id())
-                        .take(2)
-                        .any(|kind| matches!(kind, AstKind::ExportDeclaration(_)))
-                        && matches!(self.semantic.nodes().parent_kind(node.id()), AstKind::VariableDeclaration(variable) if variable.kind == VariableDeclarationKind::Let)
-                    {
-                        self.legacy_svelte_prop(id, decl);
-                    }
-                    let Some(init) = &decl.init else { continue };
-                    if is_component_name(id.name.as_str()) {
-                        match init.without_parentheses() {
-                            Expression::ArrowFunctionExpression(arrow)
-                                if crate::visitor::react::arrow_returns_jsx(arrow) =>
-                            {
-                                self.function_props(
-                                    id.name.as_str(),
-                                    id.span.start,
-                                    &arrow.params,
-                                    false,
-                                    None,
-                                );
-                            }
-                            Expression::FunctionExpression(function)
-                                if crate::visitor::react::function_body_returns_jsx(
-                                    function.body.as_deref(),
-                                ) =>
-                            {
-                                self.function_props(
-                                    id.name.as_str(),
-                                    id.span.start,
-                                    &function.params,
-                                    false,
-                                    None,
-                                );
-                            }
-                            Expression::CallExpression(call) => self.wrapper_props(id, call),
-                            _ => {}
-                        }
-                    }
+                    self.variable_declarator_props(node.id(), decl);
                 }
                 AstKind::ObjectExpression(object) => {
                     let supported = matches!(
@@ -345,6 +381,93 @@ impl ContractCollector<'_, '_> {
         }
         // `interface Props` is the declaration contract of an Astro component.
         // It is retained provisionally and assigned to Astro only by the SFC path.
+    }
+
+    fn variable_declarator_props(
+        &mut self,
+        node: oxc_semantic::NodeId,
+        decl: &VariableDeclarator<'_>,
+    ) {
+        self.astro_props(decl);
+        if let Some(Expression::CallExpression(call)) =
+            decl.init.as_ref().map(Expression::without_parentheses)
+        {
+            self.macro_props(&decl.id, decl.type_annotation.as_deref(), call);
+        }
+        let BindingPattern::BindingIdentifier(id) = &decl.id else {
+            return;
+        };
+        if self
+            .semantic
+            .nodes()
+            .ancestor_kinds(node)
+            .take(2)
+            .any(|kind| matches!(kind, AstKind::ExportDeclaration(_)))
+            && matches!(self.semantic.nodes().parent_kind(node), AstKind::VariableDeclaration(variable) if variable.kind == VariableDeclarationKind::Let)
+        {
+            self.legacy_svelte_prop(id, decl);
+        }
+        let Some(init) = &decl.init else { return };
+        if is_component_name(id.name.as_str()) {
+            match init.without_parentheses() {
+                Expression::ArrowFunctionExpression(arrow)
+                    if crate::visitor::react::arrow_returns_jsx(arrow) =>
+                {
+                    self.function_props(
+                        id.name.as_str(),
+                        id.span.start,
+                        &arrow.params,
+                        false,
+                        None,
+                    );
+                }
+                Expression::FunctionExpression(function)
+                    if crate::visitor::react::function_body_returns_jsx(
+                        function.body.as_deref(),
+                    ) =>
+                {
+                    self.function_props(
+                        id.name.as_str(),
+                        id.span.start,
+                        &function.params,
+                        false,
+                        None,
+                    );
+                }
+                Expression::CallExpression(call) => self.wrapper_props(id, call),
+                _ => {}
+            }
+            self.escape_indirect_component(node, id.name.as_str(), id.span.start, false);
+        }
+    }
+
+    fn in_ts_namespace(&self, node: oxc_semantic::NodeId) -> bool {
+        self.semantic
+            .nodes()
+            .ancestor_kinds(node)
+            .any(|kind| matches!(kind, AstKind::TSNamespaceDeclaration(_)))
+    }
+
+    /// Mark a named function expression or a component inside a TypeScript
+    /// namespace as escaped. Callers reach these through another binding, an
+    /// object property, or a namespace member. This also covers non-exported
+    /// components inside a namespace.
+    fn escape_indirect_component(
+        &mut self,
+        node: oxc_semantic::NodeId,
+        name: &str,
+        span_start: u32,
+        is_expression: bool,
+    ) {
+        if !self.components.contains(&span_start) {
+            return;
+        }
+        if is_expression || self.in_ts_namespace(node) {
+            self.facts.escapes.push(ComponentReference::Local {
+                name: name.to_string(),
+                span_start,
+            });
+        }
     }
 
     fn legacy_svelte_prop(&mut self, id: &BindingIdentifier<'_>, decl: &VariableDeclarator<'_>) {
@@ -389,7 +512,7 @@ impl ContractCollector<'_, '_> {
         if let BindingPattern::ObjectPattern(object) = &decl.id {
             incomplete = object.rest.is_some();
             for property in &object.properties {
-                let Some(name) = static_key(&property.key, property.computed) else {
+                let Some(name) = static_key(&property.key) else {
                     incomplete = true;
                     continue;
                 };
@@ -435,15 +558,15 @@ impl ContractCollector<'_, '_> {
         let Some(import) = self
             .imports
             .iter()
-            .find(|import| import.local_name == local)
+            .find(|import| import.local_name() == local)
         else {
             return;
         };
-        let fallow_types::extract::ImportedName::Named(imported) = &import.imported_name else {
+        let fallow_types::extract::ImportedName::Named(imported) = import.imported_name() else {
             return;
         };
         let recognized = (matches!(import.source.as_str(), "react" | "preact/compat")
-            && matches!(imported.as_str(), "memo" | "forwardRef"))
+            && matches!(imported, "memo" | "forwardRef"))
             || ((import.source.starts_with("@builder.io/qwik")
                 || import.source.starts_with("@qwik.dev/"))
                 && imported == "component$");
@@ -502,7 +625,7 @@ impl ContractCollector<'_, '_> {
             BindingPattern::ObjectPattern(object) => {
                 incomplete |= object.rest.is_some();
                 for property in &object.properties {
-                    let Some(public) = static_key(&property.key, property.computed) else {
+                    let Some(public) = static_key(&property.key) else {
                         incomplete = true;
                         continue;
                     };
@@ -653,7 +776,7 @@ impl ContractCollector<'_, '_> {
                     if let Some(Expression::ObjectExpression(defaults)) =
                         call.arguments.get(1).and_then(Argument::as_expression)
                     {
-                        let keys = self.object_keys(defaults, 0);
+                        let keys = self.object_keys(defaults, 0).ok();
                         for prop in &mut self.facts.declarations[start..] {
                             if keys.as_ref().is_some_and(|keys| keys.contains(&prop.name)) {
                                 prop.has_default = true;
@@ -705,7 +828,7 @@ impl ContractCollector<'_, '_> {
         if let Some(BindingPattern::ObjectPattern(object)) = pattern {
             rest = object.rest.is_some();
             for property in &object.properties {
-                let Some(name) = static_key(&property.key, property.computed) else {
+                let Some(name) = static_key(&property.key) else {
                     unresolved = true;
                     continue;
                 };
@@ -733,6 +856,11 @@ impl ContractCollector<'_, '_> {
                 }
             }
         }
+        let whole_used = framework == ComponentFramework::Vue
+            && matches!(
+                pattern,
+                Some(BindingPattern::BindingIdentifier(local)) if self.binding_used_whole(local)
+            );
         for shape in shapes {
             let used = locals
                 .get(&shape.name)
@@ -760,7 +888,7 @@ impl ContractCollector<'_, '_> {
                 has_default: shape.has_default || defaults.contains(&shape.name),
                 is_used: used,
                 framework,
-                incomplete: incomplete || rest || unresolved,
+                incomplete: incomplete || rest || unresolved || whole_used,
             });
         }
     }
@@ -780,26 +908,25 @@ impl ContractCollector<'_, '_> {
                     ComponentReference::Selector(id.name.to_ascii_lowercase())
                 }
                 JSXElementName::MemberExpression(member) => {
-                    if let JSXMemberExpressionObject::IdentifierReference(id) = &member.object {
-                        if let ComponentReference::Import { local, span_start } =
-                            self.binding_reference(id, 0)
-                            && self.imports.iter().any(|import| {
-                                import.local_name == local
-                                    && matches!(
-                                        import.imported_name,
-                                        fallow_types::extract::ImportedName::Namespace
-                                    )
-                            })
+                    if let Some(id) = member.get_identifier() {
+                        let root = self.binding_reference(id, 0);
+                        if matches!(
+                            member.object,
+                            JSXMemberExpressionObject::IdentifierReference(_)
+                        ) && let ComponentReference::Import { local, span_start } = &root
+                            && self.is_namespace_binding(local, *span_start)
                         {
                             self.inspected_references.insert(id.span.start);
                             ComponentReference::NamespaceMember {
-                                local,
-                                span_start,
+                                local: local.clone(),
+                                span_start: *span_start,
                                 member: member.property.name.to_string(),
                             }
                         } else {
-                            self.facts.escapes.push(self.binding_reference(id, 0));
-                            ComponentReference::Unknown
+                            // A dotted tag can call a component exposed by the root object.
+                            // An unknown invocation would block every unrelated component too.
+                            self.facts.escapes.push(root);
+                            continue;
                         }
                     } else {
                         self.facts.incomplete_frameworks.push(self.framework);
@@ -830,8 +957,8 @@ impl ContractCollector<'_, '_> {
                         JSXAttributeName::NamespacedName(_) => unknown_props = true,
                     },
                     JSXAttributeItem::SpreadAttribute(spread) => {
-                        if let Some(keys) = self.expression_keys(&spread.argument, 0) {
-                            supplied.extend(keys);
+                        if let Ok(keys) = self.expression_keys(&spread.argument, 0) {
+                            supplied.extend(keys.iter().cloned());
                         } else {
                             unknown_props = true;
                         }
@@ -860,44 +987,87 @@ impl ContractCollector<'_, '_> {
         }
     }
 
-    fn expression_keys(&self, expression: &Expression<'_>, depth: usize) -> Option<Vec<String>> {
-        if depth > self.objects.len() + 16 {
-            return None;
+    /// The sorted, unique keys of the `objects` entry declared at `span`.
+    fn binding_keys(&self, span: u32, depth: usize) -> Result<Rc<[String]>, KeysUnknown> {
+        match self.object_keys_memo.borrow().get(&span) {
+            Some(KeysMemo::Done(keys)) => return keys.clone(),
+            // A spread cycle has no static key set.
+            Some(KeysMemo::InProgress) => return Err(KeysUnknown::Opaque),
+            None => {}
+        }
+        let object = self.objects.get(&span).ok_or(KeysUnknown::Opaque)?;
+        self.object_keys_memo
+            .borrow_mut()
+            .insert(span, KeysMemo::InProgress);
+        let keys = self.object_keys(object, depth + 1).map(Rc::from);
+        let mut memo = self.object_keys_memo.borrow_mut();
+        if matches!(keys, Err(KeysUnknown::TooDeep)) {
+            memo.remove(&span);
+        } else {
+            memo.insert(span, KeysMemo::Done(keys.clone()));
+        }
+        keys
+    }
+
+    fn expression_keys(
+        &self,
+        expression: &Expression<'_>,
+        depth: usize,
+    ) -> Result<Rc<[String]>, KeysUnknown> {
+        if depth > MAX_SPREAD_DEPTH {
+            return Err(KeysUnknown::TooDeep);
         }
         match expression.without_parentheses() {
-            Expression::ObjectExpression(object) => self.object_keys(object, depth + 1),
+            Expression::ObjectExpression(object) => {
+                self.object_keys(object, depth + 1).map(Rc::from)
+            }
             Expression::Identifier(id) => {
-                let span = self.reference_span(id)?;
-                let object = self.objects.get(&span)?;
-                if !self.object_binding_safe(id) {
-                    return None;
+                let span = self.reference_span(id).ok_or(KeysUnknown::Opaque)?;
+                if !self.objects.contains_key(&span) || !self.object_binding_safe(id) {
+                    return Err(KeysUnknown::Opaque);
                 }
-                self.object_keys(object, depth + 1)
+                self.binding_keys(span, depth + 1)
             }
             Expression::TSAsExpression(cast) => self.expression_keys(&cast.expression, depth + 1),
             Expression::TSSatisfiesExpression(cast) => {
                 self.expression_keys(&cast.expression, depth + 1)
             }
-            _ => None,
+            _ => Err(KeysUnknown::Opaque),
         }
     }
 
-    fn object_keys(&self, object: &ObjectExpression<'_>, depth: usize) -> Option<Vec<String>> {
+    fn object_keys(
+        &self,
+        object: &ObjectExpression<'_>,
+        depth: usize,
+    ) -> Result<Vec<String>, KeysUnknown> {
+        #[cfg(test)]
+        OBJECT_KEY_CALLS.with(|calls| calls.set(calls.get() + 1));
+        if depth > MAX_SPREAD_DEPTH {
+            return Err(KeysUnknown::TooDeep);
+        }
         let mut keys = Vec::new();
         for property in &object.properties {
             match property {
                 ObjectPropertyKind::SpreadProperty(spread) => {
-                    keys.extend(self.expression_keys(&spread.argument, depth + 1)?);
+                    keys.extend_from_slice(&self.expression_keys(&spread.argument, depth + 1)?);
                 }
+                ObjectPropertyKind::MethodProperty(_) => return Err(KeysUnknown::Opaque),
                 ObjectPropertyKind::ObjectProperty(property) => {
-                    if property.kind != PropertyKind::Init || property.method {
-                        return None;
-                    }
-                    keys.push(static_key(&property.key, property.computed)?);
+                    keys.push(static_key(&property.key).ok_or(KeysUnknown::Opaque)?);
+                }
+            }
+            if keys.len() > MAX_SPREAD_KEYS {
+                keys.sort_unstable();
+                keys.dedup();
+                if keys.len() > MAX_SPREAD_KEYS {
+                    return Err(KeysUnknown::Opaque);
                 }
             }
         }
-        Some(keys)
+        keys.sort_unstable();
+        keys.dedup();
+        Ok(keys)
     }
 
     fn object_binding_safe(&self, id: &IdentifierReference<'_>) -> bool {
@@ -964,6 +1134,10 @@ impl ContractCollector<'_, '_> {
                     .incomplete_frameworks
                     .push(ComponentFramework::Lit);
             }
+            if let AstKind::TSImportEqualsDeclaration(decl) = node.kind() {
+                self.escape_import_equals(node, decl, &mut escaped);
+                continue;
+            }
             let AstKind::IdentifierReference(id) = node.kind() else {
                 continue;
             };
@@ -979,8 +1153,10 @@ impl ContractCollector<'_, '_> {
             };
             let target = self.binding_reference(id, 0);
             let ComponentReference::Local { span_start, .. } = &target else {
-                if matches!(target, ComponentReference::Import { .. })
-                    && !escaped.contains(&target)
+                if matches!(
+                    target,
+                    ComponentReference::Import { .. } | ComponentReference::NamespaceMember { .. }
+                ) && !escaped.contains(&target)
                     && !self.static_angular_registry(node.id())
                     && !self
                         .safe_reference_parent(self.semantic.nodes().parent_kind(node.id()), span)
@@ -1009,14 +1185,58 @@ impl ContractCollector<'_, '_> {
         self.facts.incomplete_frameworks.dedup();
     }
 
+    fn escape_import_equals(
+        &mut self,
+        node: &oxc_semantic::AstNode<'_>,
+        decl: &TSImportEqualsDeclaration<'_>,
+        escaped: &mut FxHashSet<ComponentReference>,
+    ) {
+        if decl.import_kind.is_type() {
+            return;
+        }
+        let Some(id) = module_reference_root(&decl.module_reference) else {
+            return;
+        };
+        let target = match self.binding_reference(id, 0) {
+            ComponentReference::Unknown => {
+                let start_scope = if id.name == decl.id.name {
+                    self.semantic.scoping().scope_parent_id(node.scope_id())
+                } else {
+                    Some(node.scope_id())
+                };
+                start_scope
+                    .and_then(|scope| self.semantic.scoping().find_binding(scope, id.name))
+                    .map_or(ComponentReference::Unknown, |symbol| {
+                        self.symbol_reference(symbol, 0)
+                    })
+            }
+            resolved => resolved,
+        };
+        let should_escape = match &target {
+            ComponentReference::Local { span_start, .. } => self.components.contains(span_start),
+            ComponentReference::Import { local, span_start } => {
+                self.requires.is_load(*span_start)
+                    || self
+                        .imports
+                        .iter()
+                        .any(|import| import.local_name() == local && !import.is_type_only)
+            }
+            ComponentReference::NamespaceMember { .. } => true,
+            _ => false,
+        };
+        if should_escape && escaped.insert(target.clone()) {
+            self.facts.escapes.push(target);
+        }
+    }
+
     fn collect_exports(&mut self, exports: &[crate::ExportInfo]) {
         let scoping = self.semantic.scoping();
         for export in exports {
-            if export.is_type_only {
+            if export.is_type_only() {
                 continue;
             }
             let export_name = export.name.to_string();
-            if export_name == "default" && export.local_name.is_none() {
+            if export_name == "default" && export.local_name().is_none() {
                 let target = self.semantic.nodes().iter().find_map(|node| {
                     let AstKind::ExportDefaultDeclaration(declaration) = node.kind() else {
                         return None;
@@ -1040,7 +1260,7 @@ impl ContractCollector<'_, '_> {
                     continue;
                 }
             }
-            let local = export.local_name.as_deref().unwrap_or(&export_name);
+            let local = export.local_name().unwrap_or(&export_name);
             let Some(symbol) = scoping.symbol_ids().find(|symbol| {
                 scoping.symbol_scope_id(*symbol) == scoping.root_scope_id()
                     && scoping.symbol_name(*symbol) == local
@@ -1050,7 +1270,13 @@ impl ContractCollector<'_, '_> {
             let span_start = scoping.symbol_span(symbol).start;
             let target = if let Some(alias) = self.aliases.get(&span_start) {
                 self.binding_reference(alias, 0)
-            } else if self.imports.iter().any(|import| import.local_name == local) {
+            } else if let Some(target) = self.requires.target(span_start) {
+                target.clone()
+            } else if self
+                .imports
+                .iter()
+                .any(|import| import.local_name() == local)
+            {
                 ComponentReference::Import {
                     local: local.to_string(),
                     span_start,
@@ -1075,7 +1301,7 @@ impl ContractCollector<'_, '_> {
 
     fn static_angular_registry(&self, node: oxc_semantic::NodeId) -> bool {
         let ancestors = self.semantic.nodes().ancestor_kinds(node);
-        let imports = ancestors.clone().any(|kind| matches!(kind, AstKind::ObjectProperty(property) if static_key(&property.key, property.computed).as_deref() == Some("imports")));
+        let imports = ancestors.clone().any(|kind| matches!(kind, AstKind::ObjectProperty(property) if static_key(&property.key).as_deref() == Some("imports")));
         imports && ancestors.clone().any(|kind| matches!(kind, AstKind::CallExpression(call) if self.imported_api(&call.callee, "@angular/core", &["Component"])) )
     }
 
@@ -1145,26 +1371,18 @@ fn signature_shapes(signatures: &[TSSignature<'_>]) -> Option<Vec<PropShape>> {
     for signature in signatures {
         // `onClose(): void` declares the same prop as `onClose: () => void`.
         // Call, construct, index, and accessor members keep the contract open.
-        let (key, computed, span_start, optional) = match signature {
-            TSSignature::TSPropertySignature(property) => (
-                &property.key,
-                property.computed,
-                property.span.start,
-                property.optional,
-            ),
+        let (key, span_start, optional) = match signature {
+            TSSignature::TSPropertySignature(property) => {
+                (&property.key, property.span.start, property.optional)
+            }
             TSSignature::TSMethodSignature(method)
                 if method.kind == TSMethodSignatureKind::Method =>
             {
-                (
-                    &method.key,
-                    method.computed,
-                    method.span.start,
-                    method.optional,
-                )
+                (&method.key, method.span.start, method.optional)
             }
             _ => return None,
         };
-        let name = static_key(key, computed)?;
+        let name = static_key(key)?;
         // Overloads repeat one name. The prop is optional only when every
         // overload marks it optional.
         if let Some(shape) = shapes.iter_mut().find(|shape| shape.name == name) {
@@ -1188,13 +1406,10 @@ fn type_literal_shapes(ty: &TSType<'_>) -> Option<Vec<PropShape>> {
     signature_shapes(&literal.members)
 }
 
-fn static_key(key: &PropertyKey<'_>, computed: bool) -> Option<String> {
-    if computed {
-        return None;
-    }
+fn static_key(key: &PropertyKey<'_>) -> Option<String> {
     match key {
         PropertyKey::StaticIdentifier(id) => Some(id.name.to_string()),
-        PropertyKey::StringLiteral(value) => Some(value.value.text().into_owned()),
+        PropertyKey::StaticStringLiteral(value) => Some(value.value.text().into_owned()),
         _ => None,
     }
 }
@@ -1220,6 +1435,25 @@ fn call_name<'b>(call: &'b CallExpression<'_>) -> Option<&'b str> {
     match &call.callee {
         Expression::Identifier(id) => Some(id.name.as_str()),
         _ => None,
+    }
+}
+
+fn module_reference_root<'a>(
+    reference: &'a TSModuleReference<'a>,
+) -> Option<&'a IdentifierReference<'a>> {
+    match reference {
+        TSModuleReference::IdentifierReference(id) => Some(id),
+        TSModuleReference::QualifiedName(qualified) => {
+            let mut current = &qualified.left;
+            loop {
+                match current {
+                    TSTypeName::IdentifierReference(id) => return Some(id),
+                    TSTypeName::QualifiedName(inner) => current = &inner.left,
+                    TSTypeName::ThisExpression(_) => return None,
+                }
+            }
+        }
+        TSModuleReference::ExternalModuleReference(_) => None,
     }
 }
 
@@ -1294,29 +1528,14 @@ fn runtime_vue_shapes(object: &ObjectExpression<'_>, unresolved: &mut bool) -> V
             *unresolved = true;
             continue;
         };
-        let Some(name) = static_key(&property.key, property.computed) else {
+        let Some(name) = static_key(&property.key) else {
             *unresolved = true;
             continue;
         };
-        let mut required = false;
-        let mut has_default = false;
-        if let Expression::ObjectExpression(options) = &property.value {
-            for option in &options.properties {
-                let ObjectPropertyKind::ObjectProperty(option) = option else {
-                    *unresolved = true;
-                    continue;
-                };
-                match static_key(&option.key, option.computed).as_deref() {
-                    Some("required") => match &option.value {
-                        Expression::BooleanLiteral(value) => required = value.value,
-                        _ => *unresolved = true,
-                    },
-                    Some("default") => has_default = true,
-                    None => *unresolved = true,
-                    _ => {}
-                }
-            }
-        }
+        let (required, has_default) = match &property.value {
+            Expression::ObjectExpression(options) => runtime_vue_prop_options(options, unresolved),
+            _ => (false, false),
+        };
         shapes.push(PropShape {
             name,
             span_start: property.span.start,
@@ -1325,6 +1544,32 @@ fn runtime_vue_shapes(object: &ObjectExpression<'_>, unresolved: &mut bool) -> V
         });
     }
     shapes
+}
+
+fn runtime_vue_prop_options(options: &ObjectExpression<'_>, unresolved: &mut bool) -> (bool, bool) {
+    let (mut required, mut has_default) = (false, false);
+    for option in &options.properties {
+        let (key, value) = match option {
+            ObjectPropertyKind::ObjectProperty(option) => {
+                (static_key(&option.key), Some(&option.value))
+            }
+            ObjectPropertyKind::MethodProperty(option) => (static_key(&option.key), None),
+            ObjectPropertyKind::SpreadProperty(_) => {
+                *unresolved = true;
+                continue;
+            }
+        };
+        match key.as_deref() {
+            Some("required") => match value {
+                Some(Expression::BooleanLiteral(value)) => required = value.value,
+                _ => *unresolved = true,
+            },
+            Some("default") => has_default = true,
+            None => *unresolved = true,
+            _ => {}
+        }
+    }
+    (required, has_default)
 }
 
 /// Bind a single-file component's implicit default export to its own contract.

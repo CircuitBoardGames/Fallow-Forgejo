@@ -6,9 +6,10 @@ pub(crate) mod suggestion;
 pub(crate) const TYPE_AWARE_INCOMPLETE_MESSAGE: &str =
     "Required type-aware analysis was incomplete; this result is not a clean semantic report.";
 
-const SAVED_TYPE_AWARE_META_POINTERS: [&str; 4] = [
+const SAVED_TYPE_AWARE_META_POINTERS: [&str; 5] = [
     "/_meta/type_aware",
     "/_meta/check/type_aware",
+    "/_meta/health/type_aware",
     "/check/_meta/type_aware",
     "/dead_code/_meta/type_aware",
 ];
@@ -21,7 +22,7 @@ pub(crate) fn saved_type_aware_metadata(
         let Some(value) = envelope.pointer(pointer).filter(|value| !value.is_null()) else {
             continue;
         };
-        let meta = serde_json::from_value(value.clone()).map_err(|error| {
+        let meta = serde::Deserialize::deserialize(value).map_err(|error| {
             format!(
                 "saved type-aware metadata at `{pointer}` is incompatible with this Fallow version: {error}"
             )
@@ -31,25 +32,7 @@ pub(crate) fn saved_type_aware_metadata(
     Ok(metadata)
 }
 
-#[must_use]
-pub(crate) fn required_type_aware_incomplete(
-    meta: Option<&fallow_types::envelope::TypeAwareMeta>,
-) -> bool {
-    let Some(meta) = meta else {
-        return false;
-    };
-    if meta.required_completeness
-        != Some(fallow_types::semantic::SemanticCompletenessRequirement::Complete)
-    {
-        return false;
-    }
-    meta.identity.as_ref().is_none_or(|identity| {
-        identity.completeness != fallow_types::semantic::SemanticCompleteness::Complete
-    }) || meta
-        .queries
-        .iter()
-        .any(|query| query.status != fallow_types::semantic::SemanticCompleteness::Complete)
-}
+pub(crate) use fallow_engine::programmatic::gates::required_type_aware_incomplete;
 
 #[cfg(test)]
 mod tests {

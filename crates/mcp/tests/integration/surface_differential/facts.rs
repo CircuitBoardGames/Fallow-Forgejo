@@ -39,12 +39,15 @@ pub struct Finding {
     pub col: Option<u64>,
     /// The `finding_id` field.
     pub id: Option<String>,
+    pub reachability_caveats: Vec<String>,
 }
 
 /// The findings of a dead-code report in the JSON of the CLI, MCP or the
 /// Node bindings.
 pub fn dead_code(report: &Value) -> BTreeSet<Finding> {
-    let object = report.as_object().expect("a dead-code report is an object");
+    let mut model = report.clone();
+    fallow_output::wire::read_report(&mut model).expect("valid dead-code report");
+    let object = model.as_object().expect("a dead-code report is an object");
     let mut findings = BTreeSet::new();
     for (category, value) in object {
         if NOT_FINDINGS.contains(&category.as_str()) || category.starts_with('_') {
@@ -69,23 +72,26 @@ pub fn dead_code(report: &Value) -> BTreeSet<Finding> {
                     .get("finding_id")
                     .and_then(Value::as_str)
                     .map(str::to_owned),
+                reachability_caveats: array(item, "reachability_caveats")
+                    .iter()
+                    .map(|token| token.as_str().expect("a caveat token").to_owned())
+                    .collect(),
             });
         }
     }
     findings
 }
 
-/// The manifests in which the report flags `package` as unused.
-pub fn flagged_manifests(findings: &BTreeSet<Finding>, package: &str) -> BTreeSet<String> {
-    findings
-        .iter()
-        .filter(|finding| {
-            finding.category.starts_with("unused_")
-                && finding.category.ends_with("dependencies")
-                && finding.subject.split(' ').next() == Some(package)
-        })
-        .map(|finding| finding.path.clone())
-        .collect()
+/// Each declaration of `package` that the report flags as unused.
+pub fn flagged_dependencies<'a>(
+    findings: &'a BTreeSet<Finding>,
+    package: &'a str,
+) -> impl Iterator<Item = &'a Finding> {
+    findings.iter().filter(move |finding| {
+        finding.category.starts_with("unused_")
+            && finding.category.ends_with("dependencies")
+            && finding.subject.split(' ').next() == Some(package)
+    })
 }
 
 /// One editor diagnostic that carries a finding id.
@@ -143,11 +149,15 @@ pub struct Duplication {
     pub families: Vec<Family>,
 }
 
-/// The facts of a duplication report: `dupes`, `find_dupes`, the
+/// The facts of a duplication report: `duplication`, `find_duplication`, the
 /// `duplication` section of `audit`, or the Node bindings.
 pub fn duplication(report: &Value) -> Duplication {
     Duplication {
-        groups: array(report, "clone_groups").iter().map(group).collect(),
+        groups: array(report, "findings")
+            .iter()
+            .filter(|row| row["rule"] == "code-duplication")
+            .map(|row| group(&row["details"]))
+            .collect(),
         families: array(report, "clone_families")
             .iter()
             .map(|family| Family {

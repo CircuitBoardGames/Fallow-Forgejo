@@ -1,13 +1,21 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
+import { cliReferenceFiles } from "./generate-agent-docs.mjs";
 import {
   auditEmittedVersions,
+  auditSchemaVersions,
+  expectedSchemaVersion,
   findEmittedVersions,
+  findSchemaVersions,
+  loadOutputSchema,
   rewriteEmittedVersions,
+  rewriteSchemaVersions,
   rewriteServerCard,
   serverCardVersions,
   workspaceVersion,
@@ -172,9 +180,12 @@ test("the repository's emitted version strings match the workspace version", () 
 });
 
 test("the gate catches a skill example that rotted several releases ago", () => {
-  const reference = "npm/fallow/skills/fallow/references/cli-reference.md";
+  const skillDir = "npm/fallow/skills/fallow";
+  const reference = cliReferenceFiles(skillDir)
+    .map((file) => readFileSync(join(skillDir, file), "utf8"))
+    .join("\n");
   const current = workspaceVersion();
-  const rotted = readFileSync(reference, "utf8").replaceAll(`"${current}"`, '"3.16.0"');
+  const rotted = reference.replaceAll(`"${current}"`, '"3.16.0"');
   const found = findEmittedVersions(rotted);
 
   assert.ok(found.length > 0, "the reference must carry fallow output examples");
@@ -247,4 +258,166 @@ test("the package script rejects a bad version before it reads a surface", () =>
   assert.equal(result.status, 1);
   assert.equal(result.stdout, "");
   assert.equal(result.stderr, "--version expects a semantic version, got: not-a-version\n");
+});
+
+const schema = loadOutputSchema();
+const resolve = (site) => expectedSchemaVersion(site, { schema });
+
+test("the skill examples carry the schema_version the output schema gives", () => {
+  const result = auditSchemaVersions({});
+
+  assert.deepEqual(
+    result.drift.map((site) => `${site.file}:${site.line} ${site.raw} -> ${site.expected.raw}`),
+    [],
+  );
+  assert.deepEqual(
+    result.unidentified.map((site) => `${site.file}:${site.line} ${site.expected.reason}`),
+    [],
+  );
+  for (const kind of ["dead-code", "duplication", "combined", "audit", "health", "security"]) {
+    assert.ok(
+      result.sites.some((site) => site.kind === kind && site.path.length === 0),
+      `the gate must cover the ${kind} example`,
+    );
+  }
+});
+
+test("a stale nested section is checked against the definition of its parent property", () => {
+  const source = [
+    "```json",
+    "{",
+    '  "kind": "audit",',
+    '  "schema_version": 1,',
+    '  "dead_code": {',
+    '    "schema_version": 3,',
+    '    "findings": []',
+    "  },",
+    "  ...",
+    "```",
+  ].join("\n");
+
+  const sites = findSchemaVersions(source);
+  assert.deepEqual(
+    sites.map((site) => ({ kind: site.kind, path: site.path, raw: site.raw })),
+    [
+      { kind: "audit", path: [], raw: "1" },
+      { kind: "audit", path: ["dead_code"], raw: "3" },
+    ],
+  );
+  const check = resolve(sites[1]);
+  assert.ok(check.ok);
+  assert.notEqual(check.raw, "3");
+  assert.equal(
+    rewriteSchemaVersions(source, resolve),
+    source.replace('"schema_version": 3', `"schema_version": ${check.raw}`),
+  );
+});
+
+test("the security report replaces a string schema version with an integer", () => {
+  const source = '```json\n{ "kind": "security", "schema_version": "4" }\n```\n';
+  const rewritten = rewriteSchemaVersions(source, resolve);
+
+  assert.equal(rewritten, source.replace('"4"', "1"));
+});
+
+test("an envelope the gate cannot identify fails instead of passing unchecked", () => {
+  const source = '```json\n{ "schema_version": 7, "version": "3.53.0", "total_flags": 0 }\n```\n';
+  const [site] = findSchemaVersions(source);
+
+  assert.equal(resolve(site).ok, false);
+  assert.equal(rewriteSchemaVersions(source, resolve), source);
+});
+
+test("a document without kind needs a schema pin on its fence", () => {
+  const unpinned = '```json\n{ "schema_version": "1", "verdicts": [] }\n```\n';
+  const pinned =
+    '```json schema=SimilarCodeVerdictInput\n{ "schema_version": "0", "verdicts": [] }\n```\n';
+  const unknown = '```json schema=NoSuchDefinition\n{ "schema_version": "1" }\n```\n';
+
+  assert.equal(resolve(findSchemaVersions(unpinned)[0]).ok, false);
+  assert.deepEqual(resolve(findSchemaVersions(pinned)[0]), { ok: true, raw: '"1"' });
+  assert.equal(resolve(findSchemaVersions(unknown)[0]).ok, false);
+});
+
+test("an envelope inside an array names the array in its failure", () => {
+  const source = '```json\n{ "kind": "audit", "items": [{ "schema_version": 3 }] }\n```\n';
+  const result = resolve(findSchemaVersions(source)[0]);
+
+  assert.equal(result.ok, false);
+  assert.match(result.reason, /at `\[\]`/u);
+});
+
+test("a decimal schema_version is never rewritten into a different number", () => {
+  const source = '```json\n{ "kind": "health", "schema_version": 2.5 }\n```\n';
+
+  assert.deepEqual(findSchemaVersions(source), []);
+  assert.equal(rewriteSchemaVersions(source, resolve), source);
+});
+
+test("a named format version and third-party objects are outside the schema gate", () => {
+  const source = [
+    "```json",
+    '[{ "schema_version": "fallow-security-verdict/v1", "finding_id": "sec-a" }]',
+    "```",
+    "```json",
+    '{ "name": "demo", "version": "1.0.0" }',
+    "```",
+  ].join("\n");
+
+  assert.deepEqual(findSchemaVersions(source), []);
+});
+
+test("each root kind gets its version from its root branch", () => {
+  const reviewBriefKinds = [
+    "audit-brief",
+    "review-walkthrough-guide",
+    "review-walkthrough-validation",
+  ];
+  const kinds = schema.definitions.FallowOutput.oneOf.map(
+    (branch) => branch.allOf.find((part) => part.properties?.kind).properties.kind.const,
+  );
+  for (const kind of kinds) {
+    const [site] = findSchemaVersions(
+      `\`\`\`json\n{ "kind": "${kind}", "schema_version": 9 }\n\`\`\`\n`,
+    );
+    const result = resolve(site);
+    if (kind === "hooks-status") {
+      // This report has no `schema_version`, so an example must not show one.
+      assert.equal(result.ok, false, kind);
+    } else {
+      const raw = reviewBriefKinds.includes(kind) ? "2" : "1";
+      assert.deepEqual(result, { ok: true, raw }, kind);
+    }
+  }
+  for (const shared of [
+    ...reviewBriefKinds,
+    "hooks-uninstall",
+    "license-deactivate",
+    "telemetry-disable",
+  ]) {
+    assert.ok(kinds.includes(shared), shared);
+  }
+});
+
+test("the check reports a stale schema_version in a skill file", () => {
+  const root = mkdtempSync(join(tmpdir(), "fallow-stale-schema-"));
+  try {
+    const file = "npm/fallow/skills/fallow/references/cli/agent.md";
+    mkdirSync(join(root, "docs"), { recursive: true });
+    mkdirSync(dirname(join(root, file)), { recursive: true });
+    writeFileSync(join(root, "docs/output-schema.json"), JSON.stringify(schema));
+    writeFileSync(
+      join(root, file),
+      '```json\n{ "kind": "agent-install", "schema_version": 3 }\n```\n',
+    );
+
+    const { drift } = auditSchemaVersions({ root });
+
+    assert.deepEqual(
+      drift.map((site) => [site.file, site.raw, site.expected.raw]),
+      [[file, "3", "1"]],
+    );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });

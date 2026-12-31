@@ -1,4 +1,4 @@
-//! Orphan module declaration files.
+//! Declaration file and ambient TypeScript script entry-point seeding.
 //!
 //! The graph seeds every declaration file (`.d.ts`, `.d.mts`, `.d.cts`) as an
 //! entry point, because TypeScript reads ambient declarations through the
@@ -8,10 +8,20 @@
 //! block adds nothing to the global scope: it matters only when something
 //! points to it.
 //!
-//! [`find_orphan_module_declaration_files`] names the module declaration files
-//! that nothing points to. The graph does not seed them, so an orphan is
-//! reported as an unused file and its imports no longer keep other modules
-//! reachable. A declaration file stays seeded when any of these holds:
+//! A `.ts` or `.tsx` script file (no top-level import or export) that holds
+//! only ambient or global type declarations (for example `declare module "..."`,
+//! `declare const`, or `interface Window`) has the same global effect when a
+//! tsconfig includes it or a `/// <reference path="..." />` directive names it.
+//!
+//! [`find_declaration_seeding`] returns both overrides of the path-based
+//! default:
+//!
+//! - `unseeded_declarations`: orphan module declaration files that nothing
+//!   points to, so the graph does not seed them;
+//! - `seeded_ambient_scripts`: tsconfig-covered or referenced ambient-only
+//!   `.ts` and `.tsx` scripts, so the graph seeds them as entry points.
+//!
+//! A declaration file stays seeded when any of these holds:
 //!
 //! - it is a script file, or it has a top-level `declare global` or
 //!   string-named `declare module` block, or it did not parse cleanly;
@@ -26,13 +36,17 @@
 //!
 //! A reachable import of an orphan still makes it reachable through the graph.
 
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
-use globset::{GlobBuilder, GlobMatcher};
+use fallow_io::path_guard::lexically_normalized;
+use std::sync::Arc;
+
+use fallow_config::PathMatcher;
+use globset::GlobBuilder;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::extract::ModuleInfo;
-use crate::graph::is_declaration_file_path;
+use crate::graph::{DeclarationSeeding, is_declaration_file_path};
 
 use super::{DiscoveredFile, FileId};
 
@@ -45,66 +59,119 @@ const DECLARATION_SUFFIXES: &[&str] = &[".d.ts", ".d.mts", ".d.cts"];
 /// The `exclude` TypeScript applies when a config sets none.
 const DEFAULT_TSCONFIG_EXCLUDE: &[&str] = &["node_modules", "bower_components", "jspm_packages"];
 
-/// Upper bound on a local `extends` chain, a guard against cycles.
-const MAX_EXTENDS_DEPTH: usize = 16;
-
-/// Name the module declaration files that nothing points to.
+/// Compute the declaration and ambient-script entry-point overrides for `files`.
 ///
 /// `root` bounds the directory-chain lookups for package.json and tsconfig
-/// files. The result is empty for a project without such files, and the cost
-/// past the first pass over `files` is limited to the candidates.
+/// files. When no file is a candidate for either override, this returns
+/// immediately without touching the filesystem.
 #[must_use]
-pub fn find_orphan_module_declaration_files(
+pub fn find_declaration_seeding(
     root: &Path,
     files: &[DiscoveredFile],
     modules: &[ModuleInfo],
-) -> FxHashSet<FileId> {
+) -> DeclarationSeeding {
     let module_by_id: FxHashMap<FileId, &ModuleInfo> = modules
         .iter()
         .map(|module| (module.file_id, module))
         .collect();
 
-    let candidates: Vec<&DiscoveredFile> = files
-        .iter()
-        .filter(|file| is_declaration_file_path(&file.path))
-        .filter(|file| {
-            module_by_id
-                .get(&file.id)
-                .is_some_and(|module| is_plain_module_declaration(module))
-        })
-        .collect();
-    if candidates.is_empty() {
-        return FxHashSet::default();
+    let mut orphan_candidates: Vec<&DiscoveredFile> = Vec::new();
+    let mut ambient_script_candidates: Vec<&DiscoveredFile> = Vec::new();
+    for file in files {
+        let Some(module) = module_by_id.get(&file.id) else {
+            continue;
+        };
+        if is_declaration_file_path(&file.path) {
+            if is_plain_module_declaration(module) {
+                orphan_candidates.push(file);
+            }
+        } else if is_ambient_script_ts_path(&file.path) && is_clean_ambient_script(module) {
+            ambient_script_candidates.push(file);
+        }
+    }
+
+    if orphan_candidates.is_empty() && ambient_script_candidates.is_empty() {
+        return DeclarationSeeding::default();
     }
 
     let referenced = triple_slash_reference_targets(files, &module_by_id);
-    let mut lookups = DirectoryChainLookups::default();
+    let mut lookups = DirectoryChainLookups::new(root);
 
-    candidates
+    let unseeded_declarations = orphan_candidates
         .into_iter()
-        .filter(|file| !referenced.contains(&normalize_lexically(&file.path)))
+        .filter(|file| !referenced.contains_key(&lexically_normalized(&file.path)))
         .filter(|file| !has_same_stem_sibling(&file.path))
         .filter(|file| {
             !lookups.named_by_package_json(root, &file.path)
                 && !lookups.covered_by_tsconfig(root, &file.path)
         })
         .map(|file| file.id)
-        .collect()
+        .collect();
+
+    let seeded_ambient_scripts = ambient_script_candidates
+        .into_iter()
+        .filter(|file| {
+            let normalized = lexically_normalized(&file.path);
+            let referenced_as_script = referenced.get(&normalized).is_some_and(|referrers| {
+                referrers.iter().any(|referrer| {
+                    lookups.reference_allows_ambient_script(root, referrer, &file.path)
+                })
+            });
+            referenced_as_script || lookups.source_covered_by_tsconfig_as_script(root, &file.path)
+        })
+        .map(|file| file.id)
+        .collect();
+
+    DeclarationSeeding {
+        unseeded_declarations,
+        seeded_ambient_scripts,
+    }
 }
 
 /// A cleanly parsed module file without global declarations.
 fn is_plain_module_declaration(module: &ModuleInfo) -> bool {
-    !module.has_global_declarations && module.parse_error_count == 0 && !module.parse_panicked
+    !module.declaration_scope.has_global_declarations()
+        && module.parse_error_count == 0
+        && !module.parse_panicked()
 }
 
-/// Every path a `/// <reference path="..." />` directive in the project can
-/// name, resolved against the directory of the file that holds it. A path
-/// without a declaration suffix also names the `.d.ts` file TypeScript tries.
+/// A non-declaration TypeScript path that TypeScript can read as a global
+/// script (`.ts` or `.tsx`). `.mts` and `.cts` are always module files.
+fn is_ambient_script_ts_path(path: &Path) -> bool {
+    !is_declaration_file_path(path)
+        && path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| matches!(ext, "ts" | "tsx"))
+}
+
+/// A cleanly parsed script file that holds only ambient or global type
+/// declarations and no runtime statements.
+fn is_clean_ambient_script(module: &ModuleInfo) -> bool {
+    module.declaration_scope.is_ambient_script()
+        && module.parse_error_count == 0
+        && !module.parse_panicked()
+        && !module.parse_nesting_too_deep()
+}
+
+/// Extensions TypeScript tries in order for an extensionless
+/// `/// <reference path="..." />` directive.
+const REFERENCE_PATH_EXTENSIONS: &[&str] = &[".ts", ".tsx", ".d.ts"];
+
+/// Map each resolved target of a leading `/// <reference path="..." />`
+/// directive to the files that reference it.
+///
+/// An exact path wins when it exists; otherwise TypeScript tries `.ts`,
+/// `.tsx`, and `.d.ts` in order and resolves to the first existing file.
 fn triple_slash_reference_targets(
     files: &[DiscoveredFile],
     module_by_id: &FxHashMap<FileId, &ModuleInfo>,
-) -> FxHashSet<PathBuf> {
-    let mut targets = FxHashSet::default();
+) -> FxHashMap<PathBuf, Vec<PathBuf>> {
+    let discovered_paths: FxHashSet<PathBuf> = files
+        .iter()
+        .map(|file| lexically_normalized(&file.path))
+        .collect();
+    let mut targets: FxHashMap<PathBuf, Vec<PathBuf>> = FxHashMap::default();
     for file in files {
         let Some(module) = module_by_id.get(&file.id) else {
             continue;
@@ -113,14 +180,27 @@ fn triple_slash_reference_targets(
             continue;
         };
         for reference in &module.triple_slash_reference_paths {
-            let target = normalize_lexically(&dir.join(reference));
-            let mut with_suffix = target.clone().into_os_string();
-            with_suffix.push(".d.ts");
-            targets.insert(PathBuf::from(with_suffix));
-            targets.insert(target);
+            let base = lexically_normalized(&dir.join(reference));
+            let resolved = resolve_reference_path(&base, &discovered_paths);
+            targets.entry(resolved).or_default().push(file.path.clone());
         }
     }
     targets
+}
+
+fn resolve_reference_path(base: &Path, discovered_paths: &FxHashSet<PathBuf>) -> PathBuf {
+    if discovered_paths.contains(base) || base.is_file() {
+        return base.to_path_buf();
+    }
+    for extension in REFERENCE_PATH_EXTENSIONS {
+        let mut with_ext = base.as_os_str().to_os_string();
+        with_ext.push(extension);
+        let candidate = PathBuf::from(with_ext);
+        if discovered_paths.contains(&candidate) || candidate.is_file() {
+            return candidate;
+        }
+    }
+    base.to_path_buf()
 }
 
 /// The file name of a declaration file without its declaration suffix.
@@ -146,13 +226,54 @@ fn has_same_stem_sibling(path: &Path) -> bool {
 
 /// Per-directory caches for the package.json and tsconfig lookups, shared by
 /// every candidate of one run.
-#[derive(Default)]
 struct DirectoryChainLookups {
     package_type_targets: FxHashMap<PathBuf, Vec<PathTarget>>,
+    /// Per-directory `"type": "module"` check: `None` when no `package.json`
+    /// sits in that directory, `Some(true)` for ESM, `Some(false)` otherwise.
+    package_is_esm: FxHashMap<PathBuf, Option<bool>>,
     tsconfig_scopes: FxHashMap<PathBuf, Vec<TsconfigScope>>,
+    /// The parsed tsconfig files of the run. The configs of many folders
+    /// often extend one base config, which is then parsed once.
+    tsconfig_sources: TsconfigSources,
+}
+
+/// A parse cache of tsconfig files for [`fallow_config::MergedTsconfig`].
+/// Each read is a project read in the read scope of `root`.
+struct TsconfigSources {
+    root: PathBuf,
+    parsed: std::cell::RefCell<FxHashMap<PathBuf, Option<Arc<serde_json::Value>>>>,
+}
+
+impl TsconfigSources {
+    fn load(&self, path: &Path) -> Option<Arc<serde_json::Value>> {
+        if let Some(source) = self.parsed.borrow().get(path) {
+            return source.clone();
+        }
+        let source = super::project_read::read_project_file(&self.root, path)
+            .and_then(|content| {
+                fallow_config::jsonc::parse_to_value(content.trim_start_matches('\u{FEFF}')).ok()
+            })
+            .map(Arc::new);
+        self.parsed
+            .borrow_mut()
+            .insert(path.to_path_buf(), source.clone());
+        source
+    }
 }
 
 impl DirectoryChainLookups {
+    fn new(root: &Path) -> Self {
+        Self {
+            package_type_targets: FxHashMap::default(),
+            package_is_esm: FxHashMap::default(),
+            tsconfig_scopes: FxHashMap::default(),
+            tsconfig_sources: TsconfigSources {
+                root: root.to_path_buf(),
+                parsed: std::cell::RefCell::default(),
+            },
+        }
+    }
+
     fn named_by_package_json(&mut self, root: &Path, path: &Path) -> bool {
         directory_chain(root, path).any(|dir| {
             self.package_type_targets
@@ -164,14 +285,82 @@ impl DirectoryChainLookups {
     }
 
     fn covered_by_tsconfig(&mut self, root: &Path, path: &Path) -> bool {
+        let sources = &self.tsconfig_sources;
         directory_chain(root, path).any(|dir| {
             self.tsconfig_scopes
                 .entry(dir.to_path_buf())
-                .or_insert_with(|| directory_tsconfig_scopes(dir))
+                .or_insert_with(|| directory_tsconfig_scopes(dir, sources))
                 .iter()
-                .any(|scope| scope.covers(path))
+                .any(|scope| scope.covers_declaration(path))
         })
     }
+
+    fn nearest_package_is_esm(&mut self, root: &Path, path: &Path) -> bool {
+        for dir in directory_chain(root, path) {
+            let entry = *self
+                .package_is_esm
+                .entry(dir.to_path_buf())
+                .or_insert_with(|| directory_package_is_esm(root, dir));
+            if let Some(is_esm) = entry {
+                return is_esm;
+            }
+        }
+        false
+    }
+
+    fn source_covered_by_tsconfig_as_script(&mut self, root: &Path, path: &Path) -> bool {
+        let is_esm = self.nearest_package_is_esm(root, path);
+        let sources = &self.tsconfig_sources;
+        directory_chain(root, path).any(|dir| {
+            self.tsconfig_scopes
+                .entry(dir.to_path_buf())
+                .or_insert_with(|| directory_tsconfig_scopes(dir, sources))
+                .iter()
+                .any(|scope| scope.covers_source_as_script(path, is_esm))
+        })
+    }
+
+    /// Whether a `/// <reference path="..." />` in `referrer` loads `target`
+    /// as a global script rather than as an isolated module.
+    fn reference_allows_ambient_script(
+        &mut self,
+        root: &Path,
+        referrer: &Path,
+        target: &Path,
+    ) -> bool {
+        let is_esm = self.nearest_package_is_esm(root, target);
+        let sources = &self.tsconfig_sources;
+        let mut saw_covering_config = false;
+        for dir in directory_chain(root, referrer) {
+            let scopes = self
+                .tsconfig_scopes
+                .entry(dir.to_path_buf())
+                .or_insert_with(|| directory_tsconfig_scopes(dir, sources));
+            for scope in scopes {
+                if scope.script_mode == ScriptDetectionMode::Unreadable
+                    || !scope.covers_declaration(referrer)
+                {
+                    continue;
+                }
+                saw_covering_config = true;
+                if scope.script_mode.allows_ambient_script(is_esm) {
+                    return true;
+                }
+            }
+        }
+        !saw_covering_config
+    }
+}
+
+/// Whether `dir/package.json` exists and sets `"type": "module"`.
+fn directory_package_is_esm(root: &Path, dir: &Path) -> Option<bool> {
+    let manifest_path = dir.join("package.json");
+    if !manifest_path.is_file() {
+        return None;
+    }
+    let content = super::project_read::read_project_file(root, &manifest_path)?;
+    let manifest = serde_json::from_str::<serde_json::Value>(&content).ok()?;
+    Some(manifest.get("type").and_then(serde_json::Value::as_str) == Some("module"))
 }
 
 /// The ancestors of `path`, from its directory up to and including `root`.
@@ -184,7 +373,7 @@ fn directory_chain<'a>(root: &'a Path, path: &'a Path) -> impl Iterator<Item = &
 /// A path a package.json or tsconfig field names: one exact file, or a glob.
 enum PathTarget {
     Exact(PathBuf),
-    Glob(GlobMatcher),
+    Glob(PathMatcher),
 }
 
 impl PathTarget {
@@ -199,7 +388,7 @@ impl PathTarget {
 /// The declaration targets the package.json in `dir` names. A package.json
 /// that exists but does not parse names everything, so it never hides a file.
 fn package_type_targets(dir: &Path) -> Vec<PathTarget> {
-    let Ok(content) = std::fs::read_to_string(dir.join("package.json")) else {
+    let Ok(content) = fallow_config::PackageJson::read_source(&dir.join("package.json")) else {
         return Vec::new();
     };
     let Ok(manifest) = serde_json::from_str::<serde_json::Value>(&content) else {
@@ -268,7 +457,7 @@ fn package_target(dir: &Path, raw: &str) -> Vec<PathTarget> {
     if raw.contains('*') {
         return glob_target(dir, raw).into_iter().collect();
     }
-    let target = normalize_lexically(&dir.join(raw));
+    let target = lexically_normalized(&dir.join(raw));
     let mut with_suffix = target.clone().into_os_string();
     with_suffix.push(".d.ts");
     vec![
@@ -277,43 +466,102 @@ fn package_target(dir: &Path, raw: &str) -> Vec<PathTarget> {
     ]
 }
 
-/// The file set of one tsconfig, after its local `extends` chain.
+/// The file set of one tsconfig, after its `extends` chain.
+/// How a tsconfig classifies a `.ts` or `.tsx` file without top-level `import`
+/// or `export` syntax.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ScriptDetectionMode {
+    /// Fallback for an unreadable or malformed config: keeps `.d.ts` files
+    /// conservatively, but never affirmatively seeds `.ts` or `.tsx` scripts.
+    Unreadable,
+    /// `moduleDetection: "force"`: every non-declaration file is a module.
+    ForcedModule,
+    /// `moduleDetection: "auto"` (default) with a Node ESM `module` setting
+    /// (`node16`, `node18`, `node20`, `nodenext`): script only outside
+    /// `"type": "module"` packages.
+    NodeAuto,
+    /// `moduleDetection: "legacy"`, or `auto` with a non-Node-ESM `module`
+    /// setting: files without import or export syntax are global scripts.
+    Script,
+}
+
+impl ScriptDetectionMode {
+    fn from_merged(merged: &fallow_config::MergedTsconfig) -> Self {
+        let module_detection = merged.compiler_option_str("moduleDetection");
+        if module_detection.is_some_and(|v| v.eq_ignore_ascii_case("force")) {
+            return Self::ForcedModule;
+        }
+        if module_detection.is_some_and(|v| v.eq_ignore_ascii_case("legacy")) {
+            return Self::Script;
+        }
+        let is_node_module = merged.compiler_option_str("module").is_some_and(|value| {
+            value.eq_ignore_ascii_case("node16")
+                || value.eq_ignore_ascii_case("node18")
+                || value.eq_ignore_ascii_case("node20")
+                || value.eq_ignore_ascii_case("nodenext")
+        });
+        if is_node_module {
+            Self::NodeAuto
+        } else {
+            Self::Script
+        }
+    }
+
+    const fn allows_ambient_script(self, package_is_esm: bool) -> bool {
+        match self {
+            Self::Unreadable | Self::ForcedModule => false,
+            Self::NodeAuto => !package_is_esm,
+            Self::Script => true,
+        }
+    }
+}
+
 struct TsconfigScope {
     files: Vec<PathBuf>,
-    include: Vec<GlobMatcher>,
-    exclude: Vec<GlobMatcher>,
+    include: Vec<PathMatcher>,
+    exclude: Vec<PathMatcher>,
     type_roots: Vec<PathBuf>,
+    script_mode: ScriptDetectionMode,
 }
 
 impl TsconfigScope {
-    /// A scope that covers every file, for a config that does not parse.
-    fn everything(dir: &Path) -> Self {
+    /// A scope that covers every declaration file, for a config that does not
+    /// parse. Non-declaration `.ts`/`.tsx` scripts are not seeded by this
+    /// fallback.
+    fn everything_declarations_only(dir: &Path) -> Self {
         Self {
             files: Vec::new(),
             include: pattern_matchers(dir, "**/*"),
             exclude: Vec::new(),
             type_roots: Vec::new(),
+            script_mode: ScriptDetectionMode::Unreadable,
         }
     }
 
-    fn covers(&self, path: &Path) -> bool {
-        if self.files.iter().any(|file| file == path)
-            || self
-                .type_roots
-                .iter()
-                .any(|type_root| path.starts_with(type_root))
-        {
+    fn covers_declaration(&self, path: &Path) -> bool {
+        self.type_roots
+            .iter()
+            .any(|type_root| path.starts_with(type_root))
+            || self.covers_file_set(path)
+    }
+
+    fn covers_file_set(&self, path: &Path) -> bool {
+        if self.files.iter().any(|file| file == path) {
             return true;
         }
         let text = slash_path(path);
         self.include.iter().any(|glob| glob.is_match(&text))
             && !self.exclude.iter().any(|glob| glob.is_match(&text))
     }
+
+    fn covers_source_as_script(&self, path: &Path, package_is_esm: bool) -> bool {
+        self.script_mode.allows_ambient_script(package_is_esm) && self.covers_file_set(path)
+    }
 }
 
 /// The scopes of every `tsconfig.json`, `tsconfig.*.json` and `jsconfig.json`
 /// in `dir`.
-fn directory_tsconfig_scopes(dir: &Path) -> Vec<TsconfigScope> {
+fn directory_tsconfig_scopes(dir: &Path, sources: &TsconfigSources) -> Vec<TsconfigScope> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
@@ -330,7 +578,7 @@ fn directory_tsconfig_scopes(dir: &Path) -> Vec<TsconfigScope> {
     configs.sort_unstable();
     configs
         .iter()
-        .map(|config| load_tsconfig_scope(config))
+        .map(|config| load_tsconfig_scope(config, sources))
         .collect()
 }
 
@@ -345,35 +593,34 @@ fn is_tsconfig_name(name: &str) -> bool {
 }
 
 /// The `files`, `include`, `exclude` and `typeRoots` fields of a config
-/// after its local `extends` chain. Each field keeps the directory of the
+/// after its `extends` chain. Each field keeps the directory of the
 /// config that set it, as TypeScript resolves them.
-#[derive(Default)]
 struct RawScope {
     files: Option<Vec<PathBuf>>,
-    include: Option<(PathBuf, Vec<String>)>,
-    exclude: Option<(PathBuf, Vec<String>)>,
+    include: Option<Vec<fallow_config::TsconfigPattern>>,
+    exclude: Option<Vec<fallow_config::TsconfigPattern>>,
     type_roots: Option<Vec<PathBuf>>,
+    script_mode: ScriptDetectionMode,
 }
 
-fn load_tsconfig_scope(config: &Path) -> TsconfigScope {
+fn load_tsconfig_scope(config: &Path, sources: &TsconfigSources) -> TsconfigScope {
     let dir = config.parent().unwrap_or(config);
-    let mut visited = FxHashSet::default();
-    let Some(raw) = load_raw_scope(config, &mut visited, 0) else {
-        return TsconfigScope::everything(dir);
+    let Some(raw) = load_raw_scope(config, sources) else {
+        return TsconfigScope::everything_declarations_only(dir);
     };
 
     let include = match (&raw.include, &raw.files) {
-        (Some((base, patterns)), _) => patterns
+        (Some(patterns), _) => patterns
             .iter()
-            .flat_map(|pattern| pattern_matchers(base, pattern))
+            .flat_map(|pattern| pattern_matchers(&pattern.base, &pattern.pattern))
             .collect(),
         (None, Some(_)) => Vec::new(),
         (None, None) => pattern_matchers(dir, "**/*"),
     };
     let exclude = match &raw.exclude {
-        Some((base, patterns)) => patterns
+        Some(patterns) => patterns
             .iter()
-            .flat_map(|pattern| pattern_matchers(base, pattern))
+            .flat_map(|pattern| pattern_matchers(&pattern.base, &pattern.pattern))
             .collect(),
         None => DEFAULT_TSCONFIG_EXCLUDE
             .iter()
@@ -385,100 +632,37 @@ fn load_tsconfig_scope(config: &Path) -> TsconfigScope {
         include,
         exclude,
         type_roots: raw.type_roots.unwrap_or_default(),
+        script_mode: raw.script_mode,
     }
 }
 
-/// Read one config and the local configs it extends. `None` when a config in
-/// the chain exists but does not parse, so the caller can keep every file.
-/// A package `extends` (`@tsconfig/node20`) contributes no file-set fields.
-fn load_raw_scope(
-    config: &Path,
-    visited: &mut FxHashSet<PathBuf>,
-    depth: usize,
-) -> Option<RawScope> {
-    if depth > MAX_EXTENDS_DEPTH || !visited.insert(config.to_path_buf()) {
-        return Some(RawScope::default());
+/// Read the merged file set of one config. `None` when the config or a
+/// config that it extends exists but does not parse, so the caller can keep
+/// every file.
+fn load_raw_scope(config: &Path, sources: &TsconfigSources) -> Option<RawScope> {
+    let merged =
+        fallow_config::MergedTsconfig::read_with_loader(config, &|path| sources.load(path))?;
+    if merged.has_malformed_parent() {
+        return None;
     }
-    let Ok(content) = std::fs::read_to_string(config) else {
-        return Some(RawScope::default());
-    };
-    let value: serde_json::Value =
-        fallow_config::jsonc::parse_to_value(content.trim_start_matches('\u{FEFF}')).ok()?;
-    let dir = config.parent().unwrap_or(config);
-
-    let mut scope = RawScope::default();
-    for base in extends_paths(&value, dir) {
-        let inherited = load_raw_scope(&base, visited, depth + 1)?;
-        scope.files = inherited.files.or(scope.files);
-        scope.include = inherited.include.or(scope.include);
-        scope.exclude = inherited.exclude.or(scope.exclude);
-        scope.type_roots = inherited.type_roots.or(scope.type_roots);
-    }
-
-    if let Some(files) = string_array(&value, "files") {
-        scope.files = Some(
-            files
-                .iter()
-                .map(|file| normalize_lexically(&dir.join(file)))
-                .collect(),
-        );
-    }
-    if let Some(include) = string_array(&value, "include") {
-        scope.include = Some((dir.to_path_buf(), include));
-    }
-    if let Some(exclude) = string_array(&value, "exclude") {
-        scope.exclude = Some((dir.to_path_buf(), exclude));
-    }
-    if let Some(type_roots) = value
-        .get("compilerOptions")
-        .and_then(|options| string_array(options, "typeRoots"))
-    {
-        scope.type_roots = Some(
-            type_roots
-                .iter()
-                .map(|type_root| normalize_lexically(&dir.join(type_root)))
-                .collect(),
-        );
-    }
-    Some(scope)
-}
-
-/// The local config files an `extends` value names, in order.
-fn extends_paths(value: &serde_json::Value, dir: &Path) -> Vec<PathBuf> {
-    let entries: Vec<&str> = match value.get("extends") {
-        Some(serde_json::Value::String(entry)) => vec![entry.as_str()],
-        Some(serde_json::Value::Array(entries)) => entries
-            .iter()
-            .filter_map(serde_json::Value::as_str)
-            .collect(),
-        _ => Vec::new(),
-    };
-    entries
-        .into_iter()
-        .filter(|entry| entry.starts_with('.') || Path::new(entry).is_absolute())
-        .map(|entry| {
-            let path = normalize_lexically(&dir.join(entry));
-            if path
-                .extension()
-                .is_some_and(|extension| extension == "json")
-            {
-                path
-            } else {
-                let mut with_json = path.into_os_string();
-                with_json.push(".json");
-                PathBuf::from(with_json)
-            }
-        })
-        .collect()
-}
-
-fn string_array(value: &serde_json::Value, key: &str) -> Option<Vec<String>> {
-    value.get(key)?.as_array().map(|items| {
-        items
-            .iter()
-            .filter_map(serde_json::Value::as_str)
-            .map(str::to_owned)
-            .collect()
+    let files = merged
+        .file_set(fallow_config::TsconfigFileSet::Files)
+        .and_then(|value| {
+            let files = value.strings()?;
+            Some(
+                files
+                    .into_iter()
+                    .filter_map(|file| merged.resolve_path(file, value.origin()))
+                    .collect(),
+            )
+        });
+    let script_mode = ScriptDetectionMode::from_merged(&merged);
+    Some(RawScope {
+        files,
+        include: merged.file_set_patterns(fallow_config::TsconfigFileSet::Include),
+        exclude: merged.file_set_patterns(fallow_config::TsconfigFileSet::Exclude),
+        type_roots: merged.path_list_option("typeRoots"),
+        script_mode,
     })
 }
 
@@ -486,7 +670,7 @@ fn string_array(value: &serde_json::Value, key: &str) -> Option<Vec<String>> {
 /// `base`. A pattern whose last segment has no wildcard also matches the
 /// directory subtree it names (`src` matches `src/**/*`), as TypeScript reads
 /// a segment without a file extension as a directory.
-fn pattern_matchers(base: &Path, pattern: &str) -> Vec<GlobMatcher> {
+fn pattern_matchers(base: &Path, pattern: &str) -> Vec<PathMatcher> {
     let last_segment = pattern
         .trim_end_matches('/')
         .rsplit('/')
@@ -512,8 +696,8 @@ fn glob_target(base: &Path, pattern: &str) -> Option<PathTarget> {
 /// forward-slash paths. Leading `.` and `..` segments resolve against `base`
 /// before the glob is built, and the literal base is escaped. With
 /// `literal_separator`, `*` stops at `/` and only `**` crosses directories.
-fn relative_glob(base: &Path, pattern: &str, literal_separator: bool) -> Option<GlobMatcher> {
-    let mut literal = normalize_lexically(base);
+fn relative_glob(base: &Path, pattern: &str, literal_separator: bool) -> Option<PathMatcher> {
+    let mut literal = lexically_normalized(base);
     let mut rest: Vec<&str> = Vec::new();
     for segment in pattern.split('/').filter(|segment| !segment.is_empty()) {
         if !rest.is_empty() || segment.contains(['*', '?', '[', '{']) {
@@ -537,7 +721,7 @@ fn relative_glob(base: &Path, pattern: &str, literal_separator: bool) -> Option<
         .literal_separator(literal_separator)
         .build()
         .ok()
-        .map(|glob| glob.compile_matcher())
+        .and_then(|glob| fallow_config::try_compile_matcher(&glob).ok())
 }
 
 /// A path spelled with forward slashes, the form the globs match.
@@ -545,29 +729,27 @@ fn slash_path(path: &Path) -> String {
     path.to_string_lossy().replace('\\', "/")
 }
 
-/// Resolve `.` and `..` components without touching the file system.
-fn normalize_lexically(path: &Path) -> PathBuf {
-    let mut normalized = PathBuf::new();
-    for component in path.components() {
-        match component {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                normalized.pop();
-            }
-            other => normalized.push(other.as_os_str()),
-        }
-    }
-    normalized
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    use fallow_types::extract::DeclarationScope;
+
     fn module(id: u32, has_global_declarations: bool, references: &[&str]) -> ModuleInfo {
         ModuleInfo {
-            has_global_declarations,
+            declaration_scope: if has_global_declarations {
+                DeclarationScope::Global
+            } else {
+                DeclarationScope::Module
+            },
             triple_slash_reference_paths: references.iter().map(|r| (*r).to_string()).collect(),
+            ..ModuleInfo::empty(FileId(id))
+        }
+    }
+
+    fn ambient_script_module(id: u32) -> ModuleInfo {
+        ModuleInfo {
+            declaration_scope: DeclarationScope::AmbientScript,
             ..ModuleInfo::empty(FileId(id))
         }
     }
@@ -605,7 +787,33 @@ mod tests {
             files.push(file.clone());
             modules.push(info.clone());
         }
-        find_orphan_module_declaration_files(root, &files, &modules).contains(&FileId(0))
+        find_declaration_seeding(root, &files, &modules)
+            .unseeded_declarations
+            .contains(&FileId(0))
+    }
+
+    fn is_seeded_ambient(
+        root: &Path,
+        relative: &str,
+        module_info: ModuleInfo,
+        others: &[(DiscoveredFile, ModuleInfo)],
+    ) -> bool {
+        let mut files = vec![DiscoveredFile {
+            id: FileId(0),
+            path: root.join(relative),
+            size_bytes: 1,
+        }];
+        let mut modules = vec![module_info];
+        for (file, info) in others {
+            files.push(file.clone());
+            modules.push(info.clone());
+        }
+        // Another test can hold a listing scope open. Each call here is one
+        // analysis, so it reads the files that the test wrote before it.
+        let _scope = crate::discover::project_read::ListingScope::open();
+        find_declaration_seeding(root, &files, &modules)
+            .seeded_ambient_scripts
+            .contains(&FileId(0))
     }
 
     fn project() -> tempfile::TempDir {
@@ -718,6 +926,25 @@ mod tests {
         }
     }
 
+    /// A tsconfig that links out of the project is not read, so it does not
+    /// narrow the files that the declaration file can belong to.
+    #[test]
+    #[cfg(unix)]
+    fn a_tsconfig_that_links_out_of_the_project_is_not_read() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let root = dir.path().join("project");
+        let outside = dir.path().join("elsewhere");
+        std::fs::create_dir_all(&root).expect("create root");
+        write(&outside, "tsconfig.json", r#"{"include": ["src"]}"#);
+        std::os::unix::fs::symlink(outside.join("tsconfig.json"), root.join("tsconfig.json"))
+            .expect("link");
+        assert!(!is_orphan(
+            &root,
+            "types/orphan.d.ts",
+            module(0, false, &[])
+        ));
+    }
+
     #[test]
     fn tsconfig_without_include_or_files_covers_its_subtree() {
         let dir = project();
@@ -805,6 +1032,37 @@ mod tests {
     }
 
     #[test]
+    fn every_extends_shape_gives_the_file_set_and_type_roots() {
+        for shape in fallow_config::TsconfigExtendsShape::ALL {
+            let dir = tempfile::tempdir().expect("temp dir");
+            let root = dir.path();
+            shape.write(root);
+            for declaration in ["types/a.d.ts", "src/b.d.ts", "other/c.d.ts"] {
+                write(root, declaration, "export interface A {}\n");
+            }
+            // A parent that does not parse keeps every file, so a broken
+            // chain never reports a file as unused.
+            let other_is_orphan = shape != fallow_config::TsconfigExtendsShape::MalformedParent;
+            assert!(
+                !is_orphan(root, "types/a.d.ts", module(0, false, &[])),
+                "{}: typeRoots",
+                shape.name()
+            );
+            assert!(
+                !is_orphan(root, "src/b.d.ts", module(0, false, &[])),
+                "{}: include",
+                shape.name()
+            );
+            assert_eq!(
+                is_orphan(root, "other/c.d.ts", module(0, false, &[])),
+                other_is_orphan,
+                "{}: outside the file set",
+                shape.name()
+            );
+        }
+    }
+
+    #[test]
     fn nested_tsconfig_in_the_directory_chain_counts() {
         let dir = project();
         write(dir.path(), "tsconfig.json", r#"{"include": ["src"]}"#);
@@ -822,5 +1080,177 @@ mod tests {
         assert_eq!(declaration_stem(Path::new("a/b.d.mts")), Some("b"));
         assert_eq!(declaration_stem(Path::new("a/b.css.d.cts")), Some("b.css"));
         assert_eq!(declaration_stem(Path::new("a/.d.ts")), None);
+    }
+
+    #[test]
+    fn ambient_ts_script_is_seeded_only_when_covered_by_tsconfig_or_reference() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        write(
+            dir.path(),
+            "src/types.ts",
+            "declare module \"pkg\" { export const x: number; }\n",
+        );
+        assert!(!is_seeded_ambient(
+            dir.path(),
+            "src/types.ts",
+            ambient_script_module(0),
+            &[],
+        ));
+
+        write(dir.path(), "tsconfig.json", r#"{"include": ["src"]}"#);
+        assert!(is_seeded_ambient(
+            dir.path(),
+            "src/types.ts",
+            ambient_script_module(0),
+            &[],
+        ));
+
+        write(
+            dir.path(),
+            "tsconfig.json",
+            r#"{"include": ["src"], "exclude": ["src/types.ts"]}"#,
+        );
+        assert!(!is_seeded_ambient(
+            dir.path(),
+            "src/types.ts",
+            ambient_script_module(0),
+            &[],
+        ));
+
+        // typeRoots alone does not load non-declaration `.ts` scripts.
+        write(
+            dir.path(),
+            "tsconfig.json",
+            r#"{"include": ["app"], "compilerOptions": {"typeRoots": ["./src"]}}"#,
+        );
+        assert!(!is_seeded_ambient(
+            dir.path(),
+            "src/types.ts",
+            ambient_script_module(0),
+            &[],
+        ));
+
+        // Leading triple-slash reference path (with or without extension) seeds it.
+        let referrer = DiscoveredFile {
+            id: FileId(1),
+            ..write(dir.path(), "app/index.ts", "export {};\n")
+        };
+        for target in ["../src/types.ts", "../src/types"] {
+            assert!(
+                is_seeded_ambient(
+                    dir.path(),
+                    "src/types.ts",
+                    ambient_script_module(0),
+                    &[(referrer.clone(), module(1, false, &[target]))],
+                ),
+                "{target} must seed src/types.ts"
+            );
+        }
+
+        // Malformed tsconfig fallback does not affirmatively seed `.ts` scripts.
+        write(dir.path(), "tsconfig.json", "{ not json");
+        assert!(!is_seeded_ambient(
+            dir.path(),
+            "src/types.ts",
+            ambient_script_module(0),
+            &[],
+        ));
+
+        // Parse errors and `.mts` paths stay unseeded even when tsconfig covers them.
+        write(dir.path(), "tsconfig.json", r#"{"include": ["src"]}"#);
+        let broken = ModuleInfo {
+            parse_error_count: 1,
+            ..ambient_script_module(0)
+        };
+        assert!(!is_seeded_ambient(dir.path(), "src/types.ts", broken, &[]));
+        write(
+            dir.path(),
+            "src/types.mts",
+            "declare module \"pkg\" { export const x: number; }\n",
+        );
+        assert!(!is_seeded_ambient(
+            dir.path(),
+            "src/types.mts",
+            ambient_script_module(0),
+            &[],
+        ));
+    }
+
+    #[test]
+    fn ambient_ts_script_respects_module_detection_and_node_esm_mode() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        write(
+            dir.path(),
+            "src/types.ts",
+            "interface Local { id: string }\n",
+        );
+        let referrer = DiscoveredFile {
+            id: FileId(1),
+            ..write(dir.path(), "app/index.ts", "export {};\n")
+        };
+
+        // `moduleDetection: "force"` treats `.ts` files as modules for both
+        // tsconfig include and `/// <reference path>` directives.
+        write(
+            dir.path(),
+            "tsconfig.json",
+            r#"{"include": ["src", "app"], "compilerOptions": {"moduleDetection": "force"}}"#,
+        );
+        assert!(!is_seeded_ambient(
+            dir.path(),
+            "src/types.ts",
+            ambient_script_module(0),
+            &[],
+        ));
+        assert!(!is_seeded_ambient(
+            dir.path(),
+            "src/types.ts",
+            ambient_script_module(0),
+            &[(referrer.clone(), module(1, false, &["../src/types"]))],
+        ));
+
+        // `module: "NodeNext"` under `"type": "module"` treats `.ts` as a
+        // module unless `moduleDetection` is `"legacy"`.
+        write(dir.path(), "package.json", r#"{"type": "module"}"#);
+        write(
+            dir.path(),
+            "tsconfig.json",
+            r#"{"include": ["src", "app"], "compilerOptions": {"module": "NodeNext"}}"#,
+        );
+        assert!(!is_seeded_ambient(
+            dir.path(),
+            "src/types.ts",
+            ambient_script_module(0),
+            &[],
+        ));
+        assert!(!is_seeded_ambient(
+            dir.path(),
+            "src/types.ts",
+            ambient_script_module(0),
+            &[(referrer, module(1, false, &["../src/types"]))],
+        ));
+        write(
+            dir.path(),
+            "tsconfig.json",
+            r#"{"include": ["src"], "compilerOptions": {"module": "NodeNext", "moduleDetection": "legacy"}}"#,
+        );
+        assert!(is_seeded_ambient(
+            dir.path(),
+            "src/types.ts",
+            ambient_script_module(0),
+            &[],
+        ));
+        write(dir.path(), "package.json", r#"{"type": "commonjs"}"#);
+        write(
+            dir.path(),
+            "tsconfig.json",
+            r#"{"include": ["src"], "compilerOptions": {"module": "NodeNext"}}"#,
+        );
+        assert!(is_seeded_ambient(
+            dir.path(),
+            "src/types.ts",
+            ambient_script_module(0),
+            &[],
+        ));
     }
 }

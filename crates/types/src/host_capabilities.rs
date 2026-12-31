@@ -1,0 +1,37 @@
+//! Rule selectors on each host. A host can report a rule without a selector.
+
+/// How a host accepts a rule selection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostCapability {
+    /// The host accepts this flag, field, selector or diagnostic code.
+    Supported(&'static str),
+    /// The host has no separate selector for this rule. The value identifies the reason.
+    Unavailable(&'static str),
+}
+
+impl HostCapability {
+    /// Return the accepted name.
+    #[must_use]
+    pub const fn binding(self) -> Option<&'static str> {
+        match self {
+            Self::Supported(name) => Some(name),
+            Self::Unavailable(_) => None,
+        }
+    }
+}
+
+/// The individual rule selectors for one finding. Separate commands and section
+/// switches do not constitute dead-code filters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HostCapabilities {
+    /// The rule code for `--only-rules` or `--skip-rules` on the rule’s command.
+    pub cli: HostCapability,
+    /// The Rust selector ID, including the architecture inventory.
+    pub api: HostCapability,
+    /// The selector in `analyze.only_rules`. Only one row owns each shared selector.
+    pub mcp: HostCapability,
+    /// The diagnostic code in the response to `fallow/rules`.
+    pub lsp: HostCapability,
+    /// The selector name in the Node `only` and `skip` lists.
+    pub napi: HostCapability,
+}

@@ -64,7 +64,7 @@ mod tests {
     use std::path::PathBuf;
 
     use fallow_types::{
-        output::IssueAction,
+        output::FindingAction,
         results::{
             SecurityCandidate, SecurityCandidateBoundary, SecurityCandidateSink, SecurityFinding,
             SecurityFindingKind, SecurityReachability, SecurityRuntimeContext,
@@ -78,6 +78,9 @@ mod tests {
         let path = PathBuf::from("/repo").join(name);
         SecurityFinding {
             finding_id: String::new(),
+            stable_finding_id: None,
+            stable_group_id: None,
+            stable_id_input: None,
             kind: SecurityFindingKind::TaintedSink,
             category: Some("dangerous-html".to_string()),
             cwe: Some(79),
@@ -88,13 +91,8 @@ mod tests {
             source_backed: false,
             source_read: None,
             severity: SecuritySeverity::Low,
-            trace: vec![TraceHop {
-                path: path.clone(),
-                line: 1,
-                col: 0,
-                role: TraceHopRole::Sink,
-            }],
-            actions: Vec::<IssueAction>::new(),
+            trace: vec![TraceHop::new(path.clone(), 1, 0, TraceHopRole::Sink)],
+            actions: Vec::<FindingAction>::new(),
             dead_code: None,
             reachability: None,
             candidate: SecurityCandidate {
@@ -107,6 +105,7 @@ mod tests {
                     cwe: Some(79),
                     callee: None,
                     url_shape: None,
+                    imported_callee: None,
                 },
                 boundary: SecurityCandidateBoundary::default(),
                 network: None,

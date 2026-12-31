@@ -9,8 +9,58 @@ use std::process::{Command, Output};
 use crate::common::{fallow_bin, git, strip_volatile_fields};
 
 #[test]
-fn consumer_contract_saved_errors_preserve_original_failure() {
-    assert_saved_error_preserves_failure(&serde_json::json!({}));
+fn saved_reports_reject_unknown_rule_fields_before_rendering() {
+    use serde_json::json;
+
+    let root = tempfile::tempdir().expect("report directory");
+    let path = root.path().join("saved.json");
+    for (field, report) in [
+        (
+            "exceeded",
+            json!({"kind":"health","findings":[{"exceeded":"future"}]}),
+        ),
+        (
+            "code",
+            json!({"kind":"audit","complexity":{"styling_findings":[{"code":"future"}]}}),
+        ),
+        (
+            "verdict",
+            json!({"kind":"combined","health":{"runtime_coverage":{"findings":[{"verdict":"future"}]}}}),
+        ),
+        (
+            "recommendation",
+            json!({"kind":"health","coverage_intelligence":{"findings":[{"recommendation":"future"}]}}),
+        ),
+        (
+            "category",
+            json!({"kind":"security","schema_version":"1","security_findings":[{"kind":"tainted-sink","category":"future"}]}),
+        ),
+        (
+            "rule",
+            json!({"kind":"audit","diff_risk":{"findings":[{"rule":"future"}]}}),
+        ),
+    ] {
+        std::fs::write(&path, report.to_string()).expect("write saved report");
+        for format in ["sarif", "codeclimate", "github-annotations"] {
+            let output = run(
+                root.path(),
+                &[
+                    "report".into(),
+                    "--from".into(),
+                    path.display().to_string(),
+                    "--format".into(),
+                    format.into(),
+                    "--quiet".into(),
+                ],
+            );
+            let error = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(output.status.code(), Some(2), "{field} {format}: {error}");
+            assert!(
+                error.contains(field) && error.contains("future"),
+                "{format}: {error}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -222,7 +272,7 @@ fn assert_saved_error_preserves_failure(extra: &serde_json::Value) {
     std::fs::write(
         &path,
         serde_json::json!({
-            "kind": "dead-code", "total_issues": 1,
+            "kind": "dead-code", "total_findings": 1,
                 "unused_exports": [{ "path": "src/unused.ts", "line": 1, "col": 0,
                     "export_name": "legacyUnused", "is_re_export": false, "is_type_only": false }]
         })
@@ -293,7 +343,7 @@ fn run_with_type_aware_sidecar(root: &Path, args: &[String]) -> Output {
 fn analysis_args(command: Option<&str>, root: &Path, format: &str, extra: &[&str]) -> Vec<String> {
     let mut args = Vec::new();
     if let Some(command) = command {
-        args.push(command.to_string());
+        args.extend(command.split_ascii_whitespace().map(str::to_string));
     }
     args.extend([
         "--root".to_string(),
@@ -311,6 +361,15 @@ fn assert_saved_report_parity(root: &Path, command: Option<&str>) {
 }
 
 fn assert_saved_report_parity_with_args(root: &Path, command: Option<&str>, extra: &[&str]) {
+    assert_saved_report_parity_from(root, command, extra, root);
+}
+
+fn assert_saved_report_parity_from(
+    root: &Path,
+    command: Option<&str>,
+    extra: &[&str],
+    text_report_root: &Path,
+) {
     let json = run(root, &analysis_args(command, root, "json", extra));
     assert!(
         matches!(json.status.code(), Some(0 | 1)),
@@ -336,6 +395,7 @@ fn assert_saved_report_parity_with_args(root: &Path, command: Option<&str>, extr
             "github-summary",
             "github-annotations",
         ],
+        Some("fix") => &["github-summary"],
         Some(_) => &[
             "codeclimate",
             "sarif",
@@ -365,14 +425,18 @@ fn assert_saved_report_parity_with_args(root: &Path, command: Option<&str>, extr
             String::from_utf8_lossy(&direct.stderr)
         );
 
+        let replay_root = match *format {
+            "markdown" | "github-summary" | "github-annotations" => text_report_root,
+            _ => root,
+        };
         let saved = run(
-            root,
+            replay_root,
             &[
                 "report".to_string(),
                 "--from".to_string(),
                 saved_path.display().to_string(),
                 "--root".to_string(),
-                root.display().to_string(),
+                replay_root.display().to_string(),
                 "--quiet".to_string(),
                 "--format".to_string(),
                 format.to_string(),
@@ -428,7 +492,7 @@ fn mask_summary_elapsed(body: &str) -> String {
 fn saved_reports_preserve_native_health_duplication_and_combined_output() {
     assert_saved_report_parity(
         &workspace_fixture("tests/fixtures/basic-project"),
-        Some("check"),
+        Some("dead-code"),
     );
     assert_saved_report_parity(
         &workspace_fixture("tests/fixtures/complexity-project"),
@@ -436,7 +500,7 @@ fn saved_reports_preserve_native_health_duplication_and_combined_output() {
     );
     assert_saved_report_parity(
         &workspace_fixture("tests/fixtures/duplicate-code"),
-        Some("dupes"),
+        Some("duplication"),
     );
     assert_saved_report_parity(
         &workspace_fixture("tests/fixtures/complexity-project"),
@@ -456,12 +520,12 @@ fn saved_reports_preserve_native_health_duplication_and_combined_output() {
     );
     assert_saved_report_parity_with_args(
         &workspace_fixture("tests/fixtures/duplicate-code"),
-        Some("dupes"),
+        Some("duplication"),
         &["--group-by", "directory"],
     );
     assert_saved_report_parity_with_args(
         &workspace_fixture("tests/fixtures/basic-project"),
-        Some("check"),
+        Some("dead-code"),
         &["--group-by", "directory"],
     );
 }
@@ -479,7 +543,7 @@ const PARITY_CASES: &[(&str, &str)] = &[
         "saved_architecture_reports_match_direct_rendering",
     ),
     (
-        "dupes",
+        "duplication",
         "saved_reports_preserve_native_health_duplication_and_combined_output",
     ),
     (
@@ -488,10 +552,20 @@ const PARITY_CASES: &[(&str, &str)] = &[
     ),
     (
         "security",
-        "saved_security_report_preserves_native_sarif_and_rejects_codeclimate",
+        "saved_security_report_preserves_native_sarif_and_codeclimate",
     ),
     ("audit", "saved_audit_reports_preserve_all_native_sections"),
+    ("fix", "saved_fix_preview_matches_the_direct_summary"),
 ];
+
+#[test]
+fn saved_fix_preview_matches_the_direct_summary() {
+    assert_saved_report_parity_with_args(
+        &workspace_fixture("tests/fixtures/basic-project"),
+        Some("fix"),
+        &["--dry-run"],
+    );
+}
 
 #[test]
 fn every_report_from_command_has_a_parity_case() {
@@ -512,18 +586,79 @@ fn every_report_from_command_has_a_parity_case() {
     for (command, test) in PARITY_CASES {
         let body = test_body(source, test)
             .unwrap_or_else(|| panic!("{command}: parity test `{test}` does not exist"));
-        // `check` is the hidden alias of `dead-code` that the older cases use.
-        let selectors: &[&str] = if *command == "dead-code" {
-            &["dead-code", "check"]
-        } else {
-            &[command]
-        };
         assert!(
-            selectors
-                .iter()
-                .any(|selector| body.contains(&format!("Some(\"{selector}\")"))),
+            body.contains(&format!("Some(\"{command}\")")),
             "{command}: parity test `{test}` does not run `fallow {command}`"
         );
+    }
+}
+
+/// The joins that only exist on the saved path, as `(flag, test)`. A join adds
+/// evidence that no live analysis run reads, so no direct render exists to
+/// compare with. `test` in `report_mutation_tests.rs` covers the join instead.
+const SAVED_ONLY_JOINS: &[(&str, &str)] = &[
+    (
+        "--mutation-report",
+        "pr_comments_join_the_survivors_the_section_and_the_decision_rows",
+    ),
+    (
+        "--mutation-not-run",
+        "github_annotations_append_the_run_state_and_the_survivors_for_each_flag",
+    ),
+];
+
+#[test]
+fn saved_only_joins_have_no_live_render_and_a_covering_test() {
+    use fallow_types::command_surfaces::{COMMAND_ENVELOPES, ReportFrom};
+
+    let mutation = COMMAND_ENVELOPES
+        .iter()
+        .find(|row| row.command == "mutation")
+        .expect("mutation command row");
+    assert!(
+        matches!(mutation.report_from, ReportFrom::Refused(_)),
+        "a mutation report is a side input of report, not a --from document"
+    );
+    let root = workspace_fixture("tests/fixtures/basic-project");
+    let report_help = run(&root, &["report".to_owned(), "--help".to_owned()]);
+    let report_help = String::from_utf8_lossy(&report_help.stdout);
+    let source = include_str!("report_mutation_tests.rs");
+    for (flag, test) in SAVED_ONLY_JOINS {
+        assert!(report_help.contains(flag), "report --help lists {flag}");
+        assert!(
+            test_body(source, test).is_some_and(|body| body.contains(flag)),
+            "{flag}: the test `{test}` does not exist or does not pass the flag"
+        );
+        // `fallow audit --brief` reads `--mutation-report` for the `mutation`
+        // component of its focus score, which is not the survivor join of
+        // `fallow report`.
+        let live_commands: &[&str] = if *flag == "--mutation-report" {
+            &["dead-code", "duplication"]
+        } else {
+            &["dead-code", "duplication", "audit"]
+        };
+        for command in live_commands {
+            let live = run(
+                &root,
+                &[
+                    (*command).to_owned(),
+                    "--root".to_owned(),
+                    root.display().to_string(),
+                    (*flag).to_owned(),
+                    "x".to_owned(),
+                ],
+            );
+            assert_eq!(
+                live.status.code(),
+                Some(2),
+                "the live `{command}` run has no {flag} join"
+            );
+            assert!(
+                String::from_utf8_lossy(&live.stderr).contains("unexpected argument"),
+                "{command} {flag}: {}",
+                String::from_utf8_lossy(&live.stderr)
+            );
+        }
     }
 }
 
@@ -553,7 +688,7 @@ fn saved_architecture_reports_match_direct_rendering() {
             serde_json::from_slice(&json.stdout).expect("architecture JSON");
         assert_eq!(envelope["kind"], "architecture", "{fixture}");
         assert!(
-            envelope["total_issues"].as_u64().unwrap_or(0) > 0,
+            envelope["total_findings"].as_u64().unwrap_or(0) > 0,
             "{fixture} must have an architecture finding so the parity is not vacuous"
         );
         assert_saved_report_parity(&root, Some("architecture"));
@@ -575,7 +710,7 @@ fn saved_architecture_reports_match_direct_rendering() {
 /// fails.
 fn assert_live_github_native_states_the_gate(root: &Path, extra: &[&str]) {
     for format in ["github-summary", "github-annotations"] {
-        let direct = run(root, &analysis_args(Some("check"), root, format, extra));
+        let direct = run(root, &analysis_args(Some("dead-code"), root, format, extra));
         assert!(matches!(direct.status.code(), Some(0 | 1)), "{format}");
         let rendered = String::from_utf8_lossy(&direct.stdout);
         assert!(
@@ -613,7 +748,7 @@ fn saved_stale_baseline_surfaces_match_direct_rendering() {
     let saved = run(
         root,
         &analysis_args(
-            Some("check"),
+            Some("dead-code"),
             root,
             "json",
             &["--save-baseline", baseline.to_str().expect("utf8")],
@@ -635,7 +770,7 @@ fn saved_stale_baseline_surfaces_match_direct_rendering() {
         baseline.to_str().expect("utf8"),
         "--fail-on-stale-baseline",
     ];
-    assert_saved_report_parity_with_args(root, Some("check"), &baseline_args);
+    assert_saved_report_parity_with_args(root, Some("dead-code"), &baseline_args);
 
     assert_live_github_native_states_the_gate(root, &baseline_args);
 
@@ -645,7 +780,7 @@ fn saved_stale_baseline_surfaces_match_direct_rendering() {
     // puts a row in it.
     let json = run(
         root,
-        &analysis_args(Some("check"), root, "json", &baseline_args),
+        &analysis_args(Some("dead-code"), root, "json", &baseline_args),
     );
     assert!(matches!(json.status.code(), Some(0 | 1)));
     let saved_path = root.join("results.json");
@@ -655,7 +790,7 @@ fn saved_stale_baseline_surfaces_match_direct_rendering() {
 
     let direct = run_with_env(
         root,
-        &analysis_args(Some("check"), root, "pr-comment-github", &baseline_args),
+        &analysis_args(Some("dead-code"), root, "pr-comment-github", &baseline_args),
         &[(
             "FALLOW_PR_DECISION_FILE",
             direct_decision.to_str().expect("utf8"),
@@ -723,7 +858,7 @@ fn saved_owner_grouped_dead_code_matches_direct_rendering() {
         .expect("write unused source");
     }
 
-    assert_saved_report_parity_with_args(root, Some("check"), &["--group-by", "owner"]);
+    assert_saved_report_parity_with_args(root, Some("dead-code"), &["--group-by", "owner"]);
 }
 
 /// A clean run with `--group-by` saves an envelope with an empty `groups` list.
@@ -761,9 +896,15 @@ fn saved_empty_grouped_dead_code_renders_zero_findings() {
 #[test]
 fn saved_gitlab_surfaces_match_direct_type_aware_findings() {
     let root = workspace_fixture("tests/fixtures/type-aware-unused-export-refinement");
-    let extra = ["--type-aware", "--unused-exports", "--unused-types"];
-    let json =
-        run_with_type_aware_sidecar(&root, &analysis_args(Some("check"), &root, "json", &extra));
+    let extra = [
+        "--type-aware",
+        "--only-rules=unused-export",
+        "--only-rules=unused-type",
+    ];
+    let json = run_with_type_aware_sidecar(
+        &root,
+        &analysis_args(Some("dead-code"), &root, "json", &extra),
+    );
     assert!(matches!(json.status.code(), Some(0 | 1)));
     let saved_dir = tempfile::tempdir().expect("saved type-aware directory");
     let saved_path = saved_dir.path().join("results.json");
@@ -772,7 +913,7 @@ fn saved_gitlab_surfaces_match_direct_type_aware_findings() {
     for format in ["pr-comment-gitlab", "review-gitlab"] {
         let direct = run_with_type_aware_sidecar(
             &root,
-            &analysis_args(Some("check"), &root, format, &extra),
+            &analysis_args(Some("dead-code"), &root, format, &extra),
         );
         assert!(matches!(direct.status.code(), Some(0 | 1)), "{format}");
         let saved = run(
@@ -799,7 +940,7 @@ fn saved_gitlab_surfaces_match_direct_type_aware_findings() {
 #[test]
 fn saved_dead_code_comment_preserves_direct_decision_sidecar() {
     let root = workspace_fixture("tests/fixtures/basic-project");
-    let json = run(&root, &analysis_args(Some("check"), &root, "json", &[]));
+    let json = run(&root, &analysis_args(Some("dead-code"), &root, "json", &[]));
     assert!(matches!(json.status.code(), Some(0 | 1)));
     let saved_dir = tempfile::tempdir().expect("saved sidecar directory");
     let saved_path = saved_dir.path().join("results.json");
@@ -809,7 +950,7 @@ fn saved_dead_code_comment_preserves_direct_decision_sidecar() {
 
     let direct = run_with_env(
         &root,
-        &analysis_args(Some("check"), &root, "pr-comment-gitlab", &[]),
+        &analysis_args(Some("dead-code"), &root, "pr-comment-gitlab", &[]),
         &[(
             "FALLOW_PR_DECISION_FILE",
             direct_decision.to_str().expect("utf8"),
@@ -903,7 +1044,7 @@ fn saved_audit_verdict_survives_pr_comment_rendering() {
                 "base_ref": "main",
                 "elapsed_ms": 0,
                 "summary": {
-                    "dead_code_issues": 0,
+                    "dead_code_findings": 0,
                     "dead_code_has_errors": false,
                     "complexity_findings": 0,
                     "max_cyclomatic": null,
@@ -954,7 +1095,7 @@ fn live_check_pr_comment_titles_by_content_and_carries_the_verdict() {
     let rendered = run(
         &root,
         &[
-            "check".to_string(),
+            "dead-code".to_string(),
             "--root".to_string(),
             root.display().to_string(),
             "--quiet".to_string(),
@@ -963,19 +1104,19 @@ fn live_check_pr_comment_titles_by_content_and_carries_the_verdict() {
         ],
     );
     let body = String::from_utf8(rendered.stdout).expect("sticky comment body");
-    assert!(body.contains("### Fallow codebase report"), "{body}");
-    assert!(body.contains("**Quality gate failed**"), "{body}");
+    assert!(body.contains("### Quality gate failed\n"), "{body}");
+    assert!(body.contains("Fallow codebase report, "), "{body}");
     assert!(
         body.starts_with("<!-- fallow-id: fallow-results -->\n"),
         "{body}"
     );
-    // The envelope always states its default exit rule, so the comment closes
-    // with the gate line after the footer, as it does for any armed gate.
+    // The envelope always states its default exit rule, so the gate line sits
+    // under the verdict, as it does for any armed gate.
     assert!(
-        body.trim_end()
-            .ends_with("Generated by fallow.\n\n> Gate outcomes: failed error-severity-findings (7 at or above error)."),
+        body.contains("\n\n> Gates: failed error-severity-findings (6 at or above error).\n\n"),
         "{body}"
     );
+    assert!(body.trim_end().ends_with("Generated by fallow."), "{body}");
 }
 
 #[test]
@@ -988,6 +1129,10 @@ fn truncated_current_audit_envelope_fails_closed_for_every_ci_surface() {
         serde_json::to_vec(&serde_json::json!({
             "kind": "audit",
             "schema_version": fallow_output::AUDIT_SCHEMA_VERSION,
+            "protocol_version": fallow_output::wire::REPORT_PROTOCOL_VERSION,
+            "exit_code": 0,
+            "type_aware": {"enabled":false, "version":null},
+            "summary": {"by_rule":{}},
             "verdict": "pass"
         }))
         .expect("serialize truncated audit envelope"),
@@ -1059,9 +1204,12 @@ fn saved_future_schema_fails_with_precise_exit_two_error() {
 }
 
 #[test]
-fn saved_security_report_preserves_native_sarif_and_rejects_codeclimate() {
+fn saved_security_report_preserves_native_sarif_and_codeclimate() {
     let root = workspace_fixture("tests/fixtures/security-dangerous-html");
-    let json = run(&root, &analysis_args(Some("security"), &root, "json", &[]));
+    let json = run(
+        &root,
+        &analysis_args(Some("security"), &root, "json", &["--candidates"]),
+    );
     assert!(
         matches!(json.status.code(), Some(0 | 1)),
         "security JSON failed: {}",
@@ -1071,7 +1219,10 @@ fn saved_security_report_preserves_native_sarif_and_rejects_codeclimate() {
     let saved_path = saved_dir.path().join("security.json");
     std::fs::write(&saved_path, &json.stdout).expect("write saved security report");
 
-    let direct_sarif = run(&root, &analysis_args(Some("security"), &root, "sarif", &[]));
+    let direct_sarif = run(
+        &root,
+        &analysis_args(Some("security"), &root, "sarif", &["--candidates"]),
+    );
     let saved_sarif = run(
         &root,
         &[
@@ -1090,7 +1241,7 @@ fn saved_security_report_preserves_native_sarif_and_rejects_codeclimate() {
 
     let direct_codeclimate = run(
         &root,
-        &analysis_args(Some("security"), &root, "codeclimate", &[]),
+        &analysis_args(Some("security"), &root, "codeclimate", &["--candidates"]),
     );
     let saved_codeclimate = run(
         &root,
@@ -1105,30 +1256,42 @@ fn saved_security_report_preserves_native_sarif_and_rejects_codeclimate() {
             "codeclimate".to_string(),
         ],
     );
-    assert_eq!(direct_codeclimate.status.code(), Some(2));
-    assert_eq!(saved_codeclimate.status.code(), Some(2));
+    assert!(direct_codeclimate.status.success());
+    assert!(saved_codeclimate.status.success());
+    let rows: serde_json::Value = serde_json::from_slice(&saved_codeclimate.stdout).unwrap();
+    let sarif: serde_json::Value = serde_json::from_slice(&saved_sarif.stdout).unwrap();
+    assert!(rows[0]["check_name"].is_string());
+    assert_eq!(
+        rows[0]["check_name"],
+        sarif["runs"][0]["results"][0]["ruleId"]
+    );
     assert_eq!(saved_codeclimate.stdout, direct_codeclimate.stdout);
 
-    for format in [
-        "pr-comment-github",
-        "pr-comment-gitlab",
-        "review-github",
-        "review-gitlab",
-        "markdown",
-    ] {
-        let saved_ci = run(
+    let saved_args = |format: &str| {
+        vec![
+            "report".to_string(),
+            "--from".to_string(),
+            saved_path.display().to_string(),
+            "--root".to_string(),
+            root.display().to_string(),
+            "--quiet".to_string(),
+            "--format".to_string(),
+            format.to_string(),
+        ]
+    };
+    for format in ["pr-comment-github", "pr-comment-gitlab"] {
+        let direct_comment = run(
             &root,
-            &[
-                "report".to_string(),
-                "--from".to_string(),
-                saved_path.display().to_string(),
-                "--root".to_string(),
-                root.display().to_string(),
-                "--quiet".to_string(),
-                "--format".to_string(),
-                format.to_string(),
-            ],
+            &analysis_args(Some("security"), &root, format, &["--candidates"]),
         );
+        let saved_comment = run(&root, &saved_args(format));
+        assert!(direct_comment.status.success(), "{format}");
+        assert!(saved_comment.status.success(), "{format}");
+        assert_eq!(saved_comment.stdout, direct_comment.stdout, "{format}");
+    }
+
+    for format in ["review-github", "review-gitlab", "markdown"] {
+        let saved_ci = run(&root, &saved_args(format));
         assert_eq!(saved_ci.status.code(), Some(2), "{format}");
         assert!(
             String::from_utf8_lossy(&saved_ci.stderr).contains("do not support"),
@@ -1145,7 +1308,7 @@ fn malformed_current_security_report_fails_closed_for_saved_renderers() {
     assert!(matches!(json.status.code(), Some(0 | 1)));
     let mut envelope: serde_json::Value =
         serde_json::from_slice(&json.stdout).expect("security JSON envelope");
-    envelope["security_findings"] = serde_json::json!("not-an-array");
+    envelope["findings"] = serde_json::json!("not-an-array");
 
     let saved_dir = tempfile::tempdir().expect("malformed security tempdir");
     let saved_path = saved_dir.path().join("malformed-security.json");
@@ -1172,17 +1335,20 @@ fn malformed_current_security_report_fails_closed_for_saved_renderers() {
         assert_eq!(rendered.status.code(), Some(2), "{format}");
         let stderr = String::from_utf8_lossy(&rendered.stderr);
         assert!(
-            stderr.contains("saved security full payload is incompatible"),
+            stderr.contains("saved security report requires a findings array"),
             "{format}: {stderr}"
         );
-        assert!(stderr.contains("invalid type"), "{format}: {stderr}");
     }
 }
 
 /// Build a one-commit-old git project so a `--base HEAD~1` command has a real
 /// comparison point.
 fn changed_project(label: &str) -> tempfile::TempDir {
-    let dir = tempfile::tempdir().expect("rerun fixture tempdir");
+    changed_project_in(tempfile::tempdir().expect("rerun fixture tempdir"), label)
+}
+
+/// Build the project of [`changed_project`] in `dir`.
+fn changed_project_in(dir: tempfile::TempDir, label: &str) -> tempfile::TempDir {
     let root = dir.path();
 
     std::fs::create_dir_all(root.join("src/core")).expect("create core directory");
@@ -1296,7 +1462,7 @@ fn canonical_stdout(output: &Output, label: &str) -> String {
 /// `assert_saved_report_parity` gives the analysis commands this guarantee as
 /// a side effect: it renders each format from a fresh pipeline and compares it
 /// to the saved render. The commands here cannot be replayed through
-/// `fallow report --from`, which reads only the dead-code, dupes, health,
+/// `fallow report --from`, which reads only the dead-code, duplication, health,
 /// audit, security and combined envelopes, so they get the rerun comparison
 /// directly.
 fn assert_rerun_is_byte_identical(root: &Path, args: &[String], env: &[(&str, &str)], label: &str) {
@@ -1324,7 +1490,7 @@ fn decision_surface_rerun_is_byte_identical() {
     let project = changed_project("decision-surface");
     let root = project.path();
     let args = analysis_args(
-        Some("decision-surface"),
+        Some("audit --decisions"),
         root,
         "json",
         &["--base", "HEAD~1"],
@@ -1360,7 +1526,13 @@ fn decision_surface_rerun_is_byte_identical() {
 
 #[test]
 fn impact_rerun_is_byte_identical() {
-    let project = changed_project("impact");
+    // Impact does not record for a project in a system temp folder, so the
+    // project lives in the cargo target folder.
+    let dir = tempfile::Builder::new()
+        .prefix("impact-rerun-")
+        .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
+        .expect("impact project dir");
+    let project = changed_project_in(dir, "impact");
     let root = project.path();
 
     // Impact history lives in the user config dir, never in the repo, so the
@@ -1378,6 +1550,7 @@ fn impact_rerun_is_byte_identical() {
     let enable = run_with_env(
         root,
         &[
+            "project".to_string(),
             "impact".to_string(),
             "enable".to_string(),
             "--root".to_string(),
@@ -1397,21 +1570,15 @@ fn impact_rerun_is_byte_identical() {
     );
     assert!(matches!(recorded.status.code(), Some(0 | 1)));
 
-    let args = analysis_args(Some("impact"), root, "json", &[]);
+    let args = analysis_args(Some("project impact"), root, "json", &[]);
     assert_rerun_is_byte_identical(root, &args, env, "impact");
 }
 
-/// The combined comment is the one surface `fallow report --from` does not
-/// reproduce, and the exclusion above is easy to read as an oversight. Naming the
-/// divergence pins it: the combined renderer carries a multi-gate presentation
-/// the generic saved renderer has no input for, so a combined body is produced by
-/// the direct run and reproduced by `report --from` only for the machine formats.
-///
-/// A repository that needs a combined comment rendered from a saved envelope runs
-/// `fallow report --from` and gets the generic body, which is a documented
-/// difference rather than a parity failure (issue #2735).
+/// The live combined comment renders through the same path as `fallow report
+/// --from`, so the GitHub Action, which renders from the saved envelope, posts
+/// the body that a local run prints.
 #[test]
-fn a_combined_comment_diverges_from_the_saved_render_by_design() {
+fn a_combined_comment_matches_the_saved_render() {
     let root = workspace_fixture("tests/fixtures/basic-project");
     let json = run(&root, &analysis_args(None, &root, "json", &[]));
     assert!(
@@ -1448,10 +1615,10 @@ fn a_combined_comment_diverges_from_the_saved_render_by_design() {
             "direct {format} failed: {}",
             String::from_utf8_lossy(&direct.stderr)
         );
-        assert_ne!(
-            saved.stdout, direct.stdout,
-            "if a combined {format} ever matches its saved render, add it to the parity list \
-             above instead of leaving this test to assert a difference that no longer exists"
+        assert_eq!(
+            String::from_utf8_lossy(&saved.stdout),
+            String::from_utf8_lossy(&direct.stdout),
+            "the live and the saved combined {format} differ"
         );
     }
 }
@@ -1492,7 +1659,7 @@ fn combined_review_summary_body_matches_the_saved_render() {
         assert!(saved.status.success(), "{format}");
         let direct_body = body(&direct);
         assert!(
-            direct_body.contains("> Gate outcomes:"),
+            direct_body.contains("> Gates:"),
             "{format}: the live body carries the status note:\n{direct_body}"
         );
         assert_eq!(direct_body, body(&saved), "{format}");
@@ -1530,10 +1697,12 @@ fn owned_complexity_project() -> tempfile::TempDir {
 #[test]
 fn saved_owner_grouped_health_markdown_matches_direct_rendering() {
     let project = owned_complexity_project();
-    assert_saved_report_parity_with_args(
+    let empty_checkout = tempfile::tempdir().expect("checkout without CODEOWNERS");
+    assert_saved_report_parity_from(
         project.path(),
         Some("health"),
         &["--group-by", "owner", "--score"],
+        empty_checkout.path(),
     );
 }
 
@@ -1633,15 +1802,25 @@ fn saved_audit_markdown_is_refused() {
 fn saved_type_aware_markdown_matches_or_is_refused() {
     let root = workspace_fixture("tests/fixtures/type-aware-unused-export-refinement");
     let saved_dir = tempfile::tempdir().expect("saved type-aware tempdir");
-    for (command, extra) in [
+    for (label, command, extra) in [
         (
-            Some("check"),
-            &["--type-aware", "--unused-exports", "--unused-types"][..],
+            "dead-code",
+            Some("dead-code"),
+            &[
+                "--type-aware",
+                "--only-rules=unused-export",
+                "--only-rules=unused-type",
+            ][..],
         ),
-        (Some("health"), &["--type-aware"][..]),
-        (None, &["--type-aware"][..]),
+        ("health", Some("health"), &["--type-aware"][..]),
+        ("combined", None, &["--type-aware"][..]),
+        // A health-only bare run keeps its evidence at `_meta.health`.
+        (
+            "combined-health",
+            None,
+            &["--type-aware", "--only-analyses", "health"][..],
+        ),
     ] {
-        let label = command.unwrap_or("combined");
         let json =
             run_with_type_aware_sidecar(&root, &analysis_args(command, &root, "json", extra));
         assert!(matches!(json.status.code(), Some(0 | 1)), "{label}");
@@ -1686,5 +1865,797 @@ fn saved_type_aware_markdown_matches_or_is_refused() {
             "{label}: {rendered}"
         );
         assert_eq!(saved.stdout, direct.stdout, "{label}");
+    }
+}
+
+#[test]
+fn saved_audit_brief_matches_direct_ci_formats_byte_for_byte() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    let pkg = r#"{"name":"audit-brief-parity","main":"src/index.ts"}"#;
+    std::fs::write(root.join("package.json"), pkg).unwrap();
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::write(root.join("src/index.ts"), "export const kept = 1;\n").unwrap();
+    let cfg = r#"{"rules":{"unused-file":"error"}}"#;
+    std::fs::write(root.join(".fallowrc.json"), cfg).unwrap();
+    crate::common::git(root, &["init", "-b", "main"]);
+    crate::common::commit_all(root, "base");
+    std::fs::write(root.join("src/unused.ts"), "export const orphan = 1;\n").unwrap();
+    crate::common::commit_all(root, "add unused file");
+
+    let saved_dir = tempfile::tempdir().expect("saved dir");
+    let saved_path = saved_dir.path().join("brief.saved.json");
+    let save_out = run(
+        root,
+        &[
+            "audit".to_owned(),
+            "--brief".to_owned(),
+            "--base".to_owned(),
+            "HEAD~1".to_owned(),
+            "--root".to_owned(),
+            root.display().to_string(),
+            "--format".to_owned(),
+            "json".to_owned(),
+            "--json-file".to_owned(),
+            saved_path.display().to_string(),
+            "--quiet".to_owned(),
+            "--no-cache".to_owned(),
+        ],
+    );
+    assert_eq!(
+        save_out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&save_out.stderr)
+    );
+
+    for format in [
+        "sarif",
+        "codeclimate",
+        "github-summary",
+        "github-annotations",
+    ] {
+        let direct = run(
+            root,
+            &[
+                "audit".to_owned(),
+                "--brief".to_owned(),
+                "--base".to_owned(),
+                "HEAD~1".to_owned(),
+                "--root".to_owned(),
+                root.display().to_string(),
+                "--format".to_owned(),
+                format.to_owned(),
+                "--quiet".to_owned(),
+                "--no-cache".to_owned(),
+            ],
+        );
+        assert_eq!(
+            direct.status.code(),
+            Some(0),
+            "direct {format}: {}",
+            String::from_utf8_lossy(&direct.stderr)
+        );
+
+        let replayed = run(
+            root,
+            &[
+                "report".to_owned(),
+                "--from".to_owned(),
+                saved_path.display().to_string(),
+                "--root".to_owned(),
+                root.display().to_string(),
+                "--format".to_owned(),
+                format.to_owned(),
+                "--quiet".to_owned(),
+            ],
+        );
+        assert_eq!(
+            replayed.status.code(),
+            Some(0),
+            "replayed {format}: {}",
+            String::from_utf8_lossy(&replayed.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&replayed.stdout),
+            String::from_utf8_lossy(&direct.stdout),
+            "saved audit-brief {format} must match direct output byte-for-byte"
+        );
+        if matches!(format, "github-summary" | "github-annotations") {
+            let text = String::from_utf8_lossy(&replayed.stdout);
+            assert!(
+                text.contains("Gates: failed audit-verdict."),
+                "replayed {format} must include the audit-verdict gate note: {text}"
+            );
+        }
+    }
+}
+
+#[test]
+fn saved_audit_brief_preserves_diff_risk_findings_across_ci_formats() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    let root_arg = root.display().to_string();
+    std::fs::write(
+        root.join("package.json"),
+        r#"{"name":"audit-brief-diff-risk","main":"src/index.ts"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        root.join(".fallowrc.json"),
+        r#"{"rules":{"added-dependency":"warn","unused-file":"warn"}}"#,
+    )
+    .unwrap();
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::write(root.join("src/index.ts"), "export const kept = 1;\n").unwrap();
+    crate::common::git(root, &["init", "-b", "main"]);
+    crate::common::commit_all(root, "base");
+    std::fs::write(
+        root.join("package.json"),
+        r#"{"name":"audit-brief-diff-risk","main":"src/index.ts","dependencies":{"left-pad":"^1.3.0"}}"#,
+    )
+    .unwrap();
+    std::fs::write(root.join("src/unused.ts"), "export const orphan = 1;\n").unwrap();
+    crate::common::commit_all(root, "add dependency and unused file");
+
+    let saved_dir = tempfile::tempdir().expect("saved dir");
+    let saved_path = saved_dir.path().join("brief.saved.json");
+    let save_out = run(
+        root,
+        &[
+            "audit",
+            "--brief",
+            "--base",
+            "HEAD~1",
+            "--root",
+            &root_arg,
+            "--format",
+            "json",
+            "--json-file",
+            &saved_path.display().to_string(),
+            "--quiet",
+            "--no-cache",
+        ]
+        .map(ToOwned::to_owned),
+    );
+    assert_eq!(save_out.status.code(), Some(0));
+
+    for format in [
+        "sarif",
+        "codeclimate",
+        "github-summary",
+        "github-annotations",
+    ] {
+        let direct = run(
+            root,
+            &[
+                "audit",
+                "--brief",
+                "--base",
+                "HEAD~1",
+                "--root",
+                &root_arg,
+                "--format",
+                format,
+                "--quiet",
+                "--no-cache",
+            ]
+            .map(ToOwned::to_owned),
+        );
+        assert_eq!(direct.status.code(), Some(0), "direct {format}");
+        let direct_text = String::from_utf8_lossy(&direct.stdout);
+        assert!(
+            direct_text.contains("added-dependency") || direct_text.contains("left-pad"),
+            "direct {format} must include added-dependency finding: {direct_text}"
+        );
+
+        let replayed = run(
+            root,
+            &[
+                "report",
+                "--from",
+                &saved_path.display().to_string(),
+                "--root",
+                &root_arg,
+                "--format",
+                format,
+                "--quiet",
+            ]
+            .map(ToOwned::to_owned),
+        );
+        assert_eq!(replayed.status.code(), Some(0), "replayed {format}");
+        assert_eq!(
+            String::from_utf8_lossy(&replayed.stdout),
+            direct_text,
+            "saved audit-brief {format} must preserve diff_risk findings byte-for-byte"
+        );
+    }
+}
+
+#[test]
+fn saved_high_risk_audit_brief_replays_across_ci_formats() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    let root_arg = root.display().to_string();
+    std::fs::write(
+        root.join("package.json"),
+        r#"{"name":"audit-brief-high-risk","main":"src/index.ts"}"#,
+    )
+    .unwrap();
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::write(root.join("src/index.ts"), "export const kept = 1;\n").unwrap();
+    crate::common::git(root, &["init", "-b", "main"]);
+    crate::common::commit_all(root, "base");
+
+    // Exceed the high-risk line threshold so `audit --brief` emits
+    // `triage.risk_class = "high"` and `triage.review_effort = "deep_dive"`.
+    let mut big_file = String::new();
+    for line in 0..600 {
+        use std::fmt::Write as _;
+        let _ = writeln!(big_file, "export const value_{line} = {line};");
+    }
+    std::fs::write(root.join("src/large.ts"), big_file).unwrap();
+    crate::common::commit_all(root, "add large file");
+
+    let saved_dir = tempfile::tempdir().expect("saved dir");
+    let saved_path = saved_dir.path().join("brief-high-risk.saved.json");
+    let save_out = run(
+        root,
+        &[
+            "audit",
+            "--brief",
+            "--base",
+            "HEAD~1",
+            "--root",
+            &root_arg,
+            "--format",
+            "json",
+            "--json-file",
+            &saved_path.display().to_string(),
+            "--quiet",
+            "--no-cache",
+        ]
+        .map(ToOwned::to_owned),
+    );
+    assert_eq!(
+        save_out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&save_out.stderr)
+    );
+    let saved_json: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&saved_path).unwrap()).unwrap();
+    assert_eq!(saved_json["triage"]["risk_class"], "high");
+    assert_eq!(saved_json["triage"]["review_effort"], "deep_dive");
+
+    for format in [
+        "sarif",
+        "codeclimate",
+        "github-summary",
+        "github-annotations",
+    ] {
+        let replayed = run(
+            root,
+            &[
+                "report",
+                "--from",
+                &saved_path.display().to_string(),
+                "--root",
+                &root_arg,
+                "--format",
+                format,
+                "--quiet",
+            ]
+            .map(ToOwned::to_owned),
+        );
+        assert_eq!(
+            replayed.status.code(),
+            Some(0),
+            "replayed {format} failed: {}",
+            String::from_utf8_lossy(&replayed.stderr)
+        );
+    }
+}
+
+fn assert_viz_json_write_error(root: &std::path::Path, target: &std::path::Path, expected: &str) {
+    let root_arg = root.display().to_string();
+    let target_arg = target.display().to_string();
+    for viz_format in ["html", "dot", "mermaid"] {
+        let output = run(
+            root,
+            &[
+                "viz",
+                "--root",
+                &root_arg,
+                "--format",
+                "json",
+                "--viz-format",
+                viz_format,
+                "--out",
+                &target_arg,
+                "--no-open",
+                "--quiet",
+                "--no-cache",
+            ]
+            .map(ToOwned::to_owned),
+        );
+        assert_eq!(
+            output.status.code(),
+            Some(2),
+            "viz --format json --viz-format {viz_format} target must exit 2: stderr={}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !stderr.contains("Error:"),
+            "viz --format json must not emit plain human Error text on stderr: {stderr}"
+        );
+        let parsed: serde_json::Value = serde_json::from_str(&stdout).unwrap_or_else(|err| {
+            panic!(
+                "viz --format json --viz-format {viz_format} stdout must be JSON ({err}): {stdout}"
+            )
+        });
+        assert_eq!(parsed["error"], true, "{parsed}");
+        assert_eq!(parsed["exit_code"], 2, "{parsed}");
+        let message = parsed["message"].as_str().expect("error message");
+        assert!(
+            message.contains(expected),
+            "unexpected error message for {viz_format}: {message}"
+        );
+    }
+}
+
+#[test]
+fn viz_format_json_emits_json_error_envelope_for_write_failures() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    std::fs::write(
+        root.join("package.json"),
+        r#"{"name":"viz-json-errors","main":"src/index.ts"}"#,
+    )
+    .unwrap();
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::write(root.join("src/index.ts"), "export const kept = 1;\n").unwrap();
+
+    let existing_dir = root.join("existing-dir");
+    std::fs::create_dir(&existing_dir).unwrap();
+    assert_viz_json_write_error(root, &existing_dir, "Failed to");
+
+    #[cfg(unix)]
+    {
+        let real = root.join("real.txt");
+        std::fs::write(&real, "secret").unwrap();
+        let link = root.join("out-link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert_viz_json_write_error(root, &link, "Refusing to write through symlink");
+        assert_eq!(std::fs::read_to_string(&real).unwrap(), "secret");
+    }
+}
+
+#[test]
+fn saved_bare_combined_report_preserves_group_by_in_markdown() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    std::fs::write(
+        root.join("package.json"),
+        r#"{"name":"bare-grouped-markdown","main":"src/index.ts"}"#,
+    )
+    .unwrap();
+    std::fs::create_dir_all(root.join("src/a")).unwrap();
+    std::fs::create_dir_all(root.join("src/b")).unwrap();
+    std::fs::write(root.join("src/index.ts"), "export const kept = 1;\n").unwrap();
+    std::fs::write(root.join("src/a/unused.ts"), "export const a = 1;\n").unwrap();
+    std::fs::write(root.join("src/b/unused.ts"), "export const b = 2;\n").unwrap();
+
+    let live = crate::common::run_fallow_raw(&[
+        "--root",
+        root.to_str().unwrap(),
+        "--group-by",
+        "directory",
+        "--format",
+        "markdown",
+        "--quiet",
+    ]);
+    assert!(
+        live.stdout.contains("(grouped)"),
+        "live bare markdown should be grouped: {}",
+        live.stdout
+    );
+
+    let json_run = crate::common::run_fallow_raw(&[
+        "--root",
+        root.to_str().unwrap(),
+        "--group-by",
+        "directory",
+        "--format",
+        "json",
+        "--quiet",
+    ]);
+    let saved_json = crate::common::parse_json(&json_run);
+    assert_eq!(saved_json["kind"], "combined");
+    assert_eq!(saved_json["grouped_by"], "directory");
+
+    let saved_path = root.join("saved.json");
+    std::fs::write(&saved_path, &json_run.stdout).unwrap();
+
+    for format in [
+        "markdown",
+        "sarif",
+        "codeclimate",
+        "gitlab-codequality",
+        "review-github",
+        "review-gitlab",
+        "pr-comment-github",
+    ] {
+        let live_fmt = crate::common::run_fallow_raw(&[
+            "--root",
+            root.to_str().unwrap(),
+            "--group-by",
+            "directory",
+            "--format",
+            format,
+            "--quiet",
+        ]);
+        let replayed = crate::common::run_fallow_raw(&[
+            "report",
+            "--from",
+            saved_path.to_str().unwrap(),
+            "--root",
+            root.to_str().unwrap(),
+            "--format",
+            format,
+            "--quiet",
+        ]);
+        assert_eq!(replayed.code, 0, "{format}: stderr: {}", replayed.stderr);
+        assert_eq!(
+            replayed.stdout, live_fmt.stdout,
+            "live vs replayed mismatch for format {format}"
+        );
+    }
+}
+
+fn extract_first_dup_id(text: &str) -> Option<String> {
+    let pos = text.find("dup:")?;
+    let candidate = &text[pos..];
+    let len = candidate
+        .bytes()
+        .skip(4)
+        .take_while(|byte| byte.is_ascii_alphanumeric() || *byte == b'-')
+        .count();
+    (len > 0).then(|| candidate[..4 + len].to_owned())
+}
+
+fn codeclimate_clone_assignments(json_text: &str) -> Vec<(String, u64, u64, String)> {
+    let rows: serde_json::Value = serde_json::from_str(json_text).expect("parse codeclimate JSON");
+    rows.as_array()
+        .expect("codeclimate rows")
+        .iter()
+        .map(|row| {
+            let path = row["location"]["path"]
+                .as_str()
+                .expect("location path")
+                .to_owned();
+            let begin = row["location"]["lines"]["begin"]
+                .as_u64()
+                .expect("begin line");
+            let end = row["location"]["lines"]["end"].as_u64().expect("end line");
+            let description = row["description"].as_str().expect("description");
+            let id = extract_first_dup_id(description).expect("clone id in description");
+            (path, begin, end, id)
+        })
+        .collect()
+}
+
+fn pr_comment_clone_assignments(markdown: &str) -> Vec<(String, String)> {
+    let mut rows: Vec<(String, String)> = markdown
+        .lines()
+        .filter(|line| line.contains("clone group dup:"))
+        .map(|line| {
+            let columns: Vec<&str> = line.split('|').map(str::trim).collect();
+            let location = columns[3].to_owned();
+            let description = columns[4].to_owned();
+            (location, description)
+        })
+        .collect();
+    rows.sort();
+    rows
+}
+
+fn review_github_clone_assignments(json_text: &str) -> Vec<(String, u64, String)> {
+    let envelope: serde_json::Value =
+        serde_json::from_str(json_text).expect("parse review-github JSON");
+    let mut rows = Vec::new();
+    for comment in envelope["comments"].as_array().expect("review comments") {
+        let path = comment["path"].as_str().expect("comment path").to_owned();
+        let line = comment["line"].as_u64().expect("comment line");
+        let body = comment["body"].as_str().expect("comment body");
+        for body_line in body.lines() {
+            if body_line.contains("clone group dup:") {
+                rows.push((path.clone(), line, body_line.to_owned()));
+            }
+        }
+    }
+    rows.sort();
+    rows
+}
+
+#[test]
+fn a_saved_report_without_fragments_keeps_the_clone_ids() {
+    let root = workspace_fixture("tests/fixtures/duplicate-code");
+    let json = run(
+        &root,
+        &analysis_args(Some("duplication"), &root, "json", &["--no-fragments"]),
+    );
+    assert!(
+        matches!(json.status.code(), Some(0 | 1)),
+        "duplication --no-fragments failed: {}",
+        String::from_utf8_lossy(&json.stderr)
+    );
+    let saved_envelope: serde_json::Value =
+        serde_json::from_slice(&json.stdout).expect("parse no-fragments JSON");
+    for finding in saved_envelope["findings"]
+        .as_array()
+        .expect("findings array")
+    {
+        if finding["rule"] != "code-duplication" {
+            continue;
+        }
+        for instance in finding["details"]["instances"]
+            .as_array()
+            .expect("clone instances")
+        {
+            assert!(
+                instance
+                    .get("fragment")
+                    .and_then(serde_json::Value::as_str)
+                    .is_none_or(str::is_empty),
+                "saved --no-fragments report must omit source fragments: {instance}"
+            );
+        }
+    }
+
+    let saved_dir = tempfile::tempdir().expect("saved report tempdir");
+    let saved_path = saved_dir.path().join("no-fragments.json");
+    std::fs::write(&saved_path, &json.stdout).expect("write saved report");
+
+    for format in ["codeclimate", "pr-comment-github", "review-github"] {
+        let direct = run(
+            &root,
+            &analysis_args(Some("duplication"), &root, format, &[]),
+        );
+        assert!(
+            matches!(direct.status.code(), Some(0 | 1)),
+            "direct {format} failed: {}",
+            String::from_utf8_lossy(&direct.stderr)
+        );
+        let saved = run(
+            &root,
+            &[
+                "report".to_owned(),
+                "--from".to_owned(),
+                saved_path.display().to_string(),
+                "--root".to_owned(),
+                root.display().to_string(),
+                "--quiet".to_owned(),
+                "--format".to_owned(),
+                format.to_owned(),
+            ],
+        );
+        assert!(
+            saved.status.success(),
+            "saved {format} failed: {}",
+            String::from_utf8_lossy(&saved.stderr)
+        );
+        let direct_text = String::from_utf8_lossy(&direct.stdout);
+        let saved_text = String::from_utf8_lossy(&saved.stdout);
+        match format {
+            "codeclimate" => {
+                let direct_rows = codeclimate_clone_assignments(&direct_text);
+                let saved_rows = codeclimate_clone_assignments(&saved_text);
+                assert!(!direct_rows.is_empty(), "direct codeclimate must emit ids");
+                assert_eq!(
+                    saved_rows, direct_rows,
+                    "saved codeclimate without fragments must keep each clone id at its location"
+                );
+            }
+            "pr-comment-github" => {
+                let direct_rows = pr_comment_clone_assignments(&direct_text);
+                let saved_rows = pr_comment_clone_assignments(&saved_text);
+                assert!(!direct_rows.is_empty(), "direct pr-comment must emit ids");
+                assert_eq!(
+                    saved_rows, direct_rows,
+                    "saved pr-comment-github without fragments must keep each clone id at its location"
+                );
+            }
+            "review-github" => {
+                let direct_rows = review_github_clone_assignments(&direct_text);
+                let saved_rows = review_github_clone_assignments(&saved_text);
+                assert!(
+                    !direct_rows.is_empty(),
+                    "direct review-github must emit ids"
+                );
+                assert_eq!(
+                    saved_rows, direct_rows,
+                    "saved review-github without fragments must keep each clone id at its location"
+                );
+            }
+            _ => unreachable!(),
+        }
+    }
+}
+
+fn write_saved_clone_id_variant(saved_dir: &Path, raw_json: &[u8], label: &str) -> PathBuf {
+    let mut envelope: serde_json::Value =
+        serde_json::from_slice(raw_json).expect("parse duplication JSON");
+    let findings = envelope["findings"].as_array_mut().expect("findings array");
+    let mut updated = 0usize;
+    for finding in findings {
+        if finding["rule"] != "code-duplication" {
+            continue;
+        }
+        let details = finding["details"]
+            .as_object_mut()
+            .expect("code-duplication details object");
+        match label {
+            "missing" => {
+                details.remove("fingerprint");
+            }
+            "v3-short" => {
+                details.insert(
+                    "fingerprint".to_owned(),
+                    serde_json::Value::String(format!(
+                        "dup:{:08x}",
+                        0x1234_5678_u32 + updated as u32
+                    )),
+                );
+            }
+            "duplicate-v4" => {
+                details.insert(
+                    "fingerprint".to_owned(),
+                    serde_json::Value::String("dup:0123456789abcdef".to_owned()),
+                );
+            }
+            _ => unreachable!(),
+        }
+        updated += 1;
+    }
+    assert!(
+        updated >= 2,
+        "fixture must report at least two clone groups"
+    );
+    let saved_path = saved_dir.join(format!("{label}.json"));
+    std::fs::write(
+        &saved_path,
+        serde_json::to_vec(&envelope).expect("encode JSON"),
+    )
+    .expect("write saved report");
+    saved_path
+}
+
+fn render_saved_clone_id_fallback(
+    root: &Path,
+    saved_dir: &Path,
+    raw_json: &[u8],
+    label: &str,
+    expected_count: usize,
+    expected_12_line_id: &str,
+) -> String {
+    let saved_path = write_saved_clone_id_variant(saved_dir, raw_json, label);
+    let saved = run(
+        root,
+        &[
+            "report".to_owned(),
+            "--from".to_owned(),
+            saved_path.display().to_string(),
+            "--root".to_owned(),
+            root.display().to_string(),
+            "--quiet".to_owned(),
+            "--format".to_owned(),
+            "codeclimate".to_owned(),
+        ],
+    );
+    assert!(
+        saved.status.success(),
+        "saved {label} codeclimate failed: {}",
+        String::from_utf8_lossy(&saved.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&saved.stdout).into_owned();
+    let assignments = codeclimate_clone_assignments(&stdout);
+    assert_eq!(
+        assignments.len(),
+        expected_count,
+        "{label} must keep the same finding count as direct run"
+    );
+    let mut group_28_ids = std::collections::BTreeSet::new();
+    let mut group_12_ids = std::collections::BTreeSet::new();
+    for (_, begin, end, id) in &assignments {
+        assert!(
+            fallow_config::is_valid_ignored_clone_key(&format!("{id}:2")),
+            "{label} must emit v4 clone ids, got {id}"
+        );
+        assert_ne!(
+            id, "dup:0123456789abcdef",
+            "{label} must not keep a duplicate saved clone id"
+        );
+        if *end - *begin + 1 == 28 {
+            group_28_ids.insert(id.clone());
+        } else {
+            group_12_ids.insert(id.clone());
+        }
+    }
+    assert_eq!(
+        group_28_ids.len(),
+        1,
+        "{label} instances of the 28-line group must share one computed id"
+    );
+    assert_eq!(
+        group_12_ids.len(),
+        1,
+        "{label} instances of the 12-line group must share one computed id"
+    );
+    assert_eq!(
+        group_12_ids.iter().next().expect("12-line id"),
+        expected_12_line_id,
+        "{label} must compute the direct v4 id for the 12-line clone group"
+    );
+    assert_ne!(
+        group_28_ids, group_12_ids,
+        "{label} distinct clone groups must compute distinct v4 ids"
+    );
+    stdout
+}
+
+#[test]
+fn a_saved_report_without_v4_clone_ids_computes_them() {
+    let root = workspace_fixture("tests/fixtures/duplicate-code");
+    let json = run(
+        &root,
+        &analysis_args(Some("duplication"), &root, "json", &[]),
+    );
+    assert!(
+        matches!(json.status.code(), Some(0 | 1)),
+        "duplication json failed: {}",
+        String::from_utf8_lossy(&json.stderr)
+    );
+    let direct = run(
+        &root,
+        &analysis_args(Some("duplication"), &root, "codeclimate", &[]),
+    );
+    assert!(
+        matches!(direct.status.code(), Some(0 | 1)),
+        "direct codeclimate failed: {}",
+        String::from_utf8_lossy(&direct.stderr)
+    );
+    let direct_assignments =
+        codeclimate_clone_assignments(&String::from_utf8_lossy(&direct.stdout));
+    let expected_12_line_id = direct_assignments
+        .iter()
+        .find(|(_, begin, end, _)| *begin == 1 && *end == 12)
+        .map(|(_, _, _, id)| id.clone())
+        .expect("12-line clone id in direct output");
+
+    let saved_dir = tempfile::tempdir().expect("saved report tempdir");
+    let missing = render_saved_clone_id_fallback(
+        &root,
+        saved_dir.path(),
+        &json.stdout,
+        "missing",
+        direct_assignments.len(),
+        &expected_12_line_id,
+    );
+    for label in ["v3-short", "duplicate-v4"] {
+        let stdout = render_saved_clone_id_fallback(
+            &root,
+            saved_dir.path(),
+            &json.stdout,
+            label,
+            direct_assignments.len(),
+            &expected_12_line_id,
+        );
+        assert_eq!(
+            stdout, missing,
+            "{label} must fall back to the same computed codeclimate output as missing ids"
+        );
     }
 }

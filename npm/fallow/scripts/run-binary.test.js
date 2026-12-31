@@ -24,11 +24,10 @@ function currentPlatformPackage() {
 
 // Install a fake platform package whose `fallow` binary is the given Node
 // script. Returns the scratch directory and the environment for the launcher.
-function installFakeBinary(t, script) {
+function installFakeBinary(t, script, pkg = currentPlatformPackage()) {
   const work = fs.mkdtempSync(path.join(os.tmpdir(), "fallow-launcher-"));
   t.after(() => fs.rmSync(work, { recursive: true, force: true }));
 
-  const pkg = currentPlatformPackage();
   assert.ok(pkg, "the test host must map to a supported platform package");
   const pkgDir = path.join(work, "node_modules", ...pkg.split("/"));
   fs.mkdirSync(pkgDir, { recursive: true });
@@ -62,6 +61,43 @@ function runLauncher(t, launcher, args) {
   assert.equal(result.status, 0, result.stderr);
   return JSON.parse(fs.readFileSync(argsFile, "utf8"));
 }
+
+// CI does not install the wrapper dependencies, so the launcher finds
+// `detect-libc` only through NODE_PATH. A stub there pins the host to glibc.
+// An installed real `detect-libc` takes precedence, so skip on a musl host.
+function glibcTestPackage() {
+  if (process.platform !== "linux") return null;
+  try {
+    if (require("detect-libc").familySync() !== "glibc") return null;
+  } catch {
+    // Not installed: the NODE_PATH stub decides.
+  }
+  const { getPlatformPackage } = require("./platform-package");
+  return getPlatformPackage("linux", process.arch, "glibc");
+}
+
+function writeGlibcStub(nodeModules) {
+  const dir = path.join(nodeModules, "detect-libc");
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, "index.js"), 'module.exports = { familySync: () => "glibc" };\n');
+}
+
+const GLIBC_PACKAGE = glibcTestPackage();
+
+test(
+  "launcher on a glibc host runs the musl package when the gnu package is missing",
+  { skip: GLIBC_PACKAGE === null && "needs a Linux glibc host" },
+  (t) => {
+    const musl = GLIBC_PACKAGE.replace(/-gnu$/, "-musl");
+    const { work, env } = installFakeBinary(t, "process.exit(0);\n", musl);
+    writeGlibcStub(path.join(work, "node_modules"));
+    const result = spawnSync(process.execPath, [path.join(BIN_DIR, "fallow"), "check"], {
+      encoding: "utf8",
+      env,
+    });
+    assert.equal(result.status, 0, result.stderr);
+  },
+);
 
 // The fake binary writes a large payload the way the Rust binary does: plain
 // write calls on fd 1, and it stops at the first write error but exits 0.
@@ -149,7 +185,7 @@ test("guardBrokenStdout rethrows non-EPIPE stdout errors (exit 1)", () => {
   assert.doesNotMatch(res.stderr, /is not a function/, "guard must be present, not absent");
 });
 
-test("isVersionQuery recognizes --version, -V, and -v as the first argument", () => {
+test("isVersionQuery recognizes --version, -V, and -v as the first argument or after root options", () => {
   const { isVersionQuery } = require(RUN_BINARY);
   assert.equal(isVersionQuery(["node", "fallow", "--version"]), true);
   assert.equal(isVersionQuery(["node", "fallow", "-V"]), true);
@@ -158,14 +194,112 @@ test("isVersionQuery recognizes --version, -V, and -v as the first argument", ()
     true,
     "-v must append the verified line too",
   );
+  assert.equal(isVersionQuery(["node", "fallow", "--quiet", "--version"]), true);
+  assert.equal(isVersionQuery(["node", "fallow", "--quiet", "-v"]), true);
+  assert.equal(isVersionQuery(["node", "fallow", "-q", "-V"]), true);
+  assert.equal(isVersionQuery(["node", "fallow", "-qv"]), true);
+  assert.equal(isVersionQuery(["node", "fallow", "--root", "/tmp/project", "--version"]), true);
+  assert.equal(isVersionQuery(["node", "fallow", "--root=/tmp/project", "-V"]), true);
+  assert.equal(isVersionQuery(["node", "fallow", "-r", "/tmp/project", "-v"]), true);
+  assert.equal(isVersionQuery(["node", "fallow", "--root", "/tmp/project", "--quiet", "-v"]), true);
   assert.equal(isVersionQuery(["node", "fallow"]), false);
   assert.equal(isVersionQuery(["node", "fallow", "dead-code"]), false);
   assert.equal(
     isVersionQuery(["node", "fallow", "dead-code", "-v"]),
     false,
-    "-v only counts as the first arg",
+    "-v after a subcommand is not a root version query",
+  );
+  assert.equal(
+    isVersionQuery(["node", "fallow", "--root", "/tmp/project", "dead-code", "-v"]),
+    false,
+    "stops at subcommand after root options",
+  );
+  assert.equal(
+    isVersionQuery(["node", "fallow", "--root", "--version"]),
+    false,
+    "--version consumed as --root value is not a version query",
+  );
+  assert.equal(isVersionQuery(["node", "fallow", "--", "--version"]), false, "stops at --");
+  assert.equal(
+    isVersionQuery(["node", "fallow", "--help", "--version"]),
+    false,
+    "help precedes version",
+  );
+  assert.equal(
+    isVersionQuery(["node", "fallow", "--format", "json", "-v"]),
+    false,
+    "JSON format suppresses plain-text verified status line",
+  );
+  assert.equal(
+    isVersionQuery(["node", "fallow", "-f", "json", "-v"]),
+    false,
+    "-f json suppresses plain-text verified status line",
+  );
+  assert.equal(
+    isVersionQuery(["node", "fallow", "--format=json", "-V"]),
+    false,
+    "--format=json suppresses plain-text verified status line",
+  );
+  assert.equal(
+    isVersionQuery(["node", "fallow", "-f=json", "--version"]),
+    false,
+    "-f=json suppresses plain-text verified status line",
+  );
+  assert.equal(
+    isVersionQuery(["node", "fallow", "-v", "--format", "json"]),
+    false,
+    "trailing --format json suppresses plain-text verified status line",
+  );
+  assert.equal(
+    isVersionQuery(["node", "fallow", "-v"], { FALLOW_FORMAT: "json" }),
+    false,
+    "FALLOW_FORMAT=json suppresses plain-text verified status line",
+  );
+  assert.equal(
+    isVersionQuery(["node", "fallow", "--format", "human", "-v"], { FALLOW_FORMAT: "json" }),
+    true,
+    "explicit human format overrides FALLOW_FORMAT=json",
   );
 });
+
+test(
+  "launcher prints verified status line when root flags precede version flag",
+  { skip: process.platform === "win32" },
+  (t) => {
+    const { env } = installFakeBinary(t, 'process.stdout.write("fallow 3.5.0\\n");\n');
+    for (const args of [
+      ["--quiet", "--version"],
+      ["--root", "/tmp/project", "-v"],
+      ["-q", "-V"],
+    ]) {
+      const result = spawnSync(process.execPath, [path.join(BIN_DIR, "fallow"), ...args], {
+        encoding: "utf8",
+        env,
+      });
+      assert.equal(result.status, 0, result.stderr);
+      assert.match(
+        result.stdout,
+        /verified: skipped \(FALLOW_SKIP_BINARY_VERIFY is set\)/,
+        `expected verified status line for args ${JSON.stringify(args)}, got:\n${result.stdout}`,
+      );
+    }
+
+    const jsonResult = spawnSync(
+      process.execPath,
+      [path.join(BIN_DIR, "fallow"), "--format", "json", "-v"],
+      {
+        encoding: "utf8",
+        env,
+      },
+    );
+    assert.equal(jsonResult.status, 0, jsonResult.stderr);
+    assert.doesNotMatch(
+      jsonResult.stdout,
+      /verified:/,
+      `JSON version query must not append verified line, got:\n${jsonResult.stdout}`,
+    );
+  },
+);
 
 test("describeVerified annotates the resolved version's signing status", () => {
   const { describeVerified } = require(RUN_BINARY);
@@ -216,6 +350,70 @@ test("resolveTypeAwareCompanion accepts only an exact matching package", (t) => 
 
   fs.writeFileSync(manifestPath, JSON.stringify({ version: "3.7.0" }));
   assert.equal(resolveTypeAwareCompanion("3.8.0", resolvePackage), undefined);
+});
+
+// `fallow` does not depend on `fallow-type-aware`. pnpm links a project
+// devDependency only into the project node_modules, where the wrapper package
+// cannot resolve it, so the launcher also resolves from the project root. It
+// accepts that companion only when the running `fallow` package is in the same
+// node_modules tree.
+function writeProjectCompanion(t, version) {
+  const project = fs.mkdtempSync(path.join(os.tmpdir(), "fallow-type-aware-project-"));
+  t.after(() => fs.rmSync(project, { recursive: true, force: true }));
+  const nodeModules = path.join(project, "node_modules");
+  const companionDir = path.join(
+    nodeModules,
+    ".pnpm",
+    "fallow-type-aware@x",
+    "node_modules",
+    "fallow-type-aware",
+  );
+  fs.mkdirSync(companionDir, { recursive: true });
+  fs.symlinkSync(companionDir, path.join(nodeModules, "fallow-type-aware"), "dir");
+  fs.writeFileSync(path.join(companionDir, "fallow-type-aware.mjs"), "#!/usr/bin/env node\n");
+  fs.writeFileSync(
+    path.join(companionDir, "package.json"),
+    JSON.stringify({ name: "fallow-type-aware", version }),
+  );
+  const fallowScripts = path.join(
+    nodeModules,
+    ".pnpm",
+    "fallow@x",
+    "node_modules",
+    "fallow",
+    "scripts",
+  );
+  fs.mkdirSync(fallowScripts, { recursive: true });
+  return { project, companion: path.join(companionDir, "fallow-type-aware.mjs"), fallowScripts };
+}
+
+test("resolveTypeAwareCompanion finds an exact-version companion in the project node_modules", (t) => {
+  const { resolveTypeAwareCompanion } = require(RUN_BINARY);
+  const { project, companion, fallowScripts } = writeProjectCompanion(t, "3.8.0");
+  assert.equal(
+    fs.realpathSync(
+      resolveTypeAwareCompanion("3.8.0", undefined, undefined, project, fallowScripts),
+    ),
+    fs.realpathSync(companion),
+  );
+  assert.equal(
+    resolveTypeAwareCompanion("3.9.0", undefined, undefined, project, fallowScripts),
+    undefined,
+    "a companion of another version is rejected",
+  );
+});
+
+test("resolveTypeAwareCompanion ignores a project companion for a fallow from another install", (t) => {
+  const { resolveTypeAwareCompanion } = require(RUN_BINARY);
+  const { project } = writeProjectCompanion(t, "3.8.0");
+  const globalInstall = fs.mkdtempSync(path.join(os.tmpdir(), "fallow-global-"));
+  t.after(() => fs.rmSync(globalInstall, { recursive: true, force: true }));
+  const globalScripts = path.join(globalInstall, "lib", "node_modules", "fallow", "scripts");
+  fs.mkdirSync(globalScripts, { recursive: true });
+  assert.equal(
+    resolveTypeAwareCompanion("3.8.0", undefined, undefined, project, globalScripts),
+    undefined,
+  );
 });
 
 test("childEnvironment marks launcher-wired companions as npm-wrapper", (t) => {
@@ -291,3 +489,426 @@ test(
     ]);
   },
 );
+
+test("missingPlatformPackageMessage names the detected libc and the reinstall flag", () => {
+  const { missingPlatformPackageMessage } = require(RUN_BINARY);
+  const message = missingPlatformPackageMessage("@fallow-cli/linux-x64-musl", "musl");
+  assert.match(message, /Could not find @fallow-cli\/linux-x64-musl\./);
+  assert.match(message, /This host uses musl\./);
+  assert.match(message, /--libc=musl/);
+  assert.doesNotMatch(
+    missingPlatformPackageMessage("@fallow-cli/darwin-arm64", undefined),
+    /--libc/,
+  );
+});
+
+// Bun with `linker = "isolated"` and `globalStore = true`: each project links
+// its packages to separate directories of one shared store (issue #7410).
+function writeBunStoreProjects(t, version) {
+  const work = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "fallow-bun-store-")));
+  t.after(() => fs.rmSync(work, { recursive: true, force: true }));
+  const storePackage = (store, name) => {
+    const dir = path.join(work, store, `${name}@${version}-0a1b2c`, "node_modules", name);
+    fs.mkdirSync(path.join(dir, "scripts"), { recursive: true });
+    fs.writeFileSync(path.join(dir, "package.json"), JSON.stringify({ name, version }));
+    fs.writeFileSync(path.join(dir, `${name}.mjs`), "#!/usr/bin/env node\n");
+    return dir;
+  };
+  const project = (name, links) => {
+    const nodeModules = path.join(work, name, "node_modules");
+    fs.mkdirSync(nodeModules, { recursive: true });
+    for (const [link, target] of Object.entries(links)) {
+      fs.symlinkSync(target, path.join(nodeModules, link), "junction");
+    }
+    return {
+      root: path.join(work, name),
+      startedPath: path.join(nodeModules, "fallow", "bin", "fallow"),
+    };
+  };
+  const fallow = storePackage("links", "fallow");
+  const companion = storePackage("links", "fallow-type-aware");
+  const foreign = storePackage("other-links", "fallow-type-aware");
+  const command = path.join(work, "bin", "fallow");
+  return {
+    launcherDir: path.join(fallow, "scripts"),
+    companion: path.join(companion, "fallow-type-aware.mjs"),
+    command,
+    linkCommand: (target) => {
+      fs.mkdirSync(path.dirname(command), { recursive: true });
+      fs.rmSync(command, { force: true });
+      fs.symlinkSync(path.join(target.root, "node_modules", "fallow"), command, "junction");
+    },
+    own: project("own", { fallow, "fallow-type-aware": companion }),
+    withoutCompanion: project("without", { fallow }),
+    foreignCompanion: project("foreign", { fallow, "fallow-type-aware": foreign }),
+  };
+}
+
+test("resolveTypeAwareCompanion uses the Bun global store only for the project that started fallow", (t) => {
+  const { resolveTypeAwareCompanion } = require(RUN_BINARY);
+  const { launcherDir, companion, command, linkCommand, own, withoutCompanion, foreignCompanion } =
+    writeBunStoreProjects(t, "3.8.0");
+  const resolve = (version, cwd, startedPath) =>
+    resolveTypeAwareCompanion(version, undefined, undefined, cwd.root, launcherDir, startedPath);
+
+  assert.equal(resolve("3.8.0", own, own.startedPath), companion);
+  assert.equal(resolve("3.9.0", own, own.startedPath), undefined, "another version");
+  assert.equal(
+    resolve("3.8.0", own, withoutCompanion.startedPath),
+    undefined,
+    "the fallow of another install, from the same store, in this project",
+  );
+  linkCommand(withoutCompanion);
+  assert.equal(resolve("3.8.0", own, command), undefined, "a global fallow in this project");
+  linkCommand(own);
+  assert.equal(
+    resolve("3.8.0", withoutCompanion, command),
+    companion,
+    "a global fallow with its own companion",
+  );
+  assert.equal(
+    resolve("3.8.0", foreignCompanion, foreignCompanion.startedPath),
+    undefined,
+    "a companion outside the store of the running fallow",
+  );
+});
+
+// Two projects that share a pnpm global virtual store (`enableGlobalVirtualStore`).
+// Each package lives at `<store>/links/@/<name>/<version>/<hash>/node_modules/<name>`
+// (pnpm v11/v12) or `<store>/links/<name>/<version>/<hash>/node_modules/<name>` (v10).
+function writePnpmGlobalVirtualStoreProjects(t, version, { nestedAt = true } = {}) {
+  const work = fs.mkdtempSync(path.join(os.tmpdir(), "fallow-pnpm-gvs-"));
+  t.after(() => fs.rmSync(work, { recursive: true, force: true }));
+  const storePackage = (storeName, name) => {
+    const hash = "a".repeat(64);
+    const segments = nestedAt
+      ? [work, storeName, "links", "@", name, version, hash, "node_modules", name]
+      : [work, storeName, "links", name, version, hash, "node_modules", name];
+    const dir = path.join(...segments);
+    fs.mkdirSync(path.join(dir, "scripts"), { recursive: true });
+    fs.writeFileSync(path.join(dir, "package.json"), JSON.stringify({ name, version }));
+    if (name === "fallow-type-aware") {
+      fs.writeFileSync(path.join(dir, "fallow-type-aware.mjs"), "// stub\n");
+    }
+    return fs.realpathSync.native(dir);
+  };
+  const project = (name, links) => {
+    const root = path.join(work, name);
+    const nodeModules = path.join(root, "node_modules");
+    const binDir = path.join(nodeModules, ".bin");
+    fs.mkdirSync(binDir, { recursive: true });
+    for (const [pkg, target] of Object.entries(links)) {
+      fs.symlinkSync(target, path.join(nodeModules, pkg), "junction");
+    }
+    return { root, startedPath: path.join(binDir, "fallow") };
+  };
+  const fallow = storePackage("pnpm-store", "fallow");
+  const companion = storePackage("pnpm-store", "fallow-type-aware");
+  const foreign = storePackage("other-store", "fallow-type-aware");
+  const command = path.join(work, "global-bin", "fallow");
+  return {
+    launcherDir: path.join(fallow, "scripts"),
+    companion: path.join(companion, "fallow-type-aware.mjs"),
+    command,
+    linkCommand: (target) => {
+      fs.mkdirSync(path.dirname(command), { recursive: true });
+      fs.rmSync(command, { force: true });
+      fs.symlinkSync(path.join(target.root, "node_modules", "fallow"), command, "junction");
+    },
+    own: project("own", { fallow, "fallow-type-aware": companion }),
+    withoutCompanion: project("without", { fallow }),
+    foreignCompanion: project("foreign", { fallow, "fallow-type-aware": foreign }),
+  };
+}
+
+test("resolveTypeAwareCompanion finds a companion in the pnpm global virtual store", (t) => {
+  const { resolveTypeAwareCompanion } = require(RUN_BINARY);
+  for (const nestedAt of [true, false]) {
+    const {
+      launcherDir,
+      companion,
+      command,
+      linkCommand,
+      own,
+      withoutCompanion,
+      foreignCompanion,
+    } = writePnpmGlobalVirtualStoreProjects(t, "4.0.1", { nestedAt });
+    const resolve = (version, cwd, startedPath) =>
+      resolveTypeAwareCompanion(version, undefined, undefined, cwd.root, launcherDir, startedPath);
+
+    assert.equal(resolve("4.0.1", own, own.startedPath), companion);
+    assert.equal(resolve("4.0.2", own, own.startedPath), undefined, "another version");
+    assert.equal(
+      resolve("4.0.1", own, withoutCompanion.startedPath),
+      undefined,
+      "the fallow of another install, from the same store, in this project",
+    );
+    linkCommand(withoutCompanion);
+    assert.equal(resolve("4.0.1", own, command), undefined, "a global fallow in this project");
+    assert.equal(
+      resolve("4.0.1", foreignCompanion, foreignCompanion.startedPath),
+      undefined,
+      "a companion in a different pnpm store",
+    );
+  }
+});
+
+test("resolveTypeAwareCompanion finds a companion from the pnpm 12 shim NODE_PATH", (t) => {
+  const { resolveTypeAwareCompanion } = require(RUN_BINARY);
+  const { launcherDir, companion, own, withoutCompanion, foreignCompanion } =
+    writePnpmGlobalVirtualStoreProjects(t, "4.0.1", { nestedAt: true });
+  // pnpm 12 starts the bin entry directly inside the global virtual store, so
+  // `process.argv[1]` loses the project path, while `NODE_PATH` keeps
+  // `<project>/node_modules/.bin/../.pnpm/node_modules`.
+  const storeBinPath = path.join(path.dirname(launcherDir), "bin", "fallow");
+  const shimNodePath = (project) =>
+    [
+      path.join(path.dirname(launcherDir), "node_modules"),
+      path.join(path.dirname(path.dirname(launcherDir))),
+      `${path.join(project.root, "node_modules", ".bin")}${path.sep}..${path.sep}.pnpm${path.sep}node_modules`,
+    ].join(path.delimiter);
+  const resolve = (version, cwd, nodePath) =>
+    resolveTypeAwareCompanion(
+      version,
+      undefined,
+      undefined,
+      cwd.root,
+      launcherDir,
+      storeBinPath,
+      nodePath,
+    );
+
+  assert.equal(resolve("4.0.1", own, shimNodePath(own)), companion);
+  assert.equal(resolve("4.0.2", own, shimNodePath(own)), undefined, "another version");
+  assert.equal(
+    resolve("4.0.1", own, ""),
+    undefined,
+    "missing NODE_PATH (for example extendNodePath: false) does not use cwd",
+  );
+  assert.equal(
+    resolve("4.0.1", own, shimNodePath(withoutCompanion)),
+    undefined,
+    "a global or other-project pnpm 12 install in this project",
+  );
+  assert.equal(
+    resolve("4.0.1", foreignCompanion, shimNodePath(foreignCompanion)),
+    undefined,
+    "a companion in a different pnpm store",
+  );
+
+  // Monorepo workspace package: `fallow` is in `packages/app/node_modules`,
+  // and `fallow-type-aware` can be either in `packages/app/node_modules` or
+  // hoisted in the workspace root `node_modules`.
+  const work = fs.mkdtempSync(path.join(os.tmpdir(), "fallow-pnpm12-mono-"));
+  t.after(() => fs.rmSync(work, { recursive: true, force: true }));
+  const monoRootModules = path.join(work, "mono", "node_modules");
+  const appModules = path.join(work, "mono", "packages", "app", "node_modules");
+  fs.mkdirSync(monoRootModules, { recursive: true });
+  fs.mkdirSync(path.join(appModules, ".bin"), { recursive: true });
+  fs.symlinkSync(path.dirname(launcherDir), path.join(appModules, "fallow"), "junction");
+  fs.symlinkSync(
+    path.dirname(companion),
+    path.join(monoRootModules, "fallow-type-aware"),
+    "junction",
+  );
+  const monoNodePath = `${path.join(appModules, ".bin")}${path.sep}..${path.sep}..${path.sep}..${path.sep}..${path.sep}node_modules${path.sep}.pnpm${path.sep}node_modules`;
+  assert.equal(
+    resolve("4.0.1", { root: path.join(work, "mono", "packages", "app") }, monoNodePath),
+    companion,
+    "monorepo workspace package finds companion hoisted to workspace root",
+  );
+
+  // A sibling directory traversal in NODE_PATH must not cross to an unrelated project.
+  const siblingNodePath = `${path.join(withoutCompanion.root, "node_modules", ".bin")}${path.sep}..${path.sep}..${path.sep}..${path.sep}own${path.sep}node_modules${path.sep}.pnpm${path.sep}node_modules`;
+  assert.equal(
+    resolve("4.0.1", own, siblingNodePath),
+    undefined,
+    "sibling traversal in NODE_PATH is rejected",
+  );
+
+  // A global fallow started inside a project tool keeps its own shim entry
+  // first in NODE_PATH and inherits the project's entry after it. Stop at the
+  // first `.pnpm/node_modules` entry so the inherited entry cannot supply a
+  // companion.
+  const inheritedNodePath = [shimNodePath(withoutCompanion), shimNodePath(own)].join(
+    path.delimiter,
+  );
+  assert.equal(
+    resolve("4.0.1", own, inheritedNodePath),
+    undefined,
+    "inherited NODE_PATH entry from an outer project tool is ignored",
+  );
+
+  // Windows shims pass the resolved `<root>/node_modules/.pnpm/node_modules`
+  // path without `.bin/..`. A single-package install resolves; a nested
+  // workspace package without a root `fallow` link returns undefined.
+  const absoluteSingleNodePath = path.join(own.root, "node_modules", ".pnpm", "node_modules");
+  assert.equal(
+    resolve("4.0.1", own, absoluteSingleNodePath),
+    companion,
+    "absolute NODE_PATH form resolves in a single-package project",
+  );
+  const absoluteMonoNodePath = path.join(monoRootModules, ".pnpm", "node_modules");
+  assert.equal(
+    resolve("4.0.1", { root: path.join(work, "mono", "packages", "app") }, absoluteMonoNodePath),
+    undefined,
+    "absolute NODE_PATH form returns undefined when only a workspace package links fallow",
+  );
+});
+
+// A pnpm-style project with a stand-in `fallow-similar-code` package. Its
+// scripts follow the exports of npm/fallow-similar-code/scripts and report the
+// given verification result.
+function writeSimilarCodeCompanion(t, { version, verified }) {
+  const project = fs.mkdtempSync(path.join(os.tmpdir(), "fallow-similar-code-project-"));
+  t.after(() => fs.rmSync(project, { recursive: true, force: true }));
+  const nodeModules = path.join(project, "node_modules");
+  const packageDir = path.join(
+    nodeModules,
+    ".pnpm",
+    "fsc@x",
+    "node_modules",
+    "fallow-similar-code",
+  );
+  fs.mkdirSync(path.join(packageDir, "scripts"), { recursive: true });
+  fs.symlinkSync(packageDir, path.join(nodeModules, "fallow-similar-code"), "dir");
+  fs.writeFileSync(
+    path.join(packageDir, "package.json"),
+    JSON.stringify({ name: "fallow-similar-code", version }),
+  );
+  const binaryPath = path.join(packageDir, "native", "fallow-similar-code");
+  fs.writeFileSync(
+    path.join(packageDir, "scripts", "run-binary.js"),
+    `module.exports = {
+  resolvePlatformPackage: () => "@fallow-cli/fallow-similar-code-test",
+  resolveBinaryArtifact: () => ({ binaryPath: ${JSON.stringify(binaryPath)} }),
+};\n`,
+  );
+  fs.writeFileSync(
+    path.join(packageDir, "scripts", "verify-binary.js"),
+    `module.exports = { verifyBinary: () => ({ ok: ${verified}, message: "stand-in" }) };\n`,
+  );
+  const fallowScripts = path.join(
+    nodeModules,
+    ".pnpm",
+    "fallow@x",
+    "node_modules",
+    "fallow",
+    "scripts",
+  );
+  fs.mkdirSync(fallowScripts, { recursive: true });
+  return { project, binaryPath, fallowScripts };
+}
+
+test("resolveSimilarCodeProvider returns the verified binary of an exact-version companion", (t) => {
+  const { resolveSimilarCodeProvider } = require(RUN_BINARY);
+  const good = writeSimilarCodeCompanion(t, { version: "3.8.0", verified: true });
+  const options = (fixture) => ({
+    projectRoot: fixture.project,
+    launcherDir: fixture.fallowScripts,
+  });
+  assert.equal(resolveSimilarCodeProvider("3.8.0", options(good)), good.binaryPath);
+  assert.equal(resolveSimilarCodeProvider("3.9.0", options(good)), undefined, "another version");
+
+  const unverified = writeSimilarCodeCompanion(t, { version: "3.8.0", verified: false });
+  const reports = [];
+  assert.equal(
+    resolveSimilarCodeProvider("3.8.0", {
+      ...options(unverified),
+      report: (message) => reports.push(message),
+    }),
+    undefined,
+  );
+  assert.equal(reports.length, 1);
+  assert.match(reports[0], /similar-code companion failed verification: stand-in/);
+});
+
+test("resolveSimilarCodeProvider ignores a project companion for a fallow from another install", (t) => {
+  const { resolveSimilarCodeProvider } = require(RUN_BINARY);
+  const { project } = writeSimilarCodeCompanion(t, { version: "3.8.0", verified: true });
+  const globalInstall = fs.mkdtempSync(path.join(os.tmpdir(), "fallow-global-"));
+  t.after(() => fs.rmSync(globalInstall, { recursive: true, force: true }));
+  const launcherDir = path.join(globalInstall, "lib", "node_modules", "fallow", "scripts");
+  fs.mkdirSync(launcherDir, { recursive: true });
+  assert.equal(
+    resolveSimilarCodeProvider("3.8.0", { projectRoot: project, launcherDir }),
+    undefined,
+  );
+});
+
+test("childEnvironment passes the similar-code provider only to commands that use it", (t) => {
+  const { childEnvironment } = require(RUN_BINARY);
+  const previous = process.env.FALLOW_SIMILAR_CODE_PROVIDER;
+  delete process.env.FALLOW_SIMILAR_CODE_PROVIDER;
+  t.after(() => {
+    if (previous === undefined) delete process.env.FALLOW_SIMILAR_CODE_PROVIDER;
+    else process.env.FALLOW_SIMILAR_CODE_PROVIDER = previous;
+  });
+  const noTypeAware = () => undefined;
+  const resolveProvider = () => "/verified/fallow-similar-code";
+  const env = (args) =>
+    childEnvironment("3.8.0", noTypeAware, undefined, { args, resolveProvider })
+      .FALLOW_SIMILAR_CODE_PROVIDER;
+
+  assert.equal(env(["similar-code", "status"]), "/verified/fallow-similar-code");
+  assert.equal(env(["mcp-server"]), "/verified/fallow-similar-code");
+  assert.equal(env(["dead-code"]), undefined);
+
+  process.env.FALLOW_SIMILAR_CODE_PROVIDER = "/user/choice";
+  assert.equal(env(["similar-code"]), "/user/choice");
+});
+
+// Under `bunx --bun` on Windows, `process.execPath` is `bun.exe`, and the
+// type-aware companion needs Node.js (issue #6343).
+test("typeAwareCommand picks a real node.exe on Windows under Bun", () => {
+  const { typeAwareCommand } = require(RUN_BINARY);
+  const links = {
+    "C:\\Temp\\bun-node-1a2b\\node.exe": "C:\\Temp\\bun-node-1a2b\\node.exe",
+    "C:\\Bun\\shim\\node.exe": "C:\\Bun\\bin\\bun.exe",
+    "C:\\work\\app\\node_modules\\.bin\\node.exe": "C:\\work\\app\\node_modules\\.bin\\node.exe",
+    "C:\\Program Files\\nodejs\\node.exe": "C:\\Program Files\\nodejs\\node.exe",
+  };
+  const realpath = (file) => {
+    if (links[file] === undefined) throw new Error(`ENOENT: ${file}`);
+    return links[file];
+  };
+  const pathValue = [
+    "C:\\Temp\\bun-node-1a2b",
+    "C:\\Bun\\shim",
+    "C:\\work\\app\\node_modules\\.bin",
+    "relative\\bin",
+    "C:\\Missing",
+    "C:\\Program Files\\nodejs",
+  ].join(";");
+  const options = {
+    platform: "win32",
+    execPath: "C:\\Bun\\bin\\bun.exe",
+    pathValue,
+    realpath,
+  };
+
+  assert.deepEqual(
+    typeAwareCommand("C:\\pkg\\fallow-type-aware.mjs", { ...options, bunVersion: "1.4.5" }),
+    {
+      binary: "C:\\Program Files\\nodejs\\node.exe",
+      script: "C:\\pkg\\fallow-type-aware.mjs",
+    },
+  );
+  assert.equal(
+    typeAwareCommand("C:\\pkg\\fallow-type-aware.mjs", {
+      ...options,
+      bunVersion: "1.4.5",
+      pathValue: "C:\\Temp\\bun-node-1a2b",
+    }).binary,
+    "C:\\Bun\\bin\\bun.exe",
+    "without another node.exe the companion runs under Bun and names it",
+  );
+  assert.equal(
+    typeAwareCommand("C:\\pkg\\fallow-type-aware.mjs", {
+      ...options,
+      execPath: "C:\\Program Files\\nodejs\\node.exe",
+      bunVersion: undefined,
+    }).binary,
+    "C:\\Program Files\\nodejs\\node.exe",
+  );
+});

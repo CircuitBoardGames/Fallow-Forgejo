@@ -13,28 +13,117 @@ use super::{
     node_module_register_specifier, normalize_module_file_relative_path, pino_factory_callee_name,
 };
 
+#[path = "visit_impl_astro_entries.rs"]
+mod visit_astro_entries;
+#[path = "visit_impl_babel_core.rs"]
+mod visit_babel_core;
 #[path = "visit_impl_commands.rs"]
 mod visit_commands;
+#[path = "visit_impl_esbuild_entries.rs"]
+mod visit_esbuild_entries;
+#[path = "visit_impl_express.rs"]
+mod visit_express;
+pub(in crate::visitor) use visit_express::ExpressBinding;
+#[path = "visit_impl_kit_resolver.rs"]
+mod visit_kit_resolver;
+#[path = "visit_impl_log_transports.rs"]
+mod visit_log_transports;
+pub(in crate::visitor) use visit_log_transports::LogTransportTargets;
+#[path = "visit_impl_orpc.rs"]
+mod visit_orpc;
+#[path = "visit_impl_path_references.rs"]
+mod visit_path_references;
+#[path = "visit_impl_vite_config.rs"]
+mod visit_vite_config;
+
+pub(in crate::visitor) use visit_babel_core::BabelCoreBindingKind;
+pub(in crate::visitor) use visit_esbuild_entries::EsbuildBindingKind;
+pub(in crate::visitor) use visit_kit_resolver::{KitResolverArgumentUse, KitResolverBindingKind};
+pub(in crate::visitor) use visit_orpc::{OrpcBindingKind, top_level_orpc_expression_kind};
+pub(in crate::visitor) use visit_vite_config::{ScopedApiBinding, ViteBindingKind};
+
+/// Incremental cache of whether the current module imports or requires
+/// Node runtime APIs (pino, `node:module`, `child_process`, or command runners).
+#[derive(Default)]
+pub(in crate::visitor) struct NodeRuntimeBindingCache {
+    imports_scanned: usize,
+    requires_scanned: usize,
+    has_command_api: bool,
+    program_forwarders: Vec<String>,
+    has_pino_factory: bool,
+    has_node_module_register: bool,
+}
 
 /// The CommonJS globals that name a path of the current module.
 const MODULE_PATH_GLOBALS: &[&str] = &["__filename", "__dirname"];
 
 impl ModuleInfoExtractor {
+    /// Update cached Node runtime import flags for any newly appended
+    /// `imports` or `require_calls` entries.
+    fn sync_node_runtime_binding_cache(&mut self) {
+        if self.node_runtime_cache.imports_scanned == self.imports.len()
+            && self.node_runtime_cache.requires_scanned == self.require_calls.len()
+        {
+            return;
+        }
+        if self.node_runtime_cache.imports_scanned > self.imports.len()
+            || self.node_runtime_cache.requires_scanned > self.require_calls.len()
+        {
+            self.node_runtime_cache = NodeRuntimeBindingCache::default();
+        }
+        for import in &self.imports[self.node_runtime_cache.imports_scanned..] {
+            let source = import.source.as_str();
+            if source == super::PINO_PACKAGE && !import.is_type_only {
+                self.node_runtime_cache.has_pino_factory = true;
+            }
+            if matches!(source, "node:module" | "module") {
+                self.node_runtime_cache.has_node_module_register = true;
+            }
+            if !import.is_type_only
+                && (is_child_process_source(source) || matches!(source, "execa" | "zx" | "bun"))
+            {
+                self.node_runtime_cache.has_command_api = true;
+            }
+        }
+        for require in &self.require_calls[self.node_runtime_cache.requires_scanned..] {
+            let source = require.source.as_str();
+            if source == super::PINO_PACKAGE {
+                self.node_runtime_cache.has_pino_factory = true;
+            }
+            if is_child_process_source(source) || matches!(source, "execa" | "zx" | "bun") {
+                self.node_runtime_cache.has_command_api = true;
+            }
+        }
+        self.node_runtime_cache.imports_scanned = self.imports.len();
+        self.node_runtime_cache.requires_scanned = self.require_calls.len();
+    }
+
     /// Record the facts of a Node runtime call: pino transports, `register`
-    /// loaders, `child_process.fork` targets and process commands.
+    /// loaders, `child_process.fork` targets, process commands and paths
+    /// below the module directory.
     pub(super) fn record_node_runtime_call(&mut self, expr: &CallExpression<'_>) {
+        self.sync_node_runtime_binding_cache();
         self.try_record_pino_transport_targets(expr);
         self.try_record_node_module_register(expr);
         self.try_record_child_process_fork(expr);
+        self.try_record_vite_config_file(expr);
+        self.try_record_babel_core_plugins(expr);
+        self.try_record_esbuild_entry_points(expr);
+        self.try_record_astro_entrypoints(expr);
         self.try_record_command_call(expr);
+        self.try_record_express_packages(expr);
+        self.try_record_require_of_module_path(expr);
+        self.try_record_kit_resolver_reference(expr);
+        self.try_record_file_read_of_module_path(expr);
+        self.try_record_module_path_reference(expr);
+        self.try_record_process_script_arguments(expr);
     }
 
     fn is_pino_factory_binding(&self, local_name: &str) -> bool {
-        let imported = self.imports.iter().any(|import| {
+        let imported = self.imports_for_local(local_name).any(|import| {
             import.source == super::PINO_PACKAGE
-                && import.local_name == local_name
                 && !import.is_type_only
-                && match &import.imported_name {
+                && match import.imported_name() {
                     ImportedName::Default => true,
                     ImportedName::Named(name) => name == super::PINO_FACTORY_EXPORT,
                     ImportedName::Namespace | ImportedName::SideEffect => false,
@@ -49,6 +138,9 @@ impl ModuleInfoExtractor {
     }
 
     fn try_record_pino_transport_targets(&mut self, expr: &CallExpression<'_>) {
+        if !self.node_runtime_cache.has_pino_factory || expr.arguments.is_empty() {
+            return;
+        }
         let Some(local_name) = pino_factory_callee_name(&expr.callee) else {
             return;
         };
@@ -67,6 +159,7 @@ impl ModuleInfoExtractor {
                 source,
                 span: expr.span,
                 destructured_names: Vec::new(),
+                destructured_locals: Vec::new(),
                 local_name: None,
                 is_speculative: false,
                 value_escapes: false,
@@ -97,6 +190,9 @@ impl ModuleInfoExtractor {
 
     /// Record `register('loader', ...)` from `node:module` as a dynamic import.
     fn try_record_node_module_register(&mut self, expr: &CallExpression<'_>) {
+        if !self.node_runtime_cache.has_node_module_register || expr.arguments.is_empty() {
+            return;
+        }
         let register_match = match &expr.callee {
             Expression::Identifier(ident) => {
                 self.is_node_module_register(ident.name.as_str(), false)
@@ -124,6 +220,7 @@ impl ModuleInfoExtractor {
                 source,
                 span: expr.span,
                 destructured_names,
+                destructured_locals: Vec::new(),
                 local_name: None,
                 is_speculative: false,
                 value_escapes: false,
@@ -142,8 +239,7 @@ impl ModuleInfoExtractor {
         };
         first_arg
             .as_expression()
-            .map(|expr| self.node_module_register_sources_from_expression(expr))
-            .unwrap_or_default()
+            .map_or_default(|expr| self.node_module_register_sources_from_expression(expr))
     }
 
     pub(super) fn node_module_register_sources_from_expression(
@@ -221,6 +317,7 @@ impl ModuleInfoExtractor {
         name: &str,
         expr: &Expression<'_>,
     ) {
+        self.record_module_relative_path_binding(name, expr);
         if !self.is_module_scope() {
             return;
         }
@@ -228,6 +325,8 @@ impl ModuleInfoExtractor {
             ModulePathBinding::Directory
         } else if self.is_current_module_file_expression(expr) {
             ModulePathBinding::File
+        } else if self.is_working_directory(expr) {
+            ModulePathBinding::WorkingDirectory
         } else if MODULE_PATH_GLOBALS.contains(&name) {
             ModulePathBinding::Other
         } else {
@@ -247,17 +346,17 @@ impl ModuleInfoExtractor {
         if let Some(binding) = self.current_module_path_bindings.get(name) {
             return Some(*binding);
         }
-        let imported = self.imports.iter().any(|import| import.local_name == name)
+        let binding = match name {
+            "__filename" => ModulePathBinding::File,
+            "__dirname" => ModulePathBinding::Directory,
+            _ => return None,
+        };
+        let imported = self.has_imported_local(name)
             || self
                 .require_calls
                 .iter()
                 .any(|require| require.local_name.as_deref() == Some(name));
-        match name {
-            _ if imported => None,
-            "__filename" => Some(ModulePathBinding::File),
-            "__dirname" => Some(ModulePathBinding::Directory),
-            _ => None,
-        }
+        (!imported).then_some(binding)
     }
 
     /// Whether `callee` is `fileURLToPath` from `node:url`, called by its
@@ -292,30 +391,49 @@ impl ModuleInfoExtractor {
     }
 
     /// Whether `expr` is the file path of the current module: `__filename`,
+    /// `import.meta.filename`, `import.meta.path`,
     /// `fileURLToPath(import.meta.url)`, or a binding of one of them.
     fn is_current_module_file_expression(&self, expr: &Expression<'_>) -> bool {
         match expr {
             Expression::Identifier(ident) => {
                 self.module_path_binding(ident.name.as_str()) == Some(ModulePathBinding::File)
             }
+            Expression::StaticMemberExpression(member) => {
+                matches!(member.property.name.as_str(), "filename" | "path")
+                    && matches!(&member.object, Expression::ImportMeta(_))
+            }
             Expression::CallExpression(call) => {
                 self.is_file_url_to_path_callee(&call.callee)
                     && call.arguments.first().is_some_and(is_meta_url_arg)
+            }
+            Expression::ParenthesizedExpression(paren) => {
+                self.is_current_module_file_expression(&paren.expression)
+            }
+            _ => false,
+        }
+    }
+
+    fn is_working_directory(&self, expr: &Expression<'_>) -> bool {
+        match expr.get_inner_expression() {
+            Expression::CallExpression(call) => self.is_process_cwd_call(call),
+            Expression::Identifier(id) => {
+                self.module_path_binding(id.name.as_str())
+                    == Some(ModulePathBinding::WorkingDirectory)
             }
             _ => false,
         }
     }
 
     /// Whether `expr` is the directory of the current module: `__dirname`,
-    /// `import.meta.dirname`, `path.dirname(<current module file>)`, or a
-    /// binding of one of them.
+    /// `import.meta.dirname`, `import.meta.dir`, `path.dirname(<current module file>)`,
+    /// or a binding of one of them.
     fn is_current_module_dir_expression(&self, expr: &Expression<'_>) -> bool {
         match expr {
             Expression::Identifier(ident) => {
                 self.module_path_binding(ident.name.as_str()) == Some(ModulePathBinding::Directory)
             }
             Expression::StaticMemberExpression(member) => {
-                member.property.name == "dirname"
+                matches!(member.property.name.as_str(), "dirname" | "dir")
                     && matches!(&member.object, Expression::ImportMeta(_))
             }
             Expression::CallExpression(call) => {
@@ -388,33 +506,34 @@ impl ModuleInfoExtractor {
         if let Some(source) = self.module_dir_join_source(call) {
             return local_fork_source(&source).into_iter().collect();
         }
-        let Expression::StaticMemberExpression(member) = &call.callee else {
-            return Vec::new();
-        };
-        if member.property.name != "resolve" {
+        if !self.is_node_path_call(&call.callee, &["resolve"]) {
             return Vec::new();
         }
-        let Expression::Identifier(object) = &member.object else {
+        let Some((base, segments)) = call.arguments.split_first() else {
             return Vec::new();
         };
-        if !self
-            .node_path_namespace_bindings
-            .contains(object.name.as_str())
+        if segments.is_empty()
+            || !base
+                .as_expression()
+                .is_some_and(|base| self.is_current_module_file_expression(base))
         {
             return Vec::new();
         }
-        if !call
-            .arguments
-            .first()
-            .and_then(Argument::as_expression)
-            .is_some_and(|base| self.is_current_module_file_expression(base))
-        {
-            return Vec::new();
+        let mut combined = String::new();
+        for segment in segments {
+            let Argument::StringLiteral(lit) = segment else {
+                return Vec::new();
+            };
+            let text = lit.value.text();
+            if text.starts_with('/') || text.starts_with('\\') {
+                return Vec::new();
+            }
+            if !combined.is_empty() && !combined.ends_with(['/', '\\']) && !text.is_empty() {
+                combined.push('/');
+            }
+            combined.push_str(&text);
         }
-        let Some(Argument::StringLiteral(relative)) = call.arguments.get(1) else {
-            return Vec::new();
-        };
-        normalize_module_file_relative_path(&relative.value.text())
+        normalize_module_file_relative_path(&combined)
             .and_then(|source| local_fork_source(&source))
             .into_iter()
             .collect()
@@ -494,10 +613,12 @@ impl ModuleInfoExtractor {
             return;
         };
         for source in self.child_process_fork_sources_from_expression(first_arg) {
+            self.drop_path_reference(&source);
             self.dynamic_imports.push(DynamicImportInfo {
                 source,
                 span: expr.span,
                 destructured_names: Vec::new(),
+                destructured_locals: Vec::new(),
                 local_name: None,
                 is_speculative: false,
                 value_escapes: false,

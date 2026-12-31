@@ -11,28 +11,30 @@
 //! often check common names (`type`, `code`, `id`), so a project-wide credit
 //! by name would hide unused members in unrelated classes.
 
-use fallow_types::extract::SemanticFact;
-
 use super::*;
 
 /// Credit class members whose name a reachable probe module, or one of its
 /// direct import neighbors, checks with a member name probe.
 pub(super) fn propagate_member_name_probe_accesses(
     graph: &ModuleGraph,
-    resolved_modules: &[ResolvedModule],
+    resolved_modules: &[&ResolvedModule],
+    indexes: &MemberPassIndexes<'_>,
     accessed_members: &mut FxHashMap<ExportKey, FxHashSet<String>>,
 ) {
-    let probes_by_file = collect_reachable_probes(graph, resolved_modules);
+    if indexes.facts.member_name_probes.is_empty() {
+        return;
+    }
+    let probes_by_file = collect_reachable_probes(graph, indexes);
     if probes_by_file.is_empty() {
         return;
     }
     let credited_by_file = neighbor_probe_names(resolved_modules, &probes_by_file);
-    for module in &graph.modules {
+    for module in graph.modules() {
         let Some(names) = credited_by_file.get(&module.file_id) else {
             continue;
         };
         for export in &module.exports {
-            for member in &export.members {
+            for member in export.members() {
                 if matches!(
                     member.kind,
                     MemberKind::ClassMethod | MemberKind::ClassProperty
@@ -52,24 +54,19 @@ pub(super) fn propagate_member_name_probe_accesses(
 /// module is dead code and gives no credit.
 fn collect_reachable_probes<'a>(
     graph: &ModuleGraph,
-    resolved_modules: &'a [ResolvedModule],
+    indexes: &MemberPassIndexes<'a>,
 ) -> FxHashMap<FileId, FxHashSet<&'a str>> {
     let mut probes_by_file: FxHashMap<FileId, FxHashSet<&'a str>> = FxHashMap::default();
-    for module in resolved_modules {
+    for &(module, probe) in &indexes.facts.member_name_probes {
         let reachable = graph
-            .modules
+            .modules()
             .get(module.file_id.0 as usize)
             .is_some_and(crate::graph::ModuleNode::is_reachable);
-        if !reachable {
-            continue;
-        }
-        for fact in module.semantic_facts.iter() {
-            if let SemanticFact::MemberNameProbe(probe) = fact {
-                probes_by_file
-                    .entry(module.file_id)
-                    .or_default()
-                    .insert(probe.name.as_str());
-            }
+        if reachable {
+            probes_by_file
+                .entry(module.file_id)
+                .or_default()
+                .insert(probe.name.as_str());
         }
     }
     probes_by_file
@@ -79,7 +76,7 @@ fn collect_reachable_probes<'a>(
 /// each module that it imports, and the probes of each module that imports it.
 /// A type-only import carries no runtime value, so it is not a neighbor link.
 fn neighbor_probe_names<'a>(
-    resolved_modules: &[ResolvedModule],
+    resolved_modules: &[&ResolvedModule],
     probes_by_file: &FxHashMap<FileId, FxHashSet<&'a str>>,
 ) -> FxHashMap<FileId, FxHashSet<&'a str>> {
     let mut credited: FxHashMap<FileId, FxHashSet<&'a str>> = probes_by_file.clone();

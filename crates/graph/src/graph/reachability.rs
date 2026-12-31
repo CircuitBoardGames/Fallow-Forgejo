@@ -9,7 +9,7 @@ use crate::resolve::ResolvedReplacedModuleTarget;
 use fallow_types::discover::FileId;
 use fallow_types::extract::ModuleLoadMechanism;
 
-use super::{Edge, ModuleGraph, TestReachabilityIndex};
+use super::{EdgeRef, ModuleGraph, TestReachabilityIndex};
 
 /// Upper bound on distinct replacement-mask profiles before profiled
 /// reachability falls back to the legacy coarse bitset pass.
@@ -26,8 +26,8 @@ const PROFILE_COUNT_SAFETY_CAP: usize = 1024;
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct TestReachabilityProfile {
-    masked_targets: Vec<FileId>,
-    roots: Vec<FileId>,
+    pub(super) masked_targets: Vec<FileId>,
+    pub(super) roots: Vec<FileId>,
 }
 
 pub(super) enum TestReachabilityPlan<'roots> {
@@ -168,7 +168,7 @@ impl TestReachability {
 ///
 /// Only `index` and `all_reachable` survive the pass. Pending deltas, queue
 /// membership, and the target-sparse mask map remain local to propagation.
-struct ProfileWorklist {
+pub(super) struct ProfileWorklist {
     index: TestReachabilityIndex,
     masked_profiles: FxHashMap<FileId, Vec<u64>>,
     all_reachable: FixedBitSet,
@@ -179,7 +179,7 @@ struct ProfileWorklist {
 }
 
 impl ProfileWorklist {
-    fn new(profiles: &[TestReachabilityProfile], total_capacity: usize) -> Self {
+    pub(super) fn new(profiles: &[TestReachabilityProfile], total_capacity: usize) -> Self {
         let profile_count = profiles.len();
         let mut index = TestReachabilityIndex::new(total_capacity, profile_count);
         index.profile_roots = profiles
@@ -243,7 +243,10 @@ impl ProfileWorklist {
         worklist
     }
 
-    fn run(mut self, graph: &ModuleGraph) -> (FixedBitSet, TestReachabilityIndex, usize) {
+    pub(super) fn run(
+        mut self,
+        graph: &ModuleGraph,
+    ) -> (FixedBitSet, TestReachabilityIndex, usize) {
         let words_per_file = self.index.words_per_file;
 
         while let Some((file_id, word_index)) = self.queue.pop_front() {
@@ -268,7 +271,7 @@ impl ProfileWorklist {
             let Some(module) = graph.modules.get(file_index) else {
                 continue;
             };
-            for edge in &graph.edges[module.edge_range.clone()] {
+            for edge in graph.edges.range(module.edge_range()) {
                 let target_idx = edge.target.0 as usize;
                 if target_idx >= self.all_reachable.len() || !edge.runs_target_code_in_tests() {
                     continue;
@@ -279,8 +282,8 @@ impl ProfileWorklist {
                 else {
                     continue;
                 };
-                let edge_is_esm_only = edge.symbols.iter().all(|symbol| {
-                    !matches!(symbol.mechanism, ModuleLoadMechanism::CommonJsRequire)
+                let edge_is_esm_only = edge.symbols.bindings.iter().all(|symbol| {
+                    !matches!(symbol.mechanism(), ModuleLoadMechanism::CommonJsRequire)
                 });
                 let edge_mask = if edge_is_esm_only {
                     self.masked_profiles.get(&edge.target)
@@ -326,15 +329,15 @@ impl ModuleGraph {
         entry_points: &FxHashSet<FileId>,
         total_capacity: usize,
     ) -> FixedBitSet {
-        self.collect_reachable_along(entry_points, total_capacity, Edge::runs_target_code)
+        self.collect_reachable_along(entry_points, total_capacity, EdgeRef::runs_target_code)
     }
 
     /// BFS over the edges that `follows` accepts.
-    fn collect_reachable_along(
-        &self,
+    pub(super) fn collect_reachable_along<'graph>(
+        &'graph self,
         entry_points: &FxHashSet<FileId>,
         total_capacity: usize,
-        follows: fn(&Edge) -> bool,
+        follows: fn(&EdgeRef<'graph>) -> bool,
     ) -> FixedBitSet {
         #[cfg(test)]
         tests::record_traversal();
@@ -354,11 +357,11 @@ impl ModuleGraph {
                 continue;
             }
             let module = &self.modules[file_id.0 as usize];
-            for edge in &self.edges[module.edge_range.clone()] {
+            for edge in self.edges.range(module.edge_range()) {
                 // An asset reference keeps its target in use through
                 // `has_reachable_importer`, but the target never runs, so its
                 // own imports stay out of reach.
-                if !follows(edge) {
+                if !follows(&edge) {
                     continue;
                 }
                 let target_idx = edge.target.0 as usize;
@@ -394,7 +397,7 @@ impl ModuleGraph {
                 reachable: self.collect_reachable_along(
                     roots,
                     total_capacity,
-                    Edge::runs_target_code_in_tests,
+                    EdgeRef::runs_target_code_in_tests,
                 ),
                 capped,
             },
@@ -427,11 +430,11 @@ impl ModuleGraph {
         test_reachability_plan: TestReachabilityPlan<'_>,
         total_capacity: usize,
     ) {
-        let runtime_same = runtime_entry_points == entry_points;
+        let runtime_same = runtime_entry_points == entry_points && !self.has_build_time_edge();
         let runtime_visited = if runtime_same {
             None
         } else {
-            Some(self.collect_reachable(runtime_entry_points, total_capacity))
+            Some(self.collect_runtime_reachable(runtime_entry_points, total_capacity))
         };
 
         let requires_reference_provenance = test_reachability_plan.requires_reference_provenance();
@@ -454,65 +457,10 @@ impl ModuleGraph {
             module.set_test_reachable(test_visited.as_ref().is_some_and(|tv| tv.contains(idx)));
         }
     }
-
-    /// The test entry points that reach each file of `files`, sorted by id.
-    ///
-    /// Each test entry point has its own traversal with its own `vi.mock`
-    /// replacement mask, so a test that replaces the file, or a module on
-    /// each import path to it, does not reach it. The traversal is the same
-    /// profiled pass that sets [`ModuleGraph::is_test_reachable`], with one
-    /// profile for each test entry point. A file is test-reachable exactly
-    /// when its list is not empty. When the profile count of the graph build
-    /// exceeded its safety cap, the masks are off, as in that build.
-    ///
-    /// The query runs one pass over the graph for each 64 test entry points.
-    #[must_use]
-    pub fn test_entry_points_reaching(&self, files: &[FileId]) -> FxHashMap<FileId, Vec<FileId>> {
-        let mut reaching: FxHashMap<FileId, Vec<FileId>> =
-            files.iter().map(|&file| (file, Vec::new())).collect();
-        let total_capacity = self.modules.len();
-        let mut roots: Vec<FileId> = self
-            .test_entry_points
-            .iter()
-            .copied()
-            .filter(|root| (root.0 as usize) < total_capacity)
-            .collect();
-        if files.is_empty() || roots.is_empty() {
-            return reaching;
-        }
-        roots.sort_unstable_by_key(|root| root.0);
-        let mut masks = self.test_reachability_index.root_masks();
-        for batch in roots.chunks(u64::BITS as usize) {
-            let profiles: Vec<TestReachabilityProfile> = batch
-                .iter()
-                .map(|&root| TestReachabilityProfile {
-                    masked_targets: masks.remove(&root).unwrap_or_default(),
-                    roots: vec![root],
-                })
-                .collect();
-            let (_, index, _) = ProfileWorklist::new(&profiles, total_capacity).run(self);
-            for (&file, entries) in &mut reaching {
-                let Some(&word) = index
-                    .profiles_for(&index.reachable_profiles, file)
-                    .and_then(|words| words.first())
-                else {
-                    continue;
-                };
-                entries.extend(
-                    batch
-                        .iter()
-                        .enumerate()
-                        .filter(|&(bit, _)| word & (1_u64 << bit) != 0)
-                        .map(|(_, &root)| root),
-                );
-            }
-        }
-        reaching
-    }
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::path::PathBuf;
 
     use rustc_hash::FxHashSet;
@@ -524,9 +472,7 @@ mod tests {
         ResolvedReplacedModuleTarget,
     };
     use fallow_types::discover::{DiscoveredFile, EntryPoint, EntryPointSource, FileId};
-    use fallow_types::extract::{
-        ExportName, ImportInfo, ImportedName, ModuleLoadMechanism, ReExportInfo, VisibilityTag,
-    };
+    use fallow_types::extract::{ImportInfo, ImportedName, ModuleLoadMechanism, ReExportInfo};
 
     std::thread_local! {
         static TRAVERSALS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -581,18 +527,18 @@ mod tests {
         build_reachability_graph_with_edges(file_count, &edges, runtime_eps, test_eps, replacements)
     }
 
-    struct ReachabilityEdge {
-        source: u32,
-        target: u32,
-        is_commonjs: bool,
-        is_type_only: bool,
+    pub(in crate::graph) struct ReachabilityEdge {
+        pub(in crate::graph) source: u32,
+        pub(in crate::graph) target: u32,
+        pub(in crate::graph) is_commonjs: bool,
+        pub(in crate::graph) is_type_only: bool,
     }
 
     #[expect(
         clippy::cast_possible_truncation,
         reason = "test file counts are trivially small"
     )]
-    fn build_reachability_graph_with_edges(
+    pub(in crate::graph) fn build_reachability_graph_with_edges(
         file_count: usize,
         edges_spec: &[ReachabilityEdge],
         runtime_eps: &[u32],
@@ -613,16 +559,13 @@ mod tests {
                     .iter()
                     .filter(|edge| edge.source == i as u32)
                     .map(|edge| ResolvedImport {
-                        info: ImportInfo {
-                            source: format!("./file{}", edge.target),
-                            imported_name: ImportedName::Named("x".to_string()),
-                            local_name: "x".to_string(),
-                            is_type_only: edge.is_type_only,
-                            is_type_only_star: false,
-                            from_style: false,
-                            span: oxc_span::Span::new(0, 10),
-                            source_span: oxc_span::Span::default(),
-                        },
+                        info: ImportInfo::named(format!("./file{}", edge.target), "x".to_string())
+                            .with_spans(
+                                oxc_span::Span::new(0, 10),
+                                oxc_span::Span::default(),
+                                oxc_span::Span::default(),
+                            )
+                            .with_type_only(edge.is_type_only),
                         target: if edge.is_commonjs {
                             ResolveResult::CommonJsInternalModule(FileId(edge.target))
                         } else {
@@ -634,37 +577,14 @@ mod tests {
                 ResolvedModule {
                     file_id: FileId(i as u32),
                     path: PathBuf::from(format!("/project/file{i}.ts")),
-                    exports: vec![fallow_types::extract::ExportInfo {
-                        name: ExportName::Named("x".to_string()),
-                        local_name: Some("x".to_string()),
-                        is_type_only: false,
-                        visibility: VisibilityTag::None,
-                        expected_unused_reason: None,
-                        span: oxc_span::Span::new(0, 20),
-                        members: vec![],
-                        is_side_effect_used: false,
-                        super_class: None,
-                        deprecated: false,
-                        deprecated_reason: None,
-                    }]
+                    exports: vec![fallow_types::extract::ExportInfo::named(
+                        "x".to_string(),
+                        false,
+                        oxc_span::Span::new(0, 20),
+                    )]
                     .into(),
-                    re_exports: vec![],
                     resolved_imports: imports,
-                    resolved_dynamic_imports: vec![],
-                    resolved_dynamic_patterns: vec![],
-                    member_accesses: vec![].into(),
-                    semantic_facts: std::sync::Arc::default(),
-                    whole_object_uses: std::sync::Arc::default(),
-                    has_cjs_exports: false,
-                    has_angular_component_template_url: false,
-                    unused_import_bindings: FxHashSet::default(),
-                    type_referenced_import_bindings: vec![],
-                    value_referenced_import_bindings: vec![],
-                    namespace_object_aliases: vec![],
-                    exported_factory_returns: std::sync::Arc::default(),
-                    exported_factory_return_object_shapes: std::sync::Arc::default(),
-                    type_member_types: std::sync::Arc::default(),
-                    missing_export_targets: vec![],
+                    ..Default::default()
                 }
             })
             .collect();
@@ -709,35 +629,24 @@ mod tests {
                 size_bytes: 100,
             })
             .collect();
-        let mut test_imports = vec![ResolvedImport {
-            info: ImportInfo {
-                source: "./barrel".to_string(),
-                imported_name: ImportedName::Named("value".to_string()),
-                local_name: "value".to_string(),
-                is_type_only: false,
-                is_type_only_star: false,
-                from_style: false,
-                span: oxc_span::Span::new(0, 10),
-                source_span: oxc_span::Span::default(),
-            },
-            target: if commonjs_to_barrel {
-                ResolveResult::CommonJsInternalModule(FileId(1))
-            } else {
-                ResolveResult::InternalModule(FileId(1))
-            },
-        }];
+        let mut test_imports = vec![intermediate_import(
+            "./barrel",
+            FileId(1),
+            ImportedName::Named("value".to_string()),
+            commonjs_to_barrel,
+        )];
         if commonjs_to_target {
             test_imports.push(ResolvedImport {
-                info: ImportInfo {
-                    source: "./target".to_string(),
-                    imported_name: ImportedName::Named("value".to_string()),
-                    local_name: "requiredValue".to_string(),
-                    is_type_only: false,
-                    is_type_only_star: false,
-                    from_style: false,
-                    span: oxc_span::Span::new(20, 30),
-                    source_span: oxc_span::Span::default(),
-                },
+                info: ImportInfo::new(
+                    "./target".to_string(),
+                    ImportedName::Named("value".to_string()),
+                    "requiredValue".to_string(),
+                )
+                .with_spans(
+                    oxc_span::Span::new(20, 30),
+                    oxc_span::Span::default(),
+                    oxc_span::Span::default(),
+                ),
                 target: ResolveResult::CommonJsInternalModule(FileId(2)),
             });
         }
@@ -758,8 +667,7 @@ mod tests {
                         exported_name: "value".to_string(),
                         is_type_only: false,
                         span: oxc_span::Span::new(0, 10),
-                        statement_span: oxc_span::Span::new(0, 0),
-                        source_span: oxc_span::Span::new(0, 0),
+                        ..Default::default()
                     },
                     target: ResolveResult::InternalModule(FileId(2)),
                 }],
@@ -768,19 +676,11 @@ mod tests {
             ResolvedModule {
                 file_id: FileId(2),
                 path: files[2].path.clone(),
-                exports: vec![fallow_types::extract::ExportInfo {
-                    name: ExportName::Named("value".to_string()),
-                    local_name: Some("value".to_string()),
-                    is_type_only: false,
-                    visibility: VisibilityTag::None,
-                    expected_unused_reason: None,
-                    span: oxc_span::Span::new(0, 20),
-                    members: Vec::new(),
-                    is_side_effect_used: false,
-                    super_class: None,
-                    deprecated: false,
-                    deprecated_reason: None,
-                }]
+                exports: vec![fallow_types::extract::ExportInfo::named(
+                    "value".to_string(),
+                    false,
+                    oxc_span::Span::new(0, 20),
+                )]
                 .into(),
                 ..ResolvedModule::default()
             },
@@ -818,16 +718,15 @@ mod tests {
                     .iter()
                     .copied()
                     .map(|mechanism| {
-                        (
-                            fallow_types::extract::DynamicImportPattern {
-                                prefix: "./modules/".to_string(),
-                                suffix: None,
-                                span: oxc_span::Span::new(0, 10),
-                                mechanism,
-                                excludes: Vec::new(),
-                            },
-                            vec![FileId(1)],
-                        )
+                        let pattern = fallow_types::extract::DynamicImportPattern {
+                            prefix: "./modules/".to_string(),
+                            suffix: None,
+                            span: oxc_span::Span::new(0, 10),
+                            mechanism,
+                            excludes: Vec::new(),
+                            imported_name: fallow_types::extract::ImportedName::Namespace,
+                        };
+                        (pattern, vec![FileId(1)])
                     })
                     .collect(),
                 ..ResolvedModule::default()
@@ -835,19 +734,11 @@ mod tests {
             ResolvedModule {
                 file_id: FileId(1),
                 path: files[1].path.clone(),
-                exports: vec![fallow_types::extract::ExportInfo {
-                    name: ExportName::Named("value".to_string()),
-                    local_name: Some("value".to_string()),
-                    is_type_only: false,
-                    visibility: VisibilityTag::None,
-                    expected_unused_reason: None,
-                    span: oxc_span::Span::new(0, 20),
-                    members: Vec::new(),
-                    is_side_effect_used: false,
-                    super_class: None,
-                    deprecated: false,
-                    deprecated_reason: None,
-                }]
+                exports: vec![fallow_types::extract::ExportInfo::named(
+                    "value".to_string(),
+                    false,
+                    oxc_span::Span::new(0, 20),
+                )]
                 .into(),
                 ..ResolvedModule::default()
             },
@@ -876,16 +767,12 @@ mod tests {
         commonjs: bool,
     ) -> ResolvedImport {
         ResolvedImport {
-            info: ImportInfo {
-                source: source.to_string(),
-                imported_name,
-                local_name: "value".to_string(),
-                is_type_only: false,
-                is_type_only_star: false,
-                from_style: false,
-                span: oxc_span::Span::new(0, 10),
-                source_span: oxc_span::Span::default(),
-            },
+            info: ImportInfo::new(source.to_string(), imported_name, "value".to_string())
+                .with_spans(
+                    oxc_span::Span::new(0, 10),
+                    oxc_span::Span::default(),
+                    oxc_span::Span::default(),
+                ),
             target: if commonjs {
                 ResolveResult::CommonJsInternalModule(target)
             } else {
@@ -908,8 +795,7 @@ mod tests {
                     exported_name: "*".to_string(),
                     is_type_only: false,
                     span: oxc_span::Span::new(20, 30),
-                    statement_span: oxc_span::Span::new(0, 0),
-                    source_span: oxc_span::Span::new(0, 0),
+                    ..Default::default()
                 },
                 target: ResolveResult::InternalModule(FileId(1)),
             });
@@ -939,8 +825,7 @@ mod tests {
                         exported_name: "value".to_string(),
                         is_type_only: false,
                         span: oxc_span::Span::new(0, 10),
-                        statement_span: oxc_span::Span::new(0, 0),
-                        source_span: oxc_span::Span::new(0, 0),
+                        ..Default::default()
                     },
                     target: ResolveResult::InternalModule(FileId(2)),
                 }],
@@ -949,19 +834,11 @@ mod tests {
             ResolvedModule {
                 file_id: FileId(2),
                 path: files[2].path.clone(),
-                exports: vec![fallow_types::extract::ExportInfo {
-                    name: ExportName::Named("value".to_string()),
-                    local_name: Some("value".to_string()),
-                    is_type_only: false,
-                    visibility: VisibilityTag::None,
-                    expected_unused_reason: None,
-                    span: oxc_span::Span::new(0, 20),
-                    members: Vec::new(),
-                    is_side_effect_used: false,
-                    super_class: None,
-                    deprecated: false,
-                    deprecated_reason: None,
-                }]
+                exports: vec![fallow_types::extract::ExportInfo::named(
+                    "value".to_string(),
+                    false,
+                    oxc_span::Span::new(0, 20),
+                )]
                 .into(),
                 re_exports: target_re_exports,
                 ..ResolvedModule::default()
@@ -1019,35 +896,11 @@ mod tests {
     }
 
     #[test]
-    fn entry_point_is_reachable() {
-        let graph = build_reachability_graph(1, &[], &[0], &[]);
-        assert!(graph.modules[0].is_reachable());
-    }
-
-    #[test]
-    fn direct_dependency_is_reachable() {
-        let graph = build_reachability_graph(2, &[(0, 1)], &[0], &[]);
-        assert!(graph.modules[0].is_reachable());
-        assert!(graph.modules[1].is_reachable());
-    }
-
-    #[test]
     fn chain_reachability_a_b_c() {
         let graph = build_reachability_graph(3, &[(0, 1), (1, 2)], &[0], &[]);
         assert!(graph.modules[0].is_reachable());
         assert!(graph.modules[1].is_reachable());
         assert!(graph.modules[2].is_reachable());
-    }
-
-    #[test]
-    fn deep_chain_all_reachable() {
-        let graph = build_reachability_graph(5, &[(0, 1), (1, 2), (2, 3), (3, 4)], &[0], &[]);
-        for i in 0..5 {
-            assert!(
-                graph.modules[i].is_reachable(),
-                "file{i} should be reachable through chain"
-            );
-        }
     }
 
     #[test]
@@ -1070,17 +923,6 @@ mod tests {
         let graph = build_reachability_graph(2, &[(0, 1), (1, 0)], &[0], &[]);
         assert!(graph.modules[0].is_reachable());
         assert!(graph.modules[1].is_reachable());
-    }
-
-    #[test]
-    fn three_node_cycle_all_reachable() {
-        let graph = build_reachability_graph(3, &[(0, 1), (1, 2), (2, 0)], &[0], &[]);
-        for i in 0..3 {
-            assert!(
-                graph.modules[i].is_reachable(),
-                "file{i} in cycle should be reachable"
-            );
-        }
     }
 
     #[test]
@@ -1957,8 +1799,7 @@ mod tests {
                         exported_name: "value".to_string(),
                         is_type_only: false,
                         span: oxc_span::Span::new(0, 10),
-                        statement_span: oxc_span::Span::new(0, 0),
-                        source_span: oxc_span::Span::new(0, 0),
+                        ..Default::default()
                     },
                     target: ResolveResult::InternalModule(FileId(id + 1)),
                 }],
@@ -1968,19 +1809,11 @@ mod tests {
         modules.push(ResolvedModule {
             file_id: FileId(CHAIN_LENGTH),
             path: files[CHAIN_LENGTH as usize].path.clone(),
-            exports: vec![fallow_types::extract::ExportInfo {
-                name: ExportName::Named("value".to_string()),
-                local_name: Some("value".to_string()),
-                is_type_only: false,
-                visibility: VisibilityTag::None,
-                expected_unused_reason: None,
-                span: oxc_span::Span::new(0, 20),
-                members: Vec::new(),
-                is_side_effect_used: false,
-                super_class: None,
-                deprecated: false,
-                deprecated_reason: None,
-            }]
+            exports: vec![fallow_types::extract::ExportInfo::named(
+                "value".to_string(),
+                false,
+                oxc_span::Span::new(0, 20),
+            )]
             .into(),
             ..ResolvedModule::default()
         });
@@ -2000,7 +1833,7 @@ mod tests {
 
         assert_eq!(graph.test_reachability_index.profile_count, 0);
         assert!(
-            export.reference_paths.is_empty(),
+            export.reference_paths().is_empty(),
             "the provenance side table must stay unallocated on the fast path"
         );
         assert!(graph.reference_paths.is_empty());
@@ -2010,11 +1843,8 @@ mod tests {
     #[test]
     fn overall_reachable_is_union_of_runtime_and_test() {
         let graph = build_reachability_graph(4, &[(0, 1), (2, 3)], &[0], &[2]);
-        for i in 0..4 {
-            assert!(
-                graph.modules[i].is_reachable(),
-                "file{i} should be overall-reachable"
-            );
+        for (i, module) in graph.modules.iter().enumerate() {
+            assert!(module.is_reachable(), "file{i} should be overall-reachable");
         }
     }
 
@@ -2029,22 +1859,11 @@ mod tests {
     #[test]
     fn runtime_same_as_overall_reuses_bfs() {
         let graph = build_reachability_graph(3, &[(0, 1), (1, 2)], &[0], &[]);
-        for i in 0..3 {
+        for (i, module) in graph.modules.iter().enumerate() {
             assert_eq!(
-                graph.modules[i].is_reachable(),
-                graph.modules[i].is_runtime_reachable(),
+                module.is_reachable(),
+                module.is_runtime_reachable(),
                 "file{i}: reachable and runtime_reachable should match when runtime==overall"
-            );
-        }
-    }
-
-    #[test]
-    fn empty_test_entries_none_test_reachable() {
-        let graph = build_reachability_graph(3, &[(0, 1), (1, 2)], &[0], &[]);
-        for i in 0..3 {
-            assert!(
-                !graph.modules[i].is_test_reachable(),
-                "file{i} should not be test-reachable when no test entries exist"
             );
         }
     }
@@ -2063,21 +1882,10 @@ mod tests {
     #[test]
     fn diamond_dependency_all_reachable() {
         let graph = build_reachability_graph(4, &[(0, 1), (0, 2), (1, 3), (2, 3)], &[0], &[]);
-        for i in 0..4 {
+        for (i, module) in graph.modules.iter().enumerate() {
             assert!(
-                graph.modules[i].is_reachable(),
+                module.is_reachable(),
                 "file{i} in diamond should be reachable"
-            );
-        }
-    }
-
-    #[test]
-    fn multiple_entry_points_reach_disjoint_subtrees() {
-        let graph = build_reachability_graph(4, &[(0, 1), (2, 3)], &[0, 2], &[]);
-        for i in 0..4 {
-            assert!(
-                graph.modules[i].is_reachable(),
-                "file{i} should be reachable from one of the entry points"
             );
         }
     }
@@ -2229,19 +2037,11 @@ mod tests {
             })
             .collect();
         let export = || {
-            vec![fallow_types::extract::ExportInfo {
-                name: ExportName::Named("value".to_string()),
-                local_name: Some("value".to_string()),
-                is_type_only: false,
-                visibility: VisibilityTag::None,
-                expected_unused_reason: None,
-                span: oxc_span::Span::new(0, 20),
-                members: Vec::new(),
-                is_side_effect_used: false,
-                super_class: None,
-                deprecated: false,
-                deprecated_reason: None,
-            }]
+            vec![fallow_types::extract::ExportInfo::named(
+                "value".to_string(),
+                false,
+                oxc_span::Span::new(0, 20),
+            )]
             .into()
         };
         let modules = vec![

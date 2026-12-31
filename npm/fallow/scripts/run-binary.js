@@ -1,42 +1,150 @@
-// Shared launcher used by bin/fallow, bin/fallow-lsp, and bin/fallow-mcp.
-//
-// 1. Resolves the platform package for the current process (platform + arch + libc).
-// 2. Runs ensureVerified (Ed25519 + SHA-256 lazy first-run verify).
-// 3. Execs the platform binary.
-// 4. For `<bin> --version`, appends a `verified: ...` status line to stdout
-//    so procurement teams have a single command that surfaces the integrity
-//    posture (replaces the install-time confirmation message removed when
-//    postinstall verification was retired for RFC 868 readiness).
+// Shared launcher for bin/fallow, bin/fallow-lsp, and bin/fallow-mcp.
+// Version queries include a `verified:` status line on stdout for integrity checks.
 
 const { execFileSync } = require("node:child_process");
 const path = require("node:path");
 const fs = require("node:fs");
 const os = require("node:os");
 
-const { getPlatformPackage } = require("./platform-package");
+const {
+  getPlatformPackageCandidates,
+  resolveInstalledPlatformPackage,
+} = require("./platform-package");
 const { ensureVerified } = require("./lazy-verify");
 const { isPreSigningVersion } = require("./verify-binary");
 
-function resolvePlatformPackageName() {
-  if (process.platform !== "linux") {
-    return getPlatformPackage(process.platform, process.arch);
-  }
+const SIMILAR_CODE_PROVIDER_ENV = "FALLOW_SIMILAR_CODE_PROVIDER";
+
+function detectLibcFamily() {
+  if (process.platform !== "linux") return undefined;
   try {
-    const { familySync } = require("detect-libc");
-    return getPlatformPackage(process.platform, process.arch, familySync());
+    return require("detect-libc").familySync();
   } catch {
-    // musl binaries are statically linked and work on both glibc and musl
-    return getPlatformPackage(process.platform, process.arch, "musl");
+    // Unknown libc selects the musl package: musl binaries are statically
+    // linked and work on both glibc and musl.
+    return null;
   }
 }
 
-function isVersionQuery(argv) {
-  // The root command answers all three version flags (--version, -V, and the
-  // TS/JS-toolchain-style -v), so the verified-status line must be appended for
-  // every one of them, not just --version / -V.
+// Root long options that consume the next argument when written without `=`.
+const ROOT_VALUE_OPTIONS = new Set([
+  "--root",
+  "--config",
+  "--format",
+  "--changed-since",
+  "--base",
+  "--diff-file",
+  "--max-file-size",
+  "--baseline",
+  "--baseline-mode",
+  "--parent-run",
+  "--save-baseline",
+  "--workspace",
+  "--changed-workspaces",
+  "--group-by",
+  "--group",
+  "--sarif-file",
+  "--json-file",
+  "--output-file",
+  "--report-path-prefix",
+  "--annotations-path-prefix",
+  "--baseline-base",
+  "--tolerance",
+  "--regression-baseline",
+  "--only-analyses",
+  "--skip-analyses",
+  "--type-aware-project",
+  "--type-aware-require",
+  "--threads",
+]);
+
+// Root short options that consume a value (either attached or as the next argument).
+const ROOT_SHORT_VALUE_OPTIONS = new Set(["r", "c", "f", "w", "o"]);
+
+// Root long options that accept an optional non-flag value.
+const ROOT_OPTIONAL_VALUE_OPTIONS = new Set(["--save-regression-baseline"]);
+
+function isJsonFormat(value) {
+  return typeof value === "string" && value.trim().toLowerCase() === "json";
+}
+
+function isVersionQuery(argv, env = process.env) {
+  // The root command answers --version, -V, and -v, including after leading
+  // root flags or options such as --quiet or --root <dir>. Stop at `--`, help,
+  // or a subcommand or positional argument. Suppress the plain-text verified
+  // status line when JSON output is requested so stdout stays valid JSON.
   const tail = argv.slice(2);
-  if (tail.length === 0) return false;
-  return tail[0] === "--version" || tail[0] === "-V" || tail[0] === "-v";
+  let formatValue = env?.FALLOW_FORMAT;
+  let foundVersion = false;
+
+  for (let i = 0; i < tail.length; i += 1) {
+    const arg = tail[i];
+    if (arg === "--version" || arg === "-V" || arg === "-v") {
+      foundVersion = true;
+      continue;
+    }
+    if (arg === "--" || arg === "-h" || arg === "--help") {
+      if (arg === "-h" || arg === "--help") {
+        return false;
+      }
+      break;
+    }
+    if (!arg.startsWith("-") || arg === "-") {
+      break;
+    }
+    if (arg.startsWith("--")) {
+      if (arg.startsWith("--format=")) {
+        formatValue = arg.slice("--format=".length);
+        continue;
+      }
+      if (arg.includes("=")) {
+        continue;
+      }
+      if (arg === "--format") {
+        formatValue = tail[i + 1];
+        i += 1;
+        continue;
+      }
+      if (ROOT_VALUE_OPTIONS.has(arg)) {
+        i += 1;
+        continue;
+      }
+      if (ROOT_OPTIONAL_VALUE_OPTIONS.has(arg)) {
+        if (i + 1 < tail.length && !tail[i + 1].startsWith("-")) {
+          i += 1;
+        }
+        continue;
+      }
+      continue;
+    }
+    for (let j = 1; j < arg.length; j += 1) {
+      const ch = arg[j];
+      if (ch === "v" || ch === "V") {
+        foundVersion = true;
+        continue;
+      }
+      if (ch === "h") {
+        return false;
+      }
+      if (ch === "f") {
+        if (j === arg.length - 1) {
+          formatValue = tail[i + 1];
+          i += 1;
+        } else {
+          const rest = arg.slice(j + 1);
+          formatValue = rest.startsWith("=") ? rest.slice(1) : rest;
+        }
+        break;
+      }
+      if (ROOT_SHORT_VALUE_OPTIONS.has(ch)) {
+        if (j === arg.length - 1) {
+          i += 1;
+        }
+        break;
+      }
+    }
+  }
+  return foundVersion && !isJsonFormat(formatValue);
 }
 
 // Signing status of the resolved CLI version, appended to the `verified:` line.
@@ -77,20 +185,28 @@ function describeVerifiedStatus(result) {
 // Resolve the platform package directory + manifest path, or print an
 // actionable error and exit. Keeps `runBinary` a flat top-level sequence.
 function resolvePlatformPaths() {
-  const pkg = resolvePlatformPackageName();
-  if (!pkg) {
+  const libcFamily = detectLibcFamily();
+  const candidates = getPlatformPackageCandidates(process.platform, process.arch, libcFamily);
+  if (candidates.length === 0) {
     process.stderr.write(`Unsupported platform: ${process.platform}-${process.arch}\n`);
     process.exit(1);
   }
-  try {
-    const manifestPath = require.resolve(`${pkg}/package.json`);
-    return { pkg, manifestPath, platformPkgDir: path.dirname(manifestPath) };
-  } catch {
-    process.stderr.write(
-      `Could not find ${pkg}. Run 'npm install' to install the platform-specific binary.\n`,
-    );
+  const resolved = resolveInstalledPlatformPackage(candidates);
+  if (resolved === null) {
+    process.stderr.write(missingPlatformPackageMessage(candidates[0], libcFamily));
     process.exit(1);
   }
+  return { ...resolved, platformPkgDir: path.dirname(resolved.manifestPath) };
+}
+
+// npm installs a Linux platform package only for the libc that it detects at
+// install time, so a tree installed for another libc, or from macOS or
+// Windows without `--libc`, has no matching binary.
+function missingPlatformPackageMessage(pkg, libcFamily) {
+  const hint = libcFamily
+    ? ` This host uses ${libcFamily}. When node_modules was installed on another libc or OS, reinstall with \`npm install --os=linux --cpu=${process.arch} --libc=${libcFamily}\`.`
+    : "";
+  return `Could not find ${pkg}. Run 'npm install' to install the platform-specific binary.${hint}\n`;
 }
 
 function printVerifyError(verifyResult) {
@@ -134,43 +250,369 @@ function readResolvedVersion(manifestPath) {
   }
 }
 
-function resolveTypeAwareCompanion(
+// `fallow` does not depend on its companions (`fallow-type-aware`,
+// `fallow-similar-code`): a project installs one at the same version when it
+// uses it. npm and Yarn hoist it next to `fallow`. pnpm links it only into the
+// project node_modules, so a second lookup starts at the project root. That
+// lookup accepts a companion only when it is in the same node_modules tree as
+// the running `fallow` package. The first lookup also reads the directories in
+// `NODE_PATH`, and `pnpm exec` can put those of the project there. Bun with
+// `globalStore` and pnpm with `enableGlobalVirtualStore` put each package in
+// its own store directory, so `sharedStoreCompanion` does the last lookup.
+// Only an exact version match is accepted.
+function resolveCompanionManifest(
+  packageName,
   fallowVersion,
-  resolvePackage = require.resolve,
-  readFile = fs.readFileSync,
+  {
+    resolvePackage = require.resolve,
+    readFile = fs.readFileSync,
+    projectRoot = process.cwd(),
+    launcherDir = __dirname,
+    startedPath = process.argv[1],
+    nodePath = process.env.NODE_PATH,
+  } = {},
 ) {
+  const local = matchingManifest(packageName, fallowVersion, resolvePackage, readFile, undefined);
+  if (local !== undefined) return local;
+  const project = matchingManifest(packageName, fallowVersion, resolvePackage, readFile, {
+    paths: [projectRoot],
+  });
+  const tree = installTree(launcherDir);
+  if (project !== undefined && tree !== null && tree === installTree(project)) return project;
+  return sharedStoreCompanion(packageName, fallowVersion, {
+    readFile,
+    launcherDir,
+    startedPath,
+    nodePath,
+  });
+}
+
+// With Bun (`linker = "isolated"` and `globalStore = true`) or pnpm
+// (`enableGlobalVirtualStore: true`), the package manager links `fallow` and
+// its companion from the project node_modules to separate directories of one
+// shared store, so their real paths have no common node_modules (issues #7410,
+// #7363). The store also serves other projects. Thus this lookup uses the
+// node_modules tree of the path that started this process, before store links
+// are resolved, or the `node_modules` tree named by a pnpm `.bin` shim in
+// `NODE_PATH` (pnpm 12), and never the working directory. The companion must
+// also be in the same store as the running `fallow`.
+function sharedStoreCompanion(
+  packageName,
+  fallowVersion,
+  { readFile, launcherDir, startedPath, nodePath },
+) {
+  let realFallow;
   try {
-    const manifestPath = resolvePackage("fallow-type-aware/package.json");
+    realFallow = fs.realpathSync.native(path.dirname(launcherDir));
+  } catch {
+    return undefined;
+  }
+  const pnpmStore = pnpmVirtualStore(realFallow, "fallow");
+  const store = bunStore(realFallow, "fallow") ?? pnpmStore;
+  if (store === null) return undefined;
+
+  const candidates = [];
+  const startedTree = typeof startedPath === "string" ? startedNodeModules(startedPath) : null;
+  if (startedTree !== null) candidates.push(startedTree);
+  if (pnpmStore !== null) {
+    for (const tree of pnpmShimNodeModules(nodePath, realFallow)) {
+      if (!candidates.includes(tree)) candidates.push(tree);
+    }
+  }
+
+  for (const tree of candidates) {
+    const inTree = (request) => path.join(tree, request);
+    const linked = matchingManifest(packageName, fallowVersion, inTree, readFile, undefined);
+    if (linked === undefined) continue;
+    if (store === sharedStore(path.dirname(linked), packageName)) {
+      return fs.realpathSync.native(linked);
+    }
+  }
+  return undefined;
+}
+
+// Extract the project `node_modules` directories from the `NODE_PATH` that a
+// pnpm `.bin` shim exports. With pnpm 12 and `enableGlobalVirtualStore`, the
+// shim starts `<store>/links/@/fallow/.../bin/fallow` directly, so `argv[1]`
+// loses the project path, while `NODE_PATH` prepends
+// `<invoked>/node_modules/.bin/<..s>/.pnpm/node_modules` (or the resolved
+// `<root>/node_modules/.pnpm/node_modules` on Windows). Stop after the first
+// `.pnpm/node_modules` entry so an inherited `NODE_PATH` from an outer project
+// tool cannot supply a companion to a global `fallow`. Only a tree that links
+// `fallow` to the running package is accepted.
+function pnpmShimNodeModules(nodePath, realFallow) {
+  if (typeof nodePath !== "string" || nodePath.length === 0) return [];
+  const trees = [];
+  const add = (tree) => {
+    if (tree !== null && !trees.includes(tree)) trees.push(tree);
+  };
+  for (const rawEntry of nodePath.split(path.delimiter)) {
+    if (!rawEntry || !path.isAbsolute(rawEntry)) continue;
+    const resolved = path.resolve(rawEntry);
+    const rootTree = pnpmHiddenNodeModulesParent(resolved);
+    if (rootTree === null) continue;
+    const binTree = binPrefixNodeModules(rawEntry);
+    if (binTree !== null && linksToPackage(binTree, "fallow", realFallow)) {
+      add(binTree);
+      if (rootTree !== binTree && isAncestorDir(path.dirname(rootTree), binTree)) {
+        add(rootTree);
+      }
+    } else if (linksToPackage(rootTree, "fallow", realFallow)) {
+      add(rootTree);
+    }
+    break;
+  }
+  return trees;
+}
+
+function pnpmHiddenNodeModulesParent(resolved) {
+  if (path.basename(resolved) !== "node_modules") return null;
+  const pnpmDir = path.dirname(resolved);
+  if (path.basename(pnpmDir) !== ".pnpm") return null;
+  const parent = path.dirname(pnpmDir);
+  return path.basename(parent) === "node_modules" ? parent : null;
+}
+
+function binPrefixNodeModules(rawEntry) {
+  const parts = rawEntry.split(/[\\/]/u);
+  for (let i = 1; i + 1 < parts.length; i += 1) {
+    if (parts[i - 1] === "node_modules" && parts[i] === ".bin" && parts[i + 1] === "..") {
+      return path.resolve(parts.slice(0, i).join(path.sep));
+    }
+  }
+  return null;
+}
+
+function linksToPackage(tree, name, realTarget) {
+  try {
+    return fs.realpathSync.native(path.join(tree, name)) === realTarget;
+  } catch {
+    return false;
+  }
+}
+
+function isAncestorDir(ancestor, child) {
+  const rel = path.relative(ancestor, child);
+  return rel.length > 0 && !rel.startsWith("..") && !path.isAbsolute(rel);
+}
+
+// The outermost node_modules directory of the started path. The command of a
+// global install is a link outside node_modules, so its links are followed one
+// at a time until a path has a node_modules directory.
+function startedNodeModules(startedPath) {
+  let file = path.resolve(startedPath);
+  for (let links = 0; links < 16; links += 1) {
+    const tree = outerNodeModules(file);
+    if (tree !== null) return tree;
+    try {
+      const target = fs.readlinkSync(file);
+      file = path.resolve(fs.realpathSync.native(path.dirname(file)), target);
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+// The shared store directory of a package installed by Bun `globalStore` or
+// pnpm `enableGlobalVirtualStore`, or null for a package in another layout.
+function sharedStore(packageDir, name) {
+  let real;
+  try {
+    real = fs.realpathSync.native(packageDir);
+  } catch {
+    return null;
+  }
+  return bunStore(real, name) ?? pnpmVirtualStore(real, name);
+}
+
+// Bun global store: `<store>/<name>@<version>-<hash>/node_modules/<name>`.
+function bunStore(real, name) {
+  const entry = path.dirname(path.dirname(real));
+  const isEntry =
+    real === path.join(entry, "node_modules", name) && path.basename(entry).startsWith(`${name}@`);
+  return isEntry ? path.dirname(entry) : null;
+}
+
+// pnpm global virtual store:
+// - v11/v12 unscoped: `<store>/@/<name>/<version>/<hash>/node_modules/<name>`
+// - v10 unscoped: `<store>/<name>/<version>/<hash>/node_modules/<name>`
+// - scoped: `<store>/@scope/<pkg>/<version>/<hash>/node_modules/@scope/<pkg>`
+function pnpmVirtualStore(real, name) {
+  const nameParts = name.split("/");
+  const nodeModules =
+    nameParts.length === 2 ? path.dirname(path.dirname(real)) : path.dirname(real);
+  if (path.basename(nodeModules) !== "node_modules") return null;
+  if (real !== path.join(nodeModules, ...nameParts)) return null;
+  const hashDir = path.dirname(nodeModules);
+  const versionDir = path.dirname(hashDir);
+  const pkgDir = path.dirname(versionDir);
+  if (nameParts.length === 2) {
+    const scopeDir = path.dirname(pkgDir);
+    if (path.basename(pkgDir) !== nameParts[1] || path.basename(scopeDir) !== nameParts[0]) {
+      return null;
+    }
+    const store = path.dirname(scopeDir);
+    return store !== path.dirname(store) ? store : null;
+  }
+  if (path.basename(pkgDir) !== name) return null;
+  const parent = path.dirname(pkgDir);
+  const store = path.basename(parent) === "@" ? path.dirname(parent) : parent;
+  return store !== path.dirname(store) ? store : null;
+}
+
+function matchingManifest(packageName, fallowVersion, resolvePackage, readFile, options) {
+  try {
+    const manifestPath = resolvePackage(`${packageName}/package.json`, options);
     const manifest = JSON.parse(readFile(manifestPath, "utf8"));
-    if (manifest.version !== fallowVersion) return undefined;
-    const companion = path.join(path.dirname(manifestPath), "fallow-type-aware.mjs");
-    return fs.existsSync(companion) ? companion : undefined;
+    return manifest.version === fallowVersion ? manifestPath : undefined;
   } catch {
     return undefined;
   }
 }
 
+// The outermost node_modules directory of a real path, or null outside one.
+function installTree(file) {
+  let real;
+  try {
+    real = fs.realpathSync.native(file);
+  } catch {
+    return null;
+  }
+  return outerNodeModules(real);
+}
+
+function outerNodeModules(file) {
+  const parts = file.split(path.sep);
+  const index = parts.indexOf("node_modules");
+  return index === -1 ? null : parts.slice(0, index + 1).join(path.sep);
+}
+
+function resolveTypeAwareCompanion(
+  fallowVersion,
+  resolvePackage = require.resolve,
+  readFile = fs.readFileSync,
+  projectRoot = process.cwd(),
+  launcherDir = __dirname,
+  startedPath = process.argv[1],
+  nodePath = process.env.NODE_PATH,
+) {
+  const manifestPath = resolveCompanionManifest("fallow-type-aware", fallowVersion, {
+    resolvePackage,
+    readFile,
+    projectRoot,
+    launcherDir,
+    startedPath,
+    nodePath,
+  });
+  if (manifestPath === undefined) return undefined;
+  const companion = path.join(path.dirname(manifestPath), "fallow-type-aware.mjs");
+  return fs.existsSync(companion) ? companion : undefined;
+}
+
+// The binary of the exact-version `fallow-similar-code` package, after its own
+// resolver and verifier accept it (the Node API loader uses the same pair).
+// The Rust code checks the signature again before it runs the binary.
+function resolveSimilarCodeProvider(fallowVersion, options = {}) {
+  const { report = reportToStderr } = options;
+  const manifestPath = resolveCompanionManifest("fallow-similar-code", fallowVersion, options);
+  if (manifestPath === undefined) return undefined;
+  const scripts = path.join(path.dirname(manifestPath), "scripts");
+  try {
+    const { resolveBinaryArtifact, resolvePlatformPackage } = require(
+      path.join(scripts, "run-binary.js"),
+    );
+    const { verifyBinary } = require(path.join(scripts, "verify-binary.js"));
+    const artifact = resolveBinaryArtifact(resolvePlatformPackage());
+    const verification = verifyBinary(artifact);
+    if (verification.ok) return artifact.binaryPath;
+    report(`fallow: the similar-code companion failed verification: ${verification.message}\n`);
+  } catch (error) {
+    report(`fallow: the similar-code companion failed verification: ${error.message}\n`);
+  }
+  return undefined;
+}
+
+// Write to fd 2 directly: under Bun, `process.stderr` makes the pipes that the
+// child inherits non-blocking (issue #3276). A failed write is ignored.
+function reportToStderr(message) {
+  try {
+    fs.writeSync(2, message);
+  } catch {
+    // Best effort.
+  }
+}
+
+// Only these commands start the similar-code provider, so other runs skip the
+// lookup and its digest check.
+function usesSimilarCode(args) {
+  return args.includes("similar-code") || args.includes("mcp-server");
+}
+
+// The first `node.exe` on a Windows PATH that is not Bun. `bunx --bun` runs
+// this launcher under Bun and puts its `node` in a `bun-node-*` folder, but
+// the type-aware companion needs Node.js (issue #6343). A relative folder and
+// a folder in `node_modules` are skipped, so a project cannot supply the
+// interpreter.
+function windowsNodeOnPath(pathValue, realpath = fs.realpathSync) {
+  for (const dir of (pathValue ?? "").split(path.win32.delimiter)) {
+    if (!path.win32.isAbsolute(dir) || dir.toLowerCase().split(/[\\/]/u).includes("node_modules")) {
+      continue;
+    }
+    if (path.win32.basename(dir).toLowerCase().startsWith("bun-node-")) continue;
+    const candidate = path.win32.join(dir, "node.exe");
+    let target;
+    try {
+      target = realpath(candidate);
+    } catch {
+      continue;
+    }
+    if (path.win32.basename(target).toLowerCase() === "bun.exe") continue;
+    return candidate;
+  }
+  return undefined;
+}
+
 function typeAwareCommand(
   companion,
-  { platform = process.platform, execPath = process.execPath } = {},
+  {
+    platform = process.platform,
+    execPath = process.execPath,
+    bunVersion = process.versions.bun,
+    pathValue = process.env.PATH,
+    realpath = fs.realpathSync,
+  } = {},
 ) {
-  return platform === "win32"
-    ? { binary: execPath, script: companion }
-    : { binary: companion, script: undefined };
+  if (platform !== "win32") return { binary: companion, script: undefined };
+  const node = bunVersion === undefined ? undefined : windowsNodeOnPath(pathValue, realpath);
+  return { binary: node ?? execPath, script: companion };
 }
 
 function childEnvironment(
   resolvedVersion,
   resolveCompanion = resolveTypeAwareCompanion,
   commandOptions,
+  { args = [], resolveProvider = resolveSimilarCodeProvider } = {},
 ) {
-  if (process.env.FALLOW_TYPE_AWARE_BIN) return process.env;
-  const companion = resolveCompanion(resolvedVersion);
-  if (companion === undefined) return process.env;
+  let environment = process.env;
+  if (!process.env.FALLOW_TYPE_AWARE_BIN) {
+    const companion = resolveCompanion(resolvedVersion);
+    if (companion !== undefined) {
+      environment = typeAwareEnvironment(environment, typeAwareCommand(companion, commandOptions));
+    }
+  }
+  if (!process.env[SIMILAR_CODE_PROVIDER_ENV] && usesSimilarCode(args)) {
+    const provider = resolveProvider(resolvedVersion);
+    if (provider !== undefined) {
+      environment = { ...environment, [SIMILAR_CODE_PROVIDER_ENV]: provider };
+    }
+  }
+  return environment;
+}
 
-  const command = typeAwareCommand(companion, commandOptions);
+function typeAwareEnvironment(base, command) {
   const environment = {
-    ...process.env,
+    ...base,
     FALLOW_TYPE_AWARE_BIN: command.binary,
     // Marks the wiring as launcher-provided node_modules resolution so
     // `type-aware status` does not report it as a user-set override.
@@ -222,7 +664,6 @@ function runBinary(binaryBaseName, options = {}) {
     process.exit(1);
   }
 
-  // Lazy first-run verify. Errors are user-facing.
   const verifyResult = ensureVerified({ platformPkgDir, packageName: pkg, manifestPath });
   if (!verifyResult.ok) {
     printVerifyError(verifyResult);
@@ -232,7 +673,9 @@ function runBinary(binaryBaseName, options = {}) {
   try {
     execFileSync(binaryPath, [...prependArgs, ...process.argv.slice(2)], {
       stdio: "inherit",
-      env: childEnvironment(resolvedVersion),
+      env: childEnvironment(resolvedVersion, undefined, undefined, {
+        args: [...prependArgs, ...process.argv.slice(2)],
+      }),
     });
   } catch (e) {
     if (e.status === undefined) throw e;
@@ -254,6 +697,9 @@ module.exports = {
   isVersionQuery, // test-only
   guardBrokenStdout, // test-only
   exitCodeForChildFailure, // test-only
+  missingPlatformPackageMessage, // test-only
   resolveTypeAwareCompanion, // test-only
+  resolveSimilarCodeProvider, // test-only
   childEnvironment, // test-only
+  typeAwareCommand, // test-only
 };

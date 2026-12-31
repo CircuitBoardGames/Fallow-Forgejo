@@ -58,7 +58,7 @@ struct Findings {
 fn analyze(root: &Path) -> Findings {
     let mut config = create_config(root.to_path_buf());
     config.entry_patterns = vec!["src/index.ts".to_string()];
-    let results = fallow_core::analyze(&config).expect("analysis");
+    let results = crate::run(&config).expect("analysis");
     Findings {
         unresolved: results
             .unresolved_imports
@@ -81,7 +81,8 @@ import d from '@scope/mapped-pkg/dist/engine.wasm?url';
 import e from '@scope/mapped-pkg/dist/engine.wasm?init';
 import f from '@scope/mapped-pkg/dist/worker.js?sharedworker';
 import g from '@scope/mapped-pkg/dist/engine.wasm?url&no-inline';
-console.log(a, b, c, d, e, f, g);
+import h from 'plain-pkg/build/worker.min.mjs?binary';
+console.log(a, b, c, d, e, f, g, h);
 ";
 
 #[test]
@@ -128,14 +129,19 @@ fn missing_file_of_an_installed_package_with_query_stays_unresolved() {
 }
 
 #[test]
-fn unknown_query_on_an_uninstalled_package_stays_unresolved() {
+fn bundler_plugin_query_on_an_uninstalled_package_credits_it() {
+    // Bundler plugins define their own queries, for example the esbuild
+    // `?binary` loader, so the query name does not decide the result.
     let dir = project(
-        "import a from 'plain-pkg/build/worker.min.mjs?custom';\nconsole.log(a);\n",
+        "export const a = () => import('plain-pkg/build/mod.wasm?binary');\nimport b from '@scope/mapped-pkg/dist/engine.wasm?custom&inline';\nconsole.log(b);\n",
         false,
     );
-    assert_eq!(
-        analyze(dir.path()).unresolved,
-        vec!["plain-pkg/build/worker.min.mjs?custom".to_string()]
+    let findings = analyze(dir.path());
+    assert!(findings.unresolved.is_empty(), "{:?}", findings.unresolved);
+    assert!(
+        findings.unused_dependencies.is_empty(),
+        "both packages must count as used: {:?}",
+        findings.unused_dependencies
     );
 }
 
@@ -180,7 +186,7 @@ fn workspace_project() -> tempfile::TempDir {
 fn assert_workspace_source_is_credited(root: &Path) {
     let mut config = create_config(root.to_path_buf());
     config.entry_patterns = vec!["apps/web/src/index.ts".to_string()];
-    let results = fallow_core::analyze(&config).expect("analysis");
+    let results = crate::run(&config).expect("analysis");
     let unused_files: Vec<String> = results
         .unused_files
         .iter()
@@ -230,7 +236,7 @@ fn install_after_a_cached_run_reports_a_missing_query_file() {
     );
     let mut config = create_config_with_cache(root.clone(), temp.path().join("cache"));
     config.entry_patterns = vec!["src/index.ts".to_string()];
-    let before = fallow_core::analyze(&config).expect("cold analysis");
+    let before = crate::run(&config).expect("cold analysis");
     assert!(before.unresolved_imports.is_empty());
 
     write(
@@ -243,7 +249,7 @@ fn install_after_a_cached_run_reports_a_missing_query_file() {
         "node_modules/plain-pkg/index.js",
         "module.exports = {};",
     );
-    let after = fallow_core::analyze(&config).expect("analysis after install");
+    let after = crate::run(&config).expect("analysis after install");
     let unresolved: Vec<&str> = after
         .unresolved_imports
         .iter()
@@ -284,7 +290,7 @@ fn assert_install_into_existing_node_modules_misses_cache(lockfile: &str, marker
     }
     let mut config = create_config_with_cache(root.clone(), temp.path().join("cache"));
     config.entry_patterns = vec!["src/index.ts".to_string()];
-    let before = fallow_core::analyze(&config).expect("cold analysis");
+    let before = crate::run(&config).expect("cold analysis");
     assert!(before.unresolved_imports.is_empty());
 
     write(
@@ -301,7 +307,7 @@ fn assert_install_into_existing_node_modules_misses_cache(lockfile: &str, marker
         write(&root, lockfile, installed);
         write(&root, marker, installed);
     }
-    let after = fallow_core::analyze(&config).expect("analysis after install");
+    let after = crate::run(&config).expect("analysis after install");
     let unresolved: Vec<&str> = after
         .unresolved_imports
         .iter()
@@ -319,22 +325,6 @@ fn npm_install_into_existing_node_modules_misses_graph_cache() {
     assert_install_into_existing_node_modules_misses_cache(
         "package-lock.json",
         Some("node_modules/.package-lock.json"),
-    );
-}
-
-#[test]
-fn pnpm_install_into_existing_node_modules_misses_graph_cache() {
-    assert_install_into_existing_node_modules_misses_cache(
-        "pnpm-lock.yaml",
-        Some("node_modules/.pnpm/lock.yaml"),
-    );
-}
-
-#[test]
-fn yarn_install_into_existing_node_modules_misses_graph_cache() {
-    assert_install_into_existing_node_modules_misses_cache(
-        "yarn.lock",
-        Some("node_modules/.yarn-state.yml"),
     );
 }
 

@@ -11,21 +11,22 @@ pub const OVERRIDE_REASON_PROJECT_LEVEL: &str = "project-level";
 pub const OVERRIDE_REASON_BASE_RULE_OFF: &str = "base-rule-off";
 
 /// The project-level rules for which a run confirms that `ignoreDependencies`
-/// clears the finding. It does not clear `type-only-dependencies` in a normal
-/// run, nor `unused-catalog-entries` in any run.
+/// clears the finding. It does not clear `type-only-dependency` in a normal
+/// run, nor `unused-catalog-entry` in any run.
 const IGNORE_DEPENDENCIES_RULES: [&str; 6] = [
-    "unused-dependencies",
-    "unused-dev-dependencies",
-    "unused-optional-dependencies",
-    "unlisted-dependencies",
-    "test-only-dependencies",
-    "dev-dependencies-in-production",
+    "unused-dependency",
+    "unused-dev-dependency",
+    "unused-optional-dependency",
+    "unlisted-dependency",
+    "test-only-dependency",
+    "dev-dependency-in-production",
 ];
 
 impl WorkspaceDiagnosticKind {
     /// The config setting and the entry of a config entry that had no effect
     /// in the run: an unmatched pattern (`ignoreDependencies`,
-    /// `ignoreFindings`) or a redundant entry (`entry`,
+    /// `ignoreFindings`, `circularDependencies.allow`, `ignoreExports`,
+    /// `duplication.ignore`, `health.ignore`) or a redundant entry (`entry`,
     /// `ignoreDependencies`, `ignorePatterns`). `None` for every other kind.
     ///
     /// The human note, the SARIF configuration notifications, the Markdown
@@ -45,6 +46,17 @@ impl WorkspaceDiagnosticKind {
             Self::IgnorePatternsEntryRedundant { pattern } => {
                 Some(("ignorePatterns", pattern.as_str()))
             }
+            Self::CircularDependenciesAllowUnmatched { pattern, .. } => {
+                Some(("circularDependencies.allow", pattern.as_str()))
+            }
+            Self::IgnoreExportsFileUnmatched { pattern }
+            | Self::IgnoreExportsNameUnmatched { pattern, .. } => {
+                Some(("ignoreExports", pattern.as_str()))
+            }
+            Self::DuplicationIgnoreUnmatched { pattern } => {
+                Some(("duplication.ignore", pattern.as_str()))
+            }
+            Self::HealthIgnoreUnmatched { pattern } => Some(("health.ignore", pattern.as_str())),
             _ => None,
         }
     }
@@ -79,18 +91,29 @@ impl WorkspaceDiagnosticKind {
             );
         }
         Some(match rule {
-            "type-only-dependencies" => {
+            "type-only-dependency" => {
                 "project-level rule; move the package to devDependencies, or set the top-level \
                  rule"
             }
-            "unused-catalog-entries" => {
+            "unused-catalog-entry" => {
                 "project-level rule; add `# fallow-ignore-next-line unused-catalog-entry` in \
                  pnpm-workspace.yaml, or set the top-level rule"
             }
-            "duplicate-exports" => {
+            "unconsumed-workspace-export" => {
+                "project-level rule; add the package to publicPackages, or set the top-level rule"
+            }
+            "unused-package-import" => {
+                "project-level rule; remove the unused #imports key from package.json, or set the \
+                 top-level rule"
+            }
+            "missing-package-target" => {
+                "project-level rule; fix or remove the missing target in package.json, or set the \
+                 top-level rule"
+            }
+            "duplicate-export" => {
                 "project-level rule; add the file and export names to ignoreExports"
             }
-            "unlisted-binaries" => {
+            "unlisted-binary" => {
                 "project-level rule; add the binary to ignoreBinaries, or set the top-level rule"
             }
             "re-export-cycle" => {
@@ -105,12 +128,26 @@ impl WorkspaceDiagnosticKind {
         })
     }
 
-    /// The rule and the selector of a `requested-rule-off` entry. `None` for
-    /// every other kind.
+    /// The rule, the selector and the family members of a
+    /// `requested-rule-off` entry. `None` for every other kind.
     #[must_use]
-    pub fn requested_rule_off(&self) -> Option<(&str, &str)> {
+    pub fn requested_rule_off(&self) -> Option<(&str, &str, &[String])> {
         match self {
-            Self::RequestedRuleOff { rule, flag } => Some((rule.as_str(), flag.as_str())),
+            Self::RequestedRuleOff { rule, flag, rules } => {
+                Some((rule.as_str(), flag.as_str(), rules.as_slice()))
+            }
+            _ => None,
+        }
+    }
+
+    /// The package name and the finding count of a `public-package-candidate`
+    /// entry. `None` for every other kind.
+    #[must_use]
+    pub fn public_package_candidate(&self) -> Option<(&str, u32)> {
+        match self {
+            Self::PublicPackageCandidate { package, findings } => {
+                Some((package.as_str(), *findings))
+            }
             _ => None,
         }
     }
@@ -155,14 +192,56 @@ pub(super) fn config_entry_message(kind: &WorkspaceDiagnosticKind) -> String {
              analyze in this run, so it has no effect. Remove it from the config, unless it is \
              for files that exist only after a build."
         ),
+        WorkspaceDiagnosticKind::CircularDependenciesAllowUnmatched { pattern, .. } => format!(
+            "circularDependencies.allow entry {pattern} matched no cycle in this run, so it has \
+             no effect. An entry lists the files of one cycle in import order, relative to the \
+             project root. Fix the entry, or remove it from the config."
+        ),
+        WorkspaceDiagnosticKind::IgnoreExportsFileUnmatched { pattern } => format!(
+            "ignoreExports file glob '{pattern}' matched no file in this run, so the rule has \
+             no effect. A glob is relative to the project root. Fix the glob, or remove it from \
+             the config."
+        ),
+        WorkspaceDiagnosticKind::IgnoreExportsNameUnmatched { pattern, .. } => format!(
+            "ignoreExports entry '{pattern}' names no export of a file that the glob matches \
+             in this run, so it has no effect. Fix the name if the export was renamed, or \
+             remove it from the config."
+        ),
+        WorkspaceDiagnosticKind::DuplicationIgnoreUnmatched { pattern } => format!(
+            "duplication.ignore glob '{pattern}' matched no file in this run, so it has no \
+             effect. A glob is relative to the project root. Fix the glob, or remove it from \
+             the config."
+        ),
+        WorkspaceDiagnosticKind::HealthIgnoreUnmatched { pattern } => format!(
+            "health.ignore glob '{pattern}' matched no file in this run, so it has no effect. \
+             A glob is relative to the project root. Fix the glob, or remove it from the \
+             config."
+        ),
         WorkspaceDiagnosticKind::OverrideRuleIneffective {
             rule,
             files,
             reason,
         } => ineffective_override_message(rule, files, reason),
-        WorkspaceDiagnosticKind::RequestedRuleOff { rule, flag } => format!(
-            "{rule} is off in config, so {flag} did not check it. Set the rule to \"error\" or \
-             \"warn\" to run this check."
+        WorkspaceDiagnosticKind::OverrideFilesUnmatched {
+            pattern,
+            files,
+            rules,
+            reason,
+        } => super::override_glob_text::override_glob_message(pattern, files, rules, reason),
+        WorkspaceDiagnosticKind::DuplicationThresholdSkipped => {
+            "Fallow did not check the duplication threshold because rules.code-duplication is off."
+                .to_owned()
+        }
+        WorkspaceDiagnosticKind::RequestedRuleOff { rule, flag, rules } if rules.is_empty() => {
+            format!(
+                "{rule} is off in config, so {flag} did not check it. Set the rule to \"error\" or \
+                 \"warn\" to run this check."
+            )
+        }
+        WorkspaceDiagnosticKind::RequestedRuleOff { flag, rules, .. } => format!(
+            "Each rule that {flag} can report is off in config ({}), so {flag} did not check them. \
+             Set a rule to \"error\" or \"warn\" to run its check.",
+            short_rule_names(rules).join(", ")
         ),
         _ => String::new(),
     }
@@ -179,14 +258,14 @@ fn ineffective_override_message(rule: &str, files: &[String], reason: &str) -> S
         );
     }
     let remedy = match rule {
-        "type-only-dependencies" => {
+        "type-only-dependency" => {
             format!("Move the package to `devDependencies`, or set `rules.{rule}`.")
         }
-        "unused-catalog-entries" => format!(
+        "unused-catalog-entry" => format!(
             "In `pnpm-workspace.yaml`, add `# fallow-ignore-next-line unused-catalog-entry` \
              above the entry, or set `rules.{rule}`."
         ),
-        "duplicate-exports" => "Add the file and export names to top-level `ignoreExports`. That \
+        "duplicate-export" => "Add the file and export names to top-level `ignoreExports`. That \
              entry also exempts these exports from unused-export."
             .to_owned(),
         "re-export-cycle" => format!(
@@ -203,4 +282,31 @@ fn ineffective_override_message(rule: &str, files: &[String], reason: &str) -> S
         "{prefix}: {rule} is a project-level rule, so fallow reads only the top-level severity. \
          {remedy}"
     )
+}
+
+/// The most names that a note lists before it gives a count.
+const MAX_LISTED_RULES: usize = 6;
+
+/// The names of `rules` for a one-line note. A group stands for its rules when
+/// the list has all of them. A long list ends with the count of the rest.
+#[must_use]
+pub fn short_rule_names(rules: &[String]) -> Vec<String> {
+    let mut rest: Vec<&str> = rules.iter().map(String::as_str).collect();
+    let mut names = Vec::new();
+    for (group, members) in crate::rules::RULE_GROUPS {
+        let is_member = |code: &str| {
+            crate::rules::Rule::from_code(code).is_some_and(|rule| members.contains(rule))
+        };
+        let count = rest.iter().filter(|code| is_member(code)).count();
+        if count > 1 && count == members.iter().count() {
+            names.push(format!("all {group} rules"));
+            rest.retain(|code| !is_member(code));
+        }
+    }
+    names.extend(rest.into_iter().map(str::to_owned));
+    if names.len() > MAX_LISTED_RULES {
+        let more = names.split_off(MAX_LISTED_RULES - 1).len();
+        names.push(format!("and {more} more"));
+    }
+    names
 }

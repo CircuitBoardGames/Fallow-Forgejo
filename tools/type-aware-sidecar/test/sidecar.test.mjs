@@ -31,18 +31,6 @@ const executable = process.env.FALLOW_TYPE_AWARE_BIN
 
 const makeProject = () => mkdtempSync(path.join(tmpdir(), "fallow-type-aware-"));
 
-/**
- * The native TypeScript backend runs as a child process that writes to the
- * stderr of the sidecar. The TypeScript API fixes that stdio, so the sidecar
- * cannot redirect it. When `api.close()` closes the stdin of the child before
- * its kill takes effect, the child prints this line. Fallow reads sidecar
- * stderr only for a failure message, so the line has no effect on a result.
- */
-const BACKEND_SHUTDOWN_NOTICE = /^context canceled\n/gmu;
-
-/** Stderr without the shutdown notice of the native backend. */
-const withoutShutdownNotice = (stderr) => stderr.replace(BACKEND_SHUTDOWN_NOTICE, "");
-
 test("status reports protocol and backend without a project request", () => {
   const result = spawnSync(executable, ["--status"], { encoding: "utf8" });
   assert.equal(result.status, 0, result.stderr);
@@ -367,8 +355,12 @@ export class StringService extends BaseService<GenericClient<string>> {
       [1, 3],
     );
     assert.deepEqual(response.selected_tsconfigs, ["tsconfig.json"]);
-    assert.equal(response.projects[0].candidate_count, 4);
-    assert.equal(response.projects[0].confirmed_used_count, 2);
+    assert.deepEqual(
+      response.results.map((result) => result.projects),
+      [["tsconfig.json"], ["tsconfig.json"], ["tsconfig.json"], ["tsconfig.json"]],
+    );
+    assert.equal("candidate_count" in response.projects[0], false);
+    assert.equal("confirmed_used_count" in response.projects[0], false);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -406,6 +398,179 @@ view["execute"]();
     );
 
     assert.equal(response.results[0].assertion, "confirmed-used");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+const DEFAULT_EXPORTED_RENDERERS = [
+  ["a default class declaration", "export default class Renderer {\n  update(_n: number) {}\n}\n"],
+  [
+    "an export assignment of a class",
+    "class Renderer {\n  update(_n: number) {}\n}\nexport default Renderer;\n",
+  ],
+  [
+    "a default export specifier",
+    "class Renderer {\n  update(_n: number) {}\n}\nexport { Renderer as default };\n",
+  ],
+  ["an anonymous default class", "export default class {\n  update(_n: number) {}\n}\n"],
+];
+
+const writeRefConsumer = (root) => {
+  write(
+    root,
+    "src/react.ts",
+    `export const useRef = <T>(value: T | null): { current: T | null } => ({ current: value });
+export const useEffect = (effect: () => void, _deps: unknown[]): void => effect();
+`,
+  );
+  write(
+    root,
+    "src/index.ts",
+    `import Renderer from "./renderer";
+import { useEffect, useRef } from "./react";
+export const plot = (n: number): void => {
+  const renderer = useRef<Renderer>(null);
+  useEffect(() => {
+    renderer.current = new Renderer();
+  }, []);
+  useEffect(() => {
+    renderer.current?.update(n);
+  }, [n]);
+};
+`,
+  );
+};
+
+for (const [form, rendererSource] of DEFAULT_EXPORTED_RENDERERS) {
+  test(`confirms a member of ${form} that the syntactic owner names default`, () => {
+    const root = makeProject();
+    try {
+      write(
+        root,
+        "tsconfig.json",
+        JSON.stringify({ compilerOptions: { strict: true }, include: ["src"] }),
+      );
+      write(root, "src/renderer.ts", rendererSource);
+      writeRefConsumer(root);
+
+      const response = runSidecar(
+        semanticRequest(root, [
+          classMemberQuery({
+            id: 0,
+            file: "src/renderer.ts",
+            owner: "default",
+            member: "update",
+            ...utf8Position(rendererSource, "update("),
+          }),
+        ]),
+      );
+
+      assert.equal(response.results[0].assertion, "confirmed-used");
+      assert.equal(response.results[0].data.symbol.owner, "default");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+}
+
+const NOT_DEFAULT_CLASS_MEMBERS = [
+  ["a default interface", "export default interface Shape {\n  m(): void;\n}\n"],
+  [
+    "an interface that merges with the default class",
+    "class Shape {}\ninterface Shape {\n  m(): void;\n}\nexport default Shape;\n",
+  ],
+  [
+    "a type-only default specifier",
+    "class Shape {\n  m() {}\n}\nexport type { Shape as default };\n",
+  ],
+  ["an export assignment with equals", "class Shape {\n  m() {}\n}\nexport = Shape;\n"],
+  [
+    "a default export of an ambient module",
+    'declare module "shapes" {\n  class Shape {\n    m(): void;\n  }\n  export default Shape;\n}\n',
+  ],
+];
+
+for (const [form, source] of NOT_DEFAULT_CLASS_MEMBERS) {
+  test(`does not resolve the default owner for ${form}`, () => {
+    const root = makeProject();
+    try {
+      write(
+        root,
+        "tsconfig.json",
+        JSON.stringify({ compilerOptions: { strict: true }, include: ["src"] }),
+      );
+      write(root, "src/shape.ts", source);
+
+      const response = runSidecar(
+        semanticRequest(root, [
+          classMemberQuery({
+            id: 0,
+            file: "src/shape.ts",
+            owner: "default",
+            member: "m",
+            ...utf8Position(source, "m("),
+          }),
+        ]),
+      );
+
+      const [result] = response.results;
+      assert.notEqual(result.assertion, "confirmed-used");
+      assert.notEqual(result.assertion, "confirmed-no-static-references");
+      assert.notEqual(result.reason_code, null);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+}
+
+test("does not give the default owner to a class that is not the default export", () => {
+  const root = makeProject();
+  try {
+    const source = `export class Renderer {
+  update(_n: number) {}
+}
+class Other {}
+export default Other;
+const make = () => {
+  class Nested {
+    update(_n: number) {}
+  }
+  return new Nested();
+};
+make().update(1);
+new Renderer().update(1);
+`;
+    write(
+      root,
+      "tsconfig.json",
+      JSON.stringify({ compilerOptions: { strict: true }, include: ["src"] }),
+    );
+    write(root, "src/renderer.ts", source);
+
+    const response = runSidecar(
+      semanticRequest(root, [
+        classMemberQuery({
+          id: 0,
+          file: "src/renderer.ts",
+          owner: "default",
+          member: "update",
+          ...utf8Position(source, "update("),
+        }),
+        classMemberQuery({
+          id: 1,
+          file: "src/renderer.ts",
+          owner: "default",
+          member: "update",
+          ...utf8Position(source, "update(", 2),
+        }),
+      ]),
+    );
+
+    for (const result of response.results) {
+      assert.notEqual(result.assertion, "confirmed-used");
+      assert.equal(result.reason_code, "unknown-symbol");
+    }
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -609,7 +774,7 @@ test("protocol v7 batches exact export and type-use queries through one Program"
       ]),
     );
 
-    assert.equal(response.protocol_version, 7);
+    assert.equal(response.protocol_version, WIRE_PROTOCOL_VERSION);
     assert.equal(response.operation, "semantic-queries");
     assert.equal(response.projects.length, 1);
     assert.equal(response.projects[0].program_reused, true);
@@ -639,6 +804,61 @@ test("protocol v7 batches exact export and type-use queries through one Program"
       ),
     );
     assert.equal(directAnalysis.sourceScanCount, 2);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("protocol v7 applies ts-ignore directives to binding diagnostics", () => {
+  const root = makeProject();
+  try {
+    write(
+      root,
+      "tsconfig.json",
+      JSON.stringify({ compilerOptions: { strict: true }, include: ["src/**/*.ts"] }),
+    );
+    const source = `export class Service {
+  run(): void {}
+}
+`;
+    write(root, "src/service.ts", source);
+    write(root, "src/consumer.ts", 'import { Service } from "./service";\nnew Service().run();\n');
+    const declarations = (directive) => `declare namespace Runtime {
+\t/** @deprecated */
+${directive}\texport const arguments: never;
+}
+`;
+    const query = {
+      id: 0,
+      operation: "symbol-use",
+      symbol: symbolIdentity({
+        source,
+        marker: "run()",
+        file: "src/service.ts",
+        namespace: "value",
+        declarationKind: "class_method",
+        exportedName: "run",
+        owner: "Service",
+      }),
+    };
+    const assertion = (directive) => {
+      write(root, "src/ambient.d.ts", declarations(directive));
+      const [result] = runSidecar(semanticRequest(root, [query])).results;
+      return [result.assertion, result.reason_code ?? null];
+    };
+
+    assert.deepEqual(assertion("\t// @ts-ignore\n"), ["confirmed-used", null]);
+    assert.deepEqual(assertion("\t// @ts-expect-error\n\n"), ["confirmed-used", null]);
+    const blocked = ["no-confirmed-use", "blocking-diagnostics"];
+    assert.deepEqual(assertion(""), blocked);
+    assert.deepEqual(assertion("\t// @ts-ignore\n\t/** @deprecated */\n"), blocked);
+    write(
+      root,
+      "src/ambient.d.ts",
+      "// @ts-ignore\ndeclare const twice: number;\n// @ts-ignore\ndeclare const twice: number;\n",
+    );
+    const [duplicate] = runSidecar(semanticRequest(root, [query])).results;
+    assert.deepEqual([duplicate.assertion, duplicate.reason_code], blocked);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -687,6 +907,175 @@ test("protocol v7 does not treat paired accessors as uses of each other", () => 
   }
 });
 
+test("protocol v7 credits a read to the getter and a write to the setter of an accessor pair", () => {
+  const root = makeProject();
+  try {
+    const pair = (name) => `export class ${name} {
+  get value(): string { return ""; }
+  set value(next: string) { console.log(next); }
+}
+`;
+    const owners = ["Read", "Written", "Compound", "Shorthand", "Looped", "Incremented"];
+    const source = owners.map(pair).join("");
+    write(
+      root,
+      "tsconfig.json",
+      JSON.stringify({ compilerOptions: { strict: true }, include: ["src/**/*.ts"] }),
+    );
+    write(root, "src/accessor.ts", source);
+    write(
+      root,
+      "src/consumer.ts",
+      `import { Compound, Incremented, Looped, Read, Shorthand, Written } from "./accessor";
+console.log(new Read().value);
+new Written().value = "next";
+const compound = new Compound();
+compound.value += "next";
+let value = "";
+({ value } = new Shorthand());
+console.log(value);
+const looped = new Looped();
+for (looped.value of ["a", "b"]) console.log("loop");
+const incremented = new Incremented();
+incremented.value++;
+`,
+    );
+    const queries = owners.flatMap((owner, index) =>
+      ["get value", "set value"].map((marker) => ({
+        operation: "symbol-use",
+        symbol: {
+          ...symbolIdentity({
+            source,
+            marker,
+            file: "src/accessor.ts",
+            namespace: "value",
+            declarationKind: "class_method",
+            exportedName: "value",
+            owner,
+          }),
+          ...utf8Position(source, marker, index + 1),
+        },
+      })),
+    );
+
+    const response = runSidecar(
+      semanticRequest(
+        root,
+        queries.map((query, id) => ({ id, ...query })),
+      ),
+    );
+
+    assert.deepEqual(
+      response.results.map(({ assertion }) => assertion),
+      [
+        "confirmed-used",
+        "no-confirmed-use",
+        "no-confirmed-use",
+        "confirmed-used",
+        "confirmed-used",
+        "confirmed-used",
+        "confirmed-used",
+        "no-confirmed-use",
+        "no-confirmed-use",
+        "confirmed-used",
+        "confirmed-used",
+        "confirmed-used",
+      ],
+    );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+const discoveredEntryNames = (root, exportsField, files) => {
+  write(
+    root,
+    "tsconfig.json",
+    JSON.stringify({ compilerOptions: { strict: true }, include: ["src/**/*.ts"] }),
+  );
+  write(root, "package.json", JSON.stringify({ exports: exportsField }));
+  for (const [file, name] of Object.entries(files)) {
+    write(root, file, `export interface ${name} { value: string }\n`);
+  }
+  const request = semanticRequest(root, [
+    { id: 0, operation: "api-surface", entry_points: [], private_leak_candidates: [] },
+  ]);
+  return analyzeSemanticQueries(parseRequest(request))
+    .results[0].data.entries.map((entry) => entry.exposed.exported_name)
+    .toSorted();
+};
+
+test("package wildcard entries let one capture span directories, as Node does", () => {
+  const root = makeProject();
+  try {
+    assert.deepEqual(
+      discoveredEntryNames(
+        root,
+        { "./*": "./src/*.ts" },
+        { "src/top.ts": "Top", "src/nested/deep.ts": "Deep" },
+      ),
+      ["Deep", "Top"],
+    );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("package wildcard entries accept a digit right after a repeated star", () => {
+  const root = makeProject();
+  try {
+    assert.deepEqual(
+      discoveredEntryNames(
+        root,
+        { "./*": "./src/*/*2x.ts" },
+        { "src/icon/icon2x.ts": "Icon", "src/icon/other2x.ts": "Other" },
+      ),
+      ["Icon"],
+    );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("package wildcard entries keep a root output target to one segment", () => {
+  const root = makeProject();
+  try {
+    write(
+      root,
+      "tsconfig.json",
+      JSON.stringify({ compilerOptions: { strict: true }, include: ["**/*.ts"] }),
+    );
+    write(root, "package.json", JSON.stringify({ exports: { "./*": "./part-*.js" } }));
+    write(root, "part-top.ts", "export interface Top { value: string }\n");
+    write(root, "part-nested/deep.ts", "export interface Deep { value: string }\n");
+    const request = semanticRequest(root, [
+      { id: 0, operation: "api-surface", entry_points: [], private_leak_candidates: [] },
+    ]);
+    const names = analyzeSemanticQueries(parseRequest(request))
+      .results[0].data.entries.map((entry) => entry.exposed.exported_name)
+      .toSorted();
+    assert.deepEqual(names, ["Top"]);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("package wildcard entries give every star of a target the same capture", () => {
+  const root = makeProject();
+  try {
+    assert.deepEqual(
+      discoveredEntryNames(
+        root,
+        { "./*": "./src/*/*.ts" },
+        { "src/alpha/alpha.ts": "Same", "src/alpha/beta.ts": "Mismatched" },
+      ),
+      ["Same"],
+    );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("protocol v7 maps public API leaks and project-local public-signature coupling", () => {
   const root = makeProject();
   try {
@@ -696,17 +1085,19 @@ test("protocol v7 maps public API leaks and project-local public-signature coupl
       JSON.stringify({ compilerOptions: { strict: true }, include: ["src/**/*.ts"] }),
     );
     write(root, "package.json", JSON.stringify({ exports: { ".": "./src/index.ts" } }));
-    write(root, "src/model.ts", "export interface Hidden { token: string }\n");
+    write(root, "src/model.ts", "export interface ModelType { id: string }\n");
     write(
       root,
       "src/api.ts",
       [
-        'import type { Hidden } from "./model";',
-        "export interface PublicResult { hidden: Hidden }",
+        'import type { ModelType } from "./model";',
+        "interface Hidden { token: string }",
+        "export interface PublicResult { hidden: Hidden; model: ModelType }",
+        "export interface SecondResult { model: ModelType }",
         "",
       ].join("\n"),
     );
-    write(root, "src/index.ts", 'export type { PublicResult } from "./api";\n');
+    write(root, "src/index.ts", 'export type { PublicResult, SecondResult } from "./api";\n');
 
     const apiRequest = semanticRequest(root, [
       {
@@ -760,7 +1151,7 @@ test("protocol v7 maps public API leaks and project-local public-signature coupl
     assert.equal(coupling.data.direction, "directed");
     assert.equal(coupling.data.project_size, 3);
     assert.equal(coupling.data.distinct_coupled_files, 2);
-    assert.equal(coupling.data.edge_count, 1);
+    assert.equal(coupling.data.edge_count, 2);
     assert.equal(coupling.data.coupled_file_percentage, (2 / 3) * 100);
     assert.equal(coupling.data.p50_distinct_connections, 1);
     assert.equal(coupling.data.p90_distinct_connections, 1);
@@ -786,11 +1177,17 @@ test("protocol v7 resolves checker-inferred public return types", () => {
       "tsconfig.json",
       JSON.stringify({ compilerOptions: { strict: true }, include: ["src/**/*.ts"] }),
     );
-    write(root, "src/model.ts", "export class Hidden { token = 'secret' }\n");
+    write(root, "src/model.ts", "export class ExternalModel { id = 'ok' }\n");
     write(
       root,
       "src/index.ts",
-      'import { Hidden } from "./model";\nexport const create = () => new Hidden();\n',
+      [
+        'import { ExternalModel } from "./model";',
+        "class Hidden { token = 'secret' }",
+        "export const create = () => new Hidden();",
+        "export const createModel = () => new ExternalModel();",
+        "",
+      ].join("\n"),
     );
 
     const response = runSidecar(
@@ -800,6 +1197,12 @@ test("protocol v7 resolves checker-inferred public return types", () => {
           operation: "api-surface",
           entry_points: ["src/index.ts"],
           private_leak_candidates: [],
+        },
+        {
+          id: 13,
+          operation: "type-coupling",
+          entry_points: ["src/index.ts"],
+          include_cycles: false,
         },
       ]),
     );
@@ -811,10 +1214,24 @@ test("protocol v7 resolves checker-inferred public return types", () => {
         .referenced_types.some((reference) => reference.declaration.local_name === "Hidden"),
     );
     assert.ok(
+      api.data.entries
+        .find((entry) => entry.exposed.exported_name === "createModel")
+        .referenced_types.some((reference) => reference.declaration.local_name === "ExternalModel"),
+    );
+    assert.ok(
       api.data.leaks.some(
         (leak) =>
           leak.exposed_symbol.exported_name === "create" &&
           leak.private_declaration.local_name === "Hidden",
+      ),
+    );
+    assert.ok(
+      !api.data.leaks.some((leak) => leak.private_declaration.local_name === "ExternalModel"),
+    );
+    const coupling = response.results[1];
+    assert.ok(
+      coupling.data.files.some(
+        (entry) => entry.path === "src/index.ts" && entry.outgoing_files.includes("src/model.ts"),
       ),
     );
   } finally {
@@ -870,7 +1287,7 @@ test("api-surface reads type arguments only from type references and keeps stder
     });
 
     assert.equal(result.status, 0, result.stderr);
-    assert.equal(withoutShutdownNotice(result.stderr), "");
+    assert.equal(result.stderr, "");
     const api = JSON.parse(result.stdout).results[0];
     assert.equal(api.status, "complete");
     const referenced = (name) =>
@@ -1156,19 +1573,17 @@ test("protocol v7 ignores parameter and generic names in public signatures", () 
       JSON.stringify({ compilerOptions: { strict: true }, include: ["src/**/*.ts"] }),
     );
     write(root, "package.json", JSON.stringify({ exports: { ".": "./src/index.ts" } }));
-    write(
-      root,
-      "src/model.ts",
-      "export interface CustomTester { test(value: unknown): boolean }\n",
-    );
+    write(root, "src/model.ts", "export interface ExternalModel { id: string }\n");
     write(
       root,
       "src/api.ts",
       [
-        'import type { CustomTester } from "./model";',
+        'import type { ExternalModel } from "./model";',
+        "interface CustomTester { test(value: unknown): boolean }",
         "export type PublicMatchers = {",
         "  match<T>(actual: T, expected: T): boolean;",
         "  customTesters: readonly CustomTester[];",
+        "  model: ExternalModel;",
         "}",
         "",
       ].join("\n"),
@@ -1211,13 +1626,13 @@ test("protocol v7 ignores parameter and generic names in public signatures", () 
     });
     assert.deepEqual(
       api.data.entries[0].referenced_types.map((reference) => reference.declaration.local_name),
-      ["CustomTester"],
+      ["CustomTester", "ExternalModel"],
     );
     const coupling = response.results[1];
     assert.equal(coupling.data.edge_count, 1);
     assert.deepEqual(
       coupling.data.edges.map((edge) => edge.target.local_name),
-      ["CustomTester"],
+      ["ExternalModel"],
     );
   } finally {
     rmSync(root, { recursive: true, force: true });
@@ -1234,12 +1649,11 @@ test("protocol v7 deduplicates API data from overlapping projects", () => {
     write(root, "tsconfig.build.json", config);
     write(root, "tsconfig.test.json", config);
     write(root, "package.json", JSON.stringify({ exports: { ".": "./src/index.ts" } }));
-    write(root, "src/model.ts", "interface Hidden { token: string }\nexport { Hidden };\n");
     write(
       root,
       "src/index.ts",
       [
-        'import type { Hidden } from "./model";',
+        "interface Hidden { token: string }",
         "export interface PublicResult { hidden: Hidden }",
         "",
       ].join("\n"),
@@ -1258,6 +1672,178 @@ test("protocol v7 deduplicates API data from overlapping projects", () => {
     assert.equal(api.data.total_entry_count, 1);
     assert.equal(api.data.total_public_signature_edge_count, 1);
     assert.equal(api.data.total_leak_count, 1);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("api-surface excludes types exported from their declaring module and indirect cross-file leaks", () => {
+  const root = makeProject();
+  try {
+    write(
+      root,
+      "tsconfig.json",
+      JSON.stringify({ compilerOptions: { strict: true }, include: ["src/**/*.ts"] }),
+    );
+    write(root, "package.json", JSON.stringify({ exports: { ".": "./src/index.ts" } }));
+    write(root, "src/subject.ts", "export type Subject<T> = { value: T };\n");
+    write(
+      root,
+      "src/form.ts",
+      [
+        'import type { Subject } from "./subject";',
+        "type AsyncDefaultValues<T> = () => Promise<T>;",
+        "type LocalAliased = { tag: string };",
+        "export type { LocalAliased as PublicAliased };",
+        "export type FormState<T> = { value: T };",
+        "export type UseFormProps<T> = {",
+        "  defaultValues?: AsyncDefaultValues<T>;",
+        "  state?: FormState<T>;",
+        "  subject?: Subject<T>;",
+        "  aliased?: LocalAliased;",
+        "};",
+        "",
+      ].join("\n"),
+    );
+    write(
+      root,
+      "src/formState.ts",
+      [
+        'import type { FormState as FormStateType } from "./form";',
+        "export type FormState<T> = FormStateType<T>;",
+        "export const FormState = <T>(value: T): FormState<T> => ({ value });",
+        "",
+      ].join("\n"),
+    );
+    write(
+      root,
+      "src/useForm.ts",
+      [
+        'import type { UseFormProps } from "./form";',
+        "export function useForm<T>(props: UseFormProps<T> = {}): T | undefined {",
+        "  return props.state?.value;",
+        "}",
+        "",
+      ].join("\n"),
+    );
+    write(
+      root,
+      "src/path.ts",
+      [
+        "type PathValueImpl<T> = T extends { value: infer V } ? V : never;",
+        "export type PathValue<T> = PathValueImpl<T>;",
+        "",
+      ].join("\n"),
+    );
+    write(
+      root,
+      "src/useWatch.ts",
+      [
+        'import type { PathValue } from "./path";',
+        "export function useWatch<T>(input: T): PathValue<T> {",
+        "  return input as PathValue<T>;",
+        "}",
+        "",
+      ].join("\n"),
+    );
+    write(
+      root,
+      "src/ns.ts",
+      [
+        "export namespace N {",
+        "  export interface PublicMember { x: string }",
+        "  interface PrivateMember { y: number }",
+        "  export type LeakingMember = PrivateMember;",
+        "}",
+        "export function useNamespace(t: N.PublicMember, l: N.LeakingMember): void {",
+        "  void t;",
+        "  void l;",
+        "}",
+        "",
+      ].join("\n"),
+    );
+    write(
+      root,
+      "src/index.ts",
+      [
+        'export { FormState } from "./formState";',
+        'export type { UseFormProps } from "./form";',
+        'export * from "./path";',
+        'export * from "./useForm";',
+        'export * from "./useWatch";',
+        'export { useNamespace } from "./ns";',
+        "",
+      ].join("\n"),
+    );
+
+    const response = runSidecar(
+      semanticRequest(root, [
+        {
+          id: 17,
+          operation: "api-surface",
+          entry_points: ["src/index.ts"],
+          private_leak_candidates: [
+            {
+              id: 1,
+              path: "src/form.ts",
+              export_name: "UseFormProps",
+              type_name: "AsyncDefaultValues",
+            },
+            {
+              id: 2,
+              path: "src/form.ts",
+              export_name: "UseFormProps",
+              type_name: "LocalAliased",
+            },
+            {
+              id: 3,
+              path: "src/ns.ts",
+              export_name: "useNamespace",
+              type_name: "PublicMember",
+            },
+          ],
+        },
+        {
+          id: 18,
+          operation: "type-coupling",
+          entry_points: ["src/index.ts"],
+          include_cycles: false,
+        },
+      ]),
+    );
+    const api = response.results[0];
+    assert.deepEqual(
+      api.data.leaks.map((leak) => ({
+        exposed: `${leak.exposed_symbol.path}:${leak.exposed_symbol.exported_name}`,
+        privateType: `${leak.private_declaration.path}:${leak.private_declaration.local_name}`,
+      })),
+      [
+        {
+          exposed: "src/form.ts:UseFormProps",
+          privateType: "src/form.ts:AsyncDefaultValues",
+        },
+        {
+          exposed: "src/ns.ts:useNamespace",
+          privateType: "src/ns.ts:PrivateMember",
+        },
+        {
+          exposed: "src/path.ts:PathValue",
+          privateType: "src/path.ts:PathValueImpl",
+        },
+      ],
+    );
+    assert.deepEqual(api.data.private_leak_confirmation, {
+      requested_candidate_count: 3,
+      confirmation_complete: true,
+      confirmed_candidate_ids: [1],
+    });
+    const coupling = response.results[1];
+    assert.ok(
+      coupling.data.files.some(
+        (entry) => entry.path === "src/form.ts" && entry.outgoing_files.includes("src/subject.ts"),
+      ),
+      "exported cross-file types must remain in public-signature coupling edges",
+    );
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -1321,39 +1907,34 @@ test("protocol v7 reports symbol-use outcomes per selected project", () => {
     );
 
     assert.deepEqual(
-      response.projects.map(
-        ({
-          config,
-          candidate_count,
-          confirmed_used_count,
-          no_static_references_count,
-          unresolved_count,
-          abstained_count,
-        }) => ({
-          config,
-          candidate_count,
-          confirmed_used_count,
-          no_static_references_count,
-          unresolved_count,
-          abstained_count,
-        }),
-      ),
+      response.projects.map(({ config, status, reason_code }) => ({
+        config,
+        status,
+        reason_code,
+      })),
       [
         {
           config: "packages/unused/tsconfig.json",
-          candidate_count: 1,
-          confirmed_used_count: 0,
-          no_static_references_count: 1,
-          unresolved_count: 0,
-          abstained_count: 0,
+          status: "complete",
+          reason_code: null,
         },
         {
           config: "packages/used/tsconfig.json",
-          candidate_count: 1,
-          confirmed_used_count: 1,
-          no_static_references_count: 0,
-          unresolved_count: 0,
-          abstained_count: 0,
+          status: "complete",
+          reason_code: null,
+        },
+      ],
+    );
+    assert.deepEqual(
+      response.results.map(({ assertion, projects }) => ({ assertion, projects })),
+      [
+        {
+          assertion: "confirmed-used",
+          projects: ["packages/used/tsconfig.json"],
+        },
+        {
+          assertion: "confirmed-no-static-references",
+          projects: ["packages/unused/tsconfig.json"],
         },
       ],
     );
@@ -1390,10 +1971,11 @@ test("protocol v7 marks a project unavailable when an assigned symbol cannot be 
     );
 
     assert.equal(response.results[0].reason_code, "unknown-symbol");
+    assert.deepEqual(response.results[0].projects, ["tsconfig.json"]);
     assert.equal(response.projects[0].status, "unavailable");
     assert.equal(response.projects[0].reason_code, "unknown-symbol");
-    assert.equal(response.projects[0].candidate_count, 1);
-    assert.equal(response.projects[0].abstained_count, 1);
+    assert.equal("candidate_count" in response.projects[0], false);
+    assert.equal("abstained_count" in response.projects[0], false);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -1415,13 +1997,14 @@ test("protocol v7 discovers public entry points from a nested package project", 
         exports: { ".": { types: "./dist/index.d.ts", default: "./dist/index.js" } },
       }),
     );
-    write(root, "packages/lib/src/model.ts", "export interface Hidden { token: string }\n");
+    write(root, "packages/lib/src/model.ts", "export interface Model { id: string }\n");
     write(
       root,
       "packages/lib/src/api.ts",
       [
-        'import type { Hidden } from "./model";',
-        "export interface PublicResult { hidden: Hidden }",
+        'import type { Model } from "./model";',
+        "interface Hidden { token: string }",
+        "export interface PublicResult { hidden: Hidden; model: Model }",
         "",
       ].join("\n"),
     );
@@ -2364,6 +2947,115 @@ test("protocol v7 preserves required interface, abstract, and inherited contract
   }
 });
 
+test("an optional member of a dependency contract is a preserved hook", () => {
+  const root = makeProject();
+  try {
+    write(
+      root,
+      "tsconfig.json",
+      JSON.stringify({
+        compilerOptions: { strict: true, module: "esnext", moduleResolution: "bundler" },
+        include: ["src/**/*.ts"],
+      }),
+    );
+    write(
+      root,
+      "node_modules/hooks-lib/package.json",
+      JSON.stringify({ name: "hooks-lib", version: "1.0.0", types: "index.d.ts" }),
+    );
+    write(
+      root,
+      "node_modules/hooks-lib/index.d.ts",
+      "export interface Extension { onLoad?(): void }\n",
+    );
+    const source = [
+      'import type { Extension } from "hooks-lib";',
+      "class Worker implements Extension {",
+      "  onLoad(): void {}",
+      "}",
+      "export const worker = new Worker();",
+      "",
+    ].join("\n");
+    write(root, "src/worker.ts", source);
+    const symbol = symbolIdentity({
+      source,
+      marker: "onLoad",
+      occurrence: 1,
+      file: "src/worker.ts",
+      namespace: "value",
+      declarationKind: "class_method",
+      exportedName: "onLoad",
+      owner: "Worker",
+    });
+    Object.assign(symbol, utf8Position(source, "onLoad", 1));
+
+    const response = runSidecar(
+      semanticRequest(root, [{ id: 45, operation: "symbol-use", symbol, framework_contracts: [] }]),
+    );
+    const result = response.results[0];
+    assert.equal(result.assertion, "contract-preserved");
+    assert.equal(result.data.closed_world_eligible, false);
+    assert.equal(result.data.contract_relations[0].relation, "dependency-hook");
+    assert.equal(result.data.contract_relations[0].optional, true);
+    assert.ok(!result.omissions.some((omission) => omission.reason_code === "optional-contract"));
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("an optional member of a workspace package outside the root is not a hook", () => {
+  const workspace = makeProject();
+  const root = path.join(workspace, "apps/web");
+  const previousScopeRoot = process.env.FALLOW_TYPE_AWARE_SCOPE_ROOT;
+  process.env.FALLOW_TYPE_AWARE_SCOPE_ROOT = workspace;
+  try {
+    write(
+      workspace,
+      "apps/web/tsconfig.json",
+      JSON.stringify({
+        compilerOptions: { strict: true, module: "esnext", moduleResolution: "bundler" },
+        include: ["src/**/*.ts", "../../packages/lib/**/*.ts"],
+      }),
+    );
+    write(
+      workspace,
+      "packages/lib/contract.ts",
+      "export interface Extension { onLoad?(): void }\n",
+    );
+    const source = [
+      'import type { Extension } from "../../../packages/lib/contract";',
+      "class Worker implements Extension {",
+      "  onLoad(): void {}",
+      "}",
+      "export const worker = new Worker();",
+      "",
+    ].join("\n");
+    write(workspace, "apps/web/src/worker.ts", source);
+    const symbol = symbolIdentity({
+      source,
+      marker: "onLoad",
+      occurrence: 1,
+      file: "src/worker.ts",
+      namespace: "value",
+      declarationKind: "class_method",
+      exportedName: "onLoad",
+      owner: "Worker",
+    });
+    Object.assign(symbol, utf8Position(source, "onLoad", 1));
+
+    const response = runSidecar(
+      semanticRequest(root, [{ id: 46, operation: "symbol-use", symbol, framework_contracts: [] }]),
+    );
+    const result = response.results[0];
+    assert.notEqual(result.assertion, "contract-preserved");
+    assert.equal(result.data.contract_relations[0].relation, "optional-contract");
+  } finally {
+    if (previousScopeRoot === undefined) delete process.env.FALLOW_TYPE_AWARE_SCOPE_ROOT;
+    else process.env.FALLOW_TYPE_AWARE_SCOPE_ROOT = previousScopeRoot;
+    rmSync(workspace, { recursive: true, force: true });
+  }
+});
+
 test("protocol v7 abstains for optional contracts, decorators, and dynamic member access", () => {
   const cases = [
     {
@@ -2451,18 +3143,6 @@ test("protocol v7 abstains for optional contracts, decorators, and dynamic membe
       ].join("\n"),
       markerOccurrence: 1,
     },
-    {
-      reason: "attached-comment",
-      source: [
-        "class Worker {",
-        "  /** Registered by the host application. */",
-        "  execute(): void {}",
-        "}",
-        "export const worker = new Worker();",
-        "",
-      ].join("\n"),
-      markerOccurrence: 1,
-    },
   ];
 
   for (const expected of cases) {
@@ -2505,6 +3185,221 @@ test("protocol v7 abstains for optional contracts, decorators, and dynamic membe
   }
 });
 
+test("leading comments emit edit_blockers without downgrading semantic completeness", () => {
+  const cases = [
+    {
+      file: "src/lib.ts",
+      source: [
+        "export const live = 1;",
+        "/** Documented helper. */",
+        "export function docUnused(): number { return 2; }",
+        "",
+      ].join("\n"),
+      marker: "docUnused",
+      declarationKind: "export",
+      exportedName: "docUnused",
+      expectedBlockers: ["attached-comment"],
+      expectedFixEligibleCount: 0,
+    },
+    {
+      file: "src/const-lib.ts",
+      source: ["/** Documented constant. */", "export const docConst = 1;", ""].join("\n"),
+      marker: "docConst",
+      declarationKind: "export",
+      exportedName: "docConst",
+      expectedBlockers: ["attached-comment"],
+      expectedFixEligibleCount: 0,
+    },
+    {
+      file: "src/worker.ts",
+      source: [
+        "class Worker {",
+        "  /** Registered by the host application. */",
+        "  execute(): void {}",
+        "}",
+        "export const worker = new Worker();",
+        "",
+      ].join("\n"),
+      marker: "execute",
+      declarationKind: "class_method",
+      exportedName: "execute",
+      owner: "Worker",
+      expectedBlockers: ["attached-comment"],
+      expectedFixEligibleCount: 0,
+    },
+    {
+      file: "src/clean-worker.ts",
+      source: [
+        "class Worker {",
+        "  execute(): void {}",
+        "}",
+        "export const worker = new Worker();",
+        "",
+      ].join("\n"),
+      marker: "execute",
+      declarationKind: "class_method",
+      exportedName: "execute",
+      owner: "Worker",
+      expectedBlockers: [],
+      expectedFixEligibleCount: 1,
+    },
+  ];
+
+  for (const item of cases) {
+    const root = makeProject();
+    try {
+      write(
+        root,
+        "tsconfig.json",
+        JSON.stringify({ compilerOptions: { strict: true }, include: ["src/**/*.ts"] }),
+      );
+      write(root, item.file, item.source);
+      const symbol = symbolIdentity({
+        source: item.source,
+        marker: item.marker,
+        file: item.file,
+        namespace: "value",
+        declarationKind: item.declarationKind,
+        exportedName: item.exportedName,
+        owner: item.owner,
+      });
+
+      const response = runSidecar(
+        semanticRequest(root, [{ id: 45, operation: "symbol-use", symbol }]),
+      );
+      const result = response.results[0];
+      assert.equal(result.status, "complete");
+      assert.equal(result.assertion, "confirmed-no-static-references");
+      assert.equal(result.reason_code, null);
+      assert.deepEqual(result.omissions, []);
+      assert.equal(result.data.closed_world_eligible, true);
+      assert.deepEqual(result.data.edit_blockers, item.expectedBlockers);
+      assert.deepEqual(result.projects, ["tsconfig.json"]);
+      assert.equal(response.projects[0].status, "complete");
+      assert.equal("fix_eligible_count" in response.projects[0], false);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  }
+});
+
+test("leading comment edit_blockers cover namespace exports, overloads, and skip previous-line trailing comments", () => {
+  const root = makeProject();
+  try {
+    write(
+      root,
+      "tsconfig.json",
+      JSON.stringify({
+        compilerOptions: {
+          strict: true,
+          module: "ESNext",
+          moduleResolution: "bundler",
+          allowImportingTsExtensions: true,
+          noEmit: true,
+        },
+        include: ["src/**/*.ts"],
+      }),
+    );
+    const libSource = [
+      "// File header comment on target module.",
+      "export const item = 1;",
+      "",
+    ].join("\n");
+    const barrelSource = [
+      "/** Public namespace. */",
+      'export * as docNs from "./library.ts";',
+      'export * as cleanNs from "./library.ts";',
+      "",
+    ].join("\n");
+    const overloadSource = [
+      "export function format(value: string): string;",
+      "/** Documented middle overload. */",
+      "export function format(value: number): string;",
+      "export function format(value: string | number): string { return String(value); }",
+      "",
+    ].join("\n");
+    const trailingSource = [
+      "export const value = 1; // value annotation",
+      "export const clean = 2;",
+      "",
+    ].join("\n");
+    write(root, "src/library.ts", libSource);
+    write(root, "src/barrel.ts", barrelSource);
+    write(root, "src/overloads.ts", overloadSource);
+    write(root, "src/trailing.ts", trailingSource);
+
+    const docNs = symbolIdentity({
+      source: barrelSource,
+      marker: "docNs",
+      file: "src/barrel.ts",
+      namespace: "value",
+      declarationKind: "export",
+      exportedName: "docNs",
+      localName: "docNs",
+    });
+    const cleanNs = symbolIdentity({
+      source: barrelSource,
+      marker: "cleanNs",
+      file: "src/barrel.ts",
+      namespace: "value",
+      declarationKind: "export",
+      exportedName: "cleanNs",
+      localName: "cleanNs",
+    });
+    const firstOverload = symbolIdentity({
+      source: overloadSource,
+      marker: "format",
+      file: "src/overloads.ts",
+      namespace: "value",
+      declarationKind: "export",
+      exportedName: "format",
+      localName: "format",
+    });
+    Object.assign(firstOverload, utf8Position(overloadSource, "format", 1));
+    const middleOverload = {
+      ...firstOverload,
+      ...utf8Position(overloadSource, "format", 2),
+    };
+    const implOverload = {
+      ...firstOverload,
+      ...utf8Position(overloadSource, "format", 3),
+    };
+    const cleanConst = symbolIdentity({
+      source: trailingSource,
+      marker: "clean",
+      file: "src/trailing.ts",
+      namespace: "value",
+      declarationKind: "export",
+      exportedName: "clean",
+      localName: "clean",
+    });
+
+    const response = runSidecar(
+      semanticRequest(root, [
+        { id: 1, operation: "symbol-use", symbol: docNs },
+        { id: 2, operation: "symbol-use", symbol: cleanNs },
+        { id: 3, operation: "symbol-use", symbol: firstOverload },
+        { id: 4, operation: "symbol-use", symbol: middleOverload },
+        { id: 5, operation: "symbol-use", symbol: implOverload },
+        { id: 6, operation: "symbol-use", symbol: cleanConst },
+      ]),
+    );
+    const byId = new Map(response.results.map((r) => [r.query_id, r]));
+    for (const r of response.results) {
+      assert.equal(r.status, "complete");
+      assert.equal(r.assertion, "confirmed-no-static-references");
+    }
+    assert.deepEqual(byId.get(1).data.edit_blockers, ["attached-comment"]);
+    assert.deepEqual(byId.get(2).data.edit_blockers, []);
+    assert.deepEqual(byId.get(3).data.edit_blockers, ["attached-comment"]);
+    assert.deepEqual(byId.get(4).data.edit_blockers, ["attached-comment"]);
+    assert.deepEqual(byId.get(5).data.edit_blockers, ["attached-comment"]);
+    assert.deepEqual(byId.get(6).data.edit_blockers, []);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("protocol v7 fails closed for an unknown exact symbol identity", () => {
   const root = makeProject();
   try {
@@ -2538,6 +3433,8 @@ test("protocol v7 fails closed for an unknown exact symbol identity", () => {
       total_evidence_count: 0,
       truncated: false,
       omissions: [{ reason_code: "unknown-symbol", count: 1 }],
+      projects: ["tsconfig.json"],
+      failed_projects: ["tsconfig.json"],
       data: {},
     });
   } finally {
@@ -3064,8 +3961,10 @@ test("protocol v7 does not count same-module references as export use", () => {
 
     assert.equal(response.results[0].assertion, "confirmed-no-static-references");
     assert.equal(response.results[0].total_evidence_count, 0);
-    assert.equal(response.projects[0].no_static_references_count, 1);
-    assert.equal(response.projects[0].fix_eligible_count, 0);
+    assert.deepEqual(response.results[0].projects, ["tsconfig.json"]);
+    assert.equal(response.projects[0].status, "complete");
+    assert.equal("no_static_references_count" in response.projects[0], false);
+    assert.equal("fix_eligible_count" in response.projects[0], false);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -3401,7 +4300,7 @@ test("rejects oversized stdin while reading", async () => {
 test("returns provenance for an empty semantic request", () => {
   const response = runSidecar(semanticRequest(sidecarRoot, [], { projects: [] }));
 
-  assert.equal(response.protocol_version, 7);
+  assert.equal(response.protocol_version, WIRE_PROTOCOL_VERSION);
   assert.equal(response.operation, "semantic-queries");
   assert.equal(response.sidecar_version, sidecarVersion);
   assert.equal(response.backend, BACKEND.family);
@@ -3675,9 +4574,189 @@ test("framework contract requires the exact package declaration", () => {
   }
 });
 
+test("framework contract relates a member only to the heritage types that declare it", () => {
+  const root = makeProject();
+  try {
+    write(
+      root,
+      "tsconfig.json",
+      JSON.stringify({
+        compilerOptions: { strict: true, module: "nodenext", moduleResolution: "nodenext" },
+        include: ["src/**/*.ts"],
+      }),
+    );
+    write(
+      root,
+      "node_modules/@nestjs/common/package.json",
+      JSON.stringify({ name: "@nestjs/common", version: "1.0.0", types: "index.d.ts" }),
+    );
+    write(
+      root,
+      "node_modules/@nestjs/common/index.d.ts",
+      [
+        "export interface OnModuleInit { onModuleInit(): any; }",
+        "export interface OnModuleDestroy { onModuleDestroy(): any; }",
+        "",
+      ].join("\n"),
+    );
+    const source = [
+      'import { OnModuleDestroy, OnModuleInit } from "@nestjs/common";',
+      "export class Worker implements OnModuleInit, OnModuleDestroy {",
+      "  onModuleInit(): void {}",
+      "  onModuleDestroy(): void {}",
+      "}",
+      "",
+    ].join("\n");
+    write(root, "src/worker.ts", source);
+    const lifecycleMembers = ["onModuleInit", "onModuleDestroy"];
+    const contracts = ["OnModuleInit", "OnModuleDestroy"].map((heritageSymbol) => ({
+      framework: "nestjs",
+      package: "@nestjs/common",
+      heritage_symbol: heritageSymbol,
+      heritage_names: [heritageSymbol],
+      relation: "implements",
+      members: lifecycleMembers,
+    }));
+    for (const [memberName, heritageSymbol] of [
+      ["onModuleInit", "OnModuleInit"],
+      ["onModuleDestroy", "OnModuleDestroy"],
+    ]) {
+      const member = symbolIdentity({
+        source,
+        marker: memberName,
+        file: "src/worker.ts",
+        namespace: "value",
+        declarationKind: "class_method",
+        exportedName: memberName,
+        localName: memberName,
+        owner: "Worker",
+      });
+      const response = analyzeSemanticQueries(
+        parseRequest(
+          semanticRequest(root, [
+            { id: 0, operation: "symbol-use", symbol: member, framework_contracts: contracts },
+          ]),
+        ),
+      );
+      const relations = response.results[0].data.framework_contract_relations;
+      assert.equal(relations.length, 1, JSON.stringify(response.results[0]));
+      assert.equal(relations[0].declaration.exported_name, heritageSymbol);
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+const litContractQuery = (litDeclarations, classMembers, memberName) => {
+  const root = makeProject();
+  try {
+    write(
+      root,
+      "tsconfig.json",
+      JSON.stringify({
+        compilerOptions: { strict: true, module: "nodenext", moduleResolution: "nodenext" },
+        include: ["src/**/*.ts"],
+      }),
+    );
+    write(
+      root,
+      "node_modules/lit/package.json",
+      JSON.stringify({ name: "lit", version: "1.0.0", types: "index.d.ts" }),
+    );
+    write(root, "node_modules/lit/index.d.ts", [...litDeclarations, ""].join("\n"));
+    const source = [
+      'import { LitElement } from "lit";',
+      "export class UserCard extends LitElement {",
+      ...classMembers,
+      "}",
+      "",
+    ].join("\n");
+    write(root, "src/card.ts", source);
+    const member = symbolIdentity({
+      source,
+      marker: memberName,
+      file: "src/card.ts",
+      namespace: "value",
+      declarationKind: "class_method",
+      exportedName: memberName,
+      localName: memberName,
+      owner: "UserCard",
+    });
+    const response = analyzeSemanticQueries(
+      parseRequest(
+        semanticRequest(root, [
+          {
+            id: 0,
+            operation: "symbol-use",
+            symbol: member,
+            framework_contracts: [
+              {
+                framework: "lit",
+                package: "lit",
+                heritage_symbol: "LitElement",
+                heritage_names: ["LitElement"],
+                relation: "extends",
+                members: ["render", "updated", "finalize"],
+              },
+            ],
+          },
+        ]),
+      ),
+    );
+    return response.results[0];
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+};
+
+const assertOneLitRelation = (result) => {
+  assert.equal(result.assertion, "contract-preserved", JSON.stringify(result));
+  assert.equal(result.data.framework_contract_relations.length, 1);
+};
+
+test("framework contract keeps a member that the heritage type inherits", () => {
+  assertOneLitRelation(
+    litContractQuery(
+      [
+        "export declare class ReactiveElement { protected updated(): void; }",
+        "export declare class LitElement extends ReactiveElement { protected render(): unknown; }",
+      ],
+      ["  protected updated(): void {}"],
+      "updated",
+    ),
+  );
+});
+
+test("framework contract keeps a static member of the heritage class", () => {
+  assertOneLitRelation(
+    litContractQuery(
+      ["export declare class LitElement { static finalize(): void; }"],
+      ["  static finalize(): void {}"],
+      "finalize",
+    ),
+  );
+});
+
+test("framework contract keeps a member when a base type of the package does not resolve", () => {
+  assertOneLitRelation(
+    litContractQuery(
+      [
+        'import { ReactiveElement } from "@lit/missing";',
+        "export declare class LitElement extends ReactiveElement {}",
+      ],
+      ["  protected updated(): void {}"],
+      "updated",
+    ),
+  );
+});
+
 test("unknown external framework package provenance abstains", () => {
   const monorepo = makeProject();
   const root = path.join(monorepo, "packages", "app");
+  // fallow names the work tree of the monorepo as the read scope root, so
+  // the checker reads the root tsconfig and the framework package.
+  const previousScopeRoot = process.env.FALLOW_TYPE_AWARE_SCOPE_ROOT;
+  process.env.FALLOW_TYPE_AWARE_SCOPE_ROOT = monorepo;
   try {
     write(
       monorepo,
@@ -3736,6 +4815,8 @@ test("unknown external framework package provenance abstains", () => {
     assert.equal(response.results[0].reasonCode, "framework-contract-provenance");
     assert.equal(response.results[0].data.closed_world_eligible, false);
   } finally {
+    if (previousScopeRoot === undefined) delete process.env.FALLOW_TYPE_AWARE_SCOPE_ROOT;
+    else process.env.FALLOW_TYPE_AWARE_SCOPE_ROOT = previousScopeRoot;
     rmSync(monorepo, { recursive: true, force: true });
   }
 });
@@ -3775,11 +4856,303 @@ test("a query for a deleted file does not fail the other queries in the request"
   }
 });
 
-test("the stderr check ignores only the shutdown notice of the native backend", () => {
-  assert.equal(withoutShutdownNotice("context canceled\n"), "");
-  assert.equal(
-    withoutShutdownNotice("panic: getTypeArguments\ncontext canceled\n"),
-    "panic: getTypeArguments\n",
-  );
-  assert.equal(withoutShutdownNotice("error: context canceled\n"), "error: context canceled\n");
+test("calls through an inherited optional contract credit implementing class members", () => {
+  const root = makeProject();
+  try {
+    write(
+      root,
+      "tsconfig.json",
+      JSON.stringify({
+        compilerOptions: { strict: true, module: "esnext", moduleResolution: "bundler" },
+        include: ["src/**/*.ts"],
+      }),
+    );
+    write(
+      root,
+      "src/api.ts",
+      [
+        "export interface BasePipelineApi {",
+        "  setWeatherState?(rain: number): void;",
+        "  onWeatherChange?: (rain: number) => void;",
+        "  resetWeather?(): void;",
+        "  unusedHook?(): void;",
+        "  unusedCallback?: () => void;",
+        "}",
+        "export interface SubPipelineApi extends BasePipelineApi {",
+        "  render(): void;",
+        "  resetWeather?(force?: boolean): void;",
+        "}",
+        "export function applyWeather(api: BasePipelineApi): void {",
+        "  api.setWeatherState?.(1);",
+        "  api.onWeatherChange?.(1);",
+        "  api.resetWeather?.();",
+        "}",
+        "export const stubApi: BasePipelineApi = {",
+        "  unusedHook() {},",
+        "  unusedCallback: () => {},",
+        "};",
+        "const unusedCallback = (): void => {};",
+        "export const shorthandStubApi: BasePipelineApi = { unusedCallback };",
+        'export type UnusedCallbackType = BasePipelineApi["unusedCallback"];',
+        "export class OtherPipeline implements BasePipelineApi {",
+        "  unusedHook(): void {}",
+        "  unusedCallback = (): void => {};",
+        "}",
+        "",
+      ].join("\n"),
+    );
+    const implSource = [
+      'import type { SubPipelineApi } from "./api";',
+      "export class WebGlPipeline implements SubPipelineApi {",
+      "  render(): void {}",
+      "  setWeatherState(rain: number): void {",
+      "    void rain;",
+      "  }",
+      "  onWeatherChange = (rain: number): void => {",
+      "    void rain;",
+      "  };",
+      "  resetWeather(): void {}",
+      "  unusedHook(): void {}",
+      "  unusedCallback = (): void => {};",
+      "}",
+      "",
+    ].join("\n");
+    write(root, "src/impl.ts", implSource);
+
+    const memberSymbol = (name, declarationKind) => {
+      const symbol = symbolIdentity({
+        source: implSource,
+        marker: name,
+        occurrence: 1,
+        file: "src/impl.ts",
+        namespace: "value",
+        declarationKind,
+        exportedName: name,
+        owner: "WebGlPipeline",
+      });
+      Object.assign(symbol, utf8Position(implSource, name, 1));
+      return symbol;
+    };
+
+    const response = runSidecar(
+      semanticRequest(root, [
+        {
+          id: 1,
+          operation: "symbol-use",
+          symbol: memberSymbol("setWeatherState", "class_method"),
+          framework_contracts: [],
+        },
+        {
+          id: 2,
+          operation: "symbol-use",
+          symbol: memberSymbol("onWeatherChange", "class_property"),
+          framework_contracts: [],
+        },
+        {
+          id: 3,
+          operation: "symbol-use",
+          symbol: memberSymbol("resetWeather", "class_method"),
+          framework_contracts: [],
+        },
+        {
+          id: 4,
+          operation: "symbol-use",
+          symbol: memberSymbol("unusedHook", "class_method"),
+          framework_contracts: [],
+        },
+        {
+          id: 5,
+          operation: "symbol-use",
+          symbol: memberSymbol("unusedCallback", "class_property"),
+          framework_contracts: [],
+        },
+      ]),
+    );
+
+    const byId = new Map(response.results.map((result) => [result.query_id, result]));
+    for (const id of [1, 2, 3]) {
+      const result = byId.get(id);
+      assert.equal(result.assertion, "confirmed-used");
+      assert.equal(result.status, "complete");
+      assert.equal(result.reason_code, null);
+      assert.deepEqual(result.omissions, []);
+      assert.equal(result.total_evidence_count, 1);
+      assert.equal(result.evidence[0].path, "src/api.ts");
+      assert.equal(result.data.contract_relations[0].relation, "optional-contract");
+    }
+    for (const id of [4, 5]) {
+      const result = byId.get(id);
+      assert.equal(result.assertion, "no-confirmed-use");
+      assert.equal(result.status, "partial");
+      assert.equal(result.reason_code, "optional-contract");
+      assert.equal(result.total_evidence_count, 0);
+      assert.equal(result.data.closed_world_eligible, false);
+      assert.equal(result.data.contract_relations[0].relation, "optional-contract");
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("optional contracts cover multiple and merged bases while guarding static, super, accessor direction, and typeof", () => {
+  const root = makeProject();
+  try {
+    write(
+      root,
+      "tsconfig.json",
+      JSON.stringify({
+        compilerOptions: { strict: true, module: "esnext", moduleResolution: "bundler" },
+        include: ["src/**/*.ts"],
+      }),
+    );
+    const source = [
+      "export interface Left { multi?(): void; merged?(): void }",
+      "export interface Right { multi?(): void; merged?(): void }",
+      "export interface Both extends Left, Right {}",
+      "export interface MergedBoth extends Left {}",
+      "export interface MergedBoth extends Right {}",
+      "export class MultiImpl implements Both { multi(): void {} }",
+      "export class MergedImpl implements MergedBoth { merged(): void {} }",
+      "export function callRight(r: Right): void { r.multi?.(); r.merged?.(); }",
+      "",
+      "export interface StaticContract { tag: string; slot?(): void }",
+      'export class StaticImpl implements StaticContract { tag = "ok"; static slot(): void {} }',
+      "export function callSlot(x: StaticContract): void { x.slot?.(); }",
+      "",
+      "export class BaseOptional { hook?(): void {} }",
+      "export class ChildOptional extends BaseOptional {",
+      "  hook(): void {}",
+      "  test(): void { super.hook?.(); }",
+      "}",
+      "",
+      "export interface ReadWriteContract { readOnly?: number; writeOnly?: number }",
+      "export class SetterOnlyImpl implements ReadWriteContract {",
+      "  set readOnly(value: number) { void value; }",
+      "  set writeOnly(value: number) { void value; }",
+      "}",
+      "export class GetterOnlyImpl implements ReadWriteContract {",
+      "  get readOnly(): number { return 1; }",
+      "  get writeOnly(): number { return 1; }",
+      "}",
+      "export function touchAccessors(api: ReadWriteContract): number {",
+      "  api.writeOnly = 1;",
+      "  return api.readOnly ?? 0;",
+      "}",
+      "",
+      "export interface TypeQueryContract { onlyTypeQuery?(): void; directTypeQuery?(): void }",
+      "export class TypeQueryImpl implements TypeQueryContract {",
+      "  onlyTypeQuery(): void {}",
+      "  directTypeQuery(): void {}",
+      "}",
+      "declare const contractApi: TypeQueryContract;",
+      "declare const directImpl: TypeQueryImpl;",
+      "export type ErasedContractQuery = typeof contractApi.onlyTypeQuery;",
+      "export type DirectMemberQuery = typeof directImpl.directTypeQuery;",
+      "",
+    ].join("\n");
+    write(root, "src/cases.ts", source);
+
+    const memberSymbol = (owner, name, occurrence, declarationKind = "class_method") => {
+      const symbol = symbolIdentity({
+        source,
+        marker: name,
+        occurrence,
+        file: "src/cases.ts",
+        namespace: "value",
+        declarationKind,
+        exportedName: name,
+        owner,
+      });
+      Object.assign(symbol, utf8Position(source, name, occurrence));
+      return symbol;
+    };
+
+    const response = runSidecar(
+      semanticRequest(root, [
+        {
+          id: 1,
+          operation: "symbol-use",
+          symbol: memberSymbol("MultiImpl", "multi", 3),
+          framework_contracts: [],
+        },
+        {
+          id: 2,
+          operation: "symbol-use",
+          symbol: memberSymbol("MergedImpl", "merged", 3),
+          framework_contracts: [],
+        },
+        {
+          id: 3,
+          operation: "symbol-use",
+          symbol: memberSymbol("StaticImpl", "slot", 2),
+          framework_contracts: [],
+        },
+        {
+          id: 4,
+          operation: "symbol-use",
+          symbol: memberSymbol("ChildOptional", "hook", 2),
+          framework_contracts: [],
+        },
+        {
+          id: 5,
+          operation: "symbol-use",
+          symbol: memberSymbol("BaseOptional", "hook", 1),
+          framework_contracts: [],
+        },
+        {
+          id: 6,
+          operation: "symbol-use",
+          symbol: memberSymbol("SetterOnlyImpl", "readOnly", 2),
+          framework_contracts: [],
+        },
+        {
+          id: 7,
+          operation: "symbol-use",
+          symbol: memberSymbol("SetterOnlyImpl", "writeOnly", 2),
+          framework_contracts: [],
+        },
+        {
+          id: 8,
+          operation: "symbol-use",
+          symbol: memberSymbol("GetterOnlyImpl", "readOnly", 3),
+          framework_contracts: [],
+        },
+        {
+          id: 9,
+          operation: "symbol-use",
+          symbol: memberSymbol("GetterOnlyImpl", "writeOnly", 3),
+          framework_contracts: [],
+        },
+        {
+          id: 10,
+          operation: "symbol-use",
+          symbol: memberSymbol("TypeQueryImpl", "onlyTypeQuery", 2),
+          framework_contracts: [],
+        },
+        {
+          id: 11,
+          operation: "symbol-use",
+          symbol: memberSymbol("TypeQueryImpl", "directTypeQuery", 2),
+          framework_contracts: [],
+        },
+      ]),
+    );
+
+    const byId = new Map(response.results.map((result) => [result.query_id, result]));
+    for (const id of [1, 2, 5, 7, 8, 11]) {
+      const result = byId.get(id);
+      assert.equal(result.assertion, "confirmed-used", `query ${id}`);
+      assert.equal(result.status, "complete", `query ${id}`);
+    }
+    assert.equal(byId.get(3).assertion, "confirmed-no-static-references");
+    assert.deepEqual(byId.get(3).data.contract_relations, []);
+    for (const id of [4, 6, 9, 10]) {
+      const result = byId.get(id);
+      assert.equal(result.assertion, "no-confirmed-use", `query ${id}`);
+      assert.equal(result.reason_code, "optional-contract", `query ${id}`);
+      assert.equal(result.total_evidence_count, 0, `query ${id}`);
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });

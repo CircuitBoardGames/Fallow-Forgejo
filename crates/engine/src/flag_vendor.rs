@@ -99,6 +99,32 @@ pub struct VendorExport {
     pub flags: Vec<VendorFlag>,
 }
 
+impl VendorExport {
+    /// Check that no two keys name one code flag after `prefix`
+    /// (`flags.vendorKeyPrefix`) is removed. With the prefix `app.`, the keys
+    /// `checkout` and `app.checkout` both name the code flag `checkout`, so
+    /// the export cannot give one state for that flag.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error with the positions of both entries.
+    pub fn check_key_prefix(&self, prefix: Option<&str>) -> Result<(), FlagStateError> {
+        let mut positions = FxHashMap::default();
+        for (index, flag) in self.flags.iter().enumerate() {
+            let key = flag.state.key.as_str();
+            let name = code_name(key, prefix);
+            if let Some(first) = positions.insert(name, index + 1) {
+                return Err(FlagStateError::new(format!(
+                    "In {}, entries {first} and {} name the same flag after Fallow removes `flags.vendorKeyPrefix`.",
+                    self.display_path,
+                    index + 1
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Read and check the export at `path`.
 ///
 /// # Errors
@@ -158,12 +184,19 @@ fn display_path(path: &Path, root: &Path) -> String {
 fn parse_flag_state(bytes: &[u8], display_path: String) -> Result<VendorExport, FlagStateError> {
     let text = std::str::from_utf8(bytes)
         .map_err(|_| FlagStateError::new(format!("{display_path} is not UTF-8 text")))?;
-    let file: FlagStateFile = serde_json::from_str(text)
-        .map_err(|error| FlagStateError::new(format!("{display_path} is not valid: {error}")))?;
+    let file: FlagStateFile = serde_json::from_str(text).map_err(|error| {
+        // Serde can include a key or value. Keep only the category and position.
+        let message = error.to_string();
+        let reason = ["unknown variant", "unknown field"]
+            .into_iter()
+            .find(|kind| message.starts_with(kind))
+            .unwrap_or("the flag state is not valid");
+        let position = crate::saved_file::json_error_position(&error);
+        FlagStateError::new(format!("{display_path}: {reason} ({position})"))
+    })?;
     if file.schema_version != FLAG_STATE_SCHEMA_VERSION {
         return Err(FlagStateError::new(format!(
-            "{display_path} has schema_version {}, but this build reads schema_version {FLAG_STATE_SCHEMA_VERSION}",
-            file.schema_version
+            "{display_path} must use schema_version {FLAG_STATE_SCHEMA_VERSION}"
         )));
     }
     if file.source.trim().is_empty() {
@@ -173,13 +206,12 @@ fn parse_flag_state(bytes: &[u8], display_path: String) -> Result<VendorExport, 
     }
     if date_epoch(&file.exported_at).is_none() {
         return Err(FlagStateError::new(format!(
-            "{display_path} has exported_at {:?}, which does not start with a YYYY-MM-DD date",
-            file.exported_at
+            "In {display_path}, exported_at must start with a YYYY-MM-DD date"
         )));
     }
     let lines = key_lines(text);
     let mut seen: FxHashSet<&str> = FxHashSet::default();
-    for entry in &file.flags {
+    for (index, entry) in file.flags.iter().enumerate() {
         if entry.key.is_empty() {
             return Err(FlagStateError::new(format!(
                 "{display_path} has a flag with an empty key"
@@ -187,8 +219,8 @@ fn parse_flag_state(bytes: &[u8], display_path: String) -> Result<VendorExport, 
         }
         if !seen.insert(entry.key.as_str()) {
             return Err(FlagStateError::new(format!(
-                "{display_path} has the key {:?} more than one time",
-                entry.key
+                "In {display_path}, entry {} repeats a flag key",
+                index + 1
             )));
         }
     }
@@ -242,8 +274,11 @@ fn date_epoch(text: &str) -> Option<u64> {
     crate::clock::utc_midnight_epoch(text.get(..10)?)
 }
 
+/// The location of a flag site: project-relative path, line and column.
+pub(crate) type SiteLocation = (String, u32, u32);
+
 /// Inputs to match an export with the rows of the report.
-pub struct VendorMatch<'a> {
+pub(crate) struct VendorMatch<'a> {
     /// The export.
     pub export: &'a VendorExport,
     /// `flags.vendorKeyPrefix`: removed from each vendor key before the
@@ -254,6 +289,9 @@ pub struct VendorMatch<'a> {
     /// The SDK label of every SDK site in the project, also outside the
     /// scope of the run.
     pub project_sdk_labels: &'a FxHashSet<String>,
+    /// The default provider of each SDK call that the report shows without
+    /// an SDK name, keyed by the location of the call.
+    pub hidden_sdk_labels: &'a FxHashMap<SiteLocation, String>,
     /// Whether to add `vendor-only` rows. A run narrowed to part of the
     /// project cannot tell that no code reads a key, so it adds none.
     pub add_vendor_only: bool,
@@ -287,9 +325,7 @@ pub(crate) fn apply_vendor_state(
         .any(|sdk| label_matches_source(sdk, &source));
     for row in rows.iter_mut() {
         if row.kind != RetirementFlagKind::SdkCall
-            || (source_is_project_sdk
-                && row.sdk_name.is_some()
-                && !sdk_matches_source(row, &source))
+            || (source_is_project_sdk && !row_matches_source(row, &source, input.hidden_sdk_labels))
         {
             continue;
         }
@@ -334,13 +370,22 @@ fn normalize_label(label: &str) -> String {
         .collect()
 }
 
-fn sdk_matches_source(row: &RetirementFlag, source: &str) -> bool {
-    if row.kind != RetirementFlagKind::SdkCall || source.is_empty() {
-        return false;
+/// Whether a row can belong to the vendor of the export. A row without an
+/// SDK name uses the default provider of each of its calls, and a call
+/// without a provider can belong to every vendor. `source` is normalized.
+fn row_matches_source(
+    row: &RetirementFlag,
+    source: &str,
+    hidden: &FxHashMap<SiteLocation, String>,
+) -> bool {
+    if let Some(sdk) = row.sdk_name.as_deref() {
+        return label_matches_source(sdk, source);
     }
-    row.sdk_name
-        .as_deref()
-        .is_some_and(|sdk| label_matches_source(sdk, source))
+    row.sites.iter().any(|site| {
+        hidden
+            .get(&(site.path.clone(), site.line, site.col))
+            .is_none_or(|sdk| label_matches_source(sdk, source))
+    })
 }
 
 /// Whether an SDK label names the vendor of the export. `source` is
@@ -521,6 +566,7 @@ mod tests {
                 key_prefix: Some("web."),
                 code_flag_names: &names,
                 project_sdk_labels: labels,
+                hidden_sdk_labels: &FxHashMap::default(),
                 add_vendor_only,
                 clock_epoch_secs: CLOCK,
             },
@@ -637,6 +683,51 @@ mod tests {
     }
 
     #[test]
+    fn a_row_without_a_name_uses_the_default_provider_of_its_calls() {
+        // Both rows show no SDK name. The calls of `hidden` default to
+        // Statsig, so the LaunchDarkly export does not cover them. The
+        // `mixed` row has a call that defaults to LaunchDarkly.
+        let mut hidden_row = sdk_row("hidden", None);
+        hidden_row.sites[0].line = 7;
+        let mut mixed_row = sdk_row("mixed", None);
+        mixed_row.sites[0].line = 8;
+        let mut second = mixed_row.sites[0].clone();
+        second.line = 9;
+        mixed_row.sites.push(second);
+        let mut rows = vec![hidden_row, mixed_row];
+        let hidden: FxHashMap<SiteLocation, String> = [
+            (("src/app.ts".to_string(), 7, 2), "Statsig".to_string()),
+            (("src/app.ts".to_string(), 8, 2), "Statsig".to_string()),
+            (("src/app.ts".to_string(), 9, 2), "LaunchDarkly".to_string()),
+        ]
+        .into_iter()
+        .collect();
+        let labels: FxHashSet<String> = ["Statsig", "LaunchDarkly"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        let export = export();
+        let names: FxHashSet<String> = rows.iter().map(|row| row.flag_name.clone()).collect();
+        apply_vendor_state(
+            &mut rows,
+            &VendorMatch {
+                export: &export,
+                key_prefix: Some("web."),
+                code_flag_names: &names,
+                project_sdk_labels: &labels,
+                hidden_sdk_labels: &hidden,
+                add_vendor_only: false,
+                clock_epoch_secs: CLOCK,
+            },
+        );
+        assert!(reasons_of(&rows, "hidden").is_empty());
+        assert_eq!(
+            reasons_of(&rows, "mixed"),
+            [RetirementReason::MissingInVendor]
+        );
+    }
+
+    #[test]
     fn a_narrowed_run_reads_the_sdk_labels_of_the_whole_project() {
         // Only the Statsig row is in scope, but the project also has
         // LaunchDarkly sites, so the LaunchDarkly export does not cover it.
@@ -668,6 +759,7 @@ mod tests {
                 key_prefix: None,
                 code_flag_names: &FxHashSet::default(),
                 project_sdk_labels: &std::iter::once("Statsig".to_string()).collect(),
+                hidden_sdk_labels: &FxHashMap::default(),
                 add_vendor_only: true,
                 clock_epoch_secs: CLOCK,
             },
@@ -684,34 +776,54 @@ mod tests {
             ("not json", "is not valid"),
             (
                 r#"{"schema_version":2,"source":"x","exported_at":"2026-01-01","flags":[]}"#,
-                "schema_version 2",
+                "must use schema_version 1",
             ),
             (
-                r#"{"schema_version":1,"source":"x","exported_at":"yesterday","flags":[]}"#,
+                r#"{"schema_version":1,"source":"x","exported_at":"private-date","flags":[]}"#,
                 "YYYY-MM-DD",
             ),
             (
-                r#"{"schema_version":1,"source":"x","exported_at":"2026-01-01","flags":[{"key":"a","state":"paused"}]}"#,
+                r#"{"schema_version":1,"source":"x","exported_at":"2026-01-01","flags":[{"key":"a","state":"private-state"}]}"#,
                 "unknown variant",
             ),
             (
-                r#"{"schema_version":1,"source":"x","exported_at":"2026-01-01","flags":[{"key":"a","state":"on"},{"key":"a","state":"off"}]}"#,
-                "more than one time",
+                r#"{"schema_version":1,"source":"x","exported_at":"2026-01-01","flags":[{"key":"private-key","state":"on"},{"key":"private-key","state":"off"}]}"#,
+                "entry 2 repeats a flag key",
             ),
             (
-                r#"{"schema_version":1,"source":"x","exported_at":"2026-01-01","flags":[{"key":"a","state":"on","enabled":true}]}"#,
+                r#"{"schema_version":1,"source":"x","exported_at":"2026-01-01","flags":[{"key":"a","state":"on","private-field":true}]}"#,
                 "unknown field",
             ),
         ];
         for (input, expected) in cases {
             let error =
                 parse_flag_state(input.as_bytes(), "state.json".to_string()).expect_err(input);
+            assert!(!error.message.contains("private-"), "{}", error.message);
             assert!(
                 error.message.contains(expected),
                 "{input}: {}",
                 error.message
             );
         }
+    }
+
+    #[test]
+    fn two_keys_that_name_one_flag_after_the_prefix_are_rejected() {
+        let export = parse_flag_state(
+            br#"{"schema_version":1,"source":"x","exported_at":"2026-01-01","flags":[{"key":"checkout","state":"on"},{"key":"app.checkout","state":"off"},{"key":"app.banner","state":"on"}]}"#,
+            "state.json".to_string(),
+        )
+        .expect("valid export");
+        assert!(export.check_key_prefix(None).is_ok());
+        assert!(export.check_key_prefix(Some("web.")).is_ok());
+        let error = export
+            .check_key_prefix(Some("app."))
+            .expect_err("two keys name `checkout`");
+        assert!(
+            error.message.contains("entries 1 and 2") && !error.message.contains("checkout"),
+            "{}",
+            error.message
+        );
     }
 
     #[test]

@@ -5,14 +5,14 @@ use std::path::Path;
 use std::process::ExitCode;
 use std::time::Instant;
 
-use fallow_config::{OutputFormat, ResolvedConfig};
+use fallow_config::{OutputFormat, ResolvedConfig, ResolvedConfigFlags};
 use fallow_engine::flag_age::PickaxeProgress;
 use fallow_engine::flag_report::{RetirementRequest, build_retirement_report as build_retirement};
 use fallow_engine::flag_retirement::{
     RetirementFacts, RetirementOptions, RetirementSiteInput, RetirementSort,
 };
 use fallow_engine::flag_vendor::{STALE_EXPORT_DAYS, VendorExport};
-use fallow_output::codeclimate_fingerprint_hash;
+use fallow_output::{codeclimate_fingerprint_hash, reported_sdk_name};
 use fallow_types::envelope::RegressionStatus;
 use fallow_types::flag_retirement::{
     FlagAgeGate, FlagAgeMode, FlagRetirementReport, RetirementFlag, RetirementFlagKind,
@@ -26,18 +26,19 @@ use crate::regression::{
     FlagsCounts, RegressionOpts, SaveRegressionTarget, compare_flags_regression,
     print_flags_regression, save_flags_regression_baseline,
 };
+use crate::report::colorize::Colorize;
+use crate::report::sink::{etextln, outln, textln};
 
 /// Options for the `fallow flags` subcommand.
 pub struct FlagsOptions<'a> {
     pub root: &'a Path,
-    pub config_path: &'a Option<std::path::PathBuf>,
     pub output: OutputFormat,
     pub json_style: crate::json_style::JsonStyle,
     pub no_cache: bool,
-    pub threads: usize,
     pub quiet: bool,
-    pub allow_remote_extends: bool,
-    pub production: bool,
+    /// The resolved run of the command. `None` in a test or a benchmark hook,
+    /// which loads the config without production mode.
+    pub run: crate::cli_production::DeadCodeRun<'a>,
     pub workspace: Option<&'a [String]>,
     pub changed_workspaces: Option<&'a str>,
     pub changed_since: Option<&'a str>,
@@ -166,11 +167,14 @@ pub fn run_flags(opts: &FlagsOptions<'_>) -> ExitCode {
         Err(code) => return code,
     };
 
-    let config = match load_flags_config(opts) {
-        Ok(c) => c,
+    let (run, config) = match load_flags_config(opts) {
+        Ok(loaded) => loaded,
         Err(code) => return code,
     };
-    let session = match fallow_engine::session::AnalysisSession::from_resolved_config(config) {
+    if let Err(code) = check_vendor_key_prefix(vendor_export.as_ref(), &config, opts) {
+        return code;
+    }
+    let session = match crate::cli_production::open_session(run, &config) {
         Ok(session) => session,
         Err(err) => return analysis_error(&err, opts.output),
     };
@@ -188,16 +192,15 @@ pub fn run_flags(opts: &FlagsOptions<'_>) -> ExitCode {
         return emit_input_error("no files discovered", opts.output);
     }
 
-    let scope = match resolve_flag_scope(opts, &session.config().workspace_patterns) {
+    let scope = match resolve_flag_scope(opts, session.config()) {
         Ok(scope) => scope,
         Err(code) => return code,
     };
     // The retirement report counts the reads outside the scope too.
-    let all_flags = if opts.retirement.is_some() {
-        analysis.flags.clone()
-    } else {
-        Vec::new()
-    };
+    let all_flags = opts
+        .retirement
+        .as_ref()
+        .map_or_else(Vec::new, |_| analysis.flags.clone());
     let mut flags = analysis.flags;
     flags.retain(|flag| scope.contains(&flag.path));
     crate::requests::measure_changed_since_scope(session.files());
@@ -206,7 +209,7 @@ pub fn run_flags(opts: &FlagsOptions<'_>) -> ExitCode {
     // as combined `fallow`), so without this its findings_present serialized as
     // null. Count the scope-filtered flags BEFORE `--top` truncation so the
     // bucket reflects the full set, not the displayed head.
-    crate::telemetry::note_result_count(flags.len());
+    crate::run_facts::observe(|facts| facts.note_result_count(flags.len()));
     if let Err(code) = validate_flags_output(opts.output) {
         return code;
     }
@@ -226,13 +229,12 @@ pub fn run_flags(opts: &FlagsOptions<'_>) -> ExitCode {
         )
     });
     let mut retirement = retirement;
-    let gate_failed = match &mut retirement {
+    let failed = match &mut retirement {
         Some((report, _)) => {
-            match run_regression_gate(report, flags.len(), &scope, opts) {
-                Ok(()) => {}
-                Err(code) => return code,
+            if let Err(code) = run_regression_gate(report, flags.len(), &scope, opts) {
+                return code;
             }
-            gate_failed(report)
+            gate_failed(report) && !crate::gates::report_only()
         }
         None => {
             warn_on_ignored_regression_flag(opts);
@@ -247,11 +249,15 @@ pub fn run_flags(opts: &FlagsOptions<'_>) -> ExitCode {
     // session captured its walk, and both are reasons a flag is missing
     // from the array this envelope reports.
     let mut workspace_diagnostics = session.current_workspace_diagnostics();
+    workspace_diagnostics.retain(|diagnostic| {
+        !fallow_engine::programmatic::runtime::is_unconfigured_detector_kind(&diagnostic.kind)
+    });
     if let Some((_, age_diagnostics)) = &retirement {
         workspace_diagnostics.extend(age_diagnostics.iter().cloned());
     }
 
     print_flags_result(FlagsRenderInput {
+        failed,
         flags: &flags,
         config: session.config(),
         opts,
@@ -264,7 +270,7 @@ pub fn run_flags(opts: &FlagsOptions<'_>) -> ExitCode {
         print_gate_verdicts(report, opts.quiet);
     }
 
-    if gate_failed {
+    if failed {
         exit_gate_failed()
     } else {
         ExitCode::SUCCESS
@@ -287,23 +293,26 @@ fn run_regression_gate(
     let reasons: Vec<RetirementReason> = opts
         .retirement
         .as_ref()
-        .map(|args| args.reasons.iter().map(|&reason| reason.into()).collect())
-        .unwrap_or_default();
-    let regression = RegressionOpts {
+        .map_or_default(|args| args.reasons.iter().map(|&reason| reason.into()).collect());
+    let mut regression = RegressionOpts {
         scoped: !scope.is_whole_project(),
         ..opts.regression
     };
+    regression.args.retirement = opts.retirement.as_ref();
     report.regression = compare_flags_regression(&regression, &counts, &reasons)?;
     match regression.save_target {
         SaveRegressionTarget::None => Ok(()),
-        SaveRegressionTarget::Config => Err(emit_input_error(
-            "fallow flags --save-regression-baseline needs a PATH: \
-             the config file holds no flags baseline",
-            opts.output,
-        )),
+        SaveRegressionTarget::File(path)
+            if report.regression.as_ref().is_some_and(|gate| {
+                gate.status != fallow_types::envelope::RegressionStatus::Pass
+            }) =>
+        {
+            crate::regression::note_kept_regression_baseline(path);
+            Ok(())
+        }
         SaveRegressionTarget::File(_) if regression.scoped => {
             if !opts.quiet {
-                eprintln!(
+                errln!(
                     "Warning: --changed-since or --workspace is active; the flags regression \
                      baseline was not saved (counts not comparable to full-project baseline)"
                 );
@@ -311,7 +320,7 @@ fn run_regression_gate(
             Ok(())
         }
         SaveRegressionTarget::File(path) => {
-            save_flags_regression_baseline(path, opts.root, &counts, opts.output)
+            save_flags_regression_baseline(path, opts.root, &counts, opts.output, regression.args)
         }
     }
 }
@@ -333,7 +342,7 @@ fn warn_on_ignored_regression_flag(opts: &FlagsOptions<'_>) {
     if let Some(flag) = opts.regression_flag
         && !opts.quiet
     {
-        eprintln!(
+        errln!(
             "warning: {flag} has no effect on fallow flags without --retirement. \
              Add --retirement to gate on the flag counts."
         );
@@ -358,7 +367,7 @@ fn print_gate_verdicts(report: &FlagRetirementReport, quiet: bool) {
     };
     match gate.status {
         RegressionStatus::Skipped => {
-            eprintln!(
+            errln!(
                 "Flag age check skipped: {}. Fetch the full git history (for example \
                  `fetch-depth: 0` in GitHub Actions) to check --max-flag-age {}.",
                 gate.reason.as_deref().unwrap_or("no flag age was measured"),
@@ -368,7 +377,7 @@ fn print_gate_verdicts(report: &FlagRetirementReport, quiet: bool) {
         }
         RegressionStatus::Pass => {
             if !quiet {
-                eprintln!("{}", age_gate_pass_line(gate));
+                errln!("{}", age_gate_pass_line(gate));
             }
             return;
         }
@@ -378,7 +387,13 @@ fn print_gate_verdicts(report: &FlagRetirementReport, quiet: bool) {
         .flags
         .iter()
         .take(AGE_GATE_NAMES_SHOWN)
-        .map(|flag| format!("{} ({} days)", flag.flag_name, flag.age_days))
+        .map(|flag| {
+            format!(
+                "{} ({} days)",
+                fallow_output::display_text(&flag.flag_name),
+                flag.age_days
+            )
+        })
         .collect();
     let more = gate.flags.len().saturating_sub(AGE_GATE_NAMES_SHOWN);
     let tail = if more > 0 {
@@ -391,7 +406,7 @@ fn print_gate_verdicts(report: &FlagRetirementReport, quiet: bool) {
     } else {
         format!("{} flags are", gate.flags.len())
     };
-    eprintln!(
+    etextln!(
         "Flag age check failed: {count} older than {} days: {}{tail}",
         gate.max_days,
         names.join(", ")
@@ -433,12 +448,31 @@ fn load_vendor_export(opts: &FlagsOptions<'_>) -> Result<Option<VendorExport>, E
     };
     fallow_engine::flag_vendor::load_flag_state(path, opts.root)
         .map(Some)
-        .map_err(|error| {
-            let error = fallow_api::ProgrammaticError::new(error.message, 2)
-                .with_code(FLAG_STATE_ERROR_CODE)
-                .with_help(error.help);
-            crate::error::emit_programmatic_error(&error, opts.output, opts.json_style)
-        })
+        .map_err(|error| emit_flag_state_error(error, opts))
+}
+
+/// Check the export keys against `flags.vendorKeyPrefix` once the config is
+/// known.
+fn check_vendor_key_prefix(
+    export: Option<&VendorExport>,
+    config: &ResolvedConfig,
+    opts: &FlagsOptions<'_>,
+) -> Result<(), ExitCode> {
+    export.map_or(Ok(()), |export| {
+        export
+            .check_key_prefix(config.flags.vendor_key_prefix.as_deref())
+            .map_err(|error| emit_flag_state_error(error, opts))
+    })
+}
+
+fn emit_flag_state_error(
+    error: fallow_engine::flag_vendor::FlagStateError,
+    opts: &FlagsOptions<'_>,
+) -> ExitCode {
+    let error = fallow_output::ProgrammaticError::new(error.message, 2)
+        .with_code(FLAG_STATE_ERROR_CODE)
+        .with_help(error.help);
+    crate::error::emit_programmatic_error(&error, opts.output, opts.json_style)
 }
 
 /// The flag sites and the scope that the retirement report reads.
@@ -456,7 +490,7 @@ struct RetirementInput<'a> {
 /// Build the retirement report and the diagnostics of its age measurement.
 fn build_retirement_report(
     input: RetirementInput<'_>,
-    session: &fallow_engine::session::AnalysisSession,
+    session: &fallow_engine::programmatic::AnalysisSession,
     args: &RetirementArgs,
     opts: &FlagsOptions<'_>,
 ) -> (
@@ -466,12 +500,12 @@ fn build_retirement_report(
     let root = session.root();
     let print_progress = |progress: PickaxeProgress| {
         if progress.done == 0 {
-            eprintln!(
+            errln!(
                 "Reading git history for {} flag names (--flag-age pickaxe)",
                 progress.total
             );
         } else {
-            eprintln!("  {}/{} flag names read", progress.done, progress.total);
+            errln!("  {}/{} flag names read", progress.done, progress.total);
         }
     };
     let build = build_retirement(RetirementRequest {
@@ -504,7 +538,7 @@ fn build_retirement_report(
         .collect();
     if !opts.quiet && matches!(opts.output, OutputFormat::Human) {
         for diagnostic in &diagnostics {
-            eprintln!("warning: {}", diagnostic.message);
+            etextln!("warning: {}", diagnostic.message);
         }
         if let Some(state) = &build.report.vendor_state {
             warn_on_stale_export(state);
@@ -519,34 +553,30 @@ fn warn_on_stale_export(state: &RetirementVendorState) {
         .export_age_days
         .filter(|days| *days > STALE_EXPORT_DAYS)
     {
-        eprintln!(
+        etextln!(
             "warning: the {} flag state export is {days} days old (exported_at {}). \
              Export it again to get the current states.",
-            state.source, state.exported_at
+            state.source,
+            state.exported_at
         );
     }
 }
 
-fn load_flags_config(opts: &FlagsOptions<'_>) -> Result<ResolvedConfig, ExitCode> {
-    crate::runtime_support::load_config(
-        opts.root,
-        opts.config_path,
-        crate::runtime_support::LoadConfigArgs {
-            output: opts.output,
-            no_cache: opts.no_cache,
-            threads: opts.threads,
-            production: opts.production,
-            quiet: opts.quiet,
-            allow_remote_extends: opts.allow_remote_extends,
-        },
-    )
+fn load_flags_config<'a>(
+    opts: &FlagsOptions<'a>,
+) -> Result<(fallow_engine::resolved_run::Runnable<'a>, ResolvedConfig), ExitCode> {
+    let (run, mut config) = crate::cli_production::dead_code_config(opts.run)?;
+    config
+        .runtime
+        .insert(ResolvedConfigFlags::FEATURE_FLAGS_REQUESTED);
+    Ok((run, config))
 }
 
 /// The files a flags run reports on, from `--changed-since`, `--workspace`
 /// and `--changed-workspaces`.
 struct FlagScope {
     changed: Option<rustc_hash::FxHashSet<std::path::PathBuf>>,
-    workspace_roots: Option<Vec<std::path::PathBuf>>,
+    workspace_roots: Option<fallow_engine::workspace_scope::WorkspaceScope>,
 }
 
 impl FlagScope {
@@ -562,13 +592,13 @@ impl FlagScope {
             && self
                 .workspace_roots
                 .as_ref()
-                .is_none_or(|roots| roots.iter().any(|root| path.starts_with(root)))
+                .is_none_or(|scope| scope.contains(path))
     }
 }
 
 fn resolve_flag_scope(
     opts: &FlagsOptions<'_>,
-    workspace_patterns: &[String],
+    config: &fallow_config::ResolvedConfig,
 ) -> Result<FlagScope, ExitCode> {
     // The recording resolver, not the printing one: an unresolvable ref widens
     // this report to the whole project, and the stderr line it prints is gone
@@ -580,7 +610,8 @@ fn resolve_flag_scope(
         opts.root,
         opts.workspace,
         opts.changed_workspaces,
-        workspace_patterns,
+        &config.workspace_patterns,
+        &config.ignore_workspaces,
         opts.output,
     )?;
     Ok(FlagScope {
@@ -595,11 +626,35 @@ fn sort_and_limit_flags(flags: &mut Vec<FeatureFlag>, top: Option<usize>) {
             .cmp(&b.path)
             .then(a.line.cmp(&b.line))
             .then(a.flag_name.cmp(&b.flag_name))
+            .then(a.col.cmp(&b.col))
     });
 
     if let Some(top) = top {
         flags.truncate(top);
     }
+}
+
+/// Error when `--flag-age off` is combined with an age option (`--min-age` or
+/// `--max-flag-age`).
+#[must_use]
+pub fn retirement_age_conflict_error(
+    flag_age: FlagAgeArg,
+    min_age: Option<u64>,
+    max_flag_age: Option<u64>,
+) -> Option<String> {
+    if flag_age != FlagAgeArg::Off {
+        return None;
+    }
+    let option = if min_age.is_some() {
+        "--min-age"
+    } else if max_flag_age.is_some() {
+        "--max-flag-age"
+    } else {
+        return None;
+    };
+    Some(format!(
+        "{option} needs a flag age: use --flag-age blame or pickaxe"
+    ))
 }
 
 /// `--min-age` needs an age, and `--flag-age off` measures none, so the
@@ -608,20 +663,10 @@ fn validate_retirement_args(opts: &FlagsOptions<'_>) -> Result<(), ExitCode> {
     let Some(args) = &opts.retirement else {
         return Ok(());
     };
-    if args.flag_age == FlagAgeArg::Off {
-        let option = if args.min_age.is_some() {
-            Some("--min-age")
-        } else if args.max_flag_age.is_some() {
-            Some("--max-flag-age")
-        } else {
-            None
-        };
-        if let Some(option) = option {
-            return Err(emit_input_error(
-                &format!("{option} needs a flag age: use --flag-age blame or pickaxe"),
-                opts.output,
-            ));
-        }
+    if let Some(message) =
+        retirement_age_conflict_error(args.flag_age, args.min_age, args.max_flag_age)
+    {
+        return Err(emit_input_error(&message, opts.output));
     }
     Ok(())
 }
@@ -648,6 +693,7 @@ fn validate_flags_output(output: OutputFormat) -> Result<(), ExitCode> {
 /// Everything the flags renderers need, kept in one struct so the run-owned
 /// diagnostics travel with the findings instead of adding a seventh parameter.
 struct FlagsRenderInput<'a> {
+    failed: bool,
     flags: &'a [FeatureFlag],
     config: &'a ResolvedConfig,
     opts: &'a FlagsOptions<'a>,
@@ -660,6 +706,7 @@ struct FlagsRenderInput<'a> {
 /// Print feature flag results in the requested format.
 fn print_flags_result(input: FlagsRenderInput<'_>) {
     let FlagsRenderInput {
+        failed,
         flags,
         config,
         opts,
@@ -669,6 +716,17 @@ fn print_flags_result(input: FlagsRenderInput<'_>) {
         retirement,
     } = input;
     match opts.output {
+        OutputFormat::Human
+            if matches!(
+                opts.json_style,
+                crate::json_style::JsonStyle::Summary { .. }
+            ) =>
+        {
+            outln!("Feature flags: {}", flags.len());
+            if let Some(report) = retirement {
+                outln!("Retirement candidates: {}", report.summary.candidates);
+            }
+        }
         OutputFormat::Human => {
             print_flags_human(flags, config, elapsed, opts.quiet, files_scanned);
             if let (Some(report), Some(args)) = (retirement, &opts.retirement) {
@@ -678,6 +736,7 @@ fn print_flags_result(input: FlagsRenderInput<'_>) {
         OutputFormat::Json => {
             print_flags_json(
                 FlagsJsonInput {
+                    failed,
                     flags,
                     config,
                     elapsed,
@@ -704,11 +763,10 @@ fn print_flags_result(input: FlagsRenderInput<'_>) {
 
 /// Format a kind tag for a feature flag.
 fn kind_tag(flag: &FeatureFlag) -> String {
-    use colored::Colorize;
     match flag.kind {
         FlagKind::EnvironmentVariable => "(env)".dimmed().to_string(),
         FlagKind::SdkCall => {
-            if let Some(ref sdk) = flag.sdk_name {
+            if let Some(sdk) = reported_sdk_name(flag) {
                 format!("(SDK: {sdk})").dimmed().to_string()
             } else {
                 "(SDK)".dimmed().to_string()
@@ -720,16 +778,15 @@ fn kind_tag(flag: &FeatureFlag) -> String {
 
 /// Print a file path with dimmed directory and bold filename.
 fn print_file_path(display: &str) {
-    use colored::Colorize;
     if let Some(parent) = std::path::Path::new(display).parent() {
         let parent_str = parent.to_string_lossy();
         let file_name = std::path::Path::new(display)
             .file_name()
             .map_or(String::new(), |n| n.to_string_lossy().to_string());
         if parent_str.is_empty() {
-            println!("  {}", file_name.bold());
+            outln!("  {}", file_name.bold());
         } else {
-            println!(
+            outln!(
                 "  {}{}{}",
                 parent_str.dimmed(),
                 "/".dimmed(),
@@ -737,7 +794,7 @@ fn print_file_path(display: &str) {
             );
         }
     } else {
-        println!("  {}", display.bold());
+        outln!("  {}", display.bold());
     }
 }
 
@@ -778,8 +835,6 @@ fn print_empty_flags_custom_hint(
     files_scanned: usize,
     files_label: &str,
 ) {
-    use colored::Colorize;
-
     let mut parts: Vec<String> = Vec::new();
     if custom_sdk > 0 {
         parts.push(format!(
@@ -796,7 +851,7 @@ fn print_empty_flags_custom_hint(
     if heuristics {
         parts.push("config-object heuristics enabled".to_string());
     }
-    eprintln!(
+    errln!(
         "  {}",
         format!(
             "Scanned {files_scanned} {files_label} with your custom flag config: {}.",
@@ -809,8 +864,6 @@ fn print_empty_flags_custom_hint(
 /// Enumerate the built-in detectors and config knobs on an empty result with a
 /// full-defaults configuration.
 fn print_empty_flags_default_hint(files_scanned: usize, files_label: &str) {
-    use colored::Colorize;
-
     let env_prefixes = fallow_engine::flags::builtin_env_prefixes()
         .iter()
         .map(|p| format!("{p}*"))
@@ -818,26 +871,26 @@ fn print_empty_flags_default_hint(files_scanned: usize, files_label: &str) {
         .join(", ");
     let providers = fallow_engine::flags::builtin_sdk_providers().join(", ");
 
-    eprintln!(
+    errln!(
         "  {}",
         format!("Scanned {files_scanned} {files_label} for:").dimmed()
     );
-    eprintln!(
+    errln!(
         "    {} Env prefixes: {}",
         "\u{00b7}".dimmed(),
         env_prefixes.dimmed()
     );
-    eprintln!("    {} SDKs: {}", "\u{00b7}".dimmed(), providers.dimmed());
-    eprintln!(
+    errln!("    {} SDKs: {}", "\u{00b7}".dimmed(), providers.dimmed());
+    errln!(
         "  {}",
         "Using a different SDK (in-house, or one not listed)? Add it via `flags.sdkPatterns` in your config.".dimmed()
     );
-    eprintln!(
+    errln!(
         "  {}",
         "For property-access patterns (config.featureX), enable `flags.configObjectHeuristics`."
             .dimmed()
     );
-    eprintln!(
+    errln!(
         "  {}",
         "Docs: https://fallow.tools/docs/cli/flags/#configuration".dimmed()
     );
@@ -846,8 +899,6 @@ fn print_empty_flags_default_hint(files_scanned: usize, files_label: &str) {
 /// Print the "Flags guarding dead code" section (human format). No-op when no
 /// flag guards a statically dead export.
 fn print_dead_code_flags_section(flags: &[FeatureFlag], config: &ResolvedConfig) {
-    use colored::Colorize;
-
     let dead_code_flags: Vec<&FeatureFlag> = flags
         .iter()
         .filter(|f| !f.guarded_dead_exports.is_empty())
@@ -857,7 +908,7 @@ fn print_dead_code_flags_section(flags: &[FeatureFlag], config: &ResolvedConfig)
     }
 
     let label = format!("Flags guarding dead code ({})", dead_code_flags.len());
-    println!("{} {}", "\u{25cf}".yellow(), label.yellow().bold());
+    outln!("{} {}", "\u{25cf}".yellow(), label.yellow().bold());
 
     for flag in &dead_code_flags {
         let relative = flag
@@ -880,7 +931,7 @@ fn print_dead_code_flags_section(flags: &[FeatureFlag], config: &ResolvedConfig)
             format!("{dead_count} dead exports in guarded block")
         };
 
-        println!(
+        outln!(
             "    {} {} {} {}",
             format!(":{}", flag.line).dimmed(),
             flag.flag_name.bold(),
@@ -888,14 +939,12 @@ fn print_dead_code_flags_section(flags: &[FeatureFlag], config: &ResolvedConfig)
             format!("({detail})").dimmed(),
         );
     }
-    println!();
+    outln!();
 }
 
 /// Print the per-file "Feature flags" listing (human format), preserving the
 /// order in which files first appear in `flags`.
 fn print_flags_by_file_section(flags: &[FeatureFlag], config: &ResolvedConfig) {
-    use colored::Colorize;
-
     let mut by_file: Vec<(&std::path::Path, Vec<&FeatureFlag>)> = Vec::new();
     for flag in flags {
         if let Some(entry) = by_file.iter_mut().find(|(p, _)| *p == flag.path.as_path()) {
@@ -906,7 +955,7 @@ fn print_flags_by_file_section(flags: &[FeatureFlag], config: &ResolvedConfig) {
     }
 
     let label = format!("Feature flags ({})", flags.len());
-    println!("{} {}", "\u{25cf}".cyan(), label.cyan().bold());
+    outln!("{} {}", "\u{25cf}".cyan(), label.cyan().bold());
 
     for (file_path, file_flags) in &by_file {
         let relative = file_path.strip_prefix(&config.root).unwrap_or(file_path);
@@ -914,7 +963,7 @@ fn print_flags_by_file_section(flags: &[FeatureFlag], config: &ResolvedConfig) {
         print_file_path(&display);
 
         for flag in file_flags {
-            println!(
+            outln!(
                 "    {} {} {}",
                 format!(":{}", flag.line).dimmed(),
                 flag.flag_name.bold(),
@@ -932,11 +981,11 @@ fn print_flags_human(
     quiet: bool,
     files_scanned: usize,
 ) {
-    use colored::Colorize;
-
     if flags.is_empty() {
-        if !quiet {
-            eprintln!(
+        if crate::report::sink::is_redirected() {
+            outln!("No feature flags detected");
+        } else if !quiet {
+            errln!(
                 "{} No feature flags detected ({:.2}s)",
                 "\u{2713}".green().bold(),
                 elapsed.as_secs_f64()
@@ -951,7 +1000,7 @@ fn print_flags_human(
 
     if !quiet {
         let elapsed_str = format!("{:.2}s", elapsed.as_secs_f64());
-        eprintln!(
+        errln!(
             "\n{} {} flags detected ({})",
             "\u{2713}".green().bold(),
             flags.len(),
@@ -967,8 +1016,6 @@ fn print_retirement_section(
     args: &RetirementArgs,
     top: Option<usize>,
 ) {
-    use colored::Colorize;
-
     let candidates: Vec<&RetirementFlag> = report
         .flags
         .iter()
@@ -979,18 +1026,18 @@ fn print_retirement_section(
         candidates.len(),
         report.summary.listed_flags()
     );
-    println!();
-    println!("{} {}", "\u{25cf}".yellow(), label.yellow().bold());
+    outln!();
+    outln!("{} {}", "\u{25cf}".yellow(), label.yellow().bold());
     if candidates.is_empty() {
-        println!("  {}", retirement_empty_state(report, args).dimmed());
+        outln!("  {}", retirement_empty_state(report, args).dimmed());
         return;
     }
     let shown = &candidates[..top.map_or(candidates.len(), |top| top.min(candidates.len()))];
     for row in shown {
-        println!("  {}", retirement_line(row));
+        outln!("  {}", retirement_line(row));
     }
     if shown.len() < candidates.len() {
-        println!(
+        outln!(
             "  {}",
             format!(
                 "Showing {} of {} candidates (--top {}).",
@@ -1002,14 +1049,14 @@ fn print_retirement_section(
         );
     }
     if report.age_mode == FlagAgeMode::Blame && shown.iter().any(|row| row.age_days.is_some()) {
-        println!(
+        outln!(
             "  {}",
             "Age is a lower bound: it counts from the oldest line that still holds the flag. \
              Use --flag-age pickaxe for the first commit."
                 .dimmed()
         );
     }
-    println!(
+    outln!(
         "  {}",
         "Fallow does not remove flags. Use --format json for the evidence of each reason.".dimmed()
     );
@@ -1034,8 +1081,6 @@ fn retirement_empty_state(report: &FlagRetirementReport, args: &RetirementArgs) 
 /// One human line for a retirement row: name, kind, first site, age, read
 /// sites and reasons.
 fn retirement_line(row: &RetirementFlag) -> String {
-    use colored::Colorize;
-
     let kind = match row.kind {
         RetirementFlagKind::EnvironmentVariable => "(env)".to_string(),
         RetirementFlagKind::SdkCall => row
@@ -1063,13 +1108,10 @@ fn retirement_line(row: &RetirementFlag) -> String {
     };
     let reasons: Vec<&str> = row.reasons.iter().map(|reason| reason.code()).collect();
     let separator = "\u{00b7}".dimmed();
-    let age = row
-        .age_days
-        .map(|days| {
-            let unit = if days == 1 { "day" } else { "days" };
-            format!(" {separator} {days} {unit}")
-        })
-        .unwrap_or_default();
+    let age = row.age_days.map_or_default(|days| {
+        let unit = if days == 1 { "day" } else { "days" };
+        format!(" {separator} {days} {unit}")
+    });
     format!(
         "{} {} {}{age} {separator} {reads} {separator} {}",
         row.flag_name.bold(),
@@ -1087,6 +1129,7 @@ fn print_flags_compact(
     config: &ResolvedConfig,
     retirement: Option<&FlagRetirementReport>,
 ) {
+    crate::report::sink::mark_rendered();
     for flag in flags {
         let relative = flag
             .path
@@ -1099,13 +1142,10 @@ fn print_flags_compact(
             FlagKind::SdkCall => "feature-flag-sdk",
             FlagKind::ConfigObject => "feature-flag-config",
         };
-        println!("{tag}:{relative}:{}:{}", flag.line, flag.flag_name);
+        textln!("{tag}:{relative}:{}:{}", flag.line, flag.flag_name);
     }
-    for line in retirement
-        .map(crate::flags_retirement_formats::compact_lines)
-        .unwrap_or_default()
-    {
-        println!("{line}");
+    for line in retirement.map_or_default(crate::flags_retirement_formats::compact_lines) {
+        textln!("{line}");
     }
 }
 
@@ -1140,14 +1180,16 @@ fn print_flags_sarif(
     let mut rules = vec![serde_json::json!({
         "id": "fallow/feature-flag",
         "shortDescription": { "text": "Feature flag pattern detected" },
-        "helpUri": "https://fallow.tools/docs/cli/flags/",
+        "helpUri": crate::explain::rule_by_id("fallow/feature-flag").map(crate::explain::rule_docs_url),
         "defaultConfiguration": { "level": "note" },
     })];
 
+    let mut sources = fallow_output::SarifSourceSnippetCache::with_root(&config.root);
     let mut results: Vec<serde_json::Value> = flags
         .iter()
         .map(|f| {
-            let path = crate::report::normalize_uri(&relative_path(f, &config.root));
+            let column = sources.start_column(&f.path, f.line, f.col);
+            let path = fallow_output::encode_sarif_uri(&relative_path(f, &config.root));
             let mut msg = format!("Feature flag '{}' ({})", f.flag_name, kind_label(f));
             if !f.guarded_dead_exports.is_empty() {
                 use std::fmt::Write;
@@ -1165,7 +1207,7 @@ fn print_flags_sarif(
                 "locations": [{
                     "physicalLocation": {
                         "artifactLocation": { "uri": path },
-                        "region": { "startLine": f.line, "startColumn": f.col + 1 },
+                        "region": { "startLine": f.line, "startColumn": column },
                     }
                 }],
             })
@@ -1174,7 +1216,10 @@ fn print_flags_sarif(
 
     if let Some(report) = retirement {
         rules.push(crate::flags_retirement_formats::sarif_rule());
-        results.extend(crate::flags_retirement_formats::sarif_results(report));
+        results.extend(crate::flags_retirement_formats::sarif_results(
+            report,
+            &mut sources,
+        ));
     }
 
     let sarif = serde_json::json!({
@@ -1192,15 +1237,10 @@ fn print_flags_sarif(
             "results": results,
         }]
     });
-    println!(
+    outln!(
         "{}",
         serde_json::to_string_pretty(&sarif).expect("JSON serialization should not fail")
     );
-}
-
-/// Escape backticks in a string for safe embedding in markdown code spans.
-fn escape_backticks(s: &str) -> String {
-    s.replace('`', "\\`")
 }
 
 /// Markdown output for `fallow flags` (PR comments).
@@ -1211,21 +1251,21 @@ fn print_flags_markdown(
 ) {
     print_flags_markdown_sites(flags, config);
     if let Some(report) = retirement {
-        println!();
-        print!(
-            "{}",
-            crate::flags_retirement_formats::markdown_section(report)
-        );
+        outln!();
+        let section = crate::flags_retirement_formats::markdown_section(report);
+        outln!("{}", section.strip_suffix('\n').unwrap_or(&section));
     }
 }
 
 fn print_flags_markdown_sites(flags: &[FeatureFlag], config: &ResolvedConfig) {
+    use fallow_output::{markdown_table_code_span, markdown_table_text};
+
     if flags.is_empty() {
-        println!("## Feature flags: no flags detected");
+        outln!("## Feature flags: no flags detected");
         return;
     }
 
-    println!("## Feature flags: {} found\n", flags.len());
+    outln!("## Feature flags: {} found\n", flags.len());
 
     let dead_flags: Vec<&FeatureFlag> = flags
         .iter()
@@ -1233,36 +1273,44 @@ fn print_flags_markdown_sites(flags: &[FeatureFlag], config: &ResolvedConfig) {
         .collect();
 
     if !dead_flags.is_empty() {
-        println!("### Flags guarding dead code ({})\n", dead_flags.len());
-        println!("| File | Line | Flag | Dead exports |");
-        println!("|------|------|------|-------------|");
+        outln!("### Flags guarding dead code ({})\n", dead_flags.len());
+        outln!("| File | Line | Flag | Dead exports |");
+        outln!("|------|------|------|-------------|");
         for f in &dead_flags {
-            let path = escape_backticks(&relative_path(f, &config.root));
-            let name = escape_backticks(&f.flag_name);
-            println!(
-                "| `{path}` | {} | `{name}` | `{}` |",
+            let path = markdown_table_code_span(&relative_path(f, &config.root));
+            let name = markdown_table_code_span(&f.flag_name);
+            let dead_exports: Vec<String> = f
+                .guarded_dead_exports
+                .iter()
+                .map(|export| markdown_table_code_span(export))
+                .collect();
+            outln!(
+                "| {path} | {} | {name} | {} |",
                 f.line,
-                f.guarded_dead_exports.join("`, `")
+                dead_exports.join(", ")
             );
         }
-        println!();
+        outln!();
     }
 
-    println!("### Feature flags ({})\n", flags.len());
-    println!("| File | Line | Flag | Kind |");
-    println!("|------|------|------|------|");
+    outln!("### Feature flags ({})\n", flags.len());
+    outln!("| File | Line | Flag | Kind |");
+    outln!("|------|------|------|------|");
     for f in flags {
-        let path = escape_backticks(&relative_path(f, &config.root));
-        let name = escape_backticks(&f.flag_name);
+        let path = markdown_table_code_span(&relative_path(f, &config.root));
+        let name = markdown_table_code_span(&f.flag_name);
         let kind = match f.kind {
             FlagKind::EnvironmentVariable => "env".to_string(),
-            FlagKind::SdkCall => f
-                .sdk_name
-                .as_ref()
-                .map_or_else(|| "SDK".to_string(), |sdk| format!("SDK: {sdk}")),
+            FlagKind::SdkCall => {
+                reported_sdk_name(f).map_or_else(|| "SDK".to_string(), |sdk| format!("SDK: {sdk}"))
+            }
             FlagKind::ConfigObject => "config".to_string(),
         };
-        println!("| `{path}` | {} | `{name}` | {kind} |", f.line);
+        outln!(
+            "| {path} | {} | {name} | {} |",
+            f.line,
+            markdown_table_text(&kind)
+        );
     }
 }
 
@@ -1276,10 +1324,11 @@ fn print_flags_codeclimate(
     config: &ResolvedConfig,
     retirement: Option<&FlagRetirementReport>,
 ) {
+    let mut previous = None;
     let mut issues: Vec<serde_json::Value> = flags
         .iter()
         .map(|f| {
-            let path = crate::report::normalize_uri(&relative_path(f, &config.root));
+            let path = fallow_output::normalize_uri(&relative_path(f, &config.root));
             let mut description = format!(
                 "Feature flag '{}' detected ({})",
                 f.flag_name,
@@ -1293,12 +1342,19 @@ fn print_flags_codeclimate(
                     f.guarded_dead_exports.len()
                 );
             }
-            let fingerprint = codeclimate_fingerprint_hash(&[
+            let line_fingerprint = codeclimate_fingerprint_hash(&[
                 "feature-flag",
                 &path,
                 &f.line.to_string(),
                 &f.flag_name,
             ]);
+            // The first read keeps the existing CodeClimate identity for this line.
+            let key = (&f.path, f.line, &f.flag_name);
+            let fingerprint = if previous.replace(key) == Some(key) {
+                codeclimate_fingerprint_hash(&[&line_fingerprint, &f.col.to_string()])
+            } else {
+                line_fingerprint
+            };
             serde_json::json!({
                 "type": "issue",
                 "check_name": "fallow/feature-flag",
@@ -1314,10 +1370,12 @@ fn print_flags_codeclimate(
         })
         .collect();
     if let Some(report) = retirement {
-        issues.extend(crate::flags_retirement_formats::codeclimate_issues(report));
+        issues.extend(crate::flags_retirement_formats::codeclimate_findings(
+            report,
+        ));
     }
 
-    println!(
+    outln!(
         "{}",
         serde_json::to_string_pretty(&issues).expect("JSON serialization should not fail")
     );
@@ -1325,6 +1383,7 @@ fn print_flags_codeclimate(
 
 /// Everything the JSON renderer needs.
 struct FlagsJsonInput<'a> {
+    failed: bool,
     flags: &'a [FeatureFlag],
     config: &'a ResolvedConfig,
     elapsed: std::time::Duration,
@@ -1340,6 +1399,7 @@ struct FlagsJsonInput<'a> {
 )]
 fn print_flags_json(input: FlagsJsonInput<'_>, json_style: crate::json_style::JsonStyle) {
     let FlagsJsonInput {
+        failed,
         flags,
         config,
         elapsed,
@@ -1362,16 +1422,19 @@ fn print_flags_json(input: FlagsJsonInput<'_>, json_style: crate::json_style::Js
             meta: explain.then(fallow_output::feature_flags_meta),
             retirement,
         });
-    let output = fallow_output::serialize_feature_flags_json_output(
+    let mut output = fallow_output::serialize_feature_flags_json_output(
         output,
         crate::output_runtime::telemetry_analysis_run_id().as_deref(),
     )
     .expect("JSON serialization should not fail");
+    if failed {
+        output["exit_code"] = fallow_output::exit_code::EXIT_GATE_FAILED.into();
+    }
 
-    println!(
+    outln!(
         "{}",
         json_style
-            .serialize(&output)
+            .serialize_report(output)
             .expect("JSON serialization should not fail")
     );
 }
@@ -1382,9 +1445,6 @@ mod tests {
     use crate::exit_codes::exit_invalid_input;
     use fallow_types::results::FlagConfidence;
     use std::path::PathBuf;
-
-    /// No explicit `--config`; static so the `&Option<PathBuf>` field borrows it.
-    const NO_CONFIG: Option<PathBuf> = None;
 
     fn flags_fixture_root() -> PathBuf {
         std::path::PathBuf::from(
@@ -1413,14 +1473,15 @@ mod tests {
     fn flags_opts(root: &Path, output: OutputFormat) -> FlagsOptions<'_> {
         FlagsOptions {
             root,
-            config_path: &NO_CONFIG,
             output,
             json_style: crate::json_style::JsonStyle::Compact,
             no_cache: true,
-            threads: 1,
             quiet: true,
-            allow_remote_extends: false,
-            production: false,
+            run: crate::cli_production::DeadCodeRun::resolved(crate::cli_production::test_run(
+                root,
+                fallow_config::CommandKind::Flags,
+                output,
+            )),
             workspace: None,
             changed_workspaces: None,
             changed_since: None,
@@ -1430,6 +1491,7 @@ mod tests {
             regression: RegressionOpts {
                 fail_on_regression: false,
                 tolerance: crate::regression::Tolerance::Absolute(0),
+                args: crate::regression::RegressionArgs::default(),
                 regression_baseline_file: None,
                 save_target: SaveRegressionTarget::None,
                 scoped: false,
@@ -1438,28 +1500,6 @@ mod tests {
             },
             regression_flag: None,
         }
-    }
-
-    #[test]
-    fn escape_backticks_escapes_only_backticks() {
-        assert_eq!(escape_backticks("a`b`c"), "a\\`b\\`c");
-        assert_eq!(escape_backticks("no ticks"), "no ticks");
-    }
-
-    #[test]
-    fn kind_label_covers_all_kinds() {
-        assert_eq!(
-            kind_label(&flag(FlagKind::EnvironmentVariable, "X", "a.ts")),
-            "environment variable"
-        );
-        assert_eq!(
-            kind_label(&flag(FlagKind::SdkCall, "X", "a.ts")),
-            "SDK call"
-        );
-        assert_eq!(
-            kind_label(&flag(FlagKind::ConfigObject, "X", "a.ts")),
-            "config object"
-        );
     }
 
     #[test]

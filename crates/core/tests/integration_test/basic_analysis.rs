@@ -4,7 +4,7 @@ use super::common::{create_config, fixture_path};
 fn basic_project_detects_unused_files() {
     let root = fixture_path("basic-project");
     let config = create_config(root);
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    let results = crate::run(&config).expect("analysis should succeed");
 
     let unused_file_names: Vec<String> = results
         .unused_files
@@ -29,7 +29,7 @@ fn basic_project_detects_unused_files() {
 fn basic_project_detects_unused_exports() {
     let root = fixture_path("basic-project");
     let config = create_config(root);
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    let results = crate::run(&config).expect("analysis should succeed");
 
     let unused_export_names: Vec<&str> = results
         .unused_exports
@@ -55,7 +55,7 @@ fn basic_project_detects_unused_exports() {
 fn basic_project_detects_unused_types() {
     let root = fixture_path("basic-project");
     let config = create_config(root);
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    let results = crate::run(&config).expect("analysis should succeed");
 
     let unused_type_names: Vec<&str> = results
         .unused_types
@@ -81,7 +81,7 @@ fn basic_project_detects_unused_types() {
 fn basic_project_detects_unused_dependencies() {
     let root = fixture_path("basic-project");
     let config = create_config(root);
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    let results = crate::run(&config).expect("analysis should succeed");
 
     let unused_dep_names: Vec<&str> = results
         .unused_dependencies
@@ -96,20 +96,10 @@ fn basic_project_detects_unused_dependencies() {
 }
 
 #[test]
-fn analysis_returns_correct_total_count() {
-    let root = fixture_path("basic-project");
-    let config = create_config(root);
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
-
-    assert!(results.has_issues(), "basic-project should have issues");
-    assert!(results.total_issues() > 0, "total_issues should be > 0");
-}
-
-#[test]
 fn cjs_project_detects_orphan() {
     let root = fixture_path("cjs-project");
     let config = create_config(root);
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    let results = crate::run(&config).expect("analysis should succeed");
 
     let unused_file_names: Vec<String> = results
         .unused_files
@@ -134,7 +124,7 @@ fn cjs_project_detects_orphan() {
 fn namespace_import_makes_all_exports_used() {
     let root = fixture_path("namespace-imports");
     let config = create_config(root);
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    let results = crate::run(&config).expect("analysis should succeed");
 
     let unused_export_names: Vec<&str> = results
         .unused_exports
@@ -160,7 +150,7 @@ fn namespace_import_makes_all_exports_used() {
 fn namespace_import_used_through_object_alias_and_star_barrel() {
     let root = fixture_path("issue-269-namespace-object-alias");
     let config = create_config(root);
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    let results = crate::run(&config).expect("analysis should succeed");
 
     let unused_export_names: Vec<&str> = results
         .unused_exports
@@ -182,7 +172,7 @@ fn namespace_import_used_through_object_alias_and_star_barrel() {
 fn namespace_import_used_through_object_alias_across_workspace_packages() {
     let root = fixture_path("issue-303-namespace-object-alias-cross-package");
     let config = create_config(root);
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    let results = crate::run(&config).expect("analysis should succeed");
 
     let unused_export_names: Vec<&str> = results
         .unused_exports
@@ -204,7 +194,7 @@ fn namespace_import_used_through_object_alias_across_workspace_packages() {
 fn namespace_import_used_through_object_alias_across_packages_via_star_barrel() {
     let root = fixture_path("issue-303-namespace-object-alias-star-barrel");
     let config = create_config(root);
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    let results = crate::run(&config).expect("analysis should succeed");
 
     let unused_export_names: Vec<&str> = results
         .unused_exports
@@ -226,7 +216,7 @@ fn namespace_import_used_through_object_alias_across_packages_via_star_barrel() 
 fn namespace_import_used_through_object_alias_across_multi_hop_barrel_chain() {
     let root = fixture_path("issue-310-namespace-object-alias-multi-hop-barrel");
     let config = create_config(root);
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    let results = crate::run(&config).expect("analysis should succeed");
 
     let unused_export_names: Vec<&str> = results
         .unused_exports
@@ -248,7 +238,7 @@ fn namespace_import_used_through_object_alias_across_multi_hop_barrel_chain() {
 fn namespace_re_export_via_named_import_credits_target_members() {
     let root = fixture_path("issue-324-namespace-re-export");
     let config = create_config(root);
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    let results = crate::run(&config).expect("analysis should succeed");
 
     let unused_export_names: Vec<&str> = results
         .unused_exports
@@ -296,7 +286,7 @@ fn namespace_re_export_via_named_import_credits_target_members() {
 fn namespace_object_alias_chains_through_namespace_re_export_target() {
     let root = fixture_path("issue-328-namespace-object-alias-through-ns-re-export");
     let config = create_config(root);
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    let results = crate::run(&config).expect("analysis should succeed");
 
     let unused_export_names: Vec<&str> = results
         .unused_exports
@@ -346,7 +336,7 @@ fn namespace_object_alias_chains_through_namespace_re_export_target() {
 fn namespace_export_members_not_reported_as_unused() {
     let root = fixture_path("namespace-exports");
     let config = create_config(root);
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    let results = crate::run(&config).expect("analysis should succeed");
 
     assert!(
         results.unused_exports.is_empty(),
@@ -373,7 +363,7 @@ fn namespace_export_members_not_reported_as_unused() {
 fn duplicate_exports_detected() {
     let root = fixture_path("duplicate-exports");
     let config = create_config(root);
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    let results = crate::run(&config).expect("analysis should succeed");
 
     let dup_names: Vec<&str> = results
         .duplicate_exports
@@ -397,7 +387,7 @@ fn duplicate_exports_detected() {
 fn duplicate_export_overlay_is_not_flagged_but_wrapper_is() {
     let root = fixture_path("duplicate-export-adapter-wrapper");
     let config = create_config(root);
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    let results = crate::run(&config).expect("analysis should succeed");
 
     let mut dup_names: Vec<&str> = results
         .duplicate_exports
@@ -419,7 +409,7 @@ fn duplicate_export_overlay_is_not_flagged_but_wrapper_is() {
 fn duplicate_export_aliased_import_wrapper_is_flagged() {
     let root = fixture_path("duplicate-export-aliased-wrapper");
     let config = create_config(root.clone());
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    let results = crate::run(&config).expect("analysis should succeed");
 
     let groups: Vec<(&str, Vec<String>)> = results
         .duplicate_exports
@@ -455,7 +445,7 @@ fn duplicate_export_aliased_import_wrapper_is_flagged() {
 fn default_export_flagged_when_not_imported() {
     let root = fixture_path("default-export");
     let config = create_config(root);
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    let results = crate::run(&config).expect("analysis should succeed");
 
     let unused_file_names: Vec<String> = results
         .unused_files
@@ -480,7 +470,7 @@ fn default_export_flagged_when_not_imported() {
 fn default_export_flagged_when_only_named_imported() {
     let root = fixture_path("default-export");
     let config = create_config(root);
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    let results = crate::run(&config).expect("analysis should succeed");
 
     let unused_export_entries: Vec<(&str, String)> = results
         .unused_exports
@@ -518,7 +508,7 @@ fn default_export_flagged_when_only_named_imported() {
 fn side_effect_import_makes_file_reachable() {
     let root = fixture_path("side-effect-imports");
     let config = create_config(root);
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    let results = crate::run(&config).expect("analysis should succeed");
 
     let unused_file_names: Vec<String> = results
         .unused_files
@@ -572,7 +562,7 @@ fn circular_import_does_not_crash() {
     .unwrap();
 
     let config = create_config(temp_dir);
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    let results = crate::run(&config).expect("analysis should succeed");
     assert!(
         !results.circular_dependencies.is_empty(),
         "should detect circular dependency between a.ts and b.ts"
@@ -640,7 +630,7 @@ fn circular_import_next_line_suppression_hides_cycle() {
     .unwrap();
 
     let config = create_config(temp_dir);
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    let results = crate::run(&config).expect("analysis should succeed");
     assert!(
         results.circular_dependencies.is_empty(),
         "line-level circular-dependency suppression should hide the cycle, got: {:?}",
@@ -650,5 +640,92 @@ fn circular_import_next_line_suppression_hides_cycle() {
         results.stale_suppressions.is_empty(),
         "consumed circular-dependency suppressions should not be stale, got: {:?}",
         results.stale_suppressions
+    );
+}
+
+#[test]
+fn value_imports_credit_export_declare_value_declarations() {
+    let tmp = tempfile::tempdir().expect("temp dir");
+    let root = tmp.path();
+    std::fs::create_dir_all(root.join("src")).expect("src dir");
+    std::fs::write(
+        root.join("package.json"),
+        r#"{"name": "ambient-values", "private": true, "main": "src/main.ts"}"#,
+    )
+    .expect("package.json");
+    std::fs::write(
+        root.join("src/lib.ts"),
+        "export declare function usedFn(): void;\n\
+         export declare const usedConst: number;\n\
+         export declare class UsedClass {}\n\
+         export declare enum UsedEnum { A }\n\
+         export declare class TypeImportedClass {}\n\
+         export declare enum TypeImportedEnum { A }\n\
+         export declare function unusedFn(): void;\n\
+         export declare const unusedConst: number;\n\
+         export declare type UnusedAlias = string;\n\
+         export declare interface UnusedShape { id: number }\n",
+    )
+    .expect("lib.ts");
+    std::fs::write(
+        root.join("src/types.d.ts"),
+        "export declare function usedDtsDeclare(): void;\n\
+         export function usedDtsBare(): void;\n\
+         export declare const unusedDtsDeclare: number;\n\
+         export const unusedDtsBare: number;\n\
+         export interface UnusedDtsInterface { ok: boolean }\n",
+    )
+    .expect("types.d.ts");
+    std::fs::write(
+        root.join("src/main.ts"),
+        "import {\n\
+             usedFn,\n\
+             usedConst,\n\
+             UsedClass,\n\
+             UsedEnum,\n\
+             type TypeImportedClass,\n\
+             type TypeImportedEnum,\n\
+         } from './lib';\n\
+         import { usedDtsDeclare, usedDtsBare } from './types';\n\
+         usedFn();\n\
+         usedDtsDeclare();\n\
+         usedDtsBare();\n\
+         const a: TypeImportedClass | undefined = undefined;\n\
+         const b: TypeImportedEnum | undefined = undefined;\n\
+         console.log(usedConst, new UsedClass(), UsedEnum.A, a, b);\n",
+    )
+    .expect("main.ts");
+
+    let mut config = create_config(root.to_path_buf());
+    config.force_include_entry_exports();
+    let results = crate::run(&config).expect("analysis should succeed");
+
+    let mut unused_exports: Vec<&str> = results
+        .unused_exports
+        .iter()
+        .map(|finding| finding.export.export_name.as_str())
+        .collect();
+    unused_exports.sort_unstable();
+    assert_eq!(
+        unused_exports,
+        [
+            "unusedConst",
+            "unusedDtsBare",
+            "unusedDtsDeclare",
+            "unusedFn",
+        ],
+        "used ambient values must be credited and unused ambient values must report as unused-export"
+    );
+
+    let mut unused_types: Vec<&str> = results
+        .unused_types
+        .iter()
+        .map(|finding| finding.export.export_name.as_str())
+        .collect();
+    unused_types.sort_unstable();
+    assert_eq!(
+        unused_types,
+        ["UnusedAlias", "UnusedDtsInterface", "UnusedShape"],
+        "ambient type declarations must stay in unused-type"
     );
 }

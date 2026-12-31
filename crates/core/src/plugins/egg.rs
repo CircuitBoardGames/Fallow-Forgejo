@@ -22,6 +22,7 @@ use oxc_ast::ast::{Expression, ObjectProperty, PropertyKey};
 use oxc_ast_visit::{Visit, walk};
 
 use super::{PathRule, Plugin, PluginResult, config_parser};
+use crate::discover::project_read;
 
 const SOURCE_EXTENSION_LIST: &[&str] = &["js", "cjs", "mjs", "ts", "cts", "mts"];
 
@@ -128,10 +129,16 @@ impl Plugin for EggPlugin {
         pkg: &fallow_config::PackageJson,
         _root: &Path,
     ) -> Vec<String> {
-        pkg.egg.as_ref().map(egg_block_packages).unwrap_or_default()
+        pkg.egg.as_ref().map_or_default(egg_block_packages)
     }
 
-    fn resolve_config(&self, config_path: &Path, source: &str, root: &Path) -> PluginResult {
+    fn resolve_config(
+        &self,
+        ast: &config_parser::ParsedConfigAst<'_, '_>,
+        root: &Path,
+    ) -> PluginResult {
+        let config_path = ast.path;
+
         let mut result = PluginResult::default();
         let Some(file_name) = config_path.file_name().and_then(OsStr::to_str) else {
             return result;
@@ -144,7 +151,7 @@ impl Plugin for EggPlugin {
         }
         let is_plugin_config = file_name.starts_with("plugin.");
         if is_plugin_config {
-            let packages = plugin_config_packages(source, config_path);
+            let packages = plugin_config_packages(ast);
             if !packages.is_empty() {
                 let owner = owning_manifest(unit_dir, root);
                 result
@@ -177,9 +184,11 @@ fn is_unit_marker(config_path: &Path, file_name: &str) -> bool {
     let Some(config_dir) = config_path.parent() else {
         return false;
     };
-    !["js", "cjs", "mjs", "ts", "cts", "mts"]
-        .iter()
-        .any(|ext| config_dir.join(format!("config.default.{ext}")).is_file())
+    !["js", "cjs", "mjs", "ts", "cts", "mts"].iter().any(|ext| {
+        crate::discover::project_read::is_probed_file_if_cached(
+            &config_dir.join(format!("config.default.{ext}")),
+        )
+    })
 }
 
 /// Seed the entries of the load unit at `unit_dir`, read its `package.json`,
@@ -188,7 +197,7 @@ fn resolve_load_unit(unit_dir: &Path, root: &Path, result: &mut PluginResult) {
     let Some(unit) = relative_dir(unit_dir, root) else {
         return;
     };
-    let egg = read_manifest(&unit_dir.join(PACKAGE_JSON))
+    let egg = read_manifest(root, &unit_dir.join(PACKAGE_JSON))
         .and_then(|manifest| manifest.get("egg").cloned());
     // The static entry patterns cover the unit at the package root, and the
     // package.json hooks credit its `egg` block and seed its modules.
@@ -196,9 +205,9 @@ fn resolve_load_unit(unit_dir: &Path, root: &Path, result: &mut PluginResult) {
         Vec::new()
     } else {
         let mut files = Vec::new();
-        collect_unit_files(unit_dir, &mut files);
+        collect_unit_files(unit_dir, root, &mut files);
         push_file_entries(&files, root, result);
-        egg.as_ref().map(egg_block_packages).unwrap_or_default()
+        egg.as_ref().map_or_default(egg_block_packages)
     };
     // Without `egg.framework`, `egg-bin` and `egg-scripts` start the unit with
     // the `egg` framework, so a CommonJS app never imports it.
@@ -219,12 +228,12 @@ fn resolve_load_unit(unit_dir: &Path, root: &Path, result: &mut PluginResult) {
 /// files with an `eggModule` key (`ModuleConfigUtil.readModuleReference`).
 fn resolve_unit_modules(unit_dir: &Path, root: &Path, result: &mut PluginResult) {
     let config_dir = unit_dir.join("config");
-    if let Some(modules) = read_manifest(&config_dir.join("module.json")) {
+    if let Some(modules) = read_manifest(root, &config_dir.join("module.json")) {
         resolve_module_json(&modules, &config_dir, unit_dir, root, result);
         return;
     }
     let mut module_dirs = Vec::new();
-    scan_module_dirs(unit_dir, 0, &mut module_dirs);
+    scan_module_dirs(unit_dir, root, 0, &mut module_dirs);
     for dir in module_dirs {
         push_module_files(&dir, root, result);
     }
@@ -265,18 +274,18 @@ fn resolve_module_json(
 /// `eggModule` object. The scan skips the directories that tegg skips
 /// (`node_modules`, hidden directories, `coverage`) and `test` directories,
 /// whose fixture apps are load units of their own.
-fn scan_module_dirs(dir: &Path, depth: usize, found: &mut Vec<PathBuf>) {
+fn scan_module_dirs(dir: &Path, root: &Path, depth: usize, found: &mut Vec<PathBuf>) {
     if depth > MODULE_SCAN_DEPTH {
         return;
     }
-    if read_manifest(&dir.join(PACKAGE_JSON)).is_some_and(|manifest| {
+    if read_manifest(root, &dir.join(PACKAGE_JSON)).is_some_and(|manifest| {
         manifest
             .get("eggModule")
             .is_some_and(serde_json::Value::is_object)
     }) {
         found.push(dir.to_path_buf());
     }
-    let Ok(entries) = std::fs::read_dir(dir) else {
+    let Some(entries) = project_read::read_project_dir(root, dir) else {
         return;
     };
     for entry in entries.flatten() {
@@ -293,7 +302,7 @@ fn scan_module_dirs(dir: &Path, depth: usize, found: &mut Vec<PathBuf>) {
         if name.starts_with('.') || matches!(name, "node_modules" | "coverage" | "test") {
             continue;
         }
-        scan_module_dirs(&entry.path(), depth + 1, found);
+        scan_module_dirs(&entry.path(), root, depth + 1, found);
     }
 }
 
@@ -303,7 +312,7 @@ fn scan_module_dirs(dir: &Path, depth: usize, found: &mut Vec<PathBuf>) {
 /// `test` and `coverage` directories.
 fn push_module_files(dir: &Path, root: &Path, result: &mut PluginResult) {
     let mut files = Vec::new();
-    walk_source_files(dir, 0, true, &mut files);
+    walk_source_files(dir, root, 0, true, &mut files);
     files.retain(|file| {
         file.file_name()
             .and_then(OsStr::to_str)
@@ -329,7 +338,7 @@ fn push_file_entries(files: &[PathBuf], root: &Path, result: &mut PluginResult) 
 
 /// Collect the files that the Egg loader loads from the load unit at
 /// `unit_dir`.
-fn collect_unit_files(unit_dir: &Path, files: &mut Vec<PathBuf>) {
+fn collect_unit_files(unit_dir: &Path, root: &Path, files: &mut Vec<PathBuf>) {
     let app_dir = unit_dir.join("app");
     let config_dir = unit_dir.join("config");
     let stems: [(&Path, &[&str]); 3] = [
@@ -338,7 +347,7 @@ fn collect_unit_files(unit_dir: &Path, files: &mut Vec<PathBuf>) {
         (&config_dir, &["config", "plugin"]),
     ];
     for (dir, allowed) in stems {
-        files.extend(list_source_files(dir).into_iter().filter(|file| {
+        files.extend(list_source_files(dir, root).into_iter().filter(|file| {
             file.file_name()
                 .and_then(OsStr::to_str)
                 .and_then(|name| name.split('.').next())
@@ -346,19 +355,19 @@ fn collect_unit_files(unit_dir: &Path, files: &mut Vec<PathBuf>) {
         }));
     }
     files.extend(
-        list_source_files(&app_dir.join("router"))
+        list_source_files(&app_dir.join("router"), root)
             .into_iter()
             .filter(|file| file.file_stem().is_some_and(|stem| stem == "index")),
     );
-    files.extend(list_source_files(&app_dir.join("extend")));
+    files.extend(list_source_files(&app_dir.join("extend"), root));
     for name in RECURSIVE_APP_DIRS {
-        walk_source_files(&app_dir.join(name), 0, false, files);
+        walk_source_files(&app_dir.join(name), root, 0, false, files);
     }
 }
 
 /// The source files directly inside `dir`, without declaration files.
-fn list_source_files(dir: &Path) -> Vec<PathBuf> {
-    let Ok(entries) = std::fs::read_dir(dir) else {
+fn list_source_files(dir: &Path, root: &Path) -> Vec<PathBuf> {
+    let Some(entries) = project_read::read_project_dir(root, dir) else {
         return Vec::new();
     };
     let mut files: Vec<PathBuf> = entries
@@ -374,12 +383,18 @@ fn list_source_files(dir: &Path) -> Vec<PathBuf> {
 /// Collect the source files below `dir`. The walk skips hidden directories
 /// and `node_modules`, and with `skip_tests` also `test` and `coverage`, as
 /// the tegg loader does.
-fn walk_source_files(dir: &Path, depth: usize, skip_tests: bool, files: &mut Vec<PathBuf>) {
+fn walk_source_files(
+    dir: &Path,
+    root: &Path,
+    depth: usize,
+    skip_tests: bool,
+    files: &mut Vec<PathBuf>,
+) {
     if depth > WALK_DEPTH {
         return;
     }
-    files.extend(list_source_files(dir));
-    let Ok(entries) = std::fs::read_dir(dir) else {
+    files.extend(list_source_files(dir, root));
+    let Some(entries) = project_read::read_project_dir(root, dir) else {
         return;
     };
     let mut dirs: Vec<PathBuf> = entries
@@ -396,7 +411,7 @@ fn walk_source_files(dir: &Path, depth: usize, skip_tests: bool, files: &mut Vec
         .collect();
     dirs.sort();
     for child in dirs {
-        walk_source_files(&child, depth + 1, skip_tests, files);
+        walk_source_files(&child, root, depth + 1, skip_tests, files);
     }
 }
 
@@ -456,7 +471,7 @@ fn owning_manifest(start_dir: &Path, root: &Path) -> PathBuf {
         }
         let manifest_path = dir.join(PACKAGE_JSON);
         if !is_in_fixture_dir(dir, root)
-            && let Some(manifest) = read_manifest(&manifest_path)
+            && let Some(manifest) = read_manifest(root, &manifest_path)
             && DEPENDENCY_SECTIONS
                 .iter()
                 .any(|section| manifest.get(*section).is_some())
@@ -481,16 +496,18 @@ fn is_in_fixture_dir(dir: &Path, root: &Path) -> bool {
     })
 }
 
-fn read_manifest(path: &Path) -> Option<serde_json::Value> {
-    let source = std::fs::read_to_string(path).ok()?;
+/// The JSON of the project file `path`, or `None` when it is missing, does
+/// not parse, or resolves outside the read scope of `root`.
+fn read_manifest(root: &Path, path: &Path) -> Option<serde_json::Value> {
+    let source = project_read::read_project_file(root, path)?;
     serde_json::from_str(&source).ok()
 }
 
 /// The package names that a `config/plugin.*` file assigns to a `package`
 /// key. The walk covers `exports.x = {...}`, `module.exports = {...}` and
 /// `export default {...}`, also with a `satisfies` or `as` wrapper.
-fn plugin_config_packages(source: &str, path: &Path) -> Vec<String> {
-    config_parser::extract_from_source(source, path, |program| {
+fn plugin_config_packages(ast: &config_parser::ParsedConfigAst<'_, '_>) -> Vec<String> {
+    ast.read(|program| {
         let mut collector = PackageValueCollector::default();
         collector.visit_program(program);
         Some(collector.packages)
@@ -507,7 +524,9 @@ impl<'a> Visit<'a> for PackageValueCollector {
     fn visit_object_property(&mut self, property: &ObjectProperty<'a>) {
         let is_package_key = match &property.key {
             PropertyKey::StaticIdentifier(identifier) => identifier.name == "package",
-            PropertyKey::StringLiteral(literal) => literal.value == "package",
+            PropertyKey::StaticStringLiteral(literal) | PropertyKey::StringLiteral(literal) => {
+                literal.value == "package"
+            }
             _ => false,
         };
         if is_package_key
@@ -528,7 +547,9 @@ mod tests {
     use super::*;
 
     fn packages(source: &str, file: &str) -> Vec<String> {
-        plugin_config_packages(source, Path::new(file))
+        config_parser::ParsedConfigAst::with(source, Path::new(file), |ast| {
+            plugin_config_packages(ast)
+        })
     }
 
     #[test]
@@ -717,6 +738,30 @@ mod tests {
         );
     }
 
+    /// A module manifest that links out of the project is not read, so its
+    /// directory seeds no module files.
+    #[test]
+    #[cfg(unix)]
+    fn a_module_manifest_that_links_out_of_the_project_is_not_read() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("project");
+        let outside = dir.path().join("elsewhere");
+        let raw = r#"{"name":"standalone","dependencies":{"@eggjs/tegg":"4"}}"#;
+        write(&root.join("package.json"), raw);
+        write(
+            &root.join("app/HelloService.ts"),
+            "export class HelloService {}",
+        );
+        write(
+            &outside.join("package.json"),
+            r#"{"eggModule":{"name":"app"}}"#,
+        );
+        std::os::unix::fs::symlink(outside.join("package.json"), root.join("app/package.json"))
+            .expect("link");
+        let pkg: fallow_config::PackageJson = serde_json::from_str(raw).expect("package json");
+        assert!(EggPlugin.resolve_package_json(&pkg, &root).is_empty());
+    }
+
     #[test]
     fn egg_plugin_exports_seed_the_plugin_unit() {
         let pkg: fallow_config::PackageJson = serde_json::from_str(
@@ -793,7 +838,7 @@ mod tests {
         let source = "module.exports = { redis: { enable: true, package: '@eggjs/redis' } };";
         write(&config, source);
 
-        let result = EggPlugin.resolve_config(&config, source, root);
+        let result = EggPlugin.resolve_fixture(&config, source, root);
         let owner = root.join("package.json");
         assert!(
             result
@@ -839,7 +884,7 @@ mod tests {
         let plugin = root.join("config/plugin.js");
         let source = "exports.tracer = { package: '@eggjs/tracer' };";
         write(&plugin, source);
-        let result = EggPlugin.resolve_config(&plugin, source, root);
+        let result = EggPlugin.resolve_fixture(&plugin, source, root);
         assert!(result.entry_patterns.is_empty());
         assert_eq!(
             result.package_referenced_dependencies,
@@ -847,7 +892,7 @@ mod tests {
         );
 
         let local = root.join("config/plugin.local.js");
-        let result = EggPlugin.resolve_config(&local, source, root);
+        let result = EggPlugin.resolve_fixture(&local, source, root);
         assert!(result.entry_patterns.is_empty());
         assert_eq!(result.package_referenced_dependencies.len(), 1);
     }
@@ -868,7 +913,7 @@ mod tests {
         let config = root.join("config/config.default.ts");
         write(&config, "export default {};");
         let owner = root.join("package.json");
-        let unit = EggPlugin.resolve_config(&config, "export default {};", root);
+        let unit = EggPlugin.resolve_fixture(&config, "export default {};", root);
         assert!(unit.entry_patterns.is_empty());
         assert_eq!(
             unit.package_referenced_dependencies,

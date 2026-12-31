@@ -5,8 +5,9 @@ use std::path::{Path, PathBuf};
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::Serialize;
 
-use crate::cache_rejection::CacheRejection;
-use crate::duplicates::{CloneInstance, RefactoringSuggestion};
+use crate::cache_rejection::{CacheRejection, GraphCacheSkip};
+use crate::duplication::{CloneInstance, RefactoringSuggestion};
+use crate::output_dead_code::ReachabilityCaveat;
 use crate::semantic::SemanticNamespace;
 use crate::serde_path;
 use crate::trace_chain::StarExportAmbiguity;
@@ -42,7 +43,9 @@ pub struct ExportTrace {
     pub file_reachable: bool,
     /// Whether the file is an entry point.
     pub is_entry_point: bool,
-    /// Whether the export is considered used.
+    /// Whether the export is considered used. With type-aware analysis, a
+    /// checker-backed read in a reachable file also sets it, and then
+    /// `direct_references` can be empty. `reason` names that source.
     pub is_used: bool,
     /// Files that reference this export directly.
     pub direct_references: Vec<ExportReference>,
@@ -64,19 +67,43 @@ pub struct ExportTrace {
     /// plugin credits the export.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub plugin_credits: Vec<PluginExportCredit>,
+    /// The JSDoc visibility tag that keeps an export with no consumer out
+    /// of `unused-export`: `public`, `internal`, `alpha` or `beta`. The
+    /// `keepExportTags` config key selects the tags that do this. Absent
+    /// when the export is used, or when no kept tag is on it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kept_by_tag: Option<String>,
+    /// Why `unused-type` does not report a type that no file imports: the
+    /// signature of a live export of the same file uses the type. When it is
+    /// present, `is_used` stays `false`, but the export must not be removed.
+    /// Absent when the export is used, or when nothing keeps it for this
+    /// reason.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kept_by_signature: Option<SignatureBacking>,
     /// Human-readable reason summary.
     pub reason: String,
     /// Exact checker-backed references when type-aware tracing is enabled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub semantic: Option<crate::semantic::SemanticSymbolTrace>,
+    /// Limits on a verdict of no use. A known use does not prove that the trace lists every reference.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reachability_caveats: Vec<ReachabilityCaveat>,
+    /// Up to 20 project-relative paths that the analysis did not read in full.
+    #[serde(
+        default,
+        serialize_with = "serde_path::serialize_vec",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub unread_sources: Vec<PathBuf>,
 }
 
-/// Result of tracing a class / enum / store MEMBER: the `--trace FILE:NAME`
+/// Result of tracing a class / enum / store member: the `--trace FILE:NAME`
 /// fallback when `NAME` is not a top-level export but a member declared on one
 /// (issue #1744). The trace runs on the module graph only, so it reports the
-/// OWNING export's reachability and usage (the gating precondition for
-/// member-level crediting) plus a pointer to the right `--unused-*-members`
-/// command, rather than per-member crediting provenance.
+/// owning export's reachability and usage (the gating precondition for
+/// member-level crediting) plus a pointer to the right
+/// `--only-rules` command (for example with `unused-class-member`), rather than
+/// per-member crediting provenance.
 #[derive(Debug, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ClassMemberTrace {
@@ -119,6 +146,16 @@ pub struct ClassMemberTrace {
     /// Exact checker-backed member references when type-aware tracing is enabled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub semantic: Option<crate::semantic::SemanticSymbolTrace>,
+    /// Limits on this answer. A complete answer omits this field.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reachability_caveats: Vec<ReachabilityCaveat>,
+    /// Up to 20 project-relative paths that the analysis did not read in full.
+    #[serde(
+        default,
+        serialize_with = "serde_path::serialize_vec",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub unread_sources: Vec<PathBuf>,
 }
 
 /// A direct reference to an export.
@@ -267,6 +304,39 @@ pub struct FileTrace {
     /// exposes the file (issue #2796).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sources: Vec<TraceSource>,
+    /// Limits on this answer. A complete answer omits this field.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reachability_caveats: Vec<ReachabilityCaveat>,
+    /// Up to 20 project-relative paths that the analysis did not read in full.
+    #[serde(
+        default,
+        serialize_with = "serde_path::serialize_vec",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub unread_sources: Vec<PathBuf>,
+}
+
+/// Sources whose imports the analysis could miss.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UnreadSources {
+    /// Sorted paths from the project root. A path can name a directory.
+    pub paths: Vec<PathBuf>,
+    /// An unseen import can change which files an entry point reaches.
+    pub graph_incomplete: bool,
+}
+
+impl UnreadSources {
+    /// Maximum number of paths in a trace.
+    pub const SAMPLE_LIMIT: usize = 20;
+
+    pub(crate) fn merge(&mut self, other: Self) {
+        self.graph_incomplete |= other.graph_incomplete;
+        if !other.paths.is_empty() {
+            self.paths.extend(other.paths);
+            self.paths.sort_unstable();
+            self.paths.dedup();
+        }
+    }
 }
 
 /// Which configs name which files and which dependency names, collected by one
@@ -276,13 +346,17 @@ pub struct FileTrace {
 /// produced it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TraceProvenance {
+    unread_sources: UnreadSources,
     /// Root-relative file path and the config that names it.
     files: Vec<(PathBuf, TraceSource)>,
     /// Dependency name and the config that names it.
     dependencies: Vec<(String, TraceSource)>,
     /// Dependency name and why the unused devDependency check credits it as
     /// tooling.
-    tooling_credits: Vec<(String, ToolingCredit)>,
+    tooling_credits: FxHashMap<String, ToolingCredit>,
+    /// Dependency name and an active plugin that lists it as tooling, for
+    /// each plugin that found no evidence that the project uses its tool.
+    uncredited_tooling: Vec<(String, String)>,
     /// Root-relative file path and an export name that a framework plugin
     /// reads as configuration, such as the Next.js `dynamic` segment option.
     config_exports: FxHashMap<PathBuf, FxHashSet<String>>,
@@ -295,6 +369,9 @@ pub struct TraceProvenance {
     /// The packages that start the peer-dependency closure in addition to the
     /// imported packages.
     peer_seeds: PeerClosureSeeds,
+    /// Root-relative file path, type export name, and why `unused-type` does
+    /// not report the type although no file imports it.
+    signature_backing: FxHashMap<PathBuf, FxHashMap<String, SignatureBacking>>,
 }
 
 /// The packages that start a peer-dependency closure although no file
@@ -339,6 +416,43 @@ impl PeerClosureSeeds {
 }
 
 impl TraceProvenance {
+    /// Record the type exports that `unused-type` keeps because a same-file
+    /// signature uses them. `root` makes each path root-relative.
+    pub fn push_signature_backed_types(
+        &mut self,
+        root: &Path,
+        types: impl IntoIterator<Item = SignatureBackedType>,
+    ) {
+        let relative = |path: &Path| path.strip_prefix(root).unwrap_or(path).to_path_buf();
+        for kept in types {
+            let reason = match kept.backing.reason {
+                SignatureBackingReason::DeclarationEmit { config } => {
+                    SignatureBackingReason::DeclarationEmit {
+                        config: relative(&config),
+                    }
+                }
+                reason @ SignatureBackingReason::PrivateTypeLeak => reason,
+            };
+            self.signature_backing
+                .entry(relative(&kept.path))
+                .or_default()
+                .insert(
+                    kept.export_name,
+                    SignatureBacking {
+                        backers: kept.backing.backers,
+                        reason,
+                    },
+                );
+        }
+    }
+
+    /// Why `unused-type` keeps the type export `name` of the root-relative
+    /// `file`, when a same-file signature keeps it.
+    #[must_use]
+    pub fn signature_backing(&self, file: &Path, name: &str) -> Option<&SignatureBacking> {
+        self.signature_backing.get(file)?.get(name)
+    }
+
     /// Record that a framework plugin reads the export `name` of the
     /// root-relative `file` as configuration.
     pub fn push_config_export(&mut self, file: PathBuf, name: String) {
@@ -446,18 +560,52 @@ impl TraceProvenance {
     /// Record why the dependency `name` is credited as tooling. The first
     /// credit recorded for a name wins.
     pub fn push_tooling_credit(&mut self, name: String, credit: ToolingCredit) {
-        if !self.tooling_credits.iter().any(|(known, _)| *known == name) {
-            self.tooling_credits.push((name, credit));
+        self.tooling_credits.entry(name).or_insert(credit);
+    }
+
+    /// Collect unread sources, signature types and dependency credits from the analysis.
+    pub fn take_analysis_facts(
+        &mut self,
+        root: &Path,
+        results: &mut crate::results::AnalysisResults,
+    ) {
+        self.unread_sources = std::mem::take(&mut results.unread_sources);
+        self.push_signature_backed_types(root, std::mem::take(&mut results.signature_backed_types));
+        // The unused-dependency check also seeds the peer-dependency closure
+        // with these names, as with every plugin-referenced name.
+        for (name, credit) in std::mem::take(&mut results.analysis_dependency_credits) {
+            self.peer_seeds.shared.insert(name.clone());
+            self.push_tooling_credit(name, credit);
         }
+    }
+
+    /// Record that the active `plugin` lists the dependency `name` as
+    /// tooling, but found no evidence that the project uses its tool.
+    pub fn push_uncredited_tooling(&mut self, name: String, plugin: String) {
+        if !self
+            .uncredited_tooling
+            .iter()
+            .any(|(known, known_plugin)| *known == name && *known_plugin == plugin)
+        {
+            self.uncredited_tooling.push((name, plugin));
+        }
+    }
+
+    /// The active plugins that list the dependency `name` as tooling without
+    /// evidence of use, in record order.
+    #[must_use]
+    pub fn uncredited_tooling(&self, name: &str) -> Vec<String> {
+        self.uncredited_tooling
+            .iter()
+            .filter(|(known, _)| known == name)
+            .map(|(_, plugin)| plugin.clone())
+            .collect()
     }
 
     /// Why the dependency `name` is credited as tooling, if it is.
     #[must_use]
     pub fn tooling_credit(&self, name: &str) -> Option<ToolingCredit> {
-        self.tooling_credits
-            .iter()
-            .find(|(known, _)| known == name)
-            .map(|(_, credit)| credit.clone())
+        self.tooling_credits.get(name).cloned()
     }
 
     /// Set the packages that start the peer-dependency closure in addition to
@@ -476,7 +624,7 @@ impl TraceProvenance {
     }
 }
 
-/// Why the unused devDependency check counts a dependency as used tooling
+/// Why the unused-dependency check counts a dependency as used tooling
 /// although no source file imports it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -484,14 +632,31 @@ pub struct ToolingCredit {
     /// The evidence: `plugin-config` when the plugin that declares the
     /// dependency found its own config file, `plugin-reference` when a
     /// package.json script, a CI workflow or a git hook runs one of that
-    /// plugin's packages, `ambient-types` for a type package that declares
-    /// globals, `types-target` when the project declares or imports the
+    /// plugin's packages, `plugin-dependency` when a manifest lists the
+    /// tooling of an active plugin in `dependencies`, `implicit-dependency`
+    /// for a name such as `react-dom` or an `@types/` package that the check
+    /// never reports in `dependencies` or `optionalDependencies`,
+    /// `ambient-types` for a type package that declares globals,
+    /// `types-target` when the project declares or imports the
     /// package that a `@types/` package types, `types-config` when a config
     /// file, such as a tsconfig `types` entry, names the type package,
     /// `known-tooling` for a library from the tooling catalogue,
     /// `known-tooling-config` when a command-line tool from the catalogue has
-    /// its own config file, and `own-peer` when the same manifest lists the
-    /// devDependency in `peerDependencies`. The set is open.
+    /// its own config file, `own-peer` when the same manifest lists the
+    /// devDependency in `peerDependencies`, `virtual-module-import` when
+    /// a source file imports a virtual module that the package provides, such
+    /// as the SvelteKit `$app/state`, `jsx-runtime` when a file with JSX
+    /// and no runtime pragma uses the automatic JSX runtime,
+    /// `component-runtime` when a reachable `.vue` or `.svelte` component file
+    /// compiles against its framework runtime package,
+    /// `config-reference` when a config or a package.json key that an active
+    /// plugin reads names the package, `platform-binary` for a platform binary
+    /// package such as `@esbuild/darwin-arm64` in `optionalDependencies`,
+    /// `workspace-link` for a root `link:` or `file:` entry that is the only
+    /// declaration of a workspace, `iconify-icons` for an Iconify icon set
+    /// that a source file uses by icon name, and `inline-loader` for a loader
+    /// that an inline loader request such as `raw-loader!./file.txt` names.
+    /// The set is open.
     pub reason: String,
     /// The plugin that declares the dependency as tooling.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -499,7 +664,16 @@ pub struct ToolingCredit {
     /// The config file found, relative to the project root, for
     /// `plugin-config` and `known-tooling-config`. A `package.json` path when
     /// the config is a package.json key. For `own-peer`, the manifest that
-    /// lists the dependency.
+    /// lists the dependency. For `plugin-dependency`, the first manifest,
+    /// root first, that lists the dependency in `dependencies`. For
+    /// `implicit-dependency`, the first manifest, root first, that lists it
+    /// in `dependencies` or `optionalDependencies`. For
+    /// `virtual-module-import`, the first source file in path order that
+    /// imports one of the virtual modules. For `jsx-runtime`, the config or
+    /// manifest file that selects the automatic JSX runtime. For
+    /// `config-reference`, the config or package.json that names the package,
+    /// when known. For `platform-binary`, the first manifest, root first,
+    /// that lists the package. For `workspace-link`, the root `package.json`.
     #[serde(
         serialize_with = "serde_path::serialize_option",
         default,
@@ -508,7 +682,13 @@ pub struct ToolingCredit {
     pub config: Option<PathBuf>,
     /// The package that a script, CI workflow or git hook runs, for
     /// `plugin-reference`, or the package that a `@types/` package types,
-    /// for `types-target`.
+    /// for `types-target`. For `virtual-module-import`, the imported
+    /// specifier. For `jsx-runtime`, the first JSX file in path order that
+    /// uses the automatic runtime. For `component-runtime`, the first
+    /// reachable component file in path order that relies on the framework
+    /// runtime. For `config-reference`, the package that
+    /// the config needs, when the traced package is another package that
+    /// also provides it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reference: Option<String>,
 }
@@ -556,6 +736,84 @@ pub struct TracedExport {
     pub plugin_credits: Vec<PluginExportCredit>,
 }
 
+/// Why `unused-type` keeps a type export that no file imports.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct SignatureBacking {
+    /// The live exports of the same file whose signatures use the type.
+    pub backers: Vec<String>,
+    /// Why a signature use keeps the export.
+    pub reason: SignatureBackingReason,
+}
+
+/// Why the signature use of a type keeps its export.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SignatureBackingReason {
+    /// The `private-type-leak` rule is on for the file. Without the export,
+    /// the rule reports the signature.
+    PrivateTypeLeak,
+    /// The project emits TypeScript declarations. Without the export, the
+    /// declaration of another module that holds the value can fail to name
+    /// the type (TS4023).
+    DeclarationEmit {
+        /// The tsconfig that emits declarations, or the package.json that
+        /// publishes them.
+        #[serde(serialize_with = "serde_path::serialize")]
+        #[cfg_attr(feature = "schema", schemars(with = "String"))]
+        config: PathBuf,
+    },
+}
+
+/// A type export that `unused-type` keeps because a same-file signature uses
+/// it. The analysis records it so that a trace can give the same reason.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignatureBackedType {
+    /// The file of the type export.
+    pub path: PathBuf,
+    /// The name of the type export.
+    pub export_name: String,
+    /// The backing exports and the reason.
+    pub backing: SignatureBacking,
+    /// The reason is an assumption: the tsconfig of the file, or a config
+    /// that it extends, did not load, so fallow cannot tell whether the
+    /// project emits declarations.
+    pub assumed: bool,
+}
+
+impl ExportTrace {
+    /// Add the reason that `provenance` records when `unused-type` keeps this
+    /// export because a same-file signature uses it.
+    pub fn apply_signature_backing(&mut self, provenance: &TraceProvenance) {
+        if self.is_used {
+            return;
+        }
+        let Some(backing) = provenance.signature_backing(&self.file, &self.export_name) else {
+            return;
+        };
+        let backers = backing
+            .backers
+            .iter()
+            .map(|backer| format!("`{backer}`"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let why = match &backing.reason {
+            SignatureBackingReason::PrivateTypeLeak => {
+                "the private-type-leak rule is on for this file".to_string()
+            }
+            SignatureBackingReason::DeclarationEmit { config } => format!(
+                "{} emits declarations",
+                config.display().to_string().replace('\\', "/")
+            ),
+        };
+        self.reason = format!(
+            "No references found, but the signature of exported {backers} uses the type and {why}, so unused-type keeps the export"
+        );
+        self.kept_by_signature = Some(backing.clone());
+    }
+}
+
 /// A framework plugin rule that marks an export as used.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -585,6 +843,7 @@ impl ExportTrace {
                 }
             }
             self.is_used = true;
+            self.kept_by_tag = None;
             self.reason = format!(
                 "Used by the framework: the {} plugin marks this export as used",
                 plugins.join(", ")
@@ -627,7 +886,7 @@ pub struct TracedReExport {
 }
 
 /// Result of tracing a dependency: where it is used.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Default, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct DependencyTrace {
     /// The dependency name being traced.
@@ -659,11 +918,20 @@ pub struct DependencyTrace {
     /// Federation config declares the name (issue #2796).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sources: Vec<TraceSource>,
-    /// Why the unused devDependency check credits the dependency as tooling
+    /// Why the unused-dependency check credits the dependency as tooling
     /// when no file imports it and no script, CI workflow or git hook runs it.
     /// When present, `is_used` is `true`. Absent otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tooling_credit: Option<ToolingCredit>,
+    /// The active plugins that list the dependency in `toolingDependencies`
+    /// but found no evidence that the project uses their tool: no config file
+    /// of the plugin, no package.json key of the plugin, and no package.json
+    /// script, CI workflow or git hook that runs one of the plugin's packages.
+    /// The unused-dependency check credits plugin tooling only with such
+    /// evidence. Absent when the report does not flag the dependency or no
+    /// plugin lists it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tooling_without_evidence: Vec<String>,
     /// The manifests that the unused-dependency check flags for this name,
     /// relative to the project root and sorted. The check reads each
     /// declaring manifest on its own. An import credits the nearest manifest
@@ -676,18 +944,42 @@ pub struct DependencyTrace {
         skip_serializing_if = "Vec::is_empty"
     )]
     pub unused_in: Vec<PathBuf>,
+    /// The manifests that the type-only-dependency check flags for this name,
+    /// relative to the project root and sorted. Only a `--production` run
+    /// reports type-only dependencies. An import counts only for the nearest
+    /// manifest that installs the package, so a runtime import in a workspace
+    /// that declares the package does not count for the root manifest. Absent
+    /// when no manifest is flagged.
+    #[serde(
+        default,
+        serialize_with = "serde_path::serialize_vec",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub type_only_in: Vec<PathBuf>,
     /// How the code uses each imported name of the dependency. Present on
-    /// `fallow trace --dependency`, and on the MCP `trace_dependency` tool
+    /// `fallow trace --dependency`, and on the MCP `trace` tool with `kind: "dependency"`
     /// when a usage parameter is set. Absent on
     /// `fallow dead-code --trace-dependency`. The object has its own
     /// `schema_version`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<crate::trace_usage::DependencyUsage>,
+    /// Limits on a verdict of no use, including a declaration in `unused_in`.
+    /// A known use does not prove that the trace lists every importer.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reachability_caveats: Vec<ReachabilityCaveat>,
+    /// Up to 20 project-relative paths that the analysis did not read in full.
+    #[serde(
+        default,
+        serialize_with = "serde_path::serialize_vec",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub unread_sources: Vec<PathBuf>,
 }
 
 impl DependencyTrace {
-    /// Record the manifests that the unused-dependency report flags for this
-    /// name, so the trace names each declaration that the report lists.
+    /// Record the manifests that the unused-dependency and
+    /// type-only-dependency reports flag for this name, so the trace names
+    /// each declaration that the reports list.
     pub fn apply_unused_declarations(
         &mut self,
         results: &crate::results::AnalysisResults,
@@ -696,19 +988,37 @@ impl DependencyTrace {
         let flagged = results
             .unused_dependencies
             .iter()
-            .map(|finding| &finding.dep)
+            .map(|finding| (&finding.dep, &finding.reachability_caveats))
             .chain(
                 results
                     .unused_dev_dependencies
                     .iter()
-                    .map(|finding| &finding.dep),
+                    .map(|finding| (&finding.dep, &finding.reachability_caveats)),
             )
             .chain(
                 results
                     .unused_optional_dependencies
                     .iter()
-                    .map(|finding| &finding.dep),
-            )
+                    .map(|finding| (&finding.dep, &finding.reachability_caveats)),
+            );
+        for (dep, caveats) in flagged {
+            if dep.package_name == self.package_name {
+                self.unused_in.push(
+                    dep.path
+                        .strip_prefix(root)
+                        .unwrap_or(&dep.path)
+                        .to_path_buf(),
+                );
+                self.reachability_caveats.extend_from_slice(caveats);
+            }
+        }
+        self.unused_in.sort();
+        self.unused_in.dedup();
+
+        let type_only = results
+            .type_only_dependencies
+            .iter()
+            .map(|finding| &finding.dep)
             .filter(|dep| dep.package_name == self.package_name)
             .map(|dep| {
                 dep.path
@@ -716,9 +1026,9 @@ impl DependencyTrace {
                     .unwrap_or(&dep.path)
                     .to_path_buf()
             });
-        self.unused_in.extend(flagged);
-        self.unused_in.sort();
-        self.unused_in.dedup();
+        self.type_only_in.extend(type_only);
+        self.type_only_in.sort();
+        self.type_only_in.dedup();
     }
 
     /// Attach the tooling credit of an otherwise unused dependency and count
@@ -732,6 +1042,16 @@ impl DependencyTrace {
         if let Some(credit) = credit {
             self.is_used = true;
             self.tooling_credit = Some(credit);
+        }
+    }
+
+    /// Name the active plugins that list a reported dependency as tooling
+    /// without evidence of use. Call it after
+    /// [`Self::apply_unused_declarations`]: a dependency that the report does
+    /// not flag keeps no such list, because another rule can credit it.
+    pub fn apply_uncredited_tooling(&mut self, plugins: Vec<String>) {
+        if !self.is_used && !self.unused_in.is_empty() {
+            self.tooling_without_evidence = plugins;
         }
     }
 }
@@ -766,6 +1086,9 @@ pub struct EntryPointSpans {
     pub dynamic_ms: f64,
     /// Sorting and deduplicating the merged entry set.
     pub dedup_ms: f64,
+    /// True when the entry-point stage ran at the same time as the import
+    /// resolution. The two stage times then overlap.
+    pub beside_resolve_imports: bool,
 }
 
 /// Deterministic work counts for one dead-code pipeline run.
@@ -796,7 +1119,7 @@ pub struct PipelineCounters {
     /// static import binding, re-export, `require()`, `import()` and module
     /// mock. Internal retries inside the resolver are not counted here.
     pub resolve_specifier_calls: u64,
-    /// Distinct `(specifier, from_style)` pairs for each importing file,
+    /// Distinct `(specifier, style)` pairs for each importing file,
     /// summed over all files. A ratio of `resolve_specifier_calls` to this
     /// value above 1.0 shows bindings that share a specifier. The resolver
     /// runs at most once for each of these pairs. A pair that returns before
@@ -847,6 +1170,10 @@ pub struct PipelineTimings {
     /// Why the persisted module-graph cache was not reused, when it was not.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub graph_cache_rejection: Option<CacheRejection>,
+    /// Why this run stored no module-graph cache, when it did not. Each later
+    /// run then resolves every import again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub graph_cache_skip: Option<GraphCacheSkip>,
     /// Time spent updating the parse cache.
     pub cache_update_ms: f64,
     /// Time spent categorizing entry points.
@@ -861,6 +1188,10 @@ pub struct PipelineTimings {
     pub build_graph_ms: f64,
     /// Time spent running analysis.
     pub analyze_ms: f64,
+    /// Time spent scanning test-side importers of unused exports and types
+    /// during a production run, when the scan ran.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub test_side_scan_ms: Option<f64>,
     /// Time spent running duplicate-code analysis, when included.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duplication_ms: Option<f64>,
@@ -880,6 +1211,16 @@ pub struct ImpactClosureTrace {
     pub affected_not_shown: Vec<String>,
     /// Coordination gaps between the seed and consumers.
     pub coordination_gap: Vec<ImpactClosureGap>,
+    /// Limits on this answer. A complete answer omits this field.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reachability_caveats: Vec<ReachabilityCaveat>,
+    /// Up to 20 project-relative paths that the analysis did not read in full.
+    #[serde(
+        default,
+        serialize_with = "serde_path::serialize_vec",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub unread_sources: Vec<PathBuf>,
 }
 
 /// Wire-version discriminator for [`ImportPathTrace`]. Independent from the
@@ -918,6 +1259,177 @@ pub struct ImportPathTrace {
     pub path: Vec<ImportPathHop>,
     /// Human-readable summary of the outcome.
     pub reason: String,
+    /// Limits on this answer. A complete answer omits this field.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reachability_caveats: Vec<ReachabilityCaveat>,
+    /// Up to 20 project-relative paths that the analysis did not read in full.
+    #[serde(
+        default,
+        serialize_with = "serde_path::serialize_vec",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub unread_sources: Vec<PathBuf>,
+}
+
+/// An unreachable file can hide an edge, but it cannot make an export reachable.
+#[derive(Clone, Copy)]
+enum TraceScope<'a> {
+    Export(&'a Path),
+    Edges(&'a Path),
+    Dependency,
+}
+
+impl TraceProvenance {
+    fn caveats_for(&self, scope: TraceScope<'_>) -> (Vec<ReachabilityCaveat>, Vec<PathBuf>) {
+        let sources = &self.unread_sources;
+        let (file, incomplete) = match scope {
+            TraceScope::Export(file) => (Some(file), sources.graph_incomplete),
+            TraceScope::Edges(file) => (Some(file), !sources.paths.is_empty()),
+            TraceScope::Dependency => (None, !sources.paths.is_empty()),
+        };
+        let target = file.and_then(|file| {
+            sources
+                .paths
+                .binary_search_by(|path| path.as_path().cmp(file))
+                .ok()
+        });
+        let mut caveats = Vec::new();
+        if target.is_some() {
+            caveats.push(ReachabilityCaveat::IncompleteFileAnalysis);
+        }
+        if incomplete {
+            caveats.push(ReachabilityCaveat::IncompleteImportGraph);
+        }
+        if caveats.is_empty() {
+            return (caveats, Vec::new());
+        }
+        let limit = UnreadSources::SAMPLE_LIMIT;
+        let mut paths: Vec<_> = sources.paths.iter().take(limit).cloned().collect();
+        // Keep the traced file in the sorted sample even when it sorts after the limit.
+        if let Some(index) = target.filter(|&index| index >= limit) {
+            paths[limit - 1].clone_from(&sources.paths[index]);
+        }
+        (caveats, paths)
+    }
+
+    fn explain_unread_sources(&self, reason: &mut String) {
+        use std::fmt::Write as _;
+
+        let paths = &self.unread_sources.paths;
+        if paths.is_empty() {
+            return;
+        }
+        if !reason.ends_with('.') {
+            reason.push('.');
+        }
+        reason.push_str(" Fallow did not fully read ");
+        for (index, path) in paths.iter().take(3).enumerate() {
+            if index != 0 {
+                reason.push_str(", ");
+            }
+            let _ = write!(reason, "`{}`", path.to_string_lossy().replace('\\', "/"));
+        }
+        if paths.len() > 3 {
+            let _ = write!(reason, " and {} more", paths.len() - 3);
+        }
+        reason.push_str(". The trace can miss imports.");
+    }
+}
+
+impl ExportTrace {
+    /// Apply framework and signature evidence before the reachability check.
+    pub fn apply_provenance(&mut self, provenance: &TraceProvenance) {
+        self.apply_plugin_credits(provenance);
+        self.apply_signature_backing(provenance);
+        if self.is_used || self.star_export_ambiguity.is_some() {
+            return;
+        }
+        (self.reachability_caveats, self.unread_sources) =
+            provenance.caveats_for(TraceScope::Export(&self.file));
+        if self.reachability_caveats.is_empty() {
+            return;
+        }
+        if self.file_reachable
+            && !self.is_entry_point
+            && self.kept_by_tag.is_none()
+            && self.kept_by_signature.is_none()
+            && self.re_export_chains.is_empty()
+        {
+            "Fallow found no references in the files it read.".clone_into(&mut self.reason);
+        }
+        provenance.explain_unread_sources(&mut self.reason);
+    }
+}
+
+impl ClassMemberTrace {
+    /// The trace checks the owner. It cannot prove a use of the member.
+    pub fn apply_provenance(&mut self, provenance: &TraceProvenance) {
+        (self.reachability_caveats, self.unread_sources) =
+            provenance.caveats_for(TraceScope::Edges(&self.file));
+        if self.reachability_caveats.is_empty() {
+            return;
+        }
+        if !self.owner_file_reachable || !self.owner_is_used {
+            self.reason = format!(
+                "'{}' is a {} of '{}', not a top-level export. Fallow found no use of '{}' in the files it read.",
+                self.member_name, self.member_kind, self.owner_export, self.owner_export
+            );
+        }
+        provenance.explain_unread_sources(&mut self.reason);
+    }
+}
+
+impl FileTrace {
+    /// Include entry points, framework credits and limits on the import lists.
+    pub fn apply_provenance(&mut self, provenance: &TraceProvenance) {
+        self.sources = provenance.file_sources(&self.file);
+        self.apply_plugin_credits(provenance);
+        self.apply_entry_script(provenance);
+        (self.reachability_caveats, self.unread_sources) =
+            provenance.caveats_for(TraceScope::Edges(&self.file));
+    }
+}
+
+impl DependencyTrace {
+    /// A use in one workspace does not settle a declaration in another.
+    pub fn apply_provenance(&mut self, provenance: &TraceProvenance) {
+        if self.is_used && self.unused_in.is_empty() {
+            return;
+        }
+        let (caveats, paths) = provenance.caveats_for(TraceScope::Dependency);
+        self.reachability_caveats.extend(caveats);
+        self.reachability_caveats.sort_unstable();
+        self.reachability_caveats.dedup();
+        self.unread_sources = paths;
+    }
+}
+
+impl ImpactClosureTrace {
+    /// Missing imports can hide files that depend on the seed.
+    pub fn apply_provenance(&mut self, provenance: &TraceProvenance) {
+        (self.reachability_caveats, self.unread_sources) =
+            provenance.caveats_for(TraceScope::Edges(Path::new(&self.seed)));
+    }
+}
+
+impl ImportPathTrace {
+    /// An observed route proves reachability even if the graph lacks other edges.
+    pub fn apply_provenance(&mut self, provenance: &TraceProvenance) {
+        if !self.reachable {
+            (self.reachability_caveats, self.unread_sources) =
+                provenance.caveats_for(TraceScope::Edges(Path::new(&self.from)));
+            provenance.explain_unread_sources(&mut self.reason);
+        }
+    }
+}
+
+impl crate::trace_chain::SymbolChainTrace {
+    /// Missing imports can hide callers and callees.
+    pub fn apply_provenance(&mut self, provenance: &TraceProvenance) {
+        (self.reachability_caveats, self.unread_sources) =
+            provenance.caveats_for(TraceScope::Edges(&self.file));
+        provenance.explain_unread_sources(&mut self.reason);
+    }
 }
 
 /// One import edge on an [`ImportPathTrace`].
@@ -997,8 +1509,7 @@ pub struct CloneTrace {
 #[derive(Debug, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct TracedCloneGroup {
-    /// Stable content fingerprint, usually `dup:<8hex>` and widened on rare
-    /// report collisions.
+    /// Content fingerprint with 16 hex digits and an optional collision suffix.
     pub fingerprint: String,
     /// Number of tokens in the duplicated block.
     pub token_count: usize,
@@ -1023,8 +1534,23 @@ pub struct TracedCloneGroup {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_full_sample_still_names_the_unread_target() {
+        let mut provenance = TraceProvenance::default();
+        provenance.unread_sources.paths = (0..=20)
+            .map(|index| PathBuf::from(format!("src/{index:02}.ts")))
+            .collect();
+        let mut trace = file_trace("src/20.ts", false);
+        trace.apply_provenance(&provenance);
+        assert_eq!(trace.unread_sources.len(), 20);
+        assert!(trace.unread_sources.is_sorted());
+        assert_eq!(trace.unread_sources.last(), Some(&trace.file));
+    }
+
     fn unreferenced_trace(file_reachable: bool) -> ExportTrace {
         ExportTrace {
+            reachability_caveats: Vec::new(),
+            unread_sources: Vec::new(),
             file: PathBuf::from("app/page.tsx"),
             export_name: "default".to_string(),
             namespace: SemanticNamespace::Value,
@@ -1036,6 +1562,8 @@ mod tests {
             star_export_ambiguity: None,
             re_export_chains: Vec::new(),
             plugin_credits: Vec::new(),
+            kept_by_tag: None,
+            kept_by_signature: None,
             reason: "No references".to_string(),
             semantic: None,
         }
@@ -1104,8 +1632,7 @@ mod tests {
             imports_from: Vec::new(),
             imported_by: Vec::new(),
             re_exports: Vec::new(),
-            entry_script: None,
-            sources: Vec::new(),
+            ..FileTrace::default()
         }
     }
 

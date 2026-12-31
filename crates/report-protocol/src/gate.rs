@@ -25,10 +25,8 @@ pub enum GateStatus {
     Warn,
     /// The gate ran and its condition held.
     Fail,
-    /// The gate could not judge this run and stood down on purpose. For
-    /// example, the run was told never to fail, or a different gate decides
-    /// the run. This is not `pass`: `pass` says that the gate evaluated the
-    /// condition and the condition did not hold.
+    /// The gate did not evaluate its condition. A required comparison
+    /// that cannot run can produce this status and exit code 2.
     Skipped,
 }
 
@@ -39,7 +37,7 @@ pub enum GateStatus {
 /// gate makes the run exit non-zero. A run that was told never to fail reports
 /// a failed gate as `status: fail` with `enforced: false`.
 ///
-/// **A gate fails the build when `status` is `fail` AND `enforced` is true.**
+/// **A gate fails the build when `status` is `fail` and `enforced` is true.**
 /// One member alone does not decide it. `enforced` is true on every armed
 /// gate, also on a gate that passed. Thus a gate rule on `enforced` alone
 /// fails every run that armed a gate. Read `status` alone to decide what to
@@ -51,8 +49,7 @@ pub struct GateOutcome {
     pub status: GateStatus,
     /// True when a `fail` from this gate makes the run exit non-zero. False
     /// when the tool publishes the verdict for information only: no flag or
-    /// config armed the gate, the run was told never to fail, or the output
-    /// format exits 0 for the gate.
+    /// config armed the gate, or the caller requested `--report-only`.
     pub enforced: bool,
     /// The measured value that the gate compared, when there is one: for
     /// example a percentage, a score, a number of findings, or the number of
@@ -64,6 +61,10 @@ pub struct GateOutcome {
     /// there is one. Absent for a gate that compares no number.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub threshold: Option<f64>,
+    /// Why `observed` differs from the value that the report publishes for the
+    /// same measurement. Absent when the gate compared the published value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_adjustment: Option<GateAdjustment>,
     /// How the limit was spelled, for a gate whose `threshold` number does not
     /// carry its unit. Examples are a severity floor such as `high`, the rule
     /// severity that the gate counts such as `error`, or a tolerance as the
@@ -76,6 +77,30 @@ pub struct GateOutcome {
     /// empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub files: Vec<GateFile>,
+}
+
+/// Items that a gate counts in another way than the report does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct GateAdjustment {
+    /// Why the gate counts these items in another way.
+    pub reason: GateAdjustmentReason,
+    /// The number of these items.
+    pub count: usize,
+}
+
+/// Why a gate counts an item in another way than the report does.
+///
+/// Serialized as kebab-case and published as an open set: a later version can
+/// add a reason. A consumer that does not know a reason can still use `count`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "kebab-case")]
+pub enum GateAdjustmentReason {
+    /// The killing test of a mutant also fails with no active mutant. The
+    /// score of the report leaves the mutant out, and the score gate counts it
+    /// as a survivor.
+    UnprovenKill,
 }
 
 /// One file that a file-judging gate names, with the reason that the gate
@@ -117,6 +142,7 @@ impl GateOutcome {
             enforced,
             observed: None,
             threshold: None,
+            observed_adjustment: None,
             threshold_label: None,
             files: Vec::new(),
         }
@@ -135,6 +161,7 @@ impl GateOutcome {
             enforced,
             observed: Some(observed),
             threshold: Some(threshold),
+            observed_adjustment: None,
             threshold_label: None,
             files: Vec::new(),
         }
@@ -153,6 +180,7 @@ impl GateOutcome {
             enforced,
             observed: Some(observed),
             threshold: None,
+            observed_adjustment: None,
             threshold_label: Some(threshold_label.to_owned()),
             files: Vec::new(),
         }
@@ -171,6 +199,7 @@ impl GateOutcome {
             enforced,
             observed: Some(observed),
             threshold: None,
+            observed_adjustment: None,
             threshold_label: None,
             files,
         }
@@ -189,7 +218,7 @@ impl GateOutcome {
 /// name, and the members are in the order of the names. A tool never writes an
 /// empty object. When no gate ran, the member is absent.
 ///
-/// The key set is OPEN. A name that a consumer does not recognize means "some
+/// The key set is open. A name that a consumer does not recognize means "some
 /// gate", not an error.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -230,6 +259,13 @@ impl<K: Ord> GateOutcomes<K> {
         Q: Ord + ?Sized,
     {
         self.0.get(name)
+    }
+
+    /// Preserve the verdicts and measurements for a report-only run.
+    pub fn make_advisory(&mut self) {
+        for outcome in self.0.values_mut() {
+            outcome.enforced = false;
+        }
     }
 
     /// Whether a gate of the set fails the run: its status is `fail` and it

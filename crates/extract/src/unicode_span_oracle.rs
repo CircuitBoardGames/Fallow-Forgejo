@@ -154,7 +154,7 @@ fn spans(info: &ModuleInfo) -> Vec<(&'static str, u32, u32)> {
     let mut spans = Vec::new();
     for export in info.exports.iter() {
         spans.push(("export", export.span.start, export.span.end));
-        for member in &export.members {
+        for member in export.members() {
             spans.push(("member", member.span.start, member.span.end));
         }
     }
@@ -164,6 +164,11 @@ fn spans(info: &ModuleInfo) -> Vec<(&'static str, u32, u32)> {
             "import source",
             import.source_span.start,
             import.source_span.end,
+        ));
+        spans.push((
+            "import statement",
+            import.statement_span.start,
+            import.statement_span.end,
         ));
     }
     for re_export in &info.re_exports {

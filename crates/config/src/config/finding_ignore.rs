@@ -12,8 +12,8 @@ use globset::{GlobSet, GlobSetBuilder};
 /// outside those exceptions are hidden, matching Knip's `ignore` semantics.
 #[derive(Debug, Clone, Default)]
 pub struct FindingIgnoreMatcher {
-    hidden: GlobSet,
-    reported: GlobSet,
+    hidden: Arc<GlobSet>,
+    reported: Arc<GlobSet>,
     usage: Option<Arc<PatternUsage>>,
 }
 
@@ -67,8 +67,8 @@ impl FindingIgnoreMatcher {
             .expect("ignoreFindings pattern sets were validated before config resolution");
 
         Self {
-            hidden: sets.hidden,
-            reported: sets.reported,
+            hidden: Arc::new(sets.hidden),
+            reported: Arc::new(sets.reported),
             usage: Some(Arc::new(PatternUsage {
                 patterns: patterns.to_vec(),
                 hidden_origins: sets.hidden_origins,
@@ -105,7 +105,6 @@ impl FindingIgnoreMatcher {
             } else {
                 (&mut hidden, &mut hidden_origins, pattern.as_str())
             };
-            let pattern = pattern.strip_prefix("./").unwrap_or(pattern);
             builder.add(super::compile_path_glob(pattern)?);
             origins.push(index);
         }
@@ -188,6 +187,15 @@ impl FindingIgnoreMatcher {
     /// Empty when nothing was configured or when the matcher was never
     /// consulted, because a run without candidate paths says nothing about
     /// whether a pattern is a typo.
+    ///
+    /// The list never holds a set of patterns whose joint removal changes
+    /// which paths are hidden, because the diagnostic advises the removal of
+    /// each pattern. Without every positive pattern, every path outside the
+    /// exceptions is hidden. Without every negated pattern, no path is
+    /// hidden. So an unmatched positive pattern beside negated patterns is
+    /// listed only when another positive pattern matched, and an unmatched
+    /// negated pattern without positive patterns only when another negated
+    /// pattern matched.
     #[must_use]
     pub fn unmatched_patterns(&self) -> Vec<&str> {
         let Some(usage) = self.usage.as_deref() else {
@@ -196,12 +204,28 @@ impl FindingIgnoreMatcher {
         if !usage.consulted.load(Ordering::Relaxed) {
             return Vec::new();
         }
+        let any_matched = |origins: &[usize]| {
+            origins
+                .iter()
+                .any(|&origin| usage.matched[origin].load(Ordering::Relaxed))
+        };
+        let list_positives =
+            usage.reported_origins.is_empty() || any_matched(&usage.hidden_origins);
+        let list_negatives =
+            !usage.hidden_origins.is_empty() || any_matched(&usage.reported_origins);
         usage
             .patterns
             .iter()
             .zip(&usage.matched)
             .filter(|(_, matched)| !matched.load(Ordering::Relaxed))
             .map(|(pattern, _)| pattern.as_str())
+            .filter(|pattern| {
+                if pattern.starts_with('!') {
+                    list_negatives
+                } else {
+                    list_positives
+                }
+            })
             .collect()
     }
 }
@@ -217,6 +241,16 @@ mod tests {
                 .map(|pattern| (*pattern).to_string())
                 .collect::<Vec<_>>(),
         )
+    }
+
+    /// The resolved config clones this matcher. A clone must share the
+    /// compiled globs, not copy them (issue #5839).
+    #[test]
+    fn a_clone_shares_the_compiled_globs() {
+        let ignores = matcher(&["gen/**", "!gen/keep/**"]);
+        let clone = ignores.clone();
+        assert!(Arc::ptr_eq(&ignores.hidden, &clone.hidden));
+        assert!(Arc::ptr_eq(&ignores.reported, &clone.reported));
     }
 
     #[test]
@@ -343,6 +377,70 @@ mod tests {
         assert!(matcher.is_ignored("src/private/app.ts"));
         assert!(!matcher.is_ignored("src/public/app.ts"));
         assert_eq!(matcher.unmatched_patterns(), vec!["!src/publik/**"]);
+    }
+
+    #[test]
+    fn sole_positive_pattern_beside_exceptions_is_not_reported() {
+        let matcher = matcher(&["legacy/**", "!**/*.test.ts"]);
+
+        assert!(!matcher.is_ignored("src/app.test.ts"));
+        assert!(
+            matcher.unmatched_patterns().is_empty(),
+            "removing the only positive pattern would hide every path outside the exceptions"
+        );
+    }
+
+    #[test]
+    fn sole_exception_without_positive_patterns_is_not_reported() {
+        let matcher = matcher(&["!src/keep.ts"]);
+
+        assert!(matcher.is_ignored("src/app.ts"));
+        assert!(
+            matcher.unmatched_patterns().is_empty(),
+            "removing the only exception would stop hiding every path"
+        );
+    }
+
+    #[test]
+    fn one_of_several_exceptions_without_positive_patterns_is_reported() {
+        let matcher = matcher(&["!src/keep.ts", "!src/publik/**"]);
+
+        assert!(!matcher.is_ignored("src/keep.ts"));
+        assert_eq!(matcher.unmatched_patterns(), vec!["!src/publik/**"]);
+    }
+
+    #[test]
+    fn all_unmatched_positive_patterns_beside_exceptions_are_not_reported() {
+        let matcher = matcher(&["legacy/**", "old/**", "!**/*.test.ts"]);
+
+        assert!(!matcher.is_ignored("src/app.ts"));
+        assert!(!matcher.is_ignored("src/app.test.ts"));
+        assert!(
+            matcher.unmatched_patterns().is_empty(),
+            "removing every listed pattern would hide every path outside the exceptions"
+        );
+    }
+
+    #[test]
+    fn all_unmatched_exceptions_without_positive_patterns_are_not_reported() {
+        let matcher = matcher(&["!src/a/**", "!src/b/**"]);
+
+        assert!(matcher.is_ignored("src/app.ts"));
+        assert!(
+            matcher.unmatched_patterns().is_empty(),
+            "removing every listed exception would stop hiding every path"
+        );
+    }
+
+    #[test]
+    fn unmatched_positive_pattern_beside_a_matched_one_is_reported() {
+        let matcher = matcher(&["src/**", "legacy/**", "!**/*.test.ts"]);
+
+        assert!(matcher.is_ignored("src/app.ts"));
+        assert_eq!(
+            matcher.unmatched_patterns(),
+            vec!["legacy/**", "!**/*.test.ts"]
+        );
     }
 
     #[test]

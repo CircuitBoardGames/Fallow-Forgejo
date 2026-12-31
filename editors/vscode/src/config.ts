@@ -8,15 +8,12 @@ import type {
   AuditWorsened,
   DiagnosticSeveritySetting,
   DuplicationMode,
-  IssueTypeConfig,
+  RuleConfig,
   TraceLevel,
 } from "./types.js";
 import { getDiagnosticCategories } from "./diagnosticFilter.js";
-import {
-  ISSUE_TYPE_ALIASES,
-  ISSUE_TYPE_DEFAULTS,
-  type IssueTypeKey,
-} from "./generated/issue-types.js";
+import { RULE_DEFAULTS } from "./generated/rules.js";
+import { legacyRuleEntries, ruleEntries, warnLegacyIssueTypes } from "./legacyIssueTypes.js";
 
 const SECTION = "fallow";
 
@@ -40,7 +37,15 @@ export const getLspPath = (): string => getConfig().get<string>("lspPath", "");
 export const getAllowRemoteExtends = (): boolean =>
   getConfig().get<boolean>("allowRemoteExtends", false);
 
-export type TypeAwareRequireSetting = "best-effort" | "complete";
+export type CodeConfigTrust = "allow" | "deny";
+
+export const getCodeConfigSetting = (): CodeConfigTrust =>
+  getConfig().get<string>("codeConfig", "deny") === "allow" ? "allow" : "deny";
+
+export const getCodeConfigTrust = (): CodeConfigTrust =>
+  vscode.workspace.isTrusted === true && getCodeConfigSetting() === "allow" ? "allow" : "deny";
+
+type TypeAwareRequireSetting = "best-effort" | "complete";
 
 export interface TypeAwareSettings {
   readonly enabled: boolean;
@@ -85,19 +90,21 @@ export const getResolvedConfigPath = (workspaceRootOverride?: string): string =>
 
 export const getAutoDownload = (): boolean => getConfig().get<boolean>("autoDownload", true);
 
-const isIssueTypeKey = (value: string): value is IssueTypeKey =>
-  Object.hasOwn(ISSUE_TYPE_DEFAULTS, value);
-
-export const getIssueTypes = (): IssueTypeConfig => {
-  const configured = getConfig().get<Record<string, boolean>>("issueTypes", {});
-  const normalized: Record<IssueTypeKey, boolean> = { ...ISSUE_TYPE_DEFAULTS };
-  for (const [key, enabled] of Object.entries(configured)) {
-    const canonical = isIssueTypeKey(key) ? key : ISSUE_TYPE_ALIASES[key];
-    if (canonical !== undefined) {
-      normalized[canonical] = enabled;
-    }
+/**
+ * The rules that the editor shows. An explicit `fallow.rules` setting wins as a
+ * whole. Without it, a v3 `fallow.issueTypes` setting still applies, because the
+ * extension can update before the user migrates the settings.
+ */
+export const getRules = (): RuleConfig => {
+  const legacy = getConfig().get<unknown>("issueTypes");
+  if (legacy !== undefined) {
+    void warnLegacyIssueTypes();
   }
-  return normalized;
+  const useLegacy = legacy !== undefined && getConfiguredValue<unknown>("rules") === undefined;
+  const entries = useLegacy
+    ? legacyRuleEntries(legacy)
+    : ruleEntries(getConfig().get<unknown>("rules"));
+  return { ...RULE_DEFAULTS, ...Object.fromEntries(entries) };
 };
 
 export const getDuplicationThresholdOverride = (): number | undefined =>
@@ -112,20 +119,50 @@ export const getDuplicationMinLinesOverride = (): number | undefined => {
 };
 
 const DUPLICATION_MODES: ReadonlySet<string> = new Set<DuplicationMode>([
-  "strict",
-  "mild",
-  "weak",
-  "semantic",
+  "exact",
+  "structural",
+  "loose",
 ]);
 
+const REMOVED_DUPLICATION_MODE_REPLACEMENTS: ReadonlyMap<string, string> = new Map([
+  ["strict", "`exact`"],
+  ["mild", "`exact`"],
+  [
+    "weak",
+    "`exact` with `duplication.normalization.ignoreStringValues: true` in your Fallow config",
+  ],
+  [
+    "semantic",
+    "`loose` (set `duplication.normalization.consistentIdentifiers: false` in your Fallow config to keep v3 matches)",
+  ],
+]);
+
+const warnedRemovedDuplicationModes = new Set<string>();
+
+const warnRemovedDuplicationMode = (mode: string, replacement: string): void => {
+  if (warnedRemovedDuplicationModes.has(mode)) {
+    return;
+  }
+  warnedRemovedDuplicationModes.add(mode);
+  void vscode.window.showWarningMessage(
+    `Fallow: \`fallow.duplication.mode\` value \`${mode}\` was removed in v4. Use ${replacement}.`,
+  );
+};
+
 export const getDuplicationModeOverride = (): DuplicationMode | undefined => {
-  const value = getConfiguredValue<DuplicationMode>("duplication.mode");
-  // A hand-edited settings.json can hold any string. An unknown value would be
-  // forwarded as `--dupes-mode <bad>`, which the CLI rejects; `--dupes-mode` is
-  // not version-gated, so planDegradation rethrows and the WHOLE analysis run
-  // fails instead of degrading. Drop invalid input and fall back to the CLI
-  // default rather than poisoning the run.
-  return value !== undefined && DUPLICATION_MODES.has(value) ? value : undefined;
+  const value = getConfiguredValue<unknown>("duplication.mode");
+  if (typeof value !== "string") {
+    return undefined;
+  }
+  if (DUPLICATION_MODES.has(value)) {
+    return value as DuplicationMode;
+  }
+  const normalized = value.trim().toLowerCase();
+  const replacement = REMOVED_DUPLICATION_MODE_REPLACEMENTS.get(normalized);
+  if (replacement !== undefined) {
+    warnRemovedDuplicationMode(normalized, replacement);
+  }
+  return undefined;
 };
 
 export const getDuplicationNearOverride = (): boolean | undefined =>
@@ -207,19 +244,12 @@ export const getAuditWorsened = (): AuditWorsened | undefined => {
 };
 
 /**
- * Whether the audit verdict status-bar item is created. Default on; creating an
- * idle item runs no analysis, so this only controls the surface, not cost.
+ * Whether the Fallow status bar item shows the audit verdict. Default on; the
+ * setting controls only the display, not the cost: no audit runs until the
+ * user asks for one.
  */
 export const getAuditEnabled = (): boolean =>
   getConfig().get<boolean>("audit.statusBar.enabled", true);
-
-/**
- * Whether the diagnostics on/off toggle status-bar item is shown. Default on so
- * a first-install user has a visible button to hide the squiggles; the item runs
- * no analysis, so this only controls the surface, not cost.
- */
-export const getDiagnosticStatusBar = (): boolean =>
-  getConfig().get<boolean>("diagnostics.statusBar", true);
 
 export const getDiagnosticSeverity = (): DiagnosticSeveritySetting => {
   const value = getConfig().get<string>("diagnostics.severity", "warning");
@@ -244,7 +274,7 @@ export const getMutedDiagnosticCategories = (): ReadonlySet<string> => {
 
 /**
  * Whether to re-run the audit on save of a JS/TS file. Default OFF so it cannot
- * regress idle latency; the command and status-bar item are the primary entry
+ * regress idle latency; the command and the status bar menu are the primary entry
  * points.
  */
 export const getAuditRunOnSave = (): boolean => getConfig().get<boolean>("audit.runOnSave", false);

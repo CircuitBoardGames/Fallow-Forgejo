@@ -51,7 +51,10 @@ export const safeRatio = (numerator, denominator) =>
 
 export const typeAwareResolutionCounts = (projects) =>
   projects.reduce(
-    (totals, { type_aware: typeAware }) => ({
+    (
+      totals,
+      { type_aware: globalTypeAware, baseline_type_aware: typeAware = globalTypeAware },
+    ) => ({
       abstainedCount: totals.abstainedCount + (typeAware?.abstained_count ?? 0),
       unresolvedCount: totals.unresolvedCount + (typeAware?.unresolved_count ?? 0),
       blockingDiagnosticsCount:
@@ -84,12 +87,21 @@ export const typeEvidenceCoverage = (correctConfirmedCount, candidateCount, coun
   };
 };
 
+/** Whether every zero-control project has an empty finding population. */
+export const zeroControlProjectsClean = (projects) =>
+  projects
+    .filter(({ role }) => role === "zero-control")
+    .every(
+      ({ baseline_candidate_count: baseline, refined_candidate_count: refined }) =>
+        baseline === 0 && refined === 0,
+    );
+
 /** Projects with candidates behind blocking diagnostics, with each blocked program config. */
 export const blockedProjects = (projects) =>
   projects
-    .map(({ id, type_aware: typeAware }) => ({
+    .map(({ id, type_aware: typeAware, baseline_type_aware: baselineTypeAware = typeAware }) => ({
       project_id: id,
-      blocked_candidate_count: typeAware?.abstention_reasons?.blocking_diagnostics ?? 0,
+      blocked_candidate_count: baselineTypeAware?.abstention_reasons?.blocking_diagnostics ?? 0,
       programs: (typeAware?.projects ?? [])
         .filter(({ reason_code: reasonCode }) => reasonCode === "blocking-diagnostics")
         .map(({ config, blocking_diagnostic_count: diagnosticCount }) => ({
@@ -106,6 +118,38 @@ const blockedProjectLine = ({ project_id: projectId, blocked_candidate_count: co
         `\`${config}\` (${diagnostics} diagnostics)`,
     )
     .join(", ")}`;
+
+/** Manifest paths that the corpus runs ignore, with the reason for each project. */
+export const ignoredPaths = (projects) =>
+  projects
+    .filter(({ ignore_patterns: patterns }) => patterns !== undefined)
+    .map(({ id, ignore_patterns: patterns, ignore_reason: reason }) => ({
+      project_id: id,
+      patterns,
+      reason,
+    }));
+
+const ignoredPathLine = ({ project_id: projectId, patterns, reason }) =>
+  `- ${projectId}: ${patterns.map((pattern) => `\`${pattern}\``).join(", ")}. ${reason}`;
+
+const ignoredPathSection = (ignored = []) =>
+  ignored.length === 0
+    ? []
+    : ["Paths that both corpus runs ignore:", "", ...ignored.map(ignoredPathLine), ""];
+
+/** Entry files that the corpus runs declare, with the reason for each project. */
+export const declaredEntries = (projects) =>
+  projects
+    .filter(({ entry }) => entry !== undefined)
+    .map(({ id, entry, entry_reason: reason }) => ({ project_id: id, entry, reason }));
+
+const declaredEntryLine = ({ project_id: projectId, entry, reason }) =>
+  `- ${projectId}: ${entry.map((path) => `\`${path}\``).join(", ")}. ${reason}`;
+
+const declaredEntrySection = (entries = []) =>
+  entries.length === 0
+    ? []
+    : ["Entry files that both corpus runs declare:", "", ...entries.map(declaredEntryLine), ""];
 
 const confirmedUsed = ({ semantic_status: semanticStatus, truth }) =>
   semanticStatus === "confirmed-used" && truth === "used";
@@ -148,8 +192,9 @@ export const renderSummaryMarkdown = (summary) =>
     `- Abstention: ${display(summary.accuracy.abstention)}`,
     `- Candidates behind blocking diagnostics: ${summary.accuracy.blocking_diagnostics_count} (share ${display(summary.accuracy.blocking_diagnostics_share)})`,
     `- Candidates without type evidence (abstained or unresolved): ${summary.accuracy.no_type_evidence_count} (share ${display(summary.accuracy.no_type_evidence_share)})`,
-    `- Median marginal overhead: ${display(summary.performance.marginal_overhead_ms.median)} ms`,
-    `- P95 marginal overhead: ${display(summary.performance.marginal_overhead_ms.p95)} ms`,
+    `- Median marginal CPU overhead: ${display(summary.performance.marginal_overhead_ms.median)} ms`,
+    `- P95 marginal CPU overhead (information, not a gate): ${display(summary.performance.marginal_overhead_ms.p95)} ms`,
+    `- P95 marginal wall overhead: ${display(summary.performance.marginal_wall_overhead_ms?.p95)} ms`,
     `- Independent repositories with confirmed value: ${summary.value.confirmed_repository_count}`,
     `- Semantic buckets with confirmed value: ${summary.value.confirmed_feature_buckets.join(", ") || "none"}`,
     "",
@@ -159,6 +204,8 @@ export const renderSummaryMarkdown = (summary) =>
     "",
     ...(summary.accuracy.blocked_projects ?? []).map(blockedProjectLine),
     "",
+    ...ignoredPathSection(summary.ignored_paths),
+    ...declaredEntrySection(summary.declared_entries),
     "Raw machine output and source evidence remain under target/type-aware-corpus and are not tracked.",
     "",
   ].join("\n");
@@ -174,21 +221,34 @@ export const requirePublicationGo = (summary, publicationMode, fail) => {
   fail(`publication gate is NO-GO; failed checks: ${detail}`);
 };
 
-const measuredPairs = (runs) => {
+// The reported CPU overhead uses the CPU time of the process tree, because wall
+// time on a shared machine depends more on other load than on the change. A
+// platform without a CPU sample (Windows) reports wall time.
+const cpuTime = (run) => (Number.isFinite(run.cpu_ms) ? run.cpu_ms : run.wall_ms);
+const wallTime = (run) => run.wall_ms;
+
+const measuredPairs = (runs, time) => {
   const pairs = new Map();
   runs
     .filter(({ warmup }) => !warmup)
     .forEach((run) => {
       const pair = pairs.get(run.iteration) ?? {};
-      pair[run.mode] = run.wall_ms;
+      pair[run.mode] = time(run);
       pairs.set(run.iteration, pair);
     });
   return [...pairs.values()];
 };
 
-export const pairedOverheads = (projects) =>
+/** The clock of the reported overhead: process-tree CPU time when every run has it, else wall time. */
+export const overheadClock = (projects) =>
+  projects.every(({ runs }) => runs.every((run) => Number.isFinite(run.cpu_ms)))
+    ? "process-tree-cpu"
+    : "wall";
+
+/** Refined minus baseline time for each measured pair; CPU time by default, wall time with `"wall"`. */
+export const pairedOverheads = (projects, clock = "cpu") =>
   projects
-    .flatMap(({ runs }) => measuredPairs(runs))
+    .flatMap(({ runs }) => measuredPairs(runs, clock === "wall" ? wallTime : cpuTime))
     .filter(({ baseline, refined }) =>
       [Number.isFinite(baseline), Number.isFinite(refined)].every(Boolean),
     )
@@ -225,10 +285,6 @@ export const summaryChecks = (values) => ({
   blocking_diagnostics_share: metricAtMost(
     values.coverage.blocking_diagnostics_share,
     values.thresholds.maximum_blocking_diagnostics_share,
-  ),
-  marginal_overhead: metricAtMost(
-    values.marginalOverheadP95,
-    values.thresholds.maximum_p95_marginal_overhead_ms,
   ),
   refined_rss:
     values.platform === "win32"

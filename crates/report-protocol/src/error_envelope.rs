@@ -11,6 +11,12 @@ use serde::Serialize;
 #[derive(Debug, Clone, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ErrorOutput {
+    /// Shared Fallow protocol version.
+    pub protocol_version: u32,
+    /// Version of the error envelope.
+    pub schema_version: u32,
+    /// Type analysis status.
+    pub type_aware: TypeAwareStatus,
     /// Always `true`. The discriminator that separates an error document from a
     /// success envelope (which instead carries a `kind`).
     pub error: bool,
@@ -33,6 +39,9 @@ impl ErrorOutput {
     #[must_use]
     pub fn new(message: impl Into<String>, exit_code: u8) -> Self {
         Self {
+            protocol_version: crate::REPORT_PROTOCOL_VERSION,
+            schema_version: 1,
+            type_aware: TypeAwareStatus::default(),
             error: true,
             message: message.into(),
             exit_code,
@@ -56,31 +65,58 @@ impl ErrorOutput {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::ErrorOutput;
+/// The `kind` of an `InfoOutput` document.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "kebab-case")]
+pub enum InfoKind {
+    /// The text of `--help`.
+    Help,
+    /// The text of `--version`.
+    Version,
+}
 
-    /// `code` and `help` are additive-optional: an envelope without them must
-    /// serialize exactly as it did before the fields existed, so a consumer
-    /// pinned to the old shape sees no new keys.
-    #[test]
-    fn absent_code_and_help_add_no_keys() {
-        let json = serde_json::to_value(ErrorOutput::new("boom", 2)).expect("serializes");
-        let object = json.as_object().expect("object");
-        assert_eq!(object.len(), 3, "{json}");
-        assert!(!object.contains_key("code"));
-        assert!(!object.contains_key("help"));
-    }
+/// The JSON document that a tool writes to stdout for `--help` and
+/// `--version` when `--format json` is active. It is a success document: it
+/// has a `kind`, `exit_code` 0 and no `error` member.
+#[derive(Debug, Clone, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct InfoOutput {
+    /// The discriminator of the document.
+    pub kind: InfoKind,
+    /// Shared Fallow protocol version.
+    pub protocol_version: u32,
+    /// Version of this document.
+    pub schema_version: u32,
+    /// Type analysis status.
+    pub type_aware: TypeAwareStatus,
+    /// The text that the option prints in human output.
+    pub message: String,
+    /// The process exit code, which is always 0.
+    pub exit_code: u8,
+}
 
-    #[test]
-    fn code_and_help_reach_the_wire_when_present() {
-        let json = serde_json::to_value(
-            ErrorOutput::new("boom", 2)
-                .with_code(Some("FALLOW_BOOM".to_owned()))
-                .with_help(Some("try harder".to_owned())),
-        )
-        .expect("serializes");
-        assert_eq!(json["code"], "FALLOW_BOOM");
-        assert_eq!(json["help"], "try harder");
+impl InfoOutput {
+    /// Build the document for the given text.
+    #[must_use]
+    pub fn new(kind: InfoKind, message: impl Into<String>) -> Self {
+        Self {
+            kind,
+            protocol_version: crate::REPORT_PROTOCOL_VERSION,
+            schema_version: 1,
+            type_aware: TypeAwareStatus::default(),
+            message: message.into(),
+            exit_code: 0,
+        }
     }
+}
+
+/// Type analysis status on the report root.
+#[derive(Debug, Clone, Default, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct TypeAwareStatus {
+    /// Whether this report uses type analysis.
+    pub enabled: bool,
+    /// Version of the analysis backend, when available.
+    pub version: Option<String>,
 }

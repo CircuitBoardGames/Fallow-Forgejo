@@ -33,11 +33,11 @@ fn angular_non_hyphenated_element_selector_supplies_optional_input() {
 fn reports_used_optional_prop_missing_from_known_callers() {
     let root = fixture_path("absent-component-prop");
     let config: FallowConfig = serde_json::from_value(serde_json::json!({
-        "rules": { "absent-component-props": "warn" }
+        "rules": { "absent-component-prop": "warn" }
     }))
     .expect("valid rule configuration");
     let config = config.resolve(root, OutputFormat::Human, 4, true, true, None);
-    let results = fallow_core::analyze(&config).expect("analysis succeeds");
+    let results = crate::run(&config).expect("analysis succeeds");
     let output = serde_json::to_value(results).expect("results serialize");
     let finding = output
         .get("absent_component_props")
@@ -51,7 +51,12 @@ fn reports_used_optional_prop_missing_from_known_callers() {
     assert_eq!(finding["component_name"], "Card");
     assert_eq!(finding["has_default"], true);
     assert_eq!(finding["line"], 3);
-    assert_eq!(finding["inspected_call_sites"][0]["line"], 2);
+    assert_eq!(finding["inspected_call_sites"][0]["line"], 10);
+    assert_eq!(
+        output["absent_component_props"].as_array().unwrap().len(),
+        1,
+        "Parts.Badge can supply label"
+    );
 }
 
 fn analyze_project(
@@ -81,12 +86,15 @@ fn analyze_visible_project(
         std::fs::write(path, source).unwrap();
     }
     let config: FallowConfig = serde_json::from_value(
-        serde_json::json!({"entry":[entry],"rules":{"absent-component-props":"warn"}}),
+        serde_json::json!({"entry":[entry],"rules":{"absent-component-prop":"warn"}}),
     )
     .unwrap();
     let mut config = config.resolve(root, OutputFormat::Human, 4, true, true, None);
-    config.auto_imports = deps.get("nuxt").is_some();
-    fallow_core::analyze(&config).expect("private application analysis")
+    config.runtime = config.runtime.with_value(
+        fallow_config::ResolvedConfigFlags::AUTO_IMPORTS,
+        deps.get("nuxt").is_some(),
+    );
+    crate::run(&config).expect("private application analysis")
 }
 
 #[test]
@@ -622,7 +630,7 @@ fn suppression_default_off_and_legacy_rule_remain_distinct() {
     let root = fixture_path("absent-component-prop");
     let default = FallowConfig::default().resolve(root, OutputFormat::Human, 4, true, true, None);
     assert!(
-        fallow_core::analyze(&default)
+        crate::run(&default)
             .unwrap()
             .absent_component_props
             .is_empty(),
@@ -838,11 +846,11 @@ fn cached_optional_input_evidence_matches_fresh_analysis() {
         std::fs::copy(root.join(path), target.join(path)).unwrap();
     }
     let config: FallowConfig =
-        serde_json::from_value(serde_json::json!({"rules":{"absent-component-props":"warn"}}))
+        serde_json::from_value(serde_json::json!({"rules":{"absent-component-prop":"warn"}}))
             .unwrap();
     let config = config.resolve(target, OutputFormat::Human, 4, false, true, None);
-    let cold = fallow_core::analyze(&config).unwrap();
-    let warm = fallow_core::analyze(&config).unwrap();
+    let cold = crate::run(&config).unwrap();
+    let warm = crate::run(&config).unwrap();
     assert!(
         cold.absent_component_props
             .iter()
@@ -1024,6 +1032,740 @@ fn immutable_template_aliases_forwarded_to_external_consumers_are_opaque() {
                 .absent_component_props
                 .is_empty(),
             "opaque template alias consumer: {entry}"
+        );
+    }
+}
+
+#[test]
+fn vue_template_text_and_unrelated_bindings_do_not_hide_absent_props() {
+    let deps = serde_json::json!({"vue":"*"});
+    let notice = "<script setup lang='ts'>const { detail = false } = defineProps<{ detail?: boolean }>();</script><template><span v-if='detail'>Details</span></template>";
+    let app = "<script setup lang='ts'>import Notice from './Notice.vue';</script><template><Notice /><p>First | Second</p><p>as function =></p><div v-for='item in items'>{{ item }}</div><button @click='() => handle()'>{{ a || b }}</button></template>";
+    let result = analyze_project(
+        deps.clone(),
+        "src/App.vue",
+        &[("src/App.vue", app), ("src/Notice.vue", notice)],
+    );
+    assert_eq!(
+        result
+            .absent_component_props
+            .iter()
+            .map(|f| f.prop.prop_name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["detail"]
+    );
+    // Quiet controls: genuine shadowing by v-for or v-slot keeps Notice uncertain.
+    for shadowed in [
+        "<script setup lang='ts'>import Notice from './Notice.vue';</script><template><div v-for='Notice in items'><Notice /></div></template>",
+        "<script setup lang='ts'>import Notice from './Notice.vue';</script><template><Slot v-slot='{ Notice }'><Notice /></Slot></template>",
+        "<script setup lang='ts'>import Notice from './Notice.vue';</script><template><Slot #default='Notice'><Notice /></Slot></template>",
+    ] {
+        assert!(
+            analyze_project(
+                deps.clone(),
+                "src/App.vue",
+                &[("src/App.vue", shadowed), ("src/Notice.vue", notice)],
+            )
+            .absent_component_props
+            .is_empty(),
+            "shadowed Vue binding must abstain: {shadowed}"
+        );
+    }
+}
+
+#[test]
+fn vue_builtin_and_unrelated_unresolved_tags_do_not_hide_absent_props() {
+    let deps = serde_json::json!({"vue":"*"});
+    let notice = "<script setup lang='ts'>const { detail = false } = defineProps<{ detail?: boolean }>();</script><template><span v-if='detail'>Details</span></template>";
+    let app = "<script setup lang='ts'>import Notice from './Notice.vue'; import Aside from './Aside.vue';</script><template><Notice /><Aside /></template>";
+    for aside in [
+        "<template><Transition><p>Ready</p></Transition></template>",
+        "<template><KeepAlive><p>Ready</p></KeepAlive></template>",
+        "<template><router-view /><v-icon /><status-dot /></template>",
+    ] {
+        let result = analyze_project(
+            deps.clone(),
+            "src/App.vue",
+            &[
+                ("src/App.vue", app),
+                ("src/Notice.vue", notice),
+                ("src/Aside.vue", aside),
+            ],
+        );
+        assert_eq!(
+            result
+                .absent_component_props
+                .iter()
+                .map(|f| f.prop.prop_name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["detail"],
+            "unrelated Vue tag must not hide Notice.detail: {aside}"
+        );
+    }
+    // Quiet controls: an unresolved tag matching Notice (direct or directory-prefixed) abstains.
+    for matching in [
+        "<template><Notice detail /></template>",
+        "<template><ui-notice detail /></template>",
+    ] {
+        assert!(
+            analyze_project(
+                deps.clone(),
+                "src/App.vue",
+                &[
+                    ("src/App.vue", app),
+                    ("src/Notice.vue", notice),
+                    ("src/Aside.vue", matching),
+                ],
+            )
+            .absent_component_props
+            .is_empty(),
+            "matching unresolved Vue tag must abstain: {matching}"
+        );
+    }
+}
+
+#[test]
+fn vue_kebab_client_namespace_and_alias_tags_stay_quiet() {
+    let deps = serde_json::json!({"vue":"*"});
+    let notice = "<script setup lang='ts'>const { detail = false } = defineProps<{ detail?: boolean }>();</script><template><span v-if='detail'>Details</span></template>";
+    let app = "<script setup lang='ts'>import Notice from './Notice.vue'; import Aside from './Aside.vue';</script><template><Notice /><Aside /></template>";
+    let kebab_app = "<script setup lang='ts'>import StatusDot from './components/status-dot.vue'; import Aside from './Aside.vue';</script><template><StatusDot /><Aside /></template>";
+    for aside in [
+        "<template><StatusDot detail /></template>",
+        "<template><status-dot detail /></template>",
+    ] {
+        assert!(
+            analyze_project(
+                deps.clone(),
+                "src/App.vue",
+                &[
+                    ("src/App.vue", kebab_app),
+                    ("src/components/status-dot.vue", notice),
+                    ("src/Aside.vue", aside),
+                ],
+            )
+            .absent_component_props
+            .is_empty(),
+            "kebab-case Vue file matched by unresolved tag must abstain: {aside}"
+        );
+    }
+    // Mode-suffixed `.client.vue` file matched by unresolved `<Notice detail />`.
+    let client_app = "<script setup lang='ts'>import Notice from './Notice.client.vue'; import Aside from './Aside.vue';</script><template><Notice /><Aside /></template>";
+    assert!(
+        analyze_project(
+            deps.clone(),
+            "src/App.vue",
+            &[
+                ("src/App.vue", client_app),
+                ("src/Notice.client.vue", notice),
+                ("src/Aside.vue", "<template><Notice detail /></template>"),
+            ],
+        )
+        .absent_component_props
+        .is_empty(),
+        "mode-suffixed .client.vue matched by unresolved tag must abstain"
+    );
+    // Namespace component tag `<UI.Alert detail />` and local script alias `const Lazy = X; <Lazy detail />`.
+    assert!(
+        analyze_project(
+            deps.clone(),
+            "src/App.vue",
+            &[
+                ("src/App.vue", app),
+                ("src/Notice.vue", notice),
+                ("src/ui.ts", "export { default as Alert } from './Notice.vue';"),
+                (
+                    "src/Aside.vue",
+                    "<script setup lang='ts'>import * as UI from './ui';</script><template><UI.Alert detail /></template>",
+                ),
+            ],
+        )
+        .absent_component_props
+        .is_empty(),
+        "namespace component tag supplying detail must stay quiet"
+    );
+    assert!(
+        analyze_project(
+            deps,
+            "src/App.vue",
+            &[
+                ("src/App.vue", app),
+                ("src/Notice.vue", notice),
+                (
+                    "src/Aside.vue",
+                    "<script setup lang='ts'>import X from './Notice.vue'; const Lazy = X;</script><template><Lazy detail /></template>",
+                ),
+            ],
+        )
+        .absent_component_props
+        .is_empty(),
+        "local script alias supplying detail must stay quiet"
+    );
+}
+
+#[test]
+fn vue_native_only_component_is_preserves_absent_props() {
+    let deps = serde_json::json!({"vue":"*"});
+    let notice = "<script setup lang='ts'>const { detail = false } = defineProps<{ detail?: boolean }>();</script><template><span v-if='detail'>Details</span></template>";
+    let app = "<script setup lang='ts'>import Notice from './Notice.vue'; import Aside from './Aside.vue';</script><template><Notice /><Aside /></template>";
+    for aside in [
+        "<script setup lang='ts'>const compact = Math.random() > 0.5;</script><template><component :is=\"compact ? 'label' : 'span'\">Title</component></template>",
+        "<template><component is='button' /></template>",
+        "<template><component :is=\"'button'\" /></template>",
+    ] {
+        let result = analyze_project(
+            deps.clone(),
+            "src/App.vue",
+            &[
+                ("src/App.vue", app),
+                ("src/Notice.vue", notice),
+                ("src/Aside.vue", aside),
+            ],
+        );
+        assert_eq!(
+            result
+                .absent_component_props
+                .iter()
+                .map(|f| f.prop.prop_name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["detail"],
+            "native-only <component is> must not hide Notice.detail: {aside}"
+        );
+    }
+    // Quiet controls: dynamic component, custom tag, or v-bind spread on <component> abstains.
+    for dynamic_aside in [
+        "<script setup lang='ts'>const tag = getTag();</script><template><component :is='tag' /></template>",
+        "<template><component is='vue:Notice' /></template>",
+        "<template><component :is=\"'label'\" v-bind='attrs' /></template>",
+    ] {
+        assert!(
+            analyze_project(
+                deps.clone(),
+                "src/App.vue",
+                &[
+                    ("src/App.vue", app),
+                    ("src/Notice.vue", notice),
+                    ("src/Aside.vue", dynamic_aside),
+                ],
+            )
+            .absent_component_props
+            .is_empty(),
+            "dynamic <component is> must abstain: {dynamic_aside}"
+        );
+    }
+}
+
+#[test]
+fn vue_local_interface_and_static_props_member_reads_report_exact_props() {
+    let deps = serde_json::json!({"vue":"*"});
+    let app = "<script setup lang='ts'>import Notice from './Notice.vue';</script><template><Notice label='Hi' /></template>";
+    // Issue #7904: bare template read and static props.detail read with local interface.
+    for notice in [
+        "<script setup lang='ts'>interface Props { label: string; detail?: boolean; spare?: string; } const props = defineProps<Props>(); const title = props.label;</script><template><span v-if='detail'>{{ title }}</span></template>",
+        "<script setup lang='ts'>interface Props { label: string; detail?: boolean; spare?: string; } const props = defineProps<Props>(); const title = props.label;</script><template><span v-if='props.detail'>{{ title }}</span></template>",
+    ] {
+        let result = analyze_project(
+            deps.clone(),
+            "src/App.vue",
+            &[("src/App.vue", app), ("src/Notice.vue", notice)],
+        );
+        assert_eq!(
+            result
+                .absent_component_props
+                .iter()
+                .map(|f| f.prop.prop_name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["detail"],
+            "only read optional prop detail should be reported: {notice}"
+        );
+    }
+    // Issue #7905: inline defineProps with static props.detail reports absent detail and unused spare.
+    let inline_notice = "<script setup lang='ts'>const props = defineProps<{ detail?: boolean; spare?: string }>();</script><template><span v-if='props.detail'>Details</span></template>";
+    let inline_app = "<script setup lang='ts'>import Notice from './Notice.vue';</script><template><Notice /></template>";
+    let result = analyze_project(
+        deps.clone(),
+        "src/App.vue",
+        &[
+            ("src/App.vue", inline_app),
+            ("src/Notice.vue", inline_notice),
+        ],
+    );
+    assert_eq!(
+        result
+            .absent_component_props
+            .iter()
+            .map(|f| f.prop.prop_name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["detail"]
+    );
+    assert_eq!(
+        result
+            .unused_component_props
+            .iter()
+            .map(|p| p.prop.prop_name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["spare"]
+    );
+    // Quiet controls: whole-object uses in template or script, and shadowed script bindings, remain quiet.
+    for quiet_notice in [
+        "<script setup lang='ts'>const props = defineProps<{ detail?: boolean; spare?: string }>();</script><template><pre>{{ JSON.stringify(props) }}</pre></template>",
+        "<script setup lang='ts'>const props = defineProps<{ detail?: boolean; spare?: string }>();</script><template><div v-bind='props' /></template>",
+        "<script setup lang='ts'>interface Props { label: string; detail?: boolean; } const props = defineProps<Props>(); const refs = toRefs(props);</script><template><span v-if='detail'>{{ refs }}</span></template>",
+        "<script setup lang='ts'>interface Props { label: string; detail?: boolean; } const props = defineProps<Props>();</script><template><div v-bind='$attrs' /><span v-if='props.detail'>Details</span></template>",
+        "<script setup lang='ts'>interface Props { detail?: boolean; } const props = defineProps<Props>(); const detail = 'static';</script><template><b>{{ detail }}</b></template>",
+        "<script setup lang='ts'>import { detail } from './d'; interface Props { detail?: boolean; } const props = defineProps<Props>();</script><template><b>{{ detail }}</b></template>",
+    ] {
+        let quiet = analyze_project(
+            deps.clone(),
+            "src/App.vue",
+            &[
+                ("src/App.vue", app),
+                ("src/Notice.vue", quiet_notice),
+                ("src/d.ts", "export const detail = 'static';"),
+            ],
+        );
+        assert!(
+            quiet.absent_component_props.is_empty() && quiet.unused_component_props.is_empty(),
+            "whole-object props use, $attrs fallthrough, or shadowed script binding must remain quiet: {quiet_notice}"
+        );
+    }
+}
+
+#[test]
+fn dotted_jsx_function_expressions_and_namespaces_keep_unrelated_findings() {
+    let deps = serde_json::json!({"react":"*"});
+    let object_expr = "import {Card} from './Card';\n\
+        const Parts = { Tree: function Tree({ label, n }: { label?: string; n: number }): any { return <div>{label}{n > 0 && <Tree n={n - 1} />}</div>; } };\n\
+        export const app = <><Card /><Parts.Tree n={2} label='x' /></>;";
+    let member_expr = "import {Card} from './Card';\n\
+        const Host: any = {};\n\
+        Host.Tree = function Tree({ label, n }: { label?: string; n: number }): any { return <div>{label}{n > 0 && <Tree n={n - 1} />}</div>; };\n\
+        export const app = <><Card /><Host.Tree n={2} label='x' /></>;";
+    let memo_expr = "import { memo } from 'react';\n\
+        import {Card} from './Card';\n\
+        const Wrapped = memo(function Tree({ label, n }: { label?: string; n: number }): any { return <div>{label}{n > 0 && <Tree n={n - 1} />}</div>; });\n\
+        export const app = <><Card /><Wrapped n={2} label='x' /></>;";
+    let local_namespace = "import {Card} from './Card';\n\
+        namespace UI {\n\
+          export const Badge = ({ label }: { label?: string }) => <p>{label}</p>;\n\
+          export function Tag({ tone }: { tone?: string }) { return <p>{tone}</p>; }\n\
+          export const Row = () => <><Badge /><Tag /></>;\n\
+        }\n\
+        export const app = <><Card /><UI.Row /><UI.Badge label='x' /><UI.Tag tone='info' /></>;";
+    for main in [object_expr, member_expr, memo_expr, local_namespace] {
+        let result = analyze_project(
+            deps.clone(),
+            "src/main.tsx",
+            &[("src/main.tsx", main), ("src/Card.tsx", OPTIONAL_CARD)],
+        );
+        let findings: Vec<_> = result
+            .absent_component_props
+            .iter()
+            .map(|f| (f.prop.component_name.as_str(), f.prop.prop_name.as_str()))
+            .collect();
+        assert_eq!(
+            findings,
+            vec![("Card", "flag")],
+            "only unrelated Card.flag should be reported: {main}"
+        );
+    }
+
+    let merged_panel = "export function Panel({ tone }: { tone?: string }) { return <section>{tone}</section>; }\n\
+        export namespace Panel {\n\
+          export const Badge = ({ label }: { label?: string }) => <span>{label}</span>;\n\
+          export const Row = () => <Badge />;\n\
+        }";
+    let merged_main = "import {Card} from './Card';\n\
+        import {Panel} from './Panel';\n\
+        export const app = <><Card /><Panel /><Panel.Row /><Panel.Badge label='x' /></>;";
+    let merged_result = analyze_project(
+        deps,
+        "src/main.tsx",
+        &[
+            ("src/main.tsx", merged_main),
+            ("src/Card.tsx", OPTIONAL_CARD),
+            ("src/Panel.tsx", merged_panel),
+        ],
+    );
+    let merged_findings: Vec<_> = merged_result
+        .absent_component_props
+        .iter()
+        .map(|f| (f.prop.component_name.as_str(), f.prop.prop_name.as_str()))
+        .collect();
+    assert_eq!(
+        merged_findings,
+        vec![("Card", "flag")],
+        "merged function + namespace must not falsely report Badge.label"
+    );
+}
+
+#[test]
+fn named_function_expression_binding_and_default_export_keep_findings() {
+    let deps = serde_json::json!({"react":"*"});
+    // Outer variable binding of a named function expression still reports absent props.
+    let named_fn_const = "const Badge = function Badge({ label }: { label?: string }) { return <span>{label}</span>; };\n\
+        export const app = <Badge />;";
+    let named_fn_result = analyze_project(
+        deps.clone(),
+        "src/main.tsx",
+        &[("src/main.tsx", named_fn_const)],
+    );
+    let named_fn_findings: Vec<_> = named_fn_result
+        .absent_component_props
+        .iter()
+        .map(|f| (f.prop.component_name.as_str(), f.prop.prop_name.as_str()))
+        .collect();
+    assert_eq!(
+        named_fn_findings,
+        vec![("Badge", "label")],
+        "outer Badge binding must still report missing label"
+    );
+
+    // Default-exported named function declaration still reports absent props.
+    let default_card = "export default function DefaultCard({ flag = false }: { flag?: boolean }) { return <p>{flag ? 'yes' : 'no'}</p>; }";
+    let default_main =
+        "import DefaultCard from './DefaultCard'; export const app = <DefaultCard />;";
+    let default_result = analyze_project(
+        deps,
+        "src/main.tsx",
+        &[
+            ("src/main.tsx", default_main),
+            ("src/DefaultCard.tsx", default_card),
+        ],
+    );
+    let default_findings: Vec<_> = default_result
+        .absent_component_props
+        .iter()
+        .map(|f| (f.prop.component_name.as_str(), f.prop.prop_name.as_str()))
+        .collect();
+    assert_eq!(
+        default_findings,
+        vec![("DefaultCard", "flag")],
+        "export default function declaration must still report missing flag"
+    );
+}
+
+#[test]
+fn namespace_aliases_and_import_equals_abstain_without_hiding_unrelated_findings() {
+    let deps = serde_json::json!({"react":"*"});
+    let badge_file = "export const Badge = ({ label }: { label?: string }) => <p>{label}</p>;";
+    let local_alias = "import {Card} from './Card';\n\
+        const Badge = ({ label }: { label?: string }) => <p>{label}</p>;\n\
+        namespace UI { export const Label = Badge; }\n\
+        export const app = <><Card /><Badge /><UI.Label label='x' /></>;";
+    let local_import_equals = "import {Card} from './Card';\n\
+        const Badge = ({ label }: { label?: string }) => <p>{label}</p>;\n\
+        namespace UI { export import Label = Badge; }\n\
+        export const app = <><Card /><Badge /><UI.Label label='x' /></>;";
+    let imported_alias = "import {Card} from './Card';\n\
+        import {Badge} from './Badge';\n\
+        export namespace UI { export const Label = Badge; }\n\
+        export const app = <><Card /><Badge /><UI.Label label='x' /></>;";
+    let namespace_import_alias = "import {Card} from './Card';\n\
+        import {Badge} from './Badge';\n\
+        import * as Parts from './Badge';\n\
+        export namespace UI { export const P = Parts; }\n\
+        export const app = <><Card /><Badge /><UI.P.Badge label='x' /></>;";
+    let imported_import_equals = "import {Card} from './Card';\n\
+        import {Badge} from './Badge';\n\
+        import * as Parts from './Badge';\n\
+        export namespace UI { export import P = Parts; }\n\
+        export const app = <><Card /><Badge /><UI.P.Badge label='x' /></>;";
+    for main in [
+        local_alias,
+        local_import_equals,
+        imported_alias,
+        namespace_import_alias,
+        imported_import_equals,
+    ] {
+        let result = analyze_project(
+            deps.clone(),
+            "src/main.tsx",
+            &[
+                ("src/main.tsx", main),
+                ("src/Card.tsx", OPTIONAL_CARD),
+                ("src/Badge.tsx", badge_file),
+            ],
+        );
+        let findings: Vec<_> = result
+            .absent_component_props
+            .iter()
+            .map(|f| (f.prop.component_name.as_str(), f.prop.prop_name.as_str()))
+            .collect();
+        assert_eq!(
+            findings,
+            vec![("Card", "flag")],
+            "namespace alias must not falsely report Badge.label: {main}"
+        );
+    }
+
+    // Positive control: Lit class expression still reports an absent optional property.
+    let lit_card = "import { LitElement, html } from 'lit';\n\
+        import { property } from 'lit/decorators.js';\n\
+        export const Card = class Card extends LitElement {\n\
+          @property() flag?: boolean;\n\
+          render() { return html`<p>${this.flag}</p>`; }\n\
+        };\n\
+        customElements.define('x-card', Card);";
+    let lit_main =
+        "import { html } from 'lit'; import './Card'; export const view = html`<x-card></x-card>`;";
+    assert_flagged(&analyze_project(
+        serde_json::json!({"lit":"*"}),
+        "src/main.ts",
+        &[("src/main.ts", lit_main), ("src/Card.ts", lit_card)],
+    ));
+}
+
+/// The `Badge.tsx` and `other.tsx` pair renders `<Badge />` without `label`, so
+/// only a caller in `main` can hold back the `Badge.label` finding. `Card` has
+/// one ESM caller without `flag` and is the control for unrelated components.
+fn findings_with_commonjs_caller(main: &str, extra: &[(&str, &str)]) -> Vec<String> {
+    let main = format!(
+        "import {{other}} from './other'; import {{Card}} from './Card';\n\
+        export const page = <>{{other}}<Card /></>;\n{main}"
+    );
+    let mut files = vec![
+        ("src/main.tsx", main.as_str()),
+        ("src/Card.tsx", OPTIONAL_CARD),
+        (
+            "src/Badge.tsx",
+            "export const Badge = ({ label }: { label?: string }) => <p>{label}</p>;",
+        ),
+        (
+            "src/other.tsx",
+            "import {Badge} from './Badge'; export const other = <Badge />;",
+        ),
+    ];
+    for file in extra {
+        files.retain(|(path, _)| path != &file.0);
+        files.push(*file);
+    }
+    analyze_project(serde_json::json!({"react":"*"}), "src/main.tsx", &files)
+        .absent_component_props
+        .iter()
+        .map(|f| format!("{}.{}", f.prop.component_name, f.prop.prop_name))
+        .collect()
+}
+
+#[test]
+fn commonjs_callers_that_supply_a_prop_prevent_a_finding() {
+    for main in [
+        "const Parts = require('./Badge'); export const app = <Parts.Badge label='x' />;",
+        "import Parts = require('./Badge'); export const app = <Parts.Badge label='x' />;",
+        "const { Badge } = require('./Badge'); export const app = <Badge label='x' />;",
+        "const { Badge: B } = require('./Badge'); export const app = <B label='x' />;",
+        "const { Badge: B, ...rest } = require('./Badge'); export const app = <B label='x' />;",
+        "const { ...rest } = require('./Badge'); export const app = <rest.Badge label='x' />;",
+        "const { ['Bad' + 'ge']: B } = require('./Badge'); export const app = <B label='x' />;",
+        "const B = require('./Badge').Badge; export const app = <B label='x' />;",
+        "const { Badge: B } = require('./Badge') as typeof import('./Badge'); export const app = <B label='x' />;",
+        "const Parts = require('./Badge'); const UI = Parts; export const app = <UI.Badge label='x' />;",
+        "export const App = () => { const { Badge } = require('./Badge'); return <Badge label='x' />; };",
+        "let Parts; Parts = require('./Badge'); export const app = <Parts.Badge label='x' />;",
+        "let Parts = require('./Card'); Parts = require('./Badge'); export const app = <Parts.Badge label='x' />;",
+        "export const app = render(require('./Badge').Badge, { label: 'x' });",
+        "const Parts = require('./Badge'); export const app = render(Parts.Badge, { label: 'x' });",
+        "declare const require: any; const { Badge } = require('./Badge'); export const app = <Badge label='x' />;",
+        "import { createRequire as make } from 'node:module'; const require = make(import.meta.url); const { Badge } = require('./Badge'); export const app = <Badge label='x' />;",
+        "import { createRequire } from 'node:module'; const load = createRequire(import.meta.url); const { Badge } = load('./Badge'); export const app = <Badge label='x' />;",
+        "const { Badge } = require('node:module').createRequire(__filename)('./Badge'); export const app = <Badge label='x' />;",
+        "const B = require('node:module').createRequire(__filename)('./Badge').Badge; export const app = <B label='x' />;",
+        "namespace UI { export const Parts = require('./Badge'); } export const app = <UI.Parts.Badge label='x' />;",
+    ] {
+        let findings = findings_with_commonjs_caller(main, &[]);
+        assert!(!findings.contains(&"Badge.label".to_string()), "{main}");
+        // `let Parts = require('./Card')` makes `Card` open as well.
+        assert_eq!(
+            findings.contains(&"Card.flag".to_string()),
+            !main.contains("require('./Card')"),
+            "{main}"
+        );
+    }
+}
+
+#[test]
+fn commonjs_default_and_barrel_callers_that_supply_a_prop_prevent_a_finding() {
+    let default_badge =
+        "export default function Badge({ label }: { label?: string }) { return <p>{label}</p>; }";
+    let default_other = "import Badge from './Badge'; export const other = <Badge />;";
+    let files = [
+        ("src/Badge.tsx", default_badge),
+        ("src/other.tsx", default_other),
+    ];
+    for main in [
+        "const Badge = require('./Badge'); export const app = <Badge label='x' />;",
+        "const Badge = require('./Badge')['default']; export const app = <Badge label='x' />;",
+        "const Badge = require('./Badge').default; export const app = <Badge label='x' />;",
+        "const { default: Badge } = require('./Badge'); export const app = <Badge label='x' />;",
+    ] {
+        assert_eq!(
+            findings_with_commonjs_caller(main, &files),
+            ["Card.flag"],
+            "{main}"
+        );
+    }
+    for main in [
+        "",
+        "const Badge = require('./Badge'); export const app = <Badge />;",
+        "const Badge = require('./Badge')['default']; export const app = <Badge />;",
+    ] {
+        assert_eq!(
+            findings_with_commonjs_caller(main, &files),
+            ["Badge.label", "Card.flag"],
+            "the default export reports without a caller that supplies the prop: {main}"
+        );
+    }
+
+    for barrel in [
+        "export import Parts = require('./Badge');",
+        "import Parts = require('./Badge'); export { Parts };",
+        "export const Parts = require('./Badge');",
+    ] {
+        let main =
+            "import { Parts } from './barrel'; export const app = <Parts.Badge label='x' />;";
+        assert_eq!(
+            findings_with_commonjs_caller(main, &[("src/barrel.ts", barrel)]),
+            ["Card.flag"],
+            "{barrel}"
+        );
+    }
+
+    for barrel in [
+        "export { Badge } from './Badge';",
+        "const { Badge } = require('./Badge'); export { Badge };",
+        "export const { Badge } = require('./Badge');",
+        "export const Badge = require('./Badge').Badge;",
+    ] {
+        for main in [
+            "const { Badge } = require('./barrel'); export const app = <Badge label='x' />;",
+            "import { Badge } from './barrel'; export const app = <Badge label='x' />;",
+        ] {
+            assert_eq!(
+                findings_with_commonjs_caller(main, &[("src/barrel.tsx", barrel)]),
+                ["Card.flag"],
+                "{barrel} {main}"
+            );
+        }
+    }
+}
+
+#[test]
+fn template_tags_of_commonjs_bindings_supply_props() {
+    let badge = "export const Badge = ({ label }: { label?: string }) => <p>{label}</p>;";
+    for (loader, tag, expected) in [
+        (
+            "const { Badge: B } = require('./Badge');",
+            "<B label='x' />",
+            0,
+        ),
+        ("const { Badge: B } = require('./Badge');", "<B />", 1),
+        ("const B = Badge;", "<B label='x' />", 0),
+        (
+            "const Parts = require('./Badge');",
+            "<Parts.Badge label='x' />",
+            0,
+        ),
+        ("const Parts = require('./Badge');", "<Parts.Badge />", 1),
+        (
+            "import Parts = require('./Badge');",
+            "<Parts.Badge label='x' />",
+            0,
+        ),
+    ] {
+        let app = format!("---\nimport {{ Badge }} from './Badge';\n{loader}\n---\n<Badge />{tag}");
+        let results = analyze_project(
+            serde_json::json!({"astro":"*","react":"*"}),
+            "src/App.astro",
+            &[("src/App.astro", &app), ("src/Badge.tsx", badge)],
+        );
+        assert_eq!(
+            results.absent_component_props.len(),
+            expected,
+            "{loader} {tag}"
+        );
+    }
+}
+
+#[test]
+fn svelte_tags_of_commonjs_bindings_supply_props() {
+    let badge =
+        "<script lang=\"ts\">let { label }: { label?: string } = $props();</script><p>{label}</p>";
+    let load = "const B = require('./Badge.svelte').default;";
+    for (module, instance, template, expected) in [
+        ("", load, "<B label='x' />", 0),
+        ("", load, "<B />", 1),
+        (load, "", "<B label='x' />", 0),
+        (load, "", "<B />", 0),
+        (
+            "import { mount } from 'svelte'; const B = require('./Badge.svelte').default; mount(B, { props: { label: 'x' } });",
+            "",
+            "<B />",
+            0,
+        ),
+        ("", "", "{#if true}{@const x = 1}{x}{/if}", 1),
+        // `B` in the block is another component, so the callers are not known.
+        ("", load, "{#if true}{@const B = Other}<B />{/if}", 0),
+    ] {
+        let app = format!(
+            "<script module>{module}</script><script>import Badge from './Badge.svelte'; {instance}</script><Badge />{template}"
+        );
+        let results = analyze_project(
+            serde_json::json!({"svelte":"*"}),
+            "src/App.svelte",
+            &[("src/App.svelte", &app), ("src/Badge.svelte", badge)],
+        );
+        assert_eq!(
+            results.absent_component_props.len(),
+            expected,
+            "{module} {instance} {template}"
+        );
+    }
+}
+
+#[test]
+fn a_local_require_function_is_not_a_component_caller() {
+    let main = "function require(name: string) { return makeParts(name); } const Parts = require('./Badge'); export const app = <Parts.Badge />;";
+    // `other` renders nothing, so `main` holds the only possible caller.
+    let extra = [("src/other.tsx", "export const other = null;")];
+    assert_eq!(findings_with_commonjs_caller(main, &extra), ["Card.flag"]);
+    let factory = "const make = (base: string) => (name: string) => makeParts(base, name); const require = make(import.meta.url); const { Badge } = require('./Badge'); export const app = <Badge />;";
+    assert_eq!(
+        findings_with_commonjs_caller(factory, &extra),
+        ["Card.flag"]
+    );
+    let loaded = main.replace("function require", "function load");
+    assert_eq!(
+        findings_with_commonjs_caller(&loaded, &extra),
+        ["Badge.label", "Card.flag"],
+        "the module loader gives a caller"
+    );
+}
+
+#[test]
+fn commonjs_callers_that_do_not_supply_a_prop_keep_the_finding() {
+    for main in [
+        "const Parts = require('./Badge'); export const app = <Parts.Badge />;",
+        "import Parts = require('./Badge'); export const app = <Parts.Badge />;",
+        "const { Badge: B } = require('./Badge'); export const app = <B />;",
+        "const { Badge: B, ...rest } = require('./Badge'); export const app = <B />;",
+        "const B = require('./Badge').Badge; export const app = <B />;",
+        // A load whose value nothing reads is not a caller.
+        "require('./Badge');",
+        // The rendered binding is a parameter, not the loaded component.
+        "const { Badge } = require('./Badge'); export const row = (Badge: any) => <Badge label='x' />;",
+        // `require` is a local binding, not the module loader.
+        "export const load = (require: any) => { const { Badge } = require('./Badge'); return <Badge label='x' />; };",
+        "export const load = () => { const require = makeLoader(); const { Badge } = require('./Badge'); return <Badge label='x' />; };",
+        // A nested pattern key and a renamed binding share the name `config`.
+        "const { config: { version }, default: config } = require('external-settings');",
+        // Loads that do not resolve to a project file.
+        "const { Badge } = require('external-badge'); export const app = <Badge label='x' />;",
+        "const Parts = require('./missing'); export const app = <Parts.Badge label='x' />;",
+    ] {
+        assert_eq!(
+            findings_with_commonjs_caller(main, &[]),
+            ["Badge.label", "Card.flag"],
+            "{main}"
         );
     }
 }

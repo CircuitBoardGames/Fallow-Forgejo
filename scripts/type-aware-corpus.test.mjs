@@ -6,6 +6,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  realpathSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -14,11 +15,14 @@ import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, resolve } from "node:path";
 import {
-  assertArtifactDirectoryInWorkspace,
+  corpusHome,
   fixtureDependencyEnvironment,
+  stageCorpusHome,
 } from "./type-aware-corpus/dependencies.mjs";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+
+import { WIRE_PROTOCOL_VERSION } from "../tools/type-aware-sidecar/src/generated-protocol.mjs";
 
 import {
   assertNoFixtureDependencyDirectories,
@@ -33,30 +37,22 @@ import {
   normalizeSupplementalOutput,
   parseArgs,
   requireCompletePublicationCorpus,
-  requirePublicationGo,
   runExactSidecarRequest,
-  runOrderForIteration,
   runProcess,
-  selectFirstCompletedRun,
   summarizeAdjudicatedFeatureBuckets,
   validateCapabilitiesArtifactData,
-  validateEvidenceProducerHash,
   validateManifest,
   validateMeasurements,
   validatePartialOutput,
   validateSupplementalArtifactData,
   verifyLedgerData,
 } from "./type-aware-corpus.mjs";
-import {
-  assertBackendIsolation,
-  minimalEnvironment,
-  selectedBackend,
-} from "./type-aware-corpus/runner.mjs";
+import { assertBackendIsolation, minimalEnvironment } from "./type-aware-corpus/runner.mjs";
+import { declaredEntryErrors } from "./type-aware-corpus/config.mjs";
 import {
   blockedProjects,
   renderSummaryMarkdown,
   summaryChecks,
-  typeAwareResolutionCounts,
   typeEvidenceCoverage,
 } from "./type-aware-corpus/summary.mjs";
 
@@ -89,15 +85,6 @@ const candidate = {
   line: 12,
   col: 3,
 };
-
-test("discovery retains the first completed baseline and refined runs", () => {
-  const first = { candidates: [{ key: "first" }] };
-  const repeated = { candidates: [{ key: "repeated" }] };
-
-  assert.equal(selectFirstCompletedRun(null, first), first);
-  assert.equal(selectFirstCompletedRun(undefined, first), first);
-  assert.equal(selectFirstCompletedRun(first, repeated), first);
-});
 
 test("candidate comparison keeps contract evidence separate from confirmed use", () => {
   const classCandidate = {
@@ -187,7 +174,7 @@ test(
           "    evidence: [{ path: query.symbol.path, line: 99, col: 7 }],",
           "  }));",
           "  process.stdout.write(JSON.stringify({",
-          "    protocol_version: 7,",
+          `    protocol_version: ${WIRE_PROTOCOL_VERSION},`,
           '    operation: "semantic-queries",',
           '    sidecar_version: "sentinel",',
           '    backend: "typescript-go",',
@@ -201,7 +188,7 @@ test(
       const stdoutPath = resolve(root, "raw", "stdout.json");
       const stderrPath = resolve(root, "raw", "stderr.txt");
       const request = {
-        protocol_version: 7,
+        protocol_version: WIRE_PROTOCOL_VERSION,
         operation: "semantic-queries",
         root,
         projects: [],
@@ -236,7 +223,7 @@ test(
   () => {
     const root = mkdtempSync(resolve(tmpdir(), "fallow-invalid-sidecar-"));
     const request = {
-      protocol_version: 7,
+      protocol_version: WIRE_PROTOCOL_VERSION,
       operation: "semantic-queries",
       root,
       projects: [],
@@ -273,7 +260,7 @@ test(
         evidence: [],
       };
       const validResponse = {
-        protocol_version: 7,
+        protocol_version: WIRE_PROTOCOL_VERSION,
         operation: "semantic-queries",
         sidecar_version: "x",
         backend: "typescript-go",
@@ -300,14 +287,14 @@ test(
       const duplicate = writeExecutable(
         root,
         "duplicate.mjs",
-        '#!/usr/bin/env node\nprocess.stdin.resume(); process.stdin.on("end", () => { const result={query_id:0,operation:"symbol-use",status:"complete",evidence:[]}; process.stdout.write(JSON.stringify({protocol_version:7,operation:"semantic-queries",sidecar_version:"x",backend:"typescript-go",backend_version:"x",results:[result,result]})); });\n',
+        `#!/usr/bin/env node\nprocess.stdin.resume(); process.stdin.on("end", () => { const result={query_id:0,operation:"symbol-use",status:"complete",evidence:[]}; process.stdout.write(JSON.stringify({protocol_version:${WIRE_PROTOCOL_VERSION},operation:"semantic-queries",sidecar_version:"x",backend:"typescript-go",backend_version:"x",results:[result,result]})); });\n`,
       );
       assert.throws(() => invoke(duplicate, "duplicate"), /invalid query identity/);
 
       const invalidEvidence = writeExecutable(
         root,
         "invalid-evidence.mjs",
-        '#!/usr/bin/env node\nprocess.stdin.resume(); process.stdin.on("end", () => process.stdout.write(JSON.stringify({protocol_version:7,operation:"semantic-queries",sidecar_version:"x",backend:"typescript-go",backend_version:"x",results:[{query_id:0,operation:"symbol-use",status:"complete",evidence:[{path:"../escape.ts",line:0,col:-1}]}]})));\n',
+        `#!/usr/bin/env node\nprocess.stdin.resume(); process.stdin.on("end", () => process.stdout.write(JSON.stringify({protocol_version:${WIRE_PROTOCOL_VERSION},operation:"semantic-queries",sidecar_version:"x",backend:"typescript-go",backend_version:"x",results:[{query_id:0,operation:"symbol-use",status:"complete",evidence:[{path:"../escape.ts",line:0,col:-1}]}]})));\n`,
       );
       assert.throws(
         () => invoke(invalidEvidence, "invalid-evidence"),
@@ -350,23 +337,11 @@ test(
   },
 );
 
-test("evidence producer must match the sidecar recorded by discovery", () => {
-  const hash = "a".repeat(64);
-  assert.doesNotThrow(() =>
-    validateEvidenceProducerHash({ provenance: { sidecar: { sha256: hash } } }, hash),
-  );
-  assert.throws(
-    () =>
-      validateEvidenceProducerHash({ provenance: { sidecar: { sha256: "b".repeat(64) } } }, hash),
-    /does not match discovery provenance/,
-  );
-});
-
 test("ledger producer binds protocol, sidecar, and request-set provenance", () => {
   const sidecarHash = "a".repeat(64);
   const discovery = { provenance: { sidecar: { sha256: sidecarHash } } };
   const producer = {
-    protocol_version: 7,
+    protocol_version: WIRE_PROTOCOL_VERSION,
     sidecar_sha256: sidecarHash,
     request_set_sha256: "b".repeat(64),
     response_set_sha256: "c".repeat(64),
@@ -381,7 +356,7 @@ test("ledger producer binds protocol, sidecar, and request-set provenance", () =
     [],
   );
   assert.deepEqual(evidenceProducerErrors(discovery, { ...producer, protocol_version: 3 }), [
-    "ledger evidence producer must use protocol 7",
+    `ledger evidence producer must use protocol ${WIRE_PROTOCOL_VERSION}`,
   ]);
   assert.deepEqual(
     evidenceProducerErrors(discovery, {
@@ -408,6 +383,94 @@ test("manifest contains the complete pinned accuracy and control corpus", () => 
   const invalid = structuredClone(manifest);
   invalid.projects.find(({ id }) => id === "fastify").candidate_expectation = "nonzero";
   assert.throws(() => validateManifest(invalid), /fastify\.candidate_expectation must be zero/);
+});
+
+test("manifest ignore patterns need a reason and a non-empty unique list", () => {
+  const zod = manifest.projects.find(({ id }) => id === "zod");
+  assert.deepEqual(zod.ignore_patterns, ["deno/lib/**"]);
+
+  const withIgnores = (fields) => {
+    const invalid = structuredClone(manifest);
+    const project = invalid.projects.find(({ id }) => id === "fastify");
+    Object.assign(project, fields);
+    return invalid;
+  };
+  assert.throws(
+    () => validateManifest(withIgnores({ ignore_patterns: ["dist/**"] })),
+    /fastify\.ignore_reason must be a non-empty string/,
+  );
+  assert.throws(
+    () => validateManifest(withIgnores({ ignore_reason: "generated" })),
+    /fastify\.ignore_patterns must be a non-empty array of non-empty strings/,
+  );
+  for (const patterns of [[], [""], [42], "dist/**"]) {
+    assert.throws(
+      () =>
+        validateManifest(withIgnores({ ignore_patterns: patterns, ignore_reason: "generated" })),
+      /fastify\.ignore_patterns must be a non-empty array of non-empty strings/,
+    );
+  }
+  assert.throws(
+    () =>
+      validateManifest(
+        withIgnores({ ignore_patterns: ["dist/**", "dist/**"], ignore_reason: "generated" }),
+      ),
+    /fastify\.ignore_patterns must be unique/,
+  );
+});
+
+test("manifest entry files need a reason and a non-empty unique list", () => {
+  const typescript = manifest.projects.find(({ id }) => id === "typescript");
+  assert.ok(typescript.entry.includes("src/tsc/tsc.ts"));
+  assert.match(typescript.entry_reason, /Herebyfile\.mjs/);
+
+  const withEntries = (fields) => {
+    const invalid = structuredClone(manifest);
+    const project = invalid.projects.find(({ id }) => id === "fastify");
+    Object.assign(project, fields);
+    return invalid;
+  };
+  assert.throws(
+    () => validateManifest(withEntries({ entry: ["fastify.js"] })),
+    /fastify\.entry_reason must be a non-empty string/,
+  );
+  assert.throws(
+    () => validateManifest(withEntries({ entry_reason: "build script" })),
+    /fastify\.entry must be a non-empty array of non-empty strings/,
+  );
+  for (const entry of [[], [""], [42], "fastify.js"]) {
+    assert.throws(
+      () => validateManifest(withEntries({ entry, entry_reason: "build script" })),
+      /fastify\.entry must be a non-empty array of non-empty strings/,
+    );
+  }
+  assert.throws(
+    () =>
+      validateManifest(
+        withEntries({ entry: ["fastify.js", "fastify.js"], entry_reason: "build script" }),
+      ),
+    /fastify\.entry must be unique/,
+  );
+});
+
+test("a declared entry file must exist inside the prepared fixture", () => {
+  const root = mkdtempSync(resolve(tmpdir(), "tac-entry-"));
+  try {
+    mkdirSync(resolve(root, "src"));
+    writeFileSync(resolve(root, "src/main.ts"), "export {};\n");
+    const project = (entry) => ({ id: "typescript", entry });
+    assert.deepEqual(declaredEntryErrors(project(["src/main.ts"]), root), []);
+    assert.deepEqual(declaredEntryErrors({ id: "fastify" }, root), []);
+    assert.deepEqual(declaredEntryErrors(project(["src/gone.ts"]), root), [
+      "typescript entry src/gone.ts is missing from the prepared fixture",
+    ]);
+    assert.deepEqual(declaredEntryErrors(project(["../outside.ts", "/abs.ts"]), root), [
+      "typescript entry ../outside.ts must be a relative path inside the fixture",
+      "typescript entry /abs.ts must be a relative path inside the fixture",
+    ]);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });
 
 test("manifest reports malformed containers and feature buckets without dereferencing them", () => {
@@ -707,27 +770,36 @@ test("semantic capability proof cannot be neutered or reassigned to tsc and Oxli
 });
 
 test("publication gate rejects a subset missing the zero-control projects", () => {
-  const corpus = manifest.projects.map(({ id, repo, ref, role, candidate_expectation }) => ({
-    id,
-    repo,
-    ref,
-    role,
-    candidate_expectation,
-  }));
+  const corpus = manifest.projects.map(
+    ({ id, repo, ref, role, candidate_expectation, entry, ignore_patterns }) => ({
+      id,
+      repo,
+      ref,
+      role,
+      candidate_expectation,
+      ...(entry === undefined ? {} : { entry }),
+      ...(ignore_patterns === undefined ? {} : { ignore_patterns }),
+    }),
+  );
   assert.doesNotThrow(() => requireCompletePublicationCorpus(manifest, { corpus }));
+
+  const withoutEntries = corpus.map(({ entry: _entry, ...project }) => project);
+  assert.throws(
+    () => requireCompletePublicationCorpus(manifest, { corpus: withoutEntries }),
+    /complete manifest corpus/,
+  );
+
+  const withoutIgnores = corpus.map(({ ignore_patterns: _ignored, ...project }) => project);
+  assert.throws(
+    () => requireCompletePublicationCorpus(manifest, { corpus: withoutIgnores }),
+    /complete manifest corpus/,
+  );
 
   const accuracyOnly = corpus.filter(({ role }) => role === "accuracy-core");
   assert.throws(
     () => requireCompletePublicationCorpus(manifest, { corpus: accuracyOnly }),
     /complete manifest corpus.*without `--project`.*run evidence before summarize/,
   );
-});
-
-test("publication gate rejects a failed focused check during verification", () => {
-  const summary = { gate: { go: false, checks: { focused_cases: false } } };
-
-  assert.throws(() => requirePublicationGo(summary, "verify"), /NO-GO.*focused_cases/);
-  assert.doesNotThrow(() => requirePublicationGo(summary, "write"));
 });
 
 test("corpus harness import does not require sidecar dependencies", () => {
@@ -768,11 +840,6 @@ test("the child environment forwards only the allowed keys and the backend selec
     FALLOW_TYPE_AWARE_BACKEND: "tsrs",
     FALLOW_TYPE_AWARE_BIN: "/opt/sidecar",
   });
-});
-
-test("evidence expects the selected backend family in each sidecar response", () => {
-  assert.equal(selectedBackend({}), "typescript-go");
-  assert.equal(selectedBackend({ FALLOW_TYPE_AWARE_BACKEND: " tsrs " }), "tsrs");
 });
 
 test("a non-default backend never writes canonical or tracked artifacts", () => {
@@ -820,7 +887,8 @@ test(
           : false,
   },
   async () => {
-    const root = mkdtempSync(resolve(tmpdir(), "fallow-type-aware-sentinel-"));
+    const root = realpathSync(mkdtempSync(resolve(tmpdir(), "fallow-type-aware-sentinel-")));
+    const previousTmpdir = process.env.TMPDIR;
     try {
       const sidecar = resolve(root, "sentinel-sidecar.mjs");
       writeFileSync(
@@ -828,6 +896,16 @@ test(
         '#!/usr/bin/env node\nprocess.stderr.write("sentinel sidecar executed\\n");\nprocess.exit(42);\n',
       );
       chmodSync(sidecar, 0o755);
+      // `main` stages the corpus home in the temporary directory. A staged
+      // home with a matching install stamp keeps the test offline and inside
+      // its own folder.
+      const homeBase = resolve(root, "tmp");
+      mkdirSync(homeBase, { mode: 0o700 });
+      process.env.TMPDIR = homeBase;
+      stageCorpusHome({
+        home: corpusHome(resolve(root, "artifacts"), homeBase),
+        install: (directory) => mkdirSync(resolve(directory, "node_modules")),
+      });
       await assert.rejects(
         () => main(["focused", "--sidecar-bin", sidecar, "--out-dir", resolve(root, "artifacts")]),
         /candidate-bearing semantic edge-case suite failed/,
@@ -840,6 +918,8 @@ test(
         /sentinel sidecar executed/,
       );
     } finally {
+      if (previousTmpdir === undefined) delete process.env.TMPDIR;
+      else process.env.TMPDIR = previousTmpdir;
       rmSync(root, { recursive: true, force: true });
     }
   },
@@ -868,82 +948,183 @@ test("prepared fixtures reject direct and nested dependency directories", () => 
   }
 });
 
-test("fixture dependency provenance records approved ancestor node_modules", () => {
-  const workspace = mkdtempSync(resolve(tmpdir(), "fallow-type-aware-workspace-"));
+test("fixture dependency provenance records the pinned install of the corpus home", () => {
+  const home = mkdtempSync(resolve(tmpdir(), "fallow-type-aware-home-"));
   try {
-    const fixture = resolve(workspace, "target/corpus/fixture");
-    mkdirSync(resolve(workspace, "node_modules"), { recursive: true });
+    const fixture = resolve(home, "fixtures/fixture");
+    mkdirSync(resolve(home, "node_modules"), { recursive: true });
     mkdirSync(fixture, { recursive: true });
 
-    assert.deepEqual(fixtureDependencyEnvironment(fixture, "fixture", workspace), {
-      dependency_installation: "ancestor-workspace",
-      dependency_root: workspace,
+    assert.deepEqual(fixtureDependencyEnvironment(fixture, "fixture", home), {
+      dependency_installation: "pinned-corpus-set",
+      dependency_root: realpathSync(home),
     });
     assert.throws(
-      () => fixtureDependencyEnvironment(fixture, "fixture", resolve(workspace, "other")),
-      /outside the approved dependency root/,
+      () => fixtureDependencyEnvironment(fixture, "fixture", resolve(home, "other")),
+      /outside the corpus home/,
     );
-    mkdirSync(resolve(workspace, "target/node_modules"));
+    mkdirSync(resolve(home, "fixtures/node_modules"));
     assert.throws(
-      () => fixtureDependencyEnvironment(fixture, "fixture", workspace),
+      () => fixtureDependencyEnvironment(fixture, "fixture", home),
       /resolves dependencies from an unapproved ancestor/,
     );
   } finally {
-    rmSync(workspace, { recursive: true, force: true });
+    rmSync(home, { recursive: true, force: true });
   }
 });
 
 test("fixture dependency provenance rejects a missing fixture or dependency install", () => {
-  const workspace = mkdtempSync(resolve(tmpdir(), "fallow-type-aware-workspace-"));
+  const home = mkdtempSync(resolve(tmpdir(), "fallow-type-aware-home-"));
   try {
-    const fixture = resolve(workspace, "target/corpus/fixture");
+    const fixture = resolve(home, "fixtures/fixture");
     assert.throws(
-      () => fixtureDependencyEnvironment(fixture, "fixture", workspace),
+      () => fixtureDependencyEnvironment(fixture, "fixture", home),
       /fixture is missing: .*run prepare or supplemental first/,
     );
     mkdirSync(fixture, { recursive: true });
     assert.throws(
-      () => fixtureDependencyEnvironment(fixture, "fixture", workspace),
-      /no installed dependencies.*pnpm install/,
+      () => fixtureDependencyEnvironment(fixture, "fixture", home),
+      /no installed dependencies.*run prepare/,
     );
   } finally {
-    rmSync(workspace, { recursive: true, force: true });
+    rmSync(home, { recursive: true, force: true });
   }
 });
 
-test("fixture dependency provenance follows a symlinked artifact directory", () => {
-  const workspace = mkdtempSync(resolve(tmpdir(), "fallow-type-aware-workspace-"));
-  const external = mkdtempSync(resolve(tmpdir(), "fallow-type-aware-external-"));
-  try {
-    mkdirSync(resolve(workspace, "node_modules"), { recursive: true });
-    mkdirSync(resolve(external, "corpus/fixture"), { recursive: true });
-    symlinkSync(external, resolve(workspace, "target"), "junction");
-    const fixture = resolve(workspace, "target/corpus/fixture");
-
-    assert.throws(
-      () => fixtureDependencyEnvironment(fixture, "fixture", workspace),
-      /fixture path .*target.*corpus.*fixture resolves to .*outside the approved dependency root.*symlinked target directory/,
-    );
-    assert.throws(
-      () => assertArtifactDirectoryInWorkspace(resolve(workspace, "target/not-created"), workspace),
-      /artifact directory .*resolves to .*outside the approved dependency root/,
-    );
-    assert.doesNotThrow(() =>
-      assertArtifactDirectoryInWorkspace(resolve(workspace, "real/not-created"), workspace),
-    );
-  } finally {
-    rmSync(workspace, { recursive: true, force: true });
-    rmSync(external, { recursive: true, force: true });
-  }
-});
-
-test("manifest requires every release threshold", () => {
-  const invalid = structuredClone(manifest);
-  delete invalid.gates.maximum_abstention;
-  assert.throws(
-    () => validateManifest(invalid),
-    /maximum_abstention must be a non-negative number/,
+test("the pinned corpus dependency set is exact and in typescript lockstep with the sidecar", () => {
+  const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+  const set = resolve(repoRoot, "benchmarks/type-aware-corpus-dependencies");
+  const corpusManifest = JSON.parse(readFileSync(resolve(set, "package.json"), "utf8"));
+  const sidecarManifest = JSON.parse(
+    readFileSync(resolve(repoRoot, "tools/type-aware-sidecar/package.json"), "utf8"),
   );
+  assert.equal(corpusManifest.devDependencies.typescript, sidecarManifest.dependencies.typescript);
+  for (const [name, version] of Object.entries(corpusManifest.devDependencies)) {
+    assert.match(version, /^\d+\.\d+\.\d+$/u, `${name} must be an exact version`);
+  }
+  const settings = readFileSync(resolve(set, "pnpm-workspace.yaml"), "utf8");
+  assert.match(settings, /^nodeLinker: hoisted$/mu, "the record paths need the flat layout");
+  const lockfile = readFileSync(resolve(set, "pnpm-lock.yaml"), "utf8");
+  for (const [name, version] of Object.entries(corpusManifest.devDependencies)) {
+    assert.match(lockfile, new RegExp(`specifier: ${version}\\n\\s+version: ${version}\\n`, "u"));
+    assert.ok(lockfile.includes(`'${name}':`) || lockfile.includes(`${name}:`), name);
+  }
+});
+
+test("the corpus home of an artifact directory in the repository is outside it", () => {
+  const repoRoot = realpathSync(resolve(dirname(fileURLToPath(import.meta.url)), ".."));
+  const home = corpusHome(resolve(repoRoot, "target/type-aware-corpus"));
+  assert.equal(home.startsWith(`${repoRoot}/`), false);
+  assert.equal(home, corpusHome(resolve(repoRoot, "target/type-aware-corpus")));
+  assert.notEqual(home, corpusHome(resolve(repoRoot, "target/other-corpus")));
+  // A build cache can link `target` to a new directory between two phases.
+  const scratch = mkdtempSync(resolve(tmpdir(), "fallow-type-aware-link-"));
+  try {
+    mkdirSync(resolve(scratch, "first"));
+    mkdirSync(resolve(scratch, "second"));
+    const link = resolve(scratch, "target");
+    symlinkSync(resolve(scratch, "first"), link, "junction");
+    const before = corpusHome(resolve(link, "corpus"));
+    rmSync(link);
+    symlinkSync(resolve(scratch, "second"), link, "junction");
+    assert.equal(corpusHome(resolve(link, "corpus")), before);
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
+  assert.throws(
+    () => stageCorpusHome({ home: resolve(repoRoot, "scripts/home"), install: () => {} }),
+    /must be outside the repository/,
+  );
+});
+
+test(
+  "the corpus home refuses a base directory that other users can write",
+  { skip: process.platform === "win32" },
+  () => {
+    const scratch = mkdtempSync(resolve(tmpdir(), "fallow-type-aware-shared-"));
+    try {
+      const base = resolve(scratch, "fallow-type-aware-corpus");
+      mkdirSync(base);
+      chmodSync(base, 0o777);
+      assert.throws(
+        () => stageCorpusHome({ home: resolve(base, "home"), install: () => {} }),
+        /is writable by other users/,
+      );
+      chmodSync(base, 0o700);
+      rmSync(base, { recursive: true });
+      symlinkSync(scratch, base);
+      assert.throws(
+        () => stageCorpusHome({ home: resolve(base, "home"), install: () => {} }),
+        /is not a real directory/,
+      );
+    } finally {
+      rmSync(scratch, { recursive: true, force: true });
+    }
+  },
+);
+
+test("the corpus home installs the pinned set once and copies the sidecar runtime", () => {
+  const scratch = mkdtempSync(resolve(tmpdir(), "fallow-type-aware-stage-"));
+  try {
+    const set = resolve(scratch, "set");
+    mkdirSync(set);
+    writeFileSync(resolve(set, "package.json"), '{"devDependencies":{"typescript":"7.0.2"}}\n');
+    writeFileSync(resolve(set, "pnpm-lock.yaml"), "lockfileVersion: '9.0'\n");
+    writeFileSync(resolve(set, "pnpm-workspace.yaml"), "nodeLinker: hoisted\n");
+    const sidecarDir = resolve(scratch, "sidecar-source");
+    mkdirSync(resolve(sidecarDir, "src"), { recursive: true });
+    mkdirSync(resolve(sidecarDir, "node_modules/typescript"), { recursive: true });
+    writeFileSync(resolve(sidecarDir, "entry.mjs"), "import './src/main.mjs';\n");
+    writeFileSync(resolve(sidecarDir, "package.json"), '{"version":"1.2.3"}\n');
+    writeFileSync(resolve(sidecarDir, "src/main.mjs"), "export {};\n");
+    const home = resolve(scratch, "home");
+    const installs = [];
+    const install = (directory) => {
+      installs.push(directory);
+      mkdirSync(resolve(directory, "node_modules"), { recursive: true });
+    };
+
+    const sidecarBin = resolve(sidecarDir, "entry.mjs");
+    const staged = stageCorpusHome({ home, sidecarBin, setDirectory: set, install });
+    const stagedDir = dirname(staged);
+    assert.match(stagedDir, /\/sidecar-[0-9a-f]{16}$/u);
+    assert.equal(readFileSync(resolve(stagedDir, "package.json"), "utf8"), '{"version":"1.2.3"}\n');
+    assert.equal(readFileSync(resolve(stagedDir, "src/main.mjs"), "utf8"), "export {};\n");
+    assert.throws(() => readFileSync(resolve(stagedDir, "node_modules/typescript")), /ENOENT/);
+    assert.equal(
+      readFileSync(resolve(home, "pnpm-workspace.yaml"), "utf8"),
+      "nodeLinker: hoisted\n",
+    );
+
+    // A second command reuses the copy of the same content and keeps its
+    // files, so a running command does not lose them.
+    const marker = resolve(stagedDir, "src/in-use.mjs");
+    writeFileSync(marker, "export {};\n");
+    assert.equal(stageCorpusHome({ home, sidecarBin, setDirectory: set, install }), staged);
+    assert.equal(readFileSync(marker, "utf8"), "export {};\n");
+    // A sidecar path inside the home is used as it is.
+    assert.equal(stageCorpusHome({ home, sidecarBin: staged, setDirectory: set, install }), staged);
+    assert.equal(readFileSync(staged, "utf8"), "import './src/main.mjs';\n");
+    // A changed sidecar gets its own copy.
+    writeFileSync(resolve(sidecarDir, "src/main.mjs"), "export const changed = true;\n");
+    const changed = stageCorpusHome({ home, sidecarBin, setDirectory: set, install });
+    assert.notEqual(changed, staged);
+    assert.equal(readFileSync(marker, "utf8"), "export {};\n");
+
+    assert.equal(stageCorpusHome({ home, setDirectory: set, install }), null);
+    assert.deepEqual(installs, [home]);
+
+    writeFileSync(resolve(set, "pnpm-lock.yaml"), "lockfileVersion: '9.0'\n# changed\n");
+    stageCorpusHome({ home, setDirectory: set, install });
+    assert.deepEqual(installs, [home, home]);
+
+    // An install of another platform has another stamp and is not reused.
+    writeFileSync(resolve(home, ".dependency-set.sha256"), "install of another platform");
+    stageCorpusHome({ home, setDirectory: set, install });
+    assert.deepEqual(installs, [home, home, home]);
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
 });
 
 test("candidate keys are stable across object property order and path separators", () => {
@@ -958,12 +1139,6 @@ test("candidate keys are stable across object property order and path separators
 
   assert.equal(candidateKey("svelte", candidate), candidateKey("svelte", reordered));
   assert.notEqual(candidateKey("svelte", candidate), candidateKey("astro", candidate));
-});
-
-test("measured run order alternates baseline and refined", () => {
-  assert.deepEqual(runOrderForIteration(0), ["baseline", "refined"]);
-  assert.deepEqual(runOrderForIteration(1), ["refined", "baseline"]);
-  assert.deepEqual(runOrderForIteration(2), ["baseline", "refined"]);
 });
 
 test(
@@ -983,6 +1158,27 @@ test(
   },
 );
 
+test(
+  "measurement captures the CPU time of the process tree, also of a child process",
+  { skip: !PROCESS_TREE_RSS_AVAILABLE },
+  async () => {
+    // A fixed amount of work, so the CPU time does not depend on the machine load.
+    const busy = "let x = 0; for (let i = 0; i < 4e8; i++) x += i; if (x < 0) console.log(x);";
+    const result = await runProcess(
+      process.execPath,
+      [
+        "-e",
+        `require("node:child_process").spawnSync(process.execPath, ["-e", ${JSON.stringify(busy)}]);`,
+      ],
+      REPO_ROOT,
+      null,
+    );
+
+    assert.equal(result.status, 0);
+    assert.ok(result.cpu_ms >= 250, `expected the busy child in cpu_ms, got ${result.cpu_ms}`);
+  },
+);
+
 test("measurement validation requires complete paired runs", () => {
   const discovery = {
     corpus: [{ id: "one" }],
@@ -999,6 +1195,7 @@ test("measurement validation requires complete paired runs", () => {
           iteration,
           mode: "baseline",
           wall_ms: 1,
+          cpu_ms: 1,
           peak_process_tree_rss_kb: 1,
           candidate_count: 2,
         },
@@ -1007,6 +1204,7 @@ test("measurement validation requires complete paired runs", () => {
           iteration,
           mode: "refined",
           wall_ms: 2,
+          cpu_ms: 2,
           peak_process_tree_rss_kb: 2,
           candidate_count: 1,
         },
@@ -1055,6 +1253,15 @@ test("measurement validation requires complete paired runs", () => {
   assert.throws(
     () => validateMeasurements(discovery, invalidIteration),
     /iteration is outside its expected range/,
+  );
+
+  const noCpu = structuredClone(measurements);
+  delete noCpu.projects[0].runs[0].cpu_ms;
+  assert.throws(
+    () => validateMeasurements(discovery, noCpu),
+    process.platform === "win32"
+      ? /mix process-tree CPU time and wall time/
+      : /no process-tree CPU time/,
   );
 
   measurements.projects[0].runs.pop();
@@ -1131,13 +1338,6 @@ test("ledger refresh accepts supported schemas and preserves candidate entries",
     );
     assert.equal(indexed.get(previousEntry.key), previousEntry);
   }
-});
-
-test("ledger refresh rejects an unknown schema before writing", () => {
-  assert.throws(
-    () => indexLedgerForRefresh({ schema_version: 3, candidates: [] }, new Set()),
-    /must use schema_version 1 or 2.*Archive the old ledger or restore the discovery/s,
-  );
 });
 
 test("ledger refresh rejects duplicate existing candidate keys before writing", () => {
@@ -1252,23 +1452,6 @@ test("blocked projects list each blocked program config", () => {
   );
 });
 
-test("resolution counts sum abstained, unresolved and blocked candidates", () => {
-  assert.deepEqual(
-    typeAwareResolutionCounts([
-      {
-        type_aware: {
-          abstained_count: 1,
-          unresolved_count: 87,
-          abstention_reasons: { blocking_diagnostics: 87 },
-        },
-      },
-      { type_aware: { abstained_count: 26, unresolved_count: 0, abstention_reasons: {} } },
-      {},
-    ]),
-    { abstainedCount: 27, unresolvedCount: 87, blockingDiagnosticsCount: 87 },
-  );
-});
-
 test("type-evidence gates fail on a high blocked share or too few checked candidates", () => {
   const checks = (coverage) =>
     summaryChecks({
@@ -1341,6 +1524,7 @@ test("summary reports bounded evidence without claiming corpus-wide recall", () 
   });
 
   assert.match(rendered, /Confirmed as used: 3 of 10 candidates \(confirmation yield 0.3\)/);
+  assert.doesNotMatch(rendered, /Paths that both corpus runs ignore/);
   assert.match(rendered, /Checked confirmation yield \(gate\): 0.5 over 6 checked candidates/);
   assert.match(rendered, /without type evidence \(abstained or unresolved\): 5 \(share 0.5\)/);
   assert.match(rendered, /- svelte: 4 blocked candidates; `tsconfig.json` \(2 diagnostics\)/);

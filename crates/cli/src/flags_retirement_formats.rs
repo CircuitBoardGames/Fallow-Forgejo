@@ -12,17 +12,11 @@ use fallow_types::flag_retirement::{
     FlagRetirementReport, FlagSiteRole, RetirementFlag, RetirementFlagKind, RetirementReason,
 };
 
-/// SARIF rule id of a retirement candidate.
-pub const SARIF_RULE_ID: &str = "fallow/flag-retirement-candidate";
-
-/// CodeClimate check name of a retirement reason.
-pub const CODECLIMATE_CHECK_NAME: &str = "fallow/flag-retirement";
+/// Rule ID shared by SARIF and CodeClimate.
+const RULE_ID: &str = "fallow/flag-retirement-candidate";
 
 /// Compact tag of a retirement reason.
 const COMPACT_TAG: &str = "flag-retire";
-
-/// Documentation of the retirement report.
-const HELP_URI: &str = "https://fallow.tools/docs/cli/flags/#retirement-report";
 
 fn candidates(report: &FlagRetirementReport) -> impl Iterator<Item = &RetirementFlag> {
     report.flags.iter().filter(|row| !row.reasons.is_empty())
@@ -87,22 +81,29 @@ pub fn compact_lines(report: &FlagRetirementReport) -> Vec<String> {
 #[must_use]
 pub fn sarif_rule() -> serde_json::Value {
     serde_json::json!({
-        "id": SARIF_RULE_ID,
+        "id": RULE_ID,
         "shortDescription": { "text": "Feature flag is a retirement candidate" },
         "fullDescription": {
             "text": "The evidence shows that the flag can be retired. A person decides; Fallow does not remove code."
         },
-        "helpUri": HELP_URI,
+        "helpUri": crate::explain::rule_by_id(RULE_ID).map(crate::explain::rule_docs_url),
         "defaultConfiguration": { "level": "note" },
     })
 }
 
 /// One SARIF result per candidate.
+///
+/// `sources` resolves the root-relative site paths, so each `startColumn`
+/// counts UTF-16 code units.
 #[must_use]
-pub fn sarif_results(report: &FlagRetirementReport) -> Vec<serde_json::Value> {
+pub fn sarif_results(
+    report: &FlagRetirementReport,
+    sources: &mut fallow_output::SarifSourceSnippetCache,
+) -> Vec<serde_json::Value> {
     candidates(report)
         .filter_map(|row| {
             let (path, line, col) = row_location(row)?;
+            let column = sources.start_column(std::path::Path::new(path), line, col);
             let reasons = reason_codes(row);
             let mut message = format!(
                 "Feature flag '{}' is a retirement candidate: {}",
@@ -113,13 +114,13 @@ pub fn sarif_results(report: &FlagRetirementReport) -> Vec<serde_json::Value> {
                 let _ = write!(message, " (age {days} days)");
             }
             Some(serde_json::json!({
-                "ruleId": SARIF_RULE_ID,
+                "ruleId": RULE_ID,
                 "level": "note",
                 "message": { "text": message },
                 "locations": [{
                     "physicalLocation": {
-                        "artifactLocation": { "uri": crate::report::normalize_uri(path) },
-                        "region": { "startLine": line.max(1), "startColumn": col + 1 },
+                        "artifactLocation": { "uri": fallow_output::encode_sarif_uri(path) },
+                        "region": { "startLine": line.max(1), "startColumn": column },
                     }
                 }],
                 "properties": {
@@ -137,7 +138,7 @@ pub fn sarif_results(report: &FlagRetirementReport) -> Vec<serde_json::Value> {
 /// hashes the flag identity and the reason, so it does not move when a line
 /// moves.
 #[must_use]
-pub fn codeclimate_issues(report: &FlagRetirementReport) -> Vec<serde_json::Value> {
+pub fn codeclimate_findings(report: &FlagRetirementReport) -> Vec<serde_json::Value> {
     let mut issues = Vec::new();
     for row in candidates(report) {
         for reason in &row.reasons {
@@ -159,7 +160,7 @@ pub fn codeclimate_issues(report: &FlagRetirementReport) -> Vec<serde_json::Valu
             ]);
             issues.push(serde_json::json!({
                 "type": "issue",
-                "check_name": CODECLIMATE_CHECK_NAME,
+                "check_name": RULE_ID,
                 "description": format!(
                     "Feature flag '{}' is a retirement candidate ({}): {detail}",
                     row.flag_name,
@@ -169,7 +170,7 @@ pub fn codeclimate_issues(report: &FlagRetirementReport) -> Vec<serde_json::Valu
                 "severity": "info",
                 "fingerprint": fingerprint,
                 "location": {
-                    "path": crate::report::normalize_uri(path),
+                    "path": fallow_output::normalize_uri(path),
                     "lines": { "begin": line.max(1) },
                 }
             }));
@@ -297,11 +298,37 @@ mod tests {
         );
     }
 
+    /// The read site of `beta` is at byte column 4 of `src/app.ts` line 7.
+    /// After a two-byte character the SARIF column counts one UTF-16 unit
+    /// for it (issue #4405).
+    #[test]
+    fn sarif_column_counts_utf16_code_units() {
+        let root = tempfile::tempdir().expect("root");
+        std::fs::create_dir_all(root.path().join("src")).expect("create src");
+        std::fs::write(
+            root.path().join("src/app.ts"),
+            "\n\n\n\n\n\n\u{e9}\u{e9}beta\n",
+        )
+        .expect("write");
+
+        let results = sarif_results(
+            &report(),
+            &mut fallow_output::SarifSourceSnippetCache::with_root(root.path()),
+        );
+
+        let region = &results[0]["locations"][0]["physicalLocation"]["region"];
+        assert_eq!(region["startLine"], 7);
+        assert_eq!(region["startColumn"], 3);
+    }
+
     #[test]
     fn sarif_gives_one_note_per_candidate_at_the_first_read_site() {
-        let results = sarif_results(&report());
+        let results = sarif_results(
+            &report(),
+            &mut fallow_output::SarifSourceSnippetCache::default(),
+        );
         assert_eq!(results.len(), 2);
-        assert_eq!(results[0]["ruleId"], SARIF_RULE_ID);
+        assert_eq!(results[0]["ruleId"], RULE_ID);
         assert_eq!(results[0]["level"], "note");
         let region = &results[0]["locations"][0]["physicalLocation"]["region"];
         assert_eq!(region["startLine"], 7);
@@ -310,19 +337,19 @@ mod tests {
             results[0]["message"]["text"],
             "Feature flag 'beta' is a retirement candidate: single-read-site, fully-rolled-out (age 120 days)"
         );
-        assert_eq!(sarif_rule()["id"], SARIF_RULE_ID);
+        assert_eq!(sarif_rule()["id"], RULE_ID);
     }
 
     #[test]
     fn codeclimate_fingerprints_do_not_follow_the_line() {
-        let issues = codeclimate_issues(&report());
+        let issues = codeclimate_findings(&report());
         assert_eq!(issues.len(), 3);
-        assert_eq!(issues[0]["check_name"], CODECLIMATE_CHECK_NAME);
+        assert_eq!(issues[0]["check_name"], RULE_ID);
         assert_eq!(issues[0]["severity"], "info");
         let mut moved = report();
         moved.flags[0].evidence[0].line = 40;
-        let moved_issues = codeclimate_issues(&moved);
-        assert_eq!(issues[0]["fingerprint"], moved_issues[0]["fingerprint"]);
+        let moved_findings = codeclimate_findings(&moved);
+        assert_eq!(issues[0]["fingerprint"], moved_findings[0]["fingerprint"]);
         assert_ne!(issues[0]["fingerprint"], issues[1]["fingerprint"]);
     }
 

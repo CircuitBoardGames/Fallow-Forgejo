@@ -1,25 +1,53 @@
-import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { readFileSync, statSync } from "node:fs";
 import { registerHooks, stripTypeScriptTypes } from "node:module";
 import { extname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { compileFunction } from "node:vm";
 
-import { realPath } from "./child.mjs";
+import { readOverlay, realPath, recordOverlayError } from "./child.mjs";
 
 const SCRIPT_FORMATS = new Set(["module", "commonjs", "module-typescript", "commonjs-typescript"]);
 const JAVASCRIPT_FORMATS = new Set(["module", "commonjs"]);
 // Node type stripping does not accept JSX, so a `.tsx` file is not here.
 const TYPESCRIPT_EXTENSIONS = new Set([".ts", ".mts", ".cts"]);
+const COMMONJS_LOAD_FORMATS = new Set([undefined, null, "commonjs"]);
 const COMMONJS_PARAMETERS = ["exports", "require", "module", "__filename", "__dirname"];
 const HASHBANG = /^#!.*/;
-const digest = (bytes) => createHash("sha256").update(bytes).digest("hex");
+const IS_NODE_22 = process.versions.node.startsWith("22.");
+const NULL_LOAD_SOURCE = /for the "source" from the "load" hook but got (?:null|undefined)\.?$/u;
+
+const isNullCommonJsSource = (error, url, format) =>
+  IS_NODE_22 &&
+  error instanceof Error &&
+  error.code === "ERR_INVALID_RETURN_PROPERTY_VALUE" &&
+  url.startsWith("file:") &&
+  COMMONJS_LOAD_FORMATS.has(format) &&
+  NULL_LOAD_SOURCE.test(error.message);
+
+/**
+ * Calls `nextLoad`, supplying the file bytes when Node 22 rejects the nullish
+ * source that the default async loader returns for a CommonJS file.
+ *
+ * Node 22.18 to 22.22 then run the file in the CommonJS wrapper of the ESM
+ * loader. Its `require` has no `require.cache`, and it does not load JSON or a
+ * file that a loader such as tsx compiles. Node 22.23 and later return the
+ * source, so this fallback does not run there. The node-test runner refuses
+ * Node before 22.23, so only a Vitest run on Node 22 gets here (#5909).
+ */
+const loadNext = (url, context, nextLoad) => {
+  try {
+    return nextLoad(url, context);
+  } catch (error) {
+    if (!isNullCommonJsSource(error, url, context.format)) throw error;
+    return { format: "commonjs", source: readFileSync(fileURLToPath(url)), shortCircuit: true };
+  }
+};
 
 /**
  * Calls `stripTypeScriptTypes` without its ExperimentalWarning. The warning
  * goes to stderr of the process, and a test can assert on that stream.
  */
-const stripTypes = (code) => {
+export const stripTypes = (code) => {
   const emitWarning = process.emitWarning;
   process.emitWarning = () => {};
   try {
@@ -68,17 +96,29 @@ const serveTarget = (entry, format) => {
   }
 };
 
+/**
+ * Indexes the source file of each overlay entry by its size. A run with reach
+ * selection has a copy of each reached file in the overlay, and each Node
+ * child process of a test builds this index. So the index reads no file: a
+ * lookup reads only the sources with the size of the loaded text, once.
+ */
 const indexSources = (overlay) => {
   const index = new Map();
   for (const [path, entry] of overlay) {
-    const bytes = readFileSync(path);
-    const key = digest(bytes);
-    const matches = index.get(key) ?? [];
-    matches.push({ bytes, entry });
-    index.set(key, matches);
+    const size = statSync(path).size;
+    const candidates = index.get(size) ?? [];
+    candidates.push({ path, entry, bytes: null });
+    index.set(size, candidates);
   }
   return index;
 };
+
+/** The overlay entries in `index` whose source has the text `bytes`. */
+const sourceMatches = (index, bytes) =>
+  (index.get(bytes.length) ?? []).filter((candidate) => {
+    candidate.bytes ??= readFileSync(candidate.path);
+    return candidate.bytes.equals(bytes);
+  });
 
 /**
  * Serves the instrumented file of each overlay entry in place of its source
@@ -102,7 +142,7 @@ export const registerOverlayHook = (overlay, onLoad, onIncomplete) => {
     const bytes = ArrayBuffer.isView(result.source)
       ? Buffer.from(result.source.buffer, result.source.byteOffset, result.source.byteLength)
       : Buffer.from(result.source);
-    const matches = (sources.get(digest(bytes)) ?? []).filter((match) => match.bytes.equals(bytes));
+    const matches = sourceMatches(sources, bytes);
     if (matches.length > 1) {
       const candidates = matches.map(({ entry }) => entry.source).join(", ");
       onIncomplete(`Ambiguous copied-source execution at ${path}: matches ${candidates}`);
@@ -111,7 +151,7 @@ export const registerOverlayHook = (overlay, onLoad, onIncomplete) => {
   };
   registerHooks({
     load(url, context, nextLoad) {
-      const result = nextLoad(url, context);
+      const result = loadNext(url, context, nextLoad);
       const entry = overlayEntry(url, result);
       if (entry === undefined) return result;
       const served = serveTarget(entry, result.format);
@@ -123,4 +163,19 @@ export const registerOverlayHook = (overlay, onLoad, onIncomplete) => {
       return { ...result, source: served.source, shortCircuit: true };
     },
   });
+};
+
+/**
+ * Serves the instrumented files of the overlay file in this process, and
+ * gives the set of the source paths that the process loaded. A file that
+ * the hook cannot serve for certain goes into the integrity log.
+ */
+export const serveOverlay = (overlayPath) => {
+  const loaded = new Set();
+  registerOverlayHook(
+    readOverlay(overlayPath),
+    (entry) => loaded.add(entry.source),
+    (message) => recordOverlayError(overlayPath, message),
+  );
+  return loaded;
 };

@@ -74,20 +74,26 @@ async fn wait_for_exit(pid: u32) -> bool {
 /// Write a fake CLI that records its PID and then sleeps far past every
 /// deadline of the test.
 fn fake_cli(dir: &std::path::Path, pid_path: &std::path::Path) -> std::path::PathBuf {
-    use std::os::unix::fs::PermissionsExt;
-
     let binary = dir.join("fake-fallow");
-    std::fs::write(
+    fallow_engine::stub_executable::write_stub_executable(
         &binary,
-        format!(
+        &format!(
             "#!/bin/sh\necho $$ > '{}'\nexec sleep 600\n",
             pid_path.display()
         ),
-    )
-    .expect("write the fake CLI");
-    std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755))
-        .expect("make the fake CLI executable");
+    );
     binary
+}
+
+/// The built `fallow-mcp` binary, which runs each Code Mode snippet in its own
+/// process. `cargo test -p fallow-mcp` builds it for the integration tests.
+fn code_mode_worker() -> crate::tools::CodeModeWorker {
+    let path = super::e2e::cargo_profile_dir().join("fallow-mcp");
+    assert!(
+        path.is_file(),
+        "fallow-mcp binary not found at {path:?}. Build it first: cargo build -p fallow-mcp"
+    );
+    crate::tools::CodeModeWorker::server_binary(path)
 }
 
 /// Start a server on the fake CLI, send `tools/call` request 2 with `name`
@@ -101,7 +107,15 @@ async fn cancel_tool_call(name: &str, arguments: serde_json::Value) -> (u32, boo
     let server = FallowMcp {
         binary: binary.to_string_lossy().into_owned(),
         cargo_fallow: "cargo-fallow".to_string(),
-        tool_router: FallowMcp::tool_router(),
+        tool_router: FallowMcp::public_router(),
+        confirm_timeout: crate::tools::CONFIRM_TIMEOUT,
+        tasks: crate::tasks::TaskStore::new(),
+        code_mode_worker: Some(code_mode_worker()),
+        roots: crate::root_scope::RootGuard::with_allow_any(true),
+        scope: crate::scope::ServerScope::all(),
+        concurrency: std::sync::Arc::new(tokio::sync::Semaphore::new(4)),
+        feedback_confirmations: crate::tools::PendingFeedbackConfirmations::new(),
+        allow_remote_extends: false,
     };
     let (client, server_io) = tokio::io::duplex(64 * 1024);
     let (server_read, server_write) = tokio::io::split(server_io);
@@ -168,15 +182,20 @@ async fn cancel_tool_call(name: &str, arguments: serde_json::Value) -> (u32, boo
 
 #[tokio::test]
 async fn a_client_cancel_kills_the_subprocess_of_a_direct_tool_call() {
-    let (pid, exited) = cancel_tool_call("list_suppressions", serde_json::json!({})).await;
+    let (pid, exited) = cancel_tool_call(
+        "coverage",
+        serde_json::json!({"kind":"cloud-context","repo":"owner/project"}),
+    )
+    .await;
     assert!(
         exited,
         "the cancelled call left its subprocess {pid} running"
     );
 }
 
-/// Code Mode runs its snippet on a blocking thread, outside the request
-/// scope. The cancel must still reach the subprocess of a host call.
+/// Code Mode waits for its snippet process on a blocking thread, outside the
+/// request scope. The cancel must still reach the subprocess of a host call,
+/// which runs in the server process.
 #[tokio::test]
 async fn a_client_cancel_kills_the_subprocess_of_a_code_mode_host_call() {
     // The test process runs in `crates/mcp`, a Rust root, where Code Mode
@@ -186,7 +205,7 @@ async fn a_client_cancel_kills_the_subprocess_of_a_code_mode_host_call() {
     let (pid, exited) = cancel_tool_call(
         "code_execute",
         serde_json::json!({
-            "code": "return fallow.analyze({});",
+            "code": "return fallow.coverage({kind:'cloud-context',repo:'owner/project'});",
             "root": project.path().to_string_lossy(),
             "timeout_ms": 30_000
         }),
@@ -195,5 +214,26 @@ async fn a_client_cancel_kills_the_subprocess_of_a_code_mode_host_call() {
     assert!(
         exited,
         "the cancelled Code Mode call left its subprocess {pid} running"
+    );
+}
+
+/// When the client disconnects, the server stops and drops the work of a
+/// call that still runs. The CLI process of that call must end too, or it
+/// keeps running after the server is gone.
+#[tokio::test]
+async fn a_dropped_tool_call_ends_its_cli_process() {
+    let temp = tempfile::tempdir().expect("temp directory");
+    let pid_path = temp.path().join("cli.pid");
+    let binary = fake_cli(temp.path(), &pid_path);
+    let binary = binary.to_str().expect("UTF-8 temp path").to_owned();
+    let call =
+        crate::tools::run_tool_with_timeout(&binary, "audit", &[], Duration::from_secs(600), None);
+    let pid = tokio::select! {
+        _ = call => panic!("the fake CLI does not end by itself"),
+        pid = wait_for_pid(&pid_path) => pid,
+    };
+    assert!(
+        wait_for_exit(pid).await,
+        "the CLI process {pid} still runs after its call was dropped"
     );
 }

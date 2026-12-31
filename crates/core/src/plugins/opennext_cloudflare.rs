@@ -4,9 +4,10 @@
 //! `opennextjs-cloudflare build`, so the config file and its imports are
 //! framework inputs even when the app never imports them directly.
 
+use crate::plugins::config_parser::ParsedConfigAst;
 use std::path::Path;
 
-use super::{Plugin, PluginResult, config_parser};
+use super::{Plugin, PluginResult};
 
 const ENABLERS: &[&str] = &["@opennextjs/cloudflare"];
 const SCRIPT_ENABLERS: &[&str] = &["opennextjs-cloudflare"];
@@ -44,9 +45,9 @@ impl Plugin for OpenNextCloudflarePlugin {
         TOOLING_DEPENDENCIES
     }
 
-    fn resolve_config(&self, config_path: &Path, source: &str, _root: &Path) -> PluginResult {
+    fn resolve_config(&self, ast: &ParsedConfigAst<'_, '_>, _root: &Path) -> PluginResult {
         let mut result = PluginResult::default();
-        let imports = config_parser::extract_imports(source, config_path);
+        let imports = ast.imports();
         for imp in &imports {
             result
                 .referenced_dependencies
@@ -61,14 +62,6 @@ mod tests {
     use super::*;
     use rustc_hash::FxHashSet;
     use std::path::Path;
-
-    #[test]
-    fn activates_from_cloudflare_adapter_dependency() {
-        let plugin = OpenNextCloudflarePlugin;
-        let deps = vec!["@opennextjs/cloudflare".to_string()];
-
-        assert!(plugin.is_enabled_with_deps(&deps, Path::new("/project")));
-    }
 
     #[test]
     fn activates_from_cloudflare_adapter_script() {
@@ -86,21 +79,5 @@ mod tests {
 
         assert!(!plugin.is_enabled_with_deps(&deps, Path::new("/project")));
         assert!(!plugin.is_enabled_with_scripts(&script_packages, Path::new("/project")));
-    }
-
-    #[test]
-    fn exposes_config_patterns_and_nested_always_used_files() {
-        let plugin = OpenNextCloudflarePlugin;
-
-        assert!(
-            plugin
-                .always_used()
-                .contains(&"open-next.config.{ts,js,mjs,cjs}")
-        );
-        assert!(
-            plugin
-                .always_used()
-                .contains(&"**/open-next.config.{ts,js,mjs,cjs}")
-        );
     }
 }

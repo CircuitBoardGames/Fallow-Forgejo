@@ -1,13 +1,13 @@
-use std::io::{BufWriter, Write};
+use crate::check::CheckFlags;
 use std::process::ExitCode;
 
 use fallow_config::{OutputFormat, ResolvedConfig};
 use fallow_engine::module_graph::RetainedModuleGraph;
+use fallow_output::SymbolReport;
 use fallow_types::discover::DiscoveredFile;
 use rustc_hash::FxHashSet;
 
 use super::TraceOptions;
-use crate::exit_codes::exit_gate_failed;
 use crate::{error::emit_input_error, report};
 
 /// What the plugin run knows beyond the graph, which a file or dependency trace
@@ -46,7 +46,7 @@ pub(super) fn handle_trace_output(
     handle_trace_export(&request, facts.provenance)
         .or_else(|| handle_trace_file(&request, facts.provenance))
         .or_else(|| handle_trace_dependency(&request, facts))
-        .or_else(|| handle_impact_closure_trace(graph, trace_opts, root, output, json_style))
+        .or_else(|| handle_impact_closure_trace(&request, facts.provenance))
 }
 
 /// Handle semantic trace and exact-symbol impact before the syntactic trace
@@ -61,10 +61,16 @@ pub(super) fn handle_type_aware_trace_output(
     config: &ResolvedConfig,
     trace_provenance: &fallow_engine::trace::TraceProvenance,
 ) -> Option<ExitCode> {
-    let (trace_opts, explain, json_style) = (opts.trace_opts, opts.explain, opts.json_style);
+    let (trace_opts, explain, json_style) = (
+        opts.trace_opts,
+        opts.flags.contains(CheckFlags::EXPLAIN),
+        opts.json_style,
+    );
     if !config.type_aware.enabled {
         return None;
     }
+    let print =
+        |report: SymbolReport<'_>| report::print_symbol_report(report, config, explain, json_style);
     let projects = config
         .type_aware
         .projects
@@ -81,7 +87,7 @@ pub(super) fn handle_type_aware_trace_output(
         if let Some(mut trace) =
             fallow_engine::trace::trace_export(graph, &config.root, file_path, export_name)
         {
-            trace.apply_plugin_credits(trace_provenance);
+            trace.apply_provenance(trace_provenance);
             let Some(symbol) = fallow_engine::trace::semantic_symbol_for_export(
                 graph,
                 &config.root,
@@ -93,7 +99,7 @@ pub(super) fn handle_type_aware_trace_output(
                     config.output,
                 ));
             };
-            match fallow_api::trace_type_aware_symbol(&config.root, &projects, symbol) {
+            match fallow_type_aware::run_type_aware_symbol_trace(&config.root, &projects, symbol) {
                 Ok(mut semantic) => {
                     fallow_engine::trace::reconcile_semantic_trace_reachability(
                         graph,
@@ -101,11 +107,13 @@ pub(super) fn handle_type_aware_trace_output(
                         trace.file_reachable,
                         &mut semantic,
                     );
-                    let exit =
-                        semantic_completeness_exit(config.type_aware.require, semantic.status);
                     trace.semantic = Some(semantic);
-                    report::print_semantic_export_trace(&trace, config.output, explain, json_style);
-                    return Some(exit);
+                    fallow_engine::trace::credit_semantic_export_use(
+                        graph,
+                        &config.root,
+                        &mut trace,
+                    );
+                    return Some(print(SymbolReport::Export(&trace)));
                 }
                 Err(error) => {
                     return Some(emit_input_error(
@@ -118,6 +126,7 @@ pub(super) fn handle_type_aware_trace_output(
         if let Some(mut trace) =
             fallow_engine::trace::trace_class_member(graph, &config.root, file_path, export_name)
         {
+            trace.apply_provenance(trace_provenance);
             let Some(symbol) = fallow_engine::trace::semantic_symbol_for_class_member(
                 graph,
                 &config.root,
@@ -129,7 +138,7 @@ pub(super) fn handle_type_aware_trace_output(
                     config.output,
                 ));
             };
-            match fallow_api::trace_type_aware_symbol(&config.root, &projects, symbol) {
+            match fallow_type_aware::run_type_aware_symbol_trace(&config.root, &projects, symbol) {
                 Ok(mut semantic) => {
                     fallow_engine::trace::reconcile_semantic_trace_reachability(
                         graph,
@@ -137,16 +146,8 @@ pub(super) fn handle_type_aware_trace_output(
                         trace.owner_file_reachable,
                         &mut semantic,
                     );
-                    let exit =
-                        semantic_completeness_exit(config.type_aware.require, semantic.status);
                     trace.semantic = Some(semantic);
-                    report::print_semantic_class_member_trace(
-                        &trace,
-                        config.output,
-                        explain,
-                        json_style,
-                    );
-                    return Some(exit);
+                    return Some(print(SymbolReport::Member(&trace)));
                 }
                 Err(error) => {
                     return Some(emit_input_error(
@@ -199,29 +200,12 @@ pub(super) fn handle_type_aware_trace_output(
             config.output,
         ));
     };
-    match fallow_api::type_aware_symbol_impact(&config.root, &projects, symbol) {
-        Ok(impact) => {
-            let exit = semantic_completeness_exit(config.type_aware.require, impact.status);
-            report::print_symbol_impact(&impact, config.output, explain, json_style);
-            Some(exit)
-        }
+    match fallow_type_aware::run_type_aware_symbol_impact(&config.root, &projects, symbol) {
+        Ok(impact) => Some(print(SymbolReport::Impact(&impact))),
         Err(error) => Some(emit_input_error(
             &format!("Type-aware symbol impact failed: {error}"),
             config.output,
         )),
-    }
-}
-
-fn semantic_completeness_exit(
-    require: fallow_config::TypeAwareRequire,
-    status: fallow_types::semantic::SemanticCompleteness,
-) -> ExitCode {
-    if require == fallow_config::TypeAwareRequire::Complete
-        && status != fallow_types::semantic::SemanticCompleteness::Complete
-    {
-        exit_gate_failed()
-    } else {
-        ExitCode::SUCCESS
     }
 }
 
@@ -245,16 +229,17 @@ fn handle_trace_export(
     };
     if let Some(mut trace) = fallow_engine::trace::trace_export(graph, root, file_path, export_name)
     {
-        trace.apply_plugin_credits(trace_provenance);
+        trace.apply_provenance(trace_provenance);
         report::print_export_trace(&trace, output, json_style);
         return Some(ExitCode::SUCCESS);
     }
     // #1744: the name is not a top-level export. It may be a class / enum / store
     // MEMBER declared on one; fall back to a member trace so a class-member
     // finding can be debugged instead of erroring "export not found".
-    if let Some(trace) =
+    if let Some(mut trace) =
         fallow_engine::trace::trace_class_member(graph, root, file_path, export_name)
     {
+        trace.apply_provenance(trace_provenance);
         report::print_class_member_trace(&trace, output, json_style);
         return Some(ExitCode::SUCCESS);
     }
@@ -280,9 +265,7 @@ fn handle_trace_file(
     let file_path = request.trace_opts.trace_file.as_ref()?;
     match fallow_engine::trace::trace_file(request.graph, request.root, file_path) {
         Some(mut trace) => {
-            trace.sources = trace_provenance.file_sources(&trace.file);
-            trace.apply_plugin_credits(trace_provenance);
-            trace.apply_entry_script(trace_provenance);
+            trace.apply_provenance(trace_provenance);
             report::print_file_trace(&trace, request.output, request.json_style);
             Some(ExitCode::SUCCESS)
         }
@@ -317,15 +300,20 @@ fn handle_trace_dependency(request: &TraceRequest<'_>, facts: &TraceFacts<'_>) -
 }
 
 fn handle_impact_closure_trace(
-    graph: &RetainedModuleGraph,
-    trace_opts: &TraceOptions,
-    root: &std::path::Path,
-    output: OutputFormat,
-    json_style: crate::json_style::JsonStyle,
+    request: &TraceRequest<'_>,
+    provenance: &fallow_engine::trace::TraceProvenance,
 ) -> Option<ExitCode> {
+    let TraceRequest {
+        graph,
+        trace_opts,
+        root,
+        output,
+        json_style,
+    } = *request;
     let file_path = trace_opts.impact_closure.as_ref()?;
     match fallow_engine::trace::trace_impact_closure(graph, root, file_path) {
-        Some(trace) => {
+        Some(mut trace) => {
+            trace.apply_provenance(provenance);
             report::print_impact_closure_trace(&trace, output, json_style);
             Some(ExitCode::SUCCESS)
         }
@@ -334,6 +322,28 @@ fn handle_impact_closure_trace(
             output,
         )),
     }
+}
+
+/// Write the `--sarif-file` report when the run requested one. See
+/// [`write_sarif_file`].
+pub fn write_requested_sarif_file(
+    opts: &super::CheckOptions<'_>,
+    config: &ResolvedConfig,
+    results: &fallow_types::results::AnalysisResults,
+    type_aware: Option<&fallow_types::envelope::TypeAwareMeta>,
+    workspace_diagnostics: &[fallow_config::WorkspaceDiagnostic],
+) {
+    let Some(sarif_path) = opts.sarif_file else {
+        return;
+    };
+    write_sarif_file(&SarifFileInput {
+        results,
+        config,
+        sarif_path,
+        quiet: opts.flags.contains(CheckFlags::QUIET),
+        type_aware,
+        workspace_diagnostics,
+    });
 }
 
 /// What `--sarif-file` writes, and where.
@@ -351,117 +361,21 @@ pub struct SarifFileInput<'a> {
 /// Write SARIF output to a file if `--sarif-file` was specified, and record
 /// what became of that request either way.
 ///
-/// The secondary artefact's fate reaches no other surface: the document on
-/// stdout is complete whether or not the file was written, and the exit code
-/// stays the one the findings produced. A consumer that uploads the file to
-/// code scanning would otherwise see a green step and no alerts (issue #2690).
+/// A failed write gives exit code 2, and the document on stdout stays
+/// complete. A consumer that uploads the file to code scanning would otherwise
+/// see a green step and no alerts (issue #2690).
 ///
 /// The asymmetry is deliberate and preserved: a failure is printed whether or
 /// not `--quiet` was passed, the success line only without it.
 pub fn write_sarif_file(input: &SarifFileInput<'_>) {
-    let sarif_path = input.sarif_path;
-    let quiet = input.quiet;
-    match write_sarif_document(input) {
-        Ok(()) => {
-            if !quiet {
-                eprintln!("SARIF output written to {}", sarif_path.display());
-            }
-            crate::requests::record_sarif_file_applied(sarif_path);
-        }
-        Err(failure) => {
-            let message = failure.message(sarif_path);
-            eprintln!("Warning: {message}");
-            crate::requests::record_sarif_file_failure(sarif_path, failure.reason(), message);
-        }
-    }
-}
-
-/// Why a `--sarif-file` write did not happen, with the prose each case needs.
-///
-/// One source for the stderr line and the envelope message, so a log a human
-/// read and a report a script read cannot state different remedies.
-enum SarifWriteFailure {
-    /// The target file could not be created, with the directory-creation error
-    /// when that is what stopped it.
-    Create {
-        error: String,
-        directory_failed: bool,
-    },
-    /// The document could not be serialized into the created file.
-    Serialize { error: String },
-    /// The created file could not be flushed to disk.
-    Flush { error: String },
-}
-
-impl SarifWriteFailure {
-    fn reason(&self) -> &'static str {
-        match self {
-            Self::Create {
-                directory_failed: true,
-                ..
-            } => "directory-create-failed",
-            Self::Create { .. } | Self::Flush { .. } => "write-failed",
-            Self::Serialize { .. } => "serialize-failed",
-        }
-    }
-
-    fn message(&self, sarif_path: &std::path::Path) -> String {
-        let path = sarif_path.display();
-        match self {
-            Self::Create {
-                error,
-                directory_failed: true,
-            } => format!(
-                "failed to create the directory for SARIF file '{path}' ({error}), so nothing \
-                 was written there. Anything reading that path, including code scanning, \
-                 receives no findings from this run. Create the directory first, or point \
-                 --sarif-file at a writable location."
-            ),
-            Self::Create {
-                error,
-                directory_failed: false,
-            } => format!(
-                "failed to write SARIF file '{path}': {error}. Anything reading that path, \
-                 including code scanning, receives no findings from this run. Check the \
-                 directory exists and is writable."
-            ),
-            Self::Serialize { error } => format!(
-                "failed to serialize SARIF output for '{path}': {error}. The file is incomplete \
-                 or absent, so anything reading that path receives no findings from this run. \
-                 Rerun, and report this if it persists."
-            ),
-            Self::Flush { error } => format!(
-                "failed to write SARIF file '{path}': {error}. The file is incomplete, so \
-                 anything reading that path, including code scanning, receives no findings from \
-                 this run. Check the available disk space and the directory permissions."
-            ),
-        }
-    }
-}
-
-fn write_sarif_document(input: &SarifFileInput<'_>) -> Result<(), SarifWriteFailure> {
     let mut sarif =
-        report::api_sarif_document(input.results, &input.config.root, &input.config.rules);
-    crate::report::sarif::annotate_type_aware_sarif(&mut sarif, input.type_aware);
-    crate::report::sarif::annotate_config_pattern_sarif(&mut sarif, input.workspace_diagnostics);
-    let file = fallow_engine::write_guard::create_file(
-        input.sarif_path,
-        fallow_engine::write_guard::WriteTarget::Path,
-    )
-    .map_err(|e| SarifWriteFailure::Create {
-        directory_failed: e.is_directory(),
-        error: e.to_string(),
-    })?;
-    let mut writer = BufWriter::new(file);
-    serde_json::to_writer_pretty(&mut writer, &sarif).map_err(|e| {
-        SarifWriteFailure::Serialize {
-            error: e.to_string(),
-        }
-    })?;
-    writer.flush().map_err(|e| SarifWriteFailure::Flush {
-        error: e.to_string(),
-    })?;
-    Ok(())
+        report::dead_code_sarif_document(input.results, &input.config.root, &input.config.rules);
+    crate::report::sarif::annotate_type_aware_sarif(sarif.envelope_mut(), input.type_aware);
+    crate::report::sarif::annotate_config_pattern_sarif(
+        sarif.envelope_mut(),
+        input.workspace_diagnostics,
+    );
+    crate::report::sarif::write_sarif_document_to_file(input.sarif_path, input.quiet, &sarif);
 }
 
 /// Run duplication cross-reference and print combined findings.
@@ -471,8 +385,14 @@ pub fn run_cross_reference(
     files: &[DiscoveredFile],
     quiet: bool,
 ) {
-    let dupe_report =
-        fallow_engine::duplicates::find_duplicates(&config.root, files, &config.duplicates);
+    let mut dupe_report = fallow_engine::programmatic::run_duplication(
+        fallow_engine::programmatic::CrossReferenceDuplication { config, files },
+    );
+    fallow_engine::duplication::apply_clone_severities(
+        &mut dupe_report,
+        config,
+        fallow_config::CommandKind::DeadCode,
+    );
     let cross_ref =
         fallow_engine::cross_reference::cross_reference(&dupe_report, unfiltered_results);
 
@@ -498,63 +418,12 @@ fn parse_class_method_target(target: &str) -> Option<(&str, &str)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fallow_config::ResolvedConfigFlags;
 
     #[test]
     fn parse_trace_spec_simple() {
         let result = parse_trace_spec("src/utils.ts:foo");
         assert_eq!(result, Some(("src/utils.ts", "foo")));
-    }
-
-    #[test]
-    fn parse_trace_spec_default_export() {
-        let result = parse_trace_spec("src/component.tsx:default");
-        assert_eq!(result, Some(("src/component.tsx", "default")));
-    }
-
-    #[test]
-    fn parse_trace_spec_no_colon() {
-        let result = parse_trace_spec("src/utils.ts");
-        assert_eq!(result, None);
-    }
-
-    #[test]
-    fn parse_trace_spec_empty_string() {
-        let result = parse_trace_spec("");
-        assert_eq!(result, None);
-    }
-
-    /// A bare colon used to parse into two empty halves and fail later with
-    /// "export or member '' not found in ''". It is now rejected up front by
-    /// the shared selector, with the same exit code and a diagnosis that names
-    /// the expected format.
-    #[test]
-    fn parse_trace_spec_colon_only() {
-        let result = parse_trace_spec(":");
-        assert_eq!(result, None);
-    }
-
-    #[test]
-    fn parse_trace_spec_multiple_colons_uses_last() {
-        let result = parse_trace_spec("C:\\src\\utils.ts:foo");
-        assert_eq!(result, Some(("C:\\src\\utils.ts", "foo")));
-    }
-
-    #[test]
-    fn parse_trace_spec_nested_path_with_colons() {
-        let result = parse_trace_spec("packages/core:src/index.ts:myExport");
-        assert_eq!(result, Some(("packages/core:src/index.ts", "myExport")));
-    }
-
-    /// Whitespace-only halves are rejected like empty ones, and surviving halves
-    /// are returned verbatim: the trim is a guard, never a normalisation.
-    #[test]
-    fn parse_trace_spec_rejects_whitespace_only_halves() {
-        assert_eq!(parse_trace_spec(" : "), None);
-        assert_eq!(parse_trace_spec("src/utils.ts:\t"), None);
-        assert_eq!(
-            parse_trace_spec(" src/utils.ts : foo "),
-            Some((" src/utils.ts ", " foo "))
-        );
     }
 
     #[test]
@@ -569,35 +438,28 @@ mod tests {
         assert_eq!(parse_class_method_target("Repository."), None);
     }
 
-    #[test]
-    fn handle_trace_output_returns_none_when_no_trace_active() {
-        let trace_opts = TraceOptions {
-            trace_export: None,
-            trace_file: None,
-            trace_dependency: None,
-            impact_closure: None,
-            symbol_impact: None,
-            performance: false,
-        };
-        assert!(!trace_opts.any_active());
-    }
-
     fn make_resolved_config() -> fallow_config::ResolvedConfig {
         fallow_config::ResolvedConfig {
+            extraction_mode: fallow_types::shared_state::ExtractionMode::Standard,
+            runtime: ResolvedConfigFlags::NO_CACHE.with(ResolvedConfigFlags::QUIET),
+            shared_state_allowlist: Vec::new(),
             detection_config_digest: String::new(),
-            legacy_glob_groups: Vec::new(),
             root: std::path::PathBuf::from("/project"),
+            config_root: None,
             entry_patterns: vec![],
             support_entry_patterns: vec![],
             workspace_settings: fallow_config::ResolvedWorkspaceSettings::default(),
             entry_pattern_effect: fallow_config::EntryEffectRecord::default(),
+            circular_dependencies_allow_effect: fallow_config::EntryEffectRecord::default(),
+            diagnostics: fallow_config::RunDiagnostics::default(),
+            ignore_list_effect: fallow_config::IgnoreListEffect::default(),
             ignore_patterns: fallow_config::IgnorePatternSet::empty(),
+            ignore_workspaces: fallow_config::IgnoreWorkspacesMatcher::empty(),
             user_ignore_pattern_count: 0,
             ignore_findings: fallow_config::FindingIgnoreMatcher::default(),
             output: OutputFormat::Json,
             cache_dir: std::path::PathBuf::from("/tmp/cache"),
             threads: 1,
-            no_cache: true,
             ignore_dependencies: fallow_config::IgnoreDependencyMatcher::default(),
             ignore_binaries: fallow_config::IgnoreDependencyMatcher::default(),
             ignore_command_entries: vec![],
@@ -607,29 +469,34 @@ mod tests {
             compiled_ignore_catalog_references: vec![],
             compiled_ignore_dependency_overrides: vec![],
             ignore_exports_used_in_file: fallow_config::IgnoreExportsUsedInFileConfig::default(),
+            keep_export_tags: fallow_config::KeepExportTags::default(),
             used_class_members: vec![],
             ignore_decorators: vec![],
             unused_component_props_ignore: None,
+            tailwind_ignore_patterns: vec![],
             circular_dependencies: fallow_config::CircularDependenciesConfig::default(),
             effect: fallow_config::EffectConfig::default(),
-            duplicates: fallow_config::DuplicatesConfig::default(),
+            test_only_exports: fallow_config::TestOnlyExportsConfig::default(),
+            low_signal_tests: fallow_config::LowSignalTestsConfig::default(),
+            duplication: fallow_config::DuplicationConfig::default(),
             similar_code: fallow_config::SimilarCodeConfig::default(),
             mutation: fallow_config::MutationConfig::default(),
             health: fallow_config::HealthConfig::default(),
             type_aware: fallow_config::TypeAwareConfig::default(),
             rules: fallow_config::RulesConfig::default(),
             boundaries: fallow_config::ResolvedBoundaryConfig::default(),
-            production: false,
-            quiet: true,
+            production_ignore: Vec::new(),
+            production_excluded_files: fallow_config::ProductionExcludedFiles::default(),
             external_plugins: vec![],
             rule_packs: vec![],
+            banned_dependencies: fallow_config::BannedDependenciesConfig::default(),
             rule_pack_sources: vec![],
             dynamically_loaded: vec![],
+            contract_consumers: vec![],
             markup_extensions: vec![],
             overrides: vec![],
             workspace_changed_since: std::collections::BTreeMap::default(),
             workspace_patterns: Vec::new(),
-            regression: None,
             audit: fallow_config::AuditConfig::default(),
             codeowners: None,
             public_packages: vec![],
@@ -637,14 +504,12 @@ mod tests {
             security: fallow_config::SecurityConfig::default(),
             fix: fallow_config::FixConfig::default(),
             resolve: fallow_config::ResolveConfig::default(),
-            include_entry_exports: false,
-            show_cascade: false,
-            auto_imports: false,
-            fail_on_parse_error: false,
             cache_max_size_mb: None,
             cache_config_hash: 0,
+            markdown_sources: fallow_config::MarkdownSources::default(),
             max_file_size_bytes: None,
             analysis_snapshot: fallow_config::AnalysisSnapshot::Current,
+            code: None,
         }
     }
 

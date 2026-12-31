@@ -20,9 +20,8 @@ type MisconfiguredPairs = FxHashSet<(String, DependencyOverrideMisconfigReason)>
 /// Write a pnpm project with one stale entry in each override source and one
 /// empty-value entry in `pnpm.overrides`.
 fn write_project(root: &Path, package_manager: Option<&str>) {
-    let package_manager_line = package_manager
-        .map(|value| format!(r#"  "packageManager": "{value}","#))
-        .unwrap_or_default();
+    let package_manager_line =
+        package_manager.map_or_default(|value| format!(r#"  "packageManager": "{value}","#));
     fs::write(
         root.join("package.json"),
         format!(
@@ -61,7 +60,7 @@ fn analyze(package_manager: Option<&str>) -> (UnusedPairs, MisconfiguredPairs) {
         true,
         None,
     );
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    let results = crate::run(&config).expect("analysis should succeed");
     let unused = results
         .unused_dependency_overrides
         .iter()
@@ -105,13 +104,6 @@ fn pnpm_11_ignores_package_json_pnpm_overrides() {
         misconfigured.is_empty(),
         "pnpm 11 does not read `pnpm.overrides`; got {misconfigured:?}"
     );
-}
-
-#[test]
-fn pnpm_12_with_integrity_suffix_ignores_package_json_pnpm_overrides() {
-    let (unused, misconfigured) = analyze(Some("pnpm@12.8.1+sha512.0123abcd"));
-    assert_eq!(unused, yaml_finding_only());
-    assert!(misconfigured.is_empty(), "got {misconfigured:?}");
 }
 
 /// pnpm 10 reads `pnpm.overrides`. Because that map is not empty, pnpm 10

@@ -4,130 +4,51 @@
 //! report shows as new, and `--ci` implies `--quiet`.
 
 use fallow_config::ResolvedConfig;
-use fallow_output::{BaselineMode, BaselineScopeReasons, ScopeReason};
+use fallow_output::{BaselineScopeReasons, ScopeReason};
 use fallow_types::workspace::WorkspaceDiagnostic;
 
-use super::{BaselineIo, CheckOptions, IssueFilters};
+use super::{ArchitectureSelection, BaselineIo, CheckOptions, FindingFilters};
 use crate::baseline_gate::LoadedBaselineStaleness;
+use fallow_types::rules::RuleSet;
 
-impl IssueFilters {
+impl FindingFilters {
     /// Whether an active filter keeps the findings of one dead-code baseline
     /// field. Mirrors [`Self::apply`]. A field with no mapping here reads as not
     /// reported, so a new field keeps the run inert on a file that holds it.
     pub fn reports_baseline_category(&self, category: &str) -> bool {
-        match category {
-            "unused_files" => self.unused_files,
-            "unused_exports" => self.unused_exports,
-            "unused_types" => self.unused_types,
-            "private_type_leaks" => self.private_type_leaks,
-            "deprecated_exports_in_use" => self.deprecated_exports_in_use,
-            "unused_dependencies"
-            | "unused_dev_dependencies"
-            | "unused_optional_dependencies"
-            | "type_only_dependencies"
-            | "test_only_dependencies"
-            | "dev_dependencies_in_production" => self.unused_deps,
-            "unused_enum_members" => self.unused_enum_members,
-            "unused_class_members" => self.unused_class_members,
-            "unused_namespace_members" => self.unused_namespace_members,
-            "unused_store_members" => self.unused_store_members,
-            "unlisted_dependencies" => self.unlisted_deps,
-            "unlisted_binaries" => self.unlisted_binaries,
-            "unprovided_injects" => self.unprovided_injects,
-            "unrendered_components" => self.unrendered_components,
-            "absent_component_props" => self.absent_component_props,
-            "unused_component_props" => self.unused_component_props,
-            "unused_component_emits" => self.unused_component_emits,
-            "unused_component_inputs" => self.unused_component_inputs,
-            "unused_component_outputs" => self.unused_component_outputs,
-            "unused_svelte_events" => self.unused_svelte_events,
-            "unused_effect_layers" => self.unused_effect_layers,
-            "unused_tagged_errors" => self.unused_tagged_errors,
-            "unproduced_catch_tags" => self.unproduced_catch_tags,
-            "unused_server_actions" => self.unused_server_actions,
-            "unused_load_data_keys" => self.unused_load_data_keys,
-            "unresolved_imports" => self.unresolved_imports,
-            "invalid_client_exports" => self.invalid_client_exports,
-            "mixed_client_server_barrels" => self.mixed_client_server_barrels,
-            "misplaced_directives" => self.misplaced_directives,
-            "route_collisions" => self.route_collisions,
-            "dynamic_segment_name_conflicts" => self.dynamic_segment_name_conflicts,
-            "duplicate_exports" => self.duplicate_exports,
-            "duplicate_export_aliases" => self.duplicate_export_aliases,
-            "circular_dependencies" => self.circular_deps,
-            "re_export_cycles" => self.re_export_cycles,
-            "package_cycles" => self.package_cycles,
-            "boundary_violations" | "boundary_coverage_violations" | "boundary_call_violations" => {
-                self.boundary_violations
-            }
-            "policy_violations" => self.policy_violations,
-            "stale_suppressions" => self.stale_suppressions,
-            "unused_catalog_entries" => self.unused_catalog_entries,
-            "empty_catalog_groups" => self.empty_catalog_groups,
-            "unresolved_catalog_references" => self.unresolved_catalog_references,
-            "unused_dependency_overrides" => self.unused_dependency_overrides,
-            "misconfigured_dependency_overrides" => self.misconfigured_dependency_overrides,
-            _ => false,
+        RuleSet::for_result_key(category)
+            .is_some_and(|rules| !self.selection.selected().intersection(rules).is_empty())
+    }
+
+    /// The filters that report exactly the non-empty categories of a file that
+    /// a filtered save wrote. `None` when the list is empty or holds a category
+    /// that no filter reports, because no filtered run reproduces that file.
+    pub fn for_saved_categories(categories: &[String]) -> Option<Self> {
+        if categories.is_empty() {
+            return None;
         }
+        let mut rules = RuleSet::empty();
+        for category in categories {
+            rules = rules.union(RuleSet::for_result_key(category)?);
+        }
+        Some(Self {
+            selection: fallow_types::finding_filter_set::Selection::Only(rules),
+            ..Self::default()
+        })
     }
 }
 
-/// What the comparison of one run with one saved file found.
-pub(super) struct BaselineComparison {
-    /// The channels that stop this run from judging the file. Empty means the
-    /// run can judge it.
-    pub(super) reasons: BaselineScopeReasons,
-    /// The mode the file records.
-    pub(super) saved_mode: BaselineMode,
-    /// The non-empty categories of the file that the filter does not report.
-    pub(super) uncovered_categories: Vec<String>,
-}
-
-/// Compare the channels of this run with the file, one channel at a time.
-///
-/// A saved `production` or `include-entry-exports` describes its channel
-/// completely, so the channel counts only when one side uses it. An issue-type
-/// filter counts only when the file holds a category that the filter does not
-/// report. Every other channel always stays, because the file records its name
-/// and not its value. A file with no record reads as a file saved without the
-/// channel, which keeps a production run inert on an old file.
+/// Compare the channels of this run with the file. The rules live in
+/// [`fallow_engine::baseline::compare_with_saved_baseline`]; the rule
+/// filters of this run decide which categories it reports.
 pub(super) fn compare_with_saved_baseline(
     content: &str,
     run: BaselineScopeReasons,
-    filters: &IssueFilters,
-) -> BaselineComparison {
-    let saved_names = fallow_engine::baseline::saved_scope_reasons(content);
-    let saved_mode = BaselineMode::from_saved_names(&saved_names);
-    let run_mode = BaselineMode::from_reasons(run);
-    let uncovered_categories: Vec<String> = if run.contains(ScopeReason::IssueTypeFilter) {
-        fallow_engine::baseline::saved_finding_categories(content)
-            .into_iter()
-            .filter(|category| !filters.reports_baseline_category(category))
-            .collect()
-    } else {
-        Vec::new()
-    };
-    let reasons = run
-        .without(ScopeReason::Production)
-        .without(ScopeReason::IncludeEntryExports)
-        .insert_if(
-            saved_mode.production != run_mode.production,
-            ScopeReason::Production,
-        )
-        .insert_if(
-            saved_mode.include_entry_exports != run_mode.include_entry_exports,
-            ScopeReason::IncludeEntryExports,
-        );
-    let reasons = if uncovered_categories.is_empty() {
-        reasons.without(ScopeReason::IssueTypeFilter)
-    } else {
-        reasons
-    };
-    BaselineComparison {
-        reasons,
-        saved_mode,
-        uncovered_categories,
-    }
+    filters: &FindingFilters,
+) -> fallow_engine::baseline::SavedBaselineComparison {
+    fallow_engine::baseline::compare_with_saved_baseline(content, run, |category| {
+        filters.reports_baseline_category(category)
+    })
 }
 
 /// A baseline saved from a narrowed run holds only part of the findings. A
@@ -164,36 +85,12 @@ pub(super) fn warn_about_a_narrower_saved_baseline(
     } else {
         " Save it again from a run without that narrowing to cover the whole project."
     };
-    eprintln!(
+    errln!(
         "Warning: the baseline {} was saved from a run narrowed by {}, so it lists only part of \
          the findings. This run is wider and can report old findings as new.{remedy}",
-        baseline_path.display(),
+        fallow_output::display_path(baseline_path),
         wider.join(", "),
     );
-}
-
-/// The file suppresses nothing, so every finding stays in the report and the
-/// counts say the baseline carried no entry (issue #2738).
-pub(super) fn note_unrecognised_file(
-    baseline_path: &std::path::Path,
-    saved_by: Option<fallow_engine::baseline::BaselineKind>,
-    io: &BaselineIo<'_>,
-) {
-    if io.bare_run {
-        crate::baseline_gate::note_unrecognised_bare_run_baseline(
-            Some(baseline_path),
-            true,
-            saved_by,
-        );
-    } else {
-        crate::baseline_gate::note_unrecognised_baseline(
-            Some(baseline_path),
-            true,
-            saved_by,
-            fallow_engine::baseline::BaselineKind::DeadCode,
-            io.load_flag,
-        );
-    }
 }
 
 /// A baseline saved with `node_modules` present and compared without it, or
@@ -213,7 +110,7 @@ pub(super) fn warn_about_another_install_state(
         content,
         fallow_config::node_modules_state(&io.config.root),
     )?;
-    eprintln!("Warning: {}", diagnostic.message);
+    errln!("Warning: {}", diagnostic.message);
     Some(diagnostic)
 }
 
@@ -223,58 +120,30 @@ pub(super) fn warn_about_another_install_state(
 pub(super) fn run_notes(
     config: &ResolvedConfig,
     opts: &CheckOptions<'_>,
+    run_by_overrides: fallow_types::rules::RuleSet,
     loaded: Option<&LoadedBaselineStaleness>,
 ) -> Vec<WorkspaceDiagnostic> {
     // A `--file` run drops dependency findings, so it reports none, like a
-    // filter without the dependency issue types.
-    let reports_dependencies = opts.filters.reports_dependency_findings() && opts.file.is_empty();
+    // filter without the dependency rules.
+    let reports_dependencies = opts.filters.architecture_selection != ArchitectureSelection::Only
+        && opts
+            .filters
+            .selection
+            .selected()
+            .reports_dependency_findings()
+        && opts.file.is_empty();
     let mut notes =
         fallow_engine::dead_code::config_pattern_diagnostics(config, reports_dependencies);
     notes.extend(
         fallow_engine::requested_rule_off::requested_rule_off_diagnostics(
             config,
-            &opts.surface.requested_flags(opts.filters),
+            opts.surface.requested(opts.filters).explicit(),
+            run_by_overrides,
             reports_dependencies,
         ),
     );
     notes.extend(loaded.and_then(|loaded| loaded.install_state.clone()));
     notes
-}
-
-/// Warn when a loaded baseline no longer describes the current project: either
-/// nothing in it matched, or a large enough share of it matched nothing.
-///
-/// Every guard lives in the shared decision, so `dead-code`, `dupes` and
-/// `health` are silent in the same situations: a run narrowed to part of the
-/// project (re-saving from one would drop every entry the run never looked at)
-/// and a run that produced no findings at all (where a cleaned project and a
-/// rotted baseline are indistinguishable from here).
-pub(super) fn warn_on_staleness(
-    staleness: crate::baseline::BaselineStaleness,
-    baseline_path: &std::path::Path,
-    saved_mode: fallow_output::BaselineMode,
-) {
-    let baseline_entries = staleness.entries;
-    let stale_entries = staleness.stale_entries();
-    match staleness.warning() {
-        crate::baseline::BaselineStalenessWarning::None => {}
-        crate::baseline::BaselineStalenessWarning::ZeroOverlap => eprintln!(
-            "Warning: baseline has {baseline_entries} entries but matched \
-             0 current issues. Your paths may have changed, or the baseline \
-             was saved on a different machine. Re-save with: \
-             --save-baseline {}",
-            baseline_path.display(),
-        ),
-        crate::baseline::BaselineStalenessWarning::Partial => eprintln!(
-            "Warning: baseline is partially stale: {stale_entries} of \
-             {baseline_entries} entries matched no current issue, so the \
-             gate protects less than what was saved. Remove only the stale \
-             entries with: {}, or re-save with: --save-baseline {}",
-            fallow_engine::baseline::BaselineKind::DeadCode
-                .prune_command(baseline_path, saved_mode),
-            baseline_path.display(),
-        ),
-    }
 }
 
 #[cfg(test)]
@@ -294,16 +163,10 @@ mod tests {
         for category in categories {
             value[*category] = serde_json::json!(["entry"]);
         }
-        value.to_string()
+        serde_json::json!({"version":4,"dead_code":value}).to_string()
     }
 
-    fn filter(flag: &str) -> IssueFilters {
-        let mut filters = IssueFilters::default();
-        assert!(filters.enable_cli_filter_flag(flag), "{flag}");
-        filters
-    }
-
-    fn reasons(content: &str, run_set: BaselineScopeReasons, filters: &IssueFilters) -> String {
+    fn reasons(content: &str, run_set: BaselineScopeReasons, filters: &FindingFilters) -> String {
         compare_with_saved_baseline(content, run_set, filters)
             .reasons
             .join()
@@ -311,7 +174,7 @@ mod tests {
 
     #[test]
     fn a_complete_channel_counts_only_when_one_side_uses_it() {
-        let none = IssueFilters::default();
+        let none = FindingFilters::default();
         for (reason, name) in [
             (ScopeReason::Production, "production"),
             (ScopeReason::IncludeEntryExports, "include-entry-exports"),
@@ -325,7 +188,7 @@ mod tests {
 
     #[test]
     fn a_channel_with_a_value_always_stays() {
-        let none = IssueFilters::default();
+        let none = FindingFilters::default();
         for (reason, name) in [
             (ScopeReason::Diff, "diff"),
             (ScopeReason::ChangedSince, "changed-since"),
@@ -341,8 +204,8 @@ mod tests {
 
     #[test]
     fn the_filter_counts_only_when_the_file_holds_another_category() {
-        let exports = filter("--unused-exports");
-        let filtered = run(&[ScopeReason::IssueTypeFilter]);
+        let exports = FindingFilters::from_names(&["unused-export"]);
+        let filtered = run(&[ScopeReason::RuleFilter]);
         assert_eq!(
             reasons(&file(&[], &["unused_exports"]), filtered, &exports),
             ""
@@ -352,14 +215,14 @@ mod tests {
             filtered,
             &exports,
         );
-        assert_eq!(comparison.reasons.join(), "issue-type-filter");
+        assert_eq!(comparison.reasons.join(), "rule-filter");
         assert_eq!(comparison.uncovered_categories, ["unused_files"]);
     }
 
     #[test]
     fn one_filter_flag_can_cover_several_categories() {
-        let deps = filter("--unused-deps");
-        let filtered = run(&[ScopeReason::IssueTypeFilter]);
+        let mut deps = FindingFilters::from_names(&["unused-deps"]);
+        let filtered = run(&[ScopeReason::RuleFilter]);
         let content = file(
             &[],
             &[
@@ -371,22 +234,22 @@ mod tests {
                 "dev_dependencies_in_production",
             ],
         );
+        assert_eq!(reasons(&content, filtered, &deps), "rule-filter");
+        deps.enable(fallow_types::rules::Selector::MisplacedDeps);
         assert_eq!(reasons(&content, filtered, &deps), "");
     }
 
-    /// `prop_drilling_chains` has no filter flag, so a filtered run cannot say
-    /// that it covers the field.
     #[test]
-    fn a_category_with_no_filter_flag_keeps_the_reason() {
-        let exports = filter("--unused-exports");
-        let filtered = run(&[ScopeReason::IssueTypeFilter]);
+    fn a_category_outside_the_selection_keeps_the_reason() {
+        let exports = FindingFilters::from_names(&["unused-export"]);
+        let filtered = run(&[ScopeReason::RuleFilter]);
         assert_eq!(
             reasons(
                 &file(&[], &["unused_exports", "prop_drilling_chains"]),
                 filtered,
                 &exports
             ),
-            "issue-type-filter"
+            "rule-filter"
         );
     }
 }

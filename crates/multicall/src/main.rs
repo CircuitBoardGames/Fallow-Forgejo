@@ -1,8 +1,7 @@
 use std::process::ExitCode;
 
-// musl malloc is slow when many threads allocate. mimalloc makes the
-// parallel analysis several times faster on musl. Only binaries set this.
-#[cfg(target_env = "musl")]
+// The parallel analysis makes many small allocations. mimalloc handles
+// them faster than the system allocators. Only binaries set this.
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
@@ -17,9 +16,9 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 /// verbatim delegation is pinned by the parity test in
 /// `tests/integration/parity.rs`.
 ///
-/// The server entries read `std::env::args()` directly (only to answer
-/// `--version`; the protocol runs over stdin), so the leading `lsp-server` /
-/// `mcp-server` token is inert for them and does not need stripping.
+/// The server entries read `std::env::args()` directly: `fallow-lsp` checks
+/// `--version`, and `fallow-mcp` parses `--version`, `--read-only`, and
+/// `--toolsets`. Both tolerate a leading `lsp-server` or `mcp-server` token.
 fn main() -> ExitCode {
     match std::env::args_os()
         .nth(1)

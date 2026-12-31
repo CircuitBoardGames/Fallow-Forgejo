@@ -6,7 +6,6 @@
 //! barrel chain, a no-directive control, package self-reference exports, and a
 //! dynamic-import blind-spot file.
 
-use fallow_config::Severity;
 use fallow_core::results::{AnalysisResults, SecurityFindingKind, TraceHopRole};
 
 use super::common::{create_config, create_config_with_rules, fixture_path};
@@ -14,9 +13,9 @@ use super::common::{create_config, create_config_with_rules, fixture_path};
 fn analyze_with_security() -> AnalysisResults {
     let root = fixture_path("security-client-server-leak");
     let config = create_config_with_rules(root, |rules| {
-        rules.security_client_server_leak = Severity::Warn;
+        super::common::enable_security_group(rules, "server-leaks");
     });
-    fallow_core::analyze(&config).expect("analysis should succeed")
+    crate::run(&config).expect("analysis should succeed")
 }
 
 /// Returns true when any finding is anchored on a file whose path ends with `suffix`.
@@ -171,7 +170,18 @@ fn direct_secret_read_in_client_file_is_reported() {
                 .ends_with("src/direct-client.tsx")
         })
         .expect("direct-client.tsx should be flagged");
-    assert!(finding.evidence.contains("STRIPE_SECRET_KEY"));
+    // The rule knows only the name, so the text must not call the value a
+    // secret (#7122).
+    assert!(
+        finding
+            .evidence
+            .contains("env var not public by name: process.env.STRIPE_SECRET_KEY")
+            && finding
+                .evidence
+                .contains("confirm that the value is sensitive"),
+        "{}",
+        finding.evidence
+    );
     assert_eq!(finding.trace.len(), 1);
     assert!(matches!(finding.trace[0].role, TraceHopRole::SecretSource));
 }
@@ -246,7 +256,7 @@ fn package_self_reference_import_condition_does_not_visit_server_entry() {
 #[test]
 fn file_level_suppression_opts_out() {
     // suppressed-client.tsx leaks but carries a file-level
-    // `// fallow-ignore-file security-client-server-leak`, so it is not flagged.
+    // `// fallow-ignore-file server-leaks`, so it is not flagged.
     let results = analyze_with_security();
     assert!(
         !anchored_on(&results, "src/suppressed-client.tsx"),
@@ -270,29 +280,31 @@ fn every_finding_carries_a_suppress_action() {
 }
 
 #[test]
-fn exactly_eleven_findings_reported() {
+fn exactly_twelve_findings_reported() {
     // Genuine secret leaks (category `client-server-leak`): client.tsx (single-hop),
     // client2.tsx (multi-hop), direct-client.tsx (direct read), vite-client.tsx
     // (transitive import.meta.env), vite-direct-client.tsx (direct
     // import.meta.env), and iface-value-client.tsx (value import next to an
-    // interface import). Plus FIVE server-only-import findings: server-only-client.tsx
+    // interface import). Plus SIX server-only-import findings: server-only-client.tsx
     // -> headers-util (next/headers cookies, transitive); direct-fs-client.tsx
-    // (direct node:fs); fs-action-client.tsx -> fs-action-mod ("use server"
-    // module that imports node:fs);
+    // (direct node:fs); misplaced-action-client.tsx -> misplaced-action-mod
+    // (misplaced "use server" after import, imports node:fs);
     // server-only-pkg-client.tsx -> server-only-pkg-mod (server-only package);
-    // child-process-client.tsx -> child-process-mod (node:child_process).
+    // child-process-client.tsx -> child-process-mod (node:child_process);
+    // multi-server-only-client.tsx (direct next/headers and node:child_process).
     // public-client / vite-public-client / plain / dyn-client /
     // conditional-client / suppressed-client / shared-util-client (plain util,
     // no sink) / ssr-false-client (server reached only via next/dynamic ssr:false)
     // / save-button (Server Action import, the sanctioned boundary) /
-    // users-client and users-server-only-client (all-action modules stop the
-    // cone) / iface-client (value-syntax import of type exports only)
-    // must NOT produce findings.
+    // users-client, users-server-only-client, and fs-action-client (top-level
+    // "use server" modules stop the cone) / iface-client (value-syntax import of type exports only) /
+    // type-only-fs-client (type-only imports of node:fs) must NOT produce
+    // findings.
     let results = analyze_with_security();
     assert_eq!(
         results.security_findings.len(),
-        11,
-        "expected exactly eleven findings (6 secret-leak + 5 server-only-import), got: {:?}",
+        12,
+        "expected exactly twelve findings (6 secret-leak + 6 server-only-import), got: {:?}",
         results
             .security_findings
             .iter()
@@ -376,6 +388,15 @@ fn server_only_import_is_a_distinct_category() {
             .ends_with("src/headers-util.ts"),
         "sink hop should be the next/headers module: {:?}",
         last.path
+    );
+    assert_eq!(
+        finding.candidate.sink.callee.as_deref(),
+        Some("next/headers")
+    );
+    assert!(
+        finding.evidence.contains("(it imports next/headers;"),
+        "{}",
+        finding.evidence
     );
     assert!(matches!(
         finding.trace[0].role,
@@ -465,6 +486,15 @@ fn direct_server_only_import_in_client_file_is_reported_once() {
             .to_string_lossy()
             .replace('\\', "/")
             .ends_with("src/direct-fs-client.tsx")
+    );
+    // The trace hop is the importing file, so the specifier names the module.
+    assert_eq!(finding.candidate.sink.callee.as_deref(), Some("node:fs"));
+    assert!(
+        finding
+            .evidence
+            .contains("directly imports SERVER-ONLY code: node:fs."),
+        "{}",
+        finding.evidence
     );
 }
 
@@ -571,16 +601,31 @@ fn value_import_next_to_type_import_is_still_a_leak_edge() {
 }
 
 #[test]
-fn use_server_module_importing_node_fs_is_still_a_sink() {
-    // Issue #2074 and #2941 control: a "use server" module that ALSO imports
-    // node:fs and has a non-action value export is not a Server Action
-    // boundary, so its server-only import stays a sink.
+fn use_server_module_with_const_export_stops_the_client_cone() {
+    // Issue #6394: a top-level "use server" module stops client reachability
+    // regardless of export syntax (for example next-safe-action const exports).
+    let results = analyze_with_security();
+    assert!(
+        !anchored_on(&results, "src/fs-action-client.tsx"),
+        "a client importing a top-level \"use server\" module must not be flagged"
+    );
+    assert!(
+        !traced_through(&results, "src/fs-action-mod.ts"),
+        "a top-level \"use server\" module must not appear in any trace"
+    );
+}
+
+#[test]
+fn misplaced_use_server_directive_does_not_stop_the_client_cone() {
+    // Control for issue #6394: a misplaced "use server" directive after an
+    // import is ignored by RSC bundlers, so the module stays in the client cone
+    // and its node:fs import remains a server-only-import sink.
     let results = analyze_with_security();
     assert_eq!(
-        server_only_findings_on(&results, "src/fs-action-client.tsx"),
+        server_only_findings_on(&results, "src/misplaced-action-client.tsx"),
         1,
-        "a client reaching a \"use server\" module that imports node:fs must report one \
-         server-only-import finding"
+        "a client reaching a module with a misplaced \"use server\" directive that imports \
+         node:fs must report one server-only-import finding"
     );
     let finding = results
         .security_findings
@@ -589,27 +634,16 @@ fn use_server_module_importing_node_fs_is_still_a_sink() {
             f.path
                 .to_string_lossy()
                 .replace('\\', "/")
-                .ends_with("src/fs-action-client.tsx")
+                .ends_with("src/misplaced-action-client.tsx")
         })
-        .expect("fs-action-client.tsx should be flagged");
+        .expect("misplaced-action-client.tsx should be flagged");
     let last = finding.trace.last().expect("trace must have hops");
     assert!(matches!(last.role, TraceHopRole::Sink));
     assert!(
         last.path
             .to_string_lossy()
             .replace('\\', "/")
-            .ends_with("src/fs-action-mod.ts")
-    );
-    assert!(
-        !finding.evidence.contains("use server"),
-        "the evidence must not name \"use server\" as a server-only marker: {}",
-        finding.evidence
-    );
-    assert!(
-        finding.evidence.contains("non-action export"),
-        "the evidence must carry the export-shape triage question for Server Action \
-         sinks: {}",
-        finding.evidence
+            .ends_with("src/misplaced-action-mod.ts")
     );
 }
 
@@ -641,6 +675,10 @@ fn server_only_package_import_is_a_server_only_sink() {
             .replace('\\', "/")
             .ends_with("src/server-only-pkg-mod.ts")
     );
+    assert_eq!(
+        finding.candidate.sink.callee.as_deref(),
+        Some("server-only")
+    );
 }
 
 #[test]
@@ -671,38 +709,69 @@ fn child_process_import_is_a_server_only_sink() {
             .replace('\\', "/")
             .ends_with("src/child-process-mod.ts")
     );
-}
-
-#[test]
-fn server_only_import_is_off_by_default() {
-    // Capability A default-off half: with the rule at its default `off`, the
-    // server-only sink produces no finding either.
-    let root = fixture_path("security-client-server-leak");
-    let config = create_config(root);
-    assert_eq!(config.rules.security_client_server_leak, Severity::Off);
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
-    assert!(
-        !results
-            .security_findings
-            .iter()
-            .any(|f| f.category.as_deref() == Some("server-only-import")),
-        "default-off rule must not populate server-only-import findings"
+    assert_eq!(
+        finding.candidate.sink.callee.as_deref(),
+        Some("node:child_process")
     );
 }
 
 #[test]
 fn default_off_emits_no_security_findings() {
     // Criterion 5 (core half): with the rule at its default `off`, bare
-    // `fallow_core::analyze` (the engine behind bare `fallow` and `audit`)
+    // The dead-code analysis of bare `fallow` and `audit`
     // produces zero security findings. The field is also `#[serde(skip)]`, so
     // it never reaches JSON output regardless.
     let root = fixture_path("security-client-server-leak");
     let config = create_config(root);
-    assert_eq!(config.rules.security_client_server_leak, Severity::Off);
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    assert!(!config.rules.security.enabled());
+    let results = crate::run(&config).expect("analysis should succeed");
     assert!(
         results.security_findings.is_empty(),
         "default-off rule must not populate security_findings"
     );
     assert_eq!(results.security_unresolved_edge_files, 0);
+}
+
+#[test]
+fn type_only_import_of_a_server_only_module_is_not_a_sink() {
+    // TypeScript removes `import type` and `import { type X }` at build time,
+    // so no server-only code reaches the client bundle (issue #5588).
+    let results = analyze_with_security();
+    assert!(
+        !anchored_on(&results, "src/type-only-fs-client.tsx"),
+        "a type-only import of node:fs must not be a server-only sink"
+    );
+}
+
+#[test]
+fn callee_is_the_first_value_import_of_a_server_only_module() {
+    // The file imports a type from node:fs, then next/headers, then
+    // node:child_process. The type-only import is skipped, and the first value
+    // import names the module and anchors the trace hop.
+    let results = analyze_with_security();
+    assert_eq!(
+        server_only_findings_on(&results, "src/multi-server-only-client.tsx"),
+        1
+    );
+    let finding = results
+        .security_findings
+        .iter()
+        .find(|f| {
+            f.path
+                .to_string_lossy()
+                .replace('\\', "/")
+                .ends_with("src/multi-server-only-client.tsx")
+        })
+        .expect("multi-server-only-client.tsx should be flagged");
+    assert_eq!(
+        finding.candidate.sink.callee.as_deref(),
+        Some("next/headers")
+    );
+    assert_eq!(finding.trace.len(), 1);
+    assert_eq!((finding.trace[0].line, finding.trace[0].col), (5, 9));
+    assert!(
+        finding.evidence.contains("SERVER-ONLY code: next/headers."),
+        "{}",
+        finding.evidence
+    );
 }

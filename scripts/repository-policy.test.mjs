@@ -19,7 +19,7 @@ import { releasedSkillNames } from "./released-skills.mjs";
 const readJson = (path) => JSON.parse(readFileSync(path, "utf8"));
 
 /** The published release this branch evolves from. */
-const RELEASED_TAG = "v3.41.0";
+const RELEASED_TAG = "v4.1.0";
 
 const markdownFilesUnder = (root) =>
   readdirSync(root, { withFileTypes: true }).flatMap((entry) => {
@@ -64,8 +64,11 @@ const markdownSection = (document, heading) => {
   return nextHeading === -1 ? remaining : remaining.slice(0, nextHeading);
 };
 
-const exportedNodeFunctions = (declarations) =>
-  [...declarations.matchAll(/^export function ([A-Za-z_$][\w$]*)\(/gmu)].map((match) => match[1]);
+const exportedNodeFunctions = (declarations) => [
+  ...new Set(
+    [...declarations.matchAll(/^export function ([A-Za-z_$][\w$]*)\(/gmu)].map((match) => match[1]),
+  ),
+];
 
 const missingDocumentedNodeFunctions = (declarations, readme) => {
   const section = markdownSection(readme, "Editors and integrations");
@@ -281,8 +284,14 @@ test("Fallow skills preserve exit status and avoid volatile plugin counts", () =
     "npm/fallow/skills/fallow",
     "npm/fallow/skills/fallow-setup",
   ].flatMap(markdownFilesUnder);
+  // The skill shows the installed hook handler, which hides the stderr of `cd`
+  // and not the stderr of Fallow. Rust and JSON escape the command the same way.
+  const installedHandler = readFileSync("crates/cli/src/setup_hooks.rs", "utf8").match(
+    /^const PROJECT_FALLOW_HANDLER_COMMAND: &str = "(.+)";$/mu,
+  )?.[1];
+  assert.ok(installedHandler, "setup_hooks.rs must define the installed handler");
   for (const path of skillPaths) {
-    const skill = readFileSync(path, "utf8");
+    const skill = readFileSync(path, "utf8").replaceAll(installedHandler, "");
     assert.doesNotMatch(
       skill,
       /\b\d+\s+(?:(?:auto-detecting|built-in)\s+)?(?:framework\s+)?plugins\b/iu,
@@ -317,9 +326,9 @@ test("Fallow skills preserve similar-code agent safety rules", () => {
   const releasedSkill = readFileSync("npm/fallow/skills/fallow/SKILL.md", "utf8");
   for (const required of [
     "compare semantically similar functions",
-    "find_similar_code",
-    "inspect_similar_code",
-    "paths:",
+    "similar_code",
+    'kind: "inspect"',
+    "files:",
     "fallow similar-code review",
     'completion.status: "complete"',
     "needs-human-review",
@@ -340,18 +349,14 @@ test("Fallow skills preserve similar-code agent safety rules", () => {
     const line = readFileSync(path, "utf8")
       .split("\n")
       .find(
-        (candidate) =>
-          candidate.includes("find_similar_code") &&
-          (candidate.includes("Scope") ||
-            candidate.includes("Supports") ||
-            candidate.includes("paths:")),
+        (candidate) => candidate.includes("similar_code") && candidate.includes('kind: "find"'),
       );
-    assert.ok(line, `${path} must document find_similar_code`);
-    assert.match(line, /(?:`paths`|paths:)/u, `${path} must use the live MCP paths parameter`);
+    assert.ok(line, `${path} must document similar_code`);
+    assert.match(line, /(?:`files`|files:)/u, `${path} must use the live MCP files parameter`);
     assert.doesNotMatch(
       line,
-      /find_similar_code[^.\n]*(?:`files`|files:)/u,
-      `${path} must not advertise the unknown MCP files parameter`,
+      /(?:`paths`|paths:)/u,
+      `${path} must not advertise the retired MCP paths parameter`,
     );
   }
 });
@@ -370,19 +375,15 @@ test("released Node reference follows the published declarations", () => {
 test("NAPI similar-code declarations and compile fixture stay precise", () => {
   const declarations = readFileSync("crates/napi/types/index.d.ts", "utf8");
   const fixture = readFileSync("crates/napi/tests/types/similar-code.compile.ts", "utf8");
-  const similarCodeSection = declarations.slice(
-    declarations.indexOf("export type SimilarCodeProvider"),
-    declarations.indexOf("export interface HealthFinding"),
-  );
-
-  assert.doesNotMatch(similarCodeSection, /Record<string, unknown>/u);
-  assert.match(similarCodeSection, /embedding_semantics_version: number/u);
-  assert.match(similarCodeSection, /completion: SimilarCodeCompletion/u);
+  assert.match(declarations, /SimilarCodeReport = Report<"similar-code">/u);
+  const contract = readFileSync("npm/fallow/types/output-contract.d.ts", "utf8");
+  assert.match(contract, /embedding_semantics_version: number/u);
+  assert.match(contract, /completion: SimilarCodeCompletion/u);
   assert.match(fixture, /generation\.embedding_semantics_version/u);
 });
 
 test("similar-code sidecar docs follow the canonical protocol versions", () => {
-  const manifest = readJson("crates/api/similar-code-protocol.json");
+  const manifest = readJson("crates/similar/similar-code-protocol.json");
   const readme = readFileSync("tools/similar-code-sidecar/README.md", "utf8");
 
   assert.match(readme, new RegExp(`Wire protocol v${manifest.wire_protocol_version}\\b`, "u"));
@@ -395,6 +396,16 @@ test("similar-code sidecar docs follow the canonical protocol versions", () => {
     readme,
     new RegExp(`"embedding_semantics_version": ${manifest.embedding_semantics_version}\\b`, "u"),
   );
+});
+
+// The sidecar is its own Cargo workspace, so the release profile of the root
+// manifest does not apply to it. Without symbol stripping, the Linux provider
+// exceeds the release size ceiling of the conformance job.
+test("similar-code sidecar strips symbols in its release build", () => {
+  const manifest = readFileSync("tools/similar-code-sidecar/Cargo.toml", "utf8");
+  const releaseProfile = manifest.match(/^\[profile\.release\]\n((?:(?!^\[).*\n?)*)/mu)?.[1];
+  assert.ok(releaseProfile, "the sidecar manifest has a [profile.release] section");
+  assert.match(releaseProfile, /^strip = "symbols"$/mu);
 });
 
 test("similar-code sidecar links Accelerate only on macOS", () => {
@@ -434,11 +445,40 @@ test("NAPI declarations have one canonical public source", () => {
   assert.ok(packageJson.files.includes("types"));
   assert.equal(entry, 'export * from "./types/index";\n');
   assert.match(declarations, /export interface AnalysisOptions/u);
-  assert.match(declarations, /export function detectDeadCode/u);
+  assert.match(declarations, /export function analyze/u);
+});
+
+test("NAPI package publishes its ES module entry", () => {
+  const packageJson = readJson("crates/napi/package.json");
+
+  assert.equal(packageJson.exports["."].import, "./loader.mjs");
+  assert.ok(packageJson.files.includes("loader.mjs"));
+});
+
+test("NAPI package pins every fallow-owned dependency to its own version", () => {
+  const packageJson = readJson("crates/napi/package.json");
+  const napiLock = readJson("crates/napi/package-lock.json");
+  const owned = (name) => name.startsWith("@fallow-cli/") || name.startsWith("fallow-");
+
+  assert.equal(napiLock.version, packageJson.version, "NAPI lock version");
+  for (const [field, deps] of Object.entries({
+    "package.json": packageJson.optionalDependencies,
+    "package-lock.json root": napiLock.packages[""].optionalDependencies,
+  })) {
+    const ownedDeps = Object.entries(deps ?? {}).filter(([name]) => owned(name));
+    assert.ok(ownedDeps.length > 0, `${field} must list fallow-owned optional dependencies`);
+    for (const [name, version] of ownedDeps) {
+      assert.equal(version, packageJson.version, `${field} ${name}`);
+    }
+  }
 });
 
 test("published Node packages and Action smoke tests use Node 22", () => {
-  const packagePaths = ["npm/fallow/package.json", "crates/napi/package.json"];
+  const packagePaths = [
+    "npm/fallow/package.json",
+    "crates/napi/package.json",
+    "tools/instrument/package.json",
+  ];
 
   for (const path of packagePaths) {
     assert.equal(readJson(path).engines.node, ">=22", path);
@@ -470,7 +510,7 @@ test("type-aware manifest keeps every runtime and package surface in parity", ()
   const workspaceVersion = cargo.match(/^\[workspace\.package\]\nversion = "([^"]+)"/mu)?.[1];
   assert.ok(workspaceVersion, "Cargo.toml must declare workspace.package.version");
 
-  const manifest = readJson("crates/api/type-aware-protocol.json");
+  const manifest = readJson("crates/engine/type-aware-protocol.json");
   const sidecarPackage = readJson("tools/type-aware-sidecar/package.json");
   const sidecarLock = readJson("tools/type-aware-sidecar/package-lock.json");
   const generated = readFileSync("tools/type-aware-sidecar/src/generated-protocol.mjs", "utf8");
@@ -496,11 +536,21 @@ test("type-aware manifest keeps every runtime and package surface in parity", ()
   ];
 
   assert.equal(manifest.schema_version, 1);
-  assert.equal(manifest.wire_protocol_version, 7);
+  // scripts/type-aware-protocol-contract.test.mjs ties this version to a hash
+  // of the wire contract, so a contract change must raise it.
+  assert.ok(
+    Number.isInteger(manifest.wire_protocol_version) && manifest.wire_protocol_version >= 8,
+  );
+  assert.equal(
+    JSON.parse(readFileSync("crates/type-aware/type-aware-protocol-contract.json", "utf8"))
+      .wire_protocol_version,
+    manifest.wire_protocol_version,
+  );
   assert.equal(manifest.semantic_schema_version, 3);
   assert.equal(manifest.analysis_operation, "semantic-queries");
   assert.equal(manifest.status_operation, "status");
   assert.equal(manifest.mutant_typecheck_operation, "mutant-typecheck");
+  assert.equal(manifest.call_evidence_operation, "call-evidence");
   assert.deepEqual(manifest.query_operations, [
     "symbol-use",
     "symbol-trace",
@@ -537,7 +587,7 @@ test("type-aware manifest keeps every runtime and package surface in parity", ()
   assert.deepEqual(sidecarLock.packages[""].bin, sidecarPackage.bin);
   assert.ok(sidecarPackage.files.includes("fallow-type-aware.mjs"));
   assert.ok(sidecarPackage.files.includes("src"));
-  assert.match(generated, /Generated from crates\/api\/type-aware-protocol\.json/u);
+  assert.match(generated, /Generated from crates\/engine\/type-aware-protocol\.json/u);
   assert.match(vscodePackager, /cpSync\(join\(sourceRoot, "src"\)/u);
   for (const packageName of bundledBackends) {
     assert.match(vscodeTargets, new RegExp(packageName.replace("/", "\\/"), "u"));
@@ -692,7 +742,7 @@ test("FALLOW_FORMAT docs include every GitHub-native format", () => {
 
 test("the analysis clock env var is documented where users look for it", () => {
   const clock = readFileSync("crates/engine/src/clock.rs", "utf8");
-  const name = clock.match(/pub const CLOCK_EPOCH_ENV: &str = "([^"]+)";/u);
+  const name = clock.match(/pub\(crate\) const CLOCK_EPOCH_ENV: &str = "([^"]+)";/u);
   assert.ok(name, "clock.rs must declare the reference-epoch environment variable");
 
   const docs = readFileSync("docs/environment-variables.md", "utf8");
@@ -717,13 +767,61 @@ test("comment quality guard runs for commits, Claude edits, and CI", () => {
   assert.match(ci, /node scripts\/check-comment-quality\.mjs --all/u);
 });
 
-test("Miri cfg guard runs for commits and on every pull request", () => {
-  const preCommit = readFileSync("hk.pkl", "utf8");
+test("the API facade boundary also covers scripts, manifests and documentation", () => {
+  // cargo-fallow checks Rust sources. Apply the same rule to all tracked text.
+  const rule = readFileSync("Cargo.toml", "utf8")
+    .split("[[workspace.metadata.fallow.boundaries.sources]]")
+    .find((section) => section.trimStart().startsWith('rule = "no-api-facade"'));
+  assert.ok(rule, "missing no-api-facade rule");
+  const paths = JSON.parse(rule.match(/^paths = (.+)$/mu)[1]);
+  const deny = JSON.parse(rule.match(/^deny = (.+)$/mu)[1]);
+  // Match bare names as well as imports and paths. A longer identifier is a different name.
+  const names = deny.map((name) => name.replace(/(?:::|\/)$/u, ""));
+  const patterns = names.flatMap((name) => ["-e", name]);
+  const matches = spawnSync("git", ["grep", "-I", "-F", "-w", "-o", ...patterns, "--", ...paths], {
+    encoding: "utf8",
+  });
+  assert.equal(matches.status, 0, matches.stderr);
+  const [moduleName, packageName, sourceRoot] = names;
+  const allowed = [
+    // Four dated entries record the Rust imports that shipped in those releases.
+    ...Array(4).fill(`docs/backwards-compatibility.md:${moduleName}`),
+    // The oracles need all three names to run tests in historical checkouts.
+    ...[moduleName, packageName, sourceRoot].map(
+      (name) => `scripts/oracle-proof/legacy-api.mjs:${name}`,
+    ),
+    // The version check reads a moved constant at its old place on `main`.
+    `scripts/check-version-bumps.mjs:${sourceRoot}`,
+    // Hash method 2 includes the original source root in the protocol pin.
+    `scripts/type-aware-protocol-contract.mjs:${sourceRoot}`,
+  ];
+  assert.deepEqual(matches.stdout.trim().split(/\r?\n/u).toSorted(), allowed.toSorted());
+});
+
+test("Miri cfg guard runs for pushes and on every pull request", () => {
+  const hooks = readFileSync("hk.pkl", "utf8");
+  const command = readFileSync("scripts/hook-cargo-fallow.sh", "utf8");
   const ci = readFileSync(".github/workflows/ci.yml", "utf8");
   const manifest = readFileSync("Cargo.toml", "utf8");
   const job = /\n  cargo-fallow:\n[\s\S]*?(?=\n  [\w-]+:\n)/u.exec(ci)?.[0] ?? "";
 
-  assert.match(preCommit, /cargo fallow boundaries --fail-on-issues/u);
+  // `cargo fallow check` runs the boundary rules, unless the command selects
+  // other checks.
+  const prePush = /\["pre-push"\][\s\S]*$/u.exec(hooks)?.[0] ?? "";
+  assert.match(prePush, /sh scripts\/hook-cargo-fallow\.sh origin\/main upstream\/main/u);
+  const checks = command.match(/exec cargo fallow check .*/gu) ?? [];
+  assert.equal(checks.length, 2);
+  for (const check of checks) {
+    assert.match(check, /--fail-on-issues/u);
+    assert.doesNotMatch(check, /--(?:only|skip)\b/u);
+  }
+  // Without a `command` input, the action runs `cargo fallow check`.
+  assert.match(job, /uses: fallow-rs\/cargo-fallow@/u);
+  assert.doesNotMatch(job, /^\s+(?:command|args|fail-on-issues):/mu);
+  // A finding in the baseline does not fail the check. Only the complexity
+  // check can have accepted findings, so no boundary violation can hide.
+  const baseline = readJson("cargo-fallow-baseline.json");
+  assert.deepEqual([...new Set(baseline.findings.map(({ check }) => check))], ["complexity"]);
   assert.match(
     manifest,
     /rule = "miri-build-compiles"\nbuilds = \[\["test"\], \["test", "miri"\]\]/u,
@@ -738,12 +836,17 @@ test("file-size guard runs for commits and on every pull request", () => {
   const ci = readFileSync(".github/workflows/ci.yml", "utf8");
   const job = /\n  cargo-fallow:\n[\s\S]*?(?=\n  [\w-]+:\n)/u.exec(ci)?.[0] ?? "";
 
+  assert.match(preCommit, /staged\("scripts\/hook-file-size\.mjs"/u);
   assert.match(preCommit, /cargo fallow size --staged --fail-on-growth/u);
   // A path filter on the job would let a pull request skip the step.
   assert.doesNotMatch(job.split("steps:")[0], /^\s+if:/mu);
   // `base: auto` gives the check step the merge base, so `check` enforces
   // the file-growth gate.
   assert.match(job, /baseline: cargo-fallow-baseline\.json\n\s+base: auto/u);
+  // A rebase commits resolved conflicts without the pre-commit hook. So the
+  // pre-push check must also enforce the file-growth gate against the base.
+  const prePush = /\["pre-push"\][\s\S]*$/u.exec(preCommit)?.[0] ?? "";
+  assert.match(prePush, /sh scripts\/hook-cargo-fallow\.sh origin\/main upstream\/main/u);
 });
 
 test("fallow audit holds the file-length rule for .mjs and .ts files", () => {
@@ -793,9 +896,11 @@ test("fallow audit holds the file-length rule for .mjs and .ts files", () => {
  * The envelope named `name` and every envelope embedding it, mapped to the numeric
  * `schema_version` it publishes. An envelope is a definition whose
  * `schema_version` property carries a `const` (or an `enum` of the closed
- * numeric set a shared CLI/programmatic shape uses).
+ * numeric set a shared CLI/programmatic shape uses). The walk does not go
+ * past an envelope in `stopAt`: an envelope that embeds it is reached only
+ * through other paths.
  */
-const envelopesEmbedding = (definitions, name) => {
+const envelopesEmbedding = (definitions, name, stopAt = new Set()) => {
   const parents = new Map();
   const collect = (node, owner) => {
     if (Array.isArray(node)) {
@@ -816,7 +921,9 @@ const envelopesEmbedding = (definitions, name) => {
   const reached = new Set([name]);
   const stack = [name];
   while (stack.length > 0) {
-    for (const parent of parents.get(stack.pop()) ?? []) {
+    const node = stack.pop();
+    if (node !== name && stopAt.has(node)) continue;
+    for (const parent of parents.get(node) ?? []) {
       if (!reached.has(parent)) {
         reached.add(parent);
         stack.push(parent);
@@ -836,6 +943,64 @@ const envelopesEmbedding = (definitions, name) => {
   }
   return versions;
 };
+
+/**
+ * Each envelope that keeps its `schema_version` while a contract that it
+ * embeds dropped a required field. An embedded envelope that bumped its own
+ * version carries the change: docs/backwards-compatibility.md (#5767) keeps
+ * the root version of audit and combined for a section change.
+ */
+const droppedRequiredBreaks = (before, after) => {
+  const breaks = [];
+  for (const [name, schema] of Object.entries(before)) {
+    if (!(name in after)) continue;
+    const lost = (schema.required ?? []).filter(
+      (field) => !(after[name].required ?? []).includes(field),
+    );
+    if (lost.length === 0) continue;
+
+    const oldVersions = envelopesEmbedding(before, name);
+    const bumped = new Set(
+      [...envelopesEmbedding(after, name)]
+        .filter(([envelope, version]) => oldVersions.get(envelope) !== version)
+        .map(([envelope]) => envelope),
+    );
+    for (const [envelope, version] of envelopesEmbedding(after, name, bumped)) {
+      if (oldVersions.get(envelope) === version) {
+        breaks.push(
+          `${envelope} still publishes schema_version ${version} while ${name} dropped required ${lost.join(", ")}`,
+        );
+      }
+    }
+  }
+  return breaks;
+};
+
+test("schema policy stops at an embedded envelope that bumped its own version", () => {
+  // docs/backwards-compatibility.md (#5767): an audit or combined section
+  // carries its own schema_version, so a change inside the section bumps
+  // the section and not the root.
+  const definitions = (sectionVersion, required) => ({
+    Root: {
+      properties: { schema_version: { const: 5 }, section: { $ref: "#/definitions/Section" } },
+    },
+    Section: {
+      properties: {
+        schema_version: { const: sectionVersion },
+        body: { $ref: "#/definitions/Body" },
+      },
+    },
+    Body: { required },
+  });
+  const before = definitions(1, ["count"]);
+  const bumped = definitions(2, []);
+  const frozen = definitions(1, []);
+  assert.deepEqual(droppedRequiredBreaks(before, bumped), []);
+  assert.deepEqual(droppedRequiredBreaks(before, frozen), [
+    "Section still publishes schema_version 1 while Body dropped required count",
+    "Root still publishes schema_version 5 while Body dropped required count",
+  ]);
+});
 
 test("schema policy includes a standalone envelope when its own fields change", () => {
   const definitions = {
@@ -862,25 +1027,7 @@ test("a required output field cannot be dropped at a frozen schema_version", (t)
 
   const before = JSON.parse(previous.stdout).definitions;
   const after = readJson("docs/output-schema.json").definitions;
-
-  const breaks = [];
-  for (const [name, schema] of Object.entries(before)) {
-    if (!(name in after)) continue;
-    const lost = (schema.required ?? []).filter(
-      (field) => !(after[name].required ?? []).includes(field),
-    );
-    if (lost.length === 0) continue;
-
-    const oldVersions = envelopesEmbedding(before, name);
-    const newVersions = envelopesEmbedding(after, name);
-    for (const [envelope, version] of newVersions) {
-      if (oldVersions.get(envelope) === version) {
-        breaks.push(
-          `${envelope} still publishes schema_version ${version} while ${name} dropped required ${lost.join(", ")}`,
-        );
-      }
-    }
-  }
+  const breaks = droppedRequiredBreaks(before, after);
 
   assert.deepEqual(
     breaks,
@@ -955,20 +1102,30 @@ const releasedSkillFiles = (name) => {
   return walk("").toSorted();
 };
 
-test("released skills agree across the npm package, the CLI embed, and agent install", () => {
+test("released skills agree across the npm package, the fallow-output embed, and agent install", () => {
   const released = releasedSkillNames(".");
   assert.deepEqual(released, ["fallow", "fallow-setup"]);
 
-  const buildScript = readFileSync("crates/cli/build.rs", "utf8");
-  const embedded = [...buildScript.matchAll(/^ {8}"([a-z-]+)",\n {8}&\[\n([\s\S]*?)^ {8}\],/gmu)];
+  const buildScript = readFileSync("crates/output/build/embed_skills.rs", "utf8");
+  const embedded = [
+    ...buildScript.matchAll(
+      /^ {8}"([a-z-]+)",\n {8}&\[\n([\s\S]*?)^ {8}\],\n(?: {8}\/\/.*\n)* {8}&\[([^\]]*)\],/gmu,
+    ),
+  ];
   assert.deepEqual(
     embedded.map(([, name]) => name),
     released,
-    "crates/cli/build.rs must embed every released skill in the same order",
+    "crates/output/build/embed_skills.rs must embed every released skill in the same order",
   );
-  for (const [, name, list] of embedded) {
-    const files = [...list.matchAll(/"([^"]+)"/gu)].map(([, path]) => path).toSorted();
-    assert.deepEqual(files, releasedSkillFiles(name), `build.rs file list for ${name}`);
+  for (const [, name, list, dirs] of embedded) {
+    const listed = [...list.matchAll(/"([^"]+)"/gu)].map(([, path]) => path);
+    const fromDirs = [...dirs.matchAll(/"([^"]+)"/gu)].flatMap(([, dir]) =>
+      readdirSync(join("npm/fallow/skills", name, dir))
+        .filter((file) => file.endsWith(".md"))
+        .map((file) => `${dir}/${file}`),
+    );
+    const files = [...listed, ...fromDirs].toSorted();
+    assert.deepEqual(files, releasedSkillFiles(name), `embed_skills.rs file list for ${name}`);
   }
 
   const install = readFileSync("crates/cli/src/agent_install/skill.rs", "utf8");
@@ -987,8 +1144,8 @@ test("fallow-setup skill keeps its trigger and the responsibility split", () => 
   assert.ok(description.length <= 1536, `description has ${description.length} characters`);
   assert.ok(skill.split("\n").length < 500, "SKILL.md must stay short; detail goes to references");
   for (const required of [
-    "fallow recommend --format json --quiet",
-    "fallow agent install --dry-run",
+    "fallow setup recommend --format json --quiet",
+    "fallow setup agent install --dry-run",
     "Oxfmt",
     "Oxlint",
     "tsc --noEmit",
@@ -1036,4 +1193,204 @@ test("no tracked .npmrc holds the pnpm minimum-release-age key", () => {
     const npmrc = readFileSync(file, "utf8");
     assert.doesNotMatch(npmrc, /^minimum-release-age=/mu, `${file}: pnpm 11 ignores this key`);
   }
+});
+
+test("fallow skill routes feedback requests to fallow feedback", () => {
+  const skill = readFileSync("npm/fallow/skills/fallow/SKILL.md", "utf8");
+  const description = skill.match(/^description: (.+)$/mu)?.[1] ?? "";
+  const whenToUse = skill.match(/^## When to Use\n([\s\S]*?)\n## /mu)?.[1] ?? "";
+  assert.ok(description.length <= 1536, `description has ${description.length} characters`);
+  assert.ok(skill.split("\n").length < 500, "SKILL.md must stay short; detail goes to references");
+  assert.match(description, /\bfallow feedback\b/u, "description must route to fallow feedback");
+  assert.match(whenToUse, /`fallow feedback`/u, "When to Use must name `fallow feedback`");
+  const rule = skill.match(/^17\. \*\*Preview `fallow feedback`.*$/mu)?.[0] ?? "";
+  for (const required of [
+    "--type <kind>",
+    "`feature`",
+    "only after the user approves",
+    "--yes --confirm <digest>",
+    "`submit: true`",
+    "`new_issue_url`",
+  ]) {
+    assert.ok(rule.includes(required), `feedback rule 17 is missing: ${required}`);
+  }
+});
+
+test("fallow skill includes pre-edit graph orientation and anti-split-gaming rules", () => {
+  const skill = readFileSync("npm/fallow/skills/fallow/SKILL.md", "utf8");
+  const orientationRule =
+    skill.match(
+      /^18\. \*\*Check coupling and boundaries before you edit shared modules\*\*.*$/mu,
+    )?.[0] ?? "";
+  for (const required of [
+    "`fallow guard <files>`",
+    "`fallow trace <file>:<symbol>`",
+    "`fallow trace --path <from> <to>`",
+    "`fallow dead-code --type-aware --symbol-impact <file>:<export>`",
+    "`fallow audit`",
+    "end-of-change check",
+  ]) {
+    assert.ok(
+      orientationRule.includes(required),
+      `pre-edit orientation rule 18 is missing: ${required}`,
+    );
+  }
+
+  const complexityRule =
+    skill.match(/^19\. \*\*Simplify control flow to resolve complexity findings\*\*.*$/mu)?.[0] ??
+    "";
+  for (const required of [
+    "`fallow audit`",
+    "`fallow health`",
+    "single-use helpers",
+    "`cleared_complexity.functions[].expanded_cognitive`",
+  ]) {
+    assert.ok(complexityRule.includes(required), `complexity rule 19 is missing: ${required}`);
+  }
+});
+
+const INTEGRATION_HUB_CRATES = ["cli", "type-aware", "mcp", "engine", "multicall"];
+const STANDALONE_INTEGRATION_ALLOWLIST = new Set([
+  "crates/engine/tests/finding_id_filter.rs",
+  "crates/type-aware/tests/mutation_corpus.rs",
+  "crates/cli/tests/drift/main.rs",
+]);
+
+const featureGatedTestPaths = (manifestText) => {
+  const paths = new Set();
+  for (const block of manifestText.split(/^\[\[test\]\]\r?$/mu).slice(1)) {
+    const body = block.split(/^\[/mu)[0];
+    const featuresMatch = /^\s*required-features\s*=\s*\[([^\]]*)\]/mu.exec(body);
+    if (!featuresMatch || !/["'][^"']+["']/u.test(featuresMatch[1])) continue;
+    const pathMatch = /^\s*path\s*=\s*["']([^"']+)["']/mu.exec(body);
+    if (pathMatch) {
+      paths.add(pathMatch[1]);
+      continue;
+    }
+    const nameMatch = /^\s*name\s*=\s*["']([^"']+)["']/mu.exec(body);
+    if (nameMatch) {
+      paths.add(`tests/${nameMatch[1]}.rs`);
+      paths.add(`tests/${nameMatch[1]}/main.rs`);
+    }
+  }
+  return paths;
+};
+
+const discoveredIntegrationBinaries = (crateDir, entries) => {
+  const binaries = [];
+  for (const entry of entries) {
+    if (entry.isFile && entry.name.endsWith(".rs")) {
+      binaries.push({
+        relativeToCrate: `tests/${entry.name}`,
+        repoPath: `crates/${crateDir}/tests/${entry.name}`,
+      });
+    } else if (entry.isDirectory && entry.name !== "integration" && entry.hasMainRs) {
+      binaries.push({
+        relativeToCrate: `tests/${entry.name}/main.rs`,
+        repoPath: `crates/${crateDir}/tests/${entry.name}/main.rs`,
+      });
+    }
+  }
+  return binaries;
+};
+
+const unexpectedStandaloneIntegrationTests = (crateDir, entries, manifestText) => {
+  const featureGated = featureGatedTestPaths(manifestText);
+  return discoveredIntegrationBinaries(crateDir, entries)
+    .filter(
+      ({ relativeToCrate, repoPath }) =>
+        !featureGated.has(relativeToCrate) && !STANDALONE_INTEGRATION_ALLOWLIST.has(repoPath),
+    )
+    .map(({ repoPath }) => repoPath);
+};
+
+test("integration-hub crates keep new suites inside tests/integration/main.rs", () => {
+  const unexpected = [];
+  const seenAllowlisted = new Set();
+
+  for (const crateDir of INTEGRATION_HUB_CRATES) {
+    const testsDir = join("crates", crateDir, "tests");
+    const entries = readdirSync(testsDir, { withFileTypes: true }).map((entry) => ({
+      name: entry.name,
+      isFile: entry.isFile(),
+      isDirectory: entry.isDirectory(),
+      hasMainRs: entry.isDirectory() && readdirSync(join(testsDir, entry.name)).includes("main.rs"),
+    }));
+    const manifestText = readFileSync(join("crates", crateDir, "Cargo.toml"), "utf8");
+    for (const { repoPath } of discoveredIntegrationBinaries(crateDir, entries)) {
+      if (STANDALONE_INTEGRATION_ALLOWLIST.has(repoPath)) {
+        seenAllowlisted.add(repoPath);
+      }
+    }
+    unexpected.push(...unexpectedStandaloneIntegrationTests(crateDir, entries, manifestText));
+  }
+
+  assert.deepEqual(
+    unexpected,
+    [],
+    `add new integration suites as modules in tests/integration/main.rs instead of standalone binaries: ${unexpected.join(", ")}`,
+  );
+  assert.deepEqual(
+    [...seenAllowlisted].toSorted(),
+    [...STANDALONE_INTEGRATION_ALLOWLIST].toSorted(),
+    "remove deleted files from STANDALONE_INTEGRATION_ALLOWLIST",
+  );
+
+  // Mutation controls: unapproved .rs files, subdirectory main.rs binaries, and empty
+  // required-features all fail; non-empty feature-gated name-only and explicit paths pass.
+  assert.deepEqual(
+    unexpectedStandaloneIntegrationTests(
+      "cli",
+      [
+        { name: "stray_suite.rs", isFile: true, isDirectory: false, hasMainRs: false },
+        { name: "new_dir", isFile: false, isDirectory: true, hasMainRs: true },
+        { name: "integration", isFile: false, isDirectory: true, hasMainRs: true },
+      ],
+      "",
+    ),
+    ["crates/cli/tests/stray_suite.rs", "crates/cli/tests/new_dir/main.rs"],
+  );
+  assert.deepEqual(
+    unexpectedStandaloneIntegrationTests(
+      "cli",
+      [{ name: "empty_gate.rs", isFile: true, isDirectory: false, hasMainRs: false }],
+      '[[test]]\nname = "empty_gate"\npath = "tests/empty_gate.rs"\nrequired-features = []\n',
+    ),
+    ["crates/cli/tests/empty_gate.rs"],
+  );
+  assert.deepEqual(
+    unexpectedStandaloneIntegrationTests(
+      "cli",
+      [
+        { name: "gated_suite.rs", isFile: true, isDirectory: false, hasMainRs: false },
+        { name: "inferred_suite.rs", isFile: true, isDirectory: false, hasMainRs: false },
+      ],
+      '[[test]]\r\nname = "gated_suite"\r\npath = \'tests/gated_suite.rs\'\r\nrequired-features = ["test-sidecar-key"]\r\n\r\n[[test]]\r\nname = "inferred_suite"\r\nrequired-features = ["test-sidecar-key"]\r\n',
+    ),
+    [],
+  );
+});
+
+test("Grok Build uses the current product name across the workspace", () => {
+  const legacy = "Cursor";
+  const result = spawnSync(
+    "git",
+    ["grep", "-Inw", legacy, "--", ".", ":!CHANGELOG.md", ":!**/CHANGELOG.md", ":!changelog.d/**"],
+    {
+      encoding: "utf8",
+    },
+  );
+  assert.ok(result.status === 0 || result.status === 1, result.stderr);
+  const violations = result.stdout.split("\n").filter((line) => {
+    if (line.startsWith("scripts/repository-policy.test.mjs:")) return false;
+    const text = line
+      .replaceAll(`formerly ${legacy}`, "")
+      .replaceAll(`${legacy} is now Grok Build. Use 'grok'.`, "")
+      .replaceAll(`Fallow: Inspect Symbol at ${legacy}`, "")
+      .replaceAll(`${legacy} past the last fully-consumed root template body`, "")
+      .replaceAll(/\b(?:std::io::|syn::buffer::)Cursor\b|\bCursor(?=::new\(|<'| \{)/gu, "")
+      .replaceAll(/use std::io::\{(?:BufReader, Cursor|Cursor, Write)\}/gu, "");
+    return new RegExp(`\\b${legacy}\\b`, "u").test(text);
+  });
+  assert.deepEqual(violations, []);
 });

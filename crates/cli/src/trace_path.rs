@@ -7,28 +7,24 @@
 //! with `reachable: false`; an endpoint that names no module or an ambiguous
 //! abbreviation exits 2.
 
-use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use fallow_config::{OutputFormat, ProductionAnalysis};
+use fallow_config::OutputFormat;
 use fallow_engine::trace::{ImportPathEndpoint, ImportPathTrace};
 
 use crate::error::emit_input_error;
 use crate::exit_codes::INVALID_INPUT;
 use crate::report;
-use crate::report::sink::outln;
-use crate::{ConfigLoadOptions, load_config_for_analysis};
+use crate::report::sink::{outln, textln};
 
 /// Options for `fallow trace --path`.
 pub struct TracePathOptions<'a> {
-    pub root: &'a Path,
-    pub config_path: &'a Option<PathBuf>,
     pub output: OutputFormat,
     pub json_style: crate::json_style::JsonStyle,
-    pub no_cache: bool,
-    pub threads: usize,
     pub quiet: bool,
-    pub allow_remote_extends: bool,
+    /// Resolves the run of the command line. The command calls it after its
+    /// own checks of the command line.
+    pub resolve: crate::cli_production::ResolveRun<'a>,
     /// The module the walk starts from.
     pub from: &'a str,
     /// The module the walk is looking for.
@@ -39,26 +35,13 @@ pub struct TracePathOptions<'a> {
 
 /// Resolve the shortest import path and emit it on the trace surface.
 pub fn run_trace_path(opts: &TracePathOptions<'_>) -> ExitCode {
-    let config = match load_config_for_analysis(
-        opts.root,
-        opts.config_path,
-        ConfigLoadOptions {
-            output: opts.output,
-            no_cache: opts.no_cache,
-            threads: opts.threads,
-            production_override: None,
-            quiet: opts.quiet,
-            allow_remote_extends: opts.allow_remote_extends,
-        },
-        ProductionAnalysis::DeadCode,
-    ) {
-        Ok(config) => config,
+    let run = match (opts.resolve)() {
+        Ok(run) => run,
         Err(code) => return code,
     };
-
-    let session = match fallow_engine::session::AnalysisSession::from_resolved_config(config) {
-        Ok(session) => session,
-        Err(err) => return emit_input_error(&format!("Analysis error: {err}"), opts.output),
+    let session = match crate::cli_production::dead_code_runnable(&run, opts.output) {
+        Ok(runnable) => runnable.open_session(),
+        Err(code) => return code,
     };
 
     let trace = match fallow_engine::trace::trace_import_path_with_session(
@@ -84,7 +67,7 @@ pub fn run_trace_path(opts: &TracePathOptions<'_>) -> ExitCode {
             };
             return crate::error::emit_error_with_hint(
                 &format!("--path {label} module '{value}' {problem}"),
-                "pass a path relative to the project root; `fallow list --files` prints every \
+                "pass a path relative to the project root; `fallow project info --files` prints every \
                      file the run discovered",
                 INVALID_INPUT,
                 opts.output,
@@ -111,7 +94,7 @@ fn emit_trace_path(trace: ImportPathTrace, opts: &TracePathOptions<'_>) -> ExitC
                     );
                 }
             };
-            report::emit_report_json(&value, "trace", opts.json_style)
+            report::emit_report_json(value, "trace", opts.json_style)
         }
         OutputFormat::Human => {
             print_human(&trace, opts.quiet, opts.eager_only);
@@ -133,8 +116,8 @@ fn print_human(trace: &ImportPathTrace, quiet: bool, eager_only: bool) {
         outln!("Shortest import path (syntactic; OFF the ranked path)");
     }
     outln!();
-    outln!("  from:      {}", trace.from);
-    outln!("  to:        {}", trace.to);
+    textln!("  from:      {}", trace.from);
+    textln!("  to:        {}", trace.to);
     // `hops: 0` means "same module" AND "no route exists", so the hop count
     // cannot carry the answer this command exists to give. The payload has
     // always separated the two on `reachable`; the header printed only the
@@ -144,8 +127,11 @@ fn print_human(trace: &ImportPathTrace, quiet: bool, eager_only: bool) {
         if trace.reachable { "yes" } else { "no" }
     );
     outln!("  hops:      {}", trace.hops);
+    crate::report::print_trace_caveat(&trace.reachability_caveats, &trace.unread_sources);
     outln!();
     if trace.path.is_empty() {
+        // The reason of an empty path only repeats this line and the header,
+        // so the human output prints the answer once.
         outln!(
             "{}",
             if trace.reachable {
@@ -154,33 +140,33 @@ fn print_human(trace: &ImportPathTrace, quiet: bool, eager_only: bool) {
                 "No import path."
             }
         );
-    } else {
-        for (index, hop) in trace.path.iter().enumerate() {
-            // The line belongs to the IMPORTING file: it anchors the binding
-            // that creates the edge, not anything in the imported module.
-            let line = hop
-                .import_line
-                .map_or_else(String::new, |line| format!(":{line}"));
-            outln!(
-                "  [{}] {}{} -> {}{}",
-                index + 1,
-                hop.from,
-                line,
-                hop.to,
-                if hop.type_only {
-                    " [type-only]"
-                } else if hop.dynamic {
-                    " [dynamic]"
-                } else {
-                    ""
-                }
-            );
-        }
+        return;
+    }
+    for (index, hop) in trace.path.iter().enumerate() {
+        // The line belongs to the IMPORTING file: it anchors the binding
+        // that creates the edge, not anything in the imported module.
+        let line = hop
+            .import_line
+            .map_or_else(String::new, |line| format!(":{line}"));
+        textln!(
+            "  [{}] {}{} -> {}{}",
+            index + 1,
+            hop.from,
+            line,
+            hop.to,
+            if hop.type_only {
+                " [type-only]"
+            } else if hop.dynamic {
+                " [dynamic]"
+            } else {
+                ""
+            }
+        );
     }
     // Prose, like the other trace surfaces: `--quiet` drops the explanation from
     // human output while the JSON payload keeps it either way.
     if !quiet {
         outln!();
-        outln!("{}", trace.reason);
+        textln!("{}", trace.reason);
     }
 }

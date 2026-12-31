@@ -15,7 +15,7 @@ fn relative(path: &std::path::Path, root: &std::path::Path) -> String {
 fn react_native_storybook_configuration_forms_one_reachable_graph() {
     let root = fixture_path("issue-2505-rnstorybook-support");
     let config = create_config(root.clone());
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    let results = crate::run(&config).expect("analysis should succeed");
 
     let unused_files: Vec<_> = results
         .unused_files
@@ -67,7 +67,7 @@ fn react_native_storybook_configuration_forms_one_reachable_graph() {
         );
     }
 
-    let skipped_hidden_dirs: Vec<_> = workspace_diagnostics_for(&root)
+    let skipped_hidden_dirs: Vec<_> = workspace_diagnostics_for(&config)
         .into_iter()
         .filter(|diagnostic| {
             matches!(

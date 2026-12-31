@@ -1,4 +1,4 @@
-use super::common::{create_config, fixture_path};
+use super::common::{create_config, create_config_with_overrides, fixture_path};
 
 fn create_private_type_leak_config(root: std::path::PathBuf) -> fallow_config::ResolvedConfig {
     let mut config = create_config(root);
@@ -15,7 +15,7 @@ fn rule_off_reports_no_private_type_leaks() {
         fallow_config::Severity::Off
     );
 
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    let results = crate::run(&config).expect("analysis should succeed");
 
     assert!(
         results.private_type_leaks.is_empty(),
@@ -28,7 +28,7 @@ fn rule_off_reports_no_private_type_leaks() {
 fn exported_signatures_report_same_file_private_types() {
     let root = fixture_path("private-type-leaks");
     let config = create_private_type_leak_config(root);
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    let results = crate::run(&config).expect("analysis should succeed");
 
     let leaks: Vec<(&str, &str)> = results
         .private_type_leaks
@@ -58,7 +58,7 @@ fn exported_signatures_report_same_file_private_types() {
 fn exported_signature_backing_types_are_not_unused_type_exports() {
     let root = fixture_path("private-type-leaks");
     let config = create_private_type_leak_config(root);
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    let results = crate::run(&config).expect("analysis should succeed");
 
     let unused_types: Vec<&str> = results
         .unused_types
@@ -72,11 +72,74 @@ fn exported_signature_backing_types_are_not_unused_type_exports() {
     );
 }
 
+fn unused_type_names(config: &fallow_config::ResolvedConfig) -> Vec<String> {
+    let results = crate::run(config).expect("analysis should succeed");
+    let mut names: Vec<String> = results
+        .unused_types
+        .iter()
+        .map(|export| export.export.export_name.clone())
+        .collect();
+    names.sort();
+    names
+}
+
+/// Issue #5280: with `private-type-leaks` off, nothing asks for a type that
+/// backs an exported signature to stay exported, so an export that no other
+/// file imports is an unused type.
+#[test]
+fn signature_backing_types_are_unused_types_when_private_type_leaks_is_off() {
+    let config = create_config(fixture_path("signature-backing-types"));
+
+    assert_eq!(
+        unused_type_names(&config),
+        [
+            "NeverUsed",
+            "UsedAsGenericArg",
+            "UsedInBody",
+            "UsedInSignature"
+        ]
+    );
+}
+
+/// With `private-type-leaks` on, removing the `export` of a backing type
+/// creates a private-type-leak finding, so the backing type is not reported.
+#[test]
+fn signature_backing_types_are_kept_when_private_type_leaks_is_on() {
+    let config = create_private_type_leak_config(fixture_path("signature-backing-types"));
+
+    assert_eq!(unused_type_names(&config), ["NeverUsed", "UsedInBody"]);
+}
+
+#[test]
+fn signature_backing_types_follow_the_per_file_private_type_leak_rule() {
+    let mut config = create_config_with_overrides(
+        fixture_path("signature-backing-types"),
+        vec![(
+            "src/lib.ts",
+            fallow_config::PartialRulesConfig {
+                private_type_leaks: Some(fallow_config::Severity::Off),
+                ..Default::default()
+            },
+        )],
+    );
+    config.rules.private_type_leaks = fallow_config::Severity::Warn;
+
+    assert_eq!(
+        unused_type_names(&config),
+        [
+            "NeverUsed",
+            "UsedAsGenericArg",
+            "UsedInBody",
+            "UsedInSignature"
+        ]
+    );
+}
+
 #[test]
 fn storybook_story_files_are_skipped() {
     let root = fixture_path("private-type-leaks");
     let config = create_private_type_leak_config(root);
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    let results = crate::run(&config).expect("analysis should succeed");
 
     let storybook_leaks: Vec<&str> = results
         .private_type_leaks
@@ -95,7 +158,7 @@ fn storybook_story_files_are_skipped() {
 fn route_convention_files_are_skipped() {
     let root = fixture_path("private-type-leaks");
     let config = create_private_type_leak_config(root);
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    let results = crate::run(&config).expect("analysis should succeed");
 
     let convention_paths = [
         "app/blog/[slug]/page.tsx", // Next.js App Router
@@ -163,7 +226,7 @@ fn route_convention_files_are_skipped() {
 fn wrapper_call_and_type_assertion_initializers_back_exported_types() {
     let root = fixture_path("signature-wrapper-initializers");
     let config = create_private_type_leak_config(root);
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    let results = crate::run(&config).expect("analysis should succeed");
 
     let unused_types: Vec<&str> = results
         .unused_types
@@ -192,11 +255,13 @@ fn wrapper_call_and_type_assertion_initializers_back_exported_types() {
     );
 }
 
+/// The fixture emits declarations, which is a reason to keep a type in the
+/// inferred return of an exported factory.
 #[test]
 fn inferred_factory_return_types_are_not_unused_type_exports() {
     let root = fixture_path("inferred-factory-return-types");
     let config = create_config(root);
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    let results = crate::run(&config).expect("analysis should succeed");
 
     let unused_types: Vec<&str> = results
         .unused_types
@@ -220,7 +285,7 @@ fn inferred_factory_return_types_are_not_unused_type_exports() {
 fn satisfies_clause_types_are_used_but_do_not_leak() {
     let root = fixture_path("signature-satisfies-clause");
     let config = create_private_type_leak_config(root);
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    let results = crate::run(&config).expect("analysis should succeed");
 
     let unused_types: Vec<&str> = results
         .unused_types
@@ -246,5 +311,65 @@ fn satisfies_clause_types_are_used_but_do_not_leak() {
     assert!(
         !leaks.contains(&("LIMITS", "LocalLimits")),
         "a satisfies clause does not change the exported type, so it is not a private type leak: {leaks:?}"
+    );
+}
+
+#[test]
+fn renamed_and_default_exported_local_types_are_not_private_leaks() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::write(
+        dir.path().join("package.json"),
+        r#"{"name":"aliased-types","main":"src/index.ts"}"#,
+    )
+    .expect("write package.json");
+    std::fs::create_dir_all(dir.path().join("src")).expect("create src");
+    std::fs::write(
+        dir.path().join("src/index.ts"),
+        "
+type LocalRenamed = { id: string };
+interface Shadowed { raw: number }
+interface StillPrivate { secret: string }
+
+export default interface LocalDefault {
+  name: string;
+}
+export type { LocalRenamed as Shadowed };
+
+export function run(a: LocalRenamed, b: LocalDefault, c: StillPrivate, d: Shadowed): void {
+  void a;
+  void b;
+  void c;
+  void d;
+}
+",
+    )
+    .expect("write src/index.ts");
+    std::fs::write(
+        dir.path().join("src/merged-fn.ts"),
+        "
+interface MergedPrivate { x: string }
+export default function MergedPrivate() {}
+export function runMerged(t: MergedPrivate): void {
+  void t;
+}
+",
+    )
+    .expect("write src/merged-fn.ts");
+
+    let config = create_private_type_leak_config(dir.path().to_path_buf());
+    let results = crate::run(&config).expect("analysis should succeed");
+    let mut leaks: Vec<(&str, &str)> = results
+        .private_type_leaks
+        .iter()
+        .map(|leak| (leak.leak.export_name.as_str(), leak.leak.type_name.as_str()))
+        .collect();
+    leaks.sort_unstable();
+    assert_eq!(
+        leaks,
+        vec![
+            ("run", "Shadowed"),
+            ("run", "StillPrivate"),
+            ("runMerged", "MergedPrivate"),
+        ]
     );
 }

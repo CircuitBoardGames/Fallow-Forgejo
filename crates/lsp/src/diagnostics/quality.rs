@@ -1,14 +1,14 @@
 use rustc_hash::FxHashMap;
 
 use ls_types::{
-    CodeDescription, Diagnostic, DiagnosticRelatedInformation, DiagnosticSeverity, DiagnosticTag,
-    Location, NumberOrString, Position, Range, Uri,
+    Diagnostic, DiagnosticRelatedInformation, DiagnosticSeverity, DiagnosticTag, Location,
+    NumberOrString, Position, Range, Uri,
 };
 
-use fallow_api::editor_results::{
+use crate::editor::editor_results::{
     DuplicateExport, DuplicateExportAlias, DuplicateExportAliasLocation, DuplicateLocation,
 };
-use fallow_api::{
+use crate::editor::{
     EditorAnalysisResults as AnalysisResults, EditorDuplicationReport as DuplicationReport,
 };
 
@@ -208,8 +208,8 @@ pub fn push_duplication_diagnostics(
 )]
 fn push_duplication_instance_diagnostic(
     map: &mut FxHashMap<Uri, Vec<Diagnostic>>,
-    group: &fallow_api::editor_duplicates::CloneGroup,
-    instance: &fallow_api::editor_duplicates::CloneInstance,
+    group: &fallow_types::duplication::CloneGroup,
+    instance: &fallow_types::duplication::CloneInstance,
     mapper: &mut PositionMapper,
 ) {
     let Some(inst_uri) = Uri::from_file_path(&instance.file) else {
@@ -233,13 +233,18 @@ fn push_duplication_instance_diagnostic(
                 character: u32::MAX,
             },
         },
-        severity: Some(DiagnosticSeverity::INFORMATION),
+        severity: Some(
+            if group.effective_severity
+                == Some(fallow_types::output_dead_code::EffectiveSeverity::Error)
+            {
+                DiagnosticSeverity::ERROR
+            } else {
+                DiagnosticSeverity::WARNING
+            },
+        ),
         source: Some("fallow".to_string()),
         code: Some(NumberOrString::String("code-duplication".to_string())),
-        code_description: "https://fallow.tools/docs/explanations/duplication/"
-            .parse::<Uri>()
-            .ok()
-            .map(|href| CodeDescription { href }),
+        code_description: super::doc_link_for_rule("fallow/code-duplication"),
         message: format!(
             "Duplicated code block ({} lines, {} instances)",
             group.line_count,
@@ -261,8 +266,8 @@ fn push_duplication_instance_diagnostic(
     reason = "line/col numbers are bounded by source size"
 )]
 fn duplication_related_info(
-    group: &fallow_api::editor_duplicates::CloneGroup,
-    instance: &fallow_api::editor_duplicates::CloneInstance,
+    group: &fallow_types::duplication::CloneGroup,
+    instance: &fallow_types::duplication::CloneInstance,
     mapper: &mut PositionMapper,
 ) -> Vec<DiagnosticRelatedInformation> {
     let mut related = Vec::new();
@@ -340,12 +345,12 @@ pub fn push_stale_suppression_diagnostics(
 mod tests {
     use std::path::PathBuf;
 
-    use fallow_api::editor_duplicates::{
-        CloneGroup, CloneInstance, DuplicationReport, DuplicationStats,
-    };
-    use fallow_api::editor_results::{
+    use crate::editor::editor_results::{
         AnalysisResults, DuplicateExport, DuplicateExportFinding, DuplicateLocation, UnusedExport,
         UnusedExportFinding, UnusedTypeFinding,
+    };
+    use fallow_types::duplication::{
+        CloneGroup, CloneInstance, DuplicationReport, DuplicationStats,
     };
     use ls_types::{DiagnosticSeverity, NumberOrString, Uri};
 
@@ -362,8 +367,12 @@ mod tests {
     fn empty_duplication() -> DuplicationReport {
         DuplicationReport {
             clone_groups: vec![],
+            near_clone_groups: Vec::new(),
+            test_harness_profile: None,
             clone_families: vec![],
             mirrored_directories: vec![],
+            range_marker_problems: Vec::new(),
+            stale_suppressions: Vec::new(),
             stats: DuplicationStats {
                 total_files: 0,
                 files_with_clones: 0,
@@ -376,6 +385,7 @@ mod tests {
                 clone_instances: 0,
                 duplication_percentage: 0.0,
                 clone_groups_below_min_occurrences: 0,
+                clone_groups_below_test_minimum: 0,
                 clone_groups_ignored: 0,
                 near_candidates_skipped: 0,
             },
@@ -452,6 +462,8 @@ mod tests {
                         start_col: 0,
                         end_col: 20,
                         fragment: "duplicated code".to_string(),
+                        added: None,
+                        token_end: None,
                     },
                     CloneInstance {
                         is_symlink: false,
@@ -461,14 +473,21 @@ mod tests {
                         start_col: 4,
                         end_col: 24,
                         fragment: "duplicated code".to_string(),
+                        added: None,
+                        token_end: None,
                     },
                 ],
                 token_count: 50,
                 line_count: 6,
                 similarity: None,
+                ..Default::default()
             }],
+            near_clone_groups: Vec::new(),
+            test_harness_profile: None,
             clone_families: vec![],
             mirrored_directories: vec![],
+            range_marker_problems: Vec::new(),
+            stale_suppressions: Vec::new(),
             stats: DuplicationStats {
                 total_files: 2,
                 files_with_clones: 2,
@@ -481,6 +500,7 @@ mod tests {
                 clone_instances: 2,
                 duplication_percentage: 12.0,
                 clone_groups_below_min_occurrences: 0,
+                clone_groups_below_test_minimum: 0,
                 clone_groups_ignored: 0,
                 near_candidates_skipped: 0,
             },
@@ -493,7 +513,7 @@ mod tests {
         assert_eq!(diags_a.len(), 1);
 
         let d = &diags_a[0];
-        assert_eq!(d.severity, Some(DiagnosticSeverity::INFORMATION));
+        assert_eq!(d.severity, Some(DiagnosticSeverity::WARNING));
         assert_eq!(
             d.code,
             Some(NumberOrString::String("code-duplication".to_string()))
@@ -531,13 +551,20 @@ mod tests {
                     start_col: 0,
                     end_col: 10,
                     fragment: "code".to_string(),
+                    added: None,
+                    token_end: None,
                 }],
                 token_count: 20,
                 line_count: 5,
                 similarity: None,
+                ..Default::default()
             }],
+            near_clone_groups: Vec::new(),
+            test_harness_profile: None,
             clone_families: vec![],
             mirrored_directories: vec![],
+            range_marker_problems: Vec::new(),
+            stale_suppressions: Vec::new(),
             stats: DuplicationStats {
                 total_files: 1,
                 files_with_clones: 1,
@@ -550,6 +577,7 @@ mod tests {
                 clone_instances: 1,
                 duplication_percentage: 25.0,
                 clone_groups_below_min_occurrences: 0,
+                clone_groups_below_test_minimum: 0,
                 clone_groups_ignored: 0,
                 near_candidates_skipped: 0,
             },
@@ -619,18 +647,18 @@ mod tests {
                 deprecated: false,
                 deprecated_reason: None,
             }));
-        results
-            .unused_files
-            .push(fallow_api::editor_results::UnusedFileFinding::with_actions(
-                fallow_api::editor_results::UnusedFile { path: path.clone() },
-            ));
+        results.unused_files.push(
+            crate::editor::editor_results::UnusedFileFinding::with_actions(
+                crate::editor::editor_results::UnusedFile { path: path.clone() },
+            ),
+        );
         results.unused_enum_members.push(
-            fallow_api::editor_results::UnusedEnumMemberFinding::with_actions(
-                fallow_api::editor_results::UnusedMember {
+            crate::editor::editor_results::UnusedEnumMemberFinding::with_actions(
+                crate::editor::editor_results::UnusedMember {
                     path: path.clone(),
                     parent_name: "E".to_string(),
                     member_name: "A".to_string(),
-                    kind: fallow_api::editor_extract::MemberKind::EnumMember,
+                    kind: crate::editor::editor_extract::MemberKind::EnumMember,
                     line: 3,
                     col: 0,
                 },

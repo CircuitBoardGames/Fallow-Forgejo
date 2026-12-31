@@ -48,8 +48,8 @@ fn unused_defaults(results: &fallow_core::results::AnalysisResults) -> Vec<Strin
 
 #[test]
 fn default_specifiers_credit_the_target_default_export() {
-    let results = fallow_core::analyze(&create_config(fixture_path(FIXTURE)))
-        .expect("analysis should succeed");
+    let results =
+        crate::run(&create_config(fixture_path(FIXTURE))).expect("analysis should succeed");
     let unused_defaults = unused_defaults(&results);
     let pairs = unused_export_pairs(&results);
 
@@ -92,8 +92,8 @@ fn default_specifiers_credit_the_target_default_export() {
 
 #[test]
 fn ambient_default_re_exports_credit_the_target_default_export() {
-    let results = fallow_core::analyze(&create_config(fixture_path(FIXTURE)))
-        .expect("analysis should succeed");
+    let results =
+        crate::run(&create_config(fixture_path(FIXTURE))).expect("analysis should succeed");
     let unused_defaults = unused_defaults(&results);
     let pairs = unused_export_pairs(&results);
 
@@ -136,8 +136,8 @@ fn ambient_default_re_exports_credit_the_target_default_export() {
 /// through one.
 #[test]
 fn plain_star_re_export_still_does_not_forward_default() {
-    let results = fallow_core::analyze(&create_config(fixture_path(FIXTURE)))
-        .expect("analysis should succeed");
+    let results =
+        crate::run(&create_config(fixture_path(FIXTURE))).expect("analysis should succeed");
     let unused_defaults = unused_defaults(&results);
     let pairs = unused_export_pairs(&results);
 
@@ -165,7 +165,7 @@ fn plain_star_re_export_still_does_not_forward_default() {
 /// pinned on.
 #[test]
 fn plain_star_re_export_does_not_forward_a_named_default_either() {
-    let results = fallow_core::analyze(&create_config(fixture_path(STAR_NAMED_DEFAULT_FIXTURE)))
+    let results = crate::run(&create_config(fixture_path(STAR_NAMED_DEFAULT_FIXTURE)))
         .expect("analysis should succeed");
     let unused_defaults = unused_defaults(&results);
     let pairs = unused_export_pairs(&results);
@@ -199,8 +199,8 @@ fn plain_star_re_export_does_not_forward_a_named_default_either() {
 /// rule, so the accessed non-`default` class stays credited too.
 #[test]
 fn a_css_module_class_named_default_is_not_a_default_export() {
-    let results = fallow_core::analyze(&create_config(fixture_path(CSS_FIXTURE)))
-        .expect("analysis should succeed");
+    let results =
+        crate::run(&create_config(fixture_path(CSS_FIXTURE))).expect("analysis should succeed");
     let pairs = unused_export_pairs(&results);
 
     for (stylesheet, name) in [
@@ -250,15 +250,17 @@ fn a_css_module_class_named_default_is_not_a_default_export() {
     }
 }
 
-/// A CommonJS `exports.default = x` declares the same binding
-/// `import x from './m'` reads, and the extractor records it as
-/// `Named("default")` exactly like `export { x as default }`. Crediting it is
-/// deliberate: the graph cannot tell the two apart, and leaving it uncredited
-/// reported the default of every transpiled CommonJS module as unused.
+/// A default import of a CommonJS module credits `exports.default`, which the
+/// extractor records as `Named("default")`, like `export { x as default }`.
+/// Without that credit, Fallow reports the default of every transpiled
+/// CommonJS module as unused.
+///
+/// Node binds the import to `module.exports`, so the fixture reads
+/// `cjsDefault.default`. It does not read `cjsSibling`, which stays unused.
 #[test]
 fn a_commonjs_default_property_export_answers_a_plain_default_import() {
-    let results = fallow_core::analyze(&create_config(fixture_path(CJS_FIXTURE)))
-        .expect("analysis should succeed");
+    let results =
+        crate::run(&create_config(fixture_path(CJS_FIXTURE))).expect("analysis should succeed");
     let unused_defaults = unused_defaults(&results);
     let pairs = unused_export_pairs(&results);
 
@@ -281,8 +283,8 @@ fn a_commonjs_default_property_export_answers_a_plain_default_import() {
 /// crediting the default through two hops must not launder the sibling.
 #[test]
 fn default_re_export_chain_does_not_launder_named_siblings() {
-    let results = fallow_core::analyze(&create_config(fixture_path(FIXTURE)))
-        .expect("analysis should succeed");
+    let results =
+        crate::run(&create_config(fixture_path(FIXTURE))).expect("analysis should succeed");
     let pairs = unused_export_pairs(&results);
 
     assert!(

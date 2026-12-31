@@ -20,14 +20,34 @@
 //!
 //! The same scan also counts the `<` tokens that the TypeScript parser can
 //! try as nested type-argument lists, because each such level multiplies the
-//! parse time. [`MAX_TYPE_ARGUMENT_NESTING`] caps that count.
+//! parse time. [`MAX_TYPE_ARGUMENT_NESTING`] caps that count, and
+//! [`reread_budget`] caps the bytes that the parser reads again after a
+//! failed list.
+//!
+//! In a JSX file the parser reads the text of an element as text, so quotes,
+//! comment openers and closing brackets there are not tokens. A plain scan
+//! cannot tell such text from code. A `.jsx` or `.tsx` file is scanned twice,
+//! once as code and once with JSX elements, and refused when either view passes
+//! a limit. Plain `.js` and `.ts` files run only the code view on the primary
+//! parse and run the JSX view lazily through [`parse_jsx_bounded`] only when
+//! the JSX retry triggers.
+//!
+//! A fragment that the extraction parses on its own, such as a template
+//! expression or a component script block, gets its own scan through
+//! [`fragment_within_limits`], because the scan of the whole file reads it in
+//! another context.
 
+use fallow_types::extract::ModuleFlags;
+use std::cell::Cell;
 use std::path::Path;
 
 use fallow_types::discover::FileId;
 use fallow_types::extract::ModuleInfo;
 
 use crate::visitor::ModuleInfoExtractor;
+
+#[path = "nesting_jsx.rs"]
+mod nesting_jsx;
 
 /// Nesting depth of possible type-argument lists past which a file is not
 /// parsed.
@@ -38,10 +58,63 @@ use crate::visitor::ModuleInfoExtractor;
 /// so each `<` nested in such a list multiplies the work, and a few hundred
 /// bytes such as `t<{[t<{[t<{[...` keep the parser busy for minutes. The scan
 /// counts a `<` that is still open where the next one opens behind a deeper
-/// `(` or `[`. One level can cost up to four times the level inside it, so
-/// the cap keeps the worst case near a million steps. Real code, minified
-/// bundles and generated declaration files included, stays below this cap.
+/// `(` or `[`. A grouping `(` before `{`, `[` or `(` adds one more level:
+/// the parser also tries it as a parameter list, so each `<` of
+/// `t<({[t<({[...` costs about three times the level inside it. With that
+/// count, one level costs at most about two times the level inside it, and a
+/// source at the cap parses in less than a millisecond in a release build.
+/// Real code, minified bundles and generated declaration files included,
+/// stays below this cap.
 const MAX_TYPE_ARGUMENT_NESTING: u32 = 10;
+
+/// Bytes that the parser may read again after failed type-argument lists in
+/// any source, see [`reread_budget`].
+const BASE_TYPE_ARGUMENT_REREADS: u64 = 256 * 1024;
+
+/// Bytes per source byte that the parser may read again after failed
+/// type-argument lists, see [`reread_budget`].
+const TYPE_ARGUMENT_REREADS_PER_BYTE: u64 = 16;
+
+/// The number of bytes that the parser may read again after failed
+/// type-argument lists before a source of `len` bytes is not parsed.
+///
+/// The parser reads each `a<` of a flat chain such as `a<a<a<...<a;` as a
+/// list that holds the rest of the chain, fails at the `;`, and reads the
+/// rest again from the next `<`. The nodes of each failed attempt stay
+/// allocated until the parse ends, so the memory grows with the square of the
+/// chain: 16 KB of such a chain take about 2 GB. The scan adds each byte once
+/// for each list that is open there, and drops the bytes of a list that the
+/// parser keeps, see [`Scanner::close_type_arguments`]. The budget allows a
+/// fixed amount plus a small multiple of the source, so the extra work stays
+/// linear. A list can end long after the bytes that it counted, so the scan
+/// compares the sum with the budget only at its end.
+const fn reread_budget(len: usize) -> u64 {
+    BASE_TYPE_ARGUMENT_REREADS.saturating_add(TYPE_ARGUMENT_REREADS_PER_BYTE * len as u64)
+}
+
+thread_local! {
+    /// Whether [`fragment_within_limits`] refused a fragment on this thread
+    /// since the last [`take_refused_fragment`].
+    static REFUSED_FRAGMENT: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Whether a fragment that the extraction parses on its own, such as a
+/// template expression or a script block, is within the nesting limits.
+/// A refusal is recorded for `take_refused_fragment`, so the parse of the
+/// whole file can be refused too.
+pub fn fragment_within_limits(fragment: &str) -> bool {
+    let within = !scan_nesting(fragment, Dialect::Script).exceeds_limits();
+    if !within {
+        REFUSED_FRAGMENT.with(|refused| refused.set(true));
+    }
+    within
+}
+
+/// Returns and clears whether [`fragment_within_limits`] refused a fragment
+/// on this thread.
+pub fn take_refused_fragment() -> bool {
+    REFUSED_FRAGMENT.with(|refused| refused.replace(false))
+}
 
 /// Bracket nesting depth past which a file is not parsed.
 ///
@@ -58,7 +131,17 @@ pub const MAX_NESTING_DEPTH: u32 = 1024;
 /// lightningcss parses it a second time as a plain function. Each level of
 /// such nesting doubles the parse time. Real stylesheets nest a few color
 /// functions at most, for example `color-mix(in srgb, light-dark(rgb(...)))`.
-const MAX_COLOR_FUNCTION_DEPTH: usize = 8;
+pub const MAX_COLOR_FUNCTION_DEPTH: usize = 8;
+
+/// Estimated extra parse work of one outermost color function past which
+/// lightningcss does not parse the stylesheet.
+///
+/// Each nested color function doubles the parse time of the text inside it,
+/// so a byte inside `k` open color functions costs about `2^k`, see
+/// [`Scanner::color_cost`]. Real color functions are short, so real
+/// stylesheets stay far below this budget, also when they hold many of them.
+/// Eight unclosed functions in front of 5 KB of text pass it.
+const MAX_COLOR_PARSE_COST: usize = 1 << 20;
 
 /// The CSS functions that lightningcss tries to parse as a color first.
 const COLOR_FUNCTIONS: &[&[u8]] = &[
@@ -87,9 +170,9 @@ pub fn too_deep_module(file_id: FileId, source: &str, content_hash: u64) -> Modu
         crate::suppress::ParsedSuppressions::default(),
     );
     info.parse_error_count = 1;
-    info.parse_panicked = true;
-    info.parse_nesting_too_deep = true;
-    info.line_offsets = fallow_types::extract::compute_line_offsets(source);
+    info.module_flags = info.module_flags.with(ModuleFlags::PARSE_PANICKED);
+    info.module_flags = info.module_flags.with(ModuleFlags::PARSE_NESTING_TOO_DEEP);
+    info.line_offsets = fallow_types::extract::compute_line_offsets(source).into();
     info
 }
 
@@ -126,23 +209,27 @@ enum Dialect {
 /// parse of a fragment inside `parse` runs on the same stack and needs no
 /// second call.
 pub fn parse_bounded<R: Send>(source: &str, parse: impl FnOnce() -> R + Send) -> Option<R> {
-    parse_bounded_as(source, Dialect::Script, parse)
+    parse_bounded_as(source, Dialect::Script, false, true, parse)
 }
 
 /// [`parse_bounded`] for a lightningcss parse of stylesheet source. The
-/// nesting scan uses stylesheet rules. Returns `None` also when color
-/// functions nest deeper than [`MAX_COLOR_FUNCTION_DEPTH`], because the parse
-/// time of lightningcss grows exponentially with that depth.
+/// nesting scan uses stylesheet rules. Returns `None` also when the token
+/// walk in `crate::style_tokens` finds the stylesheet unsafe to parse, see
+/// `style_parse_is_safe`.
 pub fn parse_style_bounded<R: Send>(source: &str, parse: impl FnOnce() -> R + Send) -> Option<R> {
     let scan = scan_depth(source, MAX_NESTING_DEPTH, Dialect::Style);
-    if scan.max_colors > MAX_COLOR_FUNCTION_DEPTH {
+    if scan.max_colors > MAX_COLOR_FUNCTION_DEPTH || scan.color_cost > MAX_COLOR_PARSE_COST {
         return None;
     }
-    run_bounded(source, scan.max_depth, parse)
+    run_bounded(source, scan.max_depth, || {
+        crate::style_tokens::style_parse_is_safe(source).then(parse)
+    })
+    .flatten()
 }
 
 /// [`parse_bounded`] for the file at `path`. A CSS, Sass or Less file is
-/// scanned with stylesheet rules.
+/// scanned with stylesheet rules. A markup host gets no reread budget, see
+/// [`parse_bounded_for_file`].
 pub fn parse_file_bounded<R: Send>(
     path: &Path,
     source: &str,
@@ -153,15 +240,86 @@ pub fn parse_file_bounded<R: Send>(
     } else {
         Dialect::Script
     };
-    parse_bounded_as(source, dialect, parse)
+    let markup_host = is_markup_host(path);
+    parse_bounded_as(
+        source,
+        dialect,
+        markup_host,
+        is_jsx_path(path) || markup_host,
+        parse,
+    )
+}
+
+/// Run the JSX nesting guard before a JSX retry parse of a non-JSX file.
+///
+/// The primary parse already ran the code view. This checks only the JSX view
+/// and ensures the stack is large enough for its bracket depth. Records a
+/// refused fragment when the JSX view exceeds limits.
+pub fn parse_jsx_bounded<R: Send>(source: &str, parse: impl FnOnce() -> R + Send) -> Option<R> {
+    let jsx = scan_view(source, Dialect::Script, true);
+    if jsx.exceeds_limits() {
+        REFUSED_FRAGMENT.with(|refused| refused.set(true));
+        return None;
+    }
+    let result = run_bounded(source, jsx.brackets, parse);
+    if result.is_none() {
+        REFUSED_FRAGMENT.with(|refused| refused.set(true));
+    }
+    result
+}
+
+/// [`parse_bounded`] for a parse of the file at `path` that splits a markup
+/// host into its fragments.
+///
+/// The text of an HTML, MDX, Vue, Svelte or Astro file is markup, and its
+/// prose can hold many bare `<`, such as `the width is < 3 px`. The scan of
+/// the whole file reads them as type-argument lists that stay open, so the
+/// `reread_budget` does not apply to such a file. Each fragment of it that
+/// is parsed gets its own scan with the budget: through [`parse_bounded`],
+/// or through [`fragment_within_limits`].
+pub fn parse_bounded_for_file<R: Send>(
+    path: &Path,
+    source: &str,
+    parse: impl FnOnce() -> R + Send,
+) -> Option<R> {
+    // External callers (such as the duplication tokenizer) can retry `.js` or
+    // `.ts` files in JSX mode inside this guard, so scan the JSX view here too.
+    parse_bounded_as(source, Dialect::Script, is_markup_host(path), true, parse)
+}
+
+/// Whether `path` uses a JSX extension (`.jsx` or `.tsx`).
+fn is_jsx_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            extension.eq_ignore_ascii_case("jsx") || extension.eq_ignore_ascii_case("tsx")
+        })
+}
+
+/// Whether `path` is a markup file whose scripts and expressions are
+/// fragments, see [`parse_bounded_for_file`].
+fn is_markup_host(path: &Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            matches!(
+                extension.to_ascii_lowercase().as_str(),
+                "html" | "htm" | "mdx" | "vue" | "svelte" | "astro"
+            )
+        })
 }
 
 fn parse_bounded_as<R: Send>(
     source: &str,
     dialect: Dialect,
+    markup_host: bool,
+    include_jsx: bool,
     parse: impl FnOnce() -> R + Send,
 ) -> Option<R> {
-    let nesting = scan_nesting(source, dialect);
+    let mut nesting = scan_nesting_with_jsx(source, dialect, include_jsx);
+    if markup_host {
+        nesting.rereads_exceeded = false;
+    }
     if nesting.exceeds_limits() {
         return None;
     }
@@ -198,23 +356,70 @@ struct Nesting {
     brackets: u32,
     /// Maximum nesting of `<` that can open a type-argument list.
     type_arguments: u32,
+    /// Whether the bytes that the parser can read again after failed
+    /// type-argument lists pass [`reread_budget`].
+    rereads_exceeded: bool,
+    /// Whether the scan saw a `<` where a JSX element can start.
+    jsx_tag: bool,
 }
 
 impl Nesting {
     const fn exceeds_limits(&self) -> bool {
-        self.brackets > MAX_NESTING_DEPTH || self.type_arguments > MAX_TYPE_ARGUMENT_NESTING
+        self.brackets > MAX_NESTING_DEPTH
+            || self.type_arguments > MAX_TYPE_ARGUMENT_NESTING
+            || self.rereads_exceeded
     }
 }
 
 /// Measures the nesting of `source`. The scan stops as soon as a value passes
-/// its limit, so each value is at most its limit + 1.
+/// its limit, so each value is at most its limit + 1. A script source is
+/// scanned as code and with JSX elements, and each value is the higher one.
+/// The two views read the same bytes in the same way up to the first `<`
+/// where a JSX element can start, so the JSX view runs only when the code
+/// view saw such a `<`.
 fn scan_nesting(source: &str, dialect: Dialect) -> Nesting {
-    let mut scanner = Scanner::new(source, MAX_NESTING_DEPTH, dialect);
-    scanner.scan();
-    Nesting {
-        brackets: scanner.max_depth,
-        type_arguments: scanner.max_type_arguments,
+    scan_nesting_with_jsx(source, dialect, dialect == Dialect::Script)
+}
+
+fn scan_nesting_with_jsx(source: &str, dialect: Dialect, include_jsx: bool) -> Nesting {
+    let mut code_scanner = Scanner::new(source, MAX_NESTING_DEPTH, dialect);
+    if include_jsx {
+        code_scanner.flags = code_scanner.flags.with(ScannerFlags::TRACK_JSX);
     }
+    code_scanner.skip_hashbang();
+    code_scanner.scan();
+    let code = code_scanner.nesting();
+    if dialect != Dialect::Script || !include_jsx || code.exceeds_limits() || !code.jsx_tag {
+        return code;
+    }
+    let jsx = if let Some(resume) = code_scanner.jsx_resume {
+        let (start, mut scanner) = *resume;
+        scanner.open_jsx_element();
+        if !scanner.type_arguments.is_empty() {
+            scanner.count_rereads(start);
+        }
+        scanner.scan_script();
+        scanner.nesting()
+    } else {
+        scan_view(source, dialect, true)
+    };
+    Nesting {
+        brackets: code.brackets.max(jsx.brackets),
+        type_arguments: code.type_arguments.max(jsx.type_arguments),
+        rereads_exceeded: jsx.rereads_exceeded,
+        jsx_tag: true,
+    }
+}
+
+fn scan_view(source: &str, dialect: Dialect, jsx: bool) -> Nesting {
+    let mut scanner = Scanner::new(source, MAX_NESTING_DEPTH, dialect);
+    scanner.flags = scanner.flags.with_value(ScannerFlags::JSX, jsx);
+    if !jsx && dialect == Dialect::Script {
+        scanner.flags = scanner.flags.with(ScannerFlags::TRACK_JSX);
+    }
+    scanner.skip_hashbang();
+    scanner.scan();
+    scanner.nesting()
 }
 
 /// Maximum bracket nesting depth of `source`. The scan stops as soon as the
@@ -227,9 +432,29 @@ fn max_depth(source: &str, limit: u32, dialect: Dialect) -> u32 {
 fn scan_depth(source: &str, limit: u32, dialect: Dialect) -> Scanner<'_> {
     let mut scanner = Scanner::new(source, limit, dialect);
     scanner.scan();
+    scanner.end_open_color_functions();
     scanner
 }
 
+fallow_types::flag_set! {
+    /// Flags for [`Scanner`].
+    struct ScannerFlags {
+        /// Whether a `/` at this point starts a regex literal instead of a
+        /// division, judged from the previous significant byte.
+        REGEX_ALLOWED,
+        /// Whether this scanner reads the body of a guessed regex as code, see
+        /// [`Scanner::count_regex_type_arguments`].
+        REGEX_BODY,
+        /// Whether this scan reads JSX elements, see [`Scanner::scan_jsx`].
+        JSX,
+        /// Whether the code view tracks JSX-capable `<` tokens to run a JSX pass.
+        TRACK_JSX,
+        /// Whether the scan saw a `<` where a JSX element can start.
+        JSX_TAG,
+    }
+}
+
+#[derive(Clone)]
 struct Scanner<'a> {
     bytes: &'a [u8],
     pos: usize,
@@ -240,23 +465,54 @@ struct Scanner<'a> {
     /// Depth of each open `${` substitution, innermost last. The `}` that
     /// brings the depth back to this value resumes the template text.
     templates: Vec<u32>,
-    /// Whether a `/` at this point starts a regex literal instead of a
-    /// division, judged from the previous significant byte.
-    regex_allowed: bool,
+    flags: ScannerFlags,
     /// Each open `<` that can start a type-argument list, outermost first.
-    /// Each entry is deeper than the one before it.
+    /// No entry is deeper than the one after it.
     type_arguments: Vec<TypeArguments>,
     max_type_arguments: u32,
     /// Depth of each open `(` and `[`, innermost last. Only these brackets
     /// can hold an expression inside a type.
     expression_brackets: Vec<u32>,
-    /// Whether this scanner reads the body of a guessed regex as code, see
-    /// [`Scanner::count_regex_type_arguments`].
-    regex_body: bool,
-    /// Depth of each open stylesheet color function, innermost last.
-    colors: Vec<u32>,
+    /// Depth of each open `(` that the parser can also try as a parameter
+    /// list, innermost last, see [`Scanner::opens_parameter_list`].
+    parameter_lists: Vec<u32>,
+    /// Depth of each open `(` of an `if`, `while`, `for` or `with` header,
+    /// innermost last. A `/` after its `)` starts a regex.
+    control_headers: Vec<u32>,
+    /// The elements of the innermost JSX expression that are open.
+    jsx_elements: u32,
+    /// Each open `{` container of a JSX element, innermost last. The `}` that
+    /// brings the depth back to its value resumes the element.
+    jsx_containers: Vec<JsxContainer>,
+    /// The bytes that the parser can read again after failed type-argument
+    /// lists: each byte once for each list that is open there, without the
+    /// lists that the parser keeps.
+    rereads: u64,
+    reread_budget: u64,
+    /// For each source byte, the literal guesses that failed after they read
+    /// it, as [`GuessState`] bits. Empty until a guess fails.
+    failed_guesses: Vec<u8>,
+    /// Each byte that the current literal guess read, with its state.
+    guess_trail: Vec<(usize, u8)>,
+    /// Depth and `(` offset of each open stylesheet color function,
+    /// innermost last.
+    colors: Vec<(u32, usize)>,
     /// Maximum number of color functions open at one time.
     max_colors: usize,
+    /// The highest extra parse work of one outermost color function: the sum
+    /// over the color functions nested in it of the byte length of each,
+    /// doubled once for each color function around it. A byte inside `k`
+    /// nested color functions adds `2^k - 2`.
+    color_cost: usize,
+    /// The extra parse work of the outermost color function that is open.
+    open_color_cost: usize,
+    /// Snapshot at the first top-level JSX-capable `<` during the code view, so
+    /// the JSX view resumes from that offset instead of rescanning the prefix.
+    jsx_resume: Option<Box<(usize, Self)>>,
+    /// The closing byte of each open stylesheet block, innermost last. In CSS
+    /// only the matching byte ends a block, so a `}` inside an open `(` is a
+    /// plain token.
+    style_closers: Vec<u8>,
 }
 
 /// An open `<` that can start a type-argument list.
@@ -266,6 +522,47 @@ struct TypeArguments {
     depth: u32,
     /// How many open lists, this one included, nest behind a `(` or `[`.
     level: u32,
+    /// The depth and level of the innermost open list at a lower depth.
+    outer: Option<(u32, u32)>,
+    /// The `extends` of conditional types in this list that wait for their
+    /// `?`.
+    conditions: u32,
+    /// The `?` of conditional types in this list that wait for their `:`.
+    branches: u32,
+    /// Offset after the `<`.
+    start: usize,
+    /// [`Scanner::rereads`] at the `<`.
+    rereads_at_start: u64,
+}
+
+/// The part of a JSX element that a scan reads.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum JsxPart {
+    /// The attributes of an opening tag.
+    Attributes,
+    /// The children of an element.
+    Children,
+}
+
+/// An open `{` container in a JSX element.
+#[derive(Clone, Copy)]
+struct JsxContainer {
+    /// Bracket depth inside the `{`.
+    depth: u32,
+    /// The part of the element that the `}` resumes.
+    part: JsxPart,
+    /// The open elements of the JSX expression around the container.
+    elements: u32,
+}
+
+/// The states of a literal guess, as bits of [`Scanner::failed_guesses`].
+struct GuessState;
+
+impl GuessState {
+    const SINGLE_QUOTE: u8 = 1;
+    const DOUBLE_QUOTE: u8 = 2;
+    const REGEX: u8 = 4;
+    const REGEX_CLASS: u8 = 8;
 }
 
 impl<'a> Scanner<'a> {
@@ -278,54 +575,204 @@ impl<'a> Scanner<'a> {
             limit,
             dialect,
             templates: Vec::new(),
-            regex_allowed: true,
+            flags: ScannerFlags::REGEX_ALLOWED,
             type_arguments: Vec::new(),
             max_type_arguments: 0,
             expression_brackets: Vec::new(),
-            regex_body: false,
+            parameter_lists: Vec::new(),
+            control_headers: Vec::new(),
+            jsx_elements: 0,
+            jsx_containers: Vec::new(),
+            rereads: 0,
+            reread_budget: reread_budget(source.len()),
+            failed_guesses: Vec::new(),
+            guess_trail: Vec::new(),
             colors: Vec::new(),
             max_colors: 0,
+            color_cost: 0,
+            open_color_cost: 0,
+            jsx_resume: None,
+            style_closers: Vec::new(),
         }
     }
 }
 
+/// Byte classes for the script inner loop. Values below `BYTE_SPECIAL` are
+/// ordered so `class < stop_class` skips plain bytes, and even/odd parity for
+/// `BYTE_OPERAND..=BYTE_TYPE_END` matches `starts_expression(byte)`.
+const BYTE_WS: u8 = 0;
+const BYTE_OPERAND: u8 = 1;
+const BYTE_EXPR: u8 = 2;
+const BYTE_S: u8 = 3;
+const BYTE_TYPE_END: u8 = 4;
+const BYTE_SPECIAL: u8 = 5;
+
+const SCRIPT_BYTE_CLASS: [u8; 256] = {
+    let mut table = [BYTE_EXPR; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let byte = i as u8;
+        table[i] = match byte {
+            b' ' | b'\t' | b'\n' | b'\r' => BYTE_WS,
+            b'(' | b'[' | b'{' | b')' | b']' | b'}' | b'<' | b'\'' | b'"' | b'`' | b'/' => {
+                BYTE_SPECIAL
+            }
+            b's' => BYTE_S,
+            b'>' | b';' | b'=' | b'&' | b'|' | b'?' | b':' => BYTE_TYPE_END,
+            _ if !starts_expression(byte) => BYTE_OPERAND,
+            _ => BYTE_EXPR,
+        };
+        i += 1;
+    }
+    table
+};
+
+const _: () = {
+    let mut i = 0usize;
+    while i < 256 {
+        let class = SCRIPT_BYTE_CLASS[i];
+        if class > BYTE_WS && class < BYTE_SPECIAL {
+            assert!(((class & 1) == 0) == starts_expression(i as u8));
+        }
+        i += 1;
+    }
+};
+
 impl Scanner<'_> {
+    const fn nesting(&self) -> Nesting {
+        Nesting {
+            brackets: self.max_depth,
+            type_arguments: self.max_type_arguments,
+            rereads_exceeded: self.rereads > self.reread_budget,
+            jsx_tag: self.flags.contains(ScannerFlags::JSX_TAG),
+        }
+    }
+
     fn scan(&mut self) {
+        match self.dialect {
+            Dialect::Script => self.scan_script(),
+            Dialect::Style => self.scan_style(),
+        }
+    }
+
+    fn scan_script(&mut self) {
+        let bytes = self.bytes;
+        let len = bytes.len();
+        while self.pos < len {
+            if self.passed_limit() {
+                return;
+            }
+            let stop_class = if self.type_arguments.is_empty() {
+                BYTE_SPECIAL
+            } else {
+                BYTE_S
+            };
+            let run_start = self.pos;
+            let mut pos = run_start;
+            let mut regex_allowed = self.flags.contains(ScannerFlags::REGEX_ALLOWED);
+            for &byte in &bytes[pos..] {
+                let class = SCRIPT_BYTE_CLASS[byte as usize];
+                if class >= stop_class {
+                    break;
+                }
+                if class != BYTE_WS {
+                    regex_allowed = (class & 1) == 0;
+                }
+                pos += 1;
+            }
+            self.pos = pos;
+            self.flags = self
+                .flags
+                .with_value(ScannerFlags::REGEX_ALLOWED, regex_allowed);
+            if pos > run_start && !self.type_arguments.is_empty() {
+                self.count_rereads(run_start);
+            }
+            if pos >= len {
+                return;
+            }
+            let start = pos;
+            let byte = bytes[start];
+            self.pos = start + 1;
+            self.dispatch_script_byte(start, byte);
+            if !self.type_arguments.is_empty() {
+                self.count_rereads(start);
+            }
+        }
+    }
+
+    #[inline]
+    fn dispatch_script_byte(&mut self, start: usize, byte: u8) {
+        match byte {
+            b'(' | b'[' | b'{' => self.open_bracket(byte),
+            b'}' if self.resume_after_brace() => {}
+            b')' | b']' | b'}' => self.close_bracket(byte),
+            b'`' => self.skip_template_text(),
+            b'<' => self.scan_script_less_than(start),
+            b'\'' | b'"' => {
+                self.skip_string(byte);
+                self.flags = self.flags.without(ScannerFlags::REGEX_ALLOWED);
+            }
+            b'/' => self.skip_slash(),
+            b's' => {
+                self.flags = self.flags.without(ScannerFlags::REGEX_ALLOWED);
+                self.note_extends();
+            }
+            b'>' | b';' | b'=' | b'&' | b'|' | b'?' | b':' => {
+                self.end_type_arguments(byte);
+                self.flags = self.flags.with(ScannerFlags::REGEX_ALLOWED);
+            }
+            _ => {}
+        }
+    }
+
+    fn scan_style(&mut self) {
         while let Some(&byte) = self.bytes.get(self.pos) {
             if self.passed_limit() {
                 return;
             }
             self.pos += 1;
             match byte {
-                b'\\' | b'(' | b'/'
-                    if self.dialect == Dialect::Style && self.scan_style_byte(byte) => {}
+                b'\\' | b'(' | b'/' if self.scan_style_byte(byte) => {}
                 b'(' | b'[' | b'{' => self.open_bracket(byte),
-                b'}' if self.templates.last() == Some(&self.depth) => {
-                    self.templates.pop();
-                    self.depth -= 1;
-                    self.close_type_arguments_above_depth();
-                    self.skip_template_text();
-                }
-                b')' | b']' | b'}' => {
-                    self.depth = self.depth.saturating_sub(1);
-                    self.close_type_arguments_above_depth();
-                    self.regex_allowed = byte == b'}';
-                    self.close_color_functions();
-                }
-                b'<' | b'>' | b';' | b'=' | b'&' | b'|' | b'?' | b'`'
-                    if self.dialect == Dialect::Script =>
-                {
-                    self.scan_script_byte(byte);
-                }
-                b'\'' | b'"' => {
-                    self.skip_string(byte);
-                    self.regex_allowed = false;
-                }
-                b'/' => self.skip_slash(),
-                b' ' | b'\t' | b'\n' | b'\r' => {}
-                _ => self.regex_allowed = starts_expression(byte),
+                b')' | b']' | b'}' if !self.close_style_block(byte) => {}
+                b')' | b']' | b'}' => self.close_bracket(byte),
+                b'\'' | b'"' => self.skip_string(byte),
+                _ => {}
             }
         }
+    }
+
+    /// Ends the `${` substitution or the JSX `{` container that the `}` at
+    /// `pos - 1` closes, and reads on in its template or element. Returns
+    /// false for a `}` that closes a plain bracket.
+    fn resume_after_brace(&mut self) -> bool {
+        if self.templates.last() == Some(&self.depth) {
+            self.templates.pop();
+            self.depth -= 1;
+            self.close_type_arguments_above_depth();
+            self.skip_template_text();
+            return true;
+        }
+        if self
+            .jsx_containers
+            .last()
+            .is_some_and(|container| container.depth == self.depth)
+        {
+            self.close_jsx_container();
+            return true;
+        }
+        false
+    }
+
+    /// Closes the bracket that the `byte` at `pos - 1` ends.
+    fn close_bracket(&mut self, byte: u8) {
+        let header = byte == b')' && self.control_headers.last() == Some(&self.depth);
+        self.depth = self.depth.saturating_sub(1);
+        self.close_type_arguments_above_depth();
+        self.flags = self
+            .flags
+            .with_value(ScannerFlags::REGEX_ALLOWED, byte == b'}' || header);
+        self.close_color_functions();
     }
 
     fn open(&mut self) {
@@ -338,97 +785,330 @@ impl Scanner<'_> {
         self.max_depth > self.limit || self.max_type_arguments > MAX_TYPE_ARGUMENT_NESTING
     }
 
+    /// Adds the bytes from `start` to `pos` once for each open type-argument
+    /// list, because a failed list makes the parser read them again.
+    fn count_rereads(&mut self, start: usize) {
+        let open = self.type_arguments.len() as u64;
+        let read = (self.pos - start) as u64;
+        self.rereads = self.rereads.saturating_add(open.saturating_mul(read));
+    }
+
+    /// Skips a `#!` line at the start of the source, which the parser reads
+    /// as a comment.
+    fn skip_hashbang(&mut self) {
+        if self.dialect != Dialect::Script || !self.bytes.starts_with(b"#!") {
+            return;
+        }
+        while self.pos < self.bytes.len() && !self.at_line_terminator() {
+            self.pos += 1;
+        }
+    }
+
     /// Opens a bracket. A `(` or `[` can hold an expression inside a type.
     fn open_bracket(&mut self, byte: u8) {
+        let parameter_list = byte == b'(' && self.opens_parameter_list();
+        let header = byte == b'(' && self.opens_control_header();
         self.open();
         if byte != b'{' {
             self.expression_brackets.push(self.depth);
         }
-        self.regex_allowed = true;
+        if parameter_list {
+            self.parameter_lists.push(self.depth);
+        }
+        if header {
+            self.control_headers.push(self.depth);
+        }
+        if self.dialect == Dialect::Style {
+            self.style_closers.push(match byte {
+                b'(' => b')',
+                b'[' => b']',
+                _ => b'}',
+            });
+        }
+        self.flags = self.flags.with(ScannerFlags::REGEX_ALLOWED);
     }
 
-    /// Handles the script tokens that stylesheets do not have: a template
-    /// literal and the tokens that open or end a type-argument list.
-    fn scan_script_byte(&mut self, byte: u8) {
-        match byte {
-            b'`' => self.skip_template_text(),
-            b'<' => {
-                self.open_type_arguments();
-                self.regex_allowed = true;
+    /// Ends the innermost stylesheet block when `closer` matches it. Returns
+    /// false for a closing byte that CSS reads as a plain token.
+    fn close_style_block(&mut self, closer: u8) -> bool {
+        if self.style_closers.last() != Some(&closer) {
+            return false;
+        }
+        self.style_closers.pop();
+        true
+    }
+
+    /// Whether the `(` at `pos - 1` can open a parameter list that holds an
+    /// expression. A `(` that does not follow an operand groups an
+    /// expression, and the parser also tries it as the parameters of an
+    /// arrow function or a function type. A computed key or a default value
+    /// in such a pattern holds an expression, so a `{`, `[` or `(` after the
+    /// `(` makes the parser read the inner part once more. A `/` can start a
+    /// comment before such a pattern, so it counts too. A call such as
+    /// `f({` holds no parameters.
+    fn opens_parameter_list(&self) -> bool {
+        if self.dialect != Dialect::Script
+            || !(self.flags.contains(ScannerFlags::REGEX_ALLOWED) || self.after_keyword())
+        {
+            return false;
+        }
+        let rest = self.bytes[self.pos..].trim_ascii_start();
+        matches!(rest.first(), Some(b'{' | b'[' | b'(' | b'/'))
+    }
+
+    /// Whether the `(` at `pos - 1` opens the header of an `if`, `while`,
+    /// `for` or `with` statement. A member such as `a.if(` is a call.
+    fn opens_control_header(&self) -> bool {
+        if self.dialect != Dialect::Script {
+            return false;
+        }
+        let (word, start) = self.word_before(self.pos - 1);
+        let member = self.bytes[..start].trim_ascii_end().last() == Some(&b'.');
+        !member && matches!(word, b"if" | b"while" | b"for" | b"with")
+    }
+
+    /// Handles a `<` at `start` (`pos - 1`) in script mode, capturing a JSX
+    /// resume snapshot on the first top-level JSX-capable `<` in the code view.
+    fn scan_script_less_than(&mut self, start: usize) {
+        if (self.flags.contains(ScannerFlags::JSX)
+            || (self.flags.contains(ScannerFlags::TRACK_JSX)
+                && !self.flags.contains(ScannerFlags::JSX_TAG)))
+            && self.at_jsx_tag()
+        {
+            if !self.flags.contains(ScannerFlags::JSX)
+                && !self.flags.contains(ScannerFlags::REGEX_BODY)
+                && !self.flags.contains(ScannerFlags::JSX_TAG)
+            {
+                let mut snapshot = self.clone();
+                snapshot.flags = snapshot.flags.with(ScannerFlags::JSX);
+                snapshot.flags = snapshot.flags.with(ScannerFlags::JSX_TAG);
+                self.jsx_resume = Some(Box::new((start, snapshot)));
             }
-            _ => {
-                self.end_type_arguments(byte);
-                self.regex_allowed = true;
+            self.flags = self.flags.with(ScannerFlags::JSX_TAG);
+            if self.flags.contains(ScannerFlags::JSX) {
+                self.open_jsx_element();
+                return;
             }
         }
+        self.open_type_arguments();
+        self.flags = self.flags.with(ScannerFlags::REGEX_ALLOWED);
     }
 
     /// Records the `<` at `pos - 1` as a possible type-argument list. A `<`
-    /// at the depth of the last open one replaces it. A `<` in a deeper
-    /// bracket nests one level deeper only behind a `(` or `[` opened after
-    /// the enclosing `<`: a type such as `A<{ b: C<D> }>` holds no
-    /// expression, so the parser does not retry it. `<=` and `<<=` cannot
-    /// open a list.
+    /// at the depth of an open one keeps its level, because the parser
+    /// retries it inside the same brackets. A `<` in a deeper bracket nests
+    /// one level deeper only behind a `(` or `[` opened after the enclosing
+    /// `<`: a type such as `A<{ b: C<D> }>` holds no expression, so the
+    /// parser does not retry it. `<=` and `<<=` cannot open a list. The
+    /// parser splits `<<` into two `<`, and the second one opens a list
+    /// only before the name of a type parameter, so `x << 1` is a shift.
     fn open_type_arguments(&mut self) {
         if self.bytes.get(self.pos) == Some(&b'<') {
             self.pos += 1;
+            let rest = self.bytes[self.pos..].trim_ascii_start();
+            if !rest.first().copied().is_some_and(is_identifier_start) {
+                return;
+            }
         }
         if self.bytes.get(self.pos) == Some(&b'=') {
             return;
         }
-        // A sibling `<` at the same depth keeps the level of the list that it
-        // replaces. The levels match for code, and a list carried out of a
-        // regex body keeps its nesting.
-        let replaced = if self
+        let sibling = self
             .type_arguments
             .last()
-            .is_some_and(|open| open.depth == self.depth)
-        {
-            self.type_arguments.pop().map_or(0, |open| open.level)
-        } else {
-            0
-        };
-        let level = self
-            .type_arguments
-            .last()
-            .map_or(1, |outer| {
-                let behind_expression = self
-                    .expression_brackets
-                    .last()
-                    .is_some_and(|&bracket| bracket > outer.depth);
-                outer.level + u32::from(behind_expression)
+            .filter(|open| open.depth == self.depth)
+            .map_or(0, |open| open.level);
+        let outer = self.enclosing_type_arguments(self.depth);
+        let level = outer
+            .map_or(1, |(depth, level)| {
+                let behind =
+                    |brackets: &[u32]| brackets.last().is_some_and(|&bracket| bracket > depth);
+                level
+                    + u32::from(behind(&self.expression_brackets))
+                    + u32::from(behind(&self.parameter_lists))
             })
-            .max(replaced);
+            .max(sibling);
+        self.push_type_arguments(self.depth, level);
+    }
+
+    /// The depth and level of the innermost open `<` below `depth`. A list
+    /// at `depth` stores it, so siblings do not search the stack.
+    fn enclosing_type_arguments(&self, depth: u32) -> Option<(u32, u32)> {
+        let last = self.type_arguments.last()?;
+        if last.depth < depth {
+            Some((last.depth, last.level))
+        } else {
+            last.outer
+        }
+    }
+
+    fn push_type_arguments(&mut self, depth: u32, level: u32) {
+        let outer = self.enclosing_type_arguments(depth);
         self.type_arguments.push(TypeArguments {
-            depth: self.depth,
+            depth,
             level,
+            outer,
+            conditions: 0,
+            branches: 0,
+            start: self.pos,
+            rereads_at_start: self.rereads,
         });
         self.max_type_arguments = self.max_type_arguments.max(level);
     }
 
-    /// Ends the open `<` at the current depth when the `byte` at `pos - 1`
-    /// closes a type-argument list (`>`) or cannot appear in one (`;`, `=`,
-    /// `&&`, `||`, `??`). The parser stops its attempt at such a token, so a
-    /// later `<` is not nested in it. The arrow `=>` is valid in a type and
-    /// ends nothing, and a single `&`, `|` or `?` is valid in a type too.
+    /// Ends open `<` at the current depth when the `byte` at `pos - 1` closes
+    /// a type-argument list or cannot appear in one. The parser stops its
+    /// attempt at such a token, so a later `<` is not nested in it.
+    ///
+    /// - `>` closes the innermost list.
+    /// - `;`, `=`, `&&`, `||` and `??` end every list. The arrow `=>` is
+    ///   valid in a type and ends nothing, and a single `&` or `|` is valid
+    ///   in a type too.
+    /// - `?` before the start of a type and `?.` end every list, unless the
+    ///   `?` belongs to a conditional type `A extends B ? C : D`. A `?`
+    ///   before `,`, `>` or a closer can be a postfix `T?` and ends nothing.
+    /// - `:` ends every list, unless it belongs to a conditional type.
     fn end_type_arguments(&mut self, byte: u8) {
         let next = self.bytes.get(self.pos).copied();
-        let ends = match byte {
-            b'>' => self.pos < 2 || self.bytes[self.pos - 2] != b'=',
-            b'=' => next != Some(b'>'),
-            b'&' | b'|' | b'?' => next == Some(byte),
-            _ => true,
-        };
-        if matches!(byte, b'&' | b'|' | b'?') && ends {
+        if matches!(byte, b'&' | b'|' | b'?') && next == Some(byte) {
             self.pos += 1;
+            self.end_all_type_arguments_at_depth();
+            return;
         }
-        if ends
-            && self
-                .type_arguments
-                .last()
-                .is_some_and(|open| open.depth == self.depth)
+        match byte {
+            b'>' if self.pos >= 2 && self.bytes[self.pos - 2] == b'=' => {}
+            b'>' => self.close_type_arguments(),
+            b'=' if next == Some(b'>') => {}
+            b'&' | b'|' => {}
+            b'?' => self.end_type_arguments_at_question_mark(),
+            b':' => {
+                if let Some(open) = self.innermost_type_arguments_at_depth()
+                    && open.branches > 0
+                {
+                    open.branches -= 1;
+                } else {
+                    self.end_all_type_arguments_at_depth();
+                }
+            }
+            _ => self.end_all_type_arguments_at_depth(),
+        }
+    }
+
+    /// Closes the innermost open `<` at the current depth at the `>` at
+    /// `pos - 1`. When a token that can follow type arguments comes next,
+    /// the parser keeps the list and reads its bytes once, also the bytes of
+    /// the lists inside it, so they are not read again.
+    fn close_type_arguments(&mut self) {
+        let Some(open) = self.innermost_type_arguments_at_depth().copied() else {
+            return;
+        };
+        self.type_arguments.pop();
+        if !self.type_arguments_may_end_here() {
+            return;
+        }
+        let outer = self.type_arguments.len() as u64;
+        let span = (self.pos - open.start) as u64;
+        self.rereads = open
+            .rereads_at_start
+            .saturating_add(outer.saturating_mul(span));
+    }
+
+    /// Whether the parser keeps a type-argument list that a `>` at `pos - 1`
+    /// closes: the next token is a call, a template, an operator, or a token
+    /// that cannot start an expression, or it stands on the next line. A
+    /// `>=`, `>`, `<`, `+`, `-` or the start of an operand rejects the list.
+    fn type_arguments_may_end_here(&self) -> bool {
+        let rest = &self.bytes[self.pos..];
+        if rest.first() == Some(&b'=') {
+            return false;
+        }
+        let spaces = rest
+            .iter()
+            .take_while(|&&byte| matches!(byte, b' ' | b'\t' | 0x0B | 0x0C))
+            .count();
+        let rest = &rest[spaces..];
+        let Some(&next) = rest.first() else {
+            return true;
+        };
+        match next {
+            b'\n' | b'\r' | b'(' | b'`' => true,
+            b'<' | b'>' | b'+' | b'-' | b'[' | b'{' | b'~' | b'@' | b'#' | b'\'' | b'"' => false,
+            b'!' => rest.get(1) == Some(&b'='),
+            b'.' => !rest.get(1).is_some_and(u8::is_ascii_digit),
+            _ if next.is_ascii_digit() => false,
+            _ if is_identifier_start(next) => {
+                let word_len = rest
+                    .iter()
+                    .take_while(|&&byte| is_identifier_byte(byte))
+                    .count();
+                matches!(
+                    &rest[..word_len],
+                    b"in" | b"instanceof" | b"as" | b"satisfies"
+                )
+            }
+            _ => true,
+        }
+    }
+
+    /// Handles a single `?` at `pos - 1`, see [`Scanner::end_type_arguments`].
+    fn end_type_arguments_at_question_mark(&mut self) {
+        let rest = &self.bytes[self.pos..];
+        let optional_chain =
+            rest.first() == Some(&b'.') && !rest.get(1).is_some_and(u8::is_ascii_digit);
+        if optional_chain {
+            self.end_all_type_arguments_at_depth();
+            return;
+        }
+        let postfix = matches!(
+            rest.trim_ascii_start().first(),
+            None | Some(b',' | b'>' | b')' | b']' | b'}' | b'=' | b';' | b':' | b'?')
+        );
+        if postfix {
+            return;
+        }
+        if let Some(open) = self.innermost_type_arguments_at_depth()
+            && open.conditions > 0
+        {
+            open.conditions -= 1;
+            open.branches += 1;
+        } else {
+            self.end_all_type_arguments_at_depth();
+        }
+    }
+
+    /// The innermost open `<` at the current depth.
+    fn innermost_type_arguments_at_depth(&mut self) -> Option<&mut TypeArguments> {
+        let depth = self.depth;
+        self.type_arguments
+            .last_mut()
+            .filter(|open| open.depth == depth)
+    }
+
+    fn end_all_type_arguments_at_depth(&mut self) {
+        while self
+            .type_arguments
+            .last()
+            .is_some_and(|open| open.depth == self.depth)
         {
             self.type_arguments.pop();
+        }
+    }
+
+    /// Records an `extends` keyword that ends at `pos - 1`. In an open list
+    /// it starts a conditional type, whose `?` and `:` stay in the list.
+    fn note_extends(&mut self) {
+        let end = self.pos;
+        let keyword = b"extends";
+        if !self.bytes[..end].ends_with(keyword)
+            || self.bytes.get(end).copied().is_some_and(is_identifier_byte)
+            || end
+                .checked_sub(keyword.len() + 1)
+                .is_some_and(|before| is_identifier_byte(self.bytes[before]))
+        {
+            return;
+        }
+        if let Some(open) = self.innermost_type_arguments_at_depth() {
+            open.conditions += 1;
         }
     }
 
@@ -441,12 +1121,14 @@ impl Scanner<'_> {
         {
             self.type_arguments.pop();
         }
-        while self
-            .expression_brackets
-            .last()
-            .is_some_and(|&bracket| bracket > self.depth)
-        {
-            self.expression_brackets.pop();
+        for brackets in [
+            &mut self.expression_brackets,
+            &mut self.parameter_lists,
+            &mut self.control_headers,
+        ] {
+            while brackets.last().is_some_and(|&bracket| bracket > self.depth) {
+                brackets.pop();
+            }
         }
     }
 
@@ -460,7 +1142,8 @@ impl Scanner<'_> {
             _ if self.at_unquoted_url() => self.skip_unquoted_url(),
             _ if self.at_color_function() => {
                 self.open();
-                self.colors.push(self.depth);
+                self.style_closers.push(b')');
+                self.colors.push((self.depth, self.pos - 1));
                 self.max_colors = self.max_colors.max(self.colors.len());
             }
             _ => return false,
@@ -470,24 +1153,67 @@ impl Scanner<'_> {
 
     /// Ends the color functions that a closing bracket closed.
     fn close_color_functions(&mut self) {
-        while self.colors.last().is_some_and(|open| *open > self.depth) {
-            self.colors.pop();
+        while self
+            .colors
+            .last()
+            .is_some_and(|(open, _)| *open > self.depth)
+        {
+            self.end_color_function(self.pos);
         }
+    }
+
+    /// Ends the color functions that are still open at the end of the source.
+    /// lightningcss reads each of them to the end.
+    fn end_open_color_functions(&mut self) {
+        while !self.colors.is_empty() {
+            self.end_color_function(self.bytes.len());
+        }
+    }
+
+    /// Ends the innermost color function at the byte offset `end`. A nested
+    /// function adds its weighted span to the work of its outermost function,
+    /// and an outermost function updates [`Scanner::color_cost`].
+    fn end_color_function(&mut self, end: usize) {
+        let Some((_, start)) = self.colors.pop() else {
+            return;
+        };
+        let outer = self.colors.len();
+        if outer == 0 {
+            self.color_cost = self.color_cost.max(self.open_color_cost);
+            self.open_color_cost = 0;
+            return;
+        }
+        let span = end.saturating_sub(start);
+        let weight = 1usize.checked_shl(outer as u32).unwrap_or(usize::MAX);
+        self.open_color_cost = self
+            .open_color_cost
+            .saturating_add(span.saturating_mul(weight));
     }
 
     /// Skips a comment, a regex literal, or a division operator.
     fn skip_slash(&mut self) {
         match self.bytes.get(self.pos) {
-            Some(b'/') => {
-                while self.pos < self.bytes.len() && !self.at_line_terminator() {
-                    self.pos += 1;
-                }
-            }
+            Some(b'/') => self.skip_line_comment(),
             Some(b'*') => self.skip_block_comment(),
             _ if self.may_start_regex() && self.skip_regex() => {
-                self.regex_allowed = false;
+                self.flags = self.flags.without(ScannerFlags::REGEX_ALLOWED);
             }
-            _ => self.regex_allowed = true,
+            _ => self.flags = self.flags.with(ScannerFlags::REGEX_ALLOWED),
+        }
+    }
+
+    fn skip_line_comment(&mut self) {
+        while self.pos < self.bytes.len() {
+            let slice = &self.bytes[self.pos..];
+            let Some(offset) = memchr::memchr3(b'\n', b'\r', 0xE2, slice) else {
+                self.pos = self.bytes.len();
+                return;
+            };
+            self.pos += offset;
+            if self.bytes[self.pos] != 0xE2 || self.at_line_terminator() {
+                return;
+            }
+            self.pos += 1;
         }
     }
 
@@ -588,6 +1314,9 @@ impl Scanner<'_> {
         }
         self.max_depth = self.max_depth.max(self.depth + peak);
         self.depth = self.depth - 1 + local;
+        // A body that reaches the end of the source leaves its brackets open.
+        self.style_closers
+            .extend(std::iter::repeat_n(b')', local as usize));
     }
 
     /// Skips a `/* */` comment when one starts at the `/` at `pos - 1`.
@@ -596,29 +1325,90 @@ impl Scanner<'_> {
             return;
         }
         self.pos += 1;
-        while self.pos < self.bytes.len() && !self.bytes[self.pos..].starts_with(b"*/") {
-            self.pos += 1;
+        while self.pos < self.bytes.len() {
+            let Some(offset) = memchr::memchr(b'*', &self.bytes[self.pos..]) else {
+                self.pos = self.bytes.len();
+                return;
+            };
+            self.pos += offset + 1;
+            if self.bytes.get(self.pos) == Some(&b'/') {
+                self.pos += 1;
+                return;
+            }
         }
-        self.pos = (self.pos + 2).min(self.bytes.len());
     }
 
-    /// Skips a string body. A quote without a closing quote on its line is
-    /// not a string, so the scan goes on after the quote as code.
+    /// Skips a string body. In script, a quote without a closing quote on its
+    /// line is not a string, so the scan goes on after the quote as code. In
+    /// a stylesheet such a quote starts a bad string, which ends before the
+    /// newline, as in the CSS tokenizer.
     fn skip_string(&mut self, quote: u8) {
         let start = self.pos;
+        if self.dialect == Dialect::Script && self.failed_guesses.is_empty() {
+            if self.skip_script_string_fast(quote) {
+                return;
+            }
+            self.pos = start;
+        }
+        let state = if quote == b'\'' {
+            GuessState::SINGLE_QUOTE
+        } else {
+            GuessState::DOUBLE_QUOTE
+        };
+        self.guess_trail.clear();
         while let Some(&byte) = self.bytes.get(self.pos) {
+            crate::cost::walk_step();
+            if self.dialect == Dialect::Script {
+                if self.guess_failed_here(state) {
+                    break;
+                }
+                self.guess_trail.push((self.pos, state));
+            }
             self.pos += 1;
             match byte {
+                b'\\' if self.dialect == Dialect::Style => self.skip_style_escape(),
                 b'\\' => self.skip_escape(),
                 // A string may hold U+2028 and U+2029 since ES2019. A form
                 // feed is a newline in CSS.
+                b'\n' | b'\r' | 0x0C if self.dialect == Dialect::Style => {
+                    self.pos -= 1;
+                    return;
+                }
                 b'\n' | b'\r' => break,
-                0x0C if self.dialect == Dialect::Style => break,
                 _ if byte == quote => return,
                 _ => {}
             }
         }
-        self.pos = start;
+        if self.dialect == Dialect::Script {
+            self.pos = start;
+            self.record_failed_guess();
+        }
+    }
+
+    /// Scans a script string with `memchr` when no prior literal guess has
+    /// failed, returning `true` when the string closes on its line.
+    fn skip_script_string_fast(&mut self, quote: u8) -> bool {
+        while self.pos < self.bytes.len() {
+            let slice = &self.bytes[self.pos..];
+            let next = memchr::memchr3(quote, b'\\', b'\n', slice).unwrap_or(slice.len());
+            if memchr::memchr(b'\r', &slice[..next]).is_some() {
+                return false;
+            }
+            self.pos += next;
+            let Some(&byte) = self.bytes.get(self.pos) else {
+                return false;
+            };
+            self.pos += 1;
+            if byte == quote {
+                return true;
+            }
+            if byte == b'\\' {
+                self.skip_escape();
+            } else {
+                return false;
+            }
+        }
+        false
     }
 
     /// Skips a regex body. A real regex balances its own groups, so its
@@ -633,10 +1423,18 @@ impl Scanner<'_> {
         let mut class_base = None;
         let mut local = 0_u32;
         let mut peak = 0_u32;
+        self.guess_trail.clear();
         while let Some(&byte) = self.bytes.get(self.pos) {
-            if self.at_line_terminator() {
+            crate::cost::walk_step();
+            let state = if class_base.is_some() {
+                GuessState::REGEX_CLASS
+            } else {
+                GuessState::REGEX
+            };
+            if self.at_line_terminator() || self.guess_failed_here(state) {
                 break;
             }
+            self.guess_trail.push((self.pos, state));
             self.pos += 1;
             match byte {
                 // A regex cannot continue on the next line.
@@ -662,7 +1460,31 @@ impl Scanner<'_> {
             }
         }
         self.pos = start;
+        self.record_failed_guess();
         false
+    }
+
+    /// Whether a literal guess that failed read the byte at `pos` in `state`.
+    /// The rest of a guess depends only on its position and state, so a new
+    /// guess that reaches the same byte in the same state fails too.
+    fn guess_failed_here(&self, state: u8) -> bool {
+        self.failed_guesses
+            .get(self.pos)
+            .is_some_and(|states| states & state != 0)
+    }
+
+    /// Records the bytes in [`Scanner::guess_trail`] for the guess that
+    /// failed.
+    fn record_failed_guess(&mut self) {
+        if self.guess_trail.is_empty() {
+            return;
+        }
+        if self.failed_guesses.is_empty() {
+            self.failed_guesses = vec![0; self.bytes.len()];
+        }
+        for &(pos, state) in &self.guess_trail {
+            self.failed_guesses[pos] |= state;
+        }
     }
 
     /// Counts the `<` of the regex body `start..end` as type arguments. The
@@ -678,7 +1500,7 @@ impl Scanner<'_> {
             return;
         }
         let open = self.type_arguments.last().map_or(0, |outer| outer.level);
-        if self.regex_body {
+        if self.flags.contains(ScannerFlags::REGEX_BODY) {
             let count = body.iter().fold(0_u32, |count, &byte| {
                 count.saturating_add(u32::from(byte == b'<'))
             });
@@ -690,21 +1512,35 @@ impl Scanner<'_> {
             return;
         };
         let mut scanner = Scanner::new(text, u32::MAX, Dialect::Script);
-        scanner.regex_body = true;
+        scanner.flags = scanner.flags.with(ScannerFlags::REGEX_BODY);
+        scanner.flags = scanner
+            .flags
+            .with_value(ScannerFlags::JSX, self.flags.contains(ScannerFlags::JSX));
+        scanner.flags = scanner.flags.with_value(
+            ScannerFlags::TRACK_JSX,
+            self.flags.contains(ScannerFlags::TRACK_JSX),
+        );
+        scanner.reread_budget = u64::MAX;
         scanner.scan();
+        self.rereads = self.rereads.saturating_add(scanner.rereads);
+        if scanner.flags.contains(ScannerFlags::JSX_TAG) {
+            self.flags.insert(ScannerFlags::JSX_TAG);
+        }
         for list in &scanner.type_arguments {
             self.carry_type_arguments(base + list.depth, open.saturating_add(list.level));
         }
-        for &bracket in &scanner.expression_brackets {
-            let depth = (base + bracket).min(self.depth);
-            if self
-                .expression_brackets
-                .last()
-                .is_none_or(|&last| last < depth)
-            {
-                self.expression_brackets.push(depth);
-            }
-        }
+        carry_brackets(
+            &mut self.expression_brackets,
+            &scanner.expression_brackets,
+            base,
+            self.depth,
+        );
+        carry_brackets(
+            &mut self.parameter_lists,
+            &scanner.parameter_lists,
+            base,
+            self.depth,
+        );
         self.max_type_arguments = self
             .max_type_arguments
             .max(open.saturating_add(scanner.max_type_arguments));
@@ -723,30 +1559,47 @@ impl Scanner<'_> {
             level = level.max(last.level);
             self.type_arguments.pop();
         }
-        self.type_arguments.push(TypeArguments { depth, level });
-        self.max_type_arguments = self.max_type_arguments.max(level);
+        self.push_type_arguments(depth, level);
     }
 
     /// Skips template text up to the closing backtick or the next `${`,
     /// which opens one nesting level.
     fn skip_template_text(&mut self) {
-        while let Some(&byte) = self.bytes.get(self.pos) {
+        while self.pos < self.bytes.len() {
+            let Some(offset) = memchr::memchr3(b'`', b'\\', b'$', &self.bytes[self.pos..]) else {
+                self.pos = self.bytes.len();
+                return;
+            };
+            self.pos += offset;
+            let byte = self.bytes[self.pos];
             self.pos += 1;
             match byte {
                 b'\\' => self.skip_escape(),
                 b'`' => {
-                    self.regex_allowed = false;
+                    self.flags = self.flags.without(ScannerFlags::REGEX_ALLOWED);
                     return;
                 }
                 b'$' if self.bytes.get(self.pos) == Some(&b'{') => {
                     self.pos += 1;
                     self.open();
                     self.templates.push(self.depth);
-                    self.regex_allowed = true;
+                    self.flags = self.flags.with(ScannerFlags::REGEX_ALLOWED);
                     return;
                 }
                 _ => {}
             }
+        }
+    }
+}
+
+/// Keeps the brackets that stay open at the end of a regex body open after
+/// it. A body bracket at `depth` from `base` is open at `base + depth`, at
+/// most the running `depth`. The entries of `open` stay in depth order.
+fn carry_brackets(open: &mut Vec<u32>, body: &[u32], base: u32, depth: u32) {
+    for &bracket in body {
+        let bracket = (base + bracket).min(depth);
+        if open.last().is_none_or(|&last| last < bracket) {
+            open.push(bracket);
         }
     }
 }
@@ -787,7 +1640,7 @@ impl Scanner<'_> {
     fn may_start_regex(&self) -> bool {
         let jsx_tag = self.pos >= 2 && self.bytes[self.pos - 2] == b'<'
             || self.bytes.get(self.pos) == Some(&b'>');
-        !jsx_tag && (self.regex_allowed || self.after_keyword())
+        !jsx_tag && (self.flags.contains(ScannerFlags::REGEX_ALLOWED) || self.after_keyword())
     }
 
     /// Whether an ECMAScript line terminator starts at `pos`: LF, CR, U+2028
@@ -814,17 +1667,54 @@ impl Scanner<'_> {
         self.pos += self.line_terminator_len().max(1);
     }
 
+    /// Skips a CSS escape after the `\` at `pos - 1`. A hex escape such as
+    /// `\a` takes up to six hex digits and one whitespace after them, so a
+    /// newline there does not end a string.
+    fn skip_style_escape(&mut self) {
+        let digits = self.bytes[self.pos..]
+            .iter()
+            .take(MAX_HEX_ESCAPE_DIGITS)
+            .take_while(|byte| byte.is_ascii_hexdigit())
+            .count();
+        if digits == 0 {
+            self.skip_escape();
+            return;
+        }
+        self.pos += digits;
+        self.pos += match self.bytes.get(self.pos..) {
+            Some([b'\r', b'\n', ..]) => 2,
+            Some([b' ' | b'\t' | b'\n' | b'\r' | 0x0C, ..]) => 1,
+            _ => 0,
+        };
+    }
+
     /// Whether the word before the `/` at `pos - 1` is a keyword that a regex
     /// literal can follow.
     fn after_keyword(&self) -> bool {
-        let before = &self.bytes[..self.pos - 1];
-        let before = before.trim_ascii_end();
+        REGEX_KEYWORDS.contains(&self.word_before(self.pos - 1).0)
+    }
+
+    /// The identifier that ends before `end`, after optional whitespace, and
+    /// its start offset. The word is empty when no identifier ends there.
+    fn word_before(&self, end: usize) -> (&[u8], usize) {
+        let before = self.bytes[..end].trim_ascii_end();
         let start = before
             .iter()
-            .rposition(|byte| !(byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'$')))
+            .rposition(|&byte| !is_identifier_byte(byte))
             .map_or(0, |index| index + 1);
-        REGEX_KEYWORDS.contains(&&before[start..])
+        (&before[start..], start)
     }
+}
+
+/// Whether `byte` can be part of a JavaScript identifier. A byte of a
+/// non-ASCII character counts, so a word is never cut inside one.
+const fn is_identifier_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'$') || byte >= 0x80
+}
+
+/// Whether `byte` can start a JavaScript identifier or a JSX tag name.
+const fn is_identifier_start(byte: u8) -> bool {
+    byte.is_ascii_alphabetic() || matches!(byte, b'_' | b'$') || byte >= 0x80
 }
 
 /// Whether a `/` after `byte` starts a regex literal. After an identifier,
@@ -834,222 +1724,5 @@ const fn starts_expression(byte: u8) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn depth_of(source: &str) -> u32 {
-        max_depth(source, u32::MAX, Dialect::Script)
-    }
-
-    fn style_depth_of(source: &str) -> u32 {
-        max_depth(source, u32::MAX, Dialect::Style)
-    }
-
-    #[test]
-    fn style_sources_skip_strings_and_block_comments_only() {
-        assert_eq!(style_depth_of(".a{content:\"(((\"}/* [[[ */"), 1);
-        assert_eq!(
-            style_depth_of(".b{background:url(//cdn.example.com/a.png)}.c{a:b(c(d))}"),
-            3
-        );
-        assert_eq!(style_depth_of(".d{width:calc(100%/3)}"), 2);
-        assert_eq!(
-            style_depth_of(".e::before{content:'it\\'s'}.f{g:h((i))}"),
-            3
-        );
-        // A CSS escape is not a quote, and an unquoted url() body is raw text.
-        assert_eq!(style_depth_of(".g\\\"{a:b((c))}"), 3);
-        assert_eq!(style_depth_of(".h{a:url(/*x.png)}.i{a:b((c))}"), 3);
-        assert_eq!(style_depth_of(".j{a:url(it's.png)}.k{a:b((c))}"), 3);
-        assert_eq!(style_depth_of(".l{a:URL( \"(((\" )}"), 2);
-        assert_eq!(style_depth_of(".m{a:myurl(((b)))}"), 4);
-        // A url() body still counts its brackets, so a misread url( hides
-        // nothing.
-        assert_eq!(style_depth_of("#url({{{{"), 5);
-        assert_eq!(style_depth_of(".n{a:\"x\u{c}((((1"), 5);
-    }
-
-    fn color_depth_of(source: &str) -> usize {
-        scan_depth(source, u32::MAX, Dialect::Style).max_colors
-    }
-
-    #[test]
-    fn counts_nested_color_functions() {
-        assert_eq!(color_depth_of(".a{color:red}"), 0);
-        assert_eq!(
-            color_depth_of(".a{color:color-mix(in srgb, LIGHT-DARK(rgb(0 0 0), red), red)}"),
-            3
-        );
-        // Sibling functions and plain brackets do not add depth.
-        assert_eq!(color_depth_of(".a{x:rgb(1 2 3) hsl(1 2% 3%) calc((1))}"), 1);
-        assert_eq!(color_depth_of(".a{x:rgb(var(--a, hsl(1 2% 3%)))}"), 2);
-        // A longer name, a string and a comment are not color functions.
-        assert_eq!(color_depth_of(".a{x:myrgb(no-hsl(1))}"), 0);
-        assert_eq!(color_depth_of(".a{content:\"rgb(rgb(\"}/* hsl(hsl( */"), 0);
-        // An unclosed color function stays open.
-        assert_eq!(color_depth_of(".a{x:light-dark(((light-dark(}"), 2);
-    }
-
-    #[test]
-    fn an_escaped_function_name_counts_as_a_color_function() {
-        assert_eq!(color_depth_of(".a{x:r\\67 b(r\\gb(\\72\tgb(1)))}"), 3);
-        assert_eq!(color_depth_of(".a{x:f\\(1)}"), 0);
-        // CSS reads `\r\n` after a hex escape as one whitespace.
-        assert_eq!(color_depth_of(".a{x:r\\67\r\nb(r\\67\r\nb(1))}"), 2);
-    }
-
-    /// An escape before `url` makes a longer name such as `aurl`, a plain
-    /// function whose body lightningcss parses. Its color functions count.
-    #[test]
-    fn an_escaped_name_that_ends_in_url_is_not_a_url() {
-        let nested = "rgb(".repeat(3);
-        for prefix in ["a\\", "\\61 ", "\\61\r\n", "\\61\t"] {
-            let source = format!(".a{{x:{prefix}url({nested}");
-            // The escaped name itself can also spell a color function.
-            assert!(color_depth_of(&source) >= 3, "{prefix:?}");
-        }
-        assert_eq!(color_depth_of(".a{x:url(rgb(rgb(}"), 0);
-    }
-
-    #[test]
-    fn color_function_depth_at_the_cap_is_allowed() {
-        let at_limit = format!(".a{{x:{}", "rgb(".repeat(MAX_COLOR_FUNCTION_DEPTH));
-        assert!(parse_style_bounded(&at_limit, || ()).is_some());
-        assert!(parse_style_bounded(&format!("{at_limit}hsl("), || ()).is_none());
-    }
-
-    #[test]
-    fn counts_code_brackets_only() {
-        assert_eq!(depth_of("f(a[b{c}])"), 3);
-        assert_eq!(
-            depth_of("'((('; \"[[[\"; `{{{`; /\\(\\(/; // (((\n/* ((( */"),
-            0
-        );
-        assert_eq!(depth_of("`a${b(`c${d}`)}`"), 3);
-        assert_eq!(depth_of("a / (b) / c"), 1);
-        assert_eq!(depth_of("x = /[/(]/ + (1)"), 2);
-        assert_eq!(depth_of("return /[(]/.test(a)"), 2);
-    }
-
-    #[test]
-    fn misread_literals_do_not_hide_brackets() {
-        assert_eq!(depth_of("x = i++ / (((1"), 3);
-        assert_eq!(depth_of("x = i++ / (((1 / 2)))"), 3);
-        assert_eq!(depth_of("<p>it's {{{a}}}</p>"), 3);
-        let lines = "x = i++ / ((1 / 2\n".repeat(500);
-        assert_eq!(depth_of(&lines), 1000);
-        for terminator in ["\r", "\u{2028}", "\u{2029}"] {
-            assert_eq!(depth_of(&format!("// a{terminator}(((1")), 3);
-            assert_eq!(depth_of(&format!("x = i++ / a{terminator}(((1")), 3);
-        }
-        assert_eq!(depth_of("'a\rb' + (((1"), 3);
-        assert_eq!(depth_of("((('a\\\r\n)))' + (((1"), 6);
-        assert_eq!(depth_of("((('a\\\u{2028})))' + (((1"), 6);
-        assert_eq!(depth_of("x = i++ /a\\\n(((1 /"), 3);
-    }
-
-    #[test]
-    fn regex_character_classes_do_not_accumulate() {
-        let regex = format!("x = /{}/;\n", "[a-z(][^)]".repeat(2000));
-        assert_eq!(depth_of(&regex), 2);
-    }
-
-    #[test]
-    fn compact_jsx_closers_keep_the_depth_balanced() {
-        let line = "<ul>{xs.map(i => (<li>{i}</li>))}</ul>\n{xs.map(i => <Item {...i} />)}\n";
-        assert_eq!(depth_of(line), 4);
-        assert_eq!(depth_of(&line.repeat(2000)), 4);
-    }
-
-    fn type_argument_nesting_of(source: &str) -> u32 {
-        scan_nesting(source, Dialect::Script).type_arguments
-    }
-
-    #[test]
-    fn type_argument_nesting_counts_open_lists_behind_expression_brackets() {
-        assert_eq!(type_argument_nesting_of(&"t<{[".repeat(5)), 5);
-        assert_eq!(type_argument_nesting_of(&"t<({[".repeat(5)), 5);
-        // A `<` at the same depth replaces the open one.
-        assert_eq!(type_argument_nesting_of("f(a<b, c<d, e<(g<h))"), 2);
-        // `&&`, `||`, `??` and `=` cannot appear in a type, so they end the
-        // open list.
-        assert_eq!(
-            type_argument_nesting_of("a < b && f(c < d || g(e < f ?? h(i = j < k)))"),
-            1
-        );
-        // An object type holds no expression, so it adds no level.
-        assert_eq!(
-            type_argument_nesting_of(
-                "useQuery<{ data: Array<{ id: string; tags: Map<string, Set<number>> }> }>()"
-            ),
-            1
-        );
-        assert_eq!(
-            type_argument_nesting_of(&format!("{}x{}", "Z<{ a: ".repeat(40), " }>".repeat(40))),
-            1
-        );
-        // `>`, `;` and closing brackets end a list. `=>`, `<=` and `<<=` do
-        // not open or end one.
-        assert_eq!(
-            type_argument_nesting_of(
-                "for (let i = 0; i < n; i++) { if (x[i] <= y) { f(() => a <<= b) } }"
-            ),
-            1
-        );
-        assert_eq!(
-            type_argument_nesting_of("<ul>{xs.map(i => <li key={i}>{i < 2}</li>)}</ul>"),
-            1
-        );
-        // Stylesheets have no type arguments.
-        assert_eq!(
-            scan_nesting(&"a>{[".repeat(40), Dialect::Style).type_arguments,
-            0
-        );
-    }
-
-    #[test]
-    fn type_argument_nesting_at_the_cap_is_allowed() {
-        let at_limit = "t<{[".repeat(MAX_TYPE_ARGUMENT_NESTING as usize);
-        assert!(!exceeds_nesting_limit(&at_limit));
-        assert!(exceeds_nesting_limit(&format!("{at_limit}t<")));
-    }
-
-    /// After `{}` the scanner reads `/` as the start of a regex, but the
-    /// parser can read it as a division. The `<` in such a body must still
-    /// count.
-    #[test]
-    fn type_arguments_in_a_guessed_regex_body_count() {
-        let nested = "t<{[".repeat(MAX_TYPE_ARGUMENT_NESTING as usize + 2);
-        let close = "]".repeat(MAX_TYPE_ARGUMENT_NESTING as usize + 2);
-        assert!(exceeds_nesting_limit(&format!(
-            "x = {{}} / {nested}{close}/ 1"
-        )));
-        assert!(!exceeds_nesting_limit("const re = /<a<b<c>/; f(re)"));
-    }
-
-    /// The type-argument lists that stay open at the end of a guessed regex
-    /// body stay open after its `/`, as in the parse of a division.
-    #[test]
-    fn open_type_arguments_of_a_guessed_regex_body_stay_open() {
-        let half = MAX_TYPE_ARGUMENT_NESTING as usize / 2 + 1;
-        let body = format!("{}]", "t<{[".repeat(half));
-        let after = "t<{[".repeat(half);
-        assert!(exceeds_nesting_limit(&format!(
-            "x = {{}} / {body}/ {after}"
-        )));
-        // A regex class can hold a further guessed regex after an escaped
-        // `\]`, which ends the class bracket only in code. That regex body
-        // carries its open lists too.
-        let inner = format!("[\\] {{}} / {}/ ]", "t<".repeat(half));
-        assert!(exceeds_nesting_limit(&format!(
-            "x = {{}} / {inner}/ {after}"
-        )));
-    }
-
-    #[test]
-    fn depth_at_the_cap_is_allowed() {
-        let at_limit = "[".repeat(MAX_NESTING_DEPTH as usize);
-        assert!(!exceeds_nesting_limit(&at_limit));
-        assert!(exceeds_nesting_limit(&format!("{at_limit}[")));
-    }
-}
+#[path = "nesting_tests.rs"]
+mod tests;

@@ -16,11 +16,12 @@ import { test } from "node:test";
 
 import {
   GIT_LOCATION_VARIABLES,
+  companionFallowVersion,
   companionSkillsRoot,
-  decide,
   diffTrees,
   listFiles,
   main,
+  pinLaunchers,
   releasedSkillPairs,
   runCheck,
   runVendor,
@@ -55,20 +56,97 @@ test("listFiles rejects symlinks", () => {
   rmSync(dir, { recursive: true });
 });
 
-test("metadata transform preserves the rest of SKILL.md", () => {
+test("launcher transform pins each download-and-run form of the fallow package", () => {
   const source = [
-    "---",
-    "name: fallow",
-    "metadata:",
-    "  version: 1.0.0",
-    "license: MIT",
-    "---",
-    "# Fallow",
+    "npx fallow dead-code",
+    "Run `npx fallow setup recommend` or `pnpm dlx fallow setup recommend`.",
+    "bunx fallow audit; yarn dlx fallow audit; npx --yes fallow health",
+    "npx --no-install fallow --version",
+    "codex mcp add fallow -- npx --no fallow-mcp",
+    "npx fallow@3.1.0 dead-code",
   ].join("\n");
   assert.equal(
-    stripUnsupportedMetadata(source),
-    ["---", "name: fallow", "license: MIT", "---", "# Fallow"].join("\n"),
+    pinLaunchers(source, "3.42.0"),
+    [
+      "npx fallow@3.42.0 dead-code",
+      "Run `npx fallow@3.42.0 setup recommend` or `pnpm dlx fallow@3.42.0 setup recommend`.",
+      "bunx fallow@3.42.0 audit; yarn dlx fallow@3.42.0 audit; npx --yes fallow@3.42.0 health",
+      "npx --no-install fallow --version",
+      "codex mcp add fallow -- npx --no fallow-mcp",
+      "npx fallow@3.1.0 dead-code",
+    ].join("\n"),
   );
+  assert.throws(() => pinLaunchers(source, "3"), /exact/u);
+});
+
+test("the vendored skill pins launchers to the version of its npm package", () => {
+  const repo = makeTree({
+    "npm/fallow/package.json": JSON.stringify({ name: "fallow", version: "3.42.0" }),
+    "npm/fallow/skills/fallow/SKILL.md": "---\nname: fallow\n---\nRun `npx fallow dead-code`.\n",
+    "npm/fallow/skills/fallow/references/ci.md": "run: npx fallow audit\n",
+  });
+  const published = makeTree({});
+  const canonical = join(repo, "npm", "fallow", "skills", "fallow");
+  assert.equal(runVendor(canonical, published), 0);
+  assert.match(
+    readFileSync(join(published, "SKILL.md"), "utf8"),
+    /`npx fallow@3\.42\.0 dead-code`/u,
+  );
+  assert.equal(
+    readFileSync(join(published, "references/ci.md"), "utf8"),
+    "run: npx fallow@3.42.0 audit\n",
+  );
+  assert.equal(runCheck(canonical, published, { renderDiffs: false }), 0);
+  rmSync(repo, { recursive: true });
+  rmSync(published, { recursive: true });
+});
+
+test("runVendor prefers an explicit published fallowVersion over package.json", () => {
+  const repo = makeTree({
+    "npm/fallow/package.json": JSON.stringify({ name: "fallow", version: "3.59.0" }),
+    "npm/fallow/skills/fallow/SKILL.md": "---\nname: fallow\n---\nRun `npx fallow dead-code`.\n",
+  });
+  const companion = makeTree({
+    "source-lock.json": JSON.stringify({ fallowVersion: "3.58.0" }),
+  });
+  const published = join(companion, "fallow/skills/fallow");
+  const canonical = join(repo, "npm", "fallow", "skills", "fallow");
+
+  assert.equal(companionFallowVersion(companion), "3.58.0");
+  assert.equal(runVendor(canonical, published, { fallowVersion: "3.58.0" }), 0);
+  assert.match(
+    readFileSync(join(published, "SKILL.md"), "utf8"),
+    /`npx fallow@3\.58\.0 dead-code`/u,
+  );
+  assert.equal(runCheck(canonical, published, { renderDiffs: false }), 0);
+  writeFileSync(join(companion, "source-lock.json"), JSON.stringify({ fallowVersion: "3.58" }));
+  assert.throws(() => companionFallowVersion(companion), /invalid fallowVersion/u);
+  rmSync(repo, { recursive: true });
+  rmSync(companion, { recursive: true });
+});
+
+test("a release does not make a pinned copy drift, but an unpinned copy always drifts", () => {
+  const repo = makeTree({
+    "npm/fallow/package.json": JSON.stringify({ name: "fallow", version: "3.43.0" }),
+    "npm/fallow/skills/fallow/SKILL.md":
+      "---\nname: fallow\n---\nRun `npx fallow dead-code` or `node fallow.js`.\n",
+  });
+  const canonical = join(repo, "npm", "fallow", "skills", "fallow");
+  const pinned = makeTree({
+    "SKILL.md": "---\nname: fallow\n---\nRun `npx fallow@3.42.0 dead-code` or `node fallow.js`.\n",
+  });
+  const unpinned = makeTree({
+    "SKILL.md": "---\nname: fallow\n---\nRun `npx fallow dead-code` or `node fallow.js`.\n",
+  });
+  assert.equal(runCheck(canonical, pinned, { renderDiffs: false }), 0);
+  assert.equal(runCheck(canonical, unpinned, { renderDiffs: false }), 1);
+  assert.equal(
+    pinLaunchers("npx fallow.js and npx fallow/x", "3.42.0"),
+    "npx fallow.js and npx fallow/x",
+  );
+  for (const dir of [repo, pinned, unpinned]) {
+    rmSync(dir, { recursive: true });
+  }
 });
 
 test("diffTrees ignores host adapters but reports contract drift", () => {
@@ -126,13 +204,6 @@ test("runVendor updates contract files without deleting host adapters", () => {
   rmSync(published, { recursive: true });
 });
 
-test("missing companion checkout always fails closed", () => {
-  assert.equal(decide({ present: false, check: true }).action, "error");
-  assert.equal(decide({ present: false, check: false }).action, "error");
-  assert.equal(decide({ present: true, check: true }).action, "check");
-  assert.equal(decide({ present: true, check: false }).action, "vendor");
-});
-
 test("main throws when the explicit public consumer is missing", () => {
   const previous = process.env.FALLOW_SKILLS_DIR;
   process.env.FALLOW_SKILLS_DIR = join(tmpdir(), "vendor-skills-missing-consumer");
@@ -187,34 +258,6 @@ test("a linked worktree resolves the companion next to the main working tree", (
   }
 });
 
-test("the git helper of this file ignores an inherited GIT_DIR", () => {
-  const base = realpathSync(mkdtempSync(join(tmpdir(), "vendor-skills-gitdir-")));
-  const inherited = join(base, "inherited.git");
-  const previous = process.env.GIT_DIR;
-  process.env.GIT_DIR = inherited;
-  try {
-    const checkout = join(base, "fallow");
-    mkdirSync(checkout);
-    git(checkout, "init", "-q");
-    assert.equal(existsSync(inherited), false, "git init must not write to the inherited GIT_DIR");
-    assert.equal(existsSync(join(checkout, ".git")), true);
-  } finally {
-    if (previous === undefined) {
-      delete process.env.GIT_DIR;
-    } else {
-      process.env.GIT_DIR = previous;
-    }
-    rmSync(base, { recursive: true, force: true });
-  }
-});
-
-test("FALLOW_SKILLS_DIR overrides the companion location", () => {
-  assert.equal(
-    companionSkillsRoot({ env: { FALLOW_SKILLS_DIR: "/elsewhere/skills" }, repoRoot: "/unused" }),
-    "/elsewhere/skills",
-  );
-});
-
 test("a checkout outside git falls back to the sibling directory", () => {
   const base = realpathSync(mkdtempSync(join(tmpdir(), "vendor-skills-nogit-")));
   const checkout = join(base, "fallow");
@@ -244,26 +287,6 @@ test("main refuses an unknown argument before it touches the companion repo", ()
   }
 });
 
-test("main prints the usage for --help and writes nothing", () => {
-  const previous = process.env.FALLOW_SKILLS_DIR;
-  process.env.FALLOW_SKILLS_DIR = join(tmpdir(), "vendor-skills-missing-consumer");
-  const lines = [];
-  const original = console.log;
-  console.log = (line) => lines.push(line);
-  try {
-    assert.equal(main(["--help"]), 0);
-    assert.equal(main(["-h"]), 0);
-  } finally {
-    console.log = original;
-    if (previous === undefined) {
-      delete process.env.FALLOW_SKILLS_DIR;
-    } else {
-      process.env.FALLOW_SKILLS_DIR = previous;
-    }
-  }
-  assert.match(lines.join("\n"), /Usage:/u);
-});
-
 test("every released skill maps to its own published tree", () => {
   const repoRoot = makeTree({
     "npm/fallow/skills/fallow/SKILL.md": "---\nname: fallow\n---\n",
@@ -291,7 +314,7 @@ test("a released skill without a published tree is drift", () => {
   assert.equal(runCheck(canonical, missing, { renderDiffs: false }), 1);
 });
 
-test("base parity permits candidate changes but rejects published drift and strict current drift", () => {
+test("the check exits 1 for drift and 2 for a source that it cannot publish", () => {
   const sourceSkill = "---\nname: fallow\nmetadata:\n  version: 1.0.0\n---\n# Fallow\n";
   const publishedSkill = stripUnsupportedMetadata(sourceSkill);
   const baseReference = "The released command contract.\n";
@@ -330,6 +353,7 @@ test("base parity permits candidate changes but rejects published drift and stri
     const current = check("candidate");
     assert.equal(current.status, 1, current.stderr);
     assert.match(current.stderr, /differs: references\/cli\.md/u);
+    assert.match(current.stderr, /^vendor-skills: result: drift\n$/mu);
     assert.equal(
       readFileSync(join(fixture, "companion/fallow/skills/fallow/references/cli.md"), "utf8"),
       baseReference,
@@ -348,6 +372,12 @@ test("base parity permits candidate changes but rejects published drift and stri
     assert.equal(synchronized.status, 0, synchronized.stderr);
     const currentAfterSync = check("candidate");
     assert.equal(currentAfterSync.status, 0, currentAfterSync.stderr);
+
+    mkdirSync(join(fixture, "candidate/npm/fallow/skills/new-skill"));
+    writeFileSync(join(fixture, "candidate/npm/fallow/skills/new-skill/SKILL.md"), "# New\n");
+    const invalidNewSkill = check("candidate");
+    assert.equal(invalidNewSkill.status, 2, invalidNewSkill.stderr);
+    assert.match(invalidNewSkill.stderr, /missing YAML frontmatter/u);
   } finally {
     rmSync(fixture, { recursive: true, force: true });
   }

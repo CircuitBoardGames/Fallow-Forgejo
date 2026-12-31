@@ -18,15 +18,24 @@ use serde_json::Value;
 use fallow_config::{ResolvedConfig, WorkspaceInfo};
 use fallow_output::HealthReport;
 use fallow_types::discover::DiscoveredFile;
-use fallow_types::duplicates::{CloneInstance, DuplicationReport};
+use fallow_types::duplication::{CloneInstance, DuplicationReport};
 use fallow_types::extract::{FunctionComplexity, ModuleInfo};
 use fallow_types::results::{AnalysisResults, FeatureFlag, SecurityFinding};
 
 use crate::module_graph::RetainedModuleGraph;
 
+#[path = "viz_dependency_findings.rs"]
+mod dependency_findings;
 #[path = "viz_files.rs"]
 mod files;
+#[path = "viz_framework_findings.rs"]
+mod framework_findings;
+#[path = "viz_path_keys.rs"]
+mod path_keys;
+use dependency_findings::build_dependencies;
 use files::build_files;
+use framework_findings::build_framework_findings;
+use path_keys::{is_path_collection_key, is_path_key};
 
 /// A file counts as a complexity hotspot at or above this cyclomatic score.
 const HOTSPOT_CYCLOMATIC_FLOOR: u16 = 10;
@@ -112,7 +121,7 @@ pub struct VizData {
     pub violations: Vec<VizViolation>,
     /// Architecture findings that do not fit the legacy graph overlays alone.
     pub architecture: VizFindingAnalysis,
-    /// Dependency and public-API findings, excluding unused dependencies.
+    /// Dependency and public-API findings, including unused package entries.
     pub dependencies: VizFindingAnalysis,
     /// Real health scoring and hotspot data from the shared analysis session.
     pub health: VizHealthData,
@@ -221,14 +230,14 @@ pub struct VizFinding {
 
 /// One stable scalar fact from an analyzer-specific record.
 #[derive(Serialize)]
-pub struct VizFindingFact {
+struct VizFindingFact {
     label: String,
     value: String,
 }
 
 /// One stable action projected from an analyzer-specific record.
 #[derive(Serialize)]
-pub struct VizFindingAction {
+struct VizFindingAction {
     label: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     kind: Option<String>,
@@ -383,7 +392,7 @@ pub struct VizStylingData {
 
 /// One hop in a static security trace.
 #[derive(Serialize)]
-pub struct VizSecurityTraceHop {
+struct VizSecurityTraceHop {
     #[serde(skip_serializing_if = "Option::is_none")]
     file: Option<u32>,
     path: String,
@@ -394,7 +403,7 @@ pub struct VizSecurityTraceHop {
 
 /// One endpoint in a typed Security taint flow.
 #[derive(Serialize)]
-pub struct VizSecurityEndpoint {
+struct VizSecurityEndpoint {
     #[serde(skip_serializing_if = "Option::is_none")]
     file: Option<u32>,
     path: String,
@@ -404,7 +413,7 @@ pub struct VizSecurityEndpoint {
 
 /// Typed source-to-sink flow summary.
 #[derive(Serialize)]
-pub struct VizSecurityTaintFlow {
+struct VizSecurityTaintFlow {
     source: VizSecurityEndpoint,
     sink: VizSecurityEndpoint,
     intra_module: bool,
@@ -663,7 +672,7 @@ pub struct VizCloneGroup {
 
 /// One location of a duplicated block.
 #[derive(Serialize)]
-pub struct VizCloneInstance {
+struct VizCloneInstance {
     /// File index into `VizData.files`.
     file: u32,
     /// 1-based start line.
@@ -1195,40 +1204,6 @@ fn relativize_keyed_paths(value: &mut Value, root: &Path, is_path: bool) {
     }
 }
 
-fn is_path_key(key: &str) -> bool {
-    matches!(
-        key,
-        "path"
-            | "file"
-            | "from_path"
-            | "to_path"
-            | "consumer_path"
-            | "source_path"
-            | "definition_path"
-            | "template_path"
-            | "inherited_from"
-            | "reachable_via"
-            | "new_path"
-            | "old_path"
-            | "cycle_path"
-            | "docs_path"
-            | "meta_docs_path"
-            | "full_report_path"
-    )
-}
-
-fn is_path_collection_key(key: &str) -> bool {
-    matches!(
-        key,
-        "files"
-            | "paths"
-            | "conflicting_paths"
-            | "used_in_workspaces"
-            | "hardcoded_consumers"
-            | "hot_paths"
-    )
-}
-
 fn serialized_label<T: Serialize>(value: &T) -> String {
     serde_json::to_value(value)
         .ok()
@@ -1309,89 +1284,6 @@ fn build_architecture(
     analysis_from_records(findings, total_findings, violation_count, "violations")
 }
 
-fn build_dependencies(
-    results: &AnalysisResults,
-    index: &FileIndex<'_>,
-    root: &Path,
-) -> VizFindingAnalysis {
-    let mut findings = Vec::new();
-    let mut count = 0;
-    macro_rules! add {
-        ($field:ident, $kind:literal, $title:literal) => {
-            count += results.$field.len();
-            push_findings(&mut findings, $kind, $title, &results.$field, root, index);
-        };
-    }
-    add!(unresolved_imports, "unresolved-import", "Unresolved import");
-    add!(
-        unlisted_dependencies,
-        "unlisted-dependency",
-        "Unlisted dependency"
-    );
-    add!(unlisted_binaries, "unlisted-binary", "Unlisted binary");
-    add!(
-        type_only_dependencies,
-        "type-only-dependency",
-        "Type-only dependency"
-    );
-    add!(
-        test_only_dependencies,
-        "test-only-dependency",
-        "Test-only dependency"
-    );
-    add!(
-        dev_dependencies_in_production,
-        "dev-dependency-in-production",
-        "Development dependency used in production"
-    );
-    add!(
-        duplicate_exports,
-        "duplicate-export",
-        "Duplicate public export"
-    );
-    add!(
-        duplicate_export_aliases,
-        "duplicate-export-alias",
-        "Binding exported under several names"
-    );
-    add!(
-        private_type_leaks,
-        "private-type-leak",
-        "Private type leaked by public API"
-    );
-    add!(
-        deprecated_exports_in_use,
-        "deprecated-export-in-use",
-        "Deprecated export still in use"
-    );
-    add!(
-        unused_catalog_entries,
-        "unused-catalog-entry",
-        "Unused catalog entry"
-    );
-    add!(
-        empty_catalog_groups,
-        "empty-catalog-group",
-        "Empty catalog group"
-    );
-    add!(
-        unresolved_catalog_references,
-        "unresolved-catalog-reference",
-        "Unresolved catalog reference"
-    );
-    add!(
-        unused_dependency_overrides,
-        "unused-dependency-override",
-        "Unused dependency override"
-    );
-    add!(
-        misconfigured_dependency_overrides,
-        "misconfigured-dependency-override",
-        "Misconfigured dependency override"
-    );
-    analysis_from_records(findings, count, count, "findings")
-}
-
 fn build_frameworks(
     results: &AnalysisResults,
     index: &FileIndex<'_>,
@@ -1445,108 +1337,6 @@ fn push_effect_findings(
     results.unused_effect_layers.len()
         + results.unused_tagged_errors.len()
         + results.unproduced_catch_tags.len()
-}
-
-fn build_framework_findings(
-    results: &AnalysisResults,
-    index: &FileIndex<'_>,
-    root: &Path,
-) -> VizFindingAnalysis {
-    let mut findings = Vec::new();
-    let mut count = 0;
-    macro_rules! add {
-        ($field:ident, $kind:literal, $title:literal) => {
-            count += results.$field.len();
-            push_findings(&mut findings, $kind, $title, &results.$field, root, index);
-        };
-    }
-    add!(
-        invalid_client_exports,
-        "invalid-client-export",
-        "Invalid client export"
-    );
-    add!(
-        mixed_client_server_barrels,
-        "mixed-client-server-barrel",
-        "Mixed client/server barrel"
-    );
-    add!(
-        misplaced_directives,
-        "misplaced-directive",
-        "Misplaced framework directive"
-    );
-    add!(
-        unprovided_injects,
-        "unprovided-inject",
-        "Injected value is never provided"
-    );
-    add!(
-        unrendered_components,
-        "unrendered-component",
-        "Component is never rendered"
-    );
-    add!(route_collisions, "route-collision", "Route collision");
-    add!(
-        dynamic_segment_name_conflicts,
-        "dynamic-segment-conflict",
-        "Dynamic segment conflict"
-    );
-    add!(
-        unused_component_props,
-        "unused-component-prop",
-        "Unused component prop"
-    );
-    add!(
-        absent_component_props,
-        "absent-component-prop",
-        "Optional prop review candidate"
-    );
-    add!(
-        unused_component_emits,
-        "unused-component-emit",
-        "Unused component event"
-    );
-    add!(
-        unused_component_inputs,
-        "unused-component-input",
-        "Unused component input"
-    );
-    add!(
-        unused_component_outputs,
-        "unused-component-output",
-        "Unused component output"
-    );
-    add!(
-        unused_svelte_events,
-        "unused-svelte-event",
-        "Unused Svelte event"
-    );
-    count += push_effect_findings(&mut findings, results, index, root);
-    add!(
-        unused_server_actions,
-        "unused-server-action",
-        "Unused server action"
-    );
-    add!(
-        unused_load_data_keys,
-        "unused-load-data-key",
-        "Unused load-data key"
-    );
-    add!(prop_drilling_chains, "prop-drilling", "Prop-drilling chain");
-    add!(thin_wrappers, "thin-wrapper", "Thin component wrapper");
-    add!(
-        duplicate_prop_shapes,
-        "duplicate-prop-shape",
-        "Duplicate prop shape"
-    );
-    let mut analysis = analysis_from_records(findings, count, count, "findings");
-    if results.unused_load_data_keys_global_abstain {
-        analysis.availability.reason = Some(
-            "Load-data-key analysis abstained because whole-object page data usage was detected"
-                .to_string(),
-        );
-    }
-    analysis
 }
 
 fn build_feature_flags(
@@ -2241,11 +2031,8 @@ fn build_clones(
                 inst.end_line.saturating_sub(inst.start_line) + 1;
         }
 
-        let (preview, highlight_start, highlight_lines) = group
-            .instances
-            .first()
-            .map(build_clone_preview)
-            .unwrap_or_default();
+        let (preview, highlight_start, highlight_lines) =
+            group.instances.first().map_or_default(build_clone_preview);
 
         clones.push(VizCloneGroup {
             lines: group.line_count,
@@ -2446,7 +2233,7 @@ fn build_violations(
 fn build_edges(graph: &RetainedModuleGraph, index: &FileIndex<'_>) -> Vec<[u32; 3]> {
     let graph = graph.as_graph();
     let mut edges = Vec::with_capacity(graph.edge_count());
-    for node in &graph.modules {
+    for node in graph.modules() {
         let Some(source) = index.index_of_file_id(node.file_id.0) else {
             continue;
         };

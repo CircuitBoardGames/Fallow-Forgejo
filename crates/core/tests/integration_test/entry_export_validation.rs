@@ -1,10 +1,11 @@
 use super::common::{create_config, fixture_path};
+use fallow_config::ResolvedConfigFlags;
 
 #[test]
 fn entry_exports_skipped_by_default() {
     let root = fixture_path("entry-export-validation");
     let config = create_config(root);
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    let results = crate::run(&config).expect("analysis should succeed");
 
     let unused_export_names: Vec<&str> = results
         .unused_exports
@@ -26,8 +27,10 @@ fn entry_exports_skipped_by_default() {
 fn entry_exports_detected_when_include_entry_exports_enabled() {
     let root = fixture_path("entry-export-validation");
     let mut config = create_config(root);
-    config.include_entry_exports = true;
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    config.runtime = config
+        .runtime
+        .with(ResolvedConfigFlags::INCLUDE_ENTRY_EXPORTS);
+    let results = crate::run(&config).expect("analysis should succeed");
 
     let unused_export_names: Vec<&str> = results
         .unused_exports
@@ -65,7 +68,7 @@ fn entry_exports_detected_via_config_file_include_entry_exports() {
         true,
         None,
     );
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    let results = crate::run(&config).expect("analysis should succeed");
 
     let unused_export_names: Vec<&str> = results
         .unused_exports
@@ -91,8 +94,10 @@ fn entry_exports_detected_via_config_file_include_entry_exports() {
 fn vitest_config_default_export_is_framework_used_with_include_entry_exports() {
     let root = fixture_path("vitest-include-entry-exports-workspace");
     let mut config = create_config(root);
-    config.include_entry_exports = true;
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    config.runtime = config
+        .runtime
+        .with(ResolvedConfigFlags::INCLUDE_ENTRY_EXPORTS);
+    let results = crate::run(&config).expect("analysis should succeed");
 
     let unused_exports: Vec<(String, String)> = results
         .unused_exports
@@ -123,8 +128,10 @@ fn vitest_config_default_export_is_framework_used_with_include_entry_exports() {
 fn vite_config_default_export_is_framework_used_with_include_entry_exports() {
     let root = fixture_path("vite-include-entry-exports-workspace");
     let mut config = create_config(root);
-    config.include_entry_exports = true;
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    config.runtime = config
+        .runtime
+        .with(ResolvedConfigFlags::INCLUDE_ENTRY_EXPORTS);
+    let results = crate::run(&config).expect("analysis should succeed");
 
     let unused_exports: Vec<(String, String)> = results
         .unused_exports
@@ -157,8 +164,10 @@ fn postcss_config_default_export_is_framework_used_with_include_entry_exports() 
     // so under includeEntryExports it is used and a named export is not.
     let root = fixture_path("postcss-include-entry-exports");
     let mut config = create_config(root);
-    config.include_entry_exports = true;
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    config.runtime = config
+        .runtime
+        .with(ResolvedConfigFlags::INCLUDE_ENTRY_EXPORTS);
+    let results = crate::run(&config).expect("analysis should succeed");
 
     let unused_exports: Vec<(String, String)> = results
         .unused_exports
@@ -197,8 +206,11 @@ fn commonjs_postcss_config_keys_are_credited_through_the_default_export() {
     // PostCSS loads, so its keys are not unused exports.
     for include_entry_exports in [false, true] {
         let mut config = create_config(fixture_path("postcss-cjs-config"));
-        config.include_entry_exports = include_entry_exports;
-        let results = fallow_core::analyze(&config).expect("analysis should succeed");
+        config.runtime = config.runtime.with_value(
+            ResolvedConfigFlags::INCLUDE_ENTRY_EXPORTS,
+            include_entry_exports,
+        );
+        let results = crate::run(&config).expect("analysis should succeed");
 
         let config_exports: Vec<&str> = results
             .unused_exports
@@ -225,8 +237,11 @@ fn commonjs_postcss_config_keys_are_credited_through_the_default_export() {
 fn config_default_credit_findings(include_entry_exports: bool) -> Vec<(String, String)> {
     let root = fixture_path("config-default-export-credit");
     let mut config = create_config(root);
-    config.include_entry_exports = include_entry_exports;
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    config.runtime = config.runtime.with_value(
+        ResolvedConfigFlags::INCLUDE_ENTRY_EXPORTS,
+        include_entry_exports,
+    );
+    let results = crate::run(&config).expect("analysis should succeed");
 
     let mut findings: Vec<(String, String)> = results
         .unused_exports
@@ -251,8 +266,11 @@ fn config_default_credit_findings(include_entry_exports: bool) -> Vec<(String, S
 fn config_file_exports_findings(include_entry_exports: bool) -> Vec<(String, String)> {
     let root = fixture_path("config-file-exports-credit");
     let mut config = create_config(root);
-    config.include_entry_exports = include_entry_exports;
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    config.runtime = config.runtime.with_value(
+        ResolvedConfigFlags::INCLUDE_ENTRY_EXPORTS,
+        include_entry_exports,
+    );
+    let results = crate::run(&config).expect("analysis should succeed");
 
     let mut findings: Vec<(String, String)> = results
         .unused_exports
@@ -429,8 +447,10 @@ fn config_file_exports_do_not_change_default_mode() {
 fn storybook_exports_are_framework_used_with_include_entry_exports() {
     let root = fixture_path("storybook-include-entry-exports");
     let mut config = create_config(root);
-    config.include_entry_exports = true;
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    config.runtime = config
+        .runtime
+        .with(ResolvedConfigFlags::INCLUDE_ENTRY_EXPORTS);
+    let results = crate::run(&config).expect("analysis should succeed");
 
     let unused_exports: Vec<(String, String)> = results
         .unused_exports
@@ -463,4 +483,33 @@ fn storybook_exports_are_framework_used_with_include_entry_exports() {
             "{path}:{export} should be framework-used, found: {unused_exports:?}"
         );
     }
+}
+
+#[test]
+fn nitro_v3_credits_routes_config_and_tooling() {
+    let mut config = create_config(fixture_path("nitro-v3"));
+    config.force_include_entry_exports();
+    let results = crate::run(&config).expect("analysis should succeed");
+
+    let unused_files: Vec<_> = results
+        .unused_files
+        .iter()
+        .map(|f| f.file.path.file_name().unwrap())
+        .collect();
+    assert_eq!(unused_files, ["orphan.ts"]);
+
+    let config_exports: Vec<_> = results
+        .unused_exports
+        .iter()
+        .filter(|e| e.export.path.ends_with("nitro.config.mts"))
+        .map(|e| e.export.export_name.as_str())
+        .collect();
+    assert_eq!(config_exports, ["unusedHelper"]);
+
+    let unused_dev: Vec<_> = results
+        .unused_dev_dependencies
+        .iter()
+        .map(|d| d.dep.package_name.as_str())
+        .collect();
+    assert_eq!(unused_dev, ["unused-control"]);
 }

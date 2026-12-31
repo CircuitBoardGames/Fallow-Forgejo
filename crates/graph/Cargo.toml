@@ -6,16 +6,17 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true
-documentation.workspace = true
+documentation = "https://fallow.tools/docs/explanations/dead-code/"
 keywords.workspace = true
 categories.workspace = true
-description = "Module graph construction and import resolution for fallow codebase intelligence"
+description = "Module graph construction and import resolution for fallow"
 readme = "../../README.md"
 
 [lib]
 doctest = false
 
 [dependencies]
+fallow-io = { workspace = true }
 fallow-types = { workspace = true }
 fallow-config = { workspace = true }
 
@@ -35,6 +36,7 @@ fixedbitset = { workspace = true }
 
 # Hashing
 rustc-hash = { workspace = true }
+xxhash-rust = { workspace = true }
 
 # Concurrent caches shared across rayon workers
 dashmap = { workspace = true }
@@ -51,9 +53,17 @@ serde_json = { workspace = true }
 # Record the paths that import resolution reads (see `read_trace`). Tests
 # use it to check that the graph cache key covers each read.
 read-trace = []
+# Mutable access to a built graph for tests in other crates. Only a
+# `[dev-dependencies]` entry may turn it on.
+testing = []
 
 [dev-dependencies]
+fallow-config = { workspace = true, features = ["testing"] }
 proptest = { workspace = true }
+# Parse the crate sources for the graph cache source pin test.
+proc-macro2 = "1"
+quote = "1"
+syn = { version = "3", features = ["full", "visit-mut"] }
 tempfile = { workspace = true }
 fallow-types = { workspace = true }
 rustc-hash = { workspace = true }

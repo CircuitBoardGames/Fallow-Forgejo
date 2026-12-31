@@ -13,20 +13,41 @@
 
 use std::path::{Path, PathBuf};
 
-use rustc_hash::FxHashSet;
 #[cfg(feature = "schema")]
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::display_text::display_text;
 use crate::path_util::display_relative;
 use crate::serde_path;
 
 #[path = "workspace_config_entry.rs"]
 mod config_entry;
+pub use config_entry::short_rule_names;
+#[path = "workspace_health_text.rs"]
+mod health_text;
+#[path = "workspace_kind_class.rs"]
+mod kind_class;
+#[path = "workspace_merge.rs"]
+mod merge;
+#[path = "workspace_override_glob_text.rs"]
+mod override_glob_text;
 #[path = "workspace_plugin_text.rs"]
 mod plugin_text;
+#[path = "workspace_production_text.rs"]
+mod production_text;
+#[path = "workspace_run_notices.rs"]
+mod run_notices;
 
 pub use config_entry::{OVERRIDE_REASON_BASE_RULE_OFF, OVERRIDE_REASON_PROJECT_LEVEL};
+pub use merge::{
+    dedupe_workspace_diagnostics, merge_workspace_diagnostic_slices, merge_workspace_diagnostics,
+    whole_run_diagnostics,
+};
+pub use override_glob_text::{
+    OVERRIDE_GLOB_REASON_DIRECTORY, OVERRIDE_GLOB_REASON_GLOB_UNMATCHED,
+    OVERRIDE_GLOB_REASON_NOT_A_PATH, OVERRIDE_GLOB_REASON_PATH_NOT_FOUND,
+};
 
 /// Why the declared pnpm version ignores the `overrides` section of
 /// `pnpm-workspace.yaml`.
@@ -119,7 +140,7 @@ pub enum WorkspaceDiagnosticKind {
     ///
     /// A repository that clones other repositories into the workspace in CI
     /// declares such patterns. The packages there can consume catalog
-    /// entries, so the run does not report `unused-catalog-entries` while a
+    /// entries, so the run does not report `unused-catalog-entry` while a
     /// pattern of this kind exists. For a `packages` entry of the
     /// `pnpm-workspace.yaml` of a nested pnpm project, the pattern is
     /// relative to that file, and the run does not report the unused entries
@@ -128,17 +149,21 @@ pub enum WorkspaceDiagnosticKind {
         /// The workspace pattern, as written in the file.
         pattern: String,
     },
-    /// A directory has its own `package.json` and `pnpm-workspace.yaml`, and
-    /// no workspace pattern of the root manifests declares it. pnpm installs
-    /// it as an independent project. Fallow analyzes it as a workspace, so its
-    /// `package.json` owns its files and dependencies. The members that the
-    /// `packages` list of its `pnpm-workspace.yaml` declares are workspaces
-    /// too. The `catalog:` references of the project and its members resolve
-    /// against its own catalog, not against the root catalog.
+    /// A directory has its own `package.json` and also a `pnpm-workspace.yaml`
+    /// or a lockfile, and no workspace pattern of the root manifests declares
+    /// it. The package manager installs it as an independent project. Fallow
+    /// analyzes it as a workspace, so its `package.json` owns its files and
+    /// dependencies, and framework plugins activate from its dependencies.
+    /// The members that the `packages` list of its `pnpm-workspace.yaml`
+    /// declares are workspaces too. The `catalog:` references of the project
+    /// and its members resolve against its own catalog, not against the root
+    /// catalog.
     ///
     /// Information only: nothing is lost from the analysis, so
     /// `degrades_analysis` is false.
     NestedProjectRoot,
+    /// The root is a workspace member. The graph omits its siblings.
+    RootInsideWorkspace,
     /// The root `tsconfig.json`, or a config in its `extends` chain, exists
     /// but failed to parse. `path` names the file that failed. Fallow ignores
     /// the project references, path aliases and compiler options of that file.
@@ -162,7 +187,7 @@ pub enum WorkspaceDiagnosticKind {
     /// out-of-memory blowup a single multi-MB generated/vendored/bundled file
     /// causes (issue #1086). Surfaced by source discovery, not workspace
     /// discovery, but shares this channel so the skip is visible in
-    /// `workspace_diagnostics[]` on `fallow dead-code / dupes / health` JSON.
+    /// `workspace_diagnostics[]` on `fallow dead-code / duplication / health` JSON.
     SkippedLargeFile {
         /// On-disk size of the skipped file in bytes.
         size_bytes: u64,
@@ -207,9 +232,9 @@ pub enum WorkspaceDiagnosticKind {
     ///
     /// Surfaced by source discovery, not workspace discovery, but shares this
     /// channel so the skip is visible in `workspace_diagnostics[]` on
-    /// `fallow dead-code / dupes / health` JSON.
+    /// `fallow dead-code / duplication / health` JSON.
     ///
-    /// Unlike the two skipped-file kinds beside it, this one is CAPPED. To
+    /// Unlike the two skipped-file kinds beside it, this one is capped. To
     /// bound the directory reads the check costs, a run classifies at most 64
     /// candidate directories and spends at most 1024 directory entries across
     /// all of them, so on a project that exceeds either ceiling the array is a
@@ -247,6 +272,10 @@ pub enum WorkspaceDiagnosticKind {
         /// `true` when the parser abandoned the file instead of recovering, so
         /// the extracted module is a fragment at best.
         panicked: bool,
+        /// `true` when the file or project uses Flow syntax, which fallow does
+        /// not parse.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        flow_syntax: bool,
     },
     /// A source file nests brackets deeper than the parser cap, or needs more
     /// stack than fallow reserves, so it was not parsed at all. The file can be
@@ -264,7 +293,7 @@ pub enum WorkspaceDiagnosticKind {
     /// `package-lock.json`, or `npm-shrinkwrap.json`. A `yarn.lock` is never
     /// consulted (yarn ignores `overrides`), so it does not prevent the skip
     /// either. The manifest declares overrides, so the
-    /// `unused-dependency-overrides` check would otherwise have run; without
+    /// `unused-dependency-override` check would otherwise have run; without
     /// resolution ground truth it would flag every transitive-only pin, so no
     /// unused-override findings are reported at all (issue #2358). Surfaced
     /// by the override analysis, not workspace discovery, but shares this
@@ -318,9 +347,9 @@ pub enum WorkspaceDiagnosticKind {
     /// boundary detector never ran. Its summary counters are therefore
     /// structurally zero and say nothing about the project.
     ///
-    /// This is the UNCONFIGURED zero, not the user-chosen one: a project that
+    /// This is the unconfigured zero, not the user-chosen one: a project that
     /// sets `boundary-violation: off` asked for silence and can see that
-    /// choice in `fallow config`. A project that left `boundaries` empty
+    /// choice in `fallow config show`. A project that left `boundaries` empty
     /// cannot distinguish "no violations" from "nothing was measured".
     BoundariesNotConfigured,
     /// `rulePacks` is empty while `policy-violation` is not `off`, so the
@@ -328,6 +357,81 @@ pub enum WorkspaceDiagnosticKind {
     /// zero. The unconfigured counterpart of
     /// [`Self::BoundariesNotConfigured`].
     RulePacksNotConfigured,
+    /// `client-server-leak` is not `off`, but no analyzed file has a
+    /// top-level `"use client"` directive and no framework plugin supplies a
+    /// client root. The detector starts only from those files, so it had no
+    /// starting point and its zero count measures nothing. A plain Vite SPA
+    /// is a typical project of this shape. The React Router plugin supplies
+    /// its route modules and `.client` modules as client roots.
+    ///
+    /// Like [`Self::BoundariesNotConfigured`], an analyze pass with the rule
+    /// `off` does not report it. `fallow security` raises a top-level `off`
+    /// to `warn` before the pass, so that command always reports it.
+    ClientServerLeakNoClientRoots,
+    /// A workspace package looks published, but `publicPackages` does not
+    /// list it (issue #5335). The manifest is not `"private": true`, it has
+    /// an `exports`, `main` or `module` field, and the dead-code pass has a
+    /// finding on at least one export or member that the package entry
+    /// publishes.
+    ///
+    /// Fallow treats a workspace package as internal unless
+    /// `publicPackages` lists it, so a package that the project publishes to
+    /// a registry gets findings for its public API. This entry is a hint
+    /// only: it changes no finding, no count and no gate. `path` is the
+    /// package directory. A workspace scope keeps only the entries of the
+    /// packages inside it. A change, diff or file scope has no entry.
+    PublicPackageCandidate {
+        /// The `name` of the package manifest.
+        package: String,
+        /// The number of findings on the exports or members that the
+        /// package entry publishes. A finding counts when its rule is not
+        /// `off` for its file and `ignoreFindings` does not cover it. The
+        /// count is taken before a baseline.
+        findings: u32,
+    },
+    /// In production mode, a built-in production pattern (for example
+    /// `**/test/**`) excluded at least one source file that a production file
+    /// imports (issue #4498). Fallow does not analyze an excluded file, so an
+    /// export or a parameter that only this file uses can show up in a
+    /// finding.
+    ///
+    /// One entry per pattern. `path` is the first excluded file in path
+    /// order. The dead-code pass records the entry from the resolved imports
+    /// of the analyzed files. It reads no excluded file. The production
+    /// patterns do not change.
+    ProductionExcludedFileImported {
+        /// The built-in production pattern that matched, verbatim.
+        pattern: String,
+        /// Excluded files that this pattern matched and that a production
+        /// file imports. Exact.
+        file_count: u32,
+        /// The first excluded files in path order, project-root-relative
+        /// with forward slashes. Capped at five entries.
+        files: Vec<String>,
+    },
+    /// A `package.json` entry points into a build output directory such as
+    /// `dist/`, and no analyzed source file maps to it (issue #6247). A
+    /// build step can make the file from a source file with another name,
+    /// for example a bundler plugin that builds a virtual module. Fallow
+    /// does not run the build, so that source file and its imports can show
+    /// as unused files. The fix is an `entry` pattern for the source file.
+    ///
+    /// The dead-code pass records one entry for each such `package.json`
+    /// entry, at most five for each run. It checks only a package that owns
+    /// a reported unused file, and records none when the config has an
+    /// `entry` pattern. An entry that maps only to the source index of its
+    /// package (`src/index.ts`) counts as unmapped, unless the `source` field
+    /// names that file. Type declaration targets (`types`, `typings`,
+    /// `.d.ts`) and targets that are not scripts (a stylesheet) are not
+    /// reported. `path` is the manifest file: `package.json`, or `deno.json`
+    /// or `deno.jsonc` for a Deno package.
+    BuildOutputEntryUnmapped {
+        /// The `package.json` field that declares the entry (`main`,
+        /// `module`, `source`, `browser`, `bin` or `exports`).
+        field: String,
+        /// The entry target, as written in `package.json`.
+        entry: String,
+    },
     /// One of fallow's built-in discovery ignore patterns (`**/dist/**`,
     /// `**/build/**`, `**/coverage/**`, and the four minified-bundle globs)
     /// removed at least one candidate source file from this walk. The files
@@ -347,7 +451,7 @@ pub enum WorkspaceDiagnosticKind {
     /// size. `path` anchors at the matched directory holding the most excluded
     /// files for that pattern, ties broken by the lexicographically first
     /// path, so two runs on one tree report the same location. On a nested
-    /// match it is the DEEPEST segment the pattern matched
+    /// match it is the deepest segment the pattern matched
     /// (`build/tools/build`, not `build`), because that is the directory the
     /// `--root` remedy names and re-rooting at a shallower one would leave a
     /// matching segment behind. That directory is the
@@ -524,21 +628,27 @@ pub enum WorkspaceDiagnosticKind {
     /// not a static literal. The analysis records it from the facts of the
     /// parse, which a warm cache restores (issue #2795). A `.vue` or `.svelte`
     /// file gets it for a call in its `<script>` blocks (issue #2876).
+    ///
+    /// The Playwright plugin records it with `key` `testMatch` and `reason`
+    /// `regex-not-translated` when a regular-expression `testMatch` has no
+    /// glob translation. Every script file below `testDir` is then an entry
+    /// point, so an unused file there is not reported (issue #6222).
     PluginConfigUnreadable {
         /// The plugin that read the config, as it labels itself:
         /// `module-federation` for a standalone `module-federation.config.*`,
         /// or the bundler plugin (`webpack`, `rspack`, `rsbuild`, `vite`) that
-        /// read the same options inline from its own config.
+        /// read the same options inline from its own config, or `playwright`.
         plugin: String,
         /// The config key that was present and not fully readable (`exposes`,
-        /// `remotes`), or the Module Federation runtime function whose
+        /// `remotes`, `testMatch`), or the Module Federation runtime function whose
         /// argument was not readable (`registerRemotes`, `loadRemote`, `init`,
         /// `createInstance`). The set is open.
         key: String,
         /// Why it could not be read, as a kebab-case token:
         /// `not-object-literal`, `array-form`, `spread`,
         /// `unreadable-entries`, `unrecognized-call`,
-        /// `import-target-unreadable` or `dynamic-argument`. The set is open.
+        /// `import-target-unreadable`, `dynamic-argument` or
+        /// `regex-not-translated`. The set is open.
         ///
         /// The reason decides the remedy, which is why it is on the wire: a
         /// value that is not an object literal is fixed by writing one, while
@@ -605,8 +715,8 @@ pub enum WorkspaceDiagnosticKind {
     /// this run. The usual cause is a typo in the scope or the name.
     ///
     /// The dead-code run records it only when the unused-dependency check ran
-    /// and the run reports dependency findings. A run filtered to other issue
-    /// types (`--unused-files`) or scoped to files (`--file`) does not record
+    /// and the run reports dependency findings. A run filtered to other finding
+    /// types (`--only-rules unused-file`) or scoped to files (`--file`) does not record
     /// it. An exact-name entry never produces it. `path` is the project root.
     ///
     /// Not a degraded run: the analysis measured what it was asked to, so
@@ -620,7 +730,7 @@ pub enum WorkspaceDiagnosticKind {
     /// the path.
     ///
     /// The pattern is compared with every finding the analysis produced,
-    /// before issue-type filters and scope filters, so a filtered run does not
+    /// before rule filters and scope filters, so a filtered run does not
     /// make a pattern look unused. `path` is the project root.
     ///
     /// Not a degraded run, for the same reason as
@@ -653,6 +763,72 @@ pub enum WorkspaceDiagnosticKind {
         /// The `ignorePatterns` glob, as written in the config.
         pattern: String,
     },
+    /// An `ignoreExports` rule whose `file` glob matched no file of the
+    /// dead-code run (issue #5167). The usual cause is a file that was moved
+    /// or deleted. Not for a `--production` run. `path` is the root. Not
+    /// degraded.
+    IgnoreExportsFileUnmatched {
+        /// The `file` glob of the rule, as written in the config.
+        pattern: String,
+    },
+    /// An export name of an `ignoreExports` rule that no file of its `file`
+    /// glob declares or re-exports (issue #5167). The usual cause is an
+    /// export that was renamed or removed. A file with `export *` counts as
+    /// a file that can declare any name. Not for a `--production` run, nor
+    /// for the name `*`. `path` is the root. Not degraded.
+    IgnoreExportsNameUnmatched {
+        /// The entry as one line: the export name, `in`, and the glob.
+        pattern: String,
+        /// The `file` glob of the rule, as written in the config.
+        file: String,
+        /// The export name, as written in the config.
+        export: String,
+    },
+    /// A `duplication.ignore` glob that matched no file of the dead-code run
+    /// (issue #5167). Not for a `--production` run. `path` is the root. Not
+    /// degraded.
+    DuplicationIgnoreUnmatched {
+        /// The glob, as written in the config.
+        pattern: String,
+    },
+    /// A `health.ignore` glob that matched no file of the dead-code run
+    /// (issue #5167). Not for a `--production` run. `path` is the root. Not
+    /// degraded.
+    HealthIgnoreUnmatched {
+        /// The glob, as written in the config.
+        pattern: String,
+    },
+    /// A glob of an `overrides[].files` list that matched no project file
+    /// (issue #5227), so the override has no effect for it. The check reads
+    /// the analyzed files and the other project files, so the answer does not
+    /// depend on `--changed-since`, `--workspace` or `--production`. An
+    /// override whose every rule has a `project-level`
+    /// `override-rule-ineffective` entry gets no entry of this kind. `reason`
+    /// is `glob-unmatched`, `directory`, `path-not-found` or `not-a-path`.
+    /// The token set is open. `path` is the root. Not degraded.
+    OverrideFilesUnmatched {
+        /// The glob, as written in the config.
+        pattern: String,
+        /// The `files` globs of the override, as written in the config.
+        files: Vec<String>,
+        /// The canonical names of the rules of the override that apply per
+        /// file, also when the config uses an alias.
+        rules: Vec<String>,
+        /// Why the glob matched no file, as a kebab-case token.
+        reason: String,
+    },
+    /// A `circularDependencies.allow` entry matched no cycle of the run
+    /// (issue #4623): no cycle has exactly these files in this order, from
+    /// any start file. The usual cause is a cycle that the code no longer
+    /// has, or a path that is not relative to the project root. Not for a
+    /// `--production` run, nor a run with the `circular-dependency` rule
+    /// off. `path` is the root. Not degraded.
+    CircularDependenciesAllowUnmatched {
+        /// The entry as one line: the files joined by `, ` in brackets.
+        pattern: String,
+        /// The files of the entry, as written in the config.
+        files: Vec<String>,
+    },
     /// An `overrides` rule cannot change the result (issue #4065). `reason` is
     /// `project-level` (fallow reads only the top-level severity of the rule)
     /// or `base-rule-off` (the top-level rule is off after CLI flags, so its
@@ -666,17 +842,28 @@ pub enum WorkspaceDiagnosticKind {
         /// Why the rule has no effect, as a kebab-case token.
         reason: String,
     },
-    /// An explicit issue-type selection asked for a rule that the config sets
-    /// to `off`, so that check did not run (issue #4067). One entry per rule.
-    /// The opt-in flags that turn their rule on and a run with no selection
-    /// never report it. `path` is the root. Not degraded: the run measured
-    /// what the config asked for, and no finding or exit code changes.
+    /// The project sets a threshold but disables clone groups.
+    DuplicationThresholdSkipped,
+    /// A request asked for checks that the config sets to `off`, so these
+    /// checks did not run. An explicit rule selection has one entry per rule
+    /// (issue #4067). A detector flag of `fallow health`, `fallow health`
+    /// itself and `fallow security` have one entry for the whole request, and
+    /// only when the config turns off each rule that the request can report
+    /// (issue #6716). `path` is the root. Not degraded: the run measured what
+    /// the config asked for, and no finding or exit code changes.
     RequestedRuleOff {
-        /// The canonical rule name in `rules`.
+        /// The canonical rule name in `rules`. For a detector flag or a
+        /// command, the name of the family: `complexity`, `coverage-gaps`,
+        /// `css`, `health` or `security`. `rules` then has the rule codes.
         rule: String,
-        /// The canonical CLI selector of the request, such as `--unused-deps`.
+        /// The canonical CLI selector of the request, such as `--only-rules unused-deps`,
+        /// `--coverage-gaps` or `fallow security`.
         /// A typed API or MCP request reports the same selector.
         flag: String,
+        /// The codes of the rules of the family that the config turns off.
+        /// Absent for an explicit rule selection.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        rules: Vec<String>,
     },
     /// The dead-code baseline was saved in a different install state than
     /// this run: one of the two runs had `node_modules` and the other did not.
@@ -692,488 +879,81 @@ pub enum WorkspaceDiagnosticKind {
         /// The install state of this run.
         run_node_modules: NodeModulesState,
     },
-}
-
-impl WorkspaceDiagnosticKind {
-    /// Stable kebab-case identifier used in dedupe keys and tracing payloads.
-    #[must_use]
-    pub const fn id(&self) -> &'static str {
-        match self {
-            Self::UndeclaredWorkspace => "undeclared-workspace",
-            Self::MalformedPackageJson { .. } => "malformed-package-json",
-            Self::GlobMatchedNoPackageJson { .. } => "glob-matched-no-package-json",
-            Self::WorkspaceGlobOutsideRoot { .. } => "workspace-glob-outside-root",
-            Self::WorkspacePatternDirMissing { .. } => "workspace-pattern-dir-missing",
-            Self::NestedProjectRoot => "nested-project-root",
-            Self::MalformedTsconfig { .. } => "malformed-tsconfig",
-            Self::TsconfigReferenceDirMissing => "tsconfig-reference-dir-missing",
-            Self::MalformedPnpmWorkspaceYaml { .. } => "malformed-pnpm-workspace-yaml",
-            Self::SkippedLargeFile { .. } => "skipped-large-file",
-            Self::SkippedMinifiedFile { .. } => "skipped-minified-file",
-            Self::SkippedSourceDotdir => "skipped-source-dotdir",
-            Self::SourceReadFailure { .. } => "source-read-failure",
-            Self::SourceParseDegraded { .. } => "source-parse-degraded",
-            Self::SourceNestingTooDeep { .. } => "source-nesting-too-deep",
-            Self::BunLockbOverrideResolutionSkipped => "bun-lockb-override-resolution-skipped",
-            Self::BunLockOverrideResolutionSkipped => "bun-lock-override-resolution-skipped",
-            Self::PnpmLockOverrideResolutionSkipped => "pnpm-lock-override-resolution-skipped",
-            Self::NpmLockOverrideResolutionSkipped => "npm-lock-override-resolution-skipped",
-            Self::BunResolutionsShadowedByOverrides => "bun-resolutions-shadowed-by-overrides",
-            Self::PnpmWorkspaceOverridesIgnored { .. } => "pnpm-workspace-overrides-ignored",
-            Self::NodeModulesMissing => "node-modules-missing",
-            Self::BoundariesNotConfigured => "boundaries-not-configured",
-            Self::RulePacksNotConfigured => "rule-packs-not-configured",
-            Self::ExcludedByDefaultIgnore { .. } => "excluded-by-default-ignore",
-            Self::NoSourceFilesAnalyzed { .. } => "no-source-files-analyzed",
-            Self::FileScoresUnavailable { .. } => "file-scores-unavailable",
-            Self::HotspotsSkipped { .. } => "hotspots-skipped",
-            Self::ChangeCouplingSkipped { .. } => "change-coupling-skipped",
-            Self::ShallowClone { .. } => "shallow-clone",
-            Self::UnpinnedClock => "unpinned-clock",
-            Self::OwnershipUnavailable { .. } => "ownership-unavailable",
-            Self::TrendSnapshotUnreadable { .. } => "trend-snapshot-unreadable",
-            Self::TrendGroupBaselineUnavailable { .. } => "trend-group-baseline-unavailable",
-            Self::PluginConfigUnreadable { .. } => "plugin-config-unreadable",
-            Self::PluginEffectNotModeled { .. } => "plugin-effect-not-modeled",
-            Self::CoverageAutoDetected => "coverage-auto-detected",
-            Self::FlagAgeShallowClone => "flag-age-shallow-clone",
-            Self::FlagAgeUnavailable { .. } => "flag-age-unavailable",
-            Self::IgnoreDependenciesGlobUnmatched { .. } => "ignore-dependencies-glob-unmatched",
-            Self::IgnoreFindingsPatternUnmatched { .. } => "ignore-findings-pattern-unmatched",
-            Self::EntryPatternRedundant { .. } => "entry-pattern-redundant",
-            Self::IgnoreDependenciesEntryRedundant { .. } => "ignore-dependencies-entry-redundant",
-            Self::IgnorePatternsEntryRedundant { .. } => "ignore-patterns-entry-redundant",
-            Self::OverrideRuleIneffective { .. } => "override-rule-ineffective",
-            Self::RequestedRuleOff { .. } => "requested-rule-off",
-            Self::BaselineInstallStateMismatch { .. } => "baseline-install-state-mismatch",
-        }
-    }
-
-    /// Whether this diagnostic is worth a `tracing::warn!` line on stderr, on
-    /// top of its permanent entry in `workspace_diagnostics[]`.
-    ///
-    /// A warning is for a run whose RESULTS are degraded: something the user
-    /// installed, wrote, or expected did not reach the analysis. The two
-    /// unconfigured-check kinds are not that. They fire in the product's
-    /// default state, on every project that never opted into boundaries or
-    /// rule packs, and they will keep firing forever, because the remedy they
-    /// offer is to write configuration in order to silence a warning about not
-    /// having written configuration. They stay in the structured array, where a
-    /// consumer that wants to distinguish "measured zero" from "measured
-    /// nothing" can read them, and off the stderr surface that every other
-    /// command shares.
-    ///
-    /// `coverage-auto-detected` answers false for a third reason: it reports
-    /// the provenance of an input that DID load, so a consumer sentence about a
-    /// degraded run would state something untrue about it. Its own note is
-    /// printed by the health pipeline.
-    ///
-    /// `plugin-effect-not-modeled` answers false for the first reason: the
-    /// config was readable and nothing the run could have measured was lost,
-    /// so it would warn forever on a project whose `nuxt.config` fallow does
-    /// not model. Its sibling `plugin-config-unreadable` answers true, because
-    /// there a declaration the user wrote did not reach the analysis and
-    /// findings can be wrong in either direction.
-    #[must_use]
-    pub const fn warns_on_stderr(&self) -> bool {
-        match self {
-            Self::BoundariesNotConfigured
-            | Self::RulePacksNotConfigured
-            | Self::ExcludedByDefaultIgnore { .. }
-            | Self::PluginEffectNotModeled { .. }
-            | Self::CoverageAutoDetected
-            | Self::TrendGroupBaselineUnavailable { .. }
-            | Self::ChangeCouplingSkipped { .. }
-            | Self::IgnoreDependenciesGlobUnmatched { .. }
-            | Self::IgnoreFindingsPatternUnmatched { .. }
-            | Self::EntryPatternRedundant { .. }
-            | Self::IgnoreDependenciesEntryRedundant { .. }
-            | Self::IgnorePatternsEntryRedundant { .. }
-            | Self::OverrideRuleIneffective { .. }
-            | Self::RequestedRuleOff { .. }
-            | Self::NestedProjectRoot => false,
-            Self::UndeclaredWorkspace
-            | Self::MalformedPackageJson { .. }
-            | Self::GlobMatchedNoPackageJson { .. }
-            | Self::WorkspaceGlobOutsideRoot { .. }
-            | Self::WorkspacePatternDirMissing { .. }
-            | Self::MalformedTsconfig { .. }
-            | Self::TsconfigReferenceDirMissing
-            | Self::MalformedPnpmWorkspaceYaml { .. }
-            | Self::SkippedLargeFile { .. }
-            | Self::SkippedMinifiedFile { .. }
-            | Self::SkippedSourceDotdir
-            | Self::SourceReadFailure { .. }
-            | Self::SourceParseDegraded { .. }
-            | Self::SourceNestingTooDeep { .. }
-            | Self::BunLockbOverrideResolutionSkipped
-            | Self::BunLockOverrideResolutionSkipped
-            | Self::PnpmLockOverrideResolutionSkipped
-            | Self::NpmLockOverrideResolutionSkipped
-            | Self::BunResolutionsShadowedByOverrides
-            | Self::PnpmWorkspaceOverridesIgnored { .. }
-            | Self::NodeModulesMissing
-            | Self::NoSourceFilesAnalyzed { .. }
-            | Self::FileScoresUnavailable { .. }
-            | Self::HotspotsSkipped { .. }
-            | Self::ShallowClone { .. }
-            | Self::UnpinnedClock
-            | Self::OwnershipUnavailable { .. }
-            | Self::TrendSnapshotUnreadable { .. }
-            | Self::PluginConfigUnreadable { .. }
-            | Self::FlagAgeShallowClone
-            | Self::FlagAgeUnavailable { .. }
-            | Self::BaselineInstallStateMismatch { .. } => true,
-        }
-    }
-
-    /// Whether this diagnostic is produced by SOURCE discovery (the file walk in
-    /// `discover_files`) rather than WORKSPACE discovery (config load). Source-
-    /// discovery diagnostics are APPENDED to the registry after config load, so
-    /// `stash_workspace_diagnostics` must preserve them when it replaces the
-    /// workspace-discovery set, otherwise the per-analysis config re-loads in
-    /// combined-mode (`fallow` with no subcommand re-loads config for check,
-    /// dupes, and health) wipe them before the JSON envelope is built (issue
-    /// #1086).
-    #[must_use]
-    pub const fn is_source_discovery(&self) -> bool {
-        matches!(
-            self,
-            Self::SkippedLargeFile { .. }
-                | Self::SkippedMinifiedFile { .. }
-                | Self::SkippedSourceDotdir
-                | Self::SourceReadFailure { .. }
-                | Self::SourceParseDegraded { .. }
-                | Self::SourceNestingTooDeep { .. }
-                | Self::NodeModulesMissing
-                | Self::ExcludedByDefaultIgnore { .. }
-                | Self::NoSourceFilesAnalyzed { .. }
-        )
-    }
-
-    /// Whether this diagnostic is written by the source file WALK
-    /// (`discover_files`), the subset of [`Self::is_source_discovery`] that a
-    /// walk replaces wholesale for its root. `source-read-failure` is the
-    /// other source-discovery kind and is NOT one of these: the parse stage
-    /// records it after the walk, so it has to keep reaching consumers through
-    /// the registry.
-    ///
-    /// A walk-recorded entry must reach an analysis from its OWN walk's return
-    /// value. Combined mode runs the dead-code and duplication walks under
-    /// `rayon::join` whenever a per-analysis `production` split stops them from
-    /// sharing a file list, so a registry read answers "whichever walk wrote
-    /// last" and varies between runs of the same command (issue #2366).
-    #[must_use]
-    pub const fn is_source_walk_recorded(&self) -> bool {
-        matches!(
-            self,
-            Self::SkippedLargeFile { .. }
-                | Self::SkippedMinifiedFile { .. }
-                | Self::SkippedSourceDotdir
-                | Self::NodeModulesMissing
-                | Self::ExcludedByDefaultIgnore { .. }
-                | Self::NoSourceFilesAnalyzed { .. }
-        )
-    }
-
-    /// Whether this diagnostic reports a source file whose contents this run
-    /// never analyzed, so every import and export the file holds is invisible
-    /// to the module graph.
-    ///
-    /// This is the class `reachability_caveats[]` exists for. A file the run
-    /// never read credits nothing, so the modules it imports surface as
-    /// confident `unused-file` and `unused-export` findings carrying
-    /// `delete-file` and `remove-export` actions, and `fallow fix` would
-    /// otherwise apply the removal against source that still imports the
-    /// target.
-    ///
-    /// All four discovery-side kinds qualify, for the same reason and with the
-    /// same consequence:
-    ///
-    /// - `skipped-large-file` and `skipped-minified-file`: the file is in the
-    ///   project tree and was never opened, so its import list is unknown.
-    /// - `skipped-source-dotdir`: the directory holds at least one source file
-    ///   the project did not exclude, and none of them were traversed. The
-    ///   diagnostic is capped, so it under-reports rather than over-reports;
-    ///   its presence still proves unseen source exists.
-    /// - `source-read-failure`: the file was discovered and then could not be
-    ///   read, so nothing was extracted from it at all.
-    ///
-    /// `source-parse-degraded` is deliberately NOT one of these, though it
-    /// belongs to the same family. Neither is `excluded-by-default-ignore`,
-    /// for a different reason: that one reports designed behavior on generated
-    /// output rather than a degraded run, and its own doc comment carries the
-    /// argument.
-    ///
-    /// `source-parse-degraded`: that file WAS read, so it has a module and
-    /// a graph node and its reachability is observable, which lets the caveat
-    /// pass narrow it: a degraded module that is itself unreachable cannot
-    /// change a reachability verdict. Every kind above has no node to ask (a
-    /// read failure has one with nothing extracted into it), so no narrowing
-    /// is available and the caveat they raise is run-level.
-    ///
-    /// The match is exhaustive on purpose: a new "the run did not see this
-    /// file" kind has to be classified here, and answering `true` is the only
-    /// wiring its findings need in order to inherit both the caveat and the
-    /// `fallow fix` withholding that follows it.
-    #[must_use]
-    pub const fn source_never_analyzed(&self) -> bool {
-        match self {
-            Self::SkippedLargeFile { .. }
-            | Self::SkippedMinifiedFile { .. }
-            | Self::SkippedSourceDotdir
-            | Self::SourceReadFailure { .. } => true,
-            Self::UndeclaredWorkspace
-            | Self::MalformedPackageJson { .. }
-            | Self::GlobMatchedNoPackageJson { .. }
-            | Self::WorkspaceGlobOutsideRoot { .. }
-            | Self::WorkspacePatternDirMissing { .. }
-            | Self::NestedProjectRoot
-            | Self::MalformedTsconfig { .. }
-            | Self::TsconfigReferenceDirMissing
-            | Self::MalformedPnpmWorkspaceYaml { .. }
-            | Self::SourceParseDegraded { .. }
-            | Self::SourceNestingTooDeep { .. }
-            | Self::BunLockbOverrideResolutionSkipped
-            | Self::BunLockOverrideResolutionSkipped
-            | Self::PnpmLockOverrideResolutionSkipped
-            | Self::NpmLockOverrideResolutionSkipped
-            | Self::BunResolutionsShadowedByOverrides
-            | Self::PnpmWorkspaceOverridesIgnored { .. }
-            | Self::NodeModulesMissing
-            | Self::BoundariesNotConfigured
-            | Self::RulePacksNotConfigured
-            | Self::ExcludedByDefaultIgnore { .. }
-            | Self::NoSourceFilesAnalyzed { .. }
-            | Self::FileScoresUnavailable { .. }
-            | Self::HotspotsSkipped { .. }
-            | Self::ChangeCouplingSkipped { .. }
-            | Self::ShallowClone { .. }
-            | Self::UnpinnedClock
-            | Self::OwnershipUnavailable { .. }
-            | Self::TrendSnapshotUnreadable { .. }
-            | Self::TrendGroupBaselineUnavailable { .. }
-            | Self::PluginConfigUnreadable { .. }
-            | Self::PluginEffectNotModeled { .. }
-            | Self::CoverageAutoDetected
-            | Self::FlagAgeShallowClone
-            | Self::FlagAgeUnavailable { .. }
-            | Self::IgnoreDependenciesGlobUnmatched { .. }
-            | Self::IgnoreFindingsPatternUnmatched { .. }
-            | Self::EntryPatternRedundant { .. }
-            | Self::IgnoreDependenciesEntryRedundant { .. }
-            | Self::IgnorePatternsEntryRedundant { .. }
-            | Self::OverrideRuleIneffective { .. }
-            | Self::RequestedRuleOff { .. }
-            | Self::BaselineInstallStateMismatch { .. } => false,
-        }
-    }
-
-    /// Whether this diagnostic is recorded by the ANALYZE stage (the
-    /// dependency-catalog and override detectors) rather than by workspace or
-    /// source discovery. Analysis-stage diagnostics reach the registry through
-    /// `record_workspace_diagnostics` after config load, so
-    /// `stash_workspace_diagnostics` must preserve them across combined-mode's
-    /// per-analysis config re-loads, and every analyze pass clears its previous
-    /// entries before re-recording so a fixed cause drops out on the next run
-    /// (issue #2366). The match is exhaustive on purpose: a new kind must be
-    /// classified here before it compiles.
-    ///
-    /// Classify a kind `true` ONLY when a detector reachable from the dead-code
-    /// analyze pass (`find_dead_code_full`) re-records it, because that pass is
-    /// the single clear site. A kind recorded exclusively by another stage would
-    /// be cleared by the next dead-code pass and never come back.
-    #[must_use]
-    pub const fn is_analysis_stage(&self) -> bool {
-        match self {
-            Self::MalformedPnpmWorkspaceYaml { .. }
-            | Self::BunLockbOverrideResolutionSkipped
-            | Self::BunLockOverrideResolutionSkipped
-            | Self::PnpmLockOverrideResolutionSkipped
-            | Self::NpmLockOverrideResolutionSkipped
-            | Self::BunResolutionsShadowedByOverrides
-            | Self::PnpmWorkspaceOverridesIgnored { .. }
-            | Self::BoundariesNotConfigured
-            | Self::RulePacksNotConfigured => true,
-            Self::UndeclaredWorkspace
-            | Self::MalformedPackageJson { .. }
-            | Self::GlobMatchedNoPackageJson { .. }
-            | Self::WorkspaceGlobOutsideRoot { .. }
-            | Self::WorkspacePatternDirMissing { .. }
-            | Self::NestedProjectRoot
-            | Self::MalformedTsconfig { .. }
-            | Self::TsconfigReferenceDirMissing
-            | Self::SkippedLargeFile { .. }
-            | Self::SkippedMinifiedFile { .. }
-            | Self::SkippedSourceDotdir
-            | Self::SourceReadFailure { .. }
-            | Self::SourceParseDegraded { .. }
-            | Self::SourceNestingTooDeep { .. }
-            | Self::NodeModulesMissing
-            | Self::ExcludedByDefaultIgnore { .. }
-            | Self::NoSourceFilesAnalyzed { .. }
-            | Self::FileScoresUnavailable { .. }
-            | Self::HotspotsSkipped { .. }
-            | Self::ChangeCouplingSkipped { .. }
-            | Self::ShallowClone { .. }
-            | Self::UnpinnedClock
-            | Self::OwnershipUnavailable { .. }
-            | Self::TrendSnapshotUnreadable { .. }
-            | Self::TrendGroupBaselineUnavailable { .. }
-            | Self::PluginConfigUnreadable { .. }
-            | Self::PluginEffectNotModeled { .. }
-            | Self::CoverageAutoDetected
-            | Self::FlagAgeShallowClone
-            | Self::FlagAgeUnavailable { .. }
-            | Self::IgnoreDependenciesGlobUnmatched { .. }
-            | Self::IgnoreFindingsPatternUnmatched { .. }
-            | Self::EntryPatternRedundant { .. }
-            | Self::IgnoreDependenciesEntryRedundant { .. }
-            | Self::IgnorePatternsEntryRedundant { .. }
-            | Self::OverrideRuleIneffective { .. }
-            | Self::RequestedRuleOff { .. }
-            | Self::BaselineInstallStateMismatch { .. } => false,
-        }
-    }
-
-    /// Whether this diagnostic is recorded by the HEALTH pipeline (scoring,
-    /// churn, ownership, trend, coverage input resolution) rather than by
-    /// workspace discovery, source discovery or the analyze stage.
-    ///
-    /// Health-stage diagnostics are appended to the registry after config
-    /// load, so `stash_workspace_diagnostics` must preserve them across
-    /// combined mode's per-analysis config re-loads, and the health run clears
-    /// its previous entries before re-recording so a fixed CODEOWNERS drops out
-    /// on the next run (issue #2689).
-    ///
-    /// They are deliberately NOT [`Self::is_analysis_stage`], although they
-    /// share both of those properties. That predicate additionally means "the
-    /// dead-code analyze pass re-records this", and the pass clears every kind
-    /// answering it on entry. Health computes file scores by running that same
-    /// pass, so a health-stage kind classified there would be wiped mid-run by
-    /// the analysis it is reporting on.
-    #[must_use]
-    pub const fn is_health_stage(&self) -> bool {
-        match self {
-            Self::FileScoresUnavailable { .. }
-            | Self::HotspotsSkipped { .. }
-            | Self::ChangeCouplingSkipped { .. }
-            | Self::ShallowClone { .. }
-            | Self::UnpinnedClock
-            | Self::OwnershipUnavailable { .. }
-            | Self::TrendSnapshotUnreadable { .. }
-            | Self::TrendGroupBaselineUnavailable { .. }
-            | Self::CoverageAutoDetected => true,
-            Self::UndeclaredWorkspace
-            | Self::MalformedPackageJson { .. }
-            | Self::GlobMatchedNoPackageJson { .. }
-            | Self::WorkspaceGlobOutsideRoot { .. }
-            | Self::WorkspacePatternDirMissing { .. }
-            | Self::NestedProjectRoot
-            | Self::MalformedTsconfig { .. }
-            | Self::TsconfigReferenceDirMissing
-            | Self::MalformedPnpmWorkspaceYaml { .. }
-            | Self::SkippedLargeFile { .. }
-            | Self::SkippedMinifiedFile { .. }
-            | Self::SkippedSourceDotdir
-            | Self::SourceReadFailure { .. }
-            | Self::SourceParseDegraded { .. }
-            | Self::SourceNestingTooDeep { .. }
-            | Self::BunLockbOverrideResolutionSkipped
-            | Self::BunLockOverrideResolutionSkipped
-            | Self::PnpmLockOverrideResolutionSkipped
-            | Self::NpmLockOverrideResolutionSkipped
-            | Self::BunResolutionsShadowedByOverrides
-            | Self::PnpmWorkspaceOverridesIgnored { .. }
-            | Self::NodeModulesMissing
-            | Self::BoundariesNotConfigured
-            | Self::RulePacksNotConfigured
-            | Self::ExcludedByDefaultIgnore { .. }
-            | Self::PluginConfigUnreadable { .. }
-            | Self::PluginEffectNotModeled { .. }
-            | Self::NoSourceFilesAnalyzed { .. }
-            | Self::FlagAgeShallowClone
-            | Self::FlagAgeUnavailable { .. }
-            | Self::IgnoreDependenciesGlobUnmatched { .. }
-            | Self::IgnoreFindingsPatternUnmatched { .. }
-            | Self::EntryPatternRedundant { .. }
-            | Self::IgnoreDependenciesEntryRedundant { .. }
-            | Self::IgnorePatternsEntryRedundant { .. }
-            | Self::OverrideRuleIneffective { .. }
-            | Self::RequestedRuleOff { .. }
-            | Self::BaselineInstallStateMismatch { .. } => false,
-        }
-    }
-
-    /// Whether this diagnostic is recorded by the PLUGIN stage (framework
-    /// plugins reading their own build configs) rather than by workspace
-    /// discovery, source discovery, the analyze stage or the health pipeline.
-    ///
-    /// Plugin-stage diagnostics are recorded after config load, so
-    /// `stash_workspace_diagnostics` must preserve them across combined mode's
-    /// per-analysis config re-loads, and each plugin run replaces the previous
-    /// run's set so a fixed config drops out on the next run (issue #2736).
-    ///
-    /// They are deliberately NOT [`Self::is_analysis_stage`], although they
-    /// share both of those properties. That predicate additionally means "the
-    /// dead-code analyze pass re-records this", and the pass clears every kind
-    /// answering it on entry. Plugins run in the prelude of that same pass, so
-    /// a plugin-stage kind classified there would be wiped inside the run that
-    /// produced it.
-    ///
-    /// The match is exhaustive on purpose: a new kind must be classified here
-    /// before it compiles.
-    #[must_use]
-    pub const fn is_plugin_stage(&self) -> bool {
-        match self {
-            Self::PluginConfigUnreadable { .. } | Self::PluginEffectNotModeled { .. } => true,
-            Self::UndeclaredWorkspace
-            | Self::MalformedPackageJson { .. }
-            | Self::GlobMatchedNoPackageJson { .. }
-            | Self::WorkspaceGlobOutsideRoot { .. }
-            | Self::WorkspacePatternDirMissing { .. }
-            | Self::NestedProjectRoot
-            | Self::MalformedTsconfig { .. }
-            | Self::TsconfigReferenceDirMissing
-            | Self::MalformedPnpmWorkspaceYaml { .. }
-            | Self::SkippedLargeFile { .. }
-            | Self::SkippedMinifiedFile { .. }
-            | Self::SkippedSourceDotdir
-            | Self::SourceReadFailure { .. }
-            | Self::SourceParseDegraded { .. }
-            | Self::SourceNestingTooDeep { .. }
-            | Self::BunLockbOverrideResolutionSkipped
-            | Self::BunLockOverrideResolutionSkipped
-            | Self::PnpmLockOverrideResolutionSkipped
-            | Self::NpmLockOverrideResolutionSkipped
-            | Self::BunResolutionsShadowedByOverrides
-            | Self::PnpmWorkspaceOverridesIgnored { .. }
-            | Self::NodeModulesMissing
-            | Self::BoundariesNotConfigured
-            | Self::RulePacksNotConfigured
-            | Self::ExcludedByDefaultIgnore { .. }
-            | Self::NoSourceFilesAnalyzed { .. }
-            | Self::FileScoresUnavailable { .. }
-            | Self::HotspotsSkipped { .. }
-            | Self::ChangeCouplingSkipped { .. }
-            | Self::ShallowClone { .. }
-            | Self::UnpinnedClock
-            | Self::OwnershipUnavailable { .. }
-            | Self::TrendSnapshotUnreadable { .. }
-            | Self::TrendGroupBaselineUnavailable { .. }
-            | Self::CoverageAutoDetected
-            | Self::FlagAgeShallowClone
-            | Self::FlagAgeUnavailable { .. }
-            | Self::IgnoreDependenciesGlobUnmatched { .. }
-            | Self::IgnoreFindingsPatternUnmatched { .. }
-            | Self::EntryPatternRedundant { .. }
-            | Self::IgnoreDependenciesEntryRedundant { .. }
-            | Self::IgnorePatternsEntryRedundant { .. }
-            | Self::OverrideRuleIneffective { .. }
-            | Self::RequestedRuleOff { .. }
-            | Self::BaselineInstallStateMismatch { .. } => false,
-        }
-    }
+    /// A flag of the request had no effect on the run, for example
+    /// `--duplication-baseline` when the config turns the duplication analysis off,
+    /// or `--production` on a command that does not read the production mode.
+    /// The run goes on. `path` is the root. Not degraded: the run measured
+    /// what the config and the command ask for.
+    InertFlag {
+        /// The flag, as the user spelled it, such as `--duplication-baseline`.
+        flag: String,
+        /// The analysis that the flag is for: `dead-code`, `duplication` or
+        /// `health`.
+        analysis: String,
+        /// Why the flag has no effect, as a kebab-case token: `off-by-config`
+        /// (a config key turns the analysis off) or `not-read-by-command`.
+        /// The token set is open.
+        reason: String,
+        /// The config key that turns the analysis off, for `off-by-config`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key: Option<String>,
+    },
+    /// The discovered config did not load, validate or give workspace
+    /// metadata, so the run used the default config. Only a surface that
+    /// keeps running on a broken config, such as the language server, falls
+    /// back. `path` is the root.
+    ConfigLoadFellBack {
+        /// The error of the discovered config.
+        error: String,
+    },
+    /// The package contains automatic plugins outside the discovery
+    /// locations of the selected ancestor config.
+    PluginFilesIgnored {
+        /// Paths to add to `plugins`, relative to the config directory.
+        files: Vec<String>,
+    },
+    /// Two or more config files exist in one directory. The run loaded the
+    /// file with the highest precedence and ignored the other one. One entry
+    /// per ignored file. `path` is the ignored file.
+    ConfigFileShadowed {
+        /// The file name that the run loaded.
+        used: String,
+        /// The file name that the run ignored.
+        ignored: String,
+    },
+    /// The project root has a file whose name looks like a fallow config,
+    /// such as `fallow.jsonc`, but no config file name that discovery reads
+    /// (issue #5166). The run does not load that file, so its settings do not
+    /// apply. One entry per such file. Not for a run with an explicit config
+    /// file. `path` is the file.
+    ConfigFileNameUnrecognized {
+        /// The file name that the run did not read.
+        name: String,
+    },
+    /// The `security.categories` config names a category that fallow does not
+    /// know, so the run ignores that entry. `path` is the root.
+    UnknownSecurityCategory {
+        /// The category id, as written in the config.
+        id: String,
+    },
+    /// An environment variable that the run reads has a value that fallow
+    /// cannot read, so the run ignores the variable. The entry holds the name
+    /// of the variable and never its value. `path` is the root.
+    EnvValueIgnored {
+        /// The name of the variable, such as `FALLOW_PRODUCTION`.
+        name: String,
+    },
+    /// The base pass of an audit could not load a tsconfig, or a config that
+    /// it extends, for example because the base extends a preset that is no
+    /// longer installed. The base then assumes that the project emits
+    /// declarations and does not report a type that only a signature in its
+    /// file uses. So the audit cannot tell whether such a finding is new, and
+    /// counts it as inherited. `path` is the tsconfig.
+    AuditBaseTsconfigUnresolved {
+        /// The number of `unused-type` findings that the audit counts as
+        /// inherited for this reason.
+        finding_count: usize,
+    },
 }
 
 /// Render a byte count as a megabyte figure with one decimal place for
@@ -1204,9 +984,11 @@ pub struct WorkspaceDiagnostic {
     #[serde(flatten)]
     pub kind: WorkspaceDiagnosticKind,
     /// Human-readable rendering derived from `kind` + `path`. Always ends
-    /// with a next-step hint.
+    /// with a next-step hint. A control character of a path or a value in it
+    /// is a visible escape (see [`crate::display_text::display_text()`]), so
+    /// the message stays on one line on stderr.
     pub message: String,
-    /// True when this diagnostic reports a run whose RESULTS are degraded:
+    /// True when this diagnostic reports a run whose results are degraded:
     /// something the user installed, wrote, or expected did not reach the
     /// analysis. Projected from [`WorkspaceDiagnosticKind::warns_on_stderr`],
     /// which is the same classification that decides whether the CLI prints a
@@ -1248,7 +1030,7 @@ impl WorkspaceDiagnostic {
     pub fn new(root: &Path, path: PathBuf, kind: WorkspaceDiagnosticKind) -> Self {
         let path = normalise_diagnostic_path(path);
         let kind = normalise_payload_paths(root, kind);
-        let message = render_message(root, &path, &kind);
+        let message = display_text(&render_message(root, &path, &kind)).into_owned();
         let degrades_analysis = kind.warns_on_stderr();
         Self {
             path,
@@ -1263,7 +1045,7 @@ impl WorkspaceDiagnostic {
     /// `path` is stored absolute so callers can act on it. Every JSON envelope
     /// emits it project-relative instead: the analysis envelopes get there
     /// through the post-serialisation `strip_root_prefix` pass, which the
-    /// `fallow workspaces` / `fallow list --workspaces` envelope and the MCP
+    /// `fallow project workspaces` / `fallow project workspaces` envelope and the MCP
     /// `project_info` tool never run, so those emitted the absolute path while
     /// the sibling `workspaces[].path` next to it was relative. They normalise
     /// at the typed layer with this method instead.
@@ -1368,6 +1150,11 @@ fn normalise_payload_paths(root: &Path, kind: WorkspaceDiagnosticKind) -> Worksp
                 error: normalise(error),
             }
         }
+        WorkspaceDiagnosticKind::ConfigLoadFellBack { error } => {
+            WorkspaceDiagnosticKind::ConfigLoadFellBack {
+                error: normalise(error),
+            }
+        }
         WorkspaceDiagnosticKind::GlobMatchedNoPackageJson { pattern } => {
             WorkspaceDiagnosticKind::GlobMatchedNoPackageJson {
                 pattern: canonical_glob_pattern(pattern),
@@ -1402,59 +1189,6 @@ fn canonical_glob_pattern(pattern: String) -> String {
         }
     }
     pattern
-}
-
-/// Concatenate two diagnostic lists, keeping the first occurrence of each
-/// `(kind, path)` pair and the order of `primary` followed by the entries only
-/// `secondary` has.
-///
-/// The single place diagnostics from two observation points are folded
-/// together: an engine session's own capture plus the process registry, and
-/// the combined run's per-analysis lists (issue #2366). A combined run walks
-/// the project once per analysis, and per-analysis `production` modes can make
-/// those walks see different file sets, so no single observation point holds
-/// everything the run recorded; the union does, and folding it the same way
-/// everywhere is what keeps the CLI and the programmatic route answering
-/// identically.
-///
-/// The key is the WHOLE kind, payload included, not its
-/// [`id`](WorkspaceDiagnosticKind::id). Two entries can share a kind id and a
-/// path and still be two distinct diagnostics: overlapping workspace globs
-/// (`["packages/*", "packages/*/*"]`) each report the same package-less
-/// directory with their own `pattern`, and the standalone envelopes report
-/// both. An id-keyed fold silently dropped the second one.
-#[must_use]
-pub fn merge_workspace_diagnostics(
-    primary: Vec<WorkspaceDiagnostic>,
-    secondary: Vec<WorkspaceDiagnostic>,
-) -> Vec<WorkspaceDiagnostic> {
-    let mut merged = Vec::with_capacity(primary.len() + secondary.len());
-    let mut seen: FxHashSet<(WorkspaceDiagnosticKind, PathBuf)> = FxHashSet::default();
-    for diagnostic in primary.into_iter().chain(secondary) {
-        let key = (diagnostic.kind.clone(), diagnostic.path.clone());
-        if seen.insert(key) {
-            merged.push(diagnostic);
-        }
-    }
-    merged
-}
-
-/// Keep the first occurrence of each `(kind, path)` pair in one list.
-///
-/// The single-list form of [`merge_workspace_diagnostics`], applied where
-/// diagnostics are produced rather than where two observation points are
-/// folded: workspace discovery reads `package.json` `workspaces`,
-/// `pnpm-workspace.yaml` `packages`, `deno.json` `workspace` and the root
-/// `tsconfig.json` references additively, so a repository that declares one
-/// glob in two of them reports every package-less directory under it twice.
-/// Deduplicating at that source is what keeps the JSON envelopes, the
-/// aggregated stderr warning and the process registry telling one story
-/// (issue #2366).
-#[must_use]
-pub fn dedupe_workspace_diagnostics(
-    diagnostics: Vec<WorkspaceDiagnostic>,
-) -> Vec<WorkspaceDiagnostic> {
-    merge_workspace_diagnostics(diagnostics, Vec::new())
 }
 
 /// The first segment of a glob that contains no glob metacharacter, so it
@@ -1522,7 +1256,8 @@ fn render_message(root: &Path, path: &Path, kind: &WorkspaceDiagnosticKind) -> S
     match kind {
         WorkspaceDiagnosticKind::UndeclaredWorkspace => format!(
             "Directory '{display}' contains package.json but is not declared as a workspace. \
-             Add it to package.json workspaces or pnpm-workspace.yaml, or add it to ignorePatterns."
+             Add it to package.json workspaces, pnpm-workspace.yaml, or `workspaces.patterns` \
+             in the fallow config, or add it to ignorePatterns."
         ),
         WorkspaceDiagnosticKind::MalformedPackageJson { error } => format!(
             "Dropped workspace '{display}': package.json is not valid JSON ({error}). \
@@ -1561,11 +1296,15 @@ fn render_message(root: &Path, path: &Path, kind: &WorkspaceDiagnosticKind) -> S
                  Create the directory before the run, or remove the pattern."
             )
         }
+        WorkspaceDiagnosticKind::RootInsideWorkspace => format!(
+            "The package at '{display}' belongs to a larger workspace. This analysis excludes sibling packages. Run Fallow from the workspace root to include them."
+        ),
         WorkspaceDiagnosticKind::NestedProjectRoot => format!(
-            "Directory '{display}' has its own pnpm-workspace.yaml, so it is an independent \
-             project. Fallow analyzes it as a workspace: its package.json owns its files and \
-             dependencies, the packages that its pnpm-workspace.yaml declares are workspaces, \
-             and their catalog references resolve against its own catalog. Add '{display}' to \
+            "Directory '{display}' has its own package.json and pnpm-workspace.yaml or lockfile, \
+             so it is an independent project. Fallow analyzes it as a workspace: its package.json \
+             owns its files and dependencies, and framework plugins activate from it. The \
+             packages that a pnpm-workspace.yaml in it declares are workspaces, and their \
+             catalog references resolve against its own catalog. Add '{display}' to \
              ignorePatterns to exclude it."
         ),
         WorkspaceDiagnosticKind::MalformedTsconfig { error } => format!(
@@ -1584,6 +1323,14 @@ fn render_message(root: &Path, path: &Path, kind: &WorkspaceDiagnosticKind) -> S
              Indent each continuation line of a quoted value or a `[...]` / \
              `{{...}}` list deeper than its key."
         ),
+        WorkspaceDiagnosticKind::SkippedLargeFile { size_bytes }
+            if *size_bytes > crate::discover::MAX_MARKDOWN_BYTES
+                && path.extension().is_some_and(|ext| ext == "md") =>
+        {
+            format!(
+                "Fallow skipped '{display}' because it exceeds the 1 MiB limit for Markdown pages. Split the page to analyze its imports."
+            )
+        }
         WorkspaceDiagnosticKind::SkippedLargeFile { size_bytes } => format!(
             "Skipped '{display}' ({size}): exceeds the max file size limit. \
              Its imports and exports are not analyzed. Raise the limit with \
@@ -1615,18 +1362,27 @@ fn render_message(root: &Path, path: &Path, kind: &WorkspaceDiagnosticKind) -> S
         WorkspaceDiagnosticKind::SourceParseDegraded {
             error_count,
             panicked,
+            flow_syntax,
         } => {
             let outcome = if *panicked {
                 "the parser stopped there"
             } else {
                 "the parser recovered and continued"
             };
-            format!(
-                "Parsed '{display}' with {error_count} error(s); {outcome}. Imports, exports, and \
-                 references it did not reach are missing from this run, so files and symbols it \
-                 uses can be reported as unused. Fix the syntax, or ignore this if the file uses \
-                 syntax newer than fallow's parser."
-            )
+            if *flow_syntax {
+                format!(
+                    "Parsed '{display}' with {error_count} error(s); {outcome}. This file uses \
+                     Flow syntax, which fallow does not support. Imports, exports, and references \
+                     it did not reach are missing from this run."
+                )
+            } else {
+                format!(
+                    "Parsed '{display}' with {error_count} error(s); {outcome}. Imports, exports, \
+                     and references it did not reach are missing from this run, so files and \
+                     symbols it uses can be reported as unused. Fix the syntax, or ignore this if \
+                     the file uses syntax newer than fallow's parser."
+                )
+            }
         }
         WorkspaceDiagnosticKind::SourceNestingTooDeep { limit } => format!(
             "Did not parse '{display}': it nests brackets deeper than {limit} levels, or it \
@@ -1640,25 +1396,25 @@ fn render_message(root: &Path, path: &Path, kind: &WorkspaceDiagnosticKind) -> S
             "Skipped dependency-override resolution for '{display}': bun's legacy binary bun.lockb \
              sits next to it, fallow cannot read the binary format, and no parseable text lockfile \
              (bun.lock, pnpm-lock.yaml, package-lock.json, or npm-shrinkwrap.json) was found to \
-             use instead, so unused-dependency-overrides findings are not reported. Run bun install \
+             use instead, so unused-dependency-override findings are not reported. Run bun install \
              --save-text-lockfile (bun 1.2 or newer) to write a text bun.lock, or delete the stale \
              bun.lockb if this repository no longer uses bun."
         ),
         WorkspaceDiagnosticKind::BunLockOverrideResolutionSkipped => format!(
             "Skipped dependency-override resolution because '{display}' could not be parsed and \
-             no readable pnpm or npm lockfile was available, so unused-dependency-overrides \
+             no readable pnpm or npm lockfile was available, so unused-dependency-override \
              findings are not reported. Run bun install to regenerate the text lockfile, then \
              rerun fallow."
         ),
         WorkspaceDiagnosticKind::PnpmLockOverrideResolutionSkipped => format!(
             "Skipped dependency-override resolution because '{display}' could not be parsed and \
-             no other parseable lockfile was available, so unused-dependency-overrides findings \
+             no other parseable lockfile was available, so unused-dependency-override findings \
              are not reported. Resolve any merge-conflict markers in the lockfile, or run pnpm \
              install to regenerate it, then rerun fallow."
         ),
         WorkspaceDiagnosticKind::NpmLockOverrideResolutionSkipped => format!(
             "Skipped dependency-override resolution because '{display}' could not be parsed and \
-             no other parseable lockfile was available, so unused-dependency-overrides findings \
+             no other parseable lockfile was available, so unused-dependency-override findings \
              are not reported. Resolve any merge-conflict markers in the lockfile, or run npm \
              install to regenerate it, then rerun fallow."
         ),
@@ -1699,6 +1455,37 @@ fn render_message(root: &Path, path: &Path, kind: &WorkspaceDiagnosticKind) -> S
              `policy-violation` to off to state that the check is not wanted."
                 .to_string()
         }
+        WorkspaceDiagnosticKind::ClientServerLeakNoClientRoots => {
+            "No file has a top-level \"use client\" directive and no framework plugin supplies \
+             a client root, so the client-server-leak detector had no starting point and its zero \
+             count measures nothing. The rule does not apply to projects whose client code has \
+             neither, such as a Vite SPA."
+                .to_string()
+        }
+        WorkspaceDiagnosticKind::PublicPackageCandidate { package, findings } => {
+            let noun = if *findings == 1 {
+                "finding is"
+            } else {
+                "findings are"
+            };
+            format!(
+                "{findings} {noun} on the exports or members that the entry of workspace package \
+                 `{package}` ('{display}') publishes. This package looks published. If it is, add \
+                 it to `publicPackages`, so fallow treats its entry exports as public API."
+            )
+        }
+        WorkspaceDiagnosticKind::ProductionExcludedFileImported {
+            pattern,
+            file_count,
+            files,
+        } => production_text::excluded_import_message(pattern, *file_count, files),
+        WorkspaceDiagnosticKind::BuildOutputEntryUnmapped { field, entry } => format!(
+            "The `{field}` entry '{entry}' in '{display}' is build output, and no analyzed source \
+             file maps to it. A build step can make this file from a source file with another \
+             name, for example through a bundler plugin or a virtual module. Fallow then reports \
+             that source file and its imports as unused. Add the source file to `entry` in the \
+             fallow config."
+        ),
         WorkspaceDiagnosticKind::NoSourceFilesAnalyzed {
             excluded_file_count,
         } => {
@@ -1716,109 +1503,27 @@ fn render_message(root: &Path, path: &Path, kind: &WorkspaceDiagnosticKind) -> S
                 )
             }
         }
-        WorkspaceDiagnosticKind::FileScoresUnavailable { error } => format!(
-            "Could not compute per-file health scores ({error}), so the score list is empty and \
-             the scored-file count is 0 because nothing was measured rather than because the \
-             project has nothing to score. Rerun with --no-cache, or scope the run to a \
-             subdirectory to find the input that fails."
-        ),
-        WorkspaceDiagnosticKind::HotspotsSkipped { cause } => match cause.as_str() {
-            "invalid-since" => "Hotspot analysis was skipped because --since could not be read \
-                 as a time window, so the hotspots, churn and ownership sections report nothing \
-                 rather than zero. Spell it as a duration such as 6m or 90d, or drop it to use \
-                 the default window."
-                .to_owned(),
-            "no-commits" => "Hotspot analysis was skipped because the current branch has no \
-                 commits yet, so the hotspots, churn and ownership sections report nothing \
-                 rather than zero. Commit the project to give churn a history, or pass \
-                 --churn-file with exported change history."
-                .to_owned(),
-            "churn-file-unreadable" => format!(
-                "Hotspot analysis was skipped because the churn file '{display}' could no longer \
-                 be read after it was validated, so the hotspots, churn and ownership sections \
-                 report nothing rather than zero. Make sure nothing rewrites the file while \
-                 fallow runs, and rerun."
-            ),
-            // The original single cause, whose wording predates the token and
-            // is kept byte-identical: a consumer matching on this sentence is
-            // reading the same run it always was.
-            _ => "Hotspot analysis was skipped because no git repository was found at the \
-                  project root, so the hotspots, churn and ownership sections report nothing \
-                  rather than zero. Run fallow inside the repository, or pass --churn-file with \
-                  exported change history."
-                .to_owned(),
-        },
-        WorkspaceDiagnosticKind::ChangeCouplingSkipped { cause } => match cause.as_str() {
-            "shallow-clone" => "Change coupling was not measured because the repository is a \
-                 shallow clone, so no change coupling pairs are reported. Fetch the full \
-                 history with `git fetch --unshallow` to measure it."
-                .to_owned(),
-            _ => "Change coupling found no pairs because the history window has fewer \
-                  analyzed commits than the minimum revisions of one file. Widen the window \
-                  with --since, or lower health.changeCoupling.minRevisions."
-                .to_owned(),
-        },
-        WorkspaceDiagnosticKind::ShallowClone {
-            ownership_requested,
-        } => {
-            let ownership = if *ownership_requested {
-                " Ownership signals are skewed too, because a shallow clone inflates \
-                 single-author dominance."
-            } else {
-                ""
-            };
-            format!(
-                "This is a shallow clone, so churn covers only the fetched history and every \
-                 hotspot figure is incomplete.{ownership} Run git fetch --unshallow for the full \
-                 history."
-            )
+        WorkspaceDiagnosticKind::FileScoresUnavailable { .. }
+        | WorkspaceDiagnosticKind::HotspotsSkipped { .. }
+        | WorkspaceDiagnosticKind::ChangeCouplingSkipped { .. }
+        | WorkspaceDiagnosticKind::ShallowClone { .. }
+        | WorkspaceDiagnosticKind::UnpinnedClock
+        | WorkspaceDiagnosticKind::OwnershipUnavailable { .. }
+        | WorkspaceDiagnosticKind::TrendSnapshotUnreadable { .. }
+        | WorkspaceDiagnosticKind::TrendGroupBaselineUnavailable { .. }
+        | WorkspaceDiagnosticKind::CoverageAutoDetected => {
+            health_text::health_stage_message(&display, kind)
         }
-        WorkspaceDiagnosticKind::UnpinnedClock => {
-            "No commit timestamp was available, so churn recency and ownership staleness were \
-             measured against the wall clock and drift between runs over the same commit. Set \
-             FALLOW_CLOCK_EPOCH to pin the run clock."
-                .to_owned()
+        WorkspaceDiagnosticKind::InertFlag { .. }
+        | WorkspaceDiagnosticKind::ConfigLoadFellBack { .. }
+        | WorkspaceDiagnosticKind::PluginFilesIgnored { .. }
+        | WorkspaceDiagnosticKind::ConfigFileShadowed { .. }
+        | WorkspaceDiagnosticKind::ConfigFileNameUnrecognized { .. }
+        | WorkspaceDiagnosticKind::UnknownSecurityCategory { .. }
+        | WorkspaceDiagnosticKind::EnvValueIgnored { .. }
+        | WorkspaceDiagnosticKind::AuditBaseTsconfigUnresolved { .. } => {
+            run_notices::run_notice_message(&display, kind)
         }
-        WorkspaceDiagnosticKind::OwnershipUnavailable { cause, error } => {
-            if cause == "codeowners-parse-failed" {
-                format!(
-                    "Ownership signals are degraded: CODEOWNERS could not be parsed ({error}), \
-                     so hotspot entries carry no declared owner. Fix the CODEOWNERS syntax, or \
-                     drop --ownership for this run."
-                )
-            } else {
-                format!(
-                    "Ownership signals are degraded: health.ownership.botPatterns contains an \
-                     invalid glob ({error}), so no author is classified as a bot and bot commits \
-                     count towards ownership. Fix the pattern, or remove it from the config."
-                )
-            }
-        }
-        WorkspaceDiagnosticKind::TrendSnapshotUnreadable { error } => format!(
-            "Skipped health snapshot '{display}' ({error}), so the trend is computed over fewer \
-             snapshots than this project has on disk. Delete the unreadable file, or rewrite it \
-             with fallow health --save-snapshot."
-        ),
-        WorkspaceDiagnosticKind::TrendGroupBaselineUnavailable { cause } => {
-            if cause == "grouped-by-mismatch" {
-                format!(
-                    "Health snapshot '{display}' was saved with a different --group-by mode, so \
-                     the groups have no trend. The project trend is not affected. Save a new \
-                     snapshot with the same --group-by mode."
-                )
-            } else {
-                format!(
-                    "Health snapshot '{display}' holds no group data, so the groups have no \
-                     trend. The project trend is not affected. Save a new snapshot with \
-                     --group-by and --save-snapshot."
-                )
-            }
-        }
-        WorkspaceDiagnosticKind::CoverageAutoDetected => format!(
-            "Coverage was auto-detected at '{display}' rather than passed with --coverage, so the \
-             CRAP scores depend on whichever coverage file is on disk at run time. Pass --coverage \
-             '{display}' explicitly for reproducible scores."
-        ),
         WorkspaceDiagnosticKind::FlagAgeShallowClone => {
             "This is a shallow clone, so the flag retirement report gives no flag age. Run git \
              fetch --unshallow for the full history, or pass --flag-age off."
@@ -1853,7 +1558,14 @@ fn render_message(root: &Path, path: &Path, kind: &WorkspaceDiagnosticKind) -> S
         | WorkspaceDiagnosticKind::EntryPatternRedundant { .. }
         | WorkspaceDiagnosticKind::IgnoreDependenciesEntryRedundant { .. }
         | WorkspaceDiagnosticKind::IgnorePatternsEntryRedundant { .. }
+        | WorkspaceDiagnosticKind::IgnoreExportsFileUnmatched { .. }
+        | WorkspaceDiagnosticKind::IgnoreExportsNameUnmatched { .. }
+        | WorkspaceDiagnosticKind::DuplicationIgnoreUnmatched { .. }
+        | WorkspaceDiagnosticKind::HealthIgnoreUnmatched { .. }
+        | WorkspaceDiagnosticKind::OverrideFilesUnmatched { .. }
+        | WorkspaceDiagnosticKind::CircularDependenciesAllowUnmatched { .. }
         | WorkspaceDiagnosticKind::OverrideRuleIneffective { .. }
+        | WorkspaceDiagnosticKind::DuplicationThresholdSkipped
         | WorkspaceDiagnosticKind::RequestedRuleOff { .. } => {
             config_entry::config_entry_message(kind)
         }

@@ -10,7 +10,7 @@ use serde::Serialize;
 /// three are appended after the existing five, so the previous order is
 /// unchanged, but a consumer that enumerates `checks[]` sees three new `id`
 /// values.
-pub const DOCTOR_SCHEMA_VERSION: u32 = 2;
+pub const DOCTOR_SCHEMA_VERSION: u32 = 1;
 
 /// Schema projection for the exact doctor envelope version.
 #[cfg(feature = "schema")]
@@ -80,6 +80,12 @@ pub enum DoctorCheckId {
     /// while the graph is discarded on every run, and the graph is the larger
     /// of the two on a real project.
     GraphCache,
+    /// The installed version of the mutation test runner.
+    MutationRunner,
+    /// An installed command uses a retired CLI path.
+    CommandPath,
+    /// A project script or CI job runs multiple fallow analysis commands in sequence.
+    SequentialInvocations,
 }
 
 /// Stable category for a doctor check.
@@ -168,6 +174,18 @@ pub struct DoctorOutput {
     pub checks: Vec<DoctorCheck>,
 }
 
+impl DoctorOutput {
+    /// A failed readiness check prevents analysis.
+    #[must_use]
+    pub fn exit_code(&self) -> u8 {
+        if self.status == DoctorStatus::Fail {
+            crate::exit_code::EXIT_INVALID_INPUT
+        } else {
+            crate::exit_code::EXIT_OK
+        }
+    }
+}
+
 /// Serialize a doctor report with its root discriminator.
 ///
 /// # Errors
@@ -176,7 +194,10 @@ pub struct DoctorOutput {
 pub fn serialize_doctor_json_output(
     output: DoctorOutput,
 ) -> Result<serde_json::Value, serde_json::Error> {
-    serialize_named_json_output(output, "doctor")
+    let code = output.exit_code();
+    let mut report = serialize_named_json_output(output, "doctor")?;
+    report["exit_code"] = code.into();
+    Ok(report)
 }
 
 #[cfg(test)]

@@ -9,20 +9,11 @@
 //!
 //! **Cognitive complexity** (SonarSource): structural increments with nesting penalty.
 //! Counts control flow breaks weighted by nesting depth. Boolean operator sequences
-//! add +1 per operator kind change. Optional chaining (`?.`) is NOT counted (Principle 3).
+//! add +1 per operator kind change, in source order. Optional chaining (`?.`) is NOT counted (Principle 3).
 //!
-//! **React context**: JSX max depth is tracked as descriptive render-layout
-//! context and does not alter cognitive complexity. React hook density and wide
-//! prop interfaces still fold into the EXISTING cognitive metric rather than
-//! minting new tunable rules. These fold as `HookDensity` / `PropCount`
-//! contributions and the raw counts surface as descriptive hotspot context. No
-//! new threshold knob: a god component surfaces through `max_cognitive` /
-//! `max_crap` like any other complex function.
-
-/// Prop count at or below which no cognitive penalty accrues. A handful of props
-/// is normal; a wide prop interface (the god-component shape) folds its excess
-/// into cognitive. Only props beyond this floor are counted.
-const PROP_COUNT_FLOOR: u16 = 4;
+//! **React context**: JSX max depth, hook calls, and destructured prop counts
+//! are tracked as descriptive hotspot context and do not alter cognitive
+//! complexity.
 
 /// Arguments that take the span name of `Effect.fn("span")(...)`: only the
 /// body. The later arguments are pipeline transforms.
@@ -44,6 +35,8 @@ use fallow_types::extract::{
     ComplexityContributionKind, ComplexityMetric, FunctionComplexity,
 };
 
+use crate::complexity_names::NameReach;
+use crate::split_facts::{NO_UNIT, SplitRecorder};
 use crate::{complexity_names, js_text::JsText};
 
 /// Per-function state on the scope stack.
@@ -53,8 +46,6 @@ struct FunctionFrame {
     cyclomatic: u16,
     cognitive: u16,
     nesting_level: u16,
-    /// Track the last logical operator for cognitive boolean sequence detection.
-    last_logical_operator: Option<LogicalOperator>,
     /// Number of parameters (excluding TypeScript's `this` parameter).
     param_count: u8,
     /// Current JSX element nesting depth: how many JSX elements/fragments are
@@ -67,13 +58,16 @@ struct FunctionFrame {
     hook_count: u16,
     /// Number of props destructured from this function's first parameter, if it
     /// is a flat object pattern (`{ a, b, c }`). `0` for a bare `props`
-    /// identifier or no parameter. Folded into cognitive only once the frame is
-    /// known to render JSX (a component), at pop time.
+    /// identifier or no parameter. Descriptive context only.
     prop_count: u16,
     /// Per-increment breakdown accumulated as the function body is walked.
     contributions: Vec<ComplexityContribution>,
     /// Levels of nested functions below this one (`function_hash`).
     height: u32,
+    /// Unit of this frame in the split recorder, [`NO_UNIT`] for the module.
+    unit: u32,
+    /// Number of cognitive increments that carry a nesting penalty.
+    penalized: u16,
 }
 
 #[derive(Clone)]
@@ -132,14 +126,14 @@ pub struct ComplexityVisitor<'a> {
     /// membership chain. Its cyclomatic `||` increments carry the
     /// `literal_membership` flag.
     literal_membership_chain: Option<Span>,
-    /// Spans of `||` expressions that are direct operands of an enclosing
-    /// `||` expression. Such an expression is part of a longer chain, so it
-    /// cannot open a literal membership chain of its own.
-    nested_or_operands: Vec<Span>,
+    /// The logical expression that the visitor enters next as an operand of
+    /// another logical expression, with the operator of that parent.
+    logical_child: Option<(Span, LogicalOperator)>,
+    split: SplitRecorder,
 }
 
 impl<'a> ComplexityVisitor<'a> {
-    pub const fn new(source: &'a str, line_offsets: &'a [u32]) -> Self {
+    pub fn new(source: &'a str, line_offsets: &'a [u32]) -> Self {
         Self {
             stack: Vec::new(),
             results: Vec::new(),
@@ -148,8 +142,24 @@ impl<'a> ComplexityVisitor<'a> {
             pending_identity: None,
             named_generator_call: None,
             literal_membership_chain: None,
-            nested_or_operands: Vec::new(),
+            logical_child: None,
+            split: SplitRecorder::default(),
         }
+    }
+
+    /// Split unit of the innermost function frame.
+    fn unit(&self) -> u32 {
+        self.stack.last().map_or(NO_UNIT, |frame| frame.unit)
+    }
+
+    /// Open the split unit of a function. Call it after the nesting of the
+    /// parent frame went up for the function.
+    fn enter_unit(&mut self, span: Span, has_own_id: bool, params: &FormalParameters<'_>) -> u32 {
+        let (parent, nesting) = self
+            .stack
+            .last()
+            .map_or((NO_UNIT, 0), |frame| (frame.unit, frame.nesting_level));
+        self.split.enter(span, has_own_id, parent, nesting, params)
     }
 
     fn push_function(
@@ -158,6 +168,7 @@ impl<'a> ComplexityVisitor<'a> {
         span: Span,
         param_count: u8,
         prop_count: u16,
+        unit: u32,
     ) {
         self.stack.push(FunctionFrame {
             identity,
@@ -165,7 +176,6 @@ impl<'a> ComplexityVisitor<'a> {
             cyclomatic: 1,
             cognitive: 0,
             nesting_level: 0,
-            last_logical_operator: None,
             param_count,
             jsx_depth: 0,
             jsx_max_depth: 0,
@@ -173,14 +183,12 @@ impl<'a> ComplexityVisitor<'a> {
             prop_count,
             contributions: Vec::new(),
             height: 0,
+            unit,
+            penalized: 0,
         });
     }
 
     fn pop_function(&mut self) {
-        // Fold the component prop count into cognitive before popping, so the
-        // contribution lands on the still-current frame (a prop fold only fires
-        // for a JSX-rendering frame, i.e. a real component).
-        self.fold_component_prop_count();
         if let Some(frame) = self.stack.pop() {
             let (line, col) =
                 fallow_types::extract::byte_offset_to_line_col(self.line_offsets, frame.span.start);
@@ -206,21 +214,26 @@ impl<'a> ComplexityVisitor<'a> {
                 react_prop_count: frame.prop_count,
                 source_hash,
                 contributions: frame.contributions,
+                split_facts: None,
             });
+            self.split.exit(
+                frame.unit,
+                self.results.len() - 1,
+                frame.cognitive,
+                frame.penalized,
+            );
         }
     }
 
     /// Pop the root module frame and emit it as a synthetic `<module>` unit.
     ///
-    /// Separate from [`Self::pop_function`] on three points:
+    /// Separate from [`Self::pop_function`] on two points:
     ///
-    /// 1. No `fold_component_prop_count`. That fold is a component signal and
-    ///    the root frame is not a function, let alone a component.
-    /// 2. The unit is dropped when it never branched (`cyclomatic == 1 &&
+    /// 1. The unit is dropped when it never branched (`cyclomatic == 1 &&
     ///    cognitive == 0`), mirroring the template unit's emission gate. A file
     ///    with no module-scope decision point gets no new unit, so its existing
     ///    numbers are untouched.
-    /// 3. It is anchored and sized by its own contributions rather than by the
+    /// 2. It is anchored and sized by its own contributions rather than by the
     ///    program span, matching the template unit's anchor convention. The
     ///    anchor points at real branching instead of at line 1, and the size is
     ///    the distance between the first and last decision point rather than
@@ -265,34 +278,8 @@ impl<'a> ComplexityVisitor<'a> {
             react_prop_count: 0,
             source_hash: None,
             contributions: frame.contributions,
+            split_facts: None,
         });
-    }
-
-    /// Fold a component's prop count past [`PROP_COUNT_FLOOR`] into cognitive,
-    /// recorded as a single `PropCount` contribution anchored at the function
-    /// span. Fires only when the frame rendered JSX (`jsx_max_depth > 0`), so a
-    /// plain function destructuring an options bag is never penalized. The fold
-    /// is one increment carrying the excess as its weight (a 14-prop component
-    /// with floor 4 adds `+10`), keeping the breakdown reconstructable.
-    fn fold_component_prop_count(&mut self) {
-        let Some(frame) = self.stack.last() else {
-            return;
-        };
-        if frame.jsx_max_depth == 0 || frame.prop_count <= PROP_COUNT_FLOOR {
-            return;
-        }
-        let excess = frame.prop_count - PROP_COUNT_FLOOR;
-        let span = frame.span;
-        self.push_contribution(
-            span,
-            ComplexityMetric::Cognitive,
-            ComplexityContributionKind::PropCount,
-            excess,
-            0,
-        );
-        if let Some(frame) = self.stack.last_mut() {
-            frame.cognitive = frame.cognitive.saturating_add(excess);
-        }
     }
 
     /// Record one increment event at `span` and return nothing; the caller is
@@ -330,6 +317,28 @@ impl<'a> ComplexityVisitor<'a> {
         }
     }
 
+    /// Count one link of an optional chain. Each `?.` is a decision point of
+    /// its own, wherever it is in the chain: `a?.b?.c` has two, and `a?.b.c`
+    /// has one. The span of the link starts where the chain starts, which is
+    /// the wrong line for a chain over many lines. So record the `?.` token,
+    /// the first one after `object`.
+    fn count_optional_link(&mut self, optional: bool, object: &Expression<'_>) {
+        if !optional {
+            return;
+        }
+        let end = object.span().end;
+        let gap = self
+            .source
+            .get(end as usize..)
+            .and_then(|rest| rest.find("?."))
+            .and_then(|gap| u32::try_from(gap).ok())
+            .unwrap_or(0);
+        self.inc_cyclomatic(
+            Span::empty(end + gap),
+            ComplexityContributionKind::OptionalChain,
+        );
+    }
+
     /// Increment cyclomatic complexity for one `||` operator of a literal
     /// membership chain. The count is the same as [`Self::inc_cyclomatic`];
     /// only the recorded contribution carries the `literal_membership` flag.
@@ -352,6 +361,7 @@ impl<'a> ComplexityVisitor<'a> {
         self.push_contribution(span, ComplexityMetric::Cognitive, kind, weight, nesting);
         if let Some(frame) = self.stack.last_mut() {
             frame.cognitive = frame.cognitive.saturating_add(weight);
+            frame.penalized = frame.penalized.saturating_add(1);
         }
     }
 
@@ -382,22 +392,12 @@ impl<'a> ComplexityVisitor<'a> {
         }
     }
 
-    /// Record one React hook call in the current frame: bump the descriptive hook
-    /// count and, when the frame is React-shaped (a component or custom hook by
-    /// naming convention), fold a flat cognitive increment (recorded as
-    /// `HookDensity`). A hook-heavy component accrues cognitive load the same way
-    /// branching does. Gating on the name convention keeps a `use*` call inside an
-    /// ordinary non-React function from accruing the penalty (zero-FP posture).
-    fn record_hook(&mut self, span: Span) {
-        let react_shaped = self.stack.last().is_some_and(|frame| {
-            frame.identity.context_named.is_none()
-                && frame_name_is_react_shaped(&frame.identity.name)
-        });
+    /// Record one React hook call in the current frame for descriptive context.
+    /// Hook calls are function calls, not control-flow breaks, so they do not
+    /// add cognitive complexity.
+    fn record_hook(&mut self) {
         if let Some(frame) = self.stack.last_mut() {
             frame.hook_count = frame.hook_count.saturating_add(1);
-        }
-        if react_shaped {
-            self.inc_cognitive_flat(span, ComplexityContributionKind::HookDensity);
         }
     }
 
@@ -455,39 +455,31 @@ impl<'a> ComplexityVisitor<'a> {
         }
     }
 
-    /// Handle a logical expression for cognitive complexity.
-    /// Sequences of the same operator get +1 total; each operator change adds +1.
-    /// `span` anchors the recorded contribution to the same node as the
-    /// cyclomatic sibling so consumers can group both by line.
-    fn handle_logical_operator(&mut self, op: LogicalOperator, span: Span) {
-        let changed = match self
-            .stack
-            .last()
-            .and_then(|frame| frame.last_logical_operator)
-        {
-            Some(prev) => prev != op,
-            None => true,
+    /// Count the operator sequences of one logical expression for cognitive
+    /// complexity: +1 for the first operator, and +1 for each operator that
+    /// differs from the operator before it in the source. Parentheses do not
+    /// start a sequence. An operand of another kind (a call, `!`, a ternary, a
+    /// JSX element) is not part of the sequence, so a logical expression in it
+    /// starts at `None`. Returns the last operator.
+    ///
+    /// The contribution has the span of the cyclomatic one of the same node,
+    /// so consumers can group both by line.
+    fn count_logical_sequences(
+        &mut self,
+        expr: &LogicalExpression<'_>,
+        previous: Option<LogicalOperator>,
+    ) -> LogicalOperator {
+        let previous = match logical_operand(&expr.left) {
+            Some(left) => Some(self.count_logical_sequences(left, previous)),
+            None => previous,
         };
-        if changed {
-            self.push_contribution(span, ComplexityMetric::Cognitive, logical_kind(op), 1, 0);
-            if let Some(frame) = self.stack.last_mut() {
-                frame.cognitive = frame.cognitive.saturating_add(1);
-                frame.last_logical_operator = Some(op);
-            }
+        if previous != Some(expr.operator) {
+            self.inc_cognitive_flat(expr.span, logical_kind(expr.operator));
         }
-    }
-
-    /// Reset the logical operator tracking (end of a logical expression chain).
-    fn reset_logical_operator(&mut self) {
-        if let Some(frame) = self.stack.last_mut() {
-            frame.last_logical_operator = None;
+        match logical_operand(&expr.right) {
+            Some(right) => self.count_logical_sequences(right, Some(expr.operator)),
+            None => expr.operator,
         }
-    }
-
-    /// Check if a node is the direct child of a `LogicalExpression`.
-    /// Used to avoid resetting the logical operator tracker in the middle of a chain.
-    const fn is_nested_logical(expr: &Expression<'_>) -> bool {
-        matches!(expr, Expression::LogicalExpression(_))
     }
 
     /// Mark the generator call that the current function returns, so that the
@@ -556,12 +548,13 @@ impl<'a> ComplexityVisitor<'a> {
         call: &CallExpression<'_>,
         named: &impl std::ops::RangeBounds<usize>,
         identity: &FunctionIdentity,
+        reach: NameReach,
     ) {
         self.visit_expression(&call.callee);
         for (index, argument) in call.arguments.iter().enumerate() {
             let offered = named.contains(&index)
                 && self.pending_identity.is_none()
-                && self.offer_context_name(argument, identity);
+                && self.offer_context_name(argument, identity, reach);
             self.visit_argument(argument);
             if offered {
                 self.pending_identity = None;
@@ -571,14 +564,23 @@ impl<'a> ComplexityVisitor<'a> {
     }
 
     /// Offer `identity` to one argument. Returns whether the argument can take
-    /// it.
-    fn offer_context_name(&mut self, argument: &Argument<'_>, identity: &FunctionIdentity) -> bool {
+    /// it. A name with [`NameReach::DirectFunctions`] reaches no call
+    /// argument, because the call can name its own generator.
+    fn offer_context_name(
+        &mut self,
+        argument: &Argument<'_>,
+        identity: &FunctionIdentity,
+        reach: NameReach,
+    ) -> bool {
         if matches!(
             argument,
             Argument::FunctionExpression(_) | Argument::ArrowFunctionExpression(_)
         ) {
             self.pending_identity = Some(identity.clone());
             return true;
+        }
+        if reach == NameReach::DirectFunctions {
+            return false;
         }
         let Some(call) = argument
             .as_expression()
@@ -633,6 +635,14 @@ impl<'a> ComplexityVisitor<'a> {
     }
 }
 
+/// The logical expression that `operand` is, also in parentheses.
+fn logical_operand<'e, 'ast>(operand: &'e Expression<'ast>) -> Option<&'e LogicalExpression<'ast>> {
+    match operand.without_parentheses() {
+        Expression::LogicalExpression(inner) => Some(inner),
+        _ => None,
+    }
+}
+
 /// Map a logical operator to its [`ComplexityContributionKind`].
 const fn logical_kind(op: LogicalOperator) -> ComplexityContributionKind {
     match op {
@@ -656,6 +666,7 @@ impl<'ast> Visit<'ast> for ComplexityVisitor<'_> {
             program.span,
             0,
             0,
+            NO_UNIT,
         );
         walk::walk_program(self, program);
         self.pop_module_frame();
@@ -676,6 +687,9 @@ impl<'ast> Visit<'ast> for ComplexityVisitor<'_> {
             .or_else(|| self.pending_identity.take())
             .unwrap_or_else(|| FunctionIdentity::public(ANONYMOUS_FUNCTION_NAME));
 
+        if let Some(id) = func.id.as_ref().filter(|_| func.is_declaration()) {
+            self.split.bind_local_name(self.unit(), id.span);
+        }
         let is_nested = !self.stack.is_empty();
         if is_nested {
             self.inc_nesting();
@@ -683,7 +697,8 @@ impl<'ast> Visit<'ast> for ComplexityVisitor<'_> {
 
         let param_count = Self::count_params(&func.params);
         let prop_count = Self::count_props(&func.params);
-        self.push_function(identity, func.span, param_count, prop_count);
+        let unit = self.enter_unit(func.span, func.id.is_some(), &func.params);
+        self.push_function(identity, func.span, param_count, prop_count, unit);
         walk::walk_function(self, func, flags);
         self.pop_function();
 
@@ -710,7 +725,9 @@ impl<'ast> Visit<'ast> for ComplexityVisitor<'_> {
 
         let param_count = Self::count_params(&arrow.params);
         let prop_count = Self::count_props(&arrow.params);
-        self.push_function(identity, arrow.span, param_count, prop_count);
+        let unit = self.enter_unit(arrow.span, false, &arrow.params);
+        self.split.arrow_body(unit, arrow);
+        self.push_function(identity, arrow.span, param_count, prop_count, unit);
         if let Some(body) = arrow.get_expression() {
             self.name_returned_generator(body);
         }
@@ -723,14 +740,18 @@ impl<'ast> Visit<'ast> for ComplexityVisitor<'_> {
         }
     }
 
+    /// Hold the member name back while the cursor is in a decorator. In
+    /// `@Query(() => [Recipe]) recipes() {}` the name belongs to the method,
+    /// not to the callback that comes first in the source.
+    fn visit_decorator(&mut self, decorator: &Decorator<'ast>) {
+        let member_identity = self.pending_identity.take();
+        walk::walk_decorator(self, decorator);
+        self.pending_identity = member_identity;
+    }
+
     fn visit_method_definition(&mut self, method: &MethodDefinition<'ast>) {
-        // `static_name` has no answer for a private key, so `#work` would fall
-        // through to `<anonymous>` and read as an unnamed unit in every report.
-        if let Some(name) = method.key.static_name() {
-            self.pending_identity = Some(FunctionIdentity::public(name.text().into_owned()));
-        } else if let PropertyKey::PrivateIdentifier(private) = &method.key {
-            self.pending_identity = Some(FunctionIdentity::private(format!("#{}", private.name)));
-        }
+        self.pending_identity = member_identity(&method.key);
+        self.split.own_name_method(&method.value);
         walk::walk_method_definition(self, method);
         self.pending_identity = None;
     }
@@ -739,32 +760,61 @@ impl<'ast> Visit<'ast> for ComplexityVisitor<'_> {
         if let Some(id) = decl.id.get_binding_identifier() {
             self.pending_identity = Some(FunctionIdentity::public(id.name.to_string()));
         }
+        self.split.declarator(self.unit(), decl);
         walk::walk_variable_declarator(self, decl);
         self.pending_identity = None;
     }
 
     fn visit_property_definition(&mut self, prop: &PropertyDefinition<'ast>) {
-        if let Some(name) = prop.key.static_name() {
-            self.pending_identity = Some(FunctionIdentity::public(name.text().into_owned()));
-        } else if let PropertyKey::PrivateIdentifier(private) = &prop.key {
-            self.pending_identity = Some(FunctionIdentity::private(format!("#{}", private.name)));
-        }
+        self.pending_identity = member_identity(&prop.key);
+        self.split.own_member_name(prop.value.as_ref());
         walk::walk_property_definition(self, prop);
         self.pending_identity = None;
+    }
+
+    fn visit_accessor_property(&mut self, prop: &AccessorProperty<'ast>) {
+        self.pending_identity = member_identity(&prop.key);
+        self.split.own_member_name(prop.value.as_ref());
+        walk::walk_accessor_property(self, prop);
+        self.pending_identity = None;
+    }
+
+    /// The name of the binding belongs to the class, not to a function in it.
+    fn visit_class_body(&mut self, body: &ClassBody<'ast>) {
+        self.pending_identity = None;
+        walk::walk_class_body(self, body);
     }
 
     fn visit_object_property(&mut self, prop: &ObjectProperty<'ast>) {
         if let Some(name) = prop.key.static_name() {
             self.pending_identity = Some(FunctionIdentity::public(name.text().into_owned()));
         }
+        self.split.own_member_name(Some(&prop.value));
         walk::walk_object_property(self, prop);
+        self.pending_identity = None;
+    }
+
+    fn visit_object_method_property(&mut self, prop: &ObjectMethodProperty<'ast>) {
+        if let Some(name) = prop.key.static_name() {
+            self.pending_identity = Some(FunctionIdentity::public(name.text().into_owned()));
+        }
+        self.split.own_name_method(&prop.value);
+        walk::walk_object_method_property(self, prop);
         self.pending_identity = None;
     }
 
     fn visit_export_default_declaration(&mut self, decl: &ExportDefaultDeclaration<'ast>) {
         self.pending_identity = Some(FunctionIdentity::public("default"));
+        if let ExportDefaultDeclarationKind::FunctionDeclaration(function) = &decl.declaration {
+            self.split.exported_function(function);
+        }
         walk::walk_export_default_declaration(self, decl);
         self.pending_identity = None;
+    }
+
+    fn visit_export_declaration(&mut self, decl: &ExportDeclaration<'ast>) {
+        self.split.exported_declaration(&decl.declaration);
+        walk::walk_export_declaration(self, decl);
     }
 
     fn visit_if_statement(&mut self, stmt: &IfStatement<'ast>) {
@@ -846,6 +896,9 @@ impl<'ast> Visit<'ast> for ComplexityVisitor<'_> {
     fn visit_catch_clause(&mut self, clause: &CatchClause<'ast>) {
         self.inc_cyclomatic(clause.span, ComplexityContributionKind::Catch);
         self.inc_cognitive_with_nesting(clause.span, ComplexityContributionKind::Catch);
+        if let Some(param) = &clause.param {
+            self.split.bind_local(self.unit(), &param.pattern);
+        }
         self.inc_nesting();
         walk::walk_catch_clause(self, clause);
         self.dec_nesting();
@@ -862,22 +915,16 @@ impl<'ast> Visit<'ast> for ComplexityVisitor<'_> {
     }
 
     fn visit_logical_expression(&mut self, expr: &LogicalExpression<'ast>) {
-        let chain_root = !self.nested_or_operands.contains(&expr.span);
-        let opens_chain = chain_root
+        let parent = self
+            .logical_child
+            .take()
+            .filter(|(child, _)| *child == expr.span)
+            .map(|(_, operator)| operator);
+        let opens_chain = parent != Some(LogicalOperator::Or)
             && self.literal_membership_chain.is_none()
             && crate::literal_membership::is_literal_membership_chain(expr);
         if opens_chain {
             self.literal_membership_chain = Some(expr.span);
-        }
-        let nested_operands_before = self.nested_or_operands.len();
-        if expr.operator == LogicalOperator::Or {
-            for operand in [&expr.left, &expr.right] {
-                if let Expression::LogicalExpression(inner) = operand.without_parentheses()
-                    && inner.operator == LogicalOperator::Or
-                {
-                    self.nested_or_operands.push(inner.span);
-                }
-            }
         }
         if self.literal_membership_chain.is_some() && expr.operator == LogicalOperator::Or {
             self.inc_cyclomatic_literal_membership(expr.span);
@@ -885,17 +932,14 @@ impl<'ast> Visit<'ast> for ComplexityVisitor<'_> {
             self.inc_cyclomatic(expr.span, logical_kind(expr.operator));
         }
 
-        self.handle_logical_operator(expr.operator, expr.span);
-
-        self.visit_expression(&expr.left);
-
-        self.visit_expression(&expr.right);
-
-        if !Self::is_nested_logical(&expr.right) && !Self::is_nested_logical(&expr.left) {
-            self.reset_logical_operator();
+        if parent.is_none() {
+            self.count_logical_sequences(expr, None);
+        }
+        for operand in [&expr.left, &expr.right] {
+            self.logical_child = logical_operand(operand).map(|child| (child.span, expr.operator));
+            self.visit_expression(operand);
         }
 
-        self.nested_or_operands.truncate(nested_operands_before);
         if opens_chain {
             self.literal_membership_chain = None;
         }
@@ -913,31 +957,53 @@ impl<'ast> Visit<'ast> for ComplexityVisitor<'_> {
         walk::walk_assignment_expression(self, expr);
     }
 
-    fn visit_chain_expression(&mut self, expr: &ChainExpression<'ast>) {
-        match &expr.expression {
-            ChainElement::CallExpression(call) => {
-                if call.optional {
-                    self.inc_cyclomatic(call.span, ComplexityContributionKind::OptionalChain);
-                }
-            }
-            ChainElement::StaticMemberExpression(member) => {
-                if member.optional {
-                    self.inc_cyclomatic(member.span, ComplexityContributionKind::OptionalChain);
-                }
-            }
-            ChainElement::ComputedMemberExpression(member) => {
-                if member.optional {
-                    self.inc_cyclomatic(member.span, ComplexityContributionKind::OptionalChain);
-                }
-            }
-            ChainElement::PrivateFieldExpression(field) => {
-                if field.optional {
-                    self.inc_cyclomatic(field.span, ComplexityContributionKind::OptionalChain);
-                }
-            }
-            ChainElement::TSNonNullExpression(_) => {}
-        }
-        walk::walk_chain_expression(self, expr);
+    fn visit_simple_assignment_target(&mut self, target: &SimpleAssignmentTarget<'ast>) {
+        self.split.write_target(self.unit(), target, self.source);
+        walk::walk_simple_assignment_target(self, target);
+    }
+
+    fn visit_new_expression(&mut self, expr: &NewExpression<'ast>) {
+        self.split.inline_arguments(&expr.arguments);
+        walk::walk_new_expression(self, expr);
+    }
+
+    fn visit_identifier_reference(&mut self, id: &IdentifierReference<'ast>) {
+        self.split.identifier(id.span);
+    }
+
+    fn visit_static_member_expression(&mut self, expr: &StaticMemberExpression<'ast>) {
+        self.count_optional_link(expr.optional, &expr.object);
+        self.split.member(expr.span, expr.property.span);
+        walk::walk_static_member_expression(self, expr);
+    }
+
+    fn visit_private_field_expression(&mut self, expr: &PrivateFieldExpression<'ast>) {
+        self.count_optional_link(expr.optional, &expr.object);
+        self.split.member(expr.span, expr.field.span);
+        walk::walk_private_field_expression(self, expr);
+    }
+
+    fn visit_ts_type(&mut self, ty: &TSType<'ast>) {
+        self.split.enter_type();
+        walk::walk_ts_type(self, ty);
+        self.split.leave_type();
+    }
+
+    fn visit_ts_interface_declaration(&mut self, decl: &TSInterfaceDeclaration<'ast>) {
+        self.split.enter_type();
+        walk::walk_ts_interface_declaration(self, decl);
+        self.split.leave_type();
+    }
+
+    fn visit_ts_class_implements(&mut self, implements: &TSClassImplements<'ast>) {
+        self.split.enter_type();
+        walk::walk_ts_class_implements(self, implements);
+        self.split.leave_type();
+    }
+
+    fn visit_computed_member_expression(&mut self, expr: &ComputedMemberExpression<'ast>) {
+        self.count_optional_link(expr.optional, &expr.object);
+        walk::walk_computed_member_expression(self, expr);
     }
 
     fn visit_break_statement(&mut self, stmt: &BreakStatement<'ast>) {
@@ -971,54 +1037,63 @@ impl<'ast> Visit<'ast> for ComplexityVisitor<'_> {
     fn visit_return_statement(&mut self, stmt: &ReturnStatement<'ast>) {
         if let Some(argument) = &stmt.argument {
             self.name_returned_generator(argument);
+            self.split.returned(self.unit(), argument);
         }
         walk::walk_return_statement(self, stmt);
         self.named_generator_call = None;
     }
 
     fn visit_call_expression(&mut self, call: &CallExpression<'ast>) {
+        self.count_optional_link(call.optional, &call.callee);
         if let Expression::Identifier(callee) = &call.callee
             && is_hook_callee(callee.name.as_str())
         {
-            self.record_hook(call.span);
+            self.record_hook();
         }
+        let (unit, nesting) = self
+            .stack
+            .last()
+            .map_or((NO_UNIT, 0), |frame| (frame.unit, frame.nesting_level));
+        self.split.call(unit, nesting, call, self.source);
         if let Some(identity) = self.take_named_generator_call(call.span) {
-            let identity =
-                complexity_names::span_name(call).map_or(identity, FunctionIdentity::from_context);
+            let identity = match complexity_names::span_name(call, self.source) {
+                Some(span) if span.reach == NameReach::Calls => {
+                    FunctionIdentity::from_context(span.name)
+                }
+                _ => identity,
+            };
             self.visit_call_with_named_generators(call, &identity);
             return;
         }
-        if let Some(span) = complexity_names::span_name(call) {
-            let identity = FunctionIdentity::from_context(span);
-            self.visit_call_with_context_name(call, &SPAN_NAMED_ARGUMENTS, &identity);
+        if let Some(span) = complexity_names::span_name(call, self.source) {
+            let identity = FunctionIdentity::from_context(span.name);
+            self.visit_call_with_context_name(call, &SPAN_NAMED_ARGUMENTS, &identity, span.reach);
             return;
         }
-        if let Some(name) = complexity_names::string_keyed_call_name(call) {
-            let identity = FunctionIdentity::from_context(name);
-            self.visit_call_with_context_name(call, &STRING_KEYED_ARGUMENTS, &identity);
+        if let Some(name) = complexity_names::string_keyed_call_name(call, self.source) {
+            let identity = FunctionIdentity::from_context(name.name);
+            self.visit_call_with_context_name(call, &STRING_KEYED_ARGUMENTS, &identity, name.reach);
             return;
         }
         walk::walk_call_expression(self, call);
     }
 }
 
-/// Whether a function-frame name marks a React component (capitalized) or a
-/// custom hook (`use<Uppercase>`). Used to gate the hook-density cognitive fold
-/// so only React-shaped frames accrue it.
-fn frame_name_is_react_shaped(name: &str) -> bool {
-    let first = name.chars().next();
-    if first.is_some_and(char::is_uppercase) {
-        return true;
+/// The name that a class member gives to its function. `static_name` has no
+/// answer for a private key, so `#work` needs its own case.
+fn member_identity(key: &PropertyKey<'_>) -> Option<FunctionIdentity> {
+    if let PropertyKey::PrivateIdentifier(private) = key {
+        return Some(FunctionIdentity::private(format!("#{}", private.name)));
     }
-    name.strip_prefix("use")
-        .and_then(|rest| rest.chars().next())
-        .is_some_and(char::is_uppercase)
+    key.static_name()
+        .map(|name| FunctionIdentity::public(name.text().into_owned()))
 }
 
 /// Whether a callee identifier names a React hook: a built-in
-/// (`useState` / `useEffect` / `useMemo` / `useCallback`) or any custom `use*`
-/// hook (`use` followed by an uppercase letter, so a bare `use` / `used` is not
-/// a hook). Mirrors the React extractor's `hook_kind` / `is_custom_hook_name`.
+/// (`useState`, `useEffect`, `useMemo`, `useCallback`, `useRef`, etc.) or any
+/// custom `use*` hook (`use` followed by an uppercase letter, so a bare `use` /
+/// `used` is not a hook). Mirrors the React extractor's `hook_kind` /
+/// `is_custom_hook_name`.
 fn is_hook_callee(name: &str) -> bool {
     name.strip_prefix("use")
         .and_then(|rest| rest.chars().next())
@@ -1035,7 +1110,11 @@ pub fn compute_complexity(
 
     visitor.visit_program(program);
 
-    visitor.results
+    let ComplexityVisitor {
+        mut results, split, ..
+    } = visitor;
+    split.finish(source, &mut results);
+    results
 }
 
 #[cfg(all(test, not(miri)))]

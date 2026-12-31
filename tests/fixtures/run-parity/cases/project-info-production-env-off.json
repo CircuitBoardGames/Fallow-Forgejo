@@ -1,0 +1,66 @@
+{
+  "name": "project-info-production-env-off",
+  "files": {
+    ".fallowrc.json": "{\"production\":true}",
+    "package.json": "{}"
+  },
+  "env": {
+    "FALLOW_PRODUCTION": "0"
+  },
+  "inputs": {
+    "mcp": {
+      "tool": "project",
+      "params": {
+        "kind": "info"
+      }
+    },
+    "cli": {
+      "argv": [
+        "fallow",
+        "project",
+        "info"
+      ]
+    },
+    "api": {
+      "entry": "list"
+    },
+    "node": {
+      "function": "project",
+      "options": {}
+    },
+    "lsp": {
+      "not_expressible": "The language server has no list command"
+    },
+    "vscode": {
+      "not_expressible": "The editor has no list input for the language server"
+    }
+  },
+  "expected": {
+    "surface": "<row>",
+    "command": "list",
+    "analyses.dead_code.production": {
+      "value": false,
+      "source": "environment:FALLOW_PRODUCTION"
+    }
+  },
+  "deviations": {
+    "api": {
+      "reason": "The Rust API reads no FALLOW_PRODUCTION* variable",
+      "expected": {
+        "analyses.dead_code.production": {
+          "value": true,
+          "source": "config-file:production"
+        }
+      }
+    },
+    "node": {
+      "reason": "Node reads the production setting from the project config and ignores FALLOW_PRODUCTION.",
+      "expected": {
+        "analyses.dead_code.production": {
+          "value": true,
+          "source": "config-file:production"
+        }
+      }
+    }
+  }
+}

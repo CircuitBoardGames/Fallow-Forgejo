@@ -18,11 +18,12 @@ Run a capped live pass:
 python3 scripts/public-config-corpus.py \
   --limit 40 \
   --search-timeout 30 \
-  --timeout 15 \
-  --output docs/public-config-corpus.md
+  --timeout 15
 ```
 
-The default cache lives under `.fallow/public-config-corpus/`, which is intentionally untracked. The manifest is written to `.fallow/public-config-corpus/manifest.json` unless `--manifest` is provided.
+The default cache lives under `.fallow/public-config-corpus/`, which is intentionally untracked. The report is written to `.fallow/public-config-corpus/report.md` unless `--output` is provided, and the manifest to `.fallow/public-config-corpus/manifest.json` unless `--manifest` is provided. Review the report before you quote it in a tracked file. The script refuses to write the report over this runbook.
+
+An authenticated code search also returns private repositories that the token can read. The script keeps only results whose repository is marked public (`isPrivate: false`). It counts the other results in the "Skipped results without public visibility" line of the report and leaves no other trace of them.
 
 For reviewable local testing without GitHub access:
 
@@ -74,6 +75,49 @@ Artifacts:
 Artifacts intentionally contain compact counts, command names, public repo refs,
 and project ids only. They do not store raw Fallow JSON, source snippets, or
 absolute project paths.
+
+## Colab Live Fieldwork
+
+Run latest or candidate Fallow binaries across public Fallow and Knip repositories on a Colab `--high-mem` Linux x86_64 VM.
+
+Prerequisites:
+
+- `gh` authenticated locally with code-search access. GitHub tokens stay on your machine and never go to Colab.
+- `colab` CLI (`uv tool install google-colab-cli`) authenticated with your Google account.
+
+Run a live sweep over external public repositories:
+
+```bash
+python3 scripts/colab-fieldwork.py \
+  --fallow-limit 30 \
+  --knip-limit 30
+```
+
+Compare a baseline release against a candidate release or a local Linux x86_64 binary on one manifest:
+
+```bash
+python3 scripts/colab-fieldwork.py \
+  --from-manifest .fallow/colab-fieldwork/<run>/manifest.json \
+  --baseline v3.54.0 \
+  --candidate v3.55.0
+```
+
+Default Fallow runs never execute repository code. Pass `--with-knip` to also run a pinned Knip CLI after all Fallow runs finish. Note that Knip loads repository config files (such as `knip.ts` and plugin configs), which executes untrusted repository code on the Colab VM.
+
+The controller writes untracked outputs to `.fallow/colab-fieldwork/<timestamp>/`:
+
+- `manifest.json`: discovered public repositories and skipped non-public count
+- `results.jsonl`: per-repository metrics, deltas, and samples
+- `report.md`: Markdown triage report
+- `meta.json`: versions and run timing
+
+The controller downloads complete or partial outputs before it stops the VM, deletes the temporary Colab session config file, and refuses to overwrite this runbook.
+
+Run the offline tests without GitHub or Colab access:
+
+```bash
+node --test scripts/colab-fieldwork.test.mjs
+```
 
 ## Reproducibility
 

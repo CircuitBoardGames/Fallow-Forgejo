@@ -7,6 +7,7 @@ use fallow_types::discover::FileId;
 use fallow_types::extract::ExportName;
 
 use super::Plugin;
+use crate::discover::project_read;
 
 const ENABLERS: &[&str] = &["@pinia/nuxt"];
 const STORE_DIRS: &[&str] = &["stores", "app/stores"];
@@ -27,16 +28,19 @@ impl Plugin for PiniaPlugin {
         let mut rules = Vec::new();
         for dir in STORE_DIRS {
             let base = root.join(dir);
-            if base.is_dir() {
-                collect_store_auto_imports(&base, &mut rules);
+            if crate::discover::project_read::is_probed_dir_if_cached(&base) {
+                collect_store_auto_imports(root, &base, &mut rules);
             }
         }
         rules
     }
 }
 
-fn collect_store_auto_imports(dir: &Path, rules: &mut Vec<AutoImportRule>) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
+/// Add a rule for each named value export of the files directly in `dir`.
+/// `@pinia/nuxt` adds the directory to the Nuxt import directories, and Nuxt
+/// then auto-imports every export, whatever its name is.
+fn collect_store_auto_imports(root: &Path, dir: &Path, rules: &mut Vec<AutoImportRule>) {
+    let Some(entries) = project_read::read_project_dir(root, dir) else {
         return;
     };
     for entry in entries.flatten() {
@@ -47,17 +51,15 @@ fn collect_store_auto_imports(dir: &Path, rules: &mut Vec<AutoImportRule>) {
         if file_type.is_dir() || !has_store_extension(&path) {
             continue;
         }
-        let Ok(source) = std::fs::read_to_string(&path) else {
+        let Some(source) = project_read::read_project_file(root, &path) else {
             continue;
         };
         let module = fallow_extract::parse_source_to_module(FileId(0), &path, &source, 0, false);
         for export in module.exports.iter() {
-            if export.is_type_only {
+            if export.is_type_only() {
                 continue;
             }
-            if let ExportName::Named(name) = &export.name
-                && is_store_export_name(name)
-            {
+            if let ExportName::Named(name) = &export.name {
                 push_store_rule(rules, name.clone(), path.clone());
             }
         }
@@ -72,10 +74,6 @@ fn has_store_extension(path: &Path) -> bool {
                 .iter()
                 .any(|candidate| ext.eq_ignore_ascii_case(candidate))
         })
-}
-
-fn is_store_export_name(name: &str) -> bool {
-    name.starts_with("use") && name.ends_with("Store") && name.len() > "useStore".len()
 }
 
 fn push_store_rule(rules: &mut Vec<AutoImportRule>, name: String, source: PathBuf) {
@@ -107,27 +105,7 @@ mod tests {
     }
 
     #[test]
-    fn enabler_is_pinia_nuxt() {
-        let plugin = PiniaPlugin;
-        assert_eq!(plugin.enablers(), &["@pinia/nuxt"]);
-    }
-
-    #[test]
-    fn is_enabled_with_pinia_nuxt_dep() {
-        let plugin = PiniaPlugin;
-        let deps = vec!["@pinia/nuxt".to_string()];
-        assert!(plugin.is_enabled_with_deps(&deps, Path::new("/project")));
-    }
-
-    #[test]
-    fn is_not_enabled_without_pinia_nuxt_dep() {
-        let plugin = PiniaPlugin;
-        let deps = vec!["pinia".to_string(), "nuxt".to_string()];
-        assert!(!plugin.is_enabled_with_deps(&deps, Path::new("/project")));
-    }
-
-    #[test]
-    fn auto_imports_emit_named_store_exports() {
+    fn auto_imports_emit_each_named_value_export() {
         let tmp = tempfile::tempdir().expect("temp dir");
         let root = tmp.path();
         write_file(
@@ -135,17 +113,41 @@ mod tests {
             "stores/user.ts",
             r#"
                 export const useUserStore = defineStore("user", () => ({}));
-                export const unusedStoreHelper = () => null;
+                export const cartStore = defineStore("cart", () => ({}));
+                export interface User { name: string }
             "#,
         );
 
         let rules = PiniaPlugin.auto_imports(root);
 
         assert!(has_rule(&rules, "useUserStore", "stores/user.ts", root));
+        assert!(has_rule(&rules, "cartStore", "stores/user.ts", root));
         assert!(
-            !has_rule(&rules, "unusedStoreHelper", "stores/user.ts", root),
-            "non-store exports must not become Pinia auto-import providers"
+            !has_rule(&rules, "User", "stores/user.ts", root),
+            "a type export is not an auto-import provider"
         );
+    }
+
+    /// A store file or a store directory that links out of the project is
+    /// not read.
+    #[test]
+    #[cfg(unix)]
+    fn auto_imports_do_not_read_stores_that_link_out_of_the_project() {
+        let tmp = tempfile::tempdir().expect("temp dir");
+        let root = tmp.path().join("project");
+        let outside = tmp.path().join("elsewhere");
+        write_file(
+            &outside,
+            "user.ts",
+            r#"export const useUserStore = defineStore("user", () => ({}));"#,
+        );
+        std::fs::create_dir_all(root.join("stores")).expect("create stores dir");
+        std::fs::create_dir_all(root.join("app")).expect("create app dir");
+        std::os::unix::fs::symlink(outside.join("user.ts"), root.join("stores/user.ts"))
+            .expect("link");
+        std::os::unix::fs::symlink(&outside, root.join("app/stores")).expect("link");
+
+        assert!(PiniaPlugin.auto_imports(&root).is_empty());
     }
 
     #[test]
@@ -171,7 +173,7 @@ mod tests {
     }
 
     #[test]
-    fn auto_imports_ignore_type_only_and_non_store_exports() {
+    fn auto_imports_ignore_type_only_exports() {
         let tmp = tempfile::tempdir().expect("temp dir");
         let root = tmp.path();
         write_file(
@@ -187,7 +189,8 @@ mod tests {
 
         let rules = PiniaPlugin.auto_imports(root);
 
-        assert!(rules.is_empty(), "no export should match use<Name>Store");
+        let names: Vec<&str> = rules.iter().map(|rule| rule.name.as_str()).collect();
+        assert_eq!(names, ["useUser", "useStore"]);
     }
 
     #[test]

@@ -3,7 +3,6 @@
 //! bindings is arg-level with the trace anchored at the original read, while
 //! over-cap chains degrade to module-level (never a false arg-level).
 
-use fallow_config::Severity;
 use fallow_core::results::{AnalysisResults, SecurityFinding, TaintConfidence, TraceHopRole};
 
 use super::common::{create_config_with_rules, fixture_path};
@@ -13,9 +12,9 @@ const FIXTURE: &str = "security-multihop-taint-1146";
 fn analyze_fixture() -> AnalysisResults {
     let root = fixture_path(FIXTURE);
     let config = create_config_with_rules(root, |rules| {
-        rules.security_sink = Severity::Warn;
+        super::common::enable_security_group(rules, "security-sinks");
     });
-    fallow_core::analyze(&config).expect("analysis should succeed")
+    crate::run(&config).expect("analysis should succeed")
 }
 
 fn finding_on<'a>(results: &'a AnalysisResults, suffix: &str) -> &'a SecurityFinding {

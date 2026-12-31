@@ -1,5 +1,7 @@
 //! Health output context, grouping, timings, and report assembly.
 
+use crate::health::HealthExecutionFlags;
+use crate::health::grouping::HealthGroupingInputFlags;
 use std::time::Instant;
 
 use fallow_config::{ResolvedConfig, WorkspaceInfo};
@@ -47,11 +49,12 @@ pub(super) struct HealthOutputBuildInput<'a, R> {
     config: &'a ResolvedConfig,
     modules: &'a [crate::source::ModuleInfo],
     file_paths: &'a rustc_hash::FxHashMap<crate::discover::FileId, &'a std::path::PathBuf>,
+    diff_index: Option<&'a fallow_output::DiffIndex>,
     group_resolver: Option<&'a R>,
     needs_file_scores: bool,
     report_coverage_gaps: bool,
     has_istanbul_coverage: bool,
-    threshold_overrides: Vec<fallow_output::ThresholdOverrideState>,
+    threshold_overrides: super::threshold_overrides::ThresholdOverrideRows,
     max_cyclomatic: u16,
     max_cognitive: u16,
     max_crap: f64,
@@ -63,6 +66,7 @@ pub(super) struct HealthOutputBuildInput<'a, R> {
     sev_critical: usize,
     sev_high: usize,
     sev_moderate: usize,
+    findings_gate: crate::results::HealthFindingsGate,
     baseline_staleness: Option<fallow_output::BaselineStaleness>,
     timing_base: HealthTimingBaseInput,
     start: &'a Instant,
@@ -75,6 +79,8 @@ pub(super) struct HealthOutputSectionInput {
     findings: Vec<ComplexityViolation>,
     /// The findings before `--top`, when a grouped run truncated them.
     group_findings: Option<Vec<ComplexityViolation>>,
+    /// The report's `crap_unmatched` list.
+    crap_unmatched: Option<Vec<fallow_output::CrapUnmatchedFunction>>,
 }
 
 struct HealthOutputSupportingParts {
@@ -95,9 +101,11 @@ pub(super) fn prepare_health_output_context<R>(
         sev_critical,
         sev_high,
         sev_moderate,
+        findings_gate,
         loaded_baseline: _,
         baseline_staleness,
         group_findings,
+        crap_unmatched,
     } = input.findings_data;
 
     HealthOutputContext {
@@ -105,6 +113,7 @@ pub(super) fn prepare_health_output_context<R>(
             config: input.config,
             modules: input.modules,
             file_paths: &input.scope.file_paths,
+            diff_index: input.scope.diff_index,
             group_resolver: input.scope.group_resolver.as_ref(),
             needs_file_scores: input.needs_file_scores,
             report_coverage_gaps: input.report_coverage_gaps,
@@ -121,6 +130,7 @@ pub(super) fn prepare_health_output_context<R>(
             sev_critical,
             sev_high,
             sev_moderate,
+            findings_gate,
             baseline_staleness,
             timing_base: input.timings.into_base_input(complexity_ms),
             start: input.start,
@@ -131,6 +141,7 @@ pub(super) fn prepare_health_output_context<R>(
             vital_data: input.vital_data,
             findings,
             group_findings,
+            crap_unmatched,
         },
     }
 }
@@ -150,9 +161,19 @@ pub(super) fn build_health_output_parts<R: super::HealthGroupResolver>(
         vital_data,
         findings,
         group_findings,
+        crap_unmatched,
     } = sections;
+    let fail_on_findings = opts
+        .gates
+        .flags
+        .contains(crate::health::HealthGateFlags::FAIL_ON_FINDINGS);
     let coverage_gaps_has_findings =
         health_coverage_gaps_has_findings(analysis_data.score_output.as_ref());
+    let coverage_gaps_has_error_findings = health_coverage_gaps_has_error_findings(
+        analysis_data.score_output.as_ref(),
+        build.config,
+        fail_on_findings,
+    );
     let action_ctx = build_health_action_context(
         opts,
         build.config,
@@ -161,22 +182,26 @@ pub(super) fn build_health_output_parts<R: super::HealthGroupResolver>(
         build.max_crap,
     );
 
-    let HealthOutputSupportingParts { grouping, timings } =
-        build_health_supporting_parts(HealthSupportingPartsInput {
-            opts,
-            build,
-            analysis_data: &analysis_data,
-            derived_sections: &derived_sections,
-            vital_data: &vital_data,
-            findings: group_findings.as_deref().unwrap_or(&findings),
-            action_ctx: &action_ctx,
-        });
-    let grouping = grouping.map(|mut built| {
-        if let Some(baseline) = vital_data.trend_baseline.as_ref() {
-            grouping::apply_group_trends(&mut built, baseline, &build.config.root, opts.quiet);
-        }
-        built
+    let HealthOutputSupportingParts {
+        mut grouping,
+        timings,
+    } = build_health_supporting_parts(HealthSupportingPartsInput {
+        opts,
+        build,
+        analysis_data: &analysis_data,
+        derived_sections: &derived_sections,
+        vital_data: &vital_data,
+        findings: group_findings.as_deref().unwrap_or(&findings),
+        action_ctx: &action_ctx,
     });
+    if let (Some(built), Some(baseline)) = (grouping.as_mut(), vital_data.trend_baseline.as_ref()) {
+        grouping::apply_group_trends(
+            built,
+            baseline,
+            build.config,
+            opts.flags.contains(HealthExecutionFlags::QUIET),
+        );
+    }
     maybe_save_health_snapshot(&HealthSnapshotSaveInput {
         opts,
         vital_signs: &vital_data.vital_signs,
@@ -186,7 +211,7 @@ pub(super) fn build_health_output_parts<R: super::HealthGroupResolver>(
         has_istanbul_coverage: build.has_istanbul_coverage,
         groups: grouping.as_ref().map(grouping::snapshot_grouping),
     })?;
-    let grouping = grouping.map(|built| built.grouping);
+    let mut grouping = grouping.map(|built| built.grouping);
 
     let framework_health = build_framework_health_diagnostics(
         build.config,
@@ -194,7 +219,18 @@ pub(super) fn build_health_output_parts<R: super::HealthGroupResolver>(
         analysis_data.framework_health_facts,
     );
 
-    let cyclomatic_policy = build.config.health.cyclomatic_policy;
+    // Read before the report drops the rows under `--score`, so the
+    // stale-threshold-override gate judges the same rows on every section mix.
+    // Copied only when the gate is armed.
+    let judged_threshold_overrides = (build.threshold_overrides.judged
+        && opts
+            .gates
+            .stale_threshold_override_level(&build.config.health)
+            .is_some())
+    .then(|| build.threshold_overrides.config.clone());
+    let unmeasured_score_points =
+        unmeasured_score_points(opts, build, &derived_sections, &vital_data);
+
     let mut report = build_health_report_from_pipeline(
         opts,
         &action_ctx,
@@ -207,17 +243,70 @@ pub(super) fn build_health_output_parts<R: super::HealthGroupResolver>(
             framework_health,
         ),
     );
-    report.summary.cyclomatic_policy =
-        (!cyclomatic_policy.is_standard()).then_some(cyclomatic_policy);
-    report.summary.max_file_lines_threshold =
-        (build.max_file_lines > 0).then_some(build.max_file_lines);
+    set_threshold_summary(&mut report, opts, build);
+    report.crap_unmatched = crap_unmatched;
+    split_report_thresholds(
+        &mut report,
+        grouping.as_mut(),
+        build.config,
+        &action_ctx,
+        fail_on_findings,
+    );
 
     Ok(HealthOutputParts {
         report,
         grouping,
         timings,
         coverage_gaps_has_findings,
+        coverage_gaps_has_error_findings,
+        judged_threshold_overrides,
+        findings_gate: build.findings_gate,
+        unmeasured_score_points,
     })
+}
+
+fn unmeasured_score_points<R>(
+    opts: &HealthOptions<'_>,
+    build: &HealthOutputBuildInput<'_, R>,
+    derived_sections: &HealthDerivedSections,
+    vital_data: &HealthVitalData,
+) -> f64 {
+    let has_in_scope_file = match build.diff_index {
+        Some(diff_index) => derived_sections
+            .candidate_paths
+            .iter()
+            .any(|path| super::filters::diff_keeps_path(diff_index, path, &build.config.root)),
+        None => !derived_sections.candidate_paths.is_empty(),
+    };
+    if !has_in_scope_file {
+        return 0.0;
+    }
+    let hotspots_asked = opts.flags.contains(HealthExecutionFlags::HOTSPOTS)
+        || opts.flags.contains(HealthExecutionFlags::TARGETS);
+    crate::vital_signs::unmeasured_hotspot_points(
+        hotspots_asked,
+        derived_sections.hotspot_summary.as_ref(),
+        vital_data.health_score.as_ref(),
+    )
+}
+
+fn set_threshold_summary<R>(
+    report: &mut fallow_output::HealthReport,
+    opts: &HealthOptions<'_>,
+    build: &HealthOutputBuildInput<'_, R>,
+) {
+    let cyclomatic_policy = build.config.health.cyclomatic_policy;
+    report.summary.cyclomatic_policy =
+        (!cyclomatic_policy.is_standard()).then_some(cyclomatic_policy);
+    report.summary.max_file_lines_threshold =
+        (build.max_file_lines > 0).then_some(build.max_file_lines);
+    let measured_only = opts
+        .coverage_inputs
+        .crap_coverage
+        .resolve(build.config.health.crap_coverage)
+        == fallow_config::CrapCoverage::Measured;
+    report.summary.crap_coverage = (measured_only && build.has_istanbul_coverage)
+        .then_some(fallow_config::CrapCoverage::Measured);
 }
 
 fn build_health_report_pipeline_input<R>(
@@ -299,12 +388,15 @@ fn build_health_output_grouping<R: super::HealthGroupResolver>(
         score_output: input.analysis_data.score_output.as_ref(),
         file_scores,
         findings: input.findings,
-        hotspots: input
-            .derived_sections
-            .group_lists
-            .hotspots
-            .as_deref()
-            .unwrap_or(&input.derived_sections.hotspots),
+        threshold_findings: &input.build.threshold_overrides.threshold_findings,
+        hotspots: input.derived_sections.hotspot_summary.as_ref().map(|_| {
+            input
+                .derived_sections
+                .group_lists
+                .hotspots
+                .as_deref()
+                .unwrap_or(&input.derived_sections.hotspots)
+        }),
         vital_data: input.vital_data,
         targets: input
             .derived_sections
@@ -312,7 +404,7 @@ fn build_health_output_grouping<R: super::HealthGroupResolver>(
             .targets
             .as_deref()
             .unwrap_or(&input.derived_sections.targets),
-        dupes_report: input.derived_sections.dupes_report.as_ref(),
+        duplication_report: input.derived_sections.duplication_report.as_deref(),
         needs_file_scores: input.build.needs_file_scores,
         action_ctx: input.action_ctx,
     })
@@ -321,7 +413,7 @@ fn build_health_output_grouping<R: super::HealthGroupResolver>(
 struct HealthReportPipelineInput {
     report_coverage_gaps: bool,
     findings: Vec<ComplexityViolation>,
-    threshold_overrides: Vec<fallow_output::ThresholdOverrideState>,
+    threshold_overrides: super::threshold_overrides::ThresholdOverrideRows,
     files_analyzed: usize,
     total_functions: usize,
     total_above_threshold: usize,
@@ -397,10 +489,11 @@ struct HealthGroupingContextInput<'a, R> {
     score_output: Option<&'a scoring::FileScoreOutput>,
     file_scores: &'a [FileHealthScore],
     findings: &'a [ComplexityViolation],
-    hotspots: &'a [HotspotEntry],
+    threshold_findings: &'a [fallow_output::InvalidThresholdOverrideFinding],
+    hotspots: Option<&'a [HotspotEntry]>,
     vital_data: &'a HealthVitalData,
     targets: &'a [RefactoringTarget],
-    dupes_report: Option<&'a crate::duplicates::DuplicationReport>,
+    duplication_report: Option<&'a crate::duplication::DuplicationReport>,
     needs_file_scores: bool,
     action_ctx: &'a fallow_output::HealthActionContext,
 }
@@ -422,14 +515,24 @@ fn build_health_grouping_from_context<R: super::HealthGroupResolver>(
             score_output: input.score_output,
             file_scores: input.file_scores,
             findings: input.findings,
+            threshold_findings: input.threshold_findings,
             hotspots: input.hotspots,
             large_functions: &input.vital_data.large_functions,
             targets: input.targets,
-            score_requested: input.opts.score,
-            dupes_report: input.opts.score.then_some(input.dupes_report).flatten(),
-            needs_file_scores: input.needs_file_scores,
-            needs_hotspots: input.opts.hotspots || input.opts.targets,
-            show_vital_signs: !input.opts.score_only_output,
+            flags: fallow_types::flag_set!(HealthGroupingInputFlags {
+                SCORE_REQUESTED: input.opts.flags.contains(HealthExecutionFlags::SCORE),
+                NEEDS_FILE_SCORES: input.needs_file_scores,
+                SHOW_VITAL_SIGNS: !input
+                    .opts
+                    .flags
+                    .contains(HealthExecutionFlags::SCORE_ONLY_OUTPUT),
+            }),
+            duplication_report: input
+                .opts
+                .flags
+                .contains(HealthExecutionFlags::SCORE)
+                .then_some(input.duplication_report)
+                .flatten(),
             action_ctx: input.action_ctx,
             group_filter: input.opts.group_filter,
             top: input.opts.top,
@@ -438,8 +541,83 @@ fn build_health_grouping_from_context<R: super::HealthGroupResolver>(
     )
 }
 
+// Baselines, ranking and group truncation count functions. The report counts rules.
+fn split_report_thresholds(
+    report: &mut fallow_output::HealthReport,
+    grouping: Option<&mut fallow_output::HealthGrouping>,
+    config: &ResolvedConfig,
+    actions: &fallow_output::HealthActionContext,
+    fail_on_findings: bool,
+) {
+    split_thresholds(&mut report.findings, config, actions, fail_on_findings);
+    if let Some(grouping) = grouping {
+        for group in &mut grouping.groups {
+            split_thresholds(&mut group.findings, config, actions, fail_on_findings);
+        }
+    }
+}
+
+fn split_thresholds(
+    rows: &mut Vec<fallow_output::HealthFinding>,
+    config: &ResolvedConfig,
+    actions: &fallow_output::HealthActionContext,
+    fail_on_findings: bool,
+) {
+    let mut split = Vec::with_capacity(rows.len());
+    for mut row in rows.drain(..) {
+        let original = row.violation.exceeded;
+        let mut reuse_effective = None;
+        crate::results::for_each_split_dimension(
+            &row.violation,
+            config,
+            fail_on_findings,
+            |exceeded, effective| {
+                if reuse_effective.is_none() && exceeded == original {
+                    reuse_effective = Some(effective);
+                } else {
+                    let mut violation = row.violation.clone();
+                    violation.exceeded = exceeded;
+                    violation.effective_severity = Some(effective);
+                    split.push(fallow_output::HealthFinding::with_actions(
+                        violation, actions,
+                    ));
+                }
+            },
+        );
+        if let Some(effective) = reuse_effective {
+            row.violation.effective_severity = Some(effective);
+            split.push(row);
+        }
+    }
+    *rows = split;
+}
+
 fn health_coverage_gaps_has_findings(score_output: Option<&scoring::FileScoreOutput>) -> bool {
     score_output.is_some_and(|output| !output.coverage.report.is_empty())
+}
+
+/// Whether a coverage gap resolves to `error` for its path, with the
+/// `--fail-on-findings` promotion applied.
+fn health_coverage_gaps_has_error_findings(
+    score_output: Option<&scoring::FileScoreOutput>,
+    config: &fallow_config::ResolvedConfig,
+    fail_on_findings: bool,
+) -> bool {
+    let is_error = |path, export| {
+        super::coverage_settings::coverage_gap_gate_severity(config, path, export, fail_on_findings)
+            == fallow_config::Severity::Error
+    };
+    score_output.is_some_and(|output| {
+        let report = &output.coverage.report;
+        report
+            .files
+            .iter()
+            .any(|item| is_error(&item.file.path, false))
+            || report
+                .exports
+                .iter()
+                .any(|item| is_error(&item.export.path, true))
+    })
 }
 
 fn build_health_timings_from_pipeline(
@@ -458,6 +636,7 @@ fn build_health_timings_from_pipeline(
             parse_ms: input.parse_ms,
             parse_cpu_ms: input.parse_cpu_ms,
             complexity_ms: input.complexity_ms,
+            coverage_ms: analysis_data.coverage_ms,
             file_scores_ms: analysis_data.file_scores_ms,
             git_churn_ms: analysis_data.git_churn_ms,
             git_churn_cache_hit: analysis_data.git_churn_cache_hit,
@@ -483,4 +662,184 @@ fn build_optional_health_grouping_opt<R: super::HealthGroupResolver>(
         candidate_paths,
         input,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::split_thresholds;
+    use crate::results::HealthFindingsGate;
+    use fallow_config::{FallowConfig, RulesConfig, Severity};
+    use fallow_output::{
+        ComplexityViolation, ExceededThreshold as Limit, FindingSeverity, HealthActionContext,
+        HealthActionOptions, HealthFinding,
+    };
+    use std::path::PathBuf;
+
+    fn sample_violations() -> Vec<ComplexityViolation> {
+        let limits = [
+            Limit::Cyclomatic,
+            Limit::Cognitive,
+            Limit::Crap,
+            Limit::Both,
+            Limit::CyclomaticCrap,
+            Limit::CognitiveCrap,
+            Limit::All,
+            Limit::FileLines,
+        ];
+        let paths = [
+            PathBuf::from("/project/src/a.ts"),
+            PathBuf::from("/project/src/override-off/b.ts"),
+            PathBuf::from("/project/src/override-on/c.ts"),
+        ];
+        let mut out = Vec::with_capacity(limits.len() * paths.len());
+        for (path_idx, path) in paths.into_iter().enumerate() {
+            for (idx, limit) in limits.into_iter().enumerate() {
+                let severity = match (idx + path_idx) % 3 {
+                    0 => FindingSeverity::Moderate,
+                    1 => FindingSeverity::High,
+                    _ => FindingSeverity::Critical,
+                };
+                out.push(ComplexityViolation {
+                    path: path.clone(),
+                    name: format!("fn_{path_idx}_{idx}"),
+                    line: 1,
+                    col: 0,
+                    cyclomatic: 30,
+                    standard_cyclomatic: None,
+                    cognitive: 25,
+                    line_count: 100,
+                    param_count: 0,
+                    react_hook_count: 0,
+                    react_jsx_max_depth: 0,
+                    react_prop_count: 0,
+                    react_hook_profile: None,
+                    exceeded: limit,
+                    effective_severity: None,
+                    severity,
+                    crap: Some(40.0),
+                    mutation: None,
+                    coverage_pct: None,
+                    coverage_tier: None,
+                    coverage_source: None,
+                    inherited_from: None,
+                    component_rollup: None,
+                    contributions: Vec::new(),
+                    effective_thresholds: None,
+                    threshold_source: None,
+                    override_comment_line: None,
+                    max_file_lines: None,
+                });
+            }
+        }
+        out
+    }
+
+    fn assert_gate_matches_split(
+        config: &fallow_config::ResolvedConfig,
+        template: &[ComplexityViolation],
+        actions: &HealthActionContext,
+        fail_on_findings: bool,
+        all_top_off: bool,
+        label: &str,
+    ) {
+        let pre_split = HealthFindingsGate::from_violations(template, config, fail_on_findings);
+        let mut rows: Vec<HealthFinding> = template
+            .iter()
+            .cloned()
+            .map(|v| HealthFinding::with_actions(v, actions))
+            .collect();
+        split_thresholds(&mut rows, config, actions, fail_on_findings);
+        let post_split = HealthFindingsGate::from_findings(rows.iter());
+        assert_eq!(pre_split, post_split, "{label}");
+        assert!(
+            !rows
+                .iter()
+                .any(|r| r.path.ends_with("src/override-off/b.ts")),
+            "written off override leaked under {label}"
+        );
+        if all_top_off {
+            assert!(
+                !rows.iter().any(|r| r.path.ends_with("src/a.ts")),
+                "written off top-level rule leaked under {label}"
+            );
+        }
+    }
+
+    #[test]
+    fn findings_gate_from_violations_matches_split_thresholds() {
+        let levels = [Severity::Error, Severity::Warn, Severity::Off];
+        let actions = HealthActionContext {
+            opts: HealthActionOptions::default(),
+            max_cyclomatic_threshold: 20,
+            max_cognitive_threshold: 15,
+            max_crap_threshold: 30.0,
+            crap_refactor_band: 50,
+        };
+        let template = sample_violations();
+
+        for cyc in levels {
+            for cog in levels {
+                for crap in levels {
+                    for file_lines in levels {
+                        let config = FallowConfig {
+                            rules: RulesConfig {
+                                complexity_cyclomatic: cyc,
+                                complexity_cognitive: cog,
+                                complexity_crap: crap,
+                                complexity_file_lines: file_lines,
+                                ..RulesConfig::default()
+                            },
+                            overrides: vec![
+                                fallow_config::ConfigOverride {
+                                    files: vec!["src/override-off/**".to_owned()],
+                                    rules: fallow_config::PartialRulesConfig {
+                                        complexity_cyclomatic: Some(Severity::Off),
+                                        complexity_cognitive: Some(Severity::Off),
+                                        complexity_crap: Some(Severity::Off),
+                                        complexity_file_lines: Some(Severity::Off),
+                                        ..fallow_config::PartialRulesConfig::default()
+                                    },
+                                },
+                                fallow_config::ConfigOverride {
+                                    files: vec!["src/override-on/**".to_owned()],
+                                    rules: fallow_config::PartialRulesConfig {
+                                        complexity_cyclomatic: Some(Severity::Warn),
+                                        complexity_cognitive: Some(Severity::Error),
+                                        complexity_crap: Some(Severity::Off),
+                                        ..fallow_config::PartialRulesConfig::default()
+                                    },
+                                },
+                            ],
+                            ..FallowConfig::default()
+                        }
+                        .resolve(
+                            PathBuf::from("/project"),
+                            fallow_config::OutputFormat::Json,
+                            1,
+                            true,
+                            true,
+                            None,
+                        );
+                        let all_top_off = cyc == Severity::Off
+                            && cog == Severity::Off
+                            && crap == Severity::Off
+                            && file_lines == Severity::Off;
+                        for fail_on_findings in [false, true] {
+                            let label = format!(
+                                "cyc={cyc:?} cog={cog:?} crap={crap:?} file_lines={file_lines:?} fail_on_findings={fail_on_findings}"
+                            );
+                            assert_gate_matches_split(
+                                &config,
+                                &template,
+                                &actions,
+                                fail_on_findings,
+                                all_top_off,
+                                &label,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
 }

@@ -27,21 +27,31 @@
 //! glob with `literal_separator(true)`, so that its `*` stays in one path
 //! segment. Then an exclude glob never removes a path that the tool matches
 //! through a different path segment. A negated group inside another group
-//! becomes `*` and excludes nothing.
+//! becomes `*` and excludes nothing. A pattern with more than
+//! 32 negated groups gets no exclude glob.
 //!
 //! Compile every rewritten glob with `empty_alternates(true)`, because the
 //! rewrite of `?(a|b)` has an empty alternative.
 
 use std::path::Path;
 
-use globset::{Candidate, GlobBuilder, GlobMatcher, GlobSet, GlobSetBuilder};
+use globset::{Candidate, GlobBuilder, GlobSet, GlobSetBuilder};
+
+use crate::PathMatcher;
+
+/// Most top-level negated groups that get an exclude glob. Each exclude glob
+/// repeats the whole pattern, so the exclude size grows with the square of
+/// the group count. A pattern with more groups gets no exclude glob and
+/// matches more paths, which is safe for an include pattern.
+const MAX_NEGATED_GROUPS: usize = 32;
 
 /// The `globset` form of an include pattern with extglob groups.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExtglobInclude {
     /// The include glob. It matches each path that the pattern matches.
     pub include: String,
-    /// One exclude glob per negated group. A path that an exclude glob
+    /// One exclude glob per negated group, or none for a pattern with more
+    /// than 32 negated groups. A path that an exclude glob
     /// matches does not match the pattern.
     pub excludes: Vec<String>,
 }
@@ -52,6 +62,12 @@ pub struct ExtglobInclude {
 pub fn rewrite_include(pattern: &str) -> ExtglobInclude {
     let (include, negated_groups) =
         rewrite(pattern, Mode::Include { focus: None }).unwrap_or_else(|| (pattern.to_string(), 0));
+    if negated_groups > MAX_NEGATED_GROUPS {
+        return ExtglobInclude {
+            include,
+            excludes: Vec::new(),
+        };
+    }
     let excludes = (0..negated_groups)
         .filter_map(|group| rewrite(pattern, Mode::Include { focus: Some(group) }))
         .map(|(exclude, _)| exclude)
@@ -87,19 +103,21 @@ pub fn has_extglob_group(pattern: &str) -> bool {
 /// matches.
 #[derive(Debug, Clone)]
 pub struct ExtglobMatcher {
-    include: GlobMatcher,
+    include: PathMatcher,
     excludes: GlobSet,
 }
 
 impl ExtglobMatcher {
     /// Compile `pattern` with the exclude patterns `excludes`. The `*` of the
     /// include glob also matches `/`. Returns `None` when `pattern` is not a
-    /// valid glob. An exclude pattern that is not valid, or that has no safe
+    /// valid glob or its matcher does not compile. An exclude pattern that is not valid, or that has no safe
     /// rewrite, removes no path.
     #[must_use]
     pub fn new(pattern: &str, excludes: &[&str]) -> Option<Self> {
         let rewritten = rewrite_include(pattern);
-        let include = build_glob(&rewritten.include, false)?.compile_matcher();
+        let include =
+            crate::glob_validation::try_compile_matcher(&build_glob(&rewritten.include, false)?)
+                .ok()?;
         let mut exclude_set = GlobSetBuilder::new();
         for exclude in &rewritten.excludes {
             exclude_set.add(build_glob(exclude, true)?);
@@ -118,8 +136,7 @@ impl ExtglobMatcher {
     /// Whether `path` matches the pattern.
     #[must_use]
     pub fn is_match(&self, path: &Path) -> bool {
-        let candidate = Candidate::new(path);
-        self.include.is_match_candidate(&candidate) && !self.excludes.is_match_candidate(&candidate)
+        self.include.is_match(path) && !self.excludes.is_match_candidate(&Candidate::new(path))
     }
 }
 
@@ -267,6 +284,18 @@ fn optional(alternatives: Vec<String>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_include_glob_that_does_not_compile_gives_no_matcher() {
+        let nested = format!("./pages/{}b{}.js", "{a,".repeat(126), "}".repeat(126));
+        assert!(ExtglobMatcher::new(&nested, &[]).is_none());
+    }
+
+    #[test]
+    fn an_extglob_group_that_does_not_compile_gives_no_matcher() {
+        let extglob = format!("./{}b{}.js", "@(a|".repeat(126), ")".repeat(126));
+        assert!(ExtglobMatcher::new(&extglob, &[]).is_none());
+    }
 
     fn matches(pattern: &str, path: &str) -> bool {
         matches_with_excludes(pattern, &[], path)
@@ -503,5 +532,29 @@ mod tests {
         assert!(!matches(pattern, "i/page.js"));
         assert!(matches("[{]group[}]/[*][?]/*.js", "{group}/*?/a.js"));
         assert!(matches("x[(]a)/*.js", "x(a)/b.js"));
+    }
+
+    #[test]
+    fn many_negated_groups_keep_the_exclude_size_linear() {
+        let groups = 2_000;
+        let pattern = format!("./pages/{}", "!(a)".repeat(groups));
+
+        let rewritten = rewrite_include(&pattern);
+
+        let exclude_bytes: usize = rewritten.excludes.iter().map(String::len).sum();
+        assert!(
+            exclude_bytes <= MAX_NEGATED_GROUPS * pattern.len(),
+            "exclude bytes: {exclude_bytes}"
+        );
+        assert!(rewritten.excludes.is_empty());
+        let matcher = ExtglobMatcher::new(pattern.trim_start_matches("./"), &[])
+            .expect("include glob compiles");
+        assert!(matcher.is_match(Path::new("pages/a")));
+    }
+
+    #[test]
+    fn negated_groups_up_to_the_limit_keep_their_excludes() {
+        let pattern = format!("./pages/{}.js", "!(a)".repeat(MAX_NEGATED_GROUPS));
+        assert_eq!(rewrite_include(&pattern).excludes.len(), MAX_NEGATED_GROUPS);
     }
 }

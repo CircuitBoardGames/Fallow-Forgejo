@@ -1,0 +1,64 @@
+---
+source: crates/output/src/mutation_ci_tests.rs
+expression: both_headings(&view)
+---
+#### Mutation testing
+
+The tests detected each mutant that ran.
+
+<details>
+<summary>Counts and details</summary>
+
+| Killed | Survived | No coverage | Score |
+| --: | --: | --: | --: |
+| 5 | 0 | 12 | 100.0% |
+
+<details>
+<summary>No test reaches these lines (12 lines, the first 10 shown)</summary>
+
+- `src/wide.ts:1`
+- `src/wide.ts:2`
+- `src/wide.ts:3`
+- `src/wide.ts:4`
+- `src/wide.ts:5`
+- `src/wide.ts:6`
+- `src/wide.ts:7`
+- `src/wide.ts:8`
+- `src/wide.ts:9`
+- `src/wide.ts:10`
+
+</details>
+
+To inspect a mutant, run `fallow mutation inspect <mutant-id> --report fallow-mutation.json` with the report that this job writes. After a local run, omit `--report` to inspect the latest run.
+
+</details>
+
+===== summary heading =====
+
+## Mutation testing
+
+The tests detected each mutant that ran.
+
+| Killed | Survived | No coverage | Score |
+| --: | --: | --: | --: |
+| 5 | 0 | 12 | 100.0% |
+
+The run took 4m 12s. 3 results came from the cache.
+
+<details>
+<summary>No test reaches these lines (12 lines, the first 10 shown)</summary>
+
+- `src/wide.ts:1`
+- `src/wide.ts:2`
+- `src/wide.ts:3`
+- `src/wide.ts:4`
+- `src/wide.ts:5`
+- `src/wide.ts:6`
+- `src/wide.ts:7`
+- `src/wide.ts:8`
+- `src/wide.ts:9`
+- `src/wide.ts:10`
+
+</details>
+
+To inspect a mutant, run `fallow mutation inspect <mutant-id> --report fallow-mutation.json` with the report that this job writes. After a local run, omit `--report` to inspect the latest run.

@@ -32,6 +32,9 @@ vi.mock("node:fs", () => ({
   unlinkSync: (p: string) => {
     delete mockFiles[p];
   },
+  copyFileSync: (from: string, to: string) => {
+    mockFiles[to] = mockFiles[from];
+  },
   renameSync: (from: string, to: string) => {
     mockFiles[to] = mockFiles[from];
     delete mockFiles[from];
@@ -93,6 +96,10 @@ vi.mock("node:crypto", () => ({
   verify: () => true,
 }));
 
+vi.mock("@noble/post-quantum/ml-dsa.js", () => ({
+  ml_dsa65: { verify: () => true },
+}));
+
 const respond = (statusCode: number, body: Buffer) => {
   const response = new EventEmitter() as EventEmitter & {
     statusCode: number;
@@ -133,6 +140,10 @@ const releaseBody = (): string =>
         {
           name: `${name}-${target}.sig`,
           browser_download_url: `https://example.invalid/${name}-${target}.sig`,
+        },
+        {
+          name: `${name}-${target}.mldsa65.sig`,
+          browser_download_url: `https://example.invalid/${name}-${target}.mldsa65.sig`,
         },
       ]),
     ),
@@ -202,6 +213,7 @@ const installLegacyGlibcBinaries = (): void => {
   for (const binary of [lspPath, cliPath]) {
     mockFiles[binary] = Buffer.from("gnu-binary");
     mockFiles[`${binary}.sig`] = Buffer.alloc(64, 1);
+    mockFiles[`${binary}.mldsa65.sig`] = Buffer.alloc(64, 1);
   }
   mockFiles[path.join(binDir, ".fallow-version")] = "2.26.0";
 };

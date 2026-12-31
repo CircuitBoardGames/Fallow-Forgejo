@@ -21,10 +21,10 @@ use crate::semantic::{
 };
 
 /// Schema version for this output format (independent of tool version). Bump
-/// policy: ADDITIVE changes (new optional top-level fields, new optional struct
+/// policy: Additive changes (new optional top-level fields, new optional struct
 /// fields, new array entries, new MCP tools, new CLI flags that map to new
 /// optional fields) do NOT bump the version; consumers receive new fields
-/// without breaking. BREAKING changes (renamed fields, removed fields, type
+/// without breaking. Breaking changes (renamed fields, removed fields, type
 /// changes, enum-variant removals, semantic changes to existing fields) DO
 /// bump. Additions to existing enum-valued required fields bump the affected
 /// envelope version so strict JSON Schema consumers can migrate.
@@ -45,7 +45,7 @@ use crate::semantic::{
 /// changes do not advance dead-code or unrelated sibling envelopes. The
 /// runtime-coverage block is extended additively as the protocol evolves
 /// (currently 0.3, which adds an optional capture_quality summary field). Other
-/// additive examples: dupes --group-by adds optional grouped_by, total_issues,
+/// additive examples: duplication --group-by adds optional grouped_by, total_findings,
 /// groups fields without bumping.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -69,12 +69,17 @@ pub struct ElapsedMs(pub u64);
 /// Audit-mode marker emitted on each finding when `fallow audit --format json`
 /// runs with a base ref. `true` means the finding's structural key was not
 /// present at the base ref (introduced by the current changeset); `false`
-/// means it was inherited. Duplication findings carry one carve-out: a clone
-/// group whose structural key is new but whose instances contain no added line
-/// from the diff (a group re-shaped by removing duplication elsewhere) is
-/// demoted to inherited and serializes `false` (issue #2164). Such demoted
-/// groups additionally carry a `demotion_reason` field naming the rule, and
-/// are counted in `attribution.duplication_demoted` (issue #2220).
+/// means it was inherited. Clone groups compare by content, not by key alone:
+/// `true` means the group adds a copy that the base did not have, or makes
+/// two different pieces of old code equal, and no `duplication.ignoredClones`
+/// entry accepts it. A group whose copies the change edited inside one base
+/// clone serializes `false`, and its region has the grade `inherited-edited`
+/// (issue #4968). A clone group whose key is new but whose instances contain
+/// no added line from the diff (a group re-shaped by removing duplication
+/// elsewhere) is demoted to inherited and serializes `false` (issue #2164).
+/// Such demoted groups additionally carry a `demotion_reason` field naming the
+/// rule, and their regions are counted in `attribution.duplication_demoted`
+/// (issue #2220).
 ///
 /// Outside of audit sub-results the field is omitted, so call sites typically
 /// hold `Option<AuditIntroduced>`. Renders to the JSON wire as a bare boolean.
@@ -104,14 +109,16 @@ const fn zero_count(count: &usize) -> bool {
     *count == 0
 }
 
-/// Per-category issue counts for dead-code analysis. Always present in
-/// `CheckOutput`; when `--summary` is used the individual issue arrays are
-/// omitted but this object stays populated.
+/// Per-category finding counts for dead-code analysis. Always present in
+/// `CheckOutput`; when `--summary` is used the individual finding arrays are
+/// omitted but this object stays populated. The JSON of `fallow dead-code`
+/// has no counts of the architecture rules, and the JSON of
+/// `fallow architecture` has only those.
 #[derive(Debug, Clone, Default, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct CheckSummary {
-    /// Total number of issues across all categories.
-    pub total_issues: usize,
+    /// Total number of findings across all categories.
+    pub total_findings: usize,
     /// Prop chains whose saved effective severity explicitly enforces error policy.
     #[serde(default, skip_serializing_if = "zero_count")]
     pub prop_drilling_chains: usize,
@@ -133,7 +140,7 @@ pub struct CheckSummary {
     pub deprecated_exports_in_use: usize,
     /// Combined count of unused entries across `dependencies`,
     /// `devDependencies`, and `optionalDependencies`. The per-section
-    /// breakdown lives in the individual issue arrays on `CheckOutput`.
+    /// breakdown lives in the individual finding arrays on `CheckOutput`.
     pub unused_dependencies: usize,
     /// Unused enum members.
     pub unused_enum_members: usize,
@@ -142,12 +149,53 @@ pub struct CheckSummary {
     /// Unused namespace members.
     #[serde(default)]
     pub unused_namespace_members: usize,
+    /// Unused protected class members. Omitted when zero, because the rule
+    /// is `off` by default.
+    #[serde(default, skip_serializing_if = "zero_count")]
+    pub unused_protected_class_members: usize,
+    /// Namespace bindings that the code uses as a whole value. Omitted when
+    /// zero, because the rule is `off` by default.
+    #[serde(default, skip_serializing_if = "zero_count")]
+    pub namespace_escapes: usize,
+    /// Exports that only test-side files use. Omitted when zero,
+    /// because the rule is `off` by default.
+    #[serde(default, skip_serializing_if = "zero_count")]
+    pub test_only_exports: usize,
+    /// Non-test source files reachable only from test-side files. Omitted when
+    /// zero, because the rule is `off` by default.
+    #[serde(default, skip_serializing_if = "zero_count")]
+    pub test_only_files: usize,
+    /// Unconsumed private workspace `package.json#exports` subpaths. Omitted
+    /// when zero, because the rule is `off` by default.
+    #[serde(default, skip_serializing_if = "zero_count")]
+    pub unconsumed_workspace_exports: usize,
+    /// Unused `package.json#imports` keys. Omitted when zero, because the rule
+    /// is `off` by default.
+    #[serde(default, skip_serializing_if = "zero_count")]
+    pub unused_package_imports: usize,
+    /// Missing target files referenced by `package.json#imports` or
+    /// `package.json#exports`. Omitted when zero, because the rule is `off` by
+    /// default.
+    #[serde(default, skip_serializing_if = "zero_count")]
+    pub missing_package_targets: usize,
+    /// Low-signal test findings. Omitted when zero, because the rule is `off`
+    /// by default.
+    #[serde(default, skip_serializing_if = "zero_count")]
+    pub low_signal_tests: usize,
+    /// Creates that check for an existing row without a unique constraint.
+    /// Omitted when zero.
+    #[serde(default, skip_serializing_if = "zero_count")]
+    pub missing_unique_constraints: usize,
     /// Unused store members.
     #[serde(default)]
     pub unused_store_members: usize,
     /// Vue/Svelte injects whose key is provided nowhere in the project.
     #[serde(default)]
     pub unprovided_injects: usize,
+    /// Database writes in a transaction callback that use the outer client.
+    /// Omitted when zero.
+    #[serde(default, skip_serializing_if = "zero_count")]
+    pub writes_outside_transaction: usize,
     /// Vue/Svelte components reachable but rendered nowhere in the project.
     #[serde(default)]
     pub unrendered_components: usize,
@@ -157,6 +205,13 @@ pub struct CheckSummary {
     /// Optional consumed props omitted by known reachable callers, for manual review.
     #[serde(default)]
     pub absent_component_props: usize,
+    /// Parameters that each visible call passes in one way, for manual review.
+    /// Absent while zero, so a run with the opt-in rule off keeps its shape.
+    #[serde(default, skip_serializing_if = "zero_count")]
+    pub constant_parameters: usize,
+    /// Keys that no caller reads on a returned object.
+    #[serde(default, skip_serializing_if = "zero_count")]
+    pub unused_return_keys: usize,
     /// Vue `<script setup>` emits emitted nowhere inside their own SFC.
     #[serde(default)]
     pub unused_component_emits: usize,
@@ -183,7 +238,8 @@ pub struct CheckSummary {
     /// code in the project.
     #[serde(default)]
     pub unused_server_actions: usize,
-    /// SvelteKit `load()` return-object keys read by no consumer.
+    /// SvelteKit `load()` and React Router / Remix `loader` return-object keys
+    /// read by no consumer.
     #[serde(default)]
     pub unused_load_data_keys: usize,
     /// Imports that could not be resolved against the project's module graph.
@@ -269,7 +325,7 @@ pub struct CheckSummary {
 #[derive(Debug, Clone, Default, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct BaselineDeltas {
-    /// Net change in total issues vs baseline (positive = more issues).
+    /// Net change in total findings vs baseline (positive = more findings).
     pub total_delta: i64,
     /// Per-category breakdown of current, baseline, and delta counts.
     pub per_category: BTreeMap<String, BaselineCategoryDelta>,
@@ -279,29 +335,29 @@ pub struct BaselineDeltas {
 #[derive(Debug, Clone, Copy, Default, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct BaselineCategoryDelta {
-    /// Current issue count for this category.
+    /// Current finding count for this category.
     pub current: usize,
-    /// Baseline issue count for this category.
+    /// Baseline finding count for this category.
     pub baseline: usize,
     /// Change from baseline (current - baseline).
     pub delta: i64,
 }
 
 /// Baseline match statistics. Shows how many baseline entries existed and how
-/// many matched current issues. Useful for detecting stale baselines
+/// many matched current findings. Useful for detecting stale baselines
 /// programmatically. Only present in `CheckOutput` when `--baseline` is used.
 #[derive(Debug, Clone, Copy, Default, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct BaselineMatch {
     /// Total number of entries in the loaded baseline file.
     pub entries: usize,
-    /// Number of baseline entries that matched current issues and were
+    /// Number of baseline entries that matched current findings and were
     /// filtered.
     pub matched: usize,
 }
 
 /// Result of regression detection (`--fail-on-regression`). Compares current
-/// issue counts against a baseline from config or an explicit file.
+/// finding counts against a baseline from config or an explicit file.
 #[derive(Debug, Clone, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct RegressionResult {
@@ -335,9 +391,9 @@ pub struct RegressionResult {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "lowercase")]
 pub enum RegressionStatus {
-    /// Issue count within tolerance.
+    /// Finding count within tolerance.
     Pass,
-    /// Issue count exceeded tolerance.
+    /// Finding count exceeded tolerance.
     Exceeded,
     /// Regression check did not run (missing baseline, etc.).
     Skipped,
@@ -348,15 +404,17 @@ pub enum RegressionStatus {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "lowercase")]
 pub enum RegressionToleranceKind {
-    /// Tolerance is interpreted as an absolute issue-count delta.
+    /// Tolerance is interpreted as an absolute finding-count delta.
     Absolute,
     /// Tolerance is interpreted as a percentage of the baseline total.
     Percentage,
 }
 
-/// Metric and rule definitions emitted under `_meta` when `--explain` is
-/// passed (always present in MCP responses). Helps AI agents and CI systems
-/// interpret metric values without re-reading the docs site.
+/// The `_meta` block of an envelope. A `--format json` run of the CLI always
+/// sets `telemetry.analysis_run_id`. With `--explain` (and in each MCP
+/// response), the block also holds the docs URL and the field, metric and
+/// rule definitions, so that a CI system can read the metric values without
+/// the docs site.
 #[derive(Debug, Clone, Default, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct Meta {
@@ -408,6 +466,10 @@ pub struct TypeAwareMeta {
     /// Advisory project-local public-signature coupling.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub type_coupling: Option<TypeCouplingReport>,
+    /// The call evidence of the `constant-parameter` rule. Present when the
+    /// rule sent candidates to the companion.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call_evidence: Option<TypeAwareCallEvidenceMeta>,
     /// Whether the semantic companion executed at least one query.
     pub executed: bool,
     /// Version of Fallow's backend-neutral sidecar protocol.
@@ -432,11 +494,12 @@ pub struct TypeAwareMeta {
     pub no_static_references_count: usize,
     /// Number of retained class members eligible for a guarded type-aware fix.
     pub fix_eligible_count: usize,
-    /// Number of candidates retained because semantic use was unresolved.
+    /// Number of candidates retained because semantic resolution failed or hit
+    /// capacity.
     pub unresolved_count: usize,
-    /// Number of candidates retained because semantic analysis abstained.
+    /// Number of candidates resolved and scanned, then retained without proof.
     pub abstained_count: usize,
-    /// Stable abstention reason counts for automation and diagnostics.
+    /// Stable reason counts summing to `unresolved_count + abstained_count`.
     pub abstention_reasons: TypeAwareAbstentionCounts,
     /// Per-project semantic refinement status and evidence.
     pub projects: Vec<TypeAwareProjectMeta>,
@@ -448,6 +511,26 @@ pub struct TypeAwareMeta {
     pub elapsed_ms: u64,
     /// Bounded semantic phase timings reported by the sidecar.
     pub phase_timings_ms: TypeAwarePhaseTimings,
+}
+
+/// The call evidence that the `constant-parameter` rule asked the companion
+/// for.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct TypeAwareCallEvidenceMeta {
+    /// Parameters with a default whose arguments the companion typed.
+    pub default_candidates: usize,
+    /// Methods of exported classes whose calls the companion read.
+    pub method_candidates: usize,
+    /// Findings that the evidence proved.
+    pub findings: usize,
+    /// The count of each reason that a candidate got no evidence, such as
+    /// `outside-program` or `decorator`. An open set: a later version can
+    /// add a reason.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub abstention_reasons: std::collections::BTreeMap<String, usize>,
+    /// Duration of the request as reported by the companion.
+    pub elapsed_ms: u64,
 }
 
 /// Closed set of reasons for retaining a candidate without semantic scanning.
@@ -465,7 +548,7 @@ pub enum TypeAwareAbstentionReason {
 }
 
 /// Closed abstention reason counts for stable machine consumption.
-#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct TypeAwareAbstentionCounts {
     /// Candidates not contained by a selected TypeScript project.
@@ -483,6 +566,159 @@ pub struct TypeAwareAbstentionCounts {
     pub unsupported_syntax: usize,
     /// Candidates retained because the bounded semantic request reached capacity.
     pub capacity: usize,
+    /// Candidates retained because not every owning project completed the query.
+    #[serde(default)]
+    pub incomplete_project_coverage: usize,
+    /// Candidates retained because an unresolved import can hide a use, under
+    /// `typeAware.unresolvedTypes: "incomplete"`.
+    #[serde(default)]
+    pub unresolved_types: usize,
+    /// Candidates retained because external framework package provenance could
+    /// not be verified.
+    #[serde(default)]
+    pub framework_contract_provenance: usize,
+    /// Candidates retained because semantic evidence reached the configured
+    /// per-query limit.
+    #[serde(default)]
+    pub evidence_limit: usize,
+    /// Candidates retained because dynamic runtime behavior prevents a
+    /// closed-world claim.
+    #[serde(default)]
+    pub dynamic_behavior: usize,
+    /// Candidates retained because interface, inherited, or virtual dispatch
+    /// can reach the declaration without a direct reference.
+    #[serde(default)]
+    pub virtual_dispatch: usize,
+    /// Candidates retained because computed or reflective member access can
+    /// address the declaration.
+    #[serde(default)]
+    pub dynamic_member_access: usize,
+    /// Candidates retained because a decorator can consume the declaration.
+    #[serde(default)]
+    pub decorated_declaration: usize,
+    /// Candidates retained because an optional inherited or interface contract
+    /// makes deletion unsafe.
+    #[serde(default)]
+    pub optional_contract: usize,
+    /// Candidates retained because a paired getter or setter requires atomic
+    /// editing.
+    #[serde(default)]
+    pub accessor_pair: usize,
+    /// Candidates retained because the declaration participates in a method
+    /// overload set.
+    #[serde(default)]
+    pub overload_set: usize,
+    /// Candidates retained because the declaration itself defines an abstract
+    /// contract.
+    #[serde(default)]
+    pub abstract_declaration: usize,
+    /// Candidates retained because checker references came only from
+    /// unreachable files or re-export declarations.
+    #[serde(default)]
+    pub non_crediting_evidence: usize,
+    /// Candidates retained for another semantic gap not covered by a dedicated
+    /// bucket.
+    #[serde(default)]
+    pub other: usize,
+}
+
+impl TypeAwareAbstentionCounts {
+    /// Sum of every abstention and unresolved reason bucket.
+    #[must_use]
+    pub const fn total(&self) -> usize {
+        let Self {
+            no_project,
+            ambiguous_project,
+            blocking_diagnostics,
+            svelte_virtual_module_exports,
+            unknown_symbol,
+            unsupported_syntax,
+            capacity,
+            incomplete_project_coverage,
+            unresolved_types,
+            framework_contract_provenance,
+            evidence_limit,
+            dynamic_behavior,
+            virtual_dispatch,
+            dynamic_member_access,
+            decorated_declaration,
+            optional_contract,
+            accessor_pair,
+            overload_set,
+            abstract_declaration,
+            non_crediting_evidence,
+            other,
+        } = *self;
+        no_project
+            + ambiguous_project
+            + blocking_diagnostics
+            + svelte_virtual_module_exports
+            + unknown_symbol
+            + unsupported_syntax
+            + capacity
+            + incomplete_project_coverage
+            + unresolved_types
+            + framework_contract_provenance
+            + evidence_limit
+            + dynamic_behavior
+            + virtual_dispatch
+            + dynamic_member_access
+            + decorated_declaration
+            + optional_contract
+            + accessor_pair
+            + overload_set
+            + abstract_declaration
+            + non_crediting_evidence
+            + other
+    }
+
+    /// Add every reason bucket from `other` into `self`.
+    pub const fn merge_from(&mut self, other: &Self) {
+        let Self {
+            no_project,
+            ambiguous_project,
+            blocking_diagnostics,
+            svelte_virtual_module_exports,
+            unknown_symbol,
+            unsupported_syntax,
+            capacity,
+            incomplete_project_coverage,
+            unresolved_types,
+            framework_contract_provenance,
+            evidence_limit,
+            dynamic_behavior,
+            virtual_dispatch,
+            dynamic_member_access,
+            decorated_declaration,
+            optional_contract,
+            accessor_pair,
+            overload_set,
+            abstract_declaration,
+            non_crediting_evidence,
+            other: other_count,
+        } = *other;
+        self.no_project += no_project;
+        self.ambiguous_project += ambiguous_project;
+        self.blocking_diagnostics += blocking_diagnostics;
+        self.svelte_virtual_module_exports += svelte_virtual_module_exports;
+        self.unknown_symbol += unknown_symbol;
+        self.unsupported_syntax += unsupported_syntax;
+        self.capacity += capacity;
+        self.incomplete_project_coverage += incomplete_project_coverage;
+        self.unresolved_types += unresolved_types;
+        self.framework_contract_provenance += framework_contract_provenance;
+        self.evidence_limit += evidence_limit;
+        self.dynamic_behavior += dynamic_behavior;
+        self.virtual_dispatch += virtual_dispatch;
+        self.dynamic_member_access += dynamic_member_access;
+        self.decorated_declaration += decorated_declaration;
+        self.optional_contract += optional_contract;
+        self.accessor_pair += accessor_pair;
+        self.overload_set += overload_set;
+        self.abstract_declaration += abstract_declaration;
+        self.non_crediting_evidence += non_crediting_evidence;
+        self.other += other_count;
+    }
 }
 
 /// How a TypeScript project was selected for semantic refinement.
@@ -538,6 +774,78 @@ pub struct TypeAwarePhaseTimings {
     pub symbol_scan: u64,
 }
 
+/// Kind of structural TypeScript diagnostic that blocks semantic scanning.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "lowercase")]
+pub enum TypeAwareBlockingDiagnosticKind {
+    /// Diagnostic produced while parsing a TypeScript config file.
+    Config,
+    /// Program-level structural diagnostic.
+    Program,
+    /// Syntax error in a source or declaration file.
+    Syntactic,
+    /// Binding error in a source or declaration file.
+    Bind,
+}
+
+impl TypeAwareBlockingDiagnosticKind {
+    /// Wire label used in JSON and human output.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Config => "config",
+            Self::Program => "program",
+            Self::Syntactic => "syntactic",
+            Self::Bind => "bind",
+        }
+    }
+}
+
+/// One sampled structural diagnostic that blocked a TypeScript project.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct TypeAwareBlockingDiagnostic {
+    /// Diagnostic stage: `config`, `program`, `syntactic`, or `bind`.
+    pub kind: TypeAwareBlockingDiagnosticKind,
+    /// Project-relative path, `node_modules/<pkg>/...`, or omitted when fileless.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
+    /// 1-based line number when a source file and position are available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<u32>,
+    /// TypeScript numeric diagnostic code (for example `2300` for `TS2300`).
+    pub code: u32,
+    /// Single-line normalized diagnostic message, capped in length.
+    pub message: String,
+}
+
+/// Bounded summary of unresolved module requests in one TypeScript project.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct TypeAwareUnresolvedRequests {
+    /// Total unresolved non-side-effect module requests in project-local files.
+    pub count: usize,
+    /// Counts grouped by cause (`not-installed`, `not-built`, `no-declarations`,
+    /// `not-a-module`, `not-found`, `virtual-module`, `out-of-scope`, `too-large`).
+    pub causes: BTreeMap<String, usize>,
+    /// Bounded sample of up to 5 sorted unresolved requests.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub samples: Vec<TypeAwareUnresolvedRequestSample>,
+}
+
+/// One sampled unresolved module request in a TypeScript project.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct TypeAwareUnresolvedRequestSample {
+    /// Importing source file path relative to the analysis root.
+    pub file: String,
+    /// Module specifier that failed to resolve.
+    pub specifier: String,
+    /// Classified cause of the unresolved request.
+    pub cause: String,
+}
+
 /// Bounded provenance for one TypeScript project handled by the sidecar.
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -558,12 +866,18 @@ pub struct TypeAwareProjectMeta {
     pub no_static_references_count: usize,
     /// Candidates eligible for a guarded class-member fix.
     pub fix_eligible_count: usize,
-    /// Candidates whose exact semantic outcome remained unresolved.
+    /// Candidates whose declaration or owning project remained unresolved.
     pub unresolved_count: usize,
-    /// Candidates retained without scanning because the project was unsafe.
+    /// Candidates resolved and scanned, then retained without proof.
     pub abstained_count: usize,
     /// Config, program, syntactic, and bind diagnostics that block scanning.
     pub blocking_diagnostic_count: usize,
+    /// Bounded sample of structural diagnostics that blocked scanning.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blocking_diagnostics: Vec<TypeAwareBlockingDiagnostic>,
+    /// Unresolved module requests observed in project-local source files.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unresolved_requests: Option<TypeAwareUnresolvedRequests>,
     /// Source files loaded into this TypeScript program.
     pub source_file_count: usize,
     /// Whether this Program served more than one semantic query in the batch.
@@ -632,4 +946,26 @@ pub struct MetaRule {
     /// URL to the rule documentation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub docs: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn merge_from_adds_other_count() {
+        let mut base = TypeAwareAbstentionCounts {
+            other: 3,
+            ..TypeAwareAbstentionCounts::default()
+        };
+        let overlay = TypeAwareAbstentionCounts {
+            other: 2,
+            ..TypeAwareAbstentionCounts::default()
+        };
+
+        base.merge_from(&overlay);
+
+        assert_eq!(base.other, 5);
+        assert_eq!(base.total(), 5);
+    }
 }

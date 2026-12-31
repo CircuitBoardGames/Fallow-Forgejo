@@ -1,35 +1,24 @@
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 
 use fallow_config::{
-    DEFAULT_IGNORE_PATTERNS, IgnorePatternSet, PermutationSite, ResolvedConfig,
-    WorkspaceDiagnostic, WorkspaceDiagnosticKind, sort_permuted,
+    BoundIgnoreWorkspacesSnapshot, DEFAULT_IGNORE_PATTERNS, IgnorePatternSet, PermutationSite,
+    ResolvedConfig, WorkspaceDiagnostic, WorkspaceDiagnosticKind, sort_permuted,
 };
-use fallow_types::discover::{DiscoveredFile, FileId};
-use fallow_types::path_util::display_relative;
-use fallow_types::workspace::glob_first_literal_segment;
+use fallow_types::discover::{DiscoveredFile, DiscoveredSymlinks, FileId};
+use fallow_types::{cmp_paths, path_util::display_relative, workspace::glob_first_literal_segment};
 use ignore::WalkBuilder;
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashMap;
 
-use super::{ALLOWED_HIDDEN_DIRS, SCRIPT_SCOPE_DENYLIST};
-
-/// Process-wide dedupe of the size-skip / largest-files stderr notes, keyed by a
-/// content-derived string, so combined-mode (`fallow` runs check + dupes +
-/// health, each of which can trigger a source walk) emits each note at most once
-/// per distinct content. Mirrors the workspace-diagnostics `should_emit`
-/// pattern (issue #1086).
-pub(super) fn should_emit_note_once(key: String) -> bool {
-    static EMITTED: OnceLock<Mutex<FxHashSet<String>>> = OnceLock::new();
-    EMITTED
-        .get_or_init(|| Mutex::new(FxHashSet::default()))
-        .lock()
-        .map_or(true, |mut set| set.insert(key))
-}
-
-/// A discovered file path paired with its on-disk size in bytes, as collected
-/// by the parallel walker before [`DiscoveredFile`] ids are assigned.
-type SizedFile = (PathBuf, u64);
+use super::bin_scripts::BinScripts;
+use super::hidden_dir_scope::HiddenDirScope;
+use super::source_partition::{
+    ExcludedWalkLocal, ExcludedWalkShared, ProductionExcludeProbe, ProductionExcludedSources,
+    SizedFile, partition_by_size, partition_minified_generated_js, report_skipped_large_files,
+};
+use super::walk_types::{walk_file_types, walk_skips_file};
+use super::{ALLOWED_HIDDEN_DIRS, SCRIPT_SCOPE_DENYLIST, should_emit_note_once};
 
 /// Dot-prefixed directories the walk dropped, collected inside the parallel
 /// walker's `filter_entry` predicate.
@@ -98,8 +87,7 @@ impl ExcludedByPattern {
                     .cmp(right_count)
                     .then_with(|| right_path.cmp(left_path))
             })
-            .map(|(path, _)| path.clone())
-            .unwrap_or_default()
+            .map_or_default(|(path, _)| path.clone())
     }
 }
 
@@ -115,9 +103,9 @@ type ExclusionTally = FxHashMap<usize, ExcludedByPattern>;
 /// would report a five-figure count whose only honest remedy is "that is your
 /// dependency tree", and it would be the one built-in able to dominate the
 /// walk's memory with per-package scope directories. `**/.git/**` cannot fire
-/// at all, because hidden directories are not traversed; it is listed so the
-/// two exclusions read as one policy rather than as an accident.
-const UNREPORTED_DEFAULT_IGNORES: &[&str] = &["**/node_modules/**", "**/.git/**"];
+/// at all, because hidden directories are not traversed. `VIZ_MAP` is fallow's own output.
+const UNREPORTED_DEFAULT_IGNORES: &[&str] = &["**/node_modules/**", "**/.git/**", VIZ_MAP];
+const VIZ_MAP: &str = "fallow-viz.html";
 
 /// The directory a built-in pattern excluded a file "at": the LONGEST prefix
 /// of the file's project-relative parent directory ending in the pattern's
@@ -157,14 +145,14 @@ const NOTE_EXAMPLE_CAP: usize = 5;
 /// dotdir itself is level 0. Two levels reach the conventional
 /// `<dotdir>/<group>/<file>` layout (`.claude/hooks/probe.mjs`) with one level
 /// of headroom, and stop well above a vendored toolchain tree.
-const DOTDIR_SCAN_MAX_DEPTH: usize = 2;
+pub(super) const DOTDIR_SCAN_MAX_DEPTH: usize = 2;
 
 /// Directory entries the bounded scan reads across all levels of ONE skipped
 /// dotdir. The ceiling this buys is a SYSCALL count, not a wall-clock figure:
 /// a directory-heavy dotdir spends budget on subdirectories that each cost an
 /// opendir of their own, so 256 entries can still mean 257 directory reads and
 /// several milliseconds. State the bound in syscalls, never in milliseconds.
-const DOTDIR_SCAN_MAX_ENTRIES: usize = 256;
+pub(super) const DOTDIR_SCAN_MAX_ENTRIES: usize = 256;
 
 /// Directory entries the bounded scan reads across ALL skipped dotdirs in one
 /// walk. [`DOTDIR_SCAN_MAX_ENTRIES`] bounds a single directory and nothing
@@ -213,70 +201,6 @@ const LARGE_FILE_NOTE_BYTES: u64 = 4 * 1024 * 1024;
 /// named files to plausible memory contributors.
 const NOTE_FILE_FLOOR_BYTES: u64 = 256 * 1024;
 
-/// Minimum size for content-shape based minified-bundle skipping. Smaller
-/// one-line files can be hand-written utilities, while multi-MB one-line JS is
-/// generated output in practice.
-const MINIFIED_FILE_SKIP_BYTES: u64 = 1024 * 1024;
-
-/// Number of bytes inspected when deciding whether a large JS file is minified.
-const MINIFIED_SAMPLE_BYTES: usize = 256 * 1024;
-
-/// A single line this long in a multi-MB JS file is treated as generated
-/// minified output. This avoids parsing assets that can expand to huge ASTs.
-const MINIFIED_LONG_LINE_BYTES: usize = 128 * 1024;
-
-/// Whether a path is a TypeScript declaration file (`.d.ts`/`.d.mts`/`.d.cts`).
-/// Declaration files are exempt from the per-file size skip because they are
-/// reachability roots for global types: skipping a large `auto-imports.d.ts`
-/// would false-flag the files whose types it provides.
-fn is_declaration_file(path: &Path) -> bool {
-    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-    name.ends_with(".d.ts") || name.ends_with(".d.mts") || name.ends_with(".d.cts")
-}
-
-fn is_plain_js_file(path: &Path) -> bool {
-    matches!(
-        path.extension().and_then(|ext| ext.to_str()),
-        Some("js" | "mjs" | "cjs")
-    )
-}
-
-fn has_minified_line_shape(path: &Path) -> bool {
-    use std::io::Read;
-
-    let Ok(mut file) = std::fs::File::open(path) else {
-        return false;
-    };
-    let mut sample = vec![0; MINIFIED_SAMPLE_BYTES];
-    let Ok(len) = file.read(&mut sample) else {
-        return false;
-    };
-    sample.truncate(len);
-    if sample.is_empty() {
-        return false;
-    }
-
-    let mut current_line = 0usize;
-    for byte in sample {
-        if byte == b'\n' || byte == b'\r' {
-            current_line = 0;
-            continue;
-        }
-        current_line += 1;
-        if current_line >= MINIFIED_LONG_LINE_BYTES {
-            return true;
-        }
-    }
-    false
-}
-
-fn is_probably_minified_generated_js(path: &Path, size_bytes: u64) -> bool {
-    size_bytes >= MINIFIED_FILE_SKIP_BYTES
-        && is_plain_js_file(path)
-        && !is_declaration_file(path)
-        && has_minified_line_shape(path)
-}
-
 /// Render a byte count as a megabyte figure with one decimal place.
 fn format_size_mb(bytes: u64) -> String {
     #[expect(
@@ -289,7 +213,7 @@ fn format_size_mb(bytes: u64) -> String {
 
 /// Join up to [`NOTE_EXAMPLE_CAP`] `path (size)` examples (already ordered) into
 /// one comma-separated string, collapsing the tail to "and N more".
-fn summarize_examples(root: &Path, examples: &[SizedFile]) -> String {
+pub(super) fn summarize_examples(root: &Path, examples: &[SizedFile]) -> String {
     let shown: Vec<String> = examples
         .iter()
         .take(NOTE_EXAMPLE_CAP)
@@ -306,92 +230,18 @@ fn summarize_examples(root: &Path, examples: &[SizedFile]) -> String {
     }
 }
 
-/// Split discovered `(path, size)` pairs into the kept set and the set skipped
-/// for exceeding `max_file_size_bytes`. Declaration files are never skipped.
-fn partition_by_size(
-    raw: Vec<SizedFile>,
-    max_file_size_bytes: Option<u64>,
-) -> (Vec<SizedFile>, Vec<SizedFile>) {
-    let Some(limit) = max_file_size_bytes else {
-        return (raw, Vec::new());
-    };
-    raw.into_iter()
-        .partition(|(path, size)| *size <= limit || is_declaration_file(path))
-}
-
-/// Split discovered `(path, size)` pairs into files kept for parsing and files
-/// skipped because they look like generated minified JavaScript.
-fn partition_minified_generated_js(
-    raw: Vec<SizedFile>,
-    max_file_size_bytes: Option<u64>,
-) -> (Vec<SizedFile>, Vec<SizedFile>) {
-    if max_file_size_bytes.is_none() {
-        return (raw, Vec::new());
-    }
-    raw.into_iter()
-        .partition(|(path, size)| !is_probably_minified_generated_js(path, *size))
-}
-
-/// Build the typed diagnostics for the over-limit files this walk dropped and
-/// emit one aggregated `tracing::warn!` so a human running `fallow` sees what
-/// was dropped. Mirrors the JSON-plus-gated-warn pattern used for undeclared
-/// workspaces. The caller writes the returned list to the registry.
-/// Report an uninstalled dependency tree as part of the walk's own
-/// source-discovery set.
-///
-/// It belongs here rather than beside the two pipelines that used to warn
-/// about it: the walk owns this root's source-discovery diagnostics, and any
-/// second writer would be replaced by whichever walk finished last.
+/// Include the missing dependency tree in the walk's source-discovery diagnostics.
+/// The walk replaces the root's full set, so a separate write can be lost.
 fn report_missing_node_modules(config: &ResolvedConfig) -> Vec<WorkspaceDiagnostic> {
     let Some(diagnostic) = fallow_config::missing_node_modules_diagnostic(&config.root) else {
         return Vec::new();
     };
-    if !config.quiet
+    if !config.quiet()
         && should_emit_note_once(format!("node-modules-missing::{}", config.root.display()))
     {
         tracing::warn!("fallow: {}", diagnostic.message);
     }
     vec![diagnostic]
-}
-
-fn report_skipped_large_files(
-    config: &ResolvedConfig,
-    skipped: &[SizedFile],
-) -> Vec<WorkspaceDiagnostic> {
-    if skipped.is_empty() {
-        return Vec::new();
-    }
-    let diagnostics: Vec<WorkspaceDiagnostic> = skipped
-        .iter()
-        .map(|(path, size_bytes)| {
-            WorkspaceDiagnostic::new(
-                &config.root,
-                path.clone(),
-                WorkspaceDiagnosticKind::SkippedLargeFile {
-                    size_bytes: *size_bytes,
-                },
-            )
-        })
-        .collect();
-
-    let mut sorted: Vec<SizedFile> = skipped.to_vec();
-    sorted.sort_unstable_by_key(|f| std::cmp::Reverse(f.1));
-    let count = skipped.len();
-    if !config.quiet
-        && should_emit_note_once(format!(
-            "skip::{}::{count}::{}",
-            config.root.display(),
-            sorted.first().map_or(0, |f| f.1)
-        ))
-    {
-        let examples = summarize_examples(&config.root, &sorted);
-        let noun = if count == 1 { "file" } else { "files" };
-        tracing::warn!(
-            "fallow: skipped {count} {noun} over the max file size limit ({examples}). \
-             Raise the limit with --max-file-size <MB> (or FALLOW_MAX_FILE_SIZE), or add them to ignorePatterns."
-        );
-    }
-    diagnostics
 }
 
 /// Build the typed diagnostics for generated minified JS files skipped before
@@ -419,7 +269,7 @@ fn report_skipped_minified_files(
     let mut sorted: Vec<SizedFile> = skipped.to_vec();
     sorted.sort_unstable_by_key(|f| std::cmp::Reverse(f.1));
     let count = skipped.len();
-    if !config.quiet
+    if !config.quiet()
         && should_emit_note_once(format!(
             "minified::{}::{count}::{}",
             config.root.display(),
@@ -486,97 +336,23 @@ fn summarize_paths_open_ended(root: &Path, examples: &[&PathBuf]) -> String {
 /// to agree with the file set the run would actually analyze. Combined mode's
 /// two walks can therefore disagree, which the documented union semantics of
 /// the combined root already cover.
-fn is_excluded_from_analysis(
+pub(super) fn is_excluded_from_analysis(
     config: &ResolvedConfig,
     production_excludes: Option<&globset::GlobSet>,
     path: &Path,
 ) -> bool {
     let relative = path.strip_prefix(&config.root).unwrap_or(path);
-    config.ignore_patterns.is_match(relative)
+    config.is_path_ignored(relative)
         || production_excludes.is_some_and(|excludes| excludes.is_match(relative))
 }
 
 /// True when `path` carries an extension that puts it in the module graph the
 /// advisory describes. See [`DOTDIR_MODULE_EXTENSIONS`] for why this is
 /// narrower than [`has_source_extension`].
-fn has_module_extension(path: &Path) -> bool {
+pub(super) fn has_module_extension(path: &Path) -> bool {
     path.extension()
         .and_then(OsStr::to_str)
         .is_some_and(|ext| DOTDIR_MODULE_EXTENSIONS.contains(&ext))
-}
-
-/// Depth- and entry-capped search for one reportable source file, stopping at
-/// the first hit. Never a recursive walk of an unbounded tree: the ceiling is
-/// `1 + DOTDIR_SCAN_MAX_ENTRIES` directory reads for one dotdir, and
-/// [`DOTDIR_SCAN_TOTAL_ENTRIES`] across the whole walk.
-///
-/// Runs on `fallow_config::source_walk_builder`, the git settings of the
-/// source walk, rather than a bare `read_dir`, because "the project has not excluded it" has
-/// to mean what git means. Only the DIRECTORY form of a gitignore rule
-/// (`.build-tools/`) prunes a dotdir before the walk's own filter sees it: the
-/// `dir/**`, `dir/*`, `**/dir/**` and file-level (`*.ts`) forms all leave the
-/// directory reaching this scan with every file inside it ignored, and a cache
-/// directory that ignores itself through its own nested `.gitignore` does the
-/// same. Reporting those would advertise two remedies that both do nothing,
-/// since a re-rooted `fallow --root <dir>` still reads the parent repository's
-/// gitignore and would find no files either.
-///
-/// Accepted tradeoff: for a dotdir with more than [`DOTDIR_SCAN_MAX_ENTRIES`]
-/// entries whose only source file sits past the budget, the verdict is
-/// readdir-order dependent, so the advisory can flap between runs. The
-/// alternative is unbounded I/O, and the consequence of a flap is a missing
-/// advisory line, never a changed analysis. No test may depend on that
-/// boundary.
-fn scan_for_reportable_source(
-    config: &ResolvedConfig,
-    production_excludes: Option<&globset::GlobSet>,
-    dir: &Path,
-    budget: &mut usize,
-) -> bool {
-    let mut builder = fallow_config::source_walk_builder(dir);
-    builder
-        .follow_links(false)
-        .max_depth(Some(DOTDIR_SCAN_MAX_DEPTH + 1))
-        .threads(1);
-    builder.filter_entry(|entry| {
-        if entry.depth() == 0 || !entry.file_type().is_some_and(|ft| ft.is_dir()) {
-            return true;
-        }
-        entry
-            .file_name()
-            .to_str()
-            .is_none_or(|name| !SCRIPT_SCOPE_DENYLIST.contains(&name) && name != "node_modules")
-    });
-
-    let mut per_dotdir = DOTDIR_SCAN_MAX_ENTRIES;
-    for entry in builder.build() {
-        if per_dotdir == 0 || *budget == 0 {
-            return false;
-        }
-        per_dotdir -= 1;
-        *budget -= 1;
-        let Ok(entry) = entry else {
-            continue;
-        };
-        // Regular files only. A symlink is never followed out of the scan, and
-        // a fifo or a socket named `pipe.ts` is not source either.
-        #[expect(
-            clippy::filetype_is_file,
-            reason = "regular files only is the point: !is_dir() would readmit fifos and sockets"
-        )]
-        let is_regular_file = entry
-            .file_type()
-            .is_some_and(|file_type| file_type.is_file());
-        if !is_regular_file {
-            continue;
-        }
-        if has_module_extension(entry.path())
-            && !is_excluded_from_analysis(config, production_excludes, entry.path())
-        {
-            return true;
-        }
-    }
-    false
 }
 
 /// Path components whose subtrees never earn the skipped-source-dotdir
@@ -730,7 +506,14 @@ fn report_skipped_source_dotdirs(
         .iter()
         .copied()
         .take(DOTDIR_SCAN_MAX_CANDIDATES)
-        .filter(|dir| scan_for_reportable_source(config, production_excludes, dir, &mut budget))
+        .filter(|dir| {
+            super::dotdir_scan::scan_for_reportable_source(
+                config,
+                production_excludes,
+                dir,
+                &mut budget,
+            )
+        })
         .collect();
     // Either ceiling can stop the scan with candidates left unexamined, so the
     // count is a floor rather than a total whenever one of them binds.
@@ -751,7 +534,7 @@ fn report_skipped_source_dotdirs(
         .collect();
 
     let count = reportable.len();
-    if !config.quiet
+    if !config.quiet()
         && should_emit_note_once(format!(
             "dotdir::{}::{count}::{}",
             config.root.display(),
@@ -848,7 +631,7 @@ fn build_largest_files_note(root: &Path, files: &[DiscoveredFile]) -> Option<Str
 /// hang at the parse stage is diagnosable (issue #1086). Visible before the
 /// expensive parse begins, so it survives a subsequent crash.
 fn note_largest_files(config: &ResolvedConfig, files: &[DiscoveredFile]) {
-    if config.quiet {
+    if config.quiet() {
         return;
     }
     if let Some(message) = build_largest_files_note(&config.root, files)
@@ -858,114 +641,18 @@ fn note_largest_files(config: &ResolvedConfig, files: &[DiscoveredFile]) {
     }
 }
 
-/// How a [`HiddenDirScope`] matches a hidden directory during the walk.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HiddenDirMatch {
-    /// Match by directory NAME at any depth beneath the scope root.
-    ///
-    /// Framework plugins declare bundle-boundary conventions like `.client`
-    /// and `.server` that a project may place under any route directory, so
-    /// the name is the whole rule and the depth is not knowable in advance.
-    AnyDepth,
-    /// Match the exact root-relative directory PATH.
-    ///
-    /// A `package.json` script naming `.a/.b/build.mjs` states where the file
-    /// it needs actually lives, so the scope admits `<root>/.a` and
-    /// `<root>/.a/.b` and nothing else. An unrelated `packages/x/.b` stays
-    /// untraversed (issue #461).
-    ExactPath,
-}
-
-/// Package-scoped hidden directories that source discovery should traverse.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct HiddenDirScope {
-    root: PathBuf,
-    dirs: Vec<String>,
-    match_mode: HiddenDirMatch,
-}
-
-impl HiddenDirScope {
-    /// Build a scope rooted at a package directory that admits the given
-    /// hidden directory names at any depth beneath it.
-    ///
-    /// This is the plugin-contributed shape. For a scope inferred from a
-    /// concrete path, use [`HiddenDirScope::new_exact_paths`], which does not
-    /// admit the same name elsewhere in the tree.
-    #[must_use]
-    pub fn new(root: PathBuf, dirs: Vec<String>) -> Self {
-        Self {
-            root,
-            dirs,
-            match_mode: HiddenDirMatch::AnyDepth,
-        }
-    }
-
-    /// Build a scope rooted at a package directory that admits exactly the
-    /// given root-relative directory paths.
-    #[must_use]
-    pub fn new_exact_paths(root: PathBuf, dirs: Vec<String>) -> Self {
-        Self {
-            root,
-            dirs,
-            match_mode: HiddenDirMatch::ExactPath,
-        }
-    }
-
-    /// Rebuild a scope with an explicit match mode.
-    ///
-    /// Used when a scope crosses a crate boundary and must arrive with the
-    /// same semantics it left with.
-    #[must_use]
-    pub fn with_match_mode(root: PathBuf, dirs: Vec<String>, match_mode: HiddenDirMatch) -> Self {
-        Self {
-            root,
-            dirs,
-            match_mode,
-        }
-    }
-
-    #[must_use]
-    pub fn root(&self) -> &Path {
-        &self.root
-    }
-
-    #[must_use]
-    pub fn dirs(&self) -> &[String] {
-        &self.dirs
-    }
-
-    #[must_use]
-    pub fn match_mode(&self) -> HiddenDirMatch {
-        self.match_mode
-    }
-
-    fn allows(&self, path: &Path, name: &OsStr) -> bool {
-        match self.match_mode {
-            HiddenDirMatch::AnyDepth => {
-                path.starts_with(&self.root) && self.dirs.iter().any(|dir| OsStr::new(dir) == name)
-            }
-            HiddenDirMatch::ExactPath => {
-                // `Path` compares component-wise, so a `/`-separated entry
-                // from a script string matches on every platform.
-                let Ok(relative) = path.strip_prefix(&self.root) else {
-                    return false;
-                };
-                self.dirs.iter().any(|dir| Path::new(dir) == relative)
-            }
-        }
-    }
-}
-
 /// Per-thread file collector for the parallel walker.
 ///
-/// Source files (by extension) flow to `shared`; when `config_shared` is set,
-/// non-source files admitted by the config-candidate type group flow to it
-/// instead. The two channels are disjoint and the source channel is byte-for-byte
-/// identical to the config-capture-disabled walk.
+/// Source files (by extension) flow to `shared`. Non-source files admitted by
+/// the config-candidate type group flow to `config_shared`. The two channels
+/// are disjoint.
+type WalkCollector = Mutex<(Vec<(PathBuf, u64)>, DiscoveredSymlinks)>;
+
 struct FileVisitor<'a> {
     root: &'a Path,
     canonical_root: Option<&'a Path>,
     ignore_patterns: &'a IgnorePatternSet,
+    ignore_workspaces: &'a BoundIgnoreWorkspacesSnapshot,
     /// Globs at the front of `ignore_patterns` that came from the project's
     /// own `ignorePatterns`; the built-in defaults follow them.
     user_ignore_pattern_count: usize,
@@ -973,62 +660,64 @@ struct FileVisitor<'a> {
     /// the project wrote a `!` exception, to tell a hidden directory that the
     /// exception opened from one the walk always opens.
     hidden_dir_scopes: &'a [HiddenDirScope],
+    bin_scripts: &'a BinScripts,
+    markdown: &'a fallow_config::MarkdownSources,
     production_excludes: &'a Option<globset::GlobSet>,
-    shared: &'a Mutex<Vec<(std::path::PathBuf, u64)>>,
-    config_shared: Option<&'a Mutex<Vec<std::path::PathBuf>>>,
+    shared: &'a WalkCollector,
+    config_shared: &'a Mutex<Vec<std::path::PathBuf>>,
     excluded_shared: &'a Mutex<ExclusionTally>,
     local: Vec<(std::path::PathBuf, u64)>,
+    local_symlinks: DiscoveredSymlinks,
     config_local: Vec<std::path::PathBuf>,
     excluded_local: ExclusionTally,
-    /// Reused across every excluded candidate so attribution allocates once
-    /// per walker thread rather than once per file.
     match_buf: Vec<usize>,
+    /// Probe for production-excluded files matched by boundary zones or policy globs.
+    prod_probe: Option<&'a ProductionExcludeProbe<'a>>,
+    prod_shared: &'a Mutex<Vec<SizedFile>>,
+    prod_local: Vec<SizedFile>,
+    excluded_walk_shared: &'a ExcludedWalkShared,
+    excluded_walk_local: ExcludedWalkLocal,
 }
 
 impl FileVisitor<'_> {
-    /// Attribute one excluded candidate source file to the built-in pattern
-    /// that removed it (issue #2638), and credit the `ignorePatterns` globs
-    /// that removed any file that no built-in matches (issue #3824).
-    ///
-    /// Runs only on files `is_match` already rejected, so the kept-file path
-    /// still pays a single boolean match.
-    fn record_ignore_exclusion(&mut self, relative: &Path, is_source: bool) {
-        // Cheap pre-filter, not a second rule: `**/node_modules/**` is in
-        // UNREPORTED_DEFAULT_IGNORES, and it is also the one built-in that
-        // fires on an entire dependency tree. Testing a path component beats
-        // running the whole glob union over tens of thousands of files whose
-        // attribution the report would then discard.
+    /// Record the exclusion and keep a config candidate only when the
+    /// project's own patterns were the sole reason to exclude it (#6633).
+    fn record_exclusion_and_keep_config(&mut self, relative: &Path) -> bool {
+        let is_source = has_source_extension(relative);
+        // Avoid a second glob lookup for every file in a dependency tree.
         if (!is_source && self.user_ignore_pattern_count == 0)
             || relative
                 .components()
                 .any(|component| component.as_os_str() == OsStr::new("node_modules"))
         {
-            return;
+            return false;
         }
         self.match_buf.clear();
         self.ignore_patterns
             .excluded_matches_into(relative, &mut self.match_buf);
-        // globset returns ascending indices, so the first match is both the
-        // cheapest user-pattern test and the lowest-index built-in.
-        let Some(&first) = self.match_buf.first().filter(|_| is_source) else {
-            return;
+        // User patterns precede built-ins and globset returns ascending indices.
+        let Some(&first) = self.match_buf.first() else {
+            return false;
         };
         if first < self.user_ignore_pattern_count {
-            // An `ignorePatterns` entry also matched. The project chose this
-            // exclusion, so reporting it as a surprise would be wrong.
-            return;
+            return self
+                .match_buf
+                .last()
+                .is_some_and(|&i| i < self.user_ignore_pattern_count)
+                && super::walk_types::matches_plugin_config(relative);
         }
         let Some(pattern) = DEFAULT_IGNORE_PATTERNS.get(first - self.user_ignore_pattern_count)
         else {
-            return;
+            return false;
         };
-        if UNREPORTED_DEFAULT_IGNORES.contains(pattern) {
-            return;
+        if !is_source || UNREPORTED_DEFAULT_IGNORES.contains(pattern) {
+            return false;
         }
         self.excluded_local
             .entry(first - self.user_ignore_pattern_count)
             .or_default()
             .record(exclusion_scope(relative, pattern));
+        false
     }
 }
 
@@ -1037,63 +726,77 @@ impl ignore::ParallelVisitor for FileVisitor<'_> {
         let Ok(entry) = result else {
             return ignore::WalkState::Continue;
         };
-        if entry.file_type().is_some_and(|ft| ft.is_dir()) {
+        if super::walk_types::should_skip_walk_entry(&entry, &mut self.local_symlinks) {
             return ignore::WalkState::Continue;
         }
         let relative = entry
             .path()
             .strip_prefix(self.root)
             .unwrap_or_else(|_| entry.path());
-        if self.ignore_patterns.is_match(relative) {
-            self.record_ignore_exclusion(relative, has_source_extension(entry.path()));
+        if self.ignore_workspaces.is_ignored_relative(relative) {
             return ignore::WalkState::Continue;
         }
-        if self
+        let ignored = self.ignore_patterns.is_match(relative);
+        if ignored && !self.record_exclusion_and_keep_config(relative) {
+            return ignore::WalkState::Continue;
+        }
+        let production_excluded = self
             .production_excludes
             .as_ref()
-            .is_some_and(|excludes| excludes.is_match(relative))
-        {
-            return ignore::WalkState::Continue;
-        }
+            .is_some_and(|excludes| excludes.is_match(relative));
         if self.ignore_patterns.has_exceptions()
             && is_under_exception_only_hidden_dir(self.root, entry.path(), self.hidden_dir_scopes)
             && !self.ignore_patterns.is_lifted(relative)
         {
             return ignore::WalkState::Continue;
         }
-        let symlink_size = if entry.file_type().is_some_and(|ft| ft.is_symlink()) {
-            let Some(size) = contained_symlink_file_size(entry.path(), self.canonical_root) else {
+        let symlink_info = if super::walk_types::is_symlink_below_root(&entry) {
+            let Some(info) =
+                super::walk_types::contained_symlink_file_size(entry.path(), self.canonical_root)
+            else {
                 tracing::debug!(
                     path = %entry.path().display(),
                     "skipping source symlink with a broken, non-file, or outside-root target"
                 );
                 return ignore::WalkState::Continue;
             };
-            Some(size)
+            if self
+                .ignore_workspaces
+                .is_ignored_abs(self.root, self.canonical_root, &info.0)
+            {
+                return ignore::WalkState::Continue;
+            }
+            Some(info)
         } else {
             None
         };
-        if has_source_extension(entry.path()) {
-            let size_bytes =
-                symlink_size.unwrap_or_else(|| entry.metadata().map_or(0, |m| m.len()));
+        let is_source = !ignored
+            && (has_source_extension(entry.path())
+                || self.bin_scripts.admits(relative)
+                || self.markdown.rule(entry.path()).is_some());
+        if production_excluded {
+            if let Some(probe) = self.prod_probe {
+                let size = symlink_info.as_ref().map(|(_, size)| *size);
+                self.prod_local
+                    .extend(probe.collect(&entry, relative, self.bin_scripts, size));
+            }
+            self.excluded_walk_local
+                .record_entry(&entry, is_source, symlink_info);
+            return ignore::WalkState::Continue;
+        }
+        if is_source {
+            let size_bytes = super::walk_types::record_source_entry_size(
+                &entry,
+                symlink_info,
+                &mut self.local_symlinks,
+            );
             self.local.push((entry.into_path(), size_bytes));
-        } else if self.config_shared.is_some() {
-            // A non-source file admitted by the config-candidate type group. No
-            // size metadata is needed; these are pattern-matched, never parsed.
+        } else {
+            // Plugin config reads have their own size and containment checks.
             self.config_local.push(entry.into_path());
         }
         ignore::WalkState::Continue
     }
-}
-
-fn contained_symlink_file_size(path: &Path, canonical_root: Option<&Path>) -> Option<u64> {
-    let root = canonical_root?;
-    let target = path.canonicalize().ok()?;
-    if !target.starts_with(root) {
-        return None;
-    }
-    let metadata = target.metadata().ok()?;
-    metadata.is_file().then_some(metadata.len())
 }
 
 impl Drop for FileVisitor<'_> {
@@ -1102,25 +805,25 @@ impl Drop for FileVisitor<'_> {
         reason = "poisoned walk collector lock means worker state is unrecoverable"
     )]
     fn drop(&mut self) {
-        if !self.local.is_empty() {
-            self.shared
-                .lock()
-                .expect("walk collector lock poisoned")
-                .append(&mut self.local);
+        if !self.local.is_empty() || self.local_symlinks.has_symlinks() {
+            let mut guard = self.shared.lock().expect("walk collector lock poisoned");
+            guard.0.append(&mut self.local);
+            guard.1.merge(std::mem::take(&mut self.local_symlinks));
         }
-        if let Some(config_shared) = self.config_shared
-            && !self.config_local.is_empty()
-        {
-            config_shared
+        if !self.config_local.is_empty() {
+            self.config_shared
                 .lock()
-                .expect("walk config collector lock poisoned")
+                .expect("config lock")
                 .append(&mut self.config_local);
         }
+        if !self.prod_local.is_empty() {
+            let mut shared = self.prod_shared.lock().expect("prod lock");
+            shared.append(&mut self.prod_local);
+        }
+        self.excluded_walk_local
+            .flush_into(self.excluded_walk_shared);
         if !self.excluded_local.is_empty() {
-            let mut shared = self
-                .excluded_shared
-                .lock()
-                .expect("walk exclusion collector lock poisoned");
+            let mut shared = self.excluded_shared.lock().expect("exclusion lock");
             for (index, tally) in std::mem::take(&mut self.excluded_local) {
                 shared.entry(index).or_default().merge(tally);
             }
@@ -1133,12 +836,18 @@ struct FileVisitorBuilder<'a> {
     root: &'a Path,
     canonical_root: Option<&'a Path>,
     ignore_patterns: &'a IgnorePatternSet,
+    ignore_workspaces: &'a BoundIgnoreWorkspacesSnapshot,
     user_ignore_pattern_count: usize,
     hidden_dir_scopes: &'a [HiddenDirScope],
+    bin_scripts: &'a BinScripts,
+    markdown: &'a fallow_config::MarkdownSources,
     production_excludes: &'a Option<globset::GlobSet>,
-    shared: &'a Mutex<Vec<(std::path::PathBuf, u64)>>,
-    config_shared: Option<&'a Mutex<Vec<std::path::PathBuf>>>,
+    shared: &'a WalkCollector,
+    config_shared: &'a Mutex<Vec<std::path::PathBuf>>,
     excluded_shared: &'a Mutex<ExclusionTally>,
+    prod_probe: Option<&'a ProductionExcludeProbe<'a>>,
+    prod_shared: &'a Mutex<Vec<SizedFile>>,
+    excluded_walk_shared: &'a ExcludedWalkShared,
 }
 
 impl<'s> ignore::ParallelVisitorBuilder<'s> for FileVisitorBuilder<'s> {
@@ -1147,16 +856,25 @@ impl<'s> ignore::ParallelVisitorBuilder<'s> for FileVisitorBuilder<'s> {
             root: self.root,
             canonical_root: self.canonical_root,
             ignore_patterns: self.ignore_patterns,
+            ignore_workspaces: self.ignore_workspaces,
             user_ignore_pattern_count: self.user_ignore_pattern_count,
             hidden_dir_scopes: self.hidden_dir_scopes,
+            bin_scripts: self.bin_scripts,
+            markdown: self.markdown,
             production_excludes: self.production_excludes,
             shared: self.shared,
             config_shared: self.config_shared,
             excluded_shared: self.excluded_shared,
             local: Vec::new(),
+            local_symlinks: DiscoveredSymlinks::empty_known(),
             config_local: Vec::new(),
             excluded_local: ExclusionTally::default(),
             match_buf: Vec::new(),
+            prod_probe: self.prod_probe,
+            prod_shared: self.prod_shared,
+            prod_local: Vec::new(),
+            excluded_walk_shared: self.excluded_walk_shared,
+            excluded_walk_local: ExcludedWalkLocal::new(),
         })
     }
 }
@@ -1165,30 +883,6 @@ impl<'s> ignore::ParallelVisitorBuilder<'s> for FileVisitorBuilder<'s> {
 pub const SOURCE_EXTENSIONS: &[&str] = &[
     "ts", "tsx", "mts", "cts", "gts", "js", "jsx", "mjs", "cjs", "gjs", "vue", "svelte", "astro",
     "mdx", "css", "scss", "sass", "less", "html", "graphql", "gql",
-];
-
-/// Glob patterns for test/dev/story files excluded in production mode.
-pub const PRODUCTION_EXCLUDE_PATTERNS: &[&str] = &[
-    "**/*.test.*",
-    "**/*.spec.*",
-    "**/*.e2e.*",
-    "**/*.e2e-spec.*",
-    "**/*.bench.*",
-    "**/*.fixture.*",
-    "**/*.stories.*",
-    "**/*.story.*",
-    "**/__tests__/**",
-    "**/__mocks__/**",
-    "**/__snapshots__/**",
-    "**/__fixtures__/**",
-    "**/test-d/**",
-    "**/test/**",
-    "**/tests/**",
-    "*.config.*",
-    "**/.*.js",
-    "**/.*.ts",
-    "**/.*.mjs",
-    "**/.*.cjs",
 ];
 
 /// Check if a hidden directory name is on the allowlist.
@@ -1223,7 +917,7 @@ fn is_yarn_pnp_generated_file(name: &OsStr) -> bool {
 /// Returns `true` if the entry is not hidden or is on the allowlist.
 /// Hidden files (not directories) are allowed through since the type filter
 /// handles them, except for the generated Yarn PnP files.
-fn is_allowed_hidden_with_scopes(
+pub fn is_allowed_hidden_with_scopes(
     entry: &ignore::DirEntry,
     additional_hidden_dir_scopes: &[HiddenDirScope],
 ) -> bool {
@@ -1272,155 +966,73 @@ pub fn discover_files(config: &ResolvedConfig) -> Vec<DiscoveredFile> {
     discover_files_with_additional_hidden_dirs(config, &[])
 }
 
-/// The set of config-file basenames (last path component of every built-in
-/// plugin `config_patterns()` entry, brace forms preserved) that the walk should
-/// additionally admit so non-source configs (`tsconfig.json`, `bunfig.toml`,
-/// `.eslintrc.json`, ...) can be captured in one traversal instead of being
-/// re-discovered by a filesystem re-walk in `discover_config_files`.
-///
-/// Derived live from the built-in plugin list, so it can never drift behind a
-/// new plugin's config patterns. Source-extension config basenames
-/// (`vite.config.{ts,js}`) are admitted too, but the walk visitor routes them
-/// back to the source channel by extension, so the config channel only ever
-/// collects genuinely non-source files.
-fn config_candidate_basename_globs() -> &'static [String] {
-    static GLOBS: OnceLock<Vec<String>> = OnceLock::new();
-    GLOBS.get_or_init(|| {
-        let mut set: FxHashSet<String> = FxHashSet::default();
-        for plugin in crate::plugins::registry::builtin::create_builtin_plugins() {
-            for pattern in plugin.config_patterns() {
-                let basename = pattern.rsplit('/').next().unwrap_or(pattern);
-                set.insert(basename.to_string());
-            }
-            // Tooling evidence resolves always-used files, such as `.c8rc.json`,
-            // in workspace directories against the candidate index. A wildcard
-            // basename such as `*` would capture every file, so it stays out.
-            if plugin.tooling_dependencies().is_empty() {
-                continue;
-            }
-            for pattern in plugin.always_used() {
-                let basename = pattern.rsplit('/').next().unwrap_or(pattern);
-                if !basename.starts_with('!') && !basename.contains(['*', '?', '[']) {
-                    set.insert(basename.to_string());
-                }
-            }
-        }
-        let mut globs: Vec<String> = set.into_iter().collect();
-        globs.sort_unstable();
-        globs
-    })
-}
-
 /// True when `path`'s extension is one of the known source extensions, i.e. the
 /// file belongs in the source channel rather than the config-candidate channel.
-fn has_source_extension(path: &Path) -> bool {
+pub fn has_source_extension(path: &Path) -> bool {
     path.extension()
         .and_then(OsStr::to_str)
         .is_some_and(|ext| SOURCE_EXTENSIONS.contains(&ext))
 }
 
-/// Build the file-type filter. Always selects known source extensions; when
-/// `capture_config` is set, also selects config-candidate basenames so the
-/// walker yields them for the second collection channel.
-#[expect(
-    clippy::expect_used,
-    reason = "source file globs are hard-coded compile-time constants"
-)]
-fn build_walk_types(capture_config: bool) -> ignore::types::Types {
-    static SOURCE_TYPES: OnceLock<ignore::types::Types> = OnceLock::new();
-    static SOURCE_AND_CONFIG_TYPES: OnceLock<ignore::types::Types> = OnceLock::new();
-
-    let cache = if capture_config {
-        &SOURCE_AND_CONFIG_TYPES
-    } else {
-        &SOURCE_TYPES
-    };
-    cache
-        .get_or_init(|| {
-            let mut types_builder = ignore::types::TypesBuilder::new();
-            let source_glob = format!("*.{{{}}}", SOURCE_EXTENSIONS.join(","));
-            types_builder
-                .add("source", &source_glob)
-                .expect("valid glob");
-            types_builder.select("source");
-            if capture_config {
-                for glob in config_candidate_basename_globs() {
-                    // Ignore individually-invalid plugin patterns rather than panicking;
-                    // a malformed pattern simply fails to admit its config file (the
-                    // pre-existing filesystem fallback still covers production mode).
-                    let _ = types_builder.add("config", glob);
-                }
-                types_builder.select("config");
-            }
-            types_builder.build().expect("valid types")
-        })
-        .clone()
-}
-
 /// Construct the parallel walker, applying the appropriate hidden-dir filter.
-/// When `capture_config` is set the walk also yields config-candidate files for
-/// the secondary collection channel.
+/// The walk also yields config-candidate files for the secondary collection
+/// channel.
 fn build_source_walk_builder(
     config: &ResolvedConfig,
     additional_hidden_dir_scopes: &[HiddenDirScope],
-    capture_config: bool,
+    bin_scripts: &BinScripts,
     skipped_dotdirs: &SkippedDotdirSink,
+    ignore_workspaces: &BoundIgnoreWorkspacesSnapshot,
 ) -> WalkBuilder {
-    let mut walk_builder = fallow_config::source_walk_builder(&config.root);
-    walk_builder
-        .types(build_walk_types(capture_config))
-        .threads(config.threads);
     // One filter, not two: `filter_entry` replaces rather than chains, and the
     // dropped-dotdir record has to happen on the same false path that decides
     // the skip so the allowlist and every plugin- or script-contributed scope
     // are excluded by construction (issue #461).
     let scopes = additional_hidden_dir_scopes.to_vec();
+    let bin_scripts = bin_scripts.clone();
     let sink = Arc::clone(skipped_dotdirs);
     let root = config.root.clone();
     let ignore_patterns = config.ignore_patterns.clone();
-    walk_builder.filter_entry(move |entry| {
+    let ignore_workspaces = ignore_workspaces.clone();
+    let file_types = walk_file_types();
+    let markdown = config.markdown_sources.clone();
+    let mut walk_builder = fallow_config::parallel_walk_builder(&config.root, move |entry| {
+        let is_dir = entry.file_type().is_some_and(|ft| ft.is_dir());
+        if is_dir && entry.depth() > 0 && entry.file_name() == OsStr::new("node_modules") {
+            return false;
+        }
+        let relative =
+            fallow_types::strip_path_prefix(entry.path(), &root).unwrap_or_else(|| entry.path());
+        if is_dir && ignore_workspaces.is_prunable_relative(relative) {
+            return false;
+        }
+        if walk_skips_file(file_types, entry)
+            && !bin_scripts.admits(relative)
+            && markdown.rule(entry.path()).is_none()
+        {
+            return false;
+        }
         if is_allowed_hidden_with_scopes(entry, &scopes) {
             return true;
         }
-        // A `!` entry in `ignorePatterns` that can match a file in this hidden
-        // directory opens it (issue #2452). The visitor then keeps only the
-        // files an exception matches.
+        // A `!` entry in `ignorePatterns` opens a hidden dir (issue #2452).
         if ignore_patterns.has_exceptions()
-            && entry.file_type().is_some_and(|ft| ft.is_dir())
-            && ignore_patterns.admits_hidden_dir(
-                entry
-                    .path()
-                    .strip_prefix(&root)
-                    .unwrap_or_else(|_| entry.path()),
-            )
+            && is_dir
+            && !ignore_workspaces.is_ignored_relative(relative)
+            && ignore_patterns.admits_hidden_dir(relative)
         {
             return true;
         }
-        if entry.file_type().is_some_and(|ft| ft.is_dir())
+        if is_dir
+            && !ignore_workspaces.is_ignored_relative(relative)
             && let Ok(mut collected) = sink.lock()
         {
             collected.push(entry.path().to_path_buf());
         }
         false
     });
+    walk_builder.threads(config.threads);
     walk_builder
-}
-
-/// Compile the production-mode exclude glob set, or `None` outside production mode.
-fn build_production_excludes(config: &ResolvedConfig) -> Option<globset::GlobSet> {
-    if !config.production {
-        return None;
-    }
-    let mut builder = globset::GlobSetBuilder::new();
-    for pattern in PRODUCTION_EXCLUDE_PATTERNS {
-        if let Ok(glob) = globset::GlobBuilder::new(pattern)
-            .literal_separator(true)
-            .build()
-        {
-            builder.add(glob);
-        }
-    }
-    builder.build().ok()
 }
 
 /// Discover all source files in the project, with package-scoped hidden dirs.
@@ -1435,17 +1047,10 @@ pub fn discover_files_with_additional_hidden_dirs(
     discover_files_and_config_candidates(config, additional_hidden_dir_scopes).0
 }
 
-/// Discover source files AND, in one traversal, the non-source config-candidate
-/// files (`tsconfig.json`, `bunfig.toml`, `.eslintrc.json`, ...) used by
-/// `discover_config_files` to resolve plugin config patterns in-memory instead of
-/// re-walking the filesystem.
-///
-/// The returned `Vec<DiscoveredFile>` is byte-for-byte identical to the
-/// config-capture-disabled walk: config candidates are routed to the second
-/// return value by extension and never enter the source channel. Config capture
-/// is skipped in production mode (where the walk applies `PRODUCTION_EXCLUDE_PATTERNS`
-/// and `discover_config_files` keeps its filesystem path), so the second vector is
-/// empty there.
+/// Discover source files and plugin config candidates in one traversal.
+/// The second channel holds non-source configs and configs excluded from
+/// source analysis by `ignorePatterns`. Production reads the
+/// other configs on disk and uses the second channel only for Wrangler configs.
 ///
 /// # Panics
 ///
@@ -1454,8 +1059,11 @@ pub fn discover_files_and_config_candidates(
     config: &ResolvedConfig,
     additional_hidden_dir_scopes: &[HiddenDirScope],
 ) -> (Vec<DiscoveredFile>, Vec<PathBuf>) {
-    let discovered =
-        discover_files_config_candidates_and_diagnostics(config, additional_hidden_dir_scopes);
+    let discovered = discover_files_config_candidates_and_diagnostics(
+        config,
+        additional_hidden_dir_scopes,
+        &BinScripts::default(),
+    );
     (discovered.files, discovered.config_candidates)
 }
 
@@ -1470,62 +1078,81 @@ pub fn discover_files_and_config_candidates(
 pub struct DiscoveredSources {
     /// Source files with stable path-sorted [`FileId`]s.
     pub files: Vec<DiscoveredFile>,
-    /// Non-source config-candidate paths captured in the same traversal.
+    /// Config candidates outside the analyzed source set.
     pub config_candidates: Vec<PathBuf>,
-    /// Skipped-large-file, skipped-minified-file, and skipped-source-dotdir
-    /// diagnostics from this walk.
+    /// Skipped-large-file, skipped-minified-file, and skipped-source-dotdir diagnostics.
     pub diagnostics: Vec<WorkspaceDiagnostic>,
+    /// Symlink canonicalization state recorded during source discovery.
+    pub symlinks: DiscoveredSymlinks,
+    /// Files skipped only because production mode was active, when production
+    /// mode ran.
+    pub production_excluded: Option<ProductionExcludedSources>,
 }
 
 /// [`discover_files_and_config_candidates`] plus the source-discovery
 /// diagnostics this walk recorded, for callers that must carry a per-analysis
 /// snapshot instead of reading the shared registry back (issue #2366).
 ///
+/// The walk also admits the extensionless package `bin` scripts in
+/// `bin_scripts`.
+///
 /// # Panics
 ///
 /// Panics if the file type glob or progress template is invalid (compile-time constants).
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "file count is bounded by project size, well under u32::MAX"
-)]
 #[expect(clippy::expect_used, reason = "the collector lock must remain usable")]
 pub fn discover_files_config_candidates_and_diagnostics(
     config: &ResolvedConfig,
     additional_hidden_dir_scopes: &[HiddenDirScope],
+    bin_scripts: &BinScripts,
 ) -> DiscoveredSources {
     let _span = tracing::info_span!("discover_files").entered();
+    let ignore_workspaces = fallow_config::refresh_ignore_workspaces_snapshot(config);
 
-    let capture_config = !config.production;
     let skipped_dotdirs: SkippedDotdirSink = Arc::new(Mutex::new(Vec::new()));
     let walk_builder = build_source_walk_builder(
         config,
         additional_hidden_dir_scopes,
-        capture_config,
+        bin_scripts,
         &skipped_dotdirs,
+        &ignore_workspaces,
     );
-    let production_excludes = build_production_excludes(config);
+    let production_excludes = super::production_excludes::build_production_excludes(config);
     let canonical_root = config.root.canonicalize().ok();
 
-    let collected: Mutex<Vec<(std::path::PathBuf, u64)>> = Mutex::new(Vec::new());
+    let collected = Mutex::new((Vec::new(), DiscoveredSymlinks::empty_known()));
     let config_collected: Mutex<Vec<std::path::PathBuf>> = Mutex::new(Vec::new());
     let excluded_collected: Mutex<ExclusionTally> = Mutex::new(ExclusionTally::default());
+    let prod_collected: Mutex<Vec<SizedFile>> = Mutex::new(Vec::new());
+    let excluded_walk_shared = ExcludedWalkShared::new();
+    let prod_probe = ProductionExcludeProbe::new(config);
     let mut visitor_builder = FileVisitorBuilder {
         root: &config.root,
         canonical_root: canonical_root.as_deref(),
         ignore_patterns: &config.ignore_patterns,
+        ignore_workspaces: &ignore_workspaces,
         user_ignore_pattern_count: config.user_ignore_pattern_count,
         hidden_dir_scopes: additional_hidden_dir_scopes,
+        bin_scripts,
+        markdown: &config.markdown_sources,
         production_excludes: &production_excludes,
         shared: &collected,
-        config_shared: capture_config.then_some(&config_collected),
+        config_shared: &config_collected,
         excluded_shared: &excluded_collected,
+        prod_probe: prod_probe.as_ref(),
+        prod_shared: &prod_collected,
+        excluded_walk_shared: &excluded_walk_shared,
     };
     walk_builder.build_parallel().visit(&mut visitor_builder);
     config.ignore_patterns.mark_walked();
+    if let Some(probe) = prod_probe {
+        let candidates = prod_collected.into_inner().expect("prod lock poisoned");
+        probe.record(config, candidates);
+    }
 
-    let mut raw = collected
+    let (mut raw, mut symlinks) = collected
         .into_inner()
         .expect("walk collector lock poisoned");
+    symlinks.sort();
     // ADR-004 (path-sorted FileIds): the parallel walk visits files in
     // nondeterministic order, so we sort by absolute path BEFORE the
     // `.enumerate()` FileId assignment below. This is the stable-cross-run
@@ -1533,7 +1160,9 @@ pub fn discover_files_config_candidates_and_diagnostics(
     // file set yields identical FileIds, so a cache hit (same paths +
     // fingerprints) can trust graph data persisted by FileId. Do not replace
     // this with insertion-order assignment.
-    sort_permuted(&mut raw, PermutationSite::Files, |a, b| a.0.cmp(&b.0));
+    sort_permuted(&mut raw, PermutationSite::Files, |a, b| {
+        cmp_paths(&a.0, &b.0)
+    });
 
     let mut config_candidates = config_collected
         .into_inner()
@@ -1556,12 +1185,12 @@ pub fn discover_files_config_candidates_and_diagnostics(
     let (kept, skipped) = partition_by_size(raw, config.max_file_size_bytes);
     let (kept, skipped_minified) =
         partition_minified_generated_js(kept, config.max_file_size_bytes);
-    // One registry write replaces this root's whole source-discovery set, so a
+    // One registry write replaces the whole walk-recorded set of the run, so a
     // stale entry from a previous pass drops out (issue #1086) without a window
     // in which a concurrent walk on the same root can observe or clobber a
     // half-written set (issue #2366).
     let diagnostics = fallow_config::replace_source_discovery_diagnostics(
-        &config.root,
+        config,
         report_skipped_large_files(config, &skipped)
             .into_iter()
             .chain(report_skipped_minified_files(config, &skipped_minified))
@@ -1583,24 +1212,29 @@ pub fn discover_files_config_candidates_and_diagnostics(
             .collect(),
     );
 
-    let files: Vec<DiscoveredFile> = kept
-        .into_iter()
+    let files = assign_file_ids(kept);
+    note_largest_files(config, &files);
+
+    DiscoveredSources {
+        files,
+        config_candidates,
+        diagnostics,
+        symlinks,
+        production_excluded: production_excludes
+            .is_some()
+            .then(|| excluded_walk_shared.into_sources()),
+    }
+}
+
+fn assign_file_ids(kept: Vec<SizedFile>) -> Vec<DiscoveredFile> {
+    kept.into_iter()
         .enumerate()
         .map(|(idx, (path, size_bytes))| DiscoveredFile {
             id: FileId(idx as u32),
             path,
             size_bytes,
         })
-        .collect();
-
-    note_largest_files(config, &files);
-    super::legacy_glob::warn_legacy_glob_narrowings(config, &files);
-
-    DiscoveredSources {
-        files,
-        config_candidates,
-        diagnostics,
-    }
+        .collect()
 }
 
 #[cfg(test)]
@@ -1608,6 +1242,7 @@ mod tests {
     use std::ffi::OsStr;
     use std::path::MAIN_SEPARATOR;
 
+    use super::super::source_partition::{MINIFIED_FILE_SKIP_BYTES, is_declaration_file};
     use super::*;
 
     /// Issue #2638: the anchor a directory-shaped built-in reports is the
@@ -1828,103 +1463,6 @@ mod tests {
         }
     }
 
-    /// Reproduce the FileId-assignment rule used by `walk_source_files`: sort by
-    /// absolute path, then assign `FileId(idx)` in that order.
-    fn assign_file_ids(mut raw: Vec<(std::path::PathBuf, u64)>) -> Vec<DiscoveredFile> {
-        raw.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-        raw.into_iter()
-            .enumerate()
-            .map(|(idx, (path, size_bytes))| DiscoveredFile {
-                id: FileId(idx as u32),
-                path,
-                size_bytes,
-            })
-            .collect()
-    }
-
-    /// ADR-004: an identical file set must yield identical FileIds regardless of
-    /// the (nondeterministic, parallel) discovery order. The persisted graph
-    /// cache keys persisted graph data by FileId, so a cache HIT (same paths +
-    /// fingerprints) must reproduce the exact same FileId-to-path mapping the
-    /// graph was built against. This guards the cache's soundness prerequisite.
-    #[test]
-    fn file_id_assignment_is_deterministic_for_identical_file_set() {
-        let paths = [
-            "/project/src/z.ts",
-            "/project/src/a.ts",
-            "/project/src/components/Button.tsx",
-            "/project/src/components/Button.module.css",
-            "/project/index.ts",
-        ];
-
-        // Two independent walks that observe the same paths in DIFFERENT orders.
-        let walk_one: Vec<(std::path::PathBuf, u64)> = paths
-            .iter()
-            .map(|p| (std::path::PathBuf::from(p), 10))
-            .collect();
-        let mut walk_two = walk_one.clone();
-        walk_two.reverse();
-
-        let files_one = assign_file_ids(walk_one);
-        let files_two = assign_file_ids(walk_two);
-
-        // Identical (FileId -> path) mapping despite the different walk orders.
-        assert_eq!(files_one.len(), files_two.len());
-        for (a, b) in files_one.iter().zip(files_two.iter()) {
-            assert_eq!(a.id, b.id);
-            assert_eq!(a.path, b.path);
-        }
-
-        // The mapping is the path-sorted order, and each FileId equals its index
-        // (the density invariant `project.rs` asserts and the graph relies on).
-        for (idx, file) in files_one.iter().enumerate() {
-            assert_eq!(file.id, FileId(idx as u32));
-        }
-        assert_eq!(
-            files_one[0].path,
-            std::path::PathBuf::from("/project/index.ts")
-        );
-    }
-
-    #[test]
-    fn file_id_assignment_recomputes_after_rename_or_delete() {
-        let before = assign_file_ids(vec![
-            (std::path::PathBuf::from("/project/src/a.ts"), 10),
-            (std::path::PathBuf::from("/project/src/b.ts"), 10),
-            (std::path::PathBuf::from("/project/src/c.ts"), 10),
-        ]);
-        let after_delete = assign_file_ids(vec![
-            (std::path::PathBuf::from("/project/src/a.ts"), 10),
-            (std::path::PathBuf::from("/project/src/c.ts"), 10),
-        ]);
-        let after_rename = assign_file_ids(vec![
-            (std::path::PathBuf::from("/project/src/a.ts"), 10),
-            (std::path::PathBuf::from("/project/src/c.ts"), 10),
-            (std::path::PathBuf::from("/project/src/d.ts"), 10),
-        ]);
-
-        assert_eq!(before[0].id, FileId(0));
-        assert_eq!(before[1].id, FileId(1));
-        assert_eq!(before[2].id, FileId(2));
-        assert_eq!(after_delete[0].id, FileId(0));
-        assert_eq!(after_delete[1].id, FileId(1));
-        assert_eq!(
-            after_delete[1].path,
-            std::path::PathBuf::from("/project/src/c.ts")
-        );
-        assert_eq!(after_rename[0].id, FileId(0));
-        assert_eq!(after_rename[1].id, FileId(1));
-        assert_eq!(
-            after_rename[1].path,
-            std::path::PathBuf::from("/project/src/c.ts")
-        );
-        assert_eq!(after_rename[2].id, FileId(2));
-        assert_eq!(
-            after_rename[2].path,
-            std::path::PathBuf::from("/project/src/d.ts")
-        );
-    }
-
     #[test]
     fn allowed_hidden_dirs() {
         assert!(is_allowed_hidden_dir(OsStr::new(".storybook")));
@@ -1941,76 +1479,6 @@ mod tests {
         assert!(!is_allowed_hidden_dir(OsStr::new(".vscode")));
         assert!(!is_allowed_hidden_dir(OsStr::new(".fallow")));
         assert!(!is_allowed_hidden_dir(OsStr::new(".next")));
-    }
-
-    #[test]
-    fn non_hidden_dirs_not_in_allowlist() {
-        assert!(!is_allowed_hidden_dir(OsStr::new("src")));
-        assert!(!is_allowed_hidden_dir(OsStr::new("node_modules")));
-    }
-
-    #[test]
-    fn walk_types_match_every_supported_source_extension() {
-        for capture_config in [false, true] {
-            let types = build_walk_types(capture_config);
-            for extension in SOURCE_EXTENSIONS {
-                let path = format!("packages/ui/src/nested/component.{extension}");
-                assert!(
-                    types.matched(&path, false).is_whitelist(),
-                    "expected source match for {path} with capture_config={capture_config}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn walk_types_match_typescript_declaration_files() {
-        let types = build_walk_types(true);
-        for path in [
-            "src/env.d.ts",
-            "packages/app/types/generated.d.mts",
-            "packages/app/types/compat.d.cts",
-        ] {
-            assert!(
-                types.matched(path, false).is_whitelist(),
-                "expected declaration source match for {path}"
-            );
-        }
-    }
-
-    #[test]
-    fn walk_types_reject_source_extension_near_misses() {
-        for capture_config in [false, true] {
-            let types = build_walk_types(capture_config);
-            for path in [
-                "src/component.tsx.bak",
-                "src/component.tsxmap",
-                "src/component.TS",
-                "src/component.gqlx",
-                "src/component.htm",
-                "src/component",
-                "assets/component.png",
-            ] {
-                assert!(
-                    types.matched(path, false).is_ignore(),
-                    "expected non-source rejection for {path} with capture_config={capture_config}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn walk_types_keep_config_candidate_selection_separate() {
-        assert!(
-            build_walk_types(true)
-                .matched("packages/app/tsconfig.json", false)
-                .is_whitelist()
-        );
-        assert!(
-            build_walk_types(false)
-                .matched("packages/app/tsconfig.json", false)
-                .is_ignore()
-        );
     }
 
     #[test]
@@ -2039,22 +1507,8 @@ mod tests {
             true,
             None,
         );
-        build_production_excludes(&config).expect("production mode builds an exclude set")
-    }
-
-    /// `build_production_excludes` drops a pattern that does not compile, so a
-    /// broken pattern would silently stop excluding its files.
-    #[test]
-    fn production_exclude_patterns_all_compile() {
-        for pattern in PRODUCTION_EXCLUDE_PATTERNS {
-            assert!(
-                globset::GlobBuilder::new(pattern)
-                    .literal_separator(true)
-                    .build()
-                    .is_ok(),
-                "production exclude pattern does not compile: {pattern}"
-            );
-        }
+        super::super::production_excludes::build_production_excludes(&config)
+            .expect("production mode builds an exclude set")
     }
 
     #[test]
@@ -2084,11 +1538,6 @@ mod tests {
         assert!(!set.is_match("src/app/app.config.server.ts"));
         assert!(!set.is_match("packages/foo/vitest.config.ts"));
         assert!(!set.is_match("src/config.ts"));
-    }
-
-    #[test]
-    fn disallowed_hidden_dirs_idea() {
-        assert!(!is_allowed_hidden_dir(OsStr::new(".idea")));
     }
 
     #[test]
@@ -2205,10 +1654,7 @@ mod tests {
     mod discover_files_integration {
         use std::path::PathBuf;
 
-        use fallow_config::{
-            DuplicatesConfig, FallowConfig, FlagsConfig, HealthConfig, OutputFormat, ResolveConfig,
-            RulesConfig,
-        };
+        use fallow_config::{FallowConfig, OutputFormat};
 
         use super::*;
 
@@ -2310,35 +1756,6 @@ mod tests {
         }
 
         #[test]
-        fn discovers_source_files_with_valid_extensions() {
-            let dir = tempfile::tempdir().expect("create temp dir");
-            let src = dir.path().join("src");
-            std::fs::create_dir_all(&src).unwrap();
-
-            std::fs::write(src.join("app.ts"), "export const a = 1;").unwrap();
-            std::fs::write(src.join("component.tsx"), "export default () => {};").unwrap();
-            std::fs::write(src.join("utils.js"), "module.exports = {};").unwrap();
-            std::fs::write(src.join("helper.jsx"), "export const h = 1;").unwrap();
-            std::fs::write(src.join("config.mjs"), "export default {};").unwrap();
-            std::fs::write(src.join("legacy.cjs"), "module.exports = {};").unwrap();
-            std::fs::write(src.join("types.mts"), "export type T = string;").unwrap();
-            std::fs::write(src.join("compat.cts"), "module.exports = {};").unwrap();
-
-            let config = make_config(dir.path().to_path_buf(), false);
-            let files = discover_files(&config);
-            let names = file_names(&files, dir.path());
-
-            assert!(names.contains(&"src/app.ts".to_string()));
-            assert!(names.contains(&"src/component.tsx".to_string()));
-            assert!(names.contains(&"src/utils.js".to_string()));
-            assert!(names.contains(&"src/helper.jsx".to_string()));
-            assert!(names.contains(&"src/config.mjs".to_string()));
-            assert!(names.contains(&"src/legacy.cjs".to_string()));
-            assert!(names.contains(&"src/types.mts".to_string()));
-            assert!(names.contains(&"src/compat.cts".to_string()));
-        }
-
-        #[test]
         fn compact_source_glob_preserves_discovered_file_inventory() {
             let dir = tempfile::tempdir().expect("create temp dir");
             let nested = dir.path().join("packages/ui/src/nested");
@@ -2386,27 +1803,6 @@ mod tests {
                     "unexpected near-miss source {relative}"
                 );
             }
-        }
-
-        #[test]
-        fn excludes_non_source_extensions() {
-            let dir = tempfile::tempdir().expect("create temp dir");
-            let src = dir.path().join("src");
-            std::fs::create_dir_all(&src).unwrap();
-
-            std::fs::write(src.join("app.ts"), "export const a = 1;").unwrap();
-
-            std::fs::write(src.join("data.json"), "{}").unwrap();
-            std::fs::write(src.join("readme.md"), "# Hello").unwrap();
-            std::fs::write(src.join("notes.txt"), "notes").unwrap();
-            std::fs::write(src.join("logo.png"), [0u8; 8]).unwrap();
-
-            let config = make_config(dir.path().to_path_buf(), false);
-            let files = discover_files(&config);
-            let names = file_names(&files, dir.path());
-
-            assert_eq!(names.len(), 1, "only the .ts file should be discovered");
-            assert!(names.contains(&"src/app.ts".to_string()));
         }
 
         #[test]
@@ -2635,24 +2031,6 @@ mod tests {
         }
 
         #[test]
-        fn excludes_nested_build_directory() {
-            let dir = tempfile::tempdir().expect("create temp dir");
-
-            let nested_build = dir.path().join("src").join("build");
-            std::fs::create_dir_all(&nested_build).unwrap();
-            std::fs::write(nested_build.join("helper.ts"), "export const h = 1;").unwrap();
-
-            let config = make_config(dir.path().to_path_buf(), false);
-            let files = discover_files(&config);
-            let names = file_names(&files, dir.path());
-
-            assert!(
-                !names.contains(&"src/build/helper.ts".to_string()),
-                "build/ is treated as generated output at any depth: {names:?}"
-            );
-        }
-
-        #[test]
         #[expect(
             clippy::cast_possible_truncation,
             reason = "test file counts are trivially small"
@@ -2768,54 +2146,45 @@ mod tests {
             );
         }
 
+        /// The walk yields source files to the source channel and config
+        /// basenames, hidden ones too, to the config channel. Other files
+        /// reach neither channel.
+        #[test]
+        fn walk_routes_files_by_file_name_type() {
+            let dir = tempfile::tempdir().expect("create temp dir");
+            let src = dir.path().join("src");
+            std::fs::create_dir_all(&src).unwrap();
+            std::fs::write(src.join("app.ts"), "export const a = 1;").unwrap();
+            std::fs::write(src.join("notes.txt"), "notes").unwrap();
+            std::fs::write(src.join("app.ts.bak"), "").unwrap();
+            std::fs::write(dir.path().join("README.md"), "# readme").unwrap();
+            std::fs::write(dir.path().join("tsconfig.json"), "{}").unwrap();
+            std::fs::write(dir.path().join(".eslintrc.json"), "{}").unwrap();
+
+            let config = make_config(dir.path().to_path_buf(), false);
+            let (files, config_candidates) = discover_files_and_config_candidates(&config, &[]);
+
+            assert_eq!(
+                file_names(&files, dir.path()),
+                vec!["src/app.ts".to_string()]
+            );
+            let mut candidates: Vec<String> = config_candidates
+                .iter()
+                .map(|path| {
+                    path.strip_prefix(dir.path())
+                        .unwrap()
+                        .to_string_lossy()
+                        .replace('\\', "/")
+                })
+                .collect();
+            candidates.sort();
+            assert_eq!(candidates, vec![".eslintrc.json", "tsconfig.json"]);
+        }
+
         /// Create a config with custom ignore patterns.
         fn make_config_with_ignores(root: PathBuf, ignores: Vec<String>) -> ResolvedConfig {
             FallowConfig {
-                type_aware: fallow_config::TypeAwareConfig::default(),
-                schema: None,
-                minimum_version: None,
-                extends: vec![],
-                entry: vec![],
                 ignore_patterns: ignores,
-                ignore_findings: vec![],
-                framework: vec![],
-                workspaces: None,
-                ignore_dependencies: vec![],
-                ignore_command_entries: vec![],
-                ignore_unresolved_imports: vec![],
-                ignore_exports: vec![],
-                ignore_catalog_references: vec![],
-                ignore_dependency_overrides: vec![],
-                ignore_exports_used_in_file: fallow_config::IgnoreExportsUsedInFileConfig::default(
-                ),
-                used_class_members: vec![],
-                ignore_decorators: vec![],
-                unused_component_props: fallow_config::UnusedComponentPropsConfig::default(),
-                circular_dependencies: fallow_config::CircularDependenciesConfig::default(),
-                duplicates: DuplicatesConfig::default(),
-                similar_code: fallow_config::SimilarCodeConfig::default(),
-                mutation: fallow_config::MutationConfig::default(),
-                health: HealthConfig::default(),
-                rules: RulesConfig::default(),
-                boundaries: fallow_config::BoundaryConfig::default(),
-                production: false.into(),
-                plugins: vec![],
-                rule_packs: vec![],
-                overrides: vec![],
-                regression: None,
-                audit: fallow_config::AuditConfig::default(),
-                codeowners: None,
-                public_packages: vec![],
-                flags: FlagsConfig::default(),
-                security: fallow_config::SecurityConfig::default(),
-                fix: fallow_config::FixConfig::default(),
-                resolve: ResolveConfig::default(),
-                sealed: false,
-                include_entry_exports: false,
-                show_cascade: false,
-                auto_imports: false,
-                fail_on_parse_error: false,
-                cache: fallow_config::CacheConfig::default(),
                 ..Default::default()
             }
             .resolve(root, OutputFormat::Human, 1, true, true, None)
@@ -2893,28 +2262,6 @@ mod tests {
 
             assert_eq!(names.len(), 1);
             assert!(names.contains(&"src/index.ts".to_string()));
-        }
-
-        #[test]
-        fn default_ignore_patterns_exclude_build_at_any_depth() {
-            let dir = tempfile::tempdir().expect("create temp dir");
-
-            let build = dir.path().join("build");
-            std::fs::create_dir_all(&build).unwrap();
-            std::fs::write(build.join("output.js"), "// built").unwrap();
-
-            let nested_build = dir.path().join("src").join("build");
-            std::fs::create_dir_all(&nested_build).unwrap();
-            std::fs::write(nested_build.join("helper.ts"), "export const h = 1;").unwrap();
-
-            let src = dir.path().join("src");
-            std::fs::write(src.join("index.ts"), "export const x = 1;").unwrap();
-
-            let config = make_config(dir.path().to_path_buf(), false);
-            let files = discover_files(&config);
-            let names = file_names(&files, dir.path());
-
-            assert_eq!(names, vec!["src/index.ts".to_string()]);
         }
 
         /// A monorepo keeps its generated output inside each package, so the
@@ -3044,7 +2391,7 @@ mod tests {
             let config = make_config_with_max_file_size(dir.path().to_path_buf(), Some(1_000));
             let _ = discover_files(&config);
 
-            let diagnostics = fallow_config::workspace_diagnostics_for(dir.path());
+            let diagnostics = fallow_config::workspace_diagnostics_for(&config);
             let skipped: Vec<_> = diagnostics
                 .iter()
                 .filter(|d| {
@@ -3071,8 +2418,8 @@ mod tests {
         }
 
         /// The skipped-source-dotdir entries the last walk on `root` recorded.
-        fn dotdir_diagnostics(root: &Path) -> Vec<fallow_config::WorkspaceDiagnostic> {
-            fallow_config::workspace_diagnostics_for(root)
+        fn dotdir_diagnostics(config: &ResolvedConfig) -> Vec<fallow_config::WorkspaceDiagnostic> {
+            fallow_config::workspace_diagnostics_for(config)
                 .into_iter()
                 .filter(|d| {
                     matches!(
@@ -3103,7 +2450,7 @@ mod tests {
             let files = discover_files(&config);
             let names = file_names(&files, dir.path());
 
-            let reported = dotdir_diagnostics(dir.path());
+            let reported = dotdir_diagnostics(&config);
             assert_eq!(reported.len(), 1, "one skipped dotdir holds source files");
             assert!(reported[0].path.ends_with(".claude"));
             assert_eq!(reported[0].kind.id(), "skipped-source-dotdir");
@@ -3131,7 +2478,7 @@ mod tests {
             let files = discover_files(&config);
             let names = file_names(&files, dir.path());
 
-            assert!(dotdir_diagnostics(dir.path()).is_empty());
+            assert!(dotdir_diagnostics(&config).is_empty());
             assert!(
                 names.contains(&".storybook/main.ts".to_string()),
                 "an allowlisted dotdir is still traversed"
@@ -3150,7 +2497,7 @@ mod tests {
             let _ = discover_files(&config);
 
             assert!(
-                dotdir_diagnostics(dir.path()).is_empty(),
+                dotdir_diagnostics(&config).is_empty(),
                 "build caches, VCS and package-manager state never advise"
             );
         }
@@ -3173,7 +2520,7 @@ mod tests {
             let names = file_names(&files, dir.path());
 
             assert!(
-                dotdir_diagnostics(dir.path()).is_empty(),
+                dotdir_diagnostics(&config).is_empty(),
                 "a plugin- or script-contributed scope is admitted, so nothing was skipped"
             );
             assert!(names.contains(&".claude/hooks/probe.mjs".to_string()));
@@ -3193,7 +2540,7 @@ mod tests {
             let _ = discover_files(&config);
 
             assert!(
-                dotdir_diagnostics(dir.path()).is_empty(),
+                dotdir_diagnostics(&config).is_empty(),
                 "the documented silencing route works"
             );
         }
@@ -3207,7 +2554,7 @@ mod tests {
             let config = make_config(dir.path().to_path_buf(), false);
             let _ = discover_files(&config);
 
-            assert!(dotdir_diagnostics(dir.path()).is_empty());
+            assert!(dotdir_diagnostics(&config).is_empty());
         }
 
         #[test]
@@ -3218,7 +2565,7 @@ mod tests {
             let config = make_config(dir.path().to_path_buf(), false);
             let _ = discover_files(&config);
 
-            assert_eq!(dotdir_diagnostics(dir.path()).len(), 1);
+            assert_eq!(dotdir_diagnostics(&config).len(), 1);
         }
 
         #[test]
@@ -3234,7 +2581,7 @@ mod tests {
             let _ = discover_files(&config);
 
             assert!(
-                dotdir_diagnostics(dir.path()).is_empty(),
+                dotdir_diagnostics(&config).is_empty(),
                 "the depth cap is real, so widening it stays a deliberate act"
             );
         }
@@ -3261,7 +2608,7 @@ mod tests {
                 let _ = discover_files(&config);
 
                 assert!(
-                    dotdir_diagnostics(dir.path()).is_empty(),
+                    dotdir_diagnostics(&config).is_empty(),
                     "gitignore pattern '{pattern}' excludes the contents, so neither \
                      advertised remedy would find anything there"
                 );
@@ -3279,7 +2626,7 @@ mod tests {
             let _ = discover_files(&config);
 
             assert!(
-                dotdir_diagnostics(dir.path()).is_empty(),
+                dotdir_diagnostics(&config).is_empty(),
                 "a cache directory that ignores itself has excluded its own contents"
             );
         }
@@ -3295,7 +2642,7 @@ mod tests {
             let _ = discover_files(&config);
 
             assert_eq!(
-                dotdir_diagnostics(dir.path()).len(),
+                dotdir_diagnostics(&config).len(),
                 1,
                 "the gitignore check must not swallow the case the diagnostic exists for"
             );
@@ -3311,7 +2658,7 @@ mod tests {
             let _ = discover_files(&config);
 
             assert!(
-                dotdir_diagnostics(dir.path()).is_empty(),
+                dotdir_diagnostics(&config).is_empty(),
                 "a --production run would analyze none of those files, so the \
                  --root remedy would return nothing"
             );
@@ -3326,7 +2673,7 @@ mod tests {
             let config = make_config(dir.path().to_path_buf(), true);
             let _ = discover_files(&config);
 
-            assert_eq!(dotdir_diagnostics(dir.path()).len(), 1);
+            assert_eq!(dotdir_diagnostics(&config).len(), 1);
         }
 
         #[test]
@@ -3340,7 +2687,7 @@ mod tests {
             let _ = discover_files(&config);
 
             assert!(
-                dotdir_diagnostics(dir.path()).is_empty(),
+                dotdir_diagnostics(&config).is_empty(),
                 "the message claims imports and exports are lost, and these have none"
             );
         }
@@ -3358,7 +2705,7 @@ mod tests {
             let _ = discover_files(&config);
 
             assert!(
-                dotdir_diagnostics(dir.path()).is_empty(),
+                dotdir_diagnostics(&config).is_empty(),
                 "generated output and foreign VCS metadata are not first-party source"
             );
         }
@@ -3380,7 +2727,7 @@ mod tests {
             let config = make_config(dir.path().to_path_buf(), false);
             let _ = discover_files(&config);
 
-            let reported = dotdir_diagnostics(dir.path());
+            let reported = dotdir_diagnostics(&config);
             assert_eq!(reported.len(), 1, "{reported:?}");
             assert!(reported[0].path.ends_with(".tooling"));
         }
@@ -3397,7 +2744,7 @@ mod tests {
             let config = make_config(dir.path().to_path_buf(), false);
             let _ = discover_files(&config);
 
-            let reported = dotdir_diagnostics(dir.path());
+            let reported = dotdir_diagnostics(&config);
             assert_eq!(reported.len(), 1, "{reported:?}");
             assert!(reported[0].path.ends_with(".zzz-real"));
         }
@@ -3416,7 +2763,7 @@ mod tests {
             let _ = discover_files(&config);
 
             assert_eq!(
-                dotdir_diagnostics(dir.path()).len(),
+                dotdir_diagnostics(&config).len(),
                 1,
                 "each walk replaces its own root's source-discovery set"
             );
@@ -3439,7 +2786,7 @@ mod tests {
                 "large one-line JS assets should be skipped before parsing"
             );
 
-            let diagnostics = fallow_config::workspace_diagnostics_for(dir.path());
+            let diagnostics = fallow_config::workspace_diagnostics_for(&config);
             assert!(
                 diagnostics.iter().any(|diag| {
                     diag.path.ends_with("src/index-abc123.js")

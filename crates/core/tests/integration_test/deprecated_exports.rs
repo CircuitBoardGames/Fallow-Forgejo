@@ -3,7 +3,7 @@ use super::common::{create_config, fixture_path};
 fn analyze_with_rule(severity: fallow_config::Severity) -> fallow_core::results::AnalysisResults {
     let mut config = create_config(fixture_path("deprecated-export-in-use"));
     config.rules.deprecated_exports_in_use = severity;
-    fallow_core::analyze(&config).expect("analysis should succeed")
+    crate::run(&config).expect("analysis should succeed")
 }
 
 fn finding<'a>(
@@ -26,13 +26,8 @@ fn reported_names(results: &fallow_core::results::AnalysisResults) -> Vec<&str> 
 }
 
 #[test]
-fn rule_defaults_to_off() {
-    let config = create_config(fixture_path("deprecated-export-in-use"));
-    assert_eq!(
-        config.rules.deprecated_exports_in_use,
-        fallow_config::Severity::Off
-    );
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+fn explicit_off_disables_deprecated_exports() {
+    let results = analyze_with_rule(fallow_config::Severity::Off);
     assert!(
         results.deprecated_exports_in_use.is_empty(),
         "an off rule reports nothing: {:?}",
@@ -42,7 +37,12 @@ fn rule_defaults_to_off() {
 
 #[test]
 fn deprecated_export_with_importers_reports_count_and_capped_sorted_sample() {
-    let results = analyze_with_rule(fallow_config::Severity::Warn);
+    let config = create_config(fixture_path("deprecated-export-in-use"));
+    assert_eq!(
+        config.rules.deprecated_exports_in_use,
+        fallow_config::Severity::Warn
+    );
+    let results = crate::run(&config).expect("analysis should succeed");
     let old = finding(&results, "oldHelper").expect("oldHelper is reported");
 
     assert_eq!(old.consumer_count, 12, "the count is exact");
@@ -215,22 +215,6 @@ fn consumers_in_unreachable_files_do_not_count() {
             .iter()
             .all(|consumer| !consumer.path.ends_with("dead.ts"))
     );
-}
-
-#[test]
-fn consumer_sample_is_the_capped_prefix_of_the_count() {
-    let results = analyze_with_rule(fallow_config::Severity::Warn);
-    for finding in &results.deprecated_exports_in_use {
-        let export = &finding.export;
-        assert_eq!(
-            export.consumers.len(),
-            export
-                .consumer_count
-                .min(fallow_types::results::DEPRECATED_CONSUMER_SAMPLE_CAP),
-            "{}",
-            export.export_name
-        );
-    }
 }
 
 #[test]

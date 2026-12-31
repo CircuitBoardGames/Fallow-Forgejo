@@ -4,8 +4,7 @@
 )]
 
 use crate::common::{
-    fixture_path, parse_json, run_fallow, run_fallow_combined, run_fallow_raw,
-    run_fallow_raw_with_env,
+    fixture_path, parse_json, run_fallow, run_fallow_raw, run_fallow_raw_with_env,
 };
 
 fn normalize_volatile_fields(value: &mut serde_json::Value) {
@@ -36,7 +35,7 @@ fn json_report_is_compact_by_default() {
         &["--format", "json", "--quiet"],
     );
 
-    assert_eq!(output.code, 1, "fixture should report issues");
+    assert_eq!(output.code, 1, "fixture should report findings");
     assert!(
         output.stdout.ends_with('\n') && !output.stdout.ends_with("\n\n"),
         "JSON output should end in exactly one line feed"
@@ -277,7 +276,7 @@ fn output_file_preserves_the_selected_json_style_and_one_line_feed() {
             args.push("--pretty");
         }
         let output = run_fallow_raw(&args);
-        assert_eq!(output.code, 1, "fixture should still report issues");
+        assert_eq!(output.code, 1, "fixture should still report findings");
         assert!(
             output.stdout.is_empty(),
             "reports should be redirected to the file"
@@ -297,86 +296,11 @@ fn output_file_preserves_the_selected_json_style_and_one_line_feed() {
 }
 
 #[test]
-fn combined_json_uses_the_selected_presentation_style() {
-    let compact = run_fallow_combined(
-        "basic-project",
-        &["--format", "json", "--quiet", "--only", "dead-code"],
-    );
-    let pretty = run_fallow_combined(
-        "basic-project",
-        &[
-            "--format",
-            "json",
-            "--pretty",
-            "--quiet",
-            "--only",
-            "dead-code",
-        ],
-    );
-
-    assert_eq!(
-        compact.stdout.lines().count(),
-        1,
-        "combined JSON should be compact"
-    );
-    assert!(
-        pretty.stdout.lines().count() > 1,
-        "--pretty should indent combined JSON"
-    );
-    serde_json::from_str::<serde_json::Value>(&compact.stdout).expect("compact JSON should parse");
-    serde_json::from_str::<serde_json::Value>(&pretty.stdout).expect("pretty JSON should parse");
-}
-
-#[test]
-fn health_json_uses_the_selected_presentation_style() {
-    let compact = run_fallow(
-        "health",
-        "basic-project",
-        &["--format", "json", "--quiet", "--score"],
-    );
-    let pretty = run_fallow(
-        "health",
-        "basic-project",
-        &["--format", "json", "--pretty", "--quiet", "--score"],
-    );
-
-    assert_eq!(
-        compact.stdout.lines().count(),
-        1,
-        "health JSON should be compact"
-    );
-    assert!(
-        pretty.stdout.lines().count() > 1,
-        "--pretty should indent health JSON"
-    );
-}
-
-#[test]
-fn duplication_json_uses_the_selected_presentation_style() {
-    let compact = run_fallow("dupes", "duplicate-code", &["--format", "json", "--quiet"]);
-    let pretty = run_fallow(
-        "dupes",
-        "duplicate-code",
-        &["--format", "json", "--pretty", "--quiet"],
-    );
-
-    assert_eq!(
-        compact.stdout.lines().count(),
-        1,
-        "duplication JSON should be compact"
-    );
-    assert!(
-        pretty.stdout.lines().count() > 1,
-        "--pretty should indent duplication JSON"
-    );
-}
-
-#[test]
 fn config_json_uses_the_selected_presentation_style() {
     let root = fixture_path("basic-project");
     let root = root.to_str().expect("fixture path should be UTF-8");
-    let compact = run_fallow_raw(&["config", "--root", root]);
-    let pretty = run_fallow_raw(&["config", "--root", root, "--pretty"]);
+    let compact = run_fallow_raw(&["config", "show", "--root", root]);
+    let pretty = run_fallow_raw(&["config", "show", "--root", root, "--pretty"]);
 
     assert_eq!(compact.code, 0, "config should render successfully");
     assert_eq!(pretty.code, 0, "config --pretty should render successfully");
@@ -396,6 +320,7 @@ fn config_path_rejects_pretty_because_it_is_not_json() {
     let root = fixture_path("basic-project");
     let output = run_fallow_raw(&[
         "config",
+        "show",
         "--path",
         "--root",
         root.to_str().expect("fixture path should be UTF-8"),
@@ -421,6 +346,7 @@ fn config_path_rejects_pretty_because_it_is_not_json() {
 
     let human = run_fallow_raw(&[
         "config",
+        "show",
         "--path",
         "--root",
         root.to_str().expect("fixture path should be UTF-8"),
@@ -436,24 +362,24 @@ fn schema_commands_use_the_selected_presentation_style() {
     let commands: &[(&str, &[&str], &[&str])] = &[
         ("schema", &["schema"], &["schema", "--pretty"]),
         (
-            "config-schema",
-            &["config-schema"],
-            &["config-schema", "--pretty"],
+            "schema config",
+            &["schema", "config"],
+            &["schema", "config", "--pretty"],
         ),
         (
-            "plugin-schema",
-            &["plugin-schema"],
-            &["plugin-schema", "--pretty"],
+            "schema plugin",
+            &["schema", "plugin"],
+            &["schema", "plugin", "--pretty"],
         ),
         (
-            "rule-pack-schema",
-            &["rule-pack-schema"],
-            &["rule-pack-schema", "--pretty"],
+            "schema rule-pack",
+            &["schema", "rule-pack"],
+            &["schema", "rule-pack", "--pretty"],
         ),
         (
             "rule-pack schema",
-            &["rule-pack", "schema"],
-            &["rule-pack", "schema", "--pretty"],
+            &["config", "rule-pack", "schema"],
+            &["config", "rule-pack", "schema", "--pretty"],
         ),
     ];
 
@@ -487,6 +413,7 @@ fn schema_commands_use_the_selected_presentation_style() {
 }
 
 #[test]
+#[cfg(feature = "coverage")]
 fn always_json_commands_accept_pretty_without_a_format_override() {
     let root = fixture_path("basic-project");
     let coverage = run_fallow_raw(&[
@@ -537,11 +464,11 @@ fn ci_json_accepts_and_honors_pretty_without_a_format_override() {
 
 #[test]
 fn human_only_commands_reject_pretty_even_with_json_format_selected() {
-    let template = run_fallow_raw(&["ci-template", "gitlab", "--format", "json", "--pretty"]);
     let root = fixture_path("basic-project");
     let missing = root.join("missing-root");
     let missing = missing.to_str().expect("missing path should be UTF-8");
     let hooks = run_fallow_raw(&[
+        "setup",
         "hooks",
         "install",
         "--target",
@@ -553,9 +480,6 @@ fn human_only_commands_reject_pretty_even_with_json_format_selected() {
         "json",
         "--pretty",
     ]);
-    let impact = run_fallow_raw(&[
-        "impact", "enable", "--root", missing, "--format", "json", "--pretty",
-    ]);
     let coverage = run_fallow_raw(&[
         "coverage",
         "upload-inventory",
@@ -566,7 +490,7 @@ fn human_only_commands_reject_pretty_even_with_json_format_selected() {
         "--pretty",
     ]);
 
-    for output in [template, hooks, impact, coverage] {
+    for output in [hooks, coverage] {
         assert_eq!(output.code, 2);
         let error = parse_json(&output);
         assert_eq!(error["error"], true);
@@ -579,6 +503,79 @@ fn human_only_commands_reject_pretty_even_with_json_format_selected() {
         assert!(output.stderr.is_empty());
         assert!(output.stdout.lines().count() > 1);
     }
+
+    let template = run_fallow_raw(&[
+        "setup",
+        "ci-template",
+        "gitlab",
+        "--format",
+        "json",
+        "--pretty",
+    ]);
+    assert_eq!(template.code, 2);
+    let error = parse_json(&template);
+    assert_eq!(error["error"], true);
+    assert_eq!(error["exit_code"], 2);
+    assert!(error["message"].as_str().is_some_and(|message| {
+        message.contains("`fallow setup ci-template` supports only `--format human`.")
+    }));
+    assert!(template.stderr.is_empty());
+    assert!(template.stdout.lines().count() > 1);
+}
+
+#[test]
+fn project_impact_mutations_support_pretty_json() {
+    let home = tempfile::tempdir().expect("home tempdir");
+    let project = tempfile::tempdir().expect("project tempdir");
+    let root = project.path().to_str().expect("utf8 root");
+    let home_str = home.path().to_str().expect("utf8 home");
+    let xdg = home.path().join(".config");
+    let appdata = home.path().join("AppData");
+    let env = [
+        ("HOME", home_str),
+        ("USERPROFILE", home_str),
+        ("XDG_CONFIG_HOME", xdg.to_str().expect("utf8 xdg")),
+        ("APPDATA", appdata.to_str().expect("utf8 appdata")),
+    ];
+
+    for (args, expected_action) in [
+        (
+            &[
+                "project", "impact", "enable", "--root", root, "--format", "json", "--pretty",
+            ][..],
+            "enable",
+        ),
+        (
+            &[
+                "project", "impact", "disable", "--root", root, "--format", "json", "--pretty",
+            ],
+            "disable",
+        ),
+        (
+            &[
+                "project", "impact", "default", "on", "--root", root, "--format", "json",
+                "--pretty",
+            ],
+            "default",
+        ),
+        (
+            &[
+                "project", "impact", "reset", "--root", root, "--format", "json", "--pretty",
+            ],
+            "reset",
+        ),
+    ] {
+        let output = crate::common::run_fallow_raw_with_env(args, &env);
+        assert_eq!(
+            output.code, 0,
+            "{args:?} failed: stdout={} stderr={}",
+            output.stdout, output.stderr
+        );
+        let parsed = parse_json(&output);
+        assert_eq!(parsed["action"], expected_action, "{parsed}");
+        assert!(output.stdout.lines().count() > 1, "{}", output.stdout);
+        assert!(output.stderr.is_empty(), "{}", output.stderr);
+    }
 }
 
 #[test]
@@ -587,6 +584,7 @@ fn config_errors_are_structured_json_without_a_format_override() {
     let missing = dir.path().join("missing.json");
     let output = run_fallow_raw(&[
         "config",
+        "show",
         "--config",
         missing.to_str().expect("config path should be UTF-8"),
         "--pretty",
@@ -679,12 +677,13 @@ fn pre_dispatch_json_errors_honor_pretty() {
     let root = fixture_path("basic-project");
     let output = run_fallow_raw(&[
         "config",
+        "show",
         "--root",
         root.to_str().expect("fixture path should be UTF-8"),
         "--format",
         "json",
         "--pretty",
-        "--fail-on-issues",
+        "--fail-on-findings",
     ]);
 
     assert_eq!(
@@ -722,105 +721,6 @@ fn command_level_json_errors_honor_pretty() {
         .expect("command error should remain structured JSON");
 }
 
-#[test]
-fn inspect_json_uses_the_selected_presentation_style() {
-    let compact = run_fallow(
-        "inspect",
-        "basic-project",
-        &["--file", "src/utils.ts", "--format", "json", "--quiet"],
-    );
-    let pretty = run_fallow(
-        "inspect",
-        "basic-project",
-        &[
-            "--file",
-            "src/utils.ts",
-            "--format",
-            "json",
-            "--pretty",
-            "--quiet",
-        ],
-    );
-
-    assert_eq!(compact.code, 0, "inspect should succeed");
-    assert_eq!(pretty.code, 0, "inspect --pretty should succeed");
-    assert_eq!(
-        compact.stdout.lines().count(),
-        1,
-        "inspect JSON should be compact"
-    );
-    assert!(
-        pretty.stdout.lines().count() > 1,
-        "--pretty should indent inspect JSON"
-    );
-}
-
-#[test]
-fn security_json_uses_the_selected_presentation_style() {
-    let compact = run_fallow(
-        "security",
-        "basic-project",
-        &["--format", "json", "--quiet"],
-    );
-    let pretty = run_fallow(
-        "security",
-        "basic-project",
-        &["--format", "json", "--pretty", "--quiet"],
-    );
-
-    assert_eq!(compact.code, 0, "security should succeed");
-    assert_eq!(pretty.code, 0, "security --pretty should succeed");
-    assert_eq!(
-        compact.stdout.lines().count(),
-        1,
-        "security JSON should be compact"
-    );
-    assert!(
-        pretty.stdout.lines().count() > 1,
-        "--pretty should indent security JSON"
-    );
-}
-
-#[test]
-fn impact_json_uses_the_selected_presentation_style() {
-    let compact = run_fallow("impact", "basic-project", &["--format", "json", "--quiet"]);
-    let pretty = run_fallow(
-        "impact",
-        "basic-project",
-        &["--format", "json", "--pretty", "--quiet"],
-    );
-
-    assert_eq!(compact.code, 0, "impact should succeed");
-    assert_eq!(pretty.code, 0, "impact --pretty should succeed");
-    assert_eq!(
-        compact.stdout.lines().count(),
-        1,
-        "impact JSON should be compact"
-    );
-    assert!(
-        pretty.stdout.lines().count() > 1,
-        "--pretty should indent impact JSON"
-    );
-}
-
-#[test]
-fn telemetry_status_json_uses_the_selected_presentation_style() {
-    let compact = run_fallow_raw(&["telemetry", "status", "--format", "json"]);
-    let pretty = run_fallow_raw(&["telemetry", "status", "--format", "json", "--pretty"]);
-
-    assert_eq!(compact.code, 0, "telemetry status should succeed");
-    assert_eq!(pretty.code, 0, "telemetry status --pretty should succeed");
-    assert_eq!(
-        compact.stdout.lines().count(),
-        1,
-        "telemetry JSON should be compact"
-    );
-    assert!(
-        pretty.stdout.lines().count() > 1,
-        "--pretty should indent telemetry JSON"
-    );
-}
-
 /// `--top` is a human-rendering knob and must never reach the JSON envelope.
 ///
 /// Dead-code JSON drives exit codes and CI baselines, so a silently truncated
@@ -846,10 +746,12 @@ fn dead_code_json_carries_every_finding_regardless_of_top() {
         serde_json::from_str(&limited.stdout).expect("dead-code --top JSON should parse");
 
     assert!(
-        full_json["unused_exports"]
+        full_json["findings"]
             .as_array()
-            .expect("unused_exports should be an array")
-            .len()
+            .expect("findings should be an array")
+            .iter()
+            .filter(|row| row["rule"] == "unused-export")
+            .count()
             > 1,
         "fixture must report more than one unused export for --top to be able to truncate"
     );

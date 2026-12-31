@@ -1,13 +1,17 @@
 //! Security control classifier and declarative validation capture helpers.
 
+use crate::visitor::VisitorFlags;
 use oxc_ast::ast::*;
 use oxc_span::Span;
 
 use fallow_types::extract::{SecurityControlKind, SecurityControlSite, SinkLiteralValue};
 
+use crate::template_usage::StaticSinkValue;
+
+use super::visit_security_sinks::canonical_call::CallForm;
 use super::{
     ModuleInfoExtractor, callee_leaf_name, expression_has_boundary_validation_keys,
-    expression_has_fastify_schema, flatten_callee_path, unwrap_static_expr,
+    expression_has_fastify_schema, unwrap_static_expr,
 };
 
 pub(super) fn security_control_kind_for_callee(callee_path: &str) -> Option<SecurityControlKind> {
@@ -106,6 +110,9 @@ impl ModuleInfoExtractor {
     /// Record comparison syntax for verification, without claiming URL provenance
     /// or that this branch protects a particular input or sink.
     pub(super) fn capture_origin_guard_observation(&mut self, statement: &IfStatement<'_>) {
+        if self.flags.contains(VisitorFlags::SKIP_SECURITY) {
+            return;
+        }
         let Expression::BinaryExpression(comparison) = unwrap_static_expr(&statement.test) else {
             return;
         };
@@ -128,8 +135,8 @@ impl ModuleInfoExtractor {
             return;
         };
         if !matches!(
-            self.static_sink_literal_value(expected),
-            Some(SinkLiteralValue::String(_))
+            self.static_sink_value(expected),
+            Some(StaticSinkValue::Known(SinkLiteralValue::String(_)) | StaticSinkValue::Long)
         ) {
             return;
         }
@@ -146,17 +153,24 @@ impl ModuleInfoExtractor {
     }
 
     fn has_package_evidence(&self, package: &str) -> bool {
-        self.imports.iter().any(|import| {
-            !import.is_type_only && import_source_matches_package(&import.source, package)
-        }) || self
-            .require_calls
-            .iter()
-            .any(|require| import_source_matches_package(&require.source, package))
+        (self.has_import_flag(crate::visitor::ImportPresenceFlags::HAS_SECURITY_VALIDATION_PKG)
+            && self.imports.iter().any(|import| {
+                !import.is_type_only && import_source_matches_package(&import.source, package)
+            }))
+            || self
+                .require_calls
+                .iter()
+                .any(|require| import_source_matches_package(&require.source, package))
     }
 
     pub(super) fn capture_declarative_validation_control(&mut self, expr: &CallExpression<'_>) {
-        let Some(callee_path) =
-            flatten_callee_path(&expr.callee).or_else(|| callee_leaf_name(&expr.callee))
+        if self.flags.contains(VisitorFlags::SKIP_SECURITY) {
+            return;
+        }
+        let Some(callee_path) = self
+            .canonical_call(&expr.callee, &expr.arguments, CallForm::Call, expr.span)
+            .map(|call| call.path)
+            .or_else(|| callee_leaf_name(&expr.callee))
         else {
             return;
         };
@@ -168,6 +182,11 @@ impl ModuleInfoExtractor {
 
         if self.is_fastify_validation_route(&callee_path, expr) {
             self.record_validation_control_site("fastify.route.schema", expr.span);
+            return;
+        }
+
+        if self.is_orpc_input_call(expr) {
+            self.record_validation_control_site("orpc.procedure.input", expr.span);
             return;
         }
 
@@ -195,10 +214,15 @@ impl ModuleInfoExtractor {
         &mut self,
         expr: &NewExpression<'_>,
     ) {
-        let Some(callee_path) = flatten_callee_path(&expr.callee) else {
+        if self.flags.contains(VisitorFlags::SKIP_SECURITY) {
+            return;
+        }
+        let Some(call) =
+            self.canonical_call(&expr.callee, &expr.arguments, CallForm::New, expr.span)
+        else {
             return;
         };
-        if callee_path.rsplit('.').next() == Some("ValidationPipe")
+        if call.method().unwrap_or(&call.path) == "ValidationPipe"
             && self.has_package_evidence("@nestjs/common")
         {
             self.record_validation_control_site("nestjs.validation-pipe", expr.span);

@@ -1,10 +1,5 @@
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-#[cfg(test)]
-use std::process::Command;
-
-#[cfg(test)]
-use fallow_engine::changed_files::clear_ambient_git_env;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
@@ -18,8 +13,8 @@ pub use fallow_engine::repo_refs::{
     sweep_orphan_audit_worktrees_in,
 };
 use fallow_engine::repo_refs::{
-    deregister_base_worktree, is_unregistered_gitdir_stub, trusted_base_worktree_admin_dir,
-    unregistered_gitdir_stub, write_unregistered_gitdir_stub,
+    deregister_base_worktree, is_unregistered_gitdir_stub, reusable_worktree_cache_dir,
+    trusted_base_worktree_admin_dir, unregistered_gitdir_stub, write_unregistered_gitdir_stub,
 };
 pub use fallow_engine::repo_refs::{
     is_reusable_audit_worktree_path, list_audit_worktrees, remove_audit_worktree,
@@ -35,14 +30,45 @@ mod scan;
 pub use scan::SweepScope;
 #[cfg(test)]
 pub use scan::full_sweep_marker_path;
-use scan::{claim_full_sweep, scan_all_reusable_cache_paths, scan_cache_paths_with_hex_suffix};
+use scan::{
+    SameRepoScopeMatcher, claim_full_sweep, directory_size_bytes, remove_dir_all_parallel,
+    scan_all_reusable_cache_paths, scan_cache_paths_with_hex_suffix,
+};
 
+#[path = "base_worktree_claim.rs"]
+mod claim;
+#[path = "base_worktree_limits.rs"]
+mod limits;
+#[cfg(test)]
+pub use limits::resolve_cache_max_age_with_source;
 #[path = "base_worktree_lock.rs"]
 mod lock;
+#[path = "base_worktree_overlays.rs"]
+mod overlays;
+#[path = "base_worktree_race_points.rs"]
+mod race_points;
+use race_points::{RacePoint, race_point};
+#[path = "base_worktree_sha_sidecar.rs"]
+mod sha_sidecar;
+#[path = "base_worktree_size_cap.rs"]
+mod size_cap;
+pub use limits::{
+    CacheLimitFlags, CacheLimitSource, ResolvedCacheLimits, ResolvedCacheMaxAge, days_to_duration,
+    resolve_cache_limits, resolve_cache_max_age_with_options, sweep_reusable_caches_for_audit,
+};
 pub use lock::ReusableWorktreeLock;
 #[cfg(all(test, unix))]
 use lock::lock_file_is_current;
 use lock::{reclaim_lock_only, remove_held_lock_file};
+pub use overlays::reusable_worktree_overlays_path;
+use overlays::{REUSABLE_OVERLAYS_SUFFIX, sync_reusable_worktree_overlays};
+pub use sha_sidecar::reusable_worktree_sha_path;
+use sha_sidecar::{
+    legacy_snapshot_identity, read_reusable_sha, reusable_snapshot_identity, write_reusable_sha,
+};
+use size_cap::{
+    REUSABLE_SIZE_SUFFIX, apply_size_cap, record_entry_size, reusable_worktree_size_path,
+};
 
 pub struct BaseWorktree {
     path: PathBuf,
@@ -53,6 +79,10 @@ pub struct BaseWorktree {
 impl BaseWorktree {
     /// `workspace_patterns` are the `workspaces.patterns` of the resolved
     /// config, so the base view links the context of those packages too.
+    ///
+    /// The first snapshot of a process can use the reusable directory. Each
+    /// later snapshot gets a directory of its own (see
+    /// `claim_reusable_path`).
     pub fn create(
         repo_root: &Path,
         base_ref: &str,
@@ -61,16 +91,21 @@ impl BaseWorktree {
     ) -> Option<Self> {
         sweep_orphan_audit_worktrees(repo_root);
         if let Some(base_sha) = base_sha
-            && let Some(worktree) = Self::reuse_or_create(repo_root, base_sha, workspace_patterns)
+            && let path = reusable_audit_worktree_path(repo_root)
+            && claim::claim_reusable_path(&path)
+            && let Some(worktree) =
+                Self::reuse_or_create_at(path, repo_root, base_sha, workspace_patterns)
         {
             return Some(worktree);
         }
         let path = non_reusable_worktree_path()?;
         let mut guard = WorktreeCleanupGuard::new(repo_root, &path);
+        // The caller keys its cache on `base_sha`. The ref can move after the
+        // SHA was resolved, so check out the SHA when there is one.
         if let Err(error) = fallow_engine::repo_refs::create_detached_base_worktree(
             repo_root,
             guard.path(),
-            base_ref,
+            base_sha.unwrap_or(base_ref),
         ) {
             tracing::debug!(
                 base_ref,
@@ -83,7 +118,7 @@ impl BaseWorktree {
         // worktree admin entry behind (issue #1815). No early return runs
         // between here and the struct binding, so defusing the guard next is
         // safe: the entry is already unregistered.
-        if let Err(error) = unregister_worktree(repo_root, guard.path()) {
+        if let Err(error) = deregister_base_worktree(repo_root, guard.path()) {
             tracing::debug!(
                 path = %guard.path().display(),
                 error = %error,
@@ -102,16 +137,31 @@ impl BaseWorktree {
         Some(worktree)
     }
 
+    /// The reusable snapshot of `repo_root` without the claim of
+    /// [`Self::create`]. A test that calls it two times stands for two
+    /// processes.
+    #[cfg(test)]
     pub fn reuse_or_create(
         repo_root: &Path,
         base_sha: &str,
         workspace_patterns: &[String],
     ) -> Option<Self> {
         let path = reusable_audit_worktree_path(repo_root);
+        Self::reuse_or_create_at(path, repo_root, base_sha, workspace_patterns)
+    }
+
+    fn reuse_or_create_at(
+        path: PathBuf,
+        repo_root: &Path,
+        base_sha: &str,
+        workspace_patterns: &[String],
+    ) -> Option<Self> {
+        ensure_snapshot_dir()?;
         let reusable_lock =
             ReusableWorktreeLock::try_acquire(&path, "falling back to non-reusable worktree")?;
 
-        if reusable_audit_worktree_is_ready(&path, base_sha)
+        let identity = reusable_snapshot_identity(repo_root, base_sha);
+        if reusable_audit_worktree_is_ready(&path, &identity)
             || try_migrate_registered_current_cache(repo_root, &path, base_sha)
         {
             let worktree = Self {
@@ -119,8 +169,8 @@ impl BaseWorktree {
                 persistent: true,
                 _reusable_lock: Some(reusable_lock),
             };
-            materialize_base_dependency_context(repo_root, worktree.path(), workspace_patterns);
-            record_last_used(worktree.path(), repo_root);
+            sync_reusable_worktree_overlays(repo_root, worktree.path(), workspace_patterns);
+            record_last_used(worktree.path(), &cache_owner_path(repo_root));
             return Some(worktree);
         }
 
@@ -157,7 +207,7 @@ impl BaseWorktree {
         // full base SHA through the `.sha` sidecar. Publication happens only
         // after successful materialization and deregistration under the lock,
         // so a torn snapshot is never advertised as ready to the next run.
-        if let Err(error) = unregister_worktree_checked(repo_root, guard.path()) {
+        if let Err(error) = deregister_base_worktree(repo_root, guard.path()) {
             tracing::debug!(
                 path = %guard.path().display(),
                 error = %error,
@@ -167,16 +217,17 @@ impl BaseWorktree {
         }
         guard.defuse();
         drop(guard);
-        let readiness_published = write_reusable_sha(&path, base_sha).is_ok();
+        let readiness_published = write_reusable_sha(&path, &identity).is_ok();
 
         let worktree = Self {
             path,
             persistent: true,
             _reusable_lock: Some(reusable_lock),
         };
-        materialize_base_dependency_context(repo_root, worktree.path(), workspace_patterns);
+        sync_reusable_worktree_overlays(repo_root, worktree.path(), workspace_patterns);
         if readiness_published {
-            record_last_used(worktree.path(), repo_root);
+            record_last_used(worktree.path(), &cache_owner_path(repo_root));
+            record_entry_size(worktree.path());
         }
         Some(worktree)
     }
@@ -202,10 +253,19 @@ fn non_reusable_worktree_path() -> Option<PathBuf> {
         .duration_since(SystemTime::UNIX_EPOCH)
         .ok()?
         .as_nanos();
-    Some(std::env::temp_dir().join(format!(
+    Some(ensure_snapshot_dir()?.join(format!(
         "fallow-audit-base-{}-{nanos}-{seq}",
         std::process::id()
     )))
+}
+
+/// Create and check the snapshot directory of this user. A refusal gets a
+/// warning that names the directory, because the audit then cannot build its
+/// base snapshot.
+pub fn ensure_snapshot_dir() -> Option<PathBuf> {
+    fallow_engine::audit_snapshot_dir::ensure_audit_snapshot_dir()
+        .map_err(|error| tracing::warn!("{error}"))
+        .ok()
 }
 
 /// RAII cleanup guard for a freshly-created git worktree directory.
@@ -264,66 +324,14 @@ pub fn reusable_worktree_lock_path(reusable_path: &Path) -> PathBuf {
 fn sidecar_path(reusable_path: &Path, suffix: &str) -> PathBuf {
     let mut name = reusable_path
         .file_name()
-        .map(std::ffi::OsString::from)
-        .unwrap_or_default();
+        .map_or_default(std::ffi::OsString::from);
     name.push(suffix);
     reusable_path
         .parent()
         .map_or_else(|| PathBuf::from(&name), |parent| parent.join(&name))
 }
 
-/// Sidecar path recording the base SHA a reusable cache entry was
-/// materialized at. Lives next to the cache directory like the `.last-used` /
-/// `.lock` sidecars, so readiness can be verified without a `git` subprocess.
-pub fn reusable_worktree_sha_path(reusable_path: &Path) -> PathBuf {
-    sidecar_path(reusable_path, REUSABLE_SHA_SUFFIX)
-}
-
-/// Record the base SHA a reusable cache holds. Failure is non-fatal: this run
-/// proceeds and the next run rebuilds (a missing `.sha` reads as not-ready).
-fn write_reusable_sha(reusable_path: &Path, base_sha: &str) -> std::io::Result<()> {
-    static SEQ: AtomicU64 = AtomicU64::new(0);
-
-    let sha_path = reusable_worktree_sha_path(reusable_path);
-    let sequence = SEQ.fetch_add(1, Ordering::Relaxed);
-    let temp_path = sidecar_path(
-        reusable_path,
-        &format!(
-            "{REUSABLE_SHA_SUFFIX}.tmp-{}-{sequence}",
-            std::process::id()
-        ),
-    );
-    let result = (|| {
-        let mut options = std::fs::OpenOptions::new();
-        options.create_new(true).write(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt as _;
-            options.mode(0o600);
-        }
-        let mut file = options.open(&temp_path)?;
-        file.write_all(format!("{base_sha}\n").as_bytes())?;
-        file.sync_all()?;
-        std::fs::rename(&temp_path, &sha_path)
-    })();
-    if let Err(err) = &result {
-        let _ = std::fs::remove_file(&temp_path);
-        tracing::debug!(
-            path = %sha_path.display(),
-            error = %err,
-            "failed to write reusable audit worktree .sha sidecar; next run will rebuild",
-        );
-    }
-    result
-}
-
-/// Default GC threshold for persistent reusable base-snapshot caches.
-const DEFAULT_AUDIT_CACHE_MAX_AGE_DAYS: u32 = 30;
-
 pub const SECONDS_PER_DAY: u64 = 86_400;
-
-/// Env var that overrides `audit.cacheMaxAgeDays` from the config.
-const AUDIT_CACHE_MAX_AGE_ENV: &str = "FALLOW_AUDIT_CACHE_MAX_AGE_DAYS";
 
 /// Sidecar filename suffix used to track last-use of a reusable worktree.
 const REUSABLE_LAST_USED_SUFFIX: &str = ".last-used";
@@ -388,17 +396,10 @@ fn stamp_last_used(reusable_path: &Path, owner_root: Option<&Path>) {
 fn read_last_used_owner(reusable_path: &Path) -> Option<PathBuf> {
     const MAX_OWNER_SIDECAR_BYTES: u64 = 4096;
 
-    let sidecar = reusable_worktree_last_used_path(reusable_path);
-    let metadata = std::fs::symlink_metadata(&sidecar).ok()?;
-    if !metadata_is_regular_file(&metadata) || metadata.len() > MAX_OWNER_SIDECAR_BYTES {
-        return None;
-    }
-    let mut contents = String::new();
-    std::fs::File::open(sidecar)
-        .ok()?
-        .take(MAX_OWNER_SIDECAR_BYTES)
-        .read_to_string(&mut contents)
-        .ok()?;
+    let contents = read_trusted_sidecar(
+        &reusable_worktree_last_used_path(reusable_path),
+        MAX_OWNER_SIDECAR_BYTES,
+    )?;
     let owner = contents.trim();
     if owner.is_empty() {
         return None;
@@ -406,34 +407,101 @@ fn read_last_used_owner(reusable_path: &Path) -> Option<PathBuf> {
     Some(PathBuf::from(owner))
 }
 
-fn open_or_create_owned_sidecar(path: &Path) -> std::io::Result<std::fs::File> {
-    match std::fs::symlink_metadata(path) {
-        Ok(metadata) if sidecar_metadata_is_trusted(&metadata) => {
-            std::fs::OpenOptions::new().write(true).open(path)
-        }
-        Ok(_) => Err(std::io::Error::new(
-            std::io::ErrorKind::PermissionDenied,
-            "refusing to open an untrusted audit cache sidecar",
-        )),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            let mut options = std::fs::OpenOptions::new();
-            options.create_new(true).write(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt as _;
-                options.mode(0o600);
-            }
-            options.open(path)
-        }
-        Err(error) => Err(error),
+/// Read a sidecar of at most `max_bytes`. A sidecar that is not a regular
+/// file of this user (see [`sidecar_metadata_is_trusted`]) reads as absent:
+/// in a shared temp dir another user can create a file at a sidecar path.
+fn read_trusted_sidecar(sidecar: &Path, max_bytes: u64) -> Option<String> {
+    let metadata = std::fs::symlink_metadata(sidecar).ok()?;
+    if !sidecar_metadata_is_trusted(&metadata) || metadata.len() > max_bytes {
+        return None;
     }
+    let mut contents = String::new();
+    std::fs::File::open(sidecar)
+        .ok()?
+        .take(max_bytes)
+        .read_to_string(&mut contents)
+        .ok()?;
+    Some(contents)
+}
+
+fn open_or_create_owned_sidecar(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut last_error = None;
+    for _ in 0..3 {
+        let probe = std::fs::symlink_metadata(path);
+        race_point(RacePoint::SidecarProbed, path);
+        match probe {
+            Ok(metadata) if sidecar_metadata_is_trusted(&metadata) => {
+                let mut options = std::fs::OpenOptions::new();
+                options.write(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt as _;
+                    let flags = rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK;
+                    options.custom_flags(flags.bits().cast_signed());
+                }
+                match options.open(path) {
+                    Ok(file) => return Ok(file),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        last_error = Some(error);
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+            Ok(_) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "refusing to open an untrusted audit cache sidecar",
+                ));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let mut options = std::fs::OpenOptions::new();
+                options.create_new(true).write(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt as _;
+                    options.mode(0o600);
+                }
+                match options.open(path) {
+                    Ok(file) => return Ok(file),
+                    Err(create_err) if create_err.kind() == std::io::ErrorKind::AlreadyExists => {
+                        last_error = Some(create_err);
+                    }
+                    Err(create_err) => return Err(create_err),
+                }
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Err(last_error.unwrap_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "concurrent audit cache sidecar creation did not converge",
+        )
+    }))
 }
 
 #[cfg(unix)]
 fn sidecar_metadata_is_trusted(metadata: &std::fs::Metadata) -> bool {
     use std::os::unix::fs::MetadataExt as _;
 
-    metadata_is_regular_file(metadata) && metadata.uid() == rustix::process::geteuid().as_raw()
+    metadata_is_regular_file(metadata) && metadata.uid() == sidecar_owner_uid()
+}
+
+/// The user that must own a sidecar before fallow trusts it: the effective
+/// user. A test can name another user, because a test cannot create a file
+/// that another user owns.
+#[cfg(unix)]
+fn sidecar_owner_uid() -> u32 {
+    #[cfg(test)]
+    if let Some(uid) = SIDECAR_OWNER_OVERRIDE.with(std::cell::Cell::get) {
+        return uid;
+    }
+    rustix::process::geteuid().as_raw()
+}
+
+#[cfg(all(test, unix))]
+thread_local! {
+    static SIDECAR_OWNER_OVERRIDE: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
 }
 
 #[cfg(not(unix))]
@@ -447,124 +515,6 @@ fn sidecar_metadata_is_trusted(metadata: &std::fs::Metadata) -> bool {
 )]
 fn metadata_is_regular_file(metadata: &std::fs::Metadata) -> bool {
     metadata.file_type().is_file()
-}
-
-/// Which precedence level supplied the effective cache GC threshold.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CacheMaxAgeSource {
-    Flag,
-    Env,
-    Config,
-    Default,
-}
-
-impl CacheMaxAgeSource {
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Flag => "flag",
-            Self::Env => "env",
-            Self::Config => "config",
-            Self::Default => "default",
-        }
-    }
-}
-
-/// Effective GC threshold plus the precedence level that supplied it.
-/// `max_age` is `None` when the winning value is `0` (age-based GC disabled).
-#[derive(Debug, Clone, Copy)]
-pub struct ResolvedCacheMaxAge {
-    pub max_age: Option<Duration>,
-    pub days: u32,
-    pub source: CacheMaxAgeSource,
-}
-
-/// Resolve the GC threshold for persistent reusable caches.
-///
-/// Precedence: `FALLOW_AUDIT_CACHE_MAX_AGE_DAYS` env var > `audit.cacheMaxAgeDays`
-/// config field > 30-day default. `0` from either source disables the sweep
-/// entirely (returns `None`). Invalid env values (non-integer) warn and fall
-/// back to config / default; audits do not fail on a typo in a runner env var.
-pub fn resolve_cache_max_age_with_options(
-    root: &Path,
-    config_path: Option<&PathBuf>,
-    allow_remote_extends: bool,
-) -> Option<Duration> {
-    resolve_cache_max_age_with_source(root, config_path, allow_remote_extends, None).max_age
-}
-
-/// [`resolve_cache_max_age_with_options`] with an optional per-invocation
-/// override (`fallow audit-cache prune --max-age-days`) that wins over every
-/// other level, and the winning source reported for display.
-pub fn resolve_cache_max_age_with_source(
-    root: &Path,
-    config_path: Option<&PathBuf>,
-    allow_remote_extends: bool,
-    flag_days: Option<u32>,
-) -> ResolvedCacheMaxAge {
-    if let Some(days) = flag_days {
-        return ResolvedCacheMaxAge {
-            max_age: days_to_duration(days),
-            days,
-            source: CacheMaxAgeSource::Flag,
-        };
-    }
-    if let Ok(raw) = std::env::var(AUDIT_CACHE_MAX_AGE_ENV) {
-        if let Ok(days) = raw.trim().parse::<u32>() {
-            return ResolvedCacheMaxAge {
-                max_age: days_to_duration(days),
-                days,
-                source: CacheMaxAgeSource::Env,
-            };
-        }
-        tracing::warn!(
-            value = %raw,
-            "FALLOW_AUDIT_CACHE_MAX_AGE_DAYS is not a valid u32; falling back to config/default",
-        );
-    }
-    if let Some(days) = load_audit_config(root, config_path, allow_remote_extends)
-        .and_then(|c| c.cache_max_age_days)
-    {
-        return ResolvedCacheMaxAge {
-            max_age: days_to_duration(days),
-            days,
-            source: CacheMaxAgeSource::Config,
-        };
-    }
-    ResolvedCacheMaxAge {
-        max_age: days_to_duration(DEFAULT_AUDIT_CACHE_MAX_AGE_DAYS),
-        days: DEFAULT_AUDIT_CACHE_MAX_AGE_DAYS,
-        source: CacheMaxAgeSource::Default,
-    }
-}
-
-pub fn days_to_duration(days: u32) -> Option<Duration> {
-    if days == 0 {
-        return None;
-    }
-    Some(Duration::from_secs(u64::from(days) * SECONDS_PER_DAY))
-}
-
-/// Load `AuditConfig` from `opts.config_path` (or auto-discover from
-/// `opts.root`) for GC-threshold resolution only. Errors silently fall
-/// back to `None`; the caller defaults to a 30-day window.
-fn load_audit_config(
-    root: &Path,
-    config_path: Option<&PathBuf>,
-    allow_remote_extends: bool,
-) -> Option<fallow_config::AuditConfig> {
-    let options = fallow_config::ConfigLoadOptions {
-        allow_remote_extends,
-    };
-    if let Some(path) = config_path {
-        return fallow_config::FallowConfig::load_with_options(path, options)
-            .ok()
-            .map(|config| config.audit);
-    }
-    fallow_config::FallowConfig::find_and_load_with_options(root, options)
-        .ok()
-        .flatten()
-        .map(|(config, _path)| config.audit)
 }
 
 /// Reclaim persistent reusable base-snapshot worktree caches.
@@ -598,32 +548,74 @@ fn load_audit_config(
 ///
 /// On Unix the `.lock` sidecar goes with the entry, unlinked under the lock;
 /// see [`ReusableWorktreeLock`] for why that is race-safe. Windows keeps it.
-pub fn sweep_old_reusable_caches(repo_root: &Path, max_age: Option<Duration>, quiet: bool) {
-    sweep_old_reusable_caches_in(repo_root, max_age, quiet, &std::env::temp_dir());
+///
+/// After the age pass, [`apply_reusable_cache_size_cap`] removes the least
+/// recently used entries of this repository that do not fit `max_bytes`.
+pub fn sweep_old_reusable_caches(
+    repo_root: &Path,
+    max_age: Option<Duration>,
+    max_bytes: Option<u64>,
+    quiet: bool,
+) {
+    let scan_roots = fallow_engine::audit_snapshot_dir::audit_snapshot_scan_dirs();
+    let removed = sweep_scan_roots(repo_root, max_age, max_bytes, &scan_roots);
+    report_reclaimed_caches(removed, quiet);
 }
 
 /// Scan-root-injectable body of [`sweep_old_reusable_caches`]. Production
-/// always passes `std::env::temp_dir()`; tests pass a private per-test
-/// directory so one test's cross-repo pass never scans (and reclaims)
-/// another test's fixtures or a developer's real ownerless caches in the
-/// shared temp dir.
+/// passes each directory of `audit_snapshot_scan_dirs`; tests pass a private
+/// per-test directory so one test's cross-repo pass never scans (and
+/// reclaims) another test's fixtures or a developer's real ownerless caches
+/// in the shared temp dir.
+#[cfg(test)]
 pub fn sweep_old_reusable_caches_in(
     repo_root: &Path,
     max_age: Option<Duration>,
+    max_bytes: Option<u64>,
     quiet: bool,
     scan_root: &Path,
 ) {
-    let scope = claim_full_sweep(scan_root, SystemTime::now());
-    let report = sweep_reusable_caches_with_report(
-        repo_root,
-        max_age,
-        scan_root,
-        SweepMode::Apply,
-        SweepSizes::Skip,
-        scope,
-    );
+    let removed = sweep_scan_roots(repo_root, max_age, max_bytes, &[scan_root.to_path_buf()]);
+    report_reclaimed_caches(removed, quiet);
+}
+
+fn sweep_scan_roots(
+    repo_root: &Path,
+    max_age: Option<Duration>,
+    max_bytes: Option<u64>,
+    scan_roots: &[PathBuf],
+) -> u32 {
+    let mut report = SweepReport::default();
+    for scan_root in scan_roots {
+        let scope = claim_full_sweep(scan_root, SystemTime::now());
+        let part = sweep_reusable_caches_with_report(
+            repo_root,
+            max_age,
+            scan_root,
+            SweepMode::Apply,
+            SweepSizes::Skip,
+            scope,
+        );
+        report.removed += part.removed;
+        report.entries.extend(part.entries);
+    }
+    apply_reusable_cache_size_cap(repo_root, &mut report, max_bytes, SweepMode::Apply);
     log_sweep_entries(&report, SweepMode::Apply, max_age);
-    let removed = report.removed;
+    report.removed
+}
+
+/// Apply the per-repository size cap to a finished age sweep; see
+/// [`size_cap`]. A `max_bytes` of `None` (`cacheMaxSizeMb: 0`) disables it.
+pub fn apply_reusable_cache_size_cap(
+    repo_root: &Path,
+    report: &mut SweepReport,
+    max_bytes: Option<u64>,
+    mode: SweepMode,
+) {
+    apply_size_cap(repo_root, report, max_bytes, mode);
+}
+
+fn report_reclaimed_caches(removed: u32, quiet: bool) {
     if removed == 0 {
         return;
     }
@@ -670,53 +662,7 @@ pub enum SweepSizes {
     Measure,
 }
 
-/// Which enumeration pass produced a sweep candidate.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SweepPass {
-    /// The requested root's own cache entry.
-    Owned,
-    /// Old SHA-suffixed entries under this repo's hash.
-    Legacy,
-    /// Entries under other repo hashes (cross-repo pass, issue #2169).
-    Foreign,
-    /// Base-snapshot payload files below the project cache directory
-    /// (`<cache>/cache/audit-base-v*/<hash>.bin`).
-    Snapshot,
-}
-
-impl SweepPass {
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Owned => "owned",
-            Self::Legacy => "legacy",
-            Self::Foreign => "foreign",
-            Self::Snapshot => "snapshot",
-        }
-    }
-}
-
-/// Decision bucket of a [`SweepDisposition`], the closed `disposition` set of
-/// the prune JSON envelope.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SweepDecision {
-    Removed,
-    Kept,
-    Skipped,
-    Failed,
-}
-
-impl SweepDecision {
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Removed => "removed",
-            Self::Kept => "kept",
-            Self::Skipped => "skipped",
-            Self::Failed => "failed",
-        }
-    }
-}
+pub use fallow_output::{AuditCacheDisposition as SweepDecision, AuditCachePass as SweepPass};
 
 /// Per-entry outcome of one sweep candidate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -734,9 +680,11 @@ pub enum SweepDisposition {
     /// pre-#1815 fallow; the root-owned cache cannot reuse it, so it is
     /// deregistered AND removed.
     ReclaimedLegacyRegistered,
-    /// Base-snapshot file past the newest-files cap of its cache directory.
-    /// The cap applies even when age-based GC is disabled, because each
-    /// payload can be large and a snapshot is cheap to compute again.
+    /// Base-snapshot file past the newest-files cap of its cache directory, or
+    /// a reusable cache entry of this repository past the size cap
+    /// (`audit.cacheMaxSizeMb`). Both caps apply even when age-based GC is
+    /// disabled, because each payload can be large and is cheap to compute
+    /// again.
     ReclaimedOverCapacity,
     /// The current cache path still REGISTERED as a git worktree by pre-#1815
     /// fallow (a mixed-version registration); only the git registration is
@@ -871,7 +819,7 @@ impl SweepReport {
 const GC_LOCK_CONTEXT: &str = "gc sweep skips the entry";
 
 /// Emit one `tracing::debug!` line per considered entry. Shared by the
-/// implicit per-audit sweep and `fallow audit-cache prune`, so both surfaces
+/// implicit per-audit sweep and `fallow config cache prune`, so both surfaces
 /// produce identical diagnostics under an explicit `RUST_LOG` directive.
 pub fn log_sweep_entries(report: &SweepReport, mode: SweepMode, max_age: Option<Duration>) {
     let threshold_days = max_age.map(|age| age.as_secs() / SECONDS_PER_DAY);
@@ -899,8 +847,8 @@ pub fn log_sweep_entries(report: &SweepReport, mode: SweepMode, max_age: Option<
 }
 
 /// Report-producing body shared by the per-audit GC sweep
-/// ([`sweep_old_reusable_caches_in`], [`SweepMode::Apply`], sizes skipped)
-/// and `fallow audit-cache prune` (both modes, sizes measured). Running the
+/// ([`sweep_old_reusable_caches`], [`SweepMode::Apply`], sizes skipped)
+/// and `fallow config cache prune` (both modes, sizes measured). Running the
 /// same code path is what guarantees prune "runs the same reclaim logic"
 /// (issue #2221) by construction.
 pub fn sweep_reusable_caches_with_report(
@@ -913,38 +861,51 @@ pub fn sweep_reusable_caches_with_report(
 ) -> SweepReport {
     let now = SystemTime::now();
     let mut report = SweepReport::default();
+    let owned_path = reusable_audit_worktree_path(repo_root);
+    // Earlier versions kept this root's cache directly in the temp dir.
+    let scan_root_owned_path = owned_path.file_name().map(|name| scan_root.join(name));
+    let owned_paths: Vec<&Path> = std::iter::once(owned_path.as_path())
+        .chain(scan_root_owned_path.as_deref())
+        .collect();
 
     // Legacy pass: deregister reusable caches left REGISTERED by pre-#1815
     // fallow (the reporter's `git worktree list` backlog). Each entry is
     // deregistered individually so unavailable user worktrees stay registered.
-    legacy_registered_pass(repo_root, mode, sizes, now, &mut report);
+    legacy_registered_pass(repo_root, &owned_paths, mode, sizes, now, &mut report);
 
-    // Primary pass: visit this requested root's cache plus legacy SHA-suffixed
-    // entries from the old git-top-level identity. `git worktree list` no
-    // longer sees the deregistered caches.
-    let owned_path = reusable_audit_worktree_path(repo_root);
-    let mut paths = vec![owned_path.clone()];
+    // Primary pass: visit this requested root's shared scope cache plus its
+    // pre-upgrade root-owned path (checked in O(1) even under OwnedOnly).
+    let legacy_root_path = legacy_root_owned_audit_worktree_path(repo_root);
+    let scan_root_legacy_root_path = legacy_root_path
+        .file_name()
+        .map(|name| scan_root.join(name));
+    let mut owned_set: FxHashSet<PathBuf> = owned_paths.iter().map(|p| p.to_path_buf()).collect();
+    let mut paths: Vec<PathBuf> = owned_paths.iter().map(|path| path.to_path_buf()).collect();
+    paths.push(legacy_root_path);
+    if let Some(path) = scan_root_legacy_root_path {
+        paths.push(path);
+    }
+
+    let mut foreign = Vec::new();
     if scope == SweepScope::All {
-        paths.extend(scan_legacy_reusable_cache_paths(repo_root, scan_root));
+        let matcher = SameRepoScopeMatcher::new(repo_root);
+        let mut seen: FxHashSet<PathBuf> = paths.iter().cloned().collect();
+        for candidate in scan_all_reusable_cache_paths(scan_root) {
+            if !seen.insert(candidate.clone()) {
+                continue;
+            }
+            if matcher.is_same_repo_scope(&candidate) {
+                owned_set.insert(candidate.clone());
+                paths.push(candidate);
+            } else if matcher.is_same_repo_legacy(&candidate) {
+                paths.push(candidate);
+            } else {
+                foreign.push(candidate);
+            }
+        }
     }
     paths.sort();
     paths.dedup();
-
-    // Cross-repo pass (issue #2169): every other repo hash accumulates caches
-    // the repo-scoped pass can never see (one per linked git worktree, plus
-    // entries from deleted or moved repos that no surviving sweep covers).
-    // Entries whose recorded owner root still exists are left to that repo's
-    // own sweep, so its `cacheMaxAgeDays` setting, including `0`, governs;
-    // the rest are abandoned and age out under this run's threshold.
-    let scoped: FxHashSet<&PathBuf> = paths.iter().collect();
-    let foreign: Vec<PathBuf> = match scope {
-        SweepScope::All => scan_all_reusable_cache_paths(scan_root)
-            .into_iter()
-            .filter(|path| !scoped.contains(path))
-            .collect(),
-        SweepScope::OwnedOnly => Vec::new(),
-    };
-    drop(scoped);
 
     // Sizes are measured BEFORE the decision pass so removed entries still
     // report what they occupied.
@@ -959,7 +920,7 @@ pub fn sweep_reusable_caches_with_report(
         if !cache_entry_has_presence(path) {
             continue;
         }
-        let pass = if *path == owned_path {
+        let pass = if owned_set.contains(path) {
             SweepPass::Owned
         } else {
             SweepPass::Legacy
@@ -1015,6 +976,7 @@ fn entry_probe_metadata(path: &Path, now: SystemTime) -> (Option<u64>, Option<Pa
 /// entries are reported without locks, deregistration, or removal.
 fn legacy_registered_pass(
     repo_root: &Path,
+    owned_paths: &[&Path],
     mode: SweepMode,
     sizes: SweepSizes,
     now: SystemTime,
@@ -1028,9 +990,8 @@ fn legacy_registered_pass(
         .filter(|path| is_reusable_audit_worktree_path(path))
         .collect();
     let mut size_map = measure_entry_sizes(sizes, candidates.iter());
-    let owned_path = reusable_audit_worktree_path(repo_root);
     for path in candidates {
-        let pass = if paths_equal(&path, &owned_path) {
+        let pass = if owned_paths.iter().any(|owned| paths_equal(&path, owned)) {
             SweepPass::Owned
         } else {
             SweepPass::Legacy
@@ -1083,7 +1044,7 @@ fn legacy_registered_pass(
                 }
                 if is_current_path {
                     if let Some(head) = head {
-                        let _ = write_reusable_sha(&path, &head);
+                        let _ = write_reusable_sha(&path, &legacy_snapshot_identity(&head));
                     }
                     SweepDisposition::KeptLegacyDeregistered
                 } else if let Err(error) = remove_reusable_cache_entry_locked(repo_root, &path) {
@@ -1133,11 +1094,11 @@ fn scan_legacy_reusable_cache_paths(repo_root: &Path, scan_root: &Path) -> Vec<P
     scan_cache_paths_with_hex_suffix(&prefix, scan_root)
 }
 
-fn scan_root_owned_cache_paths(repo_root: &Path) -> Vec<PathBuf> {
-    let Some(prefix) = root_owned_cache_repo_prefix(repo_root) else {
+fn scan_scope_cache_paths(repo_root: &Path, scan_root: &Path) -> Vec<PathBuf> {
+    let Some(prefix) = scope_cache_repo_prefix(repo_root) else {
         return Vec::new();
     };
-    scan_cache_paths_with_hex_suffix(&prefix, &std::env::temp_dir())
+    scan_cache_paths_with_hex_suffix(&prefix, scan_root)
 }
 
 /// Reclaim a single reusable-cache entry, reporting the per-entry outcome.
@@ -1203,7 +1164,7 @@ fn reclaim_aged_cache_entry(
     now: SystemTime,
 ) -> SweepDisposition {
     let Some(mtime) = last_used_mtime(path) else {
-        record_last_used(path, repo_root);
+        record_last_used(path, &cache_owner_path(repo_root));
         return SweepDisposition::KeptGraceSeeded;
     };
     remove_entry_past_max_age(repo_root, path, max_age, now, mtime)
@@ -1234,6 +1195,7 @@ fn reclaim_foreign_cache_entry(
     if !path.exists() {
         return reclaim_orphan_cache_entry(repo_root, path);
     }
+    let owner_read_last_use = last_used_mtime(path);
     let mut owner_missing = false;
     if let Some(owner) = read_last_used_owner(path) {
         match probe_owner_liveness(&owner) {
@@ -1249,6 +1211,7 @@ fn reclaim_foreign_cache_entry(
             return remove_cache_entry_under_lock(
                 repo_root,
                 path,
+                owner_read_last_use,
                 SweepDisposition::ReclaimedOwnerMissing,
             );
         }
@@ -1296,7 +1259,7 @@ enum OwnerGate {
 /// decision order of [`reclaim_reusable_cache_entry`] /
 /// [`reclaim_foreign_cache_entry`] exactly, minus locks and mutation, so a
 /// preview predicts what an apply run would do (modulo concurrent runs, the
-/// same caveat `audit-cache remove --dry-run` accepts).
+/// same caveat `config cache clear --dry-run` accepts).
 fn classify_entry_dry_run(
     path: &Path,
     max_age: Option<Duration>,
@@ -1381,18 +1344,34 @@ fn remove_entry_past_max_age(
     if age < max_age {
         return SweepDisposition::KeptFresh;
     }
-    remove_cache_entry_under_lock(repo_root, path, SweepDisposition::ReclaimedAged)
+    remove_cache_entry_under_lock(
+        repo_root,
+        path,
+        Some(mtime),
+        SweepDisposition::ReclaimedAged,
+    )
 }
 
 /// Lock, remove, and map the outcome, reporting `removed` on success.
+///
+/// `decided_last_use` is the `.last-used` mtime that the removal decision
+/// read. An audit can use the entry between that read and the lock, and it
+/// stamps `.last-used` while it holds the lock. When the mtime changed, the
+/// entry stays as `fresh`, so the sweep never removes a cache that was just
+/// used.
 fn remove_cache_entry_under_lock(
     repo_root: &Path,
     path: &Path,
+    decided_last_use: Option<SystemTime>,
     removed: SweepDisposition,
 ) -> SweepDisposition {
+    race_point(RacePoint::RemovalDecided, path);
     let Some(lock) = ReusableWorktreeLock::try_acquire(path, GC_LOCK_CONTEXT) else {
         return SweepDisposition::SkippedLocked;
     };
+    if last_used_mtime(path) != decided_last_use {
+        return SweepDisposition::KeptFresh;
+    }
     match remove_cache_entry_for_sweep(repo_root, path) {
         Ok(CacheRemovalOutcome::Removed) => {
             remove_held_lock_file(&lock);
@@ -1441,33 +1420,14 @@ fn remove_cache_entry_for_sweep(
     })
 }
 
-/// Recursive byte count of the regular files under `root`.
-///
-/// A deliberate plain `read_dir` walk: an `ignore`-crate walk would honor the
-/// `.gitignore` checked out INSIDE the cache snapshot and skip `node_modules`,
-/// the bulk of the mass being measured. Symlinks are never followed
-/// (`DirEntry::metadata` does not traverse them), so pnpm stores and
-/// cross-volume links cannot inflate or loop the walk; per-entry errors are
-/// tolerated. Returns `None` when `root` itself is absent or unreadable.
-fn directory_size_bytes(root: &Path) -> Option<u64> {
-    let root_entries = std::fs::read_dir(root).ok()?;
-    let mut total: u64 = 0;
-    let mut stack = vec![root_entries];
-    while let Some(entries) = stack.pop() {
-        for entry in entries.flatten() {
-            let Ok(metadata) = entry.metadata() else {
-                continue;
-            };
-            if metadata.is_dir() {
-                if let Ok(child) = std::fs::read_dir(entry.path()) {
-                    stack.push(child);
-                }
-            } else if metadata_is_regular_file(&metadata) {
-                total = total.saturating_add(metadata.len());
-            }
-        }
+fn cache_entry_size_bytes(path: &Path) -> Option<u64> {
+    let dir_size = directory_size_bytes(path);
+    let cache_size = directory_size_bytes(&reusable_worktree_cache_dir(path));
+    match (dir_size, cache_size) {
+        (Some(a), Some(b)) => Some(a.saturating_add(b)),
+        (Some(a), None) | (None, Some(a)) => Some(a),
+        (None, None) => None,
     }
-    Some(total)
 }
 
 /// Measure candidate entry sizes in parallel on the already-configured rayon
@@ -1484,7 +1444,7 @@ fn measure_entry_sizes<'a>(
     let paths: Vec<&PathBuf> = paths.collect();
     paths
         .par_iter()
-        .map(|path| ((*path).clone(), directory_size_bytes(path)))
+        .map(|path| ((*path).clone(), cache_entry_size_bytes(path)))
         .collect()
 }
 
@@ -1515,20 +1475,47 @@ fn path_identity_bytes(path: &Path) -> Vec<u8> {
     path.to_string_lossy().as_bytes().to_vec()
 }
 
+/// Canonical Git common directory for `root`, shared across the main checkout
+/// and all linked worktrees of a repository.
+pub fn git_common_dir(root: &Path) -> Option<PathBuf> {
+    fallow_engine::changed_files::resolve_git_common_dir(root).ok()
+}
+
+/// Owner path recorded in `.last-used` for a shared reusable cache: the
+/// canonical `git_common_dir` so removing one linked worktree does not mark
+/// the shared cache dead while sibling worktrees remain live.
+pub fn cache_owner_path(repo_root: &Path) -> PathBuf {
+    git_common_dir(repo_root).unwrap_or_else(|| {
+        dunce::canonicalize(repo_root).unwrap_or_else(|_| repo_root.to_path_buf())
+    })
+}
+
 pub fn reusable_audit_worktree_path(requested_root: &Path) -> PathBuf {
+    let repo_hash = git_common_dir(requested_root)
+        .as_deref()
+        .map_or_else(|| canonical_root_hash(requested_root), canonical_root_hash);
+    let scope_key = fallow_engine::repo_refs::materialization_scope_key(requested_root);
+    fallow_engine::audit_snapshot_dir::audit_snapshot_dir().join(format!(
+        "fallow-audit-base-cache-{repo_hash:016x}-scope-{scope_key}"
+    ))
+}
+
+/// Pre-upgrade `<toplevel16>-root-<root16>` cache path for `requested_root`,
+/// used to sweep and remove entries created before shared scope caching.
+pub fn legacy_root_owned_audit_worktree_path(requested_root: &Path) -> PathBuf {
     let root_hash = canonical_root_hash(requested_root);
     let repo_hash = git_toplevel(requested_root)
         .as_deref()
         .map_or(root_hash, canonical_root_hash);
-    std::env::temp_dir().join(format!(
+    fallow_engine::audit_snapshot_dir::audit_snapshot_dir().join(format!(
         "fallow-audit-base-cache-{repo_hash:016x}-root-{root_hash:016x}"
     ))
 }
 
-fn root_owned_cache_repo_prefix(requested_root: &Path) -> Option<String> {
-    let git_root = git_toplevel(requested_root)?;
-    let repo_hash = canonical_root_hash(&git_root);
-    Some(format!("fallow-audit-base-cache-{repo_hash:016x}-root-"))
+fn scope_cache_repo_prefix(requested_root: &Path) -> Option<String> {
+    let common_dir = git_common_dir(requested_root)?;
+    let repo_hash = canonical_root_hash(&common_dir);
+    Some(format!("fallow-audit-base-cache-{repo_hash:016x}-scope-"))
 }
 
 fn legacy_reusable_cache_repo_prefix(requested_root: &Path) -> Option<String> {
@@ -1550,7 +1537,7 @@ pub fn legacy_reusable_audit_worktree_path(
 }
 
 /// Readiness for a reusable cache HIT: the directory exists and its `.sha`
-/// sidecar records exactly `base_sha`.
+/// sidecar records exactly `identity` (see [`reusable_snapshot_identity`]).
 ///
 /// Fidelity is equivalent to the old in-worktree `git rev-parse HEAD` probe:
 /// that probe read the host admin dir's HEAD, never the snapshot's on-disk
@@ -1559,32 +1546,15 @@ pub fn legacy_reusable_audit_worktree_path(
 /// torn snapshot never presents a matching sidecar. On a hit the `.git` stub
 /// is repaired idempotently so gitignore parity holds even if the stub was
 /// removed out-of-band.
-fn reusable_audit_worktree_is_ready(path: &Path, base_sha: &str) -> bool {
+fn reusable_audit_worktree_is_ready(path: &Path, identity: &str) -> bool {
     if !reusable_cache_directory_is_trusted(path) {
         return false;
     }
     let recorded = read_reusable_sha(path);
-    if recorded.as_deref() != Some(base_sha) {
+    if recorded.as_deref() != Some(identity) {
         return false;
     }
     repair_unregistered_git_stub(path)
-}
-
-fn read_reusable_sha(path: &Path) -> Option<String> {
-    const MAX_SHA_SIDECAR_BYTES: u64 = 129;
-
-    let sidecar = reusable_worktree_sha_path(path);
-    let metadata = std::fs::symlink_metadata(&sidecar).ok()?;
-    if !metadata_is_regular_file(&metadata) || metadata.len() > MAX_SHA_SIDECAR_BYTES {
-        return None;
-    }
-    let mut contents = String::new();
-    std::fs::File::open(sidecar)
-        .ok()?
-        .take(MAX_SHA_SIDECAR_BYTES)
-        .read_to_string(&mut contents)
-        .ok()?;
-    Some(contents.trim().to_owned())
 }
 
 #[cfg(unix)]
@@ -1608,7 +1578,9 @@ fn reusable_cache_directory_is_trusted(path: &Path) -> bool {
 ///
 /// This can occur during mixed-version use or after interruption between
 /// registration and deregistration. Keep the cache warm only when HEAD matches
-/// the requested full SHA and raw materialization completed.
+/// the requested full SHA and raw materialization completed. The scope that
+/// built the cache is unknown, so this run reuses it once and the legacy
+/// identity makes the next run rebuild it.
 fn try_migrate_registered_current_cache(repo_root: &Path, path: &Path, base_sha: &str) -> bool {
     if !path.exists() || !audit_worktree_is_registered(repo_root, path) {
         return false;
@@ -1618,10 +1590,10 @@ fn try_migrate_registered_current_cache(repo_root: &Path, path: &Path, base_sha:
     {
         return false;
     }
-    if unregister_worktree_checked(repo_root, path).is_err() {
+    if deregister_base_worktree(repo_root, path).is_err() {
         return false;
     }
-    write_reusable_sha(path, base_sha).is_ok()
+    write_reusable_sha(path, &legacy_snapshot_identity(base_sha)).is_ok()
 }
 
 /// Remove every reusable base-snapshot cache owned by `requested_root`.
@@ -1642,13 +1614,28 @@ pub fn remove_reusable_audit_caches(
     requested_root: &Path,
     dry_run: bool,
 ) -> std::io::Result<AuditCacheRemovalReport> {
-    let mut paths = vec![reusable_audit_worktree_path(requested_root)];
-    paths.extend(scan_legacy_reusable_cache_paths(
-        requested_root,
-        &std::env::temp_dir(),
-    ));
-    if git_toplevel(requested_root).is_some_and(|root| paths_equal(&root, requested_root)) {
-        paths.extend(scan_root_owned_cache_paths(requested_root));
+    let owned_path = reusable_audit_worktree_path(requested_root);
+    let legacy_root_path = legacy_root_owned_audit_worktree_path(requested_root);
+    let mut paths = vec![owned_path.clone(), legacy_root_path.clone()];
+    let at_toplevel =
+        git_toplevel(requested_root).is_some_and(|root| paths_equal(&root, requested_root));
+    let matcher = at_toplevel.then(|| SameRepoScopeMatcher::new(requested_root));
+    for scan_root in fallow_engine::audit_snapshot_dir::audit_snapshot_scan_dirs() {
+        paths.extend(owned_path.file_name().map(|name| scan_root.join(name)));
+        paths.extend(
+            legacy_root_path
+                .file_name()
+                .map(|name| scan_root.join(name)),
+        );
+        paths.extend(scan_legacy_reusable_cache_paths(requested_root, &scan_root));
+        if let Some(matcher) = &matcher {
+            paths.extend(scan_scope_cache_paths(requested_root, &scan_root));
+            paths.extend(
+                scan_all_reusable_cache_paths(&scan_root)
+                    .into_iter()
+                    .filter(|candidate| matcher.is_same_repo_legacy(candidate)),
+            );
+        }
     }
     paths.sort();
     paths.dedup();
@@ -1689,6 +1676,9 @@ fn reusable_cache_entry_exists(path: &Path) -> bool {
     path_entry_exists(path)
         || path_entry_exists(&reusable_worktree_sha_path(path))
         || path_entry_exists(&reusable_worktree_last_used_path(path))
+        || path_entry_exists(&reusable_worktree_overlays_path(path))
+        || path_entry_exists(&reusable_worktree_size_path(path))
+        || path_entry_exists(&reusable_worktree_cache_dir(path))
 }
 
 /// Like [`reusable_cache_entry_exists`] but also counts a surviving `.lock`
@@ -1707,11 +1697,17 @@ fn path_entry_exists(path: &Path) -> bool {
 fn remove_reusable_cache_entry_locked(repo_root: &Path, path: &Path) -> std::io::Result<bool> {
     let existed = reusable_cache_entry_exists(path);
     ensure_cache_entry_is_owned(path)?;
+    // The `.sha` sidecar marks the directory as a complete snapshot. Remove
+    // it first, so a removal that stops part way through the directory
+    // leaves an entry that the next audit rebuilds instead of reusing.
+    remove_file_if_exists(&reusable_worktree_sha_path(path))?;
     if trusted_base_worktree_admin_dir(repo_root, path).is_some() {
-        unregister_worktree_checked(repo_root, path)?;
+        deregister_base_worktree(repo_root, path)?;
     }
     remove_dir_if_exists(path)?;
-    remove_file_if_exists(&reusable_worktree_sha_path(path))?;
+    remove_dir_or_link_if_exists(&reusable_worktree_cache_dir(path))?;
+    remove_file_if_exists(&reusable_worktree_overlays_path(path))?;
+    remove_file_if_exists(&reusable_worktree_size_path(path))?;
     remove_file_if_exists(&reusable_worktree_last_used_path(path))?;
     Ok(existed)
 }
@@ -1734,6 +1730,9 @@ fn cache_entry_ownership(path: &Path) -> std::io::Result<CacheEntryOwnership> {
         path.to_path_buf(),
         reusable_worktree_sha_path(path),
         reusable_worktree_last_used_path(path),
+        reusable_worktree_overlays_path(path),
+        reusable_worktree_size_path(path),
+        reusable_worktree_cache_dir(path),
     ] {
         let metadata = match std::fs::symlink_metadata(&entry) {
             Ok(metadata) => metadata,
@@ -1777,6 +1776,26 @@ fn remove_dir_if_exists(path: &Path) -> std::io::Result<()> {
     }
 }
 
+fn remove_dir_or_link_if_exists(path: &Path) -> std::io::Result<()> {
+    let metadata = match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err),
+    };
+    if metadata.file_type().is_symlink() {
+        return remove_file_if_exists(path).or_else(|_| match std::fs::remove_dir(path) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(err),
+        });
+    }
+    if metadata.file_type().is_dir() {
+        remove_dir_if_exists(path)
+    } else {
+        remove_file_if_exists(path)
+    }
+}
+
 fn remove_file_if_exists(path: &Path) -> std::io::Result<()> {
     match std::fs::remove_file(path) {
         Ok(()) => Ok(()),
@@ -1785,16 +1804,9 @@ fn remove_file_if_exists(path: &Path) -> std::io::Result<()> {
     }
 }
 
-/// Deregister a freshly-added audit worktree from git while KEEPING its
-/// directory on disk (issue #1815). The engine owns this lifecycle step, so
-/// the programmatic base snapshot uses the same code (issue #3885).
-pub fn unregister_worktree(repo_root: &Path, path: &Path) -> std::io::Result<()> {
-    unregister_worktree_checked(repo_root, path)
-}
-
 fn unregister_legacy_worktree_checked(repo_root: &Path, path: &Path) -> std::io::Result<()> {
     if path.try_exists()? {
-        return unregister_worktree_checked(repo_root, path);
+        return deregister_base_worktree(repo_root, path);
     }
     // Without a checkout gitfile, Git's own registry identifies the owned entry.
     remove_audit_worktree(repo_root, path);
@@ -1806,10 +1818,6 @@ fn unregister_legacy_worktree_checked(repo_root: &Path, path: &Path) -> std::io:
     Err(std::io::Error::other(
         "could not deregister missing legacy audit worktree",
     ))
-}
-
-fn unregister_worktree_checked(repo_root: &Path, path: &Path) -> std::io::Result<()> {
-    deregister_base_worktree(repo_root, path)
 }
 
 /// Ensure a cache hit's `.git` stub stays valid. Recreates the stub if the
@@ -1842,6 +1850,12 @@ pub fn git_rev_parse(root: &Path, rev: &str) -> Option<String> {
     Some(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
+fn git_stdout(root: &Path, args: &[&str]) -> Option<String> {
+    let output = git_command_in(root).args(args).output().ok()?;
+    let value = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    (output.status.success() && !value.is_empty()).then_some(value)
+}
+
 pub fn git_toplevel(root: &Path) -> Option<PathBuf> {
     let mut command = git_command_in(root);
     command.args(["rev-parse", "--show-toplevel"]);
@@ -1849,7 +1863,11 @@ pub fn git_toplevel(root: &Path) -> Option<PathBuf> {
     if !output.status.success() {
         return None;
     }
-    let path = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
+    let line = fallow_engine::changed_files::git_path_line(&output.stdout)?;
+    if line.is_empty() {
+        return None;
+    }
+    let path = PathBuf::from(line);
     Some(dunce::canonicalize(&path).unwrap_or(path))
 }
 
@@ -1872,13 +1890,14 @@ pub fn paths_equal(left: &Path, right: &Path) -> bool {
 
 impl Drop for BaseWorktree {
     fn drop(&mut self) {
+        fallow_config::forget_snapshot_checkout(&self.path);
         if self.persistent {
             return;
         }
         // The non-reusable worktree was deregistered right after creation, so
         // cleanup is a plain directory removal: no `git` subprocess runs, and
         // a SIGKILL before this Drop can never leave an admin entry behind.
-        let _ = std::fs::remove_dir_all(&self.path);
+        remove_dir_all_parallel(&self.path);
     }
 }
 
@@ -1887,104 +1906,9 @@ impl Drop for BaseWorktree {
 mod cleanup_tests;
 
 #[cfg(test)]
-mod tests {
-    use super::*;
+#[path = "base_worktree_race_tests.rs"]
+mod race_tests;
 
-    /// Many threads minting a non-reusable worktree path at the same instant
-    /// must each get a distinct path. Before the monotonic counter, concurrent
-    /// callers read the same non-monotonic `nanos` and collided, so two parallel
-    /// `audit` runs in one process raced on `git worktree add` and one aborted
-    /// with a generic error (a flaky exit 2 under parallel unit tests).
-    #[test]
-    fn non_reusable_worktree_paths_are_unique_under_concurrency() {
-        const N: usize = 64;
-        let barrier = std::sync::Barrier::new(N);
-        let paths = std::sync::Mutex::new(Vec::with_capacity(N));
-        std::thread::scope(|s| {
-            for _ in 0..N {
-                let barrier = &barrier;
-                let paths = &paths;
-                s.spawn(move || {
-                    barrier.wait();
-                    let path = non_reusable_worktree_path().expect("path should build");
-                    paths.lock().unwrap().push(path);
-                });
-            }
-        });
-        let mut paths = paths.into_inner().unwrap();
-        assert_eq!(paths.len(), N);
-        paths.sort();
-        paths.dedup();
-        assert_eq!(paths.len(), N, "non-reusable worktree paths collided");
-    }
-
-    /// The pid stays the first segment so orphan-sweep parsing keeps working.
-    #[test]
-    fn non_reusable_worktree_path_pid_is_parseable() {
-        let path = non_reusable_worktree_path().expect("path should build");
-        let name = path.file_name().unwrap().to_str().unwrap();
-        assert!(is_fallow_audit_worktree_path(&path));
-        assert!(!is_reusable_audit_worktree_path(&path));
-        assert_eq!(audit_worktree_pid(name), Some(std::process::id()));
-    }
-
-    #[test]
-    fn directory_size_bytes_sums_regular_files_recursively() {
-        let temp = tempfile::TempDir::new().expect("temp dir should be created");
-        let root = temp.path().join("cache");
-        std::fs::create_dir_all(root.join("node_modules/dep")).expect("tree should be created");
-        std::fs::write(root.join("a.txt"), vec![0u8; 10]).expect("file should be written");
-        std::fs::write(root.join("node_modules/dep/b.js"), vec![0u8; 32])
-            .expect("nested file should be written");
-        // A gitignore inside the snapshot must NOT hide the mass being
-        // measured (the walk is deliberately ignore-crate-free).
-        std::fs::write(root.join(".gitignore"), "node_modules\n")
-            .expect("gitignore should be written");
-
-        let size = directory_size_bytes(&root).expect("size walk should succeed");
-        assert_eq!(size, 10 + 32 + "node_modules\n".len() as u64);
-        assert_eq!(
-            directory_size_bytes(&temp.path().join("missing")),
-            None,
-            "an absent directory reports no size",
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn directory_size_bytes_never_follows_symlinks() {
-        let temp = tempfile::TempDir::new().expect("temp dir should be created");
-        let root = temp.path().join("cache");
-        let outside = temp.path().join("outside");
-        std::fs::create_dir_all(&root).expect("root should be created");
-        std::fs::create_dir_all(&outside).expect("outside dir should be created");
-        std::fs::write(outside.join("big.bin"), vec![0u8; 4096])
-            .expect("outside file should be written");
-        std::os::unix::fs::symlink(&outside, root.join("link-dir"))
-            .expect("dir symlink should be created");
-        std::os::unix::fs::symlink(outside.join("big.bin"), root.join("link-file"))
-            .expect("file symlink should be created");
-
-        assert_eq!(
-            directory_size_bytes(&root),
-            Some(0),
-            "symlinked directories and files must not be traversed or counted",
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn cache_sidecar_open_does_not_follow_symlinks() {
-        let temp = tempfile::TempDir::new().expect("temp dir should be created");
-        let victim = temp.path().join("victim");
-        let sidecar = temp.path().join("cache.lock");
-        std::fs::write(&victim, "unchanged\n").expect("victim should be written");
-        std::os::unix::fs::symlink(&victim, &sidecar).expect("sidecar symlink should be created");
-
-        assert!(open_or_create_owned_sidecar(&sidecar).is_err());
-        assert_eq!(
-            std::fs::read_to_string(victim).expect("victim should remain readable"),
-            "unchanged\n",
-        );
-    }
-}
+#[cfg(test)]
+#[path = "base_worktree_tests.rs"]
+mod tests;

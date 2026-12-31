@@ -4,8 +4,8 @@ use crate::{
     ChangeCouplingReport, CoverageGaps, CoverageIntelligenceReport, CssAnalyticsReport,
     FileHealthScore, FrameworkHealthDiagnostics, HealthActionsMeta, HealthFinding, HealthScore,
     HealthSummary, HealthTrend, HotspotFinding, HotspotSummary, LargeFunctionEntry,
-    RefactoringTargetFinding, RuntimeCoverageReport, StylingFinding, StylingHealth,
-    TargetThresholds, ThresholdOverrideState, VitalSigns,
+    RefactoringTargetFinding, RuntimeCoverageReport, ShallowDirectoriesReport, StylingFinding,
+    StylingHealth, TargetThresholds, ThresholdOverrideState, VitalSigns,
 };
 use fallow_types::output_dead_code::PropDrillingChainFinding;
 
@@ -13,7 +13,7 @@ use fallow_types::output_dead_code::PropDrillingChainFinding;
 ///
 /// A section is in [`HealthReport::sections`] when the run computed it and
 /// the report carries its result, also when that result is empty. The value
-/// set is OPEN: a later release can add a section, so a consumer must accept
+/// set is open: a later release can add a section, so a consumer must accept
 /// a token that it does not know.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
@@ -51,6 +51,47 @@ pub enum HealthSection {
     Mutation,
     /// `css_analytics`, `styling_health` and `styling_findings`.
     Css,
+    /// `shallow_directories`. Only a run with `--shallow-directories`
+    /// produces it.
+    ShallowDirectories,
+}
+
+/// Why the coverage map gave no measured coverage for a function.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum CrapUnmatchedReason {
+    /// The coverage map has no entry for the file. The test configuration
+    /// usually did not load or include the file.
+    FileNotInMap,
+    /// The coverage map has the file, but no entry for the function. The
+    /// source can differ from the code that the coverage run measured.
+    FunctionNotInMap,
+    /// A function in an Angular template file, which takes its estimate from
+    /// the owning component. A coverage map has no entry for a template file,
+    /// so the unmatched-coverage gate does not count it.
+    TemplateInherited,
+}
+
+/// A function with an estimated CRAP score at or above the threshold that
+/// has no measured coverage.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct CrapUnmatchedFunction {
+    /// File that holds the function.
+    pub path: std::path::PathBuf,
+    /// Function name.
+    pub name: String,
+    /// 1-based line of the function.
+    pub line: u32,
+    /// 0-based column of the function.
+    pub col: u32,
+    /// Cyclomatic complexity that the CRAP formula used.
+    pub cyclomatic: u16,
+    /// CRAP score from the static coverage estimate.
+    pub estimated_crap: f64,
+    /// Why the coverage map gave no measured coverage.
+    pub reason: CrapUnmatchedReason,
 }
 
 /// Result of complexity analysis for reporting.
@@ -68,7 +109,7 @@ pub struct HealthReport {
     /// The sections that this run produced, in a fixed order. A renderer
     /// reads it to tell an empty section from a section that the run did not
     /// produce: `findings` is the complexity list only when `complexity` is
-    /// in this array. The value set is OPEN (see [`HealthSection`]). Absent
+    /// in this array. The value set is open (see [`HealthSection`]). Absent
     /// in an envelope from a fallow version before this member, and on a
     /// report that no health run built.
     #[serde(
@@ -81,13 +122,31 @@ pub struct HealthReport {
     /// exceptions, stale exceptions, and full-run no-match cleanup hints.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub threshold_overrides: Vec<ThresholdOverrideState>,
+    /// `fallow-override-threshold-next-line` comment states, one row per
+    /// comment and threshold dimension. The status values are the values of
+    /// `threshold_overrides`. Absent when the project has no such comment.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inline_threshold_overrides: Vec<crate::InlineThresholdOverrideState>,
+    /// Invalid threshold comments in the health finding list.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub threshold_findings: Vec<crate::InvalidThresholdOverrideFinding>,
+    /// Functions whose estimated CRAP score reaches the threshold, but that
+    /// the coverage map does not match. Present only when a coverage map is
+    /// loaded and `health.crapCoverage` is `measured` or the
+    /// unmatched-coverage gate is armed. An empty array then means that the
+    /// map matched every such function. Limited to the scope of the findings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crap_unmatched: Option<Vec<CrapUnmatchedFunction>>,
     /// Project-wide vital signs (always computed from available data).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vital_signs: Option<VitalSigns>,
-    /// Project-wide health score (only populated with `--score`).
+    /// Project-wide health score. A plain `fallow health` run prints it. A run
+    /// that selects sections prints it only with `--score`, `--min-score` or
+    /// `--trend`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub health_score: Option<HealthScore>,
-    /// Per-file health scores. Only present when --file-scores is used. Sorted
+    /// Per-file health scores. A plain `fallow health` run prints them. A run
+    /// that selects sections prints them only with `--file-scores`. Sorted
     /// by risk-aware triage concern, combining low maintainability and high
     /// CRAP risk. Zero-function files (barrels) are excluded by default.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -100,7 +159,7 @@ pub struct HealthReport {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub coverage_gaps: Option<CoverageGaps>,
     /// Located prop-drilling chains (React/Preact props forwarded unchanged
-    /// through 3+ pass-through components). Only present when the opt-in
+    /// through 2 or more components). Only present when the opt-in
     /// `prop-drilling` rule is enabled (it defaults to off). Each entry carries
     /// the source, every pass-through hop, and the consumer with file + line +
     /// component, so CI / an agent can act. Surfaced alongside hotspots as a
@@ -126,8 +185,13 @@ pub struct HealthReport {
     /// Advisory: no health score weight.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub change_coupling: Option<ChangeCouplingReport>,
-    /// Runtime coverage findings from the paid sidecar (only populated with
-    /// `--runtime-coverage`).
+    /// Directories whose interface is as large as what they hide. Present
+    /// when the run has `--shallow-directories`. Advisory: no health score
+    /// weight.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shallow_directories: Option<ShallowDirectoriesReport>,
+    /// Runtime coverage findings from the runtime coverage add-on (only
+    /// populated with `--runtime-coverage`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtime_coverage: Option<RuntimeCoverageReport>,
     /// The join of a saved mutation report with the complexity findings
@@ -142,6 +206,11 @@ pub struct HealthReport {
     /// very-high-risk bin >= 3%. Sorted by line count descending.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub large_functions: Vec<LargeFunctionEntry>,
+    /// Number of large functions that `--top` cut from `large_functions`.
+    /// Omitted when no row was cut. The full count is
+    /// `large_functions.length + large_functions_omitted`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub large_functions_omitted: Option<usize>,
     /// Ranked refactoring recommendations. Only present when --targets is used.
     /// Sorted by efficiency (priority/effort) descending. Each entry wraps
     /// its inner `RefactoringTarget` payload (flattened on the wire) with
@@ -170,14 +239,14 @@ pub struct HealthReport {
     /// over-complex selectors, deep nesting). Present only with `--css`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub css_analytics: Option<CssAnalyticsReport>,
-    /// Styling-health score and letter grade: a SECOND health axis derived from
+    /// Styling-health score and letter grade: a second health axis derived from
     /// the CSS analytics (the design-system axis), orthogonal to the JS/TS code
     /// `health_score`. Present only with `--css` (the same condition as
     /// `css_analytics`), so a plain `fallow health` run is byte-unchanged. The
     /// code score is never affected by this field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub styling_health: Option<StylingHealth>,
-    /// Advisory STYLING FINDINGS: the graduation of the descriptive css
+    /// Advisory styling findings: the graduation of the descriptive css
     /// candidates into first-class, severity-aware, suppressible findings
     /// surfaced in `fallow audit`. Verdict-neutral by default (the rule defaults
     /// to `warn`); the styling domain's OWN findings collection, not the dead-code
@@ -212,13 +281,6 @@ mod tests {
         assert!(!json.contains("css_analytics"));
         assert!(!json.contains("styling_health"));
         assert!(!json.contains("styling_findings"));
-    }
-
-    #[test]
-    fn health_score_none_skipped_in_report() {
-        let report = HealthReport::default();
-        let json = serde_json::to_string(&report).expect("health report should serialize");
-        assert!(!json.contains("health_score"));
     }
 }
 

@@ -89,7 +89,7 @@ impl Plugin for ServerlessFrameworkPlugin {
         !deps.iter().any(|dep| dep == OSLS_PACKAGE)
             && ROOT_CONFIG_FILES
                 .iter()
-                .any(|file| root.join(file).is_file())
+                .any(|file| crate::discover::project_read::is_probed_file(&root.join(file)))
     }
 
     fn config_patterns(&self) -> &'static [&'static str] {
@@ -112,18 +112,23 @@ impl Plugin for ServerlessFrameworkPlugin {
         TOOLING_DEPENDENCIES
     }
 
-    fn resolve_config(&self, config_path: &Path, source: &str, root: &Path) -> PluginResult {
-        resolve_serverless_config(config_path, source, root)
+    fn resolve_config(
+        &self,
+        ast: &config_parser::ParsedConfigAst<'_, '_>,
+        root: &Path,
+    ) -> PluginResult {
+        resolve_serverless_config(ast, root)
     }
 }
 
 /// Read a Serverless Framework config and return the handler entries, the
 /// credited plugin packages and the esbuild references.
 pub(super) fn resolve_serverless_config(
-    config_path: &Path,
-    source: &str,
+    ast: &config_parser::ParsedConfigAst<'_, '_>,
     root: &Path,
 ) -> PluginResult {
+    let source = ast.source;
+    let config_path = ast.path;
     let mut result = PluginResult::default();
     if !is_yaml_config(config_path) && !is_service_directory(config_path, root) {
         return result;
@@ -131,8 +136,15 @@ pub(super) fn resolve_serverless_config(
     let references = if is_yaml_config(config_path) {
         yaml_references(config_path, source, root)
     } else {
-        super::add_import_referenced_dependencies(&mut result, source, config_path);
-        script_references(config_path, source)
+        ast.query(|ast| {
+            for import in ast.imports() {
+                result
+                    .referenced_dependencies
+                    .push(crate::resolve::extract_package_name(&import));
+            }
+            script_references(ast)
+        })
+        .unwrap_or_default()
     };
     references.apply(config_path, root, &mut result);
     result
@@ -147,9 +159,10 @@ pub(super) fn resolve_serverless_config(
 /// JS or TS file outside a service directory is an ordinary module. A nested
 /// `serverless.yml` is always a service config.
 fn is_service_directory(config_path: &Path, root: &Path) -> bool {
-    config_path
-        .parent()
-        .is_some_and(|dir| dir == root || dir.join(PACKAGE_JSON).is_file())
+    config_path.parent().is_some_and(|dir| {
+        dir == root
+            || crate::discover::project_read::is_probed_file_if_cached(&dir.join(PACKAGE_JSON))
+    })
 }
 
 fn is_yaml_config(config_path: &Path) -> bool {
@@ -258,29 +271,16 @@ fn credit_plugin(plugin: &str, config_path: &Path, root: &Path, result: &mut Plu
 ///
 /// The reader takes static values only. A `${file(...)}` variable in a script
 /// config is not resolved.
-fn script_references(config_path: &Path, source: &str) -> References {
+fn script_references(ast: &config_parser::ParsedConfigAst<'_, '_>) -> References {
     let mut injects = Vec::new();
     let mut uses_esbuild = false;
     for section in ["custom", "build"] {
-        injects.extend(config_parser::extract_config_string_or_array(
-            source,
-            config_path,
-            &[section, "esbuild", "inject"],
-        ));
-        uses_esbuild |= config_parser::extract_config_truthy_bool_or_object(
-            source,
-            config_path,
-            &[section, "esbuild"],
-        );
+        injects.extend(ast.string_or_array(&[section, "esbuild", "inject"]));
+        uses_esbuild |= ast.truthy_bool_or_object(&[section, "esbuild"]);
     }
     References {
-        handlers: config_parser::extract_config_object_nested_strings(
-            source,
-            config_path,
-            &["functions"],
-            &["handler"],
-        ),
-        plugins: config_parser::extract_config_string_array(source, config_path, &["plugins"]),
+        handlers: ast.object_nested_strings(&["functions"], &["handler"]),
+        plugins: ast.string_array(&["plugins"]),
         injects,
         uses_esbuild,
     }
@@ -377,13 +377,11 @@ fn string_or_sequence(node: YamlNode<'_>) -> Vec<String> {
     if let Some(value) = node.as_str() {
         return vec![value.to_string()];
     }
-    node.as_sequence()
-        .map(|items| {
-            items
-                .filter_map(|item| item.as_str().map(str::to_string))
-                .collect()
-        })
-        .unwrap_or_default()
+    node.as_sequence().map_or_default(|items| {
+        items
+            .filter_map(|item| item.as_str().map(str::to_string))
+            .collect()
+    })
 }
 
 /// A parsed `${file(path):selector}` variable.
@@ -439,7 +437,9 @@ impl FileVariables<'_> {
         ) else {
             return;
         };
-        let Ok(source) = std::fs::read_to_string(self.root.join(relative)) else {
+        let path = self.root.join(relative);
+        let Some(source) = crate::discover::project_read::read_project_file(self.root, &path)
+        else {
             return;
         };
         let Ok(document) = yaml::parse(&source) else {
@@ -486,7 +486,7 @@ mod tests {
     }
 
     fn resolve(config: &str, source: &str) -> PluginResult {
-        ServerlessFrameworkPlugin.resolve_config(&abs(config), source, &abs("/project"))
+        ServerlessFrameworkPlugin.resolve_fixture(&abs(config), source, &abs("/project"))
     }
 
     #[test]
@@ -563,6 +563,36 @@ mod tests {
         assert_eq!(
             entry_patterns(&result),
             vec!["services/api/src/hello.{js,mjs,cjs,ts,mts,cts}".to_string()]
+        );
+    }
+
+    #[test]
+    fn large_yaml_config_with_merged_defaults_gives_every_handler() {
+        use std::fmt::Write as _;
+        let mut source = String::from("custom:\n  defaults: &defaults\n");
+        for key in 0..15 {
+            writeln!(
+                source,
+                "    setting{key}: value-of-the-shared-setting-{key}"
+            )
+            .unwrap();
+        }
+        source.push_str("functions:\n");
+        for function in 0..250 {
+            write!(
+                source,
+                "  function{function}:\n    <<: *defaults\n    handler: src/handlers/function{function}.main\n    events:\n      - http: {{ path: /function{function}, method: get }}\n"
+            )
+            .unwrap();
+        }
+        let result = resolve("/project/serverless.yml", &source);
+        let entries = entry_patterns(&result);
+        assert_eq!(entries.len(), 250, "{entries:?}");
+        assert!(
+            entries
+                .iter()
+                .any(|entry| entry.starts_with("src/handlers/function249")),
+            "{entries:?}"
         );
     }
 
@@ -767,7 +797,7 @@ functions:
   - optional: ${file(./optional.yml):function, self:custom.fallback}
 ";
         let result =
-            ServerlessFrameworkPlugin.resolve_config(&root.join("serverless.yml"), source, root);
+            ServerlessFrameworkPlugin.resolve_fixture(&root.join("serverless.yml"), source, root);
         let entries = entry_patterns(&result);
         assert!(
             entries.contains(&"src/users.{js,mjs,cjs,ts,mts,cts}".to_string()),

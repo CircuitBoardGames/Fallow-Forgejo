@@ -29,7 +29,7 @@ pub(super) fn collect_findings(
     config_root: &std::path::Path,
     ignore_set: &globset::GlobSet,
     changed_files: Option<&rustc_hash::FxHashSet<std::path::PathBuf>>,
-    ws_roots: Option<&[std::path::PathBuf]>,
+    ws_roots: Option<&crate::workspace_scope::WorkspaceScope>,
     max_cyclomatic: u16,
     max_cognitive: u16,
     complexity_breakdown: bool,
@@ -63,7 +63,7 @@ pub(super) struct CollectFindingsInput<'a> {
     pub(super) config_root: &'a std::path::Path,
     pub(super) ignore_set: &'a globset::GlobSet,
     pub(super) changed_files: Option<&'a rustc_hash::FxHashSet<std::path::PathBuf>>,
-    pub(super) ws_roots: Option<&'a [std::path::PathBuf]>,
+    pub(super) ws_roots: Option<&'a crate::workspace_scope::WorkspaceScope>,
     pub(super) threshold_resolver: &'a ThresholdOverrideResolver,
     pub(super) threshold_state_tracker: &'a mut ThresholdOverrideStateTracker,
     pub(super) complexity_breakdown: bool,
@@ -82,6 +82,9 @@ pub(super) fn collect_findings_with_resolver(
         };
 
         files_analyzed += 1;
+        input
+            .threshold_state_tracker
+            .record_inline_module(path, module, input.threshold_resolver);
         // Precompute the per-function React hook profile ONCE per module from the
         // cached `hook_uses` IR (the sole reader of `module.hook_uses`). Aligned
         // by index to `module.complexity`; all-`None` at zero cost for non-React
@@ -98,33 +101,46 @@ pub(super) fn collect_findings_with_resolver(
                 continue;
             }
             total_functions += 1;
-            if crate::suppress::is_suppressed(
-                &module.suppressions,
-                fc.line,
-                crate::suppress::IssueKind::Complexity,
-            ) {
+            if [
+                crate::suppress::Rule::HighCyclomaticComplexity,
+                crate::suppress::Rule::HighCognitiveComplexity,
+            ]
+            .into_iter()
+            .all(|rule| crate::suppress::is_suppressed(&module.suppressions, fc.line, rule))
+            {
                 // Recorded before the skip, mirroring `record_crap`: the
                 // tracker is what registers the entry as matched, so skipping
                 // it here turned a glob that did match a suppressed unit into
                 // a `no_match` row (issue #2163 follow-up). The `is_empty`
                 // guard keeps the common no-override run at zero extra work.
                 if !input.threshold_resolver.is_empty() {
-                    let (applied, matched) = input.threshold_resolver.resolve(relative, &fc.name);
+                    let (applied, matched, comment) = input
+                        .threshold_resolver
+                        .resolve_unit(relative, &fc.name, fc.line);
+                    let context = ComplexityFunctionContext {
+                        path,
+                        function: &fc.name,
+                        line: fc.line,
+                        col: fc.col,
+                        cyclomatic: input.threshold_resolver.gate_cyclomatic(fc),
+                        cognitive: fc.cognitive,
+                        line_count: Some(fc.line_count),
+                        suppressed: true,
+                    };
                     input.threshold_state_tracker.record_complexity(
-                        ComplexityFunctionContext {
-                            path,
-                            function: &fc.name,
-                            line: fc.line,
-                            col: fc.col,
-                            cyclomatic: input.threshold_resolver.gate_cyclomatic(fc),
-                            cognitive: fc.cognitive,
-                            line_count: Some(fc.line_count),
-                            suppressed: true,
-                        },
+                        context,
                         &matched,
                         input.threshold_resolver.global,
                         applied.effective,
                     );
+                    if let Some(comment) = comment {
+                        input.threshold_state_tracker.record_inline_complexity(
+                            context,
+                            comment,
+                            input.threshold_resolver.global,
+                            applied.effective,
+                        );
+                    }
                 }
                 continue;
             }
@@ -155,7 +171,7 @@ fn collect_findings_module_path<'a>(
         return None;
     }
     if let Some(ws) = input.ws_roots
-        && !ws.iter().any(|root| path.starts_with(root))
+        && !ws.contains(path)
     {
         return None;
     }
@@ -169,25 +185,35 @@ fn collect_complexity_finding(
     fc: &fallow_types::extract::FunctionComplexity,
     react_hook_profile: Option<fallow_output::ReactHookProfile>,
 ) -> Option<ComplexityViolation> {
-    let (applied_thresholds, matched_overrides) =
-        input.threshold_resolver.resolve(relative, &fc.name);
+    let (applied_thresholds, matched_overrides, comment) = input
+        .threshold_resolver
+        .resolve_unit(relative, &fc.name, fc.line);
     let policy = input.threshold_resolver.cyclomatic_policy();
     let cyclomatic = cyclomatic_policy::gate_cyclomatic(fc, policy);
+    let context = ComplexityFunctionContext {
+        path,
+        function: &fc.name,
+        line: fc.line,
+        col: fc.col,
+        cyclomatic,
+        cognitive: fc.cognitive,
+        line_count: Some(fc.line_count),
+        suppressed: false,
+    };
     input.threshold_state_tracker.record_complexity(
-        ComplexityFunctionContext {
-            path,
-            function: &fc.name,
-            line: fc.line,
-            col: fc.col,
-            cyclomatic,
-            cognitive: fc.cognitive,
-            line_count: Some(fc.line_count),
-            suppressed: false,
-        },
+        context,
         &matched_overrides,
         input.threshold_resolver.global,
         applied_thresholds.effective,
     );
+    if let Some(comment) = comment {
+        input.threshold_state_tracker.record_inline_complexity(
+            context,
+            comment,
+            input.threshold_resolver.global,
+            applied_thresholds.effective,
+        );
+    }
     let (exceeds_cyclomatic, exceeds_cognitive) =
         complexity_exceeded(fc, policy, applied_thresholds.effective)?;
 
@@ -225,11 +251,12 @@ fn collect_complexity_finding(
         component_rollup: None,
         contributions: contributions_for(input.complexity_breakdown, fc, policy),
         effective_thresholds: applied_thresholds
-            .override_index
-            .map(|_| applied_thresholds.effective),
+            .is_overridden()
+            .then_some(applied_thresholds.effective),
         threshold_source: applied_thresholds
-            .override_index
-            .map(|_| fallow_output::ThresholdSource::Override),
+            .is_overridden()
+            .then_some(fallow_output::ThresholdSource::Override),
+        override_comment_line: applied_thresholds.comment_line,
         max_file_lines: None,
     })
 }
@@ -280,7 +307,7 @@ pub(super) struct CrapFindingMergeInput<'a> {
     pub(super) config_root: &'a std::path::Path,
     pub(super) ignore_set: &'a globset::GlobSet,
     pub(super) changed_files: Option<&'a rustc_hash::FxHashSet<std::path::PathBuf>>,
-    pub(super) ws_roots: Option<&'a [std::path::PathBuf]>,
+    pub(super) ws_roots: Option<&'a crate::workspace_scope::WorkspaceScope>,
     pub(super) per_function_crap:
         &'a rustc_hash::FxHashMap<std::path::PathBuf, Vec<scoring::PerFunctionCrap>>,
     pub(super) template_inherit_provenance:
@@ -288,6 +315,52 @@ pub(super) struct CrapFindingMergeInput<'a> {
     pub(super) complexity_breakdown: bool,
     pub(super) threshold_resolver: &'a ThresholdOverrideResolver,
     pub(super) threshold_state_tracker: &'a mut ThresholdOverrideStateTracker,
+    pub(super) unmatched: UnmatchedCrapCollector,
+}
+
+/// What the CRAP merge does with a function at or above the CRAP threshold
+/// that a loaded coverage map does not match.
+#[derive(Debug, Default)]
+pub(super) struct UnmatchedCrapCollector {
+    /// Skip the CRAP finding of such a function (`health.crapCoverage:
+    /// measured`). Always `false` when no coverage map is loaded.
+    pub(super) measured_only: bool,
+    /// The functions for `crap_unmatched`, each with its line count for the
+    /// diff filter. `None` when the run does not report them.
+    pub(super) functions: Option<Vec<(fallow_output::CrapUnmatchedFunction, u32)>>,
+}
+
+impl UnmatchedCrapCollector {
+    /// Record one unmatched function at or above the CRAP threshold.
+    fn record(
+        &mut self,
+        path: &std::path::Path,
+        pf: &scoring::PerFunctionCrap,
+        fc: &fallow_types::extract::FunctionComplexity,
+        cyclomatic: u16,
+    ) {
+        let (Some(functions), Some(reason)) = (self.functions.as_mut(), pf.unmatched) else {
+            return;
+        };
+        functions.push((
+            fallow_output::CrapUnmatchedFunction {
+                path: path.to_path_buf(),
+                name: fc.name.clone(),
+                line: pf.line,
+                col: pf.col,
+                cyclomatic,
+                estimated_crap: pf.crap,
+                reason,
+            },
+            fc.line_count,
+        ));
+    }
+
+    /// Whether the function gets no CRAP score at all: `measured` is active
+    /// and the coverage map does not match the function.
+    const fn skips(&self, pf: &scoring::PerFunctionCrap) -> bool {
+        self.measured_only && pf.unmatched.is_some()
+    }
 }
 
 type ComplexityByPosition<'a> = rustc_hash::FxHashMap<
@@ -348,21 +421,50 @@ fn process_crap_findings_for_path(input: CrapPathProcessingInput<'_, '_, '_>) {
             continue;
         };
         let relative = path.strip_prefix(merge.config_root).unwrap_or(path);
-        let (applied_thresholds, matched_overrides) =
-            merge.threshold_resolver.resolve(relative, &fc.name);
+        let (applied_thresholds, matched_overrides, comment) = merge
+            .threshold_resolver
+            .resolve_unit(relative, &fc.name, pf.line);
         let suppressed = crap_is_suppressed(path, pf, &maps.suppressions_by_path);
+        let unit = CrapFunctionContext {
+            path,
+            function: &fc.name,
+            line: pf.line,
+            col: pf.col,
+            suppressed,
+        };
+        if merge.unmatched.skips(pf) {
+            record_skipped_crap_unit(
+                merge,
+                unit,
+                fc,
+                &matched_overrides,
+                (applied_thresholds, comment),
+            );
+            if pf.crap >= applied_thresholds.effective.max_crap && !suppressed {
+                let cyclomatic = merge.threshold_resolver.gate_cyclomatic(fc);
+                merge.unmatched.record(path, pf, fc, cyclomatic);
+            }
+            continue;
+        }
+        if let Some(comment) = comment {
+            merge.threshold_state_tracker.record_inline_crap(
+                unit,
+                (
+                    merge.threshold_resolver.gate_cyclomatic(fc),
+                    fc.cognitive,
+                    Some(pf.crap),
+                ),
+                comment,
+                merge.threshold_resolver.global,
+                applied_thresholds.effective,
+            );
+        }
         // Recorded before the guards, not behind them: `record_crap` is what
         // registers the entry as matched, so skipping it for a suppressed or
         // below-threshold unit turns a glob that did match into a `no_match`
         // row (issue #2163).
         merge.threshold_state_tracker.record_crap(
-            CrapFunctionContext {
-                path,
-                function: &fc.name,
-                line: pf.line,
-                col: pf.col,
-                suppressed,
-            },
+            unit,
             MeasuredThresholdMetrics {
                 cyclomatic: merge.threshold_resolver.gate_cyclomatic(fc),
                 cognitive: fc.cognitive,
@@ -375,6 +477,8 @@ fn process_crap_findings_for_path(input: CrapPathProcessingInput<'_, '_, '_>) {
         if pf.crap < applied_thresholds.effective.max_crap || suppressed {
             continue;
         }
+        let cyclomatic = merge.threshold_resolver.gate_cyclomatic(fc);
+        merge.unmatched.record(path, pf, fc, cyclomatic);
 
         if let Some(&idx) = maps
             .finding_index
@@ -538,8 +642,28 @@ pub(super) fn record_template_crap_override_rows(input: &mut CrapFindingMergeInp
             if !fallow_types::extract::is_synthetic_template_unit(&fc.name) {
                 continue;
             }
-            let (applied_thresholds, matched_overrides) =
-                input.threshold_resolver.resolve(relative, &fc.name);
+            let (applied_thresholds, matched_overrides, comment) = input
+                .threshold_resolver
+                .resolve_unit(relative, &fc.name, fc.line);
+            if let Some(comment) = comment {
+                input.threshold_state_tracker.record_inline_crap(
+                    CrapFunctionContext {
+                        path,
+                        function: &fc.name,
+                        line: fc.line,
+                        col: fc.col,
+                        suppressed: false,
+                    },
+                    (
+                        input.threshold_resolver.gate_cyclomatic(fc),
+                        fc.cognitive,
+                        None,
+                    ),
+                    comment,
+                    input.threshold_resolver.global,
+                    applied_thresholds.effective,
+                );
+            }
             input.threshold_state_tracker.record_crap_not_applicable(
                 CrapFunctionContext {
                     path,
@@ -556,6 +680,38 @@ pub(super) fn record_template_crap_override_rows(input: &mut CrapFindingMergeInp
     }
 }
 
+/// Record the threshold state of a unit that gets no CRAP score, because
+/// `measured` is active and the coverage map does not match it. The estimate
+/// must not mark a `maxCrap` override as insufficient, so the unit records the
+/// CRAP dimension as not applicable, the same as a template unit.
+fn record_skipped_crap_unit(
+    merge: &mut CrapFindingMergeInput<'_>,
+    unit: CrapFunctionContext<'_>,
+    fc: &fallow_types::extract::FunctionComplexity,
+    matched_overrides: &[super::threshold_overrides::ThresholdOverrideMatch<'_>],
+    (applied_thresholds, comment): (
+        AppliedHealthThresholds,
+        Option<&super::threshold_overrides::CompiledInlineOverride>,
+    ),
+) {
+    let cyclomatic = merge.threshold_resolver.gate_cyclomatic(fc);
+    if let Some(comment) = comment {
+        merge.threshold_state_tracker.record_inline_crap(
+            unit,
+            (cyclomatic, fc.cognitive, None),
+            comment,
+            merge.threshold_resolver.global,
+            applied_thresholds.effective,
+        );
+    }
+    merge.threshold_state_tracker.record_crap_not_applicable(
+        unit,
+        (cyclomatic, fc.cognitive),
+        matched_overrides,
+        applied_thresholds.effective,
+    );
+}
+
 fn crap_path_in_scope(path: &std::path::Path, input: &CrapFindingMergeInput<'_>) -> bool {
     let relative = path.strip_prefix(input.config_root).unwrap_or(path);
     if input.ignore_set.is_match(relative) {
@@ -567,7 +723,7 @@ fn crap_path_in_scope(path: &std::path::Path, input: &CrapFindingMergeInput<'_>)
         return false;
     }
     if let Some(ws) = input.ws_roots
-        && !ws.iter().any(|r| path.starts_with(r))
+        && !ws.contains(path)
     {
         return false;
     }
@@ -583,7 +739,7 @@ fn crap_is_suppressed(
     >,
 ) -> bool {
     suppressions_by_path.get(path).is_some_and(|sups| {
-        crate::suppress::is_suppressed(sups, pf.line, crate::suppress::IssueKind::Complexity)
+        crate::suppress::is_suppressed(sups, pf.line, crate::suppress::Rule::HighCrapScore)
     })
 }
 
@@ -603,9 +759,10 @@ fn merge_existing_crap_finding(
     let exceeds_cyclomatic = finding.exceeded.includes_cyclomatic();
     let exceeds_cognitive = finding.exceeded.includes_cognitive();
     finding.exceeded = ExceededThreshold::from_bools(exceeds_cyclomatic, exceeds_cognitive, true);
-    if applied_thresholds.override_index.is_some() {
+    if applied_thresholds.is_overridden() {
         finding.effective_thresholds = Some(applied_thresholds.effective);
         finding.threshold_source = Some(fallow_output::ThresholdSource::Override);
+        finding.override_comment_line = applied_thresholds.comment_line;
     }
     finding.severity = compute_finding_severity(
         finding.cognitive,
@@ -662,12 +819,13 @@ fn new_crap_finding(args: NewCrapFindingInput<'_, '_>) -> ComplexityViolation {
         contributions: contributions_for(args.merge.complexity_breakdown, args.fc, policy),
         effective_thresholds: args
             .applied_thresholds
-            .override_index
-            .map(|_| args.applied_thresholds.effective),
+            .is_overridden()
+            .then_some(args.applied_thresholds.effective),
         threshold_source: args
             .applied_thresholds
-            .override_index
-            .map(|_| fallow_output::ThresholdSource::Override),
+            .is_overridden()
+            .then_some(fallow_output::ThresholdSource::Override),
+        override_comment_line: args.applied_thresholds.comment_line,
         max_file_lines: None,
     }
 }

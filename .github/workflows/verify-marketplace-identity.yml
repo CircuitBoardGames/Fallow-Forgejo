@@ -12,8 +12,22 @@ on:
 permissions: {}
 
 jobs:
+  # The `release` environment has no required reviewers. This job is the
+  # maintainer review for the jobs of this workflow that use it.
+  release-approval:
+    name: Approve run
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    environment: release-approval
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Record the approved commit
+        run: echo "Approved commit ${GITHUB_SHA}" >> "$GITHUB_STEP_SUMMARY"
+
   profile:
     name: Read Marketplace app profile
+    needs: release-approval
     if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
     environment: release
     runs-on: ubuntu-26.04
@@ -35,7 +49,7 @@ jobs:
             .github/publishers/marketplace
           sparse-checkout-cone-mode: false
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '26'
           package-manager-cache: false
@@ -48,7 +62,7 @@ jobs:
         run: npm ci --prefix .github/publishers/marketplace --ignore-scripts --no-audit --no-fund
 
       - name: Authenticate configured app with Microsoft Entra
-        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3
+        uses: azure/login@dd104cccd42cbd608de2c6d3d0c5822097a29b4e # v3
         with:
           client-id: ${{ vars.VSCE_AZURE_CLIENT_ID }}
           tenant-id: ${{ vars.VSCE_AZURE_TENANT_ID }}

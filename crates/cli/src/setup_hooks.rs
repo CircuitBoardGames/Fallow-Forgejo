@@ -1,103 +1,48 @@
-//! `fallow setup-hooks`: generate or remove the Claude Code and Codex
-//! PreToolUse gate files for this repo. For Codex it also maintains a routing
-//! block in `AGENTS.md`.
-//!
-//! Both harnesses run the same gate script. Claude Code reads the handler from
-//! `.claude/settings.json`, and Codex reads it from `.codex/hooks.json`.
-//!
-//! The gate intercepts the agent's Bash tool when the command is `git commit`
-//! or `git push`, runs `fallow audit --format json --quiet --explain`, and
-//! blocks only on `verdict: "fail"`. The audit JSON is written to stderr so
-//! the agent can read `_meta.docs` links and `actions`, fix the findings,
-//! and retry.
-//!
-//! `fallow setup-hooks` itself is deprecated (removed in the next major);
-//! the engine stays because `fallow hooks install --target agent` and
-//! `fallow agent install` run through it. For the *git pre-commit* hook
-//! scaffolder, see `fallow hooks install --target git`. The two targets write
-//! to different surfaces: Git hooks write into `.git/hooks/` or `.husky/`, and
-//! agent hooks write into `.claude/` / `AGENTS.md`.
+//! Install and remove the commit and push gates for Claude Code, Codex
+//! and Grok Build (formerly Cursor). Codex also owns a routing block in
+//! `AGENTS.md`. All three gates use the same shell command parser.
 
-use std::io::{ErrorKind, Write};
+#[path = "setup_hooks_grok.rs"]
+mod grok;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use serde::Serialize;
-
 #[path = "setup_hooks_symlink_guard.rs"]
 pub mod symlink_guard;
-pub use symlink_guard::{execute_agent_hooks, symlinked_component, symlinked_hook_target};
+pub use symlink_guard::{execute_agent_hooks, symlinked_hook_target};
 
 #[path = "setup_hooks_gitignore.rs"]
 mod gitignore;
+use crate::report::sink::outln;
+use crate::state_file::{read_optional_text, read_optional_text_in_root as read_in_root};
 pub use gitignore::ensure_gitignore_entry;
 use gitignore::gitignore_needs_entry;
 
-/// Agent target for generated hook artifacts.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
-pub enum HookAgentArg {
-    /// Claude Code: project-level `.claude/settings.json` + hook script.
-    Claude,
-    /// Codex: `.codex/hooks.json` PreToolUse gate + hook script, plus a
-    /// routing block in `AGENTS.md`.
-    Codex,
-}
+#[path = "setup_hooks_options.rs"]
+mod options;
+pub use options::{HookAgentArg, SetupHooksFlags, SetupHooksOptions};
 
-/// CLI options for `fallow setup-hooks`.
-pub struct SetupHooksOptions<'a> {
-    pub root: &'a Path,
-    pub agent: Option<HookAgentArg>,
-    pub dry_run: bool,
-    pub force: bool,
-    pub user: bool,
-    /// Home directory for `--user` targets; `None` reads `$HOME`.
-    pub home: Option<&'a Path>,
-    pub gitignore_claude: bool,
-    pub uninstall: bool,
-}
+#[path = "setup_hooks_status.rs"]
+mod status;
+use status::{HookInspection, gate_hook_status, render_hooks_status_json};
+pub use status::{HookSurfaceStatus, HooksStatusReport, grok_status};
 
-impl SetupHooksOptions<'_> {
-    /// Base directory for harness files: the home directory under `--user`,
-    /// otherwise the project root.
-    fn scope_base(&self) -> Result<PathBuf, String> {
-        if !self.user {
-            return Ok(self.root.to_path_buf());
-        }
-        // A unit test that falls back to `$HOME` writes into the real home
-        // directory of the developer.
-        #[cfg(test)]
-        assert!(
-            self.home.is_some(),
-            "user scope in a unit test: pass an explicit home"
-        );
-        self.home
-            .map(Path::to_path_buf)
-            .or_else(home_dir)
-            .ok_or_else(|| {
-                "Cannot resolve user home directory; unset --user or set $HOME.".to_string()
-            })
-    }
-}
-
-/// Template content of `.claude/hooks/fallow-gate.sh`. Contains the
-/// `@@FALLOW_INSTALLER_VERSION@@` placeholder; use [`rendered_gate_script`] to
-/// obtain the install-ready bytes.
-pub const FALLOW_GATE_SCRIPT: &str = include_str!("setup_hooks/fallow-gate.sh");
-
-/// Marker substituted at install time by [`rendered_gate_script`]. Follows the
-/// autotools `@@NAME@@` convention: grep-friendly, bash-safe, unambiguously
-/// "already rendered" when read in an installed script.
-const INSTALLER_VERSION_PLACEHOLDER: &str = "@@FALLOW_INSTALLER_VERSION@@";
-
-/// Render the gate script with install-time substitutions applied. Stamps the
-/// fallow version that invoked `setup-hooks` into a header comment for
-/// forensics; the enforced `FALLOW_GATE_MIN_VERSION` default stays hand-bumped
-/// by maintainers when a correctness-affecting filtering fix lands, and is
-/// intentionally NOT substituted here.
-#[must_use]
-pub fn rendered_gate_script() -> String {
-    FALLOW_GATE_SCRIPT.replace(INSTALLER_VERSION_PLACEHOLDER, env!("CARGO_PKG_VERSION"))
-}
+#[path = "setup_hooks_render.rs"]
+mod render;
+#[path = "setup_hooks_script.rs"]
+mod script;
+#[path = "user_launcher.rs"]
+pub mod user_launcher;
+use render::posix_single_quote;
+#[cfg(test)]
+pub use render::{
+    FALLOW_GATE_SCRIPT, render_gate_script, render_local_only_gate_script, rendered_gate_script,
+};
+pub use render::{
+    GateScope, is_generated_gate_script, is_local_only_gate_script, is_strict_gate_script,
+    is_unmodified_gate_script, is_user_scope_gate_script, render_event_script,
+};
+pub use script::{local_only_choice, strict_choice};
 
 /// Static content of `.claude/settings.json` when no prior file exists.
 pub const CLAUDE_SETTINGS_DEFAULT: &str = include_str!("setup_hooks/settings.json");
@@ -107,122 +52,104 @@ pub const AGENTS_BLOCK_START: &str = "<!-- fallow:setup-hooks:start -->";
 /// Managed-block end marker for the AGENTS.md routing block.
 pub const AGENTS_BLOCK_END: &str = "<!-- fallow:setup-hooks:end -->";
 
-/// Prose body of the managed block that `fallow setup-hooks` maintains in
-/// `AGENTS.md`. The block routes agents to fallow; the PreToolUse hooks do
-/// the enforcement. The `start` and `end` markers bracket the full body (this
-/// prose plus the task-to-command matrix appended by `agents_block_body`) so
-/// re-runs replace it in place rather than appending duplicates.
-pub const AGENTS_BLOCK_BODY: &str = "## Fallow checks
-
-Use fallow for code-quality, cleanup, and setup tasks in this repository. Fallow checks the changed code before each `git commit` and `git push`. In Claude Code and Codex, a PreToolUse hook from `fallow agent install` runs this check and blocks the command when the verdict is `fail`. Other agents run the check themselves: `fallow audit --format json --quiet --explain --gate-marker agent`. If the verdict is `fail`, fix the reported findings before you try again. A JSON runtime error such as `{ \"error\": true, ... }` does not block.
-
-Audit defaults to `gate=new-only`: only findings introduced by the current changeset affect the verdict. Inherited findings on touched files are reported under `attribution` and annotated with `introduced: false`, but do not block the commit. Set `[audit] gate = \"all\"` in `fallow.toml` to gate every finding in changed files.
-
-For non-skill agents, treat the task map below as the local onboarding source: run the listed fallow command before destructive edits, before commits, and before pull request handoff.
-";
-
-/// Full managed-block body: the gate prose plus the agent task-to-command
-/// matrix, rendered from the single `crate::task_matrix::TASK_MATRIX` slice so
-/// it stays in sync with the `init --agents` template, the schema manifest,
-/// and the generated SKILL.md section. The matrix refreshes on every reinstall
-/// because `upsert_managed_block` replaces the whole block wholesale.
-fn agents_block_body() -> String {
-    format!(
-        "{AGENTS_BLOCK_BODY}\n## Fallow task map\n\n{}",
-        crate::task_matrix::render_task_matrix_markdown()
-    )
-}
+// The managed block that `fallow setup hooks install --target agent` maintains in `AGENTS.md`
+// states the gate and points to the `fallow` skill; the PreToolUse hooks do
+// the enforcement. `AGENTS.md` loads in every session, so the task map stays
+// in the skill, which loads only on demand. The `start` and `end` markers
+// bracket the body so that a re-run replaces it in place and does not append
+// a duplicate.
+#[path = "setup_hooks_agents_block.rs"]
+mod agents_block;
+use agents_block::refresh_agents_block;
+pub use agents_block::{
+    CLAUDE_GATE_DIR, CODEX_GATE_DIR, GROK_GATE_DIR, agents_block_body, agents_block_strict,
+};
 
 /// Marker embedded in generated hook scripts so uninstall (and upgrades)
 /// can recognize a previously-generated file and remove it without `--force`.
 const HOOK_SCRIPT_MARKER: &str = "# Generated by fallow setup-hooks.";
+/// The handler runs only the gate script of the install root,
+/// `$CLAUDE_PROJECT_DIR`, never a script that a directory below it supplies.
 /// The gate script and `fallow audit` resolve paths from the cwd, and a Claude
 /// session can work in a package directory below the install root. The handler
-/// walks up to the nearest directory that holds the gate script and runs it
-/// there. The walk stops at the first `.git` entry, so a nested worktree does
-/// not reach the gate of the checkout around it. When no script is found, the
-/// handler runs the script under `$CLAUDE_PROJECT_DIR` from the cwd, which was
-/// the only behavior before.
-const PROJECT_FALLOW_HANDLER_COMMAND: &str = "d=\"$(pwd)\"; until [ -f \"$d/.claude/hooks/fallow-gate.sh\" ] || [ -e \"$d/.git\" ] || [ \"$d\" = / ]; do d=\"$(dirname \"$d\")\"; done; if [ -f \"$d/.claude/hooks/fallow-gate.sh\" ]; then cd \"$d\" && exec ./.claude/hooks/fallow-gate.sh; fi; exec \"$CLAUDE_PROJECT_DIR\"/.claude/hooks/fallow-gate.sh";
+/// walks up from the cwd and checks for a `.git` entry before it reaches the
+/// install root. When it reaches the install root, it runs the script there.
+/// When a nested worktree or repository comes first, it runs the same script
+/// from the cwd, so the gate audits that tree.
+const PROJECT_FALLOW_HANDLER_COMMAND: &str = "r=\"$(cd -P \"$CLAUDE_PROJECT_DIR\" 2>/dev/null && pwd -P)\" || exit 0; d=\"$(pwd -P)\"; until [ \"$d\" = \"$r\" ] || [ -e \"$d/.git\" ] || [ \"$d\" = / ]; do d=\"$(dirname \"$d\")\"; done; if [ \"$d\" = \"$r\" ]; then cd -P \"$r\"; fi; exec \"$r/.claude/hooks/fallow-gate.sh\"";
 const USER_FALLOW_HANDLER_COMMAND: &str = "\"$HOME\"/.claude/hooks/fallow-gate.sh";
-const FALLOW_GATE_POSIX_SUFFIX: &str = "/.claude/hooks/fallow-gate.sh";
-const FALLOW_GATE_WINDOWS_SUFFIX: &str = "\\.claude\\hooks\\fallow-gate.sh";
-const CLAUDE_HOOK_MATCHER: &str = "Bash";
+/// The Claude Code tools that take a shell command. Claude Code versions before
+/// 2.1.314 do not run a `Bash` hook for a command of the `Monitor` tool.
+const CLAUDE_HOOK_MATCHER: &str = "Bash|Monitor";
 
-/// Codex runs hook commands from the session cwd and sets no project-dir
-/// variable. The project handler walks up to the nearest directory that holds
-/// the gate script, which is the install root: the gate script and `fallow
-/// audit` both resolve paths from the cwd. The install root is not always the
-/// git root (`--root packages/app`), and Codex does not block on exit 127, so
-/// a handler that cannot find the script would let every commit through. The
-/// walk stops at the first `.git` entry, the same as the Claude handler.
-const CODEX_PROJECT_HANDLER_COMMAND: &str = "d=\"$(pwd)\"; until [ -f \"$d/.codex/hooks/fallow-gate.sh\" ] || [ -e \"$d/.git\" ] || [ \"$d\" = / ]; do d=\"$(dirname \"$d\")\"; done; if [ -f \"$d/.codex/hooks/fallow-gate.sh\" ]; then cd \"$d\" && exec ./.codex/hooks/fallow-gate.sh; fi; exit 0";
+/// Codex runs hook commands from the session cwd and sets no project-dir variable. The
+/// project handler finds the install root at run time: the git top level of the cwd, from
+/// `git rev-parse --show-cdup` (git does not use a bare repository that it finds on its
+/// own), plus the path of the install root below it, which the install writes. Outside a
+/// git work tree the top level is the cwd. The handler runs only the gate script of that
+/// root, from that root, because the gate script and `fallow audit` resolve paths from the
+/// cwd. It exits 0 without a gate when the top level is inside another git work tree (not
+/// `$HOME`; only a linked worktree in `git worktree list` of the outer repository keeps
+/// its gate, a submodule does not), when no script is there, or when the walk from the
+/// cwd finds a `.git` entry before the install root.
+fn codex_project_handler_command(install_rel: &Path) -> String {
+    format!(
+        "c=\"$(git -c safe.bareRepository=explicit rev-parse --show-cdup 2>/dev/null)\" || c=; t=\"$(cd -P \"./$c\" 2>/dev/null && pwd -P)\" || exit 0; o=\"$(cd -P \"$t/..\" 2>/dev/null && c=\"$(git -c safe.bareRepository=explicit rev-parse --show-cdup 2>/dev/null)\" && cd -P \"./$c\" 2>/dev/null && pwd -P)\" && [ \"$o\" != \"$(cd -P \"$HOME\" 2>/dev/null && pwd -P)\" ] && ! git -c safe.bareRepository=explicit -C \"$o\" worktree list --porcelain 2>/dev/null | {{ w=; while IFS= read -r l; do case \"$l\" in \"worktree \"*) [ \"$(cd -P \"${{l#worktree }}\" 2>/dev/null && pwd -P)\" = \"$t\" ] && w=1;; esac; done; [ -n \"$w\" ]; }} && exit 0; r=\"$(cd -P \"$t\"/{} 2>/dev/null && pwd -P)\" || exit 0; [ -f \"$r/.codex/hooks/fallow-gate.sh\" ] || exit 0; d=\"$(pwd -P)\"; until [ \"$d\" = \"$r\" ] || [ -e \"$d/.git\" ] || [ \"$d\" = / ]; do d=\"$(dirname \"$d\")\"; done; [ \"$d\" = \"$r\" ] || exit 0; cd -P \"$r\" && exec \"$r/.codex/hooks/fallow-gate.sh\"",
+        posix_single_quote(&install_rel.to_string_lossy().replace('\\', "/"))
+    )
+}
+
+/// The path of the install root below the git top level that holds it, or
+/// `.` when the root is the top level or is not in a git work tree.
+fn install_root_below_git_top(root: &Path) -> PathBuf {
+    let canonical = dunce::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    crate::base_worktree::git_toplevel(root)
+        .and_then(|top| canonical.strip_prefix(top).ok().map(Path::to_path_buf))
+        .filter(|rel| !rel.as_os_str().is_empty())
+        .unwrap_or_else(|| PathBuf::from("."))
+}
 /// The user-scope script lives in `$HOME`, so there is no marker to walk up
 /// to. `--show-cdup` prints the relative path up to the git root (empty at the
 /// root, and empty outside a git repository, where the handler stays in the cwd).
-const CODEX_USER_HANDLER_COMMAND: &str =
+/// Git does not use a bare repository that it finds on its own, so a directory
+/// of the session tree cannot move the handler to another work tree.
+const CODEX_USER_HANDLER_COMMAND: &str = "cd -P \"./$(git -c safe.bareRepository=explicit rev-parse --show-cdup 2>/dev/null)\" && \"$HOME\"/.codex/hooks/fallow-gate.sh";
+/// The user-scope handler of earlier fallow versions.
+const LEGACY_CODEX_USER_HANDLER_COMMAND: &str =
     "cd \"./$(git rev-parse --show-cdup 2>/dev/null)\" && \"$HOME\"/.codex/hooks/fallow-gate.sh";
-const CODEX_GATE_POSIX_SUFFIX: &str = "/.codex/hooks/fallow-gate.sh";
-const CODEX_GATE_WINDOWS_SUFFIX: &str = "\\.codex\\hooks\\fallow-gate.sh";
 /// Codex matchers are regular expressions; anchor so only the Bash tool runs
 /// the gate.
 const CODEX_HOOK_MATCHER: &str = "^Bash$";
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Mode {
-    Install,
-    Uninstall,
+pub use fallow_output::SetupMode as Mode;
+
+#[cfg(test)]
+fn run_setup_hooks(opts: &SetupHooksOptions<'_>) -> ExitCode {
+    run_setup_hooks_with_label(opts, "fallow setup hooks install --target agent")
 }
 
-impl Mode {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Install => "install",
-            Self::Uninstall => "uninstall",
-        }
-    }
-}
-
-/// Entry point for the `fallow setup-hooks` subcommand.
-pub fn run_setup_hooks(opts: &SetupHooksOptions<'_>) -> ExitCode {
-    run_setup_hooks_with_label(opts, "fallow setup-hooks")
-}
-
-/// Entry point used by the `fallow hooks ... --target agent` namespace while
-/// reusing the same installation engine and summary renderer.
-pub fn run_setup_hooks_with_label(opts: &SetupHooksOptions<'_>, command_label: &str) -> ExitCode {
-    let mode = if opts.uninstall {
+/// Entry point used by tests and human callers of the agent hook engine.
+#[cfg(test)]
+fn run_setup_hooks_with_label(opts: &SetupHooksOptions<'_>, command_label: &str) -> ExitCode {
+    let mode = if opts.flags.contains(SetupHooksFlags::UNINSTALL) {
         Mode::Uninstall
     } else {
         Mode::Install
     };
-
-    let plan = match Plan::resolve(opts, mode) {
-        Ok(plan) => plan,
-        Err(msg) => {
-            eprintln!("{msg}");
-            return crate::exit_codes::exit_invalid_input();
+    match execute_agent_hooks(opts, mode) {
+        Ok(Some(report)) => {
+            print_summary(&report, opts, mode, command_label);
+            ExitCode::SUCCESS
         }
-    };
-
-    if plan.is_empty() {
-        eprintln!(
-            "No .claude/, AGENTS.md, or .codex/ found; pass --agent claude or --agent codex to force a target."
-        );
-        return crate::exit_codes::exit_invalid_input();
+        Ok(None) => {
+            errln!("No agent hooks found. Pass --agent claude, --agent codex, or --agent grok.");
+            crate::exit_codes::exit_invalid_input()
+        }
+        Err(msg) => {
+            errln!("{msg}");
+            crate::exit_codes::exit_invalid_input()
+        }
     }
-
-    let report = match plan.execute(opts, mode) {
-        Ok(report) => report,
-        Err(msg) => {
-            eprintln!("{msg}");
-            return crate::exit_codes::exit_invalid_input();
-        }
-    };
-
-    print_summary(&report, opts, mode, command_label);
-    ExitCode::SUCCESS
 }
 
 /// Render read-only status for all supported hook surfaces.
@@ -235,7 +162,7 @@ pub fn run_hooks_status(
     match output {
         fallow_config::OutputFormat::Json => match render_hooks_status_json(&report, json_style) {
             Ok(json) => {
-                crate::report::sink::outln!("{json}");
+                outln!("{json}");
                 ExitCode::SUCCESS
             }
             Err(error) => crate::error::emit_input_error_with_style(
@@ -245,138 +172,90 @@ pub fn run_hooks_status(
             ),
         },
         fallow_config::OutputFormat::Human => {
-            println!("Git hook: {}", describe_status(&report.git));
-            println!("Claude hook: {}", describe_status(&report.claude));
-            println!("Codex hook: {}", describe_status(&report.codex_gate));
-            println!("Codex block: {}", describe_status(&report.codex));
+            outln!("Git hook: {}", describe_status(&report.git));
+            outln!("Claude hook: {}", describe_status(&report.claude));
+            outln!("Grok Build hook: {}", describe_status(&report.grok));
+            outln!("Codex hook: {}", describe_status(&report.codex_gate));
+            outln!("Codex block: {}", describe_status(&report.codex));
             ExitCode::SUCCESS
         }
-        _ => crate::error::emit_input_error("hooks status supports human and json output", output),
+        _ => crate::error::emit_input_error("setup hooks status supports human and json", output),
     }
-}
-
-fn render_hooks_status_json(
-    report: &HooksStatusReport,
-    json_style: crate::json_style::JsonStyle,
-) -> Result<String, serde_json::Error> {
-    json_style.serialize(&serde_json::json!({ "hooks": report }))
 }
 
 #[derive(Debug, Default)]
 struct Plan {
-    claude: Option<ClaudeTargets>,
+    claude: Option<GateTargets>,
+    grok: Option<GateTargets>,
     codex: Option<CodexTargets>,
-}
-
-#[derive(Debug)]
-struct ClaudeTargets {
-    settings_path: PathBuf,
-    script_path: PathBuf,
 }
 
 #[derive(Debug)]
 struct CodexTargets {
     /// `None` under `--user`: the routing block lives in the project only.
     agents_path: Option<PathBuf>,
-    hooks_path: PathBuf,
-    script_path: PathBuf,
-    user: bool,
-}
-
-#[derive(Debug, Serialize)]
-pub struct HooksStatusReport {
-    pub git: HookSurfaceStatus,
-    pub claude: HookSurfaceStatus,
-    /// The `AGENTS.md` routing block.
-    pub codex: HookSurfaceStatus,
-    /// The `.codex/hooks.json` PreToolUse gate and its script.
-    pub codex_gate: HookSurfaceStatus,
-}
-
-#[derive(Debug, Serialize)]
-pub struct HookSurfaceStatus {
-    pub installed: bool,
-    pub managed_block_present: bool,
-    pub user_edited: bool,
-    pub path: String,
-    pub script_version: Option<String>,
-    pub min_version_floor: Option<String>,
+    gate: GateTargets,
 }
 
 pub fn build_hooks_status(root: &Path) -> HooksStatusReport {
-    HooksStatusReport {
-        git: git_hook_status(root),
-        claude: claude_hook_status(root),
-        codex: codex_hook_status(root),
-        codex_gate: codex_gate_status(root),
+    inspect_hooks(root).report
+}
+
+pub fn inspect_hooks(root: &Path) -> HookInspection {
+    let (claude, claude_handler_stale) = claude_hook_status(root);
+    let (codex_gate, codex_handler_stale) = codex_gate_status(root);
+    HookInspection {
+        report: HooksStatusReport {
+            git: git_hook_status(root),
+            claude,
+            codex: codex_hook_status(root),
+            codex_gate,
+            grok: grok_status(root, false),
+        },
+        claude_handler_stale,
+        codex_handler_stale,
     }
 }
 
 fn git_hook_status(root: &Path) -> HookSurfaceStatus {
-    let candidates = [
-        root.join(".husky").join("pre-commit"),
-        root.join(".git").join("hooks").join("pre-commit"),
-    ];
-    let path = candidates
-        .iter()
-        .find(|path| path.exists())
-        .cloned()
-        .unwrap_or_else(|| root.join(".git").join("hooks").join("pre-commit"));
-    let raw = read_optional_text(&path).ok().flatten();
-    let managed = raw
+    let git_hook = crate::init::git_hook_location::git_pre_commit_path(root);
+    let husky = root.join(".husky").join("pre-commit");
+    let path = if husky.exists() { husky } else { git_hook };
+    let raw = read_in_root(root, &path).ok().flatten();
+    let unmodified = raw
         .as_deref()
-        .is_some_and(|text| text.contains(crate::init::GIT_HOOK_MARKER));
+        .is_some_and(|text| crate::init::is_unmodified_managed_git_hook(text.as_bytes()));
     HookSurfaceStatus {
-        installed: managed,
-        managed_block_present: managed,
-        user_edited: raw.is_some() && !managed,
+        installed: unmodified,
+        managed_block_present: unmodified,
+        user_edited: raw.is_some() && !unmodified,
         path: display_rel(root, &path),
         script_version: None,
         min_version_floor: None,
     }
 }
 
-fn claude_hook_status(root: &Path) -> HookSurfaceStatus {
+fn claude_hook_status(root: &Path) -> (HookSurfaceStatus, bool) {
     gate_hook_status(
         root,
         &root.join(".claude").join("settings.json"),
         &root.join(".claude").join("hooks").join("fallow-gate.sh"),
+        PROJECT_FALLOW_HANDLER_COMMAND,
     )
 }
 
-fn codex_gate_status(root: &Path) -> HookSurfaceStatus {
+fn codex_gate_status(root: &Path) -> (HookSurfaceStatus, bool) {
     gate_hook_status(
         root,
         &root.join(".codex").join("hooks.json"),
         &root.join(".codex").join("hooks").join("fallow-gate.sh"),
+        &codex_project_handler_command(&install_root_below_git_top(root)),
     )
-}
-
-/// Status of a script-backed PreToolUse gate: a handler in the harness hook
-/// config plus the generated gate script.
-fn gate_hook_status(root: &Path, settings_path: &Path, script_path: &Path) -> HookSurfaceStatus {
-    let settings_has_handler = read_optional_text(settings_path)
-        .ok()
-        .flatten()
-        .as_deref()
-        .is_some_and(settings_has_fallow_handler);
-    let script = read_optional_text(script_path).ok().flatten();
-    let script_managed = script
-        .as_deref()
-        .is_some_and(|text| text.contains(HOOK_SCRIPT_MARKER));
-    HookSurfaceStatus {
-        installed: settings_has_handler && script_managed,
-        managed_block_present: settings_has_handler,
-        user_edited: script.is_some() && !script_managed,
-        path: display_rel(root, script_path),
-        script_version: script.as_deref().and_then(extract_installer_version),
-        min_version_floor: script.as_deref().and_then(extract_min_version_floor),
-    }
 }
 
 fn codex_hook_status(root: &Path) -> HookSurfaceStatus {
     let path = root.join("AGENTS.md");
-    let raw = read_optional_text(&path).ok().flatten();
+    let raw = read_in_root(root, &path).ok().flatten();
     let has_start = raw
         .as_deref()
         .is_some_and(|text| text.contains(AGENTS_BLOCK_START));
@@ -441,15 +320,19 @@ fn describe_status(status: &HookSurfaceStatus) -> String {
 
 impl Plan {
     fn resolve(opts: &SetupHooksOptions<'_>, mode: Mode) -> Result<Self, String> {
-        let (want_claude, want_codex) = match opts.agent {
-            Some(HookAgentArg::Claude) => (true, false),
-            Some(HookAgentArg::Codex) => (false, true),
+        let (want_claude, want_codex, want_grok) = match opts.agent {
+            Some(HookAgentArg::Claude) => (true, false, false),
+            Some(HookAgentArg::Codex) => (false, true, false),
+            Some(HookAgentArg::Grok) => (false, false, true),
             None => auto_detect(opts.root, mode),
         };
 
         let mut plan = Self::default();
         if want_claude {
-            plan.claude = Some(ClaudeTargets::resolve(opts)?);
+            plan.claude = Some(GateTargets::resolve(opts, HookAgentArg::Claude)?);
+        }
+        if want_grok {
+            plan.grok = Some(GateTargets::resolve(opts, HookAgentArg::Grok)?);
         }
         if want_codex {
             plan.codex = Some(CodexTargets::resolve(opts)?);
@@ -458,20 +341,61 @@ impl Plan {
     }
 
     fn is_empty(&self) -> bool {
-        self.claude.is_none() && self.codex.is_none()
+        self.claude.is_none() && self.codex.is_none() && self.grok.is_none()
     }
 
     fn execute(&self, opts: &SetupHooksOptions<'_>, mode: Mode) -> Result<Report, String> {
         self.refuse_symlinks(opts, mode)?;
+        // Validate every detected gate before a malformed config can leave
+        // another harness partially installed or removed.
+        let count = usize::from(self.claude.is_some())
+            + usize::from(self.codex.is_some())
+            + usize::from(self.grok.is_some());
+        if count > 1 && !opts.flags.contains(SetupHooksFlags::DRY_RUN) {
+            let preview = SetupHooksOptions {
+                flags: opts.flags.with(SetupHooksFlags::DRY_RUN),
+                ..opts.clone()
+            };
+            self.apply(&preview, mode)?;
+        }
+        self.apply(opts, mode)
+    }
+
+    fn apply(&self, opts: &SetupHooksOptions<'_>, mode: Mode) -> Result<Report, String> {
         let mut report = Report::default();
         if let Some(claude) = &self.claude {
             report.claude = Some(claude.execute(opts, mode)?);
         }
-        if let Some(codex) = &self.codex {
-            report.codex = Some(codex.execute(opts, mode)?);
+        if let Some(grok) = &self.grok {
+            report.grok = Some(grok.execute(opts, mode)?);
         }
-        if mode == Mode::Install && self.claude.is_some() && opts.gitignore_claude {
-            let added = if opts.dry_run {
+        // A dry run writes no gate script, so the block takes the strict
+        // choice of this run for each gate of the plan.
+        let mut rewritten = Vec::new();
+        if opts.flags.contains(SetupHooksFlags::DRY_RUN) {
+            if self.claude.is_some() {
+                rewritten.push(CLAUDE_GATE_DIR);
+            }
+            if self.grok.is_some() {
+                rewritten.push(GROK_GATE_DIR);
+            }
+            if self.codex.is_some() {
+                rewritten.push(CODEX_GATE_DIR);
+            }
+        }
+        if let Some(codex) = &self.codex {
+            report.codex = Some(codex.execute(opts, mode, &rewritten)?);
+        } else if (self.claude.is_some() || self.grok.is_some())
+            && mode == Mode::Install
+            && !opts.flags.contains(SetupHooksFlags::USER)
+        {
+            report.agents_block = refresh_agents_block(opts, &rewritten)?;
+        }
+        if mode == Mode::Install
+            && self.claude.is_some()
+            && opts.flags.contains(SetupHooksFlags::GITIGNORE_CLAUDE)
+        {
+            let added = if opts.flags.contains(SetupHooksFlags::DRY_RUN) {
                 gitignore_needs_entry(opts.root, ".claude/")
                     .map_err(|e| format!("Failed to read .gitignore: {e}"))?
             } else {
@@ -486,78 +410,60 @@ impl Plan {
 
 /// Detect which surfaces are present in `root`.
 ///
-/// During install, falls back to Claude when neither surface is present so
+/// During install, falls back to Claude when no surface is present so
 /// the tool always produces a useful default. During uninstall, returns the
 /// actual state so we can report "no artifacts present" cleanly rather than
 /// creating scaffolding we'd immediately try to remove.
-fn auto_detect(root: &Path, mode: Mode) -> (bool, bool) {
+fn auto_detect(root: &Path, mode: Mode) -> (bool, bool, bool) {
+    let has_grok = root.join(".grok").is_dir() || root.join(GROK_GATE_DIR).is_dir();
     let has_claude = root.join(".claude").is_dir();
-    // `AGENTS.md` is not a Codex signal: Cursor and fallow also write it, the
+    // `AGENTS.md` is not a Codex signal: Grok Build and fallow also write it, the
     // same rule as `agent_install::hosts`.
     // Uninstall still finds a block that an older fallow wrote without a
     // `.codex/` directory.
     let has_codex = root.join(".codex").is_dir()
         || (mode == Mode::Uninstall
-            && std::fs::read_to_string(root.join("AGENTS.md"))
+            && fallow_io::read_guard::read_regular_text(root.join("AGENTS.md"))
                 .is_ok_and(|text| find_managed_block_bounds(&text).is_some()));
     match mode {
-        Mode::Install if !has_claude && !has_codex => (true, false),
-        _ => (has_claude, has_codex),
-    }
-}
-
-impl ClaudeTargets {
-    fn resolve(opts: &SetupHooksOptions<'_>) -> Result<Self, String> {
-        let base = opts.scope_base()?;
-        Ok(Self {
-            settings_path: base.join(".claude").join("settings.json"),
-            script_path: base.join(".claude").join("hooks").join("fallow-gate.sh"),
-        })
-    }
-
-    fn execute(&self, opts: &SetupHooksOptions<'_>, mode: Mode) -> Result<GateReport, String> {
-        let files = GateFiles {
-            settings_path: &self.settings_path,
-            script_path: &self.script_path,
-            matcher: CLAUDE_HOOK_MATCHER,
-            delete_emptied_config: false,
-            remove_emptied_script_dir: false,
-        };
-        match mode {
-            Mode::Install => files.install(&desired_claude_settings(opts.user)?, opts),
-            Mode::Uninstall => files.uninstall(opts),
-        }
+        Mode::Install if !has_claude && !has_codex && !has_grok => (true, false, false),
+        _ => (has_claude, has_codex, has_grok),
     }
 }
 
 impl CodexTargets {
     fn resolve(opts: &SetupHooksOptions<'_>) -> Result<Self, String> {
-        let base = opts.scope_base()?;
         Ok(Self {
-            agents_path: (!opts.user).then(|| opts.root.join("AGENTS.md")),
-            hooks_path: base.join(".codex").join("hooks.json"),
-            script_path: base.join(".codex").join("hooks").join("fallow-gate.sh"),
-            user: opts.user,
+            agents_path: (!opts.flags.contains(SetupHooksFlags::USER))
+                .then(|| opts.root.join("AGENTS.md")),
+            gate: GateTargets::resolve(opts, HookAgentArg::Codex)?,
         })
     }
 
-    fn execute(&self, opts: &SetupHooksOptions<'_>, mode: Mode) -> Result<CodexReport, String> {
-        let files = GateFiles {
-            settings_path: &self.hooks_path,
-            script_path: &self.script_path,
-            matcher: CODEX_HOOK_MATCHER,
-            delete_emptied_config: true,
-            remove_emptied_script_dir: true,
-        };
-        let gate = match mode {
-            Mode::Install => files.install(&desired_codex_hooks(self.user), opts)?,
-            Mode::Uninstall => files.uninstall(opts)?,
-        };
+    fn execute(
+        &self,
+        opts: &SetupHooksOptions<'_>,
+        mode: Mode,
+        rewritten: &[&str],
+    ) -> Result<CodexReport, String> {
+        let gate = self.gate.execute(opts, mode)?;
         let agents_block = match &self.agents_path {
             Some(path) => {
                 let outcome = match mode {
-                    Mode::Install => upsert_managed_block(path, opts.dry_run),
-                    Mode::Uninstall => remove_managed_block(path, opts.dry_run),
+                    Mode::Install => {
+                        // The gate scripts are written, so the block reads
+                        // their strict mode.
+                        let strict = agents_block_strict(opts.root, opts.strict, rewritten);
+                        let body = agents_block_body(opts.root, strict);
+                        upsert_managed_block(
+                            path,
+                            &body,
+                            opts.flags.contains(SetupHooksFlags::DRY_RUN),
+                        )
+                    }
+                    Mode::Uninstall => {
+                        remove_managed_block(path, opts.flags.contains(SetupHooksFlags::DRY_RUN))
+                    }
                 }
                 .map_err(|e| format!("Failed to update {}: {e}", path.display()))?;
                 Some(AgentsBlockReport {
@@ -571,92 +477,30 @@ impl CodexTargets {
     }
 }
 
-/// The two files of one script-backed PreToolUse gate. Claude Code and Codex
-/// share this installer, so both run the same gate script and keep user
-/// handlers the same way.
-struct GateFiles<'a> {
-    settings_path: &'a Path,
-    script_path: &'a Path,
-    matcher: &'a str,
-    /// Delete the hook config when uninstall leaves an empty JSON object.
-    delete_emptied_config: bool,
-    /// Remove the script directory when uninstall leaves it empty.
-    remove_emptied_script_dir: bool,
-}
+#[path = "setup_hooks_files.rs"]
+mod files;
+use files::GateTargets;
+pub use files::gate_script_refusal;
 
-impl GateFiles<'_> {
-    fn install(
-        &self,
-        desired: &serde_json::Value,
-        opts: &SetupHooksOptions<'_>,
-    ) -> Result<GateReport, String> {
-        if !opts.dry_run {
-            for parent in [self.settings_path.parent(), self.script_path.parent()]
-                .into_iter()
-                .flatten()
-            {
-                std::fs::create_dir_all(parent)
-                    .map_err(|e| format!("Failed to create {}: {e}", parent.display()))?;
-            }
-        }
-        let settings_outcome = merge_hook_settings(
-            self.settings_path,
-            desired,
-            self.matcher,
-            opts.force,
-            opts.dry_run,
-        )?;
-        let script_outcome = write_executable_script(
-            self.script_path,
-            &rendered_gate_script(),
-            opts.force,
-            opts.dry_run,
-        )?;
-        Ok(self.report(settings_outcome, script_outcome))
-    }
-
-    fn uninstall(&self, opts: &SetupHooksOptions<'_>) -> Result<GateReport, String> {
-        let settings_outcome = uninstall_hook_settings(
-            self.settings_path,
-            self.matcher,
-            self.delete_emptied_config,
-            opts.dry_run,
-        )?;
-        let script_outcome = remove_gate_script(self.script_path, opts.force, opts.dry_run)?;
-        if self.remove_emptied_script_dir
-            && matches!(script_outcome, ScriptOutcome::Removed)
-            && !opts.dry_run
-            && let Some(dir) = self.script_path.parent()
-        {
-            // Fails when the user keeps other files there, which is the intent.
-            let _ = std::fs::remove_dir(dir);
-        }
-        Ok(self.report(settings_outcome, script_outcome))
-    }
-
-    fn report(
-        &self,
-        settings_outcome: SettingsOutcome,
-        script_outcome: ScriptOutcome,
-    ) -> GateReport {
-        GateReport {
-            settings_path: self.settings_path.to_path_buf(),
-            settings_outcome,
-            script_path: self.script_path.to_path_buf(),
-            script_outcome,
-        }
-    }
-}
+#[path = "setup_hooks_settings.rs"]
+mod settings;
+#[cfg(test)]
+use settings::is_owned_fallow_command;
+use settings::{is_fallow_handler, strip_fallow_handlers};
 
 #[derive(Debug, Default)]
 pub struct Report {
     pub claude: Option<GateReport>,
+    pub grok: Option<GateReport>,
     pub codex: Option<CodexReport>,
     /// `Some(true)` when `--gitignore-claude` added `.claude/` to
     /// `.gitignore` (or would add it in a dry run), `Some(false)` when the
     /// entry was already there, `None` when the install did not use
     /// `.gitignore`.
     pub gitignore_claude_added: Option<bool>,
+    /// The existing `AGENTS.md` block that a Claude Code gate install keeps
+    /// in line with the gate. A Codex install reports its block in `codex`.
+    pub agents_block: Option<AgentsBlockReport>,
 }
 
 /// Outcome for the hook config handler and the gate script of one harness.
@@ -702,7 +546,6 @@ pub enum ScriptOutcome {
     Updated,
     Unchanged,
     Removed,
-    UserEditedPreserved,
     NotPresent,
 }
 
@@ -729,89 +572,7 @@ fn merge_claude_settings(
     dry_run: bool,
 ) -> Result<SettingsOutcome, String> {
     let desired = desired_claude_settings(user)?;
-    merge_hook_settings(path, &desired, CLAUDE_HOOK_MATCHER, force, dry_run)
-}
-
-/// Merge the desired gate handler into an existing hook config file
-/// (`.claude/settings.json` or `.codex/hooks.json`), or write the file fresh
-/// if none exists. Preserves unrelated keys, events, and handlers, and avoids
-/// duplicate handlers on repeat runs.
-fn merge_hook_settings(
-    path: &Path,
-    desired: &serde_json::Value,
-    matcher: &str,
-    force: bool,
-    dry_run: bool,
-) -> Result<SettingsOutcome, String> {
-    let existing_raw = match read_optional_text(path) {
-        Ok(contents) => contents,
-        Err(_) if force => None,
-        Err(err) => {
-            return Err(format!(
-                "Failed to read {}: {err}; re-run with --force to overwrite.",
-                path.display()
-            ));
-        }
-    };
-    let (serialized, outcome) =
-        merge_hook_settings_content(path, existing_raw.as_deref(), desired, matcher, force)?;
-
-    if dry_run {
-        return Ok(outcome);
-    }
-
-    if matches!(outcome, SettingsOutcome::Unchanged { .. }) {
-        return Ok(outcome);
-    }
-
-    std::fs::write(path, serialized)
-        .map_err(|e| format!("Failed to write {}: {e}", path.display()))?;
-    Ok(outcome)
-}
-
-/// Compute the serialized settings text and the resulting [`SettingsOutcome`]
-/// from the existing on-disk content (if any) and the desired settings.
-fn merge_hook_settings_content(
-    path: &Path,
-    existing_raw: Option<&str>,
-    desired: &serde_json::Value,
-    matcher: &str,
-    force: bool,
-) -> Result<(String, SettingsOutcome), String> {
-    let Some(raw) = existing_raw.filter(|raw| !raw.trim().is_empty()) else {
-        return Ok((serialize_settings(desired)?, SettingsOutcome::Created));
-    };
-
-    let current: Option<serde_json::Value> = match serde_json::from_str(raw) {
-        Ok(v) => Some(v),
-        Err(e) => {
-            if !force {
-                return Err(format!(
-                    "{} is not valid JSON ({e}); re-run with --force to overwrite.",
-                    path.display()
-                ));
-            }
-            None
-        }
-    };
-    let Some(current) = current else {
-        return Ok((serialize_settings(desired)?, SettingsOutcome::Created));
-    };
-
-    let (value, added, removed, preserved) = merge_settings_value(&current, desired, matcher)?;
-    let serialized = serialize_settings(&value)?;
-    let outcome = if raw == serialized {
-        SettingsOutcome::Unchanged {
-            handlers_preserved: preserved,
-        }
-    } else {
-        SettingsOutcome::Updated {
-            handlers_added: added,
-            handlers_removed: removed,
-            handlers_preserved: preserved,
-        }
-    };
-    Ok((serialized, outcome))
+    files::merge_hook_settings(path, &desired, CLAUDE_HOOK_MATCHER, force, dry_run)
 }
 
 fn serialize_settings(value: &serde_json::Value) -> Result<String, String> {
@@ -855,11 +616,11 @@ const fn fallow_handler_command(user: bool) -> &'static str {
 /// The `.codex/hooks.json` content fallow wants: one anchored Bash matcher
 /// group with the gate handler. Codex accepts the same `hooks.PreToolUse`
 /// shape as Claude Code and blocks the tool call when the script exits 2.
-fn desired_codex_hooks(user: bool) -> serde_json::Value {
+fn desired_codex_hooks(user: bool, root: &Path) -> serde_json::Value {
     let command = if user {
-        CODEX_USER_HANDLER_COMMAND
+        CODEX_USER_HANDLER_COMMAND.to_string()
     } else {
-        CODEX_PROJECT_HANDLER_COMMAND
+        codex_project_handler_command(&install_root_below_git_top(root))
     };
     serde_json::json!({
         "hooks": {
@@ -885,7 +646,6 @@ fn desired_codex_hooks(user: bool) -> serde_json::Value {
 /// deleted instead of rewritten.
 fn uninstall_hook_settings(
     path: &Path,
-    matcher: &str,
     delete_when_empty: bool,
     dry_run: bool,
 ) -> Result<SettingsOutcome, String> {
@@ -899,6 +659,15 @@ fn uninstall_hook_settings(
     }
     let current: serde_json::Value = match serde_json::from_str(&raw) {
         Ok(v) => v,
+        // The caller removes the script after this step. A handler that stays
+        // in the file would then run a script that does not exist. A JSON
+        // escape can hide the name of the script.
+        Err(err) if raw.contains("fallow-gate.sh") || raw.contains("\\u") => {
+            return Err(format!(
+                "{} is not valid JSON ({err}) and can hold the fallow handler. Correct the file, then run the uninstall again.",
+                path.display()
+            ));
+        }
         Err(_) => {
             return Ok(SettingsOutcome::Unchanged {
                 handlers_preserved: 0,
@@ -906,7 +675,7 @@ fn uninstall_hook_settings(
         }
     };
 
-    let (next, removed, preserved) = strip_fallow_handlers(&current, matcher)?;
+    let (next, removed, preserved) = strip_fallow_handlers(&current)?;
     if removed == 0 {
         return Ok(SettingsOutcome::Unchanged {
             handlers_preserved: preserved,
@@ -935,384 +704,6 @@ fn uninstall_hook_settings(
     })
 }
 
-/// Merge desired hook handlers into an existing settings `serde_json::Value`.
-///
-/// Ensures `$schema` sits at position 0, `hooks.PreToolUse` exists as an
-/// array, and the `{"matcher": <matcher>}` group is present. Any pre-existing
-/// fallow handlers (identified by command path ending in `/fallow-gate.sh`)
-/// are replaced by the desired handler so upgrades from earlier fallow
-/// versions do not leave stale or duplicate entries.
-///
-/// Returns the merged value and the tuple `(added, removed, preserved)`
-/// where `preserved` counts handlers in the matcher group that are
-/// NOT owned by fallow (the existing typecheck/lint / user's own handlers).
-fn merge_settings_value(
-    current: &serde_json::Value,
-    desired: &serde_json::Value,
-    matcher: &str,
-) -> Result<(serde_json::Value, usize, usize, usize), String> {
-    let current_obj = current
-        .as_object()
-        .ok_or_else(|| "hook config must be a JSON object".to_string())?
-        .clone();
-    let mut out = rebuild_settings_object(current_obj, desired);
-    let pretool_arr = settings_pretool_array(&mut out)?;
-    let desired_handlers = desired_pretool_handlers(desired);
-    let (removed_existing, preserved, first_bash_idx) =
-        clean_bash_pretool_groups(pretool_arr, matcher)?;
-    let added_now = desired_handlers.len();
-    merge_desired_bash_handlers(pretool_arr, first_bash_idx, desired_handlers, matcher)?;
-
-    Ok((out, added_now, removed_existing, preserved))
-}
-
-fn rebuild_settings_object(
-    current_obj: serde_json::Map<String, serde_json::Value>,
-    desired: &serde_json::Value,
-) -> serde_json::Value {
-    let mut rebuilt = serde_json::Map::with_capacity(current_obj.len() + 1);
-    if let Some(schema) = current_obj
-        .get("$schema")
-        .cloned()
-        .or_else(|| desired.get("$schema").cloned())
-    {
-        rebuilt.insert("$schema".to_string(), schema);
-    }
-    for (key, value) in current_obj {
-        if key != "$schema" {
-            rebuilt.insert(key, value);
-        }
-    }
-    serde_json::Value::Object(rebuilt)
-}
-
-#[expect(
-    clippy::expect_used,
-    reason = "rebuilt settings value is explicitly constructed as an object"
-)]
-fn settings_pretool_array(
-    out: &mut serde_json::Value,
-) -> Result<&mut Vec<serde_json::Value>, String> {
-    let out_obj = out
-        .as_object_mut()
-        .expect("rebuilt value must remain an object");
-    let hooks_entry = out_obj
-        .entry("hooks".to_string())
-        .or_insert_with(|| serde_json::json!({}));
-    let hooks_obj = hooks_entry
-        .as_object_mut()
-        .ok_or_else(|| "hook config `hooks` must be a JSON object".to_string())?;
-
-    let pretool_entry = hooks_obj
-        .entry("PreToolUse".to_string())
-        .or_insert_with(|| serde_json::json!([]));
-    pretool_entry
-        .as_array_mut()
-        .ok_or_else(|| "hook config `hooks.PreToolUse` must be an array".to_string())
-}
-
-fn desired_pretool_handlers(desired: &serde_json::Value) -> Vec<serde_json::Value> {
-    desired
-        .get("hooks")
-        .and_then(|h| h.get("PreToolUse"))
-        .and_then(|p| p.as_array())
-        .and_then(|groups| groups.first())
-        .and_then(|group| group.get("hooks"))
-        .and_then(|h| h.as_array())
-        .cloned()
-        .unwrap_or_default()
-}
-
-fn clean_bash_pretool_groups(
-    pretool_arr: &mut [serde_json::Value],
-    matcher: &str,
-) -> Result<(usize, usize, Option<usize>), String> {
-    let mut removed_existing = 0usize;
-    let mut preserved = 0usize;
-    let mut first_bash_idx = None;
-
-    for (idx, group) in pretool_arr.iter_mut().enumerate() {
-        let Some(group_obj) = group.as_object_mut() else {
-            continue;
-        };
-        if group_obj.get("matcher").and_then(serde_json::Value::as_str) != Some(matcher) {
-            continue;
-        }
-        if first_bash_idx.is_none() {
-            first_bash_idx = Some(idx);
-        }
-        let group_hooks = group_obj
-            .entry("hooks".to_string())
-            .or_insert_with(|| serde_json::json!([]))
-            .as_array_mut()
-            .ok_or_else(|| "PreToolUse group `hooks` must be an array".to_string())?;
-        let before = group_hooks.len();
-        group_hooks.retain(|handler| !is_fallow_handler(handler));
-        removed_existing += before - group_hooks.len();
-        preserved += group_hooks.len();
-    }
-
-    Ok((removed_existing, preserved, first_bash_idx))
-}
-
-fn merge_desired_bash_handlers(
-    pretool_arr: &mut Vec<serde_json::Value>,
-    first_bash_idx: Option<usize>,
-    desired_handlers: Vec<serde_json::Value>,
-    matcher: &str,
-) -> Result<(), String> {
-    if let Some(idx) = first_bash_idx {
-        let group = pretool_arr[idx]
-            .as_object_mut()
-            .ok_or_else(|| "PreToolUse group must be a JSON object".to_string())?;
-        let group_hooks = group
-            .entry("hooks".to_string())
-            .or_insert_with(|| serde_json::json!([]))
-            .as_array_mut()
-            .ok_or_else(|| "PreToolUse group `hooks` must be an array".to_string())?;
-        group_hooks.extend(desired_handlers);
-    } else {
-        pretool_arr.push(serde_json::json!({
-            "matcher": matcher,
-            "hooks": desired_handlers,
-        }));
-    }
-
-    Ok(())
-}
-
-/// Strip fallow-owned handlers from a settings `serde_json::Value`,
-/// collapsing empty scaffolding as it drops to zero entries.
-///
-/// Returns the updated value, the number of fallow handlers removed, and
-/// the number of non-fallow handlers preserved in the matcher group
-/// (for reporting).
-fn strip_fallow_handlers(
-    current: &serde_json::Value,
-    matcher: &str,
-) -> Result<(serde_json::Value, usize, usize), String> {
-    let mut out = current.clone();
-    let Some(out_obj) = out.as_object_mut() else {
-        return Err("hook config must be a JSON object".to_string());
-    };
-    let Some(hooks_val) = out_obj.get_mut("hooks") else {
-        return Ok((out, 0, 0));
-    };
-    let Some(hooks_obj) = hooks_val.as_object_mut() else {
-        return Ok((out, 0, 0));
-    };
-    let Some(pretool_val) = hooks_obj.get_mut("PreToolUse") else {
-        return Ok((out, 0, 0));
-    };
-    let Some(pretool_arr) = pretool_val.as_array_mut() else {
-        return Ok((out, 0, 0));
-    };
-
-    let mut removed = 0usize;
-    let mut preserved = 0usize;
-    for group in pretool_arr.iter_mut() {
-        let Some(group_obj) = group.as_object_mut() else {
-            continue;
-        };
-        let is_bash = group_obj.get("matcher").and_then(serde_json::Value::as_str) == Some(matcher);
-        if !is_bash {
-            continue;
-        }
-        let Some(group_hooks) = group_obj
-            .get_mut("hooks")
-            .and_then(serde_json::Value::as_array_mut)
-        else {
-            continue;
-        };
-        let before = group_hooks.len();
-        group_hooks.retain(|handler| !is_fallow_handler(handler));
-        removed += before - group_hooks.len();
-        preserved += group_hooks.len();
-    }
-
-    pretool_arr.retain(|group| {
-        let Some(group_obj) = group.as_object() else {
-            return true;
-        };
-        match group_obj.get("hooks").and_then(serde_json::Value::as_array) {
-            Some(hooks) => !hooks.is_empty(),
-            None => true,
-        }
-    });
-    let pretool_empty = pretool_arr.is_empty();
-    if pretool_empty {
-        hooks_obj.remove("PreToolUse");
-    }
-    if hooks_obj.is_empty() {
-        out_obj.remove("hooks");
-    }
-
-    Ok((out, removed, preserved))
-}
-
-/// Handlers the tool owns are identified by a `command` field whose path
-/// ends in `/fallow-gate.sh`. Non-fallow handlers in the same matcher group
-/// are left untouched.
-fn is_fallow_handler(handler: &serde_json::Value) -> bool {
-    handler
-        .get("command")
-        .and_then(serde_json::Value::as_str)
-        .is_some_and(|cmd| is_owned_fallow_command(cmd.trim()))
-}
-
-fn is_owned_fallow_command(command: &str) -> bool {
-    command == CODEX_USER_HANDLER_COMMAND
-        || is_walk_up_handler(command)
-        || is_canonical_fallow_command(command)
-        || is_canonical_fallow_command(trim_outer_quotes(command))
-        || is_legacy_fallow_path(trim_outer_quotes(command))
-}
-
-/// A walk-up handler that this or an earlier fallow wrote. The match uses the
-/// shape, not the exact string, so a later change to the handler text replaces
-/// the old handler and does not add a second gate.
-fn is_walk_up_handler(command: &str) -> bool {
-    command.starts_with("d=\"$(pwd)\"; until ")
-        && [
-            "/.claude/hooks/fallow-gate.sh",
-            "/.codex/hooks/fallow-gate.sh",
-        ]
-        .into_iter()
-        .any(|suffix| command.contains(suffix))
-}
-
-fn is_canonical_fallow_command(command: &str) -> bool {
-    [
-        "\"$CLAUDE_PROJECT_DIR\"",
-        "$CLAUDE_PROJECT_DIR",
-        "\"$HOME\"",
-        "$HOME",
-        "\"${HOME}\"",
-        "${HOME}",
-    ]
-    .into_iter()
-    .filter_map(|prefix| command.strip_prefix(prefix))
-    .any(has_fallow_gate_suffix)
-}
-
-fn is_legacy_fallow_path(command: &str) -> bool {
-    has_fallow_gate_suffix(command)
-        && (command.starts_with("~/")
-            || command.starts_with("~\\")
-            || command.starts_with('/')
-            || command.starts_with("\\\\")
-            || command.starts_with('\\')
-            || is_windows_drive_path(command))
-}
-
-fn has_fallow_gate_suffix(command: &str) -> bool {
-    [
-        FALLOW_GATE_POSIX_SUFFIX,
-        FALLOW_GATE_WINDOWS_SUFFIX,
-        CODEX_GATE_POSIX_SUFFIX,
-        CODEX_GATE_WINDOWS_SUFFIX,
-    ]
-    .into_iter()
-    .any(|suffix| command.ends_with(suffix))
-}
-
-fn is_windows_drive_path(command: &str) -> bool {
-    let bytes = command.as_bytes();
-    bytes.len() >= 3
-        && bytes[0].is_ascii_alphabetic()
-        && bytes[1] == b':'
-        && matches!(bytes[2], b'/' | b'\\')
-}
-
-fn trim_outer_quotes(command: &str) -> &str {
-    command
-        .strip_prefix('"')
-        .and_then(|trimmed| trimmed.strip_suffix('"'))
-        .unwrap_or(command)
-}
-
-/// Write an executable shell script. On Unix sets mode `0o755`.
-///
-/// If the existing file carries the generator marker, it is overwritten so
-/// upgrades to new `fallow` versions propagate automatically. Only truly
-/// user-edited scripts (marker removed or replaced) require `--force`.
-fn write_executable_script(
-    path: &Path,
-    content: &str,
-    force: bool,
-    dry_run: bool,
-) -> Result<ScriptOutcome, String> {
-    let existing = if path.exists() {
-        Some(
-            std::fs::read_to_string(path)
-                .map_err(|e| format!("Failed to read {}: {e}", path.display()))?,
-        )
-    } else {
-        None
-    };
-
-    let outcome = match existing.as_deref() {
-        None => ScriptOutcome::Created,
-        Some(prev) if prev == content => ScriptOutcome::Unchanged,
-        Some(prev) => {
-            let looks_generated = prev.contains(HOOK_SCRIPT_MARKER);
-            if !looks_generated && !force {
-                return Err(format!(
-                    "{} already exists and does not look like a fallow-generated script; re-run with --force to overwrite.",
-                    path.display()
-                ));
-            }
-            ScriptOutcome::Updated
-        }
-    };
-
-    if dry_run {
-        return Ok(outcome);
-    }
-
-    if matches!(outcome, ScriptOutcome::Unchanged) {
-        set_executable_bit(path);
-        return Ok(outcome);
-    }
-
-    let mut file = std::fs::File::create(path)
-        .map_err(|e| format!("Failed to create {}: {e}", path.display()))?;
-    file.write_all(content.as_bytes())
-        .map_err(|e| format!("Failed to write {}: {e}", path.display()))?;
-    drop(file);
-    set_executable_bit(path);
-    Ok(outcome)
-}
-
-fn remove_gate_script(path: &Path, force: bool, dry_run: bool) -> Result<ScriptOutcome, String> {
-    if !path.exists() {
-        return Ok(ScriptOutcome::NotPresent);
-    }
-    let existing = std::fs::read_to_string(path)
-        .map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
-    let looks_generated = existing.contains(HOOK_SCRIPT_MARKER);
-    if !looks_generated && !force {
-        return Ok(ScriptOutcome::UserEditedPreserved);
-    }
-    if dry_run {
-        return Ok(ScriptOutcome::Removed);
-    }
-    std::fs::remove_file(path).map_err(|e| format!("Failed to remove {}: {e}", path.display()))?;
-    Ok(ScriptOutcome::Removed)
-}
-
-#[cfg(unix)]
-fn set_executable_bit(path: &Path) {
-    use std::os::unix::fs::PermissionsExt;
-    if let Ok(mut perms) = std::fs::metadata(path).map(|m| m.permissions()) {
-        perms.set_mode(0o755);
-        let _ = std::fs::set_permissions(path, perms);
-    }
-}
-
-#[cfg(not(unix))]
-fn set_executable_bit(_path: &Path) {}
-
 /// Locate the managed block, requiring the end marker to appear after the
 /// start marker. Inverted or unpaired markers indicate a hand-edited file
 /// where splicing would duplicate or drop user content.
@@ -1330,12 +721,13 @@ pub fn find_managed_block_bounds(text: &str) -> Option<(usize, usize)> {
 /// Development`, or `## Local development` heading (if present); failing
 /// that it is appended at the end with a horizontal-rule separator so the
 /// block reads as deliberate rather than orphaned prose.
-pub fn upsert_managed_block(path: &Path, dry_run: bool) -> std::io::Result<AgentsOutcome> {
+pub fn upsert_managed_block(
+    path: &Path,
+    body: &str,
+    dry_run: bool,
+) -> std::io::Result<AgentsOutcome> {
     let existing = read_optional_text(path)?.unwrap_or_default();
-    let new_block = format!(
-        "{AGENTS_BLOCK_START}\n{}{AGENTS_BLOCK_END}\n",
-        agents_block_body()
-    );
+    let new_block = format!("{AGENTS_BLOCK_START}\n{body}{AGENTS_BLOCK_END}\n");
 
     let (next, outcome) = if let Some((start, end)) = find_managed_block_bounds(&existing) {
         let end_line_end = existing[end..]
@@ -1413,7 +805,7 @@ pub fn remove_managed_block(path: &Path, dry_run: bool) -> std::io::Result<Agent
 
 /// The text with the managed block (and the separator `upsert_managed_block`
 /// added in front of it) removed, or `None` when no well-formed block exists.
-/// Shared with `fallow agent` so its authored-content hash sees the same
+/// Shared with `fallow setup agent` so its authored-content hash sees the same
 /// text before and after the block is removed.
 pub fn strip_managed_block(existing: &str) -> Option<String> {
     let (start, end) = find_managed_block_bounds(existing)?;
@@ -1457,36 +849,40 @@ fn find_tooling_insertion_point(text: &str) -> Option<usize> {
     None
 }
 
-pub fn read_optional_text(path: &Path) -> std::io::Result<Option<String>> {
-    match std::fs::read_to_string(path) {
-        Ok(contents) => Ok(Some(contents)),
-        Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
-        Err(err) => Err(err),
-    }
-}
-
-pub fn home_dir() -> Option<PathBuf> {
-    std::env::var_os("HOME").map(PathBuf::from)
-}
-
-fn print_summary(report: &Report, opts: &SetupHooksOptions<'_>, mode: Mode, command_label: &str) {
+pub fn print_summary(
+    report: &Report,
+    opts: &SetupHooksOptions<'_>,
+    mode: Mode,
+    command_label: &str,
+) {
     let verb = match mode {
         Mode::Install => "install",
         Mode::Uninstall => "uninstall",
     };
-    let suffix = if opts.dry_run { " (dry run)" } else { "" };
-    eprintln!("{command_label} ({verb}){suffix}:");
+    let suffix = if opts.flags.contains(SetupHooksFlags::DRY_RUN) {
+        " (dry run)"
+    } else {
+        ""
+    };
+    errln!("{command_label} ({verb}){suffix}:");
 
     let print_gate = |gate: &GateReport| {
-        eprintln!(
+        errln!(
             "  {:<42}  {}",
             display_rel(opts.root, &gate.settings_path),
-            describe_settings(&gate.settings_outcome, opts.dry_run)
+            describe_settings(
+                &gate.settings_outcome,
+                opts.flags.contains(SetupHooksFlags::DRY_RUN)
+            )
         );
-        eprintln!(
+        errln!(
             "  {:<42}  {}",
             display_rel(opts.root, &gate.script_path),
-            describe_script(&gate.script_outcome, opts.dry_run, mode)
+            describe_script(
+                &gate.script_outcome,
+                opts.flags.contains(SetupHooksFlags::DRY_RUN),
+                mode
+            )
         );
     };
 
@@ -1494,24 +890,43 @@ fn print_summary(report: &Report, opts: &SetupHooksOptions<'_>, mode: Mode, comm
         print_gate(claude);
     }
 
+    if let Some(grok) = &report.grok {
+        print_gate(grok);
+    }
     if let Some(codex) = &report.codex {
         print_gate(&codex.gate);
         if let Some(block) = &codex.agents_block {
-            eprintln!(
+            errln!(
                 "  {:<42}  {}",
                 display_rel(opts.root, &block.path),
-                describe_agents(&block.outcome, opts.dry_run, mode)
+                describe_agents(
+                    &block.outcome,
+                    opts.flags.contains(SetupHooksFlags::DRY_RUN),
+                    mode
+                )
             );
         }
     }
 
+    if let Some(block) = &report.agents_block {
+        errln!(
+            "  {:<42}  {}",
+            display_rel(opts.root, &block.path),
+            describe_agents(
+                &block.outcome,
+                opts.flags.contains(SetupHooksFlags::DRY_RUN),
+                mode
+            )
+        );
+    }
+
     if let Some(added) = report.gitignore_claude_added {
-        let outcome = match (added, opts.dry_run) {
+        let outcome = match (added, opts.flags.contains(SetupHooksFlags::DRY_RUN)) {
             (true, false) => ".claude/ added",
             (true, true) => "would add .claude/",
             (false, _) => "unchanged (.claude/ already listed)",
         };
-        eprintln!("  {:<42}  {outcome}", ".gitignore");
+        errln!("  {:<42}  {outcome}", ".gitignore");
     }
 }
 
@@ -1570,9 +985,6 @@ pub fn describe_script(outcome: &ScriptOutcome, dry_run: bool, mode: Mode) -> St
         (ScriptOutcome::Unchanged, _, _) => "unchanged".to_string(),
         (ScriptOutcome::Removed, _, false) => "removed".to_string(),
         (ScriptOutcome::Removed, _, true) => "would remove".to_string(),
-        (ScriptOutcome::UserEditedPreserved, _, _) => {
-            "preserved (no fallow marker; re-run with --force to remove)".to_string()
-        }
         (ScriptOutcome::NotPresent, _, _) => "not present".to_string(),
     }
 }
@@ -1585,7 +997,7 @@ pub fn describe_agents(outcome: &AgentsOutcome, dry_run: bool, _mode: Mode) -> S
         (AgentsOutcome::Replaced, true) => "would replace managed block".to_string(),
         (AgentsOutcome::Removed, false) => "managed block removed".to_string(),
         (AgentsOutcome::Removed, true) => "would remove managed block".to_string(),
-        (AgentsOutcome::Unchanged, _) => "unchanged (no managed block)".to_string(),
+        (AgentsOutcome::Unchanged, _) => "managed block unchanged".to_string(),
         (AgentsOutcome::MalformedPreserved, _) => {
             "preserved (managed block markers are out of order; repair AGENTS.md manually)"
                 .to_string()
@@ -1607,6 +1019,7 @@ pub fn display_rel(root: &Path, path: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::ErrorKind;
     use tempfile::tempdir;
 
     #[test]
@@ -1625,16 +1038,14 @@ mod tests {
         );
     }
 
-    fn opts(root: &Path) -> SetupHooksOptions<'_> {
+    pub(super) fn opts(root: &Path) -> SetupHooksOptions<'_> {
         SetupHooksOptions {
             root,
             agent: None,
-            dry_run: false,
-            force: false,
-            user: false,
+            flags: SetupHooksFlags::empty(),
             home: None,
-            gitignore_claude: false,
-            uninstall: false,
+            strict: None,
+            local_only: None,
         }
     }
 
@@ -1646,7 +1057,7 @@ mod tests {
     fn user_scope_without_home_is_refused_in_tests() {
         let tmp = tempdir().unwrap();
         let mut o = opts(tmp.path());
-        o.user = true;
+        o.flags = o.flags.with(SetupHooksFlags::USER);
         let _ = o.scope_base();
     }
 
@@ -1670,18 +1081,9 @@ mod tests {
     }
 
     #[test]
-    fn persisted_claude_settings_remain_pretty() {
-        let serialized = serialize_settings(&serde_json::json!({"hooks": {}}))
-            .expect("settings JSON should serialize");
-
-        assert!(serialized.contains("\n  \""));
-        assert!(serialized.ends_with('\n'));
-    }
-
-    #[test]
     fn auto_defaults_to_claude_when_no_surface_exists() {
         let tmp = tempdir().unwrap();
-        let (claude, codex) = auto_detect(tmp.path(), Mode::Install);
+        let (claude, codex, _) = auto_detect(tmp.path(), Mode::Install);
         assert!(claude);
         assert!(!codex);
     }
@@ -1689,7 +1091,7 @@ mod tests {
     #[test]
     fn auto_uninstall_does_not_fabricate_missing_surfaces() {
         let tmp = tempdir().unwrap();
-        let (claude, codex) = auto_detect(tmp.path(), Mode::Uninstall);
+        let (claude, codex, _) = auto_detect(tmp.path(), Mode::Uninstall);
         assert!(!claude);
         assert!(!codex);
     }
@@ -1699,7 +1101,7 @@ mod tests {
         let tmp = tempdir().unwrap();
         std::fs::create_dir_all(tmp.path().join(".claude")).unwrap();
         std::fs::create_dir_all(tmp.path().join(".codex")).unwrap();
-        let (claude, codex) = auto_detect(tmp.path(), Mode::Install);
+        let (claude, codex, _) = auto_detect(tmp.path(), Mode::Install);
         assert!(claude);
         assert!(codex);
     }
@@ -1707,12 +1109,12 @@ mod tests {
     #[test]
     fn uninstall_finds_a_legacy_agents_md_block_without_a_codex_dir() {
         let tmp = tempdir().unwrap();
-        let block =
-            format!("# agents\n\n{AGENTS_BLOCK_START}\n{AGENTS_BLOCK_BODY}{AGENTS_BLOCK_END}\n");
+        let body = agents_block_body(tmp.path(), false);
+        let block = format!("# agents\n\n{AGENTS_BLOCK_START}\n{body}{AGENTS_BLOCK_END}\n");
         std::fs::write(tmp.path().join("AGENTS.md"), block).unwrap();
-        let (_, codex) = auto_detect(tmp.path(), Mode::Uninstall);
+        let (_, codex, _) = auto_detect(tmp.path(), Mode::Uninstall);
         assert!(codex);
-        let (_, codex) = auto_detect(tmp.path(), Mode::Install);
+        let (_, codex, _) = auto_detect(tmp.path(), Mode::Install);
         assert!(!codex);
     }
 
@@ -1721,7 +1123,13 @@ mod tests {
         let earlier = "d=\"$(pwd)\"; until [ -f \"$d/.codex/hooks/fallow-gate.sh\" ]; do d=\"$(dirname \"$d\")\"; done; cd \"$d\" && ./.codex/hooks/fallow-gate.sh";
         assert!(is_owned_fallow_command(earlier));
         assert!(is_owned_fallow_command(PROJECT_FALLOW_HANDLER_COMMAND));
-        assert!(is_owned_fallow_command(CODEX_PROJECT_HANDLER_COMMAND));
+        assert!(is_owned_fallow_command(&codex_project_handler_command(
+            Path::new("packages/app")
+        )));
+        assert!(is_owned_fallow_command(
+            "d=\"$(pwd)\"; until [ -f \"$d/.codex/hooks/fallow-gate.sh\" ] || [ -e \"$d/.git\" ] || [ \"$d\" = / ]; do d=\"$(dirname \"$d\")\"; done; if [ -f \"$d/.codex/hooks/fallow-gate.sh\" ]; then cd \"$d\" && exec ./.codex/hooks/fallow-gate.sh; fi; exit 0"
+        ));
+        assert!(is_owned_fallow_command(LEGACY_CODEX_USER_HANDLER_COMMAND));
         assert!(!is_owned_fallow_command(
             "d=\"$(pwd)\"; until true; do :; done; ./scripts/check.sh"
         ));
@@ -1732,7 +1140,7 @@ mod tests {
         let tmp = tempdir().unwrap();
         std::fs::create_dir_all(tmp.path().join(".claude")).unwrap();
         std::fs::write(tmp.path().join("AGENTS.md"), "# agents\n").unwrap();
-        let (claude, codex) = auto_detect(tmp.path(), Mode::Install);
+        let (claude, codex, _) = auto_detect(tmp.path(), Mode::Install);
         assert!(claude);
         assert!(!codex);
     }
@@ -1741,7 +1149,7 @@ mod tests {
     fn dry_run_does_not_touch_files() {
         let tmp = tempdir().unwrap();
         let mut o = opts(tmp.path());
-        o.dry_run = true;
+        o.flags = o.flags.with(SetupHooksFlags::DRY_RUN);
         o.agent = Some(HookAgentArg::Claude);
         let code = run_setup_hooks(&o);
         assert_eq!(code, ExitCode::SUCCESS);
@@ -1776,7 +1184,7 @@ mod tests {
         assert!(parsed["hooks"]["PostToolUse"].is_array());
         let pretool = parsed["hooks"]["PreToolUse"].as_array().unwrap();
         assert_eq!(pretool.len(), 1);
-        assert_eq!(pretool[0]["matcher"], "Bash");
+        assert_eq!(pretool[0]["matcher"], "Bash|Monitor");
     }
 
     #[test]
@@ -1892,7 +1300,11 @@ mod tests {
         let tmp = tempdir().unwrap();
         std::fs::create_dir_all(tmp.path().join(".claude/hooks")).unwrap();
         let script_path = tmp.path().join(".claude/hooks/fallow-gate.sh");
-        let prior = "#!/usr/bin/env bash\n# Generated by fallow setup-hooks.\nexit 0\n";
+        let prior = rendered_gate_script().replacen(
+            concat!("# Installer version: ", env!("CARGO_PKG_VERSION")),
+            "# Installer version: 2.85.0",
+            1,
+        );
         std::fs::write(&script_path, prior).unwrap();
 
         let mut o = opts(tmp.path());
@@ -1900,30 +1312,6 @@ mod tests {
         assert_eq!(run_setup_hooks(&o), ExitCode::SUCCESS);
         let replaced = std::fs::read_to_string(&script_path).unwrap();
         assert_eq!(replaced, rendered_gate_script());
-    }
-
-    #[test]
-    fn rendered_script_substitutes_installer_version() {
-        let rendered = rendered_gate_script();
-        assert!(
-            !rendered.contains(INSTALLER_VERSION_PLACEHOLDER),
-            "placeholder should be substituted, still present in rendered script"
-        );
-        let expected = format!("Installer version: {}", env!("CARGO_PKG_VERSION"));
-        assert!(
-            rendered.contains(&expected),
-            "rendered script should stamp installer version, got:\n{rendered}"
-        );
-    }
-
-    #[test]
-    fn rendered_script_preserves_correctness_floor() {
-        let rendered = rendered_gate_script();
-        assert!(
-            rendered.contains("FALLOW_GATE_MIN_VERSION-2.85.0"),
-            "enforced floor must stay maintainer-bumped, not installer-pinned; \
-             rendered script was:\n{rendered}"
-        );
     }
 
     #[test]
@@ -1939,14 +1327,13 @@ mod tests {
     fn hooks_status_reports_managed_surfaces() {
         let tmp = tempdir().unwrap();
         std::fs::create_dir_all(tmp.path().join(".git/hooks")).unwrap();
-        std::fs::write(
-            tmp.path().join(".git/hooks/pre-commit"),
-            format!(
-                "#!/bin/sh\n{}\nfallow audit --quiet --gate-marker pre-commit\n",
-                crate::init::GIT_HOOK_MARKER
-            ),
-        )
-        .unwrap();
+        let git_opts = crate::init::GitHooksInstallOptions {
+            root: tmp.path(),
+            dry_run: false,
+            force: false,
+            prune_baselines: false,
+        };
+        crate::init::execute_git_hooks_install(&git_opts).unwrap();
         let mut o = opts(tmp.path());
         o.agent = Some(HookAgentArg::Claude);
         assert_eq!(run_setup_hooks(&o), ExitCode::SUCCESS);
@@ -1981,38 +1368,15 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn gate_script_sort_v_orders_plain_semver_correctly() {
-        let output = std::process::Command::new("bash")
-            .arg("-c")
-            .arg("printf '%s\\n' 2.46.0 2.30.0 2.48.0 2.46.0 2.46.1 | sort -V")
-            .output()
-            .expect("bash + sort must be available on unix test runners");
-        assert!(output.status.success(), "sort -V exited nonzero");
-        let sorted: Vec<&str> = std::str::from_utf8(&output.stdout)
-            .unwrap()
-            .lines()
-            .collect();
-        assert_eq!(
-            sorted,
-            vec!["2.30.0", "2.46.0", "2.46.0", "2.46.1", "2.48.0"],
-            "plain semver ordering via sort -V must place lower first; the gate's \
-             floor check reads `head -n1` of this ordering to decide if the user's \
-             fallow is below the floor"
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
     fn gate_blocks_stale_fallow_on_path() {
         use std::io::Write;
-        use std::os::unix::fs::PermissionsExt;
 
         if std::process::Command::new("jq")
             .arg("--version")
             .output()
             .is_err()
         {
-            eprintln!("skipping: jq not on PATH");
+            errln!("skipping: jq not on PATH");
             return;
         }
 
@@ -2020,20 +1384,14 @@ mod tests {
         let fake_bin = tmp.path().join("bin");
         std::fs::create_dir_all(&fake_bin).unwrap();
         let fallow_path = fake_bin.join("fallow");
-        std::fs::write(
+        fallow_engine::stub_executable::write_stub_executable(
             &fallow_path,
             "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'fallow 2.30.0'; exit 0; fi\nexit 0\n",
-        )
-        .unwrap();
-        let mut perms = std::fs::metadata(&fallow_path).unwrap().permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&fallow_path, perms).unwrap();
+        );
 
-        let script_path = tmp.path().join("fallow-gate.sh");
+        let script_path = tmp.path().join("project/.claude/hooks/fallow-gate.sh");
+        std::fs::create_dir_all(script_path.parent().unwrap()).unwrap();
         std::fs::write(&script_path, rendered_gate_script()).unwrap();
-        let mut perms = std::fs::metadata(&script_path).unwrap().permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&script_path, perms).unwrap();
 
         let existing_path = std::env::var("PATH").unwrap_or_default();
         let new_path = format!("{}:{existing_path}", fake_bin.display());
@@ -2069,112 +1427,6 @@ mod tests {
         );
     }
 
-    /// Runs the rendered gate from inside `project`, with `PATH` reduced to
-    /// `extra_bin` plus the system directories, so no globally installed fallow
-    /// can satisfy the resolution the test is probing. A fake fallow below the
-    /// version floor makes resolution observable: reaching the floor check at
-    /// all proves the binary was found.
-    #[cfg(unix)]
-    fn probe_gate_resolution(project: &Path, extra_bin: &Path) -> std::process::Output {
-        use std::io::Write;
-
-        // jq is linked INTO the probe directory rather than having its own
-        // directory added to PATH: on a developer machine that directory also
-        // holds the globally installed fallow, which would satisfy the very
-        // resolution step under test.
-        if let Some(jq) = std::process::Command::new("sh")
-            .args(["-c", "command -v jq"])
-            .output()
-            .ok()
-            .filter(|out| out.status.success())
-            .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
-            .filter(|path| !path.is_empty())
-        {
-            let _ = std::os::unix::fs::symlink(jq, extra_bin.join("jq"));
-        }
-        let path = format!("{}:/usr/bin:/bin", extra_bin.display());
-
-        let script_path = project.join("fallow-gate.sh");
-        std::fs::write(&script_path, rendered_gate_script()).unwrap();
-
-        let mut child = std::process::Command::new("bash")
-            .arg(&script_path)
-            .current_dir(project)
-            .env("PATH", &path)
-            // An unreachable floor makes resolution observable: the block
-            // message names the runner the script chose.
-            .env("FALLOW_GATE_MIN_VERSION", "999.0.0")
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-            .expect("spawn bash");
-        child
-            .stdin
-            .as_mut()
-            .unwrap()
-            .write_all(br#"{"tool_input":{"command":"git commit -m test"}}"#)
-            .unwrap();
-        child.wait_with_output().expect("wait")
-    }
-
-    #[cfg(unix)]
-    fn write_stale_fallow(path: &Path, body: &str) {
-        use std::os::unix::fs::PermissionsExt;
-
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(path, body).unwrap();
-        let mut perms = std::fs::metadata(path).unwrap().permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(path, perms).unwrap();
-    }
-
-    /// A real installed Git hook keeps its caller's PATH, so a project-local
-    /// install is invisible to `command -v`. Reaching the version floor proves
-    /// the launcher was resolved rather than the audit silently skipped.
-    #[cfg(unix)]
-    #[test]
-    fn gate_resolves_a_project_local_launcher_absent_from_path() {
-        let tmp = tempdir().unwrap();
-        let project = tmp.path();
-        write_stale_fallow(
-            &project.join("node_modules/.bin/fallow"),
-            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'fallow 2.30.0'; exit 0; fi\nexit 0\n",
-        );
-        std::fs::create_dir_all(project.join("empty-bin")).unwrap();
-
-        let output = probe_gate_resolution(project, &project.join("empty-bin"));
-        let stderr = String::from_utf8_lossy(&output.stderr);
-
-        assert!(
-            stderr.contains("./node_modules/.bin/fallow is fallow 2.30.0"),
-            "the project-local launcher must be the runner the script chose: {stderr}"
-        );
-    }
-
-    /// Yarn Plug'n'Play has no `node_modules/.bin` at all, so neither the
-    /// launcher check nor `npx --no-install` can see the install.
-    #[cfg(unix)]
-    #[test]
-    fn gate_resolves_a_yarn_plug_n_play_install() {
-        let tmp = tempdir().unwrap();
-        let project = tmp.path();
-        let bin = project.join("bin");
-        write_stale_fallow(
-            &bin.join("yarn"),
-            "#!/bin/sh\ncase \"$1 $2\" in\n  'bin fallow') echo \"$PWD/.yarn/fallow\"; exit 0 ;;\nesac\nif [ \"$1\" = exec ]; then\n  shift 3\n  if [ \"$1\" = \"--version\" ]; then echo 'fallow 2.30.0'; exit 0; fi\n  exit 0\nfi\nexit 1\n",
-        );
-        assert!(!project.join("node_modules").exists());
-
-        let output = probe_gate_resolution(project, &bin);
-        let stderr = String::from_utf8_lossy(&output.stderr);
-
-        assert!(
-            stderr.contains("yarn exec fallow is fallow 2.30.0"),
-            "the Plug'n'Play install must be the runner the script chose: {stderr}"
-        );
-    }
-
     /// Runs the rendered gate against a hook payload for `command`, with a
     /// fake below-floor fallow on PATH so classification is observable via the
     /// exit code: a recognized commit/push reaches the version-floor check and
@@ -2183,22 +1435,18 @@ mod tests {
     #[cfg(unix)]
     fn probe_gate_command(command: &str, extra_env: &[(&str, &str)]) -> std::process::Output {
         use std::io::Write;
-        use std::os::unix::fs::PermissionsExt;
 
         let tmp = tempdir().unwrap();
         let fake_bin = tmp.path().join("bin");
         std::fs::create_dir_all(&fake_bin).unwrap();
         let fallow_path = fake_bin.join("fallow");
-        std::fs::write(
+        fallow_engine::stub_executable::write_stub_executable(
             &fallow_path,
             "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'fallow 1.0.0'; exit 0; fi\nexit 0\n",
-        )
-        .unwrap();
-        let mut perms = std::fs::metadata(&fallow_path).unwrap().permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&fallow_path, perms).unwrap();
+        );
 
-        let script_path = tmp.path().join("fallow-gate.sh");
+        let script_path = tmp.path().join("project/.claude/hooks/fallow-gate.sh");
+        std::fs::create_dir_all(script_path.parent().unwrap()).unwrap();
         std::fs::write(&script_path, rendered_gate_script()).unwrap();
 
         let existing_path = std::env::var("PATH").unwrap_or_default();
@@ -2233,7 +1481,7 @@ mod tests {
             .output()
             .is_err()
         {
-            eprintln!("skipping: jq not on PATH");
+            errln!("skipping: jq not on PATH");
             return;
         }
 
@@ -2295,7 +1543,7 @@ mod tests {
             .output()
             .is_err()
         {
-            eprintln!("skipping: jq not on PATH");
+            errln!("skipping: jq not on PATH");
             return;
         }
 
@@ -2317,119 +1565,6 @@ mod tests {
     }
 
     #[test]
-    fn agents_block_appends_once() {
-        let tmp = tempdir().unwrap();
-        let agents_path = tmp.path().join("AGENTS.md");
-        std::fs::write(&agents_path, "# Project agents\n").unwrap();
-
-        let mut o = opts(tmp.path());
-        o.agent = Some(HookAgentArg::Codex);
-        assert_eq!(run_setup_hooks(&o), ExitCode::SUCCESS);
-        let after_first = std::fs::read_to_string(&agents_path).unwrap();
-        assert_eq!(after_first.matches(AGENTS_BLOCK_START).count(), 1);
-
-        assert_eq!(run_setup_hooks(&o), ExitCode::SUCCESS);
-        let after_second = std::fs::read_to_string(&agents_path).unwrap();
-        assert_eq!(after_second, after_first);
-    }
-
-    #[test]
-    fn agents_block_replaces_managed_section_in_place() {
-        let tmp = tempdir().unwrap();
-        let agents_path = tmp.path().join("AGENTS.md");
-        let seeded =
-            format!("# agents\n\n{AGENTS_BLOCK_START}\nstale body\n{AGENTS_BLOCK_END}\n\nbelow\n");
-        std::fs::write(&agents_path, seeded).unwrap();
-
-        let mut o = opts(tmp.path());
-        o.agent = Some(HookAgentArg::Codex);
-        assert_eq!(run_setup_hooks(&o), ExitCode::SUCCESS);
-
-        let contents = std::fs::read_to_string(&agents_path).unwrap();
-        assert!(contents.contains("## Fallow checks"));
-        assert!(!contents.contains("stale body"));
-        assert!(contents.contains("below"));
-    }
-
-    #[test]
-    fn agents_block_upsert_preserves_file_when_end_marker_precedes_start() {
-        let tmp = tempdir().unwrap();
-        let agents_path = tmp.path().join("AGENTS.md");
-        let seeded =
-            format!("# agents\n\n{AGENTS_BLOCK_END}\n\nbetween\n\n{AGENTS_BLOCK_START}\ntail\n");
-        std::fs::write(&agents_path, &seeded).unwrap();
-
-        let outcome = upsert_managed_block(&agents_path, false).unwrap();
-        assert!(matches!(outcome, AgentsOutcome::MalformedPreserved));
-        assert_eq!(std::fs::read_to_string(&agents_path).unwrap(), seeded);
-    }
-
-    #[test]
-    fn agents_block_upsert_ignores_stray_end_marker_before_valid_block() {
-        let tmp = tempdir().unwrap();
-        let agents_path = tmp.path().join("AGENTS.md");
-        let seeded = format!(
-            "# agents\n\n{AGENTS_BLOCK_END}\n\nbetween\n\n{AGENTS_BLOCK_START}\nstale body\n{AGENTS_BLOCK_END}\n\nbelow\n"
-        );
-        std::fs::write(&agents_path, seeded).unwrap();
-
-        let outcome = upsert_managed_block(&agents_path, false).unwrap();
-        assert!(matches!(outcome, AgentsOutcome::Replaced));
-        let after_first = std::fs::read_to_string(&agents_path).unwrap();
-        assert!(after_first.contains("between"));
-        assert!(!after_first.contains("stale body"));
-        assert!(after_first.contains("below"));
-        assert_eq!(after_first.matches(AGENTS_BLOCK_START).count(), 1);
-
-        let outcome = upsert_managed_block(&agents_path, false).unwrap();
-        assert!(matches!(outcome, AgentsOutcome::Unchanged));
-        let after_second = std::fs::read_to_string(&agents_path).unwrap();
-        assert_eq!(after_second, after_first);
-    }
-
-    #[test]
-    fn agents_block_remove_preserves_file_when_end_marker_precedes_start() {
-        let tmp = tempdir().unwrap();
-        let agents_path = tmp.path().join("AGENTS.md");
-        let seeded =
-            format!("# agents\n\n{AGENTS_BLOCK_END}\n\nbetween\n\n{AGENTS_BLOCK_START}\ntail\n");
-        std::fs::write(&agents_path, &seeded).unwrap();
-
-        let outcome = remove_managed_block(&agents_path, false).unwrap();
-        assert!(matches!(outcome, AgentsOutcome::MalformedPreserved));
-        assert_eq!(std::fs::read_to_string(&agents_path).unwrap(), seeded);
-    }
-
-    #[test]
-    fn agents_block_includes_task_matrix_and_is_idempotent() {
-        let tmp = tempdir().unwrap();
-        let agents_path = tmp.path().join("AGENTS.md");
-        std::fs::write(&agents_path, "# Project agents\n").unwrap();
-
-        let mut o = opts(tmp.path());
-        o.agent = Some(HookAgentArg::Codex);
-        assert_eq!(run_setup_hooks(&o), ExitCode::SUCCESS);
-        let after_first = std::fs::read_to_string(&agents_path).unwrap();
-
-        // The managed block carries the task-to-command matrix.
-        assert!(after_first.contains("## Fallow task map"));
-        assert!(after_first.contains("When the agent is about to"));
-        for row in crate::task_matrix::TASK_MATRIX {
-            assert!(
-                after_first.contains(row.command),
-                "managed block missing task-matrix command {}",
-                row.command
-            );
-        }
-
-        // A second reinstall is byte-identical (replace-in-place idempotency).
-        assert_eq!(run_setup_hooks(&o), ExitCode::SUCCESS);
-        let after_second = std::fs::read_to_string(&agents_path).unwrap();
-        assert_eq!(after_second, after_first);
-        assert_eq!(after_second.matches(AGENTS_BLOCK_START).count(), 1);
-    }
-
-    #[test]
     fn gitignore_unchanged_by_default() {
         let tmp = tempdir().unwrap();
         let mut o = opts(tmp.path());
@@ -2443,7 +1578,7 @@ mod tests {
         let tmp = tempdir().unwrap();
         let mut o = opts(tmp.path());
         o.agent = Some(HookAgentArg::Claude);
-        o.gitignore_claude = true;
+        o.flags = o.flags.with(SetupHooksFlags::GITIGNORE_CLAUDE);
         assert_eq!(run_setup_hooks(&o), ExitCode::SUCCESS);
         let ignored = std::fs::read_to_string(tmp.path().join(".gitignore")).unwrap();
         assert!(ignored.contains(".claude/"));
@@ -2512,18 +1647,22 @@ mod tests {
 
         let raw = std::fs::read_to_string(tmp.path().join(".claude/settings.json")).unwrap();
         let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
-        let bash_group = &parsed["hooks"]["PreToolUse"][0]["hooks"];
-        let entries = bash_group.as_array().unwrap();
-        let fallow_count = entries.iter().filter(|e| is_fallow_handler(e)).count();
         assert_eq!(
-            fallow_count, 1,
-            "stale fallow handlers should collapse to one"
+            parsed["hooks"]["PreToolUse"],
+            serde_json::json!([
+                {
+                    "matcher": "Bash",
+                    "hooks": [{ "type": "command", "command": "bun run lint" }]
+                },
+                {
+                    "matcher": "Bash|Monitor",
+                    "hooks": [
+                        { "type": "command", "command": PROJECT_FALLOW_HANDLER_COMMAND }
+                    ]
+                }
+            ]),
+            "stale fallow handlers collapse to one, and the user handler keeps its matcher"
         );
-        let lint_count = entries
-            .iter()
-            .filter(|e| e.get("command").and_then(|c| c.as_str()) == Some("bun run lint"))
-            .count();
-        assert_eq!(lint_count, 1, "unrelated handler must be preserved");
     }
 
     #[test]
@@ -2628,69 +1767,6 @@ mod tests {
     }
 
     #[test]
-    fn agents_block_inserts_under_tooling_heading() {
-        let tmp = tempdir().unwrap();
-        let agents_path = tmp.path().join("AGENTS.md");
-        let seeded = "# agents\n\n## Tooling\n\nUse bun.\n\n## Other\n\nmore.\n";
-        std::fs::write(&agents_path, seeded).unwrap();
-
-        let mut o = opts(tmp.path());
-        o.agent = Some(HookAgentArg::Codex);
-        assert_eq!(run_setup_hooks(&o), ExitCode::SUCCESS);
-
-        let contents = std::fs::read_to_string(&agents_path).unwrap();
-        let tooling_idx = contents.find("## Tooling").unwrap();
-        let block_idx = contents.find(AGENTS_BLOCK_START).unwrap();
-        let other_idx = contents.find("## Other").unwrap();
-        assert!(
-            tooling_idx < block_idx && block_idx < other_idx,
-            "managed block should land between `## Tooling` and `## Other`"
-        );
-    }
-
-    #[test]
-    fn agents_block_appended_uses_hr_separator_when_no_heading() {
-        let tmp = tempdir().unwrap();
-        let agents_path = tmp.path().join("AGENTS.md");
-        std::fs::write(&agents_path, "# agents\n\nsome prose.\n").unwrap();
-
-        let mut o = opts(tmp.path());
-        o.agent = Some(HookAgentArg::Codex);
-        assert_eq!(run_setup_hooks(&o), ExitCode::SUCCESS);
-
-        let contents = std::fs::read_to_string(&agents_path).unwrap();
-        let hr_idx = contents.find("\n---\n").unwrap();
-        let block_idx = contents.find(AGENTS_BLOCK_START).unwrap();
-        assert!(
-            hr_idx < block_idx,
-            "expected `---` separator before managed block"
-        );
-    }
-
-    #[test]
-    fn is_fallow_handler_matches_canonical_and_legacy_paths() {
-        let unix = serde_json::json!({ "type": "command", "command": "$CLAUDE_PROJECT_DIR/.claude/hooks/fallow-gate.sh" });
-        let windows = serde_json::json!({ "type": "command", "command": "$CLAUDE_PROJECT_DIR\\.claude\\hooks\\fallow-gate.sh" });
-        let quoted = serde_json::json!({ "type": "command", "command": "\"$CLAUDE_PROJECT_DIR\"/.claude/hooks/fallow-gate.sh" });
-        let user_home = serde_json::json!({ "type": "command", "command": "\"$HOME\"/.claude/hooks/fallow-gate.sh" });
-        let legacy_home =
-            serde_json::json!({ "type": "command", "command": "~/.claude/hooks/fallow-gate.sh" });
-        let legacy_absolute = serde_json::json!({ "type": "command", "command": "\"/Users/bartwaardenburg/project/.claude/hooks/fallow-gate.sh\"" });
-        let legacy_windows_absolute = serde_json::json!({ "type": "command", "command": "\"C:/Users/bart/project/.claude/hooks/fallow-gate.sh\"" });
-        let unrelated = serde_json::json!({ "type": "command", "command": "bun run lint" });
-        let mentions_path = serde_json::json!({ "type": "command", "command": "bash -lc 'cp /tmp/fallow-gate.sh /tmp/fallow-gate.sh.bak && bun run lint'" });
-        assert!(is_fallow_handler(&unix));
-        assert!(is_fallow_handler(&windows));
-        assert!(is_fallow_handler(&quoted));
-        assert!(is_fallow_handler(&user_home));
-        assert!(is_fallow_handler(&legacy_home));
-        assert!(is_fallow_handler(&legacy_absolute));
-        assert!(is_fallow_handler(&legacy_windows_absolute));
-        assert!(!is_fallow_handler(&unrelated));
-        assert!(!is_fallow_handler(&mentions_path));
-    }
-
-    #[test]
     fn legacy_absolute_handler_is_replaced_with_canonical_command() {
         let tmp = tempdir().unwrap();
         std::fs::create_dir_all(tmp.path().join(".claude")).unwrap();
@@ -2735,16 +1811,6 @@ mod tests {
     }
 
     #[test]
-    fn agents_block_errors_on_invalid_utf8() {
-        let tmp = tempdir().unwrap();
-        let path = tmp.path().join("AGENTS.md");
-        std::fs::write(&path, [0xff, 0xfe, 0xfd]).unwrap();
-
-        let err = upsert_managed_block(&path, false).expect_err("invalid UTF-8 should error");
-        assert_eq!(err.kind(), ErrorKind::InvalidData);
-    }
-
-    #[test]
     fn gitignore_errors_on_invalid_utf8() {
         let tmp = tempdir().unwrap();
         std::fs::write(tmp.path().join(".gitignore"), [0xff, 0xfe, 0xfd]).unwrap();
@@ -2766,7 +1832,7 @@ mod tests {
 
         let mut uninstall = opts(tmp.path());
         uninstall.agent = Some(HookAgentArg::Claude);
-        uninstall.uninstall = true;
+        uninstall.flags = uninstall.flags.with(SetupHooksFlags::UNINSTALL);
         assert_eq!(run_setup_hooks(&uninstall), ExitCode::SUCCESS);
         assert!(!tmp.path().join(".claude/hooks/fallow-gate.sh").exists());
         let raw = std::fs::read_to_string(tmp.path().join(".claude/settings.json")).unwrap();
@@ -2799,7 +1865,7 @@ mod tests {
 
         let mut o = opts(tmp.path());
         o.agent = Some(HookAgentArg::Claude);
-        o.uninstall = true;
+        o.flags = o.flags.with(SetupHooksFlags::UNINSTALL);
         assert_eq!(run_setup_hooks(&o), ExitCode::SUCCESS);
 
         let raw = std::fs::read_to_string(tmp.path().join(".claude/settings.json")).unwrap();
@@ -2816,7 +1882,7 @@ mod tests {
     fn uninstall_is_idempotent_when_nothing_to_remove() {
         let tmp = tempdir().unwrap();
         let mut o = opts(tmp.path());
-        o.uninstall = true;
+        o.flags = o.flags.with(SetupHooksFlags::UNINSTALL);
         assert_eq!(run_setup_hooks(&o), crate::exit_codes::exit_invalid_input());
     }
 
@@ -2832,7 +1898,7 @@ mod tests {
         std::fs::write(tmp.path().join("AGENTS.md"), "# agents\n").unwrap();
 
         let mut o = opts(tmp.path());
-        o.uninstall = true;
+        o.flags = o.flags.with(SetupHooksFlags::UNINSTALL);
         assert_eq!(run_setup_hooks(&o), ExitCode::SUCCESS);
 
         let raw = std::fs::read_to_string(tmp.path().join(".claude/settings.json")).unwrap();
@@ -2850,8 +1916,8 @@ mod tests {
 
         let mut o = opts(tmp.path());
         o.agent = Some(HookAgentArg::Claude);
-        o.uninstall = true;
-        assert_eq!(run_setup_hooks(&o), ExitCode::SUCCESS);
+        o.flags = o.flags.with(SetupHooksFlags::UNINSTALL);
+        assert_eq!(run_setup_hooks(&o), crate::exit_codes::exit_invalid_input());
         assert!(script_path.is_file());
         let kept = std::fs::read_to_string(&script_path).unwrap();
         assert_eq!(kept, "#!/bin/sh\necho user-owned\n");
@@ -2866,30 +1932,10 @@ mod tests {
 
         let mut o = opts(tmp.path());
         o.agent = Some(HookAgentArg::Claude);
-        o.uninstall = true;
-        o.force = true;
+        o.flags = o.flags.with(SetupHooksFlags::UNINSTALL);
+        o.flags = o.flags.with(SetupHooksFlags::FORCE);
         assert_eq!(run_setup_hooks(&o), ExitCode::SUCCESS);
         assert!(!script_path.exists());
-    }
-
-    #[test]
-    fn uninstall_removes_managed_block_from_agents() {
-        let tmp = tempdir().unwrap();
-        let agents_path = tmp.path().join("AGENTS.md");
-        let seeded = format!(
-            "# agents\n\nprose before.\n\n---\n\n{AGENTS_BLOCK_START}\n{AGENTS_BLOCK_BODY}{AGENTS_BLOCK_END}\n"
-        );
-        std::fs::write(&agents_path, seeded).unwrap();
-
-        let mut o = opts(tmp.path());
-        o.agent = Some(HookAgentArg::Codex);
-        o.uninstall = true;
-        assert_eq!(run_setup_hooks(&o), ExitCode::SUCCESS);
-
-        let contents = std::fs::read_to_string(&agents_path).unwrap();
-        assert!(!contents.contains(AGENTS_BLOCK_START));
-        assert!(!contents.contains("Fallow local gate"));
-        assert!(contents.contains("prose before."));
     }
 
     #[test]
@@ -2901,8 +1947,8 @@ mod tests {
 
         let mut dry = opts(tmp.path());
         dry.agent = Some(HookAgentArg::Claude);
-        dry.uninstall = true;
-        dry.dry_run = true;
+        dry.flags = dry.flags.with(SetupHooksFlags::UNINSTALL);
+        dry.flags = dry.flags.with(SetupHooksFlags::DRY_RUN);
         assert_eq!(run_setup_hooks(&dry), ExitCode::SUCCESS);
 
         assert!(tmp.path().join(".claude/settings.json").is_file());
@@ -2919,112 +1965,6 @@ mod tests {
         o
     }
 
-    /// Runs `handler` through `sh -c` from `cwd` with a stub gate script at
-    /// `<install_root>/<dir>/hooks/fallow-gate.sh` that prints its cwd.
-    #[cfg(unix)]
-    fn run_handler_stub(
-        handler: &str,
-        dir: &str,
-        install_root: &Path,
-        cwd: &Path,
-        project_dir: &Path,
-    ) -> std::process::Output {
-        use std::os::unix::fs::PermissionsExt;
-        let hooks_dir = install_root.join(dir).join("hooks");
-        std::fs::create_dir_all(&hooks_dir).unwrap();
-        let script = hooks_dir.join("fallow-gate.sh");
-        std::fs::write(&script, "#!/bin/sh\npwd -P\n").unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-        std::fs::create_dir_all(cwd).unwrap();
-        let out = std::process::Command::new("sh")
-            .arg("-c")
-            .arg(handler)
-            .current_dir(cwd)
-            .env("CLAUDE_PROJECT_DIR", project_dir)
-            .output()
-            .unwrap();
-        std::fs::remove_file(&script).unwrap();
-        out
-    }
-
-    /// Codex and Claude do not block on exit 127, so a handler that cannot
-    /// find the script lets every commit through. Each project handler must
-    /// reach the install root from any cwd below it, also when the install
-    /// root is not the git root.
-    #[cfg(unix)]
-    #[test]
-    fn project_handlers_run_the_gate_from_the_install_root() {
-        let tmp = tempdir().unwrap();
-        let repo = tmp.path().canonicalize().unwrap();
-        std::fs::create_dir_all(repo.join(".git")).unwrap();
-        let nested = repo.join("packages/app");
-        for (handler, dir) in [
-            (CODEX_PROJECT_HANDLER_COMMAND, ".codex"),
-            (PROJECT_FALLOW_HANDLER_COMMAND, ".claude"),
-        ] {
-            for (install_root, cwd) in [
-                (&repo, repo.clone()),
-                (&repo, repo.join("src/deep")),
-                (&nested, nested.clone()),
-                (&nested, nested.join("src")),
-            ] {
-                let out = run_handler_stub(handler, dir, install_root, &cwd, &repo);
-                assert!(
-                    out.status.success(),
-                    "{dir} handler failed from {}",
-                    cwd.display()
-                );
-                assert_eq!(
-                    String::from_utf8_lossy(&out.stdout).trim(),
-                    install_root.to_string_lossy(),
-                    "wrong {dir} gate cwd from {}",
-                    cwd.display()
-                );
-            }
-        }
-    }
-
-    /// A nested worktree has its own `.git` entry. The walk must not reach the
-    /// gate of the checkout around it. Codex then has no gate; Claude falls
-    /// back to the script under `$CLAUDE_PROJECT_DIR`, run from the cwd.
-    #[cfg(unix)]
-    #[test]
-    fn project_handlers_stop_at_a_nested_worktree() {
-        let tmp = tempdir().unwrap();
-        let repo = tmp.path().canonicalize().unwrap();
-        std::fs::create_dir_all(repo.join(".git")).unwrap();
-        let worktree = repo.join(".claude/worktrees/feature");
-        std::fs::create_dir_all(&worktree).unwrap();
-        std::fs::write(worktree.join(".git"), "gitdir: elsewhere\n").unwrap();
-        let cwd = worktree.join("src");
-
-        let codex = run_handler_stub(CODEX_PROJECT_HANDLER_COMMAND, ".codex", &repo, &cwd, &repo);
-        assert!(
-            codex.stdout.is_empty(),
-            "the Codex handler ran the outer gate: {}",
-            String::from_utf8_lossy(&codex.stdout)
-        );
-        assert!(codex.status.success(), "a missing Codex gate must exit 0");
-        assert!(
-            codex.stderr.is_empty(),
-            "a missing Codex gate must stay quiet"
-        );
-
-        let claude = run_handler_stub(
-            PROJECT_FALLOW_HANDLER_COMMAND,
-            ".claude",
-            &repo,
-            &cwd,
-            &repo,
-        );
-        assert!(claude.status.success());
-        assert_eq!(
-            String::from_utf8_lossy(&claude.stdout).trim(),
-            cwd.to_string_lossy(),
-            "the Claude fallback must run from the cwd, not from the outer checkout"
-        );
-    }
-
     #[test]
     fn codex_install_writes_a_native_pretooluse_gate() {
         let tmp = tempdir().unwrap();
@@ -3036,7 +1976,7 @@ mod tests {
         assert_eq!(group["hooks"][0]["type"], "command");
         assert_eq!(
             group["hooks"][0]["command"],
-            "d=\"$(pwd)\"; until [ -f \"$d/.codex/hooks/fallow-gate.sh\" ] || [ -e \"$d/.git\" ] || [ \"$d\" = / ]; do d=\"$(dirname \"$d\")\"; done; if [ -f \"$d/.codex/hooks/fallow-gate.sh\" ]; then cd \"$d\" && exec ./.codex/hooks/fallow-gate.sh; fi; exit 0"
+            codex_project_handler_command(&install_root_below_git_top(tmp.path()))
         );
         let script_path = tmp.path().join(".codex/hooks/fallow-gate.sh");
         let script = std::fs::read_to_string(&script_path).unwrap();
@@ -3118,7 +2058,10 @@ mod tests {
         let bash = pretool[0]["hooks"].as_array().unwrap();
         assert_eq!(bash.len(), 2);
         assert_eq!(bash[0]["command"], "./scripts/my-check.sh");
-        assert_eq!(bash[1]["command"], CODEX_PROJECT_HANDLER_COMMAND);
+        assert_eq!(
+            bash[1]["command"],
+            codex_project_handler_command(&install_root_below_git_top(tmp.path()))
+        );
         assert_eq!(
             pretool[1]["hooks"][0]["command"],
             "./scripts/patch-check.sh"
@@ -3148,7 +2091,7 @@ mod tests {
         assert_eq!(run_setup_hooks(&codex_opts(tmp.path())), ExitCode::SUCCESS);
 
         let mut o = codex_opts(tmp.path());
-        o.uninstall = true;
+        o.flags = o.flags.with(SetupHooksFlags::UNINSTALL);
         assert_eq!(run_setup_hooks(&o), ExitCode::SUCCESS);
 
         assert_eq!(
@@ -3166,7 +2109,7 @@ mod tests {
         let tmp = tempdir().unwrap();
         assert_eq!(run_setup_hooks(&codex_opts(tmp.path())), ExitCode::SUCCESS);
         let mut o = codex_opts(tmp.path());
-        o.uninstall = true;
+        o.flags = o.flags.with(SetupHooksFlags::UNINSTALL);
         assert_eq!(run_setup_hooks(&o), ExitCode::SUCCESS);
         assert!(!tmp.path().join(".codex/hooks.json").exists());
         assert!(!tmp.path().join(".codex/hooks").exists());
@@ -3176,23 +2119,29 @@ mod tests {
     fn codex_uninstall_keeps_a_user_edited_script() {
         let tmp = tempdir().unwrap();
         assert_eq!(run_setup_hooks(&codex_opts(tmp.path())), ExitCode::SUCCESS);
+        let hooks_json = tmp.path().join(".codex/hooks.json");
+        let original_hooks = std::fs::read_to_string(&hooks_json).unwrap();
         let script = tmp.path().join(".codex/hooks/fallow-gate.sh");
         std::fs::write(&script, "#!/bin/sh\necho mine\n").unwrap();
         let mut o = codex_opts(tmp.path());
-        o.uninstall = true;
-        let report = execute_agent_hooks(&o, Mode::Uninstall).unwrap().unwrap();
-        assert!(matches!(
-            report.codex.unwrap().gate.script_outcome,
-            ScriptOutcome::UserEditedPreserved
-        ));
+        o.flags = o.flags.with(SetupHooksFlags::UNINSTALL);
+        let err = execute_agent_hooks(&o, Mode::Uninstall).unwrap_err();
+        assert!(
+            err.contains("fallow-gate.sh") && err.contains("--force"),
+            "{err}"
+        );
         assert!(script.is_file());
+        assert_eq!(
+            std::fs::read_to_string(&hooks_json).unwrap(),
+            original_hooks
+        );
     }
 
     #[test]
     fn codex_dry_run_does_not_touch_files() {
         let tmp = tempdir().unwrap();
         let mut o = codex_opts(tmp.path());
-        o.dry_run = true;
+        o.flags = o.flags.with(SetupHooksFlags::DRY_RUN);
         let report = execute_agent_hooks(&o, Mode::Install).unwrap().unwrap();
         let codex = report.codex.unwrap();
         assert!(matches!(
@@ -3218,16 +2167,17 @@ mod tests {
 
     #[test]
     fn codex_user_scope_handler_points_at_home() {
-        let desired = desired_codex_hooks(true);
+        let desired = desired_codex_hooks(true, Path::new("/work/app"));
         assert_eq!(
             desired["hooks"]["PreToolUse"][0]["hooks"][0]["command"],
-            "cd \"./$(git rev-parse --show-cdup 2>/dev/null)\" && \"$HOME\"/.codex/hooks/fallow-gate.sh"
+            "cd -P \"./$(git -c safe.bareRepository=explicit rev-parse --show-cdup 2>/dev/null)\" && \"$HOME\"/.codex/hooks/fallow-gate.sh"
         );
         assert!(is_fallow_handler(
             &desired["hooks"]["PreToolUse"][0]["hooks"][0]
         ));
         assert!(is_fallow_handler(
-            &desired_codex_hooks(false)["hooks"]["PreToolUse"][0]["hooks"][0]
+            &desired_codex_hooks(false, Path::new("/work/app"))["hooks"]["PreToolUse"][0]["hooks"]
+                [0]
         ));
         assert!(!is_fallow_handler(&serde_json::json!({
             "type": "command",
@@ -3253,17 +2203,23 @@ mod tests {
         let json = serde_json::to_value(&status).unwrap();
         assert_eq!(json["codex_gate"]["installed"], true);
     }
-
-    #[test]
-    fn agents_block_is_routing_guidance_not_the_gate() {
-        let body = agents_block_body();
-        assert!(!body.contains("Fallow local gate"));
-        assert!(body.contains("PreToolUse hook"));
-        assert!(body.contains("fallow audit --format json --quiet --explain --gate-marker agent"));
-    }
 }
+
+#[cfg(test)]
+#[path = "setup_hooks_safety_tests.rs"]
+mod safety_tests;
 
 // Tests for the audit root of the generated gate script.
 #[cfg(all(test, unix))]
 #[path = "setup_hooks_gate_tests.rs"]
 mod gate_audit_root_tests;
+
+// Tests for the install lookup of the generated gate script.
+#[cfg(all(test, unix))]
+#[path = "setup_hooks_resolution_tests.rs"]
+mod gate_resolution_tests;
+
+// Tests for the project hook handlers.
+#[cfg(all(test, unix))]
+#[path = "setup_hooks_handler_tests.rs"]
+mod handler_tests;

@@ -52,11 +52,7 @@ fn run(dir: &TempDir, extra: &[&str], env: &[(&str, &str)]) -> CommandOutput {
         .args(["--format", "json", "--no-cache"])
         .args(extra);
     let output = cmd.output().expect("run fallow");
-    CommandOutput {
-        stdout: String::from_utf8_lossy(&output.stdout).to_string(),
-        stderr: String::from_utf8_lossy(&output.stderr).to_string(),
-        code: output.status.code().unwrap_or(-1),
-    }
+    CommandOutput::from_process(output)
 }
 
 fn diagnostic_kinds(output: &CommandOutput) -> Vec<String> {
@@ -78,17 +74,6 @@ fn quiet_hides_the_parse_warning_and_keeps_the_diagnostic() {
         output.stderr
     );
     assert!(diagnostic_kinds(&output).contains(&"source-parse-degraded".to_owned()));
-}
-
-#[test]
-fn a_run_without_quiet_prints_the_parse_warning() {
-    let project = broken_project("{}");
-    let output = run(&project, &[], &[]);
-    assert!(
-        output.stderr.contains(PARSE_WARNING),
-        "stderr: {}",
-        output.stderr
-    );
 }
 
 #[test]
@@ -115,12 +100,28 @@ fn fallow_quiet_acts_as_the_quiet_flag() {
 
 #[test]
 fn quiet_keeps_config_load_warnings() {
-    let project = broken_project(r#"{"rules":{"unused-filez":"warn"}}"#);
+    let project = broken_project(r#"{"workspaces":{"unknown":true}}"#);
     let output = run(&project, &["--quiet"], &[]);
     assert!(
-        output.stderr.contains("unknown rule 'unused-filez'"),
+        output.stderr.contains("workspaces.unknown"),
         "stderr: {}",
         output.stderr
     );
     assert!(!output.stderr.contains(PARSE_WARNING));
+}
+
+#[test]
+fn quiet_reports_an_unknown_rule_as_a_json_config_error() {
+    let project = broken_project(r#"{"rules":{"unused-filez":"warn"}}"#);
+    let output = run(&project, &["--quiet"], &[]);
+    assert_eq!(output.code, 2, "{}", output.stderr);
+    assert!(output.stderr.is_empty(), "{}", output.stderr);
+    let error = parse_json(&output);
+    assert_eq!(error["exit_code"], 2);
+    let message = error["message"].as_str().unwrap();
+    assert!(
+        message.contains("unknown rule 'unused-filez' in rules"),
+        "{message}"
+    );
+    assert!(message.contains("did you mean 'unused-file'?"), "{message}");
 }

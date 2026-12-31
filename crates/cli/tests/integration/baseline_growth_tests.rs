@@ -295,7 +295,8 @@ fn audit_judges_its_dead_code_baseline_against_the_base() {
 fn a_command_without_a_baseline_rejects_the_flag() {
     let dir = committed_baseline_on_main();
     let output = run_fallow_raw(&[
-        "list",
+        "project",
+        "info",
         "--root",
         root_arg(&dir),
         "--quiet",
@@ -306,9 +307,9 @@ fn a_command_without_a_baseline_rejects_the_flag() {
 
 /// Each command that loads a baseline publishes the gate in its own envelope.
 #[test]
-fn dupes_health_and_the_bare_run_publish_the_gate() {
+fn duplication_health_and_the_bare_run_publish_the_gate() {
     let dir = project();
-    for command in ["dupes", "health"] {
+    for command in ["duplication", "health"] {
         let path = dir.path().join(format!("{command}-baseline.json"));
         let path = path.display().to_string();
         let saved = run_fallow_raw(&[
@@ -325,7 +326,7 @@ fn dupes_health_and_the_bare_run_publish_the_gate() {
     save_dead_code_baseline(&dir);
     commit_all(dir.path(), "save baselines");
 
-    for command in ["dupes", "health"] {
+    for command in ["duplication", "health"] {
         let path = dir.path().join(format!("{command}-baseline.json"));
         let path = path.display().to_string();
         let output = run_fallow_raw(&[
@@ -343,7 +344,7 @@ fn dupes_health_and_the_bare_run_publish_the_gate() {
             "main",
         ]);
         assert_eq!(output.code, 0, "{command}: {}", output.stderr);
-        let json = parse_json(&output);
+        let json = crate::common::parse_analysis(&output);
         assert_eq!(
             json["gate_outcomes"]["baseline-growth"]["status"], "pass",
             "{command}: {}",
@@ -357,7 +358,7 @@ fn dupes_health_and_the_bare_run_publish_the_gate() {
     let output = run_fallow_raw(&[
         "--root",
         root_arg(&dir),
-        "--only",
+        "--only-analyses",
         "dead-code",
         "--format",
         "json",
@@ -370,7 +371,7 @@ fn dupes_health_and_the_bare_run_publish_the_gate() {
         "main",
     ]);
     assert_eq!(output.code, 1, "stderr: {}", output.stderr);
-    let json = parse_json(&output);
+    let json = crate::common::parse_analysis(&output);
     assert_eq!(
         json["gate_outcomes"]["baseline-growth"]["status"], "fail",
         "gates: {}",
@@ -383,4 +384,95 @@ fn dupes_health_and_the_bare_run_publish_the_gate() {
         "the section does not repeat the root entry: {}",
         json["check"]
     );
+}
+
+/// The base branch keeps its v3 file until the migration merges (issue #7386).
+#[test]
+fn a_v4_baseline_is_compared_with_the_v3_file_of_the_base() {
+    for (command, base, code, message) in [
+        (
+            "dead-code",
+            r#"{"kind":"dead-code","identity":"dc1","unused_files":["unused-file:src/old.ts"],"unused_dependencies":[],"unused_exports":[],"unused_types":[],"unused_dev_dependencies":[]}"#,
+            0,
+            "",
+        ),
+        (
+            "dead-code",
+            r#"{"kind":"dead-code","identity":"dc1","unused_files":[],"unused_dependencies":[],"unused_exports":[],"unused_types":[],"unused_dev_dependencies":[]}"#,
+            1,
+            "unused_files: unused-file:src/old.ts",
+        ),
+        (
+            "dead-code",
+            r#"{"kind":"dead-code","unused_files":[],"unused_dependencies":["lodash"],"unused_exports":[],"unused_types":[],"unused_dev_dependencies":[]}"#,
+            2,
+            "Add the options again after the merge",
+        ),
+        (
+            "duplication",
+            r#"{"kind":"dupes","normalized_clone_fingerprints":[]}"#,
+            0,
+            "",
+        ),
+        ("health", r#"{"kind":"health"}"#, 0, ""),
+    ] {
+        let dir = project();
+        let baseline = baseline_arg(&dir);
+        std::fs::write(&baseline, base).expect("v3 baseline");
+        commit_all(dir.path(), "v3 baseline");
+        git(dir.path(), &["checkout", "-b", "migrate"]);
+        std::fs::remove_file(&baseline).expect("remove the v3 baseline");
+        let common = [command, "--root", root_arg(&dir), "--quiet", "--no-cache"];
+        run_fallow_raw(&[&common[..], &["--save-baseline", &baseline]].concat());
+
+        let gate = [
+            "--baseline",
+            &baseline,
+            "--fail-on-baseline-growth",
+            "--baseline-base",
+            "main",
+        ];
+        let output = run_fallow_raw(&[&common[..], &gate].concat());
+        assert_eq!(output.code, code, "{command} {base}: {}", output.stderr);
+        assert!(
+            output.stderr.contains(message),
+            "{command} {base}: {}",
+            output.stderr
+        );
+    }
+}
+
+/// The migration does not convert a v3 health baseline that has no functions.
+#[test]
+fn a_v3_baseline_in_the_current_branch_gets_the_command_that_saves_it() {
+    let dir = project();
+    let baseline = baseline_arg(&dir);
+    std::fs::write(&baseline, r#"{"kind":"health","finding_counts":{"src/old.ts":{"complexity_high":{"count":1}}},"file_lines_categories":true}"#).expect("v3 baseline");
+    commit_all(dir.path(), "v3 baseline");
+    let output = run_fallow_raw(&[
+        "health",
+        "--root",
+        root_arg(&dir),
+        "--quiet",
+        "--no-cache",
+        "--baseline",
+        &baseline,
+        "--fail-on-baseline-growth",
+        "--baseline-base",
+        "main",
+    ]);
+    assert_eq!(output.code, 2, "{}", output.stderr);
+    assert!(
+        output.stderr.contains("fallow health --save-baseline"),
+        "{}",
+        output.stderr
+    );
+    assert!(
+        output
+            .stderr
+            .contains("--baseline fallow-baseline.json --write"),
+        "{}",
+        output.stderr
+    );
+    assert!(!output.stderr.contains("at main"), "{}", output.stderr);
 }

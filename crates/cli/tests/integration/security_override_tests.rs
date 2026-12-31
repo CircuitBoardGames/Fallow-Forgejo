@@ -1,8 +1,8 @@
 //! Per-path `overrides[].rules` for the security rules (issue #2985): an `off`
 //! override drops the security candidates in matching files, an `error`
 //! override makes `fallow security` exit 1, and files outside the override
-//! glob keep the top-level severity. The tests cover `security-sink` and
-//! `security-client-server-leak`. A leak override matches the `"use client"`
+//! glob keep the top-level severity. The tests cover `security-sinks` and
+//! `server-leaks`. A leak override matches the `"use client"`
 //! file, not the server module on the trace.
 
 #![allow(
@@ -40,10 +40,17 @@ fn write_project(root: &Path, overrides: &str) {
     .expect("config");
 }
 
-/// Run `fallow security --format json` and return `(exit_code, sink paths)`.
+/// Run `fallow security --candidates --format json` and return `(exit_code, sink paths)`.
 fn run_security(root: &Path) -> (i32, Vec<String>) {
     let out = Command::new(fallow_bin())
-        .args(["security", "--format", "json", "--quiet", "--no-cache"])
+        .args([
+            "security",
+            "--candidates",
+            "--format",
+            "json",
+            "--quiet",
+            "--no-cache",
+        ])
         .arg("--root")
         .arg(root)
         .env("RUST_LOG", "")
@@ -54,15 +61,16 @@ fn run_security(root: &Path) -> (i32, Vec<String>) {
         .expect("run fallow security");
     let json: serde_json::Value =
         serde_json::from_slice(&out.stdout).expect("security output should be valid JSON");
-    let mut paths: Vec<String> = json["security_findings"]
+    let mut paths: Vec<String> = json["findings"]
         .as_array()
-        .expect("security_findings array")
+        .expect("findings array")
         .iter()
+        .map(|row| &row["details"])
         .filter(|finding| finding["kind"] == "tainted-sink")
         .map(|finding| finding["path"].as_str().expect("path").replace('\\', "/"))
         .collect();
     paths.sort();
-    (out.status.code().unwrap_or(-1), paths)
+    (crate::common::exit_code(&out), paths)
 }
 
 #[test]
@@ -70,7 +78,7 @@ fn security_override_off_drops_findings_in_matching_files() {
     let dir = tempfile::tempdir().expect("tempdir");
     write_project(
         dir.path(),
-        r#"[{ "files": ["src/generated/**"], "rules": { "security-sink": "off" } }]"#,
+        r#"[{ "files": ["src/generated/**"], "rules": { "security-sinks": "off" } }]"#,
     );
 
     let (code, paths) = run_security(dir.path());
@@ -84,7 +92,7 @@ fn security_override_error_fails_the_run_while_top_level_is_warn() {
     let dir = tempfile::tempdir().expect("tempdir");
     write_project(
         dir.path(),
-        r#"[{ "files": ["src/generated/**"], "rules": { "security-sink": "error" } }]"#,
+        r#"[{ "files": ["src/generated/**"], "rules": { "security-sinks": "error" } }]"#,
     );
 
     let (code, paths) = run_security(dir.path());
@@ -104,8 +112,8 @@ fn security_override_does_not_change_files_outside_its_glob() {
     let dir = tempfile::tempdir().expect("tempdir");
     write_project(
         dir.path(),
-        r#"[{ "files": ["src/vendor/**"], "rules": { "security-sink": "error" } },
-            { "files": ["src/legacy/**"], "rules": { "security-sink": "off" } }]"#,
+        r#"[{ "files": ["src/vendor/**"], "rules": { "security-sinks": "error" } },
+            { "files": ["src/legacy/**"], "rules": { "security-sinks": "off" } }]"#,
     );
 
     let (code, paths) = run_security(dir.path());
@@ -164,15 +172,16 @@ fn run_security_leaks(root: &Path) -> (i32, Vec<String>) {
         .expect("run fallow security");
     let json: serde_json::Value =
         serde_json::from_slice(&out.stdout).expect("security output should be valid JSON");
-    let mut paths: Vec<String> = json["security_findings"]
+    let mut paths: Vec<String> = json["findings"]
         .as_array()
-        .expect("security_findings array")
+        .expect("findings array")
         .iter()
+        .map(|row| &row["details"])
         .filter(|finding| finding["kind"] == "client-server-leak")
         .map(|finding| finding["path"].as_str().expect("path").replace('\\', "/"))
         .collect();
     paths.sort();
-    (out.status.code().unwrap_or(-1), paths)
+    (crate::common::exit_code(&out), paths)
 }
 
 #[test]
@@ -180,7 +189,7 @@ fn security_client_server_leak_override_off_drops_the_use_client_file() {
     let dir = tempfile::tempdir().expect("tempdir");
     write_leak_project(
         dir.path(),
-        r#"[{ "files": ["src/generated/**"], "rules": { "security-client-server-leak": "off" } }]"#,
+        r#"[{ "files": ["src/generated/**"], "rules": { "server-leaks": "off" } }]"#,
     );
 
     let (code, paths) = run_security_leaks(dir.path());
@@ -194,7 +203,7 @@ fn security_client_server_leak_override_error_fails_the_run() {
     let dir = tempfile::tempdir().expect("tempdir");
     write_leak_project(
         dir.path(),
-        r#"[{ "files": ["src/generated/**"], "rules": { "security-client-server-leak": "error" } }]"#,
+        r#"[{ "files": ["src/generated/**"], "rules": { "server-leaks": "error" } }]"#,
     );
 
     let (code, paths) = run_security_leaks(dir.path());
@@ -215,7 +224,7 @@ fn security_client_server_leak_override_on_the_server_module_does_not_apply() {
     let dir = tempfile::tempdir().expect("tempdir");
     write_leak_project(
         dir.path(),
-        r#"[{ "files": ["src/server.ts"], "rules": { "security-client-server-leak": "off" } }]"#,
+        r#"[{ "files": ["src/server.ts"], "rules": { "server-leaks": "off" } }]"#,
     );
 
     let (code, paths) = run_security_leaks(dir.path());
@@ -230,11 +239,18 @@ fn security_client_server_leak_override_on_the_server_module_does_not_apply() {
     );
 }
 
-/// Run `fallow security --format json` and return the `dead_code.kind` of each
+/// Run `fallow security --candidates --format json` and return the `dead_code.kind` of each
 /// tainted-sink candidate, keyed by path (issue #3853).
 fn run_security_dead_code(root: &Path) -> Vec<(String, Option<String>)> {
     let out = Command::new(fallow_bin())
-        .args(["security", "--format", "json", "--quiet", "--no-cache"])
+        .args([
+            "security",
+            "--candidates",
+            "--format",
+            "json",
+            "--quiet",
+            "--no-cache",
+        ])
         .arg("--root")
         .arg(root)
         .env("RUST_LOG", "")
@@ -245,10 +261,11 @@ fn run_security_dead_code(root: &Path) -> Vec<(String, Option<String>)> {
         .expect("run fallow security");
     let json: serde_json::Value =
         serde_json::from_slice(&out.stdout).expect("security output should be valid JSON");
-    let mut rows: Vec<(String, Option<String>)> = json["security_findings"]
+    let mut rows: Vec<(String, Option<String>)> = json["findings"]
         .as_array()
-        .expect("security_findings array")
+        .expect("findings array")
         .iter()
+        .map(|row| &row["details"])
         .filter(|finding| finding["kind"] == "tainted-sink")
         .map(|finding| {
             (
@@ -309,8 +326,8 @@ fn security_dead_code_note_follows_unused_files_and_exports_overrides() {
     write_dead_code_project(
         dir.path(),
         r#"[
-            { "files": ["scripts/**"], "rules": { "unused-files": "off" } },
-            { "files": ["src/lib.js"], "rules": { "unused-exports": "off" } }
+            { "files": ["scripts/**"], "rules": { "unused-file": "off" } },
+            { "files": ["src/lib.js"], "rules": { "unused-export": "off" } }
         ]"#,
     );
     assert_eq!(
@@ -320,5 +337,60 @@ fn security_dead_code_note_follows_unused_files_and_exports_overrides() {
             ("src/lib.js".to_owned(), None),
         ],
         "an off override removes the dead-code note for matching files"
+    );
+}
+
+/// Kinds of `workspace_diagnostics` in the JSON output of `subcommand`.
+fn diagnostic_kinds(subcommand: &str, root: &Path) -> Vec<String> {
+    let out = crate::common::run_fallow_in_root(
+        subcommand,
+        root,
+        &["--format", "json", "--quiet", "--no-cache"],
+    );
+    let json = crate::common::parse_json(&out);
+    json["workspace_diagnostics"]
+        .as_array()
+        .map_or_default(|entries| {
+            entries
+                .iter()
+                .filter_map(|entry| entry["kind"].as_str().map(str::to_owned))
+                .collect()
+        })
+}
+
+#[test]
+fn explicit_off_disables_the_leak_diagnostic_on_every_command() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    std::fs::create_dir_all(root.join("src")).expect("src dir");
+    std::fs::write(
+        root.join("package.json"),
+        r#"{ "name": "no-client-roots", "private": true, "type": "module", "main": "src/main.js" }"#,
+    )
+    .expect("package");
+    std::fs::write(
+        root.join("src/config.js"),
+        "export const apiKey = process.env.API_SECRET;\n",
+    )
+    .expect("config module");
+    std::fs::write(
+        root.join("src/main.js"),
+        "import { apiKey } from \"./config.js\";\nconsole.log(apiKey);\n",
+    )
+    .expect("entry");
+    std::fs::write(
+        root.join(".fallowrc.json"),
+        r#"{ "rules": { "server-leaks": "off" } }"#,
+    )
+    .expect("fallow config");
+
+    let kind = "client-server-leak-no-client-roots".to_owned();
+    assert!(
+        !diagnostic_kinds("security", root).contains(&kind),
+        "security must honor explicit off"
+    );
+    assert!(
+        !diagnostic_kinds("dead-code", root).contains(&kind),
+        "dead-code keeps the rule off"
     );
 }

@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Duplication Accuracy Baseline -- evaluate fallow dupes against ground truth
+# Duplication Accuracy Baseline -- evaluate fallow duplication against ground truth
 #
-# Runs fallow dupes in all 4 modes + defaults, captures JSON output, and scores
+# Runs fallow duplication in all 4 modes + defaults, captures JSON output, and scores
 # it with evaluate-results.py against the committed floor. Exits non-zero when a
 # mode drops below the floor.
 #
@@ -35,9 +35,21 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
+SCRATCH_RESULTS_DIR=""
+TMP_CONFIG_DIR=""
+cleanup() {
+    if [[ -n "${TMP_CONFIG_DIR}" ]]; then
+        rm -rf "${TMP_CONFIG_DIR}"
+    fi
+    if [[ -n "${SCRATCH_RESULTS_DIR}" ]]; then
+        rm -rf "${SCRATCH_RESULTS_DIR}"
+    fi
+}
+trap cleanup EXIT
+
 if [[ -z "${RESULTS_DIR}" ]]; then
-    RESULTS_DIR="$(mktemp -d)"
-    trap 'rm -rf "${RESULTS_DIR}"' EXIT
+    SCRATCH_RESULTS_DIR="$(mktemp -d)"
+    RESULTS_DIR="${SCRATCH_RESULTS_DIR}"
 fi
 mkdir -p "${RESULTS_DIR}"
 
@@ -51,45 +63,55 @@ run_mode() {
     local min_tokens="${2:-30}"
     local min_lines="${3:-3}"
     local label="${4:-$mode}"
-    local output_file="${RESULTS_DIR}/dupes-${label}.json"
+    local extra_config="${5:-}"
+    local output_file="${RESULTS_DIR}/duplication-${label}.json"
 
     echo "--- Running mode: ${label} ---"
+
+    local config_args=()
+    TMP_CONFIG_DIR=""
+    if [[ -n "${extra_config}" ]]; then
+        TMP_CONFIG_DIR="$(mktemp -d "${TMPDIR:-/tmp}/fallow-bench-config.XXXXXX")"
+        printf '%s\n' "${extra_config}" > "${TMP_CONFIG_DIR}/config.json"
+        config_args=(--config "${TMP_CONFIG_DIR}/config.json")
+    fi
 
     # Exit 1 means findings were reported, which is the normal case here. Only
     # exit 2 and above are execution errors worth aborting on.
     local exit_code=0
-    "${FALLOW_CMD[@]}" dupes \
+    "${FALLOW_CMD[@]}" duplication \
         --mode "${mode}" \
         --min-tokens "${min_tokens}" \
         --min-lines "${min_lines}" \
+        ${config_args[@]+"${config_args[@]}"} \
         --format json \
         --quiet \
         --no-cache \
         --root "${CORPUS_DIR}" \
         > "${output_file}" 2>/dev/null || exit_code=$?
 
+    if [[ -n "${TMP_CONFIG_DIR}" ]]; then
+        rm -rf "${TMP_CONFIG_DIR}"
+        TMP_CONFIG_DIR=""
+    fi
+
     if [[ ${exit_code} -ge 2 ]]; then
-        echo "Error: fallow dupes --mode ${mode} exited ${exit_code}" >&2
+        echo "Error: fallow duplication --mode ${mode} exited ${exit_code}" >&2
         exit "${exit_code}"
     fi
 
     if ! python3 -c "import json,sys; json.load(open(sys.argv[1]))" "${output_file}"; then
-        echo "Error: fallow dupes --mode ${mode} did not produce valid JSON" >&2
+        echo "Error: fallow duplication --mode ${mode} did not produce valid JSON" >&2
         exit 2
     fi
-
-    local groups
-    groups=$(python3 -c "import json,sys; print(len(json.load(open(sys.argv[1]))['clone_groups']))" "${output_file}")
-    echo "  Clone groups found: ${groups}"
-    echo ""
 }
 
-run_mode strict 30 3
-run_mode mild 30 3
-run_mode weak 30 3
-run_mode semantic 30 3
+run_mode exact 30 3 strict
+run_mode exact 30 3 mild
+run_mode exact 30 3 weak '{"duplication":{"normalization":{"ignoreStringValues":true}}}'
+run_mode loose 30 3 semantic '{"duplication":{"normalization":{"consistentIdentifiers":false}}}'
 
 # Also run with default settings for comparison
-run_mode mild 50 5 defaults
+run_mode exact 50 5 defaults
 
 python3 "${SCRIPT_DIR}/evaluate-results.py" --results-dir "${RESULTS_DIR}" ${UPDATE_FLOOR:+"${UPDATE_FLOOR}"}

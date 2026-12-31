@@ -6,12 +6,15 @@
 use std::path::{Path, PathBuf};
 
 use oxc_ast::ast::{Expression, ObjectExpression};
-use oxc_span::SourceType;
 use rustc_hash::FxHashSet;
 
-use super::{Plugin, PluginResult, UsedExportRule, config_parser};
+use super::config_modules::path_from_root;
+use super::{
+    MarkdownDialect, MarkdownSource, Plugin, PluginContext, PluginResult, UsedExportRule,
+    config_parser,
+};
 
-const ENABLERS: &[&str] = &["@docusaurus/core"];
+const CORE_PACKAGE: &str = "@docusaurus/core";
 
 const ENTRY_PATTERNS: &[&str] = &[
     "docs/**/*.{md,mdx}",
@@ -20,18 +23,25 @@ const ENTRY_PATTERNS: &[&str] = &[
     "sidebars.{js,ts}",
     "src/theme/*.{ts,tsx,js,jsx}",
     "src/theme/**/index.{ts,tsx,js,jsx}",
+    NESTED_THEME_COMPONENT,
     "versioned_docs/**/*.{md,mdx}",
     "i18n/*/docusaurus-plugin-content-docs/**/*.{md,mdx}",
     "i18n/*/docusaurus-plugin-content-blog/**/*.{md,mdx}",
     "i18n/*/docusaurus-plugin-content-pages/**/*.{md,mdx}",
 ];
 
-const CONFIG_PATTERNS: &[&str] = &["docusaurus.config.{js,ts,mjs}"];
+/// A nested theme component such as `src/theme/NavbarItem/ComponentTypes.js`,
+/// which shadows `@theme/NavbarItem/ComponentTypes`. Theme component paths
+/// use `PascalCase` names, so a lowercase helper file in a swizzled folder
+/// stays an ordinary module.
+const NESTED_THEME_COMPONENT: &str = "src/theme/**/[A-Z]*.{ts,tsx,js,jsx}";
 
-const ALWAYS_USED: &[&str] = &["docusaurus.config.{js,ts,mjs}"];
+const CONFIG_PATTERNS: &[&str] = &["docusaurus.config.{js,ts,mjs,cjs,mts,cts}"];
+
+const ALWAYS_USED: &[&str] = &["docusaurus.config.{js,ts,mjs,cjs,mts,cts}"];
 
 const TOOLING_DEPENDENCIES: &[&str] = &[
-    "@docusaurus/core",
+    CORE_PACKAGE,
     "@docusaurus/preset-classic",
     "@docusaurus/plugin-content-docs",
     "@docusaurus/plugin-content-blog",
@@ -39,15 +49,42 @@ const TOOLING_DEPENDENCIES: &[&str] = &[
     "@docusaurus/theme-classic",
 ];
 
-/// Virtual module prefixes provided by Docusaurus at build time.
-/// These are resolved by the Docusaurus bundler and should not be
-/// flagged as unlisted dependencies.
+/// Module names that the Docusaurus bundler aliases at build time. An import
+/// of one of these is not an unlisted dependency.
+///
+/// `@docusaurus/core` aliases one `@docusaurus/<name>` per file in its
+/// `lib/client/exports` directory. Other names in the `@docusaurus/` scope,
+/// such as `@docusaurus/theme-common` and `@docusaurus/types`, are npm
+/// packages that a site must list. The list is the union of Docusaurus 2.0
+/// to 3.10. Each client entry ends with `/`: `matches_virtual_prefix` then
+/// matches the bare module and its subpaths, not a longer package name such
+/// as `@docusaurus/routerx`.
 const VIRTUAL_MODULE_PREFIXES: &[&str] = &[
     "@theme/",
     "@theme-original/",
-    "@docusaurus/",
+    "@theme-init/",
     "@site/",
     "@generated/",
+    "@docusaurus/BrowserOnly/",
+    "@docusaurus/ComponentCreator/",
+    "@docusaurus/constants/",
+    "@docusaurus/ErrorBoundary/",
+    "@docusaurus/ExecutionEnvironment/",
+    "@docusaurus/Head/",
+    "@docusaurus/Interpolate/",
+    "@docusaurus/isInternalUrl/",
+    "@docusaurus/Link/",
+    "@docusaurus/Noop/",
+    "@docusaurus/renderRoutes/",
+    "@docusaurus/router/",
+    "@docusaurus/Translate/",
+    "@docusaurus/useBaseUrl/",
+    "@docusaurus/useBrokenLinks/",
+    "@docusaurus/useDocusaurusContext/",
+    "@docusaurus/useGlobalData/",
+    "@docusaurus/useIsBrowser/",
+    "@docusaurus/useIsomorphicLayoutEffect/",
+    "@docusaurus/useRouteContext/",
 ];
 
 const DEFAULT_EXPORTS: &[&str] = &["default"];
@@ -65,11 +102,42 @@ impl Plugin for DocusaurusPlugin {
     }
 
     fn enablers(&self) -> &'static [&'static str] {
-        ENABLERS
+        &[CORE_PACKAGE]
     }
 
     fn entry_patterns(&self) -> &'static [&'static str] {
         ENTRY_PATTERNS
+    }
+
+    fn markdown_sources(&self, ctx: &PluginContext<'_>) -> Vec<MarkdownSource> {
+        if !can_use_docusaurus(ctx) {
+            return Vec::new();
+        }
+        for extension in ["js", "ts", "mjs", "cjs", "mts", "cts"] {
+            let path = ctx.root.join(format!("docusaurus.config.{extension}"));
+            if let Some(pages) = ctx.with_config_file(&path, |ast| {
+                if matches!(
+                    ast.string(&["markdown", "format"]).as_deref(),
+                    Some("md" | "detect")
+                ) {
+                    return Vec::new();
+                }
+                let result = self.resolve_config(ast, ctx.root);
+                if result.replace_entry_patterns {
+                    markdown_pages(
+                        result
+                            .entry_patterns
+                            .iter()
+                            .map(|rule| rule.pattern.as_str()),
+                    )
+                } else {
+                    markdown_pages(ENTRY_PATTERNS.iter().copied())
+                }
+            }) {
+                return pages;
+            }
+        }
+        markdown_pages(ENTRY_PATTERNS.iter().copied())
     }
 
     fn config_patterns(&self) -> &'static [&'static str] {
@@ -88,24 +156,40 @@ impl Plugin for DocusaurusPlugin {
         VIRTUAL_MODULE_PREFIXES
     }
 
+    /// `@site/` names the site directory, so `@site/src/components/x`
+    /// imports a file of the site.
+    fn path_aliases(&self, _root: &Path) -> Vec<(&'static str, String)> {
+        vec![("@site/", String::new())]
+    }
+
     fn used_exports(&self) -> Vec<(&'static str, &'static [&'static str])> {
         vec![
             ("src/pages/**/*.{ts,tsx,js,jsx}", DEFAULT_EXPORTS),
             ("sidebars.{js,ts}", DEFAULT_EXPORTS),
             ("src/theme/*.{ts,tsx,js,jsx}", DEFAULT_EXPORTS),
             ("src/theme/**/index.{ts,tsx,js,jsx}", DEFAULT_EXPORTS),
+            (NESTED_THEME_COMPONENT, DEFAULT_EXPORTS),
         ]
     }
 
-    fn resolve_config(&self, config_path: &Path, source: &str, root: &Path) -> PluginResult {
+    fn config_base(&self) -> super::registry::ConfigBase {
+        super::registry::ConfigBase::WorkingDirectory
+    }
+
+    fn resolve_config(
+        &self,
+        ast: &config_parser::ParsedConfigAst<'_, '_>,
+        root: &Path,
+    ) -> PluginResult {
         let mut result = PluginResult::default();
         let mut referenced_dependencies = FxHashSet::default();
 
-        for import in config_parser::extract_imports(source, config_path) {
+        let parsed = parse_docusaurus_config(ast, root);
+        for import in ast.imports() {
             referenced_dependencies.insert(crate::resolve::extract_package_name(&import));
         }
 
-        let Some(parsed) = parse_docusaurus_config(source, config_path, root) else {
+        let Some(parsed) = parsed else {
             result.referenced_dependencies = sort_strings(referenced_dependencies);
             return result;
         };
@@ -142,18 +226,67 @@ impl Plugin for DocusaurusPlugin {
             );
         }
 
-        result.entry_patterns = sort_strings(entry_patterns)
-            .into_iter()
-            .map(super::PathRule::new)
-            .collect();
+        for pattern in sort_strings(entry_patterns) {
+            if pattern.starts_with("../") {
+                // A site can keep its pages in a sibling directory. Their
+                // `@site` imports still refer to the site package.
+                if let Some((scope, _)) = pattern.split_once("/**/") {
+                    result
+                        .scoped_path_aliases
+                        .push(fallow_graph::resolve::ScopedPathAlias {
+                            scope: scope.to_owned(),
+                            prefix: "@site/".to_owned(),
+                            replacement: String::new(),
+                            fallback_scope: None,
+                        });
+                }
+                result.push_parent_relative_entry_pattern(pattern);
+            } else {
+                result.entry_patterns.push(super::PathRule::new(pattern));
+            }
+        }
         result.used_exports = sort_strings(used_export_rules)
             .into_iter()
-            .map(|pattern| UsedExportRule::new(pattern, DEFAULT_EXPORTS.iter().copied()))
+            .map(|pattern| {
+                let mut rule = UsedExportRule::new(pattern, DEFAULT_EXPORTS.iter().copied());
+                rule.path.parent_relative = rule.path.pattern.starts_with("../");
+                rule
+            })
             .collect();
         result.always_used_files = sort_strings(always_used_files);
         result.referenced_dependencies = sort_strings(referenced_dependencies);
         result
     }
+}
+
+// The registry resolves script commands for each package with Markdown rules.
+// Only a workspace script can activate a dependency from the project root.
+fn can_use_docusaurus(ctx: &PluginContext<'_>) -> bool {
+    let manifest = |dir: &Path| fallow_config::PackageJson::load(&dir.join("package.json"));
+    let Ok(package) = manifest(ctx.root) else {
+        return false;
+    };
+    package.has_dependency(CORE_PACKAGE)
+        || (ctx.root != ctx.project_root
+            && package
+                .scripts
+                .as_ref()
+                .is_some_and(|scripts| !scripts.is_empty())
+            && manifest(ctx.project_root).is_ok_and(|root| root.has_dependency(CORE_PACKAGE)))
+}
+
+/// Only content roots have a Markdown extension in the entry patterns.
+/// The MDX parser records the exact exports that each page imports.
+fn markdown_pages<'a>(patterns: impl Iterator<Item = &'a str>) -> Vec<MarkdownSource> {
+    patterns
+        .filter_map(|pattern| {
+            let (root, extensions) = pattern.rsplit_once("*.{")?;
+            extensions.ends_with("md,mdx}").then(|| MarkdownSource {
+                glob: format!("{root}*.md"),
+                dialect: MarkdownDialect::Mdx,
+            })
+        })
+        .collect()
 }
 
 #[derive(Debug)]
@@ -232,13 +365,12 @@ impl Default for PagesInstance {
 }
 
 fn parse_docusaurus_config(
-    source: &str,
-    config_path: &Path,
+    ast: &config_parser::ParsedConfigAst<'_, '_>,
     root: &Path,
 ) -> Option<ParsedDocusaurusConfig> {
-    let source_type = SourceType::from_path(config_path).unwrap_or_default();
-    fallow_extract::parse_bounded_or_default(source, source_type, |parsed| {
-        let config = config_parser::find_config_object(&parsed.program)?;
+    let config_path = ast.path;
+    ast.literal().and_then(|program| {
+        let config = config_parser::find_config_object(program)?;
 
         let mut result = ParsedDocusaurusConfig {
             i18n_path: parse_i18n_path(config, config_path, root),
@@ -566,8 +698,7 @@ fn parse_static_directories(
     root: &Path,
 ) -> Vec<String> {
     let directories = config_parser::property_expr(config, "staticDirectories")
-        .map(config_parser::expression_to_path_values)
-        .unwrap_or_default()
+        .map_or_default(config_parser::expression_to_path_values)
         .into_iter()
         .filter_map(|raw| normalize_project_path(&raw, config_path, root))
         .collect::<Vec<_>>();
@@ -590,6 +721,8 @@ fn add_theme_swizzle_rules(
     entry_patterns.insert("src/theme/**/index.{ts,tsx,js,jsx}".to_string());
     used_exports.insert("src/theme/*.{ts,tsx,js,jsx}".to_string());
     used_exports.insert("src/theme/**/index.{ts,tsx,js,jsx}".to_string());
+    entry_patterns.insert(NESTED_THEME_COMPONENT.to_string());
+    used_exports.insert(NESTED_THEME_COMPONENT.to_string());
 }
 
 fn add_docs_rules(
@@ -721,7 +854,7 @@ fn normalize_module_dependency(kind: &str, module_name: &str) -> Option<String> 
 
 fn normalize_local_module_path(raw: &str, config_path: &Path, root: &Path) -> Option<String> {
     (raw.starts_with('.') || raw.starts_with('/'))
-        .then(|| config_parser::normalize_config_path(raw, config_path, root))
+        .then(|| path_from_root(raw, config_path, root))
         .flatten()
 }
 
@@ -730,7 +863,7 @@ fn normalize_project_path(
     config_path: &Path,
     root: &Path,
 ) -> Option<String> {
-    config_parser::normalize_config_path(raw, config_path, root)
+    path_from_root(raw, config_path, root)
 }
 
 fn resolve_site_asset_paths(
@@ -753,7 +886,8 @@ fn resolve_site_asset_paths(
                     config_path,
                     root,
                 )?;
-                root.join(&normalized).is_file().then_some(normalized)
+                crate::discover::project_read::is_probed_file_if_cached(&root.join(&normalized))
+                    .then_some(normalized)
             })
             .collect();
     }
@@ -796,9 +930,7 @@ fn property_project_path(
 }
 
 fn property_path_values(obj: &ObjectExpression<'_>, key: &str) -> Vec<PathBuf> {
-    config_parser::property_expr(obj, key)
-        .map(config_parser::expression_to_path_values)
-        .unwrap_or_default()
+    config_parser::property_expr(obj, key).map_or_default(config_parser::expression_to_path_values)
 }
 
 fn property_array_object_paths(obj: &ObjectExpression<'_>, key: &str, field: &str) -> Vec<String> {
@@ -877,6 +1009,66 @@ mod tests {
             .any(|entry_pattern| entry_pattern.pattern == pattern)
     }
 
+    fn is_virtual(spec: &str) -> bool {
+        DocusaurusPlugin
+            .virtual_module_prefixes()
+            .iter()
+            .any(|prefix| crate::analyze::matches_virtual_prefix(prefix, spec))
+    }
+
+    #[test]
+    fn markdown_discovery_skips_unrelated_packages_but_keeps_hoisted_sites() {
+        let project = tempdir().unwrap();
+        let site = project.path().join("site");
+        fs::create_dir(&site).unwrap();
+        fs::write(
+            site.join("package.json"),
+            r#"{"scripts":{"start":"docusaurus start"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            project.path().join("package.json"),
+            r#"{"devDependencies":{"@docusaurus/core":"^3"}}"#,
+        )
+        .unwrap();
+        let sources = |project_root: &Path| {
+            DocusaurusPlugin.markdown_sources(&PluginContext {
+                root: &site,
+                project_root,
+            })
+        };
+        assert!(sources(&site).is_empty());
+        assert!(!sources(project.path()).is_empty());
+    }
+
+    #[test]
+    fn virtual_prefixes_cover_client_modules_and_not_scope_packages() {
+        for spec in [
+            "@docusaurus/Link",
+            "@docusaurus/router",
+            "@docusaurus/useBaseUrl",
+            "@docusaurus/ExecutionEnvironment",
+            "@theme-init/Footer",
+        ] {
+            assert!(is_virtual(spec), "{spec} is a Docusaurus client module");
+        }
+        for spec in [
+            "@docusaurus/theme-common",
+            "@docusaurus/types",
+            "@docusaurus/plugin-ideal-image",
+            "@docusaurus/routerx",
+            "@docusaurus/Linked",
+        ] {
+            assert!(!is_virtual(spec), "{spec} is an npm package name");
+        }
+        for prefix in VIRTUAL_MODULE_PREFIXES {
+            assert!(
+                prefix.ends_with('/'),
+                "{prefix} without a trailing slash also matches longer package names"
+            );
+        }
+    }
+
     fn has_used_export_rule(result: &PluginResult, pattern: &str) -> bool {
         result
             .used_exports
@@ -949,7 +1141,7 @@ mod tests {
         "#;
 
         let plugin = DocusaurusPlugin;
-        let result = plugin.resolve_config(
+        let result = plugin.resolve_fixture(
             &temp.path().join("docusaurus.config.ts"),
             source,
             temp.path(),
@@ -1045,7 +1237,7 @@ mod tests {
         "#;
 
         let plugin = DocusaurusPlugin;
-        let result = plugin.resolve_config(
+        let result = plugin.resolve_fixture(
             Path::new("/project/docusaurus.config.ts"),
             source,
             Path::new("/project"),
@@ -1068,7 +1260,7 @@ mod tests {
         "#;
 
         let plugin = DocusaurusPlugin;
-        let result = plugin.resolve_config(
+        let result = plugin.resolve_fixture(
             Path::new("/project/docusaurus.config.ts"),
             source,
             Path::new("/project"),
@@ -1093,7 +1285,7 @@ mod tests {
         "#;
 
         let plugin = DocusaurusPlugin;
-        let result = plugin.resolve_config(
+        let result = plugin.resolve_fixture(
             Path::new("/project/docusaurus.config.ts"),
             source,
             Path::new("/project"),
@@ -1125,7 +1317,7 @@ mod tests {
         "#;
 
         let plugin = DocusaurusPlugin;
-        let result = plugin.resolve_config(
+        let result = plugin.resolve_fixture(
             Path::new("/project/docusaurus.config.ts"),
             source,
             Path::new("/project"),

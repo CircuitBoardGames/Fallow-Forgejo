@@ -132,31 +132,27 @@ impl WorkspacePackages {
         selectors: &[PackageSelector],
         package_dir: &str,
     ) -> Vec<&WorkspacePackage> {
-        let matches = |selector: &PackageSelector, package: &WorkspacePackage| {
-            selector.kind.matches(package, package_dir)
-        };
-        let including: Vec<&PackageSelector> = selectors
-            .iter()
-            .filter(|selector| {
-                !selector.exclude
-                    && !matches!(selector.kind, SelectorKind::All | SelectorKind::IncludeRoot)
-            })
-            .collect();
-        let include_root = selectors
-            .iter()
-            .any(|selector| !selector.exclude && selector.kind == SelectorKind::IncludeRoot);
+        let mut including: Vec<CompiledSelector<'_>> = Vec::new();
+        let mut excluding: Vec<CompiledSelector<'_>> = Vec::new();
+        let mut include_root = false;
+        for selector in selectors {
+            if selector.exclude {
+                excluding.push(selector.kind.compile(package_dir));
+            } else if matches!(selector.kind, SelectorKind::IncludeRoot) {
+                include_root = true;
+            } else if !matches!(selector.kind, SelectorKind::All) {
+                including.push(selector.kind.compile(package_dir));
+            }
+        }
         self.packages
             .iter()
             .filter(|package| {
                 let included = if including.is_empty() {
                     !package.root || include_root
                 } else {
-                    including.iter().any(|selector| matches(selector, package))
+                    including.iter().any(|selector| selector.matches(package))
                 };
-                included
-                    && !selectors
-                        .iter()
-                        .any(|selector| selector.exclude && matches(selector, package))
+                included && !excluding.iter().any(|selector| selector.matches(package))
             })
             .collect()
     }
@@ -183,12 +179,19 @@ enum SelectorKind {
     /// The root package (`pnpm -w`). npm adds it to a workspace selection
     /// with `--include-workspace-root`.
     Root,
+    /// An exact package name (`yarn workspace <name>`).
+    ExactName(String),
     /// A package name, or a glob of package names.
     Name(String),
+    /// A glob of package names in which `*` does not match a slash
+    /// (`lerna --scope`).
+    ScopedName(String),
     /// A glob of package names or of package directories relative to the
     /// project root, where `.` is the root package
     /// (`yarn workspaces foreach --include`).
     NameOrProjectDir(String),
+    /// An exact directory relative to the package that contains the command.
+    ExactDir(String),
     /// A directory glob, relative to the package that contains the command.
     Dir(String),
     /// A package name, or a directory that contains the packages, relative
@@ -202,41 +205,132 @@ enum SelectorKind {
     Unsupported,
 }
 
-impl SelectorKind {
-    fn matches(&self, package: &WorkspacePackage, package_dir: &str) -> bool {
+enum CompiledGlob<'a> {
+    Exact(&'a str),
+    ExactOwned(String),
+    Matcher(fallow_config::PathMatcher),
+    Invalid,
+}
+
+impl CompiledGlob<'_> {
+    fn is_match(&self, value: &str) -> bool {
         match self {
-            Self::Name(pattern) => {
-                !package.name.is_empty() && glob_matches(pattern, &package.name, false)
-            }
-            Self::NameOrProjectDir(pattern) => {
-                let dir = if package.dir.is_empty() {
+            Self::Exact(lit) => value == *lit,
+            Self::ExactOwned(lit) => value == lit.as_str(),
+            Self::Matcher(matcher) => matcher.is_match(value),
+            Self::Invalid => false,
+        }
+    }
+}
+
+fn has_glob_meta(pattern: &str) -> bool {
+    pattern
+        .bytes()
+        .any(|b| matches!(b, b'*' | b'?' | b'[' | b']' | b'{' | b'}' | b'\\'))
+}
+
+fn compile_glob(pattern: &str, literal_separator: bool) -> CompiledGlob<'_> {
+    if !has_glob_meta(pattern) {
+        return CompiledGlob::Exact(pattern);
+    }
+    globset::GlobBuilder::new(pattern)
+        .literal_separator(literal_separator)
+        .build()
+        .ok()
+        .and_then(|glob| fallow_config::try_compile_matcher(&glob).ok())
+        .map_or(CompiledGlob::Invalid, CompiledGlob::Matcher)
+}
+
+fn compile_glob_owned(pattern: String, literal_separator: bool) -> CompiledGlob<'static> {
+    if !has_glob_meta(&pattern) {
+        return CompiledGlob::ExactOwned(pattern);
+    }
+    globset::GlobBuilder::new(&pattern)
+        .literal_separator(literal_separator)
+        .build()
+        .ok()
+        .and_then(|glob| fallow_config::try_compile_matcher(&glob).ok())
+        .map_or(CompiledGlob::Invalid, CompiledGlob::Matcher)
+}
+
+enum CompiledSelector<'a> {
+    All,
+    Root,
+    ExactName(&'a str),
+    Name(CompiledGlob<'a>),
+    NameOrProjectDir {
+        name: CompiledGlob<'a>,
+        dir: CompiledGlob<'a>,
+    },
+    ExactDir(Option<String>),
+    Dir(Option<CompiledGlob<'static>>),
+    NameOrDirPrefix {
+        value: &'a str,
+        dir: Option<String>,
+    },
+    Unsupported,
+}
+
+impl CompiledSelector<'_> {
+    fn matches(&self, package: &WorkspacePackage) -> bool {
+        match self {
+            Self::ExactName(name) => !package.name.is_empty() && package.name == *name,
+            Self::Name(glob) => !package.name.is_empty() && glob.is_match(&package.name),
+            Self::NameOrProjectDir { name, dir } => {
+                let pkg_dir = if package.dir.is_empty() {
                     "."
                 } else {
                     &package.dir
                 };
-                (!package.name.is_empty() && glob_matches(pattern, &package.name, false))
-                    || glob_matches(pattern, dir, true)
+                (!package.name.is_empty() && name.is_match(&package.name)) || dir.is_match(pkg_dir)
             }
-            Self::Dir(pattern) => join_dir(package_dir, pattern)
-                .is_some_and(|pattern| glob_matches(&pattern, &package.dir, true)),
+            Self::ExactDir(dir) => dir.as_deref().is_some_and(|dir| package.dir == dir),
+            Self::Dir(glob) => glob
+                .as_ref()
+                .is_some_and(|glob| glob.is_match(&package.dir)),
             // An npm workspace selection matches only workspace packages.
             // npm adds the root package only with `--include-workspace-root`,
             // which selects it through `PackageSelector::root`.
-            Self::NameOrDirPrefix(_) if package.root => false,
-            Self::NameOrDirPrefix(value) => {
+            Self::NameOrDirPrefix { .. } if package.root => false,
+            Self::NameOrDirPrefix { value, dir } => {
                 package.name == *value
-                    || join_dir(package_dir, value).is_some_and(|dir| {
+                    || dir.as_deref().is_some_and(|dir| {
                         package.dir == dir
                             || dir.is_empty()
                             || package
                                 .dir
-                                .strip_prefix(&dir)
+                                .strip_prefix(dir)
                                 .is_some_and(|rest| rest.starts_with('/'))
                     })
             }
-            Self::All | Self::IncludeRoot => true,
+            Self::All => true,
             Self::Root => package.root,
             Self::Unsupported => false,
+        }
+    }
+}
+
+impl SelectorKind {
+    fn compile(&self, package_dir: &str) -> CompiledSelector<'_> {
+        match self {
+            Self::ExactName(name) => CompiledSelector::ExactName(name),
+            Self::Name(pattern) => CompiledSelector::Name(compile_glob(pattern, false)),
+            Self::ScopedName(pattern) => CompiledSelector::Name(compile_glob(pattern, true)),
+            Self::NameOrProjectDir(pattern) => CompiledSelector::NameOrProjectDir {
+                name: compile_glob(pattern, false),
+                dir: compile_glob(pattern, true),
+            },
+            Self::ExactDir(dir) => CompiledSelector::ExactDir(join_dir(package_dir, dir)),
+            Self::Dir(pattern) => CompiledSelector::Dir(
+                join_dir(package_dir, pattern).map(|joined| compile_glob_owned(joined, true)),
+            ),
+            Self::NameOrDirPrefix(value) => CompiledSelector::NameOrDirPrefix {
+                value,
+                dir: join_dir(package_dir, value),
+            },
+            Self::All | Self::IncludeRoot => CompiledSelector::All,
+            Self::Root => CompiledSelector::Root,
+            Self::Unsupported => CompiledSelector::Unsupported,
         }
     }
 }
@@ -275,7 +369,7 @@ impl PackageSelector {
     /// the command (`pnpm -C packages/web run gen`).
     pub fn directory(dir: &str) -> Self {
         Self {
-            kind: SelectorKind::Dir(escape_glob(strip_quotes(dir))),
+            kind: SelectorKind::ExactDir(strip_quotes(dir).to_string()),
             exclude: false,
         }
     }
@@ -293,8 +387,22 @@ impl PackageSelector {
     /// A `yarn workspace <name>` selection: an exact package name.
     pub fn yarn_workspace(name: &str) -> Self {
         Self {
-            kind: SelectorKind::Name(escape_glob(strip_quotes(name))),
+            kind: SelectorKind::ExactName(strip_quotes(name).to_string()),
             exclude: false,
+        }
+    }
+
+    /// A `lerna --scope <glob>` selection, or with `exclude`, an
+    /// `--ignore <glob>` selection: a glob of package names, where `*` stops at
+    /// the slash of a scope. A leading `!` in a scope excludes the packages.
+    pub fn lerna_glob(glob: &str, exclude: bool) -> Self {
+        let glob = strip_quotes(glob);
+        let (negated, glob) = glob
+            .strip_prefix('!')
+            .map_or((false, glob), |rest| (true, rest));
+        Self {
+            kind: SelectorKind::ScopedName(glob.to_string()),
+            exclude: exclude || negated,
         }
     }
 
@@ -355,23 +463,14 @@ fn strip_quotes(value: &str) -> &str {
     value
 }
 
-/// Escape the glob characters of an exact name.
-fn escape_glob(name: &str) -> String {
-    globset::escape(name)
-}
-
-/// Match a glob. pnpm matches a `*` in a package name across `/`, so
-/// `*` selects `@acme/api`, but not across `/` in a directory.
+#[cfg(test)]
 fn glob_matches(pattern: &str, value: &str, literal_separator: bool) -> bool {
-    globset::GlobBuilder::new(pattern)
-        .literal_separator(literal_separator)
-        .build()
-        .is_ok_and(|glob| glob.compile_matcher().is_match(value))
+    compile_glob(pattern, literal_separator).is_match(value)
 }
 
 /// Join `path` to `base` and normalize `.` and `..` segments. Return `None`
 /// for a path above the project root.
-fn join_dir(base: &str, path: &str) -> Option<String> {
+pub fn join_dir(base: &str, path: &str) -> Option<String> {
     if base.is_empty() {
         normalize_dir(path)
     } else {
@@ -417,6 +516,14 @@ pub fn relative_dir(from: &str, to: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A `--filter` glob whose regex nests too deep selects nothing.
+    #[test]
+    fn a_filter_glob_that_does_not_compile_matches_nothing() {
+        let nested = format!("{}b{}", "a{".repeat(130), "}".repeat(130));
+        assert!(!glob_matches(&nested, "ab", true));
+        assert!(!glob_matches(&nested, "ab", false));
+    }
 
     fn packages() -> WorkspacePackages {
         let mut packages = WorkspacePackages::default();
@@ -650,5 +757,36 @@ mod tests {
         );
         assert_eq!(relative_dir("packages/web", "packages/web"), ".");
         assert_eq!(relative_dir("packages/web", ""), "../..");
+    }
+
+    #[test]
+    fn invalid_glob_selects_nothing_and_literal_special_chars_match_exact() {
+        let mut packages = WorkspacePackages::default();
+        packages.add("@acme/foo+bar(1)$v2.0-rc", "packages/special", None);
+        packages.add("@acme/other", "packages/other", None);
+
+        let invalid = packages.select(
+            &[PackageSelector::yarn_foreach_glob("{unclosed", false)],
+            "",
+        );
+        assert!(invalid.is_empty());
+
+        let exact_yarn = packages.select(
+            &[PackageSelector::yarn_workspace("@acme/foo+bar(1)$v2.0-rc")],
+            "",
+        );
+        assert_eq!(exact_yarn.len(), 1);
+        assert_eq!(exact_yarn[0].dir(), "packages/special");
+
+        let exact_pnpm = packages.select(
+            &[PackageSelector::pnpm_filter("@acme/foo+bar(1)$v2.0-rc")],
+            "",
+        );
+        assert_eq!(exact_pnpm.len(), 1);
+        assert_eq!(exact_pnpm[0].dir(), "packages/special");
+
+        let glob_pnpm = packages.select(&[PackageSelector::pnpm_filter("@acme/foo+bar*")], "");
+        assert_eq!(glob_pnpm.len(), 1);
+        assert_eq!(glob_pnpm[0].dir(), "packages/special");
     }
 }

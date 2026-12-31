@@ -29,58 +29,15 @@
 //! findings reads as a clean result, and nothing else in the body says the scope
 //! it was computed over was empty.
 
+use fallow_output::RequestVerdict as RequestLine;
 use serde_json::Value;
 
-/// One request's fate, read off a saved or live envelope.
-struct RequestLine {
-    name: String,
-    status: String,
-    affects: Option<String>,
-    reason: Option<String>,
-    scope_size: Option<u64>,
-}
-
-impl RequestLine {
-    /// `changed-since (invalid-ref)`, or the bare name when no reason was
-    /// published (which is every applied request).
-    fn described(&self) -> String {
-        match self.reason.as_deref() {
-            Some(reason) => format!("{} ({reason})", self.name),
-            None => self.name.clone(),
-        }
-    }
-
-    fn applied(&self) -> bool {
-        self.status == "applied"
-    }
-
-    /// Whether this entry describes the report's scope rather than a file
-    /// written beside it. Unapplied, that means the report widened; applied over
-    /// an empty scope, that it covers nothing.
-    ///
-    /// An entry that does not say is not assumed to narrow: the class travels
-    /// with every entry this build emits, so a missing or unrecognised value
-    /// comes from a producer this build does not know, and claiming a widened
-    /// report on its behalf is the defect `affects` exists to remove.
-    fn affects_scope(&self) -> bool {
-        self.affects.as_deref() == Some("scope")
-    }
-
-    /// Whether an unapplied entry means a requested file was not written.
-    fn withholds_artifact(&self) -> bool {
-        self.affects.as_deref() == Some("artifact")
-    }
-
-    /// Whether this entry narrowed the run to a scope it measured as empty.
-    ///
-    /// The opposite shape of a scope request that stood down, and the case a
-    /// clean report cannot state for itself: every finding filters out of an
-    /// empty scope, so a reader takes the emptiness for a clean result. An
-    /// envelope from a producer that measures no size says nothing here, which
-    /// keeps a saved envelope written before the member existed rendering as it
-    /// always did.
-    fn applied_over_empty_scope(&self) -> bool {
-        self.applied() && self.affects_scope() && self.scope_size == Some(0)
+/// `changed-since (invalid-ref)`, or the bare name when no reason was
+/// published (which is every applied request).
+fn described(request: &RequestLine) -> String {
+    match request.reason.as_deref() {
+        Some(reason) => format!("{} ({reason})", request.name),
+        None => request.name.clone(),
     }
 }
 
@@ -90,30 +47,19 @@ impl RequestLine {
 /// run produced before this object existed and every run that narrowed
 /// nothing.
 fn read_request_outcomes(envelope: &Value) -> Vec<RequestLine> {
-    let Some(map) = envelope.get("request_outcomes").and_then(Value::as_object) else {
-        return Vec::new();
-    };
-    map.iter()
-        .filter_map(|(name, entry)| {
-            Some(RequestLine {
-                name: name.clone(),
-                status: entry.get("status")?.as_str()?.to_owned(),
-                affects: entry
-                    .get("affects")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned),
-                reason: entry
-                    .get("reason")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned),
-                scope_size: entry.get("scope_size").and_then(Value::as_u64),
-            })
-        })
-        .collect()
+    fallow_output::read_request_verdicts(envelope.get("request_outcomes"))
 }
 
+/// The sentence for a narrowing request that applied over an empty scope:
+/// the report has no finding on changed code because no changed file had
+/// code to analyze.
+const EMPTY_SCOPE_TEXT: &str =
+    "No changed file has code that fallow analyzes. Check the diff or the base ref of this run.";
+
 /// A one-line inventory for the job summary, the pull-request comment and the
-/// merge-request note, or `None` when the run was asked for nothing.
+/// merge-request note, or `None` when every request applied over a scope that
+/// was not empty. A request that applied as asked tells the reader nothing new,
+/// so the line appears only when the report is not what was asked for.
 ///
 /// Reads as an inventory ("Request outcomes: not applied X; applied Y.") for
 /// the same reason the gate line does: the comment already carries a heading,
@@ -128,6 +74,14 @@ pub fn summary_line(envelope: &Value) -> Option<String> {
     }
     let (applied, unapplied): (Vec<&RequestLine>, Vec<&RequestLine>) =
         requests.iter().partition(|request| request.applied());
+    let empty = fallow_output::EmptyScope::of(&requests);
+    let empty_scope = empty.is_some();
+    if unapplied.is_empty() && !empty_scope {
+        return None;
+    }
+    if unapplied.is_empty() {
+        return empty.as_ref().map(empty_scope_text);
+    }
     let mut clauses: Vec<String> = Vec::new();
     if !unapplied.is_empty() {
         clauses.push(format!("not applied {}", join(&unapplied)));
@@ -154,22 +108,28 @@ pub fn summary_line(envelope: &Value) -> Option<String> {
     // the report under this line is clean because nothing reached the analysis,
     // and the Action and the merge-request template state the same fact from the
     // envelope they captured (issue #2734).
-    if applied
-        .iter()
-        .any(|request| request.applied_over_empty_scope())
-    {
-        line.push_str(
-            " A narrowing request applied over an empty scope, so this report is clean \
-             because nothing in it was analyzable; check the diff or ref this run was given.",
-        );
+    if let Some(empty) = &empty {
+        line.push(' ');
+        line.push_str(&empty_scope_text(empty));
     }
     Some(line)
+}
+
+/// The empty-scope sentence. A change scope (`changed-since`, `diff-filter`)
+/// gets the advice to check the diff or the base ref; any other narrowing
+/// request, such as a group selector, is named, because that advice does not
+/// apply to it.
+fn empty_scope_text(empty: &fallow_output::EmptyScope) -> String {
+    if empty.change_scope_only {
+        return EMPTY_SCOPE_TEXT.to_owned();
+    }
+    format!("{} left nothing to analyze.", empty.names.join(", "))
 }
 
 fn join(requests: &[&RequestLine]) -> String {
     requests
         .iter()
-        .map(|request| request.described())
+        .map(|request| described(request))
         .collect::<Vec<_>>()
         .join(", ")
 }
@@ -184,7 +144,7 @@ fn join(requests: &[&RequestLine]) -> String {
 /// the pull-request diff in their comment and review steps and then re-render
 /// with `report --from`, and the filter that decides which findings become
 /// inline comments is resolved in that second process, from that diff
-/// (`filter_issues_from_env`). When it stands down, the body is written at full
+/// (`filter_findings_from_env`). When it stands down, the body is written at full
 /// scope while the saved entry describes a different diff, resolved by a
 /// different process, and under `--quiet` (which both integrations pass) the
 /// stand-down reaches no other channel at all.
@@ -223,12 +183,11 @@ fn summary_line_with_live_diff_filter(
     let mut merged: std::collections::BTreeMap<String, Value> = envelope
         .get("request_outcomes")
         .and_then(Value::as_object)
-        .map(|map| {
+        .map_or_default(|map| {
             map.iter()
                 .map(|(name, entry)| (name.clone(), entry.clone()))
                 .collect()
-        })
-        .unwrap_or_default();
+        });
     merged.insert("diff-filter".to_owned(), live);
     let merged: serde_json::Map<String, Value> = merged.into_iter().collect();
     summary_line(&serde_json::json!({ "request_outcomes": Value::Object(merged) }))
@@ -294,23 +253,6 @@ mod tests {
         );
     }
 
-    /// The positive case is the whole reason honoured requests are published:
-    /// a reviewer needs "this report IS scoped to the change" to be statable.
-    #[test]
-    fn an_applied_request_states_the_scope_without_a_warning_clause() {
-        let value = envelope(&serde_json::json!({
-            "diff-filter": {
-                "status": "applied",
-                "affects": "scope",
-                "requested": "--diff-file pr.diff"
-            }
-        }));
-        assert_eq!(
-            summary_line(&value).expect("a request was received"),
-            "Request outcomes: applied diff-filter."
-        );
-    }
-
     /// A measured, non-empty scope adds nothing, so a healthy scoped run reads
     /// exactly as it did before the member existed.
     #[test]
@@ -323,10 +265,7 @@ mod tests {
                 "scope_size": 12
             }
         }));
-        assert_eq!(
-            summary_line(&value).expect("a request was received"),
-            "Request outcomes: applied diff-filter."
-        );
+        assert_eq!(summary_line(&value), None);
     }
 
     /// The fact a clean report cannot state for itself: the narrowing applied,
@@ -343,9 +282,25 @@ mod tests {
         }));
         assert_eq!(
             summary_line(&value).expect("a request was received"),
-            "Request outcomes: applied diff-filter. \
-             A narrowing request applied over an empty scope, so this report is clean \
-             because nothing in it was analyzable; check the diff or ref this run was given."
+            "No changed file has code that fallow analyzes. Check the diff or the base ref of this run."
+        );
+    }
+
+    /// A group selector that matched nothing is not a change scope, so the
+    /// line names it instead of pointing at the diff.
+    #[test]
+    fn an_empty_group_selector_is_named() {
+        let value = envelope(&serde_json::json!({
+            "group-filter": {
+                "status": "applied",
+                "affects": "scope",
+                "requested": "--group web",
+                "scope_size": 0
+            }
+        }));
+        assert_eq!(
+            summary_line(&value).expect("the scope was empty"),
+            "group-filter left nothing to analyze."
         );
     }
 
@@ -361,10 +316,7 @@ mod tests {
                 "scope_size": 0
             }
         }));
-        assert_eq!(
-            summary_line(&value).expect("a request was received"),
-            "Request outcomes: applied sarif-file."
-        );
+        assert_eq!(summary_line(&value), None);
     }
 
     #[test]

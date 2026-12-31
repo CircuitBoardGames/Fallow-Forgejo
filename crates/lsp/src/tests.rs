@@ -1,10 +1,10 @@
 use super::*;
 
-use fallow_api::editor_duplicates::{CloneGroup, CloneInstance, DuplicationStats};
-use fallow_api::editor_results::{
+use crate::editor::editor_results::{
     BoundaryViolation, BoundaryViolationFinding, SecuritySeverity, UnusedExport,
     UnusedExportFinding, UnusedFile, UnusedFileFinding,
 };
+use fallow_types::duplication::{CloneGroup, CloneInstance, DuplicationStats};
 use serde_json::json;
 use tower::{Service, ServiceExt};
 use tower_lsp_server::jsonrpc::Request;
@@ -31,23 +31,24 @@ fn analyze_project_root_for_test(
     );
     let cancellation = Arc::new(AtomicBool::new(false));
     let type_aware_sessions = Arc::new(StdMutex::new(FxHashMap::default()));
-    let type_aware_changes = fallow_api::TypeAwareFileChanges::default();
+    let type_aware_changes = fallow_type_aware::TypeAwareFileChanges::default();
     let mut package_scopes = Vec::new();
+    let run_options = LspInitializationOptions {
+        config_path: config_path.map(|path| path.to_string_lossy().into_owned()),
+        production: production_override,
+        ..LspInitializationOptions::default()
+    };
     analyze_project_root(&mut ProjectRootAnalysisInput {
         project_root,
-        config_path,
-        allow_remote_extends: false,
+        run_options: &run_options,
         duplication_options,
-        production_override,
         inline_complexity_enabled,
-        type_aware_options: None,
         type_aware_sessions: &type_aware_sessions,
         type_aware_changes: &type_aware_changes,
         cancellation: &cancellation,
         run_cancellation: &cancellation,
         changed_files: None,
         global_changed_since_requested: false,
-        no_package_baselines: false,
         sessions: &Arc::default(),
         parse_work: &mut analysis::RunParseWork::default(),
         merged_analysis: &mut merged_analysis,
@@ -55,202 +56,12 @@ fn analyze_project_root_for_test(
         config_messages,
         package_scopes: &mut package_scopes,
         unmatched_config_patterns: &mut unmatched_config_patterns,
+        source_hashes: &mut FxHashMap::default(),
     })
     .expect("project analysis succeeds");
     *merged_results = merged_analysis.results;
     *merged_duplication = merged_analysis.duplication;
     unmatched_config_patterns
-}
-
-#[test]
-fn server_capabilities_advertise_pull_diagnostics() {
-    let caps = build_server_capabilities(true);
-    let provider = caps.diagnostic_provider.expect(
-        "diagnostic_provider must be advertised for clients that can refresh pulled diagnostics",
-    );
-    match provider {
-        DiagnosticServerCapabilities::Options(opts) => {
-            assert_eq!(opts.identifier.as_deref(), Some("fallow"));
-            assert!(
-                opts.inter_file_dependencies,
-                "fallow diagnostics span files; clients must re-pull related files on changes"
-            );
-            assert!(
-                !opts.workspace_diagnostics,
-                "no workspace/diagnostic handler is registered"
-            );
-        }
-        DiagnosticServerCapabilities::RegistrationOptions(_) => {
-            panic!("dynamic registration not supported");
-        }
-    }
-}
-
-#[test]
-fn server_capabilities_omit_pull_diagnostics_when_not_refreshable() {
-    let caps = build_server_capabilities(false);
-    assert!(caps.diagnostic_provider.is_none());
-    assert!(caps.text_document_sync.is_some());
-    assert!(caps.code_action_provider.is_some());
-    assert!(caps.code_lens_provider.is_some());
-    assert!(caps.hover_provider.is_some());
-}
-
-#[test]
-fn analysis_complete_params_collapses_boundary_subresults() {
-    let mut results = AnalysisResults {
-        boundary_violations: vec![BoundaryViolationFinding::with_actions(BoundaryViolation {
-            from_path: "/ui.ts".into(),
-            to_path: "/data.ts".into(),
-            from_zone: "ui".to_string(),
-            to_zone: "data".to_string(),
-            import_specifier: "../data".to_string(),
-            line: 1,
-            col: 0,
-            via_path: None,
-        })],
-        boundary_coverage_violations: vec![
-            fallow_api::editor_results::BoundaryCoverageViolationFinding::with_actions(
-                fallow_api::editor_results::BoundaryCoverageViolation {
-                    path: "/unzoned.ts".into(),
-                    line: 2,
-                    col: 0,
-                },
-            ),
-        ],
-        boundary_call_violations: vec![
-            fallow_api::editor_results::BoundaryCallViolationFinding::with_actions(
-                fallow_api::editor_results::BoundaryCallViolation {
-                    path: "/domain.ts".into(),
-                    line: 3,
-                    col: 0,
-                    zone: "domain".to_string(),
-                    callee: "console.log".to_string(),
-                    pattern: "console.*".to_string(),
-                },
-            ),
-        ],
-        ..AnalysisResults::default()
-    };
-
-    let params = analysis_complete_params_for_test(&results, &DuplicationReport::default());
-
-    assert_eq!(params.boundary_violations, 3);
-    assert_eq!(params.total_issues, 3);
-
-    results.boundary_call_violations.clear();
-    let params = analysis_complete_params_for_test(&results, &DuplicationReport::default());
-    assert_eq!(params.boundary_violations, 2);
-}
-
-#[test]
-fn analysis_complete_changed_since_scope_is_additive_and_structured() {
-    let results = AnalysisResults::default();
-    let duplication = DuplicationReport::default();
-    let legacy = analysis_complete_params_for_test(&results, &duplication);
-    let legacy_json = serde_json::to_value(&legacy).expect("legacy completion serializes");
-    assert!(
-        legacy_json.get("changedSinceScope").is_none(),
-        "omitted scope status must preserve the legacy payload"
-    );
-    assert!(legacy_json.get("packageBaselines").is_none());
-    let _: protocol::AnalysisCompleteParams =
-        serde_json::from_value(legacy_json).expect("legacy completion remains accepted");
-
-    let packages = vec![fallow_api::PackageBaselineStatus {
-        workspace_root: "packages/web".to_owned(),
-        reference: "main".to_owned(),
-    }];
-    let package_params = protocol::analysis_complete_params(
-        protocol::AnalysisCompleteInput::new(&results, &duplication)
-            .with_package_baselines(&packages),
-    );
-    let package_json = serde_json::to_value(package_params).expect("package status serializes");
-    assert_eq!(
-        package_json["packageBaselines"][0]["workspace_root"],
-        "packages/web"
-    );
-    assert_eq!(package_json["packageBaselines"][0]["reference"], "main");
-
-    let applied_status = protocol::ChangedSinceScopeStatus {
-        requested_ref: "origin/main".to_string(),
-        state: protocol::ChangedSinceScopeState::Applied,
-        reason: None,
-    };
-    let applied = protocol::analysis_complete_params_with_scope_for_test(
-        &results,
-        &duplication,
-        Some(&applied_status),
-    );
-    let applied_json = serde_json::to_value(applied).expect("applied completion serializes");
-    assert_eq!(
-        applied_json["changedSinceScope"]["requestedRef"],
-        "origin/main"
-    );
-    assert_eq!(applied_json["changedSinceScope"]["state"], "applied");
-    assert!(applied_json["changedSinceScope"].get("reason").is_none());
-
-    let dropped_status = protocol::ChangedSinceScopeStatus {
-        requested_ref: "missing-ref".to_string(),
-        state: protocol::ChangedSinceScopeState::Dropped,
-        reason: Some("git ref was not found".to_string()),
-    };
-    let dropped = protocol::analysis_complete_params_with_scope_for_test(
-        &results,
-        &duplication,
-        Some(&dropped_status),
-    );
-    let dropped_json = serde_json::to_value(dropped).expect("dropped completion serializes");
-    assert_eq!(dropped_json["changedSinceScope"]["state"], "dropped");
-    assert_eq!(
-        dropped_json["changedSinceScope"]["reason"],
-        "git ref was not found"
-    );
-}
-
-#[test]
-fn server_capabilities_keep_existing_providers() {
-    let caps = build_server_capabilities(true);
-    assert!(caps.text_document_sync.is_some());
-    assert!(caps.code_action_provider.is_some());
-    assert!(caps.code_lens_provider.is_some());
-    assert!(caps.hover_provider.is_some());
-}
-
-#[test]
-fn default_client_capabilities_do_not_support_workspace_diagnostic_refresh() {
-    assert!(!client_supports_workspace_diagnostic_refresh(
-        &ClientCapabilities::default()
-    ));
-}
-
-#[test]
-fn client_capabilities_support_workspace_diagnostic_refresh() {
-    let capabilities: ClientCapabilities = serde_json::from_value(json!({
-        "workspace": {
-            "diagnostics": {
-                "refreshSupport": true
-            }
-        }
-    }))
-    .expect("workspace.diagnostics.refreshSupport should deserialize");
-
-    assert!(client_supports_workspace_diagnostic_refresh(&capabilities));
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn shutdown_sets_cancellation_flag() {
-    let (service, _) = LspService::build(FallowLspServer::new).finish();
-    let backend = service.inner();
-    assert!(
-        !backend.cancellation.load(Ordering::SeqCst),
-        "cancellation flag must start cleared",
-    );
-    backend.shutdown().await.expect("shutdown returns Ok");
-    assert!(
-        backend.cancellation.load(Ordering::SeqCst),
-        "shutdown must flip the cancellation flag so subsequent did_save short-circuits",
-    );
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -307,15 +118,11 @@ fn blocking_analysis_surfaces_project_analysis_errors() {
 
     let result = run_blocking_analysis(&BlockingAnalysisInput {
         project_roots: vec![root.clone()],
-        config_path: None,
-        allow_remote_extends: false,
+        run_options: LspInitializationOptions::default(),
         duplication_options: None,
-        production_override: None,
-        no_package_baselines: false,
         inline_complexity_enabled: false,
-        type_aware_options: None,
         type_aware_sessions: Arc::new(StdMutex::new(FxHashMap::default())),
-        type_aware_changes: fallow_api::TypeAwareFileChanges::default(),
+        type_aware_changes: fallow_type_aware::TypeAwareFileChanges::default(),
         root: root.clone(),
         toplevel: Some(root.clone()),
         changed_since: None,
@@ -428,7 +235,7 @@ async fn explicit_config_failure_preserves_last_valid_snapshot_and_diagnostics()
 
     let invalid_config = root.join("invalid.fallow.jsonc");
     std::fs::write(&invalid_config, "{ invalid json").expect("write invalid config");
-    *backend.config_path.write().await = Some(invalid_config);
+    backend.run_options.write().await.config_path = Some(path_text(&invalid_config));
     // A real config change bumps the epoch; without the bump the coalescing
     // skip would make this re-run a no-op.
     backend.analysis_epoch.fetch_add(1, Ordering::SeqCst);
@@ -665,6 +472,12 @@ fn type_aware_file_classification_covers_source_and_resolution_inputs() {
             "{name} is a config file the loader reads, so it must invalidate the semantic session"
         );
     }
+    for name in fallow_config::UNRECOGNIZED_CONFIG_FILE_NAMES {
+        assert!(
+            type_aware_resolution_file(Path::new(name)),
+            "{name} is a near-miss config name, and configPath can name the JSON ones, so it must invalidate the semantic session"
+        );
+    }
     for path in ["src/index.ts", "src/view.tsx", "src/runtime.js"] {
         assert!(type_aware_source_file(Path::new(path)));
         assert!(!type_aware_resolution_file(Path::new(path)));
@@ -674,7 +487,7 @@ fn type_aware_file_classification_covers_source_and_resolution_inputs() {
 
 #[test]
 fn type_aware_change_queue_deduplicates_and_fails_closed_at_capacity() {
-    let mut changes = fallow_api::TypeAwareFileChanges::default();
+    let mut changes = fallow_type_aware::TypeAwareFileChanges::default();
     record_type_aware_file_change(
         &mut changes,
         PathBuf::from("src/index.ts"),
@@ -701,13 +514,13 @@ fn type_aware_change_queue_deduplicates_and_fails_closed_at_capacity() {
 
 #[test]
 fn failed_analysis_restores_semantic_changes_as_full_invalidation() {
-    let pending = StdMutex::new(fallow_api::TypeAwareFileChanges {
+    let pending = StdMutex::new(fallow_type_aware::TypeAwareFileChanges {
         created: vec![PathBuf::from("src/newer.ts")],
-        ..fallow_api::TypeAwareFileChanges::default()
+        ..fallow_type_aware::TypeAwareFileChanges::default()
     });
-    let attempted = fallow_api::TypeAwareFileChanges {
+    let attempted = fallow_type_aware::TypeAwareFileChanges {
         changed: vec![PathBuf::from("src/changed.ts")],
-        ..fallow_api::TypeAwareFileChanges::default()
+        ..fallow_type_aware::TypeAwareFileChanges::default()
     };
 
     restore_failed_type_aware_changes(&pending, &attempted);
@@ -722,18 +535,18 @@ fn failed_analysis_restores_semantic_changes_as_full_invalidation() {
 
 #[test]
 fn cancelled_analysis_requeues_unused_semantic_changes_incrementally() {
-    let pending = StdMutex::new(fallow_api::TypeAwareFileChanges {
+    let pending = StdMutex::new(fallow_type_aware::TypeAwareFileChanges {
         changed: vec![PathBuf::from("src/shared.ts")],
         created: vec![PathBuf::from("src/newer.ts")],
-        ..fallow_api::TypeAwareFileChanges::default()
+        ..fallow_type_aware::TypeAwareFileChanges::default()
     });
-    let attempted = fallow_api::TypeAwareFileChanges {
+    let attempted = fallow_type_aware::TypeAwareFileChanges {
         changed: vec![
             PathBuf::from("src/shared.ts"),
             PathBuf::from("src/changed.ts"),
         ],
         deleted: vec![PathBuf::from("src/removed.ts")],
-        ..fallow_api::TypeAwareFileChanges::default()
+        ..fallow_type_aware::TypeAwareFileChanges::default()
     };
 
     requeue_unused_type_aware_changes(&pending, &attempted);
@@ -754,15 +567,15 @@ fn cancelled_analysis_requeues_unused_semantic_changes_incrementally() {
 
 #[test]
 fn cancelled_analysis_requeue_fails_closed_past_capacity() {
-    let pending = StdMutex::new(fallow_api::TypeAwareFileChanges {
+    let pending = StdMutex::new(fallow_type_aware::TypeAwareFileChanges {
         changed: (0..MAX_PENDING_TYPE_AWARE_CHANGES)
             .map(|index| PathBuf::from(format!("src/file-{index}.ts")))
             .collect(),
-        ..fallow_api::TypeAwareFileChanges::default()
+        ..fallow_type_aware::TypeAwareFileChanges::default()
     });
-    let attempted = fallow_api::TypeAwareFileChanges {
+    let attempted = fallow_type_aware::TypeAwareFileChanges {
         changed: vec![PathBuf::from("src/overflow.ts")],
-        ..fallow_api::TypeAwareFileChanges::default()
+        ..fallow_type_aware::TypeAwareFileChanges::default()
     };
 
     requeue_unused_type_aware_changes(&pending, &attempted);
@@ -786,76 +599,20 @@ fn only_a_cancel_before_any_root_finished_leaves_semantic_changes_unused() {
 }
 
 #[test]
-fn diagnostic_issue_types_keep_user_order_and_labels() {
-    let issue_types = diagnostic_issue_types();
-    let codes: Vec<&str> = issue_types
-        .iter()
-        .map(|issue| issue.code.as_str())
-        .collect();
+fn diagnostic_rules_keep_user_order_and_labels() {
+    let rules = diagnostic_rules();
+    let codes: Vec<&str> = rules.iter().map(|issue| issue.code.as_str()).collect();
 
     // Editors save code filters by these codes. A change to this list is a
     // change to the editor contract, so update it on purpose only.
     assert_eq!(
         codes,
-        [
-            "code-duplication",
-            "unused-file",
-            "unused-export",
-            "unused-type",
-            "private-type-leak",
-            "unused-dependency",
-            "unused-dev-dependency",
-            "unused-optional-dependency",
-            "unused-enum-member",
-            "unused-class-member",
-            "unused-namespace-member",
-            "unused-store-member",
-            "unresolved-import",
-            "unlisted-dependency",
-            "unlisted-binary",
-            "duplicate-export",
-            "duplicate-export-alias",
-            "type-only-dependency",
-            "test-only-dependency",
-            "dev-dependency-in-production",
-            "circular-dependency",
-            "re-export-cycle",
-            "package-cycle",
-            "boundary-violation",
-            "policy-violation",
-            "invalid-client-export",
-            "mixed-client-server-barrel",
-            "misplaced-directive",
-            "unprovided-inject",
-            "unrendered-component",
-            "unused-component-prop",
-            "absent-component-prop",
-            "unused-component-emit",
-            "unused-component-input",
-            "unused-component-output",
-            "unused-svelte-event",
-            "unused-server-action",
-            "unused-load-data-key",
-            "unused-effect-layer",
-            "unused-tagged-error",
-            "unproduced-catch-tag",
-            "route-collision",
-            "dynamic-segment-name-conflict",
-            "stale-suppression",
-            "unused-catalog-entry",
-            "empty-catalog-group",
-            "unresolved-catalog-reference",
-            "unused-dependency-override",
-            "misconfigured-dependency-override",
-            "security-sink",
-            "security-client-server-leak",
-            "prop-drilling",
-            "thin-wrapper",
-            "duplicate-prop-shape",
-        ]
+        include_str!("diagnostic_codes.txt")
+            .lines()
+            .collect::<Vec<_>>()
     );
     assert_eq!(
-        issue_types
+        rules
             .iter()
             .find(|issue| issue.code == "test-only-dependency")
             .map(|issue| issue.label.as_str()),
@@ -908,38 +665,6 @@ async fn text_document_diagnostic_request_is_served() {
     let result = response.result().expect("diagnostic response should be ok");
     assert_eq!(result["kind"], json!("full"));
     assert_eq!(result["items"], json!([]));
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn initialize_advertises_pull_diagnostics_for_refreshable_clients() {
-    let (mut service, _) = LspService::build(FallowLspServer::new).finish();
-
-    let initialize = Request::build("initialize")
-        .params(json!({
-            "capabilities": {
-                "workspace": {
-                    "diagnostics": {
-                        "refreshSupport": true
-                    }
-                }
-            }
-        }))
-        .id(1)
-        .finish();
-    let response = service
-        .ready()
-        .await
-        .expect("service should be ready")
-        .call(initialize)
-        .await
-        .expect("initialize request should be handled")
-        .expect("initialize request should return a response");
-
-    let result = response.result().expect("initialize response should be ok");
-    assert_eq!(
-        result["capabilities"]["diagnosticProvider"]["identifier"],
-        json!("fallow")
-    );
 }
 
 #[cfg(windows)]
@@ -1082,9 +807,9 @@ async fn windows_initialization_publishes_uri_safe_diagnostics() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn fallow_issue_types_request_is_served() {
+async fn fallow_rules_request_is_served() {
     let (mut service, _) = LspService::build(FallowLspServer::new)
-        .custom_method("fallow/issueTypes", FallowLspServer::issue_types)
+        .custom_method("fallow/rules", FallowLspServer::rules)
         .finish();
 
     let initialize = Request::build("initialize")
@@ -1101,25 +826,34 @@ async fn fallow_issue_types_request_is_served() {
         .expect("initialize request should return a response");
     assert!(response.is_ok());
 
-    let issue_types = Request::build("fallow/issueTypes").id(2).finish();
+    let rules = Request::build("fallow/rules").id(2).finish();
     let response = service
         .ready()
         .await
         .expect("service should be ready")
-        .call(issue_types)
+        .call(rules)
         .await
         .expect("custom request should be handled")
         .expect("custom request should return a response");
 
     assert!(
         response.is_ok(),
-        "fallow/issueTypes must not return method_not_found"
+        "fallow/rules must not return method_not_found"
     );
     let result = response
         .result()
-        .expect("issue type response should be ok")
+        .expect("rule response should be ok")
         .as_array()
-        .expect("issue type response should be an array");
+        .expect("rule response should be an array");
+    let declared: Vec<_> = fallow_types::rules::RULES
+        .iter()
+        .filter_map(|row| row.hosts.lsp.binding())
+        .collect();
+    let served: Vec<_> = result
+        .iter()
+        .map(|row| row["code"].as_str().expect("diagnostic code"))
+        .collect();
+    assert_eq!(served, declared);
     assert_eq!(
         result.first().and_then(|v| v["code"].as_str()),
         Some("code-duplication")
@@ -1172,74 +906,23 @@ async fn fallow_refresh_diagnostics_request_is_served() {
     );
 }
 
-#[test]
-fn initialization_config_path_resolves_workspace_relative_path() {
-    let opts = json!({"configPath": "config/fallow.json"});
-    let root = Path::new("/workspace");
-
-    assert_eq!(
-        initialization_config_path(&opts, Some(root)),
-        Some(PathBuf::from("/workspace/config/fallow.json"))
-    );
-}
-
-#[test]
-fn initialization_config_path_ignores_blank_path() {
-    let opts = json!({"configPath": "   "});
-
-    assert_eq!(initialization_config_path(&opts, None), None);
-}
-
-#[test]
-fn initialization_config_path_passes_through_absolute_path() {
-    #[cfg(windows)]
-    let absolute = "C:/configs/fallow.json";
-    #[cfg(not(windows))]
-    let absolute = "/etc/fallow.json";
-
-    let opts = json!({ "configPath": absolute });
-    assert_eq!(
-        initialization_config_path(&opts, None),
-        Some(PathBuf::from(absolute))
-    );
-}
-
-#[test]
-fn initialization_config_path_keeps_relative_path_without_root() {
-    let opts = json!({"configPath": "config/fallow.json"});
-
-    assert_eq!(
-        initialization_config_path(&opts, None),
-        Some(PathBuf::from("config/fallow.json"))
-    );
-}
-
-#[test]
-fn initialization_config_path_returns_none_for_missing_key() {
-    let opts = json!({});
-
-    assert_eq!(initialization_config_path(&opts, None), None);
-}
-
-#[test]
-fn initialization_config_path_returns_none_for_non_string_value() {
-    let opts = json!({"configPath": 42});
-
-    assert_eq!(initialization_config_path(&opts, None), None);
+/// The text of a path, as a client sends it in `configPath`.
+fn path_text(path: &Path) -> String {
+    path.to_string_lossy().into_owned()
 }
 
 #[test]
 fn parse_initialization_options_reads_full_payload() {
     let opts = json!({
         "configPath": "config/fallow.json",
-        "issueTypes": {
-            "unused-exports": false
+        "rules": {
+            "unused-export": false
         },
         "mutedCategories": ["code-duplication", "unused-file"],
         "changedSince": "origin/main",
         "production": true,
         "duplication": {
-            "mode": "semantic",
+            "mode": "loose",
             "near": true,
             "minTokens": 64
         },
@@ -1262,9 +945,9 @@ fn parse_initialization_options_reads_full_payload() {
     assert_eq!(parsed.config_path.as_deref(), Some("config/fallow.json"));
     assert_eq!(
         parsed
-            .issue_types
+            .rules
             .as_ref()
-            .and_then(|issue_types| issue_types.get("unused-exports")),
+            .and_then(|rules| rules.get("unused-export")),
         Some(&false)
     );
     assert_eq!(
@@ -1336,11 +1019,11 @@ fn parse_initialization_options_is_permissive_for_missing_or_malformed_payload()
 }
 
 #[test]
-fn disabled_diagnostic_codes_union_issue_types_and_exact_muted_categories() {
+fn disabled_diagnostic_codes_union_rules_and_exact_muted_categories() {
     let options = LspInitializationOptions {
-        issue_types: Some(std::collections::BTreeMap::from([
-            ("unused-exports".to_string(), false),
-            ("unused-files".to_string(), true),
+        rules: Some(std::collections::BTreeMap::from([
+            ("unused-export".to_string(), false),
+            ("unused-file".to_string(), true),
         ])),
         muted_categories: Some(vec![
             "code-duplication".to_string(),
@@ -1355,7 +1038,7 @@ fn disabled_diagnostic_codes_union_issue_types_and_exact_muted_categories() {
     assert_eq!(
         disabled,
         FxHashSet::from_iter(["code-duplication".to_string(), "unused-export".to_string()]),
-        "muted diagnostic codes and disabled issue-type keys form a validated union",
+        "muted diagnostic codes and disabled rule keys form a validated union",
     );
 }
 
@@ -1363,7 +1046,7 @@ fn disabled_diagnostic_codes_union_issue_types_and_exact_muted_categories() {
 fn initialization_duplication_options_reads_vscode_payload() {
     let opts = json!({
         "duplication": {
-            "mode": "semantic",
+            "mode": "loose",
             "near": true,
             "threshold": 7.5,
             "minTokens": 64,
@@ -1380,7 +1063,7 @@ fn initialization_duplication_options_reads_vscode_payload() {
         .duplication
         .expect("duplication options should parse");
 
-    assert_eq!(parsed.mode, Some(DetectionMode::Semantic));
+    assert_eq!(parsed.mode, Some(DetectionMode::Loose));
     assert_eq!(parsed.near, Some(true));
     assert_eq!(parsed.threshold, Some(7.5));
     assert_eq!(parsed.min_tokens, Some(64));
@@ -1394,23 +1077,23 @@ fn initialization_duplication_options_reads_vscode_payload() {
 
 #[test]
 fn lsp_duplication_options_override_project_config() {
-    let project = DuplicatesConfig {
-        mode: DetectionMode::Weak,
+    let project = DuplicationConfig {
+        mode: DetectionMode::Structural,
         near: true,
         min_tokens: 50,
         min_lines: 5,
         min_occurrences: 4,
-        threshold: 2.0,
+        threshold: Some(2.0),
         skip_local: true,
         cross_language: false,
         ignore_imports: false,
         ignore_symlinks: false,
         ignore: vec!["generated/**".to_string()],
         ignored_clones: vec!["dup:12345678:2".to_string()],
-        ..DuplicatesConfig::default()
+        ..DuplicationConfig::default()
     };
     let options = LspDuplicationOptions {
-        mode: Some(DetectionMode::Semantic),
+        mode: Some(DetectionMode::Loose),
         near: Some(false),
         threshold: Some(10.0),
         min_tokens: Some(80),
@@ -1422,11 +1105,11 @@ fn lsp_duplication_options_override_project_config() {
         ignore_symlinks: Some(true),
     };
 
-    let merged = options.merge_with(&project);
+    let merged = project.merged(&options.inputs());
 
-    assert_eq!(merged.mode, DetectionMode::Semantic);
+    assert_eq!(merged.mode, DetectionMode::Loose);
     assert!(!merged.near);
-    assert!((merged.threshold - 10.0).abs() < f64::EPSILON);
+    assert!((merged.threshold.unwrap() - 10.0).abs() < f64::EPSILON);
     assert_eq!(merged.min_tokens, 80);
     assert_eq!(merged.min_lines, 9);
     assert_eq!(merged.min_occurrences, 3);
@@ -1436,30 +1119,6 @@ fn lsp_duplication_options_override_project_config() {
     assert!(merged.ignore_symlinks);
     assert_eq!(merged.ignore, vec!["generated/**".to_string()]);
     assert_eq!(merged.ignored_clones, vec!["dup:12345678:2".to_string()]);
-}
-
-#[test]
-fn initialization_production_override_reads_boolean() {
-    assert_eq!(
-        parse_initialization_options(Some(&serde_json::json!({ "production": true }))).production,
-        Some(true)
-    );
-    assert_eq!(
-        parse_initialization_options(Some(&serde_json::json!({ "production": false }))).production,
-        Some(false)
-    );
-}
-
-#[test]
-fn initialization_production_override_defers_when_absent_or_non_boolean() {
-    assert_eq!(
-        parse_initialization_options(Some(&serde_json::json!({}))).production,
-        None
-    );
-    assert_eq!(
-        parse_initialization_options(Some(&serde_json::json!({ "production": "on" }))).production,
-        None
-    );
 }
 
 #[test]
@@ -1719,7 +1378,7 @@ fn an_ineffective_override_rule_is_a_diagnostic_on_the_written_key() {
     assert!(
         diagnostic
             .message
-            .starts_with("overrides.rules.dev-dependencies-in-production has no effect"),
+            .starts_with("overrides.rules.dev-dependency-in-production has no effect"),
         "{}",
         diagnostic.message
     );
@@ -1728,6 +1387,36 @@ fn an_ineffective_override_rule_is_a_diagnostic_on_the_written_key() {
             .iter()
             .any(|(_, message)| message.contains("overrides.rules")),
         "a located entry is not logged: {messages:?}"
+    );
+}
+
+#[test]
+fn an_unmatched_override_glob_is_a_diagnostic_on_the_glob() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let root = dir.path();
+    let config = "{\n  \"overrides\": [\n    { \"files\": [\"src/**\", \"./vendor/missing.css\"], \"rules\": { \"unresolved-import\": \"off\" } }\n  ]\n}\n";
+    write_unmatched_pattern_project(root, (".fallowrc.json", config));
+
+    let (_, map) = unmatched_patterns_of(root);
+
+    let config_path = dunce::canonicalize(root.join(".fallowrc.json")).expect("canonical");
+    let uri = Uri::from_file_path(&config_path).expect("config uri");
+    let diagnostics = map.get(&uri).expect("diagnostics on the config file");
+    let found: Vec<_> = diagnostics
+        .iter()
+        .filter(|diagnostic| {
+            diagnostic.code
+                == Some(NumberOrString::String(
+                    "override-files-unmatched".to_string(),
+                ))
+        })
+        .collect();
+    assert_eq!(found.len(), 1, "{diagnostics:?}");
+    assert_eq!(text_at(config, found[0].range), "\"./vendor/missing.css\"");
+    assert!(
+        found[0].message.contains("`ignoreUnresolvedImports`"),
+        "{}",
+        found[0].message
     );
 }
 
@@ -1795,12 +1484,12 @@ fn analyze_project_root_applies_lsp_duplication_options() {
     std::fs::create_dir_all(root.join("src")).expect("create src dir");
     std::fs::write(
         root.join("package.json"),
-        r#"{"name":"lsp-dupes-options","private":true,"main":"src/a.ts"}"#,
+        r#"{"name":"lsp-duplication-options","private":true,"main":"src/a.ts"}"#,
     )
     .expect("write package");
     std::fs::write(
         root.join(".fallowrc.jsonc"),
-        r#"{"duplicates":{"minTokens":5,"minLines":1,"minOccurrences":2}}"#,
+        r#"{"duplication":{"minTokens":5,"minLines":1,"minOccurrences":2}}"#,
     )
     .expect("write config");
     let source = r"
@@ -1865,13 +1554,13 @@ fn lsp_symlink_clone_groups(project_ignores: bool, override_value: Option<bool>)
     std::fs::create_dir_all(&src).expect("create src dir");
     std::fs::write(
         root.join("package.json"),
-        r#"{"name":"lsp-dupes-symlinks","private":true,"main":"src/real.ts"}"#,
+        r#"{"name":"lsp-duplication-symlinks","private":true,"main":"src/real.ts"}"#,
     )
     .expect("write package");
     std::fs::write(
         root.join(".fallowrc.jsonc"),
         format!(
-            r#"{{"duplicates":{{"minTokens":5,"minLines":1,"ignoreSymlinks":{project_ignores}}}}}"#
+            r#"{{"duplication":{{"minTokens":5,"minLines":1,"ignoreSymlinks":{project_ignores}}}}}"#
         ),
     )
     .expect("write config");
@@ -1994,7 +1683,7 @@ fn analyze_project_root_keeps_inline_complexity_off_by_default() {
 #[test]
 fn analyze_project_root_collects_opt_in_inline_complexity() {
     let dir = tempfile::tempdir().expect("temp dir");
-    let root = dir.path();
+    let root = &dunce::canonicalize(dir.path()).expect("canonical root");
     write_inline_complexity_fixture(root);
 
     let mut results = AnalysisResults::default();
@@ -2106,7 +1795,7 @@ fn analyze_project_root_drops_inline_complexity_when_the_rules_are_off() {
     write_inline_complexity_fixture(root);
     std::fs::write(
         root.join(".fallowrc.jsonc"),
-        r#"{"health":{"maxCyclomatic":2,"maxCognitive":2},"rules":{"complexity-cyclomatic":"off","complexity-cognitive":"off"}}"#,
+        r#"{"health":{"maxCyclomatic":2,"maxCognitive":2},"rules":{"high-cyclomatic-complexity":"off","high-cognitive-complexity":"off"}}"#,
     )
     .expect("write config");
 
@@ -2122,7 +1811,7 @@ fn analyze_project_root_drops_inline_complexity_when_the_rules_are_off() {
 #[test]
 fn analyze_project_root_applies_rule_overrides_to_inline_complexity() {
     let dir = tempfile::tempdir().expect("temp dir");
-    let root = dir.path();
+    let root = &dunce::canonicalize(dir.path()).expect("canonical root");
     write_inline_complexity_fixture(root);
     let source = std::fs::read_to_string(root.join("src/index.ts")).expect("read source");
     std::fs::create_dir_all(root.join("src/legacy")).expect("create legacy dir");
@@ -2138,7 +1827,7 @@ fn analyze_project_root_applies_rule_overrides_to_inline_complexity() {
     .expect("write index");
     std::fs::write(
         root.join(".fallowrc.jsonc"),
-        r#"{"health":{"maxCyclomatic":2,"maxCognitive":2},"overrides":[{"files":["src/legacy/**"],"rules":{"complexity-cyclomatic":"off","complexity-cognitive":"off"}}]}"#,
+        r#"{"health":{"maxCyclomatic":2,"maxCognitive":2},"overrides":[{"files":["src/legacy/**"],"rules":{"high-cyclomatic-complexity":"off","high-cognitive-complexity":"off"}}]}"#,
     )
     .expect("write config");
 
@@ -2218,12 +1907,12 @@ fn make_diagnostic() -> Diagnostic {
     }
 }
 
-/// Whether a `publishDiagnostics` params payload carries a `security-sink`
+/// Whether a `publishDiagnostics` params payload carries a `dangerous-html`
 /// coded diagnostic. Extracted to keep the delivery test's loop flat.
 fn pushed_diagnostics_have_security_sink(params: &serde_json::Value) -> bool {
     params["diagnostics"]
         .as_array()
-        .is_some_and(|items| items.iter().any(|d| d["code"] == json!("security-sink")))
+        .is_some_and(|items| items.iter().any(|d| d["code"] == json!("dangerous-html")))
 }
 
 #[test]
@@ -2258,17 +1947,7 @@ fn attach_changed_since_data_noop_when_filter_absent() {
     );
 }
 
-fn git(root: &Path, args: &[&str]) {
-    let status = std::process::Command::new("git")
-        .args(args)
-        .current_dir(root)
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_INDEX_FILE")
-        .status()
-        .expect("git command starts");
-    assert!(status.success(), "git command failed: {args:?}");
-}
+use fallow_engine::git_fixture::fixture_git as git;
 
 fn changed_since_fixture() -> tempfile::TempDir {
     let temp = tempfile::tempdir().expect("temp project");
@@ -2377,7 +2056,10 @@ fn package_baselines_false_keeps_every_package_in_full_scope() {
     .expect("package analysis succeeds");
     let opted_out = run_blocking_analysis(&BlockingAnalysisInput {
         changed_since: None,
-        no_package_baselines: true,
+        run_options: LspInitializationOptions {
+            package_baselines: Some(false),
+            ..LspInitializationOptions::default()
+        },
         ..changed_since_input(root, "HEAD", None)
     })
     .expect("full-scope analysis succeeds");
@@ -2393,7 +2075,7 @@ fn package_baselines_false_keeps_every_package_in_full_scope() {
 #[test]
 fn package_baselines_scope_lsp_results_and_stamp_each_document_ref() {
     let temp = package_baseline_fixture();
-    let root = temp.path();
+    let root = &dunce::canonicalize(temp.path()).expect("canonical root");
     let input = BlockingAnalysisInput {
         changed_since: None,
         ..changed_since_input(root, "HEAD", None)
@@ -2415,15 +2097,16 @@ fn package_baselines_scope_lsp_results_and_stamp_each_document_ref() {
             "missing {name} finding: {paths:?}"
         );
     }
-    let statuses = fallow_api::package_baseline_statuses(&output.package_scopes, root);
+    let statuses =
+        fallow_engine::change_scope::package_baseline_statuses(&output.package_scopes, root);
     assert_eq!(
         statuses,
         vec![
-            fallow_api::PackageBaselineStatus {
+            fallow_output::PackageBaselineStatus {
                 workspace_root: "packages/legacy".to_owned(),
                 reference: "HEAD".to_owned(),
             },
-            fallow_api::PackageBaselineStatus {
+            fallow_output::PackageBaselineStatus {
                 workspace_root: "packages/web".to_owned(),
                 reference: "HEAD~1".to_owned(),
             },
@@ -2525,15 +2208,11 @@ fn changed_since_input(
 ) -> BlockingAnalysisInput {
     BlockingAnalysisInput {
         project_roots: vec![root.to_path_buf()],
-        config_path: None,
-        allow_remote_extends: false,
+        run_options: LspInitializationOptions::default(),
         duplication_options,
-        production_override: None,
-        no_package_baselines: false,
         inline_complexity_enabled: false,
-        type_aware_options: None,
         type_aware_sessions: Arc::new(StdMutex::new(FxHashMap::default())),
-        type_aware_changes: fallow_api::TypeAwareFileChanges::default(),
+        type_aware_changes: fallow_type_aware::TypeAwareFileChanges::default(),
         root: root.to_path_buf(),
         toplevel: Some(root.to_path_buf()),
         changed_since: Some(changed_since.to_string()),
@@ -2754,7 +2433,7 @@ async fn analysis_complete_notification_reports_dropped_changed_since_scope() {
     let invalid = run_blocking_analysis(&changed_since_input(root, "definitely-not-a-ref", None))
         .expect("analysis with dropped changed-since ref succeeds");
 
-    let full_scope_issue_count = invalid.analysis.results.total_issues();
+    let full_scope_finding_count = invalid.analysis.results.total_findings();
     let (mut service, socket) = LspService::build(FallowLspServer::new).finish();
     let initialize = Request::build("initialize")
         .params(json!({"capabilities": {}}))
@@ -2782,8 +2461,7 @@ async fn analysis_complete_notification_reports_dropped_changed_since_scope() {
             }
         }
     };
-    let version_snapshot = VersionSnapshot::default();
-    let apply_output = backend.apply_analysis_output(invalid, root, &version_snapshot);
+    let apply_output = backend.apply_analysis_output(invalid, root, RunStart::default());
     let ((), notification) = tokio::join!(apply_output, receive_completion);
     let params = notification
         .params()
@@ -2793,14 +2471,7 @@ async fn analysis_complete_notification_reports_dropped_changed_since_scope() {
         "definitely-not-a-ref"
     );
     assert_eq!(params["changedSinceScope"]["state"], "dropped");
-    assert_eq!(params["totalIssues"], full_scope_issue_count);
-}
-
-#[test]
-fn attach_changed_since_data_handles_empty_map() {
-    let mut map: FxHashMap<Uri, Vec<Diagnostic>> = FxHashMap::default();
-    attach_changed_since_data(&mut map, Some("origin/main"));
-    assert!(map.is_empty());
+    assert_eq!(params["totalFindings"], full_scope_finding_count);
 }
 
 #[test]
@@ -2836,18 +2507,22 @@ fn attach_changed_since_data_leaves_non_object_data_intact() {
 }
 
 #[test]
-fn issue_type_mapping_codes_are_singular() {
-    for issue_type in fallow_types::issue_meta::diagnostic_issue_metas() {
-        let Some(config_key) = issue_type.config_key else {
-            continue;
-        };
+fn rule_mapping_codes_are_singular() {
+    for rule in fallow_types::finding_meta::diagnostic_finding_metas() {
         assert!(
-            // `alias` is a singular word that ends in `s`.
-            !issue_type.code.ends_with('s')
-                || issue_type.code.ends_with("ss")
-                || issue_type.code.ends_with("alias"),
-            "Diagnostic code '{}' for config key '{config_key}' should be singular",
-            issue_type.code
+            // Some names refer to a setting or a list of options.
+            !rule.code.ends_with('s')
+                || rule.code.ends_with("ss")
+                || matches!(
+                    rule.code,
+                    "duplicate-export-alias"
+                        | "electron-unsafe-webpreferences"
+                        | "mysql-multiple-statements"
+                        | "permissive-cors"
+                        | "jwt-verify-missing-algorithms"
+                ),
+            "Diagnostic code '{}' should be singular",
+            rule.code
         );
     }
 }
@@ -2860,49 +2535,10 @@ async fn install_document(backend: &FallowLspServer, uri: &Uri, version: i32, te
         .insert(uri.clone(), DocumentState::new(version, text.to_string()));
 }
 
-fn snapshot_for(uri: &Uri, version: i32) -> VersionSnapshot {
-    std::iter::once((
-        uri.clone(),
-        DocumentSnapshot {
-            version,
-            matches_disk: true,
-        },
-    ))
-    .collect()
-}
-
-fn dirty_snapshot_for(uri: &Uri, version: i32) -> VersionSnapshot {
-    std::iter::once((
-        uri.clone(),
-        DocumentSnapshot {
-            version,
-            matches_disk: false,
-        },
-    ))
-    .collect()
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn publish_skips_uri_when_live_version_advanced_past_snapshot() {
-    let (service, _) = LspService::build(FallowLspServer::new).finish();
-    let backend = service.inner();
-
-    let uri = "file:///stale.ts".parse::<Uri>().unwrap();
-    install_document(backend, &uri, 1, "v1").await;
-    let snapshot = snapshot_for(&uri, 1);
-
-    install_document(backend, &uri, 2, "v2").await;
-
-    let mut diags_by_file: FxHashMap<Uri, Vec<Diagnostic>> = FxHashMap::default();
-    diags_by_file.insert(uri.clone(), vec![make_diagnostic()]);
-    backend
-        .publish_collected_diagnostics(diags_by_file, &snapshot)
-        .await;
-
-    assert!(
-        !backend.cached_diagnostics.read().await.contains_key(&uri),
-        "stale URI must not be cached: the diagnostics belong to the pre-edit document"
-    );
+/// The evidence of a run that read `text` for the document `uri`, which was
+/// open when the run started.
+fn snapshot_for(uri: &Uri, text: &str) -> RunEvidence {
+    RunEvidence::for_text(uri, text)
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -2912,7 +2548,7 @@ async fn publish_emits_when_live_version_equals_snapshot() {
 
     let uri = "file:///fresh.ts".parse::<Uri>().unwrap();
     install_document(backend, &uri, 1, "v1").await;
-    let snapshot = snapshot_for(&uri, 1);
+    let snapshot = snapshot_for(&uri, "v1");
 
     let mut diags_by_file: FxHashMap<Uri, Vec<Diagnostic>> = FxHashMap::default();
     diags_by_file.insert(uri.clone(), vec![make_diagnostic()]);
@@ -2934,57 +2570,12 @@ async fn publish_emits_when_live_version_equals_snapshot() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn publish_skips_uri_when_snapshot_buffer_differs_from_disk() {
-    let temp = tempfile::tempdir().expect("tempdir should be created");
-    let file_path = temp.path().join("dirty-at-start.ts");
-    std::fs::write(&file_path, "export const disk = 1;\n").expect("fixture file should be written");
-
-    let (service, _) = LspService::build(FallowLspServer::new).finish();
-    let backend = service.inner();
-    let uri = Uri::from_file_path(&file_path).expect("temp path should convert to file URI");
-
-    install_document(backend, &uri, 1, "export const buffer = 1;\n").await;
-    let snapshot = dirty_snapshot_for(&uri, 1);
-
-    let mut diags_by_file: FxHashMap<Uri, Vec<Diagnostic>> = FxHashMap::default();
-    diags_by_file.insert(uri.clone(), vec![make_diagnostic()]);
-    backend
-        .publish_collected_diagnostics(diags_by_file, &snapshot)
-        .await;
-
-    assert!(
-        !backend.cached_diagnostics.read().await.contains_key(&uri),
-        "same-version dirty buffers are stale because analysis read disk, not the open buffer"
-    );
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn publish_emits_when_uri_absent_from_snapshot_and_live() {
-    let (service, _) = LspService::build(FallowLspServer::new).finish();
-    let backend = service.inner();
-
-    let uri = "file:///never-opened/package.json".parse::<Uri>().unwrap();
-    let snapshot: VersionSnapshot = FxHashMap::default();
-
-    let mut diags_by_file: FxHashMap<Uri, Vec<Diagnostic>> = FxHashMap::default();
-    diags_by_file.insert(uri.clone(), vec![make_diagnostic()]);
-    backend
-        .publish_collected_diagnostics(diags_by_file, &snapshot)
-        .await;
-
-    assert!(
-        backend.cached_diagnostics.read().await.contains_key(&uri),
-        "URIs absent from BOTH snapshot AND live documents must publish",
-    );
-}
-
-#[tokio::test(flavor = "current_thread")]
 async fn publish_skips_uri_when_opened_mid_run() {
     let (service, _) = LspService::build(FallowLspServer::new).finish();
     let backend = service.inner();
 
     let uri = "file:///opened-mid-run.ts".parse::<Uri>().unwrap();
-    let snapshot: VersionSnapshot = FxHashMap::default();
+    let snapshot = RunEvidence::default();
 
     install_document(backend, &uri, 1, "v1").await;
 
@@ -3007,51 +2598,22 @@ async fn publish_skips_uri_when_opened_mid_run() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn publish_caches_diagnostics_for_uri_opened_mid_run_when_buffer_matches_disk() {
-    let temp = tempfile::tempdir().expect("tempdir should be created");
-    let file_path = temp.path().join("opened-mid-run.ts");
-    std::fs::write(&file_path, "export const value = 1;\n")
-        .expect("fixture file should be written");
-
+async fn publish_caches_diagnostics_for_uri_opened_mid_run_when_the_run_parsed_its_content() {
     let (service, _) = LspService::build(FallowLspServer::new).finish();
     let backend = service.inner();
-    let uri = Uri::from_file_path(&file_path).expect("temp path should convert to file URI");
-    let snapshot: VersionSnapshot = FxHashMap::default();
-
-    install_document(backend, &uri, 1, "export const value = 1;\n").await;
+    let uri = "file:///work/opened-mid-run.ts".parse::<Uri>().unwrap();
+    let text = "export const value = 1;\n";
+    install_document(backend, &uri, 1, text).await;
 
     let mut diags_by_file: FxHashMap<Uri, Vec<Diagnostic>> = FxHashMap::default();
     diags_by_file.insert(uri.clone(), vec![make_diagnostic()]);
     backend
-        .publish_collected_diagnostics(diags_by_file, &snapshot)
+        .publish_collected_diagnostics(diags_by_file, &RunEvidence::for_parsed_text(&uri, text))
         .await;
 
     assert!(
         backend.cached_diagnostics.read().await.contains_key(&uri),
-        "opened-mid-run URI should update the pull cache when the live buffer matches disk",
-    );
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn publish_skips_uri_when_closed_mid_run() {
-    let (service, _) = LspService::build(FallowLspServer::new).finish();
-    let backend = service.inner();
-
-    let uri = "file:///closed.ts".parse::<Uri>().unwrap();
-    install_document(backend, &uri, 1, "v1").await;
-    let snapshot = snapshot_for(&uri, 1);
-
-    backend.documents.write().await.remove(&uri);
-
-    let mut diags_by_file: FxHashMap<Uri, Vec<Diagnostic>> = FxHashMap::default();
-    diags_by_file.insert(uri.clone(), vec![make_diagnostic()]);
-    backend
-        .publish_collected_diagnostics(diags_by_file, &snapshot)
-        .await;
-
-    assert!(
-        !backend.cached_diagnostics.read().await.contains_key(&uri),
-        "closed-mid-run URI must skip publish + cache update"
+        "a document opened during the run gets the diagnostics when the run parsed its content",
     );
 }
 
@@ -3078,7 +2640,7 @@ async fn publish_threads_snapshot_version_to_client() {
 
     let uri = "file:///versioned.ts".parse::<Uri>().unwrap();
     install_document(backend, &uri, 7, "v7").await;
-    let snapshot = snapshot_for(&uri, 7);
+    let snapshot = snapshot_for(&uri, "v7");
 
     let mut diags_by_file: FxHashMap<Uri, Vec<Diagnostic>> = FxHashMap::default();
     diags_by_file.insert(uri.clone(), vec![make_diagnostic()]);
@@ -3140,7 +2702,7 @@ async fn publish_requests_workspace_diagnostic_refresh_when_client_pulls() {
     backend.client_pulls.store(true, Ordering::SeqCst);
     let uri = "file:///refresh.ts".parse::<Uri>().unwrap();
     install_document(backend, &uri, 1, "v1").await;
-    let snapshot = snapshot_for(&uri, 1);
+    let snapshot = snapshot_for(&uri, "v1");
     let mut diags_by_file: FxHashMap<Uri, Vec<Diagnostic>> = FxHashMap::default();
     diags_by_file.insert(uri.clone(), vec![make_diagnostic()]);
 
@@ -3212,7 +2774,7 @@ async fn publish_pushes_unopened_file_diagnostics_when_client_pulls() {
     diags_by_file.insert(uri.clone(), vec![make_diagnostic()]);
 
     let mut socket = socket;
-    let snapshot = FxHashMap::default();
+    let snapshot = RunEvidence::default();
     let publish = backend.publish_collected_diagnostics(diags_by_file, &snapshot);
     let client = async {
         let mut saw_publish = false;
@@ -3284,7 +2846,7 @@ async fn open_files_keep_push_when_client_never_pulls() {
     // `client_pulls` is intentionally NOT set: this client never pulls.
     let uri = "file:///never-pulled.ts".parse::<Uri>().unwrap();
     install_document(backend, &uri, 1, "v1").await;
-    let snapshot = snapshot_for(&uri, 1);
+    let snapshot = snapshot_for(&uri, "v1");
     let mut diags_by_file: FxHashMap<Uri, Vec<Diagnostic>> = FxHashMap::default();
     diags_by_file.insert(uri.clone(), vec![make_diagnostic()]);
 
@@ -3330,10 +2892,10 @@ async fn security_diagnostics_push_when_client_never_pulls() {
     use futures::StreamExt;
 
     // The opt-in author-time security surface must reach a client that
-    // advertises pull-diagnostics `refreshSupport` but never issues a
+    // advertises pull-diagnostics `refreshSupport` but never findings a
     // `textDocument/diagnostic` (fallow's own VS Code extension does
     // exactly this). Delivery keys on the OBSERVED pull, so the new
-    // `security-sink` code rides the push path like any other. This locks
+    // `dangerous-html` code rides the push path like any other. This locks
     // the exact path that silently blanked once (issue #891 / rec 4).
     let (mut service, socket) = LspService::build(FallowLspServer::new).finish();
     let initialize = Request::build("initialize")
@@ -3357,14 +2919,17 @@ async fn security_diagnostics_push_when_client_never_pulls() {
     // `client_pulls` is intentionally NOT set: this client never pulls.
     let uri = "file:///render.ts".parse::<Uri>().unwrap();
     install_document(backend, &uri, 1, "doRender();").await;
-    let snapshot = snapshot_for(&uri, 1);
+    let snapshot = snapshot_for(&uri, "doRender();");
 
-    let finding = fallow_api::editor_results::SecurityFinding {
+    let finding = crate::editor::editor_results::SecurityFinding {
         finding_id: String::new(),
-        candidate: fallow_api::editor_results::SecurityCandidate::default(),
+        stable_finding_id: None,
+        stable_group_id: None,
+        stable_id_input: None,
+        candidate: crate::editor::editor_results::SecurityCandidate::default(),
         taint_flow: None,
         attack_surface: None,
-        kind: fallow_api::editor_results::SecurityFindingKind::TaintedSink,
+        kind: crate::editor::editor_results::SecurityFindingKind::TaintedSink,
         category: Some("dangerous-html".to_string()),
         cwe: Some(79),
         path: std::path::PathBuf::from("/render.ts"),
@@ -3521,7 +3086,7 @@ async fn mid_run_first_pull_reclears_pushed_live_diagnostics() {
     let backend = service.inner();
     let uri = "file:///pull-race.ts".parse::<Uri>().unwrap();
     install_document(backend, &uri, 1, "v1").await;
-    let snapshot = snapshot_for(&uri, 1);
+    let snapshot = snapshot_for(&uri, "v1");
     let mut diags_by_file: FxHashMap<Uri, Vec<Diagnostic>> = FxHashMap::default();
     diags_by_file.insert(uri.clone(), vec![make_diagnostic()]);
 
@@ -3606,11 +3171,12 @@ async fn text_document_diagnostic_returns_cached_diagnostics_after_open_refresh(
 
     let backend = service.inner();
     let uri = "file:///cached-after-open.ts".parse::<Uri>().unwrap();
-    backend
-        .cached_diagnostics
-        .write()
-        .await
-        .insert(uri.clone(), None, vec![make_diagnostic()]);
+    backend.cached_diagnostics.write().await.insert(
+        uri.clone(),
+        None,
+        Some(document_state::buffer_hash("export const value = 1;")),
+        vec![make_diagnostic()],
+    );
     backend.documents.write().await.insert(
         uri.clone(),
         DocumentState::new(1, "export const value = 1;".to_string()),
@@ -3847,7 +3413,7 @@ async fn stale_clearing_skips_uri_when_live_version_advanced() {
 
     let uri = "file:///clearing.ts".parse::<Uri>().unwrap();
     install_document(backend, &uri, 1, "v1").await;
-    let snapshot_v1 = snapshot_for(&uri, 1);
+    let snapshot_v1 = snapshot_for(&uri, "v1");
 
     let mut first_run: FxHashMap<Uri, Vec<Diagnostic>> = FxHashMap::default();
     first_run.insert(uri.clone(), vec![make_diagnostic()]);
@@ -3874,28 +3440,6 @@ async fn stale_clearing_skips_uri_when_live_version_advanced() {
     assert!(
         backend.previous_diagnostic_uris.read().await.contains(&uri),
         "URI must remain tracked for the next-run stale-clearing pass",
-    );
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn publish_inserts_skipped_uri_into_new_uris() {
-    let (service, _) = LspService::build(FallowLspServer::new).finish();
-    let backend = service.inner();
-
-    let uri = "file:///tracked.ts".parse::<Uri>().unwrap();
-    install_document(backend, &uri, 1, "v1").await;
-    let snapshot = snapshot_for(&uri, 1);
-    install_document(backend, &uri, 2, "v2").await;
-
-    let mut diags_by_file: FxHashMap<Uri, Vec<Diagnostic>> = FxHashMap::default();
-    diags_by_file.insert(uri.clone(), vec![make_diagnostic()]);
-    backend
-        .publish_collected_diagnostics(diags_by_file, &snapshot)
-        .await;
-
-    assert!(
-        backend.previous_diagnostic_uris.read().await.contains(&uri),
-        "skipped stale URI must still be tracked in previous_diagnostic_uris",
     );
 }
 
@@ -3927,10 +3471,13 @@ fn muted_analysis_output(source: &Path) -> BlockingAnalysisOutput {
                 start_col: 0,
                 end_col: 27,
                 fragment: "export const duplicate = 2;".to_string(),
+                added: None,
+                token_end: None,
             }],
             token_count: 5,
             line_count: 1,
             similarity: None,
+            ..Default::default()
         }],
         stats: DuplicationStats {
             clone_groups: 1,
@@ -3949,6 +3496,7 @@ fn muted_analysis_output(source: &Path) -> BlockingAnalysisOutput {
         changed_since_scope: None,
         package_scopes: Vec::new(),
         parse_work: analysis::RunParseWork::default(),
+        source_hashes: FxHashMap::default(),
     }
 }
 
@@ -3961,9 +3509,9 @@ async fn initialization_mutes_the_same_diagnostics_for_push_and_pull() {
         .params(json!({
             "capabilities": {},
             "initializationOptions": {
-                "issueTypes": {
-                    "unused-exports": false,
-                    "unused-files": true
+                "rules": {
+                    "unused-export": false,
+                    "unused-file": true
                 },
                 "mutedCategories": [
                     "code-duplication",
@@ -4014,8 +3562,7 @@ async fn initialization_mutes_the_same_diagnostics_for_push_and_pull() {
         }
     };
     let output = muted_analysis_output(&source);
-    let version_snapshot = VersionSnapshot::default();
-    let apply = backend.apply_analysis_output(output, &root, &version_snapshot);
+    let apply = backend.apply_analysis_output(output, &root, RunStart::default());
     let ((), (pushed, completion)) = tokio::join!(apply, receive_protocol_output);
 
     let cached = backend.cached_diagnostics.read().await;
@@ -4223,138 +3770,24 @@ fn filter_disabled_diagnostics_keeps_codeless_diagnostics() {
     );
 }
 
-#[test]
-fn filter_disabled_diagnostics_removes_all_disabled() {
-    let diags = vec![
-        make_diagnostic_with_code("unused-export"),
-        make_diagnostic_with_code("unused-file"),
-        make_diagnostic_with_code("circular-dependency"),
-    ];
-    let disabled: FxHashSet<String> = [
-        "unused-export".to_string(),
-        "unused-file".to_string(),
-        "circular-dependency".to_string(),
-    ]
-    .into_iter()
-    .collect();
-    let result = filter_disabled_diagnostics(diags, &disabled);
-    assert!(
-        result.is_empty(),
-        "all diagnostics disabled must yield an empty result"
-    );
-}
-
 // -------------------------------------------------------------------------
-// uri_is_stale
-// -------------------------------------------------------------------------
-
-fn make_doc(version: i32, text: &str) -> DocumentState {
-    DocumentState::new(version, text.to_string())
-}
-
-fn clean_snapshot(uri: &Uri, version: i32) -> VersionSnapshot {
-    std::iter::once((
-        uri.clone(),
-        DocumentSnapshot {
-            version,
-            matches_disk: true,
-        },
-    ))
-    .collect()
-}
-
-fn dirty_snapshot(uri: &Uri, version: i32) -> VersionSnapshot {
-    std::iter::once((
-        uri.clone(),
-        DocumentSnapshot {
-            version,
-            matches_disk: false,
-        },
-    ))
-    .collect()
-}
-
-#[test]
-fn uri_is_stale_same_version_and_clean_snapshot_is_not_stale() {
-    let uri: Uri = "file:///a.ts".parse().unwrap();
-    let snapshot = clean_snapshot(&uri, 5);
-    let mut live: FxHashMap<Uri, DocumentState> = FxHashMap::default();
-    live.insert(uri.clone(), make_doc(5, "content"));
-
-    assert!(
-        !uri_is_stale(&uri, &snapshot, &live),
-        "same version + clean snapshot = not stale"
-    );
-}
-
-#[test]
-fn uri_is_stale_advanced_version_is_stale() {
-    let uri: Uri = "file:///a.ts".parse().unwrap();
-    let snapshot = clean_snapshot(&uri, 3);
-    let mut live: FxHashMap<Uri, DocumentState> = FxHashMap::default();
-    live.insert(uri.clone(), make_doc(4, "edited"));
-
-    assert!(
-        uri_is_stale(&uri, &snapshot, &live),
-        "live version > snapshot version is stale (user edited mid-run)"
-    );
-}
-
-#[test]
-fn uri_is_stale_closed_mid_run_is_stale() {
-    let uri: Uri = "file:///closed.ts".parse().unwrap();
-    let snapshot = clean_snapshot(&uri, 1);
-    let live: FxHashMap<Uri, DocumentState> = FxHashMap::default();
-
-    assert!(
-        uri_is_stale(&uri, &snapshot, &live),
-        "URI in snapshot but absent from live documents is stale (closed mid-run)"
-    );
-}
-
-#[test]
-fn uri_is_stale_absent_from_both_is_not_stale() {
-    let uri: Uri = "file:///package.json".parse().unwrap();
-    let snapshot: VersionSnapshot = FxHashMap::default();
-    let live: FxHashMap<Uri, DocumentState> = FxHashMap::default();
-
-    assert!(
-        !uri_is_stale(&uri, &snapshot, &live),
-        "URI absent from both snapshot and live (e.g. package.json) must not be stale"
-    );
-}
-
-#[test]
-fn uri_is_stale_dirty_snapshot_is_stale() {
-    let uri: Uri = "file:///dirty.ts".parse().unwrap();
-    let snapshot = dirty_snapshot(&uri, 1);
-    let mut live: FxHashMap<Uri, DocumentState> = FxHashMap::default();
-    live.insert(uri.clone(), make_doc(1, "buffer content"));
-
-    assert!(
-        uri_is_stale(&uri, &snapshot, &live),
-        "snapshot with matches_disk=false must be treated as stale"
-    );
-}
-
-// -------------------------------------------------------------------------
-// LspDuplicationOptions::merge_with edge cases
+// LspDuplicationOptions::inputs edge cases
 // -------------------------------------------------------------------------
 
 #[test]
 fn lsp_duplication_options_min_occurrences_below_2_defers_to_config() {
     // The LSP clamps min_occurrences to >= 2; a value of 1 is nonsensical
     // for clone detection and must fall back to the project config value.
-    let project = DuplicatesConfig {
+    let project = DuplicationConfig {
         min_occurrences: 3,
-        ..DuplicatesConfig::default()
+        ..DuplicationConfig::default()
     };
     let options = LspDuplicationOptions {
         min_occurrences: Some(1),
         ..LspDuplicationOptions::default()
     };
 
-    let merged = options.merge_with(&project);
+    let merged = project.merged(&options.inputs());
     assert_eq!(
         merged.min_occurrences, 3,
         "min_occurrences < 2 from LSP options must defer to the project config value"
@@ -4363,84 +3796,32 @@ fn lsp_duplication_options_min_occurrences_below_2_defers_to_config() {
 
 #[test]
 fn lsp_duplication_options_all_none_preserves_project_config() {
-    let project = DuplicatesConfig {
-        mode: DetectionMode::Semantic,
+    let project = DuplicationConfig {
+        mode: DetectionMode::Loose,
         near: true,
         min_tokens: 99,
         min_lines: 7,
         min_occurrences: 4,
-        threshold: 5.5,
+        threshold: Some(5.5),
         skip_local: true,
         cross_language: true,
         ignore_imports: true,
         ignore_symlinks: true,
-        ..DuplicatesConfig::default()
+        ..DuplicationConfig::default()
     };
     let options = LspDuplicationOptions::default(); // all None
 
-    let merged = options.merge_with(&project);
-    assert_eq!(merged.mode, DetectionMode::Semantic);
+    let merged = project.merged(&options.inputs());
+    assert_eq!(merged.mode, DetectionMode::Loose);
     assert!(merged.near);
     assert_eq!(merged.min_tokens, 99);
     assert_eq!(merged.min_lines, 7);
     assert_eq!(merged.min_occurrences, 4);
-    assert!((merged.threshold - 5.5).abs() < f64::EPSILON);
+    assert!((merged.threshold.unwrap() - 5.5).abs() < f64::EPSILON);
     assert!(merged.skip_local);
     assert!(merged.cross_language);
     assert!(merged.ignore_imports);
     assert!(merged.ignore_symlinks);
-}
-
-#[test]
-fn lsp_duplication_ignore_symlinks_false_overrides_project_config() {
-    let project = DuplicatesConfig {
-        ignore_symlinks: true,
-        ..DuplicatesConfig::default()
-    };
-    let options = LspDuplicationOptions {
-        ignore_symlinks: Some(false),
-        ..LspDuplicationOptions::default()
-    };
-
-    assert!(!options.merge_with(&project).ignore_symlinks);
-}
-
-// -------------------------------------------------------------------------
-// initialization_duplication_options edge cases
-// -------------------------------------------------------------------------
-
-#[test]
-fn initialization_duplication_options_returns_none_for_absent_key() {
-    let opts = serde_json::json!({});
-    assert!(
-        parse_initialization_options(Some(&opts))
-            .duplication
-            .is_none(),
-        "missing 'duplication' key must yield None"
-    );
-}
-
-#[test]
-fn initialization_duplication_options_returns_default_for_empty_object() {
-    let opts = serde_json::json!({ "duplication": {} });
-    let parsed = parse_initialization_options(Some(&opts))
-        .duplication
-        .expect("empty duplication object must deserialize to default LspDuplicationOptions");
-    assert_eq!(parsed, LspDuplicationOptions::default());
-}
-
-#[test]
-fn initialization_duplication_options_partial_fields_are_none_when_absent() {
-    let opts = serde_json::json!({ "duplication": { "minTokens": 32 } });
-    let parsed = parse_initialization_options(Some(&opts))
-        .duplication
-        .expect("partial duplication object must deserialize");
-    assert_eq!(parsed.min_tokens, Some(32));
-    assert!(parsed.mode.is_none(), "unset 'mode' field must remain None");
-    assert!(
-        parsed.threshold.is_none(),
-        "unset 'threshold' field must remain None"
-    );
 }
 
 // -------------------------------------------------------------------------
@@ -4489,7 +3870,7 @@ async fn initialize_applies_health_options_to_server_state() {
     }
 }
 
-/// Write a project whose `.fallowrc.json` turns `unused-exports` and
+/// Write a project whose `.fallowrc.json` turns `unused-export` and
 /// `private-type-leaks` off for `src/ui/**` while both rules stay on
 /// everywhere else. Both leaf modules are reachable from the entry point, so
 /// each one carries an unused export plus a private type leak before rule
@@ -4505,11 +3886,11 @@ fn write_override_rules_project(root: &Path) {
     std::fs::write(
         root.join(".fallowrc.json"),
         r#"{
-  "rules": { "unused-exports": "warn", "private-type-leaks": "warn" },
+  "rules": { "unused-export": "warn", "private-type-leak": "warn" },
   "overrides": [
     {
       "files": ["src/ui/**"],
-      "rules": { "unused-exports": "off", "private-type-leaks": "off" }
+      "rules": { "unused-export": "off", "private-type-leak": "off" }
     }
   ]
 }"#,
@@ -4594,36 +3975,6 @@ fn analyze_project_root_honors_per_path_rule_overrides() {
     );
 }
 
-#[test]
-fn watched_file_globs_cover_every_config_file_name() {
-    let globs = watched_file_globs();
-
-    for name in fallow_config::CONFIG_FILE_NAMES {
-        let expected = format!("**/{name}");
-        assert!(
-            globs.contains(&expected),
-            "{name} is a config file the loader reads, so the watcher must register {expected}: {globs:?}"
-        );
-    }
-}
-
-#[test]
-fn workspace_manifests_are_watched_session_inputs() {
-    let globs = watched_file_globs();
-
-    for name in ["pnpm-workspace.yaml", "deno.json", "deno.jsonc"] {
-        let expected = format!("**/{name}");
-        assert!(
-            globs.contains(&expected),
-            "workspace discovery reads {name}, so the watcher must register {expected}: {globs:?}"
-        );
-        assert!(
-            session_store::session_input_file(Path::new(name)),
-            "an edit to {name} must load the kept sessions again"
-        );
-    }
-}
-
 /// Drain server-to-client traffic until a `publishDiagnostics` notification for
 /// `uri` carries (or no longer carries) an `unused-export` diagnostic. Returns
 /// `false` when the stream ends or goes quiet first.
@@ -4682,7 +4033,7 @@ async fn config_change_through_watched_files_republishes_diagnostics() {
     let source = root.join("src/ui/kit.ts");
     std::fs::write(&source, "export const uiDead = 1;\n").expect("write source");
     let config = root.join(".fallowrc.json");
-    std::fs::write(&config, r#"{"rules":{"unused-exports":"warn"}}"#).expect("write config");
+    std::fs::write(&config, r#"{"rules":{"unused-export":"warn"}}"#).expect("write config");
 
     let source_uri = Uri::from_file_path(&source).expect("source file URI");
     let config_uri = Uri::from_file_path(&config).expect("config file URI");
@@ -4769,7 +4120,7 @@ async fn config_change_through_watched_files_republishes_diagnostics() {
 
     std::fs::write(
         &config,
-        r#"{"rules":{"unused-exports":"warn"},"overrides":[{"files":["src/ui/**"],"rules":{"unused-exports":"off"}}]}"#,
+        r#"{"rules":{"unused-export":"warn"},"overrides":[{"files":["src/ui/**"],"rules":{"unused-export":"off"}}]}"#,
     )
     .expect("rewrite config");
     backend
@@ -4838,11 +4189,11 @@ async fn unchanged_diagnostics_are_not_published_again() {
     };
 
     backend
-        .publish_collected_diagnostics(run(), &VersionSnapshot::default())
+        .publish_collected_diagnostics(run(), &RunEvidence::default())
         .await;
     let first = drain_client_messages(&mut socket).await;
     backend
-        .publish_collected_diagnostics(run(), &VersionSnapshot::default())
+        .publish_collected_diagnostics(run(), &RunEvidence::default())
         .await;
     let second = drain_client_messages(&mut socket).await;
 
@@ -4871,12 +4222,12 @@ async fn same_diagnostics_publish_again_for_a_new_document_version() {
 
     install_document(backend, &uri, 1, "v1").await;
     backend
-        .publish_collected_diagnostics(run(), &snapshot_for(&uri, 1))
+        .publish_collected_diagnostics(run(), &snapshot_for(&uri, "v1"))
         .await;
     let first = drain_client_messages(&mut socket).await;
     install_document(backend, &uri, 2, "v1").await;
     backend
-        .publish_collected_diagnostics(run(), &snapshot_for(&uri, 2))
+        .publish_collected_diagnostics(run(), &snapshot_for(&uri, "v1"))
         .await;
     let second = drain_client_messages(&mut socket).await;
 
@@ -4909,11 +4260,11 @@ async fn pull_refresh_is_skipped_when_no_diagnostics_changed() {
     };
 
     backend
-        .publish_collected_diagnostics(run(), &VersionSnapshot::default())
+        .publish_collected_diagnostics(run(), &RunEvidence::default())
         .await;
     let first = drain_client_messages(&mut socket).await;
     backend
-        .publish_collected_diagnostics(run(), &VersionSnapshot::default())
+        .publish_collected_diagnostics(run(), &RunEvidence::default())
         .await;
     let second = drain_client_messages(&mut socket).await;
 
@@ -4968,7 +4319,7 @@ async fn pull_client_gets_diagnostics_pushed_again_after_open_and_close() {
     };
 
     backend
-        .publish_collected_diagnostics(run(), &VersionSnapshot::default())
+        .publish_collected_diagnostics(run(), &RunEvidence::default())
         .await;
     open_document(backend, &uri, 1, "export const value = 1;").await;
     backend
@@ -4977,7 +4328,7 @@ async fn pull_client_gets_diagnostics_pushed_again_after_open_and_close() {
         })
         .await;
     backend
-        .publish_collected_diagnostics(run(), &VersionSnapshot::default())
+        .publish_collected_diagnostics(run(), &RunEvidence::default())
         .await;
     tokio::time::sleep(Duration::from_millis(100)).await;
     let messages = received.lock().unwrap().clone();
@@ -5017,20 +4368,36 @@ async fn save_document(backend: &FallowLspServer, uri: &Uri) {
         .await;
 }
 
+/// The disk reads of the next run, for a client that reports file changes.
 async fn pending_disk_reads(backend: &FallowLspServer) -> usize {
-    partition_document_snapshot(&*backend.documents.read().await)
+    partition_document_snapshot(&*backend.documents.read().await, true)
         .1
         .len()
 }
 
-#[tokio::test(flavor = "current_thread")]
-async fn saved_documents_need_no_disk_read() {
-    let dir = tempfile::tempdir().expect("temp dir");
+/// A server without a root, for a client that registered a file watcher.
+fn watching_backend() -> LspService<FallowLspServer> {
     let (service, _socket) = LspService::build(FallowLspServer::new).finish();
     let backend = service.inner();
     backend
         .startup_analysis_started
         .store(true, Ordering::SeqCst);
+    backend
+        .watched_file_registration
+        .store(true, Ordering::SeqCst);
+    service
+}
+
+/// The hash of a file with the content `text`.
+fn disk_content(text: &str) -> u64 {
+    document_state::buffer_hash(text)
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn saved_documents_need_no_disk_read() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let service = watching_backend();
+    let backend = service.inner();
     let first = write_open_document_fixture(dir.path(), "first.ts", "export const a = 1;\n");
     let second = write_open_document_fixture(dir.path(), "second.ts", "export const b = 1;\n");
     open_document(backend, &first, 1, "export const a = 1;\n").await;
@@ -5050,18 +4417,22 @@ async fn saved_documents_need_no_disk_read() {
         0,
         "a saved buffer equals the file on disk, so a run reads no file for it",
     );
-    let snapshot = backend.snapshot_document_versions().await;
-    assert!(snapshot.values().all(|state| state.matches_disk));
+    let snapshot = backend.snapshot_documents().await;
+    assert_eq!(
+        snapshot[&first],
+        Some(disk_content("export const a = 1;\n"))
+    );
+    assert_eq!(
+        snapshot[&second],
+        Some(disk_content("export const b = 1;\n"))
+    );
 }
 
 #[tokio::test(flavor = "current_thread")]
 async fn edit_or_watched_change_after_save_needs_a_disk_read_again() {
     let dir = tempfile::tempdir().expect("temp dir");
-    let (service, _socket) = LspService::build(FallowLspServer::new).finish();
+    let service = watching_backend();
     let backend = service.inner();
-    backend
-        .startup_analysis_started
-        .store(true, Ordering::SeqCst);
     let edited = write_open_document_fixture(dir.path(), "edited.ts", "export const a = 1;\n");
     let touched = write_open_document_fixture(dir.path(), "touched.ts", "export const b = 1;\n");
     open_document(backend, &edited, 1, "export const a = 1;\n").await;
@@ -5079,6 +4450,7 @@ async fn edit_or_watched_change_after_save_needs_a_disk_read_again() {
             }],
         })
         .await;
+    write_open_document_fixture(dir.path(), "touched.ts", "export const b = 2;\n");
     backend
         .did_change_watched_files(DidChangeWatchedFilesParams {
             changes: vec![FileEvent::new(touched.clone(), FileChangeType::CHANGED)],
@@ -5086,30 +4458,50 @@ async fn edit_or_watched_change_after_save_needs_a_disk_read_again() {
         .await;
 
     assert_eq!(pending_disk_reads(backend).await, 2);
-    let snapshot = backend.snapshot_document_versions().await;
-    assert!(
-        !snapshot[&edited].matches_disk,
+    let snapshot = backend.snapshot_documents().await;
+    assert_eq!(
+        snapshot[&edited],
+        Some(disk_content("export const a = 1;\n")),
         "the edited buffer differs from disk"
     );
-    assert!(
-        snapshot[&touched].matches_disk,
-        "the buffer still equals the file after the watched event",
+    assert_eq!(
+        snapshot[&touched],
+        Some(disk_content("export const b = 2;\n")),
+        "another tool changed the file under the buffer",
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn watched_event_without_a_content_change_keeps_the_saved_buffer_proven() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let service = watching_backend();
+    let backend = service.inner();
+    let touched = write_open_document_fixture(dir.path(), "touched.ts", "export const b = 1;\n");
+    open_document(backend, &touched, 1, "export const b = 1;\n").await;
+    save_document(backend, &touched).await;
+    backend
+        .did_change_watched_files(DidChangeWatchedFilesParams {
+            changes: vec![FileEvent::new(touched.clone(), FileChangeType::CHANGED)],
+        })
+        .await;
+
+    assert_eq!(pending_disk_reads(backend).await, 0);
+    assert_eq!(
+        backend.snapshot_documents().await[&touched],
+        Some(disk_content("export const b = 1;\n"))
     );
 }
 
 #[tokio::test(flavor = "current_thread")]
 async fn a_confirmed_disk_match_is_not_read_again() {
     let dir = tempfile::tempdir().expect("temp dir");
-    let (service, _socket) = LspService::build(FallowLspServer::new).finish();
+    let service = watching_backend();
     let backend = service.inner();
-    backend
-        .startup_analysis_started
-        .store(true, Ordering::SeqCst);
     let uri = write_open_document_fixture(dir.path(), "opened.ts", "export const a = 1;\n");
     open_document(backend, &uri, 1, "export const a = 1;\n").await;
 
-    let first = backend.snapshot_document_versions().await;
-    assert!(first[&uri].matches_disk);
+    let first = backend.snapshot_documents().await;
+    assert_eq!(first[&uri], Some(disk_content("export const a = 1;\n")));
 
     assert_eq!(
         pending_disk_reads(backend).await,
@@ -5121,11 +4513,8 @@ async fn a_confirmed_disk_match_is_not_read_again() {
 #[tokio::test(flavor = "current_thread")]
 async fn watched_change_after_the_disk_reads_keeps_the_buffer_unproven() {
     let dir = tempfile::tempdir().expect("temp dir");
-    let (service, _socket) = LspService::build(FallowLspServer::new).finish();
+    let service = watching_backend();
     let backend = service.inner();
-    backend
-        .startup_analysis_started
-        .store(true, Ordering::SeqCst);
     let uri = write_open_document_fixture(dir.path(), "watched.ts", "export const a = 1;\n");
     open_document(backend, &uri, 1, "export const a = 1;\n").await;
 
@@ -5134,7 +4523,7 @@ async fn watched_change_after_the_disk_reads_keeps_the_buffer_unproven() {
     // The watched-file handler clears the flag before the run takes the
     // documents lock to record its reads, which are now older than the disk.
     backend
-        .mark_documents_changed_on_disk(std::iter::once(&uri))
+        .mark_documents_changed_on_disk(std::iter::once(uri.clone()))
         .await;
     backend
         .remember_disk_matches(checked, generation, &mut snapshot)
@@ -5147,13 +4536,39 @@ async fn watched_change_after_the_disk_reads_keeps_the_buffer_unproven() {
     assert_eq!(pending_disk_reads(backend).await, 1);
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn disk_read_of_a_closed_buffer_does_not_mark_its_reopen_clean() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let service = watching_backend();
+    let backend = service.inner();
+    let uri = write_open_document_fixture(dir.path(), "reopened.ts", "export const a = 1;\n");
+    open_document(backend, &uri, 1, "export const a = 1;\n").await;
+
+    let (mut snapshot, checks, generation) = backend.partition_documents().await;
+    let checked = document_state::check_disk(checks);
+    backend
+        .did_close(DidCloseTextDocumentParams {
+            text_document: TextDocumentIdentifier::new(uri.clone()),
+        })
+        .await;
+    open_document(backend, &uri, 1, "export const edited = 2;\n").await;
+    backend
+        .remember_disk_matches(checked, generation, &mut snapshot)
+        .await;
+
+    assert!(
+        !backend.documents.read().await[&uri].known_clean,
+        "a disk match of the closed buffer must not mark the reopened buffer clean",
+    );
+}
+
 const RUNNER_RELEASE_LIMIT: Duration = Duration::from_secs(5);
 
 /// An analysis runner that each test step starts and releases by hand. It
 /// checks the run token after the release, the way the engine checks it at a
 /// stage boundary.
 struct GatedRunner {
-    started: tokio::sync::mpsc::UnboundedSender<fallow_api::TypeAwareFileChanges>,
+    started: tokio::sync::mpsc::UnboundedSender<fallow_type_aware::TypeAwareFileChanges>,
     release: StdMutex<std::sync::mpsc::Receiver<()>>,
     reached_analyze: std::sync::atomic::AtomicUsize,
     source: PathBuf,
@@ -5162,7 +4577,7 @@ struct GatedRunner {
 struct GatedServer {
     service: LspService<FallowLspServer>,
     gate: Arc<GatedRunner>,
-    started: tokio::sync::mpsc::UnboundedReceiver<fallow_api::TypeAwareFileChanges>,
+    started: tokio::sync::mpsc::UnboundedReceiver<fallow_type_aware::TypeAwareFileChanges>,
     release: std::sync::mpsc::Sender<()>,
     publishes: Arc<std::sync::atomic::AtomicUsize>,
     _dir: tempfile::TempDir,
@@ -5258,7 +4673,7 @@ impl GatedServer {
 
     /// Wait for the next run to reach the runner. Returns its type-aware
     /// changes.
-    async fn next_run(&mut self) -> fallow_api::TypeAwareFileChanges {
+    async fn next_run(&mut self) -> fallow_type_aware::TypeAwareFileChanges {
         tokio::time::timeout(Duration::from_secs(30), self.started.recv())
             .await
             .expect("a run must start")
@@ -5361,6 +4776,43 @@ async fn saves_within_the_debounce_start_one_run() {
     assert_eq!(server.gate.reached_analyze.load(Ordering::SeqCst), 1);
 }
 
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn saves_behind_a_held_guard_keep_one_debounce_task() {
+    let mut server = GatedServer::new().await;
+
+    let guard = server.backend().analysis_guard.lock().await;
+    for _ in 0..10 {
+        server.save().await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    assert_eq!(
+        server.backend().debounce_tasks.peak.load(Ordering::SeqCst),
+        1,
+        "saves while a run holds the guard must not add debounce tasks",
+    );
+    drop(guard);
+    server.next_run().await;
+    server.release_run();
+    server.wait_for_completed_epoch(10).await;
+    assert!(
+        server.started.try_recv().is_err(),
+        "the saves behind the guard must start one run",
+    );
+
+    server.save().await;
+    server.next_run().await;
+    server.release_run();
+    server.wait_for_completed_epoch(11).await;
+    assert_eq!(
+        server.backend().debounce_tasks.peak.load(Ordering::SeqCst),
+        1
+    );
+    assert_eq!(
+        server.backend().debounce_tasks.live.load(Ordering::SeqCst),
+        0
+    );
+}
+
 /// A server with the real analysis that reports the parse work of each run.
 struct ParseWorkServer {
     service: LspService<FallowLspServer>,
@@ -5372,7 +4824,31 @@ struct ParseWorkServer {
 
 impl ParseWorkServer {
     async fn new(capabilities: serde_json::Value) -> Self {
-        Self::with_options(capabilities, json!({}), true).await
+        let server = Self::with_options(capabilities, json!({}), true).await;
+        server.finish_init().await;
+        server
+    }
+
+    async fn finish_init(&self) {
+        self.backend().initialized(InitializedParams {}).await;
+        if self
+            .backend()
+            .client_supports_watched_files
+            .load(Ordering::SeqCst)
+        {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !self
+                    .backend()
+                    .watched_file_registration
+                    .load(Ordering::SeqCst)
+                {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("watched-file registration must complete");
+            tokio::task::yield_now().await;
+        }
     }
 
     async fn with_options(
@@ -5415,15 +4891,17 @@ impl ParseWorkServer {
             .await
             .expect("initialize call")
             .expect("initialize response");
-        // The server waits on its client channel, so the test reads it and
-        // answers each request, such as the watched-file registration.
+        // Answer server-to-client requests such as watched-file registration.
         tokio::spawn(async move {
             use futures::{SinkExt, StreamExt};
             while let Some(message) = socket.next().await {
                 if let Some(id) = message.id() {
-                    let response =
-                        tower_lsp_server::jsonrpc::Response::from_ok(id.clone(), json!(null));
-                    let _ = socket.send(response).await;
+                    let _ = socket
+                        .send(tower_lsp_server::jsonrpc::Response::from_ok(
+                            id.clone(),
+                            json!(null),
+                        ))
+                        .await;
                 }
             }
         });
@@ -5541,10 +5019,10 @@ async fn an_edit_to_an_extended_config_loads_the_project_session_again() {
         r#"{"extends":"./base.json"}"#,
     )
     .expect("write the config");
-    std::fs::write(&base, r#"{"rules":{"unused-exports":"warn"}}"#).expect("write the base");
+    std::fs::write(&base, r#"{"rules":{"unused-export":"warn"}}"#).expect("write the base");
     server.save(&source).await;
 
-    std::fs::write(&base, r#"{"rules":{"unused-exports":"off"}}"#).expect("edit the base");
+    std::fs::write(&base, r#"{"rules":{"unused-export":"off"}}"#).expect("edit the base");
     let after_base = server.save(&base).await;
     let after_source = server.save(&source).await;
 
@@ -5564,11 +5042,11 @@ async fn an_edit_to_the_config_path_file_loads_the_project_session_again() {
     let source = server.source.clone();
     let custom = server.root.join("cfg/custom.json");
     std::fs::create_dir_all(custom.parent().expect("config dir")).expect("create config dir");
-    std::fs::write(&custom, r#"{"rules":{"unused-exports":"warn"}}"#).expect("write the config");
-    *server.backend().config_path.write().await = Some(custom.clone());
+    std::fs::write(&custom, r#"{"rules":{"unused-export":"warn"}}"#).expect("write the config");
+    server.backend().run_options.write().await.config_path = Some(path_text(&custom));
     server.save(&source).await;
 
-    std::fs::write(&custom, r#"{"rules":{"unused-exports":"off"}}"#).expect("edit the config");
+    std::fs::write(&custom, r#"{"rules":{"unused-export":"off"}}"#).expect("edit the config");
     let after_config = server.save(&source).await;
 
     assert_eq!(
@@ -5759,7 +5237,7 @@ async fn wait_for_prewarm(server: &ParseWorkServer) {
 async fn prewarm_parses_the_project_before_the_first_open() {
     let mut server =
         ParseWorkServer::with_options(reporting_client(), prewarm_options(), true).await;
-    server.backend().initialized(InitializedParams {}).await;
+    server.finish_init().await;
 
     open_source(&server).await;
     let first = server.next_run().await;
@@ -5779,7 +5257,7 @@ async fn prewarm_parses_the_project_before_the_first_open() {
 #[tokio::test(flavor = "current_thread")]
 async fn prewarm_publishes_nothing_and_keeps_the_startup_gate() {
     let server = ParseWorkServer::with_options(reporting_client(), prewarm_options(), true).await;
-    server.backend().initialized(InitializedParams {}).await;
+    server.finish_init().await;
     wait_for_prewarm(&server).await;
 
     assert_eq!(server.backend().lock_sessions().kept_session_count(), 1);
@@ -5796,14 +5274,10 @@ async fn prewarm_publishes_nothing_and_keeps_the_startup_gate() {
 #[tokio::test(flavor = "current_thread")]
 async fn prewarm_is_off_by_default_and_needs_a_manifest() {
     let off = ParseWorkServer::new(reporting_client()).await;
-    off.backend().initialized(InitializedParams {}).await;
     wait_for_prewarm(&off).await;
     let without_manifest =
         ParseWorkServer::with_options(reporting_client(), prewarm_options(), false).await;
-    without_manifest
-        .backend()
-        .initialized(InitializedParams {})
-        .await;
+    without_manifest.finish_init().await;
     wait_for_prewarm(&without_manifest).await;
 
     assert_eq!(off.backend().lock_sessions().kept_session_count(), 0);
@@ -6003,7 +5477,7 @@ fn component_health_hints_carry_the_json_finding_id() {
 
 /// The security id that `fallow security --format json` reports for the
 /// `eval` candidate below: the FNV-1a 64 digest of
-/// `security/code-injection:src/index.ts:2:9`.
+/// `fallow/code-injection:src/index.ts:2:9`.
 const CLI_SECURITY_FINDING_ID: &str = "0cf02d65349bc7dc";
 
 #[test]
@@ -6018,7 +5492,7 @@ fn analyzed_security_diagnostics_carry_the_cli_finding_id() {
     .expect("write package.json");
     std::fs::write(
         root.join(".fallowrc.json"),
-        r#"{"rules":{"security-sink":"warn"}}"#,
+        r#"{"rules":{"code-injection":"warn"}}"#,
     )
     .expect("write config");
     std::fs::write(
@@ -6059,7 +5533,7 @@ fn analyzed_security_diagnostics_carry_the_cli_finding_id() {
         .find(|d| {
             d.code
                 == Some(ls_types::NumberOrString::String(
-                    "security-sink".to_string(),
+                    "code-injection".to_string(),
                 ))
         })
         .expect("the security diagnostic is published");
@@ -6078,7 +5552,7 @@ fn analyzed_security_diagnostics_carry_the_cli_finding_id() {
 #[test]
 fn absent_component_prop_editor_analysis_severity_and_live_suppression() {
     let project = tempfile::tempdir().expect("project");
-    let root = project.path();
+    let root = &dunce::canonicalize(project.path()).expect("canonical root");
     let card = root.join("Card.tsx");
     std::fs::write(
         root.join("package.json"),
@@ -6113,7 +5587,7 @@ fn absent_component_prop_editor_analysis_severity_and_live_suppression() {
     assert!(analyze().0.absent_component_props.is_empty());
     std::fs::write(
         root.join(".fallowrc.json"),
-        r#"{"entry":["App.tsx"],"rules":{"absent-component-props":"error"}}"#,
+        r#"{"entry":["App.tsx"],"rules":{"absent-component-prop":"error"}}"#,
     )
     .expect("config");
     let (results, duplication) = analyze();
@@ -6151,9 +5625,9 @@ fn absent_component_prop_editor_analysis_severity_and_live_suppression() {
             &card,
             &uri,
             &diagnostic.range,
-            &lines,
+            crate::code_actions::DocumentText::new(&text, &lines),
         )
-        .with_current_absent_prop_source(&text),
+        .with_current_source(&text),
     )
     .expect("actions");
     assert_eq!(actions.len(), 1, "candidate has suppression only");
@@ -6234,7 +5708,7 @@ const ABSENT_PROP_FRAMEWORK_CASES: &[(&str, &str, &str, &str, &str)] = &[
 fn absent_prop_framework_code_comments_roundtrip_through_shared_analysis() {
     for &(dependency, extension, caller, source, name) in ABSENT_PROP_FRAMEWORK_CASES {
         let project = tempfile::tempdir().expect("project");
-        let root = project.path();
+        let root = &dunce::canonicalize(project.path()).expect("canonical root");
         let entry = format!("App.{extension}");
         let card = root.join(format!("{name}.{extension}"));
         std::fs::write(
@@ -6244,7 +5718,7 @@ fn absent_prop_framework_code_comments_roundtrip_through_shared_analysis() {
         .expect("package");
         std::fs::write(
             root.join(".fallowrc.json"),
-            json!({"entry":[entry],"rules":{"absent-component-props":"warn"}}).to_string(),
+            json!({"entry":[entry],"rules":{"absent-component-prop":"warn"}}).to_string(),
         )
         .expect("config");
         std::fs::write(root.join(&entry), caller).expect("caller");
@@ -6319,9 +5793,9 @@ fn absent_prop_framework_code_comments_roundtrip_through_shared_analysis() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn absent_prop_actions_require_the_saved_analysed_document_version() {
+async fn absent_prop_actions_require_the_content_that_the_run_read() {
     let project = tempfile::tempdir().expect("project");
-    let root = project.path();
+    let root = &dunce::canonicalize(project.path()).expect("canonical root");
     let card = root.join("Card.tsx");
     let source = "export function Card({highlight=false}: {\n  /*😀*/highlight?:boolean\n}) {return <p>{highlight ? 'yes' : 'no'}</p>}\n";
     std::fs::write(
@@ -6331,7 +5805,7 @@ async fn absent_prop_actions_require_the_saved_analysed_document_version() {
     .expect("package");
     std::fs::write(
         root.join(".fallowrc.json"),
-        r#"{"entry":["App.tsx"],"rules":{"absent-component-props":"warn"}}"#,
+        r#"{"entry":["App.tsx"],"rules":{"absent-component-prop":"warn"}}"#,
     )
     .expect("config");
     std::fs::write(
@@ -6365,10 +5839,10 @@ async fn absent_prop_actions_require_the_saved_analysed_document_version() {
     let uri = Uri::from_file_path(&card).expect("uri");
     let (service, _) = LspService::build(FallowLspServer::new).finish();
     let backend = service.inner();
-    *backend.root.write().await = Some(root.to_path_buf());
+    *backend.root.write().await = Some(root.clone());
     *backend.analysis.write().await = Some(
         analysis::LspAnalysisSnapshot::new(results, duplication, vec![])
-            .with_document_versions(snapshot_for(&uri, 7)),
+            .with_evidence(snapshot_for(&uri, source)),
     );
     install_document(backend, &uri, 7, source).await;
     let request = || {
@@ -6412,12 +5886,271 @@ async fn absent_prop_actions_require_the_saved_analysed_document_version() {
         );
     }
     std::fs::write(&card, source).expect("restore saved declaration");
-    install_document(backend, &uri, 8, source).await;
+    install_document(backend, &uri, 9, source).await;
     assert!(
         backend
             .code_action(request())
             .await
-            .expect("newer version")
-            .is_none()
+            .expect("a newer version with the content of the run")
+            .is_some()
+    );
+}
+
+#[path = "tests_capabilities.rs"]
+mod capabilities;
+
+/// A workspace folder below a committed link that leaves the git checkout
+/// must not become the analysis root.
+#[cfg(unix)]
+#[tokio::test(flavor = "current_thread")]
+async fn initialize_refuses_a_workspace_folder_below_a_link_that_leaves_the_checkout() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let repo = temp.path().join("repo");
+    std::fs::create_dir_all(&repo).expect("repo dir");
+    fallow_engine::git_fixture::fixture_git(&repo, &["init", "-q", "-b", "main"]);
+    let outside = temp.path().join("outside");
+    std::fs::create_dir_all(outside.join("app")).expect("outside dir");
+    std::os::unix::fs::symlink(&outside, repo.join("packages")).expect("link");
+    fallow_engine::git_fixture::fixture_git(&repo, &["add", "packages"]);
+    fallow_engine::git_fixture::fixture_git(&repo, &["commit", "-q", "-m", "link"]);
+    let folder = repo.join("packages").join("app");
+    let uri = Uri::from_file_path(&folder).expect("file uri");
+
+    use futures::StreamExt;
+
+    let (mut service, mut socket) = LspService::build(FallowLspServer::new).finish();
+    // The server waits until the client reads each message it sends.
+    let reader = tokio::spawn(async move {
+        let mut methods = Vec::new();
+        while let Some(message) = socket.next().await {
+            methods.push(message.method().to_string());
+            if methods.iter().any(|method| method == "window/showMessage") {
+                break;
+            }
+        }
+        methods
+    });
+    let request = Request::build("initialize")
+        .params(json!({
+            "capabilities": {},
+            "workspaceFolders": [{ "uri": uri.as_str(), "name": "app" }],
+        }))
+        .id(1)
+        .finish();
+    let response = service
+        .ready()
+        .await
+        .expect("ready")
+        .call(request)
+        .await
+        .expect("initialize handled")
+        .expect("response");
+    assert!(response.is_ok());
+    assert_eq!(*service.inner().root.read().await, None);
+    let methods = tokio::time::timeout(Duration::from_secs(5), reader)
+        .await
+        .expect("the server reports the refusal")
+        .expect("reader task");
+    assert!(methods.iter().any(|method| method == "window/showMessage"));
+}
+
+/// A workspace folder that does not exist at initialize gives no analysis
+/// root. Once the folder exists, the next analysis resolves its spelling
+/// instead of treating the folder as moved.
+#[cfg(unix)]
+#[tokio::test(flavor = "current_thread")]
+async fn analysis_root_resolves_a_folder_that_appears_after_initialize() {
+    use futures::StreamExt;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let real = temp.path().join("real");
+    std::fs::create_dir_all(&real).expect("real dir");
+    let alias = temp.path().join("alias");
+    std::os::unix::fs::symlink(&real, &alias).expect("alias link");
+    let spelled = alias.join("project");
+    let uri = Uri::from_file_path(&spelled).expect("file uri");
+
+    let (mut service, mut socket) = LspService::build(FallowLspServer::new).finish();
+    tokio::spawn(async move { while socket.next().await.is_some() {} });
+    let request = Request::build("initialize")
+        .params(json!({
+            "capabilities": {},
+            "workspaceFolders": [{ "uri": uri.as_str(), "name": "project" }],
+        }))
+        .id(1)
+        .finish();
+    service
+        .ready()
+        .await
+        .expect("ready")
+        .call(request)
+        .await
+        .expect("initialize handled")
+        .expect("response");
+    let backend = service.inner();
+    assert_eq!(backend.analysis_root().await, Ok(None));
+    assert_eq!(*backend.root.read().await, None);
+
+    std::fs::create_dir(real.join("project")).expect("create folder");
+    // The stored spelling is not the real path, so a moved-root check on it
+    // alone would skip every later analysis.
+    assert!(path_utils::moved_root_reason(&spelled).is_some());
+    let resolved = dunce::canonicalize(real.join("project")).unwrap();
+    assert_eq!(backend.analysis_root().await, Ok(Some(resolved.clone())));
+    assert_eq!(*backend.root.read().await, Some(resolved));
+}
+
+/// The methods and texts of the messages that the server sends, read from
+/// the client socket of `service`.
+#[cfg(unix)]
+fn record_messages(
+    socket: tower_lsp_server::ClientSocket,
+) -> std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>> {
+    use futures::StreamExt;
+
+    let messages = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = std::sync::Arc::clone(&messages);
+    let mut socket = socket;
+    tokio::spawn(async move {
+        while let Some(message) = socket.next().await {
+            let params = message
+                .params()
+                .map_or_else(String::new, ToString::to_string);
+            sink.lock()
+                .unwrap()
+                .push((message.method().to_string(), params));
+        }
+    });
+    messages
+}
+
+#[cfg(unix)]
+async fn initialize_with_folder(
+    service: &mut LspService<FallowLspServer>,
+    folder: &std::path::Path,
+) {
+    let uri = Uri::from_file_path(folder).expect("file uri");
+    let request = Request::build("initialize")
+        .params(json!({
+            "capabilities": {},
+            "workspaceFolders": [{ "uri": uri.as_str(), "name": "project" }],
+        }))
+        .id(1)
+        .finish();
+    service
+        .ready()
+        .await
+        .expect("ready")
+        .call(request)
+        .await
+        .expect("initialize handled")
+        .expect("response");
+}
+
+/// How many recorded messages have `method` and a text with `needle`.
+///
+/// The recorder task stores the messages on its own schedule, so this waits
+/// until at least `expected` messages match, up to a timeout. Then it lets
+/// the recorder take each message that is already sent, so a surplus
+/// message is in the count too.
+#[cfg(unix)]
+async fn count_messages(
+    messages: &std::sync::Mutex<Vec<(String, String)>>,
+    method: &str,
+    needle: &str,
+    expected: usize,
+) -> usize {
+    const TIMEOUT: Duration = Duration::from_secs(10);
+    const POLL: Duration = Duration::from_millis(5);
+    const SETTLE_YIELDS: usize = 16;
+    let count = || {
+        messages
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(name, params)| name == method && params.contains(needle))
+            .count()
+    };
+    let deadline = tokio::time::Instant::now() + TIMEOUT;
+    while count() < expected && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(POLL).await;
+    }
+    for _ in 0..SETTLE_YIELDS {
+        tokio::task::yield_now().await;
+    }
+    count()
+}
+
+/// A folder that appears after initialize below a committed link that
+/// leaves the checkout stays refused. The user sees the refusal once, also
+/// when the prewarm resolves the folder first.
+#[cfg(unix)]
+#[tokio::test(flavor = "current_thread")]
+async fn a_late_folder_refusal_is_shown_once_and_kept() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let repo = temp.path().join("repo");
+    std::fs::create_dir_all(&repo).expect("repo dir");
+    fallow_engine::git_fixture::fixture_git(&repo, &["init", "-q", "-b", "main"]);
+    let outside = temp.path().join("outside");
+    std::fs::create_dir_all(&outside).expect("outside dir");
+    std::os::unix::fs::symlink(&outside, repo.join("packages")).expect("link");
+    fallow_engine::git_fixture::fixture_git(&repo, &["add", "packages"]);
+    fallow_engine::git_fixture::fixture_git(&repo, &["commit", "-q", "-m", "link"]);
+    let folder = repo.join("packages").join("app");
+
+    let (mut service, socket) = LspService::build(FallowLspServer::new).finish();
+    let messages = record_messages(socket);
+    initialize_with_folder(&mut service, &folder).await;
+    let backend = service.inner();
+    assert_eq!(backend.analysis_root().await, Ok(None));
+
+    std::fs::create_dir(outside.join("app")).expect("create folder");
+    backend.spawn_prewarm().await;
+    let refused = backend.analysis_root().await;
+    assert!(
+        matches!(&refused, Err(problem) if problem.message.contains("outside the checkout")),
+        "got: {refused:?}"
+    );
+    backend.run_analysis().await;
+    backend.run_analysis().await;
+
+    let shown = count_messages(&messages, "window/showMessage", "outside the checkout", 1).await;
+    assert_eq!(shown, 1);
+}
+
+/// A root that a link replaces is logged once per change, not on each run.
+#[cfg(unix)]
+#[tokio::test(flavor = "current_thread")]
+async fn a_moved_root_is_logged_once_per_change() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let base = dunce::canonicalize(temp.path()).unwrap();
+    let root = base.join("project");
+    std::fs::create_dir(&root).expect("root");
+    let elsewhere = base.join("elsewhere");
+    std::fs::create_dir(&elsewhere).expect("other dir");
+
+    let (mut service, socket) = LspService::build(FallowLspServer::new).finish();
+    let messages = record_messages(socket);
+    initialize_with_folder(&mut service, &root).await;
+    let backend = service.inner();
+
+    std::fs::remove_dir(&root).expect("remove root");
+    std::os::unix::fs::symlink(&elsewhere, &root).expect("link root");
+    backend.run_analysis().await;
+    backend.run_analysis().await;
+    assert_eq!(
+        count_messages(&messages, "window/logMessage", "now resolves to", 1).await,
+        1
+    );
+
+    std::fs::remove_file(&root).expect("remove link");
+    std::fs::create_dir(&root).expect("root again");
+    assert_eq!(backend.analysis_root().await, Ok(Some(root.clone())));
+    std::fs::remove_dir(&root).expect("remove root");
+    std::os::unix::fs::symlink(&elsewhere, &root).expect("link root again");
+    backend.run_analysis().await;
+    assert_eq!(
+        count_messages(&messages, "window/logMessage", "now resolves to", 2).await,
+        2
     );
 }

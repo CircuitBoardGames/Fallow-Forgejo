@@ -321,7 +321,7 @@ pub(super) fn function_body_is_terminal(body: BodyRef<'_, '_>) -> bool {
 /// control flow, not into nested functions). A bare `return;` contributes
 /// nothing, so a shorter result than the return count signals a non-value return
 /// path. See issue #1441.
-pub(super) fn collect_return_args_in_statements<'b, 'a>(
+pub(in super::super) fn collect_return_args_in_statements<'b, 'a>(
     statements: &'b [Statement<'a>],
     out: &mut Vec<&'b Expression<'a>>,
 ) {
@@ -371,6 +371,73 @@ pub(super) fn function_body_returns_identifier(
     Some(returned)
 }
 
+/// The callee of a pass-through wrapper: a function whose single result is a
+/// call `callee(...)` or `await callee(...)`, as in `const setup = () =>
+/// newService(db)` or `async function get() { return load(); }`. Returns
+/// `(callee, awaited)`. `None` for a branchy body, for an optional call, and
+/// for a callee that a parameter or a local declaration of the wrapper binds.
+pub(super) fn function_body_returns_call_of(
+    body: BodyRef<'_, '_>,
+    params: &FormalParameters<'_>,
+) -> Option<(String, bool)> {
+    let returned = match body {
+        BodyRef::Concise(expr) => expr,
+        BodyRef::Block(body) => {
+            if count_returns_in_statements(&body.statements) != 1 {
+                return None;
+            }
+            first_return_arg_in_statements(&body.statements)?
+        }
+    };
+    let (expr, awaited) = match unwrap_static_expr(returned) {
+        Expression::AwaitExpression(awaited) => (unwrap_static_expr(&awaited.argument), true),
+        other => (other, false),
+    };
+    let Expression::CallExpression(call) = expr else {
+        return None;
+    };
+    if call.optional {
+        return None;
+    }
+    let callee = match &call.callee {
+        Expression::Identifier(callee) => callee.name.to_string(),
+        _ => super::visit_di::context_read_callee(call)?,
+    };
+    let root = callee
+        .split_once('.')
+        .map_or(callee.as_str(), |(root, _)| root);
+    if formal_params_bind_identifier(params, root)
+        || statements_declare_identifier(body.statements(), root)
+    {
+        return None;
+    }
+    Some((callee, awaited))
+}
+
+/// The single returned `CallExpression` of a function body, with whether it is
+/// awaited. Used by context-key pass-throughs such as `() => useContext(Ctx)`.
+pub(super) fn function_body_returned_call<'a>(
+    body: BodyRef<'a, 'a>,
+) -> Option<(&'a CallExpression<'a>, bool)> {
+    let returned = match body {
+        BodyRef::Concise(expr) => expr,
+        BodyRef::Block(body) => {
+            if count_returns_in_statements(&body.statements) != 1 {
+                return None;
+            }
+            first_return_arg_in_statements(&body.statements)?
+        }
+    };
+    let (expr, awaited) = match unwrap_static_expr(returned) {
+        Expression::AwaitExpression(awaited) => (unwrap_static_expr(&awaited.argument), true),
+        other => (other, false),
+    };
+    match expr {
+        Expression::CallExpression(call) if !call.optional => Some((call, awaited)),
+        _ => None,
+    }
+}
+
 /// The properties of an object literal a function returns, flattened to dotted
 /// paths with per-property value refs. `Some(props)` when the function's single
 /// (or expression-body) return is an object literal, or a bare identifier bound
@@ -382,11 +449,48 @@ pub(super) fn function_body_returns_identifier(
 /// finalize resolver hops through `binding_target_names`. See issue #1858.
 pub(super) fn function_body_returns_object_shape(
     body: BodyRef<'_, '_>,
+    params: &FormalParameters<'_>,
+    include_factory_calls: bool,
 ) -> Option<Vec<(String, ObjectPropValueRef)>> {
     let object = object_literal_from_return(body)?;
+    let local_calls = if include_factory_calls {
+        collect_local_const_factory_calls(body.statements(), params)
+    } else {
+        rustc_hash::FxHashMap::default()
+    };
+    let ctx = ObjectShapeContext {
+        body_statements: body.statements(),
+        params,
+        include_factory_calls,
+        local_calls: &local_calls,
+    };
     let mut out = Vec::new();
-    flatten_object_shape(object, "", &mut out);
+    flatten_object_shape(object, "", &ctx, &mut out);
     (!out.is_empty()).then_some(out)
+}
+
+/// Whether the object literal that a function returns gives the final value of
+/// each property. A spread or a computed key can replace a property, and the
+/// function can change a literal that it keeps in a local.
+pub(super) fn returned_object_literal_is_final(body: BodyRef<'_, '_>) -> bool {
+    let returned = match body {
+        BodyRef::Concise(expr) => Some(expr),
+        BodyRef::Block(body) => first_return_arg_in_statements(&body.statements),
+    };
+    returned
+        .and_then(object_expression_of)
+        .is_some_and(object_literal_is_final)
+}
+
+fn object_literal_is_final(object: &ObjectExpression<'_>) -> bool {
+    object.properties.iter().all(|property| match property {
+        ObjectPropertyKind::SpreadProperty(_) => false,
+        ObjectPropertyKind::ObjectProperty(property) => {
+            property.key.static_name().is_some()
+                && object_expression_of(&property.value).is_none_or(object_literal_is_final)
+        }
+        ObjectPropertyKind::MethodProperty(method) => method.key.static_name().is_some(),
+    })
 }
 
 /// The object literal a function returns: the sole expression of an
@@ -459,10 +563,85 @@ fn object_expression_of<'a>(expr: &'a Expression<'a>) -> Option<&'a ObjectExpres
     }
 }
 
+/// Collect top-level `const x = [await] callee(...)` bindings in a function
+/// body so `return { x }` resolves the property to that factory call.
+fn collect_local_const_factory_calls(
+    statements: &[Statement<'_>],
+    params: &FormalParameters<'_>,
+) -> rustc_hash::FxHashMap<String, (String, bool)> {
+    let mut map = rustc_hash::FxHashMap::default();
+    for stmt in statements {
+        let Statement::VariableDeclaration(decl) = stmt else {
+            continue;
+        };
+        if decl.kind != VariableDeclarationKind::Const {
+            continue;
+        }
+        for declarator in &decl.declarations {
+            let BindingPattern::BindingIdentifier(binding) = &declarator.id else {
+                continue;
+            };
+            // Keep explicit class type annotations (`const s: Store = await opaque()`)
+            // on the `Path` route so `binding_target_names` resolves the type even
+            // when the callee is not a known factory.
+            if declarator
+                .type_annotation
+                .as_deref()
+                .and_then(super::extract_type_annotation_name)
+                .is_some()
+            {
+                continue;
+            }
+            if let Some(init) = declarator.init.as_ref()
+                && let Some((callee, awaited)) = extract_object_prop_factory_call(init)
+                && !is_call_root_shadowed_in_body(&callee, statements, params)
+            {
+                map.insert(binding.name.to_string(), (callee, awaited));
+            }
+        }
+    }
+    map
+}
+
+pub(super) fn is_call_root_shadowed_in_body(
+    callee: &str,
+    statements: &[Statement<'_>],
+    params: &FormalParameters<'_>,
+) -> bool {
+    let root = callee.split_once('.').map_or(callee, |(root, _)| root);
+    formal_params_bind_identifier(params, root) || statements_declare_identifier(statements, root)
+}
+
+fn extract_object_prop_factory_call(expr: &Expression<'_>) -> Option<(String, bool)> {
+    let (inner, awaited) = match unwrap_static_expr(expr) {
+        Expression::AwaitExpression(awaited) => (unwrap_static_expr(&awaited.argument), true),
+        other => (other, false),
+    };
+    let Expression::CallExpression(call) = inner else {
+        return None;
+    };
+    if call.optional {
+        return None;
+    }
+    let callee = match call.callee.get_inner_expression() {
+        Expression::Identifier(id) => id.name.to_string(),
+        _ => super::visit_di::context_read_callee(call)?,
+    };
+    Some((callee, awaited))
+}
+
+struct ObjectShapeContext<'b, 'a> {
+    body_statements: &'b [Statement<'a>],
+    params: &'b FormalParameters<'a>,
+    include_factory_calls: bool,
+    local_calls: &'b rustc_hash::FxHashMap<String, (String, bool)>,
+}
+
 /// Recursively flatten an object literal into `(dotted_path, value_ref)` entries.
 fn flatten_object_shape(
     object: &ObjectExpression<'_>,
     prefix: &str,
+    ctx: &ObjectShapeContext<'_, '_>,
     out: &mut Vec<(String, ObjectPropValueRef)>,
 ) {
     for property in &object.properties {
@@ -477,31 +656,66 @@ fn flatten_object_shape(
         } else {
             format!("{prefix}.{}", key.text())
         };
-        let value = unwrap_static_expr(&property.value);
-        match value {
-            Expression::NewExpression(_) => {
-                if let Some(class) = new_expression_class_name(value) {
-                    let origin = match value {
-                        Expression::NewExpression(expression) => match &expression.callee {
-                            Expression::Identifier(reference) => Some(reference.span),
-                            _ => None,
-                        },
-                        _ => None,
-                    };
-                    out.push((path, ObjectPropValueRef::Class(class, origin)));
-                }
+        flatten_object_property_value(&property.value, path, ctx, out);
+    }
+}
+
+fn flatten_object_property_value(
+    raw_value: &Expression<'_>,
+    path: String,
+    ctx: &ObjectShapeContext<'_, '_>,
+    out: &mut Vec<(String, ObjectPropValueRef)>,
+) {
+    let value = unwrap_static_expr(raw_value);
+    match value {
+        Expression::NewExpression(expression) => {
+            if let Some(class) = new_expression_class_name(value) {
+                let origin = match &expression.callee {
+                    Expression::Identifier(reference) => Some(reference.span),
+                    _ => None,
+                };
+                out.push((path, ObjectPropValueRef::Class(class, origin)));
             }
-            Expression::Identifier(id) => {
+        }
+        Expression::Identifier(id) => {
+            if let Some((callee_name, awaited)) = ctx.local_calls.get(id.name.as_str()) {
+                out.push((
+                    path,
+                    ObjectPropValueRef::FactoryCall {
+                        callee_name: callee_name.clone(),
+                        awaited: *awaited,
+                        fallback_path: Some(id.name.to_string()),
+                    },
+                ));
+            } else {
                 out.push((path, ObjectPropValueRef::Path(id.name.to_string())));
             }
-            Expression::StaticMemberExpression(_) => {
-                if let Some(flat) = flatten_member_path(value) {
-                    out.push((path, ObjectPropValueRef::Path(flat)));
-                }
-            }
-            Expression::ObjectExpression(nested) => flatten_object_shape(nested, &path, out),
-            _ => {} // dynamic value (call, await, ternary, …): skip
         }
+        Expression::StaticMemberExpression(_) => {
+            if let Some(flat) = flatten_member_path(value) {
+                out.push((path, ObjectPropValueRef::Path(flat)));
+            }
+        }
+        Expression::ObjectExpression(nested) => {
+            flatten_object_shape(nested, &path, ctx, out);
+        }
+        Expression::CallExpression(_) | Expression::AwaitExpression(_)
+            if ctx.include_factory_calls =>
+        {
+            if let Some((callee_name, awaited)) = extract_object_prop_factory_call(value)
+                && !is_call_root_shadowed_in_body(&callee_name, ctx.body_statements, ctx.params)
+            {
+                out.push((
+                    path,
+                    ObjectPropValueRef::FactoryCall {
+                        callee_name,
+                        awaited,
+                        fallback_path: None,
+                    },
+                ));
+            }
+        }
+        _ => {}
     }
 }
 
@@ -542,7 +756,7 @@ pub(super) fn first_return_arg_in_statements<'b, 'a>(
 }
 
 /// Whether a parameter list binds `name` (including via destructuring / defaults).
-fn formal_params_bind_identifier(params: &FormalParameters<'_>, name: &str) -> bool {
+pub(super) fn formal_params_bind_identifier(params: &FormalParameters<'_>, name: &str) -> bool {
     let binds = |pattern: &BindingPattern<'_>| {
         pattern
             .get_binding_identifiers()
@@ -555,7 +769,7 @@ fn formal_params_bind_identifier(params: &FormalParameters<'_>, name: &str) -> b
 /// Whether any local declaration in `statements` (recursively through control
 /// flow, not into nested functions) binds `name`, a local that would shadow a
 /// module binding of the same name, making a `return name` untrustworthy. #1441.
-fn statements_declare_identifier(statements: &[Statement<'_>], name: &str) -> bool {
+pub(super) fn statements_declare_identifier(statements: &[Statement<'_>], name: &str) -> bool {
     statements
         .iter()
         .any(|stmt| statement_declares_identifier(stmt, name))

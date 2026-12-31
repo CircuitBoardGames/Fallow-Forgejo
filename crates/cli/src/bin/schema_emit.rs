@@ -1,8 +1,3 @@
-#![expect(
-    clippy::print_stdout,
-    clippy::print_stderr,
-    reason = "schema-emit binary prints the regenerated schema to stdout and errors to stderr"
-)]
 #![cfg_attr(
     test,
     allow(
@@ -18,6 +13,7 @@
 //! definitions, merges them with the committed schema, and prints draft-07 JSON
 //! Schema to stdout.
 
+use fallow_engine::duplication::EngineCloneMetadata;
 #[cfg(not(test))]
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -25,14 +21,19 @@ use std::process::ExitCode;
 use schemars::generate::SchemaSettings;
 use serde_json::{Map, Value};
 
-use fallow_api::{
-    AttributedCloneGroup, AttributedCloneGroupFinding, AttributedInstance, AuditOutput,
-    BoundariesListLogicalGroup, BoundariesListing, CloneFamilyFinding, CloneGroupFinding,
-    CombinedOutput, DupesReportPayload, DuplicationGroup, FallowOutput, ImpactOutput,
-    ListBoundariesOutput, ReviewBriefWireOutput, SecurityGate, SecurityGateMode, SecurityOutput,
+use fallow_config::{AuthoredRule, LogicalGroup, LogicalGroupStatus};
+use fallow_io::errln;
+use fallow_output::duplication_output::{
+    AttributedCloneGroup, AttributedCloneGroupFinding, AttributedInstance, CloneFamilyFinding,
+    CloneGroupFinding, DuplicationGroup, DuplicationReportPayload,
+};
+use fallow_output::host::sink::{finish_stdout, stdoutln};
+use fallow_output::output_contracts::{
+    AuditOutput, BoundariesListLogicalGroup, BoundariesListing, CombinedOutput, FallowOutput,
+    ImpactOutput, ListBoundariesOutput, ReviewBriefWireOutput, SecurityGate, SecurityOutput,
     SecuritySummaryOutput, TraceOutput, WorkspacesOutput,
 };
-use fallow_config::{AuthoredRule, LogicalGroup, LogicalGroupStatus};
+use fallow_output::security_output::SecurityGateMode;
 use fallow_output::{
     AcceptedJudgment, AgentSchema, ArchitectureSchemaVersion, AuditCommand, BoundariesListRule,
     BoundariesListZone, ChangeAnchor, CheckGroupedEntry, CheckGroupedOutput, CheckOutput,
@@ -45,32 +46,29 @@ use fallow_output::{
     Decision, DecisionAction, DecisionActionType, DecisionCategory, DecisionSurface,
     DecisionSurfaceOutput, DecisionSurfaceSchemaVersion, DecisionWithActions, DiffTriage,
     DirectionUnit, DoctorCheck, DoctorCheckCategory, DoctorCheckId, DoctorCheckStatus,
-    DoctorOutput, DoctorRemediation, DoctorStatus, DoctorSummary, DupesOutput, EnabledSource,
+    DoctorOutput, DoctorRemediation, DoctorStatus, DoctorSummary, DuplicationOutput, EnabledSource,
     ExceededThreshold, ExplainOutput, FileHealthScore, FindingSeverity, FocusLabel, FocusMap,
     FocusScore, FocusUnit, GateName, GateOutcome, GateStatus, GitHubReviewComment,
     GitHubReviewSide, GitLabReviewComment, GitLabReviewPosition, GitLabReviewPositionType,
     GraphFacts, GroupByMode, HealthActionsMeta, HealthGroup, HealthOutput, HealthReport,
     HealthScore, HealthScorePenalties, HealthSummary, HealthTrend, HotspotEntry, HotspotFinding,
-    HotspotSummary, ImpactCounts, ImpactReport, ImpactReportSchemaVersion, ImpactTrendDirection,
-    InspectEvidence, InspectEvidenceScope, InspectEvidenceSection, InspectFileIdentity,
-    InspectIdentity, InspectOutput, InspectSectionStatus, InspectSymbolIdentity,
-    InspectTargetDescriptor, LargeFunctionEntry, MutationInspectOutput, MutationPlanOutput,
-    MutationReport, MutationTasksOutput, MutationVerdictInput, OwnershipMetrics,
-    RecommendationCategory, RefactoringTarget, RefactoringTargetFinding, RejectedJudgment,
-    RequestName, ResolutionEvent, ReviewBriefSchemaVersion, ReviewCheckConclusion, ReviewComment,
-    ReviewDirection, ReviewEffort, ReviewEnvelopeEvent, ReviewEnvelopeSchema,
-    ReviewEnvelopeSummary, ReviewEnvelopeWireOutput, ReviewProvider, ReviewReconcileOutput,
-    ReviewReconcileSchema, RiskClass, RiskProfile, RuntimeCoverageReport, SecurityBlindSpotFile,
-    SecurityBlindSpotGroup, SecurityBlindSpotsOutput, SecurityBlindSpotsSchemaVersion,
-    SecurityBlindSpotsSummary, SecurityGateVerdict, SecurityReachabilityCounts,
-    SecurityRuntimeStateCounts, SecuritySchemaVersion, SecuritySeverityCounts, SecuritySummary,
-    SecuritySurvivor, SecuritySurvivorsOutput, SecuritySurvivorsSchemaVersion,
-    SecuritySurvivorsSummary, SecurityUnresolvedCalleeDiagnostics,
+    HotspotSummary, ImpactCounts, ImpactDefaultState, ImpactMutationAction, ImpactMutationOutput,
+    ImpactMutationSchemaVersion, ImpactReport, ImpactReportSchemaVersion, ImpactResetScope,
+    ImpactTrendDirection, InspectEvidence, InspectEvidenceScope, InspectEvidenceSection,
+    InspectFileIdentity, InspectIdentity, InspectOutput, InspectSectionStatus,
+    InspectSymbolIdentity, InspectTargetDescriptor, LargeFunctionEntry, MockedSeam,
+    MockedSeamFinding, OwnershipMetrics, RecommendationCategory, RefactoringTarget,
+    RefactoringTargetFinding, RejectedJudgment, RequestName, ResolutionEvent,
+    ReviewBriefSchemaVersion, ReviewCheckConclusion, ReviewComment, ReviewDirection, ReviewEffort,
+    ReviewEnvelopeEvent, ReviewEnvelopeSchema, ReviewEnvelopeSummary, ReviewEnvelopeWireOutput,
+    ReviewProvider, ReviewReconcileOutput, ReviewReconcileSchema, RiskClass, RiskProfile,
+    RuntimeCoverageReport, SecurityBlindSpotFile, SecurityBlindSpotGroup, SecurityBlindSpotsOutput,
+    SecurityBlindSpotsSchemaVersion, SecurityBlindSpotsSummary, SecurityGateVerdict,
+    SecurityReachabilityCounts, SecurityRuntimeStateCounts, SecuritySchemaVersion,
+    SecuritySeverityCounts, SecuritySummary, SecuritySurvivor, SecuritySurvivorsOutput,
+    SecuritySurvivorsSchemaVersion, SecuritySurvivorsSummary, SecurityUnresolvedCalleeDiagnostics,
     SecurityUnresolvedCalleeReasonCount, SecurityUnresolvedCalleeSample,
     SecurityUnresolvedCalleeTopFile, SecurityVerifierVerdict, SecurityVerifierVerdictStatus,
-    SimilarCodeCacheClearOutput, SimilarCodeCacheClearSchemaVersion, SimilarCodeInspectOutput,
-    SimilarCodeOutput, SimilarCodeReviewOutput, SimilarCodeStatusOutput,
-    SimilarCodeStatusSchemaVersion, SimilarCodeVerdictInput,
     StandardReviewBriefOutput as ReviewBriefOutput, StandardWalkthroughGuide as WalkthroughGuide,
     SuppressionInventoryEntry, SuppressionInventoryFile, SuppressionInventoryLevel,
     SuppressionInventoryOrigin, SuppressionInventoryOutput, SuppressionInventorySchemaVersion,
@@ -80,10 +78,10 @@ use fallow_output::{
 };
 use fallow_output::{
     CloneFamilyAction, CloneFamilyActionType, CloneGroupAction, CloneGroupActionType,
-    CodeClimateIssue, CodeClimateIssueKind, CodeClimateLines, CodeClimateLocation,
-    CodeClimateOutput, CodeClimateSeverity, LEAN_PROFILE_KINDS, LeanOutput,
+    CodeClimateFinding, CodeClimateFindingKind, CodeClimateLines, CodeClimateLocation,
+    CodeClimateOutput, CodeClimateSeverity, LeanOutput,
 };
-use fallow_types::duplicates::{
+use fallow_types::duplication::{
     CloneFamily, CloneGroup, CloneInstance, DuplicationReport, DuplicationStats, MirroredDirectory,
     RefactoringKind, RefactoringSuggestion,
 };
@@ -97,9 +95,9 @@ use fallow_types::extract::{
     SkippedSecurityCalleeReason,
 };
 use fallow_types::output::{
-    AddToConfigAction, AddToConfigKind, AddToConfigValue, FixAction, FixActionType,
-    IgnoreExportsRule, IssueAction, NextStep, SuppressFileAction, SuppressFileKind,
-    SuppressLineAction, SuppressLineKind, SuppressLineScope,
+    AddToConfigAction, AddToConfigKind, AddToConfigValue, FindingAction, FixAction, FixActionType,
+    IgnoreExportsRule, NextStep, SuppressFileAction, SuppressFileKind, SuppressLineAction,
+    SuppressLineKind, SuppressLineScope,
 };
 use fallow_types::output_dead_code::{
     BoundaryViolationFinding, CircularDependencyFinding, PrivateTypeLeakFinding,
@@ -110,8 +108,9 @@ use fallow_types::output_dead_code::{
 };
 use fallow_types::output_health::{
     HealthFindingAction, HealthFindingActionType, HotspotAction, HotspotActionHeuristic,
-    HotspotActionType, RefactoringTargetAction, RefactoringTargetActionType, UntestedExportAction,
-    UntestedExportActionType, UntestedFileAction, UntestedFileActionType,
+    HotspotActionType, MockedSeamAction, MockedSeamActionType, RefactoringTargetAction,
+    RefactoringTargetActionType, UntestedExportAction, UntestedExportActionType,
+    UntestedFileAction, UntestedFileActionType,
 };
 use fallow_types::results::{
     AnalysisResults, BoundaryViolation, CircularDependency, DependencyLocation,
@@ -122,10 +121,11 @@ use fallow_types::results::{
     SecurityCandidateSink, SecurityDeadCodeContext, SecurityDeadCodeKind,
     SecurityDefensiveBoundary, SecurityDefensiveControl, SecurityFinding, SecurityFindingKind,
     SecurityNetworkContext, SecurityReachability, SecurityRuntimeContext, SecurityRuntimeState,
-    SecuritySeverity, SecurityTaintFlow, SecurityZoneCrossing, StaleSuppression, SuppressionOrigin,
-    TaintEndpoint, TaintPath, TestOnlyDependency, TraceHop, TraceHopRole, TypeOnlyDependency,
-    UnlistedDependency, UnresolvedCatalogReference, UnresolvedImport, UnusedCatalogEntry,
-    UnusedDependency, UnusedDependencyOverride, UnusedExport, UnusedFile, UnusedMember,
+    SecuritySeverity, SecurityTaintFlow, SecurityZoneCrossing, StaleSuppression,
+    StaleSuppressionEvidence, SuppressionOrigin, TaintEndpoint, TaintPath, TestOnlyDependency,
+    TraceHop, TraceHopRole, TypeOnlyDependency, UnlistedDependency, UnresolvedCatalogReference,
+    UnresolvedImport, UnusedCatalogEntry, UnusedDependency, UnusedDependencyOverride, UnusedExport,
+    UnusedFile, UnusedMember,
 };
 use fallow_types::semantic::{SemanticSymbolImpact, SemanticSymbolTrace};
 
@@ -174,9 +174,9 @@ fn committed_schema_source() -> Result<String, String> {
 
 fn main() -> ExitCode {
     match run() {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(()) => finish_stdout(ExitCode::SUCCESS),
         Err(err) => {
-            eprintln!("fallow-schema-emit: {err}");
+            errln!("fallow-schema-emit: {err}");
             ExitCode::from(fallow_output::exit_code::EXIT_INVALID_INPUT)
         }
     }
@@ -184,7 +184,7 @@ fn main() -> ExitCode {
 
 /// Argument that prints the similar-code snapshot schema instead of the output
 /// schema. `scripts/generate-all.mjs` writes the result to
-/// `crates/api/similar-code-snapshot-schema.json`.
+/// `crates/mcp/similar-code-snapshot-schema.json`.
 const SIMILAR_CODE_SNAPSHOT_FLAG: &str = "--similar-code-snapshot";
 
 fn run() -> Result<(), String> {
@@ -193,17 +193,17 @@ fn run() -> Result<(), String> {
             &fallow_output::SimilarCodeCandidateSnapshot::json_schema(),
         )
         .map_err(|err| format!("failed to serialize snapshot schema: {err}"))?;
-        println!("{pretty}");
+        stdoutln!("{pretty}");
         return Ok(());
     }
     let derived = derived_definitions();
     validate_graph_facts_descriptions(&derived)?;
     validate_review_brief_wire_contract(&derived)?;
-    let mut merged = merge_with_committed(&derived)?;
+    let mut merged = merge_with_committed(&committed_schema_source()?, &derived)?;
     normalize_output_punctuation(&mut merged);
     let pretty = serde_json::to_string_pretty(&merged)
         .map_err(|err| format!("failed to serialize merged schema: {err}"))?;
-    println!("{pretty}");
+    stdoutln!("{pretty}");
     Ok(())
 }
 
@@ -285,6 +285,9 @@ fn normalize_output_punctuation(value: &mut Value) {
 
 /// Definitions owned by this binary; everything else is copied from the committed schema.
 const DERIVED_DEFINITION_NAMES: &[&str] = &[
+    "AnalysisCoverage",
+    "BlindSpot",
+    "BlindSpotOrigin",
     "BoundaryViolation",
     "CircularDependency",
     "DuplicateExport",
@@ -311,7 +314,8 @@ const DERIVED_DEFINITION_NAMES: &[&str] = &[
     "MirroredDirectory",
     "AddToConfigAction",
     "FixAction",
-    "IssueAction",
+    "FixJsonOutput",
+    "FindingAction",
     "NextStep",
     "SuppressFileAction",
     "SuppressLineAction",
@@ -337,6 +341,8 @@ const DERIVED_DEFINITION_NAMES: &[&str] = &[
     "RuntimeCoverageReport",
     "TargetThresholds",
     "TrendCount",
+    "MockedSeam",
+    "MockedSeamFinding",
     "UntestedExport",
     "UntestedExportFinding",
     "UntestedFile",
@@ -346,6 +352,7 @@ const DERIVED_DEFINITION_NAMES: &[&str] = &[
     "HealthFindingAction",
     "HotspotAction",
     "RefactoringTargetAction",
+    "MockedSeamAction",
     "UntestedExportAction",
     "UntestedFileAction",
     "AuditIntroduced",
@@ -361,7 +368,7 @@ const DERIVED_DEFINITION_NAMES: &[&str] = &[
     "CheckSchemaVersion",
     "ArchitectureSchemaVersion",
     "CombinedSchemaVersion",
-    "DupesSchemaVersion",
+    "DuplicationSchemaVersion",
     "FeatureFlagsSchemaVersion",
     "HealthSchemaVersion",
     "DoctorSchemaVersion",
@@ -392,7 +399,7 @@ const DERIVED_DEFINITION_NAMES: &[&str] = &[
     "CheckOutput",
     "ArchitectureGroupedOutput",
     "ArchitectureOutput",
-    "CodeClimateIssue",
+    "CodeClimateFinding",
     "CodeClimateOutput",
     "CombinedOutput",
     "LeanOutput",
@@ -429,7 +436,7 @@ const DERIVED_DEFINITION_NAMES: &[&str] = &[
     "CoverageSetupMember",
     "CoverageSetupOutput",
     "CoverageSetupSnippet",
-    "DupesOutput",
+    "DuplicationOutput",
     "ExplainOutput",
     "InspectEvidence",
     "InspectEvidenceSection",
@@ -466,6 +473,7 @@ const DERIVED_DEFINITION_NAMES: &[&str] = &[
     "BoundariesListRule",
     "BoundariesListZone",
     "BoundariesListing",
+    "ProjectInfoOutput",
     "ListBoundariesOutput",
     "WorkspaceInfo",
     "WorkspacesOutput",
@@ -482,7 +490,7 @@ const DERIVED_DEFINITION_NAMES: &[&str] = &[
     "CloneGroupAction",
     "CloneGroupActionType",
     "CloneGroupFinding",
-    "DupesReportPayload",
+    "DuplicationReportPayload",
     "CoverageAnalyzeOutput",
     "CoverageAnalyzeSchemaVersion",
     "ContainmentEvent",
@@ -492,8 +500,13 @@ const DERIVED_DEFINITION_NAMES: &[&str] = &[
     "CrossRepoTotals",
     "EnabledSource",
     "ImpactCounts",
+    "ImpactDefaultState",
+    "ImpactMutationAction",
+    "ImpactMutationOutput",
+    "ImpactMutationSchemaVersion",
     "ImpactReport",
     "ImpactReportSchemaVersion",
+    "ImpactResetScope",
     "ImpactTrendDirection",
     "ResolutionEvent",
     "TrendSummary",
@@ -598,8 +611,25 @@ const DERIVED_DEFINITION_NAMES: &[&str] = &[
     "SimilarCodeReviewProvenance",
 ];
 
+#[cfg(test)]
+#[path = "schema_emit_parts/contract_text_tests.rs"]
+mod contract_text_tests;
 #[path = "schema_emit_parts/mutation.rs"]
 mod mutation_names;
+#[path = "schema_emit_parts/prune.rs"]
+mod prune;
+#[path = "schema_emit_parts/root_variants.rs"]
+mod root_variants;
+#[path = "schema_emit_parts/setup_reports.rs"]
+mod setup_reports;
+#[path = "schema_emit_parts/wire.rs"]
+mod wire;
+use root_variants::FALLOW_OUTPUT_VARIANTS;
+#[path = "schema_emit_parts/similar_code.rs"]
+mod similar_code;
+#[cfg(test)]
+#[path = "schema_emit_parts/version_refs.rs"]
+mod version_refs;
 
 fn derived_definition_names() -> &'static [&'static str] {
     static NAMES: std::sync::LazyLock<Vec<&'static str>> = std::sync::LazyLock::new(|| {
@@ -628,10 +658,10 @@ struct FindingAugmentation {
     include_introduced: bool,
 }
 
-/// Augmentation applied to dead-code findings: actions ref `IssueAction`,
+/// Augmentation applied to dead-code findings: actions ref `FindingAction`,
 /// `introduced` flag attached.
 const DEFAULT_FINDING_AUGMENTATION: FindingAugmentation = FindingAugmentation {
-    actions_item_ref: "#/definitions/IssueAction",
+    actions_item_ref: "#/definitions/FindingAction",
     include_introduced: true,
 };
 
@@ -640,29 +670,38 @@ fn finding_augmentation(_name: &str) -> FindingAugmentation {
     DEFAULT_FINDING_AUGMENTATION
 }
 
+/// Register the types of the analysis envelopes. The setup, config, license,
+/// cloud and telemetry reports are in `setup_reports`.
+fn register_analysis_envelopes(generator: &mut schemars::SchemaGenerator) {
+    register_analysis_definitions(generator);
+    register_duplication_definitions(generator);
+    register_dead_code_action_definitions(generator);
+    register_dead_code_finding_definitions(generator);
+    register_health_definitions(generator);
+    register_meta_definitions(generator);
+    register_per_command_envelope_definitions(generator);
+    register_audit_brief_definitions(generator);
+    register_walkthrough_definitions(generator);
+    register_impact_definitions(generator);
+    register_security_definitions(generator);
+    register_suppression_inventory_definitions(generator);
+    similar_code::register_similar_code_definitions(generator);
+    mutation_names::register_mutation_definitions(generator);
+    register_list_boundaries_definitions(generator);
+    register_health_action_definitions(generator);
+}
+
 /// Build derived schemas for every in-scope type using one shared generator.
 fn derived_definitions() -> Map<String, Value> {
     let mut generator = SchemaSettings::draft07().into_generator();
-
-    register_analysis_definitions(&mut generator);
-    register_duplication_definitions(&mut generator);
-    register_dead_code_action_definitions(&mut generator);
-    register_dead_code_finding_definitions(&mut generator);
-    register_health_definitions(&mut generator);
-    register_meta_definitions(&mut generator);
-    register_per_command_envelope_definitions(&mut generator);
-    register_audit_brief_definitions(&mut generator);
-    register_walkthrough_definitions(&mut generator);
-    register_impact_definitions(&mut generator);
-    register_security_definitions(&mut generator);
-    register_suppression_inventory_definitions(&mut generator);
-    register_similar_code_definitions(&mut generator);
-    register_mutation_definitions(&mut generator);
-    let _ = generator.subschema_for::<FallowOutput>();
-    register_list_boundaries_definitions(&mut generator);
-    register_health_action_definitions(&mut generator);
+    register_analysis_envelopes(&mut generator);
+    // A setup report can contain a type of the analysis envelopes, such as a
+    // finding. That definition keeps the form of the analysis envelopes.
+    let setup_reports = setup_reports::setup_report_definitions(generator.definitions());
+    let _ = generator.subschema_for::<FallowOutput<EngineCloneMetadata>>();
 
     let mut definitions = generator.take_definitions(true);
+    definitions.extend(setup_reports);
     derive_architecture_envelope_definitions(&mut definitions);
     fallow_output::with_gate_outcome_names(definitions)
 }
@@ -674,13 +713,13 @@ const ARCHITECTURE_ENVELOPE_DEFINITIONS: &[(&str, &str, &str, &str)] = &[
         "ArchitectureOutput",
         "CheckOutput",
         "fallow architecture --format json",
-        "Envelope emitted by `fallow architecture --format json`.\n\nThe body is the `CheckOutput` body of `fallow dead-code`: the same issue arrays, `summary`, `entry_points`, actions and `gate_outcomes`. The architecture arrays (`circular_dependencies`, `re_export_cycles`, `package_cycles`, `boundary_violations`, `boundary_coverage_violations`, `boundary_call_violations`, `policy_violations`) carry the findings. The combined and audit envelopes do not use this envelope; their `check` block stays `CheckOutput`.",
+        "Envelope emitted by `fallow architecture --format json`.\n\nThe `findings` array contains cycles, boundary violations and rule pack violations. Combined and audit reports list these findings in `architecture`.",
     ),
     (
         "ArchitectureGroupedOutput",
         "CheckGroupedOutput",
         "fallow architecture --group-by <owner|directory|package|section> --format json",
-        "Envelope emitted by `fallow architecture --group-by ... --format json`.\n\nThe body is the `CheckGroupedOutput` body of `fallow dead-code`: issues are partitioned into resolver buckets (CODEOWNERS team, directory prefix, workspace package, or GitLab CODEOWNERS section), and each bucket carries the same issue-array shape as `ArchitectureOutput`, plus per-group `key` / `owners` / `total_issues`.",
+        "Envelope emitted by `fallow architecture --group-by ... --format json`.\n\nEach group has a `key`, a `total_findings` count and a `findings` array. The grouping can use owners, directories, workspace packages or GitLab CODEOWNERS sections.",
     ),
 ];
 
@@ -770,6 +809,7 @@ fn register_analysis_definitions(generator: &mut schemars::SchemaGenerator) {
     let _ = generator.subschema_for::<CircularDependency>();
     let _ = generator.subschema_for::<BoundaryViolation>();
     let _ = generator.subschema_for::<SuppressionOrigin>();
+    let _ = generator.subschema_for::<StaleSuppressionEvidence>();
     let _ = generator.subschema_for::<StaleSuppression>();
     let _ = generator.subschema_for::<FlagKind>();
     let _ = generator.subschema_for::<FlagConfidence>();
@@ -788,22 +828,23 @@ fn register_analysis_definitions(generator: &mut schemars::SchemaGenerator) {
 
 fn register_duplication_definitions(generator: &mut schemars::SchemaGenerator) {
     let _ = generator.subschema_for::<AttributedInstance>();
-    let _ = generator.subschema_for::<AttributedCloneGroup>();
-    let _ = generator.subschema_for::<DuplicationGroup>();
+    let _ = generator.subschema_for::<AttributedCloneGroup<EngineCloneMetadata>>();
+    let _ = generator.subschema_for::<DuplicationGroup<EngineCloneMetadata>>();
     let _ = generator.subschema_for::<DuplicationStats>();
 
-    let _ = generator.subschema_for::<CloneGroupFinding>();
-    let _ = generator.subschema_for::<CloneFamilyFinding>();
-    let _ = generator.subschema_for::<AttributedCloneGroupFinding>();
+    let _ = generator.subschema_for::<CloneGroupFinding<EngineCloneMetadata>>();
+    let _ = generator.subschema_for::<CloneFamilyFinding<EngineCloneMetadata>>();
+    let _ = generator.subschema_for::<AttributedCloneGroupFinding<EngineCloneMetadata>>();
     let _ = generator.subschema_for::<CloneGroupAction>();
     let _ = generator.subschema_for::<CloneGroupActionType>();
     let _ = generator.subschema_for::<CloneFamilyAction>();
     let _ = generator.subschema_for::<CloneFamilyActionType>();
-    let _ = generator.subschema_for::<DupesReportPayload>();
+    let _ = generator.subschema_for::<DuplicationReportPayload<EngineCloneMetadata>>();
 }
 
 fn register_dead_code_action_definitions(generator: &mut schemars::SchemaGenerator) {
-    let _ = generator.subschema_for::<IssueAction>();
+    let _ = generator.subschema_for::<FindingAction>();
+    let _ = generator.subschema_for::<fallow_output::FixJsonOutput>();
     let _ = generator.subschema_for::<FixAction>();
     let _ = generator.subschema_for::<FixActionType>();
     let _ = generator.subschema_for::<SuppressLineAction>();
@@ -863,6 +904,8 @@ fn register_health_definitions(generator: &mut schemars::SchemaGenerator) {
     let _ = generator.subschema_for::<UntestedFileFinding>();
     let _ = generator.subschema_for::<UntestedExport>();
     let _ = generator.subschema_for::<UntestedExportFinding>();
+    let _ = generator.subschema_for::<MockedSeam>();
+    let _ = generator.subschema_for::<MockedSeamFinding>();
     let _ = generator.subschema_for::<HealthScore>();
     let _ = generator.subschema_for::<HealthScorePenalties>();
     let _ = generator.subschema_for::<VitalSigns>();
@@ -914,7 +957,7 @@ fn register_audit_brief_definitions(generator: &mut schemars::SchemaGenerator) {
     let _ = generator.subschema_for::<FocusUnit>();
     let _ = generator.subschema_for::<FocusMap>();
     let _ = generator.subschema_for::<ReviewBriefOutput>();
-    let _ = generator.subschema_for::<ReviewBriefWireOutput>();
+    let _ = generator.subschema_for::<ReviewBriefWireOutput<EngineCloneMetadata>>();
     let _ = generator.subschema_for::<DecisionCategory>();
     let _ = generator.subschema_for::<Decision>();
     let _ = generator.subschema_for::<DecisionAction>();
@@ -926,7 +969,7 @@ fn register_audit_brief_definitions(generator: &mut schemars::SchemaGenerator) {
     let _ = generator.subschema_for::<DecisionSurfaceOutput>();
 }
 
-/// Register the `fallow review --walkthrough-guide` /
+/// Register the `fallow audit --walkthrough-guide` /
 /// `--walkthrough-file` envelopes (the agent-contract loop).
 fn register_walkthrough_definitions(generator: &mut schemars::SchemaGenerator) {
     let _ = generator.subschema_for::<DirectionUnit>();
@@ -948,6 +991,11 @@ fn register_impact_definitions(generator: &mut schemars::SchemaGenerator) {
     let _ = generator.subschema_for::<TrendSummary>();
     let _ = generator.subschema_for::<ContainmentEvent>();
     let _ = generator.subschema_for::<ImpactReport>();
+    let _ = generator.subschema_for::<ImpactMutationSchemaVersion>();
+    let _ = generator.subschema_for::<ImpactMutationAction>();
+    let _ = generator.subschema_for::<ImpactDefaultState>();
+    let _ = generator.subschema_for::<ImpactResetScope>();
+    let _ = generator.subschema_for::<ImpactMutationOutput>();
     let _ = generator.subschema_for::<CrossRepoImpactSchemaVersion>();
     let _ = generator.subschema_for::<CrossRepoTotals>();
     let _ = generator.subschema_for::<CrossRepoProjectEntry>();
@@ -1006,7 +1054,7 @@ fn register_security_definitions(generator: &mut schemars::SchemaGenerator) {
     let _ = generator.subschema_for::<SecurityBlindSpotFile>();
 }
 
-/// Register the `fallow suppressions --format json` envelope.
+/// Register the `fallow project suppressions --format json` envelope.
 fn register_suppression_inventory_definitions(generator: &mut schemars::SchemaGenerator) {
     let _ = generator.subschema_for::<SuppressionInventorySchemaVersion>();
     let _ = generator.subschema_for::<SuppressionInventoryLevel>();
@@ -1016,27 +1064,6 @@ fn register_suppression_inventory_definitions(generator: &mut schemars::SchemaGe
     let _ = generator.subschema_for::<SuppressionKindCount>();
     let _ = generator.subschema_for::<SuppressionInventorySummary>();
     let _ = generator.subschema_for::<SuppressionInventoryOutput>();
-}
-
-/// Register the independent mutation report, plan, inspect, and verdict contracts.
-fn register_mutation_definitions(generator: &mut schemars::SchemaGenerator) {
-    let _ = generator.subschema_for::<MutationReport>();
-    let _ = generator.subschema_for::<MutationPlanOutput>();
-    let _ = generator.subschema_for::<MutationInspectOutput>();
-    let _ = generator.subschema_for::<MutationTasksOutput>();
-    let _ = generator.subschema_for::<MutationVerdictInput>();
-}
-
-/// Register the independent similar-code candidate, inspect, and review contracts.
-fn register_similar_code_definitions(generator: &mut schemars::SchemaGenerator) {
-    let _ = generator.subschema_for::<SimilarCodeOutput>();
-    let _ = generator.subschema_for::<SimilarCodeInspectOutput>();
-    let _ = generator.subschema_for::<SimilarCodeReviewOutput>();
-    let _ = generator.subschema_for::<SimilarCodeVerdictInput>();
-    let _ = generator.subschema_for::<SimilarCodeStatusOutput>();
-    let _ = generator.subschema_for::<SimilarCodeStatusSchemaVersion>();
-    let _ = generator.subschema_for::<SimilarCodeCacheClearOutput>();
-    let _ = generator.subschema_for::<SimilarCodeCacheClearSchemaVersion>();
 }
 
 fn register_health_action_definitions(generator: &mut schemars::SchemaGenerator) {
@@ -1051,11 +1078,13 @@ fn register_health_action_definitions(generator: &mut schemars::SchemaGenerator)
     let _ = generator.subschema_for::<UntestedFileActionType>();
     let _ = generator.subschema_for::<UntestedExportAction>();
     let _ = generator.subschema_for::<UntestedExportActionType>();
+    let _ = generator.subschema_for::<MockedSeamAction>();
+    let _ = generator.subschema_for::<MockedSeamActionType>();
 }
 
 /// Register per-command envelope structs.
 fn register_per_command_envelope_definitions(generator: &mut schemars::SchemaGenerator) {
-    let _ = generator.subschema_for::<AuditOutput>();
+    let _ = generator.subschema_for::<AuditOutput<EngineCloneMetadata>>();
     let _ = generator.subschema_for::<AuditCommand>();
     let _ = generator.subschema_for::<CoverageSetupOutput>();
     let _ = generator.subschema_for::<CoverageSetupMember>();
@@ -1067,12 +1096,15 @@ fn register_per_command_envelope_definitions(generator: &mut schemars::SchemaGen
     let _ = generator.subschema_for::<CoverageSetupRuntimeTarget>();
     let _ = generator.subschema_for::<CoverageAnalyzeOutput>();
     let _ = generator.subschema_for::<CoverageAnalyzeSchemaVersion>();
-    let _ = generator.subschema_for::<CombinedOutput>();
+    let _ = generator.subschema_for::<CombinedOutput<EngineCloneMetadata>>();
     let _ = generator.subschema_for::<CheckOutput>();
     let _ = generator.subschema_for::<CheckGroupedOutput>();
     let _ = generator.subschema_for::<CheckGroupedEntry>();
     let _ = generator.subschema_for::<ArchitectureSchemaVersion>();
-    let _ = generator.subschema_for::<DupesOutput<DupesReportPayload, DuplicationGroup>>();
+    let _ = generator.subschema_for::<DuplicationOutput<
+        DuplicationReportPayload<EngineCloneMetadata>,
+        DuplicationGroup<EngineCloneMetadata>,
+    >>();
     let _ = generator.subschema_for::<HealthOutput<HealthReport, HealthGroup>>();
     let _ = generator.subschema_for::<HealthGroup>();
     let _ = generator.subschema_for::<HealthReport>();
@@ -1091,7 +1123,7 @@ fn register_per_command_envelope_definitions(generator: &mut schemars::SchemaGen
     let _ = generator.subschema_for::<fallow_types::trace_chain::SymbolChainTrace>();
     // Shortest import path (`fallow trace --path`, `FallowOutput::Trace`).
     let _ = generator.subschema_for::<fallow_types::trace::ImportPathTrace>();
-    // Stack-trace frame resolution (`fallow trace-error`,
+    // Stack-trace frame resolution (`fallow trace error`,
     // `FallowOutput::TraceError`).
     let _ = generator.subschema_for::<fallow_types::trace_error::ErrorTrace>();
     let _ = generator.subschema_for::<fallow_types::trace_error::ErrorTraceFrame>();
@@ -1118,10 +1150,12 @@ fn register_per_command_envelope_definitions(generator: &mut schemars::SchemaGen
     let _ = generator.subschema_for::<fallow_types::trace_chain::UnresolvedReason>();
     // Structured error envelope (`--format json` failure path, no `kind`).
     let _ = generator.subschema_for::<fallow_output::ErrorOutput>();
+    // Success document of `--help` and `--version` with `--format json`.
+    let _ = generator.subschema_for::<fallow_output::InfoOutput>();
     let _ = generator.subschema_for::<CodeClimateOutput>();
     let _ = generator.subschema_for::<LeanOutput>();
-    let _ = generator.subschema_for::<CodeClimateIssue>();
-    let _ = generator.subschema_for::<CodeClimateIssueKind>();
+    let _ = generator.subschema_for::<CodeClimateFinding>();
+    let _ = generator.subschema_for::<CodeClimateFindingKind>();
     let _ = generator.subschema_for::<CodeClimateSeverity>();
     let _ = generator.subschema_for::<CodeClimateLocation>();
     let _ = generator.subschema_for::<CodeClimateLines>();
@@ -1141,8 +1175,9 @@ fn register_per_command_envelope_definitions(generator: &mut schemars::SchemaGen
     let _ = generator.subschema_for::<ReviewReconcileSchema>();
 }
 
-/// Register the `fallow list --boundaries --format json` envelope.
+/// Register the project listings and their shared sections.
 fn register_list_boundaries_definitions(generator: &mut schemars::SchemaGenerator) {
+    let _ = generator.subschema_for::<fallow_output::output_contracts::ListOutput>();
     let _ = generator.subschema_for::<ListBoundariesOutput>();
     let _ = generator.subschema_for::<WorkspacesOutput>();
     let _ = generator.subschema_for::<WorkspaceInfo>();
@@ -1155,10 +1190,9 @@ fn register_list_boundaries_definitions(generator: &mut schemars::SchemaGenerato
     let _ = generator.subschema_for::<AuthoredRule>();
 }
 
-/// Merge derived definitions back into the hand-written schema document.
-fn merge_with_committed(derived: &Map<String, Value>) -> Result<Value, String> {
-    let source = committed_schema_source()?;
-    let mut document: Value = serde_json::from_str(&source)
+/// Merge derived definitions into the hand-written schema document in `source`.
+fn merge_with_committed(source: &str, derived: &Map<String, Value>) -> Result<Value, String> {
+    let mut document: Value = serde_json::from_str(source)
         .map_err(|err| format!("failed to parse committed docs/output-schema.json: {err}"))?;
 
     let definitions = document
@@ -1196,8 +1230,15 @@ fn merge_with_committed(derived: &Map<String, Value>) -> Result<Value, String> {
         definitions.insert(name.clone(), value);
     }
 
+    let removed = prune::prune(definitions, derived);
     augment_audit_wire_definitions(definitions)?;
     rewrite_fallow_output_definition(definitions)?;
+    wire::project(definitions)?;
+    for name in removed {
+        if !definitions.contains_key(&name) {
+            errln!("fallow-schema-emit: pruned stale definition `{name}`");
+        }
+    }
     rewrite_document_root_one_of(&mut document)?;
 
     Ok(document)
@@ -1256,215 +1297,9 @@ fn augment_audit_wire_definitions(definitions: &mut Map<String, Value>) -> Resul
 /// Hand-maintained root envelopes that still need top-level `oneOf` entries.
 /// `ErrorOutput` is the `--format json` failure document: it carries no `kind`,
 /// so it is a document-root branch discriminated by the `error: true` field.
-const HAND_MAINTAINED_ROOT_ENVELOPES: &[&str] = &["ErrorOutput"];
-const FALLOW_OUTPUT_VARIANTS: &[(&str, &[&str], &str)] = &[
-    (
-        "audit",
-        &["AuditOutput"],
-        "`fallow audit --format json`. Required `command: \"audit\"` singleton\nplus `verdict` and `summary`.",
-    ),
-    (
-        "explain",
-        &["ExplainOutput"],
-        "`fallow explain <issue-type> --format json`. Required `id`, `name`,\n`rationale`, `example`, `how_to_fix`, `docs`; no `schema_version`.",
-    ),
-    (
-        "inspect_target",
-        &["InspectOutput"],
-        "`fallow inspect --format json`. Required `target`, `identity`,\n`evidence`, and `warnings`; no `schema_version`.",
-    ),
-    (
-        "trace",
-        &[
-            "ExportTrace",
-            "ClassMemberTrace",
-            "FileTrace",
-            "DependencyTrace",
-            "CloneTrace",
-            "ImpactClosureTrace",
-            "ImportPathTrace",
-            "SymbolChainTrace",
-            "SemanticSymbolTrace",
-        ],
-        "Export, member, file, dependency, clone, impact-closure, import-path, or\nsymbol-level trace, including exact TypeScript checker evidence when\nrequested.",
-    ),
-    (
-        "trace-error",
-        &["ErrorTrace"],
-        "`fallow trace-error [FILE|-] --format json`. Required `schema_version`\nsingleton plus `source`, `frames`, `counts`, and `reason`.",
-    ),
-    (
-        "review-envelope",
-        &["ReviewEnvelopeOutput"],
-        "`fallow --format review-github` / `--format review-gitlab`. Required\n`body`, `comments`, `meta`; no `schema_version`.",
-    ),
-    (
-        "review-reconcile",
-        &["ReviewReconcileOutput"],
-        "`fallow ci reconcile-review --format json`. Required `schema`\nsingleton plus `provider`, `comments`, and the various\n`*_fingerprints` arrays.",
-    ),
-    (
-        "coverage-setup",
-        &["CoverageSetupOutput"],
-        "`fallow coverage setup --json`. Required `schema_version` singleton\nplus `framework_detected`, `members`, `commands`, `snippets`.",
-    ),
-    (
-        "coverage-analyze",
-        &["CoverageAnalyzeOutput"],
-        "`fallow coverage analyze --format json`. Required current\n`schema_version: \"2\"` plus `version`, `elapsed_ms`, `runtime_coverage`.",
-    ),
-    (
-        "list-boundaries",
-        &["ListBoundariesOutput"],
-        "`fallow list --boundaries --format json`. Required `boundaries`\nsub-object; no `schema_version`.",
-    ),
-    (
-        "list-workspaces",
-        &["WorkspacesOutput"],
-        "`fallow workspaces --format json`. Required `workspace_count`,\n`workspaces`, and `workspace_diagnostics`; no `schema_version`.",
-    ),
-    (
-        "health",
-        &["HealthOutput"],
-        "`fallow health --format json`.",
-    ),
-    ("dupes", &["DupesOutput"], "`fallow dupes --format json`."),
-    (
-        "dead-code-grouped",
-        &["CheckGroupedOutput"],
-        "`fallow dead-code --format json --group-by <mode>`. Required `grouped_by`\nplus a `groups` array.",
-    ),
-    (
-        "architecture-grouped",
-        &["ArchitectureGroupedOutput"],
-        "`fallow architecture --format json --group-by <mode>`. The grouped\ndead-code body with its own `schema_version`.",
-    ),
-    (
-        "impact",
-        &["ImpactReport", "SemanticSymbolImpact"],
-        "Project-wide change impact or exact TypeScript symbol impact.",
-    ),
-    (
-        "impact-cross-repo",
-        &["CrossRepoImpactReport"],
-        "`fallow impact --all --format json`. Required `project_count`,\n`tracked_count`, `unreadable_count`, `totals`, `projects`; each `projects[]`\nentry embeds a per-project `report`. Independently versioned via\n`CrossRepoImpactSchemaVersion`.",
-    ),
-    (
-        "security",
-        &["SecurityOutput", "SecuritySummaryOutput"],
-        "`fallow security --format json`. Full mode requires `security_findings`,\n`unresolved_edge_files`, and `unresolved_callee_sites`; summary mode requires\n`summary` and omits per-finding arrays.",
-    ),
-    (
-        "security-survivors",
-        &["SecuritySurvivorsOutput"],
-        "`fallow security survivors --format json`. Required `survivors` and\n`needs_human_review`, keyed by `finding_id`.",
-    ),
-    (
-        "security-blind-spots",
-        &["SecurityBlindSpotsOutput"],
-        "`fallow security blind-spots --format json`. Required `summary` and\ngrouped unresolved-callee diagnostics.",
-    ),
-    (
-        "dead-code",
-        &["CheckOutput"],
-        "`fallow dead-code --format json`.\nRequired `total_issues` plus `summary: CheckSummary`.",
-    ),
-    (
-        "architecture",
-        &["ArchitectureOutput"],
-        "`fallow architecture --format json`. The dead-code body with its own\n`schema_version`: import cycles, boundary violations and rule-pack policy\nviolations.",
-    ),
-    (
-        "combined",
-        &["CombinedOutput"],
-        "Bare `fallow --format json` (combined dead-code + dupes + health).\nRequired `schema_version`, `version`, and `elapsed_ms`, with optional\n`check`, `dupes`, and `health` subreports.",
-    ),
-    (
-        "feature-flags",
-        &["FeatureFlagsOutput"],
-        "`fallow flags --format json`. Required `findings`, `summary`, and\n`meta` for feature-flag discovery.",
-    ),
-    (
-        "audit-brief",
-        &["ReviewBriefWireOutput"],
-        "`fallow audit --brief --format json` (alias `fallow review`). Required\n`schema_version`, `version`, `command: \"audit-brief\"`, audit metadata,\n`triage`, and `graph_facts`, with optional analysis subreports. Independently\nversioned via `ReviewBriefSchemaVersion`; always emitted with exit 0.",
-    ),
-    (
-        "decision-surface",
-        &["DecisionSurfaceOutput"],
-        "`fallow decision-surface --format json`. Required `schema_version`\nand `decisions`, derived from deterministic review signals.",
-    ),
-    (
-        "review-walkthrough-guide",
-        &["WalkthroughGuide"],
-        "`fallow review --walkthrough-guide --format json`. The digest +\nschema the agent fetches: brief + decision surface, review direction, the\ngraph-snapshot pin, and the embedded agent schema. Graph-derived only\n(injection-resistant). Always exit 0.",
-    ),
-    (
-        "review-walkthrough-validation",
-        &["WalkthroughValidation"],
-        "`fallow review --walkthrough-file --format json`. Post-validation\nof an agent's judgment JSON against the live graph: `accepted` (anchored,\nframing fenced), `rejected` (unanchored), and a `stale` flag. The verifier\nis the graph, not a second model. Always exit 0.",
-    ),
-    (
-        "suppression-inventory",
-        &["SuppressionInventoryOutput"],
-        "`fallow suppressions --format json`. Required `schema_version: \"1\"`\nsingleton plus `summary` and per-file `files` listings. Read-only\nsuppression inventory; always emitted with exit 0.",
-    ),
-    (
-        "doctor",
-        &["DoctorOutput"],
-        "`fallow doctor --format json`. Deterministic, read-only project readiness checks.",
-    ),
-    (
-        "type-aware-status",
-        &["TypeAwareStatusOutput"],
-        "`fallow type-aware status --format json`. Companion discovery and\nprotocol compatibility without exposing an absolute host path.",
-    ),
-    (
-        "similar-code",
-        &["SimilarCodeOutput"],
-        "`fallow similar-code --format json`. Independently versioned, local-only\nunverified semantic candidates with reproducible generation provenance and\ntyped completion accounting.",
-    ),
-    (
-        "similar-code-inspect",
-        &["SimilarCodeInspectOutput"],
-        "`fallow similar-code inspect --format json`. Bounded source-grounded\npacket for one immutable candidate. Read-only and independently versioned.",
-    ),
-    (
-        "similar-code-review",
-        &["SimilarCodeReviewOutput"],
-        "`fallow similar-code review --format json`. Deterministically joins raw\ncandidates with a separate verdict document without mutating candidate truth.",
-    ),
-    (
-        "similar-code-status",
-        &["SimilarCodeStatusOutput"],
-        "`fallow similar-code status --format json` and successful setup output.\nLocal-provider and pinned-model readiness.",
-    ),
-    (
-        "similar-code-cache-clear",
-        &["SimilarCodeCacheClearOutput"],
-        "`fallow similar-code cache clear --format json`. Project-local vector-cache\nclear result.",
-    ),
-    (
-        "mutation",
-        &["MutationReport"],
-        "`fallow mutation --format json`. Independently versioned mutation testing\nresults: one status per mutant, the score, and the completion status. No\nsource text: the `change` of a mutant uses a fixed token vocabulary.",
-    ),
-    (
-        "mutation-plan",
-        &["MutationPlanOutput"],
-        "`fallow mutation --plan --format json`. The static mutation plan: ranked\nmutants, prune reasons and file digests. Runs no project code.",
-    ),
-    (
-        "mutation-inspect",
-        &["MutationInspectOutput"],
-        "`fallow mutation inspect --format json`. One mutant of a saved report against\nthe current file, with a fresh or stale status. Runs no project code.",
-    ),
-    (
-        "mutation-tasks",
-        &["MutationTasksOutput"],
-        "`fallow mutation tasks --format json`. The open tasks of a saved report as one\nbatch: each `survived` and `no_coverage` mutant with its source lines before\nand after the mutation. Runs no project code.",
-    ),
-];
+/// `InfoOutput` is the `--help` and `--version` document: one type has two
+/// `kind` values, so it is not a `FallowOutput` variant.
+const HAND_MAINTAINED_ROOT_ENVELOPES: &[&str] = &["ErrorOutput", "InfoOutput"];
 
 /// Schemars emits internally tagged newtype variants as `$ref` plus sibling
 /// constraints. The schema declares draft-07, where `$ref` siblings are ignored
@@ -1479,50 +1314,13 @@ fn rewrite_fallow_output_definition(definitions: &mut Map<String, Value>) -> Res
     let one_of = FALLOW_OUTPUT_VARIANTS
         .iter()
         .map(|(kind, definitions, description)| {
-            fallow_output_variant_schema(kind, definitions, description)
+            root_variants::fallow_output_variant_schema(kind, definitions, description)
         })
         .collect();
 
     output.remove("anyOf");
     output.insert("oneOf".to_string(), Value::Array(one_of));
-    Ok(())
-}
-
-fn fallow_output_variant_schema(kind: &str, definitions: &[&str], description: &str) -> Value {
-    let mut discriminator = serde_json::json!({
-        "type": "object",
-        "properties": { "kind": { "type": "string", "const": kind } },
-        "required": ["kind"]
-    });
-    // A `--lean` document validates against `LeanOutput`, not the full envelope.
-    if LEAN_PROFILE_KINDS.contains(&kind) {
-        discriminator["not"] = serde_json::json!({ "required": ["profile"] });
-    }
-    serde_json::json!({
-        "description": description,
-        "allOf": [fallow_output_payload_schema(definitions), discriminator]
-    })
-}
-
-fn fallow_output_payload_schema(definitions: &[&str]) -> Value {
-    if definitions.len() == 1 {
-        serde_json::json!({ "$ref": format!("#/definitions/{}", definitions[0]) })
-    } else {
-        serde_json::json!({
-            "oneOf": definitions
-                .iter()
-                .map(|definition| serde_json::json!({ "$ref": format!("#/definitions/{definition}") }))
-                .collect::<Vec<_>>()
-        })
-    }
-}
-
-fn fallow_output_kind_list() -> String {
-    FALLOW_OUTPUT_VARIANTS
-        .iter()
-        .map(|(kind, _, _)| format!("`{kind}`"))
-        .collect::<Vec<_>>()
-        .join(", ")
+    root_variants::add_kind_properties(definitions)
 }
 
 /// Drive the document-root `oneOf` from the typed `FallowOutput` enum.
@@ -1551,9 +1349,11 @@ fn rewrite_document_root_one_of(document: &mut Value) -> Result<(), String> {
              discriminated by checking whether the document root is an array. \
              `ErrorOutput` is the `--format json` failure document, emitted on \
              stdout with a non-zero exit; it carries no `kind` and is \
-             discriminated by the `error: true` field. A `--lean` document \
+             discriminated by the `error: true` field. `InfoOutput` is the \
+             document of `--help` and `--version` with `--format json`; its \
+             `kind` is `help` or `version`. A `--lean` document \
              is not a root branch: it validates against `LeanOutput`.",
-            fallow_output_kind_list()
+            root_variants::fallow_output_kind_list()
         )),
     );
 
@@ -1582,7 +1382,7 @@ fn augment_finding_definition(
             serde_json::json!({
                 "type": "array",
                 "items": { "$ref": augmentation.actions_item_ref },
-                "description": "Suggested actions to resolve this issue."
+                "description": "Suggested actions to resolve this finding."
             }),
         );
     }
@@ -1656,1076 +1456,5 @@ fn normalize_schema(value: &mut Value) {
 }
 
 #[cfg(test)]
-mod drift_tests {
-    //! Drift gate for the Rust → `docs/output-schema.json` chain.
-    //!
-    //! The drift gate compares normalized derived schemas to the committed file.
-
-    use super::*;
-
-    const BACKWARDS_COMPATIBILITY_DOC: &str =
-        include_str!("../../../../docs/backwards-compatibility.md");
-
-    /// The MCP server serves the committed snapshot schema without the
-    /// `schema` feature, so the committed copy must equal the derive. The
-    /// serialized forms are compared, because `Value` equality ignores key order.
-    #[test]
-    fn committed_similar_code_snapshot_schema_matches_the_derive() {
-        assert_eq!(
-            fallow_api::schemas::similar_code_snapshot_schema().to_string(),
-            fallow_output::SimilarCodeCandidateSnapshot::json_schema().to_string(),
-            "crates/api/similar-code-snapshot-schema.json is stale. Regenerate it with \
-             `npm run generate:contracts`."
-        );
-    }
-
-    /// Recursively normalize a JSON value for drift comparison.
-    fn canonicalize(mut value: Value) -> Value {
-        normalize_one(&mut value);
-        value
-    }
-
-    fn normalize_one(value: &mut Value) {
-        match value {
-            Value::Object(map) => {
-                map.remove("description");
-                map.remove("format");
-                map.remove("minimum");
-                map.remove("maximum");
-                map.remove("exclusiveMinimum");
-                map.remove("exclusiveMaximum");
-                if let Some(Value::Array(arr)) = map.get_mut("type") {
-                    arr.retain(|v| v.as_str() != Some("null"));
-                    if arr.len() == 1 {
-                        let only = arr.remove(0);
-                        map.insert("type".to_string(), only);
-                    }
-                }
-                if let Some(Value::Array(all_of)) = map.get("allOf")
-                    && all_of.len() == 1
-                    && let Some(Value::Object(only)) = all_of.first()
-                    && only.len() == 1
-                    && only.contains_key("$ref")
-                {
-                    let reference = only.get("$ref").cloned().unwrap_or(Value::Null);
-                    map.remove("allOf");
-                    map.insert("$ref".to_string(), reference);
-                }
-                if let Some(any_of) = map.remove("anyOf") {
-                    map.insert("oneOf".to_string(), any_of);
-                }
-                if let Some(Value::Array(items)) = map.get_mut("required") {
-                    items.sort_by(|a, b| {
-                        a.as_str()
-                            .unwrap_or_default()
-                            .cmp(b.as_str().unwrap_or_default())
-                    });
-                }
-                if let Some(Value::Array(items)) = map.get_mut("enum") {
-                    items.sort_by(|a, b| {
-                        a.as_str()
-                            .unwrap_or_default()
-                            .cmp(b.as_str().unwrap_or_default())
-                    });
-                }
-                for (key, child) in map.iter_mut() {
-                    if matches!(
-                        key.as_str(),
-                        "properties" | "definitions" | "$defs" | "patternProperties"
-                    ) && let Value::Object(inner) = child
-                    {
-                        for inner_value in inner.values_mut() {
-                            normalize_one(inner_value);
-                        }
-                        continue;
-                    }
-                    normalize_one(child);
-                }
-            }
-            Value::Array(items) => {
-                for item in items {
-                    normalize_one(item);
-                }
-            }
-            _ => {}
-        }
-    }
-
-    fn committed_definitions() -> Map<String, Value> {
-        let document: Value = serde_json::from_str(COMMITTED_SCHEMA)
-            .expect("committed docs/output-schema.json must parse");
-        document
-            .get("definitions")
-            .and_then(Value::as_object)
-            .cloned()
-            .expect("committed docs/output-schema.json must carry `definitions`")
-    }
-
-    /// Build the normalized derived schema map used by the drift checks.
-    fn derived_definitions_for_drift() -> Map<String, Value> {
-        let raw = derived_definitions();
-        let mut out = Map::new();
-        let finding_names: rustc_hash::FxHashSet<&'static str> =
-            finding_definition_names().iter().copied().collect();
-        let in_scope: rustc_hash::FxHashSet<&'static str> =
-            derived_definition_names().iter().copied().collect();
-        for (name, raw_value) in &raw {
-            let mut value = raw_value.clone();
-            normalize_schema(&mut value);
-            if in_scope.contains(name.as_str()) && finding_names.contains(name.as_str()) {
-                augment_finding_definition(&mut value, finding_augmentation(name))
-                    .expect("augment_finding_definition must not fail");
-            }
-            out.insert(name.clone(), value);
-        }
-        augment_audit_wire_definitions(&mut out)
-            .expect("audit wire augmentation must succeed in drift checks");
-        rewrite_fallow_output_definition(&mut out)
-            .expect("FallowOutput postprocess must succeed in drift checks");
-        out
-    }
-
-    /// Ensure every registered name resolves to a derived schema.
-    #[test]
-    fn every_registered_name_resolves_to_a_derived_schema() {
-        let derived = derived_definitions();
-        for name in derived_definition_names() {
-            assert!(
-                derived.contains_key(*name),
-                "no derived schema for `{name}`: either the type lacks `#[cfg_attr(feature = \"schema\", derive(schemars::JsonSchema))]`, or the call to `generator.subschema_for::<{name}>()` is missing in `derived_definitions()`."
-            );
-        }
-    }
-
-    #[test]
-    fn envelope_schema_versions_are_exact_and_independent() {
-        let derived = derived_definitions_for_drift();
-        let expected = [
-            ("AuditSchemaVersion", fallow_output::AUDIT_SCHEMA_VERSION),
-            ("CheckSchemaVersion", fallow_output::CHECK_SCHEMA_VERSION),
-            (
-                "ArchitectureSchemaVersion",
-                fallow_output::ARCHITECTURE_SCHEMA_VERSION,
-            ),
-            (
-                "CombinedSchemaVersion",
-                fallow_output::COMBINED_SCHEMA_VERSION,
-            ),
-            (
-                "FeatureFlagsSchemaVersion",
-                fallow_output::FEATURE_FLAGS_SCHEMA_VERSION,
-            ),
-            ("HealthSchemaVersion", fallow_output::HEALTH_SCHEMA_VERSION),
-            ("DoctorSchemaVersion", fallow_output::DOCTOR_SCHEMA_VERSION),
-            (
-                "ReviewBriefSchemaVersion",
-                fallow_output::REVIEW_BRIEF_SCHEMA_VERSION,
-            ),
-            (
-                "TypeAwareStatusSchemaVersion",
-                fallow_output::TYPE_AWARE_STATUS_SCHEMA_VERSION,
-            ),
-        ];
-
-        for (name, version) in expected {
-            assert_eq!(
-                derived.get(name).and_then(|schema| schema.get("const")),
-                Some(&Value::from(version)),
-                "{name} must pin its owning envelope version"
-            );
-        }
-        assert_eq!(
-            derived
-                .get("DupesSchemaVersion")
-                .and_then(|schema| schema.get("enum")),
-            Some(&serde_json::json!([
-                fallow_output::DUPES_PROGRAMMATIC_SCHEMA_VERSION,
-                fallow_output::DUPES_SCHEMA_VERSION,
-            ])),
-            "DupesSchemaVersion must cover its CLI and programmatic lineages"
-        );
-        let current_string_versions = [
-            ("CoverageAnalyzeSchemaVersion", "3"),
-            ("CrossRepoImpactSchemaVersion", "2"),
-            ("ImpactReportSchemaVersion", "2"),
-            ("SecuritySchemaVersion", "8"),
-        ];
-        for (name, version) in current_string_versions {
-            assert!(
-                derived
-                    .get(name)
-                    .and_then(|schema| schema.get("oneOf"))
-                    .and_then(Value::as_array)
-                    .is_some_and(|variants| variants.iter().any(|variant| {
-                        variant.get("const").and_then(Value::as_str) == Some(version)
-                    })),
-                "{name} must include current version {version}"
-            );
-        }
-        let envelope_refs = [
-            ("AuditOutput", "AuditSchemaVersion"),
-            ("CheckGroupedOutput", "CheckSchemaVersion"),
-            ("CheckOutput", "CheckSchemaVersion"),
-            ("ArchitectureGroupedOutput", "ArchitectureSchemaVersion"),
-            ("ArchitectureOutput", "ArchitectureSchemaVersion"),
-            ("CombinedOutput", "CombinedSchemaVersion"),
-            ("CoverageAnalyzeOutput", "CoverageAnalyzeSchemaVersion"),
-            ("CrossRepoImpactReport", "CrossRepoImpactSchemaVersion"),
-            ("DupesOutput", "DupesSchemaVersion"),
-            ("FeatureFlagsOutput", "FeatureFlagsSchemaVersion"),
-            ("HealthOutput", "HealthSchemaVersion"),
-            ("ImpactReport", "ImpactReportSchemaVersion"),
-            ("ReviewBriefWireOutput", "ReviewBriefSchemaVersion"),
-            ("SecurityOutput", "SecuritySchemaVersion"),
-            ("SecuritySummaryOutput", "SecuritySchemaVersion"),
-            ("DoctorOutput", "DoctorSchemaVersion"),
-            ("TypeAwareStatusOutput", "TypeAwareStatusSchemaVersion"),
-        ];
-        for (envelope, version_type) in envelope_refs {
-            let expected_ref = format!("#/definitions/{version_type}");
-            assert_eq!(
-                derived
-                    .get(envelope)
-                    .and_then(|schema| schema.pointer("/properties/schema_version/$ref"))
-                    .and_then(Value::as_str),
-                Some(expected_ref.as_str()),
-                "{envelope} must reference its owning version type"
-            );
-        }
-        assert!(
-            derived
-                .get("SchemaVersion")
-                .and_then(|schema| schema.get("const"))
-                .is_none(),
-            "the shared SchemaVersion type spans independently versioned envelopes"
-        );
-    }
-
-    /// Each `FallowOutput` variant and the type that it wraps.
-    const REGISTERED_VARIANTS: &[(&str, &str)] = &[
-        ("Audit", "AuditOutput"),
-        ("Explain", "ExplainOutput"),
-        ("Inspect", "InspectOutput"),
-        ("Trace", "TraceOutput"),
-        ("TraceError", "ErrorTrace"),
-        ("ReviewEnvelope", "ReviewEnvelopeOutput"),
-        ("ReviewReconcile", "ReviewReconcileOutput"),
-        ("CoverageSetup", "CoverageSetupOutput"),
-        ("CoverageAnalyze", "CoverageAnalyzeOutput"),
-        ("ListBoundaries", "ListBoundariesOutput"),
-        ("Workspaces", "WorkspacesOutput"),
-        ("Health", "HealthOutput"),
-        ("Dupes", "DupesOutput"),
-        ("CheckGrouped", "CheckGroupedOutput"),
-        ("ArchitectureGrouped", "ArchitectureGroupedOutput"),
-        ("Impact", "ImpactOutput"),
-        ("ImpactCrossRepo", "CrossRepoImpactReport"),
-        ("Security", "SecurityOutput"),
-        ("SecuritySummary", "SecuritySummaryOutput"),
-        ("SecuritySurvivors", "SecuritySurvivorsOutput"),
-        ("SecurityBlindSpots", "SecurityBlindSpotsOutput"),
-        ("Check", "CheckOutput"),
-        ("Architecture", "ArchitectureOutput"),
-        ("Combined", "CombinedOutput"),
-        ("FeatureFlags", "FeatureFlagsOutput"),
-        ("AuditBrief", "ReviewBriefWireOutput"),
-        ("DecisionSurface", "DecisionSurfaceOutput"),
-        ("WalkthroughGuide", "WalkthroughGuide"),
-        ("WalkthroughValidation", "WalkthroughValidation"),
-        ("SuppressionInventory", "SuppressionInventoryOutput"),
-        ("Doctor", "DoctorOutput"),
-        ("TypeAwareStatus", "TypeAwareStatusOutput"),
-        ("SimilarCode", "SimilarCodeOutput"),
-        ("SimilarCodeInspect", "SimilarCodeInspectOutput"),
-        ("SimilarCodeReview", "SimilarCodeReviewOutput"),
-        ("SimilarCodeStatus", "SimilarCodeStatusOutput"),
-        ("SimilarCodeCacheClear", "SimilarCodeCacheClearOutput"),
-        ("Mutation", "MutationReport"),
-        ("MutationPlan", "MutationPlanOutput"),
-        ("MutationInspect", "MutationInspectOutput"),
-        ("MutationTasks", "MutationTasksOutput"),
-    ];
-
-    #[expect(
-        dead_code,
-        reason = "compile-time exhaustiveness guard for the REGISTERED_VARIANTS list; never called at runtime"
-    )]
-    fn variant_count_is_locked(value: &FallowOutput) -> &'static str {
-        match value {
-            FallowOutput::Audit(_) => "Audit",
-            FallowOutput::Explain(_) => "Explain",
-            FallowOutput::Inspect(_) => "Inspect",
-            FallowOutput::Trace(_) => "Trace",
-            FallowOutput::TraceError(_) => "TraceError",
-            FallowOutput::ReviewEnvelope(_) => "ReviewEnvelope",
-            FallowOutput::ReviewReconcile(_) => "ReviewReconcile",
-            FallowOutput::CoverageSetup(_) => "CoverageSetup",
-            FallowOutput::CoverageAnalyze(_) => "CoverageAnalyze",
-            FallowOutput::ListBoundaries(_) => "ListBoundaries",
-            FallowOutput::Workspaces(_) => "Workspaces",
-            FallowOutput::Health(_) => "Health",
-            FallowOutput::Dupes(_) => "Dupes",
-            FallowOutput::CheckGrouped(_) => "CheckGrouped",
-            FallowOutput::ArchitectureGrouped(_) => "ArchitectureGrouped",
-            FallowOutput::Impact(_) => "Impact",
-            FallowOutput::ImpactCrossRepo(_) => "ImpactCrossRepo",
-            FallowOutput::SecuritySummary(_) => "SecuritySummary",
-            FallowOutput::Security(_) => "Security",
-            FallowOutput::SecuritySurvivors(_) => "SecuritySurvivors",
-            FallowOutput::SecurityBlindSpots(_) => "SecurityBlindSpots",
-            FallowOutput::Check(_) => "Check",
-            FallowOutput::Architecture(_) => "Architecture",
-            FallowOutput::Combined(_) => "Combined",
-            FallowOutput::FeatureFlags(_) => "FeatureFlags",
-            FallowOutput::AuditBrief(_) => "AuditBrief",
-            FallowOutput::DecisionSurface(_) => "DecisionSurface",
-            FallowOutput::WalkthroughGuide(_) => "WalkthroughGuide",
-            FallowOutput::WalkthroughValidation(_) => "WalkthroughValidation",
-            FallowOutput::SuppressionInventory(_) => "SuppressionInventory",
-            FallowOutput::Doctor(_) => "Doctor",
-            FallowOutput::TypeAwareStatus(_) => "TypeAwareStatus",
-            FallowOutput::SimilarCode(_) => "SimilarCode",
-            FallowOutput::SimilarCodeInspect(_) => "SimilarCodeInspect",
-            FallowOutput::SimilarCodeReview(_) => "SimilarCodeReview",
-            FallowOutput::SimilarCodeStatus(_) => "SimilarCodeStatus",
-            FallowOutput::SimilarCodeCacheClear(_) => "SimilarCodeCacheClear",
-            FallowOutput::Mutation(_) => "Mutation",
-            FallowOutput::MutationPlan(_) => "MutationPlan",
-            FallowOutput::MutationInspect(_) => "MutationInspect",
-            FallowOutput::MutationTasks(_) => "MutationTasks",
-        }
-    }
-
-    /// Ensure every `FallowOutput` variant stays registered.
-    #[test]
-    fn every_fallow_output_variant_is_registered_in_derived_definitions() {
-        let derived = derived_definitions();
-        let mut missing: Vec<String> = Vec::new();
-        for (variant, inner) in REGISTERED_VARIANTS {
-            if !derived.contains_key(*inner) {
-                missing.push(format!(
-                    "variant `FallowOutput::{variant}({inner})` produces an inline schema in the root `oneOf` because `{inner}` is not registered in `derived_definitions()`. Add `let _ = generator.subschema_for::<{inner}>();` (or include it via `register_per_command_envelope_definitions` / `register_list_boundaries_definitions`)."
-                ));
-            }
-        }
-        assert!(
-            missing.is_empty(),
-            "{} `FallowOutput` variant(s) missing registration:\n\n{}",
-            missing.len(),
-            missing.join("\n\n"),
-        );
-    }
-
-    /// Ensure every finding type is registered before augmentation runs.
-    #[test]
-    fn finding_names_are_subset_of_registered_names() {
-        let registered: rustc_hash::FxHashSet<&'static str> =
-            derived_definition_names().iter().copied().collect();
-        for name in finding_definition_names() {
-            assert!(
-                registered.contains(name),
-                "finding type `{name}` is augmented with `actions`/`introduced` but never registered as a derived definition. Add it to `derived_definition_names()` (and the corresponding `subschema_for::<{name}>()` call) before listing it as a finding."
-            );
-        }
-    }
-
-    /// Collect every `kind` constant that the derived `FallowOutput` enum
-    /// schema declares, before the `oneOf` rewrite replaces it with the
-    /// `FALLOW_OUTPUT_VARIANTS` table.
-    fn derived_fallow_output_kinds() -> std::collections::BTreeSet<String> {
-        fn collect(value: &Value, out: &mut std::collections::BTreeSet<String>) {
-            match value {
-                Value::Object(map) => {
-                    if let Some(kind) = map
-                        .get("properties")
-                        .and_then(|properties| properties.get("kind"))
-                    {
-                        if let Some(name) = kind.get("const").and_then(Value::as_str) {
-                            out.insert(name.to_string());
-                        }
-                        for name in kind
-                            .get("enum")
-                            .and_then(Value::as_array)
-                            .into_iter()
-                            .flatten()
-                            .filter_map(Value::as_str)
-                        {
-                            out.insert(name.to_string());
-                        }
-                    }
-                    for child in map.values() {
-                        collect(child, out);
-                    }
-                }
-                Value::Array(items) => {
-                    for item in items {
-                        collect(item, out);
-                    }
-                }
-                _ => {}
-            }
-        }
-        let derived = derived_definitions();
-        let output = derived
-            .get("FallowOutput")
-            .expect("derived FallowOutput schema");
-        let mut kinds = std::collections::BTreeSet::new();
-        collect(output, &mut kinds);
-        kinds
-    }
-
-    /// The typed root enum and the schema kind table must name the same set of
-    /// kinds. A variant without a table row emits a kind that the published
-    /// schema rejects; a table row without a variant documents a kind that no
-    /// typed root can produce.
-    #[test]
-    fn fallow_output_tags_match_the_kind_table() {
-        let enum_kinds = derived_fallow_output_kinds();
-        let table_kinds: std::collections::BTreeSet<String> = FALLOW_OUTPUT_VARIANTS
-            .iter()
-            .map(|(kind, _, _)| (*kind).to_string())
-            .collect();
-        assert!(
-            !enum_kinds.is_empty(),
-            "the derived FallowOutput schema declares no kind constants"
-        );
-        let only_enum: Vec<_> = enum_kinds.difference(&table_kinds).collect();
-        let only_table: Vec<_> = table_kinds.difference(&enum_kinds).collect();
-        assert!(
-            only_enum.is_empty() && only_table.is_empty(),
-            "FallowOutput variants and FALLOW_OUTPUT_VARIANTS disagree.\n  \
-             only in the enum: {only_enum:?}\n  only in the table: {only_table:?}"
-        );
-    }
-
-    /// Every analysis command kind, flat and grouped, is a branch of the
-    /// published root schema.
-    #[test]
-    fn every_command_envelope_kind_is_a_schema_kind() {
-        let table: std::collections::BTreeSet<&str> = FALLOW_OUTPUT_VARIANTS
-            .iter()
-            .map(|(kind, _, _)| *kind)
-            .collect();
-        for row in fallow_types::command_surfaces::COMMAND_ENVELOPES {
-            for kind in std::iter::once(row.kind).chain(row.grouped_kind) {
-                assert!(
-                    table.contains(kind),
-                    "`fallow {}` writes kind `{kind}`, which FALLOW_OUTPUT_VARIANTS lacks",
-                    row.command
-                );
-            }
-        }
-    }
-
-    /// `fallow architecture` serializes the dead-code structs, so its schema
-    /// definitions must keep the dead-code body: the same properties, the same
-    /// required list, and the same property schemas except `schema_version`.
-    #[test]
-    fn architecture_envelopes_share_the_dead_code_body() {
-        let derived = derived_definitions_for_drift();
-        for (architecture, dead_code, _, _) in ARCHITECTURE_ENVELOPE_DEFINITIONS {
-            let architecture_schema = derived
-                .get(*architecture)
-                .unwrap_or_else(|| panic!("missing derived {architecture}"));
-            let description = architecture_schema
-                .get("description")
-                .and_then(Value::as_str)
-                .unwrap_or_default();
-            assert!(
-                description.contains("`fallow architecture")
-                    && !description.contains("dead-code --"),
-                "{architecture} must describe the architecture command, not dead-code: {description}"
-            );
-            let dead_code_schema = derived
-                .get(*dead_code)
-                .unwrap_or_else(|| panic!("missing derived {dead_code}"));
-            assert_eq!(
-                architecture_schema.get("required"),
-                dead_code_schema.get("required"),
-                "{architecture} and {dead_code} must require the same fields"
-            );
-            let architecture_properties = architecture_schema
-                .get("properties")
-                .and_then(Value::as_object)
-                .expect("architecture properties");
-            let dead_code_properties = dead_code_schema
-                .get("properties")
-                .and_then(Value::as_object)
-                .expect("dead-code properties");
-            let architecture_keys: Vec<&String> = architecture_properties.keys().collect();
-            let dead_code_keys: Vec<&String> = dead_code_properties.keys().collect();
-            assert_eq!(
-                architecture_keys, dead_code_keys,
-                "{architecture} and {dead_code} must have the same properties"
-            );
-            for (name, schema) in dead_code_properties {
-                if name == "schema_version" {
-                    assert_eq!(
-                        architecture_properties[name]
-                            .get("$ref")
-                            .and_then(Value::as_str),
-                        Some("#/definitions/ArchitectureSchemaVersion"),
-                        "{architecture}.schema_version must reference its own version"
-                    );
-                    continue;
-                }
-                assert_eq!(
-                    &architecture_properties[name], schema,
-                    "{architecture}.{name} must equal {dead_code}.{name}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn backwards_compatibility_kind_list_matches_output_schema() {
-        let document: Value = serde_json::from_str(COMMITTED_SCHEMA)
-            .expect("committed docs/output-schema.json must parse");
-        let schema_kinds = fallow_output_kind_values_from_schema(&document);
-        let docs_kinds = documented_fallow_output_kind_values(BACKWARDS_COMPATIBILITY_DOC);
-        assert_eq!(
-            docs_kinds, schema_kinds,
-            "docs/backwards-compatibility.md factual `kind` list must match docs/output-schema.json. Update the marked list from the schema manifest instead of editing protocol prose by hand."
-        );
-    }
-
-    /// Verify augmentation adds the expected `actions` / `introduced` fields.
-    #[test]
-    fn augmentation_attaches_actions_and_introduced_to_each_finding() {
-        let derived = derived_definitions_for_drift();
-        for name in finding_definition_names() {
-            let entry = derived
-                .get(*name)
-                .unwrap_or_else(|| panic!("finding `{name}` missing from derived"));
-            let properties = entry
-                .get("properties")
-                .and_then(Value::as_object)
-                .unwrap_or_else(|| panic!("finding `{name}` missing properties"));
-            assert!(
-                properties.contains_key("actions"),
-                "finding `{name}` was not augmented with `actions`",
-            );
-            let aug = finding_augmentation(name);
-            if aug.include_introduced {
-                assert!(
-                    properties.contains_key("introduced"),
-                    "finding `{name}` was not augmented with `introduced` (audit-aware finding)",
-                );
-            } else {
-                assert!(
-                    !properties.contains_key("introduced"),
-                    "finding `{name}` carries `introduced` but `finding_augmentation` opted out",
-                );
-            }
-        }
-    }
-
-    /// Verify derived and committed property/required sets stay in sync.
-    #[test]
-    fn committed_definitions_match_derived_property_keys() {
-        let committed = committed_definitions();
-        let derived = derived_definitions_for_drift();
-        const AUGMENTATION_KEYS: &[&str] = &["actions", "introduced"];
-
-        let mut failures: Vec<String> = Vec::new();
-        for name in derived.keys() {
-            let Some(committed_entry) = committed.get(name) else {
-                failures.push(format!(
-                    "definition `{name}` is missing from `docs/output-schema.json`. Add a stub entry to `definitions` (the drift test only compares; it does not insert)."
-                ));
-                continue;
-            };
-            let derived_entry = derived
-                .get(name)
-                .expect("iterating derived's own keys; entry must exist");
-
-            let committed_props = committed_entry.get("properties").and_then(Value::as_object);
-            let derived_props = derived_entry.get("properties").and_then(Value::as_object);
-
-            if let (Some(committed_props), Some(derived_props)) = (committed_props, derived_props) {
-                for key in derived_props.keys() {
-                    if !committed_props.contains_key(key) {
-                        failures.push(format!(
-                            "drift on `{name}`: property `{key}` is in the Rust struct (derived schema) but missing from `docs/output-schema.json`"
-                        ));
-                    }
-                }
-                for key in committed_props.keys() {
-                    if !derived_props.contains_key(key)
-                        && !AUGMENTATION_KEYS.contains(&key.as_str())
-                    {
-                        failures.push(format!(
-                            "drift on `{name}`: property `{key}` is in `docs/output-schema.json` but missing from the Rust struct (derived schema)"
-                        ));
-                    }
-                }
-            }
-
-            let committed_required: rustc_hash::FxHashSet<String> = committed_entry
-                .get("required")
-                .and_then(Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|v| v.as_str().map(String::from))
-                        .collect()
-                })
-                .unwrap_or_default();
-            let derived_required: rustc_hash::FxHashSet<String> = derived_entry
-                .get("required")
-                .and_then(Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|v| v.as_str().map(String::from))
-                        .collect()
-                })
-                .unwrap_or_default();
-            for key in &derived_required {
-                if !committed_required.contains(key) {
-                    failures.push(format!(
-                        "drift on `{name}`: property `{key}` is required by the Rust struct but optional in `docs/output-schema.json`"
-                    ));
-                }
-            }
-            for key in &committed_required {
-                if !derived_required.contains(key) && !AUGMENTATION_KEYS.contains(&key.as_str()) {
-                    failures.push(format!(
-                        "drift on `{name}`: property `{key}` is required by `docs/output-schema.json` but optional in the Rust struct"
-                    ));
-                }
-            }
-        }
-        assert!(
-            failures.is_empty(),
-            "schema drift detected ({} issue{}):\n\n  - {}\n\nRegenerate the in-scope `definitions` blocks with:\n    cargo run -p fallow-cli --features schema-emit --bin fallow-schema-emit > /tmp/emitted-schema.json\nthen reconcile the relevant entries in `docs/output-schema.json` against the derived shape, or update the Rust source if the schema change was the intended source of truth.",
-            failures.len(),
-            if failures.len() == 1 { "" } else { "s" },
-            failures.join("\n  - "),
-        );
-    }
-
-    /// Verify property-level `$ref` targets stay aligned.
-    #[test]
-    fn committed_property_refs_match_derived_property_refs() {
-        let committed = committed_definitions();
-        let derived = derived_definitions_for_drift();
-        let mut failures: Vec<String> = Vec::new();
-
-        for name in derived.keys() {
-            let Some(committed_entry) = committed.get(name) else {
-                continue;
-            };
-            let Some(derived_entry) = derived.get(name) else {
-                continue;
-            };
-
-            let committed_props = committed_entry.get("properties").and_then(Value::as_object);
-            let derived_props = derived_entry.get("properties").and_then(Value::as_object);
-
-            if let (Some(committed_props), Some(derived_props)) = (committed_props, derived_props) {
-                for (key, derived_value) in derived_props {
-                    let Some(committed_value) = committed_props.get(key) else {
-                        continue;
-                    };
-                    let derived_ref = canonical_ref(derived_value);
-                    let committed_ref = canonical_ref(committed_value);
-                    if let (Some(dref), Some(cref)) = (&derived_ref, &committed_ref)
-                        && dref != cref
-                    {
-                        failures.push(format!(
-                            "drift on `{name}.{key}`: derived schema points at `{dref}` but committed schema points at `{cref}`"
-                        ));
-                    }
-                }
-            }
-        }
-
-        assert!(
-            failures.is_empty(),
-            "schema `$ref` drift detected ({} issue{}):\n\n  - {}\n\nThe wire format produced by the Rust source disagrees with the type the committed schema documents. Either update `docs/output-schema.json` to point at the type the wire actually emits, or change the runtime to produce the documented shape.",
-            failures.len(),
-            if failures.len() == 1 { "" } else { "s" },
-            failures.join("\n  - "),
-        );
-    }
-
-    /// Extract the canonical `$ref` target from a property value.
-    fn canonical_ref(value: &Value) -> Option<String> {
-        let mut canonical = value.clone();
-        normalize_one(&mut canonical);
-        if let Some(Value::String(s)) = canonical.get("$ref") {
-            return Some(s.clone());
-        }
-        if let Some(Value::Array(arr)) = canonical.get("oneOf") {
-            for variant in arr {
-                if let Some(Value::String(s)) = variant.get("$ref") {
-                    return Some(s.clone());
-                }
-            }
-        }
-        None
-    }
-
-    /// Verify every emitted `$ref` resolves in the merged schema.
-    #[test]
-    fn emitted_schema_has_no_dangling_refs() {
-        let derived = derived_definitions();
-        let document =
-            merge_with_committed(&derived).expect("merge must succeed on committed schema");
-
-        let mut defined: rustc_hash::FxHashSet<String> = rustc_hash::FxHashSet::default();
-        if let Some(map) = document.get("definitions").and_then(Value::as_object) {
-            for key in map.keys() {
-                defined.insert(key.clone());
-            }
-        }
-
-        let mut refs: rustc_hash::FxHashSet<String> = rustc_hash::FxHashSet::default();
-        fn collect_refs(node: &Value, out: &mut rustc_hash::FxHashSet<String>) {
-            match node {
-                Value::Object(map) => {
-                    if let Some(Value::String(reference)) = map.get("$ref")
-                        && let Some(name) = reference.strip_prefix("#/definitions/")
-                    {
-                        out.insert(name.to_string());
-                    }
-                    for child in map.values() {
-                        collect_refs(child, out);
-                    }
-                }
-                Value::Array(items) => {
-                    for child in items {
-                        collect_refs(child, out);
-                    }
-                }
-                _ => {}
-            }
-        }
-        collect_refs(&document, &mut refs);
-
-        let mut missing: Vec<String> = refs.difference(&defined).cloned().collect();
-        missing.sort();
-        assert!(
-            missing.is_empty(),
-            "emitted schema has {} dangling `$ref` target{}: {}\n\n\
-             A regenerated `docs/output-schema.json` with dangling refs is invalid; \
-             every referenced name must appear under `definitions`. If schemars \
-             produced a transitive helper definition, ensure `merge_with_committed` \
-             inserts every entry from the derived map (not just names in \
-             `derived_definition_names()`).",
-            missing.len(),
-            if missing.len() == 1 { "" } else { "s" },
-            missing.join(", "),
-        );
-    }
-
-    /// Verify the canonicalized committed schema matches the derived schema.
-    #[test]
-    fn committed_definitions_match_derived_structurally() {
-        let committed = committed_definitions();
-        let derived = derived_definitions_for_drift();
-        let mut failures: Vec<String> = Vec::new();
-        for (name, derived_value) in &derived {
-            let Some(committed_value) = committed.get(name) else {
-                failures.push(format!(
-                    "definition `{name}` is missing from `docs/output-schema.json`."
-                ));
-                continue;
-            };
-            let derived_entry = canonicalize(derived_value.clone());
-            let committed_entry = canonicalize(committed_value.clone());
-            if committed_entry != derived_entry {
-                let committed_pretty = serde_json::to_string_pretty(&committed_entry)
-                    .unwrap_or_else(|_| "<unprintable>".to_string());
-                let derived_pretty = serde_json::to_string_pretty(&derived_entry)
-                    .unwrap_or_else(|_| "<unprintable>".to_string());
-                failures.push(format!(
-                    "drift on `{name}`:\n--- committed (canonicalized) ---\n{committed_pretty}\n--- derived (canonicalized) ---\n{derived_pretty}"
-                ));
-            }
-        }
-        const HAND_MAINTAINED_ALLOW_LIST: &[(&str, &str)] = &[];
-        let allow_list: rustc_hash::FxHashSet<&'static str> = HAND_MAINTAINED_ALLOW_LIST
-            .iter()
-            .map(|(name, _)| *name)
-            .collect();
-        for name in committed.keys() {
-            if !derived.contains_key(name) && !allow_list.contains(name.as_str()) {
-                failures.push(format!(
-                    "orphan in `docs/output-schema.json`: definition `{name}` is not produced by `derived_definitions()`. Either register the type via `subschema_for::<{name}>()` in `derived_definitions`, or delete the stale entry. (If the entry is hand-maintained pending another #384 item, add it to `HAND_MAINTAINED_ALLOW_LIST` with a reason linking the issue.)"
-                ));
-            }
-        }
-        assert!(
-            failures.is_empty(),
-            "{} structural drift issue{}:\n\n{}",
-            failures.len(),
-            if failures.len() == 1 { "" } else { "s" },
-            failures.join("\n\n"),
-        );
-    }
-
-    /// Regression for issue #394: property names like `format` must survive normalization.
-    #[test]
-    fn normalize_schema_preserves_property_named_format() {
-        let mut value = serde_json::json!({
-            "type": "object",
-            "properties": {
-                "format": { "$ref": "#/definitions/SomeEnum" },
-                "minimum": { "type": "integer" },
-                "default": { "type": "string" },
-                "regular": { "type": "string", "format": "uri" }
-            },
-            "required": ["format", "minimum", "default", "regular"]
-        });
-        super::normalize_schema(&mut value);
-        let properties = value
-            .get("properties")
-            .and_then(Value::as_object)
-            .expect("properties stays an object");
-        assert!(
-            properties.contains_key("format"),
-            "property `format` must survive normalize_schema (issue #394)"
-        );
-        assert!(
-            properties.contains_key("minimum"),
-            "property `minimum` must survive normalize_schema"
-        );
-        assert!(
-            properties.contains_key("default"),
-            "property `default` must survive normalize_schema"
-        );
-        let regular = properties
-            .get("regular")
-            .and_then(Value::as_object)
-            .expect("`regular` stays an object");
-        assert!(
-            !regular.contains_key("format"),
-            "schemars `format` keyword inside a property's schema is still stripped"
-        );
-    }
-
-    /// Mirror the `format`-property regression on the drift-test side.
-    #[test]
-    fn normalize_one_preserves_property_named_format() {
-        let mut value = serde_json::json!({
-            "type": "object",
-            "properties": {
-                "format": { "$ref": "#/definitions/SomeEnum" },
-                "minimum": { "type": "integer" },
-                "regular": { "type": "string", "format": "uri" }
-            },
-            "required": ["format", "minimum", "regular"]
-        });
-        normalize_one(&mut value);
-        let properties = value
-            .get("properties")
-            .and_then(Value::as_object)
-            .expect("properties stays an object");
-        assert!(
-            properties.contains_key("format"),
-            "property `format` must survive normalize_one"
-        );
-        assert!(
-            properties.contains_key("minimum"),
-            "property `minimum` must survive normalize_one"
-        );
-        let regular = properties
-            .get("regular")
-            .and_then(Value::as_object)
-            .expect("`regular` stays an object");
-        assert!(
-            !regular.contains_key("format"),
-            "schemars `format` keyword inside a property's schema is still stripped"
-        );
-    }
-
-    /// Ensure hand-maintained root envelopes remain referenced from the root union.
-    #[test]
-    fn hand_maintained_root_envelopes_appear_in_root_one_of() {
-        let document: Value = serde_json::from_str(COMMITTED_SCHEMA)
-            .expect("committed docs/output-schema.json must parse");
-        let one_of = document
-            .get("oneOf")
-            .and_then(Value::as_array)
-            .expect("committed schema must carry a root-level `oneOf`");
-
-        let mut refs: rustc_hash::FxHashSet<String> = rustc_hash::FxHashSet::default();
-        for entry in one_of {
-            if let Some(reference) = entry.get("$ref").and_then(Value::as_str)
-                && let Some(name) = reference.strip_prefix("#/definitions/")
-            {
-                refs.insert(name.to_string());
-            }
-        }
-
-        for name in HAND_MAINTAINED_ROOT_ENVELOPES {
-            assert!(
-                refs.contains(*name),
-                "hand-maintained root envelope `{name}` is registered in \
-                 `HAND_MAINTAINED_ROOT_ENVELOPES` but is not referenced from \
-                 the document-root `oneOf`. Either (a) re-add the entry to \
-                 the rewritten `oneOf` in `rewrite_document_root_one_of`, \
-                 or (b) remove it from `HAND_MAINTAINED_ROOT_ENVELOPES` \
-                 because the migration to a typed `FallowOutput` variant \
-                 has landed. Root `oneOf` refs today: {:?}",
-                refs.iter().collect::<Vec<_>>(),
-            );
-        }
-    }
-
-    /// Ensure the root union keeps `FallowOutput` and `CodeClimateOutput`.
-    #[test]
-    fn root_one_of_carries_fallow_output_and_codeclimate() {
-        let document: Value = serde_json::from_str(COMMITTED_SCHEMA)
-            .expect("committed docs/output-schema.json must parse");
-        let one_of = document
-            .get("oneOf")
-            .and_then(Value::as_array)
-            .expect("committed schema must carry a root-level `oneOf`");
-
-        let mut refs: rustc_hash::FxHashSet<String> = rustc_hash::FxHashSet::default();
-        for entry in one_of {
-            if let Some(reference) = entry.get("$ref").and_then(Value::as_str)
-                && let Some(name) = reference.strip_prefix("#/definitions/")
-            {
-                refs.insert(name.to_string());
-            }
-        }
-
-        assert!(
-            refs.contains("FallowOutput"),
-            "document-root `oneOf` must reference `#/definitions/FallowOutput`; \
-             found refs: {:?}",
-            refs.iter().collect::<Vec<_>>(),
-        );
-        assert!(
-            refs.contains("CodeClimateOutput"),
-            "document-root `oneOf` must reference `#/definitions/CodeClimateOutput` \
-             as a sibling root branch (the bare-array spec form); found refs: {:?}",
-            refs.iter().collect::<Vec<_>>(),
-        );
-    }
-
-    fn fallow_output_kind_values_from_schema(document: &Value) -> Vec<String> {
-        document
-            .pointer("/definitions/FallowOutput/oneOf")
-            .and_then(Value::as_array)
-            .expect("FallowOutput must expose oneOf variants")
-            .iter()
-            .map(|variant| {
-                variant
-                    .pointer("/allOf/1/properties/kind/const")
-                    .and_then(Value::as_str)
-                    .expect("FallowOutput variant must carry a kind const")
-                    .to_string()
-            })
-            .collect()
-    }
-
-    fn documented_fallow_output_kind_values(doc: &str) -> Vec<String> {
-        let start = "<!-- fallow-output-kind-list:start -->";
-        let end = "<!-- fallow-output-kind-list:end -->";
-        let section = doc
-            .split_once(start)
-            .and_then(|(_, rest)| rest.split_once(end).map(|(section, _)| section))
-            .expect("backwards compatibility doc must contain fallow output kind markers");
-        section
-            .split('`')
-            .enumerate()
-            .filter_map(|(index, value)| {
-                if index % 2 == 1 {
-                    Some(value.to_string())
-                } else {
-                    None
-                }
-            })
-            .collect()
-    }
-
-    #[test]
-    fn fallow_output_kind_variants_use_draft07_all_of_refs() {
-        let document: Value = serde_json::from_str(COMMITTED_SCHEMA)
-            .expect("committed docs/output-schema.json must parse");
-        let variants = document
-            .pointer("/definitions/FallowOutput/oneOf")
-            .and_then(Value::as_array)
-            .expect("FallowOutput must expose oneOf variants");
-
-        for variant in variants {
-            assert!(
-                variant.get("$ref").is_none(),
-                "FallowOutput variant must not use `$ref` siblings; draft-07 validators ignore sibling constraints: {variant}"
-            );
-
-            let all_of = variant
-                .get("allOf")
-                .and_then(Value::as_array)
-                .expect("FallowOutput variant must use allOf to combine the payload ref with the root kind discriminator");
-            assert_eq!(
-                all_of.len(),
-                2,
-                "FallowOutput variant allOf should contain exactly payload ref + kind discriminator"
-            );
-            let payload_branch = &all_of[0];
-            let has_payload_ref = payload_branch.get("$ref").is_some()
-                || payload_branch
-                    .get("oneOf")
-                    .and_then(Value::as_array)
-                    .is_some_and(|branches| {
-                        !branches.is_empty()
-                            && branches.iter().all(|branch| branch.get("$ref").is_some())
-                    });
-            assert!(
-                has_payload_ref,
-                "first allOf branch should be a payload ref or a oneOf of payload refs: {variant}"
-            );
-            assert!(
-                all_of[1]
-                    .pointer("/properties/kind/const")
-                    .and_then(Value::as_str)
-                    .is_some(),
-                "second allOf branch should require a literal kind discriminator: {variant}"
-            );
-        }
-    }
-
-    #[test]
-    fn security_kind_accepts_full_and_summary_payloads() {
-        let document: Value = serde_json::from_str(COMMITTED_SCHEMA)
-            .expect("committed docs/output-schema.json must parse");
-        let variants = document
-            .pointer("/definitions/FallowOutput/oneOf")
-            .and_then(Value::as_array)
-            .expect("FallowOutput must expose oneOf variants");
-        let security_variant = variants
-            .iter()
-            .find(|variant| {
-                variant
-                    .pointer("/allOf/1/properties/kind/const")
-                    .and_then(Value::as_str)
-                    == Some("security")
-            })
-            .expect("FallowOutput must include the security kind variant");
-        let payload_refs: Vec<&str> = security_variant
-            .pointer("/allOf/0/oneOf")
-            .and_then(Value::as_array)
-            .expect("security kind payload must be a oneOf")
-            .iter()
-            .map(|branch| {
-                branch
-                    .get("$ref")
-                    .and_then(Value::as_str)
-                    .expect("security payload branch must be a ref")
-            })
-            .collect();
-
-        assert!(
-            payload_refs.contains(&"#/definitions/SecurityOutput"),
-            "security kind must accept full security output"
-        );
-        assert!(
-            payload_refs.contains(&"#/definitions/SecuritySummaryOutput"),
-            "security kind must accept summary security output"
-        );
-    }
-}
+#[path = "schema_emit_parts/drift_tests.rs"]
+mod drift_tests;

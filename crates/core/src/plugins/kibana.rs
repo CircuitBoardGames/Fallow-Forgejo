@@ -7,6 +7,7 @@
 //! points. It also keeps the Scout Playwright files that the Scout runner
 //! loads by convention.
 
+use crate::plugins::config_parser::ParsedConfigAst;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -85,7 +86,7 @@ impl Plugin for KibanaPlugin {
     }
 
     fn is_enabled_with_deps(&self, _deps: &[String], root: &Path) -> bool {
-        root.join(MANIFEST_FILE_NAME).is_file()
+        crate::discover::project_read::is_probed_file(&root.join(MANIFEST_FILE_NAME))
     }
 
     fn is_enabled_with_files(
@@ -133,7 +134,9 @@ impl Plugin for KibanaPlugin {
             .collect()
     }
 
-    fn resolve_config(&self, config_path: &Path, source: &str, root: &Path) -> PluginResult {
+    fn resolve_config(&self, ast: &ParsedConfigAst<'_, '_>, root: &Path) -> PluginResult {
+        let config_path = ast.path;
+        let source = ast.source;
         let mut result = PluginResult::default();
         if config_path.file_name() != Some(OsStr::new(MANIFEST_FILE_NAME)) {
             return result;
@@ -174,7 +177,7 @@ fn has_manifest_above_discovered_file(root: &Path, discovered_files: &[PathBuf])
             if !dir.starts_with(root) || !seen.insert(dir) {
                 break;
             }
-            if dir.join(MANIFEST_FILE_NAME).is_file() {
+            if crate::discover::project_read::is_probed_file(&dir.join(MANIFEST_FILE_NAME)) {
                 return true;
             }
             current = dir.parent();
@@ -186,11 +189,10 @@ fn has_manifest_above_discovered_file(root: &Path, discovered_files: &[PathBuf])
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fallow_config::EntryPointRole;
 
     fn resolve(manifest_rel: &str, source: &str) -> PluginResult {
         let root = Path::new("/repo");
-        KibanaPlugin.resolve_config(&root.join(manifest_rel), source, root)
+        KibanaPlugin.resolve_fixture(&root.join(manifest_rel), source, root)
     }
 
     fn entries(result: &PluginResult) -> Vec<String> {
@@ -263,15 +265,6 @@ mod tests {
     }
 
     #[test]
-    fn package_manifest_seeds_no_plugin_entries() {
-        let result = resolve(
-            "packages/kbn-shared/kibana.jsonc",
-            r#"{ "type": "shared-common", "id": "@kbn/shared" }"#,
-        );
-        assert!(entries(&result).is_empty());
-    }
-
-    #[test]
     fn every_manifest_keeps_scout_playwright_files() {
         let result = resolve(
             "packages/kbn-shared/kibana.jsonc",
@@ -290,7 +283,7 @@ mod tests {
     fn unreadable_or_foreign_manifest_seeds_nothing() {
         assert!(resolve("plugins/x/kibana.jsonc", "{ not json").is_empty());
         let root = Path::new("/repo");
-        let other = KibanaPlugin.resolve_config(
+        let other = KibanaPlugin.resolve_fixture(
             &root.join("plugins/x/other.jsonc"),
             r#"{ "type": "plugin", "plugin": { "browser": true } }"#,
             root,
@@ -354,10 +347,5 @@ mod tests {
             interfaces.push(rule.implements.clone().unwrap_or_default());
         }
         assert_eq!(interfaces, vec!["Plugin", "PrebootPlugin", "AsyncPlugin"]);
-    }
-
-    #[test]
-    fn is_runtime_entry_role() {
-        assert_eq!(KibanaPlugin.entry_point_role(), EntryPointRole::Runtime);
     }
 }

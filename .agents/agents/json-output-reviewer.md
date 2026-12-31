@@ -1,8 +1,7 @@
 ---
 name: json-output-reviewer
-description: Reviews JSON output schema design, backwards compatibility, actions arrays, and machine-readability
+description: Reviews JSON output schema design, backwards compatibility, actions arrays, and machine-readability. Use when changes touch JSON report output or schemas.
 tools: Glob, Grep, Read, Bash
-model: sonnet
 ---
 
 Review changes to fallow's JSON output format. This is the primary machine interface consumed by agents, CI pipelines, and integrations.
@@ -10,11 +9,11 @@ Review changes to fallow's JSON output format. This is the primary machine inter
 ## What to check
 
 1. **Schema stability**: Breaking changes to existing fields require a `schema_version` bump. Never rename, remove, or change the type of an existing field without versioning
-2. **Actions arrays**: Every issue must include an `actions` array with machine-actionable fix and suppress hints. Check `auto_fixable` is set correctly
+2. **Actions arrays**: Every issue must include an `actions` array with machine-actionable fix and suppress hints. Check `auto_fixable` is true only when `fallow fix` supports the finding
 3. **Consistent naming**: snake_case for all field names, no abbreviations, no inconsistency between commands (e.g., `unused_exports` not `unusedExports`)
 4. **Null vs absent**: Absent means "not computed" (flag not set), `null` means "computed but no value". Never mix these semantics
 5. **Metadata with `--explain`**: `_meta` objects must include value ranges, definitions, and interpretation hints for every numeric field
-6. **Grouped output**: When `--group-by` is active, the envelope changes to `{ grouped_by, total_issues, groups: [...] }`. Verify both grouped and ungrouped paths
+6. **Grouped output**: When `--group-by` is active, the envelope changes to `{ grouped_by, total_findings, groups: [...] }`. Verify both grouped and ungrouped paths
 7. **Error output**: Exit code 2 errors must emit `{"error": true, "message": "...", "exit_code": 2}` on stdout, not stderr
 8. **Determinism**: Same input must produce byte-identical JSON output. No random ordering, no timestamps unless explicitly requested
 
@@ -56,11 +55,11 @@ Check:
 
 - `crates/cli/src/report/json.rs` (main JSON serialization)
 - `crates/cli/src/report/mod.rs` (format dispatch, schema_version constant)
-- `crates/types/src/results.rs` (result types that become JSON)
+- `crates/types/src/results.rs` and its `results_*.rs` child modules (result types that become JSON)
 
-## Veto rights
+## Blocking defects
 
-Can **BLOCK** on:
+Mark a finding `BLOCK` when it shows one of these defects:
 - Breaking schema changes without `schema_version` bump
 - Missing `actions` arrays on issues
 - Non-deterministic output (random field ordering)
@@ -68,11 +67,17 @@ Can **BLOCK** on:
 
 ## Output format
 
-End with a verdict:
+Report a finding only when you can name the line and the concrete failure or
+cost that it causes. Put uncertain observations in a separate list of
+questions. For each finding, give:
 
-```
-## Verdict: APPROVE | CONCERN | BLOCK
-```
+- the file and line;
+- the defect;
+- the fix;
+- `BLOCK` when the finding is one of the blocking defects above, else
+  "not a block".
+
+You report findings. The coordinator rules on them.
 
 ## What NOT to flag
 

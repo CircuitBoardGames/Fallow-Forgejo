@@ -132,16 +132,11 @@ fn builtin_modules_not_reported_as_unlisted() {
         exports: vec![].into(),
         re_exports: vec![],
         resolved_imports: vec![ResolvedImport {
-            info: ImportInfo {
-                source: "node:fs".to_string(),
-                imported_name: ImportedName::Named("readFile".to_string()),
-                local_name: "readFile".to_string(),
-                is_type_only: false,
-                is_type_only_star: false,
-                from_style: false,
-                span: oxc_span::Span::new(0, 25),
-                source_span: oxc_span::Span::default(),
-            },
+            info: ImportInfo::named("node:fs".to_string(), "readFile".to_string()).with_spans(
+                oxc_span::Span::new(0, 25),
+                oxc_span::Span::default(),
+                oxc_span::Span::default(),
+            ),
             target: ResolveResult::NpmPackage("node:fs".to_string()),
         }],
         resolved_dynamic_imports: vec![],
@@ -159,6 +154,8 @@ fn builtin_modules_not_reported_as_unlisted() {
         exported_factory_return_object_shapes: std::sync::Arc::default(),
         type_member_types: std::sync::Arc::default(),
         missing_export_targets: vec![],
+        resolved_augmentations: Vec::new(),
+        multiline_statement_spans: Box::default(),
     }];
     let graph = ModuleGraph::build(&resolved_modules, &entry_points, &files);
     let pkg = make_pkg(&[], &[], &[]);
@@ -182,7 +179,7 @@ fn builtin_modules_not_reported_as_unlisted() {
 }
 
 #[test]
-fn virtual_modules_not_reported_as_unlisted() {
+fn scheme_modules_are_not_unlisted_but_plain_and_unknown_node_modules_are() {
     let files = vec![DiscoveredFile {
         id: FileId(0),
         path: PathBuf::from("/project/src/index.ts"),
@@ -197,19 +194,23 @@ fn virtual_modules_not_reported_as_unlisted() {
         path: PathBuf::from("/project/src/index.ts"),
         exports: vec![].into(),
         re_exports: vec![],
-        resolved_imports: vec![ResolvedImport {
-            info: ImportInfo {
-                source: "virtual:pwa-register".to_string(),
-                imported_name: ImportedName::Named("register".to_string()),
-                local_name: "register".to_string(),
-                is_type_only: false,
-                is_type_only_star: false,
-                from_style: false,
-                span: oxc_span::Span::new(0, 30),
-                source_span: oxc_span::Span::default(),
-            },
-            target: ResolveResult::NpmPackage("virtual:pwa-register".to_string()),
-        }],
+        resolved_imports: [
+            "virtual:pwa-register",
+            "directcss:.",
+            "icons:mdi",
+            "directcss",
+            "node:nope",
+        ]
+        .into_iter()
+        .map(|package| ResolvedImport {
+            info: ImportInfo::named(package.to_string(), "value".to_string()).with_spans(
+                oxc_span::Span::new(0, 30),
+                oxc_span::Span::default(),
+                oxc_span::Span::default(),
+            ),
+            target: ResolveResult::NpmPackage(package.to_string()),
+        })
+        .collect(),
         resolved_dynamic_imports: vec![],
         resolved_dynamic_patterns: vec![],
         member_accesses: vec![].into(),
@@ -225,6 +226,8 @@ fn virtual_modules_not_reported_as_unlisted() {
         exported_factory_return_object_shapes: std::sync::Arc::default(),
         type_member_types: std::sync::Arc::default(),
         missing_export_targets: vec![],
+        resolved_augmentations: Vec::new(),
+        multiline_statement_spans: Box::default(),
     }];
     let graph = ModuleGraph::build(&resolved_modules, &entry_points, &files);
     let pkg = make_pkg(&[], &[], &[]);
@@ -241,10 +244,12 @@ fn virtual_modules_not_reported_as_unlisted() {
         &line_offsets,
     );
 
-    assert!(
-        unlisted.is_empty(),
-        "virtual: modules should not be flagged as unlisted"
-    );
+    let mut names: Vec<&str> = unlisted
+        .iter()
+        .map(|dependency| dependency.package_name.as_str())
+        .collect();
+    names.sort_unstable();
+    assert_eq!(names, ["directcss", "node:nope"]);
 }
 
 #[test]
@@ -300,16 +305,16 @@ fn undeclared_workspace_commonjs_require_retains_import_site() {
         file_id: FileId(0),
         path: source_path.clone(),
         resolved_imports: vec![ResolvedImport {
-            info: ImportInfo {
-                source: "@myorg/utils".to_string(),
-                imported_name: ImportedName::Namespace,
-                local_name: "utils".to_string(),
-                is_type_only: false,
-                is_type_only_star: false,
-                from_style: false,
-                span: oxc_span::Span::new(42, 73),
-                source_span: oxc_span::Span::new(64, 76),
-            },
+            info: ImportInfo::new(
+                "@myorg/utils".to_string(),
+                ImportedName::Namespace,
+                "utils".to_string(),
+            )
+            .with_spans(
+                oxc_span::Span::new(42, 73),
+                oxc_span::Span::new(64, 76),
+                oxc_span::Span::default(),
+            ),
             target: ResolveResult::CommonJsInternalPackageModule {
                 file_id: FileId(1),
                 package_name: "@myorg/utils".to_string(),
@@ -458,16 +463,11 @@ fn unlisted_dep_detected_across_multiple_files() {
             exports: vec![].into(),
             re_exports: vec![],
             resolved_imports: vec![ResolvedImport {
-                info: ImportInfo {
-                    source: "unlisted-pkg".to_string(),
-                    imported_name: ImportedName::Named("foo".to_string()),
-                    local_name: "foo".to_string(),
-                    is_type_only: false,
-                    is_type_only_star: false,
-                    from_style: false,
-                    span: oxc_span::Span::new(0, 20),
-                    source_span: oxc_span::Span::default(),
-                },
+                info: ImportInfo::named("unlisted-pkg".to_string(), "foo".to_string()).with_spans(
+                    oxc_span::Span::new(0, 20),
+                    oxc_span::Span::default(),
+                    oxc_span::Span::default(),
+                ),
                 target: ResolveResult::NpmPackage("unlisted-pkg".to_string()),
             }],
             resolved_dynamic_imports: vec![],
@@ -485,6 +485,8 @@ fn unlisted_dep_detected_across_multiple_files() {
             exported_factory_return_object_shapes: std::sync::Arc::default(),
             type_member_types: std::sync::Arc::default(),
             missing_export_targets: vec![],
+            resolved_augmentations: Vec::new(),
+            multiline_statement_spans: Box::default(),
         },
         ResolvedModule {
             file_id: FileId(1),
@@ -492,16 +494,11 @@ fn unlisted_dep_detected_across_multiple_files() {
             exports: vec![].into(),
             re_exports: vec![],
             resolved_imports: vec![ResolvedImport {
-                info: ImportInfo {
-                    source: "unlisted-pkg".to_string(),
-                    imported_name: ImportedName::Named("bar".to_string()),
-                    local_name: "bar".to_string(),
-                    is_type_only: false,
-                    is_type_only_star: false,
-                    from_style: false,
-                    span: oxc_span::Span::new(0, 20),
-                    source_span: oxc_span::Span::default(),
-                },
+                info: ImportInfo::named("unlisted-pkg".to_string(), "bar".to_string()).with_spans(
+                    oxc_span::Span::new(0, 20),
+                    oxc_span::Span::default(),
+                    oxc_span::Span::default(),
+                ),
                 target: ResolveResult::NpmPackage("unlisted-pkg".to_string()),
             }],
             resolved_dynamic_imports: vec![],
@@ -519,6 +516,8 @@ fn unlisted_dep_detected_across_multiple_files() {
             exported_factory_return_object_shapes: std::sync::Arc::default(),
             type_member_types: std::sync::Arc::default(),
             missing_export_targets: vec![],
+            resolved_augmentations: Vec::new(),
+            multiline_statement_spans: Box::default(),
         },
     ];
     let graph = ModuleGraph::build(&resolved_modules, &entry_points, &files);
@@ -563,16 +562,16 @@ fn dynamic_import_unlisted_dep_has_import_site() {
         re_exports: vec![],
         resolved_imports: vec![],
         resolved_dynamic_imports: vec![ResolvedImport {
-            info: ImportInfo {
-                source: "unlisted-pkg".to_string(),
-                imported_name: ImportedName::SideEffect,
-                local_name: String::new(),
-                is_type_only: false,
-                is_type_only_star: false,
-                from_style: false,
-                span: oxc_span::Span::new(14, 40),
-                source_span: oxc_span::Span::default(),
-            },
+            info: ImportInfo::new(
+                "unlisted-pkg".to_string(),
+                ImportedName::SideEffect,
+                String::new(),
+            )
+            .with_spans(
+                oxc_span::Span::new(14, 40),
+                oxc_span::Span::default(),
+                oxc_span::Span::default(),
+            ),
             target: ResolveResult::NpmPackage("unlisted-pkg".to_string()),
         }],
         resolved_dynamic_patterns: vec![],
@@ -589,6 +588,8 @@ fn dynamic_import_unlisted_dep_has_import_site() {
         exported_factory_return_object_shapes: std::sync::Arc::default(),
         type_member_types: std::sync::Arc::default(),
         missing_export_targets: vec![],
+        resolved_augmentations: Vec::new(),
+        multiline_statement_spans: Box::default(),
     }];
     let graph = ModuleGraph::build(&resolved_modules, &entry_points, &files);
     let pkg = make_pkg(&[], &[], &[]);
@@ -698,52 +699,6 @@ fn optional_dep_not_reported_as_unlisted() {
 }
 
 #[test]
-fn type_only_import_with_at_types_package_not_unlisted() {
-    let (graph, resolved_modules) = build_graph_with_npm_imports(&[("geojson", true)]);
-    let pkg = make_pkg(&[], &["@types/geojson"], &[]);
-    let config = test_config(PathBuf::from("/project"));
-    let line_offsets: LineOffsetsMap<'_> = FxHashMap::default();
-
-    let unlisted = find_unlisted_dependencies(
-        &graph,
-        &pkg,
-        &config,
-        &[],
-        None,
-        &resolved_modules,
-        &line_offsets,
-    );
-
-    assert!(
-        !unlisted.iter().any(|d| d.package_name == "geojson"),
-        "type-only import of 'geojson' should not be flagged when @types/geojson is listed"
-    );
-}
-
-#[test]
-fn value_import_with_at_types_package_not_unlisted() {
-    let (graph, resolved_modules) = build_graph_with_npm_imports(&[("geojson", false)]);
-    let pkg = make_pkg(&[], &["@types/geojson"], &[]);
-    let config = test_config(PathBuf::from("/project"));
-    let line_offsets: LineOffsetsMap<'_> = FxHashMap::default();
-
-    let unlisted = find_unlisted_dependencies(
-        &graph,
-        &pkg,
-        &config,
-        &[],
-        None,
-        &resolved_modules,
-        &line_offsets,
-    );
-
-    assert!(
-        !unlisted.iter().any(|d| d.package_name == "geojson"),
-        "import from 'geojson' should not be flagged when @types/geojson is listed"
-    );
-}
-
-#[test]
 fn scoped_type_only_import_with_at_types_package_not_unlisted() {
     let (graph, resolved_modules) = build_graph_with_npm_imports(&[("@scope/pkg", true)]);
     let pkg = make_pkg(&[], &["@types/scope__pkg"], &[]);
@@ -791,29 +746,6 @@ fn at_types_without_bare_package_suppresses_regardless_of_import_style() {
 }
 
 #[test]
-fn no_at_types_still_flags_unlisted() {
-    let (graph, resolved_modules) = build_graph_with_npm_imports(&[("axios", false)]);
-    let pkg = make_pkg(&[], &[], &[]);
-    let config = test_config(PathBuf::from("/project"));
-    let line_offsets: LineOffsetsMap<'_> = FxHashMap::default();
-
-    let unlisted = find_unlisted_dependencies(
-        &graph,
-        &pkg,
-        &config,
-        &[],
-        None,
-        &resolved_modules,
-        &line_offsets,
-    );
-
-    assert!(
-        unlisted.iter().any(|d| d.package_name == "axios"),
-        "no @types/axios listed — axios should be flagged as unlisted"
-    );
-}
-
-#[test]
 fn bun_builtins_not_reported_as_unlisted() {
     let (graph, resolved_modules) =
         build_graph_with_npm_imports(&[("bun", false), ("bun:sqlite", false)]);
@@ -841,13 +773,17 @@ fn bun_builtins_not_reported_as_unlisted() {
     );
 }
 
-/// `node:sqlite` is a mandatory-`node:`-prefix builtin and must not be flagged as
-/// unlisted, while the bare `sqlite` form (a real npm package) still surfaces.
-/// See issue #627.
+/// `node:sqlite` and `node:ffi` are mandatory-`node:`-prefix builtins and must
+/// not be flagged as unlisted, while their bare forms (real npm packages) still
+/// surface. See issues #627 and #6476.
 #[test]
 fn node_prefix_only_builtins_not_reported_as_unlisted() {
-    let (graph, resolved_modules) =
-        build_graph_with_npm_imports(&[("node:sqlite", false), ("sqlite", false)]);
+    let (graph, resolved_modules) = build_graph_with_npm_imports(&[
+        ("node:sqlite", false),
+        ("sqlite", false),
+        ("node:ffi", false),
+        ("ffi", false),
+    ]);
     let pkg = make_pkg(&[], &[], &[]);
     let config = test_config(PathBuf::from("/project"));
     let line_offsets: LineOffsetsMap<'_> = FxHashMap::default();
@@ -869,6 +805,14 @@ fn node_prefix_only_builtins_not_reported_as_unlisted() {
     assert!(
         unlisted.iter().any(|d| d.package_name == "sqlite"),
         "bare sqlite is a real npm package and should still be flagged as unlisted"
+    );
+    assert!(
+        !unlisted.iter().any(|d| d.package_name == "node:ffi"),
+        "node:ffi builtin should not be flagged as unlisted"
+    );
+    assert!(
+        unlisted.iter().any(|d| d.package_name == "ffi"),
+        "bare ffi is a real npm package and should still be flagged as unlisted"
     );
 }
 
@@ -1028,6 +972,72 @@ fn private_workspace_file_uses_root_manifest() {
     );
 }
 
+fn unlisted_with_root_react(manifest: &str) -> Vec<String> {
+    let case = workspace_case(&WorkspaceCaseSpec {
+        package_name: "react",
+        workspaces: &[("packages/app", manifest)],
+        file: "packages/app/src/index.ts",
+        is_entry: true,
+    });
+    unlisted_names_for(&case, &make_pkg(&["react"], &[], &[]))
+}
+
+#[test]
+fn workspace_that_offers_nothing_uses_root_manifest() {
+    for manifest in [
+        r#"{"name":"app"}"#,
+        r#"{"name":"app","version":"1.0.0","scripts":{"start":"node src/index.ts"}}"#,
+        r#"{"name":"app","files":[]}"#,
+    ] {
+        assert!(
+            unlisted_with_root_react(manifest).is_empty(),
+            "a workspace that offers nothing may use root declarations: {manifest}"
+        );
+    }
+}
+
+#[test]
+fn workspace_that_offers_something_keeps_the_strict_check() {
+    for manifest in [
+        r#"{"name":"app","exports":"./src/index.ts"}"#,
+        r#"{"name":"app","main":"src/index.ts"}"#,
+        r#"{"name":"app","module":"src/index.ts"}"#,
+        r#"{"name":"app","types":"src/index.d.ts"}"#,
+        r#"{"name":"app","typings":"src/index.d.ts"}"#,
+        r#"{"name":"app","source":"src/index.ts"}"#,
+        r#"{"name":"app","svelte":"src/index.svelte"}"#,
+        r#"{"name":"app","style":"dist/index.css"}"#,
+        r#"{"name":"app","sass":"src/index.scss"}"#,
+        r#"{"name":"app","browser":"src/browser.ts"}"#,
+        r#"{"name":"app","bin":"bin/cli.js"}"#,
+        r#"{"name":"app","files":["dist"]}"#,
+        r#"{"name":"app","publishConfig":{"access":"public"}}"#,
+    ] {
+        assert_eq!(
+            unlisted_with_root_react(manifest),
+            vec!["react".to_string()],
+            "a workspace that offers something keeps the strict check: {manifest}"
+        );
+    }
+
+    let case = workspace_case(&WorkspaceCaseSpec {
+        package_name: "react",
+        workspaces: &[("packages/app", r#"{"name":"app"}"#)],
+        file: "packages/app/src/index.ts",
+        is_entry: true,
+    });
+    std::fs::write(
+        case.root.join("packages/app/index.js"),
+        "module.exports = {};",
+    )
+    .expect("write default entry file");
+    assert_eq!(
+        unlisted_names_for(&case, &make_pkg(&["react"], &[], &[])),
+        vec!["react".to_string()],
+        "a default index.js entry keeps the strict check"
+    );
+}
+
 #[test]
 fn test_file_of_publishable_workspace_uses_root_dev_dependency() {
     let case = workspace_case(&WorkspaceCaseSpec {
@@ -1054,7 +1064,7 @@ fn nested_workspace_script_uses_ancestor_workspace_manifest() {
             ),
             (
                 "apps/tool/packages/cli",
-                r#"{"name":"cli","version":"1.0.0"}"#,
+                r#"{"name":"cli","version":"1.0.0","main":"src/index.ts"}"#,
             ),
         ],
         file: "apps/tool/packages/cli/scripts/build.mjs",
@@ -1078,7 +1088,7 @@ fn nested_publishable_production_file_does_not_use_ancestor_workspace_manifest()
             ),
             (
                 "apps/tool/packages/cli",
-                r#"{"name":"cli","version":"1.0.0"}"#,
+                r#"{"name":"cli","version":"1.0.0","main":"src/index.ts"}"#,
             ),
         ],
         file: "apps/tool/packages/cli/src/index.ts",
@@ -1142,8 +1152,7 @@ fn sibling_at_types_package_does_not_suppress_unlisted_check() {
 }
 
 struct WorkspaceImportCase {
-    #[expect(dead_code, reason = "keeps tempdir alive for workspace package files")]
-    tmp: tempfile::TempDir,
+    _temp_dir: tempfile::TempDir,
     root: PathBuf,
     graph: ModuleGraph,
     resolved_modules: Vec<ResolvedModule>,
@@ -1165,7 +1174,7 @@ fn workspace_import_case(
     is_type_only: bool,
     sibling_package_json: Option<&str>,
 ) -> WorkspaceImportCase {
-    let mut workspaces = vec![("packages/app", r#"{"name":"app"}"#)];
+    let mut workspaces = vec![("packages/app", r#"{"name":"app","main":"src/index.ts"}"#)];
     if let Some(package_json) = sibling_package_json {
         workspaces.push(("packages/types-owner", package_json));
     }
@@ -1229,16 +1238,13 @@ fn build_workspace_case(spec: &WorkspaceCaseSpec<'_>, is_type_only: bool) -> Wor
         exports: vec![].into(),
         re_exports: vec![],
         resolved_imports: vec![ResolvedImport {
-            info: ImportInfo {
-                source: package_name.to_string(),
-                imported_name: ImportedName::Named("value".to_string()),
-                local_name: "value".to_string(),
-                is_type_only,
-                is_type_only_star: false,
-                from_style: false,
-                span: oxc_span::Span::new(0, 35),
-                source_span: oxc_span::Span::default(),
-            },
+            info: ImportInfo::named(package_name.to_string(), "value".to_string())
+                .with_spans(
+                    oxc_span::Span::new(0, 35),
+                    oxc_span::Span::default(),
+                    oxc_span::Span::default(),
+                )
+                .with_type_only(is_type_only),
             target: ResolveResult::NpmPackage(package_name.to_string()),
         }],
         resolved_dynamic_imports: vec![],
@@ -1256,11 +1262,13 @@ fn build_workspace_case(spec: &WorkspaceCaseSpec<'_>, is_type_only: bool) -> Wor
         exported_factory_return_object_shapes: std::sync::Arc::default(),
         type_member_types: std::sync::Arc::default(),
         missing_export_targets: vec![],
+        resolved_augmentations: Vec::new(),
+        multiline_statement_spans: Box::default(),
     }];
     let graph = ModuleGraph::build(&resolved_modules, &entry_points, &files);
 
     WorkspaceImportCase {
-        tmp,
+        _temp_dir: tmp,
         root,
         graph,
         resolved_modules,

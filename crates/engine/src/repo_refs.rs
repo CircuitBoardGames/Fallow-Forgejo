@@ -1,9 +1,9 @@
 //! Engine-owned repository reference probes and temporary repo views.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::Read;
 use std::path::{Component, Path, PathBuf};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
 
@@ -17,35 +17,14 @@ use xxhash_rust::xxh3::xxh3_64;
 
 use crate::{EngineError, EngineResult};
 
+use crate::base_worktree_context::{AUDIT_CONTEXT_FILE_MAX_BYTES, context_markers};
 pub use crate::base_worktree_orphans::*;
 pub use crate::base_worktree_registration::*;
+use crate::base_worktree_registration::{
+    register_no_checkout_worktree, remove_registered_worktree,
+};
+pub use crate::resolved_audit_base::ResolvedAuditBase;
 
-const RAW_MATERIALIZATION_MARKER: &str = "fallow-raw-materialized-v1";
-
-/// Host directories shared with detached audit base views.
-const AUDIT_MATERIALIZED_CONTEXT_DIRS: &[&str] = &["node_modules", ".nuxt", ".astro"];
-const AUDIT_WORKSPACE_GENERATED_CONTEXT_DIRS: &[&str] = &[".nuxt", ".astro"];
-
-const AUDIT_LOCKFILES: &[&str] = &[
-    "package-lock.json",
-    "npm-shrinkwrap.json",
-    "pnpm-lock.yaml",
-    "yarn.lock",
-    "bun.lock",
-    "bun.lockb",
-];
-
-const NODE_MODULES_MARKERS: &[&str] = &[".package-lock.json", ".modules.yaml", ".yarn-state.yml"];
-const NUXT_MARKERS: &[&str] = &[
-    "tsconfig.json",
-    "tsconfig.app.json",
-    "imports.d.ts",
-    "components.d.ts",
-    "types/nitro-routes.d.ts",
-    "types/nitro-imports.d.ts",
-];
-const ASTRO_MARKERS: &[&str] = &["types.d.ts", "content.d.ts", "env.d.ts"];
-const AUDIT_CONTEXT_FILE_MAX_BYTES: u64 = 16 * 1024 * 1024;
 const CONTEXT_SYMLINK_STATE: &str = "symlink";
 const CONTEXT_SPECIAL_FILE_STATE: &str = "not_regular_file";
 const CONTEXT_OVERSIZED_FILE_STATE: &str = "file_too_large";
@@ -71,19 +50,6 @@ const WINDOWS_FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 #[cfg(windows)]
 const WINDOWS_FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
 
-/// Resolved base ref for changed-code audit.
-#[derive(Debug, Clone)]
-pub struct ResolvedAuditBase {
-    /// Git ref or SHA used for comparison.
-    pub git_ref: String,
-    /// Human-readable source of the resolved ref.
-    pub description: Option<String>,
-    /// Commits of the remote default branch that the change merged after
-    /// `git_ref`. A finding that one of them has is inherited, not
-    /// introduced. Only an auto-detected base has them.
-    pub inherited_refs: Vec<String>,
-}
-
 /// Temporary detached snapshot for comparing audit results against a base ref.
 /// [`Self::create`] deregisters it from Git, and `Drop` removes the directory.
 #[derive(Debug)]
@@ -107,59 +73,18 @@ impl TemporaryBaseWorktree {
         base_ref: &str,
         workspace_patterns: &[String],
     ) -> EngineResult<Self> {
-        sweep_orphan_audit_worktrees(repo_root);
-        let path = base_worktree_path()?;
-        create_detached_base_worktree(repo_root, &path, base_ref)?;
-        if let Err(error) = deregister_base_worktree(repo_root, &path) {
-            remove_registered_worktree(repo_root, &path);
-            let _ = fs::remove_dir_all(&path);
-            return Err(EngineError::new(format!(
-                "could not deregister the temporary worktree for base ref `{base_ref}`: {error}"
-            )));
-        }
-        let worktree = Self { path };
-        materialize_base_dependency_context(repo_root, &worktree.path, workspace_patterns);
-        Ok(worktree)
+        Self::create_with(
+            repo_root,
+            base_ref,
+            workspace_patterns,
+            BlobMaterializationMode::StubBinaries,
+        )
     }
 
     /// Path to the detached worktree.
     #[must_use]
     pub fn path(&self) -> &Path {
         &self.path
-    }
-}
-
-/// Share dependency and generated context from the host checkout with a base view.
-///
-/// `workspace_patterns` are the `workspaces.patterns` of the resolved config.
-pub fn materialize_base_dependency_context(
-    repo_root: &Path,
-    worktree_path: &Path,
-    workspace_patterns: &[String],
-) {
-    for slot in audit_materialized_context_slots(repo_root, workspace_patterns) {
-        let Ok(source) = canonical_context_directory(&slot.source) else {
-            continue;
-        };
-
-        if validate_materialized_path(&slot.relative).is_err()
-            || create_safe_parent_directories(worktree_path, &slot.relative).is_err()
-        {
-            continue;
-        }
-        let destination = worktree_path.join(&slot.relative);
-        match fs::symlink_metadata(&destination) {
-            Ok(metadata) if metadata.file_type().is_dir() => continue,
-            Ok(metadata) if metadata.file_type().is_symlink() => {
-                if fs::remove_file(&destination).is_err() {
-                    continue;
-                }
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Ok(_) | Err(_) => continue,
-        }
-
-        let _ = symlink_dependency_dir(&source, &destination);
     }
 }
 
@@ -172,69 +97,29 @@ pub fn audit_materialized_context_fingerprint(
     root: &Path,
     workspace_patterns: &[String],
 ) -> AuditMaterializedContextFingerprint {
-    let lockfiles = AUDIT_LOCKFILES
+    let slots = overlays::audit_materialized_context_slots(root, workspace_patterns);
+    let outer = overlays::outer_dependencies(root, &slots);
+    let lockfiles = overlays::lockfile_paths(root, &outer.ancestors)
         .iter()
-        .map(|name| fingerprint_context_file(root, &root.join(name)))
+        .map(|path| fingerprint_context_file(root, path))
         .collect();
-    let directories = audit_materialized_context_slots(root, workspace_patterns)
+    let directories = slots
         .iter()
+        .chain(outer.ancestors.iter().chain(&outer.linked))
         .map(fingerprint_context_directory)
         .collect();
+    let (workspace_links, ignored_outputs) =
+        overlays::fingerprint_ignored_workspace_outputs(root, &slots);
     AuditMaterializedContextFingerprint {
         lockfiles,
         directories,
+        workspace_links,
+        ignored_outputs,
     }
-}
-
-#[derive(Debug)]
-struct AuditMaterializedContextSlot {
-    kind: &'static str,
-    relative: PathBuf,
-    source: PathBuf,
-}
-
-fn audit_materialized_context_slots(
-    root: &Path,
-    workspace_patterns: &[String],
-) -> Vec<AuditMaterializedContextSlot> {
-    let canonical_root = dunce::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
-    let mut slots = AUDIT_MATERIALIZED_CONTEXT_DIRS
-        .iter()
-        .map(|&kind| AuditMaterializedContextSlot {
-            kind,
-            relative: PathBuf::from(kind),
-            source: canonical_root.join(kind),
-        })
-        .collect::<Vec<_>>();
-
-    for workspace in
-        crate::discover::discover_workspace_packages_with_patterns(root, workspace_patterns)
-    {
-        let Ok(canonical_workspace) = dunce::canonicalize(&workspace.root) else {
-            continue;
-        };
-        let Ok(relative_workspace) = canonical_workspace.strip_prefix(&canonical_root) else {
-            continue;
-        };
-        if relative_workspace.as_os_str().is_empty() {
-            continue;
-        }
-        for &kind in AUDIT_WORKSPACE_GENERATED_CONTEXT_DIRS {
-            slots.push(AuditMaterializedContextSlot {
-                kind,
-                relative: relative_workspace.join(kind),
-                source: canonical_workspace.join(kind),
-            });
-        }
-    }
-
-    slots.sort_by(|left, right| left.relative.cmp(&right.relative));
-    slots.dedup_by(|left, right| left.relative == right.relative);
-    slots
 }
 
 fn fingerprint_context_directory(
-    slot: &AuditMaterializedContextSlot,
+    slot: &overlays::AuditMaterializedContextSlot,
 ) -> AuditContextDirectoryFingerprint {
     let path = &slot.source;
     let (state, canonical_path, source) = match canonical_context_directory(path) {
@@ -292,15 +177,6 @@ fn canonical_context_directory(path: &Path) -> std::io::Result<PathBuf> {
             CONTEXT_SPECIAL_FILE_STATE,
         )),
         Err(error) => Err(error),
-    }
-}
-
-fn context_markers(name: &str) -> &'static [&'static str] {
-    match name {
-        "node_modules" => NODE_MODULES_MARKERS,
-        ".nuxt" => NUXT_MARKERS,
-        ".astro" => ASTRO_MARKERS,
-        _ => &[],
     }
 }
 
@@ -507,13 +383,45 @@ fn unavailable_context_file(
 }
 
 #[cfg(unix)]
-fn symlink_dependency_dir(source: &Path, destination: &Path) -> std::io::Result<()> {
+pub(crate) fn symlink_dependency_dir(source: &Path, destination: &Path) -> std::io::Result<()> {
     std::os::unix::fs::symlink(source, destination)
 }
 
 #[cfg(windows)]
-fn symlink_dependency_dir(source: &Path, destination: &Path) -> std::io::Result<()> {
+pub(crate) fn symlink_dependency_dir(source: &Path, destination: &Path) -> std::io::Result<()> {
     std::os::windows::fs::symlink_dir(source, destination)
+}
+
+/// Remove a symlink without following it. On Windows a directory symlink
+/// (`symlink_dir`) requires `remove_dir`, because `remove_file` fails with
+/// `PermissionDenied`.
+#[cfg(unix)]
+pub(crate) fn remove_symlink(path: &Path, metadata: &fs::Metadata) -> std::io::Result<()> {
+    if !metadata.file_type().is_symlink() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "refusing to remove non-symlink through remove_symlink",
+        ));
+    }
+    fs::remove_file(path)
+}
+
+#[cfg(windows)]
+pub(crate) fn remove_symlink(path: &Path, metadata: &fs::Metadata) -> std::io::Result<()> {
+    use std::os::windows::fs::MetadataExt as _;
+
+    const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0000_0010;
+    if !metadata.file_type().is_symlink() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "refusing to remove non-symlink through remove_symlink",
+        ));
+    }
+    if metadata.file_attributes() & FILE_ATTRIBUTE_DIRECTORY != 0 {
+        fs::remove_dir(path)
+    } else {
+        fs::remove_file(path)
+    }
 }
 
 /// Register a detached worktree without checking files out, then materialize
@@ -534,49 +442,42 @@ pub fn create_detached_base_worktree(
     destination: &Path,
     base_ref: &str,
 ) -> EngineResult<()> {
-    if !destination.is_absolute() {
-        return Err(EngineError::new(format!(
-            "base worktree destination must be absolute: {}",
-            destination.display()
-        )));
-    }
-
-    register_no_checkout_worktree(repo_root, destination, base_ref)?;
-    let result = make_worktree_root_private(destination)
-        .and_then(|()| resolve_registered_commit(destination, base_ref))
-        .and_then(|commit| {
-            populate_worktree_index(destination, &commit)?;
-            materialize_committed_tree(repo_root, destination, &commit)
-        })
-        .and_then(|()| write_raw_materialization_marker(destination));
-    if let Err(error) = result {
-        remove_registered_worktree(repo_root, destination);
-        let _ = fs::remove_dir_all(destination);
-        return Err(error);
-    }
-    Ok(())
+    create_detached_worktree_with(
+        repo_root,
+        destination,
+        base_ref,
+        BlobMaterializationMode::StubBinaries,
+    )
 }
 
-#[cfg(unix)]
-fn make_worktree_root_private(destination: &Path) -> EngineResult<()> {
-    use std::os::unix::fs::PermissionsExt as _;
-
-    fs::set_permissions(destination, fs::Permissions::from_mode(0o700)).map_err(|error| {
-        EngineError::new(format!(
-            "could not make base worktree private at `{}`: {error}",
-            destination.display()
-        ))
-    })
-}
-
-#[cfg(not(unix))]
-#[expect(
-    clippy::unnecessary_wraps,
-    reason = "shared cross-platform signature; Unix applies privacy permissions"
-)]
-fn make_worktree_root_private(_destination: &Path) -> EngineResult<()> {
-    Ok(())
-}
+#[path = "repo_refs_base_root.rs"]
+mod base_root;
+#[path = "repo_refs_binary.rs"]
+mod binary;
+#[path = "repo_refs_linked_worktree.rs"]
+mod linked_worktree;
+#[path = "repo_refs_overlays.rs"]
+mod overlays;
+#[path = "repo_refs_scope.rs"]
+mod scope;
+#[path = "repo_refs_snapshot.rs"]
+mod snapshot;
+pub use base_root::{BaseAnalysisRoot, resolve_base_analysis_root};
+use binary::{
+    BatchBlobReader, BlobMaterializationMode, BlobMaterializeEntry,
+    create_safe_parent_directories_cached, is_known_binary_asset_path, materialize_blob_entries,
+};
+use linked_worktree::make_worktree_root_private;
+pub use linked_worktree::{
+    create_staged_index_worktree, remove_staged_index_worktree, write_index_tree,
+};
+pub use overlays::{
+    materialize_base_dependency_context, planned_base_dependency_overlays,
+    sync_base_dependency_context,
+};
+use scope::materialization_scope;
+pub use scope::materialization_scope_key;
+use snapshot::create_detached_worktree_with;
 
 /// Return whether a linked worktree was completely materialized by the raw
 /// object path used by [`create_detached_base_worktree`].
@@ -590,7 +491,7 @@ pub fn detached_base_worktree_is_raw_materialized(worktree_root: &Path) -> bool 
 
 fn write_raw_materialization_marker(worktree_root: &Path) -> EngineResult<()> {
     let marker = raw_materialization_marker_path(worktree_root)?;
-    fs::write(&marker, b"raw-v1\n").map_err(|error| {
+    fs::write(&marker, format!("raw-v{}\n", scope::SCOPE_RULES_VERSION)).map_err(|error| {
         EngineError::new(format!(
             "could not record raw base-worktree materialization at `{}`: {error}",
             marker.display()
@@ -599,46 +500,16 @@ fn write_raw_materialization_marker(worktree_root: &Path) -> EngineResult<()> {
 }
 
 fn raw_materialization_marker_path(worktree_root: &Path) -> EngineResult<PathBuf> {
-    let marker = run_git(
-        worktree_root,
-        &["rev-parse", "--git-path", RAW_MATERIALIZATION_MARKER],
-    )
-    .ok_or_else(|| EngineError::new("could not resolve base-worktree materialization marker"))?;
+    let name = format!("fallow-raw-materialized-v{}", scope::SCOPE_RULES_VERSION);
+    let marker = run_git(worktree_root, &["rev-parse", "--git-path", &name]).ok_or_else(|| {
+        EngineError::new("could not resolve base-worktree materialization marker")
+    })?;
     let marker = PathBuf::from(marker);
     if marker.is_absolute() {
         Ok(marker)
     } else {
         Ok(worktree_root.join(marker))
     }
-}
-
-fn register_no_checkout_worktree(
-    repo_root: &Path,
-    destination: &Path,
-    base_ref: &str,
-) -> EngineResult<()> {
-    let mut command = git_command(repo_root);
-    command.args([
-        "worktree",
-        "add",
-        "--detach",
-        "--quiet",
-        "--no-checkout",
-        "--",
-    ]);
-    command.arg(destination).arg(base_ref);
-    let output = command.output().map_err(|error| {
-        EngineError::new(format!(
-            "could not create a temporary worktree for base ref `{base_ref}`: {error}"
-        ))
-    })?;
-    if !output.status.success() {
-        return Err(EngineError::new(format!(
-            "could not create a temporary worktree for base ref `{base_ref}`: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        )));
-    }
-    Ok(())
 }
 
 fn resolve_registered_commit(destination: &Path, base_ref: &str) -> EngineResult<String> {
@@ -650,13 +521,7 @@ fn resolve_registered_commit(destination: &Path, base_ref: &str) -> EngineResult
 }
 
 fn populate_worktree_index(destination: &Path, commit: &str) -> EngineResult<()> {
-    let disabled_hooks_path = destination.join(".fallow-disabled-git-hooks");
     let output = git_command(destination)
-        .env("GIT_CONFIG_COUNT", "2")
-        .env("GIT_CONFIG_KEY_0", "core.hooksPath")
-        .env("GIT_CONFIG_VALUE_0", disabled_hooks_path)
-        .env("GIT_CONFIG_KEY_1", "core.fsmonitor")
-        .env("GIT_CONFIG_VALUE_1", "false")
         .args(["read-tree", "--reset", commit])
         .output()
         .map_err(|error| {
@@ -686,158 +551,11 @@ struct TreeEntry {
     path: PathBuf,
 }
 
-/// Which committed-tree paths a base worktree actually needs on disk.
-///
-/// The raw object materialization deliberately bypasses git's checkout
-/// pipeline (no hooks, smudge filters, or line-ending conversion). Before
-/// that change the worktree checkout honored the host's sparse-checkout cone
-/// and, for a subdirectory analysis root, only the cone was ever read. The
-/// unscoped materialization reads EVERY blob in the commit instead: on a
-/// blobless partial clone (`actions/checkout` sets `--filter=blob:none`
-/// whenever `sparse-checkout` is set) each out-of-cone blob triggers a lazy
-/// promisor fetch via `git-remote-https`. For a large monorepo checked out
-/// sparsely to one subdirectory that turns a seconds-long snapshot into a
-/// fetch of the whole monorepo, which presents as `fallow audit` hanging to
-/// the CI timeout with `git` / `git-remote-https` orphans (issue #2615).
-///
-/// The scope restores the old working set without reintroducing checkout:
-/// - a subdirectory analysis root materializes only that subtree (plus
-///   top-level files and ancestor ignore files, so gitignore parity holds),
-/// - a repository-root run on a sparse checkout materializes the sparse cone
-///   (top-level files plus the listed cone directories),
-/// - otherwise everything is materialized as before.
-///
-/// Both probes fail open to full materialization: a probe error is at worst a
-/// slower snapshot, never a missing-file misattribution.
-struct MaterializationScope {
-    /// Forward-slash repo-relative analysis subdir (e.g. `apps/web`), or
-    /// `None` when the requested root is the repository top level.
-    subdir_prefix: Option<String>,
-    /// Cone-mode sparse directories (forward-slash, no trailing slash), or
-    /// `None` when sparse-checkout is off, non-cone, or unreadable.
-    sparse_dirs: Option<Vec<String>>,
-}
-
-impl MaterializationScope {
-    fn should_materialize(&self, path: &Path) -> bool {
-        let Some(relative) = forward_slash_path(path) else {
-            return true;
-        };
-        if let Some(prefix) = self.subdir_prefix.as_deref() {
-            if relative == prefix || relative.starts_with(&format!("{prefix}/")) {
-                return true;
-            }
-            // Top-level files and ancestor ignore files shape discovery of the
-            // subtree (root `.gitignore` applies hierarchically). They are few
-            // and already present in a sparse checkout, so keeping them is
-            // free and preserves ignore parity with a full snapshot.
-            if !relative.contains('/') {
-                return true;
-            }
-            return is_ancestor_ignore_file(&relative, prefix);
-        }
-        if let Some(dirs) = self.sparse_dirs.as_deref() {
-            if !relative.contains('/') {
-                return true;
-            }
-            return dirs
-                .iter()
-                .any(|dir| relative == *dir || relative.starts_with(&format!("{dir}/")));
-        }
-        true
-    }
-}
-
-/// Forward-slash repo-relative path for scope matching, or `None` when the
-/// path is not valid UTF-8. Non-UTF-8 tree paths are rare; failing open keeps
-/// them materialized rather than risking a misattributed base snapshot.
-fn forward_slash_path(path: &Path) -> Option<String> {
-    let raw = path.to_str()?;
-    Some(raw.replace('\\', "/"))
-}
-
-/// True for an ignore/attributes file that governs `prefix` from an ancestor
-/// directory (including the repository root), e.g. `.gitignore` or
-/// `apps/.gitignore` for prefix `apps/web`.
-fn is_ancestor_ignore_file(relative: &str, prefix: &str) -> bool {
-    const IGNORE_FILES: &[&str] = &[".gitignore", ".gitattributes"];
-    let Some(file_name) = relative.rsplit('/').next() else {
-        return false;
-    };
-    if !IGNORE_FILES.contains(&file_name) {
-        return false;
-    }
-    let parent = relative.rsplit_once('/').map_or("", |(parent, _)| parent);
-    parent.is_empty() || prefix == parent || prefix.starts_with(&format!("{parent}/"))
-}
-
-fn materialization_scope(repo_root: &Path) -> MaterializationScope {
-    MaterializationScope {
-        subdir_prefix: analysis_subdir_prefix(repo_root),
-        sparse_dirs: sparse_cone_dirs(repo_root),
-    }
-}
-
-/// Repo-relative forward-slash subdir of the requested analysis root, or
-/// `None` when it is the repository top level (or the top level cannot be
-/// resolved, which fails open to full materialization).
-fn analysis_subdir_prefix(repo_root: &Path) -> Option<String> {
-    let toplevel = run_git(repo_root, &["rev-parse", "--show-toplevel"])?;
-    let toplevel = PathBuf::from(toplevel);
-    let canonical_toplevel = dunce::canonicalize(&toplevel).unwrap_or(toplevel);
-    let canonical_root = dunce::canonicalize(repo_root).unwrap_or_else(|_| repo_root.to_path_buf());
-    let relative = canonical_root.strip_prefix(&canonical_toplevel).ok()?;
-    if relative.as_os_str().is_empty() {
-        return None;
-    }
-    let prefix = forward_slash_path(relative)?;
-    if prefix.is_empty() {
-        return None;
-    }
-    Some(prefix)
-}
-
-/// Cone-mode sparse-checkout directories of the host checkout, or `None` when
-/// sparse-checkout is off, non-cone, or unreadable (fail open to full).
-///
-/// `git sparse-checkout list` exits non-zero on a non-sparse worktree, which
-/// is the common full-clone case. Non-cone mode uses glob patterns that this
-/// matcher does not implement, so it also falls back to full materialization.
-fn sparse_cone_dirs(repo_root: &Path) -> Option<Vec<String>> {
-    if run_git(repo_root, &["config", "--get", "core.sparseCheckout"])? != "true" {
-        return None;
-    }
-    if run_git(repo_root, &["config", "--get", "core.sparseCheckoutCone"])? != "true" {
-        return None;
-    }
-    let output = git_command(repo_root)
-        .args(["sparse-checkout", "list"])
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let list = String::from_utf8(output.stdout).ok()?;
-    let mut dirs = Vec::new();
-    for line in list.lines() {
-        let pattern = line.trim().trim_matches('/');
-        if pattern.is_empty() {
-            continue;
-        }
-        // Cone mode lists directories; a stray glob (non-cone residue) cannot
-        // be matched exactly, so fail open rather than under-materialize.
-        if pattern.contains(['*', '?', '[', '!']) {
-            return None;
-        }
-        dirs.push(pattern.replace('\\', "/"));
-    }
-    Some(dirs)
-}
-
 fn materialize_committed_tree(
     repo_root: &Path,
     destination: &Path,
     commit: &str,
+    mode: BlobMaterializationMode,
 ) -> EngineResult<()> {
     let entries = committed_tree_entries(repo_root, commit)?;
     let scope = materialization_scope(repo_root);
@@ -845,38 +563,48 @@ fn materialize_committed_tree(
         .into_iter()
         .filter(|entry| scope.should_materialize(&entry.path))
         .collect();
-    let mut blobs = BatchBlobReader::spawn(repo_root)?;
-    let mut symlinks = Vec::new();
+    let mut verified_dirs: rustc_hash::FxHashSet<PathBuf> = rustc_hash::FxHashSet::default();
+    let mut stubs = Vec::new();
+    let mut blobs = Vec::new();
+    let mut symlink_entries = Vec::new();
 
-    for entry in entries {
-        create_safe_parent_directories(destination, &entry.path)?;
-        let output_path = destination.join(&entry.path);
+    for entry in &entries {
+        create_safe_parent_directories_cached(destination, &entry.path, &mut verified_dirs)?;
         match entry.kind {
             TreeEntryKind::Regular | TreeEntryKind::Executable => {
-                let mut file = OpenOptions::new()
-                    .create_new(true)
-                    .write(true)
-                    .open(&output_path)
-                    .map_err(|error| materialization_error(&entry.path, error))?;
-                blobs.copy_blob(&entry.object_id, &entry.path, &mut file)?;
-                set_regular_file_mode(&output_path, entry.kind == TreeEntryKind::Executable)?;
+                let item = BlobMaterializeEntry {
+                    object_id: &entry.object_id,
+                    path: &entry.path,
+                    executable: entry.kind == TreeEntryKind::Executable,
+                };
+                if mode == BlobMaterializationMode::StubBinaries
+                    && is_known_binary_asset_path(&entry.path)
+                {
+                    stubs.push(item);
+                } else {
+                    blobs.push(item);
+                }
             }
-            TreeEntryKind::Symlink => {
-                let target = blobs.read_blob(&entry.object_id, &entry.path)?;
-                symlinks.push((entry.path, target));
-            }
+            TreeEntryKind::Symlink => symlink_entries.push(entry),
             TreeEntryKind::Gitlink => {
-                fs::create_dir(&output_path)
+                fs::create_dir(destination.join(&entry.path))
                     .map_err(|error| materialization_error(&entry.path, error))?;
             }
         }
     }
 
-    blobs.finish()?;
-    for (path, target) in symlinks {
-        create_safe_parent_directories(destination, &path)?;
-        create_materialized_symlink(&destination.join(&path), &target)
-            .map_err(|error| materialization_error(&path, error))?;
+    materialize_blob_entries(repo_root, destination, &stubs, &blobs, mode)?;
+
+    if !symlink_entries.is_empty() {
+        let specs: Vec<(&str, &Path)> = symlink_entries
+            .iter()
+            .map(|entry| (entry.object_id.as_str(), entry.path.as_path()))
+            .collect();
+        let targets = BatchBlobReader::read_all(repo_root, &specs)?;
+        for (entry, target) in symlink_entries.iter().zip(targets) {
+            create_materialized_symlink(&destination.join(&entry.path), &target)
+                .map_err(|error| materialization_error(&entry.path, error))?;
+        }
     }
     Ok(())
 }
@@ -955,7 +683,7 @@ fn git_path_from_bytes(bytes: &[u8]) -> EngineResult<PathBuf> {
         .map_err(|error| EngineError::new(format!("Git tree path is not valid UTF-8: {error}")))
 }
 
-fn validate_materialized_path(path: &Path) -> EngineResult<()> {
+pub(crate) fn validate_materialized_path(path: &Path) -> EngineResult<()> {
     if path.as_os_str().is_empty() || path.is_absolute() {
         return Err(unsafe_tree_path(path));
     }
@@ -988,31 +716,9 @@ fn unsafe_tree_path(path: &Path) -> EngineError {
     ))
 }
 
-fn create_safe_parent_directories(root: &Path, relative: &Path) -> EngineResult<()> {
-    let Some(parent) = relative.parent() else {
-        return Ok(());
-    };
-    let mut current = root.to_path_buf();
-    for component in parent.components() {
-        let Component::Normal(segment) = component else {
-            return Err(unsafe_tree_path(relative));
-        };
-        current.push(segment);
-        match fs::symlink_metadata(&current) {
-            Ok(metadata) if metadata.file_type().is_dir() => {}
-            Ok(_) => {
-                return Err(EngineError::new(format!(
-                    "refusing to materialize through non-directory path `{}`",
-                    current.display()
-                )));
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                fs::create_dir(&current).map_err(|error| materialization_error(relative, error))?;
-            }
-            Err(error) => return Err(materialization_error(relative, error)),
-        }
-    }
-    Ok(())
+pub(crate) fn create_safe_parent_directories(root: &Path, relative: &Path) -> EngineResult<()> {
+    let mut verified = rustc_hash::FxHashSet::default();
+    create_safe_parent_directories_cached(root, relative, &mut verified)
 }
 
 fn materialization_error(path: &Path, error: impl std::fmt::Display) -> EngineError {
@@ -1020,24 +726,6 @@ fn materialization_error(path: &Path, error: impl std::fmt::Display) -> EngineEr
         "could not materialize base commit path `{}`: {error}",
         path.display()
     ))
-}
-
-#[cfg(unix)]
-fn set_regular_file_mode(path: &Path, executable: bool) -> EngineResult<()> {
-    use std::os::unix::fs::PermissionsExt as _;
-
-    let mode = if executable { 0o755 } else { 0o644 };
-    let permissions = fs::Permissions::from_mode(mode);
-    fs::set_permissions(path, permissions).map_err(|error| materialization_error(path, error))
-}
-
-#[cfg(not(unix))]
-#[expect(
-    clippy::unnecessary_wraps,
-    reason = "shared cross-platform signature; Unix permission updates are fallible"
-)]
-fn set_regular_file_mode(_path: &Path, _executable: bool) -> EngineResult<()> {
-    Ok(())
 }
 
 #[cfg(unix)]
@@ -1064,151 +752,6 @@ fn create_materialized_symlink(path: &Path, target: &[u8]) -> std::io::Result<()
 #[cfg(not(any(unix, windows)))]
 fn create_materialized_symlink(path: &Path, target: &[u8]) -> std::io::Result<()> {
     fs::write(path, target)
-}
-
-struct BatchBlobReader {
-    child: Option<Child>,
-    stdin: Option<ChildStdin>,
-    stdout: BufReader<ChildStdout>,
-}
-
-impl BatchBlobReader {
-    fn spawn(repo_root: &Path) -> EngineResult<Self> {
-        let mut command = git_command(repo_root);
-        command
-            .args(["cat-file", "--batch"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null());
-        let mut child = command.spawn().map_err(|error| {
-            EngineError::new(format!("could not start Git object reader: {error}"))
-        })?;
-        let stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| EngineError::new("Git object reader has no stdin pipe"))?;
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| EngineError::new("Git object reader has no stdout pipe"))?;
-        Ok(Self {
-            child: Some(child),
-            stdin: Some(stdin),
-            stdout: BufReader::new(stdout),
-        })
-    }
-
-    fn copy_blob(&mut self, object_id: &str, path: &Path, target: &mut File) -> EngineResult<()> {
-        let size = self.request_blob(object_id, path)?;
-        let copied = std::io::copy(&mut self.stdout.by_ref().take(size), target)
-            .map_err(|error| materialization_error(path, error))?;
-        if copied != size {
-            return Err(EngineError::new(format!(
-                "Git object reader returned {copied} of {size} bytes for `{}`",
-                path.display()
-            )));
-        }
-        self.consume_blob_terminator(path)
-    }
-
-    fn read_blob(&mut self, object_id: &str, path: &Path) -> EngineResult<Vec<u8>> {
-        let size = self.request_blob(object_id, path)?;
-        let size = usize::try_from(size).map_err(|error| materialization_error(path, error))?;
-        let mut bytes = vec![0; size];
-        self.stdout
-            .read_exact(&mut bytes)
-            .map_err(|error| materialization_error(path, error))?;
-        self.consume_blob_terminator(path)?;
-        Ok(bytes)
-    }
-
-    fn request_blob(&mut self, object_id: &str, path: &Path) -> EngineResult<u64> {
-        let stdin = self
-            .stdin
-            .as_mut()
-            .ok_or_else(|| EngineError::new("Git object reader stdin is closed"))?;
-        writeln!(stdin, "{object_id}").map_err(|error| materialization_error(path, error))?;
-        stdin
-            .flush()
-            .map_err(|error| materialization_error(path, error))?;
-
-        let mut header = Vec::new();
-        self.stdout
-            .read_until(b'\n', &mut header)
-            .map_err(|error| materialization_error(path, error))?;
-        let header = std::str::from_utf8(&header)
-            .map_err(|error| materialization_error(path, error))?
-            .trim_end();
-        let mut fields = header.split_ascii_whitespace();
-        let returned_id = fields.next().unwrap_or_default();
-        let object_type = fields.next().unwrap_or_default();
-        let size = fields.next().unwrap_or_default();
-        if returned_id != object_id || object_type != "blob" || fields.next().is_some() {
-            return Err(EngineError::new(format!(
-                "unexpected Git object response `{header}` for `{}`",
-                path.display()
-            )));
-        }
-        size.parse::<u64>()
-            .map_err(|error| materialization_error(path, error))
-    }
-
-    fn consume_blob_terminator(&mut self, path: &Path) -> EngineResult<()> {
-        let mut terminator = [0; 1];
-        self.stdout
-            .read_exact(&mut terminator)
-            .map_err(|error| materialization_error(path, error))?;
-        if terminator != *b"\n" {
-            return Err(EngineError::new(format!(
-                "Git object response for `{}` had no terminator",
-                path.display()
-            )));
-        }
-        Ok(())
-    }
-
-    fn finish(mut self) -> EngineResult<()> {
-        self.stdin.take();
-        let status = self
-            .child
-            .take()
-            .ok_or_else(|| EngineError::new("Git object reader is already closed"))?
-            .wait()
-            .map_err(|error| {
-                EngineError::new(format!("could not wait for Git object reader: {error}"))
-            })?;
-        if !status.success() {
-            return Err(EngineError::new(format!(
-                "Git object reader exited with status {status}"
-            )));
-        }
-        Ok(())
-    }
-}
-
-impl Drop for BatchBlobReader {
-    fn drop(&mut self) {
-        self.stdin.take();
-        if let Some(mut child) = self.child.take() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-    }
-}
-
-fn remove_registered_worktree(repo_root: &Path, destination: &Path) {
-    let _ = git_command(repo_root)
-        .args(["worktree", "remove", "--force"])
-        .arg(destination)
-        .output();
-}
-
-impl Drop for TemporaryBaseWorktree {
-    fn drop(&mut self) {
-        // The snapshot was deregistered in `create`, so cleanup removes only
-        // the directory and runs no `git` subprocess.
-        let _ = fs::remove_dir_all(&self.path);
-    }
 }
 
 /// Resolve the analysis root inside a detached base worktree.
@@ -1257,11 +800,12 @@ pub fn remap_cache_dir_for_base_worktree(
     base_worktree_root: &Path,
     cache_dir: &Path,
 ) -> PathBuf {
+    let sibling_cache = reusable_worktree_cache_dir_for_root(base_worktree_root);
     if !cache_dir.is_absolute() {
-        return cache_dir.to_path_buf();
+        return sibling_cache.unwrap_or_else(|| cache_dir.to_path_buf());
     }
     if let Ok(relative) = cache_dir.strip_prefix(current_root) {
-        return base_worktree_root.join(relative);
+        return sibling_cache.unwrap_or_else(|| base_worktree_root.join(relative));
     }
     let canonical_root =
         dunce::canonicalize(current_root).unwrap_or_else(|_| current_root.to_path_buf());
@@ -1272,49 +816,15 @@ pub fn remap_cache_dir_for_base_worktree(
         .find_map(|candidate| candidate.strip_prefix(&canonical_root).ok())
         .map_or_else(
             || cache_dir.to_path_buf(),
-            |relative| base_worktree_root.join(relative),
+            |relative| sibling_cache.unwrap_or_else(|| base_worktree_root.join(relative)),
         )
-}
-
-/// Analysis root for a detached base worktree, and whether the base commit
-/// contains it at all.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum BaseAnalysisRoot {
-    /// The head analysis root maps onto a directory that the base commit
-    /// contains, so the base snapshot is analyzed there.
-    Present(PathBuf),
-    /// The head analysis root maps onto a directory the base commit does not
-    /// contain, such as a package added on the branch. Everything under it is
-    /// new, so the base snapshot for that root is empty.
-    NewInHead(PathBuf),
-}
-
-/// Resolve the analysis root inside a detached base worktree and report
-/// whether the base commit contains it.
-///
-/// A root that the base commit does not contain is the ordinary shape of
-/// auditing a package added on the branch. Analyzing the whole base worktree
-/// instead would compare a subdirectory head snapshot against a
-/// whole-repository base snapshot, whose key spaces do not intersect, and
-/// refusing the call would blame a `root` the caller spelled correctly.
-#[must_use]
-pub fn resolve_base_analysis_root(
-    current_root: &Path,
-    base_worktree_root: &Path,
-) -> BaseAnalysisRoot {
-    let root = base_analysis_root(current_root, base_worktree_root);
-    if root.is_dir() {
-        BaseAnalysisRoot::Present(root)
-    } else {
-        BaseAnalysisRoot::NewInHead(root)
-    }
 }
 
 /// Auto-detect the base ref used by changed-code audit when no explicit base
 /// or environment override is set.
 ///
 /// The base is the `git merge-base` (fork point) against the branch's upstream
-/// or the remote default, mirroring the `fallow hooks install --target git`
+/// or the remote default, mirroring the `fallow setup hooks install --target git`
 /// pre-commit hook (issue #242). Resolving to the merge-base SHA, rather than a
 /// bare branch name, fixes the long-standing bug where the default branch was
 /// discovered via `origin/HEAD` but returned as the bare name `main` (issue
@@ -1339,7 +849,7 @@ pub fn resolve_base_analysis_root(
 /// The result also names the commits of the remote default branch that the
 /// change merged after the base, see [`merged_default_branch_refs`].
 #[must_use]
-pub fn auto_detect_audit_base_ref(root: &Path) -> Option<ResolvedAuditBase> {
+pub(crate) fn auto_detect_audit_base_ref(root: &Path) -> Option<ResolvedAuditBase> {
     let mut base = detect_audit_base_ref(root)?;
     base.inherited_refs = merged_default_branch_refs(root, &base.git_ref);
     Some(base)
@@ -1352,12 +862,14 @@ fn detect_audit_base_ref(root: &Path) -> Option<ResolvedAuditBase> {
                 git_ref: sha,
                 description: Some(format!("merge-base with {upstream}")),
                 inherited_refs: Vec::new(),
+                detected: true,
             });
         }
         return Some(ResolvedAuditBase {
             description: Some(format!("{upstream} (tip)")),
             git_ref: upstream,
             inherited_refs: Vec::new(),
+            detected: true,
         });
     }
 
@@ -1367,12 +879,14 @@ fn detect_audit_base_ref(root: &Path) -> Option<ResolvedAuditBase> {
                 git_ref: sha,
                 description: Some(format!("merge-base with {remote_ref}")),
                 inherited_refs: Vec::new(),
+                detected: true,
             });
         }
         return Some(ResolvedAuditBase {
             description: Some(format!("{remote_ref} (tip)")),
             git_ref: remote_ref,
             inherited_refs: Vec::new(),
+            detected: true,
         });
     }
 
@@ -1382,6 +896,7 @@ fn detect_audit_base_ref(root: &Path) -> Option<ResolvedAuditBase> {
                 git_ref: candidate.to_string(),
                 description: Some(format!("local {candidate}")),
                 inherited_refs: Vec::new(),
+                detected: true,
             });
         }
     }
@@ -1436,30 +951,10 @@ fn git_is_ancestor(root: &Path, ancestor: &str, descendant: &str) -> Option<bool
     }
 }
 
-/// Short SHA for the current HEAD.
-#[must_use]
-pub fn short_head_sha(root: &Path) -> Option<String> {
-    run_git(root, &["rev-parse", "--short", "HEAD"])
-}
-
-/// Full SHA for the current HEAD.
-///
-/// `Ok(None)` means git ran and HEAD does not resolve: the directory is not a
-/// repository, or the current branch has no commit yet. `Err` means git could not
-/// be started, so a caller can name that cause in its own error text.
-///
-/// # Errors
-///
-/// Returns the spawn error when the `git` process cannot be started.
-pub fn head_sha(root: &Path) -> std::io::Result<Option<String>> {
-    let output = git_command(root).args(["rev-parse", "HEAD"]).output()?;
-    if !output.status.success() {
-        return Ok(None);
-    }
-    let value = String::from_utf8_lossy(&output.stdout);
-    let trimmed = value.trim();
-    Ok((!trimmed.is_empty()).then(|| trimmed.to_owned()))
-}
+#[path = "repo_refs_commit.rs"]
+mod commit;
+pub use commit::short_merge_base;
+pub use commit::{head_sha, short_head_sha};
 
 /// Resolve a concrete `--changed-workspaces` ref for project-level next steps.
 ///
@@ -1475,7 +970,7 @@ pub fn default_workspace_ref(root: &Path, workspace_patterns: &[String]) -> Opti
 
 /// Resolve a concrete `--changed-workspaces` ref using existing workspace data.
 #[must_use]
-pub fn default_workspace_ref_for_workspaces(
+pub(crate) fn default_workspace_ref_for_workspaces(
     root: &Path,
     workspaces: &[WorkspaceInfo],
 ) -> Option<String> {
@@ -1484,29 +979,8 @@ pub fn default_workspace_ref_for_workspaces(
     }
     detect_remote_default_ref(root)
 }
-
-/// Git identities for the current user in forms useful for self-routing.
-///
-/// Includes `user.email`, its local-part handle, a GitHub no-reply unwrapped
-/// handle when applicable, and `user.name`. Missing config values are ignored.
-#[must_use]
-pub fn current_user_identities(root: &Path) -> Vec<String> {
-    let mut ids = Vec::new();
-    if let Some(email) = read_git_config(root, "user.email") {
-        if let Some((local, _)) = email.split_once('@') {
-            ids.push(local.rsplit('+').next().unwrap_or(local).to_owned());
-        }
-        ids.push(email);
-    }
-    if let Some(name) = read_git_config(root, "user.name") {
-        ids.push(name);
-    }
-    ids
-}
-
-fn read_git_config(root: &Path, key: &str) -> Option<String> {
-    run_git(root, &["config", "--get", key])
-}
+pub(crate) use crate::git_identity::{current_user_email, current_user_identities};
+pub use crate::repo_refs_fast::default_workspace_ref_with_common_dir;
 
 fn git_ref_exists(root: &Path, reference: &str) -> bool {
     run_git(root, &["rev-parse", "--verify", "--quiet", reference]).is_some()
@@ -1518,7 +992,7 @@ fn git_ref_exists(root: &Path, reference: &str) -> bool {
 /// checked, so the extra canonicalization is a by-construction guard rather
 /// than a behavior change. It keeps both sides of the prefix comparison in
 /// `base_analysis_root` in one path space.
-fn git_toplevel(root: &Path) -> Option<PathBuf> {
+pub(crate) fn git_toplevel(root: &Path) -> Option<PathBuf> {
     let toplevel = PathBuf::from(run_git(root, &["rev-parse", "--show-toplevel"])?);
     Some(dunce::canonicalize(&toplevel).unwrap_or(toplevel))
 }
@@ -1563,7 +1037,7 @@ fn base_worktree_path() -> EngineResult<PathBuf> {
         .duration_since(SystemTime::UNIX_EPOCH)
         .map_err(|err| EngineError::new(format!("system clock before unix epoch: {err}")))?
         .as_nanos();
-    Ok(std::env::temp_dir().join(base_worktree_name(nanos)))
+    crate::audit_snapshot_dir::snapshot_path(&base_worktree_name(nanos))
 }
 
 /// Compose the directory name for a base worktree taken at clock read `nanos`.
@@ -1593,7 +1067,7 @@ fn git_command(root: &Path) -> Command {
 /// callers feed these values straight back to git as refs and compare them as
 /// paths, where a trailing newline is rejected or silently mismatches. Non-UTF-8
 /// output stays `None` rather than becoming a mangled ref or path.
-fn run_git(root: &Path, args: &[&str]) -> Option<String> {
+pub(crate) fn run_git(root: &Path, args: &[&str]) -> Option<String> {
     let output = git_command(root).args(args).output().ok()?;
     if !output.status.success() {
         return None;
@@ -1611,7 +1085,7 @@ mod tests {
     use super::*;
 
     fn git(root: &Path, args: &[&str]) -> String {
-        let output = git_command(root)
+        let output = crate::git_fixture::fixture_git_command(root)
             .args(args)
             .output()
             .expect("git command starts");
@@ -1626,9 +1100,6 @@ mod tests {
     fn init_repo(root: &Path) {
         fs::create_dir_all(root).expect("create repo");
         git(root, &["init", "-b", "main"]);
-        git(root, &["config", "user.name", "Test User"]);
-        git(root, &["config", "user.email", "test@example.com"]);
-        git(root, &["config", "commit.gpgsign", "false"]);
     }
 
     fn commit_all(root: &Path, message: &str) {
@@ -1654,14 +1125,7 @@ mod tests {
 
     #[cfg(unix)]
     fn write_executable(path: &Path, source: &str) {
-        use std::os::unix::fs::PermissionsExt as _;
-
-        fs::write(path, source).expect("write executable");
-        let mut permissions = fs::metadata(path)
-            .expect("executable metadata")
-            .permissions();
-        permissions.set_mode(0o755);
-        fs::set_permissions(path, permissions).expect("set executable mode");
+        crate::stub_executable::write_stub_executable(path, source);
     }
 
     /// Concurrent callers whose clock reads land in the same tick must still
@@ -1789,35 +1253,47 @@ mod tests {
         let _ = fs::remove_dir_all(&destination);
     }
 
-    /// Pure scope unit coverage: subdir runs keep their subtree plus top-level
-    /// and ancestor ignore files; root sparse runs keep the cone; full clones
-    /// keep everything.
+    /// Git cone mode also checks out the files directly inside each ancestor
+    /// of a cone directory, such as `apps/package.json` for the cone
+    /// `apps/web`. The base snapshot must hold the same files as the host
+    /// checkout, or a workspace manifest or ignore file of the ancestor is
+    /// present at head and missing at base.
     #[test]
-    fn materialization_scope_filters_to_the_needed_working_set() {
-        let subdir = MaterializationScope {
-            subdir_prefix: Some("apps/web".to_string()),
-            sparse_dirs: None,
-        };
-        assert!(subdir.should_materialize(Path::new("apps/web/a.ts")));
-        assert!(subdir.should_materialize(Path::new("top.ts")));
-        assert!(subdir.should_materialize(Path::new(".gitignore")));
-        assert!(subdir.should_materialize(Path::new("apps/.gitignore")));
-        assert!(!subdir.should_materialize(Path::new("apps/other/b.ts")));
-        assert!(!subdir.should_materialize(Path::new("apps/.gitignore.bak")));
+    fn detached_worktree_at_the_root_keeps_files_of_cone_ancestors() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let repo = temp.path().join("repo");
+        init_repo(&repo);
+        fs::create_dir_all(repo.join("apps/web")).expect("create cone dir");
+        fs::create_dir_all(repo.join("apps/other")).expect("create sibling dir");
+        fs::write(repo.join("apps/web/a.ts"), "export const a = 1;\n").expect("write cone file");
+        fs::write(repo.join("apps/package.json"), "{}\n").expect("write ancestor manifest");
+        fs::write(repo.join("apps/.gitignore"), "dist\n").expect("write ancestor ignore");
+        fs::write(repo.join("apps/other/b.ts"), "export const b = 1;\n").expect("write sibling");
+        commit_all(&repo, "initial");
+        git(&repo, &["sparse-checkout", "init", "--cone"]);
+        git(&repo, &["sparse-checkout", "set", "apps/web"]);
+        assert!(
+            repo.join("apps/package.json").is_file(),
+            "git cone mode checks out the files of a cone ancestor"
+        );
 
-        let sparse = MaterializationScope {
-            subdir_prefix: None,
-            sparse_dirs: Some(vec!["apps/web".to_string()]),
-        };
-        assert!(sparse.should_materialize(Path::new("apps/web/a.ts")));
-        assert!(sparse.should_materialize(Path::new("top.ts")));
-        assert!(!sparse.should_materialize(Path::new("apps/other/b.ts")));
+        let destination = temp.path().join("base");
+        create_detached_base_worktree(&repo, &destination, "HEAD")
+            .expect("base worktree should be created");
 
-        let full = MaterializationScope {
-            subdir_prefix: None,
-            sparse_dirs: None,
-        };
-        assert!(full.should_materialize(Path::new("apps/other/b.ts")));
+        for kept in ["apps/web/a.ts", "apps/package.json", "apps/.gitignore"] {
+            assert!(
+                destination.join(kept).is_file(),
+                "{kept} is in the host checkout and must be in the base snapshot"
+            );
+        }
+        assert!(
+            !destination.join("apps/other/b.ts").exists(),
+            "a sibling directory of the cone stays out of the base snapshot"
+        );
+
+        remove_registered_worktree(&repo, &destination);
+        let _ = fs::remove_dir_all(&destination);
     }
 
     #[test]
@@ -1883,37 +1359,6 @@ mod tests {
         );
         fs::write(repo.join("feature.txt"), "my change\n").expect("write feature file");
         commit_all(&repo, "feature");
-
-        let detected = auto_detect_audit_base_ref(&repo).expect("base is detected");
-
-        assert_eq!(detected.git_ref, fork_point);
-        assert_eq!(
-            detected.description.as_deref(),
-            Some("merge-base with origin/main")
-        );
-        assert!(crate::validate::validate_git_ref(&detected.git_ref).is_ok());
-    }
-
-    /// Regression for issue #2699 on the remote-default branch of the
-    /// detection, where the line ending survives `strip_prefix` and reappears
-    /// inside the composed `origin/<branch>` ref.
-    #[test]
-    fn auto_detect_audit_base_ref_omits_git_line_endings_for_the_remote_default() {
-        let temp = tempfile::tempdir().expect("temp dir");
-        let repo = temp.path().join("repo");
-        init_repo(&repo);
-        fs::write(repo.join("tracked.txt"), "committed\n").expect("write tracked file");
-        commit_all(&repo, "initial");
-        let fork_point = git(&repo, &["rev-parse", "HEAD"]);
-        git(&repo, &["update-ref", "refs/remotes/origin/main", "main"]);
-        git(
-            &repo,
-            &[
-                "symbolic-ref",
-                "refs/remotes/origin/HEAD",
-                "refs/remotes/origin/main",
-            ],
-        );
 
         let detected = auto_detect_audit_base_ref(&repo).expect("base is detected");
 
@@ -2120,9 +1565,6 @@ mod tests {
         let repo = temp.path().join("repo");
         fs::create_dir_all(&repo).expect("create repo");
         git(&repo, &["init", "-b", "master"]);
-        git(&repo, &["config", "user.name", "Test User"]);
-        git(&repo, &["config", "user.email", "test@example.com"]);
-        git(&repo, &["config", "commit.gpgsign", "false"]);
         fs::write(repo.join("README.md"), "seed\n").expect("write seed");
         commit_all(&repo, "initial");
 
@@ -2289,34 +1731,6 @@ mod tests {
 
         let sha = head_sha(&repo).expect("git starts").expect("HEAD resolves");
         assert_eq!(sha, git(&repo, &["rev-parse", "HEAD"]));
-    }
-
-    /// Auditing a package added on the branch is the ordinary case where the
-    /// remapped root is absent from the base worktree. Consumers need that
-    /// reported rather than validating the joined path and refusing the call
-    /// (issue #2699).
-    #[test]
-    fn resolve_base_analysis_root_reports_a_root_absent_from_the_base() {
-        let temp = tempfile::tempdir().expect("temp dir");
-        let repo = temp.path().join("repo");
-        init_repo(&repo);
-        let existing_root = repo.join("apps").join("mobile");
-        fs::create_dir_all(&existing_root).expect("create existing root");
-        let new_root = repo.join("apps").join("new");
-        fs::create_dir_all(&new_root).expect("create new root");
-
-        let base_worktree = temp.path().join("base-worktree");
-        fs::create_dir_all(base_worktree.join("apps").join("mobile"))
-            .expect("create base subdirectory");
-
-        assert_eq!(
-            resolve_base_analysis_root(&existing_root, &base_worktree),
-            BaseAnalysisRoot::Present(base_worktree.join("apps").join("mobile"))
-        );
-        assert_eq!(
-            resolve_base_analysis_root(&new_root, &base_worktree),
-            BaseAnalysisRoot::NewInHead(base_worktree.join("apps").join("new"))
-        );
     }
 
     #[cfg(unix)]
@@ -2489,19 +1903,14 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn temporary_base_worktree_preserves_modes_symlinks_and_gitlinks() {
-        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+        use std::os::unix::fs::MetadataExt as _;
 
         let temp = tempfile::tempdir().expect("temp dir");
         let repo = temp.path().join("repo");
         init_repo(&repo);
         fs::write(repo.join("regular.txt"), "regular\n").expect("write regular file");
         let executable = repo.join("run.sh");
-        fs::write(&executable, "#!/bin/sh\nexit 0\n").expect("write executable");
-        let mut permissions = fs::metadata(&executable)
-            .expect("executable metadata")
-            .permissions();
-        permissions.set_mode(0o755);
-        fs::set_permissions(&executable, permissions).expect("set executable mode");
+        crate::stub_executable::write_stub_executable(&executable, "#!/bin/sh\nexit 0\n");
         std::os::unix::fs::symlink("regular.txt", repo.join("regular-link"))
             .expect("create symlink");
         commit_all(&repo, "files");
@@ -2746,7 +2155,7 @@ mod tests {
         materialize_base_dependency_context(host.path(), worktree.path(), &[]);
 
         let fingerprint = audit_materialized_context_fingerprint(host.path(), &[]);
-        for kind in AUDIT_MATERIALIZED_CONTEXT_DIRS {
+        for kind in &["node_modules", ".nuxt", ".astro"] {
             let target = dunce::canonicalize(targets.path().join(kind)).expect("canonical target");
             let mirrored = worktree.path().join(kind);
             assert_eq!(
@@ -2935,37 +2344,31 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn unix_context_open_does_not_block_on_fifo() {
+        use std::time::{Duration, Instant};
         let temp = tempfile::tempdir().expect("temp dir");
         let fifo = temp.path().join("pnpm-lock.yaml");
-        let status = std::process::Command::new("mkfifo")
-            .arg(&fifo)
-            .status()
-            .expect("run mkfifo");
-        assert!(status.success(), "mkfifo must create the test pipe");
-
-        let fallback_fifo = fifo.clone();
-        let fallback_writer = std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_secs(1));
-            OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(fallback_fifo)
-                .expect("open fallback FIFO writer")
+        let cmd = std::process::Command::new("mkfifo").arg(&fifo).status();
+        assert!(cmd.expect("mkfifo").success(), "mkfifo must create pipe");
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let fallback = fifo.clone();
+        let writer = std::thread::spawn(move || {
+            if done_rx.recv_timeout(Duration::from_secs(1)).is_err() {
+                let _ = OpenOptions::new().read(true).write(true).open(fallback);
+            }
         });
-        let started = std::time::Instant::now();
+        let started = Instant::now();
         let fingerprint = fingerprint_context_file_at(&fifo, "pnpm-lock.yaml");
-        let elapsed = started.elapsed();
-
         assert!(
-            elapsed < std::time::Duration::from_millis(500),
-            "nonblocking FIFO open took {elapsed:?}"
+            started.elapsed() < Duration::from_millis(500),
+            "FIFO open blocked"
         );
         assert_eq!(
             fingerprint.state,
             AuditContextPathState::Unreadable(CONTEXT_SPECIAL_FILE_STATE.to_string())
         );
         assert!(fingerprint.content_hash.is_none());
-        drop(fallback_writer.join().expect("fallback writer"));
+        let _ = done_tx.send(());
+        writer.join().expect("fallback writer");
     }
 
     #[cfg(unix)]

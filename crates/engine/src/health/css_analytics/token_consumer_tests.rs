@@ -23,12 +23,224 @@ fn write_file(root: &Path, id: u32, relative: &str, body: &str) -> DiscoveredFil
     }
 }
 
-/// A `CssTokenSets` populated from a single stylesheet's `@theme` / `@apply`
-/// / `var()` content (exercises the real located scans in `record_theme`).
+/// A `CssTokenSets` populated from a single stylesheet's `@theme`, `@apply`,
+/// and `var()` content.
 fn tokens_from(theme_css: &str, rel: &str) -> CssTokenSets {
     let mut tokens = CssTokenSets::default();
-    tokens.record_theme(theme_css, rel);
+    tokens.record_stylesheet_tokens(fallow_extract::css::scan_stylesheet_tokens(theme_css), rel);
     tokens
+}
+
+#[test]
+fn separate_plain_css_file_var_read_registers_css_var_consumer() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::write(
+        root.join("package.json"),
+        r#"{"dependencies":{"tailwindcss":"4.0.0"}}"#,
+    )
+    .unwrap();
+    let theme_file = write_file(
+        root,
+        0,
+        "src/theme.css",
+        "@theme {\n  --color-brand: #112233;\n}\n",
+    );
+    let consumer_file = write_file(
+        root,
+        1,
+        "src/button.css",
+        ".btn {\n  color: var(--color-brand);\n}\n",
+    );
+    let files = vec![theme_file, consumer_file];
+    let config = config_at(root);
+    let (walk, _) = walk_css_files(
+        &files,
+        HealthScanCtx {
+            config: &config,
+            ignore_set: &globset::GlobSet::empty(),
+            changed_files: None,
+            output_changed_files: None,
+            ws_roots: None,
+        },
+        false,
+        false,
+    );
+    let out = build_token_consumers(&TokenConsumersInput {
+        tokens: &walk.tokens,
+        files: &files,
+        config: &config,
+        ignore_set: &globset::GlobSet::empty(),
+        changed_files: None,
+        ws_roots: None,
+    });
+    let brand = out
+        .iter()
+        .find(|token| token.token == "--color-brand")
+        .unwrap();
+    assert_eq!(brand.consumer_count, 1);
+    assert_eq!(brand.consumers[0].path, "src/button.css");
+    assert_eq!(brand.consumers[0].kind, ConsumerKind::CssVar);
+}
+
+#[test]
+fn container_style_query_credits_theme_token_and_registered_property() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::write(
+        root.join("package.json"),
+        r#"{"dependencies":{"tailwindcss":"4.0.0"}}"#,
+    )
+    .unwrap();
+    let theme_file = write_file(
+        root,
+        0,
+        "src/theme.css",
+        "@theme {\n  --color-brand: #112233;\n  --color-dead: #445566;\n}\n\
+         @property --used-angle {\n  syntax: \"<angle>\";\n  inherits: false;\n  initial-value: 0deg;\n}\n\
+         @property --dead-angle {\n  syntax: \"<angle>\";\n  inherits: false;\n  initial-value: 0deg;\n}\n",
+    );
+    let consumer_file = write_file(
+        root,
+        1,
+        "src/card.css",
+        "@container style(--color-brand: #112233) {\n  .card { color: blue; }\n}\n\
+         @container style(--used-angle: 45deg) {\n  .card { opacity: 1; }\n}\n",
+    );
+    let files = vec![theme_file, consumer_file];
+    let config = config_at(root);
+    let report = compute_css_analytics_report(
+        &files,
+        &[],
+        HealthScanCtx {
+            config: &config,
+            ignore_set: &globset::GlobSet::empty(),
+            changed_files: None,
+            output_changed_files: None,
+            ws_roots: None,
+        },
+    )
+    .expect("css_analytics present")
+    .report;
+
+    let unused_theme: Vec<&str> = report
+        .unused_theme_tokens
+        .iter()
+        .map(|entry| entry.token.as_str())
+        .collect();
+    assert_eq!(unused_theme, vec!["--color-dead"]);
+
+    let brand = report
+        .token_consumers
+        .iter()
+        .find(|entry| entry.token == "--color-brand")
+        .expect("theme token consumer entry");
+    assert_eq!(brand.consumer_count, 1);
+    assert_eq!(brand.consumers[0].path, "src/card.css");
+    assert_eq!(brand.consumers[0].line, 1);
+    assert_eq!(brand.consumers[0].kind, ConsumerKind::CssVar);
+
+    let unused_props: Vec<&str> = report
+        .unused_at_rules
+        .iter()
+        .map(|entry| entry.name.as_str())
+        .collect();
+    assert_eq!(unused_props, vec!["--dead-angle"]);
+}
+
+#[test]
+fn hoisted_sass_container_style_query_records_one_read_on_original_line() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::write(
+        root.join("package.json"),
+        r#"{"dependencies":{"tailwindcss":"4.0.0"}}"#,
+    )
+    .unwrap();
+    let theme_file = write_file(
+        root,
+        0,
+        "src/theme.css",
+        "@theme {\n  --color-brand: #112233;\n  --color-hoisted: #223344;\n}\n\
+         @property --theme {\n  syntax: \"*\";\n  inherits: false;\n}\n\
+         @property --mode {\n  syntax: \"*\";\n  inherits: false;\n}\n\
+         @property --dead {\n  syntax: \"*\";\n  inherits: false;\n}\n",
+    );
+    let scss_file = write_file(
+        root,
+        1,
+        "src/card.scss",
+        ".card {\n\
+         \x20 color: red;\n\
+         \n\
+         \x20 @container style(--color-brand: red) {\n\
+         \x20   color: blue;\n\
+         \n\
+         \x20   &__title {\n\
+         \x20     color: green;\n\
+         \x20   }\n\
+         \n\
+         \x20   &__body {\n\
+         \x20     color: pink;\n\
+         \x20   }\n\
+         \x20 }\n\
+         }\n\
+         .panel {\n\
+         \x20 @container style(--color-hoisted: red) {\n\
+         \x20   &__item {\n\
+         \x20     color: green;\n\
+         \x20   }\n\
+         \x20 }\n\
+         }\n\
+         @container style(--theme: dark) { @include dark-mode; }\n\
+         @container style(--mode: #{$dark}) { .a { color: red; } }\n",
+    );
+    let files = vec![theme_file, scss_file];
+    let config = config_at(root);
+    let report = compute_css_analytics_report(
+        &files,
+        &[],
+        HealthScanCtx {
+            config: &config,
+            ignore_set: &globset::GlobSet::empty(),
+            changed_files: None,
+            output_changed_files: None,
+            ws_roots: None,
+        },
+    )
+    .expect("css_analytics present")
+    .report;
+
+    let brand_css_var_lines: Vec<u32> = report
+        .token_consumers
+        .iter()
+        .find(|entry| entry.token == "--color-brand")
+        .expect("brand consumer")
+        .consumers
+        .iter()
+        .filter(|loc| loc.kind == ConsumerKind::CssVar)
+        .map(|loc| loc.line)
+        .collect();
+    assert_eq!(brand_css_var_lines, vec![4]);
+
+    let hoisted_css_var_lines: Vec<u32> = report
+        .token_consumers
+        .iter()
+        .find(|entry| entry.token == "--color-hoisted")
+        .expect("hoisted consumer")
+        .consumers
+        .iter()
+        .filter(|loc| loc.kind == ConsumerKind::CssVar)
+        .map(|loc| loc.line)
+        .collect();
+    assert_eq!(hoisted_css_var_lines, vec![17]);
+
+    let unused_props: Vec<&str> = report
+        .unused_at_rules
+        .iter()
+        .map(|entry| entry.name.as_str())
+        .collect();
+    assert_eq!(unused_props, vec!["--dead"]);
 }
 
 #[test]
@@ -354,21 +566,33 @@ fn tailwind_utility_is_not_a_typo_of_an_authored_class() {
         root,
         0,
         "src/styles/global.css",
-        "@import \"tailwindcss\";\n",
+        "@import \"tailwindcss\";\n\
+         .container { width: 100%; }\n\
+         .container-normal { width: 50%; }\n\
+         .container-size { width: 75%; }\n\
+         .container-header { font-weight: bold; }\n",
     );
     let header = write_file(
         root,
         1,
         "src/components/Header.astro",
-        "<div class=\"w-full\"></div>\n<img class=\"wl-full card-titl\" />\n\
+        "<div class=\"w-full @container @container-normal @container-size\"></div>\n\
+         <img class=\"wl-full card-titl container-headr @container-header\" />\n\
          <style>\n.wl-full { width: 90%; }\n.card-title { color: red; }\n</style>\n",
     );
 
     let computation = assert_cached_css_report_parity(root, &[entry, header], &[]);
     assert_eq!(
         unresolved_pairs(&computation),
-        vec![("card-titl".to_owned(), "card-title".to_owned())],
-        "a Tailwind utility is skipped, an authored-class typo is still reported"
+        vec![
+            (
+                "@container-header".to_owned(),
+                "container-header".to_owned()
+            ),
+            ("card-titl".to_owned(), "card-title".to_owned()),
+            ("container-headr".to_owned(), "container-header".to_owned()),
+        ],
+        "Tailwind utilities are skipped, authored-class typos and non-Tailwind @container-* tokens remain reported"
     );
 }
 
@@ -596,8 +820,7 @@ fn cva_blocks_for(root: &Path, relative: &str) -> Vec<fallow_output::CvaDuplicat
     .unwrap();
     let button = write_file(root, 0, relative, DUPLICATE_CVA_BUTTON);
     css_computation(root, &[button])
-        .map(|computation| computation.report.cva_duplicate_variant_blocks)
-        .unwrap_or_default()
+        .map_or_default(|computation| computation.report.cva_duplicate_variant_blocks)
 }
 
 #[test]
@@ -719,6 +942,108 @@ fn lazy_styling_candidates_preserve_css_deep_near_duplicates() {
     }));
 }
 
+fn compute_css_analytics_report_with_depth(
+    files: &[fallow_types::discover::DiscoveredFile],
+    modules: &[fallow_types::extract::ModuleInfo],
+    ctx: HealthScanCtx<'_>,
+    css_deep: bool,
+) -> Option<CssAnalyticsComputation> {
+    compute_css_analytics_report_with_delta(CssAnalyticsReportInput {
+        files,
+        modules,
+        ctx,
+        css_deep,
+        workspaces: None,
+        styling_artifacts: None,
+        delta_mode: None,
+    })
+}
+
+#[test]
+fn explicit_css_deep_controls_full_scan_near_duplicate_tokens() {
+    let tw_dir = tempfile::tempdir().unwrap();
+    let tw_root = tw_dir.path();
+    std::fs::write(
+        tw_root.join("package.json"),
+        r#"{"dependencies":{"tailwindcss":"4.0.0"}}"#,
+    )
+    .unwrap();
+    let theme = write_file(
+        tw_root,
+        0,
+        "src/theme.css",
+        "@theme {\n  --color-zbrand: #f05a28;\n  --color-abrand: rgb(240 90 41);\n}\n",
+    );
+    let tw_config = config_at(tw_root);
+    let tw_ctx = HealthScanCtx {
+        config: &tw_config,
+        ignore_set: &globset::GlobSet::empty(),
+        changed_files: None,
+        output_changed_files: None,
+        ws_roots: None,
+    };
+
+    let tw_deep =
+        compute_css_analytics_report_with_depth(std::slice::from_ref(&theme), &[], tw_ctx, true)
+            .unwrap();
+    assert_eq!(tw_deep.report.near_duplicate_theme_tokens.len(), 1);
+    assert_eq!(tw_deep.report.summary.near_duplicate_theme_tokens, 1);
+
+    let tw_shallow =
+        compute_css_analytics_report_with_depth(std::slice::from_ref(&theme), &[], tw_ctx, false)
+            .unwrap();
+    assert!(tw_shallow.report.near_duplicate_theme_tokens.is_empty());
+    assert_eq!(tw_shallow.report.summary.near_duplicate_theme_tokens, 0);
+
+    let sx_dir = tempfile::tempdir().unwrap();
+    let sx_root = sx_dir.path();
+    std::fs::write(
+        sx_root.join("package.json"),
+        r#"{"dependencies":{"@stylexjs/stylex":"0.1.0"}}"#,
+    )
+    .unwrap();
+    let base = write_file(
+        sx_root,
+        0,
+        "src/base-tokens.stylex.ts",
+        "import * as stylex from '@stylexjs/stylex';\n\
+         export const vars = stylex.unstable_defineVarsNested({ color: { brand: '#33679a' } });\n",
+    );
+    let feature = write_file(
+        sx_root,
+        1,
+        "src/feature-tokens.stylex.ts",
+        "import * as stylex from '@stylexjs/stylex';\n\
+         export const featureVars = stylex.unstable_defineVarsNested({ color: { accent: '#33679b' } });\n",
+    );
+    let sx_files = vec![base, feature];
+    let sx_modules: Vec<fallow_types::extract::ModuleInfo> = sx_files
+        .iter()
+        .map(|file| {
+            let source = std::fs::read_to_string(&file.path).unwrap();
+            fallow_extract::parse_source_to_module(file.id, &file.path, &source, 0, true)
+        })
+        .collect();
+    let sx_config = config_at(sx_root);
+    let sx_ctx = HealthScanCtx {
+        config: &sx_config,
+        ignore_set: &globset::GlobSet::empty(),
+        changed_files: None,
+        output_changed_files: None,
+        ws_roots: None,
+    };
+
+    let sx_deep =
+        compute_css_analytics_report_with_depth(&sx_files, &sx_modules, sx_ctx, true).unwrap();
+    assert_eq!(sx_deep.report.near_duplicate_css_in_js_tokens.len(), 1);
+    assert_eq!(sx_deep.report.summary.near_duplicate_css_in_js_tokens, 1);
+
+    let sx_shallow =
+        compute_css_analytics_report_with_depth(&sx_files, &sx_modules, sx_ctx, false).unwrap();
+    assert!(sx_shallow.report.near_duplicate_css_in_js_tokens.is_empty());
+    assert_eq!(sx_shallow.report.summary.near_duplicate_css_in_js_tokens, 0);
+}
+
 // --- CSS program Phase 3d: CSS-in-JS design-token blast-radius ---
 
 /// Like [`css_computation`] but parses each file into a `ModuleInfo` so the
@@ -741,7 +1066,7 @@ fn css_computation_3d_with_filters(
     files: &[DiscoveredFile],
     changed_files: Option<&rustc_hash::FxHashSet<std::path::PathBuf>>,
     output_changed_files: Option<&rustc_hash::FxHashSet<std::path::PathBuf>>,
-    ws_roots: Option<&[std::path::PathBuf]>,
+    ws_roots: Option<&crate::workspace_scope::WorkspaceScope>,
 ) -> CssAnalyticsComputation {
     let config = config_at(root);
     let modules: Vec<fallow_types::extract::ModuleInfo> = files

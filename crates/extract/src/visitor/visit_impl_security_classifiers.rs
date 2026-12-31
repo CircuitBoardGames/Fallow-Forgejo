@@ -5,6 +5,7 @@ use oxc_ast::ast::{
 
 use fallow_types::extract::{SecurityUrlShape, SinkArgKind, SinkLiteralValue, SinkObjectProperty};
 
+use super::visit_source_paths::is_allowed_call;
 use super::{ModuleInfoExtractor, flatten_callee_path, unwrap_parens, unwrap_static_expr};
 use crate::js_text::JsText;
 
@@ -320,7 +321,7 @@ pub(super) fn is_static_write_head_headers(expr: &Expression<'_>) -> bool {
             let ObjectPropertyKind::ObjectProperty(property) = property else {
                 return false;
             };
-            !property.computed
+            !property.key.is_computed()
                 && property.key.static_name().is_some()
                 && is_static_header_value(&property.value)
         }),
@@ -356,7 +357,10 @@ fn is_static_header_primitive(expr: &Expression<'_>) -> bool {
 /// and exclude safe ones (object literal, the parameterized form). Static
 /// TypeScript wrappers are unwrapped first; a `+` `BinaryExpression` is treated
 /// as a string concatenation.
-pub(super) fn classify_arg_kind(expr: &Expression<'_>) -> SinkArgKind {
+pub(super) fn classify_arg_kind(
+    expr: &Expression<'_>,
+    allow_optional: &dyn Fn(&str, &[&str]) -> bool,
+) -> SinkArgKind {
     match unwrap_static_expr(expr) {
         Expression::TemplateLiteral(_) => SinkArgKind::TemplateWithSubst,
         Expression::BinaryExpression(bin) if bin.operator == BinaryOperator::Addition => {
@@ -364,6 +368,9 @@ pub(super) fn classify_arg_kind(expr: &Expression<'_>) -> SinkArgKind {
         }
         Expression::ObjectExpression(_) => SinkArgKind::Object,
         Expression::CallExpression(_) => SinkArgKind::Call,
+        Expression::ChainExpression(chain) if is_allowed_call(chain, allow_optional) => {
+            SinkArgKind::Call
+        }
         _ => SinkArgKind::Other,
     }
 }
@@ -450,11 +457,7 @@ pub(super) fn object_key_metadata(expr: &Expression<'_>) -> ObjectKeyMetadata {
     let mut keys = Vec::new();
     let mut complete = true;
     for prop in &obj.properties {
-        let ObjectPropertyKind::ObjectProperty(prop) = prop else {
-            complete = false;
-            continue;
-        };
-        let Some(key) = prop.key.static_name() else {
+        let Some(key) = prop.key().and_then(oxc_ast::ast::PropertyKey::static_name) else {
             complete = false;
             continue;
         };
@@ -507,6 +510,26 @@ fn append_static_url_prefix(
         }
         _ => false,
     }
+}
+
+/// Whether a non-literal URL starts with `/` and one more literal character
+/// other than `/` or `\`, for example `/o/${x}` or `/settings?tab=${x}`. A URL
+/// parser reads such a target as a path on the current origin, whatever the
+/// dynamic part holds. A dynamic first character (`/${x}`) can make the target
+/// protocol-relative (`//host`), so it does not qualify.
+pub(super) fn has_literal_same_origin_path_prefix(
+    expr: &Expression<'_>,
+    extractor: &ModuleInfoExtractor,
+) -> bool {
+    let mut prefix = String::new();
+    append_static_url_prefix(expr, extractor, &mut prefix);
+    // URL parsers remove ASCII tabs and line breaks anywhere in the input, so
+    // `/\t/host` parses as `//host`.
+    if prefix.chars().any(char::is_control) {
+        return false;
+    }
+    let mut chars = prefix.trim_start().chars();
+    chars.next() == Some('/') && chars.next().is_some_and(|next| !matches!(next, '/' | '\\'))
 }
 
 fn has_fixed_url_origin_or_root(prefix: &str, complete: bool) -> bool {

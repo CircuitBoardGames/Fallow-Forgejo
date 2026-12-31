@@ -13,6 +13,7 @@ on:
       - 'crates/extract/**'
       - 'crates/core/**'
       - 'crates/types/**'
+      - 'crates/io/**'
       - 'crates/graph/**'
       - 'crates/config/**'
       - 'crates/security/**'
@@ -45,7 +46,10 @@ jobs:
   fuzz-smoke:
     name: Fuzz harness smoke
     runs-on: ubuntu-26.04
-    timeout-minutes: 45
+    # The step fuzzes each target for FUZZ_TIME_SECONDS, one after the other.
+    # A scheduled run needs about 55 minutes of fuzz time and 12 minutes of
+    # build time, so it gets a higher limit than a push run.
+    timeout-minutes: ${{ github.event_name == 'schedule' && 90 || 45 }}
     permissions:
       contents: read
     steps:
@@ -57,13 +61,13 @@ jobs:
         with:
           toolchain: nightly-2026-07-20
 
-      - uses: Swatinem/rust-cache@c8037a86dde8214a8310e9f54a8fc61ab362aa31 # v2
+      - uses: Swatinem/rust-cache@40880b8e0c0c94957362ab1608d2c2b424e2f026 # v2
         with:
           workspaces: fuzz -> target
           key: fuzz-smoke-nightly-2026-07-20-cargo-fuzz-0.13.2
 
       - name: Install cargo-fuzz
-        uses: taiki-e/install-action@68a389c788b2cd04016ce8c80ee23b80d2ab3d68 # v2.88.1
+        uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2.91.6
         with:
           tool: cargo-fuzz@0.13.2
           fallback: cargo-install
@@ -71,10 +75,19 @@ jobs:
       - name: Verify locked fuzz dependencies
         run: cargo +nightly-2026-07-20 metadata --locked --no-deps --manifest-path fuzz/Cargo.toml --format-version 1 > /dev/null
 
+      # The sanitizer build of the fallow crates needs more memory than the
+      # runner has. The kernel then stops the build with exit code 143.
+      - name: Add swap for the sanitizer build
+        run: bash scripts/ci-add-swap.sh /swap-fuzz 16
+
       - name: Run bounded fuzz smoke
         shell: bash
         run: |
           set -u
+          # Four parallel compiles fit only with the extra swap.
+          if ! swapon --show=NAME --noheadings | grep -qx /swap-fuzz; then
+            export CARGO_BUILD_JOBS=3
+          fi
           targets=(fuzz_sfc fuzz_mdx fuzz_astro fuzz_css fuzz_scripts fuzz_extract fuzz_config_glob fuzz_workspace_manifests fuzz_config_files fuzz_extract_cache fuzz_codeowners)
           failed=0
           for target in "${targets[@]}"; do

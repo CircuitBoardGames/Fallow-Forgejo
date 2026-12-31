@@ -49,7 +49,7 @@ pub(super) struct ComponentTemplateUnitScope<'a> {
     pub(super) config_root: &'a Path,
     pub(super) ignore_set: &'a globset::GlobSet,
     pub(super) changed_files: Option<&'a rustc_hash::FxHashSet<PathBuf>>,
-    pub(super) ws_roots: Option<&'a [PathBuf]>,
+    pub(super) ws_roots: Option<&'a crate::workspace_scope::WorkspaceScope>,
 }
 
 /// Collect every in-scope synthetic `<template>` unit, keyed by its component
@@ -80,11 +80,13 @@ pub(super) fn collect_component_template_units(
             if fc.name.as_str() != "<template>" {
                 continue;
             }
-            if crate::suppress::is_suppressed(
-                &module.suppressions,
-                fc.line,
-                crate::suppress::IssueKind::Complexity,
-            ) {
+            if [
+                crate::suppress::Rule::HighCyclomaticComplexity,
+                crate::suppress::Rule::HighCognitiveComplexity,
+            ]
+            .into_iter()
+            .all(|rule| crate::suppress::is_suppressed(&module.suppressions, fc.line, rule))
+            {
                 continue;
             }
             by_owner
@@ -112,7 +114,7 @@ fn template_module_in_scope(path: &Path, scope: &ComponentTemplateUnitScope<'_>)
         return false;
     }
     if let Some(ws) = scope.ws_roots
-        && !ws.iter().any(|root| path.starts_with(root))
+        && !ws.contains(path)
     {
         return false;
     }
@@ -299,6 +301,7 @@ fn make_component_rollup_violation(
         threshold_source: applied
             .override_index
             .map(|_| fallow_output::ThresholdSource::Override),
+        override_comment_line: None,
         max_file_lines: None,
     }
 }

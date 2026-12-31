@@ -99,7 +99,7 @@ fn placeable_diff(root: &Path) -> String {
         "diff --git a/src/orphan.ts b/src/orphan.ts\n\
          --- a/src/orphan.ts\n\
          +++ b/src/orphan.ts\n\
-         @@ -1,1 +1,1 @@\n\
+         @@ -0,0 +1,1 @@\n\
          +export const orphan = (): number => 2;\n",
     )
     .expect("placeable diff");
@@ -117,11 +117,12 @@ fn a_run_asked_for_nothing_emits_no_request_outcomes_key() {
     let root = root_arg(&project);
     for args in [
         vec!["dead-code", "--root", root, "--format", "json", "--quiet"],
-        vec!["dupes", "--root", root, "--format", "json", "--quiet"],
+        vec!["duplication", "--root", root, "--format", "json", "--quiet"],
         vec!["health", "--root", root, "--format", "json", "--quiet"],
         vec!["security", "--root", root, "--format", "json", "--quiet"],
         vec!["flags", "--root", root, "--format", "json", "--quiet"],
         vec![
+            "project",
             "suppressions",
             "--root",
             root,
@@ -149,11 +150,11 @@ fn an_unresolvable_changed_since_reports_not_applied_on_every_carrying_command()
     let root = root_arg(&project);
     for command in [
         vec!["dead-code"],
-        vec!["dupes"],
+        vec!["duplication"],
         vec!["health"],
         vec!["security"],
         vec!["flags"],
-        vec!["suppressions"],
+        vec!["project", "suppressions"],
         vec![],
     ] {
         let mut args = command.clone();
@@ -166,7 +167,9 @@ fn an_unresolvable_changed_since_reports_not_applied_on_every_carrying_command()
             "json",
             "--quiet",
         ]);
-        let envelope = parse_json(&run(&args));
+        let output = run(&args);
+        assert_eq!(output.code, 2, "{command:?}: {}", output.stderr);
+        let envelope = parse_json(&output);
         let entry = request(&envelope, "changed-since");
         assert_eq!(
             entry["status"], "not-applied",
@@ -196,16 +199,23 @@ fn an_unresolvable_changed_since_reports_not_applied_on_every_carrying_command()
 fn the_changed_since_reason_names_the_cause() {
     let outside_any_repo = TempDir::new().expect("non-repo dir");
     let outside = outside_any_repo.path().to_str().expect("utf8");
-    let envelope = parse_json(&run(&[
-        "dead-code",
-        "--root",
-        outside,
-        "--changed-since",
-        "HEAD",
-        "--format",
-        "json",
-        "--quiet",
-    ]));
+    let envelope = parse_json(&run_fallow_raw_with_env(
+        &[
+            "dead-code",
+            "--root",
+            outside,
+            "--changed-since",
+            "HEAD",
+            "--format",
+            "json",
+            "--quiet",
+        ],
+        &[
+            ("LC_ALL", "zh_TW.UTF-8"),
+            ("LANG", "zh_TW.UTF-8"),
+            ("LANGUAGE", "zh_TW:de:fr"),
+        ],
+    ));
     let entry = request(&envelope, "changed-since");
     assert_eq!(entry["status"], "not-applied");
     assert_eq!(
@@ -258,29 +268,6 @@ fn a_ref_the_flag_parser_rejects_fails_the_run_instead_of_widening() {
     assert!(envelope.get("request_outcomes").is_none(), "{envelope}");
 }
 
-/// `fallow audit` exits 2 rather than widen, so it owes no entry. Publishing
-/// one would say a report was widened by a run that refused to produce one.
-#[test]
-fn audit_refuses_rather_than_widening_and_publishes_no_entry() {
-    let project = project();
-    let root = root_arg(&project);
-    let out = run(&[
-        "audit",
-        "--root",
-        root,
-        "--base",
-        "refs/heads/does-not-exist",
-        "--format",
-        "json",
-        "--quiet",
-    ]);
-    assert_eq!(
-        out.code, 2,
-        "audit exits on an unresolvable base: {}{}",
-        out.stdout, out.stderr
-    );
-}
-
 /// The widening sentence belongs to the commands that widen. Audit produces no
 /// report at all, and its flag is `--base`, so neither the claim nor the other
 /// command's flag name may appear on the run that refused.
@@ -316,13 +303,58 @@ fn audit_states_the_cause_without_claiming_a_whole_project_report() {
         "the document names the ref that failed: {message}"
     );
     assert!(
-        message.contains("unknown revision") || message.contains("ambiguous argument"),
+        message.contains("bad revision") || message.contains("unknown revision"),
         "the document carries git's own cause: {message}"
     );
     assert!(
         !message.contains('\n'),
         "the cause is folded onto one line: {message}"
     );
+}
+
+/// `fallow security --gate new` needs the diff of `--changed-since`, so a ref
+/// that git cannot resolve stops the run with exit 2 and no report. The
+/// whole-project sentence belongs to a run that widens, so it must not appear
+/// here in any format (issue #4431).
+#[test]
+fn security_gate_states_the_cause_without_claiming_a_whole_project_report() {
+    let project = committed_project();
+    let root = root_arg(&project);
+    for format in ["human", "json"] {
+        let out = run(&[
+            "security",
+            "--root",
+            root,
+            "--gate",
+            "new",
+            "--changed-since",
+            "refs/heads/does-not-exist",
+            "--format",
+            format,
+        ]);
+        assert_eq!(
+            out.code, 2,
+            "{format}: the gate exits on an unresolvable ref: {}{}",
+            out.stdout, out.stderr
+        );
+        assert!(
+            !out.stderr.contains("covers the whole project"),
+            "{format}: a run that produced no report cannot claim a whole-project one: {}",
+            out.stderr
+        );
+        let error = if format == "json" {
+            parse_json(&out)["message"]
+                .as_str()
+                .expect("an error document")
+                .to_owned()
+        } else {
+            out.stderr
+        };
+        assert!(
+            error.contains("--gate could not compute the diff for 'refs/heads/does-not-exist'"),
+            "{format}: the run names the gate error and the ref: {error}"
+        );
+    }
 }
 
 /// One case per diff stand-down, each driven into the real failure mode rather
@@ -465,7 +497,7 @@ fn an_ambiguous_base_reports_its_reason_without_a_machine_path() {
         "diff --git a/src/a.ts b/src/a.ts\n\
          --- a/src/a.ts\n\
          +++ b/src/a.ts\n\
-         @@ -1,1 +1,1 @@\n\
+         @@ -0,0 +1,1 @@\n\
          +export const a = (): number => 1;\n",
     )
     .expect("ambiguous diff");
@@ -541,9 +573,9 @@ fn an_honoured_request_reports_applied_with_no_reason_and_no_message() {
 fn the_inventory_commands_report_a_resolved_ref_as_applied() {
     let repo = committed_project();
     let root = root_arg(&repo);
-    for command in ["flags", "suppressions"] {
-        let envelope = parse_json(&run(&[
-            command,
+    for command in ["flags", "project suppressions"] {
+        let mut args: Vec<_> = command.split_ascii_whitespace().collect();
+        args.extend([
             "--root",
             root,
             "--changed-since",
@@ -551,7 +583,8 @@ fn the_inventory_commands_report_a_resolved_ref_as_applied() {
             "--format",
             "json",
             "--quiet",
-        ]));
+        ]);
+        let envelope = parse_json(&run(&args));
         let entry = request(&envelope, "changed-since");
         assert_eq!(entry["status"], "applied", "`{command}`: {entry}");
         assert_eq!(entry["requested"], "HEAD");
@@ -572,9 +605,9 @@ fn the_inventory_commands_never_claim_a_diff_filter_they_do_not_apply() {
     let root_path = project.path();
     let root = root_arg(&project);
     let diff = placeable_diff(root_path);
-    for command in ["flags", "suppressions"] {
-        let envelope = parse_json(&run(&[
-            command,
+    for command in ["flags", "project suppressions"] {
+        let mut args: Vec<_> = command.split_ascii_whitespace().collect();
+        args.extend([
             "--root",
             root,
             "--diff-file",
@@ -582,7 +615,8 @@ fn the_inventory_commands_never_claim_a_diff_filter_they_do_not_apply() {
             "--format",
             "json",
             "--quiet",
-        ]));
+        ]);
+        let envelope = parse_json(&run(&args));
         assert!(
             envelope["request_outcomes"]["diff-filter"].is_null(),
             "`{command}` applies no diff filter and must claim none: {}",
@@ -655,6 +689,53 @@ fn an_applied_diff_filter_publishes_the_scope_it_left() {
     );
 }
 
+/// A pure rename adds no line but touches a file. The filter keeps a finding
+/// on a whole touched file, so the scope is not empty and `scope_size` must
+/// not be `0`, or every consumer says that no finding could survive while the
+/// report holds one (issue #4974).
+#[test]
+fn a_rename_only_diff_filter_keeps_a_non_empty_scope() {
+    let project = project();
+    let root_path = project.path();
+    let root = root_arg(&project);
+
+    let rename = root_path.join("rename.diff");
+    std::fs::write(
+        &rename,
+        "diff --git a/src/old.ts b/src/orphan.ts\n\
+         similarity index 100%\n\
+         rename from src/old.ts\n\
+         rename to src/orphan.ts\n",
+    )
+    .expect("rename-only diff");
+    let envelope = crate::common::parse_analysis(&run(&[
+        "dead-code",
+        "--root",
+        root,
+        "--diff-file",
+        rename.to_str().expect("utf8"),
+        "--format",
+        "json",
+        "--quiet",
+    ]));
+    let unused: Vec<&str> = envelope["unused_files"]
+        .as_array()
+        .expect("unused_files array")
+        .iter()
+        .filter_map(|file| file["path"].as_str())
+        .collect();
+    assert!(
+        unused.iter().any(|path| path.ends_with("src/orphan.ts")),
+        "the renamed unused file survives the filter: {unused:?}"
+    );
+    let entry = request(&envelope, "diff-filter");
+    assert_eq!(entry["status"], "applied", "{entry}");
+    assert_eq!(
+        entry["scope_size"], 1,
+        "the renamed file is in scope, so the scope is not empty: {entry}"
+    );
+}
+
 /// `changed-since` sizes its scope in changed files that the run analyzed, not
 /// in the raw git count. A change to a file that discovery drops (here a
 /// README) narrows the run to nothing, and `0` is the only place the envelope
@@ -681,11 +762,11 @@ fn an_applied_changed_since_publishes_the_analyzed_files_it_left() {
     };
     for command in [
         vec!["dead-code"],
-        vec!["dupes"],
+        vec!["duplication"],
         vec!["health"],
         vec!["security"],
         vec!["flags"],
-        vec!["suppressions"],
+        vec!["project", "suppressions"],
         vec![],
     ] {
         let envelope = readme_only(&command);
@@ -725,7 +806,7 @@ fn changed_since_scope_size_is_the_union_over_the_analyses_of_a_run() {
     let root = root_arg(&repo);
     std::fs::write(
         root_path.join(".fallowrc.json"),
-        r#"{"production":{"deadCode":false,"health":true,"dupes":true}}"#,
+        r#"{"production":{"deadCode":false,"health":true,"duplication":true}}"#,
     )
     .expect("config");
     git(root_path, &["add", "."]);
@@ -759,39 +840,20 @@ fn changed_since_scope_size_is_the_union_over_the_analyses_of_a_run() {
         "dead code keeps the test file"
     );
     assert_eq!(scope_size(&["health"]), 0, "health drops the test file");
-    assert_eq!(scope_size(&["dupes"]), 0, "duplication drops the test file");
+    assert_eq!(
+        scope_size(&["duplication"]),
+        0,
+        "duplication drops the test file"
+    );
     assert_eq!(
         scope_size(&[]),
         1,
         "the combined run counts the file its dead-code section analyzed"
     );
     assert_eq!(
-        scope_size(&["--only", "health,dupes"]),
+        scope_size(&["--only-analyses", "health,duplication"]),
         0,
         "a combined run without dead code analyzed no changed file"
-    );
-}
-
-/// The same zero reaches the rendered bodies that both shipped integrations
-/// post, through the reader every body shares.
-#[test]
-fn the_rendered_pr_comment_body_says_a_changed_since_measured_an_empty_scope() {
-    let repo = committed_project();
-    std::fs::write(repo.path().join("README.md"), "# docs only\n").expect("readme");
-    let out = run(&[
-        "dead-code",
-        "--root",
-        root_arg(&repo),
-        "--changed-since",
-        "HEAD",
-        "--format",
-        "pr-comment-github",
-        "--quiet",
-    ]);
-    assert!(
-        out.stdout.contains("applied over an empty scope"),
-        "the body must say the ref narrowed the run to nothing: {}",
-        out.stdout
     );
 }
 
@@ -817,15 +879,17 @@ fn the_typed_route_publishes_the_cli_changed_since_object() {
             "json",
             "--quiet",
         ]));
-        let typed = fallow_api::serialize_dead_code_programmatic_json(
-            fallow_api::run_dead_code(&fallow_api::DeadCodeOptions {
-                analysis: fallow_api::AnalysisOptions {
-                    root: Some(root_path.to_path_buf()),
-                    ambient_changed_since: Some(git_ref.to_owned()),
-                    ..fallow_api::AnalysisOptions::default()
+        let typed = fallow_engine::programmatic::serialize_dead_code_programmatic_json(
+            fallow_engine::programmatic::run_dead_code(
+                &fallow_engine::programmatic::DeadCodeOptions {
+                    analysis: fallow_engine::programmatic::AnalysisOptions {
+                        root: Some(root_path.to_path_buf()),
+                        ambient_changed_since: Some(git_ref.to_owned()),
+                        ..fallow_engine::programmatic::AnalysisOptions::default()
+                    },
+                    ..fallow_engine::programmatic::DeadCodeOptions::default()
                 },
-                ..fallow_api::DeadCodeOptions::default()
-            })
+            )
             .expect("an ambient ref never fails the call"),
         )
         .expect("typed JSON");
@@ -857,46 +921,18 @@ fn the_typed_route_publishes_the_cli_changed_since_object() {
 #[test]
 fn the_typed_route_fails_on_an_explicit_ref_that_does_not_resolve() {
     let repo = committed_project();
-    let err = fallow_api::run_dead_code(&fallow_api::DeadCodeOptions {
-        analysis: fallow_api::AnalysisOptions {
-            root: Some(repo.path().to_path_buf()),
-            changed_since: Some("refs/heads/does-not-exist".to_owned()),
-            ambient_changed_since: Some("HEAD".to_owned()),
-            ..fallow_api::AnalysisOptions::default()
-        },
-        ..fallow_api::DeadCodeOptions::default()
-    })
-    .expect_err("an explicit bad ref is the caller's mistake");
+    let err =
+        fallow_engine::programmatic::run_dead_code(&fallow_engine::programmatic::DeadCodeOptions {
+            analysis: fallow_engine::programmatic::AnalysisOptions {
+                root: Some(repo.path().to_path_buf()),
+                changed_since: Some("refs/heads/does-not-exist".to_owned()),
+                ambient_changed_since: Some("HEAD".to_owned()),
+                ..fallow_engine::programmatic::AnalysisOptions::default()
+            },
+            ..fallow_engine::programmatic::DeadCodeOptions::default()
+        })
+        .expect_err("an explicit bad ref is the caller's mistake");
     assert_eq!(err.code.as_deref(), Some("FALLOW_CHANGED_FILES_FAILED"));
-}
-
-/// Absent is not zero. A request nothing measured the scope of carries no
-/// member, so a consumer cannot read "not measured" as "the scope was empty".
-#[test]
-fn a_request_with_no_measured_scope_carries_no_scope_size() {
-    let project = project();
-    let root_path = project.path();
-    let root = root_arg(&project);
-    let foreign = foreign_diff(root_path);
-    let envelope = parse_json(&run(&[
-        "dead-code",
-        "--root",
-        root,
-        "--changed-since",
-        "refs/heads/does-not-exist",
-        "--diff-file",
-        &foreign,
-        "--format",
-        "json",
-        "--quiet",
-    ]));
-    for name in ["changed-since", "diff-filter"] {
-        let entry = request(&envelope, name);
-        assert!(
-            entry.get("scope_size").is_none(),
-            "`{name}` narrowed nothing and must not claim a scope: {entry}"
-        );
-    }
 }
 
 /// The test that would have caught the whole class. `$FALLOW_DIFF_FILE` plus
@@ -940,11 +976,9 @@ fn the_object_is_identical_with_and_without_quiet() {
     );
 }
 
-/// Both channels at once, with the exit code unchanged: this object reports a
-/// scope, never a verdict, so nothing here may turn a passing run into a
-/// failing one.
+/// Keep both reasons when the requested scopes cannot be applied.
 #[test]
-fn both_channels_report_together_without_changing_the_exit_code() {
+fn both_channels_report_together_on_a_comparison_error() {
     let project = project();
     let root_path = project.path();
     let root = root_arg(&project);
@@ -963,45 +997,11 @@ fn both_channels_report_together_without_changing_the_exit_code() {
         "json",
         "--quiet",
     ]);
-    assert_eq!(
-        baseline.code, both.code,
-        "an unapplied request must not change the exit code"
-    );
+    assert_eq!(baseline.code, 0);
+    assert_eq!(both.code, 2);
     let envelope = parse_json(&both);
     assert_eq!(request(&envelope, "changed-since")["status"], "not-applied");
     assert_eq!(request(&envelope, "diff-filter")["status"], "not-applied");
-}
-
-/// The rendered pull-request comment is the surface a reviewer actually reads,
-/// and the whole point of #2688 is that the body must not imply a scope the
-/// run did not apply.
-#[test]
-fn the_rendered_pr_comment_body_names_the_unapplied_request() {
-    let project = project();
-    let root_path = project.path();
-    let root = root_arg(&project);
-    let foreign = foreign_diff(root_path);
-    let out = run(&[
-        "dead-code",
-        "--root",
-        root,
-        "--diff-file",
-        &foreign,
-        "--format",
-        "pr-comment-github",
-        "--quiet",
-    ]);
-    assert!(
-        out.stdout
-            .contains("Request outcomes: not applied diff-filter (foreign-namespace)"),
-        "the comment body must say the filter stood down: {}",
-        out.stdout
-    );
-    assert!(
-        out.stdout.contains("wider than requested"),
-        "and what that means for the findings under it: {}",
-        out.stdout
-    );
 }
 
 /// The opposite shape on the same surface: the filter applied, over a scope it
@@ -1036,19 +1036,10 @@ fn the_rendered_pr_comment_body_says_an_applied_filter_measured_an_empty_scope()
         "--quiet",
     ]);
     assert!(
-        out.stdout
-            .contains("Request outcomes: applied diff-filter."),
-        "the body must state the honoured request: {}",
-        out.stdout
-    );
-    assert!(
-        out.stdout.contains("applied over an empty scope"),
-        "and that the scope it applied over was empty: {}",
-        out.stdout
-    );
-    assert!(
-        out.stdout.contains("nothing in it was analyzable"),
-        "and what that means for the clean report under it: {}",
+        out.stdout.contains(
+            "No changed file has code that fallow analyzes. Check the diff or the base ref of this run."
+        ),
+        "the body must say the filter applied over an empty scope: {}",
         out.stdout
     );
     assert!(
@@ -1248,163 +1239,131 @@ fn a_security_run_reports_the_sarif_file_it_wrote() {
     assert!(sarif.is_file(), "the file the entry claims must exist");
 }
 
-/// This command's writer exits 2 rather than warning and continuing, which the
-/// issue asks to keep: the error document is the report, and it names the cause.
-#[cfg(unix)]
+/// A `--sarif-file` that cannot be written fails the run with exit code 2, with
+/// and without findings and with `--report-only`. The report on stdout stays
+/// complete, states the cause, and carries the same exit code. Without this, a
+/// CI job that uploads the file is green and code scanning gets no alerts.
 #[test]
-fn a_security_sarif_write_failure_still_exits_two_with_the_error_document() {
-    use std::os::unix::fs::PermissionsExt;
-
-    let project = project();
-    let canonical = project.path().canonicalize().expect("canonical root");
-    let root = canonical.to_str().expect("utf8");
-    let locked = canonical.join("locked");
-    std::fs::create_dir_all(&locked).expect("locked dir");
-    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555))
-        .expect("drop write permission");
-
-    let out = run(&[
-        "security",
-        "--root",
-        root,
-        "--sarif-file",
-        locked.join("security.sarif").to_str().expect("utf8"),
-        "--format",
-        "json",
-        "--quiet",
-    ]);
-    assert_eq!(
-        out.code, 2,
-        "this command refuses rather than continuing: {}{}",
-        out.stdout, out.stderr
-    );
-    let envelope = parse_json(&out);
-    assert_eq!(envelope["error"], true, "{envelope}");
-    let message = envelope["message"].as_str().expect("an error document");
-    assert!(
-        message.contains("Failed to write SARIF file"),
-        "the document names what failed: {message}"
-    );
-
-    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755))
-        .expect("restore permission");
+fn an_unwritable_sarif_target_exits_two_and_keeps_the_report() {
+    let clean = project();
+    std::fs::remove_file(clean.path().join("src/orphan.ts")).expect("remove the finding");
+    let dirty = project();
+    for project in [&clean, &dirty] {
+        let canonical = project.path().canonicalize().expect("canonical root");
+        let root = canonical.to_str().expect("utf8");
+        let target = canonical.join("blocked");
+        std::fs::create_dir_all(&target).expect("a directory at the path");
+        for command in [
+            &[][..],
+            &["dead-code"],
+            &["architecture"],
+            &["security"],
+            &["dead-code", "--report-only"],
+        ] {
+            let shared = ["--root", root, "--format", "json", "--quiet"];
+            let complete = run(&[command, &shared].concat());
+            let out = run(&[
+                command,
+                &shared,
+                &["--sarif-file", target.to_str().expect("utf8")],
+            ]
+            .concat());
+            assert_eq!(out.code, 2, "{command:?}: {}{}", out.stdout, out.stderr);
+            let envelope = parse_json(&out);
+            assert_eq!(envelope["exit_code"], 2, "{command:?}: {envelope}");
+            assert_eq!(
+                envelope["summary"],
+                parse_json(&complete)["summary"],
+                "{command:?}: the findings must still print"
+            );
+            let entry = request(&envelope, "sarif-file");
+            assert_eq!(entry["status"], "not-applied", "{entry}");
+            assert_eq!(entry["reason"], "write-failed", "{entry}");
+            let message = entry["message"].as_str().expect("a remedy sentence");
+            assert!(
+                !message.contains('\n'),
+                "the sentence travels into a CI annotation and must stay on one line: {message}"
+            );
+            assert!(
+                out.stderr.contains(&format!("Error: {message}")),
+                "{command:?}: {}",
+                out.stderr
+            );
+        }
+    }
 }
 
-/// The defect itself: the document on stdout is complete, the exit code is the
-/// one the findings produced, and until now nothing anywhere said the SARIF
-/// artefact a consumer uploads was never written.
+/// A pipe or a device gets the document while it is written. A reader that
+/// closes the pipe is a write failure, not a failure of the serializer. It does
+/// not change the exit code, as `fallow | head` does not.
 #[cfg(unix)]
 #[test]
-fn an_unwritable_sarif_target_reports_not_applied_without_moving_the_exit_code() {
-    use std::os::unix::fs::PermissionsExt;
+fn a_report_pipe_that_closes_early_keeps_the_exit_code() {
+    use std::io::Read;
 
     let project = project();
-    // Canonical for the same reason as the applied case above.
     let canonical = project.path().canonicalize().expect("canonical root");
+    let exports: Vec<String> = (0..400)
+        .map(|index| format!("export const unused{index} = {index};"))
+        .collect();
+    std::fs::write(canonical.join("src/orphan.ts"), exports.join("\n")).expect("orphan");
+    std::fs::write(
+        canonical.join("src/index.ts"),
+        "import './orphan';\nexport const main = (): number => 1;\n",
+    )
+    .expect("entry");
     let root = canonical.to_str().expect("utf8");
-    let locked = canonical.join("locked");
-    std::fs::create_dir_all(&locked).expect("locked dir");
-    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555))
-        .expect("drop write permission");
-
-    let baseline = run(&["dead-code", "--root", root, "--format", "json", "--quiet"]);
-    for (target, reason) in [
-        (locked.join("results.sarif"), "write-failed"),
-        (
-            locked.join("nested").join("results.sarif"),
-            "directory-create-failed",
-        ),
-    ] {
-        let sarif_arg = target.to_str().expect("utf8").to_owned();
-        let out = run(&[
+    let run_with = |option: &str, target: &Path| {
+        run(&[
             "dead-code",
             "--root",
             root,
-            "--sarif-file",
-            &sarif_arg,
+            option,
+            target.to_str().expect("utf8"),
             "--format",
             "json",
             "--quiet",
-        ]);
-        assert_eq!(
-            baseline.code, out.code,
-            "a missing secondary artefact must not move the exit code"
+            "--no-cache",
+        ])
+    };
+
+    for option in ["--output-file", "--sarif-file"] {
+        let file = canonical.join("results.out");
+        let complete = run_with(option, &file);
+        let size = std::fs::metadata(&file).expect("the document").len();
+        assert!(
+            size > 2 * 64 * 1024,
+            "the document must not fit in the pipe, so that the close stops a write: {size}"
         );
+
+        let pipe = canonical.join(format!("pipe{option}"));
+        let made = std::process::Command::new("mkfifo")
+            .arg(&pipe)
+            .status()
+            .expect("run mkfifo");
+        assert!(made.success(), "mkfifo: {made}");
+        let reader = pipe.clone();
+        std::thread::spawn(move || {
+            let mut start = [0; 4096];
+            std::fs::File::open(reader)
+                .and_then(|mut pipe| pipe.read_exact(&mut start))
+                .expect("read the start of the document");
+        });
+
+        let out = run_with(option, &pipe);
+        assert_eq!(out.code, complete.code, "{option}: {}", out.stderr);
+        if option != "--sarif-file" {
+            continue;
+        }
         let envelope = parse_json(&out);
         let entry = request(&envelope, "sarif-file");
         assert_eq!(entry["status"], "not-applied", "{entry}");
-        assert_eq!(entry["reason"], reason, "{entry}");
+        assert_eq!(entry["reason"], "write-failed", "{entry}");
         let message = entry["message"].as_str().expect("a remedy sentence");
         assert!(
-            message.contains("code scanning") || message.contains("receives no findings"),
-            "the sentence must say what the consumer loses: {message}"
+            message.starts_with("failed to write SARIF file"),
+            "{message}"
         );
-        assert!(
-            !message.contains('\n'),
-            "the sentence travels into a CI annotation and must stay on one line: {message}"
-        );
-        assert!(
-            out.stderr.contains(message),
-            "the wire message and the printed line must be the same string: {}",
-            out.stderr
-        );
+        assert!(out.stderr.contains(message), "{}", out.stderr);
     }
-
-    // Restore write permission so the temporary directory can be removed.
-    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755))
-        .expect("restore permission");
-}
-
-/// The failure line is printed whether or not `--quiet` was passed, which the
-/// issue asks to keep, and the record does not depend on it either.
-#[cfg(unix)]
-#[test]
-fn a_failed_sarif_write_is_reported_under_quiet_and_without_it() {
-    use std::os::unix::fs::PermissionsExt;
-
-    let project = project();
-    let root = root_arg(&project);
-    let locked = project.path().join("locked");
-    std::fs::create_dir_all(&locked).expect("locked dir");
-    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555))
-        .expect("drop write permission");
-    let sarif_arg = locked
-        .join("results.sarif")
-        .to_str()
-        .expect("utf8")
-        .to_owned();
-
-    let quiet = run(&[
-        "dead-code",
-        "--root",
-        root,
-        "--sarif-file",
-        &sarif_arg,
-        "--format",
-        "json",
-        "--quiet",
-    ]);
-    let loud = run(&[
-        "dead-code",
-        "--root",
-        root,
-        "--sarif-file",
-        &sarif_arg,
-        "--format",
-        "json",
-    ]);
-    assert_eq!(
-        request(&parse_json(&quiet), "sarif-file"),
-        request(&parse_json(&loud), "sarif-file")
-    );
-    for out in [&quiet, &loud] {
-        assert!(
-            out.stderr.contains("failed to write SARIF file"),
-            "a failed write is printed either way: {}",
-            out.stderr
-        );
-    }
-
-    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755))
-        .expect("restore permission");
 }

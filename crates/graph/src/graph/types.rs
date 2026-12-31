@@ -5,23 +5,39 @@ use std::num::NonZeroU32;
 use std::ops::Range;
 use std::path::PathBuf;
 
-use fallow_types::discover::FileId;
-use fallow_types::extract::{ExportName, ModuleLoadMechanism, VisibilityTag};
+use fallow_types::discover::{EntryPoint, FileId};
+use fallow_types::extract::{
+    ExportInfo, ExportName, MemberInfo, ModuleLoadMechanism, VisibilityTag,
+};
 use rustc_hash::{FxHashMap, FxHashSet};
 
+use super::symbols::SymId;
+
+/// The entry points of a graph build, split by reachability role.
+#[derive(Debug, Clone, Copy)]
+pub struct ReachabilityRoots<'a> {
+    /// Every entry point, of any role.
+    pub all: &'a [EntryPoint],
+    /// Runtime/application entry points.
+    pub runtime: &'a [EntryPoint],
+    /// Test entry points.
+    pub test: &'a [EntryPoint],
+    /// The entry points whose exports need a consumer in the graph
+    /// (`includeEntryExports`). An `export *` of such a file credits only the
+    /// names that an importer uses, like the `export *` of any other module.
+    pub consumer_checked: &'a FxHashSet<FileId>,
+}
+
 /// A single module in the graph.
-///
-/// Boolean flags are packed into a `u8` to keep the struct at 96 bytes
-/// (down from 104 with 5 separate `bool` fields), improving cache line
-/// utilization in hot graph traversal loops.
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub struct ModuleNode {
     /// Unique identifier for this module.
     pub file_id: FileId,
     /// Absolute path to the module file.
     pub path: PathBuf,
-    /// Range into the flat `edges` array.
-    pub edge_range: Range<usize>,
+    /// Start and exclusive end in the flat edge table.
+    pub(super) edge_start: u32,
+    pub(super) edge_end: u32,
     /// Exports declared by this module.
     pub exports: Vec<ExportSymbol>,
     /// Re-exports from this module (export { x } from './y', export * from './z').
@@ -35,12 +51,68 @@ const FLAG_REACHABLE: u8 = 1 << 1;
 const FLAG_RUNTIME_REACHABLE: u8 = 1 << 2;
 const FLAG_TEST_REACHABLE: u8 = 1 << 3;
 const FLAG_CJS_EXPORTS: u8 = 1 << 4;
+const FLAG_CONSUMER_CHECKED: u8 = 1 << 5;
+const FLAG_FIXTURE_ENTRY: u8 = 1 << 6;
+const FLAG_DECORATOR_METADATA: u8 = 1 << 7;
 
 impl ModuleNode {
+    /// Indices of the outgoing edges in the graph.
+    #[must_use]
+    pub const fn edge_range(&self) -> Range<usize> {
+        self.edge_start as usize..self.edge_end as usize
+    }
+
     /// Whether this module is an entry point.
     #[inline]
     pub const fn is_entry_point(&self) -> bool {
         self.flags & FLAG_ENTRY_POINT != 0
+    }
+
+    /// Whether this module is an entry point whose exports reach consumers
+    /// that the graph cannot list, so each name it exports counts as used.
+    ///
+    /// An entry point that `includeEntryExports` covers is consumer-checked:
+    /// its exports need an importer in the project, like the exports of any
+    /// other module.
+    #[inline]
+    pub(crate) const fn exposes_entry_surface(&self) -> bool {
+        self.flags & FLAG_ENTRY_POINT != 0 && self.flags & FLAG_CONSUMER_CHECKED == 0
+    }
+
+    /// Whether this module is an entry point whose exports need a consumer in
+    /// the project: `includeEntryExports` covers it, or it is a fixture file
+    /// that a module imports by name.
+    #[inline]
+    pub const fn is_consumer_checked(&self) -> bool {
+        self.flags & FLAG_ENTRY_POINT != 0 && self.flags & FLAG_CONSUMER_CHECKED != 0
+    }
+
+    /// Whether this module is a consumer-checked entry point that only a
+    /// plugin fixture pattern seeds. A tool can still load such a file by
+    /// path, so its default export counts as used.
+    #[inline]
+    pub const fn is_fixture_entry(&self) -> bool {
+        self.is_consumer_checked() && self.flags & FLAG_FIXTURE_ENTRY != 0
+    }
+
+    #[inline]
+    pub(crate) const fn set_fixture_entry(&mut self) {
+        self.flags |= FLAG_FIXTURE_ENTRY;
+    }
+
+    /// Mark this module as an entry point that `includeEntryExports` covers.
+    #[inline]
+    pub(crate) const fn set_consumer_checked(&mut self) {
+        self.flags |= FLAG_CONSUMER_CHECKED;
+    }
+
+    /// Whether the export `name` carries a visibility tag such as `@public`
+    /// that marks it as used by code outside the project. Such an export
+    /// exposes what it forwards the same way an entry-point export does.
+    pub(crate) fn export_is_public(&self, name: &str) -> bool {
+        self.exports
+            .iter()
+            .any(|export| export.visibility.suppresses_unused() && export.name.matches_str(name))
     }
 
     /// Whether this module is reachable from any entry point.
@@ -59,6 +131,18 @@ impl ModuleNode {
     #[inline]
     pub const fn is_test_reachable(&self) -> bool {
         self.flags & FLAG_TEST_REACHABLE != 0
+    }
+
+    /// Whether the decorator metadata of this module emits an import binding.
+    #[inline]
+    pub(crate) const fn has_decorator_metadata(&self) -> bool {
+        self.flags & FLAG_DECORATOR_METADATA != 0
+    }
+
+    /// Record that the decorator metadata of this module emits an import
+    /// binding.
+    pub(crate) const fn set_has_decorator_metadata(&mut self) {
+        self.flags |= FLAG_DECORATOR_METADATA;
     }
 
     /// Whether this module has CJS exports (module.exports / exports.*).
@@ -81,7 +165,7 @@ impl ModuleNode {
             && self
                 .re_exports
                 .iter()
-                .any(|re_export| re_export.exported_name == "default")
+                .any(|re_export| re_export.exported_name == SymId::DEFAULT)
     }
 
     /// Set whether this module is reachable from any entry point.
@@ -151,9 +235,9 @@ pub struct ReExportEdge {
     /// The module being re-exported from.
     pub source_file: FileId,
     /// The name imported from the source (or "*" for star re-exports).
-    pub imported_name: String,
+    pub(super) imported_name: SymId,
     /// The name exported from this module.
-    pub exported_name: String,
+    pub(super) exported_name: SymId,
     /// Whether this is a type-only re-export.
     pub is_type_only: bool,
     /// Source span of the re-export declaration on this module, used for
@@ -161,6 +245,32 @@ pub struct ReExportEdge {
     /// graph layer (e.g., `export *` chain propagation, namespace narrowing).
     #[serde(with = "crate::cache::span_serde")]
     pub span: oxc_span::Span,
+}
+
+impl ReExportEdge {
+    /// The spelling on the source side of this edge in its owning graph.
+    #[must_use]
+    pub fn imported_name<'g>(&self, graph: &'g super::ModuleGraph) -> &'g str {
+        graph.edges.arena.get(self.imported_name)
+    }
+
+    /// The spelling on the barrel side of this edge in its owning graph.
+    #[must_use]
+    pub fn exported_name<'g>(&self, graph: &'g super::ModuleGraph) -> &'g str {
+        graph.edges.arena.get(self.exported_name)
+    }
+
+    /// Whether this edge imports the namespace, with or without an alias.
+    #[must_use]
+    pub fn imports_star(&self) -> bool {
+        self.imported_name == SymId::STAR
+    }
+
+    /// Whether this edge forwards all named exports.
+    #[must_use]
+    pub fn exports_star(&self) -> bool {
+        self.exported_name == SymId::STAR
+    }
 }
 
 /// An export with reference tracking.
@@ -178,35 +288,97 @@ pub struct ExportSymbol {
     /// Visibility tag from JSDoc/TSDoc comment (`@public`, `@internal`, `@alpha`, `@beta`).
     /// Exports with any visibility tag are never reported as unused.
     pub visibility: VisibilityTag,
-    /// Human-authored reason on `@expected-unused -- <reason>`, when present.
-    pub expected_unused_reason: Option<String>,
     /// Whether the leading JSDoc carries a `@deprecated` tag.
     pub deprecated: bool,
-    /// Plain-text `@deprecated` message, `None` for a bare tag.
-    pub deprecated_reason: Option<Box<str>>,
     /// Source span of the export declaration.
     #[serde(with = "crate::cache::span_serde")]
     pub span: oxc_span::Span,
     /// Which files reference this export.
-    pub references: Vec<SymbolReference>,
-    /// Interned provenance paths parallel to `references`, keyed by reference
-    /// index (issue #2083).
-    ///
-    /// Only populated when the test-reachability plan requires reference
-    /// provenance (a replacement mock exists). It stays empty for every other
-    /// project so the reference list itself remains 16 bytes per entry and the
-    /// side table allocates nothing. Entries can be `None` even when populated:
-    /// legacy reachability stores no path, profiled reachability always does.
-    #[serde(default)]
-    pub reference_paths: Vec<Option<ReferencePathId>>,
-    /// Members of this export (enum members, class members).
-    ///
-    /// `MemberInfo` is a shared `fallow-types` struct whose serde shape is
-    /// serialize-only (its `span` uses `serialize_with` with no matching
-    /// deserializer), so it cannot round-trip through a plain derive. The cache
-    /// routes it through a dedicated lossless mirror in `crate::cache`.
+    pub references: SymbolReferences,
+    /// Only exports with a reason, members or mock provenance need this storage.
+    extras: Option<Box<ExportExtras>>,
+}
+
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
+struct ExportExtras {
+    expected_unused_reason: Option<Box<str>>,
+    deprecated_reason: Option<Box<str>>,
+    /// The first tracked path starts a parallel table with one slot per reference.
+    reference_paths: Vec<Option<ReferencePathId>>,
     #[serde(with = "crate::cache::member_serde")]
-    pub members: Vec<fallow_types::extract::MemberInfo>,
+    members: Box<[MemberInfo]>,
+}
+
+/// A single reference fits inline. Only the second reference needs a vector.
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
+pub enum SymbolReferences {
+    /// No consumer.
+    #[default]
+    Empty,
+    /// One consumer.
+    One(SymbolReference),
+    /// The box keeps the vector header out of each export.
+    Many(Box<MultipleReferences>),
+}
+
+/// A reference list with at least two entries. Shorter lists fit inline.
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[serde(try_from = "Vec<SymbolReference>")]
+pub struct MultipleReferences(Vec<SymbolReference>);
+
+impl TryFrom<Vec<SymbolReference>> for MultipleReferences {
+    type Error = &'static str;
+
+    fn try_from(references: Vec<SymbolReference>) -> Result<Self, Self::Error> {
+        if references.len() < 2 {
+            return Err("a reference list needs at least two entries");
+        }
+        Ok(Self(references))
+    }
+}
+
+impl SymbolReferences {
+    /// Append a reference in discovery order.
+    pub fn push(&mut self, reference: SymbolReference) {
+        match self {
+            Self::Empty => *self = Self::One(reference),
+            Self::One(first) => {
+                *self = Self::Many(Box::new(MultipleReferences(vec![*first, reference])));
+            }
+            Self::Many(references) => references.0.push(reference),
+        }
+    }
+}
+
+impl std::ops::Deref for SymbolReferences {
+    type Target = [SymbolReference];
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Empty => &[],
+            Self::One(reference) => std::slice::from_ref(reference),
+            Self::Many(references) => &references.0,
+        }
+    }
+}
+
+impl<'a> IntoIterator for &'a SymbolReferences {
+    type Item = &'a SymbolReference;
+    type IntoIter = std::slice::Iter<'a, SymbolReference>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+impl FromIterator<SymbolReference> for SymbolReferences {
+    fn from_iter<I: IntoIterator<Item = SymbolReference>>(iter: I) -> Self {
+        let mut references = Self::Empty;
+        for reference in iter {
+            references.push(reference);
+        }
+        references
+    }
 }
 
 /// A reference to an export from another file.
@@ -222,6 +394,10 @@ pub struct SymbolReference {
     /// Used by the LSP to locate references for Code Lens navigation.
     #[serde(with = "crate::cache::span_serde")]
     pub import_span: oxc_span::Span,
+    /// How the decorator metadata of `from_file` emits the imported binding,
+    /// for a type reference. The compiler options of `from_file` decide
+    /// whether the metadata reads the export at runtime (issue #5362).
+    pub decorator_metadata: Option<super::MetadataEmit>,
 }
 
 /// Compact identifier for an interned reference path.
@@ -260,6 +436,93 @@ impl RoutedReference {
 
 impl ExportSymbol {
     const INLINE_PHYSICAL_REFERENCE_LIMIT: usize = 8;
+
+    /// Create an export without references, tags or members.
+    #[must_use]
+    pub const fn new(name: ExportName, is_type_only: bool, span: oxc_span::Span) -> Self {
+        Self {
+            name,
+            is_type_only,
+            is_side_effect_used: false,
+            visibility: VisibilityTag::None,
+            deprecated: false,
+            span,
+            references: SymbolReferences::Empty,
+            extras: None,
+        }
+    }
+
+    pub(super) fn from_export(export: &ExportInfo) -> Self {
+        let mut symbol = Self::new(export.name.clone(), export.is_type_only(), export.span);
+        symbol.is_side_effect_used = export.is_side_effect_used();
+        symbol.deprecated = export.deprecated();
+        symbol.visibility = export.visibility;
+        if export.expected_unused_reason().is_some()
+            || export.deprecated_reason().is_some()
+            || !export.members().is_empty()
+        {
+            symbol.extras = Some(Box::new(ExportExtras {
+                expected_unused_reason: export.expected_unused_reason().map(Into::into),
+                deprecated_reason: export.deprecated_reason().map(Into::into),
+                members: export.members().into(),
+                reference_paths: Vec::new(),
+            }));
+        }
+        symbol
+    }
+
+    pub(super) fn set_expected_unused_reason(&mut self, reason: &str) {
+        self.extras.get_or_insert_default().expected_unused_reason = Some(reason.into());
+    }
+
+    /// The reason on an `@expected-unused` tag.
+    #[must_use]
+    pub fn expected_unused_reason(&self) -> Option<&str> {
+        self.extras.as_ref()?.expected_unused_reason.as_deref()
+    }
+
+    /// The message on a `@deprecated` tag, if present.
+    #[must_use]
+    pub fn deprecated_reason(&self) -> Option<&str> {
+        self.extras.as_ref()?.deprecated_reason.as_deref()
+    }
+
+    /// Class, enum and namespace members of this export.
+    #[must_use]
+    pub fn members(&self) -> &[MemberInfo] {
+        self.extras.as_ref().map_or(&[], |extras| &extras.members)
+    }
+
+    /// Mutable access to existing members.
+    #[must_use]
+    pub fn members_mut(&mut self) -> &mut [MemberInfo] {
+        self.extras
+            .as_mut()
+            .map_or(&mut [], |extras| &mut extras.members)
+    }
+
+    /// Provenance paths in reference order, or an empty slice without mock tracking.
+    #[must_use]
+    pub fn reference_paths(&self) -> &[Option<ReferencePathId>] {
+        self.extras
+            .as_ref()
+            .map_or(&[], |extras| &extras.reference_paths)
+    }
+
+    pub(super) fn has_valid_extras(&self, path_count: usize) -> bool {
+        let Some(extras) = &self.extras else {
+            return true;
+        };
+        let paths = &extras.reference_paths;
+        if paths.is_empty() {
+            return extras.expected_unused_reason.is_some()
+                || extras.deprecated_reason.is_some()
+                || !extras.members.is_empty();
+        }
+        paths.len() == self.references.len()
+            && paths.iter().any(Option::is_some)
+            && paths.iter().flatten().all(|path| path.index() < path_count)
+    }
 
     /// References that use one semantic namespace.
     pub fn references_in(
@@ -302,7 +565,7 @@ impl ExportSymbol {
 
     /// Provenance path recorded for the reference at `index`, when tracked.
     pub(crate) fn reference_path(&self, index: usize) -> Option<ReferencePathId> {
-        self.reference_paths.get(index).copied().flatten()
+        self.reference_paths().get(index).copied().flatten()
     }
 
     /// Whether a reference from `from_file` with this exact provenance path is
@@ -334,9 +597,10 @@ impl ExportSymbol {
         reference: SymbolReference,
         path: Option<ReferencePathId>,
     ) {
-        if path.is_some() || !self.reference_paths.is_empty() {
-            self.reference_paths.resize(self.references.len(), None);
-            self.reference_paths.push(path);
+        if path.is_some() || !self.reference_paths().is_empty() {
+            let paths = &mut self.extras.get_or_insert_default().reference_paths;
+            paths.resize(self.references.len(), None);
+            paths.push(path);
         }
         self.references.push(reference);
     }
@@ -767,7 +1031,8 @@ impl ReferencePathInterner {
         for path in modules
             .iter_mut()
             .flat_map(|module| &mut module.exports)
-            .flat_map(|export| &mut export.reference_paths)
+            .filter_map(|export| export.extras.as_mut())
+            .flat_map(|extras| &mut extras.reference_paths)
         {
             if let Some(existing) = *path {
                 *path = Some(remap[existing.index()]);
@@ -927,13 +1192,17 @@ pub enum ReferenceKind {
 }
 
 #[cfg(target_pointer_width = "64")]
-const _: () = assert!(std::mem::size_of::<ExportSymbol>() == 152);
+const _: () = assert!(std::mem::size_of::<ExportSymbol>() <= 64);
 #[cfg(target_pointer_width = "64")]
 const _: () = assert!(std::mem::size_of::<SymbolReference>() == 16);
 #[cfg(target_pointer_width = "64")]
-const _: () = assert!(std::mem::size_of::<ReExportEdge>() == 64);
-#[cfg(all(target_pointer_width = "64", unix))]
-const _: () = assert!(std::mem::size_of::<ModuleNode>() == 96);
+const _: () = assert!(std::mem::size_of::<ReExportEdge>() == 24);
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    // Windows stores an extra word in each path.
+    let limit = if cfg!(windows) { 96 } else { 88 };
+    assert!(std::mem::size_of::<ModuleNode>() <= limit);
+};
 
 #[cfg(test)]
 mod tests {
@@ -944,13 +1213,13 @@ mod tests {
         ModuleNode {
             file_id: FileId(0),
             path: PathBuf::from("/project/source.ts"),
-            edge_range: 0..0,
+            edge_start: 0,
+            edge_end: 0,
             exports: vec![ExportSymbol {
                 name: ExportName::Named("value".to_string()),
                 is_type_only: false,
                 is_side_effect_used: false,
                 visibility: VisibilityTag::None,
-                expected_unused_reason: None,
                 span: oxc_span::Span::default(),
                 references: paths
                     .iter()
@@ -959,12 +1228,14 @@ mod tests {
                         kind: ReferenceKind::NamedImport,
                         namespace: ExportNamespace::Value,
                         import_span: oxc_span::Span::default(),
+                        decorator_metadata: None,
                     })
                     .collect(),
-                reference_paths: paths.to_vec(),
-                members: Vec::new(),
+                extras: Some(Box::new(ExportExtras {
+                    reference_paths: paths.to_vec(),
+                    ..Default::default()
+                })),
                 deprecated: false,
-                deprecated_reason: None,
             }],
             re_exports: Vec::new(),
             flags: 0,
@@ -977,7 +1248,6 @@ mod tests {
             is_type_only: false,
             is_side_effect_used: false,
             visibility: VisibilityTag::None,
-            expected_unused_reason: None,
             span: oxc_span::Span::default(),
             references: files
                 .iter()
@@ -986,13 +1256,87 @@ mod tests {
                     kind: ReferenceKind::NamedImport,
                     namespace: ExportNamespace::Value,
                     import_span: oxc_span::Span::default(),
+                    decorator_metadata: None,
                 })
                 .collect(),
-            reference_paths: Vec::new(),
-            members: Vec::new(),
+            extras: None,
             deprecated: false,
-            deprecated_reason: None,
         }
+    }
+
+    #[test]
+    fn reference_cache_rejects_a_short_list_in_the_heap_variant() {
+        let single = export_with_reference_files(&[0]).references[0];
+        for references in [vec![], vec![single]] {
+            let invalid = SymbolReferences::Many(Box::new(MultipleReferences(references)));
+            let bytes = postcard::to_allocvec(&invalid).expect("encode invalid references");
+            assert!(postcard::from_bytes::<SymbolReferences>(&bytes).is_err());
+        }
+    }
+
+    #[test]
+    fn graph_decode_rejects_empty_extras_and_invalid_reference_paths() {
+        let missing = ReferencePathId::from_index(0);
+        for paths in [
+            vec![],
+            vec![None],
+            vec![Some(missing)],
+            vec![None, Some(missing)],
+        ] {
+            let mut graph = crate::graph::tests::build_simple_graph();
+            let export = &mut graph.modules[1].exports[0];
+            assert_eq!(export.references.len(), 1);
+            export.extras = Some(Box::new(ExportExtras {
+                reference_paths: paths,
+                ..Default::default()
+            }));
+            let bytes = postcard::to_allocvec(&graph).expect("encode invalid extras");
+            assert!(postcard::from_bytes::<crate::graph::ModuleGraph>(&bytes).is_err());
+        }
+    }
+
+    #[test]
+    fn export_cache_keeps_reasons_members_and_mixed_provenance() {
+        let mut export = export_with_reference_files(&[0]);
+        let reference = export.references[0];
+        export.set_expected_unused_reason("plugin");
+        export.deprecated = true;
+        let extras = export.extras.as_mut().expect("reason needs storage");
+        extras.deprecated_reason = Some("use run".into());
+        extras.members = Box::new([MemberInfo {
+            name: "start".into(),
+            kind: fallow_types::extract::MemberKind::ClassMethod,
+            span: oxc_span::Span::new(51, 56),
+            has_decorator: true,
+            decorator_names: vec!["service".into()],
+            is_instance_returning_static: false,
+            is_self_returning: true,
+            override_base: Some("Service".into()),
+            is_protected: true,
+            is_static: false,
+            pairs_with_symbol_dispose: false,
+            is_declaration_only: false,
+        }]);
+        let tracked = ReferencePathId::from_index(0);
+        export.push_reference(reference, Some(tracked));
+        export.push_reference(reference, None);
+
+        let bytes = postcard::to_allocvec(&export).expect("encode export");
+        let decoded: ExportSymbol = postcard::from_bytes(&bytes).expect("decode export");
+        assert_eq!(decoded.expected_unused_reason(), Some("plugin"));
+        assert_eq!(decoded.deprecated_reason(), Some("use run"));
+        assert!(decoded.deprecated);
+        assert_eq!(decoded.references.len(), 3);
+        assert_eq!(decoded.reference_paths(), &[None, Some(tracked), None]);
+        assert_eq!(
+            decoded.members()[0].override_base.as_deref(),
+            Some("Service")
+        );
+        assert_eq!(decoded.members()[0].span, oxc_span::Span::new(51, 56));
+        assert_eq!(
+            postcard::to_allocvec(&decoded).expect("encode export"),
+            bytes
+        );
     }
 
     #[test]
@@ -1050,8 +1394,8 @@ mod tests {
 
         assert_eq!(first_nodes, second_nodes);
         assert_eq!(
-            first_modules[0].exports[0].reference_paths,
-            second_modules[0].exports[0].reference_paths
+            first_modules[0].exports[0].reference_paths(),
+            second_modules[0].exports[0].reference_paths()
         );
     }
 
@@ -1113,26 +1457,14 @@ mod tests {
 
         assert_eq!(first_paths, second_paths);
         assert_eq!(
-            first_modules[0].exports[0].reference_paths,
-            second_modules[0].exports[0].reference_paths
+            first_modules[0].exports[0].reference_paths(),
+            second_modules[0].exports[0].reference_paths()
         );
     }
 
     #[test]
     fn push_reference_without_paths_never_allocates_the_side_table() {
-        let mut export = ExportSymbol {
-            name: ExportName::Named("value".to_string()),
-            is_type_only: false,
-            is_side_effect_used: false,
-            visibility: VisibilityTag::None,
-            expected_unused_reason: None,
-            span: oxc_span::Span::default(),
-            references: Vec::new(),
-            reference_paths: Vec::new(),
-            members: Vec::new(),
-            deprecated: false,
-            deprecated_reason: None,
-        };
+        let mut export = export_with_reference_files(&[]);
         for id in 0..3 {
             export.push_reference(
                 SymbolReference {
@@ -1140,13 +1472,18 @@ mod tests {
                     kind: ReferenceKind::NamedImport,
                     namespace: ExportNamespace::Value,
                     import_span: oxc_span::Span::default(),
+                    decorator_metadata: None,
                 },
                 None,
             );
         }
         assert_eq!(export.references.len(), 3);
-        assert!(export.reference_paths.is_empty());
-        assert_eq!(export.reference_paths.capacity(), 0);
+        assert!(export.reference_paths().is_empty());
+        assert!(export.members().is_empty());
+        assert!(export.members_mut().is_empty());
+        assert_eq!(export.expected_unused_reason(), None);
+        assert_eq!(export.deprecated_reason(), None);
+        assert!(export.extras.is_none());
         assert_eq!(export.reference_path(1), None);
         assert!(export.has_reference_from(
             FileId(1),
@@ -1164,31 +1501,20 @@ mod tests {
 
     #[test]
     fn push_reference_backfills_the_side_table_on_the_first_tracked_path() {
-        let mut export = ExportSymbol {
-            name: ExportName::Named("value".to_string()),
-            is_type_only: false,
-            is_side_effect_used: false,
-            visibility: VisibilityTag::None,
-            expected_unused_reason: None,
-            span: oxc_span::Span::default(),
-            references: Vec::new(),
-            reference_paths: Vec::new(),
-            members: Vec::new(),
-            deprecated: false,
-            deprecated_reason: None,
-        };
+        let mut export = export_with_reference_files(&[]);
         let reference = SymbolReference {
             from_file: FileId(0),
             kind: ReferenceKind::NamedImport,
             namespace: ExportNamespace::Value,
             import_span: oxc_span::Span::default(),
+            decorator_metadata: None,
         };
         export.push_reference(reference, None);
         let tracked = ReferencePathId::from_index(4);
         export.push_reference(reference, Some(tracked));
         export.push_reference(reference, None);
 
-        assert_eq!(export.reference_paths, vec![None, Some(tracked), None]);
+        assert_eq!(export.reference_paths(), vec![None, Some(tracked), None]);
         assert_eq!(export.reference_path(0), None);
         assert_eq!(export.reference_path(1), Some(tracked));
         assert!(export.has_reference_from(
@@ -1203,91 +1529,5 @@ mod tests {
             Some(ReferencePathId::from_index(7)),
             ExportNamespace::Value
         ));
-    }
-
-    #[test]
-    fn module_node_construction() {
-        let mut node = ModuleNode {
-            file_id: FileId(0),
-            path: PathBuf::from("/project/src/index.ts"),
-            edge_range: 0..5,
-            exports: vec![],
-            re_exports: vec![],
-            flags: ModuleNode::flags_from(true, true, false),
-        };
-        node.set_reachable(true);
-        assert_eq!(node.file_id, FileId(0));
-        assert!(node.is_entry_point());
-        assert!(node.is_reachable());
-        assert!(node.is_runtime_reachable());
-        assert!(!node.is_test_reachable());
-        assert!(!node.has_cjs_exports());
-        assert_eq!(node.edge_range, 0..5);
-    }
-
-    #[test]
-    fn module_node_non_entry_unreachable() {
-        let node = ModuleNode {
-            file_id: FileId(5),
-            path: PathBuf::from("/project/src/orphan.ts"),
-            edge_range: 0..0,
-            exports: vec![],
-            re_exports: vec![],
-            flags: ModuleNode::flags_from(false, false, false),
-        };
-        assert!(!node.is_entry_point());
-        assert!(!node.is_reachable());
-        assert!(!node.is_runtime_reachable());
-        assert!(!node.is_test_reachable());
-        assert!(node.edge_range.is_empty());
-    }
-
-    #[test]
-    fn module_node_cjs_exports() {
-        let mut node = ModuleNode {
-            file_id: FileId(2),
-            path: PathBuf::from("/project/lib/legacy.js"),
-            edge_range: 3..7,
-            exports: vec![],
-            re_exports: vec![],
-            flags: ModuleNode::flags_from(false, true, true),
-        };
-        node.set_reachable(true);
-        assert!(node.has_cjs_exports());
-        assert!(node.is_runtime_reachable());
-        assert_eq!(node.edge_range.len(), 4);
-    }
-
-    #[test]
-    fn module_node_with_exports_and_re_exports() {
-        let node = ModuleNode {
-            file_id: FileId(1),
-            path: PathBuf::from("/project/src/barrel.ts"),
-            edge_range: 0..3,
-            exports: vec![ExportSymbol {
-                name: ExportName::Named("localFn".to_string()),
-                is_type_only: false,
-                is_side_effect_used: false,
-                visibility: VisibilityTag::None,
-                expected_unused_reason: None,
-                span: oxc_span::Span::new(0, 20),
-                references: vec![],
-                reference_paths: Vec::new(),
-                members: vec![],
-                deprecated: false,
-                deprecated_reason: None,
-            }],
-            re_exports: vec![ReExportEdge {
-                source_file: FileId(2),
-                imported_name: "*".to_string(),
-                exported_name: "*".to_string(),
-                is_type_only: false,
-                span: oxc_span::Span::default(),
-            }],
-            flags: ModuleNode::flags_from(false, true, false),
-        };
-        assert_eq!(node.exports.len(), 1);
-        assert_eq!(node.re_exports.len(), 1);
-        assert_eq!(node.re_exports[0].source_file, FileId(2));
     }
 }

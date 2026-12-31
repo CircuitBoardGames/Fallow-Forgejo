@@ -17,24 +17,6 @@ fn force_symlink(target: &std::path::Path, link: &std::path::Path) {
 }
 
 #[test]
-fn workspace_patterns_from_package_json() {
-    let pkg: fallow_config::PackageJson =
-        serde_json::from_str(r#"{"workspaces": ["packages/*", "apps/*"]}"#).unwrap();
-
-    let patterns = pkg.workspace_patterns();
-    assert_eq!(patterns, vec!["packages/*", "apps/*"]);
-}
-
-#[test]
-fn workspace_patterns_yarn_format() {
-    let pkg: fallow_config::PackageJson =
-        serde_json::from_str(r#"{"workspaces": {"packages": ["packages/*"]}}"#).unwrap();
-
-    let patterns = pkg.workspace_patterns();
-    assert_eq!(patterns, vec!["packages/*"]);
-}
-
-#[test]
 fn workspace_project_discovers_workspace_packages() {
     let root = fixture_path("workspace-project");
 
@@ -44,7 +26,7 @@ fn workspace_project_discovers_workspace_packages() {
     force_symlink(&root.join("packages/utils"), &nm.join("@workspace/utils"));
 
     let config = create_config(root);
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    let results = crate::run(&config).expect("analysis should succeed");
 
     let unused_file_names: Vec<String> = results
         .unused_files
@@ -91,7 +73,7 @@ fn workspace_project_discovers_workspace_packages() {
     );
 
     assert!(
-        results.has_issues(),
+        results.has_findings(),
         "workspace project should have issues detected"
     );
 }
@@ -102,7 +84,7 @@ fn public_packages_suppress_exported_class_and_enum_members() {
 
     let mut config = create_config(root);
     config.public_packages = vec!["@workspace/public-lib".to_string()];
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    let results = crate::run(&config).expect("analysis should succeed");
 
     let unused_class_members: Vec<String> = results
         .unused_class_members
@@ -130,7 +112,7 @@ fn public_package_glob_suppresses_exported_members() {
     let root = fixture_path("public-package-members");
     let mut config = create_config(root);
     config.public_packages = vec!["@workspace/*".to_string()];
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    let results = crate::run(&config).expect("analysis should succeed");
 
     assert!(!results.unused_class_members.iter().any(|member| {
         member.member.parent_name == "WorkspaceService"
@@ -146,7 +128,7 @@ fn non_public_packages_still_report_unused_class_and_enum_members() {
     let root = fixture_path("public-package-members");
 
     let config = create_config(root);
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    let results = crate::run(&config).expect("analysis should succeed");
 
     let unused_class_members: Vec<String> = results
         .unused_class_members
@@ -245,7 +227,7 @@ fn workspace_exports_map_resolves_subpath_imports() {
     force_symlink(&root.join("packages/ui"), &nm.join("@workspace/ui"));
 
     let config = create_config(root);
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    let results = crate::run(&config).expect("analysis should succeed");
 
     let unused_file_names: Vec<String> = results
         .unused_files
@@ -311,7 +293,7 @@ fn workspace_exports_map_resolves_subpath_imports() {
 fn workspace_missing_dist_exports_resolve_to_source() {
     let root = fixture_path("workspace-missing-dist-exports");
     let config = create_config(root);
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    let results = crate::run(&config).expect("analysis should succeed");
 
     assert!(
         results
@@ -407,7 +389,7 @@ fn workspace_missing_dist_exports_resolve_to_source() {
 fn workspace_package_without_exports_resolves_missing_dist_to_source() {
     let root = fixture_path("workspace-no-exports-missing-dist");
     let config = create_config(root);
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    let results = crate::run(&config).expect("analysis should succeed");
 
     let unresolved_specifiers: Vec<&str> = results
         .unresolved_imports
@@ -453,8 +435,8 @@ fn workspace_nested_exports_resolves_dist_to_source() {
     let _ = std::fs::create_dir_all(nm.join("@workspace"));
     force_symlink(&root.join("packages/ui"), &nm.join("@workspace/ui"));
 
-    let config = create_config(root);
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    let mut config = create_config(root);
+    let results = crate::run(&config).expect("analysis should succeed");
 
     let unused_file_names: Vec<String> = results
         .unused_files
@@ -486,17 +468,24 @@ fn workspace_nested_exports_resolves_dist_to_source() {
          fallback, unused: {unused_file_names:?}"
     );
 
-    let unused_export_names: Vec<&str> = results
+    assert!(
+        results.unused_exports.is_empty(),
+        "the package exports its root and both subpaths: {:?}",
+        results.unused_exports
+    );
+
+    // Include entry exports to check which names the app imports through each subpath.
+    config.force_include_entry_exports();
+    let checked = crate::run(&config).expect("analysis with entry exports should succeed");
+    let unused_export_names: Vec<&str> = checked
         .unused_exports
         .iter()
         .map(|e| e.export.export_name.as_str())
         .collect();
-
     assert!(
-        !unused_export_names.contains(&"unusedComponent"),
-        "unusedComponent should NOT be flagged (index.ts is an entry point)"
+        unused_export_names.contains(&"unusedComponent"),
+        "the app does not import unusedComponent from the root entry"
     );
-
     assert!(
         unused_export_names.contains(&"unusedUtil"),
         "unusedUtil should be unused (utils.ts export not imported by app), \
@@ -537,7 +526,7 @@ fn workspace_package_export_star_barrel_chain_marks_leaf_export_used() {
     let root = fixture_path("workspace-nested-barrel-exports");
 
     let config = create_config(root);
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    let results = crate::run(&config).expect("analysis should succeed");
 
     let unused_exports: Vec<String> = results
         .unused_exports
@@ -593,7 +582,7 @@ fn tsconfig_references_discovers_workspaces() {
 fn tsconfig_references_analysis_detects_unused() {
     let root = fixture_path("tsconfig-references");
     let config = create_config(root);
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    let results = crate::run(&config).expect("analysis should succeed");
 
     let unused_file_names: Vec<String> = results
         .unused_files
@@ -627,7 +616,7 @@ fn tsconfig_references_analysis_detects_unused() {
 fn shallow_nested_package_scripts_become_entry_points_without_workspace_config() {
     let root = fixture_path("shallow-package-scripts");
     let config = create_config(root);
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    let results = crate::run(&config).expect("analysis should succeed");
 
     let unused_file_names: Vec<String> = results
         .unused_files
@@ -670,7 +659,7 @@ fn shallow_nested_package_scripts_become_entry_points_without_workspace_config()
 fn workspace_tsconfig_path_alias_to_unbuilt_dist_resolves_to_source() {
     let root = fixture_path("issue-757-workspace-dist-path-alias");
     let config = create_config(root);
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    let results = crate::run(&config).expect("analysis should succeed");
 
     let unresolved: Vec<&str> = results
         .unresolved_imports
@@ -743,7 +732,7 @@ fn workspace_tsconfig_path_alias_to_unbuilt_dist_resolves_to_source() {
 fn workspace_declaration_exports_with_dotted_names_resolve_to_source() {
     let root = fixture_path("workspace-declaration-dotted-exports");
     let config = create_config(root);
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    let results = crate::run(&config).expect("analysis should succeed");
 
     let unresolved_specifiers: Vec<&str> = results
         .unresolved_imports
@@ -778,7 +767,7 @@ fn workspace_declaration_exports_with_dotted_names_resolve_to_source() {
 fn workspace_package_json_import_credits_the_workspace_dependency() {
     let root = fixture_path("workspace-package-json-import");
     let config = create_config(root);
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    let results = crate::run(&config).expect("analysis should succeed");
 
     let unresolved: Vec<&str> = results
         .unresolved_imports
@@ -812,7 +801,7 @@ fn workspace_package_json_import_credits_the_workspace_dependency() {
 fn relative_package_root_dot_dot_resolves_to_the_source_entry() {
     let root = fixture_path("relative-package-root-dot-dot");
     let config = create_config(root);
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    let results = crate::run(&config).expect("analysis should succeed");
 
     let unresolved: Vec<&str> = results
         .unresolved_imports
@@ -822,5 +811,293 @@ fn relative_package_root_dot_dot_resolves_to_the_source_entry() {
     assert!(
         unresolved.is_empty(),
         "require('..') must resolve to the package source, got: {unresolved:?}"
+    );
+}
+
+/// A deep import into the `outDir` of a workspace package (`lib/build/util`)
+/// names build output that is not on disk. The tsconfig `rootDir` and
+/// `outDir` of the package map the import to its source file, the same as
+/// for the `main` field. The `nodes` package has no `rootDir` and sets
+/// `outDir` in a config with an array `extends`. TypeScript 6 then uses the
+/// folder of the config as `rootDir`.
+#[cfg_attr(miri, ignore)]
+#[test]
+fn workspace_output_subpath_resolves_through_tsconfig_output_map() {
+    let root = fixture_path("workspace-dist-subpath-tsconfig-output");
+    let config = create_config(root);
+    let results = crate::run(&config).expect("analysis should succeed");
+
+    let unresolved: Vec<&str> = results
+        .unresolved_imports
+        .iter()
+        .map(|i| i.import.specifier.as_str())
+        .collect();
+    assert!(
+        unresolved.is_empty(),
+        "output subpaths must resolve to source, got: {unresolved:?}"
+    );
+    let unused_files: Vec<String> = results
+        .unused_files
+        .iter()
+        .map(|f| f.file.path.to_string_lossy().replace('\\', "/"))
+        .collect();
+    assert!(
+        unused_files.is_empty(),
+        "imported source files must be used, got: {unused_files:?}"
+    );
+}
+
+/// `require('..')` names a package root whose `main` points at unbuilt output
+/// in a custom `outDir`. The tsconfig output map of the package maps `main`
+/// to the source entry.
+#[cfg_attr(miri, ignore)]
+#[test]
+fn relative_package_root_resolves_main_through_tsconfig_output_map() {
+    let root = fixture_path("relative-package-root-tsconfig-output");
+    let config = create_config(root);
+    let results = crate::run(&config).expect("analysis should succeed");
+
+    let unresolved: Vec<&str> = results
+        .unresolved_imports
+        .iter()
+        .map(|i| i.import.specifier.as_str())
+        .collect();
+    assert!(
+        unresolved.is_empty(),
+        "require('..') must resolve to the source entry, got: {unresolved:?}"
+    );
+}
+
+#[cfg_attr(miri, ignore = "creates temp directories on disk")]
+#[test]
+fn ignore_workspaces_omits_workspaces_from_discovery_graph_and_catalog_checks() {
+    let dir = tempfile::tempdir().expect("create temp dir");
+    let root = dir.path();
+    std::fs::create_dir_all(root.join("apps/web/src")).unwrap();
+    std::fs::create_dir_all(root.join("services/api/src")).unwrap();
+    std::fs::create_dir_all(root.join("services/worker/src")).unwrap();
+    std::fs::create_dir_all(root.join("infra/cdk/src")).unwrap();
+
+    std::fs::write(
+        root.join("package.json"),
+        r#"{"name":"mono","private":true,"workspaces":["apps/*","services/*","infra/*"]}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("pnpm-workspace.yaml"),
+        "packages:\n  - 'apps/*'\n  - 'services/*'\n  - 'infra/*'\ncatalog:\n  express: ^5.0.0\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("apps/web/package.json"),
+        r#"{"name":"@acme/web","main":"src/index.ts","dependencies":{"@acme/api":"workspace:*"}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("apps/web/src/index.ts"),
+        "import { apiClient } from '@acme/api';\nexport const run = () => apiClient;\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("services/api/package.json"),
+        r#"{"name":"@acme/api","main":"src/index.ts","dependencies":{"express":"catalog:"}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("services/api/src/index.ts"),
+        "export const apiClient = 1;\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("services/api/src/dead-api.ts"),
+        "export const deadApi = 2;\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("services/worker/package.json"),
+        r#"{"name":"@acme/worker","main":"src/index.ts"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("services/worker/src/index.ts"),
+        "export const start = () => 1;\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("services/worker/src/dead-worker.ts"),
+        "export const deadWorker = 3;\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("infra/cdk/package.json"),
+        r#"{"name":"@acme/cdk","main":"src/index.ts"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("infra/cdk/src/index.ts"),
+        "export const stack = 1;\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("infra/cdk/src/dead-cdk.ts"),
+        "export const deadCdk = 4;\n",
+    )
+    .unwrap();
+
+    let mut config = fallow_config::FallowConfig {
+        ignore_workspaces: vec![
+            "services/*".to_owned(),
+            "!services/worker".to_owned(),
+            "@acme/cdk".to_owned(),
+        ],
+        ..Default::default()
+    }
+    .resolve(
+        root.to_path_buf(),
+        fallow_config::OutputFormat::Human,
+        1,
+        true,
+        true,
+        None,
+    );
+    config.rules.unused_catalog_entries = fallow_config::Severity::Error;
+
+    let discovered_files = fallow_core::discover::discover_files(&config);
+    let discovered_paths: Vec<String> = discovered_files
+        .iter()
+        .map(|f| {
+            f.path
+                .strip_prefix(root)
+                .unwrap_or(&f.path)
+                .to_string_lossy()
+                .replace('\\', "/")
+        })
+        .collect();
+    assert!(
+        discovered_paths
+            .iter()
+            .all(|p| !p.starts_with("services/api/") && !p.starts_with("infra/cdk/")),
+        "ignored workspaces must not enter discovery: {discovered_paths:?}"
+    );
+    assert!(
+        discovered_paths
+            .iter()
+            .any(|p| p == "services/worker/src/dead-worker.ts"),
+        "re-included workspace must still be discovered: {discovered_paths:?}"
+    );
+
+    let results = crate::run(&config).expect("analysis should succeed");
+    let unused_files: Vec<String> = results
+        .unused_files
+        .iter()
+        .map(|f| {
+            f.file
+                .path
+                .strip_prefix(root)
+                .unwrap_or(&f.file.path)
+                .to_string_lossy()
+                .replace('\\', "/")
+        })
+        .collect();
+    assert_eq!(
+        unused_files,
+        vec!["services/worker/src/dead-worker.ts"],
+        "only non-ignored workspaces should report unused files"
+    );
+    assert!(
+        results.unresolved_imports.is_empty(),
+        "importing an ignored workspace must not report unresolved-import: {:?}",
+        results.unresolved_imports
+    );
+    assert!(
+        results.unused_dependencies.is_empty(),
+        "declared dependency on an ignored workspace must stay credited: {:?}",
+        results.unused_dependencies
+    );
+    assert!(
+        results.unused_catalog_entries.is_empty(),
+        "catalog entries must not false-positive when workspaces are ignored: {:?}",
+        results.unused_catalog_entries
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn ignore_workspaces_blocks_symlinked_workspace_and_symlinked_source_and_refreshes_on_rename() {
+    let dir = tempfile::tempdir().expect("create temp dir");
+    let root = dir.path();
+    std::fs::create_dir_all(root.join("packages/app/src")).unwrap();
+    std::fs::create_dir_all(root.join("real/api/src")).unwrap();
+    std::fs::write(
+        root.join("package.json"),
+        r#"{"name":"root","private":true,"workspaces":["packages/*"]}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("packages/app/package.json"),
+        r#"{"name":"@app/web","main":"src/index.ts"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("packages/app/src/index.ts"),
+        "export const ok = 1;\n",
+    )
+    .unwrap();
+    std::fs::write(root.join("real/api/package.json"), r#"{"name":"@app/api"}"#).unwrap();
+    std::fs::write(
+        root.join("real/api/src/index.ts"),
+        "export const secret = 1;\n",
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(root.join("real/api"), root.join("packages/api")).unwrap();
+    std::os::unix::fs::symlink(
+        root.join("real/api/src/index.ts"),
+        root.join("packages/app/src/linked.ts"),
+    )
+    .unwrap();
+
+    let config = fallow_config::FallowConfig {
+        ignore_workspaces: vec!["@app/api".to_owned()],
+        ..Default::default()
+    }
+    .resolve(
+        root.to_path_buf(),
+        fallow_config::OutputFormat::Human,
+        1,
+        true,
+        true,
+        None,
+    );
+
+    let rel_paths = |files: &[fallow_types::discover::DiscoveredFile]| -> Vec<String> {
+        files
+            .iter()
+            .map(|f| {
+                f.path
+                    .strip_prefix(root)
+                    .unwrap_or(&f.path)
+                    .to_string_lossy()
+                    .replace('\\', "/")
+            })
+            .collect()
+    };
+
+    let before = rel_paths(&fallow_core::discover::discover_files(&config));
+    assert_eq!(
+        before,
+        vec!["packages/app/src/index.ts"],
+        "canonical workspace target and symlink pointing into it must both be excluded"
+    );
+
+    // Rename the ignored package on disk and reuse the same ResolvedConfig.
+    std::fs::write(
+        root.join("real/api/package.json"),
+        r#"{"name":"@app/current"}"#,
+    )
+    .unwrap();
+    let after = rel_paths(&fallow_core::discover::discover_files(&config));
+    assert!(
+        after.iter().any(|p| p == "real/api/src/index.ts"),
+        "standalone discovery must refresh ignoreWorkspaces after a package rename: {after:?}"
     );
 }

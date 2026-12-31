@@ -2,6 +2,7 @@
 //! `hooks install --target git` writes as a symlink to a file outside the
 //! project. These commands must leave such a target alone.
 
+use crate::init::InitFlags;
 use std::os::unix::fs::symlink;
 use std::path::Path;
 use std::process::ExitCode;
@@ -14,19 +15,15 @@ use crate::init::{
 fn init_opts(root: &Path, agents: bool) -> InitOptions<'_> {
     InitOptions {
         root,
-        use_toml: false,
-        agents,
-        hooks: false,
-        branch: None,
-        decline: false,
-        quiet: true,
+        flags: InitFlags::empty()
+            .with_value(InitFlags::AGENTS, agents)
+            .with(InitFlags::QUIET),
     }
 }
 
 fn hooks_install(root: &Path, force: bool) -> ExitCode {
     run_git_hooks_install(&GitHooksInstallOptions {
         root,
-        branch: Some("main"),
         dry_run: false,
         force,
         prune_baselines: false,
@@ -49,7 +46,7 @@ fn init_does_not_append_to_a_gitignore_outside_the_project() {
     std::fs::write(&target, "keep\n").unwrap();
     symlink(&target, root.path().join(".gitignore")).unwrap();
 
-    run_init(&init_opts(root.path(), false));
+    let _ = run_init(&init_opts(root.path(), false));
 
     assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep\n");
 }

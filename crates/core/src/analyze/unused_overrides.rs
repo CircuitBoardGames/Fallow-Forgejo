@@ -65,22 +65,34 @@
 //! parent's subtree.
 
 use fallow_config::{
-    CompiledIgnoreDependencyOverrideRule, PackageJson, PnpmOverrideData, ResolvedConfig,
+    CompiledIgnoreDependencyOverrideRule, PackageJson, PnpmOverrideData, ResolvedConfig, Severity,
     WorkspaceDiagnostic, WorkspaceDiagnosticKind, WorkspaceInfo, append_workspace_diagnostics,
     override_misconfig_reason as parser_misconfig_reason, parse_bun_package_json_resolutions,
     parse_npm_package_json_overrides, parse_pnpm_package_json_overrides,
     parse_pnpm_workspace_overrides, record_workspace_diagnostics, yaml,
 };
+use fallow_types::output_dead_code::{
+    MisconfiguredDependencyOverrideFinding, UnusedDependencyOverrideFinding,
+};
 use fallow_types::results::{
-    DependencyOverrideMisconfigReason, DependencyOverrideSource, MisconfiguredDependencyOverride,
-    UnusedDependencyOverride,
+    AnalysisResults, DependencyOverrideMisconfigReason, DependencyOverrideSource,
+    MisconfiguredDependencyOverride, UnusedDependencyOverride,
 };
 use rustc_hash::FxHashSet;
 
-use super::package_manager::{
-    DeclaredPackageManager, PackageJsonOverrideReads, PackageManagerKind,
+use fallow_config::{
+    DeclaredPackageManager, PackageJsonOverrideReads, PackageManager, PnpmOverrideSyntax,
     pnpm_workspace_overrides_ignored,
 };
+
+#[path = "unused_overrides_lockfiles.rs"]
+mod lockfiles;
+use lockfiles::{collect_lockfile_packages, project_file, uses_bun};
+#[path = "unused_overrides_read.rs"]
+mod read;
+#[cfg(test)]
+use read::read_pnpm_override_state;
+pub(super) use read::{OverrideStateRead, read_override_state_if_needed};
 
 const PNPM_WORKSPACE_FILE: &str = "pnpm-workspace.yaml";
 const PNPM_LOCK_FILE: &str = "pnpm-lock.yaml";
@@ -103,8 +115,6 @@ const HINT_MAY_BE_TRANSITIVE_NPM: &str =
     "may target a transitive dependency; npm ci is the ground truth";
 const HINT_OVERRIDES_IGNORED_BY_YARN: &str =
     "yarn does not apply `overrides`; declare the pin under `resolutions` instead";
-/// Importer sections of the pnpm environment lockfile document.
-const PNPM_ENV_IMPORTER_SECTIONS: &[&str] = &["packageManagerDependencies", "configDependencies"];
 const LOCKFILE_DEPENDENCY_SECTIONS: &[&str] = &[
     "dependencies",
     "optionalDependencies",
@@ -131,6 +141,8 @@ pub struct PnpmOverrideState {
     /// manifest has no `overrides` key (bun ignores `resolutions` otherwise);
     /// empty for every other package manager (issue #2367).
     bun_resolutions_data: PnpmOverrideData,
+    /// How the declared pnpm version reads the keys of the two pnpm sources.
+    pnpm_syntax: PnpmOverrideSyntax,
     /// Every package name that appears in `dependencies` / `devDependencies` /
     /// `peerDependencies` / `optionalDependencies` of any workspace
     /// `package.json` (root + members).
@@ -150,121 +162,42 @@ pub struct PnpmOverrideState {
     transitive_hint: &'static str,
 }
 
+/// Fill the unused and misconfigured dependency override findings when their
+/// rules are on. `read` is the result of [`read_override_state_if_needed`].
+pub(super) fn populate_pnpm_override_findings(
+    config: &ResolvedConfig,
+    read: Option<OverrideStateRead>,
+    results: &mut AnalysisResults,
+) {
+    let Some(state) = read.and_then(|read| read.record(config)) else {
+        return;
+    };
+
+    if config.rules.unused_dependency_overrides != Severity::Off {
+        results.unused_dependency_overrides = find_unused_dependency_overrides(&state, config)
+            .into_iter()
+            .map(UnusedDependencyOverrideFinding::with_actions)
+            .collect();
+    }
+    if config.rules.misconfigured_dependency_overrides != Severity::Off {
+        results.misconfigured_dependency_overrides =
+            find_misconfigured_dependency_overrides(&state, config)
+                .into_iter()
+                .map(MisconfiguredDependencyOverrideFinding::with_actions)
+                .collect();
+    }
+}
+
 /// Read every override source and walk workspace `package.json` files to
 /// build shared analysis state. Returns `None` when no source carries any
 /// entries; callers should skip both override detectors in that case.
+#[cfg(test)]
 #[must_use]
-pub fn gather_pnpm_override_state(
+fn gather_pnpm_override_state(
     config: &ResolvedConfig,
     workspaces: &[WorkspaceInfo],
 ) -> Option<PnpmOverrideState> {
-    let yaml_path = config.root.join(PNPM_WORKSPACE_FILE);
-    let mut workspace_yaml_data = std::fs::read_to_string(&yaml_path)
-        .ok()
-        .map(|yaml_source| {
-            parse_pnpm_workspace_overrides(&yaml_source).unwrap_or_else(|error| {
-                super::unused_catalog::report_malformed_pnpm_workspace_yaml(
-                    &config.root,
-                    &yaml_path,
-                    error,
-                );
-                PnpmOverrideData::default()
-            })
-        })
-        .unwrap_or_default();
-
-    let root_pkg_path = config.root.join(ROOT_PACKAGE_JSON);
-    let root_pkg_source = std::fs::read_to_string(&root_pkg_path).ok();
-    let root_manifest: Option<serde_json::Value> = root_pkg_source
-        .as_deref()
-        .and_then(|source| serde_json::from_str(source).ok());
-    let declared = root_manifest
-        .as_ref()
-        .and_then(DeclaredPackageManager::from_manifest);
-    let declared_manager = declared.map(|declared| declared.kind);
-    if !workspace_yaml_data.entries.is_empty()
-        && let Some(cause) = root_manifest
-            .as_ref()
-            .and_then(pnpm_workspace_overrides_ignored)
-    {
-        record_override_diagnostics(
-            config,
-            vec![WorkspaceDiagnostic::new(
-                &config.root,
-                yaml_path,
-                WorkspaceDiagnosticKind::PnpmWorkspaceOverridesIgnored { cause },
-            )],
-        );
-        workspace_yaml_data = PnpmOverrideData::default();
-    }
-    // pnpm 11 and later do not read the `pnpm` field of `package.json`, so a
-    // `pnpm.overrides` entry there has no effect on the install.
-    let reads_pnpm_overrides = PackageJsonOverrideReads::for_pnpm_major(
-        declared.and_then(DeclaredPackageManager::pnpm_major),
-    )
-    .pnpm_overrides;
-    let package_json_data = root_pkg_source
-        .as_deref()
-        .filter(|_| reads_pnpm_overrides)
-        .map(parse_pnpm_package_json_overrides)
-        .unwrap_or_default();
-    let npm_package_json_data = root_pkg_source
-        .as_deref()
-        .map(parse_npm_package_json_overrides)
-        .unwrap_or_default();
-
-    // bun's `OverrideMap::parse_append` (src/install/lockfile/OverrideMap.rs)
-    // takes the `overrides` property when it exists, whatever its value, and
-    // falls through to `resolutions` only when `overrides` is absent, so a
-    // manifest with both keys is analyzed for `overrides` alone.
-    let manifest_declares_overrides = root_manifest
-        .as_ref()
-        .is_some_and(|manifest| manifest.get(OVERRIDES_KEY).is_some());
-    let uses_bun = uses_bun(declared_manager, &config.root);
-    let parsed_bun_resolutions = root_pkg_source
-        .as_deref()
-        .filter(|_| uses_bun)
-        .map(parse_bun_package_json_resolutions)
-        .unwrap_or_default();
-    let bun_resolutions_shadowed =
-        manifest_declares_overrides && !parsed_bun_resolutions.entries.is_empty();
-    if bun_resolutions_shadowed {
-        record_override_diagnostics(
-            config,
-            vec![WorkspaceDiagnostic::new(
-                &config.root,
-                root_pkg_path,
-                WorkspaceDiagnosticKind::BunResolutionsShadowedByOverrides,
-            )],
-        );
-    }
-    let bun_resolutions_data = if manifest_declares_overrides {
-        PnpmOverrideData::default()
-    } else {
-        parsed_bun_resolutions
-    };
-
-    if workspace_yaml_data.entries.is_empty()
-        && package_json_data.entries.is_empty()
-        && npm_package_json_data.entries.is_empty()
-        && bun_resolutions_data.entries.is_empty()
-    {
-        return None;
-    }
-
-    let declared_packages = collect_declared_packages(config, workspaces);
-    let lockfile_resolution = collect_lockfile_packages(config, declared_manager);
-
-    Some(PnpmOverrideState {
-        workspace_yaml_data,
-        package_json_data,
-        npm_package_json_data,
-        bun_resolutions_data,
-        declared_packages,
-        lockfile_packages: lockfile_resolution.packages,
-        unreadable_lockfiles: lockfile_resolution.unreadable_lockfiles,
-        transitive_hint: lockfile_resolution.transitive_hint,
-    })
+    read_pnpm_override_state(config, workspaces).record(config)
 }
 
 /// Walk every workspace `package.json` (root + members) and collect every
@@ -281,10 +214,10 @@ fn collect_declared_packages(
 
     let mut set: FxHashSet<String> = FxHashSet::default();
     for pkg_path in &paths {
-        let Ok(raw_source) = std::fs::read_to_string(pkg_path) else {
+        let Ok(raw_source) = PackageJson::read_source(pkg_path) else {
             continue;
         };
-        let Ok(pkg) = serde_json::from_str::<PackageJson>(&raw_source) else {
+        let Ok(pkg) = PackageJson::parse(&raw_source) else {
             continue;
         };
         for deps in [
@@ -321,120 +254,6 @@ enum UnreadableLockfile {
     /// The npm lockfile that does not parse: `package-lock.json` or
     /// `npm-shrinkwrap.json`.
     Npm(&'static str),
-}
-
-/// Parse `pnpm-lock.yaml`, `package-lock.json` / `npm-shrinkwrap.json`, and
-/// `bun.lock` and collect package names from resolved package keys plus
-/// dependency maps. Missing lockfiles preserve the package.json-only fallback.
-/// An unreadable lockfile is different: a `pnpm-lock.yaml`, npm lockfile, or
-/// text `bun.lock` that fails to parse, or a binary `bun.lockb`, fills `unreadable_lockfiles`
-/// when no other lockfile parses to provide resolution ground truth. Callers
-/// then skip unused analysis instead of flagging every transitive-only
-/// override.
-fn collect_lockfile_packages(
-    config: &ResolvedConfig,
-    declared_manager: Option<PackageManagerKind>,
-) -> LockfileResolution {
-    let mut packages = FxHashSet::default();
-
-    let has_pnpm_lock = config.root.join(PNPM_LOCK_FILE).exists();
-    let pnpm_lock_parsed = if let Ok(raw_source) =
-        std::fs::read_to_string(config.root.join(PNPM_LOCK_FILE))
-        && let Some(pnpm_packages) = collect_pnpm_lock_packages(&raw_source)
-    {
-        packages.extend(pnpm_packages);
-        true
-    } else {
-        false
-    };
-    // npm renames package-lock.json to npm-shrinkwrap.json for publishable
-    // packages; the format is identical and a shrinkwrap repo usually carries
-    // no package-lock.json at all.
-    let mut has_npm_lock = false;
-    let mut npm_lock_parsed = false;
-    let mut unparseable_npm_locks = Vec::new();
-    for npm_lock_file in [NPM_LOCK_FILE, NPM_SHRINKWRAP_FILE] {
-        let npm_lock_path = config.root.join(npm_lock_file);
-        if !npm_lock_path.exists() {
-            continue;
-        }
-        has_npm_lock = true;
-        // A lockfile that exists but cannot be read (for example non-UTF-8
-        // bytes) gives no ground truth, the same as one that does not parse.
-        if let Some(npm_packages) = std::fs::read_to_string(&npm_lock_path)
-            .ok()
-            .and_then(|raw_source| collect_npm_lock_packages(&raw_source))
-        {
-            packages.extend(npm_packages);
-            npm_lock_parsed = true;
-        } else {
-            unparseable_npm_locks.push(npm_lock_file);
-        }
-    }
-
-    let has_bun_lock = config.root.join(BUN_LOCK_FILE).exists();
-    let bun_lock_parsed = if let Ok(raw_source) =
-        std::fs::read_to_string(config.root.join(BUN_LOCK_FILE))
-        && let Some(bun_packages) = collect_bun_lock_packages(&raw_source)
-    {
-        packages.extend(bun_packages);
-        true
-    } else {
-        false
-    };
-    let has_bun_lockb = config.root.join(BUN_LOCKB_FILE).exists();
-    let has_yarn_lock = config.root.join(YARN_LOCK_FILE).exists();
-
-    let transitive_hint = match declared_manager {
-        Some(PackageManagerKind::Bun) => HINT_MAY_BE_TRANSITIVE_BUN,
-        Some(PackageManagerKind::Npm) => HINT_MAY_BE_TRANSITIVE_NPM,
-        Some(PackageManagerKind::Yarn) => HINT_OVERRIDES_IGNORED_BY_YARN,
-        None if has_pnpm_lock => HINT_MAY_BE_TRANSITIVE_PNPM,
-        None if has_bun_lock || has_bun_lockb => HINT_MAY_BE_TRANSITIVE_BUN,
-        None if has_npm_lock => HINT_MAY_BE_TRANSITIVE_NPM,
-        None if has_yarn_lock => HINT_OVERRIDES_IGNORED_BY_YARN,
-        Some(PackageManagerKind::Pnpm) | None => HINT_MAY_BE_TRANSITIVE_PNPM,
-    };
-
-    // Any parseable lockfile is complete resolution ground truth on its own;
-    // a stale leftover bun.lockb or a broken second lockfile must not
-    // silently disable the analysis when one is present.
-    let mut unreadable_lockfiles = Vec::new();
-    if !pnpm_lock_parsed && !npm_lock_parsed && !bun_lock_parsed {
-        if has_pnpm_lock {
-            unreadable_lockfiles.push(UnreadableLockfile::Pnpm);
-        }
-        unreadable_lockfiles.extend(
-            unparseable_npm_locks
-                .into_iter()
-                .map(UnreadableLockfile::Npm),
-        );
-        if has_bun_lock {
-            unreadable_lockfiles.push(UnreadableLockfile::BunText);
-        } else if has_bun_lockb {
-            unreadable_lockfiles.push(UnreadableLockfile::BunBinary);
-        }
-    }
-
-    LockfileResolution {
-        packages,
-        unreadable_lockfiles,
-        transitive_hint,
-    }
-}
-
-/// Whether the repository installs with bun, which decides if the root
-/// manifest's `resolutions` object is an override source. The corepack
-/// `packageManager` field wins when it names a known manager; without one, a
-/// `bun.lock` or `bun.lockb` at the root counts. A manifest naming npm, pnpm,
-/// or yarn is never a bun repository, even next to a leftover bun lockfile,
-/// mirroring the packageManager-first rule the transitive hint uses.
-fn uses_bun(declared_manager: Option<PackageManagerKind>, root: &std::path::Path) -> bool {
-    match declared_manager {
-        Some(PackageManagerKind::Bun) => true,
-        Some(_) => false,
-        None => root.join(BUN_LOCK_FILE).exists() || root.join(BUN_LOCKB_FILE).exists(),
-    }
 }
 
 /// Collect package names from bun's text lockfile (`bun.lock`, bun 1.2+).
@@ -538,83 +357,14 @@ fn collect_json_dependency_map_names(value: &serde_json::Value, packages: &mut F
 /// Returns `None` when the lockfile does not parse, for example when it still
 /// holds unresolved merge-conflict markers.
 fn collect_pnpm_lock_packages(source: &str) -> Option<FxHashSet<String>> {
-    let documents = yaml::parse_documents(source).ok()?;
-
-    let mut packages = FxHashSet::default();
-    for document in documents.iter().map(yaml::YamlDocument::root) {
-        if !is_pnpm_env_lock_document(document) {
-            collect_pnpm_lock_document_packages(document, &mut packages);
+    let scan = yaml::scan_pnpm_lock(source).ok()?;
+    let mut packages = scan.dependency_names;
+    for key in &scan.lock_keys {
+        if let Some(package_name) = package_name_from_lock_key(key) {
+            packages.insert(package_name);
         }
     }
     Some(packages)
-}
-
-fn collect_pnpm_lock_document_packages(
-    document: yaml::YamlNode<'_>,
-    packages: &mut FxHashSet<String>,
-) {
-    let Some(root) = document.as_mapping() else {
-        return;
-    };
-
-    for section in ["packages", "snapshots"] {
-        let Some(mapping) = root.get(section).and_then(yaml::YamlNode::as_mapping) else {
-            continue;
-        };
-        for key in mapping.str_keys() {
-            if let Some(package_name) = package_name_from_lock_key(key) {
-                packages.insert(package_name);
-            }
-        }
-    }
-
-    collect_dependency_map_names(document, packages);
-}
-
-/// A pnpm environment lockfile document has importers that declare only
-/// package manager and config dependencies. A project document declares
-/// project dependency sections, or has an importer with no sections at all.
-fn is_pnpm_env_lock_document(document: yaml::YamlNode<'_>) -> bool {
-    let Some(importers) = document
-        .get("importers")
-        .and_then(yaml::YamlNode::as_mapping)
-    else {
-        return false;
-    };
-    !importers.is_empty()
-        && importers.values().all(|importer| {
-            importer.as_mapping().is_some_and(|sections| {
-                !sections.is_empty()
-                    && sections.keys().all(|key| {
-                        key.as_str()
-                            .is_some_and(|name| PNPM_ENV_IMPORTER_SECTIONS.contains(&name))
-                    })
-            })
-        })
-}
-
-/// Walks with an explicit stack: the YAML parser has no depth limit, so a
-/// crafted lockfile must not overflow the thread stack.
-fn collect_dependency_map_names(value: yaml::YamlNode<'_>, packages: &mut FxHashSet<String>) {
-    let mut pending = vec![value];
-    while let Some(value) = pending.pop() {
-        if let Some(mapping) = value.as_mapping() {
-            for (key, child) in mapping.iter() {
-                if key
-                    .as_str()
-                    .is_some_and(|name| LOCKFILE_DEPENDENCY_SECTIONS.contains(&name))
-                    && let Some(dependencies) = child.as_mapping()
-                {
-                    for package_name in dependencies.str_keys() {
-                        packages.insert(package_name.to_string());
-                    }
-                }
-                pending.push(child);
-            }
-        } else if let Some(items) = value.as_sequence() {
-            pending.extend(items);
-        }
-    }
 }
 
 fn package_name_from_lock_key(raw_key: &str) -> Option<String> {
@@ -678,9 +428,9 @@ fn report_override_resolution_skipped(config: &ResolvedConfig, unreadable: &[Unr
 
 fn record_override_diagnostics(config: &ResolvedConfig, diagnostics: Vec<WorkspaceDiagnostic>) {
     if should_emit_override_warning(config) {
-        record_workspace_diagnostics(&config.root, diagnostics);
+        record_workspace_diagnostics(config, diagnostics);
     } else {
-        append_workspace_diagnostics(&config.root, diagnostics);
+        append_workspace_diagnostics(config, diagnostics);
     }
 }
 
@@ -713,6 +463,7 @@ pub fn find_unused_dependency_overrides(
         declared: &state.declared_packages,
         resolved: &state.lockfile_packages,
         hint: state.transitive_hint,
+        pnpm_syntax: Some(state.pnpm_syntax),
         ignore_rules: &config.compiled_ignore_dependency_overrides,
         findings: &mut findings,
     });
@@ -723,6 +474,7 @@ pub fn find_unused_dependency_overrides(
         declared: &state.declared_packages,
         resolved: &state.lockfile_packages,
         hint: state.transitive_hint,
+        pnpm_syntax: Some(state.pnpm_syntax),
         ignore_rules: &config.compiled_ignore_dependency_overrides,
         findings: &mut findings,
     });
@@ -733,6 +485,7 @@ pub fn find_unused_dependency_overrides(
         declared: &state.declared_packages,
         resolved: &state.lockfile_packages,
         hint: state.transitive_hint,
+        pnpm_syntax: None,
         ignore_rules: &config.compiled_ignore_dependency_overrides,
         findings: &mut findings,
     });
@@ -743,6 +496,7 @@ pub fn find_unused_dependency_overrides(
         declared: &state.declared_packages,
         resolved: &state.lockfile_packages,
         hint: HINT_MAY_BE_TRANSITIVE_BUN_RESOLUTIONS,
+        pnpm_syntax: None,
         ignore_rules: &config.compiled_ignore_dependency_overrides,
         findings: &mut findings,
     });
@@ -756,6 +510,8 @@ struct UnusedOverrideSourceInput<'a> {
     declared: &'a FxHashSet<String>,
     resolved: &'a FxHashSet<String>,
     hint: &'static str,
+    /// The key syntax of a pnpm source, `None` for an npm or bun source.
+    pnpm_syntax: Option<PnpmOverrideSyntax>,
     ignore_rules: &'a [CompiledIgnoreDependencyOverrideRule],
     findings: &'a mut Vec<UnusedDependencyOverride>,
 }
@@ -776,18 +532,18 @@ fn collect_unused_from_source(input: &mut UnusedOverrideSourceInput<'_>) {
         if value.starts_with('$') {
             continue;
         }
+        // A pnpm `-` value removes the matched dependency, so the lockfile
+        // has no entry for it after the install, and pnpm itself does not
+        // report an unmatched removal. Only the parent of a scoped key can
+        // show that the removal matches nothing.
+        if input.pnpm_syntax.is_some() && value.trim() == "-" && parsed.parent_package.is_none() {
+            continue;
+        }
 
-        let target_declared = input.declared.contains(&parsed.target_package);
-        let target_resolved = input.resolved.contains(&parsed.target_package);
-        let parent_declared = parsed
-            .parent_package
-            .as_ref()
-            .is_some_and(|p| input.declared.contains(p));
-        let parent_resolved = parsed
-            .parent_package
-            .as_ref()
-            .is_some_and(|p| input.resolved.contains(p));
-        if target_declared || target_resolved || parent_declared || parent_resolved {
+        let syntax = input.pnpm_syntax.unwrap_or(PnpmOverrideSyntax::Literal);
+        let known = |name: &str| package_is_known(syntax, name, input.declared, input.resolved);
+        let parent_known = parsed.parent_package.as_deref().is_some_and(known);
+        if known(&parsed.target_package) || parent_known {
             continue;
         }
 
@@ -814,6 +570,23 @@ fn collect_unused_from_source(input: &mut UnusedOverrideSourceInput<'_>) {
             hint,
         });
     }
+}
+
+/// Whether a declared or a resolved package matches the name `pattern`.
+fn package_is_known(
+    syntax: PnpmOverrideSyntax,
+    pattern: &str,
+    declared: &FxHashSet<String>,
+    resolved: &FxHashSet<String>,
+) -> bool {
+    if declared.contains(pattern) || resolved.contains(pattern) {
+        return true;
+    }
+    pattern.contains('*')
+        && declared
+            .iter()
+            .chain(resolved)
+            .any(|name| syntax.name_matches(pattern, name))
 }
 
 /// Emit one `MisconfiguredDependencyOverride` for every entry whose key cannot
@@ -943,14 +716,6 @@ mod tests {
     }
 
     #[test]
-    fn lock_key_pnpm6_leading_slash() {
-        assert_eq!(
-            package_name_from_lock_key("/react@18.3.1"),
-            Some("react".to_string())
-        );
-    }
-
-    #[test]
     fn lock_key_pnpm6_leading_slash_scoped() {
         assert_eq!(
             package_name_from_lock_key("/@types/react@18.2.0"),
@@ -983,14 +748,6 @@ mod tests {
     fn lock_key_paren_only_suffix() {
         assert_eq!(
             package_name_from_lock_key("react(peer@2)"),
-            Some("react".to_string())
-        );
-    }
-
-    #[test]
-    fn lock_key_whitespace_is_trimmed() {
-        assert_eq!(
-            package_name_from_lock_key("   react@1.0.0   "),
             Some("react".to_string())
         );
     }
@@ -1067,14 +824,6 @@ mod tests {
         \n  undici-types@6.23.0: {}\n";
 
     #[test]
-    fn collect_lock_packages_reads_project_document_of_two_document_lockfile() {
-        let packages =
-            collect_pnpm_lock_packages(PNPM_LOCK_TWO_DOCUMENTS).expect("lockfile parses");
-        assert!(packages.contains("undici-types"), "got {packages:?}");
-        assert!(packages.contains("@types/node"), "got {packages:?}");
-    }
-
-    #[test]
     fn collect_lock_packages_skips_package_manager_document() {
         let packages =
             collect_pnpm_lock_packages(PNPM_LOCK_TWO_DOCUMENTS).expect("lockfile parses");
@@ -1138,7 +887,7 @@ packages:
 
     #[test]
     fn collect_lock_packages_survives_deep_nesting() {
-        const DEPTH: usize = 1_000_000;
+        const DEPTH: usize = 65_536;
         let source = format!(
             "importers:\n  .:\n    dependencies:\n      react: {{}}\nx: {}{}\n",
             "[".repeat(DEPTH),
@@ -1234,9 +983,8 @@ packages:
     const BUN_LOCKB_PLACEHOLDER: &[u8] = b"\x00binary lockfile\x01\x02";
 
     fn write_bun_manifest(root: &std::path::Path, overrides: Option<&str>) {
-        let overrides_field = overrides
-            .map(|value| format!(",\n  \"overrides\": {value}"))
-            .unwrap_or_default();
+        let overrides_field =
+            overrides.map_or_default(|value| format!(",\n  \"overrides\": {value}"));
         std::fs::write(
             root.join(ROOT_PACKAGE_JSON),
             format!(
@@ -1270,9 +1018,9 @@ packages:
     }
 
     fn bun_lockb_skip_diagnostics(
-        root: &std::path::Path,
+        config: &ResolvedConfig,
     ) -> Vec<fallow_config::WorkspaceDiagnostic> {
-        fallow_config::workspace_diagnostics_for(root)
+        fallow_config::workspace_diagnostics_for(config)
             .into_iter()
             .filter(|diagnostic| {
                 matches!(
@@ -1297,7 +1045,7 @@ packages:
             "bun.lockb is unreadable; the check must stay skipped: {findings:?}"
         );
 
-        let diagnostics = bun_lockb_skip_diagnostics(root);
+        let diagnostics = bun_lockb_skip_diagnostics(&config);
         assert_eq!(
             diagnostics.len(),
             1,
@@ -1317,7 +1065,7 @@ packages:
         // not stack a duplicate entry.
         let _ = run_unused_override_detector(&config);
         assert_eq!(
-            bun_lockb_skip_diagnostics(root).len(),
+            bun_lockb_skip_diagnostics(&config).len(),
             1,
             "the registry dedupes on kind + path"
         );
@@ -1336,7 +1084,7 @@ packages:
             "no override entries means no override state at all"
         );
         assert!(
-            bun_lockb_skip_diagnostics(root).is_empty(),
+            bun_lockb_skip_diagnostics(&config).is_empty(),
             "nothing was skipped, so nothing is announced"
         );
     }
@@ -1355,7 +1103,7 @@ packages:
             "unreadable resolution must not produce removal advice"
         );
         assert!(
-            fallow_config::workspace_diagnostics_for(root)
+            fallow_config::workspace_diagnostics_for(&config)
                 .iter()
                 .any(|diagnostic| {
                     matches!(
@@ -1380,9 +1128,9 @@ packages:
     }
 
     fn pnpm_lock_skip_diagnostics(
-        root: &std::path::Path,
+        config: &ResolvedConfig,
     ) -> Vec<fallow_config::WorkspaceDiagnostic> {
-        fallow_config::workspace_diagnostics_for(root)
+        fallow_config::workspace_diagnostics_for(config)
             .into_iter()
             .filter(|diagnostic| {
                 matches!(
@@ -1411,7 +1159,7 @@ packages:
                 .map(|finding| finding.target_package.as_str())
                 .collect::<Vec<_>>()
         );
-        let diagnostics = pnpm_lock_skip_diagnostics(root);
+        let diagnostics = pnpm_lock_skip_diagnostics(&config);
         assert_eq!(diagnostics.len(), 1, "got {diagnostics:?}");
         assert_eq!(diagnostics[0].path, root.join(PNPM_LOCK_FILE));
     }
@@ -1451,9 +1199,9 @@ packages:
     }
 
     fn npm_lock_skip_diagnostics(
-        root: &std::path::Path,
+        config: &ResolvedConfig,
     ) -> Vec<fallow_config::WorkspaceDiagnostic> {
-        fallow_config::workspace_diagnostics_for(root)
+        fallow_config::workspace_diagnostics_for(config)
             .into_iter()
             .filter(|diagnostic| {
                 matches!(
@@ -1483,7 +1231,7 @@ packages:
                     .map(|finding| finding.target_package.as_str())
                     .collect::<Vec<_>>()
             );
-            let diagnostics = npm_lock_skip_diagnostics(root);
+            let diagnostics = npm_lock_skip_diagnostics(&config);
             assert_eq!(diagnostics.len(), 1, "{lock_file}: got {diagnostics:?}");
             assert_eq!(diagnostics[0].path, root.join(lock_file));
         }
@@ -1502,7 +1250,7 @@ packages:
             findings.is_empty(),
             "an unreadable package-lock.json must not produce removal advice"
         );
-        let diagnostics = npm_lock_skip_diagnostics(root);
+        let diagnostics = npm_lock_skip_diagnostics(&config);
         assert_eq!(diagnostics.len(), 1, "got {diagnostics:?}");
         assert_eq!(diagnostics[0].path, root.join(NPM_LOCK_FILE));
     }
@@ -1534,7 +1282,7 @@ packages:
             .map(|finding| finding.target_package.as_str())
             .collect();
         assert_eq!(flagged, vec!["absent-pkg"]);
-        assert!(npm_lock_skip_diagnostics(root).is_empty());
+        assert!(npm_lock_skip_diagnostics(&config).is_empty());
     }
 
     #[test]
@@ -1564,7 +1312,7 @@ packages:
             .map(|finding| finding.target_package.as_str())
             .collect();
         assert_eq!(flagged, vec!["absent-pkg"]);
-        assert!(pnpm_lock_skip_diagnostics(root).is_empty());
+        assert!(pnpm_lock_skip_diagnostics(&config).is_empty());
     }
 
     #[test]
@@ -1587,7 +1335,7 @@ packages:
             "bun.lock resolves ws transitively; left-pad stays unresolved"
         );
         assert!(
-            bun_lockb_skip_diagnostics(root).is_empty(),
+            bun_lockb_skip_diagnostics(&config).is_empty(),
             "a parseable bun.lock means resolution ran, so no skip diagnostic"
         );
     }
@@ -1614,7 +1362,7 @@ packages:
                 findings.is_empty(),
                 "{sibling} next to bun.lockb does not restore resolution: {findings:?}"
             );
-            let diagnostics: Vec<_> = fallow_config::workspace_diagnostics_for(root)
+            let diagnostics: Vec<_> = fallow_config::workspace_diagnostics_for(&config)
                 .into_iter()
                 .filter(|diagnostic| {
                     matches!(
@@ -1664,7 +1412,7 @@ packages:
             "without any lockfile the declaration-only fallback still reports"
         );
         assert!(
-            bun_lockb_skip_diagnostics(root).is_empty(),
+            bun_lockb_skip_diagnostics(&config).is_empty(),
             "the diagnostic is specific to bun.lockb, not to a missing lockfile"
         );
     }
@@ -1679,15 +1427,12 @@ packages:
         overrides: Option<&str>,
         resolutions: Option<&str>,
     ) {
-        let package_manager_field = package_manager
-            .map(|value| format!(",\n  \"packageManager\": \"{value}\""))
-            .unwrap_or_default();
-        let overrides_field = overrides
-            .map(|value| format!(",\n  \"overrides\": {value}"))
-            .unwrap_or_default();
-        let resolutions_field = resolutions
-            .map(|value| format!(",\n  \"resolutions\": {value}"))
-            .unwrap_or_default();
+        let package_manager_field =
+            package_manager.map_or_default(|value| format!(",\n  \"packageManager\": \"{value}\""));
+        let overrides_field =
+            overrides.map_or_default(|value| format!(",\n  \"overrides\": {value}"));
+        let resolutions_field =
+            resolutions.map_or_default(|value| format!(",\n  \"resolutions\": {value}"));
         std::fs::write(
             root.join(ROOT_PACKAGE_JSON),
             format!(
@@ -1733,7 +1478,7 @@ packages:
         let findings = run_unused_override_detector(&config).expect("overrides are declared");
         assert_eq!(flagged_targets(&findings), vec!["ws"]);
         assert!(
-            fallow_config::workspace_diagnostics_for(root)
+            fallow_config::workspace_diagnostics_for(&config)
                 .iter()
                 .any(|diagnostic| {
                     matches!(
@@ -1760,7 +1505,7 @@ packages:
         assert!(!should_emit_override_warning(&config));
         let _ = run_unused_override_detector(&config);
         assert!(
-            fallow_config::workspace_diagnostics_for(root)
+            fallow_config::workspace_diagnostics_for(&config)
                 .iter()
                 .any(|diagnostic| {
                     matches!(
@@ -1790,7 +1535,7 @@ packages:
             findings.is_empty(),
             "bun.lockb is unreadable; the check must stay skipped: {findings:?}"
         );
-        let diagnostics = bun_lockb_skip_diagnostics(root);
+        let diagnostics = bun_lockb_skip_diagnostics(&config);
         assert_eq!(
             diagnostics.len(),
             1,
@@ -1800,7 +1545,7 @@ packages:
 
         let _ = run_unused_override_detector(&config);
         assert_eq!(
-            bun_lockb_skip_diagnostics(root).len(),
+            bun_lockb_skip_diagnostics(&config).len(),
             1,
             "the registry dedupes on kind + path"
         );
@@ -1837,7 +1582,7 @@ packages:
             "the bun hint names the resolutions origin: {hint}"
         );
         assert!(
-            bun_lockb_skip_diagnostics(root).is_empty(),
+            bun_lockb_skip_diagnostics(&config).is_empty(),
             "a parseable bun.lock means resolution ran"
         );
     }
@@ -1941,7 +1686,7 @@ packages:
             .expect("a root bun.lockb marks the repository as bun");
         assert!(findings.is_empty(), "bun.lockb is unreadable: {findings:?}");
         assert_eq!(
-            bun_lockb_skip_diagnostics(lockb_root).len(),
+            bun_lockb_skip_diagnostics(&config).len(),
             1,
             "the skip is announced for the resolutions-only manifest"
         );

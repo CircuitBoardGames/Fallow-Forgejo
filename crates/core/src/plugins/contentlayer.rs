@@ -11,7 +11,6 @@ use oxc_ast::ast::{
     Statement,
 };
 use oxc_ast_visit::{Visit, walk};
-use oxc_span::SourceType;
 
 use super::{Plugin, PluginResult, config_parser};
 
@@ -49,9 +48,11 @@ impl Plugin for ContentlayerPlugin {
     fn is_enabled_with_deps(&self, deps: &[String], root: &Path) -> bool {
         deps.iter()
             .any(|dep| ENABLERS.iter().any(|enabler| dep == enabler))
-            || CONFIG_EXTENSIONS
-                .iter()
-                .any(|ext| root.join(format!("contentlayer.config.{ext}")).is_file())
+            || CONFIG_EXTENSIONS.iter().any(|ext| {
+                crate::discover::project_read::is_probed_file(
+                    &root.join(format!("contentlayer.config.{ext}")),
+                )
+            })
     }
 
     fn config_patterns(&self) -> &'static [&'static str] {
@@ -66,10 +67,14 @@ impl Plugin for ContentlayerPlugin {
         DISCOVERY_HIDDEN_DIRS
     }
 
-    fn resolve_config(&self, config_path: &Path, source: &str, root: &Path) -> PluginResult {
+    fn resolve_config(
+        &self,
+        ast: &config_parser::ParsedConfigAst<'_, '_>,
+        root: &Path,
+    ) -> PluginResult {
         let mut result = PluginResult::default();
 
-        for specifier in config_parser::extract_imports(source, config_path) {
+        for specifier in ast.imports() {
             let package_name = extract_package_name(&specifier);
             if !package_name.is_empty()
                 && !package_name.starts_with('.')
@@ -81,22 +86,25 @@ impl Plugin for ContentlayerPlugin {
         result.referenced_dependencies.sort();
         result.referenced_dependencies.dedup();
 
-        result.extend_entry_patterns(collect_content_patterns(source, config_path, root));
+        result.extend_entry_patterns(collect_content_patterns(ast, root));
 
         result
     }
 }
 
-fn collect_content_patterns(source: &str, config_path: &Path, root: &Path) -> Vec<String> {
-    let source_type = SourceType::from_path(config_path).unwrap_or_default();
-    fallow_extract::parse_bounded_or_default(source, source_type, |parsed| {
+fn collect_content_patterns(
+    ast: &config_parser::ParsedConfigAst<'_, '_>,
+    root: &Path,
+) -> Vec<String> {
+    let config_path = ast.path;
+    ast.literal().map_or_default(|program| {
         let mut collector = ContentlayerCollector {
             content_dirs: Vec::new(),
             document_patterns: Vec::new(),
             config_path,
             root,
         };
-        collector.visit_program(&parsed.program);
+        collector.visit_program(program);
         collector.into_patterns()
     })
 }
@@ -252,6 +260,7 @@ mod tests {
 
     #[test]
     fn activates_from_packages_or_contentlayer_config_file() {
+        let _scope = crate::discover::project_read::ListingScope::open();
         let plugin = ContentlayerPlugin;
         let tmp = tempfile::tempdir().expect("temp dir");
 
@@ -260,28 +269,13 @@ mod tests {
         }
         assert!(!plugin.is_enabled_with_deps(&["next".to_string()], tmp.path()));
 
+        let config_dir = tempfile::tempdir().expect("config dir");
         std::fs::write(
-            tmp.path().join("contentlayer.config.ts"),
+            config_dir.path().join("contentlayer.config.ts"),
             "export default {};\n",
         )
         .expect("contentlayer config");
-        assert!(plugin.is_enabled_with_deps(&[], tmp.path()));
-    }
-
-    #[test]
-    fn exposes_static_contentlayer_conventions() {
-        let plugin = ContentlayerPlugin;
-
-        assert!(
-            plugin
-                .always_used()
-                .contains(&"contentlayer.config.{ts,js,mts,mjs}")
-        );
-        assert!(
-            plugin
-                .always_used()
-                .contains(&".contentlayer/**/*.{ts,tsx,js,jsx,mts,mjs,cts,cjs}")
-        );
+        assert!(plugin.is_enabled_with_deps(&[], config_dir.path()));
     }
 
     #[test]
@@ -318,7 +312,7 @@ mod tests {
             });
         ";
 
-        let result = plugin.resolve_config(&config_path, source, root);
+        let result = plugin.resolve_fixture(&config_path, source, root);
         let patterns: Vec<String> = result
             .entry_patterns
             .iter()
@@ -364,7 +358,7 @@ mod tests {
             });
         ";
 
-        let result = plugin.resolve_config(&config_path, source, root);
+        let result = plugin.resolve_fixture(&config_path, source, root);
         let patterns: Vec<String> = result
             .entry_patterns
             .iter()

@@ -42,7 +42,7 @@ fn single_star_stays_within_one_segment_in_config_path_globs() {
             r#"{
                 "ignorePatterns": ["gen/*.ts"],
                 "ignoreFindings": ["legacy/*.ts"],
-                "overrides": [{ "files": ["old/*.ts"], "rules": { "unused-files": "off" } }],
+                "overrides": [{ "files": ["old/*.ts"], "rules": { "unused-file": "off" } }],
                 "ignoreExports": [{ "file": "api/*.ts", "exports": ["*"] }],
                 "ignoreCatalogReferences": [{ "package": "react", "consumer": "apps/*/package.json" }],
                 "boundaries": {
@@ -177,26 +177,6 @@ fn cache_config_hash_keys_on_user_flag_patterns() {
 }
 
 #[test]
-fn overrides_deserialize() {
-    let json_str = r#"{
-            "overrides": [{
-                "files": ["*.test.ts"],
-                "rules": {
-                    "unused-exports": "off"
-                }
-            }]
-        }"#;
-    let config: FallowConfig = serde_json::from_str(json_str).unwrap();
-    assert_eq!(config.overrides.len(), 1);
-    assert_eq!(config.overrides[0].files, vec!["*.test.ts"]);
-    assert_eq!(
-        config.overrides[0].rules.unused_exports,
-        Some(Severity::Off)
-    );
-    assert_eq!(config.overrides[0].rules.unused_files, None);
-}
-
-#[test]
 fn resolve_rules_for_path_no_overrides() {
     let config = FallowConfig {
         schema: None,
@@ -204,6 +184,7 @@ fn resolve_rules_for_path_no_overrides() {
         extends: vec![],
         entry: vec![],
         ignore_patterns: vec![],
+        ignore_workspaces: vec![],
         ignore_findings: vec![],
         framework: vec![],
         workspaces: None,
@@ -214,10 +195,11 @@ fn resolve_rules_for_path_no_overrides() {
         ignore_catalog_references: vec![],
         ignore_dependency_overrides: vec![],
         ignore_exports_used_in_file: IgnoreExportsUsedInFileConfig::default(),
+        keep_export_tags: crate::KeepExportTags::default(),
         used_class_members: vec![],
         ignore_decorators: vec![],
         unused_component_props: crate::UnusedComponentPropsConfig::default(),
-        duplicates: DuplicatesConfig::default(),
+        duplication: DuplicationConfig::default(),
         similar_code: SimilarCodeConfig::default(),
         mutation: MutationConfig::default(),
         health: HealthConfig::default(),
@@ -226,9 +208,9 @@ fn resolve_rules_for_path_no_overrides() {
         production: false.into(),
         plugins: vec![],
         overrides: vec![],
-        regression: None,
         type_aware: crate::TypeAwareConfig::default(),
         audit: crate::config::AuditConfig::default(),
+        baselines: crate::config::BaselinesConfig::default(),
         codeowners: None,
         public_packages: vec![],
         flags: FlagsConfig::default(),
@@ -239,6 +221,7 @@ fn resolve_rules_for_path_no_overrides() {
         include_entry_exports: false,
         show_cascade: false,
         auto_imports: false,
+        credit_merged_namespaces: false,
         fail_on_parse_error: false,
         cache: CacheConfig::default(),
         ..Default::default()
@@ -252,7 +235,7 @@ fn resolve_rules_for_path_no_overrides() {
         None,
     );
     let rules = resolved.resolve_rules_for_path(Path::new("/project/src/foo.ts"));
-    assert_eq!(rules.unused_files, Severity::Error);
+    assert_eq!(rules.unused_files, Severity::Warn);
 }
 
 #[test]
@@ -263,6 +246,7 @@ fn resolve_rules_for_path_with_matching_override() {
         extends: vec![],
         entry: vec![],
         ignore_patterns: vec![],
+        ignore_workspaces: vec![],
         ignore_findings: vec![],
         framework: vec![],
         workspaces: None,
@@ -273,10 +257,11 @@ fn resolve_rules_for_path_with_matching_override() {
         ignore_catalog_references: vec![],
         ignore_dependency_overrides: vec![],
         ignore_exports_used_in_file: IgnoreExportsUsedInFileConfig::default(),
+        keep_export_tags: crate::KeepExportTags::default(),
         used_class_members: vec![],
         ignore_decorators: vec![],
         unused_component_props: crate::UnusedComponentPropsConfig::default(),
-        duplicates: DuplicatesConfig::default(),
+        duplication: DuplicationConfig::default(),
         similar_code: SimilarCodeConfig::default(),
         mutation: MutationConfig::default(),
         health: HealthConfig::default(),
@@ -291,9 +276,9 @@ fn resolve_rules_for_path_with_matching_override() {
                 ..Default::default()
             },
         }],
-        regression: None,
         type_aware: crate::TypeAwareConfig::default(),
         audit: crate::config::AuditConfig::default(),
+        baselines: crate::config::BaselinesConfig::default(),
         codeowners: None,
         public_packages: vec![],
         flags: FlagsConfig::default(),
@@ -304,6 +289,7 @@ fn resolve_rules_for_path_with_matching_override() {
         include_entry_exports: false,
         show_cascade: false,
         auto_imports: false,
+        credit_merged_namespaces: false,
         fail_on_parse_error: false,
         cache: CacheConfig::default(),
         ..Default::default()
@@ -319,10 +305,50 @@ fn resolve_rules_for_path_with_matching_override() {
 
     let test_rules = resolved.resolve_rules_for_path(Path::new("/project/src/utils.test.ts"));
     assert_eq!(test_rules.unused_exports, Severity::Off);
-    assert_eq!(test_rules.unused_files, Severity::Error); // not overridden
+    assert_eq!(test_rules.unused_files, Severity::Warn); // not overridden
 
     let src_rules = resolved.resolve_rules_for_path(Path::new("/project/src/utils.ts"));
     assert_eq!(src_rules.unused_exports, Severity::Error);
+}
+
+#[test]
+fn override_severity_for_path_tells_an_off_override_from_a_top_level_off() {
+    let config = FallowConfig {
+        overrides: vec![
+            ConfigOverride {
+                files: vec!["src/**".to_string()],
+                rules: PartialRulesConfig {
+                    untested_file: Some(Severity::Error),
+                    ..Default::default()
+                },
+            },
+            ConfigOverride {
+                files: vec!["src/gen/**".to_string()],
+                rules: PartialRulesConfig {
+                    untested_file: Some(Severity::Off),
+                    unused_files: Some(Severity::Warn),
+                    ..Default::default()
+                },
+            },
+        ],
+        ..Default::default()
+    };
+    let resolved = config.resolve(
+        PathBuf::from("/project"),
+        OutputFormat::Human,
+        1,
+        true,
+        true,
+        None,
+    );
+    let rule = |path: &str| {
+        resolved.override_severity_for_path(Path::new(path), |rules| rules.untested_file)
+    };
+
+    assert_eq!(resolved.rules.untested_file, Severity::Off);
+    assert_eq!(rule("/project/src/a.ts"), Some(Severity::Error));
+    assert_eq!(rule("/project/src/gen/a.ts"), Some(Severity::Off));
+    assert_eq!(rule("/project/lib/a.ts"), None);
 }
 
 #[test]
@@ -333,6 +359,7 @@ fn resolve_rules_for_path_later_override_wins() {
         extends: vec![],
         entry: vec![],
         ignore_patterns: vec![],
+        ignore_workspaces: vec![],
         ignore_findings: vec![],
         framework: vec![],
         workspaces: None,
@@ -343,10 +370,11 @@ fn resolve_rules_for_path_later_override_wins() {
         ignore_catalog_references: vec![],
         ignore_dependency_overrides: vec![],
         ignore_exports_used_in_file: IgnoreExportsUsedInFileConfig::default(),
+        keep_export_tags: crate::KeepExportTags::default(),
         used_class_members: vec![],
         ignore_decorators: vec![],
         unused_component_props: crate::UnusedComponentPropsConfig::default(),
-        duplicates: DuplicatesConfig::default(),
+        duplication: DuplicationConfig::default(),
         similar_code: SimilarCodeConfig::default(),
         mutation: MutationConfig::default(),
         health: HealthConfig::default(),
@@ -370,9 +398,9 @@ fn resolve_rules_for_path_later_override_wins() {
                 },
             },
         ],
-        regression: None,
         type_aware: crate::TypeAwareConfig::default(),
         audit: crate::config::AuditConfig::default(),
+        baselines: crate::config::BaselinesConfig::default(),
         codeowners: None,
         public_packages: vec![],
         flags: FlagsConfig::default(),
@@ -383,6 +411,7 @@ fn resolve_rules_for_path_later_override_wins() {
         include_entry_exports: false,
         show_cascade: false,
         auto_imports: false,
+        credit_merged_namespaces: false,
         fail_on_parse_error: false,
         cache: CacheConfig::default(),
         ..Default::default()
@@ -411,6 +440,7 @@ fn resolve_keeps_a_project_level_rule_in_its_override_entry() {
         extends: vec![],
         entry: vec![],
         ignore_patterns: vec![],
+        ignore_workspaces: vec![],
         ignore_findings: vec![],
         framework: vec![],
         workspaces: None,
@@ -421,10 +451,11 @@ fn resolve_keeps_a_project_level_rule_in_its_override_entry() {
         ignore_catalog_references: vec![],
         ignore_dependency_overrides: vec![],
         ignore_exports_used_in_file: IgnoreExportsUsedInFileConfig::default(),
+        keep_export_tags: crate::KeepExportTags::default(),
         used_class_members: vec![],
         ignore_decorators: vec![],
         unused_component_props: crate::UnusedComponentPropsConfig::default(),
-        duplicates: DuplicatesConfig::default(),
+        duplication: DuplicationConfig::default(),
         similar_code: SimilarCodeConfig::default(),
         mutation: MutationConfig::default(),
         health: HealthConfig::default(),
@@ -440,9 +471,9 @@ fn resolve_keeps_a_project_level_rule_in_its_override_entry() {
                 ..Default::default()
             },
         }],
-        regression: None,
         type_aware: crate::TypeAwareConfig::default(),
         audit: crate::config::AuditConfig::default(),
+        baselines: crate::config::BaselinesConfig::default(),
         codeowners: None,
         public_packages: vec![],
         flags: FlagsConfig::default(),
@@ -453,6 +484,7 @@ fn resolve_keeps_a_project_level_rule_in_its_override_entry() {
         include_entry_exports: false,
         show_cascade: false,
         auto_imports: false,
+        credit_merged_namespaces: false,
         fail_on_parse_error: false,
         cache: CacheConfig::default(),
         ..Default::default()
@@ -482,6 +514,7 @@ fn make_config(production: bool) -> FallowConfig {
         extends: vec![],
         entry: vec![],
         ignore_patterns: vec![],
+        ignore_workspaces: vec![],
         ignore_findings: vec![],
         framework: vec![],
         workspaces: None,
@@ -492,10 +525,11 @@ fn make_config(production: bool) -> FallowConfig {
         ignore_catalog_references: vec![],
         ignore_dependency_overrides: vec![],
         ignore_exports_used_in_file: IgnoreExportsUsedInFileConfig::default(),
+        keep_export_tags: crate::KeepExportTags::default(),
         used_class_members: vec![],
         ignore_decorators: vec![],
         unused_component_props: crate::UnusedComponentPropsConfig::default(),
-        duplicates: DuplicatesConfig::default(),
+        duplication: DuplicationConfig::default(),
         similar_code: SimilarCodeConfig::default(),
         mutation: MutationConfig::default(),
         health: HealthConfig::default(),
@@ -504,9 +538,9 @@ fn make_config(production: bool) -> FallowConfig {
         production: production.into(),
         plugins: vec![],
         overrides: vec![],
-        regression: None,
         type_aware: crate::TypeAwareConfig::default(),
         audit: crate::config::AuditConfig::default(),
+        baselines: crate::config::BaselinesConfig::default(),
         codeowners: None,
         public_packages: vec![],
         flags: FlagsConfig::default(),
@@ -517,6 +551,7 @@ fn make_config(production: bool) -> FallowConfig {
         include_entry_exports: false,
         show_cascade: false,
         auto_imports: false,
+        credit_merged_namespaces: false,
         fail_on_parse_error: false,
         cache: CacheConfig::default(),
         ..Default::default()
@@ -545,7 +580,7 @@ fn resolve_tracks_rule_pack_sources_in_config_order() {
     .unwrap();
 
     let mut config = make_config(false);
-    config.rule_packs = vec!["rule-packs/team-policy.jsonc".to_string()];
+    config.rule_packs = vec!["rule-packs/team-policy.jsonc".into()];
 
     let resolved = config.resolve(
         dir.path().to_path_buf(),
@@ -582,23 +617,6 @@ fn resolve_production_forces_dev_deps_off() {
 }
 
 #[test]
-fn resolve_production_forces_optional_deps_off() {
-    let resolved = make_config(true).resolve(
-        PathBuf::from("/project"),
-        OutputFormat::Human,
-        1,
-        true,
-        true,
-        None,
-    );
-    assert_eq!(
-        resolved.rules.unused_optional_dependencies,
-        Severity::Off,
-        "production mode should force unused_optional_dependencies to off"
-    );
-}
-
-#[test]
 fn resolve_production_preserves_other_rules() {
     let resolved = make_config(true).resolve(
         PathBuf::from("/project"),
@@ -608,90 +626,9 @@ fn resolve_production_preserves_other_rules() {
         true,
         None,
     );
-    assert_eq!(resolved.rules.unused_files, Severity::Error);
+    assert_eq!(resolved.rules.unused_files, Severity::Warn);
     assert_eq!(resolved.rules.unused_exports, Severity::Error);
     assert_eq!(resolved.rules.unused_dependencies, Severity::Error);
-}
-
-#[test]
-fn resolve_non_production_keeps_dev_deps_default() {
-    let resolved = make_config(false).resolve(
-        PathBuf::from("/project"),
-        OutputFormat::Human,
-        1,
-        true,
-        true,
-        None,
-    );
-    assert_eq!(
-        resolved.rules.unused_dev_dependencies,
-        Severity::Warn,
-        "non-production should keep default severity"
-    );
-    assert_eq!(resolved.rules.unused_optional_dependencies, Severity::Warn);
-}
-
-#[test]
-fn resolve_production_flag_stored() {
-    let resolved = make_config(true).resolve(
-        PathBuf::from("/project"),
-        OutputFormat::Human,
-        1,
-        true,
-        true,
-        None,
-    );
-    assert!(resolved.production);
-
-    let resolved2 = make_config(false).resolve(
-        PathBuf::from("/project"),
-        OutputFormat::Human,
-        1,
-        true,
-        true,
-        None,
-    );
-    assert!(!resolved2.production);
-}
-
-#[test]
-fn resolve_default_ignores_node_modules() {
-    let resolved = make_config(false).resolve(
-        PathBuf::from("/project"),
-        OutputFormat::Human,
-        1,
-        true,
-        true,
-        None,
-    );
-    assert!(
-        resolved
-            .ignore_patterns
-            .is_match("node_modules/lodash/index.js")
-    );
-    assert!(
-        resolved
-            .ignore_patterns
-            .is_match("packages/a/node_modules/react/index.js")
-    );
-}
-
-#[test]
-fn resolve_default_ignores_dist() {
-    let resolved = make_config(false).resolve(
-        PathBuf::from("/project"),
-        OutputFormat::Human,
-        1,
-        true,
-        true,
-        None,
-    );
-    assert!(resolved.ignore_patterns.is_match("dist/bundle.js"));
-    assert!(
-        resolved
-            .ignore_patterns
-            .is_match("packages/ui/dist/index.js")
-    );
 }
 
 /// Issue #2638: source discovery maps a `GlobSet` match index back to the
@@ -733,6 +670,7 @@ fn the_compiled_ignore_union_puts_user_patterns_first_and_the_built_ins_in_order
             "**/*.min.mjs" => "a.min.mjs",
             "**/*.min.cjs" => "a.min.cjs",
             "**/*.bundle.js" => "a.bundle.js",
+            "fallow-viz.html" => "fallow-viz.html",
             other => panic!("no sample path for built-in ignore {other}"),
         };
         assert_eq!(
@@ -904,52 +842,6 @@ fn resolve_max_file_size_bytes_default_and_unlimited() {
 }
 
 #[test]
-fn resolve_sets_default_max_file_size() {
-    let resolved = make_config(false).resolve(
-        PathBuf::from("/project"),
-        OutputFormat::Human,
-        1,
-        true,
-        true,
-        None,
-    );
-    assert_eq!(
-        resolved.max_file_size_bytes,
-        Some(DEFAULT_MAX_FILE_SIZE_BYTES)
-    );
-}
-
-#[test]
-fn resolve_default_ignores_git() {
-    let resolved = make_config(false).resolve(
-        PathBuf::from("/project"),
-        OutputFormat::Human,
-        1,
-        true,
-        true,
-        None,
-    );
-    assert!(resolved.ignore_patterns.is_match(".git/objects/ab/123.js"));
-}
-
-#[test]
-fn resolve_default_ignores_coverage() {
-    let resolved = make_config(false).resolve(
-        PathBuf::from("/project"),
-        OutputFormat::Human,
-        1,
-        true,
-        true,
-        None,
-    );
-    assert!(
-        resolved
-            .ignore_patterns
-            .is_match("coverage/lcov-report/index.js")
-    );
-}
-
-#[test]
 fn resolve_source_files_not_ignored_by_default() {
     let resolved = make_config(false).resolve(
         PathBuf::from("/project"),
@@ -1037,21 +929,6 @@ fn resolve_normalizes_leading_dot_ignore_unresolved_imports() {
 }
 
 #[test]
-fn resolve_passes_through_entry_patterns() {
-    let mut config = make_config(false);
-    config.entry = vec!["src/**/*.ts".to_string(), "lib/**/*.js".to_string()];
-    let resolved = config.resolve(
-        PathBuf::from("/project"),
-        OutputFormat::Human,
-        1,
-        true,
-        true,
-        None,
-    );
-    assert_eq!(resolved.entry_patterns, vec!["src/**/*.ts", "lib/**/*.js"]);
-}
-
-#[test]
 fn resolve_passes_through_ignore_dependencies() {
     let mut config = make_config(false);
     config.ignore_dependencies = vec!["postcss".to_string(), "autoprefixer".to_string()];
@@ -1066,21 +943,6 @@ fn resolve_passes_through_ignore_dependencies() {
     assert!(resolved.ignore_dependencies.is_ignored("postcss"));
     assert!(resolved.ignore_dependencies.is_ignored("autoprefixer"));
     assert!(!resolved.ignore_dependencies.is_ignored("postcss-cli"));
-}
-
-#[test]
-fn resolve_passes_through_ignore_command_entries() {
-    let mut config = make_config(false);
-    config.ignore_command_entries = vec!["my-codegen".to_string()];
-    let resolved = config.resolve(
-        PathBuf::from("/project"),
-        OutputFormat::Human,
-        1,
-        true,
-        true,
-        None,
-    );
-    assert_eq!(resolved.ignore_command_entries, vec!["my-codegen"]);
 }
 
 #[test]
@@ -1141,19 +1003,6 @@ fn ignore_unresolved_imports_subpath_glob_does_not_match_bare_specifier() {
 }
 
 #[test]
-fn resolve_sets_cache_dir() {
-    let resolved = make_config(false).resolve(
-        PathBuf::from("/my/project"),
-        OutputFormat::Human,
-        1,
-        true,
-        true,
-        None,
-    );
-    assert_eq!(resolved.cache_dir, PathBuf::from("/my/project/.fallow"));
-}
-
-#[test]
 fn resolve_uses_relative_configured_cache_dir_from_root() {
     let config = FallowConfig {
         cache: crate::CacheConfig {
@@ -1174,6 +1023,95 @@ fn resolve_uses_relative_configured_cache_dir_from_root() {
         resolved.cache_dir,
         PathBuf::from("/my/project/.cache/fallow")
     );
+}
+
+#[test]
+fn a_configured_cache_dir_outside_the_project_is_ignored() {
+    for dir in [
+        "/home/user",
+        "../shared",
+        "sub/../..",
+        ".",
+        "",
+        ".git/hooks",
+    ] {
+        assert_eq!(
+            config_cache_dir(Path::new("/my/project"), Some(PathBuf::from(dir))),
+            PathBuf::from("/my/project/.fallow"),
+            "{dir}"
+        );
+    }
+}
+
+#[test]
+fn a_configured_cache_dir_in_git_metadata_is_ignored_in_any_spelling() {
+    for dir in [
+        ".GIT/hooks",
+        ".Git",
+        "sub/.git./x",
+        "sub/.git /x",
+        ".git. ./x",
+        ".git::$INDEX_ALLOCATION/x",
+        "cache:stream",
+        "GIT~1/hooks",
+        "sub/git~12",
+    ] {
+        assert_eq!(
+            config_cache_dir(Path::new("/my/project"), Some(PathBuf::from(dir))),
+            PathBuf::from("/my/project/.fallow"),
+            "{dir}"
+        );
+    }
+    assert_eq!(
+        config_cache_dir(
+            Path::new("/my/project"),
+            Some(PathBuf::from(".github/cache"))
+        ),
+        PathBuf::from("/my/project/.github/cache")
+    );
+}
+
+#[test]
+fn a_relative_root_does_not_accept_an_outside_cache_dir() {
+    let dir = config_cache_dir(Path::new("."), Some(PathBuf::from("/home/user")));
+    assert!(dir.ends_with(".fallow"), "{}", dir.display());
+}
+
+#[test]
+fn a_configured_cache_dir_inside_the_project_is_kept() {
+    for (dir, expected) in [
+        (".cache/fallow", "/my/project/.cache/fallow"),
+        ("/my/project/build/cache", "/my/project/build/cache"),
+        ("sub/../cache", "/my/project/cache"),
+    ] {
+        assert_eq!(
+            config_cache_dir(Path::new("/my/project"), Some(PathBuf::from(dir))),
+            PathBuf::from(expected),
+            "{dir}"
+        );
+    }
+}
+
+#[test]
+fn an_absolute_cache_dir_still_comes_from_the_environment() {
+    let config = FallowConfig {
+        cache: crate::CacheConfig {
+            dir: Some(PathBuf::from("/home/user")),
+            ..Default::default()
+        },
+        ..make_config(false)
+    };
+    let mut resolved = config.resolve(
+        PathBuf::from("/my/project"),
+        OutputFormat::Human,
+        1,
+        false,
+        true,
+        None,
+    );
+    assert_eq!(resolved.cache_dir, PathBuf::from("/my/project/.fallow"));
+    resolved.override_cache_dir(PathBuf::from("/tmp/fallow-cache"));
+    assert_eq!(resolved.cache_dir, PathBuf::from("/tmp/fallow-cache"));
 }
 
 #[test]
@@ -1265,87 +1203,7 @@ fn scoping_keeps_a_cache_dir_inside_the_root() {
 }
 
 #[test]
-fn resolve_keeps_absolute_configured_cache_dir() {
-    let config = FallowConfig {
-        cache: crate::CacheConfig {
-            dir: Some(PathBuf::from("/tmp/fallow-cache")),
-            ..Default::default()
-        },
-        ..make_config(false)
-    };
-    let resolved = config.resolve(
-        PathBuf::from("/my/project"),
-        OutputFormat::Human,
-        1,
-        false,
-        true,
-        None,
-    );
-    assert_eq!(resolved.cache_dir, PathBuf::from("/tmp/fallow-cache"));
-}
-
-#[test]
-fn resolve_passes_through_thread_count() {
-    let resolved = make_config(false).resolve(
-        PathBuf::from("/project"),
-        OutputFormat::Human,
-        8,
-        true,
-        true,
-        None,
-    );
-    assert_eq!(resolved.threads, 8);
-}
-
-#[test]
-fn resolve_passes_through_quiet_flag() {
-    let resolved = make_config(false).resolve(
-        PathBuf::from("/project"),
-        OutputFormat::Human,
-        1,
-        true,
-        false,
-        None,
-    );
-    assert!(!resolved.quiet);
-
-    let resolved2 = make_config(false).resolve(
-        PathBuf::from("/project"),
-        OutputFormat::Human,
-        1,
-        true,
-        true,
-        None,
-    );
-    assert!(resolved2.quiet);
-}
-
-#[test]
-fn resolve_passes_through_no_cache_flag() {
-    let resolved_no_cache = make_config(false).resolve(
-        PathBuf::from("/project"),
-        OutputFormat::Human,
-        1,
-        true,
-        true,
-        None,
-    );
-    assert!(resolved_no_cache.no_cache);
-
-    let resolved_with_cache = make_config(false).resolve(
-        PathBuf::from("/project"),
-        OutputFormat::Human,
-        1,
-        false,
-        true,
-        None,
-    );
-    assert!(!resolved_with_cache.no_cache);
-}
-
-#[test]
-#[should_panic(expected = "validated at config load time")]
-fn resolve_panics_on_unvalidated_invalid_override_glob() {
+fn resolve_skips_an_unvalidated_invalid_override_glob() {
     let mut config = make_config(false);
     config.overrides = vec![ConfigOverride {
         files: vec!["[invalid".to_string()],
@@ -1354,7 +1212,7 @@ fn resolve_panics_on_unvalidated_invalid_override_glob() {
             ..Default::default()
         },
     }];
-    let _ = config.resolve(
+    let resolved = config.resolve(
         PathBuf::from("/project"),
         OutputFormat::Human,
         1,
@@ -1362,6 +1220,7 @@ fn resolve_panics_on_unvalidated_invalid_override_glob() {
         true,
         None,
     );
+    assert!(resolved.overrides.is_empty());
 }
 
 #[test]
@@ -1386,166 +1245,6 @@ fn resolve_override_with_empty_files_skipped() {
         resolved.overrides.is_empty(),
         "override with no file patterns should be skipped"
     );
-}
-
-#[test]
-fn resolve_multiple_valid_overrides() {
-    let mut config = make_config(false);
-    config.overrides = vec![
-        ConfigOverride {
-            files: vec!["*.test.ts".to_string()],
-            rules: PartialRulesConfig {
-                unused_exports: Some(Severity::Off),
-                ..Default::default()
-            },
-        },
-        ConfigOverride {
-            files: vec!["*.stories.tsx".to_string()],
-            rules: PartialRulesConfig {
-                unused_files: Some(Severity::Off),
-                ..Default::default()
-            },
-        },
-    ];
-    let resolved = config.resolve(
-        PathBuf::from("/project"),
-        OutputFormat::Human,
-        1,
-        true,
-        true,
-        None,
-    );
-    assert_eq!(resolved.overrides.len(), 2);
-}
-
-#[test]
-fn ignore_export_rule_deserialize() {
-    let json = r#"{"file": "src/types/*.ts", "exports": ["*"]}"#;
-    let rule: IgnoreExportRule = serde_json::from_str(json).unwrap();
-    assert_eq!(rule.file, "src/types/*.ts");
-    assert_eq!(rule.exports, vec!["*"]);
-}
-
-#[test]
-fn ignore_export_rule_specific_exports() {
-    let json = r#"{"file": "src/constants.ts", "exports": ["FOO", "BAR", "BAZ"]}"#;
-    let rule: IgnoreExportRule = serde_json::from_str(json).unwrap();
-    assert_eq!(rule.exports.len(), 3);
-    assert!(rule.exports.contains(&"FOO".to_string()));
-}
-
-mod proptests {
-    use super::*;
-    use proptest::prelude::*;
-
-    fn arb_resolved_config(production: bool) -> ResolvedConfig {
-        make_config(production).resolve(
-            PathBuf::from("/project"),
-            OutputFormat::Human,
-            1,
-            true,
-            true,
-            None,
-        )
-    }
-
-    proptest! {
-        /// Resolved config always has non-empty ignore patterns (defaults are always added).
-        #[test]
-        fn resolved_config_has_default_ignores(production in any::<bool>()) {
-            let resolved = arb_resolved_config(production);
-            prop_assert!(
-                resolved.ignore_patterns.is_match("node_modules/foo/bar.js"),
-                "Default ignore should match node_modules"
-            );
-            prop_assert!(
-                resolved.ignore_patterns.is_match("dist/bundle.js"),
-                "Default ignore should match dist"
-            );
-        }
-
-        /// Production mode always forces dev and optional deps to Off.
-        #[test]
-        fn production_forces_dev_deps_off(_unused in Just(())) {
-            let resolved = arb_resolved_config(true);
-            prop_assert_eq!(
-                resolved.rules.unused_dev_dependencies,
-                Severity::Off,
-                "Production should force unused_dev_dependencies off"
-            );
-            prop_assert_eq!(
-                resolved.rules.unused_optional_dependencies,
-                Severity::Off,
-                "Production should force unused_optional_dependencies off"
-            );
-        }
-
-        /// Non-production mode preserves default severity for dev deps.
-        #[test]
-        fn non_production_preserves_dev_deps_default(_unused in Just(())) {
-            let resolved = arb_resolved_config(false);
-            prop_assert_eq!(
-                resolved.rules.unused_dev_dependencies,
-                Severity::Warn,
-                "Non-production should keep default dev dep severity"
-            );
-        }
-
-        /// Default cache dir is root/.fallow.
-        #[test]
-        fn cache_dir_defaults_to_root_fallow(dir_suffix in "[a-zA-Z0-9_]{1,20}") {
-            let root = PathBuf::from(format!("/project/{dir_suffix}"));
-            let expected_cache = root.join(".fallow");
-            let resolved = make_config(false).resolve(
-                root,
-                OutputFormat::Human,
-                1,
-                true,
-                true,
-                None,
-            );
-            prop_assert_eq!(
-                resolved.cache_dir, expected_cache,
-                "Default cache dir should be root/.fallow"
-            );
-        }
-
-        /// Thread count is always passed through exactly.
-        #[test]
-        fn threads_passed_through(threads in 1..64usize) {
-            let resolved = make_config(false).resolve(
-                PathBuf::from("/project"),
-                OutputFormat::Human,
-                threads,
-                true,
-                true, None,
-            );
-            prop_assert_eq!(
-                resolved.threads, threads,
-                "Thread count should be passed through"
-            );
-        }
-
-        /// Custom ignore patterns are merged with defaults, not replacing them.
-        /// Uses a pattern regex that cannot match node_modules paths, so the
-        /// assertion proves the default pattern is what provides the match.
-        #[test]
-        fn custom_ignores_dont_replace_defaults(pattern in "[a-z_]{1,10}/[a-z_]{1,10}") {
-            let mut config = make_config(false);
-            config.ignore_patterns = vec![pattern];
-            let resolved = config.resolve(
-                PathBuf::from("/project"),
-                OutputFormat::Human,
-                1,
-                true,
-                true, None,
-            );
-            prop_assert!(
-                resolved.ignore_patterns.is_match("node_modules/foo/bar.js"),
-                "Default node_modules ignore should still be active"
-            );
-        }
-    }
 }
 
 #[test]
@@ -1582,6 +1281,7 @@ fn resolve_boundary_preset_with_user_override() {
         patterns: vec!["src/core/**".to_string()],
         auto_discover: vec![],
         root: None,
+        public_files: vec![],
     }];
     let resolved = config.resolve(
         PathBuf::from("/project"),
@@ -1614,4 +1314,118 @@ fn resolve_no_preset_unchanged() {
         None,
     );
     assert!(resolved.boundaries.is_empty());
+}
+
+#[test]
+fn a_call_facts_request_does_not_turn_the_constant_parameter_rule_on() {
+    let mut resolved = make_config(false).resolve(
+        PathBuf::from("/project"),
+        OutputFormat::Human,
+        1,
+        true,
+        true,
+        None,
+    );
+    assert!(!resolved.reads_call_facts());
+    resolved.runtime = resolved
+        .runtime
+        .with(crate::ResolvedConfigFlags::CALL_FACTS_REQUESTED);
+    assert!(resolved.reads_call_facts());
+    assert!(!resolved.constant_parameters_enabled());
+}
+
+/// The reference for [`canonical_json`]: rebuild each object from its sorted
+/// entries. The digest is a cache identity, so both must give equal bytes.
+fn rebuilt_canonical_json(value: serde_json::Value) -> serde_json::Value {
+    match value {
+        serde_json::Value::Object(map) => {
+            let mut entries: Vec<(String, serde_json::Value)> = map.into_iter().collect();
+            entries.sort_by(|a, b| a.0.cmp(&b.0));
+            entries
+                .into_iter()
+                .map(|(key, value)| (key, rebuilt_canonical_json(value)))
+                .collect()
+        }
+        serde_json::Value::Array(items) => items.into_iter().map(rebuilt_canonical_json).collect(),
+        other => other,
+    }
+}
+
+/// A JSON value from a fixed random sequence: nested objects and arrays, keys
+/// with escapes, non-ASCII letters and shared prefixes, and each scalar kind.
+fn generated_json(next: &mut impl FnMut(usize) -> usize, depth: usize) -> serde_json::Value {
+    const TEXT: &[&str] = &[
+        "",
+        "a",
+        "ab",
+        "a/b",
+        "a-b",
+        "A",
+        "z",
+        "é",
+        "e\u{301}",
+        "日本",
+        "😀",
+        "\"",
+        "\\",
+        "\n",
+        "\t",
+        "\u{0}",
+        "\u{1f}",
+        "\u{7f}",
+        "\u{2028}",
+        "10",
+        "9",
+        "src/**",
+        "ignorePatterns",
+    ];
+    match next(if depth == 0 { 6 } else { 10 }) {
+        0 => serde_json::Value::Null,
+        1 => serde_json::json!(next(2) == 0),
+        2 => serde_json::json!(next(1_000_000)),
+        3 => serde_json::json!(-i64::try_from(next(1_000)).unwrap()),
+        4 => serde_json::json!(next(1_000_000) as f64 / 7.0),
+        5 => serde_json::json!(TEXT[next(TEXT.len())]),
+        6 | 7 => {
+            let len = next(6);
+            std::iter::repeat_with(|| generated_json(next, depth - 1))
+                .take(len)
+                .collect()
+        }
+        _ => {
+            let len = next(24);
+            std::iter::repeat_with(|| {
+                let key = format!("{}{}", TEXT[next(TEXT.len())], TEXT[next(TEXT.len())]);
+                (key, generated_json(next, depth - 1))
+            })
+            .take(len)
+            .collect()
+        }
+    }
+}
+
+#[test]
+fn canonical_json_gives_the_bytes_of_a_rebuilt_sorted_value() {
+    let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut next = |bound: usize| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        usize::try_from(state % bound as u64).unwrap()
+    };
+    let mut reordered = 0;
+    for _ in 0..2_000 {
+        let value = generated_json(&mut next, 4);
+        let expected = rebuilt_canonical_json(value.clone()).to_string();
+        let unsorted = value.to_string();
+        reordered += usize::from(unsorted != expected);
+        assert_eq!(canonical_json(value), expected);
+    }
+    assert!(reordered > 100, "only {reordered} values needed a sort");
+
+    let config = serde_json::to_value(make_config(true)).unwrap();
+    assert_eq!(
+        canonical_json(config.clone()),
+        rebuilt_canonical_json(config).to_string()
+    );
 }

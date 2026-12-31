@@ -1,18 +1,20 @@
 {
   "name": "@fallow-cli/fallow-node",
-  "version": "3.41.0",
-  "description": "Native Node.js bindings for fallow, codebase intelligence for TypeScript and JavaScript: health, complexity, duplication, architecture, and unused code.",
+  "version": "4.1.0",
+  "description": "Native Node.js bindings for fallow: dead code, duplication, architecture rules, import cycles, complexity hotspots, and health checks for TypeScript and JavaScript.",
   "main": "loader.js",
   "types": "index.d.ts",
   "exports": {
     ".": {
       "types": "./index.d.ts",
+      "import": "./loader.mjs",
       "default": "./loader.js"
     }
   },
   "files": [
     "index.js",
     "loader.js",
+    "loader.mjs",
     "type-aware-command.js",
     "index.d.ts",
     "types",
@@ -34,6 +36,7 @@
     "directory": "crates/napi"
   },
   "homepage": "https://fallow.tools/docs/",
+  "funding": "https://github.com/sponsors/fallow-rs",
   "bugs": {
     "url": "https://github.com/fallow-rs/fallow/issues"
   },
@@ -58,24 +61,27 @@
     "build": "napi build --profile napi-release --platform --no-js && npm run publish:prepare",
     "build:debug": "napi build --platform --no-js && npm run publish:prepare",
     "publish:prepare": "node scripts/write-dts-entry.mjs",
+    "prepack": "npm run publish:prepare",
     "prepublishOnly": "npm run publish:prepare",
     "artifacts": "napi artifacts",
     "create-npm-dirs": "napi create-npm-dirs",
-    "test": "node test.mjs"
+    "pretest": "npm run publish:prepare",
+    "test": "node test.mjs && node tests/package-imports.mjs && node tests/pack-types.mjs"
   },
   "devDependencies": {
-    "@napi-rs/cli": "3.10.9"
+    "@napi-rs/cli": "3.12.0",
+    "ajv": "8.20.0"
   },
   "optionalDependencies": {
-    "@fallow-cli/fallow-node-darwin-arm64": "3.41.0",
-    "@fallow-cli/fallow-node-darwin-x64": "3.41.0",
-    "@fallow-cli/fallow-node-linux-arm64-gnu": "3.41.0",
-    "@fallow-cli/fallow-node-linux-arm64-musl": "3.41.0",
-    "@fallow-cli/fallow-node-linux-x64-gnu": "3.41.0",
-    "@fallow-cli/fallow-node-linux-x64-musl": "3.41.0",
-    "@fallow-cli/fallow-node-win32-arm64-msvc": "3.41.0",
-    "@fallow-cli/fallow-node-win32-x64-msvc": "3.41.0",
-    "fallow-similar-code": "3.41.0",
-    "fallow-type-aware": "3.41.0"
+    "@fallow-cli/fallow-node-darwin-arm64": "4.1.0",
+    "@fallow-cli/fallow-node-darwin-x64": "4.1.0",
+    "@fallow-cli/fallow-node-linux-arm64-gnu": "4.1.0",
+    "@fallow-cli/fallow-node-linux-arm64-musl": "4.1.0",
+    "@fallow-cli/fallow-node-linux-x64-gnu": "4.1.0",
+    "@fallow-cli/fallow-node-linux-x64-musl": "4.1.0",
+    "@fallow-cli/fallow-node-win32-arm64-msvc": "4.1.0",
+    "@fallow-cli/fallow-node-win32-x64-msvc": "4.1.0",
+    "fallow-similar-code": "4.1.0",
+    "fallow-type-aware": "4.1.0"
   }
 }

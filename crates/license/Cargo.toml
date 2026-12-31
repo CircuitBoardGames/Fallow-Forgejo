@@ -6,7 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true
-documentation.workspace = true
+documentation = "https://fallow.tools/docs/cli/license/"
 keywords.workspace = true
 categories.workspace = true
 description = "Offline Ed25519-signed license JWT verification for the fallow CLI (paid feature gating)"
@@ -20,6 +20,7 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 base64 = "0.23"
 ed25519-dalek = { version = "3", default-features = false, features = ["alloc", "pkcs8", "pem"] }
+fallow-process = { workspace = true }
 
 [lints]
 workspace = true

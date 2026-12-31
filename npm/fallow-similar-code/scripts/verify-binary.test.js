@@ -7,7 +7,7 @@ const os = require("node:os");
 const path = require("node:path");
 const test = require("node:test");
 const ownManifest = require("../package.json");
-const { verifyBinary } = require("./verify-binary");
+const { isMldsaRequired, verifyBinary } = require("./verify-binary");
 
 const PACKAGE_NAME = "@fallow-cli/fallow-similar-code-darwin-arm64";
 const BINARY_NAME = "fallow-similar-code";
@@ -22,6 +22,12 @@ const makeFixture = (t, options = {}) => {
   const binary = options.binary ?? Buffer.from("trusted binary");
   fs.writeFileSync(binaryPath, binary);
   fs.writeFileSync(`${binaryPath}.sig`, options.signature ?? Buffer.alloc(64));
+  if (options.mldsaSignature !== null) {
+    fs.writeFileSync(
+      `${binaryPath}.mldsa65.sig`,
+      options.mldsaSignature ?? Buffer.alloc(MLDSA65_SIGNATURE_BYTES),
+    );
+  }
   const manifest = {
     name: PACKAGE_NAME,
     version: ownManifest.version,
@@ -32,7 +38,7 @@ const makeFixture = (t, options = {}) => {
   return {
     artifact: {
       packageName: PACKAGE_NAME,
-      packageVersion: ownManifest.version,
+      packageVersion: options.manifest?.version ?? ownManifest.version,
       manifestPath,
       binaryName: BINARY_NAME,
       binaryPath,
@@ -41,19 +47,114 @@ const makeFixture = (t, options = {}) => {
   };
 };
 
+const MLDSA65_SIGNATURE_BYTES = 3309;
+
 const acceptSignature = {
   verify: () => true,
   createPublicKey: () => ({}),
+  mldsaSupported: true,
 };
 
-test("verifies Ed25519 and the exact platform manifest digest before launch", (t) => {
+// Real Ed25519 and ML-DSA-65 test keys. `createPublicKey` returns the test key
+// of the algorithm whose SPKI the verifier builds.
+const realKeys = () => {
+  const ed25519 = crypto.generateKeyPairSync("ed25519");
+  const mldsa65 = crypto.generateKeyPairSync("ml-dsa-65");
+  return {
+    sign: (binary) => ({
+      signature: crypto.sign(null, binary, ed25519.privateKey),
+      mldsaSignature: crypto.sign(null, binary, mldsa65.privateKey),
+    }),
+    signMldsa: (binary) => crypto.sign(null, binary, mldsa65.privateKey),
+    mldsaRaw: mldsa65.publicKey.export({ format: "der", type: "spki" }).subarray(-1952),
+    options: {
+      createPublicKey: ({ key }) => (key.length > 100 ? mldsa65.publicKey : ed25519.publicKey),
+      mldsaSupported: true,
+    },
+  };
+};
+
+test("verifies Ed25519, ML-DSA-65 and the exact platform manifest digest before launch", (t) => {
   const binary = Buffer.from("signed trusted binary");
-  const { privateKey, publicKey } = crypto.generateKeyPairSync("ed25519");
-  const { artifact } = makeFixture(t, {
+  const keys = realKeys();
+  const { artifact } = makeFixture(t, { binary, ...keys.sign(binary) });
+  assert.deepEqual(verifyBinary(artifact, keys.options), { ok: true });
+});
+
+test("rejects an ML-DSA-65 signature of another key or with the wrong length", (t) => {
+  const binary = Buffer.from("signed trusted binary");
+  const keys = realKeys();
+  const other = realKeys().signMldsa(binary);
+  const wrongKey = makeFixture(t, { binary, ...keys.sign(binary), mldsaSignature: other });
+  const result = verifyBinary(wrongKey.artifact, keys.options);
+  assert.equal(result.code, "sig-invalid");
+  assert.match(result.message, /ML-DSA-65/);
+
+  const short = makeFixture(t, {
     binary,
-    signature: crypto.sign(null, binary, privateKey),
+    ...keys.sign(binary),
+    mldsaSignature: keys.signMldsa(binary).subarray(0, 3308),
   });
-  assert.deepEqual(verifyBinary(artifact, { createPublicKey: () => publicKey }), { ok: true });
+  assert.match(verifyBinary(short.artifact, keys.options).message, /unexpected length/);
+});
+
+test("rejects a changed binary with a valid ML-DSA-65 signature of the original", (t) => {
+  const binary = Buffer.from("signed trusted binary");
+  const keys = realKeys();
+  const changed = Buffer.from("changed binary");
+  const signed = keys.sign(binary);
+  const fixture = makeFixture(t, {
+    binary: changed,
+    signature: keys.sign(changed).signature,
+    mldsaSignature: signed.mldsaSignature,
+  });
+  assert.equal(verifyBinary(fixture.artifact, keys.options).code, "sig-invalid");
+});
+
+test("a missing ML-DSA-65 signature is refused whenever the package version is known", (t) => {
+  for (const version of [undefined, null]) {
+    assert.equal(isMldsaRequired(version), false, String(version));
+  }
+  for (const version of [
+    "3.53.0",
+    "v3.53.0",
+    "3.40.0",
+    "3.53.1",
+    "3.54.0",
+    "latest",
+    "",
+    "3.53.0-rc.1",
+    "3.53.0+build",
+  ]) {
+    assert.equal(isMldsaRequired(version), true, version);
+  }
+
+  const binary = Buffer.from("signed trusted binary");
+  const keys = realKeys();
+  const fixture = makeFixture(t, {
+    binary,
+    signature: keys.sign(binary).signature,
+    mldsaSignature: null,
+  });
+  assert.equal(verifyBinary(fixture.artifact, keys.options).code, "sig-missing");
+});
+
+test("a runtime without ML-DSA-65 support in node:crypto checks ML-DSA-65 with the bundled verifier", (t) => {
+  const binary = Buffer.from("signed trusted binary");
+  const keys = realKeys();
+  const fixture = makeFixture(t, { binary, ...keys.sign(binary) });
+  const bundled = { ...keys.options, mldsaSupported: false, mldsaPublicKey: keys.mldsaRaw };
+  assert.deepEqual(verifyBinary(fixture.artifact, bundled), { ok: true });
+
+  fs.writeFileSync(`${fixture.artifact.binaryPath}.mldsa65.sig`, Buffer.alloc(3309));
+  const forged = verifyBinary(fixture.artifact, bundled);
+  assert.equal(forged.code, "sig-invalid");
+  assert.match(forged.message, /ML-DSA-65 signature verification failed/);
+
+  const tampered = keys.signMldsa(binary);
+  tampered[10] ^= 1;
+  fs.writeFileSync(`${fixture.artifact.binaryPath}.mldsa65.sig`, tampered);
+  assert.equal(verifyBinary(fixture.artifact, bundled).code, "sig-invalid");
 });
 
 test("rejects the legacy path-only call instead of falling back to signature-only", () => {
@@ -91,13 +192,13 @@ test("fails closed when the embedded digest is missing or malformed", (t) => {
 
 test("rejects digest tampering even when signature verification succeeds", (t) => {
   const binary = Buffer.from("authentically signed but stale digest");
-  const { privateKey, publicKey } = crypto.generateKeyPairSync("ed25519");
+  const keys = realKeys();
   const fixture = makeFixture(t, {
     binary,
-    signature: crypto.sign(null, binary, privateKey),
+    ...keys.sign(binary),
     digest: `sha256:${"a".repeat(64)}`,
   });
-  const result = verifyBinary(fixture.artifact, { createPublicKey: () => publicKey });
+  const result = verifyBinary(fixture.artifact, keys.options);
   assert.equal(result.ok, false);
   assert.equal(result.code, "digest-mismatch");
 });

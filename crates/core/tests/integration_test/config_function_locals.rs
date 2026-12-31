@@ -105,7 +105,7 @@ fn webpack_function_multi_config_reads_entries_and_aliases_of_each_config() {
     write(&root.join("src/orphan.ts"), "export const orphan = 1;\n");
 
     let config = create_config(root.to_path_buf());
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    let results = crate::run(&config).expect("analysis should succeed");
 
     assert_eq!(
         unused_file_keys(&results, root),
@@ -152,7 +152,7 @@ export default defineConfig(({ mode }) => {
     );
 
     let config = create_config(root.to_path_buf());
-    let results = fallow_core::analyze(&config).expect("analysis should succeed");
+    let results = crate::run(&config).expect("analysis should succeed");
 
     assert!(
         unused_file_keys(&results, root).is_empty(),
@@ -162,5 +162,62 @@ export default defineConfig(({ mode }) => {
     assert!(
         results.unresolved_imports.is_empty(),
         "the alias resolves the import"
+    );
+}
+
+/// A webpack config callback that mutates one property before returning the
+/// config object keeps its unchanged entry and loader declarations.
+#[test]
+fn webpack_config_that_a_function_changes_keeps_its_entry() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let root = dir.path();
+    write(
+        &root.join("package.json"),
+        r#"{
+            "name": "repro",
+            "private": true,
+            "devDependencies": {
+                "webpack": "5.0.0",
+                "css-loader": "7.0.0",
+                "left-over": "1.0.0"
+            }
+        }"#,
+    );
+    write(
+        &root.join("webpack.config.js"),
+        r#"module.exports = (env, argv) => {
+  const config = {
+    entry: "./src/app.js",
+    module: {
+      rules: [{ test: /\.css$/, use: ["css-loader"] }],
+    },
+  };
+  if (argv.mode === "development") {
+    config.devtool = "eval";
+  }
+  return config;
+};
+"#,
+    );
+    write(&root.join("src/app.js"), "console.log('app');\n");
+    write(&root.join("src/old.js"), "export const old = 1;\n");
+
+    let config = create_config(root.to_path_buf());
+    let results = crate::run(&config).expect("analysis should succeed");
+
+    assert_eq!(
+        unused_file_keys(&results, root),
+        vec!["src/old.js".to_string()],
+        "src/app.js is the config entry; src/old.js stays unused"
+    );
+    let unused_deps: Vec<&str> = results
+        .unused_dev_dependencies
+        .iter()
+        .map(|dep| dep.dep.package_name.as_str())
+        .collect();
+    assert_eq!(
+        unused_deps,
+        vec!["left-over"],
+        "css-loader is used by the mutated config; left-over stays unused"
     );
 }

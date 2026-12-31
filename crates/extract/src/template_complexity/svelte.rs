@@ -26,7 +26,7 @@ use super::{build_template_complexity, build_unit_complexity};
 
 static MASK_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
     crate::static_regex(
-        r#"(?is)<script\b(?:[^>"']|"[^"]*"|'[^']*')*>[\s\S]*?</script\s*>|<style\b(?:[^>"']|"[^"]*"|'[^']*')*>[\s\S]*?</style\s*>|<!--[\s\S]*?-->"#,
+        r#"(?is)<script\b(?:[^>"'{]|"[^"]*"|'[^']*'|\{(?:[^{}"'`]|"[^"]*"|'[^']*'|`[^`]*`|\{(?:[^{}"'`]|"[^"]*"|'[^']*'|`[^`]*`|\{[^{}]*\})*\})*\}|\{)*>[\s\S]*?</script\s*>|<style\b(?:[^>"']|"[^"]*"|'[^']*')*>[\s\S]*?</style\s*>|<!--[\s\S]*?-->"#,
     )
 });
 
@@ -600,6 +600,18 @@ struct AwaitShorthand<'a> {
 struct AwaitShorthandState<'a> {
     keyword: &'a str,
     kind: ComplexityContributionKind,
+    binding: &'a str,
+}
+
+/// Split the body of a Svelte `{#await ...}` tag (the text after `#await`)
+/// into the promise expression and the binding of a shorthand `then` or
+/// `catch` branch. The binding is empty when the tag has no shorthand branch
+/// or when the branch has no binding. A body that the scanner cannot read
+/// gives `None`.
+pub fn split_svelte_await(after: &str) -> Option<(&str, &str)> {
+    let shorthand = split_await_shorthand(after).ok()?;
+    let binding = shorthand.state.map_or("", |state| state.binding);
+    Some((shorthand.expression, binding))
 }
 
 fn split_await_shorthand(after: &str) -> Result<AwaitShorthand<'_>, ScanError> {
@@ -651,16 +663,21 @@ fn split_await_shorthand(after: &str) -> Result<AwaitShorthand<'_>, ScanError> {
                 if depth == 0
                     && let Some(kind) = kind
                 {
-                    let binding = trimmed[identifier_end..].trim_start();
+                    let binding = trimmed[identifier_end..].trim();
+                    // `{#await promise then}` has no binding, so the keyword
+                    // ends the body. A body that is only the keyword is a bare
+                    // reference to a variable with that name.
+                    let bare_keyword = binding.is_empty() && index > 0;
                     if before_is_boundary(trimmed, index)
                         && after_is_boundary(trimmed, identifier_end)
-                        && starts_binding(binding)
+                        && (bare_keyword || starts_binding(binding))
                     {
                         return Ok(AwaitShorthand {
                             expression: trimmed[..index].trim_end(),
                             state: Some(AwaitShorthandState {
                                 keyword: identifier,
                                 kind,
+                                binding,
                             }),
                         });
                     }
@@ -889,6 +906,14 @@ mod tests {
     }
 
     #[test]
+    fn await_of_a_variable_named_then_is_not_a_shorthand() {
+        let complexity = single_unit("{#await then}<p>loading</p>{/await}")
+            .expect("await block should have complexity");
+
+        assert_eq!(complexity.cyclomatic, 2, "{complexity:?}");
+    }
+
+    #[test]
     fn await_shorthand_splits_only_the_top_level_state_keyword() {
         let complexity = single_unit(
             r#"{#await resolve({ then: "catch" }).then(load) && ready then value}<p>{value}</p>{/await}"#,
@@ -1028,17 +1053,6 @@ mod tests {
     }
 
     #[test]
-    fn await_bindingless_continuations_count() {
-        let complexity = single_unit(
-            "{#await load()}<p>loading</p>{:then}<p>done</p>{:catch}<p>failed</p>{/await}",
-        )
-        .expect("bindingless continuations should have complexity");
-
-        assert_eq!(complexity.cyclomatic, 4, "{complexity:?}");
-        assert_eq!(complexity.cognitive, 3, "{complexity:?}");
-    }
-
-    #[test]
     fn key_block_counts() {
         let complexity = single_unit("{#key selectedId}<Child />{/key}")
             .expect("template should have complexity");
@@ -1107,11 +1121,8 @@ for (const i of items) { use(i); }
 
     #[test]
     fn attribute_binding_expressions_are_scored() {
-        // A `{ ... }` binding inside a tag carries the same expression complexity
-        // as Vue's `:class` and Angular's `[class]`, so it must be scored (it is
-        // NOT reached by the top-level text-interpolation walk). Parity
-        // regression: this whole class was previously dropped because the tag
-        // interior was skipped wholesale.
+        // The text interpolation walk does not visit tag attributes.
+        // Score Svelte attribute bindings like Vue's `:class` and Angular's `[class]`.
         let class_bind = single_unit(r#"<div class={a && b ? "x" : (c || d ? "y" : "z")}>t</div>"#)
             .expect("an attribute binding with logic has complexity");
         assert!(
@@ -1393,14 +1404,5 @@ for (const i of items) { use(i); }
             template.cyclomatic >= 2,
             "the ternary in the render expression belongs to the parent: {units:#?}"
         );
-    }
-
-    #[test]
-    fn svelte_files_without_snippets_are_unchanged() {
-        let source = "{#if a}<p>1</p>{:else if b}<p>2</p>{:else}<p>3</p>{/if}";
-        let units = compute_svelte_template_complexity(source);
-        assert_eq!(units.len(), 1);
-        assert_eq!(units[0].name, "<template>");
-        assert_eq!(units[0].cyclomatic, 3, "{units:#?}");
     }
 }

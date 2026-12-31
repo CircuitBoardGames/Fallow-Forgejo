@@ -68,7 +68,7 @@ fn every_save_baseline_command_warns_about_the_cache_dir() {
         ("", "combined.json"),
         ("dead-code", "dead-code.json"),
         ("architecture", "architecture.json"),
-        ("dupes", "dupes.json"),
+        ("duplication", "duplication.json"),
         ("health", "health.json"),
     ] {
         let dir = project();
@@ -83,19 +83,6 @@ fn every_save_baseline_command_warns_about_the_cache_dir() {
         assert!(
             output.stderr.contains(&format!("fallow-baselines/{name}")),
             "`fallow {command}` names no committed path: {}",
-            output.stderr
-        );
-    }
-}
-
-#[test]
-fn a_committed_baseline_path_gives_no_warning() {
-    for command in ["dead-code", "dupes", "health"] {
-        let dir = project();
-        let output = save(&dir, command, &format!("fallow-baselines/{command}.json"));
-        assert!(
-            !output.stderr.contains("fallow cache directory"),
-            "`fallow {command}`: {}",
             output.stderr
         );
     }

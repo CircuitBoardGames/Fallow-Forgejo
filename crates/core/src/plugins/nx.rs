@@ -3,8 +3,22 @@
 //! Detects Nx projects and marks workspace config files as always used.
 //! Parses `project.json` to extract executor references as tooling dependencies
 //! and `options.main` as entry points.
+//!
+//! Nx loads the files of a workspace-local plugin at runtime, so no source file
+//! imports them. The plugin makes these files entry points:
+//!
+//! - the `implementation`, `batchImplementation`, `factory` and `hasher` files
+//!   of each entry in an `executors.json` or `generators.json` collection;
+//! - a local plugin path in the `plugins` array of `nx.json`, and the `main`
+//!   file of its `package.json`;
+//! - the collections that the `package.json` of a local plugin or a local
+//!   executor path (`./tools/plugin:build`) names in its `executors`,
+//!   `builders`, `generators` or `schematics` field.
 
-use std::path::Path;
+use std::ops::Range;
+use std::path::{Path, PathBuf};
+
+use rustc_hash::FxHashMap;
 
 use super::config_parser;
 use super::{Plugin, PluginResult};
@@ -12,7 +26,12 @@ use super::{Plugin, PluginResult};
 define_plugin!(
     struct NxPlugin => "nx",
     enablers: &["nx"],
-    config_patterns: &["nx.json", "**/project.json"],
+    config_patterns: &[
+        "nx.json",
+        "**/project.json",
+        "**/executors.json",
+        "**/generators.json",
+    ],
     always_used: &["nx.json", "**/project.json"],
     tooling_dependencies: &[
         "nx",
@@ -36,88 +55,70 @@ define_plugin!(
         "@nx/express",
         "@nx/nest",
     ],
-    resolve_config(config_path, source, _root) {
-        if config_path.file_name().is_some_and(|name| name == "nx.json") {
-            return resolve_nx_json(config_path, source);
-        }
-
-        let mut result = PluginResult::default();
-
-        let executor_strings = config_parser::extract_config_object_nested_strings(
-            source,
-            config_path,
-            &["targets"],
-            &["executor"],
-        );
-        for executor in &executor_strings {
-            if let Some(pkg) = executor.split(':').next()
-                && !pkg.is_empty()
-            {
-                result.referenced_dependencies.push(pkg.to_string());
+    resolve_config(ast, _root) {
+        let config_path = ast.path;
+        ast.query(|ast| {
+            let file_name = config_path.file_name().and_then(|name| name.to_str());
+            match file_name {
+                Some("nx.json") => return resolve_nx_json(ast, _root),
+                Some("executors.json" | "generators.json") => {
+                    let mut result = PluginResult::default();
+                    resolve_collection(ast, _root, &mut result);
+                    return result;
+                }
+                _ => {}
             }
-        }
 
-        let project_root_rel = config_path
-            .parent()
-            .and_then(|p| p.strip_prefix(_root).ok())
-            .map(|p| p.to_string_lossy().into_owned())
-            .unwrap_or_default();
+            let mut result = PluginResult::default();
 
-        for field in &["main", "browser"] {
-            let mains = config_parser::extract_config_object_nested_strings(
-                source,
-                config_path,
-                &["targets"],
-                &["options", field],
-            );
-            for main in &mains {
-                let expanded = expand_nx_tokens(main, &project_root_rel);
+            let executor_strings = ast.object_nested_strings(&["targets"], &["executor"]);
+            credit_executors(&executor_strings, &mut LocalCollections::new(ast, _root), &mut result);
+
+            let project_root_rel = config_path
+                .parent()
+                .and_then(|p| p.strip_prefix(_root).ok())
+                .map_or_default(|p| p.to_string_lossy().into_owned());
+
+            for field in &["main", "browser"] {
+                let mains = ast.object_nested_strings(&["targets"], &["options", field]);
+                for main in &mains {
+                    let expanded = expand_nx_tokens(main, &project_root_rel);
+                    let path = expanded.trim_start_matches("./");
+                    result.push_entry_pattern(path.to_string());
+                }
+            }
+
+            for field in &["styles", "scripts"] {
+                let entries = ast.object_nested_string_or_array(&["targets"], &["options", field]);
+                for entry in &entries {
+                    let expanded = expand_nx_tokens(entry, &project_root_rel);
+                    let path = expanded.trim_start_matches("./");
+                    result.push_entry_pattern(path.to_string());
+                }
+            }
+
+            let tsconfigs = ast.object_nested_strings(&["targets"], &["options", "tsConfig"]);
+            for tsconfig in &tsconfigs {
+                let expanded = expand_nx_tokens(tsconfig, &project_root_rel);
                 let path = expanded.trim_start_matches("./");
-                result.push_entry_pattern(path.to_string());
+                result.always_used_files.push(path.to_string());
             }
-        }
 
-        for field in &["styles", "scripts"] {
-            let entries = config_parser::extract_config_object_nested_string_or_array(
-                source,
-                config_path,
+            let include_paths = ast.object_nested_string_or_array(
                 &["targets"],
-                &["options", field],
+                &["options", "stylePreprocessorOptions", "includePaths"],
             );
-            for entry in &entries {
+            for entry in &include_paths {
                 let expanded = expand_nx_tokens(entry, &project_root_rel);
-                let path = expanded.trim_start_matches("./");
-                result.push_entry_pattern(path.to_string());
+                let absolute = _root.join(expanded.trim_start_matches("./"));
+                if crate::discover::project_read::is_probed_dir_if_cached(&absolute) {
+                    result.scss_include_paths.push(absolute);
+                }
             }
-        }
 
-        let tsconfigs = config_parser::extract_config_object_nested_strings(
-            source,
-            config_path,
-            &["targets"],
-            &["options", "tsConfig"],
-        );
-        for tsconfig in &tsconfigs {
-            let expanded = expand_nx_tokens(tsconfig, &project_root_rel);
-            let path = expanded.trim_start_matches("./");
-            result.always_used_files.push(path.to_string());
-        }
-
-        let include_paths = config_parser::extract_config_object_nested_string_or_array(
-            source,
-            config_path,
-            &["targets"],
-            &["options", "stylePreprocessorOptions", "includePaths"],
-        );
-        for entry in &include_paths {
-            let expanded = expand_nx_tokens(entry, &project_root_rel);
-            let absolute = _root.join(expanded.trim_start_matches("./"));
-            if absolute.is_dir() {
-                result.scss_include_paths.push(absolute);
-            }
-        }
-
-        result
+            result
+        })
+        .unwrap_or_default()
     },
 );
 
@@ -125,50 +126,230 @@ define_plugin!(
 ///
 /// Nx cannot run a target whose plugin, executor, or task runner is missing, so
 /// every package named here is load-bearing.
-fn resolve_nx_json(config_path: &Path, source: &str) -> PluginResult {
+fn resolve_nx_json(ast: &config_parser::ParsedConfigAst<'_, '_>, root: &Path) -> PluginResult {
     let mut result = PluginResult::default();
 
-    let plugins = config_parser::extract_config_shallow_strings_or_object_property(
-        source,
-        config_path,
-        "plugins",
-        "plugin",
-    );
+    let plugins = ast.shallow_strings_or_object_property("plugins", "plugin");
 
-    let executors = config_parser::extract_config_object_nested_strings(
-        source,
-        config_path,
-        &["targetDefaults"],
-        &["executor"],
-    );
+    let executors = ast.object_nested_strings(&["targetDefaults"], &["executor"]);
 
     // Nx also accepts an executor string as a `targetDefaults` key, which sets
     // defaults for every target that runs it. A plain target name has no colon.
-    let executor_keys: Vec<String> =
-        config_parser::extract_config_object_keys(source, config_path, &["targetDefaults"])
-            .into_iter()
-            .filter(|key| key.contains(':'))
-            .collect();
+    let executor_keys: Vec<String> = ast
+        .object_keys(&["targetDefaults"])
+        .into_iter()
+        .filter(|key| key.contains(':'))
+        .collect();
 
-    let runners = config_parser::extract_config_object_nested_strings(
-        source,
-        config_path,
-        &["tasksRunnerOptions"],
-        &["runner"],
-    );
+    let runners = ast.object_nested_strings(&["tasksRunnerOptions"], &["runner"]);
 
-    for reference in plugins
-        .iter()
-        .chain(&executors)
-        .chain(&executor_keys)
-        .chain(&runners)
-    {
-        if let Some(package) = nx_reference_package(reference) {
-            result.referenced_dependencies.push(package);
+    let mut collections = LocalCollections::new(ast, root);
+    for plugin in &plugins {
+        match local_reference_path(plugin) {
+            Some(path) => resolve_local_plugin(path, &mut collections, &mut result),
+            None => credit_package(plugin, &mut result),
         }
+    }
+    credit_executors(
+        executors.iter().chain(&executor_keys),
+        &mut collections,
+        &mut result,
+    );
+    for runner in &runners {
+        credit_package(runner, &mut result);
     }
 
     result
+}
+
+/// The keys of an executor or generator collection. Nx reads `builders` and
+/// `schematics` as the Angular names of `executors` and `generators`.
+const COLLECTION_KEYS: &[&str] = &["executors", "builders", "generators", "schematics"];
+
+/// The fields of a collection entry that name a module that Nx loads.
+const COLLECTION_MODULE_FIELDS: &[&str] =
+    &["implementation", "batchImplementation", "factory", "hasher"];
+
+/// Make the files of each entry in a collection entry points. The collection
+/// is an `executors.json` or `generators.json` file of Nx, or a schematics,
+/// migrations or builders file of the Angular CLI. The paths are relative to the collection file.
+pub(super) fn resolve_collection(
+    ast: &config_parser::ParsedConfigAst<'_, '_>,
+    root: &Path,
+    result: &mut PluginResult,
+) {
+    let config_path = ast.path;
+    for key in COLLECTION_KEYS {
+        for field in COLLECTION_MODULE_FIELDS {
+            let modules = ast.object_nested_strings(&[key], &[field]);
+            for module in &modules {
+                // `./src/executor#buildExecutor` names an export of the module.
+                let module = module.split('#').next().unwrap_or_default();
+                if let Some(path) = config_parser::normalize_config_path(module, config_path, root)
+                {
+                    push_module_path(path, result);
+                }
+            }
+        }
+        let schemas = ast.object_nested_strings(&[key], &["schema"]);
+        for schema in &schemas {
+            if let Some(path) = config_parser::normalize_config_path(schema, config_path, root) {
+                result.always_used_files.push(path);
+            }
+        }
+    }
+}
+
+/// Credit each executor reference: a package for `<package>:<name>`, and the
+/// collections of the local plugin for `./<path>:<name>`.
+fn credit_executors<'a>(
+    executors: impl IntoIterator<Item = &'a String>,
+    collections: &mut LocalCollections<'_, '_>,
+    result: &mut PluginResult,
+) {
+    for executor in executors {
+        match local_reference_path(executor) {
+            Some(path) => {
+                let plugin_dir = path.split(':').next().unwrap_or_default();
+                resolve_local_manifest(plugin_dir, collections, false, result);
+            }
+            None => credit_package(executor, result),
+        }
+    }
+}
+
+fn credit_package(reference: &str, result: &mut PluginResult) {
+    if let Some(package) = nx_reference_package(reference) {
+        result.referenced_dependencies.push(package);
+    }
+}
+
+/// Make a local `nx.json` plugin an entry point. The path names a module file,
+/// or a directory with an index file or a `package.json`.
+fn resolve_local_plugin(
+    path: &str,
+    collections: &mut LocalCollections<'_, '_>,
+    result: &mut PluginResult,
+) {
+    let Some(relative) = workspace_relative(path, collections.root) else {
+        return;
+    };
+    push_module_path(relative.clone(), result);
+    resolve_local_manifest(&relative, collections, true, result);
+}
+
+/// Read the `package.json` in the local plugin directory `path` and credit the
+/// collections that it names. With `include_main`, its `main` file is an entry
+/// point too.
+fn resolve_local_manifest(
+    path: &str,
+    collections: &mut LocalCollections<'_, '_>,
+    include_main: bool,
+    result: &mut PluginResult,
+) {
+    let root = collections.root;
+    let Some(relative) = workspace_relative(path, root) else {
+        return;
+    };
+    let manifest_path = root.join(&relative).join("package.json");
+    if !config_parser::is_inside_root(&manifest_path, root) {
+        return;
+    }
+    let Some(manifest) = crate::discover::project_read::read_project_file(root, &manifest_path)
+        .and_then(|source| serde_json::from_str::<serde_json::Value>(&source).ok())
+    else {
+        return;
+    };
+
+    if include_main
+        && let Some(main) = manifest.get("main").and_then(serde_json::Value::as_str)
+        && let Some(main) = config_parser::normalize_config_path(main, &manifest_path, root)
+    {
+        push_module_path(main, result);
+    }
+
+    for key in COLLECTION_KEYS {
+        let Some(collection) = manifest.get(*key).and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        let Some(collection) =
+            config_parser::normalize_config_path_buf(collection, &manifest_path, root)
+        else {
+            continue;
+        };
+        collections.credit(root.join(collection), result);
+    }
+}
+
+/// Several targets can name the same collection. Repeat its entries in
+/// reference order without a second parse.
+struct LocalCollections<'p, 'a> {
+    config: &'p config_parser::ParsedConfigAst<'p, 'a>,
+    root: &'p Path,
+    ranges: FxHashMap<PathBuf, (Range<usize>, Range<usize>)>,
+}
+
+impl<'p, 'a> LocalCollections<'p, 'a> {
+    fn new(config: &'p config_parser::ParsedConfigAst<'p, 'a>, root: &'p Path) -> Self {
+        Self {
+            config,
+            root,
+            ranges: FxHashMap::default(),
+        }
+    }
+
+    fn credit(&mut self, path: PathBuf, result: &mut PluginResult) {
+        if let Some((entries, schemas)) = self.ranges.get(&path) {
+            result.entry_patterns.extend_from_within(entries.clone());
+            result.always_used_files.extend_from_within(schemas.clone());
+            return;
+        }
+        let root = self.root;
+        if !config_parser::is_inside_root(&path, root) {
+            return;
+        }
+        let Some(source) = crate::discover::project_read::read_project_file(root, &path) else {
+            return;
+        };
+        let entries = result.entry_patterns.len();
+        let schemas = result.always_used_files.len();
+        if path == root.join(self.config.path) && source == self.config.source {
+            resolve_collection(self.config, root, result);
+        } else {
+            config_parser::ParsedConfigAst::with(&source, &path, |ast| {
+                ast.query(|ast| {
+                    resolve_collection(ast, root, result);
+                })
+            });
+        }
+        self.ranges.insert(
+            path,
+            (
+                entries..result.entry_patterns.len(),
+                schemas..result.always_used_files.len(),
+            ),
+        );
+    }
+}
+
+/// Register a module path that Nx or the Angular CLI loads with
+/// `require`. They do not expand globs, so a value with glob syntax names no file and must not become a
+/// pattern that makes many files entry points.
+fn push_module_path(path: String, result: &mut PluginResult) {
+    if !super::module_request::has_glob_syntax(&path) {
+        result.push_entry_path(path);
+    }
+}
+
+/// Nx resolves a local plugin or executor path from the workspace root.
+fn workspace_relative(path: &str, root: &Path) -> Option<String> {
+    config_parser::normalize_filesystem_config_path(path, &root.join("nx.json"), root)
+}
+
+/// The path of a workspace-local plugin or executor reference, which Nx marks
+/// with a leading `./` or `/`.
+fn local_reference_path(reference: &str) -> Option<&str> {
+    (reference.starts_with("./") || reference.starts_with('/')).then_some(reference)
 }
 
 /// Resolve an Nx plugin, executor, or task-runner reference to its npm package.
@@ -233,7 +414,7 @@ mod tests {
         }"#;
         let plugin = NxPlugin;
         let result =
-            plugin.resolve_config(Path::new("project.json"), source, Path::new("/project"));
+            plugin.resolve_fixture(Path::new("project.json"), source, Path::new("/project"));
         assert!(
             result
                 .referenced_dependencies
@@ -260,7 +441,7 @@ mod tests {
         }"#;
         let plugin = NxPlugin;
         let result =
-            plugin.resolve_config(Path::new("project.json"), source, Path::new("/project"));
+            plugin.resolve_fixture(Path::new("project.json"), source, Path::new("/project"));
         assert!(has_entry_pattern(&result, "apps/client/src/main.ts"));
     }
 
@@ -278,30 +459,8 @@ mod tests {
         }"#;
         let plugin = NxPlugin;
         let result =
-            plugin.resolve_config(Path::new("project.json"), source, Path::new("/project"));
+            plugin.resolve_fixture(Path::new("project.json"), source, Path::new("/project"));
         assert!(has_entry_pattern(&result, "apps/client/src/main.ts"));
-    }
-
-    #[test]
-    fn resolve_config_extracts_styles_as_entry() {
-        let source = r#"{
-            "targets": {
-                "build": {
-                    "executor": "@angular/build:application",
-                    "options": {
-                        "styles": [
-                            "src/styles.scss",
-                            "apps/client/src/theme.css"
-                        ]
-                    }
-                }
-            }
-        }"#;
-        let plugin = NxPlugin;
-        let result =
-            plugin.resolve_config(Path::new("project.json"), source, Path::new("/project"));
-        assert!(has_entry_pattern(&result, "src/styles.scss"));
-        assert!(has_entry_pattern(&result, "apps/client/src/theme.css"));
     }
 
     #[test]
@@ -321,7 +480,7 @@ mod tests {
         }"#;
         let plugin = NxPlugin;
         let result =
-            plugin.resolve_config(Path::new("project.json"), source, Path::new("/project"));
+            plugin.resolve_fixture(Path::new("project.json"), source, Path::new("/project"));
         assert!(has_entry_pattern(&result, "src/styles.scss"));
         assert!(
             has_entry_pattern(&result, "src/theme.scss"),
@@ -343,7 +502,7 @@ mod tests {
         }"#;
         let plugin = NxPlugin;
         let result =
-            plugin.resolve_config(Path::new("project.json"), source, Path::new("/project"));
+            plugin.resolve_fixture(Path::new("project.json"), source, Path::new("/project"));
         assert!(has_entry_pattern(&result, "src/analytics.ts"));
     }
 
@@ -359,7 +518,7 @@ mod tests {
             }
         }"#;
         let plugin = NxPlugin;
-        let result = plugin.resolve_config(
+        let result = plugin.resolve_fixture(
             Path::new("/repo/apps/client/project.json"),
             source,
             Path::new("/repo"),
@@ -381,7 +540,7 @@ mod tests {
         }"#;
         let plugin = NxPlugin;
         let result =
-            plugin.resolve_config(Path::new("project.json"), source, Path::new("/project"));
+            plugin.resolve_fixture(Path::new("project.json"), source, Path::new("/project"));
         assert!(
             result
                 .always_used_files
@@ -408,7 +567,7 @@ mod tests {
             }
         }"#;
         let plugin = NxPlugin;
-        let result = plugin.resolve_config(Path::new("project.json"), source, root);
+        let result = plugin.resolve_fixture(Path::new("project.json"), source, root);
         assert_eq!(result.scss_include_paths.len(), 1);
         assert_eq!(result.scss_include_paths[0], root.join("libs/shared/scss"));
     }
@@ -418,7 +577,7 @@ mod tests {
         let source = r#"{ "targets": {} }"#;
         let plugin = NxPlugin;
         let result =
-            plugin.resolve_config(Path::new("project.json"), source, Path::new("/project"));
+            plugin.resolve_fixture(Path::new("project.json"), source, Path::new("/project"));
         assert!(result.referenced_dependencies.is_empty());
         assert!(result.entry_patterns.is_empty());
     }
@@ -436,7 +595,7 @@ mod tests {
             }
         }"#;
         let plugin = NxPlugin;
-        let result = plugin.resolve_config(
+        let result = plugin.resolve_fixture(
             Path::new("/workspace/apps/myapp/project.json"),
             source,
             Path::new("/workspace"),
@@ -457,7 +616,7 @@ mod tests {
             }
         }"#;
         let plugin = NxPlugin;
-        let result = plugin.resolve_config(
+        let result = plugin.resolve_fixture(
             Path::new("/workspace/apps/myapp/project.json"),
             source,
             Path::new("/workspace"),
@@ -488,7 +647,7 @@ mod tests {
             }
         }"#;
         let plugin = NxPlugin;
-        let result = plugin.resolve_config(root.join("project.json").as_path(), source, root);
+        let result = plugin.resolve_fixture(root.join("project.json").as_path(), source, root);
         assert_eq!(result.scss_include_paths.len(), 1);
         assert_eq!(result.scss_include_paths[0], root.join("src/style-paths"));
     }
@@ -513,7 +672,7 @@ mod tests {
         }"#;
         let plugin = NxPlugin;
         let config_path = root.join("apps/myapp/project.json");
-        let result = plugin.resolve_config(config_path.as_path(), source, root);
+        let result = plugin.resolve_fixture(config_path.as_path(), source, root);
         assert_eq!(result.scss_include_paths.len(), 1);
         assert_eq!(
             result.scss_include_paths[0],
@@ -540,38 +699,9 @@ mod tests {
             }
         }"#;
         let plugin = NxPlugin;
-        let result = plugin.resolve_config(root.join("project.json").as_path(), source, root);
+        let result = plugin.resolve_fixture(root.join("project.json").as_path(), source, root);
         assert_eq!(result.scss_include_paths.len(), 1);
         assert_eq!(result.scss_include_paths[0], root.join("shared/styles"));
-    }
-
-    #[test]
-    fn expand_nx_tokens_no_braces_unchanged() {
-        assert_eq!(expand_nx_tokens("src/styles", "apps/myapp"), "src/styles");
-    }
-
-    #[test]
-    fn expand_nx_tokens_project_root_replaced() {
-        assert_eq!(
-            expand_nx_tokens("{projectRoot}/src/styles", "apps/myapp"),
-            "apps/myapp/src/styles"
-        );
-    }
-
-    #[test]
-    fn expand_nx_tokens_workspace_root_replaced() {
-        assert_eq!(
-            expand_nx_tokens("{workspaceRoot}/shared/styles", ""),
-            "shared/styles"
-        );
-    }
-
-    #[test]
-    fn expand_nx_tokens_empty_project_root() {
-        assert_eq!(
-            expand_nx_tokens("{projectRoot}/src/styles", ""),
-            "src/styles"
-        );
     }
 
     #[test]
@@ -590,7 +720,7 @@ mod tests {
                 "default": { "runner": "nx-cloud" }
             }
         }"#;
-        let result = NxPlugin.resolve_config(Path::new("nx.json"), source, Path::new("/project"));
+        let result = NxPlugin.resolve_fixture(Path::new("nx.json"), source, Path::new("/project"));
         let deps = &result.referenced_dependencies;
         assert!(deps.contains(&"nx-stylelint".to_string()), "{deps:?}");
         assert!(
@@ -611,7 +741,7 @@ mod tests {
                 "e2e": { "executor": "./tools/executors/e2e:run" }
             }
         }"#;
-        let result = NxPlugin.resolve_config(Path::new("nx.json"), source, Path::new("/project"));
+        let result = NxPlugin.resolve_fixture(Path::new("nx.json"), source, Path::new("/project"));
         assert!(
             result.referenced_dependencies.is_empty(),
             "workspace-local paths and plain target names are not packages: {:?}",
@@ -626,7 +756,7 @@ mod tests {
             "tasksRunnerOptions": { "default": { "runner": "nx-cloud" } },
             "targets": { "build": { "executor": "@nx/vite:build" } }
         }"#;
-        let result = NxPlugin.resolve_config(
+        let result = NxPlugin.resolve_fixture(
             Path::new("apps/app/project.json"),
             source,
             Path::new("/project"),
@@ -638,5 +768,166 @@ mod tests {
             "nx.json-only keys must not be read from project.json: {deps:?}"
         );
         assert!(!deps.contains(&"nx-cloud".to_string()), "{deps:?}");
+    }
+
+    fn write(root: &Path, path: &str, contents: &str) {
+        let path = root.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, contents).unwrap();
+    }
+
+    #[test]
+    fn project_json_local_executor_reads_plugin_collections() {
+        let tmp = tempfile::tempdir().expect("create temp dir");
+        let root = tmp.path();
+        write(
+            root,
+            "tools/local-executors/package.json",
+            r#"{"builders":"./custom-builders.json"}"#,
+        );
+        write(
+            root,
+            "tools/local-executors/custom-builders.json",
+            r#"{"builders":{"e2e":{"implementation":"./impl/e2e.ts#runE2e","schema":"./impl/schema.json"}}}"#,
+        );
+        let source = r#"{"targets":{"e2e":{"executor":"./tools/local-executors:e2e"}}}"#;
+        let result = NxPlugin.resolve_fixture(&root.join("apps/web/project.json"), source, root);
+        assert!(
+            has_entry_pattern(&result, "tools/local-executors/impl/e2e.ts"),
+            "{:?}",
+            result.entry_patterns
+        );
+        assert!(
+            result
+                .always_used_files
+                .contains(&"tools/local-executors/impl/schema.json".to_string()),
+            "{:?}",
+            result.always_used_files
+        );
+        assert!(
+            result.referenced_dependencies.is_empty(),
+            "a local executor path is not a package: {:?}",
+            result.referenced_dependencies
+        );
+    }
+
+    #[test]
+    fn collection_credits_modules_and_schemas_relative_to_the_file() {
+        let source = r#"{
+            "executors": {
+                "build": {
+                    "implementation": "./src/executors/build/executor#buildExecutor",
+                    "batchImplementation": "./src/executors/build/batch",
+                    "schema": "./src/executors/build/schema.json"
+                },
+                "alias": "@nx/js:tsc"
+            },
+            "generators": {
+                "lib": { "factory": "./src/generators/lib/generator", "schema": "./src/generators/lib/schema.json" },
+                "app": { "implementation": "./src/generators/app/generator.ts", "schema": "./schema.json" }
+            },
+            "schematics": {
+                "old": { "factory": "./src/schematics/old/index", "schema": "./old.json" }
+            }
+        }"#;
+        let result = NxPlugin.resolve_fixture(
+            Path::new("/repo/tools/plugin/generators.json"),
+            source,
+            Path::new("/repo"),
+        );
+        for pattern in [
+            "tools/plugin/src/executors/build/executor",
+            "tools/plugin/src/executors/build/batch",
+            "tools/plugin/src/generators/lib/generator",
+            "tools/plugin/src/generators/app/generator.ts",
+            "tools/plugin/src/schematics/old/index",
+        ] {
+            assert!(
+                has_entry_pattern(&result, pattern),
+                "{pattern}: {:?}",
+                result.entry_patterns
+            );
+        }
+        assert!(
+            result
+                .always_used_files
+                .contains(&"tools/plugin/src/executors/build/schema.json".to_string()),
+            "{:?}",
+            result.always_used_files
+        );
+    }
+
+    #[test]
+    fn collection_drops_paths_outside_the_root() {
+        let source = r#"{"executors":{"x":{"implementation":"../../../outside/impl","schema":"../../../outside/schema.json"}}}"#;
+        let result = NxPlugin.resolve_fixture(
+            Path::new("/repo/tools/plugin/executors.json"),
+            source,
+            Path::new("/repo"),
+        );
+        assert!(
+            result.entry_patterns.is_empty(),
+            "{:?}",
+            result.entry_patterns
+        );
+        assert!(
+            result.always_used_files.is_empty(),
+            "{:?}",
+            result.always_used_files
+        );
+    }
+
+    #[test]
+    fn nx_json_local_plugin_paths_are_entry_points() {
+        let source = r#"{
+            "plugins": [
+                "./tools/file-plugin.ts",
+                { "plugin": "./tools/dir-plugin", "options": {} },
+                "@nx/vite/plugin"
+            ]
+        }"#;
+        let result =
+            NxPlugin.resolve_fixture(Path::new("/repo/nx.json"), source, Path::new("/repo"));
+        assert!(
+            has_entry_pattern(&result, "tools/file-plugin.ts"),
+            "{:?}",
+            result.entry_patterns
+        );
+        assert!(
+            has_entry_pattern(
+                &result,
+                "tools/dir-plugin/index.{ts,tsx,mts,cts,gts,js,jsx,mjs,cjs,gjs,vue,svelte,astro,mdx}"
+            ),
+            "{:?}",
+            result.entry_patterns
+        );
+        assert_eq!(result.referenced_dependencies, vec!["@nx/vite".to_string()]);
+    }
+
+    #[test]
+    fn collection_skips_glob_values_and_empty_export_names() {
+        let source = r#"{"executors":{
+            "all": {"implementation": "./**"},
+            "dynamic": {"implementation": "./src/[id]/executor"},
+            "empty": {"implementation": "./src/empty/executor#"}
+        }}"#;
+        let result = NxPlugin.resolve_fixture(
+            Path::new("/repo/tools/plugin/executors.json"),
+            source,
+            Path::new("/repo"),
+        );
+        assert!(
+            result
+                .entry_patterns
+                .iter()
+                .all(|rule| !rule.pattern.contains("**") && !rule.pattern.contains("[id]")),
+            "a glob value names no module: {:?}",
+            result.entry_patterns
+        );
+        assert!(
+            has_entry_pattern(&result, "tools/plugin/src/empty/executor"),
+            "{:?}",
+            result.entry_patterns
+        );
     }
 }

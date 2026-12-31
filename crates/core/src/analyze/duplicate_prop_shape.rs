@@ -62,6 +62,7 @@
 //! path. Gated on the project declaring `react` / `react-dom` / `next` /
 //! `preact` (the same gate as prop-drilling).
 
+use fallow_types::sort_rows;
 use std::path::{Path, PathBuf};
 
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -144,7 +145,7 @@ pub fn find_duplicate_prop_shapes(
             continue;
         }
         // Path-sort members for stable `sharing_components` / output (ADR-004).
-        members.sort_by(|a, b| {
+        sort_rows(&mut members, |a, b| {
             a.path
                 .cmp(&b.path)
                 .then(a.span_start.cmp(&b.span_start))
@@ -155,7 +156,7 @@ pub fn find_duplicate_prop_shapes(
 
     // Sort the emitted records by anchor for deterministic output: the shape
     // first (so a group's members stay adjacent), then file / line / component.
-    groups.sort_by(|a, b| {
+    sort_rows(&mut groups, |a, b| {
         a.shape
             .cmp(&b.shape)
             .then(a.file.cmp(&b.file))
@@ -180,17 +181,17 @@ fn collect_shape_buckets(
     let mut buckets: FxHashMap<Vec<String>, Vec<Member>> = FxHashMap::default();
     let mut components_scanned = 0usize;
 
-    for node in &graph.modules {
+    for node in graph.modules() {
         if !node.is_reachable() || !is_react_file(&node.path) {
             continue;
         }
         let Some(module) = modules_by_id.get(&node.file_id) else {
             continue;
         };
-        if module.component_functions.is_empty() {
+        if module.component_functions().is_empty() {
             continue;
         }
-        components_scanned += module.component_functions.len();
+        components_scanned += module.component_functions().len();
         collect_module_shape_buckets(node.file_id, &node.path, module, &mut buckets);
     }
 
@@ -204,7 +205,7 @@ fn collect_module_shape_buckets(
     buckets: &mut FxHashMap<Vec<String>, Vec<Member>>,
 ) {
     let props_by_comp = props_by_component(module);
-    for func in &module.component_functions {
+    for func in module.component_functions() {
         // A partially-known prop set can never be PROVEN identical to another:
         // abstain (ADR-001). The flag already implies zero rest/spread.
         if func.has_unharvestable_props {
@@ -228,7 +229,7 @@ fn collect_module_shape_buckets(
 
 fn props_by_component(module: &ModuleInfo) -> FxHashMap<&str, Vec<&str>> {
     let mut props_by_comp: FxHashMap<&str, Vec<&str>> = FxHashMap::default();
-    for prop in &module.react_props {
+    for prop in module.react_props() {
         props_by_comp
             .entry(prop.component.as_str())
             .or_default()

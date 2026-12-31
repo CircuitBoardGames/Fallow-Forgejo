@@ -2,7 +2,7 @@
 //! coverage estimate behind CRAP must still see them. Without the test files,
 //! every function looks untested and fails the CRAP gate.
 
-use crate::common::{parse_json, redact_all, run_fallow_in_root};
+use crate::common::{parse_analysis, redact_all, run_fallow_in_root};
 
 const GRADE_SOURCE: &str = r#"export function grade(score: number): string {
     if (score > 90) return "A";
@@ -42,19 +42,16 @@ fn tested_function_project() -> tempfile::TempDir {
 }
 
 fn crap_findings(json: &serde_json::Value) -> Vec<&serde_json::Value> {
-    json["findings"]
-        .as_array()
-        .map(|findings| {
-            findings
-                .iter()
-                .filter(|finding| {
-                    finding["exceeded"]
-                        .as_str()
-                        .is_some_and(|exceeded| exceeded.contains("crap"))
-                })
-                .collect()
-        })
-        .unwrap_or_default()
+    json["findings"].as_array().map_or_default(|findings| {
+        findings
+            .iter()
+            .filter(|finding| {
+                finding["exceeded"]
+                    .as_str()
+                    .is_some_and(|exceeded| exceeded.contains("crap"))
+            })
+            .collect()
+    })
 }
 
 #[test]
@@ -65,7 +62,7 @@ fn health_production_estimates_crap_with_the_test_files() {
         project.path(),
         &["--format", "json", "--quiet", "--no-cache"],
     );
-    let full_json = parse_json(&full);
+    let full_json = parse_analysis(&full);
     assert!(
         crap_findings(&full_json).is_empty(),
         "a tested function must not fail CRAP: {}",
@@ -77,7 +74,7 @@ fn health_production_estimates_crap_with_the_test_files() {
         project.path(),
         &["--production", "--format", "json", "--quiet", "--no-cache"],
     );
-    let production_json = parse_json(&production);
+    let production_json = parse_analysis(&production);
     assert!(
         crap_findings(&production_json).is_empty(),
         "production mode must still credit the test file in the CRAP estimate: {}",
@@ -106,17 +103,17 @@ fn health_production_coverage_gaps_credit_the_test_files() {
             "--no-cache",
         ],
     );
-    let json = parse_json(&output);
+    let json = parse_analysis(&output);
     let summary = &json["coverage_gaps"]["summary"];
-    let untested_files: Vec<&str> = json["coverage_gaps"]["files"]
-        .as_array()
-        .map(|files| {
-            files
-                .iter()
-                .filter_map(|file| file["path"].as_str())
-                .collect()
-        })
-        .unwrap_or_default();
+    let untested_files: Vec<&str> =
+        json["coverage_gaps"]["files"]
+            .as_array()
+            .map_or_default(|files| {
+                files
+                    .iter()
+                    .filter_map(|file| file["path"].as_str())
+                    .collect()
+            });
     assert_eq!(
         untested_files,
         vec!["src/index.ts"],

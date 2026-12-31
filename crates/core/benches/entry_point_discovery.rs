@@ -179,7 +179,11 @@ fn plugin_result_with_patterns(
                 exclude_globs: Vec::new(),
                 exclude_regexes: Vec::new(),
                 exclude_segment_regexes: Vec::new(),
+                required_globs: Vec::new(),
                 parent_relative: false,
+                package_relative: false,
+                fixture_like: false,
+                default_name: None,
             };
             (rule, format!("bench-plugin-{index}"))
         })
@@ -198,6 +202,7 @@ fn plugin_glob_discovery(
         plugin_result,
         &fixture.config,
         &fixture.files,
+        &[],
     )
     .len()
 }

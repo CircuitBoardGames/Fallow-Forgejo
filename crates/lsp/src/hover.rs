@@ -3,8 +3,8 @@ use std::path::Path;
 
 use ls_types::{Hover, HoverContents, MarkupContent, MarkupKind, Position, Range};
 
-use fallow_api::editor_results::SecurityFindingKind;
-use fallow_api::{
+use crate::editor::editor_results::SecurityFindingKind;
+use crate::editor::{
     EditorAnalysisResults as AnalysisResults, EditorDuplicationReport as DuplicationReport,
 };
 
@@ -209,7 +209,7 @@ fn check_security(
 
 /// Build the confidence-first triage markdown body for a security candidate.
 fn security_hover_markdown(
-    finding: &fallow_api::editor_results::SecurityFinding,
+    finding: &crate::editor::editor_results::SecurityFinding,
     file_path: &Path,
 ) -> String {
     let label = security_label(finding);
@@ -264,12 +264,10 @@ fn security_hover_markdown(
 }
 
 /// Kind-appropriate "Next:" guidance line for a security candidate.
-fn security_next_step(finding: &fallow_api::editor_results::SecurityFinding) -> &'static str {
+fn security_next_step(finding: &crate::editor::editor_results::SecurityFinding) -> &'static str {
     match finding.kind {
         SecurityFindingKind::ClientServerLeak => {
-            "Next: check whether the import is type-only, server-only, or behind a build-time \
-             guard; if the value never ships to the client bundle, this candidate is a false \
-             positive."
+            fallow_types::security_next_step::client_server_leak_next_step(finding)
         }
         SecurityFindingKind::TaintedSink if finding.dead_code.is_some() => {
             "Next: verify the dead-code finding and delete the code if safe; otherwise verify \
@@ -315,12 +313,12 @@ fn check_unused_export(
     for (exports, kind_label) in [
         (
             Box::new(unused_exports_iter)
-                as Box<dyn Iterator<Item = &fallow_api::editor_results::UnusedExport>>,
+                as Box<dyn Iterator<Item = &crate::editor::editor_results::UnusedExport>>,
             "Export",
         ),
         (
             Box::new(unused_types_iter)
-                as Box<dyn Iterator<Item = &fallow_api::editor_results::UnusedExport>>,
+                as Box<dyn Iterator<Item = &crate::editor::editor_results::UnusedExport>>,
             "Type export",
         ),
     ] {
@@ -395,7 +393,7 @@ fn check_used_export(
 
 /// Build the reference-count markdown body for a used export, listing up to
 /// ten reference locations and a "... and N more" overflow line.
-fn used_export_hover_markdown(usage: &fallow_api::editor_results::ExportUsage) -> String {
+fn used_export_hover_markdown(usage: &crate::editor::editor_results::ExportUsage) -> String {
     let file_word = if usage.reference_count == 1 {
         "file"
     } else {
@@ -446,26 +444,35 @@ fn check_unused_member(
     let class_iter = results.unused_class_members.iter().map(|f| &f.member);
     let store_iter = results.unused_store_members.iter().map(|f| &f.member);
     let namespace_iter = results.unused_namespace_members.iter().map(|f| &f.member);
+    let protected_iter = results
+        .unused_protected_class_members
+        .iter()
+        .map(|f| &f.member);
     for (members, kind_label) in [
         (
             Box::new(enum_iter)
-                as Box<dyn Iterator<Item = &fallow_api::editor_results::UnusedMember>>,
+                as Box<dyn Iterator<Item = &crate::editor::editor_results::UnusedMember>>,
             "Enum member",
         ),
         (
             Box::new(class_iter)
-                as Box<dyn Iterator<Item = &fallow_api::editor_results::UnusedMember>>,
+                as Box<dyn Iterator<Item = &crate::editor::editor_results::UnusedMember>>,
             "Class member",
         ),
         (
             Box::new(store_iter)
-                as Box<dyn Iterator<Item = &fallow_api::editor_results::UnusedMember>>,
+                as Box<dyn Iterator<Item = &crate::editor::editor_results::UnusedMember>>,
             "Store member",
         ),
         (
             Box::new(namespace_iter)
-                as Box<dyn Iterator<Item = &fallow_api::editor_results::UnusedMember>>,
+                as Box<dyn Iterator<Item = &crate::editor::editor_results::UnusedMember>>,
             "Namespace member",
+        ),
+        (
+            Box::new(protected_iter)
+                as Box<dyn Iterator<Item = &crate::editor::editor_results::UnusedMember>>,
+            "Protected class member",
         ),
     ] {
         for member in members {
@@ -481,7 +488,7 @@ fn check_unused_member(
 }
 
 fn unused_member_hover(
-    member: &fallow_api::editor_results::UnusedMember,
+    member: &crate::editor::editor_results::UnusedMember,
     kind_label: &str,
     file_path: &Path,
     position: Position,
@@ -778,7 +785,7 @@ fn check_unused_server_action(
     })
 }
 
-/// Check if the position is on an unused SvelteKit `load()` return-object key.
+/// Check if the position is on an unused route load or loader return-object key.
 fn check_unused_load_data_key(
     results: &AnalysisResults,
     file_path: &Path,
@@ -795,7 +802,7 @@ fn check_unused_load_data_key(
         };
         anchor_hover(&anchor, file_path, position, mapper, || {
             format!(
-                "**fallow**: load() return key {} is read by no consumer (sibling +page.svelte data.<key> or project-wide page.data.<key>).",
+                "**fallow**: Route data return key {} is read by no consumer (no data.<key>, page.data.<key> or useLoaderData() read).",
                 format_inline_code(&k.key_name),
             )
         })
@@ -921,7 +928,7 @@ fn check_react_component_intel(
 /// the pluralization come from `code_lens`, so the lens title and this line
 /// cannot describe the same component differently; only the empty-state string
 /// is surface-specific.
-fn react_component_summary(intel: &fallow_api::editor_results::ReactComponentIntel) -> String {
+fn react_component_summary(intel: &crate::editor::editor_results::ReactComponentIntel) -> String {
     let mut segments: Vec<String> = Vec::new();
     if intel.render_sites > 0 {
         let parents = pluralize(intel.distinct_parents, "parent");
@@ -1035,8 +1042,8 @@ fn check_duplication(
 /// Build the markdown body for a duplication hover: the block size plus up to
 /// ten other instance locations and a "... and N more" overflow line.
 fn duplication_hover_markdown(
-    group: &fallow_api::editor_duplicates::CloneGroup,
-    instance: &fallow_api::editor_duplicates::CloneInstance,
+    group: &fallow_types::duplication::CloneGroup,
+    instance: &fallow_types::duplication::CloneInstance,
 ) -> String {
     let other_count = group.instances.len() - 1;
     let instance_word = if other_count == 1 {

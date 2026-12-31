@@ -10,10 +10,11 @@ use fallow_types::output_dead_code::{
     UnusedDevDependencyFinding, UnusedEnumMemberFinding, UnusedExportFinding, UnusedFileFinding,
     UnusedLoadDataKeyFinding, UnusedOptionalDependencyFinding, UnusedServerActionFinding,
     UnusedStoreMemberFinding, UnusedSvelteEventFinding, UnusedTypeFinding,
+    WriteOutsideTransactionFinding,
 };
 use fallow_types::results::*;
 
-/// Build an `AnalysisResults` populated with one issue of every type.
+/// Build an `AnalysisResults` populated with one finding of every type.
 ///
 /// Shared across all report format tests for consistency.
 #[expect(
@@ -148,6 +149,7 @@ pub fn sample_results(root: &Path) -> AnalysisResults {
                 package_name: "zod".to_string(),
                 path: root.join("package.json"),
                 line: 8,
+                declared_and_imported_in: Vec::new(),
             },
         ));
     r.test_only_dependencies
@@ -179,6 +181,8 @@ pub fn sample_results(root: &Path) -> AnalysisResults {
             line: 2,
             col: 0,
             via_path: None,
+            reason: fallow_types::results::BoundaryViolationReason::DisallowedZone,
+            public_files: vec![],
         }));
     r.unprovided_injects
         .push(UnprovidedInjectFinding::with_actions(UnprovidedInject {
@@ -188,6 +192,18 @@ pub fn sample_results(root: &Path) -> AnalysisResults {
             line: 5,
             col: 2,
         }));
+    r.writes_outside_transaction
+        .push(WriteOutsideTransactionFinding::with_actions(
+            WriteOutsideTransaction {
+                path: root.join("src/orders.ts"),
+                callee: "prisma.payment.create".to_string(),
+                outer_client: "prisma".to_string(),
+                transaction_client: Some("tx".to_string()),
+                transaction_line: 10,
+                line: 12,
+                col: 10,
+            },
+        ));
     r.unrendered_components
         .push(UnrenderedComponentFinding::with_actions(
             UnrenderedComponent {
@@ -270,12 +286,16 @@ pub fn sample_results(root: &Path) -> AnalysisResults {
         line: 5,
         col: 0,
         origin: SuppressionOrigin::Comment {
-            issue_kind: Some("unused-exports".to_string()),
+            finding_kind: Some("unused-exports".to_string()),
             reason: None,
             is_file_level: false,
+            is_range: false,
             kind_known: false,
         },
         missing_reason: false,
+        next_line_kinds: Vec::new(),
+        next_line_blank: false,
+        evidence: None,
         actions: StaleSuppression::actions_for(false),
         effective_severity: None,
     });

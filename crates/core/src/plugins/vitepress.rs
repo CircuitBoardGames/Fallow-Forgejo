@@ -5,15 +5,20 @@
 //! `optimizeDeps` and `ssr` lists credit packages, and its `resolve.alias`
 //! entries resolve imports.
 
-use super::{Plugin, PluginResult, config_parser};
+use super::{Plugin, PluginResult};
 
 const ENABLERS: &[&str] = &["vitepress"];
 
+/// `vitepress build <dir>` can name any directory as the site. Each theme file
+/// is an entry, because a Markdown page can use a theme component that no
+/// source file imports.
 const ENTRY_PATTERNS: &[&str] = &[
     ".vitepress/theme/index.{ts,js,mts,mjs}",
     ".vitepress/theme/**/*.{vue,ts,js,mts,mjs}",
     "docs/.vitepress/theme/index.{ts,js,mts,mjs}",
     "docs/.vitepress/theme/**/*.{vue,ts,js,mts,mjs}",
+    "**/.vitepress/theme/index.{ts,js,mts,mjs}",
+    "**/.vitepress/theme/**/*.{vue,ts,js,mts,mjs}",
 ];
 
 const CONFIG_PATTERNS: &[&str] = &[
@@ -21,6 +26,8 @@ const CONFIG_PATTERNS: &[&str] = &[
     "docs/.vitepress/config.{ts,js,mts,mjs}",
     ".vitepress/config/index.{ts,js,mts,mjs}",
     "docs/.vitepress/config/index.{ts,js,mts,mjs}",
+    "**/.vitepress/config.{ts,js,mts,mjs}",
+    "**/.vitepress/config/index.{ts,js,mts,mjs}",
 ];
 
 const CONFIG_FILE_EXPORTS: &[(&str, &[&str])] = &[
@@ -28,6 +35,8 @@ const CONFIG_FILE_EXPORTS: &[(&str, &[&str])] = &[
     ("docs/.vitepress/config.{ts,js,mts,mjs}", &["default"]),
     (".vitepress/config/index.{ts,js,mts,mjs}", &["default"]),
     ("docs/.vitepress/config/index.{ts,js,mts,mjs}", &["default"]),
+    ("**/.vitepress/config.{ts,js,mts,mjs}", &["default"]),
+    ("**/.vitepress/config/index.{ts,js,mts,mjs}", &["default"]),
 ];
 
 const TOOLING_DEPENDENCIES: &[&str] = &["vitepress"];
@@ -48,21 +57,18 @@ define_plugin! {
     used_exports: [
         (".vitepress/theme/index.{ts,js,mts,mjs}", THEME_ENTRY_EXPORTS),
         ("docs/.vitepress/theme/index.{ts,js,mts,mjs}", THEME_ENTRY_EXPORTS),
+        ("**/.vitepress/theme/index.{ts,js,mts,mjs}", THEME_ENTRY_EXPORTS),
     ],
-    resolve_config(config_path, source, root) {
+    resolve_config(ast, root) {
         let mut result = PluginResult::default();
-        super::vite::credit_dependency_lists(&mut result, source, config_path, &[VITE_BLOCK]);
-        for (find, replacement) in config_parser::extract_config_path_aliases(
-            source,
-            config_path,
+        super::vite::credit_dependency_lists(&mut result, ast, &[VITE_BLOCK]);
+        super::vite::add_resolve_aliases(
+            &mut result,
+            ast,
             &[VITE_BLOCK, "resolve", "alias"],
-        ) {
-            if let Some(normalized) =
-                config_parser::normalize_config_path(&replacement, config_path, root)
-            {
-                result.path_aliases.push((find, normalized));
-            }
-        }
+            root,
+        );
+        super::style_load_paths::add_style_load_paths(&mut result, ast, root, &[VITE_BLOCK]);
         result
     },
 }
@@ -93,7 +99,7 @@ mod tests {
     fn resolve(source: &str) -> PluginResult {
         let root = std::env::temp_dir();
         let config_path = root.join("docs/.vitepress/config.mts");
-        VitePressPlugin.resolve_config(&config_path, source, &root)
+        VitePressPlugin.resolve_fixture(&config_path, source, &root)
     }
 
     #[test]

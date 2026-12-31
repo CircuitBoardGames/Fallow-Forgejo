@@ -79,9 +79,9 @@ fn trim_combined(root: &mut Map<String, Value>, table_cap: Option<usize>) {
         trim_dead_code_body(check);
         group_workspace_diagnostics(check);
     }
-    if let Some(Value::Object(dupes)) = root.get_mut("dupes") {
-        drop_empty_arrays(dupes);
-        group_workspace_diagnostics(dupes);
+    if let Some(Value::Object(duplication)) = root.get_mut("duplication") {
+        drop_empty_arrays(duplication);
+        group_workspace_diagnostics(duplication);
     }
     if let Some(Value::Object(health)) = root.get_mut("health") {
         trim_health_body(health, table_cap);
@@ -116,21 +116,27 @@ fn cap_table(body: &mut Map<String, Value>, table: &str, cap: usize) {
     }
     let omitted = rows.len() - cap;
     rows.truncate(cap);
+    let omitted_key = format!("{table}_omitted");
+    // `--top` can have cut rows before this pass; the count covers both cuts.
+    let earlier = body
+        .shift_remove(&omitted_key)
+        .and_then(|value| value.as_u64())
+        .map_or(0, |count| usize::try_from(count).unwrap_or(usize::MAX));
     let position = body
         .keys()
         .position(|key| key == table)
         .unwrap_or(body.len());
     body.shift_insert(
         position + 1,
-        format!("{table}_omitted"),
-        Value::from(omitted),
+        omitted_key,
+        Value::from(omitted.saturating_add(earlier)),
     );
 }
 
 /// Replace the diagnostics array with one entry per `kind`, in first-seen
 /// order. Each entry is the first diagnostic of its kind plus a `count`, and
 /// `degrades_analysis` is true when any diagnostic of the kind degrades it.
-fn group_workspace_diagnostics(object: &mut Map<String, Value>) {
+pub fn group_workspace_diagnostics(object: &mut Map<String, Value>) {
     let Some(Value::Array(entries)) = object.get_mut("workspace_diagnostics") else {
         return;
     };
@@ -176,7 +182,7 @@ struct FieldTally {
     values: Vec<(String, usize)>,
 }
 
-struct TypeTally {
+pub struct TypeTally {
     action_type: String,
     /// All actions of the type.
     actions: usize,
@@ -194,8 +200,23 @@ fn move_shared_action_text(root: &mut Map<String, Value>) {
     let mut tallies: Vec<TypeTally> = Vec::new();
     for_each_action(root, &mut |action| tally_action(&mut tallies, action));
 
+    let shared = shared_action_text(&tallies);
+    if shared.is_empty() {
+        return;
+    }
+    for_each_action(root, &mut |action| remove_shared_text(action, &shared));
+
+    let meta = root
+        .entry("_meta")
+        .or_insert_with(|| Value::Object(Map::new()));
+    if let Value::Object(meta) = meta {
+        meta.insert("actions".to_string(), Value::Object(shared));
+    }
+}
+
+pub fn shared_action_text(tallies: &[TypeTally]) -> Map<String, Value> {
     let mut shared = Map::new();
-    for tally in &tallies {
+    for tally in tallies {
         let mut fields = Map::new();
         for (field, field_tally) in ACTION_TEXT_FIELDS.iter().zip(&tally.fields) {
             if field_tally.present != tally.actions {
@@ -209,36 +230,27 @@ fn move_shared_action_text(root: &mut Map<String, Value>) {
             shared.insert(tally.action_type.clone(), Value::Object(fields));
         }
     }
-    if shared.is_empty() {
+    shared
+}
+
+pub fn remove_shared_text(action: &mut Map<String, Value>, shared: &Map<String, Value>) {
+    let Some(action_type) = action.get("type").and_then(Value::as_str) else {
         return;
-    }
-
-    for_each_action(root, &mut |action| {
-        let Some(action_type) = action.get("type").and_then(Value::as_str) else {
-            return;
-        };
-        let Some(Value::Object(defaults)) = shared.get(action_type) else {
-            return;
-        };
-        let moved: Vec<String> = defaults
-            .iter()
-            .filter(|(field, text)| action.get(field.as_str()) == Some(*text))
-            .map(|(field, _)| field.clone())
-            .collect();
-        for field in moved {
-            action.shift_remove(&field);
-        }
-    });
-
-    let meta = root
-        .entry("_meta")
-        .or_insert_with(|| Value::Object(Map::new()));
-    if let Value::Object(meta) = meta {
-        meta.insert("actions".to_string(), Value::Object(shared));
+    };
+    let Some(Value::Object(defaults)) = shared.get(action_type) else {
+        return;
+    };
+    let moved: Vec<String> = defaults
+        .iter()
+        .filter(|(field, text)| action.get(field.as_str()) == Some(*text))
+        .map(|(field, _)| field.clone())
+        .collect();
+    for field in moved {
+        action.shift_remove(&field);
     }
 }
 
-fn tally_action(tallies: &mut Vec<TypeTally>, action: &Map<String, Value>) {
+pub fn tally_action(tallies: &mut Vec<TypeTally>, action: &Map<String, Value>) {
     let Some(action_type) = action.get("type").and_then(Value::as_str) else {
         return;
     };
@@ -359,7 +371,7 @@ mod tests {
     #[test]
     fn other_kinds_stay_unchanged() {
         let document = json!({
-            "kind": "dupes",
+            "kind": "duplication",
             "schema_version": 3,
             "clone_groups": [],
             "stats": { "clone_groups": 0 }
@@ -377,8 +389,8 @@ mod tests {
                 "schema_version": 7,
                 "version": "3.0.0",
                 "elapsed_ms": 0,
-                "total_issues": 0,
-                "summary": { "total_issues": 0, "unused_files": 0, "unused_exports": 2 },
+                "total_findings": 0,
+                "summary": { "total_findings": 0, "unused_files": 0, "unused_exports": 2 },
                 "unused_files": [],
                 "unused_exports": [{ "name": "a" }, { "name": "b" }],
                 "entry_points": { "total": 0 }
@@ -393,7 +405,7 @@ mod tests {
                 "schema_version": 7,
                 "version": "3.0.0",
                 "elapsed_ms": 0,
-                "total_issues": 0,
+                "total_findings": 0,
                 "summary": { "unused_exports": 2 },
                 "unused_exports": [{ "name": "a" }, { "name": "b" }],
                 "entry_points": { "total": 0 }
@@ -407,10 +419,10 @@ mod tests {
             json!({
                 "kind": "dead-code-grouped",
                 "schema_version": 7,
-                "total_issues": 1,
+                "total_findings": 1,
                 "groups": [
-                    { "key": "src", "total_issues": 1, "unused_files": [{ "path": "a" }], "unused_exports": [] },
-                    { "key": "lib", "total_issues": 0, "unused_files": [], "unused_exports": [] }
+                    { "key": "src", "total_findings": 1, "unused_files": [{ "path": "a" }], "unused_exports": [] },
+                    { "key": "lib", "total_findings": 0, "unused_files": [], "unused_exports": [] }
                 ]
             }),
             Some(LEAN_TABLE_CAP),
@@ -418,8 +430,8 @@ mod tests {
         assert_eq!(
             document["groups"],
             json!([
-                { "key": "src", "total_issues": 1, "unused_files": [{ "path": "a" }] },
-                { "key": "lib", "total_issues": 0 }
+                { "key": "src", "total_findings": 1, "unused_files": [{ "path": "a" }] },
+                { "key": "lib", "total_findings": 0 }
             ])
         );
     }
@@ -493,6 +505,31 @@ mod tests {
     }
 
     #[test]
+    fn lean_cap_adds_to_the_rows_that_top_cut() {
+        let rows = |count: usize| -> Value {
+            Value::Array((0..count).map(|index| json!({ "row": index })).collect())
+        };
+        let document = lean(
+            json!({
+                "kind": "health",
+                "schema_version": 12,
+                "large_functions": rows(5),
+                "large_functions_omitted": 7,
+                "targets": []
+            }),
+            Some(3),
+        );
+        assert_eq!(document["large_functions"], rows(3));
+        assert_eq!(document["large_functions_omitted"], 9);
+        let keys: Vec<&String> = document.as_object().expect("object").keys().collect();
+        let table = keys.iter().position(|key| *key == "large_functions");
+        let omitted = keys
+            .iter()
+            .position(|key| *key == "large_functions_omitted");
+        assert_eq!(omitted, table.map(|index| index + 1));
+    }
+
+    #[test]
     fn health_tables_stay_whole_without_a_cap() {
         let rows = Value::Array((0..20).map(|index| json!({ "row": index })).collect());
         let document = lean(
@@ -512,11 +549,11 @@ mod tests {
                 "schema_version": 1,
                 "_meta": { "telemetry": { "analysis_run_id": "run_1" } },
                 "check": {
-                    "total_issues": 0,
+                    "total_findings": 0,
                     "summary": { "unused_files": 0, "unused_exports": 0 },
                     "unused_files": []
                 },
-                "dupes": { "clone_groups": [], "stats": { "clone_groups": 0 } },
+                "duplication": { "clone_groups": [], "stats": { "clone_groups": 0 } },
                 "health": { "findings": [], "summary": { "files_analyzed": 0 }, "hotspots": rows },
                 "workspace_diagnostics": [
                     { "path": ".", "kind": "missing", "message": "m" },
@@ -528,9 +565,12 @@ mod tests {
         assert_eq!(document["profile"], "lean");
         assert_eq!(
             document["check"],
-            json!({ "total_issues": 0, "summary": {} })
+            json!({ "total_findings": 0, "summary": {} })
         );
-        assert_eq!(document["dupes"], json!({ "stats": { "clone_groups": 0 } }));
+        assert_eq!(
+            document["duplication"],
+            json!({ "stats": { "clone_groups": 0 } })
+        );
         assert_eq!(
             document["health"]["summary"],
             json!({ "files_analyzed": 0 }),

@@ -1,18 +1,30 @@
+#[path = "watch_baseline.rs"]
+mod baseline;
+#[path = "watch_core.rs"]
+mod core;
+
+use self::core::{Effect, Input, Refresh, Session, WatchCore};
+use crate::report::ReportContextFlags;
+use fallow_config::ResolvedConfigFlags;
+use fallow_engine::programmatic::{
+    AnalysisSession, DeadCodeRetention, SessionDeadCode, run_dead_code,
+};
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
-use colored::Colorize;
+use crate::report::colorize::Colorize;
 use fallow_config::OutputFormat;
 use ignore::Match;
 use notify::{RecommendedWatcher, Watcher};
 use rustc_hash::FxHashSet;
 
+use fallow_engine::resolved_run::{ResolvedRun, Runnable};
+
 use crate::exit_codes::{exit_gate_failed, exit_invalid_input};
 use crate::report;
-use crate::runtime_support::{LoadConfigArgs, load_config};
 
 /// ANSI escape: clear screen + scrollback + move cursor home.
 const CLEAR_SCREEN: &str = "\x1B[2J\x1B[3J\x1B[H";
@@ -20,32 +32,107 @@ const DEBOUNCE_WINDOW: Duration = Duration::from_millis(500);
 const ROOT_POLL_INTERVAL: Duration = Duration::from_secs(1);
 const REATTACH_ERROR_INTERVAL: Duration = Duration::from_secs(5);
 
+fallow_types::flag_set! {
+    /// Flags for [`WatchOptions`].
+    pub(crate) struct WatchFlags {
+        QUIET,
+        CLEAR_SCREEN,
+        EXPLAIN,
+        /// Keep the export and member findings of unused files (`--show-cascade`).
+        SHOW_CASCADE,
+    }
+}
+
 pub struct WatchOptions<'a> {
     pub root: &'a Path,
     pub config_path: &'a Option<PathBuf>,
     pub output: OutputFormat,
     pub json_style: crate::json_style::JsonStyle,
-    pub no_cache: bool,
-    pub threads: usize,
-    pub quiet: bool,
-    pub allow_remote_extends: bool,
-    pub production: bool,
-    pub clear_screen: bool,
-    pub explain: bool,
-    /// Mirror of the global `--include-entry-exports` flag.
-    pub include_entry_exports: bool,
-    /// Keep the export and member findings of unused files (`--show-cascade`).
-    pub show_cascade: bool,
+    /// Flags for this request.
+    pub(crate) flags: WatchFlags,
+    /// Resolve the run of the command line, with the side effects of the
+    /// config load. The first analysis and each config reload call it.
+    pub resolve: &'a dyn Fn() -> Result<ResolvedRun, ExitCode>,
     pub type_aware: Option<bool>,
     pub type_aware_projects: &'a [PathBuf],
     pub type_aware_require: Option<fallow_config::TypeAwareRequire>,
+    pub baseline: Option<&'a Path>,
+    pub no_baseline: bool,
 }
 
-type LoadConfigFn = fn(
-    root: &Path,
-    config_path: &Option<PathBuf>,
-    args: LoadConfigArgs,
-) -> Result<fallow_config::ResolvedConfig, ExitCode>;
+/// The resolved run of a watch cycle, and the dead-code config of the run
+/// with the settings of the command.
+struct WatchConfig {
+    run: ResolvedRun,
+    session: Option<Box<AnalysisSession>>,
+    config: fallow_config::ResolvedConfig,
+    baseline: Option<fallow_engine::baseline::EffectiveBaseline>,
+}
+
+impl WatchConfig {
+    fn event_filter(&self) -> WatchFilter {
+        let mut filter = WatchFilter::new(&self.config);
+        filter.bin_scripts = fallow_engine::discover::declared_bin_script_paths(&self.config)
+            .into_iter()
+            .collect();
+        if let Some(path) = self.run.config_file().value() {
+            insert_selected_path(&mut filter.selected_configs, path);
+        }
+        if let Some(baseline) = &self.baseline {
+            insert_selected_path(&mut filter.selected_configs, &baseline.path);
+        }
+        filter
+    }
+
+    /// The dead-code analysis of the run. The watch run selects only that
+    /// analysis, so the run always executes it.
+    fn runnable(&self) -> Result<Runnable<'_>, ExitCode> {
+        crate::cli_production::dead_code_runnable(&self.run, self.run.settings().output)
+    }
+}
+
+/// Add each path that a file event can report for the selected file: its own
+/// spelling, the entry in its physical parent, and the symlink target.
+fn insert_selected_path(selected: &mut FxHashSet<PathBuf>, path: &Path) {
+    // Resolve relative paths (such as `--baseline saved.json`) against the
+    // current directory so `parent()` is never empty when registering watch
+    // directories.
+    let resolved = if path.is_relative() {
+        std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
+    } else {
+        path.to_path_buf()
+    };
+    selected.insert(resolved.clone());
+    selected.extend(path_in_canonical_parent(&resolved));
+    if let Ok(target) = dunce::canonicalize(&resolved) {
+        selected.insert(target);
+    } else if let Some(parent) = non_empty_parent(&resolved)
+        && let Ok(link) = std::fs::read_link(&resolved)
+    {
+        selected.extend(path_in_canonical_parent(&parent.join(link)));
+    }
+}
+
+/// Return the parent directory of `path`, mapping an empty parent (for a bare
+/// relative filename like `saved.json`) to `.`.
+fn non_empty_parent(path: &Path) -> Option<&Path> {
+    let parent = path.parent()?;
+    if parent.as_os_str().is_empty() {
+        Some(Path::new("."))
+    } else {
+        Some(parent)
+    }
+}
+
+/// Directory watchers report the physical parent and the name of the entry,
+/// even if the entry is a symlink or an editor has temporarily removed it.
+fn path_in_canonical_parent(path: &Path) -> Option<PathBuf> {
+    Some(
+        dunce::canonicalize(non_empty_parent(path)?)
+            .ok()?
+            .join(path.file_name()?),
+    )
+}
 
 fn is_relevant_source(path: &Path) -> bool {
     path.extension()
@@ -54,19 +141,7 @@ fn is_relevant_source(path: &Path) -> bool {
 }
 
 fn is_relevant_config(path: &Path) -> bool {
-    path.file_name()
-        .and_then(|s| s.to_str())
-        .is_some_and(|name| {
-            matches!(
-                name,
-                "package.json"
-                    | ".fallowrc.json"
-                    | ".fallowrc.jsonc"
-                    | "fallow.toml"
-                    | ".fallow.toml"
-                    | "tsconfig.json"
-            )
-        })
+    fallow_config::is_session_input_file(path)
 }
 
 fn has_disallowed_hidden_dir(relative: &Path) -> bool {
@@ -79,9 +154,14 @@ fn has_disallowed_hidden_dir(relative: &Path) -> bool {
     })
 }
 
-fn build_production_glob_set() -> Option<globset::GlobSet> {
+fn build_production_glob_set(user_patterns: &[String]) -> Option<globset::GlobSet> {
     let mut builder = globset::GlobSetBuilder::new();
-    for pattern in fallow_engine::discover::PRODUCTION_EXCLUDE_PATTERNS {
+    let user_patterns = user_patterns.iter().map(String::as_str);
+    for pattern in fallow_engine::discover::PRODUCTION_EXCLUDE_PATTERNS
+        .iter()
+        .copied()
+        .chain(user_patterns)
+    {
         if let Ok(glob) = globset::GlobBuilder::new(pattern)
             .literal_separator(true)
             .build()
@@ -95,7 +175,13 @@ fn build_production_glob_set() -> Option<globset::GlobSet> {
 #[derive(Clone)]
 struct WatchFilter {
     root: PathBuf,
+    selected_configs: FxHashSet<PathBuf>,
+    /// Declared extensionless package `bin` targets. A change to one can add
+    /// it to discovery or remove it, so the filter admits it by path.
+    bin_scripts: FxHashSet<PathBuf>,
+    markdown: fallow_config::MarkdownSources,
     ignore_patterns: fallow_config::IgnorePatternSet,
+    ignore_workspaces: fallow_config::BoundIgnoreWorkspacesSnapshot,
     production_excludes: Option<globset::GlobSet>,
     gitignores: Vec<ignore::gitignore::Gitignore>,
     global_gitignore: ignore::gitignore::Gitignore,
@@ -103,32 +189,82 @@ struct WatchFilter {
 
 impl WatchFilter {
     fn new(config: &fallow_config::ResolvedConfig) -> Self {
-        let (global_gitignore, _) = ignore::gitignore::Gitignore::global();
-        Self::new_with_global_gitignore(config, global_gitignore)
+        Self::new_with_global_gitignore(config, fallow_config::checked_global_gitignore())
     }
 
     fn new_with_global_gitignore(
         config: &fallow_config::ResolvedConfig,
         global_gitignore: ignore::gitignore::Gitignore,
     ) -> Self {
-        let gitignores = build_project_gitignores(config);
+        let ignore_workspaces = fallow_config::refresh_ignore_workspaces_snapshot(config);
+        let gitignores = build_project_gitignores(config, &ignore_workspaces);
+        let mut selected_configs = FxHashSet::default();
+        let canonical_root =
+            dunce::canonicalize(&config.root).unwrap_or_else(|_| config.root.clone());
+        for relative in fallow_config::pnpm_workspace_include_paths(&config.root) {
+            let joined = config.root.join(&relative);
+            selected_configs.insert(joined.clone());
+            selected_configs.insert(canonical_root.join(&relative));
+            selected_configs.extend(path_in_canonical_parent(&joined));
+            if let Ok(target) = dunce::canonicalize(&joined) {
+                selected_configs.insert(target);
+            }
+        }
         Self {
             root: config.root.clone(),
+            selected_configs,
+            bin_scripts: FxHashSet::default(),
+            markdown: config.markdown_sources.clone(),
             ignore_patterns: config.ignore_patterns.clone(),
-            production_excludes: config.production.then(build_production_glob_set).flatten(),
+            ignore_workspaces,
+            production_excludes: config
+                .production()
+                .then(|| build_production_glob_set(&config.production_ignore))
+                .flatten(),
             gitignores,
             global_gitignore,
         }
     }
 
+    fn external_config_dirs(&self) -> FxHashSet<PathBuf> {
+        let canonical_root = dunce::canonicalize(&self.root).unwrap_or_else(|_| self.root.clone());
+        self.selected_configs
+            .iter()
+            .filter_map(|path| non_empty_parent(path))
+            .map(|parent| dunce::canonicalize(parent).unwrap_or_else(|_| parent.to_owned()))
+            .filter(|parent| {
+                !parent.starts_with(&self.root) && !parent.starts_with(&canonical_root)
+            })
+            .collect()
+    }
+
     fn allows(&self, path: &Path) -> bool {
-        if !path.starts_with(&self.root) {
-            return false;
+        if self.selected_configs.contains(path) {
+            return true;
         }
-        let relative = path.strip_prefix(&self.root).unwrap_or(path);
+        let Ok(relative) = path.strip_prefix(&self.root) else {
+            return false;
+        };
+        // Discovery reads `.git/info/exclude`, so a change to it changes the
+        // result, although the file is in a hidden directory.
+        if relative == Path::new(GIT_EXCLUDE) {
+            return true;
+        }
+        // Default external plugins under `.fallow/plugins/` are loaded directly
+        // by config resolution even when `.fallow/` is in `.gitignore`.
+        if relative.starts_with(Path::new(".fallow/plugins"))
+            && fallow_config::is_default_external_plugin_file(path)
+        {
+            return true;
+        }
         // A `!` entry in `ignorePatterns` can add a file in a hidden directory
         // to discovery (issue #2452), so a change to it must trigger a rerun.
         if has_disallowed_hidden_dir(relative) && !self.ignore_patterns.is_lifted(relative) {
+            return false;
+        }
+        if !is_workspace_membership_manifest(relative)
+            && self.ignore_workspaces.is_ignored_relative(relative)
+        {
             return false;
         }
         if self.ignore_patterns.is_match(relative) {
@@ -154,7 +290,10 @@ impl WatchFilter {
                 }
             }
         }
-        is_relevant_source(path) || is_relevant_config(path) || path == self.root.join(".gitignore")
+        is_relevant_source(path)
+            || is_relevant_config(path)
+            || self.bin_scripts.contains(path)
+            || self.markdown.rule(path).is_some()
     }
 
     fn project_gitignore_match(&self, path: &Path, is_dir: bool) -> Option<bool> {
@@ -202,20 +341,28 @@ pub fn benchmark_filter_initialization(
     (filter.gitignores.len(), pattern_count)
 }
 
+fn is_workspace_membership_manifest(relative: &Path) -> bool {
+    matches!(
+        relative.file_name().and_then(|name| name.to_str()),
+        Some("package.json" | "deno.json" | "deno.jsonc" | "pnpm-workspace.yaml")
+    )
+}
+
 fn build_project_gitignores(
     config: &fallow_config::ResolvedConfig,
+    ignore_workspaces: &fallow_config::BoundIgnoreWorkspacesSnapshot,
 ) -> Vec<ignore::gitignore::Gitignore> {
     let root = &config.root;
     let mut gitignores = Vec::new();
 
-    let git_exclude = root.join(".git/info/exclude");
-    if let Some(gitignore) = build_gitignore(root, &git_exclude) {
+    let git_exclude = root.join(GIT_EXCLUDE);
+    if let Some(gitignore) = build_gitignore(root, &git_exclude, root) {
         gitignores.push(gitignore);
     }
 
-    for path in discover_project_gitignores(root, &config.ignore_patterns) {
+    for path in discover_project_gitignores(root, &config.ignore_patterns, ignore_workspaces) {
         if let Some(base) = path.parent()
-            && let Some(gitignore) = build_gitignore(base, &path)
+            && let Some(gitignore) = build_gitignore(base, &path, root)
         {
             gitignores.push(gitignore);
         }
@@ -224,7 +371,10 @@ fn build_project_gitignores(
     gitignores
 }
 
-fn build_gitignore(base: &Path, path: &Path) -> Option<ignore::gitignore::Gitignore> {
+fn build_gitignore(base: &Path, path: &Path, root: &Path) -> Option<ignore::gitignore::Gitignore> {
+    if !fallow_config::readable_ignore_file(path, root) {
+        return None;
+    }
     let mut builder = ignore::gitignore::GitignoreBuilder::new(base);
     let _ = builder.add(path);
     builder.build().ok()
@@ -233,23 +383,36 @@ fn build_gitignore(base: &Path, path: &Path) -> Option<ignore::gitignore::Gitign
 fn discover_project_gitignores(
     root: &Path,
     ignore_patterns: &fallow_config::IgnorePatternSet,
+    ignore_workspaces: &fallow_config::BoundIgnoreWorkspacesSnapshot,
 ) -> Vec<PathBuf> {
     let root = root.to_path_buf();
     let ignore_patterns = ignore_patterns.clone();
+    let ignore_workspaces = ignore_workspaces.clone();
     let filter_root = root.clone();
-    let mut walk_builder = ignore::WalkBuilder::new(&root);
-    walk_builder
-        .hidden(false)
-        .git_ignore(false)
-        .git_global(false)
-        .git_exclude(false)
-        .filter_entry(move |entry| {
+    let sources = fallow_config::IgnoreFileSources {
+        git_ignore: false,
+        git_exclude: false,
+        git_global: false,
+    };
+    let walk_builder = fallow_config::checked_walk_builder(
+        &root,
+        sources,
+        fallow_config::WalkKind::Serial,
+        move |entry| {
             let relative = entry
                 .path()
                 .strip_prefix(&filter_root)
                 .unwrap_or_else(|_| entry.path());
+            let is_dir = entry.file_type().is_some_and(|ft| ft.is_dir());
+            if is_dir && ignore_workspaces.is_prunable_relative(relative) {
+                return false;
+            }
+            if !is_dir && ignore_workspaces.is_ignored_relative(relative) {
+                return false;
+            }
             !has_disallowed_hidden_dir(relative) && !ignore_patterns.is_match(relative)
-        });
+        },
+    );
 
     let mut paths = Vec::new();
     for entry in walk_builder.build().flatten() {
@@ -265,7 +428,24 @@ fn discover_project_gitignores(
     paths
 }
 
+/// The git exclude file, relative to the root.
+const GIT_EXCLUDE: &str = ".git/info/exclude";
+
 fn filter_event_paths(event: notify::Event, filter: &WatchFilter) -> Vec<PathBuf> {
+    // The watcher sends a rescan event without paths after the kernel queue
+    // overflowed and dropped events. Any file can have changed, so report
+    // the root.
+    if event.need_rescan() {
+        return vec![filter.root.clone()];
+    }
+    if let notify::EventKind::Access(access) = event.kind
+        && !matches!(
+            access,
+            notify::event::AccessKind::Close(notify::event::AccessMode::Write)
+        )
+    {
+        return Vec::new();
+    }
     let mut seen = FxHashSet::default();
     let mut paths = Vec::new();
     for path in event.paths {
@@ -279,55 +459,16 @@ fn filter_event_paths(event: notify::Event, filter: &WatchFilter) -> Vec<PathBuf
     paths
 }
 
-#[derive(Debug, Default)]
-struct PathDebouncer {
-    paths: Vec<PathBuf>,
-    seen: FxHashSet<PathBuf>,
-    last_update: Option<Instant>,
-}
-
-impl PathDebouncer {
-    fn push_paths(&mut self, paths: Vec<PathBuf>, now: Instant) {
-        if paths.is_empty() {
-            return;
-        }
-        for path in paths {
-            if self.seen.insert(path.clone()) {
-                self.paths.push(path);
-            }
-        }
-        self.last_update = Some(now);
-    }
-
-    fn drain_ready(&mut self, now: Instant, timeout: Duration) -> Option<Vec<PathBuf>> {
-        if self
-            .last_update
-            .is_some_and(|updated| now.duration_since(updated) >= timeout)
-        {
-            self.last_update = None;
-            self.seen.clear();
-            Some(std::mem::take(&mut self.paths))
-        } else {
-            None
-        }
-    }
-
-    fn clear(&mut self) {
-        self.paths.clear();
-        self.seen.clear();
-        self.last_update = None;
-    }
-}
-
 fn display_changed_paths(paths: Vec<PathBuf>, root: &Path) -> Vec<String> {
     let mut seen = FxHashSet::default();
     let mut display_paths = Vec::with_capacity(paths.len());
     for path in paths {
-        let display = path
-            .strip_prefix(root)
-            .unwrap_or(&path)
-            .display()
-            .to_string();
+        let relative = path.strip_prefix(root).unwrap_or(&path);
+        let display = if relative.as_os_str().is_empty() {
+            ".".to_owned()
+        } else {
+            relative.display().to_string()
+        };
         if seen.insert(display.clone()) {
             display_paths.push(display);
         }
@@ -336,115 +477,180 @@ fn display_changed_paths(paths: Vec<PathBuf>, root: &Path) -> Vec<String> {
 }
 
 fn print_waiting(opts: &WatchOptions<'_>) {
-    if opts.quiet {
+    if opts.flags.contains(WatchFlags::QUIET) {
         return;
     }
-    eprintln!(
+    errln!(
         "\n{}",
         "Watching for changes... (press Ctrl+C to stop)".dimmed()
     );
 }
 
-fn analyze_and_report(config: &fallow_config::ResolvedConfig, opts: &WatchOptions<'_>) -> ExitCode {
+fn prepare_session(
+    watch: &mut WatchConfig,
+    mode: Session,
+) -> Result<Box<AnalysisSession>, ExitCode> {
+    if mode == Session::Reuse
+        && let Some(mut session) = watch.session.take()
+    {
+        session.refresh_discovery();
+        return Ok(session);
+    }
+    crate::cli_production::open_session(watch.runnable()?, &watch.config)
+        .map(Box::new)
+        .map_err(|error| {
+            errln!("Analysis error: {error}");
+            exit_invalid_input()
+        })
+}
+
+fn analyze_and_report(watch: &mut WatchConfig, opts: &WatchOptions<'_>, mode: Session) -> ExitCode {
     let start = Instant::now();
-    let session =
-        match fallow_engine::session::AnalysisSession::from_resolved_config(config.clone()) {
-            Ok(session) => session,
-            Err(e) => {
-                eprintln!("Analysis error: {e}");
-                return exit_invalid_input();
-            }
-        };
-    let mut analysis =
-        match session.analyze_dead_code_with_artifacts(false, config.type_aware.enabled) {
-            Ok(analysis) => analysis,
-            Err(e) => {
-                eprintln!("Analysis error: {e}");
-                return exit_invalid_input();
-            }
-        };
-    let type_aware = if config.type_aware.enabled {
-        let projects = config
-            .type_aware
-            .projects
-            .iter()
-            .map(PathBuf::from)
-            .collect::<Vec<_>>();
-        let entry_points = analysis.graph.as_ref().map_or_else(Vec::new, |graph| {
-            fallow_engine::project_analysis::public_api_entry_paths_for_graph(
-                graph,
-                config,
-                session.workspaces(),
-            )
-        });
-        match fallow_api::refine_type_aware_results_with_config(
-            config,
-            &mut analysis.results,
-            &projects,
-            &entry_points,
-            config.rules.unused_exports != fallow_config::Severity::Off
-                || config.rules.unused_types != fallow_config::Severity::Off
-                || config.rules.unused_class_members != fallow_config::Severity::Off,
-            config.rules.private_type_leaks != fallow_config::Severity::Off,
-            false,
-        ) {
-            Ok(outcome) => outcome.map(|outcome| outcome.type_aware.meta),
-            Err(error) => {
-                if config.type_aware.require == fallow_config::TypeAwareRequire::Complete {
-                    eprintln!("Type-aware analysis failed: {error}");
-                    return exit_invalid_input();
-                }
-                let message =
-                    crate::type_aware_degrade::degraded_message(&config.root, &error.to_string());
-                eprintln!("Warning: {message}");
-                Some(crate::type_aware_degrade::degraded_meta(
-                    message,
-                    config.type_aware.require,
-                ))
-            }
-        }
-    } else {
-        None
+    let session: &AnalysisSession = match prepare_session(watch, mode) {
+        Ok(session) => watch.session.insert(session),
+        Err(code) => return code,
     };
-    let results = analysis.results;
+    let config = &watch.config;
+    let mut analysis = match run_dead_code(SessionDeadCode {
+        session,
+        retention: DeadCodeRetention::findings(config.type_aware.enabled),
+    }) {
+        Ok(analysis) => analysis,
+        Err(e) => {
+            errln!("Analysis error: {e}");
+            return exit_invalid_input();
+        }
+    };
+    session.flush_parse_cache();
+    let type_aware = match refine_watch_type_aware(
+        config,
+        session,
+        &mut analysis.results,
+        analysis.graph.as_ref(),
+    ) {
+        Ok(meta) => meta,
+        Err(code) => return code,
+    };
+    let mut results = analysis.results;
+    let baseline_ctx = baseline::WatchBaselineContext {
+        config,
+        config_path: opts.config_path.as_deref(),
+        type_aware: type_aware.as_ref(),
+        quiet: opts.flags.contains(WatchFlags::QUIET),
+    };
+    let loaded_baseline = match baseline::apply_optional_watch_baseline(
+        &mut results,
+        watch.baseline.as_ref(),
+        &baseline_ctx,
+    ) {
+        Ok(loaded) => loaded,
+        Err(code) => return code,
+    };
+    let baseline_matched = loaded_baseline
+        .as_ref()
+        .map(|loaded| (loaded.staleness.entries, loaded.staleness.matched));
     // Note find-state for telemetry (issue #1650 follow-up): watch emits a
     // `code_quality_review` workflow event at process exit, so each analysis
     // cycle records its find-state (the accumulator is sticky across cycles).
-    crate::telemetry::note_result_count(results.total_issues());
+    crate::run_facts::observe(|facts| facts.note_result_count(results.total_findings()));
     let elapsed = start.elapsed();
     let ctx = report::ReportContext {
         package_baselines: &[],
         root: &config.root,
         rules: &config.rules,
-        workspace_diagnostics: &[],
+        workspace_diagnostics: &watch_workspace_diagnostics(session, config),
         elapsed,
-        quiet: opts.quiet,
-        explain: opts.explain,
+        flags: fallow_types::flag_set!(ReportContextFlags {
+            QUIET: opts.flags.contains(WatchFlags::QUIET),
+            EXPLAIN: opts.flags.contains(WatchFlags::EXPLAIN),
+            SUMMARY_HEADING: true,
+            SHOW_EXPLAIN_TIP: true,
+            CONFIG_FIXABLE: crate::fix::is_config_fixable(&config.root, opts.config_path.as_ref()),
+            PRODUCTION: config.production(),
+            INCLUDE_FRAGMENTS: true,
+        }),
         type_aware: type_aware.as_ref(),
         type_aware_scope: None,
         group_by: None,
         top: None,
-        summary: false,
-        summary_heading: true,
-        show_explain_tip: true,
-        baseline_matched: None,
-        baseline_staleness: None,
+        baseline_matched,
+        baseline_staleness: loaded_baseline.as_ref().map(|loaded| loaded.to_envelope(0)),
         finding_id_query: None,
         // `watch` is the interactive loop; it arms no CI gate.
         gate_outcomes: None,
-        config_fixable: crate::fix::is_config_fixable(&config.root, opts.config_path.as_ref()),
         failed_parse_files: 0,
-        skip_score_and_trend: false,
-        css_requested: false,
         json_style: opts.json_style,
-        include_fragments: true,
         architecture_layout: report::ArchitectureLayout::Embedded,
     };
     let report_code = report::print_results(&results, &ctx, config.output, None);
     if report_code != ExitCode::SUCCESS {
-        eprintln!("Warning: report output failed");
+        errln!("Warning: report output failed");
     }
     watch_type_aware_exit_code(config, type_aware.as_ref())
+}
+
+fn refine_watch_type_aware(
+    config: &fallow_config::ResolvedConfig,
+    session: &AnalysisSession,
+    results: &mut fallow_types::results::AnalysisResults,
+    graph: Option<&fallow_engine::module_graph::RetainedModuleGraph>,
+) -> Result<Option<fallow_types::envelope::TypeAwareMeta>, ExitCode> {
+    if !config.type_aware.enabled {
+        return Ok(None);
+    }
+    let projects: Vec<PathBuf> = config
+        .type_aware
+        .projects
+        .iter()
+        .map(PathBuf::from)
+        .collect();
+    let entry_points = graph.map_or_else(Vec::new, |graph| {
+        fallow_engine::programmatic::public_api_entry_paths_for_graph(
+            graph,
+            config,
+            session.workspaces(),
+        )
+    });
+    match fallow_type_aware::refine_type_aware_results_with_config(
+        config,
+        results,
+        &projects,
+        &entry_points,
+        fallow_config::any_symbol_use_rule_active(&config.rules),
+        config.rules.private_type_leaks != fallow_config::Severity::Off,
+        false,
+    ) {
+        Ok(outcome) => Ok(outcome.map(|outcome| outcome.type_aware.meta)),
+        Err(error) => {
+            if config.type_aware.require == fallow_config::TypeAwareRequire::Complete {
+                errln!("Type-aware analysis failed: {error}");
+                return Err(exit_invalid_input());
+            }
+            let message = crate::type_aware_degrade::degraded_message(
+                &config.root,
+                &error.to_string(),
+                false,
+            );
+            errln!("Warning: {message}");
+            Ok(Some(crate::type_aware_degrade::degraded_meta(
+                message,
+                config.type_aware.require,
+            )))
+        }
+    }
+}
+
+/// The `workspace_diagnostics[]` of a watch frame: the same list as a
+/// one-shot `dead-code` run. Watch has no rule filter, so it reports
+/// dependency findings.
+fn watch_workspace_diagnostics(
+    session: &AnalysisSession,
+    config: &fallow_config::ResolvedConfig,
+) -> Vec<fallow_config::WorkspaceDiagnostic> {
+    fallow_types::workspace::merge_workspace_diagnostics(
+        session.current_workspace_diagnostics(),
+        fallow_engine::dead_code::config_pattern_diagnostics(config, true),
+    )
 }
 
 /// Exit 1 when the watch cycle required complete semantic analysis and did not
@@ -456,7 +662,8 @@ fn watch_type_aware_exit_code(
     config: &fallow_config::ResolvedConfig,
     type_aware: Option<&fallow_types::envelope::TypeAwareMeta>,
 ) -> ExitCode {
-    if config.type_aware.require == fallow_config::TypeAwareRequire::Complete
+    if !crate::gates::report_only()
+        && config.type_aware.require == fallow_config::TypeAwareRequire::Complete
         && type_aware
             .and_then(|meta| meta.identity.as_ref())
             .is_some_and(|identity| {
@@ -469,47 +676,15 @@ fn watch_type_aware_exit_code(
     }
 }
 
-fn reload_config_or_keep_previous(
-    config: &mut fallow_config::ResolvedConfig,
-    opts: &WatchOptions<'_>,
-    load: LoadConfigFn,
-) {
-    match load(
-        opts.root,
-        opts.config_path,
-        LoadConfigArgs {
-            output: opts.output,
-            no_cache: opts.no_cache,
-            threads: opts.threads,
-            production: opts.production,
-            quiet: opts.quiet,
-            allow_remote_extends: opts.allow_remote_extends,
-        },
-    ) {
-        Ok(mut reloaded) => {
-            if opts.include_entry_exports {
-                reloaded.force_include_entry_exports();
-            }
-            if opts.show_cascade {
-                reloaded.show_cascade = true;
-            }
-            *config = reloaded;
-        }
-        Err(_) => {
-            eprintln!("Warning: failed to reload config, using previous configuration");
-        }
-    }
-}
-
 pub fn run_watch(opts: &WatchOptions<'_>) -> ExitCode {
     let _ = crate::signal::install_handlers();
     let _graceful = crate::signal::GracefulModeGuard::new();
 
-    let config = match load_watch_config(opts) {
+    let mut config = match load_watch_config(opts) {
         Ok(config) => config,
         Err(code) => return code,
     };
-    if let Err(code) = run_initial_watch_analysis(&config, opts) {
+    if let Err(code) = run_initial_watch_analysis(&mut config, opts) {
         return code;
     }
 
@@ -521,10 +696,10 @@ pub fn run_watch(opts: &WatchOptions<'_>) -> ExitCode {
 }
 
 fn run_initial_watch_analysis(
-    config: &fallow_config::ResolvedConfig,
+    config: &mut WatchConfig,
     opts: &WatchOptions<'_>,
 ) -> Result<(), ExitCode> {
-    let initial_status = analyze_and_report(config, opts);
+    let initial_status = analyze_and_report(config, opts, Session::Fresh);
     if initial_status != ExitCode::SUCCESS {
         return Err(initial_status);
     }
@@ -533,28 +708,38 @@ fn run_initial_watch_analysis(
 }
 
 struct WatchLoopState {
-    config: fallow_config::ResolvedConfig,
+    config: WatchConfig,
     filter: Arc<Mutex<WatchFilter>>,
-    watcher: Option<RecommendedWatcher>,
+    watcher: Option<ProjectWatcher>,
     tx: mpsc::Sender<WatchEvent>,
     rx: mpsc::Receiver<WatchEvent>,
-    debouncer: PathDebouncer,
-    detached: bool,
+    core: WatchCore,
     next_root_check: Instant,
     last_reattach_error: Option<Instant>,
+    /// The real path of the root at the start of the watch.
+    canonical_root: PathBuf,
 }
 
 impl WatchLoopState {
-    fn new(
-        opts: &WatchOptions<'_>,
-        config: fallow_config::ResolvedConfig,
-    ) -> Result<Self, ExitCode> {
+    fn new(opts: &WatchOptions<'_>, config: WatchConfig) -> Result<Self, ExitCode> {
+        let canonical_root = match dunce::canonicalize(opts.root) {
+            Ok(root) => root,
+            Err(e) => {
+                errln!(
+                    "Failed to resolve watch root '{}': {e}",
+                    opts.root.display()
+                );
+                return Err(exit_invalid_input());
+            }
+        };
         let (tx, rx) = mpsc::channel();
-        let filter = Arc::new(Mutex::new(WatchFilter::new(&config)));
-        let watcher = match create_watcher(opts.root, Arc::clone(&filter), tx.clone()) {
+        let initial = config.event_filter();
+        let dirs = initial.external_config_dirs();
+        let filter = Arc::new(Mutex::new(initial));
+        let watcher = match create_watcher(opts.root, Arc::clone(&filter), tx.clone(), dirs) {
             Ok(watcher) => Some(watcher),
             Err(e) => {
-                eprintln!("Failed to create file watcher: {e}");
+                errln!("Failed to create file watcher: {e}");
                 return Err(exit_invalid_input());
             }
         };
@@ -565,161 +750,254 @@ impl WatchLoopState {
             watcher,
             tx,
             rx,
-            debouncer: PathDebouncer::default(),
-            detached: false,
+            core: WatchCore::default(),
             next_root_check: Instant::now() + ROOT_POLL_INTERVAL,
             last_reattach_error: None,
+            canonical_root,
         })
     }
 }
 
 fn run_watch_loop(opts: &WatchOptions<'_>, state: &mut WatchLoopState) -> ExitCode {
+    use mpsc::RecvTimeoutError;
     loop {
         if crate::signal::is_shutting_down() {
-            eprintln!("Watch stopped.");
+            errln!("Watch stopped.");
             return ExitCode::SUCCESS;
         }
 
-        let now = Instant::now();
-        if now >= state.next_root_check {
-            state.next_root_check = now + ROOT_POLL_INTERVAL;
-            handle_root_lifecycle(
-                opts,
-                RootLifecycleState {
-                    config: &mut state.config,
-                    filter: &state.filter,
-                    watcher: &mut state.watcher,
-                    tx: &state.tx,
-                    debouncer: &mut state.debouncer,
-                    detached: &mut state.detached,
-                    last_reattach_error: &mut state.last_reattach_error,
-                },
-            );
-        }
-
-        match receive_watch_event(&state.rx, &mut state.debouncer, state.detached) {
-            WatchPoll::Continue => continue,
-            WatchPoll::Disconnected => {
-                eprintln!("Channel error: notify sender disconnected");
+        match state.rx.recv_timeout(Duration::from_millis(200)) {
+            Ok(Ok(paths)) => state.handle(opts, Instant::now(), Input::Paths(paths)),
+            Ok(Err(e)) => errln!("Watch error: {e:?}"),
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => {
+                errln!("Channel error: notify sender disconnected");
                 return exit_invalid_input();
             }
-            WatchPoll::Idle => {}
         }
 
-        if !state.detached {
-            run_ready_reanalysis(&mut state.config, opts, &mut state.debouncer);
-        }
-    }
-}
-
-/// Outcome of polling the watch channel for one debounce window.
-enum WatchPoll {
-    /// Skip the rest of this loop iteration (event arrived while detached).
-    Continue,
-    /// The notify sender hung up; the caller should exit.
-    Disconnected,
-    /// Nothing actionable; fall through to the debounce drain.
-    Idle,
-}
-
-/// Poll the watch channel for up to 200ms, pushing any allowed paths into the
-/// debouncer. Mirrors the original inline recv handling.
-fn receive_watch_event(
-    rx: &std::sync::mpsc::Receiver<WatchEvent>,
-    debouncer: &mut PathDebouncer,
-    detached: bool,
-) -> WatchPoll {
-    use std::sync::mpsc::RecvTimeoutError;
-
-    match rx.recv_timeout(Duration::from_millis(200)) {
-        Ok(Ok(paths)) => {
-            if detached {
-                return WatchPoll::Continue;
+        let now = Instant::now();
+        if now >= state.next_root_check || state.core.ready(now) {
+            state.next_root_check = now + ROOT_POLL_INTERVAL;
+            if let Err(code) = state.check_root(opts, now) {
+                return code;
             }
-            debouncer.push_paths(paths, Instant::now());
-            WatchPoll::Idle
         }
-        Ok(Err(e)) => {
-            eprintln!("Watch error: {e:?}");
-            WatchPoll::Idle
-        }
-        Err(RecvTimeoutError::Timeout) => WatchPoll::Idle,
-        Err(RecvTimeoutError::Disconnected) => WatchPoll::Disconnected,
     }
 }
 
-/// Load the watch config, applying the `--include-entry-exports` override.
-fn load_watch_config(opts: &WatchOptions<'_>) -> Result<fallow_config::ResolvedConfig, ExitCode> {
-    let mut config = load_config(
-        opts.root,
-        opts.config_path,
-        LoadConfigArgs {
-            output: opts.output,
-            no_cache: opts.no_cache,
-            threads: opts.threads,
-            production: opts.production,
-            quiet: opts.quiet,
-            allow_remote_extends: opts.allow_remote_extends,
-        },
-    )?;
-    if opts.include_entry_exports {
-        config.force_include_entry_exports();
+impl WatchLoopState {
+    fn check_root(&mut self, opts: &WatchOptions<'_>, now: Instant) -> Result<(), ExitCode> {
+        let input = match require_unmoved_root(opts.root, &self.canonical_root)? {
+            RootPresence::Absent => Input::Absent,
+            RootPresence::Present => Input::Present {
+                sources_changed: self.core.ready(now) && self.config_inputs_changed(),
+            },
+        };
+        self.handle(opts, now, input);
+        Ok(())
     }
-    if opts.show_cascade {
-        config.show_cascade = true;
+
+    fn config_inputs_changed(&self) -> bool {
+        // A rescan reports the root. Both the root and a selected config can
+        // have a source extension, and a symlink can change without a byte edit.
+        if self.core.contains(&self.canonical_root) || self.config.run.sources_changed() {
+            return true;
+        }
+        let filter = self
+            .filter
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        filter
+            .selected_configs
+            .iter()
+            .any(|path| self.core.contains(path))
+    }
+
+    fn handle(&mut self, opts: &WatchOptions<'_>, now: Instant, input: Input) {
+        let mut effects = std::collections::VecDeque::from(self.core.step(now, input));
+        while let Some(effect) = effects.pop_front() {
+            match effect {
+                Effect::Detach => {
+                    self.watcher.take();
+                    self.config.session = None;
+                    if !opts.flags.contains(WatchFlags::QUIET) {
+                        errln!("Watch root disappeared; waiting for it to reappear...");
+                    }
+                }
+                Effect::Changed(paths) => print_changes(opts, paths),
+                Effect::Refresh => {
+                    let result = self.refresh(opts, now);
+                    effects.extend(self.core.step(now, Input::Refreshed(result)));
+                }
+                Effect::Analyze(session) => {
+                    if analyze_and_report(&mut self.config, opts, session) != ExitCode::SUCCESS {
+                        errln!("Watch analysis failed; continuing to watch for changes");
+                    }
+                    print_waiting(opts);
+                }
+            }
+        }
+    }
+
+    fn refresh(&mut self, opts: &WatchOptions<'_>, now: Instant) -> Refresh {
+        let candidate = load_watch_config(opts)
+            .inspect_err(|_| {
+                errln!("Warning: failed to reload config, using previous configuration");
+            })
+            .ok();
+        // Keep the active config until every directory of the new filter is watched.
+        if let Err(err) = refresh_watcher(
+            opts.root,
+            candidate.as_ref().unwrap_or(&self.config),
+            &self.filter,
+            &self.tx,
+            &mut self.watcher,
+        ) {
+            if !self.core.detached {
+                errln!("Failed to update watched config directories: {err}");
+            } else if self
+                .last_reattach_error
+                .is_none_or(|last| now.duration_since(last) >= REATTACH_ERROR_INTERVAL)
+            {
+                if !opts.flags.contains(WatchFlags::QUIET) {
+                    errln!("Failed to re-attach watch root: {err}");
+                }
+                self.last_reattach_error = Some(now);
+            }
+            return Refresh::Failed;
+        }
+        self.last_reattach_error = None;
+        if self.core.detached && !opts.flags.contains(WatchFlags::QUIET) {
+            errln!("Watch root re-attached; running analysis...");
+        }
+        if let Some(config) = candidate {
+            self.config = config;
+            Refresh::Installed
+        } else {
+            Refresh::PreviousConfig
+        }
+    }
+}
+
+fn print_changes(opts: &WatchOptions<'_>, paths: Vec<PathBuf>) {
+    if opts.flags.contains(WatchFlags::CLEAR_SCREEN) && std::io::stderr().is_terminal() {
+        errprint!("{CLEAR_SCREEN}");
+    }
+    for path in display_changed_paths(paths, opts.root) {
+        errln!("{} {path}", "Changed:".dimmed());
+    }
+    errln!();
+}
+
+/// Resolve the run of the watch command, and apply the `--show-cascade` and
+/// type-aware settings to its dead-code config.
+fn load_watch_config(opts: &WatchOptions<'_>) -> Result<WatchConfig, ExitCode> {
+    let run = (opts.resolve)()?;
+    let Some(runnable) =
+        crate::cli_production::runnable(&run, fallow_config::PlannedAnalysis::DeadCode)
+    else {
+        return Err(crate::error::emit_input_error(
+            "the run skips the dead-code analysis",
+            opts.output,
+        ));
+    };
+    let mut config = runnable.config().clone();
+    if opts.flags.contains(WatchFlags::SHOW_CASCADE) {
+        config.runtime = config.runtime.with(ResolvedConfigFlags::SHOW_CASCADE);
     }
     crate::check::apply_type_aware_overrides_from(
+        Some(&run),
         opts.output,
-        opts.type_aware,
-        None,
-        opts.type_aware_projects,
-        opts.type_aware_require,
+        &crate::check::TypeAwareRequest {
+            enabled: opts.type_aware,
+            config_override: None,
+            projects: opts.type_aware_projects,
+            require: opts.type_aware_require,
+            finding_filters_active: false,
+        },
         &mut config,
     )?;
-    Ok(config)
+    let baseline = baseline::resolve_watch_baseline(
+        opts.root,
+        &run.config().baselines,
+        opts.baseline,
+        opts.no_baseline,
+        opts.output,
+    )?;
+    Ok(WatchConfig {
+        run,
+        config,
+        session: None,
+        baseline,
+    })
 }
 
-/// Drain the debouncer; if a non-empty batch is ready, reload config and
-/// re-run the analysis. No-op when no batch is ready or all paths dedupe away.
-fn run_ready_reanalysis(
-    config: &mut fallow_config::ResolvedConfig,
-    opts: &WatchOptions<'_>,
-    debouncer: &mut PathDebouncer,
-) {
-    let Some(paths) = debouncer.drain_ready(Instant::now(), DEBOUNCE_WINDOW) else {
-        return;
-    };
-    let changed = display_changed_paths(paths, opts.root);
-    if changed.is_empty() {
-        return;
-    }
+/// Whether the watch root exists.
+#[derive(Debug, PartialEq, Eq)]
+enum RootPresence {
+    Present,
+    Absent,
+}
 
-    if opts.clear_screen && std::io::stderr().is_terminal() {
-        eprint!("{CLEAR_SCREEN}");
+/// Check that the root still resolves to its real path at the start of the
+/// watch. A branch switch can replace the root, or a directory above it,
+/// with a link. The watch would then analyze the link target and write its
+/// cache there, so the watch stops instead.
+///
+/// # Errors
+///
+/// Prints the reason and returns the exit code for invalid input when the
+/// root resolves to another path.
+fn require_unmoved_root(root: &Path, canonical_root: &Path) -> Result<RootPresence, ExitCode> {
+    if root.metadata().is_err() {
+        return Ok(RootPresence::Absent);
     }
-
-    for path in &changed {
-        eprintln!("{} {path}", "Changed:".dimmed());
+    match dunce::canonicalize(root) {
+        Ok(resolved) if resolved == canonical_root => Ok(RootPresence::Present),
+        Ok(resolved) => {
+            errln!(
+                "Watch root '{}' now resolves to '{}' instead of '{}'; stopping the watch",
+                root.display(),
+                resolved.display(),
+                canonical_root.display()
+            );
+            Err(exit_invalid_input())
+        }
+        Err(e) => {
+            errln!(
+                "Failed to resolve watch root '{}': {e}; stopping the watch",
+                root.display()
+            );
+            Err(exit_invalid_input())
+        }
     }
-    eprintln!();
-
-    reload_config_or_keep_previous(config, opts, load_config);
-
-    let status = analyze_and_report(config, opts);
-    if status != ExitCode::SUCCESS {
-        eprintln!("Watch analysis failed; continuing to watch for changes");
-    }
-    print_waiting(opts);
 }
 
 type WatchEvent = Result<Vec<PathBuf>, notify::Error>;
+
+struct ProjectWatcher {
+    _watcher: RecommendedWatcher,
+    config_dirs: FxHashSet<PathBuf>,
+}
+
+/// Settings of the project watcher.
+///
+/// The recursive watch does not follow directory links, the same as source
+/// discovery. A followed link can put a tree outside the project under watch,
+/// give the project files a second path, or make the setup walk loop. The
+/// target of a link inside the project is still watched under its real path.
+fn watcher_config() -> notify::Config {
+    notify::Config::default().with_follow_symlinks(false)
+}
 
 fn create_watcher(
     root: &Path,
     filter: Arc<Mutex<WatchFilter>>,
     tx: std::sync::mpsc::Sender<WatchEvent>,
-) -> notify::Result<RecommendedWatcher> {
-    let mut watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+    config_dirs: FxHashSet<PathBuf>,
+) -> notify::Result<ProjectWatcher> {
+    let handler = move |event: notify::Result<notify::Event>| {
         let event = match event {
             Ok(event) => event,
             Err(err) => {
@@ -734,91 +1012,46 @@ fn create_watcher(
         if !paths.is_empty() {
             let _ = tx.send(Ok(paths));
         }
-    })?;
+    };
+    let mut watcher = RecommendedWatcher::new(handler, watcher_config())?;
     watcher.watch(root, notify::RecursiveMode::Recursive)?;
-    Ok(watcher)
+    for parent in &config_dirs {
+        watcher.watch(parent, notify::RecursiveMode::NonRecursive)?;
+    }
+    Ok(ProjectWatcher {
+        _watcher: watcher,
+        config_dirs,
+    })
 }
 
-fn replace_watch_filter(filter: &Arc<Mutex<WatchFilter>>, config: &fallow_config::ResolvedConfig) {
-    if let Ok(mut guard) = filter.lock() {
-        *guard = WatchFilter::new(config);
+fn refresh_watcher(
+    root: &Path,
+    config: &WatchConfig,
+    filter: &Arc<Mutex<WatchFilter>>,
+    tx: &mpsc::Sender<WatchEvent>,
+    watcher: &mut Option<ProjectWatcher>,
+) -> notify::Result<()> {
+    let rebuilt = config.event_filter();
+    let dirs = rebuilt.external_config_dirs();
+    // A replaced symlink can move the config into a different directory.
+    // Attach there before releasing the previous watcher.
+    if watcher
+        .as_ref()
+        .is_none_or(|active| active.config_dirs != dirs)
+    {
+        *watcher = Some(create_watcher(root, Arc::clone(filter), tx.clone(), dirs)?);
     }
-}
-
-struct RootLifecycleState<'a> {
-    config: &'a mut fallow_config::ResolvedConfig,
-    filter: &'a Arc<Mutex<WatchFilter>>,
-    watcher: &'a mut Option<RecommendedWatcher>,
-    tx: &'a std::sync::mpsc::Sender<WatchEvent>,
-    debouncer: &'a mut PathDebouncer,
-    detached: &'a mut bool,
-    last_reattach_error: &'a mut Option<Instant>,
-}
-
-fn handle_root_lifecycle(opts: &WatchOptions<'_>, state: RootLifecycleState<'_>) {
-    let RootLifecycleState {
-        config,
-        filter,
-        watcher,
-        tx,
-        debouncer,
-        detached,
-        last_reattach_error,
-    } = state;
-
-    let root_exists = opts.root.metadata().is_ok();
-    if !root_exists {
-        if !*detached {
-            watcher.take();
-            debouncer.clear();
-            *detached = true;
-            *last_reattach_error = None;
-            if !opts.quiet {
-                eprintln!("Watch root disappeared; waiting for it to reappear...");
-            }
-        }
-        return;
-    }
-
-    if !*detached {
-        return;
-    }
-
-    reload_config_or_keep_previous(config, opts, load_config);
-    replace_watch_filter(filter, config);
-    match create_watcher(opts.root, Arc::clone(filter), tx.clone()) {
-        Ok(new_watcher) => {
-            *watcher = Some(new_watcher);
-            debouncer.clear();
-            *detached = false;
-            *last_reattach_error = None;
-            if !opts.quiet {
-                eprintln!("Watch root re-attached; running analysis...");
-            }
-            let status = analyze_and_report(config, opts);
-            if status != ExitCode::SUCCESS {
-                eprintln!("Watch analysis failed; continuing to watch for changes");
-            }
-            print_waiting(opts);
-        }
-        Err(e) => {
-            let now = Instant::now();
-            if last_reattach_error
-                .is_none_or(|last| now.duration_since(last) >= REATTACH_ERROR_INTERVAL)
-            {
-                if !opts.quiet {
-                    eprintln!("Failed to re-attach watch root: {e}");
-                }
-                *last_reattach_error = Some(now);
-            }
-        }
-    }
+    *filter
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = rebuilt;
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use fallow_config::FallowConfig;
+    use fallow_config::ResolvedConfigFlags;
     use notify::event::EventKind;
 
     #[test]
@@ -830,28 +1063,6 @@ mod tests {
     }
 
     #[test]
-    fn relevant_source_js_extensions() {
-        assert!(is_relevant_source(Path::new("src/index.js")));
-        assert!(is_relevant_source(Path::new("app.jsx")));
-        assert!(is_relevant_source(Path::new("lib/utils.mjs")));
-        assert!(is_relevant_source(Path::new("lib/utils.cjs")));
-    }
-
-    #[test]
-    fn relevant_source_framework_extensions() {
-        assert!(is_relevant_source(Path::new("App.vue")));
-        assert!(is_relevant_source(Path::new("Page.svelte")));
-        assert!(is_relevant_source(Path::new("page.astro")));
-        assert!(is_relevant_source(Path::new("doc.mdx")));
-    }
-
-    #[test]
-    fn relevant_source_style_extensions() {
-        assert!(is_relevant_source(Path::new("styles.css")));
-        assert!(is_relevant_source(Path::new("theme.scss")));
-    }
-
-    #[test]
     fn not_relevant_source() {
         assert!(!is_relevant_source(Path::new("README.md")));
         assert!(!is_relevant_source(Path::new("image.png")));
@@ -859,26 +1070,6 @@ mod tests {
         assert!(!is_relevant_source(Path::new("script.py")));
         assert!(!is_relevant_source(Path::new("Cargo.toml")));
         assert!(!is_relevant_source(Path::new("no_extension")));
-    }
-
-    #[test]
-    fn relevant_config_files() {
-        assert!(is_relevant_config(Path::new("package.json")));
-        assert!(is_relevant_config(Path::new("/project/package.json")));
-        assert!(is_relevant_config(Path::new(".fallowrc.json")));
-        assert!(is_relevant_config(Path::new(".fallowrc.jsonc")));
-        assert!(is_relevant_config(Path::new("fallow.toml")));
-        assert!(is_relevant_config(Path::new(".fallow.toml")));
-        assert!(is_relevant_config(Path::new("tsconfig.json")));
-    }
-
-    #[test]
-    fn not_relevant_config() {
-        assert!(!is_relevant_config(Path::new("eslint.config.js")));
-        assert!(!is_relevant_config(Path::new("jest.config.ts")));
-        assert!(!is_relevant_config(Path::new("package-lock.json")));
-        assert!(!is_relevant_config(Path::new("tsconfig.build.json")));
-        assert!(!is_relevant_config(Path::new("README.md")));
     }
 
     #[test]
@@ -909,6 +1100,47 @@ mod tests {
         ]);
         let paths = filter_event_paths(event, &filter);
         assert_eq!(display_changed_paths(paths, &root), vec!["src/index.ts"]);
+    }
+
+    #[test]
+    fn watch_filter_admits_only_declared_markdown() {
+        let root = PathBuf::from("/project");
+        let mut config = make_config(&root, OutputFormat::Human, 1, false);
+        config.set_markdown_sources(vec![fallow_config::MarkdownRule {
+            root: root.clone(),
+            plugin: "pages",
+            matcher: fallow_config::try_compile_matcher(
+                &fallow_config::compile_path_glob("docs/**/*.md").unwrap(),
+            )
+            .unwrap(),
+            dialect: fallow_types::discover::MarkdownDialect::Mdx,
+        }]);
+        let filter = WatchFilter::new(&config);
+        let event = make_event(&[&root.join("docs/start.md"), &root.join("README.md")]);
+        assert_eq!(
+            filter_event_paths(event, &filter),
+            vec![root.join("docs/start.md")]
+        );
+    }
+
+    #[test]
+    fn watch_filter_admits_a_declared_extensionless_bin_script() {
+        let dir = tempfile::tempdir().expect("temp project");
+        let root = dir.path().to_path_buf();
+        std::fs::write(
+            root.join("package.json"),
+            r#"{ "name": "cli", "bin": { "cli": "./bin/cli" } }"#,
+        )
+        .expect("write package.json");
+        let config = make_config(&root, OutputFormat::Human, 1, false);
+        let mut filter = WatchFilter::new(&config);
+        filter.bin_scripts = fallow_engine::discover::declared_bin_script_paths(&config)
+            .into_iter()
+            .collect();
+        // The script does not exist yet: its creation must trigger a rerun.
+        let event = make_event(&[&root.join("bin/cli"), &root.join("LICENSE")]);
+        let paths = filter_event_paths(event, &filter);
+        assert_eq!(display_changed_paths(paths, &root), vec!["bin/cli"]);
     }
 
     #[test]
@@ -969,6 +1201,34 @@ mod tests {
         assert_eq!(paths, vec![".gitignore"]);
     }
 
+    /// Discovery reads every `.gitignore` below the root and
+    /// `.git/info/exclude`, so a change to one of them changes the result.
+    #[test]
+    fn watch_filter_allows_every_ignore_file_that_discovery_reads() {
+        let root = PathBuf::from("/project");
+        let config = make_config(&root, OutputFormat::Human, 1, false);
+        let filter = WatchFilter::new(&config);
+        let event = make_event(&[
+            Path::new("/project/packages/web/.gitignore"),
+            Path::new("/project/.git/info/exclude"),
+        ]);
+        let paths = display_changed_paths(filter_event_paths(event, &filter), &root);
+        assert_eq!(paths, vec!["packages/web/.gitignore", ".git/info/exclude"]);
+    }
+
+    /// A kernel queue overflow drops events, and the watcher then sends one
+    /// rescan event without paths. The loop must analyze again, or the output
+    /// stays old until the next change.
+    #[test]
+    fn watch_filter_turns_a_rescan_event_into_a_rerun() {
+        let root = PathBuf::from("/project");
+        let config = make_config(&root, OutputFormat::Human, 1, false);
+        let filter = WatchFilter::new(&config);
+        let event = notify::Event::new(EventKind::Other).set_flag(notify::event::Flag::Rescan);
+        let paths = display_changed_paths(filter_event_paths(event, &filter), &root);
+        assert_eq!(paths, vec!["."]);
+    }
+
     #[test]
     fn watch_filter_rejects_user_ignore_patterns() {
         let root = PathBuf::from("/project");
@@ -996,17 +1256,32 @@ mod tests {
         assert!(paths.is_empty());
     }
 
+    #[cfg(unix)]
     #[test]
-    fn watch_filter_rejects_nested_gitignored_paths() {
+    fn watch_filter_skips_ignore_files_that_never_end() {
         let dir = tempfile::tempdir().expect("tempdir");
-        std::fs::create_dir_all(dir.path().join("packages/web")).expect("create package dir");
-        std::fs::write(dir.path().join("packages/web/.gitignore"), "generated/**\n")
-            .expect("write nested gitignore");
-        let config = make_config(dir.path(), OutputFormat::Human, 1, false);
-        let filter = WatchFilter::new(&config);
-        let event = make_event(&[&dir.path().join("packages/web/generated/client.ts")]);
-        let paths = filter_event_paths(event, &filter);
-        assert!(paths.is_empty());
+        let root = dir.path().to_path_buf();
+        std::fs::write(root.join(".gitignore"), "ignored/**\n").expect("write gitignore");
+        std::fs::create_dir_all(root.join("generated")).expect("create generated dir");
+        std::os::unix::fs::symlink("/dev/zero", root.join("generated/.ignore"))
+            .expect("link .ignore to /dev/zero");
+        std::fs::create_dir_all(root.join("packages/web")).expect("create package dir");
+        let status = std::process::Command::new("mkfifo")
+            .arg(root.join("packages/web/.gitignore"))
+            .status()
+            .expect("run mkfifo");
+        assert!(status.success());
+        let config = make_config(&root, OutputFormat::Human, 1, false);
+
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let filter = WatchFilter::new(&config);
+            let _ = sender.send(filter.gitignores.len());
+        });
+        let gitignores = receiver
+            .recv_timeout(std::time::Duration::from_secs(3))
+            .expect("the watch filter must build although ignore files never end");
+        assert_eq!(gitignores, 1, "only the regular root .gitignore is read");
     }
 
     #[test]
@@ -1086,50 +1361,29 @@ mod tests {
     }
 
     #[test]
-    fn display_changed_paths_strips_root_prefix() {
-        let root = PathBuf::from("/project");
-        let paths = display_changed_paths(
-            vec![PathBuf::from("/project/src/deep/nested/file.tsx")],
-            &root,
-        );
-        assert_eq!(paths, vec!["src/deep/nested/file.tsx"]);
-    }
+    fn watch_filter_applies_production_ignore_only_in_production_mode() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = temp.path().to_path_buf();
+        let mut config = make_config(&root, OutputFormat::Human, 1, true);
+        config.production_ignore = vec!["scripts/**".to_string()];
+        let seed = root.join("scripts/seed.ts");
+        let index = root.join("src/index.ts");
 
-    #[test]
-    fn path_debouncer_emits_one_deduplicated_batch_after_quiet_window() {
-        let start = Instant::now();
-        let mut debouncer = PathDebouncer::default();
-        debouncer.push_paths(
-            vec![
-                PathBuf::from("/project/src/index.ts"),
-                PathBuf::from("/project/src/index.ts"),
-            ],
-            start,
-        );
+        let default_filter =
+            WatchFilter::new_with_global_gitignore(&config, ignore::gitignore::Gitignore::empty());
         assert!(
-            debouncer
-                .drain_ready(start + Duration::from_millis(499), DEBOUNCE_WINDOW)
-                .is_none()
+            default_filter.allows(&seed),
+            "the default run watches scripts/"
         );
 
-        let paths = debouncer
-            .drain_ready(start + DEBOUNCE_WINDOW, DEBOUNCE_WINDOW)
-            .expect("ready batch");
-        assert_eq!(paths, vec![PathBuf::from("/project/src/index.ts")]);
-    }
-
-    #[test]
-    fn empty_or_ignored_batches_do_not_extend_debounce_window() {
-        let start = Instant::now();
-        let mut debouncer = PathDebouncer::default();
-        debouncer.push_paths(vec![PathBuf::from("/project/src/index.ts")], start);
-        debouncer.push_paths(Vec::new(), start + Duration::from_millis(400));
-
+        config.runtime = config.runtime.with(ResolvedConfigFlags::PRODUCTION);
+        let production_filter =
+            WatchFilter::new_with_global_gitignore(&config, ignore::gitignore::Gitignore::empty());
         assert!(
-            debouncer
-                .drain_ready(start + DEBOUNCE_WINDOW, DEBOUNCE_WINDOW)
-                .is_some()
+            !production_filter.allows(&seed),
+            "production mode drops scripts/"
         );
+        assert!(production_filter.allows(&index));
     }
 
     #[test]
@@ -1137,46 +1391,79 @@ mod tests {
         let temp = tempfile::tempdir().expect("tempdir");
         let root = temp.path().join("project");
         std::fs::create_dir(&root).expect("create root");
-        let mut config = make_config(&root, OutputFormat::Human, 1, true);
-        let opts = make_watch_options(&root, OutputFormat::Human, 1, true);
-        let filter = Arc::new(Mutex::new(WatchFilter::new(&config)));
-        let (tx, _rx) = std::sync::mpsc::channel();
-        let mut watcher = None;
-        let mut debouncer = PathDebouncer::default();
-        let mut detached = false;
-        let mut last_reattach_error = None;
-
+        let resolve = resolver(&root, &[], &[]);
+        let opts = make_watch_options(&root, &resolve);
+        let mut state = WatchLoopState::new(&opts, load_watch_config(&opts).unwrap()).unwrap();
+        let now = Instant::now();
+        state.handle(&opts, now, Input::Paths(vec![root.join("index.ts")]));
         std::fs::remove_dir(&root).expect("remove root");
-        handle_root_lifecycle(
-            &opts,
-            RootLifecycleState {
-                config: &mut config,
-                filter: &filter,
-                watcher: &mut watcher,
-                tx: &tx,
-                debouncer: &mut debouncer,
-                detached: &mut detached,
-                last_reattach_error: &mut last_reattach_error,
-            },
-        );
-        assert!(detached);
-        assert!(watcher.is_none());
+        state.check_root(&opts, now + DEBOUNCE_WINDOW).unwrap();
+        assert!(state.core.detached);
+        assert!(state.watcher.is_none());
 
         std::fs::create_dir(&root).expect("recreate root");
-        handle_root_lifecycle(
-            &opts,
-            RootLifecycleState {
-                config: &mut config,
-                filter: &filter,
-                watcher: &mut watcher,
-                tx: &tx,
-                debouncer: &mut debouncer,
-                detached: &mut detached,
-                last_reattach_error: &mut last_reattach_error,
-            },
+        state.check_root(&opts, now + ROOT_POLL_INTERVAL).unwrap();
+        assert!(!state.core.detached);
+        assert!(state.watcher.is_some());
+        assert!(state.config.session.is_some());
+    }
+
+    /// A branch switch can remove the watch root and then put a link to
+    /// another directory in its place. The watch must stop, and must not
+    /// load the config of the link target or attach to it again.
+    #[cfg(unix)]
+    #[test]
+    fn root_lifecycle_stops_when_the_root_becomes_a_link_to_another_directory() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = temp.path().join("project");
+        std::fs::create_dir(&root).expect("create root");
+        let elsewhere = temp.path().join("elsewhere");
+        std::fs::create_dir(&elsewhere).expect("create other dir");
+        let resolve = resolver(&root, &[], &[]);
+        let opts = make_watch_options(&root, &resolve);
+        let mut state = WatchLoopState::new(&opts, load_watch_config(&opts).unwrap()).unwrap();
+        std::fs::remove_dir(&root).expect("remove root");
+        state
+            .check_root(&opts, Instant::now())
+            .expect("the root is absent");
+        assert!(state.core.detached);
+        std::os::unix::fs::symlink(&elsewhere, &root).expect("link root");
+        let outcome = state.check_root(&opts, Instant::now());
+
+        assert_eq!(outcome, Err(exit_invalid_input()), "the watch stops");
+        assert!(
+            state.watcher.is_none(),
+            "the watch does not attach to the target"
         );
-        assert!(!detached);
-        assert!(watcher.is_some());
+        assert_eq!(
+            state.config.config.root, state.canonical_root,
+            "the watch does not load the config of the link target"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn require_unmoved_root_refuses_a_root_below_a_replaced_parent() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = temp.path().join("repo").join("packages").join("app");
+        std::fs::create_dir_all(&root).expect("create root");
+        let canonical_root = dunce::canonicalize(&root).expect("canonical root");
+        let elsewhere = temp.path().join("elsewhere");
+        std::fs::create_dir_all(elsewhere.join("app")).expect("create other dir");
+
+        assert_eq!(
+            require_unmoved_root(&root, &canonical_root),
+            Ok(RootPresence::Present)
+        );
+        std::fs::remove_dir_all(temp.path().join("repo").join("packages")).expect("remove");
+        std::os::unix::fs::symlink(&elsewhere, temp.path().join("repo").join("packages"))
+            .expect("link parent");
+        assert!(require_unmoved_root(&root, &canonical_root).is_err());
+        std::fs::remove_file(temp.path().join("repo").join("packages")).expect("unlink");
+        assert_eq!(
+            require_unmoved_root(&root, &canonical_root),
+            Ok(RootPresence::Absent)
+        );
     }
 
     fn make_config(
@@ -1196,12 +1483,14 @@ mod tests {
         ignore_patterns: Vec<String>,
     ) -> fallow_config::ResolvedConfig {
         FallowConfig {
+            shared_state_allowlist: Vec::new(),
             schema: None,
             minimum_version: None,
             extends: vec![],
             entry: vec![],
             support_entry: vec![],
             ignore_patterns,
+            ignore_workspaces: vec![],
             ignore_findings: vec![],
             framework: vec![],
             workspaces: None,
@@ -1213,12 +1502,15 @@ mod tests {
             ignore_catalog_references: vec![],
             ignore_dependency_overrides: vec![],
             ignore_exports_used_in_file: fallow_config::IgnoreExportsUsedInFileConfig::default(),
+            keep_export_tags: fallow_config::KeepExportTags::default(),
             used_class_members: vec![],
             ignore_decorators: vec![],
             unused_component_props: fallow_config::UnusedComponentPropsConfig::default(),
             circular_dependencies: fallow_config::CircularDependenciesConfig::default(),
             effect: fallow_config::EffectConfig::default(),
-            duplicates: fallow_config::DuplicatesConfig::default(),
+            test_only_exports: fallow_config::TestOnlyExportsConfig::default(),
+            low_signal_tests: fallow_config::LowSignalTestsConfig::default(),
+            duplication: fallow_config::DuplicationConfig::default(),
             similar_code: fallow_config::SimilarCodeConfig::default(),
             mutation: fallow_config::MutationConfig::default(),
             health: fallow_config::HealthConfig::default(),
@@ -1228,11 +1520,13 @@ mod tests {
             production: false.into(),
             plugins: vec![],
             rule_packs: vec![],
+            banned_dependencies: fallow_config::BannedDependenciesConfig::default(),
             dynamically_loaded: vec![],
+            contract_consumers: vec![],
             markup_extensions: vec![],
             overrides: vec![],
-            regression: None,
             audit: fallow_config::AuditConfig::default(),
+            baselines: fallow_config::BaselinesConfig::default(),
             codeowners: None,
             public_packages: vec![],
             flags: fallow_config::FlagsConfig::default(),
@@ -1243,94 +1537,415 @@ mod tests {
             include_entry_exports: false,
             show_cascade: false,
             auto_imports: false,
+            credit_merged_namespaces: false,
             fail_on_parse_error: false,
             cache: fallow_config::CacheConfig::default(),
+            paths: fallow_config::ConfigPaths::default(),
+            outside_keys: fallow_config::OutsideKeys::default(),
+            production_sources: fallow_config::ProductionSources::default(),
+            code: None,
         }
         .resolve(root.to_path_buf(), output, threads, false, quiet, None)
     }
 
-    fn make_watch_options(
+    /// A project with `config` as its `.fallowrc.json`.
+    fn watch_project(config: &str) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().expect("project");
+        std::fs::create_dir(dir.path().join(".git")).expect("git marker");
+        std::fs::write(dir.path().join("package.json"), "{}").expect("package.json");
+        std::fs::write(dir.path().join(".fallowrc.json"), config).expect("config");
+        dir
+    }
+
+    /// The resolve step of `fallow watch` with `args` on `root`, through the
+    /// translator of the CLI, with the variables `env`.
+    fn resolver(
         root: &Path,
-        output: OutputFormat,
-        threads: usize,
-        quiet: bool,
-    ) -> WatchOptions<'_> {
+        args: &[&str],
+        env: &[(&str, &str)],
+    ) -> impl Fn() -> Result<ResolvedRun, ExitCode> + use<> {
+        resolver_with_cwd(root, args, env, None)
+    }
+
+    fn resolver_with_cwd(
+        root: &Path,
+        args: &[&str],
+        env: &[(&str, &str)],
+        cwd: Option<&Path>,
+    ) -> impl Fn() -> Result<ResolvedRun, ExitCode> + use<> {
+        use clap::Parser as _;
+        let root_arg = root.display().to_string();
+        let mut argv = vec!["fallow", "watch", "--root", root_arg.as_str()];
+        argv.extend_from_slice(args);
+        let cli = crate::cli_args::Cli::try_parse_from(argv).expect("argv parses");
+        let env = fallow_config::EnvSnapshot::from_pairs(env, cwd);
+        let inputs =
+            crate::run_inputs::command_run_inputs(&cli, env).expect("watch resolves a run");
+        move || fallow_engine::resolved_run::resolve_run(&inputs).map_err(|_| exit_invalid_input())
+    }
+
+    fn make_watch_options<'a>(
+        root: &'a Path,
+        resolve: &'a dyn Fn() -> Result<ResolvedRun, ExitCode>,
+    ) -> WatchOptions<'a> {
         WatchOptions {
             root,
             config_path: &None,
-            output,
+            output: OutputFormat::Json,
             json_style: crate::json_style::JsonStyle::Compact,
-            no_cache: false,
-            threads,
-            quiet,
-            allow_remote_extends: false,
-            production: false,
-            clear_screen: false,
-            explain: false,
-            include_entry_exports: false,
-            show_cascade: false,
+            flags: WatchFlags::QUIET,
+            resolve,
             type_aware: None,
             type_aware_projects: &[],
             type_aware_require: None,
+            baseline: None,
+            no_baseline: false,
         }
     }
 
     #[test]
+    fn watch_accepts_workspace_manifests_and_selected_config() {
+        let dir = watch_project("{}");
+        let root = dunce::canonicalize(dir.path()).unwrap();
+        let manifest = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap())
+            .join("../../tests/fixtures/pnpm-nested-workspace-members/pnpm-workspace.yaml");
+        std::fs::copy(manifest, root.join("pnpm-workspace.yaml")).unwrap();
+        let custom = root.join("ci/settings.json");
+        std::fs::create_dir(root.join("ci")).unwrap();
+        std::fs::write(&custom, "{}").unwrap();
+        let spelled = root.join("ci/../ci/settings.json");
+        let resolve = resolver(&root, &["--config", spelled.to_str().unwrap()], &[]);
+        let opts = make_watch_options(&root, &resolve);
+        let filter = load_watch_config(&opts).unwrap().event_filter();
+        for path in [
+            "pnpm-workspace.yaml",
+            "deno.json",
+            "deno.jsonc",
+            "ci/settings.json",
+        ] {
+            assert!(filter.allows(&root.join(path)), "{path}");
+        }
+        assert!(!filter.allows(&root.join("other/settings.json")));
+        let opened = notify::Event::new(EventKind::Access(notify::event::AccessKind::Open(
+            notify::event::AccessMode::Read,
+        )))
+        .add_path(custom);
+        assert!(filter_event_paths(opened, &filter).is_empty());
+    }
+
+    #[test]
+    fn watch_external_selected_config_receives_atomic_replacement() {
+        let project = watch_project("{}");
+        let root = dunce::canonicalize(project.path()).unwrap();
+        let shared = tempfile::tempdir().unwrap();
+        let parent = dunce::canonicalize(shared.path()).unwrap();
+        let path = parent.join("settings.json");
+        std::fs::write(&path, "{}").unwrap();
+        let resolve = resolver(&root, &["--config", path.to_str().unwrap()], &[]);
+        let selected = Some(path.clone());
+        let mut opts = make_watch_options(&root, &resolve);
+        opts.config_path = &selected;
+        let mut state = WatchLoopState::new(&opts, load_watch_config(&opts).unwrap()).unwrap();
+        let replacement = parent.join("next.json");
+        std::fs::write(&replacement, r#"{"production":true}"#).unwrap();
+        std::fs::rename(replacement, &path).unwrap();
+        assert_config_event(&state, &path);
+        state.refresh(&opts, Instant::now());
+        assert!(state.config.config.production());
+    }
+
+    #[test]
+    fn watch_external_selected_config_recovers_missing_cwd_relative_file() {
+        let project = watch_project("{}");
+        let root = dunce::canonicalize(project.path()).unwrap();
+        let shared = tempfile::tempdir().unwrap();
+        let cwd = dunce::canonicalize(shared.path()).unwrap();
+        let path = cwd.join("settings.json");
+        std::fs::write(&path, "{}").unwrap();
+        let resolve = resolver_with_cwd(&root, &["--config", "settings.json"], &[], Some(&cwd));
+        let selected = Some(PathBuf::from("settings.json"));
+        let mut opts = make_watch_options(&root, &resolve);
+        opts.config_path = &selected;
+        let config = load_watch_config(&opts).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let state = WatchLoopState::new(&opts, config).unwrap();
+        std::fs::write(&path, "{}").unwrap();
+        assert_config_event(&state, &path);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn watch_external_selected_config_tracks_retargeted_symlink() {
+        let project = watch_project("{}");
+        let root = dunce::canonicalize(project.path()).unwrap();
+        let shared = tempfile::tempdir().unwrap();
+        let parent = dunce::canonicalize(shared.path()).unwrap();
+        let first = parent.join("first/settings.json");
+        let second = parent.join("second/settings.json");
+        for path in [&first, &second] {
+            std::fs::create_dir(path.parent().unwrap()).unwrap();
+        }
+        std::fs::write(&first, "{}").unwrap();
+        std::fs::write(&second, r#"{"production":true}"#).unwrap();
+        let links = tempfile::tempdir().unwrap();
+        let physical = dunce::canonicalize(links.path()).unwrap().join("settings");
+        let nested = links.path().join("nested");
+        std::fs::create_dir(&physical).unwrap();
+        std::fs::create_dir(&nested).unwrap();
+        let alias = parent.join("configs");
+        std::os::unix::fs::symlink(nested, &alias).unwrap();
+        let selected = alias.join("../settings/settings.json");
+        std::os::unix::fs::symlink(&first, &selected).unwrap();
+        let resolve = resolver(&root, &["--config", selected.to_str().unwrap()], &[]);
+        let opts = make_watch_options(&root, &resolve);
+        let mut state = WatchLoopState::new(&opts, load_watch_config(&opts).unwrap()).unwrap();
+
+        let next_link = root.join("next-link");
+        std::os::unix::fs::symlink(&second, &next_link).unwrap();
+        std::fs::rename(next_link, &selected).unwrap();
+        assert_config_event(&state, &physical.join("settings.json"));
+        reanalyze(&mut state, &opts, selected);
+        assert!(state.config.config.production());
+
+        let replacement = second.with_extension("tmp");
+        std::fs::write(&replacement, "{}").unwrap();
+        std::fs::rename(replacement, &second).unwrap();
+        assert_config_event(&state, &second);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn watch_external_selected_config_recovers_dangling_symlink_target() {
+        let project = watch_project("{}");
+        let root = dunce::canonicalize(project.path()).unwrap();
+        let shared = tempfile::tempdir().unwrap();
+        let target = dunce::canonicalize(shared.path())
+            .unwrap()
+            .join("settings.json");
+        std::fs::write(&target, "{}").unwrap();
+        let selected = root.join("settings.json");
+        std::os::unix::fs::symlink(&target, &selected).unwrap();
+        let resolve = resolver(&root, &["--config", selected.to_str().unwrap()], &[]);
+        let opts = make_watch_options(&root, &resolve);
+        let config = load_watch_config(&opts).unwrap();
+        std::fs::remove_file(&target).unwrap();
+        let state = WatchLoopState::new(&opts, config).unwrap();
+
+        std::fs::write(&target, r#"{"production":true}"#).unwrap();
+        assert_config_event(&state, &target);
+    }
+
+    fn assert_config_event(state: &WatchLoopState, path: &Path) {
+        let parent = path.parent().unwrap();
+        assert!(
+            state.watcher.as_ref().unwrap().config_dirs.contains(parent),
+            "missing directory subscription for {path:?}",
+        );
+        let event = notify::Event::new(notify::EventKind::Any).add_path(path.to_owned());
+        let paths = filter_event_paths(event, &state.filter.lock().unwrap());
+        assert_eq!(paths, [path]);
+        assert!(
+            !state
+                .filter
+                .lock()
+                .unwrap()
+                .allows(&parent.join("unselected.ts"))
+        );
+    }
+
+    #[test]
     fn reload_config_successfully_replaces_previous_config() {
-        let root = Path::new("/project");
-        let mut config = make_config(root, OutputFormat::Human, 1, false);
-        let opts = make_watch_options(root, OutputFormat::Json, 8, true);
+        let dir = watch_project(r#"{"production":false}"#);
+        let resolve = resolver(dir.path(), &[], &[]);
+        let opts = make_watch_options(dir.path(), &resolve);
+        let mut state = WatchLoopState::new(&opts, load_watch_config(&opts).unwrap()).unwrap();
+        assert!(!state.config.config.production());
 
-        reload_config_or_keep_previous(&mut config, &opts, |_root, _config_path, args| {
-            Ok(make_config(
-                Path::new("/project"),
-                args.output,
-                args.threads,
-                args.quiet,
-            ))
-        });
-
-        assert!(matches!(config.output, OutputFormat::Json));
-        assert_eq!(config.threads, 8);
-        assert!(config.quiet);
+        std::fs::write(dir.path().join(".fallowrc.json"), r#"{"production":true}"#)
+            .expect("config");
+        state.refresh(&opts, Instant::now());
+        assert!(state.config.config.production());
     }
 
     #[test]
     fn reload_config_applies_include_entry_exports_override() {
-        let root = Path::new("/project");
-        let mut config = make_config(root, OutputFormat::Human, 1, false);
-        assert!(!config.include_entry_exports);
-
-        let mut opts = make_watch_options(root, OutputFormat::Json, 8, true);
-        opts.include_entry_exports = true;
-
-        reload_config_or_keep_previous(&mut config, &opts, |_root, _config_path, args| {
-            Ok(make_config(
-                Path::new("/project"),
-                args.output,
-                args.threads,
-                args.quiet,
-            ))
-        });
-
+        let dir = watch_project("{}");
+        let resolve = resolver(dir.path(), &["--include-entry-exports"], &[]);
+        let opts = make_watch_options(dir.path(), &resolve);
+        let mut state = WatchLoopState::new(&opts, load_watch_config(&opts).unwrap()).unwrap();
+        std::fs::write(dir.path().join(".fallowrc.json"), r#"{"production":false}"#)
+            .expect("config");
+        state.refresh(&opts, Instant::now());
         assert!(
-            config.include_entry_exports,
+            state.config.config.include_entry_exports(),
             "CLI flag should OR into reloaded config"
         );
     }
 
     #[test]
+    fn the_watch_config_load_lets_no_production_beat_the_config() {
+        let dir = watch_project(r#"{"production":true}"#);
+        let resolve = resolver(dir.path(), &["--no-production"], &[]);
+        let watch = load_watch_config(&make_watch_options(dir.path(), &resolve)).expect("config");
+        assert!(!watch.config.production());
+    }
+
+    #[test]
+    fn the_watch_config_load_lets_an_off_env_value_beat_the_config() {
+        let dir = watch_project(r#"{"production":true}"#);
+        let resolve = resolver(dir.path(), &[], &[("FALLOW_PRODUCTION", "false")]);
+        let watch = load_watch_config(&make_watch_options(dir.path(), &resolve)).expect("config");
+        assert!(!watch.config.production());
+    }
+
+    fn reanalyze(state: &mut WatchLoopState, opts: &WatchOptions<'_>, path: PathBuf) {
+        let now = Instant::now();
+        state.handle(opts, now, Input::Paths(vec![path]));
+        state
+            .check_root(opts, now + DEBOUNCE_WINDOW)
+            .expect("the root did not move");
+    }
+
+    #[test]
+    fn source_batches_share_a_session_and_rediscover_files() {
+        let project = watch_project("{}");
+        let root = project.path();
+        let resolve = resolver(root, &[], &[]);
+        let opts = make_watch_options(root, &resolve);
+        let mut state = WatchLoopState::new(&opts, load_watch_config(&opts).unwrap()).unwrap();
+        for name in ["first.ts", "second.ts"] {
+            let path = root.join(name);
+            std::fs::write(&path, "export const value = 1;").unwrap();
+            reanalyze(&mut state, &opts, path);
+        }
+        let session = state.config.session.unwrap();
+        assert_eq!(session.files().len(), 2);
+        let counts = session.parse_counts();
+        assert_eq!(
+            counts.modules_parsed + counts.disk_cache_hits + counts.modules_reused,
+            3
+        );
+    }
+
+    #[test]
+    fn failed_refresh_keeps_the_active_config_and_filter() {
+        let project = watch_project("{}");
+        let root = project.path();
+        let resolve = resolver(root, &[], &[]);
+        let opts = make_watch_options(root, &resolve);
+        let mut state = WatchLoopState::new(&opts, load_watch_config(&opts).unwrap()).unwrap();
+
+        let shared = tempfile::tempdir().unwrap();
+        let path = shared.path().join("settings.json");
+        std::fs::write(&path, r#"{"production":true}"#).unwrap();
+        let external = resolver(root, &["--config", path.to_str().unwrap()], &[]);
+        let reload = || {
+            let run = external()?;
+            std::fs::remove_file(&path).unwrap();
+            std::fs::remove_dir(shared.path()).unwrap();
+            Ok(run)
+        };
+        reanalyze(
+            &mut state,
+            &make_watch_options(root, &reload),
+            root.join(".fallowrc.json"),
+        );
+        assert!(
+            !state
+                .filter
+                .lock()
+                .unwrap()
+                .selected_configs
+                .contains(&path)
+        );
+        assert!(!state.config.config.production());
+    }
+
+    #[test]
+    fn reanalysis_after_a_config_change_applies_the_new_ignore_patterns_to_the_filter() {
+        let dir = watch_project("{}");
+        let resolve = resolver(dir.path(), &[], &[]);
+        let opts = make_watch_options(dir.path(), &resolve);
+        let mut state = WatchLoopState::new(&opts, load_watch_config(&opts).unwrap()).unwrap();
+        let generated = state.config.config.root.join("src/generated/client.ts");
+        assert!(state.filter.lock().expect("filter").allows(&generated));
+
+        let config_path = dir.path().join(".fallowrc.json");
+        std::fs::write(&config_path, r#"{"ignorePatterns":["src/generated/**"]}"#).expect("config");
+        reanalyze(&mut state, &opts, config_path);
+        assert!(
+            !state.filter.lock().expect("filter").allows(&generated),
+            "the watch filter must follow the reloaded ignorePatterns"
+        );
+    }
+
+    #[test]
     fn reload_config_failure_keeps_previous_config() {
-        let root = Path::new("/project");
-        let mut config = make_config(root, OutputFormat::Human, 1, false);
-        let opts = make_watch_options(root, OutputFormat::Json, 8, true);
+        let dir = watch_project(r#"{"production":true}"#);
+        let resolve = resolver(dir.path(), &[], &[]);
+        let opts = make_watch_options(dir.path(), &resolve);
+        let mut state = WatchLoopState::new(&opts, load_watch_config(&opts).unwrap()).unwrap();
+        let fail = || Err(exit_invalid_input());
+        state.refresh(&make_watch_options(dir.path(), &fail), Instant::now());
+        assert!(state.config.config.production());
+    }
 
-        reload_config_or_keep_previous(&mut config, &opts, |_root, _config_path, _args| {
-            Err(exit_invalid_input())
-        });
+    #[test]
+    fn watch_filter_admits_ignored_manifest_and_keeps_nested_kept_gitignore() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let root = dir.path();
+        let legacy = root.join("packages/legacy");
+        let kept = legacy.join("kept");
+        for (dir, name) in [(&legacy, "@app/legacy"), (&kept, "@app/kept")] {
+            std::fs::create_dir_all(dir.join("src")).expect("create src");
+            std::fs::write(dir.join("package.json"), format!(r#"{{"name":"{name}"}}"#))
+                .expect("workspace manifest");
+        }
+        std::fs::write(
+            root.join("package.json"),
+            r#"{"name":"root","private":true,"workspaces":["packages/legacy","packages/legacy/kept"]}"#,
+        )
+        .expect("write root package.json");
+        std::fs::write(kept.join(".gitignore"), "generated.ts\n").expect("write kept .gitignore");
+        std::fs::write(kept.join("src/generated.ts"), "export const g = 1;\n")
+            .expect("write generated.ts");
+        let config = fallow_config::FallowConfig {
+            ignore_workspaces: vec!["@app/legacy".to_owned()],
+            ..Default::default()
+        }
+        .resolve(root.to_path_buf(), OutputFormat::Human, 1, true, true, None);
+        let filter =
+            WatchFilter::new_with_global_gitignore(&config, ignore::gitignore::Gitignore::empty());
+        assert!(filter.allows(&root.join("packages/legacy/package.json")));
+        assert!(!filter.allows(&root.join("packages/legacy/src/index.ts")));
+        assert!(!filter.allows(&root.join("packages/legacy/kept/src/generated.ts")));
+    }
 
-        assert!(matches!(config.output, OutputFormat::Human));
-        assert_eq!(config.threads, 1);
-        assert!(!config.quiet);
+    #[test]
+    fn bare_relative_baseline_path_never_yields_empty_external_dir() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let root = dir.path().to_path_buf();
+        let config = make_config(&root, OutputFormat::Human, 1, false);
+        let mut filter = WatchFilter::new(&config);
+        insert_selected_path(&mut filter.selected_configs, Path::new("saved.json"));
+        let dirs = filter.external_config_dirs();
+        assert!(
+            dirs.iter().all(|dir| !dir.as_os_str().is_empty()),
+            "external watch dirs must never contain an empty path: {dirs:?}"
+        );
+        let cwd = std::env::current_dir().expect("cwd");
+        let canonical_cwd = dunce::canonicalize(&cwd).unwrap_or(cwd);
+        assert!(
+            filter.allows(&canonical_cwd.join("saved.json")),
+            "filter must admit events for the bare relative baseline file"
+        );
     }
 }
+
+#[cfg(test)]
+#[path = "watch_config_tests.rs"]
+mod config_tests;
+
+#[cfg(all(test, unix))]
+#[path = "watch_link_tests.rs"]
+mod link_tests;

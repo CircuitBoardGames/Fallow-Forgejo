@@ -4,7 +4,7 @@
 
 use rustc_hash::FxHashSet;
 
-use crate::{discover, plugins, resolution_inputs, resolve};
+use crate::{discover, graph, plugins, resolution_inputs, resolve};
 use fallow_config::ResolvedConfig;
 
 /// The resolver input that the plugin results give, with no modules, files
@@ -23,19 +23,25 @@ pub fn plugin_resolve_input<'a>(
         active_plugins: &plugin_result.active_plugins,
         path_aliases: &plugin_result.path_aliases,
         scoped_path_aliases: &plugin_result.scoped_path_aliases,
+        wildcard_aliases: &plugin_result.wildcard_aliases,
         auto_imports: &plugin_result.auto_imports,
         jsx_import_sources: &plugin_result.jsx_import_sources,
         scss_include_paths: &plugin_result.scss_include_paths,
+        style_load_paths: &plugin_result.style_load_paths,
         static_dir_mappings: &plugin_result.static_dir_mappings,
         framework_static_dir_mappings: &plugin_result.framework_static_dir_mappings,
         root,
         extra_conditions,
+        discovered_symlinks: &fallow_types::discover::DiscoveredSymlinks::Unknown,
+        record_cache_probes: true,
     }
 }
 
 /// Hash the resolver-affecting options: the extraction config hash, the
 /// user-supplied resolve `conditions`, and the resolver input files and
-/// workspace names (see [`resolution_inputs::resolution_inputs_hash`]).
+/// workspace names (see [`resolution_inputs::resolution_inputs`]).
+///
+/// The second value holds the resolver input files that the hash covers.
 ///
 /// The source manifest fingerprints source files only. A `package.json`
 /// `imports` map, a workspace rename, a Deno import map or a discovered
@@ -49,10 +55,10 @@ pub fn plugin_resolve_input<'a>(
 /// had fully decoded. Every path this mode covers is hashed root-relative
 /// instead.
 ///
-/// `cache_config_hash` does NOT fold tsconfig `paths`, despite what this
-/// comment used to claim: it hashes extraction-affecting config plus external
-/// plugin names. tsconfig-derived aliases reach the mode through
-/// [`hash_path_aliases`].
+/// `cache_config_hash` covers external plugin names and custom flag settings.
+/// `keepExportTags` keys the mode too: the graph build credits re-exports
+/// through the visibility tags that the key keeps.
+/// [`plugin_config_hash`] includes tsconfig-derived aliases through [`hash_path_aliases`].
 ///
 /// `production` and `ignore_patterns` intentionally stay out of this hash:
 /// they shape discovery, so changed file sets already miss through stable file
@@ -61,38 +67,109 @@ pub fn resolver_options_hash(
     config: &ResolvedConfig,
     workspaces: &[fallow_config::WorkspaceInfo],
     files: &[discover::DiscoveredFile],
-) -> u64 {
+    discovered_symlinks: &fallow_types::discover::DiscoveredSymlinks,
+) -> (u64, rustc_hash::FxHashSet<std::path::PathBuf>) {
     use std::hash::{Hash, Hasher};
     let mut hasher = rustc_hash::FxHasher::default();
     config.cache_config_hash.hash(&mut hasher);
     config.resolve.conditions.hash(&mut hasher);
-    resolution_inputs::resolution_inputs_hash(&config.root, workspaces, files).hash(&mut hasher);
-    hasher.finish()
+    config.keep_export_tags.canonical().hash(&mut hasher);
+    let (inputs_hash, input_files) =
+        resolution_inputs::resolution_inputs(&config.root, workspaces, files);
+    inputs_hash.hash(&mut hasher);
+    hash_discovered_symlinks(&config.root, files, discovered_symlinks, &mut hasher);
+    (hasher.finish(), input_files)
+}
+
+/// Hash discovered source symlink targets root-relative so retargeting a
+/// symlink invalidates the graph cache even when the old and new targets have
+/// identical content, while relocating a checkout preserves cache hits.
+fn hash_discovered_symlinks(
+    root: &std::path::Path,
+    files: &[discover::DiscoveredFile],
+    discovered_symlinks: &fallow_types::discover::DiscoveredSymlinks,
+    hasher: &mut rustc_hash::FxHasher,
+) {
+    use std::hash::Hash;
+
+    let mut pairs: Vec<(String, String)> = match discovered_symlinks {
+        fallow_types::discover::DiscoveredSymlinks::Known(targets) => {
+            if targets.is_empty() {
+                0usize.hash(hasher);
+                return;
+            }
+            let canonical_root = dunce::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+            targets
+                .iter()
+                .map(|(link_path, canonical_target)| {
+                    (
+                        root_relative_key(root, link_path),
+                        root_relative_key(&canonical_root, dunce::simplified(canonical_target)),
+                    )
+                })
+                .collect()
+        }
+        fallow_types::discover::DiscoveredSymlinks::Unknown => {
+            let mut canonical_root: Option<std::path::PathBuf> = None;
+            files
+                .iter()
+                .filter_map(|file| {
+                    let meta = std::fs::symlink_metadata(&file.path).ok()?;
+                    if !meta.file_type().is_symlink() {
+                        return None;
+                    }
+                    let target = dunce::canonicalize(&file.path).ok()?;
+                    let canon_root = canonical_root.get_or_insert_with(|| {
+                        dunce::canonicalize(root).unwrap_or_else(|_| root.to_path_buf())
+                    });
+                    Some((
+                        root_relative_key(root, &file.path),
+                        root_relative_key(canon_root, &target),
+                    ))
+                })
+                .collect()
+        }
+    };
+    pairs.sort_unstable();
+    pairs.len().hash(hasher);
+    for pair in &pairs {
+        pair.hash(hasher);
+    }
 }
 
 /// Render `path` the way every graph-cache mode hash spells a path: relative to
 /// the project root where possible, with forward slashes, so an identical
 /// project under a different absolute path hashes identically.
 fn root_relative_key(root: &std::path::Path, path: &std::path::Path) -> String {
-    path.strip_prefix(root)
-        .unwrap_or(path)
-        .to_string_lossy()
-        .replace('\\', "/")
+    fallow_types::discover::host_path_text(path.strip_prefix(root).unwrap_or(path))
 }
 
 /// Hash the entry-point set (sorted root-relative paths per role) so any change
-/// in reachability roots misses the cache. The declaration files the graph
-/// does not seed are reachability roots too: they depend on package.json,
-/// tsconfig and sibling files the manifest does not track.
+/// in reachability roots misses the cache. The declaration seeding overrides
+/// (unseeded orphan declarations and seeded ambient `.ts`/`.tsx` scripts) are
+/// reachability roots too: they depend on package.json, tsconfig and sibling
+/// files the manifest does not track.
+/// `consumer_checked` holds the entry points that `includeEntryExports`
+/// covers: their `export *` lines credit fewer names in the graph. The
+/// fixture-only and fixture-like entry files are hashed too,
+/// because the graph build checks the exports of each one that a module
+/// imports.
 pub fn entry_points_hash(
     entry_points: &discover::CategorizedEntryPoints,
     files: &[discover::DiscoveredFile],
-    unseeded_declaration_files: &FxHashSet<discover::FileId>,
+    declaration_seeding: &graph::DeclarationSeeding,
+    consumer_checked: &FxHashSet<discover::FileId>,
     root: &std::path::Path,
 ) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut hasher = rustc_hash::FxHasher::default();
-    for role in [&entry_points.all, &entry_points.runtime, &entry_points.test] {
+    let roles = [
+        &entry_points.all,
+        &entry_points.runtime,
+        &entry_points.test,
+        &entry_points.support,
+    ];
+    for role in roles {
         let mut keys: Vec<String> = role
             .iter()
             .map(|ep| root_relative_key(root, &ep.path))
@@ -108,14 +185,38 @@ pub fn entry_points_hash(
     for path in excluded {
         root_relative_key(root, path).hash(&mut hasher);
     }
-    let mut unseeded: Vec<String> = files
+    for paths in [
+        entry_points.fixture_only(),
+        entry_points.fixture_like_only(),
+    ] {
+        paths.len().hash(&mut hasher);
+        for path in paths {
+            root_relative_key(root, path).hash(&mut hasher);
+        }
+    }
+    for set in [
+        &declaration_seeding.unseeded_declarations,
+        &declaration_seeding.seeded_ambient_scripts,
+    ] {
+        let mut keys: Vec<String> = files
+            .iter()
+            .filter(|file| set.contains(&file.id))
+            .map(|file| root_relative_key(root, &file.path))
+            .collect();
+        keys.sort_unstable();
+        keys.len().hash(&mut hasher);
+        for key in keys {
+            key.hash(&mut hasher);
+        }
+    }
+    let mut checked: Vec<String> = files
         .iter()
-        .filter(|file| unseeded_declaration_files.contains(&file.id))
+        .filter(|file| consumer_checked.contains(&file.id))
         .map(|file| root_relative_key(root, &file.path))
         .collect();
-    unseeded.sort_unstable();
-    unseeded.len().hash(&mut hasher);
-    for key in unseeded {
+    checked.sort_unstable();
+    checked.len().hash(&mut hasher);
+    for key in checked {
         key.hash(&mut hasher);
     }
     hasher.finish()
@@ -144,14 +245,20 @@ pub fn plugin_config_hash(
         files: _,
         workspaces: _,
         extra_conditions: _,
+        // `resolver_options_hash` keys discovered source symlink targets.
+        // Probe-recording flags do not alter resolved targets.
+        discovered_symlinks: _,
+        record_cache_probes: _,
         // Each path below is hashed root-relative, so the root stays out.
         root: _,
         active_plugins,
         path_aliases,
         scoped_path_aliases,
+        wildcard_aliases,
         auto_imports,
         jsx_import_sources,
         scss_include_paths,
+        style_load_paths,
         static_dir_mappings,
         framework_static_dir_mappings,
     } = plugin_resolve_input(plugin_result, root, &[]);
@@ -160,6 +267,7 @@ pub fn plugin_config_hash(
     hash_active_plugins(active_plugins, &mut hasher);
     hash_path_aliases(path_aliases, root, &mut hasher);
     hash_scoped_path_aliases(scoped_path_aliases, root, &mut hasher);
+    hash_wildcard_aliases(wildcard_aliases, root, &mut hasher);
 
     let mut auto_imports: Vec<AutoImportHashKey<'_>> = auto_imports
         .iter()
@@ -217,10 +325,43 @@ pub fn plugin_config_hash(
         path.hash(&mut hasher);
     }
 
+    hash_style_load_paths(style_load_paths, root, &mut hasher);
+
     hash_static_dir_mappings(static_dir_mappings, root, &mut hasher);
     hash_static_dir_mappings(framework_static_dir_mappings, root, &mut hasher);
 
     hasher.finish()
+}
+
+/// Hash the load paths of the bundler configs. The order of the directories is
+/// the lookup order, so it stays.
+fn hash_style_load_paths(
+    configs: &[resolve::StyleLoadPaths],
+    root: &std::path::Path,
+    hasher: &mut rustc_hash::FxHasher,
+) {
+    use std::hash::Hash;
+    let mut keys: Vec<_> = configs
+        .iter()
+        .map(|config| {
+            let dirs: Vec<String> = config
+                .dirs
+                .iter()
+                .map(|dir| root_relative_key(root, dir))
+                .collect();
+            (
+                root_relative_key(root, &config.config_dir),
+                config.syntax,
+                dirs,
+                config.has_unknown_dirs,
+            )
+        })
+        .collect();
+    keys.sort_unstable();
+    keys.len().hash(hasher);
+    for key in keys {
+        key.hash(hasher);
+    }
 }
 
 /// Hash `(directory, mount)` pairs sorted, with each directory root-relative.
@@ -286,13 +427,41 @@ fn hash_scoped_path_aliases(
     hasher: &mut rustc_hash::FxHasher,
 ) {
     use std::hash::Hash;
-    let mut keys: Vec<(String, &str, String)> = aliases
+    let mut keys: Vec<(String, &str, String, Option<String>)> = aliases
         .iter()
         .map(|alias| {
             (
                 root_relative_key(root, &root.join(&alias.scope)),
                 alias.prefix.as_str(),
                 root_relative_key(root, &root.join(&alias.replacement)),
+                alias
+                    .fallback_scope
+                    .as_ref()
+                    .map(|scope| root_relative_key(root, &root.join(scope))),
+            )
+        })
+        .collect();
+    keys.sort_unstable();
+    keys.len().hash(hasher);
+    keys.hash(hasher);
+}
+
+/// Hash wildcard alias rules so a changed pattern or target misses the cache.
+fn hash_wildcard_aliases(
+    aliases: &[resolve::WildcardAlias],
+    root: &std::path::Path,
+    hasher: &mut rustc_hash::FxHasher,
+) {
+    use std::hash::Hash;
+    let mut keys: Vec<(String, &str, &str, &str, &str)> = aliases
+        .iter()
+        .map(|alias| {
+            (
+                root_relative_key(root, &root.join(&alias.scope)),
+                alias.find_prefix.as_str(),
+                alias.find_suffix.as_str(),
+                alias.target_prefix.as_str(),
+                alias.target_suffix.as_str(),
             )
         })
         .collect();
@@ -323,6 +492,7 @@ mod tests {
             scope: scope.to_string(),
             prefix: "$lib/".to_string(),
             replacement: replacement.to_string(),
+            fallback_scope: None,
         });
         plugin_config_hash(&result, std::path::Path::new("/project"))
     }
@@ -348,6 +518,115 @@ mod tests {
                 &plugins::AggregatedPluginResult::default(),
                 std::path::Path::new("/project")
             )
+        );
+    }
+
+    #[test]
+    fn seeded_ambient_scripts_change_the_entry_points_hash() {
+        let root = std::path::Path::new("/project");
+        let files = [discover::DiscoveredFile {
+            id: discover::FileId(0),
+            path: root.join("src/types.ts"),
+            size_bytes: 10,
+        }];
+        let entries = discover::CategorizedEntryPoints::default();
+        let checked = FxHashSet::default();
+
+        let empty = entry_points_hash(
+            &entries,
+            &files,
+            &graph::DeclarationSeeding::default(),
+            &checked,
+            root,
+        );
+        let seeded = entry_points_hash(
+            &entries,
+            &files,
+            &graph::DeclarationSeeding {
+                unseeded_declarations: FxHashSet::default(),
+                seeded_ambient_scripts: std::iter::once(discover::FileId(0)).collect(),
+            },
+            &checked,
+            root,
+        );
+        assert_ne!(empty, seeded);
+    }
+
+    #[test]
+    fn graph_cache_resolver_hash_includes_resolve_conditions() {
+        let dir = tempfile::tempdir().expect("create temp dir");
+        let config_a = fallow_config::FallowConfig::default().resolve(
+            dir.path().to_path_buf(),
+            fallow_config::OutputFormat::Human,
+            1,
+            true,
+            true,
+            None,
+        );
+        let mut config_b = config_a.clone();
+        config_b.resolve.conditions.push("react-server".to_string());
+
+        let symlinks = fallow_types::discover::DiscoveredSymlinks::empty_known();
+
+        assert_ne!(
+            resolver_options_hash(&config_a, &[], &[], &symlinks).0,
+            resolver_options_hash(&config_b, &[], &[], &symlinks).0,
+            "resolve condition changes must invalidate the graph cache"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn known_and_unknown_discovered_symlinks_hash_identically_and_relocate() {
+        let dir_a = tempfile::tempdir().expect("create temp dir a");
+        let dir_b = tempfile::tempdir().expect("create temp dir b");
+        let setup = |root: &std::path::Path| {
+            std::fs::create_dir_all(root.join("src")).expect("create src");
+            let target = root.join("src/target.ts");
+            let link = root.join("src/link.ts");
+            std::fs::write(&target, "export const value = 1;\n").expect("write target");
+            std::os::unix::fs::symlink("target.ts", &link).expect("create symlink");
+            let config = fallow_config::FallowConfig::default().resolve(
+                root.to_path_buf(),
+                fallow_config::OutputFormat::Human,
+                1,
+                true,
+                true,
+                None,
+            );
+            let files = vec![
+                discover::DiscoveredFile {
+                    id: discover::FileId(0),
+                    path: target,
+                    size_bytes: 24,
+                },
+                discover::DiscoveredFile {
+                    id: discover::FileId(1),
+                    path: link.clone(),
+                    size_bytes: 24,
+                },
+            ];
+            let canonical_target = std::fs::canonicalize(&link).expect("canonicalize link");
+            let known =
+                fallow_types::discover::DiscoveredSymlinks::Known(vec![(link, canonical_target)]);
+            (config, files, known)
+        };
+
+        let (config_a, files_a, known_a) = setup(dir_a.path());
+        let (config_b, files_b, known_b) = setup(dir_b.path());
+        let unknown = fallow_types::discover::DiscoveredSymlinks::Unknown;
+
+        let hash_known_a = resolver_options_hash(&config_a, &[], &files_a, &known_a).0;
+        let hash_unknown_a = resolver_options_hash(&config_a, &[], &files_a, &unknown).0;
+        let hash_known_b = resolver_options_hash(&config_b, &[], &files_b, &known_b).0;
+
+        assert_eq!(
+            hash_known_a, hash_unknown_a,
+            "Known and Unknown symlink modes must produce the same resolver hash"
+        );
+        assert_eq!(
+            hash_known_a, hash_known_b,
+            "identical symlinked projects under different roots must hash identically"
         );
     }
 }

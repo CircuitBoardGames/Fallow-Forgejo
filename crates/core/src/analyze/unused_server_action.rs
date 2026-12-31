@@ -45,7 +45,7 @@ use crate::graph::ModuleGraph;
 use crate::results::{
     AnalysisResults, UnusedExport, UnusedServerAction, UnusedServerActionFinding,
 };
-use crate::suppress::{IssueKind, SuppressionContext};
+use crate::suppress::{Rule, SuppressionContext};
 
 struct ServerActionIndexes<'a> {
     use_server_ids: FxHashSet<FileId>,
@@ -65,14 +65,14 @@ fn server_action_indexes<'a>(
 ) -> Option<ServerActionIndexes<'a>> {
     let use_server_ids: FxHashSet<FileId> = modules
         .iter()
-        .filter(|m| m.directives.iter().any(|d| d == "use server"))
+        .filter(|m| m.directives().iter().any(|d| d == "use server"))
         .map(|m| m.file_id)
         .collect();
 
     let inline_actions_by_id: FxHashMap<FileId, &[String]> = modules
         .iter()
-        .filter(|m| !m.inline_server_action_exports.is_empty())
-        .map(|m| (m.file_id, m.inline_server_action_exports.as_slice()))
+        .filter(|m| !m.inline_server_action_exports().is_empty())
+        .map(|m| (m.file_id, m.inline_server_action_exports()))
         .collect();
 
     if use_server_ids.is_empty() && inline_actions_by_id.is_empty() {
@@ -80,7 +80,7 @@ fn server_action_indexes<'a>(
     }
 
     let file_id_by_path: FxHashMap<&Path, FileId> = graph
-        .modules
+        .modules()
         .iter()
         .map(|node| (node.path.as_path(), node.file_id))
         .collect();
@@ -118,8 +118,8 @@ fn reclassify_unused_export(
 
     // Suppressed as unused-server-action: drop from both buckets and mark the
     // marker consumed so it is not reported stale.
-    if suppressions.is_suppressed(file_id, export.line, IssueKind::UnusedServerAction)
-        || suppressions.is_file_suppressed(file_id, IssueKind::UnusedServerAction)
+    if suppressions.is_suppressed(file_id, export.line, Rule::UnusedServerAction)
+        || suppressions.is_file_suppressed(file_id, Rule::UnusedServerAction)
     {
         return Reclassification::DropSuppressed;
     }

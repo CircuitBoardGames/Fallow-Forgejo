@@ -1,9 +1,13 @@
+use std::path::PathBuf;
+
+use rustc_hash::FxHashSet;
+
 use crate::discover::FileId;
 use crate::graph::ModuleGraph;
 use crate::results::UnusedFile;
-use crate::suppress::{IssueKind, SuppressionContext};
+use crate::suppress::{Rule, SuppressionContext};
 
-use super::predicates::{is_barrel_with_reachable_sources, is_config_file, is_html_file};
+use super::predicates::{is_config_file, is_html_file};
 
 /// The reported unused files only. Tests read this shape.
 #[cfg(test)]
@@ -27,38 +31,52 @@ pub struct UnusedFileScan {
 /// Find files that are not reachable from any entry point.
 ///
 /// TypeScript declaration files (`.d.ts`, `.d.mts`, `.d.cts`) are entry points
-/// unless they are orphan module declaration files (see
-/// `discover::find_orphan_module_declaration_files`), so only an orphan that
-/// nothing reachable imports is reported here.
+/// unless they are orphan module declaration files, and tsconfig-covered
+/// ambient-only `.ts` or `.tsx` scripts are seeded as entry points too (see
+/// `discover::find_declaration_seeding`). Only an unseeded orphan that nothing
+/// reachable imports is reported here.
 ///
 /// Configuration files (e.g., `babel.config.js`, `.eslintrc.js`, `knip.config.ts`)
-/// are also excluded because they are consumed by tools, not via imports.
+/// are also excluded because they are consumed by tools, not via imports. A
+/// file in `unloaded_configs` has the name of a config, but no tool loads it.
 ///
 /// HTML files are excluded because they are entry-point-like: nothing imports
 /// an HTML file, so "unused" is meaningless. They serve as app shells in
 /// Vite/Parcel-style projects and their referenced assets are tracked via edges.
 ///
-/// Barrel files (index.ts that only re-export) are excluded when their re-export
-/// sources are reachable , they serve an organizational purpose even if consumers
-/// import directly from the source files rather than through the barrel.
+/// A barrel file (a file that only re-exports) gets no exemption. When nothing
+/// reachable imports it, it is unused, also when its re-export sources are
+/// reachable. The verdict does not depend on the re-export syntax (issue #6693).
 ///
 /// The scan also keeps the files that an inline suppression removed from the
 /// report, for the cascade filter.
-pub fn find_unused_file_scan(
+#[cfg(test)]
+fn find_unused_file_scan(
     graph: &ModuleGraph,
     suppressions: &SuppressionContext<'_>,
 ) -> UnusedFileScan {
+    find_unused_file_scan_with_exists_check(graph, suppressions, true, None)
+}
+
+/// Find unused files, optionally skipping the per-file `exists()` check when
+/// the graph comes from a fresh one-shot discovery walk.
+pub(super) fn find_unused_file_scan_with_exists_check(
+    graph: &ModuleGraph,
+    suppressions: &SuppressionContext<'_>,
+    verify_exists: bool,
+    unloaded_configs: Option<&FxHashSet<PathBuf>>,
+) -> UnusedFileScan {
+    let is_unloaded = |path| unloaded_configs.is_some_and(|configs| configs.contains(path));
     let (suppressed, reported): (Vec<_>, Vec<_>) = graph
-        .modules
+        .modules()
         .iter()
         .filter(|m| !m.is_reachable() && !m.is_entry_point())
-        .filter(|m| !is_config_file(&m.path))
+        .filter(|m| !is_config_file(&m.path) || is_unloaded(&m.path))
         .filter(|m| !is_html_file(&m.path))
-        .filter(|m| !is_barrel_with_reachable_sources(m, graph))
         .filter(|m| !has_reachable_importer(m.file_id, graph))
         .filter(|m| !has_reachable_export_reference(m.file_id, graph))
-        .filter(|m| m.path.exists())
-        .partition(|m| suppressions.is_file_suppressed(m.file_id, IssueKind::UnusedFile));
+        .filter(|m| !verify_exists || m.path.exists())
+        .partition(|m| suppressions.is_file_suppressed(m.file_id, Rule::UnusedFile));
     UnusedFileScan {
         files: reported
             .into_iter()
@@ -72,23 +90,19 @@ pub fn find_unused_file_scan(
 
 /// Check if any reachable module has an edge to this file.
 fn has_reachable_importer(file_id: FileId, graph: &ModuleGraph) -> bool {
-    let idx = file_id.0 as usize;
-    if idx >= graph.reverse_deps.len() {
-        return false;
-    }
-    graph.reverse_deps[idx].iter().any(|&dep_id| {
+    graph.reverse_deps(file_id).iter().any(|&dep_id| {
         let dep_idx = dep_id.0 as usize;
-        dep_idx < graph.modules.len() && graph.modules[dep_idx].is_reachable()
+        dep_idx < graph.module_count() && graph.modules()[dep_idx].is_reachable()
     })
 }
 
 /// Check if any export on this file is referenced by a reachable module.
 fn has_reachable_export_reference(file_id: FileId, graph: &ModuleGraph) -> bool {
-    graph.modules.get(file_id.0 as usize).is_some_and(|module| {
+    graph.module(file_id).is_some_and(|module| {
         module.exports.iter().any(|export| {
             export.references.iter().any(|reference| {
                 graph
-                    .modules
+                    .modules()
                     .get(reference.from_file.0 as usize)
                     .is_some_and(|m| m.is_reachable())
             })
@@ -100,13 +114,12 @@ fn has_reachable_export_reference(file_id: FileId, graph: &ModuleGraph) -> bool 
 mod tests {
     use super::*;
     use crate::discover::{DiscoveredFile, EntryPoint, EntryPointSource};
-    use crate::extract::{ExportInfo, ExportName, ImportInfo, ImportedName, VisibilityTag};
+    use crate::extract::{ExportInfo, ExportName, ImportInfo};
     use crate::graph::ModuleGraph;
     use crate::resolve::{ResolveResult, ResolvedImport, ResolvedModule};
     use crate::suppress::Suppression;
     use oxc_span::Span;
-    use rustc_hash::{FxHashMap, FxHashSet};
-    use std::path::PathBuf;
+    use rustc_hash::FxHashMap;
 
     #[expect(
         clippy::cast_possible_truncation,
@@ -155,6 +168,8 @@ mod tests {
                 exported_factory_return_object_shapes: std::sync::Arc::default(),
                 type_member_types: std::sync::Arc::default(),
                 missing_export_targets: vec![],
+                resolved_augmentations: Vec::new(),
+                multiline_statement_spans: Box::default(),
             })
             .collect();
 
@@ -191,33 +206,20 @@ mod tests {
                 ..Default::default()
             })
             .collect();
-        resolved_modules[1].exports = vec![ExportInfo {
-            name: ExportName::Named("helper".to_string()),
-            local_name: None,
-            is_type_only: false,
-            is_side_effect_used: false,
-            visibility: VisibilityTag::None,
-            expected_unused_reason: None,
-            span: Span::new(0, 10),
-            members: vec![],
-            super_class: None,
-            deprecated: false,
-            deprecated_reason: None,
-        }]
+        resolved_modules[1].exports = vec![ExportInfo::new(
+            ExportName::Named("helper".to_string()),
+            false,
+            Span::new(0, 10),
+        )]
         .into();
         resolved_modules[from as usize]
             .resolved_imports
             .push(ResolvedImport {
-                info: ImportInfo {
-                    source: "./helper".to_string(),
-                    imported_name: ImportedName::Named("helper".to_string()),
-                    local_name: "helper".to_string(),
-                    is_type_only: false,
-                    is_type_only_star: false,
-                    from_style: false,
-                    span: Span::new(0, 10),
-                    source_span: Span::default(),
-                },
+                info: ImportInfo::named("./helper".to_string(), "helper".to_string()).with_spans(
+                    Span::new(0, 10),
+                    Span::default(),
+                    oxc_span::Span::default(),
+                ),
                 target: ResolveResult::InternalModule(FileId(1)),
             });
 
@@ -357,11 +359,13 @@ mod tests {
                 exported_factory_return_object_shapes: std::sync::Arc::default(),
                 type_member_types: std::sync::Arc::default(),
                 missing_export_targets: vec![],
+                resolved_augmentations: Vec::new(),
+                multiline_statement_spans: Box::default(),
             })
             .collect();
         let graph = ModuleGraph::build(&resolved_modules, &entry_points, &files);
 
-        let supps = vec![Suppression::issue(0, 1, IssueKind::UnusedFile)];
+        let supps = vec![Suppression::finding(0, 1, Rule::UnusedFile)];
         let supps_slice: &[Suppression] = &supps;
         let mut supp_map: FxHashMap<FileId, &[Suppression]> = FxHashMap::default();
         supp_map.insert(FileId(1), supps_slice);

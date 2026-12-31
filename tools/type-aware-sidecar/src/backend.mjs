@@ -1,7 +1,16 @@
 import { existsSync } from "node:fs";
+import { createRequire } from "node:module";
 import path from "node:path";
 
-import { selectBackend, supportedRange, supportsVersion } from "./backend-selection.mjs";
+import {
+  parseRunExternalCode,
+  selectBackend,
+  supportedRange,
+  supportsRunExternalCode,
+  supportsVersion,
+} from "./backend-selection.mjs";
+import { compilerDirs } from "./compiler-dirs.mjs";
+import { createReadScope } from "./read-scope.mjs";
 
 const SELECTED = selectBackend();
 const { version: resolvedVersion } = await import(SELECTED.package);
@@ -37,6 +46,14 @@ const { serverFS } = await importApi("fs");
  * `undefined` as a missing file and needs the `serverFS.useOS` sentinel.
  */
 export const READ_FROM_DISK = serverFS?.useOS;
+
+/**
+ * The value a `readFile` callback returns for a file that the checker must
+ * treat as missing. An API with `serverFS` (TypeScript 7.1 and tsrs) reads
+ * `undefined` as a missing file and refuses `null`. TypeScript 7.0 reads
+ * `undefined` from disk, so it gets `null`.
+ */
+const MISSING_FILE = serverFS ? undefined : null;
 
 const FS_CALLBACK_DEFAULTS = serverFS
   ? {
@@ -134,15 +151,152 @@ const withLinearSnapshots = (api) => {
   });
 };
 
+/** The directories of the backend compiler that each read scope allows. */
+const COMPILER_DIRS = (() => {
+  try {
+    return compilerDirs(createRequire(import.meta.url).resolve(`${BACKEND.package}/package.json`));
+  } catch {
+    return [];
+  }
+})();
+
 /**
- * Create a backend API with the TypeScript 7.0 snapshot contract.
+ * The answer of each scoped file system callback, besides `readFile`, for a
+ * path outside the read scope: a directory lists no entries.
  *
- * @param {{ cwd?: string, fs?: Record<string, unknown> }} options
+ * Each scoped callback costs one round trip from the checker for each call.
+ * So the callbacks that give no file content (`fileExists`,
+ * `directoryExists`, `stat` and `realpath`) go to the checker host. The one
+ * exception is `realpath` in a base snapshot (see `createReadScope`). A link
+ * that `realpath` resolves to a path outside the scope stays unreadable,
+ * because `readFile` checks the resolved path of each file itself.
+ */
+const REFUSED = {
+  getAccessibleEntries: () => ({ files: [], directories: [] }),
+};
+
+/**
+ * Give `fs` callbacks that keep the checker inside the read scope of `root`
+ * (see {@link createReadScope}). A refused file reads as missing. A path in
+ * scope goes to the callback of the caller, or to the file system.
+ */
+export const withReadScope = (scope, fs = {}) => {
+  const scoped = { ...fs };
+  const readFile = fs.readFile ?? (() => READ_FROM_DISK);
+  scoped.readFile = (fileName) => (scope.readable(fileName) ? readFile(fileName) : MISSING_FILE);
+  for (const [name, refused] of Object.entries(REFUSED)) {
+    const inner = fs[name] ?? (() => FS_CALLBACK_DEFAULTS[name]);
+    scoped[name] = (fileName) => (scope.inScope(fileName) ? inner(fileName) : refused(fileName));
+  }
+  if (scope.realpath) {
+    const realpath = fs.realpath ?? (() => FS_CALLBACK_DEFAULTS.realpath);
+    scoped.realpath = (fileName) => scope.realpath(fileName) ?? realpath(fileName);
+  }
+  return scoped;
+};
+
+/**
+ * Drop the path cache of `scope` before each snapshot update of `api`, and
+ * give `refusedFiles` and `startRevision` of `scope` on the API.
+ */
+const scopedApi = (api, scope) =>
+  new Proxy(api, {
+    get(target, property) {
+      if (
+        property === "refusedFiles" ||
+        property === "oversizedFiles" ||
+        property === "startRevision"
+      ) {
+        return scope[property];
+      }
+      const value = Reflect.get(target, property, target);
+      if (property === "updateSnapshot") {
+        return (...args) => {
+          scope.reset();
+          return value.apply(target, args);
+        };
+      }
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+
+/** Time that the backend gets to exit after the end of its input. */
+const BACKEND_EXIT_GRACE_MS = 5_000;
+
+/**
+ * Make `api.close()` end the backend through the end of its input, without a
+ * signal.
+ *
+ * The API close destroys the stdin of the backend and then sends SIGTERM. The
+ * native backend turns SIGTERM into a canceled context. Its request loop
+ * checks that context before each read. When the signal arrives before the
+ * loop reads the end of input, the backend writes "context canceled" to the
+ * stderr that it shares with the sidecar (fallow-rs/fallow#4325). At the end
+ * of input alone, the backend exits 0 with no output.
+ *
+ * A backend that is still alive after the grace time gets SIGKILL, which it
+ * cannot handle. The timer keeps the sidecar alive until the backend exits.
+ * Fallow waits for that exit anyway, because it reads the stderr that the
+ * backend shares with the sidecar until the stderr closes.
+ *
+ * On Windows the kill ends the process with no handler, so the API keeps its
+ * own kill there. `client.channel.child` is a private field of the API of
+ * both backends. The tests of `close` fail when a backend release moves it.
+ */
+const endBackendWithoutSignal = (api) => {
+  const child = api.client?.channel?.child;
+  if (process.platform === "win32" || typeof child?.kill !== "function") return;
+  const kill = child.kill.bind(child);
+  child.kill = () => {
+    if (child.exitCode !== null || child.signalCode !== null) return false;
+    const timer = setTimeout(() => kill("SIGKILL"), BACKEND_EXIT_GRACE_MS);
+    child.once("exit", () => clearTimeout(timer));
+    return true;
+  };
+};
+
+/**
+ * Build the options object for `new sync.API`, stripping sidecar-only fields
+ * and forwarding `runExternalCode: true` only when the trusted caller opted in
+ * and the selected backend supports it.
+ *
+ * @param {{ cwd?: string, scopeRoot?: string, baseSnapshot?: ReturnType<typeof import("./read-scope.mjs").parseBaseSnapshot>, fs?: Record<string, unknown>, runExternalCode?: boolean }} options
+ * @param {{ backend?: { family?: string }, env?: NodeJS.ProcessEnv }} context
+ */
+export const buildApiOptions = (options = {}, { backend = BACKEND, env = process.env } = {}) => {
+  const {
+    scopeRoot: _scopeRoot,
+    baseSnapshot: _baseSnapshot,
+    runExternalCode,
+    ...apiOptions
+  } = options;
+  const enabled = runExternalCode ?? parseRunExternalCode(env);
+  if (enabled && supportsRunExternalCode(backend)) {
+    return { ...apiOptions, runExternalCode: true };
+  }
+  return apiOptions;
+};
+
+/**
+ * Create a backend API with the TypeScript 7.0 snapshot contract. With a
+ * `cwd`, the checker touches only the paths in the read scope of that root.
+ * `scopeRoot` and `baseSnapshot` override the scope root and the base
+ * snapshot relation that fallow sets in the environment.
+ *
+ * @param {{ cwd?: string, scopeRoot?: string, baseSnapshot?: ReturnType<typeof import("./read-scope.mjs").parseBaseSnapshot>, fs?: Record<string, unknown>, runExternalCode?: boolean }} options
  */
 export const createApi = (options = {}) => {
-  const fs = options.fs ? { ...FS_CALLBACK_DEFAULTS, ...options.fs } : undefined;
-  const api = new sync.API({ ...options, ...(fs ? { fs } : {}) });
-  return typeof api.createSnapshot === "function" ? withLinearSnapshots(api) : api;
+  const { scopeRoot, baseSnapshot } = options;
+  const apiOptions = buildApiOptions(options);
+  const scope = options.cwd
+    ? createReadScope(options.cwd, COMPILER_DIRS, scopeRoot, baseSnapshot)
+    : null;
+  const scoped = scope ? withReadScope(scope, options.fs) : options.fs;
+  const fs = scoped ? { ...FS_CALLBACK_DEFAULTS, ...scoped } : undefined;
+  const api = new sync.API({ ...apiOptions, ...(fs ? { fs } : {}) });
+  endBackendWithoutSignal(api);
+  const linear = typeof api.createSnapshot === "function" ? withLinearSnapshots(api) : api;
+  return scope ? scopedApi(linear, scope) : linear;
 };
 
 const INFERRED_PROJECT_ID = "/dev/null/inferred";
@@ -171,3 +325,11 @@ export const heritageTypeName = (heritageType) => heritageType.expression ?? her
  */
 export const projectCompilerOptions = (project) =>
   project.compilerOptions ?? project.parsedCommandLine?.options ?? {};
+
+/**
+ * Root files of a project: the files that `files` and `include` of its
+ * tsconfig name, also a missing file. TypeScript 7.0 gives `rootFiles`. tsrs
+ * gives them as `parsedCommandLine.fileNames`.
+ */
+export const projectRootFiles = (project) =>
+  project.rootFiles ?? project.parsedCommandLine?.fileNames ?? [];

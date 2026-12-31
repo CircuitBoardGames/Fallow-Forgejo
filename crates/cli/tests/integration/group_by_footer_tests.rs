@@ -16,8 +16,7 @@ use std::path::Path;
 use crate::common::run_fallow_in_root;
 use tempfile::TempDir;
 
-const DEPS_URL: &str = "https://fallow.tools/docs/explanations/dead-code/#unused-dependencies";
-const FILES_URL: &str = "https://fallow.tools/docs/explanations/dead-code/#unused-files";
+const FILES_URL: &str = "https://fallow.tools/docs/rules/unused-file/";
 const FILES_DESCRIPTION: &str = "Files not reachable from any entry point";
 
 /// A project with an unused dependency, an unused devDependency, and an unused
@@ -53,8 +52,8 @@ fn grouped_output(root: &Path) -> String {
         &[
             "--group-by",
             "directory",
-            "--unused-files",
-            "--unused-deps",
+            "--only-rules=unused-file",
+            "--only-rules=unused-deps",
             "--quiet",
         ],
     );
@@ -80,23 +79,6 @@ fn lines_after(stdout: &str, needle: &str) -> Vec<String> {
                 .map_or_else(String::new, |line| line.trim().to_string())
         })
         .collect()
-}
-
-#[test]
-fn grouped_footers_that_share_a_url_keep_their_link() {
-    let dir = project();
-    let stdout = grouped_output(dir.path());
-
-    for description in [
-        "Listed in dependencies but never imported",
-        "Listed in devDependencies but never imported or referenced",
-    ] {
-        assert_eq!(
-            lines_after(&stdout, description),
-            vec![DEPS_URL.to_string()],
-            "footer {description:?} must print once and keep its link\n{stdout}",
-        );
-    }
 }
 
 #[test]

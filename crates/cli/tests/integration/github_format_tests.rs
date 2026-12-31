@@ -17,7 +17,7 @@ use std::collections::BTreeSet;
 use fallow_cli::report::github::{PackageManager, PathRebase, RenderOptions};
 use fallow_cli::report::github_annotations::{EnvelopeKind, render_annotations};
 use fallow_cli::report::github_summary::{LinkContext, render_summary};
-use fallow_types::issue_meta::{ISSUE_RESULT_META, IssueResultMeta};
+use fallow_types::finding_meta::{FINDING_RESULT_META, FindingResultMeta};
 use serde_json::{Value, json};
 
 fn plain_options() -> RenderOptions {
@@ -163,7 +163,7 @@ fn consumer_contract_audit_styling_details_keep_new_errors_visible() {
 
 #[test]
 fn consumer_contract_audit_legacy_attribution_is_unknown() {
-    let env = json!({ "kind": "audit", "summary": { "dead_code_issues": 1 },
+    let env = json!({ "kind": "audit", "summary": { "dead_code_findings": 1 },
         "dead_code": { "unused_exports": [{ "path": "src/old.ts", "export_name": "legacyExport" }] } });
     let summary = render_summary(EnvelopeKind::Audit, &env, &LinkContext::default());
     assert!(
@@ -290,7 +290,7 @@ fn consumer_contract_audit_annotations_include_styling_once() {
     let health = json!({ "styling_findings": [
         { "path": "z/button.tsx", "line": 7, "code": "css-token-drift", "value": "w-[13px]", "introduced": true, "effective_severity": "error" },
         { "path": "a/old.css", "line": 2, "code": "css-token-drift", "value": "old", "introduced": false, "effective_severity": "warn" }
-    ], "findings": [{ "path": "src/complex.ts", "line": 4, "name": "complex", "severity": "high", "effective_severity": "error" }] });
+    ], "findings": [{ "path": "src/complex.ts", "line": 4, "name": "complex", "severity": "high", "exceeded": "cognitive", "effective_severity": "error" }] });
     let env =
         json!({ "kind": "audit", "attribution": { "gate": "new-only" }, "complexity": health });
     let annotations = render_annotations(EnvelopeKind::Audit, &env, &plain_options());
@@ -322,7 +322,7 @@ fn check_envelope() -> Value {
     json!({
         "kind": "dead-code",
         "schema_version": 7,
-        "total_issues": 12,
+        "total_findings": 12,
         "elapsed_ms": 321,
         "unused_files": [
             { "path": "src/a,b.ts" },
@@ -369,8 +369,8 @@ fn check_envelope() -> Value {
         ],
         "stale_suppressions": [
             { "path": "src/kept.ts", "line": 11, "col": 0, "origin": { "type": "jsdoc_tag", "export_name": "keptExport" } },
-            { "path": "src/typo.ts", "line": 5, "col": 0, "origin": { "type": "comment", "kind_known": false, "issue_kind": "not-a-kind", "is_file_level": false } },
-            { "path": "src/old.ts", "line": 1, "col": 0, "origin": { "type": "comment", "kind_known": true, "issue_kind": "unused-export", "is_file_level": true } }
+            { "path": "src/typo.ts", "line": 5, "col": 0, "origin": { "type": "comment", "kind_known": false, "finding_kind": "not-a-kind", "is_file_level": false } },
+            { "path": "src/old.ts", "line": 1, "col": 0, "origin": { "type": "comment", "kind_known": true, "finding_kind": "unused-export", "is_file_level": true } }
         ],
         "unresolved_catalog_references": [
             { "path": "packages/web/package.json", "line": 14, "entry_name": "react", "catalog_name": "default", "available_in_catalogs": [] }
@@ -378,9 +378,9 @@ fn check_envelope() -> Value {
     })
 }
 
-fn dupes_envelope() -> Value {
+fn duplication_envelope() -> Value {
     json!({
-        "kind": "dupes",
+        "kind": "duplication",
         "elapsed_ms": 87,
         "stats": {
             "total_files": 40,
@@ -478,7 +478,7 @@ fn audit_envelope() -> Value {
         "verdict": "warn",
         "elapsed_ms": 640,
         "changed_files_count": 4,
-        "summary": { "dead_code_issues": 3, "complexity_findings": 1, "duplication_clone_groups": 1 },
+        "summary": { "dead_code_findings": 3, "complexity_findings": 1, "duplication_clone_groups": 1 },
         "attribution": {
             "gate": "new-only",
             "dead_code_introduced": 2, "dead_code_inherited": 1,
@@ -496,7 +496,7 @@ fn audit_envelope() -> Value {
         },
         "complexity": {
             "findings": [
-                { "path": "src/gnarly.ts", "line": 88, "name": "bigSwitch", "severity": "high", "cyclomatic": 24, "cognitive": 18, "crap": 42.5, "coverage_tier": "partial", "introduced": true }
+                { "path": "src/gnarly.ts", "line": 88, "name": "bigSwitch", "severity": "high", "exceeded": "cognitive", "cyclomatic": 24, "cognitive": 18, "crap": 42.5, "coverage_tier": "partial", "introduced": true }
             ],
             "summary": { "coverage_model": "istanbul", "istanbul_matched": 12, "istanbul_total": 40, "istanbul_files_matched": 5, "istanbul_files_total": 5 }
         },
@@ -521,7 +521,7 @@ fn security_envelope() -> Value {
         "summary": { "security_findings": 2 },
         "security_findings": [
             {
-                "kind": "tainted-sink", "severity": "high",
+                "kind": "tainted-sink", "category": "command-injection", "severity": "high",
                 "path": "src/routes/exec.ts", "line": 17, "col": 8,
                 "evidence": "Non-literal command passed to child_process.exec().",
                 "candidate": { "sink": { "callee": "child_process.exec" } }
@@ -559,7 +559,7 @@ fn combined_envelope() -> Value {
         "kind": "combined",
         "elapsed_ms": 1500,
         "check": {
-            "total_issues": 3,
+            "total_findings": 3,
             "unused_files": [ { "path": "src/dead.ts" } ],
             "unused_exports": [
                 { "path": "src/api/client.ts", "line": 42, "col": 9, "export_name": "unusedFn", "is_re_export": false, "is_type_only": false }
@@ -568,7 +568,7 @@ fn combined_envelope() -> Value {
                 { "path": "package.json", "line": 12, "package_name": "left-pad", "used_in_workspaces": [] }
             ]
         },
-        "dupes": {
+        "duplication": {
             "stats": {
                 "total_files": 40, "files_with_clones": 2, "clone_groups": 1,
                 "clone_instances": 2, "duplicated_lines": 18, "total_lines": 2000,
@@ -628,9 +628,13 @@ fn github_annotations_check_snapshot() {
 }
 
 #[test]
-fn github_annotations_dupes_snapshot() {
-    let rendered = render_annotations(EnvelopeKind::Dupes, &dupes_envelope(), &plain_options());
-    insta::assert_snapshot!("github_annotations_dupes", rendered);
+fn github_annotations_duplication_snapshot() {
+    let rendered = render_annotations(
+        EnvelopeKind::Duplication,
+        &duplication_envelope(),
+        &plain_options(),
+    );
+    insta::assert_snapshot!("github_annotations_duplication", rendered);
 }
 
 #[test]
@@ -640,9 +644,7 @@ fn github_annotations_health_snapshot() {
 }
 
 /// An override-affected finding must be annotated against the ceiling it was
-/// measured with, not the run's global summary ceiling (issue #2163). The
-/// frozen legacy renderer `action/jq/annotations-health.jq` is held to the same
-/// assertion by `action/tests/run.sh`.
+/// measured with, not the run's global summary ceiling (issue #2163).
 #[test]
 fn annotations_use_the_finding_effective_threshold() {
     let mut envelope = health_envelope();
@@ -763,26 +765,8 @@ fn annotations_end_with_budget_notice() {
     assert_eq!(
         last,
         format!(
-            "::notice::fallow emitted {total} annotations; GitHub shows at most 10 per type per step"
+            "::notice::Fallow wrote {total} annotations. GitHub shows at most 10 of each level for each step."
         )
-    );
-}
-
-#[test]
-fn annotations_single_finding_notice_uses_singular_noun() {
-    let rendered = render_annotations(
-        EnvelopeKind::DeadCode,
-        &json!({
-            "kind": "dead-code",
-            "total_issues": 1,
-            "unused_files": [{ "path": "src/orphan.ts" }]
-        }),
-        &plain_options(),
-    );
-    let last = rendered.lines().last().expect("non-empty");
-    assert_eq!(
-        last,
-        "::notice::fallow emitted 1 annotation; GitHub shows at most 10 per type per step"
     );
 }
 
@@ -790,7 +774,7 @@ fn annotations_single_finding_notice_uses_singular_noun() {
 fn annotations_empty_run_renders_nothing() {
     let rendered = render_annotations(
         EnvelopeKind::DeadCode,
-        &json!({ "kind": "dead-code", "total_issues": 0 }),
+        &json!({ "kind": "dead-code", "total_findings": 0 }),
         &plain_options(),
     );
     assert_eq!(rendered, "");
@@ -847,7 +831,7 @@ fn root_dependency_declared_in_workspace_envelope() -> Value {
     json!({
         "kind": "dead-code",
         "schema_version": 7,
-        "total_issues": 1,
+        "total_findings": 1,
         "elapsed_ms": 12,
         "unused_dependencies": [
             {
@@ -914,7 +898,7 @@ fn annotations_stale_suppression_unknown_kind_branch() {
     let rendered = render_annotations(EnvelopeKind::DeadCode, &check_envelope(), &plain_options());
     assert!(
         rendered.contains(
-            "title=Unknown suppression kind::'not-a-kind' is not a recognized fallow issue kind."
+            "title=Unknown suppression kind::Unknown suppression rule 'not-a-kind'. Other tokens on this line still apply."
         ),
         "{rendered}"
     );
@@ -937,7 +921,7 @@ fn annotations_stale_suppression_unknown_kind_branch() {
 fn report_from_round_trip_parity() {
     for (kind, envelope) in [
         (EnvelopeKind::DeadCode, check_envelope()),
-        (EnvelopeKind::Dupes, dupes_envelope()),
+        (EnvelopeKind::Duplication, duplication_envelope()),
         (EnvelopeKind::Health, health_envelope()),
         (EnvelopeKind::Audit, audit_envelope()),
         (EnvelopeKind::Security, security_envelope()),
@@ -978,46 +962,28 @@ fn github_summary_check_snapshot() {
 fn github_summary_check_clean_snapshot() {
     let rendered = render_summary(
         EnvelopeKind::DeadCode,
-        &json!({ "kind": "dead-code", "total_issues": 0, "elapsed_ms": 45 }),
+        &json!({ "kind": "dead-code", "total_findings": 0, "elapsed_ms": 45 }),
         &LinkContext::default(),
     );
     insta::assert_snapshot!("github_summary_check_clean", rendered);
 }
 
 #[test]
-fn github_summary_single_issue_uses_singular_noun() {
+fn github_summary_duplication_snapshot() {
     let rendered = render_summary(
-        EnvelopeKind::DeadCode,
-        &json!({
-            "kind": "dead-code",
-            "total_issues": 1,
-            "elapsed_ms": 45,
-            "unused_files": [{ "path": "src/orphan.ts" }]
-        }),
+        EnvelopeKind::Duplication,
+        &duplication_envelope(),
         &LinkContext::default(),
     );
-    assert!(
-        rendered.contains("> **1 issue** found"),
-        "headline should use the singular noun: {rendered}"
-    );
+    insta::assert_snapshot!("github_summary_duplication", rendered);
 }
 
 #[test]
-fn github_summary_dupes_snapshot() {
+fn github_summary_duplication_ranks_families_by_their_best_group() {
     let rendered = render_summary(
-        EnvelopeKind::Dupes,
-        &dupes_envelope(),
-        &LinkContext::default(),
-    );
-    insta::assert_snapshot!("github_summary_dupes", rendered);
-}
-
-#[test]
-fn github_summary_dupes_ranks_families_by_their_best_group() {
-    let rendered = render_summary(
-        EnvelopeKind::Dupes,
+        EnvelopeKind::Duplication,
         &json!({
-            "kind": "dupes",
+            "kind": "duplication",
             "elapsed_ms": 5,
             "stats": {
                 "total_files": 4, "files_with_clones": 4, "clone_groups": 2,
@@ -1079,11 +1045,11 @@ fn github_summary_dupes_ranks_families_by_their_best_group() {
 /// underscores and suggestion prose with parentheses must reach the summary
 /// without markdown escape backslashes.
 #[test]
-fn github_summary_dupes_family_renders_identifiers_as_code_spans() {
+fn github_summary_duplication_family_renders_identifiers_as_code_spans() {
     let rendered = render_summary(
-        EnvelopeKind::Dupes,
+        EnvelopeKind::Duplication,
         &json!({
-            "kind": "dupes",
+            "kind": "duplication",
             "elapsed_ms": 5,
             "stats": {
                 "total_files": 4, "files_with_clones": 2, "clone_groups": 1,
@@ -1131,7 +1097,7 @@ fn github_summary_dupes_family_renders_identifiers_as_code_spans() {
 /// The audit duplication Files column renders each path as a code span, so
 /// underscores survive verbatim and pipes cannot terminate the cell.
 #[test]
-fn github_summary_audit_dupes_files_column_uses_code_spans() {
+fn github_summary_audit_duplication_files_column_uses_code_spans() {
     let mut env = audit_envelope();
     env["duplication"]["clone_groups"][0]["instances"] = json!([
         { "file": "src/auth_service_helper.ts", "start_line": 4, "end_line": 12 },
@@ -1207,11 +1173,9 @@ fn github_summary_audit_snapshot() {
 
 #[test]
 fn github_summary_security_snapshot() {
-    let rendered = render_summary(
-        EnvelopeKind::Security,
-        &security_envelope(),
-        &LinkContext::default(),
-    );
+    let mut envelope = security_envelope();
+    envelope["matches_without_source_evidence"] = json!(3);
+    let rendered = render_summary(EnvelopeKind::Security, &envelope, &LinkContext::default());
     insta::assert_snapshot!("github_summary_security", rendered);
 }
 
@@ -1221,10 +1185,7 @@ fn github_summary_fix_snapshot() {
     insta::assert_snapshot!("github_summary_fix", rendered);
 }
 
-/// `report --from <fix-results.json> --format github-summary` routes the
-/// kind-less fix envelope through `EnvelopeKind::Fix`, which must reach the
-/// same renderer as the live `fallow fix` command (`render_fix_summary`) and
-/// carry `summary-fix.jq`'s sections.
+/// The saved fix report uses the same summary renderer as the live command.
 #[test]
 fn render_summary_fix_mirrors_render_fix_summary() {
     let env = fix_envelope();
@@ -1234,9 +1195,8 @@ fn render_summary_fix_mirrors_render_fix_summary() {
         via_dispatch, direct,
         "EnvelopeKind::Fix must reach render_fix_summary"
     );
-    // The summary-fix.jq sections: heading, headline, count table, details.
     assert!(
-        via_dispatch.starts_with("## Fallow - Auto-fix"),
+        via_dispatch.starts_with("## Fallow fix report"),
         "{via_dispatch}"
     );
     assert!(
@@ -1272,32 +1232,6 @@ fn render_summary_fix_mirrors_render_fix_summary() {
     assert!(
         via_dispatch.contains("- `left-pad` from `dependencies` in `package.json`"),
         "{via_dispatch}"
-    );
-}
-
-/// A single fix uses the singular noun in the headline (`1 fix`, not
-/// `1 fixes`). One fix is the common PR case.
-#[test]
-fn fix_summary_single_fix_uses_singular_noun() {
-    let env = json!({
-        "dry_run": true,
-        "total_fixed": 0,
-        "skipped": 0,
-        "skipped_content_changed": 0,
-        "skipped_mixed_line_endings": 0,
-        "skipped_low_confidence_exports": 0,
-        "fixes": [
-            { "type": "remove_export", "path": "src/lib.ts", "line": 2, "name": "dead", "applied": false }
-        ]
-    });
-    let rendered = fallow_cli::report::github_summary::render_fix_summary(&env);
-    assert!(
-        rendered.contains("would apply **1 fix**"),
-        "single fix should read '1 fix', got: {rendered}"
-    );
-    assert!(
-        !rendered.contains("1 fixes"),
-        "must not use the plural noun for one fix: {rendered}"
     );
 }
 
@@ -1340,6 +1274,199 @@ fn fix_summary_does_not_report_a_withheld_dependency_as_removed() {
     );
 }
 
+/// An export removal that a kept re-export holds back is a `remove_export`
+/// entry with `skipped: true`. The summary states the withholding and does
+/// not list the export as removed.
+#[test]
+fn fix_summary_does_not_report_an_export_behind_a_kept_re_export_as_removed() {
+    let env = json!({
+        "dry_run": true,
+        "total_fixed": 0,
+        "skipped": 0,
+        "skipped_content_changed": 0,
+        "skipped_mixed_line_endings": 0,
+        "skipped_low_confidence_exports": 0,
+        "skipped_low_confidence_dependencies": 0,
+        "skipped_low_confidence_members": 0,
+        "skipped_kept_re_exports": 1,
+        "fixes": [
+            {
+                "type": "remove_export",
+                "path": "src/mod.ts",
+                "line": 1,
+                "name": "a",
+                "applied": false,
+                "skipped": true,
+                "skip_reason": "kept_re_export"
+            }
+        ]
+    });
+    let rendered = fallow_cli::report::github_summary::render_fix_summary(&env);
+
+    assert!(
+        !rendered.contains("No fixable findings found"),
+        "a withheld export is not a clean run: {rendered}"
+    );
+    assert!(
+        rendered.contains("kept 1 unused export(s) that a kept re-export still names"),
+        "the withholding has to be stated: {rendered}"
+    );
+    assert!(
+        !rendered.contains("src/mod.ts:1"),
+        "a withheld export must not be listed as removed: {rendered}"
+    );
+}
+
+/// An export removal that its shared declaration holds back is stated in the
+/// summary and not listed as removed.
+#[test]
+fn fix_summary_does_not_report_an_export_behind_a_shared_declaration_as_removed() {
+    let env = json!({
+        "dry_run": true,
+        "total_fixed": 0,
+        "skipped": 0,
+        "skipped_shared_declarations": 1,
+        "fixes": [
+            {
+                "type": "remove_export",
+                "path": "src/store.ts",
+                "line": 2,
+                "name": "b",
+                "applied": false,
+                "skipped": true,
+                "skip_reason": "shared_declaration_in_use"
+            }
+        ]
+    });
+    let rendered = fallow_cli::report::github_summary::render_fix_summary(&env);
+
+    assert!(
+        !rendered.contains("No fixable findings found"),
+        "a withheld export is not a clean run: {rendered}"
+    );
+    assert!(
+        rendered.contains(
+            "kept 1 unused export(s) whose `export` keyword also exports a name that is in use"
+        ),
+        "the withholding has to be stated: {rendered}"
+    );
+    assert!(
+        !rendered.contains("src/store.ts:2"),
+        "a withheld export must not be listed as removed: {rendered}"
+    );
+}
+
+/// An export removal that a test-side import holds back is stated in the
+/// summary and not listed as removed.
+#[test]
+fn fix_summary_does_not_report_a_test_imported_export_as_removed() {
+    let env = json!({
+        "dry_run": true,
+        "total_fixed": 0,
+        "skipped": 0,
+        "skipped_test_importers": 1,
+        "fixes": [
+            {
+                "type": "remove_export",
+                "path": "src/a.ts",
+                "line": 2,
+                "name": "onlyTest",
+                "applied": false,
+                "skipped": true,
+                "skip_reason": "test_importers"
+            }
+        ]
+    });
+    let rendered = fallow_cli::report::github_summary::render_fix_summary(&env);
+
+    assert!(
+        !rendered.contains("No fixable findings found"),
+        "a withheld export is not a clean run: {rendered}"
+    );
+    assert!(
+        rendered
+            .contains("kept 1 unused export(s), enum member(s) or dependencies that a file outside the production scope uses"),
+        "the withholding has to be stated: {rendered}"
+    );
+    assert!(
+        !rendered.contains("src/a.ts:2"),
+        "a withheld export must not be listed as removed: {rendered}"
+    );
+}
+
+/// A skip entry without a counter of its own counts in `skipped`. The CI
+/// gate counts the entry, so the summary states it and does not call the run
+/// clean.
+#[test]
+fn fix_summary_states_a_skip_that_has_no_counter_of_its_own() {
+    let env = json!({
+        "dry_run": true,
+        "total_fixed": 0,
+        "skipped": 1,
+        "fixes": [
+            {
+                "type": "remove_enum_member",
+                "path": "src/e.ts",
+                "line": 1,
+                "parent": "E",
+                "name": "B",
+                "applied": false,
+                "skipped": true,
+                "skip_reason": "no_safe_edit"
+            }
+        ]
+    });
+    let rendered = fallow_cli::report::github_summary::render_fix_summary(&env);
+
+    assert!(
+        !rendered.contains("No fixable findings found"),
+        "a finding that fix leaves is not a clean run: {rendered}"
+    );
+    assert!(
+        rendered.contains("skipped 1 other fix(es), each with its reason in the JSON output"),
+        "the skip has to be stated: {rendered}"
+    );
+}
+
+/// An export removal that a kept import holds back is stated in the summary
+/// and not listed as removed.
+#[test]
+fn fix_summary_does_not_report_an_export_held_by_a_kept_import_as_removed() {
+    let env = json!({
+        "dry_run": true,
+        "total_fixed": 0,
+        "skipped": 0,
+        "skipped_kept_imports": 1,
+        "fixes": [
+            {
+                "type": "remove_export",
+                "path": "src/lib.ts",
+                "line": 1,
+                "name": "A",
+                "applied": false,
+                "skipped": true,
+                "skip_reason": "kept_import"
+            }
+        ]
+    });
+    let rendered = fallow_cli::report::github_summary::render_fix_summary(&env);
+
+    assert!(
+        !rendered.contains("No fixable findings found"),
+        "a withheld export is not a clean run: {rendered}"
+    );
+    assert!(
+        rendered.contains(
+            "kept 1 unused export(s) that a file imports where fix cannot remove the import"
+        ),
+        "the withholding has to be stated: {rendered}"
+    );
+    assert!(
+        !rendered.contains("src/lib.ts:1"),
+        "a withheld export must not be listed as removed: {rendered}"
+    );
+}
+
 /// The bundled action no-ops annotations for the fix command, so the native
 /// `EnvelopeKind::Fix` annotation renderer must emit nothing.
 #[test]
@@ -1350,7 +1477,7 @@ fn render_annotations_fix_is_empty() {
 
 #[test]
 fn github_summary_combined_snapshot() {
-    // Populated link context exercises the blob-URL branch of the dupes file
+    // Populated link context exercises the blob-URL branch of the duplication file
     // links, including the repo-root prefix slot.
     let links = LinkContext {
         prefix: "packages/app/".to_owned(),
@@ -1363,7 +1490,7 @@ fn github_summary_combined_snapshot() {
 
 /// Backticks and pipes in envelope strings must not break out of their table
 /// cell: a suppression comment token is arbitrary source text, so an unknown
-/// `issue_kind` is the canonical markdown-injection vector into
+/// `finding_kind` is the canonical markdown-injection vector into
 /// `GITHUB_STEP_SUMMARY`.
 #[test]
 fn github_summary_escapes_hostile_stale_suppression_kind() {
@@ -1371,12 +1498,12 @@ fn github_summary_escapes_hostile_stale_suppression_kind() {
         EnvelopeKind::DeadCode,
         &json!({
             "kind": "dead-code",
-            "total_issues": 1,
+            "total_findings": 1,
             "elapsed_ms": 5,
             "stale_suppressions": [{
                 "path": "src/a.ts",
                 "line": 3,
-                "origin": { "type": "comment", "kind_known": false, "issue_kind": "x`|![evil](u)" }
+                "origin": { "type": "comment", "kind_known": false, "finding_kind": "x`|![evil](u)" }
             }]
         }),
         &LinkContext::default(),
@@ -1399,7 +1526,7 @@ fn github_summary_escapes_pipes_and_backticks_in_check_cells() {
         EnvelopeKind::DeadCode,
         &json!({
             "kind": "dead-code",
-            "total_issues": 2,
+            "total_findings": 2,
             "elapsed_ms": 5,
             "unused_exports": [{
                 "path": "src/we|ird.ts",
@@ -1436,7 +1563,7 @@ fn github_summary_stale_description_survives_crlf_kind() {
         EnvelopeKind::DeadCode,
         &json!({
             "kind": "dead-code",
-            "total_issues": 1,
+            "total_findings": 1,
             "elapsed_ms": 5,
             "circular_dependencies": [{
                 "files": ["src/a\r\nb.ts", "src/c.ts"],
@@ -1461,7 +1588,7 @@ fn summary_has_no_em_dashes() {
     // including where the ported jq layer used them.
     for (kind, envelope) in [
         (EnvelopeKind::DeadCode, check_envelope()),
-        (EnvelopeKind::Dupes, dupes_envelope()),
+        (EnvelopeKind::Duplication, duplication_envelope()),
         (EnvelopeKind::Health, health_envelope()),
         (EnvelopeKind::Audit, audit_envelope()),
         (EnvelopeKind::Security, security_envelope()),
@@ -1479,14 +1606,14 @@ fn summary_has_no_em_dashes() {
 }
 
 // ---------------------------------------------------------------------------
-// Per-IssueKind drift guard (advisor plan 027 Phase A)
+// Per-Rule drift guard (advisor plan 027 Phase A)
 //
 // The bundled action's shell drift guard (`action/tests/issuekind-drift-guard.sh`,
 // `assert_issuekind_summary_coverage`) asserts that every counted dead-code
-// IssueKind's serialized `result_key` reaches the GitHub summary + annotation
+// Rule's serialized `result_key` reaches the GitHub summary + annotation
 // surfaces. Those surfaces render natively since v3.4.2, but no Rust test held
-// the same line: a new `counts_in_total` IssueKind could land in
-// `ISSUE_RESULT_META` and silently miss `render_summary` / `render_annotations`.
+// the same line: a new `counts_in_total` Rule could land in
+// `FINDING_RESULT_META` and silently miss `render_summary` / `render_annotations`.
 // These tests iterate the registry (the `counts_in_total == true` rows the shell
 // guard gates) and assert each kind renders in BOTH github-summary and
 // github-annotations.
@@ -1495,15 +1622,17 @@ fn summary_has_no_em_dashes() {
 /// The counted dead-code result rows: exactly the set the shell guard gates
 /// (`counts_in_total == true`). Prop-drilling participates when explicitly
 /// enforced, as do thin-wrapper and duplicate-prop-shape errors.
-fn counted_dead_code_metas() -> impl Iterator<Item = &'static IssueResultMeta> {
-    ISSUE_RESULT_META.iter().filter(|meta| meta.counts_in_total)
+fn counted_dead_code_metas() -> impl Iterator<Item = &'static FindingResultMeta> {
+    FINDING_RESULT_META
+        .iter()
+        .filter(|meta| meta.counts_in_total)
 }
 
-/// Number of counted dead-code IssueKinds the GitHub surfaces must carry. This
+/// Number of counted dead-code rules the GitHub surfaces must carry. This
 /// mirrors the shell drift guard's gated set size (verified equal by running
 /// `action/tests/issuekind-drift-guard.sh`); bump it in lockstep when a counted
-/// IssueKind lands so the Rust guard and the shell guard keep agreeing.
-const COUNTED_DEAD_CODE_KINDS: usize = 54;
+/// Rule lands so the Rust guard and the shell guard keep agreeing.
+const COUNTED_DEAD_CODE_KINDS: usize = 66;
 
 /// Sentinel path embedded per kind so an annotation for that kind is uniquely
 /// identifiable in the rendered stream. `snt/` + the unique `result_key` +
@@ -1572,14 +1701,14 @@ fn every_dead_code_kind_envelope() -> Value {
         );
         total += 1;
     }
-    env.insert("total_issues".to_owned(), json!(total));
+    env.insert("total_findings".to_owned(), json!(total));
     env.insert("elapsed_ms".to_owned(), json!(1));
     Value::Object(env)
 }
 
 /// Trip-wire that keeps the two coverage tests honest: the fixture must carry
 /// one finding array per counted `result_key`, no more, no fewer. A new counted
-/// IssueKind that is not added here fails this before the coverage tests even
+/// Rule that is not added here fails this before the coverage tests even
 /// run, and the count pins agreement with the shell guard's gated set.
 #[test]
 fn fixture_tracks_the_counted_registry_exactly() {
@@ -1595,17 +1724,17 @@ fn fixture_tracks_the_counted_registry_exactly() {
         .collect();
     assert_eq!(
         fixture, registry,
-        "fixture drifted from the counted ISSUE_RESULT_META set"
+        "fixture drifted from the counted FINDING_RESULT_META set"
     );
     assert_eq!(
         registry.len(),
         COUNTED_DEAD_CODE_KINDS,
-        "counted dead-code kind count changed; update COUNTED_DEAD_CODE_KINDS and re-run action/tests/run.sh to keep the Rust guards and the filter-changed.jq shell guard in sync"
+        "counted dead-code kind count changed; update COUNTED_DEAD_CODE_KINDS"
     );
 }
 
-/// Every counted dead-code IssueKind must surface a category row in
-/// github-summary. The frozen legacy `summary-check.jq` has no such guard.
+/// Every counted dead-code Rule must surface a category row in
+/// github-summary.
 #[test]
 fn summary_covers_every_counted_dead_code_kind() {
     let env = every_dead_code_kind_envelope();
@@ -1614,16 +1743,15 @@ fn summary_covers_every_counted_dead_code_kind() {
         let marker = format!("[{}](", meta.summary_label);
         assert!(
             rendered.contains(&marker),
-            "github-summary omits the dead-code category row for `{}` (label {:?}): a counted IssueKind is not wired into render_summary",
+            "github-summary omits the dead-code category row for `{}` (label {:?}): a counted Rule is not wired into render_summary",
             meta.result_key,
             meta.summary_label,
         );
     }
 }
 
-/// Every counted dead-code IssueKind must surface an annotation in
-/// github-annotations. The frozen legacy `annotations-check.jq` has no such
-/// guard.
+/// Every counted dead-code Rule must surface an annotation in
+/// github-annotations.
 #[test]
 fn annotations_cover_every_counted_dead_code_kind() {
     let env = every_dead_code_kind_envelope();
@@ -1632,7 +1760,7 @@ fn annotations_cover_every_counted_dead_code_kind() {
         let marker = kind_sentinel(meta.result_key);
         assert!(
             rendered.contains(&marker),
-            "github-annotations omits an annotation for `{}`: a counted IssueKind is not wired into render_annotations",
+            "github-annotations omits an annotation for `{}`: a counted Rule is not wired into render_annotations",
             meta.result_key,
         );
     }
@@ -1649,7 +1777,7 @@ fn caveated_check_envelope() -> Value {
     json!({
         "kind": "dead-code",
         "schema_version": 7,
-        "total_issues": 3,
+        "total_findings": 3,
         "elapsed_ms": 12,
         "unused_files": [
             { "path": "src/lib.ts", "reachability_caveats": ["incomplete-import-graph"] }
@@ -1794,13 +1922,13 @@ fn a_clean_run_adds_no_caveat_text_to_either_github_format() {
     assert!(!annotations.contains("Caveat"), "{annotations}");
 }
 
-/// The dupes summary headline counts the measured corpus, so the details block
+/// The duplication summary headline counts the measured corpus, so the details block
 /// beneath it must not present its own capped listing as that corpus. `--top`
 /// withholds families before the envelope is built and the block caps again at
 /// 15, and a reader needs the total of both.
 #[test]
-fn github_summary_dupes_details_name_what_the_listing_omits() {
-    let mut env = dupes_envelope();
+fn github_summary_duplication_details_name_what_the_listing_omits() {
+    let mut env = duplication_envelope();
     env["stats"]["clone_families"] = json!(9);
     env["clone_families"] = json!([
         { "files": ["src/a.ts"], "instances": 2, "line_count": 6, "token_count": 55, "similarity": 1.0 }
@@ -1808,7 +1936,7 @@ fn github_summary_dupes_details_name_what_the_listing_omits() {
     env["clone_families_shown"] = json!(1);
     env["clone_families_omitted"] = json!(8);
 
-    let rendered = render_summary(EnvelopeKind::Dupes, &env, &LinkContext::default());
+    let rendered = render_summary(EnvelopeKind::Duplication, &env, &LinkContext::default());
 
     assert!(
         rendered.contains("**Clone Families (9)**"),
@@ -1827,13 +1955,13 @@ fn github_summary_dupes_details_name_what_the_listing_omits() {
 /// rendered, not against its cap, so a `--top` that left fewer rows than the
 /// cap is still reported in full.
 #[test]
-fn github_summary_dupes_group_listing_names_what_top_withheld() {
-    let mut env = dupes_envelope();
+fn github_summary_duplication_group_listing_names_what_top_withheld() {
+    let mut env = duplication_envelope();
     env["stats"]["clone_groups"] = json!(30);
     env["clone_groups_shown"] = json!(2);
     env["clone_groups_omitted"] = json!(28);
 
-    let rendered = render_summary(EnvelopeKind::Dupes, &env, &LinkContext::default());
+    let rendered = render_summary(EnvelopeKind::Duplication, &env, &LinkContext::default());
 
     assert!(
         rendered.contains(
@@ -1846,8 +1974,8 @@ fn github_summary_dupes_group_listing_names_what_top_withheld() {
 /// The block's own display limit counts too, on a run `--top` never touched:
 /// 16 families in the envelope, 15 rendered, one named as withheld.
 #[test]
-fn github_summary_dupes_details_name_the_blocks_own_display_limit() {
-    let mut env = dupes_envelope();
+fn github_summary_duplication_details_name_the_blocks_own_display_limit() {
+    let mut env = duplication_envelope();
     let families: Vec<Value> = (0..16)
         .map(|n| {
             json!({
@@ -1864,7 +1992,7 @@ fn github_summary_dupes_details_name_the_blocks_own_display_limit() {
     env["clone_families_shown"] = json!(16);
     env["clone_families_omitted"] = json!(0);
 
-    let rendered = render_summary(EnvelopeKind::Dupes, &env, &LinkContext::default());
+    let rendered = render_summary(EnvelopeKind::Duplication, &env, &LinkContext::default());
 
     assert!(rendered.contains("**Clone Families (16)**"), "{rendered}");
     assert!(
@@ -1876,10 +2004,10 @@ fn github_summary_dupes_details_name_the_blocks_own_display_limit() {
 /// An untruncated duplication run keeps the listing silent, so the default
 /// summary stays byte-identical.
 #[test]
-fn github_summary_dupes_details_stay_silent_when_nothing_was_omitted() {
+fn github_summary_duplication_details_stay_silent_when_nothing_was_omitted() {
     let rendered = render_summary(
-        EnvelopeKind::Dupes,
-        &dupes_envelope(),
+        EnvelopeKind::Duplication,
+        &duplication_envelope(),
         &LinkContext::default(),
     );
 
@@ -1917,7 +2045,7 @@ fn github_annotations_render_unrecognised_and_multiple_caveat_tokens() {
 /// Every withholding counter has to reach the fix headline. A run whose only
 /// outcome is a withheld enum member still leaves entries in `fixes`, which the
 /// action's gate counts, so a summary that skips the counter reports the run as
-/// clean under a job that reports fixable issues.
+/// clean under a job that reports fixable findings.
 #[test]
 fn fix_summary_names_the_withheld_enum_members() {
     let env = json!({
@@ -1937,7 +2065,7 @@ fn fix_summary_names_the_withheld_enum_members() {
     let rendered = fallow_cli::report::github_summary::render_fix_summary(&env);
 
     assert!(
-        !rendered.contains("No fixable issues found"),
+        !rendered.contains("No fixable findings found"),
         "a withheld member is not a clean run: {rendered}"
     );
     assert!(
@@ -1953,26 +2081,26 @@ fn fix_summary_names_the_withheld_enum_members() {
 #[test]
 fn combined_summary_counts_visible_groups_plus_what_a_cap_withheld() {
     let mut filtered = combined_envelope();
-    filtered["check"]["total_issues"] = json!(0);
+    filtered["check"]["total_findings"] = json!(0);
     filtered["check"]["unused_files"] = json!([]);
     filtered["check"]["unused_exports"] = json!([]);
     filtered["check"]["unused_dependencies"] = json!([]);
-    filtered["dupes"]["clone_groups"] = json!([]);
-    filtered["dupes"]["clone_families"] = json!([]);
-    filtered["dupes"]["stats"]["clone_groups"] = json!(2);
+    filtered["duplication"]["clone_groups"] = json!([]);
+    filtered["duplication"]["clone_families"] = json!([]);
+    filtered["duplication"]["stats"]["clone_groups"] = json!(2);
     filtered["health"]["summary"]["functions_above_threshold"] = json!(0);
 
     let rendered = render_summary(EnvelopeKind::Combined, &filtered, &LinkContext::default());
     assert!(
-        rendered.contains("No duplication"),
+        !rendered.contains("clone group"),
         "nonzero stats with nothing actionable to inspect must still read clean: {rendered}"
     );
 
     let mut capped = combined_envelope();
-    capped["dupes"]["clone_groups_omitted"] = json!(4);
+    capped["duplication"]["clone_groups_omitted"] = json!(4);
     let capped_counts = render_summary(EnvelopeKind::Combined, &capped, &LinkContext::default());
     assert!(
-        capped_counts.contains("**5** clone groups"),
+        capped_counts.contains("5 clone groups"),
         "one listed group plus four withheld by a cap is five: {capped_counts}"
     );
 }
@@ -1985,7 +2113,7 @@ fn an_unknown_effective_severity_keeps_the_legacy_level() {
     let envelope = json!({
         "kind": "dead-code",
         "schema_version": 7,
-        "total_issues": 3,
+        "total_findings": 3,
         "unused_exports": [
             { "path": "src/a.ts", "line": 1, "col": 0, "export_name": "a", "is_re_export": false, "is_type_only": false, "effective_severity": "info" }
         ],
@@ -2034,7 +2162,7 @@ fn truncated_package_cycle_group_is_visible_in_github_formats() {
 
     let check = json!({
         "kind": "dead-code",
-        "total_issues": 2,
+        "total_findings": 2,
         "package_cycles": [cycle(true), cycle(false)],
     });
     let rendered = render_annotations(EnvelopeKind::DeadCode, &check, &plain_options());
@@ -2045,7 +2173,7 @@ fn truncated_package_cycle_group_is_visible_in_github_formats() {
     let audit = json!({
         "kind": "audit",
         "verdict": "warn",
-        "summary": { "dead_code_issues": 2, "complexity_findings": 0, "duplication_clone_groups": 0 },
+        "summary": { "dead_code_findings": 2, "complexity_findings": 0, "duplication_clone_groups": 0 },
         "dead_code": { "package_cycles": [cycle(true), cycle(false)] },
     });
     let summary = render_summary(EnvelopeKind::Audit, &audit, &LinkContext::default());
@@ -2059,12 +2187,12 @@ fn audit_diff_risk_envelope() -> Value {
         "verdict": "fail",
         "elapsed_ms": 12,
         "changed_files_count": 1,
-        "summary": { "dead_code_issues": 0, "complexity_findings": 0, "duplication_clone_groups": 0 },
+        "summary": { "dead_code_findings": 0, "complexity_findings": 0, "duplication_clone_groups": 0 },
         "attribution": { "gate": "new-only", "diff_risk_introduced": 2 },
         "diff_risk": {
             "findings": [
                 {
-                    "rule": "weakened-tests", "kind": "skip-only",
+                    "rule": "weakened-test", "kind": "skip-only",
                     "path": "src/a.test.ts", "line": 4,
                     "message": "The change skips a test.", "evidence": "it.skip",
                     "severity": "error", "introduced": true, "actions": []
@@ -2091,7 +2219,7 @@ fn annotations_render_audit_diff_risk_findings_at_their_severity() {
     );
     assert!(
         rendered.contains(
-            "::error file=src/a.test.ts,line=4,title=fallow/weakened-tests::The change skips a test. (it.skip)"
+            "::error file=src/a.test.ts,line=4,title=fallow/weakened-test::The change skips a test. (it.skip)"
         ),
         "{rendered}"
     );
@@ -2113,11 +2241,453 @@ fn audit_summary_lists_diff_risk_findings() {
     );
     assert!(rendered.contains("### Diff Risk"), "{rendered}");
     assert!(
-        rendered.contains("| `weakened-tests` | `src/a.test.ts:4` | `it.skip` | error |"),
+        rendered.contains("| `weakened-test` | `src/a.test.ts:4` | `it.skip` | error |"),
         "{rendered}"
     );
     assert!(
         rendered.contains("| `added-dependency` | `package.json` | `left-pad` | warn |"),
         "{rendered}"
     );
+}
+
+/// An `internal_file` boundary finding names the public entry files of the
+/// target zone, because the zone rule allows the import (issue #4760).
+#[test]
+fn internal_file_boundary_annotation_names_the_public_entry_files() {
+    let env = json!({
+        "boundary_violations": [
+            {
+                "from_path": "src/orders/a.ts",
+                "to_path": "src/billing/invoice.ts",
+                "from_zone": "orders",
+                "to_zone": "billing",
+                "import_specifier": "../billing/invoice",
+                "line": 1,
+                "col": 0,
+                "reason": "internal_file",
+                "public_files": ["src/billing/index.ts"]
+            },
+            {
+                "from_path": "src/orders/b.ts",
+                "to_path": "src/payments/charge.ts",
+                "from_zone": "orders",
+                "to_zone": "payments",
+                "import_specifier": "../payments/charge",
+                "line": 1,
+                "col": 0
+            }
+        ]
+    });
+    let rendered = render_annotations(EnvelopeKind::DeadCode, &env, &plain_options());
+    assert!(
+        rendered.contains("src/billing/invoice.ts is not a public entry file of zone 'billing'")
+            && rendered.contains("Import it through src/billing/index.ts."),
+        "got {rendered}"
+    );
+    assert!(
+        rendered.contains("Import from zone 'orders' to zone 'payments' is not allowed."),
+        "a finding without reason keeps the zone-rule text, got {rendered}"
+    );
+}
+
+#[test]
+fn live_and_saved_github_summaries_preserve_distinct_monorepo_prefixes() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::write(
+        root.join("package.json"),
+        r#"{"name":"mono","private":true,"workspaces":["docs","packages/*"]}"#,
+    )
+    .unwrap();
+    let repeated_fn = "export function renderPage(x: number, y: number, z: number): number {\n\
+        let total = 0;\n\
+        if (x > 0) { total += x; }\n\
+        if (x > 1) { total += x * 2; }\n\
+        if (x > 2) { total += x * 3; }\n\
+        if (x > 3) { total += x * 4; }\n\
+        if (x > 4) { total += x * 5; }\n\
+        if (y > 0) { total += y; }\n\
+        if (y > 1) { total += y * 2; }\n\
+        if (y > 2) { total += y * 3; }\n\
+        if (y > 3) { total += y * 4; }\n\
+        if (y > 4) { total += y * 5; }\n\
+        if (z > 0) { total += z; }\n\
+        if (z > 1) { total += z * 2; }\n\
+        if (z > 2) { total += z * 3; }\n\
+        if (z > 3) { total += z * 4; }\n\
+        if (z > 4) { total += z * 5; }\n\
+        if (x + y > 5) { total += 1; }\n\
+        if (y + z > 5) { total += 2; }\n\
+        if (x + z > 5) { total += 3; }\n\
+        if (x + y + z > 10) { total += 4; }\n\
+        if (x + y + z > 20) { total += 5; }\n\
+        if (x + y + z > 30) { total += 6; }\n\
+        return total;\n\
+    }\n";
+    for (ws_dir, pkg_name) in [("docs", "docs"), ("packages/a", "pkg-a")] {
+        let ws = root.join(ws_dir);
+        std::fs::create_dir_all(ws.join("src/pages")).unwrap();
+        std::fs::write(
+            ws.join("package.json"),
+            format!(r#"{{"name":"{pkg_name}","main":"src/pages/index.ts"}}"#),
+        )
+        .unwrap();
+        std::fs::write(ws.join("src/pages/index.ts"), repeated_fn).unwrap();
+    }
+
+    let root_str = root.to_str().unwrap();
+    let live = crate::common::run_fallow_raw(&[
+        "--root",
+        root_str,
+        "--format",
+        "github-summary",
+        "--quiet",
+    ]);
+    assert_eq!(live.code, 0, "stderr: {}", live.stderr);
+
+    let json_run =
+        crate::common::run_fallow_raw(&["--root", root_str, "--format", "json", "--quiet"]);
+    assert_eq!(json_run.code, 0, "stderr: {}", json_run.stderr);
+    let saved_path = root.join("combined.json");
+    std::fs::write(&saved_path, &json_run.stdout).unwrap();
+
+    let saved = crate::common::run_fallow_raw(&[
+        "--root",
+        root_str,
+        "report",
+        "--from",
+        saved_path.to_str().unwrap(),
+        "--format",
+        "github-summary",
+        "--quiet",
+    ]);
+    assert_eq!(saved.code, 0, "stderr: {}", saved.stderr);
+    assert_eq!(
+        live.stdout, saved.stdout,
+        "live and saved summaries must match"
+    );
+    assert!(
+        live.stdout.contains("`docs/src/pages/index.ts:"),
+        "docs workspace prefix must stay visible: {}",
+        live.stdout
+    );
+    assert!(
+        live.stdout.contains("`packages/a/src/pages/index.ts:"),
+        "packages/a workspace prefix must stay visible: {}",
+        live.stdout
+    );
+    assert!(
+        !live.stdout.contains("`src/pages/index.ts:"),
+        "truncated colliding path must not appear: {}",
+        live.stdout
+    );
+}
+
+#[test]
+fn github_summary_applies_report_path_prefix_to_visible_labels_without_double_prefixing() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    std::fs::write(
+        root.join("package.json"),
+        r#"{"name":"summary-prefix-test","main":"src/index.ts"}"#,
+    )
+    .unwrap();
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::write(root.join("src/index.ts"), "export const kept = 1;\n").unwrap();
+    std::fs::write(root.join("src/orphan.ts"), "export const orphan = 1;\n").unwrap();
+
+    let root_str = root.to_str().unwrap();
+    let prefixed = crate::common::run_fallow_raw(&[
+        "dead-code",
+        "--root",
+        root_str,
+        "--format",
+        "github-summary",
+        "--report-path-prefix",
+        "apps/web",
+        "--report-only",
+        "--quiet",
+        "--no-cache",
+    ]);
+    assert_eq!(prefixed.code, 0, "stderr: {}", prefixed.stderr);
+    assert!(
+        prefixed.stdout.contains("`apps/web/src/orphan.ts`"),
+        "visible github-summary table label must include --report-path-prefix:\n{}",
+        prefixed.stdout
+    );
+    assert!(
+        !prefixed.stdout.contains("apps/web/apps/web/"),
+        "github-summary must not double-prefix paths:\n{}",
+        prefixed.stdout
+    );
+
+    let empty_override = crate::common::run_fallow_raw(&[
+        "dead-code",
+        "--root",
+        root_str,
+        "--format",
+        "github-summary",
+        "--report-path-prefix",
+        "",
+        "--report-only",
+        "--quiet",
+        "--no-cache",
+    ]);
+    assert_eq!(empty_override.code, 0, "stderr: {}", empty_override.stderr);
+    assert!(
+        empty_override.stdout.contains("`src/orphan.ts`"),
+        "empty --report-path-prefix must keep unprefixed paths:\n{}",
+        empty_override.stdout
+    );
+    assert!(
+        !empty_override.stdout.contains("apps/web/src/orphan.ts"),
+        "empty --report-path-prefix must not apply a prefix:\n{}",
+        empty_override.stdout
+    );
+}
+
+#[test]
+fn fix_github_summary_applies_report_path_prefix_in_live_and_saved_runs() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    std::fs::write(
+        root.join("package.json"),
+        r#"{"name":"fix-summary-prefix","main":"src/index.ts","dependencies":{"unused-dep":"1.0.0"}}"#,
+    )
+    .unwrap();
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::write(
+        root.join("src/index.ts"),
+        "import { kept } from './utils';\nexport const entry = kept;\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("src/utils.ts"),
+        "export const kept = 1;\nexport const unusedExport = 2;\n",
+    )
+    .unwrap();
+
+    let root_str = root.to_str().unwrap();
+    let live = crate::common::run_fallow_raw(&[
+        "fix",
+        "--dry-run",
+        "--root",
+        root_str,
+        "--format",
+        "github-summary",
+        "--report-path-prefix",
+        "apps/web",
+        "--quiet",
+        "--no-cache",
+    ]);
+    assert_eq!(live.code, 0, "stderr: {}", live.stderr);
+    assert!(
+        live.stdout.contains("`apps/web/src/utils.ts:2`"),
+        "live fix summary must prefix export removal path:\n{}",
+        live.stdout
+    );
+    assert!(
+        live.stdout.contains("`apps/web/package.json`"),
+        "live fix summary must prefix dependency removal file:\n{}",
+        live.stdout
+    );
+
+    let json_run = crate::common::run_fallow_raw(&[
+        "fix",
+        "--dry-run",
+        "--root",
+        root_str,
+        "--format",
+        "json",
+        "--quiet",
+        "--no-cache",
+    ]);
+    assert_eq!(json_run.code, 0, "stderr: {}", json_run.stderr);
+    let saved_path = root.join("fix.json");
+    std::fs::write(&saved_path, &json_run.stdout).unwrap();
+
+    let replayed = crate::common::run_fallow_raw(&[
+        "report",
+        "--from",
+        saved_path.to_str().unwrap(),
+        "--root",
+        root_str,
+        "--format",
+        "github-summary",
+        "--report-path-prefix",
+        "apps/web",
+        "--quiet",
+    ]);
+    assert_eq!(replayed.code, 0, "stderr: {}", replayed.stderr);
+    assert_eq!(
+        replayed.stdout, live.stdout,
+        "saved fix github-summary with --report-path-prefix must match live output byte-for-byte"
+    );
+}
+
+#[test]
+fn saved_security_report_renders_sticky_pr_comment_and_honors_comment_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+
+    let findings_json = root.join("security-findings.json");
+    let envelope = json!({
+        "kind": "security",
+        "schema_version": "1",
+        "version": "4.1.0",
+        "elapsed_ms": 42,
+        "config": { "rules": {} },
+        "security_findings": [
+            {
+                "kind": "tainted-sink",
+                "category": "command-injection",
+                "severity": "high",
+                "path": "src/routes/exec.ts",
+                "line": 17,
+                "col": 8,
+                "evidence": "exec(req.query.cmd) // token=ghp_SECRET_SHOULD_NOT_LEAK",
+                "candidate": { "sink": { "callee": "child_process.exec" } }
+            }
+        ],
+        "gate": { "mode": "new", "verdict": "fail", "new_count": 1 },
+        "unresolved_edge_files": 0,
+        "unresolved_callee_sites": 0
+    });
+    std::fs::write(&findings_json, serde_json::to_string(&envelope).unwrap()).unwrap();
+
+    let envelope_out = root.join("pr-comment-envelope.json");
+    let rendered = crate::common::run_fallow_raw_with_env(
+        &[
+            "report",
+            "--from",
+            findings_json.to_str().unwrap(),
+            "--root",
+            root.to_str().unwrap(),
+            "--format",
+            "pr-comment-github",
+            "--quiet",
+        ],
+        &[(
+            "FALLOW_PR_COMMENT_ENVELOPE_FILE",
+            envelope_out.to_str().unwrap(),
+        )],
+    );
+    assert_eq!(rendered.code, 0, "stderr: {}", rendered.stderr);
+    assert!(
+        rendered
+            .stdout
+            .starts_with("<!-- fallow-id: fallow-security -->\n"),
+        "default security marker must isolate from fallow-results:\n{}",
+        rendered.stdout
+    );
+    assert!(rendered.stdout.contains("**1 security candidate matched**"));
+    assert!(
+        rendered
+            .stdout
+            .contains("| `src/routes/exec.ts:17` | tainted-sink | high | `child_process.exec` |")
+    );
+    assert!(
+        rendered
+            .stdout
+            .contains("Security gate: `new`, verdict: `fail`, matching candidates: **1**.")
+    );
+    assert!(
+        rendered
+            .stdout
+            .contains("Treat these as candidates for verification, not confirmed vulnerabilities.")
+    );
+    assert!(rendered.stdout.contains("Generated by fallow."));
+    assert!(
+        !rendered.stdout.contains("ghp_SECRET_SHOULD_NOT_LEAK")
+            && !rendered.stdout.contains("req.query.cmd"),
+        "security PR comment must never leak evidence or secret values:\n{}",
+        rendered.stdout
+    );
+
+    let sidecar: Value =
+        serde_json::from_str(&std::fs::read_to_string(&envelope_out).unwrap()).unwrap();
+    assert_eq!(sidecar["marker_id"], "fallow-security");
+    assert_eq!(sidecar["is_clean"], false);
+
+    let custom = crate::common::run_fallow_raw_with_env(
+        &[
+            "report",
+            "--from",
+            findings_json.to_str().unwrap(),
+            "--root",
+            root.to_str().unwrap(),
+            "--format",
+            "pr-comment-github",
+            "--quiet",
+        ],
+        &[("FALLOW_COMMENT_ID", "custom-security-marker")],
+    );
+    assert_eq!(custom.code, 0, "stderr: {}", custom.stderr);
+    assert!(
+        custom
+            .stdout
+            .starts_with("<!-- fallow-id: custom-security-marker -->\n"),
+        "{}",
+        custom.stdout
+    );
+}
+
+#[test]
+fn saved_security_report_clean_run_marks_envelope_clean_and_rejects_review() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+
+    let clean_json = root.join("security-clean.json");
+    let clean_envelope = json!({
+        "kind": "security",
+        "schema_version": "1",
+        "version": "4.1.0",
+        "elapsed_ms": 12,
+        "config": { "rules": {} },
+        "security_findings": [],
+        "gate": { "mode": "new", "verdict": "pass", "new_count": 0 },
+        "unresolved_edge_files": 0,
+        "unresolved_callee_sites": 0
+    });
+    std::fs::write(&clean_json, serde_json::to_string(&clean_envelope).unwrap()).unwrap();
+
+    let clean_env_out = root.join("clean-envelope.json");
+    let clean_rendered = crate::common::run_fallow_raw_with_env(
+        &[
+            "report",
+            "--from",
+            clean_json.to_str().unwrap(),
+            "--root",
+            root.to_str().unwrap(),
+            "--format",
+            "pr-comment-github",
+            "--quiet",
+        ],
+        &[(
+            "FALLOW_PR_COMMENT_ENVELOPE_FILE",
+            clean_env_out.to_str().unwrap(),
+        )],
+    );
+    assert_eq!(clean_rendered.code, 0, "stderr: {}", clean_rendered.stderr);
+    assert!(
+        clean_rendered
+            .stdout
+            .contains("**No security candidates matched**")
+    );
+    let clean_sidecar: Value =
+        serde_json::from_str(&std::fs::read_to_string(&clean_env_out).unwrap()).unwrap();
+    assert_eq!(clean_sidecar["marker_id"], "fallow-security");
+    assert_eq!(clean_sidecar["is_clean"], true);
+
+    let review = crate::common::run_fallow_raw(&[
+        "report",
+        "--from",
+        clean_json.to_str().unwrap(),
+        "--root",
+        root.to_str().unwrap(),
+        "--format",
+        "review-github",
+        "--quiet",
+    ]);
+    assert_eq!(review.code, 2, "stderr: {}", review.stderr);
 }

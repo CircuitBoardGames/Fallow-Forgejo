@@ -1,14 +1,14 @@
 use std::path::Path;
 use std::time::Duration;
 
-use fallow_api::MutationRunScope;
 use fallow_config::{MutationConfig, MutationOperatorName, OutputFormat};
+use fallow_mutation_runner::MutationRunScope;
 use fallow_output::{
-    MutantLocation, MutantResult, MutantStatus, MutantTestReach, MutationBaselineFailure,
-    MutationCompletion, MutationFunctionResult, MutationIncompleteReason, MutationPlanCountsOutput,
-    MutationPlanDisposition, MutationPlanFile, MutationPlanMutant, MutationPlanOutput,
-    MutationPlanSchemaVersion, MutationReport, MutationSchemaVersion, MutationScopeKind,
-    MutationScopeOutput, MutationStatusCounts, MutationSummary, MutationTimings,
+    GateName, GateStatus, MutantLocation, MutantResult, MutantStatus, MutantTestReach,
+    MutationBaselineFailure, MutationCompletion, MutationFunctionResult, MutationIncompleteReason,
+    MutationPlanCountsOutput, MutationPlanDisposition, MutationPlanFile, MutationPlanMutant,
+    MutationPlanOutput, MutationPlanSchemaVersion, MutationReport, MutationSchemaVersion,
+    MutationScopeKind, MutationScopeOutput, MutationStatusCounts, MutationSummary, MutationTimings,
     MutationWorktreeCheck, TestReachClass,
 };
 use fallow_types::envelope::{ElapsedMs, ToolVersion};
@@ -53,8 +53,10 @@ fn run_text(report: &MutationReport, options: &RunReportOptions<'_>) -> String {
 
 const OPTIONS: RunReportOptions<'static> = RunReportOptions {
     min_score: None,
+    min_coverage: None,
     code: None,
     inspect_flags: Some(""),
+    concurrency_source: None,
 };
 
 fn input(root: &Path, args: MutationArgs, config: MutationConfig) -> MutationCliInput<'_> {
@@ -65,6 +67,8 @@ fn input(root: &Path, args: MutationArgs, config: MutationConfig) -> MutationCli
         output_file: None,
         allow_remote_extends: false,
         no_cache: false,
+        compare_mode: CompareMode::List,
+        production: None,
         threads: 1,
         changed_since: None,
         diff_file: None,
@@ -74,7 +78,20 @@ fn input(root: &Path, args: MutationArgs, config: MutationConfig) -> MutationCli
         config,
         args,
         subcommand: None,
+        host: None,
     }
+}
+
+#[test]
+fn mutation_cli_resolves_as_cli_surface() {
+    let root = Path::new("/repo");
+    let options = run_options(&MutationCliInput {
+        host: Some(crate::run_inputs::cli_host(None)),
+        ..input(root, MutationArgs::default(), MutationConfig::default())
+    })
+    .expect("run options");
+    let surface = options.analysis.host.map(|host| host.surface);
+    assert_eq!(surface, Some(fallow_config::Surface::Cli));
 }
 
 #[test]
@@ -190,89 +207,6 @@ fn mutation_kill_matrix_for_targets_reach_the_run_options_and_exclude_the_full_m
 }
 
 #[test]
-fn mutation_kill_matrix_for_human_report_names_targets_and_shared_kills() {
-    use fallow_output::{
-        MutationKillMatrixTarget, MutationKillMatrixTargetStatus, MutationTargetOnlyKill,
-    };
-
-    let mut measured = report(
-        vec![mutant("m1", "src/math.ts", 1, MutantStatus::Killed)],
-        Vec::new(),
-    );
-    let mut matrix = kill_matrix_fixture();
-    matrix.tests.truncate(2);
-    matrix.coverage_without_kills.clear();
-    matrix.targets = Some(vec![MutationKillMatrixTarget {
-        target: "test/a.test.ts".to_owned(),
-        test_ids: vec!["test/a.test.ts::adds".to_owned()],
-        status: MutationKillMatrixTargetStatus::Complete,
-        reasons: Vec::new(),
-    }]);
-    matrix.tests[0].subsuming_tests.clear();
-    matrix.tests[0].notes = vec!["subsumers-not-computed".to_owned()];
-    matrix.tests[0].target_only_kills = Some(vec![MutationTargetOnlyKill {
-        mutant_id: "m1".to_owned(),
-        targets: vec!["test/b.test.ts::adds".to_owned()],
-    }]);
-    matrix.tests[1].target_only_kills = Some(Vec::new());
-    measured.kill_matrix = matrix;
-    let text = run_text(&measured, &OPTIONS);
-    for expected in [
-        "Target test/a.test.ts: 1 test, complete\n",
-        "Kills shared only with other targets:\n      m1 (also: test/b.test.ts::adds)",
-        "Kills shared only with other targets: none",
-        "Subsumers are not computed: the other tests stop at the first failure.",
-    ] {
-        assert!(text.contains(expected), "missing {expected:?}: {text}");
-    }
-    assert!(!text.contains("Individual subsumers"), "{text}");
-}
-
-#[test]
-fn mutation_kill_matrix_for_human_report_shows_candidates_of_complete_targets() {
-    use fallow_output::{
-        MutationKillMatrixStatus, MutationKillMatrixTarget, MutationKillMatrixTargetStatus,
-    };
-
-    let mut measured = report(
-        vec![mutant("m1", "src/math.ts", 1, MutantStatus::Killed)],
-        Vec::new(),
-    );
-    let mut matrix = kill_matrix_fixture();
-    matrix.status = MutationKillMatrixStatus::Incomplete;
-    matrix.reasons = vec!["incomplete-mutant-results".to_owned()];
-    matrix.targets = Some(vec![
-        MutationKillMatrixTarget {
-            target: "test/a.test.ts".to_owned(),
-            test_ids: vec!["test/a.test.ts::adds".to_owned()],
-            status: MutationKillMatrixTargetStatus::Complete,
-            reasons: Vec::new(),
-        },
-        MutationKillMatrixTarget {
-            target: "test/c.test.ts".to_owned(),
-            test_ids: vec!["test/c.test.ts::loads".to_owned()],
-            status: MutationKillMatrixTargetStatus::Incomplete,
-            reasons: vec!["incomplete-mutant-results".to_owned()],
-        },
-    ]);
-    measured.kill_matrix = matrix;
-    let text = run_text(&measured, &OPTIONS);
-    for expected in [
-        "Test kill evidence: incomplete",
-        "Target test/a.test.ts: 1 test, complete\n",
-        "Target test/c.test.ts: 1 test, incomplete (incomplete-mutant-results)\n",
-        "Only the tests of complete targets can be candidates.",
-        "Redundant-test candidates for review (1)",
-    ] {
-        assert!(text.contains(expected), "missing {expected:?}: {text}");
-    }
-    assert!(
-        !text.contains("Candidates are unavailable because the kill matrix is incomplete."),
-        "{text}"
-    );
-}
-
-#[test]
 fn mutation_plan_rejects_a_kill_matrix_before_analysis() {
     let args = MutationArgs {
         plan: true,
@@ -356,6 +290,7 @@ fn a_recheck_never_samples_whatever_the_config_and_the_flags_say() {
     let digest = crate::mutation_inspect::sha256_hex(b"export const add = (a, b) => a + b;\n");
     let report = serde_json::json!({
         "kind": "mutation",
+        "id_epoch": fallow_output::MUTATION_ID_EPOCH,
         "mutants": [{
             "mutant_id": "a", "file": "src/add.js", "line": 1, "column": 1,
             "span": [0, 1], "operator": "x", "status": "survived",
@@ -364,7 +299,7 @@ fn a_recheck_never_samples_whatever_the_config_and_the_flags_say() {
     });
     let report_path = dir.path().join("report.json");
     std::fs::write(&report_path, serde_json::to_vec(&report).unwrap()).unwrap();
-    let selection = recheck::select(&report_path, dir.path(), &[]).unwrap();
+    let selection = recheck::select(&report_path, dir.path(), &[], None).unwrap();
 
     let config = MutationConfig {
         mutants_per_line: Some(2),
@@ -488,12 +423,17 @@ fn mutant(id: &str, file: &str, rank: u32, status: MutantStatus) -> MutantResult
             operator: "arithmetic-operator".to_owned(),
             function: Some("add".to_owned()),
             function_line: Some(1),
+            function_span: None,
             rank: Some(rank),
             change: None,
+            in_logger_call: false,
         },
         status,
         prune_reason: (status == MutantStatus::Pruned).then(|| "side-effect-sink".to_owned()),
         pending_reason: None,
+        tests_run: None,
+        estimated_test_ms: None,
+        time_cap_ms: None,
         killed_by: (status == MutantStatus::Killed).then(|| "test/a.test.ts::adds".to_owned()),
         covering_tests: if matches!(status, MutantStatus::Survived | MutantStatus::Killed) {
             vec![
@@ -505,25 +445,35 @@ fn mutant(id: &str, file: &str, rank: u32, status: MutantStatus) -> MutantResult
         },
         killing_tests: Vec::new(),
         kill_matrix_complete: false,
+        reliability_notes: Vec::new(),
         static_mutant: false,
         duration_ms: Some(3),
         test_reach: None,
         retried: false,
+        unretried: false,
         attempts: Vec::new(),
         cached: false,
         resumed: false,
+        carried: false,
         type_error_codes: Vec::new(),
+        rejected_before_tests: false,
         equivalence_hint: None,
+        witness: None,
+        timeout_cause: None,
+        failure_kind: None,
+        cause: None,
     }
 }
 
 fn report(mutants: Vec<MutantResult>, reasons: Vec<MutationIncompleteReason>) -> MutationReport {
     let mut counts = MutationStatusCounts::default();
     for mutant in &mutants {
-        counts.add(mutant.status);
+        counts.add_result(mutant);
     }
     MutationReport {
-        schema_version: MutationSchemaVersion::V2,
+        id_epoch: fallow_output::MUTATION_ID_EPOCH,
+        schema_version: MutationSchemaVersion::V1,
+        reach_audit: None,
         version: ToolVersion("0.0.0".to_owned()),
         elapsed_ms: ElapsedMs(0),
         completion: MutationCompletion::from_reasons(reasons),
@@ -534,6 +484,7 @@ fn report(mutants: Vec<MutantResult>, reasons: Vec<MutationIncompleteReason>) ->
         runner: None,
         cache: None,
         resume: None,
+        retry_scope: None,
         summary: MutationSummary::from_results(&mutants),
         kill_matrix: fallow_output::MutationKillMatrix::default(),
         functions: Vec::<MutationFunctionResult>::new(),
@@ -542,6 +493,7 @@ fn report(mutants: Vec<MutantResult>, reasons: Vec<MutationIncompleteReason>) ->
         baseline_failures: Vec::new(),
         skipped_files: Vec::new(),
         unmatched_paths: Vec::new(),
+        unmatched_path_reasons: Vec::new(),
         unloaded_paths: Vec::new(),
         worktree: MutationWorktreeCheck {
             checked: true,
@@ -556,11 +508,159 @@ fn report(mutants: Vec<MutantResult>, reasons: Vec<MutationIncompleteReason>) ->
         typecheck: None,
         recheck: None,
         compare: None,
+        gate_outcomes: None,
+        recording: None,
+        reverted_changes: None,
+        survivor_causes: None,
+        authored: None,
+        journal_run_id: None,
     }
+}
+
+/// The report with the gate entry of `min_score`, as the run sets it before
+/// the serialization.
+fn gated(mut report: MutationReport, min_score: Option<f64>) -> MutationReport {
+    report.gate_outcomes =
+        crate::gates::mutation_gate_outcomes(gate_measurements(&report), min_score, None);
+    report
 }
 
 #[test]
 fn exit_code_is_1_only_when_a_minimum_is_set_and_missed() {
+    let half = || {
+        report(
+            vec![
+                mutant("m1", "src/a.ts", 1, MutantStatus::Killed),
+                mutant("m2", "src/a.ts", 2, MutantStatus::Survived),
+            ],
+            Vec::new(),
+        )
+    };
+    assert_eq!(run_exit_code(&gated(half(), None)), 0);
+    assert_eq!(run_exit_code(&gated(half(), Some(50.0))), 0);
+    assert_eq!(run_exit_code(&gated(half(), Some(50.1))), 1);
+    let unscored = report(
+        vec![mutant("m1", "src/a.ts", 1, MutantStatus::Pruned)],
+        Vec::new(),
+    );
+    assert_eq!(run_exit_code(&gated(unscored, Some(100.0))), 0);
+}
+
+#[test]
+fn the_exit_code_reads_the_gate_entry_and_not_the_score() {
+    let mut failed = report(
+        vec![mutant("m1", "src/a.ts", 1, MutantStatus::Killed)],
+        Vec::new(),
+    );
+    let mut gates = fallow_output::GateOutcomes::new();
+    gates.insert(
+        fallow_output::GateName::MutationMinScore,
+        fallow_output::GateOutcome::measured(fallow_output::GateStatus::Fail, true, 100.0, 80.0),
+    );
+    failed.gate_outcomes = Some(gates);
+    assert_eq!(run_exit_code(&failed), 1);
+    failed.gate_outcomes = None;
+    assert_eq!(run_exit_code(&failed), 0);
+
+    let mut coverage_failed = report(
+        vec![mutant("m1", "src/a.ts", 1, MutantStatus::Killed)],
+        Vec::new(),
+    );
+    let mut gates = fallow_output::GateOutcomes::new();
+    gates.insert(
+        fallow_output::GateName::MutationMinScore,
+        fallow_output::GateOutcome::measured(fallow_output::GateStatus::Pass, true, 100.0, 80.0),
+    );
+    gates.insert(
+        fallow_output::GateName::MutationMinCoverage,
+        fallow_output::GateOutcome::measured(fallow_output::GateStatus::Fail, true, 50.0, 80.0),
+    );
+    coverage_failed.gate_outcomes = Some(gates);
+    assert_eq!(run_exit_code(&coverage_failed), 1);
+}
+
+/// Every score and minimum on a half-percent grid: the exit code is 1
+/// exactly when the published entry is an enforced fail, and that is the
+/// rule `score * 100 < minimum`.
+#[test]
+fn the_exit_code_and_the_gate_entry_agree_on_a_grid_of_scores() {
+    let base = report(Vec::new(), Vec::new());
+    for score_step in 0..=200_u32 {
+        let score = f64::from(score_step) / 200.0;
+        for minimum in 0..=100_u32 {
+            let minimum = f64::from(minimum);
+            let mut report = base.clone();
+            report.summary.score = Some(score);
+            let report = gated(report, Some(minimum));
+            let entry = report
+                .gate_outcomes
+                .as_ref()
+                .and_then(|gates| gates.get(&fallow_output::GateName::MutationMinScore))
+                .expect("a minimum gives an entry");
+            let exit = run_exit_code(&report);
+            assert_eq!(
+                exit,
+                u8::from(entry.fails_run()),
+                "score {score}, minimum {minimum}"
+            );
+            assert_eq!(
+                exit,
+                u8::from(score * 100.0 < minimum),
+                "score {score}, minimum {minimum}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_recheck_drops_the_configured_minimum_so_its_report_has_no_gate_object() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = "export const add = (a, b) => a + b;\n";
+    std::fs::create_dir_all(dir.path().join("src")).unwrap();
+    std::fs::write(dir.path().join("src/add.js"), source).unwrap();
+    let saved = serde_json::json!({
+        "kind": "mutation",
+        "id_epoch": fallow_output::MUTATION_ID_EPOCH,
+        "mutants": [{
+            "mutant_id": "a", "file": "src/add.js", "line": 1, "column": 1,
+            "span": [0, 1], "operator": "x", "status": "survived",
+        }],
+        "files": [{
+            "path": "src/add.js",
+            "source_sha256": crate::mutation_inspect::sha256_hex(source.as_bytes()),
+        }],
+    });
+    let path = dir.path().join("report.json");
+    std::fs::write(&path, serde_json::to_vec(&saved).unwrap()).unwrap();
+    let config = MutationConfig {
+        min_score: Some(80.0),
+        min_coverage: Some(70.0),
+        ..MutationConfig::default()
+    };
+    let cli = input(dir.path(), MutationArgs::default(), config);
+    let mut options = run_options(&cli).unwrap();
+    assert_eq!(
+        apply_recheck(&cli, &mut options, None).unwrap(),
+        MutationThresholds {
+            min_score: Some(80.0),
+            min_coverage: Some(70.0),
+        }
+    );
+    let selection = recheck::select(&path, dir.path(), &[], None).unwrap();
+    let thresholds = apply_recheck(&cli, &mut options, Some(&selection)).unwrap();
+    assert_eq!(thresholds, MutationThresholds::default());
+    let mut rechecked = report(Vec::new(), Vec::new());
+    rechecked.gate_outcomes = crate::gates::mutation_gate_outcomes(
+        gate_measurements(&rechecked),
+        thresholds.min_score,
+        thresholds.min_coverage,
+    );
+    assert!(rechecked.gate_outcomes.is_none());
+    assert_eq!(run_exit_code(&rechecked), 0);
+}
+
+#[test]
+fn the_report_has_a_gate_object_only_when_a_minimum_applies() {
     let half = report(
         vec![
             mutant("m1", "src/a.ts", 1, MutantStatus::Killed),
@@ -568,14 +668,20 @@ fn exit_code_is_1_only_when_a_minimum_is_set_and_missed() {
         ],
         Vec::new(),
     );
-    assert_eq!(run_exit_code(&half, None), 0);
-    assert_eq!(run_exit_code(&half, Some(50.0)), 0);
-    assert_eq!(run_exit_code(&half, Some(50.1)), 1);
-    let unscored = report(
-        vec![mutant("m1", "src/a.ts", 1, MutantStatus::Pruned)],
-        Vec::new(),
+    let ungated = serialize_mutation_json_output(gated(half.clone(), None)).unwrap();
+    assert!(ungated.get("gate_outcomes").is_none(), "{ungated}");
+    let json = serialize_mutation_json_output(gated(half, Some(80.0))).unwrap();
+    assert_eq!(
+        json["gate_outcomes"],
+        serde_json::json!({
+            "mutation-min-score": {
+                "status": "fail",
+                "enforced": true,
+                "observed": 50.0,
+                "threshold": 80.0
+            }
+        })
     );
-    assert_eq!(run_exit_code(&unscored, Some(100.0)), 0);
 }
 
 fn baseline_failure(test_id: Option<&str>, message: Option<&str>) -> MutationBaselineFailure {
@@ -611,7 +717,8 @@ fn a_run_with_baseline_failures_and_no_executed_mutant_exits_2() {
         error.message,
         "no mutant has a test result, because the test suite fails with no active mutant: test/env.test.ts::loads: Invalid environment variables (1 more failure, see `baseline_failures` in the JSON report)"
     );
-    assert!(error.help.is_some());
+    let help = error.help.expect("a help text");
+    assert!(help.contains("`baseline_failures[].message`"), "{help}");
 }
 
 #[test]
@@ -631,8 +738,11 @@ fn a_baseline_failure_does_not_fail_a_run_that_left_mutants_pending() {
         baseline_blocked_run_error(&stopped).is_none(),
         "the time budget or --max-mutants stopped the run, not the baseline failure"
     );
-    assert_eq!(run_exit_code(&stopped, None), 0);
+    assert_eq!(run_exit_code(&stopped), 0);
 }
+
+#[path = "mutation_cli_proof_tests.rs"]
+mod proof_tests;
 
 #[test]
 fn a_run_with_only_runtime_errors_and_baseline_failures_exits_2() {
@@ -658,13 +768,29 @@ fn a_run_with_only_runtime_errors_and_baseline_failures_exits_2() {
 }
 
 #[test]
+fn a_baseline_failure_does_not_fail_a_run_whose_targets_ran() {
+    let mut targeted = report(
+        vec![
+            mutant("m1", "src/a.ts", 1, MutantStatus::NotKilledByTarget),
+            mutant("m2", "src/a.ts", 2, MutantStatus::NoCoverage),
+        ],
+        vec![MutationIncompleteReason::BaselineFailure],
+    );
+    targeted.baseline_failures = vec![baseline_failure(Some("test/env.test.ts::loads"), None)];
+    assert!(
+        baseline_blocked_run_error(&targeted).is_none(),
+        "the target tests ran against the mutant and passed"
+    );
+}
+
+#[test]
 fn a_run_with_only_no_coverage_mutants_and_no_baseline_failure_exits_0() {
     let unreached = report(
         vec![mutant("m1", "src/a.ts", 1, MutantStatus::NoCoverage)],
         Vec::new(),
     );
     assert!(baseline_blocked_run_error(&unreached).is_none());
-    assert_eq!(run_exit_code(&unreached, None), 0);
+    assert_eq!(run_exit_code(&unreached), 0);
 }
 
 #[test]
@@ -678,7 +804,7 @@ fn a_baseline_failure_does_not_fail_a_run_with_an_executed_mutant() {
     );
     partial.baseline_failures = vec![baseline_failure(Some("test/env.test.ts::loads"), None)];
     assert!(baseline_blocked_run_error(&partial).is_none());
-    assert_eq!(run_exit_code(&partial, None), 0);
+    assert_eq!(run_exit_code(&partial), 0);
 }
 
 #[test]
@@ -743,6 +869,29 @@ fn human_baseline_footer_shows_the_test_error_of_a_control_run_failure() {
     )];
     let text = run_text(&confirmation, &OPTIONS);
     assert!(text.contains("\n  Error: Error: boom\n"), "{text}");
+
+    partial.baseline_failures[0].message = Some(
+        "the test did not pass in the dry run of a restarted companion; try --concurrency 1 or set mutation.concurrency to 1; parallel companions may share files or a database: EEXIST: shared budget\n    at test/a.test.ts:3:5".to_owned(),
+    );
+    let text = run_text(&partial, &OPTIONS);
+    assert!(text.contains("try --concurrency 1"), "{text}");
+    assert!(text.contains("mutation.concurrency to 1"), "{text}");
+    assert!(
+        text.contains("\n  Error: EEXIST: shared budget\n"),
+        "{text}"
+    );
+}
+
+#[test]
+fn human_output_keeps_the_saved_results_of_another_epoch() {
+    let mut saved = report(
+        vec![mutant("m1", "src/a.ts", 1, MutantStatus::Survived)],
+        Vec::new(),
+    );
+    let current = run_text(&saved, &OPTIONS);
+    assert!(current.contains("src/a.ts"));
+    saved.id_epoch = 99;
+    assert_eq!(run_text(&saved, &OPTIONS), current);
 }
 
 #[test]
@@ -765,8 +914,10 @@ fn human_run_report_groups_survivors_by_file_in_rank_order() {
         &report,
         &RunReportOptions {
             min_score: Some(50.0),
+            min_coverage: None,
             code: Some(&code),
             inspect_flags: Some(""),
+            concurrency_source: None,
         },
     );
     insta::assert_snapshot!(text);
@@ -786,7 +937,7 @@ fn human_run_report_has_one_line_for_no_tests_and_no_data() {
     let text = run_text(&no_tests, &OPTIONS);
     assert!(
         text.contains(
-            "No tests: the project has no test files, so the 3 mutants have no coverage."
+            "No tests: Fallow found no test files, so the 3 mutants have no coverage.\n  hint: name the test runner in `mutation.runner`."
         ),
         "{text}"
     );
@@ -810,7 +961,7 @@ fn human_run_report_has_one_line_for_no_tests_and_no_data() {
     all_pruned.no_test_files = true;
     let text = run_text(&all_pruned, &OPTIONS);
     assert!(
-        text.contains("No tests: the project has no test files, so no mutant can be killed.\n"),
+        text.contains("No tests: Fallow found no test files, so no mutant can be killed.\n"),
         "{text}"
     );
 
@@ -874,7 +1025,7 @@ fn human_summary_names_pending_equivalent_errors_and_flaky_only_when_not_zero() 
     let text = run_text(&partial, &OPTIONS);
     assert_eq!(
         text.lines().nth(2).unwrap_or_default(),
-        "Score 50.0%  killed 1  survived 1  timeout 0  pending 2  equivalent 1  runtime error 1  flaky 1  partial (mutant-limit)",
+        "Score 50.0%  killed 1  survived 1  timeout 0  unreliable 2  pending 2  equivalent 1  runtime error 1  flaky 1  partial (mutant-limit)",
         "{text}"
     );
 
@@ -908,14 +1059,15 @@ fn the_summary_line_names_the_sampled_out_mutants() {
     let text = run_text(&sampled_report, &OPTIONS);
     assert_eq!(
         text.lines().nth(2).unwrap_or_default(),
-        "Score 100.0%  killed 1  survived 0  timeout 0  pending 2  sampled out 1  partial (sampled-out)",
+        "Score 100.0%  killed 1  survived 0  timeout 0  pending 2 (1 sampled out)  partial (sampled-out)",
         "{text}"
     );
 }
 
-#[test]
-fn the_plan_line_names_the_sampled_out_mutants() {
-    let plan = MutationPlanOutput {
+/// A plan with no mutant, of a project with a supported Vitest.
+fn empty_plan() -> MutationPlanOutput {
+    MutationPlanOutput {
+        id_epoch: fallow_output::MUTATION_ID_EPOCH,
         schema_version: MutationPlanSchemaVersion::V1,
         version: ToolVersion("0.0.0".to_owned()),
         elapsed_ms: ElapsedMs(0),
@@ -923,6 +1075,107 @@ fn the_plan_line_names_the_sampled_out_mutants() {
             kind: MutationScopeKind::All,
             base_ref: None,
         },
+        counts: MutationPlanCountsOutput::default(),
+        mutants: Vec::new(),
+        skipped: None,
+        files: Vec::new(),
+        test_files: Vec::new(),
+        no_test_files: false,
+        framework_config_checked: true,
+        skipped_files: Vec::new(),
+        unmatched_paths: Vec::new(),
+        unmatched_path_reasons: Vec::new(),
+        runner: fallow_output::MutationPlanRunner {
+            name: "vitest".to_owned(),
+            package: "vitest".to_owned(),
+            installed_version: Some("4.1.5".to_owned()),
+            supported_range: ">=4.1.0 <6.0.0".to_owned(),
+            supported: Some(true),
+            message: None,
+            help: None,
+        },
+    }
+}
+
+fn ignored_path() -> Vec<fallow_output::MutationUnmatchedPath> {
+    vec![fallow_output::MutationUnmatchedPath {
+        path: "pkg".to_owned(),
+        reason: "ignored".to_owned(),
+    }]
+}
+
+#[test]
+fn an_ignored_path_is_the_status_of_an_empty_plan_not_missing_tests() {
+    let plan = MutationPlanOutput {
+        scope: MutationScopeOutput {
+            kind: MutationScopeKind::Paths,
+            base_ref: None,
+        },
+        no_test_files: true,
+        unmatched_paths: vec!["/project/pkg".to_owned()],
+        unmatched_path_reasons: ignored_path(),
+        ..empty_plan()
+    };
+    let text = plain(&render_plan(&plan));
+    assert!(
+        text.contains("Unmatched path: pkg (ignorePatterns or a built-in ignore excludes it)\n"),
+        "{text}"
+    );
+    assert!(!text.contains("No tests"), "{text}");
+}
+
+#[test]
+fn an_ignored_path_is_the_status_of_an_empty_run_not_missing_tests() {
+    let mut empty = report(Vec::new(), Vec::new());
+    empty.no_test_files = true;
+    empty.unmatched_paths = vec!["/project/pkg".to_owned()];
+    empty.unmatched_path_reasons = ignored_path();
+    let text = run_text(&empty, &OPTIONS);
+    assert!(
+        text.contains("Unmatched path: pkg (ignorePatterns or a built-in ignore excludes it)\n"),
+        "{text}"
+    );
+    assert!(!text.contains("No tests"), "{text}");
+}
+
+#[test]
+fn a_mutation_ignored_path_names_mutation_ignore_in_plan_and_run_output() {
+    let unmatched = vec![fallow_output::MutationUnmatchedPath {
+        path: "scripts/tool.ts".to_owned(),
+        reason: "mutation-ignored".to_owned(),
+    }];
+    let plan = MutationPlanOutput {
+        scope: MutationScopeOutput {
+            kind: MutationScopeKind::Paths,
+            base_ref: None,
+        },
+        no_test_files: true,
+        unmatched_paths: vec!["scripts/tool.ts".to_owned()],
+        unmatched_path_reasons: unmatched.clone(),
+        ..empty_plan()
+    };
+    let plan_text = plain(&render_plan(&plan));
+    assert!(
+        plan_text.contains("Unmatched path: scripts/tool.ts (mutation.ignore excludes it)\n"),
+        "{plan_text}"
+    );
+    assert!(!plan_text.contains("No tests"), "{plan_text}");
+
+    let mut empty = report(Vec::new(), Vec::new());
+    empty.no_test_files = true;
+    empty.unmatched_paths = vec!["scripts/tool.ts".to_owned()];
+    empty.unmatched_path_reasons = unmatched;
+    let run = run_text(&empty, &OPTIONS);
+    assert!(
+        run.contains("Unmatched path: scripts/tool.ts (mutation.ignore excludes it)\n"),
+        "{run}"
+    );
+    assert!(!run.contains("No tests"), "{run}");
+}
+
+#[test]
+fn the_plan_line_names_the_sampled_out_mutants() {
+    let plan = MutationPlanOutput {
         counts: MutationPlanCountsOutput {
             total: 4,
             planned: 1,
@@ -930,13 +1183,7 @@ fn the_plan_line_names_the_sampled_out_mutants() {
             sampled_out: 2,
             ..MutationPlanCountsOutput::default()
         },
-        mutants: Vec::new(),
-        files: Vec::new(),
-        test_files: Vec::new(),
-        no_test_files: false,
-        framework_config_checked: true,
-        skipped_files: Vec::new(),
-        unmatched_paths: Vec::new(),
+        ..empty_plan()
     };
     let text = plain(&render_plan(&plan));
     assert!(
@@ -955,8 +1202,10 @@ fn the_only_next_step_is_a_read_only_inspect_of_the_saved_report() {
         &survivor,
         &RunReportOptions {
             min_score: None,
+            min_coverage: None,
             code: None,
             inspect_flags: Some(" --root packages/app"),
+            concurrency_source: None,
         },
     );
     let next = text.split("\nNext\n").nth(1).unwrap_or_default();
@@ -972,8 +1221,10 @@ fn the_only_next_step_is_a_read_only_inspect_of_the_saved_report() {
         &survivor,
         &RunReportOptions {
             min_score: None,
+            min_coverage: None,
             code: None,
             inspect_flags: None,
+            concurrency_source: None,
         },
     );
     assert!(
@@ -1020,6 +1271,230 @@ fn the_header_says_that_tests_ran_only_when_a_mutant_ran() {
     insta::assert_snapshot!(text);
 }
 
+fn vitest_runner() -> fallow_output::MutationRunnerOutput {
+    fallow_output::MutationRunnerOutput {
+        name: "vitest".to_owned(),
+        version: "4.1.5".to_owned(),
+        protocol_version: 1,
+        runtime: fallow_output::MutationRuntimeOutput {
+            name: "node".to_owned(),
+            version: "24.0.0".to_owned(),
+        },
+        concurrency: 2,
+        notes: Vec::new(),
+        worker_modes: None,
+    }
+}
+
+#[test]
+fn the_header_distinguishes_executed_cached_and_neutral_runs() {
+    let fake_runner = vitest_runner();
+
+    // The type check rejected the only mutant before its tests, so no test ran.
+    let mut rejected = report(
+        vec![MutantResult {
+            rejected_before_tests: true,
+            ..mutant("m1", "src/a.ts", 1, MutantStatus::CompileError)
+        }],
+        Vec::new(),
+    );
+    rejected.runner = Some(fake_runner.clone());
+    assert!(
+        run_text(&rejected, &OPTIONS).starts_with("Mutation testing\n"),
+        "{}",
+        run_text(&rejected, &OPTIONS)
+    );
+
+    // Executed tests: mutant ran in this invocation.
+    let mut executed = report(
+        vec![mutant("m1", "src/a.ts", 1, MutantStatus::Killed)],
+        Vec::new(),
+    );
+    executed.runner = Some(fake_runner.clone());
+    executed.cache = Some(fallow_output::MutationCacheOutput {
+        hits: 0,
+        stored: 1,
+        dry_run_hits: 0,
+        dry_run_misses: 1,
+        dry_run_miss_reasons: std::collections::BTreeMap::new(),
+        dry_run_stored: 1,
+        not_keyed: Vec::new(),
+        source_key: None,
+        reach_selection: None,
+        test_run: None,
+    });
+    assert!(
+        run_text(&executed, &OPTIONS).starts_with("Mutation testing (ran the project tests)\n"),
+        "{}",
+        run_text(&executed, &OPTIONS)
+    );
+
+    // Partial cache (all mutants cached, but one dry-run missed and executed).
+    let mut partial = report(
+        vec![mutant("m1", "src/a.ts", 1, MutantStatus::Killed)],
+        Vec::new(),
+    );
+    partial.runner = Some(fake_runner.clone());
+    partial.cache = Some(fallow_output::MutationCacheOutput {
+        hits: 1,
+        stored: 0,
+        dry_run_hits: 0,
+        dry_run_misses: 1,
+        dry_run_miss_reasons: std::collections::BTreeMap::new(),
+        dry_run_stored: 0,
+        not_keyed: Vec::new(),
+        source_key: None,
+        reach_selection: None,
+        test_run: None,
+    });
+    assert!(
+        run_text(&partial, &OPTIONS).starts_with("Mutation testing (ran the project tests)\n"),
+        "{}",
+        run_text(&partial, &OPTIONS)
+    );
+
+    // Fully cached run: 0 mutants executed, 0 dry runs executed, all from cache.
+    let mut fully_cached = report(
+        vec![
+            mutant("m1", "src/a.ts", 1, MutantStatus::Killed),
+            mutant("m2", "src/a.ts", 2, MutantStatus::Survived),
+        ],
+        Vec::new(),
+    );
+    fully_cached.runner = Some(fake_runner.clone());
+    fully_cached.cache = Some(fallow_output::MutationCacheOutput {
+        hits: 2,
+        stored: 0,
+        dry_run_hits: 3,
+        dry_run_misses: 0,
+        dry_run_miss_reasons: std::collections::BTreeMap::new(),
+        dry_run_stored: 0,
+        not_keyed: Vec::new(),
+        source_key: None,
+        reach_selection: None,
+        test_run: None,
+    });
+    assert!(
+        run_text(&fully_cached, &OPTIONS)
+            .starts_with("Mutation testing (all results from cache)\n"),
+        "{}",
+        run_text(&fully_cached, &OPTIONS)
+    );
+
+    // Runner present without execution evidence or cache hits -> neutral header.
+    let mut neutral = report(Vec::new(), Vec::new());
+    neutral.runner = Some(fake_runner);
+    assert!(
+        run_text(&neutral, &OPTIONS).starts_with("Mutation testing\n"),
+        "{}",
+        run_text(&neutral, &OPTIONS)
+    );
+}
+
+#[test]
+fn the_header_handles_mixed_recheck_and_authored_provenance() {
+    use fallow_output::{
+        AuthoredMutantResult, AuthoredMutantStatus, MutationAuthoredOutput, MutationCacheOutput,
+        MutationRecheck,
+    };
+
+    let cache_dry_hit = |hits: usize| MutationCacheOutput {
+        hits,
+        stored: 0,
+        dry_run_hits: 1,
+        dry_run_misses: 0,
+        dry_run_miss_reasons: std::collections::BTreeMap::new(),
+        dry_run_stored: 0,
+        not_keyed: Vec::new(),
+        source_key: None,
+        reach_selection: None,
+        test_run: None,
+    };
+    let make_recheck = |killed: usize, carried: usize| MutationRecheck {
+        report_sha256: "a".repeat(64),
+        killed,
+        survived: 0,
+        no_coverage: 0,
+        tests_fail_on_original: 0,
+        unsettled: 0,
+        mutants: Vec::new(),
+        carried,
+        stale_files: Vec::new(),
+    };
+
+    // Mixed recheck: 1 fresh kill + 1 carried no_coverage + dry-run cache hit must say tests ran.
+    let mut carried_nc = mutant("m2", "src/a.ts", 2, MutantStatus::NoCoverage);
+    carried_nc.carried = true;
+    let mut mixed = report(
+        vec![
+            mutant("m1", "src/a.ts", 1, MutantStatus::Killed),
+            carried_nc,
+        ],
+        Vec::new(),
+    );
+    mixed.recheck = Some(make_recheck(1, 1));
+    mixed.cache = Some(cache_dry_hit(0));
+    let mixed_out = run_text(&mixed, &OPTIONS);
+    assert!(
+        mixed_out.starts_with("Mutation testing (ran the project tests)\n"),
+        "fresh kill + carried no_coverage must report tests ran:\n{mixed_out}"
+    );
+
+    // Recheck with only carried kill + dry-run cache hit is not purely cached -> neutral header.
+    let mut carried_kill = mutant("m1", "src/a.ts", 1, MutantStatus::Killed);
+    carried_kill.carried = true;
+    let mut carried_only = report(vec![carried_kill], Vec::new());
+    carried_only.recheck = Some(make_recheck(0, 1));
+    carried_only.cache = Some(cache_dry_hit(0));
+    let carried_out = run_text(&carried_only, &OPTIONS);
+    assert!(
+        carried_out.starts_with("Mutation testing\n"),
+        "carried-only recheck must stay neutral:\n{carried_out}"
+    );
+
+    let authored_kill = || AuthoredMutantResult {
+        id: "a1".to_owned(),
+        author: "reviewer".to_owned(),
+        intent: "check guard".to_owned(),
+        file: "src/a.ts".to_owned(),
+        patch_sha256: "a".repeat(64),
+        source_sha256: Some("b".repeat(64)),
+        status: AuthoredMutantStatus::Killed,
+        reason: None,
+        result: None,
+    };
+
+    // Cached authored kill (0 fresh executions, cache.hits covers authored kill).
+    let mut cached_authored = report(Vec::new(), Vec::new());
+    cached_authored.authored = Some(MutationAuthoredOutput::new(vec![authored_kill()]));
+    cached_authored.cache = Some(cache_dry_hit(1));
+    let cached_authored_out = run_text(&cached_authored, &OPTIONS);
+    assert!(
+        cached_authored_out.starts_with("Mutation testing (all results from cache)\n"),
+        "cached authored kill must not claim tests ran:\n{cached_authored_out}"
+    );
+
+    // Carried authored kill during recheck has ambiguous execution provenance -> neutral header.
+    let mut carried_authored = report(Vec::new(), Vec::new());
+    carried_authored.authored = Some(MutationAuthoredOutput::new(vec![authored_kill()]));
+    carried_authored.recheck = Some(make_recheck(0, 1));
+    carried_authored.cache = Some(cache_dry_hit(0));
+    let carried_authored_out = run_text(&carried_authored, &OPTIONS);
+    assert!(
+        carried_authored_out.starts_with("Mutation testing\n"),
+        "carried authored kill in recheck must stay neutral:\n{carried_authored_out}"
+    );
+
+    // Fresh authored kill with no cache/recheck/resume proves tests ran.
+    let mut fresh_authored = report(Vec::new(), Vec::new());
+    fresh_authored.authored = Some(MutationAuthoredOutput::new(vec![authored_kill()]));
+    let fresh_authored_out = run_text(&fresh_authored, &OPTIONS);
+    assert!(
+        fresh_authored_out.starts_with("Mutation testing (ran the project tests)\n"),
+        "fresh uncached authored kill must report tests ran:\n{fresh_authored_out}"
+    );
+}
+
 #[test]
 fn an_empty_scope_of_paths_or_all_has_no_widen_hint() {
     let mut empty = report(Vec::new(), Vec::new());
@@ -1033,35 +1508,6 @@ fn an_empty_scope_of_paths_or_all_has_no_widen_hint() {
         "{text}"
     );
     assert!(!text.contains("--all"), "{text}");
-}
-
-#[test]
-fn human_counts_use_singular_and_plural_nouns() {
-    let mut one = report(Vec::new(), Vec::new());
-    let failure = |id: &str| MutationBaselineFailure {
-        file: Some("test/a.test.ts".to_owned()),
-        test_id: Some(format!("test/a.test.ts::{id}")),
-        message: None,
-        mutant_ids: Vec::new(),
-    };
-    one.baseline_failures = vec![failure("adds")];
-    let text = run_text(&one, &OPTIONS);
-    assert!(
-        text.contains(
-            "Baseline failure: test/a.test.ts::adds fails with no active mutant, so no mutant uses its result.\n"
-        ),
-        "{text}"
-    );
-    let mut two = one;
-    two.baseline_failures.push(failure("subtracts"));
-    let text = run_text(&two, &OPTIONS);
-    assert!(
-        text.contains(
-            "Baseline failures: 2 tests fail with no active mutant, so no mutant uses their results. First: test/a.test.ts::adds (see --format json)\n"
-        ),
-        "{text}"
-    );
-    assert!(!text.contains("(s)"), "{text}");
 }
 
 #[test]
@@ -1126,8 +1572,10 @@ fn a_long_line_keeps_the_changed_token_in_the_excerpt() {
         &report,
         &RunReportOptions {
             min_score: None,
+            min_coverage: None,
             code: Some(&code),
             inspect_flags: None,
+            concurrency_source: None,
         },
     );
     let line = text
@@ -1165,12 +1613,59 @@ fn a_typecheck_note_says_that_type_level_kills_are_not_counted() {
         },
         concurrency: 1,
         notes: vec!["typecheck-not-run".to_owned()],
+        worker_modes: None,
     });
     let text = run_text(&noted, &OPTIONS);
     assert!(
         text.contains(
             "Type check: the project enables the Vitest type-check pass, and this run did not run it. Type-level kills are not counted.\n"
         ),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_run_states_its_worker_count() {
+    let mut ran = report(
+        vec![mutant("m1", "src/a.ts", 1, MutantStatus::Killed)],
+        Vec::new(),
+    );
+    let text = run_text(&ran, &OPTIONS);
+    assert!(
+        !text.contains("Workers:"),
+        "no line without a runner: {text}"
+    );
+    let runner = |concurrency| fallow_output::MutationRunnerOutput {
+        name: "vitest".to_owned(),
+        version: "5.0.4".to_owned(),
+        protocol_version: 1,
+        runtime: fallow_output::MutationRuntimeOutput {
+            name: "node".to_owned(),
+            version: "v24.0.0".to_owned(),
+        },
+        concurrency,
+        notes: Vec::new(),
+        worker_modes: None,
+    };
+    ran.runner = Some(runner(4));
+    let text = run_text(&ran, &OPTIONS);
+    assert!(
+        text.contains("Workers: 4 runner processes. Pass --concurrency to change the limit.\n"),
+        "{text}"
+    );
+    ran.runner = Some(runner(1));
+    let text = run_text(&ran, &OPTIONS);
+    assert!(
+        text.contains("Workers: 1 runner process. Pass --concurrency to change the limit.\n"),
+        "{text}"
+    );
+    let set = RunReportOptions {
+        concurrency_source: Some("mutation.concurrency"),
+        ..OPTIONS
+    };
+    let text = run_text(&ran, &set);
+    assert!(
+        text.contains("Workers: 1 runner process (the limit comes from mutation.concurrency).\n"),
         "{text}"
     );
 }
@@ -1187,19 +1682,71 @@ fn cached_results_get_one_line_with_the_opt_out() {
     cached.cache = Some(fallow_output::MutationCacheOutput {
         hits: 0,
         stored: 2,
+        dry_run_hits: 0,
+        dry_run_misses: 0,
+        dry_run_miss_reasons: std::collections::BTreeMap::new(),
+        dry_run_stored: 1,
         not_keyed: vec!["dynamic-imports".to_owned(), "file-reads".to_owned()],
+        source_key: None,
+        reach_selection: None,
+        test_run: None,
     });
     let text = run_text(&cached, &OPTIONS);
     assert!(!text.contains("Cache:"), "no line without a hit: {text}");
     cached.cache = Some(fallow_output::MutationCacheOutput {
         hits: 2,
         stored: 0,
+        dry_run_hits: 0,
+        dry_run_misses: 0,
+        dry_run_miss_reasons: std::collections::BTreeMap::new(),
+        dry_run_stored: 0,
         not_keyed: vec!["dynamic-imports".to_owned(), "file-reads".to_owned()],
+        source_key: None,
+        reach_selection: None,
+        test_run: None,
     });
     let text = run_text(&cached, &OPTIONS);
     assert!(
         text.contains(
             "Cache: 2 results came from an earlier run. Pass --no-cache to run each mutant.\n"
+        ),
+        "{text}"
+    );
+    cached.cache = Some(fallow_output::MutationCacheOutput {
+        hits: 2,
+        stored: 0,
+        dry_run_hits: 3,
+        dry_run_misses: 7,
+        dry_run_miss_reasons: std::collections::BTreeMap::new(),
+        dry_run_stored: 0,
+        not_keyed: vec!["dynamic-imports".to_owned(), "file-reads".to_owned()],
+        source_key: None,
+        reach_selection: None,
+        test_run: None,
+    });
+    let text = run_text(&cached, &OPTIONS);
+    assert!(
+        text.contains(
+            "Cache: 2 results and the dry run of 3 of 10 test files came from an earlier run. Pass --no-cache to run each mutant and dry-run each test file.\n"
+        ),
+        "{text}"
+    );
+    cached.cache = Some(fallow_output::MutationCacheOutput {
+        hits: 0,
+        stored: 1,
+        dry_run_hits: 1,
+        dry_run_misses: 0,
+        dry_run_miss_reasons: std::collections::BTreeMap::new(),
+        dry_run_stored: 0,
+        not_keyed: vec!["dynamic-imports".to_owned(), "file-reads".to_owned()],
+        source_key: None,
+        reach_selection: None,
+        test_run: None,
+    });
+    let text = run_text(&cached, &OPTIONS);
+    assert!(
+        text.contains(
+            "Cache: the dry run of 1 of 1 test file came from an earlier run. Pass --no-cache to run each mutant and dry-run each test file.\n"
         ),
         "{text}"
     );
@@ -1249,6 +1796,7 @@ fn a_survivor_type_check_shows_its_counts_and_a_failed_check_says_so() {
             reason: fallow_output::MutationTypecheckSkipReason::NoProject,
             count: 1,
         }],
+        ..Default::default()
     });
     let text = run_text(&checked, &OPTIONS);
     assert!(
@@ -1263,7 +1811,7 @@ fn a_survivor_type_check_shows_its_counts_and_a_failed_check_says_so() {
         checked: 3,
         compile_errors: 0,
         hinted: 2,
-        skipped: Vec::new(),
+        ..Default::default()
     });
     let text = run_text(&checked, &OPTIONS);
     assert!(
@@ -1278,19 +1826,89 @@ fn a_survivor_type_check_shows_its_counts_and_a_failed_check_says_so() {
         checked: 0,
         compile_errors: 0,
         hinted: 0,
-        skipped: Vec::new(),
+        ..Default::default()
     });
     let text = run_text(&checked, &OPTIONS);
     assert!(
         text.contains("Survivor type check: failed, so the 2 survivors keep the status survived\n"),
         "{text}"
     );
+    assert!(!text.contains("before the tests"), "{text}");
+    checked.typecheck = Some(fallow_output::MutationTypecheckOutput {
+        completed: true,
+        mode: Some(fallow_types::mutation_typecheck::TypecheckMode::All),
+        prechecked: Some(83),
+        compile_errors_before_tests: Some(42),
+        unchecked_before_tests: Some(3),
+        precheck_ms: Some(900),
+        ..Default::default()
+    });
+    let text = run_text(&checked, &OPTIONS);
+    assert!(
+        text.contains(
+            "Type check before the tests: 83 checked, 42 do not type-check and ran no test, 3 not checked\n"
+        ),
+        "{text}"
+    );
+    assert!(!text.contains("Survivor type check"), "{text}");
+    assert!(!text.contains("equivalence hint"), "{text}");
+    if let Some(typecheck) = &mut checked.typecheck {
+        typecheck.hinted = 2;
+    }
+    let text = run_text(&checked, &OPTIONS);
+    assert!(
+        text.contains("Type check hints: 2 survivors have an equivalence hint\n"),
+        "{text}"
+    );
+    assert!(!text.contains("Survivor type check"), "{text}");
+    if let Some(typecheck) = &mut checked.typecheck {
+        typecheck.survivors = 4;
+        typecheck.checked = 4;
+        typecheck.compile_errors = 1;
+        typecheck.hinted = 1;
+    }
+    let text = run_text(&checked, &OPTIONS);
+    assert!(
+        text.contains(
+            "Survivor type check: 4 checked, 1 does not type-check\nType check hints: 1 survivor has an equivalence hint\n"
+        ),
+        "{text}"
+    );
+}
+
+/// The flag wins over the config key, also when the flag has no value.
+#[test]
+fn the_typecheck_flag_wins_over_the_config_mode() {
+    use fallow_types::mutation_typecheck::TypecheckMode;
+    let root = Path::new("/project");
+    let mode = |typecheck, configured| {
+        let args = MutationArgs {
+            typecheck,
+            ..MutationArgs::default()
+        };
+        let config = MutationConfig {
+            typecheck: configured,
+            ..MutationConfig::default()
+        };
+        run_options(&input(root, args, config)).unwrap().typecheck
+    };
+    assert_eq!(mode(None, None), TypecheckMode::Off);
+    assert_eq!(mode(None, Some(TypecheckMode::All)), TypecheckMode::All);
+    assert_eq!(
+        mode(Some(TypecheckFlag::Survivors), Some(TypecheckMode::All)),
+        TypecheckMode::Survivors
+    );
+    assert_eq!(
+        mode(Some(TypecheckFlag::All), Some(TypecheckMode::Off)),
+        TypecheckMode::All
+    );
 }
 
 #[test]
 fn inspect_marks_each_line_of_a_multi_line_mutant() {
     let packet = fallow_output::MutationInspectOutput {
-        schema_version: fallow_output::MutationInspectSchemaVersion::V2,
+        id_epoch: fallow_output::MUTATION_ID_EPOCH,
+        schema_version: fallow_output::MutationInspectSchemaVersion::V1,
         version: ToolVersion("0.0.0".to_owned()),
         status: fallow_output::MutationInspectStatus::Fresh,
         stale_reason: None,
@@ -1309,6 +1927,9 @@ fn inspect_marks_each_line_of_a_multi_line_mutant() {
         killed_by: None,
         killing_tests: Vec::new(),
         kill_matrix_complete: false,
+        test_reach: None,
+        replay: None,
+        authored: None,
     };
     let text = plain(&render_inspect(&packet));
     let diff: Vec<&str> = text.lines().skip(2).take(5).collect();
@@ -1380,13 +2001,6 @@ fn human_plan_counts_the_no_coverage_mutants_by_test_reach() {
         }),
     };
     let plan = MutationPlanOutput {
-        schema_version: MutationPlanSchemaVersion::V1,
-        version: ToolVersion("0.0.0".to_owned()),
-        elapsed_ms: ElapsedMs(0),
-        scope: MutationScopeOutput {
-            kind: MutationScopeKind::All,
-            base_ref: None,
-        },
         counts: MutationPlanCountsOutput {
             total: 3,
             no_coverage: 3,
@@ -1397,12 +2011,7 @@ fn human_plan_counts_the_no_coverage_mutants_by_test_reach() {
             entry("m2", Some(TestReachClass::MockedOnly)),
             entry("m3", Some(TestReachClass::MockedOnly)),
         ],
-        files: Vec::new(),
-        test_files: Vec::new(),
-        no_test_files: false,
-        framework_config_checked: true,
-        skipped_files: Vec::new(),
-        unmatched_paths: Vec::new(),
+        ..empty_plan()
     };
     let text = plain(&render_plan(&plan));
     assert!(
@@ -1421,18 +2030,9 @@ fn human_plan_lists_planned_mutants_and_prune_reasons() {
         test_reach: None,
     };
     let plan = MutationPlanOutput {
-        schema_version: MutationPlanSchemaVersion::V1,
-        version: ToolVersion("0.0.0".to_owned()),
-        elapsed_ms: ElapsedMs(0),
-        scope: MutationScopeOutput {
-            kind: MutationScopeKind::All,
-            base_ref: None,
-        },
         counts: MutationPlanCountsOutput {
             total: 4,
             planned: 2,
-            no_coverage: 0,
-            pending: 0,
             pruned_side_effect_sink: 1,
             pruned_generated: 1,
             ..MutationPlanCountsOutput::default()
@@ -1454,10 +2054,7 @@ fn human_plan_lists_planned_mutants_and_prune_reasons() {
             static_test_files: vec!["test/a.test.ts".to_owned()],
         }],
         test_files: vec!["test/a.test.ts".to_owned()],
-        no_test_files: false,
-        framework_config_checked: true,
-        skipped_files: Vec::new(),
-        unmatched_paths: Vec::new(),
+        ..empty_plan()
     };
     insta::assert_snapshot!(render_plan(&plan));
 }
@@ -1467,7 +2064,8 @@ fn inspect_packet(
     stale_reason: Option<fallow_output::MutationStaleReason>,
 ) -> fallow_output::MutationInspectOutput {
     fallow_output::MutationInspectOutput {
-        schema_version: fallow_output::MutationInspectSchemaVersion::V2,
+        id_epoch: fallow_output::MUTATION_ID_EPOCH,
+        schema_version: fallow_output::MutationInspectSchemaVersion::V1,
         version: ToolVersion("0.0.0".to_owned()),
         status,
         stale_reason,
@@ -1481,7 +2079,127 @@ fn inspect_packet(
         killed_by: None,
         killing_tests: Vec::new(),
         kill_matrix_complete: false,
+        test_reach: None,
+        replay: None,
+        authored: None,
     }
+}
+
+fn replay_call(
+    side: fallow_output::MutationReplaySide,
+    index: u32,
+    outcome: fallow_output::MutationReplayOutcome,
+    text: &str,
+) -> fallow_output::MutationReplayCall {
+    fallow_output::MutationReplayCall {
+        side,
+        index,
+        outcome,
+        value: serde_json::Value::Null,
+        text: text.to_owned(),
+    }
+}
+
+fn replay_output(
+    verdict: fallow_output::MutationReplayVerdict,
+    reason: Option<&str>,
+    mutant: (fallow_output::MutationReplayOutcome, &str),
+) -> fallow_output::MutationReplayOutput {
+    use fallow_output::{MutationReplayOutcome, MutationReplaySide};
+    let calls = (1..=3)
+        .flat_map(|index| {
+            [
+                replay_call(
+                    MutationReplaySide::Original,
+                    index,
+                    MutationReplayOutcome::Returned,
+                    "5",
+                ),
+                replay_call(MutationReplaySide::Mutant, index, mutant.0, mutant.1),
+            ]
+        })
+        .collect();
+    fallow_output::MutationReplayOutput {
+        contract_version: 1,
+        verdict,
+        reason: reason.map(str::to_owned),
+        export: Some("add".to_owned()),
+        inputs_checked: 1,
+        input: fallow_output::MutationReplayInput {
+            source: fallow_output::MutationReplayInputSource::Argument,
+            input_id: None,
+            args: vec![serde_json::json!(2), serde_json::json!(3)],
+        },
+        calls_per_side: 3,
+        call_timeout_ms: 5000,
+        clock_ms: 1_767_225_600_000,
+        seed: 1,
+        calls,
+        duration_ms: 10,
+    }
+}
+
+#[test]
+fn an_inspect_replay_shows_both_sides_side_by_side_and_the_verdict() {
+    use fallow_output::{MutationReplayOutcome, MutationReplayVerdict};
+    let mut packet = inspect_packet(fallow_output::MutationInspectStatus::Fresh, None);
+    packet.replay = Some(replay_output(
+        MutationReplayVerdict::Witness,
+        None,
+        (MutationReplayOutcome::Threw, "RangeError: too big"),
+    ));
+    let text = plain(&render_inspect(&packet));
+    assert!(text.contains("Replay  add(2, 3)\n"), "{text}");
+    assert!(text.contains("  call  original  mutant\n"), "{text}");
+    assert!(
+        text.contains("  1     5         threw RangeError: too big\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("Witness: each side gave the same result"),
+        "{text}"
+    );
+    assert!(text.contains("Replay contract 1:"), "{text}");
+
+    for (verdict, reason, expected) in [
+        (
+            MutationReplayVerdict::NoWitnessFound,
+            Some("no witness found (1 input, --args, 3 calls of each side)"),
+            "No witness found (1 input, --args, 3 calls of each side). Another input can still show a difference.",
+        ),
+        (
+            MutationReplayVerdict::Unstable,
+            Some("the calls differ"),
+            "Unstable: the calls differ. A difference that does not repeat is not a witness.",
+        ),
+        (
+            MutationReplayVerdict::Timeout,
+            Some("a call did not end"),
+            "Timeout: a call did not end.",
+        ),
+        (
+            MutationReplayVerdict::NotReplayable,
+            Some("no export holds it"),
+            "Not replayable: no export holds it.",
+        ),
+    ] {
+        packet.replay = Some(replay_output(
+            verdict,
+            reason,
+            (MutationReplayOutcome::Returned, "5"),
+        ));
+        let text = plain(&render_inspect(&packet));
+        assert!(text.contains(expected), "{verdict:?}: {text}");
+        assert!(!text.contains("equivalent"), "{verdict:?}: {text}");
+    }
+    let mut empty = replay_output(
+        MutationReplayVerdict::NotReplayable,
+        Some("x"),
+        (MutationReplayOutcome::Returned, "5"),
+    );
+    empty.calls.clear();
+    packet.replay = Some(empty);
+    assert!(!plain(&render_inspect(&packet)).contains("call  original"));
 }
 
 #[test]
@@ -1533,6 +2251,71 @@ fn the_covered_by_line_names_the_count_and_one_shortened_test() {
     let text = run_text(&report(vec![single], Vec::new()), &OPTIONS);
     assert!(
         text.contains("      covered by 1 test: test/a.test.ts::adds\n"),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_static_survivor_names_the_test_files_of_its_export() {
+    let reach = |tests: &[&str], class: fallow_output::TestReachClass| {
+        Some(fallow_output::MutantTestReach {
+            reach: class,
+            export_name: Some("LABEL".to_owned()),
+            tests: tests.iter().map(|test| (*test).to_owned()).collect(),
+            mocked_targets: Vec::new(),
+        })
+    };
+    let mut named = mutant("m1", "src/a.ts", 1, MutantStatus::Survived);
+    named.static_mutant = true;
+    named.covering_tests = vec!["test/a.test.ts::adds".to_owned()];
+    named.test_reach = reach(
+        &[
+            "test/a.test.ts",
+            "test/b.test.ts",
+            "test/c.test.ts",
+            "test/d.test.ts",
+        ],
+        fallow_output::TestReachClass::Direct,
+    );
+    let mut unnamed = mutant("m2", "src/b.ts", 1, MutantStatus::Survived);
+    unnamed.static_mutant = true;
+    unnamed.test_reach = reach(&[], fallow_output::TestReachClass::Transitive);
+    let text = run_text(&report(vec![named, unnamed], Vec::new()), &OPTIONS);
+    assert!(
+        text.contains(
+            "      test files that name `LABEL`: test/a.test.ts, test/b.test.ts, test/c.test.ts, +1 more\n      covered by 1 test: test/a.test.ts::adds\n"
+        ),
+        "the note comes before the covering tests and shows at most three files: {text}"
+    );
+    assert!(
+        text.contains(
+            "      no test file names `LABEL`: tests reach it only through other modules\n"
+        ),
+        "{text}"
+    );
+
+    let mut mocked = mutant("m3", "src/c.ts", 1, MutantStatus::Survived);
+    mocked.static_mutant = true;
+    mocked.test_reach = reach(
+        &["test/c.test.ts"],
+        fallow_output::TestReachClass::MockedOnly,
+    );
+    let text = run_text(&report(vec![mocked], Vec::new()), &OPTIONS);
+    assert!(
+        text.contains(
+            "      test files that name `LABEL` through a mocked module: test/c.test.ts\n"
+        ),
+        "{text}"
+    );
+
+    let mut packet = inspect_with_tests(1);
+    packet.report_status = Some(MutantStatus::Survived);
+    packet.test_reach = reach(&["test/a.test.ts"], fallow_output::TestReachClass::Direct);
+    let text = plain(&render_inspect(&packet));
+    assert!(
+        text.contains(
+            "\n\ntest files that name `LABEL`: test/a.test.ts\n\n\u{25cf} Covering tests (1)\n"
+        ),
         "{text}"
     );
 }
@@ -1599,16 +2382,6 @@ fn inspect_puts_a_blank_line_before_each_block_after_the_code() {
 }
 
 #[test]
-fn inspect_names_one_hidden_covering_test_in_the_singular() {
-    let text = plain(&render_inspect(&inspect_with_tests(11)));
-    assert!(
-        text.contains("  and 1 more test (see --format json)\n"),
-        "{text}"
-    );
-    assert!(!text.contains("more tests"), "{text}");
-}
-
-#[test]
 fn inspect_shows_ten_covering_tests_with_no_more_line() {
     let text = plain(&render_inspect(&inspect_with_tests(10)));
     assert!(text.contains("  test/a.test.ts::case 10\n"), "{text}");
@@ -1623,8 +2396,10 @@ fn min_score_line(score: Option<f64>, min_score: f64) -> String {
     scored.summary.score = score;
     let options = RunReportOptions {
         min_score: Some(min_score),
+        min_coverage: None,
         code: None,
         inspect_flags: Some(""),
+        concurrency_source: None,
     };
     run_text(&scored, &options)
         .lines()
@@ -1664,13 +2439,13 @@ fn an_error_line_names_its_mutant() {
         Vec::new(),
     );
     errored.errors = vec![
-        fallow_output::MutationRunIssue {
+        fallow_output::MutationRunFinding {
             code: "runtime-error".to_owned(),
             message: "the companion exited".to_owned(),
             mutant_id: Some("m1".to_owned()),
             stderr_tail: None,
         },
-        fallow_output::MutationRunIssue {
+        fallow_output::MutationRunFinding {
             code: "test-files-not-discovered".to_owned(),
             message: "the runner does not list 1 static test file".to_owned(),
             mutant_id: None,
@@ -1689,32 +2464,16 @@ fn an_error_line_names_its_mutant() {
 }
 
 #[test]
-fn skipped_tests_show_as_a_warning() {
-    let mut warned = report(Vec::new(), Vec::new());
-    warned.errors = vec![fallow_output::MutationRunIssue {
-        code: fallow_output::SKIPPED_TESTS_CODE.to_owned(),
-        message: "1 test in the test files of the plan is skipped or todo".to_owned(),
-        mutant_id: None,
-        stderr_tail: None,
-    }];
-    let text = run_text(&warned, &OPTIONS);
-    assert!(
-        text.contains("Warning (skipped-tests): 1 test in the test files"),
-        "{text}"
-    );
-}
-
-#[test]
-fn duplicate_test_ids_show_as_a_warning_and_other_issues_as_errors() {
+fn duplicate_test_ids_show_as_a_warning_and_other_findings_as_errors() {
     let mut warned = report(Vec::new(), Vec::new());
     warned.errors = vec![
-        fallow_output::MutationRunIssue {
+        fallow_output::MutationRunFinding {
             code: fallow_output::DUPLICATE_TEST_IDS_CODE.to_owned(),
             message: "2 dry-run test ids belong to tests with the same title".to_owned(),
             mutant_id: None,
             stderr_tail: None,
         },
-        fallow_output::MutationRunIssue {
+        fallow_output::MutationRunFinding {
             code: "runtime-error".to_owned(),
             message: "the companion exited".to_owned(),
             mutant_id: None,
@@ -1803,8 +2562,10 @@ fn excerpt_sides(code: CodeExcerpt) -> (String, String) {
         &report,
         &RunReportOptions {
             min_score: None,
+            min_coverage: None,
             code: Some(&lookup),
             inspect_flags: None,
+            concurrency_source: None,
         },
     );
     let line = text
@@ -1878,13 +2639,6 @@ fn a_relative_output_file_resolves_against_the_process_directory() {
 #[test]
 fn the_plan_list_shows_twenty_mutants_and_one_more_line() {
     let plan = MutationPlanOutput {
-        schema_version: MutationPlanSchemaVersion::V1,
-        version: ToolVersion("0.0.0".to_owned()),
-        elapsed_ms: ElapsedMs(0),
-        scope: MutationScopeOutput {
-            kind: MutationScopeKind::All,
-            base_ref: None,
-        },
         counts: MutationPlanCountsOutput {
             total: 21,
             planned: 21,
@@ -1900,12 +2654,8 @@ fn the_plan_list_shows_twenty_mutants_and_one_more_line() {
                 test_reach: None,
             })
             .collect(),
-        files: Vec::new(),
         test_files: vec!["test/a.test.ts".to_owned()],
-        no_test_files: false,
-        framework_config_checked: true,
-        skipped_files: Vec::new(),
-        unmatched_paths: Vec::new(),
+        ..empty_plan()
     };
     let text = plain(&render_plan(&plan));
     assert!(text.contains("  p20\n"), "{text}");
@@ -1941,21 +2691,8 @@ fn skipped_files_get_one_line_with_the_count_of_each_reason() {
     );
 
     let mut plan = MutationPlanOutput {
-        schema_version: MutationPlanSchemaVersion::V1,
-        version: ToolVersion("0.0.0".to_owned()),
-        elapsed_ms: ElapsedMs(0),
-        scope: MutationScopeOutput {
-            kind: MutationScopeKind::All,
-            base_ref: None,
-        },
-        counts: MutationPlanCountsOutput::default(),
-        mutants: Vec::new(),
-        files: Vec::new(),
-        test_files: Vec::new(),
-        no_test_files: false,
-        framework_config_checked: true,
         skipped_files: vec![skipped("src/A.vue", "runner-cannot-load")],
-        unmatched_paths: Vec::new(),
+        ..empty_plan()
     };
     let text = plain(&render_plan(&plan));
     assert!(
@@ -2004,6 +2741,17 @@ fn the_runner_config_flag_resolves_inside_the_root() {
     );
 }
 
+#[test]
+fn the_runner_project_flags_reach_the_run_options() {
+    let project = tempfile::tempdir().expect("dir");
+    let args = MutationArgs {
+        runner_projects: vec!["unit".to_owned(), "api".to_owned()],
+        ..MutationArgs::default()
+    };
+    let options = run_options(&input(project.path(), args, MutationConfig::default())).unwrap();
+    assert_eq!(options.runner_projects, ["unit", "api"]);
+}
+
 fn kill_matrix_fixture() -> fallow_output::MutationKillMatrix {
     use fallow_output::{MutationKillMatrix, MutationKillMatrixStatus, MutationTestKillRow};
 
@@ -2042,6 +2790,7 @@ fn kill_matrix_fixture() -> fallow_output::MutationKillMatrix {
             },
         ],
         targets: None,
+        target_mode: None,
     }
 }
 
@@ -2270,4 +3019,566 @@ fn a_hinted_survivor_shows_the_advisory_note() {
     assert!(text.contains("record it in a verdict file"), "{text}");
     let without = run_text(&report(vec![plain], Vec::new()), &OPTIONS);
     assert!(!without.contains("hint: the type"), "{without}");
+}
+
+#[path = "mutation_cli_kill_matrix_tests.rs"]
+mod kill_matrix_targets;
+
+#[test]
+fn min_score_flag_with_the_target_first_mode_is_an_input_error() {
+    let root = Path::new("/project");
+    let target_first = MutationArgs {
+        min_score: Some(80.0),
+        kill_matrix_for: vec!["test/a.test.ts".to_owned()],
+        ..MutationArgs::default()
+    };
+    let error = min_score(&input(
+        root,
+        target_first.clone(),
+        MutationConfig::default(),
+    ))
+    .expect_err("the target-first mode has no score");
+    assert_eq!(error.exit_code, 2);
+    assert!(
+        error.message.contains("--kill-matrix-full"),
+        "{}",
+        error.message
+    );
+
+    let full = MutationArgs {
+        kill_matrix_full: true,
+        ..target_first
+    };
+    assert_eq!(
+        min_score(&input(root, full, MutationConfig::default())).unwrap(),
+        Some(80.0)
+    );
+    let configured = MutationConfig {
+        min_score: Some(80.0),
+        ..MutationConfig::default()
+    };
+    let targets_only = MutationArgs {
+        kill_matrix_for: vec!["test/a.test.ts".to_owned()],
+        ..MutationArgs::default()
+    };
+    assert_eq!(
+        min_score(&input(root, targets_only, configured)).unwrap(),
+        Some(80.0),
+        "the project minScore skips the gate instead of failing the run"
+    );
+}
+
+#[test]
+fn min_coverage_validates_range_and_prefers_flag_over_config() {
+    let root = Path::new(".");
+    let configured = MutationConfig {
+        min_coverage: Some(75.0),
+        ..MutationConfig::default()
+    };
+    assert_eq!(
+        min_coverage(&input(root, MutationArgs::default(), configured.clone())).unwrap(),
+        Some(75.0)
+    );
+    let flagged = MutationArgs {
+        min_coverage: Some(90.0),
+        ..MutationArgs::default()
+    };
+    assert_eq!(
+        min_coverage(&input(root, flagged, configured)).unwrap(),
+        Some(90.0)
+    );
+    for invalid in [-1.0, 100.1, f64::NAN, f64::INFINITY] {
+        let args = MutationArgs {
+            min_coverage: Some(invalid),
+            ..MutationArgs::default()
+        };
+        let error = min_coverage(&input(root, args, MutationConfig::default()))
+            .expect_err("out of range min-coverage fails");
+        assert_eq!(error.exit_code, 2);
+        assert!(
+            error.message.contains("--min-coverage"),
+            "{}",
+            error.message
+        );
+    }
+}
+
+#[test]
+fn human_output_renders_minimum_coverage_met_missed_and_not_measured() {
+    let covered_half = {
+        let mut r = report(
+            vec![
+                mutant("m1", "src/a.ts", 1, MutantStatus::Killed),
+                mutant("m2", "src/a.ts", 2, MutantStatus::NoCoverage),
+            ],
+            Vec::new(),
+        );
+        r.summary.coverage = Some(0.5);
+        r
+    };
+    let missed = run_text(
+        &covered_half,
+        &RunReportOptions {
+            min_coverage: Some(80.0),
+            ..OPTIONS
+        },
+    );
+    assert!(missed.contains("Minimum coverage 80%: missed"), "{missed}");
+
+    let met = run_text(
+        &covered_half,
+        &RunReportOptions {
+            min_coverage: Some(50.0),
+            ..OPTIONS
+        },
+    );
+    assert!(met.contains("Minimum coverage 50%: met"), "{met}");
+
+    let unmeasured = report(Vec::new(), Vec::new());
+    let skipped = run_text(
+        &unmeasured,
+        &RunReportOptions {
+            min_coverage: Some(50.0),
+            ..OPTIONS
+        },
+    );
+    assert!(
+        skipped.contains("Minimum coverage 50%: not measured"),
+        "{skipped}"
+    );
+
+    // 399 of 499 covered (79.9599...%) at minimum 80 must not print "Coverage 80.0%".
+    let mut tight = report(Vec::new(), Vec::new());
+    tight.summary.counts.total = 499;
+    tight.summary.counts.killed = 399;
+    tight.summary.counts.no_coverage = 100;
+    tight.summary.score = Some(1.0);
+    tight.summary.coverage = Some(399.0 / 499.0);
+    let tight_text = run_text(
+        &tight,
+        &RunReportOptions {
+            min_coverage: Some(80.0),
+            ..OPTIONS
+        },
+    );
+    assert!(
+        tight_text.contains("Coverage 79.96%  no coverage 100"),
+        "{tight_text}"
+    );
+    assert!(
+        tight_text.contains("Minimum coverage 80%: missed"),
+        "{tight_text}"
+    );
+}
+
+#[path = "mutation_cli_retry_scope_tests.rs"]
+mod retry_scope;
+
+#[path = "mutation_cli_time_cap_tests.rs"]
+mod time_cap;
+
+#[path = "mutation_cli_reach_tests.rs"]
+mod reach_line;
+
+#[path = "mutation_cli_watchdog_tests.rs"]
+mod watchdog_note;
+
+#[path = "mutation_cli_timeout_cause_tests.rs"]
+mod timeout_cause;
+
+#[test]
+fn repeat_dry_run_refuses_the_reach_check() {
+    let root = Path::new("/repo");
+    let args = MutationArgs {
+        repeat_dry_run: true,
+        reach_selection: Some(ReachSelectionFlag::Check),
+        ..MutationArgs::default()
+    };
+    let error = run_options(&input(root, args, MutationConfig::default()))
+        .expect_err("the two flags conflict");
+    assert!(
+        error.message.contains("--repeat-dry-run"),
+        "{}",
+        error.message
+    );
+}
+
+#[test]
+fn the_mutants_document_conflicts_with_a_plan_and_fails_closed_before_a_run() {
+    use clap::Parser;
+    #[derive(Parser)]
+    struct Command {
+        #[command(flatten)]
+        args: MutationArgs,
+    }
+    assert!(Command::try_parse_from(["mutation", "--mutants", "authored.json", "--plan"]).is_err());
+    // A recheck takes the document to run the authored mutants of the report.
+    assert!(
+        Command::try_parse_from(["mutation", "--mutants", "authored.json", "--recheck"]).is_ok()
+    );
+    let dir = tempfile::tempdir().expect("dir");
+    let document = dir.path().join("authored.json");
+    std::fs::write(
+        &document,
+        r#"[{"id":"a","source":"../outside.ts","find":"x","replace":"y","intent":"i","author":"a"}]"#,
+    )
+    .expect("write");
+    let args = MutationArgs {
+        authored_mutants: Some(document),
+        ..MutationArgs::default()
+    };
+    let error = run_inner(&input(dir.path(), args, MutationConfig::default()))
+        .expect_err("a source outside the root stops the run");
+    assert_eq!(
+        error.code.as_deref(),
+        Some("FALLOW_MUTATION_AUTHORED_INVALID")
+    );
+    assert_eq!(error.exit_code, 2);
+}
+
+#[test]
+fn a_recheck_merges_the_earlier_authored_mutants_that_it_did_not_run() {
+    use fallow_output::{AuthoredMutantResult, AuthoredMutantRun, AuthoredMutantStatus};
+    let dir = tempfile::tempdir().unwrap();
+    let source = "export const add = (a, b) => a + b;\n";
+    std::fs::create_dir_all(dir.path().join("src")).unwrap();
+    std::fs::write(dir.path().join("src/add.js"), source).unwrap();
+    let sha = crate::mutation_inspect::sha256_hex(source.as_bytes());
+    let spec = |id: &str| fallow_mutation_runner::AuthoredMutantSpec {
+        id: id.to_owned(),
+        source: "src/add.js".to_owned(),
+        find: "a + b".to_owned(),
+        replace: "a - b".to_owned(),
+        intent: "i".to_owned(),
+        author: "reviewer".to_owned(),
+        source_sha256: None,
+    };
+    let entry = |id: &str, status: AuthoredMutantStatus| AuthoredMutantResult {
+        id: id.to_owned(),
+        author: "reviewer".to_owned(),
+        intent: "i".to_owned(),
+        file: "src/add.js".to_owned(),
+        patch_sha256: fallow_mutation_runner::authored_patch_sha256(&spec(id)),
+        source_sha256: Some(sha.clone()),
+        status,
+        reason: None,
+        result: Some(AuthoredMutantRun {
+            mutant_id: format!("{id}-mutant"),
+            line: 1,
+            column: 29,
+            span: Some((29, 34)),
+            function: None,
+            mode: None,
+            killed_by: None,
+            covering_tests: Vec::new(),
+        }),
+    };
+    // A kill whose test file is gone does not carry, and an entry without a
+    // run result carries without a count.
+    let mut lost_kill = entry("lost-kill", AuthoredMutantStatus::Killed);
+    lost_kill.result.as_mut().unwrap().killed_by = Some("test/gone.test.js::t".to_owned());
+    let mut not_applied = entry("z-no-match", AuthoredMutantStatus::DoesNotApply);
+    not_applied.result = None;
+    not_applied.reason = Some(fallow_output::AuthoredNotAppliedReason::NoMatch);
+    let saved = serde_json::json!({
+        "kind": "mutation",
+        "id_epoch": fallow_output::MUTATION_ID_EPOCH,
+        "mutants": [],
+        "files": [{ "path": "src/add.js", "source_sha256": sha }],
+        "authored": { "mutants": [
+            entry("rerun", AuthoredMutantStatus::Survived),
+            entry("kept", AuthoredMutantStatus::Survived),
+            lost_kill,
+            not_applied,
+        ] },
+    });
+    let path = dir.path().join("report.json");
+    std::fs::write(&path, serde_json::to_vec(&saved).unwrap()).unwrap();
+    let document = [spec("rerun"), spec("kept")]
+        .into_iter()
+        .map(|spec| (spec.id.clone(), spec))
+        .collect();
+    let selection =
+        recheck::select(&path, dir.path(), &["rerun".to_owned()], Some(&document)).unwrap();
+    let mut run = report(Vec::new(), Vec::new());
+    run.authored = Some(fallow_output::MutationAuthoredOutput::new(vec![entry(
+        "rerun",
+        AuthoredMutantStatus::Killed,
+    )]));
+
+    let recheck = selection.merge_into(&mut run);
+
+    let authored = run.authored.as_ref().unwrap();
+    let statuses: Vec<_> = authored
+        .mutants
+        .iter()
+        .map(|entry| (entry.id.as_str(), entry.status))
+        .collect();
+    assert_eq!(
+        statuses,
+        [
+            ("kept", AuthoredMutantStatus::Survived),
+            ("rerun", AuthoredMutantStatus::Killed),
+            ("z-no-match", AuthoredMutantStatus::DoesNotApply)
+        ]
+    );
+    assert_eq!(recheck.carried, 1);
+    assert!(recheck.stale_files.is_empty());
+    assert_eq!(recheck.killed, 1);
+    assert_eq!(recheck.mutants[0].authored_id.as_deref(), Some("rerun"));
+    assert_eq!(recheck.mutants[0].mutant_id, "rerun-mutant");
+}
+
+#[test]
+fn recheck_merge_preserves_overlay_mode_on_new_and_carried_entries() {
+    use fallow_output::{
+        AuthoredMutantMode, AuthoredMutantResult, AuthoredMutantRun, AuthoredMutantStatus,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let source = "export const LIMIT = 3;\n";
+    std::fs::create_dir_all(dir.path().join("src")).unwrap();
+    std::fs::write(dir.path().join("src/limit.ts"), source).unwrap();
+    let sha = crate::mutation_inspect::sha256_hex(source.as_bytes());
+    let spec = |id: &str| fallow_mutation_runner::AuthoredMutantSpec {
+        id: id.to_owned(),
+        source: "src/limit.ts".to_owned(),
+        find: "LIMIT = 3".to_owned(),
+        replace: "LIMIT = 4".to_owned(),
+        intent: "raise limit".to_owned(),
+        author: "reviewer".to_owned(),
+        source_sha256: None,
+    };
+    let overlay_entry = |id: &str, status: AuthoredMutantStatus| AuthoredMutantResult {
+        id: id.to_owned(),
+        author: "reviewer".to_owned(),
+        intent: "raise limit".to_owned(),
+        file: "src/limit.ts".to_owned(),
+        patch_sha256: fallow_mutation_runner::authored_patch_sha256(&spec(id)),
+        source_sha256: Some(sha.clone()),
+        status,
+        reason: None,
+        result: Some(AuthoredMutantRun {
+            mutant_id: format!("{id}-mutant"),
+            line: 1,
+            column: 13,
+            span: Some((13, 22)),
+            function: None,
+            mode: Some(AuthoredMutantMode::Overlay),
+            killed_by: None,
+            covering_tests: vec!["test/limit.test.ts::checks".to_owned()],
+        }),
+    };
+    let saved = serde_json::json!({
+        "kind": "mutation",
+        "id_epoch": fallow_output::MUTATION_ID_EPOCH,
+        "mutants": [],
+        "authored": { "mutants": [
+            overlay_entry("ov-carried", AuthoredMutantStatus::Survived),
+            overlay_entry("ov-rerun", AuthoredMutantStatus::Survived),
+        ] },
+    });
+    let path = dir.path().join("report.json");
+    std::fs::write(&path, serde_json::to_vec(&saved).unwrap()).unwrap();
+    let document = [spec("ov-carried"), spec("ov-rerun")]
+        .into_iter()
+        .map(|spec| (spec.id.clone(), spec))
+        .collect();
+    let selection =
+        recheck::select(&path, dir.path(), &["ov-rerun".to_owned()], Some(&document)).unwrap();
+    let mut run = report(Vec::new(), Vec::new());
+    run.authored = Some(fallow_output::MutationAuthoredOutput::new(vec![
+        overlay_entry("ov-rerun", AuthoredMutantStatus::Killed),
+    ]));
+
+    let recheck = selection.merge_into(&mut run);
+
+    let authored = run.authored.as_ref().unwrap();
+    assert_eq!(authored.mutants.len(), 2);
+    assert_eq!(authored.mutants[0].id, "ov-carried");
+    assert_eq!(authored.mutants[0].status, AuthoredMutantStatus::Survived);
+    assert_eq!(
+        authored.mutants[0].result.as_ref().and_then(|r| r.mode),
+        Some(AuthoredMutantMode::Overlay)
+    );
+    assert_eq!(authored.mutants[1].id, "ov-rerun");
+    assert_eq!(authored.mutants[1].status, AuthoredMutantStatus::Killed);
+    assert_eq!(
+        authored.mutants[1].result.as_ref().and_then(|r| r.mode),
+        Some(AuthoredMutantMode::Overlay)
+    );
+    assert_eq!(recheck.carried, 1);
+    assert_eq!(recheck.killed, 1);
+    assert_eq!(recheck.mutants[0].authored_id.as_deref(), Some("ov-rerun"));
+    assert_eq!(recheck.mutants[0].mutant_id, "ov-rerun-mutant");
+}
+
+#[test]
+fn unranked_human_survivors_order_behavioral_before_string_and_logger_noise() {
+    let mut logger_removed = mutant("m-logger", "src/a.ts", 1, MutantStatus::Survived);
+    logger_removed.location.rank = None;
+    logger_removed.location.line = 2;
+    logger_removed.location.operator = "removed-call".to_owned();
+    logger_removed.location.in_logger_call = true;
+
+    let mut regular_string = mutant("m-string", "src/a.ts", 2, MutantStatus::Survived);
+    regular_string.location.rank = None;
+    regular_string.location.line = 3;
+    regular_string.location.operator = "string-literal".to_owned();
+
+    let mut relational = mutant("m-rel", "src/a.ts", 3, MutantStatus::Survived);
+    relational.location.rank = None;
+    relational.location.line = 4;
+    relational.location.operator = "relational-operator".to_owned();
+
+    let run = report(vec![logger_removed, regular_string, relational], Vec::new());
+    let text = run_text(&run, &OPTIONS);
+    let rel_pos = text.find("id m-rel").expect("relational shown");
+    let str_pos = text.find("id m-string").expect("string shown");
+    let log_pos = text.find("id m-logger").expect("logger shown");
+    assert!(
+        rel_pos < str_pos && str_pos < log_pos,
+        "expected relational < string < logger in human output:\n{text}"
+    );
+}
+
+#[test]
+fn ignore_static_flag_overrides_config_and_plan_refuses_it() {
+    let root = Path::new("/project");
+    let unset = run_options(&input(
+        root,
+        MutationArgs::default(),
+        MutationConfig::default(),
+    ))
+    .unwrap();
+    assert_eq!(unset.ignore_static, None);
+
+    let enabled = run_options(&input(
+        root,
+        MutationArgs {
+            ignore_static: true,
+            ..MutationArgs::default()
+        },
+        MutationConfig {
+            ignore_static: Some(false),
+            ..MutationConfig::default()
+        },
+    ))
+    .unwrap();
+    assert_eq!(enabled.ignore_static, Some(true));
+
+    let disabled = run_options(&input(
+        root,
+        MutationArgs {
+            no_ignore_static: true,
+            ..MutationArgs::default()
+        },
+        MutationConfig {
+            ignore_static: Some(true),
+            ..MutationConfig::default()
+        },
+    ))
+    .unwrap();
+    assert_eq!(disabled.ignore_static, Some(false));
+
+    for args in [
+        MutationArgs {
+            plan: true,
+            ignore_static: true,
+            ..MutationArgs::default()
+        },
+        MutationArgs {
+            plan: true,
+            no_ignore_static: true,
+            ..MutationArgs::default()
+        },
+    ] {
+        let error = run_inner(&input(root, args, MutationConfig::default()))
+            .expect_err("plan cannot detect static mutants");
+        assert_eq!(error.exit_code, 2);
+        assert!(
+            error.message.contains("--ignore-static"),
+            "{}",
+            error.message
+        );
+    }
+}
+
+#[test]
+fn human_output_reports_ignored_static_count_only_when_nonzero() {
+    let base = report(
+        vec![mutant("m1", "src/a.ts", 1, MutantStatus::Killed)],
+        Vec::new(),
+    );
+    let base_text = run_text(&base, &OPTIONS);
+    assert!(
+        !base_text.contains("ignored static") && !base_text.contains("Ignored static"),
+        "default output stays clean:\n{base_text}"
+    );
+
+    let mut ignored = mutant("m2", "src/a.ts", 2, MutantStatus::Pruned);
+    ignored.static_mutant = true;
+    ignored.prune_reason = Some(fallow_output::IGNORED_STATIC_REASON.to_owned());
+    let with_ignored = report(
+        vec![mutant("m1", "src/a.ts", 1, MutantStatus::Killed), ignored],
+        Vec::new(),
+    );
+    let text = run_text(&with_ignored, &OPTIONS);
+    assert!(text.contains("ignored static 1"), "{text}");
+    assert!(
+        text.contains(
+            "Ignored static: 1 mutant in module-level code did not run (--ignore-static); excluded from the score."
+        ),
+        "{text}"
+    );
+    assert!(text.contains("Pruned: 1 ignored-static"), "{text}");
+}
+
+#[test]
+fn authored_human_output_marks_whole_file_overlays() {
+    use fallow_output::{
+        AuthoredMutantMode, AuthoredMutantResult, AuthoredMutantRun, AuthoredMutantStatus,
+        MutationAuthoredOutput,
+    };
+
+    let make = |id: &str, mode: Option<AuthoredMutantMode>| AuthoredMutantResult {
+        id: id.to_owned(),
+        author: "reviewer".to_owned(),
+        intent: format!("intent of {id}"),
+        file: "src/retry.ts".to_owned(),
+        patch_sha256: "a".repeat(64),
+        source_sha256: Some("b".repeat(64)),
+        status: AuthoredMutantStatus::Killed,
+        reason: None,
+        result: Some(AuthoredMutantRun {
+            mutant_id: format!("mid-{id}"),
+            line: 3,
+            column: 0,
+            span: Some((10, 20)),
+            function: None,
+            mode,
+            killed_by: Some("test/retry.test.ts::t1".to_owned()),
+            covering_tests: vec!["test/retry.test.ts::t1".to_owned()],
+        }),
+    };
+    let section = MutationAuthoredOutput::new(vec![
+        make("ov", Some(AuthoredMutantMode::Overlay)),
+        make("sw", None),
+    ]);
+    let rendered = super::authored_human::render(&section);
+    let ov_line = rendered
+        .lines()
+        .find(|line| line.contains("ov"))
+        .expect("overlay line");
+    let sw_line = rendered
+        .lines()
+        .find(|line| line.contains("sw"))
+        .expect("switch line");
+    assert!(
+        ov_line.contains("whole file"),
+        "overlay line must mention whole file: {ov_line}"
+    );
+    assert!(
+        !sw_line.contains("whole file"),
+        "switch line must not mention whole file: {sw_line}"
+    );
 }

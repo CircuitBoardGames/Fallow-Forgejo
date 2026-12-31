@@ -29,6 +29,9 @@ vi.mock("node:fs", () => ({
   unlinkSync: (p: string) => {
     delete mockFiles[p];
   },
+  copyFileSync: (from: string, to: string) => {
+    mockFiles[to] = mockFiles[from];
+  },
   renameSync: (from: string, to: string) => {
     mockFiles[to] = mockFiles[from];
     delete mockFiles[from];
@@ -92,6 +95,10 @@ vi.mock("node:crypto", () => ({
     },
   }),
   verify: () => true,
+}));
+
+vi.mock("@noble/post-quantum/ml-dsa.js", () => ({
+  ml_dsa65: { verify: () => true },
 }));
 
 const respond = (statusCode: number, body: Buffer) => {
@@ -182,6 +189,7 @@ vi.mock("vscode", () => ({
 }));
 
 import {
+  announceReleaseGap,
   cancelReleaseRetry,
   downloadBinary,
   downloadCliBinary,
@@ -202,8 +210,10 @@ const outputChannel = { appendLine: (line: string) => outputLines.push(line) } a
 const installOldBinaries = () => {
   mockFiles[lspPath] = oldBytes;
   mockFiles[`${lspPath}.sig`] = signatureBytes;
+  mockFiles[`${lspPath}.mldsa65.sig`] = signatureBytes;
   mockFiles[cliPath] = oldBytes;
   mockFiles[`${cliPath}.sig`] = signatureBytes;
+  mockFiles[`${cliPath}.mldsa65.sig`] = signatureBytes;
   mockFiles[path.join(binDir, ".fallow-version")] = "2.25.0";
 };
 
@@ -221,6 +231,10 @@ const publishedRelease = () => {
       {
         name: `${name}-${target}${extension}.sig`,
         browser_download_url: `https://example.invalid/${name}.sig`,
+      },
+      {
+        name: `${name}-${target}${extension}.mldsa65.sig`,
+        browser_download_url: `https://example.invalid/${name}.mldsa65.sig`,
       },
     ]),
   });
@@ -266,6 +280,7 @@ describe("downloadBinary while the release is not published", () => {
     expect(mockFiles[lspPath]).toBe(oldBytes);
     expect(mockFiles[cliPath]).toBe(oldBytes);
     expect(errorMessages).toEqual([]);
+    announceReleaseGap();
     expect(infoMessages).toHaveLength(1);
     expect(infoMessages[0]).toMatch(/release v2\.26\.0 is not published yet/u);
     expect(infoMessages[0]).toMatch(/retries in the background/u);
@@ -328,8 +343,10 @@ describe("downloadBinary while the release is not published", () => {
     installOldBinaries();
     await downloadBinary(fakeContext, outputChannel);
     await downloadCliBinary(fakeContext, outputChannel);
+    announceReleaseGap();
     await downloadCliBinary(fakeContext, outputChannel);
 
+    announceReleaseGap();
     expect(infoMessages).toHaveLength(1);
     expect(
       outputLines.filter((line) => line.includes("is not published yet; using the installed")),
@@ -346,6 +363,7 @@ describe("downloadBinary while the release is not published", () => {
     const result = await downloadBinary(fakeContext, outputChannel);
 
     expect(result).toBe(lspPath);
+    announceReleaseGap();
     expect(infoMessages[0]).not.toMatch(/retries in the background/u);
     expect(outputLines.some((line) => line.includes("retrying the release download"))).toBe(false);
     publishedRelease();

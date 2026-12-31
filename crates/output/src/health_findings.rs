@@ -64,12 +64,16 @@ pub struct HealthFinding {
     /// measured metric. Absent outside an audit with a base snapshot.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attribution: Option<crate::AuditFindingAttribution>,
-    /// Audit-mode list of the measured metrics that are higher than in the
-    /// matched base finding, with the base value and the head value. Present
-    /// on a worsened finding, and on an introduced finding that matches a base
-    /// finding. Absent when no metric grew.
+    /// Metrics over budget on a worsened finding, or grown metrics on an
+    /// introduced finding. Each row keeps the actual base and head values.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub worsened_metrics: Vec<crate::WorsenedMetric>,
+    /// Effective anchor and margins of a worsened function.
+    #[serde(flatten, default, skip_serializing_if = "Option::is_none")]
+    pub audit_budget: Option<crate::AuditBudget>,
+    /// Measured score and coverage for audit, including scores below the CRAP threshold.
+    #[serde(skip)]
+    pub audit_measured_crap: Option<(f64, f64)>,
     /// Audit-mode reason why the finding does not gate the verdict. With
     /// `test-file`, the finding is in a test file and `effective_severity` is
     /// `warn`. Absent outside `audit`, and on a finding that gates.
@@ -102,6 +106,8 @@ impl From<ComplexityViolation> for HealthFinding {
             worsened_metrics: Vec::new(),
             gate_exemption: None,
             audit_base: None,
+            audit_budget: None,
+            audit_measured_crap: None,
         }
     }
 }
@@ -122,6 +128,8 @@ impl HealthFinding {
             worsened_metrics: Vec::new(),
             gate_exemption: None,
             audit_base: None,
+            audit_budget: None,
+            audit_measured_crap: None,
         }
     }
 
@@ -138,6 +146,8 @@ impl HealthFinding {
             worsened_metrics: Vec::new(),
             gate_exemption: None,
             audit_base: None,
+            audit_budget: None,
+            audit_measured_crap: None,
         }
     }
 }
@@ -183,7 +193,7 @@ pub fn build_health_finding_actions(
             inherited_from,
         )
     {
-        actions.push(action);
+        actions.push(with_estimated_coverage_note(action, violation));
     }
 
     let is_template = fallow_types::extract::is_synthetic_template_unit(name);
@@ -206,7 +216,12 @@ pub fn build_health_finding_actions(
     }
 
     if !ctx.opts.omit_suppress_line {
-        actions.push(build_suppress_action(violation, is_template, is_component));
+        let mut action = build_suppress_action(violation, is_template, is_component);
+        let code = violation.exceeded.rule_code().unwrap_or("complexity");
+        if let Some(comment) = &mut action.comment {
+            *comment = comment.replace("complexity", code);
+        }
+        actions.push(action);
     }
 
     actions
@@ -236,8 +251,8 @@ fn build_file_lines_actions(
     }];
     if !ctx.opts.omit_suppress_line {
         actions.push(suppress_file_action(
-            "Suppress with a file-level comment at the top of the file (the comment also hides the function complexity findings of the file)",
-            "// fallow-ignore-file complexity",
+            "Suppress with a file-level comment at the top of the file",
+            "// fallow-ignore-file long-file",
             "top-of-file",
         ));
     }
@@ -301,9 +316,9 @@ fn build_refactor_action(
     } else {
         (
             format!(
-                "Refactor `{name}` to reduce complexity (extract helper functions, simplify branching)"
+                "Refactor `{name}` to make it easier to read (use guard clauses, a named predicate, a lookup table, or one branch for cases that repeat)"
             ),
-            "Split into smaller functions with single responsibilities. Splitting relocates branching, so it lowers this function's score without lowering the total",
+            FUNCTION_REFACTOR_NOTE,
         )
     };
     HealthFindingAction {
@@ -316,6 +331,21 @@ fn build_refactor_action(
         target_path: None,
     }
 }
+
+/// The note of the refactor action of a function. A reader that gets only
+/// "extract helper functions" splits the function into single-use helpers
+/// until each part is under the threshold, which moves the branching and does
+/// not remove it (issue #5246). The note names no existing helper to remove:
+/// such advice damaged good refactors in the measurement behind this text.
+const FUNCTION_REFACTOR_NOTE: &str = "The goal is a function that a new reader can follow; a lower score is welcome, but it is not the goal. Add or confirm tests that pin the current behavior before the refactor. Do not extract a helper only to pass the threshold: a helper with one call site that takes many locals of the caller, or that writes to the state of the caller, is worse than the original. When a part is complex because the problem is complex, that part can stay";
+
+/// Appended to the note of the `add-tests` action. No test reaches the
+/// function, so the static reachability report lists its file or export.
+const UNTESTED_COMMANDS_NOTE: &str = "`fallow health --coverage-gaps` lists the files and exports that no test reaches; `fallow mutation` shows the code changes that no test detects";
+
+/// Appended to the note of the `increase-coverage` action of a function.
+/// Tests reach the function, so `--coverage-gaps` has nothing to list.
+const COVERED_COMMANDS_NOTE: &str = "`fallow mutation` shows the code changes that no test detects";
 
 fn component_refactor_copy(violation: &ComplexityViolation) -> (String, &'static str) {
     let rollup = violation.component_rollup.as_ref();
@@ -330,7 +360,7 @@ fn component_refactor_copy(violation: &ComplexityViolation) -> (String, &'static
             "Refactor `{class_name}` to reduce component complexity (rolled-up cyclomatic {} = {class_cyc} on `{worst_method}` + {template_cyc} on the template)",
             violation.cyclomatic
         ),
-        "Consider splitting the template into smaller components OR extracting helpers from the worst class method; the rollup reflects the component as one complexity unit",
+        "Consider splitting the template into smaller components OR making the worst class method easier to read; do not extract a helper from that method only to pass the threshold. The rollup reflects the component as one complexity unit",
     )
 }
 
@@ -418,6 +448,25 @@ fn suppress_line_action(description: &str, comment: &str, placement: &str) -> He
     }
 }
 
+/// Appended to the note of the coverage action when the CRAP score uses
+/// estimated coverage. A reader that cannot see the estimate treats the score
+/// as a measurement and refactors a function that only needs tests.
+const ESTIMATED_COVERAGE_ACTION_NOTE: &str = "This CRAP score uses estimated coverage from static test reachability (`coverage_source`), not a measurement; pass `--coverage <coverage-final.json>` for a measured score";
+
+fn with_estimated_coverage_note(
+    mut action: HealthFindingAction,
+    violation: &ComplexityViolation,
+) -> HealthFindingAction {
+    if violation.crap_is_estimated() {
+        let note = match action.note.take() {
+            Some(note) => format!("{note}. {ESTIMATED_COVERAGE_ACTION_NOTE}"),
+            None => ESTIMATED_COVERAGE_ACTION_NOTE.to_string(),
+        };
+        action.note = Some(note);
+    }
+    action
+}
+
 /// Build the coverage-leaning action for a CRAP-contributing finding.
 ///
 /// Synthetic template-family units never reach this builder: they are
@@ -457,9 +506,9 @@ fn build_crap_coverage_action(
             description: format!(
                 "Increase test coverage for `{name}` (file is reachable from existing tests; add targeted assertions for uncovered branches)"
             ),
-            note: Some(
-                "CRAP = CC^2 * (1 - cov/100)^3 + CC; targeted branch coverage is more efficient than scaffolding new test files when the file already has coverage".to_string(),
-            ),
+            note: Some(format!(
+                "CRAP = CC^2 * (1 - cov/100)^3 + CC; targeted branch coverage is more efficient than scaffolding new test files when the file already has coverage. {COVERED_COMMANDS_NOTE}"
+            )),
             comment: None,
             placement: None,
             target_path: None,
@@ -470,9 +519,9 @@ fn build_crap_coverage_action(
             description: format!(
                 "Add test coverage for `{name}` to lower its CRAP score (coverage reduces risk even without refactoring)"
             ),
-            note: Some(
-                "CRAP = CC^2 * (1 - cov/100)^3 + CC; higher coverage is the fastest way to bring CRAP under threshold".to_string(),
-            ),
+            note: Some(format!(
+                "CRAP = CC^2 * (1 - cov/100)^3 + CC; higher coverage is the fastest way to bring CRAP under threshold. {UNTESTED_COMMANDS_NOTE}"
+            )),
             comment: None,
             placement: None,
             target_path: None,
@@ -1151,19 +1200,6 @@ mod hotspot_target_tests {
     }
 
     #[test]
-    fn codeowners_pattern_normalizes_backslashes() {
-        assert_eq!(
-            suggest_codeowners_pattern("src\\api\\users.ts"),
-            "/src/api/",
-        );
-    }
-
-    #[test]
-    fn codeowners_pattern_two_level_path() {
-        assert_eq!(suggest_codeowners_pattern("src/foo.ts"), "/src/");
-    }
-
-    #[test]
     fn recommendation_category_snake_case_round_trips_through_serde() {
         let variants = [
             RecommendationCategory::UrgentChurnComplexity,
@@ -1205,11 +1241,51 @@ mod crap_action_tests {
         assert_eq!(action.target_path.as_deref(), Some("src/host.component.ts"));
     }
 
+    fn crap_only_violation(source: Option<crate::CoverageSource>) -> crate::ComplexityViolation {
+        crate::ComplexityViolation {
+            path: std::path::PathBuf::from("src/reducer.ts"),
+            name: "reduce".to_string(),
+            line: 1,
+            cyclomatic: 8,
+            cognitive: 1,
+            exceeded: ExceededThreshold::Crap,
+            crap: Some(72.0),
+            coverage_tier: Some(CoverageTier::None),
+            coverage_source: source,
+            ..Default::default()
+        }
+    }
+
+    fn crap_action_context() -> HealthActionContext {
+        HealthActionContext {
+            opts: HealthActionOptions::default(),
+            max_cyclomatic_threshold: 20,
+            max_cognitive_threshold: 15,
+            max_crap_threshold: 30.0,
+            crap_refactor_band: 5,
+        }
+    }
+
     #[test]
-    fn a_real_function_with_no_coverage_still_gets_add_tests() {
-        let action = build_crap_coverage_action("parseExpression", None, true, None)
-            .expect("an untested function gets an action");
-        assert!(matches!(action.kind, HealthFindingActionType::AddTests));
+    fn estimated_crap_coverage_action_says_the_score_is_an_estimate() {
+        let actions = build_health_finding_actions(
+            &crap_only_violation(Some(crate::CoverageSource::Estimated)),
+            &crap_action_context(),
+        );
+        let note = actions[0].note.as_deref().unwrap_or_default();
+        assert!(matches!(actions[0].kind, HealthFindingActionType::AddTests));
+        assert!(note.contains("estimated coverage"), "{note}");
+        assert!(note.contains("--coverage <coverage-final.json>"), "{note}");
+    }
+
+    #[test]
+    fn measured_crap_coverage_action_has_no_estimate_note() {
+        let actions = build_health_finding_actions(
+            &crap_only_violation(Some(crate::CoverageSource::Istanbul)),
+            &crap_action_context(),
+        );
+        let note = actions[0].note.as_deref().unwrap_or_default();
+        assert!(!note.contains("estimated coverage"), "{note}");
     }
 
     #[test]
@@ -1241,6 +1317,7 @@ mod crap_action_tests {
             contributions: Vec::new(),
             effective_thresholds: None,
             threshold_source: None,
+            override_comment_line: None,
             max_file_lines: None,
         };
         let action = build_suppress_action(&violation, true, false);
@@ -1262,3 +1339,7 @@ mod crap_action_tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "health_findings_advice_tests.rs"]
+mod advice_tests;

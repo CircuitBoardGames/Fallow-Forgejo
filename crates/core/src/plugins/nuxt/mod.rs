@@ -22,11 +22,35 @@ use fallow_config::{AutoImportKind, AutoImportRule};
 use fallow_extract::JsText;
 use fallow_types::discover::FileId;
 use fallow_types::extract::ExportName;
-use oxc_ast::ast::{Expression, ObjectExpression, ObjectPropertyKind, PropertyKey, PropertyKind};
+use oxc_ast::ast::{Expression, ObjectExpression, ObjectPropertyKind, PropertyKey};
 
+use super::production_output::{NUXT_CONFIG_FILES, nuxt_package_bundling};
 use super::{Plugin, PluginResult, config_parser, has_glob_syntax};
+use crate::discover::project_read;
 
+mod config_dirs;
 mod dirs;
+mod hub;
+mod i18n;
+mod icons;
+mod import_dirs;
+mod layer_names;
+pub(super) mod layers;
+mod mcp;
+mod module_files;
+mod module_runtime;
+mod pwa;
+mod server;
+
+use config_dirs::ConfigDirs;
+use layer_names::{LayerConfig, add_root_layer_alias};
+pub use layers::extended_layers;
+use layers::has_layer_config;
+
+use super::nitro::ImportDirs;
+use import_dirs::add_nuxt_import_dirs;
+pub(super) use import_dirs::imports_dir_pattern;
+use module_runtime::add_module_runtime_patterns;
 
 use dirs::{add_nuxt_dir_entries, add_src_dir_support, default_nuxt_src_dir, extract_nuxt_src_dir};
 
@@ -95,7 +119,9 @@ const ENTRY_PATTERNS: &[&str] = &[
     "server/routes/**/*.{ts,js}",
     "server/middleware/**/*.{ts,js}",
     "server/plugins/**/*.{ts,js}",
+    "server/tasks/**/*.{ts,js}",
     "server/utils/**/*.{ts,js}",
+    "app/router.options.{ts,js,mts,cts,mjs,cjs}",
     "plugins/*.{ts,tsx,js,jsx,mts,cts,mjs,cjs}",
     "plugins/*/index.{ts,tsx,js,jsx,mts,cts,mjs,cjs}",
     "composables/*.{ts,tsx,js,jsx,mts,cts,mjs,cjs}",
@@ -134,16 +160,6 @@ const CONTENT_COMPONENT_PATTERNS: &[&str] = &[
 ];
 
 const CONFIG_PATTERNS: &[&str] = &["nuxt.config.{ts,js,mjs,cjs,mts,cts}", "src/module.{ts,js}"];
-
-/// File names Nuxt reads as the config of a project or a layer.
-const NUXT_CONFIG_FILES: &[&str] = &[
-    "nuxt.config.ts",
-    "nuxt.config.js",
-    "nuxt.config.mjs",
-    "nuxt.config.cjs",
-    "nuxt.config.mts",
-    "nuxt.config.cts",
-];
 
 /// Config file names that make a directory a Nuxt layer.
 const LAYER_CONFIG_FILES: &[&str] = NUXT_CONFIG_FILES;
@@ -226,6 +242,8 @@ const DEFAULT_EXPORT_ENTRY_PATTERNS: &[&str] = &[
     "app/middleware/*/index.{ts,tsx,js,jsx,mts,cts,mjs,cjs}",
     "server/middleware/**/*.{ts,js}",
     "server/plugins/**/*.{ts,js}",
+    "server/tasks/**/*.{ts,js}",
+    "app/router.options.{ts,js,mts,cts,mjs,cjs}",
     "app.vue",
     "app.config.{ts,js}",
     "error.vue",
@@ -254,7 +272,7 @@ impl Plugin for NuxtPlugin {
             .any(|d| d == "nuxt" || d == MODULE_AUTHORING_ENABLER)
             || NUXT_CONFIG_FILES
                 .iter()
-                .any(|name| root.join(name).exists())
+                .any(|name| crate::discover::project_read::probed_exists(&root.join(name)))
     }
 
     fn entry_patterns(&self) -> &'static [&'static str] {
@@ -278,11 +296,7 @@ impl Plugin for NuxtPlugin {
     }
 
     fn path_aliases(&self, root: &Path) -> Vec<(&'static str, String)> {
-        let src_dir = if root.join("app").is_dir() {
-            "app".to_string()
-        } else {
-            String::new()
-        };
+        let src_dir = config_parser::path_to_config_string(&default_nuxt_src_dir(root));
         let mut aliases = vec![
             ("~/", src_dir.clone()),
             ("@/", src_dir),
@@ -307,12 +321,9 @@ impl Plugin for NuxtPlugin {
     /// every plugin (issue #2752).
     fn auto_imports(&self, root: &Path) -> Vec<AutoImportRule> {
         let mut rules = Vec::new();
-        collect_convention_auto_imports(root, &mut rules);
-        for layer in local_layer_roots(root)
-            .into_iter()
-            .chain(outside_layer_roots(root))
-        {
-            collect_convention_auto_imports(&layer, &mut rules);
+        collect_convention_auto_imports(root, root, &mut rules);
+        for layer in layers::all_layer_roots(root) {
+            collect_convention_auto_imports(root, &layer, &mut rules);
         }
         rules
     }
@@ -329,15 +340,26 @@ impl Plugin for NuxtPlugin {
         exports
     }
 
-    fn resolve_config(&self, config_path: &Path, source: &str, root: &Path) -> PluginResult {
+    fn resolve_package_json(&self, pkg: &fallow_config::PackageJson, root: &Path) -> PluginResult {
+        let mut result = PluginResult::default();
+        result.set_production_output_bundling(nuxt_package_bundling(pkg, root));
+        result
+    }
+
+    fn resolve_config(
+        &self,
+        ast: &config_parser::ParsedConfigAst<'_, '_>,
+        root: &Path,
+    ) -> PluginResult {
         let mut result = PluginResult::default();
 
-        if config_path.file_stem().is_some_and(|stem| stem == "module") {
-            resolve_nuxt_module_file(&mut result, source, config_path, root);
+        if ast.path.file_stem().is_some_and(|stem| stem == "module") {
+            resolve_nuxt_module_file(&mut result, ast, root);
             return result;
         }
 
-        resolve_nuxt_main_config(&mut result, source, config_path, root);
+        resolve_nuxt_main_config(&mut result, ast, root);
+        module_files::add_module_files(&mut result, ast, root);
         result
     }
 }
@@ -346,13 +368,26 @@ impl Plugin for NuxtPlugin {
 /// the packages it imports.
 fn resolve_nuxt_module_file(
     result: &mut PluginResult,
-    source: &str,
-    config_path: &Path,
+    ast: &config_parser::ParsedConfigAst<'_, '_>,
     root: &Path,
 ) {
-    add_module_runtime_patterns(result, root);
+    let imports = ast.imports();
+    let module_dir = ast
+        .path
+        .parent()
+        .and_then(Path::parent)
+        .and_then(|dir| dir.strip_prefix(root).ok())
+        .unwrap_or_else(|| Path::new(""));
+    // The config pattern also matches `src/module.ts` in a package that does
+    // not author a Nuxt module.
+    if module_dir.as_os_str().is_empty()
+        || imports
+            .iter()
+            .any(|import| matches!(import.as_str(), MODULE_AUTHORING_ENABLER | "nuxt/kit"))
+    {
+        add_module_runtime_patterns(result, root, module_dir);
+    }
 
-    let imports = config_parser::extract_imports(source, config_path);
     for imp in &imports {
         let dep = crate::resolve::extract_package_name(imp);
         result.referenced_dependencies.push(dep);
@@ -363,126 +398,98 @@ fn resolve_nuxt_module_file(
 /// css, plugins, aliases, import dirs, component dirs, and extends.
 fn resolve_nuxt_main_config(
     result: &mut PluginResult,
-    source: &str,
-    config_path: &Path,
+    ast: &config_parser::ParsedConfigAst<'_, '_>,
     root: &Path,
 ) {
-    let default_src_dir = default_nuxt_src_dir(root);
-    let configured_src_dir = extract_nuxt_src_dir(source, config_path, root);
-    let src_dir = configured_src_dir
-        .clone()
-        .unwrap_or_else(|| default_src_dir.clone());
-
-    if let Some(configured_src_dir) = configured_src_dir.as_deref()
-        && configured_src_dir != default_src_dir.as_path()
-    {
-        add_src_dir_support(result, configured_src_dir);
+    let config_path = ast.path;
+    let dirs = ConfigDirs::read(ast, root);
+    if let Some(src_dir) = dirs.src_dir_with_entries() {
+        add_src_dir_support(result, src_dir);
     }
+    dirs.add_directory_aliases(result);
 
-    let imports = config_parser::extract_imports(source, config_path);
-    add_referenced_packages(result, &imports);
+    add_referenced_packages(result, &ast.imports());
+    ImportDirs::read(ast, &["nitro", "imports"], root).push_to(result);
+    icons::credit_icon_sets(result, ast);
+    crate::plugins::style_load_paths::add_style_load_paths(result, ast, root, &["vite"]);
 
-    let modules = extract_nuxt_modules(source, config_path);
+    let modules = extract_nuxt_modules(ast);
     let content_module_registered = add_nuxt_module_dependencies(result, &modules);
 
-    let css = config_parser::extract_config_string_array(source, config_path, &["css"]);
-    add_nuxt_css_entries(result, &css, config_path, root, &src_dir);
+    let css = ast.string_array(&["css"]);
+    add_nuxt_css_entries(result, &css, &dirs);
 
-    let postcss_plugins =
-        config_parser::extract_config_object_keys(source, config_path, &["postcss", "plugins"]);
-    add_referenced_packages(result, &postcss_plugins);
+    add_referenced_packages(result, &ast.object_keys(&["postcss", "plugins"]));
+    pwa::add_pwa_entry(result, ast, root, &modules);
 
-    let mut plugins = config_parser::extract_config_string_array(source, config_path, &["plugins"]);
-    plugins.extend(config_parser::extract_config_array_object_strings(
-        source,
-        config_path,
-        &["plugins"],
-        "src",
-    ));
-    add_nuxt_plugin_entries(result, plugins, config_path, root, &src_dir);
+    let mut plugins = ast.string_array(&["plugins"]);
+    plugins.extend(ast.array_object_strings(&["plugins"], "src"));
+    plugins.extend(server::handler_modules(ast));
+    add_nuxt_plugin_entries(result, plugins, &dirs);
 
-    add_nuxt_dir_entries(result, source, config_path, root, &src_dir);
-    add_nuxt_aliases(result, source, config_path, root, &src_dir);
-    add_nuxt_import_dirs(result, source, config_path, root, &src_dir);
+    add_nuxt_dir_entries(result, ast, root, &dirs);
+    add_nuxt_aliases(result, ast, &dirs);
+    add_nuxt_import_dirs(result, ast, &dirs);
 
-    let component_dirs = collect_nuxt_component_dirs(source, config_path);
-    add_nuxt_component_dirs(result, component_dirs, config_path, root, &src_dir);
+    let component_dirs = collect_nuxt_component_dirs(ast);
+    add_nuxt_component_dirs(result, component_dirs, &dirs);
 
-    let extends = config_parser::extract_config_string_array(source, config_path, &["extends"]);
+    let extends = ast.string_array(&["extends"]);
     let (local_extends, package_extends): (Vec<String>, Vec<String>) =
         extends.into_iter().partition(|entry| is_local_path(entry));
     add_referenced_packages(result, &package_extends);
 
-    let auto_registered = if config_path.parent() == Some(root) {
-        auto_registered_layer_dirs(root)
-    } else {
+    let app_dir = dirs.own.app_dir.as_path();
+    let auto_registered: Vec<String> = if dirs.is_layer() {
         Vec::new()
+    } else {
+        auto_registered_layer_dirs(&root.join(app_dir))
+            .iter()
+            .map(|layer| prefix_with_src_dir(app_dir, layer))
+            .collect()
     };
-    let extended = local_layer_dirs(&local_extends, config_path, root, &src_dir);
-    for layer in &auto_registered {
-        add_local_layer_support(result, root, layer, true);
-    }
-    for layer in extended
+    let extended = existing_layer_dirs(
+        local_extends.iter().filter_map(|entry| dirs.path(entry)),
+        root,
+    );
+    let mut layers = Vec::new();
+    let mut content_module_active = content_module_registered;
+    for layer in auto_registered
         .iter()
-        .filter(|layer| !auto_registered.contains(layer))
+        .chain(extended.iter().filter(|dir| !auto_registered.contains(dir)))
     {
-        add_local_layer_support(result, root, layer, false);
+        let config = LayerConfig::read(root, &root.join(layer));
+        content_module_active |= config.content;
+        let name = config.alias(layer, auto_registered.contains(layer));
+        add_local_layer_support(result, layer, name);
+        layers.push(layer.as_str());
+    }
+    if !dirs.is_layer() {
+        add_root_layer_alias(result, ast, app_dir);
     }
 
-    let layers: Vec<&str> = auto_registered
-        .iter()
-        .chain(
-            extended
-                .iter()
-                .filter(|layer| !auto_registered.contains(layer)),
-        )
-        .map(String::as_str)
-        .collect();
-    let content_module_active = content_module_registered
-        || layers
-            .iter()
-            .any(|layer| layer_registers_content_module(&root.join(layer)))
+    let content_module_active = content_module_active
         || package_extends
             .iter()
-            .any(|entry| package_layer_registers_content_module(entry, config_path));
+            .any(|entry| package_layer_registers_content_module(entry, config_path, root));
     if content_module_active && let Some(pattern) = content_config_entry_pattern(config_path, root)
     {
         add_default_used_export(result, &pattern);
         result.push_entry_pattern(pattern);
     }
     if content_module_active {
-        let config_dir = config_path
-            .parent()
-            .and_then(|dir| dir.strip_prefix(root).ok())
-            .unwrap_or_else(|| Path::new(""));
-        add_content_component_entries(result, config_dir, configured_src_dir.as_deref(), &layers);
+        add_content_component_entries(result, app_dir, dirs.custom_src_dir.as_deref(), &layers);
     }
+    i18n::add_i18n_entries(result, ast, &modules, app_dir, &layers);
+    dirs.scope_app_aliases(result);
 }
 
 /// The module names in `modules` of a Nuxt config: each plain string entry and
 /// the name of each `[name, options]` entry.
-fn extract_nuxt_modules(source: &str, config_path: &Path) -> Vec<String> {
-    let mut modules = config_parser::extract_config_string_array(source, config_path, &["modules"]);
-    modules.extend(config_parser::extract_config_array_tuple_heads(
-        source,
-        config_path,
-        &["modules"],
-    ));
+fn extract_nuxt_modules(ast: &config_parser::ParsedConfigAst<'_, '_>) -> Vec<String> {
+    let mut modules = ast.string_array(&["modules"]);
+    modules.extend(ast.array_tuple_heads(&["modules"]));
     modules
-}
-
-/// Whether the Nuxt config of a local layer registers `@nuxt/content`. Nuxt
-/// merges the `modules` of every layer, so a layer that registers the module
-/// activates it for the whole project.
-fn layer_registers_content_module(dir: &Path) -> bool {
-    NUXT_CONFIG_FILES.iter().any(|file| {
-        let path = dir.join(file);
-        std::fs::read_to_string(&path).is_ok_and(|source| {
-            extract_nuxt_modules(&source, &path)
-                .iter()
-                .any(|module| crate::resolve::extract_package_name(module) == CONTENT_MODULE)
-        })
-    })
 }
 
 /// Whether a package layer named in `extends` registers `@nuxt/content`.
@@ -493,7 +500,7 @@ fn layer_registers_content_module(dir: &Path) -> bool {
 /// `node_modules/<name>` above the config directory is the installed copy, as
 /// in Node resolution. The `extends` of that layer are not followed. A known
 /// content layer implies the module also when it is not installed.
-fn package_layer_registers_content_module(entry: &str, config_path: &Path) -> bool {
+fn package_layer_registers_content_module(entry: &str, config_path: &Path, root: &Path) -> bool {
     if entry.contains(':') {
         return false;
     }
@@ -501,13 +508,8 @@ fn package_layer_registers_content_module(entry: &str, config_path: &Path) -> bo
     if KNOWN_CONTENT_LAYERS.contains(&name.as_str()) {
         return true;
     }
-    config_path
-        .parent()
-        .into_iter()
-        .flat_map(Path::ancestors)
-        .map(|dir| dir.join("node_modules").join(&name))
-        .find(|dir| dir.is_dir())
-        .is_some_and(|dir| layer_registers_content_module(&dir))
+    module_files::installed_package_dir(entry, config_path)
+        .is_some_and(|dir| LayerConfig::read(root, &dir).content)
 }
 
 /// Credit the `@nuxt/content` global component directories of the config
@@ -537,13 +539,6 @@ fn add_content_component_entries(
     }
 }
 
-/// Whether a directory holds a Nuxt config, which is what makes it a layer.
-fn has_layer_config(dir: &Path) -> bool {
-    LAYER_CONFIG_FILES
-        .iter()
-        .any(|file| dir.join(file).is_file())
-}
-
 /// Resolve the local directories named in `extends` to root-relative paths.
 /// A directory outside the root, or one without a Nuxt config, is skipped.
 fn local_layer_dirs(
@@ -552,13 +547,18 @@ fn local_layer_dirs(
     root: &Path,
     src_dir: &Path,
 ) -> Vec<String> {
+    let paths = entries
+        .iter()
+        .filter_map(|entry| normalize_nuxt_path(entry, config_path, root, src_dir));
+    existing_layer_dirs(paths, root)
+}
+
+/// The root-relative `paths` that hold a Nuxt config, each one time.
+fn existing_layer_dirs(paths: impl Iterator<Item = String>, root: &Path) -> Vec<String> {
     let mut dirs: Vec<String> = Vec::new();
-    for entry in entries {
-        let Some(dir) = normalize_nuxt_path(entry, config_path, root, src_dir) else {
-            continue;
-        };
+    for dir in paths {
         let dir = dir.trim_end_matches('/').to_string();
-        if !dir.is_empty() && !dirs.contains(&dir) && has_layer_config(&root.join(&dir)) {
+        if !dir.is_empty() && !dirs.contains(&dir) && has_layer_config(root, &root.join(&dir)) {
             dirs.push(dir);
         }
     }
@@ -569,13 +569,13 @@ fn local_layer_dirs(
 /// layers without an `extends` entry, in a stable order. A directory without a
 /// Nuxt config is no layer.
 fn auto_registered_layer_dirs(root: &Path) -> Vec<String> {
-    let Ok(entries) = std::fs::read_dir(root.join(AUTO_LAYERS_DIR)) else {
+    let Some(entries) = project_read::read_project_dir(root, &root.join(AUTO_LAYERS_DIR)) else {
         return Vec::new();
     };
     let mut dirs: Vec<String> = entries
         .flatten()
         .filter(|entry| entry.file_type().is_ok_and(|file_type| file_type.is_dir()))
-        .filter(|entry| has_layer_config(&entry.path()))
+        .filter(|entry| has_layer_config(root, &entry.path()))
         .filter_map(|entry| entry.file_name().to_str().map(str::to_string))
         .map(|name| format!("{AUTO_LAYERS_DIR}/{name}"))
         .collect();
@@ -586,12 +586,7 @@ fn auto_registered_layer_dirs(root: &Path) -> Vec<String> {
 /// Treat a local layer like the project root: its convention directories are
 /// entry points, its root files are always used, and `#layers/<name>/`
 /// resolves to it when it has a name. See issue #2752.
-fn add_local_layer_support(
-    result: &mut PluginResult,
-    root: &Path,
-    layer: &str,
-    auto_registered: bool,
-) {
+fn add_local_layer_support(result: &mut PluginResult, layer: &str, name: Option<String>) {
     let prefix = Path::new(layer);
     result.extend_entry_patterns(
         ENTRY_PATTERNS
@@ -605,131 +600,18 @@ fn add_local_layer_support(
     );
     add_prefixed_default_used_exports(result, prefix, DEFAULT_EXPORT_ENTRY_PATTERNS);
 
-    if let Some(name) = layer_name(root, layer, auto_registered) {
-        result
-            .path_aliases
-            .push((format!("#layers/{name}/"), layer.to_string()));
+    if let Some(name) = name {
+        result.push_checked_path_alias(format!("#layers/{name}/"), layer.to_string());
     }
-}
-
-/// The name a local layer is addressed by in `#layers/<name>/`: its
-/// `$meta.name`. Nuxt names an auto-registered `layers/<name>` directory by its
-/// directory name when `$meta.name` is absent, and gives an `extends` layer no
-/// name then.
-fn layer_name(root: &Path, layer: &str, auto_registered: bool) -> Option<String> {
-    let dir = root.join(layer);
-    let meta_name = LAYER_CONFIG_FILES.iter().find_map(|file| {
-        let path = dir.join(file);
-        let source = std::fs::read_to_string(&path).ok()?;
-        config_parser::extract_config_string(&source, &path, &["$meta", "name"])
-    });
-    meta_name
-        .or_else(|| {
-            if !auto_registered {
-                return None;
-            }
-            Path::new(layer)
-                .file_name()
-                .and_then(|name| name.to_str())
-                .map(str::to_string)
-        })
-        .filter(|name| !name.is_empty() && !name.contains(['/', '\\']))
-}
-
-/// The absolute roots of every local layer that `root` uses: each local
-/// `extends` entry of its `nuxt.config`, followed through the layers' own
-/// `extends`, plus each `layers/<name>` directory. Mirrors the layers that
-/// `resolve_config` models, so the auto-import sources and the entry patterns
-/// cover the same directories.
-fn local_layer_roots(root: &Path) -> Vec<PathBuf> {
-    let mut layers: Vec<String> = auto_registered_layer_dirs(root);
-    let mut pending: Vec<PathBuf> = vec![root.to_path_buf()];
-    while let Some(dir) = pending.pop() {
-        for file in NUXT_CONFIG_FILES {
-            let config_path = dir.join(file);
-            let Ok(source) = std::fs::read_to_string(&config_path) else {
-                continue;
-            };
-            let src_dir = extract_nuxt_src_dir(&source, &config_path, root)
-                .unwrap_or_else(|| default_nuxt_src_dir(root));
-            let entries: Vec<String> =
-                config_parser::extract_config_string_array(&source, &config_path, &["extends"])
-                    .into_iter()
-                    .filter(|entry| is_local_path(entry))
-                    .collect();
-            for layer in local_layer_dirs(&entries, &config_path, root, &src_dir) {
-                if !layers.contains(&layer) {
-                    pending.push(root.join(&layer));
-                    layers.push(layer);
-                }
-            }
-        }
-    }
-    layers
-        .into_iter()
-        .map(|layer| config_parser::lexical_normalize(&root.join(layer)))
-        .filter(|path| path.is_dir())
-        .collect()
-}
-
-/// The absolute roots of the layers that `root` or one of its local layers
-/// names by a relative path outside `root`, such as `extends: ['../ui']` in a
-/// monorepo app. Only the auto-import sources and their scope read them.
-pub fn outside_layer_roots(root: &Path) -> Vec<PathBuf> {
-    let mut found: Vec<PathBuf> = Vec::new();
-    let mut pending: Vec<PathBuf> = std::iter::once(root.to_path_buf())
-        .chain(local_layer_roots(root))
-        .collect();
-    let mut seen: Vec<PathBuf> = pending.clone();
-    while let Some(dir) = pending.pop() {
-        for file in NUXT_CONFIG_FILES {
-            let config_path = dir.join(file);
-            let Ok(source) = std::fs::read_to_string(&config_path) else {
-                continue;
-            };
-            let entries =
-                config_parser::extract_config_string_array(&source, &config_path, &["extends"]);
-            for entry in entries {
-                if !(entry.starts_with("./") || entry.starts_with("../")) {
-                    continue;
-                }
-                let layer = config_parser::lexical_normalize(&dir.join(&entry));
-                if seen.contains(&layer) || !has_layer_config(&layer) {
-                    continue;
-                }
-                seen.push(layer.clone());
-                pending.push(layer.clone());
-                if !layer.starts_with(root) {
-                    found.push(layer);
-                }
-            }
-        }
-    }
-    found
 }
 
 /// Collect Nuxt component directory entries from `components`, its object `path`
 /// form, and the nested `components.dirs` array/object forms.
-fn collect_nuxt_component_dirs(source: &str, config_path: &Path) -> Vec<String> {
-    let mut component_dirs =
-        config_parser::extract_config_string_array(source, config_path, &["components"]);
-    component_dirs.extend(config_parser::extract_config_array_object_strings(
-        source,
-        config_path,
-        &["components"],
-        "path",
-    ));
-    component_dirs.extend(config_parser::extract_config_array_object_strings(
-        source,
-        config_path,
-        &["components", "dirs"],
-        "path",
-    ));
-    component_dirs.extend(config_parser::extract_config_string_array(
-        source,
-        config_path,
-        &["components", "dirs"],
-    ));
+fn collect_nuxt_component_dirs(ast: &config_parser::ParsedConfigAst<'_, '_>) -> Vec<String> {
+    let mut component_dirs = ast.string_array(&["components"]);
+    component_dirs.extend(ast.array_object_strings(&["components"], "path"));
+    component_dirs.extend(ast.array_object_strings(&["components", "dirs"], "path"));
+    component_dirs.extend(ast.string_array(&["components", "dirs"]));
     component_dirs
 }
 
@@ -753,18 +635,10 @@ fn add_nuxt_module_dependencies(result: &mut PluginResult, modules: &[String]) -
     content_module_registered
 }
 
-fn add_nuxt_css_entries(
-    result: &mut PluginResult,
-    css: &[String],
-    config_path: &Path,
-    root: &Path,
-    src_dir: &Path,
-) {
+fn add_nuxt_css_entries(result: &mut PluginResult, css: &[String], dirs: &ConfigDirs<'_>) {
     for entry in css {
         if is_local_path(entry) {
-            if let Some(normalized) = normalize_nuxt_path(entry, config_path, root, src_dir) {
-                result.always_used_files.push(normalized);
-            }
+            result.always_used_files.extend(dirs.path(entry));
         } else {
             result
                 .referenced_dependencies
@@ -773,15 +647,9 @@ fn add_nuxt_css_entries(
     }
 }
 
-fn add_nuxt_plugin_entries(
-    result: &mut PluginResult,
-    plugins: Vec<String>,
-    config_path: &Path,
-    root: &Path,
-    src_dir: &Path,
-) {
+fn add_nuxt_plugin_entries(result: &mut PluginResult, plugins: Vec<String>, dirs: &ConfigDirs<'_>) {
     for plugin in plugins {
-        if let Some(normalized) = normalize_nuxt_path(&plugin, config_path, root, src_dir) {
+        if let Some(normalized) = dirs.path(&plugin) {
             let pattern = script_entry_pattern(&normalized);
             add_default_used_export(result, &pattern);
             result.push_entry_pattern(pattern);
@@ -791,32 +659,13 @@ fn add_nuxt_plugin_entries(
 
 fn add_nuxt_aliases(
     result: &mut PluginResult,
-    source: &str,
-    config_path: &Path,
-    root: &Path,
-    src_dir: &Path,
+    ast: &config_parser::ParsedConfigAst<'_, '_>,
+    dirs: &ConfigDirs<'_>,
 ) {
-    for (find, replacement) in
-        config_parser::extract_config_path_aliases(source, config_path, &["alias"])
-    {
+    for (find, replacement) in ast.path_aliases(&["alias"]) {
         let replacement = config_parser::path_to_config_string(&replacement);
-        if let Some(normalized) = normalize_nuxt_path(&replacement, config_path, root, src_dir) {
+        if let Some(normalized) = dirs.path(&replacement) {
             result.path_aliases.push((find, normalized));
-        }
-    }
-}
-
-fn add_nuxt_import_dirs(
-    result: &mut PluginResult,
-    source: &str,
-    config_path: &Path,
-    root: &Path,
-    src_dir: &Path,
-) {
-    for dir in config_parser::extract_config_string_array(source, config_path, &["imports", "dirs"])
-    {
-        if let Some(pattern) = normalize_imports_dir_pattern(&dir, config_path, root, src_dir) {
-            result.push_entry_pattern(pattern);
         }
     }
 }
@@ -824,92 +673,15 @@ fn add_nuxt_import_dirs(
 fn add_nuxt_component_dirs(
     result: &mut PluginResult,
     component_dirs: Vec<String>,
-    config_path: &Path,
-    root: &Path,
-    src_dir: &Path,
+    dirs: &ConfigDirs<'_>,
 ) {
     for dir in component_dirs {
-        if let Some(normalized) = normalize_nuxt_path(&dir, config_path, root, src_dir) {
+        if let Some(normalized) = dirs.path(&dir) {
             let pattern = component_dir_pattern(&normalized);
             add_default_used_export(result, &pattern);
             result.push_entry_pattern(pattern);
         }
     }
-}
-
-/// Add entry patterns for the Nuxt module authoring convention.
-///
-/// Nuxt modules use `src/runtime/` for components, composables, plugins, and
-/// utils that are programmatically registered via `@nuxt/kit` APIs. We detect
-/// two common layouts:
-///   - `src/runtime/{components,composables,plugins,utils,locale}/`
-///   - `runtime/{components,composables,plugins,utils,locale}/` (less common)
-fn add_module_runtime_patterns(result: &mut PluginResult, root: &Path) {
-    let runtime_dir = if root.join("src/runtime").is_dir() {
-        "src/runtime"
-    } else if root.join("runtime").is_dir() {
-        "runtime"
-    } else {
-        return;
-    };
-
-    let components = format!("{runtime_dir}/components/**/*.{{{COMPONENT_ENTRY_GLOB}}}");
-    add_default_used_export(result, &components);
-    result.push_entry_pattern(components);
-
-    let composables = format!("{runtime_dir}/composables/*.{{{SCRIPT_ENTRY_GLOB}}}");
-    result.push_entry_pattern(composables);
-
-    let utils = format!("{runtime_dir}/utils/*.{{{SCRIPT_ENTRY_GLOB}}}");
-    result.push_entry_pattern(utils);
-
-    let plugins = format!("{runtime_dir}/plugins/*.{{{SCRIPT_ENTRY_GLOB}}}");
-    add_default_used_export(result, &plugins);
-    result.push_entry_pattern(plugins);
-
-    let locale_dir = root.join(runtime_dir).join("locale");
-    if locale_dir.is_dir() {
-        let locale = format!("{runtime_dir}/locale/*.{{{SCRIPT_ENTRY_GLOB}}}");
-        result.push_entry_pattern(locale);
-    }
-
-    let types_dir = root.join(runtime_dir).join("types");
-    if types_dir.is_dir() {
-        let types = format!("{runtime_dir}/types/*.{{{SCRIPT_ENTRY_GLOB}}}");
-        result.push_entry_pattern(types);
-    }
-
-    let vue_dir = root.join(runtime_dir).join("vue");
-    if vue_dir.is_dir() {
-        let vue_components = format!("{runtime_dir}/vue/**/*.{{{COMPONENT_ENTRY_GLOB}}}");
-        add_default_used_export(result, &vue_components);
-        result.push_entry_pattern(vue_components);
-    }
-}
-
-/// The package names that the `extends` lists of `root` and of its local
-/// layers name, such as `@acme/ui` for a layer that a workspace package holds.
-/// Remote sources such as `github:` entries give a name that matches no
-/// workspace, so they have no effect.
-pub fn package_layer_names(root: &Path) -> Vec<String> {
-    let mut names: Vec<String> = Vec::new();
-    let config_dirs = std::iter::once(root.to_path_buf()).chain(local_layer_roots(root));
-    for path in config_dirs.flat_map(|dir| NUXT_CONFIG_FILES.iter().map(move |name| dir.join(name)))
-    {
-        let Ok(source) = std::fs::read_to_string(&path) else {
-            continue;
-        };
-        for entry in config_parser::extract_config_string_array(&source, &path, &["extends"]) {
-            if is_local_path(&entry) {
-                continue;
-            }
-            let name = crate::resolve::extract_package_name(&entry);
-            if !names.contains(&name) {
-                names.push(name);
-            }
-        }
-    }
-    names
 }
 
 /// Whether a config string names a local path rather than a package.
@@ -987,69 +759,29 @@ fn normalize_nuxt_path(
     config_parser::normalize_config_path(raw, config_path, root)
 }
 
-fn normalize_imports_dir_pattern(
-    raw: &str,
-    config_path: &Path,
-    root: &Path,
-    src_dir: &Path,
-) -> Option<String> {
-    let normalized = normalize_nuxt_path(raw, config_path, root, src_dir)?;
-    Some(imports_dir_pattern(&normalized))
-}
-
-fn imports_dir_pattern(normalized: &str) -> String {
-    let normalized = normalized.trim_end_matches('/');
-    if normalized.is_empty() {
-        return "*.{ts,tsx,js,jsx,mts,cts,mjs,cjs}".to_string();
-    }
-
-    if has_glob_syntax(normalized) {
-        if path_looks_like_file_pattern(normalized) {
-            normalized.to_string()
-        } else {
-            format!("{normalized}/*.{{ts,tsx,js,jsx,mts,cts,mjs,cjs}}")
-        }
-    } else {
-        format!("{normalized}/*.{{ts,tsx,js,jsx,mts,cts,mjs,cjs}}")
-    }
-}
-
-fn path_looks_like_file_pattern(pattern: &str) -> bool {
-    pattern
-        .rsplit('/')
-        .next()
-        .is_some_and(|segment| segment.contains('.'))
-}
-
 fn prefix_with_src_dir(src_dir: &Path, path: &str) -> String {
-    let path = config_parser::path_from_config_string(path);
-    if src_dir.as_os_str().is_empty() {
-        config_parser::path_to_config_string(&path)
-    } else {
-        let normalized = config_parser::lexical_normalize(&src_dir.join(path));
-        config_parser::path_to_config_string(&normalized)
-    }
+    config_dirs::join_config_path(src_dir, path)
 }
 
 /// Collect the component and script auto-import rules of the Nuxt convention
 /// directories under one project or layer root.
-fn collect_convention_auto_imports(base: &Path, rules: &mut Vec<AutoImportRule>) {
+fn collect_convention_auto_imports(root: &Path, base: &Path, rules: &mut Vec<AutoImportRule>) {
     for dir in COMPONENT_DIRS {
         let components = base.join(dir);
-        if components.is_dir() {
-            collect_component_auto_imports(&components, &components, rules);
+        if crate::discover::project_read::is_probed_dir_if_cached(&components) {
+            collect_component_auto_imports(root, &components, &components, rules);
         }
     }
     for dir in SCRIPT_AUTO_IMPORT_DIRS {
         let scripts = base.join(dir);
-        if scripts.is_dir() {
-            collect_script_auto_imports(&scripts, false, rules);
+        if crate::discover::project_read::is_probed_dir_if_cached(&scripts) {
+            collect_script_auto_imports(root, &scripts, false, rules);
         }
     }
     for dir in SCRIPT_AUTO_IMPORT_RECURSIVE_DIRS {
         let scripts = base.join(dir);
-        if scripts.is_dir() {
-            collect_script_auto_imports(&scripts, true, rules);
+        if crate::discover::project_read::is_probed_dir_if_cached(&scripts) {
+            collect_script_auto_imports(root, &scripts, true, rules);
         }
     }
 }
@@ -1059,8 +791,13 @@ fn collect_convention_auto_imports(base: &Path, rules: &mut Vec<AutoImportRule>)
 ///
 /// `base` is the components root (used to compute the relative path that drives
 /// the name); `dir` is the directory currently being scanned.
-fn collect_component_auto_imports(base: &Path, dir: &Path, rules: &mut Vec<AutoImportRule>) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
+fn collect_component_auto_imports(
+    root: &Path,
+    base: &Path,
+    dir: &Path,
+    rules: &mut Vec<AutoImportRule>,
+) {
+    let Some(entries) = project_read::read_project_dir(root, dir) else {
         return;
     };
     for entry in entries.flatten() {
@@ -1077,7 +814,7 @@ fn collect_component_auto_imports(base: &Path, dir: &Path, rules: &mut Vec<AutoI
             } else {
                 base
             };
-            collect_component_auto_imports(child_base, &path, rules);
+            collect_component_auto_imports(root, child_base, &path, rules);
             continue;
         }
         if !has_component_extension(&path) {
@@ -1147,8 +884,13 @@ fn push_component_rule(rules: &mut Vec<AutoImportRule>, name: String, source: Pa
 
 /// Scan one Nuxt composable/util directory and emit rules for the exports Nuxt
 /// can inject into scripts. Shared dirs recurse; composable/util dirs do not.
-fn collect_script_auto_imports(dir: &Path, recursive: bool, rules: &mut Vec<AutoImportRule>) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
+fn collect_script_auto_imports(
+    root: &Path,
+    dir: &Path,
+    recursive: bool,
+    rules: &mut Vec<AutoImportRule>,
+) {
+    let Some(entries) = project_read::read_project_dir(root, dir) else {
         return;
     };
     for entry in entries.flatten() {
@@ -1158,24 +900,24 @@ fn collect_script_auto_imports(dir: &Path, recursive: bool, rules: &mut Vec<Auto
         };
         if file_type.is_dir() {
             if recursive {
-                collect_script_auto_imports(&path, true, rules);
+                collect_script_auto_imports(root, &path, true, rules);
             }
             continue;
         }
         if !has_auto_import_script_extension(&path) {
             continue;
         }
-        let Ok(source) = std::fs::read_to_string(&path) else {
+        let Some(source) = project_read::read_project_file(root, &path) else {
             continue;
         };
         let module = fallow_extract::parse_source_to_module(FileId(0), &path, &source, 0, false);
         let default_name = derive_script_default_name(&path);
         for export in module.exports.iter() {
             match &export.name {
-                ExportName::Named(name) if !export.is_type_only => {
+                ExportName::Named(name) if !export.is_type_only() => {
                     push_auto_import_rule(rules, name.clone(), path.clone(), AutoImportKind::Named);
                 }
-                ExportName::Default if !export.is_type_only => {
+                ExportName::Default if !export.is_type_only() => {
                     if let Some(name) = &default_name {
                         push_auto_import_rule(
                             rules,
@@ -1254,15 +996,12 @@ fn derive_component_name(rel: &Path) -> Option<String> {
     if stem.is_empty() {
         return None;
     }
-    let dir_segments: Vec<&str> = rel
-        .parent()
-        .map(|parent| {
-            parent
-                .components()
-                .filter_map(|c| c.as_os_str().to_str())
-                .collect()
-        })
-        .unwrap_or_default();
+    let dir_segments: Vec<&str> = rel.parent().map_or_default(|parent| {
+        parent
+            .components()
+            .filter_map(|c| c.as_os_str().to_str())
+            .collect()
+    });
     Some(resolve_component_name(&dir_segments, stem))
 }
 
@@ -1548,13 +1287,7 @@ const fn rank(setting: AutoImportSetting) -> u8 {
 /// that surface, which is the file a reader has to edit.
 pub fn auto_import_settings(root: &Path) -> AutoImportSettings {
     let mut settings = AutoImportSettings::defaults();
-    let config_dirs = std::iter::once(root.to_path_buf()).chain(local_layer_roots(root));
-    for path in config_dirs.flat_map(|dir| NUXT_CONFIG_FILES.iter().map(move |name| dir.join(name)))
-    {
-        let Ok(source) = std::fs::read_to_string(&path) else {
-            continue;
-        };
-        let file = classify_config_source(&source, &path);
+    layers::visit_settings(root, |file| {
         fold_surface(
             &mut settings.components,
             &mut settings.components_origin,
@@ -1567,8 +1300,13 @@ pub fn auto_import_settings(root: &Path) -> AutoImportSettings {
             file.scripts,
             &file.scripts_origin,
         );
-    }
+    });
     settings
+}
+
+#[cfg(test)]
+fn classify_config_source(source: &str, path: &Path) -> AutoImportSettings {
+    config_parser::ParsedConfigAst::with(source, path, classify_config)
 }
 
 /// Classify both auto-import surfaces of one `nuxt.config` source.
@@ -1582,8 +1320,10 @@ pub fn auto_import_settings(root: &Path) -> AutoImportSettings {
 /// `Custom`, and the AST can narrow it to `Disabled`. A top-level property the
 /// AST cannot resolve statically hides a key, so it puts both surfaces on
 /// `Custom`. See issue #2752.
-fn classify_config_source(source: &str, path: &Path) -> AutoImportSettings {
-    let proof = read_config_proof(source, path);
+fn classify_config(ast: &config_parser::ParsedConfigAst<'_, '_>) -> AutoImportSettings {
+    let source = ast.source;
+    let path = ast.path;
+    let proof = read_config_proof(ast);
     let (components_key, imports_key) = match proof.keys {
         _ if proof.unresolvable => (true, true),
         Some(keys) => (keys.components, keys.imports),
@@ -1638,8 +1378,8 @@ struct SurfaceKeys {
 /// Parse one config source and read what its top-level object proves. A source
 /// the parser cannot resolve into a config object proves nothing, which leaves
 /// every present key `Custom`.
-fn read_config_proof(source: &str, path: &Path) -> ConfigProof {
-    config_parser::extract_from_source(source, path, |program| {
+fn read_config_proof(ast: &config_parser::ParsedConfigAst<'_, '_>) -> ConfigProof {
+    ast.read(|program| {
         let obj = config_parser::find_config_object(program)?;
         if has_unresolvable_top_level_property(obj) {
             return Some(ConfigProof {
@@ -1690,13 +1430,10 @@ fn has_unresolvable_top_level_property(obj: &ObjectExpression<'_>) -> bool {
         let ObjectPropertyKind::ObjectProperty(property) = property else {
             return true;
         };
-        property.kind != PropertyKind::Init
-            || property.method
-            || property.computed
-            || !matches!(
-                property.key,
-                PropertyKey::StaticIdentifier(_) | PropertyKey::StringLiteral(_)
-            )
+        !matches!(
+            property.key,
+            PropertyKey::StaticIdentifier(_) | PropertyKey::StaticStringLiteral(_)
+        )
     })
 }
 
@@ -1785,10 +1522,8 @@ fn hook_surfaces(expr: &Expression<'_>) -> Option<SurfaceKeys> {
         imports: false,
     };
     for property in &obj.properties {
-        let ObjectPropertyKind::ObjectProperty(property) = property else {
-            return None;
-        };
-        let name = static_key_name(&property.key)?;
+        let key = property.key()?;
+        let name = static_key_name(key)?;
         let namespace = name.split(':').next().unwrap_or(&name);
         found.components |= namespace == "components";
         found.imports |= namespace == "imports";
@@ -1800,7 +1535,9 @@ fn hook_surfaces(expr: &Expression<'_>) -> Option<SurfaceKeys> {
 fn static_key_name<'a>(key: &'a PropertyKey<'a>) -> Option<std::borrow::Cow<'a, str>> {
     match key {
         PropertyKey::StaticIdentifier(id) => Some(id.name.as_str().into()),
-        PropertyKey::StringLiteral(literal) => Some(literal.value.text()),
+        PropertyKey::StaticStringLiteral(lit) | PropertyKey::StringLiteral(lit) => {
+            Some(lit.value.text())
+        }
         _ => None,
     }
 }
@@ -1882,19 +1619,24 @@ enum PropertyLookup<'a> {
 fn sole_static_property<'a>(obj: &'a ObjectExpression<'a>, key: &str) -> PropertyLookup<'a> {
     let mut found = None;
     for prop in &obj.properties {
-        let ObjectPropertyKind::ObjectProperty(property) = prop else {
+        let (prop_key, prop_value) = match prop {
+            ObjectPropertyKind::ObjectProperty(property) => (&property.key, Some(&property.value)),
+            ObjectPropertyKind::MethodProperty(method) => (&method.key, None),
+            ObjectPropertyKind::SpreadProperty(_) => return PropertyLookup::Unknown,
+        };
+        let Some(name) = static_key_name(prop_key) else {
             return PropertyLookup::Unknown;
         };
-        match &property.key {
-            PropertyKey::StaticIdentifier(id) if id.name == key => {}
-            PropertyKey::StringLiteral(literal) if literal.value == key => {}
-            PropertyKey::StaticIdentifier(_) | PropertyKey::StringLiteral(_) => continue,
-            _ => return PropertyLookup::Unknown,
+        if name != key {
+            continue;
         }
+        let Some(value) = prop_value else {
+            return PropertyLookup::Unknown;
+        };
         if found.is_some() {
             return PropertyLookup::Unknown;
         }
-        found = Some(&property.value);
+        found = Some(value);
     }
     found.map_or(PropertyLookup::Absent, PropertyLookup::Found)
 }
@@ -1931,7 +1673,7 @@ fn unwrap_expression<'a>(expr: &'a Expression<'a>) -> &'a Expression<'a> {
 /// and inline shapes like `defineNuxtConfig({ components: [...] })` regardless of
 /// line position or quoting. It can also match `components:` inside a comment, a
 /// string literal, or a nested module's options, but a match only asks
-/// [`classify_config_source`] to look closer and otherwise keeps the entry
+/// [`classify_config`] to look closer and otherwise keeps the entry
 /// patterns (the safe direction: no false `unused-file` reports), so
 /// over-matching is acceptable. See issue #704.
 fn source_has_components_key(source: &str) -> bool {
@@ -1959,6 +1701,9 @@ static IMPORTS_KEY_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::
 });
 
 #[cfg(test)]
+mod auto_import_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1980,12 +1725,6 @@ mod tests {
                     .iter()
                     .all(|expected| rule.exports.iter().any(|actual| actual == expected))
         })
-    }
-
-    #[test]
-    fn enabler_is_nuxt() {
-        let plugin = NuxtPlugin;
-        assert_eq!(plugin.enablers(), &["nuxt"]);
     }
 
     #[test]
@@ -2021,16 +1760,6 @@ mod tests {
         assert!(patterns.iter().any(|p| p.starts_with("server/api/")));
         assert!(patterns.contains(&"composables/*.{ts,tsx,js,jsx,mts,cts,mjs,cjs}"));
         assert!(patterns.iter().any(|p| p.starts_with("components/")));
-    }
-
-    #[test]
-    fn entry_patterns_include_app_dir_variants() {
-        let plugin = NuxtPlugin;
-        let patterns = plugin.entry_patterns();
-        assert!(
-            patterns.iter().any(|p| p.starts_with("app/pages/")),
-            "should include Nuxt 3 app/ directory variants"
-        );
     }
 
     #[test]
@@ -2115,7 +1844,7 @@ mod tests {
         "#;
         let plugin = NuxtPlugin;
         let result =
-            plugin.resolve_config(Path::new("nuxt.config.ts"), source, Path::new("/project"));
+            plugin.resolve_fixture(Path::new("nuxt.config.ts"), source, Path::new("/project"));
         assert!(
             result
                 .referenced_dependencies
@@ -2129,39 +1858,13 @@ mod tests {
     }
 
     #[test]
-    fn resolve_config_credits_content_config_when_module_registered() {
-        let source = r#"
-            export default defineNuxtConfig({
-                modules: ["@nuxt/content"]
-            });
-        "#;
-        let plugin = NuxtPlugin;
-        let result = plugin.resolve_config(
-            Path::new("/project/nuxt.config.ts"),
-            source,
-            Path::new("/project"),
-        );
-
-        let pattern = "content.config.{ts,js,mts,cts,mjs,cjs}";
-        assert!(
-            has_entry_pattern(&result, pattern),
-            "@nuxt/content should credit content.config as an entry: {:?}",
-            result.entry_patterns
-        );
-        assert!(
-            has_used_export_rule(&result, pattern, &["default"]),
-            "content.config should keep its default export alive"
-        );
-    }
-
-    #[test]
     fn resolve_config_credits_content_components_when_module_registered() {
         let source = r#"
             export default defineNuxtConfig({
                 modules: ["@nuxt/content"]
             });
         "#;
-        let result = NuxtPlugin.resolve_config(
+        let result = NuxtPlugin.resolve_fixture(
             Path::new("/repo/docs/nuxt.config.ts"),
             source,
             Path::new("/repo"),
@@ -2190,7 +1893,7 @@ mod tests {
         )
         .expect("write layer config");
         let source = "export default defineNuxtConfig({})\n";
-        let result = NuxtPlugin.resolve_config(&root.join("nuxt.config.ts"), source, root);
+        let result = NuxtPlugin.resolve_fixture(&root.join("nuxt.config.ts"), source, root);
 
         for pattern in [
             "components/content/**/*.{vue,ts,tsx,js,jsx}",
@@ -2211,7 +1914,7 @@ mod tests {
                 modules: [["@nuxt/content", { build: { markdown: {} } }], "@nuxt/image"]
             });
         "#;
-        let result = NuxtPlugin.resolve_config(
+        let result = NuxtPlugin.resolve_fixture(
             Path::new("/project/nuxt.config.ts"),
             source,
             Path::new("/project"),
@@ -2247,7 +1950,7 @@ mod tests {
         )
         .expect("write layer config");
         let source = "export default defineNuxtConfig({})\n";
-        let result = NuxtPlugin.resolve_config(&root.join("nuxt.config.ts"), source, root);
+        let result = NuxtPlugin.resolve_fixture(&root.join("nuxt.config.ts"), source, root);
 
         assert!(
             has_entry_pattern(
@@ -2262,7 +1965,7 @@ mod tests {
     #[test]
     fn resolve_config_no_content_components_without_module() {
         let source = "export default defineNuxtConfig({ modules: ['@nuxt/image'] })";
-        let result = NuxtPlugin.resolve_config(
+        let result = NuxtPlugin.resolve_fixture(
             Path::new("/project/nuxt.config.ts"),
             source,
             Path::new("/project"),
@@ -2279,27 +1982,6 @@ mod tests {
     }
 
     #[test]
-    fn resolve_config_no_content_config_credit_without_module() {
-        let source = r#"
-            export default defineNuxtConfig({
-                modules: ["@nuxtjs/tailwindcss"]
-            });
-        "#;
-        let plugin = NuxtPlugin;
-        let result = plugin.resolve_config(
-            Path::new("/project/nuxt.config.ts"),
-            source,
-            Path::new("/project"),
-        );
-
-        assert!(
-            !has_entry_pattern(&result, "content.config.{ts,js,mts,cts,mjs,cjs}"),
-            "content.config must not be credited without @nuxt/content in modules: {:?}",
-            result.entry_patterns
-        );
-    }
-
-    #[test]
     fn resolve_config_content_config_resolves_relative_to_nested_config_dir() {
         let source = r#"
             export default defineNuxtConfig({
@@ -2307,7 +1989,7 @@ mod tests {
             });
         "#;
         let plugin = NuxtPlugin;
-        let result = plugin.resolve_config(
+        let result = plugin.resolve_fixture(
             Path::new("/repo/docs/nuxt.config.ts"),
             source,
             Path::new("/repo"),
@@ -2333,7 +2015,7 @@ mod tests {
             });
         "#;
         let plugin = NuxtPlugin;
-        let result = plugin.resolve_config(
+        let result = plugin.resolve_fixture(
             Path::new("nuxt.config.ts"),
             source,
             Path::new("/nonexistent"),
@@ -2355,7 +2037,7 @@ mod tests {
             });
         "#;
         let plugin = NuxtPlugin;
-        let result = plugin.resolve_config(
+        let result = plugin.resolve_fixture(
             Path::new("nuxt.config.ts"),
             source,
             Path::new("/nonexistent"),
@@ -2377,7 +2059,7 @@ mod tests {
         "#;
         let plugin = NuxtPlugin;
         let result =
-            plugin.resolve_config(Path::new("nuxt.config.ts"), source, Path::new("/project"));
+            plugin.resolve_fixture(Path::new("nuxt.config.ts"), source, Path::new("/project"));
         assert!(
             result
                 .referenced_dependencies
@@ -2400,7 +2082,7 @@ mod tests {
         "#;
         let plugin = NuxtPlugin;
         let result =
-            plugin.resolve_config(Path::new("nuxt.config.ts"), source, Path::new("/project"));
+            plugin.resolve_fixture(Path::new("nuxt.config.ts"), source, Path::new("/project"));
         assert!(
             result
                 .referenced_dependencies
@@ -2422,7 +2104,7 @@ mod tests {
         "#;
         let plugin = NuxtPlugin;
         let result =
-            plugin.resolve_config(Path::new("nuxt.config.ts"), source, Path::new("/project"));
+            plugin.resolve_fixture(Path::new("nuxt.config.ts"), source, Path::new("/project"));
         assert!(
             result
                 .referenced_dependencies
@@ -2441,7 +2123,7 @@ mod tests {
         let root = tmp.path();
         std::fs::create_dir_all(root.join("base")).unwrap();
         std::fs::write(root.join("base/nuxt.config.mjs"), "export default {}\n").unwrap();
-        let result = NuxtPlugin.resolve_config(&root.join("nuxt.config.ts"), source, root);
+        let result = NuxtPlugin.resolve_fixture(&root.join("nuxt.config.ts"), source, root);
         assert!(has_entry_pattern(
             &result,
             "base/components/**/*.{vue,ts,tsx,js,jsx}"
@@ -2504,7 +2186,7 @@ mod tests {
         "#;
         let plugin = NuxtPlugin;
         let result =
-            plugin.resolve_config(Path::new("nuxt.config.ts"), source, Path::new("/project"));
+            plugin.resolve_fixture(Path::new("nuxt.config.ts"), source, Path::new("/project"));
         assert!(
             result.referenced_dependencies.contains(&"nuxt".to_string()),
             "import source should be extracted as a referenced dependency"
@@ -2514,32 +2196,10 @@ mod tests {
     #[test]
     fn resolve_config_empty_source() {
         let plugin = NuxtPlugin;
-        let result = plugin.resolve_config(Path::new("nuxt.config.ts"), "", Path::new("/project"));
+        let result = plugin.resolve_fixture(Path::new("nuxt.config.ts"), "", Path::new("/project"));
         assert!(result.referenced_dependencies.is_empty());
         assert!(result.always_used_files.is_empty());
         assert!(result.entry_patterns.is_empty());
-    }
-
-    #[test]
-    fn resolve_config_css_relative_path() {
-        let source = r#"
-            export default defineNuxtConfig({
-                css: ["./assets/global.css"]
-            });
-        "#;
-        let plugin = NuxtPlugin;
-        let result = plugin.resolve_config(
-            Path::new("/project/nuxt.config.ts"),
-            source,
-            Path::new("/project"),
-        );
-        assert!(
-            result
-                .always_used_files
-                .contains(&"assets/global.css".to_string()),
-            "relative CSS path should resolve to a workspace-root-relative always-used file: {:?}",
-            result.always_used_files
-        );
     }
 
     #[test]
@@ -2555,7 +2215,7 @@ mod tests {
             });
         "#;
         let plugin = NuxtPlugin;
-        let result = plugin.resolve_config(&config_path, source, root);
+        let result = plugin.resolve_fixture(&config_path, source, root);
 
         let expected = "docs/assets/global.css";
         assert!(
@@ -2582,7 +2242,7 @@ mod tests {
             });
         "#;
         let plugin = NuxtPlugin;
-        let result = plugin.resolve_config(&config_path, source, root);
+        let result = plugin.resolve_fixture(&config_path, source, root);
 
         let expected = "app/assets/main.css";
         assert!(
@@ -2612,7 +2272,7 @@ mod tests {
             });
         "#;
         let plugin = NuxtPlugin;
-        let result = plugin.resolve_config(
+        let result = plugin.resolve_fixture(
             Path::new("/project/nuxt.config.ts"),
             source,
             Path::new("/project"),
@@ -2668,7 +2328,7 @@ mod tests {
             });
         "#;
         let plugin = NuxtPlugin;
-        let result = plugin.resolve_config(
+        let result = plugin.resolve_fixture(
             Path::new("/project/nuxt.config.ts"),
             source,
             Path::new("/project"),
@@ -2703,7 +2363,7 @@ mod tests {
             });
         "#;
         let plugin = NuxtPlugin;
-        let result = plugin.resolve_config(
+        let result = plugin.resolve_fixture(
             Path::new("/project/nuxt.config.ts"),
             source,
             Path::new("/project"),
@@ -2731,7 +2391,7 @@ mod tests {
         let temp = tempfile::tempdir().expect("temp dir should be created");
         std::fs::create_dir(temp.path().join("app")).expect("app dir should exist");
         let config_path = temp.path().join("nuxt.config.ts");
-        let result = plugin.resolve_config(&config_path, source, temp.path());
+        let result = plugin.resolve_fixture(&config_path, source, temp.path());
 
         assert!(
             result
@@ -2753,7 +2413,7 @@ mod tests {
             export default defineNuxtConfig({
                 srcDir: "src/",
                 imports: {
-                    dirs: ["~/custom/composables"]
+                    dirs: ["~/custom/composables", "stores"]
                 },
                 components: [
                     { path: "@/feature-components" }
@@ -2761,7 +2421,7 @@ mod tests {
             });
         "#;
         let plugin = NuxtPlugin;
-        let result = plugin.resolve_config(
+        let result = plugin.resolve_fixture(
             Path::new("/project/nuxt.config.ts"),
             source,
             Path::new("/project"),
@@ -2787,6 +2447,9 @@ mod tests {
             &result,
             "src/feature-components/**/*.{vue,ts,tsx,js,jsx}"
         ));
+        let ext = "{ts,tsx,js,jsx,mts,cts,mjs,cjs}";
+        assert!(has_entry_pattern(&result, &format!("src/stores/*.{ext}")));
+        assert!(!has_entry_pattern(&result, &format!("stores/*.{ext}")));
         for expected in [
             "src/middleware/*.{ts,tsx,js,jsx,mts,cts,mjs,cjs}",
             "src/middleware/*/index.{ts,tsx,js,jsx,mts,cts,mjs,cjs}",
@@ -2820,35 +2483,6 @@ mod tests {
     }
 
     #[test]
-    fn resolve_config_src_dir_leading_slash_is_project_relative() {
-        let source = r#"
-            export default defineNuxtConfig({
-                srcDir: "/src",
-                imports: {
-                    dirs: ["~/custom/composables"]
-                }
-            });
-        "#;
-        let plugin = NuxtPlugin;
-        let result = plugin.resolve_config(
-            Path::new("/project/nuxt.config.ts"),
-            source,
-            Path::new("/project"),
-        );
-
-        assert!(
-            result
-                .path_aliases
-                .contains(&("~/".to_string(), "src".to_string())),
-            "leading-slash srcDir should remap ~/ under the project root"
-        );
-        assert!(has_entry_pattern(
-            &result,
-            "src/custom/composables/*.{ts,tsx,js,jsx,mts,cts,mjs,cjs}"
-        ));
-    }
-
-    #[test]
     fn resolve_config_src_dir_normalizes_backslash_config_values() {
         let source = r#"
             export default defineNuxtConfig({
@@ -2862,7 +2496,7 @@ mod tests {
             });
         "#;
         let plugin = NuxtPlugin;
-        let result = plugin.resolve_config(
+        let result = plugin.resolve_fixture(
             Path::new("/project/nuxt.config.ts"),
             source,
             Path::new("/project"),
@@ -2889,22 +2523,6 @@ mod tests {
                 .all(|entry| !entry.contains('\\')),
             "entry patterns should use forward slashes: {:?}",
             result.entry_patterns
-        );
-    }
-
-    #[test]
-    fn imports_dirs_glob_can_scan_nested_files() {
-        assert_eq!(
-            imports_dir_pattern("app/composables"),
-            "app/composables/*.{ts,tsx,js,jsx,mts,cts,mjs,cjs}"
-        );
-        assert_eq!(
-            imports_dir_pattern("app/composables/**"),
-            "app/composables/**/*.{ts,tsx,js,jsx,mts,cts,mjs,cjs}"
-        );
-        assert_eq!(
-            imports_dir_pattern("app/composables/*/index.{ts,js,mjs,mts}"),
-            "app/composables/*/index.{ts,js,mjs,mts}"
         );
     }
 
@@ -2992,7 +2610,8 @@ mod tests {
             export default defineNuxtModule({ setup() {} });
         ";
         let plugin = NuxtPlugin;
-        let result = plugin.resolve_config(&temp.path().join("src/module.ts"), source, temp.path());
+        let result =
+            plugin.resolve_fixture(&temp.path().join("src/module.ts"), source, temp.path());
 
         assert!(
             result
@@ -3038,7 +2657,8 @@ mod tests {
 
         let source = "";
         let plugin = NuxtPlugin;
-        let result = plugin.resolve_config(&temp.path().join("src/module.ts"), source, temp.path());
+        let result =
+            plugin.resolve_fixture(&temp.path().join("src/module.ts"), source, temp.path());
 
         assert!(
             result
@@ -3063,7 +2683,8 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let source = "";
         let plugin = NuxtPlugin;
-        let result = plugin.resolve_config(&temp.path().join("src/module.ts"), source, temp.path());
+        let result =
+            plugin.resolve_fixture(&temp.path().join("src/module.ts"), source, temp.path());
         assert!(
             result.entry_patterns.is_empty(),
             "no runtime dir should produce no patterns"
@@ -3078,7 +2699,8 @@ mod tests {
             import defu from 'defu';
         ";
         let plugin = NuxtPlugin;
-        let result = plugin.resolve_config(&temp.path().join("src/module.ts"), source, temp.path());
+        let result =
+            plugin.resolve_fixture(&temp.path().join("src/module.ts"), source, temp.path());
         assert!(
             result
                 .referenced_dependencies
@@ -3103,7 +2725,7 @@ mod tests {
         "#;
         let plugin = NuxtPlugin;
         let result =
-            plugin.resolve_config(&temp.path().join("nuxt.config.ts"), source, temp.path());
+            plugin.resolve_fixture(&temp.path().join("nuxt.config.ts"), source, temp.path());
 
         assert!(
             !result.entry_patterns.iter().any(|p| p.contains("runtime")),
@@ -3155,182 +2777,6 @@ mod tests {
         assert_eq!(name_of("Banner.global.vue"), "Banner");
         assert_eq!(name_of("Banner.island.vue"), "Banner");
         assert_eq!(name_of("Banner.client.global.vue"), "Banner");
-    }
-
-    #[test]
-    fn auto_imports_name_global_and_island_components_after_their_own_directory() {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let root = tmp.path();
-        std::fs::create_dir_all(root.join("components/global")).unwrap();
-        std::fs::create_dir_all(root.join("components/islands")).unwrap();
-        std::fs::create_dir_all(root.join("components/base")).unwrap();
-        std::fs::write(
-            root.join("components/global/Foo.vue"),
-            "<template></template>",
-        )
-        .unwrap();
-        std::fs::write(
-            root.join("components/islands/Isle.vue"),
-            "<template></template>",
-        )
-        .unwrap();
-        std::fs::write(
-            root.join("components/base/Button.vue"),
-            "<template></template>",
-        )
-        .unwrap();
-
-        let rules = NuxtPlugin.auto_imports(root);
-        let names: std::collections::BTreeSet<&str> =
-            rules.iter().map(|r| r.name.as_str()).collect();
-
-        assert!(names.contains("Foo"), "global component keeps its own name");
-        assert!(names.contains("LazyFoo"));
-        assert!(names.contains("Isle"), "island keeps its own name");
-        assert!(names.contains("BaseButton"), "other dirs still prefix");
-        assert!(!names.contains("GlobalFoo"));
-        assert!(!names.contains("IslandsIsle"));
-    }
-
-    #[test]
-    fn auto_imports_prefix_a_nested_global_directory_like_any_other() {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let root = tmp.path();
-        std::fs::create_dir_all(root.join("components/base/global")).unwrap();
-        std::fs::write(
-            root.join("components/base/global/Card.vue"),
-            "<template></template>",
-        )
-        .unwrap();
-
-        let names: std::collections::BTreeSet<String> = NuxtPlugin
-            .auto_imports(root)
-            .into_iter()
-            .map(|r| r.name)
-            .collect();
-        assert!(names.contains("BaseGlobalCard"));
-        assert!(!names.contains("Card"));
-    }
-
-    #[test]
-    fn auto_imports_emits_canonical_and_lazy_variants() {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let root = tmp.path();
-        std::fs::create_dir_all(root.join("components/base")).unwrap();
-        std::fs::write(root.join("components/Card001.vue"), "<template></template>").unwrap();
-        std::fs::write(
-            root.join("components/base/Button.vue"),
-            "<template></template>",
-        )
-        .unwrap();
-
-        let rules = NuxtPlugin.auto_imports(root);
-        let names: std::collections::BTreeSet<&str> =
-            rules.iter().map(|r| r.name.as_str()).collect();
-
-        assert!(names.contains("Card001"));
-        assert!(names.contains("LazyCard001"));
-        assert!(names.contains("BaseButton"));
-        assert!(names.contains("LazyBaseButton"));
-        assert!(
-            rules
-                .iter()
-                .all(|r| matches!(r.kind, AutoImportKind::DefaultComponent)),
-            "component rules are DefaultComponent kind"
-        );
-        let card = rules.iter().find(|r| r.name == "Card001").unwrap();
-        assert_eq!(card.source, root.join("components/Card001.vue"));
-    }
-
-    #[test]
-    fn auto_imports_paired_client_server_share_a_name_with_distinct_sources() {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let root = tmp.path();
-        std::fs::create_dir_all(root.join("app/components")).unwrap();
-        std::fs::write(
-            root.join("app/components/Comments.client.vue"),
-            "<template></template>",
-        )
-        .unwrap();
-        std::fs::write(
-            root.join("app/components/Comments.server.vue"),
-            "<template></template>",
-        )
-        .unwrap();
-
-        let rules = NuxtPlugin.auto_imports(root);
-        let comments_sources: std::collections::BTreeSet<_> = rules
-            .iter()
-            .filter(|r| r.name == "Comments")
-            .map(|r| r.source.clone())
-            .collect();
-        assert_eq!(comments_sources.len(), 2);
-    }
-
-    #[test]
-    fn auto_imports_emits_script_named_and_default_exports() {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let root = tmp.path();
-        std::fs::create_dir_all(root.join("composables")).unwrap();
-        std::fs::create_dir_all(root.join("utils")).unwrap();
-        std::fs::write(
-            root.join("composables/useCounter.ts"),
-            "export function useCounter() { return 1; }\nexport type CounterType = number;\n",
-        )
-        .unwrap();
-        std::fs::write(
-            root.join("utils/format-price.ts"),
-            "export default function format(value: number) { return String(value); }\n",
-        )
-        .unwrap();
-
-        let rules = NuxtPlugin.auto_imports(root);
-        let use_counter = rules
-            .iter()
-            .find(|rule| rule.name == "useCounter")
-            .expect("named export rule");
-        assert_eq!(use_counter.source, root.join("composables/useCounter.ts"));
-        assert!(matches!(use_counter.kind, AutoImportKind::Named));
-        assert!(
-            rules.iter().all(|rule| rule.name != "CounterType"),
-            "type-only exports are not value auto-import rules"
-        );
-        let format_price = rules
-            .iter()
-            .find(|rule| rule.name == "formatPrice")
-            .expect("default export rule");
-        assert_eq!(format_price.source, root.join("utils/format-price.ts"));
-        assert!(matches!(format_price.kind, AutoImportKind::Default));
-    }
-
-    #[test]
-    fn auto_imports_scans_shared_recursively() {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let root = tmp.path();
-        std::fs::create_dir_all(root.join("shared/utils/nested")).unwrap();
-        std::fs::write(
-            root.join("shared/utils/useShared.ts"),
-            "export const useShared = () => null;\n",
-        )
-        .unwrap();
-        std::fs::write(
-            root.join("shared/utils/nested/useDeep.ts"),
-            "export const useDeep = () => null;\n",
-        )
-        .unwrap();
-
-        let rules = NuxtPlugin.auto_imports(root);
-        assert!(rules.iter().any(|rule| rule.name == "useShared"));
-        assert!(
-            rules.iter().any(|rule| rule.name == "useDeep"),
-            "nested shared utils are scanned by default"
-        );
-    }
-
-    #[test]
-    fn auto_imports_empty_without_convention_dirs() {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        assert!(NuxtPlugin.auto_imports(tmp.path()).is_empty());
     }
 
     #[test]
@@ -3645,34 +3091,6 @@ mod tests {
         assert!(!source_has_components_key(
             "export default defineNuxtConfig({ modules: ['@nuxt/image'] })"
         ));
-    }
-
-    #[test]
-    fn auto_import_settings_default_without_surface_keys() {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let root = tmp.path();
-        std::fs::write(
-            root.join("nuxt.config.ts"),
-            "export default defineNuxtConfig({\n  modules: ['@nuxt/image'],\n})\n",
-        )
-        .unwrap();
-        let settings = auto_import_settings(root);
-        assert_eq!(settings.components, AutoImportSetting::Default);
-        assert_eq!(settings.scripts, AutoImportSetting::Default);
-    }
-
-    #[test]
-    fn auto_import_settings_custom_for_explicit_import_dirs() {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let root = tmp.path();
-        std::fs::write(
-            root.join("nuxt.config.ts"),
-            "export default defineNuxtConfig({ imports: { dirs: ['custom'] } })\n",
-        )
-        .unwrap();
-        let settings = auto_import_settings(root);
-        assert_eq!(settings.scripts, AutoImportSetting::Custom);
-        assert_eq!(settings.components, AutoImportSetting::Default);
     }
 
     #[test]

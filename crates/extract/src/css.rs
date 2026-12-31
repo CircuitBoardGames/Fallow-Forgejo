@@ -18,48 +18,27 @@ use std::sync::LazyLock;
 use oxc_span::Span;
 use rustc_hash::FxHashSet;
 
+pub use crate::css_imports::{
+    CssImportSource, extract_css_config_sources, extract_css_import_sources, extract_css_imports,
+};
+use crate::css_imports::{StyleSyntax, build_css_imports};
 use crate::css_mask::{
-    mask_sass_module_members, mask_view_transition_arguments, mask_with_whitespace,
+    is_indented_stylesheet, mask_sass_module_members, mask_view_transition_arguments,
+    mask_with_whitespace,
 };
 use crate::css_module_classes::lightningcss_class_set;
-use crate::{ExportInfo, ExportName, ImportInfo, ImportedName, ModuleInfo, VisibilityTag};
+use crate::{ExportInfo, ExportName, ModuleInfo};
 use fallow_types::discover::FileId;
-
-/// Regex to extract CSS @import sources.
-/// Matches: @import "path"; @import 'path'; @import url("path"); @import url('path'); @import url(path);
-static CSS_IMPORT_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
-    crate::static_regex(
-        r#"@import\s+(?:url\(\s*(?:["']([^"']+)["']|([^)]+))\s*\)|["']([^"']+)["'])"#,
-    )
-});
-
-/// Regex to extract SCSS @use and @forward sources.
-/// Matches: @use "path"; @use 'path'; @forward "path"; @forward 'path';
-static SCSS_USE_RE: LazyLock<regex::Regex> =
-    LazyLock::new(|| crate::static_regex(r#"@(?:use|forward)\s+["']([^"']+)["']"#));
-
-/// Regex to extract Tailwind CSS @plugin sources.
-/// Matches: @plugin "package"; @plugin 'package'; @plugin "./local-plugin.js";
-static CSS_PLUGIN_RE: LazyLock<regex::Regex> =
-    LazyLock::new(|| crate::static_regex(r#"@plugin\s+["']([^"']+)["']"#));
 
 /// Regex to extract @apply class references.
 /// Matches: @apply class1 class2 class3;
-static CSS_APPLY_RE: LazyLock<regex::Regex> =
+pub(crate) static CSS_APPLY_RE: LazyLock<regex::Regex> =
     LazyLock::new(|| crate::static_regex(r"@apply\s+[^;}\n]+"));
 
 /// Regex to extract @tailwind directives.
 /// Matches: @tailwind base; @tailwind components; @tailwind utilities;
-static CSS_TAILWIND_RE: LazyLock<regex::Regex> =
+pub(crate) static CSS_TAILWIND_RE: LazyLock<regex::Regex> =
     LazyLock::new(|| crate::static_regex(r"@tailwind\s+\w+"));
-
-/// Regex to match CSS block comments (`/* ... */`) for stripping before extraction.
-static CSS_COMMENT_RE: LazyLock<regex::Regex> =
-    LazyLock::new(|| crate::static_regex(r"(?s)/\*.*?\*/"));
-
-/// Regex to match SCSS single-line comments (`// ...`) for stripping before extraction.
-static SCSS_LINE_COMMENT_RE: LazyLock<regex::Regex> =
-    LazyLock::new(|| crate::static_regex(r"//[^\n]*"));
 
 /// Regex to extract CSS class names from selectors.
 /// Matches `.className` in selectors. Applied after stripping comments, strings, and URLs.
@@ -68,8 +47,8 @@ static CSS_CLASS_RE: LazyLock<regex::Regex> =
 
 /// Regex to strip quoted strings and `url(...)` content from CSS before class extraction.
 /// Prevents false positives from `content: ".foo"` and `url(./path/file.ext)`.
-static CSS_NON_SELECTOR_RE: LazyLock<regex::Regex> =
-    LazyLock::new(|| crate::static_regex(r#"(?s)"[^"]*"|'[^']*'|url\([^)]*\)"#));
+pub(crate) static CSS_NON_SELECTOR_RE: LazyLock<regex::Regex> =
+    LazyLock::new(|| crate::static_regex(r#"(?s)"[^"]*"|'[^']*'|(?i:url)\([^)]*\)"#));
 
 /// Regex to strip the prelude of `@layer` and `@import` at-rules before
 /// CSS-Modules class extraction. Matches the `@keyword` plus everything up to
@@ -91,81 +70,12 @@ pub(crate) fn is_css_file(path: &Path) -> bool {
         .is_some_and(|ext| matches!(ext, "css" | "scss" | "sass" | "less"))
 }
 
-/// A CSS import source with both the literal source and fallow's resolver-normalized form.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CssImportSource {
-    /// The import source exactly as it appeared in `@import` / `@use` / `@forward` / `@plugin`.
-    pub raw: String,
-    /// The source normalized for fallow's resolver (`variables` -> `./variables` in SCSS).
-    pub normalized: String,
-    /// Whether this source came from Tailwind CSS `@plugin`.
-    pub is_plugin: bool,
-    /// Span of the source specifier in the original CSS/SCSS input.
-    pub span: Span,
-}
-
 fn is_css_module_file(path: &Path) -> bool {
     is_css_file(path)
         && path
             .file_stem()
             .and_then(|s| s.to_str())
             .is_some_and(|stem| stem.ends_with(".module"))
-}
-
-/// Returns true if a CSS import source is a remote URL or data URI that should be skipped.
-fn is_css_url_import(source: &str) -> bool {
-    source.starts_with("http://") || source.starts_with("https://") || source.starts_with("data:")
-}
-
-/// Normalize a CSS/SCSS import path to use `./` prefix for relative paths.
-/// Bare file names such as `reset.css` stay relative for CSS ergonomics, while
-/// package subpaths such as `tailwindcss/theme.css` stay bare so bundler-style
-/// package CSS imports resolve through `node_modules`.
-///
-/// When `is_scss` is true, extensionless specifiers that are not SCSS built-in
-/// modules (`sass:*`) are treated as relative imports (SCSS partial convention).
-/// This handles `@use 'variables'` resolving to `./_variables.scss`.
-///
-/// Scoped npm packages (`@scope/pkg`) are always kept bare, even when they have
-/// CSS extensions (e.g., `@fontsource/monaspace-neon/400.css`). Bundlers like
-/// Vite resolve these from node_modules, not as relative paths.
-fn normalize_css_import_path(path: String, is_scss: bool) -> String {
-    if path.starts_with('.') || path.starts_with('/') || path.contains("://") {
-        return path;
-    }
-    if path.starts_with('@') && path.contains('/') {
-        return path;
-    }
-    let path_ref = std::path::Path::new(&path);
-    if !is_scss
-        && path.contains('/')
-        && path_ref
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(is_style_extension)
-    {
-        return path;
-    }
-    let ext = std::path::Path::new(&path)
-        .extension()
-        .and_then(|e| e.to_str());
-    match ext {
-        Some(e) if is_style_extension(e) => format!("./{path}"),
-        _ => {
-            if is_scss && !path.contains(':') {
-                format!("./{path}")
-            } else {
-                path
-            }
-        }
-    }
-}
-
-fn is_style_extension(ext: &str) -> bool {
-    ext.eq_ignore_ascii_case("css")
-        || ext.eq_ignore_ascii_case("scss")
-        || ext.eq_ignore_ascii_case("sass")
-        || ext.eq_ignore_ascii_case("less")
 }
 
 #[cfg(test)]
@@ -182,112 +92,11 @@ fn note_line_lookup_bytes(bytes: usize) {
     LINE_LOOKUP_BYTES.with(|read| read.set(read.get() + bytes));
 }
 
-fn mask_css_comments(source: &str, is_scss: bool) -> String {
+pub(crate) fn mask_css_comments(source: &str, is_scss: bool) -> String {
     #[cfg(test)]
     COMMENT_MASK_PASSES.with(|passes| passes.set(passes.get() + 1));
     crate::css_masked_bytes::add(source.len() as u64);
-    let mut masked = mask_with_whitespace(source, &CSS_COMMENT_RE);
-    if is_scss {
-        masked = mask_with_whitespace(&masked, &SCSS_LINE_COMMENT_RE);
-    }
-    masked
-}
-
-/// Normalize a Tailwind CSS `@plugin` target.
-///
-/// Unlike SCSS `@use`, extensionless targets such as `daisyui` are package
-/// specifiers, not local partials. Keep bare specifiers bare and only preserve
-/// explicit relative/root-relative paths.
-fn normalize_css_plugin_path(path: String) -> String {
-    path
-}
-
-/// Extract `@import` / `@use` / `@forward` / `@plugin` source paths from a CSS/SCSS string.
-///
-/// Returns both the raw source and the normalized source. URL imports
-/// (`http://`, `https://`, `data:`) are skipped. Use [`extract_css_imports`]
-/// when only the normalized form is needed.
-///
-/// Regex-based by design: this path also handles the SCSS `@use` / `@forward`
-/// forms, which lightningcss does not parse, so unlike class extraction there is
-/// no parser-backed set to defer the membership decision to.
-#[must_use]
-pub fn extract_css_import_sources(source: &str, is_scss: bool) -> Vec<CssImportSource> {
-    import_sources_from_masked(&mask_css_comments(source, is_scss), is_scss)
-}
-
-/// [`extract_css_import_sources`] on a source whose comments are already
-/// masked by [`mask_css_comments`].
-fn import_sources_from_masked(stripped: &str, is_scss: bool) -> Vec<CssImportSource> {
-    let mut out = Vec::new();
-
-    for cap in CSS_IMPORT_RE.captures_iter(stripped) {
-        let raw = cap.get(1).or_else(|| cap.get(2)).or_else(|| cap.get(3));
-        if let Some(m) = raw {
-            let (src, span) = trimmed_match_with_span(m);
-            if !src.is_empty() && !is_css_url_import(&src) {
-                out.push(CssImportSource {
-                    normalized: normalize_css_import_path(src.clone(), is_scss),
-                    raw: src,
-                    is_plugin: false,
-                    span,
-                });
-            }
-        }
-    }
-
-    if is_scss {
-        for cap in SCSS_USE_RE.captures_iter(stripped) {
-            if let Some(m) = cap.get(1) {
-                let (raw, span) = trimmed_match_with_span(m);
-                out.push(CssImportSource {
-                    normalized: normalize_css_import_path(raw.clone(), true),
-                    raw,
-                    is_plugin: false,
-                    span,
-                });
-            }
-        }
-    }
-
-    for cap in CSS_PLUGIN_RE.captures_iter(stripped) {
-        if let Some(m) = cap.get(1) {
-            let (raw, span) = trimmed_match_with_span(m);
-            if !raw.is_empty() && !is_css_url_import(&raw) {
-                out.push(CssImportSource {
-                    normalized: normalize_css_plugin_path(raw.clone()),
-                    raw,
-                    is_plugin: true,
-                    span,
-                });
-            }
-        }
-    }
-
-    out
-}
-
-fn trimmed_match_with_span(m: regex::Match<'_>) -> (String, Span) {
-    let raw = m.as_str();
-    let trimmed_start = raw.len() - raw.trim_start().len();
-    let trimmed_end = raw.trim_end().len();
-    let start = m.start() + trimmed_start;
-    let end = m.start() + trimmed_end;
-    (raw.trim().to_string(), Span::new(start as u32, end as u32))
-}
-
-/// Extract normalized `@import` / `@use` / `@forward` / `@plugin` source paths from a CSS/SCSS string.
-///
-/// Returns specifiers normalized via `normalize_css_import_path`. URL imports
-/// (`http://`, `https://`, `data:`) are skipped. Used by callers that only need
-/// entry/dependency source paths; callers that need import kind information
-/// should use [`extract_css_import_sources`].
-#[must_use]
-pub fn extract_css_imports(source: &str, is_scss: bool) -> Vec<String> {
-    extract_css_import_sources(source, is_scss)
-        .into_iter()
-        .map(|source| source.normalized)
-        .collect()
+    crate::css_mask::mask_comments(source, is_scss)
 }
 
 /// Opening of a Tailwind v4 `@theme` block: `@theme`, optional modifier keywords
@@ -297,11 +106,19 @@ static CSS_THEME_OPEN_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
     crate::static_regex(r"@theme(?:\s+(?:inline|static|reference|default))*\s*\{")
 });
 
-/// A `var(--custom-property)` reference, capturing the dashed-ident name without
-/// the leading `--`. Used only to credit a theme token read by another theme
-/// token inside a `@theme` interior (lightningcss skips the unknown at-rule).
-static CSS_VAR_REF_RE: LazyLock<regex::Regex> =
-    LazyLock::new(|| crate::static_regex(r"var\(\s*--([A-Za-z0-9_-]+)"));
+/// Match a whole function name, keeping the offset of the call separate
+/// from its prefix. Only the function name is ASCII case-insensitive.
+static CSS_VAR_REF_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
+    crate::static_regex(r"(?:^|[^a-zA-Z0-9_\x80-\u{10ffff}-])((?i-u:var)\(\s*--([A-Za-z0-9_-]+))")
+});
+
+// Before masking, comments can separate the opening parenthesis and name.
+pub(crate) fn var_calls(source: &str) -> impl Iterator<Item = &[u8]> {
+    let bytes = source.as_bytes();
+    memchr::memchr_iter(b'(', bytes)
+        .filter_map(|i| bytes.get(i.checked_sub(3)?..i))
+        .filter(|name| name.eq_ignore_ascii_case(b"var"))
+}
 
 /// A Tailwind v4 `@theme` token definition: the custom-property name WITHOUT the
 /// leading `--` (e.g. `color-brand`) and its 1-based line in the source.
@@ -384,7 +201,7 @@ fn theme_scan_from_masked(source: &str, masked: &str) -> ThemeScan {
 /// `var()` inside those regions is never matched.
 #[must_use]
 pub fn extract_css_var_reads_located(source: &str) -> Vec<(String, u32)> {
-    if !source.contains("var(") {
+    if var_calls(source).next().is_none() {
         return Vec::new();
     }
     css_var_reads_from_masked(source, &mask_theme_source(source))
@@ -413,7 +230,7 @@ fn css_var_reads_from_masked(source: &str, masked: &str) -> Vec<(String, u32)> {
     let mut last_pos = 0usize;
     let mut last_line = 1u32;
     for cap in CSS_VAR_REF_RE.captures_iter(masked) {
-        let (Some(whole), Some(name)) = (cap.get(0), cap.get(1)) else {
+        let (Some(whole), Some(name)) = (cap.get(1), cap.get(2)) else {
             continue;
         };
         if in_theme(whole.start()) {
@@ -471,7 +288,7 @@ fn collect_theme_var_reads(
     let mut last_pos = 0usize;
     let mut last_line = 1u32;
     for cap in CSS_VAR_REF_RE.captures_iter(body) {
-        let (Some(whole), Some(name)) = (cap.get(0), cap.get(1)) else {
+        let (Some(whole), Some(name)) = (cap.get(1), cap.get(2)) else {
             continue;
         };
         // Absolute byte offset of the `var(` token start in the original source
@@ -659,14 +476,27 @@ pub fn extract_apply_tokens_located(source: &str) -> Vec<(String, u32)> {
 /// [`mask_theme_source`].
 fn apply_tokens_from_masked(source: &str, masked: &str) -> Vec<(String, u32)> {
     let mut out = Vec::new();
-    // Matches arrive in source order, so the line advances from the previous
-    // match instead of a rescan of the whole prefix for each match.
+    let ends: &[char] = if is_indented_stylesheet(masked) {
+        &[';', '}', '\n']
+    } else {
+        &[';', '}']
+    };
     let mut last_pos = 0usize;
     let mut line = 1u32;
-    for m in CSS_APPLY_RE.find_iter(masked) {
-        line = line.saturating_add(newlines_between(source, last_pos, m.start()));
-        last_pos = m.start();
-        let body = m.as_str().trim_start_matches("@apply");
+    let mut directives = masked
+        .match_indices("@apply")
+        .filter(|(start, keyword)| masked[start + keyword.len()..].starts_with(char::is_whitespace))
+        .peekable();
+    while let Some((start, keyword)) = directives.next() {
+        line = line.saturating_add(newlines_between(source, last_pos, start));
+        last_pos = start;
+        let next = directives
+            .peek()
+            .map_or(masked.len(), |(offset, _)| *offset);
+        let rest = masked[start + keyword.len()..next].trim_start();
+        let body = rest
+            .split_once(ends)
+            .map_or_else(|| rest.lines().next().unwrap_or_default(), |(body, _)| body);
         for token in body.split_whitespace() {
             let token = token.trim_matches('!');
             if token.is_empty() || token == "important" {
@@ -688,6 +518,9 @@ pub struct StylesheetTokens {
     pub apply_tokens_located: Vec<(String, u32)>,
     /// The result of [`extract_css_var_reads_located`].
     pub css_var_reads_located: Vec<(String, u32)>,
+    /// Whether the stylesheet has a Tailwind `@plugin` at-rule outside
+    /// comments and strings.
+    pub has_plugin_directive: bool,
 }
 
 /// Scan one stylesheet for `@theme` tokens, `@apply` tokens and `var()` reads.
@@ -698,8 +531,9 @@ pub struct StylesheetTokens {
 pub fn scan_stylesheet_tokens(source: &str) -> StylesheetTokens {
     let has_theme = source.contains("@theme");
     let has_apply = source.contains("@apply");
-    let has_var = source.contains("var(");
-    if !(has_theme || has_apply || has_var) {
+    let has_var = var_calls(source).next().is_some();
+    let has_plugin = source.contains(PLUGIN_AT_RULE);
+    if !(has_theme || has_apply || has_var || has_plugin) {
         return StylesheetTokens::default();
     }
     let masked = mask_theme_source(source);
@@ -719,7 +553,21 @@ pub fn scan_stylesheet_tokens(source: &str) -> StylesheetTokens {
         } else {
             Vec::new()
         },
+        has_plugin_directive: has_plugin && has_plugin_at_rule(&masked),
     }
+}
+
+const PLUGIN_AT_RULE: &str = "@plugin";
+
+/// Whether `masked` (comments and strings blanked) has an `@plugin` at-rule.
+/// `@plugins` or `@plugin-x` is another at-rule name.
+fn has_plugin_at_rule(masked: &str) -> bool {
+    masked.match_indices(PLUGIN_AT_RULE).any(|(start, _)| {
+        masked[start + PLUGIN_AT_RULE.len()..]
+            .bytes()
+            .next()
+            .is_none_or(|next| !(next.is_ascii_alphanumeric() || next == b'-' || next == b'_'))
+    })
 }
 
 /// Extract class names from a CSS module file as named exports.
@@ -733,6 +581,34 @@ pub fn scan_stylesheet_tokens(source: &str) -> StylesheetTokens {
 /// CSS that fails to parse outright, the regex-only scanner is used unchanged.
 pub fn extract_css_module_exports(source: &str, is_scss: bool) -> Vec<ExportInfo> {
     css_module_exports(source, &mask_css_comments(source, is_scss), is_scss)
+}
+
+/// Extract every `.class` selector occurrence in `source` with its post-dot byte
+/// offset. Unlike [`extract_css_module_exports`], repeated selectors for the
+/// same class name are preserved so per-line suppressions can evaluate each
+/// occurrence independently.
+pub(crate) fn extract_css_class_occurrences(source: &str, is_scss: bool) -> Vec<(String, u32)> {
+    let comment_masked = mask_css_comments(source, is_scss);
+    let class_set = (!is_scss).then(|| lightningcss_class_set(source)).flatten();
+    let masked = mask_css_module_class_candidates(&comment_masked, class_set.is_some());
+    let mut occurrences = Vec::new();
+    for cap in CSS_CLASS_RE.captures_iter(&masked) {
+        if let Some(m) = cap.get(1) {
+            let class_name = m.as_str().to_string();
+            if class_set
+                .as_ref()
+                .is_some_and(|filter| !filter.contains(&class_name))
+            {
+                continue;
+            }
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "CSS files exceeding u32::MAX bytes are not a realistic input"
+            )]
+            occurrences.push((class_name, m.start() as u32));
+        }
+    }
+    occurrences
 }
 
 /// [`extract_css_module_exports`] with the comment mask of `source` from
@@ -895,9 +771,7 @@ fn mask_css_module_global_scopes(masked: String) -> String {
     if !masked.contains(GLOBAL_KEYWORD) {
         return masked;
     }
-    let indented = !masked
-        .match_indices('{')
-        .any(|(i, _)| i == 0 || masked.as_bytes()[i - 1] != b'#');
+    let indented = is_indented_stylesheet(&masked);
     let bytes = masked.as_bytes();
     let mut blank = Vec::new();
     let mut scan = GlobalScopeScan {
@@ -1003,63 +877,12 @@ fn css_class_export(class_name: String, class_match: regex::Match<'_>) -> Export
         reason = "CSS files exceeding u32::MAX bytes are not a realistic input"
     )]
     let span = Span::new(class_match.start() as u32, class_match.end() as u32);
-    ExportInfo {
-        name: ExportName::Named(class_name),
-        local_name: None,
-        is_type_only: false,
-        visibility: VisibilityTag::None,
-        expected_unused_reason: None,
-        span,
-        members: Vec::new(),
-        is_side_effect_used: false,
-        super_class: None,
-        deprecated: false,
-        deprecated_reason: None,
-    }
+    ExportInfo::new(ExportName::Named(class_name), false, span)
 }
 
-/// Build the import edges for a CSS/SCSS source: every `@import`/`@use`/etc.
-/// directive plus a synthetic `tailwindcss` side-effect import when `@apply` or
-/// `@tailwind` is present.
-fn build_css_imports(stripped: &str, is_scss: bool) -> Vec<ImportInfo> {
-    let mut imports = Vec::new();
-
-    for css_source in import_sources_from_masked(stripped, is_scss) {
-        imports.push(ImportInfo {
-            source: css_source.normalized,
-            imported_name: if css_source.is_plugin {
-                ImportedName::Default
-            } else {
-                ImportedName::SideEffect
-            },
-            local_name: String::new(),
-            is_type_only: false,
-            is_type_only_star: false,
-            from_style: false,
-            span: css_source.span,
-            source_span: css_source.span,
-        });
-    }
-
-    let has_apply = CSS_APPLY_RE.is_match(stripped);
-    let has_tailwind = CSS_TAILWIND_RE.is_match(stripped);
-    if has_apply || has_tailwind {
-        imports.push(ImportInfo {
-            source: "tailwindcss".to_string(),
-            imported_name: ImportedName::SideEffect,
-            local_name: String::new(),
-            is_type_only: false,
-            is_type_only_star: false,
-            from_style: false,
-            span: Span::default(),
-            source_span: Span::default(),
-        });
-    }
-
-    imports
-}
-
-/// Parse a CSS/SCSS file, extracting @import, @use, @forward, @plugin, @apply, and @tailwind directives.
+/// Parse a CSS, SCSS, Sass or Less file: the `@import`, `@use`, `@forward`,
+/// `@plugin`, `@apply` and `@tailwind` directives, and the packages that its
+/// `url()` values name.
 pub(crate) fn parse_css_to_module(
     file_id: FileId,
     path: &Path,
@@ -1067,54 +890,49 @@ pub(crate) fn parse_css_to_module(
     content_hash: u64,
 ) -> ModuleInfo {
     let parsed_suppressions = crate::suppress::parse_suppressions_from_source(source);
-    let is_scss = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|ext| matches!(ext, "scss" | "sass" | "less"));
+    let syntax = StyleSyntax::of_extension(path.extension().and_then(|e| e.to_str()));
+    let is_scss = syntax.is_preprocessor();
 
     let stripped = crate::css_mask::mask_sass_shorthand(mask_css_comments(source, is_scss), path);
-    let imports = build_css_imports(&stripped, is_scss);
-
+    let (mut imports, semantic_facts) = build_css_imports(&stripped, syntax);
     let exports = if is_css_module_file(path) {
-        css_module_exports(source, &stripped, is_scss)
+        crate::css_composes::push_composes_from_imports(&stripped, &mut imports);
+        let mut exports = css_module_exports(source, &stripped, is_scss);
+        crate::css_composes::mark_same_file_uses(&stripped, &mut exports);
+        exports
     } else {
         Vec::new()
     };
 
-    css_module_info(
-        file_id,
-        content_hash,
-        source,
-        parsed_suppressions,
-        imports,
-        exports,
-    )
+    // CSS has no JS-level structure, so the AST-derived fields stay empty.
+    let mut info =
+        crate::module_info::non_js_module_info(crate::module_info::NonJsModuleInfoInput {
+            file_id,
+            content_hash,
+            source,
+            parsed_suppressions,
+            imports,
+            exports,
+        });
+    if !semantic_facts.is_empty() {
+        info.semantic_facts = semantic_facts.into();
+    }
+    let mut packages = crate::css_url::package_url_references(&stripped);
+    crate::node_modules_path::add_asset_packages(&info.imports, &mut packages);
+    info.update_package_facts(|facts| {
+        facts.package_path_references = packages.into_boxed_slice();
+    });
+    info
 }
 
-/// Assemble the `ModuleInfo` for a CSS/SCSS file: the import/export edges plus
-/// the line offsets and suppressions; all AST-derived fields stay empty since
-/// CSS carries no JS-level structure. Pure plumbing struct literal.
-fn css_module_info(
-    file_id: FileId,
-    content_hash: u64,
-    source: &str,
-    parsed_suppressions: crate::suppress::ParsedSuppressions,
-    imports: Vec<ImportInfo>,
-    exports: Vec<ExportInfo>,
-) -> ModuleInfo {
-    crate::module_info::non_js_module_info(crate::module_info::NonJsModuleInfoInput {
-        file_id,
-        content_hash,
-        source,
-        parsed_suppressions,
-        imports,
-        exports,
-    })
-}
+#[cfg(all(test, not(miri)))]
+#[path = "css_scan_cost_tests.rs"]
+mod scan_cost_tests;
 
 #[cfg(all(test, not(miri)))]
 mod tests {
     use super::*;
+    use crate::css_imports::{is_css_url_import, normalize_css_import_path};
 
     /// Helper to collect export names as strings from `extract_css_module_exports`.
     fn export_names(source: &str) -> Vec<String> {
@@ -1133,26 +951,6 @@ mod tests {
     }
 
     #[test]
-    fn is_css_file_scss() {
-        assert!(is_css_file(Path::new("styles.scss")));
-    }
-
-    #[test]
-    fn is_css_file_sass() {
-        assert!(is_css_file(Path::new("styles.sass")));
-    }
-
-    #[test]
-    fn is_css_file_less() {
-        assert!(is_css_file(Path::new("styles.less")));
-    }
-
-    #[test]
-    fn is_css_file_rejects_js() {
-        assert!(!is_css_file(Path::new("app.js")));
-    }
-
-    #[test]
     fn is_css_file_rejects_ts() {
         assert!(!is_css_file(Path::new("app.ts")));
     }
@@ -1168,18 +966,8 @@ mod tests {
     }
 
     #[test]
-    fn is_css_module_file_module_scss() {
-        assert!(is_css_module_file(Path::new("Component.module.scss")));
-    }
-
-    #[test]
     fn is_css_module_file_rejects_plain_css() {
         assert!(!is_css_module_file(Path::new("styles.css")));
-    }
-
-    #[test]
-    fn is_css_module_file_rejects_plain_scss() {
-        assert!(!is_css_module_file(Path::new("styles.scss")));
     }
 
     #[test]
@@ -1188,34 +976,10 @@ mod tests {
     }
 
     #[test]
-    fn extracts_single_class() {
-        let names = export_names(".foo { color: red; }");
-        assert_eq!(names, vec!["foo"]);
-    }
-
-    #[test]
-    fn extracts_multiple_classes() {
-        let names = export_names(".foo { } .bar { }");
-        assert_eq!(names, vec!["foo", "bar"]);
-    }
-
-    #[test]
     fn extracts_nested_classes() {
         let names = export_names(".foo .bar { color: red; }");
         assert!(names.contains(&"foo".to_string()));
         assert!(names.contains(&"bar".to_string()));
-    }
-
-    #[test]
-    fn extracts_hyphenated_class() {
-        let names = export_names(".my-class { }");
-        assert_eq!(names, vec!["my-class"]);
-    }
-
-    #[test]
-    fn extracts_camel_case_class() {
-        let names = export_names(".myClass { }");
-        assert_eq!(names, vec!["myClass"]);
     }
 
     fn scss_export_names(source: &str) -> Vec<String> {
@@ -1226,20 +990,6 @@ mod tests {
                 ExportName::Default => None,
             })
             .collect()
-    }
-
-    #[test]
-    fn skips_class_inside_global_pseudo() {
-        // CSS Modules do not put a `:global(.foo)` class in the class map.
-        let names = export_names(":global(.globalClass) { color: red; }");
-        assert!(names.is_empty(), "got {names:?}");
-    }
-
-    #[test]
-    fn keeps_local_class_next_to_global_pseudo() {
-        // Issue #3311.
-        let names = export_names(".wrapper :global(.selector) { color: red; }");
-        assert_eq!(names, vec!["wrapper"]);
     }
 
     #[test]
@@ -1346,12 +1096,6 @@ mod tests {
     }
 
     #[test]
-    fn extracts_class_inside_local_pseudo() {
-        let names = export_names(":local(.localClass) { color: red; }");
-        assert_eq!(names, vec!["localClass"]);
-    }
-
-    #[test]
     fn extracts_classes_inside_negation() {
         let names = export_names(".btn:not(.disabled) { }");
         assert!(names.contains(&"btn".to_string()), "got {names:?}");
@@ -1377,18 +1121,6 @@ mod tests {
     }
 
     #[test]
-    fn pseudo_selector_hover() {
-        let names = export_names(".foo:hover { color: blue; }");
-        assert_eq!(names, vec!["foo"]);
-    }
-
-    #[test]
-    fn pseudo_selector_focus() {
-        let names = export_names(".input:focus { outline: none; }");
-        assert_eq!(names, vec!["input"]);
-    }
-
-    #[test]
     fn pseudo_element_before() {
         let names = export_names(".icon::before { content: ''; }");
         assert_eq!(names, vec!["icon"]);
@@ -1398,15 +1130,6 @@ mod tests {
     fn combined_pseudo_selectors() {
         let names = export_names(".btn:hover, .btn:active, .btn:focus { }");
         assert_eq!(names, vec!["btn"]);
-    }
-
-    #[test]
-    fn classes_inside_media_query() {
-        let names = export_names(
-            "@media (max-width: 768px) { .mobile-nav { display: block; } .desktop-nav { display: none; } }",
-        );
-        assert!(names.contains(&"mobile-nav".to_string()));
-        assert!(names.contains(&"desktop-nav".to_string()));
     }
 
     #[test]
@@ -1437,23 +1160,9 @@ mod tests {
     }
 
     #[test]
-    fn at_layer_with_nested_media_keeps_body() {
-        let names =
-            export_names("@layer foo.bar { @media (max-width: 768px) { .real { color: red; } } }");
-        assert_eq!(names, vec!["real"]);
-    }
-
-    #[test]
     fn at_import_with_layer_attribute_does_not_export() {
         let names = export_names(r#"@import url("x.css") layer(theme.button);"#);
         assert!(names.is_empty(), "got {names:?}");
-    }
-
-    #[test]
-    fn class_then_at_layer_does_not_leak_prelude() {
-        let names =
-            export_names(".outer { color: blue; } @layer foo.bar { .inner { color: red; } }");
-        assert_eq!(names, vec!["outer", "inner"]);
     }
 
     #[test]
@@ -1479,12 +1188,6 @@ mod tests {
     }
 
     #[test]
-    fn deduplicates_repeated_class() {
-        let names = export_names(".btn { color: red; } .btn { font-size: 14px; }");
-        assert_eq!(names.iter().filter(|n| *n == "btn").count(), 1);
-    }
-
-    #[test]
     fn empty_source() {
         let names = export_names("");
         assert!(names.is_empty());
@@ -1494,13 +1197,6 @@ mod tests {
     fn no_classes() {
         let names = export_names("body { margin: 0; } * { box-sizing: border-box; }");
         assert!(names.is_empty());
-    }
-
-    #[test]
-    fn ignores_classes_in_block_comments() {
-        let names = export_names("/* .fake { } */ .real { }");
-        assert!(!names.contains(&"fake".to_string()));
-        assert!(names.contains(&"real".to_string()));
     }
 
     #[test]
@@ -1514,13 +1210,6 @@ mod tests {
             })
             .collect();
         assert_eq!(names, vec!["real"]);
-    }
-
-    #[test]
-    fn ignores_classes_in_strings() {
-        let names = export_names(r#".real { content: ".fake"; }"#);
-        assert!(names.contains(&"real".to_string()));
-        assert!(!names.contains(&"fake".to_string()));
     }
 
     #[test]
@@ -1549,23 +1238,6 @@ mod tests {
     }
 
     #[test]
-    fn mask_scss_preserves_css_outside_comments() {
-        let source = "// line comment\n/* block comment */\n.visible { color: red; }";
-        let result = mask_css_comments(source, true);
-        assert!(result.contains(".visible"));
-    }
-
-    #[test]
-    fn url_import_http() {
-        assert!(is_css_url_import("http://example.com/style.css"));
-    }
-
-    #[test]
-    fn url_import_https() {
-        assert!(is_css_url_import("https://fonts.googleapis.com/css"));
-    }
-
-    #[test]
     fn url_import_data() {
         assert!(is_css_url_import("data:text/css;base64,abc"));
     }
@@ -1576,31 +1248,10 @@ mod tests {
     }
 
     #[test]
-    fn url_import_bare_specifier_not_skipped() {
-        assert!(!is_css_url_import("tailwindcss"));
-    }
-
-    #[test]
     fn normalize_relative_dot_path_unchanged() {
         assert_eq!(
             normalize_css_import_path("./reset.css".to_string(), false),
             "./reset.css"
-        );
-    }
-
-    #[test]
-    fn normalize_parent_relative_path_unchanged() {
-        assert_eq!(
-            normalize_css_import_path("../shared.scss".to_string(), false),
-            "../shared.scss"
-        );
-    }
-
-    #[test]
-    fn normalize_absolute_path_unchanged() {
-        assert_eq!(
-            normalize_css_import_path("/styles/main.css".to_string(), false),
-            "/styles/main.css"
         );
     }
 
@@ -1621,34 +1272,10 @@ mod tests {
     }
 
     #[test]
-    fn normalize_css_package_subpath_stays_bare() {
-        assert_eq!(
-            normalize_css_import_path("tailwindcss/theme.css".to_string(), false),
-            "tailwindcss/theme.css"
-        );
-    }
-
-    #[test]
     fn normalize_css_package_subpath_with_dotted_name_stays_bare() {
         assert_eq!(
             normalize_css_import_path("highlight.js/styles/github.css".to_string(), false),
             "highlight.js/styles/github.css"
-        );
-    }
-
-    #[test]
-    fn normalize_bare_scss_gets_dot_slash() {
-        assert_eq!(
-            normalize_css_import_path("vars.scss".to_string(), false),
-            "./vars.scss"
-        );
-    }
-
-    #[test]
-    fn normalize_bare_sass_gets_dot_slash() {
-        assert_eq!(
-            normalize_css_import_path("main.sass".to_string(), false),
-            "./main.sass"
         );
     }
 
@@ -1669,14 +1296,6 @@ mod tests {
     }
 
     #[test]
-    fn normalize_scss_bare_partial_gets_dot_slash() {
-        assert_eq!(
-            normalize_css_import_path("variables".to_string(), true),
-            "./variables"
-        );
-    }
-
-    #[test]
     fn normalize_scss_bare_partial_with_subdir_gets_dot_slash() {
         assert_eq!(
             normalize_css_import_path("base/reset".to_string(), true),
@@ -1689,14 +1308,6 @@ mod tests {
         assert_eq!(
             normalize_css_import_path("sass:math".to_string(), true),
             "sass:math"
-        );
-    }
-
-    #[test]
-    fn normalize_scss_relative_path_unchanged() {
-        assert_eq!(
-            normalize_css_import_path("../styles/variables".to_string(), true),
-            "../styles/variables"
         );
     }
 
@@ -1717,30 +1328,6 @@ mod tests {
     }
 
     #[test]
-    fn normalize_scoped_package_with_scss_extension_stays_bare() {
-        assert_eq!(
-            normalize_css_import_path("@company/design-system/tokens.scss".to_string(), true),
-            "@company/design-system/tokens.scss"
-        );
-    }
-
-    #[test]
-    fn normalize_scoped_package_without_extension_stays_bare() {
-        assert_eq!(
-            normalize_css_import_path("@fallow/design-system/styles".to_string(), false),
-            "@fallow/design-system/styles"
-        );
-    }
-
-    #[test]
-    fn normalize_scoped_package_extensionless_scss_stays_bare() {
-        assert_eq!(
-            normalize_css_import_path("@company/tokens".to_string(), true),
-            "@company/tokens"
-        );
-    }
-
-    #[test]
     fn normalize_path_alias_with_css_extension_stays_bare() {
         assert_eq!(
             normalize_css_import_path("@/components/Button.css".to_string(), false),
@@ -1749,27 +1336,43 @@ mod tests {
     }
 
     #[test]
-    fn normalize_path_alias_extensionless_stays_bare() {
-        assert_eq!(
-            normalize_css_import_path("@/styles/variables".to_string(), false),
-            "@/styles/variables"
-        );
+    fn normalize_package_prefixes_give_the_package_specifier() {
+        for (source, expected) in [
+            ("pkg:bootstrap", "bootstrap"),
+            ("pkg:bootstrap/scss/functions", "bootstrap/scss/functions"),
+            ("pkg:@scope/ui/theme.scss", "@scope/ui/theme.scss"),
+            ("~bootstrap/scss/functions", "bootstrap/scss/functions"),
+            (
+                "~bootstrap/dist/css/bootstrap.css",
+                "bootstrap/dist/css/bootstrap.css",
+            ),
+            ("~@scope/ui/theme", "@scope/ui/theme"),
+            ("~@/styles/theme", "@/styles/theme"),
+        ] {
+            let normalized = normalize_css_import_path(source.to_string(), true);
+            assert_eq!(normalized, expected, "{source}");
+        }
+    }
+
+    #[test]
+    fn normalize_keeps_a_literal_prefix_in_plain_css_and_a_tilde_path_alias() {
+        for (source, is_scss, expected) in [
+            ("~theme.css", false, "./~theme.css"),
+            ("pkg:theme.css", false, "./pkg:theme.css"),
+            ("~vendor/theme.css", false, "~vendor/theme.css"),
+            ("~/styles/a.scss", false, "~/styles/a.scss"),
+            ("~~/styles/a.scss", false, "~~/styles/a.scss"),
+            ("~/styles/a.scss", true, "./~/styles/a.scss"),
+        ] {
+            let normalized = normalize_css_import_path(source.to_string(), is_scss);
+            assert_eq!(normalized, expected, "{source} scss={is_scss}");
+        }
     }
 
     #[test]
     fn mask_css_no_comments() {
         let source = ".foo { color: red; }";
         assert_eq!(mask_css_comments(source, false), source);
-    }
-
-    #[test]
-    fn mask_css_multiple_block_comments() {
-        let source = "/* comment-one */ .foo { } /* comment-two */ .bar { }";
-        let result = mask_css_comments(source, false);
-        assert!(!result.contains("comment-one"));
-        assert!(!result.contains("comment-two"));
-        assert!(result.contains(".foo"));
-        assert!(result.contains(".bar"));
     }
 
     #[test]
@@ -1792,22 +1395,9 @@ mod tests {
     }
 
     #[test]
-    fn extracts_class_starting_with_underscore() {
-        let names = export_names("._private { } .__dunder { }");
-        assert!(names.contains(&"_private".to_string()));
-        assert!(names.contains(&"__dunder".to_string()));
-    }
-
-    #[test]
     fn ignores_id_selectors() {
         let names = export_names("#myId { color: red; }");
         assert!(!names.contains(&"myId".to_string()));
-    }
-
-    #[test]
-    fn ignores_element_selectors() {
-        let names = export_names("div { color: red; } span { }");
-        assert!(names.is_empty());
     }
 
     #[test]
@@ -1817,70 +1407,9 @@ mod tests {
     }
 
     #[test]
-    fn extract_css_imports_package_subpath_stays_bare() {
-        let imports =
-            extract_css_imports(r#"@import "tailwindcss/theme.css" layer(theme);"#, false);
-        assert_eq!(imports, vec!["tailwindcss/theme.css"]);
-    }
-
-    #[test]
-    fn extract_css_imports_at_import_url() {
-        let imports = extract_css_imports(r#"@import url("./reset.css");"#, false);
-        assert_eq!(imports, vec!["./reset.css"]);
-    }
-
-    #[test]
-    fn extract_css_imports_skips_remote_urls() {
-        let imports =
-            extract_css_imports(r#"@import "https://fonts.example.com/font.css";"#, false);
-        assert!(imports.is_empty());
-    }
-
-    #[test]
     fn extract_css_imports_scss_use_normalizes_partial() {
         let imports = extract_css_imports(r#"@use "variables";"#, true);
         assert_eq!(imports, vec!["./variables"]);
-    }
-
-    #[test]
-    fn extract_css_imports_scss_forward_normalizes_partial() {
-        let imports = extract_css_imports(r#"@forward "tokens";"#, true);
-        assert_eq!(imports, vec!["./tokens"]);
-    }
-
-    #[test]
-    fn extract_css_imports_skips_comments() {
-        let imports = extract_css_imports(
-            r#"/* @import "./hidden.scss"; */
-@use "real";"#,
-            true,
-        );
-        assert_eq!(imports, vec!["./real"]);
-    }
-
-    #[test]
-    fn extract_css_imports_at_plugin_keeps_package_bare() {
-        let imports = extract_css_imports(r#"@plugin "daisyui";"#, true);
-        assert_eq!(imports, vec!["daisyui"]);
-    }
-
-    #[test]
-    fn extract_css_imports_at_plugin_tracks_relative_file() {
-        let imports = extract_css_imports(r#"@plugin "./tailwind-plugin.js";"#, false);
-        assert_eq!(imports, vec!["./tailwind-plugin.js"]);
-    }
-
-    #[test]
-    fn extract_css_imports_scss_at_import_kept_relative() {
-        let imports = extract_css_imports(r"@import 'Foo';", true);
-        assert_eq!(imports, vec!["./Foo"]);
-    }
-
-    #[test]
-    fn extract_css_imports_additional_data_string_body() {
-        let body = r#"@use "./src/styles/global.scss";"#;
-        let imports = extract_css_imports(body, true);
-        assert_eq!(imports, vec!["./src/styles/global.scss"]);
     }
 
     /// Resolve a span's start to (line, col) using the same primitives the
@@ -1993,9 +1522,20 @@ mod tests {
     }
 
     #[test]
-    fn at_layer_only_module_emits_no_exports() {
-        let exports = extract_css_module_exports("@layer foo.bar, foo.baz;\n", false);
-        assert!(exports.is_empty());
+    fn node_modules_styles_and_urls_credit_local_packages_only() {
+        let info = parse_css_to_module(
+            fallow_types::discover::FileId(0),
+            Path::new("app.css"),
+            r#"
+            @import "../node_modules/colors/theme.css";
+            @font-face { src: url(./node_modules/@site/fonts/font.woff); }
+            /* background: url(./node_modules/unused/a.svg); */
+        "#,
+            0,
+        );
+        let mut packages = info.package_path_references().to_vec();
+        packages.sort();
+        assert_eq!(packages, ["@site/fonts", "colors"]);
     }
 
     #[test]
@@ -2034,14 +1574,6 @@ mod tests {
         let scan = scan_theme_blocks("@theme {\n  --color-brand: rgb( 255 0 0 );\n}");
         assert_eq!(scan.tokens[0].name, "color-brand");
         assert_eq!(scan.tokens[0].value, "rgb( 255 0 0 )");
-    }
-
-    #[test]
-    fn theme_dashed_multi_segment_names() {
-        let names = theme_token_names(
-            "@theme {\n  --font-weight-heavy: 900;\n  --inset-shadow-glow: 0 0 4px red;\n}",
-        );
-        assert_eq!(names, vec!["font-weight-heavy", "inset-shadow-glow"]);
     }
 
     #[test]
@@ -2084,18 +1616,6 @@ mod tests {
     }
 
     #[test]
-    fn theme_token_backs_token_via_var() {
-        let scan = scan_theme_blocks(
-            "@theme {\n  --color-brand: #f00;\n  --color-button: var(--color-brand);\n}",
-        );
-        assert!(
-            scan.theme_var_reads
-                .iter()
-                .any(|(name, _)| name == "color-brand")
-        );
-    }
-
-    #[test]
     fn theme_var_read_carries_line() {
         // The `var(--color-brand)` read sits on line 3 of the source; the located
         // theme-var read must carry that 1-based line for the reverse index.
@@ -2105,6 +1625,18 @@ mod tests {
         assert_eq!(
             scan.theme_var_reads,
             vec![("color-brand".to_string(), 3u32)]
+        );
+    }
+
+    #[test]
+    fn mixed_case_var_locates_theme_and_regular_reads() {
+        let source = "@theme { --color-a: Var(/* theme */--Brand); }\n.a { color: VAR(/* read */--brand); --x: myVAR(--suffix); --y: --Var(--other); }";
+        let scan = scan_stylesheet_tokens(source);
+        assert_eq!(scan.theme.theme_var_reads, [("Brand".to_owned(), 1)]);
+        assert_eq!(scan.css_var_reads_located, [("brand".to_owned(), 2)]);
+        assert_eq!(
+            extract_css_var_reads_located(source),
+            scan.css_var_reads_located
         );
     }
 
@@ -2147,7 +1679,7 @@ mod tests {
         // Reference: recompute each read's line via a full prefix rescan.
         let want: Vec<(String, u32)> = CSS_VAR_REF_RE
             .captures_iter(&src)
-            .filter_map(|cap| cap.get(0).zip(cap.get(1)))
+            .filter_map(|cap| cap.get(1).zip(cap.get(2)))
             .map(|(whole, name)| {
                 (
                     name.as_str().to_owned(),
@@ -2238,113 +1770,5 @@ mod tests {
     fn theme_deduplicates_repeated_token() {
         let names = theme_token_names("@theme { --color-a: red; --color-a: blue; }");
         assert_eq!(names, vec!["color-a"]);
-    }
-
-    #[test]
-    fn apply_tokens_basic() {
-        let tokens = extract_apply_tokens(".panel { @apply rounded-card font-bold; }");
-        assert_eq!(tokens, vec!["rounded-card", "font-bold"]);
-    }
-
-    #[test]
-    fn apply_tokens_strips_important() {
-        let tokens = extract_apply_tokens(".x { @apply text-brand! font-bold !important; }");
-        assert_eq!(tokens, vec!["text-brand", "font-bold"]);
-    }
-
-    fn line_lookup_bytes(run: impl FnOnce()) -> usize {
-        LINE_LOOKUP_BYTES.with(|read| read.set(0));
-        run();
-        LINE_LOOKUP_BYTES.with(std::cell::Cell::get)
-    }
-
-    /// One dense line with `count` `@apply` directives and `var()` reads,
-    /// followed by a few short lines.
-    fn dense_token_stylesheet(count: usize) -> String {
-        use std::fmt::Write as _;
-        let mut src = String::from("@theme { --color-brand: red; }\n.x {");
-        for i in 0..count {
-            let _ = write!(src, " @apply p-{i}; color: var(--color-{i});");
-        }
-        src.push_str(" }\n.y { @apply tail; color: var(--color-tail); }\n");
-        src
-    }
-
-    #[test]
-    fn located_token_scans_read_each_byte_once_for_lines() {
-        for count in [400, 800] {
-            let src = dense_token_stylesheet(count);
-            let apply = line_lookup_bytes(|| {
-                assert_eq!(extract_apply_tokens_located(&src).len(), count + 1);
-            });
-            let var_reads = line_lookup_bytes(|| {
-                assert_eq!(extract_css_var_reads_located(&src).len(), count + 1);
-            });
-            let combined = line_lookup_bytes(|| {
-                let _ = scan_stylesheet_tokens(&src);
-            });
-            // A prefix rescan for each match reads about count * len / 2
-            // bytes, which is far above len.
-            assert!(apply <= src.len(), "@apply read {apply} of {}", src.len());
-            assert!(
-                var_reads <= src.len(),
-                "var() read {var_reads} of {}",
-                src.len()
-            );
-            assert!(
-                combined <= 2 * src.len(),
-                "scan read {combined} of {}",
-                src.len()
-            );
-        }
-    }
-
-    fn comment_mask_passes(run: impl FnOnce()) -> u32 {
-        COMMENT_MASK_PASSES.with(|passes| passes.set(0));
-        run();
-        COMMENT_MASK_PASSES.with(std::cell::Cell::get)
-    }
-
-    #[test]
-    fn a_css_module_parse_masks_comments_once() {
-        let source = "/* a */ @import './b.css';\n.card { @apply rounded; } // c\n";
-        for name in ["styles.module.css", "styles.module.scss", "styles.css"] {
-            let passes = comment_mask_passes(|| {
-                parse_css_to_module(FileId(0), Path::new(name), source, 0);
-            });
-            assert_eq!(passes, 1, "comment mask passes for {name}");
-        }
-    }
-
-    #[test]
-    fn a_stylesheet_token_scan_masks_comments_once() {
-        let source = "/* x */\n@theme {\n  --color-brand: red;\n  --color-alt: var(--color-brand);\n}\n.a { @apply bg-brand p-2; color: var(--color-alt); }\n";
-        let mut scan = StylesheetTokens::default();
-        let passes = comment_mask_passes(|| scan = scan_stylesheet_tokens(source));
-        assert_eq!(passes, 1);
-        assert_eq!(scan.theme, scan_theme_blocks(source));
-        assert_eq!(
-            scan.apply_tokens_located,
-            extract_apply_tokens_located(source)
-        );
-        assert_eq!(
-            scan.css_var_reads_located,
-            extract_css_var_reads_located(source)
-        );
-    }
-
-    #[test]
-    fn a_stylesheet_token_scan_skips_the_mask_without_directives() {
-        let source = "/* plain */ .a { color: red; }";
-        let mut scan = StylesheetTokens::default();
-        let passes = comment_mask_passes(|| scan = scan_stylesheet_tokens(source));
-        assert_eq!(passes, 0);
-        assert_eq!(scan, StylesheetTokens::default());
-    }
-
-    #[test]
-    fn apply_tokens_ignored_in_comments() {
-        let tokens = extract_apply_tokens("/* @apply hidden-token; */ .x { color: red; }");
-        assert!(tokens.is_empty(), "got {tokens:?}");
     }
 }

@@ -10,7 +10,7 @@
 use std::path::Path;
 
 use crate::common::{
-    CommandOutput, fallow_bin, parse_json, run_fallow_in_root, scrub_analysis_env,
+    CommandOutput, fallow_bin, parse_analysis, run_fallow_in_root, scrub_analysis_env,
 };
 use tempfile::TempDir;
 
@@ -69,7 +69,7 @@ fn dead_code(root: &Path) -> serde_json::Value {
         output.stdout,
         output.stderr
     );
-    parse_json(&output)
+    parse_analysis(&output)
 }
 
 fn names(json: &serde_json::Value, key: &str, field: &str) -> Vec<String> {
@@ -182,7 +182,7 @@ fn cli_flag_wins_over_a_workspace_false() {
         dir.path(),
         &["--format", "json", "--quiet", "--include-entry-exports"],
     );
-    let json = parse_json(&output);
+    let json = parse_analysis(&output);
     let exports = names(&json, "unused_exports", "export_name");
     assert!(
         exports.contains(&"packages/b/src/index.js:stray".to_string()),
@@ -203,11 +203,7 @@ fn run_with_default_log(root: &Path) -> CommandOutput {
         .arg(root)
         .output()
         .expect("run fallow");
-    CommandOutput {
-        stdout: String::from_utf8_lossy(&output.stdout).to_string(),
-        stderr: String::from_utf8_lossy(&output.stderr).to_string(),
-        code: output.status.code().unwrap_or(-1),
-    }
+    CommandOutput::from_process(output)
 }
 
 #[test]
@@ -240,4 +236,45 @@ fn an_unknown_workspaces_key_warns_and_an_unknown_settings_field_fails() {
     );
     let output = run_fallow_in_root("dead-code", dir.path(), &["--format", "json"]);
     assert_eq!(output.code, 2, "stdout: {}", output.stdout);
+}
+
+#[test]
+fn a_nested_workspace_that_no_key_selects_keeps_its_dependency_findings() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let root = dir.path();
+    write(
+        root,
+        "package.json",
+        r#"{ "name": "mono", "private": true, "workspaces": ["packages/**"] }"#,
+    );
+    write(
+        root,
+        "packages/a/package.json",
+        r#"{ "name": "a", "main": "src/index.js", "dependencies": { "left-pad": "1.3.0" } }"#,
+    );
+    write(root, "packages/a/src/index.js", "export const a = 1;\n");
+    write(
+        root,
+        "packages/a/plugin/package.json",
+        r#"{ "name": "plugin", "main": "src/index.js", "dependencies": { "left-pad": "1.3.0" } }"#,
+    );
+    write(
+        root,
+        "packages/a/plugin/src/index.js",
+        "export const p = 1;\n",
+    );
+    write(
+        root,
+        ".fallowrc.json",
+        r#"{ "workspaces": { "settings": { "packages/*": { "ignoreDependencies": ["left-pad"] } } } }"#,
+    );
+    let deps = names(&dead_code(root), "unused_dependencies", "package_name");
+    assert!(
+        deps.contains(&"packages/a/plugin/package.json:left-pad".to_string()),
+        "no key selects packages/a/plugin, so it keeps its finding: {deps:?}"
+    );
+    assert!(
+        !deps.contains(&"packages/a/package.json:left-pad".to_string()),
+        "the key of packages/* hides the finding of packages/a: {deps:?}"
+    );
 }

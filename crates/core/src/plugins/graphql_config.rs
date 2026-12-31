@@ -110,7 +110,7 @@ impl Plugin for GraphqlConfigPlugin {
             None => {
                 ROOT_CONFIG_NAMES
                     .iter()
-                    .any(|name| root.join(name).is_file())
+                    .any(|name| crate::discover::project_read::is_probed_file(&root.join(name)))
                     || discovered_files.iter().any(|file| {
                         file.starts_with(root)
                             && file
@@ -123,8 +123,10 @@ impl Plugin for GraphqlConfigPlugin {
 
     fn is_enabled_with_package_json(&self, _pkg: &PackageJson, root: &Path) -> bool {
         // `PackageJson` does not keep the `graphql` key, so read the manifest.
-        std::fs::read_to_string(root.join("package.json"))
-            .ok()
+        // Only a `\u` escape spells the key without its text, so a manifest
+        // without either has no such key and needs no parse.
+        crate::discover::project_read::read_project_file(root, &root.join("package.json"))
+            .filter(|content| content.contains(PACKAGE_JSON_KEY) || content.contains("\\u"))
             .and_then(|content| serde_json::from_str::<serde_json::Value>(&content).ok())
             .is_some_and(|manifest| {
                 manifest
@@ -149,9 +151,15 @@ impl Plugin for GraphqlConfigPlugin {
         Some(PACKAGE_JSON_KEY)
     }
 
-    fn resolve_config(&self, config_path: &Path, source: &str, root: &Path) -> PluginResult {
+    fn resolve_config(
+        &self,
+        ast: &config_parser::ParsedConfigAst<'_, '_>,
+        root: &Path,
+    ) -> PluginResult {
+        let config_path = ast.path;
+
         let mut result = PluginResult::default();
-        for raw in config_file_globs(config_path, source) {
+        for raw in config_file_globs(ast) {
             if !names_graphql_files(&raw) {
                 continue;
             }
@@ -173,35 +181,37 @@ impl Plugin for GraphqlConfigPlugin {
 }
 
 /// The matcher for config file names, used for activation.
-fn config_file_matcher() -> Option<&'static globset::GlobMatcher> {
-    static MATCHER: OnceLock<Option<globset::GlobMatcher>> = OnceLock::new();
+fn config_file_matcher() -> Option<&'static fallow_config::PathMatcher> {
+    static MATCHER: OnceLock<Option<fallow_config::PathMatcher>> = OnceLock::new();
     MATCHER
         .get_or_init(|| {
             globset::Glob::new(ACTIVATION_PATTERN)
                 .ok()
-                .map(|glob| glob.compile_matcher())
+                .and_then(|glob| fallow_config::try_compile_matcher(&glob).ok())
         })
         .as_ref()
 }
 
 /// Every string in `schema` and `documents`, at the top level and in each
 /// `projects.<name>` entry.
-fn config_file_globs(config_path: &Path, source: &str) -> Vec<String> {
+fn config_file_globs(ast: &config_parser::ParsedConfigAst<'_, '_>) -> Vec<String> {
+    let source = ast.source;
+    let config_path = ast.path;
     let extension = config_path
         .extension()
         .and_then(OsStr::to_str)
         .unwrap_or_default();
     match extension {
-        "ts" | "cts" | "mts" | "js" | "cjs" | "mjs" => script_config_globs(config_path, source),
+        "ts" | "cts" | "mts" | "js" | "cjs" | "mjs" => script_config_globs(ast),
         "toml" => toml_config_globs(source),
         // A `.graphqlrc` file holds YAML or JSON, and YAML reads JSON too.
         _ => yaml_config_globs(source),
     }
 }
 
-fn script_config_globs(config_path: &Path, source: &str) -> Vec<String> {
+fn script_config_globs(ast: &config_parser::ParsedConfigAst<'_, '_>) -> Vec<String> {
     let mut prefixes: Vec<Vec<String>> = vec![Vec::new()];
-    for project in config_parser::extract_config_object_keys(source, config_path, &["projects"]) {
+    for project in ast.object_keys(&["projects"]) {
         prefixes.push(vec!["projects".to_string(), project]);
     }
     let mut globs = Vec::new();
@@ -209,11 +219,7 @@ fn script_config_globs(config_path: &Path, source: &str) -> Vec<String> {
         for key in FILE_KEYS {
             let mut prop_path: Vec<&str> = prefix.iter().map(String::as_str).collect();
             prop_path.push(key);
-            globs.extend(config_parser::extract_config_string_or_array(
-                source,
-                config_path,
-                &prop_path,
-            ));
+            globs.extend(ast.string_or_array(&prop_path));
         }
     }
     globs
@@ -271,7 +277,7 @@ fn toml_config_globs(source: &str) -> Vec<String> {
 
 /// Whether `raw` is a local glob that only names GraphQL files. A URL, a
 /// negated glob, and a glob for other file types return `false`.
-fn names_graphql_files(raw: &str) -> bool {
+pub fn names_graphql_files(raw: &str) -> bool {
     if raw.starts_with('!') || raw.contains("://") {
         return false;
     }
@@ -294,7 +300,7 @@ mod tests {
 
     fn always_used(config_path: &str, source: &str) -> Vec<String> {
         GraphqlConfigPlugin
-            .resolve_config(Path::new(config_path), source, Path::new("/project"))
+            .resolve_fixture(Path::new(config_path), source, Path::new("/project"))
             .always_used_files
     }
 
@@ -386,7 +392,7 @@ mod tests {
 
     #[test]
     fn glob_above_the_root_is_a_parent_relative_entry() {
-        let result = GraphqlConfigPlugin.resolve_config(
+        let result = GraphqlConfigPlugin.resolve_fixture(
             Path::new("/project/packages/api/graphql.config.ts"),
             "export default { documents: ['../shared/*.graphql'] };",
             Path::new("/project/packages/api"),
@@ -416,6 +422,38 @@ mod tests {
         assert!(
             !GraphqlConfigPlugin.is_enabled_with_package_json(&PackageJson::default(), dir.path())
         );
+    }
+
+    /// A key spelled with a `\u` escape has no plain text in the manifest,
+    /// so the text check before the parse must not skip it.
+    #[test]
+    fn an_escaped_package_json_graphql_key_activates() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("package.json"),
+            r#"{ "name": "app", "\u0067raphql": { "schema": "schema.graphql" } }"#,
+        )
+        .unwrap();
+        assert!(
+            GraphqlConfigPlugin.is_enabled_with_package_json(&PackageJson::default(), dir.path())
+        );
+    }
+
+    /// A `package.json` that links out of the project is not read.
+    #[test]
+    #[cfg(unix)]
+    fn a_package_json_that_links_out_of_the_project_does_not_activate() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("project");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            dir.path().join("package.json"),
+            r#"{ "name": "app", "graphql": { "schema": "schema.graphql" } }"#,
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(dir.path().join("package.json"), root.join("package.json"))
+            .unwrap();
+        assert!(!GraphqlConfigPlugin.is_enabled_with_package_json(&PackageJson::default(), &root));
     }
 
     #[test]

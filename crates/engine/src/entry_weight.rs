@@ -18,6 +18,7 @@ use fallow_output::{
 use fallow_types::discover::{DiscoveredFile, EntryPoint, FileId};
 use rustc_hash::FxHashMap;
 
+use crate::module_graph::RetainedModuleGraph;
 use crate::session::AnalysisSession;
 
 /// Dominating imports reported per entry.
@@ -29,7 +30,9 @@ const STYLESHEET_EXTENSIONS: &[&str] = &["css", "scss", "sass", "less"];
 /// Label for an entry whose declaring source is not known.
 const UNKNOWN_ENTRY_SOURCE: &str = "entry point";
 
-/// Compute the startup import weight of every runtime entry point.
+/// Compute the startup import weight of every runtime entry point. The
+/// module graph of the analysis comes back with the listing, so the caller
+/// can compare the eager closures with another revision.
 ///
 /// `entry_points` gives the declaring source of each entry, as the listing
 /// reports it. Entries are sorted by `eager_bytes` (heaviest first), then by
@@ -41,18 +44,18 @@ const UNKNOWN_ENTRY_SOURCE: &str = "entry point";
 pub fn compute_entry_weight(
     session: &AnalysisSession,
     entry_points: &[EntryPoint],
-) -> crate::EngineResult<EntryWeightListing> {
+) -> crate::EngineResult<(EntryWeightListing, RetainedModuleGraph)> {
     let artifacts = session.analyze_dead_code_with_shared_artifacts(false, true)?;
     let graph = artifacts
         .graph
-        .as_ref()
         .ok_or_else(|| crate::EngineError::new("entry weight requires a retained module graph"))?;
-    Ok(entry_weight_listing(
+    let listing = entry_weight_listing(
         graph.as_graph(),
         session.files(),
         entry_points,
         session.root(),
-    ))
+    );
+    Ok((listing, graph))
 }
 
 /// Build the listing from a module graph and the discovered files.
@@ -75,7 +78,7 @@ fn entry_weight_listing(
     let mut entries: Vec<EntryWeightOutput> = entry_ids
         .into_iter()
         .filter_map(|entry| {
-            let module = graph.modules.get(entry.0 as usize)?;
+            let module = graph.module(entry)?;
             // A declaration file is erased at build time, so nothing loads it.
             if is_declaration_file_path(&module.path) {
                 return None;
@@ -107,6 +110,7 @@ fn entry_weight_listing(
         entry_count: entries.len(),
         entries,
         regression: None,
+        base_comparison: None,
     }
 }
 
@@ -134,7 +138,7 @@ fn entry_weight(
         .iter()
         .filter(|&&id| {
             graph
-                .modules
+                .modules()
                 .get(id.0 as usize)
                 .is_some_and(|m| is_stylesheet(&m.path))
         })
@@ -209,10 +213,9 @@ fn dominating_import_output(
 
 fn relative_path(graph: &ModuleGraph, id: FileId, root: &Path) -> String {
     graph
-        .modules
+        .modules()
         .get(id.0 as usize)
-        .map(|module| crate::trace::trace_impl::relativize(&module.path, root))
-        .unwrap_or_default()
+        .map_or_default(|module| crate::trace::trace_impl::relativize(&module.path, root))
 }
 
 fn is_stylesheet(path: &Path) -> bool {
@@ -254,7 +257,7 @@ struct LineOffsetCache(FxHashMap<FileId, Option<Vec<u32>>>);
 impl LineOffsetCache {
     fn line(&mut self, graph: &ModuleGraph, file: FileId, byte_offset: u32) -> Option<u32> {
         let offsets = self.0.entry(file).or_insert_with(|| {
-            let module = graph.modules.get(file.0 as usize)?;
+            let module = graph.module(file)?;
             std::fs::read_to_string(&module.path)
                 .ok()
                 .map(|source| fallow_types::extract::compute_line_offsets(&source))

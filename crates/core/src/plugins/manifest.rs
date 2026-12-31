@@ -22,7 +22,7 @@ pub(super) fn has_matching_manifest_json(
             None => true,
         })
         .any(|path| {
-            let Ok(source) = std::fs::read_to_string(path) else {
+            let Some(source) = crate::discover::project_read::read_project_file(root, &path) else {
                 return false;
             };
             parse_manifest_json(&source).is_some_and(|manifest| matches_manifest(&manifest))
@@ -33,21 +33,24 @@ pub(super) fn parse_manifest_json(source: &str) -> Option<Value> {
     serde_json::from_str(source).ok()
 }
 
+/// The `manifest.json` path of `root` and of each directory between `root`
+/// and a discovered file, in the order of the first visit.
+///
+/// The walk up from a file stops at the first directory that an earlier
+/// file already reached, because the directories above it are known too.
+/// Without that stop, a monorepo walks each ancestor once per file below it.
 fn manifest_json_candidates(root: &Path, discovered_files: &[PathBuf]) -> Vec<PathBuf> {
-    let mut seen = FxHashSet::default();
-    let mut candidates = Vec::new();
-    push_manifest_candidate(root, &mut seen, &mut candidates);
+    let mut seen: FxHashSet<&Path> = FxHashSet::default();
+    seen.insert(root);
+    let mut candidates = vec![root.join("manifest.json")];
 
     for file in discovered_files {
         let mut current = file.parent();
         while let Some(dir) = current {
-            if !dir.starts_with(root) {
+            if fallow_types::strip_path_prefix(dir, root).is_none() || !seen.insert(dir) {
                 break;
             }
-            push_manifest_candidate(dir, &mut seen, &mut candidates);
-            if dir == root {
-                break;
-            }
+            candidates.push(dir.join("manifest.json"));
             current = dir.parent();
         }
     }
@@ -55,20 +58,44 @@ fn manifest_json_candidates(root: &Path, discovered_files: &[PathBuf]) -> Vec<Pa
     candidates
 }
 
-fn push_manifest_candidate(
-    dir: &Path,
-    seen: &mut FxHashSet<PathBuf>,
-    candidates: &mut Vec<PathBuf>,
-) {
-    let candidate = dir.join("manifest.json");
-    if seen.insert(candidate.clone()) {
-        candidates.push(candidate);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Each directory between the root and a file is a candidate once, in
+    /// the order of the first visit, and a directory outside the root is not.
+    #[test]
+    fn manifest_candidates_list_each_ancestor_once_in_visit_order() {
+        let root = Path::new("/project");
+        let files = [
+            root.join("a/b/x.ts"),
+            root.join("a/c/y.ts"),
+            root.join("a/b/z.ts"),
+            root.join("d/e/f/w.ts"),
+            root.join("top.ts"),
+            PathBuf::from("/elsewhere/v.ts"),
+        ];
+        let expected: Vec<PathBuf> = ["", "a/b", "a", "a/c", "d/e/f", "d/e", "d"]
+            .iter()
+            .map(|dir| root.join(dir).join("manifest.json"))
+            .collect();
+        assert_eq!(manifest_json_candidates(root, &files), expected);
+    }
+
+    /// A `manifest.json` that links out of the project is not read.
+    #[test]
+    #[cfg(unix)]
+    fn a_manifest_that_links_out_of_the_project_is_not_read() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let root = dir.path().join("project");
+        let outside = dir.path().join("elsewhere");
+        std::fs::create_dir_all(&root).expect("create root");
+        std::fs::create_dir_all(&outside).expect("create outside");
+        std::fs::write(outside.join("manifest.json"), r#"{"manifest_version":3}"#).expect("write");
+        std::os::unix::fs::symlink(outside.join("manifest.json"), root.join("manifest.json"))
+            .expect("link");
+        assert!(!has_matching_manifest_json(&root, &[], None, |_| true));
+    }
 
     #[test]
     fn manifest_probe_skips_directories_outside_source_ancestors() {

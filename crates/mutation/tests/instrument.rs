@@ -552,46 +552,20 @@ const run = async (v) => (await v) * 2;
 run(4).then((v) => { out.push(v); console.log(JSON.stringify(out)); });
 "#;
 
-/// Runs a CommonJS script with `node`. Returns `None` when `node` is not
-/// available.
-fn run_node(code: &str) -> Option<(String, Option<i32>)> {
-    use std::io::Write;
-    use std::process::{Command, Stdio};
-    let mut child = Command::new("node")
-        .args(["--input-type=commonjs", "-"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-    child.stdin.take()?.write_all(code.as_bytes()).ok()?;
-    let output = child.wait_with_output().ok()?;
-    Some((
-        String::from_utf8_lossy(&output.stdout).into_owned(),
-        output.status.code(),
-    ))
-}
-
-fn activate(id: &str, code: &str) -> String {
-    format!(
-        "globalThis.__fallowMutation = {{ a: (id) => id === \"{id}\", c: () => {{}} }};\n{code}"
-    )
-}
-
 #[test]
 fn instrumented_code_runs_like_the_original_and_like_each_mutant() {
     // A machine without `node` skips the check.
-    let Some(original) = run_node(RUNTIME_FIXTURE) else {
+    let Some(original) = common::run_node(RUNTIME_FIXTURE) else {
         return;
     };
     assert_eq!(original.1, Some(0), "the fixture fails: {original:?}");
     let result = run(RUNTIME_FIXTURE, SourceKind::Js);
     assert!(result.mutants.len() > 20, "{}", result.mutants.len());
-    assert_eq!(run_node(&result.code), Some(original.clone()));
+    assert_eq!(common::run_node(&result.code), Some(original.clone()));
     let mut differs = 0;
     for mutant in &result.mutants {
-        let mutated = run_node(&common::apply(RUNTIME_FIXTURE, mutant));
-        let switched = run_node(&activate(mutant.id.as_str(), &result.code));
+        let mutated = common::run_node(&common::apply(RUNTIME_FIXTURE, mutant));
+        let switched = common::run_node_active(&result.code, mutant.id.as_str());
         assert_eq!(
             switched, mutated,
             "{} {:?} -> {:?}",
@@ -627,4 +601,154 @@ fn applied_replacement_never_joins_the_previous_statement() {
             );
         }
     }
+}
+
+#[test]
+fn structured_logger_calls_keep_mutants_and_flag_logger_noise() {
+    let source = "\
+export class Service {
+  #logger: { warn: (m: string) => void } = { warn() {} };
+  run(a: number, b: number, logger: any, log: any, core: any, req: any, work: () => string) {
+    logger.debug(\"debug msg\");
+    logger.info(`tpl ${a + b}`);
+    log.warn(\"warn msg\");
+    core.debug(\"core debug\");
+    core.trace(\"core trace\");
+    this.#logger.warn(\"private warn\");
+    req.log.error(\"req err\");
+    logger?.info(\"optional msg\");
+    logger[\"info\"](\"computed msg\");
+    logger.debug(a > b ? \"gt\" : \"le\");
+    logger.debug(work());
+    const kept = Math.log(\"10\" as any);
+    const label = \"regular\";
+    return kept + label.length;
+  }
+}
+";
+    let result = run(source, SourceKind::Ts);
+    let find_string = |literal: &str| {
+        result
+            .mutants
+            .iter()
+            .find(|m| m.operator == Operator::StringLiteral && m.original == literal)
+            .unwrap_or_else(|| panic!("missing string mutant for {literal}"))
+    };
+
+    for logger_lit in [
+        "\"debug msg\"",
+        "`tpl ${a + b}`",
+        "\"warn msg\"",
+        "\"core debug\"",
+        "\"core trace\"",
+        "\"private warn\"",
+        "\"req err\"",
+        "\"optional msg\"",
+        "\"computed msg\"",
+        "\"gt\"",
+        "\"le\"",
+    ] {
+        let mutant = find_string(logger_lit);
+        assert!(
+            mutant.in_logger_call,
+            "{logger_lit} should be flagged as logger noise"
+        );
+        assert_eq!(
+            mutant.priority_tier(),
+            fallow_mutation::OperatorTier::LoggerNoise
+        );
+    }
+
+    for non_logger_lit in ["\"10\"", "\"regular\""] {
+        let mutant = find_string(non_logger_lit);
+        assert!(
+            !mutant.in_logger_call,
+            "{non_logger_lit} should not be flagged as logger noise"
+        );
+        assert_eq!(
+            mutant.priority_tier(),
+            fallow_mutation::OperatorTier::StringLiteral
+        );
+    }
+
+    // Behavioral operators inside logger arguments stay behavioral.
+    let comparison = result
+        .mutants
+        .iter()
+        .find(|m| m.operator == Operator::RelationalOperator && m.original == ">")
+        .unwrap_or_else(|| panic!("comparison mutant inside logger.debug"));
+    assert!(!comparison.in_logger_call);
+    assert_eq!(
+        comparison.priority_tier(),
+        fallow_mutation::OperatorTier::Behavioral
+    );
+    let arithmetic = result
+        .mutants
+        .iter()
+        .find(|m| m.operator == Operator::ArithmeticOperator && m.original == "+")
+        .unwrap_or_else(|| panic!("arithmetic mutant inside logger.info template"));
+    assert!(!arithmetic.in_logger_call);
+    assert_eq!(
+        arithmetic.priority_tier(),
+        fallow_mutation::OperatorTier::Behavioral
+    );
+
+    // Pure logger call removals are deprioritized; impure ones stay behavioral.
+    let pure_removed = result
+        .mutants
+        .iter()
+        .find(|m| {
+            m.operator == Operator::RemovedCall && m.original == "logger.debug(\"debug msg\")"
+        })
+        .unwrap_or_else(|| panic!("pure logger RemovedCall mutant"));
+    assert!(pure_removed.in_logger_call);
+
+    let impure_removed = result
+        .mutants
+        .iter()
+        .find(|m| m.operator == Operator::RemovedCall && m.original == "logger.debug(work())")
+        .unwrap_or_else(|| panic!("impure logger RemovedCall mutant"));
+    assert!(!impure_removed.in_logger_call);
+}
+
+#[test]
+fn logger_context_stops_at_callbacks_nested_calls_impure_callees_and_await() {
+    let source = "\
+export async function run(logger: any, acquireLease: any, nextMethod: any, failover: any, fetchUser: any) {
+  logger.on(\"error\", () => failover(\"backup\"));
+  logger.debug(fetchUser(\"admin\"));
+  acquireLease().debug(\"ready\");
+  logger[nextMethod()](\"computed\");
+  await logger.flush(\"done\");
+}
+";
+    let result = run(source, SourceKind::Ts);
+    let find_string = |literal: &str| {
+        result
+            .mutants
+            .iter()
+            .find(|m| m.operator == Operator::StringLiteral && m.original == literal)
+            .unwrap_or_else(|| panic!("missing string mutant for {literal}"))
+    };
+    let find_removed = |expr: &str| {
+        result
+            .mutants
+            .iter()
+            .find(|m| m.operator == Operator::RemovedCall && m.original == expr)
+            .unwrap_or_else(|| panic!("missing RemovedCall mutant for {expr}"))
+    };
+
+    // Callback body and nested non-logger call arguments stay regular string literals.
+    assert!(!find_string("\"backup\"").in_logger_call);
+    assert!(!find_string("\"admin\"").in_logger_call);
+
+    // Direct message arguments still classify as logger noise.
+    assert!(find_string("\"ready\"").in_logger_call);
+    assert!(find_string("\"computed\"").in_logger_call);
+    assert!(find_string("\"done\"").in_logger_call);
+
+    // Removing a statement whose receiver, computed key, or outer await has an effect stays behavioral.
+    assert!(!find_removed("acquireLease().debug(\"ready\")").in_logger_call);
+    assert!(!find_removed("logger[nextMethod()](\"computed\")").in_logger_call);
+    assert!(!find_removed("await logger.flush(\"done\")").in_logger_call);
 }

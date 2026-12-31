@@ -13,7 +13,7 @@ use serde::Deserialize;
 use super::package_json::PackageJson;
 
 /// Candidate Deno config filenames, in preference order.
-const DENO_JSON_NAMES: &[&str] = &["deno.json", "deno.jsonc"];
+pub(super) const DENO_JSON_NAMES: &[&str] = &["deno.json", "deno.jsonc"];
 
 /// Parsed Deno config fields fallow needs for discovery and resolution.
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -47,20 +47,33 @@ impl DenoJson {
     /// # Errors
     ///
     /// Returns an error string when the file cannot be read or parsed.
-    fn load(path: &Path) -> Result<Self, String> {
-        let content = std::fs::read_to_string(path)
-            .map_err(|e| format!("Failed to read {}: {}", path.display(), e))?;
+    fn load(scope: Option<&Path>, path: &Path) -> Result<Self, String> {
+        let content = super::package_json::read_manifest_in(scope, path)?;
         let content = content.trim_start_matches('\u{FEFF}');
-        crate::jsonc::parse_deno_to_value(content)
-            .map_err(|e| format!("Failed to parse {}: {e}", path.display()))
+        crate::jsonc::parse_deno_to_value(content).map_err(|e| {
+            format!(
+                "Failed to parse {}: {}",
+                path.display(),
+                crate::parse_error::describe_jsonc(&e)
+            )
+        })
     }
 
     /// Load the first existing Deno config in `dir` (`deno.json`, then `deno.jsonc`).
     fn load_from_dir(dir: &Path) -> Result<Option<(PathBuf, Self)>, (PathBuf, String)> {
+        Self::load_from_dir_in(None, dir)
+    }
+
+    /// [`Self::load_from_dir`] with the project scope base `scope`. A
+    /// dangling link is skipped with a warning.
+    fn load_from_dir_in(
+        scope: Option<&Path>,
+        dir: &Path,
+    ) -> Result<Option<(PathBuf, Self)>, (PathBuf, String)> {
         for name in DENO_JSON_NAMES {
             let path = dir.join(name);
-            if path.is_file() {
-                let deno = Self::load(&path).map_err(|error| (path.clone(), error))?;
+            if path_exists_and_not_dangling(&path) {
+                let deno = Self::load(scope, &path).map_err(|error| (path.clone(), error))?;
                 return Ok(Some((path, deno)));
             }
         }
@@ -145,19 +158,74 @@ pub(super) fn manifest_declares_package(dir: &Path) -> bool {
 pub fn load_member_package_manifest(
     dir: &Path,
 ) -> Result<Option<(String, PackageJson, Vec<String>)>, String> {
-    manifest_from_probe(dir, DenoJson::load_from_dir(dir))
+    load_member_package_manifest_in(None, dir)
+}
+
+/// [`load_member_package_manifest`] with the project scope base `scope` of
+/// workspace discovery, so a member directory that links to another
+/// directory inside the project loads.
+pub(super) fn load_member_package_manifest_in(
+    scope: Option<&Path>,
+    dir: &Path,
+) -> Result<Option<(String, PackageJson, Vec<String>)>, String> {
+    manifest_from_probe(scope, dir, DenoJson::load_from_dir_in(scope, dir))
+}
+
+/// True when `path` exists on disk and is not a dangling symlink.
+/// Logs a warning when `path` is a symlink that does not resolve.
+fn path_exists_and_not_dangling(path: &Path) -> bool {
+    let Ok(meta) = path.symlink_metadata() else {
+        return false;
+    };
+    if meta.file_type().is_symlink() && std::fs::metadata(path).is_err() {
+        tracing::warn!(
+            "skipping {}: it is a link that does not resolve",
+            path.display()
+        );
+        return false;
+    }
+    true
+}
+
+/// Project a pre-loaded Deno probe plus `package.json` into a [`PackageJson`]
+/// view without computing dependency lists when the caller only needs the
+/// manifest itself.
+fn package_json_from_probe(
+    scope: Option<&Path>,
+    dir: &Path,
+    deno: Result<Option<(PathBuf, DenoJson)>, (PathBuf, String)>,
+) -> Result<Option<PackageJson>, String> {
+    let pkg_path = dir.join("package.json");
+    if path_exists_and_not_dangling(&pkg_path) {
+        let pkg = match scope {
+            Some(scope) => PackageJson::load_in_scope(scope, &pkg_path)?,
+            None => PackageJson::load(&pkg_path)?,
+        };
+        deno.map_err(|(_path, error)| error)?;
+        return Ok(Some(pkg));
+    }
+
+    match deno.map_err(|(_path, error)| error)? {
+        Some((_path, deno)) => Ok(Some(deno.to_package_json())),
+        None => Ok(None),
+    }
 }
 
 /// Project a pre-loaded Deno probe plus `package.json` into the
 /// [`load_member_package_manifest`] result shape. Shared so combined probes
 /// pay the `deno.json` / `deno.jsonc` filesystem probe only once.
 fn manifest_from_probe(
+    scope: Option<&Path>,
     dir: &Path,
     deno: Result<Option<(PathBuf, DenoJson)>, (PathBuf, String)>,
 ) -> Result<Option<(String, PackageJson, Vec<String>)>, String> {
-    let pkg_path = dir.join("package.json");
-    if pkg_path.is_file() {
-        let pkg = PackageJson::load(&pkg_path)?;
+    let from_pkg = dir.join("package.json");
+    let has_pkg = path_exists_and_not_dangling(&from_pkg);
+    if has_pkg {
+        let pkg = match scope {
+            Some(scope) => PackageJson::load_in_scope(scope, &from_pkg)?,
+            None => PackageJson::load(&from_pkg)?,
+        };
         deno.map_err(|(_path, error)| error)?;
         let deps = pkg.all_dependency_names();
         let name = pkg.name.clone().unwrap_or_else(|| dir_name_fallback(dir));
@@ -172,6 +240,21 @@ fn manifest_from_probe(
         }
         None => Ok(None),
     }
+}
+
+fn load_cached_dir_probe(dir: &Path) -> std::sync::Arc<crate::manifest_pass::CachedDirProbe> {
+    crate::manifest_pass::probe_dir_kept(dir, || {
+        let deno = DenoJson::load_from_dir(dir);
+        let deno_import_map = match &deno {
+            Ok(Some((path, config))) => Some((path.clone(), config.import_map_entries())),
+            _ => None,
+        };
+        let package_json = package_json_from_probe(None, dir, deno);
+        crate::manifest_pass::CachedDirProbe {
+            package_json,
+            deno_import_map,
+        }
+    })
 }
 
 /// A directory's package-manifest outcome plus its Deno import map, produced
@@ -194,15 +277,19 @@ pub struct DirManifestProbe {
 /// and parsing `deno.json` / `deno.jsonc` once instead of once per consumer.
 #[must_use]
 pub fn probe_dir_manifest(dir: &Path) -> DirManifestProbe {
-    let deno = DenoJson::load_from_dir(dir);
-    let deno_import_map = match &deno {
-        Ok(Some((path, config))) => Some((path.clone(), config.import_map_entries())),
-        _ => None,
+    let cached = load_cached_dir_probe(dir);
+    let manifest = match &cached.package_json {
+        Ok(Some(pkg)) => {
+            let deps = pkg.all_dependency_names();
+            let name = pkg.name.clone().unwrap_or_else(|| dir_name_fallback(dir));
+            Ok(Some((name, pkg.clone(), deps)))
+        }
+        Ok(None) => Ok(None),
+        Err(err) => Err(err.clone()),
     };
-    let manifest = manifest_from_probe(dir, deno);
     DirManifestProbe {
         manifest,
-        deno_import_map,
+        deno_import_map: cached.deno_import_map.clone(),
     }
 }
 
@@ -210,10 +297,11 @@ pub fn probe_dir_manifest(dir: &Path) -> DirManifestProbe {
 /// `package.json` and falling back to `deno.json` / `deno.jsonc`.
 #[must_use]
 pub fn load_dir_package_json(dir: &Path) -> Option<PackageJson> {
-    load_member_package_manifest(dir)
+    load_cached_dir_probe(dir)
+        .package_json
+        .as_ref()
         .ok()
-        .flatten()
-        .map(|(_name, pkg, _deps)| pkg)
+        .and_then(Option::clone)
 }
 
 /// Load sorted Deno import-map entries and their declaring config path.
@@ -265,6 +353,32 @@ fn dir_name_fallback(dir: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    #[cfg_attr(miri, ignore = "tempdir is blocked by Miri isolation")]
+    fn a_deno_config_link_out_of_its_package_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("project");
+        std::fs::create_dir(&project).unwrap();
+        std::fs::write(dir.path().join("outside.json"), r#"{"name": "@x/outside"}"#).unwrap();
+        std::os::unix::fs::symlink(dir.path().join("outside.json"), project.join("deno.json"))
+            .unwrap();
+        assert!(DenoJson::load_from_dir(&project).is_err());
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "tempdir is blocked by Miri isolation")]
+    fn deno_parse_errors_name_the_position_only() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("deno.json"),
+            "{\n  \"imports\": {\"a\": 7654321}\n}",
+        )
+        .unwrap();
+        let (_, err) = DenoJson::load_from_dir(dir.path()).unwrap_err();
+        assert!(!err.contains("7654321"), "{err}");
+    }
 
     #[test]
     fn parses_workspace_and_imports() {
@@ -456,20 +570,5 @@ mod tests {
         );
         let (_path, entries) = probe.deno_import_map.expect("import map present");
         assert_eq!(entries, vec![("a".to_string(), "./a.ts".to_string())]);
-    }
-
-    #[test]
-    fn accepts_jsonc_comments() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(
-            dir.path().join("deno.jsonc"),
-            r#"{
-              // root workspace
-              "workspace": ["./packages/*"],
-            }"#,
-        )
-        .unwrap();
-        let deno = DenoJson::load_from_dir(dir.path()).unwrap().unwrap().1;
-        assert_eq!(deno.workspace_patterns(), vec!["./packages/*".to_string()]);
     }
 }

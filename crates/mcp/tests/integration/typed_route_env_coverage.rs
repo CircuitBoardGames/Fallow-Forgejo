@@ -71,9 +71,11 @@ fn analyze_typed_route_reads_max_file_size_from_the_process_environment() {
     let mut without_env = McpServer::start_with_options(false, None, false, None, None, None);
     let unlimited = without_env.analyze(project.path());
     assert!(
-        unlimited["unused_files"]
-            .as_array()
-            .is_some_and(|files| files.iter().any(|file| file["path"] == "src/huge.ts")),
+        unlimited["findings"].as_array().is_some_and(|files| {
+            files.iter().any(|file| {
+                file["rule"] == "unused-file" && file["location"]["path"] == "src/huge.ts"
+            })
+        }),
         "the same file stays analyzable under the default limit: {unlimited}"
     );
 }
@@ -119,7 +121,7 @@ fn analyze_typed_route_reads_cache_dir_from_the_process_environment() {
         McpServer::start_with_options(false, None, false, None, None, Some(&cache_dir));
     let report = server.analyze_with_cache(project.path(), true);
     assert!(
-        report["unused_files"].is_array(),
+        report["findings"].is_array(),
         "the typed analyze route must answer: {report}"
     );
     assert!(
@@ -130,6 +132,42 @@ fn analyze_typed_route_reads_cache_dir_from_the_process_environment() {
         cache_dir.join("cache.bin").is_file(),
         "the parse cache must land in the FALLOW_CACHE_DIR directory"
     );
+}
+
+/// The history cache of `inspect` goes to the folder of `FALLOW_CACHE_DIR` or
+/// `cache.dir`, and `no_cache` stops the write.
+#[test]
+fn inspect_typed_route_keeps_the_history_cache_in_the_configured_folder() {
+    let project = tempfile::tempdir().expect("project dir");
+    let root = project.path();
+    write_large_file_project(root);
+    std::fs::write(
+        root.join(".fallowrc.json"),
+        r#"{"cache":{"dir":"from-config"}}"#,
+    )
+    .expect("write config");
+    init_git(root);
+    let from_env = root.join("from-env");
+    for (env, folder) in [
+        (None, root.join("from-config")),
+        (Some(from_env.as_path()), from_env.clone()),
+    ] {
+        let mut server = McpServer::start_with_options(false, None, false, None, None, env);
+        for no_cache in [true, false] {
+            let result = server.call_raw(
+                "inspect",
+                &serde_json::json!({
+                    "root": root.display().to_string(),
+                    "target": { "type": "file", "file": "src/index.ts" },
+                    "include_churn": true,
+                    "no_cache": no_cache,
+                }),
+            );
+            assert_ne!(result["isError"], true, "{result}");
+            assert_eq!(folder.join("churn.bin").is_file(), !no_cache, "{folder:?}");
+        }
+    }
+    assert!(!root.join(".fallow").exists());
 }
 
 /// #2799: an unreadable `FALLOW_DIFF_FILE` stands down on the typed `analyze`
@@ -181,6 +219,99 @@ fn analyze_typed_route_states_the_scope_of_an_applied_ambient_diff() {
     assert_eq!(entry["scope_size"], 1, "{entry}");
 }
 
+/// `FALLOW_DIFF_FILE` scopes the fix tools and `security` to the changed
+/// lines, as it scopes the CLI. Without the scope, `fix_apply` edits files that
+/// the change does not touch.
+#[test]
+fn fix_and_security_apply_the_ambient_diff() {
+    let project = tempfile::tempdir().expect("project dir");
+    let root = project.path();
+    let source = "export const leftover = 1;\nexport function show(node: HTMLElement, text: string) {\n  node.innerHTML = text;\n}\nconsole.log(leftover);\n";
+    write_diff_scope_project(root, source);
+    let diff = root.join("pr.diff");
+    std::fs::write(
+        &diff,
+        "diff --git a/src/a.ts b/src/a.ts\n\
+         --- a/src/a.ts\n\
+         +++ b/src/a.ts\n\
+         @@ -0,0 +1,3 @@\n\
+         +export const leftover = 1;\n\
+         +export function show(node: HTMLElement, text: string) {\n\
+         +  node.innerHTML = text;\n",
+    )
+    .expect("write diff");
+    let options = serde_json::json!({"root": root, "no_cache": true, "no_create_config": true});
+    let mut server = McpServer::start_with_diff_file(&diff);
+
+    let security = server.call_tool(
+        "security",
+        &serde_json::json!({"root": root, "no_cache": true, "candidates": true, "gate": "new"}),
+    );
+    let findings = security["findings"].as_array().expect("findings");
+    assert!(!findings.is_empty(), "{security}");
+    assert!(
+        findings
+            .iter()
+            .all(|finding| finding["location"]["path"] == "src/a.ts"),
+        "{security}"
+    );
+    assert_eq!(
+        security["request_outcomes"]["diff-filter"]["status"], "applied",
+        "{security}"
+    );
+
+    let preview = server.call_tool("fix_preview", &options);
+    let files = preview["plan"]["files"].as_array().expect("plan files");
+    assert_eq!(files.len(), 1, "{preview}");
+    assert_eq!(files[0]["path"], "src/a.ts", "{preview}");
+    assert_eq!(
+        preview["request_outcomes"]["diff-filter"]["status"], "applied",
+        "{preview}"
+    );
+
+    let mut apply = options;
+    apply["plan"] = preview;
+    let read = |path: &str| std::fs::read_to_string(root.join(path)).expect("read source");
+
+    let approved_diff = std::fs::read_to_string(&diff).expect("read diff");
+    std::fs::write(&diff, approved_diff.replace("+1,3 @@", "+1,3 @@ other"))
+        .expect("change the diff");
+    let refused = server.call_tool("fix_apply", &apply);
+    assert_eq!(refused["error"], true, "{refused}");
+    assert_eq!(read("src/a.ts"), source);
+
+    std::fs::write(&diff, approved_diff).expect("restore the diff");
+    server.call_tool("fix_apply", &apply);
+    assert!(read("src/a.ts").starts_with("const leftover"));
+    assert_eq!(read("src/b.ts"), source);
+}
+
+/// A diff that cannot be read leaves the fix scope wider than the caller asked
+/// for, so the preview must say so before an approval.
+#[test]
+fn fix_preview_reports_an_unreadable_ambient_diff() {
+    let project = tempfile::tempdir().expect("project dir");
+    write_diff_scope_project(project.path(), "export const leftover = 1;\n");
+    let mut server = McpServer::start_with_diff_file(&project.path().join("missing.diff"));
+    let preview = server.call_tool(
+        "fix_preview",
+        &serde_json::json!({"root": project.path(), "no_cache": true}),
+    );
+    let entry = &preview["request_outcomes"]["diff-filter"];
+    assert_eq!(entry["status"], "not-applied", "{preview}");
+    assert_eq!(entry["reason"], "unreadable", "{entry}");
+
+    // A gate without its diff fails, so it has no report with the outcome.
+    let error = server.call_tool(
+        "security",
+        &serde_json::json!({"root": project.path(), "candidates": true, "gate": "new"}),
+    );
+    assert_eq!(error["error"], true, "{error}");
+    let message = error["message"].as_str().expect("message");
+    assert!(message.contains("missing.diff (unreadable)"), "{message}");
+    assert!(!message.contains("all findings"), "{message}");
+}
+
 /// #2799: a `FALLOW_CHANGED_SINCE` ref that does not resolve stands down on
 /// the typed `analyze` route, as a bad `--changed-since` does on the CLI, and a
 /// ref that resolves publishes `changed-since` with its scope. A README-only
@@ -205,9 +336,8 @@ fn analyze_typed_route_reports_the_ambient_changed_since_ref() {
             "init",
         ],
     ] {
-        let status = Command::new("git")
+        let status = fallow_engine::git_fixture::fixture_git_command(project.path())
             .args(&args)
-            .current_dir(project.path())
             .status()
             .expect("git");
         assert!(status.success(), "git {args:?}");
@@ -238,9 +368,12 @@ fn listing_tools_fail_on_an_ambient_ref_that_does_not_resolve() {
     init_git(project.path());
     let root = project.path().display().to_string();
 
-    for tool in ["project_info", "list_boundaries"] {
+    for tool in ["info", "boundaries"] {
         let mut server = McpServer::start_with_changed_since("refs/heads/does-not-exist");
-        let result = server.call_raw(tool, &serde_json::json!({ "root": root, "no_cache": true }));
+        let result = server.call_raw(
+            "project",
+            &serde_json::json!({ "kind":tool,"root": root, "no_cache": true }),
+        );
         assert_eq!(result["isError"], true, "`{tool}` must fail: {result}");
         let text = result["content"][0]["text"].as_str().unwrap_or_default();
         assert!(
@@ -258,16 +391,16 @@ fn trace_tools_answer_the_same_with_a_bad_ambient_ref() {
     let project = tempfile::tempdir().expect("project dir");
     write_large_file_project(project.path());
     init_git(project.path());
-    let arguments = serde_json::json!({
+    let arguments = serde_json::json!({"kind":"file",
         "root": project.path().display().to_string(),
         "file": "src/index.ts",
         "no_cache": true
     });
 
     let mut with_ref = McpServer::start_with_changed_since("refs/heads/does-not-exist");
-    let traced = with_ref.call_raw("trace_file", &arguments);
+    let traced = with_ref.call_raw("inspect", &arguments);
     let mut without_ref = McpServer::start(false);
-    let plain = without_ref.call_raw("trace_file", &arguments);
+    let plain = without_ref.call_raw("inspect", &arguments);
     assert_ne!(traced["isError"], true, "{traced}");
     assert_eq!(traced["content"], plain["content"]);
 }
@@ -289,9 +422,8 @@ fn init_git(root: &Path) {
             "init",
         ],
     ] {
-        let status = Command::new("git")
+        let status = fallow_engine::git_fixture::fixture_git_command(root)
             .args(&args)
-            .current_dir(root)
             .status()
             .expect("git");
         assert!(status.success(), "git {args:?}");
@@ -306,6 +438,11 @@ fn trace_symbol_typed_route_does_not_credit_an_unreachable_consumer() {
     let mut server = McpServer::start_type_aware();
     let trace = server.trace_symbol(project.path(), "src/lonely.ts", "helper");
 
+    assert_eq!(trace["exit_code"], 1);
+    assert_eq!(trace["type_aware"]["enabled"], true);
+    let gate = &trace["gate_outcomes"]["type-aware-require"];
+    assert_eq!(gate["status"], "fail");
+    assert_eq!(gate["enforced"], true);
     assert_eq!(trace["is_used"], false);
     assert_eq!(
         trace["semantic"]["assertion"],
@@ -328,6 +465,7 @@ fn branchy_coverage_source(root: &Path, with_env: bool) -> Option<String> {
         .as_array()
         .expect("findings array")
         .iter()
+        .map(|row| &row["details"])
         .find(|finding| finding["name"].as_str() == Some("branchy"))
         .unwrap_or_else(|| panic!("branchy stays above max_crap in both modes: {health}"));
     finding["coverage_source"].as_str().map(str::to_string)
@@ -396,6 +534,24 @@ fn write_project(root: &Path) {
     .expect("write coverage");
 }
 
+/// Two modules with the same `source`, which the entry file only imports.
+fn write_diff_scope_project(root: &Path, source: &str) {
+    std::fs::create_dir_all(root.join("src")).expect("create src");
+    std::fs::write(
+        root.join("package.json"),
+        r#"{"name":"mcp-diff-scope","type":"module","main":"src/index.ts"}"#,
+    )
+    .expect("write package");
+    std::fs::write(
+        root.join("src/index.ts"),
+        "import './a.ts';\nimport './b.ts';\n",
+    )
+    .expect("write entry");
+    for path in ["src/a.ts", "src/b.ts"] {
+        std::fs::write(root.join(path), source).expect("write source");
+    }
+}
+
 fn write_large_file_project(root: &Path) {
     std::fs::create_dir_all(root.join("src")).expect("create src");
     std::fs::write(
@@ -437,7 +593,7 @@ fn write_type_aware_trace_project(root: &Path) {
 
 /// The built `fallow-mcp` binary as a child process, spoken to over the stdio
 /// transport's newline-delimited JSON-RPC.
-struct McpServer {
+pub struct McpServer {
     child: Child,
     stdin: ChildStdin,
     lines: Receiver<String>,
@@ -479,8 +635,11 @@ impl McpServer {
     }
 
     /// Start the server with the default options and extra environment.
-    fn start_with_env(extra_env: &[(&str, &str)]) -> Self {
+    pub fn start_with_env(extra_env: &[(&str, &str)]) -> Self {
         let mut command = Self::command(false, None, false, None, None, None);
+        command
+            .env_remove("FALLOW_PRODUCTION")
+            .env_remove("FALLOW_PRODUCTION_DEAD_CODE");
         for (name, value) in extra_env {
             command.env(name, value);
         }
@@ -496,7 +655,9 @@ impl McpServer {
         cache_dir: Option<&Path>,
     ) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_fallow-mcp"));
-        command.env("FALLOW_BIN", crate::fallow_binary());
+        command
+            .env("FALLOW_BIN", crate::fallow_binary())
+            .env("FALLOW_MCP_ALLOW_ANY_ROOT", "1");
         command.env_remove("FALLOW_PACKAGE_BASELINES");
         if with_type_aware_sidecar {
             configure_type_aware_sidecar(&mut command);
@@ -577,19 +738,19 @@ impl McpServer {
     /// pass no coverage input of their own.
     fn check_health(&mut self, root: &Path) -> serde_json::Value {
         let request = serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": 2,
-            "method": "tools/call",
-            "params": {
-                "name": "check_health",
-                "arguments": {
-                    "root": root.display().to_string(),
-                    "complexity": true,
-                    "max_crap": 10.0,
-                    "no_cache": true
-                }
-            }
-        });
+                   "jsonrpc": "2.0",
+                   "id": 2,
+                   "method": "tools/call",
+                   "params": {
+                       "name":"analyze",
+        "arguments":{"kind":"health",
+                           "root": root.display().to_string(),
+                           "complexity": true,
+                           "max_crap": 10.0,
+                           "no_cache": true
+                       }
+                   }
+               });
         self.send(&serde_json::to_string(&request).expect("serialize request"));
         let response = self.response(2);
         let result = &response["result"];
@@ -603,23 +764,40 @@ impl McpServer {
         serde_json::from_str(text).expect("health payload")
     }
 
+    /// Call `tool` and return the JSON of its text content. A failed gate also
+    /// returns a report, so the caller checks the content.
+    fn call_tool(&mut self, tool: &str, arguments: &serde_json::Value) -> serde_json::Value {
+        let request = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {"name": tool, "arguments": arguments}
+        });
+        self.send(&serde_json::to_string(&request).expect("serialize request"));
+        let response = self.response(2);
+        response["result"]["content"][0]["text"]
+            .as_str()
+            .and_then(|text| serde_json::from_str(text).ok())
+            .unwrap_or_else(|| panic!("JSON text content: {response}"))
+    }
+
     fn analyze(&mut self, root: &Path) -> serde_json::Value {
         self.analyze_with_cache(root, false)
     }
 
     fn analyze_with_cache(&mut self, root: &Path, cache: bool) -> serde_json::Value {
         let request = serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": 2,
-            "method": "tools/call",
-            "params": {
-                "name": "analyze",
-                "arguments": {
-                    "root": root.display().to_string(),
-                    "no_cache": !cache
-                }
-            }
-        });
+                   "jsonrpc": "2.0",
+                   "id": 2,
+                   "method": "tools/call",
+                   "params": {
+                       "name":"analyze",
+        "arguments":{"kind":"dead-code",
+                           "root": root.display().to_string(),
+                           "no_cache": !cache
+                       }
+                   }
+               });
         self.send(&serde_json::to_string(&request).expect("serialize request"));
         let response = self.response(2);
         let result = &response["result"];
@@ -632,19 +810,20 @@ impl McpServer {
 
     fn trace_symbol(&mut self, root: &Path, file: &str, export_name: &str) -> serde_json::Value {
         let request = serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": 2,
-            "method": "tools/call",
-            "params": {
-                "name": "trace_symbol",
-                "arguments": {
-                    "root": root.display().to_string(),
-                    "file": file,
-                    "export_name": export_name,
-                    "no_cache": true
-                }
-            }
-        });
+                   "jsonrpc": "2.0",
+                   "id": 2,
+                   "method": "tools/call",
+                   "params": {
+                       "name":"trace",
+        "arguments":{"kind":"symbol",
+                           "root": root.display().to_string(),
+                           "file": file,
+                           "export_name": export_name,
+                           "type_aware_require": "complete",
+                           "no_cache": true
+                       }
+                   }
+               });
         self.send(&serde_json::to_string(&request).expect("serialize request"));
         let response = self.response(2);
         let result = &response["result"];
@@ -660,7 +839,7 @@ impl McpServer {
 
     /// Call `name` with `arguments` and return the raw `result` object, error
     /// or not.
-    fn call_raw(&mut self, name: &str, arguments: &serde_json::Value) -> serde_json::Value {
+    pub fn call_raw(&mut self, name: &str, arguments: &serde_json::Value) -> serde_json::Value {
         let request = serde_json::json!({
             "jsonrpc": "2.0",
             "id": 2,

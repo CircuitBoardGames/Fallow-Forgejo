@@ -46,11 +46,13 @@ pub struct GlobExpansion {
 pub fn expand(base: &Path, pattern: &str, root: &Path) -> GlobExpansion {
     let expansion = expand_with_limit(base, pattern, root, MAX_VISITED_ENTRIES);
     if expansion.truncated {
-        tracing::warn!(
+        let message = format!(
             "the glob '{pattern}' in {} reads more than {MAX_VISITED_ENTRIES} entries; \
              the walk stopped and later matches are not used",
             base.display()
         );
+        crate::discover::project_read::record_traced_warning(Some(root), None, message.clone());
+        tracing::warn!("{message}");
     }
     expansion
 }
@@ -63,6 +65,23 @@ pub fn is_in_node_modules(path: &Path, root: &Path) -> bool {
         .unwrap_or(path)
         .components()
         .any(|component| component.as_os_str() == "node_modules")
+}
+
+fn expand_literal_target(walk_root: PathBuf, root: &Path) -> GlobExpansion {
+    let mut expansion = GlobExpansion::default();
+    if crate::discover::project_read::probed_exists_if_cached(&walk_root)
+        && resolves_inside(&walk_root, root)
+    {
+        if crate::discover::project_read::is_probed_dir_if_cached(&walk_root) {
+            crate::discover::project_read::record_traced_dir_exists(&walk_root);
+        } else {
+            crate::discover::project_read::record_traced_file_exists(&walk_root);
+        }
+        expansion.paths.push(walk_root);
+    } else {
+        crate::discover::project_read::record_traced_missing(&walk_root);
+    }
+    expansion
 }
 
 fn expand_with_limit(base: &Path, pattern: &str, root: &Path, max_visited: usize) -> GlobExpansion {
@@ -89,18 +108,17 @@ fn expand_with_limit(base: &Path, pattern: &str, root: &Path, max_visited: usize
         .split('/')
         .filter(|segment| !segment.is_empty() && *segment != ".")
         .collect();
-    if rest.is_empty() {
-        if walk_root.exists() {
-            expansion.paths.push(walk_root);
-        }
-        return expansion;
-    }
-    if !walk_root.is_dir() {
-        return expansion;
-    }
     // Resolve the root once. A symlink in the literal base, or a symlinked
-    // directory in the walk, can point out of the project.
+    // file or directory in the walk, can point out of the project.
     let root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    if rest.is_empty() {
+        return expand_literal_target(walk_root, &root);
+    }
+    if !crate::discover::project_read::is_probed_dir_if_cached(&walk_root) {
+        crate::discover::project_read::record_traced_missing(&walk_root);
+        return expansion;
+    }
+    crate::discover::project_read::record_traced_walk_dir(&walk_root);
     if !resolves_inside(&walk_root, &root) {
         return expansion;
     }
@@ -110,28 +128,42 @@ fn expand_with_limit(base: &Path, pattern: &str, root: &Path, max_visited: usize
     else {
         return expansion;
     };
-    let matcher = glob.compile_matcher();
-    let max_depth = (!rest.contains(&"**")).then_some(rest.len());
+    let Ok(matcher) = fallow_config::try_compile_matcher(&glob) else {
+        let message = format!(
+            "the glob '{pattern}' in {} does not compile; it matches no file",
+            base.display()
+        );
+        crate::discover::project_read::record_traced_warning(Some(&root), None, message.clone());
+        tracing::warn!("{message}");
+        return expansion;
+    };
+    // A brace group can hold a separator, as in `{apps/a,b}/*`. It then counts
+    // for more than one segment, so the limit is never too low.
+    let max_depth = (!rest.iter().any(|segment| segment.contains("**"))).then_some(rest.len());
 
-    let mut builder = fallow_config::source_walk_builder(&walk_root);
+    let mut builder = fallow_config::source_walk_builder(&walk_root, move |entry| {
+        if entry.depth() == 0 {
+            return true;
+        }
+        if entry.file_type().is_some_and(|kind| kind.is_dir())
+            && PRUNED_DIRS
+                .iter()
+                .any(|name| entry.file_name() == std::ffi::OsStr::new(name))
+        {
+            return false;
+        }
+        // Any real entry below an accepted directory stays inside `root`, so
+        // only a symlink (file or directory) needs the canonical check.
+        let allowed = !entry.path_is_symlink() || resolves_inside(entry.path(), &root);
+        if allowed && entry.file_type().is_some_and(|kind| kind.is_dir()) {
+            crate::discover::project_read::record_traced_walk_dir(entry.path());
+        }
+        allowed
+    });
     builder
         .follow_links(true)
         .max_depth(max_depth)
-        .sort_by_file_name(std::cmp::Ord::cmp)
-        .filter_entry(move |entry| {
-            if entry.depth() == 0 || !entry.file_type().is_some_and(|kind| kind.is_dir()) {
-                return true;
-            }
-            if PRUNED_DIRS
-                .iter()
-                .any(|name| entry.file_name() == std::ffi::OsStr::new(name))
-            {
-                return false;
-            }
-            // A real directory below an accepted directory is inside the
-            // root, so only a symlink needs the canonical check.
-            !entry.path_is_symlink() || resolves_inside(entry.path(), &root)
-        });
+        .sort_by_file_name(std::cmp::Ord::cmp);
     for entry in builder.build().flatten() {
         if entry.depth() == 0 {
             continue;
@@ -320,6 +352,43 @@ mod tests {
         assert_eq!(relative(root, &expansion), vec!["apps/a/vitest.config.ts"]);
         // Only `apps/a` and its config: the walk reads nothing in the target.
         assert_eq!(expansion.visited, 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn walk_does_not_return_a_file_symlink_that_points_out_of_the_root() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let outside = tempfile::tempdir().expect("tempdir");
+        let root = temp.path();
+        touch(root, "apps/a/vitest.config.ts");
+        touch(root, "real/internal.config.ts");
+        touch(outside.path(), "secret.config.ts");
+        std::os::unix::fs::symlink(
+            outside.path().join("secret.config.ts"),
+            root.join("apps/a/escape.config.ts"),
+        )
+        .expect("create outside file symlink");
+        std::os::unix::fs::symlink(
+            outside.path().join("secret.config.ts"),
+            root.join("apps/escape-literal.config.ts"),
+        )
+        .expect("create outside literal file symlink");
+        std::os::unix::fs::symlink(
+            root.join("real/internal.config.ts"),
+            root.join("apps/a/internal.config.ts"),
+        )
+        .expect("create inside file symlink");
+
+        let expansion = expand(root, "apps/**/*.config.ts", root);
+        assert_eq!(
+            relative(root, &expansion),
+            vec!["apps/a/internal.config.ts", "apps/a/vitest.config.ts"]
+        );
+        assert!(
+            expand(root, "apps/escape-literal.config.ts", root)
+                .paths
+                .is_empty()
+        );
     }
 
     /// One directory can hold very many files, so the limit counts files too.

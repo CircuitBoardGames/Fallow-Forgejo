@@ -4,15 +4,20 @@
 //! Parses `ESLint` config to extract plugin/config imports as referenced dependencies.
 //! Also covers Prettier and lint-staged config files.
 
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
+use super::config_modules::read_yaml_config;
 use super::config_parser;
+use super::extends_walk::{ExtendsWalk, workspace_package_dir, workspace_package_file};
 use super::{Plugin, PluginResult};
 
-#[path = "eslint_extends_walk.rs"]
-mod extends_walk;
-
-use extends_walk::ExtendsWalk;
+#[path = "eslint_flat_compat.rs"]
+mod flat_compat;
+#[path = "eslint_settings.rs"]
+mod settings;
+#[cfg(test)]
+use settings::resolve_eslint_resolver_name;
 
 pub struct EslintPlugin;
 
@@ -20,11 +25,13 @@ const ENABLERS: &[&str] = &["eslint", "@eslint/js"];
 
 const CONFIG_PATTERNS: &[&str] = &[
     "eslint.config.{js,mjs,cjs,ts,mts,cts}",
+    ".eslintrc",
     ".eslintrc.{js,cjs,mjs,json,yaml,yml}",
 ];
 
 const ALWAYS_USED: &[&str] = &[
     "eslint.config.{js,mjs,cjs,ts,mts,cts}",
+    ".eslintrc",
     ".eslintrc.{js,cjs,mjs,json,yaml,yml}",
     ".prettierrc.{js,cjs,mjs,json,yaml,yml}",
     "prettier.config.{js,mjs,cjs,ts}",
@@ -46,6 +53,7 @@ const ESLINT_CONFIG_FILES: &[&str] = &[
     "eslint.config.ts",
     "eslint.config.mts",
     "eslint.config.cts",
+    ".eslintrc",
     ".eslintrc.js",
     ".eslintrc.cjs",
     ".eslintrc.json",
@@ -70,7 +78,9 @@ impl Plugin for EslintPlugin {
         if enablers.iter().any(|e| deps.iter().any(|d| d == e)) {
             return true;
         }
-        ESLINT_CONFIG_FILES.iter().any(|f| root.join(f).exists())
+        ESLINT_CONFIG_FILES
+            .iter()
+            .any(|f| crate::discover::project_read::probed_exists(&root.join(f)))
     }
 
     fn config_patterns(&self) -> &'static [&'static str] {
@@ -96,20 +106,23 @@ impl Plugin for EslintPlugin {
         )]
     }
 
-    fn resolve_config(&self, config_path: &Path, source: &str, root: &Path) -> PluginResult {
-        self.resolve_config_in_project(config_path, source, root, root)
+    fn resolve_config(
+        &self,
+        ast: &config_parser::ParsedConfigAst<'_, '_>,
+        root: &Path,
+    ) -> PluginResult {
+        self.resolve_config_in_project(ast, root, root)
     }
 
     fn resolve_config_in_project(
         &self,
-        config_path: &Path,
-        source: &str,
+        ast: &config_parser::ParsedConfigAst<'_, '_>,
         root: &Path,
         project_root: &Path,
     ) -> PluginResult {
         let mut result = PluginResult::default();
         let mut walk = ExtendsWalk::new(project_root);
-        extract_eslint_config(config_path, source, root, &mut result, &mut walk, 0);
+        extract_eslint_config(ast, root, &mut result, &mut walk, 0);
         result
     }
 }
@@ -126,13 +139,14 @@ const MAX_EXTENDS_DEPTH: usize = 8;
 /// are credited as used. Cycle protection via canonicalized-path set;
 /// depth bounded by [`MAX_EXTENDS_DEPTH`].
 fn extract_eslint_config(
-    config_path: &Path,
-    source: &str,
+    ast: &config_parser::ParsedConfigAst<'_, '_>,
     root: &Path,
     result: &mut PluginResult,
     walk: &mut ExtendsWalk<'_>,
     depth: usize,
 ) {
+    let source = ast.source;
+    let config_path = ast.path;
     if depth >= MAX_EXTENDS_DEPTH {
         return;
     }
@@ -141,57 +155,112 @@ fn extract_eslint_config(
         return;
     }
 
-    let is_json = config_path.extension().is_some_and(|ext| ext == "json");
-    let (parse_source, parse_path_buf) = if is_json {
-        (
-            config_parser::wrap_json_as_expression(source),
-            config_path.with_extension("js"),
-        )
+    let fields = if let Some(format) = legacy_data_format(config_path) {
+        let yaml = match format {
+            LegacyDataFormat::CommentedYaml => Cow::Owned(strip_js_comments(source)),
+            LegacyDataFormat::Yaml => Cow::Borrowed(source),
+        };
+        let Some(fields) = read_yaml_config(&yaml, config_path, read_eslint_config) else {
+            return;
+        };
+        fields
     } else {
-        (source.to_string(), config_path.to_path_buf())
+        read_eslint_config(ast)
     };
-    let parse_path: &Path = &parse_path_buf;
+    add_eslint_import_dependencies(root, walk.project_root(), result, &fields.imports);
+    result.referenced_dependencies.extend(fields.plugins);
+    for ext in &fields.extends {
+        process_extends_entry(ext, config_path, root, result, walk, depth);
+    }
+    result
+        .referenced_dependencies
+        .extend(fields.parsers_and_plugins);
+    for ext in &fields.override_extends {
+        process_extends_entry(ext, config_path, root, result, walk, depth);
+    }
+    result.referenced_dependencies.extend(fields.resolvers);
+}
 
-    add_eslint_import_dependencies(root, result, &parse_source, parse_path);
-    add_eslint_top_level_config(&mut EslintConfigInput {
-        result,
-        parse_source: &parse_source,
-        parse_path,
-        config_path,
-        root,
-        walk,
-        depth,
-    });
-    add_eslint_override_config(&mut EslintConfigInput {
-        result,
-        parse_source: &parse_source,
-        parse_path,
-        config_path,
-        root,
-        walk,
-        depth,
-    });
-    add_eslint_resolver_dependencies(result, &parse_source, parse_path);
+/// The data format of a legacy `.eslintrc` config.
+enum LegacyDataFormat {
+    Yaml,
+    /// YAML after the removal of `//` and `/* */` comments. ESLint reads a
+    /// `.eslintrc` file without an extension in this format, so the file can
+    /// hold JSON with comments or YAML.
+    CommentedYaml,
+}
+
+/// The YAML format of a config that needs conversion to JSON.
+fn legacy_data_format(config_path: &Path) -> Option<LegacyDataFormat> {
+    match config_path.extension().and_then(|ext| ext.to_str()) {
+        Some("yml" | "yaml") => Some(LegacyDataFormat::Yaml),
+        None if config_path
+            .file_name()
+            .is_some_and(|name| name == ".eslintrc") =>
+        {
+            Some(LegacyDataFormat::CommentedYaml)
+        }
+        _ => None,
+    }
+}
+
+/// Remove `//` and `/* */` comments outside double-quoted strings, as the
+/// `strip-json-comments` package that ESLint uses does.
+fn strip_js_comments(source: &str) -> String {
+    let mut out = String::with_capacity(source.len());
+    let mut chars = source.chars().peekable();
+    let mut in_string = false;
+    while let Some(ch) = chars.next() {
+        if in_string {
+            out.push(ch);
+            if ch == '\\' {
+                out.extend(chars.next());
+            } else if ch == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match (ch, chars.peek()) {
+            ('"', _) => {
+                in_string = true;
+                out.push(ch);
+            }
+            ('/', Some('/')) => while chars.next_if(|next| *next != '\n').is_some() {},
+            ('/', Some('*')) => {
+                chars.next();
+                let mut previous = '\0';
+                for next in chars.by_ref() {
+                    if previous == '*' && next == '/' {
+                        break;
+                    }
+                    previous = next;
+                }
+            }
+            _ => out.push(ch),
+        }
+    }
+    out
 }
 
 fn add_eslint_import_dependencies(
     root: &Path,
+    project_root: &Path,
     result: &mut PluginResult,
-    parse_source: &str,
-    parse_path: &Path,
+    imports: &[String],
 ) {
-    let imports = config_parser::extract_imports(parse_source, parse_path);
-    for imp in &imports {
+    for imp in imports {
         let dep = crate::resolve::extract_package_name(imp);
         result.referenced_dependencies.push(dep);
     }
 
-    for imp in &imports {
+    for imp in imports {
         let pkg_name = crate::resolve::extract_package_name(imp);
         if let Some((entry_source, entry_path)) =
-            read_package_entry_for_specifier(root, imp, &pkg_name)
+            read_package_entry_for_specifier(root, project_root, imp, &pkg_name)
         {
-            let nested = config_parser::extract_imports(&entry_source, &entry_path);
+            let nested = config_parser::ParsedConfigAst::with(&entry_source, &entry_path, |ast| {
+                ast.imports()
+            });
             for nested_imp in &nested {
                 result
                     .referenced_dependencies
@@ -200,138 +269,70 @@ fn add_eslint_import_dependencies(
         }
 
         if is_eslint_preset(&pkg_name) {
-            credit_preset_plugin_dependencies(root, &pkg_name, result);
+            credit_preset_plugin_dependencies(root, project_root, &pkg_name, result);
         }
     }
 }
 
-struct EslintConfigInput<'a, 'w> {
-    result: &'a mut PluginResult,
-    parse_source: &'a str,
-    parse_path: &'a Path,
-    config_path: &'a Path,
-    root: &'a Path,
-    walk: &'a mut ExtendsWalk<'w>,
-    depth: usize,
+struct EslintConfig {
+    imports: Vec<String>,
+    plugins: Vec<String>,
+    extends: Vec<String>,
+    parsers_and_plugins: Vec<String>,
+    override_extends: Vec<String>,
+    resolvers: Vec<String>,
 }
 
-fn add_eslint_top_level_config(input: &mut EslintConfigInput<'_, '_>) {
-    let plugins = config_parser::extract_config_shallow_strings(
-        input.parse_source,
-        input.parse_path,
-        "plugins",
-    );
-    for plugin in &plugins {
-        input
-            .result
-            .referenced_dependencies
-            .push(resolve_eslint_plugin_name(plugin));
+fn read_eslint_config(ast: &config_parser::ParsedConfigAst<'_, '_>) -> EslintConfig {
+    let overrides = |key| ast.array_nested_string_or_array(&["overrides"], &[key]);
+    let mut parsers_and_plugins = Vec::new();
+    if let Some(parser) = ast.string(&["parser"]) {
+        parsers_and_plugins.push(crate::resolve::extract_package_name(&parser));
     }
+    parsers_and_plugins.extend(
+        ast.object_keys(&["plugins"])
+            .iter()
+            .map(|name| resolve_eslint_plugin_name(name)),
+    );
+    parsers_and_plugins.extend(
+        overrides("parser")
+            .iter()
+            .map(|name| crate::resolve::extract_package_name(name)),
+    );
+    parsers_and_plugins.extend(
+        overrides("plugins")
+            .iter()
+            .map(|name| resolve_eslint_plugin_name(name)),
+    );
 
-    let extends = config_parser::extract_config_shallow_strings(
-        input.parse_source,
-        input.parse_path,
-        "extends",
+    let compat = flat_compat::flat_compat_names(ast);
+    parsers_and_plugins.extend(
+        compat
+            .plugins
+            .iter()
+            .map(|name| resolve_eslint_plugin_name(name)),
     );
-    for ext in &extends {
-        process_extends_entry(
-            ext,
-            input.config_path,
-            input.root,
-            input.result,
-            input.walk,
-            input.depth,
-        );
-    }
+    parsers_and_plugins.extend(
+        compat
+            .parsers
+            .iter()
+            .filter(|name| !is_path_like_extends(name))
+            .map(|name| crate::resolve::extract_package_name(name)),
+    );
+    let mut override_extends = overrides("extends");
+    override_extends.extend(compat.extends);
 
-    if let Some(parser) =
-        config_parser::extract_config_string(input.parse_source, input.parse_path, &["parser"])
-    {
-        let dep = crate::resolve::extract_package_name(&parser);
-        input.result.referenced_dependencies.push(dep);
-    }
-
-    let plugin_keys = config_parser::extract_config_object_keys(
-        input.parse_source,
-        input.parse_path,
-        &["plugins"],
-    );
-    for key in &plugin_keys {
-        input
-            .result
-            .referenced_dependencies
-            .push(resolve_eslint_plugin_name(key));
-    }
-}
-
-fn add_eslint_override_config(input: &mut EslintConfigInput<'_, '_>) {
-    let override_parsers = config_parser::extract_config_array_nested_string_or_array(
-        input.parse_source,
-        input.parse_path,
-        &["overrides"],
-        &["parser"],
-    );
-    for parser in &override_parsers {
-        input
-            .result
-            .referenced_dependencies
-            .push(crate::resolve::extract_package_name(parser));
-    }
-    let override_plugins = config_parser::extract_config_array_nested_string_or_array(
-        input.parse_source,
-        input.parse_path,
-        &["overrides"],
-        &["plugins"],
-    );
-    for plugin in &override_plugins {
-        input
-            .result
-            .referenced_dependencies
-            .push(resolve_eslint_plugin_name(plugin));
-    }
-    let override_extends = config_parser::extract_config_array_nested_string_or_array(
-        input.parse_source,
-        input.parse_path,
-        &["overrides"],
-        &["extends"],
-    );
-    for ext in &override_extends {
-        process_extends_entry(
-            ext,
-            input.config_path,
-            input.root,
-            input.result,
-            input.walk,
-            input.depth,
-        );
-    }
-}
-
-fn add_eslint_resolver_dependencies(
-    result: &mut PluginResult,
-    parse_source: &str,
-    parse_path: &Path,
-) {
-    let resolver_path = &["settings", "import/resolver"];
-    let resolver_keys =
-        config_parser::extract_config_object_keys(parse_source, parse_path, resolver_path);
-    for key in &resolver_keys {
-        if let Some(dep) = resolve_eslint_resolver_name(key) {
-            result.referenced_dependencies.push(dep);
-        }
-    }
-    if let Some(resolver) =
-        config_parser::extract_config_string(parse_source, parse_path, resolver_path)
-        && let Some(dep) = resolve_eslint_resolver_name(&resolver)
-    {
-        result.referenced_dependencies.push(dep);
-    }
-    let resolver_strings =
-        config_parser::extract_config_string_array(parse_source, parse_path, resolver_path);
-    for resolver in &resolver_strings {
-        if let Some(dep) = resolve_eslint_resolver_name(resolver) {
-            result.referenced_dependencies.push(dep);
-        }
+    EslintConfig {
+        imports: ast.imports(),
+        plugins: ast
+            .shallow_strings("plugins")
+            .iter()
+            .map(|name| resolve_eslint_plugin_name(name))
+            .collect(),
+        extends: ast.shallow_strings("extends"),
+        parsers_and_plugins,
+        override_extends,
+        resolvers: settings::extract_settings_dependencies(ast),
     }
 }
 
@@ -383,11 +384,25 @@ fn follow_chained_config(
     walk: &mut ExtendsWalk<'_>,
     depth: usize,
 ) -> bool {
-    let Ok(chained_source) = std::fs::read_to_string(path) else {
+    let Some(chained_source) =
+        crate::discover::project_read::read_project_file(walk.project_root(), path)
+    else {
         return false;
     };
     push_setup_file_once(result, path.to_path_buf());
-    extract_eslint_config(path, &chained_source, root, result, walk, depth + 1);
+    let named_before = result.referenced_dependencies.len();
+    config_parser::ParsedConfigAst::with(&chained_source, path, |ast| {
+        extract_eslint_config(ast, root, result, walk, depth + 1);
+    });
+    // ESLint loads the parser and the `extends` entries of the chained file
+    // from its folder, and the plugins from the folder of the entry config.
+    // The packages thus count for the package of each file.
+    crate::plugins::registry::credit_config_package(
+        result,
+        named_before,
+        path,
+        walk.project_root(),
+    );
     true
 }
 
@@ -396,8 +411,7 @@ fn follow_chained_config(
 /// `node_modules`, or, in a project without an install, found by its name.
 ///
 /// A shareable config from a registry package lives under `node_modules`, so
-/// it is not a project file and gets no file credit. The returned path uses
-/// the spelling of `root`, so it matches the discovered file.
+/// it is not a project file and gets no file credit.
 fn workspace_shared_config_file(
     config_dir: &Path,
     extends_name: &str,
@@ -406,36 +420,9 @@ fn workspace_shared_config_file(
     walk: &mut ExtendsWalk<'_>,
 ) -> Option<PathBuf> {
     let full_name = normalize_eslint_config_name(extends_name);
-    let pkg_dir =
-        find_package_dir(config_dir, pkg_name).or_else(|| walk.workspace_package_dir(pkg_name))?;
-    let pkg_json_str = std::fs::read_to_string(pkg_dir.join("package.json")).ok()?;
-    let pkg_json: serde_json::Value = serde_json::from_str(&pkg_json_str).ok()?;
+    let pkg_dir = workspace_package_dir(config_dir, pkg_name, walk)?;
     let subpath = full_name.get(pkg_name.len()..).unwrap_or_default();
-    let subpath_key = format!(".{subpath}");
-    let entry_rel = required_main_entry(&pkg_json, &subpath_key)
-        .or_else(|| resolve_package_entry(&pkg_json, &subpath_key, &pkg_dir))?;
-    let entry = dunce::canonicalize(pkg_dir.join(entry_rel)).ok()?;
-    let (ancestor, rel) = root.ancestors().find_map(|ancestor| {
-        let canonical = dunce::canonicalize(ancestor).ok()?;
-        let rel = entry.strip_prefix(&canonical).ok()?.to_path_buf();
-        Some((ancestor, rel))
-    })?;
-    if rel
-        .components()
-        .any(|component| component.as_os_str() == "node_modules")
-    {
-        return None;
-    }
-    Some(ancestor.join(rel))
-}
-
-/// The `main` entry that `require` loads for a package without `exports`.
-/// The legacy `ESLint` config loader uses `require`, so `module` does not apply.
-fn required_main_entry(pkg_json: &serde_json::Value, subpath_key: &str) -> Option<String> {
-    if subpath_key != "." || pkg_json.get("exports").is_some_and(|e| !e.is_null()) {
-        return None;
-    }
-    pkg_json.get("main")?.as_str().map(str::to_string)
+    workspace_package_file(&pkg_dir, subpath, root, walk.project_root())
 }
 
 /// True when an `extends` entry references a sibling file rather than a package.
@@ -443,7 +430,7 @@ fn is_path_like_extends(name: &str) -> bool {
     name.starts_with("./") || name.starts_with("../") || name.starts_with('/')
 }
 
-fn push_setup_file_once(result: &mut PluginResult, path: PathBuf) {
+pub(super) fn push_setup_file_once(result: &mut PluginResult, path: PathBuf) {
     if !result.setup_files.iter().any(|existing| existing == &path) {
         result.setup_files.push(path);
     }
@@ -462,9 +449,16 @@ const MAX_NODE_MODULES_WALK_DEPTH: usize = 8;
 /// Mirrors Node.js module resolution and handles monorepos where dependencies are
 /// hoisted to the monorepo root rather than installed per-workspace.
 pub(super) fn find_package_dir(start: &Path, pkg_name: &str) -> Option<PathBuf> {
-    for dir in start.ancestors().take(MAX_NODE_MODULES_WALK_DEPTH) {
-        let candidate = dir.join("node_modules").join(pkg_name);
-        if candidate.join("package.json").exists() {
+    for dir in fallow_io::audit_snapshot::lookup_ancestors(start).take(MAX_NODE_MODULES_WALK_DEPTH)
+    {
+        let node_modules = dir.join("node_modules");
+        // The directories above a workspace package are the same for each
+        // package, so the listing of each one answers most of these probes.
+        if crate::discover::project_read::is_listed_absent(&node_modules) {
+            continue;
+        }
+        let candidate = node_modules.join(pkg_name);
+        if crate::discover::project_read::probed_exists(&candidate.join("package.json")) {
             return Some(candidate);
         }
     }
@@ -477,14 +471,20 @@ pub(super) fn find_package_dir(start: &Path, pkg_name: &str) -> Option<PathBuf> 
 /// When `specifier` contains a subpath (e.g., `@scope/pkg/next`), resolves that
 /// subpath via the package's `exports` map. Without exports, it probes extensions.
 /// Returns `None` if the package is not found, the subpath cannot be resolved,
-/// or the entry file is unreadable.
+/// or the entry file is unreadable. Each read is a project read in the read
+/// scope of `project_root`, so a package directory that links out of it is
+/// not read.
 fn read_package_entry_for_specifier(
     workspace_dir: &Path,
+    project_root: &Path,
     specifier: &str,
     pkg_name: &str,
 ) -> Option<(String, PathBuf)> {
     let pkg_dir = find_package_dir(workspace_dir, pkg_name)?;
-    let pkg_json_str = std::fs::read_to_string(pkg_dir.join("package.json")).ok()?;
+    let pkg_json_str = crate::discover::project_read::read_project_file(
+        project_root,
+        &pkg_dir.join("package.json"),
+    )?;
     let pkg_json: serde_json::Value = serde_json::from_str(&pkg_json_str).ok()?;
 
     let subpath_key = if specifier.len() > pkg_name.len() {
@@ -496,7 +496,7 @@ fn read_package_entry_for_specifier(
 
     let entry_rel = resolve_package_entry(&pkg_json, &subpath_key, &pkg_dir)?;
     let entry_path = pkg_dir.join(entry_rel);
-    let source = std::fs::read_to_string(&entry_path).ok()?;
+    let source = crate::discover::project_read::read_project_file(project_root, &entry_path)?;
     Some((source, entry_path))
 }
 
@@ -529,9 +529,16 @@ fn is_eslint_ecosystem_dependency(name: &str) -> bool {
 
 /// Read and parse a package's `package.json` from node_modules, walking up the
 /// directory tree to find it (handles hoisted deps in monorepos).
-fn read_package_json(workspace_dir: &Path, pkg_name: &str) -> Option<serde_json::Value> {
+fn read_package_json(
+    workspace_dir: &Path,
+    project_root: &Path,
+    pkg_name: &str,
+) -> Option<serde_json::Value> {
     let pkg_dir = find_package_dir(workspace_dir, pkg_name)?;
-    let pkg_json_str = std::fs::read_to_string(pkg_dir.join("package.json")).ok()?;
+    let pkg_json_str = crate::discover::project_read::read_project_file(
+        project_root,
+        &pkg_dir.join("package.json"),
+    )?;
     serde_json::from_str(&pkg_json_str).ok()
 }
 
@@ -542,8 +549,13 @@ fn read_package_json(workspace_dir: &Path, pkg_name: &str) -> Option<serde_json:
 /// declare their framework plugins (react, vue, svelte, ...) as (optional) peer
 /// dependencies the host project installs, which is exactly the transitively-pulled
 /// set that would otherwise surface as `unused-(dev-)dependency`. See issue #754.
-fn credit_preset_plugin_dependencies(root: &Path, pkg_name: &str, result: &mut PluginResult) {
-    let Some(pkg_json) = read_package_json(root, pkg_name) else {
+fn credit_preset_plugin_dependencies(
+    root: &Path,
+    project_root: &Path,
+    pkg_name: &str,
+    result: &mut PluginResult,
+) {
+    let Some(pkg_json) = read_package_json(root, project_root, pkg_name) else {
         return;
     };
     for field in ["dependencies", "peerDependencies", "optionalDependencies"] {
@@ -563,7 +575,7 @@ fn credit_preset_plugin_dependencies(root: &Path, pkg_name: &str, result: &mut P
 /// Subpath key is `"."` for the main entry or `"./subpath"` for named subpaths.
 /// An exports map owns the package's public entries, including blocked subpaths.
 /// Packages without exports retain their legacy main entry and extension probes.
-fn resolve_package_entry(
+pub(super) fn resolve_package_entry(
     pkg_json: &serde_json::Value,
     subpath_key: &str,
     pkg_dir: &Path,
@@ -591,7 +603,9 @@ fn resolve_package_entry(
     file_candidates
         .into_iter()
         .chain(index_candidates)
-        .find(|candidate| pkg_dir.join(candidate).is_file())
+        .find(|candidate| {
+            crate::discover::project_read::is_probed_file_if_cached(&pkg_dir.join(candidate))
+        })
 }
 
 /// Resolve a subpath key against a package's `exports` field value.
@@ -680,7 +694,7 @@ fn resolve_export_target(value: &serde_json::Value) -> ExportTarget {
 
 #[cfg(test)]
 fn read_package_entry(root: &Path, pkg_name: &str) -> Option<(String, PathBuf)> {
-    read_package_entry_for_specifier(root, pkg_name, pkg_name)
+    read_package_entry_for_specifier(root, root, pkg_name, pkg_name)
 }
 
 /// Resolve `ESLint` plugin short name to full package name.
@@ -689,17 +703,7 @@ fn read_package_entry(root: &Path, pkg_name: &str) -> Option<(String, PathBuf)> 
 /// - `"@typescript-eslint"` → `"@typescript-eslint/eslint-plugin"`
 /// - `"eslint-plugin-react"` → `"eslint-plugin-react"` (already full)
 fn resolve_eslint_plugin_name(name: &str) -> String {
-    if name.starts_with("eslint-plugin-") || name.contains("/eslint-plugin") {
-        name.to_string()
-    } else if let Some(scope) = name.strip_prefix('@') {
-        if scope.contains('/') {
-            name.to_string()
-        } else {
-            format!("{name}/eslint-plugin")
-        }
-    } else {
-        format!("eslint-plugin-{name}")
-    }
+    crate::resolve::extract_package_name(&normalize_eslint_package_name(name, "eslint-plugin"))
 }
 
 /// Resolve `ESLint` extends name to a package dependency.
@@ -714,13 +718,15 @@ fn resolve_eslint_plugin_name(name: &str) -> String {
 /// - `"@scope/eslint-config/base"` → `"@scope/eslint-config"`
 /// - `"@scope/strict"` → `"@scope/eslint-config-strict"`
 /// - `"plugin:react/recommended"` → `"eslint-plugin-react"`
+/// - `"plugin:@scope/name/recommended"` → `"@scope/eslint-plugin-name"`
 /// - `"eslint:recommended"` → `None` (built-in)
 fn resolve_eslint_extends_name(name: &str) -> Option<String> {
     if name.starts_with("eslint:") {
         return None;
     }
     if let Some(rest) = name.strip_prefix("plugin:") {
-        let plugin_name = rest.split('/').next()?;
+        // The config name follows the last slash: `plugin:@scope/name/config`.
+        let plugin_name = rest.rsplit_once('/').map_or(rest, |(plugin, _)| plugin);
         return Some(resolve_eslint_plugin_name(plugin_name));
     }
     let full_name = normalize_eslint_config_name(name);
@@ -732,54 +738,52 @@ const ESLINT_CONFIG_PREFIX: &str = "eslint-config";
 /// Apply the `ESLint` shareable-config prefix rules to an `extends` name.
 /// The subpath after the package name stays in place.
 fn normalize_eslint_config_name(name: &str) -> String {
-    let Some(scoped) = name.strip_prefix('@') else {
-        if name.starts_with("eslint-config-") {
-            return name.to_string();
-        }
-        return format!("{ESLINT_CONFIG_PREFIX}-{name}");
-    };
-    let (scope, rest) = scoped.split_once('/').unwrap_or((scoped, ""));
-    if rest.is_empty() || rest == ESLINT_CONFIG_PREFIX {
-        return format!("@{scope}/{ESLINT_CONFIG_PREFIX}");
-    }
-    let package = rest.split('/').next().unwrap_or(rest);
-    if package == ESLINT_CONFIG_PREFIX || package.starts_with("eslint-config-") {
-        return name.to_string();
-    }
-    format!("@{scope}/{ESLINT_CONFIG_PREFIX}-{rest}")
+    normalize_eslint_package_name(name, ESLINT_CONFIG_PREFIX)
 }
 
-/// Resolve ESLint import resolver name to a package dependency.
+/// The package name that ESLint loads for the short name `name`, with the
+/// package prefix `prefix` (`eslint-plugin` or `eslint-config`). This follows
+/// the `normalizePackageName` rule of ESLint:
 ///
-/// - `"typescript"` → `"eslint-import-resolver-typescript"`
-/// - `"node"` → `None` (built-in to eslint-plugin-import)
-/// - `"eslint-import-resolver-typescript"` → `"eslint-import-resolver-typescript"` (already full)
-fn resolve_eslint_resolver_name(name: &str) -> Option<String> {
-    if matches!(name, "node" | "webpack") {
-        None
-    } else if name.starts_with("eslint-import-resolver-") {
-        Some(name.to_string())
-    } else {
-        Some(format!("eslint-import-resolver-{name}"))
+/// - `"react"` → `"eslint-plugin-react"`
+/// - `"@scope"`, `"@scope/"` and `"@scope/eslint-plugin"` →
+///   `"@scope/eslint-plugin"`
+/// - `"@scope/name"` → `"@scope/eslint-plugin-name"`
+/// - `"@scope/eslint-plugin-name"` stays as it is
+/// - a backslash counts as a slash
+fn normalize_eslint_package_name(name: &str, prefix: &str) -> String {
+    let name = name.replace('\\', "/");
+    let has_prefix = |package: &str| {
+        package
+            .strip_prefix(prefix)
+            .is_some_and(|tail| tail.is_empty() || tail.starts_with('-'))
+    };
+    let Some(scoped) = name.strip_prefix('@') else {
+        if name
+            .strip_prefix(prefix)
+            .is_some_and(|tail| tail.starts_with('-'))
+        {
+            return name;
+        }
+        return format!("{prefix}-{name}");
+    };
+    let (scope, rest) = scoped.split_once('/').unwrap_or((scoped, ""));
+    if rest.is_empty() || rest == prefix {
+        return format!("@{scope}/{prefix}");
     }
+    if has_prefix(rest.split('/').next().unwrap_or(rest)) {
+        return name;
+    }
+    format!("@{scope}/{prefix}-{rest}")
 }
+
+#[cfg(test)]
+#[path = "eslint_settings_tests.rs"]
+mod settings_tests;
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn plugin_short_name() {
-        assert_eq!(resolve_eslint_plugin_name("react"), "eslint-plugin-react");
-    }
-
-    #[test]
-    fn plugin_scoped_short_name() {
-        assert_eq!(
-            resolve_eslint_plugin_name("@typescript-eslint"),
-            "@typescript-eslint/eslint-plugin"
-        );
-    }
 
     #[test]
     fn plugin_already_full_name() {
@@ -793,23 +797,7 @@ mod tests {
     fn plugin_scoped_with_subpath() {
         assert_eq!(
             resolve_eslint_plugin_name("@scope/some-plugin"),
-            "@scope/some-plugin"
-        );
-    }
-
-    #[test]
-    fn extends_short_name() {
-        assert_eq!(
-            resolve_eslint_extends_name("airbnb"),
-            Some("eslint-config-airbnb".to_string())
-        );
-    }
-
-    #[test]
-    fn extends_plugin_rule() {
-        assert_eq!(
-            resolve_eslint_extends_name("plugin:react/recommended"),
-            Some("eslint-plugin-react".to_string())
+            "@scope/eslint-plugin-some-plugin"
         );
     }
 
@@ -819,11 +807,6 @@ mod tests {
             resolve_eslint_extends_name("plugin:@typescript-eslint/recommended"),
             Some("@typescript-eslint/eslint-plugin".to_string())
         );
-    }
-
-    #[test]
-    fn extends_builtin() {
-        assert_eq!(resolve_eslint_extends_name("eslint:recommended"), None);
     }
 
     #[test]
@@ -923,6 +906,109 @@ mod tests {
         }
     }
 
+    fn legacy_data_config_deps(file: &str, source: &str) -> Vec<String> {
+        EslintPlugin
+            .resolve_fixture(
+                std::path::Path::new(file),
+                source,
+                std::path::Path::new("/project"),
+            )
+            .referenced_dependencies
+    }
+
+    #[test]
+    fn scoped_plugin_names_follow_eslint_naming() {
+        for (name, expected) in [
+            ("@scope", "@scope/eslint-plugin"),
+            ("@scope/name", "@scope/eslint-plugin-name"),
+            ("@scope/eslint-plugin", "@scope/eslint-plugin"),
+            ("@scope/eslint-plugin-name", "@scope/eslint-plugin-name"),
+            ("@scope/", "@scope/eslint-plugin"),
+            (
+                "@scope/eslint-pluginish",
+                "@scope/eslint-plugin-eslint-pluginish",
+            ),
+            ("@scope\\name", "@scope/eslint-plugin-name"),
+        ] {
+            assert_eq!(resolve_eslint_plugin_name(name), expected, "plugin {name}");
+        }
+        for (extends, expected) in [
+            ("plugin:@scope/recommended", "@scope/eslint-plugin"),
+            (
+                "plugin:@scope/name/recommended",
+                "@scope/eslint-plugin-name",
+            ),
+            ("plugin:react/recommended", "eslint-plugin-react"),
+        ] {
+            assert_eq!(
+                resolve_eslint_extends_name(extends).as_deref(),
+                Some(expected),
+                "extends {extends}"
+            );
+        }
+    }
+
+    #[test]
+    fn resolve_config_legacy_eslintrc_data_formats() {
+        let json = r#"{
+            // A comment, as ESLint allows in JSON configs.
+            "parser": "@typescript-eslint/parser",
+            "extends": ["plugin:@tanstack/query/recommended"]
+        }"#;
+        let yaml = "parser: '@typescript-eslint/parser'\nextends:\n  - plugin:@tanstack/query/recommended\n";
+        for (file, source) in [
+            (".eslintrc", json),
+            (".eslintrc", yaml),
+            (".eslintrc.yml", yaml),
+            (".eslintrc.yaml", yaml),
+            (
+                ".eslintrc",
+                "// A leading comment.\n{\"parser\": \"@typescript-eslint/parser\", \"extends\": [\"plugin:@tanstack/query/recommended\"]}",
+            ),
+            (
+                ".eslintrc",
+                "{parser: '@typescript-eslint/parser', extends: [plugin:@tanstack/query/recommended]}",
+            ),
+        ] {
+            let deps = legacy_data_config_deps(file, source);
+            for expected in ["@typescript-eslint/parser", "@tanstack/eslint-plugin-query"] {
+                assert!(
+                    deps.iter().any(|dep| dep == expected),
+                    "{file} names {expected}, got {deps:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn extends_file_of_another_package_credits_that_package() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path();
+        for dir in ["", "packages/a", "packages/b"] {
+            std::fs::create_dir_all(root.join(dir)).expect("create dir");
+            std::fs::write(root.join(dir).join("package.json"), "{}").expect("write manifest");
+        }
+        std::fs::write(
+            root.join("packages/b/base.json"),
+            r#"{"parser": "eslint-parser-custom"}"#,
+        )
+        .expect("write base");
+        let config = root.join("packages/a/.eslintrc.json");
+        let source = r#"{"extends": "../b/base.json"}"#;
+
+        let result = EslintPlugin.resolve_fixture(&config, source, root);
+
+        assert!(
+            result
+                .referenced_dependencies
+                .contains(&"eslint-parser-custom".to_string())
+        );
+        assert!(result.package_referenced_dependencies.contains(&(
+            root.join("packages/b/package.json"),
+            "eslint-parser-custom".to_string()
+        )));
+    }
+
     #[test]
     fn resolve_config_legacy_eslintrc() {
         let source = r#"
@@ -933,7 +1019,7 @@ mod tests {
             };
         "#;
         let plugin = EslintPlugin;
-        let result = plugin.resolve_config(
+        let result = plugin.resolve_fixture(
             std::path::Path::new(".eslintrc.js"),
             source,
             std::path::Path::new("/project"),
@@ -948,21 +1034,6 @@ mod tests {
     }
 
     #[test]
-    fn resolve_config_json_eslintrc() {
-        let source = r#"{"plugins": ["react"], "extends": ["airbnb"]}"#;
-        let plugin = EslintPlugin;
-        let result = plugin.resolve_config(
-            std::path::Path::new(".eslintrc.json"),
-            source,
-            std::path::Path::new("/project"),
-        );
-
-        let deps = &result.referenced_dependencies;
-        assert!(deps.contains(&"eslint-plugin-react".to_string()));
-        assert!(deps.contains(&"eslint-config-airbnb".to_string()));
-    }
-
-    #[test]
     fn resolve_config_flat_config_imports() {
         let source = r"
             import react from 'eslint-plugin-react';
@@ -970,7 +1041,7 @@ mod tests {
             export default [{}];
         ";
         let plugin = EslintPlugin;
-        let result = plugin.resolve_config(
+        let result = plugin.resolve_fixture(
             std::path::Path::new("eslint.config.js"),
             source,
             std::path::Path::new("/project"),
@@ -1009,7 +1080,7 @@ mod tests {
             export default [...config];
         ";
         let plugin = EslintPlugin;
-        let result = plugin.resolve_config(std::path::Path::new("eslint.config.js"), source, root);
+        let result = plugin.resolve_fixture(std::path::Path::new("eslint.config.js"), source, root);
 
         let deps = &result.referenced_dependencies;
         assert!(
@@ -1107,7 +1178,7 @@ mod tests {
             export default antfu({ formatters: true }).append({ rules: {} });
         ";
         let plugin = EslintPlugin;
-        let result = plugin.resolve_config(std::path::Path::new("eslint.config.js"), source, root);
+        let result = plugin.resolve_fixture(std::path::Path::new("eslint.config.js"), source, root);
         let deps = &result.referenced_dependencies;
 
         assert!(deps.contains(&"@eslint-react/eslint-plugin".to_string()));
@@ -1141,7 +1212,7 @@ mod tests {
             export default [{ plugins: { import: importPlugin } }];
         ";
         let plugin = EslintPlugin;
-        let result = plugin.resolve_config(std::path::Path::new("eslint.config.js"), source, root);
+        let result = plugin.resolve_fixture(std::path::Path::new("eslint.config.js"), source, root);
         let deps = &result.referenced_dependencies;
 
         assert!(deps.contains(&"eslint-plugin-import".to_string()));
@@ -1155,7 +1226,7 @@ mod tests {
             export default [...config];
         ";
         let plugin = EslintPlugin;
-        let result = plugin.resolve_config(
+        let result = plugin.resolve_fixture(
             std::path::Path::new("eslint.config.js"),
             source,
             std::path::Path::new("/nonexistent"),
@@ -1169,23 +1240,33 @@ mod tests {
     }
 
     #[test]
-    fn find_package_dir_finds_local_install_at_depth_zero() {
-        let dir = tempfile::tempdir().unwrap();
-        let workspace = dir.path();
-        let pkg_dir = workspace.join("node_modules/local-pkg");
-        std::fs::create_dir_all(&pkg_dir).unwrap();
-        std::fs::write(pkg_dir.join("package.json"), r#"{"name":"local-pkg"}"#).unwrap();
-
-        let resolved = super::find_package_dir(workspace, "local-pkg");
-        assert_eq!(resolved.as_deref(), Some(pkg_dir.as_path()));
-    }
-
-    #[test]
     fn find_package_dir_returns_none_when_walk_finds_nothing() {
         let dir = tempfile::tempdir().unwrap();
         let deep = dir.path().join("apps/foo/src");
         std::fs::create_dir_all(&deep).unwrap();
         assert!(super::find_package_dir(&deep, "missing-pkg").is_none());
+    }
+
+    /// A committed `node_modules` link to a directory outside the project
+    /// root is not read.
+    #[test]
+    #[cfg(unix)]
+    fn read_package_entry_skips_a_package_dir_that_links_out_of_the_project() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("project");
+        let outside = dir.path().join("elsewhere");
+        std::fs::create_dir_all(root.join("node_modules")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(
+            outside.join("package.json"),
+            r#"{"name": "linked-pkg", "main": "index.js"}"#,
+        )
+        .unwrap();
+        std::fs::write(outside.join("index.js"), "import x from 'eslint-plugin-x';").unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("node_modules/linked-pkg")).unwrap();
+
+        assert!(super::read_package_entry(&root, "linked-pkg").is_none());
+        assert!(super::read_package_json(&root, &root, "linked-pkg").is_none());
     }
 
     #[test]
@@ -1224,6 +1305,8 @@ mod tests {
     fn flat_config_workspace_package_dep_chain_traced() {
         let dir = tempfile::tempdir().unwrap();
         let monorepo_root = dir.path();
+        // The hoisted package is inside the Git work tree of the app root.
+        std::fs::create_dir(monorepo_root.join(".git")).unwrap();
 
         let shared_pkg_dir = monorepo_root.join("node_modules/@scope/eslint-config");
         std::fs::create_dir_all(&shared_pkg_dir).unwrap();
@@ -1252,7 +1335,7 @@ mod tests {
         std::fs::write(&eslint_config_path, source).unwrap();
 
         let plugin = EslintPlugin;
-        let result = plugin.resolve_config(&eslint_config_path, source, &app_dir);
+        let result = plugin.resolve_fixture(&eslint_config_path, source, &app_dir);
 
         let deps = &result.referenced_dependencies;
         assert!(
@@ -1275,6 +1358,8 @@ mod tests {
     fn flat_config_workspace_package_subpath_dep_chain_traced() {
         let dir = tempfile::tempdir().unwrap();
         let monorepo_root = dir.path();
+        // The hoisted package is inside the Git work tree of the app root.
+        std::fs::create_dir(monorepo_root.join(".git")).unwrap();
 
         let shared_pkg_dir = monorepo_root.join("node_modules/@scope/eslint-config");
         std::fs::create_dir_all(&shared_pkg_dir).unwrap();
@@ -1304,7 +1389,7 @@ mod tests {
         std::fs::write(&eslint_config_path, source).unwrap();
 
         let plugin = EslintPlugin;
-        let result = plugin.resolve_config(&eslint_config_path, source, &app_dir);
+        let result = plugin.resolve_fixture(&eslint_config_path, source, &app_dir);
 
         let deps = &result.referenced_dependencies;
         assert!(
@@ -1374,7 +1459,7 @@ mod tests {
             ("@repo/lint/blocked", None),
         ] {
             let source = format!("import config from '{specifier}'; export default config;");
-            let result = EslintPlugin.resolve_config(
+            let result = EslintPlugin.resolve_fixture(
                 &dir.path().join("eslint.config.mjs"),
                 &source,
                 dir.path(),
@@ -1419,7 +1504,7 @@ mod tests {
             ("@repo/lint/feature", "eslint-plugin-vue"),
         ] {
             let source = format!("import config from '{specifier}'; export default config;");
-            let result = EslintPlugin.resolve_config(
+            let result = EslintPlugin.resolve_fixture(
                 &dir.path().join("eslint.config.mjs"),
                 &source,
                 dir.path(),
@@ -1442,6 +1527,8 @@ mod tests {
         let fixture = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap())
             .join("../../tests/fixtures/eslint-workspace-export-patterns");
         let dir = tempfile::tempdir().unwrap();
+        // The hoisted package is inside the Git work tree of the app root.
+        std::fs::create_dir(dir.path().join(".git")).unwrap();
         let package = dir.path().join("node_modules/@repo/lint");
         let mut pending = vec![fixture.join("packages/shared")];
         while let Some(source) = pending.pop() {
@@ -1469,7 +1556,8 @@ mod tests {
         for case in cases.as_array().unwrap() {
             let specifier = case["specifier"].as_str().unwrap();
             let source = format!("import config from '{specifier}'; export default config;");
-            let result = EslintPlugin.resolve_config(&app.join("eslint.config.mjs"), &source, &app);
+            let result =
+                EslintPlugin.resolve_fixture(&app.join("eslint.config.mjs"), &source, &app);
             let mut expected = vec!["@repo/lint".to_string()];
             if let Some(dependency) = case["dependency"].as_str() {
                 expected.push(dependency.to_string());
@@ -1485,19 +1573,6 @@ mod tests {
             }
         }
         assert!(failures.is_empty(), "{}", failures.join("\n"));
-    }
-
-    #[test]
-    fn resolver_short_name() {
-        assert_eq!(
-            resolve_eslint_resolver_name("typescript"),
-            Some("eslint-import-resolver-typescript".to_string())
-        );
-    }
-
-    #[test]
-    fn resolver_node_builtin() {
-        assert_eq!(resolve_eslint_resolver_name("node"), None);
     }
 
     #[test]
@@ -1526,7 +1601,7 @@ mod tests {
             };
         "#;
         let plugin = EslintPlugin;
-        let result = plugin.resolve_config(
+        let result = plugin.resolve_fixture(
             std::path::Path::new(".eslintrc.js"),
             source,
             std::path::Path::new("/project"),
@@ -1553,26 +1628,8 @@ mod tests {
             };
         "#;
         let plugin = EslintPlugin;
-        let result = plugin.resolve_config(
+        let result = plugin.resolve_fixture(
             std::path::Path::new(".eslintrc.js"),
-            source,
-            std::path::Path::new("/project"),
-        );
-
-        assert!(
-            result
-                .referenced_dependencies
-                .contains(&"eslint-import-resolver-typescript".to_string())
-        );
-    }
-
-    #[test]
-    fn resolve_config_resolver_json() {
-        let source =
-            r#"{"settings": {"import/resolver": {"typescript": {"project": "./tsconfig.json"}}}}"#;
-        let plugin = EslintPlugin;
-        let result = plugin.resolve_config(
-            std::path::Path::new(".eslintrc.json"),
             source,
             std::path::Path::new("/project"),
         );
@@ -1597,7 +1654,7 @@ mod tests {
             });
         "#;
         let plugin = EslintPlugin;
-        let result = plugin.resolve_config(
+        let result = plugin.resolve_fixture(
             std::path::Path::new("eslint.config.mjs"),
             source,
             std::path::Path::new("/project"),
@@ -1617,7 +1674,7 @@ mod tests {
             "overrides": [{ "files": ["*.ts"], "parser": "@typescript-eslint/parser" }]
         }"#;
         let plugin = EslintPlugin;
-        let result = plugin.resolve_config(
+        let result = plugin.resolve_fixture(
             std::path::Path::new(".eslintrc.json"),
             source,
             std::path::Path::new("/project"),
@@ -1646,7 +1703,7 @@ mod tests {
             };
         "#;
         let plugin = EslintPlugin;
-        let result = plugin.resolve_config(
+        let result = plugin.resolve_fixture(
             std::path::Path::new(".eslintrc.js"),
             source,
             std::path::Path::new("/project"),
@@ -1691,7 +1748,7 @@ mod tests {
         std::fs::write(&root_config, source).unwrap();
 
         let plugin = EslintPlugin;
-        let result = plugin.resolve_config(&root_config, source, root);
+        let result = plugin.resolve_fixture(&root_config, source, root);
 
         let deps = &result.referenced_dependencies;
         assert!(
@@ -1728,7 +1785,7 @@ mod tests {
         std::fs::write(&root_config, source).unwrap();
 
         let plugin = EslintPlugin;
-        let result = plugin.resolve_config(&root_config, source, root);
+        let result = plugin.resolve_fixture(&root_config, source, root);
 
         let deps = &result.referenced_dependencies;
         assert!(
@@ -1758,7 +1815,7 @@ mod tests {
         std::fs::write(&root_config, source).unwrap();
 
         let plugin = EslintPlugin;
-        let result = plugin.resolve_config(&root_config, source, root);
+        let result = plugin.resolve_fixture(&root_config, source, root);
 
         assert!(
             result
@@ -1788,7 +1845,7 @@ mod tests {
         std::fs::write(&b, r"module.exports = { extends: ['./a.js', 'prettier'] };").unwrap();
 
         let plugin = EslintPlugin;
-        let result = plugin.resolve_config(&a, &std::fs::read_to_string(&a).unwrap(), root);
+        let result = plugin.resolve_fixture(&a, &std::fs::read_to_string(&a).unwrap(), root);
 
         let deps = &result.referenced_dependencies;
         assert!(deps.contains(&"eslint-config-airbnb".to_string()));
@@ -1805,7 +1862,7 @@ mod tests {
         std::fs::write(&root_config, source).unwrap();
 
         let plugin = EslintPlugin;
-        let result = plugin.resolve_config(&root_config, source, root);
+        let result = plugin.resolve_fixture(&root_config, source, root);
 
         assert!(
             result

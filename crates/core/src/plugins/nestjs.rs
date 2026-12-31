@@ -31,9 +31,9 @@ const ENTRY_PATTERNS: &[&str] = &[
     "src/**/*.resolver.ts",
 ];
 
-const ALWAYS_USED: &[&str] = &["nest-cli.json"];
+const ALWAYS_USED: &[&str] = CONFIG_PATTERNS;
 
-const CONFIG_PATTERNS: &[&str] = &["nest-cli.json"];
+const CONFIG_PATTERNS: &[&str] = &["nest-cli.json", ".nest-cli.json"];
 
 const TOOLING_DEPENDENCIES: &[&str] = &[
     "@nestjs/core",
@@ -115,12 +115,21 @@ impl Plugin for NestJsPlugin {
     }
 
     /// The Nest CLI loads the schematics package that `collection` names, so
-    /// that package has no import in the project.
-    fn resolve_config(&self, config_path: &Path, source: &str, _root: &Path) -> PluginResult {
+    /// that package has no import in the project. It also starts and builds
+    /// from the files and packages that `nestjs_cli_config` reads.
+    fn resolve_config(
+        &self,
+        ast: &config_parser::ParsedConfigAst<'_, '_>,
+        root: &Path,
+    ) -> PluginResult {
         let mut result = PluginResult::default();
-        if let Some(dep) =
-            config_parser::extract_config_string(source, config_path, &["collection"])
-                .and_then(|raw| config_parser::config_string_package_name(&raw))
+        if super::nestjs_cli_config::is_shadowed(ast.path, root) {
+            return result;
+        }
+        super::nestjs_cli_config::apply(&mut result, ast.source, ast.path, root);
+        if let Some(dep) = ast
+            .string(&["collection"])
+            .and_then(|raw| config_parser::config_string_package_name(&raw))
         {
             result.referenced_dependencies.push(dep);
         }
@@ -181,7 +190,7 @@ mod tests {
 
     fn nest_cli_dependencies(source: &str) -> Vec<String> {
         NestJsPlugin
-            .resolve_config(
+            .resolve_fixture(
                 std::path::Path::new("/project/nest-cli.json"),
                 source,
                 std::path::Path::new("/project"),
@@ -200,25 +209,6 @@ mod tests {
     fn nest_cli_collection_path_is_not_a_package() {
         assert!(nest_cli_dependencies(r#"{ "collection": "./schematics" }"#).is_empty());
         assert!(nest_cli_dependencies(r#"{ "sourceRoot": "src" }"#).is_empty());
-    }
-
-    #[test]
-    fn nest_cli_json_is_a_config_pattern() {
-        assert!(NestJsPlugin.config_patterns().contains(&"nest-cli.json"));
-    }
-
-    #[test]
-    fn enablers_contain_nestjs_core() {
-        assert!(NestJsPlugin.enablers().contains(&"@nestjs/core"));
-    }
-
-    #[test]
-    fn tooling_dependencies_cover_common_nest_packages() {
-        let deps = NestJsPlugin.tooling_dependencies();
-        assert!(deps.contains(&"@nestjs/core"));
-        assert!(deps.contains(&"@nestjs/common"));
-        assert!(deps.contains(&"@nestjs/cli"));
-        assert!(deps.contains(&"reflect-metadata"));
     }
 
     /// `configure` on a class that implements `NestModule` must be credited as

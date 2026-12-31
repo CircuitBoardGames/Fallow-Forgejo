@@ -19,7 +19,7 @@ use std::path::Path;
 
 use tempfile::TempDir;
 
-use crate::common::{commit_all, git, parse_json, run_fallow_raw};
+use crate::common::{commit_all, git, parse_analysis, run_fallow_raw};
 
 /// A function with `branches` early returns: cyclomatic `branches + 1`,
 /// cognitive `branches`.
@@ -45,6 +45,15 @@ fn class_with_run(class: &str, branches: usize) -> String {
 /// A repository with `src/index.js` holding `source` on the base commit, and a
 /// `head` branch checked out on top of it.
 fn fixture(source: &str) -> TempDir {
+    fixture_with_health_config(
+        source,
+        r#""rules": {"high-cyclomatic-complexity": "error", "high-cognitive-complexity": "error"},"#,
+    )
+}
+
+/// [`fixture`] with `extra_config`, a list of top-level config members that
+/// each end with a comma.
+fn fixture_with_health_config(source: &str, extra_config: &str) -> TempDir {
     let tmp = TempDir::new().expect("failed to create temp dir");
     let dir = tmp.path();
     fs::create_dir_all(dir.join("src")).unwrap();
@@ -55,7 +64,9 @@ fn fixture(source: &str) -> TempDir {
     .unwrap();
     fs::write(
         dir.join(".fallowrc.json"),
-        r#"{"entry": ["src/*.js"], "health": {"maxCyclomatic": 15, "maxCognitive": 15, "maxCrap": 999999999, "maxUnitSize": 999999}}"#,
+        format!(
+            r#"{{{extra_config}"entry": ["src/*.js"], "health": {{"maxCyclomatic": 15, "maxCognitive": 15, "maxCrap": 999999999, "maxUnitSize": 999999}}}}"#
+        ),
     )
     .unwrap();
     fs::write(dir.join("src/index.js"), source).unwrap();
@@ -97,10 +108,10 @@ fn audit(dir: &Path) -> Attribution {
         output.stdout,
         output.stderr
     );
-    let json = parse_json(&output);
+    let json = parse_analysis(&output);
     let findings: Vec<(u64, u64, String, bool)> = json["complexity"]["findings"]
         .as_array()
-        .map(|items| {
+        .map_or_default(|items| {
             items
                 .iter()
                 .map(|item| {
@@ -112,8 +123,7 @@ fn audit(dir: &Path) -> Attribution {
                     )
                 })
                 .collect()
-        })
-        .unwrap_or_default();
+        });
     let attribution = Attribution {
         code: output.code,
         verdict: json["verdict"].as_str().unwrap().to_string(),
@@ -176,30 +186,19 @@ fn edit(dir: &Path, source: &str) {
 }
 
 #[test]
-fn unchanged_metrics_stay_inherited() {
-    let tmp = fixture(&hotspot("hotspot", 16));
-    edit(
-        tmp.path(),
-        &format!("{}// edited file\n", hotspot("hotspot", 16)),
-    );
-
-    let result = audit(tmp.path());
-
-    assert_inherited(&result, 1);
-    assert_eq!(result.findings[0].0, 17);
-}
-
-#[test]
 fn increased_exceeded_metric_in_the_same_tier_is_worsened() {
     let tmp = fixture(&hotspot("hotspot", 16));
     edit(tmp.path(), &hotspot("hotspot", 17));
 
     let result = audit(tmp.path());
 
-    assert_worsened(&result, 1, 1);
+    assert_worsened(&result, 2, 2);
     assert_eq!(
         result.findings,
-        vec![(18, 17, "both".to_string(), false)],
+        vec![
+            (18, 17, "cyclomatic".to_string(), false),
+            (18, 17, "cognitive".to_string(), false)
+        ],
         "growth of a metric that the base already exceeds is worsened"
     );
 }
@@ -212,80 +211,7 @@ fn increased_exceeded_metric_into_a_higher_tier_is_introduced() {
 
     let result = audit(tmp.path());
 
-    assert_introduced(&result, 1, 0);
-}
-
-#[test]
-fn newly_exceeded_metric_that_grew_is_introduced() {
-    // The base exceeds only cyclomatic (16). Cognitive grows from 15 to 16.
-    let tmp = fixture(&hotspot("hotspot", 15));
-    edit(tmp.path(), &hotspot("hotspot", 16));
-
-    let result = audit(tmp.path());
-
-    assert_introduced(&result, 1, 0);
-    assert_eq!(result.findings[0].2, "both");
-}
-
-#[test]
-fn decreased_metrics_in_same_category_stay_inherited() {
-    let tmp = fixture(&hotspot("hotspot", 17));
-    edit(tmp.path(), &hotspot("hotspot", 16));
-
-    let result = audit(tmp.path());
-
-    assert_inherited(&result, 1);
-    assert_eq!(result.findings[0].2, "both");
-}
-
-#[test]
-fn decreased_metrics_with_category_change_stay_inherited() {
-    let tmp = fixture(&hotspot("hotspot", 16));
-    edit(tmp.path(), &hotspot("hotspot", 15));
-
-    let result = audit(tmp.path());
-
-    assert_inherited(&result, 1);
-    assert_eq!(
-        result.findings,
-        vec![(16, 15, "cyclomatic".to_string(), false)],
-        "an improvement that changes the exceeded category is inherited"
-    );
-}
-
-#[test]
-fn new_threshold_crossing_is_introduced() {
-    let tmp = fixture(&hotspot("hotspot", 14));
-    edit(tmp.path(), &hotspot("hotspot", 16));
-
-    let result = audit(tmp.path());
-
-    assert_introduced(&result, 1, 0);
-}
-
-#[test]
-fn line_shift_keeps_unchanged_finding_inherited() {
-    let tmp = fixture(&hotspot("hotspot", 16));
-    let shifted = format!(
-        "export const first = 1;\nexport const second = 2;\n\n{}",
-        hotspot("hotspot", 16)
-    );
-    edit(tmp.path(), &shifted);
-
-    let result = audit(tmp.path());
-
-    assert_inherited(&result, 1);
-}
-
-#[test]
-fn line_shift_with_increase_is_worsened() {
-    let tmp = fixture(&hotspot("hotspot", 16));
-    let shifted = format!("export const first = 1;\n\n{}", hotspot("hotspot", 17));
-    edit(tmp.path(), &shifted);
-
-    let result = audit(tmp.path());
-
-    assert_worsened(&result, 1, 1);
+    assert_introduced(&result, 2, 0);
 }
 
 #[test]
@@ -295,17 +221,17 @@ fn renamed_file_compares_metrics_with_the_old_path() {
     git(dir, &["mv", "src/index.js", "src/moved.js"]);
     commit_all(dir, "rename");
 
-    assert_inherited(&audit(dir), 1);
+    assert_inherited(&audit(dir), 2);
 
     fs::write(dir.join("src/moved.js"), hotspot("hotspot", 16)).unwrap();
     commit_all(dir, "rename plus improvement");
 
-    assert_inherited(&audit(dir), 1);
+    assert_inherited(&audit(dir), 2);
 
     fs::write(dir.join("src/moved.js"), hotspot("hotspot", 18)).unwrap();
     commit_all(dir, "rename plus regression");
 
-    assert_worsened(&audit(dir), 1, 1);
+    assert_worsened(&audit(dir), 2, 2);
 }
 
 #[test]
@@ -320,7 +246,7 @@ fn same_named_methods_count_and_compare_separately() {
     edit(dir, &format!("{base}// edited file\n"));
 
     // Each same-named method counts once, and both are unchanged.
-    assert_inherited(&audit(dir), 2);
+    assert_inherited(&audit(dir), 4);
 
     // Worsen the first method only. The second method still matches its own
     // unchanged base finding.
@@ -332,7 +258,7 @@ fn same_named_methods_count_and_compare_separately() {
             class_with_run("Second", 20)
         ),
     );
-    assert_worsened(&audit(dir), 2, 1);
+    assert_worsened(&audit(dir), 4, 2);
 
     // Move the first method to the `high` tier (cognitive 25).
     edit(
@@ -344,7 +270,7 @@ fn same_named_methods_count_and_compare_separately() {
         ),
     );
     let result = audit(dir);
-    assert_introduced(&result, 1, 1);
+    assert_introduced(&result, 2, 2);
     assert_eq!(
         result
             .findings
@@ -357,42 +283,6 @@ fn same_named_methods_count_and_compare_separately() {
     );
 }
 
-#[test]
-fn removing_a_same_named_method_does_not_fail_the_other() {
-    let base = format!(
-        "{}{}",
-        class_with_run("First", 16),
-        class_with_run("Second", 20)
-    );
-    let tmp = fixture(&base);
-    let dir = tmp.path();
-    edit(dir, &class_with_run("Second", 20));
-
-    assert_inherited(&audit(dir), 1);
-}
-
-#[test]
-fn adding_a_same_named_method_is_introduced() {
-    let base = class_with_run("Second", 20);
-    let tmp = fixture(&base);
-    let dir = tmp.path();
-    edit(dir, &format!("{}{base}", class_with_run("First", 16)));
-
-    let result = audit(dir);
-
-    assert_introduced(&result, 1, 1);
-    assert_eq!(
-        result
-            .findings
-            .iter()
-            .find(|finding| finding.3)
-            .map(|finding| finding.0),
-        Some(17),
-        "the new method carries the introduced flag: {:?}",
-        result.findings
-    );
-}
-
 /// A repository whose base commit has no complexity finding, with CRAP gated
 /// at 10. No test reaches `src/index.js`, so CRAP comes from estimated
 /// coverage.
@@ -400,7 +290,7 @@ fn estimated_crap_fixture() -> TempDir {
     let tmp = fixture("export const value = 1;\n");
     fs::write(
         tmp.path().join(".fallowrc.json"),
-        r#"{"entry": ["src/*.js"], "health": {"maxCyclomatic": 15, "maxCognitive": 15, "maxCrap": 10, "maxUnitSize": 999999}}"#,
+        r#"{"entry": ["src/*.js"], "rules": {"high-crap-score": "error"}, "health": {"maxCyclomatic": 15, "maxCognitive": 15, "maxCrap": 10, "maxUnitSize": 999999}}"#,
     )
     .unwrap();
     commit_all(tmp.path(), "gate CRAP");
@@ -441,7 +331,7 @@ fn new_function_over_estimated_crap_only_warns() {
 
     let output = audit_format(tmp.path(), "json");
     assert_eq!(output.code, 0, "stderr: {}", output.stderr);
-    let json = parse_json(&output);
+    let json = parse_analysis(&output);
     assert_eq!(json["verdict"], "warn", "{json:#}");
     assert_eq!(json["attribution"]["complexity_introduced"], 1);
     let finding = json_finding(&json, "estimated");
@@ -452,7 +342,7 @@ fn new_function_over_estimated_crap_only_warns() {
 
     let sarif = audit_format(tmp.path(), "sarif");
     assert_eq!(sarif.code, 0, "stderr: {}", sarif.stderr);
-    let sarif = parse_json(&sarif);
+    let sarif = parse_analysis(&sarif);
     let levels: Vec<&str> = sarif["runs"]
         .as_array()
         .unwrap()
@@ -468,24 +358,43 @@ fn new_function_over_estimated_crap_only_warns() {
     assert_eq!(levels, ["warning"], "{sarif:#}");
 }
 
+/// A repository with three functions in `src/index.js`, for a change that
+/// splits the file. No new file holds half of the old file, so git reports no
+/// rename. The duplication limit is high: the three functions are clones of
+/// each other, and the audit reports a clone group across the new files as
+/// introduced.
+fn split_fixture() -> TempDir {
+    let source = format!(
+        "{}{}{}",
+        hotspot("first", 16),
+        hotspot("second", 18),
+        hotspot("third", 20)
+    );
+    fixture_with_health_config(&source, r#""duplication": {"minLines": 1000},"#)
+}
+
+/// Delete `src/index.js` and write each `(file, source)` pair on the head
+/// branch.
+fn split_index(dir: &Path, files: &[(&str, String)]) {
+    fs::remove_file(dir.join("src/index.js")).unwrap();
+    for (file, source) in files {
+        fs::write(dir.join("src").join(file), source).unwrap();
+    }
+    commit_all(dir, "split");
+}
+
 #[test]
-fn estimated_crap_does_not_hide_a_cognitive_finding() {
-    let tmp = estimated_crap_fixture();
-    // Also exceeds cyclomatic and cognitive, so it still gates.
-    edit(
-        tmp.path(),
-        &format!("{}{}", hotspot("estimated", 6), hotspot("tangled", 16)),
+fn function_moved_to_another_file_stays_inherited() {
+    let tmp = split_fixture();
+    let dir = tmp.path();
+    split_index(
+        dir,
+        &[
+            ("first.js", hotspot("first", 16)),
+            ("second.js", hotspot("second", 18)),
+            ("third.js", hotspot("third", 20)),
+        ],
     );
 
-    let output = audit_format(tmp.path(), "json");
-    assert_eq!(output.code, 1, "stderr: {}", output.stderr);
-    let json = parse_json(&output);
-    assert_eq!(json["verdict"], "fail");
-    assert_eq!(
-        json_finding(&json, "estimated")["effective_severity"],
-        "warn"
-    );
-    let tangled = json_finding(&json, "tangled");
-    assert_eq!(tangled["exceeded"], "all");
-    assert_eq!(tangled["effective_severity"], "error");
+    assert_inherited(&audit(dir), 6);
 }

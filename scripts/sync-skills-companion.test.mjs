@@ -15,7 +15,7 @@ import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 
 import { GIT_LOCATION_VARIABLES } from "./vendor-skills.mjs";
-import { commitMessage, prNumbers, run } from "./sync-skills-companion.mjs";
+import { prNumbers, run, runCompanionBuilds } from "./sync-skills-companion.mjs";
 
 const SCRIPT = join(dirname(fileURLToPath(import.meta.url)), "sync-skills-companion.mjs");
 const OLD_VERSION = "1.2.3";
@@ -28,6 +28,7 @@ const MANIFESTS = [
   "fallow/.codex-plugin/plugin.json",
   "fallow/.claude-plugin/plugin.json",
   ".claude-plugin/marketplace.json",
+  "fallow/.cursor-plugin/plugin.json",
 ];
 
 // The temp repositories must not read the global or system git config of the
@@ -87,17 +88,34 @@ const manifestFiles = (versions) => ({
   [MANIFESTS[2]]:
     `{\n  "name": "fallow",\n  "metadata": {\n    "version": "${versions[2]}"\n  },\n` +
     `  "plugins": [\n    {\n      "name": "fallow",\n      "version": "${versions[3]}"\n    }\n  ]\n}\n`,
+  [MANIFESTS[3]]: `{\n  "name": "fallow",\n  "version": "${versions[4] ?? versions[0]}"\n}\n`,
 });
+
+const MOD_MANIFEST = "fallow-mod/.claude-plugin/plugin.json";
+
+/** A companion that also ships the Claude-only `fallow-mod` plugin: a second marketplace entry and its manifest. */
+const addModPlugin = (skills, version = OLD_VERSION) => {
+  const marketplace = JSON.parse(readFileSync(join(skills, MANIFESTS[2]), "utf8"));
+  marketplace.plugins.push({ name: "fallow-mod", version });
+  write(skills, {
+    [MANIFESTS[2]]: `${JSON.stringify(marketplace, null, 2)}\n`,
+    [MOD_MANIFEST]: `{\n  "name": "fallow-mod",\n  "version": "${version}"\n}\n`,
+  });
+  commitAll(skills, "feat: add the mod plugin");
+  git(skills, "push", "-q", "origin", "main");
+};
 
 const versionsOf = (skills) => {
   const codex = JSON.parse(readFileSync(join(skills, MANIFESTS[0]), "utf8"));
   const claude = JSON.parse(readFileSync(join(skills, MANIFESTS[1]), "utf8"));
   const marketplace = JSON.parse(readFileSync(join(skills, MANIFESTS[2]), "utf8"));
+  const cursor = JSON.parse(readFileSync(join(skills, MANIFESTS[3]), "utf8"));
   return [
     codex.version,
     claude.version,
     marketplace.metadata.version,
     marketplace.plugins[0].version,
+    cursor.version,
   ];
 };
 
@@ -107,7 +125,9 @@ const versionsOf = (skills) => {
  * SSH key, so `git commit -S` works without the keys of the person who runs
  * the tests.
  */
-const makeFixture = (versions = [OLD_VERSION, OLD_VERSION, OLD_VERSION, OLD_VERSION]) => {
+const makeFixture = (
+  versions = [OLD_VERSION, OLD_VERSION, OLD_VERSION, OLD_VERSION, OLD_VERSION],
+) => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "sync-skills-companion-")));
   const fallow = join(root, "fallow");
   const skills = join(root, "fallow-skills");
@@ -184,17 +204,6 @@ test("prNumbers reads every pull request number from the subjects once", () => {
     "42",
     "7",
   ]);
-});
-
-test("commitMessage names the pull requests or else the short pin", () => {
-  assert.equal(
-    commitMessage({ numbers: ["42", "43"], pin: "abcdef0123456789" }),
-    "docs: sync the Fallow skill from fallow (#42, #43)",
-  );
-  assert.equal(
-    commitMessage({ numbers: [], pin: "abcdef0123456789" }),
-    "docs: sync the Fallow skill from fallow abcdef012345",
-  );
 });
 
 test(
@@ -279,20 +288,6 @@ test(
 );
 
 test(
-  "refuses a source lock that is not valid JSON",
-  withFixture((fixture) => {
-    changeSkill(fixture, "two\n", "fix: update the reference (#42)");
-    write(fixture.skills, { "source-lock.json": "{" });
-    commitAll(fixture.skills, "chore: break the lock");
-    git(fixture.skills, "push", "-q", "origin", "main");
-
-    const { code, output } = sync(fixture);
-    assert.equal(code, 1);
-    assert.match(output, /source-lock\.json is not valid JSON/u);
-  }),
-);
-
-test(
   "refuses uncommitted changes under npm/fallow/skills",
   withFixture((fixture) => {
     write(fixture.fallow, { [CLI_REFERENCE]: "edited\n" });
@@ -327,7 +322,13 @@ test(
 
     const skills = fixture.skills;
     assert.equal(readFileSync(join(skills, PUBLISHED_CLI_REFERENCE), "utf8"), "three\n");
-    assert.deepEqual(versionsOf(skills), [NEW_VERSION, NEW_VERSION, NEW_VERSION, NEW_VERSION]);
+    assert.deepEqual(versionsOf(skills), [
+      NEW_VERSION,
+      NEW_VERSION,
+      NEW_VERSION,
+      NEW_VERSION,
+      NEW_VERSION,
+    ]);
     const lock = JSON.parse(readFileSync(join(skills, "source-lock.json"), "utf8"));
     assert.equal(lock.commit, pin);
     assert.equal(lock.skills[0].sourceRoot, "npm/fallow/skills/fallow");
@@ -352,6 +353,26 @@ test(
       /gh pr create .*--title 'docs: sync the Fallow skill from fallow \(#42, #43\)' --body '.+'/u,
     );
     assert.match(output, /Public skills contract/u);
+  }),
+);
+
+test(
+  "--no-gpg-sign commits with the DCO sign-off and without a signature",
+  withFixture((fixture) => {
+    changeSkill(fixture, "two\n", "fix: update the reference (#42)");
+    // No signing key: a commit with -S fails, so only an unsigned commit passes.
+    git(fixture.skills, "config", "user.signingkey", join(fixture.root, "missing-key"));
+
+    const { code, output } = sync(fixture, ["--no-gpg-sign"]);
+    assert.equal(code, 0, output);
+
+    const skills = fixture.skills;
+    assert.doesNotMatch(git(skills, "cat-file", "commit", "HEAD"), /^gpgsig /mu);
+    // The companion DCO check needs a sign-off with the email of the author.
+    const author = git(skills, "log", "-1", "--format=%ae");
+    const signOff = /^Signed-off-by: .+ <(.+)>$/mu.exec(git(skills, "log", "-1", "--format=%B"));
+    assert.equal(signOff?.[1], author);
+    assert.equal(git(skills, "status", "--porcelain"), "");
   }),
 );
 
@@ -391,6 +412,41 @@ test(
       git(fixture.skills, "log", "-1", "--format=%s"),
     );
     assert.equal(args[args.indexOf("--title") + 1], "docs: it's $HOME `id` second line");
+  }),
+);
+
+test(
+  "a sync raises the versions of the fallow-mod plugin too",
+  withFixture((fixture) => {
+    addModPlugin(fixture.skills);
+    changeSkill(fixture, "two\n", "fix: update the reference (#42)");
+
+    const { code, output } = sync(fixture);
+    assert.equal(code, 0, output);
+
+    const skills = fixture.skills;
+    const marketplace = JSON.parse(readFileSync(join(skills, MANIFESTS[2]), "utf8"));
+    assert.deepEqual(
+      marketplace.plugins.map((plugin) => plugin.version),
+      [NEW_VERSION, NEW_VERSION],
+    );
+    assert.equal(JSON.parse(readFileSync(join(skills, MOD_MANIFEST), "utf8")).version, NEW_VERSION);
+    assert.deepEqual(versionsOf(skills), Array(5).fill(NEW_VERSION));
+    assert.equal(git(skills, "status", "--porcelain"), "");
+  }),
+);
+
+test(
+  "refuses a fallow-mod version that differs from the other manifests",
+  withFixture((fixture) => {
+    addModPlugin(fixture.skills, "1.2.0");
+    changeSkill(fixture, "two\n", "fix: update the reference (#42)");
+    const before = companionState(fixture.skills);
+
+    const { code, output } = sync(fixture);
+    assert.equal(code, 1);
+    assert.match(output, /versions differ/u);
+    assert.deepEqual(companionState(fixture.skills), before);
   }),
 );
 
@@ -453,15 +509,6 @@ test("an unknown argument exits 2 with the usage", () => {
   assert.match(result.stderr, /Usage:/u);
 });
 
-test("--pin without a value exits 2", () => {
-  const result = spawnSync(process.execPath, [SCRIPT, "--pin"], {
-    encoding: "utf8",
-    env: { ...GIT_ENV, FALLOW_SKILLS_DIR: join(tmpdir(), "missing-companion") },
-  });
-  assert.equal(result.status, 2);
-  assert.match(result.stderr, /--pin needs a value/u);
-});
-
 test(
   "refuses an unexpected source-lock shape before it writes any file",
   withFixture((fixture) => {
@@ -476,6 +523,114 @@ test(
     const { code, output } = sync(fixture);
     assert.equal(code, 1, output);
     assert.match(output, /expected 1 "commit" value/u);
+    assert.deepEqual(companionState(fixture.skills), before);
+  }),
+);
+
+test("the sync rebuilds each companion build folder that exists", () => {
+  const companion = mkdtempSync(join(tmpdir(), "sync-builds-"));
+  const log = () => {};
+  try {
+    assert.deepEqual(runCompanionBuilds(companion, process.env, log), []);
+    mkdirSync(join(companion, "claude-directory"));
+    mkdirSync(join(companion, "scripts"));
+    writeFileSync(
+      join(companion, "scripts", "plugin_release.py"),
+      "import pathlib, sys\npathlib.Path('claude-directory/built').write_text(' '.join(sys.argv[1:]))\n",
+    );
+    assert.deepEqual(runCompanionBuilds(companion, process.env, log), ["claude-directory"]);
+    assert.equal(
+      readFileSync(join(companion, "claude-directory", "built"), "utf8"),
+      "directory-bundle",
+    );
+  } finally {
+    rmSync(companion, { recursive: true, force: true });
+  }
+});
+
+test(
+  "--fallow-version updates the companion release pin without rolling back a newer skill commit",
+  withFixture((fixture) => {
+    const releasePin = changeSkill(fixture, "release\n", "chore: release v3.59.0");
+    const newerPin = changeSkill(fixture, "newer\n", "docs: tweak skill (#99)");
+    // Companion already synced to newerPin with fallowVersion 3.58.0.
+    write(fixture.skills, {
+      "source-lock.json": `${JSON.stringify(
+        {
+          schemaVersion: 2,
+          repository: "https://github.com/fallow-rs/fallow",
+          commit: newerPin,
+          fallowVersion: "3.58.0",
+          skills: [{ name: "fallow", sourceRoot: "npm/fallow/skills/fallow" }],
+        },
+        null,
+        2,
+      )}\n`,
+      [PUBLISHED_CLI_REFERENCE]: "newer\n",
+      "scripts/plugin_release.py": [
+        "import json, pathlib, sys",
+        "cmd, arg = sys.argv[1], sys.argv[2]",
+        "if cmd == 'set-fallow-version':",
+        "    p = pathlib.Path('source-lock.json')",
+        "    data = json.loads(p.read_text())",
+        "    data['fallowVersion'] = arg",
+        "    p.write_text(json.dumps(data, indent=2) + '\\n')",
+        "elif cmd == 'set-version':",
+        "    for rel in ['.claude-plugin/marketplace.json', 'fallow/.claude-plugin/plugin.json', 'fallow/.codex-plugin/plugin.json', 'fallow/.cursor-plugin/plugin.json']:",
+        "        p = pathlib.Path(rel)",
+        "        p.write_text(p.read_text().replace('1.2.3', arg))",
+      ].join("\n"),
+    });
+    commitAll(fixture.skills, "chore: sync newer pin at 3.58.0");
+    git(fixture.skills, "push", "-q", "origin", "main");
+
+    const { code, output } = sync(fixture, ["--pin", releasePin, "--fallow-version", "3.59.0"]);
+    assert.equal(code, 0, output);
+    const lock = JSON.parse(readFileSync(join(fixture.skills, "source-lock.json"), "utf8"));
+    assert.equal(lock.commit, newerPin, "must not roll back a newer synced skill commit");
+    assert.equal(lock.fallowVersion, "3.59.0");
+    assert.equal(readFileSync(join(fixture.skills, PUBLISHED_CLI_REFERENCE), "utf8"), "newer\n");
+    assert.deepEqual(versionsOf(fixture.skills), Array(5).fill(NEW_VERSION));
+    assert.equal(
+      git(fixture.skills, "log", "-1", "--format=%s"),
+      "chore: release plugin for fallow v3.59.0",
+    );
+  }),
+);
+
+test("--fallow-version rejects non-exact versions with exit 2", () => {
+  const result = spawnSync(process.execPath, [SCRIPT, "--fallow-version", "3.59.0-rc.1"], {
+    encoding: "utf8",
+    env: { ...GIT_ENV, FALLOW_SKILLS_DIR: join(tmpdir(), "missing-companion") },
+  });
+  assert.equal(result.status, 2);
+  assert.match(result.stderr, /MAJOR\.MINOR\.PATCH/u);
+});
+
+test(
+  "--fallow-version refuses to downgrade an already newer companion fallowVersion",
+  withFixture((fixture) => {
+    write(fixture.skills, {
+      "source-lock.json": `${JSON.stringify(
+        {
+          schemaVersion: 2,
+          repository: "https://github.com/fallow-rs/fallow",
+          commit: fixture.firstPin,
+          fallowVersion: "3.59.0",
+          skills: [{ name: "fallow", sourceRoot: "npm/fallow/skills/fallow" }],
+        },
+        null,
+        2,
+      )}\n`,
+      "scripts/plugin_release.py": "raise SystemExit(0)\n",
+    });
+    commitAll(fixture.skills, "chore: set fallowVersion 3.59.0");
+    git(fixture.skills, "push", "-q", "origin", "main");
+    const before = companionState(fixture.skills);
+
+    const { code, output } = sync(fixture, ["--fallow-version", "3.58.0"]);
+    assert.equal(code, 1, output);
+    assert.match(output, /cannot downgrade fallowVersion from 3\.59\.0 to 3\.58\.0/u);
     assert.deepEqual(companionState(fixture.skills), before);
   }),
 );

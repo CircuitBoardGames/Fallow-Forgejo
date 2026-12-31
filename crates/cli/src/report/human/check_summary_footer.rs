@@ -42,26 +42,10 @@ fn count_duplicate_export_pairs(results: &AnalysisResults) -> usize {
 }
 
 /// Appends the unused-code and dependency summary parts.
-fn push_summary_core_parts(
-    parts: &mut Vec<String>,
-    results: &AnalysisResults,
-    suppressed_exports: usize,
-    suppressed_types: usize,
-) {
+fn push_summary_core_parts(parts: &mut Vec<String>, results: &AnalysisResults) {
     push_summary_part(parts, results.unused_files.len(), "file");
-    push_summary_part(
-        parts,
-        results
-            .unused_exports
-            .len()
-            .saturating_sub(suppressed_exports),
-        "export",
-    );
-    push_summary_part(
-        parts,
-        results.unused_types.len().saturating_sub(suppressed_types),
-        "type",
-    );
+    push_summary_part(parts, results.unused_exports.len(), "export");
+    push_summary_part(parts, results.unused_types.len(), "type");
     push_summary_part(
         parts,
         results.private_type_leaks.len(),
@@ -85,6 +69,41 @@ fn push_summary_member_parts(parts: &mut Vec<String>, results: &AnalysisResults)
         parts,
         results.unused_namespace_members.len(),
         "namespace members",
+    );
+    push_summary_part(
+        parts,
+        results.unused_protected_class_members.len(),
+        "protected class members",
+    );
+    push_summary_part(parts, results.namespace_escapes.len(), "namespace escapes");
+    push_summary_part(parts, results.test_only_exports.len(), "test-only exports");
+    push_summary_part(parts, results.test_only_files.len(), "test-only files");
+    push_summary_part(
+        parts,
+        results.unconsumed_workspace_exports.len(),
+        "unconsumed workspace exports",
+    );
+    push_summary_part(
+        parts,
+        results.unused_package_imports.len(),
+        "unused package imports",
+    );
+    push_summary_part(
+        parts,
+        results.missing_package_targets.len(),
+        "missing package targets",
+    );
+    push_summary_part(parts, results.low_signal_tests.len(), "low-signal tests");
+    push_summary_part_forms(
+        parts,
+        results.writes_outside_transaction.len(),
+        "write outside a transaction",
+        "writes outside a transaction",
+    );
+    push_summary_part(
+        parts,
+        results.missing_unique_constraints.len(),
+        "missing unique constraints",
     );
     push_summary_part(parts, results.unused_store_members.len(), "store members");
 }
@@ -213,6 +232,16 @@ fn push_summary_framework_parts(parts: &mut Vec<String>, results: &AnalysisResul
     );
     push_summary_part(
         parts,
+        results.constant_parameters.len(),
+        "constant parameter review candidates",
+    );
+    push_summary_part(
+        parts,
+        results.unused_return_keys.len(),
+        "unused return keys",
+    );
+    push_summary_part(
+        parts,
         results.unused_component_emits.len(),
         "unused component emits",
     );
@@ -264,11 +293,14 @@ fn push_summary_framework_parts(parts: &mut Vec<String>, results: &AnalysisResul
     );
     push_summary_framework_correctness_parts(parts, results);
     push_summary_component_health_parts(parts, results);
-    push_summary_part(
-        parts,
-        results.stale_suppressions.len(),
-        "stale suppressions",
-    );
+    let stale_count = results
+        .stale_suppressions
+        .iter()
+        .filter(|s| !s.missing_reason)
+        .count();
+    let missing_reason_count = results.stale_suppressions.len() - stale_count;
+    push_summary_part(parts, stale_count, "stale suppressions");
+    push_summary_part(parts, missing_reason_count, "missing suppression reasons");
 }
 
 fn push_summary_framework_correctness_parts(parts: &mut Vec<String>, results: &AnalysisResults) {
@@ -295,7 +327,7 @@ fn push_summary_framework_correctness_parts(parts: &mut Vec<String>, results: &A
     );
 }
 
-/// Appends the component health parts that count toward `total_issues`.
+/// Appends the component health parts that count toward `total_findings`.
 /// Advisory entries stay out: the `--group-by` header names them as signals.
 fn push_summary_component_health_parts(parts: &mut Vec<String>, results: &AnalysisResults) {
     push_summary_part(
@@ -315,18 +347,10 @@ fn push_summary_component_health_parts(parts: &mut Vec<String>, results: &Analys
     );
 }
 
-/// Build a one-line summary footer showing counts per issue type.
-///
-/// `suppressed_exports` / `suppressed_types` are subtracted from the raw
-/// counts so the footer reflects the *visible* items when export suppression
-/// is active (exports from unused files are hidden).
-pub(super) fn build_summary_footer(
-    results: &AnalysisResults,
-    suppressed_exports: usize,
-    suppressed_types: usize,
-) -> String {
+/// Build a one-line summary footer showing counts per rule.
+pub(super) fn build_summary_footer(results: &AnalysisResults) -> String {
     let mut parts = Vec::new();
-    push_summary_core_parts(&mut parts, results, suppressed_exports, suppressed_types);
+    push_summary_core_parts(&mut parts, results);
     push_summary_framework_parts(&mut parts, results);
     parts.join(" \u{00b7} ")
 }

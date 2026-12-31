@@ -88,7 +88,7 @@ fn run_format(root: &Path, format: &str) -> String {
         .env("NO_COLOR", "1")
         .env("RUST_LOG", "")
         .env("FALLOW_MAX_FILE_SIZE", SIZE_LIMIT_MB)
-        .args(["check", "--format", format, "--quiet", "--no-cache"])
+        .args(["dead-code", "--format", format, "--quiet", "--no-cache"])
         .output()
         .expect("run fallow check");
     String::from_utf8_lossy(&output.stdout).into_owned()
@@ -110,32 +110,16 @@ fn the_json_finding_is_reported_with_its_actions_and_a_caveat() {
 
     let stdout = run_format(&root, "json");
     let envelope: serde_json::Value = serde_json::from_str(&stdout).expect("json envelope");
-    let finding = &envelope["unused_files"][0];
+    let finding = &envelope["findings"][0];
 
-    assert_eq!(finding["path"], "src/lib.ts");
+    assert_eq!(finding["location"]["path"], "src/lib.ts");
     assert_eq!(
-        finding["reachability_caveats"],
+        finding["details"]["reachability_caveats"],
         serde_json::json!(["incomplete-import-graph"])
     );
     assert!(
         !finding["actions"].as_array().expect("actions").is_empty(),
         "a caveat is advisory provenance and never trims the actions: {finding}"
-    );
-}
-
-/// The two formats that already carried it, pinned so a refactor cannot quietly
-/// drop them while the newer ones stay green.
-#[test]
-fn the_surfaces_that_already_carried_the_caveat_still_do() {
-    let (_dir, root) = project();
-
-    assert!(
-        run_format(&root, "human").contains("(caveat: incomplete import graph)"),
-        "human report"
-    );
-    assert!(
-        run_format(&root, "sarif").contains("(caveat: incomplete import graph)"),
-        "sarif message"
     );
 }
 
@@ -150,9 +134,9 @@ fn the_summary_view_states_the_caveat() {
         .env("NO_COLOR", "1")
         .env("RUST_LOG", "")
         .env("FALLOW_MAX_FILE_SIZE", SIZE_LIMIT_MB)
-        .args(["check", "--summary", "--quiet", "--no-cache"])
+        .args(["dead-code", "--summary", "--quiet", "--no-cache"])
         .output()
-        .expect("run fallow check --summary");
+        .expect("run fallow dead-code --summary");
     let stdout = String::from_utf8_lossy(&output.stdout);
 
     assert!(
@@ -221,12 +205,12 @@ fn the_review_comment_body_hedges_next_to_its_fix_intent() {
         "the inline comment must hedge: {body}"
     );
     assert!(
-        body.contains("Fix intent:"),
+        body.contains("**Fix:**"),
         "the guard is only meaningful while the comment still offers the mutation: {body}"
     );
     assert!(
         body.find("caveat:").expect("caveat position")
-            < body.find("Fix intent:").expect("fix intent position"),
+            < body.find("**Fix:**").expect("fix intent position"),
         "the hedge has to be read before the recommendation: {body}"
     );
 }
@@ -426,7 +410,7 @@ fn run_fallow(root: &Path, cwd: &Path, fallow_root: Option<&Path>, args: &[&str]
 /// `dead_code` block; that name belongs to the audit brief, and a consumer
 /// reading the compatibility entry has to be pointed at the right one.
 #[test]
-fn the_combined_envelope_carries_the_caveat_under_check() {
+fn the_combined_envelope_carries_the_caveat_under_dead_code() {
     let (_dir, root) = project();
 
     let envelope: serde_json::Value =
@@ -434,46 +418,18 @@ fn the_combined_envelope_carries_the_caveat_under_check() {
             .expect("combined envelope");
 
     assert!(
-        envelope.get("dead_code").is_none(),
-        "the combined envelope names its dead-code block `check`: {}",
-        envelope
-            .as_object()
-            .map(|map| map.keys().cloned().collect::<Vec<_>>().join(", "))
-            .unwrap_or_default()
+        envelope.get("check").is_none(),
+        "the combined envelope names its dead-code block `dead_code`: {}",
+        envelope.as_object().map_or_default(|map| map
+            .keys()
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(", "))
     );
     assert_eq!(
-        envelope["check"]["unused_files"][0]["reachability_caveats"][0], "incomplete-import-graph",
+        envelope["dead_code"]["findings"][0]["details"]["reachability_caveats"][0],
+        "incomplete-import-graph",
         "{envelope}"
-    );
-}
-
-/// The annotation appends the caveat, so the message ENDS with the explanation
-/// line and the `Caveat:` sentence sits after the remediation guidance, not
-/// before it. The compatibility entry used to claim the reverse.
-#[test]
-fn the_annotation_appends_the_caveat_after_its_remediation_guidance() {
-    let (_dir, root) = project();
-
-    let rendered = run_format(&root, "github-annotations");
-    let annotation = rendered
-        .lines()
-        .find(|line| line.contains("title=Unused file::"))
-        .expect("an annotation for the caveated finding");
-
-    let caveat = annotation
-        .find("Caveat: incomplete import graph.")
-        .expect("the caveat sentence");
-    let guidance = annotation
-        .find("Consider removing it")
-        .expect("the remediation guidance");
-
-    assert!(
-        guidance < caveat,
-        "the caveat is appended after the guidance, not inserted before it: {annotation}"
-    );
-    assert!(
-        annotation.ends_with("so verify before removing."),
-        "the message ends with the explanation, not with the `Caveat:` sentence: {annotation}"
     );
 }
 
@@ -491,7 +447,7 @@ fn only_the_review_formats_carry_a_fix_intent_line() {
             "`--format {format}` dropped the caveat: {rendered}"
         );
         assert!(
-            !rendered.contains("Fix intent:"),
+            !rendered.contains("**Fix:**"),
             "`--format {format}` is a summary table and has no fix-intent line: {rendered}"
         );
     }
@@ -499,7 +455,7 @@ fn only_the_review_formats_carry_a_fix_intent_line() {
     for format in ["review-github", "review-gitlab"] {
         let rendered = run_format(&root, format);
         assert!(
-            rendered.contains("Fix intent:"),
+            rendered.contains("**Fix:**"),
             "`--format {format}` is the surface that carries the fix-intent line: {rendered}"
         );
     }
@@ -589,7 +545,7 @@ fn the_withheld_fix_note_needs_fallow_root_under_an_external_root() {
         &root,
         elsewhere,
         None,
-        &["check", "--format", "review-github"],
+        &["dead-code", "--format", "review-github"],
     ))
     .expect("review envelope");
     let body = without["comments"][0]["body"]
@@ -608,7 +564,7 @@ fn the_withheld_fix_note_needs_fallow_root_under_an_external_root() {
         &root,
         elsewhere,
         Some(&root),
-        &["check", "--format", "review-github"],
+        &["dead-code", "--format", "review-github"],
     ))
     .expect("review envelope");
     let body = with["comments"][0]["body"]

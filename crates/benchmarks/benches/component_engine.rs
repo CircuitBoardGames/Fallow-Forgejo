@@ -8,13 +8,14 @@
     reason = "the external Criterion macro owns the benchmark lifecycle"
 )]
 
+use fallow_engine::health::HealthExecutionFlags;
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use criterion::{BatchSize, Criterion, criterion_group, criterion_main};
 use fallow_config::{
-    DuplicatesConfig, EffectKind, EmailMode, FallowConfig, RulePackDef, RulePackRule,
+    DuplicationConfig, EffectKind, EmailMode, FallowConfig, RulePackDef, RulePackRule,
     RulePackRuleKind, RulesConfig, Severity,
 };
 use fallow_engine::{
@@ -59,6 +60,10 @@ const GUARD_RULE_COUNT: usize = 8;
 const TRACE_CALLER_COUNT: usize = 128;
 const SUPPRESSION_FILE_COUNT: usize = 128;
 const SUPPRESSIONS_PER_FILE: usize = 4;
+const STATEMENT_MAP_FILE_COUNT: usize = 64;
+const STATEMENT_MAP_FUNCTIONS_PER_FILE: usize = 200;
+const STATEMENT_MAP_STATEMENTS_PER_FUNCTION: usize = 10;
+const V8_SOURCE_COUNT: usize = 300;
 const ISTANBUL_CRAP_FILE_COUNT: usize = 128;
 const ISTANBUL_FUNCTIONS_PER_FILE: usize = 2;
 const ISTANBUL_MATCHED_FUNCTION_COUNT: usize =
@@ -177,9 +182,17 @@ fn create_guard_fixture() -> GuardFixture {
             callees: Vec::new(),
             specifiers: Vec::new(),
             allow_names: Vec::new(),
+            deny_names: Vec::new(),
+            match_subpaths: true,
             effects: vec![EffectKind::Network],
             exports: Vec::new(),
+            factories: Vec::new(),
             allowed_files: Vec::new(),
+            unique_kinds: None,
+            strict_provenance: false,
+            no_exported_provers: None,
+            no_proof_forging: None,
+            proof_types: Vec::new(),
             proof_kinds: Vec::new(),
             ignore_type_only: false,
             files: vec![format!("src/team-{rule_index}/**")],
@@ -334,6 +347,7 @@ fn suppression_inventory_json(fixture: &WarmEngineFixture) -> serde_json::Value 
         stale: &analysis.results.stale_suppressions,
         root: &fixture.fixture.root,
         request_outcomes: None,
+        stale_unchecked_kinds: Vec::new(),
     });
     serialize_suppression_inventory_json_output(output, None)
         .expect("suppression inventory JSON serialization succeeds")
@@ -472,7 +486,14 @@ fn create_istanbul_crap_fixture() -> IstanbulCrapFixture {
         .unwrap();
     }
     write_file(&root, "src/index.ts", format!("{imports}\n{uses}"));
+    warm_istanbul_fixture(temp_dir, root, coverage)
+}
 
+fn warm_istanbul_fixture(
+    temp_dir: TempDir,
+    root: PathBuf,
+    coverage: serde_json::Map<String, serde_json::Value>,
+) -> IstanbulCrapFixture {
     let fixture = EngineFixture {
         _temp_dir: temp_dir,
         root,
@@ -499,6 +520,97 @@ fn create_istanbul_crap_fixture() -> IstanbulCrapFixture {
         _coverage_temp_dir: coverage_temp_dir,
         coverage_path,
     }
+}
+
+/// One module with [`STATEMENT_MAP_FUNCTIONS_PER_FILE`] sibling functions. Each
+/// function owns [`STATEMENT_MAP_STATEMENTS_PER_FUNCTION`] one-line statements.
+fn statement_map_module(source_path: &Path, index: usize) -> (String, serde_json::Value) {
+    let mut source = String::new();
+    let mut statement_map = serde_json::Map::new();
+    let mut fn_map = serde_json::Map::new();
+    let mut statement_hits = serde_json::Map::new();
+    let mut function_hits = serde_json::Map::new();
+    let mut line = 1;
+    for function in 0..STATEMENT_MAP_FUNCTIONS_PER_FILE {
+        let prefix = if function == 0 { "export " } else { "" };
+        let name = format!("unit{index}_{function}");
+        writeln!(source, "{prefix}function {name}(value: number): number {{").unwrap();
+        let start_line = line;
+        line += 1;
+        for statement in 0..STATEMENT_MAP_STATEMENTS_PER_FUNCTION {
+            let text = if statement + 1 == STATEMENT_MAP_STATEMENTS_PER_FUNCTION {
+                "return value;".to_owned()
+            } else {
+                format!("value += {statement};")
+            };
+            writeln!(source, "  {text}").unwrap();
+            let id = statement_map.len().to_string();
+            statement_hits.insert(id.clone(), serde_json::json!(statement % 2));
+            statement_map.insert(
+                id,
+                serde_json::json!({
+                    "start": { "line": line, "column": 2 },
+                    "end": { "line": line, "column": 2 + text.len() }
+                }),
+            );
+            line += 1;
+        }
+        source.push_str("}\n");
+        let name_column = prefix.len() + "function ".len();
+        function_hits.insert(function.to_string(), serde_json::json!(1));
+        fn_map.insert(
+            function.to_string(),
+            serde_json::json!({
+                "name": name,
+                "decl": {
+                    "start": { "line": start_line, "column": name_column },
+                    "end": { "line": start_line, "column": name_column + name.len() }
+                },
+                "loc": {
+                    "start": { "line": start_line, "column": name_column + name.len() + 24 },
+                    "end": { "line": line, "column": 1 }
+                },
+                "line": start_line
+            }),
+        );
+        line += 1;
+    }
+    let entry = serde_json::json!({
+        "path": source_path.to_string_lossy().into_owned(),
+        "statementMap": statement_map,
+        "fnMap": fn_map,
+        "branchMap": {},
+        "s": statement_hits,
+        "f": function_hits,
+        "b": {}
+    });
+    (source, entry)
+}
+
+fn create_istanbul_statement_map_fixture() -> IstanbulCrapFixture {
+    let temp_dir = TempDir::new().unwrap();
+    let root = temp_dir.path().to_path_buf();
+    write_file(
+        &root,
+        "package.json",
+        r#"{"name":"bench-istanbul-statements","private":true,"type":"module","main":"src/index.ts","dependencies":{}}"#,
+    );
+    let mut index_source = String::new();
+    let mut coverage = serde_json::Map::new();
+    for index in 0..STATEMENT_MAP_FILE_COUNT {
+        let relative_path = format!("src/module-{index}.ts");
+        let source_path = root.join(&relative_path);
+        let (source, entry) = statement_map_module(&source_path, index);
+        write_file(&root, &relative_path, &source);
+        coverage.insert(source_path.to_string_lossy().into_owned(), entry);
+        writeln!(
+            &mut index_source,
+            "import {{ unit{index}_0 }} from './module-{index}';\nconsole.log(unit{index}_0({index}));"
+        )
+        .unwrap();
+    }
+    write_file(&root, "src/index.ts", index_source);
+    warm_istanbul_fixture(temp_dir, root, coverage)
 }
 
 fn create_hotspot_ownership_fixture() -> HotspotOwnershipFixture {
@@ -741,55 +853,38 @@ fn create_css_deep_color_candidate_fixture() -> CssDeepEngineFixture {
 
 fn warm_health_options(fixture: &WarmEngineFixture) -> HealthExecutionOptions<'_> {
     HealthExecutionOptions {
+        selection: fallow_types::finding_filter_set::Selection::default(),
         root: &fixture.fixture.root,
         config_path: &fixture.config_path,
         output: OutputFormat::Human,
-        no_cache: false,
+        flags: fallow_types::flag_set!(HealthExecutionFlags {
+            QUIET: true,
+            COMPLEXITY: true,
+            ENFORCE_COVERAGE_GAP_GATE: true,
+        }),
         threads: 1,
-        quiet: true,
-        complexity_breakdown: false,
         thresholds: HealthThresholdOverrides {
             max_crap: Some(0.0),
             ..HealthThresholdOverrides::default()
         },
         top: None,
         sort: HealthSort::Cyclomatic,
-        production: false,
         production_override: None,
-        allow_remote_extends: false,
         changed_since: None,
+        changed_files: None,
         diff_index: None,
-        use_shared_diff_index: false,
         workspace: None,
         changed_workspaces: None,
         baseline: None,
         save_baseline: None,
-        baseline_mode: fallow_engine::baseline::HealthBaselineMode::Count,
-        baseline_mode_explicit: false,
-        complexity: true,
-        file_scores: false,
-        coverage_gaps: false,
-        config_activates_coverage_gaps: false,
-        hotspots: false,
-        ownership: false,
+        baseline_mode: fallow_engine::baseline::HealthBaselineMode::Identity,
         ownership_emails: None,
-        targets: false,
-        css: false,
-        css_deep: false,
-        force_full: false,
-        score_only_output: false,
-        enforce_coverage_gap_gate: true,
         effort: None,
-        score: false,
         gates: HealthGateOptions::default(),
         since: None,
         min_commits: None,
-        explain: false,
-        summary: false,
         save_snapshot: None,
-        trend: false,
         coverage_inputs: HealthCoverageInputs::default(),
-        performance: false,
         runtime_coverage: None,
         churn_file: None,
         analysis_identity: fallow_types::semantic::SemanticAnalysisIdentity::default(),
@@ -801,25 +896,32 @@ fn warm_health_options(fixture: &WarmEngineFixture) -> HealthExecutionOptions<'_
 }
 
 fn warm_css_health_options(fixture: &WarmEngineFixture) -> HealthExecutionOptions<'_> {
-    HealthExecutionOptions {
-        css: true,
-        ..warm_health_options(fixture)
+    {
+        let base = warm_health_options(fixture);
+        HealthExecutionOptions {
+            flags: base.flags.with(HealthExecutionFlags::CSS),
+            ..base
+        }
     }
 }
 
 fn warm_istanbul_crap_options(fixture: &IstanbulCrapFixture) -> HealthExecutionOptions<'_> {
-    HealthExecutionOptions {
-        file_scores: true,
-        thresholds: HealthThresholdOverrides {
-            max_crap: Some(30.0),
-            ..HealthThresholdOverrides::default()
-        },
-        coverage_inputs: HealthCoverageInputs {
-            coverage: Some(&fixture.coverage_path),
-            coverage_root: None,
-            coverage_relocated: false,
-        },
-        ..warm_health_options(&fixture.fixture)
+    {
+        let base = warm_health_options(&fixture.fixture);
+        HealthExecutionOptions {
+            flags: base.flags.with(HealthExecutionFlags::FILE_SCORES),
+            thresholds: HealthThresholdOverrides {
+                max_crap: Some(30.0),
+                ..HealthThresholdOverrides::default()
+            },
+            coverage_inputs: HealthCoverageInputs {
+                coverage: Some(&fixture.coverage_path),
+                coverage_root: None,
+                coverage_relocated: false,
+                crap_coverage: fallow_engine::health::CrapCoverageChoice::Config,
+            },
+            ..base
+        }
     }
 }
 
@@ -884,30 +986,43 @@ fn assert_istanbul_crap_ingestion_and_matching(report: &HealthReport) {
 }
 
 fn warm_hotspot_ownership_options(fixture: &HotspotOwnershipFixture) -> HealthExecutionOptions<'_> {
-    HealthExecutionOptions {
-        complexity: false,
-        hotspots: true,
-        ownership: true,
-        ownership_emails: Some(EmailMode::Raw),
-        min_commits: Some(3),
-        churn_file: Some(&fixture.churn_file),
-        ..warm_health_options(&fixture.fixture)
+    {
+        let base = warm_health_options(&fixture.fixture);
+        HealthExecutionOptions {
+            flags: base
+                .flags
+                .without(HealthExecutionFlags::COMPLEXITY)
+                .with(HealthExecutionFlags::HOTSPOTS)
+                .with(HealthExecutionFlags::OWNERSHIP),
+            ownership_emails: Some(EmailMode::Raw),
+            min_commits: Some(3),
+            churn_file: Some(&fixture.churn_file),
+            ..base
+        }
     }
 }
 
 fn warm_coverage_gap_health_options(fixture: &WarmEngineFixture) -> HealthExecutionOptions<'_> {
-    HealthExecutionOptions {
-        complexity: false,
-        coverage_gaps: true,
-        enforce_coverage_gap_gate: false,
-        ..warm_health_options(fixture)
+    {
+        let base = warm_health_options(fixture);
+        HealthExecutionOptions {
+            flags: base
+                .flags
+                .without(HealthExecutionFlags::COMPLEXITY)
+                .with(HealthExecutionFlags::COVERAGE_GAPS)
+                .without(HealthExecutionFlags::ENFORCE_COVERAGE_GAP_GATE),
+            ..base
+        }
     }
 }
 
 fn warm_css_deep_health_options(fixture: &WarmEngineFixture) -> HealthExecutionOptions<'_> {
-    HealthExecutionOptions {
-        css_deep: true,
-        ..warm_css_health_options(fixture)
+    {
+        let base = warm_css_health_options(fixture);
+        HealthExecutionOptions {
+            flags: base.flags.with(HealthExecutionFlags::CSS_DEEP),
+            ..base
+        }
     }
 }
 
@@ -942,11 +1057,12 @@ fn component_engine_project_analysis_artifacts(c: &mut Criterion) {
                 let session = load_session(&fixture.root);
                 session
                     .analyze_project_with_artifacts(
-                        &DuplicatesConfig::default(),
+                        &DuplicationConfig::default(),
                         ProjectAnalysisArtifactOptions {
                             retain_complexity_artifacts: true,
                             retain_graph: true,
                             collect_source_fingerprints: true,
+                            source_hashes: fallow_engine::project_analysis::SourceHashes::WithGraph,
                             ..ProjectAnalysisArtifactOptions::default()
                         },
                     )
@@ -997,6 +1113,97 @@ fn component_engine_warm_session_health(c: &mut Criterion) {
     });
 }
 
+fn create_v8_mapped_fixture() -> IstanbulCrapFixture {
+    let temp_dir = TempDir::new().unwrap();
+    let root = temp_dir.path().canonicalize().unwrap();
+    write_file(
+        &root,
+        "package.json",
+        r#"{"name":"bench-v8","private":true,"type":"module","main":"src/module-0.js"}"#,
+    );
+    let mut sources = Vec::new();
+    let mut mappings = Vec::new();
+    let mut line_lengths = Vec::new();
+    let mut offsets = Vec::new();
+    let mut offset = 0;
+    for index in 0..V8_SOURCE_COUNT {
+        let path = format!("src/module-{index}.js");
+        let mut source = format!("export function compute{index}(input) {{\n");
+        for step in 1..=37 {
+            writeln!(source, "  input += {step};").unwrap();
+        }
+        source.push_str("  return input;\n}\n");
+        write_file(&root, &path, &source);
+        sources.push(root.join(path));
+        // Map column zero of each line. At each new source, advance the
+        // source index by one and move the original line from 39 to zero.
+        for (line, text) in source.lines().enumerate() {
+            mappings.push(match (index, line) {
+                (0, 0) => "AAAA",
+                (_, 0) => "ACvCA",
+                _ => "AACA",
+            });
+            offsets.push(offset);
+            line_lengths.push(text.len());
+            offset += text.len() + 1;
+        }
+    }
+    line_lengths.push(0);
+    let mut ranges = vec![serde_json::json!({"startOffset": 0, "endOffset": offset, "count": 1})];
+    for block in 1..2000 {
+        ranges.push(serde_json::json!({
+            "startOffset": offsets[block * 6],
+            "endOffset": offsets[block * 6 + 3],
+            "count": block % 2,
+        }));
+    }
+    let dump = serde_json::json!({
+        "result": [{"url": "file:///bundle.js", "functions": [{
+            "functionName": "", "isBlockCoverage": true, "ranges": ranges
+        }]}],
+        "source-map-cache": {"file:///bundle.js": {
+            "lineLengths": line_lengths,
+            "data": {"version": 3, "sources": sources, "names": [], "mappings": mappings.join(";")}
+        }}
+    });
+    let coverage_temp_dir = TempDir::new().unwrap();
+    let coverage_path = coverage_temp_dir.path().to_path_buf();
+    let bytes = serde_json::to_vec(&dump).unwrap();
+    for index in 0..32 {
+        fs::write(coverage_path.join(format!("coverage-{index}.json")), &bytes).unwrap();
+    }
+    IstanbulCrapFixture {
+        fixture: WarmEngineFixture {
+            session: load_session(&root),
+            fixture: EngineFixture {
+                _temp_dir: temp_dir,
+                root,
+            },
+            config_path: None,
+        },
+        _coverage_temp_dir: coverage_temp_dir,
+        coverage_path,
+    }
+}
+
+fn component_engine_v8_mapped_bundle_many_dumps(c: &mut Criterion) {
+    let fixture = create_v8_mapped_fixture();
+    let options = warm_istanbul_crap_options(&fixture);
+    let run = || {
+        let result =
+            run_ungrouped_health_with_session(&options, None, &fixture.fixture.session, None)
+                .expect("V8 coverage ingestion succeeds");
+        assert_eq!(
+            result.report.summary.istanbul_matched,
+            Some(V8_SOURCE_COUNT)
+        );
+        result
+    };
+    c.bench_function("component_engine_v8_mapped_bundle_many_dumps", |bencher| {
+        bencher.iter(run);
+    });
+}
+
 fn component_engine_warm_session_istanbul_ingestion_crap_matching_many_functions(
     c: &mut Criterion,
 ) {
@@ -1021,6 +1228,33 @@ fn component_engine_warm_session_istanbul_ingestion_crap_matching_many_functions
             });
         },
     );
+}
+
+fn component_engine_istanbul_statement_map(c: &mut Criterion) {
+    let fixture = create_istanbul_statement_map_fixture();
+    let options = warm_istanbul_crap_options(&fixture);
+    let run = || {
+        let result =
+            run_ungrouped_health_with_session(&options, None, &fixture.fixture.session, None)
+                .expect("Istanbul statement map ingestion succeeds");
+        assert_eq!(
+            result.report.summary.istanbul_matched,
+            Some(STATEMENT_MAP_FILE_COUNT * STATEMENT_MAP_FUNCTIONS_PER_FILE)
+        );
+        result
+    };
+    // Half of the statements of each function have hits. A run that skips the
+    // statement tally takes the function hit count, which gives 1.0.
+    assert!(
+        run()
+            .report
+            .file_scores
+            .iter()
+            .all(|score| (score.crap_max - 1.1).abs() < f64::EPSILON)
+    );
+    c.bench_function("component_engine_istanbul_statement_map", |bencher| {
+        bencher.iter(run);
+    });
 }
 
 fn component_engine_warm_session_hotspots_ownership_imported_churn(c: &mut Criterion) {
@@ -1270,6 +1504,8 @@ criterion_group!(
     component_engine_warm_session_complexity_shared,
     component_engine_warm_session_health,
     component_engine_warm_session_istanbul_ingestion_crap_matching_many_functions,
+    component_engine_istanbul_statement_map,
+    component_engine_v8_mapped_bundle_many_dumps,
     component_engine_warm_session_hotspots_ownership_imported_churn,
     component_engine_warm_session_coverage_gaps_many_files,
     component_engine_warm_session_css_health,

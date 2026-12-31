@@ -1,4 +1,4 @@
-// Generated from crates/api/mutation-runner-protocol.json. Do not edit.
+// Generated from crates/mutation-runner/mutation-runner-protocol.json. Do not edit.
 const deepFreeze = (value) => {
   if (value !== null && typeof value === "object") {
     for (const entry of Object.values(value)) deepFreeze(entry);
@@ -9,13 +9,36 @@ const deepFreeze = (value) => {
 
 export const MUTATION_RUNNER_PROTOCOL = deepFreeze({
   schema_version: 1,
-  wire_protocol_version: 1,
+  wire_protocol_version: 2,
   runtime_semantics_version: 1,
   session_token_env: "FALLOW_MUTATION_SESSION_TOKEN",
-  request_types: ["init", "dry_run", "run", "reload", "shutdown"],
-  response_types: ["ready", "dry_run_result", "run_result", "reloaded", "error"],
+  request_types: [
+    "init",
+    "dry_run",
+    "adopt",
+    "check_workers",
+    "run",
+    "reload",
+    "replay",
+    "record",
+    "list_unselected",
+    "shutdown",
+  ],
+  response_types: [
+    "ready",
+    "dry_run_progress",
+    "dry_run_result",
+    "adopted",
+    "workers_checked",
+    "run_result",
+    "reloaded",
+    "replay_result",
+    "record_result",
+    "unselected_listed",
+    "error",
+  ],
   test_statuses: ["pass", "fail", "skip", "todo"],
-  run_statuses: ["killed", "survived", "timeout", "runtime_error"],
+  run_statuses: ["killed", "survived", "timeout", "runtime_error", "host_failure"],
   failure_kinds: ["assertion", "error", "timeout"],
   reload_methods: ["invalidate", "noop", "restart_required"],
   error_codes: [
@@ -36,6 +59,10 @@ export const MUTATION_RUNNER_PROTOCOL = deepFreeze({
     "bail",
     "fresh_modules_per_run",
     "batch_mutants",
+    "replay",
+    "record",
+    "adopt",
+    "worker_check",
   ],
   isolation_modes: ["process", "none"],
   in_band_markers: ["fallow-filtered", "fallow-bailed"],
@@ -44,6 +71,11 @@ export const MUTATION_RUNNER_PROTOCOL = deepFreeze({
     global_name: "__fallowMutation",
     active_function: "__fallow_m_a",
     hit_function: "__fallow_m_c",
+  },
+  replay: {
+    contract_version: 1,
+    sides: ["original", "mutant"],
+    outcomes: ["returned", "threw", "timed_out", "not_callable"],
   },
   runners: [
     {
@@ -55,7 +87,7 @@ export const MUTATION_RUNNER_PROTOCOL = deepFreeze({
     {
       name: "node-test",
       package: "node",
-      min_version: "22.18.0",
+      min_version: "22.23.0",
       max_version_exclusive: "27.0.0",
     },
     {

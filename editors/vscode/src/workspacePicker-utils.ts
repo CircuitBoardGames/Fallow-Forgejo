@@ -3,7 +3,12 @@
  * parse / partition / argv / label rules can be unit-tested in isolation
  * (mirrors the `statusBar-utils.ts` / `analysis-utils.ts` split).
  */
-import type { WorkspaceInfo, WorkspacesOutput } from "./types.js";
+import type { WorkspaceInfo, WorkspacesOutput as Report } from "./types.js";
+
+export type WorkspacesOutput = Pick<
+  Report,
+  "workspace_count" | "workspaces" | "workspace_diagnostics"
+>;
 
 /**
  * The synthetic name persisted to `workspaceState` / read from the
@@ -13,7 +18,7 @@ import type { WorkspaceInfo, WorkspacesOutput } from "./types.js";
 export const CLEAR_WORKSPACE_SCOPE = "";
 
 /** A real package and a generated/platform package, split for display. */
-export interface PartitionedWorkspaces {
+interface PartitionedWorkspaces {
   readonly real: ReadonlyArray<WorkspaceInfo>;
   readonly internal: ReadonlyArray<WorkspaceInfo>;
 }
@@ -43,7 +48,7 @@ const parseWorkspaceDiagnostics = (value: unknown): WorkspacesOutput["workspace_
 };
 
 /**
- * Parse `fallow workspaces --format json` stdout into the typed envelope.
+ * Parse `fallow project workspaces --format json` stdout into the typed envelope.
  * Returns null on empty input, invalid JSON, or a payload missing the
  * `workspaces` array, so the caller can show an actionable message rather
  * than throw. Malformed individual entries are dropped, not fatal.
@@ -102,12 +107,12 @@ export const partitionWorkspaces = (
 };
 
 /**
- * Whether the workspace picker status-bar item is worth showing for a given
- * resolved workspaces list. A single-package repo (or one with no listable
- * workspaces) can never use scoping, so the picker is hidden there to avoid a
- * dead status-bar control. `null` (the list was never probed / unavailable)
- * keeps the item shown, so the picker stays reachable on an older CLI that
- * cannot list workspaces. Pure so the rule is unit-tested without a status bar.
+ * Whether the status bar item offers the workspace picker for a given resolved
+ * workspaces list. A single-package repo (or one with no listable workspaces)
+ * can never use scoping, so the item omits the workspace entry there. `null`
+ * (the list was never probed / unavailable) keeps the entry, so the picker
+ * stays reachable after a failed workspace query. Pure so the rule
+ * is unit-tested without a status bar.
  */
 export const shouldShowWorkspacePicker = (output: WorkspacesOutput | null): boolean => {
   if (output === null) {
@@ -117,7 +122,7 @@ export const shouldShowWorkspacePicker = (output: WorkspacesOutput | null): bool
 };
 
 /** Kinds of entries the picker renders, so the UI layer needs no `vscode` enum here. */
-export type WorkspaceQuickPickItemKind = "clear" | "package" | "separator" | "refresh";
+type WorkspaceQuickPickItemKind = "clear" | "package" | "separator" | "refresh";
 
 /**
  * A vscode-agnostic description of one QuickPick row. The picker maps these to
@@ -181,28 +186,14 @@ export const buildWorkspaceQuickPickItems = (
 };
 
 /**
- * The status-bar label for the picker item. Unscoped reads
- * `$(layers) Fallow: All`; a scoped selection reads `$(layers) <pkg>`.
- * Pure so it can be unit-tested without a status-bar mock.
- */
-export const renderWorkspaceStatusBarText = (active: string): string =>
-  active === CLEAR_WORKSPACE_SCOPE ? "$(layers) Fallow: All" : `$(layers) ${active}`;
-
-/**
- * Disclosure appended to the picker tooltip and select/clear toasts. The scope
- * drives the CLI-backed views (Unused Code, Duplicates, Health, Security); the
+ * Disclosure appended to the select/clear toasts. The scope
+ * drives the CLI-backed views (Unused Code, Duplication, Health, Security); the
  * LSP is not yet workspace-scoped, so editor gutter diagnostics stay
  * project-wide. Stated plainly so a scoped developer is not surprised by
  * whole-project squiggles. Health and Security ARE scoped (see #906 C2).
  */
 export const WORKSPACE_SCOPE_DISCLOSURE =
-  "Scopes the Unused Code, Duplicates, Health, and Security views; editor diagnostics remain project-wide for now.";
-
-/** Tooltip for the picker status-bar item. Neutral copy: it scopes, not judges. */
-export const renderWorkspaceStatusBarTooltip = (active: string): string =>
-  active === CLEAR_WORKSPACE_SCOPE
-    ? `Fallow: analyzing the whole project. Click to scope to a single workspace. ${WORKSPACE_SCOPE_DISCLOSURE}`
-    : `Fallow: scoped to ${active}. Click to change or clear the scope. ${WORKSPACE_SCOPE_DISCLOSURE}`;
+  "Scopes the Unused Code, Duplication, Health, and Security views; editor diagnostics remain project-wide for now.";
 
 /**
  * Resolve the effective workspace scope. A per-folder `workspaceState`

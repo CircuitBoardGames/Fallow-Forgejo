@@ -28,7 +28,7 @@ use std::sync::OnceLock;
 
 use fallow_config::{ResolvedConfig, WorkspaceInfo};
 use fallow_output::{PackageBaselineStatus, RequestName, RequestOutcome};
-use fallow_types::duplicates::DuplicationReport;
+use fallow_types::duplication::DuplicationReport;
 use fallow_types::results::AnalysisResults;
 use rustc_hash::FxHashSet;
 
@@ -51,6 +51,11 @@ pub enum ChangeScopeOwner {
     /// refs in a base snapshot and never hides a finding that the comparison
     /// needs.
     Caller,
+    /// Like [`ChangeScopeOwner::Caller`], but the run applies neither its
+    /// change scope nor its diff to a finding that an audit compares.
+    /// `audit --gate new-only` compares each one with the base first, because
+    /// a change can introduce a finding outside the changed files.
+    CallerComparingWithBase,
 }
 
 /// The change-scope inputs of one run.
@@ -144,6 +149,13 @@ fn resolve_packages(
     config: &ResolvedConfig,
     workspaces: &[WorkspaceInfo],
 ) -> Result<ResolvedPackages, PackageBaselineError> {
+    if config.config_root.is_some() && config.workspace_changed_since.contains_key(".") {
+        return Ok(stood_down(
+            "unknown-workspace",
+            "the selected package is the analysis root",
+            "Run from the config directory to compare its workspace packages.",
+        ));
+    }
     match PackageChangeScope::resolve(&config.root, &config.workspace_changed_since, workspaces) {
         Ok(packages) => Ok(ResolvedPackages {
             packages,
@@ -174,7 +186,7 @@ fn resolve_packages(
             Ok(stood_down(
                 "unknown-workspace",
                 &format!("'{key}' names no workspace package of this project{hint}"),
-                "Use a workspace root as `fallow list --workspaces` prints it.",
+                "Use a workspace root as `fallow project workspaces` prints it.",
             ))
         }
         Err(err) => Err(err),
@@ -204,6 +216,8 @@ pub struct ChangeScope {
     kind: ChangeScopeKind,
     global_ref: bool,
     outcome: Option<RequestOutcome>,
+    /// The owner is [`ChangeScopeOwner::CallerComparingWithBase`].
+    keeps_compared_findings: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -232,12 +246,17 @@ impl ChangeScope {
         workspaces: &[WorkspaceInfo],
     ) -> Result<Self, PackageBaselineError> {
         let global_ref = request.global_ref || request.files.is_some();
+        let keeps_compared_findings = request.owner == ChangeScopeOwner::CallerComparingWithBase;
         if let Some(files) = request.files {
-            return Ok(Self::changed_files(files));
+            return Ok(Self {
+                keeps_compared_findings,
+                ..Self::changed_files(files)
+            });
         }
         if !request.reads_package_baselines(config) {
             return Ok(Self {
                 global_ref,
+                keeps_compared_findings,
                 ..Self::default()
             });
         }
@@ -251,6 +270,7 @@ impl ChangeScope {
                 .map_or(ChangeScopeKind::Full, ChangeScopeKind::Packages),
             global_ref,
             outcome: Some(resolved.outcome),
+            keeps_compared_findings,
         })
     }
 
@@ -261,13 +281,14 @@ impl ChangeScope {
             kind: ChangeScopeKind::Files(NormalizedChangedFiles::new(files)),
             global_ref: true,
             outcome: None,
+            keeps_compared_findings: false,
         }
     }
 
     /// The `scope_reasons` channel that narrowed the run, when a change ref
     /// did: the package map, or a global ref. The saved-baseline comparison of
     /// `check` and finding-id queries read this: a finding outside the scope
-    /// is hidden, not gone. `dupes` compares its baseline with the report
+    /// is hidden, not gone. `duplication` compares its baseline with the report
     /// before the package map narrows it, so it reads only the global ref.
     #[must_use]
     pub const fn scope_reason(&self) -> Option<fallow_output::ScopeReason> {
@@ -312,6 +333,19 @@ impl ChangeScope {
         })
     }
 
+    /// Whether the scope keeps every finding: no changed-file set and no
+    /// package baselines narrow the run.
+    #[must_use]
+    pub(crate) const fn is_full(&self) -> bool {
+        matches!(self.kind, ChangeScopeKind::Full)
+    }
+
+    /// Whether the caller compares the findings with a base before it narrows
+    /// them (see [`ChangeScopeOwner::CallerComparingWithBase`]).
+    pub(crate) const fn keeps_compared_findings(&self) -> bool {
+        self.keeps_compared_findings
+    }
+
     /// Whether a finding owned by `path` is in scope.
     #[must_use]
     pub fn contains(&self, path: &Path) -> bool {
@@ -325,7 +359,7 @@ impl ChangeScope {
 
     /// Keep the dead-code findings in scope.
     pub(crate) fn retain_dead_code(&self, results: &mut AnalysisResults) {
-        match &self.kind {
+        let retain = |results: &mut AnalysisResults| match &self.kind {
             ChangeScopeKind::Full => {}
             ChangeScopeKind::Files(files) => {
                 crate::changed_files::filter_results_by_path_scope(results, files);
@@ -333,6 +367,11 @@ impl ChangeScope {
             ChangeScopeKind::Packages(packages) => {
                 crate::changed_files::filter_results_by_path_scope(results, packages);
             }
+        };
+        if self.keeps_compared_findings {
+            crate::audit::audit_keys::keeping_compared_findings(results, retain);
+        } else {
+            retain(results);
         }
     }
 
@@ -380,14 +419,13 @@ pub fn package_baseline_statuses(
             let prefix = scope
                 .project_root()
                 .strip_prefix(&root)
-                .map(|relative| {
+                .map_or_default(|relative| {
                     relative
                         .components()
                         .map(|component| component.as_os_str().to_string_lossy())
                         .collect::<Vec<_>>()
                         .join("/")
-                })
-                .unwrap_or_default();
+                });
             scope
                 .configured_baselines()
                 .map(move |(key, reference)| PackageBaselineStatus {

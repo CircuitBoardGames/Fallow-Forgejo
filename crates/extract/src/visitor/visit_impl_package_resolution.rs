@@ -7,7 +7,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::DynamicImportInfo;
 use crate::js_text::JsText;
-use fallow_types::extract::{ImportInfo, ImportLoadKind, ImportedName};
+use fallow_types::extract::{DeclarationScope, ImportInfo, ImportLoadKind, ImportedName};
 
 use super::super::ModuleInfoExtractor;
 use super::super::helpers::is_meta_url_arg;
@@ -64,19 +64,106 @@ pub(super) fn program_has_module_syntax(program: &Program<'_>) -> bool {
     })
 }
 
-/// Whether TypeScript reads the program as adding to the global scope: a
-/// script file (no top-level import or export, see
-/// [`program_has_module_syntax`]), or a module file with a top-level
-/// `declare global` block or string-named `declare module` block (an ambient
-/// module declaration or a module augmentation).
-pub(super) fn program_has_global_declarations(program: &Program<'_>, is_module_file: bool) -> bool {
-    !is_module_file
-        || program.body.iter().any(|statement| {
+/// How TypeScript treats the program's top-level declarations in the global
+/// scope.
+///
+/// A module file (top-level import or export, see
+/// [`program_has_module_syntax`]) has [`DeclarationScope::Global`] when it
+/// carries a top-level `declare global` or string-named `declare module`
+/// block, and [`DeclarationScope::Module`] otherwise. A script file (no
+/// top-level import or export) has [`DeclarationScope::AmbientScript`] when it
+/// has no directives, no runtime statements, and at least one ambient or
+/// global type declaration; otherwise it has [`DeclarationScope::Global`].
+pub(super) fn program_declaration_scope(
+    program: &Program<'_>,
+    is_module_file: bool,
+) -> DeclarationScope {
+    if is_module_file {
+        let has_global_block = program.body.iter().any(|statement| {
             matches!(
                 statement,
                 Statement::TSGlobalDeclaration(_) | Statement::TSExternalModuleDeclaration(_)
             )
-        })
+        });
+        return if has_global_block {
+            DeclarationScope::Global
+        } else {
+            DeclarationScope::Module
+        };
+    }
+    if program_is_ambient_script(program) {
+        DeclarationScope::AmbientScript
+    } else {
+        DeclarationScope::Global
+    }
+}
+
+fn program_is_ambient_script(program: &Program<'_>) -> bool {
+    if !program.directives.is_empty() {
+        return false;
+    }
+    let mut has_declaration = false;
+    for statement in &program.body {
+        if matches!(statement, Statement::EmptyStatement(_)) {
+            continue;
+        }
+        if !statement_is_ambient_declaration(statement) {
+            return false;
+        }
+        has_declaration = true;
+    }
+    has_declaration
+}
+
+fn statement_is_ambient_declaration(statement: &Statement<'_>) -> bool {
+    match statement {
+        Statement::TSNamespaceExportDeclaration(_)
+        | Statement::TSGlobalDeclaration(_)
+        | Statement::TSTypeAliasDeclaration(_)
+        | Statement::TSInterfaceDeclaration(_) => true,
+        Statement::TSExternalModuleDeclaration(module) => module.declare,
+        Statement::VariableDeclaration(var) => var.declare,
+        Statement::FunctionDeclaration(func) => func.declare,
+        Statement::ClassDeclaration(class) => class.declare,
+        Statement::TSEnumDeclaration(enumd) => enumd.declare,
+        Statement::TSNamespaceDeclaration(namespace) => namespace_is_purely_ambient(namespace),
+        _ => false,
+    }
+}
+
+/// Whether a `namespace` declaration emits no JavaScript: either it carries
+/// `declare`, or every statement in its body is an interface, a type alias, or
+/// a nested non-instantiated namespace. TypeScript emits a runtime IIFE for a
+/// non-`declare` namespace that holds `declare` members or an empty `;`.
+fn namespace_is_purely_ambient(namespace: &TSNamespaceDeclaration<'_>) -> bool {
+    if namespace.declare {
+        return true;
+    }
+    match &namespace.body {
+        TSNamespaceDeclarationBody::TSNamespaceDeclaration(inner) => {
+            namespace_is_purely_ambient(inner)
+        }
+        TSNamespaceDeclarationBody::TSModuleBlock(block) => {
+            block.directives.is_empty() && block.body.iter().all(namespace_stmt_is_non_instantiated)
+        }
+    }
+}
+
+fn namespace_stmt_is_non_instantiated(statement: &Statement<'_>) -> bool {
+    match statement {
+        Statement::TSInterfaceDeclaration(_) | Statement::TSTypeAliasDeclaration(_) => true,
+        Statement::TSNamespaceDeclaration(inner) => {
+            !inner.declare && namespace_is_purely_ambient(inner)
+        }
+        Statement::ExportDeclaration(export) => match &export.declaration {
+            Declaration::TSInterfaceDeclaration(_) | Declaration::TSTypeAliasDeclaration(_) => true,
+            Declaration::TSNamespaceDeclaration(inner) => {
+                !inner.declare && namespace_is_purely_ambient(inner)
+            }
+            _ => false,
+        },
+        _ => false,
+    }
 }
 
 impl ModuleInfoExtractor {
@@ -88,27 +175,44 @@ impl ModuleInfoExtractor {
     pub(super) fn record_triple_slash_references(&mut self, program: &Program<'_>) {
         self.triple_slash_reference_paths = triple_slash_reference_paths(program);
         for directive in triple_slash_type_references(program) {
-            self.imports.push(ImportInfo {
-                source: directive.package,
-                imported_name: ImportedName::SideEffect,
-                local_name: String::new(),
-                is_type_only: true,
-                is_type_only_star: false,
-                from_style: false,
-                span: directive.span,
-                source_span: directive.value_span,
-            });
+            self.push_import(
+                ImportInfo::new(directive.package, ImportedName::SideEffect, String::new())
+                    .with_spans(
+                        directive.span,
+                        directive.value_span,
+                        oxc_span::Span::default(),
+                    )
+                    .with_type_only(true),
+            );
         }
     }
 }
 
-/// The `path` values of every `/// <reference path="..." />` directive in the
-/// program, in source order. `types`, `lib` and `no-default-lib` directives
-/// name packages or compiler settings, not files, and are skipped.
+/// End byte offset of the leading comment zone before the first directive or
+/// statement. TypeScript only honors triple-slash directives in this zone.
+fn leading_comment_end(program: &Program<'_>) -> u32 {
+    [
+        program
+            .directives
+            .first()
+            .map(|directive| directive.span.start),
+        program.body.first().map(|statement| statement.span().start),
+    ]
+    .into_iter()
+    .flatten()
+    .min()
+    .unwrap_or(program.span.end)
+}
+
+/// The `path` values of every leading `/// <reference path="..." />` directive
+/// in the program, in source order. `types`, `lib` and `no-default-lib`
+/// directives name packages or compiler settings, not files, and are skipped.
 fn triple_slash_reference_paths(program: &Program<'_>) -> Vec<String> {
+    let leading_end = leading_comment_end(program);
     program
         .comments
         .iter()
+        .take_while(|comment| comment.span.end <= leading_end)
         .filter(|comment| comment.is_line())
         .filter_map(|comment| {
             reference_directive_path(comment.content_span().source_text(program.source_text))
@@ -141,17 +245,7 @@ struct TypeReferenceDirective {
 /// manifest lists a package named `node`, so an import of it would only add a
 /// false unlisted dependency when `@types/node` comes from a hoisted install.
 fn triple_slash_type_references(program: &Program<'_>) -> Vec<TypeReferenceDirective> {
-    let leading_end = [
-        program
-            .directives
-            .first()
-            .map(|directive| directive.span.start),
-        program.body.first().map(|statement| statement.span().start),
-    ]
-    .into_iter()
-    .flatten()
-    .min()
-    .unwrap_or(program.span.end);
+    let leading_end = leading_comment_end(program);
     program
         .comments
         .iter()
@@ -219,7 +313,7 @@ fn reference_directive_attribute<'c>(content: &'c str, name: &str) -> Option<(&'
 /// The package that a resolution specifier names: everything before the
 /// first `/`, or before the second `/` for a scoped package. A subpath, such
 /// as `pkg/lib/tsc`, resolves inside the package, so it names `pkg` too.
-fn package_from_resolution_specifier(specifier: &str) -> Option<String> {
+pub(super) fn package_from_resolution_specifier(specifier: &str) -> Option<String> {
     if !is_package_resolution_specifier(specifier) {
         return None;
     }
@@ -377,12 +471,6 @@ fn is_bin_name_char(ch: char) -> bool {
     ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.' | '+' | '@')
 }
 
-/// The directory name of installed packages.
-const NODE_MODULES: &str = "node_modules";
-
-/// A URL path that starts in the `node_modules` directory of the file.
-const NODE_MODULES_PREFIX: &str = "node_modules/";
-
 /// The static part of a `new URL()` path: the full text of a string literal,
 /// or the text of a template literal up to the last `/` before the first
 /// `${}`. A template such as `./node_modules/pkg/${name}.svg` gives
@@ -402,37 +490,6 @@ fn static_new_url_path<'a>(arg: &'a Argument<'_>) -> Option<Cow<'a, str>> {
     }
 }
 
-/// The package that a relative path through `node_modules` locates, as in
-/// `./node_modules/icon-pack/svgs/`, `node_modules/icon-pack/a.svg` or
-/// `../node_modules/@scope/pkg/a.svg`.
-///
-/// The last `node_modules` segment gives the package, so a pnpm store path
-/// (`node_modules/.pnpm/x@1/node_modules/pkg`) gives `pkg`. A name that
-/// starts with `.`, such as `.bin` or `.pnpm`, is not a package. A query or a
-/// fragment (`?raw`, `#x`) is not part of the path.
-fn package_in_node_modules_path(path: &str) -> Option<String> {
-    if !(path.starts_with("./") || path.starts_with("../") || path.starts_with(NODE_MODULES_PREFIX))
-    {
-        return None;
-    }
-    let path = path.split(['?', '#']).next().unwrap_or(path);
-    let segments: Vec<&str> = path.split('/').collect();
-    let index = segments
-        .iter()
-        .rposition(|segment| *segment == NODE_MODULES)?;
-    let name = *segments.get(index + 1)?;
-    if name.is_empty() || name.starts_with('.') {
-        return None;
-    }
-    if !name.starts_with('@') {
-        return Some(name.to_string());
-    }
-    let package = segments
-        .get(index + 2)
-        .filter(|package| !package.is_empty() && !package.starts_with('.'))?;
-    Some(format!("{name}/{package}"))
-}
-
 impl ModuleInfoExtractor {
     /// Credit the package that `new URL("./node_modules/<pkg>/...", import.meta.url)`
     /// locates. The path is a string literal or a template literal. The path names a file or a directory of the installed package,
@@ -443,7 +500,10 @@ impl ModuleInfoExtractor {
             && expr.arguments.len() == 2
             && is_meta_url_arg(&expr.arguments[1])
             && let Some(path) = expr.arguments.first().and_then(static_new_url_path)
-            && let Some(package_name) = package_in_node_modules_path(&path)
+            && (path.starts_with("./")
+                || path.starts_with("../")
+                || path.starts_with("node_modules/"))
+            && let Some(package_name) = crate::node_modules_path::package(&path)
         {
             self.push_package_path_references(vec![package_name]);
         }
@@ -507,6 +567,7 @@ impl ModuleInfoExtractor {
             let references = self.package_references_from_argument(arg);
             self.push_package_path_references(references);
             self.try_record_package_resolve_site(call);
+            self.try_record_package_resolve_specifier(arg, call.span);
         }
 
         if let Expression::Identifier(callee) = &call.callee
@@ -546,6 +607,27 @@ impl ModuleInfoExtractor {
         self.package_resolve_sites.push((package_name, call.span));
     }
 
+    /// Record the raw non-relative literal specifier of a direct
+    /// `require.resolve(...)` or `import.meta.resolve(...)` call, keeping
+    /// subpaths and options arguments for package-level policy checks.
+    fn try_record_package_resolve_specifier(&mut self, arg: &Argument<'_>, span: Span) {
+        let Some(specifier) = static_string_argument(arg) else {
+            return;
+        };
+        if specifier.is_empty()
+            || specifier == "."
+            || specifier == ".."
+            || specifier.starts_with("./")
+            || specifier.starts_with("../")
+            || specifier.starts_with('/')
+            || specifier.starts_with('\\')
+        {
+            return;
+        }
+        self.package_resolve_specifiers
+            .push((specifier.into_owned(), span));
+    }
+
     /// Record `require.resolve('./file')` as a reference to a project file.
     ///
     /// The call returns a path, and code hands that path to a consumer that
@@ -573,6 +655,7 @@ impl ModuleInfoExtractor {
             source: source.to_string(),
             span: call.span,
             destructured_names: Vec::new(),
+            destructured_locals: Vec::new(),
             local_name: Some(String::new()),
             is_speculative: true,
             value_escapes: false,
@@ -588,7 +671,12 @@ impl ModuleInfoExtractor {
     /// declares an ambient module, which uses nothing. A wildcard pattern such
     /// as `'*.svg'` and a relative path name no package.
     pub(super) fn record_module_augmentation(&mut self, decl: &TSExternalModuleDeclaration<'_>) {
-        if !self.is_module_file || self.ambient_module_depth > 0 || decl.body.is_none() {
+        if !self
+            .flags
+            .contains(crate::visitor::VisitorFlags::IS_MODULE_FILE)
+            || self.ambient_module_depth > 0
+            || decl.body.is_none()
+        {
             return;
         }
         let specifier = &*decl.id.value.text();
@@ -609,6 +697,9 @@ impl ModuleInfoExtractor {
     /// follow, such as a child process. The analysis maps the name to the
     /// package that declares the binary and credits that package.
     pub(super) fn record_bin_path_references(&mut self, text: &str) {
+        if text.len() < NODE_MODULES_BIN.len() {
+            return;
+        }
         for name in bin_names_in_text(text) {
             if !self.bin_path_references.iter().any(|known| known == name) {
                 self.bin_path_references.push(name.to_string());
@@ -616,7 +707,7 @@ impl ModuleInfoExtractor {
         }
     }
 
-    fn push_package_path_references(&mut self, references: Vec<String>) {
+    pub(in crate::visitor) fn push_package_path_references(&mut self, references: Vec<String>) {
         for package_name in references {
             if !self.package_path_references.contains(&package_name) {
                 self.package_path_references.push(package_name);

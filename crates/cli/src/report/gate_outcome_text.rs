@@ -20,40 +20,34 @@
 //! integration that knows which gates the repository armed keeps ownership of
 //! the failing exit.
 
+use fallow_output::GateVerdict as GateLine;
 use serde_json::Value;
-
-/// One gate's verdict, read off a saved or live envelope.
-pub struct GateLine {
-    pub name: String,
-    pub status: String,
-    pub enforced: bool,
-    pub observed: Option<f64>,
-    pub threshold: Option<f64>,
-    pub threshold_label: Option<String>,
-    /// The files a file-judging gate named, each as `path: reason`.
-    pub files: Vec<String>,
-}
 
 /// How many files a gate line names before it says "and N more", so a run with
 /// many broken files keeps a one-line summary.
 const MAX_NAMED_FILES: usize = 5;
 
-impl GateLine {
+/// The CLI text of one gate verdict. The facts and the number rule come from
+/// [`fallow_output::GateVerdict`], so the MCP result shows the same numbers.
+trait GateText {
+    fn measured_clause(&self) -> String;
+    fn described(&self) -> String;
+    fn files_clause(&self) -> String;
+    fn row_observed(&self) -> String;
+    fn row_threshold(&self) -> Option<String>;
+}
+
+impl GateText for GateLine {
     /// The trailing `(85 against 90)` clause, when the gate compared something.
     fn measured_clause(&self) -> String {
-        match (
-            self.observed,
-            self.threshold,
-            self.threshold_label.as_deref(),
-        ) {
-            (Some(observed), Some(threshold), _) => {
-                format!(" ({} against {})", trim_num(observed), trim_num(threshold))
-            }
-            (Some(observed), None, Some(label)) => {
-                format!(" ({} at or above {label})", trim_num(observed))
-            }
-            (Some(observed), None, None) => format!(" ({})", trim_num(observed)),
-            _ => String::new(),
+        match (self.observed_text(), self.observed_adjustment) {
+            (Some(_), Some(adjustment)) => format!(
+                " ({}; {})",
+                self.row_observed(),
+                fallow_output::gate_adjustment_text(adjustment)
+            ),
+            (Some(_), None) => format!(" ({})", self.row_observed()),
+            (None, _) => String::new(),
         }
     }
 
@@ -67,16 +61,23 @@ impl GateLine {
 
     /// `src/a.ts: 1 parser error, the parser recovered; and 2 more`.
     fn files_clause(&self) -> String {
-        let mut named: Vec<&str> = self
+        let mut named: Vec<String> = self
             .files
             .iter()
             .take(MAX_NAMED_FILES)
-            .map(String::as_str)
+            .map(|file| {
+                let path = fallow_output::display_text(&file.path);
+                match &file.parse {
+                    Some(parse) => {
+                        format!("{path}: {}", crate::gates::parse_error_reason(parse))
+                    }
+                    None => path.into_owned(),
+                }
+            })
             .collect();
         let rest = self.files.len().saturating_sub(MAX_NAMED_FILES);
-        let more = format!("and {rest} more");
         if rest > 0 {
-            named.push(&more);
+            named.push(format!("and {rest} more"));
         }
         named.join("; ")
     }
@@ -87,39 +88,25 @@ impl GateLine {
     /// A row with an empty `observed` renders as a bare label in the check run
     /// and as `Fallow / <id>: ` in a split commit status, so a gate that
     /// measured nothing says what it concluded instead.
-    fn observed_text(&self) -> String {
+    fn row_observed(&self) -> String {
+        let Some(observed) = self.observed_text() else {
+            return self.status.clone();
+        };
         match (
-            self.observed,
-            self.threshold,
+            self.threshold_number_text(),
             self.threshold_label.as_deref(),
         ) {
-            (Some(observed), Some(threshold), _) => {
-                format!("{} against {}", trim_num(observed), trim_num(threshold))
-            }
-            (Some(observed), None, Some(label)) => {
-                format!("{} at or above {label}", trim_num(observed))
-            }
-            (Some(observed), None, None) => trim_num(observed),
-            _ => self.status.clone(),
+            (Some(threshold), _) => format!("{observed} against {threshold}"),
+            (None, Some(label)) => format!("{observed} at or above {label}"),
+            (None, None) => observed,
         }
     }
 
     /// The `threshold` display text, `None` when the gate has no threshold to
     /// show.
-    fn threshold_text(&self) -> Option<String> {
-        self.threshold
-            .map(trim_num)
+    fn row_threshold(&self) -> Option<String> {
+        self.threshold_number_text()
             .or_else(|| self.threshold_label.clone())
-    }
-}
-
-/// Render a whole number without a trailing `.0`, so a count of three reads as
-/// `3` in prose while the wire keeps it a JSON number.
-fn trim_num(value: f64) -> String {
-    if value.fract() == 0.0 {
-        format!("{value:.0}")
-    } else {
-        format!("{value}")
     }
 }
 
@@ -127,60 +114,8 @@ fn trim_num(value: f64) -> String {
 ///
 /// Returns an empty vector when the run armed no gate, which is every run
 /// produced before this object existed and every run that asked for nothing.
-pub fn read_gate_outcomes(envelope: &Value) -> Vec<GateLine> {
-    let Some(map) = envelope.get("gate_outcomes").and_then(Value::as_object) else {
-        return Vec::new();
-    };
-    map.iter()
-        .filter_map(|(name, entry)| {
-            Some(GateLine {
-                name: name.clone(),
-                status: entry.get("status")?.as_str()?.to_owned(),
-                enforced: entry.get("enforced").and_then(Value::as_bool)?,
-                observed: entry.get("observed").and_then(Value::as_f64),
-                threshold: entry.get("threshold").and_then(Value::as_f64),
-                threshold_label: entry
-                    .get("threshold_label")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned),
-                files: read_gate_files(entry),
-            })
-        })
-        .collect()
-}
-
-/// Read the `files` of one gate entry as `path: reason` lines. An item without
-/// a `path` is skipped, and an item without the parser facts names only the
-/// path, so a newer file-judging gate still reads.
-fn read_gate_files(entry: &Value) -> Vec<String> {
-    let Some(items) = entry.get("files").and_then(Value::as_array) else {
-        return Vec::new();
-    };
-    items
-        .iter()
-        .filter_map(|item| {
-            let path = item.get("path")?.as_str()?;
-            let error_count = item
-                .get("error_count")
-                .and_then(Value::as_u64)
-                .and_then(|count| u32::try_from(count).ok());
-            let panicked = item.get("panicked").and_then(Value::as_bool);
-            let reason = (item.get("reason").and_then(Value::as_str) == Some("nesting-too-deep"))
-                .then_some(fallow_output::GateFileReason::NestingTooDeep);
-            Some(match (error_count, panicked) {
-                (Some(error_count), Some(panicked)) => format!(
-                    "{path}: {}",
-                    crate::gates::parse_error_reason(&fallow_output::GateFile {
-                        path: path.to_owned(),
-                        error_count,
-                        panicked,
-                        reason,
-                    })
-                ),
-                _ => path.to_owned(),
-            })
-        })
-        .collect()
+fn read_gate_outcomes(envelope: &Value) -> Vec<GateLine> {
+    fallow_output::read_gate_verdicts(envelope.get("gate_outcomes"))
 }
 
 /// The four outcomes, kept apart.
@@ -228,7 +163,7 @@ fn join(gates: &[&GateLine]) -> String {
 /// A one-line verdict for the job summary, the pull-request comment and the
 /// merge-request note, or `None` when the run armed no gate.
 ///
-/// Reads as an inventory ("Gate outcomes: failed X; passed Y.") rather than as
+/// Reads as an inventory ("Gates: failed X; passed Y.") rather than as
 /// a verdict of its own. The pull-request comment already carries a
 /// check-run-derived heading, and a line starting "Gates failed" sat under a
 /// "Quality gate passed" heading as a flat contradiction; naming the outcomes
@@ -237,9 +172,9 @@ fn join(gates: &[&GateLine]) -> String {
 /// Informational on purpose. Whether a tripped gate should fail the build is
 /// the consumer's decision, not this renderer's: `enforced` describes the
 /// CLI's own exit code, and the GitHub Action deliberately does not pass
-/// `--fail-on-issues` to the CLI, so a gate this line calls enforced may sit on
-/// a job the repository has configured to pass. The line says what happened and
-/// the integration decides what to do about it.
+/// `--fail-on-findings` to the CLI, so the action can fail a job on a gate that
+/// the CLI did not enforce. The line therefore says only what each gate
+/// concluded, never whether it fails the run; the job status says that.
 pub fn summary_line(envelope: &Value) -> Option<String> {
     let gates = read_gate_outcomes(envelope);
     if gates.is_empty() {
@@ -248,13 +183,7 @@ pub fn summary_line(envelope: &Value) -> Option<String> {
     let parts = partition(&gates);
     let mut clauses: Vec<String> = Vec::new();
     if !parts.failed.is_empty() {
-        let enforced = parts.failed.iter().filter(|gate| gate.enforced).count();
-        let suffix = if enforced == 0 {
-            " (none of which fails this run)"
-        } else {
-            ""
-        };
-        clauses.push(format!("failed {}{suffix}", join(&parts.failed)));
+        clauses.push(format!("failed {}", join(&parts.failed)));
     }
     if !parts.warned.is_empty() {
         clauses.push(format!("warned {}", join(&parts.warned)));
@@ -263,14 +192,45 @@ pub fn summary_line(envelope: &Value) -> Option<String> {
         clauses.push(format!("stood down {}", join(&parts.skipped)));
     }
     if !parts.passed.is_empty() {
-        clauses.push(format!("passed {}", join(&parts.passed)));
+        // A passed gate names no measured value: "0 at or above error" says
+        // nothing that "passed" does not.
+        let names: Vec<&str> = parts.passed.iter().map(|gate| gate.name.as_str()).collect();
+        clauses.push(format!("passed {}", names.join(", ")));
     }
-    Some(format!("Gate outcomes: {}.", clauses.join("; ")))
+    Some(format!("Gates: {}.", clauses.join("; ")))
+}
+
+/// Whether the sticky comment of the same envelope says "Quality gate failed":
+/// an enforced gate failed, or a findings gate failed because a finding has the
+/// `error` severity. An unenforced gate of another kind, for example a stale
+/// baseline, leaves the verdict at "Review needed", as in the comment.
+pub fn verdict_gate_failed(envelope: &Value) -> bool {
+    const FINDINGS_GATES: [&str; 3] = [
+        "error-severity-findings",
+        "health-findings",
+        "duplication-findings",
+    ];
+    envelope
+        .get("gate_outcomes")
+        .and_then(Value::as_object)
+        .is_some_and(|gates| {
+            gates.iter().any(|(name, gate)| {
+                gate.get("status").and_then(Value::as_str) == Some("fail")
+                    && (gate.get("enforced").and_then(Value::as_bool) == Some(true)
+                        || FINDINGS_GATES.contains(&name.as_str()))
+            })
+        })
 }
 
 /// Gates that print their own stderr line in every mode, also under
 /// `--quiet`. The exit-reason line does not repeat them.
-const GATES_WITH_OWN_LINE: [&str; 3] = ["parse-error", "stale-baseline", "baseline-growth"];
+const GATES_WITH_OWN_LINE: [&str; 5] = [
+    "parse-error",
+    "stale-baseline",
+    "baseline-growth",
+    "guardrail-weakening",
+    "stale-threshold-override",
+];
 
 /// The stderr line that says which enforced gates made the run exit with
 /// `code`, or `None` when the run passed or when every failed gate already
@@ -281,7 +241,7 @@ const GATES_WITH_OWN_LINE: [&str; 3] = ["parse-error", "stale-baseline", "baseli
 /// `--quiet` show no report, so without this line a CI log shows exit 1 and no
 /// cause.
 ///
-/// `fail_on_issues` is true under `--fail-on-issues` and `--ci`. Those flags
+/// `fail_on_findings` is true under `--fail-on-findings` and `--ci`. Those flags
 /// promote a `warn` rule to `error`, so the line then names the flag instead of
 /// the advice to set a rule to `warn`.
 ///
@@ -291,7 +251,7 @@ const GATES_WITH_OWN_LINE: [&str; 3] = ["parse-error", "stale-baseline", "baseli
 pub fn exit_reason_line(
     gates: Option<&fallow_output::GateOutcomes>,
     code: u8,
-    fail_on_issues: bool,
+    fail_on_findings: bool,
     own_lines: &[fallow_output::GateName],
 ) -> Option<String> {
     if code == 0 {
@@ -314,10 +274,10 @@ pub fn exit_reason_line(
     let refs: Vec<&GateLine> = failed.iter().collect();
     let noun = if refs.len() == 1 { "gate" } else { "gates" };
     let mut line = format!("Exit code {code}: {noun} {} failed.", join(&refs));
-    if fail_on_issues {
+    if fail_on_findings {
         if failed.iter().any(|gate| exit_hint(&gate.name).is_some()) {
             line.push(' ');
-            line.push_str(FAIL_ON_ISSUES_HINT);
+            line.push_str(FAIL_ON_FINDINGS_HINT);
         }
         return Some(line);
     }
@@ -328,60 +288,19 @@ pub fn exit_reason_line(
     Some(line)
 }
 
-/// The stderr line of a bare machine run that exits 0 although a findings gate
-/// failed, or `None` when no such gate failed.
-///
-/// Without `--fail-on-issues`, bare `fallow` in a machine format publishes the
-/// findings gates with `enforced: false` and exits 0, while `fallow dead-code`
-/// exits 1 on the same findings. Without this line, the exit code looks like a
-/// pass (#3826). `format` is the `--format` spelling, so the line names the
-/// run the way the user typed it.
-pub fn unenforced_gates_line(
-    gates: Option<&fallow_output::GateOutcomes>,
-    format: &str,
-) -> Option<String> {
-    let envelope = serde_json::json!({ "gate_outcomes": gates? });
-    let failed: Vec<GateLine> = read_gate_outcomes(&envelope)
-        .into_iter()
-        .filter(|gate| {
-            gate.status == "fail"
-                && !gate.enforced
-                && crate::gates::FAIL_ON_ISSUES_GATES
-                    .iter()
-                    .any(|name| name.as_str() == gate.name)
-        })
-        .collect();
-    if failed.is_empty() {
-        return None;
-    }
-    let refs: Vec<&GateLine> = failed.iter().collect();
-    let (noun, pronoun) = if refs.len() == 1 {
-        ("gate", "it")
-    } else {
-        ("gates", "them")
-    };
-    Some(format!(
-        "Exit code 0: {noun} {} failed, but bare fallow does not enforce {pronoun} in \
-         --format {format}. To exit 1 on {pronoun}, pass --fail-on-issues.",
-        join(&refs)
-    ))
-}
-
-/// The hint for a findings gate under `--fail-on-issues` or `--ci`. A rule
-/// set to `warn` does not help there, because the flag promotes it to `error`.
-const FAIL_ON_ISSUES_HINT: &str = "Under --fail-on-issues (also set by --ci), a rule set to \
-     \"warn\" also fails the run. To report findings without a failure, remove the flag and set \
-     the rules to \"warn\".";
+/// The findings gate promotes warnings except for advisory CSS and component rules.
+const FAIL_ON_FINDINGS_HINT: &str = "Under --fail-on-findings (also set by --ci), warn rules fail \
+     the run except advisory css-* and component health rules. To report findings without a \
+     failure, remove the flag and set the rules to \"warn\".";
 
 /// How to keep the findings of a default exit rule without a failed run.
 fn exit_hint(name: &str) -> Option<&'static str> {
     match name {
         "health-findings" => Some(
-            "To report complexity findings without a failure, set the rules \
-             complexity-cyclomatic, complexity-cognitive, complexity-crap and \
-             complexity-file-lines to \"warn\", or run `fallow health --report-only`.",
+            "To report health findings without a failure, set the affected rules to \"warn\", \
+             or run `fallow health --report-only`.",
         ),
-        "error-severity-findings" => {
+        "error-severity-findings" | "duplication-findings" => {
             Some("To report a finding type without a failure, set its rule to \"warn\".")
         }
         _ => None,
@@ -404,12 +323,8 @@ pub fn summary_line_for_gates(gates: Option<&fallow_output::GateOutcomes>) -> Op
 /// The same verdict as a GitHub workflow-command annotation, or `None` when the
 /// run armed no gate.
 ///
-/// Always `::notice::`, never `::error::`. The render cannot know whether the
-/// consumer armed the gate through its own inputs, and `audit-verdict` is
-/// always enforced by the CLI while `command: audit` with `fail-on-issues:
-/// false` is a passing reporting job, so an error-level line here paints a red
-/// annotation on a green run. The integration owns the `::error::` and the
-/// failing exit; this line owns the fact.
+/// Use a notice because a failed verdict can be advisory. The integration
+/// reports an error when an enforced gate fails.
 pub fn annotation_line(envelope: &Value) -> Option<String> {
     let line = summary_line(envelope)?;
     Some(format!("::notice::Fallow: {line}"))
@@ -422,10 +337,8 @@ pub fn annotation_line(envelope: &Value) -> Option<String> {
 /// gate a reviewer could not see (#2675), and building a row per entry covers
 /// the twelve others at the same cost, including any gate a later release adds.
 ///
-/// The surface `conclusion` is deliberately NOT derived from these rows. It is
-/// a documented non-blocker and moving it is a separate decision with its own
-/// blast radius, so a caller extends its `gates` array after computing its own
-/// conclusion.
+/// A failed row turns the surface `conclusion` from `success` into `neutral`,
+/// and never into `failure`, so an advisory check does not block a merge.
 pub fn gate_rows(envelope: &Value) -> Vec<fallow_output::PrDecisionGate> {
     read_gate_outcomes(envelope)
         .iter()
@@ -433,8 +346,8 @@ pub fn gate_rows(envelope: &Value) -> Vec<fallow_output::PrDecisionGate> {
             id: gate.name.clone(),
             label: gate_label(&gate.name),
             status: row_status(gate),
-            observed: gate.observed_text(),
-            threshold: gate.threshold_text(),
+            observed: gate.row_observed(),
+            threshold: gate.row_threshold(),
             // The existing command row says "new code". A gate verdict is not
             // scoped to the change: the baseline rule compares what the whole
             // run matched, and a health floor reads the whole score.
@@ -503,11 +416,20 @@ fn known_gate_label(name: &str) -> Option<&'static str> {
         "health-findings" => "Health findings",
         "health-coverage-gaps" => "Coverage gaps",
         "health-runtime-coverage" => "Runtime coverage",
+        "health-unmatched-coverage" => "Unmatched coverage",
         "security" => "Security",
         "security-advisory" => "Security advisory",
         "audit-verdict" => "Audit verdict",
         "type-aware-require" => "Type-aware completeness",
+        "type-aware-fallback" => "Type-aware sidecar not found",
+        "type-aware-unresolved-types" => "Type-aware unresolved types",
         "parse-error" => "Parse errors",
+        "empty-analysis" => "No source files",
+        "mutation-min-score" => "Mutation score",
+        "mutation-min-coverage" => "Mutation coverage",
+        "mutation-regression" => "Mutation regression",
+        "guardrail-weakening" => "Guardrail weakening",
+        "stale-threshold-override" => "Stale threshold overrides",
         _ => return None,
     })
 }
@@ -546,13 +468,26 @@ mod tests {
         }));
         assert_eq!(
             summary_line(&value).expect("a gate ran"),
-            "Gate outcomes: failed health-min-score (85 against 90)."
+            "Gates: failed health-min-score (85 against 90)."
+        );
+    }
+
+    #[test]
+    fn a_failing_gate_just_over_its_threshold_never_reads_as_equal_to_it() {
+        let value = envelope(&serde_json::json!({
+            "duplication-threshold": {
+                "status": "fail", "enforced": true, "observed": 5.004, "threshold": 5.0
+            }
+        }));
+        assert_eq!(
+            summary_line(&value).expect("a gate ran"),
+            "Gates: failed duplication-threshold (5.004 against 5)."
         );
     }
 
     /// The render never escalates. `enforced` is the CLI's statement about its
     /// own exit code, and the integrations deliberately do not pass
-    /// `--fail-on-issues` to the CLI, so an error-level annotation here would
+    /// `--fail-on-findings` to the CLI, so an error-level annotation here would
     /// paint a red line on a job the repository configured to pass.
     #[test]
     fn a_file_judging_gate_names_each_file_and_caps_the_list() {
@@ -573,11 +508,33 @@ mod tests {
         let line = summary_line(&value).expect("armed gate renders");
         assert_eq!(
             line,
-            "Gate outcomes: failed parse-error (src/f0.ts: 1 parser error, the parser recovered; \
+            "Gates: failed parse-error (src/f0.ts: 1 parser error, the parser recovered; \
              src/f1.ts: 1 parser error, the parser recovered; \
              src/f2.ts: 1 parser error, the parser recovered; \
              src/f3.ts: 1 parser error, the parser recovered; \
              src/f4.ts: 1 parser error, the parser recovered; and 2 more)."
+        );
+    }
+
+    /// A saved envelope for `fallow report --from` can hold any path text, so
+    /// the note escapes a line break in a file name.
+    #[test]
+    fn a_gate_file_name_with_a_line_break_stays_on_the_note_line() {
+        let value = envelope(&serde_json::json!({
+            "parse-error": {
+                "status": "fail", "enforced": true, "observed": 1.0,
+                "files": [{
+                    "path": "src/a\n::warning::text\r\n# Heading.ts",
+                    "error_count": 1,
+                    "panicked": false
+                }]
+            }
+        }));
+        let line = summary_line(&value).expect("armed gate renders");
+        assert_eq!(
+            line,
+            "Gates: failed parse-error (src/a\\n::warning::text\\r\\n# Heading.ts: \
+             1 parser error, the parser recovered)."
         );
     }
 
@@ -595,15 +552,22 @@ mod tests {
         }
     }
 
+    /// The line never says whether a gate fails the run: the GitHub Action can
+    /// fail a job on a gate that the CLI did not enforce, so only the job
+    /// status can state that.
     #[test]
-    fn an_unenforced_failure_says_it_does_not_fail_the_run() {
-        let value = envelope(&serde_json::json!({
+    fn an_unenforced_failure_reads_like_an_enforced_one() {
+        let unenforced = envelope(&serde_json::json!({
             "stale-baseline": { "status": "fail", "enforced": false }
         }));
+        let enforced = envelope(&serde_json::json!({
+            "stale-baseline": { "status": "fail", "enforced": true }
+        }));
         assert_eq!(
-            summary_line(&value).expect("a gate ran"),
-            "Gate outcomes: failed stale-baseline (none of which fails this run)."
+            summary_line(&unenforced).expect("a gate ran"),
+            "Gates: failed stale-baseline."
         );
+        assert_eq!(summary_line(&unenforced), summary_line(&enforced));
     }
 
     /// A change-scoped pull request stands the baseline gate down, and #2674
@@ -617,7 +581,7 @@ mod tests {
         }));
         assert_eq!(
             summary_line(&value).expect("a gate ran"),
-            "Gate outcomes: stood down stale-baseline."
+            "Gates: stood down stale-baseline."
         );
     }
 
@@ -628,7 +592,7 @@ mod tests {
         }));
         assert_eq!(
             summary_line(&value).expect("a gate ran"),
-            "Gate outcomes: warned audit-verdict."
+            "Gates: warned audit-verdict."
         );
     }
 
@@ -639,7 +603,7 @@ mod tests {
         }));
         assert_eq!(
             summary_line(&value).expect("a gate ran"),
-            "Gate outcomes: passed regression."
+            "Gates: passed regression."
         );
     }
 
@@ -653,7 +617,7 @@ mod tests {
         }));
         assert_eq!(
             summary_line(&value).expect("gates ran"),
-            "Gate outcomes: failed regression; warned audit-verdict; \
+            "Gates: failed regression; warned audit-verdict; \
              stood down stale-baseline; passed duplication-threshold."
         );
     }
@@ -668,7 +632,7 @@ mod tests {
         }));
         assert_eq!(
             summary_line(&value).expect("a gate ran"),
-            "Gate outcomes: failed health-min-severity (3 at or above critical)."
+            "Gates: failed health-min-severity (3 at or above critical)."
         );
     }
 
@@ -679,7 +643,7 @@ mod tests {
         }));
         assert_eq!(
             annotation_line(&value).expect("a gate ran"),
-            "::notice::Fallow: Gate outcomes: failed some-future-gate."
+            "::notice::Fallow: Gates: failed some-future-gate."
         );
     }
 
@@ -692,14 +656,10 @@ mod tests {
         }));
         assert_eq!(
             summary_line(&value).expect("a gate ran"),
-            "Gate outcomes: warned some-future-gate."
+            "Gates: warned some-future-gate."
         );
     }
 
-    /// The "(none of which fails this run)" note is reserved for the case where
-    /// it is true of every failed gate. With a mix, the note would be false of
-    /// the enforced one, and naming a count here would only invite a reader to
-    /// guess which is which; `enforced` on each entry is where that lives.
     #[test]
     fn a_mix_of_enforced_and_unenforced_failures_adds_no_note() {
         let value = envelope(&serde_json::json!({
@@ -708,7 +668,7 @@ mod tests {
         }));
         assert_eq!(
             summary_line(&value).expect("gates ran"),
-            "Gate outcomes: failed regression, stale-baseline."
+            "Gates: failed regression, stale-baseline."
         );
     }
 
@@ -790,6 +750,92 @@ mod tests {
 
         assert_eq!(rows[0].observed, "3 at or above critical");
         assert_eq!(rows[0].threshold.as_deref(), Some("critical"));
+    }
+
+    #[test]
+    fn the_mutation_score_gate_row_reads_mutation_score() {
+        let value = envelope(&serde_json::json!({
+            "mutation-min-score": {
+                "status": "fail", "enforced": true, "observed": 62.5, "threshold": 80.0
+            }
+        }));
+
+        let rows = gate_rows(&value);
+
+        assert_eq!(rows[0].id, "mutation-min-score");
+        assert_eq!(rows[0].label, "Mutation score");
+        assert_eq!(rows[0].observed, "62.5 against 80");
+        assert_eq!(rows[0].threshold.as_deref(), Some("80"));
+    }
+
+    #[test]
+    fn the_mutation_score_shows_one_decimal_rounded_down() {
+        // 2 of 3 mutants killed, and a score just below the minimum.
+        let value = envelope(&serde_json::json!({
+            "mutation-min-score": {
+                "status": "fail", "enforced": true,
+                "observed": 200.0 / 3.0, "threshold": 80.0
+            },
+            "health-findings": {
+                "status": "fail", "enforced": true, "observed": 2.5, "threshold": 1.0
+            }
+        }));
+        let near = envelope(&serde_json::json!({
+            "mutation-min-score": {
+                "status": "fail", "enforced": true, "observed": 79.96, "threshold": 80.0
+            }
+        }));
+
+        let rows = gate_rows(&value);
+        let observed = |id: &str| {
+            rows.iter()
+                .find(|row| row.id == id)
+                .map(|row| row.observed.clone())
+        };
+
+        assert_eq!(
+            observed("mutation-min-score").as_deref(),
+            Some("66.6 against 80")
+        );
+        assert_eq!(
+            observed("health-findings").as_deref(),
+            Some("2.5 against 1")
+        );
+        assert_eq!(gate_rows(&near)[0].observed, "79.9 against 80");
+    }
+
+    /// A measured percentage arrives at full `f64` precision. The line shows
+    /// two decimals, the same text that the MCP result shows.
+    #[test]
+    fn a_measured_percentage_shows_two_decimals() {
+        let value = envelope(&serde_json::json!({
+            "duplication-threshold": {
+                "status": "fail", "enforced": true,
+                "observed": 97.826_086_956_521_72, "threshold": 0.1
+            }
+        }));
+        assert_eq!(
+            summary_line(&value).expect("a gate ran"),
+            "Gates: failed duplication-threshold (97.83 against 0.1)."
+        );
+        assert_eq!(gate_rows(&value)[0].observed, "97.83 against 0.1");
+    }
+
+    /// `enforced` is a required member, but an entry from another producer can
+    /// lack it. The entry still reports, as not enforced, the same as in the MCP
+    /// result.
+    #[test]
+    fn a_gate_entry_without_enforced_still_reports_as_not_enforced() {
+        let value = envelope(&serde_json::json!({
+            "health-min-score": { "status": "fail", "observed": 85.0, "threshold": 90.0 }
+        }));
+        assert_eq!(
+            summary_line(&value).expect("a gate ran"),
+            "Gates: failed health-min-score (85 against 90)."
+        );
+        let rows = gate_rows(&value);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].status, fallow_output::PrDecisionConclusion::Neutral);
     }
 
     /// The name set is OPEN, so a gate from a newer build must still reach the
@@ -929,7 +975,7 @@ mod tests {
     }
 
     #[test]
-    fn under_fail_on_issues_the_exit_reason_names_the_flag_not_the_warn_advice() {
+    fn under_fail_on_findings_the_exit_reason_names_the_flag_not_the_warn_advice() {
         use fallow_output::{GateName, GateOutcome, GateStatus};
         let gates = typed_gates(&[
             (
@@ -942,10 +988,10 @@ mod tests {
             ),
         ]);
         let line = exit_reason_line(Some(&gates), 1, true, &[]).expect("two gates failed");
-        assert!(line.contains("--fail-on-issues"), "{line}");
+        assert!(line.contains("--fail-on-findings"), "{line}");
         assert!(!line.contains("set its rule"), "{line}");
         assert!(!line.contains("--report-only"), "{line}");
-        assert_eq!(line.matches("--fail-on-issues").count(), 1, "{line}");
+        assert_eq!(line.matches("--fail-on-findings").count(), 1, "{line}");
         assert!(line.contains("remove the flag"), "{line}");
     }
 
@@ -978,53 +1024,5 @@ mod tests {
         assert!(
             exit_reason_line(Some(&only_regression), 1, false, &[GateName::Regression]).is_none()
         );
-    }
-
-    #[test]
-    fn the_unenforced_line_names_only_failing_findings_gates_that_are_not_enforced() {
-        use fallow_output::{GateName, GateOutcome, GateStatus};
-        let gates = typed_gates(&[
-            (
-                GateName::ErrorSeverityFindings,
-                crate::gates::error_severity_outcome(2, false),
-            ),
-            (
-                GateName::HealthFindings,
-                crate::gates::health_findings_outcome(0, false),
-            ),
-            (
-                GateName::StaleBaseline,
-                GateOutcome::measured(GateStatus::Fail, false, 1.0, 0.0),
-            ),
-        ]);
-        assert_eq!(
-            unenforced_gates_line(Some(&gates), "sarif").as_deref(),
-            Some(
-                "Exit code 0: gate error-severity-findings (2 at or above error) failed, but \
-                 bare fallow does not enforce it in --format sarif. To exit 1 on it, pass \
-                 --fail-on-issues."
-            )
-        );
-
-        let both = typed_gates(&[
-            (
-                GateName::ErrorSeverityFindings,
-                crate::gates::error_severity_outcome(2, false),
-            ),
-            (
-                GateName::HealthFindings,
-                crate::gates::health_findings_outcome(3, false),
-            ),
-        ]);
-        let line = unenforced_gates_line(Some(&both), "json").expect("two gates failed");
-        assert!(line.contains("gates error-severity-findings"), "{line}");
-        assert!(line.contains("enforce them"), "{line}");
-
-        let enforced = typed_gates(&[(
-            GateName::ErrorSeverityFindings,
-            crate::gates::error_severity_outcome(2, true),
-        )]);
-        assert!(unenforced_gates_line(Some(&enforced), "json").is_none());
-        assert!(unenforced_gates_line(None, "json").is_none());
     }
 }

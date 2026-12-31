@@ -3,20 +3,17 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-use fallow_types::{
-    output_dead_code::{
-        CircularDependencyFinding, DuplicateExportFinding, DuplicatePropShapeFinding,
-        PackageCycleFinding, PropDrillingChainFinding, ReExportCycleFinding,
-        UnlistedDependencyFinding,
-    },
-    results::{AnalysisResults, SecurityFinding},
+use fallow_types::results::{AnalysisResults, SecurityFinding};
+use rustc_hash::{FxHashMap, FxHashSet};
+
+use crate::duplication::{self, DuplicationReport};
+use crate::result_scope::{
+    Anchor, ComponentRule, OwnerRule, ProjectFinding, ResultScope, SiteRule,
 };
-use rustc_hash::FxHashSet;
 
-use crate::duplicates::{self, DuplicationReport};
-
-pub use crate::git_env::{
+pub use crate::git_process::{
     AMBIENT_GIT_ENV_VARS, clear_ambient_git_env, git_command as git_command_in,
 };
 
@@ -114,6 +111,7 @@ fn augment_git_failed(stderr: &str) -> String {
     if lower.contains("not a valid object name")
         || lower.contains("unknown revision")
         || lower.contains("ambiguous argument")
+        || lower.contains("bad revision")
     {
         format!(
             "{stderr} (shallow clone? try `git fetch --unshallow`, or set `fetch-depth: 0` on actions/checkout / `GIT_DEPTH: 0` in GitLab CI)"
@@ -123,22 +121,66 @@ fn augment_git_failed(stderr: &str) -> String {
     }
 }
 
+static EXCLUDE_UNTRACKED: AtomicBool = AtomicBool::new(false);
+
+/// Leave untracked files out of every changed-file set and changed diff of
+/// this process.
+///
+/// `fallow audit --staged` sets this switch. It audits a temporary worktree
+/// that holds the staged index. The only untracked entries in that worktree
+/// are the dependency links that the audit adds, and they are not changes.
+pub fn exclude_untracked_files() {
+    EXCLUDE_UNTRACKED.store(true, Ordering::Relaxed);
+}
+
+fn untracked_files_excluded() -> bool {
+    EXCLUDE_UNTRACKED.load(Ordering::Relaxed)
+}
+
 /// Install a spawn-hook for changed-file git subprocesses.
 pub fn set_spawn_hook(hook: ChangedFilesSpawnHook) {
     let _ = SPAWN_HOOK.set(hook);
 }
 
+/// Whether `s` is the all-zero Git null OID (40 zeros for SHA-1 or 64 zeros
+/// for SHA-256) that CI push events pass for `github.event.before` on a newly
+/// created branch.
+#[must_use]
+pub(crate) fn is_git_null_oid(s: &str) -> bool {
+    matches!(s.len(), 40 | 64) && s.bytes().all(|b| b == b'0')
+}
+
 /// Validate a user-supplied git ref before passing it to git.
+///
+/// A commit message search (`^{/text}` or `:/text`) is refused: git walks
+/// the whole history for it, and the ref then names no fixed commit.
 pub(crate) fn validate_git_ref(s: &str) -> Result<&str, String> {
     if s.is_empty() {
         return Err("git ref cannot be empty".to_string());
     }
+    if is_git_null_oid(s) {
+        return Err(
+            "all-zero Git null OID is not a commit (CI push events pass this for \
+             github.event.before on a newly created branch)"
+                .to_string(),
+        );
+    }
     if s.starts_with('-') {
         return Err("git ref cannot start with '-'".to_string());
+    }
+    if s.contains("..") {
+        return Err(
+            "git ref cannot be a range: pass the base ref only, fallow compares it with HEAD"
+                .to_string(),
+        );
+    }
+    if s.contains("^{/") || s.contains(":/") {
+        return Err("git ref cannot search commit messages".to_string());
     }
     let mut in_braces = false;
     for c in s.chars() {
         match c {
+            '{' if in_braces => return Err("git ref has nested '{'".to_string()),
             '{' => in_braces = true,
             '}' => in_braces = false,
             ':' | ' ' if in_braces => {}
@@ -151,6 +193,24 @@ pub(crate) fn validate_git_ref(s: &str) -> Result<&str, String> {
         return Err("git ref has unclosed '{'".to_string());
     }
     Ok(s)
+}
+
+/// The one path that a `git rev-parse` path query prints, without the line
+/// end that git adds. Only one trailing `\n` (and a `\r` before it) goes, so
+/// a path that ends in a space or another blank stays the same path. Output
+/// that is not UTF-8 returns `None`: a lossy conversion would name another
+/// path.
+#[must_use]
+pub fn git_path_line(stdout: &[u8]) -> Option<&str> {
+    let text = std::str::from_utf8(stdout).ok()?;
+    let text = text.strip_suffix('\n').unwrap_or(text);
+    Some(text.strip_suffix('\r').unwrap_or(text))
+}
+
+fn non_utf8_output(query: &str) -> ChangedFilesError {
+    ChangedFilesError::GitFailed(format!(
+        "git rev-parse {query} printed a path that is not UTF-8"
+    ))
 }
 
 /// Resolve the canonical git toplevel for `cwd`.
@@ -167,8 +227,8 @@ pub fn resolve_git_toplevel(cwd: &Path) -> Result<PathBuf, ChangedFilesError> {
         });
     }
 
-    let raw = String::from_utf8_lossy(&output.stdout);
-    let trimmed = raw.trim();
+    let trimmed =
+        git_path_line(&output.stdout).ok_or_else(|| non_utf8_output("--show-toplevel"))?;
     if trimmed.is_empty() {
         return Err(ChangedFilesError::GitFailed(
             "git rev-parse --show-toplevel returned empty output".to_owned(),
@@ -196,8 +256,8 @@ pub fn resolve_git_common_dir(cwd: &Path) -> Result<PathBuf, ChangedFilesError> 
         });
     }
 
-    let raw = String::from_utf8_lossy(&output.stdout);
-    let trimmed = raw.trim();
+    let trimmed =
+        git_path_line(&output.stdout).ok_or_else(|| non_utf8_output("--git-common-dir"))?;
     if trimmed.is_empty() {
         return Err(ChangedFilesError::GitFailed(
             "git rev-parse --git-common-dir returned empty output".to_owned(),
@@ -206,6 +266,44 @@ pub fn resolve_git_common_dir(cwd: &Path) -> Result<PathBuf, ChangedFilesError> 
 
     let path = PathBuf::from(trimmed);
     Ok(dunce::canonicalize(&path).unwrap_or(path))
+}
+
+/// Resolve the folder from which Git runs the hooks of `cwd`.
+///
+/// Git reads `core.hooksPath` when it is set, and resolves a relative value
+/// against the work tree. Otherwise the folder is `hooks` in the common
+/// directory, which a linked worktree shares with the main checkout. The
+/// folder does not have to exist. Git prints a relative path against `cwd`,
+/// so the probe works without `--path-format`, which needs Git 2.31.
+///
+/// # Errors
+///
+/// Returns the reason when git is missing, `cwd` is not in a repository, or
+/// git prints anything other than one path.
+pub fn resolve_git_hooks_dir(cwd: &Path) -> Result<PathBuf, ChangedFilesError> {
+    let mut command = crate::git_process::git_command_with_repository_hooks(cwd);
+    command.args(["rev-parse", "--git-path", "hooks"]);
+    let output =
+        spawn_output(&mut command).map_err(|e| ChangedFilesError::GitMissing(e.to_string()))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(if stderr.contains("not a git repository") {
+            ChangedFilesError::NotARepository
+        } else {
+            ChangedFilesError::GitFailed(stderr.trim().to_owned())
+        });
+    }
+    let trimmed =
+        git_path_line(&output.stdout).ok_or_else(|| non_utf8_output("--git-path hooks"))?;
+    if trimmed.is_empty() || trimmed.lines().count() != 1 {
+        return Err(ChangedFilesError::GitFailed(format!(
+            "git rev-parse --git-path hooks printed {trimmed:?}"
+        )));
+    }
+    let base = dunce::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+    Ok(fallow_io::path_guard::lexically_normalized(
+        &base.join(trimmed),
+    ))
 }
 
 /// Resolve the canonical git common directory and toplevel for `cwd` with
@@ -244,24 +342,40 @@ pub fn resolve_git_common_dir_and_toplevel(
         });
     }
 
-    let raw = String::from_utf8_lossy(&output.stdout);
-    let mut lines = raw.lines();
+    let raw =
+        std::str::from_utf8(&output.stdout).map_err(|_| non_utf8_output("--show-toplevel"))?;
+    let raw = raw.strip_suffix('\n').unwrap_or(raw);
+    let mut lines = raw
+        .split('\n')
+        .map(|line| line.strip_suffix('\r').unwrap_or(line));
     let (Some(common), Some(toplevel), None) = (lines.next(), lines.next(), lines.next()) else {
         return Err(ChangedFilesError::GitFailed(
             "git rev-parse did not print one common dir and one toplevel".to_owned(),
         ));
     };
     let canonical = |line: &str| {
-        let path = PathBuf::from(line.trim());
+        let path = PathBuf::from(line);
         dunce::canonicalize(&path).unwrap_or(path)
     };
-    if common.trim().is_empty() || toplevel.trim().is_empty() {
+    if common.is_empty() || toplevel.is_empty() {
         return Err(ChangedFilesError::GitFailed(
             "git rev-parse returned an empty path".to_owned(),
         ));
     }
     Ok((canonical(common), canonical(toplevel)))
 }
+
+#[path = "changed_files_committed.rs"]
+mod committed;
+pub use committed::{committed_changed_files_since, try_get_committed_renamed_files};
+
+#[path = "changed_files_report.rs"]
+mod report;
+pub use report::retain_findings_in_files;
+
+#[path = "changed_files_excluded.rs"]
+mod excluded;
+pub use excluded::{load_excluded_untracked_paths, set_excluded_untracked_paths};
 
 /// Get files changed since a git ref.
 fn try_get_changed_files(
@@ -316,14 +430,52 @@ impl<'a> ChangedFilesBatch<'a> {
     }
 }
 
+const WORKING_TREE_DIFF_ARGS: &[&str] = &[
+    "diff",
+    "--no-ext-diff",
+    "--no-textconv",
+    "--ignore-submodules=dirty",
+    "--name-only",
+    "-z",
+    "HEAD",
+    "--",
+];
+const WORKING_TREE_RENAMES_ARGS: &[&str] = &[
+    "diff",
+    "--no-ext-diff",
+    "--no-textconv",
+    "--ignore-submodules=dirty",
+    "--name-status",
+    "-z",
+    "--find-renames",
+    "HEAD",
+    "--",
+];
+const UNTRACKED_FILES_ARGS: &[&str] = &[
+    "ls-files",
+    "--full-name",
+    "--others",
+    "--exclude-standard",
+    "-z",
+];
+
 /// Get changed files and the git toplevel used to resolve them.
 pub fn try_get_changed_files_with_toplevel(
     cwd: &Path,
     toplevel: &Path,
     git_ref: &str,
 ) -> Result<FxHashSet<PathBuf>, ChangedFilesError> {
-    let mut files = committed_changed_files(cwd, toplevel, git_ref)?;
-    files.extend(working_tree_changed_files(cwd, toplevel)?);
+    validate_git_ref(git_ref).map_err(ChangedFilesError::InvalidRef)?;
+    let (committed, working_tree) = std::thread::scope(|scope| {
+        let working_tree = scope.spawn(|| working_tree_changed_files(cwd, toplevel));
+        let committed = committed_changed_files_validated(cwd, toplevel, git_ref);
+        let working_tree = working_tree
+            .join()
+            .unwrap_or_else(|payload| std::panic::resume_unwind(payload));
+        (committed, working_tree)
+    });
+    let mut files = committed?;
+    files.extend(working_tree?);
     Ok(files)
 }
 
@@ -333,15 +485,26 @@ fn committed_changed_files(
     git_ref: &str,
 ) -> Result<FxHashSet<PathBuf>, ChangedFilesError> {
     validate_git_ref(git_ref).map_err(ChangedFilesError::InvalidRef)?;
+    committed_changed_files_validated(cwd, toplevel, git_ref)
+}
+
+fn committed_changed_files_validated(
+    cwd: &Path,
+    toplevel: &Path,
+    git_ref: &str,
+) -> Result<FxHashSet<PathBuf>, ChangedFilesError> {
     collect_git_paths(
         cwd,
         toplevel,
         &[
             "diff",
+            "--no-ext-diff",
+            "--no-textconv",
             "--name-only",
             "-z",
             "--end-of-options",
             &format!("{git_ref}...HEAD"),
+            "--",
         ],
     )
 }
@@ -350,18 +513,23 @@ fn working_tree_changed_files(
     cwd: &Path,
     toplevel: &Path,
 ) -> Result<FxHashSet<PathBuf>, ChangedFilesError> {
-    let mut files = collect_git_paths(cwd, toplevel, &["diff", "--name-only", "-z", "HEAD"])?;
-    files.extend(collect_git_paths(
-        cwd,
-        toplevel,
-        &[
-            "ls-files",
-            "--full-name",
-            "--others",
-            "--exclude-standard",
-            "-z",
-        ],
-    )?);
+    if untracked_files_excluded() {
+        return collect_git_paths(cwd, toplevel, WORKING_TREE_DIFF_ARGS);
+    }
+    let (tracked, untracked) = std::thread::scope(|scope| {
+        let untracked = scope.spawn(|| {
+            let mut paths = collect_git_paths(cwd, toplevel, UNTRACKED_FILES_ARGS)?;
+            excluded::filter_excluded_untracked(&mut paths);
+            Ok(paths)
+        });
+        let tracked = collect_git_paths(cwd, toplevel, WORKING_TREE_DIFF_ARGS);
+        let untracked = untracked
+            .join()
+            .unwrap_or_else(|payload| std::panic::resume_unwind(payload));
+        (tracked, untracked)
+    });
+    let mut files = tracked?;
+    files.extend(untracked?);
     Ok(files)
 }
 
@@ -377,11 +545,22 @@ pub struct RenamedFile {
 
 /// Detect renamed files between a git ref's merge base and the current tree.
 ///
-/// Covers the committed range (`<ref>...HEAD`) plus renames staged against
-/// `HEAD`, mirroring the tracked scope of [`try_get_changed_files_with_toplevel`].
-/// A rename committed as `a -> b` and then staged as `b -> c` is composed into
-/// one `a -> c` entry. Copies are intentionally not reported: a copy leaves
-/// the original in place, so findings on the copy are genuinely new.
+/// Covers the committed range (`<ref>...HEAD`) plus renames between `HEAD`
+/// and the working tree, mirroring the tracked scope of
+/// [`try_get_changed_files_with_toplevel`]. A rename committed as `a -> b` and
+/// then made as `b -> c` is composed into one `a -> c` entry.
+///
+/// A move can also span the two ranges, for example a commit that deletes a
+/// file and a working tree that adds it at a new path. When both ranges change
+/// a file, a diff of the working tree against the merge base adds each such
+/// move. The two range queries keep precedence:
+/// each range has its own rename limit, and a later rewrite of a renamed file
+/// stays a rename. The spanning diff is best effort: when it fails, for
+/// example on a blob that a partial clone did not fetch, the range renames
+/// stay.
+///
+/// Copies are intentionally not reported: a copy leaves the original in
+/// place, so findings on the copy are genuinely new.
 ///
 /// # Errors
 ///
@@ -392,31 +571,128 @@ pub fn try_get_renamed_files(
 ) -> Result<Vec<RenamedFile>, ChangedFilesError> {
     validate_git_ref(git_ref).map_err(ChangedFilesError::InvalidRef)?;
     let toplevel = resolve_git_toplevel(root)?;
-    let mut renames = collect_git_rename_pairs(
+    let (committed, working) = std::thread::scope(|scope| {
+        let working =
+            scope.spawn(|| collect_git_name_status(root, &toplevel, WORKING_TREE_RENAMES_ARGS));
+        let committed = committed::committed_name_status(root, &toplevel, git_ref);
+        let working = working
+            .join()
+            .unwrap_or_else(|payload| std::panic::resume_unwind(payload));
+        (committed, working)
+    });
+    let (committed, working) = (committed?, working?);
+    let may_span = committed.changes_a_file && working.changes_a_file;
+    let mut renames = committed.renames;
+    let mut index_by_to: FxHashMap<PathBuf, usize> = renames
+        .iter()
+        .enumerate()
+        .map(|(index, rename)| (rename.to.clone(), index))
+        .collect();
+    for pair in working.renames {
+        if let Some(index) = index_by_to.remove(&pair.from) {
+            index_by_to.insert(pair.to.clone(), index);
+            renames[index].to = pair.to;
+        } else {
+            index_by_to.insert(pair.to.clone(), renames.len());
+            renames.push(pair);
+        }
+    }
+    if may_span {
+        add_spanning_renames(root, &toplevel, git_ref, &mut renames);
+    }
+    Ok(renames)
+}
+
+/// Detect files renamed between `git_ref` and the current working tree,
+/// including direct moves from `git_ref` when `git_ref` is not an ancestor of
+/// `HEAD` (such as `MERGE_HEAD` during a pending `--no-commit` merge).
+///
+/// # Errors
+///
+/// Returns an error when git cannot resolve the ref or repository state.
+pub(crate) fn try_get_renamed_files_from_commit(
+    root: &Path,
+    git_ref: &str,
+) -> Result<Vec<RenamedFile>, ChangedFilesError> {
+    let mut renames = try_get_renamed_files(root, git_ref)?;
+    let toplevel = resolve_git_toplevel(root)?;
+    merge_renames_against_tree(root, &toplevel, git_ref, &mut renames);
+    Ok(renames)
+}
+
+/// Add each move of the working tree against the merge base whose source and
+/// destination no range rename uses. Best effort: a failed query adds nothing.
+fn add_spanning_renames(
+    root: &Path,
+    toplevel: &Path,
+    git_ref: &str,
+    renames: &mut Vec<RenamedFile>,
+) {
+    let Ok(merge_base) = resolve_merge_base(root, git_ref) else {
+        return;
+    };
+    merge_renames_against_tree(root, toplevel, &merge_base, renames);
+}
+
+/// Add each move of the working tree against `tree_ref` whose source and
+/// destination `renames` do not already use. Best effort: a failed query adds
+/// nothing.
+fn merge_renames_against_tree(
+    root: &Path,
+    toplevel: &Path,
+    tree_ref: &str,
+    renames: &mut Vec<RenamedFile>,
+) {
+    let Ok(spanning) = collect_git_name_status(
         root,
-        &toplevel,
+        toplevel,
         &[
             "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--ignore-submodules=dirty",
             "--name-status",
             "-z",
             "--find-renames",
             "--end-of-options",
-            &format!("{git_ref}...HEAD"),
+            tree_ref,
+            "--",
         ],
-    )?;
-    let staged = collect_git_rename_pairs(
-        root,
-        &toplevel,
-        &["diff", "--name-status", "-z", "--find-renames", "HEAD"],
-    )?;
-    for pair in staged {
-        if let Some(chained) = renames.iter_mut().find(|rename| rename.to == pair.from) {
-            chained.to = pair.to;
-        } else {
+    ) else {
+        return;
+    };
+    let mut sources: FxHashSet<PathBuf> = renames.iter().map(|r| r.from.clone()).collect();
+    let mut destinations: FxHashSet<PathBuf> = renames.iter().map(|r| r.to.clone()).collect();
+    for pair in spanning.renames {
+        if !sources.contains(&pair.from) && !destinations.contains(&pair.to) {
+            sources.insert(pair.from.clone());
+            destinations.insert(pair.to.clone());
             renames.push(pair);
         }
     }
-    Ok(renames)
+}
+
+/// The merge base of `git_ref` and `HEAD`.
+fn resolve_merge_base(root: &Path, git_ref: &str) -> Result<String, ChangedFilesError> {
+    let output = spawn_output(&mut git_command(root, &["merge-base", git_ref, "HEAD"]))
+        .map_err(|e| ChangedFilesError::GitMissing(e.to_string()))?;
+    if !output.status.success() {
+        return Err(changed_files_error_from_output(&output));
+    }
+    let merge_base = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    if merge_base.is_empty() {
+        return Err(ChangedFilesError::GitFailed(
+            "git merge-base returned empty output".to_owned(),
+        ));
+    }
+    Ok(merge_base)
+}
+
+/// The renames of one `--name-status -z` diff, and whether it changes a
+/// file.
+struct NameStatus {
+    renames: Vec<RenamedFile>,
+    changes_a_file: bool,
 }
 
 /// Run a `--name-status -z` diff and collect its `R` (rename) pairs.
@@ -424,13 +700,12 @@ pub fn try_get_renamed_files(
 /// The `-z` stream alternates status and path fields separated by NUL; rename
 /// and copy statuses (`R<score>` / `C<score>`) carry two path fields (old then
 /// new), every other status carries one.
-fn collect_git_rename_pairs(
+fn collect_git_name_status(
     cwd: &Path,
     toplevel: &Path,
     args: &[&str],
-) -> Result<Vec<RenamedFile>, ChangedFilesError> {
-    let output = spawn_output(&mut git_command(cwd, args))
-        .map_err(|e| ChangedFilesError::GitMissing(e.to_string()))?;
+) -> Result<NameStatus, ChangedFilesError> {
+    let output = committed::spawn_diff_with_promisor_retry(cwd, args)?;
 
     if !output.status.success() {
         return Err(changed_files_error_from_output(&output));
@@ -440,17 +715,21 @@ fn collect_git_rename_pairs(
         .stdout
         .split(|byte| *byte == 0)
         .filter(|field| !field.is_empty());
-    let mut renames = Vec::new();
-    while let Some(status) = fields.next() {
+    let mut status = NameStatus {
+        renames: Vec::new(),
+        changes_a_file: false,
+    };
+    while let Some(code) = fields.next() {
         let Some(first_path) = fields.next() else {
             break;
         };
-        match status.first() {
+        status.changes_a_file = true;
+        match code.first() {
             Some(b'R') => {
                 let Some(second_path) = fields.next() else {
                     break;
                 };
-                renames.push(RenamedFile {
+                status.renames.push(RenamedFile {
                     from: toplevel.join(git_path_from_bytes(first_path)),
                     to: toplevel.join(git_path_from_bytes(second_path)),
                 });
@@ -463,7 +742,7 @@ fn collect_git_rename_pairs(
             _ => {}
         }
     }
-    Ok(renames)
+    Ok(status)
 }
 
 /// Return the raw git diff from a ref's merge base through the working tree.
@@ -471,33 +750,99 @@ fn collect_git_rename_pairs(
 /// The result includes committed, staged, unstaged, and untracked changes so it
 /// covers the same scope as `try_get_changed_files`.
 pub fn try_get_changed_diff(root: &Path, git_ref: &str) -> Result<String, ChangedFilesError> {
+    changed_diff(root, git_ref, false)
+}
+
+/// Return a mutation scope diff with explicit rename and copy detection.
+///
+/// Ordinary copy detection considers modified sources without searching every
+/// unchanged file. Git's configured similarity limit still applies.
+pub fn try_get_mutation_diff(root: &Path, git_ref: &str) -> Result<String, ChangedFilesError> {
+    changed_diff(root, git_ref, true)
+}
+
+/// The text of each root-relative path at the merge base of `git_ref` and
+/// `HEAD`: the base of [`try_get_mutation_diff`]. A path that does not exist
+/// at the merge base, or that is not UTF-8 text, is not in the result. A path
+/// that exists but whose content does not read is an error.
+pub fn try_read_merge_base_files(
+    root: &Path,
+    git_ref: &str,
+    paths: &[String],
+) -> Result<std::collections::BTreeMap<String, String>, ChangedFilesError> {
+    validate_git_ref(git_ref).map_err(ChangedFilesError::InvalidRef)?;
+    let merge_base = resolve_merge_base(root, git_ref)?;
+    let mut texts = std::collections::BTreeMap::new();
+    for path in paths {
+        // `<commit>:./<path>` resolves the path from the working directory,
+        // which is the project root, also below the repository root.
+        let object = format!("{merge_base}:./{path}");
+        let mut output = spawn_output(&mut git_command(root, &["cat-file", "blob", &object]))
+            .map_err(|e| ChangedFilesError::GitMissing(e.to_string()))?;
+        if !output.status.success() {
+            // A path that is not in the merge-base tree is a new file. A path
+            // that is in the tree but whose blob does not read, for example
+            // in a partial clone without its remote, is an error: the base
+            // text would be missing without a reason.
+            let listed = spawn_output(&mut git_command(
+                root,
+                &["rev-parse", "--verify", "--quiet", &object],
+            ))
+            .map_err(|e| ChangedFilesError::GitMissing(e.to_string()))?;
+            if listed.status.success() {
+                let oid = String::from_utf8_lossy(&listed.stdout).trim().to_owned();
+                if !oid.is_empty()
+                    && crate::churn::prefetch::repo_has_promisor_pack(root)
+                    && crate::churn::prefetch::prefetch_missing_blobs(root, &[oid])
+                {
+                    output = spawn_output(&mut git_command(root, &["cat-file", "blob", &object]))
+                        .map_err(|e| ChangedFilesError::GitMissing(e.to_string()))?;
+                }
+                if !output.status.success() {
+                    return Err(changed_files_error_from_output(&output));
+                }
+            } else {
+                continue;
+            }
+        }
+        if let Ok(text) = String::from_utf8(output.stdout) {
+            texts.insert(path.clone(), text);
+        }
+    }
+    Ok(texts)
+}
+
+/// Options of each patch diff that Fallow parses. The diff reader takes the
+/// head path after `b/` and the base path after `a/`, so the prefixes are
+/// explicit. `diff.mnemonicPrefix`, `diff.noprefix`, `diff.srcPrefix` and
+/// `diff.dstPrefix` in a user config otherwise change them. A changed head
+/// prefix drops each file of the diff, and a changed base prefix drops the
+/// base path of a deleted file (#5983).
+const PATCH_DIFF_ARGS: [&str; 5] = [
+    "--no-ext-diff",
+    "--no-textconv",
+    "--submodule=short",
+    "--src-prefix=a/",
+    "--dst-prefix=b/",
+];
+
+fn changed_diff(
+    root: &Path,
+    git_ref: &str,
+    detect_copies: bool,
+) -> Result<String, ChangedFilesError> {
     validate_git_ref(git_ref).map_err(ChangedFilesError::InvalidRef)?;
     let toplevel = resolve_git_toplevel(root)?;
-    let merge_base_output = spawn_output(&mut git_command(root, &["merge-base", git_ref, "HEAD"]))
-        .map_err(|e| ChangedFilesError::GitMissing(e.to_string()))?;
-    if !merge_base_output.status.success() {
-        return Err(changed_files_error_from_output(&merge_base_output));
-    }
-    let merge_base = String::from_utf8_lossy(&merge_base_output.stdout)
-        .trim()
-        .to_owned();
-    if merge_base.is_empty() {
-        return Err(ChangedFilesError::GitFailed(
-            "git merge-base returned empty output".to_owned(),
-        ));
-    }
+    let merge_base = resolve_merge_base(root, git_ref)?;
 
-    let output = spawn_output(&mut git_command(
-        root,
-        &[
-            "diff",
-            "--relative",
-            "--unified=0",
-            "--end-of-options",
-            &merge_base,
-        ],
-    ))
-    .map_err(|e| ChangedFilesError::GitMissing(e.to_string()))?;
+    let mut args = vec!["diff"];
+    args.extend(PATCH_DIFF_ARGS);
+    args.extend(["--ignore-submodules=dirty", "--relative", "--unified=0"]);
+    if detect_copies {
+        args.extend(["-M", "-C"]);
+    }
+    args.extend(["--end-of-options", &merge_base, "--"]);
+    let output = committed::spawn_diff_with_promisor_retry(root, &args)?;
 
     if !output.status.success() {
         return Err(changed_files_error_from_output(&output));
@@ -513,25 +858,20 @@ fn append_untracked_diffs(
     toplevel: &Path,
     diff: &mut String,
 ) -> Result<(), ChangedFilesError> {
+    if untracked_files_excluded() {
+        return Ok(());
+    }
     let canonical_root = dunce::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
-    let mut untracked: Vec<PathBuf> = collect_git_paths(
-        root,
-        toplevel,
-        &[
-            "ls-files",
-            "--full-name",
-            "--others",
-            "--exclude-standard",
-            "-z",
-        ],
-    )?
-    .into_iter()
-    .filter_map(|path| {
-        path.strip_prefix(&canonical_root)
-            .ok()
-            .map(Path::to_path_buf)
-    })
-    .collect();
+    let mut untracked_paths = collect_git_paths(root, toplevel, UNTRACKED_FILES_ARGS)?;
+    excluded::filter_excluded_untracked(&mut untracked_paths);
+    let mut untracked: Vec<PathBuf> = untracked_paths
+        .into_iter()
+        .filter_map(|path| {
+            path.strip_prefix(&canonical_root)
+                .ok()
+                .map(Path::to_path_buf)
+        })
+        .collect();
     untracked.sort_unstable();
 
     #[cfg(windows)]
@@ -540,7 +880,19 @@ fn append_untracked_diffs(
     let empty_file = "/dev/null";
 
     for path in untracked {
-        let mut command = git_command(root, &["diff", "--no-index", "--unified=0", "--"]);
+        let mut command = git_command(
+            root,
+            &[
+                "diff",
+                "--no-index",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--src-prefix=a/",
+                "--dst-prefix=b/",
+                "--unified=0",
+                "--",
+            ],
+        );
         command.arg(empty_file).arg(untracked_path_arg(&path));
         let output =
             spawn_output(&mut command).map_err(|e| ChangedFilesError::GitMissing(e.to_string()))?;
@@ -572,22 +924,6 @@ fn changed_files_error_from_output(output: &Output) -> ChangedFilesError {
     }
 }
 
-/// Get changed files if git can resolve them, otherwise return `None`.
-#[must_use]
-#[expect(
-    clippy::print_stderr,
-    reason = "intentional user-facing warning for the CLI's --changed-since fallback path; typed callers use try_get_changed_files instead"
-)]
-pub fn get_changed_files(root: &Path, git_ref: &str) -> Option<FxHashSet<PathBuf>> {
-    match try_get_changed_files(root, git_ref) {
-        Ok(files) => Some(files),
-        Err(err) => {
-            eprintln!("Warning: {}", err.changed_since_message(git_ref));
-            None
-        }
-    }
-}
-
 fn spawn_output(command: &mut Command) -> std::io::Result<Output> {
     if let Some(hook) = SPAWN_HOOK.get() {
         hook(command)
@@ -601,8 +937,12 @@ fn collect_git_paths(
     toplevel: &Path,
     args: &[&str],
 ) -> Result<FxHashSet<PathBuf>, ChangedFilesError> {
-    let output = spawn_output(&mut git_command(cwd, args))
-        .map_err(|e| ChangedFilesError::GitMissing(e.to_string()))?;
+    let output = if args.first() == Some(&"diff") {
+        committed::spawn_diff_with_promisor_retry(cwd, args)?
+    } else {
+        spawn_output(&mut git_command(cwd, args))
+            .map_err(|e| ChangedFilesError::GitMissing(e.to_string()))?
+    };
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -646,7 +986,8 @@ pub(crate) fn git_path_from_bytes(path: &[u8]) -> PathBuf {
 
 fn git_command(cwd: &Path, args: &[&str]) -> Command {
     let mut command = crate::git_env::git_command(cwd);
-    command.args(args);
+    // Older Git versions ignore unknown config keys and reject unknown diff options.
+    command.args(["-c", "diff.relative=false"]).args(args);
     command
 }
 
@@ -663,6 +1004,27 @@ pub fn filter_results_by_changed_files(
     changed_files: &FxHashSet<PathBuf>,
 ) {
     filter_results_by_path_scope(results, &NormalizedChangedFiles::new(changed_files));
+}
+
+/// Scope dead-code results like [`filter_results_by_changed_files`], but keep
+/// every finding that an audit compares with its base.
+///
+/// A change can introduce a finding without a change to the file of that
+/// finding: it removes the last use of a dependency, an export or a class
+/// member, or a config change removes an entry point. `fallow audit --gate
+/// new-only` compares these findings with the base, and reports only the ones
+/// that the base did not report.
+#[expect(
+    clippy::implicit_hasher,
+    reason = "fallow standardizes on FxHashSet across the workspace"
+)]
+pub fn filter_results_by_changed_files_keeping_compared_findings(
+    results: &mut AnalysisResults,
+    changed_files: &FxHashSet<PathBuf>,
+) {
+    crate::audit::audit_keys::keeping_compared_findings(results, |results| {
+        filter_results_by_changed_files(results, changed_files);
+    });
 }
 
 /// Path membership for one resolved result scope. Implementations own path
@@ -694,361 +1056,47 @@ impl ChangedPathScope for NormalizedChangedFiles {
     }
 }
 
+/// A path scope as a result scope: a finding is in scope when its file is.
+struct ChangedPaths<'a, S: ChangedPathScope>(&'a S);
+
+impl<S: ChangedPathScope> ResultScope for ChangedPaths<'_, S> {
+    fn keeps(&self, anchor: Anchor<'_>) -> bool {
+        match anchor {
+            Anchor::Line { path, .. } | Anchor::File { path } => self.0.contains(path),
+        }
+    }
+
+    fn keeps_project_finding(&self, finding: ProjectFinding<'_>) -> bool {
+        match finding {
+            ProjectFinding::ManifestDependency { .. } | ProjectFinding::CatalogEntry => true,
+            ProjectFinding::EmptyCatalogGroup { path } => self.0.contains_workspace(path),
+            ProjectFinding::CatalogReference { path }
+            | ProjectFinding::DependencyOverride { path } => self.0.contains(path),
+        }
+    }
+
+    fn keeps_security_finding(&self, finding: &SecurityFinding) -> bool {
+        security_finding_touches_changed_path(finding, self.0)
+    }
+
+    fn site_rule(&self) -> SiteRule {
+        SiteRule::AnySite
+    }
+
+    fn owner_rule(&self) -> OwnerRule {
+        OwnerRule::TrimOwners
+    }
+
+    fn component_rule(&self) -> ComponentRule {
+        ComponentRule::All
+    }
+}
+
 pub(crate) fn filter_results_by_path_scope(
     results: &mut AnalysisResults,
     scope: &impl ChangedPathScope,
 ) {
-    classify_changed_file_filter_fields(results);
-    retain_basic_issue_findings_by_changed_path(results, scope);
-    retain_graph_findings_by_changed_files(results, scope);
-    retain_boundary_policy_and_suppression_findings(results, scope);
-    retain_security_and_workspace_findings(results, scope);
-    retain_framework_findings_by_changed_files(results, scope);
-}
-fn classify_changed_file_filter_fields(results: &AnalysisResults) {
-    let AnalysisResults {
-        unused_files: _unused_files,
-        unused_exports: _unused_exports,
-        unused_types: _unused_types,
-        private_type_leaks: _private_type_leaks,
-        deprecated_exports_in_use: _deprecated_exports_in_use,
-        unused_dependencies: _unused_dependencies,
-        unused_dev_dependencies: _unused_dev_dependencies,
-        unused_optional_dependencies: _unused_optional_dependencies,
-        unused_enum_members: _unused_enum_members,
-        unused_class_members: _unused_class_members,
-        unused_namespace_members: _unused_namespace_members,
-        unused_store_members: _unused_store_members,
-        unresolved_imports: _unresolved_imports,
-        unlisted_dependencies: _unlisted_dependencies,
-        unlisted_binaries: _unlisted_binaries,
-        duplicate_exports: _duplicate_exports,
-        duplicate_export_aliases: _duplicate_export_aliases,
-        type_only_dependencies: _type_only_dependencies,
-        test_only_dependencies: _test_only_dependencies,
-        dev_dependencies_in_production: _dev_dependencies_in_production,
-        circular_dependencies: _circular_dependencies,
-        re_export_cycles: _re_export_cycles,
-        package_cycles: _package_cycles,
-        boundary_violations: _boundary_violations,
-        boundary_coverage_violations: _boundary_coverage_violations,
-        boundary_call_violations: _boundary_call_violations,
-        policy_violations: _policy_violations,
-        stale_suppressions: _stale_suppressions,
-        unused_catalog_entries: _unused_catalog_entries,
-        empty_catalog_groups: _empty_catalog_groups,
-        unresolved_catalog_references: _unresolved_catalog_references,
-        unused_dependency_overrides: _unused_dependency_overrides,
-        misconfigured_dependency_overrides: _misconfigured_dependency_overrides,
-        invalid_client_exports: _invalid_client_exports,
-        mixed_client_server_barrels: _mixed_client_server_barrels,
-        misplaced_directives: _misplaced_directives,
-        unprovided_injects: _unprovided_injects,
-        unrendered_components: _unrendered_components,
-        route_collisions: _route_collisions,
-        dynamic_segment_name_conflicts: _dynamic_segment_name_conflicts,
-        unused_component_props: _unused_component_props,
-        absent_component_props: _absent_component_props,
-        unused_component_emits: _unused_component_emits,
-        unused_component_inputs: _unused_component_inputs,
-        unused_component_outputs: _unused_component_outputs,
-        unused_svelte_events: _unused_svelte_events,
-        unused_effect_layers: _unused_effect_layers,
-        unused_tagged_errors: _unused_tagged_errors,
-        unproduced_catch_tags: _unproduced_catch_tags,
-        unused_server_actions: _unused_server_actions,
-        unused_load_data_keys: _unused_load_data_keys,
-        unused_load_data_keys_global_abstain: _unused_load_data_keys_global_abstain,
-        prop_drilling_chains: _prop_drilling_chains,
-        thin_wrappers: _thin_wrappers,
-        duplicate_prop_shapes: _duplicate_prop_shapes,
-        cascade_hidden: _cascade_hidden,
-        cascade: _cascade,
-        suppression_count: _suppression_count,
-        unused_component_props_exempted: _unused_component_props_exempted,
-        active_suppressions: _active_suppressions,
-        feature_flags: _feature_flags,
-        security_findings: _security_findings,
-        security_unresolved_edge_files: _security_unresolved_edge_files,
-        security_unresolved_callee_sites: _security_unresolved_callee_sites,
-        security_unresolved_callee_diagnostics: _security_unresolved_callee_diagnostics,
-        export_usages: _export_usages,
-        entry_point_summary: _entry_point_summary,
-        render_fan_in: _render_fan_in,
-        react_component_intel: _react_component_intel,
-        semantic_reachable_files: _,
-        semantic_framework_contracts: _semantic_framework_contracts,
-    } = results;
-}
-
-fn retain_basic_issue_findings_by_changed_path(
-    results: &mut AnalysisResults,
-    scope: &impl ChangedPathScope,
-) {
-    retain_by_changed_path(&mut results.unused_files, scope, |f| &f.file.path);
-    retain_by_changed_path(&mut results.unused_exports, scope, |e| &e.export.path);
-    retain_by_changed_path(&mut results.unused_types, scope, |e| &e.export.path);
-    retain_by_changed_path(&mut results.private_type_leaks, scope, |e| &e.leak.path);
-    retain_by_changed_path(&mut results.deprecated_exports_in_use, scope, |e| {
-        &e.export.path
-    });
-    retain_by_changed_path(&mut results.unused_enum_members, scope, |m| &m.member.path);
-    retain_by_changed_path(&mut results.unused_class_members, scope, |m| &m.member.path);
-    retain_by_changed_path(&mut results.unused_namespace_members, scope, |m| {
-        &m.member.path
-    });
-    retain_by_changed_path(&mut results.unused_store_members, scope, |m| &m.member.path);
-    retain_by_changed_path(&mut results.unresolved_imports, scope, |i| &i.import.path);
-}
-
-fn retain_graph_findings_by_changed_files(
-    results: &mut AnalysisResults,
-    scope: &impl ChangedPathScope,
-) {
-    retain_unlisted_dependencies_by_import_site(&mut results.unlisted_dependencies, scope);
-    results.unlisted_binaries.retain(|binary| {
-        binary
-            .binary
-            .used_in
-            .iter()
-            .any(|site| scope.contains(&site.path))
-    });
-    retain_duplicate_exports_by_changed_locations(&mut results.duplicate_exports, scope);
-    retain_by_changed_path(&mut results.duplicate_export_aliases, scope, |a| {
-        &a.alias.path
-    });
-    retain_circular_dependencies_by_changed_file(&mut results.circular_dependencies, scope);
-    retain_re_export_cycles_by_changed_file(&mut results.re_export_cycles, scope);
-    retain_package_cycles_by_changed_file(&mut results.package_cycles, scope);
-}
-
-fn retain_boundary_policy_and_suppression_findings(
-    results: &mut AnalysisResults,
-    scope: &impl ChangedPathScope,
-) {
-    retain_by_changed_path(&mut results.boundary_violations, scope, |v| {
-        &v.violation.from_path
-    });
-    retain_by_changed_path(&mut results.boundary_coverage_violations, scope, |v| {
-        &v.violation.path
-    });
-    retain_by_changed_path(&mut results.boundary_call_violations, scope, |v| {
-        &v.violation.path
-    });
-    retain_by_changed_path(&mut results.policy_violations, scope, |v| &v.violation.path);
-    retain_by_changed_path(&mut results.stale_suppressions, scope, |s| &s.path);
-}
-
-fn retain_security_and_workspace_findings(
-    results: &mut AnalysisResults,
-    scope: &impl ChangedPathScope,
-) {
-    retain_security_findings_by_changed_path(&mut results.security_findings, scope);
-    retain_by_changed_path(
-        &mut results.security_unresolved_callee_diagnostics,
-        scope,
-        |d| &d.path,
-    );
-    retain_by_changed_path(&mut results.unresolved_catalog_references, scope, |r| {
-        &r.reference.path
-    });
-    results
-        .empty_catalog_groups
-        .retain(|g| scope.contains_workspace(&g.group.path));
-    retain_by_changed_path(&mut results.unused_dependency_overrides, scope, |o| {
-        &o.entry.path
-    });
-    retain_by_changed_path(
-        &mut results.misconfigured_dependency_overrides,
-        scope,
-        |o| &o.entry.path,
-    );
-}
-
-fn retain_framework_findings_by_changed_files(
-    results: &mut AnalysisResults,
-    scope: &impl ChangedPathScope,
-) {
-    retain_client_boundary_findings_by_changed_files(results, scope);
-    retain_component_contract_findings_by_changed_files(results, scope);
-    retain_react_health_findings_by_changed_files(results, scope);
-    retain_nextjs_findings_by_changed_files(results, scope);
-}
-
-fn retain_client_boundary_findings_by_changed_files(
-    results: &mut AnalysisResults,
-    scope: &impl ChangedPathScope,
-) {
-    let AnalysisResults {
-        invalid_client_exports,
-        mixed_client_server_barrels,
-        misplaced_directives,
-        ..
-    } = results;
-
-    retain_by_changed_path(invalid_client_exports, scope, |e| &e.export.path);
-    retain_by_changed_path(mixed_client_server_barrels, scope, |b| &b.barrel.path);
-    retain_by_changed_path(misplaced_directives, scope, |d| &d.directive_site.path);
-}
-
-fn retain_component_contract_findings_by_changed_files(
-    results: &mut AnalysisResults,
-    scope: &impl ChangedPathScope,
-) {
-    let AnalysisResults {
-        unprovided_injects,
-        unrendered_components,
-        unused_component_props,
-        absent_component_props,
-        unused_component_emits,
-        unused_component_inputs,
-        unused_component_outputs,
-        unused_svelte_events,
-        unused_effect_layers,
-        unused_tagged_errors,
-        unproduced_catch_tags,
-        unused_server_actions,
-        unused_load_data_keys,
-        ..
-    } = results;
-
-    retain_by_changed_path(unprovided_injects, scope, |i| &i.inject.path);
-    retain_by_changed_path(unrendered_components, scope, |c| &c.component.path);
-    retain_by_changed_path(unused_component_props, scope, |p| &p.prop.path);
-    retain_by_changed_path(absent_component_props, scope, |p| &p.prop.path);
-    retain_by_changed_path(unused_component_emits, scope, |e| &e.emit.path);
-    retain_by_changed_path(unused_component_inputs, scope, |i| &i.input.path);
-    retain_by_changed_path(unused_component_outputs, scope, |o| &o.output.path);
-    retain_by_changed_path(unused_svelte_events, scope, |e| &e.event.path);
-    retain_by_changed_path(unused_effect_layers, scope, |e| &e.layer.path);
-    retain_by_changed_path(unused_tagged_errors, scope, |e| &e.error.path);
-    retain_by_changed_path(unproduced_catch_tags, scope, |e| &e.catch_tag.path);
-    retain_by_changed_path(unused_server_actions, scope, |a| &a.action.path);
-    retain_by_changed_path(unused_load_data_keys, scope, |k| &k.key.path);
-}
-
-fn retain_react_health_findings_by_changed_files(
-    results: &mut AnalysisResults,
-    scope: &impl ChangedPathScope,
-) {
-    let AnalysisResults {
-        prop_drilling_chains,
-        thin_wrappers,
-        duplicate_prop_shapes,
-        ..
-    } = results;
-
-    retain_prop_drilling_chains_by_anchor(prop_drilling_chains, scope);
-    retain_by_changed_path(thin_wrappers, scope, |w| &w.wrapper.file);
-    retain_duplicate_prop_shapes_by_anchor(duplicate_prop_shapes, scope);
-}
-
-fn retain_nextjs_findings_by_changed_files(
-    results: &mut AnalysisResults,
-    scope: &impl ChangedPathScope,
-) {
-    let AnalysisResults {
-        route_collisions,
-        dynamic_segment_name_conflicts,
-        ..
-    } = results;
-
-    retain_by_changed_path(route_collisions, scope, |c| &c.collision.path);
-    retain_by_changed_path(dynamic_segment_name_conflicts, scope, |c| &c.conflict.path);
-}
-
-fn retain_unlisted_dependencies_by_import_site(
-    dependencies: &mut Vec<UnlistedDependencyFinding>,
-    scope: &impl ChangedPathScope,
-) {
-    dependencies.retain(|dependency| {
-        dependency
-            .dep
-            .imported_from
-            .iter()
-            .any(|site| scope.contains(&site.path))
-    });
-}
-
-fn retain_duplicate_exports_by_changed_locations(
-    duplicate_exports: &mut Vec<DuplicateExportFinding>,
-    scope: &impl ChangedPathScope,
-) {
-    for duplicate in &mut *duplicate_exports {
-        duplicate
-            .export
-            .locations
-            .retain(|location| scope.contains(&location.path));
-    }
-    duplicate_exports.retain(|duplicate| duplicate.export.locations.len() >= 2);
-}
-
-fn retain_circular_dependencies_by_changed_file(
-    cycles: &mut Vec<CircularDependencyFinding>,
-    scope: &impl ChangedPathScope,
-) {
-    cycles.retain(|cycle| cycle.cycle.files.iter().any(|file| scope.contains(file)));
-}
-
-fn retain_re_export_cycles_by_changed_file(
-    cycles: &mut Vec<ReExportCycleFinding>,
-    scope: &impl ChangedPathScope,
-) {
-    cycles.retain(|cycle| cycle.cycle.files.iter().any(|file| scope.contains(file)));
-}
-
-fn retain_package_cycles_by_changed_file(
-    cycles: &mut Vec<PackageCycleFinding>,
-    scope: &impl ChangedPathScope,
-) {
-    cycles.retain(|cycle| {
-        cycle
-            .cycle
-            .edges
-            .iter()
-            .any(|edge| scope.contains(&edge.path))
-    });
-}
-
-fn retain_security_findings_by_changed_path(
-    findings: &mut Vec<SecurityFinding>,
-    scope: &impl ChangedPathScope,
-) {
-    findings.retain(|finding| security_finding_touches_changed_path(finding, scope));
-}
-
-fn retain_prop_drilling_chains_by_anchor(
-    chains: &mut Vec<PropDrillingChainFinding>,
-    scope: &impl ChangedPathScope,
-) {
-    chains.retain(|chain| {
-        if chain.effective_severity
-            == Some(fallow_types::output_dead_code::EffectiveSeverity::Error)
-        {
-            return chain.chain.hops.is_empty()
-                || chain.chain.hops.iter().any(|hop| scope.contains(&hop.file));
-        }
-        chain
-            .chain
-            .hops
-            .first()
-            .is_some_and(|hop| scope.contains(&hop.file))
-    });
-}
-
-fn retain_duplicate_prop_shapes_by_anchor(
-    shapes: &mut Vec<DuplicatePropShapeFinding>,
-    scope: &impl ChangedPathScope,
-) {
-    retain_by_changed_path(shapes, scope, |shape| &shape.shape.file);
-}
-
-fn retain_by_changed_path<T>(
-    items: &mut Vec<T>,
-    scope: &impl ChangedPathScope,
-    path: impl Fn(&T) -> &Path,
-) {
-    items.retain(|item| scope.contains(path(item)));
+    crate::result_scope::retain_in_scope(results, &ChangedPaths(scope));
 }
 
 fn security_finding_touches_changed_path(
@@ -1099,20 +1147,30 @@ pub(crate) fn filter_duplication_by_path_scope(
     scope: &impl ChangedPathScope,
     root: &Path,
 ) {
-    report.clone_groups.retain(|group| {
+    report.retain_groups(|group| {
         group
             .instances
             .iter()
             .any(|instance| scope.contains(&instance.file))
     });
-    duplicates::refresh_scoped_report(report, root);
+    report
+        .range_marker_problems
+        .retain(|finding| scope.contains(&finding.path));
+    report
+        .stale_suppressions
+        .retain(|finding| scope.contains(&finding.path));
+    duplication::refresh_scoped_report(report, root);
 }
+
+#[cfg(test)]
+#[path = "changed_files_rename_tests.rs"]
+mod rename_tests;
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use fallow_types::{
-        duplicates::{CloneGroup, CloneInstance, DuplicationStats},
+        duplication::{CloneGroup, CloneInstance, DuplicationStats},
         output_dead_code::{
             EmptyCatalogGroupFinding, UnusedDependencyFinding, UnusedExportFinding,
             UnusedFileFinding,
@@ -1121,6 +1179,15 @@ mod tests {
             DependencyLocation, EmptyCatalogGroup, UnusedDependency, UnusedExport, UnusedFile,
         },
     };
+
+    #[test]
+    fn git_path_line_strips_only_the_line_end() {
+        assert_eq!(git_path_line(b"/work/web \n"), Some("/work/web "));
+        assert_eq!(git_path_line(b"/work/web\t\r\n"), Some("/work/web\t"));
+        assert_eq!(git_path_line(b" /work/web"), Some(" /work/web"));
+        assert_eq!(git_path_line(b"/work/web\n\n"), Some("/work/web\n"));
+        assert_eq!(git_path_line(b"/work/\xff\n"), None);
+    }
 
     /// One reason token per cause, because each carries a different remedy and
     /// a consumer branches on the token rather than on the prose.
@@ -1181,6 +1248,14 @@ mod tests {
     }
 
     #[test]
+    fn git_diff_sets_relative_paths_through_config() {
+        let command = git_command(Path::new("."), &["diff", "--name-only"]);
+        let args: Vec<_> = command.get_args().filter_map(|arg| arg.to_str()).collect();
+        assert!(args.ends_with(&["-c", "diff.relative=false", "diff", "--name-only"]));
+        assert!(!args.contains(&"--no-relative"));
+    }
+
+    #[test]
     fn git_command_clears_parent_git_environment() {
         let command = git_command(Path::new("."), &["status"]);
         let envs: Vec<_> = command.get_envs().collect();
@@ -1233,6 +1308,37 @@ mod tests {
             let independent = changed_files(repo.path(), reference).expect("independent changes");
             assert_eq!(batched, independent, "{reference} scope changed");
         }
+    }
+
+    #[test]
+    fn relative_diff_config_preserves_repository_paths_from_a_subdirectory() {
+        let repo = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(repo.path()).unwrap();
+        let sub = root.join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        run_git(&root, &["init", "--quiet"]);
+        run_git(&root, &["config", "user.email", "test@example.com"]);
+        run_git(&root, &["config", "user.name", "Test User"]);
+        run_git(&root, &["config", "diff.relative", "true"]);
+        std::fs::write(sub.join("a.ts"), "export const a = 1;").unwrap();
+        run_git(&root, &["add", "."]);
+        run_git(&root, &["commit", "-qm", "base"]);
+        run_git(&root, &["branch", "base"]);
+        run_git(&sub, &["mv", "a.ts", "b.ts"]);
+        run_git(&root, &["commit", "-qm", "rename"]);
+        run_git(&sub, &["mv", "b.ts", "c.ts"]);
+
+        let changed = changed_files(&sub, "base").unwrap();
+        for name in ["b.ts", "c.ts"] {
+            assert!(changed.contains(&sub.join(name)), "{changed:?}");
+        }
+        assert_eq!(
+            try_get_renamed_files(&sub, "base").unwrap(),
+            vec![RenamedFile {
+                from: sub.join("a.ts"),
+                to: sub.join("c.ts")
+            }]
+        );
     }
 
     #[cfg(unix)]
@@ -1315,19 +1421,156 @@ mod tests {
         std::fs::write(repo.path().join("unstaged.ts"), "unstaged\n").expect("unstaged edit");
         std::fs::write(repo.path().join("untracked.ts"), "untracked\n").expect("untracked edit");
 
-        let diff = try_get_changed_diff(repo.path(), "base").expect("complete changeset diff");
-        let index = fallow_output::DiffIndex::from_unified_diff(&diff);
+        for diff in [
+            try_get_changed_diff(repo.path(), "base"),
+            try_get_mutation_diff(repo.path(), "base"),
+        ] {
+            let diff = diff.expect("complete changeset diff");
+            let index = fallow_output::DiffIndex::from_unified_diff(&diff);
 
-        assert!(diff.contains("b/committed.ts"), "{diff}");
-        assert!(diff.contains("b/staged.ts"), "{diff}");
-        assert!(diff.contains("b/unstaged.ts"), "{diff}");
-        assert!(diff.contains("b/untracked.ts"), "{diff}");
-        assert_eq!(index.hunk_count(), 4);
-        assert_eq!(index.net_lines(), 2);
+            assert!(diff.contains("b/committed.ts"), "{diff}");
+            assert!(diff.contains("b/staged.ts"), "{diff}");
+            assert!(diff.contains("b/unstaged.ts"), "{diff}");
+            assert!(diff.contains("b/untracked.ts"), "{diff}");
+            assert_eq!(index.hunk_count(), 4);
+            assert_eq!(index.net_lines(), 2);
+        }
+    }
+
+    /// The diff parser keys files on the `b/` head prefix. A repository
+    /// config that sets a diff prefix key must not change
+    /// the prefixes of the diff that Fallow reads (#5983).
+    #[test]
+    fn changed_diff_ignores_diff_prefix_config() {
+        for (key, value) in [
+            ("diff.mnemonicPrefix", "true"),
+            ("diff.noprefix", "true"),
+            ("diff.srcPrefix", "x/"),
+            ("diff.dstPrefix", "y/"),
+        ] {
+            let repo = tempfile::tempdir().expect("tempdir");
+            for args in [
+                &["init", "--quiet"][..],
+                &["config", "user.email", "test@example.com"][..],
+                &["config", "user.name", "Test User"][..],
+                &["config", "commit.gpgsign", "false"][..],
+                &["config", "tag.gpgsign", "false"][..],
+            ] {
+                run_git(repo.path(), args);
+            }
+            std::fs::write(repo.path().join("a.ts"), "old\n").expect("fixture");
+            run_git(repo.path(), &["add", "."]);
+            run_git(repo.path(), &["commit", "--quiet", "-m", "initial"]);
+            run_git(repo.path(), &["tag", "base"]);
+            std::fs::write(repo.path().join("a.ts"), "new\n").expect("edit");
+            std::fs::write(repo.path().join("untracked.ts"), "u\n").expect("untracked");
+            run_git(repo.path(), &["config", key, value]);
+
+            for diff in [
+                try_get_changed_diff(repo.path(), "base"),
+                try_get_mutation_diff(repo.path(), "base"),
+            ] {
+                let diff = diff.expect("diff");
+                assert!(diff.contains("--- a/a.ts"), "{key}: {diff}");
+                assert!(diff.contains("+++ b/a.ts"), "{key}: {diff}");
+                assert!(diff.contains("+++ b/untracked.ts"), "{key}: {diff}");
+                let index = fallow_output::DiffIndex::from_unified_diff(&diff);
+                assert_eq!(index.hunk_count(), 2, "{key}: {diff}");
+            }
+        }
+    }
+
+    /// A tracked file with the name of a revision must not make git read
+    /// the revision as a path.
+    #[test]
+    fn a_file_named_as_a_revision_does_not_stop_the_diff() {
+        let repo = tempfile::tempdir().expect("tempdir");
+        let root = dunce::canonicalize(repo.path()).expect("canonical root");
+        for args in [
+            &["init", "--quiet", "-b", "main"][..],
+            &["config", "user.email", "test@example.com"][..],
+            &["config", "user.name", "Test User"][..],
+            &["config", "commit.gpgsign", "false"][..],
+        ] {
+            run_git(&root, args);
+        }
+        std::fs::write(root.join("a.ts"), "old\n").expect("initial file");
+        run_git(&root, &["add", "."]);
+        run_git(&root, &["commit", "--quiet", "-m", "base"]);
+        let base = crate::git_fixture::fixture_git_capture(&root, &["rev-parse", "HEAD"]);
+        run_git(&root, &["branch", "base"]);
+        for name in ["HEAD", "base...HEAD", base.as_str()] {
+            std::fs::write(root.join(name), "x\n").expect("revision-named file");
+        }
+        run_git(&root, &["mv", "a.ts", "b.ts"]);
+        run_git(&root, &["add", "."]);
+        run_git(&root, &["commit", "--quiet", "-m", "change"]);
+        run_git(&root, &["mv", "b.ts", "c.ts"]);
+
+        let changed = changed_files(&root, "base").expect("changed files");
+        for name in ["HEAD", "c.ts"] {
+            assert!(changed.contains(&root.join(name)), "{changed:?}");
+        }
+        assert_eq!(
+            try_get_renamed_files(&root, "base").expect("renamed files"),
+            vec![RenamedFile {
+                from: root.join("a.ts"),
+                to: root.join("c.ts")
+            }]
+        );
+        let diff = try_get_changed_diff(&root, "base").expect("changed diff");
+        assert!(diff.contains("b/HEAD"), "{diff}");
+    }
+
+    /// A `diff.external` program of the user prints its own diff format, so
+    /// the changed diff must not use it.
+    #[cfg(unix)]
+    #[test]
+    fn the_changed_diff_ignores_an_external_diff_program() {
+        let repo = tempfile::tempdir().expect("tempdir");
+        let root = dunce::canonicalize(repo.path()).expect("canonical root");
+        for args in [
+            &["init", "--quiet", "-b", "main"][..],
+            &["config", "user.email", "test@example.com"][..],
+            &["config", "user.name", "Test User"][..],
+            &["config", "commit.gpgsign", "false"][..],
+        ] {
+            run_git(&root, args);
+        }
+        std::fs::write(root.join("a.ts"), "old\n").expect("initial file");
+        run_git(&root, &["add", "."]);
+        run_git(&root, &["commit", "--quiet", "-m", "base"]);
+        run_git(&root, &["branch", "base"]);
+        std::fs::write(root.join("a.ts"), "new\n").expect("change");
+        std::fs::write(root.join("b.ts"), "added\n").expect("untracked file");
+        let tool = repo.path().join("silent-diff.sh");
+        crate::stub_executable::write_stub_executable(&tool, "#!/bin/sh\nexit 0\n");
+        run_git(
+            &root,
+            &[
+                "config",
+                "diff.external",
+                tool.to_str().expect("utf-8 path"),
+            ],
+        );
+
+        for diff in [
+            try_get_changed_diff(&root, "base").expect("changed diff"),
+            try_get_mutation_diff(&root, "base").expect("mutation diff"),
+        ] {
+            assert!(diff.contains("+new"), "{diff}");
+            assert!(diff.contains("+added"), "{diff}");
+        }
     }
 
     fn run_git(root: &Path, args: &[&str]) {
-        let output = spawn_output(&mut git_command(root, args)).expect("git command");
+        let output = crate::git_fixture::fixture_git_command_with_identity(
+            root,
+            crate::git_fixture::FixtureIdentity::RepositoryConfig,
+        )
+        .args(args)
+        .output()
+        .expect("git command");
         assert!(
             output.status.success(),
             "git {args:?} failed: {}",
@@ -1360,6 +1603,11 @@ mod tests {
         );
         assert!(
             ChangedFilesError::GitFailed("unknown revision main".to_string())
+                .describe()
+                .contains("fetch-depth: 0")
+        );
+        assert!(
+            ChangedFilesError::GitFailed("fatal: bad revision 'main...HEAD'".to_string())
                 .describe()
                 .contains("fetch-depth: 0")
         );
@@ -1481,6 +1729,7 @@ mod tests {
                 catalog_name: "legacy".to_owned(),
                 path: PathBuf::from("pnpm-workspace.yaml"),
                 line: 4,
+                delegated: false,
             }));
 
         let mut changed = FxHashSet::default();
@@ -1505,6 +1754,8 @@ mod tests {
                             start_col: 0,
                             end_col: 10,
                             fragment: "code".to_owned(),
+                            added: None,
+                            token_end: None,
                         },
                         CloneInstance {
                             is_symlink: false,
@@ -1514,11 +1765,14 @@ mod tests {
                             start_col: 0,
                             end_col: 10,
                             fragment: "code".to_owned(),
+                            added: None,
+                            token_end: None,
                         },
                     ],
                     token_count: 20,
                     line_count: 5,
                     similarity: None,
+                    ..Default::default()
                 },
                 CloneGroup {
                     instances: vec![
@@ -1530,6 +1784,8 @@ mod tests {
                             start_col: 0,
                             end_col: 10,
                             fragment: "other".to_owned(),
+                            added: None,
+                            token_end: None,
                         },
                         CloneInstance {
                             is_symlink: false,
@@ -1539,15 +1795,22 @@ mod tests {
                             start_col: 0,
                             end_col: 10,
                             fragment: "other".to_owned(),
+                            added: None,
+                            token_end: None,
                         },
                     ],
                     token_count: 20,
                     line_count: 5,
                     similarity: None,
+                    ..Default::default()
                 },
             ],
+            near_clone_groups: Vec::new(),
+            test_harness_profile: None,
             clone_families: Vec::new(),
             mirrored_directories: Vec::new(),
+            range_marker_problems: Vec::new(),
+            stale_suppressions: Vec::new(),
             stats: DuplicationStats {
                 total_files: 4,
                 files_with_clones: 4,
@@ -1560,6 +1823,7 @@ mod tests {
                 clone_instances: 4,
                 duplication_percentage: 20.0,
                 clone_groups_below_min_occurrences: 0,
+                clone_groups_below_test_minimum: 0,
                 clone_groups_ignored: 0,
                 near_candidates_skipped: 0,
             },
@@ -1591,19 +1855,26 @@ mod tests {
                     start_col: 0,
                     end_col: 10,
                     fragment: String::new(),
+                    added: None,
+                    token_end: None,
                 })
                 .collect(),
             token_count: line_count * 10,
             line_count,
             similarity: None,
+            ..Default::default()
         };
         let mut report = DuplicationReport {
             clone_groups: vec![
                 group(["/repo/y.ts", "/repo/z.ts"], 46),
                 group(["/repo/a.ts", "/repo/b.ts"], 7),
             ],
+            near_clone_groups: Vec::new(),
+            test_harness_profile: None,
             clone_families: Vec::new(),
             mirrored_directories: Vec::new(),
+            range_marker_problems: Vec::new(),
+            stale_suppressions: Vec::new(),
             stats: DuplicationStats::default(),
         };
         let changed: FxHashSet<PathBuf> = ["/repo/a.ts", "/repo/y.ts"]
@@ -1650,5 +1921,45 @@ mod tests {
         // Fallow Git commands pass safe.bareRepository=explicit, so the single
         // probe also refuses a bare repository that Git finds on its own.
         assert!(resolve_git_common_dir(repo.path()).is_err());
+    }
+
+    #[test]
+    fn parallel_changed_files_merges_committed_tracked_and_untracked_and_keeps_error_order() {
+        let repo = tempfile::tempdir().expect("tempdir");
+        run_git(repo.path(), &["init", "--quiet", "-b", "main"]);
+        run_git(repo.path(), &["config", "user.name", "Test"]);
+        run_git(repo.path(), &["config", "user.email", "test@example.com"]);
+
+        std::fs::write(repo.path().join("base.ts"), "export const base = 1;\n").expect("write");
+        std::fs::write(repo.path().join("tracked.ts"), "export const t = 1;\n").expect("write");
+        run_git(repo.path(), &["add", "."]);
+        run_git(
+            repo.path(),
+            &["-c", "commit.gpgsign=false", "commit", "-m", "base"],
+        );
+
+        std::fs::write(repo.path().join("committed.ts"), "export const c = 1;\n").expect("write");
+        run_git(repo.path(), &["add", "committed.ts"]);
+        run_git(
+            repo.path(),
+            &["-c", "commit.gpgsign=false", "commit", "-m", "committed"],
+        );
+
+        std::fs::write(repo.path().join("tracked.ts"), "export const t = 2;\n").expect("write");
+        std::fs::write(repo.path().join("untracked.ts"), "export const u = 1;\n").expect("write");
+
+        let toplevel = resolve_git_toplevel(repo.path()).expect("toplevel");
+        let files =
+            try_get_changed_files_with_toplevel(repo.path(), &toplevel, "HEAD~1").expect("files");
+        assert!(files.contains(&toplevel.join("committed.ts")));
+        assert!(files.contains(&toplevel.join("tracked.ts")));
+        assert!(files.contains(&toplevel.join("untracked.ts")));
+        assert!(!files.contains(&toplevel.join("base.ts")));
+
+        // An unknown ref fails with the committed-diff GitFailed error rather
+        // than masking it behind working-tree queries.
+        let err = try_get_changed_files_with_toplevel(repo.path(), &toplevel, "nonexistent-ref")
+            .expect_err("unknown ref must fail");
+        assert!(matches!(err, ChangedFilesError::GitFailed(_)));
     }
 }

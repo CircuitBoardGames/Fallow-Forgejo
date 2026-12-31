@@ -4,6 +4,7 @@ import { pathToFileURL } from "node:url";
 import { RUNNERS } from "../generated-protocol.mjs";
 import { CompanionError, expectRequest, isPlainObject } from "../protocol.mjs";
 import { escapeRegExp, realPath } from "../runtime/child.mjs";
+import { RECORD_LIMIT, decodeValue } from "../runtime/replay-value.mjs";
 
 export { escapeRegExp, realPath };
 
@@ -88,15 +89,92 @@ export const validateInit = (init) => {
     isOptional(options.extra_test_files, isStringList),
     "options.extra_test_files must be a list of paths",
   );
+  expectRequest(
+    isOptional(options.probe_only_files, isStringList),
+    "options.probe_only_files must be a list of paths",
+  );
   expectRequest(isOptional(options.env, isStringMap), "options.env must map names to strings");
+  expectRequest(
+    isOptional(options.projects, isStringList),
+    "options.projects must be a list of project names",
+  );
   expectRequest(
     isOptional(options.node_args, isStringList),
     "options.node_args must be a list of strings",
   );
 };
 
+/**
+ * The factor on the project test timeout in a dry run. The dry run executes
+ * the instrumented code, which is slower than the original code. A test close
+ * to its timeout must not become a baseline failure for that reason. A mutant
+ * run sets its own timeout from the dry-run durations.
+ */
+const DRY_RUN_TIMEOUT_FACTOR = 3;
+
+/** True for a timeout that sets a limit. Vitest reads 0 as no limit. */
+export const hasTimeoutLimit = (timeoutMs) => Number.isFinite(timeoutMs) && timeoutMs > 0;
+
+/** Gives the dry-run value of a timeout. A value that sets no limit stays as it is. */
+export const dryRunTimeout = (timeoutMs) =>
+  hasTimeoutLimit(timeoutMs) ? timeoutMs * DRY_RUN_TIMEOUT_FACTOR : timeoutMs;
+
 export const validateDryRun = (request) => {
   expectRequest(isOptional(request.test_files, isStringList), "test_files must be a list of paths");
+};
+
+const isAdoptedTest = (test) =>
+  isPlainObject(test) &&
+  typeof test.test_id === "string" &&
+  test.test_id.length > 0 &&
+  isPlainObject(test.index);
+
+/** Checks an `adopt` request: the taken tests. */
+export const validateAdopt = (request) => {
+  expectRequest(
+    Array.isArray(request.tests) && request.tests.every(isAdoptedTest),
+    "tests must be a list of objects with a test_id and an index object",
+  );
+};
+
+/** The worker modes that a `run` request can name. */
+const WORKER_MODES = new Set(["isolated", "shared", "reused"]);
+
+/** Checks a `check_workers` request: the tests and the timeout of each round. */
+export const validateCheckWorkers = (request) => {
+  expectRequest(isNonEmptyStringList(request.test_ids), "test_ids must be a non-empty list");
+  expectRequest(isPositiveInteger(request.timeout_ms), "timeout_ms must be a positive integer");
+};
+
+/** Checks a `list_unselected` request: the test files to look up. */
+export const validateListUnselected = (request) => {
+  expectRequest(isStringList(request.test_files), "test_files must be a list of paths");
+};
+
+/** Checks a `record` request: the optional test files, as for a dry run. */
+export const validateRecord = validateDryRun;
+
+/**
+ * Adds the argument records of one test or one file to `records`, a map
+ * from a function key to its distinct inputs and its counts of reasons. A
+ * function keeps at most `RECORD_LIMIT` inputs, in first record order.
+ */
+export const addRecords = (records, entries = []) => {
+  for (const { key, inputs, not_replayable: refused } of entries) {
+    let entry = records.get(key);
+    if (entry === undefined) {
+      entry = { inputs: new Map(), refused: new Map() };
+      records.set(key, entry);
+    }
+    for (const input of inputs) {
+      const text = JSON.stringify(input);
+      if (entry.inputs.size < RECORD_LIMIT && !entry.inputs.has(text))
+        entry.inputs.set(text, input);
+    }
+    for (const { reason, count } of refused) {
+      entry.refused.set(reason, (entry.refused.get(reason) ?? 0) + count);
+    }
+  }
 };
 
 /**
@@ -116,6 +194,65 @@ export const validateRun = (request) => {
     request.loop_budget_ms === undefined || isPositiveInteger(request.loop_budget_ms),
     "loop_budget_ms must be a positive integer when present",
   );
+  expectRequest(
+    request.isolate_passing_batches === undefined ||
+      typeof request.isolate_passing_batches === "boolean",
+    "isolate_passing_batches must be a boolean when present",
+  );
+  expectRequest(
+    request.share_process === undefined || typeof request.share_process === "boolean",
+    "share_process must be a boolean when present",
+  );
+  expectRequest(
+    request.worker_mode === undefined || WORKER_MODES.has(request.worker_mode),
+    "worker_mode must be isolated, shared or reused when present",
+  );
+  expectRequest(
+    request.confirm_reused_kills === undefined || typeof request.confirm_reused_kills === "boolean",
+    "confirm_reused_kills must be a boolean when present",
+  );
+};
+
+/** The most calls of each side that one replay request can ask for. */
+const MAX_REPLAY_CALLS = 10;
+/** The longest call limit: 10 minutes, well inside the range of a timer. */
+const MAX_REPLAY_CALL_TIMEOUT_MS = 600_000;
+
+/**
+ * Checks the body of a `replay` request: one export of one source file,
+ * called with `args` on the original and on `mutant_id` (replay contract 1).
+ */
+export const validateReplay = (request) => {
+  for (const field of ["file", "export", "mutant_id"]) {
+    expectRequest(
+      typeof request[field] === "string" && request[field].length > 0,
+      `${field} must be a non-empty string`,
+    );
+  }
+  expectRequest(Array.isArray(request.args), "args must be a list");
+  try {
+    decodeValue(request.args);
+  } catch (error) {
+    expectRequest(false, `args do not decode: ${error.message}`);
+  }
+  expectRequest(
+    isPositiveInteger(request.calls) && request.calls <= MAX_REPLAY_CALLS,
+    `calls must be an integer from 1 to ${MAX_REPLAY_CALLS}`,
+  );
+  expectRequest(
+    isPositiveInteger(request.call_timeout_ms) &&
+      request.call_timeout_ms <= MAX_REPLAY_CALL_TIMEOUT_MS,
+    `call_timeout_ms must be an integer from 1 to ${MAX_REPLAY_CALL_TIMEOUT_MS}`,
+  );
+  expectRequest(Number.isSafeInteger(request.clock_ms), "clock_ms must be an integer");
+  expectRequest(Number.isSafeInteger(request.seed), "seed must be an integer");
+};
+
+/** The overlay entry of the replay file. The file must be in the path map. */
+export const replayEntry = (overlay, file) => {
+  const entry = [...overlay.values()].find((candidate) => candidate.source === file);
+  expectRequest(entry !== undefined, `the replay file ${file} is not in the path_map`);
+  return entry;
 };
 
 /**
@@ -256,15 +393,18 @@ export const attributeHits = (entries) => {
 const failureStatus = (failure) => (failure.failure_kind === "timeout" ? "timeout" : "killed");
 
 /**
- * Gives the status of a run. An error outside a test fails the run, so the
- * mutant is detected. Zero executed tests, or fewer than requested with no
- * failure, is a fault of the run and never evidence that the mutant
- * survived.
+ * Gives the status of a run. A failed test decides the status first. A runner
+ * fault (such as a test process ended by a signal) is a `runtime_error`, never
+ * a kill or a survivor. A worker failure takes precedence over a module or
+ * unhandled error. Zero executed tests, or fewer than requested with no failure,
+ * is a fault of the run and never evidence that the mutant survived.
  */
-const runStatus = (tests, errors, requestedCount) => {
+const runStatus = (tests, errors, requestedCount, runtimeError) => {
   const firstFailure = tests.find((test) => test.status === "fail");
   if (firstFailure !== undefined) return failureStatus(firstFailure);
-  if (errors.length > 0) return "killed";
+  if (runtimeError) return "runtime_error";
+  if (errors.some(({ origin }) => origin === "host")) return "host_failure";
+  if (errors.some(({ origin }) => origin === "module" || origin === "unhandled")) return "killed";
   return tests.length === requestedCount ? "survived" : "runtime_error";
 };
 
@@ -272,6 +412,9 @@ const runStatus = (tests, errors, requestedCount) => {
  * Builds a `run_result` body from the tests and the errors of a run.
  * `loopTimeout` is true when the loop budget failed the first failing test.
  * The body then has `loop_timeout: true` when the status is `timeout`.
+ * `runtimeError` is true when a runner fault ended a test process, such as an
+ * external signal. `sharedProcess` is true when a process that `share_process`
+ * allowed ran a file of the run. A survivor then has `shared_process: true`.
  */
 export const runResult = ({
   mutantId,
@@ -280,11 +423,18 @@ export const runResult = ({
   requestedCount,
   durationMs,
   loopTimeout = false,
+  runtimeError = false,
+  switchVisit = "unknown",
+  isolatedAfterPass = false,
+  sharedProcess = false,
 }) => {
-  const status = runStatus(tests, errors, requestedCount);
+  const status = runStatus(tests, errors, requestedCount, runtimeError);
   return {
     ...(loopTimeout && status === "timeout" ? { loop_timeout: true } : {}),
+    ...(isolatedAfterPass ? { isolated_after_pass: true } : {}),
+    ...(sharedProcess && status === "survived" ? { shared_process: true } : {}),
     mutant_id: mutantId,
+    switch_visit: switchVisit,
     status,
     // With no failing test, a kill comes from an error outside a test, so
     // no test is the killer.
@@ -299,8 +449,11 @@ export const runResult = ({
 
 /**
  * Reads the requested test ids of a run against the test index of the dry
- * run, and groups them by test file in file order. Each group is
- * `{ file, entries }`, and each entry is the index value.
+ * run, and groups them by test file. Each group is `{ file, entries }`, and
+ * each entry is the index value. The groups keep the order of the first
+ * request of each file. The scheduler sends the tests fastest first, so with
+ * `bail` the fastest file that kills a mutant runs before a slow file
+ * (issue #5315).
  */
 export const groupRequestedTests = (requested, testIndex) => {
   const groups = new Map();
@@ -309,9 +462,7 @@ export const groupRequestedTests = (requested, testIndex) => {
     expectRequest(entry !== undefined, `unknown test id (send dry_run first): ${testId}`);
     groups.set(entry.file, [...(groups.get(entry.file) ?? []), { ...entry, testId }]);
   }
-  return [...groups.keys()]
-    .toSorted(byCodeUnit)
-    .map((file) => ({ file, entries: groups.get(file) }));
+  return [...groups].map(([file, entries]) => ({ file, entries }));
 };
 
 /**

@@ -36,12 +36,12 @@ pub struct InlineComplexity {
 /// This applies the rules of the `fallow health` findings: `health.ignore`,
 /// the `complexity` suppression comments, the module-scope unit that never
 /// becomes a finding, and the effective thresholds of `health.thresholdOverrides`
-/// per file and function. It also applies the `complexity-cyclomatic` and
-/// `complexity-cognitive` rules with `overrides[].rules` for the file: a
+/// per file and function. It also applies the `high-cyclomatic-complexity` and
+/// `high-cognitive-complexity` rules with `overrides[].rules` for the file: a
 /// function whose cyclomatic and cognitive kinds are all `off` is dropped.
 ///
 /// A lens covers only the cyclomatic and cognitive kinds. It has no CRAP
-/// score, so `complexity-crap` has no effect here. A function that the health
+/// score, so `high-crap-score` has no effect here. A function that the health
 /// report flags only through CRAP, or whose cyclomatic and cognitive rules are
 /// `off` while its CRAP rule is on, has a health finding but no lens.
 #[must_use]
@@ -62,7 +62,13 @@ pub fn inline_complexity(
             unit_size: config.health.max_unit_size,
         },
     )
-    .with_cyclomatic_policy(config.health.cyclomatic_policy);
+    .with_cyclomatic_policy(config.health.cyclomatic_policy)
+    .with_inline_overrides(
+        config.health.inline_threshold_overrides,
+        modules,
+        &file_paths,
+        &config.root,
+    );
     let mut findings = Vec::new();
 
     for module in modules {
@@ -78,16 +84,10 @@ pub fn inline_complexity(
             (!config.overrides.is_empty()).then(|| config.resolve_rules_for_path(path));
         let rules = path_rules.as_ref().unwrap_or(&config.rules);
         for function in &module.complexity {
-            if fallow_types::extract::is_synthetic_module_unit(&function.name)
-                || crate::suppress::is_suppressed(
-                    &module.suppressions,
-                    function.line,
-                    crate::suppress::IssueKind::Complexity,
-                )
-            {
+            if fallow_types::extract::is_synthetic_module_unit(&function.name) {
                 continue;
             }
-            let (applied, _) = resolver.resolve(relative, &function.name);
+            let (applied, _, _) = resolver.resolve_unit(relative, &function.name, function.line);
             let Some((exceeds_cyclomatic, exceeds_cognitive)) =
                 super::findings::complexity_exceeded(
                     function,
@@ -97,6 +97,14 @@ pub fn inline_complexity(
             else {
                 continue;
             };
+            let visible = |rule| {
+                !crate::suppress::is_suppressed(&module.suppressions, function.line, rule)
+                    && rules.severity_for_kind(rule) != Severity::Off
+            };
+            let exceeds_cyclomatic =
+                exceeds_cyclomatic && visible(crate::suppress::Rule::HighCyclomaticComplexity);
+            let exceeds_cognitive =
+                exceeds_cognitive && visible(crate::suppress::Rule::HighCognitiveComplexity);
             // A lens has no CRAP score, so only the two kinds it shows count.
             if rules.complexity_severity(exceeds_cyclomatic, exceeds_cognitive, false)
                 == Severity::Off

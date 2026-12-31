@@ -1,19 +1,51 @@
+mod binding_resolution;
+mod deferred_records;
+mod dynamic_import_shapes;
+mod extractor_state;
+mod factory_resolution;
+mod member_access_records;
+mod module_info_assembly;
+mod proof_sites;
+pub use declarations::namespace_is_type_only;
+pub use dynamic_import_shapes::extract_import_from_callable;
+use dynamic_import_shapes::*;
+mod bound_member_accesses;
 mod callee_uses;
+mod client_script;
 mod declarations;
+mod decorator_metadata;
 mod helpers;
+mod import_index;
 mod independent_this;
 mod local_class_heritage;
+mod re_export_records;
+mod record_extend;
 mod remap;
 mod requirements;
+mod semantic_calls;
+mod shared_state;
+mod signature_value_aliases;
 mod ssr_load_module;
 mod this_scope;
+mod walk_order;
 
 use requirements::{BindingRequirements, RequirementArena};
 use std::cell::{Cell, RefCell};
+use std::collections::BTreeSet;
+#[path = "visit_impl_interface_types.rs"]
+mod interface_types;
 pub(crate) mod react;
+mod react_declared_props;
 mod visit_impl;
+pub(crate) use visit_impl::visit_module_require::is_this_file_create_require_call;
+#[path = "visit_impl_worker_env.rs"]
+mod worker_env;
+pub(crate) use proof_sites::{BlockTypeBindings, BlockWrappers, root_value_wrapper_bindings};
+pub(crate) use record_extend::{extend_member_accesses, extend_whole_object_uses};
+pub(crate) use semantic_calls::mark_template_callers;
 pub(crate) use ssr_load_module::{ssr_load_module_call, ssr_load_module_source};
-pub(crate) use visit_impl::push_member_tag_accesses;
+pub(crate) use visit_impl::visit_computed_keys::string_literal_union;
+pub(crate) use visit_impl::{MAX_RECORDED_CHAIN_LINKS, SinkCalleeRoot, push_member_tag_accesses};
 
 use oxc_ast::ast::{
     Argument, ArrayExpressionElement, ArrowFunctionBody, BindingPattern, CallExpression,
@@ -23,14 +55,15 @@ use oxc_ast::ast::{
 use oxc_span::Span;
 use rustc_hash::{FxHashMap, FxHashSet};
 
+use crate::template_usage::StaticSinkValue;
 use crate::{
     AngularTemplateMemberAccessFact, ComputedEnumKeyUseFact, DynamicImportInfo,
     DynamicImportPattern, ExportInfo, ExportName, ExportedObjectInstancePropertyFact,
-    FactoryCallMemberAccessFact, FactoryFnMemberAccessFact, FactoryFnWholeObjectFact,
-    FactoryReturnObjectPropertyAccessFact, ImportInfo, ImportedName, InstanceExportBindingFact,
-    MemberAccess, MemberInfo, MemberKind, ModuleInfo, PlaywrightFixtureDefinitionFact,
-    PlaywrightTestBindingFact, QualifiedClassMemberAccessFact, ReExportInfo, RequireCallInfo,
-    SemanticFact, TypeMemberTypeEntry, TypedPropertyMemberAccessFact, VisibilityTag,
+    FactoryFnMemberAccessFact, FactoryFnWholeObjectFact, FactoryReturnObjectPropertyAccessFact,
+    ImportInfo, ImportedName, InstanceExportBindingFact, MemberAccess, MemberInfo, MemberKind,
+    ModuleInfo, PlaywrightFixtureDefinitionFact, PlaywrightTestBindingFact,
+    QualifiedClassMemberAccessFact, ReExportInfo, RequireCallInfo, SemanticFact,
+    TypedPropertyMemberAccessFact,
 };
 use crate::{js_text::JsText, suppress::ParsedSuppressions};
 use fallow_types::extract::{
@@ -38,15 +71,24 @@ use fallow_types::extract::{
     ClassHeritageInfo, CommandInvocation, ComponentFunction, ComponentProp, DiKeySite,
     DispatchedEvent, HookUse, ImportBindingReference, ImportLoadKind, ImportLoadKindOverrideFact,
     ImportedCallSite, LocalTypeDeclaration, MisplacedDirectiveSite, PublicSignatureTypeReference,
-    RenderEdge, SanitizedSinkArg, SanitizerScope, SecurityControlSite, SinkLiteralValue, SinkSite,
+    RenderEdge, SanitizedSinkArg, SanitizerScope, SecurityControlSite, SinkSite,
     SkippedSecurityCalleeSite, TaintedBinding,
 };
 use helpers::LitCustomElementDecorator;
-use helpers::array_element_type_from_type;
+pub(crate) use helpers::array_element_type_from_type;
+use helpers::finish_package_resolve_sites;
+use import_index::{ImportIndex, ImportPresenceFlags, join_dot};
+use interface_types::InterfaceTypeLinks;
+use worker_env::WorkerEnvBodies;
 mod static_imports;
-use static_imports::collect_static_import_specifiers;
+use static_imports::{
+    all_static_import_branches, cache_busted_path, collect_static_import_specifiers,
+};
 
 pub(crate) const ROUTE_LOADER_DATA_OBJECT: &str = "$fallow.routeLoaderData";
+/// The modules that export `useLoaderData`.
+pub(crate) const ROUTE_LOADER_DATA_SOURCES: &[&str] =
+    &["react-router", "react-router-dom", "@remix-run/react"];
 const MAX_DIRECT_OBJECT_BINDING_MEMBER_ACCESSES: usize = 8192;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -55,19 +97,6 @@ pub(crate) enum RouteLoadHarvestMode {
     None,
     SvelteKitPage,
     ConventionalRoute,
-}
-
-/// Infer the element class of a Vue `defineProps` field whose declared type is an
-/// array (or nullable array) of a non-builtin class (`items: Util[]` /
-/// `Array<Util>` / `readonly Util[]` / `Util[] | null`). Thin crate-visible
-/// wrapper over the visitor helper so the SFC props harvest reuses the same
-/// inference the `v-for` binding fix uses, keyed by the prop field's `TSType`.
-/// Returns a non-builtin class name only; `number[]` / `Map[]` / non-array field
-/// types yield `None` (over-credit only, issue #1711).
-pub(crate) fn infer_props_field_array_element_type(
-    field_type: &oxc_ast::ast::TSType<'_>,
-) -> Option<String> {
-    array_element_type_from_type(field_type)
 }
 
 /// A local function that returns dynamic `import()` results, with the count of
@@ -108,6 +137,17 @@ struct TypePropertyTarget {
     name: String,
     reference_span: Option<Span>,
     owner_span: Option<Span>,
+}
+
+/// Same-origin guard facts of one function body (issue #5541).
+#[derive(Debug, Default)]
+struct SameOriginFrame {
+    /// `nested_declaration_stack` length when the body opened.
+    depth: usize,
+    /// `const` bindings of a trusted origin.
+    origins: FxHashSet<String>,
+    /// Validated URL bindings, with the end offset of their guard.
+    urls: FxHashMap<String, u32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -207,6 +247,17 @@ struct LoopUpdateObservations {
     exhausted: bool,
 }
 
+fallow_types::flag_set! {
+    /// Flags for [`DirectBindingValue`].
+    struct DirectBindingValueFlags {
+        FACTORY_CONSTRUCTED,
+        ITERATION_IS_MAP,
+        NUMERIC_CONTRACT,
+        PROJECTION_CONTRACT,
+        UNKNOWN_PROPERTIES,
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 struct DirectBindingValue {
     constructor_owner: Option<Span>,
@@ -215,19 +266,15 @@ struct DirectBindingValue {
     factory_property: Option<FactoryPropertyProof>,
     factory_callee: Option<(String, Span)>,
     callback_result: Option<CallbackResultProof>,
-    factory_constructed: bool,
+    flags: DirectBindingValueFlags,
     producer: Option<BindingProducer>,
     pending: Option<PendingBindingValue>,
     initial_projections: FxHashMap<String, usize>,
     requirements: BindingRequirements,
     iteration_proof: Option<BindingClassProof>,
-    iteration_is_map: bool,
     array_element: Option<usize>,
-    numeric_contract: bool,
-    projection_contract: bool,
     projection_path: String,
     properties: FxHashMap<String, usize>,
-    unknown_properties: bool,
 }
 
 impl DirectBindingValue {
@@ -240,7 +287,7 @@ impl DirectBindingValue {
 
     fn unknown() -> Self {
         Self {
-            unknown_properties: true,
+            flags: DirectBindingValueFlags::UNKNOWN_PROPERTIES,
             ..Self::default()
         }
     }
@@ -412,6 +459,7 @@ enum FunctionTypeAliasBinding {
     /// `type X = ReturnType<typeof useFooStore>`, mapped to `useFooStore`.
     Store(String),
     ClassSelf,
+    LocalClass,
     NonFunction,
 }
 
@@ -430,6 +478,8 @@ struct StructuralClassCallCandidate {
 #[derive(Debug, Clone)]
 struct FactoryCallCandidate {
     local_name: String,
+    /// The span start of the local, which identifies its declarator.
+    local_start: u32,
     callee_object: String,
     callee_method: String,
 }
@@ -440,9 +490,53 @@ struct FactoryCallCandidate {
 #[derive(Debug, Clone)]
 struct FactoryReturnCandidate {
     local_name: String,
+    /// The span start of the local, which identifies its declarator.
+    local_start: u32,
     callee_name: String,
     /// `const local = await callee()`: the local holds the awaited result.
     awaited: bool,
+    /// `const { key: local } = callee()`: the local holds the `key` property
+    /// of the result, not the result itself (issue #5298).
+    property_path: Option<String>,
+    /// The module also uses the local as a value (`return s`, `f(s)`,
+    /// `{ s }`), so another scope can get the result.
+    is_passed_on: bool,
+}
+
+/// Lexical-scope factory binding (`const s = z.string()`) tracked per active
+/// block or function frame so reads in sibling scopes never leak across frames.
+#[derive(Debug, Clone)]
+enum ScopedFactoryLocal {
+    /// `const s = callee()` or `const s = await callee()`.
+    Call {
+        callee_name: String,
+        awaited: bool,
+        /// Position of the binding in `factory_return_candidates`. `None` until
+        /// the walk reaches the declaration.
+        candidate: Option<usize>,
+    },
+    /// The declaration does not show the value, for example an untyped
+    /// parameter or `const { s } = setup()`.
+    PassedOn,
+}
+
+/// A member read on a local whose declaration does not show the value.
+#[derive(Debug, Clone)]
+struct PassedOnRead {
+    /// Position of the read in `member_accesses`.
+    access_index: usize,
+    /// The binding of the local. A read on a call result counts as passed on
+    /// only when the call resolves to no factory.
+    binding: ScopedFactoryLocal,
+}
+
+/// Enclosing class `extends` target and own instance member names so `this.x`
+/// inside a subclass credits inherited members without crediting overrides.
+#[derive(Debug, Clone)]
+struct ClassSuperEntry {
+    super_local: String,
+    origin: Option<Span>,
+    own_instance_members: FxHashSet<String>,
 }
 
 /// An unresolved object-literal property value captured while visiting a factory
@@ -455,6 +549,15 @@ pub(crate) enum ObjectPropValueRef {
     /// A flattened identifier / member-expression leaf (`o`, `factory.ordersPage`),
     /// resolved against `binding_target_names` (+ typed-property expansion) at finalize.
     Path(String),
+    /// A factory call leaf (`load()` or `await load()`), either inline or via a
+    /// same-body `const` binding. `fallback_path` preserves the local name so
+    /// resolution can fall back to `binding_target_names` when the callee is
+    /// not a known factory.
+    FactoryCall {
+        callee_name: String,
+        awaited: bool,
+        fallback_path: Option<String>,
+    },
 }
 
 /// A factory function returning an object literal, captured at visit time with
@@ -624,10 +727,122 @@ pub(crate) struct InlineTemplateFinding {
     pub(crate) decorator_start: u32,
 }
 
+fallow_types::flag_set! {
+    /// Flags for [`ModuleInfoExtractor`].
+    pub(crate) struct VisitorFlags {
+        HAS_CJS_EXPORTS,
+        CJS_SINGLE_STATIC_OBJECT_MAP,
+        HAS_CJS_ES_MODULE_MARKER,
+        HAS_ANGULAR_COMPONENT_TEMPLATE_URL,
+        /// Whether the walked program has top-level import or export syntax.
+        /// TypeScript reads `declare module 'pkg'` as an augmentation only in a
+        /// module file. Transient visitor state; never persisted.
+        IS_MODULE_FILE,
+        /// An object literal of the file has an Astro integration hook.
+        /// Transient visitor state; never persisted.
+        HAS_ASTRO_HOOK,
+        CAPTURE_SUBCLASS_PROVENANCE,
+        CAPTURE_FACTORY_PROPERTIES,
+        /// Whether the walk is in a `static` class method, where `this` is the
+        /// class constructor and not an instance.
+        IN_STATIC_METHOD,
+        /// True when the program top level is a component body, not module level.
+        /// A framework compiles a Vue `<script setup>` block, a Svelte instance
+        /// script and an Astro frontmatter into a setup or render function, so a
+        /// top-level `await import()` there runs per instance, on demand.
+        TOP_LEVEL_IS_COMPONENT_BODY,
+        /// True for a Vue or Svelte script block. An SFC script is never Angular, so
+        /// a `@Component` decorator there (Vue class components) is not analyzed.
+        SFC_SCRIPT,
+        /// True for a script block of a component file with more than one
+        /// script block.
+        SFC_SHARES_IMPORTS,
+        /// True while walking the immediate quasi of a tagged template. Tagged
+        /// templates receive raw values, so interpolation should not credit
+        /// `toString` coercion for the quasi itself.
+        IN_TAGGED_TEMPLATE_QUASI,
+        /// The module binds `html` to its own value, so `` html`...` `` is plain
+        /// text and not page markup.
+        HTML_TAG_IS_PROJECT_VALUE,
+        /// `true` when a `provide`/`setContext` keyed by an unknowable key (a
+        /// non-identifier, a spread, or a transient nested-scope local) was seen.
+        /// Forces the `unprovided-inject` detector to abstain project-wide.
+        HAS_DYNAMIC_PROVIDE,
+        /// Whether the program has a JSX element or fragment. The automatic JSX
+        /// runtime adds its import only to such a file.
+        HAS_JSX,
+        /// Whether a bundler or test config may select the JSX runtime for this
+        /// file: it has JSX and no pragma that selects the runtime or its source.
+        JSX_RUNTIME_FROM_CONFIG,
+        /// `true` when a `load` export was seen whose body could not be harvested
+        /// safely (spread/non-literal/multi-return/computed-key/wrapped). Forces the
+        /// `unused-load-data-key` detector to abstain on the whole file.
+        HAS_UNHARVESTABLE_LOAD,
+        /// `true` when this file passes the whole `data` binding opaquely
+        /// (`const X = data`, `fn(data)` / `fn(...data)`). Name-gated on `data`.
+        /// Consumed only by the `unused-load-data-key` detector (FP-1).
+        HAS_LOAD_DATA_WHOLE_USE,
+        /// `true` when the parse is JSX-capable (`.jsx`/`.tsx`, or a `.js`/`.ts`
+        /// file re-parsed through the JSX retry). Gates the React/JSX structural
+        /// walk so it is a no-op on non-JSX files (perf: `audit` hot path on
+        /// non-React repos must not regress). Set by `parse.rs` after construction.
+        JSX_CAPABLE,
+        /// `true` when the run reads no security facts. The walk then captures
+        /// no sink sites, taint bindings, sanitizer arguments or control sites.
+        /// Set by `parse.rs` after construction.
+        SKIP_SECURITY,
+        /// `true` when a dynamic component render was seen
+        /// (`*.createComponent(<ident>)`). Copied onto
+        /// `ModuleInfo.has_dynamic_component_render` (the Angular
+        /// `unrendered-component` project-wide abstain).
+        HAS_DYNAMIC_COMPONENT_RENDER,
+        /// `true` when a `dispatch(<nonLiteral>)` call was seen, or a `dispatch`
+        /// binding was used as a whole value (passed / returned). Forces the
+        /// `unused-svelte-event` detector to abstain on the whole component.
+        HAS_DYNAMIC_DISPATCH,
+        /// `true` when a call opens a database transaction with an inline
+        /// callback. Gates the outer client write pass.
+        HAS_TRANSACTION_CALLBACK,
+    }
+}
+
+/// The parameter-object sources that one scope declares.
+#[derive(Debug, Default)]
+struct ParamObjectFrame {
+    /// `None` hides an outer binding of the name.
+    bindings: FxHashMap<String, Option<(&'static str, &'static str)>>,
+    /// Whether a function owns the frame. A `var` belongs to that frame.
+    is_function: bool,
+}
+
+/// A declaration inside a guard can hide its receiver, also in a catch clause.
+#[derive(PartialEq, Eq)]
+struct InstanceofGuard {
+    receiver: String,
+    class: String,
+    scope: usize,
+    catch_scope: usize,
+}
+
+/// A named parameter type can follow the function that uses it.
+enum WalkOrderClass {
+    Known(String),
+    Destructure(usize),
+}
+
+struct PendingTypedDestructure {
+    local: String,
+    property_key: String,
+    type_name: String,
+    members: Vec<String>,
+    whole: bool,
+}
+
 #[derive(Default)]
 pub(crate) struct ModuleInfoExtractor {
     pub(crate) exports: Vec<ExportInfo>,
     pub(crate) imports: Vec<ImportInfo>,
+    import_index: ImportIndex,
     pub(crate) re_exports: Vec<ReExportInfo>,
     dynamic_imports: Vec<DynamicImportInfo>,
     dynamic_import_patterns: Vec<DynamicImportPattern>,
@@ -637,12 +852,17 @@ pub(crate) struct ModuleInfoExtractor {
     import_load_kind_marks: Vec<(Span, ImportLoadKind)>,
     require_calls: Vec<RequireCallInfo>,
     package_path_references: Vec<String>,
+    /// The `target` strings that can name a pino transport.
+    log_transports: visit_impl::LogTransportTargets,
     type_package_references: Vec<String>,
     bin_path_references: Vec<String>,
     /// Direct `require.resolve('pkg')` calls: the package name and the call
     /// span. Kept as a span until the spans are final, so a component-file
     /// remap moves them.
     package_resolve_sites: Vec<(String, Span)>,
+    /// Direct `require.resolve(...)` and `import.meta.resolve(...)` calls with
+    /// non-relative literal specifiers, preserving subpaths and options calls.
+    package_resolve_specifiers: Vec<(String, Span)>,
     pub(crate) member_accesses: Vec<MemberAccess>,
     semantic_facts: Vec<SemanticFact>,
     /// Inner calls of a fluent chain that its outermost call already walked.
@@ -650,11 +870,11 @@ pub(crate) struct ModuleInfoExtractor {
     pending_computed_enum_key_uses: Vec<PendingComputedEnumKeyUse>,
     pending_vitest_mock_operations: Vec<PendingVitestMockOperation>,
     pub(crate) whole_object_uses: Vec<String>,
-    has_cjs_exports: bool,
+    pub(crate) flags: VisitorFlags,
     cjs_assignment_count: u32,
-    cjs_single_static_object_map: bool,
-    has_cjs_es_module_marker: bool,
-    has_angular_component_template_url: bool,
+    /// The spans of `exports` and `module` references that resolve to a
+    /// local binding, not to the CommonJS objects.
+    pub(crate) cjs_shadowed_root_spans: FxHashSet<Span>,
     handled_require_spans: FxHashSet<Span>,
     handled_import_spans: FxHashSet<Span>,
     /// `import()` spans whose value an expression statement discards.
@@ -717,17 +937,40 @@ pub(crate) struct ModuleInfoExtractor {
     /// public API and has no local reference by construction.
     pub(crate) exported_import_equals_names: Vec<String>,
     binding_target_names: FxHashMap<String, BindingTarget>,
-    /// The class each binding name most recently named at this point in the walk,
-    /// never poisoned to `Ambiguous`. `binding_target_names` is module-flat, so a
-    /// name bound to two classes in sibling scopes abstains there; this map keeps
-    /// the walk-order answer, which is the correct one for the scope the access
-    /// was written in.
-    walk_order_class_bindings: FxHashMap<String, String>,
-    /// A scoped target snapshot has no module-flat binding to resolve after scope
-    /// exit. Other snapshots only credit bindings that eventually become ambiguous.
+    /// Local bindings known to hold a Svelte store wrapper (`Writable<T>`,
+    /// `Readable<T>`, `writable(...)`, `readable(...)`, `derived(...)`). Direct
+    /// store-protocol calls (`subscribe`, `set`, `update`) on these bindings do
+    /// not credit methods of the same name on the wrapped class `T`.
+    svelte_store_bindings: FxHashSet<String>,
+    /// The class at the current read. The module map can keep the first
+    /// class of the name or mark the name as ambiguous.
+    walk_order_class_bindings: FxHashMap<String, WalkOrderClass>,
+    /// Each direct binding scope saves the classes its declarations hide.
+    saved_class_bindings: Vec<FxHashMap<String, Option<WalkOrderClass>>>,
+    /// The last class of each binding name, also after its scope ends.
+    last_class_bindings: FxHashMap<String, String>,
+    /// The `(binding, last class, member)` of each read. A missing member is a
+    /// whole-object read. The class gets the credit only if the module map
+    /// marks the name as ambiguous. The set keeps repeated reads from using
+    /// more memory.
+    last_class_reads: BTreeSet<(String, String, Option<String>)>,
+    /// The class paths of a local whose init is a conditional with branches
+    /// of different classes (`const r = f ? p.rotate() : p`). A read on the
+    /// local credits each path. The map is module-flat like
+    /// `binding_target_names`, so a read in another scope with the same
+    /// local name can get extra credit, never less.
+    receiver_alias_alternatives: FxHashMap<String, Vec<String>>,
+    /// A missing binding always credits the class path. A named binding
+    /// credits the class only if the module map misses it.
     walk_order_member_accesses: Vec<(Option<String>, String, String)>,
+    /// Whole-object reads also retain the class that the module map can miss.
+    walk_order_whole_object_uses: Vec<(String, String)>,
+    /// The receivers and classes of the active `instanceof` tests.
+    instanceof_guards: Vec<InstanceofGuard>,
     interface_property_types: FxHashMap<String, FxHashMap<String, TypePropertyTarget>>,
-    pending_typed_destructures: Vec<(String, String, String)>,
+    interface_type_links: InterfaceTypeLinks,
+    worker_env_bodies: WorkerEnvBodies,
+    pending_typed_destructures: Vec<PendingTypedDestructure>,
     iterable_element_types: FxHashMap<String, String>,
     /// Module-scope value bindings whose type is an array (or Vue reactive array)
     /// of a non-builtin class, keyed by binding name -> element class name. Read
@@ -798,6 +1041,12 @@ pub(crate) struct ModuleInfoExtractor {
     /// `binding_target_names`. `None` outside the pass. NOT persisted.
     binding_target_prefix_index: Option<FxHashMap<String, Vec<String>>>,
     local_declaration_names: FxHashSet<String>,
+    /// Top-level names that an `interface` or a `type` alias declares, and
+    /// top-level names that a value declaration declares. A local
+    /// `export { X }` of a name with only a type declaration is a type-only
+    /// export (issue #5262).
+    module_type_names: FxHashSet<String>,
+    module_value_names: FxHashSet<String>,
     pending_local_export_specifiers: Vec<PendingLocalExportSpecifier>,
     pending_binding_forwards: Vec<PendingBindingForward>,
     local_structural_functions: FxHashMap<String, LocalStructuralFunction>,
@@ -822,10 +1071,6 @@ pub(crate) struct ModuleInfoExtractor {
     /// file-level export recording is suppressed while non-zero (issue #2349).
     /// Transient visitor state; never persisted.
     ambient_module_depth: u32,
-    /// Whether the walked program has top-level import or export syntax.
-    /// TypeScript reads `declare module 'pkg'` as an augmentation only in a
-    /// module file. Transient visitor state; never persisted.
-    is_module_file: bool,
     /// Depth of namespace bodies declared without the `export` keyword
     /// (`namespace Foo {}`, `declare namespace Foo {}`, legacy `module Foo {}`,
     /// dotted `namespace A.B.C {}`, and namespaces nested in those or in
@@ -864,11 +1109,12 @@ pub(crate) struct ModuleInfoExtractor {
     local_type_declarations: Vec<LocalTypeDeclaration>,
     public_signature_type_references: Vec<PublicSignatureTypeReference>,
     local_signature_type_references: Vec<LocalSignatureTypeReference>,
+    /// `(owner, held)`: the inferred type of `owner` holds `held` as a value.
+    /// Both are a binding, a path (`a.b`), a call result (`f()`) or `default`.
+    local_value_aliases: Vec<(String, String)>,
     local_class_exports: FxHashMap<String, LocalClassExportInfo>,
     subclass_declarations: FxHashMap<String, SubclassDeclaration>,
     direct_binding_values: Vec<DirectBindingValue>,
-    capture_subclass_provenance: bool,
-    capture_factory_properties: bool,
     factory_property_observations: FxHashMap<Span, (Span, String, Option<FactoryPropertyProof>)>,
     factory_property_result_observations: FxHashMap<Span, (String, Span)>,
     factory_completed_value_results: FxHashSet<Span>,
@@ -901,23 +1147,32 @@ pub(crate) struct ModuleInfoExtractor {
     playwright_fixture_types: FxHashMap<String, Vec<(String, String)>>,
     block_depth: u32,
     function_depth: u32,
-    /// True when the program top level is a component body, not module level.
-    /// A framework compiles a Vue `<script setup>` block, a Svelte instance
-    /// script and an Astro frontmatter into a setup or render function, so a
-    /// top-level `await import()` there runs per instance, on demand.
-    top_level_is_component_body: bool,
-    /// True while walking the immediate quasi of a tagged template. Tagged
-    /// templates receive raw values, so interpolation should not credit
-    /// `toString` coercion for the quasi itself.
-    in_tagged_template_quasi: bool,
-    class_super_stack: Vec<Option<(String, Option<Span>)>>,
+    /// The normalized URL and the tag kind of each asset reference in the
+    /// `` html`...` `` templates of the module.
+    html_template_assets: Vec<(String, crate::html::AssetRefKind)>,
+    /// Local names of typed React `createContext<T>` or Vue `InjectionKey<T>`
+    /// declarations in this module, used to promote same-file hook wrappers.
+    typed_context_keys: FxHashSet<String>,
+    /// Depth inside `static` class methods, fields, or static blocks where
+    /// `this` refers to the constructor rather than an instance.
+    static_class_member_depth: usize,
+    /// Static `this.<path>` reads inside subclasses that also declare an
+    /// instance member with the same root name (issue #7995). Resolved after
+    /// the walk in `finalize_local_class_heritage` so unexported local base
+    /// classes resolve through their own bindings before falling back to an
+    /// exported or imported base class.
+    pending_static_super_member_accesses: Vec<(String, String, String)>,
+    pending_static_super_whole_object_uses: Vec<(String, String)>,
+    class_super_stack: Vec<Option<ClassSuperEntry>>,
     /// Monotonic per-module class-scope id source: incremented each time a
     /// class body is entered so every class gets a unique id, paired with
     /// `class_scope_stack`. A `this.<field>` binding key is qualified with the
-    /// enclosing class's id (`this@<id>.<field>`) during the walk so two
-    /// classes declaring a same-named field do not collide in the module-flat
-    /// `binding_target_names` map; the qualifier is stripped back to `this.`
-    /// before ModuleInfo emission. See issue #1821 (Fix B).
+    /// enclosing class's id (`this@<id>.<field>` for instance members and
+    /// `this@<id>:static.<field>` for static members) during the walk so
+    /// sibling classes and static/instance members with the same name do not
+    /// collide in the module-flat `binding_target_names` map; the qualifier is
+    /// stripped back to `this.` before ModuleInfo emission. See issues #1821
+    /// (Fix B) and #7995.
     class_scope_counter: u32,
     /// Stack of active class-scope ids. The top is the enclosing class of the
     /// current walk position; `this.<field>` keys and receiver spellings are
@@ -939,16 +1194,56 @@ pub(crate) struct ModuleInfoExtractor {
     /// Callees of a factory call destructured opaquely (`const { a, ...rest } = f()`,
     /// a computed key). The returned class must be credited wholesale.
     factory_whole_object_candidates: Vec<String>,
+    /// `(callee, property_path, awaited)` captured in lexical scope for an opaque
+    /// use of a factory local or its property (`Object.keys(s)`, `{ ...s.orders }`).
+    factory_scoped_whole_object_uses: Vec<(String, Option<String>, bool)>,
     /// `(callee, member, awaited)` for a factory result read without being named:
     /// `f().member`, `const { member } = await f()`.
     factory_unnamed_result_accesses: Vec<(String, String, bool)>,
+    /// `(callee, property_path, member, awaited)` captured in lexical scope for a
+    /// property of a factory local (`const ui = ns.createUi(); ui.orders.member`).
+    factory_scoped_object_property_accesses: Vec<(String, String, String, bool)>,
+    /// The reads directly on the result of a static method call.
+    static_factory_reads: Vec<visit_impl::visit_static_factory_reads::StaticFactoryRead>,
+    /// `(class, method)` for each `async` static method at module scope.
+    async_static_methods: Vec<(String, String)>,
+    /// The top-level locals that hold `new Context()` from `runed`.
+    runed_context_locals: FxHashSet<String>,
+    /// The count of factory candidates that can be a context read.
+    context_read_candidates: usize,
     factory_return_candidates: Vec<FactoryReturnCandidate>,
+    /// Module-scope factory locals (`const s = callee()`).
+    module_factory_return_locals: FxHashMap<String, ScopedFactoryLocal>,
+    /// Per `nested_declaration_stack` frame: lexical factory locals declared in
+    /// that frame so sibling scopes never share bindings.
+    scoped_factory_return_locals: Vec<FxHashMap<String, ScopedFactoryLocal>>,
+    /// Reads that can be on a factory result which another scope passes on.
+    passed_on_reads: Vec<PassedOnRead>,
+    /// The local names of `factory_return_candidates`.
+    factory_local_names: FxHashSet<String>,
+    /// The root identifier of the member read that the walk visits now.
+    receiver_root: Option<Span>,
+    /// Active enclosing TypeScript type parameter scopes (`type T<A> = ...`,
+    /// `interface I<A> {}`, generic classes/functions/signatures).
+    active_type_param_scopes: Vec<Vec<String>>,
+    /// How many binding identifiers in the module declare each name. A
+    /// destructured factory property credits only through a local name that
+    /// the module binds once, because the member accesses are not scoped
+    /// (issue #5298).
+    binding_name_counts: FxHashMap<String, u32>,
     /// Same-file functions whose body returns a bare identifier (e.g.
     /// `useApi() { return api }`). Resolved against `binding_target_names` at
     /// finalize: a typed local (`let api: RESTApi`) promotes the function to a
     /// `factory_return_functions` entry, so `const x = useApi()` credits the
     /// class without tracing the assignment chain. See issue #1441 (var-return).
     factory_return_alias_functions: FxHashMap<String, String>,
+    /// Same-file pass-through wrappers (`const setup = () => newService()`),
+    /// keyed by wrapper name, valued by the callee the wrapper returns. A
+    /// factory call candidate on a wrapper resolves through the callee
+    /// (issue #5366).
+    factory_pass_through_functions: FxHashMap<String, String>,
+    /// Pass-through wrappers whose single returned call is awaited (`return await load()`).
+    factory_pass_through_awaits: FxHashSet<String>,
     /// Subset of factory-return functions (by local name) whose body provably
     /// returns a SINGLE class across ALL static return paths, the all-paths
     /// unanimity proof required before a factory may be exported as cross-module
@@ -964,17 +1259,23 @@ pub(crate) struct ModuleInfoExtractor {
     /// Module-scope `async` (non-generator) functions. Their plain call result is
     /// a promise, so only an awaited result binds the class they resolve to.
     promise_factory_functions: FxHashSet<String>,
-    /// Module-scope generator functions. Awaiting the call gives the iterator,
-    /// so an awaited result never binds a class.
+    /// Module-scope generator functions. The call gives an iterator, also when it
+    /// is awaited, so the result never binds a class.
     generator_factory_functions: FxHashSet<String>,
     /// Factory functions returning an object literal, captured at visit time and
     /// resolved at finalize (`resolve_factory_return_object_shapes`). See #1858.
     factory_return_object_candidates: Vec<FactoryReturnObjectCandidate>,
+    /// The functions of `factory_return_object_candidates` whose object literal
+    /// does not give the final value of each property.
+    changeable_factory_object_shapes: FxHashSet<String>,
     /// Resolved object-literal factory-return shapes, LOOSE (same-file) form:
     /// `fn_name -> [(property_path, class_local_name)]`. Feeds the same-file
     /// consumer arm in `resolve_factory_return_candidates`. See issue #1858.
     factory_return_object_shapes:
         FxHashMap<String, Vec<fallow_types::extract::FactoryReturnObjectProperty>>,
+    /// Same-file object-literal factory properties whose value comes from an
+    /// imported factory call: `fn_name -> [(property_path, callee_name, awaited)]`.
+    factory_return_object_call_shapes: FxHashMap<String, Vec<(String, String, bool)>>,
     /// Resolved object-literal factory-return shapes, STRICT (cross-module) form:
     /// only sync/non-generator/unanimous-terminal factories. Joined against exports
     /// into `ModuleInfo.exported_factory_return_object_shapes`. See issue #1858.
@@ -1025,16 +1326,21 @@ pub(crate) struct ModuleInfoExtractor {
     module_require_aliases: FxHashSet<String>,
     /// Per `nested_declaration_stack` frame: the bindings of
     /// `createRequire(<this file>)` declared there.
-    scoped_require_aliases: Vec<FxHashSet<String>>,
+    /// Scoped `createRequire(<this file>)` bindings per block/function scope,
+    /// storing each alias with the enclosing `catch` depth at its declaration.
+    scoped_require_aliases: Vec<FxHashMap<String, usize>>,
     nested_declaration_stack: Vec<FxHashSet<String>>,
     /// Per `nested_declaration_stack` frame: the names declared there that
     /// provably hold no class instance, such as `const service = { m() {} }` or
     /// a parameter `service: number`.
     scoped_non_instance_bindings: Vec<FxHashSet<String>>,
-    /// Indices into `member_accesses` whose receiver root is one of those
-    /// shadows. `resolve_bound_member_accesses` does not resolve them through
-    /// the module-flat class bindings.
-    shadowed_member_access_indices: FxHashSet<usize>,
+    /// Per `nested_declaration_stack` frame: the names declared there that can
+    /// hold the value of the import with the same name.
+    scoped_import_reloads: Vec<FxHashSet<String>>,
+    /// The reads in `member_accesses` whose receiver root is one of those
+    /// shadows or a nested shadow of a module alias. `resolve_bound_member_accesses`
+    /// does not resolve them through the module-flat class bindings.
+    shadowed_reads: visit_impl::visit_value_alias::ShadowedReads,
     class_type_param_constraints: Vec<FxHashMap<String, Option<TypePropertyTarget>>>,
     pending_playwright_factory_calls: Vec<PendingPlaywrightFactory>,
     pending_playwright_factory_aliases: Vec<(String, String)>,
@@ -1053,14 +1359,15 @@ pub(crate) struct ModuleInfoExtractor {
     /// on one of them records conditional fixture definitions.
     playwright_conditional_tests: FxHashSet<String>,
     source_returning_helpers: FxHashMap<String, SourceReturningHelper>,
-    /// File-level string directives (`"use client"`, `"use server"`) captured
-    /// from `Program::directives`. Consumed by the security `client-server-leak`
-    /// detector to identify React Server Component client boundaries.
+    /// The `Program::directives` (`"use client"`) for the `client-server-leak` rule.
     directives: Vec<String>,
-    /// Byte-offset starts of dynamic `import()` expressions wrapped in
-    /// `next/dynamic(() => import('./X'), { ssr: false })`. Consumed by the
-    /// security `client-server-leak` BFS to exclude the ssr:false client-only escape hatch.
+    /// The `import()` starts of `next/dynamic(..., { ssr: false })`, which the leak cone skips.
     client_only_dynamic_import_spans: Vec<u32>,
+    /// The non-public env reads, for the `client-server-leak` rule.
+    env_reads: Vec<fallow_types::extract::EnvRead>,
+    /// Span of the active `Object.prototype` method callee on `process.env` or
+    /// `import.meta.env`, skipped during member-expression traversal.
+    skipped_env_callee_span: Option<oxc_span::Span>,
     /// Captured security sink sites (category-blind). Consumed by the
     /// catalogue-driven `tainted_sink` detector.
     security_sinks: Vec<SinkSite>,
@@ -1069,6 +1376,8 @@ pub(crate) struct ModuleInfoExtractor {
     sink_aliases: visit_impl::SinkAliasState,
     /// Span-level diagnostics for skipped security sink callees.
     security_unresolved_callee_sites: Vec<SkippedSecurityCalleeSite>,
+    /// Export names of the shallow-safe module-scope functions.
+    inert_function_exports: Vec<String>,
     /// Local bindings tied to the member-access path they were sourced from
     /// (e.g. `const id = req.query.id`). Feeds the security `tainted_sink`
     /// source-to-sink association in the analyze layer.
@@ -1085,6 +1394,13 @@ pub(crate) struct ModuleInfoExtractor {
     /// cross-block chain cannot form and the hop accounting cannot drift from
     /// the bindings it describes).
     tainted_binding_hops: Vec<u8>,
+    /// Scoped parameter-object property sources (e.g. `opts.input -> trpc.input`).
+    /// A handler function, and each function or lexical scope inside it, has one frame.
+    param_object_sources: Vec<ParamObjectFrame>,
+    /// Pending parameter-object sources keyed by callback `span.start`.
+    pending_param_object_sources: FxHashMap<u32, (String, &'static str, &'static str)>,
+    /// Module-scope identifiers passed as tRPC or oRPC handler/middleware callbacks.
+    named_rpc_handlers: FxHashMap<String, visit_impl::NamedRpcHandlerKind>,
     /// Direct sink arguments recognized as sanitizer calls.
     sanitized_sink_args: Vec<SanitizedSinkArg>,
     /// Defensive control call sites for security surface output.
@@ -1092,6 +1408,9 @@ pub(crate) struct ModuleInfoExtractor {
     /// Statically flattenable callee paths, one entry per path and form with
     /// the start of every site. Consumed by the callee rules.
     callee_uses: Vec<CalleeUse>,
+    /// `(site start, root identifier start)` of each callee-use site that
+    /// does not start with its root. Working state for the semantic pass.
+    callee_root_starts: Vec<(u32, u32)>,
     /// Literal commands of process-spawning calls.
     command_invocations: Vec<CommandInvocation>,
     /// Call facts paired with the root reference span until semantic admission.
@@ -1103,11 +1422,24 @@ pub(crate) struct ModuleInfoExtractor {
     /// Value references to runtime ESM import bindings, set by the semantic
     /// pass. `import_index` points into `imports`.
     import_binding_references: Vec<ImportBindingReference>,
-    /// Index into `callee_uses` of the entry for each callee path and form.
-    /// The second key element is the `is_new` form. Working state only: not
-    /// persisted and not merged across SFC script blocks, so each block has
-    /// its own entries.
-    callee_use_index: FxHashMap<(String, bool), usize>,
+    /// Provers and proof forging sites for proof producer rules.
+    proof_facts: fallow_types::extract::ProofFacts,
+    /// The visitor state for `proof_facts` that the semantic pass reads.
+    proof_scan: proof_sites::ProofScan,
+    /// Call evidence of plain functions, set by the semantic pass.
+    /// `CallTarget::Import` points into `imports`.
+    function_contracts: fallow_types::extract::FunctionContractFacts,
+    opaque_loads: semantic_calls::OpaqueLoadState,
+    /// Indices into `callee_uses` for call and `new` forms respectively,
+    /// keyed by path string so lookups borrow `&str` without allocating.
+    /// Working state only: not persisted and not merged across SFC script
+    /// blocks, so each block has its own entries.
+    callee_call_index: FxHashMap<String, usize>,
+    callee_new_index: FxHashMap<String, usize>,
+    /// Incremental presence flags for Node runtime imports and requires,
+    /// synced as `imports` and `require_calls` grow so call-expression hooks
+    /// skip linear scans on files without matching bindings.
+    node_runtime_cache: visit_impl::NodeRuntimeBindingCache,
     /// `"use client"` / `"use server"` directive strings written as expression
     /// statements in `program.body` (misplaced, NOT in the leading
     /// prologue), so the RSC bundler silently ignores them. Captured by
@@ -1124,22 +1456,11 @@ pub(crate) struct ModuleInfoExtractor {
     /// Vue `provide`/`inject` and Svelte `setContext`/`getContext` call sites
     /// keyed by a stable identifier symbol. Consumed by the `unprovided-inject` detector.
     di_key_sites: Vec<DiKeySite>,
-    /// `true` when a `provide`/`setContext` keyed by an unknowable key (a
-    /// non-identifier, a spread, or a transient nested-scope local) was seen.
-    /// Forces the `unprovided-inject` detector to abstain project-wide.
-    has_dynamic_provide: bool,
-    /// All-action `"use server"` module flag, set in `visit_program`.
-    is_server_action_module: bool,
-    /// Global-scope declaration flag, set in `visit_program`.
-    has_global_declarations: bool,
+    pub(crate) svelte_context_sites: Vec<fallow_types::extract::SvelteContextSite>,
+    /// Global-scope declaration classification, set in `visit_program`.
+    declaration_scope: fallow_types::extract::DeclarationScope,
     /// `/// <reference path>` values, set in `visit_program`.
     triple_slash_reference_paths: Vec<String>,
-    /// Whether the program has a JSX element or fragment. The automatic JSX
-    /// runtime adds its import only to such a file.
-    has_jsx: bool,
-    /// Whether a bundler or test config may select the JSX runtime for this
-    /// file: it has JSX and no pragma that selects the runtime or its source.
-    jsx_runtime_from_config: bool,
     /// Module-scope `const NAME = "literal"` names: a DI key bound to a string
     /// literal has STRING identity (a provider supplying the literal, often
     /// inside a package, matches it), so its `di_key_sites` are dropped at
@@ -1156,12 +1477,16 @@ pub(crate) struct ModuleInfoExtractor {
     module_sanitizer_bindings: FxHashMap<String, Option<SanitizerScope>>,
     /// Nested lexical sanitizer binding stack for functions and blocks.
     sanitizer_binding_stack: Vec<FxHashMap<String, Option<SanitizerScope>>>,
+    literal_keys: visit_impl::visit_computed_keys::LiteralKeyBindings,
     /// Module-scope literal-backed string allowlists; `false` shadows without trust.
     module_literal_allowlist_bindings: FxHashMap<String, bool>,
     /// Module-scope literal constants for security sink argument classification.
-    module_static_sink_literals: FxHashMap<String, SinkLiteralValue>,
+    module_static_sink_literals: FxHashMap<String, StaticSinkValue>,
     /// Module-scope `const` locals bound to a trusted module-relative path.
     module_trusted_path_bindings: FxHashSet<String>,
+    /// Function-scope constants and `if` equality guards for security sink
+    /// arguments.
+    constant_bindings: visit_impl::visit_constant_bindings::ConstantBindings,
     /// Nested lexical literal allowlist bindings.
     literal_allowlist_binding_stack: Vec<FxHashMap<String, bool>>,
     /// Module-scope locals initialized from risky literal regex patterns.
@@ -1177,18 +1502,27 @@ pub(crate) struct ModuleInfoExtractor {
     module_path_relative_bindings: FxHashMap<String, Option<String>>,
     /// Nested lexical `path.relative(base, resolved)` aliases.
     path_relative_binding_stack: Vec<FxHashMap<String, Option<String>>>,
+    /// Function bodies with a same-origin path guard or a trusted origin.
+    same_origin_frames: Vec<SameOriginFrame>,
+    /// Module-scope helpers that return only a same-origin path or a literal,
+    /// with the index of the origin argument that the call must trust.
+    module_same_origin_path_helpers: FxHashMap<String, Option<u32>>,
+    /// Local names of the value imports of the React Router `href` function.
+    /// A pre-pass records them, because a helper declaration is recorded
+    /// before the visitor reaches the imports.
+    react_router_href_bindings: Vec<String>,
     /// Harvested Pinia store members keyed by the store binding's local name
-    /// (`export const useFoo = defineStore('foo', {...})` -> `"useFoo"` maps to
-    /// its `state` / `getters` / `actions` keys, or setup-store returned keys,
-    /// as `MemberKind::StoreMember`). Copied onto the matching `ExportInfo` in
-    /// `enrich_store_exports` (the same side-map + finalizer shape as
-    /// `enrich_local_class_exports`). Working state only; not persisted.
+    /// (`state` / `getters` / `actions` keys, or setup-store returned keys).
+    /// `enrich_store_exports` copies them onto the matching `ExportInfo`, the same
+    /// shape as `enrich_local_class_exports`. Working state only; not persisted.
     store_member_decls: FxHashMap<String, Vec<MemberInfo>>,
-    /// Locals bound to a store-factory call (`const s = useFooStore()`).
-    /// Gates the store-consumption destructure crediting (`const { count } = s`
-    /// / `storeToRefs(s)`) so it never fires on a plain `new`-instance or object
-    /// binding, keeping class-member detection drift-free. Working state only.
+    /// Locals bound to a store-factory call (`const s = useFooStore()`). Gates the
+    /// destructure and `storeToRefs(s)` crediting so it never fires on a plain
+    /// `new`-instance or object binding. Working state only.
     store_instance_locals: FxHashSet<String>,
+    /// Span starts of store `$state` expressions that a key read, a destructure or
+    /// a whole write consumes. Any other one marks the whole store as used.
+    pinia_state_named_uses: FxHashSet<u32>,
     /// Local type aliases of the form `type X = ReturnType<typeof useFooStore>`
     /// mapped to the store factory name (`X -> useFooStore`). Lets a param typed
     /// as the store (`(s: X)` or `(props: { store: X })`) bind to the factory so
@@ -1206,23 +1540,10 @@ pub(crate) struct ModuleInfoExtractor {
     /// `parse.rs` before the AST walk because SvelteKit and conventional route
     /// modules use different export names but share the same cached field.
     route_load_harvest_mode: RouteLoadHarvestMode,
-    /// `true` when a `load` export was seen whose body could not be harvested
-    /// safely (spread/non-literal/multi-return/computed-key/wrapped). Forces the
-    /// `unused-load-data-key` detector to abstain on the whole file.
-    has_unharvestable_load: bool,
-    /// `true` when this file passes the whole `data` binding opaquely
-    /// (`const X = data`, `fn(data)` / `fn(...data)`). Name-gated on `data`.
-    /// Consumed only by the `unused-load-data-key` detector (FP-1).
-    has_load_data_whole_use: bool,
     /// Locals bound to `useLoaderData()`. Reads on these locals are mirrored to
     /// the reserved route-data marker for React Router and Remix route modules.
     /// Working state only, not persisted.
     route_loader_data_bindings: FxHashSet<String>,
-    /// `true` when the parse is JSX-capable (`.jsx`/`.tsx`, or a `.js`/`.ts`
-    /// file re-parsed through the JSX retry). Gates the React/JSX structural
-    /// walk so it is a no-op on non-JSX files (perf: `audit` hot path on
-    /// non-React repos must not regress). Set by `parse.rs` after construction.
-    pub(crate) jsx_capable: bool,
     /// React component definitions captured during the JSX walk. Empty unless
     /// `jsx_capable`.
     component_functions: Vec<ComponentFunction>,
@@ -1247,21 +1568,22 @@ pub(crate) struct ModuleInfoExtractor {
     pending_component_arrows: FxHashMap<Span, PendingComponentArrow>,
     /// Same-file object-type declarations eligible to back a React component's
     /// bare-identifier typed props param (`(props: Props) => ...`). Maps the
-    /// type/interface name to its `(prop_name, span_start)` members, populated
+    /// type/interface name to its members, populated
     /// ONLY for a plain object shape: an `interface X { ... }` with no `extends`
     /// and no type parameters, or a `type X = { ... }` whose annotation is a bare
     /// object type literal with no type parameters. An `extends` / intersection /
     /// generic / mapped / imported type never enters this map, so a pending typed
     /// props harvest that misses it abstains (ADR-001, zero-FP). Working state,
     /// not persisted.
-    react_object_type_props: FxHashMap<String, Vec<(String, u32)>>,
-    /// React components whose first param is a bare identifier with a
-    /// same-file-resolvable object-type annotation, deferred to finalize because
-    /// the backing interface/type may hoist (be declared after the component).
-    /// The `props.<name>` member-access usage is computed at capture time (the
-    /// body is in hand then); the prop-name SET is resolved in finalize against
-    /// `react_object_type_props`. Working state, not persisted.
-    pending_typed_react_props: Vec<PendingTypedReactProps>,
+    react_object_type_props: FxHashMap<String, Vec<react_declared_props::ReactTypeMember>>,
+    /// React components with a typed props parameter, resolved after the walk
+    /// because the type can follow the component. Working state, not persisted.
+    pending_typed_react_props: Vec<react_declared_props::PendingTypedReactProps>,
+    /// Members of a same-file props type that no component of the type reads.
+    react_unread_declared_props: Vec<fallow_types::extract::ReactDeclaredProp>,
+    /// Same-file `(wrapper_name, inner_component)` pairs from `const M = memo(C)`
+    /// / `forwardRef(C)` and `export default memo(C)`.
+    component_wrappers: Vec<(String, String)>,
     /// Angular component/directive inputs harvested from Angular-decorated
     /// classes (`@Input()` decorators and signal `input()` / `model()`
     /// initializers). Accumulated across every Angular class in the module and
@@ -1296,11 +1618,6 @@ pub(crate) struct ModuleInfoExtractor {
     /// `bootstrap: [...]`). Copied onto `ModuleInfo.angular_entry_component_refs`
     /// (the Angular `unrendered-component` entry-point abstain).
     angular_entry_component_refs: Vec<String>,
-    /// `true` when a dynamic component render was seen
-    /// (`*.createComponent(<ident>)`). Copied onto
-    /// `ModuleInfo.has_dynamic_component_render` (the Angular
-    /// `unrendered-component` project-wide abstain).
-    has_dynamic_component_render: bool,
     /// Local binding names bound from `const dispatch = createEventDispatcher()`
     /// (where `createEventDispatcher` is imported from `svelte`). A
     /// `dispatch('<name>')` call through one of these bindings records a
@@ -1311,10 +1628,8 @@ pub(crate) struct ModuleInfoExtractor {
     /// Copied onto `ModuleInfo.svelte_dispatched_events`. Consumed by the
     /// `unused-svelte-event` detector.
     svelte_dispatched_events: Vec<DispatchedEvent>,
-    /// `true` when a `dispatch(<nonLiteral>)` call was seen, or a `dispatch`
-    /// binding was used as a whole value (passed / returned). Forces the
-    /// `unused-svelte-event` detector to abstain on the whole component.
-    has_dynamic_dispatch: bool,
+    /// The script binding context and the emit calls of a markup snippet.
+    markup: visit_impl::MarkupContext,
 }
 
 /// Metadata for a named arrow / function-expression that may be a React
@@ -1327,38 +1642,10 @@ struct PendingComponentArrow {
     kind: fallow_types::extract::ComponentFunctionKind,
     /// Whether the binding is exported.
     is_exported: bool,
-    /// For a `forwardRef<Ref, Props>((props, ref) => ...)` wrapper, the bare
-    /// single-name SECOND generic type argument (`Props`). The inner render
-    /// function's `props` param carries no annotation in this shape, so the props
-    /// type lives on the wrapper call's type arguments instead. Resolved against
-    /// `react_object_type_props` in finalize, exactly like an inline
-    /// `(props: Props)` annotation. `None` for every non-generic / unresolvable
-    /// shape (the inner param's own annotation, if any, still wins).
-    props_type_name: Option<String>,
-}
-
-/// A React component whose first param is a bare identifier carrying a
-/// same-file object-type annotation (`(props: Props) => ...`). Captured during
-/// the body walk so `props.<name>` member-access usage is recorded against the
-/// props local while the body is in hand; the prop-name set is resolved in
-/// finalize because the backing interface/type may be declared after the
-/// component (TypeScript hoists type declarations).
-#[derive(Debug, Clone)]
-struct PendingTypedReactProps {
-    /// The enclosing component name (`ComponentProp.component`).
-    component: String,
-    /// The bare-identifier props parameter local (e.g. `props`).
-    props_local: String,
-    /// The annotation type name to resolve against `react_object_type_props`.
-    type_name: String,
-    /// Prop names read via `<props_local>.<name>` member access (or via a
-    /// `const { name } = props` destructure local) anywhere in the body. A name
-    /// in this set is credited `used_in_script = true`.
-    member_uses: FxHashSet<String>,
-    /// `true` when the props binding is consumed as a whole object (passed to a
-    /// call/hook, spread, returned, or assigned). The prop set is then opaque, so
-    /// the whole component abstains (`has_unharvestable_props`).
-    has_whole_object_use: bool,
+    /// The second type argument of a `forwardRef<Ref, Props>((props, ref) => ...)`
+    /// wrapper. The `props` parameter has no annotation in this shape. An
+    /// annotation on the parameter wins over this type.
+    wrapper_props_type: Option<react_declared_props::WrapperPropsType>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1367,2892 +1654,16 @@ pub(crate) struct SecurityPathSinkBinding {
     arg_count: u32,
 }
 
-impl ModuleInfoExtractor {
-    pub(crate) fn subclass_reference_candidates(&self) -> FxHashSet<Span> {
-        let mut spans = self.requirement_reference_candidates();
-        let add_proof = |spans: &mut FxHashSet<Span>, proof: &BindingClassProof| {
-            spans.insert(proof.target_reference_span);
-            spans.extend(proof.builtin_containers.iter().copied());
-        };
-        for access in &self.projected_member_accesses {
-            add_proof(&mut spans, &access.proof);
-            match self.expand_typed_property_compound(
-                &format!("{}.{}", access.proof.target_name, access.property_path),
-                Some(access.proof.target_reference_span),
-            ) {
-                TypedPropertyExpansion::Resolved(
-                    target_name,
-                    Some(target_reference_span),
-                    requirements,
-                )
-                | TypedPropertyExpansion::CrossModule {
-                    type_name: target_name,
-                    origin: Some(target_reference_span),
-                    requirements,
-                    ..
-                } => {
-                    add_proof(
-                        &mut spans,
-                        &BindingClassProof {
-                            builtin_containers: std::sync::Arc::clone(
-                                &access.proof.builtin_containers,
-                            ),
-                            target_name,
-                            target_reference_span,
-                            requirements: BindingRequirements::Empty,
-                        },
-                    );
-                    spans.extend(requirements.iter().map(|(reference, _)| *reference));
-                }
-                _ => {}
-            }
-        }
-        self.add_factory_reference_candidates(&mut spans);
-        for value in &self.direct_binding_values {
-            if let Some(callback) = &value.callback_result {
-                add_proof(&mut spans, &callback.class);
-                spans.extend(callback.lazy_reference);
-            }
-            if let Some(proof) = &value.proof {
-                add_proof(&mut spans, proof);
-            }
-            if let Some(proof) = &value.iteration_proof {
-                add_proof(&mut spans, proof);
-            }
-            if let Some(PendingBindingValue::Call {
-                result: Some(proof),
-                ..
-            }) = &value.pending
-            {
-                add_proof(&mut spans, proof);
-            }
-            if let Some(producer) = &value.producer {
-                if let Some(proof) = &producer.result {
-                    add_proof(&mut spans, proof);
-                }
-                for (_, proof) in &producer.shape {
-                    add_proof(&mut spans, proof);
-                }
-            }
-        }
-        for access in &self.pending_subclass_member_accesses {
-            if let SubclassAccessProof::Known(proof) = &access.proof {
-                add_proof(&mut spans, proof);
-            }
-        }
-        for value in &self.direct_binding_values {
-            if let Some(PendingBindingValue::Call { reference, .. }) = &value.pending {
-                spans.insert(*reference);
-            }
-        }
-
-        spans.extend(
-            self.subclass_declarations
-                .values()
-                .filter_map(|class| class.super_reference_span),
-        );
-        spans
-    }
-
-    fn factory_property_proofs(&self) -> impl Iterator<Item = &FactoryPropertyProof> {
-        self.factory_property_accesses
-            .iter()
-            .map(|(proof, _, _)| proof)
-            .chain(
-                self.direct_binding_values
-                    .iter()
-                    .filter_map(|value| value.factory_property.as_ref()),
-            )
-            .chain(
-                self.factory_property_observations
-                    .values()
-                    .filter_map(|(_, _, proof)| proof.as_ref()),
-            )
-    }
-
-    pub(crate) fn callback_capture_reference_candidates(&self) -> FxHashSet<Span> {
-        let mut references = FxHashSet::default();
-        for value in &self.direct_binding_values {
-            if let Some(callback) = &value.callback_result {
-                references.extend(callback.lazy_reference);
-            }
-        }
-        for proof in self.factory_property_proofs() {
-            if let FactoryPropertyOrigin::Call { callbacks, .. } = &proof.origin {
-                references.extend(
-                    callbacks
-                        .iter()
-                        .filter_map(|(_, callback)| callback.lazy_reference),
-                );
-            }
-        }
-        references
-    }
-
-    fn add_factory_reference_candidates(&self, spans: &mut FxHashSet<Span>) {
-        let add_proof = |spans: &mut FxHashSet<Span>, proof: &BindingClassProof| {
-            spans.insert(proof.target_reference_span);
-            spans.extend(proof.builtin_containers.iter().copied());
-        };
-        for (_, _, observation) in self.factory_property_observations.values() {
-            if let Some(FactoryPropertyProof {
-                origin: FactoryPropertyOrigin::Typed { proof, .. },
-                ..
-            }) = observation
-            {
-                add_proof(spans, proof);
-            }
-        }
-        for proof in self.factory_property_proofs() {
-            if let Some(class) = &proof.assigned_class {
-                add_proof(spans, class);
-            }
-            match &proof.origin {
-                FactoryPropertyOrigin::Call { callbacks, .. } => {
-                    for (_, proof) in callbacks.iter() {
-                        add_proof(spans, &proof.class);
-                        spans.extend(proof.lazy_reference);
-                    }
-                }
-                FactoryPropertyOrigin::CallbackParameter { reference, .. } => {
-                    spans.insert(*reference);
-                }
-                FactoryPropertyOrigin::Typed { .. } => {}
-            }
-        }
-    }
-
-    pub(crate) fn set_subclass_binding_provenance(
-        &mut self,
-        references: FxHashMap<Span, Span>,
-        namespace_references: FxHashSet<Span>,
-        immutable_references: FxHashSet<Span>,
-        builtin_container_references: FxHashSet<Span>,
-        binding_writes: FxHashMap<Span, Vec<Span>>,
-    ) {
-        self.subclass_binding_references = references;
-        self.install_requirement_provenance();
-        self.subclass_namespace_references = namespace_references;
-        self.subclass_immutable_references = immutable_references;
-        self.builtin_container_references = builtin_container_references;
-        self.subclass_binding_writes = binding_writes;
-    }
-
-    pub(crate) fn imported_call_reference_candidates(&self) -> FxHashSet<Span> {
-        self.pending_imported_call_sites
-            .iter()
-            .map(|(span, _)| *span)
-            .collect()
-    }
-
-    pub(crate) fn resolve_imported_call_sites(&mut self, references: &FxHashSet<Span>) {
-        self.imported_call_sites.extend(
-            self.pending_imported_call_sites
-                .drain(..)
-                .filter(|(span, _)| references.contains(span))
-                .map(|(_, call)| call),
-        );
-    }
-
-    /// Store the import binding references that the semantic pass found.
-    pub(crate) fn push_namespace_member_uses(
-        &mut self,
-        uses: Vec<fallow_types::extract::NamespaceMemberUseFact>,
-    ) {
-        self.semantic_facts
-            .extend(uses.into_iter().map(SemanticFact::NamespaceMemberUse));
-    }
-
-    pub(crate) fn set_import_binding_references(
-        &mut self,
-        references: Vec<ImportBindingReference>,
-    ) {
-        self.import_binding_references = references;
-    }
-
-    /// Record the template that a `defineOgImage('Name')` or
-    /// `defineOgImageComponent('Name')` call names with a static string.
-    fn record_og_image_template_call(&mut self, call: &CallExpression<'_>) {
-        let Expression::Identifier(callee) = &call.callee else {
-            return;
-        };
-        if !crate::og_image::is_template_call(callee.name.as_str()) {
-            return;
-        }
-        let name = match call.arguments.first().and_then(|arg| arg.as_expression()) {
-            Some(Expression::StringLiteral(lit)) => lit.value.text(),
-            Some(Expression::TemplateLiteral(lit)) if lit.expressions.is_empty() => {
-                match lit
-                    .quasis
-                    .first()
-                    .and_then(|quasi| quasi.value.cooked.as_ref())
-                {
-                    Some(cooked) => cooked.text(),
-                    None => return,
-                }
-            }
-            _ => return,
-        };
-        if let Some(candidate) = crate::og_image::template_candidate(&name) {
-            self.og_image_template_candidates.push(candidate);
-        }
-    }
-
-    pub(crate) fn new() -> Self {
-        Self::default()
-    }
-
-    /// Every non-destructured CommonJS namespace binding, including ordinary
-    /// `const X = require()` and TypeScript import-equals declarations.
-    pub(crate) fn require_namespace_bindings(&self) -> Vec<String> {
-        let mut bindings: Vec<String> = self
-            .require_calls
-            .iter()
-            .filter_map(|call| call.local_name.clone())
-            .collect();
-        bindings.sort_unstable();
-        bindings.dedup();
-        bindings
-    }
-
-    /// Seed imported bindings for an isolated framework-template expression.
-    /// The snippet contains no import declarations of its own, so its visitor
-    /// needs the script-side locals before it can distinguish a dotted member
-    /// read from handing the imported value over whole.
-    pub(crate) fn register_template_object_locals(
-        &mut self,
-        locals: impl IntoIterator<Item = String>,
-    ) {
-        self.template_object_locals.extend(locals);
-        self.namespace_import_locals
-            .extend(self.template_object_locals.iter().cloned());
-    }
-
-    /// Mark the program top level as a component body. A top-level
-    /// `await import()` then keeps its dynamic load kind.
-    pub(crate) fn set_top_level_is_component_body(&mut self, value: bool) {
-        self.top_level_is_component_body = value;
-    }
-
-    pub(crate) fn set_route_load_harvest_mode(&mut self, mode: RouteLoadHarvestMode) {
-        self.route_load_harvest_mode = mode;
-    }
-
-    pub(crate) fn computed_enum_key_reference_spans(&self) -> FxHashSet<Span> {
-        self.pending_computed_enum_key_uses
-            .iter()
-            .map(|usage| usage.key_object_span)
-            .collect()
-    }
-
-    pub(crate) fn resolve_computed_enum_key_uses(
-        &mut self,
-        module_binding_references: &FxHashSet<Span>,
-    ) {
-        self.semantic_facts.extend(
-            self.pending_computed_enum_key_uses
-                .drain(..)
-                .filter(|usage| module_binding_references.contains(&usage.key_object_span))
-                .map(|usage| SemanticFact::ComputedEnumKeyUse(usage.fact)),
-        );
-    }
-
-    fn record_local_class_export(&mut self, name: String, info: LocalClassExportInfo) {
-        self.local_class_exports.insert(name, info);
-    }
-
-    pub(crate) fn binding_target_names(&self) -> &FxHashMap<String, BindingTarget> {
-        &self.binding_target_names
-    }
-
-    pub(crate) fn array_binding_element_types(&self) -> &FxHashMap<String, String> {
-        &self.array_binding_element_types
-    }
-
-    /// Mutable accessor so the SFC props harvest can record `props.<field>` ->
-    /// element-class entries after the visit but before the template-visible
-    /// iterable-types read, typing a Vue `v-for="(util) of props.items"` loop
-    /// item to the prop field's array element class (issue #1711).
-    pub(crate) fn array_binding_element_types_mut(&mut self) -> &mut FxHashMap<String, String> {
-        &mut self.array_binding_element_types
-    }
-
-    /// Seed the array/reactive-array element-type map from an already-parsed
-    /// scope (the Astro frontmatter). Used by the Astro template-expression pass
-    /// so a fresh extractor visiting `{utils.map((util) => util.getter)}` can bind
-    /// `util` to the frontmatter's `const utils: Util[]` element class. See issue
-    /// #1713.
-    pub(crate) fn seed_array_binding_element_types(
-        &mut self,
-        element_types: &FxHashMap<String, String>,
-    ) {
-        for (binding, class) in element_types {
-            self.array_binding_element_types
-                .insert(binding.clone(), class.clone());
-        }
-    }
-
-    /// Run the bound-member resolution finalize and take every member access and
-    /// whole-object use this extractor recorded. For the Astro template-expression
-    /// pass: a fresh extractor seeded with the frontmatter element types visits
-    /// the template `{...}` expression regions, `bind_iterable_callback_parameter`
-    /// types each `.map((util) => ...)` callback param to its element class during
-    /// the walk, and `resolve_bound_member_accesses` re-emits the class-qualified
-    /// access (`Util.getter`, issue #1713). The raw accesses (`NS.Moon`,
-    /// `utils.map`) are kept as well: namespace-import narrowing is only sound
-    /// when the stream holds every access of a binding, not just the tagged ones
-    /// (issue #2355), and they are the same pairs the visitor records for `.tsx`.
-    /// Accesses are span-less name pairs, so no un-remapped template-region span
-    /// ever leaks into the module, and `this@<id>` qualifiers are stripped exactly
-    /// as `finalize_resolution_phase` does before any spelling is emitted.
-    pub(crate) fn take_template_expression_usage(&mut self) -> (Vec<MemberAccess>, Vec<String>) {
-        self.resolve_typed_destructure_bindings();
-        self.resolve_bound_member_accesses();
-        self.finish_this_reads();
-        (
-            std::mem::take(&mut self.member_accesses),
-            std::mem::take(&mut self.whole_object_uses),
-        )
-    }
-
-    fn direct_object_binding_targets(&self, object: &str) -> Option<(&FxHashSet<String>, u64)> {
-        let root = object.split_once('.').map_or(object, |(root, _)| root);
-        for index in (0..self.scoped_direct_object_binding_targets.len()).rev() {
-            if let Some(targets) = self.scoped_direct_object_binding_targets[index].get(object) {
-                let generation = self.scoped_direct_object_binding_generations[index]
-                    .get(object)
-                    .copied()
-                    .unwrap_or_default();
-                return (!targets.names.is_empty()).then_some((&targets.names, generation));
-            }
-            if self.scoped_direct_object_binding_roots[index].contains(root) {
-                return None;
-            }
-        }
-        self.module_direct_object_binding_targets
-            .get(object)
-            .map(|targets| {
-                let generation = self
-                    .module_direct_object_binding_generations
-                    .get(object)
-                    .copied()
-                    .unwrap_or_default();
-                (&targets.names, generation)
-            })
-            .filter(|(targets, _)| !targets.is_empty())
-    }
-
-    /// Remember the class a receiver named at this point in the walk, so an
-    /// access written in one scope survives the same name being rebound to a
-    /// different class in a sibling scope.
-    fn record_walk_order_member_access(&mut self, object: &str, member: &str) -> bool {
-        self.observe_loop_update_access(object, member);
-        if self.abstained_direct_object_binding_paths.contains(object)
-            && self.direct_object_binding_targets(object).is_some()
-        {
-            return true;
-        }
-        if let Some((classes, generation)) = self.direct_object_binding_targets(object) {
-            if self
-                .direct_object_binding_access_generations
-                .get(object)
-                .and_then(|members| members.get(member))
-                == Some(&generation)
-            {
-                return true;
-            }
-            if self.direct_object_binding_member_accesses.len()
-                >= MAX_DIRECT_OBJECT_BINDING_MEMBER_ACCESSES
-            {
-                self.abstain_direct_object_binding_path(object);
-                return true;
-            }
-            let mut classes = classes.iter().cloned().collect::<Vec<_>>();
-            classes.sort_unstable();
-            for class in classes {
-                if self.direct_object_binding_member_accesses.len()
-                    >= MAX_DIRECT_OBJECT_BINDING_MEMBER_ACCESSES
-                {
-                    self.abstain_direct_object_binding_path(object);
-                    return true;
-                }
-                let access = (class, member.to_string());
-                if self
-                    .direct_object_binding_member_accesses
-                    .insert(access.clone())
-                {
-                    if let Some((namespace_local, class_export_name)) = access.0.split_once('.') {
-                        self.semantic_facts
-                            .push(SemanticFact::QualifiedClassMemberAccess(
-                                QualifiedClassMemberAccessFact {
-                                    namespace_local: namespace_local.to_string(),
-                                    class_export_name: class_export_name.to_string(),
-                                    member: access.1,
-                                },
-                            ));
-                    } else {
-                        self.member_accesses.push(MemberAccess {
-                            object: access.0,
-                            member: access.1,
-                        });
-                    }
-                }
-            }
-            self.direct_object_binding_access_generations
-                .entry(object.to_string())
-                .or_default()
-                .insert(member.to_string(), generation);
-            return true;
-        }
-        let mut prefix = object;
-        loop {
-            if let Some(targets) = self.direct_object_binding_path_targets(prefix) {
-                let suffix = &object[prefix.len()..];
-                let mut snapshots = targets
-                    .iter()
-                    .map(|target| (None, format!("{target}{suffix}"), member.to_string()))
-                    .collect::<Vec<_>>();
-                snapshots.sort_unstable();
-                self.walk_order_member_accesses.extend(snapshots);
-                // An indexed empty prefix was explicitly replaced. Neither it
-                // nor an admitted snapshot may fall through to stale flat names.
-                return true;
-            }
-            let Some((parent, _)) = prefix.rsplit_once('.') else {
-                break;
-            };
-            prefix = parent;
-        }
-        if let Some(class) = self.walk_order_class_bindings.get(object)
-            && !self.class_binding_root_is_shadowed(object)
-        {
-            self.walk_order_member_accesses.push((
-                Some(object.to_string()),
-                class.clone(),
-                member.to_string(),
-            ));
-        }
-        false
-    }
-
-    fn record_dynamic_direct_object_binding_member_access(
-        &mut self,
-        object: &str,
-        member: &str,
-    ) -> bool {
-        if self
-            .dynamic_direct_object_binding_abstention_generations
-            .get(object)
-            == Some(&self.direct_object_binding_generation)
-        {
-            return true;
-        }
-        let access_key = (object.to_string(), member.to_string());
-        if self
-            .dynamic_direct_object_binding_access_generations
-            .get(&access_key)
-            == Some(&self.direct_object_binding_generation)
-        {
-            return true;
-        }
-        let root = object.split_once('.').map_or(object, |(root, _)| root);
-        let prefix = format!("{object}.");
-        let mut paths = None;
-        for index in (0..self.scoped_direct_object_binding_targets.len()).rev() {
-            if let Some(root_paths) =
-                self.scoped_direct_object_binding_paths_by_root[index].get(root)
-            {
-                paths = Some(
-                    root_paths
-                        .iter()
-                        .filter(|path| path.starts_with(&prefix))
-                        .cloned()
-                        .collect::<Vec<_>>(),
-                );
-                break;
-            }
-            if self.scoped_direct_object_binding_roots[index].contains(root) {
-                return false;
-            }
-        }
-        let mut paths = paths.unwrap_or_else(|| {
-            self.module_direct_object_binding_paths_by_root
-                .get(root)
-                .into_iter()
-                .flatten()
-                .filter(|path| path.starts_with(&prefix))
-                .cloned()
-                .collect()
-        });
-        paths.sort_unstable();
-        if paths.is_empty() {
-            return false;
-        }
-        let mut recorded = false;
-        for path in &paths {
-            recorded |= self.record_walk_order_member_access(path, member);
-            if self.direct_object_binding_member_accesses.len()
-                >= MAX_DIRECT_OBJECT_BINDING_MEMBER_ACCESSES
-            {
-                for matching_path in &paths {
-                    self.abstain_direct_object_binding_path(matching_path);
-                }
-                self.dynamic_direct_object_binding_abstention_generations
-                    .insert(object.to_string(), self.direct_object_binding_generation);
-                break;
-            }
-        }
-        if recorded {
-            self.dynamic_direct_object_binding_access_generations
-                .insert(access_key, self.direct_object_binding_generation);
-        }
-        recorded
-    }
-
-    fn abstain_direct_object_binding_path(&mut self, object: &str) {
-        let mut classes = FxHashSet::default();
-        if let Some(module_classes) = self.module_direct_object_binding_targets.get(object) {
-            classes.extend(module_classes.iter().cloned());
-        }
-        for targets in &self.scoped_direct_object_binding_targets {
-            if let Some(scoped_classes) = targets.get(object) {
-                classes.extend(scoped_classes.iter().cloned());
-            }
-        }
-        for class in classes {
-            if self
-                .direct_object_binding_whole_object_uses
-                .insert(class.clone())
-            {
-                self.whole_object_uses.push(class);
-            }
-        }
-        self.abstained_direct_object_binding_paths
-            .insert(object.to_string());
-    }
-
-    /// Record member accesses for a JSX member-expression tag (`<SC.UsedStyle />`,
-    /// `<A.B.C />`), mirroring the plain-expression walk of `A.B.C`: one access
-    /// per nesting level (`{A.B, C}` and `{A, B}`), so namespace-import
-    /// narrowing sees the same stream either way (issue #2348). `this` receivers
-    /// get the same class-scope qualifier as `visit_static_member_expression`.
-    fn record_jsx_member_tag_accesses(&mut self, member: &JSXMemberExpression<'_>) {
-        let mut current = member;
-        loop {
-            if let Some(object_name) = visit_impl::jsx_member_object_name(&current.object)
-                && !self.namespace_like_binding_is_shadowed(&object_name)
-            {
-                let object = self.qualify_this_scope(&object_name);
-                if !self.record_walk_order_member_access(&object, current.property.name.as_str()) {
-                    self.push_receiver_member_access(object, current.property.name.to_string());
-                }
-            }
-            match &current.object {
-                JSXMemberExpressionObject::MemberExpression(inner) => current = inner,
-                JSXMemberExpressionObject::IdentifierReference(reference) => {
-                    self.record_jsx_subclass_member_access(
-                        reference,
-                        current.property.name.as_str(),
-                    );
-                    break;
-                }
-                JSXMemberExpressionObject::ThisExpression(_) => break,
-            }
-        }
-    }
-
-    /// `<Sub.Item />` reads `Item` through the tag root. Record it with the same
-    /// identifier proof as `Sub.Item`, so a local subclass credits its base.
-    fn record_jsx_subclass_member_access(
-        &mut self,
-        reference: &oxc_ast::ast::IdentifierReference<'_>,
-        member: &str,
-    ) {
-        if !self.capture_subclass_provenance {
-            return;
-        }
-        let proof = self
-            .direct_binding_class_proof(reference.name.as_str(), Some(reference.span))
-            .unwrap_or_else(|| BindingClassProof {
-                builtin_containers: std::sync::Arc::default(),
-                target_name: reference.name.to_string(),
-                target_reference_span: reference.span,
-                requirements: BindingRequirements::Empty,
-            });
-        self.pending_subclass_member_accesses
-            .push(PendingSubclassMemberAccess {
-                proof: SubclassAccessProof::Known(proof),
-                member: member.to_string(),
-            });
-    }
-
-    /// Scoped compound targets survive scope exit; module-flat targets only need
-    /// walk-order credit when sibling scopes make their final binding ambiguous.
-    fn resolve_ambiguous_walk_order_member_accesses(&mut self) {
-        for (binding, object, member) in std::mem::take(&mut self.walk_order_member_accesses) {
-            if let Some(binding) = binding {
-                if !matches!(
-                    self.binding_target_names.get(&binding),
-                    Some(BindingTarget::Ambiguous)
-                ) {
-                    continue;
-                }
-            } else {
-                match self.expand_typed_property_compound(&object, None) {
-                    TypedPropertyExpansion::Resolved(terminal, _, _) => {
-                        self.member_accesses.push(MemberAccess {
-                            object: terminal,
-                            member: member.clone(),
-                        });
-                    }
-                    TypedPropertyExpansion::CrossModule {
-                        type_name,
-                        property_path,
-                        ..
-                    } => self.record_typed_property_member_fact(
-                        type_name,
-                        property_path,
-                        member.clone(),
-                    ),
-                    TypedPropertyExpansion::Opaque => {}
-                }
-            }
-            self.member_accesses.push(MemberAccess { object, member });
-        }
-    }
-
-    fn record_angular_template_member_fact(&mut self, member: String) {
-        self.semantic_facts
-            .push(SemanticFact::AngularTemplateMemberAccess(
-                AngularTemplateMemberAccessFact { member },
-            ));
-    }
-
-    fn record_factory_fn_member_fact(
-        &mut self,
-        callee_name: String,
-        member: String,
-        awaited: bool,
-    ) {
-        self.semantic_facts
-            .push(SemanticFact::FactoryFnMemberAccess(
-                FactoryFnMemberAccessFact {
-                    callee_name,
-                    member,
-                    awaited,
-                },
-            ));
-    }
-
-    /// Whether a call of the same-file function `callee` gives the value that the
-    /// function returns: a sync call, or an awaited call of an `async` function.
-    fn call_result_is_returned_value(&self, callee: &str, awaited: bool) -> bool {
-        if awaited {
-            !self.generator_factory_functions.contains(callee)
-        } else {
-            !self.promise_factory_functions.contains(callee)
-        }
-    }
-
-    fn record_typed_property_member_fact(
-        &mut self,
-        type_name: String,
-        property_path: String,
-        member: String,
-    ) {
-        self.semantic_facts
-            .push(SemanticFact::TypedPropertyMemberAccess(
-                TypedPropertyMemberAccessFact {
-                    type_name,
-                    property_path,
-                    member,
-                },
-            ));
-    }
-
-    fn record_playwright_fixture_definition_fact(
-        &mut self,
-        test_name: String,
-        fixture_name: String,
-        type_name: String,
-    ) {
-        self.semantic_facts
-            .push(SemanticFact::PlaywrightFixtureDefinition(
-                PlaywrightFixtureDefinitionFact {
-                    test_name,
-                    fixture_name,
-                    type_name,
-                },
-            ));
-    }
-
-    /// The named or default import that a top-level `local_name` binds, unless
-    /// a local declaration of the same name owns the binding.
-    fn forwardable_import(&self, local_name: &str) -> Option<ForwardableImport> {
-        if self.local_declaration_names.contains(local_name) {
-            return None;
-        }
-        self.imports.iter().find_map(|import| {
-            if import.local_name != local_name {
-                return None;
-            }
-            let imported_name = match &import.imported_name {
-                ImportedName::Named(name) => name.clone(),
-                ImportedName::Default => "default".to_string(),
-                ImportedName::Namespace | ImportedName::SideEffect => return None,
-            };
-            Some(ForwardableImport {
-                source: import.source.clone(),
-                imported_name,
-                is_type_only: import.is_type_only,
-            })
-        })
-    }
-
-    /// Record a re-export of `import` under `exported_name`.
-    ///
-    /// The unresolvable literal lives in the matching import statement, not in
-    /// the export statement, so a cross-statement source anchor would smear
-    /// suppression coverage across unrelated lines. Both extra spans stay
-    /// empty and consumers fall back to the export span.
-    fn push_import_forward(
-        &mut self,
-        import: ForwardableImport,
-        exported_name: String,
-        is_type_only: bool,
-        span: Span,
-    ) {
-        self.re_exports.push(ReExportInfo {
-            source: import.source,
-            imported_name: import.imported_name,
-            exported_name,
-            is_type_only: is_type_only || import.is_type_only,
-            span,
-            statement_span: Span::new(0, 0),
-            source_span: Span::new(0, 0),
-        });
-    }
-
-    pub(crate) fn resolve_pending_local_export_specifiers(&mut self) {
-        self.resolve_pending_binding_forwards();
-        let pending = std::mem::take(&mut self.pending_local_export_specifiers);
-        for spec in pending {
-            if let Some(import) = self.forwardable_import(&spec.local_name) {
-                self.push_import_forward(import, spec.exported_name, spec.is_type_only, spec.span);
-            } else {
-                self.exports.push(ExportInfo {
-                    name: ExportName::Named(spec.exported_name),
-                    local_name: Some(spec.local_name),
-                    is_type_only: spec.is_type_only,
-                    visibility: VisibilityTag::None,
-                    expected_unused_reason: None,
-                    span: spec.span,
-                    members: vec![],
-                    is_side_effect_used: false,
-                    super_class: None,
-                    deprecated: false,
-                    deprecated_reason: None,
-                });
-            }
-        }
-    }
-
-    /// Turn `export default x` and `export = x` of an imported binding into a
-    /// re-export of `default`, the same record that `export { x as default }`
-    /// makes. The graph then credits the importers of this file to the
-    /// original export (issue #3392).
-    ///
-    /// `export = x` also flags the file as carrying CommonJS exports: the
-    /// whole module object is `x`, so a member read on a require binding of
-    /// this file reads a member of the forwarded default export.
-    fn resolve_pending_binding_forwards(&mut self) {
-        let pending = std::mem::take(&mut self.pending_binding_forwards);
-        for forward in pending {
-            match forward {
-                PendingBindingForward::ExportDefault { local_name } => {
-                    let Some(import) = self.forwardable_import(&local_name) else {
-                        continue;
-                    };
-                    let Some(index) = self.exports.iter().position(|export| {
-                        matches!(export.name, ExportName::Default)
-                            && export.local_name.as_deref() == Some(local_name.as_str())
-                    }) else {
-                        continue;
-                    };
-                    let export = self.exports.remove(index);
-                    self.push_import_forward(
-                        import,
-                        "default".to_string(),
-                        export.is_type_only,
-                        export.span,
-                    );
-                }
-                PendingBindingForward::ExportAssignment { local_name, span } => {
-                    let Some(import) = self.forwardable_import(&local_name) else {
-                        continue;
-                    };
-                    self.has_cjs_exports = true;
-                    self.push_import_forward(import, "default".to_string(), false, span);
-                }
-            }
-        }
-    }
-
-    fn is_lit_custom_element_decorator(&self, decorator: &LitCustomElementDecorator) -> bool {
-        const LIT_DECORATOR_SOURCES: &[&str] =
-            &["lit/decorators.js", "lit/decorators/custom-element.js"];
-
-        self.imports.iter().any(|import| {
-            LIT_DECORATOR_SOURCES.contains(&import.source.as_str())
-                && match decorator {
-                    LitCustomElementDecorator::Named { local_name } => {
-                        import.local_name == *local_name
-                            && matches!(
-                                &import.imported_name,
-                                ImportedName::Named(name) if name == "customElement"
-                            )
-                    }
-                    LitCustomElementDecorator::Namespace { local_name } => {
-                        import.local_name == *local_name
-                            && matches!(import.imported_name, ImportedName::Namespace)
-                    }
-                }
-        })
-    }
-
-    fn is_node_module_register(&self, local_name: &str, via_namespace: bool) -> bool {
-        const NODE_MODULE_SOURCES: &[&str] = &["node:module", "module"];
-
-        self.imports.iter().any(|import| {
-            NODE_MODULE_SOURCES.contains(&import.source.as_str())
-                && import.local_name == local_name
-                && if via_namespace {
-                    matches!(import.imported_name, ImportedName::Namespace)
-                } else {
-                    matches!(
-                        &import.imported_name,
-                        ImportedName::Named(name) if name == "register"
-                    )
-                }
-        })
-    }
-
-    fn apply_lit_custom_element_candidates(&mut self) {
-        if self.lit_custom_element_candidates.is_empty() {
-            return;
-        }
-
-        let mut class_names = Vec::new();
-        let mut anonymous_default_indices = Vec::new();
-        let mut registrations = Vec::new();
-        for candidate in &self.lit_custom_element_candidates {
-            if !self.is_lit_custom_element_decorator(&candidate.decorator) {
-                continue;
-            }
-            // Record the registration for the Lit `unrendered-component` arm, but
-            // only when a static tag literal was recoverable (a computed tag is
-            // not flaggable). The class-local name drives the public-API abstain.
-            if let Some(tag) = &candidate.tag {
-                let class_local_name = match &candidate.target {
-                    SideEffectRegistrationTarget::LocalClass(name) => name.clone(),
-                    SideEffectRegistrationTarget::AnonymousDefaultExport(_) => String::new(),
-                };
-                registrations.push(fallow_types::extract::RegisteredCustomElement {
-                    tag: tag.clone(),
-                    class_local_name,
-                    span_start: candidate.span_start,
-                });
-            }
-            match &candidate.target {
-                SideEffectRegistrationTarget::LocalClass(class_name) => {
-                    class_names.push(class_name.clone());
-                }
-                SideEffectRegistrationTarget::AnonymousDefaultExport(index) => {
-                    anonymous_default_indices.push(*index);
-                }
-            }
-        }
-
-        self.registered_custom_elements.extend(registrations);
-        self.side_effect_registered_class_names.extend(class_names);
-        for index in anonymous_default_indices {
-            if let Some(export) = self.exports.get_mut(index) {
-                export.is_side_effect_used = true;
-            }
-        }
-    }
-
-    fn record_lit_custom_element_candidate(
-        &mut self,
-        decorator: LitCustomElementDecorator,
-        target: SideEffectRegistrationTarget,
-        tag: Option<String>,
-        span_start: u32,
-    ) {
-        self.lit_custom_element_candidates
-            .push(LitCustomElementCandidate {
-                decorator,
-                target,
-                tag,
-                span_start,
-            });
-    }
-
-    fn apply_side_effect_registrations(&mut self) {
-        self.apply_lit_custom_element_candidates();
-        if self.side_effect_registered_class_names.is_empty() {
-            return;
-        }
-        for export in &mut self.exports {
-            let Some(local_name) = export.local_name.as_deref() else {
-                continue;
-            };
-            if self.side_effect_registered_class_names.contains(local_name) {
-                export.is_side_effect_used = true;
-            }
-        }
-    }
-
-    fn record_exported_instance_bindings(&mut self) {
-        if self.binding_target_names.is_empty() {
-            return;
-        }
-
-        for export in self.exports.clone() {
-            let Some(local_name) = export.local_name.as_deref() else {
-                continue;
-            };
-            let Some(target_name) = self
-                .binding_target_names
-                .get(local_name)
-                .and_then(BindingTarget::class_name)
-            else {
-                continue;
-            };
-            let export_name = export.name.to_string();
-            self.semantic_facts
-                .push(SemanticFact::InstanceExportBinding(
-                    InstanceExportBindingFact {
-                        export_name,
-                        target_name: target_name.to_string(),
-                    },
-                ));
-        }
-    }
-
-    fn map_local_signature_refs_to_exports(&mut self) {
-        if self.local_signature_type_references.is_empty() {
-            return;
-        }
-
-        let mut references_by_owner: FxHashMap<&str, Vec<&LocalSignatureTypeReference>> =
-            FxHashMap::default();
-        // Appending to each owner bucket preserves collection order. Iterating
-        // exports below preserves export and alias order while avoiding a full
-        // reference scan for every export.
-        for reference in &self.local_signature_type_references {
-            references_by_owner
-                .entry(reference.owner_name.as_str())
-                .or_default()
-                .push(reference);
-        }
-
-        for export in &self.exports {
-            let export_name = export.name.to_string();
-            let local_name = export.local_name.as_deref().unwrap_or(&export_name);
-            let Some(references) = references_by_owner.get(local_name) else {
-                continue;
-            };
-            self.public_signature_type_references
-                .extend(
-                    references
-                        .iter()
-                        .map(|reference| PublicSignatureTypeReference {
-                            export_name: export_name.clone(),
-                            type_name: reference.type_name.clone(),
-                            span: reference.span,
-                            from_satisfies: reference.from_satisfies,
-                        }),
-                );
-        }
-    }
-
-    fn resolve_playwright_factory_call_definitions(&mut self) {
-        let pending_calls = std::mem::take(&mut self.pending_playwright_factory_calls);
-        let pending_aliases = std::mem::take(&mut self.pending_playwright_factory_aliases);
-        let local_fixture_defs = std::mem::take(&mut self.playwright_local_fixture_defs);
-        if pending_calls.is_empty() && pending_aliases.is_empty() {
-            return;
-        }
-
-        let mut factory_bindings: FxHashMap<String, Vec<(String, String)>> = FxHashMap::default();
-        // Helper bindings on an imported base, keyed by helper name. Each entry
-        // is `(base, fixture, type)` and becomes a conditional fact.
-        let mut conditional_bindings: FxHashMap<String, Vec<(String, String, String)>> =
-            FxHashMap::default();
-        for entry in pending_calls {
-            match entry.base_name {
-                Some(base) if !self.is_playwright_test_name(&base) => {
-                    if !self.is_conditional_playwright_base(&base) {
-                        continue;
-                    }
-                    conditional_bindings
-                        .entry(entry.test_name)
-                        .or_default()
-                        .extend(entry.type_bindings.into_iter().map(
-                            |(fixture_name, type_name)| (base.clone(), fixture_name, type_name),
-                        ));
-                }
-                _ => factory_bindings
-                    .entry(entry.test_name)
-                    .or_default()
-                    .extend(entry.type_bindings),
-            }
-        }
-        for bindings in factory_bindings.values_mut() {
-            bindings.sort();
-            bindings.dedup();
-        }
-        for bindings in conditional_bindings.values_mut() {
-            bindings.sort();
-            bindings.dedup();
-        }
-
-        let max_iters = pending_aliases.len() + 1;
-        for _ in 0..max_iters {
-            let mut changed = false;
-            for (caller, callee) in &pending_aliases {
-                if factory_bindings.contains_key(caller) {
-                    continue;
-                }
-                // Inherit from another captured helper factory OR a local
-                // `base.extend<T>({...})` fixture const wrapped via `<X>.extend(...)`
-                // (issue #1791). Local const defs are only an inheritance SOURCE:
-                // their facts were already emitted directly, so they are never
-                // re-emitted (only `factory_bindings` keys, the helper names, are).
-                if let Some(bindings) = factory_bindings
-                    .get(callee)
-                    .or_else(|| local_fixture_defs.get(callee))
-                    .cloned()
-                {
-                    factory_bindings.insert(caller.clone(), bindings);
-                    changed = true;
-                } else if !conditional_bindings.contains_key(caller)
-                    && let Some(bindings) = conditional_bindings.get(callee).cloned()
-                {
-                    conditional_bindings.insert(caller.clone(), bindings);
-                    changed = true;
-                }
-            }
-            if !changed {
-                break;
-            }
-        }
-
-        for (test_name, bindings) in conditional_bindings {
-            for (base_name, fixture_name, type_name) in bindings {
-                self.record_playwright_conditional_fixture_definition_fact(
-                    test_name.clone(),
-                    base_name,
-                    fixture_name,
-                    type_name,
-                );
-            }
-        }
-
-        for (test_name, bindings) in factory_bindings {
-            for (fixture_name, type_name) in bindings {
-                self.record_playwright_fixture_definition_fact(
-                    test_name.clone(),
-                    fixture_name,
-                    type_name,
-                );
-            }
-        }
-    }
-
-    /// Mark each local name proven to hold a Playwright test. An untyped
-    /// `base.extend({...})` emits no definition, so without this fact another
-    /// file could not prove that an import of it is a Playwright test.
-    fn record_playwright_test_binding_facts(&mut self) {
-        let mut names: Vec<String> = std::mem::take(&mut self.playwright_local_tests)
-            .into_iter()
-            .collect();
-        names.sort_unstable();
-        self.semantic_facts
-            .extend(names.into_iter().map(|test_name| {
-                SemanticFact::PlaywrightTestBinding(PlaywrightTestBindingFact { test_name })
-            }));
-    }
-
-    fn resolve_factory_call_candidates(&mut self) {
-        if self.factory_call_candidates.is_empty() {
-            return;
-        }
-        let candidates = std::mem::take(&mut self.factory_call_candidates);
-        for candidate in candidates {
-            let FactoryCallCandidate {
-                local_name,
-                callee_object,
-                callee_method,
-            } = candidate;
-
-            if self.binding_target_names.contains_key(&local_name) {
-                continue;
-            }
-
-            if let Some(local_class) = self.local_class_exports.get(&callee_object)
-                && local_class.members.iter().any(|m| {
-                    m.is_instance_returning_static
-                        && m.kind == MemberKind::ClassMethod
-                        && m.name == callee_method
-                })
-            {
-                self.insert_class_binding_target(local_name, callee_object);
-                continue;
-            }
-
-            let has_import = self
-                .imports
-                .iter()
-                .any(|import| import.local_name == callee_object);
-            if has_import {
-                self.binding_target_names.insert(
-                    local_name,
-                    BindingTarget::FactoryCall {
-                        callee_object,
-                        callee_method,
-                    },
-                );
-            }
-        }
-    }
-
-    /// Promote `useApi() { return api }`-style functions so `const x = useApi()`
-    /// credits the class. TWO promotions with different proofs:
-    ///
-    /// - SAME-FILE (loose) `factory_return_functions`: the returned identifier
-    ///   resolves to a class in `binding_target_names` (e.g. a typed `let api:
-    ///   RESTApi`). A type annotation is acceptable here, the blast radius is one
-    ///   file. This preserves the original var-return behavior.
-    /// - CROSS-MODULE (strict) `strict_factory_return_functions`: ALSO requires a
-    ///   VALUE proof, the returned local must be assigned `new Class()` or a
-    ///   strict same-file factory (`value_prove_alias`), and the function must be
-    ///   sync + non-falling-through (`strict_alias_eligible`). A type annotation
-    ///   alone (`let api: RESTApi` assigned a mock) must NOT leak into
-    ///   cross-module credit. See #1441 (Part A).
-    fn resolve_factory_return_aliases(&mut self) {
-        if self.factory_return_alias_functions.is_empty() {
-            return;
-        }
-        let aliases = std::mem::take(&mut self.factory_return_alias_functions);
-        for (fn_name, returned_id) in aliases {
-            if self.factory_return_functions.contains_key(&fn_name) {
-                continue;
-            }
-            let Some(class_name) = self
-                .binding_target_names
-                .get(&returned_id)
-                .and_then(BindingTarget::class_name)
-            else {
-                continue;
-            };
-            let class_name = class_name.to_string();
-            // Cross-module strict promotion: a sync, terminal body AND a VALUE
-            // proof tied to THIS function. Done before the loose insert so a
-            // type-only binding never reaches the strict map.
-            if self.strict_alias_eligible.contains(&fn_name)
-                && let Some(proven_class) = self.value_prove_alias(&fn_name, &returned_id)
-            {
-                self.strict_factory_return_functions
-                    .insert(fn_name.clone(), proven_class);
-            }
-            self.factory_return_functions.insert(fn_name, class_name);
-        }
-    }
-
-    /// VALUE-prove the class an alias factory `fn_name` returns through its
-    /// returned identifier `returned_id`. The proof is tied to the function:
-    /// assignments to `returned_id` inside `fn_name`'s OWN body
-    /// (`alias_in_body_assignments`) plus a MODULE-SCOPE initializer of
-    /// `returned_id` (`module_scope_initializers`), never an assignment in an
-    /// unrelated/sibling function. `new Class()` proves directly; `factory()`
-    /// proves only when `factory` is a strict same-file factory. Proven ONLY with
-    /// at least one resolvable source and ALL sources agreeing on one class; any
-    /// `Other`/unresolved/conflicting source abstains. So `let api: RESTApi` with
-    /// no class-proven write is not proven. See #1441 (Part A).
-    fn value_prove_alias(&self, fn_name: &str, returned_id: &str) -> Option<String> {
-        // PROOF: dominating writes, the alias's own dominating in-body
-        // assignments and module-scope initializers. Must be unanimous on one
-        // class, with at least one source.
-        let mut class: Option<String> = None;
-        let mut saw_source = false;
-        let proof_sources = self
-            .alias_in_body_assignments
-            .get(fn_name)
-            .into_iter()
-            .flatten()
-            .chain(
-                self.module_scope_initializers
-                    .get(returned_id)
-                    .into_iter()
-                    .flatten(),
-            );
-        for value in proof_sources {
-            saw_source = true;
-            let resolved = self.resolve_factory_assigned_value(value)?;
-            match &class {
-                None => class = Some(resolved),
-                Some(existing) if *existing == resolved => {}
-                Some(_) => return None,
-            }
-        }
-        let class = if saw_source { class? } else { return None };
-
-        // POISON: ANY write to the binding (any scope, incl. sibling functions
-        // and non-dominating branches) that is `Other`/unresolved or a CONFLICTING
-        // class means the binding can hold a non-`class` value at return time
-        // (e.g. `poison() { api = {} as any }`). Abstain. A write that resolves to
-        // the same class is harmless. See #1441 (Part A).
-        let poison_sources = self
-            .identifier_write_values
-            .get(returned_id)
-            .into_iter()
-            .flatten()
-            .chain(
-                self.module_scope_initializers
-                    .get(returned_id)
-                    .into_iter()
-                    .flatten(),
-            );
-        for value in poison_sources {
-            match self.resolve_factory_assigned_value(value) {
-                Some(resolved) if resolved == class => {}
-                _ => return None,
-            }
-        }
-        Some(class)
-    }
-
-    /// Resolve a classified assignment value to the class it produces: a direct
-    /// `new Class()`, or a `factory()` call only when the callee is a strict
-    /// same-file factory. `Other` and unresolved calls yield `None`. #1441 (A).
-    fn resolve_factory_assigned_value(&self, value: &FactoryAssignedValue) -> Option<String> {
-        match value {
-            FactoryAssignedValue::NewClass(name) => Some(name.clone()),
-            FactoryAssignedValue::Call(callee) => {
-                self.strict_factory_return_functions.get(callee).cloned()
-            }
-            FactoryAssignedValue::Other => None,
-        }
-    }
-
-    /// Resolve `const x = useApi()` bindings. A same-file factory whose body
-    /// returns `new Class()` binds `x` directly to the class so `x.member`
-    /// credits it. An IMPORTED factory callee instead emits a typed
-    /// `FactoryFnMemberAccess` fact so the analyze layer resolves the returned
-    /// class across the module boundary via `exported_factory_returns`. See issue
-    /// #1441 (Part A).
-    fn resolve_factory_return_candidates(&mut self) {
-        if self.factory_return_candidates.is_empty() {
-            return;
-        }
-        let candidates = std::mem::take(&mut self.factory_return_candidates);
-        let mut deferred_factory_facts: Vec<(String, String, bool)> = Vec::new();
-        let mut deferred_object_property_facts: Vec<(String, String, String)> = Vec::new();
-        let mut deferred_member_accesses: Vec<MemberAccess> = Vec::new();
-        for candidate in candidates {
-            // Same-file factory returning `new Class()`: bind the local to the
-            // class so `resolve_bound_member_accesses` credits `x.member` directly.
-            if let Some(class_name) = self.factory_return_functions.get(&candidate.callee_name) {
-                // A plain call of an `async` factory gives a promise, not the class.
-                if !self.call_result_is_returned_value(&candidate.callee_name, candidate.awaited) {
-                    continue;
-                }
-                let class_name = class_name.clone();
-                self.binding_target_names
-                    .entry(candidate.local_name)
-                    .or_insert(BindingTarget::Class(class_name));
-                continue;
-            }
-            // Same-file factory returning an OBJECT LITERAL (`const ui = createUi();
-            // ui.orders.member`): resolve each `<local>.<property-path>` access
-            // through the captured shape and credit the property's class member
-            // directly. The `<local>.` prefix is a segment boundary, so `uiExtra`
-            // is not captured by `ui`. See issue #1858.
-            if let Some(shape) = self
-                .factory_return_object_shapes
-                .get(&candidate.callee_name)
-            {
-                let prefix = format!("{}.", candidate.local_name);
-                for access in &self.member_accesses {
-                    let Some(property_path) = access.object.strip_prefix(&prefix) else {
-                        continue;
-                    };
-                    if let Some(property) = shape.iter().find(|p| p.property_path == property_path)
-                    {
-                        deferred_member_accesses.push(MemberAccess {
-                            object: property.class_local_name.clone(),
-                            member: access.member.clone(),
-                        });
-                    }
-                }
-                continue;
-            }
-            // Cross-module: `const x = importedFactory()`. We do NOT route through
-            // `binding_target_names` here: the Pinia store-consumption heuristic
-            // (`is_store_factory_call`) already weakly binds every imported-call
-            // local to its bare callee name, which would shadow a fact binding.
-            // Instead emit the factory-fn member facts directly for the local's
-            // first-level reads. The analyze layer credits a class only when the
-            // callee resolves to a proven exported factory return; for any other
-            // callee (a real store, a plain helper) it is a harmless no-op.
-            // See issue #1441 (Part A).
-            let callee_is_imported = self
-                .imports
-                .iter()
-                .any(|import| import.local_name == candidate.callee_name);
-            if !callee_is_imported {
-                continue;
-            }
-            let object_prefix = format!("{}.", candidate.local_name);
-            for access in &self.member_accesses {
-                if access.object == candidate.local_name {
-                    deferred_factory_facts.push((
-                        candidate.callee_name.clone(),
-                        access.member.clone(),
-                        candidate.awaited,
-                    ));
-                } else if let Some(property_path) = access.object.strip_prefix(&object_prefix) {
-                    // `const ui = importedObjectFactory(); ui.orders.member`: emit a
-                    // fact the analyze layer joins against the factory's exported
-                    // object shape. The `<local>.` prefix is a segment boundary. #1858.
-                    deferred_object_property_facts.push((
-                        candidate.callee_name.clone(),
-                        property_path.to_string(),
-                        access.member.clone(),
-                    ));
-                }
-            }
-        }
-        self.member_accesses.extend(deferred_member_accesses);
-        for (callee_name, member, awaited) in deferred_factory_facts {
-            self.record_factory_fn_member_fact(callee_name, member, awaited);
-        }
-        for (callee_name, property_path, member) in deferred_object_property_facts {
-            self.semantic_facts
-                .push(SemanticFact::FactoryReturnObjectPropertyAccess(
-                    FactoryReturnObjectPropertyAccessFact {
-                        callee_name,
-                        property_path,
-                        member,
-                    },
-                ));
-        }
-    }
-
-    /// Credit a member read straight off a factory result the source never named
-    /// (`f().member`, `const { member } = f()`).
-    ///
-    /// The callee and the member are both known at capture time, so resolve them
-    /// directly rather than routing through a stand-in local: a stand-in would make
-    /// every `helper().x` in a file a candidate, and candidate resolution rescans
-    /// every member access, which is quadratic on a file full of such calls.
-    ///
-    /// A same-file factory binds the class immediately. An imported callee emits the
-    /// typed fact the analyze layer resolves through `exported_factory_returns`; any
-    /// other callee resolves to no proven factory export and is a no-op there.
-    ///
-    /// The callee is matched by name and not by scope, so a local binding that shadows
-    /// an imported factory is treated as that factory. It can only ADD credit, so the
-    /// worst case is a member that stays unreported.
-    fn resolve_factory_unnamed_result_accesses(&mut self) {
-        if self.factory_unnamed_result_accesses.is_empty() {
-            return;
-        }
-        let inline_accesses = std::mem::take(&mut self.factory_unnamed_result_accesses);
-        // Indexed once: a file with many `helper().x` reads would otherwise rescan
-        // every import per access.
-        let imported_locals: FxHashSet<&str> = self
-            .imports
-            .iter()
-            .map(|import| import.local_name.as_str())
-            .collect();
-        let mut deferred_facts = Vec::new();
-        for (callee_name, member, awaited) in inline_accesses {
-            if let Some(class_name) = self.factory_return_functions.get(&callee_name) {
-                if !self.call_result_is_returned_value(&callee_name, awaited) {
-                    continue;
-                }
-                let object = class_name.clone();
-                self.member_accesses.push(MemberAccess { object, member });
-                continue;
-            }
-            if imported_locals.contains(callee_name.as_str()) {
-                deferred_facts.push((callee_name, member, awaited));
-            }
-        }
-        for (callee_name, member, awaited) in deferred_facts {
-            self.record_factory_fn_member_fact(callee_name, member, awaited);
-        }
-    }
-
-    /// `const { a, ...rest } = f()` and `const { [k]: v } = f()` can read ANY property
-    /// of the factory result, so no set of visible keys describes what is used.
-    /// Credit the returned class wholesale rather than credit the keys we happen to
-    /// see: crediting only `a` would leave every other live member reported as dead.
-    fn resolve_factory_whole_object_candidates(&mut self) {
-        if self.factory_whole_object_candidates.is_empty() {
-            return;
-        }
-        let callees = std::mem::take(&mut self.factory_whole_object_candidates);
-        for callee_name in callees {
-            // Same-file factory: the class is known, mark it used wholesale.
-            if let Some(class_name) = self.factory_return_functions.get(&callee_name) {
-                if !self.call_result_is_returned_value(&callee_name, false) {
-                    continue;
-                }
-                let class_name = class_name.clone();
-                self.whole_object_uses.push(class_name);
-                continue;
-            }
-            // Cross-module: the analyze layer resolves the callee to the class it
-            // returns and suppresses that export.
-            if self
-                .imports
-                .iter()
-                .any(|import| import.local_name == callee_name)
-            {
-                self.semantic_facts.push(SemanticFact::FactoryFnWholeObject(
-                    FactoryFnWholeObjectFact { callee_name },
-                ));
-            }
-        }
-    }
-
-    /// Build the cross-module `exported_factory_returns` metadata: join the
-    /// strict (all-paths-unanimous) factory map against this module's exports, so
-    /// a `const x = useApi()` consumer can credit the returned class across the
-    /// boundary. The stored class name is the factory module's own LOCAL name,
-    /// resolved at analyze time through this module's imports to the real class
-    /// export. Only strict entries qualify, bounding over-credit. Must run after
-    /// `resolve_factory_return_aliases` has populated the strict map. See issue
-    /// #1441 (Part A).
-    fn collect_exported_factory_returns(&self) -> Vec<fallow_types::extract::FactoryReturnExport> {
-        if self.strict_factory_return_functions.is_empty()
-            && self.strict_async_factory_return_functions.is_empty()
-        {
-            return Vec::new();
-        }
-        let mut out = Vec::new();
-        for export in &self.exports {
-            if export.is_type_only {
-                continue;
-            }
-            let local_name = match (export.local_name.as_deref(), &export.name) {
-                (Some(local), _) => local,
-                (None, ExportName::Named(name)) => name.as_str(),
-                (None, ExportName::Default) => continue,
-            };
-            if let Some(class_local_name) = self.strict_factory_return_functions.get(local_name) {
-                out.push(fallow_types::extract::FactoryReturnExport {
-                    export_name: export.name.to_string(),
-                    class_local_name: class_local_name.clone(),
-                    is_async: false,
-                });
-            } else if let Some(class_local_name) =
-                self.strict_async_factory_return_functions.get(local_name)
-            {
-                out.push(fallow_types::extract::FactoryReturnExport {
-                    export_name: export.name.to_string(),
-                    class_local_name: class_local_name.clone(),
-                    is_async: true,
-                });
-            }
-        }
-        out
-    }
-
-    /// Resolve each captured object-literal factory-return candidate's property
-    /// values to terminal LOCAL class names, populating the same-file (loose) and
-    /// cross-module (strict) shape maps. Reuses `resolve_bound_object_name` +
-    /// `expand_typed_property_compound` (the proven receiver-type resolution) to turn
-    /// a `new X()` / local-alias / `factory.prop` value into the class it instances.
-    /// A value that does not resolve to a same-file terminal class is dropped (a
-    /// conservative false negative, never an over-credit).
-    ///
-    /// I1 (issue #1858 FP-safety): this pass READS `binding_target_names` /
-    /// `local_class_exports` / `interface_property_types` only; it never mutates
-    /// `member_accesses` or `binding_target_names`. Must run after those maps are
-    /// populated and before `resolve_factory_return_candidates` (the same-file
-    /// consumer arm reads `factory_return_object_shapes`).
-    fn resolve_factory_return_object_shapes(&mut self) {
-        if self.factory_return_object_candidates.is_empty() {
-            return;
-        }
-        let candidates = std::mem::take(&mut self.factory_return_object_candidates);
-        for candidate in candidates {
-            let mut resolved: Vec<fallow_types::extract::FactoryReturnObjectProperty> = Vec::new();
-            for (property_path, value) in &candidate.properties {
-                let Some(class_local_name) = self.resolve_object_property_value_class(value) else {
-                    continue;
-                };
-                resolved.push(fallow_types::extract::FactoryReturnObjectProperty {
-                    property_path: property_path.clone(),
-                    class_local_name,
-                });
-            }
-            if resolved.is_empty() {
-                continue;
-            }
-            if candidate.is_strict_eligible {
-                self.strict_factory_return_object_shapes
-                    .insert(candidate.fn_name.clone(), resolved.clone());
-            }
-            self.factory_return_object_shapes
-                .insert(candidate.fn_name, resolved);
-        }
-    }
-
-    /// Resolve one object-literal property value to a terminal local class name.
-    ///
-    /// A `new X()` leaf names the class directly. A `Path` leaf (`o`,
-    /// `factory.ordersPage`) resolves through `binding_target_names`: a bare local
-    /// bound to `new X()` yields `Class("X")` (no dot) taken directly; a compound
-    /// (`OrdersInvokerFactory.ordersPage`) hops through the class's typed-property
-    /// binding via `expand_typed_property_compound`. A cross-module factory class,
-    /// an opaque hop, or an unbound path drops. See issue #1858.
-    fn resolve_object_property_value_class(&self, value: &ObjectPropValueRef) -> Option<String> {
-        match value {
-            ObjectPropValueRef::Class(name, _) => Some(name.clone()),
-            ObjectPropValueRef::Path(path) => match self.resolve_bound_object_name(path)? {
-                // A bare local (`o` bound to `new X()`) resolves to a plain class
-                // name with no `.`; take it directly. Piping a no-dot name through
-                // `expand_typed_property_compound` returns `Opaque` (it early-returns
-                // on an empty remaining path), silently dropping the alias shape.
-                BindingTarget::Class(class) if !class.contains('.') => Some(class),
-                // A compound (`OrdersInvokerFactory.ordersPage`) hops through the
-                // class's typed-property binding to the terminal property class.
-                BindingTarget::Class(compound) => {
-                    match self.expand_typed_property_compound(&compound, None) {
-                        TypedPropertyExpansion::Resolved(terminal, _, _) => Some(terminal),
-                        TypedPropertyExpansion::CrossModule { .. }
-                        | TypedPropertyExpansion::Opaque => None,
-                    }
-                }
-                BindingTarget::FactoryCall { .. } | BindingTarget::Ambiguous => None,
-            },
-        }
-    }
-
-    /// Join the STRICT object-literal factory-return shapes against this module's
-    /// exports (mirrors `collect_exported_factory_returns`): honors
-    /// `export { createUi as createOrdersUi }`, skips type-only and default exports.
-    /// Class names stay local to this module; resolution is deferred to the
-    /// analyze-layer join. See issue #1858.
-    fn collect_exported_factory_return_object_shapes(
-        &self,
-    ) -> Vec<fallow_types::extract::FactoryReturnObjectShapeExport> {
-        if self.strict_factory_return_object_shapes.is_empty() {
-            return Vec::new();
-        }
-        let mut out = Vec::new();
-        for export in &self.exports {
-            if export.is_type_only {
-                continue;
-            }
-            let local_name = match (export.local_name.as_deref(), &export.name) {
-                (Some(local), _) => local,
-                (None, ExportName::Named(name)) => name.as_str(),
-                (None, ExportName::Default) => continue,
-            };
-            if let Some(properties) = self.strict_factory_return_object_shapes.get(local_name) {
-                out.push(fallow_types::extract::FactoryReturnObjectShapeExport {
-                    export_name: export.name.to_string(),
-                    properties: properties.clone().into_boxed_slice(),
-                });
-            }
-        }
-        out
-    }
-
-    /// Flatten this file's named-type property maps into the persisted
-    /// `ModuleInfo.type_member_types` entries, sorted for deterministic
-    /// output. Names stay local to this module; resolution is deferred to
-    /// the analyze-layer join. See issue #1785.
-    fn collect_type_member_types(&self) -> Vec<TypeMemberTypeEntry> {
-        let mut entries: Vec<TypeMemberTypeEntry> = self
-            .interface_property_types
-            .iter()
-            .flat_map(|(type_name, properties)| {
-                properties
-                    .iter()
-                    .map(|(property, property_type)| TypeMemberTypeEntry {
-                        type_name: type_name.clone(),
-                        property: property.clone(),
-                        property_type: property_type.name.clone(),
-                    })
-            })
-            .collect();
-        entries
-            .sort_unstable_by(|a, b| (&a.type_name, &a.property).cmp(&(&b.type_name, &b.property)));
-        entries
-    }
-
-    pub(crate) fn resolve_typed_destructure_bindings(&mut self) {
-        let pending = std::mem::take(&mut self.pending_typed_destructures);
-        if pending.is_empty() {
-            return;
-        }
-        for (local, property_key, type_name) in pending {
-            let Some(properties) = self.interface_property_types.get(&type_name) else {
-                continue;
-            };
-            let Some(class_name) = properties.get(&property_key) else {
-                continue;
-            };
-            self.insert_class_binding_target_if_absent(local, class_name.name.clone());
-        }
-    }
-
-    fn resolve_bound_object_name(&self, object: &str) -> Option<BindingTarget> {
-        if self.class_binding_root_is_shadowed(object) {
-            return None;
-        }
-        if let Some(target_name) = self.binding_target_names.get(object) {
-            return Some(target_name.clone());
-        }
-
-        self.binding_target_names
-            .iter()
-            .filter_map(|(binding, target_name)| {
-                let suffix = object.strip_prefix(binding.as_str())?.strip_prefix('.')?;
-                target_name
-                    .class_with_suffix(suffix)
-                    .map(|object_name| (binding.len(), BindingTarget::Class(object_name)))
-            })
-            .max_by_key(|(len, _)| *len)
-            .map(|(_, object_name)| object_name)
-    }
-
-    /// String-only accesses lose receiver identity when scopes shadow a local.
-    /// Propagate only references admitted against the actual class or instance binding.
-    fn propagate_local_subclass_member_accesses(&mut self) {
-        for access in std::mem::take(&mut self.pending_subclass_member_accesses) {
-            self.emit_local_subclass_member_access(&access.proof, &access.member);
-        }
-    }
-
-    fn emit_local_subclass_member_access(
-        &mut self,
-        proof: &SubclassAccessProof,
-        member: &str,
-    ) -> bool {
-        let Some(class_name) = self.subclass_receiver_class(proof) else {
-            return false;
-        };
-        let Some((base, heritage_span)) = self.resolve_local_subclass_base(&class_name) else {
-            return false;
-        };
-        if let Some((namespace_local, class_export_name)) = base.split_once('.') {
-            if class_export_name.contains('.')
-                || !self.subclass_namespace_references.contains(&heritage_span)
-            {
-                return false;
-            }
-            self.semantic_facts
-                .push(SemanticFact::QualifiedClassMemberAccess(
-                    QualifiedClassMemberAccessFact {
-                        namespace_local: namespace_local.to_string(),
-                        class_export_name: class_export_name.to_string(),
-                        member: member.to_string(),
-                    },
-                ));
-        } else {
-            self.member_accesses.push(MemberAccess {
-                object: base,
-                member: member.to_string(),
-            });
-        }
-        true
-    }
-
-    fn admitted_binding_containers(&self, proof: &BindingClassProof) -> bool {
-        proof
-            .builtin_containers
-            .iter()
-            .all(|span| self.builtin_container_references.contains(span))
-    }
-
-    fn subclass_receiver_class(&self, access: &SubclassAccessProof) -> Option<String> {
-        let proof = match access {
-            SubclassAccessProof::Known(proof) => proof.clone(),
-            SubclassAccessProof::Value { id, requirements } => {
-                let proof = self.direct_binding_values.get(*id)?.proof.clone()?;
-                if !self.admitted_requirements(*requirements) {
-                    return None;
-                }
-                proof
-            }
-        };
-        if !self.admitted_binding_containers(&proof)
-            || !self
-                .subclass_immutable_references
-                .contains(&proof.target_reference_span)
-            || !self.admitted_requirements(proof.requirements)
-        {
-            return None;
-        }
-        let declaration = self.subclass_declarations.get(&proof.target_name)?;
-        (self
-            .subclass_binding_references
-            .get(&proof.target_reference_span)
-            == Some(&declaration.binding_span))
-        .then(|| proof.target_name.clone())
-    }
-
-    /// Follow proven local heritage bindings without a depth cap. Cycles abstain.
-    fn resolve_local_subclass_base(&self, name: &str) -> Option<(String, Span)> {
-        let mut visited: FxHashSet<&str> = FxHashSet::default();
-        let mut current = name;
-        loop {
-            if !visited.insert(current) {
-                return None;
-            }
-            let base = self
-                .local_class_exports
-                .get(current)?
-                .super_class
-                .as_deref()?;
-            let heritage_span = self
-                .subclass_declarations
-                .get(current)?
-                .super_reference_span?;
-            if !self.subclass_immutable_references.contains(&heritage_span) {
-                return None;
-            }
-            let actual_binding = self.subclass_binding_references.get(&heritage_span)?;
-            let Some(declaration) = self.subclass_declarations.get(base) else {
-                return Some((base.to_string(), heritage_span));
-            };
-            if *actual_binding != declaration.binding_span {
-                return None;
-            }
-            current = base;
-        }
-    }
-
-    fn resolve_bound_member_accesses(&mut self) {
-        if self.binding_target_names.is_empty() {
-            return;
-        }
-        let mut additional_accesses = Vec::new();
-        let mut additional_facts = Vec::new();
-        let mut additional_typed_property_facts = Vec::new();
-        for (index, access) in self.member_accesses.iter().enumerate() {
-            if self.shadowed_member_access_indices.contains(&index) {
-                continue;
-            }
-            let Some(target) = self.resolve_bound_object_name(&access.object) else {
-                continue;
-            };
-            match target {
-                BindingTarget::Class(object) => {
-                    // A compound target (`Opts.c` from `this.opts.c` with binding
-                    // `this.opts -> Opts`) may hop through a named interface /
-                    // type-literal alias (issue #1785) or a locally-declared
-                    // class's typed-property bindings (issue #1788); expand it
-                    // so the terminal property type is credited. The compound
-                    // access itself is still pushed: exported-class compounds
-                    // also resolve downstream via `instance_bindings`, and
-                    // interface compounds are inert.
-                    match self.expand_typed_property_compound(&object, None) {
-                        TypedPropertyExpansion::Resolved(terminal, _, _) => {
-                            additional_accesses.push(MemberAccess {
-                                object: terminal,
-                                member: access.member.clone(),
-                            });
-                        }
-                        TypedPropertyExpansion::CrossModule {
-                            type_name,
-                            property_path,
-                            ..
-                        } => additional_typed_property_facts.push((
-                            type_name,
-                            property_path,
-                            access.member.clone(),
-                        )),
-                        TypedPropertyExpansion::Opaque => {}
-                    }
-                    additional_accesses.push(MemberAccess {
-                        object,
-                        member: access.member.clone(),
-                    });
-                }
-                BindingTarget::FactoryCall {
-                    callee_object,
-                    callee_method,
-                } => additional_facts.push((callee_object, callee_method, access.member.clone())),
-                BindingTarget::Ambiguous => {}
-            }
-        }
-        let additional_whole: Vec<String> =
-            self.whole_object_uses
-                .iter()
-                .filter_map(|name| self.resolve_bound_object_name(name))
-                .filter_map(|target| {
-                    if let BindingTarget::Class(name) = target {
-                        Some(name)
-                    } else {
-                        None
-                    }
-                })
-                .flat_map(|name| {
-                    // Mirror the member-access expansion for whole-object uses:
-                    // `use(this.opts.c)` through a local interface hop credits the
-                    // terminal class wholesale. Cross-module whole-object hops are
-                    // out of scope (issue #1785 covers member accesses).
-                    let expanded = match self.expand_typed_property_compound(&name, None) {
-                        TypedPropertyExpansion::Resolved(terminal, _, _) => Some(terminal),
-                        TypedPropertyExpansion::CrossModule { .. }
-                        | TypedPropertyExpansion::Opaque => None,
-                    };
-                    std::iter::once(name).chain(expanded)
-                })
-                .collect();
-        self.member_accesses.extend(additional_accesses);
-        for (callee_object, callee_method, member) in additional_facts {
-            self.semantic_facts
-                .push(SemanticFact::FactoryCallMemberAccess(
-                    FactoryCallMemberAccessFact {
-                        callee_object,
-                        callee_method,
-                        member,
-                    },
-                ));
-        }
-        for (type_name, property_path, member) in additional_typed_property_facts {
-            self.record_typed_property_member_fact(type_name, property_path, member);
-        }
-        self.whole_object_uses.extend(additional_whole);
-    }
-
-    /// Expand a compound binding target (`Opts.c[.d...]`) through this file's
-    /// named-type property maps: `interface_property_types` for interfaces and
-    /// type-literal aliases, and a locally-declared class's own typed-property
-    /// bindings (`local_class_exports[..].instance_bindings`, issue #1788, so
-    /// an UNEXPORTED options class resolves; exported classes keep their
-    /// analyze-side `instance_bindings` path too, the extract-side credit is
-    /// additive and gated identically downstream).
-    ///
-    /// Each hop consumes one path segment, so the walk terminates after at most
-    /// `segments` iterations even for self-referential types. A hop through a
-    /// locally-declared non-class, non-literal type (an enum, a const) returns
-    /// `Opaque` at the root; a hop that leaves the file (the type name is not
-    /// declared here, i.e. imported) returns `CrossModule` so the caller can
-    /// emit a `TypedPropertyMemberAccess` fact for the analyze-layer join. See
-    /// issue #1785.
-    fn expand_typed_property_compound(
-        &self,
-        compound: &str,
-        origin: Option<Span>,
-    ) -> TypedPropertyExpansion {
-        let mut segments = compound.split('.');
-        let Some(root) = segments.next() else {
-            return TypedPropertyExpansion::Opaque;
-        };
-        let remaining: Vec<&str> = segments.collect();
-        if remaining.is_empty() {
-            return TypedPropertyExpansion::Opaque;
-        }
-        let mut current = root.to_string();
-        let mut current_origin = origin;
-        let mut requirements = Vec::new();
-        let mut idx = 0;
-        while idx < remaining.len() {
-            let next = if let Some(properties) = self.interface_property_types.get(&current) {
-                let Some(next) = properties.get(remaining[idx]) else {
-                    // The property is not a named-reference-typed member of
-                    // this type (union / generic / unharvested shape): abstain.
-                    return TypedPropertyExpansion::Opaque;
-                };
-                if let (Some(reference), Some(owner)) = (current_origin, next.owner_span) {
-                    requirements.push((reference, owner));
-                    current_origin = next.reference_span;
-                } else {
-                    current_origin = None;
-                }
-                next.name.clone()
-            } else if let Some(local_class) = self.local_class_exports.get(&current) {
-                let Some((_, bound_type)) = local_class
-                    .instance_bindings
-                    .iter()
-                    .find(|(name, _)| name == remaining[idx])
-                else {
-                    // A known local class whose property is not a typed
-                    // binding (untyped, private, method): abstain.
-                    return TypedPropertyExpansion::Opaque;
-                };
-                if let Some(reference) = current_origin {
-                    requirements.push((reference, local_class.binding_span));
-                    current_origin = local_class.binding_origins.get(remaining[idx]).copied();
-                }
-                bound_type.clone()
-            } else {
-                if idx == 0 && self.local_declaration_names.contains(&current) {
-                    // A local non-class root (enum, function, const): the
-                    // compound is not a typed-property hop; leave it alone.
-                    return TypedPropertyExpansion::Opaque;
-                }
-                return TypedPropertyExpansion::CrossModule {
-                    type_name: current,
-                    property_path: remaining[idx..].join("."),
-                    origin: current_origin,
-                    requirements,
-                };
-            };
-            current = next;
-            idx += 1;
-        }
-        TypedPropertyExpansion::Resolved(current, current_origin, requirements)
-    }
-
-    fn resolve_structural_class_calls(&mut self) {
-        if self.local_structural_functions.is_empty()
-            || self.structural_class_call_candidates.is_empty()
-        {
-            return;
-        }
-
-        let candidates = std::mem::take(&mut self.structural_class_call_candidates);
-        let mut additional_accesses = Vec::new();
-        for candidate in candidates {
-            let Some(function) = self.local_structural_functions.get(&candidate.callee_name) else {
-                continue;
-            };
-
-            for (arg_index, arg) in candidate.arguments.iter().enumerate() {
-                let Some(param_use) = function.params.get(&arg_index) else {
-                    continue;
-                };
-                let Some(arg) = arg else {
-                    continue;
-                };
-                let Some(class_name) = self.resolve_structural_call_argument(arg) else {
-                    continue;
-                };
-                if param_use.type_name.as_deref() == Some(class_name.as_str()) {
-                    continue;
-                }
-                for member in &param_use.members {
-                    additional_accesses.push(MemberAccess {
-                        object: class_name.clone(),
-                        member: member.clone(),
-                    });
-                }
-            }
-        }
-        self.member_accesses.extend(additional_accesses);
-    }
-
-    fn resolve_structural_call_argument(&self, arg: &StructuralCallArgument) -> Option<String> {
-        match arg {
-            StructuralCallArgument::DirectClass(class_name) => Some(class_name.clone()),
-            StructuralCallArgument::Binding(binding) => self
-                .binding_target_names
-                .get(binding.as_str())
-                .and_then(BindingTarget::class_name)
-                .map(str::to_string),
-        }
-    }
-
-    fn resolve_object_binding_candidates(&mut self) {
-        if self.object_binding_candidates.is_empty() {
-            return;
-        }
-
-        // Bound the fixed-point (issue #1843 follow-up). Two costs explode on a
-        // pathological minified bundle: per-pass copy work (bounded by the prefix
-        // index below plus the `MAX_BINDING_TARGET_NAMES` size cap in
-        // `insert_binding_target`) and the PASS COUNT. The loop otherwise runs up
-        // to `candidates.len()` passes to resolve a rebinding chain, but real
-        // chains are a few levels deep, so a small pass cap keeps every real case
-        // while turning the crafted / minified worst case into K passes. A chain
-        // deeper than the cap stops propagating (a false negative, matching the
-        // FN-preferring `MAX_BINDING_PATH_DEPTH` / `MAX_TAINT_BINDING_HOPS`
-        // doctrine).
-        const MAX_RESOLUTION_PASSES: usize = 8;
-
-        // Build the ancestor-prefix index once so `copy_nested_binding_targets`
-        // enumerates keys under a source prefix in O(matches) rather than scanning
-        // all of `binding_target_names`. Kept current by `insert_binding_target`.
-        let mut index: FxHashMap<String, Vec<String>> = FxHashMap::default();
-        for key in self.binding_target_names.keys() {
-            for (dot, _) in key.match_indices('.') {
-                index
-                    .entry(key[..dot].to_string())
-                    .or_default()
-                    .push(key.clone());
-            }
-        }
-        self.binding_target_prefix_index = Some(index);
-
-        let candidates = self.object_binding_candidates.clone();
-        let max_iterations = candidates
-            .len()
-            .saturating_add(1)
-            .min(MAX_RESOLUTION_PASSES);
-        for _ in 0..max_iterations {
-            let mut changed = false;
-            for candidate in &candidates {
-                changed |= self.resolve_object_binding_candidate(candidate);
-            }
-            if !changed {
-                break;
-            }
-        }
-
-        self.binding_target_prefix_index = None;
-    }
-
-    fn collect_namespace_object_aliases(&self) -> Vec<fallow_types::extract::NamespaceObjectAlias> {
-        if self.binding_target_names.is_empty() || self.namespace_binding_names.is_empty() {
-            return Vec::new();
-        }
-        let mut aliases = Vec::new();
-        for (binding_path, target_name) in &self.binding_target_names {
-            let Some(target_name) = target_name.class_name() else {
-                continue;
-            };
-            if !self
-                .namespace_binding_names
-                .iter()
-                .any(|name| name == target_name)
-            {
-                continue;
-            }
-            let Some((root_local, suffix)) = binding_path.split_once('.') else {
-                continue;
-            };
-            for export in &self.exports {
-                if export.local_name.as_deref() != Some(root_local) {
-                    continue;
-                }
-                let canonical_name = match &export.name {
-                    ExportName::Named(name) => name.clone(),
-                    ExportName::Default => "default".to_string(),
-                };
-                aliases.push(fallow_types::extract::NamespaceObjectAlias {
-                    via_export_name: canonical_name,
-                    suffix: suffix.to_string(),
-                    namespace_local: target_name.to_string(),
-                });
-            }
-        }
-        aliases
-    }
-
-    fn push_type_export(&mut self, name: &str, span: Span) {
-        self.exports.push(ExportInfo {
-            name: ExportName::Named(name.to_string()),
-            local_name: Some(name.to_string()),
-            is_type_only: true,
-            visibility: VisibilityTag::None,
-            expected_unused_reason: None,
-            span,
-            members: vec![],
-            is_side_effect_used: false,
-            super_class: None,
-            deprecated: false,
-            deprecated_reason: None,
-        });
-    }
-
-    /// Run every finalize/resolve pass shared by `into_module_info` and
-    /// `merge_into`, returning the collected namespace object aliases.
-    fn finalize_resolution_phase(&mut self) -> Vec<fallow_types::extract::NamespaceObjectAlias> {
-        self.resolve_typed_destructure_bindings();
-        self.resolve_pending_local_export_specifiers();
-        self.resolve_native_html_element_aliases();
-        self.finalize_local_class_heritage();
-        self.enrich_store_exports();
-        self.finalize_di_key_sites();
-        // Before `record_exported_instance_bindings` / `resolve_object_binding_candidates`,
-        // which read `binding_target_names`, so a factory-return-bound local also
-        // propagates through object literals and exported-instance bindings (parity
-        // with the during-the-walk `new Class()` binding). See issue #1441.
-        // Aliases first: promote `useApi(){ return api }` to a factory-return via
-        // the typed local, so the `const x = useApi()` candidate below resolves.
-        self.resolve_factory_return_aliases();
-        // Before `resolve_factory_return_candidates`: it reads
-        // `factory_return_object_shapes` for the same-file object-literal consumer
-        // arm. Needs `enrich_local_class_exports` (above) for the typed-property
-        // hop on `factory.prop` values. See issue #1858.
-        self.resolve_factory_return_object_shapes();
-        self.resolve_factory_property_observations();
-        self.resolve_factory_property_accesses();
-        self.resolve_factory_return_candidates();
-        // Separate from the candidate pass, which early-returns when no member
-        // candidate exists: an unnamed factory result records no member candidate.
-        self.resolve_factory_unnamed_result_accesses();
-        self.resolve_factory_whole_object_candidates();
-        self.record_exported_instance_bindings();
-        self.resolve_object_binding_candidates();
-        self.resolve_factory_call_candidates();
-        self.resolve_playwright_factory_call_definitions();
-        self.record_playwright_test_binding_facts();
-        self.resolve_structural_class_calls();
-        // Before `resolve_bound_member_accesses` so the re-emitted accesses reach
-        // the same typed-property expansion as unambiguous ones.
-        self.resolve_ambiguous_walk_order_member_accesses();
-        self.resolve_bound_member_accesses();
-        self.complete_binding_producer_calls();
-        self.propagate_local_subclass_member_accesses();
-        self.resolve_projected_member_accesses();
-        self.map_local_signature_refs_to_exports();
-        self.apply_side_effect_registrations();
-        self.resolve_typed_react_props();
-        self.record_exported_direct_object_binding_facts();
-        let namespace_object_aliases = self.collect_namespace_object_aliases();
-        // Last: every resolution pass above relies on the per-class `this@<id>.`
-        // keys, so the qualifier is stripped only once they have run, before any
-        // spelling is emitted into `ModuleInfo`. See issue #1821 (Fix B).
-        self.finish_this_reads();
-        namespace_object_aliases
-    }
-
-    /// Record each import load-kind mark as a semantic fact, once per span.
-    fn mark_import_load_kind(&mut self, span: Span, kind: ImportLoadKind) {
-        self.import_load_kind_marks.push((span, kind));
-    }
-
-    fn finalize_import_load_kinds(&mut self) {
-        let mut marks = std::mem::take(&mut self.import_load_kind_marks);
-        marks.sort_unstable_by_key(|(span, kind)| (span.start, *kind));
-        marks.dedup_by_key(|(span, _)| span.start);
-        self.semantic_facts
-            .extend(marks.into_iter().map(|(span, kind)| {
-                SemanticFact::ImportLoadKindOverride(ImportLoadKindOverrideFact {
-                    span_start: span.start,
-                    kind,
-                })
-            }));
-    }
-
-    fn finalize_cjs_provenance(&mut self) {
-        if self.cjs_single_static_object_map && !self.has_cjs_es_module_marker {
-            self.semantic_facts
-                .push(SemanticFact::CjsSingleStaticObjectMap);
-        }
-    }
-
-    #[expect(
-        clippy::too_many_lines,
-        reason = "flat field projection preserves the complete extracted module contract"
-    )]
-    pub(crate) fn into_module_info(
-        mut self,
-        file_id: fallow_types::discover::FileId,
-        content_hash: u64,
-        parsed: ParsedSuppressions,
-    ) -> ModuleInfo {
-        self.finalize_cjs_provenance();
-        self.finalize_import_load_kinds();
-        let namespace_object_aliases = self.finalize_resolution_phase();
-        let exported_factory_returns = self.collect_exported_factory_returns();
-        let exported_factory_return_object_shapes =
-            self.collect_exported_factory_return_object_shapes();
-        let type_member_types = self.collect_type_member_types();
-        Self::deduplicate_local_type_declarations(&mut self.local_type_declarations);
-        self.keep_value_merged_namespaces_as_values();
-        ModuleInfo {
-            file_id,
-            exports: self.exports.into(),
-            imports: self.imports,
-            re_exports: self.re_exports,
-            dynamic_imports: self.dynamic_imports,
-            dynamic_import_patterns: self.dynamic_import_patterns,
-            require_calls: self.require_calls,
-            package_path_references: self.package_path_references.into_boxed_slice(),
-            type_package_references: self.type_package_references.into_boxed_slice(),
-            bin_path_references: self.bin_path_references.into_boxed_slice(),
-            package_resolve_sites: finish_package_resolve_sites(self.package_resolve_sites),
-            member_accesses: self.member_accesses.into(),
-            semantic_facts: self.semantic_facts.into(),
-            whole_object_uses: self.whole_object_uses.into(),
-            has_cjs_exports: self.has_cjs_exports,
-            has_angular_component_template_url: self.has_angular_component_template_url,
-            content_hash,
-            parse_error_count: 0, // Set by the parse layer, like the two below.
-            parse_panicked: false,
-            parse_nesting_too_deep: false,
-            suppressions: parsed.suppressions,
-            unknown_suppression_kinds: parsed.unknown_kinds,
-            unused_import_bindings: Vec::new(),
-            type_referenced_import_bindings: Vec::new(),
-            value_referenced_import_bindings: Vec::new(),
-            line_offsets: Vec::new(),
-            complexity: Vec::new(),
-            flag_uses: Vec::new(),
-            flag_registry_facts: None,
-            class_heritage: self.class_heritage,
-            exported_factory_returns: exported_factory_returns.into(),
-            exported_factory_return_object_shapes: exported_factory_return_object_shapes.into(),
-            type_member_types: type_member_types.into(),
-            injection_tokens: self.injection_tokens,
-            local_type_declarations: self.local_type_declarations,
-            public_signature_type_references: self.public_signature_type_references,
-            namespace_object_aliases,
-            iconify_prefixes: Vec::new(),
-            iconify_icon_names: Vec::new(),
-            auto_import_candidates: self.og_image_template_candidates,
-            directives: self.directives,
-            client_only_dynamic_import_spans: self.client_only_dynamic_import_spans,
-            security_sinks: self.security_sinks,
-            security_sinks_skipped: self.security_sinks_skipped,
-            security_unresolved_callee_sites: self.security_unresolved_callee_sites,
-            tainted_bindings: self.tainted_bindings,
-            sanitized_sink_args: self.sanitized_sink_args,
-            security_control_sites: self.security_control_sites,
-            callee_uses: self.callee_uses,
-            command_invocations: self.command_invocations,
-            imported_call_sites: self.imported_call_sites.into(),
-            import_binding_references: self.import_binding_references.into(),
-            misplaced_directives: self.misplaced_directives,
-            inline_server_action_exports: self.inline_server_action_exports,
-            di_key_sites: self.di_key_sites,
-            has_dynamic_provide: self.has_dynamic_provide,
-            is_server_action_module: self.is_server_action_module,
-            has_global_declarations: self.has_global_declarations,
-            triple_slash_reference_paths: self.triple_slash_reference_paths.into_boxed_slice(),
-            jsx_runtime_from_config: self.jsx_runtime_from_config,
-            // Populated in `release_resolution_payload`; empty at construction.
-            referenced_import_bindings: Vec::new(),
-            component_props: Vec::new(),
-            component_contracts: None,
-            effect_facts: None,
-            has_props_attrs_fallthrough: false,
-            has_define_expose: false,
-            has_define_model: false,
-            has_unharvestable_props: false,
-            component_emits: Vec::new(),
-            angular_inputs: self.angular_inputs,
-            angular_outputs: self.angular_outputs,
-            angular_component_selectors: self.angular_component_selectors,
-            registered_custom_elements: self.registered_custom_elements,
-            used_custom_element_tags: {
-                let mut tags: Vec<String> = self.used_custom_element_tags.into_iter().collect();
-                tags.sort_unstable();
-                tags
-            },
-            angular_used_selectors: self.angular_used_selectors,
-            angular_entry_component_refs: self.angular_entry_component_refs,
-            has_dynamic_component_render: self.has_dynamic_component_render,
-            has_unharvestable_emits: false,
-            has_dynamic_emit: false,
-            has_emit_whole_object_use: false,
-            load_return_keys: self.load_return_keys,
-            has_unharvestable_load: self.has_unharvestable_load,
-            has_load_data_whole_use: self.has_load_data_whole_use,
-            // Derived in `release_resolution_payload` from `whole_object_uses`.
-            has_page_data_store_whole_use: false,
-            // Derived in `release_resolution_payload` from `whole_object_uses`.
-            has_route_loader_data_whole_use: false,
-            component_functions: self.component_functions,
-            react_props: self.react_props,
-            hook_uses: self.hook_uses,
-            render_edges: self.render_edges,
-            svelte_dispatched_events: self.svelte_dispatched_events,
-            svelte_listened_events: Vec::new(),
-            has_dynamic_dispatch: self.has_dynamic_dispatch,
-        }
-    }
-
-    pub(crate) fn merge_into(mut self, info: &mut ModuleInfo) {
-        debug_assert!(
-            self.inline_template_findings.is_empty(),
-            "merge_into is the SFC-script path and SFC scripts cannot host \
-             Angular @Component decorators; if a future caller routes \
-             Angular content here, plumb inline_template_findings into the \
-             merge step before relying on this assertion"
-        );
-        self.finalize_cjs_provenance();
-        self.finalize_import_load_kinds();
-        let namespace_object_aliases = self.finalize_resolution_phase();
-        info.auto_import_candidates
-            .append(&mut self.og_image_template_candidates);
-        self.merge_module_graph(info, namespace_object_aliases);
-        self.merge_security_info(info);
-        self.merge_framework_info(info);
-    }
-
-    fn merge_module_graph(
-        &mut self,
-        info: &mut ModuleInfo,
-        mut namespace_object_aliases: Vec<fallow_types::extract::NamespaceObjectAlias>,
-    ) {
-        // Compute before `self.exports` is drained below; the join reads exports.
-        let mut exported_factory_returns = self.collect_exported_factory_returns();
-        let mut exported_factory_return_object_shapes =
-            self.collect_exported_factory_return_object_shapes();
-        let mut type_member_types = self.collect_type_member_types();
-        self.merge_import_binding_references(info);
-        info.imports.append(&mut self.imports);
-        let mut exports = std::mem::take(&mut info.exports).to_vec();
-        exports.append(&mut self.exports);
-        info.exports = exports.into();
-        info.re_exports.append(&mut self.re_exports);
-        info.dynamic_imports.append(&mut self.dynamic_imports);
-        info.dynamic_import_patterns
-            .append(&mut self.dynamic_import_patterns);
-        info.require_calls.append(&mut self.require_calls);
-        let mut package_path_references =
-            std::mem::take(&mut info.package_path_references).into_vec();
-        package_path_references.append(&mut self.package_path_references);
-        info.package_path_references = package_path_references.into_boxed_slice();
-        let mut type_package_references =
-            std::mem::take(&mut info.type_package_references).into_vec();
-        type_package_references.append(&mut self.type_package_references);
-        info.type_package_references = type_package_references.into_boxed_slice();
-        let mut bin_path_references = std::mem::take(&mut info.bin_path_references).into_vec();
-        bin_path_references.append(&mut self.bin_path_references);
-        info.bin_path_references = bin_path_references.into_boxed_slice();
-        let mut package_resolve_sites = std::mem::take(&mut info.package_resolve_sites).into_vec();
-        package_resolve_sites.extend(finish_package_resolve_sites(std::mem::take(
-            &mut self.package_resolve_sites,
-        )));
-        info.package_resolve_sites = package_resolve_sites.into_boxed_slice();
-        let mut member_accesses = std::mem::take(&mut info.member_accesses).to_vec();
-        member_accesses.append(&mut self.member_accesses);
-        info.member_accesses = member_accesses.into();
-        let mut whole_object_uses = std::mem::take(&mut info.whole_object_uses).to_vec();
-        whole_object_uses.append(&mut self.whole_object_uses);
-        info.whole_object_uses = whole_object_uses.into();
-        // Carry typed semantic facts through the SFC merge path; without this
-        // every fact kind (factory-fn, fluent-chain, typed-property-hop, ...)
-        // was silently dropped for Vue/Svelte `<script>` blocks, so the
-        // analyze-layer cross-module joins never saw SFC consumers. See issue
-        // #1785 (review finding).
-        let mut semantic_facts = std::mem::take(&mut info.semantic_facts).to_vec();
-        semantic_facts.append(&mut self.semantic_facts);
-        info.semantic_facts = semantic_facts.into();
-        info.has_cjs_exports |= self.has_cjs_exports;
-        info.has_angular_component_template_url |= self.has_angular_component_template_url;
-        info.class_heritage.append(&mut self.class_heritage);
-        if !exported_factory_returns.is_empty() {
-            let mut merged = std::mem::take(&mut info.exported_factory_returns).to_vec();
-            merged.append(&mut exported_factory_returns);
-            info.exported_factory_returns = merged.into();
-        }
-        if !exported_factory_return_object_shapes.is_empty() {
-            let mut merged =
-                std::mem::take(&mut info.exported_factory_return_object_shapes).to_vec();
-            merged.append(&mut exported_factory_return_object_shapes);
-            info.exported_factory_return_object_shapes = merged.into();
-        }
-        if !type_member_types.is_empty() {
-            let mut merged = std::mem::take(&mut info.type_member_types).to_vec();
-            merged.append(&mut type_member_types);
-            info.type_member_types = merged.into();
-        }
-        info.injection_tokens.append(&mut self.injection_tokens);
-        info.local_type_declarations
-            .append(&mut self.local_type_declarations);
-        Self::deduplicate_local_type_declarations(&mut info.local_type_declarations);
-        info.public_signature_type_references
-            .append(&mut self.public_signature_type_references);
-        info.namespace_object_aliases
-            .append(&mut namespace_object_aliases);
-        info.directives.append(&mut self.directives);
-        info.client_only_dynamic_import_spans
-            .append(&mut self.client_only_dynamic_import_spans);
-        info.callee_uses.append(&mut self.callee_uses);
-        info.command_invocations
-            .append(&mut self.command_invocations);
-        if !self.imported_call_sites.is_empty() {
-            let mut calls = std::mem::take(&mut info.imported_call_sites).to_vec();
-            calls.append(&mut self.imported_call_sites);
-            info.imported_call_sites = calls.into();
-        }
-    }
-
-    /// Append this script's import binding references. Call it before the
-    /// imports are appended: each `import_index` moves by the number of
-    /// imports that `info` already holds.
-    fn merge_import_binding_references(&mut self, info: &mut ModuleInfo) {
-        if self.import_binding_references.is_empty() {
-            return;
-        }
-        let base = u32::try_from(info.imports.len()).unwrap_or(u32::MAX);
-        let mut references = std::mem::take(&mut info.import_binding_references).to_vec();
-        references.extend(
-            self.import_binding_references
-                .drain(..)
-                .map(|mut reference| {
-                    reference.import_index = reference.import_index.saturating_add(base);
-                    reference
-                }),
-        );
-        references.sort_by_key(|reference| reference.span_start);
-        info.import_binding_references = references.into();
-    }
-
-    fn merge_security_info(&mut self, info: &mut ModuleInfo) {
-        info.security_sinks.append(&mut self.security_sinks);
-        info.security_sinks_skipped += self.security_sinks_skipped;
-        info.security_unresolved_callee_sites
-            .append(&mut self.security_unresolved_callee_sites);
-        info.tainted_bindings.append(&mut self.tainted_bindings);
-        info.sanitized_sink_args
-            .append(&mut self.sanitized_sink_args);
-        info.security_control_sites
-            .append(&mut self.security_control_sites);
-    }
-
-    fn merge_framework_info(&mut self, info: &mut ModuleInfo) {
-        info.misplaced_directives
-            .append(&mut self.misplaced_directives);
-        info.inline_server_action_exports
-            .append(&mut self.inline_server_action_exports);
-        info.di_key_sites.append(&mut self.di_key_sites);
-        info.has_dynamic_provide |= self.has_dynamic_provide;
-        info.load_return_keys.append(&mut self.load_return_keys);
-        info.has_unharvestable_load |= self.has_unharvestable_load;
-        info.has_load_data_whole_use |= self.has_load_data_whole_use;
-        info.angular_inputs.append(&mut self.angular_inputs);
-        info.angular_outputs.append(&mut self.angular_outputs);
-        info.angular_component_selectors
-            .append(&mut self.angular_component_selectors);
-        info.angular_used_selectors
-            .append(&mut self.angular_used_selectors);
-        info.angular_entry_component_refs
-            .append(&mut self.angular_entry_component_refs);
-        info.has_dynamic_component_render |= self.has_dynamic_component_render;
-        info.svelte_dispatched_events
-            .append(&mut self.svelte_dispatched_events);
-        info.has_dynamic_dispatch |= self.has_dynamic_dispatch;
-    }
-}
-
-/// Keep the start offset of each final resolve-call span.
-fn finish_package_resolve_sites(sites: Vec<(String, Span)>) -> Box<[(String, u32)]> {
-    sites
-        .into_iter()
-        .map(|(package_name, span)| (package_name, span.start))
-        .collect()
-}
-
-/// The statically named keys of a destructuring pattern, or `None` when the pattern
-/// can expose properties it does not name: a rest element captures every remaining
-/// property, and a computed key names one that cannot be read from source.
-///
-/// Contrast `extract_destructured_names`, which silently drops a computed key. Here a
-/// single unnameable key makes the WHOLE pattern opaque, because a caller crediting
-/// class members off it must abstain rather than credit only the keys it can see.
-///
-/// A nested pattern (`{ a: { b } }`) yields `a` only. `b` belongs to whatever type
-/// `a` has, not to the factory's class, and crediting it would credit a same-named
-/// member of an unrelated class.
-fn destructured_factory_keys(obj_pat: &ObjectPattern<'_>) -> Option<Vec<String>> {
-    if obj_pat.rest.is_some() {
-        return None;
-    }
-    obj_pat
-        .properties
-        .iter()
-        .map(|prop| prop.key.static_name().map(|name| name.text().into_owned()))
-        .collect()
-}
-
-/// The statically named keys of a destructuring pattern, SKIPPING any it cannot name.
-///
-/// Deliberately not `destructured_factory_keys`: this one drops a computed key and
-/// keeps the rest, which is what callers tracking local bindings want. A caller that
-/// must know the pattern could expose an unnamed property has to abstain instead, and
-/// wants that function.
-fn extract_destructured_names(obj_pat: &ObjectPattern<'_>) -> Vec<String> {
-    if obj_pat.rest.is_some() {
-        return Vec::new();
-    }
-    obj_pat
-        .properties
-        .iter()
-        .filter_map(|prop| prop.key.static_name().map(|n| n.text().into_owned()))
-        .collect()
-}
-
-/// Append template-scanned member accesses to a finished module record,
-/// skipping pairs the record already holds: a dotted tag inside an Astro
-/// expression region is seen by both the template tag scan and the region
-/// visitor, and no consumer counts repeats. The accesses live behind an
-/// `Arc<[_]>` once the extractor is consumed, so the slice is rebuilt only when
-/// there is something to add.
-pub(crate) fn extend_member_accesses(info: &mut ModuleInfo, extra: Vec<MemberAccess>) {
-    if extra.is_empty() {
-        return;
-    }
-    let mut accesses = std::mem::take(&mut info.member_accesses).to_vec();
-    let mut seen: FxHashSet<(String, String)> = accesses
-        .iter()
-        .map(|access| (access.object.clone(), access.member.clone()))
-        .collect();
-    for access in extra {
-        if seen.insert((access.object.clone(), access.member.clone())) {
-            accesses.push(access);
-        }
-    }
-    info.member_accesses = accesses.into();
-}
-
-/// Append template-scanned whole-object uses to a finished module record, the
-/// `whole_object_uses` counterpart of `extend_member_accesses`: names the
-/// record already holds are skipped, so the region pass, the template guard,
-/// and the script guard can each report the same binding without the
-/// persisted record growing duplicates.
-pub(crate) fn extend_whole_object_uses(info: &mut ModuleInfo, extra: Vec<String>) {
-    if extra.is_empty() {
-        return;
-    }
-    let mut uses = std::mem::take(&mut info.whole_object_uses).to_vec();
-    for name in extra {
-        if !uses.contains(&name) {
-            uses.push(name);
-        }
-    }
-    info.whole_object_uses = uses.into();
-}
-
-fn try_extract_property_callback_import<'a, 'b>(
-    prop: &'b ObjectProperty<'a>,
-) -> Option<(&'b ImportExpression<'a>, Vec<String>)> {
-    let property_name = prop.key.static_name()?;
-    if !matches!(
-        &*property_name.text(),
-        "component" | "loadChildren" | "loadComponent"
-    ) {
-        return None;
-    }
-
-    let import_expr = extract_import_from_callable(&prop.value)?;
-    let mut sources = Vec::new();
-    collect_static_import_specifiers(&import_expr.source, &mut sources);
-    if sources.is_empty() {
-        return None;
-    }
-    Some((import_expr, sources))
-}
-
-/// The element list of a `Promise.all([...])` initializer, seen through
-/// `await` and parentheses. Each element keeps its array index, so a caller
-/// can pair it with the matching element of an array destructuring pattern.
-/// Returns `None` when the array has a spread element, because a spread
-/// moves every later index. `Promise.allSettled` and `Promise.race` are not
-/// matched: their results do not hold the module objects at each index.
-#[must_use]
-fn extract_promise_all_elements<'a, 'b>(
-    expr: &'b Expression<'a>,
-) -> Option<&'b [ArrayExpressionElement<'a>]> {
-    let mut inner = expr;
-    loop {
-        match inner {
-            Expression::AwaitExpression(await_expr) => inner = &await_expr.argument,
-            Expression::ParenthesizedExpression(paren) => inner = &paren.expression,
-            _ => break,
-        }
-    }
-    let Expression::CallExpression(call) = inner else {
-        return None;
-    };
-    let Expression::StaticMemberExpression(member) = &call.callee else {
-        return None;
-    };
-    if member.property.name != "all"
-        || !matches!(&member.object, Expression::Identifier(object) if object.name == "Promise")
-        || call.arguments.len() != 1
-    {
-        return None;
-    }
-    let Some(Expression::ArrayExpression(array)) = call.arguments[0].as_expression() else {
-        return None;
-    };
-    if array
-        .elements
-        .iter()
-        .any(|element| matches!(element, ArrayExpressionElement::SpreadElement(_)))
-    {
-        return None;
-    }
-    Some(&array.elements)
-}
-
-#[must_use]
-/// Recursively unwrap an expression until it reaches an import expression.
-fn extract_import_expression<'a, 'b>(expr: &'b Expression<'a>) -> Option<&'b ImportExpression<'a>> {
-    match expr {
-        Expression::AwaitExpression(await_expr) => extract_import_expression(&await_expr.argument),
-        Expression::ImportExpression(imp) => Some(imp),
-        Expression::ParenthesizedExpression(paren) => extract_import_expression(&paren.expression),
-        _ => None,
-    }
-}
-
-/// Whether `expr` is an `import()` without `await`, whose value is the
-/// promise of the namespace and not the namespace itself.
-fn is_unawaited_import(expr: &Expression<'_>) -> bool {
-    matches!(expr.without_parentheses(), Expression::ImportExpression(_))
-}
-
-fn try_extract_arrow_wrapped_import<'a, 'b>(
-    arguments: &'b [Argument<'a>],
-) -> Option<(&'b ImportExpression<'a>, Vec<String>)> {
-    let expr = arguments.first()?.as_expression()?;
-    let import_expr = extract_import_from_callable(expr)?;
-    let mut sources = Vec::new();
-    collect_static_import_specifiers(&import_expr.source, &mut sources);
-    if !sources.is_empty() {
-        return Some((import_expr, sources));
-    }
-    None
-}
-
-#[must_use]
-/// Extract an import expression from a return statement body.
-fn extract_import_from_return_body<'a, 'b>(
-    stmts: &'b [Statement<'a>],
-) -> Option<&'b ImportExpression<'a>> {
-    for stmt in stmts.iter().rev() {
-        if let Statement::ReturnStatement(ret) = stmt
-            && let Some(argument) = &ret.argument
-            && let Some(imp) = extract_import_expression(argument)
-        {
-            return Some(imp);
-        }
-    }
-    None
-}
-
-/// Collect each `import()` that a local loader returns. The search includes
-/// nested blocks, such as `switch` cases and `if` branches, but not nested
-/// functions, because their `return` statements belong to them.
-fn collect_loader_imports<'a, 'b>(expr: &'b Expression<'a>) -> Vec<&'b ImportExpression<'a>> {
-    let mut imports = Vec::new();
-    match expr {
-        Expression::ArrowFunctionExpression(arrow) => match &arrow.body {
-            ArrowFunctionBody::FunctionBody(body) => {
-                collect_returned_imports(&body.statements, &mut imports);
-            }
-            body => imports.extend(body.as_expression().and_then(extract_import_expression)),
-        },
-        Expression::FunctionExpression(func) => {
-            if let Some(body) = &func.body {
-                collect_returned_imports(&body.statements, &mut imports);
-            }
-        }
-        _ => {}
-    }
-    imports
-}
-
-fn collect_returned_imports<'a, 'b>(
-    stmts: &'b [Statement<'a>],
-    imports: &mut Vec<&'b ImportExpression<'a>>,
-) {
-    for stmt in stmts {
-        collect_returned_imports_from(stmt, imports);
-    }
-}
-
-fn collect_returned_imports_from<'a, 'b>(
-    stmt: &'b Statement<'a>,
-    imports: &mut Vec<&'b ImportExpression<'a>>,
-) {
-    match stmt {
-        Statement::ReturnStatement(ret) => {
-            imports.extend(ret.argument.as_ref().and_then(extract_import_expression));
-        }
-        Statement::BlockStatement(block) => collect_returned_imports(&block.body, imports),
-        Statement::IfStatement(stmt) => {
-            collect_returned_imports_from(&stmt.consequent, imports);
-            if let Some(alternate) = &stmt.alternate {
-                collect_returned_imports_from(alternate, imports);
-            }
-        }
-        Statement::SwitchStatement(stmt) => {
-            for case in &stmt.cases {
-                collect_returned_imports(&case.consequent, imports);
-            }
-        }
-        Statement::TryStatement(stmt) => {
-            collect_returned_imports(&stmt.block.body, imports);
-            if let Some(handler) = &stmt.handler {
-                collect_returned_imports(&handler.body.body, imports);
-            }
-            if let Some(finalizer) = &stmt.finalizer {
-                collect_returned_imports(&finalizer.body, imports);
-            }
-        }
-        Statement::LabeledStatement(stmt) => collect_returned_imports_from(&stmt.body, imports),
-        Statement::ForStatement(stmt) => collect_returned_imports_from(&stmt.body, imports),
-        Statement::ForInStatement(stmt) => collect_returned_imports_from(&stmt.body, imports),
-        Statement::ForOfStatement(stmt) => collect_returned_imports_from(&stmt.body, imports),
-        Statement::WhileStatement(stmt) => collect_returned_imports_from(&stmt.body, imports),
-        Statement::DoWhileStatement(stmt) => collect_returned_imports_from(&stmt.body, imports),
-        _ => {}
-    }
-}
-
-#[must_use]
-/// Extract an import expression from a callable expression body.
-pub fn extract_import_from_callable<'a, 'b>(
-    expr: &'b Expression<'a>,
-) -> Option<&'b ImportExpression<'a>> {
-    match expr {
-        Expression::ArrowFunctionExpression(arrow) => match &arrow.body {
-            ArrowFunctionBody::FunctionBody(body) => {
-                extract_import_from_return_body(&body.statements)
-            }
-            body => extract_import_expression(body.as_expression()?),
-        },
-        Expression::FunctionExpression(func) => {
-            let body = func.body.as_ref()?;
-            extract_import_from_return_body(&body.statements)
-        }
-        _ => None,
-    }
-}
-
-struct ImportThenCallback {
-    sources: Vec<String>,
-    import_span: oxc_span::Span,
-    destructured_names: Vec<String>,
-    local_name: Option<String>,
-    callback_start: u32,
-}
-
-fn try_extract_import_then_callback(expr: &CallExpression<'_>) -> Option<ImportThenCallback> {
-    let Expression::StaticMemberExpression(member) = &expr.callee else {
-        return None;
-    };
-    if member.property.name != "then" {
-        return None;
-    }
-
-    let Expression::ImportExpression(import_expr) = &member.object else {
-        return None;
-    };
-    let mut sources = Vec::new();
-    collect_static_import_specifiers(&import_expr.source, &mut sources);
-    if sources.is_empty() {
-        return None;
-    }
-    let import_span = import_expr.span;
-
-    match expr.arguments.first()? {
-        Argument::ArrowFunctionExpression(arrow) => {
-            arrow_then_callback(arrow, sources, import_span)
-        }
-        Argument::FunctionExpression(func) => {
-            let param = func.params.items.first()?;
-            then_callback_from_pattern(&param.pattern, sources, import_span, func.span.start)
-        }
-        _ => None,
-    }
-}
-
-/// Build an `ImportThenCallback` from a `.then()` arrow callback, handling the
-/// expression-body member-access shape before falling back to the bare param.
-fn arrow_then_callback(
-    arrow: &oxc_ast::ast::ArrowFunctionExpression<'_>,
-    sources: Vec<String>,
-    import_span: Span,
-) -> Option<ImportThenCallback> {
-    let param = arrow.params.items.first()?;
-    if let BindingPattern::BindingIdentifier(id) = &param.pattern {
-        let param_name = id.name.to_string();
-        if let Some(body) = arrow.body.as_expression()
-            && let Some(names) = extract_member_names_from_expr(body, &param_name)
-        {
-            return Some(ImportThenCallback {
-                sources,
-                import_span,
-                destructured_names: names,
-                local_name: None,
-                callback_start: arrow.span.start,
-            });
-        }
-        return Some(ImportThenCallback {
-            sources,
-            import_span,
-            destructured_names: Vec::new(),
-            local_name: Some(param_name),
-            callback_start: arrow.span.start,
-        });
-    }
-    then_callback_from_pattern(&param.pattern, sources, import_span, arrow.span.start)
-}
-
-/// Build an `ImportThenCallback` from a callback param pattern: object pattern
-/// yields destructured names, a bare identifier yields a namespace local.
-fn then_callback_from_pattern(
-    pattern: &BindingPattern<'_>,
-    sources: Vec<String>,
-    import_span: Span,
-    callback_start: u32,
-) -> Option<ImportThenCallback> {
-    match pattern {
-        BindingPattern::ObjectPattern(obj_pat) => Some(ImportThenCallback {
-            sources,
-            import_span,
-            destructured_names: extract_destructured_names(obj_pat),
-            local_name: None,
-            callback_start,
-        }),
-        BindingPattern::BindingIdentifier(id) => Some(ImportThenCallback {
-            sources,
-            import_span,
-            destructured_names: Vec::new(),
-            local_name: Some(id.name.to_string()),
-            callback_start,
-        }),
-        _ => None,
-    }
-}
-
-fn extract_member_names_from_expr(expr: &Expression<'_>, param_name: &str) -> Option<Vec<String>> {
-    match expr {
-        Expression::StaticMemberExpression(member) => {
-            if let Expression::Identifier(obj) = &member.object
-                && obj.name == param_name
-            {
-                Some(vec![member.property.name.to_string()])
-            } else {
-                None
-            }
-        }
-        Expression::ObjectExpression(obj) => extract_member_names_from_object(obj, param_name),
-        Expression::ParenthesizedExpression(paren) => {
-            extract_member_names_from_expr(&paren.expression, param_name)
-        }
-        _ => None,
-    }
-}
-
-fn extract_member_names_from_object(
-    obj: &oxc_ast::ast::ObjectExpression<'_>,
-    param_name: &str,
-) -> Option<Vec<String>> {
-    let mut names = Vec::new();
-    for prop in &obj.properties {
-        if let ObjectPropertyKind::ObjectProperty(p) = prop
-            && let Expression::StaticMemberExpression(member) = &p.value
-            && let Expression::Identifier(obj) = &member.object
-            && obj.name == param_name
-        {
-            names.push(member.property.name.to_string());
-        }
-    }
-    if names.is_empty() { None } else { Some(names) }
-}
-
 #[cfg(all(test, not(miri)))]
 mod tests;
+
+impl ModuleInfoExtractor {
+    const fn capture_subclass_provenance(&self) -> bool {
+        self.flags
+            .contains(VisitorFlags::CAPTURE_SUBCLASS_PROVENANCE)
+    }
+    const fn capture_factory_properties(&self) -> bool {
+        self.flags
+            .contains(VisitorFlags::CAPTURE_FACTORY_PROPERTIES)
+    }
+}

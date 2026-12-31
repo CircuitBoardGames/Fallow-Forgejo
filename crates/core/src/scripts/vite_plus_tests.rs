@@ -13,6 +13,7 @@ use super::super::{
     analyze_commands_with_context, referenced_package_scripts,
 };
 use super::{staged_commands, task_commands};
+use crate::discover::project_read::ProjectReader;
 
 fn analyze(command: &str, scripts: &[(&str, &str)], declared: &[&str]) -> ScriptAnalysis {
     let scripts: HashMap<String, String> = scripts
@@ -92,6 +93,7 @@ fn test_config_argument_goes_to_vitest() {
         [BinaryConfigFile {
             binary: "vitest".to_string(),
             path: "vitest.e2e.config.ts".to_string(),
+            tsc_emit_override: crate::scripts::TscEmitOverride::None,
         }]
     );
 }
@@ -152,8 +154,16 @@ fn run_and_vpr_call_a_declared_script() {
         "vp run gen",
         "vp run --cache gen",
         "vp run --concurrency-limit 2 gen",
+        "vp run --remote-cache read-write gen",
+        "vp run --remote-cache=off gen",
+        "vp run --log grouped gen",
+        "vp run --log=labeled gen",
+        "vp run --dry-run gen",
+        "vp run --dry-run --json gen",
+        "vp run --fail-if-no-match --ignore-depends-on -vv gen",
         "vpr gen",
         "vpr --verbose gen",
+        "vpr --remote-cache read gen",
     ] {
         let names = referenced_package_scripts(command, &catalog);
         assert!(
@@ -162,6 +172,20 @@ fn run_and_vpr_call_a_declared_script() {
         );
     }
     assert!(referenced_package_scripts("vp run other", &catalog).is_empty());
+    assert!(referenced_package_scripts("vp run -F=web gen", &catalog).is_empty());
+}
+
+#[test]
+fn skip_run_flags_records_short_equals_filter() {
+    let mut location = super::super::RunLocation::Here;
+    let next = super::skip_run_flags(&["-F=web", "--remote-cache=read", "gen"], 0, &mut location);
+    assert_eq!(next, 2);
+    assert_eq!(
+        location,
+        super::super::RunLocation::Packages(vec![super::super::PackageSelector::pnpm_filter(
+            "web"
+        )])
+    );
 }
 
 fn write_config(source: &str) -> tempfile::TempDir {
@@ -185,8 +209,13 @@ fn staged_block_gives_string_and_array_commands() {
         ",
     );
     assert_eq!(
-        staged_commands(temp.path()),
-        ["vp check --fix", "prettier --write", "markdownlint"]
+        staged_commands(&ProjectReader::new(temp.path()), temp.path()),
+        Some((
+            "vite.config.ts".to_string(),
+            ["vp check --fix", "prettier --write", "markdownlint"]
+                .map(str::to_string)
+                .to_vec()
+        ))
     );
 }
 
@@ -222,6 +251,34 @@ fn run_tasks_give_commands_and_skip_a_task_with_cwd() {
 #[test]
 fn no_config_gives_no_commands() {
     let temp = tempfile::tempdir().expect("tempdir");
-    assert!(staged_commands(temp.path()).is_empty());
+    assert_eq!(
+        staged_commands(&ProjectReader::new(temp.path()), temp.path()),
+        None
+    );
     assert!(task_commands(temp.path()).is_empty());
+}
+
+/// A key spelled with an escape has no plain text in the source, so the
+/// text check before the parse must not skip it.
+#[test]
+fn escaped_staged_and_tasks_keys_still_give_commands() {
+    let temp = write_config(
+        r"
+        export default {
+            'staged': { '*.ts': 'vp check --fix' },
+            run: { 'tasks': { build: 'tsc -b' } },
+        };
+        ",
+    );
+    assert_eq!(
+        staged_commands(&ProjectReader::new(temp.path()), temp.path()),
+        Some((
+            "vite.config.ts".to_string(),
+            vec!["vp check --fix".to_string()]
+        ))
+    );
+    assert_eq!(
+        task_commands(temp.path()),
+        [("build".to_string(), "tsc -b".to_string())]
+    );
 }
